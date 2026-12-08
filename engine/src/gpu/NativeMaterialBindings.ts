@@ -24,6 +24,7 @@ import {
   GPU_TEXTURE_REF_INVALID,
   GPU_TEXTURE_REF_WGSL,
   GPU_TEXTURE_CLAMPED_SAMPLE_WGSL,
+  GPU_TEXTURE_CLAMPED_CAPPED_SAMPLE_WGSL,
 } from "./GpuTextureRefAbi.js";
 import {
   nativeMaterialRequiredBanks,
@@ -113,7 +114,9 @@ export function createNativeMaterialBindings(source: NativeMaterialBindingSource
   if (alphaMaxLod !== undefined && (!Number.isFinite(alphaMaxLod) || alphaMaxLod < 0 || alphaMaxLod > 32)) {
     throw new RangeError("Native alpha maximum LOD must be finite and in [0, 32]");
   }
-  let cappedSampling = false;
+  let paddedSampling = false;
+  let paddedCappedSampling = false;
+  let alignedCappedSampling = false;
   revisions.push(alphaMaxLod ?? 32);
   const constant = (value: number): string => {
     if (!Number.isFinite(Math.fround(value))) {
@@ -176,14 +179,29 @@ export function createNativeMaterialBindings(source: NativeMaterialBindingSource
     bankMask |= 1 << slot;
     return slot;
   };
-  const bankSample = (sampler: string, maximumLod?: number): string => {
-    const key = `${sampler}/${maximumLod ?? "full"}`;
+  const bankSample = (sampler: string, maximumLod?: number, aligned = false): string => {
+    const limited = maximumLod !== undefined && maximumLod < 32;
+    const key = `${sampler}/${limited ? "cap" : "full"}/${aligned ? "aligned" : "padded"}`;
     let name = bankSelectors.get(key);
-    if (name !== undefined) return name;
+    if (name !== undefined) {
+      return name;
+    }
     name = `native_material_bank_sample_${bankSelectors.size}`;
     bankSelectors.set(key, name);
-    const limited = maximumLod !== undefined && maximumLod < 32;
-    cappedSampling ||= limited;
+    if (aligned) {
+      alignedCappedSampling ||= limited;
+      const ceiling = limited ? ", maximum_lod" : "";
+      callbacks.push(`
+fn ${name}(reference: u32, sampler_class: u32, uv: vec2f, layer: i32, dx: vec2f, dy: vec2f${limited ? ", maximum_lod: f32" : ""}) -> vec4f {
+  switch eengine_texture_ref_bank(reference) {
+${bankTextures.map((texture, slot) => `    case ${slot}u: { return eengine_sample_texture_clamped${limited ? "_capped" : ""}(${texture}, ${sampler}, reference, sampler_class, uv, layer, dx, dy${ceiling}); }`).join("\n")}
+    default: { return vec4f(0.0); }
+  }
+}`);
+      return name;
+    }
+    paddedSampling = true;
+    paddedCappedSampling ||= limited;
     const ceiling = limited ? ", maximum_lod" : "";
     callbacks.push(`
 fn ${name}(reference: u32, sampler_class: u32, uv: vec2f, layer: i32, dx: vec2f, dy: vec2f, logical: vec2f, anisotropy: f32${limited ? ", maximum_lod: f32" : ""}) -> vec4f {
@@ -331,10 +349,19 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
     // Exact alpha must match Visibility/VSM sampling; only RGB gets anisotropy.
     const alphaSampler = needsAlpha ? obtainMaterialSampler(1, alphaMaxLod) : sampler;
     const metadata = binding.texture.image_source?.directory;
+    // Block-aligned BC and R8 resident planes match their physical textureDimensions 1:1 at every mip
+    // (ImageTextureLayout.hardwareDomain), so they can use direct hardware sampling and omit the
+    // padded software-aniso loops that bloat DXC compile time on multi-texture AppearanceGraphs.
+    const primaryAligned =
+      metadata !== undefined &&
+      (!metadata.planes.some((plane) => plane.target.startsWith("bc")) ||
+        ((metadata.width & 3) === 0 && (metadata.height & 3) === 0));
     const logical = `vec2f(${constant(metadata?.width ?? 1)}, ${constant(metadata?.height ?? 1)})`;
     let primarySample =
       needsColor && !virtual
-        ? `${bankSample(sampler)}(reference, u32(${samplerValue}), uv, i32(eengine_texture_ref_layer(reference)), dx, dy, ${logical}, 8.0)`
+        ? primaryAligned
+          ? `${bankSample(sampler, undefined, true)}(reference, u32(${samplerValue}), uv, i32(eengine_texture_ref_layer(reference)), dx, dy)`
+          : `${bankSample(sampler)}(reference, u32(${samplerValue}), uv, i32(eengine_texture_ref_layer(reference)), dx, dy, ${logical}, 8.0)`
         : "vec4f(1.0)";
     let vtTable: string | undefined;
     let vtAtlas: string | undefined;
@@ -456,9 +483,13 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       const alphaHigh = constant(alphaReference >>> 16);
       const alphaLayer = constant(coverage?.layer ?? 0);
       const alphaCeiling = alphaMaxLod !== undefined && alphaMaxLod < 32 ? `, ${constant(alphaMaxLod)}` : "";
+      const alphaAligned = metadata !== undefined && (coverage !== undefined || primaryAligned);
+      const alphaCall = alphaAligned
+        ? `${bankSample(alphaSampler, alphaMaxLod, true)}(alpha_reference, u32(${samplerValue}), uv, i32(${alphaLayer}), dx, dy${alphaCeiling}).r`
+        : `${bankSample(alphaSampler, alphaMaxLod, false)}(alpha_reference, u32(${samplerValue}), uv, i32(${alphaLayer}), dx, dy, ${logical}, 1.0${alphaCeiling}).r`;
       alphaSample = `let alpha_reference = u32(${alphaLow}) | (u32(${alphaHigh}) << 16u);
   if alpha_reference != EENGINE_TEXTURE_REF_INVALID {
-    let alpha = ${bankSample(alphaSampler, alphaMaxLod)}(alpha_reference, u32(${samplerValue}), uv, i32(${alphaLayer}), dx, dy, ${logical}, 1.0${alphaCeiling}).r;
+    let alpha = ${alphaCall};
     return vec4f((${valueExpression}).rgb, alpha);
   }
   return ${valueExpression};`;
@@ -722,8 +753,9 @@ const EENGINE_MATERIAL_SAMPLER_MIP_MASK: u32 = ${S.MipMask}u;
 const EENGINE_MATERIAL_SAMPLER_MIP_SHIFT: u32 = ${S.MipShift}u;
 const EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE: u32 = ${S.FullMipCode}u;
 ${GPU_TEXTURE_CLAMPED_SAMPLE_WGSL}
-${IMAGE_TEXTURE_SAMPLE_WGSL}
-${cappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
+${alignedCappedSampling ? GPU_TEXTURE_CLAMPED_CAPPED_SAMPLE_WGSL : ""}
+${paddedSampling ? IMAGE_TEXTURE_SAMPLE_WGSL : ""}
+${paddedSampling && paddedCappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
 `;
   let evaluatorSource = program.source;
   if (vtPlans.size > 0) {

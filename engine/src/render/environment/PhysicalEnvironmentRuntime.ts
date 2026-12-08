@@ -222,7 +222,8 @@ export class PhysicalEnvironmentRuntime {
     scope?: object,
     resetLighting = false,
     atmosphereView: AtmosphereView | null = null,
-    inverseViewProjection?: ArrayLike<number>
+    inverseViewProjection?: ArrayLike<number>,
+    allowClouds = true
   ): PhysicalEnvironmentView {
     const isCommandContext = "gpu_encoder" in command;
     const encoder = isCommandContext ? command.gpu_encoder : command;
@@ -236,16 +237,17 @@ export class PhysicalEnvironmentRuntime {
         environmentGeneration: this.queryGeneration,
       });
     }
-    const clouds = isCommandContext
-      ? this.clouds.select(
-          command,
-          snapshot,
-          cameraPosition,
-          snapshot.timeSeconds,
-          this.luts.views.irradiance,
-          this.wind
-        )
-      : null;
+    const clouds =
+      isCommandContext && allowClouds
+        ? this.clouds.select(
+            command,
+            snapshot,
+            cameraPosition,
+            snapshot.timeSeconds,
+            this.luts.views.irradiance,
+            this.wind
+          )
+        : null;
     const previousClearAnchor =
       clouds === null && scope !== undefined && !resetLighting
         ? (this.committedClearAnchors.get(scope) ?? null)

@@ -144,7 +144,7 @@ export function localAssetMounts(name, mounts) {
             "Accept-Ranges": "bytes",
             "Content-Length": length,
             "Content-Type": source.endsWith(".json") ? "application/json" : "application/octet-stream",
-            "Cache-Control": "no-store",
+            "Cache-Control": isImmutable ? "public, max-age=31536000, immutable" : "no-store",
             ...(match ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {})
           });
           if (request.method === "HEAD" || size === 0) return response.end();

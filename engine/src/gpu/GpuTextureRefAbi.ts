@@ -127,3 +127,25 @@ fn eengine_sample_texture_clamped(
   return textureSampleLevel(texture, texture_sampler, uv, layer, max(lod, f32(min_mip)));
 }
 `;
+
+/** Aligned hardware path with an explicit maximum mip ceiling for hashed foliage alpha.
+ * Hardware sampler lodMaxClamp covers the full-mip textureSampleGrad branch; the mip-floor
+ * textureSampleLevel branch clamps explicitly while preserving the resident mip floor. */
+export const GPU_TEXTURE_CLAMPED_CAPPED_SAMPLE_WGSL = /* wgsl */ `
+fn eengine_sample_texture_clamped_capped(
+  texture: texture_2d_array<f32>, texture_sampler: sampler, texture_ref: u32,
+  sampler_class: u32, uv: vec2f, layer: i32, uv_dx: vec2f, uv_dy: vec2f, maximum_lod: f32
+) -> vec4f {
+  let dimensions = textureDimensions(texture, 0);
+  let footprint = max(length(uv_dx * vec2f(dimensions)), length(uv_dy * vec2f(dimensions)));
+  let lod = max(log2(max(footprint, 1.0)), 0.0);
+  let code = (sampler_class & EENGINE_MATERIAL_SAMPLER_MIP_MASK) >> EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
+  if code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE {
+    return textureSampleGrad(texture, texture_sampler, uv, layer, uv_dx, uv_dy);
+  }
+  let max_mip = u32(floor(log2(f32(max(dimensions.x, dimensions.y)))));
+  let min_mip = select(code, 0u,
+    code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE || code > max_mip);
+  return textureSampleLevel(texture, texture_sampler, uv, layer, max(min(lod, maximum_lod), f32(min_mip)));
+}
+`;

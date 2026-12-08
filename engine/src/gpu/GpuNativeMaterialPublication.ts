@@ -36,6 +36,8 @@ export interface NativeMaterialPublicationSource {
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
+  /** True only for transparent material slots deferred during a fast opaque bootstrap frame. */
+  readonly skipBootstrapTransparent?: boolean;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
   /** Scene-owned monotonic nonzero value revision, when available. */
@@ -246,7 +248,7 @@ export class GpuNativeMaterialPublication {
           registry.preflightRender(source.forward.insertion);
           registry.preflightRender(source.forward.temporal);
         }
-      } else {
+      } else if (!source.skipBootstrapTransparent) {
         if (!source.descriptor) {
           throw new Error("Opaque publication requires its compute descriptor");
         }
@@ -523,6 +525,15 @@ export class GpuNativeMaterialPublication {
     const descriptorPrograms = new Map<AppearanceProgramDescriptor, number>();
     try {
       sources.forEach((source, index) => {
+        if (source.skipBootstrapTransparent) {
+          entries[index] = Object.freeze({
+            ...entries[index]!,
+            programIndex: 0xffffffff,
+            executionBin: 0xffffffff
+          });
+          rasterEntries[index]![3] = 0;
+          return;
+        }
         if (source.forward) {
           const forward = source.forward;
           const order: TransparencyOrder = forward.order ?? "oit";

@@ -480,10 +480,19 @@ export class AppearanceProgramRegistry {
       const entry = this.queue.shift()!;
       entry.state = "compiling";
       this.compiling++;
+      const src = entry.descriptor.source;
+      const kb = Math.round(src.length / 1024);
+      const tag = src.includes("uber_sample_")
+        ? "uber"
+        : src.includes("material_sample_")
+          ? "graph"
+          : "std";
+      const mode = entry.descriptor.deferredLighting ? "deferred" : "fwd-or-boot";
+      const label = `Appearance/${tag}/${mode}/${kb}KB`;
       void PipelineCompilationQueue.forDevice(this.device)
         .run(
           () => this.compile(entry),
-          "Appearance/native compute",
+          label,
           PipelineCompilationPriority.Material
         )
         .then(

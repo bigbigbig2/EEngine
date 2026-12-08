@@ -432,30 +432,35 @@ export class NativeSurface {
     background: boolean,
     publication?: GpuNativeMaterialPublication,
     bendSss = false,
-    sunShadows = true
+    sunShadows = true,
+    deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
     if (background) {
       jobs.push(this.ready);
     }
     if (publication) {
-      jobs.push(this.prepareDeferredPipelines(publication, bendSss, sunShadows));
+      jobs.push(this.prepareDeferredPipelines(publication, bendSss, sunShadows, deferredDemand));
     }
     await Promise.all(jobs);
   }
   private async prepareDeferredPipelines(
     publication: GpuNativeMaterialPublication,
     bendSss = false,
-    sunShadows = true
+    sunShadows = true,
+    deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
     for (const profile of publication.deferredLightingProfiles) {
       jobs.push(
-        this.deferredLighting.prepare({
-          ...profile,
-          sunShadows: profile.physicalSun && sunShadows,
-          bendSss: profile.physicalSun && bendSss
-        })
+        this.deferredLighting.prepare(
+          {
+            ...profile,
+            sunShadows: profile.physicalSun && sunShadows,
+            bendSss: profile.physicalSun && bendSss
+          },
+          deferredDemand
+        )
       );
     }
     await Promise.all(jobs);

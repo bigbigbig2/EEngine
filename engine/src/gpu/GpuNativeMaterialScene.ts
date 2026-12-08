@@ -1189,12 +1189,12 @@ export class GpuNativeMaterialScene {
         reactive: true,
         finalPixel: true,
         deferredLighting,
-        surfaceWeather: this.surfaceWeather,
-        foliageOptics: foliageOpticsFor(sourceIndex),
+        surfaceWeather: !bootstrap && this.surfaceWeather,
+        foliageOptics: !bootstrap && foliageOpticsFor(sourceIndex),
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
-        forward: this.materialProfiles[sourceIndex]!.transparent,
-        clouds: this.clouds,
+        forward: !bootstrap && this.materialProfiles[sourceIndex]!.transparent,
+        clouds: !bootstrap && this.clouds,
         wind: this.materialProfiles[sourceIndex]!.wind,
         bankCount: this.geometryBankCount
       });
@@ -1564,6 +1564,13 @@ export class GpuNativeMaterialScene {
       }
       const source = routedSources[index]!;
       if (this.materialProfiles[index]!.transparent) {
+        if (bootstrap) {
+          complete.push({
+            ...source,
+            skipBootstrapTransparent: true
+          });
+          continue;
+        }
         const indirectFirstInstance = this.graphics.device.features.has(
           "indirect-first-instance" as GPUFeatureName
         );
@@ -1648,17 +1655,17 @@ export class GpuNativeMaterialScene {
         diagnostic: this.surfaceDiagnostic,
         bootstrap,
         compact: binKeys.size > 1,
-        clouds: this.clouds,
+        clouds: !bootstrap && this.clouds,
         reflections,
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
         deferredLighting,
-        surfaceWeather: this.surfaceWeather,
-        foliageOptics: foliageOpticsFor(index),
+        surfaceWeather: !bootstrap && this.surfaceWeather,
+        foliageOptics: !bootstrap && foliageOpticsFor(index),
         // Always compiled outside bootstrap (W6 S7): GI on/off only swaps D.
         globalIllumination: !bootstrap,
-        localLights: this.localLights,
+        localLights: !bootstrap && this.localLights,
         localShadows,
         localContactShadows,
         vsmFilter: this.vsmFilter,

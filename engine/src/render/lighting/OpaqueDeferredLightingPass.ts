@@ -1,6 +1,10 @@
 import type { OpaqueDeferredLightingDescriptorProfile } from "../../gpu/AppearanceProgramRegistry.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
+import {
+  PipelineCompilationPriority,
+  PipelineCompilationQueue
+} from "../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
 import { SSSR_WORK_SURFACE_BYTES } from "../reflections/SssrAbi.js";
@@ -39,6 +43,13 @@ import {
 import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sampling.js";
 import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
 import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
+
+export interface OpaqueDeferredPrepareDemand {
+  /** Active local (point/spot/area) light count; omitted prepares all applicable modes. */
+  readonly localLightCount?: number;
+  /** Whether any active local light currently casts shadows; omitted follows profile.localShadows. */
+  readonly localShadowCasters?: boolean;
+}
 
 interface LocalPipelineEntry {
   readonly layouts: readonly GPUBindGroupLayout[];
@@ -185,44 +196,117 @@ export class OpaqueDeferredLightingPass {
     return this.solarLutSampler;
   }
 
-  prepare(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+  private compileComputePipeline(
+    label: string,
+    layouts: readonly GPUBindGroupLayout[],
+    source: string,
+    priority: PipelineCompilationPriority
+  ): Promise<GPUComputePipeline> {
+    return PipelineCompilationQueue.forDevice(this.device).run(
+      async () => {
+        const module = this.device.createShaderModule({ label, code: source });
+        const layout = this.device.createPipelineLayout({ bindGroupLayouts: [...layouts] });
+        return await this.device.createComputePipelineAsync({
+          label,
+          layout,
+          compute: { module, entryPoint: "main" }
+        });
+      },
+      label,
+      priority
+    );
+  }
+
+  prepare(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    demand?: OpaqueDeferredPrepareDemand
+  ): Promise<void> {
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");
     }
-    const jobs: Promise<void>[] = [this.prepareEnv(profile)];
+    const jobs: Promise<void>[] = [this.prepareEnv(profile, PipelineCompilationPriority.Material)];
     if (profile.globalIllumination) {
-      jobs.push(this.prepareHalfResGi());
+      jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
     }
     if (profile.physicalSun && profile.sunShadows) {
       const filter = profile.vsmFilter ?? "stable-pcf";
-      jobs.push(
-        this.prepareSunShadow(filter, profile.bendSss === true),
-        this.prepareEnv({ ...profile, sunShadows: false })
-      );
+      jobs.push(this.prepareSunShadow(filter, profile.bendSss === true, PipelineCompilationPriority.Material));
+      // Secondary fallback variants (when sun shadows or BendSSS toggle off) prewarm in the background
+      // instead of extending the first-frame cold compilation wall.
+      void this.prepareEnv(
+        { ...profile, sunShadows: false },
+        PipelineCompilationPriority.Background
+      ).catch(() => undefined);
       if (profile.bendSss) {
-        jobs.push(this.prepareSunShadow(filter, false));
+        void this.prepareSunShadow(filter, false, PipelineCompilationPriority.Background).catch(
+          () => undefined
+        );
       }
     }
     if (profile.localLights) {
-      jobs.push(this.prepareLocal(profile));
-      jobs.push(
-        this.prepareRestirModeAVrsClassify(),
-        this.prepareRestirModeACoarse({ ...profile, localShadows: false }),
-        this.prepareRestirModeA({ ...profile, localShadows: false }),
-        this.prepareMegaLightsDenoise()
-      );
-      if (profile.localShadows) {
+      const knownCount = demand?.localLightCount;
+      if (knownCount === undefined) {
+        jobs.push(this.prepareLocal(profile, PipelineCompilationPriority.Material));
         jobs.push(
-          this.prepareLocal({ ...profile, localShadows: false }),
-          this.prepareRestirModeBInitial(),
-          this.prepareRestirModeBSpatial(profile)
+          this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material),
+          this.prepareRestirModeACoarse(
+            { ...profile, localShadows: false },
+            PipelineCompilationPriority.Material
+          ),
+          this.prepareRestirModeA(
+            { ...profile, localShadows: false },
+            PipelineCompilationPriority.Material
+          ),
+          this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
         );
+        if (profile.localShadows) {
+          jobs.push(
+            this.prepareLocal({ ...profile, localShadows: false }, PipelineCompilationPriority.Material),
+            this.prepareRestirModeBInitial(PipelineCompilationPriority.Material),
+            this.prepareRestirModeBSpatial(profile, PipelineCompilationPriority.Material)
+          );
+        }
+      } else if (knownCount > 0) {
+        const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
+        if (knownCount <= RESTIR_DI_DIRECT_MAX_LIGHTS) {
+          jobs.push(
+            this.prepareLocal(
+              { ...profile, localShadows: hasLocalShadows },
+              PipelineCompilationPriority.Material
+            )
+          );
+        } else if (hasLocalShadows || knownCount > RESTIR_DI_MODE_A_MAX_LIGHTS) {
+          jobs.push(
+            this.prepareRestirModeBInitial(PipelineCompilationPriority.Material),
+            this.prepareRestirModeBSpatial(
+              { ...profile, localShadows: hasLocalShadows },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
+          );
+        } else {
+          jobs.push(
+            this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material),
+            this.prepareRestirModeACoarse(
+              { ...profile, localShadows: false },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareRestirModeA(
+              { ...profile, localShadows: false },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
+          );
+        }
       }
     }
     return Promise.all(jobs).then(() => undefined);
   }
 
-  private prepareLocal(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+  private prepareLocal(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     const key = localProfileKey(profile);
     const existing = this.localPipelines.get(key);
     if (existing !== undefined) {
@@ -233,41 +317,58 @@ export class OpaqueDeferredLightingPass {
       layouts,
       ready: Promise.resolve()
     };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: `Opaque deferred local/${key}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      `Opaque deferred local/${key}`,
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.localPipelines.get(key) === entry) {
+          this.localPipelines.delete(key);
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.localPipelines.set(key, entry);
     return ready;
   }
 
-  private prepareRestirModeAVrsClassify(): Promise<void> {
+  private prepareRestirModeAVrsClassify(
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     if (this.restirModeAVrsClassifyPipeline !== null) {
       return this.restirModeAVrsClassifyPipeline.ready;
     }
     const { layouts, source } = this.buildRestirModeAVrsClassifyResources();
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: "Opaque deferred ReSTIR Mode A VRS classify",
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      "Opaque deferred ReSTIR Mode A VRS classify",
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.restirModeAVrsClassifyPipeline === entry) {
+          this.restirModeAVrsClassifyPipeline = null;
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.restirModeAVrsClassifyPipeline = entry;
     return ready;
   }
 
-  private prepareRestirModeACoarse(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+  private prepareRestirModeACoarse(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
@@ -278,21 +379,30 @@ export class OpaqueDeferredLightingPass {
     }
     const { layouts, source } = this.buildRestirModeAResources(modeAProfile, true);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: `Opaque deferred ReSTIR Mode A coarse/${key}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      `Opaque deferred ReSTIR Mode A coarse/${key}`,
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.restirModeACoarsePipelines.get(key) === entry) {
+          this.restirModeACoarsePipelines.delete(key);
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.restirModeACoarsePipelines.set(key, entry);
     return ready;
   }
 
-  private prepareRestirModeA(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+  private prepareRestirModeA(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
@@ -303,41 +413,58 @@ export class OpaqueDeferredLightingPass {
     }
     const { layouts, source } = this.buildRestirModeAResources(modeAProfile, false);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: `Opaque deferred ReSTIR Mode A fine/${key}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      `Opaque deferred ReSTIR Mode A fine/${key}`,
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.restirModeAPipelines.get(key) === entry) {
+          this.restirModeAPipelines.delete(key);
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.restirModeAPipelines.set(key, entry);
     return ready;
   }
 
-  private prepareRestirModeBInitial(): Promise<void> {
+  private prepareRestirModeBInitial(
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     if (this.restirModeBInitialPipeline !== null) {
       return this.restirModeBInitialPipeline.ready;
     }
     const { layouts, source } = this.buildRestirModeBInitialResources();
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: "Opaque deferred ReSTIR Mode B initial",
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      "Opaque deferred ReSTIR Mode B initial",
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.restirModeBInitialPipeline === entry) {
+          this.restirModeBInitialPipeline = null;
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.restirModeBInitialPipeline = entry;
     return ready;
   }
 
-  private prepareRestirModeBSpatial(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+  private prepareRestirModeBSpatial(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     const key = localProfileKey(profile);
     const existing = this.restirModeBSpatialPipelines.get(key);
     if (existing !== undefined) {
@@ -345,14 +472,20 @@ export class OpaqueDeferredLightingPass {
     }
     const { layouts, source } = this.buildRestirModeBSpatialResources(profile);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: `Opaque deferred ReSTIR Mode B spatial/${key}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      `Opaque deferred ReSTIR Mode B spatial/${key}`,
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.restirModeBSpatialPipelines.get(key) === entry) {
+          this.restirModeBSpatialPipelines.delete(key);
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.restirModeBSpatialPipelines.set(key, entry);
@@ -772,20 +905,28 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private prepareMegaLightsDenoise(): Promise<void> {
+  private prepareMegaLightsDenoise(
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     if (this.megaLightsDenoisePipeline !== null) {
       return this.megaLightsDenoisePipeline.ready;
     }
     const { layouts, source } = this.buildMegaLightsDenoiseResources();
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: "Opaque deferred MegaLights ReBLUR-lite denoise",
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      "Opaque deferred MegaLights ReBLUR-lite denoise",
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.megaLightsDenoisePipeline === entry) {
+          this.megaLightsDenoisePipeline = null;
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.megaLightsDenoisePipeline = entry;
@@ -955,7 +1096,8 @@ export class OpaqueDeferredLightingPass {
 
   private prepareSunShadow(
     vsmFilter: "point" | "stable-pcf" | "soft-pcss",
-    bendSss: boolean
+    bendSss: boolean,
+    priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
     const key = sunShadowProfileKey(vsmFilter, bendSss);
     const existing = this.sunShadowPipelines.get(key);
@@ -967,14 +1109,20 @@ export class OpaqueDeferredLightingPass {
       layouts,
       ready: Promise.resolve()
     };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: `Opaque deferred sun-shadow/${key}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      `Opaque deferred sun-shadow/${key}`,
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.sunShadowPipelines.get(key) === entry) {
+          this.sunShadowPipelines.delete(key);
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.sunShadowPipelines.set(key, entry);
@@ -1104,20 +1252,26 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private prepareHalfResGi(): Promise<void> {
+  private prepareHalfResGi(priority = PipelineCompilationPriority.Normal): Promise<void> {
     if (this.halfResGiPipeline !== null) {
       return this.halfResGiPipeline.ready;
     }
     const { layouts, source } = this.buildHalfResGiResources();
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: "Opaque deferred/GI half-res resolve/f32",
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      "Opaque deferred/GI half-res resolve/f32",
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.halfResGiPipeline === entry) {
+          this.halfResGiPipeline = null;
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.halfResGiPipeline = entry;
@@ -1220,7 +1374,10 @@ export class OpaqueDeferredLightingPass {
     }
   }
 
-  private prepareEnv(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+  private prepareEnv(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
     const key = envProfileKey(profile);
     const existing = this.envPipelines.get(key);
     if (existing !== undefined) {
@@ -1231,14 +1388,20 @@ export class OpaqueDeferredLightingPass {
       layouts,
       ready: Promise.resolve()
     };
-    const ready = this.device
-      .createComputePipelineAsync({
-        label: `Opaque deferred env-gi/${key}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      })
+    const ready = this.compileComputePipeline(
+      `Opaque deferred env-gi/${key}`,
+      layouts,
+      source,
+      priority
+    )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.envPipelines.get(key) === entry) {
+          this.envPipelines.delete(key);
+        }
+        throw error;
       });
     Object.assign(entry, { ready });
     this.envPipelines.set(key, entry);
