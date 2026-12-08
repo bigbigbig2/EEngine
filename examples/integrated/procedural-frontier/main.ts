@@ -31,6 +31,7 @@ import {
   OrbitControls,
   PerspectiveCamera,
   PointLight,
+  type PostProcessSettingsUpdate,
   type PrebakedOctahedralImpostorLayer,
   type RenderDebugView,
   Renderer,
@@ -38,6 +39,7 @@ import {
   SpotLight,
   type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS,
+  type WeatherPhysicalOverrides,
   type WeatherPresetId,
   snapshotAppearanceTexture
 } from "../../../engine/src/index.ts";
@@ -63,7 +65,7 @@ type FrontierWeatherId =
   | "lightRain"
   | "storm"
   | "moonlitNight"
-  | "heavySnow";
+  | "blizzard";
 type FrontierQualityTier = "balanced" | "ultra";
 type FrontierLightMode = "auto" | "on" | "off";
 type NavMode = "orbit" | "walk";
@@ -228,95 +230,657 @@ interface WeatherMeta {
   readonly id: FrontierWeatherId;
   readonly label: string;
   readonly timeOfDay: number;
-  readonly cloudCoverage?: number;
+  readonly sunOverride: {
+    readonly sunAzimuthDeg: number;
+    readonly sunElevationDeg: number;
+    readonly moonAzimuthDeg?: number;
+    readonly moonElevationDeg?: number;
+  };
   readonly cloudsEnabled: boolean;
+  readonly cloudCoverage: number;
+  readonly cirrusCoverage: number;
+  readonly hazeTurbidity: number;
   readonly fogEnabled: boolean;
+  readonly froxelEnabled: boolean;
+  readonly fogDensity: number;
   readonly lightShaftsEnabled: boolean;
-  readonly wetnessOverride?: number;
-  readonly puddleOverride?: number;
-  readonly snowOverride?: number;
-  readonly lightScale: number;
+  readonly precipitationEnabled: boolean;
+  readonly precipitationType: "rain" | "snow";
+  readonly precipitationIntensity?: number;
+  readonly dropletSize?: number;
+  readonly streakLength?: number;
+  readonly lightningEnabled: boolean;
+  readonly lightningFrequency?: number;
+  readonly windSpeed: number;
+  readonly windDirectionDeg: number;
+  readonly wetness: number;
+  readonly puddleLevel: number;
+  readonly snowAccumulation: number;
+  readonly skyIblScale: number;
+  readonly sssrEnabled: boolean;
+  readonly sssrMaxRoughness: number;
+  readonly sssrRoughnessFadeEnd: number;
+  readonly sssrStrength: number;
+  readonly exposureKey: readonly [keyValue: number, speedUp: number, speedDown: number];
+  readonly exteriorLightScale: number;
+  readonly interiorLightScale: number;
+  readonly overrides: WeatherPhysicalOverrides;
+  readonly postProcess: PostProcessSettingsUpdate;
 }
 
 const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
   fairCumulus: {
     id: "fairCumulus",
-    label: "1 · 高山斜阳林谷（默认）",
-    timeOfDay: 16.75,
-    cloudCoverage: 0.28,
+    label: "1 · 太平洋西北黄金斜阳（默认）",
+    timeOfDay: 15.8,
+    // 3/4 Rembrandt cross-key clearing the western pine canopy: crisp sunlit brick & dappled foreground shadows
+    sunOverride: { sunAzimuthDeg: 298, sunElevationDeg: 26.0 },
     cloudsEnabled: true,
-    fogEnabled: false,
+    cloudCoverage: 0.46,
+    cirrusCoverage: 0.38,
+    hazeTurbidity: 1.25,
+    fogEnabled: true,
+    froxelEnabled: false,
+    fogDensity: 0.48,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.14,
-    puddleOverride: 0.0,
-    lightScale: 0.25
+    precipitationEnabled: false,
+    precipitationType: "rain",
+    lightningEnabled: false,
+    windSpeed: 4.5,
+    windDirectionDeg: 48,
+    wetness: 0.08,
+    puddleLevel: 0.0,
+    snowAccumulation: 0.0,
+    skyIblScale: 0.80,
+    sssrEnabled: false,
+    sssrMaxRoughness: 0.40,
+    sssrRoughnessFadeEnd: 0.32,
+    sssrStrength: 0.80,
+    exposureKey: [0.28, 6.0, 7.0],
+    exteriorLightScale: 0.0,
+    interiorLightScale: 0.22,
+    overrides: {
+      sunStrength: 3.65,
+      skyLuminanceScale: 1.85,
+      fog: {
+        startDistance: 20,
+        baseHeight: 6,
+        heightFalloff: 0.028,
+        secondDensity: 0.46,
+        froxelMaxDistance: 220,
+        shadows: false,
+        localLighting: false,
+        noiseStrength: 0.06,
+        skyContribution: 0.90,
+        g: 0.64,
+        inscatterColor: [1.0, 0.88, 0.72]
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: 0.03,
+        tint: 0.0,
+        contrast: 1.05,
+        vibrance: 1.02,
+        saturation: 0.96,
+        shadows: [0.94, 0.98, 1.05],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.04, 1.01, 0.95]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.24,
+        threshold: 2.0,
+        knee: 0.84,
+        radius: 0.62,
+        maxLuminanceCap: 6.5
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.84,
+        shadowContrast: 0.82,
+        detailStrength: 1.14
+      },
+      filmFinish: {
+        rcasSharpness: 0.22,
+        vignetteIntensity: 0.16,
+        dithering: true
+      }
+    }
   },
   morningMist: {
     id: "morningMist",
-    label: "2 · 太平洋西北破晓金雾",
-    timeOfDay: 7.45,
+    label: "2 · 破晓林海金雾与圣光",
+    timeOfDay: 7.35,
+    // Low golden dawn key perched behind the East fir ridge & watchtower lattice for volumetric god-rays
+    sunOverride: { sunAzimuthDeg: 136, sunElevationDeg: 10.5 },
     cloudsEnabled: true,
+    cloudCoverage: 0.44,
+    cirrusCoverage: 0.42,
+    hazeTurbidity: 1.45,
     fogEnabled: true,
+    froxelEnabled: true,
+    fogDensity: 1.35,
     lightShaftsEnabled: true,
-    wetnessOverride: 0.36,
-    puddleOverride: 0.04,
-    lightScale: 0.68
+    precipitationEnabled: false,
+    precipitationType: "rain",
+    lightningEnabled: false,
+    windSpeed: 4.0,
+    windDirectionDeg: 36,
+    wetness: 0.44,
+    puddleLevel: 0.08,
+    snowAccumulation: 0.0,
+    skyIblScale: 0.74,
+    sssrEnabled: true,
+    sssrMaxRoughness: 0.46,
+    sssrRoughnessFadeEnd: 0.38,
+    sssrStrength: 0.84,
+    exposureKey: [0.27, 5.8, 6.8],
+    exteriorLightScale: 0.18,
+    interiorLightScale: 0.75,
+    overrides: {
+      sunStrength: 3.70,
+      skyLuminanceScale: 1.75,
+      fog: {
+        startDistance: 10,
+        baseHeight: 22,
+        heightFalloff: 0.032,
+        secondBaseHeight: 5.5,
+        secondHeightFalloff: 0.14,
+        secondDensity: 2.1,
+        froxelMaxDistance: 180,
+        shadows: true,
+        localLighting: false,
+        noiseStrength: 0.24,
+        noiseScale: 0.024,
+        skyContribution: 0.85,
+        g: 0.78,
+        inscatterColor: [1.0, 0.84, 0.56],
+        inscatterExponent: 8.5
+      },
+      lightShafts: {
+        intensity: 0.36,
+        decay: 0.95,
+        density: 0.86
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: 0.07,
+        tint: 0.0,
+        contrast: 1.05,
+        vibrance: 1.08,
+        saturation: 1.02,
+        shadows: [0.92, 0.97, 1.07],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.06, 1.00, 0.90]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.32,
+        threshold: 1.55,
+        knee: 0.82,
+        radius: 0.70,
+        maxLuminanceCap: 7.0
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.82,
+        shadowContrast: 0.82,
+        detailStrength: 1.12
+      },
+      filmFinish: {
+        rcasSharpness: 0.20,
+        vignetteIntensity: 0.18,
+        dithering: true
+      }
+    }
   },
   goldenDusk: {
     id: "goldenDusk",
-    label: "3 · 暮光林谷与前哨暖灯",
-    timeOfDay: 18.08,
+    label: "3 · 血色余晖暮光前哨",
+    timeOfDay: 17.35,
+    // True pre-sunset molten gold rim behind the left ridge + warm outpost practicals igniting
+    sunOverride: { sunAzimuthDeg: 218, sunElevationDeg: 7.2 },
     cloudsEnabled: true,
+    cloudCoverage: 0.54,
+    cirrusCoverage: 0.48,
+    hazeTurbidity: 1.65,
     fogEnabled: true,
+    froxelEnabled: true,
+    fogDensity: 1.15,
     lightShaftsEnabled: true,
-    wetnessOverride: 0.32,
-    puddleOverride: 0.06,
-    lightScale: 0.95
+    precipitationEnabled: false,
+    precipitationType: "rain",
+    lightningEnabled: false,
+    windSpeed: 5.0,
+    windDirectionDeg: 55,
+    wetness: 0.20,
+    puddleLevel: 0.02,
+    snowAccumulation: 0.0,
+    skyIblScale: 0.74,
+    sssrEnabled: true,
+    sssrMaxRoughness: 0.36,
+    sssrRoughnessFadeEnd: 0.28,
+    sssrStrength: 0.78,
+    exposureKey: [0.25, 5.5, 6.5],
+    exteriorLightScale: 0.54,
+    interiorLightScale: 1.15,
+    overrides: {
+      sunStrength: 3.25,
+      skyLuminanceScale: 1.95,
+      fog: {
+        startDistance: 12,
+        baseHeight: 24,
+        heightFalloff: 0.028,
+        secondBaseHeight: 6.0,
+        secondHeightFalloff: 0.12,
+        secondDensity: 1.55,
+        froxelMaxDistance: 165,
+        shadows: true,
+        localLighting: true,
+        noiseStrength: 0.20,
+        skyContribution: 0.78,
+        g: 0.78,
+        inscatterColor: [1.0, 0.68, 0.38],
+        inscatterExponent: 9.0
+      },
+      lightShafts: {
+        intensity: 0.34,
+        decay: 0.95,
+        density: 0.84
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: 0.08,
+        tint: 0.02,
+        contrast: 1.06,
+        vibrance: 1.04,
+        saturation: 0.98,
+        shadows: [0.94, 0.95, 1.06],
+        midtones: [1.0, 0.99, 0.98],
+        highlights: [1.06, 0.99, 0.90]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.32,
+        threshold: 1.45,
+        knee: 0.80,
+        radius: 0.70,
+        maxLuminanceCap: 7.5
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.82,
+        shadowContrast: 0.78,
+        detailStrength: 1.12
+      },
+      filmFinish: {
+        rcasSharpness: 0.22,
+        vignetteIntensity: 0.22,
+        dithering: true
+      }
+    }
   },
   lightRain: {
     id: "lightRain",
-    label: "4 · 细雨湿润镜面反射",
-    timeOfDay: 14.0,
+    label: "4 · 西雅图阴雨与镜面停机坪",
+    timeOfDay: 14.2,
+    // Suppress direct sun to 9% and raise overcast sky dome so wet puddles & SSSR mirror reflections shine without fake hard sunny shadows
+    sunOverride: { sunAzimuthDeg: 275, sunElevationDeg: 44.0 },
     cloudsEnabled: true,
+    cloudCoverage: 0.88,
+    cirrusCoverage: 0.55,
+    hazeTurbidity: 3.2,
     fogEnabled: true,
+    froxelEnabled: false,
+    fogDensity: 1.15,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.90,
-    puddleOverride: 0.62,
-    lightScale: 0.90
+    precipitationEnabled: true,
+    precipitationType: "rain",
+    precipitationIntensity: 0.68,
+    dropletSize: 0.88,
+    streakLength: 1.02,
+    lightningEnabled: false,
+    windSpeed: 7.8,
+    windDirectionDeg: 95,
+    wetness: 0.94,
+    puddleLevel: 0.58,
+    snowAccumulation: 0.0,
+    skyIblScale: 1.04,
+    sssrEnabled: true,
+    sssrMaxRoughness: 0.58,
+    sssrRoughnessFadeEnd: 0.50,
+    sssrStrength: 0.96,
+    exposureKey: [0.26, 6.0, 7.0],
+    exteriorLightScale: 0.24,
+    interiorLightScale: 1.10,
+    overrides: {
+      sunStrength: 0.09,
+      skyLuminanceScale: 13.5,
+      fog: {
+        startDistance: 10,
+        baseHeight: 20,
+        heightFalloff: 0.030,
+        secondBaseHeight: 6.0,
+        secondHeightFalloff: 0.10,
+        secondDensity: 1.65,
+        froxelMaxDistance: 145,
+        shadows: false,
+        localLighting: false,
+        noiseStrength: 0.10,
+        skyContribution: 0.90,
+        g: 0.45
+      },
+      surface: {
+        rippleIntensity: 0.86
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: -0.07,
+        tint: 0.01,
+        contrast: 1.08,
+        vibrance: 1.00,
+        saturation: 0.94,
+        shadows: [0.94, 0.99, 1.04],
+        midtones: [0.99, 1.00, 1.01],
+        highlights: [0.98, 1.01, 1.02]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.26,
+        threshold: 1.55,
+        knee: 0.80,
+        radius: 0.66,
+        maxLuminanceCap: 6.5
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.82,
+        shadowContrast: 0.80,
+        detailStrength: 1.12
+      },
+      filmFinish: {
+        rcasSharpness: 0.22,
+        vignetteIntensity: 0.20,
+        dithering: true
+      }
+    }
   },
   storm: {
     id: "storm",
-    label: "5 · 林海雷暴警戒",
-    timeOfDay: 17.2,
+    label: "5 · 雷暴暗夜与探照光锥",
+    timeOfDay: 21.2,
+    // Alan Wake 2 storm night: pouring rain + lightning + Froxel localLighting volumetric searchlight cones
+    sunOverride: { sunAzimuthDeg: 295, sunElevationDeg: -3.5 },
     cloudsEnabled: true,
+    cloudCoverage: 0.92,
+    cirrusCoverage: 0.50,
+    hazeTurbidity: 2.8,
     fogEnabled: true,
+    froxelEnabled: true,
+    fogDensity: 1.85,
     lightShaftsEnabled: false,
-    wetnessOverride: 1.0,
-    puddleOverride: 0.78,
-    lightScale: 1.2
+    precipitationEnabled: true,
+    precipitationType: "rain",
+    precipitationIntensity: 0.92,
+    dropletSize: 0.96,
+    streakLength: 1.18,
+    lightningEnabled: true,
+    lightningFrequency: 0.55,
+    windSpeed: 11.5,
+    windDirectionDeg: 108,
+    wetness: 1.0,
+    puddleLevel: 0.88,
+    snowAccumulation: 0.0,
+    skyIblScale: 0.50,
+    sssrEnabled: true,
+    sssrMaxRoughness: 0.58,
+    sssrRoughnessFadeEnd: 0.50,
+    sssrStrength: 1.0,
+    exposureKey: [0.22, 5.5, 6.5],
+    exteriorLightScale: 1.05,
+    interiorLightScale: 1.35,
+    overrides: {
+      sunStrength: 0.05,
+      skyLuminanceScale: 1.05,
+      fog: {
+        startDistance: 4.5,
+        baseHeight: 16,
+        heightFalloff: 0.045,
+        secondBaseHeight: 5.5,
+        secondHeightFalloff: 0.18,
+        secondDensity: 2.35,
+        froxelMaxDistance: 105,
+        shadows: false,
+        localLighting: true,
+        noiseStrength: 0.16,
+        noiseScale: 0.030,
+        skyContribution: 0.10,
+        g: 0.60
+      },
+      surface: {
+        rippleIntensity: 1.0
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: -0.09,
+        tint: 0.0,
+        contrast: 1.09,
+        vibrance: 1.06,
+        saturation: 1.00,
+        shadows: [0.90, 0.97, 1.08],
+        midtones: [0.98, 1.0, 1.02],
+        highlights: [1.04, 1.00, 0.95]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.38,
+        threshold: 1.30,
+        knee: 0.78,
+        radius: 0.76,
+        maxLuminanceCap: 8.0
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.80,
+        shadowContrast: 0.80,
+        detailStrength: 1.12
+      },
+      filmFinish: {
+        rcasSharpness: 0.22,
+        vignetteIntensity: 0.26,
+        dithering: true
+      }
+    }
   },
   moonlitNight: {
     id: "moonlitNight",
-    label: "6 · 深夜探照灯警戒",
-    timeOfDay: 22.8,
+    label: "6 · 蓝调月夜警戒哨站",
+    timeOfDay: 22.4,
+    // Deep steel-blue twilight + lunar rim over firs + Froxel volumetric warm-amber vs cool-searchlight cones
+    sunOverride: { sunAzimuthDeg: 310, sunElevationDeg: -3.2, moonAzimuthDeg: 135, moonElevationDeg: 28 },
     cloudsEnabled: true,
+    cloudCoverage: 0.26,
+    cirrusCoverage: 0.22,
+    hazeTurbidity: 1.25,
     fogEnabled: true,
+    froxelEnabled: true,
+    fogDensity: 1.75,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.45,
-    puddleOverride: 0.20,
-    lightScale: 1.45
+    precipitationEnabled: false,
+    precipitationType: "rain",
+    lightningEnabled: false,
+    windSpeed: 3.8,
+    windDirectionDeg: 52,
+    wetness: 0.26,
+    puddleLevel: 0.06,
+    snowAccumulation: 0.0,
+    skyIblScale: 0.68,
+    sssrEnabled: true,
+    sssrMaxRoughness: 0.42,
+    sssrRoughnessFadeEnd: 0.34,
+    sssrStrength: 0.82,
+    exposureKey: [0.22, 5.5, 6.5],
+    exteriorLightScale: 0.90,
+    interiorLightScale: 1.40,
+    overrides: {
+      sunStrength: 0.44,
+      skyLuminanceScale: 1.02,
+      fog: {
+        startDistance: 5.0,
+        baseHeight: 18,
+        heightFalloff: 0.040,
+        secondBaseHeight: 5.5,
+        secondHeightFalloff: 0.19,
+        secondDensity: 2.05,
+        froxelMaxDistance: 110,
+        shadows: false,
+        localLighting: true,
+        noiseStrength: 0.14,
+        noiseScale: 0.028,
+        skyContribution: 0.12,
+        g: 0.58
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: -0.07,
+        tint: 0.0,
+        contrast: 1.07,
+        vibrance: 1.08,
+        saturation: 1.02,
+        shadows: [0.89, 0.96, 1.10],
+        midtones: [0.98, 1.0, 1.02],
+        highlights: [1.06, 1.00, 0.92]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.38,
+        threshold: 1.35,
+        knee: 0.78,
+        radius: 0.76,
+        maxLuminanceCap: 8.0
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.80,
+        shadowContrast: 0.80,
+        detailStrength: 1.12
+      },
+      filmFinish: {
+        rcasSharpness: 0.22,
+        vignetteIntensity: 0.26,
+        dithering: true
+      }
+    }
   },
-  heavySnow: {
-    id: "heavySnow",
-    label: "7 · 高山暴雪银装",
-    timeOfDay: 13.5,
+  blizzard: {
+    id: "blizzard",
+    label: "7 · 育空暴雪暖灯庇护所",
+    timeOfDay: 13.8,
+    // Arctic diffused snow sky + heavy drifting snow + warm 2500K outpost lights creating ice-vs-fire shelter storytelling
+    sunOverride: { sunAzimuthDeg: 270, sunElevationDeg: 24.0 },
     cloudsEnabled: true,
+    cloudCoverage: 0.92,
+    cirrusCoverage: 0.60,
+    hazeTurbidity: 2.6,
     fogEnabled: true,
+    froxelEnabled: true,
+    fogDensity: 1.55,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.20,
-    puddleOverride: 0.0,
-    snowOverride: 0.85,
-    lightScale: 0.85
+    precipitationEnabled: true,
+    precipitationType: "snow",
+    precipitationIntensity: 0.55,
+    dropletSize: 0.68,
+    streakLength: 0.62,
+    lightningEnabled: false,
+    windSpeed: 8.5,
+    windDirectionDeg: 78,
+    wetness: 0.16,
+    puddleLevel: 0.0,
+    snowAccumulation: 0.90,
+    skyIblScale: 1.04,
+    sssrEnabled: false,
+    sssrMaxRoughness: 0.44,
+    sssrRoughnessFadeEnd: 0.36,
+    sssrStrength: 0.80,
+    exposureKey: [0.25, 5.8, 6.8],
+    exteriorLightScale: 0.85,
+    interiorLightScale: 1.35,
+    overrides: {
+      sunStrength: 0.26,
+      skyLuminanceScale: 9.5,
+      fog: {
+        startDistance: 8.0,
+        baseHeight: 22,
+        heightFalloff: 0.032,
+        secondBaseHeight: 6.5,
+        secondHeightFalloff: 0.12,
+        secondDensity: 1.95,
+        froxelMaxDistance: 130,
+        shadows: false,
+        localLighting: true,
+        noiseStrength: 0.16,
+        skyContribution: 0.85,
+        g: 0.52
+      }
+    },
+    postProcess: {
+      colorGrading: {
+        toneMapping: "engine",
+        exposureOffsetEv: 0.0,
+        temperature: -0.10,
+        tint: 0.0,
+        contrast: 1.06,
+        vibrance: 1.04,
+        saturation: 0.96,
+        shadows: [0.90, 0.97, 1.09],
+        midtones: [0.98, 1.00, 1.02],
+        highlights: [1.04, 1.01, 0.96]
+      },
+      bloom: {
+        enabled: true,
+        mode: "scatter",
+        intensity: 0.30,
+        threshold: 1.50,
+        knee: 0.82,
+        radius: 0.68,
+        maxLuminanceCap: 7.0
+      },
+      localExposure: {
+        enabled: true,
+        highlightContrast: 0.82,
+        shadowContrast: 0.82,
+        detailStrength: 1.10
+      },
+      filmFinish: {
+        rcasSharpness: 0.20,
+        vignetteIntensity: 0.20,
+        dithering: true
+      }
+    }
   }
 };
 
@@ -366,7 +930,12 @@ let weatherPanelCtrl: WeatherPanelController | undefined;
 const abort = new AbortController();
 const errors: string[] = [];
 const foliageMaterials = new Set<StandardMaterial>();
-const mountedLights: { light: PointLight | SpotLight; baseIntensity: number; baseShadow: boolean }[] = [];
+const mountedLights: {
+  light: PointLight | SpotLight;
+  baseIntensity: number;
+  baseShadow: boolean;
+  role: "exterior" | "interior";
+}[] = [];
 
 const gcGroups: Record<
   GroundCoverGroupKey,
@@ -416,7 +985,7 @@ let liveGrassSeed = 7429;
 let liveMeadowDensity = 1.0;
 let liveFernDensity = 1.0;
 let liveMossDensity = 1.0;
-let needleTranslucencyWeight = 0.54;
+let needleTranslucencyWeight = 0.64;
 let gcDistanceScale = 1.0;
 let gcDensityScale = 1.0;
 
@@ -601,21 +1170,22 @@ function updateViewportSize(): void {
 
 function syncLocalLightsWithWeather(): void {
   const meta = FRONTIER_WEATHERS[selectedWeather];
-  let scale = 0;
+  let extScale = 0;
+  let intScale = 0;
   if (localLightMode === "off") {
-    scale = 0;
+    extScale = 0;
+    intScale = 0;
   } else if (localLightMode === "on") {
-    scale = Math.max(1.0, meta.lightScale) * localLightMultiplier;
+    extScale = Math.max(0.95, meta.exteriorLightScale) * localLightMultiplier;
+    intScale = Math.max(1.15, meta.interiorLightScale) * localLightMultiplier;
   } else {
-    const snap = scene.weather.snapshot();
-    const elev = snap.astronomy.sunElevationDeg;
-    const autoBase =
-      elev < 2 ? 1.45 : elev < 10 ? 1.05 : elev < 22 ? 0.55 : meta.lightScale;
-    scale = autoBase * localLightMultiplier;
+    extScale = meta.exteriorLightScale * localLightMultiplier;
+    intScale = meta.interiorLightScale * localLightMultiplier;
   }
   for (const item of mountedLights) {
+    const scale = item.role === "interior" ? intScale : extScale;
     item.light.intensity = item.baseIntensity * scale;
-    item.light.casts_shadow = localLightShadowsEnabled && item.baseShadow && scale > 0.01;
+    item.light.casts_shadow = localLightShadowsEnabled && item.baseShadow && scale > 0.05;
   }
 }
 
@@ -661,26 +1231,30 @@ function applyQualityTier(tier: FrontierQualityTier): void {
   activeQualityTier = tier;
   if (!renderer) return;
   const isUltra = tier === "ultra";
-  const scale = isUltra ? 1.0 : 0.85;
+  const meta = FRONTIER_WEATHERS[selectedWeather];
+  const scale = isUltra ? 1.0 : 0.80;
   renderer.fsr3_enabled = true;
   renderer.temporal_jitter_enabled = true;
   renderer.setResolutionScale(scale);
-  renderer.packed_visibility_sse_threshold = isUltra ? 1.5 : 2.4;
+  renderer.packed_visibility_sse_threshold = isUltra ? 1.5 : 2.2;
   renderer.setVsmSettings({
     filterMode: isUltra ? "soft-pcss" : "stable-pcf",
     localShadowFilterMode: isUltra ? "soft-pcss" : "stable-pcf",
-    shadowLodErrorTexels: isUltra ? 2.0 : 3.5,
+    shadowLodErrorTexels: isUltra ? 2.0 : 3.2,
     dirtyPageBudget: isUltra ? 48 : 32
   });
+  const sssrOn = isUltra ? true : meta.sssrEnabled;
   renderer.setScreenSpaceReflectionsSettings({
-    enabled: true,
+    enabled: sssrOn,
     reflectionResolution: isUltra ? "full-rate" : "low-rate",
-    strength: 0.78,
-    maxRoughness: 0.48
+    strength: meta.sssrStrength,
+    maxRoughness: meta.sssrMaxRoughness,
+    roughnessFadeEnd: meta.sssrRoughnessFadeEnd
   });
   renderer.setGlobalIlluminationSettings({
-    enabled: isUltra,
-    profile: isUltra ? "quality" : "performance"
+    enabled: query.get("gi") !== "0",
+    profile: isUltra ? "quality" : "performance",
+    contactOcclusion: 0.5
   });
   renderer.invalidateTemporalHistory();
   panel.invalidate();
@@ -697,7 +1271,9 @@ function resolveWeatherId(raw: string | null): FrontierWeatherId {
     dusk: "goldenDusk",
     rain: "lightRain",
     night: "moonlitNight",
-    snow: "heavySnow"
+    snow: "blizzard",
+    heavysnow: "blizzard",
+    snowfall: "blizzard"
   };
   return alias[raw.toLowerCase()] ?? "morningMist";
 }
@@ -709,10 +1285,8 @@ function setWeather(id: FrontierWeatherId): void {
   const cloudsOverride = query.get("clouds");
   const fogEnabled = fogOverride === "1" ? true : fogOverride === "0" ? false : meta.fogEnabled;
   const cloudsEnabled = cloudsOverride === "1" ? true : cloudsOverride === "0" ? false : meta.cloudsEnabled;
-  const isSnow = id === "heavySnow";
-  const isRain = id === "lightRain" || id === "storm";
 
-  // Pacific Northwest Cascade latitude (~47°N), dramatic oblique side-key lighting across station & fir ridges
+  // Pacific Northwest Cascade latitude (~47°N)
   scene.weather.setAstronomy({
     latitudeDeg: 47,
     dayOfYear: 268,
@@ -721,34 +1295,45 @@ function setWeather(id: FrontierWeatherId): void {
   const controlsPatch = {
     cloudsEnabled,
     cloudQuality: "balanced" as const,
+    cloudCoverage: meta.cloudCoverage,
+    cirrusCoverage: meta.cirrusCoverage,
+    hazeTurbidity: meta.hazeTurbidity,
     fogEnabled,
-    froxelEnabled: fogEnabled,
+    froxelEnabled: fogEnabled && meta.froxelEnabled,
     fogQuality: "balanced" as const,
+    fogDensity: meta.fogDensity,
     lightShaftsEnabled: fogEnabled && meta.lightShaftsEnabled,
-    precipitationEnabled: isRain || isSnow,
+    precipitationEnabled: meta.precipitationEnabled,
     precipitationQuality: "balanced" as const,
-    precipitationType: (isSnow ? "snow" : "rain") as "rain" | "snow",
+    precipitationType: meta.precipitationType,
+    ...(meta.precipitationIntensity !== undefined ? { precipitationIntensity: meta.precipitationIntensity } : {}),
+    ...(meta.dropletSize !== undefined ? { dropletSize: meta.dropletSize } : {}),
+    ...(meta.streakLength !== undefined ? { streakLength: meta.streakLength } : {}),
     surfaceWeatherEnabled: true,
-    lightningEnabled: id === "storm",
+    lightningEnabled: meta.lightningEnabled,
+    ...(meta.lightningFrequency !== undefined ? { lightningFrequency: meta.lightningFrequency } : {}),
     exposureHoldEnabled: true,
-    ...(meta.cloudCoverage !== undefined ? { cloudCoverage: meta.cloudCoverage } : {})
+    windSpeed: meta.windSpeed,
+    windDirectionDeg: meta.windDirectionDeg
   };
-  const surfacePatch =
-    meta.wetnessOverride !== undefined || meta.puddleOverride !== undefined || meta.snowOverride !== undefined
-      ? {
-          wetness: meta.wetnessOverride ?? 0,
-          puddleLevel: meta.puddleOverride ?? 0,
-          snowAccumulation: meta.snowOverride ?? 0
-        }
-      : undefined;
+  const surfacePatch = {
+    wetness: meta.wetness,
+    puddleLevel: meta.puddleLevel,
+    snowAccumulation: meta.snowAccumulation
+  };
 
   if (weatherPanelCtrl) {
     weatherPanelCtrl.applyPreset(id as WeatherPresetId, {
-      syncTimeOfDay: true,
+      syncTimeOfDay: false,
       timeOfDay: meta.timeOfDay,
+      sunOverride: {
+        sunAzimuthDeg: meta.sunOverride.sunAzimuthDeg,
+        sunElevationDeg: meta.sunOverride.sunElevationDeg
+      },
       northAzimuthDeg: 28,
       controls: controlsPatch,
-      surface: surfacePatch
+      surface: surfacePatch,
+      overrides: meta.overrides
     });
     scene.weather.configure({ syncFoliageWind: true, timeSpeed: 0 });
   } else {
@@ -759,12 +1344,59 @@ function setWeather(id: FrontierWeatherId): void {
       timeSpeed: 0
     });
     scene.weather.resetLightning();
-    scene.weather.setPreset(id as WeatherPresetId, { syncTimeOfDay: true, syncSurface: true });
+    scene.weather.setPreset(id as WeatherPresetId, { syncTimeOfDay: false, syncSurface: true });
     scene.weather.setTimeOfDay(meta.timeOfDay);
-    if (surfacePatch) {
-      scene.weather.setInertiaState(surfacePatch);
-    }
+    scene.weather.setInertiaState(surfacePatch);
+    scene.weather.setOverrides(meta.overrides);
   }
+  if (meta.sunOverride.moonAzimuthDeg !== undefined || meta.sunOverride.moonElevationDeg !== undefined) {
+    scene.weather.setAstronomy({
+      override: {
+        sunAzimuthDeg: meta.sunOverride.sunAzimuthDeg,
+        sunElevationDeg: meta.sunOverride.sunElevationDeg,
+        moonAzimuthDeg: meta.sunOverride.moonAzimuthDeg,
+        moonElevationDeg: meta.sunOverride.moonElevationDeg
+      }
+    });
+  }
+
+  scene.physical_environment.setSkyIblScale(meta.skyIblScale);
+
+  // Per-mood smart SSSR (active on dewy/wet/rain/night moods; zero wasted cost on dry matte sunlight/snow)
+  if (renderer) {
+    const sssrQuery = query.get("sssr");
+    const sssrOn =
+      sssrQuery === "1"
+        ? true
+        : sssrQuery === "0"
+          ? false
+          : activeQualityTier === "ultra"
+            ? true
+            : meta.sssrEnabled;
+    renderer.setScreenSpaceReflectionsSettings({
+      enabled: sssrOn,
+      reflectionResolution: activeQualityTier === "ultra" ? "full-rate" : "low-rate",
+      strength: meta.sssrStrength,
+      maxRoughness: meta.sssrMaxRoughness,
+      roughnessFadeEnd: meta.sssrRoughnessFadeEnd
+    });
+    const [keyValue, speedUp, speedDown] = meta.exposureKey;
+    renderer.setExposureSettings({ keyValue, speedUp, speedDown });
+  }
+
+  // Per-mood GT7 Filmic color grading + physical scatter bloom + UE5 local exposure + RCAS sharpness
+  scene.postProcess.set(meta.postProcess);
+  if (query.get("bloom") === "0") {
+    scene.postProcess.set({ bloom: { enabled: false } });
+  }
+  if (query.get("localExposure") === "0") {
+    scene.postProcess.set({ localExposure: { enabled: false } });
+  }
+  if (renderer) {
+    renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+    renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
+  }
+
   syncLocalLightsWithWeather();
   renderer?.resetExposure();
   renderer?.invalidateTemporalHistory();
@@ -1254,8 +1886,33 @@ async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: Arr
   });
 }
 
+// Film-grade practical light color-temperature & intensity grading:
+// Warm 2400K-3000K amber/sodium shelter lights contrasting against a cool 5600K watchtower security searchlight
+const CINEMATIC_LIGHT_TUNING: Readonly<
+  Record<
+    string,
+    {
+      readonly color: readonly [number, number, number];
+      readonly intensity: number;
+      readonly role: "exterior" | "interior";
+    }
+  >
+> = {
+  tripod_flood_1: { color: [1.0, 0.72, 0.40], intensity: 40, role: "exterior" },
+  tripod_flood_2: { color: [1.0, 0.62, 0.28], intensity: 34, role: "exterior" },
+  tower_searchlight_apron: { color: [0.76, 0.89, 1.0], intensity: 56, role: "exterior" },
+  garage_security_light: { color: [1.0, 0.62, 0.28], intensity: 11, role: "exterior" },
+  entry_wall_lamp: { color: [1.0, 0.56, 0.22], intensity: 10, role: "exterior" },
+  gate_street_lamp: { color: [1.0, 0.60, 0.24], intensity: 22, role: "exterior" },
+  station_interior_warm: { color: [1.0, 0.66, 0.30], intensity: 32, role: "interior" },
+  tower_cab_interior_warm: { color: [1.0, 0.72, 0.36], intensity: 28, role: "interior" }
+};
+
 function mountPhysicalLights(anchors: readonly LightAnchorSpec[]): void {
   for (const a of anchors) {
+    const tuned = CINEMATIC_LIGHT_TUNING[a.id];
+    const color = tuned?.color ?? a.color;
+    const role = tuned?.role ?? (a.id.includes("interior") ? "interior" : "exterior");
     if (a.type === "spot") {
       const spot = new SpotLight();
       spot.name = a.id;
@@ -1263,29 +1920,30 @@ function mountPhysicalLights(anchors: readonly LightAnchorSpec[]): void {
       if (a.target) {
         spot.lookAt({ x: a.target[0], y: a.target[1], z: a.target[2] });
       }
-      spot.color.set(a.color[0], a.color[1], a.color[2], 1.0);
-      spot.intensity = a.intensity;
+      const baseIntensity = tuned?.intensity ?? a.intensity;
+      spot.color.set(color[0], color[1], color[2], 1.0);
+      spot.intensity = baseIntensity;
       spot.distance = a.range;
       spot.angle = ((a.angleDeg ?? 55) * Math.PI) / 180;
-      spot.penumbra = 0.48;
+      spot.penumbra = 0.56;
       spot.casts_shadow = Boolean(a.castShadow);
       spot.updateMatrices();
       scene.add(spot);
-      mountedLights.push({ light: spot, baseIntensity: a.intensity, baseShadow: Boolean(a.castShadow) });
+      mountedLights.push({ light: spot, baseIntensity, baseShadow: Boolean(a.castShadow), role });
     } else {
       const pt = new PointLight();
       pt.name = a.id;
       const wallOffsetZ = a.id === "entry_wall_lamp" ? 0.55 : a.id === "garage_security_light" ? 0.35 : 0;
       const gainTrim = a.id === "entry_wall_lamp" ? 0.42 : a.id === "garage_security_light" ? 0.58 : 1.0;
-      const finalBase = a.intensity * gainTrim;
+      const finalBase = tuned?.intensity ?? a.intensity * gainTrim;
       pt.position.set(a.pos[0], a.pos[1], a.pos[2] + wallOffsetZ);
-      pt.color.set(a.color[0], a.color[1], a.color[2], 1.0);
+      pt.color.set(color[0], color[1], color[2], 1.0);
       pt.intensity = finalBase;
       pt.distance = a.range;
       pt.casts_shadow = Boolean(a.castShadow);
       pt.updateMatrices();
       scene.add(pt);
-      mountedLights.push({ light: pt, baseIntensity: finalBase, baseShadow: Boolean(a.castShadow) });
+      mountedLights.push({ light: pt, baseIntensity: finalBase, baseShadow: Boolean(a.castShadow), role });
     }
   }
 }
@@ -1457,8 +2115,8 @@ function setupPanel(): void {
     write: (v) => applyQualityTier(v as FrontierQualityTier),
     options: {
       options: {
-        "流畅高帧 (0.85× FSR3 · 默认)": "balanced",
-        "极清全特效 (1.0× FSR3 · 开启 GI · Full SSSR)": "ultra"
+        "流畅高帧 (0.80× FSR3 · Perf GI · 默认)": "balanced",
+        "极清全特效 (1.0× FSR3 · Quality GI · Full SSSR)": "ultra"
       }
     }
   });
@@ -1639,13 +2297,13 @@ function setupPanel(): void {
 
 async function boot(): Promise<void> {
   const initialAo = query.get("ao") !== "0";
-  const initialSssr = query.get("sssr") !== "0";
-  const initialGi = query.get("gi") === "1";
+  const initialSssr = query.get("sssr") === "1";
+  const initialGi = query.get("gi") !== "0";
   const initialFsr3 = query.get("fsr3") !== "0";
-  const initialSse = Number(query.get("sse") ?? "2.4") || 2.4;
+  const initialSse = Number(query.get("sse") ?? "2.2") || 2.2;
 
-  const rawScale = Number(query.get("scale") ?? "0.85");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.85;
+  const rawScale = Number(query.get("scale") ?? "0.80");
+  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.80;
 
   renderer = new Renderer({
     autoExposure: true,
@@ -1670,10 +2328,12 @@ async function boot(): Promise<void> {
       strength: 1.0,
       radiusMeters: 1.25
     },
-    screenSpaceReflections: { enabled: initialSssr, strength: 0.78, maxRoughness: 0.48 },
+    screenSpaceReflections: { enabled: initialSssr, strength: 0.92, maxRoughness: 0.56, roughnessFadeEnd: 0.48 },
     globalIllumination: {
       ...globalIlluminationSettings,
-      enabled: initialGi
+      enabled: initialGi,
+      profile: "performance",
+      contactOcclusion: 0.5
     },
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
@@ -1715,39 +2375,16 @@ async function boot(): Promise<void> {
 
   updateViewportSize();
 
-  // Filmic AAA Pacific Northwest color grading (EEngine GT7 Filmic + Local Exposure + subtle scatter Bloom)
-  scene.postProcess.set({
-    colorGrading: {
-      toneMapping: "engine",
-      contrast: 1.04,
-      saturation: 1.06,
-      vibrance: 0.10,
-      temperature: 0.02
-    },
-    filmFinish: {
-      vignetteIntensity: 0.14,
-      dithering: true
-    },
-    localExposure: {
-      enabled: query.get("localExposure") !== "0",
-      highlightContrast: 0.84,
-      shadowContrast: 0.88,
-      detailStrength: 1.12
-    },
-    bloom: {
-      enabled: query.get("bloom") !== "0",
-      mode: "scatter",
-      intensity: 0.05,
-      threshold: 1.25
-    }
-  });
+  // Initial baseline GT7 Filmic grading (subsequently refined per-mood in setWeather)
+  scene.postProcess.set(FRONTIER_WEATHERS.fairCumulus.postProcess);
   renderer.fsr3_enabled = initialFsr3;
   renderer.temporal_jitter_enabled = initialFsr3;
   renderer.bloom_enabled = scene.postProcess.bloom.enabled;
   renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
+  renderer.setPhysicalClearSkyProbeSpacingMeters(300, 55);
   renderer.setVsmSettings({
-    dirtyPageBudget: 32,
-    shadowLodErrorTexels: 3.5,
+    dirtyPageBudget: 64,
+    shadowLodErrorTexels: 3.2,
     clipSelectionBias: 1.5,
     wpoDisableDistance: 0,
     separateStaticDynamicCache: true,
@@ -1774,9 +2411,21 @@ async function boot(): Promise<void> {
 
   frontierMeta = meta;
   liveGrassSeed = meta.seed;
-  viewpoints = meta.viewpoints.map((vp) =>
-    vp.id === "wet-apron" ? { ...vp, eye: [-7.4, 4.85, 8.6] as const } : vp
-  );
+  viewpoints = meta.viewpoints.map((vp) => {
+    if (vp.id === "hero-outpost") {
+      // Cinematic low human eye-level composition: lush ferns/boulder foreground + full watchtower rising into open sky
+      return {
+        ...vp,
+        eye: [-14.8, 4.95, 22.8] as const,
+        target: [0.2, 7.6, -5.5] as const,
+        fov: 48
+      };
+    }
+    if (vp.id === "wet-apron") {
+      return { ...vp, eye: [-7.4, 4.85, 8.6] as const };
+    }
+    return vp;
+  });
 
   mountPhysicalLights(meta.lightAnchors);
   setupPanel();
@@ -1803,6 +2452,15 @@ async function boot(): Promise<void> {
         const a2 = a2Img.data;
         for (let p = 0; p < px; p++) {
           const o = p * 4;
+          const r = albImg.data[o]!;
+          const g = albImg.data[o + 1]!;
+          const b = albImg.data[o + 2]!;
+          // Match 3D conifer evergreen deepening (cooler deep Douglas fir green, zero lime cast) so 3D & Impostors blend 1:1
+          if (g >= r * 0.92 && g > 16) {
+            albImg.data[o] = Math.round(r * 0.72);
+            albImg.data[o + 1] = Math.round(g * 0.80);
+            albImg.data[o + 2] = Math.round(b * 0.78);
+          }
           albImg.data[o + 3] = a1[o]!;
           ndImg.data[o + 3] = a1[o + 1]!;
           ormImg.data[o + 3] = a1[o + 2]!;
@@ -1899,14 +2557,16 @@ async function boot(): Promise<void> {
 
       if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
       for (const mat of materials) {
-        mat.translucency_color.set(0.42, 0.72, 0.14, 1);
+        mat.translucency_color.set(0.36, 0.68, 0.14, 1);
         mat.translucency_weight = needleTranslucencyWeight;
-        mat.subsurface_power = 7.5;
-        mat.subsurface_thickness = 0.28;
+        mat.subsurface_power = 6.5;
+        mat.subsurface_thickness = 0.30;
         mat.wind_strength = 0.56;
         mat.wind_flutter = 0.36;
         if (firMatSet.has(materialIndex) || /fir/i.test(mat.name)) {
-          mat.roughness_factor = 0.72;
+          // Deep cool Pacific Northwest Douglas fir evergreen (zero bright yellow-lime cast)
+          mat.diffuse_color.set(0.72, 0.80, 0.78, 1);
+          mat.roughness_factor = 0.68;
         }
         foliageMaterials.add(mat);
       }
