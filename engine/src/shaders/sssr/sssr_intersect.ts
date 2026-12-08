@@ -692,52 +692,55 @@ fn main(
       final_rad709_premul = vec3f(0.0);
       final_conf = 0.0;
     }
-    let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
-    let miss_w = 1.0 - final_conf;
-    if (want_mirror_sdf) {
-      let leader_x = (frame.state.x ^ (frame.state.x >> 1u)) & 1u;
-      let leader_y = (frame.state.x >> 1u) & 1u;
-      let is_mirror_leader = ((work_xy.x & 1u) == leader_x) && ((work_xy.y & 1u) == leader_y);
-      if (gi_oct.a >= 0.0) {
-        let fb_blend = 0.25 * miss_w;
-        final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
-        final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
+    // Skip 4-tap GI probe/oct lookup entirely on rough misses (chosen_alpha >= 0.055) where gi_blend == 0.
+    if (want_mirror_sdf || chosen_alpha < 0.055) {
+      let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
+      let miss_w = 1.0 - final_conf;
+      if (want_mirror_sdf) {
+        let leader_x = (frame.state.x ^ (frame.state.x >> 1u)) & 1u;
+        let leader_y = (frame.state.x >> 1u) & 1u;
+        let is_mirror_leader = ((work_xy.x & 1u) == leader_x) && ((work_xy.y & 1u) == leader_y);
+        if (gi_oct.a >= 0.0) {
+          let fb_blend = 0.25 * miss_w;
+          final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
+          final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
+          if (distance < 0.0) {
+            distance = 6.0;
+          }
+        }
+        if (is_mirror_leader) {
+          let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
+          let m_slot = atomicAdd(&counts[1], 1u);
+          if (m_slot < q_cap) {
+            let mirror_origin = world_origin + chosen_normal * 0.13 + world_dir * 0.04;
+            let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
+            let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
+            let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
+            let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
+            mirror_queue_out[m_slot] = SssrMirrorItem(
+              mirror_origin,
+              packed_tile,
+              world_dir,
+              1u | (sky_u8 << 8u) | (alpha16 << 16u)
+            );
+            mirror_covered = true;
+          }
+          store_alpha = final_conf;
+        } else {
+          mirror_covered = true;
+          store_alpha = -(final_conf + 1.0);
+        }
+      } else if (gi_oct.a >= 0.0) {
+        // Taper coarse 4x4 GI oct contribution to 0 by r=0.23 (alpha=0.055) so rough HiZ misses
+        // consume Pass 2B's silky 4-scale A-Trous SH-L1 specular with zero polka dots or cliff.
+        let rough_t = smoothstep(0.01, 0.055, chosen_alpha);
+        let gi_blend = mix(0.30, 0.0, rough_t) * miss_w;
+        final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
+        final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
+        store_alpha = final_conf;
         if (distance < 0.0) {
           distance = 6.0;
         }
-      }
-      if (is_mirror_leader) {
-        let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
-        let m_slot = atomicAdd(&counts[1], 1u);
-        if (m_slot < q_cap) {
-          let mirror_origin = world_origin + chosen_normal * 0.13 + world_dir * 0.04;
-          let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
-          let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
-          let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
-          let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
-          mirror_queue_out[m_slot] = SssrMirrorItem(
-            mirror_origin,
-            packed_tile,
-            world_dir,
-            1u | (sky_u8 << 8u) | (alpha16 << 16u)
-          );
-          mirror_covered = true;
-        }
-        store_alpha = final_conf;
-      } else {
-        mirror_covered = true;
-        store_alpha = -(final_conf + 1.0);
-      }
-    } else if (gi_oct.a >= 0.0) {
-      // Taper coarse 4x4 GI oct contribution to 0 by r=0.23 (alpha=0.055) so rough HiZ misses
-      // consume Pass 2B's silky 4-scale A-Trous SH-L1 specular with zero polka dots or cliff.
-      let rough_t = smoothstep(0.01, 0.055, chosen_alpha);
-      let gi_blend = mix(0.30, 0.0, rough_t) * miss_w;
-      final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
-      final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
-      store_alpha = final_conf;
-      if (distance < 0.0) {
-        distance = 6.0;
       }
     }
   }

@@ -533,9 +533,9 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
   return max(lum * max(no_l, 0.05) * RECIPROCAL_PI, 1.0e-6);
 }
 
-// True Trowbridge-Reitz GGX solid-angle specular estimate at a candidate point on a RectAreaLight.
-// Avoids linear-alpha far-tail inflation and double-counted cos_emit * NdotL grazing penalties so
-// grazing mirror reflections (e.g. ceiling LED rows on epoxy floors) never lose rank to off-axis lights.
+// Fast Trowbridge-Reitz GGX solid-angle specular ranking estimate at a candidate point on a RectAreaLight.
+// Uses boundary-exact 0-sqrt Schlick/Heitz visibility (exact at no_v/no_l in {0, 1} and a in {0, 1})
+// so grazing mirror reflections (e.g. ceiling LED rows on epoxy floors) keep exact 1/(4*no_v) rank without SFU stalls.
 fn restir_rect_ggx_point_score(
   pt: vec3f,
   pos: vec3f,
@@ -543,6 +543,7 @@ fn restir_rect_ggx_point_score(
   refl_n: vec3f,
   light_dir: vec3f,
   two_sided: bool,
+  a: f32,
   a2: f32,
   area: f32
 ) -> f32 {
@@ -561,21 +562,31 @@ fn restir_rect_ggx_point_score(
   let proj_area = area * cos_emit;
   let omega = proj_area / (proj_area + PI * d2 + 1.0e-4);
   let d_ggx = a2 / max(PI * denom * denom, 1.0e-6);
-  let g_v = no_l * sqrt(no_v * no_v * (1.0 - a2) + a2);
-  let g_l = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
+  let one_minus_a = 1.0 - a;
+  let g_v = no_l * (no_v * one_minus_a + a);
+  let g_l = no_v * (no_l * one_minus_a + a);
   let vis_no_l = 0.5 * no_l / max(g_v + g_l, 1.0e-5);
   let raw = omega * d_ggx * vis_no_l;
   return raw / (1.0 + raw);
 }
 
+// Lagarde/Frostbite 0-sqrt dominant GGX reflection direction (hoisted outside Mode A light loop).
+fn restir_ggx_dom_dir(refl_n: vec3f, refl_dir: vec3f, alpha: f32) -> vec3f {
+  let om = 1.0 - alpha;
+  let f_dom = om * (om + alpha + 0.5 * alpha * om);
+  let dom_raw = mix(refl_n, refl_dir, f_dom);
+  let dom_len2 = dot(dom_raw, dom_raw);
+  return select(refl_dir, dom_raw * inverseSqrt(dom_len2), dom_len2 > 1.0e-8);
+}
+
 // Karis 2013 + Lagarde/Frostbite dominant-direction GGX MRP score for RectAreaLight.
-// Uses exact plane hit inside the quad and closest-point-on-ray fallback outside so grazing
-// views never clamp to the far back corner of a missed quad.
+// Single point-score call site with zero early returns (prevents DXIL/SPIR-V code bloat and warp
+// divergence) and uses precomputed dom_dir which naturally converges to closest at high roughness.
 fn restir_rect_ggx_mrp_score(
   pos: vec3f,
   view_dir: vec3f,
   refl_n: vec3f,
-  refl_dir: vec3f,
+  dom_dir: vec3f,
   alpha_min: f32,
   light_pos: vec3f,
   light_dir: vec3f,
@@ -589,10 +600,6 @@ fn restir_rect_ggx_mrp_score(
 ) -> f32 {
   let a = clamp(alpha_min, 0.004, 1.0);
   let a2 = max(a * a, 1.0e-4);
-  let f_dom = (1.0 - a) * (sqrt(max(1.0 - a, 0.0)) + a);
-  let dom_raw = mix(refl_n, refl_dir, f_dom);
-  let dom_len2 = dot(dom_raw, dom_raw);
-  let dom_dir = select(refl_dir, dom_raw * inverseSqrt(dom_len2), dom_len2 > 1.0e-8);
   let to_center = light_pos - pos;
   let denom = dot(dom_dir, light_dir);
   let t_plane = select(-1.0, dot(to_center, light_dir) / denom, abs(denom) > 1.0e-4);
@@ -611,12 +618,10 @@ fn restir_rect_ggx_mrp_score(
       mrp = light_pos + right_half * ur + up_half * vr;
     }
   }
-  let s_mrp = restir_rect_ggx_point_score(mrp, pos, view_dir, refl_n, light_dir, two_sided, a2, area);
-  let s_cls = restir_rect_ggx_point_score(closest, pos, view_dir, refl_n, light_dir, two_sided, a2, area);
-  return max(s_mrp, s_cls);
+  return restir_rect_ggx_point_score(mrp, pos, view_dir, refl_n, light_dir, two_sided, a, a2, area);
 }
 
-// Trowbridge-Reitz GGX representative-point score for Point/Spot lights.
+// Trowbridge-Reitz GGX representative-point score for Point/Spot lights (0-sqrt Schlick/Heitz vis).
 fn restir_sphere_ggx_mrp_score(
   wi: vec3f,
   view_dir: vec3f,
@@ -633,8 +638,9 @@ fn restir_sphere_ggx_mrp_score(
   let a2 = max(a_eff * a_eff, 1.0e-4);
   let denom = no_h * no_h * (a2 - 1.0) + 1.0;
   let d_ggx = a2 / max(PI * denom * denom, 1.0e-6);
-  let g_v = no_l * sqrt(no_v * no_v * (1.0 - a2) + a2);
-  let g_l = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
+  let om = 1.0 - a_eff;
+  let g_v = no_l * (no_v * om + a_eff);
+  let g_l = no_v * (no_l * om + a_eff);
   let vis_no_l = 0.5 * no_l / max(g_v + g_l, 1.0e-5);
   return max(d_ggx * vis_no_l, 1.0e-6);
 }
@@ -681,11 +687,12 @@ fn restir_cached_mrp_score(
       range_window = w * w;
     }
     let area = bitcast<f32>(L.light_info.w);
+    let dom_dir = restir_ggx_dom_dir(normal, refl_dir, clamp(alpha_min, 0.004, 1.0));
     let spec_est = restir_rect_ggx_mrp_score(
       pos,
       view_dir,
       normal,
-      refl_dir,
+      dom_dir,
       alpha_min,
       L.pos_inv_cut.xyz,
       L.dir_cut_sq.xyz,
@@ -796,11 +803,12 @@ fn restir_cached_eval_mode_a(
     }
     var mrp_score = 0.0;
     if (pass_mrp) {
+      let dom_dir = restir_ggx_dom_dir(refl_n, refl_dir, clamp(alpha_min, 0.004, 1.0));
       let spec_est = restir_rect_ggx_mrp_score(
         pos,
         view_dir,
         refl_n,
-        refl_dir,
+        dom_dir,
         alpha_min,
         L.pos_inv_cut.xyz,
         L.dir_cut_sq.xyz,
@@ -976,11 +984,12 @@ fn restir_wg_mrp_score(
       range_window = w * w;
     }
     let area = bitcast<f32>(info.w);
+    let dom_dir = restir_ggx_dom_dir(normal, refl_dir, clamp(alpha_min, 0.004, 1.0));
     let spec_est = restir_rect_ggx_mrp_score(
       pos,
       view_dir,
       normal,
-      refl_dir,
+      dom_dir,
       alpha_min,
       pos_inv_cut.xyz,
       dir_cut_sq.xyz,
