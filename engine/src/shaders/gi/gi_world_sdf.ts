@@ -64,7 +64,7 @@ export const GI_WORLD_SDF_ATLAS_HEIGHT = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_
 export const GI_WORLD_SDF_ATLAS_DEPTH =
   Math.ceil(GI_WORLD_SDF_TABLE_SLOTS / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)) *
   GI_WORLD_SDF_TILE_BRIXELS; // 96
-export const GI_WORLD_SDF_K_COMPOSE = 128;
+export const GI_WORLD_SDF_K_COMPOSE = 256;
 export const GI_WORLD_SDF_B_COMPOSE = 512;
 // G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
 // WebGPU's DEFAULT `maxComputeInvocationsPerWorkgroup` (256) -- this adapter (1650 Ti)
@@ -275,6 +275,7 @@ fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32
 }
 
 var<workgroup> gi_world_sdf_candidates: array<u32, ${GI_WORLD_SDF_K_COMPOSE}>;
+var<workgroup> gi_world_sdf_cand_size: array<f32, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_cand_rows: array<vec4u, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_cand_meta: array<vec2f, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_candidate_count: atomic<u32>;
@@ -282,34 +283,29 @@ var<workgroup> gi_world_sdf_overflow: atomic<u32>;
 var<workgroup> gi_world_sdf_tile_occupied: atomic<u32>;
 
 /** Gathers up to K_COMPOSE non-deformable instances (anchor A8) whose world AABB overlaps
- * \`low\`..\`high\`, by walking the shared top-level BVH (design's "现有实例顶层索引"; the
- * same structure the retired empty-space certify kernel walked). Invocation 0 only. */
-fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
+ * \`low\`..\`high\`, by walking the shared top-level BVH. Sub-voxel micro-props are culled
+ * by cascade resolution and dense tiles keep the K_COMPOSE largest instances rather than
+ * poisoning the entire tile to permanent PAGE_UNKNOWN. Invocation 0 only. */
+fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f, fine: bool) {
   if gi_world_sdf_limits.x > gi_world_sdf_limits.w {
     atomicStore(&gi_world_sdf_overflow, 1u);
     return;
   }
+  let minExtent = select(0.35, 0.05, fine);
   var stack: array<u32, 32>;
   var count = 1u;
-  // G1 step 5 fix: the top-level BVH's internal-node build loop (gi_build_top,
-  // gi_scene_query.ts) only ever writes gi_top[first..2*first) for \`first\` down to 1 --
-  // so the root lives at index 1, and index 0 is never written (left as the storage
-  // buffer's zero-initialised content). The already-validated exact-query traversal
-  // (gi_query_top, same file) starts at index 1 for exactly this reason. This candidate
-  // gather previously started at index 0 -- the unused zero slot, not the real root --
-  // so every tile's gather walked garbage/zero node data from the first step onward.
-  // Caught only by this step's first real Sponza GPU run (a synthetic hand-filled field,
-  // as G1 steps 2-3 used, never exercises gi_top at all).
   stack[0] = 1u;
   var visited = 0u;
+  var bestCount = 0u;
+  var minSize = 1.0e30;
+  var minSlot = 0u;
   while count != 0u {
     count--;
     let index = stack[count];
     let node = gi_world_sdf_top[index];
     visited++;
-    if visited > 4096u {
-      atomicStore(&gi_world_sdf_overflow, 1u);
-      return;
+    if visited > 32768u {
+      break;
     }
     if any(node.high < low) || any(node.low > high) {
       continue;
@@ -318,6 +314,14 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
       if node.occupied == 0u {
         continue;
       }
+      let ext = node.high - node.low;
+      let maxAxis = max(ext.x, max(ext.y, ext.z));
+      if maxAxis < minExtent {
+        continue;
+      }
+      // Rank dense-tile Top-K by AABB half-surface-area rather than 1D maxAxis so 2D
+      // architectural roof panels, walls, and floors always outrank thin 1D pipes/truss chords.
+      let surfArea = ext.x * ext.y + ext.y * ext.z + ext.z * ext.x;
       let dynWord = node.instance >> 5u;
       if dynWord < arrayLength(&gi_world_sdf_dynamic_mask) &&
         (gi_world_sdf_dynamic_mask[dynWord] & (1u << (node.instance & 31u))) != 0u {
@@ -327,42 +331,43 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
       if instance.dynamic_revision != 0u || (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
         continue;
       }
-      // G1 step 5 fix (root cause of the Sponza false-positive-at-origin bug): gi_top_leaf
-      // (gi_scene_query.ts) gives an instance whose shard mask is invalid/empty a HUGE
-      // sentinel AABB ([-3e30, 3e30]) rather than its real bounds -- meaning "I don't trust
-      // this instance's real-world bounds, so make every query visit it rather than risk a
-      // false cull". The already-validated exact-query path (gi_query_instance, same file)
-      // reads that same flag and EXCLUDES such an instance (GI_QUERY_UNSUPPORTED) instead of
-      // resolving a hit from its untrustworthy transform. This candidate gather was missing
-      // that exclusion: the huge sentinel AABB overlaps every tile in the entire world, so
-      // every such instance got pulled in as a candidate for every compose dispatch, and its
-      // (untrustworthy/possibly degenerate) transform then decoded a bogus near-zero
-      // distance -- polluting the distance field with phantom "surface right here" readings
-      // even in completely empty space (reproduced at the Sponza camera origin, t=0 false
-      // Hit with nothing within 0.25m in any direction per the exact-query cross-check).
       let transform = gi_world_sdf_transforms[node.instance];
       if (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
         continue;
       }
-      let at = atomicAdd(&gi_world_sdf_candidate_count, 1u);
-      if at >= ${GI_WORLD_SDF_K_COMPOSE}u {
-        atomicStore(&gi_world_sdf_overflow, 1u);
-        return;
+      if bestCount < ${GI_WORLD_SDF_K_COMPOSE}u {
+        gi_world_sdf_candidates[bestCount] = node.instance;
+        gi_world_sdf_cand_size[bestCount] = surfArea;
+        if surfArea < minSize {
+          minSize = surfArea;
+          minSlot = bestCount;
+        }
+        bestCount++;
+      } else if surfArea > minSize {
+        gi_world_sdf_candidates[minSlot] = node.instance;
+        gi_world_sdf_cand_size[minSlot] = surfArea;
+        var nextMin = gi_world_sdf_cand_size[0];
+        var nextSlot = 0u;
+        for (var k = 1u; k < ${GI_WORLD_SDF_K_COMPOSE}u; k++) {
+          let sz = gi_world_sdf_cand_size[k];
+          if sz < nextMin {
+            nextMin = sz;
+            nextSlot = k;
+          }
+        }
+        minSize = nextMin;
+        minSlot = nextSlot;
       }
-      gi_world_sdf_candidates[at] = node.instance;
       continue;
     }
     if node.occupied == 0u || count + 2u > 32u {
       continue;
     }
-    // G1 step 5 fix: child indices must match the build loop's own convention
-    // (gi_build_top, gi_scene_query.ts: left = gi_top[index*2], right = gi_top[index*2+1]
-    // -- the same pattern gi_query_top's already-validated traversal uses). This was
-    // previously index*2+1 / index*2+2, off by one from every real child slot.
     stack[count] = index * 2u;
     stack[count + 1u] = index * 2u + 1u;
     count += 2u;
   }
+  atomicStore(&gi_world_sdf_candidate_count, bestCount);
 }
 
 @compute @workgroup_size(${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP_Z})
@@ -382,7 +387,7 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
     // Candidate gather covers the WHOLE tile (both z-halves) up front, independent of
     // which z-half this invocation will later process below -- the expand bounds already
     // span the full 8-brixel tile, so one gather correctly serves both passes.
-    gi_world_sdf_gather_candidates(pageOrigin - expand, pageOrigin + f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize + expand);
+    gi_world_sdf_gather_candidates(pageOrigin - expand, pageOrigin + f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize + expand, fine);
   }
   workgroupBarrier();
 

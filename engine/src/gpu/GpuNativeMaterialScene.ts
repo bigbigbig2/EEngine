@@ -840,41 +840,45 @@ export class GpuNativeMaterialScene {
           !profileMeta.unlit &&
           (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
           !this.graphics.diagnosticExperiment.nativeVtProbe;
+        const diagnosticTrim = this.surfaceDiagnostic;
         const localShadows =
           !bootstrap &&
           this.localLights &&
           !profileMeta.unlit &&
-          (deferredLighting || 10 + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
+          (deferredLighting ||
+            (diagnosticTrim ? 6 : 10) + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
         const localContactShadows =
           localShadows &&
+          !diagnosticTrim &&
           (deferredLighting || 11 + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
         const mat = this.materialSources[index]?.material;
         const foliageOptics =
-          this.hasImpostors ||
-          ((profileMeta.wind || profileMeta.masked || profileMeta.sides === 2) &&
-            Boolean(
-              mat &&
-                (mat.translucency_weight > 0.01 ||
-                  mat.appearance_inputs.get("translucencyWeight") !== undefined)
-            ));
+          !diagnosticTrim &&
+          (this.hasImpostors ||
+            ((profileMeta.wind || profileMeta.masked || profileMeta.sides === 2) &&
+              Boolean(
+                mat &&
+                  (mat.translucency_weight > 0.01 ||
+                    mat.appearance_inputs.get("translucencyWeight") !== undefined)
+              )));
         const shaderProfile: NativeSurfaceShaderProfile = {
           diagnostic: this.surfaceDiagnostic,
           bootstrap,
           compact: previous.publication.bins.length > 1,
-          clouds: this.clouds,
+          clouds: this.clouds && !diagnosticTrim,
           reflections: this.reflections,
           unlit: profileMeta.unlit,
           reactive: true,
           finalPixel: true,
           deferredLighting,
-          surfaceWeather: this.surfaceWeather,
+          surfaceWeather: this.surfaceWeather && !diagnosticTrim,
           foliageOptics,
-          globalIllumination: !bootstrap,
+          globalIllumination: !bootstrap && !diagnosticTrim,
           localLights: this.localLights,
           localShadows,
           localContactShadows,
           vsmFilter: this.vsmFilter,
-          ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
+          ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
           physicalSun: this.physicalSun && !profileMeta.unlit,
           wind: profileMeta.wind,
           bankCount: this.geometryBankCount,
@@ -1184,17 +1188,21 @@ export class GpuNativeMaterialScene {
         !this.materialProfiles[sourceIndex]!.transparent &&
         (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
         !this.graphics.diagnosticExperiment.nativeVtProbe;
+      const diagnosticTrim = this.surfaceDiagnostic;
       const groups = nativeSurfaceBindingGroups([], {
+        diagnostic: this.surfaceDiagnostic,
         compact: true,
         reactive: true,
         finalPixel: true,
         deferredLighting,
-        surfaceWeather: !bootstrap && this.surfaceWeather,
-        foliageOptics: !bootstrap && foliageOpticsFor(sourceIndex),
+        surfaceWeather: !bootstrap && this.surfaceWeather && !diagnosticTrim,
+        foliageOptics: !bootstrap && !diagnosticTrim && foliageOpticsFor(sourceIndex),
+        globalIllumination: !bootstrap && !diagnosticTrim,
+        ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
         forward: !bootstrap && this.materialProfiles[sourceIndex]!.transparent,
-        clouds: !bootstrap && this.clouds,
+        clouds: !bootstrap && this.clouds && !diagnosticTrim,
         wind: this.materialProfiles[sourceIndex]!.wind,
         bankCount: this.geometryBankCount
       });
@@ -1641,35 +1649,38 @@ export class GpuNativeMaterialScene {
         !this.materialProfiles[index]!.unlit &&
         (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
         !this.graphics.diagnosticExperiment.nativeVtProbe;
+      const diagnosticTrim = this.surfaceDiagnostic;
       const localShadows =
         !bootstrap &&
         this.localLights &&
         !this.materialProfiles[index]!.unlit &&
         (deferredLighting ||
-          10 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage);
+          (diagnosticTrim ? 6 : 10) + materialTextureCount <=
+            this.graphics.device.limits.maxSampledTexturesPerShaderStage);
       const localContactShadows =
         localShadows &&
+        !diagnosticTrim &&
         (deferredLighting ||
           11 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage);
       const profile: NativeSurfaceShaderProfile = {
         diagnostic: this.surfaceDiagnostic,
         bootstrap,
         compact: binKeys.size > 1,
-        clouds: !bootstrap && this.clouds,
+        clouds: !bootstrap && this.clouds && !diagnosticTrim,
         reflections,
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
         deferredLighting,
-        surfaceWeather: !bootstrap && this.surfaceWeather,
-        foliageOptics: !bootstrap && foliageOpticsFor(index),
-        // Always compiled outside bootstrap (W6 S7): GI on/off only swaps D.
-        globalIllumination: !bootstrap,
+        surfaceWeather: !bootstrap && this.surfaceWeather && !diagnosticTrim,
+        foliageOptics: !bootstrap && !diagnosticTrim && foliageOpticsFor(index),
+        // Always compiled outside bootstrap/VT-diagnostic (W6 S7): GI on/off only swaps D.
+        globalIllumination: !bootstrap && !diagnosticTrim,
         localLights: !bootstrap && this.localLights,
         localShadows,
         localContactShadows,
         vsmFilter: this.vsmFilter,
-        ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
+        ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
         physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,
         wind: this.materialProfiles[index]!.wind,
         bankCount: this.geometryBankCount,

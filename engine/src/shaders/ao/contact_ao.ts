@@ -300,7 +300,7 @@ fn main(
     let noise = xe_noise(ucoord);
     let max_pyr_level = max(textureNumLevels(depth_pyramid), 1u) - 1u;
     let base_pyr_dims = textureDimensions(depth_pyramid, 0);
-    let small_r_boost = clamp((10.0 - screen_radius) / 100.0, 0.0, 1.0) * 0.5;
+    let small_r_boost = clamp((4.0 - screen_radius) / 40.0, 0.0, 1.0) * 0.20;
     var visibility = 0.0;
     var flat_visibility = 0.0;
     ${directional ? "var bent_accum = vec3f(0.0);" : ""}

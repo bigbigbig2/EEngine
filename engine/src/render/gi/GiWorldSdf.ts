@@ -601,11 +601,19 @@ export class GiWorldSdf {
       return;
     }
 
-    // Full B_COMPOSE (512) during initial cold-start streaming for fast startup (~0.12 s);
-    // during steady-state walking scroll, cap at 96 fine / 64 coarse tiles per frame (~0.3 ms).
+    // Full B_COMPOSE (512) during initial cold-start streaming or heavy teleport/sprint backlogs;
+    // scale smoothly down to 128 fine / 96 coarse during gentle walking (0.00 ms once backlog drains).
+    const backlogLen = this.backlog.length;
     const hasFinePending = this.backlog.some((item) => item.level === 0);
-    const steadyCap = hasFinePending ? 96 : 64;
-    const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, steadyCap) : GI_WORLD_SDF_B_COMPOSE;
+    const dynamicCap =
+      backlogLen > 4096
+        ? GI_WORLD_SDF_B_COMPOSE
+        : backlogLen > 1024
+          ? 256
+          : hasFinePending
+            ? 128
+            : 96;
+    const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, dynamicCap) : GI_WORLD_SDF_B_COMPOSE;
     const batch = this.backlog.splice(0, composeBudget);
     const table = [this.fineTableLocal, this.coarseTableLocal] as const;
     for (let at = 0; at < batch.length; at++) {
@@ -673,6 +681,11 @@ export class GiWorldSdf {
       },
       failed: () => {},
     });
+  }
+
+  /** Pending World SDF tile compose backlog count. */
+  get pendingBacklog(): number {
+    return this.backlog.length;
   }
 
   /** True once pipeline, asset directory, and initial center-out SDF pages are live. */

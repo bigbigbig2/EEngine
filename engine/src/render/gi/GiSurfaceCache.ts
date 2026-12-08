@@ -673,11 +673,19 @@ export class GiSurfaceCache extends GiGpuOwner {
         largeRotation = diff2Fwd > 0.008;
       }
     }
+    const sdfBacklog = input.worldSdf.pendingBacklog;
     const cameraMoved = cameraTeleported || dist2Cam > 0.0025 || cameraRotated;
     if (cameraTeleported) {
-      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 16);
+      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 24);
     } else if (largeRotation) {
-      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 6);
+      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 8);
+    }
+    if (sdfBacklog > 0) {
+      // Do not burn birth burst budget or advance static convergence while World SDF pages are
+      // still composing; arm a post-compose burst so newly resolved regions birth immediately.
+      this.stationarySteps = 0;
+      this.staticIdleFrames = 0;
+      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 24);
     }
     if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
       this.stationarySteps = 0;
@@ -690,24 +698,29 @@ export class GiSurfaceCache extends GiGpuOwner {
         this.lastForwardY = input.referenceForward[1];
         this.lastForwardZ = input.referenceForward[2];
       }
-    } else {
+    } else if (sdfBacklog === 0) {
       this.stationarySteps++;
     }
     let birthBudget: number;
     if (this.stepsSinceClear < 24) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
     } else if (this.teleportBurstSteps > 0) {
+      if (sdfBacklog > 0) {
+        birthBudget = 256;
+      } else {
+        birthBudget = 512;
+        this.teleportBurstSteps--;
+      }
+    } else if (this.stationarySteps < 48) {
+      // Sustained moving-camera birth throughput (256 cells/frame during walking/panning)
+      // so newly revealed corridors never starve SurfaceCache voxels.
       birthBudget = 256;
-      this.teleportBurstSteps--;
-    } else if (this.stationarySteps < 32) {
-      // Sustained moving-camera birth throughput (every 2nd frame = 128 cells/frame avg during
-      // walking/panning, zero impact on static converged frames) so newly revealed rooms never starve.
-      birthBudget = (this.stepsSinceClear & 1) === 0 ? 256 : 0;
-    } else if (this.stationarySteps >= 128 && dirtyCount === 0 && respCode === 0) {
-      // V2-W3 Scheme C: converged static camera needs 0 new birth queries (eliminates 0.9-1.9 ms spikes).
-      birthBudget = 0;
+    } else if (this.stationarySteps >= 256 && dirtyCount === 0 && respCode === 0) {
+      // Converged static camera keeps 15/16 frames at 0 birth pass overhead (0.00 ms p50)
+      // while checking indirect zero-cost birth queue every 16th frame to avoid permanent starvation.
+      birthBudget = (this.stationarySteps & 15) === 0 ? 64 : 0;
     } else {
-      birthBudget = (this.stationarySteps & 7) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STATIONARY : 0;
+      birthBudget = (this.stationarySteps & 3) === 0 ? 64 : 0;
     }
 
     const windowSize = respCode === 1 ? GI_SURFACE_CACHE_CAPACITY : GI_SURFACE_CACHE_UPDATE_WINDOW;

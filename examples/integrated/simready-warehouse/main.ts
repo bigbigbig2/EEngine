@@ -192,11 +192,9 @@ let selectedMood: WarehouseMoodId = "rt-daylight";
 // Real-time Scheme S GI enabled by default (profile-budgeted GiSceneLease supports 20M+ unique tris).
 let giEnabled = query.get("gi") !== "0";
 let giProfile: "performance" | "quality" = query.get("gi") === "quality" ? "quality" : "performance";
-// Align with Modular Lumen Short-Range AO coupling (0.35 m near crevices / 1.05 m far handoff).
-let giContactOcclusion = Number(query.get("giAo") ?? "0.40");
-let giShortRangeAoRadius = Number(
-  query.get("giAoRadius") ?? String(GLOBAL_ILLUMINATION_DEFAULTS.shortRangeAoRadiusMeters)
-);
+// Grounding short-range contact AO coupled with GI (0.75 m near crevices / 1.20 m far handoff).
+let giContactOcclusion = Number(query.get("giAo") ?? "0.85");
+let giShortRangeAoRadius = Number(query.get("giAoRadius") ?? "0.75");
 let localLightsEnabled = query.get("localLights") !== "0";
 let localShadowsEnabled = query.get("localShadows") === "1";
 let contactShadowsEnabled = query.get("contactShadows") !== "0";
@@ -1087,12 +1085,14 @@ async function start(): Promise<void> {
     lowPercentile: 0.20,
     highPercentile: 0.86,
     highlightPercentile: 0.995,
-    highlightHeadroom: 5.5,
+    highlightHeadroom: 4.5,
     meteringCenterWeight: 0.35,
     keyValue: Number(query.get("exposureKey") ?? "0.34"),
+    minAdaptedLogLuminance: -4.2,
+    maxAdaptedLogLuminance: 3.0,
     compensationCurve: [[-9.5, 0], [-5, 0]] as const,
-    speedUp: 4.5,
-    speedDown: 2.5
+    speedUp: 2.0,
+    speedDown: 1.4
   };
 
   renderer = new Renderer({
@@ -1123,9 +1123,9 @@ async function start(): Promise<void> {
       ...AO_DEMO_PRESET,
       enabled: initialAo,
       mode: (query.get("aoMode") as "performance" | "fast" | "directional" | "reference" | null) ?? "fast",
-      radiusMeters: 1.05,
-      strength: 0.48,
-      finalValuePower: 1.18
+      radiusMeters: 1.20,
+      strength: 0.85,
+      finalValuePower: 1.45
     },
     screenSpaceReflections: {
       // Scheme C dual-lobe epoxy clearcoat SSSR (1/2 res low-rate): concrete base (r = 0.287) stays
@@ -1136,7 +1136,7 @@ async function start(): Promise<void> {
       maxRoughness: 0.24,
       roughnessFadeEnd: 0.24,
       strength: 0.80,
-      thicknessMeters: 0.04,
+      thicknessMeters: 0.18,
       metersPerWorldUnit: 1,
       temporalStability: 0.92
     },
@@ -1404,6 +1404,9 @@ async function start(): Promise<void> {
       },
       setAoMode: (mode: "performance" | "fast" | "directional" | "reference") => {
         renderer?.setAmbientOcclusionSettings({ mode });
+      },
+      setAoEnabled: (enabled: boolean) => {
+        renderer?.setAmbientOcclusionSettings({ enabled });
       },
       setSse: (sse: number) => {
         if (renderer) renderer.packed_visibility_sse_threshold = sse;
