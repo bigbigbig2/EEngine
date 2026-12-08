@@ -41,6 +41,10 @@ const stagedNativeDir = process.env.LOCALAPPDATA
 if (!process.env.EENGINE_NATIVE_TOOL_DIR && stagedNativeDir && existsSync(stagedNativeDir)) {
   process.env.EENGINE_NATIVE_TOOL_DIR = stagedNativeDir;
 }
+// Tier-1 Extreme Lossless AAA: use EEngine's native `extreme` (q=50 10-bit 4:4:4 AVIF) anchor by default
+if (!process.env.EENGINE_IMAGE_QUALITY) {
+  process.env.EENGINE_IMAGE_QUALITY = "extreme";
+}
 
 import { cookOfflineScene } from "../../../engine/tools/cook-offline-scene.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
@@ -391,6 +395,7 @@ async function patchGlbMaterials(rawGlbBuf) {
     doc.extensionsRequired = doc.extensionsRequired.filter((e) => !STRIP_EXTENSIONS.has(e));
   }
 
+  // 1. Canonicalize material flags & collapse 6 BLEND glass variants down to 1 shared window glass
   for (const mat of doc.materials ?? []) {
     if (mat.extensions) {
       for (const ext of STRIP_EXTENSIONS) delete mat.extensions[ext];
@@ -401,7 +406,8 @@ async function patchGlbMaterials(rawGlbBuf) {
     const isShrubFoliage = low.includes("shrub_02");
     const isChainlink = low.includes("modular_chainlink_fence_wire");
     const hasEmissive = Array.isArray(mat.emissiveFactor) && mat.emissiveFactor.some((v) => v > 0.05);
-    const isWindowGlass = !hasEmissive && (low.includes("windows_glass") || low.endsWith("_glass"));
+    // Only the shared architectural factory window glazing uses BLEND OIT; tiny equipment meter covers stay OPAQUE!
+    const isWindowGlass = !hasEmissive && low.includes("modular_factory_facade_windows_glass");
 
     if (isConiferFoliage || isShrubFoliage) {
       mat.alphaMode = "MASK";
@@ -440,66 +446,176 @@ async function patchGlbMaterials(rawGlbBuf) {
       patchedInfo.glassNames.push(mat.name);
     } else {
       mat.alphaMode = "OPAQUE";
-      // Solid opaque architecture/rocks/props share one single-sided MaterialProgram (faster shader compile & better backface culling!)
       const needsTwoSided = low.includes("covered_car") || low.includes("crate_cloth");
       mat.doubleSided = needsTwoSided;
     }
   }
 
-  // Downsample oversized (>1024px) or 16-bit non-SVT resident images to crisp 1024x1024 8-bit
-  // so every resident BC7/BC5 item stays well below EEngine's 4 MiB encoded item limit and
-  // keeps VRAM & AssetRelease download footprint compact!
-  const imgBvIndices = new Set((doc.images ?? []).map((img) => img.bufferView).filter((v) => v !== undefined));
+  // 2. Unify all glTF samplers into 1 canonical repeat trilinear sampler so Uber-PBR residentSamplers === 1 (<= 3)!
+  doc.samplers = [{ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 }];
+  for (const tex of doc.textures ?? []) {
+    tex.sampler = 0;
+  }
+
+  // 3. Classify every image by semantic role & screen-coverage tier (1024 / 512 / 256 power-of-two only -> <= 3 banks!)
+  const HERO_RE =
+    /modular_factory_facade|outpost_asphalt|outpost_concrete|outpost_corrugated|terrain_detail|fir_tree_01_twig|fir_sapling_medium_twigs|coastal_cliff|rock_face|chainlink_wire/i;
+  const HERO_NORMAL_1K_RE = /modular_factory_facade|outpost_asphalt|terrain_detail/i;
+  const MEDIUM_RE =
+    /outpost_steel|outpost_metal_grate|covered_car|overhead_crane|fire_escape|portable_generator|compressor|rock_moss|boulder_01|shrub_02|fir_tree_01_bark|fir_sapling_medium_branches|dead_tree|tree_stump|root_cluster|barrier|electricity_poles/i;
+
+  const imgTargetDim = new Map();
+  const imgIsLinear = new Map();
+  const imgHasAlpha = new Map();
+  const texToImg = (texInfo) => {
+    if (texInfo?.index === undefined) return -1;
+    const t = doc.textures?.[texInfo.index];
+    return t?.source !== undefined ? t.source : -1;
+  };
+  const registerImgUsage = (imgIdx, dim, isLinear, hasAlpha = false) => {
+    if (imgIdx < 0) return;
+    const prev = imgTargetDim.get(imgIdx) ?? 0;
+    if (dim > prev) imgTargetDim.set(imgIdx, dim);
+    if (isLinear) imgIsLinear.set(imgIdx, true);
+    if (hasAlpha) imgHasAlpha.set(imgIdx, true);
+  };
+
+  for (const mat of doc.materials ?? []) {
+    const name = mat.name ?? "";
+    const low = name.toLowerCase();
+    const pbr = mat.pbrMetallicRoughness ?? {};
+    const bcIdx = texToImg(pbr.baseColorTexture);
+    const mrIdx = texToImg(pbr.metallicRoughnessTexture);
+    const nmIdx = texToImg(mat.normalTexture);
+    const ocIdx = texToImg(mat.occlusionTexture);
+    const emIdx = texToImg(mat.emissiveTexture);
+    const isMasked = mat.alphaMode === "MASK";
+
+    if (low === "main_terrain") {
+      registerImgUsage(bcIdx, 512, false, false);
+      registerImgUsage(mrIdx, 256, true, false);
+      registerImgUsage(ocIdx, 256, true, false);
+      continue;
+    }
+    const isHero = HERO_RE.test(name);
+    const isHeroNorm1k = HERO_NORMAL_1K_RE.test(name);
+    const isMed = !isHero && MEDIUM_RE.test(name);
+
+    const diffDim = isHero ? 1024 : isMed ? 512 : 256;
+    const normDim = isHeroNorm1k ? 1024 : isHero || isMed ? 512 : 256;
+    const armDim = isHero ? 512 : 256;
+
+    registerImgUsage(bcIdx, diffDim, false, isMasked);
+    registerImgUsage(nmIdx, normDim, true, false);
+    registerImgUsage(mrIdx, armDim, true, false);
+    registerImgUsage(ocIdx, armDim, true, false);
+    registerImgUsage(emIdx, 256, false, false);
+  }
+
+  // 4. Resize every image to its exact Tier-1 power-of-two target and deduplicate identical buffers by SHA-256!
+  const bvToImgIdx = new Map();
+  (doc.images ?? []).forEach((img, idx) => {
+    if (img.bufferView !== undefined) bvToImgIdx.set(img.bufferView, idx);
+  });
+
   const newCollector = new BinaryCollector();
   const newBufferViews = [];
+  const oldBvToNewBv = new Map();
+  const oldImgToNewImg = new Map();
+  const dedupImages = [];
+  const hashToDedupImg = new Map();
   let resizedCount = 0;
+  let dedupedCount = 0;
 
+  // First copy all non-image bufferViews (geometry accessors) unchanged
   for (let i = 0; i < (doc.bufferViews ?? []).length; i++) {
+    if (bvToImgIdx.has(i)) continue;
     const bv = doc.bufferViews[i];
     const start = bv.byteOffset ?? 0;
     const slice = origBinData.subarray(start, start + bv.byteLength);
+    const s = newCollector.append(slice, 4);
+    oldBvToNewBv.set(i, newBufferViews.length);
+    newBufferViews.push({ ...bv, byteOffset: s.offset, byteLength: s.bytes });
+  }
 
-    if (!imgBvIndices.has(i)) {
-      const s = newCollector.append(slice, 4);
-      newBufferViews.push({ ...bv, byteOffset: s.offset, byteLength: s.bytes });
-      continue;
-    }
+  // Next resize + deduplicate all images in parallel batches
+  const origImages = doc.images ?? [];
+  const processedImages = await Promise.all(
+    origImages.map(async (imgObj, imgIdx) => {
+      const bv = doc.bufferViews[imgObj.bufferView];
+      const start = bv.byteOffset ?? 0;
+      const slice = origBinData.subarray(start, start + bv.byteLength);
+      const imgName = (imgObj.name ?? "").toLowerCase();
+      const targetDim = imgTargetDim.get(imgIdx) ?? 256;
+      const isLinear = imgIsLinear.get(imgIdx) ?? /nor|arm|rough|ao|splat|metal/.test(imgName);
+      const needsAlpha = imgHasAlpha.get(imgIdx) ?? imgName.includes("rgba");
 
-    const imgObj = doc.images.find((im) => im.bufferView === i);
-    const imgName = (imgObj?.name ?? "").toLowerCase();
-    const isSvtTerrain = imgName.includes("terrain-macro-albedo");
-    let outBuf = slice;
-    let outMime = imgObj?.mimeType ?? "image/png";
-
-    if (!isSvtTerrain && slice.byteLength > 1.2 * 1024 * 1024) {
       const meta = await sharp(slice).metadata();
       const maxDim = Math.max(meta.width ?? 0, meta.height ?? 0);
       const is16Bit = meta.depth === "ushort";
-      if (maxDim > 1024 || is16Bit) {
-        const tgtW = Math.min(1024, meta.width ?? 1024);
-        const tgtH = Math.min(1024, meta.height ?? 1024);
-        const isLinear = /nor|arm|rough|ao|splat|metal/.test(imgName);
-        const hasAlpha = meta.hasAlpha || imgName.includes("rgba");
-        let pipe = sharp(slice).resize(tgtW, tgtH, {
+      const tgt = Math.min(targetDim, maxDim >= 1024 ? 1024 : maxDim >= 512 ? 512 : 256);
+
+      let outBuf = slice;
+      let outMime = imgObj.mimeType ?? "image/png";
+      let didResize = false;
+
+      if (maxDim !== tgt || (meta.width !== meta.height) || is16Bit) {
+        let pipe = sharp(slice).resize(tgt, tgt, {
           fit: "fill",
           kernel: isLinear ? sharp.kernel.mitchell : sharp.kernel.lanczos3
         });
-        if (hasAlpha || isLinear) {
+        if (needsAlpha || meta.hasAlpha || isLinear) {
           outBuf = await pipe.png({ compressionLevel: 6, bitdepth: 8 }).toBuffer();
           outMime = "image/png";
         } else {
           outBuf = await pipe.jpeg({ quality: 92, chromaSubsampling: "4:4:4" }).toBuffer();
           outMime = "image/jpeg";
         }
-        if (imgObj) imgObj.mimeType = outMime;
-        resizedCount++;
+        didResize = true;
       }
-    }
+      return { imgIdx, imgObj, outBuf, outMime, hash: sha256(outBuf), didResize };
+    })
+  );
 
-    const s = newCollector.append(outBuf, 4);
-    newBufferViews.push({ ...bv, byteOffset: s.offset, byteLength: s.bytes });
+  for (const item of processedImages) {
+    if (item.didResize) resizedCount++;
+    const existingIdx = hashToDedupImg.get(item.hash);
+    if (existingIdx !== undefined) {
+      oldImgToNewImg.set(item.imgIdx, existingIdx);
+      dedupedCount++;
+      continue;
+    }
+    const s = newCollector.append(item.outBuf, 4);
+    const newBvIdx = newBufferViews.length;
+    newBufferViews.push({ buffer: 0, byteOffset: s.offset, byteLength: s.bytes });
+    const newImgIdx = dedupImages.length;
+    dedupImages.push({
+      ...item.imgObj,
+      mimeType: item.outMime,
+      bufferView: newBvIdx
+    });
+    hashToDedupImg.set(item.hash, newImgIdx);
+    oldImgToNewImg.set(item.imgIdx, newImgIdx);
   }
 
+  // Remap accessor bufferView indices and texture image indices
+  for (const acc of doc.accessors ?? []) {
+    if (acc.bufferView !== undefined) {
+      acc.bufferView = oldBvToNewBv.get(acc.bufferView);
+    }
+    if (acc.sparse?.indices?.bufferView !== undefined) {
+      acc.sparse.indices.bufferView = oldBvToNewBv.get(acc.sparse.indices.bufferView);
+    }
+    if (acc.sparse?.values?.bufferView !== undefined) {
+      acc.sparse.values.bufferView = oldBvToNewBv.get(acc.sparse.values.bufferView);
+    }
+  }
+  for (const tex of doc.textures ?? []) {
+    if (tex.source !== undefined) {
+      tex.source = oldImgToNewImg.get(tex.source);
+    }
+  }
+  doc.images = dedupImages;
   doc.bufferViews = newBufferViews;
   doc.buffers = [{ byteLength: newCollector.byteLength }];
   const binData = Buffer.concat(newCollector.chunks);
@@ -527,7 +643,7 @@ async function patchGlbMaterials(rawGlbBuf) {
 
   return {
     doc,
-    patchedInfo: { ...patchedInfo, resizedCount },
+    patchedInfo: { ...patchedInfo, resizedCount, dedupedCount, uniqueImages: dedupImages.length },
     glbBytes: Buffer.concat([header, jHdr, jsonBytes, bHdr, binPadded])
   };
 }
@@ -586,9 +702,9 @@ async function main() {
     computeLinearMeanRgb(tTex.bicolour_gravel.maps.diffuse)
   ]);
 
-  const MACRO_RES = 2048; // 10cm/texel macro + 48x-60x 2K tiled BC7/BC5 detail = <0.4cm/texel crisp relief!
+  const MACRO_RES = 512; // Resident 512x512 macro biome modulation + 52x-64x 1K detail splat = zero SVT overhead!
   const macroRgba = new Uint8Array(MACRO_RES * MACRO_RES * 4);
-  const SPLAT_RES = 512;
+  const SPLAT_RES = 256;
   const splatRgba = new Uint8Array(SPLAT_RES * SPLAT_RES * 4);
   const rootAlbRgba = new Uint8Array(SPLAT_RES * SPLAT_RES * 4);
 
@@ -664,8 +780,8 @@ async function main() {
     }
   }
 
-  const terrainMacroPath = join(prepTexDir, "terrain-macro-albedo-2k.png");
-  const terrainSplatPath = join(prepTexDir, "terrain-splat-512.png");
+  const terrainMacroPath = join(prepTexDir, "terrain-macro-albedo-512.png");
+  const terrainSplatPath = join(prepTexDir, "terrain-splat-256.png");
   await Promise.all([
     sharp(Buffer.from(macroRgba), { raw: { width: MACRO_RES, height: MACRO_RES, channels: 4 } })
       .png({ compressionLevel: 6 })
@@ -696,7 +812,7 @@ async function main() {
       mTex("shrub_02", "shrub_02_diff_1k.jpg"),
       manifest.models.shrub_02.alphaMaps.alpha,
       join(prepTexDir, "shrub_02_rgba.png"),
-      1024
+      512
     ),
     chainlinkWireRgba: await compositeRgbaAlphaPng(
       mTex("modular_chainlink_fence", "modular_chainlink_fence_wire_diff_1k.jpg"),
@@ -774,16 +890,18 @@ async function main() {
   const glbHash = sha256(glbBytes);
   console.log(
     `[prepare:procedural-frontier] Patched GLB (${(glbBytes.length / (1024 * 1024)).toFixed(1)} MiB, ` +
-      `resized=${patchedInfo.resizedCount}): foliage=${patchedInfo.foliageNames.length}, ` +
-      `fence=${patchedInfo.fenceNames.length}, glass=${patchedInfo.glassNames.length}`
+      `resized=${patchedInfo.resizedCount}, deduped=${patchedInfo.dedupedCount}, uniqueImages=${patchedInfo.uniqueImages}): ` +
+      `foliage=${patchedInfo.foliageNames.length}, fence=${patchedInfo.fenceNames.length}, glass=${patchedInfo.glassNames.length}`
   );
 
   // -------------------------------------------------------------------------
-  // STAGE 3: Native EEngine Offline Cook (OEGPACK V5 + Resident BC7/BC5 + SVT)
+  // STAGE 3: Native EEngine Offline Cook (OEGPACK V5 + Pure Resident BC7/BC5 extreme q=50, ZERO SVT!)
   // -------------------------------------------------------------------------
   const tStage3 = performance.now();
   if (!flags.has("--skip-scene-cook") || !existsSync(join(cookOutDir, "release.json"))) {
-    console.log("[prepare:procedural-frontier] Stage 3: Running EEngine native offline cook (main_terrain SVT + BC7/BC5 --fixed)...");
+    console.log(
+      `[prepare:procedural-frontier] Stage 3: Running EEngine native offline cook (pure resident BC7/BC5, quality=${process.env.EENGINE_IMAGE_QUALITY}, zero SVT)...`
+    );
     await rm(cookOutDir, { recursive: true, force: true });
     await cookOfflineScene({
       input: glbPath,
@@ -793,7 +911,7 @@ async function main() {
       prepareConcurrency: 4,
       cookThreads: 4,
       tiled: false,
-      virtualMaterials: ["main_terrain"],
+      virtualMaterials: [],
       cookMode: "fixed",
       assemblyBaseBytes: 1280 * 1024 * 1024,
       domainCapacityBytes: 1536 * 1024 * 1024,
@@ -869,7 +987,7 @@ async function main() {
   );
 
   // -------------------------------------------------------------------------
-  // STAGE 4: Headless Chrome WebGPU Bake of 6 Photogrammetry Whole-Tree 8x8 Impostors
+  // STAGE 4: Headless Chrome WebGPU Bake of 3 Photogrammetry Whole-Tree 6x6 WebP Impostors
   // -------------------------------------------------------------------------
   const tStage4 = performance.now();
   const impSourcesJson = JSON.parse(await readFile(impostorJsonPath, "utf8"));
@@ -877,10 +995,10 @@ async function main() {
   if (
     !flags.has("--skip-impostors") ||
     !existsSync(join(cookedDir, "impostors-meta.json")) ||
-    !existsSync(join(cookedDir, "impostors-atlas.bin.gz"))
+    !existsSync(join(cookedDir, "impostors-atlas.bin"))
   ) {
     console.log(
-      `[prepare:procedural-frontier] Stage 4: Baking ${impSourcesJson.impostors.length} photogrammetry whole-tree impostors (8x8 @ 128px, 64-ray AO + 16³ volume)...`
+      `[prepare:procedural-frontier] Stage 4: Baking ${impSourcesJson.impostors.length} photogrammetry whole-tree impostors (6x6 @ 128px, 64-ray AO + 16³ volume -> WebP)...`
     );
     const { createServer } = await import(
       pathToFileURL(resolve(root, "validation/node_modules/vite/dist/node/index.js")).href
@@ -889,7 +1007,7 @@ async function main() {
       pathToFileURL(resolve(root, "validation/node_modules/playwright-core/index.mjs")).href
     );
 
-    const gridSize = 8;
+    const gridSize = 6;
     const cellSize = 128;
     const atlasSize = gridSize * cellSize;
     const planeBytes = atlasSize * atlasSize * 4;
@@ -1176,55 +1294,107 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       await server.close();
     }
 
+    // Pack each RGBA8 impostor plane into 100% opaque (A=255) RGB WebPs so browser Canvas 2D decoding
+    // NEVER premultiplies or zeroes RGB channels when A=0 (e.g. trunk SSS=0 or sky mask A=0)!
+    const encodeOpaqueRgbWebp = (rgb3Buf, quality) =>
+      sharp(rgb3Buf, { raw: { width: atlasSize, height: atlasSize, channels: 3 } })
+        .webp({ quality, effort: 5, smartSubsample: false })
+        .toBuffer();
+
+    const extractRgb3 = (rgbaBuf) => {
+      const px = atlasSize * atlasSize;
+      const out = Buffer.allocUnsafe(px * 3);
+      for (let p = 0; p < px; p++) {
+        out[p * 3] = rgbaBuf[p * 4];
+        out[p * 3 + 1] = rgbaBuf[p * 4 + 1];
+        out[p * 3 + 2] = rgbaBuf[p * 4 + 2];
+      }
+      return out;
+    };
+
+    const packThreeAlphasRgb3 = (rgbaA, rgbaB, rgbaC) => {
+      const px = atlasSize * atlasSize;
+      const out = Buffer.allocUnsafe(px * 3);
+      for (let p = 0; p < px; p++) {
+        out[p * 3] = rgbaA[p * 4 + 3];
+        out[p * 3 + 1] = rgbaB ? rgbaB[p * 4 + 3] : 255;
+        out[p * 3 + 2] = rgbaC ? rgbaC[p * 4 + 3] : 255;
+      }
+      return out;
+    };
+
     const atlasCollector = new BinaryCollector();
     const layersOut = [];
     for (let i = 0; i < impSourcesJson.impostors.length; i++) {
       const buf = layerBuffers[i];
       const m = layerMetas[i];
       assert.ok(buf && m, `Missing baked impostor layer ${i}`);
-      const albSlice = atlasCollector.append(buf.subarray(0, planeBytes), 4);
-      const ndSlice = atlasCollector.append(buf.subarray(planeBytes, planeBytes * 2), 4);
-      const ormSlice = atlasCollector.append(buf.subarray(planeBytes * 2, planeBytes * 3), 4);
-      const visSlice = atlasCollector.append(buf.subarray(planeBytes * 3, planeBytes * 4), 4);
+      const albRaw = buf.subarray(0, planeBytes);
+      const ndRaw = buf.subarray(planeBytes, planeBytes * 2);
+      const ormRaw = buf.subarray(planeBytes * 2, planeBytes * 3);
+      const visRaw = buf.subarray(planeBytes * 3, planeBytes * 4);
+      const [albRgbW, ndRgbW, ormRgbW, visRgbW, alpha1W, alpha2W] = await Promise.all([
+        encodeOpaqueRgbWebp(extractRgb3(albRaw), 88),
+        encodeOpaqueRgbWebp(extractRgb3(ndRaw), 94),
+        encodeOpaqueRgbWebp(extractRgb3(ormRaw), 88),
+        encodeOpaqueRgbWebp(extractRgb3(visRaw), 90),
+        encodeOpaqueRgbWebp(packThreeAlphasRgb3(albRaw, ndRaw, ormRaw), 96),
+        encodeOpaqueRgbWebp(packThreeAlphasRgb3(visRaw, null, null), 92)
+      ]);
+      const albSlice = atlasCollector.append(albRgbW, 4);
+      const ndSlice = atlasCollector.append(ndRgbW, 4);
+      const ormSlice = atlasCollector.append(ormRgbW, 4);
+      const visSlice = atlasCollector.append(visRgbW, 4);
+      const a1Slice = atlasCollector.append(alpha1W, 4);
+      const a2Slice = atlasCollector.append(alpha2W, 4);
       const volSlice = atlasCollector.append(buf.subarray(planeBytes * 4, expectedUploadBytes), 4);
       layersOut.push({
         ...m,
-        albedoOffset: albSlice.offset,
-        normalDepthOffset: ndSlice.offset,
-        ormSssOffset: ormSlice.offset,
-        canopyVisOffset: visSlice.offset,
+        albedoRgbOffset: albSlice.offset,
+        albedoRgbBytes: albSlice.bytes,
+        normalRgbOffset: ndSlice.offset,
+        normalRgbBytes: ndSlice.bytes,
+        ormRgbOffset: ormSlice.offset,
+        ormRgbBytes: ormSlice.bytes,
+        canopyVisRgbOffset: visSlice.offset,
+        canopyVisRgbBytes: visSlice.bytes,
+        alphaPack1Offset: a1Slice.offset,
+        alphaPack1Bytes: a1Slice.bytes,
+        alphaPack2Offset: a2Slice.offset,
+        alphaPack2Bytes: a2Slice.bytes,
         canopyVolumeOffset: volSlice.offset,
         canopyVolumeBytes,
         planeBytes
       });
     }
-    const rawAtlas = Buffer.concat(atlasCollector.chunks);
-    const gzAtlas = gzipSync(rawAtlas, { level: 6 });
-    await atomicWrite(join(cookedDir, "impostors-atlas.bin.gz"), gzAtlas);
+    const packedAtlas = Buffer.concat(atlasCollector.chunks);
+    await rm(join(cookedDir, "impostors-atlas.bin.gz"), { force: true });
+    await atomicWrite(join(cookedDir, "impostors-atlas.bin"), packedAtlas);
     bakedImpostorMeta = {
-      schema: "eengine-octahedral-impostors-v2",
+      schema: "eengine-octahedral-impostors-webp-opaque-v3",
+      encoding: "webp-opaque-rgb",
       gridSize,
       cellSize,
       atlasSize,
-      rawBytes: rawAtlas.byteLength,
-      gzipBytes: gzAtlas.byteLength,
-      sha256Raw: sha256(rawAtlas),
+      packedBytes: packedAtlas.byteLength,
+      sha256Packed: sha256(packedAtlas),
       layers: layersOut
     };
     await atomicWrite(join(cookedDir, "impostors-meta.json"), JSON.stringify(bakedImpostorMeta, null, 2));
     console.log(
       `[prepare:procedural-frontier] Stage 4 done in ${((performance.now() - tStage4) / 1000).toFixed(1)}s: ` +
-        `${layersOut.length} photogrammetry 8x8@128px 64-ray AO impostors (${(gzAtlas.byteLength / (1024 * 1024)).toFixed(2)} MiB gz)`
+        `${layersOut.length} photogrammetry ${gridSize}x${gridSize}@${cellSize}px 64-ray AO WebP impostors ` +
+        `(${(packedAtlas.byteLength / (1024 * 1024)).toFixed(2)} MiB)`
     );
   } else {
     bakedImpostorMeta = JSON.parse(await readFile(join(cookedDir, "impostors-meta.json"), "utf8"));
   }
 
   // -------------------------------------------------------------------------
-  // STAGE 5: Channel-B GroundCover Pack (8 Real Poly Haven 3D PBR Meshes!)
+  // STAGE 5: Compact Deduplicated WebP Channel-B GroundCover Pack (8 Real 3D PBR Meshes, 5 Shared Texture Sets!)
   // -------------------------------------------------------------------------
   const tStage5 = performance.now();
-  const GC_DENSITY_RES = 512;
+  const GC_DENSITY_RES = 256;
   const gcDensityRgba = computeFrontierGroundCoverDensityRgba({
     width: GC_DENSITY_RES,
     height: GC_DENSITY_RES,
@@ -1240,17 +1410,35 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     grassSeed: WORLD_SEED
   });
 
-  const gcBin = new BinaryCollector();
-  const hfSlice = gcBin.append(terrain.heights, 4);
-  const densSlice = gcBin.append(gcDensityRgba, 4);
-  const rootAlbSlice = gcBin.append(rootAlbRgba, 4);
-  const regSlice = gcBin.append(terrain.regions, 4);
-  const roadSlice = gcBin.append(terrain.roadMask, 4);
-  const creekSlice = gcBin.append(terrain.creekMask, 4);
-  const padSlice = gcBin.append(terrain.padMask, 4);
+  // Pack all non-image binary arrays (terrain heightfield, density, live masks, 8 mesh geometries) into one gzipped sub-blob
+  const geomBin = new BinaryCollector();
+  const hfSlice = geomBin.append(terrain.heights, 4);
+  const densSlice = geomBin.append(gcDensityRgba, 4);
+  const regSlice = geomBin.append(terrain.regions, 4);
+  const roadSlice = geomBin.append(terrain.roadMask, 4);
+  const creekSlice = geomBin.append(terrain.creekMask, 4);
+  const padSlice = geomBin.append(terrain.padMask, 4);
 
   const gcSrcJson = JSON.parse(await readFile(gcJsonPath, "utf8"));
   const gcSrcBuf = await readFile(gcBinPath);
+
+  // Deduplicate textures across meshes (fern_a/b/c share 1 fern_02 WebP; grass_tuft_mid/tall share 1 grass_medium_01 WebP!)
+  const gcPack = new BinaryCollector();
+  const rootAlbRgb = Buffer.allocUnsafe(SPLAT_RES * SPLAT_RES * 3);
+  for (let p = 0; p < SPLAT_RES * SPLAT_RES; p++) {
+    rootAlbRgb[p * 3] = rootAlbRgba[p * 4];
+    rootAlbRgb[p * 3 + 1] = rootAlbRgba[p * 4 + 1];
+    rootAlbRgb[p * 3 + 2] = rootAlbRgba[p * 4 + 2];
+  }
+  const rootAlbWebp = await sharp(rootAlbRgb, {
+    raw: { width: SPLAT_RES, height: SPLAT_RES, channels: 3 }
+  })
+    .webp({ quality: 86, effort: 5 })
+    .toBuffer();
+  const rootAlbSlice = gcPack.append(rootAlbWebp, 4);
+
+  const texSetByKey = new Map();
+  const gcTextureSetsOut = [];
   const gcMeshesOut = [];
 
   for (const gm of gcSrcJson.meshes) {
@@ -1259,39 +1447,87 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     const uv = gcSrcBuf.subarray(gm.uvOff, gm.uvOff + gm.uvBytes);
     const idx = gcSrcBuf.subarray(gm.idxOff, gm.idxOff + gm.idxBytes);
 
-    const posS = gcBin.append(pos, 4);
-    const normS = gcBin.append(norm, 4);
-    const uvS = gcBin.append(uv, 4);
-    const idxS = gcBin.append(idx, 4);
+    const posS = geomBin.append(pos, 4);
+    const normS = geomBin.append(norm, 4);
+    const uvS = geomBin.append(uv, 4);
+    const idxS = geomBin.append(idx, 4);
 
     const texSize = gm.key.startsWith("fern") ? 512 : 256;
-    const diffRgba = await decodeRgbaResized(gm.diffPath, texSize, true);
-    if (gm.alphaPath && existsSync(gm.alphaPath)) {
-      const aRgba = await decodeRgbaResized(gm.alphaPath, texSize, false);
-      let aMin = 255, aMax = 0;
-      for (let i = 3; i < aRgba.length; i += 4) {
-        if (aRgba[i] < aMin) aMin = aRgba[i];
-        if (aRgba[i] > aMax) aMax = aRgba[i];
-      }
-      const useA = aMax - aMin > 20;
-      for (let i = 0; i < texSize * texSize; i++) {
-        diffRgba[i * 4 + 3] = useA ? aRgba[i * 4 + 3] : aRgba[i * 4];
-      }
-    }
-    const albRgba = gm.alphaCutoff > 0 ? bleedRgbaOverAlpha(diffRgba, texSize, texSize, 14, 12) : diffRgba;
-    const albMips = buildCoveragePreservingMipChainCpu(albRgba, texSize, texSize, gm.alphaCutoff, 2.4);
-    const albMipMeta = albMips.map((m) => {
-      const s = gcBin.append(m.data, 4);
-      return { width: m.width, height: m.height, offset: s.offset, bytes: s.bytes };
-    });
+    const texKey = `${gm.diffPath}|${gm.alphaPath ?? ""}|${gm.normalPath ?? ""}|${texSize}|${gm.alphaCutoff}`;
+    let textureSetIndex = texSetByKey.get(texKey);
 
-    let normMipMeta = null;
-    if (gm.normalPath && existsSync(gm.normalPath)) {
-      const normRgba = await decodeRgbaResized(gm.normalPath, texSize, false);
-      const normMips = buildNormalMipChainCpu(normRgba, texSize, texSize);
-      normMipMeta = normMips.map((m) => {
-        const s = gcBin.append(m.data, 4);
-        return { width: m.width, height: m.height, offset: s.offset, bytes: s.bytes };
+    if (textureSetIndex === undefined) {
+      const diffRgba = await decodeRgbaResized(gm.diffPath, texSize, true);
+      if (gm.alphaPath && existsSync(gm.alphaPath)) {
+        const aRgba = await decodeRgbaResized(gm.alphaPath, texSize, false);
+        let aMin = 255, aMax = 0;
+        for (let i = 3; i < aRgba.length; i += 4) {
+          if (aRgba[i] < aMin) aMin = aRgba[i];
+          if (aRgba[i] > aMax) aMax = aRgba[i];
+        }
+        const useA = aMax - aMin > 20;
+        for (let i = 0; i < texSize * texSize; i++) {
+          diffRgba[i * 4 + 3] = useA ? aRgba[i * 4 + 3] : aRgba[i * 4];
+        }
+      }
+      const albRgba = gm.alphaCutoff > 0 ? bleedRgbaOverAlpha(diffRgba, texSize, texSize, 14, 12) : diffRgba;
+      const px = texSize * texSize;
+      const albRgb = Buffer.allocUnsafe(px * 3);
+      for (let p = 0; p < px; p++) {
+        albRgb[p * 3] = albRgba[p * 4];
+        albRgb[p * 3 + 1] = albRgba[p * 4 + 1];
+        albRgb[p * 3 + 2] = albRgba[p * 4 + 2];
+      }
+      const albWebp = await sharp(albRgb, { raw: { width: texSize, height: texSize, channels: 3 } })
+        .webp({ quality: 84, effort: 5 })
+        .toBuffer();
+      const albS = gcPack.append(albWebp, 4);
+
+      // Separate opaque alpha mask WebP preserves edge-bled RGB completely without Canvas 2D premultiplication!
+      let alphaSOut = null;
+      if (gm.alphaCutoff > 0) {
+        const aRgb = Buffer.allocUnsafe(px * 3);
+        for (let p = 0; p < px; p++) {
+          const a = albRgba[p * 4 + 3];
+          aRgb[p * 3] = a;
+          aRgb[p * 3 + 1] = a;
+          aRgb[p * 3 + 2] = a;
+        }
+        const aWebp = await sharp(aRgb, { raw: { width: texSize, height: texSize, channels: 3 } })
+          .webp({ quality: 95, effort: 5 })
+          .toBuffer();
+        const as = gcPack.append(aWebp, 4);
+        alphaSOut = { offset: as.offset, bytes: as.bytes };
+      }
+
+      let normSOut = null;
+      if (gm.normalPath && existsSync(gm.normalPath)) {
+        const normRgba = await decodeRgbaResized(gm.normalPath, texSize, false);
+        const normRgb = Buffer.allocUnsafe(px * 3);
+        for (let p = 0; p < px; p++) {
+          normRgb[p * 3] = normRgba[p * 4];
+          normRgb[p * 3 + 1] = normRgba[p * 4 + 1];
+          normRgb[p * 3 + 2] = normRgba[p * 4 + 2];
+        }
+        const normWebp = await sharp(normRgb, { raw: { width: texSize, height: texSize, channels: 3 } })
+          .webp({ quality: 88, effort: 5 })
+          .toBuffer();
+        const ns = gcPack.append(normWebp, 4);
+        normSOut = { offset: ns.offset, bytes: ns.bytes };
+      }
+
+      textureSetIndex = gcTextureSetsOut.length;
+      texSetByKey.set(texKey, textureSetIndex);
+      gcTextureSetsOut.push({
+        width: texSize,
+        height: texSize,
+        alphaCutoff: gm.alphaCutoff,
+        albedoOffset: albS.offset,
+        albedoBytes: albS.bytes,
+        alphaOffset: alphaSOut ? alphaSOut.offset : null,
+        alphaBytes: alphaSOut ? alphaSOut.bytes : 0,
+        normalOffset: normSOut ? normSOut.offset : null,
+        normalBytes: normSOut ? normSOut.bytes : 0
       });
     }
 
@@ -1301,25 +1537,27 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       alphaCutoff: gm.alphaCutoff,
       vertexCount: gm.vertexCount,
       indexCount: gm.indexCount,
+      textureSetIndex,
       posOffset: posS.offset, posBytes: posS.bytes,
       normOffset: normS.offset, normBytes: normS.bytes,
       uvOffset: uvS.offset, uvBytes: uvS.bytes,
-      idxOffset: idxS.offset, idxBytes: idxS.bytes,
-      albedoWidth: texSize,
-      albedoHeight: texSize,
-      albedoMips: albMipMeta,
-      normalMips: normMipMeta
+      idxOffset: idxS.offset, idxBytes: idxS.bytes
     });
   }
 
-  const rawGcBin = Buffer.concat(gcBin.chunks);
-  const gzGcBin = gzipSync(rawGcBin, { level: 6 });
-  await atomicWrite(join(cookedDir, "ground-cover-baked.bin.gz"), gzGcBin);
+  const rawGeomBuf = Buffer.concat(geomBin.chunks);
+  const gzGeomBuf = gzipSync(rawGeomBuf, { level: 9 });
+  const geomGzSlice = gcPack.append(gzGeomBuf, 4);
+
+  const packedGcBin = Buffer.concat(gcPack.chunks);
+  await rm(join(cookedDir, "ground-cover-baked.bin.gz"), { force: true });
+  await atomicWrite(join(cookedDir, "ground-cover-baked.bin"), packedGcBin);
   const gcBakedMeta = {
-    schema: "eengine-procedural-ground-cover-v1",
-    rawBytes: rawGcBin.byteLength,
-    gzipBytes: gzGcBin.byteLength,
-    sha256Raw: sha256(rawGcBin),
+    schema: "eengine-procedural-ground-cover-webp-v2",
+    packedBytes: packedGcBin.byteLength,
+    sha256Packed: sha256(packedGcBin),
+    geomGzipOffset: geomGzSlice.offset,
+    geomGzipBytes: geomGzSlice.bytes,
     terrain: {
       originX: WORLD_ORIGIN,
       originZ: WORLD_ORIGIN,
@@ -1332,15 +1570,21 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       densityWidth: GC_DENSITY_RES, densityHeight: GC_DENSITY_RES,
       densityOffset: densSlice.offset, densityBytes: densSlice.bytes,
       albedoWidth: SPLAT_RES, albedoHeight: SPLAT_RES,
-      albedoOffset: rootAlbSlice.offset, albedoBytes: rootAlbSlice.bytes,
+      albedoWebpOffset: rootAlbSlice.offset, albedoWebpBytes: rootAlbSlice.bytes,
       liveRegionsOffset: regSlice.offset, liveRegionsBytes: regSlice.bytes,
       liveRoadOffset: roadSlice.offset, liveRoadBytes: roadSlice.bytes,
       liveCreekOffset: creekSlice.offset, liveCreekBytes: creekSlice.bytes,
       livePadOffset: padSlice.offset, livePadBytes: padSlice.bytes
     },
+    textureSets: gcTextureSetsOut,
     meshes: gcMeshesOut
   };
   await atomicWrite(join(cookedDir, "ground-cover-baked.json"), JSON.stringify(gcBakedMeta, null, 2));
+  console.log(
+    `[prepare:procedural-frontier] Stage 5 done in ${((performance.now() - tStage5) / 1000).toFixed(1)}s: ` +
+      `${gcMeshesOut.length} 3D PBR meshes sharing ${gcTextureSetsOut.length} WebP texture sets ` +
+      `(${(packedGcBin.byteLength / (1024 * 1024)).toFixed(2)} MiB)`
+  );
 
   // Build exact modelIndex -> CookedModelImpostorBinding map for all 6 photogrammetry conifers!
   const impostorByModel = {};

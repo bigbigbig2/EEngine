@@ -178,15 +178,6 @@ def make_pbr_material(
         nt.links.new(tex.outputs["Color"], sep.inputs["Color"])
         nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
         nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
-        # Connect AO to glTF Settings node so glTF exports occlusionTexture cleanly
-        gltf_grp = bpy.data.node_groups.get("glTF Material Output")
-        if gltf_grp is None:
-            gltf_grp = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
-            gltf_grp.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
-        ao_node = nt.nodes.new("ShaderNodeGroup")
-        ao_node.node_tree = gltf_grp
-        ao_node.location = (100, -280)
-        nt.links.new(sep.outputs["Red"], ao_node.inputs["Occlusion"])
 
     if normal_path and os.path.exists(normal_path):
         tex = nt.nodes.new("ShaderNodeTexImage")
@@ -346,11 +337,15 @@ def join_objects_to_single_mesh(objs, name, recenter_xy=True, ground_z=True, sca
     return out_me
 
 
-def decimate_mesh_data(me, ratio, name_tag="dec"):
+def decimate_mesh_data(me, ratio, name_tag="dec", use_weld=False):
     if ratio >= 0.99 or len(me.polygons) < 400:
         return me
     tmp = bpy.data.objects.new(f"_tmp_{name_tag}", me)
     root_col.objects.link(tmp)
+    # Only weld closed manifold photogrammetry scans (e.g. boulders/cliffs); never weld branching trees/trusses!
+    if use_weld:
+        weld = tmp.modifiers.new("Weld", "WELD")
+        weld.merge_threshold = 1e-4
     mod = tmp.modifiers.new("Dec", "DECIMATE")
     mod.decimate_type = "COLLAPSE"
     mod.ratio = float(ratio)
@@ -362,6 +357,57 @@ def decimate_mesh_data(me, ratio, name_tag="dec"):
     root_col.objects.unlink(tmp)
     bpy.data.objects.remove(tmp)
     return new_me
+
+
+def decimate_to_target(me, max_tris, name_tag="dec", use_weld=False):
+    """Silhouette-preserving collapse decimation when polygon count exceeds `max_tris`."""
+    cur = len(me.polygons)
+    if max_tris is None or max_tris <= 0 or cur <= max_tris or cur < 400:
+        return me
+    ratio = max(0.02, min(0.98, float(max_tris) / float(cur)))
+    return decimate_mesh_data(me, ratio, name_tag, use_weld=use_weld)
+
+
+def merge_world_objects_in_place(objs, merged_name, col):
+    """Merges a group of static world-placed Blender objects into one shared-origin mesh to reduce model count."""
+    valid = [o for o in objs if o is not None and o.type == "MESH"]
+    if not valid:
+        return None
+    # Flush newly assigned location/rotation_euler/scale into matrix_world before baking!
+    bpy.context.view_layer.update()
+    bm = bmesh.new()
+    mat_list = []
+    mat_map = {}
+    for o in valid:
+        me_tmp = o.data.copy()
+        me_tmp.transform(o.matrix_world)
+        local_to_global = []
+        for m in me_tmp.materials:
+            if m is None:
+                local_to_global.append(0)
+                continue
+            if m.name not in mat_map:
+                mat_map[m.name] = len(mat_list)
+                mat_list.append(m)
+            local_to_global.append(mat_map[m.name])
+        start_faces = len(bm.faces)
+        bm.from_mesh(me_tmp)
+        bm.faces.ensure_lookup_table()
+        if local_to_global:
+            for f in bm.faces[start_faces:]:
+                mi = f.material_index
+                f.material_index = local_to_global[mi] if mi < len(local_to_global) else 0
+        bpy.data.meshes.remove(me_tmp)
+    out_me = bpy.data.meshes.new(merged_name)
+    bm.to_mesh(out_me)
+    bm.free()
+    for m in mat_list:
+        out_me.materials.append(m)
+    out_me.update()
+    remove_objects(valid)
+    out_obj = bpy.data.objects.new(merged_name, out_me)
+    col.objects.link(out_obj)
+    return out_obj
 
 
 def replace_material_diffuse_with_rgba(mat, rgba_path, double_sided=True):
@@ -401,7 +447,7 @@ def tune_glass_material(mat, tint=(0.05, 0.08, 0.11, 1.0), alpha=0.32, roughness
     if mat is None:
         return
     mat.use_nodes = True
-    mat.use_backface_culling = False
+    mat.use_backface_culling = alpha >= 0.99
     nt = mat.node_tree
     bsdf = None
     for n in nt.nodes:
@@ -410,7 +456,7 @@ def tune_glass_material(mat, tint=(0.05, 0.08, 0.11, 1.0), alpha=0.32, roughness
             break
     if bsdf is None:
         return
-    for inp_name in ("Base Color", "Roughness", "Metallic", "Alpha", "Transmission Weight"):
+    for inp_name in ("Base Color", "Roughness", "Metallic", "Alpha", "Transmission Weight", "Normal"):
         if inp_name in bsdf.inputs:
             for lnk in list(bsdf.inputs[inp_name].links):
                 nt.links.remove(lnk)
@@ -745,20 +791,21 @@ mat_det_forest = make_polyhaven_surface_mat("forest_ground_04", "terrain_detail_
 mat_det_trail = make_polyhaven_surface_mat("bicolour_gravel", "terrain_detail_trail")
 
 CHUNKS = 4
-CHUNK_STEPS = (GRID_RES - 1) // CHUNKS  # 64
+TERRAIN_STEP = 2  # 129x129 rendered mesh (32,768 tris = 1.72m spacing); preserves full 257x257 HEIGHTS for GroundCover!
+CHUNK_STEPS = (GRID_RES - 1) // (CHUNKS * TERRAIN_STEP)  # 32
 for cz in range(CHUNKS):
     for cx in range(CHUNKS):
-        gz0 = cz * CHUNK_STEPS
-        gx0 = cx * CHUNK_STEPS
+        gz0 = cz * CHUNK_STEPS * TERRAIN_STEP
+        gx0 = cx * CHUNK_STEPS * TERRAIN_STEP
         cw = CHUNK_STEPS + 1
         verts_co = np.empty((cw * cw, 3), dtype=np.float32)
         uvs = np.empty((cw * cw, 2), dtype=np.float32)
         for lz in range(cw):
-            gz = gz0 + lz
+            gz = gz0 + lz * TERRAIN_STEP
             vz = gz / (GRID_RES - 1)
             wz = WORLD_ORIGIN + vz * WORLD_SIZE
             for lx in range(cw):
-                gx = gx0 + lx
+                gx = gx0 + lx * TERRAIN_STEP
                 vx = gx / (GRID_RES - 1)
                 wx = WORLD_ORIGIN + vx * WORLD_SIZE
                 wy = float(HEIGHTS[gz, gx])
@@ -1004,14 +1051,16 @@ place_instance("outpost_retaining_skirt", skirt_me, apron_cx, PAD_Y - 1.64, apro
 walkway_me = make_box_uv_mesh("station_concrete_plinth", 13.6, 10.6, 0.24, mat_concrete, uv_tile=2.5, bevel_w=0.03)
 place_instance("station_concrete_plinth", walkway_me, -7.5, PAD_Y - 0.16, -7.0, col=outpost_col)
 
-# Subtle worn painted safety lane strips near garage apron (2mm flush matte paint, NOT 3D planks!)
+# Subtle worn painted safety lane strips near garage apron (2mm flush matte paint, merged into 1 model!)
+apron_line_objs = []
 for sx, sz, w, d in [
     (-7.5, 5.2, 7.6, 0.14),
     (-11.2, 1.8, 0.14, 6.8),
     (-3.8, 1.8, 0.14, 6.8),
 ]:
     st_me = make_box_uv_mesh(f"apron_line_{sx}_{sz}", w, d, 0.004, mat_paint_marking, uv_tile=1.0)
-    place_instance(f"apron_line_{sx}_{sz}", st_me, sx, PAD_Y + 0.041, sz, col=outpost_col)
+    apron_line_objs.append(place_instance(f"apron_line_{sx}_{sz}", st_me, sx, PAD_Y + 0.041, sz, col=outpost_col))
+merge_world_objects_in_place(apron_line_objs, "apron_lane_markings", outpost_col)
 
 # --- 2B. Building 1 — Two-Story Brick Research & Generator Station (modular_factory_facade) ---
 print("  [outpost] Loading modular_factory_facade 2K kit...")
@@ -1155,7 +1204,11 @@ for fi, fx in enumerate([-11.2, -7.5, -3.8]):
 
 # Interior shelving (`steel_frame_shelves_01` scaled 0.10x to real 2.14m tall!)
 shelf_objs = import_gltf_objects("steel_frame_shelves_01")
-shelf_me = join_objects_to_single_mesh(shelf_objs, "proto_steel_shelf", recenter_xy=True, ground_z=True, scale_factor=0.10)
+shelf_me = decimate_to_target(
+    join_objects_to_single_mesh(shelf_objs, "proto_steel_shelf", recenter_xy=True, ground_z=True, scale_factor=0.10),
+    3000,
+    "steel_shelf",
+)
 remove_objects(shelf_objs)
 place_instance("station_int_shelf_1", shelf_me, -10.4, ST_Y + 3.08, -6.2, yaw=0.0, col=outpost_col)
 place_instance("station_int_shelf_2", shelf_me, -4.8, ST_Y + 3.08, -6.2, yaw=0.0, col=outpost_col)
@@ -1171,9 +1224,17 @@ fe_parts = [
     fe_by_name["modular_fire_escape_platform_middle"],
     fe_by_name["modular_fire_escape_railing_middle"],
 ]
-fe_unit_me = join_objects_to_single_mesh(fe_parts, "proto_fire_escape_unit", recenter_xy=True, ground_z=True)
-fe_stairs_me = join_objects_to_single_mesh(
-    [fe_by_name["modular_fire_escape_stairs"]], "proto_fire_escape_stairs", recenter_xy=True, ground_z=True
+fe_unit_me = decimate_to_target(
+    join_objects_to_single_mesh(fe_parts, "proto_fire_escape_unit", recenter_xy=True, ground_z=True),
+    8500,
+    "fire_escape_unit",
+)
+fe_stairs_me = decimate_to_target(
+    join_objects_to_single_mesh(
+        [fe_by_name["modular_fire_escape_stairs"]], "proto_fire_escape_stairs", recenter_xy=True, ground_z=True
+    ),
+    4000,
+    "fire_escape_stairs",
 )
 remove_objects(fe_objs)
 # Bolt fire escape onto Station West wall (cleanly visible in Hero & Aerial shots without blocking East loading bay!)
@@ -1181,7 +1242,10 @@ place_instance("station_fire_escape", fe_unit_me, -14.2, PAD_Y + 0.06, -6.8, yaw
 
 # Rooftop AC units (`exterior_aircon_unit`)
 ac_objs = import_gltf_objects("exterior_aircon_unit")
-ac_protos = [join_objects_to_single_mesh([o], f"proto_ac_{i}", True, True) for i, o in enumerate(ac_objs)]
+ac_protos = [
+    decimate_to_target(join_objects_to_single_mesh([o], f"proto_ac_{i}", True, True), 3000, f"ac_{i}")
+    for i, o in enumerate(ac_objs)
+]
 remove_objects(ac_objs)
 ROOF_Y = ST_Y + 6.04
 place_instance("roof_ac_1", ac_protos[0], -10.8, ROOF_Y, -9.2, yaw=0.0, scale=1.25, col=outpost_col)
@@ -1191,11 +1255,15 @@ place_instance("wall_ac_east", ac_protos[-1], -1.25, ST_Y + 2.1, -6.8, yaw=math.
 # Rooftop Rectangular Galvanized Airducts (`modular_airduct_rectangular_01`)
 duct_objs = import_gltf_objects("modular_airduct_rectangular_01")
 duct_by_name = {o.name: o for o in duct_objs}
-duct_long_me = join_objects_to_single_mesh(
-    [duct_by_name["modular_airduct_rectangular_01_tripple_01"]], "proto_duct_long", True, True
+duct_long_me = decimate_to_target(
+    join_objects_to_single_mesh([duct_by_name["modular_airduct_rectangular_01_tripple_01"]], "proto_duct_long", True, True),
+    2500,
+    "duct_long",
 )
-duct_bend_me = join_objects_to_single_mesh(
-    [duct_by_name["modular_airduct_rectangular_01_corner_02"]], "proto_duct_bend", True, True
+duct_bend_me = decimate_to_target(
+    join_objects_to_single_mesh([duct_by_name["modular_airduct_rectangular_01_corner_02"]], "proto_duct_bend", True, True),
+    1500,
+    "duct_bend",
 )
 remove_objects(duct_objs)
 for di, dx in enumerate([-10.2, -8.4, -6.6, -4.8]):
@@ -1205,11 +1273,15 @@ place_instance("roof_duct_bend", duct_bend_me, -3.5, ROOF_Y, -7.8, yaw=0.0, col=
 # Industrial Pipe Runs (`modular_industrial_pipes_01`) along East brick wall & generator manifold
 pipe_objs = import_gltf_objects("modular_industrial_pipes_01")
 pipe_by_name = {o.name: o for o in pipe_objs}
-pipe_long_me = join_objects_to_single_mesh(
-    [pipe_by_name["modular_industrial_pipes_01_pipe02"]], "proto_ind_pipe_long", True, True
+pipe_long_me = decimate_to_target(
+    join_objects_to_single_mesh([pipe_by_name["modular_industrial_pipes_01_pipe02"]], "proto_ind_pipe_long", True, True),
+    2000,
+    "pipe_long",
 )
-pipe_valve_me = join_objects_to_single_mesh(
-    [pipe_by_name["modular_industrial_pipes_01_pipe08"]], "proto_ind_pipe_valve", True, True
+pipe_valve_me = decimate_to_target(
+    join_objects_to_single_mesh([pipe_by_name["modular_industrial_pipes_01_pipe08"]], "proto_ind_pipe_valve", True, True),
+    2500,
+    "pipe_valve",
 )
 remove_objects(pipe_objs)
 for pi in range(3):
@@ -1242,30 +1314,31 @@ leg_mids = [
     for i in range(4)
 ]
 
+tower_steel_objs = []
 for i in range(4):
     bx, _, bz = leg_bottoms[i]
     place_instance(f"tower_pier_{i}", pier_me, bx, PAD_Y + 0.02, bz, col=outpost_col)
     place_instance(f"tower_plate_{i}", baseplate_me, bx, PAD_Y + 0.56, bz, col=outpost_col)
-    make_beam_between(f"tower_leg_{i}", leg_bottoms[i], leg_tops[i], 0.22, mat_steel_dark)
+    tower_steel_objs.append(make_beam_between(f"tower_leg_{i}", leg_bottoms[i], leg_tops[i], 0.22, mat_steel_dark))
     j = (i + 1) % 4
     # Horizontal mid & top perimeter girders
-    make_beam_between(f"tower_girder_mid_{i}", leg_mids[i], leg_mids[j], 0.14, mat_steel_dark)
-    make_beam_between(f"tower_girder_top_{i}", leg_tops[i], leg_tops[j], 0.18, mat_steel_dark)
+    tower_steel_objs.append(make_beam_between(f"tower_girder_mid_{i}", leg_mids[i], leg_mids[j], 0.14, mat_steel_dark))
+    tower_steel_objs.append(make_beam_between(f"tower_girder_top_{i}", leg_tops[i], leg_tops[j], 0.18, mat_steel_dark))
     # X-bracing diagonals (lower & upper bays)
-    make_beam_between(f"tower_brace_lo_a_{i}", leg_bottoms[i], leg_mids[j], 0.09, mat_steel_rusty)
-    make_beam_between(f"tower_brace_lo_b_{i}", leg_bottoms[j], leg_mids[i], 0.09, mat_steel_rusty)
-    make_beam_between(f"tower_brace_hi_a_{i}", leg_mids[i], leg_tops[j], 0.09, mat_steel_rusty)
-    make_beam_between(f"tower_brace_hi_b_{i}", leg_mids[j], leg_tops[i], 0.09, mat_steel_rusty)
+    tower_steel_objs.append(make_beam_between(f"tower_brace_lo_a_{i}", leg_bottoms[i], leg_mids[j], 0.09, mat_steel_rusty))
+    tower_steel_objs.append(make_beam_between(f"tower_brace_lo_b_{i}", leg_bottoms[j], leg_mids[i], 0.09, mat_steel_rusty))
+    tower_steel_objs.append(make_beam_between(f"tower_brace_hi_a_{i}", leg_mids[i], leg_tops[j], 0.09, mat_steel_rusty))
+    tower_steel_objs.append(make_beam_between(f"tower_brace_hi_b_{i}", leg_mids[j], leg_tops[i], 0.09, mat_steel_rusty))
 
 # Central steel utility riser column inside truss (matte weathered steel, NO neon glowing rings!)
 riser_me = make_cylinder_uv_mesh("tower_riser_pipe", 0.24, 0.24, 6.2, 16, mat_steel_rusty, uv_tile=1.5)
-place_instance("tower_riser_pipe", riser_me, TX, PAD_Y + 0.04, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_riser_pipe", riser_me, TX, PAD_Y + 0.04, TZ, col=outpost_col))
 
 # Cantilevered rusted steel-grate observation platform + perimeter steel guardrail
 deck_me = make_box_uv_mesh("tower_grate_deck", 4.7, 4.7, 0.18, mat_grate, uv_tile=2.0, bevel_w=0.02)
-place_instance("tower_grate_deck", deck_me, TX, DECK_Y - 0.02, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_grate_deck", deck_me, TX, DECK_Y - 0.02, TZ, col=outpost_col))
 deck_rim_me = make_box_uv_mesh("tower_deck_rim", 4.82, 4.82, 0.22, mat_steel_dark, uv_tile=2.0, bevel_w=0.02)
-place_instance("tower_deck_rim", deck_rim_me, TX, DECK_Y - 0.16, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_deck_rim", deck_rim_me, TX, DECK_Y - 0.16, TZ, col=outpost_col))
 
 # Safety handrails around the 4.7m deck
 RH = 1.05
@@ -1279,13 +1352,13 @@ for side_i in range(4):
     ]
     c0 = corners[side_i]
     c1 = corners[(side_i + 1) % 4]
-    make_beam_between(f"tower_rail_top_{side_i}", (c0[0], DECK_Y + RH, c0[1]), (c1[0], DECK_Y + RH, c1[1]), 0.05, mat_steel_rusty)
-    make_beam_between(f"tower_rail_mid_{side_i}", (c0[0], DECK_Y + RH * 0.52, c0[1]), (c1[0], DECK_Y + RH * 0.52, c1[1]), 0.04, mat_steel_rusty)
+    tower_steel_objs.append(make_beam_between(f"tower_rail_top_{side_i}", (c0[0], DECK_Y + RH, c0[1]), (c1[0], DECK_Y + RH, c1[1]), 0.05, mat_steel_rusty))
+    tower_steel_objs.append(make_beam_between(f"tower_rail_mid_{side_i}", (c0[0], DECK_Y + RH * 0.52, c0[1]), (c1[0], DECK_Y + RH * 0.52, c1[1]), 0.04, mat_steel_rusty))
     for pi in range(4):
         t = pi / 3.0
         px = c0[0] + (c1[0] - c0[0]) * t
         pz = c0[1] + (c1[1] - c0[1]) * t
-        make_beam_between(f"tower_rail_post_{side_i}_{pi}", (px, DECK_Y + 0.14, pz), (px, DECK_Y + RH, pz), 0.045, mat_steel_dark)
+        tower_steel_objs.append(make_beam_between(f"tower_rail_post_{side_i}_{pi}", (px, DECK_Y + 0.14, pz), (px, DECK_Y + RH, pz), 0.045, mat_steel_dark))
 
 # Real `modular_fire_escape` steel stairs climbing up the West side of the watchtower!
 place_instance("tower_access_stairs_1", fe_stairs_me, TX - 2.35, PAD_Y + 0.04, TZ + 0.2, yaw=math.radians(90), scale=0.82, col=outpost_col)
@@ -1295,26 +1368,26 @@ place_instance("tower_access_stairs_2", fe_stairs_me, TX - 2.35, PAD_Y + 3.10, T
 # Corrugated lower waist wall + REAL `modular_factory_facade` steel multi-pane windows on all 4 sides + warm-lit interior!
 CAB_Y = DECK_Y + 0.16
 cab_waist_me = make_box_uv_mesh("tower_cab_waist", 3.12, 3.12, 0.92, mat_corrugated, uv_tile=2.0, bevel_w=0.03)
-place_instance("tower_cab_waist", cab_waist_me, TX, CAB_Y, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_cab_waist", cab_waist_me, TX, CAB_Y, TZ, col=outpost_col))
 
 # Interior dark room core & warm ceiling strip inside cab (seen through real dusty glass panes — NO glowing walls!)
 cab_int_floor = make_box_uv_mesh("tower_cab_floor", 2.9, 2.9, 0.1, mat_interior_wall, uv_tile=2.0)
-place_instance("tower_cab_floor", cab_int_floor, TX, CAB_Y + 0.85, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_cab_floor", cab_int_floor, TX, CAB_Y + 0.85, TZ, col=outpost_col))
 cab_console = make_box_uv_mesh("tower_cab_console", 1.8, 0.65, 0.72, mat_steel_dark, uv_tile=1.5, bevel_w=0.02)
-place_instance("tower_cab_console", cab_console, TX, CAB_Y + 0.92, TZ - 0.7, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_cab_console", cab_console, TX, CAB_Y + 0.92, TZ - 0.7, col=outpost_col))
 cab_fluor = make_box_uv_mesh("tower_cab_fluor", 1.4, 0.12, 0.07, mat_fluor_warm, uv_tile=1.0)
 place_instance("tower_cab_fluor", cab_fluor, TX, CAB_Y + 2.68, TZ, col=outpost_col)
 
 # 4 Heavy steel corner posts + real multi-pane factory windows wrapping the observation cab!
 for cx_s in (-1.52, 1.52):
     for cz_s in (-1.52, 1.52):
-        make_beam_between(
+        tower_steel_objs.append(make_beam_between(
             f"cab_post_{cx_s}_{cz_s}",
             (TX + cx_s, CAB_Y + 0.88, TZ + cz_s),
             (TX + cx_s, CAB_Y + 2.85, TZ + cz_s),
             0.16,
             mat_steel_dark,
-        )
+        ))
 
 # Use real `window_centered_large_01` (width 2.22m, height 1.74m, localX in [-2.61,-0.39], localY in [0.59,2.335])
 # Re-center a clean copy of `window_centered_large_01` for exact tower cab window snapping
@@ -1350,21 +1423,21 @@ for wi, (ox, oz, yaw_d) in enumerate([
 
 # Overhanging corrugated rain-canopy roof + steel fascia
 cab_roof_me = make_box_uv_mesh("tower_cab_roof", 3.95, 3.95, 0.24, mat_corrugated, uv_tile=2.0, bevel_w=0.04)
-place_instance("tower_cab_roof", cab_roof_me, TX, CAB_Y + 2.82, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_cab_roof", cab_roof_me, TX, CAB_Y + 2.82, TZ, col=outpost_col))
 cab_fascia_me = make_box_uv_mesh("tower_cab_fascia", 4.06, 4.06, 0.12, mat_steel_dark, uv_tile=2.0, bevel_w=0.02)
-place_instance("tower_cab_fascia", cab_fascia_me, TX, CAB_Y + 2.74, TZ, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_cab_fascia", cab_fascia_me, TX, CAB_Y + 2.74, TZ, col=outpost_col))
 
 # Tower Roof Comms Mast, Precision Parabolic Dish & Aviation Strobe
 TOWER_ROOF_Y = CAB_Y + 3.06
 mast_me = make_cylinder_uv_mesh("tower_comms_mast", 0.10, 0.055, 4.4, 12, mat_steel_rusty, uv_tile=1.0)
-place_instance("tower_comms_mast", mast_me, TX + 0.65, TOWER_ROOF_Y, TZ - 0.55, col=outpost_col)
+tower_steel_objs.append(place_instance("tower_comms_mast", mast_me, TX + 0.65, TOWER_ROOF_Y, TZ - 0.55, col=outpost_col))
 beacon_me = make_cylinder_uv_mesh("tower_beacon", 0.09, 0.07, 0.16, 12, mat_beacon_red, uv_tile=0.5)
 place_instance("tower_beacon", beacon_me, TX + 0.65, TOWER_ROOF_Y + 4.42, TZ - 0.55, col=outpost_col)
 
 # Lathed parabolic satellite dish facing SW toward valley
 bm_dish = bmesh.new()
-dish_segs = 28
-dish_rings = 9
+dish_segs = 20
+dish_rings = 7
 dish_r = 1.05
 ring_verts = []
 for ri in range(dish_rings):
@@ -1391,7 +1464,7 @@ bm_dish.free()
 dish_me.materials.append(mat_radar_enamel)
 dish_me.update()
 DISH_POS = (TX - 0.55, TOWER_ROOF_Y + 1.35, TZ + 0.45)
-place_instance(
+tower_steel_objs.append(place_instance(
     "tower_parabolic_dish",
     dish_me,
     DISH_POS[0],
@@ -1401,85 +1474,99 @@ place_instance(
     pitch=math.radians(62),
     scale=0.82,
     col=outpost_col,
-)
+))
 # Feed horn LNB receiver & 3-strut tripod support in front of the dish + Yagi cross-bars on comms mast!
-make_beam_between(
+tower_steel_objs.append(make_beam_between(
     "tower_dish_pedestal",
     (TX - 0.55, TOWER_ROOF_Y, TZ + 0.45),
     (TX - 0.55, TOWER_ROOF_Y + 1.35, TZ + 0.45),
     0.14,
     mat_steel_rusty,
-)
+))
 feed_tip = (DISH_POS[0] - 0.45, DISH_POS[1] + 0.42, DISH_POS[2] + 0.55)
-make_beam_between("tower_dish_feed_arm", DISH_POS, feed_tip, 0.045, mat_steel_dark)
-make_beam_between("tower_dish_strut_l", (DISH_POS[0] - 0.52, DISH_POS[1] - 0.2, DISH_POS[2] - 0.15), feed_tip, 0.028, mat_steel_dark)
-make_beam_between("tower_dish_strut_r", (DISH_POS[0] + 0.35, DISH_POS[1] - 0.2, DISH_POS[2] + 0.35), feed_tip, 0.028, mat_steel_dark)
-make_beam_between("tower_yagi_1", (TX + 0.10, TOWER_ROOF_Y + 3.6, TZ - 0.55), (TX + 1.20, TOWER_ROOF_Y + 3.6, TZ - 0.55), 0.035, mat_steel_dark)
-make_beam_between("tower_yagi_2", (TX + 0.65, TOWER_ROOF_Y + 3.2, TZ - 1.05), (TX + 0.65, TOWER_ROOF_Y + 3.2, TZ - 0.05), 0.035, mat_steel_dark)
+tower_steel_objs.append(make_beam_between("tower_dish_feed_arm", DISH_POS, feed_tip, 0.045, mat_steel_dark))
+tower_steel_objs.append(make_beam_between("tower_dish_strut_l", (DISH_POS[0] - 0.52, DISH_POS[1] - 0.2, DISH_POS[2] - 0.15), feed_tip, 0.028, mat_steel_dark))
+tower_steel_objs.append(make_beam_between("tower_dish_strut_r", (DISH_POS[0] + 0.35, DISH_POS[1] - 0.2, DISH_POS[2] + 0.35), feed_tip, 0.028, mat_steel_dark))
+tower_steel_objs.append(make_beam_between("tower_yagi_1", (TX + 0.10, TOWER_ROOF_Y + 3.6, TZ - 0.55), (TX + 1.20, TOWER_ROOF_Y + 3.6, TZ - 0.55), 0.035, mat_steel_dark))
+tower_steel_objs.append(make_beam_between("tower_yagi_2", (TX + 0.65, TOWER_ROOF_Y + 3.2, TZ - 1.05), (TX + 0.65, TOWER_ROOF_Y + 3.2, TZ - 0.05), 0.035, mat_steel_dark))
+merge_world_objects_in_place(tower_steel_objs, "watchtower_steel_structure", outpost_col)
 
 # --- 2E. Industrial Gantry Crane (`overhead_crane`) straddling Generator/Loading Yard ---
 print("  [outpost] Loading overhead_crane, vehicles, yard machinery, fence & utility poles...")
 crane_objs = import_gltf_objects("overhead_crane")
-crane_me = join_objects_to_single_mesh(crane_objs, "proto_overhead_crane", recenter_xy=True, ground_z=True)
+crane_me = decimate_to_target(
+    join_objects_to_single_mesh(crane_objs, "proto_overhead_crane", recenter_xy=True, ground_z=True),
+    14000,
+    "overhead_crane",
+)
 remove_objects(crane_objs)
 # Mount overhead_crane (12.5m span scaled 0.62 -> 7.75m span) flush on 4 dark weathered steel gantry columns + end cross-braces!
 CRANE_X, CRANE_Z = 2.6, -7.2
 CRANE_Y = PAD_Y + 3.82
 CRANE_TOP_Y = CRANE_Y + 2.02
 place_instance("yard_overhead_crane", crane_me, CRANE_X, CRANE_Y, CRANE_Z, yaw=math.radians(90), scale=0.62, col=outpost_col)
+crane_frame_objs = []
 for gx_s in (-1.22, 1.22):
     for gz_s in (-3.55, 3.55):
-        make_beam_between(
+        crane_frame_objs.append(make_beam_between(
             f"crane_leg_{gx_s}_{gz_s}",
             (CRANE_X + gx_s, PAD_Y + 0.04, CRANE_Z + gz_s),
             (CRANE_X + gx_s, CRANE_TOP_Y, CRANE_Z + gz_s),
             0.22,
             mat_steel_rusty,
-        )
+        ))
 # End-frame tie beams locking the gantry legs into a crisp real steel structure
 for gz_s in (-3.55, 3.55):
-    make_beam_between(
+    crane_frame_objs.append(make_beam_between(
         f"crane_tie_{gz_s}",
         (CRANE_X - 1.22, CRANE_TOP_Y - 0.12, CRANE_Z + gz_s),
         (CRANE_X + 1.22, CRANE_TOP_Y - 0.12, CRANE_Z + gz_s),
         0.18,
         mat_steel_dark,
-    )
+    ))
+merge_world_objects_in_place(crane_frame_objs, "crane_gantry_frame", outpost_col)
 
-# --- 2F. Hero Yard Props (100% Real Poly Haven Photogrammetry!) ---
-def load_single_prop_proto(model_id, name, scale_factor=1.0, decimate_ratio=1.0):
+# --- 2F. Hero Yard Props (100% Real Poly Haven Photogrammetry, silhouette-preserving Tier-1 decimation!) ---
+def load_single_prop_proto(model_id, name, scale_factor=1.0, decimate_ratio=1.0, max_tris=None):
     objs = import_gltf_objects(model_id)
     for m in bpy.data.materials:
         ln = m.name.lower()
         if model_id.lower() in ln and "glass" in ln:
-            tune_glass_material(m, tint=(0.15, 0.18, 0.2, 1.0), alpha=0.45, roughness=0.08)
+            # Tiny equipment meter glass -> glossy dark reflective OPAQUE glazing (avoids 30 wasted OIT pipelines!)
+            tune_glass_material(m, tint=(0.035, 0.055, 0.075, 1.0), alpha=1.0, roughness=0.06, metallic=0.28)
     me = join_objects_to_single_mesh(objs, f"proto_{name}", recenter_xy=True, ground_z=True, scale_factor=scale_factor)
     remove_objects(objs)
     if decimate_ratio < 0.99:
         me = decimate_mesh_data(me, decimate_ratio, name)
+    if max_tris is not None:
+        me = decimate_to_target(me, max_tris, name)
     return me
 
-car_me = load_single_prop_proto("covered_car", "covered_car")
-gen_me = load_single_prop_proto("portable_generator", "portable_generator")
-comp_me = load_single_prop_proto("old_military_compressor", "old_military_compressor", decimate_ratio=0.45)
-propane_me = load_single_prop_proto("propane_tank", "propane_tank")
-barrel1_me = load_single_prop_proto("Barrel_01", "barrel_01")
-barrel2_me = load_single_prop_proto("Barrel_02", "barrel_02")
-jerry_me = load_single_prop_proto("metal_jerrycan_green", "jerrycan")
-manhole_me = load_single_prop_proto("water_manhole_cover", "manhole")
-cart_me = load_single_prop_proto("industrial_storage_cart", "storage_cart")
-weld_me = load_single_prop_proto("portable_welding_cart", "welding_cart")
-util_me = load_single_prop_proto("utility_box_01", "utility_box")
-pbox_me = load_single_prop_proto("power_box_01", "power_box")
-cam_me = load_single_prop_proto("security_camera_01", "security_camera")
-barrier1_me = load_single_prop_proto("concrete_road_barrier", "barrier_01", decimate_ratio=0.35)
-barrier2_me = load_single_prop_proto("concrete_road_barrier_02", "barrier_02", decimate_ratio=0.55)
-streetlamp_me = load_single_prop_proto("street_lamp_01", "street_lamp")
+car_me = load_single_prop_proto("covered_car", "covered_car", max_tris=12000)
+gen_me = load_single_prop_proto("portable_generator", "portable_generator", max_tris=6500)
+comp_me = load_single_prop_proto("old_military_compressor", "old_military_compressor", max_tris=8000)
+propane_me = load_single_prop_proto("propane_tank", "propane_tank", max_tris=3000)
+barrel1_me = load_single_prop_proto("Barrel_01", "barrel_01", max_tris=2500)
+barrel2_me = load_single_prop_proto("Barrel_02", "barrel_02", max_tris=2500)
+jerry_me = load_single_prop_proto("metal_jerrycan_green", "jerrycan", max_tris=2000)
+manhole_me = load_single_prop_proto("water_manhole_cover", "manhole", max_tris=1500)
+cart_me = load_single_prop_proto("industrial_storage_cart", "storage_cart", max_tris=4000)
+weld_me = load_single_prop_proto("portable_welding_cart", "welding_cart", max_tris=6000)
+util_me = load_single_prop_proto("utility_box_01", "utility_box", max_tris=2500)
+pbox_me = load_single_prop_proto("power_box_01", "power_box", max_tris=2500)
+cam_me = load_single_prop_proto("security_camera_01", "security_camera", max_tris=2500)
+barrier1_me = load_single_prop_proto("concrete_road_barrier", "barrier_01", max_tris=4000)
+barrier2_me = load_single_prop_proto("concrete_road_barrier_02", "barrier_02", max_tris=3000)
+streetlamp_me = load_single_prop_proto("street_lamp_01", "street_lamp", max_tris=5500)
 
 # Military crate (separate crate_a only from the pair so we can stack & angle cleanly!)
 crate_objs = import_gltf_objects("old_military_crate")
 crate_a_parts = [o for o in crate_objs if o.name.endswith("_a")]
-crate_me = join_objects_to_single_mesh(crate_a_parts or crate_objs, "proto_mil_crate", recenter_xy=True, ground_z=True)
+crate_me = decimate_to_target(
+    join_objects_to_single_mesh(crate_a_parts or crate_objs, "proto_mil_crate", recenter_xy=True, ground_z=True),
+    2000,
+    "mil_crate",
+)
 remove_objects(crate_objs)
 
 # Place hero props in functional clusters on the wet apron & generator yard!
@@ -1527,8 +1614,16 @@ for m in bpy.data.materials:
         tune_emissive_lamp_material(m, color=(1.0, 0.94, 0.82), strength=11.0)
 fl_stand_parts = [o for o in fl_objs if o.name.startswith("flood_lights_standing_double_a_")]
 fl_wall_parts = [o for o in fl_objs if o.name.startswith("flood_lights_wall_")]
-fl_stand_me = join_objects_to_single_mesh(fl_stand_parts, "proto_flood_tripod", recenter_xy=True, ground_z=True)
-fl_wall_me = join_objects_to_single_mesh(fl_wall_parts, "proto_flood_wall", recenter_xy=True, ground_z=True)
+fl_stand_me = decimate_to_target(
+    join_objects_to_single_mesh(fl_stand_parts, "proto_flood_tripod", recenter_xy=True, ground_z=True),
+    3500,
+    "flood_tripod",
+)
+fl_wall_me = decimate_to_target(
+    join_objects_to_single_mesh(fl_wall_parts, "proto_flood_wall", recenter_xy=True, ground_z=True),
+    2000,
+    "flood_wall",
+)
 remove_objects(fl_objs)
 
 # Tripod 1 illuminating covered car & garage bay; Tripod 2 illuminating watchtower & generator yard
@@ -1577,7 +1672,11 @@ secl_objs = import_gltf_objects("security_light")
 for m in bpy.data.materials:
     if "security_light_glass" in m.name.lower() or "security_light_bulb" in m.name.lower():
         tune_emissive_lamp_material(m, color=(1.0, 0.82, 0.52), strength=10.0)
-secl_me = join_objects_to_single_mesh(secl_objs, "proto_security_light", recenter_xy=True, ground_z=True)
+secl_me = decimate_to_target(
+    join_objects_to_single_mesh(secl_objs, "proto_security_light", recenter_xy=True, ground_z=True),
+    2000,
+    "security_light",
+)
 remove_objects(secl_objs)
 place_instance("station_garage_light", secl_me, -7.5, ST_Y + 2.88, -2.35, yaw=0.0, scale=1.15, col=outpost_col)
 LIGHT_ANCHORS.append({
@@ -1595,7 +1694,11 @@ wlamp_objs = import_gltf_objects("industrial_wall_lamp")
 for m in bpy.data.materials:
     if "industrial_wall_lamp_glass" in m.name.lower():
         tune_emissive_lamp_material(m, color=(1.0, 0.76, 0.42), strength=9.5)
-wlamp_me = join_objects_to_single_mesh(wlamp_objs, "proto_wall_lamp", recenter_xy=True, ground_z=True)
+wlamp_me = decimate_to_target(
+    join_objects_to_single_mesh(wlamp_objs, "proto_wall_lamp", recenter_xy=True, ground_z=True),
+    2000,
+    "wall_lamp",
+)
 remove_objects(wlamp_objs)
 place_instance("station_door_lamp", wlamp_me, -10.85, ST_Y + 2.15, -2.42, yaw=0.0, scale=1.1, col=outpost_col)
 place_instance("station_east_lamp", wlamp_me, -1.42, ST_Y + 2.35, -5.2, yaw=math.radians(90), scale=1.1, col=outpost_col)
@@ -1646,7 +1749,11 @@ srch_objs = import_gltf_objects("portable_searchlight")
 for m in bpy.data.materials:
     if "portable_searchlight_glass" in m.name.lower():
         tune_emissive_lamp_material(m, color=(0.95, 0.98, 1.0), strength=10.0)
-srch_me = join_objects_to_single_mesh(srch_objs, "proto_searchlight", recenter_xy=True, ground_z=True)
+srch_me = decimate_to_target(
+    join_objects_to_single_mesh(srch_objs, "proto_searchlight", recenter_xy=True, ground_z=True),
+    2500,
+    "searchlight",
+)
 remove_objects(srch_objs)
 place_instance("yard_portable_searchlight", srch_me, 6.8, Y_APRON + 0.82, -3.55, yaw=math.radians(-40), scale=1.35, col=outpost_col)
 
@@ -1660,8 +1767,16 @@ for m in bpy.data.materials:
 # Build one clean 2.0m fence panel + post prototype (wire panel + steel post at left end)
 f_panel_src = fence_by_name["modular_chainlink_fence_double"]
 f_post_src = fence_by_name["modular_chainlink_fence_post"]
-fence_panel_me = join_objects_to_single_mesh([f_panel_src], "proto_fence_panel_2m", recenter_xy=True, ground_z=True)
-fence_post_me = join_objects_to_single_mesh([f_post_src], "proto_fence_post", recenter_xy=True, ground_z=True)
+fence_panel_me = decimate_to_target(
+    join_objects_to_single_mesh([f_panel_src], "proto_fence_panel_2m", recenter_xy=True, ground_z=True),
+    1800,
+    "fence_panel",
+)
+fence_post_me = decimate_to_target(
+    join_objects_to_single_mesh([f_post_src], "proto_fence_post", recenter_xy=True, ground_z=True),
+    600,
+    "fence_post",
+)
 remove_objects(fence_objs)
 
 def build_fence_run(x0, z0, x1, z1, tag):
@@ -1701,8 +1816,16 @@ for bi, (bm_use, bx, bz, yaw_d) in enumerate([
 pole_objs = import_gltf_objects("modular_electricity_poles")
 preset3_objs = [o for o in pole_objs if o.name.startswith("preset_03_")]
 preset2_objs = [o for o in pole_objs if o.name.startswith("preset_02_")]
-pole_tx_me = join_objects_to_single_mesh(preset3_objs, "proto_utility_pole_tx", recenter_xy=True, ground_z=True)
-pole_line_me = join_objects_to_single_mesh(preset2_objs, "proto_utility_pole_line", recenter_xy=True, ground_z=True)
+pole_tx_me = decimate_to_target(
+    join_objects_to_single_mesh(preset3_objs, "proto_utility_pole_tx", recenter_xy=True, ground_z=True),
+    7500,
+    "utility_pole_tx",
+)
+pole_line_me = decimate_to_target(
+    join_objects_to_single_mesh(preset2_objs, "proto_utility_pole_line", recenter_xy=True, ground_z=True),
+    5500,
+    "utility_pole_line",
+)
 remove_objects(pole_objs)
 
 pole_tops = []
@@ -1714,38 +1837,39 @@ for ps in CFG["utilityPoles"]:
     # Crossarm height ~ 5.65 * 1.18 = 6.65m above base
     pole_tops.append((ps["x"], py + 6.65, ps["z"], yaw_r))
 
-# String twin drooping power lines along the road poles + service drop from transformer pole to station roof!
+# String twin drooping power lines along the road poles + service drop from transformer pole to station roof (merged into 1 mesh!)
+cable_objs = []
 for i in range(len(pole_tops) - 1):
     a = pole_tops[i]
     b = pole_tops[i + 1]
     for off in (-0.42, 0.42):
         p0 = (a[0] + math.cos(a[3]) * off, a[1], a[2] - math.sin(a[3]) * off)
         p1 = (b[0] + math.cos(b[3]) * off, b[1], b[2] - math.sin(b[3]) * off)
-        make_catenary_cable(f"power_line_{i}_{off}", p0, p1, sag=0.85, radius=0.022, mat=mat_cable_black)
+        cable_objs.append(make_catenary_cable(f"power_line_{i}_{off}", p0, p1, sag=0.85, radius=0.022, mat=mat_cable_black, segs=14))
 
 # Service drops from transformer pole cleanly to station roof weatherhead & watchtower roof eave (never touching railings!)
 tx_p = pole_tops[0]
-make_catenary_cable("service_drop_station", (tx_p[0], tx_p[1] - 0.6, tx_p[2]), (-2.0, ROOF_Y + 0.5, -2.8), sag=0.85, radius=0.022, mat=mat_cable_black)
-make_catenary_cable("service_drop_tower", (tx_p[0], tx_p[1] - 0.9, tx_p[2]), (TX - 1.55, CAB_Y + 2.75, TZ + 1.55), sag=0.75, radius=0.020, mat=mat_cable_black)
+cable_objs.append(make_catenary_cable("service_drop_station", (tx_p[0], tx_p[1] - 0.6, tx_p[2]), (-2.0, ROOF_Y + 0.5, -2.8), sag=0.85, radius=0.022, mat=mat_cable_black, segs=14))
+cable_objs.append(make_catenary_cable("service_drop_tower", (tx_p[0], tx_p[1] - 0.9, tx_p[2]), (TX - 1.55, CAB_Y + 2.75, TZ + 1.55), sag=0.75, radius=0.020, mat=mat_cable_black, segs=14))
+merge_world_objects_in_place(cable_objs, "outpost_power_cables", outpost_col)
 
 
 # ===========================================================================
 # 3. BUILD PHOTOGRAMMETRY CONIFERS, SHRUBS, CLIFFS, BOULDERS & DEADWOOD
 # ===========================================================================
-print("[assemble-frontier] 3/5 Optimizing photogrammetry conifers, cliffs, boulders & shrubs...")
+print("[assemble-frontier] 3/5 Optimizing photogrammetry conifers (Tier-1 compact), cliffs, boulders & shrubs...")
 nature_col = bpy.data.collections.new("Nature")
 root_col.children.link(nature_col)
 
-# 3A. 6 Alpine Fir Prototypes (split into _trunk & _canopy for lockstep 8x8 Impostors!)
+# 3A. 3 Iconic Alpine Fir Prototypes (split into _trunk & _canopy for lockstep 6x6 Impostors!)
 TREE_PROTOS = {}  # proto_name -> (trunk_me, canopy_me)
 IMPOSTOR_SPECIES = []
 
 fir_tall_objs = import_gltf_objects("fir_tree_01")
 fir_tall_map = {o.name: o for o in fir_tall_objs}
 for pkey, obj_name, tgt_tris, s_scale, trk_ratio in [
-    ("fir_tall_a", "fir_tree_01_a_LOD0", 155000, 2.48, 0.16),
-    ("fir_tall_b", "fir_tree_01_b_LOD0", 145000, 2.22, 0.18),
-    ("fir_tall_c", "fir_tree_01_c_LOD0", 185000, 1.72, 0.28),
+    ("fir_tall_a", "fir_tree_01_a_LOD0", 70000, 2.95, 0.15),
+    ("fir_tall_c", "fir_tree_01_c_LOD0", 74000, 2.60, 0.20),
 ]:
     t_me, c_me = split_and_optimize_conifer(
         fir_tall_map[obj_name],
@@ -1762,9 +1886,7 @@ remove_objects(fir_tall_objs)
 fir_mid_objs = import_gltf_objects("fir_sapling_medium")
 fir_mid_map = {o.name: o for o in fir_mid_objs}
 for pkey, obj_name, tgt_tris, s_scale, trk_ratio in [
-    ("fir_mid_a", "fir_sapling_medium_a_LOD0", 115000, 1.92, 0.65),
-    ("fir_mid_b", "fir_sapling_medium_b_LOD0", 105000, 1.82, 0.85),
-    ("fir_mid_c", "fir_sapling_medium_c_LOD0", 105000, 1.82, 0.85),
+    ("fir_mid_a", "fir_sapling_medium_a_LOD0", 48000, 2.45, 0.45),
 ]:
     t_me, c_me = split_and_optimize_conifer(
         fir_mid_map[obj_name],
@@ -1778,26 +1900,30 @@ for pkey, obj_name, tgt_tris, s_scale, trk_ratio in [
     IMPOSTOR_SPECIES.append((pkey, t_me, c_me, TEX_OVERRIDES["firMidTwigRgba"]))
 remove_objects(fir_mid_objs)
 
-# 3B. 4 Woodland Shrub Prototypes (`shrub_02_a/b/c/d`)
+# 3B. 2 Woodland Shrub Prototypes (`shrub_02_a/c`, silhouette-preserved compact foliage!)
 shrub_objs = import_gltf_objects("shrub_02")
 for m in bpy.data.materials:
     if "shrub_02" in m.name.lower():
         replace_material_diffuse_with_rgba(m, TEX_OVERRIDES["shrub02Rgba"], double_sided=True)
 SHRUB_PROTOS = {}
 for o in shrub_objs:
+    if o.name not in ("shrub_02_a", "shrub_02_c"):
+        continue
     me, _, _ = bake_world_transform_into_mesh(o, recenter_xy=True, ground_z=True)
+    me = decimate_to_target(me, 4500, o.name)
     me.name = f"proto_{o.name}"
     SHRUB_PROTOS[o.name] = me
 remove_objects(shrub_objs)
 
-# 3C. Photogrammetry Cliffs & Mossy Boulders
+# 3C. Photogrammetry Cliffs & 4 Iconic Mossy Boulders
 cliff_objs = import_gltf_objects("coastal_cliff_02")
 cliff_me = join_objects_to_single_mesh(cliff_objs, "proto_coastal_cliff_02", True, True)
-cliff_me = decimate_mesh_data(cliff_me, 0.07, "coastal_cliff_02")
+cliff_me = decimate_to_target(cliff_me, 12000, "coastal_cliff_02", use_weld=True)
 remove_objects(cliff_objs)
 
 rface_objs = import_gltf_objects("rock_face_01")
 rface_me = join_objects_to_single_mesh(rface_objs, "proto_rock_face_01", True, True)
+rface_me = decimate_to_target(rface_me, 6000, "rock_face_01", use_weld=True)
 remove_objects(rface_objs)
 
 CLIFF_PROTOS = {"coastal_cliff_02": cliff_me, "rock_face_01": rface_me}
@@ -1805,33 +1931,25 @@ CLIFF_PROTOS = {"coastal_cliff_02": cliff_me, "rock_face_01": rface_me}
 BOULDER_PROTOS = {}
 rm1_objs = import_gltf_objects("rock_moss_set_01")
 rm1_sorted = sorted(rm1_objs, key=lambda o: o.name)
-for idx_r, key_s in enumerate(["a", "b", "c", "d", "e", "f"]):
+for idx_r, key_s in [(0, "a"), (1, "b"), (3, "d")]:
     if idx_r < len(rm1_sorted):
         me, _, _ = bake_world_transform_into_mesh(rm1_sorted[idx_r], True, True)
+        me = decimate_to_target(me, 4500, f"rock_moss_01_{key_s}")
         me.name = f"proto_rock_moss_01_{key_s}"
         BOULDER_PROTOS[f"rock_moss_01_{key_s}"] = me
 remove_objects(rm1_objs)
 
-rm2_objs = import_gltf_objects("rock_moss_set_02")
-rm2_sorted = sorted(rm2_objs, key=lambda o: o.name)
-for idx_r, key_s in enumerate(["a", "b", "c", "d"]):
-    if idx_r < len(rm2_sorted):
-        me, _, _ = bake_world_transform_into_mesh(rm2_sorted[idx_r], True, True)
-        me.name = f"proto_rock_moss_02_{key_s}"
-        BOULDER_PROTOS[f"rock_moss_02_{key_s}"] = me
-remove_objects(rm2_objs)
-
 b01_objs = import_gltf_objects("boulder_01")
 b01_me = join_objects_to_single_mesh(b01_objs, "proto_boulder_01", True, True)
-b01_me = decimate_mesh_data(b01_me, 0.30, "boulder_01")
+b01_me = decimate_to_target(b01_me, 4500, "boulder_01", use_weld=True)
 remove_objects(b01_objs)
 BOULDER_PROTOS["boulder_01"] = b01_me
 
 # 3D. Deadwood Props (`dead_tree_trunk`, `tree_stump_01`, `root_cluster_01`)
 DEADWOOD_PROTOS = {
-    "dead_tree_trunk": load_single_prop_proto("dead_tree_trunk", "dead_tree_trunk", decimate_ratio=0.22),
-    "tree_stump_01": load_single_prop_proto("tree_stump_01", "tree_stump_01", decimate_ratio=0.45),
-    "root_cluster_01": load_single_prop_proto("root_cluster_01", "root_cluster_01", decimate_ratio=0.14),
+    "dead_tree_trunk": load_single_prop_proto("dead_tree_trunk", "dead_tree_trunk", max_tris=5000),
+    "tree_stump_01": load_single_prop_proto("tree_stump_01", "tree_stump_01", max_tris=4000),
+    "root_cluster_01": load_single_prop_proto("root_cluster_01", "root_cluster_01", max_tris=6000),
 }
 
 # --- Instantiate All Nature Scatter Placements (100% Shared Mesh Datablocks!) ---

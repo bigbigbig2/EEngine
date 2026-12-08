@@ -480,9 +480,9 @@ export function generateFrontierScatterPlan(terrain, seed = DEFAULT_SEED) {
     });
   }
 
-  // 2. Photogrammetry Alpine Fir Forest (6 prototypes: 3 tall 14-19m + 3 mid saplings 6-9m)
-  const tallProtos = ["fir_tall_a", "fir_tall_b", "fir_tall_c"];
-  const midProtos = ["fir_mid_a", "fir_mid_b", "fir_mid_c"];
+  // 2. Photogrammetry Alpine Fir Forest (3 iconic prototypes: 2 tall 14-19m + 1 mid sapling 6-9m, varied by scale/yaw/tilt)
+  const tallProtos = ["fir_tall_a", "fir_tall_c"];
+  const midProtos = ["fir_mid_a"];
   const halfExtent = WORLD_SIZE * 0.475;
   const gridStep = 3.45;
   let treeHashIdx = 1n;
@@ -557,8 +557,8 @@ export function generateFrontierScatterPlan(terrain, seed = DEFAULT_SEED) {
     }
   }
 
-  // 3. Real 3D Photogrammetry Woodland Shrubs (`shrub_02_a/b/c/d`) filling the lower forest edge & hillside floor!
-  const shrubProtos = ["shrub_02_a", "shrub_02_b", "shrub_02_c", "shrub_02_d"];
+  // 3. Real 3D Photogrammetry Woodland Shrubs (`shrub_02_a/c`) filling the lower forest edge & hillside floor!
+  const shrubProtos = ["shrub_02_a", "shrub_02_c"];
   for (let i = 0; i < 980; i++) {
     const h0 = mixHash64(BigInt(seed + 911) + BigInt(i) * 40503n);
     const h1 = mixHash64(h0);
@@ -595,18 +595,11 @@ export function generateFrontierScatterPlan(terrain, seed = DEFAULT_SEED) {
     });
   }
 
-  // 4. Photogrammetry Mossy Boulders (`rock_moss_set_01` 6 variants + `rock_moss_set_02` 4 variants + `boulder_01`)
+  // 4. Photogrammetry Mossy Boulders (4 iconic mossy variants sharing 2 texture sets)
   const boulderProtos = [
     "rock_moss_01_a",
     "rock_moss_01_b",
-    "rock_moss_01_c",
     "rock_moss_01_d",
-    "rock_moss_01_e",
-    "rock_moss_01_f",
-    "rock_moss_02_a",
-    "rock_moss_02_b",
-    "rock_moss_02_c",
-    "rock_moss_02_d",
     "boulder_01"
   ];
   // Hand-curated hero boulders framing the road entrance, SE creek bank, and foreground slopes!
@@ -614,11 +607,11 @@ export function generateFrontierScatterPlan(terrain, seed = DEFAULT_SEED) {
     { proto: "rock_moss_01_a", x: -12.8, z: 16.5, scale: 0.92, yaw: 0.4 },
     { proto: "rock_moss_01_b", x: 17.5, z: 9.8, scale: 1.05, yaw: 1.8 },
     { proto: "rock_moss_01_d", x: 18.8, z: 14.5, scale: 1.15, yaw: 2.5 },
-    { proto: "rock_moss_01_e", x: 24.5, z: 16.0, scale: 1.08, yaw: 0.9 },
-    { proto: "rock_moss_02_a", x: -16.8, z: 14.2, scale: 0.95, yaw: 3.1 },
+    { proto: "rock_moss_01_b", x: 24.5, z: 16.0, scale: 1.08, yaw: 0.9 },
+    { proto: "rock_moss_01_a", x: -16.8, z: 14.2, scale: 0.95, yaw: 3.1 },
     { proto: "boulder_01", x: 15.8, z: 12.2, scale: 1.15, yaw: 0.7 },
-    { proto: "rock_moss_01_c", x: -19.5, z: 22.0, scale: 1.12, yaw: 2.2 },
-    { proto: "rock_moss_01_f", x: 11.5, z: 16.8, scale: 0.98, yaw: 4.1 }
+    { proto: "rock_moss_01_d", x: -19.5, z: 22.0, scale: 1.12, yaw: 2.2 },
+    { proto: "rock_moss_01_a", x: 11.5, z: 16.8, scale: 0.98, yaw: 4.1 }
   ];
   for (const hb of heroBoulders) {
     const s = terrain.sampleSurface(hb.x, hb.z);

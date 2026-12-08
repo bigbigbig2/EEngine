@@ -42,6 +42,7 @@ import {
   type WeatherPresetId,
   snapshotAppearanceTexture
 } from "../../../engine/src/index.ts";
+import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
@@ -120,6 +121,8 @@ interface FrontierOfflineMeta {
 }
 
 interface PrebakedImpostorAtlasMeta {
+  readonly schema?: string;
+  readonly encoding?: "webp-opaque-rgb" | "raw";
   readonly gridSize: number;
   readonly cellSize: number;
   readonly atlasSize: number;
@@ -134,24 +137,40 @@ interface PrebakedImpostorAtlasMeta {
     readonly subsurfacePower: number;
     readonly subsurfaceThickness: number;
     readonly depthScale: number;
-    readonly albedoOffset: number;
-    readonly normalDepthOffset: number;
-    readonly ormSssOffset: number;
-    readonly canopyVisOffset?: number;
+    readonly albedoRgbOffset?: number;
+    readonly albedoRgbBytes?: number;
+    readonly normalRgbOffset?: number;
+    readonly normalRgbBytes?: number;
+    readonly ormRgbOffset?: number;
+    readonly ormRgbBytes?: number;
+    readonly canopyVisRgbOffset?: number;
+    readonly canopyVisRgbBytes?: number;
+    readonly alphaPack1Offset?: number;
+    readonly alphaPack1Bytes?: number;
+    readonly alphaPack2Offset?: number;
+    readonly alphaPack2Bytes?: number;
     readonly canopyVolumeOffset?: number;
     readonly canopyVolumeBytes?: number;
     readonly planeBytes: number;
   }[];
 }
 
-interface BakedMipMeta {
+interface BakedGroundCoverTextureSetMeta {
   readonly width: number;
   readonly height: number;
-  readonly offset: number;
-  readonly bytes: number;
+  readonly alphaCutoff: number;
+  readonly albedoOffset: number;
+  readonly albedoBytes: number;
+  readonly alphaOffset: number | null;
+  readonly alphaBytes: number;
+  readonly normalOffset: number | null;
+  readonly normalBytes: number;
 }
 
 interface BakedGroundCoverMeta {
+  readonly schema?: string;
+  readonly geomGzipOffset: number;
+  readonly geomGzipBytes: number;
   readonly terrain: {
     readonly originX: number;
     readonly originZ: number;
@@ -168,8 +187,8 @@ interface BakedGroundCoverMeta {
     readonly densityBytes: number;
     readonly albedoWidth: number;
     readonly albedoHeight: number;
-    readonly albedoOffset: number;
-    readonly albedoBytes: number;
+    readonly albedoWebpOffset: number;
+    readonly albedoWebpBytes: number;
     readonly liveRegionsOffset: number;
     readonly liveRegionsBytes: number;
     readonly liveRoadOffset: number;
@@ -179,10 +198,12 @@ interface BakedGroundCoverMeta {
     readonly livePadOffset: number;
     readonly livePadBytes: number;
   };
+  readonly textureSets: readonly BakedGroundCoverTextureSetMeta[];
   readonly meshes: readonly {
     readonly key: string;
     readonly name: string;
     readonly alphaCutoff: number;
+    readonly textureSetIndex: number;
     readonly posOffset: number;
     readonly posBytes: number;
     readonly normOffset: number;
@@ -191,10 +212,6 @@ interface BakedGroundCoverMeta {
     readonly uvBytes: number;
     readonly idxOffset: number;
     readonly idxBytes: number;
-    readonly albedoWidth: number;
-    readonly albedoHeight: number;
-    readonly albedoMips: readonly BakedMipMeta[];
-    readonly normalMips: readonly BakedMipMeta[] | null;
   }[];
 }
 
@@ -370,6 +387,7 @@ let ready = false;
 let closed = false;
 let failure: string | null = null;
 const startedAt = performance.now();
+let firstFrameMs: number | null = null;
 let bootMs: number | null = null;
 let impostorUploadMs = 0;
 let groundCoverSetupMs = 0;
@@ -389,14 +407,146 @@ function fail(err: unknown): void {
   panel.invalidate();
 }
 
-async function fetchGzipArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-  if (!res.body || typeof DecompressionStream === "undefined") {
-    return await res.arrayBuffer();
-  }
-  const stream = res.body.pipeThrough(new DecompressionStream("gzip"));
+async function gunzipSlice(buf: ArrayBuffer, offset: number, bytes: number): Promise<ArrayBuffer> {
+  const slice = new Uint8Array(buf, offset, bytes);
+  const stream = new Blob([slice]).stream().pipeThrough(new DecompressionStream("gzip"));
   return await new Response(stream).arrayBuffer();
+}
+
+/** Decodes an opaque (A=255) WebP slice to raw RGBA8 without any Canvas 2D alpha premultiplication loss. */
+async function decodeOpaqueWebpRgba(
+  buf: ArrayBuffer,
+  offset: number,
+  bytes: number
+): Promise<{ readonly width: number; readonly height: number; readonly data: Uint8Array }> {
+  const blob = new Blob([new Uint8Array(buf, offset, bytes)], { type: "image/webp" });
+  const bmp = await createImageBitmap(blob);
+  const width = bmp.width;
+  const height = bmp.height;
+  const off = new OffscreenCanvas(width, height);
+  const ctx = off.getContext("2d", { willReadFrequently: true })!;
+  ctx.drawImage(bmp, 0, 0);
+  const imgData = ctx.getImageData(0, 0, width, height);
+  bmp.close();
+  return {
+    width,
+    height,
+    data: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength)
+  };
+}
+
+function buildCoverageMipChainFast(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  alphaCutoff: number,
+  maxAlphaBoost = 2.4
+): CoverageMipLevel[] {
+  const levels: CoverageMipLevel[] = [{ width, height, data: rgba }];
+  const cutoff255 = Math.max(1, Math.min(254, Math.round(alphaCutoff * 255)));
+  const measureCoverage = (buf: Uint8Array, scale: number): number => {
+    const px = buf.length >> 2;
+    let covered = 0;
+    for (let i = 3; i < buf.length; i += 4) {
+      if (Math.min(255, buf[i]! * scale) >= cutoff255) covered++;
+    }
+    return covered / Math.max(1, px);
+  };
+  const targetCoverage = alphaCutoff > 0 ? measureCoverage(rgba, 1.0) : 1.0;
+
+  let prevW = width;
+  let prevH = height;
+  let prev = rgba;
+  while (prevW > 1 || prevH > 1) {
+    const nextW = Math.max(1, prevW >> 1);
+    const nextH = Math.max(1, prevH >> 1);
+    const next = new Uint8Array(nextW * nextH * 4);
+    for (let y = 0; y < nextH; y++) {
+      const sy0 = Math.min(prevH - 1, y * 2);
+      const sy1 = Math.min(prevH - 1, sy0 + 1);
+      for (let x = 0; x < nextW; x++) {
+        const sx0 = Math.min(prevW - 1, x * 2);
+        const sx1 = Math.min(prevW - 1, sx0 + 1);
+        const o00 = (sy0 * prevW + sx0) * 4;
+        const o10 = (sy0 * prevW + sx1) * 4;
+        const o01 = (sy1 * prevW + sx0) * 4;
+        const o11 = (sy1 * prevW + sx1) * 4;
+        const a00 = prev[o00 + 3]!;
+        const a10 = prev[o10 + 3]!;
+        const a01 = prev[o01 + 3]!;
+        const a11 = prev[o11 + 3]!;
+        const aSum = a00 + a10 + a01 + a11;
+        const dst = (y * nextW + x) * 4;
+        if (aSum > 0) {
+          const inv = 1 / aSum;
+          next[dst] = Math.round((prev[o00]! * a00 + prev[o10]! * a10 + prev[o01]! * a01 + prev[o11]! * a11) * inv);
+          next[dst + 1] = Math.round((prev[o00 + 1]! * a00 + prev[o10 + 1]! * a10 + prev[o01 + 1]! * a01 + prev[o11 + 1]! * a11) * inv);
+          next[dst + 2] = Math.round((prev[o00 + 2]! * a00 + prev[o10 + 2]! * a10 + prev[o01 + 2]! * a01 + prev[o11 + 2]! * a11) * inv);
+        } else {
+          next[dst] = (prev[o00]! + prev[o10]! + prev[o01]! + prev[o11]!) >> 2;
+          next[dst + 1] = (prev[o00 + 1]! + prev[o10 + 1]! + prev[o01 + 1]! + prev[o11 + 1]!) >> 2;
+          next[dst + 2] = (prev[o00 + 2]! + prev[o10 + 2]! + prev[o01 + 2]! + prev[o11 + 2]!) >> 2;
+        }
+        next[dst + 3] = (aSum + 2) >> 2;
+      }
+    }
+    if (alphaCutoff > 0 && targetCoverage > 0.005 && targetCoverage < 0.995 && nextW >= 4 && nextH >= 4) {
+      let lo = 0.65;
+      let hi = maxAlphaBoost;
+      for (let iter = 0; iter < 6; iter++) {
+        const mid = 0.5 * (lo + hi);
+        if (measureCoverage(next, mid) < targetCoverage) lo = mid;
+        else hi = mid;
+      }
+      const boost = 0.5 * (lo + hi);
+      for (let i = 3; i < next.length; i += 4) {
+        next[i] = Math.min(255, Math.round(next[i]! * boost));
+      }
+    }
+    levels.push({ width: nextW, height: nextH, data: next });
+    prevW = nextW;
+    prevH = nextH;
+    prev = next;
+  }
+  return levels;
+}
+
+function buildNormalMipChainFast(rgba: Uint8Array, width: number, height: number): CoverageMipLevel[] {
+  const levels: CoverageMipLevel[] = [{ width, height, data: rgba }];
+  let prevW = width;
+  let prevH = height;
+  let prev = rgba;
+  while (prevW > 1 || prevH > 1) {
+    const nextW = Math.max(1, prevW >> 1);
+    const nextH = Math.max(1, prevH >> 1);
+    const next = new Uint8Array(nextW * nextH * 4);
+    for (let y = 0; y < nextH; y++) {
+      const sy0 = Math.min(prevH - 1, y * 2);
+      const sy1 = Math.min(prevH - 1, sy0 + 1);
+      for (let x = 0; x < nextW; x++) {
+        const sx0 = Math.min(prevW - 1, x * 2);
+        const sx1 = Math.min(prevW - 1, sx0 + 1);
+        const o00 = (sy0 * prevW + sx0) * 4;
+        const o10 = (sy0 * prevW + sx1) * 4;
+        const o01 = (sy1 * prevW + sx0) * 4;
+        const o11 = (sy1 * prevW + sx1) * 4;
+        const nx = (prev[o00]! + prev[o10]! + prev[o01]! + prev[o11]!) / 510 - 1;
+        const ny = (prev[o00 + 1]! + prev[o10 + 1]! + prev[o01 + 1]! + prev[o11 + 1]!) / 510 - 1;
+        const nz = (prev[o00 + 2]! + prev[o10 + 2]! + prev[o01 + 2]! + prev[o11 + 2]!) / 510 - 1;
+        const inv = 1 / Math.max(1e-5, Math.hypot(nx, ny, nz));
+        const dst = (y * nextW + x) * 4;
+        next[dst] = Math.round((nx * inv * 0.5 + 0.5) * 255);
+        next[dst + 1] = Math.round((ny * inv * 0.5 + 0.5) * 255);
+        next[dst + 2] = Math.round((nz * inv * 0.5 + 0.5) * 255);
+        next[dst + 3] = 255;
+      }
+    }
+    levels.push({ width: nextW, height: nextH, data: next });
+    prevW = nextW;
+    prevH = nextH;
+    prev = next;
+  }
+  return levels;
 }
 
 function updateViewportSize(): void {
@@ -668,11 +818,40 @@ function rebuildLiveGroundCoverSurface(resolution = 256): number {
   return lastRescatterMs;
 }
 
-function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuffer): void {
+async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuffer): Promise<void> {
   const t = gcMeta.terrain;
-  const worldHeights = new Float32Array(gcBuf, t.heightOffset, t.heightBytes / 4);
-  const densityData = new Uint8Array(gcBuf, t.densityOffset, t.densityBytes);
-  const albedoData = new Uint8Array(gcBuf, t.albedoOffset, t.albedoBytes);
+  const [geomBuf, rootAlbImg, decodedTexSets] = await Promise.all([
+    gunzipSlice(gcBuf, gcMeta.geomGzipOffset, gcMeta.geomGzipBytes),
+    decodeOpaqueWebpRgba(gcBuf, t.albedoWebpOffset, t.albedoWebpBytes),
+    Promise.all(
+      gcMeta.textureSets.map(async (ts) => {
+        const [albImg, alphaImg, normImg] = await Promise.all([
+          decodeOpaqueWebpRgba(gcBuf, ts.albedoOffset, ts.albedoBytes),
+          ts.alphaOffset !== null && ts.alphaBytes > 0
+            ? decodeOpaqueWebpRgba(gcBuf, ts.alphaOffset, ts.alphaBytes)
+            : Promise.resolve(null),
+          ts.normalOffset !== null && ts.normalBytes > 0
+            ? decodeOpaqueWebpRgba(gcBuf, ts.normalOffset, ts.normalBytes)
+            : Promise.resolve(null)
+        ]);
+        const albRgba = albImg.data;
+        if (alphaImg) {
+          const aData = alphaImg.data;
+          const px = ts.width * ts.height;
+          for (let p = 0; p < px; p++) {
+            albRgba[p * 4 + 3] = aData[p * 4]!;
+          }
+        }
+        const albMips = buildCoverageMipChainFast(albRgba, ts.width, ts.height, ts.alphaCutoff, 2.4);
+        const normMips = normImg ? buildNormalMipChainFast(normImg.data, ts.width, ts.height) : undefined;
+        return { width: ts.width, height: ts.height, albMips, normMips };
+      })
+    )
+  ]);
+
+  const worldHeights = new Float32Array(geomBuf, t.heightOffset, t.heightBytes / 4);
+  const densityData = new Uint8Array(geomBuf, t.densityOffset, t.densityBytes);
+  const albedoData = rootAlbImg.data;
 
   liveBiomeSource = {
     originX: t.originX,
@@ -684,10 +863,10 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
     terrainAlbedo: albedoData,
     albedoWidth: t.albedoWidth,
     albedoHeight: t.albedoHeight,
-    regions: new Uint8Array(gcBuf, t.liveRegionsOffset, t.liveRegionsBytes),
-    roadMask: new Uint8Array(gcBuf, t.liveRoadOffset, t.liveRoadBytes),
-    creekMask: new Uint8Array(gcBuf, t.liveCreekOffset, t.liveCreekBytes),
-    padMask: new Uint8Array(gcBuf, t.livePadOffset, t.livePadBytes)
+    regions: new Uint8Array(geomBuf, t.liveRegionsOffset, t.liveRegionsBytes),
+    roadMask: new Uint8Array(geomBuf, t.liveRoadOffset, t.liveRoadBytes),
+    creekMask: new Uint8Array(geomBuf, t.liveCreekOffset, t.liveCreekBytes),
+    padMask: new Uint8Array(geomBuf, t.livePadOffset, t.livePadBytes)
   };
 
   scene.groundCoverSurface = GroundCoverSurface.fromHeightfield({
@@ -819,22 +998,11 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
   ) => {
     const gm = meshByKey.get(key);
     if (!gm) return;
-    const positions = new Float32Array(gcBuf, gm.posOffset, gm.posBytes / 4);
-    const normals = new Float32Array(gcBuf, gm.normOffset, gm.normBytes / 4);
-    const uvs = new Float32Array(gcBuf, gm.uvOffset, gm.uvBytes / 4);
-    const indices = new Uint32Array(gcBuf, gm.idxOffset, gm.idxBytes / 4);
-    const albMips: CoverageMipLevel[] = gm.albedoMips.map((m) => ({
-      width: m.width,
-      height: m.height,
-      data: new Uint8Array(gcBuf, m.offset, m.bytes)
-    }));
-    const normMips: CoverageMipLevel[] | undefined = gm.normalMips
-      ? gm.normalMips.map((m) => ({
-          width: m.width,
-          height: m.height,
-          data: new Uint8Array(gcBuf, m.offset, m.bytes)
-        }))
-      : undefined;
+    const ts = decodedTexSets[gm.textureSetIndex]!;
+    const positions = new Float32Array(geomBuf, gm.posOffset, gm.posBytes / 4);
+    const normals = new Float32Array(geomBuf, gm.normOffset, gm.normBytes / 4);
+    const uvs = new Float32Array(geomBuf, gm.uvOffset, gm.uvBytes / 4);
+    const indices = new Uint32Array(geomBuf, gm.idxOffset, gm.idxBytes / 4);
 
     const proto: GroundCoverMeshPrototype = {
       name: gm.name,
@@ -842,9 +1010,9 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       normals,
       uvs,
       indices,
-      albedoMap: { width: gm.albedoWidth, height: gm.albedoHeight, data: albMips[0]!.data, mips: albMips },
-      normalMap: normMips
-        ? { width: normMips[0]!.width, height: normMips[0]!.height, data: normMips[0]!.data, mips: normMips }
+      albedoMap: { width: ts.width, height: ts.height, data: ts.albMips[0]!.data, mips: ts.albMips },
+      normalMap: ts.normMips
+        ? { width: ts.width, height: ts.height, data: ts.normMips[0]!.data, mips: ts.normMips }
         : undefined,
       alphaCutoff: gm.alphaCutoff,
       baseScale: spec.scale,
@@ -983,9 +1151,11 @@ function mountPhysicalLights(anchors: readonly LightAnchorSpec[]): void {
 function report(): Record<string, unknown> {
   const wSnap = scene.weather.snapshot();
   const st = frontierMeta?.stats;
+  const initEv = renderer?.device ? renderer.initializationEvidence(scene) : null;
+  const pipeEv = renderer?.device ? renderer.pipelinePreparationEvidence() : null;
   return {
-    schema: "procedural-frontier-hybrid-v2",
-    mode: "scheme-a-plus-b-hybrid-cooked",
+    schema: "procedural-frontier-hybrid-v3",
+    mode: "scheme-a-plus-b-hybrid-tier1-fastboot",
     seed: frontierMeta?.seed ?? liveGrassSeed,
     releaseId: frontierMeta?.releaseId ?? "",
     ready,
@@ -993,6 +1163,8 @@ function report(): Record<string, unknown> {
     failure,
     errors: [...errors],
     elapsedMs: Number((performance.now() - startedAt).toFixed(1)),
+    firstFrameMs: firstFrameMs !== null ? Number(firstFrameMs.toFixed(1)) : null,
+    firstFullMaterialCompletedAtMs: initEv?.firstFullMaterialCompletedAtMs ?? null,
     bootMs: bootMs !== null ? Number(bootMs.toFixed(1)) : null,
     impostorUploadMs: Number(impostorUploadMs.toFixed(1)),
     groundCoverSetupMs: Number(groundCoverSetupMs.toFixed(1)),
@@ -1015,9 +1187,23 @@ function report(): Record<string, unknown> {
     compressionRatio: st?.compressionRatio ?? 1,
     terrainSplatApplied,
     localLights: mountedLights.length,
-    bootstrapShading: renderer?.device ? renderer.initializationEvidence(scene).bootstrapShading : true,
-    streaming: renderer?.device ? renderer.initializationEvidence(scene).streaming : null,
-    firstFullMaterialCompletedAtMs: renderer?.device ? renderer.initializationEvidence(scene).firstFullMaterialCompletedAtMs : null
+    bootstrapShading: initEv?.bootstrapShading ?? true,
+    streaming: initEv?.streaming ?? null,
+    pipelines: pipeEv
+      ? {
+          completed: pipeEv.completed,
+          active: pipeEv.active,
+          queued: pipeEv.queued,
+          concurrency: pipeEv.concurrency,
+          activeLabel: pipeEv.activeLabel,
+          activeElapsedMs: Number(pipeEv.activeElapsedMs.toFixed(0)),
+          compileMs: Number(pipeEv.compileMs.toFixed(1)),
+          slowest: [...pipeEv.compilations]
+            .sort((a, b) => b.durationMs - a.durationMs)
+            .slice(0, 10)
+            .map((c) => ({ label: c.label, ms: Number(c.durationMs.toFixed(0)) }))
+        }
+      : null
   };
 }
 
@@ -1212,6 +1398,35 @@ async function boot(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
 
+  // Kick off ALL network fetches + AssetRelease catalog parsing immediately in parallel with WebGPU device init!
+  const fetchJson = async <T>(file: string): Promise<T> => {
+    const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
+    if (!res.ok) {
+      throw new Error(
+        `未找到离线烹饪资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:procedural-frontier`
+      );
+    }
+    return (await res.json()) as T;
+  };
+  const fetchBin = async (file: string): Promise<ArrayBuffer> => {
+    const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${file}`);
+    return await res.arrayBuffer();
+  };
+  const preloadedRelease = loadAssetRelease(new URL("release.json", COOKED_BASE).href, abort.signal, undefined, {
+    rangeConcurrency: 8,
+    geometryMetadataBytes: 192 * 1024 * 1024
+  });
+  void preloadedRelease.catch(() => undefined);
+  const offlineAssetsPromise = Promise.all([
+    fetchJson<FrontierOfflineMeta>("frontier-offline-meta.json"),
+    fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
+    fetchBin("impostors-atlas.bin"),
+    fetchJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
+    fetchBin("ground-cover-baked.bin")
+  ]);
+  void offlineAssetsPromise.catch(() => undefined);
+
   await loader.initialize(renderer, { context: canvas.getContext("webgpu")! });
   renderer.device.addEventListener("uncapturederror", (e) => fail(e.error));
   void renderer.device.lost.then((info) => {
@@ -1270,32 +1485,13 @@ async function boot(): Promise<void> {
 
   disposeDevTools = await mountDemoDevTools(renderer);
 
-  const offlineAssets = await loader.task(
+  const [meta, impostorMeta, impostorBuf, gcMeta, gcBuf] = await loader.task(
     "assets",
-    "拉取方案 A+B 离线元信息、6 树种 8×8 摄影测量 Impostor 与 8 种 3D 地被包",
-    async () => {
-      const fetchJson = async <T>(file: string): Promise<T> => {
-        const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
-        if (!res.ok) {
-          throw new Error(
-            `未找到离线烹饪资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:procedural-frontier`
-          );
-        }
-        return (await res.json()) as T;
-      };
-      const [meta, impostorMeta, impostorBuf, gcMeta, gcBuf] = await Promise.all([
-        fetchJson<FrontierOfflineMeta>("frontier-offline-meta.json"),
-        fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
-        fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal),
-        fetchJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
-        fetchGzipArrayBuffer(new URL("ground-cover-baked.bin.gz", COOKED_BASE).href, abort.signal)
-      ]);
-      return { meta, impostorMeta, impostorBuf, gcMeta, gcBuf };
-    }
+    "并行拉取档位一极限资产目录、3 树种 WebP Impostor 与 3D 地被包",
+    () => offlineAssetsPromise
   );
   if (closed) return;
 
-  const { meta, impostorMeta, impostorBuf, gcMeta, gcBuf } = offlineAssets;
   frontierMeta = meta;
   liveGrassSeed = meta.seed;
   viewpoints = meta.viewpoints.map((vp) =>
@@ -1310,27 +1506,47 @@ async function boot(): Promise<void> {
   setWeather(initialWeather);
   setViewpoint(viewpoints.some((v) => v.id === initialCam) ? initialCam : "hero-outpost");
 
-  await loader.task("materials", "上传 6 树种 64 射线 AO 整树 Impostor 并挂载 8 层 3D PBR 地被", () => {
+  await loader.task("materials", "并行解码 WebP 整树 Impostor 并挂载 8 层 3D PBR 地被", async () => {
     const tImp0 = performance.now();
-    const layers: PrebakedOctahedralImpostorLayer[] = impostorMeta.layers.map((l) => ({
-      center: l.center,
-      radius: l.radius,
-      alphaCutoff: l.alphaCutoff,
-      subsurfaceColor: l.subsurfaceColor,
-      subsurfaceWeight: l.subsurfaceWeight,
-      subsurfacePower: l.subsurfacePower,
-      subsurfaceThickness: l.subsurfaceThickness,
-      depthScale: l.depthScale,
-      albedoAlphaMip0: new Uint8Array(impostorBuf, l.albedoOffset, l.planeBytes),
-      normalDepthMip0: new Uint8Array(impostorBuf, l.normalDepthOffset, l.planeBytes),
-      ormSssMip0: new Uint8Array(impostorBuf, l.ormSssOffset, l.planeBytes),
-      ...(l.canopyVisOffset !== undefined
-        ? { canopyVisMip0: new Uint8Array(impostorBuf, l.canopyVisOffset, l.planeBytes) }
-        : {}),
-      ...(l.canopyVolumeOffset !== undefined && l.canopyVolumeBytes !== undefined
-        ? { canopyVolumeWords: new Uint32Array(impostorBuf, l.canopyVolumeOffset, l.canopyVolumeBytes / 4) }
-        : {})
-    }));
+    const px = impostorMeta.atlasSize * impostorMeta.atlasSize;
+    const layers: PrebakedOctahedralImpostorLayer[] = await Promise.all(
+      impostorMeta.layers.map(async (l) => {
+        const [albImg, ndImg, ormImg, visImg, a1Img, a2Img] = await Promise.all([
+          decodeOpaqueWebpRgba(impostorBuf, l.albedoRgbOffset!, l.albedoRgbBytes!),
+          decodeOpaqueWebpRgba(impostorBuf, l.normalRgbOffset!, l.normalRgbBytes!),
+          decodeOpaqueWebpRgba(impostorBuf, l.ormRgbOffset!, l.ormRgbBytes!),
+          decodeOpaqueWebpRgba(impostorBuf, l.canopyVisRgbOffset!, l.canopyVisRgbBytes!),
+          decodeOpaqueWebpRgba(impostorBuf, l.alphaPack1Offset!, l.alphaPack1Bytes!),
+          decodeOpaqueWebpRgba(impostorBuf, l.alphaPack2Offset!, l.alphaPack2Bytes!)
+        ]);
+        const a1 = a1Img.data;
+        const a2 = a2Img.data;
+        for (let p = 0; p < px; p++) {
+          const o = p * 4;
+          albImg.data[o + 3] = a1[o]!;
+          ndImg.data[o + 3] = a1[o + 1]!;
+          ormImg.data[o + 3] = a1[o + 2]!;
+          visImg.data[o + 3] = a2[o]!;
+        }
+        return {
+          center: l.center,
+          radius: l.radius,
+          alphaCutoff: l.alphaCutoff,
+          subsurfaceColor: l.subsurfaceColor,
+          subsurfaceWeight: l.subsurfaceWeight,
+          subsurfacePower: l.subsurfacePower,
+          subsurfaceThickness: l.subsurfaceThickness,
+          depthScale: l.depthScale,
+          albedoAlphaMip0: albImg.data,
+          normalDepthMip0: ndImg.data,
+          ormSssMip0: ormImg.data,
+          canopyVisMip0: visImg.data,
+          ...(l.canopyVolumeOffset !== undefined && l.canopyVolumeBytes !== undefined
+            ? { canopyVolumeWords: new Uint32Array(impostorBuf, l.canopyVolumeOffset, l.canopyVolumeBytes / 4) }
+            : {})
+        };
+      })
+    );
     const handles = renderer!.uploadPrebakedOctahedralImpostors({
       gridSize: impostorMeta.gridSize,
       cellSize: impostorMeta.cellSize,
@@ -1340,7 +1556,7 @@ async function boot(): Promise<void> {
     impostorUploadMs = performance.now() - tImp0;
 
     const tGc0 = performance.now();
-    mountPrebakedGroundCover(gcMeta, gcBuf);
+    await mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
     scene.impostorSwitchPixels = 250;
@@ -1418,7 +1634,8 @@ async function boot(): Promise<void> {
     undefined,
     camera,
     impostorByModel,
-    { geometryMetadataBytes: 192 * 1024 * 1024 }
+    { geometryMetadataBytes: 192 * 1024 * 1024 },
+    preloadedRelease
   );
   if (closed) {
     await cooked.dispose();
@@ -1456,6 +1673,10 @@ async function boot(): Promise<void> {
   renderer.onFrameFinished.add(() => {
     const now = performance.now();
     pacing?.submitted(now);
+    if (firstFrameMs === null) {
+      firstFrameMs = now - startedAt;
+      panel.invalidate();
+    }
     if (lastFrameAt > 0) {
       const dt = Math.max(0.5, now - lastFrameAt);
       const instant = 1000 / dt;
