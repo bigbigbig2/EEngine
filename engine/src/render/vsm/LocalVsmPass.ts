@@ -761,7 +761,12 @@ export class LocalVsmPass {
               { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
             ]
           });
-          const g2Layout = this.device.createBindGroupLayout({ entries: [...route.layoutEntries] });
+          const g2Layout = this.device.createBindGroupLayout({
+            entries: route.layoutEntries.map((entry) => ({
+              ...entry,
+              visibility: GPUShaderStage.FRAGMENT
+            }))
+          });
           const pipeline = this.device.createRenderPipeline({
             label: `LocalVSM/raster_masked_${classIdx}`,
             layout: this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout, g2Layout] }),

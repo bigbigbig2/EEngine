@@ -369,16 +369,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   // Coherent scalar early-out when no direct point/spot/authored-directional lights are active (daytime).
-  let abi_ok =
-    local_data.abi == 1u &&
-    local_data.epoch == local_parameters.context.x &&
-    local_data.frame == local_parameters.context.y &&
-    local_data.frame == shading_view.frame_index &&
-    local_parameters.grid.x == shading_view.width &&
-    local_parameters.grid.y == shading_view.height &&
-    local_data.publication == local_parameters.context.z &&
-    local_data.admitted == local_parameters.context.w &&
-    (local_data.flags & 12u) == 0u;
+  let abi_diff =
+    (local_data.abi ^ 1u) |
+    (local_data.epoch ^ local_parameters.context.x) |
+    (local_data.frame ^ local_parameters.context.y) |
+    (local_data.frame ^ shading_view.frame_index) |
+    (local_parameters.grid.x ^ shading_view.width) |
+    (local_parameters.grid.y ^ shading_view.height) |
+    (local_data.publication ^ local_parameters.context.z) |
+    (local_data.admitted ^ local_parameters.context.w) |
+    (local_data.flags & 12u);
+  let abi_ok = abi_diff == 0u;
   if (abi_ok && local_data.admitted == 0u && directional_lights_iteration_mask(&node) == 0u) {
     textureStore(local_direct_out, vec2i(pixel), vec4f(0.0));
     return;
@@ -545,16 +546,17 @@ fn main(
   if (lighting_mode != 0u && lighting_mode != 4u) {
     return;
   }
-  let abi_ok =
-    local_data.abi == 1u &&
-    local_data.epoch == local_parameters.context.x &&
-    local_data.frame == local_parameters.context.y &&
-    local_data.frame == shading_view.frame_index &&
-    local_parameters.grid.x == shading_view.width &&
-    local_parameters.grid.y == shading_view.height &&
-    local_data.publication == local_parameters.context.z &&
-    local_data.admitted == local_parameters.context.w &&
-    (local_data.flags & 12u) == 0u;
+  let abi_diff =
+    (local_data.abi ^ 1u) |
+    (local_data.epoch ^ local_parameters.context.x) |
+    (local_data.frame ^ local_parameters.context.y) |
+    (local_data.frame ^ shading_view.frame_index) |
+    (local_parameters.grid.x ^ shading_view.width) |
+    (local_parameters.grid.y ^ shading_view.height) |
+    (local_data.publication ^ local_parameters.context.z) |
+    (local_data.admitted ^ local_parameters.context.w) |
+    (local_data.flags & 12u);
+  let abi_ok = abi_diff == 0u;
   if (!abi_ok) {
     if (in_quad) {
       for (var q = 0u; q < 4u; q++) {
@@ -1470,23 +1472,38 @@ fn main(
   let pixel = id.xy;
   let empty_word = vec4u(RESTIR_NULL_LIGHT, 0u, 0u, 0u);
   let lighting_mode = shading_view.lighting_mode;
-  let abi_ok =
-    local_data.abi == 1u &&
-    local_data.epoch == local_parameters.context.x &&
-    local_data.frame == local_parameters.context.y &&
-    local_data.frame == shading_view.frame_index &&
-    local_parameters.grid.x == shading_view.width &&
-    local_parameters.grid.y == shading_view.height &&
-    local_data.publication == local_parameters.context.z &&
-    local_data.admitted == local_parameters.context.w &&
-    (local_data.flags & 12u) == 0u;
+  let abi_diff =
+    (local_data.abi ^ 1u) |
+    (local_data.epoch ^ local_parameters.context.x) |
+    (local_data.frame ^ local_parameters.context.y) |
+    (local_data.frame ^ shading_view.frame_index) |
+    (local_parameters.grid.x ^ shading_view.width) |
+    (local_parameters.grid.y ^ shading_view.height) |
+    (local_data.publication ^ local_parameters.context.z) |
+    (local_data.admitted ^ local_parameters.context.w) |
+    (local_data.flags & 12u);
+  let abi_ok = abi_diff == 0u;
+
+  // Uniform early exits BEFORE any workgroupBarrier (prevents DXC/driver predicate clobbering across barriers).
+  if (lighting_mode != 0u && lighting_mode != 4u) {
+    if (in_bounds) {
+      textureStore(out_reservoir, vec2i(pixel), empty_word);
+    }
+    return;
+  }
+  if (!abi_ok || local_data.admitted == 0u) {
+    if (in_bounds) {
+      textureStore(out_reservoir, vec2i(pixel), empty_word);
+    }
+    return;
+  }
 
   var reverse_z = 0.0;
   var rt2 = vec2u(0u);
   var pixel_valid = false;
   var position = vec3f(0.0);
   var view_depth = 1.0;
-  if (in_bounds && (lighting_mode == 0u || lighting_mode == 4u) && abi_ok && local_data.admitted > 0u) {
+  if (in_bounds) {
     reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
     if (reverse_z > 0.0 && reverse_z <= 1.0) {
       rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
@@ -1501,14 +1518,14 @@ fn main(
   // V2-W3 Soft MegaLights: Cooperative tile-local wg_lights[32] cache (eliminates 17-light LDS cliff!).
   var wg_admitted = 0u;
   var wg_exact_tile = false;
-  if (abi_ok && local_data.admitted > 0u && local_data.admitted <= 32u) {
+  if (local_data.admitted <= 32u) {
     wg_admitted = local_data.admitted;
     wg_exact_tile = true;
     if (lid < wg_admitted) {
       wg_lights[lid] = restir_load_cached_light(local_data.ids[local_data.all_offset + lid]);
     }
     workgroupBarrier();
-  } else if (abi_ok && local_data.admitted > 32u && local_data.mode == 2u) {
+  } else if (local_data.mode == 2u) {
     if (lid == 0u) {
       atomicStore(&wg_min_slice, 0xffffffffu);
       atomicStore(&wg_max_slice, 0u);
@@ -1831,24 +1848,47 @@ fn main(
   let pixel = id.xy;
   let empty_word = vec4u(RESTIR_NULL_LIGHT, 0u, 0u, 0u);
   let lighting_mode = shading_view.lighting_mode;
-  let abi_ok =
-    local_data.abi == 1u &&
-    local_data.epoch == local_parameters.context.x &&
-    local_data.frame == local_parameters.context.y &&
-    local_data.frame == shading_view.frame_index &&
-    local_parameters.grid.x == shading_view.width &&
-    local_parameters.grid.y == shading_view.height &&
-    local_data.publication == local_parameters.context.z &&
-    local_data.admitted == local_parameters.context.w &&
-    (local_data.flags & 12u) == 0u;
+  let abi_diff =
+    (local_data.abi ^ 1u) |
+    (local_data.epoch ^ local_parameters.context.x) |
+    (local_data.frame ^ local_parameters.context.y) |
+    (local_data.frame ^ shading_view.frame_index) |
+    (local_parameters.grid.x ^ shading_view.width) |
+    (local_parameters.grid.y ^ shading_view.height) |
+    (local_data.publication ^ local_parameters.context.z) |
+    (local_data.admitted ^ local_parameters.context.w) |
+    (local_data.flags & 12u);
+  let abi_ok = abi_diff == 0u;
   let dir_mask = directional_lights_iteration_mask(&node);
+
+  // Uniform early exits BEFORE any workgroupBarrier (matches Mode A and prevents DXC/driver
+  // from clobbering the abi_ok predicate across workgroup barriers in Turing/D3D12).
+  if (lighting_mode != 0u && lighting_mode != 4u) {
+    return;
+  }
+  if (!abi_ok) {
+    if (in_bounds) {
+      textureStore(mega_diff_out, vec2i(pixel), vec4f(0.0));
+      textureStore(mega_spec_out, vec2i(pixel), vec4f(vec3f(65504.0), 0.0));
+      textureStore(out_history_reservoir, vec2i(pixel), empty_word);
+    }
+    return;
+  }
+  if (local_data.admitted == 0u && dir_mask == 0u) {
+    if (in_bounds) {
+      textureStore(mega_diff_out, vec2i(pixel), vec4f(0.0));
+      textureStore(mega_spec_out, vec2i(pixel), vec4f(0.0));
+      textureStore(out_history_reservoir, vec2i(pixel), empty_word);
+    }
+    return;
+  }
 
   var reverse_z = 0.0;
   var rt2 = vec2u(0u);
   var pixel_valid = false;
   var position = vec3f(0.0);
   var view_depth = 1.0;
-  if (in_bounds && (lighting_mode == 0u || lighting_mode == 4u) && abi_ok && (local_data.admitted > 0u || dir_mask != 0u)) {
+  if (in_bounds) {
     reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
     if (reverse_z > 0.0 && reverse_z <= 1.0) {
       rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
@@ -1861,13 +1901,13 @@ fn main(
   }
 
   var wg_admitted = 0u;
-  if (abi_ok && local_data.admitted > 0u && local_data.admitted <= 32u) {
+  if (local_data.admitted > 0u && local_data.admitted <= 32u) {
     wg_admitted = local_data.admitted;
     if (lid < wg_admitted) {
       wg_lights[lid] = restir_load_cached_light(local_data.ids[local_data.all_offset + lid]);
     }
     workgroupBarrier();
-  } else if (abi_ok && local_data.admitted > 32u && local_data.mode == 2u) {
+  } else if (local_data.admitted > 32u && local_data.mode == 2u) {
     if (lid == 0u) {
       atomicStore(&wg_min_slice, 0xffffffffu);
       atomicStore(&wg_max_slice, 0u);
@@ -1921,21 +1961,6 @@ fn main(
   }
 
   if (!in_bounds) {
-    return;
-  }
-  if (lighting_mode != 0u && lighting_mode != 4u) {
-    return;
-  }
-  if (!abi_ok) {
-    textureStore(mega_diff_out, vec2i(pixel), vec4f(0.0));
-    textureStore(mega_spec_out, vec2i(pixel), vec4f(vec3f(65504.0), 0.0));
-    textureStore(out_history_reservoir, vec2i(pixel), empty_word);
-    return;
-  }
-  if (local_data.admitted == 0u && dir_mask == 0u) {
-    textureStore(mega_diff_out, vec2i(pixel), vec4f(0.0));
-    textureStore(mega_spec_out, vec2i(pixel), vec4f(0.0));
-    textureStore(out_history_reservoir, vec2i(pixel), empty_word);
     return;
   }
   if (!pixel_valid) {

@@ -452,30 +452,33 @@ export function vsmLocalMaskedRasterWgsl(
   bankCount = 4
 ): string {
   const enableClip = clipDistances ? "enable clip_distances;\n" : "";
+  const expressions: Record<string, string> = {
+    uv0: "vec4f(in.uv01.xy, 0.0, 0.0)",
+    uv1: "vec4f(in.uv01.zw, 0.0, 0.0)",
+    uv2: "vec4f(in.uv2, 0.0, 0.0)",
+    vertexColor: "in.vcolor",
+    worldPosition: "vec4f(in.world_pos, 1.0)",
+    position: "vec4f(in.obj_pos, 1.0)",
+    worldNormal: "vec4f(normalize(in.world_normal), 0.0)",
+    normal: "vec4f(normalize(in.world_normal), 0.0)",
+    cameraPosition: "vec4f(constants.camera_pos_fov.xyz, 1.0)",
+    viewDirection: "vec4f(normalize(constants.camera_pos_fov.xyz - in.world_pos), 0.0)"
+  };
   const inputs = program.inputs
-    .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
-    .map((input) => {
-      switch (input.name) {
-        case "uv0":
-          return "inputs.uv0 = in.uv01.xy;";
-        case "uv1":
-          return "inputs.uv1 = in.uv01.zw;";
-        case "uv2":
-          return "inputs.uv2 = in.uv2;";
-        case "vertexColor":
-          return "inputs.vertexColor = in.vcolor;";
-        case "worldPosition":
-          return "inputs.worldPosition = in.world_pos;";
-        case "position":
-          return "inputs.position = in.obj_pos;";
-        case "worldNormal":
-        case "normal":
-          return `inputs.${input.name} = normalize(in.world_normal);`;
-        case "viewDirection":
-          return "inputs.viewDirection = normalize(constants.camera_pos_fov.xyz - in.world_pos);";
-        default:
-          return "";
+    .map((input, slot) => {
+      const uniform = input.domain === "dynamic" || input.domain === "nonlocal";
+      const value = uniform
+        ? program.instanceInputs
+          ? `vec4f(${Array.from({ length: 4 }, (_, lane) => `native_material_constant(entry.constant_base, ${program.constants.length + 2 + slot * 4 + lane}u)`).join(", ")})`
+          : `frame_inputs[${slot}u]`
+        : expressions[input.name];
+      if (!value) {
+        return "";
       }
+      return `let input_${slot} = ${value};
+  inputs.center[${slot}u] = input_${slot};
+  inputs.x[${slot}u] = input_${slot}${uniform ? "" : ` + dpdx(input_${slot})`};
+  inputs.y[${slot}u] = input_${slot}${uniform ? "" : ` + dpdy(input_${slot})`};`;
     })
     .filter(Boolean)
     .join("\n  ");
@@ -551,6 +554,17 @@ ${clipField}  @location(0) uv01: vec4f,
 ${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
 }
 
+struct MaskedFragIn {
+  @builtin(position) position: vec4f,
+  @location(0) uv01: vec4f,
+  @location(1) uv2: vec2f,
+  @location(2) vcolor: vec4f,
+  @location(3) world_pos: vec3f,
+  @location(4) obj_pos: vec3f,
+  @location(5) world_normal: vec3f,
+${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
+}
+
 @vertex
 fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> MaskedOut {
   var out: MaskedOut;
@@ -614,7 +628,7 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
 }
 
 @fragment
-fn fs(in: MaskedOut) {
+fn fs(in: MaskedFragIn) {
   ${boundsDiscard}let entry = raster_directory[in.mat_slot];
   var inputs: NativeMaterialInputs;
   ${inputs}
