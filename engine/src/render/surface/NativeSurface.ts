@@ -266,6 +266,7 @@ export class NativeSurface {
   private currentHasDeferredCoat = true;
   private currentHasDeferredTranslucency = true;
   private currentHasAmbientFill = false;
+  private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentBendSssMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
@@ -1166,6 +1167,7 @@ export class NativeSurface {
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1);
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
+      this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;
       words[8] = frame.width;
       words[9] = frame.height;
@@ -2014,6 +2016,7 @@ export class NativeSurface {
         hasCoat: state.deferredGbuf.rt3 !== null && this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.rt3 !== null && this.currentHasDeferredTranslucency,
         hasAmbientFill: this.currentHasAmbientFill,
+        hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved
       });
     }

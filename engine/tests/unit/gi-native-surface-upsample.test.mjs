@@ -54,7 +54,7 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
   assert.match(shader, /let gi_probe = native_gi_sample\(pixel, view_depth, geometry_normal\);/);
   assert.match(shader, /native_gi_eval_sh_l1\(gi_probe, normal\)/);
   assert.match(shader, /native_gi_reactive\(pixel, resolved_position, native_face_normal\(resolved\.world_plane\.xyz, resolved_position\)\)/);
-  assert.match(shader, /let visibility = smoothstep\(0\.06, 0\.30, raw_vis\) \* raw_vis;/);
+  assert.match(shader, /let visibility = smoothstep\(0\.20, 0\.55, raw_vis\) \* raw_vis;/);
 });
 
 test("gi_screen_probe shaders include jitter-stable placement, octahedral history retirement, and parallax back-projection leak guard", () => {
@@ -103,10 +103,10 @@ test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/U
   assert.match(wtSrc, /GI_WORLD_TRACE_PAGE_UNKNOWN/);
 
   const nsSrc = readFileSync(new URL("../../src/shaders/native/native_surface.ts", import.meta.url), "utf8");
-  assert.match(nsSrc, /let is_crease = rel <= 0\.32 && raw_nd >= -0\.25;/, "8-ring must keep depth-guarded crease fallback");
+  assert.match(nsSrc, /let is_crease = rel <= 0\.24 && raw_nd >= 0\.20;/, "8-ring must keep depth-and-normal guarded crease fallback without 90-deg cross-bleed");
 
   const spSrc = readFileSync(new URL("../../src/shaders/gi/gi_screen_probe.ts", import.meta.url), "utf8");
-  assert.match(spSrc, /let maxRel = select\(0\.06, 0\.10, nd >= 0\.90\);/, "oct temporal reprojection must preserve grazing coplanar walls while blocking foreground pillar history theft");
+  assert.match(spSrc, /let maxRel = select\(0\.06, coplanarMaxRel, nd >= 0\.92\);/, "oct temporal reprojection must preserve grazing coplanar walls while blocking foreground pillar history theft");
 });
 
 test("GI pipeline motion fixes: Surface Cache cross-LOD fallback and G6-P octahedral coverage confidence", () => {

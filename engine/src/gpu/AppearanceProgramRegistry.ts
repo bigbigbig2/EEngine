@@ -19,6 +19,7 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly hasCoat?: boolean;
   readonly hasTranslucency?: boolean;
   readonly ambientFill?: boolean;
+  readonly debugView?: boolean;
 }
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */

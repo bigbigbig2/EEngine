@@ -12,6 +12,7 @@
  *     bilateral half-res ContactAO upsample + Clearcoat/SSS + SSSR receiver + HDR/temporal write.
  */
 import type { OpaqueDeferredLightingDescriptorProfile } from "../gpu/AppearanceProgramRegistry.js";
+import { NATIVE_SURFACE_DEBUG_MODE, nativeSurfaceRgbDebugModeWgsl } from "../debug/NativeSurfaceDebug.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import {
   FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL,
@@ -231,9 +232,9 @@ fn deferred_env_ao_screen(pixel: vec2u, dims: vec2u, reverse_z: f32) -> f32 {
   if (all(ao_dims == dims)) {
     return textureLoad(ambient_occlusion, vec2i(pixel), 0).x;
   }
-  // ContactAoPass packs [ao, center_reverse_z] into rg16float so 4-tap depth-weighted bilateral
-  // upsample touches ONLY 4 coalesced 32-bit texels (0 depth_pyramid reads, L1-resident).
-  let half_pos = (vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0))) - vec2f(0.5);
+  // ContactAoPass packs [ao, center_reverse_z] into rg16float at top-left lattice (pixel = 2*c),
+  // so exact lattice alignment is vec2f(pixel) * (ao_dims / dims) (0.5 px shift eliminated).
+  let half_pos = vec2f(pixel) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0)));
   let base = vec2i(floor(half_pos));
   let f = clamp(half_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
   let hi = vec2i(ao_dims) - vec2i(1);
@@ -282,7 +283,7 @@ fn deferred_env_ao_directional(pixel: vec2u, dims: vec2u, reverse_z: f32, normal
   if (all(ao_dims == dims)) {
     decoded = xe_decode_directional(textureLoad(ambient_occlusion, vec2i(pixel), 0).x);
   } else {
-    let half_pos = (vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0))) - vec2f(0.5);
+    let half_pos = vec2f(pixel) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0)));
     let base = vec2i(floor(half_pos));
     let f = clamp(half_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
     let hi = vec2i(ao_dims) - vec2i(1);
@@ -612,7 +613,7 @@ fn main(
   if (in_quad) {
     let full_quad = (base.x + 1u) < dims.x && (base.y + 1u) < dims.y;
     let is_subres = dims.x < 1600u;
-    let vrs_r_min = select(0.28, 0.42, is_subres);
+    let vrs_r_min = select(0.28, 0.36, is_subres);
     let vrs_z_tol = select(0.040, 0.025, is_subres);
     var valid_count = 0u;
     var z0 = 0.0;
@@ -830,54 +831,28 @@ fn main(
 
   var s0_idx = 0xffu;
   var s1_idx = 0xffu;
-  var s2_idx = 0xffu;
-  var s3_idx = 0xffu;
   var s0_dw = 0.0;
   var s1_dw = 0.0;
-  var s2_dw = 0.0;
-  var s3_dw = 0.0;
-  var s0_bw = 0.0;
-  var s1_bw = 0.0;
-  var s2_bw = 0.0;
-  var s3_bw = 0.0;
   var shade_count = 0u;
   if (!cluster_empty && wg_admitted == 1u) {
     s0_idx = 0u;
     s0_dw = 1.0;
-    s0_bw = 1.0;
     shade_count = 1u;
   } else if (!cluster_empty && wg_admitted >= 2u) {
-    // 1-pass Top-1 Deterministic + Unbiased Residual RIS (running-max demotion) for BOTH diffuse and
-    // specular: eliminates 2x2 coarse-quad white-dot snow on multi-area-light walls during camera motion
-    // with zero extra loop and exact energy conservation.
-    let refl_dir = reflect(-view_dir, mapped_normal);
-    let alpha_min = roughness * roughness;
+    // Lean 2-slot Top-1 Deterministic + Unbiased Residual RIS (running-max demotion) using restir_wg_phat:
+    // Coarse quads are exclusively non-coat, low-F0 (<= 0.35), matte dielectrics fed into ReBLUR-lite
+    // denoise, so sharing exact unbiased (top_d + res_d) weights for diffuse and broad specular eliminates
+    // 16x MRP evals and halves contact shadows, LTC evals, and live VGPRs with zero white-dot snow.
     var top_d_idx = 0xffu;
     var top_d_ev = 0.0;
     var res_d_idx = 0xffu;
     var res_d_ev = 0.0;
     var res_d_wsum = 0.0;
-    var top_s_idx = 0xffu;
-    var top_s_ev = 0.0;
-    var res_s_idx = 0xffu;
-    var res_s_ev = 0.0;
-    var res_s_wsum = 0.0;
     var rng = restir_rng_init(vec2u(qx, qy), shading_view.frame_index, 3187u);
     for (var i = 0u; i < wg_admitted; i++) {
-      let ev = restir_wg_eval_mode_a(
-        i,
-        position,
-        mapped_normal,
-        mapped_normal,
-        refl_dir,
-        alpha_min,
-        0.0,
-        false,
-        true,
-        false
-      );
-      if (ev.x > 0.0) {
-        if (ev.x > top_d_ev) {
+      let phat = restir_wg_phat(i, position, mapped_normal, false);
+      if (phat > 0.0) {
+        if (phat > top_d_ev) {
           if (top_d_idx != 0xffu) {
             res_d_wsum += top_d_ev;
             if (res_d_idx == 0xffu || restir_rand_f32(&rng) * res_d_wsum < top_d_ev) {
@@ -886,31 +861,12 @@ fn main(
             }
           }
           top_d_idx = i;
-          top_d_ev = ev.x;
+          top_d_ev = phat;
         } else {
-          res_d_wsum += ev.x;
-          if (res_d_idx == 0xffu || restir_rand_f32(&rng) * res_d_wsum < ev.x) {
+          res_d_wsum += phat;
+          if (res_d_idx == 0xffu || restir_rand_f32(&rng) * res_d_wsum < phat) {
             res_d_idx = i;
-            res_d_ev = ev.x;
-          }
-        }
-      }
-      if (ev.y > 0.0) {
-        if (ev.y > top_s_ev) {
-          if (top_s_idx != 0xffu) {
-            res_s_wsum += top_s_ev;
-            if (res_s_idx == 0xffu || restir_rand_f32(&rng) * res_s_wsum < top_s_ev) {
-              res_s_idx = top_s_idx;
-              res_s_ev = top_s_ev;
-            }
-          }
-          top_s_idx = i;
-          top_s_ev = ev.y;
-        } else {
-          res_s_wsum += ev.y;
-          if (res_s_idx == 0xffu || restir_rand_f32(&rng) * res_s_wsum < ev.y) {
-            res_s_idx = i;
-            res_s_ev = ev.y;
+            res_d_ev = phat;
           }
         }
       }
@@ -932,51 +888,6 @@ fn main(
         shade_count = 2u;
       }
     }
-    if (top_s_idx != 0xffu) {
-      if (shade_count >= 1u && top_s_idx == s0_idx) {
-        s0_bw += 1.0;
-      } else if (shade_count >= 2u && top_s_idx == s1_idx) {
-        s1_bw += 1.0;
-      } else if (shade_count == 0u) {
-        s0_idx = top_s_idx;
-        s0_bw = 1.0;
-        shade_count = 1u;
-      } else if (shade_count == 1u) {
-        s1_idx = top_s_idx;
-        s1_bw = 1.0;
-        shade_count = 2u;
-      } else {
-        s2_idx = top_s_idx;
-        s2_bw = 1.0;
-        shade_count = 3u;
-      }
-    }
-    if (res_s_idx != 0xffu && res_s_ev > 0.0) {
-      let sw = res_s_wsum / res_s_ev;
-      if (shade_count >= 1u && res_s_idx == s0_idx) {
-        s0_bw += sw;
-      } else if (shade_count >= 2u && res_s_idx == s1_idx) {
-        s1_bw += sw;
-      } else if (shade_count >= 3u && res_s_idx == s2_idx) {
-        s2_bw += sw;
-      } else if (shade_count == 0u) {
-        s0_idx = res_s_idx;
-        s0_bw = sw;
-        shade_count = 1u;
-      } else if (shade_count == 1u) {
-        s1_idx = res_s_idx;
-        s1_bw = sw;
-        shade_count = 2u;
-      } else if (shade_count == 2u) {
-        s2_idx = res_s_idx;
-        s2_bw = sw;
-        shade_count = 3u;
-      } else {
-        s3_idx = res_s_idx;
-        s3_bw = sw;
-        shade_count = 4u;
-      }
-    }
   }
 
   if (shade_count == 0u && dir_mask == 0u) {
@@ -990,15 +901,13 @@ fn main(
 
   var s0_sh = 1.0;
   var s1_sh = 1.0;
-  var s2_sh = 1.0;
-  var s3_sh = 1.0;
   ${
     profile.localContactShadows
       ? `let geom_n_cs = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
   for (var si = 0u; si < shade_count; si++) {
-    let idx = select(select(select(s3_idx, s2_idx, si == 2u), s1_idx, si == 1u), s0_idx, si == 0u);
+    let idx = select(s1_idx, s0_idx, si == 0u);
     let sh = restir_eval_local_shadow_for_light(wg_lights[idx].light_info.x, idx, position, geom_n_cs, vec2f(pixel) + vec2f(0.5), false);
-    if (si == 0u) { s0_sh = sh; } else if (si == 1u) { s1_sh = sh; } else if (si == 2u) { s2_sh = sh; } else { s3_sh = sh; }
+    if (si == 0u) { s0_sh = sh; } else { s1_sh = sh; }
   }`
       : ""
   }
@@ -1035,13 +944,12 @@ fn main(
   var ltc_ctx: LtcPixelContext;
   ltc_ctx.ready = false;
   for (var si = 0u; si < shade_count; si++) {
-    let sh = select(select(select(s3_sh, s2_sh, si == 2u), s1_sh, si == 1u), s0_sh, si == 0u);
+    let sh = select(s1_sh, s0_sh, si == 0u);
     if (sh <= 0.0) {
       continue;
     }
-    let idx = select(select(select(s3_idx, s2_idx, si == 2u), s1_idx, si == 1u), s0_idx, si == 0u);
-    let dw = select(select(select(s3_dw, s2_dw, si == 2u), s1_dw, si == 1u), s0_dw, si == 0u);
-    let bw = select(select(select(s3_bw, s2_bw, si == 2u), s1_bw, si == 1u), s0_bw, si == 0u);
+    let idx = select(s1_idx, s0_idx, si == 0u);
+    let dw = select(s1_dw, s0_dw, si == 0u);
     let split = restir_shade_preshadowed_split(
       RESTIR_NULL_LIGHT,
       idx,
@@ -1050,12 +958,12 @@ fn main(
       material,
       occlusion,
       &ltc_ctx,
-      dw > 0.0,
-      bw > 0.0,
+      true,
+      true,
       false
     );
     acc_diff += split.diffuse * dw;
-    acc_spec += split.base_spec * bw;
+    acc_spec += split.base_spec * dw;
   }
 
   let out_diff = vec4f(clamp(acc_diff, vec3f(0.0), vec3f(65504.0)), 1.0);
@@ -1220,52 +1128,50 @@ fn main(
       glossy_w_coat = restir_glossy_weight(coat_rough);
     }
     let need_top2 = glossy_w_base > 0.0 || glossy_w_coat > 0.0;
-    let need_spec_ris = (1.0 - glossy_w_base) > 1e-4 || (coat_factor > 0.0 && (1.0 - glossy_w_coat) > 1e-4);
     let use_coat_refl = coat_factor > 0.0 && glossy_w_coat > glossy_w_base;
     let refl_n = select(mapped_normal, coat_normal, use_coat_refl);
     let distinct_refl_n = use_coat_refl && dot(coat_normal, mapped_normal) < 0.999;
     let refl_dir = reflect(-view_dir, refl_n);
     let rough_min = select(roughness, min(roughness, coat_rough), coat_factor > 0.0);
-    let base_alpha_min = rough_min * rough_min;
-    // When coat is 100% deterministic Top-2 and residual spec RIS serves the rougher base lobe,
-    // widen alpha slightly toward base_alpha so MRP spec PDF matches the base GGX lobe accurately.
-    let alpha_min = select(
-      base_alpha_min,
-      max(base_alpha_min, roughness * roughness * 0.5),
-      need_spec_ris && coat_factor > 0.0 && glossy_w_coat >= 0.99
-    );
+    let alpha_min = rough_min * rough_min;
+    let dom_dir = restir_ggx_dom_dir(refl_n, refl_dir, clamp(alpha_min, 0.004, 1.0));
+    let spec_luma = restir_luma(f0);
+    let spec_boost_w =
+      (1.0 - glossy_w_base) *
+      clamp(spec_luma * 3.0, 0.12, 2.5) *
+      select(0.0, 1.0, roughness < 0.72);
 
     // 1-pass Top-1 Deterministic + Unbiased Residual RIS (running-max demotion) for diffuse and
-    // residual specular alongside deterministic Top-2 glossy MRP: zero extra loop, exact energy conservation.
+    // residual rough specular alongside C1-smooth deterministic Top-3 GGX MRP: drops the redundant
+    // 6th slot & spec_rng, cuts VGPRs, and skips MRP completely on matte surfaces (!need_top2).
     var top_d_idx = 0xffu;
     var top_d_ev = 0.0;
     var diff_idx = 0xffu;
     var diff_phat = 0.0;
     var w_sum_d = 0.0;
-    var spec_idx = 0xffu;
-    var spec_phat = 0.0;
-    var w_sum_s = 0.0;
     var top0_idx = 0xffu;
     var top0_score = 0.0;
     var top1_idx = 0xffu;
     var top1_score = 0.0;
+    var top2_idx = 0xffu;
+    var top2_score = 0.0;
 
     let f_off = shading_view.frame_index & 63u;
     let ign0 = fract(52.9829189 * fract(0.06711056 * f32(pixel.x + f_off * 17u) + 0.00583715 * f32(pixel.y + f_off * 31u)));
     let frame_seed = shading_view.frame_index * 668265263u + 1442695041u;
-    var spec_rng = restir_rng_init(pixel, shading_view.frame_index, 4219u);
 
     for (var i = 0u; i < wg_admitted; i++) {
       let ev = restir_wg_eval_mode_a(
         i,
         position,
+        view_dir,
         mapped_normal,
         refl_n,
-        refl_dir,
+        dom_dir,
         alpha_min,
-        0.0,
+        spec_boost_w,
         relaxed_hemi,
-        need_top2 || need_spec_ris,
+        need_top2,
         distinct_refl_n
       );
       if (ev.x > 0.0) {
@@ -1288,42 +1194,46 @@ fn main(
           }
         }
       }
-      if (ev.y > 0.0) {
+      if (need_top2 && ev.y > 0.0) {
         if (ev.y > top0_score) {
-          if (need_spec_ris && top0_idx != 0xffu) {
-            w_sum_s += top0_score;
-            if (spec_idx == 0xffu || restir_rand_f32(&spec_rng) * w_sum_s < top0_score) {
-              spec_idx = top0_idx;
-              spec_phat = top0_score;
-            }
-          }
+          top2_score = top1_score;
+          top2_idx = top1_idx;
           top1_score = top0_score;
           top1_idx = top0_idx;
           top0_score = ev.y;
           top0_idx = i;
-        } else {
-          if (need_spec_ris) {
-            w_sum_s += ev.y;
-            if (spec_idx == 0xffu || restir_rand_f32(&spec_rng) * w_sum_s < ev.y) {
-              spec_idx = i;
-              spec_phat = ev.y;
-            }
-          }
-          if (ev.y > top1_score) {
-            top1_score = ev.y;
-            top1_idx = i;
-          }
+        } else if (ev.y > top1_score) {
+          top2_score = top1_score;
+          top2_idx = top1_idx;
+          top1_score = ev.y;
+          top1_idx = i;
+        } else if (ev.y > top2_score) {
+          top2_score = ev.y;
+          top2_idx = i;
         }
       }
     }
 
-    if (need_top2 && top1_idx != 0xffu && top1_score < top0_score * 0.025) {
-      top1_idx = 0xffu;
-    }
+    // C1-smooth fades skip negligible 2nd (<0.4%) and 3rd (<1.5%) glossy lights with zero Voronoi step.
+    let inv_top0 = 1.0 / max(top0_score, 1.0e-8);
+    let top1_fade = select(
+      0.0,
+      smoothstep(0.004, 0.018, top1_score * inv_top0),
+      need_top2 && top1_idx != 0xffu && top1_idx != top0_idx
+    );
+    let top2_fade = select(
+      0.0,
+      smoothstep(0.015, 0.050, top2_score * inv_top0),
+      need_top2 && top2_idx != 0xffu && top2_idx != top0_idx && top2_idx != top1_idx
+    );
+    let rem_bw = 1.0 - glossy_w_base;
+    let rem_cw = select(0.0, 1.0 - glossy_w_coat, coat_factor > 0.0);
 
     if (top_d_idx != 0xffu) {
       s0_idx = top_d_idx;
       s0_dw = 1.0;
+      s0_bw = rem_bw;
+      s0_cw = rem_cw;
       shade_count = 1u;
     }
     if (diff_idx != 0xffu && diff_phat > 0.0) {
@@ -1331,111 +1241,114 @@ fn main(
       if (shade_count == 0u) {
         s0_idx = diff_idx;
         s0_dw = dw;
+        s0_bw = dw * rem_bw;
+        s0_cw = dw * rem_cw;
         shade_count = 1u;
       } else {
         s1_idx = diff_idx;
         s1_dw = dw;
+        s1_bw = dw * rem_bw;
+        s1_cw = dw * rem_cw;
         shade_count = 2u;
       }
     }
-    if (top0_idx != 0xffu) {
-      let t0_bw = select(glossy_w_base, 1.0, need_spec_ris);
-      let t0_cw = select(0.0, select(glossy_w_coat, 1.0, need_spec_ris), coat_factor > 0.0);
+    if (need_top2 && top0_idx != 0xffu) {
       if (shade_count >= 1u && top0_idx == s0_idx) {
-        s0_bw += t0_bw;
-        s0_cw += t0_cw;
-      } else if (shade_count >= 2u && top0_idx == s1_idx) {
-        s1_bw += t0_bw;
-        s1_cw += t0_cw;
-      } else if (shade_count == 0u) {
-        s0_idx = top0_idx;
-        s0_bw = t0_bw;
-        s0_cw = t0_cw;
-        shade_count = 1u;
-      } else if (shade_count == 1u) {
-        s1_idx = top0_idx;
-        s1_bw = t0_bw;
-        s1_cw = t0_cw;
-        shade_count = 2u;
-      } else {
-        s2_idx = top0_idx;
-        s2_bw = t0_bw;
-        s2_cw = t0_cw;
-        shade_count = 3u;
-      }
-    }
-    if (need_spec_ris && spec_idx != 0xffu && spec_phat > 0.0) {
-      let sw = w_sum_s / spec_phat;
-      let sbw = sw * (1.0 - glossy_w_base);
-      let scw = select(0.0, sw * (1.0 - glossy_w_coat), coat_factor > 0.0);
-      if (shade_count >= 1u && spec_idx == s0_idx) {
-        s0_bw += sbw;
-        s0_cw += scw;
-      } else if (shade_count >= 2u && spec_idx == s1_idx) {
-        s1_bw += sbw;
-        s1_cw += scw;
-      } else if (shade_count >= 3u && spec_idx == s2_idx) {
-        s2_bw += sbw;
-        s2_cw += scw;
-      } else if (shade_count == 0u) {
-        s0_idx = spec_idx;
-        s0_bw = sbw;
-        s0_cw = scw;
-        shade_count = 1u;
-      } else if (shade_count == 1u) {
-        s1_idx = spec_idx;
-        s1_bw = sbw;
-        s1_cw = scw;
-        shade_count = 2u;
-      } else if (shade_count == 2u) {
-        s2_idx = spec_idx;
-        s2_bw = sbw;
-        s2_cw = scw;
-        shade_count = 3u;
-      } else {
-        s3_idx = spec_idx;
-        s3_bw = sbw;
-        s3_cw = scw;
-        shade_count = 4u;
-      }
-    }
-    if (need_top2 && top1_idx != 0xffu && top1_idx != top0_idx) {
-      if (shade_count >= 1u && top1_idx == s0_idx) {
         s0_bw += glossy_w_base;
         s0_cw += glossy_w_coat;
-      } else if (shade_count >= 2u && top1_idx == s1_idx) {
+      } else if (shade_count >= 2u && top0_idx == s1_idx) {
         s1_bw += glossy_w_base;
         s1_cw += glossy_w_coat;
-      } else if (shade_count >= 3u && top1_idx == s2_idx) {
-        s2_bw += glossy_w_base;
-        s2_cw += glossy_w_coat;
-      } else if (shade_count >= 4u && top1_idx == s3_idx) {
-        s3_bw += glossy_w_base;
-        s3_cw += glossy_w_coat;
       } else if (shade_count == 0u) {
-        s0_idx = top1_idx;
+        s0_idx = top0_idx;
         s0_bw = glossy_w_base;
         s0_cw = glossy_w_coat;
         shade_count = 1u;
       } else if (shade_count == 1u) {
-        s1_idx = top1_idx;
+        s1_idx = top0_idx;
         s1_bw = glossy_w_base;
         s1_cw = glossy_w_coat;
         shade_count = 2u;
-      } else if (shade_count == 2u) {
-        s2_idx = top1_idx;
+      } else {
+        s2_idx = top0_idx;
         s2_bw = glossy_w_base;
         s2_cw = glossy_w_coat;
         shade_count = 3u;
-      } else if (shade_count == 3u) {
+      }
+    }
+    if (top1_fade > 0.0) {
+      let t1_bw = glossy_w_base * top1_fade;
+      let t1_cw = glossy_w_coat * top1_fade;
+      if (shade_count >= 1u && top1_idx == s0_idx) {
+        s0_bw += t1_bw;
+        s0_cw += t1_cw;
+      } else if (shade_count >= 2u && top1_idx == s1_idx) {
+        s1_bw += t1_bw;
+        s1_cw += t1_cw;
+      } else if (shade_count >= 3u && top1_idx == s2_idx) {
+        s2_bw += t1_bw;
+        s2_cw += t1_cw;
+      } else if (shade_count == 0u) {
+        s0_idx = top1_idx;
+        s0_bw = t1_bw;
+        s0_cw = t1_cw;
+        shade_count = 1u;
+      } else if (shade_count == 1u) {
+        s1_idx = top1_idx;
+        s1_bw = t1_bw;
+        s1_cw = t1_cw;
+        shade_count = 2u;
+      } else if (shade_count == 2u) {
+        s2_idx = top1_idx;
+        s2_bw = t1_bw;
+        s2_cw = t1_cw;
+        shade_count = 3u;
+      } else {
         s3_idx = top1_idx;
-        s3_bw = glossy_w_base;
-        s3_cw = glossy_w_coat;
+        s3_bw = t1_bw;
+        s3_cw = t1_cw;
+        shade_count = 4u;
+      }
+    }
+    if (top2_fade > 0.0) {
+      let t2_bw = glossy_w_base * top2_fade;
+      let t2_cw = glossy_w_coat * top2_fade;
+      if (shade_count >= 1u && top2_idx == s0_idx) {
+        s0_bw += t2_bw;
+        s0_cw += t2_cw;
+      } else if (shade_count >= 2u && top2_idx == s1_idx) {
+        s1_bw += t2_bw;
+        s1_cw += t2_cw;
+      } else if (shade_count >= 3u && top2_idx == s2_idx) {
+        s2_bw += t2_bw;
+        s2_cw += t2_cw;
+      } else if (shade_count >= 4u && top2_idx == s3_idx) {
+        s3_bw += t2_bw;
+        s3_cw += t2_cw;
+      } else if (shade_count == 0u) {
+        s0_idx = top2_idx;
+        s0_bw = t2_bw;
+        s0_cw = t2_cw;
+        shade_count = 1u;
+      } else if (shade_count == 1u) {
+        s1_idx = top2_idx;
+        s1_bw = t2_bw;
+        s1_cw = t2_cw;
+        shade_count = 2u;
+      } else if (shade_count == 2u) {
+        s2_idx = top2_idx;
+        s2_bw = t2_bw;
+        s2_cw = t2_cw;
+        shade_count = 3u;
+      } else if (shade_count == 3u) {
+        s3_idx = top2_idx;
+        s3_bw = t2_bw;
+        s3_cw = t2_cw;
         shade_count = 4u;
       } else {
-        s4_idx = top1_idx;
-        s4_bw = glossy_w_base;
-        s4_cw = glossy_w_coat;
+        s4_idx = top2_idx;
+        s4_bw = t2_bw;
+        s4_cw = t2_cw;
         shade_count = 5u;
       }
     }
@@ -1458,7 +1371,17 @@ fn main(
   for (var si = 0u; si < shade_count; si++) {
     let idx = select(select(select(select(s4_idx, s3_idx, si == 3u), s2_idx, si == 2u), s1_idx, si == 1u), s0_idx, si == 0u);
     let sh = restir_eval_local_shadow_for_light(wg_lights[idx].light_info.x, idx, position, geom_n_cs, pixel_center, false);
-    if (si == 0u) { s0_sh = sh; } else if (si == 1u) { s1_sh = sh; } else if (si == 2u) { s2_sh = sh; } else if (si == 3u) { s3_sh = sh; } else { s4_sh = sh; }
+    if (si == 0u) {
+      s0_sh = sh;
+    } else if (si == 1u) {
+      s1_sh = sh;
+    } else if (si == 2u) {
+      s2_sh = sh;
+    } else if (si == 3u) {
+      s3_sh = sh;
+    } else {
+      s4_sh = sh;
+    }
   }`
       : ""
   }
@@ -2346,6 +2269,8 @@ fn main(
   var top0_score = 0.0;
   var top1_tuple = RESTIR_NULL_LIGHT;
   var top1_score = 0.0;
+  var top2_tuple = RESTIR_NULL_LIGHT;
+  var top2_score = 0.0;
 
   if (need_top2) {
     let refl_n = select(mapped_normal, coat_normal, has_coat && glossy_w_coat > glossy_w_base);
@@ -2354,15 +2279,22 @@ fn main(
     let alpha_min = rough_min * rough_min;
     if (wg_exact_tile && wg_admitted > 0u) {
       for (var i = 0u; i < wg_admitted; i++) {
-        let score = restir_wg_mrp_score(i, position, refl_n, refl_dir, alpha_min);
+        let score = restir_wg_mrp_score(i, position, view_dir, refl_n, refl_dir, alpha_min);
         if (score > top0_score) {
+          top2_score = top1_score;
+          top2_tuple = top1_tuple;
           top1_score = top0_score;
           top1_tuple = top0_tuple;
           top0_score = score;
           top0_tuple = wg_lights[i].light_info.x;
         } else if (score > top1_score) {
+          top2_score = top1_score;
+          top2_tuple = top1_tuple;
           top1_score = score;
           top1_tuple = wg_lights[i].light_info.x;
+        } else if (score > top2_score) {
+          top2_score = score;
+          top2_tuple = wg_lights[i].light_info.x;
         }
       }
     } else {
@@ -2375,36 +2307,61 @@ fn main(
       for (var i = 0u; i < scan_n; i++) {
         let idx = select(i, (i * k_pix) / 32u, k_pix > 32u);
         let tuple = restir_pixel_light_tuple(idx, range.offset, range.count);
-        let score = restir_cached_mrp_score(restir_load_cached_light(tuple), position, refl_n, refl_dir, alpha_min);
+        let score = restir_cached_mrp_score(restir_load_cached_light(tuple), position, view_dir, refl_n, refl_dir, alpha_min);
         if (score > top0_score) {
+          top2_score = top1_score;
+          top2_tuple = top1_tuple;
           top1_score = top0_score;
           top1_tuple = top0_tuple;
           top0_score = score;
           top0_tuple = tuple;
         } else if (score > top1_score) {
+          top2_score = top1_score;
+          top2_tuple = top1_tuple;
           top1_score = score;
           top1_tuple = tuple;
+        } else if (score > top2_score) {
+          top2_score = score;
+          top2_tuple = tuple;
         }
       }
     }
   }
 
+  let top2_fade = select(
+    0.0,
+    smoothstep(0.001, 0.006, top2_score / max(top0_score, 1.0e-8)),
+    need_top2 && top2_tuple != RESTIR_NULL_LIGHT && top2_tuple != top0_tuple && top2_tuple != top1_tuple
+  );
+
   var s0_tuple = RESTIR_NULL_LIGHT;
   var s1_tuple = RESTIR_NULL_LIGHT;
   var s2_tuple = RESTIR_NULL_LIGHT;
+  var s3_tuple = RESTIR_NULL_LIGHT;
   var s0_dw = 0.0;
   var s0_bw = 0.0;
   var s0_cw = 0.0;
+  var s1_bw = 0.0;
+  var s1_cw = 0.0;
+  var s2_bw = 0.0;
+  var s2_cw = 0.0;
+  var s3_bw = 0.0;
+  var s3_cw = 0.0;
   var shade_count = 0u;
   var has_chosen = false;
 
   if (out_r.light_tuple != RESTIR_NULL_LIGHT && out_r.weight_w > 0.0) {
-    let chosen_is_top = out_r.light_tuple == top0_tuple || out_r.light_tuple == top1_tuple;
+    let chosen_is_top01 = out_r.light_tuple == top0_tuple || out_r.light_tuple == top1_tuple;
+    let chosen_top_w = select(
+      select(0.0, top2_fade, out_r.light_tuple == top2_tuple && top2_fade > 0.0),
+      1.0,
+      chosen_is_top01
+    );
     has_chosen = true;
     s0_tuple = out_r.light_tuple;
     s0_dw = out_r.weight_w;
-    s0_bw = out_r.weight_w * (1.0 - glossy_w_base) + select(0.0, glossy_w_base, chosen_is_top);
-    s0_cw = out_r.weight_w * (1.0 - glossy_w_coat) + select(0.0, glossy_w_coat, chosen_is_top);
+    s0_bw = out_r.weight_w * (1.0 - glossy_w_base) + glossy_w_base * chosen_top_w;
+    s0_cw = out_r.weight_w * (1.0 - glossy_w_coat) + glossy_w_coat * chosen_top_w;
     shade_count = 1u;
   }
   if (need_top2) {
@@ -2415,6 +2372,8 @@ fn main(
         s0_cw = glossy_w_coat;
       } else {
         s1_tuple = top0_tuple;
+        s1_bw = glossy_w_base;
+        s1_cw = glossy_w_coat;
       }
       shade_count += 1u;
     }
@@ -2425,8 +2384,34 @@ fn main(
         s0_cw = glossy_w_coat;
       } else if (shade_count == 1u) {
         s1_tuple = top1_tuple;
+        s1_bw = glossy_w_base;
+        s1_cw = glossy_w_coat;
       } else {
         s2_tuple = top1_tuple;
+        s2_bw = glossy_w_base;
+        s2_cw = glossy_w_coat;
+      }
+      shade_count += 1u;
+    }
+    if (top2_fade > 0.0 && top2_tuple != out_r.light_tuple) {
+      let t2_bw = glossy_w_base * top2_fade;
+      let t2_cw = glossy_w_coat * top2_fade;
+      if (shade_count == 0u) {
+        s0_tuple = top2_tuple;
+        s0_bw = t2_bw;
+        s0_cw = t2_cw;
+      } else if (shade_count == 1u) {
+        s1_tuple = top2_tuple;
+        s1_bw = t2_bw;
+        s1_cw = t2_cw;
+      } else if (shade_count == 2u) {
+        s2_tuple = top2_tuple;
+        s2_bw = t2_bw;
+        s2_cw = t2_cw;
+      } else {
+        s3_tuple = top2_tuple;
+        s3_bw = t2_bw;
+        s3_cw = t2_cw;
       }
       shade_count += 1u;
     }
@@ -2439,8 +2424,9 @@ fn main(
   var s0_sh = 1.0;
   var s1_sh = 1.0;
   var s2_sh = 1.0;
+  var s3_sh = 1.0;
   for (var si = 0u; si < shade_count; si++) {
-    let cur_tuple = select(select(s2_tuple, s1_tuple, si == 1u), s0_tuple, si == 0u);
+    let cur_tuple = select(select(select(s3_tuple, s2_tuple, si == 2u), s1_tuple, si == 1u), s0_tuple, si == 0u);
     let cur_wg = select(0xffu, restir_find_wg_index(cur_tuple, wg_admitted), wg_admitted > 0u);
     var sh = 1.0;
     ${
@@ -2467,8 +2453,10 @@ fn main(
       s0_sh = sh;
     } else if (si == 1u) {
       s1_sh = sh;
-    } else {
+    } else if (si == 2u) {
       s2_sh = sh;
+    } else {
+      s3_sh = sh;
     }
   }
 
@@ -2484,7 +2472,8 @@ fn main(
   let any_lit =
     (shade_count >= 1u && s0_sh > 0.0) ||
     (shade_count >= 2u && s1_sh > 0.0) ||
-    (shade_count >= 3u && s2_sh > 0.0);
+    (shade_count >= 3u && s2_sh > 0.0) ||
+    (shade_count >= 4u && s3_sh > 0.0);
   if (!any_lit && dir_mask == 0u) {
     textureStore(mega_diff_out, vec2i(pixel), vec4f(0.0));
     textureStore(mega_spec_out, vec2i(pixel), vec4f(0.0));
@@ -2512,15 +2501,15 @@ fn main(
   var ltc_ctx: LtcPixelContext;
   ltc_ctx.ready = false;
   for (var si = 0u; si < shade_count; si++) {
-    let sh = select(select(s2_sh, s1_sh, si == 1u), s0_sh, si == 0u);
+    let sh = select(select(select(s3_sh, s2_sh, si == 2u), s1_sh, si == 1u), s0_sh, si == 0u);
     if (sh <= 0.0) {
       continue;
     }
-    let cur_tuple = select(select(s2_tuple, s1_tuple, si == 1u), s0_tuple, si == 0u);
+    let cur_tuple = select(select(select(s3_tuple, s2_tuple, si == 2u), s1_tuple, si == 1u), s0_tuple, si == 0u);
     let cur_wg = select(0xffu, restir_find_wg_index(cur_tuple, wg_admitted), wg_admitted > 0u);
     let dw = select(0.0, s0_dw, si == 0u);
-    let bw = select(glossy_w_base, s0_bw, si == 0u);
-    let cw = select(glossy_w_coat, s0_cw, si == 0u);
+    let bw = select(select(select(s3_bw, s2_bw, si == 2u), s1_bw, si == 1u), s0_bw, si == 0u);
+    let cw = select(select(select(s3_cw, s2_cw, si == 2u), s1_cw, si == 1u), s0_cw, si == 0u);
     let split = restir_shade_preshadowed_split(
       cur_tuple,
       cur_wg,
@@ -2564,43 +2553,90 @@ ${DEFERRED_CODEC_WGSL}
 @group(0) @binding(7) var mega_spec_in: texture_2d<f32>;
 @group(0) @binding(8) var<uniform> shading_view: NativeShadingView;
 
+// 10x10 workgroup halo (2,800 B LDS, 100% bit-exact with rgba16float inputs):
+// drops global texture loads from up to 46/px down to ~8.8/px (~5.2x less VRAM bandwidth).
+var<workgroup> wg_ml_z: array<f32, 100>;
+var<workgroup> wg_ml_nr: array<vec2u, 100>;
+var<workgroup> wg_ml_diff: array<vec2u, 100>;
+var<workgroup> wg_ml_spec: array<vec2u, 100>;
+
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = settings.dimensions.xy;
-  if (any(id.xy >= dims)) {
-    return;
-  }
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32,
+  @builtin(workgroup_id) group_id: vec3u
+) {
   let lighting_mode = shading_view.lighting_mode;
   if (lighting_mode != 0u && lighting_mode != 4u) {
     return;
   }
-  let pixel = vec2i(id.xy);
-  let rz = textureLoad(scene_depth, pixel, 0);
-  if (!(rz > 0.0 && rz <= 1.0)) {
-    textureStore(local_direct_out, pixel, vec4f(0.0));
+
+  let dims = settings.dimensions.xy;
+  let dims_i = vec2i(dims);
+  let tile_origin = vec2i(group_id.xy * 8u) - vec2i(1);
+  for (var idx = lid; idx < 100u; idx += 64u) {
+    let lx = i32(idx % 10u);
+    let ly = i32(idx / 10u);
+    let p = tile_origin + vec2i(lx, ly);
+    var z_val = 0.0;
+    var nr_val = vec2u(0u);
+    var diff_val = vec2u(0u);
+    var spec_val = vec2u(0u);
+    if (all(p >= vec2i(0)) && all(p < dims_i)) {
+      let z_raw = textureLoad(scene_depth, p, 0);
+      if (z_raw > 0.0 && z_raw <= 1.0) {
+        let rt2_raw = textureLoad(deferred_rt2, p, 0).xy;
+        if (deferred_is_valid_pixel(rt2_raw.y, shading_view.frame_index)) {
+          z_val = z_raw;
+          let r_raw = max(textureLoad(deferred_rt1, p, 0).a, 0.04);
+          let has_coat_u = select(0u, 1u, (rt2_raw.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u);
+          nr_val = vec2u(rt2_raw.x, (pack2x16float(vec2f(r_raw, 0.0)) & 0xffffu) | (has_coat_u << 16u));
+          let d_raw = clamp(textureLoad(mega_diff_in, p, 0).rgb, vec3f(0.0), vec3f(65504.0));
+          let s_raw = clamp(textureLoad(mega_spec_in, p, 0).rgb, vec3f(0.0), vec3f(65504.0));
+          diff_val = vec2u(pack2x16float(d_raw.rg), pack2x16float(vec2f(d_raw.b, 0.0)));
+          spec_val = vec2u(pack2x16float(s_raw.rg), pack2x16float(vec2f(s_raw.b, 0.0)));
+        }
+      }
+    }
+    wg_ml_z[idx] = z_val;
+    wg_ml_nr[idx] = nr_val;
+    wg_ml_diff[idx] = diff_val;
+    wg_ml_spec[idx] = spec_val;
+  }
+  workgroupBarrier();
+
+  if (any(id.xy >= dims)) {
     return;
   }
-  let rt2 = textureLoad(deferred_rt2, pixel, 0).xy;
-  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+  let pixel = vec2i(id.xy);
+  let cx = i32(local_id.x) + 1;
+  let cy = i32(local_id.y) + 1;
+  let cidx = u32(cy * 10 + cx);
+  let rz = wg_ml_z[cidx];
+  if (!(rz > 0.0)) {
     textureStore(local_direct_out, pixel, vec4f(0.0));
     return;
   }
 
   let rt0 = textureLoad(deferred_rt0, pixel, 0);
   let albedo = rt0.rgb * rt0.rgb;
-  let roughness = max(textureLoad(deferred_rt1, pixel, 0).a, 0.04);
-  let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let c_diff = textureLoad(mega_diff_in, pixel, 0).rgb;
-  let c_spec = textureLoad(mega_spec_in, pixel, 0).rgb;
+  let c_nr = wg_ml_nr[cidx];
+  let normal = deferred_oct_decode(unpack2x16snorm(c_nr.x));
+  let roughness = unpack2x16float(c_nr.y & 0xffffu).x;
+  let has_coat = (c_nr.y >> 16u) != 0u;
+  let c_dp = wg_ml_diff[cidx];
+  let c_sp = wg_ml_spec[cidx];
+  let c_diff = vec3f(unpack2x16float(c_dp.x), unpack2x16float(c_dp.y).x);
+  let c_spec = vec3f(unpack2x16float(c_sp.x), unpack2x16float(c_sp.y).x);
 
   // Keep razor-sharp mirrors AND dual-lobe clearcoat specular (e.g. epoxy floors) unfiltered
   // while filtering demodulated diffuse + rough base specular with 3x3 edge-stopping & firefly clamping.
-  let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
   let spec_blur_w = select(smoothstep(0.12, 0.35, roughness) * 0.85, 0.0, has_coat);
-  let dims_i = vec2i(dims);
   // Relaxed depth tolerance avoids 1x1 collapse on grazing floors/corrugated metal walls while
   // normal stopping (nd >= 0.86) preserves sharp crease edges.
   let z_tol = max(rz * 0.08, 2e-5);
+  let inv_z_tol = 1.0 / z_tol;
 
   var nbr_diff = vec3f(0.0);
   var nbr_diff_w = 0.0;
@@ -2616,30 +2652,30 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var nbr_spec_max_w = 0.0;
 
   for (var dy = -1; dy <= 1; dy++) {
+    let row_base = (cy + dy) * 10 + cx;
     for (var dx = -1; dx <= 1; dx++) {
       if (dx == 0 && dy == 0) {
         continue;
       }
-      let np = pixel + vec2i(dx, dy);
-      if (any(np < vec2i(0)) || any(np >= dims_i)) {
+      let nidx = u32(row_base + dx);
+      let nz = wg_ml_z[nidx];
+      let dz = abs(nz - rz);
+      if (!(nz > 0.0) || dz > z_tol) {
         continue;
       }
-      let nz = textureLoad(scene_depth, np, 0);
-      if (!(nz > 0.0 && nz <= 1.0) || abs(nz - rz) > z_tol) {
-        continue;
-      }
-      let nrt2 = textureLoad(deferred_rt2, np, 0).xy;
-      if (!deferred_is_valid_pixel(nrt2.y, shading_view.frame_index)) {
-        continue;
-      }
-      let nn = deferred_oct_decode(unpack2x16snorm(nrt2.x));
+      let n_nr = wg_ml_nr[nidx];
+      let nn = deferred_oct_decode(unpack2x16snorm(n_nr.x));
       let nd = dot(normal, nn);
       if (nd < 0.86) {
         continue;
       }
       let k = select(0.25, 0.50, dx == 0 || dy == 0);
-      let ew = k * pow(nd, 12.0) * (1.0 - abs(nz - rz) / z_tol);
-      let ndiff = textureLoad(mega_diff_in, np, 0).rgb;
+      let nd2 = nd * nd;
+      let nd4 = nd2 * nd2;
+      let nd12 = nd4 * nd4 * nd4;
+      let ew = k * nd12 * (1.0 - dz * inv_z_tol);
+      let ndp = wg_ml_diff[nidx];
+      let ndiff = vec3f(unpack2x16float(ndp.x), unpack2x16float(ndp.y).x);
       let ndiff_l = dot(ndiff, vec3f(0.2126, 0.7152, 0.0722));
       nbr_diff += ndiff * ew;
       nbr_diff_w += ew;
@@ -2650,9 +2686,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         nbr_diff_max_w = ew;
       }
       if (spec_blur_w > 1e-3) {
-        let nr = max(textureLoad(deferred_rt1, np, 0).a, 0.04);
+        let nr = unpack2x16float(n_nr.y & 0xffffu).x;
         if (abs(nr - roughness) <= 0.14) {
-          let nspec = textureLoad(mega_spec_in, np, 0).rgb;
+          let nsp = wg_ml_spec[nidx];
+          let nspec = vec3f(unpack2x16float(nsp.x), unpack2x16float(nsp.y).x);
           let nspec_l = dot(nspec, vec3f(0.2126, 0.7152, 0.0722));
           let sw = ew * spec_blur_w;
           nbr_spec += nspec * sw;
@@ -2936,6 +2973,7 @@ export function opaqueDeferredEnvGiWgsl(
   const allowCoat = profile.hasCoat !== false;
   const allowTranslucency = profile.hasTranslucency !== false;
   const allowAmbientFill = profile.ambientFill !== false;
+  const hasDebugView = profile.debugView === true;
   const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
@@ -3033,6 +3071,8 @@ fn deferred_sample_reflection(
     let frac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
     var accum = vec4f(0.0);
     var wsum = 0.0;
+    var fb_val = vec4f(0.0);
+    var fb_rel = 1.0e9;
     for (var t = 0u; t < 4u; t++) {
       let tx = t & 1u;
       let ty = t >> 1u;
@@ -3042,11 +3082,15 @@ fn deferred_sample_reflection(
         continue;
       }
       let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
-      if (rel_z > 0.08) {
-        continue;
-      }
       let n_dot = dot(sssr_work_normal(ws), target_normal);
       if (n_dot < 0.75) {
+        continue;
+      }
+      if (rel_z < fb_rel && rel_z < 0.25) {
+        fb_rel = rel_z;
+        fb_val = vec4f(wg_refl_rad[slot]);
+      }
+      if (rel_z > 0.08) {
         continue;
       }
       let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
@@ -3059,6 +3103,9 @@ fn deferred_sample_reflection(
     }
     if (wsum > 1.0e-5) {
       return accum / wsum;
+    }
+    if (fb_rel < 0.25) {
+      return fb_val;
     }
     return vec4f(0.0);
   }
@@ -3122,7 +3169,7 @@ ${
 ${allowAmbientFill ? `@group(1) @binding(${NATIVE_AMBIENT_FILL_BINDING}) var<uniform> ambient_fill: AmbientFillUniform;` : ""}
 ${
   gi
-    ? /* wgsl */ `const NATIVE_GI_REACTIVE: f32 = 0.35;
+    ? /* wgsl */ `const NATIVE_GI_REACTIVE: f32 = 0.16;
 const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 @group(1) @binding(17) var half_gi_diff: texture_2d<f32>;
 @group(1) @binding(18) var half_gi_spec: texture_2d<f32>;
@@ -3165,6 +3212,10 @@ fn deferred_upsample_half_gi(
   var soft_slot = 0u;
   var soft_cr = vec2f(0.0);
   var has_soft = false;
+  var same_z_rel = 1.0e9;
+  var same_z_slot = 0u;
+  var same_z_cr = vec2f(0.0);
+  var has_same_z = false;
   let inv_z = 1.0 / max(view_depth, 0.05);
   for (var t = 0u; t < 4u; t++) {
     let tx = t & 1u;
@@ -3179,19 +3230,25 @@ fn deferred_upsample_half_gi(
     let m4 = unpack4x8unorm(h_meta.x);
     let hn = deferred_oct_decode(m4.xy * 2.0 - vec2f(1.0));
     let nd = saturate(dot(geometry_normal, hn));
-    if (rel_z < best_rel && rel_z < 0.35 && nd > 0.25) {
+    if (rel_z < best_rel && rel_z < 0.30 && nd > 0.35) {
       best_rel = rel_z;
       best_slot = slot;
       best_cr = m4.zw;
       has_best = true;
-    } else if (rel_z < soft_rel && rel_z < 0.18) {
+    } else if (rel_z < soft_rel && rel_z < 0.15 && nd > 0.10) {
       soft_rel = rel_z;
       soft_slot = slot;
       soft_cr = m4.zw;
       has_soft = true;
+    } else if (rel_z < same_z_rel && rel_z < 0.05) {
+      same_z_rel = rel_z;
+      same_z_slot = slot;
+      same_z_cr = m4.zw;
+      has_same_z = true;
     }
     let nd2 = nd * nd;
-    let nw = nd2 * nd2;
+    let nd4 = nd2 * nd2;
+    let nw = nd4 * nd4;
     let rz18 = rel_z * 18.0;
     let dw = 1.0 / (1.0 + rz18 * rz18);
     let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
@@ -3220,6 +3277,12 @@ fn deferred_upsample_half_gi(
     out.diff_valid = wg_gi_diff[soft_slot];
     out.spec_sky = wg_gi_spec[soft_slot];
     out.conf_reactive = soft_cr;
+    return out;
+  }
+  if (has_same_z) {
+    out.diff_valid = wg_gi_diff[same_z_slot];
+    out.spec_sky = wg_gi_spec[same_z_slot];
+    out.conf_reactive = same_z_cr;
     return out;
   }
   out.diff_valid = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
@@ -3473,6 +3536,17 @@ fn main(
   var coat_fresnel_val = 0.0;
   var coat_specular_ao = 1.0;
   var gi_reactive_val = 0.0;
+  ${
+    hasDebugView
+      ? `var dbg_gi_diff = vec3f(0.0);
+  var dbg_gi_valid = 0.0;
+  var dbg_gi_sky = 1.0;
+  var dbg_gi_far_fade = 0.0;
+  var dbg_gi_conf = 0.0;
+  var dbg_gi_reject = 0.0;
+  var dbg_gi_scale = vec3f(1.0);`
+      : ""
+  }
   let eval_env = lighting_mode != 1u && lighting_mode != 4u && lighting_mode != 5u && lighting_mode != 8u;
   if (eval_env) {
     let ao = min(ao_screen, mat_occ);
@@ -3489,7 +3563,18 @@ fn main(
     let gi_weight = gi_valid * (1.0 - gi_far_fade);
     let gi_far_sky = select(1.0, max(gi_sky, 0.20), gi_valid > 0.0 && gi_sky < 0.15);
     let gi_fallback_sky = mix(gi_sky, gi_far_sky, gi_far_fade);
+    let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * HALF_GI_DECODE_SCALE;
     gi_reactive_val = NATIVE_GI_REACTIVE * half_gi.conf_reactive.y;
+    ${
+      hasDebugView
+        ? `dbg_gi_diff = gi_diffuse_rgb;
+    dbg_gi_valid = gi_valid;
+    dbg_gi_sky = gi_sky;
+    dbg_gi_far_fade = gi_far_fade;
+    dbg_gi_conf = saturate(half_gi.conf_reactive.x);
+    dbg_gi_reject = saturate(half_gi.conf_reactive.y);`
+        : ""
+    }
 
     if (gi_weight < 0.9999) {
       var diffuse_direction = normal;
@@ -3505,20 +3590,22 @@ fn main(
       diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky;
     }
     if (gi_weight > 0.0) {
-      let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * HALF_GI_DECODE_SCALE;
       let contact_strength = saturate(bitcast<f32>(settings.source_payload.y));
       let gi_contact = select(
         vec3f(1.0),
         mix(vec3f(1.0), native_diffuse_multi_bounce(ao_screen, mat_diffuse), contact_strength),
         contact_strength > 0.0
       );
+      ${hasDebugView ? "dbg_gi_scale = gi_contact * mat_occ;" : ""}
       let gi_diffuse = gi_diffuse_rgb * mat_diffuse * mat_occ * gi_contact;
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);
     }
 
     let gi_spec_conf = smoothstep(0.25, 0.70, saturate(half_gi.conf_reactive.x));
     let gi_spec_raw_vis = saturate(gi_sky) * select(1.0, gi_spec_conf, gi_valid > 0.0);
-    let gi_spec_vis = smoothstep(0.06, 0.30, gi_spec_raw_vis) * gi_spec_raw_vis;
+    // Indoor deadzone: local_spec (SH-L1) already carries escaped doorway/skylight sky bounce,
+    // so only blend unoccluded outdoor sky IBL once hemisphere sky visibility reaches genuine outdoor levels.
+    let gi_spec_vis = smoothstep(0.20, 0.55, gi_spec_raw_vis) * gi_spec_raw_vis;
     let base_spec_occ = select(
       gi_spec_vis,
       saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * mat_roughness - 1.0)) - 1.0 + gi_spec_vis),
@@ -3533,7 +3620,8 @@ fn main(
       if (gi_valid <= 0.0) {
         radiance = mix(environment_radiance * gi_spec_vis, environment_radiance * gi_far_sky, gi_far_fade);
       } else if (base_spec_occ < 0.999) {
-        let local_spec = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+        let raw_local_spec = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+        let local_spec = mix(raw_local_spec, gi_diffuse_rgb, mat_roughness * mat_roughness);
         radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance * gi_far_sky, gi_far_fade);
       }
     }`
@@ -3735,6 +3823,65 @@ fn main(
   let peak_rad = max(output_radiance.r, max(output_radiance.g, output_radiance.b));
   if (peak_rad > 4096.0) {
     output_radiance *= 4096.0 / peak_rad;
+  }
+  ${
+    hasDebugView
+      ? `// Lazy-compiled deferred NativeSurface & GI diagnostic variant (excluded from production Pass 2B to avoid VGPR spill).
+  if (${nativeSurfaceRgbDebugModeWgsl("settings.source_payload.z")}) {
+    let dbg_n_dot_v = saturate(dot(normal, direction));
+    let dbg_shade = 0.35 + 0.65 * dbg_n_dot_v;
+    let dbg_valid = dbg_gi_valid > 0.0;
+    let dbg_exp = settings.camera_position_exposure.w;
+    var dbg_rgb = vec3f(0.0);
+    switch settings.source_payload.z {
+      case ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u: {
+        dbg_rgb = mat_diffuse;
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.normal}u: {
+        dbg_rgb = normal * 0.5 + vec3f(0.5);
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: {
+        dbg_rgb = vec3f(mat_roughness);
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giDiffuse}u: {
+        let e = max(dbg_gi_diff * dbg_exp, vec3f(0.0));
+        dbg_rgb = select(vec3f(0.45, 0.0, 0.45), pow(e / (vec3f(1.0) + e), vec3f(1.0 / 2.2)), dbg_valid);
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giValidity}u: {
+        dbg_rgb = select(vec3f(0.95, 0.15, 0.1), vec3f(0.15, 0.85, 0.3), dbg_valid) * dbg_shade;
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giSkyVisibility}u: {
+        dbg_rgb = vec3f(saturate(mix(dbg_gi_sky, 1.0, dbg_gi_far_fade)));
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
+        let ibl_inc = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
+        let fb_sky = mix(dbg_gi_sky, 1.0, dbg_gi_far_fade);
+        let gi_w = dbg_gi_valid * (1.0 - dbg_gi_far_fade);
+        let used = mix(ibl_inc * fb_sky, dbg_gi_diff * dbg_gi_scale, gi_w);
+        let e = max(used * dbg_exp, vec3f(0.0));
+        dbg_rgb = pow(e / (vec3f(1.0) + e), vec3f(1.0 / 2.2));
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giSkyIblDiffuse}u: {
+        let ibl_inc = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
+        let e = max(ibl_inc * dbg_exp, vec3f(0.0));
+        dbg_rgb = pow(e / (vec3f(1.0) + e), vec3f(1.0 / 2.2));
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giHistoryReject}u: {
+        dbg_rgb = mix(vec3f(0.2) * dbg_shade, vec3f(1.0, 0.15, 0.05), dbg_gi_reject);
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giCachedRays}u: {
+        // Deferred half-res GI path shows GI short-range contact AO attenuation mask (white = 1.0, red = occluded).
+        dbg_rgb = mix(vec3f(1.0, 0.15, 0.05), vec3f(0.95) * dbg_shade, saturate(ao_screen));
+      }
+      case ${NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence}u: {
+        let fresh = mix(vec3f(1.0, 0.1, 0.05), vec3f(1.0, 0.75, 0.1), smoothstep(0.0, 0.5, dbg_gi_conf));
+        dbg_rgb = mix(fresh, vec3f(0.15, 0.8, 0.3), smoothstep(0.5, 1.0, dbg_gi_conf)) * dbg_shade;
+      }
+      default: {}
+    }
+    output_radiance = dbg_rgb;
+  }`
+      : ""
   }
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
 }

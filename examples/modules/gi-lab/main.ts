@@ -204,6 +204,9 @@ function applyLightingPreset(preset: string): void {
 function applyRenderControls(): void {
   if (!renderer || disposed) return;
   renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
+  renderer.setGlobalIlluminationSettings({
+    contactOcclusion: Math.max(0, Math.min(1, Number(ui.value("gi-contact-ao"))))
+  });
   renderer.packed_visibility_sse_threshold = Math.max(0.1, Number(ui.value("lod-sse")));
   renderer.fsr3_enabled = ui.flag("fsr3");
   renderer.temporal_jitter_enabled = ui.flag("fsr3") && ui.flag("jitter");
@@ -411,6 +414,7 @@ async function start(): Promise<void> {
   }
   for (const key of [
     "debug-view",
+    "gi-contact-ao",
     "lod-sse",
     "fsr3",
     "jitter",

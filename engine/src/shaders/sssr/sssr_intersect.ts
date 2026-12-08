@@ -407,7 +407,8 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
   let fov = 0.05 * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
   let border = smoothstep(vec2f(0.0), fov, hit.position.xy) *
     (1.0 - smoothstep(vec2f(1.0) - fov, vec2f(1.0), hit.position.xy));
-  let confidence = 1.0 - smoothstep(0.0, frame.settings.y, error_distance);
+  let eff_thickness = max(frame.settings.y, abs(ray_hit.z) * 0.015);
+  let confidence = 1.0 - smoothstep(0.0, eff_thickness, error_distance);
   return border.x * border.y * confidence * confidence;
 }
 
@@ -444,7 +445,8 @@ fn refl_gi_hemi_oct_encode(v: vec3f) -> vec2f {
   return vec2f(p.x + p.y, p.x - p.y);
 }
 
-// Inline GI octFiltered lookup for rough misses (r >= 0.15): 1 hardware-bilinear tap, 0 extra passes.
+// Inline GI octFiltered lookup for reflection misses: deterministic 2x2 coplanar bilinear probe
+// gather (eliminates single-probe jitter crawl and grazing-floor probe rejection holes).
 fn refl_sample_gi_oct(
   full_pixel: vec2u,
   world_pos: vec3f,
@@ -466,43 +468,64 @@ fn refl_sample_gi_oct(
   }
   let oct_size_f = f32(oct_dims.x / probe_dims.x);
   let p_grid = (vec2f(full_pixel) - vec2f(8.0)) * (1.0 / 16.0);
-  let ign = fract(52.9829189 * fract(dot(vec2f(full_pixel) + vec2f(f32(frame.state.x & 63u) * 5.588238), vec2f(0.06711056, 0.00583715))));
-  let jitter = vec2f(ign, fract(ign * 1.6180339));
-  let at = clamp(vec2i(floor(p_grid + jitter)), vec2i(0), vec2i(probe_dims) - vec2i(1));
-  let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
-  if (geom.normalValid.w <= 0.5) {
+  let p0 = vec2i(floor(p_grid));
+  let pf = clamp(p_grid - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  let max_probe = vec2i(probe_dims) - vec2i(1);
+  let plane_tol = max(0.18, view_depth * 0.04);
+
+  var rad_acc = vec3f(0.0);
+  var sky_acc = 0.0;
+  var w_acc = 0.0;
+  for (var dy = 0; dy <= 1; dy++) {
+    for (var dx = 0; dx <= 1; dx++) {
+      let at = clamp(p0 + vec2i(dx, dy), vec2i(0), max_probe);
+      let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+      if (geom.normalValid.w <= 0.5) {
+        continue;
+      }
+      let p_n = geom.normalValid.xyz;
+      let n_dot = dot(p_n, surface_normal);
+      let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
+      let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
+      let rel_lim = select(0.16, 0.38, n_dot >= 0.92 && plane_d <= 0.14);
+      if (n_dot < 0.65 || rel_d > rel_lim || plane_d > plane_tol) {
+        continue;
+      }
+      let basis = refl_gi_probe_basis(p_n);
+      let local_raw = vec3f(
+        dot(reflection_dir, basis[0]),
+        dot(reflection_dir, basis[1]),
+        max(dot(reflection_dir, p_n), 0.05)
+      );
+      let local_len2 = dot(local_raw, local_raw);
+      if (!(local_len2 > 1e-8)) {
+        continue;
+      }
+      let local_dir = local_raw * inverseSqrt(local_len2);
+      let oct_uv = refl_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
+      let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
+      let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
+      let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
+      if (oct_val.a < 0.0) {
+        continue;
+      }
+      let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+      if (!sssr_finite3(rad709)) {
+        continue;
+      }
+      let bx = select(1.0 - pf.x, pf.x, dx == 1);
+      let by = select(1.0 - pf.y, pf.y, dy == 1);
+      let nd2 = n_dot * n_dot;
+      let w = max(bx * by, 0.01) * (nd2 * nd2);
+      rad_acc += rad709 * w;
+      sky_acc += saturate(oct_val.a) * w;
+      w_acc += w;
+    }
+  }
+  if (w_acc <= 1e-5) {
     return vec4f(0.0, 0.0, 0.0, -1.0);
   }
-  let p_n = geom.normalValid.xyz;
-  let n_dot = dot(p_n, surface_normal);
-  let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
-  let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
-  if (n_dot < 0.60 || rel_d > 0.16 || plane_d > max(0.18, view_depth * 0.04)) {
-    return vec4f(0.0, 0.0, 0.0, -1.0);
-  }
-  let basis = refl_gi_probe_basis(p_n);
-  let local_raw = vec3f(
-    dot(reflection_dir, basis[0]),
-    dot(reflection_dir, basis[1]),
-    max(dot(reflection_dir, p_n), 0.05)
-  );
-  let local_len2 = dot(local_raw, local_raw);
-  if (!(local_len2 > 1e-8)) {
-    return vec4f(0.0, 0.0, 0.0, -1.0);
-  }
-  let local_dir = local_raw * inverseSqrt(local_len2);
-  let oct_uv = refl_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
-  let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
-  let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
-  let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
-  if (oct_val.a < 0.0) {
-    return vec4f(0.0, 0.0, 0.0, -1.0);
-  }
-  let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
-  if (!sssr_finite3(rad709)) {
-    return vec4f(0.0, 0.0, 0.0, -1.0);
-  }
-  return vec4f(rad709, saturate(oct_val.a));
+  return vec4f(rad_acc / w_acc, saturate(sky_acc / w_acc));
 }
 
 @compute @workgroup_size(64)
@@ -535,8 +558,9 @@ fn main(
   let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
   let view_normal = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
   let raw_rnd = sssr_blue_noise(work_xy, frame.state.x);
-  // Trim GGX VNDF tail on rough surfaces (r > 0.15) to suppress grazing fireflies; keep mirror untrimmed.
-  let trim = select(1.0, 0.70, chosen_alpha > 0.0225);
+  // Trim extreme GGX Cauchy tail on mirrors (top 5% -> eliminates off-axis firefly pinpricks
+  // while keeping 0.6 deg mirror sharpness) and 30% on rough surfaces (r > 0.15).
+  let trim = select(0.95, 0.70, chosen_alpha > 0.0225);
   let rnd = vec2f(raw_rnd.x * trim, raw_rnd.y);
   let reflected_view = sssr_reflection(normalize(view_origin), view_normal, chosen_alpha, rnd);
   // Clip ray endpoint in front of camera near plane so glossy surfaces < 1 m from camera never
@@ -571,9 +595,9 @@ fn main(
         let lit_pos = prev_uv * vec2f(lit_dims);
         let base_cell = vec2i(floor(lit_pos - vec2f(0.5)));
         let max_cell = vec2i(lit_dims) - vec2i(1);
-        // rel_err is already dimensionless |dz|/max(z); compare directly against distance-scaled
-        // relative tolerance with 2x2 half-res texel disambiguation (fixes mid/far hit dropouts).
-        let rel_tol = clamp(0.03 + 0.0015 * prev_clip.w, 0.03, 0.12);
+        // rel_err is already dimensionless |dz|/max(z); allow modest half-res grazing depth slope
+        // tolerance with 2x2 texel disambiguation to eliminate moving-camera floor hit dropouts.
+        let rel_tol = clamp(0.06 + 0.002 * prev_clip.w, 0.06, 0.18);
         var best_err = 1e9;
         var best_cell = clamp(vec2i(lit_pos), vec2i(0), max_cell);
         for (var dy = 0; dy <= 1; dy++) {
@@ -650,42 +674,70 @@ fn main(
 
   var final_rad709_premul = hit_rad709 * confidence;
   var final_conf = confidence;
+  var store_alpha = final_conf;
+  var mirror_covered = false;
 
-  // Smooth miss fallback: blend GI octFiltered proportionally across viewport border fade
-  // (eliminates hard 0.05->1.0 border seam during whips) while keeping true mirrors on HW-SDF queue.
+  // Smooth miss fallback:
+  // - Mirrors (r < 0.10): 2x2 temporal-leader HW-SDF trace (4x fewer rays, always checkerboard-aligned,
+  //   covers >50% of 1080p screen with 0 overflow); non-leaders emit negative alpha sentinel so Refl/Denoise
+  //   reconstructs from 3x3 coplanar leaders, while pre-storing clean GI fallback eliminates unborn-cell holes.
+  // - Glossy/rough misses (r >= 0.10): roughness-tapered 2x2 bilinear GI oct blend keeps Pass 2B's
+  //   4-scale A-Trous SH-L1 specular dominant so rough reflections stay blotch-free and cliff-free.
   if (final_conf < 0.99 && frame.physical.z > 0.5) {
-    let want_mirror_sdf =
-      final_conf < 0.05 &&
-      chosen_alpha < 0.01 &&
-      frame.physical.w > 0.5 &&
-      (!checkerboard || ((((work_xy.x >> 1u) ^ (work_xy.y >> 1u) ^ (frame.state.x >> 1u)) & 1u) == 0u));
-    let need_gi_oct = want_mirror_sdf || chosen_alpha >= 0.01 || final_conf < 0.05;
-    if (need_gi_oct) {
+    let is_mirror = chosen_alpha < 0.01;
+    let want_mirror_sdf = is_mirror && final_conf < 0.25 && frame.physical.w > 0.5;
+    if (want_mirror_sdf && final_conf > 0.0) {
+      // Hand off weak viewport-border/thickness-faded mirror HiZ hits cleanly to sharp Mirror SDF
+      // instead of leaving a low-res GI oct seam along reflection silhouettes.
+      final_rad709_premul = vec3f(0.0);
+      final_conf = 0.0;
+    }
+    // Skip 4-tap GI probe/oct lookup entirely on rough misses (chosen_alpha >= 0.055) where gi_blend == 0.
+    if (want_mirror_sdf || chosen_alpha < 0.055) {
       let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
-      var enqueued_mirror = false;
+      let miss_w = 1.0 - final_conf;
       if (want_mirror_sdf) {
-        let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
-        let m_slot = atomicAdd(&counts[1], 1u);
-        if (m_slot < q_cap) {
-          let mirror_origin = world_origin + chosen_normal * 0.095 + world_dir * 0.025;
-          let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
-          let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
-          let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
-          let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
-          mirror_queue_out[m_slot] = SssrMirrorItem(
-            mirror_origin,
-            packed_tile,
-            world_dir,
-            1u | (sky_u8 << 8u) | (alpha16 << 16u)
-          );
-          enqueued_mirror = true;
+        let leader_x = (frame.state.x ^ (frame.state.x >> 1u)) & 1u;
+        let leader_y = (frame.state.x >> 1u) & 1u;
+        let is_mirror_leader = ((work_xy.x & 1u) == leader_x) && ((work_xy.y & 1u) == leader_y);
+        if (gi_oct.a >= 0.0) {
+          let fb_blend = 0.25 * miss_w;
+          final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
+          final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
+          if (distance < 0.0) {
+            distance = 6.0;
+          }
         }
-      }
-      if (!enqueued_mirror && gi_oct.a >= 0.0) {
-        let miss_w = 1.0 - final_conf;
-        let gi_blend = select(0.35, 1.0, chosen_alpha >= 0.01) * miss_w;
+        if (is_mirror_leader) {
+          let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
+          let m_slot = atomicAdd(&counts[1], 1u);
+          if (m_slot < q_cap) {
+            let mirror_origin = world_origin + chosen_normal * 0.13 + world_dir * 0.04;
+            let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
+            let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
+            let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
+            let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
+            mirror_queue_out[m_slot] = SssrMirrorItem(
+              mirror_origin,
+              packed_tile,
+              world_dir,
+              1u | (sky_u8 << 8u) | (alpha16 << 16u)
+            );
+            mirror_covered = true;
+          }
+          store_alpha = final_conf;
+        } else {
+          mirror_covered = true;
+          store_alpha = -(final_conf + 1.0);
+        }
+      } else if (gi_oct.a >= 0.0) {
+        // Taper coarse 4x4 GI oct contribution to 0 by r=0.23 (alpha=0.055) so rough HiZ misses
+        // consume Pass 2B's silky 4-scale A-Trous SH-L1 specular with zero polka dots or cliff.
+        let rough_t = smoothstep(0.01, 0.055, chosen_alpha);
+        let gi_blend = mix(0.30, 0.0, rough_t) * miss_w;
         final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
         final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
+        store_alpha = final_conf;
         if (distance < 0.0) {
           distance = 6.0;
         }
@@ -696,11 +748,11 @@ fn main(
   textureStore(
     raw_out,
     vec2i(work_xy),
-    vec4f(clamp(sssr_to2020(final_rad709_premul), vec3f(-65504.0), vec3f(65504.0)), final_conf)
+    vec4f(clamp(sssr_to2020(final_rad709_premul), vec3f(-65504.0), vec3f(65504.0)), store_alpha)
   );
   textureStore(ray_length_out, vec2i(work_xy), vec4f(clamp(distance, -1.0, 65000.0), 0.0, 0.0, 0.0));
   if (frame.state.w == 1u) {
-    debug_values[work_idx] = final_conf;
+    debug_values[work_idx] = select(final_conf, 1.0, mirror_covered);
   } else if (frame.state.w == 3u) {
     debug_values[work_idx] = select(2.0, 4.0, chosen_lobe == 1u);
   } else if (frame.state.w == 5u) {
@@ -780,7 +832,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var dist = -1.0;
   var valid = false;
   if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
-    let sc = gi_world_radiance(hit.position, hit.normal);
+    var sc = gi_world_radiance_bilinear(hit.position, hit.normal);
+    if (!sc.ready) {
+      // Snap back from the 0.06 m SDF hitEps stand-off onto the true surface voxel when the
+      // air-side adjacent voxel has not been birthed or is void.
+      sc = gi_world_radiance_bilinear(hit.position - hit.normal * 0.06, hit.normal);
+    }
     if (sc.ready) {
       rad709 = max(sc.Lo, vec3f(0.0));
       dist = min(max(hit.t, 0.0), 65000.0);

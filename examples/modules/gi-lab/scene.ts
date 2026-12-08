@@ -47,7 +47,7 @@ export const GI_LAB_VIEWS: Readonly<Record<GiLabViewId, GiLabCameraPose>> = Obje
   }
 });
 
-export type GiLabMotionMode = "off" | "pillar-disocclusion" | "fast-pan" | "orbit";
+export type GiLabMotionMode = "off" | "pillar-disocclusion" | "fast-pan" | "random-whip" | "orbit";
 
 export type GiLabLightColor = "warm" | "cyan" | "magenta" | "off";
 
@@ -446,11 +446,33 @@ export function sampleGiLabMotion(mode: Exclude<GiLabMotionMode, "off">, seconds
   }
   if (mode === "fast-pan") {
     // Rapid left-right yaw sweep across red wall -> sunlit pillars -> dark alcove doorway
-    const yaw = Math.sin(seconds * 1.45) * 1.05;
+    const yaw = Math.sin(seconds * 2.2) * 1.35;
     const pos: Triple = [0.0, 2.25, 2.2];
     return {
       position: pos,
       target: [pos[0] + Math.sin(yaw) * 8.0, 2.0, pos[2] - Math.cos(yaw) * 8.0]
+    };
+  }
+  if (mode === "random-whip") {
+    // High-velocity back-and-forth yaw/pitch flicks + strafing replicating aggressive interactive mouse whips
+    const yaw =
+      Math.sin(seconds * 3.1) * 1.85 +
+      Math.sin(seconds * 7.3 + 0.9) * 0.72 +
+      Math.cos(seconds * 1.3) * 0.45;
+    const pitch = Math.sin(seconds * 4.7 + 0.4) * 0.38 + Math.cos(seconds * 2.1) * 0.12;
+    const pos: Triple = [
+      Math.sin(seconds * 1.6) * 2.4,
+      2.15 + Math.sin(seconds * 2.3) * 0.35,
+      2.6 + Math.cos(seconds * 1.1) * 2.4
+    ];
+    const cosP = Math.cos(pitch);
+    return {
+      position: pos,
+      target: [
+        pos[0] + Math.sin(yaw) * cosP * 8.0,
+        pos[1] + Math.sin(pitch) * 8.0,
+        pos[2] - Math.cos(yaw) * cosP * 8.0
+      ]
     };
   }
   // Smooth hall orbit

@@ -32,7 +32,7 @@ export const AO_PROFILES = Object.freeze({
   fast: Object.freeze({
     rate: 2,
     slices: 2,
-    steps: 2,
+    steps: 3,
     filters: 1,
     directional: false,
     rawFormat: "rg16float",
