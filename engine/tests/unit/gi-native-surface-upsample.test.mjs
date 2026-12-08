@@ -96,7 +96,7 @@ test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/U
 
   const wsSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_sdf.ts", import.meta.url), "utf8");
   const wtSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts", import.meta.url), "utf8");
-  assert.match(wsSrc, /export const GI_WORLD_SDF_K_COMPOSE = 128;/);
+  assert.match(wsSrc, /export const GI_WORLD_SDF_K_COMPOSE = 256;/);
   assert.match(wsSrc, /GI_WORLD_SDF_PAGE_EMPTY = 0xfffffffe/);
   assert.match(wsSrc, /GI_WORLD_SDF_PAGE_UNKNOWN = 0xffffffff/);
   assert.match(wtSrc, /GI_WORLD_TRACE_PAGE_EMPTY/);

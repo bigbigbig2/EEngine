@@ -143,6 +143,9 @@ export class ScenePublication {
   private materialIndices = new Map<StandardMaterial, number>();
   private readonly directoryDirty = new Set<string>();
   private rowsPending = false;
+  private committedRowResolver:
+    | ((key: string) => { readonly index: number; readonly row: Row } | undefined)
+    | undefined;
   private readonly partRefCounts = new Map<ResidentModelPart, number>();
   private readonly depthRefCounts = new Map<number, number>();
   private workTotals = { traversal: 0, visible: 0, raster: 0, rootWork: 0 };
@@ -185,7 +188,7 @@ export class ScenePublication {
   private streamingBatchCount = 0;
   private streamingBatchTotalMs = 0;
   private streamingBatchMaxMs = 0;
-  private fields: { batch: PackedScenePatchBatch; commit(): void } | undefined;
+  private fields: { batch: PackedScenePatchBatch; commit(): void; motionOnly?: boolean } | undefined;
   private readonly dirtyMaterials = new Set<StandardMaterial>();
   private readonly dirtySources = new Set<RenderSource>();
   private contentDirty = false;
@@ -316,12 +319,9 @@ export class ScenePublication {
     return [...result];
   }
   /** A structural candidate must not consume authoring journals in old-world
-   * frames. Its committed motion can still settle after the first sample. */
+   * frames. Its committed motion can still settle after the first sample, even
+   * while a background streaming batch is constructing candidate rows. */
   capturePublishedMotion(frameId: number): void {
-    if (this.rowsPending) {
-      this.fields = undefined;
-      return;
-    }
     const indices: number[] = [];
     const transforms: number[] = [];
     const settled: [string, number][] = [];
@@ -329,9 +329,21 @@ export class ScenePublication {
       if (changedFrame === frameId) {
         continue;
       }
-      const index = this.rowByKey.get(key)!;
+      let index: number | undefined;
+      let row: Row | undefined;
+      if (this.rowsPending) {
+        const resolved = this.committedRowResolver?.(key);
+        index = resolved?.index;
+        row = resolved?.row;
+      } else {
+        index = this.rowByKey.get(key);
+        row = index === undefined ? undefined : this.rows[index];
+      }
+      if (index === undefined || row === undefined) {
+        continue;
+      }
       indices.push(index);
-      for (const value of this.rows[index]!.primitive.transform) {
+      for (const value of row.primitive.transform) {
         transforms.push(value);
       }
       settled.push([key, changedFrame]);
@@ -343,6 +355,7 @@ export class ScenePublication {
           ? { indices: Uint32Array.from(indices), transforms: Float32Array.from(transforms) }
           : undefined,
       },
+      motionOnly: true,
       commit: () => {
         for (const [key, changedFrame] of settled) {
           if (this.unsettledMotion.get(key) === changedFrame) {
@@ -597,11 +610,11 @@ export class ScenePublication {
     return true;
   }
   encodeFields(world: GpuRenderWorld, command: GPUCommandContext) {
-    if (this.rowsPending || this.columns.hasCandidate) {
+    const fields = this.fields;
+    if (!fields?.motionOnly && (this.rowsPending || this.columns.hasCandidate)) {
       this.fields = undefined;
       return null;
     }
-    const fields = this.fields;
     if (!fields) {
       return null;
     }
@@ -1536,6 +1549,12 @@ export class ScenePublication {
     };
     let rowsClosed = false;
     this.rowsPending = true;
+    this.committedRowResolver = (key: string) => {
+      const index = previousIndex(key);
+      if (index === undefined || index >= oldCount) return undefined;
+      const row = rowUndo.get(index) ?? rows[index];
+      return row === undefined ? undefined : { index, row };
+    };
     candidate.rollbackRows = () => {
       if (rowsClosed) return;
       rowsClosed = true;
@@ -1569,6 +1588,7 @@ export class ScenePublication {
         else depths.set(depth, count);
       }
       this.rowsPending = false;
+      this.committedRowResolver = undefined;
     };
     let sliceAt = performance.now();
     let visited = 0;
@@ -1842,6 +1862,7 @@ export class ScenePublication {
       }
       rowsClosed = true;
       this.rowsPending = false;
+      this.committedRowResolver = undefined;
       candidate.rollbackRows = undefined;
       this.workTotals = totals;
       for (const key of affected) this.directoryDirty.delete(key);
@@ -2001,6 +2022,8 @@ export class ScenePublication {
     this.columns.clear();
     this.rowByKey.clear();
     this.unsettledMotion.clear();
+    this.rowsPending = false;
+    this.committedRowResolver = undefined;
     for (const asset of this.procedural.values()) {
       asset.release();
     }

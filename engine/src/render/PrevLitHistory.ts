@@ -338,6 +338,7 @@ export class PrevLitHistory {
         readonly instanceId: GPUTexture;
         readonly preExposure: GPUBuffer;
       } | null;
+      readonly hold?: boolean;
     }
   ): void {
     if (this.destroyed || this.pipeline === null) {
@@ -382,6 +383,12 @@ export class PrevLitHistory {
       this.capturedViewFrame = input.viewFrameIndex;
       for (let i = 0; i < 16; i++) {
         this.capturedViewProjection[i] = input.viewProjection[i] ?? 0;
+      }
+    } else if (input.hold === true) {
+      // Debug view overwrote nativeHdr with non-HDR false color: preserve the last valid lit
+      // capture and its original viewProjection so GI/SSSR reprojection keeps working cleanly.
+      if (this.hdrTex !== null && this.capturedViewFrame >= 0) {
+        this.capturedViewFrame = input.viewFrameIndex;
       }
     } else {
       this.capturedViewFrame = -2;

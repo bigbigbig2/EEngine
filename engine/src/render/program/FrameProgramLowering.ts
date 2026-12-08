@@ -2484,7 +2484,8 @@ function compileSceneGraph(
         )
       : null;
   if ((request.globalIllumination !== undefined || reflectionsActive) && !request.bootstrapShading) {
-    const captureLighting = request.debugView === undefined || request.debugView === RenderDebugViewValue.None;
+    const hdrOverwrittenByDebug = nativeSurfaceDebugMode(request.debugView) !== 0;
+    const captureLighting = !hdrOverwrittenByDebug;
     const prevLitStage = request.globalIllumination !== undefined ? "global-illumination" : "sssr";
     const giCap = graph.withStage(prevLitStage, "GI/captureLit", () =>
       graph.add("GI/capture previous lit color", nativeFrame, (data, resources, context) => {
@@ -2504,7 +2505,8 @@ function compileSceneGraph(
         frame.prevLit?.encodeCapture(context.encoder as GPUCommandContext, {
           viewFrameIndex: frame.frameIndex,
           viewProjection: frame.view.camera.viewProjectionMatrix,
-          source
+          source,
+          hold: hdrOverwrittenByDebug
         });
       })
     );

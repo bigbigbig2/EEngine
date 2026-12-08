@@ -407,7 +407,7 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
   let fov = 0.05 * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
   let border = smoothstep(vec2f(0.0), fov, hit.position.xy) *
     (1.0 - smoothstep(vec2f(1.0) - fov, vec2f(1.0), hit.position.xy));
-  let eff_thickness = max(frame.settings.y, abs(ray_hit.z) * 0.015);
+  let eff_thickness = max(frame.settings.y, abs(ray_hit.z) * 0.025);
   let confidence = 1.0 - smoothstep(0.0, eff_thickness, error_distance);
   return border.x * border.y * confidence * confidence;
 }
@@ -684,7 +684,7 @@ fn main(
   // - Glossy/rough misses (r >= 0.10): roughness-tapered 2x2 bilinear GI oct blend keeps Pass 2B's
   //   4-scale A-Trous SH-L1 specular dominant so rough reflections stay blotch-free and cliff-free.
   if (final_conf < 0.99 && frame.physical.z > 0.5) {
-    let is_mirror = chosen_alpha < 0.01;
+    let is_mirror = chosen_alpha < 0.026;
     let want_mirror_sdf = is_mirror && final_conf < 0.25 && frame.physical.w > 0.5;
     if (want_mirror_sdf && final_conf > 0.0) {
       // Hand off weak viewport-border/thickness-faded mirror HiZ hits cleanly to sharp Mirror SDF
@@ -731,10 +731,10 @@ fn main(
           store_alpha = -(final_conf + 1.0);
         }
       } else if (gi_oct.a >= 0.0) {
-        // Taper coarse 4x4 GI oct contribution to 0 by r=0.23 (alpha=0.055) so rough HiZ misses
-        // consume Pass 2B's silky 4-scale A-Trous SH-L1 specular with zero polka dots or cliff.
-        let rough_t = smoothstep(0.01, 0.055, chosen_alpha);
-        let gi_blend = mix(0.30, 0.0, rough_t) * miss_w;
+        // Taper GI oct contribution smoothly across r=0.16..0.235 (alpha=0.026..0.055) so glossy
+        // HiZ misses inherit directional indoor GI before handing off to Pass 2B SH-L1 specular.
+        let rough_t = smoothstep(0.026, 0.055, chosen_alpha);
+        let gi_blend = mix(0.60, 0.0, rough_t) * miss_w;
         final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
         final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
         store_alpha = final_conf;
@@ -827,7 +827,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = mirror_queue[id.x];
-  let hit = gi_world_trace(item.origin, item.direction, 64.0);
+  let item_alpha = unpack2x16float(item.mask_alpha >> 16u).x;
+  let mirror_fine_max = select(3.0, GI_WORLD_TRACE_FINE_RADIUS, item_alpha < 0.01);
+  let mirror_t_max = select(42.0, 64.0, item_alpha < 0.01);
+  let hit = gi_world_trace_cone(item.origin, item.direction, mirror_t_max, mirror_fine_max);
   var rad709 = vec3f(0.0);
   var dist = -1.0;
   var valid = false;

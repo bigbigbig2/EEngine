@@ -3534,9 +3534,11 @@ fn main(
     let half_gi = deferred_upsample_half_gi(local_id.xy, view_depth, geometry_normal);
     let gi_valid = f32(half_gi.diff_valid.a);
     let gi_sky = f32(half_gi.spec_sky.a);
-    let gi_far_fade = smoothstep(34.0, 40.0, view_depth);
+    let raw_far_fade = smoothstep(34.0, 40.0, view_depth);
+    let indoor_proven = gi_valid > 0.5 && gi_sky < 0.55;
+    let gi_far_fade = select(raw_far_fade, raw_far_fade * smoothstep(0.35, 0.60, gi_sky), indoor_proven);
     let gi_weight = gi_valid * (1.0 - gi_far_fade);
-    let gi_far_sky = select(1.0, max(gi_sky, 0.20), gi_valid > 0.0 && gi_sky < 0.15);
+    let gi_far_sky = select(1.0, gi_sky, indoor_proven);
     let gi_fallback_sky = mix(gi_sky, gi_far_sky, gi_far_fade);
     let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * HALF_GI_DECODE_SCALE;
     gi_reactive_val = NATIVE_GI_REACTIVE * half_gi.conf_reactive.y;
@@ -3826,11 +3828,13 @@ fn main(
         dbg_rgb = select(vec3f(0.95, 0.15, 0.1), vec3f(0.15, 0.85, 0.3), dbg_valid) * dbg_shade;
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giSkyVisibility}u: {
-        dbg_rgb = vec3f(saturate(mix(dbg_gi_sky, 1.0, dbg_gi_far_fade)));
+        let dbg_far_sky = select(1.0, dbg_gi_sky, dbg_gi_valid > 0.5 && dbg_gi_sky < 0.55);
+        dbg_rgb = vec3f(saturate(mix(dbg_gi_sky, dbg_far_sky, dbg_gi_far_fade)));
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
         let ibl_inc = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
-        let fb_sky = mix(dbg_gi_sky, 1.0, dbg_gi_far_fade);
+        let dbg_far_sky = select(1.0, dbg_gi_sky, dbg_gi_valid > 0.5 && dbg_gi_sky < 0.55);
+        let fb_sky = mix(dbg_gi_sky, dbg_far_sky, dbg_gi_far_fade);
         let gi_w = dbg_gi_valid * (1.0 - dbg_gi_far_fade);
         let used = mix(ibl_inc * fb_sky, dbg_gi_diff * dbg_gi_scale, gi_w);
         let e = max(used * dbg_exp, vec3f(0.0));

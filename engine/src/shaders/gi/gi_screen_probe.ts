@@ -1439,7 +1439,7 @@ fn gi_screen_probe_oct_temporal(
                 let pn = gi_probe_oct_decode(pm.xy);
                 let nd = dot(pn, curN);
                 let age = unpack2x16float(textureLoad(gi_prev_age, at, 0).x);
-                if relD <= 0.08 && nd >= 0.82 && age.x > 0.0 {
+                if relD <= 0.14 && nd >= 0.75 && age.x > 0.0 {
                   wg_prev_coords[pBase4] = at;
                   wg_prev_normals[pBase4] = pn;
                   wg_prev_weights[pBase4] = 1.0;

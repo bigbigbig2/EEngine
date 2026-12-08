@@ -967,6 +967,25 @@ export class GpuScene {
               ),
               index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.current_affine
             );
+            if (priorMetadata[2] !== frameId) {
+              // Cross-frame unchanged instance: motion has settled to identity and valid
+              // unless caller explicitly invalidated deformation motion on this publication.
+              const deformationValid =
+                source.deformationMotionValid === undefined || source.deformationMotionValid[index] !== 0;
+              mat4.identity(this.motionScratch.previousFromCurrent);
+              writeGpuInstanceAffineMatrix(
+                bytes,
+                index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine,
+                this.motionScratch.previousFromCurrent,
+                0,
+                "previousFromCurrent"
+              );
+              view.setUint32(
+                index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.motion_flags,
+                deformationValid ? 0 : GPU_INSTANCE_FLAGS.MotionInvalid,
+                true
+              );
+            }
           } else {
             lastTransformFrame[index] = frameId;
             // A second publication in the same logical frame must keep the
