@@ -97,6 +97,54 @@ export function foliageInstanceTintCpu(seed: number): [number, number, number] {
   return [r, g, b];
 }
 
+/** Pure CPU mirror of WGSL `foliage_grove_tint` (world-space 72 m biome coherence + restrained per-tree variance). */
+export function foliageGroveTintCpu(originX: number, originZ: number): [number, number, number] {
+  const seed = foliageWorldSeedCpu(originX, originZ);
+  const px = originX / 72;
+  const pz = originZ / 72;
+  const ix = Math.floor(px) | 0;
+  const iz = Math.floor(pz) | 0;
+  const fx = px - ix;
+  const fz = pz - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const cell = (cx: number, cz: number): [number, number] => {
+    const h = foliagePcgCpu(((Math.imul(cx, 374761393) ^ Math.imul(cz, 668265263)) ^ 0x517cc1b7) >>> 0);
+    return [(h & 0xffff) / 65535, ((h >>> 16) & 0xffff) / 65535];
+  };
+  const c00 = cell(ix, iz);
+  const c10 = cell(ix + 1, iz);
+  const c01 = cell(ix, iz + 1);
+  const c11 = cell(ix + 1, iz + 1);
+  const g0 = (c00[0] + (c10[0] - c00[0]) * ux) * (1 - uz) + (c01[0] + (c11[0] - c01[0]) * ux) * uz;
+  const g1 = (c00[1] + (c10[1] - c00[1]) * ux) * (1 - uz) + (c01[1] + (c11[1] - c01[1]) * ux) * uz;
+
+  const h1 = foliageRnd01Cpu(seed ^ 0x1a2b3c4d);
+  const h2 = foliageRnd01Cpu(seed ^ 0x5e6f7a8b);
+  const h3 = foliageRnd01Cpu(seed ^ 0x9c0d1e2f);
+
+  const hueT = g0 * 0.72 + h1 * 0.28;
+  const lumaT = g1 * 0.55 + h2 * 0.45;
+  const dryT = g0 * 0.65 + h3 * 0.35;
+
+  const hueR = 0.84 + (1.06 - 0.84) * hueT;
+  const hueG = 0.95 + (0.99 - 0.95) * hueT;
+  const hueB = 0.88 + (0.78 - 0.88) * hueT;
+  const luma = 0.76 + (1.08 - 0.76) * lumaT;
+
+  let r = hueR * luma;
+  let g = hueG * luma;
+  let b = hueB * luma;
+
+  const tDry = Math.max(0, Math.min(1, (dryT - 0.66) / 0.34));
+  const dry = tDry * tDry * (3 - 2 * tDry) * 0.34;
+  r = r * (1 - dry) + r * 1.12 * dry;
+  g = g * (1 - dry) + g * 0.96 * dry;
+  b = b * (1 - dry) + b * 0.74 * dry;
+
+  return [r, g, b];
+}
+
 /** Packs a pair of `(ao01, sky01)` voxel samples into one `u32` word. */
 export function packCanopyVoxelPairCpu(
   ao0: number,
@@ -146,6 +194,41 @@ fn foliage_instance_tint(seed: u32) -> vec3f {
   var tint = hue * luma;
   let dry = smoothstep(0.62, 1.0, h3) * 0.42;
   tint = mix(tint, tint * vec3f(1.16, 0.96, 0.68), dry);
+  return tint;
+}
+
+fn foliage_grove_cell(c: vec2i) -> vec2f {
+  let ux = bitcast<u32>(c.x);
+  let uz = bitcast<u32>(c.y);
+  let h = foliage_pcg(((ux * 374761393u) ^ (uz * 668265263u)) ^ 0x517cc1b7u);
+  return vec2f(f32(h & 0xffffu), f32((h >> 16u) & 0xffffu)) * (1.0 / 65535.0);
+}
+
+// World-space 72 m regional grove biome palette blended with restrained per-tree micro-variance:
+// produces coherent natural temperate forest stands instead of neon per-tree polka-dot noise.
+fn foliage_grove_tint(world_origin_xz: vec2f, seed: u32) -> vec3f {
+  let p = world_origin_xz * (1.0 / 72.0);
+  let i = vec2i(floor(p));
+  let f = fract(p);
+  let u = f * f * (vec2f(3.0) - 2.0 * f);
+  let g00 = foliage_grove_cell(i + vec2i(0, 0));
+  let g10 = foliage_grove_cell(i + vec2i(1, 0));
+  let g01 = foliage_grove_cell(i + vec2i(0, 1));
+  let g11 = foliage_grove_cell(i + vec2i(1, 1));
+  let g = mix(mix(g00, g10, u.x), mix(g01, g11, u.x), u.y);
+
+  let h1 = foliage_rnd01(seed ^ 0x1a2b3c4du);
+  let h2 = foliage_rnd01(seed ^ 0x5e6f7a8bu);
+  let h3 = foliage_rnd01(seed ^ 0x9c0d1e2fu);
+  let hue_t = g.x * 0.72 + h1 * 0.28;
+  let luma_t = g.y * 0.55 + h2 * 0.45;
+  let dry_t = g.x * 0.65 + h3 * 0.35;
+
+  let hue = mix(vec3f(0.84, 0.95, 0.88), vec3f(1.06, 0.99, 0.78), hue_t);
+  let luma = mix(0.76, 1.08, luma_t);
+  var tint = hue * luma;
+  let dry = smoothstep(0.66, 1.0, dry_t) * 0.34;
+  tint = mix(tint, tint * vec3f(1.12, 0.96, 0.74), dry);
   return tint;
 }
 
@@ -239,6 +322,8 @@ struct NativeCanopySample {
   canopy_ao: f32,
   sky_vis: f32,
   valid: f32,
+  sphere_center: vec3f,
+  sphere_radius: f32,
 }
 
 fn native_canopy_unpack_half(pair: u32) -> vec2f {
@@ -277,7 +362,7 @@ fn native_canopy_read_x_lerp(
 
 // Trilinear lookup into the 64-ray baked 16^3 volumetric canopy occlusion grid.
 fn native_sample_canopy_volume(geom_idx: u32, obj_pos: vec3f) -> NativeCanopySample {
-  var result = NativeCanopySample(1.0, 1.0, 0.0);
+  var result = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
   let total_words = arrayLength(&canopy_volume_packed);
   if (total_words < ${CANOPY_VOLUME_HEADER_WORDS}u) {
     return result;
@@ -335,21 +420,25 @@ fn native_sample_canopy_volume(geom_idx: u32, obj_pos: vec3f) -> NativeCanopySam
   result.canopy_ao = sampled.x;
   result.sky_vis = sampled.y;
   result.valid = 1.0;
+  result.sphere_center = sphere_center;
+  result.sphere_radius = sphere_radius;
   return result;
 }
 
 fn native_apply_foliage_optics(
   mat: ptr<function, StandardMaterial>,
+  mapped_normal: ptr<function, vec3f>,
   world_pos: vec3f,
   world_plane_normal: vec3f,
   view_dir: vec3f,
+  cam_dist: f32,
   instance_flags: u32,
   geom_idx: u32,
   a0: vec4f,
   a1: vec4f,
   a2: vec4f
 ) -> NativeCanopySample {
-  var canopy = NativeCanopySample(1.0, 1.0, 0.0);
+  var canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
   let has_canopy_flag = (instance_flags & ${canopyFlagMask}u) != 0u;
   let is_foliage = (*mat).translucencyWeight > 0.01 && (instance_flags & ${foliageMask}u) != 0u;
   if (!is_foliage && !has_canopy_flag) {
@@ -367,34 +456,68 @@ fn native_apply_foliage_optics(
   if (has_canopy_flag) {
     canopy = native_sample_canopy_volume(geom_idx, obj_pos);
     if (canopy.valid > 0.5) {
-      // Sculpt true 3D interior canopy shadow cavities & match the 64-ray Impostor AO.
-      let crown_ao = mix(0.24, 1.0, canopy.canopy_ao);
+      // Deep botanical interior canopy shadow envelope (matching octahedral_impostor.ts 1:1)
+      // carves crisp shadow crevices inside crowns while preserving multi-scattered volume depth.
+      let crown_ao = mix(0.24, 1.0, pow(canopy.canopy_ao, 1.15));
       let crown_sky = mix(0.32, 1.0, canopy.sky_vis);
       (*mat).occlusion *= select(mix(0.60, 1.0, canopy.canopy_ao), crown_ao * crown_sky, is_foliage);
+
+      if (is_foliage) {
+        // Restrained 18% outward crown normal transfer softens planar card seams while preserving
+        // crisp leaf-cluster normal relief and exact 1:1 parity with Octahedral Impostors.
+        let rel_obj_n = (obj_pos - canopy.sphere_center) / max(canopy.sphere_radius, 1e-4);
+        let crown_vec = rel_obj_n - vec3f(0.0, -0.10, 0.0);
+        let crown_len = length(crown_vec);
+        if (crown_len > 1e-3) {
+          let crown_obj_n = normalize(crown_vec / crown_len + vec3f(0.0, 0.14, 0.0));
+          let crown_w_raw = vec3f(dot(a0.xyz, crown_obj_n), dot(a1.xyz, crown_obj_n), dot(a2.xyz, crown_obj_n));
+          let crown_w_len = length(crown_w_raw);
+          if (crown_w_len > 1e-4) {
+            let crown_world_n = crown_w_raw / crown_w_len;
+            let blended = normalize(mix(*mapped_normal, crown_world_n, 0.18));
+            let is_ds = (instance_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
+            *mapped_normal = select(
+              blended,
+              normalize(mix(*mapped_normal, crown_world_n, 0.10)),
+              is_ds && dot(blended, view_dir) < 0.05
+            );
+          }
+        }
+      }
     }
   }
 
   if (is_foliage) {
     let tree_seed = foliage_world_seed(world_origin.xz);
-    let tree_tint = foliage_instance_tint(tree_seed);
+    let tree_tint = foliage_grove_tint(world_origin.xz, tree_seed);
     let leaf_tint = foliage_leaf_micro_tint(obj_pos);
     let combined_tint = tree_tint * leaf_tint;
 
     (*mat).diffuse *= combined_tint;
     (*mat).translucency *= combined_tint;
 
-    // Botanical leaf optics: adaxial upper cuticle is waxy/glossy; abaxial underside
-    // is paler/cooler and rougher with attenuated cuticle specular.
+    // Distance-aware SGGX/Toksvig canopy microflake roughness broadening (aligned with
+    // octahedral_impostor.ts & ground_cover.ts): preserves crisp waxy cuticle detail up close
+    // while preventing mid/far backlit 3D crowns from frosting into white grazing sun glare.
+    let dist_aa = smoothstep(18.0, 140.0, cam_dist);
+    let microflake_var = mix(0.10, 0.44, dist_aa);
+    let broadened_rough = sqrt(clamp((*mat).roughness * (*mat).roughness + microflake_var, 0.42, 0.88));
+    (*mat).roughness = max((*mat).roughness, broadened_rough);
+
+    // Botanical leaf optics: adaxial upper cuticle has restrained waxy F0/F90 (porous leaves
+    // never approach 92% mirror reflection at grazing backlit angles); abaxial underside is
+    // paler/cooler and rougher with attenuated cuticle specular.
     let is_double_sided = (instance_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
     let is_underside = is_double_sided && dot(world_plane_normal, view_dir) < 0.0;
     if (is_underside) {
       (*mat).diffuse *= vec3f(1.16, 1.14, 1.22);
-      (*mat).roughness = mix((*mat).roughness, 0.84, 0.65);
-      (*mat).specularF0 *= 0.25;
-      (*mat).specularF90 = 0.50;
+      (*mat).roughness = max((*mat).roughness, 0.82);
+      (*mat).specularF0 *= 0.22;
+      (*mat).specularF90 = 0.36;
     } else {
-      (*mat).specularF0 = max((*mat).specularF0, vec3f(0.036));
-      (*mat).specularF90 = 0.92;
+      let leaf_f0 = mix(0.028, 0.020, dist_aa);
+      (*mat).specularF0 = min((*mat).specularF0, vec3f(leaf_f0));
+      (*mat).specularF90 = mix(0.50, 0.36, dist_aa);
     }
   }
 

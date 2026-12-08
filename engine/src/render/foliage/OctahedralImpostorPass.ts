@@ -8,6 +8,8 @@ import {
   IMPOSTOR_VIEW_EXPOSURE_OFFSET,
   IMPOSTOR_VIEW_UNIFORM_BYTES,
   IMPOSTOR_VISIBILITY_RASTER_WGSL,
+  IMPOSTOR_VSM_SHADOW_CULL_WGSL,
+  IMPOSTOR_VSM_SHADOW_RASTER_WGSL,
   octahedralImpostorShadeWgsl
 } from "../../shaders/foliage/octahedral_impostor.js";
 import type { OctahedralImpostorAtlasBindings } from "./OctahedralImpostorAtlas.js";
@@ -15,6 +17,22 @@ import type { OctahedralImpostorAtlasBindings } from "./OctahedralImpostorAtlas.
 const SCOPE_IMPOSTOR_VIS_RASTER = 329;
 const SCOPE_IMPOSTOR_PREPARE = 330;
 const SCOPE_IMPOSTOR_DEFERRED_SHADE = 331;
+const SCOPE_IMPOSTOR_VSM_RASTER = 336;
+const MAX_IMPOSTOR_SHADOW_PAIRS = 262144;
+
+export interface ImpostorVsmShadowInputs {
+  readonly vsmConstants: GPUBuffer;
+  readonly allocation: GPUBuffer;
+  readonly sourceInstances: GPUBuffer;
+  readonly instanceCount: number;
+  readonly atlas: OctahedralImpostorAtlasBindings;
+  readonly cameraPosition: readonly [number, number, number];
+  readonly alphaTestedShadowMaxDistance: number;
+  readonly separatedStaticDynamic: boolean;
+  readonly atlasDimension: number;
+  readonly targetAtlasView: GPUTextureView;
+  readonly staticAtlasView?: GPUTextureView;
+}
 
 export interface ImpostorPrepareIndirectInputs {
   readonly visibleImpostors: GPUBuffer;
@@ -57,6 +75,7 @@ export interface ImpostorRenderInputs {
   readonly alphaCutoff?: number;
   readonly depthParallaxScale?: number;
   readonly mipBias?: number;
+  readonly debugOverlay?: boolean;
 }
 
 interface ShadePipelineVariant {
@@ -96,6 +115,18 @@ export class OctahedralImpostorPass {
 
   // Scope 331: 1x deferred compute shade variants
   private readonly shadeVariants = new Map<string, ShadePipelineVariant>();
+
+  // VSM shadow caster resources (strictly lazy; 0 B on non-impostor scenes)
+  private shadowCfgUbo: GPUBuffer | undefined;
+  private shadowPairsBuf: GPUBuffer | undefined;
+  private shadowIndirectBuf: GPUBuffer | undefined;
+  private shadowCullLayout: GPUBindGroupLayout | undefined;
+  private shadowCullPipe: GPUComputePipeline | undefined;
+  private shadowClampPipe: GPUComputePipeline | undefined;
+  private shadowRasterG0Layout: GPUBindGroupLayout | undefined;
+  private shadowRasterG1Layout: GPUBindGroupLayout | undefined;
+  private shadowRasterPipe: GPURenderPipeline | undefined;
+  private readonly shadowCfgCpu = new ArrayBuffer(32);
 
   constructor(
     private readonly device: GPUDevice,
@@ -176,7 +207,7 @@ export class OctahedralImpostorPass {
     f[103] = inputs.depthParallaxScale ?? 1.0;
     f[104] = inputs.worldToUnit;
     f[105] = inputs.frameIndex;
-    f[106] = inputs.hasPreviousCamera ? 1.0 : 0.0;
+    f[106] = (inputs.hasPreviousCamera ? 1.0 : 0.0) + (inputs.debugOverlay ? 2.0 : 0.0);
     f[107] = inputs.mipBias ?? 0.0;
 
     this.device.queue.writeBuffer(this.viewUbo!, 0, f.buffer, f.byteOffset, f.byteLength);
@@ -298,12 +329,117 @@ export class OctahedralImpostorPass {
     shadePass.end();
   }
 
+  /**
+   * GPU-driven sun-aligned Octahedral Impostor VSM shadow rasterization.
+   * Culls active HasImpostor trees against only this frame's static-dirty VSM pages
+   * and writes 1-tap alpha-tested reverse-Z surface depths into staticAtlasDepth / atlasDepth.
+   */
+  encodeVsmShadows(encoder: GPUCommandEncoder, inputs: ImpostorVsmShadowInputs): void {
+    if (this.destroyed) {
+      throw new Error("OctahedralImpostorPass is destroyed");
+    }
+    if (inputs.instanceCount <= 0) {
+      return;
+    }
+    this.ensureVisibilityResources();
+    this.ensureVsmShadowResources();
+
+    const f32 = new Float32Array(this.shadowCfgCpu, 0, 4);
+    f32[0] = inputs.cameraPosition[0];
+    f32[1] = inputs.cameraPosition[1];
+    f32[2] = inputs.cameraPosition[2];
+    f32[3] = inputs.alphaTestedShadowMaxDistance;
+    const u32 = new Uint32Array(this.shadowCfgCpu, 16, 4);
+    u32[0] = inputs.instanceCount >>> 0;
+    u32[1] = MAX_IMPOSTOR_SHADOW_PAIRS >>> 0;
+    u32[2] = inputs.separatedStaticDynamic ? 1 : 0;
+    u32[3] = 0;
+    this.device.queue.writeBuffer(this.shadowCfgUbo!, 0, this.shadowCfgCpu, 0, 32);
+    encoder.clearBuffer(this.shadowIndirectBuf!, 0, 20);
+
+    const cullBg = this.device.createBindGroup({
+      label: "OctahedralImpostorPass/vsmShadowCullBg",
+      layout: this.shadowCullLayout!,
+      entries: [
+        { binding: 0, resource: { buffer: inputs.vsmConstants } },
+        { binding: 1, resource: { buffer: this.shadowCfgUbo! } },
+        { binding: 2, resource: { buffer: inputs.allocation } },
+        { binding: 3, resource: { buffer: inputs.sourceInstances } },
+        { binding: 4, resource: { buffer: inputs.atlas.geometryToLayerBuffer } },
+        { binding: 5, resource: { buffer: inputs.atlas.metaBuffer } },
+        { binding: 6, resource: { buffer: this.shadowPairsBuf! } },
+        { binding: 7, resource: { buffer: this.shadowIndirectBuf! } }
+      ]
+    });
+
+    const cullGroups = Math.min(65535, Math.max(1, Math.ceil(inputs.instanceCount / 64)));
+    const cullPass = beginNativeComputePass(encoder, SCOPE_IMPOSTOR_PREPARE, {
+      label: "VSM/impostor shadow page cull"
+    });
+    cullPass.setBindGroup(0, cullBg);
+    cullPass.setPipeline(this.shadowCullPipe!);
+    cullPass.dispatchWorkgroups(cullGroups, 1, 1);
+    cullPass.setPipeline(this.shadowClampPipe!);
+    cullPass.dispatchWorkgroups(1, 1, 1);
+    cullPass.end();
+
+    const rasterG0 = this.device.createBindGroup({
+      label: "OctahedralImpostorPass/vsmShadowRasterG0",
+      layout: this.shadowRasterG0Layout!,
+      entries: [
+        { binding: 0, resource: { buffer: inputs.vsmConstants } },
+        { binding: 1, resource: { buffer: inputs.allocation } },
+        { binding: 2, resource: { buffer: inputs.sourceInstances } },
+        { binding: 3, resource: { buffer: inputs.atlas.geometryToLayerBuffer } },
+        { binding: 4, resource: { buffer: inputs.atlas.metaBuffer } },
+        { binding: 5, resource: { buffer: this.shadowPairsBuf! } }
+      ]
+    });
+    const rasterG1 = this.device.createBindGroup({
+      label: "OctahedralImpostorPass/vsmShadowRasterG1",
+      layout: this.shadowRasterG1Layout!,
+      entries: [
+        { binding: 0, resource: inputs.atlas.albedoAlphaView },
+        { binding: 1, resource: inputs.atlas.normalDepthView },
+        { binding: 2, resource: inputs.atlas.sampler }
+      ]
+    });
+
+    const renderInto = (depthView: GPUTextureView, label: string): void => {
+      const rp = beginNativeRenderPass(encoder, SCOPE_IMPOSTOR_VSM_RASTER, {
+        label,
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: depthView,
+          depthLoadOp: "load",
+          depthStoreOp: "store"
+        }
+      });
+      rp.setViewport(0, 0, inputs.atlasDimension, inputs.atlasDimension, 0, 1);
+      rp.setScissorRect(0, 0, inputs.atlasDimension, inputs.atlasDimension);
+      rp.setPipeline(this.shadowRasterPipe!);
+      rp.setBindGroup(0, rasterG0);
+      rp.setBindGroup(1, rasterG1);
+      rp.setIndexBuffer(this.indexBuffer!, "uint16");
+      rp.drawIndexedIndirect(this.shadowIndirectBuf!, 0);
+      rp.end();
+    };
+
+    if (inputs.staticAtlasView !== undefined) {
+      renderInto(inputs.staticAtlasView, "VSM/impostor static-cache shadows");
+    }
+    renderInto(inputs.targetAtlasView, "VSM/impostor shadows");
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.prepareUbo?.destroy();
     this.indexBuffer?.destroy();
     this.viewUbo?.destroy();
+    this.shadowCfgUbo?.destroy();
+    this.shadowPairsBuf?.destroy();
+    this.shadowIndirectBuf?.destroy();
     for (const h of this.handles) {
       this.accounting?.destroyed(h);
     }
@@ -318,6 +454,15 @@ export class OctahedralImpostorPass {
     this.visGroup0Layout = undefined;
     this.visGroup1Layout = undefined;
     this.visPipeline = undefined;
+    this.shadowCfgUbo = undefined;
+    this.shadowPairsBuf = undefined;
+    this.shadowIndirectBuf = undefined;
+    this.shadowCullLayout = undefined;
+    this.shadowCullPipe = undefined;
+    this.shadowClampPipe = undefined;
+    this.shadowRasterG0Layout = undefined;
+    this.shadowRasterG1Layout = undefined;
+    this.shadowRasterPipe = undefined;
   }
 
   private ensurePrepareResources(): void {
@@ -559,5 +704,122 @@ export class OctahedralImpostorPass {
     };
     this.shadeVariants.set(key, variant);
     return variant;
+  }
+
+  private ensureVsmShadowResources(): void {
+    if (this.shadowRasterPipe !== undefined) {
+      return;
+    }
+    this.shadowCfgUbo = this.device.createBuffer({
+      label: "OctahedralImpostorPass/vsmShadowCfg",
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    const pairsBytes = MAX_IMPOSTOR_SHADOW_PAIRS * 8;
+    this.shadowPairsBuf = this.device.createBuffer({
+      label: "OctahedralImpostorPass/vsmShadowPairs",
+      size: pairsBytes,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.shadowIndirectBuf = this.device.createBuffer({
+      label: "OctahedralImpostorPass/vsmShadowIndirect",
+      size: 20,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    });
+    for (const [buf, bytes] of [
+      [this.shadowCfgUbo, 32],
+      [this.shadowPairsBuf, pairsBytes],
+      [this.shadowIndirectBuf, 20]
+    ] as const) {
+      const h = this.accounting?.created(
+        {
+          kind: "buffer",
+          category: "resident",
+          owner: "OctahedralImpostorPass",
+          bytes,
+          label: buf.label
+        },
+        buf
+      );
+      if (h) {
+        this.handles.push(h);
+      }
+    }
+
+    const C = GPUShaderStage.COMPUTE;
+    this.shadowCullLayout = this.device.createBindGroupLayout({
+      label: "OctahedralImpostorPass/vsmShadowCullBgl",
+      entries: [
+        { binding: 0, visibility: C, buffer: { type: "uniform" } },
+        { binding: 1, visibility: C, buffer: { type: "uniform", minBindingSize: 32 } },
+        { binding: 2, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 6, visibility: C, buffer: { type: "storage" } },
+        { binding: 7, visibility: C, buffer: { type: "storage" } }
+      ]
+    });
+    const cullPipeLayout = this.device.createPipelineLayout({
+      label: "OctahedralImpostorPass/vsmShadowCullLayout",
+      bindGroupLayouts: [this.shadowCullLayout]
+    });
+    const cullMod = this.device.createShaderModule({
+      label: "OctahedralImpostorPass/vsmShadowCullShader",
+      code: IMPOSTOR_VSM_SHADOW_CULL_WGSL
+    });
+    this.shadowCullPipe = this.device.createComputePipeline({
+      label: "OctahedralImpostorPass/vsmShadowCullPipe",
+      layout: cullPipeLayout,
+      compute: { module: cullMod, entryPoint: "cull_shadow_pairs" }
+    });
+    this.shadowClampPipe = this.device.createComputePipeline({
+      label: "OctahedralImpostorPass/vsmShadowClampPipe",
+      layout: cullPipeLayout,
+      compute: { module: cullMod, entryPoint: "clamp_shadow_args" }
+    });
+
+    const V = GPUShaderStage.VERTEX;
+    const F = GPUShaderStage.FRAGMENT;
+    const VF = V | F;
+    this.shadowRasterG0Layout = this.device.createBindGroupLayout({
+      label: "OctahedralImpostorPass/vsmShadowRasterG0",
+      entries: [
+        { binding: 0, visibility: VF, buffer: { type: "uniform" } },
+        { binding: 1, visibility: V, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: V, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: V, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: V, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: V, buffer: { type: "read-only-storage" } }
+      ]
+    });
+    this.shadowRasterG1Layout = this.device.createBindGroupLayout({
+      label: "OctahedralImpostorPass/vsmShadowRasterG1",
+      entries: [
+        { binding: 0, visibility: F, texture: { sampleType: "float", viewDimension: "2d-array" } },
+        { binding: 1, visibility: F, texture: { sampleType: "float", viewDimension: "2d-array" } },
+        { binding: 2, visibility: F, sampler: { type: "filtering" } }
+      ]
+    });
+    const rasterPipeLayout = this.device.createPipelineLayout({
+      label: "OctahedralImpostorPass/vsmShadowRasterLayout",
+      bindGroupLayouts: [this.shadowRasterG0Layout, this.shadowRasterG1Layout]
+    });
+    const rasterMod = this.device.createShaderModule({
+      label: "OctahedralImpostorPass/vsmShadowRasterShader",
+      code: IMPOSTOR_VSM_SHADOW_RASTER_WGSL
+    });
+    this.shadowRasterPipe = this.device.createRenderPipeline({
+      label: "OctahedralImpostorPass/vsmShadowRasterPipe",
+      layout: rasterPipeLayout,
+      vertex: { module: rasterMod, entryPoint: "vs_impostor_vsm" },
+      fragment: { module: rasterMod, entryPoint: "fs_impostor_vsm", targets: [] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: true,
+        depthCompare: "greater"
+      }
+    });
   }
 }

@@ -1296,6 +1296,7 @@ export class Scene {
   readonly postProcess = new PostProcessState();
   private _impostorSwitchPixels = 48;
   private _impostorHysteresis = 0.15;
+  private _impostorDebugOverlay = false;
   private _minInstancePixels = 0;
   /** Projected bounding-sphere height (pixels) below which impostor-enabled trees switch from VG to Octahedral Impostor. Set 0 to disable. */
   get impostorSwitchPixels(): number {
@@ -1316,6 +1317,13 @@ export class Scene {
       throw new RangeError("Scene.impostorHysteresis must be finite and in [0, 0.45]");
     }
     this._impostorHysteresis = value;
+  }
+  /** Diagnostic overlay tinting live Octahedral Impostor pixels cyan so the 3D <-> Impostor boundary is visible. */
+  get impostorDebugOverlay(): boolean {
+    return this._impostorDebugOverlay;
+  }
+  set impostorDebugOverlay(value: boolean) {
+    this._impostorDebugOverlay = Boolean(value);
   }
   /** Projected bounding-sphere diameter (pixels) below which distant non-impostor detail instances are culled in the main perspective view. Set 0 to disable. */
   get minInstancePixels(): number {

@@ -1139,19 +1139,23 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   ${
     foliageOptics
-      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
+      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
   if (
     (resolved.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u ||
     (material.translucencyWeight > 0.01 &&
       (resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u)
   ) {
-    let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
+    let foliage_view_delta = settings.camera_position_exposure.xyz - position;
+    let foliage_cam_dist = length(foliage_view_delta);
+    let foliage_view_dir = native_safe_normal(foliage_view_delta, normal);
     let foliage_slot = work.instance_slot;
     foliage_canopy = native_apply_foliage_optics(
       &material,
+      &mapped_normal,
       position,
       resolved.world_plane.xyz,
       foliage_view_dir,
+      foliage_cam_dist,
       resolved.flags,
       source_instances[foliage_slot].geometry_record_index,
       frame_instances[foliage_slot].affine_0,
@@ -1183,7 +1187,7 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
     foliageOptics
       ? `var canopy_atten = 1.0;
   if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) {
-    canopy_atten = mix(0.32, 1.0, foliage_canopy.canopy_ao);
+    canopy_atten = mix(0.26, 1.0, foliage_canopy.canopy_ao);
   }`
       : "let canopy_atten = 1.0;"
   }
@@ -1378,7 +1382,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let materialLighting = `${directionalProduct ? "  let directional_product = textureLoad(opaque_directional, vec2i(pixel), 0);\n" : ""}  var direct = vec3f(0.0);
   if (${directEnabled}) {
     direct = ${directLighting};
-    ${foliageOptics ? "if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) { direct *= mix(0.32, 1.0, foliage_canopy.canopy_ao); }" : ""}
+    ${foliageOptics ? "if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) { direct *= mix(0.26, 1.0, foliage_canopy.canopy_ao); }" : ""}
   }
   if (shading_view.lighting_mode == 8u) {
     direct = material.emissive;
@@ -1441,17 +1445,21 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   ${
     foliageOptics
-      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
+      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
   if ((resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) {
-    let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
+    let foliage_view_delta = settings.camera_position_exposure.xyz - position;
+    let foliage_cam_dist = length(foliage_view_delta);
+    let foliage_view_dir = native_safe_normal(foliage_view_delta, normal);
     ${
       !["A", "B0", "B", "C"].includes(costSlice)
         ? `let foliage_slot = work.instance_slot;
     foliage_canopy = native_apply_foliage_optics(
       &material,
+      &mapped_normal,
       position,
       resolved.world_plane.xyz,
       foliage_view_dir,
+      foliage_cam_dist,
       resolved.flags,
       source_instances[foliage_slot].geometry_record_index,
       frame_instances[foliage_slot].affine_0,
@@ -1460,9 +1468,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     );`
         : `foliage_canopy = native_apply_foliage_optics(
       &material,
+      &mapped_normal,
       position,
       resolved.world_plane.xyz,
       foliage_view_dir,
+      foliage_cam_dist,
       resolved.flags,
       instance_source.geometry_record_index,
       instance_source.current_affine_0,

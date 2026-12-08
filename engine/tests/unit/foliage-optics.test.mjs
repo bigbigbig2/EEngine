@@ -16,16 +16,21 @@ const {
   nativeCanopyVolumeWgsl,
   foliageWorldSeedCpu,
   foliageInstanceTintCpu,
+  foliageGroveTintCpu,
   packCanopyVoxelPairCpu
 } = await import("../../.test-dist/shaders/foliage/foliage_optics.js");
 const {
   IMPOSTOR_BAKE_WGSL,
   IMPOSTOR_RAYTRACE_AO_WGSL,
   IMPOSTOR_CANOPY_VOLUME_WGSL,
+  IMPOSTOR_SSAA_RESOLVE_WGSL,
   IMPOSTOR_VISIBILITY_RASTER_WGSL,
+  IMPOSTOR_VSM_SHADOW_CULL_WGSL,
+  IMPOSTOR_VSM_SHADOW_RASTER_WGSL,
   octahedralImpostorShadeWgsl
 } = await import("../../.test-dist/shaders/foliage/octahedral_impostor.js");
 const { nativeSurfaceBindingGroups } = await import("../../.test-dist/shaders/native/native_surface.js");
+const { GPU_INSTANCE_FLAGS } = await import("../../.test-dist/gpu/GpuInstanceAbi.js");
 const { OctahedralImpostorAtlas } = await import("../../.test-dist/render/foliage/OctahedralImpostorAtlas.js");
 const { ResourceAccounting } = await import("../../.test-dist/gpu/ResourceAccounting.js");
 
@@ -64,6 +69,14 @@ test("P0 foliageInstanceTintCpu stays within natural botanical bounds and delive
   assert.ok(std(rs) > 0.04, `Expected R botanical variance > 0.04, got ${std(rs)}`);
   assert.ok(std(gs) > 0.03, `Expected G botanical variance > 0.03, got ${std(gs)}`);
   assert.ok(std(bs) > 0.03, `Expected B botanical variance > 0.03, got ${std(bs)}`);
+
+  // World-space regional grove tint stays within restrained temperate botanical bounds
+  // and exhibits smooth spatial correlation inside a 72 m grove.
+  const gA = foliageGroveTintCpu(42.0, -18.0);
+  const gNear = foliageGroveTintCpu(45.0, -16.0);
+  for (const ch of [...gA, ...gNear]) {
+    assert.ok(Number.isFinite(ch) && ch >= 0.55 && ch <= 1.25, `Grove tint channel out of bounds: ${ch}`);
+  }
 });
 
 test("P1 packCanopyVoxelPairCpu packs two (canopy_ao, sky_vis) voxels per u32 and clamps safely", () => {
@@ -126,6 +139,7 @@ test("P1 NativeSurface Group 1 @binding(25) adds 0 sampled textures and stays <=
 test("P0+P1 WGSL modules emit volumetric depth-shell ray-marching, 64-ray AO, 16^3 canopy volume, and normal spread", () => {
   assert.ok(FOLIAGE_OPTICS_COMMON_WGSL.includes("fn foliage_world_seed"));
   assert.ok(FOLIAGE_OPTICS_COMMON_WGSL.includes("fn foliage_instance_tint"));
+  assert.ok(FOLIAGE_OPTICS_COMMON_WGSL.includes("fn foliage_grove_tint"));
   assert.ok(FOLIAGE_OPTICS_COMMON_WGSL.includes("fn foliage_leaf_micro_tint"));
   assert.ok(FOLIAGE_OPTICS_COMMON_WGSL.includes("fn foliage_spread_ndl"));
   assert.ok(FOLIAGE_OPTICS_COMMON_WGSL.includes("fn foliage_crown_fresnel_sheen"));
@@ -138,7 +152,11 @@ test("P0+P1 WGSL modules emit volumetric depth-shell ray-marching, 64-ray AO, 16
   assert.ok(IMPOSTOR_RAYTRACE_AO_WGSL.includes("canopy_ao"));
   assert.ok(IMPOSTOR_RAYTRACE_AO_WGSL.includes("spread0"));
   assert.ok(IMPOSTOR_CANOPY_VOLUME_WGSL.includes("out_voxels"));
-  assert.ok(IMPOSTOR_VISIBILITY_RASTER_WGSL.includes("fn impostor_march_sphere"));
+  assert.ok(IMPOSTOR_SSAA_RESOLVE_WGSL.includes("fn main"));
+  assert.ok(IMPOSTOR_VISIBILITY_RASTER_WGSL.includes("fn impostor_parallax_uv"));
+  assert.ok(IMPOSTOR_VSM_SHADOW_CULL_WGSL.includes("fn cull_shadow_pairs"));
+  assert.ok(IMPOSTOR_VSM_SHADOW_RASTER_WGSL.includes("fn vs_impostor_vsm"));
+  assert.ok(IMPOSTOR_VSM_SHADOW_RASTER_WGSL.includes("fn fs_impostor_vsm"));
 
   const shadeWgsl = octahedralImpostorShadeWgsl({
     vsmFilter: "stable-pcf",
@@ -149,13 +167,26 @@ test("P0+P1 WGSL modules emit volumetric depth-shell ray-marching, 64-ray AO, 16
   assert.ok(shadeWgsl.includes("@group(0) @binding(5) var impostor_depth: texture_depth_2d"));
   assert.ok(shadeWgsl.includes("@group(2) @binding(8) var impostor_canopy_vis"));
   assert.ok(!shadeWgsl.includes("fn impostor_march_sphere"), "R4: Scope 331 must reconstruct depth without duplicate ray-marching");
+  assert.ok(shadeWgsl.includes("fn impostor_parallax_uv"), "Scope 331 must use shared 2-step depth-parallax alignment");
+  assert.ok(shadeWgsl.includes("macro_obj_n"), "Scope 331 must fuse 3D macro crown volume normals");
+  assert.ok(shadeWgsl.includes("sun_self_shadow"), "Scope 331 must compute O(1) octahedral sun self-shadowing");
+  assert.ok(shadeWgsl.includes("debug_overlay"), "Scope 331 must support impostor boundary debug overlay");
+  assert.ok(shadeWgsl.includes("foliage_grove_tint"), "Scope 331 must share grove botanical tinting with NativeSurface");
   assert.ok(shadeWgsl.includes("textureLoad(impostor_depth, pixel_i, 0)"));
   assert.ok(IMPOSTOR_BAKE_WGSL.includes("dot(n, bake.cam_dir.xyz) < 0.0"), "Bake must align foliage normals into camera hemisphere");
   assert.ok(shadeWgsl.includes("foliage_spread_ndl"));
   assert.ok(shadeWgsl.includes("foliage_crown_fresnel_sheen"));
   assert.ok(shadeWgsl.includes("eengine_specular_ao_lagarde"), "Impostor shade must apply Lagarde Specular AO");
+  assert.ok(shadeWgsl.includes("native_diffuse_multi_bounce"), "Phase A FL-02: Impostor shade must match 3D Jimenez multi-bounce diffuse AO");
   assert.ok(shadeWgsl.includes("canopy_roughness"), "Impostor shade must broaden foliage roughness via normal spread");
   assert.ok(nativeVolWgsl.includes("fn native_canopy_read_x_lerp"), "R4: Canopy volume must use fused X-pair lookup");
+  assert.ok(nativeVolWgsl.includes("crown_world_n"), "Phase A FL-03: 3D NativeSurface foliage optics must apply outward Crown Normal Transfer");
+  assert.ok(
+    IMPOSTOR_VSM_SHADOW_CULL_WGSL.includes(
+      `${GPU_INSTANCE_FLAGS.ImpostorProxyFollower | GPU_INSTANCE_FLAGS.DisableImpostorSwitch}u`
+    ),
+    "Phase A FL-01: Impostor VSM shadow cull must skip DisableImpostorSwitch instances"
+  );
 });
 
 test("R4 OctahedralImpostorAtlas allocates bc7-rgba-unorm at 4x lower VRAM than rgba8unorm", () => {

@@ -2393,6 +2393,7 @@ function compileSceneGraph(
             previousProjection: prevCam.projection,
             cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
             hasPreviousCamera: frame.temporalSeed.frame.previousValid,
+            debugOverlay: frame.view.environment.scene.impostorDebugOverlay,
             frameIndex: frame.frameIndex,
             worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
             preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,

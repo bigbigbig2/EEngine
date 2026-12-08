@@ -13,14 +13,16 @@
  * - Google Filament (Apache-2.0, commit 41f996de8f): direct + IBL subsurface BRDF.
  */
 
-import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { DIRECTIONAL_LIGHT_DESCRIPTOR, LIGHT_DATABASE_READ_CHUNK } from "../../gpu/LightDatabase.js";
 import {
   FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL,
   TEMPORAL_SEED_CODEC_WGSL
 } from "../../gpu/FinalPixelAbi.js";
+import { VSM_PAGE_WORK_WGSL } from "../../gpu/GpuVsmAdmissionAbi.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
+import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
 import { atmosphereRuntimeWgsl } from "../atmosphere/runtime.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
@@ -28,6 +30,8 @@ import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sam
 import { nativeLightingCoreWgsl } from "../native/native_local_lighting.js";
 import { PRIMARY_SURFACE_MOTION_WGSL } from "../primary_surface_motion.js";
 import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "../specular_ambient_occlusion.js";
+import { VSM_PAGE_FLAG_DYNAMIC_ONLY } from "../vsm/vsm_foliage_wpo.js";
+import { VSM_GEOMETRY_CONSTANTS_WGSL } from "../vsm/vsm_geometry.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
 import {
@@ -718,7 +722,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (a.a > 0.02) {
         let src_spread = clamp(v.z, 0.18, 1.0);
         let raw_n = normalize(nd.xyz * 2.0 - vec3f(1.0));
-        sum_rgb += a.rgb * a.a;
+        let lin_rgb = pow(max(a.rgb, vec3f(0.0)), vec3f(2.2));
+        sum_rgb += lin_rgb * a.a;
         // Scale by child spread so vector length accumulates true hierarchical normal variance.
         sum_n += raw_n * (a.a * src_spread);
         sum_d += nd.w * a.a;
@@ -728,10 +733,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
     }
   }
-  // AlphaCoverage preservation: keep thin leafy crowns visually dense across distant mips.
+  // Conservative AlphaCoverage preservation: keeps distant crowns full without bloating
+  // lacy deciduous silhouettes (birch, oak, linden) into solid spheres on mip 1-3.
   let avg_alpha = alpha_sum * 0.25;
-  let cov_boost = mix(avg_alpha, max(avg_alpha, pass_count * 0.30), 0.42);
-  let out_alpha = saturate(cov_boost);
+  let cov_boost = mix(avg_alpha, max(avg_alpha, pass_count * 0.25), 0.18);
+  let out_alpha = saturate(mix(cov_boost, min(1.0, avg_alpha * 1.15), 0.35));
   if (cov_w > 1e-4) {
     let inv_w = 1.0 / cov_w;
     let avg_n_vec = sum_n * inv_w;
@@ -739,7 +745,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let out_n = select(vec3f(0.0, 1.0, 0.0), avg_n_vec / n_len, n_len > 1e-5);
     let out_spread = clamp(n_len, 0.18, 1.0);
     let avg_vis = sum_vis * inv_w;
-    textureStore(dst_albedo, p, vec4f(sum_rgb * inv_w, out_alpha));
+    let out_srgb = pow(clamp(sum_rgb * inv_w, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+    textureStore(dst_albedo, p, vec4f(out_srgb, out_alpha));
     textureStore(dst_normal_depth, p, vec4f(out_n * 0.5 + vec3f(0.5), saturate(sum_d * inv_w)));
     textureStore(dst_orm, p, sum_orm * inv_w);
     textureStore(dst_vis, p, vec4f(avg_vis.x, avg_vis.y, out_spread, avg_vis.w));
@@ -748,6 +755,82 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(dst_normal_depth, p, fallback_nd);
     textureStore(dst_orm, p, fallback_orm);
     textureStore(dst_vis, p, fallback_vis);
+  }
+}
+`;
+
+/**
+ * 2x2 Coverage-Weighted Supersample (SSAA) resolve shader executed right after 2x bake
+ * rasterization, before multi-view ray-traced canopy AO and edge dilation.
+ * Eliminates 1-pixel binary alpha-test aliasing on thin twigs, needles, and birch leaves
+ * while averaging albedo in linear light and keeping normals/depths strictly weighted by
+ * covered samples (zero background bleed).
+ */
+export const IMPOSTOR_SSAA_RESOLVE_WGSL = /* wgsl */ `
+struct SsaaUniform {
+  dst_size: u32,
+  src_size: u32,
+  _pad0: u32,
+  _pad1: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: SsaaUniform;
+@group(0) @binding(1) var src_albedo: texture_2d<f32>;
+@group(0) @binding(2) var src_normal_depth: texture_2d<f32>;
+@group(0) @binding(3) var src_orm: texture_2d<f32>;
+@group(0) @binding(4) var dst_albedo: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(5) var dst_normal_depth: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(6) var dst_orm: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= cfg.dst_size || id.y >= cfg.dst_size) {
+    return;
+  }
+  let p = vec2i(id.xy);
+  let base = p * 2;
+  let max_coord = vec2i(i32(cfg.src_size) - 1);
+  var sum_rgb = vec3f(0.0);
+  var sum_n = vec3f(0.0);
+  var sum_d = 0.0;
+  var sum_orm = vec4f(0.0);
+  var cov_w = 0.0;
+  var alpha_sum = 0.0;
+  for (var dy = 0; dy < 2; dy++) {
+    for (var dx = 0; dx < 2; dx++) {
+      let q = min(base + vec2i(dx, dy), max_coord);
+      let a = textureLoad(src_albedo, q, 0);
+      let nd = textureLoad(src_normal_depth, q, 0);
+      let o = textureLoad(src_orm, q, 0);
+      if (a.a > 0.01) {
+        // Every surviving subpixel passed alpha-test in fs_bake; preserve its fractional
+        // 2x2 geometric coverage so 2/4-covered pine needles and twigs are not thinned out.
+        let sub_cov = mix(1.0, a.a, 0.25);
+        alpha_sum += sub_cov;
+        let lin_rgb = pow(max(a.rgb, vec3f(0.0)), vec3f(2.2));
+        let raw_n = normalize(nd.xyz * 2.0 - vec3f(1.0));
+        sum_rgb += lin_rgb * a.a;
+        sum_n += raw_n * a.a;
+        sum_d += nd.w * a.a;
+        sum_orm += o * a.a;
+        cov_w += a.a;
+      }
+    }
+  }
+  let out_alpha = saturate(alpha_sum * 0.25);
+  if (cov_w > 1e-4) {
+    let inv_w = 1.0 / cov_w;
+    let avg_n = sum_n * inv_w;
+    let n_len = length(avg_n);
+    let out_n = select(vec3f(0.0, 1.0, 0.0), avg_n / n_len, n_len > 1e-5);
+    let out_srgb = pow(clamp(sum_rgb * inv_w, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+    textureStore(dst_albedo, p, vec4f(out_srgb, out_alpha));
+    textureStore(dst_normal_depth, p, vec4f(out_n * 0.5 + vec3f(0.5), saturate(sum_d * inv_w)));
+    textureStore(dst_orm, p, sum_orm * inv_w);
+  } else {
+    textureStore(dst_albedo, p, vec4f(0.0, 0.0, 0.0, 0.0));
+    textureStore(dst_normal_depth, p, vec4f(0.5, 1.0, 0.5, 1.0));
+    textureStore(dst_orm, p, vec4f(1.0, 0.7, 0.0, 0.0));
   }
 }
 `;
@@ -861,131 +944,37 @@ fn impostor_virtual_plane_uv(
 `;
 
 /**
- * Volumetric depth-shell ray-marching inside the prototype bounding sphere.
- * Used exclusively by Scope 329 (`fs_impostor_vis`); Scope 331 (`cs_impostor_shade`)
- * reconstructs the exact marched surface directly from hardware reverse-Z depth
- * with zero duplicate ray-marching.
+ * Shared 2-step iterative depth-parallax UV alignment (Ryan Brucks / Godot Octahedral):
+ * Shifts each octahedral frame onto the exact 3D canopy surface depth so all 3 blended
+ * frames register cleanly without triple-exposure ghosting, cell-boundary snapping, or
+ * empty-border halo pulling. Shared identically by Scope 329 and Scope 331.
  */
-const IMPOSTOR_SPHERE_MARCH_WGSL = /* wgsl */ `
-struct ImpostorMarchHit {
-  hit: bool,
-  t: f32,
-  p_n: vec3f,
-}
-
-const IMPOSTOR_DEPTH_SHELL: f32 = 0.14;
-
-fn impostor_march_in_frame(uv: vec2f) -> bool {
-  return all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0));
-}
-
-// Volumetric depth-shell ray-march inside the prototype bounding sphere.
-// Adapted from SamG-Coder/SmartImposter (MIT, forest/march.wgsl::march_frame)
-// with adaptive stepping and 6-iteration binary surface refinement.
-fn impostor_march_sphere(
-  o_n: vec3f,
-  d_n: vec3f,
+const IMPOSTOR_PARALLAX_UV_WGSL = /* wgsl */ `
+fn impostor_parallax_uv(
   cell: vec2f,
+  uv: vec2f,
+  par: vec2f,
   grid_n: f32,
   cell_res: f32,
   mip_lod: f32,
   layer: i32,
-  cutoff: f32
-) -> ImpostorMarchHit {
-  let b_dot = dot(o_n, d_n);
-  let c_val = dot(o_n, o_n) - 1.0;
-  let disc = b_dot * b_dot - c_val;
-  if (disc <= 0.0) {
-    return ImpostorMarchHit(false, 0.0, vec3f(0.0));
+  depth_scale: f32
+) -> vec2f {
+  let auv0 = impostor_atlas_uv(cell, uv, grid_n, cell_res, mip_lod);
+  if (depth_scale <= 0.01) {
+    return auv0;
   }
-  let sq = sqrt(disc);
-  let t0 = max(-b_dot - sq, 0.0);
-  let t1 = -b_dot + sq;
-  if (!(t0 < t1)) {
-    return ImpostorMarchHit(false, 0.0, vec3f(0.0));
-  }
-
-  let max_idx = max(grid_n - 1.0, 1.0);
-  let b = impostor_frame_basis(octa_hemi_decode(cell / max_idx));
-  let A = vec3f(
-    dot(o_n, b.right) * 0.5 + 0.5,
-    0.5 - dot(o_n, b.up) * 0.5,
-    0.5 - dot(o_n, b.dir) * 0.5
-  );
-  let B = vec3f(
-    dot(d_n, b.right) * 0.5,
-    -dot(d_n, b.up) * 0.5,
-    -dot(d_n, b.dir) * 0.5
-  );
-
-  let march_lod = floor(mip_lod + 0.5);
-  let depth_span = abs(B.z) * (t1 - t0);
-  let steps = clamp(i32(ceil(depth_span / (1.05 * IMPOSTOR_DEPTH_SHELL))), 6, 12);
-  let dt = (t1 - t0) / f32(steps);
-  let solid_alpha_floor = max(cutoff * 0.45, 0.04);
-
-  var t_prev = t0;
-  var inside = false;
-  for (var i = 0; i <= steps; i++) {
-    let t = t0 + dt * f32(i);
-    let s = A + B * t;
-    var sol = false;
-    var sample_a = 0.0;
-    if (impostor_march_in_frame(s.xy)) {
-      let auv = impostor_atlas_uv(cell, s.xy, grid_n, cell_res, march_lod);
-      sample_a = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, auv, layer, march_lod).a;
-      if (sample_a > solid_alpha_floor) {
-        let z_surf = textureSampleLevel(impostor_normal_depth, impostor_sampler, auv, layer, march_lod).w;
-        sol = s.z >= z_surf && s.z <= z_surf + IMPOSTOR_DEPTH_SHELL;
-      }
-    }
-    if (i == 0) {
-      if (sol && sample_a >= cutoff) {
-        return ImpostorMarchHit(true, t, o_n + d_n * t);
-      }
-      inside = sol;
-      t_prev = t;
-      continue;
-    }
-    if (inside) {
-      inside = sol;
-      t_prev = t;
-      continue;
-    }
-    if (sol) {
-      var lo = t_prev;
-      var hi = t;
-      for (var k = 0; k < 4; k++) {
-        let mid = 0.5 * (lo + hi);
-        let sm = A + B * mid;
-        var mid_sol = false;
-        if (impostor_march_in_frame(sm.xy)) {
-          let muv = impostor_atlas_uv(cell, sm.xy, grid_n, cell_res, march_lod);
-          let ma = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, muv, layer, march_lod).a;
-          if (ma > solid_alpha_floor) {
-            let mz = textureSampleLevel(impostor_normal_depth, impostor_sampler, muv, layer, march_lod).w;
-            mid_sol = sm.z >= mz && sm.z <= mz + IMPOSTOR_DEPTH_SHELL;
-          }
-        }
-        if (mid_sol) {
-          hi = mid;
-        } else {
-          lo = mid;
-        }
-      }
-      let sh = A + B * hi;
-      if (impostor_march_in_frame(sh.xy)) {
-        let huv = impostor_atlas_uv(cell, sh.xy, grid_n, cell_res, mip_lod);
-        let ha = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, huv, layer, mip_lod).a;
-        if (ha >= cutoff) {
-          return ImpostorMarchHit(true, hi, o_n + d_n * hi);
-        }
-      }
-      inside = true;
-    }
-    t_prev = t;
-  }
-  return ImpostorMarchHit(false, 0.0, vec3f(0.0));
+  let d0 = textureSampleLevel(impostor_normal_depth, impostor_sampler, auv0, layer, mip_lod).w;
+  // Clear background outside the 10-texel dilation margin carries d == 1.0; clamp to
+  // mid-plane (0.5) so empty sky corners never pull ghost canopy texels inward.
+  let d0_safe = select(d0, 0.5, d0 > 0.98);
+  let uv1 = uv - par * ((0.5 - d0_safe) * depth_scale);
+  let auv1 = impostor_atlas_uv(cell, uv1, grid_n, cell_res, mip_lod);
+  let d1 = textureSampleLevel(impostor_normal_depth, impostor_sampler, auv1, layer, mip_lod).w;
+  let d1_safe = select(d1, d0_safe, d1 > 0.98);
+  let d_ref = mix(d0_safe, d1_safe, 0.65);
+  let uv2 = uv - par * ((0.5 - d_ref) * depth_scale);
+  return impostor_atlas_uv(cell, uv2, grid_n, cell_res, mip_lod);
 }
 `;
 
@@ -998,7 +987,6 @@ export const IMPOSTOR_VISIBILITY_RASTER_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${OCTAHEDRAL_IMPOSTOR_MATH_WGSL}
 ${IMPOSTOR_COMMON_STRUCTS_WGSL}
-${IMPOSTOR_SPHERE_MARCH_WGSL}
 
 struct VisibleIndexListRead {
   count: u32,
@@ -1017,6 +1005,8 @@ struct VisibleIndexListRead {
 @group(1) @binding(1) var impostor_normal_depth: texture_2d_array<f32>;
 @group(1) @binding(2) var impostor_sampler: sampler;
 
+${IMPOSTOR_PARALLAX_UV_WGSL}
+
 struct VsOut {
   @builtin(position) clip_pos: vec4f,
   @location(0) @interpolate(flat) instance_slot: u32,
@@ -1029,8 +1019,6 @@ struct VsOut {
   @location(7) par01: vec4f,
   @location(8) par2_scale: vec4f,
   @location(9) world_pos: vec3f,
-  @location(10) @interpolate(flat) ray_o_n: vec3f,
-  @location(11) ray_p_n: vec3f,
 }
 
 @vertex
@@ -1142,8 +1130,6 @@ fn vs_impostor_vis(
   out.par01 = vec4f(vp0.zw, vp1.zw);
   out.par2_scale = vec4f(vp2.zw, imp_meta.subsurface_params.z, world_scale);
   out.world_pos = quad_world;
-  out.ray_o_n = (inv_rot * to_cam) / max(world_radius, 1e-5);
-  out.ray_p_n = (inv_rot * quad_offset_world) / max(world_radius, 1e-5);
   return out;
 }
 
@@ -1159,74 +1145,70 @@ fn fs_impostor_vis(in: VsOut) -> VisFsOut {
   let cell_res = in.frame2_mip.w;
   let mip_lod = in.frame2_mip.z;
   let imp_meta = impostor_metas[in.layer_index];
-  let cutoff = max(imp_meta.grid.w, imp_view.viewport_params.z);
-  let w = in.weights;
+  // 2x2 SSAA produces fractional coverage (0.25/0.50/0.75/1.0); clamping the floor to 0.44
+  // rejects 1/4-subpixel fringes so lacy birch/oak gaps stay crisp instead of puffing out.
+  let cutoff = max(max(imp_meta.grid.w, 0.44), imp_view.viewport_params.z);
+  let w_raw = in.weights;
+  // High-exponent C1 sharpening preserves crisp dominant-view leaf clusters instead of
+  // triple-smearing neighboring cells into blurry pixel mud while avoiding hard view-popping.
+  let wp = pow(max(w_raw, vec3f(0.0)), vec3f(5.5));
+  let w = wp / max(wp.x + wp.y + wp.z, 1e-5);
   let cam_pos = imp_view.camera_pos_exposure.xyz;
 
-  var dom_frame = in.frame01.xy;
-  var dom_uv = in.uv01.xy;
-  if (w.y >= w.x && w.y >= w.z) {
-    dom_frame = in.frame01.zw;
-    dom_uv = in.uv01.zw;
-  } else if (w.z >= w.x && w.z >= w.y) {
-    dom_frame = in.frame2_mip.xy;
-    dom_uv = in.uv2_rad.xy;
-  }
-
   let depth_scale = in.par2_scale.z * imp_view.viewport_params.w;
-  var p_world = in.world_pos;
   var depth_norm = 0.5;
-  var marched = false;
 
-  if (mip_lod >= 2.2) {
-    // Distant impostor (< 28 px): 1-frame dominant alpha-first reject (1 texture tap on sky corners!)
+  if (mip_lod >= 2.5) {
+    // Ultra-distant impostor (< 22 px): 1-frame dominant alpha-first reject
+    var dom_frame = in.frame01.xy;
+    var dom_uv = in.uv01.xy;
+    if (w_raw.y >= w_raw.x && w_raw.y >= w_raw.z) {
+      dom_frame = in.frame01.zw;
+      dom_uv = in.uv01.zw;
+    } else if (w_raw.z >= w_raw.x && w_raw.z >= w_raw.y) {
+      dom_frame = in.frame2_mip.xy;
+      dom_uv = in.uv2_rad.xy;
+    }
     let uv = impostor_atlas_uv(dom_frame, dom_uv, grid_n, cell_res, mip_lod);
     let a = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv, layer, mip_lod).a;
     if (a < cutoff) {
       discard;
     }
     depth_norm = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv, layer, mip_lod).w;
-  } else if (mip_lod < 0.85 && depth_scale > 0.01) {
-    // Close / near-mid impostor (> ~72 px): adaptive volumetric depth-shell ray-marching
-    // inside the bounding sphere with 4-step binary surface refinement.
-    let d_n = normalize(in.ray_p_n - in.ray_o_n);
-    let hit = impostor_march_sphere(in.ray_o_n, d_n, dom_frame, grid_n, cell_res, mip_lod, layer, cutoff);
-    if (!hit.hit) {
-      discard;
-    }
-    let ray_world_dir = normalize(in.world_pos - cam_pos);
-    p_world = cam_pos + ray_world_dir * (hit.t * in.uv2_rad.z);
-    marched = true;
   } else {
-    // Mid-distance impostor (28..50 px): alpha-first 3-frame reject before depth fetch
-    let uv0 = impostor_atlas_uv(in.frame01.xy, in.uv01.xy, grid_n, cell_res, mip_lod);
-    let uv1 = impostor_atlas_uv(in.frame01.zw, in.uv01.zw, grid_n, cell_res, mip_lod);
-    let uv2 = impostor_atlas_uv(in.frame2_mip.xy, in.uv2_rad.xy, grid_n, cell_res, mip_lod);
+    // Unified C1-continuous depth-parallax aligned 3-frame silhouette & depth (0 snapping, 0 ghosting!)
     var a0 = 0.0;
     var a1 = 0.0;
     var a2 = 0.0;
-    if (w.x > 0.01) { a0 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv0, layer, mip_lod).a; }
-    if (w.y > 0.01) { a1 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv1, layer, mip_lod).a; }
-    if (w.z > 0.01) { a2 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv2, layer, mip_lod).a; }
+    var d0 = 0.5;
+    var d1 = 0.5;
+    var d2 = 0.5;
+    if (w.x > 0.01) {
+      let uv0 = impostor_parallax_uv(in.frame01.xy, in.uv01.xy, in.par01.xy, grid_n, cell_res, mip_lod, layer, depth_scale);
+      a0 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv0, layer, mip_lod).a;
+      if (a0 > 0.02) { d0 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv0, layer, mip_lod).w; }
+    }
+    if (w.y > 0.01) {
+      let uv1 = impostor_parallax_uv(in.frame01.zw, in.uv01.zw, in.par01.zw, grid_n, cell_res, mip_lod, layer, depth_scale);
+      a1 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv1, layer, mip_lod).a;
+      if (a1 > 0.02) { d1 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv1, layer, mip_lod).w; }
+    }
+    if (w.z > 0.01) {
+      let uv2 = impostor_parallax_uv(in.frame2_mip.xy, in.uv2_rad.xy, in.par2_scale.xy, grid_n, cell_res, mip_lod, layer, depth_scale);
+      a2 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv2, layer, mip_lod).a;
+      if (a2 > 0.02) { d2 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv2, layer, mip_lod).w; }
+    }
     let alpha = a0 * w.x + a1 * w.y + a2 * w.z;
     if (alpha < cutoff) {
       discard;
     }
-    var d0 = 0.5;
-    var d1 = 0.5;
-    var d2 = 0.5;
-    if (w.x > 0.01) { d0 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv0, layer, mip_lod).w; }
-    if (w.y > 0.01) { d1 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv1, layer, mip_lod).w; }
-    if (w.z > 0.01) { d2 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv2, layer, mip_lod).w; }
     let cw = vec3f(w.x * max(a0, 1e-4), w.y * max(a1, 1e-4), w.z * max(a2, 1e-4));
     let bw = cw / max(cw.x + cw.y + cw.z, 1e-5);
     depth_norm = saturate(d0 * bw.x + d1 * bw.y + d2 * bw.z);
   }
 
-  if (!marched) {
-    let view_dir = normalize(cam_pos - in.world_pos);
-    p_world = in.world_pos + view_dir * ((0.5 - depth_norm) * (2.0 * in.uv2_rad.z));
-  }
+  let view_dir = normalize(cam_pos - in.world_pos);
+  let p_world = in.world_pos + view_dir * ((0.5 - depth_norm) * (2.0 * in.uv2_rad.z));
   let clip = imp_view.view_projection * vec4f(p_world, 1.0);
   var out: VisFsOut;
   out.depth = clamp(clip.z / max(clip.w, 1e-6), 0.0, 1.0);
@@ -1267,6 +1249,7 @@ ${FOLIAGE_OPTICS_COMMON_WGSL}
 ${lightingCore}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
+${NATIVE_DIFFUSE_AO_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${useTemporal ? `${PRIMARY_SURFACE_MOTION_WGSL}\n${TEMPORAL_SEED_CODEC_WGSL}` : ""}
@@ -1316,6 +1299,8 @@ ${
     : ""
 }
 @group(2) @binding(8) var impostor_canopy_vis: texture_2d_array<f32>;
+
+${IMPOSTOR_PARALLAX_UV_WGSL}
 
 @compute @workgroup_size(8, 8)
 fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
@@ -1405,32 +1390,9 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
 
   let depth_scale = imp_meta.subsurface_params.z * imp_view.viewport_params.w;
   let layer_i32 = i32(layer);
-  var uv0_p = impostor_atlas_uv(f0, vp0.xy, grid_n, cell_res, mip_lod);
-  var uv1_p = impostor_atlas_uv(f1, vp1.xy, grid_n, cell_res, mip_lod);
-  var uv2_p = impostor_atlas_uv(f2, vp2.xy, grid_n, cell_res, mip_lod);
-  var marched_hit = false;
+  let wp = pow(max(w, vec3f(0.0)), vec3f(5.5));
+  let ws = wp / max(wp.x + wp.y + wp.z, 1e-5);
   var p_world = quad_world;
-
-  // R4: Reconstruct exact marched surface position directly from Scope 329 reverse-Z depth
-  // instead of re-executing the volumetric sphere march a second time.
-  if (mip_lod < 0.85 && depth_scale > 0.01) {
-    let z_ndc = textureLoad(impostor_depth, pixel_i, 0);
-    if (z_ndc > 0.0) {
-      let clip_hit = imp_view.inverse_view_projection * vec4f(ndc, z_ndc, 1.0);
-      let hit_world = clip_hit.xyz / max(abs(clip_hit.w), 1e-6);
-      let hit_n_raw = (inv_rot * (hit_world - world_center)) / max(world_radius, 1e-5);
-      let hit_n_len = length(hit_n_raw);
-      let p_n = select(hit_n_raw, hit_n_raw / hit_n_len, hit_n_len > 1.02);
-      marched_hit = true;
-      p_world = hit_world;
-      let u0 = vec2f(dot(p_n, b0.right) * 0.5 + 0.5, 0.5 - dot(p_n, b0.up) * 0.5);
-      let u1 = vec2f(dot(p_n, b1.right) * 0.5 + 0.5, 0.5 - dot(p_n, b1.up) * 0.5);
-      let u2 = vec2f(dot(p_n, b2.right) * 0.5 + 0.5, 0.5 - dot(p_n, b2.up) * 0.5);
-      uv0_p = impostor_atlas_uv(f0, u0, grid_n, cell_res, mip_lod);
-      uv1_p = impostor_atlas_uv(f1, u1, grid_n, cell_res, mip_lod);
-      uv2_p = impostor_atlas_uv(f2, u2, grid_n, cell_res, mip_lod);
-    }
-  }
 
   var srgb_alb = vec3f(0.0);
   var obj_n_raw = vec3f(0.0, 1.0, 0.0);
@@ -1438,14 +1400,18 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   var orm = vec4f(1.0, 0.7, 0.0, 0.0);
   var canopy_vis = vec4f(1.0, 1.0, 1.0, 0.5);
 
-  if (mip_lod >= 2.2) {
-    // Distant impostor (< 28 px): match Scope 329 dominant-frame 1x lookup (4 taps instead of 12).
-    var dom_uv_p = uv0_p;
+  if (mip_lod >= 2.5) {
+    // Ultra-distant impostor (< 22 px): match Scope 329 dominant-frame 1x lookup
+    var dom_f = f0;
+    var dom_u = vp0.xy;
     if (w.y >= w.x && w.y >= w.z) {
-      dom_uv_p = uv1_p;
+      dom_f = f1;
+      dom_u = vp1.xy;
     } else if (w.z >= w.x && w.z >= w.y) {
-      dom_uv_p = uv2_p;
+      dom_f = f2;
+      dom_u = vp2.xy;
     }
+    let dom_uv_p = impostor_atlas_uv(dom_f, dom_u, grid_n, cell_res, mip_lod);
     let a_dom = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
     let nd_dom = textureSampleLevel(impostor_normal_depth, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
     orm = textureSampleLevel(impostor_orm_sss, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
@@ -1454,6 +1420,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     obj_n_raw = nd_dom.xyz * 2.0 - vec3f(1.0);
     depth_norm = saturate(nd_dom.w);
   } else {
+    // Match Scope 329 exact 2-step depth-parallax aligned 3-frame sampling with sharpened C1 weights
     var a0 = vec4f(0.0);
     var a1 = vec4f(0.0);
     var a2 = vec4f(0.0);
@@ -1466,25 +1433,28 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     var v0 = vec4f(1.0, 1.0, 1.0, 0.5);
     var v1 = vec4f(1.0, 1.0, 1.0, 0.5);
     var v2 = vec4f(1.0, 1.0, 1.0, 0.5);
-    if (w.x > 0.01) {
+    if (ws.x > 0.01) {
+      let uv0_p = impostor_parallax_uv(f0, vp0.xy, vp0.zw, grid_n, cell_res, mip_lod, layer_i32, depth_scale);
       a0 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv0_p, layer_i32, mip_lod);
       nd0 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv0_p, layer_i32, mip_lod);
       o0 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv0_p, layer_i32, mip_lod);
       v0 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv0_p, layer_i32, mip_lod);
     }
-    if (w.y > 0.01) {
+    if (ws.y > 0.01) {
+      let uv1_p = impostor_parallax_uv(f1, vp1.xy, vp1.zw, grid_n, cell_res, mip_lod, layer_i32, depth_scale);
       a1 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv1_p, layer_i32, mip_lod);
       nd1 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv1_p, layer_i32, mip_lod);
       o1 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv1_p, layer_i32, mip_lod);
       v1 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv1_p, layer_i32, mip_lod);
     }
-    if (w.z > 0.01) {
+    if (ws.z > 0.01) {
+      let uv2_p = impostor_parallax_uv(f2, vp2.xy, vp2.zw, grid_n, cell_res, mip_lod, layer_i32, depth_scale);
       a2 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv2_p, layer_i32, mip_lod);
       nd2 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv2_p, layer_i32, mip_lod);
       o2 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv2_p, layer_i32, mip_lod);
       v2 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv2_p, layer_i32, mip_lod);
     }
-    let cw = vec3f(w.x * max(a0.a, 1e-4), w.y * max(a1.a, 1e-4), w.z * max(a2.a, 1e-4));
+    let cw = vec3f(ws.x * max(a0.a, 1e-4), ws.y * max(a1.a, 1e-4), ws.z * max(a2.a, 1e-4));
     let bw = cw / max(cw.x + cw.y + cw.z, 1e-5);
 
     srgb_alb = a0.rgb * bw.x + a1.rgb * bw.y + a2.rgb * bw.z;
@@ -1501,9 +1471,12 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let obj_n_len = length(obj_n_raw);
   let obj_normal = select(vec3f(0.0, 1.0, 0.0), obj_n_raw / obj_n_len, obj_n_len > 1e-4);
 
-  let world_normal = normalize(r_mat * obj_normal);
   let view_dir = -ray_dir_world;
-  if (!marched_hit) {
+  let d_hw = textureLoad(impostor_depth, pixel_i, 0);
+  if (d_hw > 1e-6) {
+    let p_clip = imp_view.inverse_view_projection * vec4f(ndc, d_hw, 1.0);
+    p_world = p_clip.xyz / max(abs(p_clip.w), 1e-6);
+  } else {
     p_world = quad_world + view_dir * ((0.5 - depth_norm) * (2.0 * world_radius));
   }
 
@@ -1517,6 +1490,26 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let trans_weight = saturate(orm.w * imp_meta.subsurface_color.w);
   let is_foliage = trans_weight > 0.01;
 
+  // Normalized 3D position inside prototype bounding sphere [-1, 1]^3.
+  let rel_obj_n = (inv_rot * (p_world - world_center)) / max(world_radius, 1e-4);
+  // Exact 1:1 parity with 3D foliage_optics.ts (18% outward crown normal transfer keeps
+  // real branch-clump light/shadow relief instead of smoothing crowns into spherical clay balls).
+  let crown_vec = rel_obj_n - vec3f(0.0, -0.10, 0.0);
+  let crown_len = length(crown_vec);
+  let clump_h = foliage_value_noise_3d_pair(rel_obj_n * 7.2 + vec3f(3.1, -1.7, 7.4)) - vec2f(0.5);
+  let clump_jitter = vec3f(clump_h.x, (clump_h.x + clump_h.y) * 0.35, clump_h.y) * 0.38;
+  let macro_obj_n = select(
+    vec3f(0.0, 1.0, 0.0),
+    normalize(crown_vec / max(crown_len, 1e-4) + vec3f(0.0, 0.14, 0.0) + clump_jitter),
+    crown_len > 1e-3
+  );
+  let fused_obj_n = select(
+    obj_normal,
+    normalize(mix(obj_normal, macro_obj_n, 0.18)),
+    is_foliage
+  );
+  let world_normal = normalize(r_mat * fused_obj_n);
+
   // Front-hemisphere normal safety for double-sided foliage prevents inverted/grazing
   // crown texels from triggering F90 mirror sky-reflection whiteouts.
   let raw_ndv = dot(world_normal, view_dir);
@@ -1529,23 +1522,30 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   );
 
   // Aggregate canopy microflake roughness (Toksvig / SGGX normal-variance broadening):
-  // each impostor texel integrates dozens of randomly oriented 3D leaves and undersides,
-  // preventing smooth dome-averaged crowns from blasting white plastic GGX sun glint.
-  let spread_var = (1.0 - normal_spread) * 0.65 + 0.28;
-  let canopy_roughness = sqrt(clamp(raw_roughness * raw_roughness + spread_var, 0.56, 0.88));
+  // preserves subtle sunlit cuticle micro-glint while preventing mirror plastic glare.
+  let spread_var = (1.0 - normal_spread) * 0.52 + 0.18;
+  let canopy_roughness = sqrt(clamp(raw_roughness * raw_roughness + spread_var, 0.42, 0.86));
   let roughness = select(raw_roughness, canopy_roughness, is_foliage);
 
-  // Per-tree botanical color variation keyed to quantized root XZ (bit-exact with NativeSurface).
+  // Regional grove + per-tree + per-clump botanical color variation (bit-exact with NativeSurface).
+  var tree_tint = vec3f(1.0);
   if (is_foliage) {
-    let tree_seed = foliage_world_seed(vec2f(m[3].x, m[3].z));
-    albedo *= foliage_instance_tint(tree_seed);
+    let tree_origin_xz = vec2f(m[3].x, m[3].z);
+    let tree_seed = foliage_world_seed(tree_origin_xz);
+    tree_tint = foliage_grove_tint(tree_origin_xz, tree_seed);
+    let leaf_tint = foliage_leaf_micro_tint(rel_obj_n * world_radius);
+    albedo *= tree_tint * leaf_tint;
   }
 
-  // Combine baked 64-ray canopy AO & upward sky visibility to match NativeSurface + XeGTAO depth.
-  let foliage_ao = orm.x * mix(0.24, 0.86, sky_vis) * mix(0.68, 1.0, canopy_ao);
-  let ao = saturate(select(orm.x, foliage_ao, is_foliage));
+  // Exact 1:1 parity with 3D foliage_optics.ts deep botanical interior shadow cavities
+  // (0.24 crown_ao / 0.32 sky_vis restores crisp dark branch pockets instead of flat pastel balls).
+  let crown_ao = mix(0.24, 1.0, pow(canopy_ao, 1.15));
+  let crown_sky = mix(0.32, 1.0, sky_vis);
+  let trunk_ao = mix(0.60, 1.0, canopy_ao);
+  let ground_contact = mix(0.45, 1.0, smoothstep(-0.98, -0.32, rel_obj_n.y));
+  let ao = saturate(select(orm.x * trunk_ao, crown_ao * crown_sky, is_foliage) * ground_contact);
   let diffuse_color = albedo * (1.0 - metallic);
-  let dielectric_f0 = select(0.04, 0.022, is_foliage);
+  let dielectric_f0 = select(0.04, 0.024, is_foliage);
   let spec_f0 = mix(vec3f(dielectric_f0), albedo, metallic);
 
   let no_v = select(saturate(shade_ndv), max(shade_ndv, 0.14), is_foliage);
@@ -1556,9 +1556,11 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = select(1.0, 0.32, is_foliage);
+  mat.specularF90 = select(1.0, 0.42, is_foliage);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
+  // Exact 1:1 translucency parity with StandardAppearanceGraph.ts:107 + foliage_optics.ts:384
+  // (StandardAppearanceGraph multiplies translucency_color * baseColor; albedo already includes tree_tint).
   mat.translucency = albedo * imp_meta.subsurface_color.rgb;
   mat.translucencyWeight = trans_weight;
   mat.subsurfacePower = max(imp_meta.subsurface_params.x, 0.5);
@@ -1605,30 +1607,83 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
         inc.color = vec3f(1.0);
         inc.radius = 0.0;
         inc.distance = 0.0;
-        let bias_dir = normalize(shade_normal + sun_dir + vec3f(1e-5));
-        let shadow_pos = p_world + bias_dir * min(world_radius * 0.08, 0.45);
-        sun_vis = vsm_sample_directional(shadow_pos, shade_normal, inc, id.xy);
+        let vsm_bias = select(min(world_radius * 0.025, 0.10), min(world_radius * 0.05, 0.24), is_foliage);
+        let shadow_pos = p_world + sun_dir * vsm_bias;
+        sun_vis = vsm_sample_directional(shadow_pos, select(shade_normal, sun_dir, is_foliage), inc, id.xy);
       }`
           : ""
       }
-      if (ao < 0.999) {
-        // Match NativeSurface micro-shadowing + true 64-ray crown internal self-shadowing.
-        let micro_aperture = inverseSqrt(1.0000001 - ao);
-        let micro_vis = clamp((saturate(dot(shade_normal, sun_dir)) + 0.1) * micro_aperture, 0.0, 1.0);
-        let crown_self_vis = select(1.0, mix(0.22, 0.92, canopy_ao * canopy_ao), is_foliage);
-        sun_vis = min(sun_vis, micro_vis) * crown_self_vis;
+      // Crisp 3-tap PCF directional canopy self-shadowing from the sun-facing octahedral cell:
+      // casts true dappled canopy shadows onto lower boughs AND trunks (matching 3D VSM self-shadowing).
+      var sun_self_shadow = 1.0;
+      let sun_dir_obj = normalize(inv_rot * sun_dir);
+      if (sun_dir_obj.y > 0.02) {
+        let sg = clamp(octa_hemi_encode(sun_dir_obj) * max_idx, vec2f(0.0), vec2f(max_idx));
+        let s_cell = round(sg);
+        let sb = impostor_frame_basis(octa_hemi_decode(s_cell / max_idx));
+        let su = dot(rel_obj_n, sb.right) * 0.5 + 0.5;
+        let sv = 0.5 - dot(rel_obj_n, sb.up) * 0.5;
+        let sz = 0.5 - dot(rel_obj_n, sb.dir) * 0.5;
+        if (su >= 0.0 && su <= 1.0 && sv >= 0.0 && sv <= 1.0) {
+          let sun_mip = max(mip_lod, 0.25);
+          let dt = 1.25 / max(cell_res, 32.0);
+          let self_bias = select(0.010, 0.014, is_foliage);
+          let self_floor = select(0.0, 0.0, is_foliage);
+          var offs = array<vec2f, 3>(
+            vec2f(0.0, 0.0),
+            vec2f(dt, dt * 0.45),
+            vec2f(-dt * 0.6, -dt * 0.8)
+          );
+          var acc_vis = 0.0;
+          for (var ti = 0u; ti < 3u; ti = ti + 1u) {
+            let suv = clamp(vec2f(su, sv) + offs[ti], vec2f(0.0), vec2f(1.0));
+            let sun_auv = impostor_atlas_uv(s_cell, suv, grid_n, cell_res, sun_mip);
+            let occ_a = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, sun_auv, layer_i32, sun_mip).a;
+            let occ_z = textureSampleLevel(impostor_normal_depth, impostor_sampler, sun_auv, layer_i32, sun_mip).w;
+            var tap_vis = 1.0;
+            if (occ_a > 0.22 && occ_z < sz - self_bias) {
+              let pen = sz - occ_z - self_bias;
+              let beer = exp(-pen * 26.0 * saturate(occ_a * 1.5));
+              tap_vis = select(mix(self_floor, 1.0, beer), 0.0, beer < 0.04);
+            }
+            acc_vis += tap_vis;
+          }
+          sun_self_shadow = acc_vis * (1.0 / 3.0);
+          if (sun_self_shadow < 0.03) {
+            sun_self_shadow = 0.0;
+          }
+        }
       }
-      apply_direct_physical_visible(sun_irr, sun_vis, response, &reflected);
+      if (ao < 0.999) {
+        // Exact 1:1 parity with native_surface_lighting.ts: backlit translucent foliage uses abs(N.L)
+        // for micro-aperture so sunlit reverse-facing leaves transmit SSS instead of crushing to 12%.
+        let micro_aperture = inverseSqrt(1.0000001 - ao);
+        let ndl_micro = select(saturate(dot(shade_normal, sun_dir)), abs(dot(shade_normal, sun_dir)), is_foliage);
+        let micro_vis = clamp((ndl_micro + 0.1) * micro_aperture, 0.0, 1.0);
+        sun_vis = min(sun_vis, micro_vis) * sun_self_shadow;
+      } else {
+        sun_vis *= sun_self_shadow;
+      }
+      // Exact 1:1 parity with 3D native_surface.ts: evaluate direct BRDF/SSS with geometric shadow
+      // visibility ONLY, then carve deep sunlit-vs-shaded interior crown contrast via canopy_ao.
+      let crown_self_vis = select(1.0, mix(0.26, 1.0, canopy_ao), is_foliage);
+      var sun_reflected = ReflectedLight(vec3f(0.0), vec3f(0.0));
+      apply_direct_physical_visible(sun_irr, sun_vis, response, &sun_reflected);
+      reflected.diffuse += sun_reflected.diffuse * crown_self_vis;
+      reflected.specular += sun_reflected.specular * crown_self_vis;
       if (is_foliage) {
-        // Normal-spread diffuse softening for sub-pixel foliage clusters (SmartImposter/SGGX):
-        // applies strictly to the Lambertian diffuse lobe so GGX V_Smith stays exact & finite!
-        let ndl_raw = dot(shade_normal, sun_dir);
-        let ndl_soft = foliage_spread_ndl(ndl_raw, normal_spread);
-        let diff_delta = (ndl_soft - response.no_l) * sun_vis * RECIPROCAL_PI;
-        reflected.diffuse = max(reflected.diffuse + sun_irr * mat.diffuse * diff_delta, vec3f(0.0));
+        // Restrained sub-pixel wrap only for very far mips so mid/far mountain forests retain
+        // deep dramatic shadow contrast instead of washing out into flat light-green blobs.
+        let dist_wrap = smoothstep(1.2, 3.0, mip_lod) * (1.0 - normal_spread) * 0.12;
+        if (dist_wrap > 0.005) {
+          let ndl_raw = dot(shade_normal, sun_dir);
+          let ndl_soft = mix(response.no_l, clamp(0.02 + 0.52 * ndl_raw, 0.0, 0.72), dist_wrap);
+          let diff_delta = (ndl_soft - response.no_l) * sun_vis * crown_self_vis * RECIPROCAL_PI;
+          reflected.diffuse = max(reflected.diffuse + sun_irr * mat.diffuse * diff_delta, vec3f(0.0));
+        }
         // Subtle albedo-tinted grazing crown rim sheen (broadened roughness prevents white glare).
         let sheen = foliage_crown_fresnel_sheen(shade_normal, view_dir, sun_dir, roughness, dielectric_f0);
-        reflected.specular += sun_irr * sun_vis * canopy_ao * sheen * (albedo * 0.45);
+        reflected.specular += sun_irr * sun_vis * crown_self_vis * canopy_ao * sheen * (albedo * 0.52);
       }
     }
   }`
@@ -1644,13 +1699,15 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, ibl_dir, 0u);
   let refl_dir = reflect(-view_dir, refl_normal);
   let rad_env = sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness);
-  var indirect_diffuse = irr_env * diffuse_color * RECIPROCAL_PI * ao;
+  let diffuse_ao = native_diffuse_multi_bounce(ao, diffuse_color);
+  var indirect_diffuse = irr_env * diffuse_color * RECIPROCAL_PI * diffuse_ao;
   if (trans_weight > 0.0) {
     let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -shade_normal, 0u);
     let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
     let view_dep = sample_native_environment_atlas(environment_specular, environment_sampler, -view_dir, back_rough);
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
-    indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
+    let sss_vis = mix(0.42, 1.0, ao);
+    indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * sss_vis;
   }
   let spec_ao = eengine_specular_ao_lagarde(no_v, ao, roughness);
   let spec_dfg = select(
@@ -1659,7 +1716,13 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     is_foliage
   );
   let indirect_specular = rad_env * spec_dfg * spec_ao;
-  let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
+  let opt_flags = u32(round(imp_view.options.z));
+  let has_prev_cam = (opt_flags & 1u) != 0u;
+  let debug_overlay = (opt_flags & 2u) != 0u;
+  var linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
+  if (debug_overlay) {
+    linear_rgb = mix(linear_rgb, vec3f(0.06, 0.78, 1.35), 0.56);
+  }
   let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * imp_view.camera_pos_exposure.w;
 
   textureStore(out_hdr, pixel_i, vec4f(rec2020, 1.0));
@@ -1675,7 +1738,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
       imp_view.view_matrix,
       imp_view.previous_view,
       imp_view.previous_projection,
-      imp_view.options.z > 0.5 && eengine_instance_motion_valid(instance)
+      has_prev_cam && eengine_instance_motion_valid(instance)
     );
     let packed_seed = pack_temporal_seed(select(vec2f(0.0), pm.motion, pm.valid), pm.expected_depth);
     textureStore(out_seed, pixel_i, vec4u(packed_seed, 0u, 0u));
@@ -1687,3 +1750,330 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 }
+
+/**
+ * GPU-driven Impostor VSM shadow page culling compute shader.
+ * Tests active HasImpostor master tree instances against only this frame's static-dirty
+ * VSM pages (cached in workgroup shared memory) and emits bounded (instance_slot, page_index)
+ * pairs for single-pass sun-aligned depth rasterization into VSM staticAtlasDepth / atlasDepth.
+ */
+export const IMPOSTOR_VSM_SHADOW_CULL_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${OCTAHEDRAL_IMPOSTOR_MATH_WGSL}
+${VSM_PAGE_WORK_WGSL}
+${VSM_GEOMETRY_CONSTANTS_WGSL}
+${IMPOSTOR_COMMON_STRUCTS_WGSL}
+
+struct ImpostorVsmShadowConfig {
+  // xyz: camera world pos, w: alphaTestedShadowMaxDistance (meters; 0 = unbounded 3D foliage shadows)
+  cam_pos_max_at_dist: vec4f,
+  // x: instanceCount, y: maxPairs, z: separatedMode (1 = skip DYNAMIC_ONLY pages), w: reserved
+  counts: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> constants: VsmGeometryConstants;
+@group(0) @binding(1) var<uniform> shadow_cfg: ImpostorVsmShadowConfig;
+@group(0) @binding(2) var<storage, read> allocation: VsmAllocation;
+@group(0) @binding(3) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+@group(0) @binding(4) var<storage, read> geometry_to_impostor: array<i32>;
+@group(0) @binding(5) var<storage, read> impostor_metas: array<OctahedralImpostorMeta>;
+@group(0) @binding(6) var<storage, read_write> shadow_pairs: array<vec2u>;
+@group(0) @binding(7) var<storage, read_write> shadow_indirect: array<atomic<u32>>;
+
+var<workgroup> wg_page_count: atomic<u32>;
+var<workgroup> wg_page_indices: array<u32, 64>;
+var<workgroup> wg_page_rects: array<vec4f, 64>;
+var<workgroup> wg_page_texel: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn cull_shadow_pairs(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let written = min(allocation.written, constants.control.w);
+  if (written == 0u) {
+    return;
+  }
+
+  let slot = gid.x;
+  var has_tree = false;
+  var is_forced_imp = false;
+  var light_xy = vec2f(0.0);
+  var world_radius = 0.0;
+  var cam_dist = 0.0;
+
+  if (slot < shadow_cfg.counts.x && slot < arrayLength(&source_instances)) {
+    let instance = source_instances[slot];
+    let want_flags = ${GPU_INSTANCE_FLAGS.HasImpostor | GPU_INSTANCE_FLAGS.CastsShadow}u;
+    let skip_flags = ${GPU_INSTANCE_FLAGS.ImpostorProxyFollower | GPU_INSTANCE_FLAGS.DisableImpostorSwitch}u;
+    if (
+      eengine_instance_active(instance) &&
+      (instance.flags & want_flags) == want_flags &&
+      (instance.flags & skip_flags) == 0u
+    ) {
+      let geom_idx = instance.geometry_record_index;
+      if (geom_idx < arrayLength(&geometry_to_impostor)) {
+        let layer_i = geometry_to_impostor[geom_idx];
+        if (layer_i >= 0 && u32(layer_i) < arrayLength(&impostor_metas)) {
+          let imp_meta = impostor_metas[u32(layer_i)];
+          let m = eengine_instance_current_object_to_world(instance);
+          let sx = length(m[0].xyz);
+          let sy = length(m[1].xyz);
+          let sz = length(m[2].xyz);
+          let world_scale = max(max(sx, sy), max(sz, 1e-5));
+          let world_center = (m * vec4f(imp_meta.sphere.xyz, 1.0)).xyz;
+          world_radius = imp_meta.sphere.w * world_scale;
+          if (world_radius > 0.25) {
+            light_xy = (constants.light_view * vec4f(world_center, 1.0)).xy;
+            cam_dist = max(length(world_center - shadow_cfg.cam_pos_max_at_dist.xyz) - world_radius, 0.0);
+            is_forced_imp = (instance.flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u;
+            has_tree = true;
+          }
+        }
+      }
+    }
+  }
+
+  let page_px = max(f32(constants.dimensions.y), 1.0);
+  let border_ratio = f32(constants.dimensions.z) / page_px;
+  let max_at_dist = shadow_cfg.cam_pos_max_at_dist.w;
+  let max_pairs = min(shadow_cfg.counts.y, arrayLength(&shadow_pairs));
+  let skip_dyn_only = shadow_cfg.counts.z != 0u;
+
+  var page_base = 0u;
+  while (page_base < written) {
+    if (lid == 0u) {
+      atomicStore(&wg_page_count, 0u);
+    }
+    workgroupBarrier();
+
+    let rec_idx = page_base + lid;
+    if (rec_idx < written) {
+      let rec = allocation.records[rec_idx];
+      let valid_static =
+        rec.generation == constants.control.x &&
+        (rec.flags & 2u) != 0u &&
+        rec.slot < constants.control.w &&
+        (!skip_dyn_only || (rec.flags & ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u) == 0u);
+      if (valid_static) {
+        let dst = atomicAdd(&wg_page_count, 1u);
+        if (dst < 64u) {
+          let gutter = rec.cell * border_ratio;
+          wg_page_indices[dst] = rec_idx;
+          wg_page_rects[dst] = vec4f(
+            vec2f(rec.world) * rec.cell - vec2f(gutter),
+            vec2f(rec.world + vec2i(1)) * rec.cell + vec2f(gutter)
+          );
+          wg_page_texel[dst] = rec.cell / page_px;
+        }
+      }
+    }
+    workgroupBarrier();
+
+    let batch_pages = min(atomicLoad(&wg_page_count), 64u);
+    if (has_tree && batch_pages > 0u) {
+      let diam = world_radius * 2.0;
+      for (var i = 0u; i < batch_pages; i++) {
+        let texel = wg_page_texel[i];
+        // Skip sub-texel distant trees that cannot resolve on ultra-coarse guard pages.
+        if (diam < texel * 0.75) {
+          continue;
+        }
+        // Seamless 3D-to-Impostor VSM shadow handoff:
+        // fine pages within alphaTestedShadowMaxDistance use 3D foliage triangles;
+        // beyond alphaTestedShadowMaxDistance OR on coarse >= 35cm/texel pages, Impostors cast shadows.
+        let use_impostor_shadow = is_forced_imp || (max_at_dist > 0.0 && cam_dist > max_at_dist) || (texel >= 0.35);
+        if (!use_impostor_shadow) {
+          continue;
+        }
+        let rect = wg_page_rects[i];
+        if (
+          light_xy.x + world_radius >= rect.x &&
+          light_xy.x - world_radius <= rect.z &&
+          light_xy.y + world_radius >= rect.y &&
+          light_xy.y - world_radius <= rect.w
+        ) {
+          let out_idx = atomicAdd(&shadow_indirect[1], 1u);
+          if (out_idx < max_pairs) {
+            shadow_pairs[out_idx] = vec2u(slot, wg_page_indices[i]);
+          }
+        }
+      }
+    }
+    workgroupBarrier();
+    page_base += 64u;
+  }
+}
+
+@compute @workgroup_size(1)
+fn clamp_shadow_args() {
+  let max_pairs = min(shadow_cfg.counts.y, arrayLength(&shadow_pairs));
+  let emitted = atomicLoad(&shadow_indirect[1]);
+  atomicStore(&shadow_indirect[0], 18u);
+  atomicStore(&shadow_indirect[1], min(emitted, max_pairs));
+  atomicStore(&shadow_indirect[2], 0u);
+  atomicStore(&shadow_indirect[3], 0u);
+  atomicStore(&shadow_indirect[4], 0u);
+}
+`;
+
+/**
+ * Single-pass depth-only sun-aligned Octahedral Impostor VSM shadow caster shader.
+ * Projects each (tree_slot, dirty_page) pair as a tight 8-vertex circumscribed octagon
+ * aligned to the sun's nearest octahedral cell, strictly page-confined to the physical
+ * VSM tile + PCF gutter border, writing exact 1-tap alpha-tested reverse-Z surface depth.
+ */
+export const IMPOSTOR_VSM_SHADOW_RASTER_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${OCTAHEDRAL_IMPOSTOR_MATH_WGSL}
+${VSM_PAGE_WORK_WGSL}
+${VSM_GEOMETRY_CONSTANTS_WGSL}
+${IMPOSTOR_COMMON_STRUCTS_WGSL}
+
+@group(0) @binding(0) var<uniform> constants: VsmGeometryConstants;
+@group(0) @binding(1) var<storage, read> allocation: VsmAllocation;
+@group(0) @binding(2) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+@group(0) @binding(3) var<storage, read> geometry_to_impostor: array<i32>;
+@group(0) @binding(4) var<storage, read> impostor_metas: array<OctahedralImpostorMeta>;
+@group(0) @binding(5) var<storage, read> shadow_pairs: array<vec2u>;
+
+@group(1) @binding(0) var impostor_albedo_alpha: texture_2d_array<f32>;
+@group(1) @binding(1) var impostor_normal_depth: texture_2d_array<f32>;
+@group(1) @binding(2) var impostor_sampler: sampler;
+
+struct ShadowVsOut {
+  @builtin(position) clip_pos: vec4f,
+  @location(0) local_uv: vec2f,
+  @location(1) @interpolate(flat) layer_index: u32,
+  @location(2) @interpolate(flat) cell_grid: vec4f,
+  @location(3) @interpolate(flat) tile_bounds: vec4f,
+  @location(4) @interpolate(flat) depth_params: vec4f,
+}
+
+@vertex
+fn vs_impostor_vsm(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) inst_idx: u32
+) -> ShadowVsOut {
+  var out: ShadowVsOut;
+  out.clip_pos = vec4f(2.0, 2.0, 0.0, 1.0);
+  if (inst_idx >= arrayLength(&shadow_pairs)) {
+    return out;
+  }
+  let pair = shadow_pairs[inst_idx];
+  let slot = pair.x;
+  let rec_idx = pair.y;
+  if (slot >= arrayLength(&source_instances) || rec_idx >= constants.control.w) {
+    return out;
+  }
+  let rec = allocation.records[rec_idx];
+  let instance = source_instances[slot];
+  let geom_idx = instance.geometry_record_index;
+  if (geom_idx >= arrayLength(&geometry_to_impostor)) {
+    return out;
+  }
+  let layer_i = geometry_to_impostor[geom_idx];
+  if (layer_i < 0 || u32(layer_i) >= arrayLength(&impostor_metas)) {
+    return out;
+  }
+  let layer = u32(layer_i);
+  let imp_meta = impostor_metas[layer];
+
+  let m = eengine_instance_current_object_to_world(instance);
+  let sx = length(m[0].xyz);
+  let sy = length(m[1].xyz);
+  let sz = length(m[2].xyz);
+  let world_scale = max(max(sx, sy), max(sz, 1e-5));
+  let world_center = (m * vec4f(imp_meta.sphere.xyz, 1.0)).xyz;
+  let world_radius = imp_meta.sphere.w * world_scale;
+
+  let r0 = m[0].xyz / max(sx, 1e-6);
+  let r1 = m[1].xyz / max(sy, 1e-6);
+  let r2 = m[2].xyz / max(sz, 1e-6);
+  let r_mat = mat3x3f(r0, r1, r2);
+  let inv_rot = transpose(r_mat);
+
+  // Row 2 of light_view is travel = -sun_dir_world.
+  let travel_world = normalize(vec3f(
+    constants.light_view[0][2],
+    constants.light_view[1][2],
+    constants.light_view[2][2]
+  ));
+  let sun_dir_obj = normalize(inv_rot * (-travel_world));
+  let grid_n = imp_meta.grid.x;
+  let max_idx = max(grid_n - 1.0, 1.0);
+  let s_cell = round(clamp(octa_hemi_encode(sun_dir_obj) * max_idx, vec2f(0.0), vec2f(max_idx)));
+  let sb = impostor_frame_basis(octa_hemi_decode(s_cell / max_idx));
+
+  var oct_corners = array<vec2f, 8>(
+    vec2f(-0.422, -1.004),
+    vec2f( 0.422, -1.004),
+    vec2f( 1.004, -0.422),
+    vec2f( 1.004,  0.422),
+    vec2f( 0.422,  1.004),
+    vec2f(-0.422,  1.004),
+    vec2f(-1.004,  0.422),
+    vec2f(-1.004, -0.422)
+  );
+  let oct_c = oct_corners[vid & 7u];
+  let quad_world = world_center + (r_mat * (sb.right * oct_c.x + sb.up * oct_c.y)) * world_radius;
+  let light_pos = (constants.light_view * vec4f(quad_world, 1.0)).xyz;
+  let light_center = (constants.light_view * vec4f(world_center, 1.0)).xyz;
+
+  let page_px = f32(constants.dimensions.y);
+  let border_px = f32(constants.dimensions.z);
+  let atlas_px = f32(constants.dimensions.w);
+  let atlas_origin = vec2f(f32(rec.atlas_origin & 0xffffu), f32(rec.atlas_origin >> 16u));
+  let page_uv = light_pos.xy / rec.cell - vec2f(rec.world);
+  let texel = atlas_origin + page_uv * page_px;
+  let ndc_x = texel.x / atlas_px * 2.0 - 1.0;
+  let ndc_y = 1.0 - texel.y / atlas_px * 2.0;
+  let ndc_z = clamp((constants.depth_range.y - light_center.z) * constants.depth_range.z, 0.0, 1.0);
+
+  let texel_size = rec.cell / max(page_px, 1.0);
+  let cell_res = imp_meta.grid.y;
+  let proj_texels = (world_radius * 2.0) / max(texel_size, 1e-4);
+  let mip_lod = clamp(log2(max(cell_res / max(proj_texels, 1.0), 1.0)), 0.0, max(imp_meta.grid.z - 1.0, 0.0));
+
+  out.clip_pos = vec4f(ndc_x, ndc_y, ndc_z, 1.0);
+  out.local_uv = vec2f(oct_c.x * 0.5 + 0.5, 0.5 - oct_c.y * 0.5);
+  out.layer_index = layer;
+  out.cell_grid = vec4f(s_cell, grid_n, cell_res);
+  out.tile_bounds = vec4f(
+    atlas_origin.x - border_px,
+    atlas_origin.y - border_px,
+    atlas_origin.x + page_px + border_px,
+    atlas_origin.y + page_px + border_px
+  );
+  out.depth_params = vec4f(light_center.z, world_radius, max(imp_meta.grid.w, 0.42), mip_lod);
+  return out;
+}
+
+@fragment
+fn fs_impostor_vsm(in: ShadowVsOut) -> @builtin(frag_depth) f32 {
+  // Exact physical VSM tile + PCF gutter confinement (zero cross-page bleed).
+  if (
+    in.clip_pos.x < in.tile_bounds.x ||
+    in.clip_pos.x >= in.tile_bounds.z ||
+    in.clip_pos.y < in.tile_bounds.y ||
+    in.clip_pos.y >= in.tile_bounds.w
+  ) {
+    discard;
+  }
+  if (any(in.local_uv < vec2f(0.0)) || any(in.local_uv > vec2f(1.0))) {
+    discard;
+  }
+  let mip_lod = in.depth_params.w;
+  let auv = impostor_atlas_uv(in.cell_grid.xy, in.local_uv, in.cell_grid.z, in.cell_grid.w, mip_lod);
+  let layer = i32(in.layer_index);
+  let alpha = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, auv, layer, mip_lod).a;
+  if (alpha < in.depth_params.z) {
+    discard;
+  }
+  let z_lin = textureSampleLevel(impostor_normal_depth, impostor_sampler, auv, layer, mip_lod).w;
+  // Offset slightly behind outer leaf shell (+0.12*R) so coarse VSM pages never self-acne
+  // the tree's own sunlit crown while casting solid crisp shadows onto terrain & neighbors.
+  let light_z_surf = in.depth_params.x - (0.5 - z_lin) * (2.0 * in.depth_params.y) + in.depth_params.y * 0.12;
+  return clamp((constants.depth_range.y - light_z_surf) * constants.depth_range.z, 0.0, 1.0);
+}
+`;

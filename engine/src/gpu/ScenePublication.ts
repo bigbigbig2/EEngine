@@ -1003,6 +1003,12 @@ export class ScenePublication {
             (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0) |
             (impostorLayer !== undefined && primitive.impostorFollower
               ? GPU_INSTANCE_FLAGS.ImpostorProxyFollower
+              : 0) |
+            (impostorLayer !== undefined && primitive.impostorForce
+              ? GPU_INSTANCE_FLAGS.ForceImpostor
+              : 0) |
+            (impostorLayer !== undefined && primitive.impostorDisableSwitch
+              ? GPU_INSTANCE_FLAGS.DisableImpostorSwitch
               : 0),
           boundsSphere: primitive.boundsSphere,
           ...(impostorLayer !== undefined ? { impostorLayer } : {}),

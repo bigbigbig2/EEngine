@@ -13,6 +13,7 @@ import {
   IMPOSTOR_DILATE_WGSL,
   IMPOSTOR_MIP_WGSL,
   IMPOSTOR_RAYTRACE_AO_WGSL,
+  IMPOSTOR_SSAA_RESOLVE_WGSL,
   octaHemiDecodeCpu
 } from "../../shaders/foliage/octahedral_impostor.js";
 import {
@@ -597,9 +598,25 @@ export function bakeOctahedralImpostor(
   const ndA = makeTemp2d("OctahedralImpostorBaker/ndA", atlasSize, mrtUsage);
   const ormA = makeTemp2d("OctahedralImpostorBaker/ormA", atlasSize, mrtUsage);
 
+  // Use 2x2 supersampled rasterization whenever the 2x atlas fits within device limits,
+  // eliminating 1-pixel binary alpha-test jaggedness on thin needles, twigs, and birch leaves.
+  const useSsaa = atlasSize * 2 <= device.limits.maxTextureDimension2D;
+  const bakeSize = useSsaa ? atlasSize * 2 : atlasSize;
+  const bakeCell = useSsaa ? cellSize * 2 : cellSize;
+  const ssaaUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+  const renderAlb = useSsaa
+    ? makeTemp2d("OctahedralImpostorBaker/alb2x", bakeSize, ssaaUsage)
+    : albA;
+  const renderNd = useSsaa
+    ? makeTemp2d("OctahedralImpostorBaker/nd2x", bakeSize, ssaaUsage)
+    : ndA;
+  const renderOrm = useSsaa
+    ? makeTemp2d("OctahedralImpostorBaker/orm2x", bakeSize, ssaaUsage)
+    : ormA;
+
   const depthTex = device.createTexture({
     label: "OctahedralImpostorBaker/depth",
-    size: [atlasSize, atlasSize, 1],
+    size: [bakeSize, bakeSize, 1],
     format: "depth32float",
     usage: GPUTextureUsage.RENDER_ATTACHMENT
   });
@@ -747,19 +764,19 @@ export function bakeOctahedralImpostor(
     label: "OctahedralImpostorBaker/renderCells",
     colorAttachments: [
       {
-        view: albA.createView(),
+        view: renderAlb.createView(),
         loadOp: "clear",
         storeOp: "store",
         clearValue: { r: 0, g: 0, b: 0, a: 0 }
       },
       {
-        view: ndA.createView(),
+        view: renderNd.createView(),
         loadOp: "clear",
         storeOp: "store",
         clearValue: { r: 0.5, g: 1.0, b: 0.5, a: 1.0 }
       },
       {
-        view: ormA.createView(),
+        view: renderOrm.createView(),
         loadOp: "clear",
         storeOp: "store",
         clearValue: { r: 1.0, g: 0.7, b: 0.0, a: 0.0 }
@@ -776,10 +793,10 @@ export function bakeOctahedralImpostor(
   drawIdx = 0;
   for (let gy = 0; gy < gridSize; gy++) {
     for (let gx = 0; gx < gridSize; gx++) {
-      const vx = gx * cellSize;
-      const vy = gy * cellSize;
-      pass.setViewport(vx, vy, cellSize, cellSize, 0, 1);
-      pass.setScissorRect(vx, vy, cellSize, cellSize);
+      const vx = gx * bakeCell;
+      const vy = gy * bakeCell;
+      pass.setViewport(vx, vy, bakeCell, bakeCell, 0, 1);
+      pass.setScissorRect(vx, vy, bakeCell, bakeCell);
       for (let s = 0; s < prepared.length; s++) {
         const sub = prepared[s]!;
         pass.setPipeline(getBakePipeline(sub.cullMode));
@@ -792,6 +809,45 @@ export function bakeOctahedralImpostor(
     }
   }
   pass.end();
+
+  if (useSsaa) {
+    const ssaaUbo = device.createBuffer({
+      label: "OctahedralImpostorBaker/ssaaUbo",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(ssaaUbo, 0, new Uint32Array([atlasSize, bakeSize, 0, 0]));
+    tempBuffers.push(ssaaUbo);
+
+    const ssaaModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/ssaaResolveShader",
+      code: IMPOSTOR_SSAA_RESOLVE_WGSL
+    });
+    const ssaaPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/ssaaResolvePipe",
+      layout: "auto",
+      compute: { module: ssaaModule, entryPoint: "main" }
+    });
+    const ssaaBg = device.createBindGroup({
+      label: "OctahedralImpostorBaker/ssaaResolveBg",
+      layout: ssaaPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: ssaaUbo } },
+        { binding: 1, resource: renderAlb.createView() },
+        { binding: 2, resource: renderNd.createView() },
+        { binding: 3, resource: renderOrm.createView() },
+        { binding: 4, resource: albA.createView() },
+        { binding: 5, resource: ndA.createView() },
+        { binding: 6, resource: ormA.createView() }
+      ]
+    });
+    const wg = Math.ceil(atlasSize / 8);
+    const cp = encoder.beginComputePass({ label: "OctahedralImpostorBaker/ssaaResolve" });
+    cp.setPipeline(ssaaPipeline);
+    cp.setBindGroup(0, ssaaBg);
+    cp.dispatchWorkgroups(wg, wg, 1);
+    cp.end();
+  }
 
   // Stage 2: True multi-view hemispherical ray-traced canopy AO + sky visibility + normal spread,
   // plus 16^3 3D Volumetric Canopy AO grid baked from the exact same N x N depth field.

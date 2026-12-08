@@ -120,6 +120,10 @@ export type CookedModelImpostorBinding =
       readonly boundsSphere?: readonly [number, number, number, number];
       /** When true, this part exits VG on switch without drawing a duplicate billboard. */
       readonly follower?: boolean;
+      /** Diagnostic/comparison override: always renders this model as an Octahedral Impostor when impostors are enabled. */
+      readonly forceImpostor?: boolean;
+      /** Diagnostic/comparison override: keeps 100% 3D geometry & shadows while retaining 16^3 canopy volume AO. */
+      readonly disableImpostorSwitch?: boolean;
     }>;
 
 /** CPU source/activation handle. Cells publish existing InstanceSets, never a
@@ -576,6 +580,8 @@ export class AssetReleaseScene {
         const impostorLayer = typeof rawImpostor === "number" ? rawImpostor : rawImpostor?.layer;
         const impostorBoundsSphere = typeof rawImpostor === "object" ? rawImpostor.boundsSphere : undefined;
         const impostorFollower = typeof rawImpostor === "object" ? rawImpostor.follower : undefined;
+        const impostorForce = typeof rawImpostor === "object" ? rawImpostor.forceImpostor : undefined;
+        const impostorDisableSwitch = typeof rawImpostor === "object" ? rawImpostor.disableImpostorSwitch : undefined;
         const definition = new ModelDefinition({
           nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
           primitives: model.domains.map((domain) => ({
@@ -587,7 +593,9 @@ export class AssetReleaseScene {
             ...(domain.boundsSphere ? { boundsSphere: domain.boundsSphere } : {}),
             ...(impostorLayer !== undefined ? { impostorLayer } : {}),
             ...(impostorBoundsSphere !== undefined ? { impostorBoundsSphere } : {}),
-            ...(impostorFollower ? { impostorFollower: true } : {})
+            ...(impostorFollower ? { impostorFollower: true } : {}),
+            ...(impostorForce ? { impostorForce: true } : {}),
+            ...(impostorDisableSwitch ? { impostorDisableSwitch: true } : {})
           })),
           materials: model.materials.map((index, slot) => {
             const instance = this.materialProduct.instances[index]!;

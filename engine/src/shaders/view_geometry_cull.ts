@@ -295,8 +295,11 @@ fn cull_instances(
         let wpo_w = shadow_wpo_weight(transform[3].xyz, instance.flags);
         wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * wpo_w;
         static_only = wpo_w <= 0.0;
+        if ((instance.flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u) {
+          shadow_foliage_culled = true;
+        }
         let max_at_dist = shadow_alpha_tested_max_dist();
-        if (max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
+        if (!shadow_foliage_culled && max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
           let ws = hierarchy_transform_sphere(instance.bounds_sphere, transform);
           let cam_dist = length(ws.center - shadow_tiles.wpo_origin_dist.xyz) - ws.radius;
           if (cam_dist > max_at_dist) {
@@ -325,7 +328,9 @@ fn cull_instances(
               let h = clamp(cull.wind.w, 0.0, 0.45);
               let low = cull.wind.z * (1.0 - h);
               let high = cull.wind.z * (1.0 + h);
-              route_impostor = select(proj_px < low, proj_px <= high, was_impostor);
+              let force_imp = (instance.flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u;
+              let disable_imp = (instance.flags & ${GPU_INSTANCE_FLAGS.DisableImpostorSwitch}u) != 0u;
+              route_impostor = !disable_imp && (force_imp || select(proj_px < low, proj_px <= high, was_impostor));
             } else if (!has_imp && cull.wind.y > 0.0 && world_sphere.radius > 0.0 && proj_px < cull.wind.y) {
               small_culled = true;
             }

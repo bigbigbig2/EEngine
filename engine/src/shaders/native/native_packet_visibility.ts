@@ -995,19 +995,23 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   let position = fragment.world_position.xyz;
   ${
     foliageOptics
-      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
+      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
   if (
     (fragment.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u ||
     (material.translucencyWeight > 0.01 &&
       (fragment.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u)
   ) {
-    let foliage_view_dir = native_safe_normal(view.camera_position.xyz - position, normal);
+    let foliage_view_delta = view.camera_position.xyz - position;
+    let foliage_cam_dist = length(foliage_view_delta);
+    let foliage_view_dir = native_safe_normal(foliage_view_delta, normal);
     let foliage_slot = fragment.identity.x;
     foliage_canopy = native_apply_foliage_optics(
       &material,
+      &mapped_normal,
       position,
       geometric,
       foliage_view_dir,
+      foliage_cam_dist,
       fragment.flags,
       source_instances[foliage_slot].geometry_record_index,
       frame_instances[foliage_slot].affine_0,
@@ -1041,7 +1045,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
           foliageOptics
             ? `var canopy_atten = 1.0;
   if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) {
-    canopy_atten = mix(0.32, 1.0, foliage_canopy.canopy_ao);
+    canopy_atten = mix(0.26, 1.0, foliage_canopy.canopy_ao);
   }`
             : "let canopy_atten = 1.0;"
         }

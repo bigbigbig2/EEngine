@@ -49,6 +49,10 @@ export interface ModelPrimitiveInput {
   readonly impostorBoundsSphere?: readonly [number, number, number, number];
   /** Multi-primitive tree follower: exits VG with its master without emitting a duplicate billboard. */
   readonly impostorFollower?: boolean;
+  /** Diagnostic/comparison override: always routes this instance to its Octahedral Impostor when impostors are enabled. */
+  readonly impostorForce?: boolean;
+  /** Diagnostic/comparison override: retains 16^3 canopy volume AO while never switching away from 3D geometry. */
+  readonly impostorDisableSwitch?: boolean;
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {

@@ -46,7 +46,11 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Derived per-frame flag: previous_from_current_affine != identity (dynamic motion). */
   MotionNonIdentity: 1 << 20,
   /** Derived per-frame flag: rigid-body or skinned moving shadow caster routed to VSM dynamic layer. */
-  DynamicShadowCaster: 1 << 21
+  DynamicShadowCaster: 1 << 21,
+  /** Diagnostic/authoring flag: force this HasImpostor instance onto the octahedral impostor path at any distance. */
+  ForceImpostor: 1 << 22,
+  /** Diagnostic/authoring flag: lock this HasImpostor instance to full 3D VG geometry and suppress impostor routing. */
+  DisableImpostorSwitch: 1 << 23
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -66,7 +70,9 @@ export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
   GPU_INSTANCE_FLAGS.ReceivesShadow |
   GPU_INSTANCE_FLAGS.GeometryPending |
   GPU_INSTANCE_FLAGS.HasImpostor |
-  GPU_INSTANCE_FLAGS.ImpostorProxyFollower;
+  GPU_INSTANCE_FLAGS.ImpostorProxyFollower |
+  GPU_INSTANCE_FLAGS.ForceImpostor |
+  GPU_INSTANCE_FLAGS.DisableImpostorSwitch;
 
 export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   geometry_record_index: 0,
