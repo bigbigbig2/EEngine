@@ -518,7 +518,7 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
       max(abs(emitter_cos_raw) * inv_dc, 0.15),
       two_sided
     );
-    let cos_surf = max(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05);
+    let cos_surf = clamp(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
     return max(L.color_luma.w * range_window * omega * cos_light * cos_surf, 1.0e-6);
   }
   let incident = restir_cached_point_spot_info(L, pos);
@@ -641,7 +641,7 @@ fn restir_cached_eval_mode_a(
       need_top2
     );
     let pass_phat = relaxed_hemi || max_z_n > 0.0;
-    let pass_mrp = need_top2 && max_z_r > 0.0;
+    let pass_mrp = need_top2 && (max_z_r > 0.0 || max_z_n > 0.0);
     if (!pass_phat && !pass_mrp) {
       return vec2f(0.0);
     }
@@ -674,7 +674,7 @@ fn restir_cached_eval_mode_a(
         two_sided
       );
       let dir_c = to_closest * inv_dist;
-      let cos_surf = max(max(dot(dir_c, normal), max_z_n * inv_dist * 0.5), 0.05);
+      let cos_surf = clamp(max(dot(dir_c, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
       var spec_term = 0.0;
       if (spec_boost_w > 0.0) {
         let r_dot_l = saturate(dot(refl_dir, dir_c));
@@ -820,7 +820,7 @@ fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f3
       max(abs(emitter_cos_raw) * inv_dc, 0.15),
       two_sided
     );
-    let cos_surf = max(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05);
+    let cos_surf = clamp(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
     return max(lum * range_window * omega * cos_light * cos_surf, 1.0e-6);
   }
   return restir_cached_phat(wg_lights[idx], pos, normal, relaxed_hemi);
@@ -929,7 +929,7 @@ fn restir_wg_eval_mode_a(
         abs(dot(up_inv_ry.xyz, refl_n));
     }
     let pass_phat = relaxed_hemi || max_z_n > 0.0;
-    let pass_mrp = need_top2 && max_z_r > 0.0;
+    let pass_mrp = need_top2 && (max_z_r > 0.0 || max_z_n > 0.0);
     if (!pass_phat && !pass_mrp) {
       return vec2f(0.0);
     }
@@ -962,7 +962,7 @@ fn restir_wg_eval_mode_a(
         two_sided
       );
       let dir_c = to_closest * inv_dist;
-      let cos_surf = max(max(dot(dir_c, normal), max_z_n * inv_dist * 0.5), 0.05);
+      let cos_surf = clamp(max(dot(dir_c, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
       var spec_term = 0.0;
       if (spec_boost_w > 0.0) {
         let r_dot_l = saturate(dot(refl_dir, dir_c));
@@ -993,7 +993,8 @@ fn restir_wg_eval_mode_a(
       let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
       let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
       let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-      mrp_score = lum_win * solid * (k * k) * max(dot(refl_n, dir_mrp), 0.05);
+      let spec_solid = solid / (solid + max(alpha_min, 0.02));
+      mrp_score = max(lum_win * spec_solid * (k * k) * max(dot(refl_n, dir_mrp), 0.05), 1.0e-6);
     }
     return vec2f(phat, mrp_score);
   }
@@ -1017,11 +1018,11 @@ fn restir_wg_eval_mode_a(
   var ps_mrp = 0.0;
   if (need_top2) {
     let no_lr = dot(refl_n, incident.direction);
-    if (no_lr > 0.0) {
+    if (relaxed_hemi || no_lr > 0.0 || no_l > 0.0 || (incident.radius > 0.0 && no_lr > -0.5)) {
       let r_dot_l = saturate(dot(refl_dir, incident.direction));
       let a_eff = max(alpha_min, 0.004) + incident.radius * incident.radius;
       let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-      ps_mrp = ps_lum * (k * k) * max(no_lr, 0.05);
+      ps_mrp = max(ps_lum * (k * k) * max(no_lr, 0.05), 1.0e-6);
     }
   }
   return vec2f(ps_phat, ps_mrp);

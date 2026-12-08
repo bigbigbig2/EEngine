@@ -627,7 +627,7 @@ export class GiRenderer {
             g3aStep.maskDirty ||
             worldSdf.hasPendingWork(generation) ||
             this.oracleEncodeHook !== null;
-          if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic)) {
+          if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic, view?.forward)) {
             let feedback: GPUBuffer | undefined;
             if (materials.virtual) {
               const virtualTextures = this.graphics.texture_residency.virtualTextures;
@@ -648,6 +648,7 @@ export class GiRenderer {
               materials,
               worldSdf,
               referenceCamera: refCam,
+              referenceForward: view?.forward,
               sunDirection: input.sunDirection,
               sunIrradiance: input.sunIrradiance,
               sunEpoch: this.changeSources.sunEpoch,

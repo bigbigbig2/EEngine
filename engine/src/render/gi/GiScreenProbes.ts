@@ -259,6 +259,7 @@ interface ScreenProbeViewResources {
   ping: 0 | 1;
   hasHistory: boolean;
   hasPrevCamPose: boolean;
+  staticFrames: number;
   prevViewProjection: Float32Array;
   prevCamPos: Float32Array;
   prevCamFwd: Float32Array;
@@ -761,6 +762,7 @@ export class GiScreenProbes {
       ping: 0,
       hasHistory: false,
       hasPrevCamPose: false,
+      staticFrames: 0,
       prevViewProjection: new Float32Array(16),
       prevCamPos: new Float32Array(3),
       prevCamFwd: new Float32Array(3),
@@ -989,8 +991,10 @@ export class GiScreenProbes {
         }
       }
     }
+    state.staticFrames = cameraStatic ? Math.min(state.staticFrames + 1, 16) : 0;
     const responseCode = u32[9]!;
-    const checkerboard = !resetHistory && responseCode !== 1 && state.gridW >= 2;
+    const checkerboard =
+      state.staticFrames >= 8 && !resetHistory && responseCode !== 1 && state.gridW >= 2;
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;

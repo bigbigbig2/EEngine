@@ -320,17 +320,17 @@ fn native_gi_eval_sh_l1_channel(sh: ${H4}, dir_n: ${H3}) -> ${H} {
   if l0 <= ${H}(${l0Eps}) {
     return ${H}(0.0);
   }
-  let l1 = sh.yzw;
-  let len2 = dot(l1, l1);
-  if len2 <= ${H}(${len2Eps}) {
+  let l1_rel = sh.yzw / l0;
+  let r2 = dot(l1_rel, l1_rel);
+  if r2 <= ${H}(${len2Eps}) {
     return l0;
   }
-  let inv_len = inverseSqrt(len2);
-  let r = min((len2 * inv_len) / l0, ${H}(1.0));
+  let inv_r = inverseSqrt(r2);
+  let r = min(r2 * inv_r, ${H}(1.0));
   if r <= ${H}(${rEps}) {
     return l0;
   }
-  let q = max(${H}(0.5) * (${H}(1.0) + dot(l1, dir_n) * inv_len), ${H}(0.0));
+  let q = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_n) * inv_r), ${H}(0.0));
   let p = ${H}(1.0) + ${H}(2.0) * r;
   let a = (${H}(1.0) - r) / (${H}(1.0) + r);
   let lobe = select(${H}(0.0), exp2(p * log2(q)), q > ${H}(${qEps}));

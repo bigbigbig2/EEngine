@@ -1955,7 +1955,9 @@ fn gi_screen_probe_oct_spatial_sh(
     return;
   }
 
-  if probeValid && !octCellHasVal && wg_aux[pBaseCell].y > 1e-4 && wg_center_hist[pSlot] > 0.0 {
+  let coplanarNbrs = atomicLoad(&wg_coplanar_cnt[pSlot]);
+  let hasProbeData = wg_center_hist[pSlot] > 0.0 || coplanarNbrs > 0u;
+  if probeValid && !octCellHasVal && wg_aux[pBaseCell].y > 1e-4 && hasProbeData {
     let invMean = 1.0 / wg_aux[pBaseCell].y;
     let meanRad = vec3f(wg_sh_r[pBaseCell].x, wg_sh_g[pBaseCell].x, wg_sh_b[pBaseCell].x) * invMean;
     let meanSky = clamp(wg_aux[pBaseCell].x * invMean, 0.0, 1.0);
@@ -1965,7 +1967,7 @@ fn gi_screen_probe_oct_spatial_sh(
 
   if cellLid == 0u {
     let omegaSum = wg_aux[pBaseCell].y;
-    if probeValid && omegaSum > 1e-4 && wg_center_hist[pSlot] > 0.0 {
+    if probeValid && omegaSum > 1e-4 && hasProbeData {
       let invOmega = 0.5 / omegaSum;
       let sh_r = wg_sh_r[pBaseCell] * invOmega;
       let sh_g = wg_sh_g[pBaseCell] * invOmega;
@@ -1973,11 +1975,15 @@ fn gi_screen_probe_oct_spatial_sh(
       let skyVis = clamp(wg_aux[pBaseCell].x / omegaSum, 0.0, 1.0);
       let coverage = saturate(omegaSum / 6.28318530718);
       let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
-      let histNorm = saturate(wg_center_hist[pSlot] / maxHistory);
+      let hasCenterHist = wg_center_hist[pSlot] > 0.0;
+      let effHist = select(0.5, wg_center_hist[pSlot], hasCenterHist);
+      let histNorm = saturate(effHist / maxHistory);
       let staleAtten = select(1.0, 0.5, wg_center_stale[pSlot] > 0.5);
-      let coplanarNbrs = atomicLoad(&wg_coplanar_cnt[pSlot]);
-      let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && wg_center_hist[pSlot] < 4.0);
-      let confidence = saturate(coverage * max(saturate(wg_center_hist[pSlot] / 3.0), 0.50) * staleAtten * isolatedAtten);
+      let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && effHist < 4.0);
+      let nbrFillAtten = select(0.65, 1.0, hasCenterHist);
+      let confidence = saturate(
+        coverage * max(saturate(effHist / 3.0), 0.50) * staleAtten * isolatedAtten * nbrFillAtten
+      );
       let reactivity = select(0.0, 0.5, gi_probe_params.flags.y != 0u);
       textureStore(gi_out_sh0, probeCoord, gi_probe_pack_sh0(sh_r, sh_g));
       textureStore(gi_out_sh1, probeCoord, gi_probe_pack_sh1(sh_b, skyVis, confidence, reactivity, histNorm));

@@ -217,12 +217,16 @@ export class SssrRuntime {
   private readonly scratch = new ArrayBuffer(SSSR_UNIFORM_BYTES);
   private readonly previousViewProjection = new Float32Array(16);
   private readonly previousInverseProjection = new Float32Array(16);
+  private readonly previousView = new Float32Array(16);
   private readonly pendingViewProjection = new Float32Array(16);
   private readonly pendingInverseProjection = new Float32Array(16);
+  private readonly pendingView = new Float32Array(16);
   private active: Workset | null = null;
   private pending: PendingFrame | null = null;
   private readIndex: 0 | 1 = 0;
   private submittedPhase = 0;
+  private staticFrames = 0;
+  private pendingStaticFrames = 0;
   private historyKey = "";
   private invalid = true;
   private lastFence: Promise<void> | null = null;
@@ -687,6 +691,7 @@ export class SssrRuntime {
     this.pending = pending;
     this.pendingViewProjection.set(input.camera.viewProjection);
     this.pendingInverseProjection.set(input.camera.inverseProjection);
+    this.pendingView.set(input.camera.view);
     this.packFrame(pending);
     return true;
   }
@@ -871,7 +876,20 @@ export class SssrRuntime {
       16
     );
     // 20: work (work_w, work_h, scale, flags: bit0=has_fog | bit1=checkerboard)
+    // Compare unjittered view matrices so TAA sub-pixel jitter never disables static checkerboard,
+    // while any camera translation or rotation immediately traces 100% of active reflection pixels.
+    let cameraStatic = historyValid;
+    if (cameraStatic) {
+      for (let index = 0; index < 16; index++) {
+        if (Math.abs((input.camera.view[index] ?? 0) - this.previousView[index]!) > 1e-5) {
+          cameraStatic = false;
+          break;
+        }
+      }
+    }
+    this.pendingStaticFrames = cameraStatic ? Math.min(this.staticFrames + 1, 16) : 0;
     const useCheckerboard =
+      this.pendingStaticFrames >= 8 &&
       historyValid &&
       !input.diagnostic &&
       input.capture?.mode !== "raw" &&
@@ -1347,6 +1365,8 @@ export class SssrRuntime {
     this.readIndex = pending.write;
     this.previousViewProjection.set(this.pendingViewProjection);
     this.previousInverseProjection.set(this.pendingInverseProjection);
+    this.previousView.set(this.pendingView);
+    this.staticFrames = this.pendingStaticFrames;
     this.historyKey = pending.historyKey;
     this.submittedPhase = (this.submittedPhase + 1) >>> 0;
     this.invalid = false;
@@ -1374,6 +1394,7 @@ export class SssrRuntime {
       throw new Error("Unified Reflections invalidation requires a frame boundary");
     }
     this.invalid = true;
+    this.staticFrames = 0;
   }
 
   releaseHistory(): void {
@@ -1384,6 +1405,7 @@ export class SssrRuntime {
     this.retire(this.active, this.lastFence);
     this.active = null;
     this.invalid = true;
+    this.staticFrames = 0;
     this.historyKey = "";
     this.groups.clear();
   }

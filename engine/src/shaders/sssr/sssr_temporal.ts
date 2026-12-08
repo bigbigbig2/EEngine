@@ -179,9 +179,9 @@ fn main(
     var other_mean = vec3f(0.0);
     var other_second = vec3f(0.0);
     var other_total = 0.0;
-    var filt_rgb = select(vec3f(0.0), current.rgb, is_traced);
-    var filt_conf = select(0.0, confidence, is_traced);
-    var filt_w = select(0.0, 1.0, is_traced);
+    var nbr_filt_rgb = vec3f(0.0);
+    var nbr_filt_conf = 0.0;
+    var nbr_filt_w = 0.0;
     var ortho_rgb = vec3f(0.0);
     var ortho_conf = 0.0;
     var ortho_w = 0.0;
@@ -210,9 +210,9 @@ fn main(
           let is_ortho = x == 1u || y == 1u;
           let k_spat = select(0.25, 0.50, is_ortho);
           let bw = k_spat * pow(max(n_dot, 0.0), 16.0) * exp(-a_diff * 14.0);
-          filt_rgb += nbr_val.rgb * bw;
-          filt_conf += saturate(nbr_val.a) * bw;
-          filt_w += bw;
+          nbr_filt_rgb += nbr_val.rgb * bw;
+          nbr_filt_conf += saturate(nbr_val.a) * bw;
+          nbr_filt_w += bw;
           if (!is_traced && is_ortho) {
             ortho_rgb += nbr_val.rgb * bw;
             ortho_conf += saturate(nbr_val.a) * bw;
@@ -237,32 +237,32 @@ fn main(
       if (ortho_w > 1e-5) {
         cur_rgb = ortho_rgb / ortho_w;
         confidence = ortho_conf / ortho_w;
-      } else if (filt_w > 1e-5) {
-        cur_rgb = filt_rgb / filt_w;
-        confidence = filt_conf / filt_w;
+      } else if (nbr_filt_w > 1e-5) {
+        cur_rgb = nbr_filt_rgb / nbr_filt_w;
+        confidence = nbr_filt_conf / nbr_filt_w;
       }
     } else {
-      // Rough-surface firefly clamp (r >= 0.25 -> alpha >= 0.0625), leaving smooth mirrors untouched.
-      let rough_clamp = smoothstep(0.0625, 0.16, curr_alpha);
+      // Glossy/rough-surface firefly clamp (r >= 0.07 -> alpha >= 0.0049), leaving smooth mirrors untouched.
+      let rough_clamp = smoothstep(0.0049, 0.04, curr_alpha);
       if (rough_clamp > 0.0 && other_total >= 2.0) {
         let nbr_mean = other_mean / other_total;
         let nbr_dev = sqrt(max(other_second / other_total - nbr_mean * nbr_mean, vec3f(0.0)));
         let cur_luma = sssr_luma(cur_rgb, exp_cur);
         let nbr_luma = sssr_luma(nbr_mean, exp_cur);
         let nbr_dev_luma = sssr_luma(nbr_dev, exp_cur);
-        let firefly_cap = max(nbr_luma + 3.0 * nbr_dev_luma, nbr_luma * 4.0) + 0.0002 * exp_cur;
+        let firefly_cap = max(nbr_luma + 2.5 * nbr_dev_luma, nbr_luma * 3.5) + 0.0002 * exp_cur;
         if (cur_luma > firefly_cap) {
           cur_rgb *= mix(1.0, firefly_cap / max(cur_luma, 1e-10), rough_clamp);
         }
       }
 
-      // Roughness-adaptive pre-temporal spatial blend: 0.0 for r < 0.08 (alpha < 0.0064 -> razor-sharp mirrors!),
+      // Roughness-adaptive pre-temporal spatial blend using clamped cur_rgb: 0.0 for r < 0.08 (alpha < 0.0064 -> razor-sharp mirrors!),
       // ramps smoothly across r in [0.08, 0.25] so disoccluded rough tiles heal on frame 1 with 0 multi-frame blur.
-      let spatial_w = smoothstep(0.0064, 0.0625, curr_alpha) * 0.80;
-      if (spatial_w > 1e-3 && filt_w > 1.0) {
-        let inv_fw = 1.0 / filt_w;
-        cur_rgb = mix(cur_rgb, filt_rgb * inv_fw, spatial_w);
-        confidence = mix(confidence, filt_conf * inv_fw, spatial_w);
+      let spatial_w = smoothstep(0.0064, 0.0625, curr_alpha) * 0.88;
+      if (spatial_w > 1e-3 && nbr_filt_w > 0.0) {
+        let inv_fw = 1.0 / (1.0 + nbr_filt_w);
+        cur_rgb = mix(cur_rgb, (cur_rgb + nbr_filt_rgb) * inv_fw, spatial_w);
+        confidence = mix(confidence, (confidence + nbr_filt_conf) * inv_fw, spatial_w);
       }
     }
 
@@ -290,7 +290,7 @@ fn main(
       let surface_uv = uv - reproj.motion;
       let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
       var hit_history: Candidate;
-      if (ray_dist >= 0.0) {
+      if (ray_dist >= 0.0 && curr_alpha < 0.04) {
         var view_ray = sssr_unproject(vec3f(uv, surface.z), frame.inv_projection);
         let length_surface = length(view_ray);
         view_ray *= (length_surface + ray_dist) / max(length_surface, 1e-20);

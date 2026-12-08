@@ -462,7 +462,7 @@ fn refl_sample_gi_oct(
     oct_dims.x < probe_dims.x * 4u ||
     arrayLength(&gi_probe_geom) < probe_count
   ) {
-    return vec4f(0.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
   let oct_size_f = f32(oct_dims.x / probe_dims.x);
   let p_grid = (vec2f(full_pixel) - vec2f(8.0)) * (1.0 / 16.0);
@@ -471,14 +471,14 @@ fn refl_sample_gi_oct(
   let at = clamp(vec2i(floor(p_grid + jitter)), vec2i(0), vec2i(probe_dims) - vec2i(1));
   let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
   if (geom.normalValid.w <= 0.5) {
-    return vec4f(0.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
   let p_n = geom.normalValid.xyz;
   let n_dot = dot(p_n, surface_normal);
   let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
   let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
   if (n_dot < 0.60 || rel_d > 0.16 || plane_d > max(0.18, view_depth * 0.04)) {
-    return vec4f(0.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
   let basis = refl_gi_probe_basis(p_n);
   let local_raw = vec3f(
@@ -488,7 +488,7 @@ fn refl_sample_gi_oct(
   );
   let local_len2 = dot(local_raw, local_raw);
   if (!(local_len2 > 1e-8)) {
-    return vec4f(0.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
   let local_dir = local_raw * inverseSqrt(local_len2);
   let oct_uv = refl_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
@@ -496,13 +496,13 @@ fn refl_sample_gi_oct(
   let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
   let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
   if (oct_val.a < 0.0) {
-    return vec4f(0.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
   let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
   if (!sssr_finite3(rad709)) {
-    return vec4f(0.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
-  return vec4f(rad709, 1.0);
+  return vec4f(rad709, saturate(oct_val.a));
 }
 
 @compute @workgroup_size(64)
@@ -632,12 +632,16 @@ fn main(
   var final_conf = confidence;
 
   // Miss fallback: GI octFiltered for glossy/rough (r >= 0.10 -> alpha >= 0.01);
-  // 100%-screen-coverage rotating 2x2 HW-SDF queue for true mirrors (r < 0.10).
+  // 100%-screen-coverage rotating 2x2 HW-SDF queue for true mirrors (r < 0.10),
+  // carrying GI directional sky visibility in bits [8..15] and falling back cleanly to
+  // premultiplied GI octFiltered when mirror queue overflows.
   if (final_conf < 0.05 && frame.physical.z > 0.5) {
+    let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
     let want_mirror_sdf =
       chosen_alpha < 0.01 &&
       frame.physical.w > 0.5 &&
       (!checkerboard || ((((work_xy.x >> 1u) ^ (work_xy.y >> 1u) ^ (frame.state.x >> 1u)) & 1u) == 0u));
+    var enqueued_mirror = false;
     if (want_mirror_sdf) {
       let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
       let m_slot = atomicAdd(&counts[1], 1u);
@@ -645,21 +649,22 @@ fn main(
         let mirror_origin = world_origin + chosen_normal * 0.095 + world_dir * 0.025;
         let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
         let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
+        let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
+        let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
         mirror_queue_out[m_slot] = SssrMirrorItem(
           mirror_origin,
           packed_tile,
           world_dir,
-          1u | (alpha16 << 16u)
+          1u | (sky_u8 << 8u) | (alpha16 << 16u)
         );
+        enqueued_mirror = true;
       }
-    } else {
-      let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
-      if (gi_oct.a > 0.5) {
-        final_rad709_premul = gi_oct.rgb * exp_cur;
-        final_conf = select(0.35, 1.0, chosen_alpha >= 0.01);
-        if (distance < 0.0) {
-          distance = 6.0;
-        }
+    }
+    if (!enqueued_mirror && gi_oct.a >= 0.0) {
+      final_conf = select(0.35, 1.0, chosen_alpha >= 0.01);
+      final_rad709_premul = gi_oct.rgb * (exp_cur * final_conf);
+      if (distance < 0.0) {
+        distance = 6.0;
       }
     }
   }
@@ -758,9 +763,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       valid = true;
     }
   } else if (hit.kind == ${GI_WORLD_TRACE_KIND.escape}u) {
-    rad709 = max(gi_environment(item.origin, item.direction), vec3f(0.0));
-    dist = 512.0;
-    valid = true;
+    let sky_vis = f32((item.mask_alpha >> 8u) & 0xffu) * (1.0 / 255.0);
+    if (sky_vis > 0.05) {
+      rad709 = max(gi_environment(item.origin, item.direction), vec3f(0.0)) * sky_vis;
+      dist = 512.0;
+      valid = true;
+    }
   }
   if (!valid) {
     return;

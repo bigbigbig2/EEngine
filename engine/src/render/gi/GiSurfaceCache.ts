@@ -211,6 +211,7 @@ export interface GiSurfaceCacheStepInput {
   readonly materials: GiSceneMaterials;
   readonly worldSdf: GiWorldSdf;
   readonly referenceCamera: readonly [number, number, number];
+  readonly referenceForward?: readonly [number, number, number];
   readonly sunDirection: readonly [number, number, number];
   readonly sunIrradiance: readonly [number, number, number];
   readonly sunEpoch: number;
@@ -294,6 +295,9 @@ export class GiSurfaceCache extends GiGpuOwner {
   private lastCameraX = Number.NaN;
   private lastCameraY = Number.NaN;
   private lastCameraZ = Number.NaN;
+  private lastForwardX = Number.NaN;
+  private lastForwardY = Number.NaN;
+  private lastForwardZ = Number.NaN;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
     super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 56 + 6 * 1024 * 1024, accounting);
@@ -554,7 +558,8 @@ export class GiSurfaceCache extends GiGpuOwner {
   canSkipStaticStep(
     referenceCamera: readonly [number, number, number],
     lightingResponse: number,
-    worldDynamic: boolean
+    worldDynamic: boolean,
+    referenceForward?: readonly [number, number, number]
   ): boolean {
     if (
       this.stopped ||
@@ -578,6 +583,19 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (dx * dx + dy * dy + dz * dz > 0.0025) {
       this.staticIdleFrames = 0;
       return false;
+    }
+    if (referenceForward !== undefined) {
+      if (!Number.isFinite(this.lastForwardX)) {
+        this.staticIdleFrames = 0;
+        return false;
+      }
+      const dfx = referenceForward[0] - this.lastForwardX;
+      const dfy = referenceForward[1] - this.lastForwardY;
+      const dfz = referenceForward[2] - this.lastForwardZ;
+      if (dfx * dfx + dfy * dfy + dfz * dfz > 1e-4) {
+        this.staticIdleFrames = 0;
+        return false;
+      }
     }
     this.staticIdleFrames++;
     return (this.staticIdleFrames & 3) !== 0;
@@ -636,9 +654,28 @@ export class GiSurfaceCache extends GiGpuOwner {
     const dzCam = camZ - this.lastCameraZ;
     const dist2Cam = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
     const cameraTeleported = !Number.isFinite(this.lastCameraX) || dist2Cam > 1.0;
-    const cameraMoved = cameraTeleported || dist2Cam > 0.0025;
+    let cameraRotated = false;
+    let largeRotation = false;
+    if (input.referenceForward !== undefined) {
+      const fx = input.referenceForward[0];
+      const fy = input.referenceForward[1];
+      const fz = input.referenceForward[2];
+      if (!Number.isFinite(this.lastForwardX)) {
+        cameraRotated = true;
+      } else {
+        const dfx = fx - this.lastForwardX;
+        const dfy = fy - this.lastForwardY;
+        const dfz = fz - this.lastForwardZ;
+        const diff2Fwd = dfx * dfx + dfy * dfy + dfz * dfz;
+        cameraRotated = diff2Fwd > 1e-4;
+        largeRotation = diff2Fwd > 0.25;
+      }
+    }
+    const cameraMoved = cameraTeleported || dist2Cam > 0.0025 || cameraRotated;
     if (cameraTeleported) {
       this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 16);
+    } else if (largeRotation) {
+      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 8);
     }
     if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
       this.stationarySteps = 0;
@@ -646,6 +683,11 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.lastCameraX = camX;
       this.lastCameraY = camY;
       this.lastCameraZ = camZ;
+      if (input.referenceForward !== undefined) {
+        this.lastForwardX = input.referenceForward[0];
+        this.lastForwardY = input.referenceForward[1];
+        this.lastForwardZ = input.referenceForward[2];
+      }
     } else {
       this.stationarySteps++;
     }
