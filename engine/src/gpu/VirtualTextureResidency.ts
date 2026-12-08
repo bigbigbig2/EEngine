@@ -652,17 +652,75 @@ export class VirtualTextureResidency {
             page.parentLevels.push(levelParents);
           }
         }
-        for (const page of pages) {
-          if (!page.pinned) continue;
-          const slot = page.pool.free.pop();
-          if (slot === undefined) {
-            throw new RangeError("VT protected tails exceed physical pool capacity");
-          }
-          page.reserved = { slot, generation: 0 };
-          page.reserved.generation = this.nextGeneration(page.pool, slot);
-        }
         createdRecords.push(record);
         result.set(source, routes);
+      }
+      // Pre-validate pinned tail capacity across free slots + evictable non-pinned pages
+      // BEFORE mutating any pool so genuine exhaustion fails atomically with zero side effects.
+      const neededPinnedByPool = new Map<Pool, number>();
+      for (const page of allPages) {
+        if (!page.pinned) continue;
+        neededPinnedByPool.set(page.pool, (neededPinnedByPool.get(page.pool) ?? 0) + 1);
+      }
+      for (const [pool, needed] of neededPinnedByPool) {
+        let evictable = 0;
+        for (const owner of pool.owners.values()) {
+          if (!owner.pinned) evictable++;
+        }
+        if (pool.free.length + evictable < needed) {
+          throw new RangeError("VT protected tails exceed physical pool capacity");
+        }
+      }
+      const victimLists = new Map<Pool, Page[]>();
+      const nextVictim = (pool: Pool): Page | undefined => {
+        let list = victimLists.get(pool);
+        if (!list) {
+          list = [];
+          for (const owner of pool.owners.values()) {
+            if (!owner.pinned) list.push(owner);
+          }
+          // Pop from the tail: prefer coldest canEvict() pages first, then non-admitted,
+          // then admitted fine mips (smallest level = finest mip -> minimal fallback cost).
+          const tier = (p: Page) => (this.canEvict(p) ? 2 : !this.admitted.has(p) ? 1 : 0);
+          list.sort(
+            (a, b) =>
+              tier(a) - tier(b) ||
+              b.lastUsed - a.lastUsed ||
+              b.level - a.level ||
+              b.id - a.id,
+          );
+          victimLists.set(pool, list);
+        }
+        return list.pop();
+      };
+      const evictedVictims: Page[] = [];
+      for (const page of allPages) {
+        if (!page.pinned) continue;
+        let slot = page.pool.free.pop();
+        if (slot === undefined) {
+          const victim = nextVictim(page.pool);
+          if (!victim) {
+            throw new RangeError("VT protected tails exceed physical pool capacity");
+          }
+          slot = victim.slot;
+          if (this.prefetched.delete(victim)) this.prefetchUnused++;
+          victim.slot = VT_MISSING;
+          victim.generation = 0;
+          victim.evictedFrame = this.observedFrame;
+          victim.evictedView = this.view;
+          victim.pool.owners.delete(slot);
+          this.resident.delete(victim);
+          this.evictions++;
+          evictedVictims.push(victim);
+        }
+        page.reserved = { slot, generation: 0 };
+        page.reserved.generation = this.nextGeneration(page.pool, slot);
+      }
+      if (evictedVictims.length > 0) {
+        // Immediately detach evicted cache victims from the GPU page table before any
+        // hidden bootstrap transcode batch can overwrite their reclaimed physical slots.
+        this.flushImmediateMappings(evictedVictims);
+        this.pumpDirty = true;
       }
       this.invalidateRange(allocation.offset, tableCount, command);
       this.writeSnapshot();
@@ -2246,7 +2304,15 @@ export class VirtualTextureResidency {
         }
       }
       if (otherWeight === 0) {
-        share = remaining;
+        // Reserve a small progressive-loading cushion for the sibling linear format (bc5 vs bc7)
+        // when this is the first linear pool created, so a later background refinement batch
+        // introducing the other linear format never starves with 0 layers.
+        const hasSiblingLinear = allocated > 0;
+        const progressiveReserve =
+          !hasSiblingLinear && remaining >= 4 * bytesPerLayer
+            ? Math.min(2 * bytesPerLayer, Math.floor(remaining / 4))
+            : 0;
+        share = remaining - progressiveReserve;
       } else {
         const minReserve = Math.min(2 * bytesPerLayer, Math.floor(remaining / 2));
         const weighted = Math.round((remaining * ownWeight) / (ownWeight + otherWeight));
@@ -2468,11 +2534,10 @@ export class VirtualTextureResidency {
     }
     return [slots[0], slots[1], slots[2], this.packTableMeta(resolvedLevel, false, Math.max(1, minGen))];
   }
-  private propagateMappings(
+  private collectMappingChanges(
     roots: readonly Page[],
-    command: GPUCommandContext,
     overrides?: ReadonlyMap<Page, { slot: number; generation: number }>,
-  ): void {
+  ): Array<{ id: number; o0: number; o1: number; o2: number; o3: number }> {
     const rootIds = new Set<number>();
     const visitedIds = new Set<number>();
     const queue: Page[] = [];
@@ -2531,6 +2596,42 @@ export class VirtualTextureResidency {
         }
       }
     }
+    return changes;
+  }
+  private flushImmediateMappings(roots: readonly Page[]): void {
+    const changes = this.collectMappingChanges(roots);
+    if (changes.length === 0) {
+      return;
+    }
+    changes.sort((a, b) => a.id - b.id);
+    const spans: Array<{ row: number; col: number; width: number }> = [];
+    for (const change of changes) {
+      const row = Math.floor(change.id / VT_TABLE_WIDTH);
+      const col = change.id % VT_TABLE_WIDTH;
+      const last = spans.at(-1);
+      if (last && last.row === row && col - (last.col + last.width) <= 32) {
+        last.width = col + 1 - last.col;
+      } else {
+        spans.push({ row, col, width: 1 });
+      }
+    }
+    for (const span of spans) {
+      const srcAt = (span.row * VT_TABLE_WIDTH + span.col) * 4;
+      const slice = this.tableShadow.slice(srcAt, srcAt + span.width * 4);
+      this.graphics.device.queue.writeTexture(
+        { texture: this.table, origin: [span.col, span.row, 0] },
+        slice,
+        { bytesPerRow: span.width * 8, rowsPerImage: 1 },
+        [span.width, 1, 1],
+      );
+    }
+  }
+  private propagateMappings(
+    roots: readonly Page[],
+    command: GPUCommandContext,
+    overrides?: ReadonlyMap<Page, { slot: number; generation: number }>,
+  ): void {
+    const changes = this.collectMappingChanges(roots, overrides);
     if (changes.length === 0) {
       return;
     }
