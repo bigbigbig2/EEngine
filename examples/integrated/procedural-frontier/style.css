@@ -28,7 +28,8 @@ body {
 .pf-brand {
   position: fixed;
   top: 24px;
-  left: 28px;
+  right: 28px;
+  text-align: right;
   pointer-events: none;
   text-shadow: 0 2px 20px rgba(0, 0, 0, 0.78);
   transition: opacity 0.2s ease;
@@ -59,10 +60,11 @@ body {
 
 .pf-footer {
   position: fixed;
-  left: 162px;
+  right: 24px;
   bottom: 20px;
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 18px;
   font-size: 11px;
   color: #dce6de;

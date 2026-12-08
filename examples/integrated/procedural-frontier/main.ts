@@ -38,7 +38,6 @@ import {
   SpotLight,
   type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS,
-  WEATHER_PRESETS,
   type WeatherPresetId,
   snapshotAppearanceTexture
 } from "../../../engine/src/index.ts";
@@ -51,12 +50,22 @@ import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
-import { mountPostProcessControls } from "../../shared/post-process-controls.ts";
+import type { WeatherPanelController } from "../../shared/weather-controls.ts";
 import { computeFrontierGroundCoverDensityRgba } from "./frontier-world.mjs";
 
 type ViewpointId = "hero-outpost" | "wet-apron" | "forest-canopy" | "tower-macro" | "aerial-valley";
-type FrontierWeatherId = "morningMist" | "fairCumulus" | "goldenDusk" | "lightRain" | "storm" | "moonlitNight";
+type FrontierWeatherId =
+  | "morningMist"
+  | "fairCumulus"
+  | "goldenDusk"
+  | "lightRain"
+  | "storm"
+  | "moonlitNight"
+  | "heavySnow";
+type FrontierQualityTier = "balanced" | "ultra";
+type FrontierLightMode = "auto" | "on" | "off";
 type NavMode = "orbit" | "walk";
 type GroundCoverGroupKey = "meadow" | "fern" | "moss" | "litter";
 
@@ -225,6 +234,7 @@ interface WeatherMeta {
   readonly lightShaftsEnabled: boolean;
   readonly wetnessOverride?: number;
   readonly puddleOverride?: number;
+  readonly snowOverride?: number;
   readonly lightScale: number;
 }
 
@@ -295,6 +305,18 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     wetnessOverride: 0.45,
     puddleOverride: 0.20,
     lightScale: 1.45
+  },
+  heavySnow: {
+    id: "heavySnow",
+    label: "7 · 高山暴雪银装",
+    timeOfDay: 13.5,
+    cloudsEnabled: true,
+    fogEnabled: true,
+    lightShaftsEnabled: false,
+    wetnessOverride: 0.20,
+    puddleOverride: 0.0,
+    snowOverride: 0.85,
+    lightScale: 0.85
   }
 };
 
@@ -314,10 +336,13 @@ const camera = new PerspectiveCamera({
 });
 const orbit = new OrbitControls(camera, canvas);
 const walk = new FirstPersonControls(camera, canvas);
+orbit.enabled = false;
 orbit.minDistance = 0.6;
 orbit.maxDistance = 260;
-walk.enabled = false;
-walk.movementSpeed = 6.0;
+walk.enabled = true;
+walk.movementSpeed = 7.5;
+walk.lookSpeed = 0.16;
+walk.dampingFactor = 0.35;
 walk.enableSpeedWheel = true;
 
 const panel = new ExampleDebugPanel({
@@ -336,11 +361,12 @@ let renderer: Renderer | undefined;
 let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let pacing: ExampleFramePacing | undefined;
 let disposeDevTools: (() => void) | undefined;
+let weatherPanelCtrl: WeatherPanelController | undefined;
 
 const abort = new AbortController();
 const errors: string[] = [];
 const foliageMaterials = new Set<StandardMaterial>();
-const mountedLights: { light: PointLight | SpotLight; baseIntensity: number }[] = [];
+const mountedLights: { light: PointLight | SpotLight; baseIntensity: number; baseShadow: boolean }[] = [];
 
 const gcGroups: Record<
   GroundCoverGroupKey,
@@ -351,6 +377,13 @@ const gcGroups: Record<
   moss: [],
   litter: []
 };
+const gcGroupEnabled: Record<GroundCoverGroupKey, boolean> = {
+  meadow: true,
+  fern: true,
+  moss: true,
+  litter: true
+};
+let gcMasterEnabled = true;
 
 interface LiveBiomeSource {
   readonly originX: number;
@@ -373,7 +406,11 @@ let frontierMeta: FrontierOfflineMeta | null = null;
 let viewpoints: readonly ViewpointSpec[] = [];
 let selectedViewpoint: ViewpointId = "hero-outpost";
 let selectedWeather: FrontierWeatherId = "fairCumulus";
-let navMode: NavMode = "orbit";
+let activeQualityTier: FrontierQualityTier = "balanced";
+let localLightMode: FrontierLightMode = "auto";
+let localLightMultiplier = 1.0;
+let localLightShadowsEnabled = true;
+let navMode: NavMode = "walk";
 let weatherPlaying = query.get("play") !== "0";
 let liveGrassSeed = 7429;
 let liveMeadowDensity = 1.0;
@@ -562,10 +599,91 @@ function updateViewportSize(): void {
   renderer?.resize(w, h);
 }
 
-function applyLightScale(scale: number): void {
+function syncLocalLightsWithWeather(): void {
+  const meta = FRONTIER_WEATHERS[selectedWeather];
+  let scale = 0;
+  if (localLightMode === "off") {
+    scale = 0;
+  } else if (localLightMode === "on") {
+    scale = Math.max(1.0, meta.lightScale) * localLightMultiplier;
+  } else {
+    const snap = scene.weather.snapshot();
+    const elev = snap.astronomy.sunElevationDeg;
+    const autoBase =
+      elev < 2 ? 1.45 : elev < 10 ? 1.05 : elev < 22 ? 0.55 : meta.lightScale;
+    scale = autoBase * localLightMultiplier;
+  }
   for (const item of mountedLights) {
     item.light.intensity = item.baseIntensity * scale;
+    item.light.casts_shadow = localLightShadowsEnabled && item.baseShadow && scale > 0.01;
   }
+}
+
+function syncGroundCoverVisibility(): void {
+  for (const [key, entries] of Object.entries(gcGroups) as [
+    GroundCoverGroupKey,
+    { layer: GroundCoverLayer; baseCellSize: number; baseMaxDistance: number; baseFadeStart: number }[]
+  ][]) {
+    const on = gcMasterEnabled && gcGroupEnabled[key];
+    for (const entry of entries) {
+      entry.layer.enabled = on;
+    }
+  }
+}
+
+function setNavMode(mode: NavMode): void {
+  navMode = mode;
+  orbit.enabled = mode === "orbit";
+  walk.enabled = mode === "walk";
+  if (mode === "walk") {
+    walk.setOrientation();
+    walk.stop();
+  } else {
+    const fwd = camera.forward;
+    orbit.target.set(
+      camera.position.x + fwd.x * 16,
+      camera.position.y + fwd.y * 16,
+      camera.position.z + fwd.z * 16
+    );
+    orbit.reset();
+  }
+  const hint = document.querySelector<HTMLElement>("#hint");
+  if (hint) {
+    hint.textContent =
+      mode === "walk"
+        ? "WASD 穿行 · Q/E 升降 · Shift 冲刺 · 鼠标左键拖拽环视 · 1–5 切机位 · Space 暂停风场 · H 隐藏 HUD"
+        : "鼠标拖拽环绕 · 滚轮缩放 · 右键平移 · 1–5 切机位 · Space 暂停风场 · H 隐藏 HUD";
+  }
+  panel.invalidate();
+}
+
+function applyQualityTier(tier: FrontierQualityTier): void {
+  activeQualityTier = tier;
+  if (!renderer) return;
+  const isUltra = tier === "ultra";
+  const scale = isUltra ? 1.0 : 0.85;
+  renderer.fsr3_enabled = true;
+  renderer.temporal_jitter_enabled = true;
+  renderer.setResolutionScale(scale);
+  renderer.packed_visibility_sse_threshold = isUltra ? 1.5 : 2.4;
+  renderer.setVsmSettings({
+    filterMode: isUltra ? "soft-pcss" : "stable-pcf",
+    localShadowFilterMode: isUltra ? "soft-pcss" : "stable-pcf",
+    shadowLodErrorTexels: isUltra ? 2.0 : 3.5,
+    dirtyPageBudget: isUltra ? 48 : 32
+  });
+  renderer.setScreenSpaceReflectionsSettings({
+    enabled: true,
+    reflectionResolution: isUltra ? "full-rate" : "low-rate",
+    strength: 0.78,
+    maxRoughness: 0.48
+  });
+  renderer.setGlobalIlluminationSettings({
+    enabled: isUltra,
+    profile: isUltra ? "quality" : "performance"
+  });
+  renderer.invalidateTemporalHistory();
+  panel.invalidate();
 }
 
 function resolveWeatherId(raw: string | null): FrontierWeatherId {
@@ -578,7 +696,8 @@ function resolveWeatherId(raw: string | null): FrontierWeatherId {
     day: "fairCumulus",
     dusk: "goldenDusk",
     rain: "lightRain",
-    night: "moonlitNight"
+    night: "moonlitNight",
+    snow: "heavySnow"
   };
   return alias[raw.toLowerCase()] ?? "morningMist";
 }
@@ -590,6 +709,8 @@ function setWeather(id: FrontierWeatherId): void {
   const cloudsOverride = query.get("clouds");
   const fogEnabled = fogOverride === "1" ? true : fogOverride === "0" ? false : meta.fogEnabled;
   const cloudsEnabled = cloudsOverride === "1" ? true : cloudsOverride === "0" ? false : meta.cloudsEnabled;
+  const isSnow = id === "heavySnow";
+  const isRain = id === "lightRain" || id === "storm";
 
   // Pacific Northwest Cascade latitude (~47°N), dramatic oblique side-key lighting across station & fir ridges
   scene.weather.setAstronomy({
@@ -597,34 +718,54 @@ function setWeather(id: FrontierWeatherId): void {
     dayOfYear: 268,
     northAzimuthDeg: 28
   });
-  scene.weather.clearSliderOverrides();
-  scene.weather.configure({
+  const controlsPatch = {
     cloudsEnabled,
-    cloudQuality: "balanced",
+    cloudQuality: "balanced" as const,
     fogEnabled,
     froxelEnabled: fogEnabled,
-    fogQuality: "balanced",
+    fogQuality: "balanced" as const,
     lightShaftsEnabled: fogEnabled && meta.lightShaftsEnabled,
-    precipitationEnabled: id === "lightRain" || id === "storm",
-    precipitationQuality: "balanced",
+    precipitationEnabled: isRain || isSnow,
+    precipitationQuality: "balanced" as const,
+    precipitationType: (isSnow ? "snow" : "rain") as "rain" | "snow",
     surfaceWeatherEnabled: true,
     lightningEnabled: id === "storm",
     exposureHoldEnabled: true,
-    syncFoliageWind: true,
-    timeSpeed: 0,
     ...(meta.cloudCoverage !== undefined ? { cloudCoverage: meta.cloudCoverage } : {})
-  });
-  scene.weather.resetLightning();
-  scene.weather.setPreset(id as WeatherPresetId, { syncTimeOfDay: true, syncSurface: true });
-  scene.weather.setTimeOfDay(meta.timeOfDay);
-  if (meta.wetnessOverride !== undefined || meta.puddleOverride !== undefined) {
-    scene.weather.setInertiaState({
-      wetness: meta.wetnessOverride,
-      puddleLevel: meta.puddleOverride,
-      snowAccumulation: 0
+  };
+  const surfacePatch =
+    meta.wetnessOverride !== undefined || meta.puddleOverride !== undefined || meta.snowOverride !== undefined
+      ? {
+          wetness: meta.wetnessOverride ?? 0,
+          puddleLevel: meta.puddleOverride ?? 0,
+          snowAccumulation: meta.snowOverride ?? 0
+        }
+      : undefined;
+
+  if (weatherPanelCtrl) {
+    weatherPanelCtrl.applyPreset(id as WeatherPresetId, {
+      syncTimeOfDay: true,
+      timeOfDay: meta.timeOfDay,
+      northAzimuthDeg: 28,
+      controls: controlsPatch,
+      surface: surfacePatch
     });
+    scene.weather.configure({ syncFoliageWind: true, timeSpeed: 0 });
+  } else {
+    scene.weather.clearSliderOverrides();
+    scene.weather.configure({
+      ...controlsPatch,
+      syncFoliageWind: true,
+      timeSpeed: 0
+    });
+    scene.weather.resetLightning();
+    scene.weather.setPreset(id as WeatherPresetId, { syncTimeOfDay: true, syncSurface: true });
+    scene.weather.setTimeOfDay(meta.timeOfDay);
+    if (surfacePatch) {
+      scene.weather.setInertiaState(surfacePatch);
+    }
   }
-  applyLightScale(meta.lightScale);
+  syncLocalLightsWithWeather();
   renderer?.resetExposure();
   renderer?.invalidateTemporalHistory();
   panel.invalidate();
@@ -642,6 +783,7 @@ function setCameraPose(
   camera.update();
   orbit.reset();
   walk.lookAt(orbit.target);
+  walk.saveState();
   walk.stop();
   renderer?.invalidateTemporalHistory();
   panel.invalidate();
@@ -1129,7 +1271,7 @@ function mountPhysicalLights(anchors: readonly LightAnchorSpec[]): void {
       spot.casts_shadow = Boolean(a.castShadow);
       spot.updateMatrices();
       scene.add(spot);
-      mountedLights.push({ light: spot, baseIntensity: a.intensity });
+      mountedLights.push({ light: spot, baseIntensity: a.intensity, baseShadow: Boolean(a.castShadow) });
     } else {
       const pt = new PointLight();
       pt.name = a.id;
@@ -1143,7 +1285,7 @@ function mountPhysicalLights(anchors: readonly LightAnchorSpec[]): void {
       pt.casts_shadow = Boolean(a.castShadow);
       pt.updateMatrices();
       scene.add(pt);
-      mountedLights.push({ light: pt, baseIntensity: finalBase });
+      mountedLights.push({ light: pt, baseIntensity: finalBase, baseShadow: Boolean(a.castShadow) });
     }
   }
 }
@@ -1218,7 +1360,69 @@ const performanceCapture = createPerformanceCapture({
   cloudsEnabled: () => scene.weather.snapshot().controls.cloudsEnabled
 });
 
+async function releaseScene(): Promise<void> {
+  if (closed) return;
+  closed = true;
+  abort.abort();
+  cancelAnimationFrame(frameId);
+  loader.cancel();
+  disposeDevTools?.();
+  await cooked?.dispose();
+  renderer?.destroy();
+  renderer = undefined;
+}
+
 function setupPanel(): void {
+  // 1. Mount the canonical 8-category Bistro-parity EEngine library panel:
+  //    场景 / 相机 / 环境 / 光照(VSM·XeGTAO·SSSR·GI·BendSSS) / 后处理(输出·曝光·L0-L3含GT7) / 几何(LOD·HZB·Impostor) / 性能 / 诊断
+  //    Every effect — including initially OFF effects like GI, Froxel Fog, Light Shafts, Rain/Snow, DoF, Motion Blur, Lens Flare —
+  //    is exposed with full live toggles & sliders.
+  mountLibraryPanel({
+    id: "procedural-frontier",
+    panel,
+    renderer: () => renderer,
+    scene: () => scene,
+    camera,
+    controls: () => (navMode === "walk" ? walk : orbit),
+    canvas,
+    modules: ["vsm", "ao", "sssr", "gi"],
+    physicalSky: true,
+    nativeBaseline: false,
+    toneMapping: "engine",
+    cameraPresets: {
+      label: "精选电影机位",
+      choices: viewpoints.map((v) => ({ value: v.id, label: v.label })),
+      read: () => selectedViewpoint,
+      write: (v) => setViewpoint(v as ViewpointId)
+    },
+    postProcess: {
+      onControllerReady: (ctrl) => {
+        ctrl.setPresetId("default");
+      }
+    },
+    weather: {
+      onWeatherChange: () => {
+        syncLocalLightsWithWeather();
+      },
+      onPresetSelect: (preset) => {
+        if (preset in FRONTIER_WEATHERS) {
+          selectedWeather = preset as FrontierWeatherId;
+        }
+        syncLocalLightsWithWeather();
+      },
+      onResetPreset: () => {
+        setWeather(selectedWeather);
+      },
+      onControllerReady: (ctrl) => {
+        weatherPanelCtrl = ctrl;
+      }
+    },
+    resetCamera: () => setViewpoint(selectedViewpoint),
+    release: releaseScene,
+    report,
+    framing: () => ({ center: [0, 8, 0], radius: 115 })
+  });
+
   panel.metric("FPS", () => (smoothedFps > 0 ? smoothedFps.toFixed(1) : "—"));
   panel.metric("资产压缩", () =>
     frontierMeta ? `${frontierMeta.stats.cookedReleaseMiB} MiB (${frontierMeta.stats.compressionRatio}×)` : "—"
@@ -1237,68 +1441,141 @@ function setupPanel(): void {
     });
   });
 
-  const camFolder = panel.group("场景", "电影机位与气象", true);
-  const vpOpts: Record<string, string> = {};
-  for (const v of viewpoints) vpOpts[v.label] = v.id;
-  panel.bind(camFolder, {
-    label: "预设机位",
-    read: () => selectedViewpoint,
-    write: (v) => setViewpoint(v as ViewpointId),
-    options: { options: vpOpts }
-  });
-
+  // ── 场景 → 导演台（与 Bistro 酒馆对齐） ──
+  const directorFolder = panel.group("场景", "导演台", true);
   const wOpts: Record<string, string> = {};
   for (const w of Object.values(FRONTIER_WEATHERS)) wOpts[w.label] = w.id;
-  panel.bind(camFolder, {
-    label: "林地气象",
+  panel.bind(directorFolder, {
+    label: "林地气象预设",
     read: () => selectedWeather,
     write: (v) => setWeather(v as FrontierWeatherId),
     options: { options: wOpts }
   });
-
-  panel.bind(camFolder, {
+  panel.bind(directorFolder, {
+    label: "画质档位",
+    read: () => activeQualityTier,
+    write: (v) => applyQualityTier(v as FrontierQualityTier),
+    options: {
+      options: {
+        "流畅高帧 (0.85× FSR3 · 默认)": "balanced",
+        "极清全特效 (1.0× FSR3 · 开启 GI · Full SSSR)": "ultra"
+      }
+    }
+  });
+  panel.bind(directorFolder, {
     label: "漫游方式",
     read: () => navMode,
-    write: (v) => {
-      navMode = v as NavMode;
-      orbit.enabled = navMode === "orbit";
-      walk.enabled = navMode === "walk";
-      if (walk.enabled) walk.lookAt(orbit.target);
-      panel.invalidate();
-    },
-    options: { options: { "环绕观察 (Orbit)": "orbit", "自由穿行 (WASD)": "walk" } }
+    write: (v) => setNavMode(v as NavMode),
+    options: { options: { "自由穿行 (WASD 默认)": "walk", "环绕观察 (Orbit)": "orbit" } }
   });
-
-  panel.bind(camFolder, {
+  panel.bind(directorFolder, {
     label: "天气风场播放",
     read: () => weatherPlaying,
-    write: (v) => { weatherPlaying = Boolean(v); }
+    write: (v) => {
+      weatherPlaying = Boolean(v);
+    }
   });
 
-  panel.bind(camFolder, {
-    label: "全局风速 (m/s)",
-    read: () => scene.weather.snapshot().controls.windSpeed ?? WEATHER_PRESETS[scene.weather.preset].wind.speedMetersPerSecond,
-    write: (v) => { scene.weather.configure({ windSpeed: v }); },
-    options: { min: 0, max: 20, step: 0.5 }
+  // ── 相机 → 漫游模式切换（紧跟在自由穿行滑块下方） ──
+  const navFolder = panel.group("相机", "导航与机位", true);
+  panel.bind(navFolder, {
+    label: "漫游方式",
+    read: () => navMode,
+    write: (v) => setNavMode(v as NavMode),
+    options: { options: { "自由穿行 (WASD)": "walk", "环绕观察 (Orbit)": "orbit" } }
   });
 
+  // ── 光照 → 前哨站局部灯具（与 Bistro 巴黎街灯对齐） ──
+  const lightsFolder = panel.group("光照", "前哨站局部灯具", false);
+  panel.bind(lightsFolder, {
+    label: "灯具开关策略",
+    read: () => localLightMode,
+    write: (v) => {
+      localLightMode = v as FrontierLightMode;
+      syncLocalLightsWithWeather();
+      panel.invalidate();
+    },
+    options: {
+      options: {
+        "自动随昼夜点亮": "auto",
+        "常开 (On)": "on",
+        "常关 (Off)": "off"
+      }
+    }
+  });
+  panel.bind(lightsFolder, {
+    label: "灯具亮度倍率",
+    read: () => localLightMultiplier,
+    write: (v) => {
+      localLightMultiplier = v;
+      syncLocalLightsWithWeather();
+    },
+    options: { min: 0, max: 3.0, step: 0.05 }
+  });
+  panel.bind(lightsFolder, {
+    label: "局部灯具投影",
+    read: () => localLightShadowsEnabled,
+    write: (v) => {
+      localLightShadowsEnabled = Boolean(v);
+      syncLocalLightsWithWeather();
+    }
+  });
+
+  // ── 场景 → 通道 B 实时程序化地被（总开关 + 4 分组开关 + 密度/视距/重算） ──
   const ecoFolder = panel.group("场景", "通道 B 实时程序化地被", true);
+  panel.bind(ecoFolder, {
+    label: "启用程序化 3D 地被",
+    read: () => gcMasterEnabled,
+    write: (v) => {
+      gcMasterEnabled = Boolean(v);
+      syncGroundCoverVisibility();
+      panel.invalidate();
+    }
+  });
+  for (const [key, label] of [
+    ["meadow", "草甸曲叶草海"],
+    ["fern", "林缘 3D 蕨类"],
+    ["moss", "苔藓地被"],
+    ["litter", "枯枝落叶碎屑"]
+  ] as const) {
+    panel.bind(ecoFolder, {
+      label,
+      read: () => gcGroupEnabled[key],
+      write: (v) => {
+        gcGroupEnabled[key] = Boolean(v);
+        syncGroundCoverVisibility();
+      },
+      disabled: () => !gcMasterEnabled
+    });
+  }
   panel.bind(ecoFolder, {
     label: "草甸密度",
     read: () => liveMeadowDensity,
-    write: (v) => { liveMeadowDensity = v; rebuildLiveGroundCoverSurface(256); },
+    write: (v) => {
+      liveMeadowDensity = v;
+      rebuildLiveGroundCoverSurface(256);
+    },
+    disabled: () => !gcMasterEnabled,
     options: { min: 0, max: 1.5, step: 0.05 }
   });
   panel.bind(ecoFolder, {
     label: "林缘蕨类密度",
     read: () => liveFernDensity,
-    write: (v) => { liveFernDensity = v; rebuildLiveGroundCoverSurface(256); },
+    write: (v) => {
+      liveFernDensity = v;
+      rebuildLiveGroundCoverSurface(256);
+    },
+    disabled: () => !gcMasterEnabled,
     options: { min: 0, max: 1.5, step: 0.05 }
   });
   panel.bind(ecoFolder, {
     label: "苔藓密度",
     read: () => liveMossDensity,
-    write: (v) => { liveMossDensity = v; rebuildLiveGroundCoverSurface(256); },
+    write: (v) => {
+      liveMossDensity = v;
+      rebuildLiveGroundCoverSurface(256);
+    },
+    disabled: () => !gcMasterEnabled,
     options: { min: 0, max: 1.5, step: 0.05 }
   });
   panel.bind(ecoFolder, {
@@ -1322,6 +1599,7 @@ function setupPanel(): void {
         }
       }
     },
+    disabled: () => !gcMasterEnabled,
     options: { min: 0.5, max: 1.5, step: 0.05 }
   });
   panel.bind(ecoFolder, {
@@ -1334,6 +1612,7 @@ function setupPanel(): void {
         for (const e of entries) e.layer.cellSize = Math.max(0.11, e.baseCellSize * invSqrt);
       }
     },
+    disabled: () => !gcMasterEnabled,
     options: { min: 0.5, max: 1.5, step: 0.05 }
   });
   panel.action(ecoFolder, "随机新种子重算地被分布", () => {
@@ -1341,20 +1620,21 @@ function setupPanel(): void {
     rebuildLiveGroundCoverSurface(256);
   });
 
-  mountPostProcessControls({
-    panel,
-    scene: () => scene,
-    renderer: () => renderer
-  });
-
+  // ── 诊断 → 方案 A+B 管线指标 ──
   const diagFolder = panel.group("诊断", "方案 A+B 管线指标", false);
   statusPre = document.createElement("pre");
   statusPre.className = "pf-status-pre";
   statusPre.textContent = "等待资产加载…";
   panel.content(diagFolder, statusPre);
-  panel.onRefresh(() => {
-    if (statusPre) statusPre.textContent = JSON.stringify(report(), null, 2);
-  });
+  panel.onRefresh(
+    () => {
+      if (statusPre) statusPre.textContent = JSON.stringify(report(), null, 2);
+    },
+    { folder: diagFolder, intervalMs: 1000 }
+  );
+
+  // Open on "场景 -> 导演台" matching Bistro's smoked-glass director deck
+  panel.open(directorFolder);
 }
 
 async function boot(): Promise<void> {
@@ -1435,14 +1715,14 @@ async function boot(): Promise<void> {
 
   updateViewportSize();
 
-  // Filmic AAA Pacific Northwest color grading (AgX + Local Exposure + subtle scatter Bloom)
+  // Filmic AAA Pacific Northwest color grading (EEngine GT7 Filmic + Local Exposure + subtle scatter Bloom)
   scene.postProcess.set({
     colorGrading: {
-      toneMapping: "agx",
-      contrast: 1.08,
-      saturation: 1.08,
-      vibrance: 0.12,
-      temperature: 0.03
+      toneMapping: "engine",
+      contrast: 1.04,
+      saturation: 1.06,
+      vibrance: 0.10,
+      temperature: 0.02
     },
     filmFinish: {
       vignetteIntensity: 0.14,
@@ -1644,7 +1924,9 @@ async function boot(): Promise<void> {
   tryWireTerrainDetailSplat();
   const hudHidden = query.get("hud") === "0";
   document.body.classList.toggle("pf-hud-hidden", hudHidden);
-  panel.setCollapsed(true);
+  if (hudHidden) {
+    panel.setCollapsed(true);
+  }
   panel.setEnabled(!hudHidden);
 
   pacing = new ExampleFramePacing(
@@ -1654,6 +1936,7 @@ async function boot(): Promise<void> {
       else orbit.update(delta);
       camera.update();
       if (weatherPlaying) {
+        weatherPanelCtrl?.tick(delta);
         scene.weather.update(delta);
       }
     },
