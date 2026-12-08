@@ -3156,6 +3156,8 @@ fn deferred_sample_reflection(
     let frac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
     var accum = vec4f(0.0);
     var wsum = 0.0;
+    var fb_val = vec4f(0.0);
+    var fb_rel = 1.0e9;
     for (var t = 0u; t < 4u; t++) {
       let tx = t & 1u;
       let ty = t >> 1u;
@@ -3165,11 +3167,15 @@ fn deferred_sample_reflection(
         continue;
       }
       let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
-      if (rel_z > 0.08) {
-        continue;
-      }
       let n_dot = dot(sssr_work_normal(ws), target_normal);
       if (n_dot < 0.75) {
+        continue;
+      }
+      if (rel_z < fb_rel && rel_z < 0.25) {
+        fb_rel = rel_z;
+        fb_val = vec4f(wg_refl_rad[slot]);
+      }
+      if (rel_z > 0.08) {
         continue;
       }
       let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
@@ -3182,6 +3188,9 @@ fn deferred_sample_reflection(
     }
     if (wsum > 1.0e-5) {
       return accum / wsum;
+    }
+    if (fb_rel < 0.25) {
+      return fb_val;
     }
     return vec4f(0.0);
   }
@@ -3671,7 +3680,9 @@ fn main(
 
     let gi_spec_conf = smoothstep(0.25, 0.70, saturate(half_gi.conf_reactive.x));
     let gi_spec_raw_vis = saturate(gi_sky) * select(1.0, gi_spec_conf, gi_valid > 0.0);
-    let gi_spec_vis = smoothstep(0.06, 0.30, gi_spec_raw_vis) * gi_spec_raw_vis;
+    // Indoor deadzone: local_spec (SH-L1) already carries escaped doorway/skylight sky bounce,
+    // so only blend unoccluded outdoor sky IBL once hemisphere sky visibility reaches genuine outdoor levels.
+    let gi_spec_vis = smoothstep(0.20, 0.55, gi_spec_raw_vis) * gi_spec_raw_vis;
     let base_spec_occ = select(
       gi_spec_vis,
       saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * mat_roughness - 1.0)) - 1.0 + gi_spec_vis),
@@ -3686,7 +3697,8 @@ fn main(
       if (gi_valid <= 0.0) {
         radiance = mix(environment_radiance * gi_spec_vis, environment_radiance * gi_far_sky, gi_far_fade);
       } else if (base_spec_occ < 0.999) {
-        let local_spec = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+        let raw_local_spec = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+        let local_spec = mix(raw_local_spec, dbg_gi_diff, mat_roughness * mat_roughness);
         radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance * gi_far_sky, gi_far_fade);
       }
     }`

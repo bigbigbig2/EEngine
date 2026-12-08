@@ -20,9 +20,10 @@ export const SSSR_WORK_SURFACE_BYTES = 16;
 export const SSSR_MIRROR_ITEM_BYTES = 32;
 export const SSSR_MIRROR_QUEUE_MAX = 4096;
 
-/** Dynamic mirror-miss queue capacity (4x headroom over old 6.32% ceiling while bounding SDF fallback budget). */
+/** Dynamic mirror-miss queue capacity (2x2 temporal-leader coalesced: covers >50% of 1080p screen
+ * simultaneously missing HiZ within the <42 MiB owned working-set ceiling). */
 export function sssrMirrorQueueCapacity(tiles: number): number {
-  return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, tiles), 16384);
+  return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, tiles * 8), 65536);
 }
 export const SSSR_COUNT_BYTES = 16;
 export const SSSR_TRACE_ARGS_BYTES = 16;

@@ -75,7 +75,8 @@ fn candidate(
   curr_normal: vec3f,
   curr_alpha: f32,
   curr_lobe: u32,
-  expected_depth: f32
+  expected_depth: f32,
+  grazing: f32
 ) -> Candidate {
   var result: Candidate;
   if (!sssr_inside(uv)) {
@@ -105,7 +106,9 @@ fn candidate(
     let old_depth = sssr_linear_depth(sssr_uv(vec2i(old_full_px)), old.z, frame.previous_inv_projection);
     let relative_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-5);
     let similarity = dot(sssr_work_normal(old), curr_normal);
-    if (relative_error > 0.03 || similarity < 0.9 || abs(sssr_work_alpha(old) - curr_alpha) > 0.1) {
+    let is_coplanar = similarity >= 0.95;
+    let max_rel = select(0.03, mix(0.04, 0.16, grazing), is_coplanar);
+    if (relative_error > max_rel || similarity < 0.9 || abs(sssr_work_alpha(old) - curr_alpha) > 0.1) {
       continue;
     }
     let signal = textureLoad(history_signal, pixel, 0);
@@ -115,7 +118,8 @@ fn candidate(
     }
     let previous_center = vec2f(old_full_px) + vec2f(0.5);
     let footprint = max(vec2f(0.0), vec2f(1.0) - abs(previous_center - uv * vec2f(frame.dimensions.xy)) / f32(frame.work.z));
-    let weight = footprint.x * footprint.y * exp(-relative_error * 80.0) * pow(max(similarity, 0.0), 16.0);
+    let depth_k = select(80.0, mix(60.0, 16.0, grazing), is_coplanar);
+    let weight = footprint.x * footprint.y * exp(-relative_error * depth_k) * pow(max(similarity, 0.0), 16.0);
     result.color += color * weight;
     result.confidence += saturate(signal.a) * weight;
     result.statistics += textureLoad(history_statistics, pixel, 0) * weight;
@@ -170,6 +174,9 @@ fn main(
 
   if (sssr_work_eligible(surface)) {
     let is_traced = sssr_work_traced(surface);
+    let is_mirror_deferred = is_traced && current.a < -0.5;
+    let has_own_sample = is_traced && !is_mirror_deferred;
+    confidence = select(saturate(current.a), clamp(-(current.a + 1.0), 0.0, 1.0), is_mirror_deferred);
     let curr_normal = sssr_work_normal(surface);
     let curr_alpha = sssr_work_alpha(surface);
     let curr_lobe = sssr_work_lobe(surface);
@@ -187,11 +194,13 @@ fn main(
     var ortho_w = 0.0;
     var ortho_best_w = 0.0;
     var ortho_best_off = vec2i(0);
-    var conf_min = select(1.0, confidence, is_traced);
-    var conf_max = select(0.0, confidence, is_traced);
+    var best_nbr_w = 0.0;
+    var best_nbr_off = vec2i(0);
+    var conf_min = select(1.0, confidence, has_own_sample);
+    var conf_max = select(0.0, confidence, has_own_sample);
 
     // Stage 1: Single 3x3 LDS pass over traced neighbors computes moments, pre-temporal bilateral,
-    // and zero-extra-pass checkerboard reconstruction for untraced pixels.
+    // and zero-extra-pass reconstruction for checkerboard-untraced & 2x2 mirror-deferred pixels.
     for (var y = 0u; y < 3u; y++) {
       for (var x = 0u; x < 3u; x++) {
         if (x == 1u && y == 1u) {
@@ -202,10 +211,13 @@ fn main(
         if ((hs.y & 0xc0000u) != 0xc0000u || ((hs.y >> 16u) & 1u) != curr_lobe) {
           continue;
         }
+        let nbr_val = halo_raw[h_idx];
+        if (nbr_val.a < -0.5) {
+          continue;
+        }
         let n_dot = dot(deferred_oct_decode(unpack2x16snorm(hs.x)), curr_normal);
         let a_diff = abs(unpack2x16float(hs.y & 0xffffu).x - curr_alpha);
         if (n_dot > 0.9 && a_diff <= 0.12) {
-          let nbr_val = halo_raw[h_idx];
           let nbr_conf = saturate(nbr_val.a);
           other_mean += nbr_val.rgb;
           other_second += nbr_val.rgb * nbr_val.rgb;
@@ -218,13 +230,19 @@ fn main(
           nbr_filt_rgb += nbr_val.rgb * bw;
           nbr_filt_conf += nbr_conf * bw;
           nbr_filt_w += bw;
-          if (!is_traced && is_ortho) {
-            ortho_rgb += nbr_val.rgb * bw;
-            ortho_conf += saturate(nbr_val.a) * bw;
-            ortho_w += bw;
-            if (bw > ortho_best_w) {
-              ortho_best_w = bw;
-              ortho_best_off = vec2i(i32(x) - 1, i32(y) - 1);
+          if (!has_own_sample) {
+            if (bw > best_nbr_w) {
+              best_nbr_w = bw;
+              best_nbr_off = vec2i(i32(x) - 1, i32(y) - 1);
+            }
+            if (is_ortho) {
+              ortho_rgb += nbr_val.rgb * bw;
+              ortho_conf += nbr_conf * bw;
+              ortho_w += bw;
+              if (bw > ortho_best_w) {
+                ortho_best_w = bw;
+                ortho_best_off = vec2i(i32(x) - 1, i32(y) - 1);
+              }
             }
           }
         }
@@ -233,12 +251,16 @@ fn main(
 
     var cur_rgb = current.rgb;
     var ray_dist = -1.0;
-    if (is_traced || !(ortho_best_w > 0.0)) {
+    if (has_own_sample) {
       ray_dist = textureLoad(ray_length, pixel, 0).x;
-    } else {
+    } else if (ortho_best_w > 0.0) {
       ray_dist = textureLoad(ray_length, sssr_work_clamp(pixel + ortho_best_off), 0).x;
+    } else if (best_nbr_w > 0.0) {
+      ray_dist = textureLoad(ray_length, sssr_work_clamp(pixel + best_nbr_off), 0).x;
+    } else {
+      ray_dist = textureLoad(ray_length, pixel, 0).x;
     }
-    if (!is_traced) {
+    if (!has_own_sample) {
       if (ortho_w > 1e-5) {
         cur_rgb = ortho_rgb / ortho_w;
         confidence = ortho_conf / ortho_w;
@@ -272,10 +294,10 @@ fn main(
     }
 
     result = cur_rgb;
-    let total = other_total + select(0.0, 1.0, is_traced);
+    let total = other_total + select(0.0, 1.0, has_own_sample);
     let safe_total = max(total, 1.0);
-    let mean = select(cur_rgb, (other_mean + select(vec3f(0.0), cur_rgb, is_traced)) / safe_total, total > 0.0);
-    let second = other_second + select(vec3f(0.0), cur_rgb * cur_rgb, is_traced);
+    let mean = select(cur_rgb, (other_mean + select(vec3f(0.0), cur_rgb, has_own_sample)) / safe_total, total > 0.0);
+    let second = other_second + select(vec3f(0.0), cur_rgb * cur_rgb, has_own_sample);
     let deviation = select(vec3f(0.0), sqrt(max(second / safe_total - mean * mean, vec3f(0.0))), total > 0.0);
 
     let full_pixel = vec2i(sssr_work_pixel(surface));
@@ -292,11 +314,15 @@ fn main(
     if (frame.state.z != 0u && !disoccluded) {
       let curr_full = temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z);
       let expected_depth = reproj.expected_depth;
+      let view_pos = sssr_unproject(vec3f(uv, surface.z), frame.inv_projection);
+      let view_dir = sssr_normalize(-view_pos);
+      let view_n = sssr_normalize((frame.view * vec4f(curr_normal, 0.0)).xyz);
+      let grazing = 1.0 - saturate(abs(dot(view_n, view_dir)));
       let surface_uv = uv - reproj.motion;
-      let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
+      let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
       var hit_history: Candidate;
       if (ray_dist >= 0.0 && curr_alpha < 0.04) {
-        var view_ray = sssr_unproject(vec3f(uv, surface.z), frame.inv_projection);
+        var view_ray = view_pos;
         let length_surface = length(view_ray);
         view_ray *= (length_surface + ray_dist) / max(length_surface, 1e-20);
         let virtual_world = (frame.inv_view * vec4f(view_ray, 1.0)).xyz;
@@ -305,7 +331,7 @@ fn main(
         if (v_clip.w > 0.05) {
           let v_ndc = v_clip.xy / v_clip.w;
           let hit_uv = v_ndc * vec2f(0.5, -0.5) + vec2f(0.5);
-          hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
+          hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
         }
       }
       var selected = surface_history;
@@ -318,10 +344,10 @@ fn main(
       accepted = selected.weight > 0.1;
       if (accepted) {
         let max_hist = mix(32.0, 12.0, smoothstep(0.0225, 0.16, curr_alpha));
-        let count = min(selected.statistics.y + select(0.5, 1.0, is_traced), max_hist);
+        let count = min(selected.statistics.y + select(0.5, 1.0, has_own_sample), max_hist);
         var history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
-        if (!is_traced && curr_alpha < 0.0225) {
-          history_weight = clamp(max(history_weight, 0.85), 0.0, 0.95);
+        if (!has_own_sample && curr_alpha < 0.0225) {
+          history_weight = clamp(max(history_weight, 0.78), 0.0, 0.94);
         }
         let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha));
         let extent = sigma_mult * deviation + abs(mean) * 0.02 + vec3f(0.0001 * exp_cur);

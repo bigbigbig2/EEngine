@@ -646,7 +646,7 @@ fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: 
   // so low-confidence / newly disoccluded isolated edge pixels never flash unoccluded sky IBL.
   let conf_gate = smoothstep(0.25, 0.70, saturate(probe.visibility.a));
   let raw_vis = saturate(probe.visibility.r) * select(1.0, conf_gate, probe.valid > 0.0);
-  let visibility = smoothstep(0.06, 0.30, raw_vis) * raw_vis;
+  let visibility = smoothstep(0.20, 0.55, raw_vis) * raw_vis;
   if probe.valid <= 0.0 {
     return environment * visibility;
   }
