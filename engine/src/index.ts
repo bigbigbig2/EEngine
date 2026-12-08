@@ -1,6 +1,47 @@
 export { loadModel } from "./loaders/loadModel.js";
 export type { LoadModelOptions } from "./loaders/loadModel.js";
 export { ModelAsset } from "./assets/ModelAsset.js";
+export { createProceduralModel, proceduralModelKey } from "./assets/geometry-product/ProceduralModel.js";
+export {
+  ProceduralMaterialBaker,
+  bakeProceduralMaterialSetCpu,
+  createStandardMaterialFromProceduralSet,
+  type BakedProceduralTextureSet,
+  type ProceduralBakeBatchResult,
+  type ProceduralMaterialKind,
+  type ProceduralMaterialRecipe,
+  type ProceduralStandardMaterialOptions
+} from "./procedural/ProceduralMaterialBaker.js";
+export {
+  synthesizeConiferBoughAtlas,
+  type SynthesizedFoliageAtlas
+} from "./procedural/ProceduralFoliageAtlas.js";
+export {
+  buildProceduralConiferTree,
+  buildProceduralTerrainField,
+  composeInstanceMatrix4,
+  createBeveledBoxPart,
+  createCylinderPart,
+  createDeterministicRng,
+  createLathePart,
+  createSteelHBeamPart,
+  createStratifiedRockPart,
+  createTubeSweepPart,
+  finalizeProceduralGeometry,
+  mergeProceduralParts,
+  transformPart,
+  type BiomePlacement,
+  type HardSurfaceStyleOptions,
+  type PartTransform,
+  type ProceduralConiferTreeOptions,
+  type ProceduralConiferTreeResult,
+  type ProceduralPart,
+  type ProceduralTerrainOptions,
+  type ProceduralTerrainResult,
+  type StratifiedRockOptions,
+  type Vec2Tuple,
+  type Vec3Tuple
+} from "./procedural/ProceduralGeometrySdk.js";
 export { ModelDefinition } from "./assets/ModelDefinition.js";
 export { ModelInstance } from "./scene/ModelInstance.js";
 export type { ModelNodeHandle } from "./scene/ModelInstance.js";

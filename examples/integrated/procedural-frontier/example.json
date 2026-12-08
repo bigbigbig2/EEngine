@@ -1,0 +1,6 @@
+{
+  "id": "procedural-frontier",
+  "title": "Procedural Frontier · 零资产 WebGPU 双题材 AAA 林地科幻前哨站",
+  "description": "0 KB 外部模型与贴图：通过 WebGPU Compute 单批烘焙 14 套工业/科幻/自然无缝 PBR 材质、硬表面 CAD 倒角原语建造前哨站与钢构中继塔、生物力学针叶树与 Voronoi 分层巨岩生态散布，直通 EEngine Virtual Geometry、GI、XeGTAO、SSSR、VSM 与全气象系统。",
+  "tags": ["integrated", "procedural", "webgpu-compute", "zero-asset", "forest", "scifi", "industrial", "gi", "vsm", "sssr"]
+}
