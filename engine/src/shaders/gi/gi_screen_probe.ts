@@ -964,20 +964,20 @@ fn gi_screen_probe_screen_trace(
           }
         }
       } else if spp >= 16u {
-        let phaseHash = gi_probe_mix32(
-          (probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u) ^ (blockIdx * 83492791u)
-        );
+        // Deterministic 2x2 sub-quadrant complementarity across adjacent probes so every 2x2 block
+        // covers 100% of 8x8 fine octahedral directions on Frame 1 of rapid camera whips.
+        let spatialQuad = (probeCoord.x & 1u) | ((probeCoord.y & 1u) << 1u);
         let subStride = select(0u, 2u, localRay >= 16u);
-        subIdx = (probeFrame + (phaseHash & 3u) + subStride) & 3u;
+        subIdx = (probeFrame + spatialQuad + subStride) & 3u;
       } else {
-        // Checkerboard-stratified 4x4 permutation: every 8-ray half spans all 4 hemisphere quadrants
-        // uniformly on Frame 1 (eliminates single-half-hemisphere sky/dark-wall blotches on whips).
+        // Deterministic 2D checkerboard 4x4 stratification: every orthogonal probe pair covers
+        // all 16/16 hemisphere directions on Frame 1 (eliminates random clustering & whip blotches).
         const STRATIFIED_4X4 = array<u32, 16>(
           0u, 2u, 5u, 7u, 8u, 10u, 13u, 15u,
           1u, 3u, 4u, 6u, 9u, 11u, 12u, 14u
         );
         let probePhase = gi_probe_mix32((probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u));
-        let halfParity = (probePhase & 1u) * 8u;
+        let halfParity = ((probeCoord.x ^ probeCoord.y) & 1u) * 8u;
         let intraShift = (probePhase >> 1u) & 7u;
         let linearSlot = probeFrame * spp + halfParity + localRay;
         let halfIdx = (linearSlot >> 3u) & 1u;
@@ -1450,8 +1450,17 @@ fn gi_screen_probe_oct_temporal(
               }
             }
             if cnt == 0u {
-              // Full 2x2 bilinear plane/normal-weighted previous-probe reprojection with tightened
-              // C1 depth taper so foreground dark columns never steal sunlit history from background pillars.
+              // Full 2x2 bilinear grazing-aware plane/normal-weighted previous-probe reprojection:
+              // preserves temporal history on grazing walls rotating at high yaw speeds while still
+              // strictly rejecting foreground-pillar vs background-wall depth jumps.
+              let prevFwdRaw = vec3f(
+                gi_probe_params.prevViewProjection[0].w,
+                gi_probe_params.prevViewProjection[1].w,
+                gi_probe_params.prevViewProjection[2].w
+              );
+              let prevFwdLen = length(prevFwdRaw);
+              let cosViewN = select(1.0, abs(dot(curN, prevFwdRaw / prevFwdLen)), prevFwdLen > 1e-5);
+              let coplanarMaxRel = clamp(0.09 / max(cosViewN, 0.36), 0.10, 0.25);
               let pBase = vec2i(floor(pGridF));
               let frac = pGridF - floor(pGridF);
               for (var dy = 0; dy <= 1; dy++) {
@@ -1466,7 +1475,7 @@ fn gi_screen_probe_oct_temporal(
                   }
                   let pn = gi_probe_oct_decode(pm.xy);
                   let nd = dot(pn, curN);
-                  let maxRel = select(0.06, 0.10, nd >= 0.90);
+                  let maxRel = select(0.06, coplanarMaxRel, nd >= 0.92);
                   let relD = abs(pm.b - prevExpectedDepth) / max(prevExpectedDepth, 0.1);
                   if relD >= maxRel || nd <= 0.78 {
                     continue;
@@ -1917,10 +1926,13 @@ fn gi_screen_probe_oct_spatial_sh(
             continue;
           }
           let cosAng = dot(fromCenter / fcLen, dCenter);
-          if cosAng < 0.80 {
+          // When filling an untraced Frame-1 empty cell (!cValid), relax the parallax cone from
+          // 0.80 to 0.45 so complementary checkerboard neighbors fill 100% of the hemisphere cleanly.
+          let minCos = select(0.80, 0.45, !cValid);
+          if cosAng < minCos {
             continue;
           }
-          let angNorm = saturate((cosAng - 0.80) * 5.0);
+          let angNorm = saturate((cosAng - minCos) / max(1.0 - minCos, 1e-4));
           parallaxW = angNorm * angNorm;
         } else if fcLen <= 0.08 {
           continue;
@@ -2029,12 +2041,14 @@ fn gi_screen_probe_oct_spatial_sh(
 `;
 }
 
-/** Pass 3C / 3D: Coplanar Probe-Space SH-L1 Spatial Filter (120x68 probes, ~0.04 ms/pass).
- * Widens coplanar flat-surface sample sharing past Pass 3B's 3x3 directional footprint without
- * bleeding across corners, thin walls, or doorways via exact 3D plane distance + normal gate +
- * midpoint coplanarity barrier along every step >= 2 offset. */
-export function giScreenProbeShSpatialWgsl(step: number): string {
+/** Pass 3C / 3D / 3E / 3F: Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (120x68 probes, ~0.02 ms/pass).
+ * - step 1 & step 2 (maxGateAge == 0): monotonic B3-spline/Gaussian filter on all probes.
+ * - step 4 & step 8 (maxGateAge > 0): strictly history-gated disocclusion scales (0% blur pass-through
+ *   on converged probes, expanding to +-240 px strictly inside the coplanar wall barrier on Frame 1 whips). */
+export function giScreenProbeShSpatialWgsl(step: number, maxGateAge = 0): string {
   const stepI = Math.max(1, Math.floor(step));
+  const gateAgeF = Math.max(0, Math.floor(maxGateAge));
+  const isWideDisocc = gateAgeF > 0;
   return /* wgsl */ `
 ${SHARED_STRUCTS_WGSL}
 
@@ -2069,7 +2083,7 @@ fn gi_probe_coplanar_ok(coord: vec2i, grid: vec2i, cPos: vec3f, cN: vec3f, cDept
   }
   let deltaP = g.positionDepth.xyz - cPos;
   let worldDist = length(deltaP);
-  if worldDist > max(1.2, cDepth * 0.40) {
+  if worldDist > ${isWideDisocc ? "max(2.8, cDepth * 0.65)" : "max(1.2, cDepth * 0.40)"} {
     return 0.0;
   }
   let planeDist = abs(dot(deltaP, cN));
@@ -2114,6 +2128,19 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
   let cDepth = cMeta.b;
   let maxPlane = max(0.04, cDepth * 0.02);
   let cRh = unpack2x16float(cRaw1.w);
+  let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
+  let cAge = cRh.y * maxHistory;
+  ${
+    isWideDisocc
+      ? `// Wide disocclusion scale (step ${stepI}): strict pass-through once probe age reaches ${gateAgeF} frames.
+  if cAge >= ${gateAgeF}.0 {
+    textureStore(gi_out_sh0, center, cRaw0);
+    textureStore(gi_out_sh1, center, cRaw1);
+    return;
+  }
+  let disoccGate = saturate((${gateAgeF}.0 - cAge) * (1.0 / ${Math.max(1, gateAgeF - 1)}.0));`
+      : `let disoccBoost = saturate((8.0 - cAge) * (1.0 / 7.0));`
+  }
 
   let cW = max(cSc.y, 0.15);
   var sh_r = vec4f(unpack2x16float(cRaw0.x), unpack2x16float(cRaw0.y)) * cW;
@@ -2166,14 +2193,24 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
       let nr = vec4f(unpack2x16float(r0.x), unpack2x16float(r0.y));
       let ng = vec4f(unpack2x16float(r0.z), unpack2x16float(r0.w));
       let nb = vec4f(unpack2x16float(r1.x), unpack2x16float(r1.y));
-      // Monotonic B3-spline/Gaussian A-Trous weights (1.0 center, 0.50 axis, 0.25 diag)
-      // paired with step=1 -> step=2 dispatches eliminate comb-filter banding; freshly
-      // disoccluded probes (cRh.y < 0.25) widen smoothing strictly inside the coplanar barrier.
-      let disoccBoost = saturate((0.25 - cRh.y) * 4.0);
-      let axisW = mix(0.50, 0.78, disoccBoost);
-      let diagW = mix(0.25, 0.45, disoccBoost);
+      let nRh = unpack2x16float(r1.w);
+      let nAge = nRh.y * maxHistory;
+      // Prefer already-converged coplanar peers when filling freshly disoccluded walls,
+      // and shield converged walls from noisy age-1 whipped border probes.
+      let ageW = select(
+        0.20 + 0.80 * saturate(nAge * 0.25),
+        1.0 + saturate(nAge * (1.0 / 8.0)) * 3.0,
+        cAge < 8.0
+      );
+      ${
+        isWideDisocc
+          ? `let axisW = 0.85 * disoccGate;
+      let diagW = 0.60 * disoccGate;`
+          : `let axisW = mix(0.50, 0.85, disoccBoost);
+      let diagW = mix(0.25, 0.60, disoccBoost);`
+      }
       let spatialW = select(diagW, axisW, dx == 0 || dy == 0);
-      let w = spatialW * geoW * max(sc.y, 0.05);
+      let w = spatialW * geoW * max(sc.y, 0.05) * ageW;
       let nLum = dot(max(vec3f(nr.x, ng.x, nb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
       if nLum > maxTapLum {
         maxTapLum = nLum;
@@ -2194,15 +2231,16 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  // Scale-invariant single-outlier probe rejection across 32-48 px coplanar spans: require >= 4
-  // agreeing peers and > 6x + 0.005 linear so real doorway/arch illumination gradients survive.
+  // Scale-invariant single-outlier probe rejection: tighter (3.0x) on Frame 1-3 whips so a single
+  // lucky sunlit ray cannot bloom into a bright cloud, relaxing to 6.0x once converged.
   if tapCnt >= 4u && totalW > maxTapW + 1e-4 {
     let remW = totalW - maxTapW;
     let remR = max(sh_r.x - maxTapR.x * maxTapW, 0.0);
     let remG = max(sh_g.x - maxTapG.x * maxTapW, 0.0);
     let remB = max(sh_b.x - maxTapB.x * maxTapW, 0.0);
     let remMeanLum = dot(vec3f(remR, remG, remB), vec3f(0.2126, 0.7152, 0.0722)) / remW;
-    if maxTapLum > remMeanLum * 6.0 + 0.005 * GI_PROBE_INTERNAL_SCALE {
+    let outlierRatio = select(6.0, 3.0, cAge < 4.0);
+    if maxTapLum > remMeanLum * outlierRatio + 0.005 * GI_PROBE_INTERNAL_SCALE {
       sh_r -= maxTapR * maxTapW;
       sh_g -= maxTapG * maxTapW;
       sh_b -= maxTapB * maxTapW;
@@ -2687,6 +2725,10 @@ fn gi_edge_stabilize(
             let pb = vec2i(floor(prevPxF));
             let pf = prevPxF - floor(prevPxF);
             let prevExpectedDepth = prevClip.w;
+            let toCamDelta = gi_view_camera.view_matrix_inverse[3].xyz - worldPos;
+            let toCamLen = length(toCamDelta);
+            let cosViewN = select(1.0, abs(dot(geoN, toCamDelta / toCamLen)), toCamLen > 1e-5);
+            let coplanarMaxRel = clamp(0.09 / max(cosViewN, 0.36), 0.10, 0.25);
             for (var dy = 0; dy <= 1; dy++) {
               for (var dx = 0; dx <= 1; dx++) {
                 let bilin = select(1.0 - pf.x, pf.x, dx == 1) * select(1.0 - pf.y, pf.y, dy == 1);
@@ -2695,7 +2737,7 @@ fn gi_edge_stabilize(
                 let pm = textureLoad(gi_prev_out_meta, at, 0);
                 if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
                 let nDot = dot(gi_probe_oct_decode(pm.xy), geoN);
-                let maxRel = select(0.06, 0.10, nDot >= 0.90);
+                let maxRel = select(0.06, coplanarMaxRel, nDot >= 0.92);
                 let relD = abs(pm.b - prevExpectedDepth) / max(prevExpectedDepth, 0.1);
                 if relD > maxRel || nDot < 0.78 { continue; }
                 let raw1 = textureLoad(gi_prev_out_sh1, at, 0);

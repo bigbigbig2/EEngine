@@ -79,6 +79,8 @@ interface ScreenProbeCorePipelines {
   readonly screenResolve: GPUComputePipeline;
   readonly probeShSpatial2: GPUComputePipeline;
   readonly probeShSpatial3: GPUComputePipeline;
+  readonly probeShSpatial4: GPUComputePipeline;
+  readonly probeShSpatial8: GPUComputePipeline;
   readonly edgeStabilize: GPUComputePipeline;
 }
 
@@ -126,14 +128,18 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
       compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s4", giScreenProbeShSpatialWgsl(4, 10), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
-    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeShSpatial3, edgeStabilize]) => ({
+    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeShSpatial3, probeShSpatial4, probeShSpatial8, edgeStabilize]) => ({
       place,
       prepare,
       sortMisses,
       screenResolve,
       probeShSpatial2,
       probeShSpatial3,
+      probeShSpatial4,
+      probeShSpatial8,
       edgeStabilize,
     }));
     corePipelineCache.set(device, pending);
@@ -256,6 +262,8 @@ interface ScreenProbeViewResources {
   octSpatialShG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   probeShSpatial2G0: GPUBindGroup | null;
   probeShSpatial3G0: GPUBindGroup | null;
+  probeShSpatial4G0: GPUBindGroup | null;
+  probeShSpatial8G0: GPUBindGroup | null;
   ping: 0 | 1;
   hasHistory: boolean;
   hasPrevCamPose: boolean;
@@ -759,6 +767,8 @@ export class GiScreenProbes {
       octSpatialShG0: null,
       probeShSpatial2G0: null,
       probeShSpatial3G0: null,
+      probeShSpatial4G0: null,
+      probeShSpatial8G0: null,
       ping: 0,
       hasHistory: false,
       hasPrevCamPose: false,
@@ -870,6 +880,32 @@ export class GiScreenProbes {
     state.probeShSpatial3G0 = device.createBindGroup({
       label: "GI/screen probe sh spatial s3 g0",
       layout: pipes.probeShSpatial3.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: state.probeShTmp0View },
+        { binding: 3, resource: state.probeShTmp1View },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.probeSh0View },
+        { binding: 6, resource: state.probeSh1View },
+      ],
+    });
+    state.probeShSpatial4G0 = device.createBindGroup({
+      label: "GI/screen probe sh spatial s4 g0",
+      layout: pipes.probeShSpatial4.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: state.probeSh0View },
+        { binding: 3, resource: state.probeSh1View },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.probeShTmp0View },
+        { binding: 6, resource: state.probeShTmp1View },
+      ],
+    });
+    state.probeShSpatial8G0 = device.createBindGroup({
+      label: "GI/screen probe sh spatial s8 g0",
+      layout: pipes.probeShSpatial8.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: state.paramsUniform } },
         { binding: 1, resource: { buffer: state.probeGeometry } },
@@ -1292,13 +1328,21 @@ export class GiScreenProbes {
     pass.setBindGroup(0, state.octSpatialShG0![cur]);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
-    // 8 & 9. Coplanar Probe-Space SH-L1 Spatial Filter (s=2, s=3)
+    // 8-11. Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (s1, s2 all probes; s4, s8 history-gated disocclusion only)
     pass.setPipeline(pipes.probeShSpatial2);
     pass.setBindGroup(0, state.probeShSpatial2G0!);
     pass.dispatchWorkgroups(gx, gy);
 
     pass.setPipeline(pipes.probeShSpatial3);
     pass.setBindGroup(0, state.probeShSpatial3G0!);
+    pass.dispatchWorkgroups(gx, gy);
+
+    pass.setPipeline(pipes.probeShSpatial4);
+    pass.setBindGroup(0, state.probeShSpatial4G0!);
+    pass.dispatchWorkgroups(gx, gy);
+
+    pass.setPipeline(pipes.probeShSpatial8);
+    pass.setBindGroup(0, state.probeShSpatial8G0!);
     pass.dispatchWorkgroups(gx, gy);
 
     // 10. 1-Pass 16x16 (14x14 interior, 10.2 KiB LDS) Edge Stabilizer -> Anchor A6 ping-pong output
