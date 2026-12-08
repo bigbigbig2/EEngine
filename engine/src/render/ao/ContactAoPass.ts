@@ -65,9 +65,19 @@ export class ContactAoPass {
   private hilbertView: GPUTextureView | null = null;
   private dummyGbufTexture: GPUTexture | null = null;
   private dummyGbufView: GPUTextureView | null = null;
+  private diagnosticCaptureTarget: GPUTexture | null = null;
   private destroyed = false;
 
   constructor(private readonly device: GPUDevice) {}
+
+  /** Cold diagnostic one-shot copy of the next encoded AO texture (0 B / 0 Pass when unused). */
+  armDiagnosticCapture(target: GPUTexture): void {
+    this.diagnosticCaptureTarget = target;
+  }
+
+  clearDiagnosticCapture(): void {
+    this.diagnosticCaptureTarget = null;
+  }
 
   async preparePipelines(mode: AmbientOcclusionMode): Promise<void> {
     if (this.destroyed) {
@@ -255,6 +265,20 @@ export class ContactAoPass {
         compute.setBindGroup(0, group);
         compute.dispatchWorkgroups(groupsX, groupsY);
         compute.end();
+
+        if (this.diagnosticCaptureTarget !== null) {
+          const dst = this.diagnosticCaptureTarget;
+          this.diagnosticCaptureTarget = null;
+          const outRes = resources.get(outTexId) as GPUTexture & { gpu_texture?: GPUTexture };
+          const src = outRes.gpu_texture ?? outRes;
+          if (dst.width === src.width && dst.height === src.height && dst.format === src.format) {
+            command.gpu_encoder.copyTextureToTexture(
+              { texture: src },
+              { texture: dst },
+              [src.width, src.height, 1]
+            );
+          }
+        }
       }
     );
 
@@ -294,6 +318,7 @@ export class ContactAoPass {
       return;
     }
     this.destroyed = true;
+    this.diagnosticCaptureTarget = null;
     this.bindGroups.clear();
     this.pipelines.clear();
     this.layouts.clear();

@@ -2080,6 +2080,14 @@ export class NativeTaaRuntime {
     return writtenHistory;
   }
 
+  /** Cold diagnostic access to the latest committed reconstructed linear HDR texture. */
+  get lastOutputTexture(): GPUTexture | null {
+    if (this.histories === null || !this.historyValid) {
+      return null;
+    }
+    return this.histories.color[this.index] ?? null;
+  }
+
   commit(fence: Promise<void> = Promise.resolve()): void {
     if (this.pending === null || this.checkpoint === null) {
       throw new Error("NativeTaa commit requires a prepared frame");

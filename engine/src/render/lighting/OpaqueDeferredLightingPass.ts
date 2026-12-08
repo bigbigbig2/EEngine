@@ -175,6 +175,21 @@ export class OpaqueDeferredLightingPass {
     );
   }
 
+  /** Cold diagnostic access to persistent half-res GI and sun-shadow textures (0 B when uncalled). */
+  get lastAuditProducts(): Readonly<{
+    halfGiDiff: GPUTexture | null;
+    halfGiSpec: GPUTexture | null;
+    halfGiMeta: GPUTexture | null;
+    sunShadowMask: GPUTexture | null;
+  }> {
+    return {
+      halfGiDiff: this.halfGiDiffTexture,
+      halfGiSpec: this.halfGiSpecTexture,
+      halfGiMeta: this.halfGiMetaTexture,
+      sunShadowMask: this.sunShadowMaskTexture
+    };
+  }
+
   get solarSampler(): GPUSampler {
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");

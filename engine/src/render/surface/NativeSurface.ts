@@ -879,6 +879,19 @@ export class NativeSurface {
     depth: GPUTexture;
     width: number;
     height: number;
+    deferredGbuf: Readonly<{
+      rt0: GPUTexture;
+      rt1: GPUTexture;
+      rt2: GPUTexture;
+      rt3: GPUTexture | null;
+    }> | null;
+    deferredLocalDirect: GPUTexture | null;
+    deferredLightingAudit: Readonly<{
+      halfGiDiff: GPUTexture | null;
+      halfGiSpec: GPUTexture | null;
+      halfGiMeta: GPUTexture | null;
+      sunShadowMask: GPUTexture | null;
+    }>;
   }> | null {
     const current = this.state ?? this.preparedState;
     if (current === null) {
@@ -889,7 +902,17 @@ export class NativeSurface {
       visibility: current.visibility,
       depth: current.depth,
       width: current.width,
-      height: current.height
+      height: current.height,
+      deferredGbuf: current.deferredGbuf
+        ? {
+            rt0: current.deferredGbuf.rt0,
+            rt1: current.deferredGbuf.rt1,
+            rt2: current.deferredGbuf.rt2,
+            rt3: current.deferredGbuf.rt3
+          }
+        : null,
+      deferredLocalDirect: current.deferredLocalDirect ?? null,
+      deferredLightingAudit: this.deferredLighting.lastAuditProducts
     };
   }
 

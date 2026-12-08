@@ -1485,6 +1485,26 @@ export class SssrRuntime {
     };
   }
 
+  /** Cold diagnostic access to the latest committed SSSR resolved radiance product. */
+  get lastProducts(): Readonly<{
+    radiance: GPUTexture;
+    statistics: GPUTexture;
+    rayLength: GPUTexture;
+    width: number;
+    height: number;
+  }> | null {
+    if (this.active === null) {
+      return null;
+    }
+    return {
+      radiance: this.active.radiance[this.readIndex]!,
+      statistics: this.active.statistics[this.readIndex]!,
+      rayLength: this.active.rayLength,
+      width: this.active.capacity.workWidth,
+      height: this.active.capacity.workHeight
+    };
+  }
+
   get allocatedBytes(): number {
     return (
       (this.globalsAlive ? SSSR_NOISE_BYTES + 4 : 0) +

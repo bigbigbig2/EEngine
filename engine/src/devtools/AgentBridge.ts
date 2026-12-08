@@ -43,7 +43,9 @@ import {
   type Vec3Tuple
 } from "./ScenePresetV2.js";
 
-export const ECP_PROTOCOL_VERSION = "1.0.0";
+import { EcpAuditReadback, ECP_AOV_CHANNELS } from "./EcpAuditReadback.js";
+
+export const ECP_PROTOCOL_VERSION = "2.0.0";
 
 export interface EcpToolsetActionSpec {
   readonly action: string;
@@ -140,7 +142,17 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "set_ui_visible", summary: "Hide or show overlay panels, director chrome, and DevTools UI for clean captures", params: { visible: "boolean" } },
       { action: "wait_settle", summary: "Wait N rendered frames, GPU completion, and optional VSM/streaming quiescence", params: { frames: "number?", waitVsmClean: "boolean?", waitStreaming: "boolean?", timeoutMs: "number?" } },
       { action: "inspect_pixel", summary: "Read exact linear HDR RGB (NaN/Inf/luminance), Reverse-Z depth, worldPos, normal, VisibilityKey, mesh & material at (u,v)", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
+      { action: "inspect_pixel_full", summary: "Single-dispatch multi-channel pixel microscope returning pre/post-TAA physical Rec.709 HDR, albedo, normal, roughness/F0, emissive, localDirect, GI, SSSR, sunShadow, instanceId, and material", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
+      { action: "capture_aov_float", summary: "Read back un-tonemapped linear float16/float32 AOV buffers (linear_hdr, albedo, normal, roughness_metallic, indirect_diffuse, indirect_specular, ao, depth_linear, velocity, instance_id, etc.) plus full-frame float statistics", params: { channels: "string[]?", channel: "string?", maxWidth: "int?", includeBinary: "boolean?", float32: "boolean?" } },
       { action: "scan_anomalies", summary: "Single-dispatch full-frame GPU compute scan over HDR radiance for NaN, Inf, negative RGB, and bright fireflies with resolved mesh/material", params: { fireflyThreshold: "number?" } }
+    ]
+  },
+  {
+    domain: "arch",
+    description: "Compiled FrameGraph DAG topology, TemporalHistoryRegistry invalidation ledger, and VRAM ownership audits",
+    actions: [
+      { action: "audit_framegraph", summary: "Dump compiled main FrameGraph passes, resource lifetimes, dead/single-use resources, TemporalHistoryRegistry invalidation counts, and exposure diagnostics" },
+      { action: "vram_snapshot", summary: "Return complete ResourceAccounting VRAM breakdown across every owner and category for soak delta tracking" }
     ]
   },
   {
@@ -478,13 +490,14 @@ export class EngineAgentBridge {
   private mountedRelease: AssetReleaseScene | null = null;
   private uiVisible = true;
 
-  // Lazy GPU pixel probe & HDR anomaly scan resources (0 B until invoked).
+  // Lazy GPU pixel probe, HDR anomaly scan & ECP v2 AOV readback (0 B until invoked).
   private probeDevice: GPUDevice | null = null;
   private probePipeline: GPUComputePipeline | null = null;
   private probeLayout: GPUBindGroupLayout | null = null;
   private scanDevice: GPUDevice | null = null;
   private scanPipeline: GPUComputePipeline | null = null;
   private scanLayout: GPUBindGroupLayout | null = null;
+  private readonly auditReadback = new EcpAuditReadback();
 
   bindFrame(renderer: Renderer, scene: Scene, camera: PerspectiveCamera): void {
     this.renderer = renderer;
@@ -530,6 +543,8 @@ export class EngineAgentBridge {
         return this.handleScene(action, args);
       case "visual":
         return this.handleVisual(action, args);
+      case "arch":
+        return this.handleArch(action);
       case "perf":
         return this.handlePerf(action, args);
       case "dev":
@@ -1943,11 +1958,85 @@ export class EngineAgentBridge {
       case "inspect_pixel": {
         return this.probeGpuPixel(args, true);
       }
+      case "inspect_pixel_full": {
+        return this.auditReadback.inspectPixelFull(
+          renderer,
+          this.requireCamera(),
+          args,
+          (slot) => this.resolveInstanceIdentity(slot)
+        );
+      }
+      case "capture_aov_float": {
+        return this.auditReadback.captureAovChannels(renderer, this.requireCamera(), args);
+      }
+      case "list_aov_channels": {
+        return { channels: ECP_AOV_CHANNELS };
+      }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);
       }
       default:
         throw new Error(`Unknown visual action '${action}'`);
+    }
+  }
+
+  // ── Domain 5B: arch (FrameGraph DAG, TemporalHistory, VRAM soak) ─────────
+
+  private async handleArch(action: string): Promise<unknown> {
+    const renderer = this.requireRenderer();
+    switch (action) {
+      case "audit_framegraph":
+        return this.auditReadback.auditFrameGraph(renderer);
+      case "vram_snapshot": {
+        const snap = renderer.graphics.resource_accounting.snapshot(true);
+        const byOwner = new Map<string, { logicalBytes: number; estimatedBytes: number; liveCount: number; retiredCount: number }>();
+        const byCategory = new Map<string, { logicalBytes: number; estimatedBytes: number; liveCount: number; retiredCount: number }>();
+        for (const row of snap.resources) {
+          const own = byOwner.get(row.owner) ?? { logicalBytes: 0, estimatedBytes: 0, liveCount: 0, retiredCount: 0 };
+          own.logicalBytes += row.knownLogicalBytes;
+          own.estimatedBytes += row.estimatedFootprintBytes;
+          own.liveCount += row.liveCount;
+          own.retiredCount += row.retiredCount;
+          byOwner.set(row.owner, own);
+
+          const cat = byCategory.get(row.category) ?? { logicalBytes: 0, estimatedBytes: 0, liveCount: 0, retiredCount: 0 };
+          cat.logicalBytes += row.knownLogicalBytes;
+          cat.estimatedBytes += row.estimatedFootprintBytes;
+          cat.liveCount += row.liveCount;
+          cat.retiredCount += row.retiredCount;
+          byCategory.set(row.category, cat);
+        }
+        return {
+          frameCount: renderer.frame_count,
+          revision: snap.revision,
+          liveBytes: snap.liveBytes,
+          liveMiB: roundNum(snap.liveBytes / 1048576, 3),
+          retiredBytes: snap.retiredBytes,
+          retiredMiB: roundNum(snap.retiredBytes / 1048576, 3),
+          owners: [...byOwner.entries()]
+            .map(([owner, v]) => ({
+              owner,
+              bytes: v.logicalBytes + v.estimatedBytes,
+              miB: roundNum((v.logicalBytes + v.estimatedBytes) / 1048576, 3),
+              liveCount: v.liveCount,
+              retiredCount: v.retiredCount
+            }))
+            .sort((a, b) => b.bytes - a.bytes),
+          categories: Object.fromEntries(
+            [...byCategory.entries()].map(([k, v]) => [
+              k,
+              {
+                bytes: v.logicalBytes + v.estimatedBytes,
+                miB: roundNum((v.logicalBytes + v.estimatedBytes) / 1048576, 3),
+                liveCount: v.liveCount,
+                retiredCount: v.retiredCount
+              }
+            ])
+          )
+        };
+      }
+      default:
+        throw new Error(`Unknown arch action '${action}'`);
     }
   }
 

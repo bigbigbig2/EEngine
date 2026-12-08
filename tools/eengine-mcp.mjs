@@ -6,11 +6,15 @@
  * while granting full access to all 6 ECP domains (session, camera, spatial, scene, visual, perf)
  * plus native MCP image content blocks for captures, contact sheets, and diff heatmaps.
  */
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 import { daemonRpc, pingDaemon, startDaemon, stopDaemon } from "./ecp/client.mjs";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
 const SERVER_INFO = Object.freeze({
   name: "eengine-ecp",
-  version: "1.0.0"
+  version: "2.0.0"
 });
 
 const MCP_TOOLS = [
@@ -152,6 +156,27 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: "ecp_audit",
+    description:
+      "Run EEngine ECP v2 5-layer rendering & architecture audit (cpu: Shader ISA VGPR/Spill + dependency-cruiser/knip; white-furnace: Stage 0 PBR energy conservation; gi-lab: Cycles AOV EXR vs EEngine HDR-FLIP + Top-5 1:1 microscopes + ColorVideoVDP; warehouse: Stage 3 AOV + temporal sweep + Perfetto Dawn trace + FrameGraph + VRAM soak; or full). Also supports live 'live_framegraph', 'live_pixel_full', and 'live_aov_stats' queries on the active session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["live_framegraph", "live_pixel_full", "live_aov_stats", "cpu", "white-furnace", "gi-lab", "warehouse", "full"],
+          description: "Audit mode to execute"
+        },
+        u: { type: "number", description: "Normalized X for live_pixel_full" },
+        v: { type: "number", description: "Normalized Y for live_pixel_full" },
+        channels: { type: "array", items: { type: "string" }, description: "AOV channels for live_aov_stats" },
+        views: { type: "array", items: { type: "string" }, description: "gi-lab views (e.g. ['cornell','alcove','specular','thinwall'])" },
+        outDir: { type: "string", description: "Optional output directory for offline/full audit packet" }
+      },
+      required: ["mode"]
+    }
+  },
+  {
     name: "ecp_call",
     description:
       "Progressive-disclosure universal dispatcher for any ECP domain/action (pass domain='session', action='toolsets' to discover all actions; also supports pipeline.cook and visual.sweep_capture).",
@@ -248,8 +273,48 @@ async function dispatchTool(name, args = {}) {
         });
         return makeToolResult(res);
       }
-      const res = await daemonRpc("visual", "inspect_pixel", args);
+      const action = args.full === true ? "inspect_pixel_full" : "inspect_pixel";
+      const res = await daemonRpc("visual", action, args);
       return makeToolResult(res);
+    }
+    case "ecp_audit": {
+      const mode = args.mode;
+      if (mode === "live_framegraph") {
+        return makeToolResult(await daemonRpc("arch", "audit_framegraph", {}));
+      }
+      if (mode === "live_pixel_full") {
+        return makeToolResult(await daemonRpc("visual", "inspect_pixel_full", { u: args.u ?? 0.5, v: args.v ?? 0.5 }));
+      }
+      if (mode === "live_aov_stats") {
+        return makeToolResult(await daemonRpc("visual", "capture_aov_float", {
+          channels: args.channels,
+          includeBinary: false
+        }));
+      }
+      const cliArgs = [path.join(REPO_ROOT, "tools", "audit", "run-audit.mjs"), "--mode", mode];
+      if (Array.isArray(args.views) && args.views.length > 0) {
+        cliArgs.push("--views", args.views.join(","));
+      }
+      if (typeof args.outDir === "string" && args.outDir.length > 0) {
+        cliArgs.push("--out", args.outDir);
+      }
+      const run = spawnSync(process.execPath, cliArgs, {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 900_000
+      });
+      if (run.status !== 0) {
+        throw new Error(`ecp_audit(${mode}) failed (exit=${run.status}):\n${(run.stderr || run.stdout || "").slice(-2000)}`);
+      }
+      const match = (run.stdout || "").match(/COMPLETE -> (.+)/);
+      const packetPath = match ? match[1].trim() : null;
+      return makeToolResult({
+        ok: true,
+        mode,
+        packetPath,
+        stdoutTail: (run.stdout || "").trim().slice(-2000)
+      });
     }
     case "ecp_lookdev": {
       const res = await daemonRpc(args.domain, args.action, args.args || {});

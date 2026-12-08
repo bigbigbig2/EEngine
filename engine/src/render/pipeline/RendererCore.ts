@@ -2224,6 +2224,39 @@ export class Renderer {
   }
 
   /**
+   * Cold diagnostic access to live multi-channel GPU products for ECP v2 AOV
+   * linear readback and pixel microscope (0 B / 0 Pass when uncalled).
+   */
+  inspectAuditProducts() {
+    const state = this._defaultViewState;
+    if (!state) {
+      return null;
+    }
+    const surface = state.surface.lastProducts;
+    if (!surface) {
+      return null;
+    }
+    return {
+      surface,
+      taaHdr: state.nativeTaa.lastOutputTexture,
+      seed: {
+        identity: state.seed.oracleIdentityTexture(),
+        dynamicVelocity: state.seed.oracleSeedTexture(),
+        viewBuffer: state.seed.oracleViewBuffer()
+      },
+      sssr: state.reflection?.lastProducts ?? null,
+      exposureBuffer: state.exposure.lastExposureBuffer,
+      aoPass: this._contactAo ?? null,
+      aoSettings: this.ambientOcclusionSettings,
+      internalWidth: state.width,
+      internalHeight: state.height,
+      outputWidth: state.outputWidth,
+      outputHeight: state.outputHeight,
+      frameIndex: state.frameCount
+    };
+  }
+
+  /**
    * Dev-only transactional pass and shader hot-swap (0 cost when uncalled).
    * Pre-compiles and validates candidate passes/shaders inside a WebGPU
    * validation error scope BEFORE replacing live references; failures roll
@@ -2827,6 +2860,36 @@ export class Renderer {
       temporalPolicy: state.temporalPolicy,
       jitter: state.nativeTaa?.jitterEvidence() ?? null,
       phaseIndex: Math.max(0, state.frameCount - 1) % state.temporal.jitter.jitter_sequence_size
+    });
+  }
+
+  /** Cold diagnostic audit of every registered TemporalHistoryRegistry slot. */
+  temporalHistoryAudit(view?: View) {
+    const state = view ? this.viewStates.get(view) : this._defaultViewState;
+    if (!state) {
+      return null;
+    }
+    const entries = state.temporal.histories.descriptors().map((desc) => {
+      const slot = state.temporal.histories.state(desc.name);
+      return {
+        name: slot.name,
+        semantic: desc.semantic,
+        resolutionDomain: desc.resolutionDomain,
+        format: desc.format,
+        active: slot.active,
+        valid: slot.valid,
+        readValid: slot.readValid,
+        revision: slot.revision,
+        invalidationCount: slot.invalidationCount,
+        lastInvalidationReason: slot.lastInvalidationReason,
+        preExposureScale: slot.preExposureScale
+      };
+    });
+    return Object.freeze({
+      submittedSamples: state.frameCount,
+      inputHistoryValid: state.seed.inputHistoryValid,
+      temporalPolicy: state.temporalPolicy,
+      histories: entries
     });
   }
   /** CPU-observed submission/completion evidence, available after initialization.
