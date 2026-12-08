@@ -533,9 +533,122 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
   return max(lum * max(no_l, 0.05) * RECIPROCAL_PI, 1.0e-6);
 }
 
-// Karis 2013 Most Representative Point (MRP) reflection-aligned score (zero pow(), zero acos())
-// operating on pre-decoded RestirCachedLight for deterministic Top-2 glossy/clearcoat selection.
-fn restir_cached_mrp_score(L: RestirCachedLight, pos: vec3f, normal: vec3f, refl_dir: vec3f, alpha_min: f32) -> f32 {
+// True Trowbridge-Reitz GGX solid-angle specular estimate at a candidate point on a RectAreaLight.
+// Avoids linear-alpha far-tail inflation and double-counted cos_emit * NdotL grazing penalties so
+// grazing mirror reflections (e.g. ceiling LED rows on epoxy floors) never lose rank to off-axis lights.
+fn restir_rect_ggx_point_score(
+  pt: vec3f,
+  pos: vec3f,
+  view_dir: vec3f,
+  refl_n: vec3f,
+  light_dir: vec3f,
+  two_sided: bool,
+  a2: f32,
+  area: f32
+) -> f32 {
+  let to_p = pt - pos;
+  let d2 = max(dot(to_p, to_p), 1.0e-6);
+  let inv_d = inverseSqrt(d2);
+  let wi = to_p * inv_d;
+  let no_l = max(dot(refl_n, wi), 0.001);
+  let no_v = max(dot(refl_n, view_dir), 0.001);
+  let h_vec = view_dir + wi;
+  let h_len2 = dot(h_vec, h_vec);
+  let no_h = select(0.0, max(dot(refl_n, h_vec) * inverseSqrt(h_len2), 0.0), h_len2 > 1.0e-8);
+  let denom = no_h * no_h * (a2 - 1.0) + 1.0;
+  let cos_emit_raw = dot(pos - pt, light_dir) * inv_d;
+  let cos_emit = select(max(cos_emit_raw, 0.05), max(abs(cos_emit_raw), 0.15), two_sided);
+  let proj_area = area * cos_emit;
+  let omega = proj_area / (proj_area + PI * d2 + 1.0e-4);
+  let d_ggx = a2 / max(PI * denom * denom, 1.0e-6);
+  let g_v = no_l * sqrt(no_v * no_v * (1.0 - a2) + a2);
+  let g_l = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
+  let vis_no_l = 0.5 * no_l / max(g_v + g_l, 1.0e-5);
+  let raw = omega * d_ggx * vis_no_l;
+  return raw / (1.0 + raw);
+}
+
+// Karis 2013 + Lagarde/Frostbite dominant-direction GGX MRP score for RectAreaLight.
+// Uses exact plane hit inside the quad and closest-point-on-ray fallback outside so grazing
+// views never clamp to the far back corner of a missed quad.
+fn restir_rect_ggx_mrp_score(
+  pos: vec3f,
+  view_dir: vec3f,
+  refl_n: vec3f,
+  refl_dir: vec3f,
+  alpha_min: f32,
+  light_pos: vec3f,
+  light_dir: vec3f,
+  right_half: vec3f,
+  inv_rx2: f32,
+  up_half: vec3f,
+  inv_ry2: f32,
+  closest: vec3f,
+  two_sided: bool,
+  area: f32
+) -> f32 {
+  let a = clamp(alpha_min, 0.004, 1.0);
+  let a2 = max(a * a, 1.0e-4);
+  let f_dom = (1.0 - a) * (sqrt(max(1.0 - a, 0.0)) + a);
+  let dom_raw = mix(refl_n, refl_dir, f_dom);
+  let dom_len2 = dot(dom_raw, dom_raw);
+  let dom_dir = select(refl_dir, dom_raw * inverseSqrt(dom_len2), dom_len2 > 1.0e-8);
+  let to_center = light_pos - pos;
+  let denom = dot(dom_dir, light_dir);
+  let t_plane = select(-1.0, dot(to_center, light_dir) / denom, abs(denom) > 1.0e-4);
+  var mrp = closest;
+  if (t_plane > 0.0) {
+    let hit = pos + dom_dir * t_plane - light_pos;
+    let uh_raw = dot(hit, right_half) * inv_rx2;
+    let vh_raw = dot(hit, up_half) * inv_ry2;
+    if (abs(uh_raw) <= 1.0 && abs(vh_raw) <= 1.0) {
+      mrp = light_pos + right_half * uh_raw + up_half * vh_raw;
+    } else {
+      let t_ray = max(dot(to_center, dom_dir), 0.0);
+      let ray_pt = pos + dom_dir * t_ray - light_pos;
+      let ur = clamp(dot(ray_pt, right_half) * inv_rx2, -1.0, 1.0);
+      let vr = clamp(dot(ray_pt, up_half) * inv_ry2, -1.0, 1.0);
+      mrp = light_pos + right_half * ur + up_half * vr;
+    }
+  }
+  let s_mrp = restir_rect_ggx_point_score(mrp, pos, view_dir, refl_n, light_dir, two_sided, a2, area);
+  let s_cls = restir_rect_ggx_point_score(closest, pos, view_dir, refl_n, light_dir, two_sided, a2, area);
+  return max(s_mrp, s_cls);
+}
+
+// Trowbridge-Reitz GGX representative-point score for Point/Spot lights.
+fn restir_sphere_ggx_mrp_score(
+  wi: vec3f,
+  view_dir: vec3f,
+  refl_n: vec3f,
+  alpha_min: f32,
+  radius: f32
+) -> f32 {
+  let no_l = max(dot(refl_n, wi), 0.001);
+  let no_v = max(dot(refl_n, view_dir), 0.001);
+  let h_vec = view_dir + wi;
+  let h_len2 = dot(h_vec, h_vec);
+  let no_h = select(0.0, max(dot(refl_n, h_vec) * inverseSqrt(h_len2), 0.0), h_len2 > 1.0e-8);
+  let a_eff = clamp(alpha_min + radius, 0.004, 1.0);
+  let a2 = max(a_eff * a_eff, 1.0e-4);
+  let denom = no_h * no_h * (a2 - 1.0) + 1.0;
+  let d_ggx = a2 / max(PI * denom * denom, 1.0e-6);
+  let g_v = no_l * sqrt(no_v * no_v * (1.0 - a2) + a2);
+  let g_l = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
+  let vis_no_l = 0.5 * no_l / max(g_v + g_l, 1.0e-5);
+  return max(d_ggx * vis_no_l, 1.0e-6);
+}
+
+// Karis 2013 Most Representative Point (MRP) GGX-aligned score operating on pre-decoded
+// RestirCachedLight for deterministic Top-3 glossy/clearcoat selection.
+fn restir_cached_mrp_score(
+  L: RestirCachedLight,
+  pos: vec3f,
+  view_dir: vec3f,
+  normal: vec3f,
+  refl_dir: vec3f,
+  alpha_min: f32
+) -> f32 {
   if (L.light_info.x == RESTIR_NULL_LIGHT || !(L.color_luma.w > 0.0)) {
     return 0.0;
   }
@@ -567,28 +680,24 @@ fn restir_cached_mrp_score(L: RestirCachedLight, pos: vec3f, normal: vec3f, refl
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let denom = dot(refl_dir, L.dir_cut_sq.xyz);
-    let t_plane = select(-1.0, dot(-to_point, L.dir_cut_sq.xyz) / denom, abs(denom) > 1.0e-4);
-    var mrp = closest;
-    if (t_plane > 0.0) {
-      let hit = pos + refl_dir * t_plane - L.pos_inv_cut.xyz;
-      let uh = clamp(dot(hit, L.right_aux.xyz) * L.right_aux.w, -1.0, 1.0);
-      let vh = clamp(dot(hit, L.up_inv_ry.xyz) * L.up_inv_ry.w, -1.0, 1.0);
-      mrp = L.pos_inv_cut.xyz + L.right_aux.xyz * uh + L.up_inv_ry.xyz * vh;
-    }
-    let to_mrp = mrp - pos;
-    let d_mrp2 = max(dot(to_mrp, to_mrp), 1.0e-6);
-    let inv_dmrp = inverseSqrt(d_mrp2);
-    let dir_mrp = to_mrp * inv_dmrp;
-    let r_dot_l = saturate(dot(refl_dir, dir_mrp));
     let area = bitcast<f32>(L.light_info.w);
-    let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dmrp * inv_dmrp), 0.0, 0.64);
-    let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
-    let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-    let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-    let cos_emit_raw = dot(pos - mrp, L.dir_cut_sq.xyz) * inv_dmrp;
-    let cos_emit = select(max(cos_emit_raw, 0.05), max(abs(cos_emit_raw), 0.15), two_sided);
-    return L.color_luma.w * range_window * solid * cos_emit * (k * k) * max(dot(normal, dir_mrp), 0.05);
+    let spec_est = restir_rect_ggx_mrp_score(
+      pos,
+      view_dir,
+      normal,
+      refl_dir,
+      alpha_min,
+      L.pos_inv_cut.xyz,
+      L.dir_cut_sq.xyz,
+      L.right_aux.xyz,
+      L.right_aux.w,
+      L.up_inv_ry.xyz,
+      L.up_inv_ry.w,
+      closest,
+      two_sided,
+      area
+    );
+    return max(L.color_luma.w * range_window * spec_est, 1.0e-6);
   }
   let incident = restir_cached_point_spot_info(L, pos);
   let lum = restir_luma(incident.color);
@@ -599,19 +708,17 @@ fn restir_cached_mrp_score(L: RestirCachedLight, pos: vec3f, normal: vec3f, refl
   if (no_l <= 0.0) {
     return 0.0;
   }
-  let r_dot_l = saturate(dot(refl_dir, incident.direction));
-  let a_eff = max(alpha_min, 0.004) + incident.radius * incident.radius;
-  let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-  return lum * (k * k) * max(no_l, 0.05);
+  return max(lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, normal, alpha_min, incident.radius), 1.0e-6);
 }
 
 // Mode A fused single-pass evaluation: returns vec2f(phat, mrp_score) from LDS RestirCachedLight
 // sharing closest-point, range window, and culling. When spec_boost_w > 0.0 (semi-rough surfaces
-// outside the Top-2 glossy guardrail), adds a reflection-aligned specular peak term into phat:
+// outside the Top-3 glossy guardrail), adds a reflection-aligned specular peak term into phat:
 // 100% unbiased in single-pixel RIS and eliminates semi-rough metallic specular fireflies.
 fn restir_cached_eval_mode_a(
   L: RestirCachedLight,
   pos: vec3f,
+  view_dir: vec3f,
   normal: vec3f,
   refl_n: vec3f,
   refl_dir: vec3f,
@@ -689,25 +796,23 @@ fn restir_cached_eval_mode_a(
     }
     var mrp_score = 0.0;
     if (pass_mrp) {
-      let denom = dot(refl_dir, L.dir_cut_sq.xyz);
-      let t_plane = select(-1.0, dot(-to_point, L.dir_cut_sq.xyz) / denom, abs(denom) > 1.0e-4);
-      var mrp = closest;
-      if (t_plane > 0.0) {
-        let hit = pos + refl_dir * t_plane - L.pos_inv_cut.xyz;
-        let uh = clamp(dot(hit, L.right_aux.xyz) * L.right_aux.w, -1.0, 1.0);
-        let vh = clamp(dot(hit, L.up_inv_ry.xyz) * L.up_inv_ry.w, -1.0, 1.0);
-        mrp = L.pos_inv_cut.xyz + L.right_aux.xyz * uh + L.up_inv_ry.xyz * vh;
-      }
-      let to_mrp = mrp - pos;
-      let d_mrp2 = max(dot(to_mrp, to_mrp), 1.0e-6);
-      let inv_dmrp = inverseSqrt(d_mrp2);
-      let dir_mrp = to_mrp * inv_dmrp;
-      let r_dot_l = saturate(dot(refl_dir, dir_mrp));
-      let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dmrp * inv_dmrp), 0.0, 0.64);
-      let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
-      let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-      let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-      mrp_score = lum_win * solid * (k * k) * max(dot(refl_n, dir_mrp), 0.05);
+      let spec_est = restir_rect_ggx_mrp_score(
+        pos,
+        view_dir,
+        refl_n,
+        refl_dir,
+        alpha_min,
+        L.pos_inv_cut.xyz,
+        L.dir_cut_sq.xyz,
+        L.right_aux.xyz,
+        L.right_aux.w,
+        L.up_inv_ry.xyz,
+        L.up_inv_ry.w,
+        closest,
+        two_sided,
+        area
+      );
+      mrp_score = max(lum_win * spec_est, 1.0e-6);
     }
     return vec2f(phat, mrp_score);
   }
@@ -732,10 +837,7 @@ fn restir_cached_eval_mode_a(
   if (need_top2) {
     let no_lr = dot(refl_n, incident.direction);
     if (no_lr > 0.0) {
-      let r_dot_l = saturate(dot(refl_dir, incident.direction));
-      let a_eff = max(alpha_min, 0.004) + incident.radius * incident.radius;
-      let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-      mrp_score = lum * (k * k) * max(no_lr, 0.05);
+      mrp_score = max(lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, refl_n, alpha_min, incident.radius), 1.0e-6);
     }
   }
   return vec2f(phat, mrp_score);
@@ -828,7 +930,14 @@ fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f3
   return restir_cached_phat(wg_lights[idx], pos, normal, relaxed_hemi);
 }
 
-fn restir_wg_mrp_score(idx: u32, pos: vec3f, normal: vec3f, refl_dir: vec3f, alpha_min: f32) -> f32 {
+fn restir_wg_mrp_score(
+  idx: u32,
+  pos: vec3f,
+  view_dir: vec3f,
+  normal: vec3f,
+  refl_dir: vec3f,
+  alpha_min: f32
+) -> f32 {
   let info = wg_lights[idx].light_info;
   let lum = wg_lights[idx].color_luma.w;
   if (info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
@@ -866,33 +975,32 @@ fn restir_wg_mrp_score(idx: u32, pos: vec3f, normal: vec3f, refl_dir: vec3f, alp
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let denom = dot(refl_dir, dir_cut_sq.xyz);
-    let t_plane = select(-1.0, dot(-to_point, dir_cut_sq.xyz) / denom, abs(denom) > 1.0e-4);
-    var mrp = closest;
-    if (t_plane > 0.0) {
-      let hit = pos + refl_dir * t_plane - pos_inv_cut.xyz;
-      let uh = clamp(dot(hit, right_aux.xyz) * right_aux.w, -1.0, 1.0);
-      let vh = clamp(dot(hit, up_inv_ry.xyz) * up_inv_ry.w, -1.0, 1.0);
-      mrp = pos_inv_cut.xyz + right_aux.xyz * uh + up_inv_ry.xyz * vh;
-    }
-    let to_mrp = mrp - pos;
-    let d_mrp2 = max(dot(to_mrp, to_mrp), 1.0e-6);
-    let inv_dmrp = inverseSqrt(d_mrp2);
-    let dir_mrp = to_mrp * inv_dmrp;
-    let r_dot_l = saturate(dot(refl_dir, dir_mrp));
     let area = bitcast<f32>(info.w);
-    let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dmrp * inv_dmrp), 0.0, 0.64);
-    let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
-    let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-    let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-    return lum * range_window * solid * (k * k) * max(dot(normal, dir_mrp), 0.05);
+    let spec_est = restir_rect_ggx_mrp_score(
+      pos,
+      view_dir,
+      normal,
+      refl_dir,
+      alpha_min,
+      pos_inv_cut.xyz,
+      dir_cut_sq.xyz,
+      right_aux.xyz,
+      right_aux.w,
+      up_inv_ry.xyz,
+      up_inv_ry.w,
+      closest,
+      two_sided,
+      area
+    );
+    return max(lum * range_window * spec_est, 1.0e-6);
   }
-  return restir_cached_mrp_score(wg_lights[idx], pos, normal, refl_dir, alpha_min);
+  return restir_cached_mrp_score(wg_lights[idx], pos, view_dir, normal, refl_dir, alpha_min);
 }
 
 fn restir_wg_eval_mode_a(
   idx: u32,
   pos: vec3f,
+  view_dir: vec3f,
   normal: vec3f,
   refl_n: vec3f,
   refl_dir: vec3f,
@@ -977,28 +1085,23 @@ fn restir_wg_eval_mode_a(
     }
     var mrp_score = 0.0;
     if (pass_mrp) {
-      let denom = dot(refl_dir, dir_cut_sq.xyz);
-      let t_plane = select(-1.0, dot(-to_point, dir_cut_sq.xyz) / denom, abs(denom) > 1.0e-4);
-      var mrp = closest;
-      if (t_plane > 0.0) {
-        let hit = pos + refl_dir * t_plane - pos_inv_cut.xyz;
-        let uh = clamp(dot(hit, right_aux.xyz) * right_aux.w, -1.0, 1.0);
-        let vh = clamp(dot(hit, up_inv_ry.xyz) * up_inv_ry.w, -1.0, 1.0);
-        mrp = pos_inv_cut.xyz + right_aux.xyz * uh + up_inv_ry.xyz * vh;
-      }
-      let to_mrp = mrp - pos;
-      let d_mrp2 = max(dot(to_mrp, to_mrp), 1.0e-6);
-      let inv_dmrp = inverseSqrt(d_mrp2);
-      let dir_mrp = to_mrp * inv_dmrp;
-      let r_dot_l = saturate(dot(refl_dir, dir_mrp));
-      let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dmrp * inv_dmrp), 0.0, 0.64);
-      let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
-      let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-      let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-      let spec_solid = solid / (solid + max(alpha_min, 0.02));
-      let cos_emit_raw = dot(pos - mrp, dir_cut_sq.xyz) * inv_dmrp;
-      let cos_emit = select(max(cos_emit_raw, 0.05), max(abs(cos_emit_raw), 0.15), two_sided);
-      mrp_score = max(lum_win * spec_solid * cos_emit * (k * k) * max(dot(refl_n, dir_mrp), 0.05), 1.0e-6);
+      let spec_est = restir_rect_ggx_mrp_score(
+        pos,
+        view_dir,
+        refl_n,
+        refl_dir,
+        alpha_min,
+        pos_inv_cut.xyz,
+        dir_cut_sq.xyz,
+        right_aux.xyz,
+        right_aux.w,
+        up_inv_ry.xyz,
+        up_inv_ry.w,
+        closest,
+        two_sided,
+        area
+      );
+      mrp_score = max(lum_win * spec_est, 1.0e-6);
     }
     return vec2f(phat, mrp_score);
   }
@@ -1023,10 +1126,10 @@ fn restir_wg_eval_mode_a(
   if (need_top2) {
     let no_lr = dot(refl_n, incident.direction);
     if (relaxed_hemi || no_lr > 0.0 || no_l > 0.0 || (incident.radius > 0.0 && no_lr > -0.5)) {
-      let r_dot_l = saturate(dot(refl_dir, incident.direction));
-      let a_eff = max(alpha_min, 0.004) + incident.radius * incident.radius;
-      let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-      ps_mrp = max(ps_lum * (k * k) * max(no_lr, 0.05), 1.0e-6);
+      ps_mrp = max(
+        ps_lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, refl_n, alpha_min, incident.radius),
+        1.0e-6
+      );
     }
   }
   return vec2f(ps_phat, ps_mrp);

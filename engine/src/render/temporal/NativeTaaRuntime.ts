@@ -259,7 +259,11 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let raw = (k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3 + k4 * s4) / weight_sum;
   let ring_min = min(min(min(s0, s1), min(s2, s3)), s4);
   let ring_max = max(max(max(s0, s1), max(s2, s3)), s4);
-  return clamp(raw, ring_min, ring_max);
+  // Preserve Catmull-Rom negative-lobe sharpness (+-12.5% bounded span) to eliminate generational
+  // resampling blur on thin struts/siding during pans; downstream YCoCg box9 clip prevents ringing.
+  let rgb_margin = (ring_max.rgb - ring_min.rgb) * 0.125;
+  let safe_rgb = clamp(raw.rgb, max(ring_min.rgb - rgb_margin, vec3f(0.0)), ring_max.rgb + rgb_margin);
+  return vec4f(safe_rgb, clamp(raw.a, ring_min.a, ring_max.a));
 }
 
 fn clamp_pixel(p: vec2i) -> vec2i {
@@ -462,6 +466,22 @@ fn main(
             break;
           }
         }
+        if (!any_instance_match) {
+          // Expand to 3x3 around nearest previous texel so thin 1-px struts/wires/LEDs match across jitter.
+          let id_round = vec2i(round(id_coord));
+          for (var ry = -1; ry <= 1; ry++) {
+            for (var rx = -1; rx <= 1; rx++) {
+              let tap_coord = clamp_pixel(id_round + vec2i(rx, ry));
+              if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+                any_instance_match = true;
+                break;
+              }
+            }
+            if (any_instance_match) {
+              break;
+            }
+          }
+        }
         if (any_instance_match) {
           let curr_full = select(
             temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
@@ -472,11 +492,21 @@ fn main(
           if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
             hard_invalid = true;
           }
-        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
-          if (motion_speed_px > 1.25) {
-            hard_invalid = true;
+        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
+          // Distinguish broad-background disocclusion (interior pixel surrounded by curr_id)
+          // from thin subpixel foreground features (wires, struts, LEDs) that skipped a jitter phase.
+          // Never hard-wipe thin geometry: YCoCg hull clipping eliminates ghosting while preserving AA.
+          let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+          var same_cross = 0u;
+          for (var ci = 0u; ci < 4u; ci++) {
+            if (textureLoad(current_identity, clamp_pixel(pixel + cross[ci]), 0).x == curr_id) {
+              same_cross += 1u;
+            }
+          }
+          if (same_cross == 4u) {
+            disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.75;
           } else {
-            disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+            disocclusion_activity = smoothstep(1.0, 12.0, motion_speed_px) * 0.20;
           }
         }
       }
@@ -486,8 +516,8 @@ fn main(
       hard_invalid = true;
     } else {
       let mask_bits = u32(round(center_facts.w * 255.0));
-      if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
-        disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+      if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
+        disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.65;
       }
     }
   }
@@ -513,17 +543,16 @@ fn main(
   let variance9 = abs(moment2 * (1.0 / 9.0) - mean9 * mean9);
   let sigma9 = sqrt(variance9);
 
-  let motion_divergence = clamp(
-    length((unjittered_motion - center_unjittered_motion) * vec2f(params.resolution)) * 0.5,
-    0.0,
-    1.0
-  );
+  // Only treat large velocity shear (> 4 px parallax divergence) as moderate silhouette activity;
+  // normal 1..4 px foreground/background parallax is what closest-depth dilation is built to antialias.
+  let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.resolution));
+  let motion_divergence = smoothstep(4.0, 24.0, motion_div_px) * 0.45;
   let activity = max(max(reactive, transparency), max(motion_divergence, disocclusion_activity));
   let static_lock =
     (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
     (1.0 - activity) *
     smoothstep(4.0, 14.0, prev_samples);
-  let base_gamma = mix(mix(params.variance_gamma, 2.25, static_lock), 0.75, activity);
+  let base_gamma = mix(mix(params.variance_gamma, 2.25, static_lock), 0.95, activity);
   let gamma = mix(base_gamma, params.foliage_gamma_max, foliage_bernoulli);
 
   let hull_blend = max(foliage_bernoulli, static_lock);
@@ -542,23 +571,24 @@ fn main(
   let lock_escape_1x = static_lock * (1.0 - smoothstep(0.28, 0.60, shading_delta_1x)) * 0.88;
   clipped_history = mix(clipped_history, history_ycocg, lock_escape_1x);
 
-  // Velocity-adaptive history cap: decays sample count during fast whips so Catmull-Rom blur does not
-  // compound and turnaround frames of rapid oscillation cannot false-trigger static_lock.
-  let vel_decay_1x = smoothstep(1.5, 24.0, motion_speed_px);
-  let max_accum_1x = mix(32.0, 4.0, vel_decay_1x);
-  let effective_prev = min(prev_samples * (1.0 - 0.85 * activity), max_accum_1x);
+  // Velocity-adaptive history cap: preserve full temporal AA across normal pans/walks (0..20 px/frame)
+  // and ramp decay only on fast camera whips (20..72 px/frame) so Catmull-Rom resampling never smears.
+  let vel_decay_1x = smoothstep(20.0, 72.0, motion_speed_px);
+  let max_accum_1x = mix(24.0, 6.0, vel_decay_1x);
+  let effective_prev = min(prev_samples * (1.0 - 0.65 * activity), max_accum_1x);
   let curr_samples = clamp(effective_prev + 1.0, 1.0, 32.0);
-  let static_floor = mix(max(params.base_blend_alpha, vel_decay_1x * 0.22), 0.015, static_lock);
+  let static_floor = mix(max(params.base_blend_alpha, vel_decay_1x * 0.14), 0.015, static_lock);
   let target_floor = mix(static_floor, 0.055, foliage_bernoulli);
   var alpha = clamp(max(target_floor, 1.0 / curr_samples), 0.015, 1.0);
-  alpha = max(alpha, max(reactive, transparency) * 0.65);
+  alpha = max(alpha, max(reactive, transparency) * 0.45);
 
   let luma_curr = max(filtered_ycocg.x, 0.0);
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
-  // Only apply Lottes anti-flicker damping under static_lock (fixes inverted moving-camera smear).
-  let flicker_weight = mix(1.0, 0.20 + 0.80 * luma_diff * luma_diff, static_lock);
-  let min_alpha = mix(0.05, 0.004, static_lock);
+  // Suppress high-contrast subpixel strobe during gentle pans while keeping whips responsive.
+  let move_flicker = mix(0.60 + 0.40 * luma_diff * luma_diff, 1.0, max(activity, vel_decay_1x));
+  let flicker_weight = mix(move_flicker, 0.20 + 0.80 * luma_diff * luma_diff, static_lock);
+  let min_alpha = mix(0.035, 0.004, static_lock);
   alpha = clamp(alpha * flicker_weight, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, filtered_ycocg, alpha);
@@ -762,6 +792,22 @@ fn main(
             break;
           }
         }
+        if (!any_instance_match) {
+          // Expand to 3x3 around nearest previous texel so thin 1-px struts/wires/LEDs match across jitter.
+          let id_round = vec2i(round(id_coord));
+          for (var ry = -1; ry <= 1; ry++) {
+            for (var rx = -1; rx <= 1; rx++) {
+              let tap_coord = clamp_render_pixel(id_round + vec2i(rx, ry));
+              if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+                any_instance_match = true;
+                break;
+              }
+            }
+            if (any_instance_match) {
+              break;
+            }
+          }
+        }
         if (any_instance_match) {
           let curr_full = select(
             temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
@@ -772,11 +818,21 @@ fn main(
           if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
             hard_invalid = true;
           }
-        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
-          if (motion_speed_px > 1.25) {
-            hard_invalid = true;
+        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
+          // Distinguish genuine broad-background disocclusion (interior pixel surrounded by curr_id)
+          // from thin subpixel foreground features (wires, trusses, LED tubes) that missed a jitter phase.
+          // Never hard-wipe thin geometry: YCoCg hull clipping prevents ghosting while keeping AA intact.
+          let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+          var same_cross = 0u;
+          for (var ci = 0u; ci < 4u; ci++) {
+            if (textureLoad(current_identity, clamp_render_pixel(pixel + cross[ci]), 0).x == curr_id) {
+              same_cross += 1u;
+            }
+          }
+          if (same_cross == 4u) {
+            disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.75;
           } else {
-            disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+            disocclusion_activity = smoothstep(1.0, 12.0, motion_speed_px) * 0.20;
           }
         }
       }
@@ -786,17 +842,14 @@ fn main(
       hard_invalid = true;
     } else {
       let mask_bits = u32(round(center_facts.w * 255.0));
-      if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
-        disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+      if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
+        disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.65;
       }
     }
   }
 
-  let motion_divergence = clamp(
-    length((unjittered_motion - center_unjittered_motion) * vec2f(params.output_resolution)) * 0.5,
-    0.0,
-    1.0
-  );
+  let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.output_resolution));
+  let motion_divergence = smoothstep(4.0, 24.0, motion_div_px) * 0.45;
   let react_or_trans = max(reactive, transparency);
   let activity = max(react_or_trans, max(motion_divergence, disocclusion_activity));
 
@@ -879,7 +932,11 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let raw = (k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3 + k4 * s4) / weight_sum;
   let ring_min = min(min(min(s0, s1), min(s2, s3)), s4);
   let ring_max = max(max(max(s0, s1), max(s2, s3)), s4);
-  return clamp(raw, ring_min, ring_max);
+  // Preserve Catmull-Rom negative-lobe sharpness (+-12.5% bounded span) to eliminate generational
+  // resampling blur on thin struts/siding during pans; downstream YCoCg box9 clip prevents ringing.
+  let rgb_margin = (ring_max.rgb - ring_min.rgb) * 0.125;
+  let safe_rgb = clamp(raw.rgb, max(ring_min.rgb - rgb_margin, vec3f(0.0)), ring_max.rgb + rgb_margin);
+  return vec4f(safe_rgb, clamp(raw.a, ring_min.a, ring_max.a));
 }
 
 const TSR_LDS_MAX_DIM: u32 = 10u;
@@ -926,9 +983,11 @@ fn main(
   // Map output pixel into internal render domain (FidelityFX FSR3 ffx_fsr3upscaler_upsample.h).
   let source_position = destination * params.downscale_factor;
 
-  // Point-load dilated velocity and TSR metadata (matching FSR3 Accumulate): prevents bilinear
-  // blending of zeroed off-screen invalid strips with 100+ px/frame valid velocities along whip edges.
-  let vel_px = clamp_render_pixel(vec2i(floor(source_position)));
+  // Center on nearest_input = floor(source_position + jitter_offset) so BOTH dilated velocity /
+  // TSR metadata AND the 3x3 Lanczos2 taps align with the exact jittered raster sample grid,
+  // eliminating +-0.75 output-px Halton phase slip along moving vertical posts and silhouettes.
+  let nearest_input = vec2i(floor(source_position + params.jitter_offset));
+  let vel_px = clamp_render_pixel(nearest_input);
   let unjittered_motion = textureLoad(dilated_velocity, vel_px, 0).xy;
   let tsr_info = textureLoad(tsr_meta, vel_px, 0);
   let activity = tsr_info.x;
@@ -954,16 +1013,14 @@ fn main(
   }
 
   // Jitter-aware symmetric 3x3 Lanczos2 upsample + Gaussian-weighted YCoCg rectification box.
-  // Center on nearest_input = floor(source_position + jitter_offset) so base_offset is always
-  // strictly in (-0.5, +0.5] and all 9 taps cover the exact closest [-1.5, +1.5] render samples.
-  let nearest_input = vec2i(floor(source_position + params.jitter_offset));
+  // base_offset is strictly in (-0.5, +0.5] so all 9 taps cover the exact closest [-1.5, +1.5] render samples.
   let base_offset = (vec2f(nearest_input) + vec2f(0.5) - params.jitter_offset) - source_position;
 
-  // Cap kernel_max <= 1.38 (at worst subpixel corner off_sq=0.5, 0.5*1.38^2=0.952 < 1.0) and relax
-  // toward 1.0 under camera motion so the 4 nearest Lanczos2 taps never collapse into negative-weight dead zones.
+  // Cap kernel_max <= 1.38 (at worst subpixel corner off_sq=0.5, 0.5*1.38^2=0.952 < 1.0) and keep
+  // full sharp Lanczos2 across normal camera pans (0..24 px/frame), relaxing only under extreme whips.
   let kernel_max = min(1.38, 1.0 / max(params.downscale_factor.x, 0.25));
   let kernel_min = 1.0;
-  let motion_kernel_relax = 1.0 - smoothstep(0.5, 4.0, motion_speed_px);
+  let motion_kernel_relax = 1.0 - smoothstep(24.0, 72.0, motion_speed_px) * 0.5;
   let kernel_weight = min(1.0 - activity * 0.5, clamp(prev_samples * (1.0 / 6.0), 0.0, 1.0)) * motion_kernel_relax;
   let kernel_bias = mix(kernel_min, kernel_max, kernel_weight);
   let kernel_bias_sq = kernel_bias * kernel_bias;
@@ -1041,7 +1098,7 @@ fn main(
     (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
     (1.0 - effective_activity) *
     smoothstep(5.0, 16.0, prev_samples);
-  let base_scale = mix(mix(1.35, 3.0, static_lock), 0.75, effective_activity);
+  let base_scale = mix(mix(1.50, 3.0, static_lock), 0.95, effective_activity);
   let box_scale = mix(base_scale, params.foliage_gamma_max, foliage_bernoulli);
 
   // FidelityFX FSR3 ellipsoidal variance rectification + static lock preservation.
@@ -1058,26 +1115,29 @@ fn main(
   let lock_escape = static_lock * (1.0 - smoothstep(0.65, 1.40, mean_delta));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape);
 
-  // Subpixel hit weighting with positive floor + velocity-adaptive history decay so fast whips never
-  // stall at alpha=0.03 and rapid oscillation turnarounds cannot false-lock smeared history.
-  let vel_decay = smoothstep(1.5, 24.0, motion_speed_px);
+  // Subpixel hit weighting with positive floor + velocity-adaptive history decay:
+  // Preserve full 18-phase Halton super-sampling during normal pans/walks (0..20 px/frame),
+  // and ramp decay only on fast camera whips (20..72 px/frame) to prevent Catmull-Rom whip blur.
+  let vel_decay = smoothstep(20.0, 72.0, motion_speed_px);
   let raw_contrib = clamp(upsampled_weight * params.avg_lanczos_scale, 0.0, 1.0);
-  let sample_contrib = max(raw_contrib, mix(0.20, 0.65, vel_decay));
-  let moving_cap = mix(16.0, 4.0, vel_decay);
+  let sample_contrib = max(raw_contrib, mix(0.15, 0.35, vel_decay));
+  let moving_cap = mix(20.0, 6.0, vel_decay);
   let max_accum = mix(moving_cap, 64.0, static_lock);
-  let effective_prev = min(prev_samples * (1.0 - 0.85 * effective_activity), max_accum);
+  let effective_prev = min(prev_samples * (1.0 - 0.65 * effective_activity), max_accum);
   let curr_samples = clamp(effective_prev + sample_contrib, 1.0, 64.0);
   let total_w = max(effective_prev + sample_contrib, 1.0e-4);
   var alpha = clamp(sample_contrib / total_w, 0.0, 1.0);
-  let moving_floor = mix(max(params.base_blend_alpha, vel_decay * 0.22), 0.0, static_lock);
+  let moving_floor = mix(max(params.base_blend_alpha, vel_decay * 0.14), 0.0, static_lock);
   let target_floor = mix(moving_floor, 0.055, foliage_bernoulli);
-  alpha = max(alpha, max(target_floor * sample_contrib, effective_react * 0.65));
+  alpha = max(alpha, max(target_floor * sample_contrib, effective_react * 0.45));
 
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  let flicker_damp = mix(1.0, 0.03 + 0.97 * luma_diff_cube, static_lock);
-  let min_alpha = mix(0.03, 0.0, static_lock);
+  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe during pans without smearing whips.
+  let move_damp = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(effective_activity, vel_decay));
+  let flicker_damp = mix(move_damp, 0.03 + 0.97 * luma_diff_cube, static_lock);
+  let min_alpha = mix(0.025, 0.0, static_lock);
   alpha = clamp(alpha * flicker_damp, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, upsampled_ycocg, alpha);
@@ -1560,7 +1620,7 @@ export class NativeTaaRuntime {
     this.uniformF32[11] = jitter[1];
     this.uniformF32[12] = (jitter[0] - previousJitter[0]) / frame.width;
     this.uniformF32[13] = (jitter[1] - previousJitter[1]) / frame.height;
-    this.uniformF32[14] = upscale ? 0.065 : 0.08;
+    this.uniformF32[14] = upscale ? 0.055 : 0.07;
     this.uniformF32[15] = 1.25;
     this.uniformU32[16] = historyValid ? 1 : 0;
     this.uniformU32[17] = frame.inlineClassify ? 1 : 0;

@@ -301,7 +301,7 @@ var<private> native_gi_cached_reactive: f32 = 0.0;
 var<private> native_gi_probe_ready: bool = false;
 
 // GI history rejection as TAA reactivity.
-const NATIVE_GI_REACTIVE: f32 = 0.35;
+const NATIVE_GI_REACTIVE: f32 = 0.16;
 const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 
 fn native_gi_oct_decode(e: vec2f) -> vec3f {
@@ -456,6 +456,9 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     var fb_vis = vec4f(0.0);
     var fb_w = 0.0;
     var fb_is_crease = false;
+    var rim_dc = vec3f(0.0);
+    var rim_vis = vec4f(0.0);
+    var rim_w = 0.0;
     var sky_empty_cnt = 0u;
     for (var k = 0u; k < 9u; k++) {
       let at = nearest + vec2i(i32(k % 3u) - 1, i32(k / 3u) - 1);
@@ -501,9 +504,10 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       if has_normal {
         raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
       }
-      let is_crease = rel <= 0.32 && raw_nd >= -0.25;
-      let is_sil = !is_crease && !fb_is_crease && raw_nd >= 0.0;
-      if !is_crease && !is_sil {
+      let is_crease = rel <= 0.24 && raw_nd >= 0.20;
+      let is_sil = !is_crease && !fb_is_crease && raw_nd >= 0.10;
+      let is_rim = !is_crease && !is_sil && rel <= 0.04;
+      if !is_crease && !is_sil && !is_rim {
         continue;
       }
       let raw0 = textureLoad(native_gi_sh0, at, 0);
@@ -514,9 +518,21 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       let inv_lum = 1.0 / (lum_den * lum_den);
       let sky_conf = unpack2x16float(raw1.z);
       let react_flags = unpack2x16float(raw1.w);
+      if is_rim {
+        // Emergency 1-px sub-half-res doorway lintel / pillar-capital rim healer strictly on
+        // the exact same object depth (rel <= 4%) so thin bevels never drop to invalid/Sky-IBL.
+        let rw = ring_w * smoothstep(0.04, 0.0, rel) * inv_lum;
+        if rw > 1e-9 {
+          rim_dc += dc * (0.85 * rw);
+          rim_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * rw;
+          rim_w += rw;
+        }
+        continue;
+      }
       if is_crease {
-        let nd_w = 0.15 + 0.85 * saturate((raw_nd + 0.25) * (1.0 / 1.25));
-        let cw = ring_w * smoothstep(0.32, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
+        let t_nd = saturate((raw_nd - 0.20) * (1.0 / 0.80));
+        let nd_w = t_nd * t_nd;
+        let cw = ring_w * smoothstep(0.24, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
         if cw > 1e-9 {
           if !fb_is_crease {
             fb_dc = vec3f(0.0);
@@ -578,6 +594,14 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
       sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
       vis = fb_vis * inv_s;
+      has_fb = true;
+    } else if !has_fb && !has_c0 && rim_w > 1e-9 {
+      let inv_rm = 1.0 / rim_w;
+      let dc = rim_dc * inv_rm;
+      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
+      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
+      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
+      vis = rim_vis * inv_rm;
       has_fb = true;
     }
     if has_fb {

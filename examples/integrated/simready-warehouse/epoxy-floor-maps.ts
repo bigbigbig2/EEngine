@@ -95,11 +95,11 @@ export async function createEpoxyFloorMaps(signal?: AbortSignal): Promise<EpoxyF
       const wearPatches = periodicFbm(u, v, 8, 3, 211, 0.52);
       const fineGrain = periodicValueNoise(u, v, 48, 307);
 
-      // Combine into rich S-curved breakup so glossy patches (~0.42) contrast cleanly with
-      // scuffed satin wear (~1.00) without abrupt hard steps.
+      // Combine into smooth organic industrial epoxy breakup (~0.62..1.00) so troweled sheen
+      // varies subtly without creating wet-puddle islands or hard reflection discontinuities.
       const combined = macroCloud * 0.48 + laneStreak * 0.22 + wearPatches * 0.22 + fineGrain * 0.08;
-      const shaped = smoothstep01(clamp01((combined - 0.24) / 0.52));
-      const roughVal = 0.42 + shaped * 0.58; // [0.42 .. 1.00]
+      const shaped = smoothstep01(clamp01((combined - 0.18) / 0.64));
+      const roughVal = 0.62 + shaped * 0.38; // [0.62 .. 1.00]
       const gByte = Math.max(0, Math.min(255, Math.round(roughVal * 255)));
 
       const o = (y * size + x) * 4;
@@ -118,7 +118,7 @@ export async function createEpoxyFloorMaps(signal?: AbortSignal): Promise<EpoxyF
   }
 
   const normalRgba = new Uint8Array(size * size * 4);
-  const strength = 2.4;
+  const strength = 1.8;
   for (let y = 0; y < size; y++) {
     const ym = (y - 1 + size) % size;
     const yp = (y + 1) % size;

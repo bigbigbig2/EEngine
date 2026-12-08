@@ -114,27 +114,45 @@ fn xe_source_depth(pixel: vec2i) -> f32 {
   return xe_view_depth(xe_raw_depth(pixel));
 }
 
-fn contact_ao_depth_sample(
+fn contact_ao_sample_position(
   uv: vec2f,
   mip: u32,
   max_level: u32,
   base_pyr_dims: vec2u,
+  full_dims: vec2u,
   center_z: f32,
   radius: f32
-) -> f32 {
+) -> vec3f {
   let clamped_uv = clamp(uv, vec2f(0.0), vec2f(0.999999));
-  // Always trace against the compact half-res UnifiedDepthPyramid (mip 0 = half-res, 4x better L2
-  // locality than scattered full-res depth32float, zero branch divergence across warps).
-  let pyr_mip = min(mip, max_level);
+  // Near-field offsets (mip == 0, <= 10 px): sample exact full-res depth32float at texel center.
+  // Avoids same-2x2-cell min-depth aliasing that caused severe left-wall/ceiling self-occlusion.
+  if (mip == 0u) {
+    let px = clamp(vec2i(floor(clamped_uv * vec2f(full_dims))), vec2i(0), vec2i(full_dims) - vec2i(1));
+    let exact_uv = (vec2f(px) + vec2f(0.5)) * params.xe.viewport.zw;
+    let raw_d = textureLoad(raw_depth, px, 0);
+    return xe_view_position(exact_uv, xe_view_depth(raw_d));
+  }
+  // Farther offsets: depth_pyramid mip 0 is already half-res (2x2 full px), so shift mip by -1.
+  let pyr_mip = min(mip - 1u, max_level);
   let mip_dims = max(vec2u(1u), base_pyr_dims >> vec2u(pyr_mip));
   let coord = clamp(vec2i(floor(clamped_uv * vec2f(mip_dims))), vec2i(0), vec2i(mip_dims) - vec2i(1));
+  let cell_uv = (vec2f(coord) + vec2f(0.5)) / vec2f(mip_dims);
   let min_max = textureLoad(depth_pyramid, coord, i32(pyr_mip)).xy;
   let d_near = xe_view_depth(min_max.y);
   let d_far = xe_view_depth(min_max.x);
-  // Dual-bound anti-halo: when a mip cell straddles a foreground silhouette outside the AO radius
-  // and a background wall within the AO radius, pick the far bound instead of creating a halo.
-  let foreground_outlier = (center_z - d_near) > radius && min_max.x > 0.0 && abs(center_z - d_far) < radius;
-  return select(d_near, d_far, foreground_outlier);
+  // In Reverse-Z perspective projection, reverse-Z is an exact affine function of screen (u, v) on
+  // every planar surface: 0.5*(minRZ + maxRZ) is the exact depth at the mip cell center (zero grazing
+  // self-occlusion and zero mip-block striping). Preserve near/far bounds across real depth jumps.
+  let d_mid = xe_view_depth(0.5 * (min_max.x + min_max.y));
+  let sky_straddle = min_max.x <= 1.0e-6;
+  let foreground_outlier = (center_z - d_near) > radius && !sky_straddle && abs(center_z - d_far) < radius;
+  let near_occluder_edge = (d_far - center_z) > radius && abs(center_z - d_near) < radius;
+  let sample_z = select(
+    select(select(d_mid, d_near, near_occluder_edge), d_far, foreground_outlier),
+    d_near,
+    sky_straddle
+  );
+  return xe_view_position(cell_uv, sample_z);
 }
 
 fn contact_ao_world_to_xe_normal(world_n: vec3f) -> vec3f {
@@ -257,7 +275,7 @@ fn main(
       );
     }
 
-    let view_z = center_depth * 0.99999;
+    let view_z = center_depth * 0.9999;
     let center = xe_view_position(uv, view_z);
     let view_vec = normalize(-center);
     // Ensure mapped normal faces the camera hemisphere so horizon projection never flips.
@@ -277,11 +295,13 @@ fn main(
     let falloff_add = falloff_from / falloff_range + 1.0;
     let pixel_size_at_z = view_z * params.xe.ndc_to_view.x * params.xe.viewport.z;
     let screen_radius = radius / max(pixel_size_at_z, 1.0e-20);
-    let min_s = 1.3 / max(screen_radius, 1.0e-5);
+    let min_s = 1.5 / max(screen_radius, 1.0e-5);
     let noise = xe_noise(ucoord);
     let max_pyr_level = max(textureNumLevels(depth_pyramid), 1u) - 1u;
     let base_pyr_dims = textureDimensions(depth_pyramid, 0);
-    var visibility = clamp((10.0 - screen_radius) / 100.0, 0.0, 1.0) * 0.5;
+    let small_r_boost = clamp((10.0 - screen_radius) / 100.0, 0.0, 1.0) * 0.5;
+    var visibility = 0.0;
+    var flat_visibility = 0.0;
     ${directional ? "var bent_accum = vec3f(0.0);" : ""}
 
     for (var slice = 0u; slice < XE_SLICES; slice++) {
@@ -306,25 +326,31 @@ fn main(
         let distribution = (f32(step) + step_noise) / f32(XE_STEPS);
         let s = distribution * distribution + min_s;
         let offset_px = s * omega;
-        let mip_level = clamp(log2(max(length(offset_px), 1.0e-20)) - params.xe.main.w, 0.0, 5.0);
-        let mip = min(4u, u32(floor(mip_level + 0.5)));
+        let offset_len = length(offset_px);
+        let mip_level = clamp(log2(max(offset_len, 1.0e-20)) - params.xe.main.w, 1.0, 5.0);
+        let mip = select(min(4u, u32(floor(mip_level + 0.5))), 0u, offset_len <= 10.0);
         let offset_uv = round(offset_px) * params.xe.viewport.zw;
         let uv0 = uv + offset_uv;
         let uv1 = uv - offset_uv;
-        let sample0 = xe_view_position(uv0, contact_ao_depth_sample(uv0, mip, max_pyr_level, base_pyr_dims, view_z, radius));
-        let sample1 = xe_view_position(uv1, contact_ao_depth_sample(uv1, mip, max_pyr_level, base_pyr_dims, view_z, radius));
-        let delta0 = sample0 - center;
-        let delta1 = sample1 - center;
-        let distance0 = max(length(delta0), 1.0e-20);
-        let distance1 = max(length(delta1), 1.0e-20);
-        let horizon_vec0 = delta0 / distance0;
-        let horizon_vec1 = delta1 / distance1;
-        let weight0 = clamp(distance0 * falloff_mul + falloff_add, 0.0, 1.0);
-        let weight1 = clamp(distance1 * falloff_mul + falloff_add, 0.0, 1.0);
-        let sample_cos0 = mix(low0, dot(horizon_vec0, view_vec), weight0);
-        let sample_cos1 = mix(low1, dot(horizon_vec1, view_vec), weight1);
-        horizon0 = max(horizon0, sample_cos0);
-        horizon1 = max(horizon1, sample_cos1);
+        // Skip off-screen clamped horizon samples so steep walls at viewport borders never darken.
+        if (all(uv0 >= vec2f(0.0)) && all(uv0 <= vec2f(1.0))) {
+          let sample0 = contact_ao_sample_position(uv0, mip, max_pyr_level, base_pyr_dims, full_dims, view_z, radius);
+          let delta0 = sample0 - center;
+          let distance0 = max(length(delta0), 1.0e-20);
+          let horizon_vec0 = delta0 / distance0;
+          let weight0 = clamp(distance0 * falloff_mul + falloff_add, 0.0, 1.0);
+          let sample_cos0 = mix(low0, dot(horizon_vec0, view_vec), weight0);
+          horizon0 = max(horizon0, sample_cos0);
+        }
+        if (all(uv1 >= vec2f(0.0)) && all(uv1 <= vec2f(1.0))) {
+          let sample1 = contact_ao_sample_position(uv1, mip, max_pyr_level, base_pyr_dims, full_dims, view_z, radius);
+          let delta1 = sample1 - center;
+          let distance1 = max(length(delta1), 1.0e-20);
+          let horizon_vec1 = delta1 / distance1;
+          let weight1 = clamp(distance1 * falloff_mul + falloff_add, 0.0, 1.0);
+          let sample_cos1 = mix(low1, dot(horizon_vec1, view_vec), weight1);
+          horizon1 = max(horizon1, sample_cos1);
+        }
       }
 
       projected_length = mix(projected_length, 1.0, 0.05);
@@ -332,7 +358,9 @@ fn main(
       let h1 = xe_fast_acos(horizon0);
       let arc0 = (cos_norm + 2.0 * h0 * sin(n) - cos(2.0 * h0 - n)) * 0.25;
       let arc1 = (cos_norm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) * 0.25;
+      let flat_arc = max(cos_norm + n * sin(n), 1.0e-4);
       visibility += projected_length * (arc0 + arc1);
+      flat_visibility += projected_length * flat_arc;
       ${
         directional
           ? /* wgsl */ `
@@ -347,7 +375,9 @@ fn main(
       }
     }
 
-    vis_raw = clamp(visibility / f32(XE_SLICES), 0.0, 1.0);
+    // Ratio-normalized visibility removes discrete slice-angle quadrature variance on grazing flat walls
+    // while preserving exact cosine-weighted horizon occlusion inside crevices and 90-degree corners.
+    vis_raw = clamp(visibility / max(flat_visibility, 1.0e-5) + small_r_boost, 0.0, 1.0);
     ${
       directional
         ? `let bent_len2 = dot(bent_accum, bent_accum);
@@ -369,7 +399,9 @@ fn main(
   }
   workgroupBarrier();
 
-  // Full 16x16 active tile performs edge-preserving 3x3 clamped LDS bilateral denoise (0 VRAM reads, 0 halo waste).
+  // Full 16x16 active tile performs plane- and normal-aware 5x5 LDS bilateral denoise
+  // (0 VRAM reads, 0 extra LDS bytes): smooths 64x64 Hilbert blue-noise cleanly on grazing
+  // flat walls while keeping 90-degree crevices and convex edges razor-sharp.
   if (any(raw_coord < vec2i(0)) || any(raw_coord >= vec2i(out_dims))) {
     return;
   }
@@ -377,12 +409,24 @@ fn main(
   var final_vis = vis_raw;
   ${directional ? "var final_bent = bent_raw;" : ""}
   if (view_z_store > 0.0) {
+    let center_uv = (vec2f(pixel) + vec2f(0.5)) * params.xe.viewport.zw;
+    let center_pos = xe_view_position(center_uv, view_z_store);
+    let plane_tol = max(0.015 * params.xe.effect.x, view_z_store * 0.008);
+    let group_origin = vec2i(group_id.xy * ${CONTACT_AO_WG_SIZE}u);
     var wsum = 0.0;
     ${directional ? "var sum_val = vec4f(0.0);" : "var sum_vis = 0.0;"}
-    for (var dy = -1; dy <= 1; dy++) {
-      let ny = u32(clamp(i32(local_id.y) + dy, 0, ${CONTACT_AO_WG_SIZE - 1}));
-      for (var dx = -1; dx <= 1; dx++) {
-        let nx = u32(clamp(i32(local_id.x) + dx, 0, ${CONTACT_AO_WG_SIZE - 1}));
+    for (var dy = -2; dy <= 2; dy++) {
+      let sy = i32(local_id.y) + dy;
+      if (sy < 0 || sy >= ${CONTACT_AO_WG_SIZE}) {
+        continue;
+      }
+      let ny = u32(sy);
+      for (var dx = -2; dx <= 2; dx++) {
+        let sx = i32(local_id.x) + dx;
+        if (sx < 0 || sx >= ${CONTACT_AO_WG_SIZE}) {
+          continue;
+        }
+        let nx = u32(sx);
         let sidx = ny * ${CONTACT_AO_WG_SIZE}u + nx;
         ${
           directional
@@ -395,13 +439,25 @@ fn main(
           continue;
         }
         let sn = contact_ao_unpack_lds_normal(wg_norm[sidx]);
-        let sw = select(select(0.25, 0.5, dx == 0 || dy == 0), 1.0, dx == 0 && dy == 0);
-        let rel_d = abs(sz - view_z_store) / max(view_z_store, 0.05);
-        let dw = 1.0 / (1.0 + (rel_d * 25.0) * (rel_d * 25.0));
         let nd = max(dot(normal, sn), 0.0);
+        if (nd < 0.72) {
+          continue;
+        }
+        let n_coord = clamp(group_origin + vec2i(sx, sy), vec2i(0), vec2i(out_dims) - vec2i(1));
+        let n_full = min(vec2u(n_coord) * ${rate}u, full_dims - vec2u(1u));
+        let n_uv = (vec2f(n_full) + vec2f(0.5)) * params.xe.viewport.zw;
+        let n_pos = xe_view_position(n_uv, sz);
+        let plane_err = max(abs(dot(n_pos - center_pos, normal)), abs(dot(center_pos - n_pos, sn)));
+        let rel_plane = plane_err / max(plane_tol, 1.0e-5);
+        let pw = 1.0 / (1.0 + rel_plane * rel_plane);
+        let rel_d = abs(sz - view_z_store) / max(view_z_store, 0.05);
+        let dw = 1.0 / (1.0 + (rel_d * 10.0) * (rel_d * 10.0));
+        let sw = exp(-0.22 * f32(dx * dx + dy * dy));
         let nd2 = nd * nd;
-        let nw = nd2 * nd2;
-        let w = sw * dw * nw;
+        let nd4 = nd2 * nd2;
+        let nd8 = nd4 * nd4;
+        let nw = nd8 * nd8;
+        let w = sw * pw * dw * nw;
         ${directional ? "sum_val += sval * w;" : "sum_vis += saz.x * w;"}
         wsum += w;
       }
