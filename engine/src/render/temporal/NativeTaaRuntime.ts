@@ -19,6 +19,7 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { fsr3JitterPhaseCount } from "../TemporalJitterController.js";
+import { REC2020_GAMUT_PROJECT_WGSL } from "../../shaders/working_color.js";
 import type { NativeTemporalSeed, NativeTemporalSeedGraphBinder } from "./NativeTemporalSeed.js";
 
 export const NATIVE_TAA_UNIFORM_BYTES = 96;
@@ -110,9 +111,11 @@ fn karis_tonemap(rgb: vec3f) -> vec3f {
 }
 
 fn karis_untonemap(mapped: vec3f) -> vec3f {
-  let clean = max(mapped, vec3f(0.0));
+  let clean = clamp(mapped, vec3f(0.0), vec3f(65503.0 / 65504.0));
   return clean / max(1.0 / 65504.0, 1.0 - max3(clean));
 }
+
+${REC2020_GAMUT_PROJECT_WGSL}
 
 fn rgb_to_ycocg(rgb: vec3f) -> vec3f {
   let y = dot(rgb, vec3f(0.25, 0.5, 0.25));
@@ -219,14 +222,15 @@ var<workgroup> tile_ycocg_depth: array<vec4f, 100>;
 var<workgroup> tile_flags: array<u32, 100>;
 var<workgroup> tile_facts: array<vec4f, 100>;
 
-fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
+fn sample_history_catmull_rom(uv: vec2f, delta_pre_exposure: f32) -> vec4f {
   let res = vec2f(params.output_resolution);
   let sample_pos = uv * res;
   // Static camera / zero-motion bit-exact 1-tap fast path (saves 4 bilinear taps + zero resampling drift).
   let nearest = floor(sample_pos) + vec2f(0.5);
   if (all(abs(sample_pos - nearest) < vec2f(2e-3))) {
     let exact = clamp(vec2i(floor(sample_pos)), vec2i(0), vec2i(params.output_resolution) - vec2i(1));
-    return textureLoad(previous_history, exact, 0);
+    let raw_s = textureLoad(previous_history, exact, 0);
+    return vec4f(karis_tonemap(max(raw_s.rgb, vec3f(0.0)) * delta_pre_exposure), clamp(raw_s.a, 0.0, 1.0));
   }
   let tex_pos1 = floor(sample_pos - vec2f(0.5)) + vec2f(0.5);
   let f = sample_pos - tex_pos1;
@@ -255,15 +259,25 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let s3 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos3.x, tex_pos12.y), 0.0);
   let s4 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos12.x, tex_pos3.y), 0.0);
 
+  // Filter in Karis perceptual domain so bright HDR highlights never ring negative lobes or
+  // overshoot toward the 1/(1-m) singularity during inverse tonemap.
+  let t0 = karis_tonemap(max(s0.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t1 = karis_tonemap(max(s1.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t2 = karis_tonemap(max(s2.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t3 = karis_tonemap(max(s3.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t4 = karis_tonemap(max(s4.rgb, vec3f(0.0)) * delta_pre_exposure);
+
   let weight_sum = max(k0 + k1 + k2 + k3 + k4, 1e-6);
-  let raw = (k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3 + k4 * s4) / weight_sum;
-  let ring_min = min(min(min(s0, s1), min(s2, s3)), s4);
-  let ring_max = max(max(max(s0, s1), max(s2, s3)), s4);
-  // Preserve Catmull-Rom negative-lobe sharpness (+-12.5% bounded span) to eliminate generational
-  // resampling blur on thin struts/siding during pans; downstream YCoCg box9 clip prevents ringing.
-  let rgb_margin = (ring_max.rgb - ring_min.rgb) * 0.125;
-  let safe_rgb = clamp(raw.rgb, max(ring_min.rgb - rgb_margin, vec3f(0.0)), ring_max.rgb + rgb_margin);
-  return vec4f(safe_rgb, clamp(raw.a, ring_min.a, ring_max.a));
+  let raw_rgb = (k0 * t0 + k1 * t1 + k2 * t2 + k3 * t3 + k4 * t4) / weight_sum;
+  let raw_a = (k0 * s0.a + k1 * s1.a + k2 * s2.a + k3 * s3.a + k4 * s4.a) / weight_sum;
+  let ring_min = min(min(min(t0, t1), min(t2, t3)), t4);
+  let ring_max = max(max(max(t0, t1), max(t2, t3)), t4);
+  let a_min = min(min(min(s0.a, s1.a), min(s2.a, s3.a)), s4.a);
+  let a_max = max(max(max(s0.a, s1.a), max(s2.a, s3.a)), s4.a);
+  let rgb_margin = (ring_max - ring_min) * 0.125;
+  // Preserve dark negative-lobe sharpness while strictly capping upper bound at ring_max (zero firefly overshoot).
+  let safe_rgb = clamp(raw_rgb, max(ring_min - rgb_margin, vec3f(0.0)), ring_max);
+  return vec4f(safe_rgb, clamp(raw_a, a_min, a_max));
 }
 
 fn clamp_pixel(p: vec2i) -> vec2i {
@@ -324,6 +338,7 @@ fn main(
   var box5_max = center_ycocg;
   var box9_min = center_ycocg;
   var box9_max = center_ycocg;
+  var rgb9_max = max(ycocg_to_rgb(center_ycocg), vec3f(0.0));
   var moment1 = vec3f(0.0);
   var moment2 = vec3f(0.0);
   var nearest_depth = center_depth;
@@ -354,6 +369,7 @@ fn main(
 
       box9_min = min(box9_min, sample_ycocg);
       box9_max = max(box9_max, sample_ycocg);
+      rgb9_max = max(rgb9_max, max(ycocg_to_rgb(sample_ycocg), vec3f(0.0)));
       if (dx == 0 || dy == 0) {
         box5_min = min(box5_min, sample_ycocg);
         box5_max = max(box5_max, sample_ycocg);
@@ -525,7 +541,8 @@ fn main(
   let history_uv = uv - unjittered_motion;
 
   if (params.history_valid == 0u || hard_invalid || !inside_unit_uv(history_uv)) {
-    let reset_rgb = clamp(karis_untonemap(ycocg_to_rgb(filtered_ycocg)), vec3f(0.0), vec3f(65504.0));
+    let reset_karis = clamp(ycocg_to_rgb(filtered_ycocg), vec3f(0.0), rgb9_max);
+    let reset_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(reset_karis));
     textureStore(output_history, pixel, vec4f(reset_rgb, 1.0 / 64.0));
     return;
   }
@@ -534,9 +551,9 @@ fn main(
   let pri_exp = prior_exposure[0];
   let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
   let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
-  let history_sample = sample_history_catmull_rom(history_uv);
-  let history_hdr = max(history_sample.rgb, vec3f(0.0)) * delta_pre_exposure;
-  let history_ycocg = rgb_to_ycocg(karis_tonemap(history_hdr));
+  let history_sample = sample_history_catmull_rom(history_uv, delta_pre_exposure);
+  let history_karis_rgb = history_sample.rgb;
+  let history_ycocg = rgb_to_ycocg(history_karis_rgb);
   let prev_samples = clamp(history_sample.a, 0.0, 1.0) * 64.0;
 
   let mean9 = moment1 * (1.0 / 9.0);
@@ -601,7 +618,9 @@ fn main(
   alpha = clamp(alpha * flicker_weight, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, filtered_ycocg, alpha);
-  let resolved_rgb = clamp(karis_untonemap(ycocg_to_rgb(resolved_ycocg)), vec3f(0.0), vec3f(65504.0));
+  let rgb_cap_1x = mix(rgb9_max, max(rgb9_max, history_karis_rgb), lock_escape_1x);
+  let resolved_karis = clamp(ycocg_to_rgb(resolved_ycocg), vec3f(0.0), rgb_cap_1x);
+  let resolved_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(resolved_karis));
   textureStore(output_history, pixel, vec4f(resolved_rgb, curr_samples / 64.0));
 }
 `;
@@ -902,13 +921,14 @@ fn load_input_ycocg(coord: vec2i) -> vec3f {
   return rgb_to_ycocg(karis_tonemap(safe_hdr));
 }
 
-fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
+fn sample_history_catmull_rom(uv: vec2f, delta_pre_exposure: f32) -> vec4f {
   let res = vec2f(params.output_resolution);
   let sample_pos = uv * res;
   let nearest = floor(sample_pos) + vec2f(0.5);
   if (all(abs(sample_pos - nearest) < vec2f(2e-3))) {
     let exact = clamp(vec2i(floor(sample_pos)), vec2i(0), vec2i(params.output_resolution) - vec2i(1));
-    return textureLoad(previous_history, exact, 0);
+    let raw_s = textureLoad(previous_history, exact, 0);
+    return vec4f(karis_tonemap(max(raw_s.rgb, vec3f(0.0)) * delta_pre_exposure), clamp(raw_s.a, 0.0, 1.0));
   }
   let tex_pos1 = floor(sample_pos - vec2f(0.5)) + vec2f(0.5);
   let f = sample_pos - tex_pos1;
@@ -937,15 +957,22 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let s3 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos3.x, tex_pos12.y), 0.0);
   let s4 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos12.x, tex_pos3.y), 0.0);
 
+  let t0 = karis_tonemap(max(s0.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t1 = karis_tonemap(max(s1.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t2 = karis_tonemap(max(s2.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t3 = karis_tonemap(max(s3.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t4 = karis_tonemap(max(s4.rgb, vec3f(0.0)) * delta_pre_exposure);
+
   let weight_sum = max(k0 + k1 + k2 + k3 + k4, 1e-6);
-  let raw = (k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3 + k4 * s4) / weight_sum;
-  let ring_min = min(min(min(s0, s1), min(s2, s3)), s4);
-  let ring_max = max(max(max(s0, s1), max(s2, s3)), s4);
-  // Preserve Catmull-Rom negative-lobe sharpness (+-12.5% bounded span) to eliminate generational
-  // resampling blur on thin struts/siding during pans; downstream YCoCg box9 clip prevents ringing.
-  let rgb_margin = (ring_max.rgb - ring_min.rgb) * 0.125;
-  let safe_rgb = clamp(raw.rgb, max(ring_min.rgb - rgb_margin, vec3f(0.0)), ring_max.rgb + rgb_margin);
-  return vec4f(safe_rgb, clamp(raw.a, ring_min.a, ring_max.a));
+  let raw_rgb = (k0 * t0 + k1 * t1 + k2 * t2 + k3 * t3 + k4 * t4) / weight_sum;
+  let raw_a = (k0 * s0.a + k1 * s1.a + k2 * s2.a + k3 * s3.a + k4 * s4.a) / weight_sum;
+  let ring_min = min(min(min(t0, t1), min(t2, t3)), t4);
+  let ring_max = max(max(max(t0, t1), max(t2, t3)), t4);
+  let a_min = min(min(min(s0.a, s1.a), min(s2.a, s3.a)), s4.a);
+  let a_max = max(max(max(s0.a, s1.a), max(s2.a, s3.a)), s4.a);
+  let rgb_margin = (ring_max - ring_min) * 0.125;
+  let safe_rgb = clamp(raw_rgb, max(ring_min - rgb_margin, vec3f(0.0)), ring_max);
+  return vec4f(safe_rgb, clamp(raw_a, a_min, a_max));
 }
 
 const TSR_LDS_MAX_DIM: u32 = 10u;
@@ -1008,6 +1035,7 @@ fn main(
   let history_uv = uv - unjittered_motion;
   let has_history = params.history_valid != 0u && !hard_invalid && inside_unit_uv(history_uv);
 
+  var history_karis_rgb = vec3f(0.0);
   var history_ycocg = vec3f(0.0);
   var prev_samples = 0.0;
   if (has_history) {
@@ -1015,9 +1043,9 @@ fn main(
     let pri_exp = prior_exposure[0];
     let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
     let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
-    let history_sample = sample_history_catmull_rom(history_uv);
-    let history_hdr = max(history_sample.rgb, vec3f(0.0)) * delta_pre_exposure;
-    history_ycocg = rgb_to_ycocg(karis_tonemap(history_hdr));
+    let history_sample = sample_history_catmull_rom(history_uv, delta_pre_exposure);
+    history_karis_rgb = history_sample.rgb;
+    history_ycocg = rgb_to_ycocg(history_karis_rgb);
     prev_samples = clamp(history_sample.a, 0.0, 1.0) * 64.0;
   }
 
@@ -1041,6 +1069,7 @@ fn main(
   var box_weight = 0.0;
   var box9_min = vec3f(1e9);
   var box9_max = vec3f(-1e9);
+  var rgb9_max = vec3f(0.0);
 
   let tile_dim_i = vec2i(tile_dim);
   let local_base = nearest_input - tile_origin;
@@ -1066,6 +1095,7 @@ fn main(
 
       box9_min = min(box9_min, s_ycocg);
       box9_max = max(box9_max, s_ycocg);
+      rgb9_max = max(rgb9_max, max(ycocg_to_rgb(s_ycocg), vec3f(0.0)));
 
       // Fast rational approximation of exp(-2.3 * off_sq) (< 1% error on [0, 1.5], 0 SFU exp calls).
       let gw = (1.0 / (1.0 + (2.3 + 2.64 * off_sq) * off_sq)) * on_f;
@@ -1090,7 +1120,8 @@ fn main(
   }
 
   if (!has_history) {
-    let reset_rgb = clamp(karis_untonemap(ycocg_to_rgb(upsampled_ycocg)), vec3f(0.0), vec3f(65504.0));
+    let reset_karis = clamp(ycocg_to_rgb(upsampled_ycocg), vec3f(0.0), rgb9_max);
+    let reset_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(reset_karis));
     textureStore(output_history, pixel, vec4f(reset_rgb, 1.0 / 64.0));
     return;
   }
@@ -1150,7 +1181,9 @@ fn main(
   alpha = clamp(alpha * flicker_damp, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, upsampled_ycocg, alpha);
-  let resolved_rgb = clamp(karis_untonemap(ycocg_to_rgb(resolved_ycocg)), vec3f(0.0), vec3f(65504.0));
+  let rgb_cap = mix(rgb9_max, max(rgb9_max, history_karis_rgb), lock_escape);
+  let resolved_karis = clamp(ycocg_to_rgb(resolved_ycocg), vec3f(0.0), rgb_cap);
+  let resolved_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(resolved_karis));
   textureStore(output_history, pixel, vec4f(resolved_rgb, curr_samples / 64.0));
 }
 `;
@@ -1163,6 +1196,7 @@ export class NativeTaaRuntime {
   private readonly tsrAccumulateLayout: GPUBindGroupLayout;
   private readonly tsrAccumulatePipeline: PreparedComputePipeline;
   private readonly bindGroups = new GpuBindGroupCache();
+  private lastInputTex: GPUTexture | null = null;
   private readonly sampler: GPUSampler;
   private readonly uniforms: GPUBuffer;
   private readonly dummyFloatTexture: GPUTexture;
@@ -1781,10 +1815,12 @@ export class NativeTaaRuntime {
           const command = context.encoder as GPUCommandContext;
           const runtime = data.runtimeRef.runtime;
           const factsId = data.input.inlineClassify ? data.input.response! : data.input.reactiveMask!;
+          const colorRes = resources.get(data.input.color) as GPUTexture & { gpu_texture?: GPUTexture };
+          runtime.lastInputTex = colorRes?.gpu_texture ?? colorRes ?? null;
           const group = runtime.bindGroups.create(runtime.device, {
             layout: runtime.layout,
             entries: [
-              { binding: 0, resource: resolveTextureView(resources.get(data.input.color)) },
+              { binding: 0, resource: resolveTextureView(colorRes) },
               { binding: 1, resource: resolveTextureView(resources.get(data.input.depth)) },
               { binding: 2, resource: resolveTextureView(resources.get(previousHistory)) },
               { binding: 3, resource: resolveTextureView(resources.get(data.input.seed)) },
@@ -2042,10 +2078,12 @@ export class NativeTaaRuntime {
       (data, resources, context) => {
         const command = context.encoder as GPUCommandContext;
         const runtime = data.runtimeRef.runtime;
+        const colorRes = resources.get(data.input.color) as GPUTexture & { gpu_texture?: GPUTexture };
+        runtime.lastInputTex = colorRes?.gpu_texture ?? colorRes ?? null;
         const group = runtime.bindGroups.create(runtime.device, {
           layout: runtime.tsrAccumulateLayout,
           entries: [
-            { binding: 0, resource: resolveTextureView(resources.get(data.input.color)) },
+            { binding: 0, resource: resolveTextureView(colorRes) },
             { binding: 1, resource: resolveTextureView(resources.get(previousHistory)) },
             { binding: 2, resource: resolveTextureView(resources.get(dilatedVelocityId)) },
             { binding: 3, resource: resolveTextureView(resources.get(tsrMetaId)) },
@@ -2086,6 +2124,11 @@ export class NativeTaaRuntime {
       return null;
     }
     return this.histories.color[this.index] ?? null;
+  }
+
+  /** Cold diagnostic access to the latest pre-TAA/TSR linear HDR input texture. */
+  get lastInputTexture(): GPUTexture | null {
+    return this.lastInputTex;
   }
 
   commit(fence: Promise<void> = Promise.resolve()): void {

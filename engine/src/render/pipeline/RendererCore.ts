@@ -2242,6 +2242,7 @@ export class Renderer {
     return {
       surface,
       taaHdr: state.nativeTaa.lastOutputTexture,
+      preTaaHdr: state.nativeTaa.lastInputTexture,
       seed: {
         identity: state.seed.oracleIdentityTexture(),
         dynamicVelocity: state.seed.oracleSeedTexture(),

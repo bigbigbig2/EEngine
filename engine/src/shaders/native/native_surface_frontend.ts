@@ -335,7 +335,9 @@ export function nativeSurfaceAttributeWgsl(
       let valid_t = proj_len2 > 1e-20;
       let tangent = select(fallback, proj * inverseSqrt(proj_len2), valid_t);
       let t_w = select(1.0, raw.w, valid_t || has_authored_tangent);
-      let value = vec4f(select(tangent, -tangent, flip_${point.name}), t_w);`);
+      // glTF 2.0 sec 3.7.2.1: keep world-UV T and B intact when N flips on double-sided backfaces
+      // (downstream computes B = cross(N, T) * w, so flipping w with -N preserves +B).
+      let value = vec4f(tangent, select(t_w, -t_w, flip_${point.name}));`);
         for (const kind of [6, 12]) {
           if (point.kinds.has(kind)) {
             body.push(`      result.${point.name}.input_${kind} = value;`);

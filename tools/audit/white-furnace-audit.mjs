@@ -58,9 +58,9 @@ async function startTempVite() {
   const proc = spawn(
     process.platform === "win32" ? "cmd.exe" : "npx",
     process.platform === "win32"
-      ? ["/c", "npx", "vite", "--config", "examples/vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort"]
-      : ["vite", "--config", "examples/vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort"],
-    { cwd: REPO_ROOT, stdio: "ignore" }
+      ? ["/c", "npx", "vite", "--config", "vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort", "--force"]
+      : ["vite", "--config", "vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort", "--force"],
+    { cwd: path.join(REPO_ROOT, "examples"), stdio: "ignore" }
   );
   await waitForHttp(url, 25000);
   return {
@@ -80,7 +80,8 @@ async function startTempVite() {
 }
 
 function buildWhiteFurnaceHtml() {
-  const engineRoot = `/@fs/${REPO_ROOT.replace(/\\/g, "/")}/engine/src`;
+  const normRoot = REPO_ROOT.replace(/\\/g, "/").replace(/^[a-z]:/, (m) => m.toUpperCase());
+  const engineRoot = `/@fs/${normRoot}/engine/src`;
   return `<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>EEngine Stage 0 White Furnace</title></head>
@@ -88,6 +89,7 @@ function buildWhiteFurnaceHtml() {
 <canvas id="c" width="960" height="600" style="width:960px;height:600px;display:block"></canvas>
 <script type="module">
 import {
+  Geometry,
   Mesh,
   PerspectiveCamera,
   Renderer,
@@ -98,7 +100,6 @@ import {
 } from "${engineRoot}/index.ts";
 import { attachAgentBridge } from "${engineRoot}/devtools/AgentBridge.ts";
 import { Attribute } from "${engineRoot}/geometry/Attribute.ts";
-import { Geometry } from "${engineRoot}/geometry/Geometry.ts";
 import { GeometryAttribute } from "${engineRoot}/geometry/GeometryAttribute.ts";
 import { GeometryBuilder } from "${engineRoot}/geometry/GeometryBuilder.ts";
 import { Sampler2D } from "${engineRoot}/texture/Sampler2D.ts";

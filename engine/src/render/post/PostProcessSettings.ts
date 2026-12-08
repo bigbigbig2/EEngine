@@ -188,9 +188,9 @@ export const DEFAULT_FILM_FINISH_SETTINGS: Readonly<FilmFinishSettings> = Object
 export const DEFAULT_BLOOM_SETTINGS: Readonly<BloomSettings> = Object.freeze({
   enabled: true,
   mode: "scatter",
-  intensity: 0.08,
-  threshold: 1.0,
-  knee: 0.5,
+  intensity: 0.04,
+  threshold: 1.15,
+  knee: 0.45,
   radius: 1.0,
   maxLuminanceCap: 6.0,
   tint: Object.freeze([1, 1, 1] as const),

@@ -113,6 +113,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var out_val = raw;
   if (params.mode == 0u) {
     out_val = vec4f(eengine_linear_rec2020_to_rec709(raw.rgb) / pre_exp, raw.a);
+  } else if (params.mode == 1u) {
+    out_val = vec4f(raw.rgb / pre_exp, raw.a);
   } else if (params.mode == 2u) {
     out_val = vec4f(raw.rgb * (1.0 / 256.0), raw.a);
   } else if (params.mode == 3u) {
@@ -157,7 +159,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let diffuse = rt0.rgb * rt0.rgb;
   let mat_occ = rt0.a;
   let f0 = rt1.rgb * rt1.rgb;
-  let roughness = rt1.a;
+  let roughness = deferred_decode_roughness(rt1.a);
 
   var out_val = vec4f(0.0);
   if (params.mode == 0u) {
@@ -384,7 +386,7 @@ fn main() {
   out_words[18] = bitcast<u32>(f0.r);
   out_words[19] = bitcast<u32>(f0.g);
   out_words[20] = bitcast<u32>(f0.b);
-  out_words[21] = bitcast<u32>(rt1.a);
+  out_words[21] = bitcast<u32>(deferred_decode_roughness(rt1.a));
 
   // 22..24: shading normal, 25..27: geo normal, 28: rt2.y flags
   let rt2 = textureLoad(rt2_tex, scaled_coord(u, v, vec2i(textureDimensions(rt2_tex))), 0);
@@ -408,11 +410,12 @@ fn main() {
   out_words[30] = bitcast<u32>(em.y);
   out_words[31] = bitcast<u32>(em.z);
 
-  // 32..35: local_direct
+  // 32..35: local_direct (stored pre-exposed in FP16; divide by pre_exp for physical cd/m^2)
   let ld = textureLoad(local_direct_tex, scaled_coord(u, v, vec2i(textureDimensions(local_direct_tex))), 0);
-  out_words[32] = bitcast<u32>(ld.r);
-  out_words[33] = bitcast<u32>(ld.g);
-  out_words[34] = bitcast<u32>(ld.b);
+  let ld_phys = ld.rgb / pre_exp;
+  out_words[32] = bitcast<u32>(ld_phys.r);
+  out_words[33] = bitcast<u32>(ld_phys.g);
+  out_words[34] = bitcast<u32>(ld_phys.b);
   out_words[35] = bitcast<u32>(ld.a);
 
   // 36..39: GI irradiance / 256 + gi_valid
@@ -1109,7 +1112,7 @@ export class EcpAuditReadback {
         );
       case "pre_taa_hdr":
         return runHdrLike(
-          surface.hdr,
+          (audit as { preTaaHdr?: GPUTexture | null }).preTaaHdr ?? surface.hdr,
           0,
           "linear-rec709-cdm2",
           3,

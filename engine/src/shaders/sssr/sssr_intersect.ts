@@ -81,7 +81,7 @@ fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
     let rt3 = textureLoad(gbuf_rt3, vec2i(pixel), 0);
     let ext_w = unpack4x8unorm(rt3.w);
     if (ext_w.x > 0.02) {
-      let coat_r = max(ext_w.y, 0.04);
+      let coat_r = deferred_decode_roughness(ext_w.y);
       let coat_alpha = coat_r * coat_r;
       if (coat_alpha < max_alpha) {
         let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
@@ -95,7 +95,7 @@ fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
       }
     }
   }
-  let base_r = max(textureLoad(gbuf_rt1, vec2i(pixel), 0).a, 0.04);
+  let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(pixel), 0).a);
   let base_alpha = base_r * base_r;
   if (base_alpha < max_alpha) {
     c.normal = deferred_oct_decode(unpack2x16snorm(rt2.x));

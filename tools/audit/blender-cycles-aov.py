@@ -193,7 +193,14 @@ def add_sphere(name, radius, pos_e, mat):
 
 
 def add_cylinder(name, radius, height, pos_e, mat):
-    bpy.ops.mesh.primitive_cylinder_add(vertices=32, radius=float(radius), depth=float(height), location=e2b_pos(pos_e))
+    # Match EEngine gi-lab createCylinderGeometry(28): uncapped 28-segment cylinder with pure horizontal normals.
+    bpy.ops.mesh.primitive_cylinder_add(
+        vertices=28,
+        radius=float(radius),
+        depth=float(height),
+        end_fill_type="NOTHING",
+        location=e2b_pos(pos_e),
+    )
     obj = bpy.context.active_object
     obj.name = name
     for poly in obj.data.polygons:

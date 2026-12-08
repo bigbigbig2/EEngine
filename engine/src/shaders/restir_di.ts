@@ -1407,7 +1407,8 @@ fn restir_shade_preshadowed_split(
     if (base_above) {
       if (eval_diffuse) {
         f_diff = ltc_eval_quad(p0, p1, p2, p3, behind);
-        out.diffuse = eff_radiance * material.diffuse * (f_diff * ctx.base_attenuation);
+        let ltc_diff_energy = clamp(vec3f(1.0) - ctx.spec_fresnel, vec3f(0.0), vec3f(1.0));
+        out.diffuse = eff_radiance * material.diffuse * ltc_diff_energy * (f_diff * ctx.base_attenuation);
       }
       if (eval_base_spec) {
         let max_spec_f = max(ctx.spec_fresnel.x, max(ctx.spec_fresnel.y, ctx.spec_fresnel.z));

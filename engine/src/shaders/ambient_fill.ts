@@ -372,7 +372,8 @@ fn eval_ambient_fill_lighting(
 
     var contrib = vec3f(0.0);
     if (include_diff && diff_ff > 0.0) {
-      contrib += mat_diffuse * diffuse_ao * diff_ff * base_atten;
+      let diff_energy = clamp(vec3f(1.0) - spec_brdf_weight, vec3f(0.0), vec3f(1.0));
+      contrib += mat_diffuse * diff_energy * diffuse_ao * diff_ff * base_atten;
     }
     if (include_base_spec) {
       let max_sf = max(spec_brdf_weight.x, max(spec_brdf_weight.y, spec_brdf_weight.z));

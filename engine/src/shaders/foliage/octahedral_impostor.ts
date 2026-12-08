@@ -1644,7 +1644,14 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, ibl_dir, 0u);
   let refl_dir = reflect(-view_dir, refl_normal);
   let rad_env = sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness);
-  var indirect_diffuse = irr_env * diffuse_color * RECIPROCAL_PI * ao;
+  let spec_ao = eengine_specular_ao_lagarde(no_v, ao, roughness);
+  let spec_dfg = select(
+    environment_dfg_multi_scatter(dfg, spec_f0),
+    spec_f0 * dfg.y + (vec3f(mat.specularF90) - spec_f0) * dfg.x,
+    is_foliage
+  );
+  let diff_energy = environment_ibl_diffuse_energy(spec_dfg);
+  var indirect_diffuse = irr_env * diffuse_color * diff_energy * RECIPROCAL_PI * ao;
   if (trans_weight > 0.0) {
     let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -shade_normal, 0u);
     let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
@@ -1652,15 +1659,13 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
   }
-  let spec_ao = eengine_specular_ao_lagarde(no_v, ao, roughness);
-  let spec_dfg = select(
-    environment_dfg_multi_scatter(dfg, spec_f0),
-    spec_f0 * dfg.y + (vec3f(mat.specularF90) - spec_f0) * dfg.x,
-    is_foliage
-  );
   let indirect_specular = rad_env * spec_dfg * spec_ao;
   let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
-  let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * imp_view.camera_pos_exposure.w;
+  let rec2020 = clamp(
+    eengine_linear_rec709_to_rec2020_fp16_safe(linear_rgb) * imp_view.camera_pos_exposure.w,
+    vec3f(0.0),
+    vec3f(65504.0)
+  );
 
   textureStore(out_hdr, pixel_i, vec4f(rec2020, 1.0));
   ${

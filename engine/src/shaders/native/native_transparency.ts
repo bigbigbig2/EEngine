@@ -309,7 +309,17 @@ fn separate_translucency_ambient_fill(
   let spec_weight = environment_dfg_multi_scatter(dfg, material.specularF0);
   let has_coat = material.coatFactor > 0.0;
   let coat_no_v = saturate(dot(material.coatNormal, geometry.view_direction));
-  let coat_fresnel = select(0.0, (0.04 + 0.96 * pow(1.0 - coat_no_v, 5.0)) * material.coatFactor, has_coat);
+  let coat_fresnel = select(
+    0.0,
+    environment_clearcoat_dfg_fresnel(
+      environment_dfg,
+      environment_sampler,
+      coat_no_v,
+      material.coatRoughness,
+      material.coatFactor
+    ),
+    has_coat
+  );
   let diff_ao = native_diffuse_multi_bounce(occlusion.effective_visibility, material.diffuse);
   return eval_ambient_fill_lighting(
     geometry.position,
@@ -682,7 +692,11 @@ ${shared.material}
       ? `let shaded_color = color + separate_translucency_ambient_fill(material, geometry, occlusion);`
       : `let shaded_color = color;`
   }
-  var radiance = eengine_linear_rec709_to_rec2020(shaded_color) * forward_parameters.x;
+  var radiance = clamp(
+    eengine_linear_rec709_to_rec2020_fp16_safe(shaded_color) * forward_parameters.x,
+    vec3f(0.0),
+    vec3f(65504.0)
+  );
   ${
     profile.physical
       ? `{
@@ -753,10 +767,15 @@ ${shared.material}
     }
     if layer != 0xffffffffu { transmission *= native_oit_transmission(layer); }
   }
+  let safe_rad = select(
+    vec3f(0.0),
+    clamp(radiance, vec3f(0.0), vec3f(65504.0)),
+    all(abs(radiance) <= vec3f(3.402823e38))
+  );
   if near_layer {
-    return NativeOitOutput(vec4f(0.0), alpha, vec4f(radiance * alpha * transmission, alpha * transmission));
+    return NativeOitOutput(vec4f(0.0), alpha, vec4f(safe_rad * alpha * transmission, alpha * transmission));
   }
-  return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha, vec4f(0.0));`
+  return NativeOitOutput(vec4f(safe_rad * alpha, alpha) * weight, alpha, vec4f(0.0));`
   }
 `
 }

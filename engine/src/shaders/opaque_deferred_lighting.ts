@@ -441,7 +441,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     occlusion
   ) * surface.canopy_atten;
 
-  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct, vec3f(0.0), vec3f(65504.0)), 0.0));
+  let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
+  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), 0.0));
 }
 `;
 }
@@ -632,7 +633,7 @@ fn main(
         let rt2 = textureLoad(deferred_rt2, vec2i(p), 0).xy;
         if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
           let rt1 = textureLoad(deferred_rt1, vec2i(p), 0);
-          let r = max(rt1.a, 0.04);
+          let r = deferred_decode_roughness(rt1.a);
           if (valid_count == 0u) {
             z0 = rz;
           } else {
@@ -824,7 +825,7 @@ fn main(
   let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, mapped_normal);
   let rt1 = textureLoad(deferred_rt1, vec2i(pixel), 0);
-  let roughness = max(rt1.a, 0.04);
+  let roughness = deferred_decode_roughness(rt1.a);
   let f0 = rt1.rgb * rt1.rgb;
 
   var s0_idx = 0xffu;
@@ -1093,7 +1094,7 @@ fn main(
   var shade_count = 0u;
 
   let rt1 = textureLoad(deferred_rt1, vec2i(pixel), 0);
-  let roughness = max(rt1.a, 0.04);
+  let roughness = deferred_decode_roughness(rt1.a);
   let f0 = rt1.rgb * rt1.rgb;
   let has_ext = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT | OPAQUE_DEFERRED_FLAG_TRANSLUCENT | OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u;
   var rt3 = vec4u(0u);
@@ -1108,7 +1109,7 @@ fn main(
     let ext_w = unpack4x8unorm(rt3.w);
     coat_factor = ext_w.x;
     if (coat_factor > 0.0) {
-      coat_rough = max(ext_w.y, 0.04);
+      coat_rough = deferred_decode_roughness(ext_w.y);
       coat_normal = deferred_unpack_coat_normal(rt3.y, has_trans_p1);
     }
   }
@@ -2224,7 +2225,7 @@ fn main(
   let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, mapped_normal);
   let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
   let has_trans_m = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
-  let roughness = max(textureLoad(deferred_rt1, vec2i(pixel), 0).a, 0.04);
+  let roughness = deferred_decode_roughness(textureLoad(deferred_rt1, vec2i(pixel), 0).a);
   let glossy_w_base = restir_glossy_weight(roughness);
   var coat_rough = 1.0;
   var coat_normal = mapped_normal;
@@ -2233,7 +2234,7 @@ fn main(
     let rt3 = textureLoad(deferred_rt3, vec2i(pixel), 0);
     let ext_w = unpack4x8unorm(rt3.w);
     if (ext_w.x > 0.0) {
-      coat_rough = max(ext_w.y, 0.04);
+      coat_rough = deferred_decode_roughness(ext_w.y);
       coat_normal = deferred_unpack_coat_normal(rt3.y, has_trans_m);
       glossy_w_coat = restir_glossy_weight(coat_rough);
     }
@@ -2564,7 +2565,7 @@ fn main(
         let rt2_raw = textureLoad(deferred_rt2, p, 0).xy;
         if (deferred_is_valid_pixel(rt2_raw.y, shading_view.frame_index)) {
           z_val = z_raw;
-          let r_raw = max(textureLoad(deferred_rt1, p, 0).a, 0.04);
+          let r_raw = deferred_decode_roughness(textureLoad(deferred_rt1, p, 0).a);
           let has_coat_u = select(0u, 1u, (rt2_raw.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u);
           nr_val = vec2u(rt2_raw.x, (pack2x16float(vec2f(r_raw, 0.0)) & 0xffffu) | (has_coat_u << 16u));
           let d_raw = clamp(textureLoad(mega_diff_in, p, 0).rgb, vec3f(0.0), vec3f(65504.0));
@@ -2721,7 +2722,8 @@ fn main(
   let final_local =
     ((safe_diff + nbr_diff) / (1.0 + nbr_diff_w)) * albedo +
     ((safe_spec + nbr_spec) / (1.0 + nbr_spec_w));
-  textureStore(local_direct_out, pixel, vec4f(clamp(final_local, vec3f(0.0), vec3f(65504.0)), 0.0));
+  let pre_exp_ml = max(settings.camera_position_exposure.w, 1.0e-6);
+  textureStore(local_direct_out, pixel, vec4f(clamp(final_local * pre_exp_ml, vec3f(0.0), vec3f(65504.0)), 0.0));
 }
 `;
 }
@@ -3340,7 +3342,7 @@ fn main(
   let mat_diffuse = diff_occ.rgb * diff_occ.rgb;
   let mat_occ = diff_occ.a;
   let mat_f0 = f0_r.rgb * f0_r.rgb;
-  let mat_roughness = max(f0_r.a, 0.04);
+  let mat_roughness = deferred_decode_roughness(f0_r.a);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   var rt3 = vec4u(0u);
   if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
@@ -3364,7 +3366,8 @@ fn main(
   var direct = select(vec3f(0.0), deferred_unpack_rgb9e5(rt3.x), (flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u);
   if (lighting_mode == 0u || lighting_mode == 4u) {
     if (all(textureDimensions(local_direct_in) == dims)) {
-      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb;
+      let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
+      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;
     }
   }
   var direction = normal;
@@ -3423,7 +3426,7 @@ fn main(
           ? `if (has_coat) {
         let ext_w = unpack4x8unorm(rt3.w);
         let cf = ext_w.x;
-        let cr = max(ext_w.y, 0.04);
+        let cr = deferred_decode_roughness(ext_w.y);
         let cn = deferred_unpack_coat_normal(rt3.y, has_translucent);
         let coat_no_h = saturate(dot(cn, h));
         coat_no_l = saturate(dot(cn, sun_dir));
@@ -3479,7 +3482,10 @@ fn main(
           has_cached_dfg = true;
           let spec_b = deferred_brdf_ggx(no_l, no_v, no_h, vo_h, mat_f0, base_a) *
             environment_dfg_energy_compensation(sun_dfg, mat_f0);
-          let diff_brdf = mat_diffuse * RECIPROCAL_PI;
+          let sun_om = 1.0 - saturate(vo_h);
+          let sun_om2 = sun_om * sun_om;
+          let sun_f = mat_f0 + (vec3f(1.0) - mat_f0) * (sun_om2 * sun_om2 * sun_om);
+          let diff_brdf = mat_diffuse * clamp(vec3f(1.0) - sun_f, vec3f(0.0), vec3f(1.0)) * RECIPROCAL_PI;
           var diff_term = diff_brdf * (no_l * vis);
           var transmitted = vec3f(0.0);
           if (has_sub && vis > 0.0) {
@@ -3616,15 +3622,27 @@ fn main(
     radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);`
     }
 
+    if (!has_cached_dfg) {
+      cached_dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v, mat_roughness);
+      has_cached_dfg = true;
+    }
+    diffuse *= environment_ibl_diffuse_energy(environment_dfg_multi_scatter(cached_dfg, mat_f0));
+
     ${
       allowCoat
         ? `if (has_coat) {
       let ext_w = unpack4x8unorm(rt3.w);
       let coat_factor = ext_w.x;
-      let coat_roughness = max(ext_w.y, 0.04);
+      let coat_roughness = deferred_decode_roughness(ext_w.y);
       let coat_normal = deferred_unpack_coat_normal(rt3.y, has_translucent);
       let coat_n_dot_v = dot(coat_normal, direction);
-      let coat_fresnel = environment_clearcoat_fresnel(coat_n_dot_v, coat_factor);
+      let coat_fresnel = environment_clearcoat_dfg_fresnel(
+        environment_dfg,
+        environment_sampler,
+        coat_n_dot_v,
+        coat_roughness,
+        coat_factor
+      );
       base_attenuation = 1.0 - coat_fresnel;
       coat_fresnel_val = coat_fresnel;
       let coat_refl = reflect(-direction, coat_normal);
@@ -3709,7 +3727,7 @@ fn main(
       let allow_coat = ${hasCoatSssr ? "deferred_refl.layout_info.x != 0u" : "false"};
       let base_alpha = mat_roughness * mat_roughness;
       let coat_w = select(vec2f(0.0, 1.0), unpack4x8unorm(rt3.w).xy, has_coat);
-      let coat_r = max(coat_w.y, 0.04);
+      let coat_r = deferred_decode_roughness(coat_w.y);
       let coat_alpha = coat_r * coat_r;
       let select_coat = allow_coat && has_coat && coat_w.x > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
       let select_base = !select_coat && base_alpha < max_alpha && lighting_mode != 7u;
@@ -3763,7 +3781,7 @@ fn main(
         allowCoat
           ? `if (has_coat) {
         af_coat_n = deferred_unpack_coat_normal(rt3.y, has_translucent);
-        af_coat_r = max(unpack4x8unorm(rt3.w).y, 0.04);
+        af_coat_r = deferred_decode_roughness(unpack4x8unorm(rt3.w).y);
       }`
           : ""
       }
@@ -3789,7 +3807,7 @@ fn main(
   }
 
   let color = direct + env;
-  var output_radiance = max(eengine_linear_rec709_to_rec2020(color) * settings.camera_position_exposure.w, vec3f(0.0));
+  var output_radiance = max(eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w, vec3f(0.0));
   ${
     profile.physicalSun
       ? `if (vsm_debug_active) {
@@ -3797,9 +3815,12 @@ fn main(
   }`
       : ""
   }
+  if (!deferred_finite_vec3(output_radiance)) {
+    output_radiance = vec3f(0.0);
+  }
   let peak_rad = max(output_radiance.r, max(output_radiance.g, output_radiance.b));
-  if (peak_rad > 4096.0) {
-    output_radiance *= 4096.0 / peak_rad;
+  if (peak_rad > 65000.0) {
+    output_radiance *= 65000.0 / peak_rad;
   }
   ${
     hasDebugView

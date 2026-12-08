@@ -115,6 +115,18 @@ export function logCToLinear(x: number): number {
   return Math.max(0, (10 ** ((x - 0.386036) / 0.244161) - 0.047996) / 5.555556);
 }
 
+/** LogC value at linear 0.0 (~0.06403766); remapping display LUT [LOGC_BLACK, 1] -> [0, 1] reclaims dark texels 0..1. */
+export const DISPLAY_LUT_LOGC_BLACK = linearToLogC(0);
+
+export function linearToDisplayLutCoord(x: number): number {
+  return clamp01((linearToLogC(x) - DISPLAY_LUT_LOGC_BLACK) / (1 - DISPLAY_LUT_LOGC_BLACK));
+}
+
+export function displayLutCoordToLinear(u: number): number {
+  const logC = DISPLAY_LUT_LOGC_BLACK + clamp01(u) * (1 - DISPLAY_LUT_LOGC_BLACK);
+  return logCToLinear(logC);
+}
+
 function whiteBalance(temperature: number, tint: number): Mat3 {
   if (temperature === 0 && tint === 0) {
     return IDENTITY;
@@ -180,9 +192,13 @@ function gt7Rec2020(v: Rgb, peak: number): Rgb {
   return map(skewed, (x, i) => Math.min(peak, mix(x, chromatic[i]!, 0.6)));
 }
 
-/** Filament GT7 SDR target: 250 nits, paper-white correction, ICtCp chroma fade. */
+/**
+ * Filament GT7 SDR target: 250-nit paper white calibrated to photographic scene-linear units
+ * (1.0 = paper white -> 2.5x 100-nit curve input; middle gray 0.18 -> sRGB ~117/255, P98 0.72 -> sRGB ~214/255).
+ */
 export function gt7SdrRec2020(v: Rgb): Rgb {
-  return map(gt7Rec2020(v, 2.5), (x) => x / 2.5);
+  const scaled: Rgb = [v[0] * 2.5, v[1] * 2.5, v[2] * 2.5];
+  return map(gt7Rec2020(scaled, 2.5), (x) => x / 2.5);
 }
 
 function agxDefaultContrastApprox(x: number): number {
@@ -505,9 +521,11 @@ export function gradeHdrP3(input: Rgb, options: SdrGradeOptions = {}): Rgb {
     case "reinhard":
       extendedRec2020 = map(linear, (x) => x / (1 + x / headroom));
       break;
-    default:
-      extendedRec2020 = map(gt7Rec2020(linear, peakRel100), (x) => x / paperRel100);
+    default: {
+      const scaled: Rgb = [linear[0] * paperRel100, linear[1] * paperRel100, linear[2] * paperRel100];
+      extendedRec2020 = map(gt7Rec2020(scaled, peakRel100), (x) => x / paperRel100);
       break;
+    }
   }
 
   // Apply creative sRGB `.cube` 3D LUT via headroom decomposition so HDR highlights > 1.0 are preserved.
@@ -615,9 +633,9 @@ export function buildSdrDisplayLut(size: number, options: SdrGradeOptions = {}):
     for (let g = 0; g < size; g++) {
       for (let r = 0; r < size; r++) {
         const linear: Rgb = [
-          logCToLinear(r / (size - 1)),
-          logCToLinear(g / (size - 1)),
-          logCToLinear(b / (size - 1))
+          displayLutCoordToLinear(r / (size - 1)),
+          displayLutCoordToLinear(g / (size - 1)),
+          displayLutCoordToLinear(b / (size - 1))
         ];
         const graded = mul(REC2020_TO_SRGB, gradeSdrRec2020(linear, options));
         for (const c of graded) {
@@ -641,9 +659,9 @@ export function buildHdrDisplayLut(size: number, options: SdrGradeOptions = {}):
     for (let g = 0; g < size; g++) {
       for (let r = 0; r < size; r++) {
         const linear: Rgb = [
-          logCToLinear(r / (size - 1)),
-          logCToLinear(g / (size - 1)),
-          logCToLinear(b / (size - 1))
+          displayLutCoordToLinear(r / (size - 1)),
+          displayLutCoordToLinear(g / (size - 1)),
+          displayLutCoordToLinear(b / (size - 1))
         ];
         for (const value of gradeHdrP3(linear, options)) {
           data[out++] = floatToHalf(value);

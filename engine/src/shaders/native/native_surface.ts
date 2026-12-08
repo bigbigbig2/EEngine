@@ -1213,7 +1213,12 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
   let receives_shadow = (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
-  deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
+  let geom_n = select(
+    resolved.world_plane.xyz,
+    -resolved.world_plane.xyz,
+    (resolved.flags & 16u) != 0u && dot(resolved.world_plane.xyz, settings.camera_position_exposure.xyz - position) < 0.0
+  );
+  deferred_surface_write(pixel, material, mapped_normal, geom_n, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -1321,6 +1326,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let radiance = ${gi ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
+  let spec_dir_albedo = environment_dfg_multi_scatter(dfg, material.specularF0);
+  let diffuse_energy = environment_ibl_diffuse_energy(spec_dir_albedo);
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
   let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
@@ -1331,7 +1338,13 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   var coat_response = 0.0;
   var coat_specular_ao = 1.0;
   if material.coatFactor > 0.0 {
-    let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
+    let coat_fresnel = environment_clearcoat_dfg_fresnel(
+      environment_dfg,
+      environment_sampler,
+      dot(material.coatNormal, direction),
+      material.coatRoughness,
+      material.coatFactor
+    );
     base_attenuation = 1.0 - coat_fresnel;
     coat_response = coat_fresnel;
     let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler,
@@ -1350,8 +1363,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let gi_weight = gi.a * (1.0 - gi_far_fade);
   let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
   var diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
-    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
-      : "var diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
+    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight) * diffuse_energy;`
+      : "var diffuse = irradiance * material.diffuse * diffuse_energy * RECIPROCAL_PI * diffuse_ao;"
   }
   if (material.translucencyWeight > 0.0) {
     // Filament surface_light_indirect.fs::evaluateSubsurfaceIBL (commit 41f996de8f, Apache-2.0):
@@ -1369,7 +1382,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     diffuse += material.translucency * material.translucencyWeight *
       (back_irradiance + view_dependent) * sss_attenuation * occlusion.material_visibility;
   }
-  let specular = radiance * environment_dfg_multi_scatter(dfg, material.specularF0) * base_specular_ao;
+  let specular = radiance * spec_dir_albedo * base_specular_ao;
   ${
     gi && profile.diagnostic
       ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)), gi_far_fade);"
@@ -2074,7 +2087,11 @@ ${
     ? ""
     : /* wgsl */ `  // P is the positive GPU exposure published by radiometry. An artistic lower
   // floor here would disagree with Sky/Aerial and HDR metering above L=1800.
-  let contribution = eengine_linear_rec709_to_rec2020(color) * settings.camera_position_exposure.w;
+  let contribution = clamp(
+    eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w,
+    vec3f(0.0),
+    vec3f(65504.0)
+  );
   var output_radiance = contribution;
 ${vsmDebug}
   ${

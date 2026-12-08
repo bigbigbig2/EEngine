@@ -905,7 +905,10 @@ fn native_visibility_vertex(
   return output;
 }
 @fragment
-fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
+fn native_visibility_fragment(
+  fragment: NativeMrtVertex,
+  @builtin(front_facing) front_facing: bool
+) -> NativeMrtOutput {
   native_init_constant_offset();
   let pixel = vec2u(fragment.position.xy);
   settings.source = vec4u(view.mrt_params.x, view.mrt_params.y, 0u, view.mrt_params.w & 1u);
@@ -914,14 +917,16 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   let entry = native_material_entry(fragment.material);
   var normal = vec3f(0.0, 0.0, 1.0);
   var geometric = vec3f(0.0, 0.0, 1.0);
+  var unflipped_geometric = vec3f(0.0, 0.0, 1.0);
   var spec_aa_var = 0.0;
   ${needsTangent ? "var basis = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));" : ""}
   {
     let pos_dx = dpdx(fragment.world_position.xyz);
     let pos_dy = dpdy(fragment.world_position.xyz);
     geometric = native_safe_normal(cross(pos_dy, pos_dx), vec3f(0.0, 0.0, 1.0));
-    let unflipped = native_safe_normal(fragment.normal.xyz, geometric);
-    let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
+    unflipped_geometric = select(-geometric, geometric, front_facing);
+    let unflipped = native_safe_normal(fragment.normal.xyz, unflipped_geometric);
+    let flip = (fragment.flags & 16u) != 0u && !front_facing;
     normal = select(unflipped, -unflipped, flip);
     let world_dn_dx = dpdx(normal);
     let world_dn_dy = dpdy(normal);
@@ -941,8 +946,9 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
       unflipped_tangent = implicit_t.xyz;
       tangent_w = implicit_t.w;
     }
-    let tangent = select(unflipped_tangent, -unflipped_tangent, flip);
-    basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);`
+    // glTF 2.0 sec 3.7.2.1: on double-sided backfaces, reverse N while keeping world-UV T and B intact.
+    let bitangent = cross(unflipped, unflipped_tangent) * tangent_w;
+    basis = mat3x3f(unflipped_tangent, bitangent, normal);`
         : ""
     }
   }
@@ -971,7 +977,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     eff_roughness,
     eff_occlusion,
     mapped_normal,
-    normal,
+    geometric,
     deferred_seed_meta,
     receives_shadow,
     view.mrt_params.y
@@ -1007,7 +1013,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     foliage_canopy = native_apply_foliage_optics(
       &material,
       position,
-      geometric,
+      unflipped_geometric,
       foliage_view_dir,
       fragment.flags,
       source_instances[foliage_slot].geometry_record_index,
@@ -1051,7 +1057,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   let packed = deferred_pack_mrt(
     material,
     mapped_normal,
-    normal,
+    geometric,
     base_radiance,
     canopy_atten,
     deferred_seed_meta,
@@ -1065,7 +1071,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     material.roughness,
     material.occlusion,
     mapped_normal,
-    normal,
+    geometric,
     deferred_seed_meta,
     receives_shadow,
     view.mrt_params.y

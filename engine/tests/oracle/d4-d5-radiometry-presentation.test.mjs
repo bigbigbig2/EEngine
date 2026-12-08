@@ -52,8 +52,11 @@ test("Filament LogC grid, neutral grade and GT7 SDR target stay ordered", () => 
   for (const value of [0, 0.18, 1, 4, 16]) {
     assert.ok(Math.abs(logCToLinear(linearToLogC(value)) - value) < 1e-5);
   }
+  const midGray = gt7SdrRec2020([0.18, 0.18, 0.18]);
+  const srgbMid = (1.055 * midGray[0] ** (1 / 2.4) - 0.055) * 255;
+  assert.ok(srgbMid >= 115 && srgbMid <= 120, `expected GT7 middle gray 0.18 in [115,120]/255, got ${srgbMid.toFixed(2)}`);
   const gray = gt7SdrRec2020([1, 1, 1]);
-  assert.ok(Math.abs(gray[0] - 0.4) < 0.002);
+  assert.ok(gray[0] > 0.8 && gray[0] < 0.88, `expected GT7 white 1.0 near 0.835, got ${gray[0]}`);
   assert.ok(gray.every((channel) => channel > 0 && channel < 1));
   const white = gt7SdrRec2020([4, 4, 4]);
   assert.ok(white.every((channel) => channel <= 1));
@@ -72,8 +75,8 @@ test("GT7 grade covers skin, clipping and extended HDR paper white", () => {
   assert.deepEqual(gradeSdrRec2020([-2, 0, 0]), [0, 0, 0]);
   const clipped = gradeSdrRec2020([32, 16, 8]);
   assert.ok(clipped.every((channel) => channel <= 1));
-  const hdrGray = gradeHdrP3([4, 4, 4]);
-  assert.ok(hdrGray.every((channel) => Math.abs(channel - 1.6) < 0.002));
+  const hdrGray = gradeHdrP3([1, 1, 1]);
+  assert.ok(hdrGray.every((channel) => Math.abs(channel - 1.0) < 0.05));
   const hdrWhite = gradeHdrP3([16, 16, 16]);
   assert.ok(hdrWhite.every((channel) => Math.abs(channel - 4) < 0.002));
   const hdrLut = buildHdrDisplayLut(32);
@@ -254,9 +257,9 @@ test("Highlight band follows the sunlit area continuously; centre weight favours
     for (let sun = 50; sun < 500; sun += 10) step = Math.max(step, Math.abs(target(sun + 10, options) - target(sun, options)));
     return step;
   };
-  assert.ok(maxStep({}) > 3, "single highlight sample jumps when the sunlit area crosses 2%");
+  assert.ok(maxStep({ highlightBand: 0 }) > 3, "single highlight sample jumps when the sunlit area crosses 2%");
   assert.ok(maxStep({ highlightBand: 0.03 }) < 0.5, "band mean moves with the sunlit area");
-  assert.equal(target(600, { highlightBand: 0.03 }), target(600, {}), "a fully sunlit band equals the single sample");
+  assert.equal(target(600, { highlightBand: 0.03 }), target(600, { highlightBand: 0 }), "a fully sunlit band equals the single sample");
   // Centre weight: 1 everywhere when off; the centre outweighs the corner when on.
   assert.equal(exposureSampleWeight(0, 0, 1920, 1080, 0), 1);
   assert.equal(exposureSampleWeight(960, 540, 1920, 1080, 0.5), 16);

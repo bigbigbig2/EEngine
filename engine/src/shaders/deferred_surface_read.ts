@@ -129,6 +129,17 @@ fn deferred_expected_valid_flags(frame_index: u32) -> u32 {
 fn deferred_is_valid_pixel(flags: u32, frame_index: u32) -> bool {
   return (flags & ${OPAQUE_DEFERRED_VALID_TAG_MASK}u) == deferred_expected_valid_flags(frame_index);
 }
+
+// Non-linear UNORM8 roughness codec: remaps [0.04, 1.0] -> [0, 1] with sqrt curve so
+// low-roughness glossy steps (r = 0.04..0.15) eliminate dead codes 0..9 and cut 1-LSB GGX peak jump from -26% to <0.2%.
+fn deferred_encode_roughness(r: f32) -> f32 {
+  return sqrt(clamp((r - 0.04) * (1.0 / 0.96), 0.0, 1.0));
+}
+
+fn deferred_decode_roughness(enc: f32) -> f32 {
+  let t = clamp(enc, 0.0, 1.0);
+  return 0.04 + 0.96 * t * t;
+}
 `;
 
 export const DEFERRED_RGB9E5_CODEC_WGSL = /* wgsl */ `
@@ -208,7 +219,7 @@ fn deferred_pack_mrt(
     (geom_oct8 << 8u);
 
   let rt0 = vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0));
-  let rt1 = vec4f(f0_enc, clamp(material.roughness, 0.04, 1.0));
+  let rt1 = vec4f(f0_enc, deferred_encode_roughness(material.roughness));
   let rt2 = vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags);
   let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u;
   var rt3 = vec4u(0u);
@@ -231,7 +242,7 @@ fn deferred_pack_mrt(
     ));
     let ext_w = pack4x8unorm(vec4f(
       clamp(material.coatFactor, 0.0, 1.0),
-      clamp(material.coatRoughness, 0.04, 1.0),
+      deferred_encode_roughness(material.coatRoughness),
       clamp(canopy_atten, 0.0, 1.0),
       sub_thick
     ));
@@ -268,7 +279,7 @@ fn deferred_pack_mrt_fast(
     (geom_oct8 << 8u);
   return DeferredPackedFastMrt(
     vec4f(diff_enc, clamp(occlusion, 0.0, 1.0)),
-    vec4f(f0_enc, clamp(roughness, 0.04, 1.0)),
+    vec4f(f0_enc, deferred_encode_roughness(roughness)),
     vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags)
   );
 }
@@ -330,7 +341,7 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
 
   var mat: StandardMaterial;
   mat.diffuse = diff_occ.rgb * diff_occ.rgb;
-  mat.roughness = max(f0_r.a, 0.04);
+  mat.roughness = deferred_decode_roughness(f0_r.a);
   mat.occlusion = diff_occ.a;
   mat.specularF0 = f0_r.rgb * f0_r.rgb;
   mat.specularF90 = 1.0;
@@ -355,7 +366,7 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
     let has_translucent = (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     if (has_coat) {
       mat.coatFactor = ext_w.x;
-      mat.coatRoughness = max(ext_w.y, 0.04);
+      mat.coatRoughness = deferred_decode_roughness(ext_w.y);
       mat.coatNormal = deferred_unpack_coat_normal(g1.y, has_translucent);
     }
     if (has_translucent) {
@@ -406,7 +417,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
 
   var mat: StandardMaterial;
   mat.diffuse = diff_occ.rgb * diff_occ.rgb;
-  mat.roughness = max(f0_r.a, 0.04);
+  mat.roughness = deferred_decode_roughness(f0_r.a);
   mat.occlusion = diff_occ.a;
   mat.specularF0 = f0_r.rgb * f0_r.rgb;
   mat.specularF90 = 1.0;
@@ -436,7 +447,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
     let has_translucent = (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     if (has_coat) {
       mat.coatFactor = ext_w.x;
-      mat.coatRoughness = max(ext_w.y, 0.04);
+      mat.coatRoughness = deferred_decode_roughness(ext_w.y);
       mat.coatNormal = deferred_unpack_coat_normal(g1.y, has_translucent);
     }
     if (has_translucent) {

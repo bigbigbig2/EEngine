@@ -1215,10 +1215,12 @@ export class FrameGraph {
       schedule.set(this.__execution_order[i]!.id, i);
     }
     const defaultTextureUsage =
-      GPUTextureUsage.RENDER_ATTACHMENT |
-      GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.COPY_SRC |
-      GPUTextureUsage.COPY_DST;
+      typeof GPUTextureUsage !== "undefined"
+        ? GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC |
+          GPUTextureUsage.COPY_DST
+        : 0x10 | 0x04 | 0x01 | 0x02;
     const TRANSIENT_ATTACHMENT_BIT = 0x20;
     type TextureInterval = {
       entry: ResourceEntry;
