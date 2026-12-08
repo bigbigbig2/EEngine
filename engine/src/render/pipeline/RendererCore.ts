@@ -127,7 +127,11 @@ import {
   type LensFlareSettings
 } from "../passes/BloomPass.js";
 import { RenderDebugViewPass } from "../passes/RenderDebugViewPass.js";
-import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
+import {
+  isNativeSurfaceOverlay,
+  isNativeSurfaceRgbDebugMode,
+  nativeSurfaceDebugMode
+} from "../../debug/NativeSurfaceDebug.js";
 import {
   RenderDebugView as RenderDebugViewValue,
   type RenderDebugView
@@ -4500,7 +4504,13 @@ export class Renderer {
       return entry.ready;
     }
     // Resolve all requested profiles before allowing a material snapshot to prepare.
-    runtime.nativeMaterials!.setSurfaceDiagnostic(nativeSurfaceDebugMode(this._render_debug_view) !== 0);
+    // Deferred Pass 2B natively renders all RGB/GI diagnostic modes (baseColor, normal, roughness,
+    // giDiffuse..giProbeConfidence) with 0 ms shader switch; only VT mip/page/fallback modes need
+    // Pass 1 fused surface diagnostic instrumentation.
+    const surfaceDebugMode = nativeSurfaceDebugMode(this._render_debug_view);
+    runtime.nativeMaterials!.setSurfaceDiagnostic(
+      surfaceDebugMode !== 0 && !isNativeSurfaceRgbDebugMode(surfaceDebugMode)
+    );
     runtime.nativeMaterials!.setCloudProfile(scene.physical_environment.weather.snapshot().enabled);
     const surfaceWeatherSnap = scene.weather.snapshot();
     runtime.nativeMaterials!.setSurfaceWeatherProfile(

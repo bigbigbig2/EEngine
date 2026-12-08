@@ -39,14 +39,18 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
           kind: "select",
           choices: [
             { value: "none", label: "最终着色（Final）" },
-            { value: "gi-diffuse", label: "GI · 间接漫反射 D" },
-            { value: "gi-indirect-used", label: "GI · 实际间接光贡献" },
+            { value: "gi-diffuse", label: "GI · 间接漫反射 D（不含 AO）" },
+            { value: "gi-indirect-used", label: "GI · 实际间接光贡献（含 ContactAO）" },
+            { value: "ambient-occlusion", label: "AO · 屏幕接触遮蔽（ContactAO）" },
             { value: "gi-sky-ibl-diffuse", label: "对照 · 未遮挡天空 IBL" },
             { value: "gi-sky-visibility", label: "GI · 天空可见度 skyVis" },
             { value: "gi-validity", label: "GI · 探针覆盖有效性" },
             { value: "gi-probe-confidence", label: "GI · 探针时域置信度" },
-            { value: "gi-history-reject", label: "GI · 历史拒收热图" },
-            { value: "gi-cached-rays", label: "GI · 缓存命中射线" }
+            { value: "gi-history-reject", label: "GI · 历史拒收 / 反应度热图" },
+            { value: "gi-cached-rays", label: "GI · 接触遮蔽衰减热图" },
+            { value: "shading-normal", label: "几何 · 世界着色法线" },
+            { value: "base-color", label: "材质 · 基础漫反射色" },
+            { value: "roughness", label: "材质 · 粗糙度" }
           ],
           value: "none"
         },
@@ -64,6 +68,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
           value: "all"
         },
         { key: "sky-ibl-scale", label: "天空 GI / IBL 能量倍率", kind: "number", value: 1.0, min: 0, max: 4, step: 0.05 },
+        { key: "gi-contact-ao", label: "GI 接触遮蔽强度 (ContactAO)", kind: "number", value: 0.75, min: 0, max: 1, step: 0.05 },
         { key: "invalidate-gi-history", label: "清除时域历史（观察收敛）", kind: "action" },
         control("reset-camera", { label: "重置当前机位" })
       ]

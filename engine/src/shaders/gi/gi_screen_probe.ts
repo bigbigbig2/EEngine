@@ -2112,7 +2112,7 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
   let cPos = cGeom.positionDepth.xyz;
   let cN = cGeom.normalValid.xyz;
   let cDepth = cMeta.b;
-  let maxPlane = max(0.05, cDepth * 0.025);
+  let maxPlane = max(0.04, cDepth * 0.02);
   let cRh = unpack2x16float(cRaw1.w);
 
   let cW = max(cSc.y, 0.15);
@@ -2166,7 +2166,13 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
       let nr = vec4f(unpack2x16float(r0.x), unpack2x16float(r0.y));
       let ng = vec4f(unpack2x16float(r0.z), unpack2x16float(r0.w));
       let nb = vec4f(unpack2x16float(r1.x), unpack2x16float(r1.y));
-      let spatialW = select(0.55, 0.80, dx == 0 || dy == 0);
+      // Monotonic B3-spline/Gaussian A-Trous weights (1.0 center, 0.50 axis, 0.25 diag)
+      // paired with step=1 -> step=2 dispatches eliminate comb-filter banding; freshly
+      // disoccluded probes (cRh.y < 0.25) widen smoothing strictly inside the coplanar barrier.
+      let disoccBoost = saturate((0.25 - cRh.y) * 4.0);
+      let axisW = mix(0.50, 0.78, disoccBoost);
+      let diagW = mix(0.25, 0.45, disoccBoost);
+      let spatialW = select(diagW, axisW, dx == 0 || dy == 0);
       let w = spatialW * geoW * max(sc.y, 0.05);
       let nLum = dot(max(vec3f(nr.x, ng.x, nb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
       if nLum > maxTapLum {
@@ -2369,6 +2375,21 @@ fn gi_edge_stabilize(
         let basePx = cellU * div;
         let q0 = (div - 2u) / 2u;
         let p0 = min(basePx + vec2u(q0, q0), ext - vec2u(1u));
+        // Depth-continuous 90-degree corners have (mm.y - mm.x) <= 2% yet jump normals by 90 deg:
+        // verify opposing cell corner shares the same geometry normal before taking the 1-tap shortcut.
+        if flatCell {
+          let pEnd = min(basePx + vec2u(div - 1u, div - 1u), ext - vec2u(1u));
+          let kStart = gi_view_fast_key(p0);
+          let kEnd = gi_view_fast_key(pEnd);
+          let cornerNormalSame = kStart.y != 0xffffffffu && kStart.y == kEnd.y;
+          if !cornerNormalSame {
+            let nStart = select(vec3f(0.0), deferred_unpack_oct8(kStart.y), kStart.y != 0xffffffffu);
+            let nEnd = select(vec3f(0.0), deferred_unpack_oct8(kEnd.y), kEnd.y != 0xffffffffu);
+            if dot(nStart, nEnd) < 0.92 {
+              flatCell = false;
+            }
+          }
+        }
         if flatCell {
           receiver = gi_view_read_winner(p0);
         } else {
@@ -2528,15 +2549,21 @@ fn gi_edge_stabilize(
           let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
           let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
           let nDot = dot(pN, geoN);
+          let deltaP = pWorldPos - worldPos;
+          let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
 
-          if relD < 0.18 && nDot > -0.20 {
+          // Co-depth relief gather strictly rejects 90-degree perpendicular faces (nDot <= 0.35)
+          // and attenuates across tangent-plane offsets so sunlit box sides never bleed onto shadowed fronts.
+          if relD < 0.14 && nDot > 0.35 {
             let pDc = max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0));
             let pLumLin = dot(pDc, vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
             let lumDen = pLumLin + 0.0005;
             let invLumW = 1.0 / (lumDen * lumDen);
-            let wRelD = smoothstep(0.18, 0.01, relD) * exp(-relD * 10.0);
-            let wRelN = 0.15 + 0.85 * saturate((nDot + 0.20) * (1.0 / 1.20));
-            let rw = wRelSpat * wRelD * wRelN * max(skyConf.y, 0.05) * invLumW;
+            let wRelD = smoothstep(0.14, 0.01, relD) * exp(-relD * 12.0);
+            let tRelN = saturate((nDot - 0.35) * (1.0 / 0.65));
+            let wRelN = tRelN * tRelN;
+            let wRelPlane = exp(-planeDist / max(maxPlane * 2.5, 0.12));
+            let rw = wRelSpat * wRelD * wRelN * wRelPlane * max(skyConf.y, 0.05) * invLumW;
             relDc += pDc * (0.85 * rw);
             relSky += skyConf.x * (0.5 * rw);
             relConf += skyConf.y * rw;
@@ -2545,8 +2572,6 @@ fn gi_edge_stabilize(
 
           let dTile = absDeltaPx * (1.0 / (tileF * 1.32));
           if any(dTile >= vec2f(1.0)) || nDot <= 0.60 || relD >= 0.14 { continue; }
-          let deltaP = pWorldPos - worldPos;
-          let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
           if planeDist >= maxPlane { continue; }
           let t2 = vec2f(1.0) - dTile;
           let s2 = t2 * t2 * (vec2f(3.0) - 2.0 * t2);

@@ -82,6 +82,7 @@ test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA ag
   assert.ok(SSSR_TEMPORAL_WGSL.includes("clipped_conf"));
   assert.ok(SSSR_TEMPORAL_WGSL.includes("v_clip.w > 0.05"));
 
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("let vel_px = clamp_render_pixel(nearest_input);"));
   assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("textureLoad(dilated_velocity, vel_px, 0)"));
   assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("min(1.38"));
   assert.ok(NATIVE_TAA_WGSL.includes("vel_decay_1x"));

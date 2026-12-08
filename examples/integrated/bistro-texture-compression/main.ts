@@ -2069,11 +2069,12 @@ function applyBistroQualityTier(tier: BistroQualityTier): void {
   const scale = query.has("renderScale") ? RENDER_SCALE : tierScale;
   const sse = isUltra ? 1.5 : 2.0;
   const localFilter = isUltra ? "soft-pcss" : "stable-pcf";
-  renderer.fsr3_enabled = scale < 1;
-  renderer.temporal_jitter_enabled = scale < 1;
+  // Keep Native TAA / TSR active at 1.00x native scale as well as upscaled tiers.
+  renderer.fsr3_enabled = true;
+  renderer.temporal_jitter_enabled = true;
   renderer.setResolutionScale(scale);
-  ui.set("fsr3", scale < 1);
-  ui.set("jitter", scale < 1);
+  ui.set("fsr3", true);
+  ui.set("jitter", true);
   ui.set("render-scale", String(scale));
   ui.text("render-scale-value", `${Math.round(scale * 100)}%`);
   renderer.packed_visibility_sse_threshold = sse;

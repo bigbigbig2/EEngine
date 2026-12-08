@@ -79,7 +79,7 @@ export class ContactAoPass {
 
   private ensureStaticTextures(): void {
     if (this.hilbertTexture === null) {
-      const lut = buildXeGtaoHilbertLut();
+      const lut = new Uint16Array(buildXeGtaoHilbertLut());
       const tex = this.device.createTexture({
         label: "ContactAO/hilbert LUT",
         size: [XE_GTAO_HILBERT_SIZE, XE_GTAO_HILBERT_SIZE],

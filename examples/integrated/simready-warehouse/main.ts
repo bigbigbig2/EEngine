@@ -205,8 +205,8 @@ let trussFillScale = Number(query.get("trussFill") ?? "1.0");
 let ceilingBounceScale = Number(query.get("ceilingBounce") ?? "1.0");
 let emissiveScale = Number(query.get("emissive") ?? "1.0");
 let floorRoughnessScale = Number(query.get("floorRough") ?? "1.0");
-let floorClearcoatFactor = Number(query.get("floorCoat") ?? "0.86");
-let floorClearcoatRoughness = Number(query.get("floorCoatRough") ?? "0.175");
+let floorClearcoatFactor = Number(query.get("floorCoat") ?? "0.78");
+let floorClearcoatRoughness = Number(query.get("floorCoatRough") ?? "0.16");
 
 const highbayLights: RectAreaLight[] = [];
 const trussFillLights: RectAreaLight[] = [];
@@ -249,7 +249,7 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     // Scheme C: 12x elongated 2.4m x 7.8m linear LED strip RectAreaLights aligned with the real
     // ceiling LED rows + restrained ceiling-deck bounce (preserving deep industrial concrete value
     // contrast so dual-lobe epoxy clearcoat SSSR reflections and linear LED highlights pop cleanly).
-    highbayIntensity: 620,
+    highbayIntensity: 560,
     highbayColor: [1.0, 0.965, 0.91],
     trussFillIntensity: 2400,
     trussFillColor: [1.0, 0.955, 0.89],
@@ -367,9 +367,9 @@ function initWarehouseLights(): void {
     rect.twoSided = false;
     rect.color.setRGB(1.0, 0.965, 0.91);
     rect.intensity = 620;
-    // 20m smooth Frostbite cutoff (+ 4.08m rect half-diagonal = 48m diameter) spans >1.5 full
-    // warehouse bays in every direction while shrinking 3D cluster overlap volume by ~40% vs 26m.
-    rect.distance = 20.0;
+    // 26m smooth Frostbite cutoff keeps grazing clearcoat reflections continuous across 2 full
+    // warehouse bays without premature mid-aisle specular fadeout (Mode A keeps all 12 lights in LDS).
+    rect.distance = 26.0;
     rect.near_clip_distance = 0.25;
     rect.casts_shadow = localShadowsEnabled && HERO_SHADOW_RECT_INDICES.has(i);
     rect.updateMatrices();
@@ -1129,12 +1129,12 @@ async function start(): Promise<void> {
     },
     screenSpaceReflections: {
       // Scheme C dual-lobe epoxy clearcoat SSSR (1/2 res low-rate): concrete base (r = 0.287) stays
-      // outside SSSR while the sleek epoxy top-coat (r = 0.074..0.175 via macro wear map) + chrome
-      // capture crisp grounded reflections with narrow cone (zero motion fireflies).
+      // strictly outside SSSR while the entire epoxy top-coat (r = 0.10..0.16 via macro wear map)
+      // stays strictly below the fade-start (r = 0.196), eliminating mid-floor SSSR puddle cutoffs.
       enabled: initialSssr,
       reflectionResolution: initialSssrRes,
-      maxRoughness: 0.20,
-      roughnessFadeEnd: 0.17,
+      maxRoughness: 0.24,
+      roughnessFadeEnd: 0.24,
       strength: 0.80,
       thicknessMeters: 0.04,
       metersPerWorldUnit: 1,

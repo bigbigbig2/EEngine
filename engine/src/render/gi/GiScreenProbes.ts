@@ -124,8 +124,8 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare", priority),
       compileCompute(device, "GI/screen probe sort misses", giScreenProbeSortMissesWgsl(), "gi_screen_probe_sort_misses", priority),
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
+      compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial", priority),
-      compileCompute(device, "GI/screen probe sh spatial s3", giScreenProbeShSpatialWgsl(3), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
     ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeShSpatial3, edgeStabilize]) => ({
       place,

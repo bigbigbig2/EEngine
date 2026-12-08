@@ -192,44 +192,55 @@ fn gi_world_trace_tile_exit(worldPos: vec3f, direction: vec3f, pageOrigin: vec3f
   return max(exitDt, 0.0);
 }
 
-/** 3-tap axis-aligned in-brick hardware-trilinear SDF gradient normal reusing the already-sampled
- * center raw0 (0 page-table lookups, 0 cross-brick bleed, 50% fewer 3D texture fetches vs 6-tap). */
+/** 4-tap symmetric tetrahedral in-brick hardware-trilinear SDF gradient normal.
+ * On an unsigned SDF |x - x0|, symmetric finite differences have the exact outward-to-air sign
+ * even near d=0 (never inverting like one-sided forward differences). Stepping back ONLY along
+ * the proven open-air ray segment [0, localT] keeps all taps inside the interior half-space,
+ * and keeping +grad(d) unflipped guarantees a near-corner hit NEVER flips onto a sunlit exterior. */
 fn gi_world_trace_normal_in_brick(
   brickOrigin: vec3f,
   inTile: vec3f,
   raw0: f32,
+  localT: f32,
+  voxel: f32,
   direction: vec3f,
   fine: bool
 ) -> vec3f {
-  let c = clamp(inTile, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN));
-  let e = 0.35;
-  let sx = select(1.0, -1.0, c.x > GI_WORLD_TRACE_TILE_SPAN - e);
-  let sy = select(1.0, -1.0, c.y > GI_WORLD_TRACE_TILE_SPAN - e);
-  let sz = select(1.0, -1.0, c.z > GI_WORLD_TRACE_TILE_SPAN - e);
+  let unitDir = normalize(direction);
+  let dVoxels = raw0 * GI_WORLD_TRACE_BAND_VOXELS;
+  let maxBack = min(0.38, max(localT, 0.0) / voxel);
+  let backOff = min(maxBack, max(0.0, 0.42 - dVoxels));
+  let cBase = inTile - unitDir * backOff;
+  let e = select(0.25, clamp(0.5 * dVoxels, 0.08, 0.25), backOff < 0.12);
+  let c = clamp(cBase, vec3f(e), vec3f(GI_WORLD_TRACE_TILE_SPAN - e));
   let base = brickOrigin + vec3f(0.5);
-  let ux = (base + vec3f(c.x + sx * e, c.y, c.z)) * GI_WORLD_ATLAS_INV;
-  let uy = (base + vec3f(c.x, c.y + sy * e, c.z)) * GI_WORLD_ATLAS_INV;
-  let uz = (base + vec3f(c.x, c.y, c.z + sz * e)) * GI_WORLD_ATLAS_INV;
+  let k0 = vec3f(1.0, -1.0, -1.0);
+  let k1 = vec3f(-1.0, -1.0, 1.0);
+  let k2 = vec3f(-1.0, 1.0, -1.0);
+  let k3 = vec3f(1.0, 1.0, 1.0);
+  let u0 = (base + c + k0 * e) * GI_WORLD_ATLAS_INV;
+  let u1 = (base + c + k1 * e) * GI_WORLD_ATLAS_INV;
+  let u2 = (base + c + k2 * e) * GI_WORLD_ATLAS_INV;
+  let u3 = (base + c + k3 * e) * GI_WORLD_ATLAS_INV;
   var gradient: vec3f;
   if fine {
-    gradient = vec3f(
-      (textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, ux, 0.0).x - raw0) * sx,
-      (textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, uy, 0.0).x - raw0) * sy,
-      (textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, uz, 0.0).x - raw0) * sz
-    );
+    gradient =
+      k0 * textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, u0, 0.0).x +
+      k1 * textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, u1, 0.0).x +
+      k2 * textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, u2, 0.0).x +
+      k3 * textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, u3, 0.0).x;
   } else {
-    gradient = vec3f(
-      (textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, ux, 0.0).x - raw0) * sx,
-      (textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, uy, 0.0).x - raw0) * sy,
-      (textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, uz, 0.0).x - raw0) * sz
-    );
+    gradient =
+      k0 * textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, u0, 0.0).x +
+      k1 * textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, u1, 0.0).x +
+      k2 * textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, u2, 0.0).x +
+      k3 * textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, u3, 0.0).x;
   }
   let gLen2 = dot(gradient, gradient);
   if gLen2 < 1.0e-12 {
-    return -normalize(direction);
+    return -unitDir;
   }
-  let normal = gradient * inverseSqrt(gLen2);
-  return select(normal, -normal, dot(normal, -direction) < 0.0);
+  return gradient * inverseSqrt(gLen2);
 }
 
 /**
@@ -385,20 +396,30 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         return hit;
       }
       if distance < hitEps {
-        // Grazing-silhouette guard (outer halo [0.45..0.60] voxel only, strictly in-brick):
-        // skips false 5 cm silhouette inflation when distance increases 0.25 voxel ahead.
-        if distance >= grazeMin {
-          let probeInTile = inTile + (direction * invSpeed) * 0.25;
+        // Watertight 1-Lipschitz concave-corner origin escape + grazing-silhouette guard:
+        // In an unsigned SDF, any forward probe of length <= 0.5 * distance CANNOT cross a d=0
+        // surface into the hollow interior of a thin wall/roof. Therefore dAhead > distance proves
+        // the ray is strictly moving AWAY from the adjacent surface in open air, preventing both
+        // false t=0 backface hits at 90-degree room corners AND thin-wall tunneling into sky/sun.
+        let nearOriginEscape = localT < 1.5 * hitEps && distance > 0.06 * voxel;
+        if nearOriginEscape || distance >= grazeMin {
+          let probeWorld = min(0.25 * voxel, 0.5 * distance);
+          let probeOffset = (direction * invSpeed) * (probeWorld * invVoxel);
+          let probeInTile = inTile + probeOffset;
+          var dAhead = -1.0;
           if all(probeInTile >= vec3f(0.0)) && all(probeInTile <= vec3f(GI_WORLD_TRACE_TILE_SPAN)) {
-            let dAhead = gi_world_trace_sample_brick(brickOrigin, probeInTile, voxel, fine);
-            if dAhead > distance + 0.02 * voxel {
-              localT += (0.5 * distance) * invSpeed;
-              if localT > brickExitT {
-                exitedBrick = true;
-                break;
-              }
-              continue;
+            dAhead = gi_world_trace_sample_brick(brickOrigin, probeInTile, voxel, fine);
+          } else if nearOriginEscape {
+            dAhead = gi_world_trace_sample(p + (direction * invSpeed) * probeWorld, fine);
+          }
+          let minIncrease = select(0.02 * voxel, max(0.001 * voxel, 0.02 * probeWorld), nearOriginEscape);
+          if dAhead > distance + minIncrease {
+            localT += (0.5 * distance) * invSpeed;
+            if localT > brickExitT {
+              exitedBrick = true;
+              break;
             }
+            continue;
           }
         }
         hit.kind = ${GI_WORLD_TRACE_KIND.hit}u;
@@ -407,7 +428,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         hit.position = p;
         if computeNormal {
           let raw0 = distance / (GI_WORLD_TRACE_BAND_VOXELS * voxel);
-          hit.normal = gi_world_trace_normal_in_brick(brickOrigin, inTile, raw0, direction, fine);
+          hit.normal = gi_world_trace_normal_in_brick(brickOrigin, inTile, raw0, localT, voxel, direction, fine);
         }
         return hit;
       }
