@@ -394,7 +394,7 @@ ${VSM_SAMPLING_WGSL}
 @group(0) @binding(3) var vsm_atlas_sampler: sampler;
 @group(0) @binding(5) var<storage,read_write> output: array<vec4f>;
 @compute @workgroup_size(1) fn main() {
-  let query = VsmPageQuery(VsmPageEntry(0u,0u,0u,0u,0u,0u,0u,0u,0,0,0u,0u),0u,0u,0u,0u);
+  let query = VsmPageQuery(0u,0u,0u,0u,0u,0u,0u);
   let light = vec2f(-8.0,8.0);
   vsm_prepare_filter_context(query,light);
   vsm_sampling_complete = true;

@@ -5594,10 +5594,13 @@ export class Renderer {
       }
       if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
-        // Use direct loop only for 1-2 lights; 3+ lights (especially LTC RectAreaLights)
-        // always build the 3D sparse cluster grid so pixels outside light ranges skip lighting.
+        // Use direct list for <= 2 lights, or when unshadowed ReSTIR Mode A (<= 16 lights,
+        // no volumetrics) caches all lights directly in WG LDS (eliminates sparse cluster workgen).
         const lightCount = publication.ids.length;
-        const localLightMode: 0 | 1 | 2 = lightCount === 0 ? 0 : lightCount <= 2 ? 1 : 2;
+        const modeADirect =
+          lightCount <= 16 && !localVsmPlan?.active && !scene.volumetrics.enabled;
+        const localLightMode: 0 | 1 | 2 =
+          lightCount === 0 ? 0 : lightCount <= 2 || modeADirect ? 1 : 2;
         const lookupCount =
           localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled

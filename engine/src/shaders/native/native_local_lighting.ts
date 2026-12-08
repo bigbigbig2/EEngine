@@ -10,6 +10,10 @@ import {
 import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import { ltcGgxWgsl } from "../ltc_ggx.js";
+import {
+  OPAQUE_DEFERRED_FLAG_COAT,
+  OPAQUE_DEFERRED_FLAG_TRANSLUCENT
+} from "../deferred_surface_read.js";
 import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
 /** New local-light consumer. Reads only finalized products; never owns work generation. */
@@ -17,18 +21,26 @@ export function nativeLocalLighting(
   finalPixel = false,
   localShadows = false,
   localContactShadows = false,
-  ltcTexture = false
+  ltcTexture = false,
+  deferredPacked = false
 ): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
     : "@group(1) @binding(2) var<storage, read> local_lookup: array<LocalLightLookup>;";
   const lookup = finalPixel
-    ? "final_pixel_receiver_lookup(local_light_cluster(vec2u(pixel), view_depth, local_parameters))"
+    ? deferredPacked
+      ? "final_pixel_receiver_lookup(local_light_cluster(pixel_u, view_depth, local_parameters))"
+      : "final_pixel_receiver_lookup(local_light_cluster(vec2u(pixel), view_depth, local_parameters))"
     : "local_lookup[local_light_cluster(vec2u(pixel), view_depth, local_parameters)]";
   const localShadowHelpers = finalPixel && localShadows ? VSM_LOCAL_SAMPLING_WGSL : "";
   const localShadowEval =
     finalPixel && localShadows
-      ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
+      ? deferredPacked
+        ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
+      let geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, world_pos, geom_n_vsm, vec2f(pixel_u) + vec2f(0.5)));
+    }`
+        : `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
       shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, pixel));
     }`
       : "";
@@ -50,34 +62,256 @@ export function nativeLocalLighting(
       );
       if (cs_channel >= 0 && cs_channel < i32(textureNumLayers(local_contact_shadow_mask))) {
         let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-        let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
+        let cs_coord = clamp(${deferredPacked ? "vec2i(pixel_u)" : "vec2i(pixel)"} >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
         shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_channel, 0).r);
       }
     }`
       : "";
-  return {
-    declarations: /* wgsl */ `
-${LOCAL_LIGHT_TYPES_WGSL}
-@group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
-${lookupDeclaration}
-@group(1) @binding(3) var<storage, read> local_data: LocalLightData;
-`,
-    source: /* wgsl */ `
-const PI: f32 = 3.1415926535897932384626433832795;
-const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
-const EPSILON: f32 = 1e-6;
-fn saturate(value: f32) -> f32 {
-  return clamp(value, 0.0, 1.0);
+  const shadingBody = deferredPacked
+    ? /* wgsl */ `
+fn native_local_accumulate(
+  tuple: u32,
+  pixel_u: vec2u,
+  rt2: vec2u,
+  world_pos: vec3f,
+  mapped_normal: vec3f,
+  view_dir: vec3f,
+  occ_packed: vec2u,
+  ltc_ctx: ptr<function, LtcPixelContext>,
+  reflected: ptr<function, ReflectedLight>
+) {
+  let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
+  // Phase 1: Ultra-low-VGPR cull + single VSM/Contact shadow site (zero StandardMaterial/geom_n live!).
+  var light_flags = 0u;
+  var light_shadow_id = 0u;
+  var light_pos = vec3f(0.0);
+  if (kind == 2u) {
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    if (!any(source.color != vec3f(0.0))) {
+      return;
+    }
+    let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let to_point = world_pos - source.position;
+    if (!two_sided && dot(to_point, source.direction) <= 0.0) {
+      return;
+    }
+    let max_z_n =
+      dot(-to_point, mapped_normal) +
+      abs(dot(source.right_half, mapped_normal)) +
+      abs(dot(source.up_half, mapped_normal));
+    if (max_z_n <= 0.0) {
+      if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u) {
+        return;
+      }
+      let cn_chk = deferred_read_coat_normal(pixel_u, rt2.y, mapped_normal);
+      let max_z_coat =
+        dot(-to_point, cn_chk) +
+        abs(dot(source.right_half, cn_chk)) +
+        abs(dot(source.up_half, cn_chk));
+      if (max_z_coat <= 0.0) {
+        return;
+      }
+    }
+    let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
+    let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
+    let u = clamp(dot(to_point, source.right_half) / rx, -1.0, 1.0);
+    let v = clamp(dot(to_point, source.up_half) / ry, -1.0, 1.0);
+    let closest = source.position + source.right_half * u + source.up_half * v;
+    let to_closest_vec = closest - world_pos;
+    let dist2 = dot(to_closest_vec, to_closest_vec);
+    if (source.distance > 0.0 && source.distance < 1.0e18 && dist2 >= source.distance * source.distance) {
+      return;
+    }
+    light_flags = source.flags;
+    light_shadow_id = source.shadow_id;
+    light_pos = source.position;
+  } else {
+    var inc_check: GpuPrimitiveTypeTable;
+    if (kind == 0u) {
+      let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = source.flags;
+      light_shadow_id = source.shadow_id;
+      light_pos = source.position;
+      inc_check = get_point_light_info(source, world_pos);
+    } else {
+      let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = source.flags;
+      light_shadow_id = source.shadow_id;
+      light_pos = source.position;
+      inc_check = get_spot_light_info(source, world_pos);
+    }
+    if (!any(inc_check.color != vec3f(0.0))) {
+      return;
+    }
+    var can_light = dot(mapped_normal, inc_check.direction) > 0.0;
+    if (!can_light) {
+      let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
+      let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+      can_light = has_trans || (has_coat && dot(deferred_read_coat_normal(pixel_u, rt2.y, mapped_normal), inc_check.direction) > 0.0);
+    }
+    if (!can_light) {
+      return;
+    }
+  }
+
+  var shadow = 1.0;
+  ${localContactEval}
+  ${localShadowEval}
+  if (shadow <= 0.0) {
+    return;
+  }
+
+  // Phase 2: Prepare compact LtcPixelContext BEFORE loading rect light fields so
+  // StandardMaterial and RectAreaLight payloads never overlap in registers.
+  if (kind == 2u) {
+    if (!ltc_ctx_ready(*ltc_ctx)) {
+      let mat_ltc = deferred_surface_unpack_local(pixel_u, rt2).material;
+      *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), mat_ltc);
+    }
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    let to_point = world_pos - source.position;
+    let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
+    let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
+    let u = clamp(dot(to_point, source.right_half) / rx, -1.0, 1.0);
+    let v = clamp(dot(to_point, source.up_half) / ry, -1.0, 1.0);
+    let closest = source.position + source.right_half * u + source.up_half * v;
+    let to_closest_vec = closest - world_pos;
+    let dist2 = dot(to_closest_vec, to_closest_vec);
+    let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
+    var range_window = 1.0;
+    if (source.distance > 0.0 && source.distance < 1.0e18) {
+      let ratio = (dist2 * inv_dist) / source.distance;
+      let r2 = ratio * ratio;
+      let w = saturate(1.0 - r2 * r2);
+      range_window = w * w;
+    }
+    let to_closest_dir = select(-source.direction, to_closest_vec * inv_dist, dist2 > 1.0e-10);
+    let visibility = native_light_visibility(shadow, deferred_micro_visibility_packed(to_closest_dir, occ_packed, mapped_normal));
+    let eff_radiance = source.color * (visibility * range_window);
+    let ctx = *ltc_ctx;
+
+    let d_center = source.position - world_pos;
+    let behind = dot(d_center, cross(source.right_half, source.up_half)) < 0.0;
+    let base_above = (dot(d_center, mapped_normal) + abs(dot(source.right_half, mapped_normal)) + abs(dot(source.up_half, mapped_normal))) > 0.0;
+    let has_coat_ctx = ltc_ctx_has_coat(ctx);
+    if (!base_above && (!has_coat_ctx || ltc_ctx_same_coat_normal(ctx))) {
+      return;
+    }
+    let need_spec = base_above && ltc_ctx_need_spec_full(ctx);
+    var f_diff = 0.0;
+    var f_spec = 0.0;
+    var coat_f = 0.0;
+    let lobe_count = select(2u, 3u, has_coat_ctx);
+    for (var lobe = 0u; lobe < lobe_count; lobe++) {
+      if (lobe == 0u && !base_above) {
+        continue;
+      }
+      if (lobe == 1u && !need_spec) {
+        f_spec = f_diff;
+        continue;
+      }
+      var ln = mapped_normal;
+      if (lobe == 2u && !ltc_ctx_same_coat_normal(ctx)) {
+        ln = deferred_read_coat_normal(pixel_u, rt2.y, mapped_normal);
+      }
+      let inv_m = select(
+        select(ltc_ctx_coat_inv_m(ctx), ltc_ctx_inv_m(ctx), lobe == 1u),
+        vec4f(1.0, 0.0, 0.0, 1.0),
+        lobe == 0u
+      );
+      let val = ltc_eval_rect_world(d_center, source.right_half, source.up_half, ln, view_dir, inv_m, behind, lobe == 0u);
+      if (lobe == 0u) {
+        f_diff = val;
+      } else if (lobe == 1u) {
+        f_spec = val;
+      } else {
+        coat_f = val;
+      }
+    }
+    let spec_fresnel = ltc_ctx_spec_fresnel(ctx);
+    let base_atten = ltc_ctx_base_attenuation(ctx);
+    let d_enc = textureLoad(deferred_rt0, vec2i(pixel_u), 0).rgb;
+    let diffuse_albedo = d_enc * d_enc;
+    let coat_radiance = select(vec3f(0.0), eff_radiance * (ltc_ctx_coat_fresnel(ctx) * coat_f), has_coat_ctx);
+    let total_diff = eff_radiance * diffuse_albedo * (f_diff * base_atten);
+    let total_spec = eff_radiance * spec_fresnel * (f_spec * base_atten) + coat_radiance;
+    let contrib = total_diff + total_spec;
+    if (all(vec3<bool>(finite_f32(contrib.x), finite_f32(contrib.y), finite_f32(contrib.z)))) {
+      (*reflected).diffuse += total_diff;
+      (*reflected).specular += total_spec;
+    }
+  } else {
+    var incident: GpuPrimitiveTypeTable;
+    if (kind == 0u) {
+      incident = get_point_light_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos);
+    } else {
+      incident = get_spot_light_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos);
+    }
+    incident.color *= native_light_visibility(shadow, deferred_micro_visibility_packed(incident.direction, occ_packed, mapped_normal));
+    let surf_ps = deferred_surface_unpack_local(pixel_u, rt2);
+    let geom_ps = SurfaceGeometry(mapped_normal, surf_ps.geometry_normal, world_pos, view_dir);
+    re_direct_physical(incident, geom_ps, surf_ps.material, reflected);
+  }
 }
 
-${LIGHT_DATABASE_READ_CHUNK.compile().text}
-${LIGHTING_BRDF_TYPES_WGSL}
-${LIGHTING_BRDF_MATH_WGSL}
-${ltcGgxWgsl(ltcTexture)}
-${localShadowHelpers}
+fn shade_standard_material_direct(
+  pixel_u: vec2u,
+  rt2: vec2u,
+  world_pos: vec3f,
+  mapped_normal: vec3f,
+  view_dir: vec3f,
+  view_depth: f32,
+  occ_packed: vec2u
+) -> vec3f {
+  var reflected: ReflectedLight;
+  var directional_mask = directional_lights_iteration_mask(&node);
+  if (directional_mask != 0u) {
+    let surf_d = deferred_surface_unpack_local(pixel_u, rt2);
+    let geom_d = SurfaceGeometry(mapped_normal, surf_d.geometry_normal, world_pos, view_dir);
+    while directional_mask != 0u {
+      let slot = countTrailingZeros(directional_mask);
+      directional_mask &= ~(1u << slot);
+      let source = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      var incident = get_directional_light_info(source);
+      incident.color *= native_light_visibility(1.0, deferred_micro_visibility_packed(incident.direction, occ_packed, mapped_normal));
+      re_direct_physical(incident, geom_d, surf_d.material, &reflected);
+    }
+  }
+  if local_data.abi != 1u || local_data.epoch != local_parameters.context.x || local_data.frame != local_parameters.context.y || local_data.frame != shading_view.frame_index || local_parameters.grid.x != shading_view.width || local_parameters.grid.y != shading_view.height || local_data.publication != local_parameters.context.z || local_data.admitted != local_parameters.context.w || (local_data.flags & 12u) != 0u {
+    return vec3f(3.402823e38);
+  }
+  var ltc_ctx: LtcPixelContext;
+  ltc_ctx.flags_coat_f = 0u;
+  var list_off0 = 0u;
+  var list_cnt0 = 0u;
+  var list_off1 = 0u;
+  var list_cnt1 = 0u;
+  if (local_data.mode == 1u) {
+    list_off0 = local_data.all_offset;
+    list_cnt0 = local_data.admitted;
+  } else if (local_data.mode == 2u) {
+    let range = ${lookup};
+    list_off0 = local_data.indices_offset + range.offset;
+    list_cnt0 = range.count;
+    list_off1 = local_data.global_offset;
+    list_cnt1 = local_data.global_count;
+  }
+  let total_local = list_cnt0 + list_cnt1;
+  for (var i = 0u; i < total_local; i++) {
+    let idx = select(list_off1 + (i - list_cnt0), list_off0 + i, i < list_cnt0);
+    native_local_accumulate(local_data.ids[idx], pixel_u, rt2, world_pos, mapped_normal, view_dir, occ_packed, &ltc_ctx, &reflected);
+  }
+  return reflected.diffuse + reflected.specular;
+}`
+    : /* wgsl */ `
 fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, ltc_ctx: ptr<function, LtcPixelContext>, reflected: ptr<function, ReflectedLight>) {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
+  // Phase 1: Lightweight culling + shadow lookup BEFORE keeping rect/incident payloads live across VSM.
+  var light_flags = 0u;
+  var light_shadow_id = 0u;
+  var light_pos = vec3f(0.0);
   if (kind == 2u) {
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     if (!any(source.color != vec3f(0.0))) {
@@ -88,9 +322,6 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     if (!two_sided && dot(to_point, source.direction) <= 0.0) {
       return;
     }
-    // Cheap upper-hemisphere culling before closest-point divisions, distance window, shadows,
-    // or LTC work: if the farthest corner along N is below the surface horizon (and no clearcoat),
-    // the rect is invisible.
     let n = geometry.shading_normal;
     let max_z_n =
       dot(-to_point, n) +
@@ -115,29 +346,69 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     let closest = source.position + source.right_half * u + source.up_half * v;
     let to_closest_vec = closest - geometry.position;
     let dist2 = dot(to_closest_vec, to_closest_vec);
-    var range_window = 1.0;
-    let has_cutoff = source.distance > 0.0 && source.distance < 1.0e18;
-    if (has_cutoff && dist2 >= source.distance * source.distance) {
+    if (source.distance > 0.0 && source.distance < 1.0e18 && dist2 >= source.distance * source.distance) {
       return;
     }
+    light_flags = source.flags;
+    light_shadow_id = source.shadow_id;
+    light_pos = source.position;
+  } else {
+    var inc_check: GpuPrimitiveTypeTable;
+    if (kind == 0u) {
+      let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = source.flags;
+      light_shadow_id = source.shadow_id;
+      light_pos = source.position;
+      inc_check = get_point_light_info(source, geometry.position);
+    } else {
+      let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = source.flags;
+      light_shadow_id = source.shadow_id;
+      light_pos = source.position;
+      inc_check = get_spot_light_info(source, geometry.position);
+    }
+    if (!any(inc_check.color != vec3f(0.0))) {
+      return;
+    }
+    let can_light =
+      dot(geometry.shading_normal, inc_check.direction) > 0.0 ||
+      material.translucencyWeight > 0.0 ||
+      (material.coatFactor > 0.0 && dot(material.coatNormal, inc_check.direction) > 0.0);
+    if (!can_light) {
+      return;
+    }
+  }
+
+  // Single unified shadow evaluation site (1-tap half-res contact shadow before Local VSM PCSS):
+  // zero rect_right/rect_up/incident VGPRs are live across vsm_sample_local_shadow.
+  var shadow = 1.0;
+  ${localContactEval}
+  ${localShadowEval}
+  if (shadow <= 0.0) {
+    return;
+  }
+
+  // Phase 2: Reload light record from L1 cache after VSM completes and shade.
+  if (kind == 2u) {
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    let to_point = geometry.position - source.position;
+    let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
+    let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
+    let u = clamp(dot(to_point, source.right_half) / rx, -1.0, 1.0);
+    let v = clamp(dot(to_point, source.up_half) / ry, -1.0, 1.0);
+    let closest = source.position + source.right_half * u + source.up_half * v;
+    let to_closest_vec = closest - geometry.position;
+    let dist2 = dot(to_closest_vec, to_closest_vec);
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
-    if (has_cutoff) {
+    var range_window = 1.0;
+    if (source.distance > 0.0 && source.distance < 1.0e18) {
       let ratio = (dist2 * inv_dist) / source.distance;
       let r2 = ratio * ratio;
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
     let to_closest_dir = select(-source.direction, to_closest_vec * inv_dist, dist2 > 1.0e-10);
-    let light_flags = source.flags;
-    let light_shadow_id = source.shadow_id;
-    let light_pos = source.position;
-    var shadow = 1.0;
-    ${localContactEval}
-    ${localShadowEval}
-    if (shadow <= 0.0) {
-      return;
-    }
-    if (!(*ltc_ctx).ready) {
+    if (!ltc_ctx_ready(*ltc_ctx)) {
       *ltc_ctx = ltc_prepare_pixel(geometry, material);
     }
     let visibility = native_light_visibility(shadow, native_micro_visibility(to_closest_dir, occlusion));
@@ -151,40 +422,12 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
       *ltc_ctx,
       reflected
     );
-    return;
-  }
-  var incident: GpuPrimitiveTypeTable;
-  var light_flags = 0u;
-  var light_shadow_id = 0u;
-  var light_pos = vec3f(0.0);
-  if (kind == 0u) {
-    let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    light_flags = source.flags;
-    light_shadow_id = source.shadow_id;
-    light_pos = source.position;
-    incident = get_point_light_info(source, geometry.position);
   } else {
-    let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    light_flags = source.flags;
-    light_shadow_id = source.shadow_id;
-    light_pos = source.position;
-    incident = get_spot_light_info(source, geometry.position);
-  }
-  if any(incident.color != vec3f(0.0)) {
-    let can_light =
-      dot(geometry.shading_normal, incident.direction) > 0.0 ||
-      material.translucencyWeight > 0.0 ||
-      (material.coatFactor > 0.0 && dot(material.coatNormal, incident.direction) > 0.0);
-    if (!can_light) {
-      return;
-    }
-    // Evaluate cheap 1-tap half-res contact shadow before 14-tap Local VSM PCSS:
-    // min(contact, vsm) is commutative so fully contact-occluded pixels skip VSM entirely.
-    var shadow = 1.0;
-    ${localContactEval}
-    ${localShadowEval}
-    if (shadow <= 0.0) {
-      return;
+    var incident: GpuPrimitiveTypeTable;
+    if (kind == 0u) {
+      incident = get_point_light_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), geometry.position);
+    } else {
+      incident = get_spot_light_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), geometry.position);
     }
     incident.color *= native_light_visibility(shadow, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, reflected);
@@ -208,24 +451,53 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
     return vec3f(3.402823e38);
   }
   var ltc_ctx: LtcPixelContext;
-  ltc_ctx.ready = false;
-  if local_data.mode == 1u {
-    for (var i = 0u; i < local_data.admitted; i++) {
-      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
-    }
-  } else if local_data.mode == 2u {
+  ltc_ctx.flags_coat_f = 0u;
+  // Single native_local_accumulate call site across mode 1 (all) and mode 2 (cluster + global)
+  // prevents 3x inlining of Local VSM + LTC inside deferred_local_direct.
+  var list_off0 = 0u;
+  var list_cnt0 = 0u;
+  var list_off1 = 0u;
+  var list_cnt1 = 0u;
+  if (local_data.mode == 1u) {
+    list_off0 = local_data.all_offset;
+    list_cnt0 = local_data.admitted;
+  } else if (local_data.mode == 2u) {
     let range = ${lookup};
-    for (var i = 0u; i < range.count; i++) {
-      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
-    }
-    for (var i = 0u; i < local_data.global_count; i++) {
-      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
-    }
+    list_off0 = local_data.indices_offset + range.offset;
+    list_cnt0 = range.count;
+    list_off1 = local_data.global_offset;
+    list_cnt1 = local_data.global_count;
+  }
+  let total_local = list_cnt0 + list_cnt1;
+  for (var i = 0u; i < total_local; i++) {
+    let idx = select(list_off1 + (i - list_cnt0), list_off0 + i, i < list_cnt0);
+    native_local_accumulate(local_data.ids[idx], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
   }
   // Direct-only diagnostics exclude emission without subtractive cancellation.
   let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);
   return reflected.diffuse + reflected.specular + emissive;
+}`;
+  return {
+    declarations: /* wgsl */ `
+${LOCAL_LIGHT_TYPES_WGSL}
+@group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
+${lookupDeclaration}
+@group(1) @binding(3) var<storage, read> local_data: LocalLightData;
+`,
+    source: /* wgsl */ `
+const PI: f32 = 3.1415926535897932384626433832795;
+const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
+const EPSILON: f32 = 1e-6;
+fn saturate(value: f32) -> f32 {
+  return clamp(value, 0.0, 1.0);
 }
+
+${LIGHT_DATABASE_READ_CHUNK.compile().text}
+${LIGHTING_BRDF_TYPES_WGSL}
+${LIGHTING_BRDF_MATH_WGSL}
+${ltcGgxWgsl(ltcTexture)}
+${localShadowHelpers}
+${shadingBody}
 `,
   };
 }

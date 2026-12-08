@@ -208,9 +208,8 @@ export class ContactAoPass {
             metersPerWorldUnit: f.metersPerWorldUnit,
             strength: f.strength,
             finalValuePower: f.finalValuePower,
-            // Spatial 64x64 Hilbert blue-noise + 3x3 LDS bilateral denoise (noiseIndex = 0)
-            // prevents 60 Hz AO boiling when no separate temporal AO buffer runs.
-            noiseIndex: 0
+            // Live Hilbert blue-noise rotation index for spatio-temporal TAA convergence.
+            noiseIndex: f.noiseIndex
           })
         );
         this.uniformBytes.set(prepBytes, 0);

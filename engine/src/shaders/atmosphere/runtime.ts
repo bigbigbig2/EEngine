@@ -53,6 +53,9 @@ fn atmosphere_sun_irradiance_uniform(
   world: vec3f,
   environment: PhysicalEnvironmentParameters
 ) -> vec3f {
+  if (environment.ground_sun_transmittance.w > 0.5) {
+    return select(vec3f(0.0), environment.sun_irradiance, environment.solar_disabled == 0u);
+  }
   let point = atmosphere_world_to_planet_radius(
     world,
     environment.world_to_unit,
@@ -382,6 +385,9 @@ fn atmosphere_sun_direct_irradiance(
   if (environment.solar_disabled != 0u) {
     return vec3f(0.0);
   }
+  if (environment.ground_sun_transmittance.w > 0.5) {
+    return environment.sun_irradiance;
+  }
   let point = atmosphere_world_to_planet_radius(
     world,
     environment.world_to_unit,
@@ -468,6 +474,9 @@ fn atmosphere_sun_irradiance_uniform(
   world: vec3f,
   environment: PhysicalEnvironmentParameters
 ) -> vec3f {
+  if (environment.ground_sun_transmittance.w > 0.5) {
+    return select(vec3f(0.0), environment.sun_irradiance, environment.solar_disabled == 0u);
+  }
   let point = atmosphere_world_to_planet_radius(
     world,
     environment.world_to_unit,

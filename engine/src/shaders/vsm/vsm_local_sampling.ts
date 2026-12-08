@@ -9,7 +9,64 @@ import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
 
 export const NATIVE_LOCAL_VSM_SAMPLER_BINDING = 31;
 
-export const VSM_LOCAL_SAMPLING_WGSL = /* wgsl */ `
+export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
+  const multiTapBody = singleTapOnly
+    ? `  let v = LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
+  let off = vec2f(rot_cs.x * v.x - rot_cs.y * v.y, rot_cs.y * v.x + rot_cs.x * v.y);
+  return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth);`
+    : `  if (single_tap) {
+    // V2-W3 MegaLights coherent 1-tap HW 2x2 bilinear compare with IGN Vogel jitter (denoised by ReBLUR-lite).
+    let v = LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
+    let off = vec2f(rot_cs.x * v.x - rot_cs.y * v.y, rot_cs.y * v.x + rot_cs.x * v.y);
+    return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth);
+  }
+
+  var filter_radius_texels = 1.85;
+  if (filter_mode == 2u) {
+    // Physical PCSS blocker search within physical border safety margin (<= 3.5 texels).
+    let h_p = local_vsm_read_header(shadow_id).params;
+    let near_p = h_p.x;
+    let far_p = h_p.y;
+    let light_radius = h_p.z;
+    let receiver_lin = local_vsm_linearize_depth(ref_depth, near_p, far_p);
+    let search_texels = clamp((light_radius / max(world_texel, 1e-4)) * 0.75, 1.0, 3.25);
+
+    var blocker_sum = 0.0;
+    var blocker_count = 0.0;
+    for (var b = 0u; b < 4u; b++) {
+      let vb = LOCAL_VSM_VOGEL_8[b * 2u] * search_texels;
+      let off = vec2f(rot_cs.x * vb.x - rot_cs.y * vb.y, rot_cs.y * vb.x + rot_cs.x * vb.y);
+      let sample_c = vec2i(clamp(center_texel + off, slot_min, slot_max));
+      let d_map = textureLoad(vsm_atlas_depth, sample_c, 0);
+      if (d_map > ref_depth) {
+        blocker_sum += local_vsm_linearize_depth(d_map, near_p, far_p);
+        blocker_count += 1.0;
+      }
+    }
+    if (blocker_count < 0.5) {
+      return 1.0;
+    }
+    let avg_blocker = blocker_sum / blocker_count;
+    let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
+    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
+    // UE5/Frostbite PCSS umbra early-out: when all 4 blocker taps across the wider search disk
+    // are occluded and the computed penumbra fits strictly inside that search disk, skip PCF.
+    if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
+      return 0.0;
+    }
+  }
+
+  // Hardware 2x2 bilinear-PCF rotated Vogel taps (4 taps = 16-sample effective bilinear PCF
+  // executed in dedicated TMU compare units, 2x smoother than 8-tap nearest-point textureLoad).
+  var visibility = 0.0;
+  for (var t = 0u; t < 4u; t++) {
+    let vt = LOCAL_VSM_VOGEL_8[t * 2u + select(0u, 1u, filter_mode == 2u)] * filter_radius_texels;
+    let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
+    let uv = clamp(center_texel + off, slot_min, slot_max) * atlas_inv_size;
+    visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
+  }
+  return visibility * 0.25;`;
+  return /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
 @group(1) @binding(${NATIVE_LOCAL_VSM_SAMPLER_BINDING}) var vsm_local_compare_sampler: sampler_comparison;
 
@@ -35,33 +92,47 @@ fn local_vsm_read_header(light_index: u32) -> LocalVsmLightHeader {
   );
 }
 
-fn local_vsm_read_face_matrix(face_index: u32) -> mat4x4f {
+// Stream matrix-vector multiply from uniform/L1 lighting_directory so a 16-VGPR mat4x4f
+// never stays live across the descriptor mip loop or shadow filtering.
+fn local_vsm_project(face_index: u32, p: vec3f) -> vec4f {
   let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
-  let c0 = vec4f(
-    bitcast<f32>(lighting_directory[base + 0u]),
-    bitcast<f32>(lighting_directory[base + 1u]),
-    bitcast<f32>(lighting_directory[base + 2u]),
-    bitcast<f32>(lighting_directory[base + 3u])
-  );
-  let c1 = vec4f(
-    bitcast<f32>(lighting_directory[base + 4u]),
-    bitcast<f32>(lighting_directory[base + 5u]),
-    bitcast<f32>(lighting_directory[base + 6u]),
-    bitcast<f32>(lighting_directory[base + 7u])
-  );
-  let c2 = vec4f(
-    bitcast<f32>(lighting_directory[base + 8u]),
-    bitcast<f32>(lighting_directory[base + 9u]),
-    bitcast<f32>(lighting_directory[base + 10u]),
-    bitcast<f32>(lighting_directory[base + 11u])
-  );
-  let c3 = vec4f(
+  var r = vec4f(
     bitcast<f32>(lighting_directory[base + 12u]),
     bitcast<f32>(lighting_directory[base + 13u]),
     bitcast<f32>(lighting_directory[base + 14u]),
     bitcast<f32>(lighting_directory[base + 15u])
   );
-  return mat4x4f(c0, c1, c2, c3);
+  r += vec4f(
+    bitcast<f32>(lighting_directory[base + 0u]),
+    bitcast<f32>(lighting_directory[base + 1u]),
+    bitcast<f32>(lighting_directory[base + 2u]),
+    bitcast<f32>(lighting_directory[base + 3u])
+  ) * p.x;
+  r += vec4f(
+    bitcast<f32>(lighting_directory[base + 4u]),
+    bitcast<f32>(lighting_directory[base + 5u]),
+    bitcast<f32>(lighting_directory[base + 6u]),
+    bitcast<f32>(lighting_directory[base + 7u])
+  ) * p.y;
+  r += vec4f(
+    bitcast<f32>(lighting_directory[base + 8u]),
+    bitcast<f32>(lighting_directory[base + 9u]),
+    bitcast<f32>(lighting_directory[base + 10u]),
+    bitcast<f32>(lighting_directory[base + 11u])
+  ) * p.z;
+  return r;
+}
+
+fn local_vsm_focal_scale(face_index: u32) -> f32 {
+  let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
+  return max(
+    length(vec3f(
+      bitcast<f32>(lighting_directory[base + 0u]),
+      bitcast<f32>(lighting_directory[base + 4u]),
+      bitcast<f32>(lighting_directory[base + 8u])
+    )),
+    1e-4
+  );
 }
 
 fn local_vsm_read_descriptor(face: u32, mip: u32, page_xy: vec2u) -> u32 {
@@ -131,10 +202,12 @@ fn vsm_sample_local_shadow_mode(
     return 1.0;
   }
 
-  let header = local_vsm_read_header(shadow_id);
-  let first_face = header.info.x;
-  let face_count = header.info.y;
-  if (face_count == 0u || first_face >= face_total || dist >= header.params.y) {
+  let h0 = local_vsm_read_header(shadow_id);
+  let first_face = h0.info.x;
+  let face_count = h0.info.y;
+  let filter_mode = h0.info.z;
+  let bias_scale = h0.params.w;
+  if (face_count == 0u || first_face >= face_total || dist >= h0.params.y) {
     return 1.0;
   }
 
@@ -143,10 +216,9 @@ fn vsm_sample_local_shadow_mode(
   if (face_idx >= face_total) {
     return 1.0;
   }
-  let light_view_proj = local_vsm_read_face_matrix(face_idx);
 
   // Project un-biased position to pick the finest resident mip (0..4) with smooth coarse fallback.
-  let base_clip = light_view_proj * vec4f(world_pos, 1.0);
+  let base_clip = local_vsm_project(face_idx, world_pos);
   if (base_clip.w <= 1e-4) {
     return 1.0;
   }
@@ -179,19 +251,16 @@ fn vsm_sample_local_shadow_mode(
   }
 
   // Adaptive world-space Normal Offset Bias proportional to the resolved virtual texel size.
-  let focal_scale = max(
-    length(vec3f(light_view_proj[0].x, light_view_proj[1].x, light_view_proj[2].x)),
-    1e-4
-  );
+  let focal_scale = local_vsm_focal_scale(face_idx);
   let axis_f = f32(local_vsm_mip_axis(resolved_mip));
   let face_texels = axis_f * f32(LOCAL_VSM_PAGE_SIZE);
   let world_texel = (2.0 * base_clip.w / focal_scale) / face_texels;
   let slope_scale = sqrt(max(1.0 - ndl * ndl, 0.0));
   let slope_tan = clamp(slope_scale / max(ndl, 0.22), 0.0, 3.2);
-  let bias_world = world_texel * header.params.w * (0.6 + 0.95 * slope_tan);
+  let bias_world = world_texel * bias_scale * (0.6 + 0.95 * slope_tan);
   let biased_world = world_pos + world_normal * bias_world + l_dir * (world_texel * 0.5);
 
-  let clip = light_view_proj * vec4f(biased_world, 1.0);
+  let clip = local_vsm_project(face_idx, biased_world);
   if (clip.w <= 1e-4) {
     return 1.0;
   }
@@ -212,63 +281,15 @@ fn vsm_sample_local_shadow_mode(
   let slot_max = vec2f((slot_x + 1.0) * stride - 0.5, (slot_y + 1.0) * stride - 0.5);
   let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
 
-  let filter_mode = header.info.z;
   if (filter_mode == 0u) {
     return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, atlas_inv_size, ref_depth);
   }
 
   let phase = (lighting_ranges.local_shadow_desc.w >> 8u) & 0xffu;
   let angle = local_vsm_ign(pixel_xy, phase) * 6.2831853;
-  let rot = mat2x2f(cos(angle), -sin(angle), sin(angle), cos(angle));
+  let rot_cs = vec2f(cos(angle), sin(angle));
 
-  if (single_tap) {
-    // V2-W3 MegaLights coherent 1-tap HW 2x2 bilinear compare with IGN Vogel jitter (denoised by ReBLUR-lite).
-    let off = rot * LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
-    return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth);
-  }
-
-  var filter_radius_texels = 1.85;
-  if (filter_mode == 2u) {
-    // Physical PCSS blocker search within physical border safety margin (<= 3.5 texels).
-    let near_p = header.params.x;
-    let far_p = header.params.y;
-    let light_radius = header.params.z;
-    let receiver_lin = local_vsm_linearize_depth(ref_depth, near_p, far_p);
-    let search_texels = clamp((light_radius / max(world_texel, 1e-4)) * 0.75, 1.0, 3.25);
-
-    var blocker_sum = 0.0;
-    var blocker_count = 0.0;
-    for (var b = 0u; b < 4u; b++) {
-      let off = rot * LOCAL_VSM_VOGEL_8[b * 2u] * search_texels;
-      let sample_c = vec2i(clamp(center_texel + off, slot_min, slot_max));
-      let d_map = textureLoad(vsm_atlas_depth, sample_c, 0);
-      if (d_map > ref_depth) {
-        blocker_sum += local_vsm_linearize_depth(d_map, near_p, far_p);
-        blocker_count += 1.0;
-      }
-    }
-    if (blocker_count < 0.5) {
-      return 1.0;
-    }
-    let avg_blocker = blocker_sum / blocker_count;
-    let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
-    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
-    // UE5/Frostbite PCSS umbra early-out: when all 4 blocker taps across the wider search disk
-    // are occluded and the computed penumbra fits strictly inside that search disk, skip PCF.
-    if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-      return 0.0;
-    }
-  }
-
-  // Hardware 2x2 bilinear-PCF rotated Vogel taps (4 taps = 16-sample effective bilinear PCF
-  // executed in dedicated TMU compare units, 2x smoother than 8-tap nearest-point textureLoad).
-  var visibility = 0.0;
-  for (var t = 0u; t < 4u; t++) {
-    let off = rot * LOCAL_VSM_VOGEL_8[t * 2u + select(0u, 1u, filter_mode == 2u)] * filter_radius_texels;
-    let uv = clamp(center_texel + off, slot_min, slot_max) * atlas_inv_size;
-    visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
-  }
-  return visibility * 0.25;
+${multiTapBody}
 }
 
 fn vsm_sample_local_shadow(
@@ -281,3 +302,6 @@ fn vsm_sample_local_shadow(
   return vsm_sample_local_shadow_mode(shadow_id, light_pos, world_pos, world_normal, pixel_xy, false);
 }
 `;
+}
+
+export const VSM_LOCAL_SAMPLING_WGSL = vsmLocalSamplingWgsl(false);

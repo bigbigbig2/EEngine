@@ -390,6 +390,45 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
   out.canopy_atten = canopy_atten;
   return out;
 }
+
+fn deferred_unpack_local_fast(pixel: vec2u, mapped_normal: vec3f) -> StandardMaterial {
+  let occ = textureLoad(deferred_rt0, vec2i(pixel), 0).a;
+  let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
+  return StandardMaterial(
+    vec3f(1.0),
+    deferred_decode_roughness(f0_r.a),
+    occ,
+    f0_r.rgb * f0_r.rgb,
+    1.0,
+    vec3f(1.0),
+    vec3f(0.0),
+    vec3f(0.0),
+    0.0,
+    12.0,
+    0.35,
+    1.0,
+    0.0,
+    1.0,
+    mapped_normal
+  );
+}
+
+fn deferred_read_coat_normal(pixel: vec2u, flags: u32, fallback: vec3f) -> vec3f {
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
+    let g1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
+    if (unpack4x8unorm(g1.w).x > 0.0) {
+      return deferred_unpack_coat_normal(g1.y, (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u);
+    }
+  }
+  return fallback;
+}
+
+fn deferred_read_canopy_atten(pixel: vec2u, flags: u32) -> f32 {
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
+    return unpack4x8unorm(textureLoad(deferred_rt3, vec2i(pixel), 0).w).z;
+  }
+  return 1.0;
+}
 `;
 
 export const DEFERRED_UNPACK_WGSL = /* wgsl */ `

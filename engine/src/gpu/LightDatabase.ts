@@ -613,15 +613,9 @@ function hasShadow(light: Light): boolean {
 }
 
 function writeLightColor(out: Float32Array, light: Light): Float32Array {
-  const luminance = light.color.computeLuminance();
-  if (luminance < 1e-6) {
-    out.fill(0);
-    return out;
-  }
-  const scale = light.intensity / luminance;
-  out[0] = light.color.r * scale;
-  out[1] = light.color.g * scale;
-  out[2] = light.color.b * scale;
+  out[0] = light.color.r * light.intensity;
+  out[1] = light.color.g * light.intensity;
+  out[2] = light.color.b * light.intensity;
   return out;
 }
 
