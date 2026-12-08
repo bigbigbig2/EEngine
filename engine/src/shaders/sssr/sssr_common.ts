@@ -88,7 +88,8 @@ fn sssr_normalize(value: vec3f) -> vec3f {
 }
 fn sssr_project(position: vec3f, matrix: mat4x4f) -> vec3f {
   let clip = matrix * vec4f(position, 1.0);
-  let ndc = clip.xyz / clip.w;
+  let safe_w = select(select(-1e-6, 1e-6, clip.w >= 0.0), clip.w, abs(clip.w) > 1e-6);
+  let ndc = clip.xyz / safe_w;
   return vec3f(ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5), ndc.z);
 }
 fn sssr_unproject(position: vec3f, matrix: mat4x4f) -> vec3f {

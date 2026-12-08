@@ -238,15 +238,19 @@ fn dirty_tier(slot: u32) -> u32 {
   if ((entry.flags & 32u) != 0u) {
     return 3u;
   }
-  // Restore valid coarse fallback first. Remaining requested fine pages have
-  // equal priority; requested is rebuilt every frame, not historical demand.
+  // Restore valid coarse fallback first, then prioritize near-camera requested clips (clip <= 3)
+  // ahead of far-clip & backlog pages so foreground shadows converge within 1-2 frames after whips.
   if (slot < constants.identity.z) {
     return 0u;
   }
   if (is_requested(slot_meta.virtual_page)) {
-    return 1u;
+    let coord = vsm_page_entry_coordinates(slot_meta.virtual_page, constants.dimensions.x);
+    if (coord.x <= 3u) {
+      return 1u;
+    }
+    return 2u;
   }
-  // Tier 2: unrequested dirty (backlog draining)
+  // Tier 2: far requested & unrequested dirty (backlog draining)
   return 2u;
 }
 @compute @workgroup_size(64)

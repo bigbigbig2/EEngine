@@ -167,6 +167,14 @@ export class LocalVsmDirector {
     const candidates: Candidate[] = [];
     let shadowIdsChanged = false;
 
+    const incumbentLights = new Set<Light>();
+    for (let f = 0; f < maxFaces; f++) {
+      const owner = this.faceOwner[f];
+      if (owner !== null && owner !== undefined) {
+        incumbentLights.add(owner);
+      }
+    }
+
     if (settings.enabled && maxLights > 0 && maxFaces > 0) {
       for (const light of lights.elements) {
         if (!light.casts_shadow || !hasPositiveRadiance(light)) {
@@ -194,7 +202,9 @@ export class LocalVsmDirector {
         const dz = pz - cameraPosition[2];
         const dist2 = Math.max(0.25, dx * dx + dy * dy + dz * dz);
         const lum = Math.max(0.01, light.intensity);
-        const score = (lum * Math.min(far, 40.0)) / dist2;
+        // 25% incumbent hysteresis prevents shadow face-slot thrashing while roaming past dense streetlights.
+        const hysteresis = incumbentLights.has(light) ? 1.25 : 1.0;
+        const score = ((lum * Math.min(far, 40.0)) / dist2) * hysteresis;
         const fwd = spot || rect ? light.forward : null;
         const near = Math.max(0.05, Math.min(far * 0.25, light.near_clip_distance > 0 ? light.near_clip_distance : 0.08));
         const shadowAngle = spot ? light.angle : rect ? Math.min(Math.PI * 0.45, 1.38) : Math.PI * 0.5;

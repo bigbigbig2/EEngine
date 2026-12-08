@@ -30,8 +30,8 @@ export const RESTIR_DI_MAX_TEMPORAL_M = 20;
 export const RESTIR_DI_MAX_SPATIAL_M = 30;
 export const RESTIR_DI_SPATIAL_NEIGHBORS = 3;
 export const RESTIR_DI_SPATIAL_RADIUS_PX = 16.0;
-export const RESTIR_DI_GLOSSY_R_MIN = 0.25;
-export const RESTIR_DI_GLOSSY_R_MAX = 0.35;
+export const RESTIR_DI_GLOSSY_R_MIN = 0.38;
+export const RESTIR_DI_GLOSSY_R_MAX = 0.55;
 export const RESTIR_DI_RESERVOIR_BYTES_PER_PIXEL = 16;
 export const RESTIR_DI_PARAMS_BYTES = 32;
 
@@ -586,7 +586,9 @@ fn restir_cached_mrp_score(L: RestirCachedLight, pos: vec3f, normal: vec3f, refl
     let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
     let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
     let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-    return L.color_luma.w * range_window * solid * (k * k) * max(dot(normal, dir_mrp), 0.05);
+    let cos_emit_raw = dot(pos - mrp, L.dir_cut_sq.xyz) * inv_dmrp;
+    let cos_emit = select(max(cos_emit_raw, 0.05), max(abs(cos_emit_raw), 0.15), two_sided);
+    return L.color_luma.w * range_window * solid * cos_emit * (k * k) * max(dot(normal, dir_mrp), 0.05);
   }
   let incident = restir_cached_point_spot_info(L, pos);
   let lum = restir_luma(incident.color);
@@ -754,7 +756,7 @@ fn restir_reconstruct_view_pos(pixel: vec2u, dims: vec2u, linear_depth: f32, inv
  * Direct-LDS readers (`restir_wg_*`) read only the needed fields straight from `wg_lights[idx]`
  * without copying the 24-VGPR `RestirCachedLight` struct by value into thread registers.
  */
-export function restirWgCacheHelpersWgsl(wgCap: 16 | 32 = 16): string {
+export function restirWgCacheHelpersWgsl(wgCap: 16 | 32 | 64 = 16): string {
   return /* wgsl */ `
 var<workgroup> wg_lights: array<RestirCachedLight, ${wgCap}>;
 
@@ -994,7 +996,9 @@ fn restir_wg_eval_mode_a(
       let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
       let solid = area / (area + PI * d_mrp2 + 1.0e-4);
       let spec_solid = solid / (solid + max(alpha_min, 0.02));
-      mrp_score = max(lum_win * spec_solid * (k * k) * max(dot(refl_n, dir_mrp), 0.05), 1.0e-6);
+      let cos_emit_raw = dot(pos - mrp, dir_cut_sq.xyz) * inv_dmrp;
+      let cos_emit = select(max(cos_emit_raw, 0.05), max(abs(cos_emit_raw), 0.15), two_sided);
+      mrp_score = max(lum_win * spec_solid * cos_emit * (k * k) * max(dot(refl_n, dir_mrp), 0.05), 1.0e-6);
     }
     return vec2f(phat, mrp_score);
   }
@@ -1043,7 +1047,7 @@ fn restir_eval_phat(tuple: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool, w
 `;
 }
 
-export const RESTIR_WG_CACHE_HELPERS_WGSL = restirWgCacheHelpersWgsl(32);
+export const RESTIR_WG_CACHE_HELPERS_WGSL = restirWgCacheHelpersWgsl(64);
 
 /**
  * 2-Phase Disjoint-VGPR Split-Lobe Shading Helpers:
@@ -1057,7 +1061,7 @@ export function restirShadeHelpersWgsl(
   localShadows: boolean,
   localContactShadows: boolean,
   wgOnly = false,
-  wgCap: 16 | 32 = wgOnly ? 16 : 32,
+  wgCap: 16 | 32 | 64 = wgOnly ? 16 : 64,
   leanCoarse = false
 ): string {
   const localShadowEval = localShadows

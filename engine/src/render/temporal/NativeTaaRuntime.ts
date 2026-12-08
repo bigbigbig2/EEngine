@@ -379,20 +379,28 @@ fn main(
 
   let curr_id = textureLoad(current_identity, pixel, 0).x;
   let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
+  let center_facts = tile_facts[center_idx];
+  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   var dilated_motion = center_reproj.motion;
+  var motion_valid = center_motion_valid;
   if (any(nearest_offset != vec2i(0))) {
     let dilated_pixel = clamp_pixel(pixel + nearest_offset);
     let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
+    let dilated_uv = (vec2f(dilated_pixel) + vec2f(0.5)) * params.inv_resolution;
     if (dilated_id == curr_id && center_reproj.has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid) {
-      dilated_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+      let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+      if (inside_unit_uv(dilated_uv - cand_motion)) {
+        dilated_motion = cand_motion;
+        motion_valid = true;
+      }
     } else {
-      dilated_motion = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id).motion;
+      let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
+      if (dilated_reproj.valid) {
+        dilated_motion = dilated_reproj.motion;
+        motion_valid = true;
+      }
     }
   }
-
-  let center_facts = tile_facts[center_idx];
-  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
-  var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
   var hard_invalid = !motion_valid;
   var oit_overlay = false;
@@ -465,7 +473,11 @@ fn main(
             hard_invalid = true;
           }
         } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
-          disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+          if (motion_speed_px > 1.25) {
+            hard_invalid = true;
+          } else {
+            disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+          }
         }
       }
     }
@@ -530,9 +542,13 @@ fn main(
   let lock_escape_1x = static_lock * (1.0 - smoothstep(0.28, 0.60, shading_delta_1x)) * 0.88;
   clipped_history = mix(clipped_history, history_ycocg, lock_escape_1x);
 
-  let effective_prev = prev_samples * (1.0 - 0.85 * activity);
+  // Velocity-adaptive history cap: decays sample count during fast whips so Catmull-Rom blur does not
+  // compound and turnaround frames of rapid oscillation cannot false-trigger static_lock.
+  let vel_decay_1x = smoothstep(1.5, 24.0, motion_speed_px);
+  let max_accum_1x = mix(32.0, 4.0, vel_decay_1x);
+  let effective_prev = min(prev_samples * (1.0 - 0.85 * activity), max_accum_1x);
   let curr_samples = clamp(effective_prev + 1.0, 1.0, 32.0);
-  let static_floor = mix(params.base_blend_alpha, 0.015, static_lock);
+  let static_floor = mix(max(params.base_blend_alpha, vel_decay_1x * 0.22), 0.015, static_lock);
   let target_floor = mix(static_floor, 0.055, foliage_bernoulli);
   var alpha = clamp(max(target_floor, 1.0 / curr_samples), 0.015, 1.0);
   alpha = max(alpha, max(reactive, transparency) * 0.65);
@@ -540,8 +556,9 @@ fn main(
   let luma_curr = max(filtered_ycocg.x, 0.0);
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
-  let flicker_weight = mix(mix(luma_diff * luma_diff, 1.0, activity), 0.20 + 0.80 * luma_diff * luma_diff, static_lock);
-  let min_alpha = mix(0.035, 0.004, static_lock);
+  // Only apply Lottes anti-flicker damping under static_lock (fixes inverted moving-camera smear).
+  let flicker_weight = mix(1.0, 0.20 + 0.80 * luma_diff * luma_diff, static_lock);
+  let min_alpha = mix(0.05, 0.004, static_lock);
   alpha = clamp(alpha * flicker_weight, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, filtered_ycocg, alpha);
@@ -661,20 +678,28 @@ fn main(
 
   let curr_id = textureLoad(current_identity, pixel, 0).x;
   let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
+  let center_facts = tile_facts[center_idx];
+  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   var dilated_motion = center_reproj.motion;
+  var motion_valid = center_motion_valid;
   if (any(nearest_offset != vec2i(0))) {
     let dilated_pixel = clamp_render_pixel(pixel + nearest_offset);
     let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
+    let dilated_uv = (vec2f(dilated_pixel) + vec2f(0.5)) * params.inv_resolution;
     if (dilated_id == curr_id && center_reproj.has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid) {
-      dilated_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+      let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+      if (inside_unit_uv(dilated_uv - cand_motion)) {
+        dilated_motion = cand_motion;
+        motion_valid = true;
+      }
     } else {
-      dilated_motion = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id).motion;
+      let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
+      if (dilated_reproj.valid) {
+        dilated_motion = dilated_reproj.motion;
+        motion_valid = true;
+      }
     }
   }
-
-  let center_facts = tile_facts[center_idx];
-  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
-  var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
   var hard_invalid = !motion_valid;
   var oit_overlay = false;
@@ -748,7 +773,11 @@ fn main(
             hard_invalid = true;
           }
         } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
-          disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+          if (motion_speed_px > 1.25) {
+            hard_invalid = true;
+          } else {
+            disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
+          }
         }
       }
     }
@@ -897,9 +926,11 @@ fn main(
   // Map output pixel into internal render domain (FidelityFX FSR3 ffx_fsr3upscaler_upsample.h).
   let source_position = destination * params.downscale_factor;
 
-  // Bilinearly filter dilated velocity and TSR metadata to avoid 1.5 px silhouette stairstepping.
-  let unjittered_motion = textureSampleLevel(dilated_velocity, linear_clamp, uv, 0.0).xy;
-  let tsr_info = textureSampleLevel(tsr_meta, linear_clamp, uv, 0.0);
+  // Point-load dilated velocity and TSR metadata (matching FSR3 Accumulate): prevents bilinear
+  // blending of zeroed off-screen invalid strips with 100+ px/frame valid velocities along whip edges.
+  let vel_px = clamp_render_pixel(vec2i(floor(source_position)));
+  let unjittered_motion = textureLoad(dilated_velocity, vel_px, 0).xy;
+  let tsr_info = textureLoad(tsr_meta, vel_px, 0);
   let activity = tsr_info.x;
   let foliage_bernoulli = tsr_info.y;
   let react_or_trans = tsr_info.z;
@@ -928,9 +959,12 @@ fn main(
   let nearest_input = vec2i(floor(source_position + params.jitter_offset));
   let base_offset = (vec2f(nearest_input) + vec2f(0.5) - params.jitter_offset) - source_position;
 
-  let kernel_max = min(1.99, 1.0 / max(params.downscale_factor.x, 0.25));
-  let kernel_min = max(1.0, (1.0 + kernel_max) * 0.3);
-  let kernel_weight = min(1.0 - activity * 0.5, clamp(prev_samples * (1.0 / 6.0), 0.0, 1.0));
+  // Cap kernel_max <= 1.38 (at worst subpixel corner off_sq=0.5, 0.5*1.38^2=0.952 < 1.0) and relax
+  // toward 1.0 under camera motion so the 4 nearest Lanczos2 taps never collapse into negative-weight dead zones.
+  let kernel_max = min(1.38, 1.0 / max(params.downscale_factor.x, 0.25));
+  let kernel_min = 1.0;
+  let motion_kernel_relax = 1.0 - smoothstep(0.5, 4.0, motion_speed_px);
+  let kernel_weight = min(1.0 - activity * 0.5, clamp(prev_samples * (1.0 / 6.0), 0.0, 1.0)) * motion_kernel_relax;
   let kernel_bias = mix(kernel_min, kernel_max, kernel_weight);
   let kernel_bias_sq = kernel_bias * kernel_bias;
 
@@ -1024,15 +1058,18 @@ fn main(
   let lock_escape = static_lock * (1.0 - smoothstep(0.65, 1.40, mean_delta));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape);
 
-  // Subpixel hit weighting (FFX FSR3 ffx_fsr3upscaler_upsample.h): inject color proportional to
-  // actual Lanczos2 sample hit weight (approaching 0 when jittered sample misses this output pixel).
-  let sample_contrib = clamp(upsampled_weight * params.avg_lanczos_scale, 0.0, 1.0);
-  let max_accum = mix(16.0, 64.0, static_lock);
+  // Subpixel hit weighting with positive floor + velocity-adaptive history decay so fast whips never
+  // stall at alpha=0.03 and rapid oscillation turnarounds cannot false-lock smeared history.
+  let vel_decay = smoothstep(1.5, 24.0, motion_speed_px);
+  let raw_contrib = clamp(upsampled_weight * params.avg_lanczos_scale, 0.0, 1.0);
+  let sample_contrib = max(raw_contrib, mix(0.20, 0.65, vel_decay));
+  let moving_cap = mix(16.0, 4.0, vel_decay);
+  let max_accum = mix(moving_cap, 64.0, static_lock);
   let effective_prev = min(prev_samples * (1.0 - 0.85 * effective_activity), max_accum);
   let curr_samples = clamp(effective_prev + sample_contrib, 1.0, 64.0);
   let total_w = max(effective_prev + sample_contrib, 1.0e-4);
   var alpha = clamp(sample_contrib / total_w, 0.0, 1.0);
-  let moving_floor = mix(params.base_blend_alpha, 0.0, static_lock);
+  let moving_floor = mix(max(params.base_blend_alpha, vel_decay * 0.22), 0.0, static_lock);
   let target_floor = mix(moving_floor, 0.055, foliage_bernoulli);
   alpha = max(alpha, max(target_floor * sample_contrib, effective_react * 0.65));
 

@@ -668,14 +668,16 @@ export class GiSurfaceCache extends GiGpuOwner {
         const dfz = fz - this.lastForwardZ;
         const diff2Fwd = dfx * dfx + dfy * dfy + dfz * dfz;
         cameraRotated = diff2Fwd > 1e-4;
-        largeRotation = diff2Fwd > 0.25;
+        // ~5 deg/frame (~90 px/frame at 1080p 90 deg FOV) triggers every-frame birth burst so fast
+        // whips and shakes never starve SurfaceCache voxels in newly revealed corridors.
+        largeRotation = diff2Fwd > 0.008;
       }
     }
     const cameraMoved = cameraTeleported || dist2Cam > 0.0025 || cameraRotated;
     if (cameraTeleported) {
       this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 16);
     } else if (largeRotation) {
-      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 8);
+      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 6);
     }
     if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
       this.stationarySteps = 0;
@@ -698,10 +700,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthBudget = 256;
       this.teleportBurstSteps--;
     } else if (this.stationarySteps < 32) {
-      // Sustained moving-camera birth throughput (64 cells/frame avg = 3,840 cells/s while 75% of
-      // walking frames stay on the 0-birth single-pass fast path) so newly exposed corridors &
-      // colored curtains never starve or expire before birthing.
-      birthBudget = (this.stepsSinceClear & 3) === 0 ? 256 : 0;
+      // Sustained moving-camera birth throughput (every 2nd frame = 128 cells/frame avg during
+      // walking/panning, zero impact on static converged frames) so newly revealed rooms never starve.
+      birthBudget = (this.stepsSinceClear & 1) === 0 ? 256 : 0;
     } else if (this.stationarySteps >= 128 && dirtyCount === 0 && respCode === 0) {
       // V2-W3 Scheme C: converged static camera needs 0 new birth queries (eliminates 0.9-1.9 ms spikes).
       birthBudget = 0;
