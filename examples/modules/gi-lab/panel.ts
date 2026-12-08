@@ -29,6 +29,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
             { value: "off", label: "手动控制（WASD + 鼠标）" },
             { value: "pillar-disocclusion", label: "绕柱 Disocclusion 压测" },
             { value: "fast-pan", label: "快速左右扫屏压测" },
+            { value: "random-whip", label: "随机来回急甩压测（高速甩镜）" },
             { value: "orbit", label: "主厅环绕展示" }
           ],
           value: "off"
