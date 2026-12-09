@@ -244,7 +244,7 @@ export function packPhysicalAtmosphereUniform(
   // 32..47
   f32[8] = snapshot.skyLuminanceScale;
   u32[9] = PHYSICAL_LIGHTING_DIAGNOSTICS[snapshot.lightingDiagnostic];
-  u32[10] = Number(!snapshot.aerialPerspectiveEnabled);
+  u32[10] = Number(!(snapshot.source === "physical" && snapshot.aerialPerspectiveEnabled));
   u32[11] = Number(!snapshot.solarEnabled);
 
   // 48..63
@@ -295,18 +295,27 @@ export function packPhysicalAtmosphereUniform(
   f32[42] = celestial.nightAirglow[2];
   f32[43] = celestial.lightningSkyFlash;
 
-  // 176..191: Precomputed ground-level solar transmittance (eliminates Pass 2B LUT tap)
-  const sunLen = Math.hypot(
-    snapshot.sunDirectionWorld[0],
-    snapshot.sunDirectionWorld[1],
-    snapshot.sunDirectionWorld[2]
-  );
-  const sunMu = sunLen > 1e-6 ? snapshot.sunDirectionWorld[1] / sunLen : 0.0;
-  const sunTrans = computeGroundOpticalTransmittance(optical, sunMu);
-  f32[44] = sunTrans[0];
-  f32[45] = sunTrans[1];
-  f32[46] = sunTrans[2];
-  f32[47] = 0.0;
+  // 176..191: Precomputed ground-level solar transmittance (eliminates Pass 2B LUT tap).
+  // w = 1.0 marks an authored sun so direct lighting uses exact sunIrradiance without
+  // Earth atmospheric transmittance or Hillaire solar-radiance luminance rescaling.
+  if (snapshot.source === "authored") {
+    f32[44] = 1.0;
+    f32[45] = 1.0;
+    f32[46] = 1.0;
+    f32[47] = 1.0;
+  } else {
+    const sunLen = Math.hypot(
+      snapshot.sunDirectionWorld[0],
+      snapshot.sunDirectionWorld[1],
+      snapshot.sunDirectionWorld[2]
+    );
+    const sunMu = sunLen > 1e-6 ? snapshot.sunDirectionWorld[1] / sunLen : 0.0;
+    const sunTrans = computeGroundOpticalTransmittance(optical, sunMu);
+    f32[44] = sunTrans[0];
+    f32[45] = sunTrans[1];
+    f32[46] = sunTrans[2];
+    f32[47] = 0.0;
+  }
 
   // 192..207: Precomputed ground-level lunar transmittance
   const moonLen = Math.hypot(

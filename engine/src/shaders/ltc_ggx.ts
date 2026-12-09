@@ -376,19 +376,48 @@ fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
 }
 
 const LTC_GGX_COMMON_TAIL_WGSL = /* wgsl */ `
+// Ultra-compact 7-VGPR packed LTC context (down from 28 VGPRs):
+// packs fp16-sourced inv_m / coat_inv_m / spec_fresnel / base_attenuation / flags into u32s
+// and computes orthonormal (t1, t2) on the fly so LtcPixelContext stays cache-friendly across loops.
 struct LtcPixelContext {
-  ready: bool,
-  t1: vec3f,
-  t2: vec3f,
-  inv_m: vec4f,
-  spec_fresnel: vec3f,
-  has_coat: bool,
-  same_coat_normal: bool,
-  base_attenuation: f32,
-  coat_fresnel: f32,
-  coat_inv_m: vec4f,
-  ct1: vec3f,
-  ct2: vec3f,
+  inv_m_xy: u32,
+  inv_m_zw: u32,
+  spec_rg: u32,
+  spec_b_atten: u32,
+  coat_m_xy: u32,
+  coat_m_zw: u32,
+  flags_coat_f: u32,
+}
+
+fn ltc_ctx_ready(ctx: LtcPixelContext) -> bool {
+  return (ctx.flags_coat_f & 1u) != 0u;
+}
+fn ltc_ctx_has_coat(ctx: LtcPixelContext) -> bool {
+  return (ctx.flags_coat_f & 2u) != 0u;
+}
+fn ltc_ctx_same_coat_normal(ctx: LtcPixelContext) -> bool {
+  return (ctx.flags_coat_f & 4u) != 0u;
+}
+fn ltc_ctx_need_spec_fast(ctx: LtcPixelContext) -> bool {
+  return (ctx.flags_coat_f & 8u) != 0u;
+}
+fn ltc_ctx_need_spec_full(ctx: LtcPixelContext) -> bool {
+  return (ctx.flags_coat_f & 16u) != 0u;
+}
+fn ltc_ctx_inv_m(ctx: LtcPixelContext) -> vec4f {
+  return vec4f(unpack2x16float(ctx.inv_m_xy), unpack2x16float(ctx.inv_m_zw));
+}
+fn ltc_ctx_coat_inv_m(ctx: LtcPixelContext) -> vec4f {
+  return vec4f(unpack2x16float(ctx.coat_m_xy), unpack2x16float(ctx.coat_m_zw));
+}
+fn ltc_ctx_spec_fresnel(ctx: LtcPixelContext) -> vec3f {
+  return vec3f(unpack2x16float(ctx.spec_rg), unpack2x16float(ctx.spec_b_atten).x);
+}
+fn ltc_ctx_base_attenuation(ctx: LtcPixelContext) -> f32 {
+  return unpack2x16float(ctx.spec_b_atten).y;
+}
+fn ltc_ctx_coat_fresnel(ctx: LtcPixelContext) -> f32 {
+  return unpack2x16float(ctx.flags_coat_f & 0xffff0000u).y;
 }
 
 fn ltc_build_view_tangent(normal: vec3f, view_dir: vec3f) -> vec3f {
@@ -402,39 +431,44 @@ fn ltc_build_view_tangent(normal: vec3f, view_dir: vec3f) -> vec3f {
 }
 
 fn ltc_prepare_pixel(geometry: SurfaceGeometry, material: StandardMaterial) -> LtcPixelContext {
-  var ctx: LtcPixelContext;
-  ctx.ready = true;
   let n = geometry.shading_normal;
   let v = geometry.view_direction;
-  ctx.t1 = ltc_build_view_tangent(n, v);
-  ctx.t2 = cross(n, ctx.t1);
   let no_v = clamp(dot(n, v), 0.001, 1.0);
   let ltc = ltc_sample_ggx(material.roughness, no_v);
-  ctx.inv_m = ltc.inv_m;
   let ltc_e = max(ltc.norm.x + ltc.norm.y, 1.0e-4);
   let ltc_ms = vec3f(1.0) + material.specularF0 * (1.0 / ltc_e - 1.0);
-  ctx.spec_fresnel = (material.specularF0 * ltc.norm.x + vec3f(material.specularF90 * ltc.norm.y)) * material.energyCompensation * ltc_ms;
-  ctx.has_coat = material.coatFactor > 0.0;
-  ctx.same_coat_normal = true;
-  ctx.base_attenuation = 1.0;
-  ctx.coat_fresnel = 0.0;
-  ctx.coat_inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
-  ctx.ct1 = ctx.t1;
-  ctx.ct2 = ctx.t2;
-  if (ctx.has_coat) {
+  let spec_f = (material.specularF0 * ltc.norm.x + vec3f(material.specularF90 * ltc.norm.y)) * material.energyCompensation * ltc_ms;
+  let has_coat = material.coatFactor > 0.0;
+  var same_coat = true;
+  var base_atten = 1.0;
+  var coat_fresnel = 0.0;
+  var coat_inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
+  if (has_coat) {
     let cn = material.coatNormal;
     let coat_no_v = clamp(dot(cn, v), 0.001, 1.0);
     let coat_ltc = ltc_sample_ggx(material.coatRoughness, coat_no_v);
-    ctx.coat_inv_m = coat_ltc.inv_m;
-    ctx.coat_fresnel = (0.04 * coat_ltc.norm.x + coat_ltc.norm.y) * material.coatFactor;
-    ctx.base_attenuation = 1.0 - saturate(ctx.coat_fresnel);
-    ctx.same_coat_normal = dot(cn, n) > 0.999;
-    if (!ctx.same_coat_normal) {
-      ctx.ct1 = ltc_build_view_tangent(cn, v);
-      ctx.ct2 = cross(cn, ctx.ct1);
-    }
+    coat_inv_m = coat_ltc.inv_m;
+    coat_fresnel = (0.04 * coat_ltc.norm.x + coat_ltc.norm.y) * material.coatFactor;
+    base_atten = 1.0 - saturate(coat_fresnel);
+    same_coat = dot(cn, n) > 0.999;
   }
-  return ctx;
+  let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
+  let flag_bits =
+    1u |
+    select(0u, 2u, has_coat) |
+    select(0u, 4u, same_coat) |
+    select(0u, 8u, material.roughness < 0.45 || spec_f_max > 0.08) |
+    select(0u, 16u, material.roughness < 0.78 || spec_f_max > 0.06);
+  let cf_hi = pack2x16float(vec2f(0.0, coat_fresnel)) & 0xffff0000u;
+  return LtcPixelContext(
+    pack2x16float(ltc.inv_m.xy),
+    pack2x16float(ltc.inv_m.zw),
+    pack2x16float(spec_f.rg),
+    pack2x16float(vec2f(spec_f.b, base_atten)),
+    pack2x16float(coat_inv_m.xy),
+    pack2x16float(coat_inv_m.zw),
+    flag_bits | cf_hi
+  );
 }
 
 // Heitz & Hill (SIGGRAPH 2016) edge integral factor theta / (2 * PI * sin(theta)),
@@ -470,13 +504,12 @@ fn ltc_fast_acos(x: f32) -> f32 {
 // Hill & Heitz (SIGGRAPH 2016) horizon-clip-free analytic sphere-cap form factor (Snyder 1996 /
 // Lagarde 2014 exact clipped disk irradiance). Completely eliminates the 16-case polygon clipper,
 // register-heavy 5-vertex structs, and per-edge warp divergence.
-fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
-  let len2 = dot(vsum, vsum);
+fn ltc_sphere_cap_form_factor_z(len2: f32, vz_in: f32, behind: bool) -> f32 {
   if (len2 <= 1.0e-12) {
     return 0.0;
   }
   let len = sqrt(len2);
-  let vz = select(vsum.z, -vsum.z, behind);
+  let vz = select(vz_in, -vz_in, behind);
   let len3 = len2 * len;
   if (vz * vz >= len3) {
     return select(0.0, min(vz, 1.0), vz > 0.0);
@@ -489,6 +522,69 @@ fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
   let c2 = clamp(sqrt(one_minus_l / one_minus_z2), -1.0, 1.0);
   let term = cl * z * ltc_fast_acos(c1) + ltc_fast_acos(c2) - sqrt(max(one_minus_l * (cl - z * z), 0.0));
   return max(0.0, term * LTC_RECIPROCAL_PI);
+}
+
+fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
+  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vsum.z, behind);
+}
+
+// Linear-algebra 3-basis LTC evaluator: skips tangent basis construction completely for diffuse
+// (SO(3) rotational invariance of vsum) and uses Stokes upper-hemisphere fast path when unclipped.
+fn ltc_eval_rect_world(
+  d_center: vec3f,
+  right_half: vec3f,
+  up_half: vec3f,
+  normal: vec3f,
+  view_dir: vec3f,
+  inv_m: vec4f,
+  behind: bool,
+  is_diffuse: bool
+) -> f32 {
+  let cz = dot(d_center, normal);
+  let rz = dot(right_half, normal);
+  let uz = dot(up_half, normal);
+  let n_span = abs(rz) + abs(uz);
+  if (cz + n_span <= 0.0) {
+    return 0.0;
+  }
+  var qc = d_center;
+  var qr = right_half;
+  var qu = up_half;
+  var vz_axis = normal;
+  var all_upper = cz >= n_span;
+  if (!is_diffuse) {
+    let t1 = ltc_build_view_tangent(normal, view_dir);
+    let t2 = cross(normal, t1);
+    let cx = dot(d_center, t1);
+    let rx = dot(right_half, t1);
+    let ux = dot(up_half, t1);
+    let qcz = inv_m.z * cx + inv_m.w * cz;
+    let qrz = inv_m.z * rx + inv_m.w * rz;
+    let quz = inv_m.z * ux + inv_m.w * uz;
+    let z_span = abs(qrz) + abs(quz);
+    if (qcz + z_span <= 0.0) {
+      return 0.0;
+    }
+    qc = vec3f(inv_m.x * cx + inv_m.y * cz, dot(d_center, t2), qcz);
+    qr = vec3f(inv_m.x * rx + inv_m.y * rz, dot(right_half, t2), qrz);
+    qu = vec3f(inv_m.x * ux + inv_m.y * uz, dot(up_half, t2), quz);
+    vz_axis = vec3f(0.0, 0.0, 1.0);
+    all_upper = qcz >= z_span;
+  }
+  let u0 = ltc_unit(qc - qr - qu);
+  let u1 = ltc_unit(qc + qr - qu);
+  let u2 = ltc_unit(qc + qr + qu);
+  let u3 = ltc_unit(qc - qr + qu);
+  let vsum =
+    ltc_integrate_edge_vec(u0, u1) +
+    ltc_integrate_edge_vec(u1, u2) +
+    ltc_integrate_edge_vec(u2, u3) +
+    ltc_integrate_edge_vec(u3, u0);
+  let vz = dot(vsum, vz_axis);
+  if (all_upper) {
+    return clamp(select(vz, -vz, behind), 0.0, 1.0);
+  }
+  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vz, behind);
 }
 
 fn ltc_eval_quad(v0: vec3f, v1: vec3f, v2: vec3f, v3: vec3f, behind: bool) -> f32 {
@@ -504,8 +600,6 @@ fn ltc_eval_quad(v0: vec3f, v1: vec3f, v2: vec3f, v3: vec3f, behind: bool) -> f3
   return ltc_sphere_cap_form_factor(vsum, behind);
 }
 
-// Exact early-out in transformed LTC cosine space: if all 4 transformed vertices have q.z <= 0,
-// the entire convex quad lies below the LTC cosine horizon and its integral is identically 0.
 fn ltc_eval_spec_quad(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, inv_m: vec4f, behind: bool) -> f32 {
   let q0z = inv_m.z * p0.x + inv_m.w * p0.z;
   let q1z = inv_m.z * p1.x + inv_m.w * p1.z;
@@ -533,55 +627,48 @@ fn re_direct_rect_area_prepared(
 ) {
   let d_center = light_position - geometry.position;
   let behind = dot(d_center, cross(right_half, up_half)) < 0.0;
-
-  let d0 = d_center - right_half - up_half;
-  let d1 = d_center + right_half - up_half;
-  let d2 = d_center + right_half + up_half;
-  let d3 = d_center - right_half + up_half;
-
   let n = geometry.shading_normal;
-  let p0 = vec3f(dot(d0, ctx.t1), dot(d0, ctx.t2), dot(d0, n));
-  let p1 = vec3f(dot(d1, ctx.t1), dot(d1, ctx.t2), dot(d1, n));
-  let p2 = vec3f(dot(d2, ctx.t1), dot(d2, ctx.t2), dot(d2, n));
-  let p3 = vec3f(dot(d3, ctx.t1), dot(d3, ctx.t2), dot(d3, n));
-
-  let base_above = p0.z > 0.0 || p1.z > 0.0 || p2.z > 0.0 || p3.z > 0.0;
-  if (!base_above && (!ctx.has_coat || ctx.same_coat_normal)) {
+  let base_above = (dot(d_center, n) + abs(dot(right_half, n)) + abs(dot(up_half, n))) > 0.0;
+  let has_coat = ltc_ctx_has_coat(ctx);
+  if (!base_above && (!has_coat || ltc_ctx_same_coat_normal(ctx))) {
     return;
   }
 
-  var diff_radiance = vec3f(0.0);
-  var spec_radiance = vec3f(0.0);
+  let need_spec = base_above && ltc_ctx_need_spec_full(ctx);
+  var f_diff = 0.0;
+  var f_spec = 0.0;
   var coat_f_spec = 0.0;
 
-  if (base_above) {
-    let f_diff = ltc_eval_quad(p0, p1, p2, p3, behind);
-    let max_spec_f = max(ctx.spec_fresnel.x, max(ctx.spec_fresnel.y, ctx.spec_fresnel.z));
-    var f_spec = f_diff;
-    if (material.roughness < 0.78 || max_spec_f > 0.06) {
-      f_spec = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.inv_m, behind);
+  let lobe_count = select(2u, 3u, has_coat);
+  for (var lobe = 0u; lobe < lobe_count; lobe++) {
+    if (lobe == 0u && !base_above) {
+      continue;
     }
-    diff_radiance = eff_radiance * material.diffuse * f_diff;
-    spec_radiance = eff_radiance * ctx.spec_fresnel * f_spec;
-    if (ctx.has_coat && ctx.same_coat_normal) {
-      coat_f_spec = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.coat_inv_m, behind);
+    if (lobe == 1u && !need_spec) {
+      f_spec = f_diff;
+      continue;
+    }
+    let ln = select(n, material.coatNormal, lobe == 2u && !ltc_ctx_same_coat_normal(ctx));
+    let inv_m = select(
+      select(ltc_ctx_coat_inv_m(ctx), ltc_ctx_inv_m(ctx), lobe == 1u),
+      vec4f(1.0, 0.0, 0.0, 1.0),
+      lobe == 0u
+    );
+    let val = ltc_eval_rect_world(d_center, right_half, up_half, ln, geometry.view_direction, inv_m, behind, lobe == 0u);
+    if (lobe == 0u) {
+      f_diff = val;
+    } else if (lobe == 1u) {
+      f_spec = val;
+    } else {
+      coat_f_spec = val;
     }
   }
 
-  if (ctx.has_coat && !ctx.same_coat_normal) {
-    let cn = material.coatNormal;
-    let c0 = vec3f(dot(d0, ctx.ct1), dot(d0, ctx.ct2), dot(d0, cn));
-    let c1 = vec3f(dot(d1, ctx.ct1), dot(d1, ctx.ct2), dot(d1, cn));
-    let c2 = vec3f(dot(d2, ctx.ct1), dot(d2, ctx.ct2), dot(d2, cn));
-    let c3 = vec3f(dot(d3, ctx.ct1), dot(d3, ctx.ct2), dot(d3, cn));
-    if (c0.z > 0.0 || c1.z > 0.0 || c2.z > 0.0 || c3.z > 0.0) {
-      coat_f_spec = ltc_eval_spec_quad(c0, c1, c2, c3, ctx.coat_inv_m, behind);
-    }
-  }
-
-  let coat_radiance = select(vec3f(0.0), eff_radiance * (ctx.coat_fresnel * coat_f_spec), ctx.has_coat);
-  let total_diff = diff_radiance * ctx.base_attenuation;
-  let total_spec = spec_radiance * ctx.base_attenuation + coat_radiance;
+  let spec_fresnel = ltc_ctx_spec_fresnel(ctx);
+  let base_atten = ltc_ctx_base_attenuation(ctx);
+  let coat_radiance = select(vec3f(0.0), eff_radiance * (ltc_ctx_coat_fresnel(ctx) * coat_f_spec), has_coat);
+  let total_diff = eff_radiance * material.diffuse * (f_diff * base_atten);
+  let total_spec = eff_radiance * spec_fresnel * (f_spec * base_atten) + coat_radiance;
   let contribution = total_diff + total_spec;
   if (!all(vec3<bool>(
     finite_f32(contribution.x),

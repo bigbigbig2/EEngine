@@ -231,6 +231,7 @@ export type CompiledFrameGraphResourceDump = {
   readonly imported: boolean;
   readonly binding?: string;
   readonly transient: boolean;
+  readonly aliasSlot?: number;
   readonly firstUsePass?: number;
   readonly lastUsePass?: number;
   readonly logicalBytes?: number;
@@ -589,16 +590,33 @@ export class FrameGraphResourceManager {
           usage,
           mipLevelCount: Math.max(1, descriptor.mipLevelCount ?? 1),
         };
-        const localIndex = this.availableTextures.findIndex(
-          (candidate) =>
-            candidate.width === textureDescriptor.width &&
-            candidate.height === textureDescriptor.height &&
-            candidate.depthOrArrayLayers === textureDescriptor.depthOrArrayLayers &&
-            candidate.dimension === textureDescriptor.dimension &&
-            candidate.format === textureDescriptor.format &&
-            candidate.usage === textureDescriptor.usage &&
-            candidate.mipLevelCount === textureDescriptor.mipLevelCount,
-        );
+        let localIndex = -1;
+        let bestExtraBits = Number.MAX_SAFE_INTEGER;
+        for (let i = 0; i < this.availableTextures.length; i++) {
+          const candidate = this.availableTextures[i]!;
+          if (
+            candidate.width !== textureDescriptor.width ||
+            candidate.height !== textureDescriptor.height ||
+            candidate.depthOrArrayLayers !== textureDescriptor.depthOrArrayLayers ||
+            candidate.dimension !== textureDescriptor.dimension ||
+            candidate.format !== textureDescriptor.format ||
+            candidate.mipLevelCount !== textureDescriptor.mipLevelCount
+          ) {
+            continue;
+          }
+          if ((candidate.usage & textureDescriptor.usage) !== textureDescriptor.usage) {
+            continue;
+          }
+          const extraBits = candidate.usage ^ textureDescriptor.usage;
+          if (extraBits === 0) {
+            localIndex = i;
+            break;
+          }
+          if (extraBits < bestExtraBits) {
+            bestExtraBits = extraBits;
+            localIndex = i;
+          }
+        }
         const context =
           localIndex >= 0
             ? this.availableTextures.splice(localIndex, 1)[0]!
@@ -735,11 +753,18 @@ function compatibleFallback(a: ResourceDescriptor, b: ResourceDescriptor): boole
     );
   }
   if (a.kind === "transient_texture" && b.kind === "transient_texture") {
+    const defaultUsage =
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_SRC |
+      GPUTextureUsage.COPY_DST;
+    const usageA = a.usage ?? defaultUsage;
+    const usageB = b.usage ?? defaultUsage;
     return (
       a.width === b.width &&
       a.height === b.height &&
       a.format === b.format &&
-      a.usage === b.usage &&
+      (usageA & usageB) === usageB &&
       (a.depthOrArrayLayers ?? 1) === (b.depthOrArrayLayers ?? 1) &&
       (a.dimension ?? "2d") === (b.dimension ?? "2d") &&
       (a.mipLevelCount ?? 1) === (b.mipLevelCount ?? 1)
@@ -1170,6 +1195,7 @@ export class FrameGraph {
         this.liveImports.push({ entry, binding });
       }
     }
+    this.planTransientTextureAliasing();
     this.__compiled = new CompiledFrameGraph(this);
     const bindingSlots = new Set(this.__imported_bindings.values());
     for (const pass of this.__pass_nodes) {
@@ -1181,6 +1207,98 @@ export class FrameGraph {
       binding.releaseInitial();
     }
     return this.__compiled;
+  }
+
+  private planTransientTextureAliasing(): void {
+    const schedule = new Map<number, number>();
+    for (let i = 0; i < this.__execution_order.length; i++) {
+      schedule.set(this.__execution_order[i]!.id, i);
+    }
+    const defaultTextureUsage =
+      typeof GPUTextureUsage !== "undefined"
+        ? GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC |
+          GPUTextureUsage.COPY_DST
+        : 0x10 | 0x04 | 0x01 | 0x02;
+    const TRANSIENT_ATTACHMENT_BIT = 0x20;
+    type TextureInterval = {
+      entry: ResourceEntry;
+      descriptor: Extract<ResourceDescriptor, { kind: "transient_texture" }>;
+      first: number;
+      last: number;
+      usage: number;
+    };
+    const groups = new Map<string, TextureInterval[]>();
+    for (const entry of this.liveTransients) {
+      const desc = entry.resource_descriptor;
+      if (!desc || desc.kind !== "transient_texture" || entry.producer === null || entry.last === null) {
+        continue;
+      }
+      const first = schedule.get(entry.producer.id);
+      const last = schedule.get(entry.last.id);
+      if (first === undefined || last === undefined) {
+        continue;
+      }
+      const w = Math.max(1, desc.width | 0);
+      const h = Math.max(1, desc.height | 0);
+      const d = Math.max(1, desc.depthOrArrayLayers ?? 1);
+      const dim = desc.dimension ?? "2d";
+      const mips = Math.max(1, desc.mipLevelCount ?? 1);
+      const usage = desc.usage ?? defaultTextureUsage;
+      const key =
+        (usage & TRANSIENT_ATTACHMENT_BIT) !== 0
+          ? `ta|${entry.resource_id}`
+          : `${w}x${h}x${d}|${dim}|${desc.format}|${mips}`;
+      let list = groups.get(key);
+      if (list === undefined) {
+        list = [];
+        groups.set(key, list);
+      }
+      list.push({ entry, descriptor: desc, first, last, usage });
+    }
+
+    let nextAliasSlot = 0;
+    for (const intervals of groups.values()) {
+      intervals.sort((a, b) => (a.first !== b.first ? a.first - b.first : a.last - b.last));
+      const slots: Array<{ slotId: number; end: number; unionUsage: number; members: TextureInterval[] }> = [];
+      for (const interval of intervals) {
+        let assigned: (typeof slots)[number] | undefined;
+        for (let i = 0; i < slots.length; i++) {
+          const slot = slots[i]!;
+          if (slot.end < interval.first) {
+            assigned = slot;
+            break;
+          }
+        }
+        if (assigned === undefined) {
+          assigned = {
+            slotId: nextAliasSlot++,
+            end: interval.last,
+            unionUsage: interval.usage,
+            members: [interval],
+          };
+          slots.push(assigned);
+        } else {
+          assigned.end = interval.last;
+          assigned.unionUsage |= interval.usage;
+          assigned.members.push(interval);
+        }
+      }
+      for (const slot of slots) {
+        for (const member of slot.members) {
+          member.entry.alias_slot = slot.slotId;
+          if (slot.members.length > 1 && slot.unionUsage !== member.usage) {
+            member.entry.aliased_descriptor = {
+              ...member.descriptor,
+              usage: slot.unionUsage,
+            };
+          } else {
+            member.entry.aliased_descriptor = null;
+          }
+        }
+      }
+    }
   }
 
   private transientByteEvidence(): Pick<FrameGraphEvidence,
@@ -1280,7 +1398,7 @@ export class FrameGraph {
       }
       for (const pass of this.__execution_order) {
         for (const entry of pass.acquire_before) {
-          entry.resource = rm.get(entry.resource_descriptor);
+          entry.resource = rm.get(entry.aliased_descriptor ?? entry.resource_descriptor);
           this.acquired.add(entry);
         }
         const resources = pass.resources!;
@@ -1526,6 +1644,7 @@ export class FrameGraph {
         name: names.get(logicalSlot) ?? `resource-${logicalSlot}`,
         imported: entry.imported,
         transient: isTransientEntry(entry),
+        ...(entry.alias_slot === undefined ? {} : { aliasSlot: entry.alias_slot }),
         ...(binding === undefined ? {} : { binding: binding.name }),
         ...(use === undefined
           ? {}

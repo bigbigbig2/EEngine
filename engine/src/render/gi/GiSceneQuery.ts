@@ -528,7 +528,8 @@ export class GiSceneQuery extends GiGpuOwner {
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
     if (indirectDispatch !== undefined) {
-      pass.dispatchWorkgroupsIndirect(indirectDispatch, useCache ? indirectOffset : uncachedIndirectOffset);
+      const wgSize = useCache ? GI_SCENE_QUERY_WORKGROUP : GI_SCENE_QUERY_UNCACHED_WORKGROUP;
+      pass.dispatchWorkgroupsIndirect(indirectDispatch, wgSize === 1 ? uncachedIndirectOffset : indirectOffset);
     } else {
       pass.dispatchWorkgroups(groups);
     }

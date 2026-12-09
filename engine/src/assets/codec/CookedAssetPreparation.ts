@@ -1152,12 +1152,12 @@ export class CookedAssetPreparation {
       if (
         task.plane.mode === "virtual" &&
         task.item.kind === "image" &&
-        task.item.decodedBytes * 2 <= 8 * MiB &&
+        task.item.decodedBytes * 2 <= 16 * MiB &&
         this.#credit.evidence().waiting === 0
       ) {
         const bytes = task.item.decodedBytes * 2;
         for (const [key, prior] of this.#decodedImages) {
-          if (this.#decodedImageBytes + bytes <= 8 * MiB) break;
+          if (this.#decodedImageBytes + bytes <= 32 * MiB) break;
           this.#decodedImages.delete(key);
           this.#decodedImageBytes -= prior.bytes;
           prior.lease.close();
@@ -1172,7 +1172,7 @@ export class CookedAssetPreparation {
           lease: lease.retain(),
           bytes,
           session,
-          expires: performance.now() + 5000,
+          expires: performance.now() + 10000,
         });
         this.#decodedImageBytes += bytes;
         this.#expireDecodedImages();

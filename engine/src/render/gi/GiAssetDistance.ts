@@ -32,6 +32,7 @@ export interface GiWorldSdfAssetDirectory {
   readonly rows: number;
   readonly mip0FallbackRows: number;
   readonly bytes: number;
+  markRetired?(): void;
   destroy(): void;
 }
 
@@ -43,7 +44,7 @@ export interface GiWorldSdfAssetDirectory {
  * instances. */
 export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   products: readonly { product: VirtualGeometryResidency; lease: GeometryQueryGeometryLease }[], maximumBytes: number,
-  signal?: AbortSignal, accounting?: ResourceAccounting): Promise<GiWorldSdfAssetDirectory> {
+  signal?: AbortSignal, accounting?: ResourceAccounting, coarseColdStart = false): Promise<GiWorldSdfAssetDirectory> {
   type CompactedMip = {
     readonly indexWord: number;
     readonly pageWord: number;
@@ -182,7 +183,7 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   for (const { source, lease } of opened) {
     const minH = sourceMinBrixel.get(source) ?? 1;
     for (const [local, demand] of lease.cut.assets.entries()) {
-      if (!demand.active || demand.domain !== null) {
+      if (!demand.active) {
         continue;
       }
       const asset = source.section.assets[local];
@@ -199,6 +200,16 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   }
   // Phase 2: admit mip 0 (fine) prioritizing auto-coarsened architectural assets (whose mip 2 is
   // 4x coarser than world voxelSize) before un-coarsened props (whose mip 2 already matches 0.4m).
+  // On Gen 1 ("coarse") cold-start of large multi-asset worlds (> 4 MiB mip 0 bricks, e.g. Warehouse/Bistro),
+  // publish mip 2 immediately so GI lights up within seconds, then Gen 2 ("fine") upgrades mip 0 in background.
+  let estimatedMip0Bytes = 0;
+  if (coarseColdStart) {
+    for (const entry of staged) {
+      const count0 = entry.source.section.assets[entry.local]?.brickCount[0] ?? 0;
+      estimatedMip0Bytes += count0 * MESH_SDF_BRICK_BYTES_V1;
+    }
+  }
+  const deferMip0 = coarseColdStart && estimatedMip0Bytes > 4 * 1024 * 1024;
   const mip0Order = staged.map((_, idx) => idx);
   mip0Order.sort((a, b) => {
     const ca = staged[a]!.coarsenRatio > 1.25 ? staged[a]!.coarsenRatio : 0;
@@ -208,7 +219,7 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   let mip0FallbackRows = 0;
   for (const idx of mip0Order) {
     const entry = staged[idx]!;
-    const mip0 = takeCompacted(entry.source, entry.local, 0);
+    const mip0 = deferMip0 ? null : takeCompacted(entry.source, entry.local, 0);
     entry.mip0 = mip0;
     if (mip0 === null && entry.mip2 !== null) {
       mip0FallbackRows++;
@@ -295,8 +306,24 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
       }
     });
     await Promise.all(workers);
-    return { directory, index, pages, rows: rows.length, mip0FallbackRows, bytes: directory.size + index.size + pages.size,
-      destroy: release };
+    const markRetired = (): void => {
+      if (destroyed) {
+        return;
+      }
+      for (const handle of handles) {
+        accounting?.setRetired(handle, true);
+      }
+    };
+    return {
+      directory,
+      index,
+      pages,
+      rows: rows.length,
+      mip0FallbackRows,
+      bytes: directory.size + index.size + pages.size,
+      markRetired,
+      destroy: release
+    };
   } catch (error) {
     release();
     throw error;

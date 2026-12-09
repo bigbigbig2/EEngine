@@ -118,17 +118,13 @@ fn prepare_direct_physical_sphere(
     1.0
   );
   let ms_comp = vec3f(1.0) + material.specularF0 * (1.0 / ms_e - 1.0);
-  let specular = BRDF_GGX(
-    no_l,
-    no_v,
-    no_h * no_h,
-    vo_h,
-    material.specularF0,
-    material.specularF90,
-    spec_alpha
-  ) * material.energyCompensation * ms_comp * spec_norm;
-  // Filament Standard profile uses Lambert for the direct diffuse lobe.
-  let diffuse = material.diffuse;
+  let direct_fresnel = F_Schlick(material.specularF0, material.specularF90, vo_h);
+  let specular = direct_fresnel *
+    V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) *
+    D_GGX(spec_alpha * spec_alpha, no_h * no_h) *
+    material.energyCompensation * ms_comp * spec_norm;
+  // Energy-conserving dielectric diffuse: attenuate transmitted radiance by (1 - F(V.H)).
+  let diffuse = material.diffuse * clamp(vec3f(1.0) - direct_fresnel, vec3f(0.0), vec3f(1.0));
   let translucency = material.translucency * material.translucencyWeight;
   let thickness = saturate(material.subsurfaceThickness);
   let has_subsurface = material.translucencyWeight > 0.0 && any(translucency > vec3f(0.0));

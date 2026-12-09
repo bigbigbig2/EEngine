@@ -115,6 +115,18 @@ export function logCToLinear(x: number): number {
   return Math.max(0, (10 ** ((x - 0.386036) / 0.244161) - 0.047996) / 5.555556);
 }
 
+/** LogC value at linear 0.0 (~0.06403766); remapping display LUT [LOGC_BLACK, 1] -> [0, 1] reclaims dark texels 0..1. */
+export const DISPLAY_LUT_LOGC_BLACK = linearToLogC(0);
+
+export function linearToDisplayLutCoord(x: number): number {
+  return clamp01((linearToLogC(x) - DISPLAY_LUT_LOGC_BLACK) / (1 - DISPLAY_LUT_LOGC_BLACK));
+}
+
+export function displayLutCoordToLinear(u: number): number {
+  const logC = DISPLAY_LUT_LOGC_BLACK + clamp01(u) * (1 - DISPLAY_LUT_LOGC_BLACK);
+  return logCToLinear(logC);
+}
+
 function whiteBalance(temperature: number, tint: number): Mat3 {
   if (temperature === 0 && tint === 0) {
     return IDENTITY;
@@ -157,32 +169,48 @@ function ictcpToRec2020(v: Rgb): Rgb {
   ];
 }
 
-/** Filament GT7 target in scene-linear Rec.2020; peak is relative to 100 nits. */
-function gt7Rec2020(v: Rgb, peak: number): Rgb {
-  const k = (0.444 - 1) / (0.25 - 1);
-  const ka = peak * (0.444 + k);
-  const kb = -peak * k * Math.exp(0.444 / k);
-  const kc = -1 / (k * peak);
+/**
+ * Asymptotic C1-continuous GT7-inspired tone mapper in scene-linear Rec.2020.
+ * `peak` and `paperWhite` are in 100-nit units (e.g. SDR: 2.5 / 2.5; HDR 1000 nit: 10.0 / 2.5).
+ * Anchoring the subtle filmic toe to `paperWhite` preserves identical shadow/midtone contrast across SDR and HDR,
+ * while the generalized rational shoulder asymptotes smoothly to `peak` (6+ stops of highlight roll-off with zero
+ * premature flat clipping at 1.47x white) and preserves hue via ICtCp highlight desaturation.
+ */
+function gt7Rec2020(v: Rgb, peak: number, paperWhite: number): Rgb {
+  const s0 = 0.30 * peak;
+  const d = Math.max(peak - s0, 1e-4);
+  const toeEnd = Math.min(0.26 * paperWhite, s0);
+  const toePower = 1.15;
+  const shoulderPower = 1.2;
+  const invShoulderPower = 1 / shoulderPower;
   const skewed = map(v, (x) => {
     if (x <= 0) {
       return 0;
     }
-    if (x >= 0.444 * peak) {
-      return ka + kb * Math.exp(x * kc);
+    if (x >= s0) {
+      const u = (x - s0) / d;
+      return s0 + d * (u / (1 + u ** shoulderPower) ** invShoulderPower);
     }
-    const w = smoothstep(0, 0.538, x);
-    return mix(0.538 * (x / 0.538) ** 1.28, x, w);
+    if (x < toeEnd && toeEnd > 1e-5) {
+      const w = smoothstep(0, toeEnd, x);
+      return mix(toeEnd * (x / toeEnd) ** toePower, x, w);
+    }
+    return x;
   });
   const original = rec2020ToIctcp(v);
   const mapped = rec2020ToIctcp(skewed);
-  const fade = 1 - smoothstep(0.98, 1.16, original[0] / pqEncode(peak * 100));
+  const fade = 1 - smoothstep(0.95, 1.22, original[0] / pqEncode(peak * 100));
   const chromatic = ictcpToRec2020([mapped[0], original[1] * fade, original[2] * fade]);
   return map(skewed, (x, i) => Math.min(peak, mix(x, chromatic[i]!, 0.6)));
 }
 
-/** Filament GT7 SDR target: 250 nits, paper-white correction, ICtCp chroma fade. */
+/**
+ * Filament GT7 SDR target: 250-nit paper white calibrated to photographic scene-linear units
+ * (middle gray 0.18 -> sRGB ~117/255, diffuse white 1.0 -> sRGB ~217/255, smooth asymptotic roll-off past 16.0).
+ */
 export function gt7SdrRec2020(v: Rgb): Rgb {
-  return map(gt7Rec2020(v, 2.5), (x) => x / 2.5);
+  const scaled: Rgb = [v[0] * 2.5, v[1] * 2.5, v[2] * 2.5];
+  return map(gt7Rec2020(scaled, 2.5, 2.5), (x) => x / 2.5);
 }
 
 function agxDefaultContrastApprox(x: number): number {
@@ -505,9 +533,11 @@ export function gradeHdrP3(input: Rgb, options: SdrGradeOptions = {}): Rgb {
     case "reinhard":
       extendedRec2020 = map(linear, (x) => x / (1 + x / headroom));
       break;
-    default:
-      extendedRec2020 = map(gt7Rec2020(linear, peakRel100), (x) => x / paperRel100);
+    default: {
+      const scaled: Rgb = [linear[0] * paperRel100, linear[1] * paperRel100, linear[2] * paperRel100];
+      extendedRec2020 = map(gt7Rec2020(scaled, peakRel100, paperRel100), (x) => x / paperRel100);
       break;
+    }
   }
 
   // Apply creative sRGB `.cube` 3D LUT via headroom decomposition so HDR highlights > 1.0 are preserved.
@@ -615,9 +645,9 @@ export function buildSdrDisplayLut(size: number, options: SdrGradeOptions = {}):
     for (let g = 0; g < size; g++) {
       for (let r = 0; r < size; r++) {
         const linear: Rgb = [
-          logCToLinear(r / (size - 1)),
-          logCToLinear(g / (size - 1)),
-          logCToLinear(b / (size - 1))
+          displayLutCoordToLinear(r / (size - 1)),
+          displayLutCoordToLinear(g / (size - 1)),
+          displayLutCoordToLinear(b / (size - 1))
         ];
         const graded = mul(REC2020_TO_SRGB, gradeSdrRec2020(linear, options));
         for (const c of graded) {
@@ -641,9 +671,9 @@ export function buildHdrDisplayLut(size: number, options: SdrGradeOptions = {}):
     for (let g = 0; g < size; g++) {
       for (let r = 0; r < size; r++) {
         const linear: Rgb = [
-          logCToLinear(r / (size - 1)),
-          logCToLinear(g / (size - 1)),
-          logCToLinear(b / (size - 1))
+          displayLutCoordToLinear(r / (size - 1)),
+          displayLutCoordToLinear(g / (size - 1)),
+          displayLutCoordToLinear(b / (size - 1))
         ];
         for (const value of gradeHdrP3(linear, options)) {
           data[out++] = floatToHalf(value);

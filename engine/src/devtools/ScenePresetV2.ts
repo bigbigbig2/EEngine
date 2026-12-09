@@ -31,6 +31,7 @@ import type { Mesh } from "../scene/Mesh.js";
 export type Vec3Tuple = readonly [number, number, number];
 
 export interface OrbitControlsLike {
+  enabled?: boolean;
   target: { x: number; y: number; z: number; set(x: number, y: number, z: number): unknown };
   enableDamping: boolean;
   dampingFactor: number;
@@ -39,10 +40,13 @@ export interface OrbitControlsLike {
 }
 
 export interface FirstPersonControlsLike {
+  enabled?: boolean;
   movementSpeed: number;
   lookSpeed: number;
   dampingFactor: number;
   autoForward: boolean;
+  setOrientation?: () => void;
+  stop?: () => void;
 }
 
 export type CameraControlsLike = OrbitControlsLike | FirstPersonControlsLike;
@@ -574,7 +578,7 @@ export function applyCameraPose(
     camera.lookAt({ x: pose.target[0], y: pose.target[1], z: pose.target[2] });
     if (controls && "target" in controls) {
       controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
-      if (cut && typeof controls.update === "function") {
+      if (typeof controls.update === "function") {
         const prevDamping = controls.enableDamping;
         controls.enableDamping = false;
         try {
@@ -583,11 +587,23 @@ export function applyCameraPose(
           controls.enableDamping = prevDamping;
         }
       }
+    } else if (controls && typeof controls.setOrientation === "function") {
+      if (cut && typeof controls.stop === "function") {
+        controls.stop();
+      }
+      controls.setOrientation();
     }
   }
   camera.update();
   if (cut) {
     renderer?.invalidateTemporalHistory();
+    if (renderer?.autoExposureEnabled) {
+      try {
+        renderer.resetExposure();
+      } catch {
+        // View may not have rendered its first frame yet.
+      }
+    }
   }
 }
 
@@ -880,8 +896,11 @@ export function applyScenePresetV2(
       if (pe.optical) {
         dest.setOpticalProfile(pe.optical);
       }
-      if (pe.lightingDiagnostic !== undefined) {
-        dest.setLightingDiagnostic(pe.lightingDiagnostic);
+      if (pe.lightingDiagnostic !== undefined || pe.aerialPerspectiveEnabled !== undefined) {
+        dest.setLightingDiagnostic(
+          pe.lightingDiagnostic ?? dest.lightingDiagnostic,
+          pe.aerialPerspectiveEnabled ?? dest.aerialPerspectiveEnabled
+        );
       }
     }
     if (envBlock.volumetrics && scene.volumetrics) {

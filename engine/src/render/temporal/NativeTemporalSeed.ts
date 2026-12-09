@@ -148,6 +148,11 @@ export class NativeTemporalSeed {
     return this.active?.identities[this.readIndex] ?? null;
   }
 
+  /** Read-only GPU handle to the current TemporalSeed view uniform buffer for cold diagnostics. */
+  oracleViewBuffer(): GPUBuffer | null {
+    return this.viewBuffer;
+  }
+
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting,

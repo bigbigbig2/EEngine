@@ -7,7 +7,7 @@
 // (anchor A3), against rays with a known exact first intersection.
 import assert from "node:assert/strict";
 import {
-  GI_WORLD_TRACE_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP,
+  GI_WORLD_TRACE_BATCH_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP,
 } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 import {
   GI_WORLD_SDF_TABLE_DIM,
@@ -159,7 +159,7 @@ export async function runGiSdfTraceGpu(device) {
     const hitBuffer = device.createBuffer({ label: "hits", size: hitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const readback = device.createBuffer({ label: "hits readback", size: hitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
 
-    const module = device.createShaderModule({ label: "gi world trace", code: GI_WORLD_TRACE_WGSL });
+    const module = device.createShaderModule({ label: "gi world trace", code: GI_WORLD_TRACE_BATCH_WGSL });
     const pipeline = await device.createComputePipelineAsync({ label: "gi world trace batch", layout: "auto",
       compute: { module, entryPoint: "gi_world_trace_batch" } });
     const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [

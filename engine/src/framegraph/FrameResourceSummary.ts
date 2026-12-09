@@ -12,6 +12,9 @@ export interface FrameResourceSummary {
   readonly liveTransient: number;
   readonly liveTransientTextures: number;
   readonly liveTransientBuffers: number;
+  /** Distinct physical transient texture slots after compile-time lifetime aliasing. */
+  readonly physicalTransientTextures: number;
+  readonly transientTextureAliasingPct: number;
   readonly culledResources: number;
 }
 
@@ -28,6 +31,8 @@ export function summarizeFrameGraphResources(graph: CompiledFrameGraph): FrameRe
   let liveTransientTextures = 0;
   let liveTransientBuffers = 0;
   let culledResources = 0;
+  const physicalTextureSlots = new Set<number>();
+  let unslottedLiveTransientTextures = 0;
   for (const resource of dump.resources) {
     const live = resource.firstUsePass !== undefined;
     const description = resource.description ?? "";
@@ -42,10 +47,22 @@ export function summarizeFrameGraphResources(graph: CompiledFrameGraph): FrameRe
     if (resource.imported) liveImported++;
     if (resource.transient) {
       liveTransient++;
-      if (description.includes("transient_texture")) liveTransientTextures++;
+      if (description.includes("transient_texture")) {
+        liveTransientTextures++;
+        if (resource.aliasSlot !== undefined) {
+          physicalTextureSlots.add(resource.aliasSlot);
+        } else {
+          unslottedLiveTransientTextures++;
+        }
+      }
       if (description.includes("transient_buffer")) liveTransientBuffers++;
     }
   }
+  const physicalTransientTextures = physicalTextureSlots.size + unslottedLiveTransientTextures;
+  const transientTextureAliasingPct =
+    liveTransientTextures > 0
+      ? Math.round(((liveTransientTextures - physicalTransientTextures) / liveTransientTextures) * 1000) / 10
+      : 0;
   return Object.freeze({
     imported: dump.resources.filter((resource) => resource.imported).length,
     transient: dump.resources.filter((resource) => resource.transient).length,
@@ -55,6 +72,8 @@ export function summarizeFrameGraphResources(graph: CompiledFrameGraph): FrameRe
     liveTransient,
     liveTransientTextures,
     liveTransientBuffers,
+    physicalTransientTextures,
+    transientTextureAliasingPct,
     culledResources,
   });
 }

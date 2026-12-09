@@ -3,6 +3,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import {
+  NATIVE_TEMPORAL_GROUND_COVER_SENTINEL,
   NATIVE_TEMPORAL_HASHED_COVERAGE_BIT,
   NATIVE_TEMPORAL_IDENTITY_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
@@ -19,6 +20,7 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { fsr3JitterPhaseCount } from "../TemporalJitterController.js";
+import { REC2020_GAMUT_PROJECT_WGSL } from "../../shaders/working_color.js";
 import type { NativeTemporalSeed, NativeTemporalSeedGraphBinder } from "./NativeTemporalSeed.js";
 
 export const NATIVE_TAA_UNIFORM_BYTES = 96;
@@ -110,9 +112,11 @@ fn karis_tonemap(rgb: vec3f) -> vec3f {
 }
 
 fn karis_untonemap(mapped: vec3f) -> vec3f {
-  let clean = max(mapped, vec3f(0.0));
+  let clean = clamp(mapped, vec3f(0.0), vec3f(65503.0 / 65504.0));
   return clean / max(1.0 / 65504.0, 1.0 - max3(clean));
 }
+
+${REC2020_GAMUT_PROJECT_WGSL}
 
 fn rgb_to_ycocg(rgb: vec3f) -> vec3f {
   let y = dot(rgb, vec3f(0.25, 0.5, 0.25));
@@ -217,16 +221,16 @@ const FLAG_THRESHOLD_MASK: u32 = 2u;
 
 var<workgroup> tile_ycocg_depth: array<vec4f, 100>;
 var<workgroup> tile_flags: array<u32, 100>;
-var<workgroup> tile_facts: array<vec4f, 100>;
 
-fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
+fn sample_history_catmull_rom(uv: vec2f, delta_pre_exposure: f32) -> vec4f {
   let res = vec2f(params.output_resolution);
   let sample_pos = uv * res;
-  // Static camera / zero-motion bit-exact 1-tap fast path (saves 4 bilinear taps + zero resampling drift).
+  // Static camera / zero-motion bit-exact 1-tap fast path (tolerates float32 reverse-Z round-trip < 0.015 px).
   let nearest = floor(sample_pos) + vec2f(0.5);
-  if (all(abs(sample_pos - nearest) < vec2f(2e-3))) {
+  if (all(abs(sample_pos - nearest) < vec2f(1.5e-2))) {
     let exact = clamp(vec2i(floor(sample_pos)), vec2i(0), vec2i(params.output_resolution) - vec2i(1));
-    return textureLoad(previous_history, exact, 0);
+    let raw_s = textureLoad(previous_history, exact, 0);
+    return vec4f(karis_tonemap(max(raw_s.rgb, vec3f(0.0)) * delta_pre_exposure), clamp(raw_s.a, 0.0, 1.0));
   }
   let tex_pos1 = floor(sample_pos - vec2f(0.5)) + vec2f(0.5);
   let f = sample_pos - tex_pos1;
@@ -255,19 +259,47 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let s3 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos3.x, tex_pos12.y), 0.0);
   let s4 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos12.x, tex_pos3.y), 0.0);
 
+  // Filter in Karis perceptual domain so bright HDR highlights never ring negative lobes or
+  // overshoot toward the 1/(1-m) singularity during inverse tonemap.
+  let t0 = karis_tonemap(max(s0.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t1 = karis_tonemap(max(s1.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t2 = karis_tonemap(max(s2.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t3 = karis_tonemap(max(s3.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t4 = karis_tonemap(max(s4.rgb, vec3f(0.0)) * delta_pre_exposure);
+
   let weight_sum = max(k0 + k1 + k2 + k3 + k4, 1e-6);
-  let raw = (k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3 + k4 * s4) / weight_sum;
-  let ring_min = min(min(min(s0, s1), min(s2, s3)), s4);
-  let ring_max = max(max(max(s0, s1), max(s2, s3)), s4);
-  // Preserve Catmull-Rom negative-lobe sharpness (+-12.5% bounded span) to eliminate generational
-  // resampling blur on thin struts/siding during pans; downstream YCoCg box9 clip prevents ringing.
-  let rgb_margin = (ring_max.rgb - ring_min.rgb) * 0.125;
-  let safe_rgb = clamp(raw.rgb, max(ring_min.rgb - rgb_margin, vec3f(0.0)), ring_max.rgb + rgb_margin);
-  return vec4f(safe_rgb, clamp(raw.a, ring_min.a, ring_max.a));
+  let raw_rgb = (k0 * t0 + k1 * t1 + k2 * t2 + k3 * t3 + k4 * t4) / weight_sum;
+  let raw_a = (k0 * s0.a + k1 * s1.a + k2 * s2.a + k3 * s3.a + k4 * s4.a) / weight_sum;
+  let ring_min = min(min(min(t0, t1), min(t2, t3)), t4);
+  let ring_max = max(max(max(t0, t1), max(t2, t3)), t4);
+  let a_min = min(min(min(s0.a, s1.a), min(s2.a, s3.a)), s4.a);
+  let a_max = max(max(max(s0.a, s1.a), max(s2.a, s3.a)), s4.a);
+  let rgb_margin = (ring_max - ring_min) * 0.125;
+  // Preserve dark negative-lobe sharpness while strictly capping upper bound at ring_max (zero firefly overshoot).
+  let safe_rgb = clamp(raw_rgb, max(ring_min - rgb_margin, vec3f(0.0)), ring_max);
+  return vec4f(safe_rgb, clamp(raw_a, a_min, a_max));
 }
 
 fn clamp_pixel(p: vec2i) -> vec2i {
   return clamp(p, vec2i(0), vec2i(params.resolution) - vec2i(1));
+}
+
+fn decode_tile_flags(facts: vec4f) -> u32 {
+  var flags = 0u;
+  if (params.inline_classify != 0u) {
+    if (facts.z > 0.25 && facts.z < 0.75) {
+      flags |= FLAG_HASHED_ALPHA;
+    }
+    if (facts.z > 0.75) {
+      flags |= FLAG_THRESHOLD_MASK;
+    }
+  } else {
+    let mask_bits = u32(round(facts.w * 255.0));
+    if ((mask_bits & ${NATIVE_TEMPORAL_HASHED_COVERAGE_BIT}u) != 0u) {
+      flags |= FLAG_HASHED_ALPHA;
+    }
+  }
+  return flags;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -278,33 +310,45 @@ fn main(
   @builtin(local_invocation_index) local_index: u32
 ) {
   let tile_origin = vec2i(group_id.xy * 8u) - vec2i(TILE_BORDER);
-  for (var idx = local_index; idx < TILE_COUNT; idx += 64u) {
-    let offset = vec2i(i32(idx % TILE_DIM), i32(idx / TILE_DIM));
-    let sample_coord = clamp_pixel(tile_origin + offset);
-    let raw_hdr = textureLoad(input_color, sample_coord, 0).rgb;
-    let safe_hdr = select(vec3f(0.0), clamp(raw_hdr, vec3f(0.0), vec3f(65504.0)), all(abs(raw_hdr) <= vec3f(3.402823e38)));
-    let ycocg = rgb_to_ycocg(karis_tonemap(safe_hdr));
-    let depth = textureLoad(input_depth, sample_coord, 0);
-    let facts = textureLoad(response_or_mask, sample_coord, 0);
+  let pixel = vec2i(global_id.xy);
+  let local_center = vec2i(local_id.xy) + vec2i(TILE_BORDER);
+  let center_idx = u32(local_center.y) * TILE_DIM + u32(local_center.x);
+  // Load 8x8 interior directly per thread (retaining center_facts in register — eliminates 64 duplicate
+  // response_or_mask loads without any LDS array!), then lanes 0..35 load the 36 border texels.
+  let own_coord = clamp_pixel(pixel);
+  let own_raw_hdr = textureLoad(input_color, own_coord, 0).rgb;
+  let own_safe_hdr = select(vec3f(0.0), clamp(own_raw_hdr, vec3f(0.0), vec3f(65504.0)), all(abs(own_raw_hdr) <= vec3f(3.402823e38)));
+  let center_depth = textureLoad(input_depth, own_coord, 0);
+  let center_facts = textureLoad(response_or_mask, own_coord, 0);
+  tile_ycocg_depth[center_idx] = vec4f(rgb_to_ycocg(karis_tonemap(own_safe_hdr)), center_depth);
+  tile_flags[center_idx] = decode_tile_flags(center_facts);
 
-    var flags = 0u;
-    if (params.inline_classify != 0u) {
-      if (facts.z > 0.25 && facts.z < 0.75) {
-        flags |= FLAG_HASHED_ALPHA;
-      }
-      if (facts.z > 0.75) {
-        flags |= FLAG_THRESHOLD_MASK;
-      }
+  if (local_index < 36u) {
+    // Map 0..35 onto the 36 perimeter cells of the 10x10 tile:
+    // 0..9: top row (y=0), 10..19: bottom row (y=9), 20..27: left col (x=0, y=1..8), 28..35: right col (x=9, y=1..8).
+    var bx = 0u;
+    var by = 0u;
+    if (local_index < 10u) {
+      bx = local_index;
+      by = 0u;
+    } else if (local_index < 20u) {
+      bx = local_index - 10u;
+      by = 9u;
+    } else if (local_index < 28u) {
+      bx = 0u;
+      by = local_index - 19u;
     } else {
-      let mask_bits = u32(round(facts.w * 255.0));
-      if ((mask_bits & ${NATIVE_TEMPORAL_HASHED_COVERAGE_BIT}u) != 0u) {
-        flags |= FLAG_HASHED_ALPHA;
-      }
+      bx = 9u;
+      by = local_index - 27u;
     }
-
-    tile_ycocg_depth[idx] = vec4f(ycocg, depth);
-    tile_flags[idx] = flags;
-    tile_facts[idx] = facts;
+    let b_idx = by * TILE_DIM + bx;
+    let b_coord = clamp_pixel(tile_origin + vec2i(i32(bx), i32(by)));
+    let b_raw_hdr = textureLoad(input_color, b_coord, 0).rgb;
+    let b_safe_hdr = select(vec3f(0.0), clamp(b_raw_hdr, vec3f(0.0), vec3f(65504.0)), all(abs(b_raw_hdr) <= vec3f(3.402823e38)));
+    let b_depth = textureLoad(input_depth, b_coord, 0);
+    let b_facts = textureLoad(response_or_mask, b_coord, 0);
+    tile_ycocg_depth[b_idx] = vec4f(rgb_to_ycocg(karis_tonemap(b_safe_hdr)), b_depth);
+    tile_flags[b_idx] = decode_tile_flags(b_facts);
   }
   workgroupBarrier();
 
@@ -312,55 +356,21 @@ fn main(
     return;
   }
 
-  let pixel = vec2i(global_id.xy);
   let uv = (vec2f(global_id.xy) + vec2f(0.5)) * params.inv_resolution;
-  let local_center = vec2i(local_id.xy) + vec2i(TILE_BORDER);
-  let center_idx = u32(local_center.y) * TILE_DIM + u32(local_center.x);
-  let center_sample = tile_ycocg_depth[center_idx];
-  let center_ycocg = center_sample.xyz;
-  let center_depth = center_sample.w;
 
-  var box5_min = center_ycocg;
-  var box5_max = center_ycocg;
-  var box9_min = center_ycocg;
-  var box9_max = center_ycocg;
-  var moment1 = vec3f(0.0);
-  var moment2 = vec3f(0.0);
+  // Phase A: Depth dilation, analytic reprojection, and identity disocclusion ONLY.
+  // Keeping 3x3 color box/moment accumulation strictly in Phase B eliminates 27 overlapping
+  // VGPRs across temporal_reproject_pixel & previous_identity (95 VGPR -> <= 72 VGPR).
   var nearest_depth = center_depth;
   var nearest_offset = vec2i(0);
   var hashed_count = 0u;
   var nearest_leaf_depth = 0.0;
-
-  let wx0 = lanczos2_approx(-1.0 - params.jitter_offset.x);
-  let wx1 = lanczos2_approx(0.0 - params.jitter_offset.x);
-  let wx2 = lanczos2_approx(1.0 - params.jitter_offset.x);
-  let wy0 = lanczos2_approx(-1.0 - params.jitter_offset.y);
-  let wy1 = lanczos2_approx(0.0 - params.jitter_offset.y);
-  let wy2 = lanczos2_approx(1.0 - params.jitter_offset.y);
-  let weights_x = array<f32, 3>(wx0, wx1, wx2);
-  let weights_y = array<f32, 3>(wy0, wy1, wy2);
-
-  var filtered_accum = vec3f(0.0);
-  var filter_weight_sum = 0.0;
-
   for (var dy = -1; dy <= 1; dy++) {
     for (var dx = -1; dx <= 1; dx++) {
       let tile_coord = local_center + vec2i(dx, dy);
       let tile_slot = u32(tile_coord.y) * TILE_DIM + u32(tile_coord.x);
-      let neighbor = tile_ycocg_depth[tile_slot];
-      let sample_ycocg = neighbor.xyz;
-      let sample_depth = neighbor.w;
+      let sample_depth = tile_ycocg_depth[tile_slot].w;
       let sample_flags = tile_flags[tile_slot];
-
-      box9_min = min(box9_min, sample_ycocg);
-      box9_max = max(box9_max, sample_ycocg);
-      if (dx == 0 || dy == 0) {
-        box5_min = min(box5_min, sample_ycocg);
-        box5_max = max(box5_max, sample_ycocg);
-      }
-      moment1 += sample_ycocg;
-      moment2 += sample_ycocg * sample_ycocg;
-
       if (sample_depth > nearest_depth) {
         nearest_depth = sample_depth;
         nearest_offset = vec2i(dx, dy);
@@ -369,195 +379,260 @@ fn main(
         hashed_count += 1u;
         nearest_leaf_depth = max(nearest_leaf_depth, sample_depth);
       }
-
-      let w = weights_x[dx + 1] * weights_y[dy + 1];
-      filtered_accum += sample_ycocg * w;
-      filter_weight_sum += w;
     }
   }
 
-  var filtered_ycocg = center_ycocg;
-  if (abs(filter_weight_sum) > 1e-5) {
-    filtered_ycocg = clamp(filtered_accum / filter_weight_sum, box9_min, box9_max);
-  }
-
-  let curr_id = textureLoad(current_identity, pixel, 0).x;
-  let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
-  let center_facts = tile_facts[center_idx];
-  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
-  var dilated_motion = center_reproj.motion;
-  var motion_valid = center_motion_valid;
-  if (any(nearest_offset != vec2i(0))) {
-    let dilated_pixel = clamp_pixel(pixel + nearest_offset);
-    let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
-    let dilated_uv = (vec2f(dilated_pixel) + vec2f(0.5)) * params.inv_resolution;
-    if (dilated_id == curr_id && center_reproj.has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid) {
-      let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
-      if (inside_unit_uv(dilated_uv - cand_motion)) {
-        dilated_motion = cand_motion;
-        motion_valid = true;
-      }
-    } else {
-      let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
-      if (dilated_reproj.valid) {
-        dilated_motion = dilated_reproj.motion;
-        motion_valid = true;
-      }
-    }
-  }
-  var reactive = clamp(center_facts.x, 0.0, 1.0);
-  var hard_invalid = !motion_valid;
-  var oit_overlay = false;
-
-  if (params.has_transparent_receiver != 0u) {
-    let foreground = textureLoad(transparent_receiver, pixel, 0);
-    if (abs(foreground.w) >= 0.5 && foreground.z > nearest_depth) {
-      oit_overlay = true;
-      dilated_motion = foreground.xy;
-      motion_valid = foreground.w > 0.0;
-      hard_invalid = foreground.w < 0.0;
-    }
-  }
-
-  var transparency = 0.0;
-  if (params.has_transparency_mask != 0u) {
-    transparency = clamp(textureSampleLevel(transparency_mask, linear_clamp, uv, 0.0).x, 0.0, 1.0);
-  }
-
+  var history_uv = uv;
+  var motion_speed_px = 0.0;
+  var raw_react = 0.0;
+  var raw_activity = 0.0;
   var foliage_bernoulli = 0.0;
-  if (
-    !oit_overlay &&
-    transparency <= 0.05 &&
-    hashed_count > 0u &&
-    hashed_count < 9u &&
-    nearest_leaf_depth > 0.0 &&
-    center_depth <= nearest_leaf_depth * 1.02
-  ) {
-    let coverage = f32(hashed_count) * (1.0 / 9.0);
-    foliage_bernoulli = clamp(4.0 * coverage * (1.0 - coverage), 0.0, 1.0);
-  }
+  var hard_invalid = false;
+  {
+    let curr_id = textureLoad(current_identity, pixel, 0).x;
+    let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
+    let center_motion = center_reproj.motion;
+    let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
+    let center_has_rev = center_reproj.has_rev;
+    let center_curr_rev = center_reproj.curr_rev.xyz;
+    var dilated_motion = center_motion;
+    var motion_valid = center_motion_valid;
+    let need_dilated_depth = any(nearest_offset != vec2i(0)) &&
+      abs(nearest_depth - center_depth) > max(center_depth, 1e-6) * 0.01;
+    if (need_dilated_depth) {
+      let dilated_pixel = clamp_pixel(pixel + nearest_offset);
+      let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
+      let dilated_uv = (vec2f(dilated_pixel) + vec2f(0.5)) * params.inv_resolution;
+      var dilated_static = dilated_id == curr_id && center_has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid;
+      if (!dilated_static && dilated_id >= 1u && dilated_id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
+        let d_slot = dilated_id - 1u;
+        if (d_slot < seed_view.rev_control.z && seed_view.rev_control.x + d_slot < arrayLength(&instance_revs)) {
+          let d_flags = instance_revs[seed_view.rev_control.x + d_slot].w;
+          dilated_static = (d_flags & 1u) != 0u && (d_flags & 6u) == 0u;
+        }
+      }
+      if (dilated_static) {
+        let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+        if (inside_unit_uv(dilated_uv - cand_motion)) {
+          dilated_motion = cand_motion;
+          motion_valid = true;
+        }
+      } else {
+        let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
+        if (dilated_reproj.valid) {
+          dilated_motion = dilated_reproj.motion;
+          motion_valid = true;
+        }
+      }
+    }
+    var reactive = clamp(center_facts.x, 0.0, 1.0);
+    hard_invalid = !motion_valid;
+    var oit_overlay = false;
 
-  let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
-  let center_unjittered_motion = select(vec2f(0.0), center_reproj.motion - params.jitter_delta_uv, center_motion_valid);
-  let motion_speed_px = length(unjittered_motion * vec2f(params.resolution));
-  var disocclusion_activity = 0.0;
-  if (params.inline_classify != 0u) {
-    if ((tile_flags[center_idx] & FLAG_THRESHOLD_MASK) != 0u) {
-      let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-      for (var i = 0u; i < 4u; i++) {
-        let neighbor_id = textureLoad(current_identity, clamp_pixel(pixel + cross[i]), 0).x;
-        if (neighbor_id != curr_id) {
+    if (params.has_transparent_receiver != 0u) {
+      let foreground = textureLoad(transparent_receiver, pixel, 0);
+      if (abs(foreground.w) >= 0.5 && foreground.z > nearest_depth) {
+        oit_overlay = true;
+        dilated_motion = foreground.xy;
+        motion_valid = foreground.w > 0.0;
+        hard_invalid = foreground.w < 0.0;
+      }
+    }
+
+    var transparency = 0.0;
+    if (params.has_transparency_mask != 0u) {
+      transparency = clamp(textureSampleLevel(transparency_mask, linear_clamp, uv, 0.0).x, 0.0, 1.0);
+    }
+
+    if (
+      !oit_overlay &&
+      transparency <= 0.05 &&
+      hashed_count > 0u &&
+      hashed_count < 9u &&
+      nearest_leaf_depth > 0.0 &&
+      center_depth <= nearest_leaf_depth * 1.02
+    ) {
+      let coverage = f32(hashed_count) * (1.0 / 9.0);
+      foliage_bernoulli = clamp(4.0 * coverage * (1.0 - coverage), 0.0, 1.0);
+    }
+
+    let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
+    let center_unjittered_motion = select(vec2f(0.0), center_motion - params.jitter_delta_uv, center_motion_valid);
+    motion_speed_px = length(unjittered_motion * vec2f(params.resolution));
+    var disocclusion_activity = 0.0;
+    if (params.inline_classify != 0u) {
+      if ((tile_flags[center_idx] & FLAG_THRESHOLD_MASK) != 0u) {
+        let n_mismatch =
+          textureLoad(current_identity, clamp_pixel(pixel + vec2i(-1, 0)), 0).x != curr_id ||
+          textureLoad(current_identity, clamp_pixel(pixel + vec2i(1, 0)), 0).x != curr_id ||
+          textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, -1)), 0).x != curr_id ||
+          textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, 1)), 0).x != curr_id;
+        if (n_mismatch) {
           reactive = max(reactive, 0.15);
         }
       }
-    }
-    if (motion_valid && params.history_valid != 0u) {
-      let id_prev_uv = uv - center_reproj.motion;
-      if (!inside_unit_uv(id_prev_uv)) {
-        hard_invalid = true;
-      } else {
-        let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
-        let id_base = vec2i(floor(id_coord));
-        var any_instance_match = false;
-        for (var tap = 0u; tap < 4u; tap++) {
-          let tap_coord = clamp_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-          if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
-            any_instance_match = true;
-            break;
-          }
-        }
-        if (!any_instance_match) {
-          // Expand to 3x3 around nearest previous texel so thin 1-px struts/wires/LEDs match across jitter.
+      if (motion_valid && params.history_valid != 0u) {
+        let id_prev_uv = uv - center_motion;
+        if (!inside_unit_uv(id_prev_uv)) {
+          hard_invalid = true;
+        } else {
+          let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
           let id_round = vec2i(round(id_coord));
-          for (var ry = -1; ry <= 1; ry++) {
-            for (var rx = -1; rx <= 1; rx++) {
-              let tap_coord = clamp_pixel(id_round + vec2i(rx, ry));
+          var any_instance_match = textureLoad(previous_identity, clamp_pixel(id_round), 0).x == curr_id;
+          if (!any_instance_match) {
+            let id_base = vec2i(floor(id_coord));
+            for (var tap = 0u; tap < 4u; tap++) {
+              let tap_coord = clamp_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
               if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
                 any_instance_match = true;
                 break;
               }
             }
-            if (any_instance_match) {
-              break;
+          }
+          if (!any_instance_match) {
+            for (var ry = -1; ry <= 1; ry++) {
+              for (var rx = -1; rx <= 1; rx++) {
+                let tap_coord = clamp_pixel(id_round + vec2i(rx, ry));
+                if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+                  any_instance_match = true;
+                  break;
+                }
+              }
+              if (any_instance_match) {
+                break;
+              }
             }
           }
-        }
-        if (any_instance_match) {
-          let curr_full = select(
-            temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
-            vec4u(curr_id, center_reproj.curr_rev.x, center_reproj.curr_rev.y, center_reproj.curr_rev.z),
-            center_reproj.has_rev
-          );
-          let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
-          if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
-            hard_invalid = true;
-          }
-        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
-          // Distinguish broad-background disocclusion (interior pixel surrounded by curr_id)
-          // from thin subpixel foreground features (wires, struts, LEDs) that skipped a jitter phase.
-          // Never hard-wipe thin geometry: YCoCg hull clipping eliminates ghosting while preserving AA.
-          let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-          var same_cross = 0u;
-          for (var ci = 0u; ci < 4u; ci++) {
-            if (textureLoad(current_identity, clamp_pixel(pixel + cross[ci]), 0).x == curr_id) {
-              same_cross += 1u;
+          if (any_instance_match) {
+            let curr_full = select(
+              temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
+              vec4u(curr_id, center_curr_rev.x, center_curr_rev.y, center_curr_rev.z),
+              center_has_rev
+            );
+            let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
+            if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
+              hard_invalid = true;
             }
-          }
-          if (same_cross == 4u) {
-            disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.75;
-          } else {
-            disocclusion_activity = smoothstep(1.0, 12.0, motion_speed_px) * 0.20;
+          } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
+            let same_cross =
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id) +
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(1, 0)), 0).x == curr_id) +
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, -1)), 0).x == curr_id) +
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, 1)), 0).x == curr_id);
+            if (same_cross == 4u && motion_speed_px > 4.0) {
+              hard_invalid = true;
+            } else if (same_cross >= 2u) {
+              disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.85;
+            } else {
+              disocclusion_activity = smoothstep(1.0, 8.0, motion_speed_px) * 0.30;
+            }
           }
         }
       }
-    }
-  } else {
-    if (center_facts.z > 0.5) {
-      hard_invalid = true;
     } else {
-      let mask_bits = u32(round(center_facts.w * 255.0));
-      if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
-        disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.65;
+      if (center_facts.z > 0.5) {
+        hard_invalid = true;
+      } else {
+        let mask_bits = u32(round(center_facts.w * 255.0));
+        if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
+          disocclusion_activity = smoothstep(0.5, 3.5, motion_speed_px) * 0.85;
+        }
       }
     }
+    history_uv = uv - unjittered_motion;
+    let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.resolution));
+    let motion_divergence = smoothstep(4.0, 24.0, motion_div_px) * 0.45;
+    raw_react = max(reactive, transparency);
+    raw_activity = max(raw_react, max(motion_divergence, disocclusion_activity));
   }
 
-  let history_uv = uv - unjittered_motion;
+  // Phase B1: Sample Catmull-Rom history BEFORE the 3x3 LDS color loop so 5-tap history temps
+  // (s0..s4, t0..t4 ~35 VGPRs) die completely before box5/box9/moment1/moment2 (~24 VGPRs) go live!
+  let has_history = params.history_valid != 0u && !hard_invalid && inside_unit_uv(history_uv);
+  var history_ycocg = vec3f(0.0);
+  var prev_samples = 0.0;
+  if (has_history) {
+    let cur_exp = pre_exposure[0];
+    let pri_exp = prior_exposure[0];
+    let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
+    let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
+    let history_sample = sample_history_catmull_rom(history_uv, delta_pre_exposure);
+    history_ycocg = rgb_to_ycocg(history_sample.rgb);
+    prev_samples = clamp(history_sample.a, 0.0, 1.0) * 64.0;
+  }
 
-  if (params.history_valid == 0u || hard_invalid || !inside_unit_uv(history_uv)) {
-    let reset_rgb = clamp(karis_untonemap(ycocg_to_rgb(filtered_ycocg)), vec3f(0.0), vec3f(65504.0));
+  // Phase B2: 3x3 LDS color filtering, variance hull, and temporal resolve.
+  let center_ycocg = tile_ycocg_depth[center_idx].xyz;
+  var box5_min = center_ycocg;
+  var box5_max = center_ycocg;
+  var box9_min = center_ycocg;
+  var box9_max = center_ycocg;
+  var rgb9_max = max(ycocg_to_rgb(center_ycocg), vec3f(0.0));
+  var moment1 = vec3f(0.0);
+  var moment2 = vec3f(0.0);
+  let wx = vec3f(
+    lanczos2_approx(-1.0 - params.jitter_offset.x),
+    lanczos2_approx(0.0 - params.jitter_offset.x),
+    lanczos2_approx(1.0 - params.jitter_offset.x)
+  );
+  let wy = vec3f(
+    lanczos2_approx(-1.0 - params.jitter_offset.y),
+    lanczos2_approx(0.0 - params.jitter_offset.y),
+    lanczos2_approx(1.0 - params.jitter_offset.y)
+  );
+  var filtered_accum = vec3f(0.0);
+  var filter_weight_sum = 0.0;
+  for (var dy = -1; dy <= 1; dy++) {
+    let wy_v = wy[dy + 1];
+    for (var dx = -1; dx <= 1; dx++) {
+      let tile_coord = local_center + vec2i(dx, dy);
+      let sample_ycocg = tile_ycocg_depth[u32(tile_coord.y) * TILE_DIM + u32(tile_coord.x)].xyz;
+      box9_min = min(box9_min, sample_ycocg);
+      box9_max = max(box9_max, sample_ycocg);
+      rgb9_max = max(rgb9_max, max(ycocg_to_rgb(sample_ycocg), vec3f(0.0)));
+      if (dx == 0 || dy == 0) {
+        box5_min = min(box5_min, sample_ycocg);
+        box5_max = max(box5_max, sample_ycocg);
+      }
+      moment1 += sample_ycocg;
+      moment2 += sample_ycocg * sample_ycocg;
+      let w = wx[dx + 1] * wy_v;
+      filtered_accum += sample_ycocg * w;
+      filter_weight_sum += w;
+    }
+  }
+  var filtered_ycocg = center_ycocg;
+  if (abs(filter_weight_sum) > 1e-5) {
+    filtered_ycocg = clamp(filtered_accum / filter_weight_sum, box9_min, box9_max);
+  }
+  // Under continuous camera motion, blend toward the crisp center tap so moving frames
+  // do not compound 3x3 Lanczos2 pre-blur on top of Catmull-Rom history resampling (0% change when static).
+  let vel_pan_1x = smoothstep(0.6, 10.0, motion_speed_px);
+  filtered_ycocg = mix(filtered_ycocg, center_ycocg, 0.65 * vel_pan_1x);
+  let mean9 = moment1 * (1.0 / 9.0);
+  let sigma9 = sqrt(abs(moment2 * (1.0 / 9.0) - mean9 * mean9));
+
+  if (!has_history) {
+    let reset_karis = clamp(ycocg_to_rgb(filtered_ycocg), vec3f(0.0), min(rgb9_max, vec3f(0.9995)));
+    let reset_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(reset_karis));
     textureStore(output_history, pixel, vec4f(reset_rgb, 1.0 / 64.0));
     return;
   }
 
-  let cur_exp = pre_exposure[0];
-  let pri_exp = prior_exposure[0];
-  let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
-  let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
-  let history_sample = sample_history_catmull_rom(history_uv);
-  let history_hdr = max(history_sample.rgb, vec3f(0.0)) * delta_pre_exposure;
-  let history_ycocg = rgb_to_ycocg(karis_tonemap(history_hdr));
-  let prev_samples = clamp(history_sample.a, 0.0, 1.0) * 64.0;
-
-  let mean9 = moment1 * (1.0 / 9.0);
-  let variance9 = abs(moment2 * (1.0 / 9.0) - mean9 * mean9);
-  let sigma9 = sqrt(variance9);
-
-  // Only treat large velocity shear (> 4 px parallax divergence) as moderate silhouette activity;
-  // normal 1..4 px foreground/background parallax is what closest-depth dilation is built to antialias.
-  let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.resolution));
-  let motion_divergence = smoothstep(4.0, 24.0, motion_div_px) * 0.45;
-  let raw_react = max(reactive, transparency);
-  let raw_activity = max(raw_react, max(motion_divergence, disocclusion_activity));
   let luma_curr = max(filtered_ycocg.x, 0.0);
   let luma_hist_raw = max(history_ycocg.x, 0.0);
   let span_x = max(box9_max.x - box9_min.x, 0.0);
   let mean_delta = abs(max(mean9.x, 0.0) - luma_hist_raw) / max(span_x * 2.5, 0.12);
-  // Match Native TSR quiet-static suppression: small steady GI reactivity (~0.16) on an
-  // unmoving pixel must not continuously break static lock and cause 1.00x jitter boil.
-  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.65;
-  let activity = select(raw_activity, max(raw_activity - 0.18, 0.0) * (1.0 / 0.82), quiet_static);
-  let effective_react = select(raw_react, max(raw_react - 0.18, 0.0) * (1.0 / 0.82), quiet_static);
+  // Strictly hull-outside luminance shift on smooth non-reactive surfaces detects uniform dark-room GI
+  // convergence (history outside the entire 3x3 hull) without disturbing static stochastic SSSR chrome.
+  let hull_outside_1x = max(max(box9_min.x - luma_hist_raw, luma_hist_raw - box9_max.x), 0.0);
+  let is_smooth_1x = (1.0 - smoothstep(0.015, 0.06, span_x)) * (1.0 - smoothstep(0.04, 0.14, raw_react));
+  let lighting_shift_1x = smoothstep(0.30, 0.90, hull_outside_1x / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth_1x;
+  // Suppress steady static GI/gloss reactivity ONLY when both camera motion and lighting delta
+  // are genuinely quiet; any camera pan or shifting reflection immediately unleashes full reactivity.
+  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55 && lighting_shift_1x < 0.25;
+  let activity = select(raw_activity, raw_activity * 0.10, quiet_static);
+  let effective_react = select(raw_react, raw_react * 0.10, quiet_static);
   let static_lock =
     (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
     (1.0 - activity) *
@@ -574,34 +649,37 @@ fn main(
   let safe_max = max(clip_min, clip_max);
 
   var clipped_history = clip_ycocg_to_box(safe_min, safe_max, filtered_ycocg, history_ycocg);
-  // Confirmed static pixel lock (FidelityFX FSR3 lock_contribution principle, matching TSR):
-  // distinguish flat-surface lighting shifts from subpixel edge/truss Halton jitter hops.
-  let lock_escape_1x = static_lock * (1.0 - smoothstep(0.65, 1.40, mean_delta));
+  // Static pixel lock preserves subpixel super-sampling without bypassing reactive or hull-outside lighting shifts.
+  let lock_escape_1x = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - lighting_shift_1x) * (1.0 - smoothstep(0.10, 0.35, effective_react));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape_1x);
 
-  // Velocity-adaptive history cap: preserve full temporal AA across normal pans/walks (0..20 px/frame)
-  // and ramp decay only on fast camera whips (20..72 px/frame) so Catmull-Rom resampling never smears.
-  let vel_decay_1x = smoothstep(20.0, 72.0, motion_speed_px);
-  let moving_cap_1x = mix(24.0, 6.0, vel_decay_1x);
+  // Velocity-adaptive history cap: full AA when static, crisp 4.5..14-frame shed on smooth pans (0.6..10 px/frame),
+  // and rapid 3.5-frame shed on sprints/whips (14..56 px/frame) to prevent stacked Catmull-Rom motion smear.
+  let vel_decay_1x = smoothstep(14.0, 56.0, motion_speed_px);
+  let moving_cap_1x = mix(mix(14.0, 4.5, vel_pan_1x), 3.5, vel_decay_1x);
   let max_accum_1x = mix(moving_cap_1x, 64.0, static_lock);
-  let effective_prev = min(prev_samples * (1.0 - 0.65 * activity), max_accum_1x);
+  let effective_prev = min(prev_samples * (1.0 - 0.72 * activity), max_accum_1x);
   let curr_samples = clamp(effective_prev + 1.0, 1.0, 64.0);
-  let static_floor = mix(max(params.base_blend_alpha, vel_decay_1x * 0.14), 0.0, static_lock);
-  let target_floor = mix(static_floor, 0.055, foliage_bernoulli);
+  let static_floor = mix(max(params.base_blend_alpha, mix(0.24 * vel_pan_1x, 0.34, vel_decay_1x)), 0.0, static_lock);
+  let target_floor = mix(static_floor, 0.08, foliage_bernoulli);
   var alpha = clamp(max(target_floor, 1.0 / curr_samples), 0.0, 1.0);
   alpha = max(alpha, effective_react * 0.45);
 
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  // Suppress high-contrast subpixel strobe during gentle pans & static lock while keeping whips responsive.
-  let move_flicker = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(activity, vel_decay_1x));
-  let flicker_weight = mix(move_flicker, 0.03 + 0.97 * luma_diff_cube, static_lock);
-  let min_alpha = mix(0.025, 0.0, static_lock);
+  // Suppress high-contrast subpixel strobe during static lock & slow drift while keeping steady pans/whips crisp.
+  let move_flicker = mix(0.65 + 0.35 * luma_diff_cube, 1.0, max(activity, max(vel_decay_1x, 0.55 * vel_pan_1x)));
+  let static_flicker = mix(0.03 + 0.97 * luma_diff_cube, 1.0, lighting_shift_1x);
+  let flicker_weight = mix(move_flicker, static_flicker, static_lock);
+  let min_alpha = mix(0.025, mix(0.0, 0.08, lighting_shift_1x), static_lock);
   alpha = clamp(alpha * flicker_weight, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, filtered_ycocg, alpha);
-  let resolved_rgb = clamp(karis_untonemap(ycocg_to_rgb(resolved_ycocg)), vec3f(0.0), vec3f(65504.0));
+  let hist_karis = max(ycocg_to_rgb(history_ycocg), vec3f(0.0));
+  let rgb_cap = min(mix(rgb9_max, max(rgb9_max, hist_karis), lock_escape_1x), vec3f(0.9990));
+  let resolved_karis = clamp(ycocg_to_rgb(resolved_ycocg), vec3f(0.0), rgb_cap);
+  let resolved_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(resolved_karis));
   textureStore(output_history, pixel, vec4f(resolved_rgb, curr_samples / 64.0));
 }
 `;
@@ -644,10 +722,27 @@ const FLAG_THRESHOLD_MASK: u32 = 2u;
 
 var<workgroup> tile_depth: array<f32, 100>;
 var<workgroup> tile_flags: array<u32, 100>;
-var<workgroup> tile_facts: array<vec4f, 100>;
 
 fn clamp_render_pixel(p: vec2i) -> vec2i {
   return clamp(p, vec2i(0), vec2i(params.resolution) - vec2i(1));
+}
+
+fn decode_prep_flags(facts: vec4f) -> u32 {
+  var flags = 0u;
+  if (params.inline_classify != 0u) {
+    if (facts.z > 0.25 && facts.z < 0.75) {
+      flags |= FLAG_HASHED_ALPHA;
+    }
+    if (facts.z > 0.75) {
+      flags |= FLAG_THRESHOLD_MASK;
+    }
+  } else {
+    let mask_bits = u32(round(facts.w * 255.0));
+    if ((mask_bits & ${NATIVE_TEMPORAL_HASHED_COVERAGE_BIT}u) != 0u) {
+      flags |= FLAG_HASHED_ALPHA;
+    }
+  }
+  return flags;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -658,28 +753,34 @@ fn main(
   @builtin(local_invocation_index) local_index: u32
 ) {
   let tile_origin = vec2i(group_id.xy * 8u) - vec2i(TILE_BORDER);
-  for (var idx = local_index; idx < TILE_COUNT; idx += 64u) {
-    let offset = vec2i(i32(idx % TILE_DIM), i32(idx / TILE_DIM));
-    let sample_coord = clamp_render_pixel(tile_origin + offset);
-    let depth = textureLoad(input_depth, sample_coord, 0);
-    let facts = textureLoad(response_or_mask, sample_coord, 0);
-    var flags = 0u;
-    if (params.inline_classify != 0u) {
-      if (facts.z > 0.25 && facts.z < 0.75) {
-        flags |= FLAG_HASHED_ALPHA;
-      }
-      if (facts.z > 0.75) {
-        flags |= FLAG_THRESHOLD_MASK;
-      }
+  let pixel = vec2i(global_id.xy);
+  let local_center = vec2i(local_id.xy) + vec2i(TILE_BORDER);
+  let center_idx = u32(local_center.y) * TILE_DIM + u32(local_center.x);
+  let own_coord = clamp_render_pixel(pixel);
+  let center_depth = textureLoad(input_depth, own_coord, 0);
+  let center_facts = textureLoad(response_or_mask, own_coord, 0);
+  tile_depth[center_idx] = center_depth;
+  tile_flags[center_idx] = decode_prep_flags(center_facts);
+  if (local_index < 36u) {
+    var bx = 0u;
+    var by = 0u;
+    if (local_index < 10u) {
+      bx = local_index;
+      by = 0u;
+    } else if (local_index < 20u) {
+      bx = local_index - 10u;
+      by = 9u;
+    } else if (local_index < 28u) {
+      bx = 0u;
+      by = local_index - 19u;
     } else {
-      let mask_bits = u32(round(facts.w * 255.0));
-      if ((mask_bits & ${NATIVE_TEMPORAL_HASHED_COVERAGE_BIT}u) != 0u) {
-        flags |= FLAG_HASHED_ALPHA;
-      }
+      bx = 9u;
+      by = local_index - 27u;
     }
-    tile_depth[idx] = depth;
-    tile_flags[idx] = flags;
-    tile_facts[idx] = facts;
+    let b_idx = by * TILE_DIM + bx;
+    let b_coord = clamp_render_pixel(tile_origin + vec2i(i32(bx), i32(by)));
+    tile_depth[b_idx] = textureLoad(input_depth, b_coord, 0);
+    tile_flags[b_idx] = decode_prep_flags(textureLoad(response_or_mask, b_coord, 0));
   }
   workgroupBarrier();
 
@@ -687,11 +788,7 @@ fn main(
     return;
   }
 
-  let pixel = vec2i(global_id.xy);
   let uv = (vec2f(global_id.xy) + vec2f(0.5)) * params.inv_resolution;
-  let local_center = vec2i(local_id.xy) + vec2i(TILE_BORDER);
-  let center_idx = u32(local_center.y) * TILE_DIM + u32(local_center.x);
-  let center_depth = tile_depth[center_idx];
 
   var nearest_depth = center_depth;
   var nearest_offset = vec2i(0);
@@ -717,15 +814,27 @@ fn main(
 
   let curr_id = textureLoad(current_identity, pixel, 0).x;
   let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
-  let center_facts = tile_facts[center_idx];
+  let center_motion = center_reproj.motion;
   let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
-  var dilated_motion = center_reproj.motion;
+  let center_has_rev = center_reproj.has_rev;
+  let center_curr_rev = center_reproj.curr_rev.xyz;
+  var dilated_motion = center_motion;
   var motion_valid = center_motion_valid;
-  if (any(nearest_offset != vec2i(0))) {
+  let need_dilated_depth = any(nearest_offset != vec2i(0)) &&
+    abs(nearest_depth - center_depth) > max(center_depth, 1e-6) * 0.01;
+  if (need_dilated_depth) {
     let dilated_pixel = clamp_render_pixel(pixel + nearest_offset);
     let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
     let dilated_uv = (vec2f(dilated_pixel) + vec2f(0.5)) * params.inv_resolution;
-    if (dilated_id == curr_id && center_reproj.has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid) {
+    var dilated_static = dilated_id == curr_id && center_has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid;
+    if (!dilated_static && dilated_id >= 1u && dilated_id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
+      let d_slot = dilated_id - 1u;
+      if (d_slot < seed_view.rev_control.z && seed_view.rev_control.x + d_slot < arrayLength(&instance_revs)) {
+        let d_flags = instance_revs[seed_view.rev_control.x + d_slot].w;
+        dilated_static = (d_flags & 1u) != 0u && (d_flags & 6u) == 0u;
+      }
+    }
+    if (dilated_static) {
       let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
       if (inside_unit_uv(dilated_uv - cand_motion)) {
         dilated_motion = cand_motion;
@@ -772,38 +881,40 @@ fn main(
   }
 
   let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
-  let center_unjittered_motion = select(vec2f(0.0), center_reproj.motion - params.jitter_delta_uv, center_motion_valid);
+  let center_unjittered_motion = select(vec2f(0.0), center_motion - params.jitter_delta_uv, center_motion_valid);
   let motion_speed_px = length(unjittered_motion * vec2f(params.output_resolution));
   var disocclusion_activity = 0.0;
 
   if (params.inline_classify != 0u) {
     if ((tile_flags[center_idx] & FLAG_THRESHOLD_MASK) != 0u) {
-      let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-      for (var i = 0u; i < 4u; i++) {
-        let neighbor_id = textureLoad(current_identity, clamp_render_pixel(pixel + cross[i]), 0).x;
-        if (neighbor_id != curr_id) {
-          reactive = max(reactive, 0.15);
-        }
+      let n_mismatch =
+        textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x != curr_id ||
+        textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(1, 0)), 0).x != curr_id ||
+        textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, -1)), 0).x != curr_id ||
+        textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, 1)), 0).x != curr_id;
+      if (n_mismatch) {
+        reactive = max(reactive, 0.15);
       }
     }
     if (motion_valid && params.history_valid != 0u) {
-      let id_prev_uv = uv - center_reproj.motion;
+      let id_prev_uv = uv - center_motion;
       if (!inside_unit_uv(id_prev_uv)) {
         hard_invalid = true;
       } else {
         let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
-        let id_base = vec2i(floor(id_coord));
-        var any_instance_match = false;
-        for (var tap = 0u; tap < 4u; tap++) {
-          let tap_coord = clamp_render_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-          if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
-            any_instance_match = true;
-            break;
+        let id_round = vec2i(round(id_coord));
+        var any_instance_match = textureLoad(previous_identity, clamp_render_pixel(id_round), 0).x == curr_id;
+        if (!any_instance_match) {
+          let id_base = vec2i(floor(id_coord));
+          for (var tap = 0u; tap < 4u; tap++) {
+            let tap_coord = clamp_render_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
+            if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+              any_instance_match = true;
+              break;
+            }
           }
         }
         if (!any_instance_match) {
-          // Expand to 3x3 around nearest previous texel so thin 1-px struts/wires/LEDs match across jitter.
-          let id_round = vec2i(round(id_coord));
           for (var ry = -1; ry <= 1; ry++) {
             for (var rx = -1; rx <= 1; rx++) {
               let tap_coord = clamp_render_pixel(id_round + vec2i(rx, ry));
@@ -820,28 +931,25 @@ fn main(
         if (any_instance_match) {
           let curr_full = select(
             temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
-            vec4u(curr_id, center_reproj.curr_rev.x, center_reproj.curr_rev.y, center_reproj.curr_rev.z),
-            center_reproj.has_rev
+            vec4u(curr_id, center_curr_rev.x, center_curr_rev.y, center_curr_rev.z),
+            center_has_rev
           );
           let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
           if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
             hard_invalid = true;
           }
         } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
-          // Distinguish genuine broad-background disocclusion (interior pixel surrounded by curr_id)
-          // from thin subpixel foreground features (wires, trusses, LED tubes) that missed a jitter phase.
-          // Never hard-wipe thin geometry: YCoCg hull clipping prevents ghosting while keeping AA intact.
-          let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-          var same_cross = 0u;
-          for (var ci = 0u; ci < 4u; ci++) {
-            if (textureLoad(current_identity, clamp_render_pixel(pixel + cross[ci]), 0).x == curr_id) {
-              same_cross += 1u;
-            }
-          }
-          if (same_cross == 4u) {
-            disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.75;
+          let same_cross =
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id) +
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id) +
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id) +
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id);
+          if (same_cross == 4u && motion_speed_px > 4.0) {
+            hard_invalid = true;
+          } else if (same_cross >= 2u) {
+            disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.85;
           } else {
-            disocclusion_activity = smoothstep(1.0, 12.0, motion_speed_px) * 0.20;
+            disocclusion_activity = smoothstep(1.0, 8.0, motion_speed_px) * 0.30;
           }
         }
       }
@@ -852,7 +960,7 @@ fn main(
     } else {
       let mask_bits = u32(round(center_facts.w * 255.0));
       if ((mask_bits & 1u) != 0u && foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
-        disocclusion_activity = smoothstep(0.5, 4.0, motion_speed_px) * 0.65;
+        disocclusion_activity = smoothstep(0.5, 3.5, motion_speed_px) * 0.85;
       }
     }
   }
@@ -902,13 +1010,14 @@ fn load_input_ycocg(coord: vec2i) -> vec3f {
   return rgb_to_ycocg(karis_tonemap(safe_hdr));
 }
 
-fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
+fn sample_history_catmull_rom(uv: vec2f, delta_pre_exposure: f32) -> vec4f {
   let res = vec2f(params.output_resolution);
   let sample_pos = uv * res;
   let nearest = floor(sample_pos) + vec2f(0.5);
-  if (all(abs(sample_pos - nearest) < vec2f(2e-3))) {
+  if (all(abs(sample_pos - nearest) < vec2f(1.5e-2))) {
     let exact = clamp(vec2i(floor(sample_pos)), vec2i(0), vec2i(params.output_resolution) - vec2i(1));
-    return textureLoad(previous_history, exact, 0);
+    let raw_s = textureLoad(previous_history, exact, 0);
+    return vec4f(karis_tonemap(max(raw_s.rgb, vec3f(0.0)) * delta_pre_exposure), clamp(raw_s.a, 0.0, 1.0));
   }
   let tex_pos1 = floor(sample_pos - vec2f(0.5)) + vec2f(0.5);
   let f = sample_pos - tex_pos1;
@@ -937,15 +1046,22 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let s3 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos3.x, tex_pos12.y), 0.0);
   let s4 = textureSampleLevel(previous_history, linear_clamp, vec2f(tex_pos12.x, tex_pos3.y), 0.0);
 
+  let t0 = karis_tonemap(max(s0.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t1 = karis_tonemap(max(s1.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t2 = karis_tonemap(max(s2.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t3 = karis_tonemap(max(s3.rgb, vec3f(0.0)) * delta_pre_exposure);
+  let t4 = karis_tonemap(max(s4.rgb, vec3f(0.0)) * delta_pre_exposure);
+
   let weight_sum = max(k0 + k1 + k2 + k3 + k4, 1e-6);
-  let raw = (k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3 + k4 * s4) / weight_sum;
-  let ring_min = min(min(min(s0, s1), min(s2, s3)), s4);
-  let ring_max = max(max(max(s0, s1), max(s2, s3)), s4);
-  // Preserve Catmull-Rom negative-lobe sharpness (+-12.5% bounded span) to eliminate generational
-  // resampling blur on thin struts/siding during pans; downstream YCoCg box9 clip prevents ringing.
-  let rgb_margin = (ring_max.rgb - ring_min.rgb) * 0.125;
-  let safe_rgb = clamp(raw.rgb, max(ring_min.rgb - rgb_margin, vec3f(0.0)), ring_max.rgb + rgb_margin);
-  return vec4f(safe_rgb, clamp(raw.a, ring_min.a, ring_max.a));
+  let raw_rgb = (k0 * t0 + k1 * t1 + k2 * t2 + k3 * t3 + k4 * t4) / weight_sum;
+  let raw_a = (k0 * s0.a + k1 * s1.a + k2 * s2.a + k3 * s3.a + k4 * s4.a) / weight_sum;
+  let ring_min = min(min(min(t0, t1), min(t2, t3)), t4);
+  let ring_max = max(max(max(t0, t1), max(t2, t3)), t4);
+  let a_min = min(min(min(s0.a, s1.a), min(s2.a, s3.a)), s4.a);
+  let a_max = max(max(max(s0.a, s1.a), max(s2.a, s3.a)), s4.a);
+  let rgb_margin = (ring_max - ring_min) * 0.125;
+  let safe_rgb = clamp(raw_rgb, max(ring_min - rgb_margin, vec3f(0.0)), ring_max);
+  return vec4f(safe_rgb, clamp(raw_a, a_min, a_max));
 }
 
 const TSR_LDS_MAX_DIM: u32 = 10u;
@@ -1008,6 +1124,7 @@ fn main(
   let history_uv = uv - unjittered_motion;
   let has_history = params.history_valid != 0u && !hard_invalid && inside_unit_uv(history_uv);
 
+  var history_karis_rgb = vec3f(0.0);
   var history_ycocg = vec3f(0.0);
   var prev_samples = 0.0;
   if (has_history) {
@@ -1015,9 +1132,9 @@ fn main(
     let pri_exp = prior_exposure[0];
     let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
     let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
-    let history_sample = sample_history_catmull_rom(history_uv);
-    let history_hdr = max(history_sample.rgb, vec3f(0.0)) * delta_pre_exposure;
-    history_ycocg = rgb_to_ycocg(karis_tonemap(history_hdr));
+    let history_sample = sample_history_catmull_rom(history_uv, delta_pre_exposure);
+    history_karis_rgb = history_sample.rgb;
+    history_ycocg = rgb_to_ycocg(history_karis_rgb);
     prev_samples = clamp(history_sample.a, 0.0, 1.0) * 64.0;
   }
 
@@ -1041,6 +1158,7 @@ fn main(
   var box_weight = 0.0;
   var box9_min = vec3f(1e9);
   var box9_max = vec3f(-1e9);
+  var rgb9_max = vec3f(0.0);
 
   let tile_dim_i = vec2i(tile_dim);
   let local_base = nearest_input - tile_origin;
@@ -1066,6 +1184,7 @@ fn main(
 
       box9_min = min(box9_min, s_ycocg);
       box9_max = max(box9_max, s_ycocg);
+      rgb9_max = max(rgb9_max, max(ycocg_to_rgb(s_ycocg), vec3f(0.0)));
 
       // Fast rational approximation of exp(-2.3 * off_sq) (< 1% error on [0, 1.5], 0 SFU exp calls).
       let gw = (1.0 / (1.0 + (2.3 + 2.64 * off_sq) * off_sq)) * on_f;
@@ -1090,7 +1209,8 @@ fn main(
   }
 
   if (!has_history) {
-    let reset_rgb = clamp(karis_untonemap(ycocg_to_rgb(upsampled_ycocg)), vec3f(0.0), vec3f(65504.0));
+    let reset_karis = clamp(ycocg_to_rgb(upsampled_ycocg), vec3f(0.0), min(rgb9_max, vec3f(0.9995)));
+    let reset_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(reset_karis));
     textureStore(output_history, pixel, vec4f(reset_rgb, 1.0 / 64.0));
     return;
   }
@@ -1099,9 +1219,12 @@ fn main(
   let luma_hist_raw = max(history_ycocg.x, 0.0);
   let span_x = max(box9_max.x - box9_min.x, 0.0);
   let mean_delta = abs(max(mean.x, 0.0) - luma_hist_raw) / max(span_x * 2.5, 0.12);
-  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.65;
-  let effective_activity = select(activity, max(activity - 0.18, 0.0) * (1.0 / 0.82), quiet_static);
-  let effective_react = select(react_or_trans, max(react_or_trans - 0.18, 0.0) * (1.0 / 0.82), quiet_static);
+  let hull_outside = max(max(box9_min.x - luma_hist_raw, luma_hist_raw - box9_max.x), 0.0);
+  let is_smooth = (1.0 - smoothstep(0.015, 0.06, span_x)) * (1.0 - smoothstep(0.04, 0.14, react_or_trans));
+  let lighting_shift = smoothstep(0.30, 0.90, hull_outside / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth;
+  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55 && lighting_shift < 0.25;
+  let effective_activity = select(activity, activity * 0.10, quiet_static);
+  let effective_react = select(react_or_trans, react_or_trans * 0.10, quiet_static);
 
   let static_lock =
     (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
@@ -1119,38 +1242,40 @@ fn main(
   let moving_hull = clip_ycocg_to_box(box9_min, box9_max, upsampled_ycocg, clipped_history);
   clipped_history = mix(moving_hull, clipped_history, max(static_lock, foliage_bernoulli));
 
-  // Static lock escape: distinguish flat-surface lighting shifts (small 3x3 span, large mean delta)
-  // from subpixel edge/truss jitter (large 3x3 span, jitter-induced single-frame hop).
-  let lock_escape = static_lock * (1.0 - smoothstep(0.65, 1.40, mean_delta));
+  // Static lock escape preserves 0.67x subpixel super-sampling without bypassing hull-outside lighting/gloss shifts.
+  let lock_escape = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - lighting_shift) * (1.0 - smoothstep(0.10, 0.35, effective_react));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape);
 
-  // Subpixel hit weighting with positive floor + velocity-adaptive history decay:
-  // Preserve full 18-phase Halton super-sampling during normal pans/walks (0..20 px/frame),
-  // and ramp decay only on fast camera whips (20..72 px/frame) to prevent Catmull-Rom whip blur.
-  let vel_decay = smoothstep(20.0, 72.0, motion_speed_px);
+  // Velocity-adaptive history decay: full super-sampling when static, crisp 4.5..14-frame shed on smooth pans
+  // (0.6..10 px/frame), and fast 3.5-frame shed on sprints/whips (18..64 px/frame).
+  let vel_pan = smoothstep(0.6, 10.0, motion_speed_px);
+  let vel_decay = smoothstep(18.0, 64.0, motion_speed_px);
   let raw_contrib = clamp(upsampled_weight * params.avg_lanczos_scale, 0.0, 1.0);
-  let sample_contrib = max(raw_contrib, mix(0.15, 0.35, vel_decay));
-  let moving_cap = mix(20.0, 6.0, vel_decay);
+  let sample_contrib = max(raw_contrib, mix(mix(0.20, 0.38, vel_pan), 0.48, vel_decay));
+  let moving_cap = mix(mix(14.0, 4.5, vel_pan), 3.5, vel_decay);
   let max_accum = mix(moving_cap, 64.0, static_lock);
-  let effective_prev = min(prev_samples * (1.0 - 0.65 * effective_activity), max_accum);
+  let effective_prev = min(prev_samples * (1.0 - 0.72 * effective_activity), max_accum);
   let curr_samples = clamp(effective_prev + sample_contrib, 1.0, 64.0);
   let total_w = max(effective_prev + sample_contrib, 1.0e-4);
   var alpha = clamp(sample_contrib / total_w, 0.0, 1.0);
-  let moving_floor = mix(max(params.base_blend_alpha, vel_decay * 0.14), 0.0, static_lock);
-  let target_floor = mix(moving_floor, 0.055, foliage_bernoulli);
+  let moving_floor = mix(max(params.base_blend_alpha, mix(0.24 * vel_pan, 0.34, vel_decay)), 0.0, static_lock);
+  let target_floor = mix(moving_floor, 0.08, foliage_bernoulli);
   alpha = max(alpha, max(target_floor * sample_contrib, effective_react * 0.45));
 
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe during pans without smearing whips.
-  let move_damp = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(effective_activity, vel_decay));
-  let flicker_damp = mix(move_damp, 0.03 + 0.97 * luma_diff_cube, static_lock);
-  let min_alpha = mix(0.025, 0.0, static_lock);
+  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe while keeping steady pans/whips crisp.
+  let move_damp = mix(0.65 + 0.35 * luma_diff_cube, 1.0, max(effective_activity, max(vel_decay, 0.55 * vel_pan)));
+  let static_damp = mix(0.03 + 0.97 * luma_diff_cube, 1.0, lighting_shift);
+  let flicker_damp = mix(move_damp, static_damp, static_lock);
+  let min_alpha = mix(0.025, mix(0.0, 0.08, lighting_shift), static_lock);
   alpha = clamp(alpha * flicker_damp, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, upsampled_ycocg, alpha);
-  let resolved_rgb = clamp(karis_untonemap(ycocg_to_rgb(resolved_ycocg)), vec3f(0.0), vec3f(65504.0));
+  let rgb_cap = min(mix(rgb9_max, max(rgb9_max, history_karis_rgb), lock_escape), vec3f(0.9990));
+  let resolved_karis = clamp(ycocg_to_rgb(resolved_ycocg), vec3f(0.0), rgb_cap);
+  let resolved_rgb = eengine_rec2020_project_rec709_gamut(karis_untonemap(resolved_karis));
   textureStore(output_history, pixel, vec4f(resolved_rgb, curr_samples / 64.0));
 }
 `;
@@ -1163,6 +1288,7 @@ export class NativeTaaRuntime {
   private readonly tsrAccumulateLayout: GPUBindGroupLayout;
   private readonly tsrAccumulatePipeline: PreparedComputePipeline;
   private readonly bindGroups = new GpuBindGroupCache();
+  private lastInputTex: GPUTexture | null = null;
   private readonly sampler: GPUSampler;
   private readonly uniforms: GPUBuffer;
   private readonly dummyFloatTexture: GPUTexture;
@@ -1781,10 +1907,12 @@ export class NativeTaaRuntime {
           const command = context.encoder as GPUCommandContext;
           const runtime = data.runtimeRef.runtime;
           const factsId = data.input.inlineClassify ? data.input.response! : data.input.reactiveMask!;
+          const colorRes = resources.get(data.input.color) as GPUTexture & { gpu_texture?: GPUTexture };
+          runtime.lastInputTex = colorRes?.gpu_texture ?? colorRes ?? null;
           const group = runtime.bindGroups.create(runtime.device, {
             layout: runtime.layout,
             entries: [
-              { binding: 0, resource: resolveTextureView(resources.get(data.input.color)) },
+              { binding: 0, resource: resolveTextureView(colorRes) },
               { binding: 1, resource: resolveTextureView(resources.get(data.input.depth)) },
               { binding: 2, resource: resolveTextureView(resources.get(previousHistory)) },
               { binding: 3, resource: resolveTextureView(resources.get(data.input.seed)) },
@@ -2042,10 +2170,12 @@ export class NativeTaaRuntime {
       (data, resources, context) => {
         const command = context.encoder as GPUCommandContext;
         const runtime = data.runtimeRef.runtime;
+        const colorRes = resources.get(data.input.color) as GPUTexture & { gpu_texture?: GPUTexture };
+        runtime.lastInputTex = colorRes?.gpu_texture ?? colorRes ?? null;
         const group = runtime.bindGroups.create(runtime.device, {
           layout: runtime.tsrAccumulateLayout,
           entries: [
-            { binding: 0, resource: resolveTextureView(resources.get(data.input.color)) },
+            { binding: 0, resource: resolveTextureView(colorRes) },
             { binding: 1, resource: resolveTextureView(resources.get(previousHistory)) },
             { binding: 2, resource: resolveTextureView(resources.get(dilatedVelocityId)) },
             { binding: 3, resource: resolveTextureView(resources.get(tsrMetaId)) },
@@ -2078,6 +2208,19 @@ export class NativeTaaRuntime {
     accumPass.read(input.priorExposure);
     writtenHistory = accumPass.write(currentHistory);
     return writtenHistory;
+  }
+
+  /** Cold diagnostic access to the latest committed reconstructed linear HDR texture. */
+  get lastOutputTexture(): GPUTexture | null {
+    if (this.histories === null || !this.historyValid) {
+      return null;
+    }
+    return this.histories.color[this.index] ?? null;
+  }
+
+  /** Cold diagnostic access to the latest pre-TAA/TSR linear HDR input texture. */
+  get lastInputTexture(): GPUTexture | null {
+    return this.lastInputTex;
   }
 
   commit(fence: Promise<void> = Promise.resolve()): void {

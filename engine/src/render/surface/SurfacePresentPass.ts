@@ -93,8 +93,15 @@ struct PresentUniforms {
 
 const REC2020_LUMA: vec3f = vec3f(0.2627002, 0.6779981, 0.0593017);
 
+const DISPLAY_LUT_LOGC_BLACK: f32 = 0.064037658;
+const DISPLAY_LUT_LOGC_INV_SPAN: f32 = 1.0 / (1.0 - DISPLAY_LUT_LOGC_BLACK);
+
 fn linear_to_logc(x: f32) -> f32 {
   return 0.244161 * log2(5.555556 * max(0.0, x) + 0.047996) / log2(10.0) + 0.386036;
+}
+
+fn linear_to_lut_coord(x: f32) -> f32 {
+  return clamp((linear_to_logc(x) - DISPLAY_LUT_LOGC_BLACK) * DISPLAY_LUT_LOGC_INV_SPAN, 0.0, 1.0);
 }
 
 fn rcas_luma2(rgb: vec3f) -> f32 {
@@ -285,11 +292,7 @@ ${PRESENT_COMMON_WGSL}
 @fragment
 fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let hdr = resolve_terminal_scene(position.xy);
-  let encoded = clamp(
-    vec3f(linear_to_logc(hdr.r), linear_to_logc(hdr.g), linear_to_logc(hdr.b)),
-    vec3f(0.0),
-    vec3f(1.0)
-  );
+  let encoded = vec3f(linear_to_lut_coord(hdr.r), linear_to_lut_coord(hdr.g), linear_to_lut_coord(hdr.b));
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
   let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;
@@ -305,11 +308,7 @@ ${PRESENT_COMMON_WGSL}
 @fragment
 fn fs_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let scene = resolve_terminal_scene(position.xy);
-  let encoded = clamp(
-    vec3f(linear_to_logc(scene.r), linear_to_logc(scene.g), linear_to_logc(scene.b)),
-    vec3f(0.0),
-    vec3f(1.0)
-  );
+  let encoded = vec3f(linear_to_lut_coord(scene.r), linear_to_lut_coord(scene.g), linear_to_lut_coord(scene.b));
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
   let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;

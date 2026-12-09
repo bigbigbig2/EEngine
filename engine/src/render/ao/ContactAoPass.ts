@@ -59,15 +59,27 @@ export class ContactAoPass {
   private readonly pipelines = new Map<AmbientOcclusionMode, PreparedComputePipeline>();
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly uniformData = new ArrayBuffer(CONTACT_AO_UNIFORM_BYTES);
+  private readonly uniformBytes = new Uint8Array(this.uniformData);
   private readonly uniformF32 = new Float32Array(this.uniformData);
   private readonly uniformU32 = new Uint32Array(this.uniformData);
   private hilbertTexture: GPUTexture | null = null;
   private hilbertView: GPUTextureView | null = null;
   private dummyGbufTexture: GPUTexture | null = null;
   private dummyGbufView: GPUTextureView | null = null;
+  private uniformBuffer: GPUBuffer | null = null;
+  private diagnosticCaptureTarget: GPUTexture | null = null;
   private destroyed = false;
 
   constructor(private readonly device: GPUDevice) {}
+
+  /** Cold diagnostic one-shot copy of the next encoded AO texture (0 B / 0 Pass when unused). */
+  armDiagnosticCapture(target: GPUTexture): void {
+    this.diagnosticCaptureTarget = target;
+  }
+
+  clearDiagnosticCapture(): void {
+    this.diagnosticCaptureTarget = null;
+  }
 
   async preparePipelines(mode: AmbientOcclusionMode): Promise<void> {
     if (this.destroyed) {
@@ -104,6 +116,13 @@ export class ContactAoPass {
       });
       this.dummyGbufTexture = dummy;
       this.dummyGbufView = createNativeTextureView(dummy);
+    }
+    if (this.uniformBuffer === null) {
+      this.uniformBuffer = this.device.createBuffer({
+        label: "ContactAO/uniforms",
+        size: CONTACT_AO_UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
     }
   }
 
@@ -173,7 +192,6 @@ export class ContactAoPass {
     const groupsY = Math.ceil(outH / tileStep);
 
     let outTexId = -1;
-    let uniformId = -1;
     const pass = graph.add(
       "ContactAO/horizon & LDS bilateral",
       { frame: input.frame },
@@ -190,12 +208,11 @@ export class ContactAoPass {
             metersPerWorldUnit: f.metersPerWorldUnit,
             strength: f.strength,
             finalValuePower: f.finalValuePower,
-            // Spatial 64x64 Hilbert blue-noise + 3x3 LDS bilateral denoise (noiseIndex = 0)
-            // prevents 60 Hz AO boiling when no separate temporal AO buffer runs.
-            noiseIndex: 0
+            // Live Hilbert blue-noise rotation index for spatio-temporal TAA convergence.
+            noiseIndex: f.noiseIndex
           })
         );
-        new Uint8Array(this.uniformData, 0, prepBytes.byteLength).set(prepBytes);
+        this.uniformBytes.set(prepBytes, 0);
         // Column-major camera viewMatrix 3x3 rotation (columns 0, 1, 2).
         this.uniformF32[24] = f.viewMatrix[0]!;
         this.uniformF32[25] = f.viewMatrix[1]!;
@@ -228,7 +245,7 @@ export class ContactAoPass {
         this.uniformU32[38] = f.frameIndex >>> 0;
         this.uniformU32[39] = hasGbuf ? 1 : 0;
 
-        const uniformBuf = resources.get(uniformId) as GPUBuffer;
+        const uniformBuf = this.uniformBuffer!;
         command.writeBuffer(uniformBuf, 0, this.uniformData, 0, CONTACT_AO_UNIFORM_BYTES);
 
         const gbufView = hasGbuf
@@ -255,6 +272,20 @@ export class ContactAoPass {
         compute.setBindGroup(0, group);
         compute.dispatchWorkgroups(groupsX, groupsY);
         compute.end();
+
+        if (this.diagnosticCaptureTarget !== null) {
+          const dst = this.diagnosticCaptureTarget;
+          this.diagnosticCaptureTarget = null;
+          const outRes = resources.get(outTexId) as GPUTexture & { gpu_texture?: GPUTexture };
+          const src = outRes.gpu_texture ?? outRes;
+          if (dst.width === src.width && dst.height === src.height && dst.format === src.format) {
+            command.gpu_encoder.copyTextureToTexture(
+              { texture: src },
+              { texture: dst },
+              [src.width, src.height, 1]
+            );
+          }
+        }
       }
     );
 
@@ -263,11 +294,6 @@ export class ContactAoPass {
     if (input.deferredGbuf !== undefined) {
       pass.read(input.deferredGbuf);
     }
-    uniformId = pass.create("ContactAO/uniforms", {
-      kind: "transient_buffer",
-      size: CONTACT_AO_UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    });
     outTexId = pass.create("ContactAO/visibility", {
       kind: "transient_texture",
       width: outW,
@@ -294,6 +320,7 @@ export class ContactAoPass {
       return;
     }
     this.destroyed = true;
+    this.diagnosticCaptureTarget = null;
     this.bindGroups.clear();
     this.pipelines.clear();
     this.layouts.clear();
@@ -303,5 +330,7 @@ export class ContactAoPass {
     this.dummyGbufTexture?.destroy();
     this.dummyGbufTexture = null;
     this.dummyGbufView = null;
+    this.uniformBuffer?.destroy();
+    this.uniformBuffer = null;
   }
 }

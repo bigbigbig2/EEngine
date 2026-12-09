@@ -176,8 +176,12 @@ test("EngineAgentBridge supports camera, scene, lights, materials, and checkpoin
   bridge.bindFrame(null, scene, camera);
 
   assert.equal(bridge.toolsets(), ECP_TOOLSETS);
-  assert.equal(ECP_TOOLSETS.length, 7);
+  assert.equal(ECP_TOOLSETS.length, 8);
   assert.ok(ECP_TOOLSETS.some((t) => t.domain === "dev"));
+  assert.ok(ECP_TOOLSETS.some((t) => t.domain === "arch"));
+  const visualToolset = ECP_TOOLSETS.find((t) => t.domain === "visual");
+  assert.ok(visualToolset?.actions.some((a) => a.action === "capture_aov_float"));
+  assert.ok(visualToolset?.actions.some((a) => a.action === "inspect_pixel_full"));
 
   await bridge.invoke("scene", "checkpoint_save", { name: "initial" });
   const added = await bridge.invoke("scene", "upsert_light", {

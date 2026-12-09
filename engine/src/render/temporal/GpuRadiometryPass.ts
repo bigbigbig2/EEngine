@@ -289,6 +289,14 @@ export class GpuRadiometryPass {
     return this.policy;
   }
 
+  /** Cold diagnostic access to the active GPU Exposure storage buffer (`Exposure.value` at f32[0]). */
+  get lastExposureBuffer(): GPUBuffer | null {
+    if (this.destroyed) {
+      return null;
+    }
+    return this.buffers[this.readIndex] ?? null;
+  }
+
   constructor(
     private readonly device: GPUDevice,
     autoExposure = true,

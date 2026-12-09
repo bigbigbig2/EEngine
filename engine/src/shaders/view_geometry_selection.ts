@@ -273,10 +273,20 @@ fn selection_occluded_clip(low: vec3f, high: vec3f, clip_mat: mat4x4f) -> bool {
     uv_max = max(uv_max, max(max(uv0, uv1), max(uv2, uv3)));
     nearest = max(nearest, max(max(c0.z * iw0, c1.z * iw1), max(c2.z * iw2, c3.z * iw3)));
   }
-  if (any(uv_min < vec2f(0.0)) || any(uv_max > vec2f(1.0))) {
+  // Clamp screen-edge AABBs into [0, 1]^2 with a conservative 0.5-HZB-texel guard band
+  // instead of failing open; keep interior AABBs tight so they test at the finest HZB mip.
+  let touches_edge = any(uv_min < vec2f(0.0)) || any(uv_max > vec2f(1.0));
+  var clamped_min = uv_min;
+  var clamped_max = uv_max;
+  if (touches_edge) {
+    let guard_uv = vec2f(0.5) / vec2f(max(textureDimensions(hzb, 0), vec2u(1u)));
+    clamped_min = clamp(uv_min - guard_uv, vec2f(0.0), vec2f(1.0));
+    clamped_max = clamp(uv_max + guard_uv, vec2f(0.0), vec2f(1.0));
+  }
+  if (any(clamped_max <= clamped_min)) {
     return false;
   }
-  return nearest + 1e-6 < hzb_footprint_min_depth(hzb, uv_min, uv_max);
+  return nearest + 1e-6 < hzb_footprint_min_depth(hzb, clamped_min, clamped_max);
 }
 
 fn selection_group_word(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32) -> u32 {
@@ -408,7 +418,7 @@ fn evaluate_bvh_node_resolved(
     (selection.batch.w != 0u || hot_instance_motion_valid(instance)) &&
     selection_occluded_clip(node.bounds_min, node.bounds_max, selection_hzb_clip_matrix(seed.x, instance, transform))
   ) {
-    if (selection.batch.w != 0u) {
+    if (selection.batch.w != 0u || selection.reject.w == 2u) {
       return vec3u(0u);
     }
     if (selection_reject(seed.x, seed.y, seed.z, vec4u(0xffffffffu), 0u)) {
@@ -1157,7 +1167,7 @@ fn select_groups(
       if (selected) {
         vertices = resident_heap[c_slot * HOT_RASTER_CLUSTER_WORDS + 3u] & 255u;
         if (hzb_enabled && selection_occluded_clip(c_min, c_max, hzb_clip_mat)) {
-          if (selection.batch.w == 0u) {
+          if (selection.batch.w == 0u && selection.reject.w == 1u) {
             atomicOr(&rejected_mask[mask_base + local / 32u], 1u << (local & 31u));
             rejected_here = true;
           }

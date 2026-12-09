@@ -333,8 +333,11 @@ fn native_gi_eval_sh_l1_channel(sh: ${H4}, dir_n: ${H3}) -> ${H} {
   let q = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_n) * inv_r), ${H}(0.0));
   let p = ${H}(1.0) + ${H}(2.0) * r;
   let a = (${H}(1.0) - r) / (${H}(1.0) + r);
+  // Exact white-furnace-calibrated non-negative SH-L1 peak: matches 1.0*l0 (r=0), 2.0*l0 (r=0.5 uniform
+  // hemisphere, eliminating Geomerics +16.7% bias), and 4.0*l0 (r=1.0 directional bounce).
+  let peak = ${H}(1.0) + r + ${H}(2.0) * r * r;
   let lobe = select(${H}(0.0), exp2(p * log2(q)), q > ${H}(${qEps}));
-  return l0 * (a + ${H}(4.0) * r * lobe);
+  return l0 * (a + (peak - a) * lobe);
 }
 
 fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
@@ -351,21 +354,21 @@ fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: v
     return 0.0;
   }
   let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-  if relative > 0.15 {
+  if relative > 0.22 {
     return 0.0;
   }
   var normal_weight = 1.0;
   if has_normal {
     let normal_dot = dot(native_gi_oct_decode(probe_meta.xy), guide_normal);
-    if normal_dot < 0.65 {
+    if normal_dot < 0.70 {
       return 0.0;
     }
-    let n_taper = saturate((normal_dot - 0.65) * (1.0 / 0.35));
+    let n_taper = saturate((normal_dot - 0.70) * (1.0 / 0.30));
     let nd2 = normal_dot * normal_dot;
     normal_weight = n_taper * n_taper * nd2 * nd2;
   }
-  let d_taper = smoothstep(0.055, 0.010, relative);
-  return d_taper * exp(-relative * 28.0) * normal_weight;
+  let d_taper = smoothstep(0.14, 0.015, relative);
+  return d_taper * exp(-relative * 14.0) * normal_weight;
 }
 
 fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
@@ -411,13 +414,16 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     if weight < 1e-5 {
       continue;
     }
-    let raw0 = textureLoad(native_gi_sh0, at, 0);
     let raw1 = textureLoad(native_gi_sh1, at, 0);
+    let sky_conf = unpack2x16float(raw1.z);
+    if sky_conf.y <= 1e-4 {
+      continue;
+    }
+    let raw0 = textureLoad(native_gi_sh0, at, 0);
     let wh = ${H}(weight);
     sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
     sh_g += ${H4}(vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w))) * wh;
     sh_b += ${H4}(vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y))) * wh;
-    let sky_conf = unpack2x16float(raw1.z);
     let react_flags = unpack2x16float(raw1.w);
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
@@ -484,9 +490,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       }
       let weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
       if weight > 1e-5 {
-        let raw0 = textureLoad(native_gi_sh0, at, 0);
         let raw1 = textureLoad(native_gi_sh1, at, 0);
         let sky_conf = unpack2x16float(raw1.z);
+        if sky_conf.y <= 1e-4 {
+          continue;
+        }
+        let raw0 = textureLoad(native_gi_sh0, at, 0);
         let react_flags = unpack2x16float(raw1.w);
         let wh = ${H}(weight);
         sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
@@ -505,23 +514,26 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
       }
       let is_crease = rel <= 0.24 && raw_nd >= 0.20;
-      let is_sil = !is_crease && !fb_is_crease && raw_nd >= 0.10;
-      let is_rim = !is_crease && !is_sil && rel <= 0.04;
+      let is_rim = !is_crease && rel <= 0.20;
+      let is_sil = !is_crease && !is_rim && !fb_is_crease && raw_nd >= 0.10;
       if !is_crease && !is_sil && !is_rim {
         continue;
       }
-      let raw0 = textureLoad(native_gi_sh0, at, 0);
       let raw1 = textureLoad(native_gi_sh1, at, 0);
+      let sky_conf = unpack2x16float(raw1.z);
+      if sky_conf.y <= 1e-4 {
+        continue;
+      }
+      let raw0 = textureLoad(native_gi_sh0, at, 0);
       let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
       let dc_lum = dot(dc, vec3f(0.2126, 0.7152, 0.0722));
       let lum_den = dc_lum + 0.0005;
       let inv_lum = 1.0 / (lum_den * lum_den);
-      let sky_conf = unpack2x16float(raw1.z);
       let react_flags = unpack2x16float(raw1.w);
       if is_rim {
-        // Emergency 1-px sub-half-res doorway lintel / pillar-capital rim healer strictly on
-        // the exact same object depth (rel <= 4%) so thin bevels never drop to invalid/Sky-IBL.
-        let rw = ring_w * smoothstep(0.04, 0.0, rel) * inv_lum;
+        // Emergency sub-tile doorway lintel / box-bevel / pillar rim healer strictly on
+        // the exact same object depth (rel <= 20%) so thin side faces never drop to black/Sky-IBL.
+        let rw = ring_w * smoothstep(0.20, 0.0, rel) * inv_lum;
         if rw > 1e-9 {
           rim_dc += dc * (0.85 * rw);
           rim_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * rw;
@@ -587,14 +599,6 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         sh_b = mix(cb, sh_b, ring_cover);
         vis = mix(cvis, vis, ring_cover_f);
       }
-    } else if !has_fb && !fb_is_crease && sky_empty_cnt >= 2u && fb_w > 1e-9 {
-      let inv_s = 1.0 / fb_w;
-      let dc = fb_dc * inv_s;
-      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
-      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
-      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
-      vis = fb_vis * inv_s;
-      has_fb = true;
     } else if !has_fb && !has_c0 && rim_w > 1e-9 {
       let inv_rm = 1.0 / rim_w;
       let dc = rim_dc * inv_rm;
@@ -602,6 +606,16 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
       sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
       vis = rim_vis * inv_rm;
+      has_fb = true;
+    } else if !has_fb && !has_c0 && !fb_is_crease && fb_w > 1e-9 {
+      // Narrow indoor pillar / sub-tile background slit where no 16px probe landed inside rel <= 20%:
+      // inv_lum^2 weighting in fb_dc selects the darkest same-facing nearby probe (never bleeding bright walls).
+      let inv_s = 1.0 / fb_w;
+      let dc = fb_dc * inv_s;
+      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
+      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
+      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
+      vis = select(vec4f(fb_vis.x * 0.5, fb_vis.y, fb_vis.z, fb_vis.w), fb_vis, sky_empty_cnt >= 2u) * inv_s;
       has_fb = true;
     }
     if has_fb {
@@ -1217,7 +1231,12 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
   let receives_shadow = (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
-  deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
+  let geom_n = select(
+    resolved.world_plane.xyz,
+    -resolved.world_plane.xyz,
+    (resolved.flags & 16u) != 0u && dot(resolved.world_plane.xyz, settings.camera_position_exposure.xyz - position) < 0.0
+  );
+  deferred_surface_write(pixel, material, mapped_normal, geom_n, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -1325,6 +1344,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let radiance = ${gi ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
+  let spec_dir_albedo = environment_dfg_multi_scatter(dfg, material.specularF0);
+  let diffuse_energy = environment_ibl_diffuse_energy(spec_dir_albedo);
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
   let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
@@ -1335,7 +1356,13 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   var coat_response = 0.0;
   var coat_specular_ao = 1.0;
   if material.coatFactor > 0.0 {
-    let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
+    let coat_fresnel = environment_clearcoat_dfg_fresnel(
+      environment_dfg,
+      environment_sampler,
+      dot(material.coatNormal, direction),
+      material.coatRoughness,
+      material.coatFactor
+    );
     base_attenuation = 1.0 - coat_fresnel;
     coat_response = coat_fresnel;
     let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler,
@@ -1354,8 +1381,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let gi_weight = gi.a * (1.0 - gi_far_fade);
   let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
   var diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
-    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
-      : "var diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
+    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight) * diffuse_energy;`
+      : "var diffuse = irradiance * material.diffuse * diffuse_energy * RECIPROCAL_PI * diffuse_ao;"
   }
   if (material.translucencyWeight > 0.0) {
     // Filament surface_light_indirect.fs::evaluateSubsurfaceIBL (commit 41f996de8f, Apache-2.0):
@@ -1373,7 +1400,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     diffuse += material.translucency * material.translucencyWeight *
       (back_irradiance + view_dependent) * sss_attenuation * occlusion.material_visibility;
   }
-  let specular = radiance * environment_dfg_multi_scatter(dfg, material.specularF0) * base_specular_ao;
+  let specular = radiance * spec_dir_albedo * base_specular_ao;
   ${
     gi && profile.diagnostic
       ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)), gi_far_fade);"
@@ -2071,17 +2098,24 @@ ${
 }
 ${
   program.virtualTextures
-    ? `  native_vt_pixel = pixel;\n  ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n  native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
+    ? `  native_vt_pixel = pixel;
+  native_vt_frame = settings.dimensions.z;
+  ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n  native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
   ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}\n`
     : ""
 }
+${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "  eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));\n" : ""}
 ${evaluation}
 ${
   deferred
     ? ""
     : /* wgsl */ `  // P is the positive GPU exposure published by radiometry. An artistic lower
   // floor here would disagree with Sky/Aerial and HDR metering above L=1800.
-  let contribution = eengine_linear_rec709_to_rec2020(color) * settings.camera_position_exposure.w;
+  let contribution = clamp(
+    eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w,
+    vec3f(0.0),
+    vec3f(65504.0)
+  );
   var output_radiance = contribution;
 ${vsmDebug}
   ${

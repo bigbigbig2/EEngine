@@ -290,8 +290,9 @@ fn main(
       effect_radius = mix(effect_radius, params.xe.output_control.y, far_t);
     }
     let radius = effect_radius * params.xe.effect.z;
-    let falloff_range = params.xe.effect.y * radius;
-    let falloff_from = radius * (1.0 - params.xe.effect.y);
+    let falloff_frac = params.xe.effect.y * 0.80;
+    let falloff_range = falloff_frac * radius;
+    let falloff_from = radius * (1.0 - falloff_frac);
     let falloff_mul = -1.0 / falloff_range;
     let falloff_add = falloff_from / falloff_range + 1.0;
     let pixel_size_at_z = view_z * params.xe.ndc_to_view.x * params.xe.viewport.z;
@@ -300,7 +301,6 @@ fn main(
     let noise = xe_noise(ucoord);
     let max_pyr_level = max(textureNumLevels(depth_pyramid), 1u) - 1u;
     let base_pyr_dims = textureDimensions(depth_pyramid, 0);
-    let small_r_boost = clamp((4.0 - screen_radius) / 40.0, 0.0, 1.0) * 0.20;
     var visibility = 0.0;
     var flat_visibility = 0.0;
     ${directional ? "var bent_accum = vec3f(0.0);" : ""}
@@ -334,12 +334,16 @@ fn main(
         let uv0 = uv + offset_uv;
         let uv1 = uv - offset_uv;
         // Skip off-screen clamped horizon samples so steep walls at viewport borders never darken.
+        // Preserve 100% physical occlusion inside 0..0.55*radius (contact corners & thinwall);
+        // only accelerate falloff for detached foreground blockers floating far ahead of walls.
         if (all(uv0 >= vec2f(0.0)) && all(uv0 <= vec2f(1.0))) {
           let sample0 = contact_ao_sample_position(uv0, mip, max_pyr_level, base_pyr_dims, full_dims, view_z, radius);
           let delta0 = sample0 - center;
           let distance0 = max(length(delta0), 1.0e-20);
           let horizon_vec0 = delta0 / distance0;
-          let weight0 = clamp(distance0 * falloff_mul + falloff_add, 0.0, 1.0);
+          let fg_excess0 = max(-delta0.z - 0.55 * radius, 0.0);
+          let falloff_dist0 = distance0 + fg_excess0 * 0.75;
+          let weight0 = clamp(falloff_dist0 * falloff_mul + falloff_add, 0.0, 1.0);
           let sample_cos0 = mix(low0, dot(horizon_vec0, view_vec), weight0);
           horizon0 = max(horizon0, sample_cos0);
         }
@@ -348,7 +352,9 @@ fn main(
           let delta1 = sample1 - center;
           let distance1 = max(length(delta1), 1.0e-20);
           let horizon_vec1 = delta1 / distance1;
-          let weight1 = clamp(distance1 * falloff_mul + falloff_add, 0.0, 1.0);
+          let fg_excess1 = max(-delta1.z - 0.55 * radius, 0.0);
+          let falloff_dist1 = distance1 + fg_excess1 * 0.75;
+          let weight1 = clamp(falloff_dist1 * falloff_mul + falloff_add, 0.0, 1.0);
           let sample_cos1 = mix(low1, dot(horizon_vec1, view_vec), weight1);
           horizon1 = max(horizon1, sample_cos1);
         }
@@ -378,7 +384,7 @@ fn main(
 
     // Ratio-normalized visibility removes discrete slice-angle quadrature variance on grazing flat walls
     // while preserving exact cosine-weighted horizon occlusion inside crevices and 90-degree corners.
-    vis_raw = clamp(visibility / max(flat_visibility, 1.0e-5) + small_r_boost, 0.0, 1.0);
+    vis_raw = clamp(visibility / max(flat_visibility, 1.0e-5), 0.0, 1.0);
     ${
       directional
         ? `let bent_len2 = dot(bent_accum, bent_accum);
@@ -414,8 +420,8 @@ fn main(
     let center_ray = params.xe.ndc_to_view.xy * center_uv + params.xe.ndc_to_view.zw;
     let step_ray = params.xe.ndc_to_view.xy * (f32(${rate}u) * params.xe.viewport.zw);
     let center_pos = vec3f(center_ray * view_z_store, view_z_store);
-    let inv_plane_tol = 1.0 / max(0.015 * params.xe.effect.x, view_z_store * 0.008);
-    let inv_z_scale = 10.0 / max(view_z_store, 0.05);
+    let inv_plane_tol = 1.0 / max(0.010 * params.xe.effect.x, view_z_store * 0.006);
+    let inv_z_scale = 12.0 / max(view_z_store, 0.05);
     var wsum = 0.0;
     ${directional ? "var sum_val = vec4f(0.0);" : "var sum_vis = 0.0;"}
     for (var dy = -2; dy <= 2; dy++) {
@@ -444,7 +450,7 @@ fn main(
         }
         let sn = contact_ao_unpack_lds_normal(wg_norm[sidx]);
         let nd = max(dot(normal, sn), 0.0);
-        if (nd < 0.72) {
+        if (nd < 0.78) {
           continue;
         }
         let n_ray = center_ray + vec2f(f32(dx), f32(dy)) * step_ray;
@@ -454,7 +460,7 @@ fn main(
         let pw = 1.0 / (1.0 + rel_plane * rel_plane);
         let rel_d = abs(sz - view_z_store) * inv_z_scale;
         let dw = 1.0 / (1.0 + rel_d * rel_d);
-        let sw = 1.0 / (1.0 + 0.25 * f32(dx * dx + dy * dy));
+        let sw = 1.0 / (1.0 + 0.35 * f32(dx * dx + dy * dy));
         let nd2 = nd * nd;
         let nd4 = nd2 * nd2;
         let nd8 = nd4 * nd4;

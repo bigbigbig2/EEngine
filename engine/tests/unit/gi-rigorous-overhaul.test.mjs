@@ -20,7 +20,7 @@ test("Wave 3 Pass 2B2 reads shared half-res PrevLitHistory (rgba16float + r32flo
   assert.ok(resolve.includes("gi_prev_lit_hdr: texture_2d<f32>"));
   assert.ok(resolve.includes("gi_prev_lit_depth: texture_2d<f32>"));
   assert.ok(resolve.includes("gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0)"));
-  assert.ok(resolve.includes("let rad = gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
+  assert.ok(resolve.includes("gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
 });
 
 test("Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes preserve exact 2*pi solid angle", () => {
@@ -51,7 +51,7 @@ test("Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes preserve exa
 test("Pass 2A uses deterministic 5-tap cross, full 4-cell mean, and cosine-weighted structured importance sampling", () => {
   const src = giScreenProbeScreenTraceWgsl(false, 8);
   assert.ok(!src.includes("let hAxis = (frame & 1u)"), "must not alternate 3-tap axis by frame parity");
-  assert.ok(src.includes("let offs5 = array<vec2i, 5>("), "deterministic 5-tap coplanar cross required");
+  assert.ok(src.includes("let off5 = vec2i("), "deterministic 5-tap coplanar cross required");
   assert.ok(src.includes("let v00 = textureLoad(gi_oct_prev, baseTex, 0);"));
   assert.ok(src.includes("let v10 = textureLoad(gi_oct_prev, baseTex + vec2i(1, 0), 0);"));
   assert.ok(src.includes("let v01 = textureLoad(gi_oct_prev, baseTex + vec2i(0, 1), 0);"));

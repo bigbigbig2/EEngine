@@ -905,22 +905,28 @@ fn native_visibility_vertex(
   return output;
 }
 @fragment
-fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
+fn native_visibility_fragment(
+  fragment: NativeMrtVertex,
+  @builtin(front_facing) front_facing: bool
+) -> NativeMrtOutput {
   native_init_constant_offset();
   let pixel = vec2u(fragment.position.xy);
-  settings.source = vec4u(view.mrt_params.x, 0u, 0u, view.mrt_params.w & 1u);
-  ${usesVt ? "native_vt_pixel = pixel;" : ""}
+  settings.source = vec4u(view.mrt_params.x, view.mrt_params.y, 0u, view.mrt_params.w & 1u);
+  ${usesVt ? "native_vt_pixel = pixel;\n  native_vt_frame = view.mrt_params.y;" : ""}
+  ${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "eengine_mip_bias_grad_scale = exp2(bitcast<f32>(view.mrt_params.x));" : ""}
   let entry = native_material_entry(fragment.material);
   var normal = vec3f(0.0, 0.0, 1.0);
   var geometric = vec3f(0.0, 0.0, 1.0);
+  var unflipped_geometric = vec3f(0.0, 0.0, 1.0);
   var spec_aa_var = 0.0;
   ${needsTangent ? "var basis = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));" : ""}
   {
     let pos_dx = dpdx(fragment.world_position.xyz);
     let pos_dy = dpdy(fragment.world_position.xyz);
     geometric = native_safe_normal(cross(pos_dy, pos_dx), vec3f(0.0, 0.0, 1.0));
-    let unflipped = native_safe_normal(fragment.normal.xyz, geometric);
-    let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
+    unflipped_geometric = select(-geometric, geometric, front_facing);
+    let unflipped = native_safe_normal(fragment.normal.xyz, unflipped_geometric);
+    let flip = (fragment.flags & 16u) != 0u && !front_facing;
     normal = select(unflipped, -unflipped, flip);
     let world_dn_dx = dpdx(normal);
     let world_dn_dy = dpdy(normal);
@@ -940,8 +946,9 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
       unflipped_tangent = implicit_t.xyz;
       tangent_w = implicit_t.w;
     }
-    let tangent = select(unflipped_tangent, -unflipped_tangent, flip);
-    basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);`
+    // glTF 2.0 sec 3.7.2.1: on double-sided backfaces, reverse N while keeping world-UV T and B intact.
+    let bitangent = cross(unflipped, unflipped_tangent) * tangent_w;
+    basis = mat3x3f(unflipped_tangent, bitangent, normal);`
         : ""
     }
   }
@@ -970,7 +977,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     eff_roughness,
     eff_occlusion,
     mapped_normal,
-    normal,
+    geometric,
     deferred_seed_meta,
     receives_shadow,
     view.mrt_params.y
@@ -1009,7 +1016,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
       &material,
       &mapped_normal,
       position,
-      geometric,
+      unflipped_geometric,
       foliage_view_dir,
       foliage_cam_dist,
       fragment.flags,
@@ -1054,7 +1061,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   let packed = deferred_pack_mrt(
     material,
     mapped_normal,
-    normal,
+    geometric,
     base_radiance,
     canopy_atten,
     deferred_seed_meta,
@@ -1068,7 +1075,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     material.roughness,
     material.occlusion,
     mapped_normal,
-    normal,
+    geometric,
     deferred_seed_meta,
     receives_shadow,
     view.mrt_params.y
@@ -1194,8 +1201,8 @@ export function nativePacketVtFeedbackShader(
 ${uvSelectBlock}
       let vt_meta = vt_fb_meta(entry.constant_base, ${slot.metadataSlot}u, packed_meta);
       let coord = ${coordExpr};
-      let aniso = ${slot.linear && slot.maxAniso > 1 ? `min(ceil(coord.pmax / max(coord.pmin, 1e-30)), ${slot.maxAniso.toFixed(1)})` : "1.0"};
-      let lambda = clamp(0.5 * log2(max(coord.pmax / max(aniso, 1.0), 1e-30)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
+      let aniso = ${slot.linear && slot.maxAniso > 1 ? `clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, ${slot.maxAniso.toFixed(1)})` : "1.0"};
+      let lambda = clamp(log2(max(coord.pmax / aniso, 1e-12)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
       let level = u32(floor(lambda));
       let page = vt_fb_page_at(vt_meta, level, coord.uv);
       let encoded = (page & 0x00ffffffu) | ((level & 15u) << 24u) | select(0u, 0x10000000u, level >= vt_meta.tail) | imp_bit;
@@ -1255,10 +1262,12 @@ fn vt_fb_meta(material: u32, metadata: u32, packed: u32) -> VtFbMeta {
 fn vt_fb_coord(extent: vec2f, address: u32, original_uv: vec2f, source_dx: vec2f, source_dy: vec2f) -> VtFbCoord {
   let tex_dx = source_dx * extent;
   let tex_dy = source_dy * extent;
-  let len_x = dot(tex_dx, tex_dx);
-  let len_y = dot(tex_dy, tex_dy);
-  let pmax = max(len_x, len_y);
-  let pmin = min(len_x, len_y);
+  let ja = tex_dx.x * tex_dx.x + tex_dy.x * tex_dy.x;
+  let jb = tex_dx.x * tex_dx.y + tex_dy.x * tex_dy.y;
+  let jc = tex_dx.y * tex_dx.y + tex_dy.y * tex_dy.y;
+  let jdisc = sqrt(max(0.0, (ja - jc) * (ja - jc) + 4.0 * jb * jb));
+  let pmax = sqrt(max(0.0, (ja + jc + jdisc) * 0.5));
+  let pmin = sqrt(max(0.0, (ja + jc - jdisc) * 0.5));
   var uv = original_uv;
   let mode_u = address & 3u;
   let mode_v = (address >> 2u) & 3u;

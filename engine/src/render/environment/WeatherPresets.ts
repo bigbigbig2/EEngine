@@ -140,10 +140,10 @@ export const WEATHER_AUTO_EXPOSURE_SETTINGS: Readonly<Partial<ExposureSettings>>
   meteringCenterWeight: 0.35,
   highlightBand: 0.02,
   compensationCurve: Object.freeze([
-    Object.freeze([-7.2, -1.15] as const),
-    Object.freeze([-4.6, 0.55] as const),
-    Object.freeze([-3.0, 1.35] as const),
-    Object.freeze([-1.5, 2.30] as const),
+    Object.freeze([-7.2, -2.47] as const),
+    Object.freeze([-4.6, -0.77] as const),
+    Object.freeze([-3.0, 0.03] as const),
+    Object.freeze([-1.5, 0.98] as const),
   ] as const),
 });
 

@@ -676,16 +676,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     const sdfBacklog = input.worldSdf.pendingBacklog;
     const cameraMoved = cameraTeleported || dist2Cam > 0.0025 || cameraRotated;
     if (cameraTeleported) {
-      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 24);
-    } else if (largeRotation) {
-      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 8);
-    }
-    if (sdfBacklog > 0) {
-      // Do not burn birth burst budget or advance static convergence while World SDF pages are
-      // still composing; arm a post-compose burst so newly resolved regions birth immediately.
-      this.stationarySteps = 0;
-      this.staticIdleFrames = 0;
-      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 24);
+      this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 12);
     }
     if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
       this.stationarySteps = 0;
@@ -705,22 +696,23 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (this.stepsSinceClear < 24) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
     } else if (this.teleportBurstSteps > 0) {
-      if (sdfBacklog > 0) {
-        birthBudget = 256;
-      } else {
-        birthBudget = 512;
-        this.teleportBurstSteps--;
-      }
+      birthBudget = (this.steps & 1) === 0 ? 192 : 0;
+      this.teleportBurstSteps--;
     } else if (this.stationarySteps < 48) {
-      // Sustained moving-camera birth throughput (256 cells/frame during walking/panning)
-      // so newly revealed corridors never starve SurfaceCache voxels.
-      birthBudget = 256;
+      // Amortize exact BVH birth queries across moving frames so 75% of smooth walking/panning
+      // frames pay 0.00 ms (skipping exactTrace + materials.encode), while still birthing 1,920+
+      // cells/sec (3,840+ cells/sec on fast whips).
+      if (largeRotation) {
+        birthBudget = (this.steps & 1) === 0 ? 192 : 0;
+      } else {
+        birthBudget = (this.steps & 3) === 0 ? 128 : 0;
+      }
     } else if (this.stationarySteps >= 256 && dirtyCount === 0 && respCode === 0) {
-      // Converged static camera keeps 15/16 frames at 0 birth pass overhead (0.00 ms p50)
-      // while checking indirect zero-cost birth queue every 16th frame to avoid permanent starvation.
-      birthBudget = (this.stationarySteps & 15) === 0 ? 64 : 0;
+      // Amortized static birth budget (8 cells every 8th frame): eliminates periodic birth spikes
+      // while keeping slow background discovery active.
+      birthBudget = (this.stationarySteps & 7) === 0 ? 8 : 0;
     } else {
-      birthBudget = (this.stationarySteps & 3) === 0 ? 64 : 0;
+      birthBudget = (this.stationarySteps & 1) === 0 ? 8 : 0;
     }
 
     const windowSize = respCode === 1 ? GI_SURFACE_CACHE_CAPACITY : GI_SURFACE_CACHE_UPDATE_WINDOW;

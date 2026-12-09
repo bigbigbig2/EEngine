@@ -117,7 +117,8 @@ test("Renderer resize separates CSS, DPR output and scaled internal extents", ()
     renderer.resize(800, 600);
     const evidence = renderer.resolutionEvidence();
     assert.deepEqual(evidence.output, [800 * dpr, 600 * dpr]);
-    assert.deepEqual(evidence.internal, [Math.floor(600 * dpr), Math.floor(450 * dpr)]);
+    const align16 = (dim) => Math.min(dim, Math.max(16, Math.round((dim * 0.75) / 16) * 16));
+    assert.deepEqual(evidence.internal, [align16(800 * dpr), align16(600 * dpr)]);
     assert.equal(canvas.width, evidence.output[0]);
     assert.equal(canvas.style.width, "800px");
   }

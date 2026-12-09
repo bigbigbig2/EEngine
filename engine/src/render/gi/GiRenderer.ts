@@ -61,6 +61,10 @@ export interface GiRendererFrame {
    * (G2) is wired in. The frame then binds a neutral D (alpha 0: Native keeps diffuse
    * IBL) — the approved transitional product (design doc §6.1 "先删后建"). */
   readonly active: boolean;
+  /** True when screen probes should execute on GPU (including pre-fade background warm-up). */
+  readonly computeReady: boolean;
+  /** Smooth 0..1 activation blend eliminating single-frame cold-start black flashes. */
+  readonly fade: number;
   /** Probe grid SH-L1 first 8 f16 coefficients (rgba32uint, binding 17, design §3.4). */
   readonly diffuse: GPUTexture;
   /** Probe grid SH-L1 last 4 f16 coefficients + skyVis/confidence/reactivity (rgba32uint, binding 18). */
@@ -82,7 +86,11 @@ export interface GiRendererFrame {
 interface ViewState {
   camera: readonly [number, number, number];
   forward: readonly [number, number, number];
+  warmFrames: number;
 }
+
+const GI_WARMUP_FRAMES = 4;
+const GI_CROSSFADE_FRAMES = 8;
 
 const LIGHTING_EVENT_DEGREES = 5;
 const LIGHTING_EVENT_LUMINANCE = 0.2;
@@ -340,7 +348,7 @@ export class GiRenderer {
     const position = [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!] as const;
     let state = this.views.get(input.view);
     if (state === undefined) {
-      state = { camera: position, forward: [0, 0, -1] };
+      state = { camera: position, forward: [0, 0, -1], warmFrames: 0 };
       this.views.set(input.view, state);
     }
     state.camera = position;
@@ -367,6 +375,8 @@ export class GiRenderer {
       this.lease?.generation !== null &&
       this.worldSdf.instanceOverflowGenerations === 0;
     let active = false;
+    let computeReady = false;
+    let fade = 0;
     let diffuse = this.neutralSh0;
     let visibility = this.neutralSh1;
     let identity = this.neutralMeta;
@@ -374,6 +384,7 @@ export class GiRenderer {
     let probeGeometry = this.neutralProbeGeometry;
     if (override !== null) {
       active = true;
+      fade = 1;
       diffuse = override.diffuse;
       visibility = override.visibility;
       identity = override.identity;
@@ -385,17 +396,27 @@ export class GiRenderer {
         this.settings.profile,
         this.lastFence
       );
-      active = true;
-      diffuse = output.diffuse;
-      visibility = output.visibility;
-      identity = output.identity;
-      octFiltered = output.octFiltered;
-      probeGeometry = output.probeGeometry;
+      computeReady = true;
+      state.warmFrames = Math.min(state.warmFrames + 1, GI_WARMUP_FRAMES + GI_CROSSFADE_FRAMES);
+      if (state.warmFrames > GI_WARMUP_FRAMES) {
+        const t = Math.min(1, (state.warmFrames - GI_WARMUP_FRAMES) / GI_CROSSFADE_FRAMES);
+        fade = t * t * (3 - 2 * t);
+        active = true;
+        diffuse = output.diffuse;
+        visibility = output.visibility;
+        identity = output.identity;
+        octFiltered = output.octFiltered;
+        probeGeometry = output.probeGeometry;
+      }
+    } else {
+      state.warmFrames = 0;
     }
     return Object.freeze({
       owner: this,
       command: input.command,
       active,
+      computeReady,
+      fade,
       diffuse,
       visibility,
       identity,
@@ -684,7 +705,7 @@ export class GiRenderer {
       }
     }
     if (
-      frame.active &&
+      frame.computeReady &&
       this.oracleProbeOverride === null &&
       this.screenProbes !== null &&
       this.worldSdf !== null &&

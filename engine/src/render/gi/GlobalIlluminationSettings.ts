@@ -32,7 +32,7 @@ export const GLOBAL_ILLUMINATION_DEFAULTS: GlobalIlluminationSettings = Object.f
   enabled: false,
   profile: "performance",
   contactOcclusion: 0.75,
-  shortRangeAoRadiusMeters: 0.35,
+  shortRangeAoRadiusMeters: 1.2,
   sssrMaxRoughness: 0.35
 });
 

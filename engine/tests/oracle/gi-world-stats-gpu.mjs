@@ -5,7 +5,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { prepareRendererProfile, readDevToolsFrames } from "../../.test-dist/devtools.js";
 import {
-  GI_WORLD_TRACE_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES,
+  GI_WORLD_TRACE_BATCH_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES,
   GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP,
 } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 import {
@@ -291,7 +291,7 @@ export async function runGiWorldStatsGpu() {
     const hitBuf = device.createBuffer({ label: "stats hits", size: hitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const hitRead = device.createBuffer({ label: "stats hits read", size: hitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const sdfRes = state.worldSdf.tracingResources;
-    const traceMod = device.createShaderModule({ label: "stats trace", code: GI_WORLD_TRACE_WGSL });
+    const traceMod = device.createShaderModule({ label: "stats trace", code: GI_WORLD_TRACE_BATCH_WGSL });
     const tracePipe = await device.createComputePipelineAsync({ label: "stats trace", layout: "auto", compute: { module: traceMod, entryPoint: "gi_world_trace_batch" } });
     const mkGroup = (rb) => device.createBindGroup({
       layout: tracePipe.getBindGroupLayout(0),

@@ -75,6 +75,7 @@ const EENGINE_TEXTURE_REF_ROUTING_SHIFT: u32 = ${GPU_TEXTURE_REF_ROUTING_SHIFT}u
 const EENGINE_TEXTURE_REF_ROUTING_MASK: u32 = 0x${GPU_TEXTURE_REF_ROUTING_MASK.toString(16).padStart(8, "0")}u;
 const EENGINE_TEXTURE_REF_LAYER_MASK: u32 = 0x${GPU_TEXTURE_REF_LAYER_MASK.toString(16).padStart(8, "0")}u;
 const EENGINE_TEXTURE_BANK_COUNT: u32 = ${GPU_TEXTURE_BANK_COUNT}u;
+var<private> eengine_mip_bias_grad_scale: f32 = 1.0;
 
 fn eengine_texture_ref_version(texture_ref: u32) -> u32 {
   return (texture_ref & EENGINE_TEXTURE_REF_VERSION_MASK) >> EENGINE_TEXTURE_REF_VERSION_SHIFT;
@@ -114,12 +115,14 @@ fn eengine_sample_texture_clamped(
   texture: texture_2d_array<f32>, texture_sampler: sampler, texture_ref: u32,
   sampler_class: u32, uv: vec2f, layer: i32, uv_dx: vec2f, uv_dy: vec2f
 ) -> vec4f {
+  let sdx = uv_dx * eengine_mip_bias_grad_scale;
+  let sdy = uv_dy * eengine_mip_bias_grad_scale;
   let dimensions = textureDimensions(texture, 0);
-  let footprint = max(length(uv_dx * vec2f(dimensions)), length(uv_dy * vec2f(dimensions)));
+  let footprint = max(length(sdx * vec2f(dimensions)), length(sdy * vec2f(dimensions)));
   let lod = max(log2(max(footprint, 1.0)), 0.0);
   let code = (sampler_class & EENGINE_MATERIAL_SAMPLER_MIP_MASK) >> EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
   if code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE {
-    return textureSampleGrad(texture, texture_sampler, uv, layer, uv_dx, uv_dy);
+    return textureSampleGrad(texture, texture_sampler, uv, layer, sdx, sdy);
   }
   let max_mip = u32(floor(log2(f32(max(dimensions.x, dimensions.y)))));
   let min_mip = select(code, 0u,
@@ -136,12 +139,14 @@ fn eengine_sample_texture_clamped_capped(
   texture: texture_2d_array<f32>, texture_sampler: sampler, texture_ref: u32,
   sampler_class: u32, uv: vec2f, layer: i32, uv_dx: vec2f, uv_dy: vec2f, maximum_lod: f32
 ) -> vec4f {
+  let sdx = uv_dx * eengine_mip_bias_grad_scale;
+  let sdy = uv_dy * eengine_mip_bias_grad_scale;
   let dimensions = textureDimensions(texture, 0);
-  let footprint = max(length(uv_dx * vec2f(dimensions)), length(uv_dy * vec2f(dimensions)));
+  let footprint = max(length(sdx * vec2f(dimensions)), length(sdy * vec2f(dimensions)));
   let lod = max(log2(max(footprint, 1.0)), 0.0);
   let code = (sampler_class & EENGINE_MATERIAL_SAMPLER_MIP_MASK) >> EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
   if code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE {
-    return textureSampleGrad(texture, texture_sampler, uv, layer, uv_dx, uv_dy);
+    return textureSampleGrad(texture, texture_sampler, uv, layer, sdx, sdy);
   }
   let max_mip = u32(floor(log2(f32(max(dimensions.x, dimensions.y)))));
   let min_mip = select(code, 0u,

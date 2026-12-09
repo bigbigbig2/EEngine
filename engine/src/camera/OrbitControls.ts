@@ -8,6 +8,7 @@
  */
 
 import type { PerspectiveCamera } from "./PerspectiveCamera.js";
+import { registerCameraControls, unregisterCameraControls } from "./CameraControlsRegistry.js";
 import { ChangeSignal } from "../core/Signal.js";
 import { Vec3 } from "../core/math/Vec3.js";
 
@@ -85,6 +86,7 @@ export class OrbitControls {
     this.syncFromCamera();
     this.connectPointer();
     this.connectKeyboard();
+    registerCameraControls(camera, this);
   }
 
   get minDistance(): number {
@@ -419,6 +421,7 @@ export class OrbitControls {
   }
 
   dispose(): void {
+    unregisterCameraControls(this.camera, this);
     this.disconnectPointer();
     this.stopListenToKeyEvents();
     this.resizeObserver?.disconnect();

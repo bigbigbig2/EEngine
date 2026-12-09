@@ -1,6 +1,6 @@
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_INSTANCE_GROUP_EMPTY_SLOT, GPU_INSTANCE_GROUP_WGSL } from "../gpu/GpuInstanceGroups.js";
-import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
+import { HIERARCHY_LOD_WGSL, hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
 import {
   subgroupDirectivesWgsl,
@@ -197,12 +197,42 @@ fn prepare_snapshot_dispatch() {
  * Wave 4: 0-barrier arbitrary-width `subgroups` compaction (2-barrier Core fallback).
  */
 export function viewGeometryCullInstancesWgsl(
-  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_CULL_CAPS
+  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_CULL_CAPS,
+  shadowAware = true
 ): string {
+  const shadowHeader = shadowAware
+    ? `${hierarchyShadowLodWgsl()}
+${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(4)")}`
+    : `${HIERARCHY_LOD_WGSL}`;
+  const shadowBoundsTest = shadowAware
+    ? `  if (view.orthographic.w != 0.0 && !hierarchy_shadow_aabb_requested_layer(world - radius, world + radius, static_only)) {
+    return false;
+  }`
+    : "";
+  const shadowPreCull = shadowAware
+    ? `      var static_only = false;
+      var shadow_foliage_culled = false;
+      if (view.orthographic.w != 0.0) {
+        let wpo_w = shadow_wpo_weight(transform[3].xyz, instance.flags);
+        wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * wpo_w;
+        static_only = wpo_w <= 0.0;
+        if ((instance.flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u) {
+          shadow_foliage_culled = true;
+        }
+        let max_at_dist = shadow_alpha_tested_max_dist();
+        if (!shadow_foliage_culled && max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
+          let ws = hierarchy_transform_sphere(instance.bounds_sphere, transform);
+          let cam_dist = length(ws.center - shadow_tiles.wpo_origin_dist.xyz) - ws.radius;
+          if (cam_dist > max_at_dist) {
+            shadow_foliage_culled = true;
+          }
+        }
+      }`
+    : `      let static_only = false;
+      let shadow_foliage_culled = false;`;
   return /* wgsl */ `
 ${subgroupDirectivesWgsl(caps)}${GPU_INSTANCE_RECORD_WGSL}
-${hierarchyShadowLodWgsl()}
-${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(4)")}
+${shadowHeader}
 ${CULL_SETTINGS_WGSL}
 
 @group(0) @binding(0) var<uniform> view: EEngineHierarchyView;
@@ -241,9 +271,7 @@ fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, win
   if (any(world != world) || any(radius != radius) || any(abs(world) >= vec3f(1e19))) {
     return true;
   }
-  if (view.orthographic.w != 0.0 && !hierarchy_shadow_aabb_requested_layer(world - radius, world + radius, static_only)) {
-    return false;
-  }
+${shadowBoundsTest}
   for (var i = 0u; i < 6u; i++) {
     let plane = view.frustum_planes[i];
     let guard = (dot(abs(plane.xyz), abs(world)) + abs(plane.w)) * 0.0000019073486328125;
@@ -289,24 +317,7 @@ fn cull_instances(
     if (flags_ok) {
       let transform = eengine_instance_current_object_to_world(instance);
       var wind_pad = select(0.0, max(cull.wind.x, 0.0), (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
-      var static_only = false;
-      var shadow_foliage_culled = false;
-      if (view.orthographic.w != 0.0) {
-        let wpo_w = shadow_wpo_weight(transform[3].xyz, instance.flags);
-        wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * wpo_w;
-        static_only = wpo_w <= 0.0;
-        if ((instance.flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u) {
-          shadow_foliage_culled = true;
-        }
-        let max_at_dist = shadow_alpha_tested_max_dist();
-        if (!shadow_foliage_culled && max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
-          let ws = hierarchy_transform_sphere(instance.bounds_sphere, transform);
-          let cam_dist = length(ws.center - shadow_tiles.wpo_origin_dist.xyz) - ws.radius;
-          if (cam_dist > max_at_dist) {
-            shadow_foliage_culled = true;
-          }
-        }
-      }
+${shadowPreCull}
       if (!shadow_foliage_culled && cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad, static_only)) {
         let word = slot >> 5u;
         let bit = 1u << (slot & 31u);

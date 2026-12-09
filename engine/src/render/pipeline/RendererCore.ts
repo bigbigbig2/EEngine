@@ -1800,6 +1800,9 @@ export class Renderer {
   }> | null = null;
   private readonly _graphCache = new CompiledFrameGraphCache(8);
   private readonly _programCache = new FrameProgramCache(8);
+  private _vtPrevKey = "";
+  private readonly _vtPrevVp = new Float64Array(16);
+  private _vtHasPrevVp = false;
   private _hotSwapEpoch = 0;
   protected deviceEpoch = 1;
   packed_visibility_sse_threshold = 4;
@@ -2276,6 +2279,40 @@ export class Renderer {
   /** Cold diagnostic access to the latest prepared NativeSurface products. */
   inspectSurfaceProducts() {
     return this._defaultViewState?.surface.lastProducts ?? null;
+  }
+
+  /**
+   * Cold diagnostic access to live multi-channel GPU products for ECP v2 AOV
+   * linear readback and pixel microscope (0 B / 0 Pass when uncalled).
+   */
+  inspectAuditProducts() {
+    const state = this._defaultViewState;
+    if (!state) {
+      return null;
+    }
+    const surface = state.surface.lastProducts;
+    if (!surface) {
+      return null;
+    }
+    return {
+      surface,
+      taaHdr: state.nativeTaa.lastOutputTexture,
+      preTaaHdr: state.nativeTaa.lastInputTexture,
+      seed: {
+        identity: state.seed.oracleIdentityTexture(),
+        dynamicVelocity: state.seed.oracleSeedTexture(),
+        viewBuffer: state.seed.oracleViewBuffer()
+      },
+      sssr: state.reflection?.lastProducts ?? null,
+      exposureBuffer: state.exposure.lastExposureBuffer,
+      aoPass: this._contactAo ?? null,
+      aoSettings: this.ambientOcclusionSettings,
+      internalWidth: state.width,
+      internalHeight: state.height,
+      outputWidth: state.outputWidth,
+      outputHeight: state.outputHeight,
+      frameIndex: state.frameCount
+    };
   }
 
   /**
@@ -2884,6 +2921,36 @@ export class Renderer {
       phaseIndex: Math.max(0, state.frameCount - 1) % state.temporal.jitter.jitter_sequence_size
     });
   }
+
+  /** Cold diagnostic audit of every registered TemporalHistoryRegistry slot. */
+  temporalHistoryAudit(view?: View) {
+    const state = view ? this.viewStates.get(view) : this._defaultViewState;
+    if (!state) {
+      return null;
+    }
+    const entries = state.temporal.histories.descriptors().map((desc) => {
+      const slot = state.temporal.histories.state(desc.name);
+      return {
+        name: slot.name,
+        semantic: desc.semantic,
+        resolutionDomain: desc.resolutionDomain,
+        format: desc.format,
+        active: slot.active,
+        valid: slot.valid,
+        readValid: slot.readValid,
+        revision: slot.revision,
+        invalidationCount: slot.invalidationCount,
+        lastInvalidationReason: slot.lastInvalidationReason,
+        preExposureScale: slot.preExposureScale
+      };
+    });
+    return Object.freeze({
+      submittedSamples: state.frameCount,
+      inputHistoryValid: state.seed.inputHistoryValid,
+      temporalPolicy: state.temporalPolicy,
+      histories: entries
+    });
+  }
   /** CPU-observed submission/completion evidence, available after initialization.
    * Completion latency includes browser scheduling; it is not GPU frame time. */
   frameSubmissionEvidence() {
@@ -3260,6 +3327,9 @@ export class Renderer {
       }
     } else {
       fence = this.device.queue.onSubmittedWorkDone();
+      if (effects?.gi) {
+        fence = Promise.all([fence, this.releaseWorldGi(scene, fence)]).then(() => undefined);
+      }
     }
     await fence;
     if (effects && this.worldStates.get(scene) === effects) {
@@ -4043,7 +4113,9 @@ export class Renderer {
     if (viewport.x + viewport.width > target.width || viewport.y + viewport.height > target.height) {
       throw new RangeError("View viewport exceeds its target");
     }
-    const scale = view === this.defaultView ? this.resolutionScale : (view.options.renderScale ?? 1);
+    const isDefaultView =
+      view === this.defaultView || (!this.defaultView && view === this.pendingDefaultView);
+    const scale = isDefaultView ? this.resolutionScale : (view.options.renderScale ?? 1);
     const width = this.alignScaledDimension(viewport.width, scale);
     const height = this.alignScaledDimension(viewport.height, scale);
     planNativeExecutionBins(this.device.limits, { width, height, bins: [] });
@@ -5103,11 +5175,7 @@ export class Renderer {
         ambientOcclusionKey === null
           ? null
           : aoRadiusCoupling.farRadiusMeters > 0
-            ? JSON.stringify([
-                ambientOcclusionKey,
-                Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit),
-                Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)
-              ])
+            ? `${ambientOcclusionKey}|${Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit)}|${Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)}`
             : ambientOcclusionKey;
       const effectiveAmbientOcclusionChanged = effectiveAmbientOcclusionKey !== state.aoKey;
       const effectiveReflectionSettings = giEffectiveSssrSettings(
@@ -5116,10 +5184,7 @@ export class Renderer {
         giSettings
       );
       const effectiveReflectionColorKey = reflectionEnabled
-        ? JSON.stringify([
-            screenSpaceReflectionsHistoryKey(effectiveReflectionSettings),
-            Math.fround(effectiveReflectionSettings.strength)
-          ])
+        ? `${screenSpaceReflectionsHistoryKey(effectiveReflectionSettings)}|${Math.fround(effectiveReflectionSettings.strength)}`
         : null;
       if (effectiveAmbientOcclusionChanged || effectiveReflectionColorKey !== state.reflectionColorKey) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
@@ -5150,48 +5215,64 @@ export class Renderer {
         ? this._graphics.texture_residency.virtualTextures
         : null;
       if (virtualTextures && !batch.devicePrepared.has(virtualTextures)) {
-        virtualTextures.prepareFrame(
-          command,
-          frameIndex,
-          JSON.stringify(
-            batch.observations.map((o) => [
-              o.view.id,
-              o.scene.changeRevision,
-              o.state.width,
-              o.state.height,
-              this.deviceEpoch
-            ])
-          )
-        );
+        let vtFrameKey = "";
+        for (let i = 0; i < batch.observations.length; i++) {
+          const o = batch.observations[i]!;
+          if (i > 0) {
+            vtFrameKey += ";";
+          }
+          vtFrameKey += `${o.view.id},${o.scene.changeRevision},${o.state.width},${o.state.height},${this.deviceEpoch}`;
+        }
+        let vtStatic =
+          batch.observations.length === 1 &&
+          this._vtHasPrevVp &&
+          vtFrameKey === this._vtPrevKey;
+        const vtVp = batch.observations[0]?.state.camera.viewProjectionMatrix;
+        if (vtStatic && vtVp) {
+          for (let i = 0; i < 16; i++) {
+            if (Math.abs((vtVp[i] ?? 0) - this._vtPrevVp[i]!) > 1e-6) {
+              vtStatic = false;
+              break;
+            }
+          }
+        } else {
+          vtStatic = false;
+        }
+        if (!vtStatic) {
+          this._vtPrevKey = vtFrameKey;
+          if (batch.observations.length === 1 && vtVp) {
+            for (let i = 0; i < 16; i++) {
+              this._vtPrevVp[i] = vtVp[i] ?? 0;
+            }
+            this._vtHasPrevVp = true;
+          } else {
+            this._vtHasPrevVp = false;
+          }
+        }
+        const vtState = virtualTextures.state();
+        const collectFeedback =
+          !vtStatic ||
+          frameIndex < 32 ||
+          !vtState.complete ||
+          vtState.pending > 0 ||
+          (frameIndex & 3) === 0;
+        virtualTextures.prepareFrame(command, frameIndex, vtFrameKey, collectFeedback);
         batch.devicePrepared.add(virtualTextures);
       }
       const family = batch.observations.filter((o) => o.scene === scene);
       if (refinement && streaming && firstWorldView) {
+        let refKey = "";
+        for (let i = 0; i < family.length; i++) {
+          const o = family[i]!;
+          const vp = o.state.camera.viewProjectionMatrix;
+          refKey += `${o.view.id},${o.state.width},${o.state.height},${vp[0]},${vp[1]},${vp[2]},${vp[3]},${vp[4]},${vp[5]},${vp[6]},${vp[7]},${vp[8]},${vp[9]},${vp[10]},${vp[11]},${vp[12]},${vp[13]},${vp[14]},${vp[15]}|`;
+        }
+        const env = scene.physical_environment;
+        const sunDir = env.sunDirectionWorld;
+        const vs = this._vsmSettings;
+        refKey += `${scene.changeRevision}|${scene.lights.version}|${env.source}|${env.opticalRevision}|${env.celestialRevision}|${env.solarEnabled ? 1 : 0}|${sunDir[0]},${sunDir[1]},${sunDir[2]}|${runtime.shadingPublication.revision}|${world.generation.currentGeneration}|${vs.filterMode},${vs.dirtyPageBudget},${vs.depthBiasTexels},${vs.angularBiasTexels},${vs.filterRadiusTexels},${vs.lightSize},${vs.clipExtentScale},${vs.clipSelectionBias},${vs.clipTransitionRatio},${vs.shadowLodErrorTexels},${vs.debugView}|${vsmEnabled ? 1 : 0}|${width}x${height}`;
         refinement.begin(
-          JSON.stringify([
-            ...family.flatMap((observation) => [
-              observation.view.id,
-              ...observation.state.camera.viewProjectionMatrix,
-              observation.state.width,
-              observation.state.height
-            ]),
-            scene.changeRevision,
-            scene.lights.version,
-            // Track structural environment/lighting changes (source, optics, sun/celestial)
-            // rather than `physical_environment.revision`, which ticks every frame on timeSeconds
-            // and would otherwise reset SceneRefinement indefinitely and prevent view-settled.
-            scene.physical_environment.source,
-            scene.physical_environment.opticalRevision,
-            scene.physical_environment.celestialRevision,
-            scene.physical_environment.solarEnabled,
-            ...scene.physical_environment.sunDirectionWorld,
-            runtime.shadingPublication.revision,
-            world.generation.currentGeneration,
-            this._vsmSettings,
-            vsmEnabled,
-            width,
-            height
-          ]),
+          refKey,
           `${streaming.contentRevision}/${this._graphics.texture_residency.publicationRevision}/${materialPublication.revision}`,
           frameIndex
         );
@@ -5571,10 +5652,13 @@ export class Renderer {
       }
       if (!bootstrapShading && (hasLit || scene.volumetrics.enabled)) {
         const publication = localLightPublication(environment.lights);
-        // Use direct loop only for 1-2 lights; 3+ lights (especially LTC RectAreaLights)
-        // always build the 3D sparse cluster grid so pixels outside light ranges skip lighting.
+        // Use direct list for <= 2 lights, or when unshadowed ReSTIR Mode A (<= 16 lights,
+        // no volumetrics) caches all lights directly in WG LDS (eliminates sparse cluster workgen).
         const lightCount = publication.ids.length;
-        const localLightMode: 0 | 1 | 2 = lightCount === 0 ? 0 : lightCount <= 2 ? 1 : 2;
+        const modeADirect =
+          lightCount <= 16 && !localVsmPlan?.active && !scene.volumetrics.enabled;
+        const localLightMode: 0 | 1 | 2 =
+          lightCount === 0 ? 0 : lightCount <= 2 || modeADirect ? 1 : 2;
         const lookupCount =
           localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled
@@ -5940,7 +6024,9 @@ export class Renderer {
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         localShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth),
         physicalEnvironment: world.physical !== null,
-        aerialPerspective: scene.physical_environment.aerialPerspectiveEnabled,
+        aerialPerspective:
+          scene.physical_environment.source === "physical" &&
+          scene.physical_environment.aerialPerspectiveEnabled,
         clouds: cloudsEnabled,
         fog: fogEnabled,
         lightShafts: lightShaftsEnabled,

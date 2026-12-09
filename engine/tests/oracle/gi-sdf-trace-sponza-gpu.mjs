@@ -8,7 +8,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
-import { GI_WORLD_TRACE_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP } from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { GI_WORLD_TRACE_BATCH_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 import { GI_SCENE_RAY_BYTES, GI_SCENE_HIT_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { giAssetDistanceMip } from "../../.test-dist/render/gi/GiAssetDistance.js";
 
@@ -382,7 +382,7 @@ export async function runGiSdfTraceSponzaGpu() {
     const traceHitBytes = rays.length * GI_WORLD_TRACE_HIT_BYTES;
     const traceHitBuffer = device.createBuffer({ label: "sponza oracle trace hits", size: traceHitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const traceReadback = device.createBuffer({ label: "sponza oracle trace hits readback", size: traceHitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const module = device.createShaderModule({ label: "gi world trace (sponza oracle)", code: GI_WORLD_TRACE_WGSL });
+    const module = device.createShaderModule({ label: "gi world trace (sponza oracle)", code: GI_WORLD_TRACE_BATCH_WGSL });
     const pipeline = await device.createComputePipelineAsync({ label: "gi world trace batch (sponza oracle)", layout: "auto",
       compute: { module, entryPoint: "gi_world_trace_batch" } });
     const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [

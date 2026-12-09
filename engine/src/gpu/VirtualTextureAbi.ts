@@ -49,9 +49,9 @@ export function virtualTextureSettings(
     limits === undefined ||
     Number(limits.maxStorageBufferBindingSize ?? 512 * 1024 ** 2) >= 512 * 1024 ** 2;
   const result = {
-    colorBytes: 112 * 1024 ** 2,
-    linearBytes: 112 * 1024 ** 2,
-    scalarBytes: (desktopProfile ? 32 : 16) * 1024 ** 2,
+    colorBytes: 64 * 1024 ** 2,
+    linearBytes: 64 * 1024 ** 2,
+    scalarBytes: (desktopProfile ? 16 : 8) * 1024 ** 2,
     metadataBytes: 32 * 1024 ** 2,
     uploadBytes: (desktopProfile ? 16 : 4) * 1024 ** 2,
     copies: desktopProfile ? 256 : 128,

@@ -75,6 +75,37 @@ export class GPUTextureAllocator {
       }
     }
     if (!context) {
+      let bestIndex = -1;
+      let bestExtraBits = Number.MAX_SAFE_INTEGER;
+      for (let i = 0; i < this.texture_cache.length; i++) {
+        const candidate = this.texture_cache[i]!;
+        if (
+          candidate.width !== normalized.width ||
+          candidate.height !== normalized.height ||
+          candidate.depthOrArrayLayers !== normalized.depthOrArrayLayers ||
+          candidate.dimension !== normalized.dimension ||
+          candidate.format !== normalized.format ||
+          candidate.mipLevelCount !== normalized.mipLevelCount
+        ) {
+          continue;
+        }
+        if ((candidate.usage & normalized.usage) !== normalized.usage) {
+          continue;
+        }
+        const extraBits = candidate.usage ^ normalized.usage;
+        if (extraBits < bestExtraBits) {
+          bestExtraBits = extraBits;
+          bestIndex = i;
+          if (extraBits === 0) {
+            break;
+          }
+        }
+      }
+      if (bestIndex >= 0) {
+        context = this.removeCached(bestIndex);
+      }
+    }
+    if (!context) {
       const bytes = estimateTextureBytes(normalized);
       context = new GPUTextureContext(
         this.device,

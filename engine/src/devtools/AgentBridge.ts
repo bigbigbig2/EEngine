@@ -24,6 +24,7 @@ import { summarizeSeries } from "./Statistics.js";
 import type { ScreenSpaceReflectionResolution } from "../render/reflections/ScreenSpaceReflectionsSettings.js";
 import { loadModel } from "../loaders/loadModel.js";
 import { loadAssetRelease, type AssetReleaseScene } from "../loaders/loadAssetRelease.js";
+import { lookupCameraControls } from "../camera/CameraControlsRegistry.js";
 import {
   applyCameraPose,
   applyLightSpecToInstance,
@@ -43,7 +44,9 @@ import {
   type Vec3Tuple
 } from "./ScenePresetV2.js";
 
-export const ECP_PROTOCOL_VERSION = "1.0.0";
+import { EcpAuditReadback, ECP_AOV_CHANNELS } from "./EcpAuditReadback.js";
+
+export const ECP_PROTOCOL_VERSION = "2.0.0";
 
 export interface EcpToolsetActionSpec {
   readonly action: string;
@@ -140,7 +143,17 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "set_ui_visible", summary: "Hide or show overlay panels, director chrome, and DevTools UI for clean captures", params: { visible: "boolean" } },
       { action: "wait_settle", summary: "Wait N rendered frames, GPU completion, and optional VSM/streaming quiescence", params: { frames: "number?", waitVsmClean: "boolean?", waitStreaming: "boolean?", timeoutMs: "number?" } },
       { action: "inspect_pixel", summary: "Read exact linear HDR RGB (NaN/Inf/luminance), Reverse-Z depth, worldPos, normal, VisibilityKey, mesh & material at (u,v)", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
+      { action: "inspect_pixel_full", summary: "Single-dispatch multi-channel pixel microscope returning pre/post-TAA physical Rec.709 HDR, albedo, normal, roughness/F0, emissive, localDirect, GI, SSSR, sunShadow, instanceId, and material", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
+      { action: "capture_aov_float", summary: "Read back un-tonemapped linear float16/float32 AOV buffers (linear_hdr, albedo, normal, roughness_metallic, indirect_diffuse, indirect_specular, ao, depth_linear, velocity, instance_id, etc.) plus full-frame float statistics", params: { channels: "string[]?", channel: "string?", maxWidth: "int?", includeBinary: "boolean?", float32: "boolean?" } },
       { action: "scan_anomalies", summary: "Single-dispatch full-frame GPU compute scan over HDR radiance for NaN, Inf, negative RGB, and bright fireflies with resolved mesh/material", params: { fireflyThreshold: "number?" } }
+    ]
+  },
+  {
+    domain: "arch",
+    description: "Compiled FrameGraph DAG topology, TemporalHistoryRegistry invalidation ledger, and VRAM ownership audits",
+    actions: [
+      { action: "audit_framegraph", summary: "Dump compiled main FrameGraph passes, resource lifetimes, dead/single-use resources, TemporalHistoryRegistry invalidation counts, and exposure diagnostics" },
+      { action: "vram_snapshot", summary: "Return complete ResourceAccounting VRAM breakdown across every owner and category for soak delta tracking" }
     ]
   },
   {
@@ -478,13 +491,21 @@ export class EngineAgentBridge {
   private mountedRelease: AssetReleaseScene | null = null;
   private uiVisible = true;
 
-  // Lazy GPU pixel probe & HDR anomaly scan resources (0 B until invoked).
+  // Lazy GPU pixel probe, HDR anomaly scan & ECP v2 AOV readback (0 B until invoked).
   private probeDevice: GPUDevice | null = null;
   private probePipeline: GPUComputePipeline | null = null;
   private probeLayout: GPUBindGroupLayout | null = null;
   private scanDevice: GPUDevice | null = null;
   private scanPipeline: GPUComputePipeline | null = null;
   private scanLayout: GPUBindGroupLayout | null = null;
+  private readonly auditReadback = new EcpAuditReadback();
+  // Universal frame-lock gate for deterministic 1-frame stepping (zero overhead when resumed).
+  private bridgePaused = false;
+  private gatedRenderer: Renderer | null = null;
+  private savedRenderMethod: Renderer["render"] | null = null;
+  private savedControlsDamping: boolean | null = null;
+  private savedControlsEnabled: boolean | null = null;
+  private savedRenderScaleBeforeTemporalOff: number | null = null;
 
   bindFrame(renderer: Renderer, scene: Scene, camera: PerspectiveCamera): void {
     this.renderer = renderer;
@@ -521,7 +542,7 @@ export class EngineAgentBridge {
   async invoke(domain: string, action: string, args: Record<string, unknown> = {}): Promise<unknown> {
     switch (domain) {
       case "session":
-        return this.handleSession(action);
+        return this.handleSession(action, args);
       case "camera":
         return this.handleCamera(action, args);
       case "spatial":
@@ -530,6 +551,8 @@ export class EngineAgentBridge {
         return this.handleScene(action, args);
       case "visual":
         return this.handleVisual(action, args);
+      case "arch":
+        return this.handleArch(action);
       case "perf":
         return this.handlePerf(action, args);
       case "dev":
@@ -561,12 +584,40 @@ export class EngineAgentBridge {
   }
 
   private resolveControls(): CameraControlsLike | undefined {
-    return this.enrichment.controls?.();
+    return this.enrichment.controls?.() ?? (this.camera ? lookupCameraControls(this.camera) : undefined);
   }
 
   // ── Domain 1: session ────────────────────────────────────────────────────
 
-  private handleSession(action: string): unknown {
+  private installFrameGate(renderer: Renderer): void {
+    if (this.gatedRenderer === renderer && this.savedRenderMethod !== null) {
+      return;
+    }
+    this.releaseFrameGate();
+    const orig = renderer.render;
+    this.gatedRenderer = renderer;
+    this.savedRenderMethod = orig;
+    const bridge = this;
+    (renderer as unknown as { render: Renderer["render"] }).render = function gatedRender(
+      this: Renderer,
+      ...renderArgs: Parameters<Renderer["render"]>
+    ): boolean {
+      if (bridge.bridgePaused) {
+        return false;
+      }
+      return (orig as (...a: Parameters<Renderer["render"]>) => boolean).apply(this, renderArgs);
+    } as Renderer["render"];
+  }
+
+  private releaseFrameGate(): void {
+    if (this.gatedRenderer !== null) {
+      delete (this.gatedRenderer as unknown as { render?: Renderer["render"] }).render;
+      this.gatedRenderer = null;
+      this.savedRenderMethod = null;
+    }
+  }
+
+  private async handleSession(action: string, args: Record<string, unknown> = {}): Promise<unknown> {
     switch (action) {
       case "status":
         return this.sessionStatus();
@@ -574,24 +625,114 @@ export class EngineAgentBridge {
         return this.sessionCapabilities();
       case "health":
         return this.sessionHealth();
-      case "pause":
-        if (!this.enrichment.frameControl) {
+      case "pause": {
+        const renderer = this.renderer;
+        if (!renderer && !this.enrichment.frameControl) {
           return { supported: false, paused: false };
         }
-        this.enrichment.frameControl.setPaused(true);
-        return { supported: true, paused: this.enrichment.frameControl.isPaused() };
-      case "resume":
-        if (!this.enrichment.frameControl) {
-          return { supported: false, paused: false };
+        this.bridgePaused = true;
+        const ctrl = this.resolveControls();
+        if (ctrl && "enableDamping" in ctrl && typeof ctrl.enableDamping === "boolean" && this.savedControlsDamping === null) {
+          this.savedControlsDamping = ctrl.enableDamping;
+          ctrl.enableDamping = false;
         }
-        this.enrichment.frameControl.setPaused(false);
-        return { supported: true, paused: this.enrichment.frameControl.isPaused() };
-      case "step":
-        if (!this.enrichment.frameControl) {
-          return { supported: false };
+        if (ctrl && "enabled" in ctrl && typeof (ctrl as { enabled?: unknown }).enabled === "boolean" && this.savedControlsEnabled === null) {
+          this.savedControlsEnabled = (ctrl as { enabled: boolean }).enabled;
+          (ctrl as { enabled: boolean }).enabled = false;
         }
-        this.enrichment.frameControl.stepFrame();
-        return { supported: true, frameCount: this.renderer?.frame_count ?? 0 };
+        if (renderer) {
+          this.installFrameGate(renderer);
+          await renderer.device?.queue.onSubmittedWorkDone();
+        }
+        this.enrichment.frameControl?.setPaused(true);
+        return {
+          supported: true,
+          paused: true,
+          frameCount: renderer?.frame_count ?? 0
+        };
+      }
+      case "resume": {
+        this.bridgePaused = false;
+        this.releaseFrameGate();
+        const ctrl = this.resolveControls();
+        if (ctrl && "enableDamping" in ctrl && this.savedControlsDamping !== null) {
+          ctrl.enableDamping = this.savedControlsDamping;
+          this.savedControlsDamping = null;
+        }
+        if (ctrl && "enabled" in ctrl && this.savedControlsEnabled !== null) {
+          (ctrl as { enabled: boolean }).enabled = this.savedControlsEnabled;
+          this.savedControlsEnabled = null;
+        }
+        this.enrichment.frameControl?.setPaused(false);
+        return {
+          supported: true,
+          paused: false,
+          frameCount: this.renderer?.frame_count ?? 0
+        };
+      }
+      case "step": {
+        const renderer = this.renderer;
+        const scene = this.scene;
+        const camera = this.camera;
+        if (!renderer || !scene || !camera) {
+          if (!this.enrichment.frameControl) {
+            return { supported: false };
+          }
+          this.enrichment.frameControl.stepFrame();
+          return { supported: true, frameCount: this.renderer?.frame_count ?? 0 };
+        }
+        if (!this.bridgePaused) {
+          this.bridgePaused = true;
+          const ctrl = this.resolveControls();
+          if (ctrl && "enableDamping" in ctrl && typeof ctrl.enableDamping === "boolean" && this.savedControlsDamping === null) {
+            this.savedControlsDamping = ctrl.enableDamping;
+            ctrl.enableDamping = false;
+          }
+          if (ctrl && "enabled" in ctrl && typeof (ctrl as { enabled?: unknown }).enabled === "boolean" && this.savedControlsEnabled === null) {
+            this.savedControlsEnabled = (ctrl as { enabled: boolean }).enabled;
+            (ctrl as { enabled: boolean }).enabled = false;
+          }
+          this.installFrameGate(renderer);
+          this.enrichment.frameControl?.setPaused(true);
+        }
+        const dt =
+          typeof args.dt === "number" && Number.isFinite(args.dt) && args.dt >= 0 && args.dt <= 1
+            ? args.dt
+            : 1 / 60;
+        const count =
+          typeof args.count === "number" && Number.isFinite(args.count)
+            ? Math.max(1, Math.min(120, Math.floor(args.count)))
+            : 1;
+        const rawRender = (this.savedRenderMethod ?? renderer.render) as (
+          this: Renderer,
+          scene: Scene,
+          camera: PerspectiveCamera,
+          dt: number
+        ) => boolean;
+        const startCount = renderer.frame_count;
+        for (let s = 0; s < count; s++) {
+          const before = renderer.frame_count;
+          const deadline = performance.now() + 2000;
+          while (renderer.frame_count === before && performance.now() < deadline) {
+            if (renderer.deviceLost) {
+              throw new Error("Device lost during session.step");
+            }
+            rawRender.call(renderer, scene, camera, dt);
+            if (renderer.frame_count > before) {
+              break;
+            }
+            await nextAnimationFrame();
+          }
+          await renderer.device?.queue.onSubmittedWorkDone();
+        }
+        return {
+          supported: true,
+          paused: true,
+          dt,
+          advanced: renderer.frame_count - startCount,
+          frameCount: renderer.frame_count
+        };
+      }
       default:
         throw new Error(`Unknown session action '${action}'`);
     }
@@ -651,7 +792,7 @@ export class EngineAgentBridge {
           : null;
       })(),
       uiVisible: this.uiVisible,
-      paused: this.enrichment.frameControl?.isPaused() ?? false
+      paused: this.bridgePaused || (this.enrichment.frameControl?.isPaused() ?? false)
     };
   }
 
@@ -705,6 +846,14 @@ export class EngineAgentBridge {
           overflowMask: rawVsm.overflowMask
         }
       : null;
+    const giEv = this.scene ? renderer.globalIlluminationEvidence(this.scene) : null;
+    const gi = {
+      enabled: renderer.globalIlluminationSettings.enabled,
+      worldReady: Boolean(giEv?.worldReady),
+      screens: Number(giEv?.screens ?? 0),
+      probesPerUpdate: Number(giEv?.probesPerUpdate ?? 0),
+      worldUpdates: Number(giEv?.worldUpdates ?? 0)
+    };
     const acct = renderer.graphics.resource_accounting.snapshot(true);
     const liveCount = acct.resources.reduce((acc, row) => acc + row.liveCount, 0);
     const retiredCount = acct.resources.reduce((acc, row) => acc + row.retiredCount, 0);
@@ -716,6 +865,7 @@ export class EngineAgentBridge {
       devtoolsFailure: renderer.devtoolsFailure,
       frameCount: renderer.frame_count,
       vsm,
+      gi,
       resources: {
         liveBytes: acct.liveBytes,
         retiredBytes: acct.retiredBytes,
@@ -1943,11 +2093,85 @@ export class EngineAgentBridge {
       case "inspect_pixel": {
         return this.probeGpuPixel(args, true);
       }
+      case "inspect_pixel_full": {
+        return this.auditReadback.inspectPixelFull(
+          renderer,
+          this.requireCamera(),
+          args,
+          (slot) => this.resolveInstanceIdentity(slot)
+        );
+      }
+      case "capture_aov_float": {
+        return this.auditReadback.captureAovChannels(renderer, this.requireCamera(), args);
+      }
+      case "list_aov_channels": {
+        return { channels: ECP_AOV_CHANNELS };
+      }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);
       }
       default:
         throw new Error(`Unknown visual action '${action}'`);
+    }
+  }
+
+  // ── Domain 5B: arch (FrameGraph DAG, TemporalHistory, VRAM soak) ─────────
+
+  private async handleArch(action: string): Promise<unknown> {
+    const renderer = this.requireRenderer();
+    switch (action) {
+      case "audit_framegraph":
+        return this.auditReadback.auditFrameGraph(renderer);
+      case "vram_snapshot": {
+        const snap = renderer.graphics.resource_accounting.snapshot(true);
+        const byOwner = new Map<string, { logicalBytes: number; estimatedBytes: number; liveCount: number; retiredCount: number }>();
+        const byCategory = new Map<string, { logicalBytes: number; estimatedBytes: number; liveCount: number; retiredCount: number }>();
+        for (const row of snap.resources) {
+          const own = byOwner.get(row.owner) ?? { logicalBytes: 0, estimatedBytes: 0, liveCount: 0, retiredCount: 0 };
+          own.logicalBytes += row.knownLogicalBytes;
+          own.estimatedBytes += row.estimatedFootprintBytes;
+          own.liveCount += row.liveCount;
+          own.retiredCount += row.retiredCount;
+          byOwner.set(row.owner, own);
+
+          const cat = byCategory.get(row.category) ?? { logicalBytes: 0, estimatedBytes: 0, liveCount: 0, retiredCount: 0 };
+          cat.logicalBytes += row.knownLogicalBytes;
+          cat.estimatedBytes += row.estimatedFootprintBytes;
+          cat.liveCount += row.liveCount;
+          cat.retiredCount += row.retiredCount;
+          byCategory.set(row.category, cat);
+        }
+        return {
+          frameCount: renderer.frame_count,
+          revision: snap.revision,
+          liveBytes: snap.liveBytes,
+          liveMiB: roundNum(snap.liveBytes / 1048576, 3),
+          retiredBytes: snap.retiredBytes,
+          retiredMiB: roundNum(snap.retiredBytes / 1048576, 3),
+          owners: [...byOwner.entries()]
+            .map(([owner, v]) => ({
+              owner,
+              bytes: v.logicalBytes + v.estimatedBytes,
+              miB: roundNum((v.logicalBytes + v.estimatedBytes) / 1048576, 3),
+              liveCount: v.liveCount,
+              retiredCount: v.retiredCount
+            }))
+            .sort((a, b) => b.bytes - a.bytes),
+          categories: Object.fromEntries(
+            [...byCategory.entries()].map(([k, v]) => [
+              k,
+              {
+                bytes: v.logicalBytes + v.estimatedBytes,
+                miB: roundNum((v.logicalBytes + v.estimatedBytes) / 1048576, 3),
+                liveCount: v.liveCount,
+                retiredCount: v.retiredCount
+              }
+            ])
+          )
+        };
+      }
+      default:
+        throw new Error(`Unknown arch action '${action}'`);
     }
   }
 
@@ -2454,15 +2678,31 @@ export class EngineAgentBridge {
     if (typeof args.bloom === "boolean") {
       renderer.bloom_enabled = args.bloom;
     }
-    if (typeof args.temporal === "boolean") {
-      renderer.fsr3_enabled = args.temporal;
-      renderer.temporal_jitter_enabled = args.temporal;
-    }
     if (typeof args.quality === "string") {
       renderer.setQualityPreset(args.quality as "quality" | "balanced" | "performance");
     }
-    if (typeof args.renderScale === "number" && Number.isFinite(args.renderScale)) {
-      renderer.setResolutionScale(args.renderScale);
+    const hasExplicitRenderScale =
+      typeof args.renderScale === "number" && Number.isFinite(args.renderScale);
+    if (hasExplicitRenderScale) {
+      renderer.setResolutionScale(args.renderScale as number);
+      this.savedRenderScaleBeforeTemporalOff = null;
+    }
+    if (typeof args.temporal === "boolean") {
+      if (!args.temporal) {
+        if (!hasExplicitRenderScale && Math.abs(renderer.internal_resolution_scale - 1) > 1e-4) {
+          this.savedRenderScaleBeforeTemporalOff = renderer.internal_resolution_scale;
+          renderer.setResolutionScale(1);
+        }
+        renderer.fsr3_enabled = false;
+        renderer.temporal_jitter_enabled = false;
+      } else {
+        renderer.fsr3_enabled = true;
+        renderer.temporal_jitter_enabled = true;
+        if (!hasExplicitRenderScale && this.savedRenderScaleBeforeTemporalOff !== null) {
+          renderer.setResolutionScale(this.savedRenderScaleBeforeTemporalOff);
+          this.savedRenderScaleBeforeTemporalOff = null;
+        }
+      }
     }
     if (typeof args.hzb === "boolean") {
       renderer.packed_visibility_hzb_enabled = args.hzb;

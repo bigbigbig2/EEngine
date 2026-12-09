@@ -115,134 +115,116 @@ fn gi_screen_trace(
   fullDepth: texture_depth_2d,
   nearestDepth: texture_2d<f32>
 ) -> GiScreenHit {
-  var res: GiScreenHit;
-  res.hit = false;
-  res.hitPixel = vec2i(-1);
-  res.hitZ = 0.0;
-  res.missReason = 1u;
-  res.safeWorldOrigin = worldOrigin;
+  var hitFlag = false;
+  var hitPixel = vec2i(-1);
+  var hitZ = 0.0;
+  var missReason = 1u;
+  var safeWorldOrigin = worldOrigin;
 
   let viewOrigin = (viewMatrix * vec4f(worldOrigin, 1.0)).xyz;
   let viewDir = (viewMatrix * vec4f(worldDir, 0.0)).xyz;
   // Adaptive screen HiZ range (Wave 3): resolves 50-70% of hemisphere rays on-screen at 35-80 m
   // without needing WRC, eliminating far-aisle dark cliffs in Warehouse/Bistro.
   var endDist = min(maxDistance, max(16.0, abs(viewOrigin.z) * 0.65));
+  var canMarch = true;
   if viewDir.z > 1e-5 {
     // Ray moves toward camera (view -Z is forward): clip before near plane.
     if viewOrigin.z >= -0.15 {
-      return res;
+      canMarch = false;
+    } else {
+      endDist = min(endDist, (-0.08 - viewOrigin.z) / viewDir.z * 0.95);
+      if endDist <= 0.1 {
+        canMarch = false;
+      }
     }
-    endDist = min(endDist, (-0.08 - viewOrigin.z) / viewDir.z * 0.95);
-    if endDist <= 0.1 {
-      return res;
-    }
   }
-  let p0 = gi_screen_project(worldOrigin, vpMatrix);
-  let p1 = gi_screen_project(worldOrigin + worldDir * endDist, vpMatrix);
-  if p0.w <= 0.0 || p1.w <= 0.0 {
-    return res;
-  }
-  let origin = p0.xyz;
-  let direction = p1.xyz - p0.xyz;
-  if !all(origin.xy > vec2f(0.0)) || !all(origin.xy < vec2f(1.0)) ||
-      origin.z <= 0.0 || origin.z >= 1.0 || all(abs(direction.xy) < vec2f(1e-7)) {
-    return res;
-  }
-
-  let dims0 = vec2f(ext);
-  let floorOff = select(vec2f(1.0), vec2f(0.0), direction.xy < vec2f(0.0));
-  let uvOff = (0.005 / dims0) * select(vec2f(1.0), vec2f(-1.0), direction.xy < vec2f(0.0));
-  let initPlane = (floor(origin.xy * dims0) + floorOff) / dims0 + uvOff;
-  var tInit = vec2f(1e30);
-  if abs(direction.x) > 1e-9 { tInit.x = (initPlane.x - origin.x) / direction.x; }
-  if abs(direction.y) > 1e-9 { tInit.y = (initPlane.y - origin.y) / direction.y; }
-  var dist = max(min(tInit.x, tInit.y), 0.0);
-  var pos = origin + direction * dist;
-  var mip = 0;
   var lastClearScreenT = 0.0;
-  let towardCamera = direction.z > 0.0;
-  let maxSteps = select(24u, 12u, towardCamera);
-  let nearestMip0Dims = textureDimensions(nearestDepth, 0);
+  var origin = vec3f(0.0);
+  var direction = vec3f(0.0);
+  if canMarch {
+    let p0 = gi_screen_project(worldOrigin, vpMatrix);
+    let p1 = gi_screen_project(worldOrigin + worldDir * endDist, vpMatrix);
+    origin = p0.xyz;
+    direction = p1.xyz - p0.xyz;
+    if p0.w > 0.0 && p1.w > 0.0 &&
+        all(origin.xy > vec2f(0.0)) && all(origin.xy < vec2f(1.0)) &&
+        origin.z > 0.0 && origin.z < 1.0 && !all(abs(direction.xy) < vec2f(1e-7)) {
+      let dims0 = vec2f(ext);
+      let floorOff = select(vec2f(1.0), vec2f(0.0), direction.xy < vec2f(0.0));
+      let uvOff = (0.005 / dims0) * select(vec2f(1.0), vec2f(-1.0), direction.xy < vec2f(0.0));
+      let initPlane = (floor(origin.xy * dims0) + floorOff) / dims0 + uvOff;
+      var tInit = vec2f(1e30);
+      if abs(direction.x) > 1e-9 { tInit.x = (initPlane.x - origin.x) / direction.x; }
+      if abs(direction.y) > 1e-9 { tInit.y = (initPlane.y - origin.y) / direction.y; }
+      var dist = max(min(tInit.x, tInit.y), 0.0);
+      var pos = origin + direction * dist;
+      var mip = 0;
+      let towardCamera = direction.z > 0.0;
+      let maxSteps = select(24u, 12u, towardCamera);
+      let nearestMip0Dims = textureDimensions(nearestDepth, 0);
 
-  for (var iter = 0u; iter < maxSteps; iter++) {
-    if !all(pos.xy > vec2f(0.0)) || !all(pos.xy < vec2f(1.0)) ||
-        pos.z <= 0.0 || pos.z >= 1.0 || dist >= 1.0 {
-      if lastClearScreenT > 0.0 {
-        let pExit = gi_screen_unproject(
+      for (var iter = 0u; iter < maxSteps; iter++) {
+        if !all(pos.xy > vec2f(0.0)) || !all(pos.xy < vec2f(1.0)) ||
+            pos.z <= 0.0 || pos.z >= 1.0 || dist >= 1.0 {
+          break;
+        }
+        let mipDims = select(max(nearestMip0Dims >> vec2u(u32(max(mip - 1, 0))), vec2u(1u)), ext, mip == 0);
+        let cellF = pos.xy * vec2f(mipDims);
+        let cell = clamp(vec2i(cellF), vec2i(0), vec2i(mipDims) - vec2i(1));
+        let surfZ = gi_screen_depth_at_mip(cell, mip, fullDepth, nearestDepth);
+        let xyPlane = (floor(cellF) + floorOff) / vec2f(mipDims) + uvOff;
+        var inter = vec3f(1e30);
+        if abs(direction.x) > 1e-9 { inter.x = (xyPlane.x - origin.x) / direction.x; }
+        if abs(direction.y) > 1e-9 { inter.y = (xyPlane.y - origin.y) / direction.y; }
+        if direction.z < -1e-9 && surfZ > 0.0 {
+          inter.z = (surfZ - origin.z) / direction.z;
+        }
+        let nearest = min(min(inter.x, inter.y), inter.z);
+        let above = surfZ < pos.z;
+        let skipped = (bitcast<u32>(nearest) != bitcast<u32>(inter.z)) && above;
+        if above {
+          lastClearScreenT = dist;
+          dist = nearest;
+          pos = origin + direction * dist;
+        }
+        if skipped {
+          mip = min(mip + 1, maxMip);
+        } else {
+          if mip == 0 {
+            if towardCamera {
+              // Moving toward camera and crossed a foreground pixel: never accept a single-depth
+              // backface hit; hand off safely to SDF from t_last_clear.
+              missReason = 3u;
+              break;
+            }
+            let deltaPx = abs(pos.xy - origin.xy) * dims0;
+            if surfZ > 0.0 && any(deltaPx >= vec2f(2.0)) {
+              let linRay = gi_screen_linear_depth(pos.z, invProjMatrix);
+              let linSurf = gi_screen_linear_depth(surfZ, invProjMatrix);
+              if abs(linRay - linSurf) <= max(0.15, 0.04 * linSurf) {
+                hitFlag = true;
+                hitPixel = cell;
+                hitZ = surfZ;
+                missReason = 0u;
+                break;
+              }
+            }
+            missReason = 2u;
+            break;
+          }
+          mip--;
+        }
+      }
+      if !hitFlag && lastClearScreenT > 0.0 {
+        let pClear = gi_screen_unproject(
           clamp(origin.xy + direction.xy * lastClearScreenT, vec2f(0.001), vec2f(0.999)),
           clamp(origin.z + direction.z * lastClearScreenT, 1e-5, 0.9999),
           invVPMatrix
         );
-        let safeT = min(length(pExit - worldOrigin), endDist * 0.5);
-        res.safeWorldOrigin = worldOrigin + worldDir * safeT;
+        safeWorldOrigin = worldOrigin + worldDir * min(length(pClear - worldOrigin), endDist * 0.5);
       }
-      return res;
-    }
-    let mipDims = select(max(nearestMip0Dims >> vec2u(u32(max(mip - 1, 0))), vec2u(1u)), ext, mip == 0);
-    let cellF = pos.xy * vec2f(mipDims);
-    let cell = clamp(vec2i(cellF), vec2i(0), vec2i(mipDims) - vec2i(1));
-    let surfZ = gi_screen_depth_at_mip(cell, mip, fullDepth, nearestDepth);
-    let xyPlane = (floor(cellF) + floorOff) / vec2f(mipDims) + uvOff;
-    var inter = vec3f(1e30);
-    if abs(direction.x) > 1e-9 { inter.x = (xyPlane.x - origin.x) / direction.x; }
-    if abs(direction.y) > 1e-9 { inter.y = (xyPlane.y - origin.y) / direction.y; }
-    if direction.z < -1e-9 && surfZ > 0.0 {
-      inter.z = (surfZ - origin.z) / direction.z;
-    }
-    let nearest = min(min(inter.x, inter.y), inter.z);
-    let above = surfZ < pos.z;
-    let skipped = (bitcast<u32>(nearest) != bitcast<u32>(inter.z)) && above;
-    if above {
-      lastClearScreenT = dist;
-      dist = nearest;
-      pos = origin + direction * dist;
-    }
-    if skipped {
-      mip = min(mip + 1, maxMip);
-    } else {
-      if mip == 0 {
-        if towardCamera {
-          // Moving toward camera and crossed a foreground pixel: never accept a single-depth
-          // backface hit; hand off safely to SDF from t_last_clear.
-          res.missReason = 3u;
-          if lastClearScreenT > 0.0 {
-            let pClear = gi_screen_unproject(
-              clamp(origin.xy + direction.xy * lastClearScreenT, vec2f(0.001), vec2f(0.999)),
-              clamp(origin.z + direction.z * lastClearScreenT, 1e-5, 0.9999),
-              invVPMatrix
-            );
-            res.safeWorldOrigin = worldOrigin + worldDir * min(length(pClear - worldOrigin), endDist * 0.5);
-          }
-          return res;
-        }
-        let deltaPx = abs(pos.xy - origin.xy) * dims0;
-        if surfZ > 0.0 && any(deltaPx >= vec2f(2.0)) {
-          let linRay = gi_screen_linear_depth(pos.z, invProjMatrix);
-          let linSurf = gi_screen_linear_depth(surfZ, invProjMatrix);
-          if abs(linRay - linSurf) <= max(0.15, 0.04 * linSurf) {
-            res.hit = true;
-            res.hitPixel = cell;
-            res.hitZ = surfZ;
-            res.missReason = 0u;
-            return res;
-          }
-          res.missReason = 2u;
-        } else {
-          res.missReason = 2u;
-        }
-        if lastClearScreenT > 0.0 {
-          let pClear = gi_screen_unproject(
-            clamp(origin.xy + direction.xy * lastClearScreenT, vec2f(0.001), vec2f(0.999)),
-            clamp(origin.z + direction.z * lastClearScreenT, 1e-5, 0.9999),
-            invVPMatrix
-          );
-          res.safeWorldOrigin = worldOrigin + worldDir * min(length(pClear - worldOrigin), endDist * 0.5);
-        }
-        return res;
-      }
-      mip--;
     }
   }
-  return res;
+  return GiScreenHit(hitFlag, hitPixel, hitZ, missReason, safeWorldOrigin);
 }
 `;

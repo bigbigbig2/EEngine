@@ -269,7 +269,7 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     froxelEnabled: false,
     bloomIntensity: 0.024,
     bloomThreshold: 1.85,
-    exposureOffsetEv: 0.28,
+    exposureOffsetEv: 0.0,
     contrast: 1.02,
     saturation: 1.04,
     vibrance: 1.06,
@@ -297,7 +297,7 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     froxelEnabled: true,
     bloomIntensity: 0.045,
     bloomThreshold: 1.55,
-    exposureOffsetEv: 0.24,
+    exposureOffsetEv: 0.0,
     contrast: 1.04,
     saturation: 1.05,
     vibrance: 1.08,
@@ -325,7 +325,7 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     froxelEnabled: false,
     bloomIntensity: 0.048,
     bloomThreshold: 1.45,
-    exposureOffsetEv: 0.18,
+    exposureOffsetEv: 0.0,
     contrast: 1.06,
     saturation: 1.04,
     vibrance: 1.06,
@@ -1085,9 +1085,9 @@ async function start(): Promise<void> {
     lowPercentile: 0.20,
     highPercentile: 0.86,
     highlightPercentile: 0.995,
-    highlightHeadroom: 4.5,
+    highlightHeadroom: 2.5,
     meteringCenterWeight: 0.35,
-    keyValue: Number(query.get("exposureKey") ?? "0.34"),
+    keyValue: Number(query.get("exposureKey") ?? "0.18"),
     minAdaptedLogLuminance: -4.2,
     maxAdaptedLogLuminance: 3.0,
     compensationCurve: [[-9.5, 0], [-5, 0]] as const,
@@ -1111,11 +1111,9 @@ async function start(): Promise<void> {
       cpuMetadataBytes: 64 * 1024 * 1024,
       metadataBytes: 64 * 1024 * 1024,
       residency: {
-        // Pre-size all 4 banks to bankBytes (4 x 96 MiB = 384 MiB on desktop, 4 x 64 MiB = 256 MiB portable)
-        // so the P2-optimized 164 MiB warehouse geometry + GI query cuts fit with zero growth copies and zero eviction.
+        // Desktop single-bank unified geometry pool when maxStorageBufferBindingSize >= capacityBytes
+        // (falls back to 4 banks automatically on 128 MiB portable devices).
         configuredCapacityBytes: geometryCapacityBytes,
-        configuredBankBytes: bankBytes,
-        initialBankBytes: bankBytes,
         queryCpuBytes: 192 * 1024 * 1024
       }
     },

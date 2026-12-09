@@ -64,7 +64,7 @@ interface EnvPipelineEntry {
 }
 
 const COMPUTE = GPUShaderStage.COMPUTE;
-const VRS_META_INIT = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
+const VRS_META_INIT = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
 
 function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
@@ -113,6 +113,7 @@ export class OpaqueDeferredLightingPass {
   private readonly localPipelines = new Map<string, LocalPipelineEntry>();
   private restirModeAVrsClassifyPipeline: LocalPipelineEntry | null = null;
   private readonly restirModeACoarsePipelines = new Map<string, LocalPipelineEntry>();
+  private readonly restirModeACoarseCoatPipelines = new Map<string, LocalPipelineEntry>();
   private readonly restirModeAPipelines = new Map<string, LocalPipelineEntry>();
   private vrsQuadBuffer: GPUBuffer | null = null;
   private vrsQuadCapacity = 0;
@@ -186,6 +187,21 @@ export class OpaqueDeferredLightingPass {
     );
   }
 
+  /** Cold diagnostic access to persistent half-res GI and sun-shadow textures (0 B when uncalled). */
+  get lastAuditProducts(): Readonly<{
+    halfGiDiff: GPUTexture | null;
+    halfGiSpec: GPUTexture | null;
+    halfGiMeta: GPUTexture | null;
+    sunShadowMask: GPUTexture | null;
+  }> {
+    return {
+      halfGiDiff: this.halfGiDiffTexture,
+      halfGiSpec: this.halfGiSpecTexture,
+      halfGiMeta: this.halfGiMetaTexture,
+      sunShadowMask: this.sunShadowMaskTexture
+    };
+  }
+
   get solarSampler(): GPUSampler {
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");
@@ -255,6 +271,10 @@ export class OpaqueDeferredLightingPass {
             { ...profile, localShadows: false },
             PipelineCompilationPriority.Material
           ),
+          this.prepareRestirModeACoarseCoat(
+            { ...profile, localShadows: false },
+            PipelineCompilationPriority.Material
+          ),
           this.prepareRestirModeA(
             { ...profile, localShadows: false },
             PipelineCompilationPriority.Material
@@ -290,6 +310,10 @@ export class OpaqueDeferredLightingPass {
           jobs.push(
             this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material),
             this.prepareRestirModeACoarse(
+              { ...profile, localShadows: false },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareRestirModeACoarseCoat(
               { ...profile, localShadows: false },
               PipelineCompilationPriority.Material
             ),
@@ -379,7 +403,7 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, true);
+    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "coarse");
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
       `Opaque deferred ReSTIR Mode A coarse/${key}`,
@@ -401,6 +425,40 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
+  private prepareRestirModeACoarseCoat(
+    profile: OpaqueDeferredLightingDescriptorProfile,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
+      ? { ...profile, localShadows: false }
+      : profile;
+    const key = localProfileKey(modeAProfile);
+    const existing = this.restirModeACoarseCoatPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "coarse-coat");
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      `Opaque deferred ReSTIR Mode A coarse-coat/${key}`,
+      layouts,
+      source,
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.restirModeACoarseCoatPipelines.get(key) === entry) {
+          this.restirModeACoarseCoatPipelines.delete(key);
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.restirModeACoarseCoatPipelines.set(key, entry);
+    return ready;
+  }
+
   private prepareRestirModeA(
     profile: OpaqueDeferredLightingDescriptorProfile,
     priority = PipelineCompilationPriority.Normal
@@ -413,7 +471,7 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, false);
+    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "fine");
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
       `Opaque deferred ReSTIR Mode A fine/${key}`,
@@ -526,7 +584,8 @@ export class OpaqueDeferredLightingPass {
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       rw(5),
       rw(6),
-      { binding: 7, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
+      { binding: 7, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+      texture(8, "uint")
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       read(0),
@@ -545,7 +604,7 @@ export class OpaqueDeferredLightingPass {
 
   private buildRestirModeAResources(
     profile: OpaqueDeferredLightingDescriptorProfile,
-    coarse = false
+    variant: "coarse" | "coarse-coat" | "fine" = "fine"
   ): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
@@ -614,7 +673,10 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: coarse ? opaqueDeferredRestirModeACoarseWgsl(profile) : opaqueDeferredRestirModeAWgsl(profile)
+      source:
+        variant === "coarse"
+          ? opaqueDeferredRestirModeACoarseWgsl(profile)
+          : opaqueDeferredRestirModeAWgsl(profile, variant === "coarse-coat")
     };
   }
 
@@ -775,7 +837,7 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, true);
+    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "coarse");
     const pipeline = this.device.createComputePipeline({
       label: `Opaque deferred ReSTIR Mode A coarse/${key}`,
       layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
@@ -783,6 +845,26 @@ export class OpaqueDeferredLightingPass {
     });
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
     this.restirModeACoarsePipelines.set(key, entry);
+    return entry;
+  }
+
+  private ensureRestirModeACoarseCoatSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+    const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
+      ? { ...profile, localShadows: false }
+      : profile;
+    const key = localProfileKey(modeAProfile);
+    const existing = this.restirModeACoarseCoatPipelines.get(key);
+    if (existing !== undefined && existing.pipeline !== undefined) {
+      return existing;
+    }
+    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "coarse-coat");
+    const pipeline = this.device.createComputePipeline({
+      label: `Opaque deferred ReSTIR Mode A coarse-coat/${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+    });
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
+    this.restirModeACoarseCoatPipelines.set(key, entry);
     return entry;
   }
 
@@ -795,7 +877,7 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, false);
+    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "fine");
     const pipeline = this.device.createComputePipeline({
       label: `Opaque deferred ReSTIR Mode A fine/${key}`,
       layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
@@ -816,7 +898,7 @@ export class OpaqueDeferredLightingPass {
     if (this.vrsMetaBuffer === null) {
       this.vrsMetaBuffer = this.device.createBuffer({
         label: "Opaque deferred/Mode A VRS meta",
-        size: 32,
+        size: 48,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       });
     }
@@ -824,7 +906,7 @@ export class OpaqueDeferredLightingPass {
       this.vrsQuadBuffer?.destroy();
       this.vrsQuadBuffer = this.device.createBuffer({
         label: "Opaque deferred/Mode A VRS quad queue",
-        size: Math.max(4, maxQuads * 4),
+        size: Math.max(8, maxQuads * 8),
         usage: GPUBufferUsage.STORAGE
       });
       this.vrsQuadCapacity = maxQuads;
@@ -1916,6 +1998,7 @@ export class OpaqueDeferredLightingPass {
         this.destroyRestirReservoirs();
         const compiledClassify = this.ensureRestirModeAVrsClassifySync();
         const compiledCoarse = this.ensureRestirModeACoarseSync(localProfile);
+        const compiledCoarseCoat = this.ensureRestirModeACoarseCoatSync(localProfile);
         const compiledFine = this.ensureRestirModeASync(localProfile);
         const compiledDenoise = this.ensureMegaLightsDenoiseSync();
         const { quadBuffer, metaBuffer } = this.ensureVrsBuffers(frame.width, frame.height);
@@ -1933,7 +2016,8 @@ export class OpaqueDeferredLightingPass {
             { binding: 4, resource: megaDiffView },
             { binding: 5, resource: { buffer: quadBuffer } },
             { binding: 6, resource: { buffer: metaBuffer } },
-            { binding: 7, resource: megaSpecView }
+            { binding: 7, resource: megaSpecView },
+            { binding: 8, resource: frame.deferredGbuf.rt3View }
           ]
         });
         const classifyG1Wanted = new Set<number>([0, 1, 3, 4]);
@@ -1966,6 +2050,14 @@ export class OpaqueDeferredLightingPass {
           layout: compiledCoarse.layouts[1]!,
           entries: shadeG1Entries
         });
+        const coarseCoatG0 = this.bindGroups.create(this.device, {
+          layout: compiledCoarseCoat.layouts[0]!,
+          entries: shadeG0Entries
+        });
+        const coarseCoatG1 = this.bindGroups.create(this.device, {
+          layout: compiledCoarseCoat.layouts[1]!,
+          entries: shadeG1Entries
+        });
         const fineG0 = this.bindGroups.create(this.device, {
           layout: compiledFine.layouts[0]!,
           entries: shadeG0Entries
@@ -1989,6 +2081,11 @@ export class OpaqueDeferredLightingPass {
         pass.setBindGroup(0, coarseG0);
         pass.setBindGroup(1, coarseG1);
         pass.dispatchWorkgroupsIndirect(metaBuffer, 0);
+
+        pass.setPipeline(compiledCoarseCoat.pipeline!);
+        pass.setBindGroup(0, coarseCoatG0);
+        pass.setBindGroup(1, coarseCoatG1);
+        pass.dispatchWorkgroupsIndirect(metaBuffer, 32);
 
         pass.setPipeline(compiledFine.pipeline!);
         pass.setBindGroup(0, fineG0);
@@ -2167,7 +2264,7 @@ export class OpaqueDeferredLightingPass {
       this.paramsFloats[1] = refl.strength;
       this.paramsFloats[2] = refl.workWidth;
       this.paramsFloats[3] = refl.workHeight;
-      this.paramsUints[0] = refl.allowCoat ? 1 : 0;
+      this.paramsUints[0] = ((refl.allowCoat ? 1 : 0) | (((refl.frameTag ?? 0) & 0xfff) << 16)) >>> 0;
       this.paramsUints[1] = refl.rate;
       this.paramsUints[2] = refl.workWidth;
       this.paramsUints[3] = refl.workHeight;
@@ -2293,6 +2390,7 @@ export class OpaqueDeferredLightingPass {
     this.localPipelines.clear();
     this.restirModeAVrsClassifyPipeline = null;
     this.restirModeACoarsePipelines.clear();
+    this.restirModeACoarseCoatPipelines.clear();
     this.restirModeAPipelines.clear();
     this.restirModeBInitialPipeline = null;
     this.restirModeBSpatialPipelines.clear();

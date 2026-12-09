@@ -1260,7 +1260,9 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, world_normal, 0u);
   let refl_dir = reflect(-view_dir, world_normal);
   let rad_env = sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness);
-  var indirect_diffuse = irr_env * albedo * RECIPROCAL_PI * ao;
+  let spec_dir_albedo = environment_dfg_multi_scatter(dfg, spec_f0);
+  let diff_energy = environment_ibl_diffuse_energy(spec_dir_albedo);
+  var indirect_diffuse = irr_env * albedo * diff_energy * RECIPROCAL_PI * ao;
   if (trans_weight > 0.0) {
     let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -world_normal, 0u);
     let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
@@ -1268,9 +1270,13 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
   }
-  let indirect_specular = rad_env * environment_dfg_multi_scatter(dfg, spec_f0) * ao;
+  let indirect_specular = rad_env * spec_dir_albedo * ao;
   let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
-  let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * gc_view.camera_pos_exposure.w;
+  let rec2020 = clamp(
+    eengine_linear_rec709_to_rec2020_fp16_safe(linear_rgb) * gc_view.camera_pos_exposure.w,
+    vec3f(0.0),
+    vec3f(65504.0)
+  );
 
   textureStore(out_hdr, pixel_i, vec4f(rec2020, 1.0));
   ${
@@ -1751,7 +1757,9 @@ fn fs_ground_cover_mesh_shade(
   let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, world_normal, 0u);
   let refl_dir = reflect(-view_dir, world_normal);
   let rad_env = sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness);
-  var indirect_diffuse = irr_env * albedo * RECIPROCAL_PI * ao;
+  let spec_dir_albedo = environment_dfg_multi_scatter(dfg, spec_f0);
+  let diff_energy = environment_ibl_diffuse_energy(spec_dir_albedo);
+  var indirect_diffuse = irr_env * albedo * diff_energy * RECIPROCAL_PI * ao;
   if (trans_weight > 0.0) {
     let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -world_normal, 0u);
     let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
@@ -1759,9 +1767,13 @@ fn fs_ground_cover_mesh_shade(
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
   }
-  let indirect_specular = rad_env * environment_dfg_multi_scatter(dfg, spec_f0) * ao;
+  let indirect_specular = rad_env * spec_dir_albedo * ao;
   let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
-  let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * gc_view.camera_pos_exposure.w;
+  let rec2020 = clamp(
+    eengine_linear_rec709_to_rec2020_fp16_safe(linear_rgb) * gc_view.camera_pos_exposure.w,
+    vec3f(0.0),
+    vec3f(65504.0)
+  );
   return vec4f(rec2020, 1.0);
 }
 `;

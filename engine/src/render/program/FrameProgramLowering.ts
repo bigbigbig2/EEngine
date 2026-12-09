@@ -286,7 +286,7 @@ function compileSceneGraph(
   let hwVtLastActive = false;
   let hwVtLastSceneRev = -1;
   let hwVtLastInstRev = -1;
-  let hwVtLastViewProj: Float32Array | null = null;
+  let hwVtLastViewProj: Float64Array | null = null;
   const shouldRunHwVtFeedbackFor = (frame: SceneFrameBindings): boolean => {
     if (
       !scheme2bEnabledFor(frame) ||
@@ -310,7 +310,7 @@ function compileSceneGraph(
     }
     if (mat) {
       if (!hwVtLastViewProj) {
-        hwVtLastViewProj = new Float32Array(16);
+        hwVtLastViewProj = new Float64Array(16);
       }
       for (let i = 0; i < 16; i++) {
         hwVtLastViewProj[i] = mat[i] ?? 0;
@@ -746,11 +746,14 @@ function compileSceneGraph(
       vsmRequested = vsmAllocation.admitted;
     }
   }
-  const materialRecords = graph.import_resource(
-    "material-records",
-    { kind: "imported", label: "published material records" },
-    bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
-  );
+  const materialRecords =
+    vsmAllocation !== null
+      ? graph.import_resource(
+          "material-records",
+          { kind: "imported", label: "published material records" },
+          bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
+        )
+      : undefined;
   const needsDirectLight = plan.stages.includes("local-light-work");
   const vertexPayload = graph.import_resource(
     "vertex-payload",
@@ -909,7 +912,7 @@ function compileSceneGraph(
           meshletTriangles: meshletTriangleIndices,
           vertexData: vertexStreamData,
           geometries: geometryRecords,
-          materials: materialRecords,
+          materials: materialRecords!,
           productHeap: virtualMetadata,
           productBanks: virtualBanks,
           windField,
@@ -1023,20 +1026,14 @@ function compileSceneGraph(
         bind("environment-aerial", (bindings) => bindings.environment!.atmosphereView!.aerialPerspective)
       )
     : undefined;
-  const opticalMultiScat = request.physicalEnvironment
-    ? graph.import_resource(
-        "environment-multi-scattering",
-        { kind: "imported" },
-        bind("environment-multi-scattering", (bindings) => bindings.environment!.luts.views.multiScattering)
-      )
-    : undefined;
-  const opticalSkyIrradiance = request.physicalEnvironment
-    ? graph.import_resource(
-        "environment-sky-irradiance",
-        { kind: "imported" },
-        bind("environment-sky-irradiance", (bindings) => bindings.environment!.luts.views.irradiance)
-      )
-    : undefined;
+  const opticalSkyIrradiance =
+    request.physicalEnvironment && (request.fog || frameHasOit(request) || frameHasSeparateTranslucency(request))
+      ? graph.import_resource(
+          "environment-sky-irradiance",
+          { kind: "imported" },
+          bind("environment-sky-irradiance", (bindings) => bindings.environment!.luts.views.irradiance)
+        )
+      : undefined;
   const localTransparentFrame = bind("transparent-local-frame", (bindings) => ({ bindings }));
   const clusters =
     lightRecords === undefined
@@ -1511,6 +1508,7 @@ function compileSceneGraph(
       lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
       giContactOcclusion: request.globalIllumination !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
       giWorldCandidate: frame.gi?.active === true,
+      giFade: frame.gi?.fade ?? 1,
       cameraPosition: [
         frame.camera.worldMatrix[12]!,
         frame.camera.worldMatrix[13]!,
@@ -2757,7 +2755,6 @@ function compileSceneGraph(
           transmittance: atmosphereEnvironment,
           skyView: opticalSkyView,
           aerialPerspective: opticalAerial,
-          multiScattering: opticalMultiScat,
           fog:
             request.fog &&
             fogParamsResource !== undefined &&
@@ -2882,6 +2879,10 @@ function compileSceneGraph(
     const isUpscaled =
       request.internalWidth !== request.outputWidth || request.internalHeight !== request.outputHeight;
     const preserveTaaHistory = temporalPolicy !== "bypass";
+    // Always render Separate Translucency into an internal-res buffer with the exact jittered
+    // camera whenever TAA/TSR is active (1.0x or <1.0x) so depth testing matches jittered sceneDepth
+    // with zero +-0.5 px Z-clipping shimmer, then unjitter-composite onto immutable Post-TAA HDR.
+    const useSeparateBuffer = isUpscaled || preserveTaaHistory;
     let separateTargetId = -1;
     let postTranslucencyHdrId = -1;
     const separateNode = graph.withStage("separate-translucency", "NativeTransparency", () =>
@@ -2894,20 +2895,7 @@ function compileSceneGraph(
         };
         const opaqueHdr = texture(separateOpaqueInput);
         const entries = buildTransparencyLightingEntries(frame, resources);
-        const targetTex = isUpscaled
-          ? texture(separateTargetId)
-          : preserveTaaHistory
-            ? texture(postTranslucencyHdrId)
-            : opaqueHdr;
-        if (!isUpscaled && preserveTaaHistory) {
-          // Copy immutable TAA history into a transient output HDR buffer (aliases dead FinalHDR -> 0 B net VRAM)
-          // so Post-TSR translucent glass NEVER contaminates next frame's TAA history.
-          command.gpu_encoder.copyTextureToTexture(
-            { texture: opaqueHdr },
-            { texture: targetTex },
-            [request.outputWidth, request.outputHeight, 1]
-          );
-        }
+        const targetTex = useSeparateBuffer ? texture(separateTargetId) : opaqueHdr;
         owners.transparency.encodeSeparateTranslucency(command, {
           geometry: nativeWinnerGeometry(
             frame.job.prepared.execution.transparent ?? frame.job.prepared.execution,
@@ -2917,7 +2905,7 @@ function compileSceneGraph(
           execution: frame.job.prepared.execution.transparent!,
           publication: frame.runtime.nativeMaterials!.publication,
           camera: resources.get(cameraBuffer) as GPUBuffer,
-          unjitteredViewProj: !isUpscaled && preserveTaaHistory ? frame.unjitteredViewProj : undefined,
+          unjitteredViewProj: undefined,
           preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
           frameIndex: frame.frameIndex,
           lightingDiagnostic:
@@ -2927,11 +2915,11 @@ function compileSceneGraph(
           worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
           depth: texture(sceneDepth),
           colorTarget: targetTex,
-          clearTarget: isUpscaled,
+          clearTarget: useSeparateBuffer,
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
         });
-        if (isUpscaled) {
+        if (useSeparateBuffer) {
           const jitter = frame.frameJitter ?? [0, 0];
           owners.transparency.encodeSeparateComposite(command, {
             opaqueHdr,
@@ -2945,7 +2933,7 @@ function compileSceneGraph(
         }
       })
     );
-    if (isUpscaled) {
+    if (useSeparateBuffer) {
       separateTargetId = separateNode.create("Transparency/separate translucency buffer", {
         kind: "transient_texture",
         width: request.internalWidth,
@@ -2957,8 +2945,6 @@ function compileSceneGraph(
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.COPY_SRC
       });
-    }
-    if (isUpscaled || preserveTaaHistory) {
       postTranslucencyHdrId = separateNode.create("Transparency/post-translucency HDR", {
         kind: "transient_texture",
         width: request.outputWidth,
@@ -3306,7 +3292,7 @@ function compileSceneGraph(
             colorGrading: post?.colorGrading,
             toneMapping: post?.colorGrading.toneMapping ?? bindings.displayToneMapping ?? "engine",
             // 1:1 native disables Present RCAS by default (saves 4 full-res HDR taps & avoids oversharpening).
-            rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.2) : null,
+            rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.55) : null,
             frameIndex: bindings.postProcessFrameIndex ?? 0,
             localExposure: post?.localExposure,
             localExposureLogMin: LOCAL_EXPOSURE_LOG_MIN,
@@ -3541,15 +3527,19 @@ function lowerVisibility(
         bind("hzb-final", (bindings) => ({
           hzb: bindings.hzb,
           depth: bindings.depth,
-          geometry: bindings.job.prepared.execution.refs
+          execution: bindings.job.prepared.execution
         })),
-        (data, _resources, context) =>
+        (data, _resources, context) => {
+          if (data.execution.skipRecoveryThisFrame) {
+            return;
+          }
           data.hzb.build(
             (context.encoder as GPUCommandContext).gpu_encoder,
             data.depth,
             undefined,
-            data.geometry
-          )
+            data.execution.refs
+          );
+        }
       )
     );
     finalHzb.read(result.frame.depth);

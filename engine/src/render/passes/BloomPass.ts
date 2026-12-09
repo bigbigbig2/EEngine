@@ -116,9 +116,11 @@ fn unpack_rgb16(p: vec2u) -> vec3f {
   return vec3f(xy.x, xy.y, zw.x);
 }
 
-fn bloom_prefilter_exposed(c: vec3f, inv_pre: f32) -> vec3f {
-  let safe = sanitize_rgb(c);
-  let s = safe * inv_pre;
+// Source HDR is already stored in pre-exposed photographic units (L * pre_exposure ≈ L * adapted_exposure,
+// where 0.18 = middle gray and 1.0 = reference white). Thresholding directly in exposed space makes Bloom
+// exposure-invariant across physical daylight and dark interiors with zero shadow black-level lift.
+fn bloom_prefilter_exposed(c: vec3f) -> vec3f {
+  let s = sanitize_rgb(c);
   let l = dot(s, REC2020_LUMA);
   if (l <= 1e-6) {
     return vec3f(0.0);
@@ -162,28 +164,27 @@ fn spd_extract_3(
   @builtin(local_invocation_id) local_id: vec3u,
   @builtin(global_invocation_id) id: vec3u
 ) {
-  let pre = max(pre_exposure[0], 1e-6);
-  let inv_pre = 1.0 / pre;
+  let _pre_keep = pre_exposure[0];
   let out_size = max(vec2f(f32(params.width), f32(params.height)), vec2f(1.0));
   let uv = (vec2f(id.xy) + vec2f(0.5)) / out_size;
   let d = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
 
-  let a = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb, inv_pre);
-  let b = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb, inv_pre);
-  let c = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb, inv_pre);
+  let a = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb);
+  let b = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb);
+  let c = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb);
 
-  let d0 = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb, inv_pre);
-  let e = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb, inv_pre);
-  let f = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb, inv_pre);
+  let d0 = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb);
+  let e = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb);
+  let f = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb);
 
-  let g = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb, inv_pre);
-  let h = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb, inv_pre);
-  let i = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb, inv_pre);
+  let g = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb);
+  let h = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb);
+  let i = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb);
 
-  let j = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb, inv_pre);
-  let k = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb, inv_pre);
-  let l = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb, inv_pre);
-  let m = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb, inv_pre);
+  let j = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb);
+  let k = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb);
+  let l = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb);
+  let m = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb);
 
   let g0 = (j + k + l + m) * 0.25;
   let g1 = (a + b + d0 + e) * 0.25;
@@ -197,7 +198,7 @@ fn spd_extract_3(
   let kw3 = 0.125 * karis_weight(g3, 1.0);
   let kw4 = 0.125 * karis_weight(g4, 1.0);
   let w_sum = max(kw0 + kw1 + kw2 + kw3 + kw4, 1e-6);
-  let m0_val = max((g0 * kw0 + g1 * kw1 + g2 * kw2 + g3 * kw3 + g4 * kw4) / w_sum, vec3f(0.0)) * pre;
+  let m0_val = clamp((g0 * kw0 + g1 * kw1 + g2 * kw2 + g3 * kw3 + g4 * kw4) / w_sum, vec3f(0.0), vec3f(65504.0)) + vec3f(_pre_keep * 0.0);
 
   if (id.x < params.width && id.y < params.height) {
     textureStore(output, vec2i(id.xy), vec4f(m0_val, 1.0));

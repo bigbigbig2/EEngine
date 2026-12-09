@@ -54,8 +54,8 @@ import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
 
 export const GI_SURFACE_CACHE_CAPACITY_LOG2 = 18;
 export const GI_SURFACE_CACHE_CAPACITY = 1 << GI_SURFACE_CACHE_CAPACITY_LOG2; // 262144, ~12 MiB of cells
-export const GI_SURFACE_CACHE_S0 = 0.25;
-export const GI_SURFACE_CACHE_D0 = 4.0;
+export const GI_SURFACE_CACHE_S0 = 0.125;
+export const GI_SURFACE_CACHE_D0 = 6.0;
 export const GI_SURFACE_CACHE_LIFE = 2400;
 /** Cold-start birth queue capacity; steady-state frames throttle via decayControl.pad0[31:16]. */
 export const GI_SURFACE_CACHE_N_BIRTH = 2048;
@@ -73,7 +73,7 @@ export const GI_SURFACE_CACHE_N_MAX = 32;
 /** Fixed sliding-average weight for V_sun while its epoch matches (design does not give an
  * exact value; chosen consistent with the screen probe's own history alpha, design §3.3). */
 export const GI_SURFACE_CACHE_V_SUN_ALPHA = 1 / 8;
-export const GI_SURFACE_CACHE_RAY_BIAS = 0.15;
+export const GI_SURFACE_CACHE_RAY_BIAS = 0.10;
 export const GI_SURFACE_CACHE_RAY_T_MAX = 10000.0;
 
 export const GI_SURFACE_CACHE_STATE = Object.freeze({ new: 0, pending: 1, ready: 2, void: 3 });
@@ -390,28 +390,6 @@ fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f) -> GiSurfaceCacheSlot {
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let axis = gi_surface_cache_axis(n);
   let baseCell = vec3i(floor(p / s));
-  let jitCell = vec3i(floor(gi_surface_cache_tangent_jitter(p, n, s) / s));
-  // Seam-breaking tangent jitter is read-only when it crosses into a neighbor cell:
-  // a cell is only ever born from a surface hit inside its own bounds so bright
-  // emissive panels cannot hijack adjacent matte cells or spawn VOID edge cells.
-  if any(jitCell != baseCell) {
-    let jSeed = gi_surface_cache_seed(jitCell, axis, lod);
-    let jChecksum = gi_surface_cache_checksum(jSeed);
-    let jPrimary = jSeed % GI_SURFACE_CACHE_CAPACITY;
-    for (var probe = 0u; probe < 8u; probe++) {
-      let slot = (jPrimary + probe) % GI_SURFACE_CACHE_CAPACITY;
-      let existing = atomicLoad(&gi_surface_cache_keys[slot]);
-      if existing == jChecksum {
-        let state = (atomicLoad(&gi_surface_cache_life[slot]) >> 16u) & 3u;
-        if state == GI_SURFACE_CACHE_STATE_READY {
-          result.slot = slot; result.found = true; result.created = false;
-          return result;
-        }
-        break;
-      }
-      if existing == 0u { break; }
-    }
-  }
   let seed = gi_surface_cache_seed(baseCell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
   let primary = seed % GI_SURFACE_CACHE_CAPACITY;
@@ -502,14 +480,10 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   let baseLod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let baseAxis = gi_surface_cache_axis(n);
   if readySlot < 0 && !isVoid {
-    // Camera moved across a 4/8/16 m LOD boundary: target cell was just created or is still
-    // pending birth/update (never borrow into proven VOID cells, which would bleed emissive
-    // panels / thin silhouettes out to the coarser LOD footprint).
+    // Camera moved across an LOD boundary: allow +-1 adjacent LOD fallback only (never +2 coarser
+    // 0.50 m cells, which straddle 0.22 m thin walls and bleed exterior sunlight into dark rooms).
     if baseLod < 4u {
       readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
-    }
-    if readySlot < 0 && baseLod + 2u <= 4u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 2u);
     }
     if readySlot < 0 && baseLod > 0u {
       readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
@@ -978,10 +952,9 @@ fn gi_surface_cache_birth_rays_pass(@builtin(global_invocation_id) id: vec3u) {
     let geometry = gi_surface_cache_read_geometry(cellIndex);
     let distance = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
     let s = gi_surface_cache_cell_size(distance);
-    // Cap exact birth ray half-span to 0.85 m (1.70 m total): strictly covers coarse 0.50 m
-    // SDF surface uncertainty while preventing LOD 3/4 cells (s = 2-4 m) from firing 5-10 m
-    // exact BVH rays that punch through foreground curtains/pillars and stall birth queries.
-    let birthHalfSpan = min(1.25 * s, 0.85);
+    // Cap exact birth ray half-span to 0.55 m (1.10 m total): cleanly covers coarse 0.50 m
+    // SDF uncertainty while preventing LOD 2-4 cells from punching through adjacent pillars/drapes.
+    let birthHalfSpan = min(0.90 * s, 0.55);
     ray.originNear = vec4f(geometry.position + geometry.normal * birthHalfSpan, 0.0);
     ray.directionFar = vec4f(-geometry.normal, 2.0 * birthHalfSpan);
     // rules.x = 4u: enable 4-step per-asset SDF empty-space prefix skip before BLAS traversal
@@ -1034,7 +1007,9 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
         let axis = gi_surface_cache_axis(geometry.normal);
         var seedInd = vec4f(0.0);
-        if lod < 4u {
+        // Never seed LOD 0 (0.125 m) fine thin-wall cells from coarser 0.25 m LOD 1 cells,
+        // which straddle 0.22 m walls and bleed exterior sunlit E_ind into dark interior rooms.
+        if lod >= 1u && lod < 4u {
           seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod + 1u);
         }
         if seedInd.w < 0.25 && lod > 0u {
@@ -1204,9 +1179,9 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let geometry = gi_surface_cache_read_geometry(cellIndex);
   let material = gi_surface_cache_read_material(cellIndex);
   let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
-  // Coarse World SDF (outside the ~7.3 m fine clipmap) uses 0.5 m voxels with a 0.24 m hit threshold;
-  // biasing coarse-zone ray origins to 0.30 m prevents floor/wall cells from self-intersecting on step 0.
-  let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.30, cellDist > 7.2);
+  // Coarse World SDF (outside the ~7.3 m fine clipmap) uses 0.5 m voxels with a 0.17 m hit threshold;
+  // biasing coarse-zone ray origins to 0.22 m prevents self-intersection without closing arches.
+  let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.22, cellDist > 7.2);
   let origin = geometry.position + geometry.normal * rayBias;
   var flags = 0u;
   var bounceRadiance = vec3f(0.0);
@@ -1237,7 +1212,15 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, xi0);
   let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
   if bounceHit.kind == ${0}u {
-    let radiance = gi_world_radiance(bounceHit.position, bounceHit.normal);
+    var radiance = gi_world_radiance(bounceHit.position, bounceHit.normal);
+    if !radiance.ready {
+      // Snap back from fine (0.06 m) / coarse (0.20 m) SDF hitEps stand-off onto the true surface voxel
+      // so recursive multi-bounce rays never drop ~40% of energy on unbirthed air-side voxels.
+      radiance = gi_world_radiance(bounceHit.position - bounceHit.normal * 0.06, bounceHit.normal);
+    }
+    if !radiance.ready {
+      radiance = gi_world_radiance(bounceHit.position - bounceHit.normal * 0.20, bounceHit.normal);
+    }
     if radiance.ready {
       flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
       bounceRadiance = radiance.Lo;

@@ -224,6 +224,9 @@ export class GiWorldSdf {
   private directoryKey = "";
   private directoryContentRevision = -1;
   private directoryPending: Promise<void> | null = null;
+  private readonly pendingDirectoryDestroys = new Set<Promise<void>>();
+  private readonly zeroWindowUniform = new Int32Array(8);
+  private readonly atlasBytes: number;
   private previousOrigin: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null] = [null, null];
   private readonly backlog: GiWorldSdfRequest[] = [];
   private readonly backlogSlots = new Uint8Array(2 * GI_WORLD_SDF_TABLE_SLOTS);
@@ -265,6 +268,8 @@ export class GiWorldSdf {
     this.coarseTable = device.createBuffer({ label: "GI world SDF coarse page table", size: GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
     this.fineAtlas = texture("GI/world SDF fine atlas");
     this.coarseAtlas = texture("GI/world SDF coarse atlas");
+    const [atlasW, atlasH, atlasD] = atlasDimensions();
+    this.atlasBytes = 2 * atlasW * atlasH * atlasD;
     this.fineAtlasView = this.fineAtlas.createView();
     this.coarseAtlasView = this.coarseAtlas.createView();
     this.linearSampler = device.createSampler({
@@ -277,7 +282,7 @@ export class GiWorldSdf {
     });
     this.windowUniform = device.createBuffer({ label: "GI world SDF ring window", size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
+    device.queue.writeBuffer(this.windowUniform, 0, this.zeroWindowUniform);
     this.requests = device.createBuffer({ label: "GI world SDF requests",
       size: GI_WORLD_SDF_B_COMPOSE * GI_WORLD_SDF_REQUEST_WORDS * 4, usage });
     this.patchSlotsBuffer = device.createBuffer({ label: "GI world SDF table patch slots",
@@ -322,8 +327,17 @@ export class GiWorldSdf {
   }
 
   get byteLength(): number {
-    return this.fineTable.size + this.coarseTable.size + this.windowUniform.size + this.requests.size +
-      this.patchSlotsBuffer.size + this.patchCountUniform.size + (this.directory?.bytes ?? 0);
+    return (
+      this.fineTable.size +
+      this.coarseTable.size +
+      this.atlasBytes +
+      this.windowUniform.size +
+      this.requests.size +
+      this.patchSlotsBuffer.size +
+      this.patchCountUniform.size +
+      this.dynamicMaskBuffer.size +
+      (this.directory?.bytes ?? 0)
+    );
   }
 
   /** Read-only page tables + pre-created 3D atlas views + trilinear sampler + ring-window uniform. */
@@ -415,6 +429,33 @@ export class GiWorldSdf {
     return invalidated;
   }
 
+  private enqueueLiveInPlaceRefresh(): void {
+    const fineOrigin = this.previousOrigin[0];
+    const coarseOrigin = this.previousOrigin[1];
+    if (fineOrigin === null || coarseOrigin === null) {
+      this.resetLiveTablesColdStart();
+      return;
+    }
+    const fineRefresh = giWorldSdfScrollRequests(null, fineOrigin, GI_WORLD_SDF_TABLE_DIM);
+    const coarseRefresh = giWorldSdfScrollRequests(null, coarseOrigin, GI_WORLD_SDF_TABLE_DIM);
+    const maxLen = Math.max(fineRefresh.length, coarseRefresh.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < fineRefresh.length) this.backlog.push({ coord: fineRefresh[i]!, level: 0 });
+      if (i < coarseRefresh.length) this.backlog.push({ coord: coarseRefresh[i]!, level: 1 });
+    }
+    this.backlogNeedsCompaction = true;
+  }
+
+  private resetLiveTablesColdStart(): void {
+    this.initialComposeDone = false;
+    this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+    this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+    this.device.queue.writeBuffer(this.windowUniform, 0, this.zeroWindowUniform);
+    this.previousOrigin = [null, null];
+  }
+
   compose(command: GPUCommandContext, generation: GiSceneGeneration,
     products: readonly VirtualGeometryResidency[],
     cameraWorld: readonly [number, number, number],
@@ -445,12 +486,13 @@ export class GiWorldSdf {
         for (const lease of generation.leases) {
           let activeMask = "";
           for (const [local, demand] of lease.cut.assets.entries()) {
-            if (demand.active && demand.domain === null) {
+            if (demand.active) {
               activeMask += `${local},`;
             }
           }
           nextKeyParts.push(`${lease.productTableSlot}:${lease.productGeneration}:${lease.assetReferenceBegin}:[${activeMask}]`);
         }
+        nextKeyParts.push(`tier:${generation.tier}`);
         const nextKey = nextKeyParts.join("|");
         const nextRevision = generation.source.currentContentRevision;
         if (this.directory !== null && this.directoryKey === nextKey) {
@@ -459,13 +501,11 @@ export class GiWorldSdf {
             this.directoryContentRevision = nextRevision;
             this.backlog.length = 0;
             this.pendingTableResets.length = 0;
-            this.initialComposeDone = false;
-            this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-            this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-            this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
-            this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
-            this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
-            this.previousOrigin = [null, null];
+            if (this.initialComposeDone && this.previousOrigin[0] !== null && this.previousOrigin[1] !== null) {
+              this.enqueueLiveInPlaceRefresh();
+            } else {
+              this.resetLiveTablesColdStart();
+            }
           }
         } else {
           const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
@@ -474,23 +514,53 @@ export class GiWorldSdf {
             96 * 1024 * 1024,
             Math.floor(this.device.limits.maxStorageBufferBindingSize * 0.75)
           );
-          this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, maxDirectoryBytes, undefined, this.accounting).then((directory) => {
-            if (this.stopped) { directory.destroy(); return; }
-            this.directory?.destroy();
+          this.directoryPending = giBuildWorldSdfAssetDirectory(
+            this.device,
+            paired,
+            maxDirectoryBytes,
+            undefined,
+            this.accounting,
+            generation.tier === "coarse"
+          ).then((directory) => {
+            if (this.stopped) {
+              directory.destroy();
+              return;
+            }
+            const previousDirectory = this.directory;
+            const canRefreshInPlace =
+              previousDirectory !== null &&
+              this.initialComposeDone &&
+              this.previousOrigin[0] !== null &&
+              this.previousOrigin[1] !== null;
             this.directory = directory;
             this.directoryGeneration = builtSerial;
             this.directoryKey = nextKey;
             this.directoryContentRevision = nextRevision;
             this.backlog.length = 0;
             this.pendingTableResets.length = 0;
-            this.initialComposeDone = false;
-            this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-            this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-            this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
-            this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
-            this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
-            this.previousOrigin = [null, null];
             this.bindGroups.clear();
+            if (canRefreshInPlace) {
+              // Live directory swap (streaming LOD upgrade or async asset arrival while World SDF
+              // is already active): keep the existing 3D atlas, page tables, and windowUniform 100%
+              // traceable so GI never blacks out for 6+ frames or forces a global history reset,
+              // and refresh every active ring page in-place center-out via `this.backlog`.
+              this.enqueueLiveInPlaceRefresh();
+            } else {
+              this.resetLiveTablesColdStart();
+            }
+            if (previousDirectory !== null) {
+              previousDirectory.markRetired?.();
+              const retirePromise = this.device.queue
+                .onSubmittedWorkDone()
+                .catch(() => undefined)
+                .then(() => {
+                  previousDirectory.destroy();
+                });
+              this.pendingDirectoryDestroys.add(retirePromise);
+              void retirePromise.finally(() => {
+                this.pendingDirectoryDestroys.delete(retirePromise);
+              });
+            }
           }, () => undefined).finally(() => { this.directoryPending = null; });
         }
       }
@@ -601,18 +671,17 @@ export class GiWorldSdf {
       return;
     }
 
-    // Full B_COMPOSE (512) during initial cold-start streaming or heavy teleport/sprint backlogs;
-    // scale smoothly down to 128 fine / 96 coarse during gentle walking (0.00 ms once backlog drains).
+    // Full B_COMPOSE (512) during initial cold-start streaming; in steady-state walking/panning,
+    // throttle scrolling compose to 64 fine / 48 coarse (128 only on huge >8192 teleport backlogs)
+    // so ring-window edge updates stay <= 0.5 ms/frame while draining well ahead of camera arrival.
     const backlogLen = this.backlog.length;
     const hasFinePending = this.backlog.some((item) => item.level === 0);
     const dynamicCap =
-      backlogLen > 4096
-        ? GI_WORLD_SDF_B_COMPOSE
-        : backlogLen > 1024
-          ? 256
-          : hasFinePending
-            ? 128
-            : 96;
+      backlogLen > 8192
+        ? 128
+        : hasFinePending
+          ? 64
+          : 48;
     const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, dynamicCap) : GI_WORLD_SDF_B_COMPOSE;
     const batch = this.backlog.splice(0, composeBudget);
     const table = [this.fineTableLocal, this.coarseTableLocal] as const;
@@ -739,11 +808,26 @@ export class GiWorldSdf {
   }
 
   async retire(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped) {
+      return;
+    }
     this.stopped = true;
-    if (this.pipelinePending !== null) await this.pipelinePending.catch(() => undefined);
-    if (this.directoryPending !== null) await this.directoryPending.catch(() => undefined);
+    this.directory?.markRetired?.();
+    for (const handle of this.handles) {
+      this.accounting?.setRetired(handle, true);
+    }
+    if (this.pipelinePending !== null) {
+      await this.pipelinePending.catch(() => undefined);
+    }
+    if (this.directoryPending !== null) {
+      await this.directoryPending.catch(() => undefined);
+    }
+    if (this.pendingDirectoryDestroys.size > 0) {
+      await Promise.all([...this.pendingDirectoryDestroys]);
+    }
+    await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
     this.directory?.destroy();
+    this.directory = null;
     this.bindGroups.clear();
     this.fineTable.destroy();
     this.coarseTable.destroy();

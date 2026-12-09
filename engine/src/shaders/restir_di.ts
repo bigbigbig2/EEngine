@@ -21,6 +21,10 @@ import {
   RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../gpu/LightDatabase.js";
+import {
+  OPAQUE_DEFERRED_FLAG_COAT,
+  OPAQUE_DEFERRED_FLAG_TRANSLUCENT
+} from "./deferred_surface_read.js";
 
 export const RESTIR_DI_NULL_LIGHT = 0xffffffff;
 export const RESTIR_DI_DIRECT_MAX_LIGHTS = 2;
@@ -313,21 +317,23 @@ struct RestirReservoir {
   normal: vec3f,
 }
 
-// 96-byte (6 x vec4) pre-decoded local light record for cooperative workgroup LDS caching
-// (16 lights = 1.5 KiB LDS, eliminating 64x redundant GPUDatabase reads & per-pixel divisions).
+// 80-byte (5 x vec4) pre-decoded local light record for cooperative workgroup LDS caching
+// (64 lights = 5.0 KiB LDS, keeping Mode B under 6 KiB LDS while cutting per-thread VGPRs).
 struct RestirCachedLight {
   // xyz: world position, w: inv_cutoff (0.0 if unbounded, else 1.0 / distance)
   pos_inv_cut: vec4f,
-  // xyz: emit/spot direction, w: cutoff_sq (1e36 if unbounded, else bound^2)
-  dir_cut_sq: vec4f,
   // Rect: xyz = right_half, w = inv_rx. Point/Spot: x = radius, y = coneCos, z = penumbraCos, w = distance
   right_aux: vec4f,
   // Rect: xyz = up_half, w = inv_ry. Point/Spot: unused
   up_inv_ry: vec4f,
-  // xyz: color, w: luminance
-  color_luma: vec4f,
-  // x: tuple, y: flags, z: shadow_id, w: bitcast<u32>(rect_area)
+  // xyz: color, w: rect_area (0.0 for point/spot)
+  color_area: vec4f,
+  // x: tuple, y: (flags & 0xffffu) | (shadow_id << 16u), z: pack2x16snorm(oct(dir)), w: bitcast<u32>(cutoff_sq)
   light_info: vec4u,
+}
+
+fn restir_cached_dir(info_z: u32) -> vec3f {
+  return deferred_oct_decode(unpack2x16snorm(info_z));
 }
 
 fn restir_luma(rgb: vec3f) -> f32 {
@@ -414,35 +420,50 @@ fn restir_load_cached_light(tuple: u32) -> RestirCachedLight {
     let rx = max(dot(s.right_half, s.right_half), 1.0e-8);
     let ry = max(dot(s.up_half, s.up_half), 1.0e-8);
     let area = 4.0 * sqrt(rx * ry);
+    let cut_sq = select(1.0e36, s.distance * s.distance, has_cutoff);
     out.pos_inv_cut = vec4f(s.position, select(0.0, 1.0 / s.distance, has_cutoff));
-    out.dir_cut_sq = vec4f(s.direction, select(1.0e36, s.distance * s.distance, has_cutoff));
     out.right_aux = vec4f(s.right_half, 1.0 / rx);
     out.up_inv_ry = vec4f(s.up_half, 1.0 / ry);
-    out.color_luma = vec4f(s.color, restir_luma(s.color));
-    out.light_info = vec4u(tuple, s.flags, s.shadow_id, bitcast<u32>(area));
+    out.color_area = vec4f(s.color, area);
+    out.light_info = vec4u(
+      tuple,
+      (s.flags & 0xffffu) | ((s.shadow_id & 0xffffu) << 16u),
+      pack2x16snorm(deferred_oct_encode(s.direction)),
+      bitcast<u32>(cut_sq)
+    );
     return out;
   }
   if (kind == 0u) {
     let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     let has_cutoff = s.distance > 0.0 && s.distance < 1.0e18;
     let bound = s.radius + s.distance;
+    let cut_sq = select(1.0e36, bound * bound, has_cutoff);
     out.pos_inv_cut = vec4f(s.position, select(0.0, 1.0 / s.distance, has_cutoff));
-    out.dir_cut_sq = vec4f(0.0, 0.0, 0.0, select(1.0e36, bound * bound, has_cutoff));
     out.right_aux = vec4f(s.radius, -2.0, -2.0, s.distance);
     out.up_inv_ry = vec4f(0.0);
-    out.color_luma = vec4f(s.color, restir_luma(s.color));
-    out.light_info = vec4u(tuple, s.flags, s.shadow_id, 0u);
+    out.color_area = vec4f(s.color, 0.0);
+    out.light_info = vec4u(
+      tuple,
+      (s.flags & 0xffffu) | ((s.shadow_id & 0xffffu) << 16u),
+      0u,
+      bitcast<u32>(cut_sq)
+    );
     return out;
   }
   let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
   let has_cutoff = s.distance > 0.0 && s.distance < 1.0e18;
   let bound = s.radius + s.distance;
+  let cut_sq = select(1.0e36, bound * bound, has_cutoff);
   out.pos_inv_cut = vec4f(s.position, select(0.0, 1.0 / s.distance, has_cutoff));
-  out.dir_cut_sq = vec4f(s.direction, select(1.0e36, bound * bound, has_cutoff));
   out.right_aux = vec4f(s.radius, s.coneCos, s.penumbraCos, s.distance);
   out.up_inv_ry = vec4f(0.0);
-  out.color_luma = vec4f(s.color, restir_luma(s.color));
-  out.light_info = vec4u(tuple, s.flags, s.shadow_id, 0u);
+  out.color_area = vec4f(s.color, 0.0);
+  out.light_info = vec4u(
+    tuple,
+    (s.flags & 0xffffu) | ((s.shadow_id & 0xffffu) << 16u),
+    pack2x16snorm(deferred_oct_encode(s.direction)),
+    bitcast<u32>(cut_sq)
+  );
   return out;
 }
 
@@ -450,7 +471,7 @@ fn restir_cached_point_spot_info(L: RestirCachedLight, pos: vec3f) -> GpuPrimiti
   var incident: GpuPrimitiveTypeTable;
   let to_light = L.pos_inv_cut.xyz - pos;
   let dist2 = dot(to_light, to_light);
-  if (dist2 >= L.dir_cut_sq.w) {
+  if (dist2 >= bitcast<f32>(L.light_info.w)) {
     incident.color = vec3f(0.0);
     return incident;
   }
@@ -463,10 +484,10 @@ fn restir_cached_point_spot_info(L: RestirCachedLight, pos: vec3f) -> GpuPrimiti
   incident.distance = select(center_distance, max(0.0, center_distance - radius), kind == 0u);
   var atten = light_sphere_distance_attenuation(center_distance, radius, cutoff);
   if (kind == 1u) {
-    let angle_cos = dot(incident.direction, -L.dir_cut_sq.xyz);
+    let angle_cos = dot(incident.direction, -restir_cached_dir(L.light_info.z));
     atten *= light_get_spot_attenuation(L.right_aux.y, L.right_aux.z, angle_cos);
   }
-  incident.color = L.color_luma.xyz * atten;
+  incident.color = L.color_area.xyz * atten;
   return incident;
 }
 
@@ -475,14 +496,16 @@ fn restir_cached_point_spot_info(L: RestirCachedLight, pos: vec3f) -> GpuPrimiti
 // Depends ONLY on (pos, normal, relaxed_hemi) + light record so spatial/temporal GRIS Pairwise MIS
 // can evaluate neighbor_target(canonical_light) from the 16 B self-contained reservoir with ZERO G-Buffer read!
 fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f32 {
-  if (L.light_info.x == RESTIR_NULL_LIGHT || !(L.color_luma.w > 0.0)) {
+  let lum = restir_luma(L.color_area.xyz);
+  if (L.light_info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return 0.0;
   }
   let kind = L.light_info.x >> 24u;
   if (kind == 2u) {
     let two_sided = (L.light_info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let light_dir = restir_cached_dir(L.light_info.z);
     let to_point = pos - L.pos_inv_cut.xyz;
-    let emitter_cos_raw = dot(to_point, L.dir_cut_sq.xyz);
+    let emitter_cos_raw = dot(to_point, light_dir);
     if (!two_sided && emitter_cos_raw <= 0.0) {
       return 0.0;
     }
@@ -498,7 +521,7 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
     let closest = L.pos_inv_cut.xyz + L.right_aux.xyz * u + L.up_inv_ry.xyz * v;
     let to_closest = closest - pos;
     let dist2 = dot(to_closest, to_closest);
-    if (dist2 >= L.dir_cut_sq.w) {
+    if (dist2 >= bitcast<f32>(L.light_info.w)) {
       return 0.0;
     }
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
@@ -509,7 +532,7 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let area = bitcast<f32>(L.light_info.w);
+    let area = L.color_area.w;
     let d_c2 = dot(to_point, to_point);
     let inv_dc = inverseSqrt(max(d_c2, 1.0e-6));
     let omega = area / (area + PI * max(dist2, 0.25 * d_c2) + 1.0e-4);
@@ -519,18 +542,18 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
       two_sided
     );
     let cos_surf = clamp(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
-    return max(L.color_luma.w * range_window * omega * cos_light * cos_surf, 1.0e-6);
+    return max(lum * range_window * omega * cos_light * cos_surf, 1.0e-6);
   }
   let incident = restir_cached_point_spot_info(L, pos);
-  let lum = restir_luma(incident.color);
-  if (!(lum > 0.0)) {
+  let ps_lum = restir_luma(incident.color);
+  if (!(ps_lum > 0.0)) {
     return 0.0;
   }
   let no_l = dot(normal, incident.direction);
   if (!relaxed_hemi && no_l <= 0.0) {
     return 0.0;
   }
-  return max(lum * max(no_l, 0.05) * RECIPROCAL_PI, 1.0e-6);
+  return max(ps_lum * max(no_l, 0.05) * RECIPROCAL_PI, 1.0e-6);
 }
 
 // Fast Trowbridge-Reitz GGX solid-angle specular ranking estimate at a candidate point on a RectAreaLight.
@@ -655,14 +678,16 @@ fn restir_cached_mrp_score(
   refl_dir: vec3f,
   alpha_min: f32
 ) -> f32 {
-  if (L.light_info.x == RESTIR_NULL_LIGHT || !(L.color_luma.w > 0.0)) {
+  let lum = restir_luma(L.color_area.xyz);
+  if (L.light_info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return 0.0;
   }
   let kind = L.light_info.x >> 24u;
   if (kind == 2u) {
     let two_sided = (L.light_info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let light_dir = restir_cached_dir(L.light_info.z);
     let to_point = pos - L.pos_inv_cut.xyz;
-    if (!two_sided && dot(to_point, L.dir_cut_sq.xyz) <= 0.0) {
+    if (!two_sided && dot(to_point, light_dir) <= 0.0) {
       return 0.0;
     }
     let max_z_n =
@@ -676,7 +701,7 @@ fn restir_cached_mrp_score(
     let v_c = clamp(dot(to_point, L.up_inv_ry.xyz) * L.up_inv_ry.w, -1.0, 1.0);
     let closest = L.pos_inv_cut.xyz + L.right_aux.xyz * u_c + L.up_inv_ry.xyz * v_c;
     let dist2 = dot(closest - pos, closest - pos);
-    if (dist2 >= L.dir_cut_sq.w) {
+    if (dist2 >= bitcast<f32>(L.light_info.w)) {
       return 0.0;
     }
     var range_window = 1.0;
@@ -686,7 +711,7 @@ fn restir_cached_mrp_score(
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let area = bitcast<f32>(L.light_info.w);
+    let area = L.color_area.w;
     let dom_dir = restir_ggx_dom_dir(normal, refl_dir, clamp(alpha_min, 0.004, 1.0));
     let spec_est = restir_rect_ggx_mrp_score(
       pos,
@@ -695,7 +720,7 @@ fn restir_cached_mrp_score(
       dom_dir,
       alpha_min,
       L.pos_inv_cut.xyz,
-      L.dir_cut_sq.xyz,
+      light_dir,
       L.right_aux.xyz,
       L.right_aux.w,
       L.up_inv_ry.xyz,
@@ -704,18 +729,18 @@ fn restir_cached_mrp_score(
       two_sided,
       area
     );
-    return max(L.color_luma.w * range_window * spec_est, 1.0e-6);
+    return max(lum * range_window * spec_est, 1.0e-6);
   }
   let incident = restir_cached_point_spot_info(L, pos);
-  let lum = restir_luma(incident.color);
-  if (!(lum > 0.0)) {
+  let ps_lum = restir_luma(incident.color);
+  if (!(ps_lum > 0.0)) {
     return 0.0;
   }
   let no_l = dot(normal, incident.direction);
   if (no_l <= 0.0) {
     return 0.0;
   }
-  return max(lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, normal, alpha_min, incident.radius), 1.0e-6);
+  return max(ps_lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, normal, alpha_min, incident.radius), 1.0e-6);
 }
 
 // Mode A fused single-pass evaluation: returns vec2f(phat, mrp_score) from LDS RestirCachedLight
@@ -734,14 +759,16 @@ fn restir_cached_eval_mode_a(
   relaxed_hemi: bool,
   need_top2: bool
 ) -> vec2f {
-  if (L.light_info.x == RESTIR_NULL_LIGHT || !(L.color_luma.w > 0.0)) {
+  let lum = restir_luma(L.color_area.xyz);
+  if (L.light_info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return vec2f(0.0);
   }
   let kind = L.light_info.x >> 24u;
   if (kind == 2u) {
     let two_sided = (L.light_info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let light_dir = restir_cached_dir(L.light_info.z);
     let to_point = pos - L.pos_inv_cut.xyz;
-    let emitter_cos_raw = dot(to_point, L.dir_cut_sq.xyz);
+    let emitter_cos_raw = dot(to_point, light_dir);
     if (!two_sided && emitter_cos_raw <= 0.0) {
       return vec2f(0.0);
     }
@@ -766,7 +793,7 @@ fn restir_cached_eval_mode_a(
     let closest = L.pos_inv_cut.xyz + L.right_aux.xyz * u + L.up_inv_ry.xyz * v;
     let to_closest = closest - pos;
     let dist2 = dot(to_closest, to_closest);
-    if (dist2 >= L.dir_cut_sq.w) {
+    if (dist2 >= bitcast<f32>(L.light_info.w)) {
       return vec2f(0.0);
     }
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
@@ -777,8 +804,8 @@ fn restir_cached_eval_mode_a(
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let area = bitcast<f32>(L.light_info.w);
-    let lum_win = L.color_luma.w * range_window;
+    let area = L.color_area.w;
+    let lum_win = lum * range_window;
     var phat = 0.0;
     if (pass_phat) {
       let d_c2 = dot(to_point, to_point);
@@ -811,7 +838,7 @@ fn restir_cached_eval_mode_a(
         dom_dir,
         alpha_min,
         L.pos_inv_cut.xyz,
-        L.dir_cut_sq.xyz,
+        light_dir,
         L.right_aux.xyz,
         L.right_aux.w,
         L.up_inv_ry.xyz,
@@ -825,8 +852,8 @@ fn restir_cached_eval_mode_a(
     return vec2f(phat, mrp_score);
   }
   let incident = restir_cached_point_spot_info(L, pos);
-  let lum = restir_luma(incident.color);
-  if (!(lum > 0.0)) {
+  let ps_lum = restir_luma(incident.color);
+  if (!(ps_lum > 0.0)) {
     return vec2f(0.0);
   }
   let no_l = dot(normal, incident.direction);
@@ -839,13 +866,13 @@ fn restir_cached_eval_mode_a(
       let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-3);
       spec_term = spec_boost_w * (k * k);
     }
-    phat = max(lum * (max(no_l, 0.05) + spec_term) * RECIPROCAL_PI, 1.0e-6);
+    phat = max(ps_lum * (max(no_l, 0.05) + spec_term) * RECIPROCAL_PI, 1.0e-6);
   }
   var mrp_score = 0.0;
   if (need_top2) {
     let no_lr = dot(refl_n, incident.direction);
     if (no_lr > 0.0) {
-      mrp_score = max(lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, refl_n, alpha_min, incident.radius), 1.0e-6);
+      mrp_score = max(ps_lum * restir_sphere_ggx_mrp_score(incident.direction, view_dir, refl_n, alpha_min, incident.radius), 1.0e-6);
     }
   }
   return vec2f(phat, mrp_score);
@@ -884,17 +911,19 @@ fn restir_find_wg_index(tuple: u32, wg_admitted: u32) -> u32 {
 
 fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f32 {
   let info = wg_lights[idx].light_info;
-  let lum = wg_lights[idx].color_luma.w;
+  let ca = wg_lights[idx].color_area;
+  let lum = restir_luma(ca.xyz);
   if (info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return 0.0;
   }
   let kind = info.x >> 24u;
   if (kind == 2u) {
     let pos_inv_cut = wg_lights[idx].pos_inv_cut;
-    let dir_cut_sq = wg_lights[idx].dir_cut_sq;
+    let light_dir = restir_cached_dir(info.z);
+    let cut_sq = bitcast<f32>(info.w);
     let two_sided = (info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     let to_point = pos - pos_inv_cut.xyz;
-    let emitter_cos_raw = dot(to_point, dir_cut_sq.xyz);
+    let emitter_cos_raw = dot(to_point, light_dir);
     if (!two_sided && emitter_cos_raw <= 0.0) {
       return 0.0;
     }
@@ -912,7 +941,7 @@ fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f3
     let closest = pos_inv_cut.xyz + right_aux.xyz * u + up_inv_ry.xyz * v;
     let to_closest = closest - pos;
     let dist2 = dot(to_closest, to_closest);
-    if (dist2 >= dir_cut_sq.w) {
+    if (dist2 >= cut_sq) {
       return 0.0;
     }
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
@@ -923,7 +952,7 @@ fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f3
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let area = bitcast<f32>(info.w);
+    let area = ca.w;
     let d_c2 = dot(to_point, to_point);
     let inv_dc = inverseSqrt(max(d_c2, 1.0e-6));
     let omega = area / (area + PI * max(dist2, 0.25 * d_c2) + 1.0e-4);
@@ -947,17 +976,19 @@ fn restir_wg_mrp_score(
   alpha_min: f32
 ) -> f32 {
   let info = wg_lights[idx].light_info;
-  let lum = wg_lights[idx].color_luma.w;
+  let ca = wg_lights[idx].color_area;
+  let lum = restir_luma(ca.xyz);
   if (info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return 0.0;
   }
   let kind = info.x >> 24u;
   if (kind == 2u) {
     let pos_inv_cut = wg_lights[idx].pos_inv_cut;
-    let dir_cut_sq = wg_lights[idx].dir_cut_sq;
+    let light_dir = restir_cached_dir(info.z);
+    let cut_sq = bitcast<f32>(info.w);
     let two_sided = (info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     let to_point = pos - pos_inv_cut.xyz;
-    if (!two_sided && dot(to_point, dir_cut_sq.xyz) <= 0.0) {
+    if (!two_sided && dot(to_point, light_dir) <= 0.0) {
       return 0.0;
     }
     let right_aux = wg_lights[idx].right_aux;
@@ -973,7 +1004,7 @@ fn restir_wg_mrp_score(
     let v_c = clamp(dot(to_point, up_inv_ry.xyz) * up_inv_ry.w, -1.0, 1.0);
     let closest = pos_inv_cut.xyz + right_aux.xyz * u_c + up_inv_ry.xyz * v_c;
     let dist2 = dot(closest - pos, closest - pos);
-    if (dist2 >= dir_cut_sq.w) {
+    if (dist2 >= cut_sq) {
       return 0.0;
     }
     var range_window = 1.0;
@@ -983,7 +1014,7 @@ fn restir_wg_mrp_score(
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let area = bitcast<f32>(info.w);
+    let area = ca.w;
     let dom_dir = restir_ggx_dom_dir(normal, refl_dir, clamp(alpha_min, 0.004, 1.0));
     let spec_est = restir_rect_ggx_mrp_score(
       pos,
@@ -992,7 +1023,7 @@ fn restir_wg_mrp_score(
       dom_dir,
       alpha_min,
       pos_inv_cut.xyz,
-      dir_cut_sq.xyz,
+      light_dir,
       right_aux.xyz,
       right_aux.w,
       up_inv_ry.xyz,
@@ -1017,20 +1048,23 @@ fn restir_wg_eval_mode_a(
   spec_boost_w: f32,
   relaxed_hemi: bool,
   need_top2: bool,
-  distinct_refl_n: bool
+  distinct_refl_n: bool,
+  min_mrp_cut: f32
 ) -> vec2f {
   let info = wg_lights[idx].light_info;
-  let lum = wg_lights[idx].color_luma.w;
+  let ca = wg_lights[idx].color_area;
+  let lum = restir_luma(ca.xyz);
   if (info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return vec2f(0.0);
   }
   let kind = info.x >> 24u;
   if (kind == 2u) {
     let pos_inv_cut = wg_lights[idx].pos_inv_cut;
-    let dir_cut_sq = wg_lights[idx].dir_cut_sq;
+    let light_dir = restir_cached_dir(info.z);
+    let cut_sq = bitcast<f32>(info.w);
     let two_sided = (info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     let to_point = pos - pos_inv_cut.xyz;
-    let emitter_cos_raw = dot(to_point, dir_cut_sq.xyz);
+    let emitter_cos_raw = dot(to_point, light_dir);
     if (!two_sided && emitter_cos_raw <= 0.0) {
       return vec2f(0.0);
     }
@@ -1057,7 +1091,7 @@ fn restir_wg_eval_mode_a(
     let closest = pos_inv_cut.xyz + right_aux.xyz * u + up_inv_ry.xyz * v;
     let to_closest = closest - pos;
     let dist2 = dot(to_closest, to_closest);
-    if (dist2 >= dir_cut_sq.w) {
+    if (dist2 >= cut_sq) {
       return vec2f(0.0);
     }
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
@@ -1068,7 +1102,7 @@ fn restir_wg_eval_mode_a(
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let area = bitcast<f32>(info.w);
+    let area = ca.w;
     let lum_win = lum * range_window;
     var phat = 0.0;
     if (pass_phat) {
@@ -1093,7 +1127,9 @@ fn restir_wg_eval_mode_a(
       phat = max(lum_win * omega * cos_light * (cos_surf + spec_term), 1.0e-6);
     }
     var mrp_score = 0.0;
-    if (pass_mrp) {
+    // Exact upper-bound prune (spec_est < 1.0) + glossy reflection-hemisphere reject (skips lights behind ray).
+    let behind_refl = alpha_min < 0.16 && dot(refl_dir, to_closest) < 0.0 && dot(refl_dir, -to_point) < 0.0;
+    if (pass_mrp && !behind_refl && lum_win > min_mrp_cut) {
       let spec_est = restir_rect_ggx_mrp_score(
         pos,
         view_dir,
@@ -1101,7 +1137,7 @@ fn restir_wg_eval_mode_a(
         refl_dir,
         alpha_min,
         pos_inv_cut.xyz,
-        dir_cut_sq.xyz,
+        light_dir,
         right_aux.xyz,
         right_aux.w,
         up_inv_ry.xyz,
@@ -1220,24 +1256,45 @@ export function restirShadeHelpersWgsl(
   let kind = tuple >> 24u;
   if (wg_idx < ${wgCap}u) {
     let info = wg_lights[wg_idx].light_info;
-    light_flags = info.y;
-    light_shadow_id = info.z;
-    luma = wg_lights[wg_idx].color_luma.w;
+    light_flags = info.y & 0xffffu;
+    light_shadow_id = info.y >> 16u;
+    luma = restir_luma(wg_lights[wg_idx].color_area.xyz);
     light_pos = wg_lights[wg_idx].pos_inv_cut.xyz;
-    let dcs = wg_lights[wg_idx].dir_cut_sq;
-    light_dir = dcs.xyz;
-    cutoff_sq = dcs.w;
+    light_dir = restir_cached_dir(info.z);
+    cutoff_sq = bitcast<f32>(info.w);
   }${
     wgOnly
       ? ` else { return 1.0; }`
       : ` else {
-    let L = restir_load_cached_light(tuple);
-    light_flags = L.light_info.y;
-    light_shadow_id = L.light_info.z;
-    luma = L.color_luma.w;
-    light_pos = L.pos_inv_cut.xyz;
-    light_dir = L.dir_cut_sq.xyz;
-    cutoff_sq = L.dir_cut_sq.w;
+    let slot = tuple & 0xffffffu;
+    if (kind == 2u) {
+      let s = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = s.flags;
+      light_shadow_id = s.shadow_id;
+      luma = restir_luma(s.color);
+      light_pos = s.position;
+      light_dir = s.direction;
+      let has_cut = s.distance > 0.0 && s.distance < 1.0e18;
+      cutoff_sq = select(1.0e36, s.distance * s.distance, has_cut);
+    } else if (kind == 0u) {
+      let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = s.flags;
+      light_shadow_id = s.shadow_id;
+      luma = restir_luma(s.color);
+      light_pos = s.position;
+      let has_cut = s.distance > 0.0 && s.distance < 1.0e18;
+      let bound = s.radius + s.distance;
+      cutoff_sq = select(1.0e36, bound * bound, has_cut);
+    } else {
+      let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      light_flags = s.flags;
+      light_shadow_id = s.shadow_id;
+      luma = restir_luma(s.color);
+      light_pos = s.position;
+      let has_cut = s.distance > 0.0 && s.distance < 1.0e18;
+      let bound = s.radius + s.distance;
+      cutoff_sq = select(1.0e36, bound * bound, has_cut);
+    }
   }`
   }
   if (!(luma > 0.0)) {
@@ -1266,22 +1323,14 @@ export function restirShadeHelpersWgsl(
   }
   let info = wg_lights[wg_idx].light_info;
   let tuple = info.x;
-  let color = wg_lights[wg_idx].color_luma.xyz;
+  let color = wg_lights[wg_idx].color_area.xyz;
   if (tuple == RESTIR_NULL_LIGHT || !any(color != vec3f(0.0))) {
     return out;
   }
   let kind = tuple >> 24u;`
     : /* wgsl */ `
-  var L: RestirCachedLight;
-  if (wg_idx < ${wgCap}u) {
-    L = wg_lights[wg_idx];
-  } else {
-    L = restir_load_cached_light(tuple_in);
-  }
-  let info = L.light_info;
-  let tuple = info.x;
-  let color = L.color_luma.xyz;
-  if (tuple == RESTIR_NULL_LIGHT || !any(color != vec3f(0.0))) {
+  let tuple = select(tuple_in, wg_lights[wg_idx].light_info.x, wg_idx < ${wgCap}u);
+  if (tuple == RESTIR_NULL_LIGHT) {
     return out;
   }
   let kind = tuple >> 24u;`;
@@ -1289,18 +1338,53 @@ export function restirShadeHelpersWgsl(
   const rectFields = wgOnly
     ? /* wgsl */ `
     let pos_inv_cut = wg_lights[wg_idx].pos_inv_cut;
-    let dir_cut_sq = wg_lights[wg_idx].dir_cut_sq;
+    let light_dir = restir_cached_dir(info.z);
+    let cut_sq = bitcast<f32>(info.w);
     let right_aux = wg_lights[wg_idx].right_aux;
     let up_inv_ry = wg_lights[wg_idx].up_inv_ry;`
     : /* wgsl */ `
-    let pos_inv_cut = L.pos_inv_cut;
-    let dir_cut_sq = L.dir_cut_sq;
-    let right_aux = L.right_aux;
-    let up_inv_ry = L.up_inv_ry;`;
+    var info = vec4u(0u);
+    var color = vec3f(0.0);
+    var pos_inv_cut = vec4f(0.0);
+    var right_aux = vec4f(0.0);
+    var up_inv_ry = vec4f(0.0);
+    var light_dir = vec3f(0.0, 0.0, -1.0);
+    var cut_sq = 1.0e36;
+    if (wg_idx < ${wgCap}u) {
+      info = wg_lights[wg_idx].light_info;
+      color = wg_lights[wg_idx].color_area.xyz;
+      pos_inv_cut = wg_lights[wg_idx].pos_inv_cut;
+      right_aux = wg_lights[wg_idx].right_aux;
+      up_inv_ry = wg_lights[wg_idx].up_inv_ry;
+      light_dir = restir_cached_dir(info.z);
+      cut_sq = bitcast<f32>(info.w);
+    } else {
+      let s = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, tuple & 0xffffffu);
+      let has_cut = s.distance > 0.0 && s.distance < 1.0e18;
+      let rx = max(dot(s.right_half, s.right_half), 1.0e-8);
+      let ry = max(dot(s.up_half, s.up_half), 1.0e-8);
+      info.y = s.flags;
+      color = s.color;
+      pos_inv_cut = vec4f(s.position, select(0.0, 1.0 / s.distance, has_cut));
+      right_aux = vec4f(s.right_half, 1.0 / rx);
+      up_inv_ry = vec4f(s.up_half, 1.0 / ry);
+      light_dir = s.direction;
+      cut_sq = select(1.0e36, s.distance * s.distance, has_cut);
+    }
+    if (!any(color != vec3f(0.0))) {
+      return out;
+    }`;
 
-  const pointSpotExpr = wgOnly
-    ? `restir_cached_point_spot_info(wg_lights[wg_idx], geometry.position)`
-    : `restir_cached_point_spot_info(L, geometry.position)`;
+  const pointSpotStmt = wgOnly
+    ? `let incident = restir_cached_point_spot_info(wg_lights[wg_idx], world_pos);`
+    : `var incident: GpuPrimitiveTypeTable;
+    if (wg_idx < ${wgCap}u) {
+      incident = restir_cached_point_spot_info(wg_lights[wg_idx], world_pos);
+    } else if (kind == 0u) {
+      incident = get_point_light_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, tuple & 0xffffffu), world_pos);
+    } else {
+      incident = get_spot_light_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, tuple & 0xffffffu), world_pos);
+    }`;
 
   return /* wgsl */ `
 struct RestirSplitRadiance {
@@ -1324,28 +1408,42 @@ fn restir_shade_preshadowed_split(
   tuple_in: u32,
   wg_idx: u32,
   shadow: f32,
-  geometry: SurfaceGeometry,
-  material: StandardMaterial,
-  occlusion: NativeSurfaceOcclusion,
+  pixel: vec2u,
+  rt2: vec2u,
+  world_pos: vec3f,
+  mapped_normal: vec3f,
+  view_dir: vec3f,
+  occ_packed: vec2u,
   ltc_ctx: ptr<function, LtcPixelContext>,
-  eval_diffuse: bool,
-  eval_base_spec: bool,
-  eval_coat_spec: bool
-) -> RestirSplitRadiance {
-  var out = RestirSplitRadiance(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  dw: f32,
+  bcw_u: u32,
+  allow_coat: bool,
+  acc_diff: ptr<function, vec3f>,
+  acc_spec: ptr<function, vec3f>
+) {
   if (shadow <= 0.0) {
-    return out;
+    return;
   }
-  ${loadForShade}
+  ${loadForShade.replaceAll("return out;", "return;")}
 
   if (kind == 2u) {
-    ${rectFields}
-    let two_sided = (info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
-    let to_point = geometry.position - pos_inv_cut.xyz;
-    if (!two_sided && dot(to_point, dir_cut_sq.xyz) <= 0.0) {
-      return out;
+    // Prepare compact 7-VGPR LtcPixelContext BEFORE loading 19-VGPR rect fields so
+    // StandardMaterial (27 VGPRs) and RectAreaLight payloads have strictly disjoint live ranges!
+    if (!ltc_ctx_ready(*ltc_ctx)) {
+      let mat_ltc = ${
+        leanCoarse
+          ? "deferred_unpack_local_fast(pixel, mapped_normal)"
+          : "deferred_surface_unpack_local(pixel, rt2).material"
+      };
+      *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), mat_ltc);
     }
-    let n = geometry.shading_normal;
+    ${rectFields.replaceAll("return out;", "return;")}
+    let two_sided = (info.y & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let to_point = world_pos - pos_inv_cut.xyz;
+    if (!two_sided && dot(to_point, light_dir) <= 0.0) {
+      return;
+    }
+    let n = mapped_normal;
     let max_z_n =
       dot(-to_point, n) +
       abs(dot(right_aux.xyz, n)) +
@@ -1353,26 +1451,27 @@ fn restir_shade_preshadowed_split(
     if (max_z_n <= 0.0) {
       ${
         leanCoarse
-          ? "return out;"
-          : `let max_z_coat = select(
-        -1.0,
-        dot(-to_point, material.coatNormal) +
-          abs(dot(right_aux.xyz, material.coatNormal)) +
-          abs(dot(up_inv_ry.xyz, material.coatNormal)),
-        material.coatFactor > 0.0
-      );
+          ? "return;"
+          : `if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u) {
+        return;
+      }
+      let cn_chk = deferred_read_coat_normal(pixel, rt2.y, n);
+      let max_z_coat =
+        dot(-to_point, cn_chk) +
+        abs(dot(right_aux.xyz, cn_chk)) +
+        abs(dot(up_inv_ry.xyz, cn_chk));
       if (max_z_coat <= 0.0) {
-        return out;
+        return;
       }`
       }
     }
     let u = clamp(dot(to_point, right_aux.xyz) * right_aux.w, -1.0, 1.0);
     let v = clamp(dot(to_point, up_inv_ry.xyz) * up_inv_ry.w, -1.0, 1.0);
     let closest = pos_inv_cut.xyz + right_aux.xyz * u + up_inv_ry.xyz * v;
-    let to_closest_vec = closest - geometry.position;
+    let to_closest_vec = closest - world_pos;
     let dist2 = dot(to_closest_vec, to_closest_vec);
-    if (dist2 >= dir_cut_sq.w) {
-      return out;
+    if (dist2 >= cut_sq) {
+      return;
     }
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
     var range_window = 1.0;
@@ -1382,116 +1481,154 @@ fn restir_shade_preshadowed_split(
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    let to_closest_dir = select(-dir_cut_sq.xyz, to_closest_vec * inv_dist, dist2 > 1.0e-10);
-    if (!(*ltc_ctx).ready) {
-      *ltc_ctx = ltc_prepare_pixel(geometry, material);
-    }
-    let visibility = native_light_visibility(shadow, native_micro_visibility(to_closest_dir, occlusion));
-    let eff_radiance = color * (visibility * range_window);
+    let to_closest_dir = select(-light_dir, to_closest_vec * inv_dist, dist2 > 1.0e-10);
+    let visibility = native_light_visibility(shadow, deferred_micro_visibility_packed(to_closest_dir, occ_packed, n));
+    let vis_rw = visibility * range_window;
     let ctx = *ltc_ctx;
 
-    let d_center = pos_inv_cut.xyz - geometry.position;
+    let d_center = pos_inv_cut.xyz - world_pos;
     let behind = dot(d_center, cross(right_aux.xyz, up_inv_ry.xyz)) < 0.0;
-    let d0 = d_center - right_aux.xyz - up_inv_ry.xyz;
-    let d1 = d_center + right_aux.xyz - up_inv_ry.xyz;
-    let d2 = d_center + right_aux.xyz + up_inv_ry.xyz;
-    let d3 = d_center - right_aux.xyz + up_inv_ry.xyz;
-
-    let p0 = vec3f(dot(d0, ctx.t1), dot(d0, ctx.t2), dot(d0, n));
-    let p1 = vec3f(dot(d1, ctx.t1), dot(d1, ctx.t2), dot(d1, n));
-    let p2 = vec3f(dot(d2, ctx.t1), dot(d2, ctx.t2), dot(d2, n));
-    let p3 = vec3f(dot(d3, ctx.t1), dot(d3, ctx.t2), dot(d3, n));
-    let base_above = p0.z > 0.0 || p1.z > 0.0 || p2.z > 0.0 || p3.z > 0.0;
-
+    let base_above = max_z_n > 0.0;
+    let has_coat_ctx = ltc_ctx_has_coat(ctx);
+    let eval_diffuse = dw > 0.0;
+    let eval_base_spec = (bcw_u & 0x7fffu) != 0u;
+    let eval_coat_spec = allow_coat && ((bcw_u >> 16u) & 0x7fffu) != 0u;
+    let need_spec = base_above && eval_base_spec && (ltc_ctx_need_spec_fast(ctx) || !eval_diffuse);
     var f_diff = 0.0;
-    if (base_above) {
-      if (eval_diffuse) {
-        f_diff = ltc_eval_quad(p0, p1, p2, p3, behind);
-        out.diffuse = eff_radiance * material.diffuse * (f_diff * ctx.base_attenuation);
+    var f_spec = 0.0;
+    var coat_f = 0.0;
+
+    let lobe_count = ${leanCoarse ? "2u" : "select(2u, 3u, eval_coat_spec && has_coat_ctx)"};
+    for (var lobe = 0u; lobe < lobe_count; lobe++) {
+      if (lobe == 0u && !(base_above && eval_diffuse)) {
+        continue;
       }
-      if (eval_base_spec) {
-        let max_spec_f = max(ctx.spec_fresnel.x, max(ctx.spec_fresnel.y, ctx.spec_fresnel.z));
-        var f_spec = f_diff;
-        if (material.roughness < 0.55 || max_spec_f > 0.08 || !eval_diffuse) {
-          f_spec = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.inv_m, behind);
-        }
-        out.base_spec = eff_radiance * ctx.spec_fresnel * (f_spec * ctx.base_attenuation);
+      if (lobe == 1u && !need_spec) {
+        f_spec = f_diff;
+        continue;
       }
+      var ln = n;
       ${
         leanCoarse
           ? ""
-          : `if (eval_coat_spec && ctx.has_coat && ctx.same_coat_normal) {
-        let coat_f = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.coat_inv_m, behind);
-        out.coat_spec = eff_radiance * (ctx.coat_fresnel * coat_f);
+          : `if (lobe == 2u && !ltc_ctx_same_coat_normal(ctx)) {
+        ln = deferred_read_coat_normal(pixel, rt2.y, n);
       }`
+      }
+      let inv_m = ${
+        leanCoarse
+          ? "select(ltc_ctx_inv_m(ctx), vec4f(1.0, 0.0, 0.0, 1.0), lobe == 0u)"
+          : "select(select(ltc_ctx_coat_inv_m(ctx), ltc_ctx_inv_m(ctx), lobe == 1u), vec4f(1.0, 0.0, 0.0, 1.0), lobe == 0u)"
+      };
+      let val = ltc_eval_rect_world(d_center, right_aux.xyz, up_inv_ry.xyz, ln, view_dir, inv_m, behind, lobe == 0u);
+      if (lobe == 0u) {
+        f_diff = val;
+      } else if (lobe == 1u) {
+        f_spec = val;
+      } else {
+        coat_f = val;
+      }
+    }
+    ${
+      wgOnly
+        ? `let eff_radiance = wg_lights[wg_idx].color_area.xyz * vis_rw;`
+        : `var col_post = vec3f(0.0);
+    if (wg_idx < ${wgCap}u) {
+      col_post = wg_lights[wg_idx].color_area.xyz;
+    } else {
+      col_post = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, tuple & 0xffffffu).color;
+    }
+    let eff_radiance = col_post * vis_rw;`
+    }
+    let spec_fresnel = ltc_ctx_spec_fresnel(ctx);
+    let base_atten = ltc_ctx_base_attenuation(ctx);
+    let bcw = unpack2x16float(bcw_u);
+    var add_diff = vec3f(0.0);
+    var add_spec = vec3f(0.0);
+    if (base_above) {
+      if (eval_diffuse) {
+        let ltc_diff_energy = clamp(vec3f(1.0) - spec_fresnel, vec3f(0.0), vec3f(1.0));
+        add_diff = eff_radiance * ltc_diff_energy * (f_diff * base_atten * dw);
+      }
+      if (eval_base_spec) {
+        add_spec = eff_radiance * spec_fresnel * (f_spec * base_atten * bcw.x);
       }
     }
     ${
       leanCoarse
         ? ""
-        : `if (eval_coat_spec && ctx.has_coat && !ctx.same_coat_normal) {
-      let cn = material.coatNormal;
-      let c0 = vec3f(dot(d0, ctx.ct1), dot(d0, ctx.ct2), dot(d0, cn));
-      let c1 = vec3f(dot(d1, ctx.ct1), dot(d1, ctx.ct2), dot(d1, cn));
-      let c2 = vec3f(dot(d2, ctx.ct1), dot(d2, ctx.ct2), dot(d2, cn));
-      let c3 = vec3f(dot(d3, ctx.ct1), dot(d3, ctx.ct2), dot(d3, cn));
-      if (c0.z > 0.0 || c1.z > 0.0 || c2.z > 0.0 || c3.z > 0.0) {
-        let coat_f = ltc_eval_spec_quad(c0, c1, c2, c3, ctx.coat_inv_m, behind);
-        out.coat_spec = eff_radiance * (ctx.coat_fresnel * coat_f);
-      }
+        : `if (eval_coat_spec && has_coat_ctx && coat_f > 0.0) {
+      add_spec += eff_radiance * (ltc_ctx_coat_fresnel(ctx) * coat_f * bcw.y);
     }`
     }
+    let total = add_diff + add_spec;
+    if (all(vec3<bool>(finite_f32(total.x), finite_f32(total.y), finite_f32(total.z)))) {
+      *acc_diff += add_diff;
+      *acc_spec += add_spec;
+    }
   } else {
-    let incident = ${pointSpotExpr};
+    ${pointSpotStmt}
     if (!any(incident.color != vec3f(0.0))) {
-      return out;
+      return;
     }
-    let can_light =
-      dot(geometry.shading_normal, incident.direction) > 0.0${
-        leanCoarse
-          ? ";"
-          : ` ||
-      material.translucencyWeight > 0.0 ||
-      (material.coatFactor > 0.0 && dot(material.coatNormal, incident.direction) > 0.0);`
-      }
+    var can_light = dot(mapped_normal, incident.direction) > 0.0;
+    ${
+      leanCoarse
+        ? ""
+        : `if (!can_light) {
+      let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
+      let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+      can_light = has_trans || (has_coat && dot(deferred_read_coat_normal(pixel, rt2.y, mapped_normal), incident.direction) > 0.0);
+    }`
+    }
     if (!can_light) {
-      return out;
+      return;
     }
-    let vis = native_light_visibility(shadow, native_micro_visibility(incident.direction, occlusion));
+    let vis = native_light_visibility(shadow, deferred_micro_visibility_packed(incident.direction, occ_packed, mapped_normal));
     let eff_irrad = incident.color * vis;
-    let response = prepare_direct_physical_sphere(incident.direction, incident.radius, geometry, material);
+    ${
+      leanCoarse
+        ? `let mat_ps = deferred_unpack_local_fast(pixel, mapped_normal);
+    let geom_ps = SurfaceGeometry(mapped_normal, deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu), world_pos, view_dir);`
+        : `var surf_ps = deferred_surface_unpack_local(pixel, rt2);
+    surf_ps.material.diffuse = vec3f(1.0);
+    let mat_ps = surf_ps.material;
+    let geom_ps = SurfaceGeometry(mapped_normal, surf_ps.geometry_normal, world_pos, view_dir);`
+    }
+    let response = prepare_direct_physical_sphere(incident.direction, incident.radius, geom_ps, mat_ps);
     let base_att = response.base_attenuation;
-    if (eval_diffuse) {
+    let bcw = unpack2x16float(bcw_u);
+    var add_diff = vec3f(0.0);
+    var add_spec = vec3f(0.0);
+    if (dw > 0.0) {
       let direct_diff_brdf = response.diffuse * RECIPROCAL_PI;
       ${
         leanCoarse
-          ? `out.diffuse = eff_irrad * (direct_diff_brdf * response.no_l * base_att);`
+          ? `add_diff = eff_irrad * (direct_diff_brdf * response.no_l * base_att * dw);`
           : `var transmitted = vec3f(0.0);
       if (response.has_subsurface) {
         let scattered = response.translucency * (response.subsurface * RECIPROCAL_PI);
         transmitted = eff_irrad * scattered * base_att;
       }
-      out.diffuse = eff_irrad * (direct_diff_brdf * response.no_l * base_att) + transmitted;`
+      add_diff = (eff_irrad * (direct_diff_brdf * response.no_l * base_att) + transmitted) * dw;`
       }
     }
-    if (eval_base_spec) {
-      out.base_spec = eff_irrad * (response.no_l * base_att) * response.specular;
+    if (bcw.x > 0.0) {
+      add_spec = eff_irrad * (response.no_l * base_att * bcw.x) * response.specular;
     }
     ${
       leanCoarse
         ? ""
-        : `if (eval_coat_spec && response.has_coat) {
-      out.coat_spec = eff_irrad * response.coat_no_l * response.coat_brdf;
+        : `if (allow_coat && bcw.y > 0.0 && response.has_coat) {
+      add_spec += eff_irrad * (response.coat_no_l * bcw.y) * response.coat_brdf;
     }`
     }
+    let total = add_diff + add_spec;
+    if (all(vec3<bool>(finite_f32(total.x), finite_f32(total.y), finite_f32(total.z)))) {
+      *acc_diff += add_diff;
+      *acc_spec += add_spec;
+    }
   }
-  let total = out.diffuse + out.base_spec + out.coat_spec;
-  if (!all(vec3<bool>(finite_f32(total.x), finite_f32(total.y), finite_f32(total.z)))) {
-    out.diffuse = vec3f(0.0);
-    out.base_spec = vec3f(0.0);
-    out.coat_spec = vec3f(0.0);
-  }
-  return out;
 }
 `;
 }

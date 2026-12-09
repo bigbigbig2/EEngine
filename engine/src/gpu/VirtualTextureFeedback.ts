@@ -232,6 +232,11 @@ export class VirtualTextureFeedback<T> {
     void this.ready.catch(fail);
   }
 
+  /** Read-only disabled feedback buffer (header.enabled = 0) for amortized static frames. */
+  get disabledBuffer(): GPUBuffer {
+    return this.disabled;
+  }
+
   /** True once all required compute pipelines have finished async compilation. */
   get isReady(): boolean {
     return (

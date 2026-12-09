@@ -31,7 +31,7 @@ export const AO_PROFILES = Object.freeze({
   }),
   fast: Object.freeze({
     rate: 2,
-    slices: 2,
+    slices: 3,
     steps: 3,
     filters: 1,
     directional: false,
@@ -41,7 +41,7 @@ export const AO_PROFILES = Object.freeze({
   directional: Object.freeze({
     rate: 2,
     slices: 3,
-    steps: 3,
+    steps: 4,
     filters: 1,
     directional: true,
     rawFormat: "rg32uint",

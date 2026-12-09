@@ -240,7 +240,11 @@ fn gi_world_trace_normal_in_brick(
   if gLen2 < 1.0e-12 {
     return -unitDir;
   }
-  return gradient * inverseSqrt(gLen2);
+  let n = gradient * inverseSqrt(gLen2);
+  // Unsigned SDF thin-wall guard: a ray along unitDir can only strike a front-facing surface
+  // (dot(n, unitDir) <= 0). If the finite-difference stencil straddled a 0.22 m wall/roof midplane,
+  // flip n back to the incident interior face so SurfaceCache never fetches the sunlit exterior.
+  return select(n, -n, dot(n, unitDir) > 0.05);
 }
 
 /**
@@ -372,8 +376,8 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     let brickOrigin = gi_world_trace_atlas_origin(entry);
     let invVoxel = 1.0 / voxel;
     // Fine (0.10 m): 0.60*voxel (0.06 m) waterproofs 0.10-0.20 m thin slabs against Jensen floor.
-    // Coarse (0.50 m): 0.48*voxel (0.24 m, matching Wave 2 0.40*0.60) prevents over-dilating narrow far arches.
-    let hitEps = select(0.48 * voxel, 0.60 * voxel, fine);
+    // Coarse (0.50 m): 0.50*voxel (0.25 m) waterproofs 0.36 m enclosed room slabs against sky tunneling.
+    let hitEps = select(0.50 * voxel, 0.60 * voxel, fine);
     let grazeMin = select(0.36 * voxel, 0.45 * voxel, fine);
     let brickExitT = min(min(tMax, radius), t + gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span));
     var localT = t;
@@ -396,13 +400,10 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         return hit;
       }
       if distance < hitEps {
-        // Watertight 1-Lipschitz concave-corner origin escape + grazing-silhouette guard:
-        // In an unsigned SDF, any forward probe of length <= 0.5 * distance CANNOT cross a d=0
-        // surface into the hollow interior of a thin wall/roof. Therefore dAhead > distance proves
-        // the ray is strictly moving AWAY from the adjacent surface in open air, preventing both
-        // false t=0 backface hits at 90-degree room corners AND thin-wall tunneling into sky/sun.
+        // Restrict grazeMin pierce-skip to fine diffuse/cone rays (computeNormal == true) so
+        // sun shadow rays (computeNormal == false) stay 100% watertight on 0.22 m thin walls/lintels.
         let nearOriginEscape = localT < 1.5 * hitEps && distance > 0.06 * voxel;
-        if nearOriginEscape || distance >= grazeMin {
+        if nearOriginEscape || (fine && computeNormal && distance >= grazeMin) {
           let probeWorld = min(0.25 * voxel, 0.5 * distance);
           let probeOffset = (direction * invSpeed) * (probeWorld * invVoxel);
           let probeInTile = inTile + probeOffset;
@@ -425,10 +426,14 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         hit.kind = ${GI_WORLD_TRACE_KIND.hit}u;
         hit.t = localT;
         hit.steps = steps;
-        hit.position = p;
         if computeNormal {
           let raw0 = distance / (GI_WORLD_TRACE_BAND_VOXELS * voxel);
           hit.normal = gi_world_trace_normal_in_brick(brickOrigin, inTile, raw0, localT, voxel, direction, fine);
+          // Pull thin-wall hits slightly toward the incident side so SurfaceCache cell lookup stays on the hit face.
+          let pullBack = select(0.0, min(0.25 * voxel, localT * 0.25), raw0 * GI_WORLD_TRACE_BAND_VOXELS < 0.30);
+          hit.position = p - (direction * invSpeed) * pullBack;
+        } else {
+          hit.position = p;
         }
         return hit;
       }
@@ -440,6 +445,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     }
     t = select(localT, max(localT, brickExitT + (1.0e-3 * voxel) * invSpeed), exitedBrick);
   }
+  return hit;
 }
 
 fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
@@ -456,8 +462,13 @@ fn gi_world_trace_cone(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
 fn gi_world_trace_occluded(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
   return gi_world_trace_impl(origin, direction, tMax, GI_WORLD_TRACE_FINE_RADIUS, false);
 }
+`;
 
-// --- Validation-only batch entry (gi-sdf-trace oracle). ---
+/** Validation-only batch wrapper kept strictly out of production shaders so RGA/ISA audits
+ * inspect the real production entry points (`gi_surface_cache`, `gi_screen_probe_world_trace`, `sssr_mirror_sdf`). */
+export const GI_WORLD_TRACE_BATCH_WGSL = /* wgsl */ `
+${GI_WORLD_TRACE_WGSL}
+
 struct GiWorldTraceRay {
   origin: vec3f,
   tMax: f32,

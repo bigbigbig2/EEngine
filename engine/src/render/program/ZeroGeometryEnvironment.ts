@@ -250,9 +250,6 @@ export function lowerZeroGeometryEnvironment(
     aerialPerspective: physical
       ? imported("air Aerial", () => state.atmosphereView.aerialPerspective)
       : undefined,
-    multiScattering: physical
-      ? imported("air MS", (bindings) => bindings.physical!.luts.views.multiScattering)
-      : undefined,
     width: state.width,
     height: state.height,
     settings: bind("settings", (bindings) => bindings.settings)

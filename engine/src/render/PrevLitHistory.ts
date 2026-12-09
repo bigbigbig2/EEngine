@@ -92,7 +92,9 @@ fn downsample_prev_lit_mip(@builtin(global_invocation_id) id: vec3u) {
       if s.a > 0.5 {
         let rgb = max(s.rgb, vec3f(0.0));
         let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
-        let w = 1.0 / (1.0 + lum * 0.25);
+        // Gentle highlight-preserving Karis weight (0.02 vs 0.25) retains lamp/emissive energy
+        // in glossy reflection mips while suppressing extreme >50 single-pixel fireflies.
+        let w = 1.0 / (1.0 + lum * 0.02);
         sum_rgb += rgb * w;
         sum_w += w;
         valid_cnt += 1.0;

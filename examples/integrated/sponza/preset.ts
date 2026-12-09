@@ -5,8 +5,8 @@ export const SPONZA_CENTER = [-0.484151390183456, 5.211963168697533, -0.30952442
 // Scheme S GI, performance profile (half-resolution D), on by default.
 export const SPONZA_GI = globalIlluminationSettings({ enabled: true, profile: "performance" });
 
-// Display adjustment only: the physical lighting and GI transport stay linear.
-export const SPONZA_PRESENTATION_EV = 1;
+// Display adjustment only: photographic GT7 (0.18 -> sRGB 117/255) requires 0 EV display boost.
+export const SPONZA_PRESENTATION_EV = 0;
 
 /**
  * Interactive exposure: eye adaptation (auto), measured 2026-11-21 on the live
@@ -52,14 +52,14 @@ export const SPONZA_EXPOSURE = Object.freeze({
   settings: Object.freeze({
     lowPercentile: 0.5,
     highPercentile: 0.9,
-    highlightHeadroom: 2.5,
+    highlightHeadroom: 2.6,
     highlightBand: 0.03,
     meteringCenterWeight: 0.5,
-    keyValue: 0.215,
+    keyValue: 0.22,
     minAdaptedLogLuminance: -11,
     maxAdaptedLogLuminance: 16,
     compensationCurve: Object.freeze([
-      Object.freeze([-9.5, -0.6] as const),
+      Object.freeze([-9.5, -0.25] as const),
       Object.freeze([-5, 0] as const)
     ]) as readonly (readonly [number, number])[],
     speedUp: 3,

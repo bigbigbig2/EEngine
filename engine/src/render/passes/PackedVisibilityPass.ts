@@ -329,7 +329,10 @@ export class PackedVisibilityPass {
       impostorHysteresis: data.impostorHysteresis,
       impostorPass: data.impostorPass,
       temporalRevs: data.temporalRevs,
-      scheme2b: scheme2b?.resolveBegin()
+      scheme2b: scheme2b?.resolveBegin(),
+      hasDynamicVelocity: data.hasDynamicVelocity,
+      sceneContentRevision: data.scene.contentRevision,
+      streamingContentRevision: data.streamingRuntime?.contentRevision ?? 0
     });
   }
 

@@ -464,7 +464,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }`
           : ""
       }
-      result = eengine_linear_rec709_to_rec2020(sky_radiance * exposure);
+      result = clamp(
+        eengine_linear_rec709_to_rec2020_fp16_safe(sky_radiance) * exposure,
+        vec3f(0.0),
+        vec3f(65504.0)
+      );
     }`
         : ""
     }
@@ -637,7 +641,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let fallback_s = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb;
     let shaft_rgb = select(fallback_s, s_sum / s_w, s_w > 1e-5) * shaft_weight;
-    result += eengine_linear_rec709_to_rec2020(max(shaft_rgb, vec3f(0.0)) * exposure);
+    result += clamp(
+      eengine_linear_rec709_to_rec2020_fp16_safe(shaft_rgb) * exposure,
+      vec3f(0.0),
+      vec3f(65504.0)
+    );
   }`
       : ""
   }
@@ -657,11 +665,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         transmission *= native_oit_transmission(layer);
       }
     }
-    let near = textureLoad(oit_near, pixel, 0);
-    let tail_coverage = select(0.0, max(0.0, transmission - reveal), accumulation.a > 0.0);
+    let raw_near = textureLoad(oit_near, pixel, 0);
+    let near = select(vec4f(0.0), clamp(raw_near, vec4f(0.0), vec4f(65000.0)), all(abs(raw_near) <= vec4f(3.402823e38)));
+    let safe_accum = select(vec4f(0.0), clamp(accumulation, vec4f(0.0), vec4f(65000.0)), all(abs(accumulation) <= vec4f(3.402823e38)));
+    let tail_coverage = select(0.0, max(0.0, transmission - reveal), safe_accum.a > 0.0);
     var contribution = near.rgb;
-    if (accumulation.a > 0.0) {
-      contribution += tail_coverage * accumulation.rgb / accumulation.a;
+    if (safe_accum.a > 0.0) {
+      contribution += tail_coverage * safe_accum.rgb / safe_accum.a;
     }
     let weight_sum = near.a + tail_coverage;
     result = reveal * result;
@@ -693,13 +703,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `
       : ""
   }
-  // Preserve solar chromaticity while keeping rgba16float output well inside FSR3 inverse_tonemap
-  // headroom (<= 4096 = +12 EV above white, far below f16 max 65504 and FSR3 1/0.000061 = 16393)
-  // so extreme physical solar disk radiance never overflows f16 or rings in YCoCg Lanczos2.
-  var out_rgb = max(result, vec3f(0.0));
+  // Preserve solar chromaticity while keeping rgba16float output finite and inside FP16 range
+  // (<= 65000, preserving dark-adapted highlights when preExposure is large; TAA clamps YCoCg in RGB).
+  var out_rgb = select(vec3f(0.0), max(result, vec3f(0.0)), all(abs(result) <= vec3f(3.402823e38)));
   let peak_out = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
-  if (peak_out > 4096.0) {
-    out_rgb *= 4096.0 / peak_out;
+  if (peak_out > 65000.0) {
+    out_rgb *= 65000.0 / peak_out;
   }
   textureStore(output, pixel, vec4f(out_rgb, color.a));
 }
@@ -1073,7 +1082,6 @@ export class EnvironmentResolvePass {
       transmittance?: ResourceId;
       skyView?: ResourceId;
       aerialPerspective?: ResourceId;
-      multiScattering?: ResourceId;
       fog?: {
         parameters: ResourceId;
         integrated: ResourceId;

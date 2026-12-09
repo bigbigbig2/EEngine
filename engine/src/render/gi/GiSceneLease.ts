@@ -49,6 +49,8 @@ export const GI_LEASE_MAX_BYTES_PERFORMANCE = 64 * 1024 * 1024;
 export const GI_LEASE_MAX_BYTES_QUALITY = 128 * 1024 * 1024;
 /** Object-space coverage error admitted for assets outside the clipmap domain (far tier). */
 const FAR_ERROR = 0.25;
+/** Root-level cold-start error so Gen 1 builds immediately from already-resident coarse geometry. */
+const COLD_ROOT_ERROR = 1e6;
 /** Progressive object-space coverage-error ladder for fine-tier GI cuts when a scene's
  * full exact-leaf cut exceeds the admitted query metadata budget (0 = exact leaves,
  * unchanged for normal scenes; coarser steps remain finer than the 0.10 m World SDF voxel). */
@@ -314,10 +316,10 @@ export class GiSceneLease {
               pending.selectedErrors[productIndex] = FAR_ERROR;
               return geometryQueryCut(
                 descriptor,
-                demands.map(() => ({
-                  active: true,
+                demands.map((demand) => ({
+                  active: demand.active,
                   domain: null,
-                  maximumError: FAR_ERROR
+                  maximumError: COLD_ROOT_ERROR
                 })),
                 "coverage-error"
               );
@@ -325,7 +327,7 @@ export class GiSceneLease {
             let selected = geometryQueryCut(
               descriptor,
               demands.map((demand) => ({
-                active: true,
+                active: demand.active,
                 domain: null,
                 maximumError: demand.active ? FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR : FAR_ERROR
               })),
@@ -340,7 +342,7 @@ export class GiSceneLease {
                   : geometryQueryCut(
                       descriptor,
                       demands.map((demand) => ({
-                        active: true,
+                        active: demand.active,
                         domain: null,
                         maximumError: demand.active ? candidateError : FAR_ERROR
                       })),
@@ -497,12 +499,12 @@ export class GiSceneLease {
           },
           leases,
           pending.queryBytes,
-          // Two-tier lease covers every asset: no domain-exit Unknown (the far tier is present).
           undefined,
           this.accounting,
           true,
           false,
-          undefined
+          // Clipmap-scoped lease: rays exiting the leased domain return Unknown (Anchor A3).
+          domain
         );
       } catch (error) {
         transforms.destroy();

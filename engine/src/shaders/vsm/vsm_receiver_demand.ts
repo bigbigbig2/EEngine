@@ -159,10 +159,16 @@ fn project_world_to_pages(world:vec3f)->vec2u {
 // indices do not prove that an interior pixel selects the same finer level.
 // Only exact per-receiver requests are merged by the page-key aggregation below.
 fn receiver_pages(id: vec3u) -> vec2u {
-  if (id.x >= constants.dimensions.x || id.y >= constants.dimensions.y) {
+  let stride_cfg = constants.control.w;
+  let px_coord = select(
+    id.xy,
+    id.xy * 2u + vec2u((stride_cfg >> 1u) & 1u, (stride_cfg >> 2u) & 1u),
+    (stride_cfg & 1u) != 0u
+  );
+  if (px_coord.x >= constants.dimensions.x || px_coord.y >= constants.dimensions.y) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let pixel = vec2i(id.xy);
+  let pixel = vec2i(px_coord);
   let depth = textureLoad(receiver_depth, pixel, 0);
   if (!(depth > 0.0 && depth <= 1.0)) {
     return vec2u(VSM_INVALID_SLOT);
@@ -180,7 +186,7 @@ fn receiver_pages(id: vec3u) -> vec2u {
       (flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u || eengine_instance_shading_bin_id(flags) < 4u) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  return project_pixel_depth_to_pages(id.xy, depth);
+  return project_pixel_depth_to_pages(px_coord, depth);
 }
 
 ${VSM_RECEIVER_AGGREGATION_WGSL}

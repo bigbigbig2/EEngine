@@ -14,6 +14,7 @@
  */
 
 import type { PerspectiveCamera } from "./PerspectiveCamera.js";
+import { registerCameraControls, unregisterCameraControls } from "./CameraControlsRegistry.js";
 import { ChangeSignal } from "../core/Signal.js";
 import { Vec3 } from "../core/math/Vec3.js";
 
@@ -154,6 +155,7 @@ export class FirstPersonControls {
     this.connect(domElement);
     this.setOrientation();
     this.saveState();
+    registerCameraControls(camera, this);
   }
 
   // --- 事件监听接口（对齐 Three.js & OrbitControls） ---
@@ -238,6 +240,7 @@ export class FirstPersonControls {
   }
 
   dispose(): void {
+    unregisterCameraControls(this.camera, this);
     this.disconnect();
     this.listeners.clear();
     this.onChange.removeAll();

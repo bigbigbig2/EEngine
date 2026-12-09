@@ -2,7 +2,7 @@ import type { RenderDebugView } from "./RenderDebugView.js";
 
 export const NATIVE_SURFACE_DEBUG_MODE = Object.freeze({ wantedMip: 1, actualMip: 2, fallback: 3, fallbackOverlay: 4, pages: 5, baseColor: 6, normal: 7, roughness: 8, pageOverlay: 9, giDiffuse: 10, giValidity: 11, giSkyVisibility: 12, giIndirectUsed: 13, giSkyIblDiffuse: 14, giHistoryReject: 15, giCachedRays: 16, giProbeConfidence: 17 });
 export const NATIVE_SURFACE_DEBUG_WORDS = Object.freeze({ borders: 4, mode: 6, source: 7 });
-export const NATIVE_SURFACE_DEBUG_SIGNAL = Object.freeze({ absent: -1, invalid: 32, bias: 1, border: 64 });
+export const NATIVE_SURFACE_DEBUG_SIGNAL = Object.freeze({ absent: -1, invalid: 32, bias: 2, border: 64 });
 
 /** Modes whose Native Surface output is a display-ready RGB, passed through as-is. */
 export function isNativeSurfaceRgbDebugMode(mode: number): boolean {

@@ -52,20 +52,21 @@ export const DEFAULT_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.free
   maxLogLuminance: 16,
   lowPercentile: 0.6,
   highPercentile: 0.95,
-  // Ignore the brightest 2% for highlight protection. Retain two stops above
-  // the metering target, rather than using a global maximum/firefly clamp.
+  // Ignore the brightest 2% for highlight protection. Retain 2.5 stops above
+  // the metering target so bright sky openings neither crush interiors nor blow out sunlit masonry,
+  // and average a +-2% band so bimodal shade/sun boundaries adapt smoothly.
   highlightPercentile: 0.98,
-  highlightHeadroom: 2,
+  highlightHeadroom: 2.5,
   keyValue: 0.18,
   speedUp: 3,
-  speedDown: 1,
+  speedDown: 2,
   // No extra adaptation limit: resolved to the histogram range.
   minAdaptedLogLuminance: -24,
   maxAdaptedLogLuminance: 24,
   compensationCurve: Object.freeze([]) as readonly (readonly [number, number])[],
-  // Uniform metering and the single highlight sample (the original policy).
+  // Uniform metering with smooth highlight protection band.
   meteringCenterWeight: 0,
-  highlightBand: 0
+  highlightBand: 0.02
 });
 
 const NUMERIC_FIELDS = [
