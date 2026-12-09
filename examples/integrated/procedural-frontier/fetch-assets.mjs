@@ -28,12 +28,30 @@ export const POLYHAVEN_MODELS = [
   { id: "tree_stump_01", res: "1k", group: "trees" },
   { id: "root_cluster_01", res: "1k", group: "trees" },
 
-  // Photogrammetry mossy boulders & alpine cliffs
+  // Photogrammetry mossy boulders, shoreline rocks & alpine cliffs
   { id: "rock_moss_set_01", res: "2k", group: "rocks" },
   { id: "rock_moss_set_02", res: "1k", group: "rocks" },
   { id: "boulder_01", res: "1k", group: "rocks" },
   { id: "rock_face_01", res: "2k", group: "rocks" },
+  { id: "rock_face_02", res: "2k", group: "rocks" },
   { id: "coastal_cliff_02", res: "2k", group: "rocks" },
+  { id: "coastal_cliff_04", res: "2k", group: "rocks" },
+  { id: "coast_line_01", res: "2k", group: "rocks" },
+  { id: "coast_line_02", res: "2k", group: "rocks" },
+  { id: "mountainside", res: "2k", group: "rocks" },
+
+  // Lakeside pier, historic stone bastion, secondary architecture & storytelling props (100% real scans!)
+  { id: "modular_wooden_pier", res: "2k", group: "lakeside" },
+  { id: "modular_fort_01", res: "2k", group: "lakeside" },
+  { id: "modular_urban_apartments_facade", res: "2k", group: "lakeside" },
+  { id: "large_iron_gate", res: "1k", group: "lakeside" },
+  { id: "wooden_lantern_01", res: "1k", group: "lakeside" },
+  { id: "wooden_barrels_01", res: "1k", group: "lakeside" },
+  { id: "wooden_crate_01", res: "1k", group: "lakeside" },
+  { id: "wooden_picnic_table", res: "1k", group: "lakeside" },
+  { id: "lifebuoy", res: "1k", group: "lakeside" },
+  { id: "barrel_stove", res: "1k", group: "lakeside" },
+  { id: "street_lamp_02", res: "1k", group: "lakeside" },
 
   // Real 3D PBR understory meshes for EEngine Channel B GroundCover
   { id: "fern_02", res: "1k", group: "groundcover" },

@@ -54,6 +54,11 @@ import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Vector
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from build_pure_scan_zones import build_pure_photogrammetry_zones
+
 argv = sys.argv
 config_path = argv[argv.index("--") + 1]
 with open(config_path, "r", encoding="utf-8") as f:
@@ -644,6 +649,7 @@ def load_speedtree_tree_proto(
     proto_name,
     target_height_m,
     leaf_tint=(0.84, 0.90, 0.82),
+    bark_tint=(0.64, 0.61, 0.56),
     leaf_roughness=0.58,
     alpha_cutoff=0.34,
     sss_color=(0.30, 0.56, 0.12),
@@ -669,8 +675,12 @@ def load_speedtree_tree_proto(
         assert m_info is not None, f"Material '{raw_name}' not found in speedtree manifest for {sp_key}"
         is_masked = bool(m_info["masked"])
         unique_mat_name = f"st_{sp_key}_{raw_name}"
-        rough = float(leaf_roughness) if is_masked else 0.86
-        tint_rgba = (leaf_tint[0], leaf_tint[1], leaf_tint[2], 1.0) if is_masked else (1.0, 1.0, 1.0, 1.0)
+        rough = float(leaf_roughness) if is_masked else 0.88
+        tint_rgba = (
+            (leaf_tint[0], leaf_tint[1], leaf_tint[2], 1.0)
+            if is_masked
+            else (bark_tint[0], bark_tint[1], bark_tint[2], 1.0)
+        )
         mat = make_pbr_material(
             unique_mat_name,
             diffuse_path=m_info["albedo"],
@@ -692,6 +702,7 @@ def load_speedtree_tree_proto(
             "isFoliage": is_masked,
             "albedoPath": m_info["albedo"],
             "normalPath": m_info["normal"],
+            "ormPath": m_info.get("orm"),
             "baseColorFactor": list(tint_rgba),
             "roughness": rough,
             "alphaCutoff": float(alpha_cutoff) if is_masked else 0.0,
@@ -733,6 +744,268 @@ def load_speedtree_tree_proto(
         f"  [speedtree] {proto_name} (scale={applied_scale:.2f}x -> H={target_height_m:.1f}m): "
         f"trunk={len(trunk_me.polygons):,} tris ({len(trunk_mats)} mats), "
         f"canopy={len(canopy_me.polygons):,} tris ({len(canopy_mats)} mats) in {time.time() - t0:.2f}s"
+    )
+    return trunk_me, canopy_me
+
+
+def split_and_optimize_conifer(
+    obj,
+    proto_name,
+    model_id,
+    target_height_m,
+    target_canopy_tris,
+    sprig_scale,
+    trunk_max_tris,
+    twig_rgba_path,
+    twig_tint=(0.48, 0.60, 0.44),
+    bark_tint=(0.66, 0.60, 0.54),
+    alpha_cutoff=0.34,
+    sss_color=(0.20, 0.42, 0.10),
+    sss_weight=0.36,
+    sink_m=0.52,
+):
+    """
+    Island-preserving photogrammetry conifer optimizer for Poly Haven `fir_tree_01` / `pine_tree_01`:
+      - Normalizes real-world height to `target_height_m` & centers trunk at (0,0), minZ = -sink_m.
+      - `<proto_name>_trunk`: decimated opaque woody trunk/branches with unified dark bark PBR material.
+      - `<proto_name>_canopy`: vectorized numpy union-find island-thinned 3D curved needle sprigs scaled
+        around each sprig's own centroid by `sprig_scale` so crowns stay dense & crisp at ~36K tris!
+      - Registers exact albedo, normal & ORM texture paths into `MAT_EXPORT_META` for 1:1 Impostor parity!
+    """
+    t0 = time.time()
+    me = obj.data.copy()
+    me.transform(obj.matrix_world)
+
+    n_verts = len(me.vertices)
+    co = np.empty(n_verts * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    pts = co.reshape((n_verts, 3))
+
+    twig_mat_indices = {i for i, m in enumerate(me.materials) if m and "twig" in m.name.lower()}
+    assert len(twig_mat_indices) > 0, f"No twig material found in {proto_name}"
+
+    mn = pts.min(axis=0)
+    mx = pts.max(axis=0)
+    raw_h = max(1e-4, float(mx[2] - mn[2]))
+    scale_h = float(target_height_m) / raw_h
+    z_cut = mn[2] + raw_h * 0.14
+    low_pts = pts[pts[:, 2] <= z_cut]
+    if len(low_pts) >= 4:
+        cx = float(0.5 * (low_pts[:, 0].min() + low_pts[:, 0].max()))
+        cy = float(0.5 * (low_pts[:, 1].min() + low_pts[:, 1].max()))
+    else:
+        cx = float(0.5 * (mn[0] + mx[0]))
+        cy = float(0.5 * (mn[1] + mx[1]))
+
+    pts[:, 0] = (pts[:, 0] - cx) * scale_h
+    pts[:, 1] = (pts[:, 1] - cy) * scale_h
+    pts[:, 2] = (pts[:, 2] - mn[2]) * scale_h - float(sink_m)
+    me.vertices.foreach_set("co", pts.ravel())
+    me.update()
+
+    tex_dir = os.path.join(os.path.dirname(MANIFEST["models"][model_id]["gltfPath"]), "textures")
+    bark_diff = os.path.join(tex_dir, f"{model_id}_bark_diff_2k.jpg")
+    bark_norm = os.path.join(tex_dir, f"{model_id}_bark_nor_gl_2k.jpg")
+    bark_arm = os.path.join(tex_dir, f"{model_id}_bark_arm_2k.jpg")
+    twig_norm = os.path.join(tex_dir, f"{model_id}_twig_nor_gl_2k.jpg")
+    twig_arm = os.path.join(tex_dir, f"{model_id}_twig_arm_2k.jpg")
+
+    bark_mat_name = f"{proto_name}_bark"
+    twig_mat_name = f"{proto_name}_twig"
+    bark_rgba = (bark_tint[0], bark_tint[1], bark_tint[2], 1.0)
+    twig_rgba = (twig_tint[0], twig_tint[1], twig_tint[2], 1.0)
+    bark_mat = make_pbr_material(
+        bark_mat_name,
+        diffuse_path=bark_diff,
+        normal_path=bark_norm,
+        arm_path=bark_arm,
+        base_color=bark_rgba,
+        roughness=0.90,
+        metallic=0.0,
+        use_alpha=False,
+        double_sided=False,
+    )
+    twig_mat = make_pbr_material(
+        twig_mat_name,
+        diffuse_path=twig_rgba_path,
+        normal_path=twig_norm,
+        arm_path=twig_arm,
+        base_color=twig_rgba,
+        roughness=0.62,
+        metallic=0.0,
+        use_alpha=True,
+        double_sided=True,
+    )
+    try:
+        twig_mat.blend_method = "CLIP"
+        twig_mat.alpha_threshold = float(alpha_cutoff)
+    except Exception:
+        pass
+
+    MAT_EXPORT_META[bark_mat_name] = {
+        "isFoliage": False,
+        "albedoPath": bark_diff,
+        "normalPath": bark_norm,
+        "ormPath": bark_arm,
+        "baseColorFactor": list(bark_rgba),
+        "roughness": 0.90,
+        "alphaCutoff": 0.0,
+        "sssColor": [0.0, 0.0, 0.0],
+        "sssWeight": 0.0,
+    }
+    MAT_EXPORT_META[twig_mat_name] = {
+        "isFoliage": True,
+        "albedoPath": twig_rgba_path,
+        "normalPath": twig_norm,
+        "ormPath": twig_arm,
+        "baseColorFactor": list(twig_rgba),
+        "roughness": 0.62,
+        "alphaCutoff": float(alpha_cutoff),
+        "sssColor": list(sss_color),
+        "sssWeight": float(sss_weight),
+    }
+
+    n_polys = len(me.polygons)
+    poly_mats = np.empty(n_polys, dtype=np.int32)
+    me.polygons.foreach_get("material_index", poly_mats)
+    is_twig_poly = np.isin(poly_mats, list(twig_mat_indices))
+
+    # --- Extract & decimate Trunk mesh ---
+    bm_trunk = bmesh.new()
+    bm_trunk.from_mesh(me)
+    del_faces = [f for f in bm_trunk.faces if f.material_index in twig_mat_indices]
+    if del_faces:
+        bmesh.ops.delete(bm_trunk, geom=del_faces, context="FACES")
+    for f in bm_trunk.faces:
+        f.material_index = 0
+    trunk_me = bpy.data.meshes.new(f"{proto_name}_trunk")
+    bm_trunk.to_mesh(trunk_me)
+    bm_trunk.free()
+    trunk_me.materials.append(bark_mat)
+    trunk_me.update()
+    if trunk_max_tris and len(trunk_me.polygons) > trunk_max_tris:
+        trunk_me = decimate_to_target(trunk_me, trunk_max_tris, f"{proto_name}_trk")
+
+    # --- Extract & Island-Thin Canopy mesh (numpy vectorized union-find over 3D sprig islands!) ---
+    twig_poly_ids = np.nonzero(is_twig_poly)[0]
+    n_twig_polys = len(twig_poly_ids)
+
+    loop_starts = np.empty(n_polys, dtype=np.int32)
+    loop_totals = np.empty(n_polys, dtype=np.int32)
+    me.polygons.foreach_get("loop_start", loop_starts)
+    me.polygons.foreach_get("loop_total", loop_totals)
+    n_loops = len(me.loops)
+    loop_verts = np.empty(n_loops, dtype=np.int32)
+    me.loops.foreach_get("vertex_index", loop_verts)
+
+    tw_starts = loop_starts[twig_poly_ids]
+    tw_totals = loop_totals[twig_poly_ids]
+    if np.all(tw_totals == 3):
+        v0 = loop_verts[tw_starts]
+        v1 = loop_verts[tw_starts + 1]
+        v2 = loop_verts[tw_starts + 2]
+        v_label = np.arange(n_verts, dtype=np.int32)
+        for _ in range(10):
+            mn_l = np.minimum(np.minimum(v_label[v0], v_label[v1]), v_label[v2])
+            changed = False
+            for vi in (v0, v1, v2):
+                if np.any(mn_l < v_label[vi]):
+                    np.minimum.at(v_label, vi, mn_l)
+                    changed = True
+            if not changed:
+                break
+        face_island = np.minimum(np.minimum(v_label[v0], v_label[v1]), v_label[v2])
+    else:
+        face_island = np.arange(n_twig_polys, dtype=np.int32)
+
+    uniq_islands, inv_island = np.unique(face_island, return_inverse=True)
+    n_islands = len(uniq_islands)
+    keep_ratio = min(1.0, float(target_canopy_tris) / max(1.0, float(n_twig_polys)))
+    if keep_ratio < 0.995:
+        rng = np.random.default_rng(abs(hash(proto_name)) & 0xFFFFFFFF)
+        keep_island = rng.random(n_islands) < keep_ratio
+        if not np.any(keep_island):
+            keep_island[0] = True
+        keep_twig_mask = keep_island[inv_island]
+    else:
+        keep_twig_mask = np.ones(n_twig_polys, dtype=bool)
+
+    kept_poly_ids = twig_poly_ids[keep_twig_mask]
+    kept_starts = loop_starts[kept_poly_ids]
+    k_v0 = loop_verts[kept_starts]
+    k_v1 = loop_verts[kept_starts + 1]
+    k_v2 = loop_verts[kept_starts + 2]
+
+    uv_layer = me.uv_layers.active
+    all_uvs = np.empty(n_loops * 2, dtype=np.float32)
+    uv_layer.data.foreach_get("uv", all_uvs)
+    all_uvs = all_uvs.reshape((n_loops, 2))
+    k_uv0 = all_uvs[kept_starts]
+    k_uv1 = all_uvs[kept_starts + 1]
+    k_uv2 = all_uvs[kept_starts + 2]
+
+    used_verts, remap = np.unique(np.concatenate([k_v0, k_v1, k_v2]), return_inverse=True)
+    n_k = len(kept_poly_ids)
+    new_v0 = remap[:n_k]
+    new_v1 = remap[n_k : 2 * n_k]
+    new_v2 = remap[2 * n_k :]
+    new_pts = pts[used_verts].copy()
+
+    # Scale each surviving curved 3D sprig island around its own centroid to maintain lush crown silhouette!
+    if sprig_scale > 1.001:
+        kept_islands = face_island[keep_twig_mask]
+        u_isl, inv_k = np.unique(kept_islands, return_inverse=True)
+        vert_isl = np.zeros(len(used_verts), dtype=np.int32)
+        vert_isl[new_v0] = inv_k
+        vert_isl[new_v1] = inv_k
+        vert_isl[new_v2] = inv_k
+        isl_sum = np.zeros((len(u_isl), 3), dtype=np.float64)
+        isl_cnt = np.zeros(len(u_isl), dtype=np.float64)
+        np.add.at(isl_sum, vert_isl, new_pts)
+        np.add.at(isl_cnt, vert_isl, 1.0)
+        isl_cen = (isl_sum / np.maximum(1.0, isl_cnt[:, None])).astype(np.float32)
+        new_pts = isl_cen[vert_isl] + (new_pts - isl_cen[vert_isl]) * float(sprig_scale)
+
+    canopy_me = bpy.data.meshes.new(f"{proto_name}_canopy")
+    canopy_me.vertices.add(len(new_pts))
+    canopy_me.vertices.foreach_set("co", new_pts.ravel())
+    loop_idx = np.empty(n_k * 3, dtype=np.int32)
+    loop_idx[0::3] = new_v0
+    loop_idx[1::3] = new_v1
+    loop_idx[2::3] = new_v2
+    canopy_me.loops.add(n_k * 3)
+    canopy_me.loops.foreach_set("vertex_index", loop_idx)
+    canopy_me.polygons.add(n_k)
+    canopy_me.polygons.foreach_set("loop_start", np.arange(0, n_k * 3, 3, dtype=np.int32))
+    canopy_me.polygons.foreach_set("loop_total", np.full(n_k, 3, dtype=np.int32))
+    canopy_me.polygons.foreach_set("use_smooth", np.ones(n_k, dtype=bool))
+    c_uv = canopy_me.uv_layers.new(name="UVMap")
+    uv_flat = np.empty((n_k * 3, 2), dtype=np.float32)
+    uv_flat[0::3] = k_uv0
+    uv_flat[1::3] = k_uv1
+    uv_flat[2::3] = k_uv2
+    c_uv.data.foreach_set("uv", uv_flat.ravel())
+    canopy_me.materials.append(twig_mat)
+    canopy_me.update()
+
+    # Transfer outward spherical crown normals onto conifer sprigs for volumetric AAA foliage lighting!
+    c_mn = new_pts.min(axis=0)
+    c_mx = new_pts.max(axis=0)
+    crown_center = np.array([0.0, 0.0, float(c_mn[2] + (c_mx[2] - c_mn[2]) * 0.42)], dtype=np.float32)
+    rad_vec = new_pts - crown_center[None, :]
+    rad_vec[:, 2] *= 0.65
+    rad_vec[:, 2] += 0.35 * float(c_mx[2] - c_mn[2]) * 0.12
+    rad_len = np.linalg.norm(rad_vec, axis=1, keepdims=True)
+    sph_nrms = np.where(rad_len > 1e-4, rad_vec / np.maximum(1e-4, rad_len), np.array([0.0, 0.0, 1.0], dtype=np.float32))
+    try:
+        canopy_me.normals_split_custom_set_from_vertices(sph_nrms.tolist())
+    except Exception as exc:
+        print(f"  [warn] conifer custom normals skipped on {proto_name}: {exc}")
+
+    bpy.data.meshes.remove(me)
+    print(
+        f"  [conifer] {proto_name} (H={target_height_m:.1f}m, {n_islands:,} islands -> {keep_ratio * 100:.1f}%): "
+        f"trunk={len(trunk_me.polygons):,} tris, canopy={len(canopy_me.polygons):,} tris in {time.time() - t0:.2f}s"
     )
     return trunk_me, canopy_me
 
@@ -945,9 +1218,10 @@ mat_det_forest = make_polyhaven_surface_mat("forest_ground_04", "terrain_detail_
 mat_det_trail = make_polyhaven_surface_mat("bicolour_gravel", "terrain_detail_trail")
 mat_det_cliff = make_polyhaven_surface_mat("dark_rock", "terrain_detail_cliff")
 
-CHUNKS = 4
-TERRAIN_STEP = 2  # 129x129 rendered mesh (32,768 tris = 1.72m spacing); preserves full 257x257 HEIGHTS for GroundCover!
-CHUNK_STEPS = (GRID_RES - 1) // (CHUNKS * TERRAIN_STEP)  # 32
+CHUNKS = 8 if GRID_RES >= 513 else 4
+TERRAIN_STEP = 1 if GRID_RES >= 513 else 2  # 513x513 @ 2.0m exact spacing -> 64 crisp VG chunks (524K tris)!
+CHUNK_STEPS = (GRID_RES - 1) // (CHUNKS * TERRAIN_STEP)  # 64 for 513x513
+print(f"[assemble-frontier] 1/5 Building {CHUNKS*CHUNKS}-chunk {WORLD_SIZE:.0f}m x {WORLD_SIZE:.0f}m eroded alpine valley terrain ({CHUNK_STEPS} steps/chunk)...")
 for cz in range(CHUNKS):
     for cx in range(CHUNKS):
         gz0 = cz * CHUNK_STEPS * TERRAIN_STEP
@@ -1936,7 +2210,9 @@ fence_post_me = decimate_to_target(
 )
 remove_objects(fence_objs)
 
-def build_fence_run(x0, z0, x1, z1, tag):
+def build_fence_run(x0, z0, x1, z1, tag, y_base=None, col=None):
+    yb = Y_APRON if y_base is None else float(y_base)
+    target_col = col or outpost_col
     dx, dz = x1 - x0, z1 - z0
     length = math.hypot(dx, dz)
     count = max(1, int(round(length / 1.95)))
@@ -1948,9 +2224,9 @@ def build_fence_run(x0, z0, x1, z1, tag):
         mz = z0 + dz * 0.5 * (t0 + t1)
         px = x0 + dx * t0
         pz = z0 + dz * t0
-        place_instance(f"fence_p_{tag}_{i}", fence_panel_me, mx, Y_APRON, mz, yaw=yaw, col=outpost_col)
-        place_instance(f"fence_post_{tag}_{i}", fence_post_me, px, Y_APRON, pz, yaw=yaw, col=outpost_col)
-    place_instance(f"fence_post_{tag}_end", fence_post_me, x1, Y_APRON, z1, yaw=yaw, col=outpost_col)
+        place_instance(f"fence_p_{tag}_{i}", fence_panel_me, mx, yb, mz, yaw=yaw, col=target_col)
+        place_instance(f"fence_post_{tag}_{i}", fence_post_me, px, yb, pz, yaw=yaw, col=target_col)
+    place_instance(f"fence_post_{tag}_end", fence_post_me, x1, yb, z1, yaw=yaw, col=target_col)
 
 # Enclose North, East, West, and South flanks leaving a 9.5m open vehicle gate at x in [-9.2, 0.8]
 build_fence_run(-14.8, -12.8, 14.4, -12.8, "north")
@@ -1969,7 +2245,7 @@ for bi, (bm_use, bx, bz, yaw_d) in enumerate([
 ]):
     place_instance(f"gate_barrier_{bi}", bm_use, bx, sample_terrain_y(bx, bz) - 0.02, bz, yaw=math.radians(yaw_d), col=outpost_col)
 
-# --- 2I. Utility Power Poles (`modular_electricity_poles`) + Sagged Catenary Cables ---
+# --- 2I. Multi-Corridor Utility Power Poles (`modular_electricity_poles`) + Sagged Catenary Cables ---
 pole_objs = import_gltf_objects("modular_electricity_poles")
 preset3_objs = [o for o in pole_objs if o.name.startswith("preset_03_")]
 preset2_objs = [o for o in pole_objs if o.name.startswith("preset_02_")]
@@ -1985,30 +2261,72 @@ pole_line_me = decimate_to_target(
 )
 remove_objects(pole_objs)
 
-pole_tops = []
-for ps in CFG["utilityPoles"]:
-    py = sample_terrain_y(ps["x"], ps["z"]) - 0.12
-    me_use = pole_tx_me if ps["preset"] == "preset_03" else pole_line_me
-    yaw_r = math.radians(ps["yawDeg"])
-    place_instance(ps["id"], me_use, ps["x"], py, ps["z"], yaw=yaw_r, scale=1.18, col=outpost_col)
-    # Crossarm height ~ 5.65 * 1.18 = 6.65m above base
-    pole_tops.append((ps["x"], py + 6.65, ps["z"], yaw_r))
-
-# String twin drooping power lines along the road poles + service drop from transformer pole to station roof (merged into 1 mesh!)
+corridors = CFG.get("powerlineCorridors") or [CFG["utilityPoles"]]
 cable_objs = []
-for i in range(len(pole_tops) - 1):
-    a = pole_tops[i]
-    b = pole_tops[i + 1]
-    for off in (-0.42, 0.42):
-        p0 = (a[0] + math.cos(a[3]) * off, a[1], a[2] - math.sin(a[3]) * off)
-        p1 = (b[0] + math.cos(b[3]) * off, b[1], b[2] - math.sin(b[3]) * off)
-        cable_objs.append(make_catenary_cable(f"power_line_{i}_{off}", p0, p1, sag=0.85, radius=0.022, mat=mat_cable_black, segs=14))
+first_tx_top = None
+for c_idx, corridor in enumerate(corridors):
+    c_tops = []
+    for ps in corridor:
+        py = sample_terrain_y(ps["x"], ps["z"]) - 0.12
+        me_use = pole_tx_me if ps["preset"] == "preset_03" else pole_line_me
+        yaw_r = math.radians(ps["yawDeg"])
+        place_instance(ps["id"], me_use, ps["x"], py, ps["z"], yaw=yaw_r, scale=1.18, col=outpost_col)
+        top_pt = (ps["x"], py + 6.65, ps["z"], yaw_r)
+        c_tops.append(top_pt)
+        if first_tx_top is None and ps["id"] == "pole_tx":
+            first_tx_top = top_pt
+    for i in range(len(c_tops) - 1):
+        a = c_tops[i]
+        b = c_tops[i + 1]
+        span = math.hypot(b[0] - a[0], b[2] - a[2])
+        sag_v = min(2.2, max(0.75, span * 0.042))
+        for off in (-0.42, 0.42):
+            p0 = (a[0] + math.cos(a[3]) * off, a[1], a[2] - math.sin(a[3]) * off)
+            p1 = (b[0] + math.cos(b[3]) * off, b[1], b[2] - math.sin(b[3]) * off)
+            cable_objs.append(make_catenary_cable(f"power_line_{c_idx}_{i}_{off}", p0, p1, sag=sag_v, radius=0.022, mat=mat_cable_black, segs=14))
 
-# Service drops from transformer pole cleanly to station roof weatherhead & watchtower roof eave (never touching railings!)
-tx_p = pole_tops[0]
-cable_objs.append(make_catenary_cable("service_drop_station", (tx_p[0], tx_p[1] - 0.6, tx_p[2]), (-2.0, ROOF_Y + 0.5, -2.8), sag=0.85, radius=0.022, mat=mat_cable_black, segs=14))
-cable_objs.append(make_catenary_cable("service_drop_tower", (tx_p[0], tx_p[1] - 0.9, tx_p[2]), (TX - 1.55, CAB_Y + 2.75, TZ + 1.55), sag=0.75, radius=0.020, mat=mat_cable_black, segs=14))
+# Service drops from Outpost Alpha transformer pole cleanly to station roof & watchtower eave!
+if first_tx_top is not None:
+    tx_p = first_tx_top
+    cable_objs.append(make_catenary_cable("service_drop_station", (tx_p[0], tx_p[1] - 0.6, tx_p[2]), (-2.0, ROOF_Y + 0.5, -2.8), sag=0.85, radius=0.022, mat=mat_cable_black, segs=14))
+    cable_objs.append(make_catenary_cable("service_drop_tower", (tx_p[0], tx_p[1] - 0.9, tx_p[2]), (TX - 1.55, CAB_Y + 2.75, TZ + 1.55), sag=0.75, radius=0.020, mat=mat_cable_black, segs=14))
 merge_world_objects_in_place(cable_objs, "outpost_power_cables", outpost_col)
+
+# --- 2J. Pure-Photogrammetry Open-World Valley Zones, Mirror Lake & Cascade Vista Mountains ---
+if CFG.get("poiSpecs"):
+    build_pure_photogrammetry_zones({
+        "CFG": CFG,
+        "TEX_OVERRIDES": TEX_OVERRIDES,
+        "WORLD_SIZE": WORLD_SIZE,
+        "root_col": root_col,
+        "LIGHT_ANCHORS": LIGHT_ANCHORS,
+        "fac_protos": fac_protos,
+        "car_me": car_me,
+        "gen_me": gen_me,
+        "barrel1_me": barrel1_me,
+        "barrel2_me": barrel2_me,
+        "barrier1_me": barrier1_me,
+        "barrier2_me": barrier2_me,
+        "crate_me": crate_me,
+        "build_fence_run": build_fence_run,
+        "mat_asphalt": mat_asphalt,
+        "mat_concrete": mat_concrete,
+        "mat_corrugated": mat_corrugated,
+        "mat_steel_dark": mat_steel_dark,
+        "mat_interior_wall": mat_interior_wall,
+        "mat_fluor_warm": mat_fluor_warm,
+        "import_gltf_objects": import_gltf_objects,
+        "remove_objects": remove_objects,
+        "join_objects_to_single_mesh": join_objects_to_single_mesh,
+        "decimate_to_target": decimate_to_target,
+        "load_single_prop_proto": load_single_prop_proto,
+        "make_pbr_material": make_pbr_material,
+        "make_box_uv_mesh": make_box_uv_mesh,
+        "tune_glass_material": tune_glass_material,
+        "tune_emissive_lamp_material": tune_emissive_lamp_material,
+        "place_instance": place_instance,
+        "sample_terrain_y": sample_terrain_y,
+    })
 
 
 # ===========================================================================
@@ -2018,54 +2336,107 @@ print("[assemble-frontier] 3/5 Loading official NVIDIA ORCA SpeedTree mixed fore
 nature_col = bpy.data.collections.new("Nature")
 root_col.children.link(nature_col)
 
-# 3A. 4 Official NVIDIA ORCA SpeedTree HighPoly Canopy Tree Species (zero leaf decimation, preserved bent normals!)
+# 3A. 6 Pacific Northwest Forest Tree Species (2 Towering Conifers + 4 Official NVIDIA ORCA SpeedTree Broadleaves!)
 TREE_PROTOS = {}  # proto_name -> (trunk_me, canopy_me)
 IMPOSTOR_SPECIES = []
 
+# 3A-1. Towering Pacific Northwest Alpine Conifers (Poly Haven CC0 `fir_tree_01` & `pine_tree_01`)
+fir_objs = import_gltf_objects("fir_tree_01")
+fir_by_name = {o.name: o for o in fir_objs}
+t_fir, c_fir = split_and_optimize_conifer(
+    fir_by_name["fir_tree_01_c_LOD0"],
+    proto_name="ph_fir_tall_a",
+    model_id="fir_tree_01",
+    target_height_m=22.5,
+    target_canopy_tris=36000,
+    sprig_scale=2.55,
+    trunk_max_tris=12000,
+    twig_rgba_path=TEX_OVERRIDES["firTallTwigRgba"],
+    twig_tint=(0.46, 0.58, 0.42),
+    bark_tint=(0.64, 0.58, 0.52),
+    alpha_cutoff=0.34,
+    sss_color=(0.18, 0.38, 0.10),
+    sss_weight=0.34,
+    sink_m=0.55,
+)
+TREE_PROTOS["ph_fir_tall_a"] = (t_fir, c_fir)
+IMPOSTOR_SPECIES.append(("ph_fir_tall_a", t_fir, c_fir, 0.34))
+remove_objects(fir_objs)
+
+pine_objs = import_gltf_objects("pine_tree_01")
+pine_by_name = {o.name: o for o in pine_objs}
+t_pine, c_pine = split_and_optimize_conifer(
+    pine_by_name["pine_tree_01_b_LOD0"],
+    proto_name="ph_pine_tall_c",
+    model_id="pine_tree_01",
+    target_height_m=19.5,
+    target_canopy_tris=34000,
+    sprig_scale=2.65,
+    trunk_max_tris=12000,
+    twig_rgba_path=TEX_OVERRIDES["pineTallTwigRgba"],
+    twig_tint=(0.42, 0.54, 0.38),
+    bark_tint=(0.62, 0.54, 0.46),
+    alpha_cutoff=0.34,
+    sss_color=(0.18, 0.36, 0.09),
+    sss_weight=0.34,
+    sink_m=0.55,
+)
+TREE_PROTOS["ph_pine_tall_c"] = (t_pine, c_pine)
+IMPOSTOR_SPECIES.append(("ph_pine_tall_c", t_pine, c_pine, 0.34))
+remove_objects(pine_objs)
+
+# 3A-2. 4 Official NVIDIA ORCA SpeedTree HighPoly Broadleaves (weathered dark mossy bark, zero leaf decimation!)
 SPEEDTREE_TREE_SPECS = [
     {
         "proto": "st_white_oak",
         "sp_key": "white_oak",
         "height_m": 14.2,
-        "leaf_tint": (0.84, 0.90, 0.82),
-        "leaf_roughness": 0.58,
+        # Rich deep Pacific Northwest old-growth emerald + weathered dark mossy bark (zero chalk-white roots!)
+        "leaf_tint": (0.52, 0.64, 0.46),
+        "bark_tint": (0.56, 0.54, 0.48),
+        "leaf_roughness": 0.60,
         "alpha_cutoff": 0.34,
-        "sss_color": (0.30, 0.56, 0.12),
-        "sss_weight": 0.44,
-        "sink_m": 0.48,
+        "sss_color": (0.22, 0.44, 0.10),
+        "sss_weight": 0.36,
+        "sink_m": 0.52,
     },
     {
         "proto": "st_european_linden",
         "sp_key": "european_linden",
         "height_m": 11.8,
-        "leaf_tint": (0.60, 0.70, 0.58),
-        "leaf_roughness": 0.58,
+        "leaf_tint": (0.42, 0.54, 0.38),
+        "bark_tint": (0.60, 0.58, 0.54),
+        "leaf_roughness": 0.60,
         "alpha_cutoff": 0.34,
-        "sss_color": (0.32, 0.56, 0.12),
-        "sss_weight": 0.44,
-        "sink_m": 0.34,
+        "sss_color": (0.20, 0.40, 0.10),
+        "sss_weight": 0.36,
+        "sink_m": 0.40,
     },
     {
         "proto": "st_red_maple",
         "sp_key": "red_maple",
         "height_m": 9.2,
-        "leaf_tint": (0.62, 0.72, 0.58),
-        "leaf_roughness": 0.58,
+        # Authentic Pacific Northwest autumn amber-russet + dark weathered mossy bark!
+        "leaf_tint": (0.86, 0.45, 0.22),
+        "bark_tint": (0.54, 0.50, 0.45),
+        "leaf_roughness": 0.56,
         "alpha_cutoff": 0.34,
-        "sss_color": (0.30, 0.56, 0.12),
-        "sss_weight": 0.44,
-        "sink_m": 0.44,
+        "sss_color": (0.64, 0.30, 0.10),
+        "sss_weight": 0.42,
+        "sink_m": 0.48,
     },
     {
         "proto": "st_japanese_maple",
         "sp_key": "japanese_maple",
         "height_m": 6.4,
-        "leaf_tint": (0.92, 0.68, 0.56),
+        # Vivid deep crimson Japanese maple framing Maple Hollow & Mirror Lake coves!
+        "leaf_tint": (0.84, 0.30, 0.19),
+        "bark_tint": (0.62, 0.56, 0.50),
         "leaf_roughness": 0.54,
         "alpha_cutoff": 0.34,
-        "sss_color": (0.62, 0.28, 0.12),
-        "sss_weight": 0.48,
-        "sink_m": 0.30,
+        "sss_color": (0.66, 0.20, 0.10),
+        "sss_weight": 0.44,
+        "sink_m": 0.36,
     },
 ]
 
@@ -2076,6 +2447,7 @@ for spec in SPEEDTREE_TREE_SPECS:
         pkey,
         target_height_m=spec["height_m"],
         leaf_tint=spec["leaf_tint"],
+        bark_tint=spec["bark_tint"],
         leaf_roughness=spec["leaf_roughness"],
         alpha_cutoff=spec["alpha_cutoff"],
         sss_color=spec["sss_color"],
@@ -2101,18 +2473,36 @@ for o in shrub_objs:
 remove_objects(shrub_objs)
 SHRUB_PROTOS["st_azalea"] = load_speedtree_shrub_proto("azalea", "st_azalea", target_height_m=1.05)
 
-# 3C. Photogrammetry Cliffs & 4 Iconic Mossy Boulders
-cliff_objs = import_gltf_objects("coastal_cliff_02")
-cliff_me = join_objects_to_single_mesh(cliff_objs, "proto_coastal_cliff_02", True, True)
-cliff_me = decimate_to_target(cliff_me, 12000, "coastal_cliff_02", use_weld=True)
-remove_objects(cliff_objs)
-
+# 3C. Compact Photogrammetry Crags, Real Scanned Shoreline Shoals & 4 Iconic Mossy Boulders
 rface_objs = import_gltf_objects("rock_face_01")
 rface_me = join_objects_to_single_mesh(rface_objs, "proto_rock_face_01", True, True)
-rface_me = decimate_to_target(rface_me, 6000, "rock_face_01", use_weld=True)
+rface_me = decimate_to_target(rface_me, 5500, "rock_face_01", use_weld=True)
 remove_objects(rface_objs)
 
-CLIFF_PROTOS = {"coastal_cliff_02": cliff_me, "rock_face_01": rface_me}
+rface2_objs = import_gltf_objects("rock_face_02")
+rface2_me = join_objects_to_single_mesh(rface2_objs, "proto_rock_face_02", True, True)
+rface2_me = decimate_to_target(rface2_me, 5500, "rock_face_02", use_weld=True)
+remove_objects(rface2_objs)
+
+mside_objs = import_gltf_objects("mountainside")
+mside_me = join_objects_to_single_mesh(mside_objs, "proto_mountainside", True, True)
+mside_me = decimate_to_target(mside_me, 9000, "mountainside", use_weld=True)
+remove_objects(mside_objs)
+
+CLIFF_PROTOS = {
+    "mountainside": mside_me,
+    "rock_face_01": rface_me,
+    "rock_face_02": rface2_me,
+}
+
+# Real studio-scanned rocky lake shoreline shoals (`coast_line_01`, `coast_line_02`)
+SHORE_PROTOS = {}
+for sc_id in ("coast_line_01", "coast_line_02"):
+    sc_objs = import_gltf_objects(sc_id)
+    sc_me = join_objects_to_single_mesh(sc_objs, f"proto_{sc_id}", True, True)
+    sc_me = decimate_to_target(sc_me, 9500, sc_id, use_weld=True)
+    remove_objects(sc_objs)
+    SHORE_PROTOS[sc_id] = sc_me
 
 BOULDER_PROTOS = {}
 rm1_objs = import_gltf_objects("rock_moss_set_01")
@@ -2138,24 +2528,38 @@ DEADWOOD_PROTOS = {
     "root_cluster_01": load_single_prop_proto("root_cluster_01", "root_cluster_01", max_tris=6000),
 }
 
-# --- Instantiate All Nature Scatter Placements (100% Shared Mesh Datablocks!) ---
+# --- Emit 1 Prototype Anchor Node Per Species/Prop for Ultra-Fast EXT_mesh_gpu_instancing in prepare.mjs! ---
+# (Avoids 35,000+ Blender object export overhead; prepare.mjs injects all 18,000+ exact transforms in <0.1s!)
 SCATTER = CFG["scatter"]
-for i, pl in enumerate(SCATTER["cliffs"]):
-    place_instance(f"cliff_{i}", CLIFF_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
-
-for i, pl in enumerate(SCATTER["trees"]):
-    t_me, c_me = TREE_PROTOS[pl["proto"]]
-    place_instance(f"tree_trk_{i}", t_me, pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
-    place_instance(f"tree_cnp_{i}", c_me, pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
-
-for i, pl in enumerate(SCATTER["shrubs"]):
-    place_instance(f"shrub_{i}", SHRUB_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
-
-for i, pl in enumerate(SCATTER["boulders"]):
-    place_instance(f"boulder_{i}", BOULDER_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
-
-for i, pl in enumerate(SCATTER["deadwood"]):
-    place_instance(f"deadwood_{i}", DEADWOOD_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+if CFG.get("useGpuInstancing", False):
+    for pkey, (t_me, c_me) in TREE_PROTOS.items():
+        place_instance(f"gpu_inst_anchor_tree_trk_{pkey}", t_me, 0.0, -250.0, 0.0, col=nature_col)
+        place_instance(f"gpu_inst_anchor_tree_cnp_{pkey}", c_me, 0.0, -250.0, 0.0, col=nature_col)
+    for pkey, s_me in SHRUB_PROTOS.items():
+        place_instance(f"gpu_inst_anchor_shrub_{pkey}", s_me, 0.0, -250.0, 0.0, col=nature_col)
+    for pkey, b_me in BOULDER_PROTOS.items():
+        place_instance(f"gpu_inst_anchor_boulder_{pkey}", b_me, 0.0, -250.0, 0.0, col=nature_col)
+    for pkey, sr_me in SHORE_PROTOS.items():
+        place_instance(f"gpu_inst_anchor_shore_{pkey}", sr_me, 0.0, -250.0, 0.0, col=nature_col)
+    for pkey, cl_me in CLIFF_PROTOS.items():
+        place_instance(f"gpu_inst_anchor_cliff_{pkey}", cl_me, 0.0, -250.0, 0.0, col=nature_col)
+    for pkey, dw_me in DEADWOOD_PROTOS.items():
+        place_instance(f"gpu_inst_anchor_deadwood_{pkey}", dw_me, 0.0, -250.0, 0.0, col=nature_col)
+else:
+    for i, pl in enumerate(SCATTER.get("shoreRocks", [])):
+        place_instance(f"shore_{i}", SHORE_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+    for i, pl in enumerate(SCATTER["cliffs"]):
+        place_instance(f"cliff_{i}", CLIFF_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+    for i, pl in enumerate(SCATTER["trees"]):
+        t_me, c_me = TREE_PROTOS[pl["proto"]]
+        place_instance(f"tree_trk_{i}", t_me, pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+        place_instance(f"tree_cnp_{i}", c_me, pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+    for i, pl in enumerate(SCATTER["shrubs"]):
+        place_instance(f"shrub_{i}", SHRUB_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+    for i, pl in enumerate(SCATTER["boulders"]):
+        place_instance(f"boulder_{i}", BOULDER_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
+    for i, pl in enumerate(SCATTER["deadwood"]):
+        place_instance(f"deadwood_{i}", DEADWOOD_PROTOS[pl["proto"]], pl["x"], pl["y"], pl["z"], pl["yaw"], pl["pitch"], pl["roll"], pl["scale"], col=nature_col)
 
 
 # ===========================================================================
@@ -2185,6 +2589,7 @@ for layer_idx, (pkey, t_me, c_me, sp_alpha_cutoff) in enumerate(IMPOSTOR_SPECIES
                 "isFoliage": bool(meta_m.get("isFoliage", False)),
                 "albedoPath": meta_m.get("albedoPath"),
                 "normalPath": meta_m.get("normalPath"),
+                "ormPath": meta_m.get("ormPath"),
                 "baseColorFactor": meta_m.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0]),
                 "roughness": float(meta_m.get("roughness", 0.58 if meta_m.get("isFoliage") else 0.86)),
                 "alphaCutoff": float(meta_m.get("alphaCutoff", sp_alpha_cutoff)),
@@ -2356,6 +2761,7 @@ assembly_meta = {
         "trees": len(SCATTER["trees"]),
         "shrubs": len(SCATTER["shrubs"]),
         "boulders": len(SCATTER["boulders"]),
+        "shoreRocks": len(SCATTER.get("shoreRocks", [])),
         "cliffs": len(SCATTER["cliffs"]),
         "deadwood": len(SCATTER["deadwood"]),
         "buildSeconds": round(time.time() - t_start, 2),

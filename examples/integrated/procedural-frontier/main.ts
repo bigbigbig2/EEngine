@@ -19,6 +19,8 @@
  */
 
 import {
+  AppearanceGraphBuilder,
+  AppearanceMaterialDefinition,
   applyTerrainAppearanceMaterial,
   type CookedModelImpostorBinding,
   type CoverageMipLevel,
@@ -35,6 +37,7 @@ import {
   type RenderDebugView,
   Renderer,
   Scene,
+  snapshotAppearanceTexture,
   SpotLight,
   type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS,
@@ -55,7 +58,15 @@ import { createPerformanceCapture } from "../../shared/performance-capture.ts";
 import type { WeatherPanelController } from "../../shared/weather-controls.ts";
 import { computeFrontierGroundCoverDensityRgba } from "./frontier-world.mjs";
 
-type ViewpointId = "hero-outpost" | "wet-apron" | "forest-canopy" | "tower-macro" | "aerial-valley";
+type ViewpointId =
+  | "hero-outpost"
+  | "mirror-lake-pier"
+  | "lake-panorama"
+  | "stone-bastion"
+  | "maple-lodge"
+  | "creek-bridge"
+  | "wet-apron"
+  | "aerial-valley";
 type FrontierWeatherId =
   | "morningMist"
   | "fairCumulus"
@@ -113,6 +124,8 @@ interface FrontierOfflineMeta {
     readonly detailForest?: number;
     readonly detailTrail?: number;
     readonly detailCliff?: number;
+    readonly vistaMountains?: number;
+    readonly mirrorLakeWater?: number;
   };
   readonly impostorByModel: Readonly<Record<string, CookedModelImpostorBinding>>;
   readonly terrainDetailMeans?: {
@@ -133,6 +146,7 @@ interface FrontierOfflineMeta {
     readonly trees: number;
     readonly shrubs: number;
     readonly boulders: number;
+    readonly shoreRocks?: number;
     readonly cliffs: number;
     readonly deadwood: number;
     readonly rawSourceMiB: number;
@@ -283,15 +297,15 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     id: "fairCumulus",
     label: "1 · 太平洋西北黄金斜阳（默认）",
     timeOfDay: 15.8,
-    // 3/4 Rembrandt cross-key clearing the western pine canopy: crisp sunlit brick & dappled foreground shadows
-    sunOverride: { sunAzimuthDeg: 298, sunElevationDeg: 26.0 },
+    // 3/4 Rembrandt cross-key clearing the 1km Cascade alpine skyline: dramatic granite shadows & live Mirror Lake SSSR!
+    sunOverride: { sunAzimuthDeg: 298, sunElevationDeg: 28.0 },
     cloudsEnabled: true,
-    cloudCoverage: 0.46,
-    cirrusCoverage: 0.38,
-    hazeTurbidity: 1.25,
+    cloudCoverage: 0.44,
+    cirrusCoverage: 0.36,
+    hazeTurbidity: 1.18,
     fogEnabled: true,
     froxelEnabled: false,
-    fogDensity: 0.48,
+    fogDensity: 0.26,
     lightShaftsEnabled: false,
     precipitationEnabled: false,
     precipitationType: "rain",
@@ -301,29 +315,29 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     wetness: 0.08,
     puddleLevel: 0.0,
     snowAccumulation: 0.0,
-    skyIblScale: 0.80,
-    sssrEnabled: false,
-    sssrMaxRoughness: 0.40,
-    sssrRoughnessFadeEnd: 0.32,
-    sssrStrength: 0.80,
-    exposureKey: [0.28, 6.0, 7.0],
-    exteriorLightScale: 0.0,
-    interiorLightScale: 0.22,
+    skyIblScale: 0.82,
+    sssrEnabled: true,
+    sssrMaxRoughness: 0.22,
+    sssrRoughnessFadeEnd: 0.16,
+    sssrStrength: 0.94,
+    exposureKey: [0.28, 2.2, 2.8],
+    exteriorLightScale: 0.18,
+    interiorLightScale: 0.35,
     overrides: {
       sunStrength: 3.65,
       skyLuminanceScale: 1.85,
       fog: {
-        startDistance: 20,
-        baseHeight: 6,
-        heightFalloff: 0.028,
-        secondDensity: 0.46,
-        froxelMaxDistance: 220,
+        startDistance: 48,
+        baseHeight: 14,
+        heightFalloff: 0.014,
+        secondDensity: 0.24,
+        froxelMaxDistance: 620,
         shadows: false,
         localLighting: false,
-        noiseStrength: 0.06,
-        skyContribution: 0.90,
-        g: 0.64,
-        inscatterColor: [1.0, 0.88, 0.72]
+        noiseStrength: 0.05,
+        skyContribution: 0.92,
+        g: 0.62,
+        inscatterColor: [0.92, 0.90, 0.84]
       }
     },
     postProcess: {
@@ -355,7 +369,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.14
       },
       filmFinish: {
-        rcasSharpness: 0.22,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.16,
         dithering: true
       }
@@ -365,8 +379,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     id: "morningMist",
     label: "2 · 破晓林海金雾与圣光",
     timeOfDay: 7.35,
-    // Golden dawn sun clearing the 16.4-deg NE mountain ridge (+3.1 deg) so crepuscular rays pour downward through the treetops & watchtower
-    sunOverride: { sunAzimuthDeg: 142, sunElevationDeg: 19.5 },
+    // Golden dawn sun clearing the 1km NE eroded mountain ridges (+3 deg margin) -> crisp godrays & glowing lake mist!
+    sunOverride: { sunAzimuthDeg: 142, sunElevationDeg: 23.5 },
     cloudsEnabled: true,
     cloudCoverage: 0.44,
     cirrusCoverage: 0.42,
@@ -388,7 +402,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     sssrMaxRoughness: 0.46,
     sssrRoughnessFadeEnd: 0.38,
     sssrStrength: 0.84,
-    exposureKey: [0.27, 5.8, 6.8],
+    exposureKey: [0.27, 2.2, 2.8],
     exteriorLightScale: 0.18,
     interiorLightScale: 0.75,
     overrides: {
@@ -446,7 +460,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.20,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.18,
         dithering: true
       }
@@ -456,8 +470,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     id: "goldenDusk",
     label: "3 · 血色余晖暮光前哨",
     timeOfDay: 17.35,
-    // Low pre-sunset molten gold clearing the 9.2-deg West valley shoulder (+4.3 deg) + warm outpost practicals igniting
-    sunOverride: { sunAzimuthDeg: 248, sunElevationDeg: 13.5 },
+    // Low pre-sunset molten gold clearing the 1km West valley ridges + warm pier lanterns & outpost practicals reflecting in Mirror Lake!
+    sunOverride: { sunAzimuthDeg: 254, sunElevationDeg: 22.5 },
     cloudsEnabled: true,
     cloudCoverage: 0.54,
     cirrusCoverage: 0.48,
@@ -479,7 +493,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     sssrMaxRoughness: 0.36,
     sssrRoughnessFadeEnd: 0.28,
     sssrStrength: 0.78,
-    exposureKey: [0.25, 5.5, 6.5],
+    exposureKey: [0.25, 2.2, 2.8],
     exteriorLightScale: 0.54,
     interiorLightScale: 1.15,
     overrides: {
@@ -536,7 +550,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.22,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.22,
         dithering: true
       }
@@ -572,7 +586,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     sssrMaxRoughness: 0.58,
     sssrRoughnessFadeEnd: 0.50,
     sssrStrength: 0.96,
-    exposureKey: [0.26, 6.0, 7.0],
+    exposureKey: [0.26, 2.2, 2.8],
     exteriorLightScale: 0.24,
     interiorLightScale: 1.10,
     overrides: {
@@ -625,7 +639,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.22,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.20,
         dithering: true
       }
@@ -662,7 +676,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     sssrMaxRoughness: 0.58,
     sssrRoughnessFadeEnd: 0.50,
     sssrStrength: 1.0,
-    exposureKey: [0.22, 5.5, 6.5],
+    exposureKey: [0.22, 2.2, 2.8],
     exteriorLightScale: 1.05,
     interiorLightScale: 1.35,
     overrides: {
@@ -716,7 +730,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.22,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.26,
         dithering: true
       }
@@ -749,7 +763,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     sssrMaxRoughness: 0.42,
     sssrRoughnessFadeEnd: 0.34,
     sssrStrength: 0.82,
-    exposureKey: [0.22, 5.5, 6.5],
+    exposureKey: [0.22, 2.2, 2.8],
     exteriorLightScale: 0.90,
     interiorLightScale: 1.40,
     overrides: {
@@ -800,7 +814,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.22,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.26,
         dithering: true
       }
@@ -836,7 +850,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     sssrMaxRoughness: 0.44,
     sssrRoughnessFadeEnd: 0.36,
     sssrStrength: 0.80,
-    exposureKey: [0.25, 5.8, 6.8],
+    exposureKey: [0.25, 2.2, 2.8],
     exteriorLightScale: 0.85,
     interiorLightScale: 1.35,
     overrides: {
@@ -886,7 +900,7 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.10
       },
       filmFinish: {
-        rcasSharpness: 0.20,
+        rcasSharpness: 0.10,
         vignetteIntensity: 0.20,
         dithering: true
       }
@@ -904,17 +918,17 @@ const canvas: HTMLCanvasElement = canvasElement;
 const scene = new Scene();
 const camera = new PerspectiveCamera({
   fovDegrees: 46,
-  near: 0.22,
-  far: 1600,
+  near: 0.25,
+  far: 5500,
   aspect: Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight)
 });
 const orbit = new OrbitControls(camera, canvas);
 const walk = new FirstPersonControls(camera, canvas);
 orbit.enabled = false;
 orbit.minDistance = 0.6;
-orbit.maxDistance = 260;
+orbit.maxDistance = 950;
 walk.enabled = true;
-walk.movementSpeed = 7.5;
+walk.movementSpeed = 12.0;
 walk.lookSpeed = 0.16;
 walk.dampingFactor = 0.35;
 walk.enableSpeedWheel = true;
@@ -1242,16 +1256,20 @@ function applyQualityTier(tier: FrontierQualityTier): void {
   if (!renderer) return;
   const isUltra = tier === "ultra";
   const meta = FRONTIER_WEATHERS[selectedWeather];
-  const scale = isUltra ? 1.0 : 0.80;
+  const scale = isUltra ? 1.0 : 0.90;
   renderer.fsr3_enabled = true;
   renderer.temporal_jitter_enabled = true;
   renderer.setResolutionScale(scale);
-  renderer.packed_visibility_sse_threshold = isUltra ? 1.5 : 2.2;
+  renderer.packed_visibility_sse_threshold = isUltra ? 1.5 : 2.1;
+  renderer.packed_visibility_motion_sse_scale = 1.15;
   renderer.setVsmSettings({
     filterMode: isUltra ? "soft-pcss" : "stable-pcf",
     localShadowFilterMode: isUltra ? "soft-pcss" : "stable-pcf",
-    shadowLodErrorTexels: isUltra ? 2.0 : 3.2,
-    dirtyPageBudget: isUltra ? 48 : 32
+    shadowLodErrorTexels: isUltra ? 2.0 : 3.0,
+    dirtyPageBudget: isUltra ? 112 : 96,
+    wpoDisableDistance: 48,
+    separateStaticDynamicCache: true,
+    alphaTestedShadowMaxDistance: isUltra ? 150 : 130
   });
   const sssrOn = isUltra ? true : meta.sssrEnabled;
   renderer.setScreenSpaceReflectionsSettings({
@@ -1436,6 +1454,7 @@ function setViewpoint(id: ViewpointId): void {
   if (!spec) return;
   selectedViewpoint = spec.id;
   setCameraPose(spec.eye, spec.target, spec.fov);
+  renderer?.invalidateTemporalHistory();
 }
 
 /**
@@ -1465,25 +1484,168 @@ function applyTerrainDetailSplatGraph(
 
   const cAlb = detailCliff?.texture_albedo;
   const cNorm = detailCliff?.texture_normal;
+  const worldScale = (frontierMeta?.stats.worldSizeMeters ?? 1024) / 220;
   applyTerrainAppearanceMaterial(terrainMat, {
     macroAlbedo: macroAlbTex,
     splat: splatTex,
-    meadow: { albedo: mAlb, normal: mNorm, tileRepeat: 58, meanLinearRgb: means?.meadow, normalStrength: 1.05, roughness: 0.86 },
-    forest: { albedo: fAlb, normal: fNorm, tileRepeat: 52, meanLinearRgb: means?.forest, normalStrength: 1.18, roughness: 0.84 },
-    trail: { albedo: tAlb, normal: tNorm, tileRepeat: 64, meanLinearRgb: means?.trail, normalStrength: 1.35, roughness: 0.90 },
+    meadow: { albedo: mAlb, normal: mNorm, tileRepeat: Math.round(58 * worldScale), meanLinearRgb: means?.meadow, normalStrength: 1.05, roughness: 0.86 },
+    forest: { albedo: fAlb, normal: fNorm, tileRepeat: Math.round(52 * worldScale), meanLinearRgb: means?.forest, normalStrength: 1.18, roughness: 0.84 },
+    trail: { albedo: tAlb, normal: tNorm, tileRepeat: Math.round(64 * worldScale), meanLinearRgb: means?.trail, normalStrength: 1.35, roughness: 0.90 },
     cliff: cAlb && cNorm
       ? {
           albedo: cAlb,
           normal: cNorm,
           metersPerTile: 7.5,
-          normalStrength: 1.35,
+          normalStrength: 1.40,
           roughness: 0.80,
           slopeStart: 0.84,
           slopeEnd: 0.56,
-          albedoTint: [0.76, 0.75, 0.72]
+          albedoTint: [0.70, 0.71, 0.70]
         }
       : undefined
   });
+  return true;
+}
+
+/**
+ * Wires a firefly-free native AppearanceGraph onto Mirror Lake:
+ * - `uv0` samples the 1024² baked Beer-Lambert bathymetry + shoreline micro-foam map
+ * - World-space dual-scale rotated ripples eliminate repeating tile grids across the 270m lake
+ * - Roughness 0.082 crosses SSSR's temporal firefly-clamp threshold (r >= 0.07) cleanly!
+ */
+function applyMirrorLakeWaterAppearance(waterMat: StandardMaterial): boolean {
+  const depthAlb = waterMat.texture_albedo;
+  const rippleNrm = waterMat.texture_normal;
+  if (!depthAlb || !rippleNrm) return false;
+
+  const g = new AppearanceGraphBuilder();
+  const uv0 = g.input("uv0", 2, "geometry");
+  const wpos = g.input("worldPosition", 3, "geometry");
+  const px = g.swizzle(wpos, [0]);
+  const pz = g.swizzle(wpos, [2]);
+
+  const depthSample = g.texture(snapshotAppearanceTexture(depthAlb, "srgb-rgb", [0, 0], [1, 1]), uv0);
+  const baseColor = g.swizzle(depthSample, [0, 1, 2]);
+
+  const nrmBinding = snapshotAppearanceTexture(rippleNrm, "linear-rgb", [0, 0], [1, 1], 0, undefined, [0.5, 0.5, 1, 1]);
+  const uvFine = g.combine(g.operation("multiply", px, g.constant(0.055)), g.operation("multiply", pz, g.constant(0.055)));
+  const uvBroad = g.combine(
+    g.operation("subtract", g.operation("multiply", px, g.constant(0.022)), g.operation("multiply", pz, g.constant(0.017))),
+    g.operation("add", g.operation("multiply", px, g.constant(0.017)), g.operation("multiply", pz, g.constant(0.022)))
+  );
+  const nFine = g.swizzle(g.texture(nrmBinding, uvFine), [0, 1]);
+  const nBroad = g.swizzle(g.texture(nrmBinding, uvBroad), [0, 1]);
+  const dFine = g.operation("subtract", g.operation("multiply", nFine, g.constant([1.3, 1.3])), g.constant([0.65, 0.65]));
+  const dBroad = g.operation("subtract", g.operation("multiply", nBroad, g.constant([1.1, 1.1])), g.constant([0.55, 0.55]));
+  const nXY = g.operation("add", dFine, dBroad);
+
+  g.output("baseColor", baseColor);
+  g.output("alpha", g.constant(1));
+  g.output("normalTS", g.combine(nXY, g.constant(1)));
+  g.output("roughness", g.constant(0.082));
+  g.output("occlusion", g.constant(1));
+  g.output("metallic", g.constant(0.02));
+  g.output("emissive", g.constant([0, 0, 0]));
+  g.output("translucencyColor", g.constant([0, 0, 0]));
+  g.output("translucencyWeight", g.constant(0));
+  g.output("subsurfacePower", g.constant(12));
+  g.output("subsurfaceThickness", g.constant(0.35));
+  g.output("ior", g.constant(1.333));
+  g.output("specularWeight", g.constant(1));
+  g.output("specularColor", g.constant([1, 1, 1]));
+  g.output("coatWeight", g.constant(0));
+  g.output("coatRoughness", g.constant(1));
+  g.output("coatNormalTS", g.constant([0, 0, 1]));
+
+  waterMat.texture_normal = undefined;
+  waterMat.appearance_definition = new AppearanceMaterialDefinition(g.build());
+  return true;
+}
+
+/**
+ * Upgrades the outer Cascade Vista Mountain Ring with world-space multi-scale basalt rock detail
+ * so distant snow-capped peaks stay razor-sharp even up close instead of blurring at 4m/texel!
+ */
+function applyVistaMountainsAppearance(vistaMat: StandardMaterial, detailCliff: StandardMaterial): boolean {
+  const macroAlb = vistaMat.texture_albedo;
+  const macroNrm = vistaMat.texture_normal;
+  const rockAlb = detailCliff.texture_albedo;
+  const rockNrm = detailCliff.texture_normal;
+  if (!macroAlb || !macroNrm || !rockAlb || !rockNrm) return false;
+
+  const g = new AppearanceGraphBuilder();
+  const uv0 = g.input("uv0", 2, "geometry");
+  const wpos = g.input("worldPosition", 3, "geometry");
+  const px = g.swizzle(wpos, [0]);
+  const py = g.swizzle(wpos, [1]);
+  const pz = g.swizzle(wpos, [2]);
+
+  const mAlb = g.swizzle(g.texture(snapshotAppearanceTexture(macroAlb, "srgb-rgb", [0, 0], [1, 1]), uv0), [0, 1, 2]);
+  const mNrm = g.swizzle(
+    g.texture(snapshotAppearanceTexture(macroNrm, "linear-rgb", [0, 0], [1, 1], 0, undefined, [0.5, 0.5, 1, 1]), uv0),
+    [0, 1]
+  );
+
+  const rockAlbB = snapshotAppearanceTexture(rockAlb, "srgb-rgb", [0, 0], [1, 1]);
+  const rockNrmB = snapshotAppearanceTexture(rockNrm, "linear-rgb", [0, 0], [1, 1], 0, undefined, [0.5, 0.5, 1, 1]);
+  // World-space oblique crag strata UV (22m tile) + broad mountain banding (85m tile)
+  const uvDet = g.combine(
+    g.operation("add", g.operation("multiply", px, g.constant(0.036)), g.operation("multiply", pz, g.constant(0.024))),
+    g.operation("add", g.operation("multiply", py, g.constant(0.048)), g.operation("multiply", pz, g.constant(-0.018)))
+  );
+  const uvBroad = g.combine(
+    g.operation("subtract", g.operation("multiply", px, g.constant(0.010)), g.operation("multiply", pz, g.constant(0.008))),
+    g.operation("multiply", py, g.constant(0.014))
+  );
+  const rDet = g.swizzle(g.texture(rockAlbB, uvDet), [0, 1, 2]);
+  const rBroad = g.swizzle(g.texture(rockAlbB, uvBroad), [0, 1, 2]);
+  const rLuma = g.operation(
+    "add",
+    g.operation("multiply", g.swizzle(rDet, [1]), g.constant(0.65)),
+    g.operation("multiply", g.swizzle(rBroad, [1]), g.constant(0.35))
+  );
+  // Protect crisp white alpine glacier snow from darkening excessively while injecting crisp rock crags!
+  const snowHint = g.operation(
+    "clamp",
+    g.operation("multiply", g.operation("subtract", g.swizzle(mAlb, [2]), g.constant(0.32)), g.constant(2.5)),
+    g.constant(0),
+    g.constant(1)
+  );
+  const rockMod = g.operation(
+    "mix",
+    g.operation("clamp", g.operation("add", g.constant(0.56), g.operation("multiply", rLuma, g.constant(2.35))), g.constant(0.48), g.constant(1.42)),
+    g.operation("clamp", g.operation("add", g.constant(0.84), g.operation("multiply", rLuma, g.constant(0.55))), g.constant(0.82), g.constant(1.12)),
+    snowHint
+  );
+  const finalColor = g.operation("multiply", mAlb, g.combine(rockMod, rockMod, rockMod));
+
+  const mNrmXY = g.operation("subtract", g.operation("multiply", mNrm, g.constant([2.0, 2.0])), g.constant([1.0, 1.0]));
+  const rNrm = g.swizzle(g.texture(rockNrmB, uvDet), [0, 1]);
+  const rNrmXY = g.operation("subtract", g.operation("multiply", rNrm, g.constant([2.1, 2.1])), g.constant([1.05, 1.05]));
+  const nrmStrength = g.operation("mix", g.constant(0.75), g.constant(0.24), snowHint);
+  const finalNrmXY = g.operation("add", mNrmXY, g.operation("multiply", rNrmXY, g.combine(nrmStrength, nrmStrength)));
+
+  g.output("baseColor", finalColor);
+  g.output("alpha", g.constant(1));
+  g.output("normalTS", g.combine(finalNrmXY, g.constant(1)));
+  g.output("roughness", g.operation("mix", g.constant(0.88), g.constant(0.68), snowHint));
+  g.output("occlusion", g.constant(1));
+  g.output("metallic", g.constant(0));
+  g.output("emissive", g.constant([0, 0, 0]));
+  g.output("translucencyColor", g.constant([0, 0, 0]));
+  g.output("translucencyWeight", g.constant(0));
+  g.output("subsurfacePower", g.constant(12));
+  g.output("subsurfaceThickness", g.constant(0.35));
+  g.output("ior", g.constant(1.5));
+  g.output("specularWeight", g.constant(1));
+  g.output("specularColor", g.constant([1, 1, 1]));
+  g.output("coatWeight", g.constant(0));
+  g.output("coatRoughness", g.constant(1));
+  g.output("coatNormalTS", g.constant([0, 0, 1]));
+
+  vistaMat.texture_normal = undefined;
+  vistaMat.draw_side = DrawSide.Double;
+  vistaMat.appearance_definition = new AppearanceMaterialDefinition(g.build());
   return true;
 }
 
@@ -1801,9 +1963,9 @@ async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: Arr
   addMeshSpec("st_boston_fern", "fern", {
     densityChannel: 1, cellSize: 1.05, maxDistance: 44, fadeStartDistance: 30,
     scale: 1.25, heightRandomness: 0.42, slopeAlign: 0.38, minDensity: 0.10, seed: 397,
-    roughness: 0.48, sssWeight: 0.50, sssColor: [0.38, 0.66, 0.12],
-    windStrength: 0.12, windFlutter: 0.18, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.26,
-    baseTint: [0.88, 0.96, 0.80]
+    roughness: 0.54, sssWeight: 0.42, sssColor: [0.30, 0.54, 0.10],
+    windStrength: 0.10, windFlutter: 0.12, rootAo: 0.28, rootColorBlend: 0.28, rootNormalBlend: 0.26,
+    baseTint: [0.66, 0.78, 0.56]
   });
   addMeshSpec("fern_b", "fern", {
     densityChannel: 1, cellSize: 0.88, maxDistance: 52, fadeStartDistance: 36,
@@ -2276,8 +2438,8 @@ async function boot(): Promise<void> {
   const initialFsr3 = query.get("fsr3") !== "0";
   const initialSse = Number(query.get("sse") ?? "2.2") || 2.2;
 
-  const rawScale = Number(query.get("scale") ?? "0.80");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.80;
+  const rawScale = Number(query.get("scale") ?? "0.90");
+  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.90;
 
   renderer = new Renderer({
     autoExposure: true,
@@ -2357,16 +2519,16 @@ async function boot(): Promise<void> {
   renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   renderer.setPhysicalClearSkyProbeSpacingMeters(300, 55);
   renderer.setVsmSettings({
-    dirtyPageBudget: 64,
-    shadowLodErrorTexels: 3.2,
+    dirtyPageBudget: 96,
+    shadowLodErrorTexels: 3.0,
     clipSelectionBias: 1.5,
-    wpoDisableDistance: 0,
+    wpoDisableDistance: 48,
     separateStaticDynamicCache: true,
-    alphaTestedShadowMaxDistance: 85,
-    alphaTestedLodErrorScale: 3.5
+    alphaTestedShadowMaxDistance: 130,
+    alphaTestedLodErrorScale: 3.2
   });
   renderer.packed_visibility_sse_threshold = initialSse;
-  renderer.packed_visibility_motion_sse_scale = 1.4;
+  renderer.packed_visibility_motion_sse_scale = 1.15;
 
   // Optional PBR debug visualization override via `?debug=base-color|shading-normal|roughness`
   const debugMode = query.get("debug");
@@ -2385,21 +2547,7 @@ async function boot(): Promise<void> {
 
   frontierMeta = meta;
   liveGrassSeed = meta.seed;
-  viewpoints = meta.viewpoints.map((vp) => {
-    if (vp.id === "hero-outpost") {
-      // Cinematic low human eye-level composition: lush ferns/boulder foreground + full watchtower rising into open sky
-      return {
-        ...vp,
-        eye: [-14.8, 4.95, 22.8] as const,
-        target: [0.2, 7.6, -5.5] as const,
-        fov: 48
-      };
-    }
-    if (vp.id === "wet-apron") {
-      return { ...vp, eye: [-7.4, 4.85, 8.6] as const };
-    }
-    return vp;
-  });
+  viewpoints = meta.viewpoints;
 
   mountPhysicalLights(meta.lightAnchors);
   setupPanel();
@@ -2462,9 +2610,9 @@ async function boot(): Promise<void> {
     await mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 135;
-    scene.impostorHysteresis = 0.16;
-    scene.minInstancePixels = 1.5;
+    scene.impostorSwitchPixels = 68;
+    scene.impostorHysteresis = 0.18;
+    scene.minInstancePixels = 2.8;
     scene.contactShadows.enabled = "auto";
   });
   if (closed) return;
@@ -2476,15 +2624,18 @@ async function boot(): Promise<void> {
     Object.entries(meta.impostorByModel).map(([k, v]) => [Number(k), v])
   );
   const terrainMatsByKey = new Map<string, StandardMaterial>();
+  let vistaDetailApplied = false;
+  let waterGraphApplied = false;
   const tryWireTerrainDetailSplat = () => {
-    if (terrainSplatApplied) return;
     const mainTerrainMat = terrainMatsByKey.get("main_terrain");
     const detMeadowMat = terrainMatsByKey.get("terrain_detail_meadow");
     const detForestMat = terrainMatsByKey.get("terrain_detail_forest");
     const detTrailMat = terrainMatsByKey.get("terrain_detail_trail");
     const detCliffMat = terrainMatsByKey.get("terrain_detail_cliff");
+    const vistaMat = terrainMatsByKey.get("vista_cascade_mountains");
+    const waterMat = terrainMatsByKey.get("mirror_lake_water");
     const needsCliff = tIdx?.detailCliff !== undefined;
-    if (mainTerrainMat && detMeadowMat && detForestMat && detTrailMat && (!needsCliff || detCliffMat)) {
+    if (!terrainSplatApplied && mainTerrainMat && detMeadowMat && detForestMat && detTrailMat && (!needsCliff || detCliffMat)) {
       terrainSplatApplied = applyTerrainDetailSplatGraph(
         mainTerrainMat,
         detMeadowMat,
@@ -2493,6 +2644,12 @@ async function boot(): Promise<void> {
         meta.terrainDetailMeans,
         detCliffMat
       );
+    }
+    if (!vistaDetailApplied && vistaMat && detCliffMat) {
+      vistaDetailApplied = applyVistaMountainsAppearance(vistaMat, detCliffMat);
+    }
+    if (!waterGraphApplied && waterMat) {
+      waterGraphApplied = applyMirrorLakeWaterAppearance(waterMat);
     }
   };
 
@@ -2512,12 +2669,16 @@ async function boot(): Promise<void> {
           else if (materialIndex === tIdx.detailForest) terrainKey = "terrain_detail_forest";
           else if (materialIndex === tIdx.detailTrail) terrainKey = "terrain_detail_trail";
           else if (materialIndex === tIdx.detailCliff) terrainKey = "terrain_detail_cliff";
+          else if (materialIndex === tIdx.vistaMountains) terrainKey = "vista_cascade_mountains";
+          else if (materialIndex === tIdx.mirrorLakeWater) terrainKey = "mirror_lake_water";
         } else if (
           mat.name === "main_terrain" ||
           mat.name === "terrain_detail_meadow" ||
           mat.name === "terrain_detail_forest" ||
           mat.name === "terrain_detail_trail" ||
-          mat.name === "terrain_detail_cliff"
+          mat.name === "terrain_detail_cliff" ||
+          mat.name === "vista_cascade_mountains" ||
+          mat.name === "mirror_lake_water"
         ) {
           terrainKey = mat.name;
         }
@@ -2538,8 +2699,8 @@ async function boot(): Promise<void> {
         mat.translucency_weight = spec?.sssWeight ?? needleTranslucencyWeight;
         mat.subsurface_power = 6.5;
         mat.subsurface_thickness = 0.30;
-        mat.wind_strength = spec?.windStrength ?? 0.44;
-        mat.wind_flutter = spec?.windFlutter ?? 0.36;
+        mat.wind_strength = spec?.windStrength ?? 0.30;
+        mat.wind_flutter = spec?.windFlutter ?? 0.16;
         foliageMaterials.add(mat);
       }
     },

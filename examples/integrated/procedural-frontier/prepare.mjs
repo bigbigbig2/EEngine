@@ -51,10 +51,16 @@ import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/sce
 import { verifyAssetRelease } from "../../../engine/tools/offline-release-verifier.mjs";
 import { fetchAllPolyHavenAssets } from "./fetch-assets.mjs";
 import {
+  CREEK_BRIDGE_SPEC,
   DEFAULT_SEED,
   GRID_RES,
   HERO_VIEWPOINTS,
+  LAKE_WATER_Y,
   PAD_Y,
+  PIER_SPEC,
+  POI_SPECS,
+  POWERLINE_CORRIDORS,
+  SAMPLED_CREEK,
   UTILITY_POLE_SPOTS,
   WORLD_ORIGIN,
   WORLD_SIZE,
@@ -360,53 +366,75 @@ function buildNormalMipChainCpu(rgba, width, height) {
   return levels;
 }
 
-// Canonical SpeedTree & woodland foliage PBR material classifier (1:1 parity across glTF, Impostor baker & runtime!)
+// Canonical Conifer + SpeedTree & woodland foliage PBR material classifier (1:1 parity across glTF, Impostor baker & runtime!)
 function resolveFoliageMaterialSpec(matName) {
   const low = (matName ?? "").toLowerCase();
   const isLeafOrCard = low.includes("leaf") || low.includes("leaves") || low.includes("cards");
   const isFlower = low.includes("flower");
+  if (low === "ph_fir_tall_a_twig") {
+    return {
+      alphaCutoff: 0.34,
+      baseColorFactor: [0.46, 0.58, 0.42, 1.0],
+      roughnessFactor: 0.62,
+      sssColor: [0.18, 0.38, 0.10],
+      sssWeight: 0.34,
+      windStrength: 0.28,
+      windFlutter: 0.14
+    };
+  }
+  if (low === "ph_pine_tall_c_twig") {
+    return {
+      alphaCutoff: 0.34,
+      baseColorFactor: [0.42, 0.54, 0.38, 1.0],
+      roughnessFactor: 0.62,
+      sssColor: [0.18, 0.36, 0.09],
+      sssWeight: 0.34,
+      windStrength: 0.30,
+      windFlutter: 0.15
+    };
+  }
   if (low.startsWith("st_white_oak_") && isLeafOrCard) {
     return {
       alphaCutoff: 0.34,
-      baseColorFactor: [0.84, 0.90, 0.82, 1.0],
-      roughnessFactor: 0.58,
-      sssColor: [0.30, 0.56, 0.12],
-      sssWeight: 0.44,
-      windStrength: 0.44,
-      windFlutter: 0.36
+      baseColorFactor: [0.52, 0.64, 0.46, 1.0],
+      roughnessFactor: 0.60,
+      sssColor: [0.22, 0.44, 0.10],
+      sssWeight: 0.36,
+      windStrength: 0.30,
+      windFlutter: 0.16
     };
   }
   if (low.startsWith("st_european_linden_") && isLeafOrCard) {
     return {
       alphaCutoff: 0.34,
-      baseColorFactor: [0.60, 0.70, 0.58, 1.0],
-      roughnessFactor: 0.58,
-      sssColor: [0.32, 0.56, 0.12],
-      sssWeight: 0.44,
-      windStrength: 0.46,
-      windFlutter: 0.38
+      baseColorFactor: [0.42, 0.54, 0.38, 1.0],
+      roughnessFactor: 0.60,
+      sssColor: [0.20, 0.40, 0.10],
+      sssWeight: 0.36,
+      windStrength: 0.32,
+      windFlutter: 0.16
     };
   }
   if (low.startsWith("st_red_maple_") && isLeafOrCard) {
     return {
       alphaCutoff: 0.34,
-      baseColorFactor: [0.62, 0.72, 0.58, 1.0],
-      roughnessFactor: 0.58,
-      sssColor: [0.30, 0.56, 0.12],
-      sssWeight: 0.44,
-      windStrength: 0.48,
-      windFlutter: 0.40
+      baseColorFactor: [0.86, 0.45, 0.22, 1.0],
+      roughnessFactor: 0.56,
+      sssColor: [0.64, 0.30, 0.10],
+      sssWeight: 0.42,
+      windStrength: 0.32,
+      windFlutter: 0.18
     };
   }
   if (low.startsWith("st_japanese_maple_") && isLeafOrCard) {
     return {
       alphaCutoff: 0.34,
-      baseColorFactor: [0.92, 0.68, 0.56, 1.0],
+      baseColorFactor: [0.84, 0.30, 0.19, 1.0],
       roughnessFactor: 0.54,
-      sssColor: [0.62, 0.28, 0.12],
-      sssWeight: 0.48,
-      windStrength: 0.42,
-      windFlutter: 0.38
+      sssColor: [0.66, 0.20, 0.10],
+      sssWeight: 0.44,
+      windStrength: 0.30,
+      windFlutter: 0.17
     };
   }
   if (low.startsWith("st_azalea_") && isFlower) {
@@ -416,8 +444,8 @@ function resolveFoliageMaterialSpec(matName) {
       roughnessFactor: 0.66,
       sssColor: [0.92, 0.42, 0.55],
       sssWeight: 0.52,
-      windStrength: 0.24,
-      windFlutter: 0.32
+      windStrength: 0.18,
+      windFlutter: 0.16
     };
   }
   if (low.startsWith("st_azalea_") && isLeafOrCard) {
@@ -427,8 +455,8 @@ function resolveFoliageMaterialSpec(matName) {
       roughnessFactor: 0.52,
       sssColor: [0.30, 0.58, 0.12],
       sssWeight: 0.44,
-      windStrength: 0.24,
-      windFlutter: 0.30
+      windStrength: 0.18,
+      windFlutter: 0.15
     };
   }
   if (low.includes("shrub_02")) {
@@ -438,18 +466,262 @@ function resolveFoliageMaterialSpec(matName) {
       roughnessFactor: 0.68,
       sssColor: [0.32, 0.58, 0.14],
       sssWeight: 0.42,
-      windStrength: 0.26,
-      windFlutter: 0.28
+      windStrength: 0.18,
+      windFlutter: 0.14
     };
   }
   return null;
 }
 
+/**
+ * Exact glTF Y-Up quaternion matching Blender `Euler((pitch, -roll, yaw), "XYZ")` with `export_yup=True`:
+ *   q = qY(yaw) * qZ(roll) * qX(pitch).
+ */
+function eulerYawPitchRollToGlTFQuat(yaw, pitch, roll) {
+  const cy = Math.cos(yaw * 0.5), sy = Math.sin(yaw * 0.5);
+  const cp = Math.cos(pitch * 0.5), sp = Math.sin(pitch * 0.5);
+  const cr = Math.cos(roll * 0.5), sr = Math.sin(roll * 0.5);
+  // qY(yaw) * qZ(roll)
+  const yzW = cy * cr;
+  const yzX = sy * sr;
+  const yzY = sy * cr;
+  const yzZ = cy * sr;
+  // (qY * qZ) * qX(pitch)
+  const w = yzW * cp - yzX * sp;
+  const x = yzW * sp + yzX * cp;
+  const y = yzY * cp + yzZ * sp;
+  const z = yzZ * cp - yzY * sp;
+  const inv = 1 / Math.max(1e-8, Math.hypot(x, y, z, w));
+  return [x * inv, y * inv, z * inv, w * inv];
+}
+
 // ---------------------------------------------------------------------------
-// GLB Patcher + Resident Texture Normalizer (stamps alphaMode, Castano foliage
-// extras, strips KHR_materials_transmission, and caps non-SVT textures to 1K 8-bit)
+// Procedural Tileable Water Ripple Normal + Eroded Cascade Vista Mountain PBR Maps
 // ---------------------------------------------------------------------------
-async function patchGlbMaterials(rawGlbBuf) {
+async function generateWaterNormalPng(outPath, size = 512) {
+  const height = new Float32Array(size * size);
+  // Tileable multi-octave gentle alpine lake wind ripples (period = integer cycles over 2*pi!)
+  const waves = [
+    [3, 2, 0.34, 0.4],
+    [-5, 3, 0.26, 1.9],
+    [7, -6, 0.20, 3.1],
+    [11, 9, 0.14, 0.7],
+    [-14, 11, 0.10, 2.5],
+    [19, -15, 0.07, 4.2],
+    [27, 23, 0.045, 1.1]
+  ];
+  const twoPi = Math.PI * 2;
+  for (let y = 0; y < size; y++) {
+    const v = (y / size) * twoPi;
+    for (let x = 0; x < size; x++) {
+      const u = (x / size) * twoPi;
+      let h = 0;
+      for (const [fx, fy, amp, ph] of waves) {
+        h += Math.sin(u * fx + v * fy + ph) * amp;
+      }
+      height[y * size + x] = h;
+    }
+  }
+  const rgba = new Uint8Array(size * size * 4);
+  const strength = 0.13; // Calm silk-glass alpine ripples eliminating sub-pixel SSSR firefly sparkle!
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) & (size - 1);
+    const yp = (y + 1) & (size - 1);
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) & (size - 1);
+      const xp = (x + 1) & (size - 1);
+      const dx = (height[y * size + xp] - height[y * size + xm]) * strength;
+      const dy = (height[yp * size + x] - height[ym * size + x]) * strength;
+      const inv = 1 / Math.hypot(-dx, -dy, 1);
+      const o = (y * size + x) * 4;
+      rgba[o] = Math.round((-dx * inv * 0.5 + 0.5) * 255);
+      rgba[o + 1] = Math.round((-dy * inv * 0.5 + 0.5) * 255);
+      rgba[o + 2] = Math.round((inv * 0.5 + 0.5) * 255);
+      rgba[o + 3] = 255;
+    }
+  }
+  const png = await sharp(Buffer.from(rgba), { raw: { width: size, height: size, channels: 4 } })
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+  await atomicWrite(outPath, png);
+  return outPath;
+}
+
+/**
+ * Bakes a 1024x1024 Beer-Lambert depth-absorption & shoreline micro-foam albedo map directly from
+ * Mirror Lake's exact eroded bathymetry (`x in [52, 325], z in [-295, -25]`).
+ */
+async function generateLakeWaterAlbedoPng(outPath, terrain, size = 1024) {
+  const rgba = new Uint8Array(size * size * 4);
+  const x0 = 52.0;
+  const x1 = 325.0;
+  const z0 = -295.0;
+  const z1 = -25.0;
+  const ss = (a, b, v) => {
+    const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  for (let py = 0; py < size; py++) {
+    const vz = (py + 0.5) / size;
+    const wz = z0 + (z1 - z0) * vz;
+    for (let px = 0; px < size; px++) {
+      const vx = (px + 0.5) / size;
+      const wx = x0 + (x1 - x0) * vx;
+      const sf = terrain.sampleSurface(wx, wz);
+      const depth = Math.max(0, LAKE_WATER_Y - sf.y);
+
+      // Beer-Lambert shallow-pebble -> mid glacial teal -> deep Cascade ink-emerald absorption
+      const tMid = 1.0 - Math.exp(-depth * 0.72);
+      const tDeep = 1.0 - Math.exp(-depth * 0.28);
+      // Shallow mossy river stone bed subtly showing through clear alpine water
+      let r = 0.030 * (1.0 - tMid) + 0.014 * tMid;
+      let g = 0.044 * (1.0 - tMid) + 0.036 * tMid;
+      let b = 0.034 * (1.0 - tMid) + 0.032 * tMid;
+      r = r * (1.0 - tDeep) + 0.004 * tDeep;
+      g = g * (1.0 - tDeep) + 0.015 * tDeep;
+      b = b * (1.0 - tDeep) + 0.018 * tDeep;
+
+      // Delicate organic shoreline lapping foam ring (strictly in 0.02m..0.38m shallows)
+      const foamWave =
+        0.5 +
+        0.28 * Math.sin(wx * 0.85 + wz * 0.62) * Math.cos(wx * 0.43 - wz * 0.91) +
+        0.22 * Math.sin(wx * 1.9 - wz * 1.6);
+      const shoreBand = ss(0.38, 0.04, depth) * ss(0.0, 0.02, depth + 0.015);
+      const foam = shoreBand * ss(0.32, 0.78, foamWave) * 0.24;
+      r = r * (1.0 - foam) + 0.26 * foam;
+      g = g * (1.0 - foam) + 0.30 * foam;
+      b = b * (1.0 - foam) + 0.31 * foam;
+
+      const o = (py * size + px) * 4;
+      rgba[o] = linearToSrgbU8(r);
+      rgba[o + 1] = linearToSrgbU8(g);
+      rgba[o + 2] = linearToSrgbU8(b);
+      rgba[o + 3] = 255;
+    }
+  }
+  const png = await sharp(Buffer.from(rgba), { raw: { width: size, height: size, channels: 4 } })
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+  await atomicWrite(outPath, png);
+  return outPath;
+}
+
+async function generateVistaMountainMaps(albedoOut, normalOut, rockTile, forestTile, size = 1024) {
+  const hash2 = (ix, iz) => {
+    const v = Math.sin(ix * 127.1 + iz * 311.7) * 43758.5453123;
+    return v - Math.floor(v);
+  };
+  const vnoise = (x, z) => {
+    const ix = Math.floor(x), iz = Math.floor(z);
+    const fx = x - ix, fz = z - iz;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uz = fz * fz * (3 - 2 * fz);
+    const a = hash2(ix, iz), b = hash2(ix + 1, iz), c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+    return (a * (1 - ux) + b * ux) * (1 - uz) + (c * (1 - ux) + d * ux) * uz;
+  };
+  const ridgedPeaks = (x, z) => {
+    let amp = 1.0, freq = 0.00145, total = 0, norm = 0, wt = 1.0;
+    for (let i = 0; i < 5; i++) {
+      let n = 1.0 - Math.abs(vnoise(x * freq + 17.3, z * freq - 9.1) * 2.0 - 1.0);
+      n = n * n * wt;
+      wt = Math.max(0.18, Math.min(1.0, n * 1.9));
+      total += n * amp;
+      norm += amp;
+      freq *= 2.07;
+      amp *= 0.48;
+    }
+    return total / norm;
+  };
+
+  const heights = new Float32Array(size * size);
+  const ridges = new Float32Array(size * size);
+  for (let py = 0; py < size; py++) {
+    const wz = -2048.0 + ((py + 0.5) / size) * 4096.0;
+    for (let px = 0; px < size; px++) {
+      const wx = -2048.0 + ((px + 0.5) / size) * 4096.0;
+      const r = Math.hypot(wx, wz);
+      const ang = Math.atan2(wz, wx);
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const northW = Math.max(0, Math.min(1, (-sa + 0.35) / 1.15));
+      const eastW = Math.max(0, Math.min(1, (ca + 0.20) / 1.10));
+      const westW = Math.max(0, Math.min(1, (-ca + 0.15) / 1.10));
+      const rangeEnv = 0.28 + 0.72 * Math.max(northW * 1.08, eastW * 0.88, westW * 0.82);
+      const tr = Math.max(0, Math.min(1, (r - 500) / 1450));
+      const rise = Math.sin(Math.min(1, tr * 1.18) * Math.PI * 0.78);
+      const ridge = ridgedPeaks(wx, wz);
+      const gully = 1.0 - 0.22 * Math.abs(Math.sin(ang * 19.0 + ridge * 6.5));
+      const fineCrag = vnoise(wx * 0.018, wz * 0.018) * 14.0 + vnoise(wx * 0.048, wz * 0.048) * 5.0;
+      const h = (65.0 + 365.0 * Math.pow(ridge, 1.35) * gully) * rangeEnv * rise + fineCrag;
+      heights[py * size + px] = h;
+      ridges[py * size + px] = ridge;
+    }
+  }
+
+  const albRgba = new Uint8Array(size * size * 4);
+  const nrmRgba = new Uint8Array(size * size * 4);
+  const meterPerPx = 4096.0 / size;
+  for (let py = 0; py < size; py++) {
+    const ym = Math.max(0, py - 1), yp = Math.min(size - 1, py + 1);
+    const ty = ((py * 7) & 511) * 512;
+    for (let px = 0; px < size; px++) {
+      const xm = Math.max(0, px - 1), xp = Math.min(size - 1, px + 1);
+      const idx = py * size + px;
+      const h = heights[idx];
+      const dhdx = (heights[py * size + xp] - heights[py * size + xm]) / (2 * meterPerPx);
+      const dhdz = (heights[yp * size + px] - heights[ym * size + px]) / (2 * meterPerPx);
+      const nScale = 2.6;
+      const inv = 1 / Math.hypot(-dhdx * nScale, -dhdz * nScale, 1);
+      const slope = 1.0 - 1.0 / Math.hypot(dhdx, dhdz, 1);
+
+      const tIdx = (ty + ((px * 7) & 511)) * 4;
+      const rR = srgbToLinear(rockTile[tIdx]) * 0.62;
+      const rG = srgbToLinear(rockTile[tIdx + 1]) * 0.65;
+      const rB = srgbToLinear(rockTile[tIdx + 2]) * 0.72;
+      // Deep Pacific Northwest distant conifer green (matches real SpeedTree forest at 512m seam!)
+      const fR = srgbToLinear(forestTile[tIdx]) * 0.24;
+      const fG = srgbToLinear(forestTile[tIdx + 1]) * 0.36;
+      const fB = srgbToLinear(forestTile[tIdx + 2]) * 0.22;
+
+      const treeLine = Math.max(0, Math.min(1, (165.0 - h) / 72.0)) * Math.max(0, Math.min(1, (0.34 - slope) / 0.16));
+      // Crisp wind-scoured Cascade glacier snow streaks ONLY on high alpine ridges & crevices (never blurred frosting!)
+      const snowAlt = Math.max(0, Math.min(1, (h - 170.0) / 78.0));
+      const snowSlope = Math.max(0, Math.min(1, (0.42 - slope) / 0.20));
+      const snowBreakup = vnoise(px * 0.085, py * 0.085) * 0.65 + vnoise(px * 0.22, py * 0.22) * 0.35;
+      const snowMask = Math.max(0, Math.min(1, snowAlt * snowSlope * (0.55 + 0.85 * snowBreakup)));
+
+      let r = rR * (1 - treeLine) + fR * treeLine;
+      let g = rG * (1 - treeLine) + fG * treeLine;
+      let b = rB * (1 - treeLine) + fB * treeLine;
+      // Blend crisp cool alpine snow streaks into slate-granite ridges
+      r = r * (1 - snowMask) + 0.66 * snowMask;
+      g = g * (1 - snowMask) + 0.72 * snowMask;
+      b = b * (1 - snowMask) + 0.80 * snowMask;
+
+      const o = idx * 4;
+      albRgba[o] = linearToSrgbU8(r);
+      albRgba[o + 1] = linearToSrgbU8(g);
+      albRgba[o + 2] = linearToSrgbU8(b);
+      albRgba[o + 3] = 255;
+
+      nrmRgba[o] = Math.round((-dhdx * nScale * inv * 0.5 + 0.5) * 255);
+      nrmRgba[o + 1] = Math.round((dhdz * nScale * inv * 0.5 + 0.5) * 255);
+      nrmRgba[o + 2] = Math.round((inv * 0.5 + 0.5) * 255);
+      nrmRgba[o + 3] = 255;
+    }
+  }
+
+  const [albPng, nrmPng] = await Promise.all([
+    sharp(Buffer.from(albRgba), { raw: { width: size, height: size, channels: 4 } }).png({ compressionLevel: 6 }).toBuffer(),
+    sharp(Buffer.from(nrmRgba), { raw: { width: size, height: size, channels: 4 } }).png({ compressionLevel: 6 }).toBuffer()
+  ]);
+  await Promise.all([atomicWrite(albedoOut, albPng), atomicWrite(normalOut, nrmPng)]);
+  return { albedoOut, normalOut };
+}
+
+// ---------------------------------------------------------------------------
+// GLB Patcher + Binary EXT_mesh_gpu_instancing Injector + Resident Texture Normalizer
+// ---------------------------------------------------------------------------
+async function patchGlbMaterials(rawGlbBuf, scatter = null) {
   const magic = rawGlbBuf.readUInt32LE(0);
   assert.equal(magic, 0x46546c67, "Invalid GLB magic");
   const jsonLen = rawGlbBuf.readUInt32LE(12);
@@ -490,8 +762,11 @@ async function patchGlbMaterials(rawGlbBuf) {
     const foliageSpec = resolveFoliageMaterialSpec(mat.name);
     const isChainlink = low.includes("modular_chainlink_fence_wire");
     const hasEmissive = Array.isArray(mat.emissiveFactor) && mat.emissiveFactor.some((v) => v > 0.05);
-    // Only the shared architectural factory window glazing uses BLEND OIT; tiny equipment meter covers stay OPAQUE!
-    const isWindowGlass = !hasEmissive && low.includes("modular_factory_facade_windows_glass");
+    // Shared architectural window glazing (factory + urban lodge) uses BLEND OIT; tiny equipment meter covers stay OPAQUE!
+    const isWindowGlass =
+      !hasEmissive &&
+      (low.includes("modular_factory_facade_windows_glass") ||
+        (low.includes("modular_urban_apartments_facade") && low.includes("glass")));
 
     if (foliageSpec) {
       mat.alphaMode = "MASK";
@@ -530,8 +805,22 @@ async function patchGlbMaterials(rawGlbBuf) {
     } else {
       mat.alphaMode = "OPAQUE";
       const needsTwoSided =
-        low === "main_terrain" || low.includes("covered_car") || low.includes("crate_cloth");
+        low === "main_terrain" ||
+        low === "vista_cascade_mountains" ||
+        low.includes("covered_car") ||
+        low.includes("crate_cloth");
       mat.doubleSided = needsTwoSided;
+
+      // Harmonize warm orange shoreline/woodland boulders into cool dark mossy Cascade basalt!
+      if (low.includes("rock_moss_set_01") || low.includes("boulder_01")) {
+        mat.pbrMetallicRoughness = mat.pbrMetallicRoughness ?? {};
+        mat.pbrMetallicRoughness.baseColorFactor = [0.64, 0.68, 0.66, 1.0];
+      }
+      // Tone down bright orange urban stucco on Maple Hollow Ranger Lodge into weathered PNW dark russet-cedar!
+      if (low.includes("modular_urban_apartments_facade") && !low.includes("glass")) {
+        mat.pbrMetallicRoughness = mat.pbrMetallicRoughness ?? {};
+        mat.pbrMetallicRoughness.baseColorFactor = [0.58, 0.47, 0.40, 1.0];
+      }
     }
   }
 
@@ -543,11 +832,11 @@ async function patchGlbMaterials(rawGlbBuf) {
 
   // 3. Classify every image by semantic role & screen-coverage tier (1024 / 512 / 256 power-of-two only -> <= 3 banks!)
   const HERO_RE =
-    /modular_factory_facade|outpost_asphalt|outpost_concrete|outpost_corrugated|terrain_detail|st_white_oak|st_european_linden|st_japanese_maple|st_red_maple|st_azalea|coastal_cliff|rock_face|rock_moss|boulder_01|chainlink_wire/i;
+    /modular_factory_facade|modular_urban_apartments_facade|modular_wooden_pier|modular_fort_01|outpost_asphalt|outpost_concrete|outpost_corrugated|terrain_detail|ph_fir_tall|ph_pine_tall|st_white_oak|st_european_linden|st_japanese_maple|st_red_maple|st_azalea|coast_line|mountainside|coastal_cliff|rock_face|rock_moss|boulder_01|chainlink_wire|vista_cascade_mountains|mirror_lake_water|glacial_creek_water/i;
   const HERO_NORMAL_1K_RE =
-    /modular_factory_facade|outpost_asphalt|terrain_detail|rock_moss|boulder_01|st_(white_oak|european_linden|japanese_maple|red_maple|azalea).*(leaf|leaves|cards|flower)/i;
+    /modular_factory_facade|modular_urban_apartments_facade|modular_wooden_pier|modular_fort_01|outpost_asphalt|terrain_detail|rock_moss|boulder_01|vista_cascade_mountains|ph_(fir_tall_a|pine_tall_c)_twig|st_(white_oak|european_linden|japanese_maple|red_maple|azalea).*(leaf|leaves|cards|flower)/i;
   const MEDIUM_RE =
-    /outpost_steel|outpost_metal_grate|covered_car|overhead_crane|fire_escape|portable_generator|compressor|shrub_02|dead_tree|tree_stump|root_cluster|barrier|electricity_poles/i;
+    /outpost_steel|outpost_metal_grate|covered_car|overhead_crane|fire_escape|portable_generator|compressor|shrub_02|dead_tree|tree_stump|root_cluster|barrier|electricity_poles|wooden_lantern|wooden_barrel|wooden_crate|wooden_picnic|lifebuoy|barrel_stove|street_lamp|large_iron_gate/i;
 
   const imgTargetDim = new Map();
   const imgIsLinear = new Map();
@@ -577,9 +866,9 @@ async function patchGlbMaterials(rawGlbBuf) {
     const isMasked = mat.alphaMode === "MASK";
 
     if (low === "main_terrain") {
-      registerImgUsage(bcIdx, 512, false, false);
-      registerImgUsage(mrIdx, 256, true, false);
-      registerImgUsage(ocIdx, 256, true, false);
+      registerImgUsage(bcIdx, 1024, false, false);
+      registerImgUsage(mrIdx, 512, true, false);
+      registerImgUsage(ocIdx, 512, true, false);
       continue;
     }
     const isHero = HERO_RE.test(name);
@@ -700,6 +989,110 @@ async function patchGlbMaterials(rawGlbBuf) {
       tex.source = oldImgToNewImg.get(tex.source);
     }
   }
+  // 5. Inject binary EXT_mesh_gpu_instancing onto all `gpu_inst_anchor_*` scatter prototype nodes!
+  let gpuInstancedTotal = 0;
+  let gpuInstancedNodes = 0;
+  if (scatter && Array.isArray(doc.nodes)) {
+    const groups = new Map();
+    const pushInst = (anchorName, pl) => {
+      let arr = groups.get(anchorName);
+      if (!arr) {
+        arr = [];
+        groups.set(anchorName, arr);
+      }
+      arr.push(pl);
+    };
+    for (const pl of scatter.trees ?? []) {
+      pushInst(`gpu_inst_anchor_tree_trk_${pl.proto}`, pl);
+      pushInst(`gpu_inst_anchor_tree_cnp_${pl.proto}`, pl);
+    }
+    for (const pl of scatter.shrubs ?? []) pushInst(`gpu_inst_anchor_shrub_${pl.proto}`, pl);
+    for (const pl of scatter.boulders ?? []) pushInst(`gpu_inst_anchor_boulder_${pl.proto}`, pl);
+    for (const pl of scatter.shoreRocks ?? []) pushInst(`gpu_inst_anchor_shore_${pl.proto}`, pl);
+    for (const pl of scatter.cliffs ?? []) pushInst(`gpu_inst_anchor_cliff_${pl.proto}`, pl);
+    for (const pl of scatter.deadwood ?? []) pushInst(`gpu_inst_anchor_deadwood_${pl.proto}`, pl);
+
+    const dropNodeIndices = new Set();
+    doc.accessors = doc.accessors ?? [];
+
+    for (let ni = 0; ni < doc.nodes.length; ni++) {
+      const node = doc.nodes[ni];
+      const name = node?.name ?? "";
+      if (!name.startsWith("gpu_inst_anchor_")) continue;
+      const list = groups.get(name);
+      if (!list || list.length === 0) {
+        dropNodeIndices.add(ni);
+        continue;
+      }
+      const n = list.length;
+      const tArr = new Float32Array(n * 3);
+      const rArr = new Float32Array(n * 4);
+      const sArr = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        const p = list[i];
+        tArr[i * 3] = p.x;
+        tArr[i * 3 + 1] = p.y;
+        tArr[i * 3 + 2] = p.z;
+        const q = eulerYawPitchRollToGlTFQuat(p.yaw ?? 0, p.pitch ?? 0, p.roll ?? 0);
+        rArr[i * 4] = q[0];
+        rArr[i * 4 + 1] = q[1];
+        rArr[i * 4 + 2] = q[2];
+        rArr[i * 4 + 3] = q[3];
+        const sc = p.scale ?? 1;
+        sArr[i * 3] = sc;
+        sArr[i * 3 + 1] = sc;
+        sArr[i * 3 + 2] = sc;
+      }
+
+      const appendAccessor = (f32, typeStr) => {
+        const s = newCollector.append(f32, 4);
+        const bvIdx = newBufferViews.length;
+        newBufferViews.push({ buffer: 0, byteOffset: s.offset, byteLength: s.bytes });
+        const accIdx = doc.accessors.length;
+        doc.accessors.push({
+          bufferView: bvIdx,
+          componentType: 5126,
+          count: n,
+          type: typeStr
+        });
+        return accIdx;
+      };
+
+      const tAcc = appendAccessor(tArr, "VEC3");
+      const rAcc = appendAccessor(rArr, "VEC4");
+      const sAcc = appendAccessor(sArr, "VEC3");
+
+      delete node.matrix;
+      node.translation = [0, 0, 0];
+      node.rotation = [0, 0, 0, 1];
+      node.scale = [1, 1, 1];
+      node.extensions = {
+        ...(node.extensions ?? {}),
+        EXT_mesh_gpu_instancing: {
+          attributes: {
+            TRANSLATION: tAcc,
+            ROTATION: rAcc,
+            SCALE: sAcc
+          }
+        }
+      };
+      gpuInstancedTotal += n;
+      gpuInstancedNodes++;
+    }
+
+    if (dropNodeIndices.size > 0) {
+      for (const sc of doc.scenes ?? []) {
+        if (Array.isArray(sc.nodes)) sc.nodes = sc.nodes.filter((i) => !dropNodeIndices.has(i));
+      }
+      for (const nd of doc.nodes) {
+        if (Array.isArray(nd.children)) nd.children = nd.children.filter((i) => !dropNodeIndices.has(i));
+      }
+    }
+    if (gpuInstancedNodes > 0) {
+      doc.extensionsUsed = [...new Set([...(doc.extensionsUsed ?? []), "EXT_mesh_gpu_instancing"])];
+    }
+  }
+
   doc.images = dedupImages;
   doc.bufferViews = newBufferViews;
   doc.buffers = [{ byteLength: newCollector.byteLength }];
@@ -728,7 +1121,14 @@ async function patchGlbMaterials(rawGlbBuf) {
 
   return {
     doc,
-    patchedInfo: { ...patchedInfo, resizedCount, dedupedCount, uniqueImages: dedupImages.length },
+    patchedInfo: {
+      ...patchedInfo,
+      resizedCount,
+      dedupedCount,
+      uniqueImages: dedupImages.length,
+      gpuInstancedNodes,
+      gpuInstancedTotal
+    },
     glbBytes: Buffer.concat([header, jHdr, jsonBytes, bHdr, binPadded])
   };
 }
@@ -787,9 +1187,9 @@ async function main() {
     computeLinearMeanRgb(tTex.bicolour_gravel.maps.diffuse)
   ]);
 
-  const MACRO_RES = 512; // Resident 512x512 macro biome modulation + 52x-64x 1K detail splat = zero SVT overhead!
+  const MACRO_RES = 1024; // Crisp 1.0m/texel macro Pacific Northwest biome + canopy AO + erosion gully albedo across 1,024m!
   const macroRgba = new Uint8Array(MACRO_RES * MACRO_RES * 4);
-  const SPLAT_RES = 256;
+  const SPLAT_RES = 512; // 2.0m/texel biome splat & GroundCover root albedo!
   const splatRgba = new Uint8Array(SPLAT_RES * SPLAT_RES * 4);
   const rootAlbRgba = new Uint8Array(SPLAT_RES * SPLAT_RES * 4);
 
@@ -806,28 +1206,35 @@ async function main() {
       ((terrain.regions[o00 + c] * (1 - tx) + terrain.regions[o10 + c] * tx) * (1 - tz) +
         (terrain.regions[o01 + c] * (1 - tx) + terrain.regions[o11 + c] * tx) * tz) /
       255;
-    return [ch(0), ch(1), ch(2), ch(3)]; // gravel, forest, rock, meadow
+    const gIdx = iz * GRID_RES + ix;
+    const hVal =
+      (terrain.heights[gIdx] * (1 - tx) + terrain.heights[gIdx + 1] * tx) * (1 - tz) +
+      (terrain.heights[gIdx + GRID_RES] * (1 - tx) + terrain.heights[gIdx + GRID_RES + 1] * tx) * tz;
+    const eroVal = terrain.erosionAccum ? terrain.erosionAccum[gIdx] : 0;
+    return [ch(0), ch(1), ch(2), ch(3), hVal, eroVal]; // gravel, forest, rock, meadow, height, erosion
   };
 
-  // Bake soft broadleaf SpeedTree canopy ambient-occlusion shadows directly into the woodland floor!
+  // Bake deep, interlocking broadleaf SpeedTree canopy ambient-occlusion shadows into the woodland floor!
   const canopyShadow = new Float32Array(MACRO_RES * MACRO_RES);
   canopyShadow.fill(1.0);
   const TREE_AO_RADII = {
-    st_white_oak: 6.4,
-    st_european_linden: 4.6,
-    st_red_maple: 3.8,
-    st_japanese_maple: 3.4
+    ph_fir_tall_a: 6.2,
+    ph_pine_tall_c: 6.6,
+    st_white_oak: 7.4,
+    st_european_linden: 5.5,
+    st_red_maple: 4.5,
+    st_japanese_maple: 3.9
   };
   for (const tr of scatter.trees) {
     const cx = ((tr.x - WORLD_ORIGIN) / WORLD_SIZE) * MACRO_RES;
     const cz = ((tr.z - WORLD_ORIGIN) / WORLD_SIZE) * MACRO_RES;
-    const radM = (TREE_AO_RADII[tr.proto] ?? (tr.isTall ? 4.8 : 3.4)) * tr.scale;
-    const radPx = (radM / WORLD_SIZE) * MACRO_RES;
+    const radM = (TREE_AO_RADII[tr.proto] ?? (tr.isTall ? 5.6 : 4.0)) * tr.scale;
+    const radPx = Math.max(1.2, (radM / WORLD_SIZE) * MACRO_RES);
     const x0 = Math.max(0, Math.floor(cx - radPx));
     const x1 = Math.min(MACRO_RES - 1, Math.ceil(cx + radPx));
     const z0 = Math.max(0, Math.floor(cz - radPx));
     const z1 = Math.min(MACRO_RES - 1, Math.ceil(cz + radPx));
-    const strength = tr.proto === "st_white_oak" ? 0.38 : 0.32;
+    const strength = tr.proto === "st_white_oak" ? 0.44 : 0.36;
     for (let pz = z0; pz <= z1; pz++) {
       const dz = (pz + 0.5 - cz) / radPx;
       for (let px = x0; px <= x1; px++) {
@@ -843,34 +1250,50 @@ async function main() {
 
   for (let y = 0; y < MACRO_RES; y++) {
     const vz = (y + 0.5) / MACRO_RES;
-    const ty = ((y * 3) & 511) * 512;
+    const wz = WORLD_ORIGIN + vz * WORLD_SIZE;
+    const ty = ((y * 5) & 511) * 512;
     for (let x = 0; x < MACRO_RES; x++) {
       const vx = (x + 0.5) / MACRO_RES;
-      const [wG, wF, wR, wM] = sampleRegions(vx, vz);
-      const tIdx = (ty + ((x * 3) & 511)) * 4;
-      // Ground-truth Pacific Northwest damp pine-needle humus + mossy turf + dark basalt gravel/cliff
-      // (eliminates washed-out yellow desert-sand hillside tone!).
-      const fR = srgbToLinear(forestTile[tIdx]) * 0.58;
-      const fG = srgbToLinear(forestTile[tIdx + 1]) * 0.64;
-      const fB = srgbToLinear(forestTile[tIdx + 2]) * 0.50;
-      const mR = srgbToLinear(meadowTile[tIdx]) * 0.56;
-      const mG = srgbToLinear(meadowTile[tIdx + 1]) * 0.78;
-      const mB = srgbToLinear(meadowTile[tIdx + 2]) * 0.52;
-      const gR = srgbToLinear(gravelTile[tIdx]) * 0.76;
-      const gG = srgbToLinear(gravelTile[tIdx + 1]) * 0.76;
-      const gB = srgbToLinear(gravelTile[tIdx + 2]) * 0.74;
-      const rR = srgbToLinear(rockTile[tIdx]) * 0.72;
-      const rG = srgbToLinear(rockTile[tIdx + 1]) * 0.74;
-      const rB = srgbToLinear(rockTile[tIdx + 2]) * 0.78;
+      const wx = WORLD_ORIGIN + vx * WORLD_SIZE;
+      const [wG, wF, wR, wM, hVal, eroVal] = sampleRegions(vx, vz);
+      const tIdx = (ty + ((x * 5) & 511)) * 4;
+      // Rich deep Pacific Northwest damp mossy pine-humus + emerald meadow turf + dark wet basalt rock!
+      // (ZERO light beige/yellow desert slopes — interlocking forest floors read dark, rich & grounded!)
+      const fR = srgbToLinear(forestTile[tIdx]) * 0.46;
+      const fG = srgbToLinear(forestTile[tIdx + 1]) * 0.54;
+      const fB = srgbToLinear(forestTile[tIdx + 2]) * 0.38;
+      const mR = srgbToLinear(meadowTile[tIdx]) * 0.44;
+      const mG = srgbToLinear(meadowTile[tIdx + 1]) * 0.68;
+      const mB = srgbToLinear(meadowTile[tIdx + 2]) * 0.40;
+      const gR = srgbToLinear(gravelTile[tIdx]) * 0.62;
+      const gG = srgbToLinear(gravelTile[tIdx + 1]) * 0.62;
+      const gB = srgbToLinear(gravelTile[tIdx + 2]) * 0.60;
+      const rR = srgbToLinear(rockTile[tIdx]) * 0.58;
+      const rG = srgbToLinear(rockTile[tIdx + 1]) * 0.61;
+      const rB = srgbToLinear(rockTile[tIdx + 2]) * 0.66;
 
-      const r = gR * wG + fR * wF + rR * wR + mR * wM;
-      const g = gG * wG + fG * wF + rG * wR + mG * wM;
-      const b = gB * wG + fB * wF + rB * wR + mB * wM;
+      let r = gR * wG + fR * wF + rR * wR + mR * wM;
+      let g = gG * wG + fG * wF + rG * wR + mG * wM;
+      let b = gB * wG + fB * wF + rB * wR + mB * wM;
 
-      // Combine natural canopy ground-shadow AO + organic macro forest-floor tonal breakup
-      const treeAo = Math.max(0.46, canopyShadow[y * MACRO_RES + x]);
-      const macroVar = 0.88 + 0.14 * Math.sin(vx * 19.0 + vz * 11.0) * Math.cos(vz * 17.0 - vx * 9.0);
-      const shade = treeAo * macroVar;
+      // Rich russet autumn fallen-leaf carpet specifically under Maple Hollow!
+      const dMaple = Math.hypot(wx - -165, wz - 98);
+      const mapleLeaf = Math.max(0, 1 - dMaple / 145) * wF * 0.48;
+      r = r * (1 - mapleLeaf) + 0.135 * mapleLeaf;
+      g = g * (1 - mapleLeaf) + 0.056 * mapleLeaf;
+      b = b * (1 - mapleLeaf) + 0.024 * mapleLeaf;
+
+      // Wet dark shoreline river-basalt stones & damp lakebed mud near Mirror Lake water margin (NO pale sandy beach ring!)
+      const wetShore = hVal < LAKE_WATER_Y + 2.8 ? Math.max(0, Math.min(1, (LAKE_WATER_Y + 2.8 - hVal) / 3.0)) : 0;
+      const wetDark = 1.0 - wetShore * 0.64;
+
+      // Eroded hydraulic gullies darken into realistic damp rocky channels
+      const gullyDark = 1.0 - Math.min(0.32, eroVal * 0.14);
+
+      // Deep interlocking forest canopy shadow AO (down to 0.30 inside dense old-growth stands!)
+      const treeAo = Math.max(0.30, canopyShadow[y * MACRO_RES + x]);
+      const macroVar = 0.88 + 0.14 * Math.sin(vx * 29.0 + vz * 17.0) * Math.cos(vz * 23.0 - vx * 13.0);
+      const shade = treeAo * macroVar * wetDark * gullyDark;
       const o = (y * MACRO_RES + x) * 4;
       macroRgba[o] = linearToSrgbU8(r * shade);
       macroRgba[o + 1] = linearToSrgbU8(g * shade);
@@ -901,15 +1324,22 @@ async function main() {
     }
   }
 
-  const terrainMacroPath = join(prepTexDir, "terrain-macro-albedo-512.png");
-  const terrainSplatPath = join(prepTexDir, "terrain-splat-256.png");
+  const terrainMacroPath = join(prepTexDir, "terrain-macro-albedo-1024.png");
+  const terrainSplatPath = join(prepTexDir, "terrain-splat-512.png");
+  const waterLakeAlbedoPath = join(prepTexDir, "mirror-lake-water-albedo-1024.png");
+  const waterNormalPath = join(prepTexDir, "mirror-lake-water-normal-512.png");
+  const vistaAlbPath = join(prepTexDir, "vista-cascade-albedo-1024.png");
+  const vistaNrmPath = join(prepTexDir, "vista-cascade-normal-1024.png");
   await Promise.all([
     sharp(Buffer.from(macroRgba), { raw: { width: MACRO_RES, height: MACRO_RES, channels: 4 } })
       .png({ compressionLevel: 6 })
       .toFile(terrainMacroPath),
     sharp(Buffer.from(splatRgba), { raw: { width: SPLAT_RES, height: SPLAT_RES, channels: 4 } })
       .png({ compressionLevel: 6 })
-      .toFile(terrainSplatPath)
+      .toFile(terrainSplatPath),
+    generateLakeWaterAlbedoPng(waterLakeAlbedoPath, terrain, 1024),
+    generateWaterNormalPng(waterNormalPath, 512),
+    generateVistaMountainMaps(vistaAlbPath, vistaNrmPath, rockTile, forestTile, 1024)
   ]);
 
   // Convert official NVIDIA ORCA SpeedTree v2 DDS textures -> OpenGL glTF PBR PNGs (cached on disk!)
@@ -933,33 +1363,55 @@ async function main() {
     ]);
   }
 
-  // Pre-composite crisp edge-bled RGBA PNGs for shrub & chainlink fence alpha cutouts!
+  // Pre-composite crisp edge-bled RGBA PNGs for conifer twigs, shrub & chainlink fence alpha cutouts!
   const mTex = (id, file) => join(dirname(manifest.models[id].gltfPath), "textures", file);
-  const preparedTextures = {
-    terrainMacroAlbedo: terrainMacroPath,
-    terrainSplatMap: terrainSplatPath,
-    shrub02Rgba: await compositeRgbaAlphaPng(
+  const [firTallTwigRgba, pineTallTwigRgba, shrub02Rgba, chainlinkWireRgba] = await Promise.all([
+    compositeRgbaAlphaPng(
+      mTex("fir_tree_01", "fir_tree_01_twig_diff_2k.jpg"),
+      mTex("fir_tree_01", "fir_tree_01_twig_alpha_2k.png"),
+      join(prepTexDir, "fir_tree_01_twig_rgba.png"),
+      1024
+    ),
+    compositeRgbaAlphaPng(
+      mTex("pine_tree_01", "pine_tree_01_twig_diff_2k.jpg"),
+      mTex("pine_tree_01", "pine_tree_01_twig_alpha_2k.png"),
+      join(prepTexDir, "pine_tree_01_twig_rgba.png"),
+      1024
+    ),
+    compositeRgbaAlphaPng(
       mTex("shrub_02", "shrub_02_diff_1k.jpg"),
       manifest.models.shrub_02.alphaMaps.alpha,
       join(prepTexDir, "shrub_02_rgba.png"),
       512
     ),
-    chainlinkWireRgba: await compositeRgbaAlphaPng(
+    compositeRgbaAlphaPng(
       mTex("modular_chainlink_fence", "modular_chainlink_fence_wire_diff_1k.jpg"),
       manifest.models.modular_chainlink_fence.alphaMaps.wire_alpha,
       join(prepTexDir, "chainlink_wire_rgba.png"),
       1024
     )
+  ]);
+  const preparedTextures = {
+    terrainMacroAlbedo: terrainMacroPath,
+    terrainSplatMap: terrainSplatPath,
+    waterLakeAlbedo: waterLakeAlbedoPath,
+    waterNormal: waterNormalPath,
+    vistaMountainAlbedo: vistaAlbPath,
+    vistaMountainNormal: vistaNrmPath,
+    firTallTwigRgba,
+    pineTallTwigRgba,
+    shrub02Rgba,
+    chainlinkWireRgba
   };
 
   console.log(
     `[prepare:procedural-frontier] Stage 1 done in ${((performance.now() - tStage1) / 1000).toFixed(1)}s: ` +
       `trees=${scatter.trees.length}, shrubs=${scatter.shrubs.length}, boulders=${scatter.boulders.length}, ` +
-      `cliffs=${scatter.cliffs.length}, deadwood=${scatter.deadwood.length}`
+      `shoreRocks=${scatter.shoreRocks.length}, cliffs=${scatter.cliffs.length}, deadwood=${scatter.deadwood.length}`
   );
 
   // -------------------------------------------------------------------------
-  // STAGE 2: Blender 5.2 Headless Scene & Outpost Assembly
+  // STAGE 2: Blender 5.2 Headless Scene & Pure-Photogrammetry Valley Assembly
   // -------------------------------------------------------------------------
   const rawGlbPath = join(workDir, "frontier-scene-raw.glb");
   const glbPath = join(workDir, "frontier-scene.glb");
@@ -975,6 +1427,7 @@ async function main() {
     JSON.stringify(
       {
         padY: PAD_Y,
+        lakeWaterY: LAKE_WATER_Y,
         worldSize: WORLD_SIZE,
         worldOrigin: WORLD_ORIGIN,
         gridRes: GRID_RES,
@@ -982,7 +1435,13 @@ async function main() {
         manifest,
         preparedTextures,
         speedtreeTexManifest,
+        poiSpecs: POI_SPECS,
+        pierSpec: PIER_SPEC,
+        bridgeSpec: CREEK_BRIDGE_SPEC,
+        creekSamples: SAMPLED_CREEK,
+        powerlineCorridors: POWERLINE_CORRIDORS,
         utilityPoles: UTILITY_POLE_SPOTS,
+        useGpuInstancing: true,
         scatter,
         glbOut: rawGlbPath,
         impostorBinOut: impostorBinPath,
@@ -1016,22 +1475,23 @@ async function main() {
 
   const assemblyMeta = JSON.parse(await readFile(assemblyMetaPath, "utf8"));
   const rawGlbBuf = await readFile(rawGlbPath);
-  const { doc: patchedDoc, patchedInfo, glbBytes } = await patchGlbMaterials(rawGlbBuf);
+  const { doc: patchedDoc, patchedInfo, glbBytes } = await patchGlbMaterials(rawGlbBuf, scatter);
   await atomicWrite(glbPath, glbBytes);
   const glbHash = sha256(glbBytes);
   console.log(
     `[prepare:procedural-frontier] Patched GLB (${(glbBytes.length / (1024 * 1024)).toFixed(1)} MiB, ` +
-      `resized=${patchedInfo.resizedCount}, deduped=${patchedInfo.dedupedCount}, uniqueImages=${patchedInfo.uniqueImages}): ` +
+      `resized=${patchedInfo.resizedCount}, deduped=${patchedInfo.dedupedCount}, uniqueImages=${patchedInfo.uniqueImages}, ` +
+      `gpuInstanced=${patchedInfo.gpuInstancedTotal} across ${patchedInfo.gpuInstancedNodes} nodes): ` +
       `foliage=${patchedInfo.foliageNames.length}, fence=${patchedInfo.fenceNames.length}, glass=${patchedInfo.glassNames.length}`
   );
 
   // -------------------------------------------------------------------------
-  // STAGE 3: Native EEngine Offline Cook (OEGPACK V5 + Pure Resident BC7/BC5 extreme q=50, ZERO SVT!)
+  // STAGE 3: Native EEngine Offline Cook (OEGPACK V5 + Pure Resident BC7/BC5 extreme q=50 + 128m Spatial Cells!)
   // -------------------------------------------------------------------------
   const tStage3 = performance.now();
   if (!flags.has("--skip-scene-cook") || !existsSync(join(cookOutDir, "release.json"))) {
     console.log(
-      `[prepare:procedural-frontier] Stage 3: Running EEngine native offline cook (pure resident BC7/BC5, quality=${process.env.EENGINE_IMAGE_QUALITY}, zero SVT)...`
+      `[prepare:procedural-frontier] Stage 3: Running EEngine native offline cook (pure resident BC7/BC5, quality=${process.env.EENGINE_IMAGE_QUALITY}, spatialCellSize=128m, startupIndex=true)...`
     );
     await rm(cookOutDir, { recursive: true, force: true });
     await cookOfflineScene({
@@ -1043,6 +1503,8 @@ async function main() {
       cookThreads: 4,
       tiled: false,
       virtualMaterials: [],
+      spatialCellSize: 128,
+      startupIndex: true,
       cookMode: "fixed",
       assemblyBaseBytes: 1280 * 1024 * 1024,
       domainCapacityBytes: 1536 * 1024 * 1024,
@@ -1094,6 +1556,8 @@ async function main() {
     else if (matName === "terrain_detail_forest") terrainMaterialIndices.detailForest = slot;
     else if (matName === "terrain_detail_trail") terrainMaterialIndices.detailTrail = slot;
     else if (matName === "terrain_detail_cliff") terrainMaterialIndices.detailCliff = slot;
+    else if (matName === "vista_cascade_mountains") terrainMaterialIndices.vistaMountains = slot;
+    else if (matName === "mirror_lake_water") terrainMaterialIndices.mirrorLakeWater = slot;
   }
 
   // Map glTF mesh name -> cooked modelIndex (for exact ImpostorProxyFollower bindings!)
@@ -1179,7 +1643,8 @@ async function main() {
         submeshes: sp.submeshes.map((sub) => ({
           ...sub,
           albedoKey: registerTex(sub.albedoPath),
-          normalKey: registerTex(sub.normalPath)
+          normalKey: registerTex(sub.normalPath),
+          ormKey: registerTex(sub.ormPath)
         }))
       }))
     };
@@ -1260,6 +1725,7 @@ async function runBake(): Promise<number> {
       mat.name = sub.name;
       if (sub.albedoKey) mat.texture_albedo = await loadTexture(sub.albedoKey, true);
       if (sub.normalKey) mat.texture_normal = await loadTexture(sub.normalKey, false);
+      if (sub.ormKey) mat.texture_orm = await loadTexture(sub.ormKey, false);
       mat.roughness_factor = sub.roughness ?? (sub.isFoliage ? 0.56 : 0.86);
       mat.metallic_factor = 0.0;
       const bcf = Array.isArray(sub.baseColorFactor) ? sub.baseColorFactor : [1, 1, 1, 1];
@@ -1771,6 +2237,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       trees: assemblyMeta.stats.trees,
       shrubs: assemblyMeta.stats.shrubs,
       boulders: assemblyMeta.stats.boulders,
+      shoreRocks: assemblyMeta.stats.shoreRocks ?? 0,
       cliffs: assemblyMeta.stats.cliffs,
       deadwood: assemblyMeta.stats.deadwood,
       rawSourceMiB: +(rawSourceBytes / (1024 * 1024)).toFixed(1),
