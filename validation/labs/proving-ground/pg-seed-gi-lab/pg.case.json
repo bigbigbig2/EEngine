@@ -15,8 +15,8 @@
     "alcoveLightOrbit": true
   },
   "viewport": [
-    1280,
-    720
+    1920,
+    1080
   ],
   "settleFrames": 96,
   "oracle": {

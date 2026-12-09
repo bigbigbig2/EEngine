@@ -5,10 +5,7 @@
   "description": "Synthetic L3 target: sun + VSM only (GI/AO/SSSR/bloom/FSR3 off), solid boxes (cube, 6 thin pillars, table, slanted wall, back wall) under a sun elevation/azimuth sweep, static and mid-motion, judged against the T0 analytic sun-visibility oracle.",
   "adapter": "proving-ground",
   "page": "/modules/proving-ground/sun-shadow/index.html",
-  "viewport": [
-    1280,
-    720
-  ],
+  "viewport": [1920, 1080],
   "settleFrames": 96,
   "oracle": {
     "kind": "T0-analytic-sun-visibility"

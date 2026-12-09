@@ -12,7 +12,7 @@ export const DEFAULT_CHROME = process.env.EENGINE_CHROME || "C:/Program Files/Go
 // Same flags as validation/labs/host/lab-host.mjs: DPR 1, discrete GPU, unquantised timestamps.
 const CHROME_ARGS = ["--force-device-scale-factor=1", "--force-high-performance-gpu", "--enable-webgpu-developer-features"];
 
-export async function openSession({ viewport = [1280, 720], headed = false, port = 5296, chrome = DEFAULT_CHROME } = {}) {
+export async function openSession({ viewport = [1920, 1080], headed = false, port = 5296, chrome = DEFAULT_CHROME } = {}) {
   const { createServer } = await import(VITE);
   const { chromium } = await import(PLAYWRIGHT);
   const { launchChrome } = await import(BROWSER);

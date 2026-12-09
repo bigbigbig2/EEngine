@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Render diagnostics v3 runner (D1).
-//   node tools/diagnostics/run.mjs <case-id> [<case-id> ...] [--smoke] [--poses a,b] [--headed] [--settle N]
+//   node tools/diagnostics/run.mjs <case-id> [<case-id> ...] [--smoke] [--poses a,b] [--headed] [--settle N] [--resume <run-dir>]
 // --smoke runs each case's `smoke` pose subset (gate set; budget 120 s for the whole invocation, one browser).
+// Every finished pose is written to <run-dir>/ledger.partial.json; --resume <run-dir> continues an interrupted
+// run of ONE case in the same directory, skipping poses already recorded (same HEAD required).
 // Loads validation/labs/proving-ground/<case-id>/pg.case.json, renders each pose with explicit frame stepping,
 // captures engine products, builds the T0 oracle from the live scene, runs detectors, applies versioned
 // thresholds, and writes .local/diagnostics/<case-id>-<stamp>/{ledger.json,report.html,*.png}.
@@ -29,13 +31,14 @@ import { encodePng } from "./lib/png.mjs";
 const CASES_DIR = resolve(REPO_ROOT, "validation/labs/proving-ground");
 
 function parseArgs(argv) {
-  const out = { caseIds: [], poses: null, headed: false, settle: null, smoke: false };
+  const out = { caseIds: [], poses: null, headed: false, settle: null, smoke: false, resume: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--poses") out.poses = argv[++i].split(",");
     else if (a === "--headed") out.headed = true;
     else if (a === "--smoke") out.smoke = true;
     else if (a === "--settle") out.settle = Number(argv[++i]);
+    else if (a === "--resume") out.resume = argv[++i];
     else if (!a.startsWith("--")) out.caseIds.push(a);
     else throw new Error(`unknown option ${a}`);
   }
@@ -459,16 +462,22 @@ async function runCase(session, caseId, args) {
   const settle = args.settle ?? caseDef.settleFrames ?? 96;
   caseDef.skipCounterfactuals = args.smoke;
   caseDef.lightArtifacts = args.smoke;
-  const outDir = resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-${stamp()}`);
+  const resumed = args.resume ? JSON.parse(readFileSync(join(resolve(args.resume), "ledger.partial.json"), "utf8")) : null;
+  if (resumed && resumed.case?.id !== caseDef.id) throw new Error(`--resume ledger is for ${resumed.case?.id}, not ${caseDef.id}`);
+  if (resumed && resumed.run.head !== git("rev-parse --short HEAD")) throw new Error(`--resume ledger was recorded at ${resumed.run.head}; HEAD is now ${git("rev-parse --short HEAD")}`);
+  const outDir = resumed ? resolve(args.resume) : resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-${stamp()}`);
   mkdirSync(outDir, { recursive: true });
 
-  const ledger = {
+  const ledger = resumed ?? {
     protocol: "eengine-diagnostics-ledger-v1",
     case: { id: caseDef.id, layer: caseDef.layer, kind: caseDef.kind },
     run: { head: git("rev-parse --short HEAD"), dirty: git("status --porcelain -- engine examples").length > 0, startedAt: new Date().toISOString(), adapter: caseDef.adapter, viewport: caseDef.viewport, settleFrames: settle, smoke: args.smoke, chromeVersion: session.chromeVersion },
     thresholds: { version: caseDef.thresholdsResolved.version, status: caseDef.thresholdsResolved.status },
     poses: []
   };
+  ledger.run.completedPoses ??= [];
+  if (resumed) (ledger.run.resumedAt ??= []).push(new Date().toISOString());
+  const priorWallMs = ledger.run.wallMs ?? 0;
   const t0 = Date.now();
   const errorsBefore = session.consoleErrors.length;
   if (caseDef.viewport) await session.page.setViewportSize({ width: caseDef.viewport[0], height: caseDef.viewport[1] });
@@ -480,14 +489,18 @@ async function runCase(session, caseId, args) {
   caseDef._lighting = caseDef.lighting ?? ledger.run.pageReport?.lightingPreset ?? null;
   ledger.run.loadMs = Date.now() - t0;
   for (const pose of poses) {
+    if (ledger.run.completedPoses.includes(pose.id)) continue;
     for (const r of await runPose(session, adapter, caseDef, pose, outDir, settle)) {
       delete r._data;
       ledger.poses.push(r);
       log("pose", { case: caseId, id: r.id, verdict: r.verdict.status, captureMs: r.captureMs, analysisMs: r.analysisMs, invalid: r.invalidReasons, metrics: r.metrics ? { edge: r.metrics["shadow-edge"], leak: r.metrics.leak } : undefined });
     }
+    ledger.run.completedPoses.push(pose.id);
+    ledger.run.wallMs = priorWallMs + (Date.now() - t0);
+    writeFileSync(join(outDir, "ledger.partial.json"), JSON.stringify(ledger));
   }
   ledger.run.consoleErrors = session.consoleErrors.slice(errorsBefore, errorsBefore + 50);
-  ledger.run.wallMs = Date.now() - t0;
+  ledger.run.wallMs = priorWallMs + (Date.now() - t0);
   ledger.verdict = combine(ledger.poses.map((p) => p.verdict.status));
   ledger.seeds = seedSummary(caseDef, ledger);
   ledger.attribution = attributionSummary(ledger);
