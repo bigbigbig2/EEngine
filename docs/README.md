@@ -22,6 +22,7 @@ verifies:
 
 ## 2. 工作线
 
+- [渲染诊断系统 v3](workstreams/render-diagnostics-v3.md) · [设计](design/eengine-render-diagnostics-v3-2026-12.md) · [日志](workstreams/render-diagnostics-v3-log.md)
 - [森林与密集场景渲染管线系统性重构](workstreams/foliage-vg-vsm-refactor.md) · [设计](design/eengine-foliage-vg-vsm-refactor-2026-12.md) · [日志](workstreams/foliage-vg-vsm-refactor-log.md)
 - [局部光源 VSM 与电影级后处理](workstreams/local-vsm-and-post-process.md) · [设计](design/eengine-local-vsm-and-post-process-2026-12.md) · [日志](workstreams/local-vsm-and-post-process-log.md)
 - [动态天空、体积云雾与天气](workstreams/dynamic-sky-weather.md) · [设计](design/eengine-dynamic-sky-weather-2026-12.md) · [日志](workstreams/dynamic-sky-weather-log.md)
