@@ -1,0 +1,127 @@
+// Render diagnostics v3 D3: temporal detector self-calibration on synthetic frames.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { attributeTemporalRegion, convergenceCurve, detectFlicker, detectSharpness, detectTemporalError, disocclusionBand } from "../diagnostics/detectors/temporal.mjs";
+
+const W = 160, H = 120, N = W * H;
+
+/** Deterministic textured scene: grey walls with a red panel and fine stripes. */
+function scene({ shift = 0, red = 1 } = {}) {
+  const hdr = new Float32Array(N * 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x;
+    const base = 0.3 + 0.15 * ((Math.floor((x + shift) / 3) + Math.floor(y / 3)) % 2);
+    hdr[i * 3] = hdr[i * 3 + 1] = hdr[i * 3 + 2] = base;
+    if (x >= 40 + shift && x < 80 + shift && y >= 30 && y < 90) { hdr[i * 3] = 0.8 * red; hdr[i * 3 + 1] = 0.06; hdr[i * 3 + 2] = 0.05; }
+  }
+  return hdr;
+}
+
+function noise(hdr, amp, seed = 1) {
+  let s = seed;
+  const out = Float32Array.from(hdr);
+  for (let i = 0; i < out.length; i++) { s = (s * 1103515245 + 12345) >>> 0; out[i] *= 1 + amp * ((s / 2 ** 32) * 2 - 1); }
+  return out;
+}
+
+function blur(hdr, r) {
+  const out = new Float32Array(hdr.length);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) for (let c = 0; c < 3; c++) {
+    let s = 0, k = 0;
+    for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+      const xx = Math.min(W - 1, Math.max(0, x + dx)), yy = Math.min(H - 1, Math.max(0, y + dy));
+      s += hdr[(yy * W + xx) * 3 + c]; k++;
+    }
+    out[(y * W + x) * 3 + c] = s / k;
+  }
+  return out;
+}
+
+const truth = scene();
+
+test("zero false alarm: identical and TAA-jitter-level noise produce no temporal error", () => {
+  const same = detectTemporalError({ width: W, height: H, live: truth, settled: truth }).metrics;
+  assert.equal(same.errAreaFraction, 0);
+  assert.equal(same.maxComponentPx, 0);
+  const jitter = detectTemporalError({ width: W, height: H, live: noise(truth, 0.04), settled: truth }).metrics;
+  assert.equal(jitter.maxComponentPx, 0, "4 % per-pixel noise is below the luma/chroma thresholds");
+});
+
+test("red smear injection: a trailing red ghost is reported as smear and its area grows with the trail", () => {
+  let prev = -1;
+  for (const trail of [6, 12, 20]) {
+    const live = Float32Array.from(truth);
+    for (let y = 30; y < 90; y++) for (let x = 80; x < 80 + trail; x++) {
+      const i = y * W + x;
+      live[i * 3] = 0.5 * live[i * 3] + 0.4; live[i * 3 + 1] *= 0.5; live[i * 3 + 2] *= 0.5; // red history bleeding right
+    }
+    const r = detectTemporalError({ width: W, height: H, live, settled: truth });
+    assert.ok(r.metrics.smearMaxComponentPx > prev, `trail ${trail}: smear ${r.metrics.smearMaxComponentPx}`);
+    assert.equal(r.findings[0].kind, "temporal-smear");
+    prev = r.metrics.smearMaxComponentPx;
+  }
+});
+
+test("disocclusion band: errors next to a silhouette are reported separately, not as ghosting", () => {
+  const dist = new Float32Array(N).fill(5);
+  for (let y = 0; y < H; y++) for (let x = 0; x < 60; x++) dist[y * W + x] = 2; // near object left of x = 60
+  const vel = new Float32Array(N * 2);
+  for (let i = 0; i < N; i++) vel[i * 2] = 4;
+  const { band } = disocclusionBand(W, H, dist, vel);
+  assert.equal(band[50 * W + 62], 1);
+  assert.equal(band[50 * W + 100], 0);
+  const live = Float32Array.from(truth);
+  for (let y = 0; y < H; y++) for (let x = 58; x < 63; x++) for (let c = 0; c < 3; c++) live[(y * W + x) * 3 + c] = 0.02;
+  const r = detectTemporalError({ width: W, height: H, live, settled: truth, band }).metrics;
+  assert.equal(r.maxComponentPx, 0);
+  assert.ok(r.disocclusionErrFraction > 0);
+});
+
+test("sharpness: blur radius lowers the live/settled Laplacian ratio monotonically", () => {
+  let prev = 2;
+  assert.ok(Math.abs(detectSharpness({ width: W, height: H, live: truth, settled: truth }).metrics.sharpRatioMedian - 1) < 1e-6);
+  for (const r of [1, 2, 3]) {
+    const m = detectSharpness({ width: W, height: H, live: blur(truth, r), settled: truth }).metrics;
+    assert.ok(m.sharpRatioMedian < prev, `r=${r}: ${m.sharpRatioMedian}`);
+    prev = m.sharpRatioMedian;
+  }
+  assert.ok(prev < 0.5);
+});
+
+test("sharpness: a pure brightness change is not read as blur", () => {
+  const dim = truth.map((v) => v * 0.3);
+  const m = detectSharpness({ width: W, height: H, live: dim, settled: truth }).metrics;
+  assert.ok(m.sharpRatioMedian > 0.8, `gain-only change read as blur: ${m.sharpRatioMedian}`);
+});
+
+test("flicker: alternating pixels are found, steady noise-free frames are silent", () => {
+  const still = detectFlicker({ width: W, height: H, frames: [truth, truth, truth, truth] }).metrics;
+  assert.equal(still.flickerFraction, 0);
+  const frames = [0, 1, 2, 3, 4, 5].map((k) => {
+    const f = Float32Array.from(truth);
+    for (let y = 10; y < 16; y++) for (let x = 100; x < 106; x++) for (let c = 0; c < 3; c++) f[(y * W + x) * 3 + c] *= k % 2 ? 2.5 : 0.4;
+    return f;
+  });
+  const m = detectFlicker({ width: W, height: H, frames }).metrics;
+  assert.equal(m.flickerMaxComponentPx, 36);
+});
+
+test("convergence: first checkpoint under epsilon is reported", () => {
+  const cps = [1, 4, 16].map((frame) => ({ frame, hdr: frame < 16 ? scene({ red: 0.2 }) : truth }));
+  const c = convergenceCurve(cps, truth, W, H);
+  assert.equal(c.metrics.framesToConverge, 16);
+  assert.ok(c.curve[0].errAreaFraction > c.curve[2].errAreaFraction);
+});
+
+test("attribution: TAA-only smear vs upstream diffuse lag", () => {
+  const mask = new Uint8Array(N);
+  for (let y = 30; y < 40; y++) for (let x = 80; x < 90; x++) mask[y * W + x] = 1;
+  const bbox = [80, 30, 89, 39];
+  const flat = (v) => new Float32Array(N * 3).fill(v);
+  const settled = { post: flat(0.4), pre: flat(0.4), diffuse: flat(0.2), specular: flat(0.05), local: flat(0) };
+  const taa = attributeTemporalRegion(mask, W, bbox, { ...settled, post: flat(0.8) }, settled);
+  assert.equal(taa.owner, "temporal/taa-history");
+  const gi = attributeTemporalRegion(mask, W, bbox, { post: flat(0.7), pre: flat(0.7), diffuse: flat(0.5), specular: flat(0.05), local: flat(0) }, settled);
+  assert.equal(gi.owner, "gi/diffuse-lag");
+  assert.equal(gi.shares["gi/diffuse-lag"], 1);
+});

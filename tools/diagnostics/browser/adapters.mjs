@@ -101,6 +101,9 @@ function makeHookAdapter(id, hook, defaultPage) {
     async stopMotion(session) {
       await call(session, ({ hook }) => globalThis[hook].setMotion?.("off"));
     },
+    async startMotion(session, mode) {
+      await call(session, ({ hook, mode }) => globalThis[hook].setMotion(mode), { mode });
+    },
     async report(session) {
       return call(session, ({ hook }) => globalThis[hook].report());
     }

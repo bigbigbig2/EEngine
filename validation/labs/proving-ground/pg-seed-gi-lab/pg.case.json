@@ -210,11 +210,92 @@
       "capture": [
         40
       ]
+    },
+    {
+      "id": "s-redwall-turn",
+      "sweep": {
+        "from": {
+          "position": [
+            0.0,
+            2.25,
+            2.2
+          ],
+          "target": [
+            -7.7,
+            2.0,
+            0.06
+          ]
+        },
+        "to": {
+          "position": [
+            0.0,
+            2.25,
+            2.2
+          ],
+          "target": [
+            2.36,
+            2.0,
+            -5.44
+          ]
+        }
+      },
+      "sweepFrames": 40,
+      "capture": [
+        15,
+        30
+      ]
+    },
+    {
+      "id": "cornell-flicker",
+      "view": "cornell",
+      "flicker": 8
+    },
+    {
+      "id": "cornell-converge",
+      "view": "cornell",
+      "convergence": [
+        1,
+        4,
+        16,
+        48
+      ]
+    },
+    {
+      "id": "s-redwall-gate",
+      "sweep": {
+        "from": {
+          "position": [
+            0.0,
+            2.25,
+            2.2
+          ],
+          "target": [
+            -7.7,
+            2.0,
+            0.06
+          ]
+        },
+        "to": {
+          "position": [
+            0.0,
+            2.25,
+            2.2
+          ],
+          "target": [
+            2.36,
+            2.0,
+            -5.44
+          ]
+        }
+      },
+      "sweepFrames": 40,
+      "capture": [
+        15
+      ]
     }
   ],
   "smoke": [
-    "pillars-close",
-    "g-hall-to-gallery"
+    "s-redwall-gate"
   ],
   "counterfactuals": [
     {
@@ -240,5 +321,9 @@
       "minPx": 20,
       "settleFrames": 24
     }
-  ]
+  ],
+  "temporal": {
+    "enabled": true,
+    "baseline": true
+  }
 }

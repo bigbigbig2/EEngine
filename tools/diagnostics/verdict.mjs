@@ -6,6 +6,9 @@ export function evaluateMetrics(metricsByDetector, thresholds) {
   const checks = [];
   for (const [key, rule] of Object.entries(thresholds.metrics ?? {})) {
     const [detector, metric] = key.split(".");
+    // A detector that did not run on this pose (e.g. temporal checks on a static pose) is not applicable;
+    // a detector that ran but lacks the metric is broken evidence.
+    if (metricsByDetector[detector] === undefined) continue;
     const value = metricsByDetector[detector]?.[metric];
     if (value === undefined) {
       checks.push({ key, status: "INVALID", reason: "metric not produced" });

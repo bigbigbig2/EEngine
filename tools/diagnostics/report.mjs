@@ -98,6 +98,47 @@ export function writeOverview(path, panels, width, height) {
   writeFileSync(path, encodePng(width, height, out));
 }
 
+/** Temporal crop: live HDR | settled (truth) HDR | error map (red = chroma smear, yellow = luma lag, purple = disocclusion band). */
+export function writeTemporalOverview(path, { width, height, live, settled, maps, band, exposure }) {
+  const hw = Math.floor(width / 2), hh = Math.floor(height / 2), outW = hw * 3 + 8;
+  const out = new Uint8Array(outW * hh * 4).fill(255);
+  for (let y = 0; y < hh; y++) {
+    for (let x = 0; x < hw; x++) {
+      const i = (y * 2) * width + x * 2;
+      const put = (k, c) => out.set([...c, 255], (y * outW + k * (hw + 4) + x) * 4);
+      put(0, [0, 1, 2].map((c) => tonemap(live[i * 3 + c], exposure)));
+      const s = [0, 1, 2].map((c) => tonemap(settled[i * 3 + c], exposure));
+      put(1, s);
+      const g = Math.round((s[0] + s[1] + s[2]) / 3 * 0.35);
+      put(2, band?.[i] ? (maps.bandErr[i] ? [200, 0, 255] : [g + 25, g, g + 35]) : maps.mask[i] ? (maps.dC[i] > 0.06 ? [255, 40, 40] : [255, 220, 0]) : [g, g, g]);
+    }
+  }
+  writeFileSync(path, encodePng(outW, hh, out));
+}
+
+export function writeTemporalCrop(path, { width, height, live, settled, maps, band, exposure }, bbox, { size = 96, scale = 3 } = {}) {
+  const n = width * height;
+  const toRgba = (hdr) => {
+    const out = new Uint8Array(n * 4);
+    for (let i = 0; i < n; i++) out.set([tonemap(hdr[i * 3], exposure), tonemap(hdr[i * 3 + 1], exposure), tonemap(hdr[i * 3 + 2], exposure), 255], i * 4);
+    return out;
+  };
+  const a = toRgba(live), b = toRgba(settled), e = new Uint8Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const g = Math.round((b[i * 4] + b[i * 4 + 1] + b[i * 4 + 2]) / 3 * 0.35);
+    let c = [g, g, g];
+    if (band?.[i]) c = maps.bandErr[i] ? [200, 0, 255] : [g + 25, g, g + 35];
+    else if (maps.mask[i]) c = maps.dC[i] > 0.06 ? [255, 40, 40] : [255, 220, 0];
+    e.set([...c, 255], i * 4);
+  }
+  const cx = Math.round((bbox[0] + bbox[2]) / 2), cy = Math.round((bbox[1] + bbox[3]) / 2);
+  const sx = cx - (size >> 1), sy = cy - (size >> 1);
+  const pw = size * scale, gap = 4, outW = pw * 3 + gap * 2;
+  const out = new Uint8Array(outW * pw * 4).fill(255);
+  [a, b, e].forEach((p, k) => blit(out, outW, k * (pw + gap), 0, p, width, height, sx, sy, size, size, scale));
+  writeFileSync(path, encodePng(outW, pw, out));
+}
+
 /** 4- or 5-panel crop around a finding: 1:1 source pixels enlarged `scale`x (nearest), panels side by side. */
 export function writeCrop(path, panels, width, height, bbox, { size = 64, scale = 4 } = {}) {
   const cx = Math.round((bbox[0] + bbox[2]) / 2), cy = Math.round((bbox[1] + bbox[3]) / 2);
@@ -123,6 +164,9 @@ export function writeReport(dir, ledger) {
     ${p.overview ? `<img class="ov" src="${esc(p.overview)}"><p class="legend">左上 引擎 HDR · 右上 引擎太阳可见度 · 左下 T0 真值 · 右下 差异（红=漏光 蓝=假阴影 黄=真值阴影边 青=引擎阴影边 紫=不评估）</p>` : ""}
     ${p.attribution ? `<p>归因 ${badge(p.attribution.status === "VALID" ? "PASS" : "INVALID")} ${p.attribution.gate ? `重组 ${esc(p.attribution.gate.matchFraction)}（max ${esc(p.attribution.gate.maxError)}）` : esc(p.attribution.reason ?? "")} · 主 owner <b>${esc(p.attribution.pose?.dominant ?? "—")}</b> ${esc(JSON.stringify(p.attribution.pose?.owners ?? {}))} · VSM 状态 ${esc(JSON.stringify(p.attribution.vsmStatus ?? {}))}</p>` : ""}
     ${(p.counterfactuals ?? []).map((c) => `<p>反事实 ${esc(c.id)}：${c.skipped ? esc(c.skipped) : `归因 ${esc(c.attributedPx)} px，消除后正确 ${esc(c.fixedPx)} px，一致率 <b>${esc(c.agreement)}</b>`}</p>`).join("")}
+    ${p.temporal ? `<p>时域 ${badge(p.temporal.status === "VALID" ? "PASS" : "INVALID")} 主 owner <b>${esc(p.temporal.dominant ?? "—")}</b> ${esc(JSON.stringify(p.temporal.owners ?? {}))} · 最大速度 ${esc(p.temporal.maxVelocityPx ?? "")} px/帧${p.temporal.baseline ? ` · 零误报基线 ${esc(JSON.stringify(p.temporal.baseline))}` : ""}${p.temporal.missingPlanes?.length ? ` · 缺 ${esc(p.temporal.missingPlanes.join(","))}` : ""}</p>` : ""}
+    ${p.convergenceCurve ? `<p>收敛曲线 ${esc(JSON.stringify(p.convergenceCurve))}</p>` : ""}
+    ${(p.temporalFindings ?? []).map((f) => `<figure><img src="${esc(f.crop)}"><figcaption>${esc(f.kind)} · score ${esc(f.score)} · bbox ${esc(f.bbox.join(","))}${f.attribution ? ` · owner <b>${esc(f.attribution.owner)}</b> ${esc(JSON.stringify(f.attribution))}` : ""} · ${esc(JSON.stringify(f.detail))}<br>左 运动中 · 中 同位姿收敛真值 · 右 误差（红=色彩拖影 黄=亮度滞后 紫=去遮挡带）</figcaption></figure>`).join("")}
     <table><tr><th>检查</th><th>值</th><th>阈值</th><th>结果</th></tr>
     ${p.verdict.checks.map((c) => `<tr><td>${esc(c.key)}${c.seed ? ` <i>(${c.seed})</i>` : ""}</td><td>${esc(c.value ?? "")}</td><td>${c.max !== undefined ? "≤ " + c.max : c.min !== undefined ? "≥ " + c.min : ""}</td><td>${badge(c.status)}</td></tr>`).join("")}
     </table>

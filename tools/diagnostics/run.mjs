@@ -13,6 +13,7 @@ import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannel, captureChannels, exportSceneForOracle, openSession, pick } from "./browser/session.mjs";
 import { attributeSunShadow, counterfactualAgreement, decodeProbe, recompositionGate } from "./attribution/sun-shadow.mjs";
+import { analyzeTemporalPair, captureHdr, captureTemporalPlanes, runConvergence, runFlicker } from "./temporal-stage.mjs";
 import { detectLeaks } from "./detectors/leak.mjs";
 import { detectNumeric } from "./detectors/numeric.mjs";
 import { detectShadowEdges } from "./detectors/shadow-edge.mjs";
@@ -57,8 +58,12 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
     await adapter.step(session, settle);
     const base = await analyzeCapture(session, caseDef, pose.id, outDir, { requestedPose: pose, resolvedPose, driveMs: Date.now() - t0 });
     await runCounterfactuals(session, adapter, caseDef, pose, base, settle);
+    if (pose.flicker) await runFlicker(session, adapter, base, pose.flicker);
+    if (pose.convergence) await runConvergence(session, adapter, base, pose, pose.convergence);
+    reverdict(base, caseDef);
     return [base];
   }
+  const temporalOn = caseDef.temporal?.enabled === true && pose.temporal !== false;
   const results = [];
   const captures = [...(pose.capture ?? [pose.frames ?? 30])].sort((a, b) => a - b);
   let from = null, to = null;
@@ -70,6 +75,10 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
   } else if (pose.start) {
     await adapter.setPose(session, pose.start);
     await adapter.step(session, pose.warmFrames ?? settle);
+  } else if (pose.motion) {
+    // Warm at the motion's current pose with frozen time, so cold-start convergence is not counted as motion lag.
+    await adapter.startMotion(session, pose.motion);
+    await adapter.step(session, pose.warmFrames ?? settle, 0);
   }
   // sweepFrames fixes the sweep speed independently of which frames are captured (smoke subsets capture fewer).
   const total = pose.sweepFrames ?? captures[captures.length - 1];
@@ -80,6 +89,7 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
     await adapter.stepRealtime(session, at - done, driver);
     done = at;
     const live = await analyzeCapture(session, caseDef, `${pose.id}@f${at}`, outDir, { requestedPose: pose, frame: at, driveMs: Date.now() - t0 });
+    if (temporalOn && live._data) live._data.temporal = await captureTemporalPlanes(session, live._data.width, live._data.height);
     results.push(live);
     if (pose.settleCheck !== false) {
       // Frozen settle: dt = 0 keeps sim time, dynamics and camera exactly at the captured state; GPU-synced
@@ -87,6 +97,16 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
       // persistent (steady-state error). Subsequent captures of this pose resume motion from here.
       await adapter.step(session, caseDef.settleCheckFrames ?? 60, 0);
       const settled = await analyzeCapture(session, caseDef, `${pose.id}@f${at}-settled`, outDir, { requestedPose: pose, frame: at, settledOf: live.id });
+      if (temporalOn && settled._data) {
+        settled._data.temporal = await captureTemporalPlanes(session, settled._data.width, settled._data.height);
+        let baselineHdr = null;
+        if (caseDef.temporal.baseline && !caseDef.lightArtifacts) {
+          await adapter.step(session, 1, 0);
+          baselineHdr = await captureHdr(session);
+        }
+        analyzeTemporalPair(live, settled, outDir, { baselineHdr, options: caseDef.detectors?.temporal ?? {} });
+        reverdict(live, caseDef);
+      }
       live.lag = classifyLag(live, settled);
       settled.lag = live.lag;
       // Counterfactual for lag owners: the frozen settle removes exactly the update latency.
@@ -108,6 +128,11 @@ function classifyLag(live, settled) {
   for (const key of a) out[key] = b.has(key) ? "persistent" : "transient";
   for (const key of b) if (!a.has(key)) out[key] = "settled-only";
   return out;
+}
+
+function reverdict(r, caseDef) {
+  if (!r.metrics || r.invalidReasons?.length) return;
+  r.verdict = evaluateMetrics(r.metrics, caseDef.thresholdsResolved);
 }
 
 /**
@@ -217,7 +242,8 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
     if (!gate.pass) attribution = null;
     else edgeAndLeak.forEach((f, k) => { f.attribution = attribution.perFinding[k]; });
   }
-  Object.defineProperty(result, "_data", { enumerable: false, value: { engine, truth: oracle.truth, evalMask: surface.evalMask, attribution } });
+  // Per-pose working data (large arrays): non-enumerable so it never reaches the ledger; dropped after the pose.
+  Object.defineProperty(result, "_data", { enumerable: false, configurable: true, writable: true, value: { engine, truth: oracle.truth, evalMask: surface.evalMask, attribution, hdr, dist: pick(channels.depth_linear, [0]), width, height } });
   let evalPx = 0;
   for (const v of surface.evalMask) evalPx += v;
   result.analysisMs = Date.now() - t1;
@@ -302,6 +328,7 @@ async function runCase(session, caseId, args) {
   ledger.run.loadMs = Date.now() - t0;
   for (const pose of poses) {
     for (const r of await runPose(session, adapter, caseDef, pose, outDir, settle)) {
+      delete r._data;
       ledger.poses.push(r);
       log("pose", { case: caseId, id: r.id, verdict: r.verdict.status, captureMs: r.captureMs, analysisMs: r.analysisMs, invalid: r.invalidReasons, metrics: r.metrics ? { edge: r.metrics["shadow-edge"], leak: r.metrics.leak } : undefined });
     }
@@ -311,13 +338,29 @@ async function runCase(session, caseId, args) {
   ledger.verdict = combine(ledger.poses.map((p) => p.verdict.status));
   ledger.seeds = seedSummary(caseDef, ledger);
   ledger.attribution = attributionSummary(ledger);
+  ledger.temporal = temporalSummary(ledger);
   writeReport(outDir, ledger);
   writeFileSync(resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-latest.json`), JSON.stringify({ dir: outDir, verdict: ledger.verdict, at: ledger.run.startedAt }, null, 2));
-  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution });
+  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution, temporal: ledger.temporal });
   return { caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution };
 }
 
 /** Case-level evidence quality and attribution correctness: recomposition gate and pooled counterfactuals. */
+function temporalSummary(ledger) {
+  const t = ledger.poses.filter((p) => p.temporal);
+  if (!t.length) return null;
+  const baseline = t.filter((p) => p.temporal.baseline);
+  const owners = {};
+  for (const p of t) for (const [k, v] of Object.entries(p.temporal.owners ?? {})) owners[k] = (owners[k] ?? 0) + v;
+  return {
+    poses: t.length,
+    valid: t.filter((p) => p.temporal.status === "VALID").length,
+    baselinePoses: baseline.length,
+    baselineClean: baseline.filter((p) => p.temporal.baseline.maxComponentPx === 0).length,
+    ownersPx: owners
+  };
+}
+
 function attributionSummary(ledger) {
   const withProbe = ledger.poses.filter((p) => p.attribution);
   const gateFail = withProbe.filter((p) => p.attribution.status !== "VALID").map((p) => ({ id: p.id, reason: p.attribution.reason, gate: p.attribution.gate }));

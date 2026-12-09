@@ -17,6 +17,7 @@ verifies:
 
 - 设计已于 2026-12-09 经用户审阅批准，工作直接在 `master` 上进行，不另开分支。
 - **D1 已闭合（2026-12-09）。** 集中验收 1–4 全部满足：S1 由用户目视确认；S3 经用户批准移交 D4。
+- **当前卡：D3 时域（实现与验收 1/3/4 已完成，验收 2 待用户目视确认 S5）。** D3 结论：运动中的时域误差主 owner 为 **`gi/diffuse-lag`**（7 个运动位姿合计约 70 万误差像素中占 99%）：转身经过红墙时，GI 漫反射跟不上相机，整间屋子的色调从暖色红光反弹跳到冷色天光，静止收敛后才恢复，而不是 TAA 历史拖尾。静止时也有问题：cornell 静止 8 帧中 6% 的像素闪烁（log 亮度标准差 > 0.15）；切镜后 48 帧内误差面积仍约 6%，未收敛。
 - **D2 已闭合（2026-12-09）。** 验收 1、2、3、5 全部满足；第 4 项中，冻结补帧的反事实（0.935）和合成靶场上的滤波反事实（0.96）达标，gi-lab 上的滤波反事实只有 0.63，经用户决定标为待定后闭合（见[待验证问题](#待验证问题)）。阴影阈值口径（硬/软真值、像素/texel 归一化）经用户决定暂不冻结。下一张卡 D3 尚未开工，需要用户授权。
 - D2 结论（S1 归因）：运动中的锯齿和漏光，主 owner 是 **`vsm/coarse-fallback`**：相机运动时 25%–70% 的受光像素落在粗糙回退页上，精细页来不及生成；冻结补帧后 93.5% 恢复正确。静止细遮挡物的锯齿，主 owner 是 **`vsm/depth-content`**：阴影图本身精度不足；偏置设为 0 只能修好 15%–20%，说明不是偏置问题。
 - 入口：`node tools/diagnostics/run.mjs <case-id> [...] [--smoke]`。门禁命令为 `node tools/diagnostics/run.mjs pg-seed-gi-lab pg-l3-sun-shadow-edge --smoke`，实测 111 s，预算 120 s。
@@ -29,7 +30,7 @@ verifies:
 | --- | --- | --- | --- | --- |
 | **D1 内核与第一组检测器** | 用例 / 运行器 / T0 阴影真值 / numeric · shadow-edge · leak / 判定与台账（[设计 §6 D1](../design/eengine-render-diagnostics-v3-2026-12.md#d1-内核与第一组检测器下一模块写透)） | [D1 卡](#d1-内核与第一组检测器)（✅ 已闭合） | `.local/diagnostics/pg-seed-gi-lab-20261209-105845/`、`pg-l3-sun-shadow-edge-20261209-111502/`、`*-smoke-20261209-1121*`（未纳入版本管理） | 见日志 |
 | **D2 探针与归因** | 产品目录 + L3 太阳可见度分解探针 + 自动归因与反事实校验（[设计 §6 D2](../design/eengine-render-diagnostics-v3-2026-12.md#d2-探针与归因)） | [D2 卡](#d2-探针与归因)（✅ 已闭合，gi-lab 滤波反事实待定） | `.local/diagnostics/pg-seed-gi-lab-20261209-121847/`、`pg-seed-gi-lab-20261209-122822/`、`pg-l3-sun-shadow-edge-20261209-120232/`、`*-smoke-20261209-1216*`（未纳入版本管理） | 见日志 |
-| D3 时域 | 设计 §6 D3 | 未开卡 | — | — |
+| **D3 时域** | 同位姿冻结收敛帧真值 + temporal-error / flicker / convergence / sharpness 检测器 + 时域归因（[设计 §6 D3](../design/eengine-render-diagnostics-v3-2026-12.md#d3-时域)） | [D3 卡](#d3-时域) | 未测 | — |
 | D4 物理真值 | 设计 §6 D4 | 未开卡 | — | — |
 | D5 性能与画质同账 | 设计 §6 D5 | 未开卡 | — | — |
 | D6 门禁与收尾 | 设计 §6 D6 | 未开卡 | — | — |
@@ -100,6 +101,33 @@ verifies:
   3. S1 已自动给出 owner：运动位姿主 owner 为 `vsm/coarse-fallback`（例如 `g-hall-to-gallery@f40` 占 95%），静止细遮挡物位姿主 owner 为 `vsm/depth-content`（84%–96%）。
   4. 反事实：`settle` 0.935（8 个位姿，7,921 px）✅；`filter-point` 在合成靶场 0.959（17 个位姿）✅，在 gi-lab 0.632（6 个位姿，380 px；cornell 0、pillars-close 0.24）**待定**；`bias-zero` 0.15–0.20，只作参考（说明 depth-content 不是偏置造成的），不是验收项。
   5. smoke 档 106.9 s ≤ 120 s（每次采集只调用一次 readback，单位量程的通道用 float16 传输，PASS 位姿不出图；smoke 档不跑反事实）。
+
+### D3 时域
+
+- **整卡交付**：
+  1. **时域真值**：运动帧 t 的真值，是同一相机位姿、同一 sim 时间（dt = 0 冻结动态）下 GPU 同步 settle 后的收敛帧，和 D1 的 settled 复测是同一套机制。
+  2. **检测器**（`tools/diagnostics/detectors/temporal.mjs`）：
+     - `temporal-error`：live 对 settled，分别算对数亮度误差和色度误差，取连通块；深度不连续处按运动速度扩展出的去遮挡带单独计，不混进拖影；
+     - `sharpness`：live 对 settled 的分块拉普拉斯能量比，衡量运动中的模糊；
+     - `flicker`：静止收敛后连续 K 帧的逐像素对数亮度标准差；
+     - `convergence`：相机切换（cut）后第 1/4/16/48 帧相对收敛帧的误差曲线。
+  3. **时域归因**：对每个 temporal-error 块，比较 pre-TAA 和 post-TAA 的 live/settled 差。pre-TAA 已经吻合、post-TAA 不吻合，判为 `temporal/taa-history`；pre-TAA 本身就滞后，判为上游滞后，再用 `indirect_diffuse` / `indirect_specular` / `local_direct` / 残差（直接光）的 Δ 细分为 `gi/diffuse-lag`、`reflections/specular-lag`、`local-lights-lag`、`direct-lag`。某一项能解释 ≥ 50% 才认定，否则记为 `upstream/mixed`。
+  4. **零误报基线**：settled 与 settled + 1 帧（jitter 继续）比较，必须低于阈值；注入测试覆盖色块拖尾、亮度噪声、模糊和交替闪烁。
+  5. **用例**：在 `pg-seed-gi-lab` 的运动 / 扫掠位姿上开启时域检查，新增 `flicker` / `convergence` 位姿；`fast-pan`（扫过红墙）是 S5 的种子位姿。
+- **相对设计 §6 D3 的范围收窄（待用户确认）**：设计中的 T2「引擎参考模式」（所有摊销关闭、64 次 jitter 累积），D3 用同位姿冻结收敛帧替代。理由有三：(a) 引擎里跟运动挂钩的摊销（GI / SSSR 棋盘格、surface cache birth 摊销等）在相机静止时本来就是全率；(b) D1 已经在太阳可见度上用 T0 校准过 settled 帧（≤ 1 px）；(c) 完整 T2 的真正消费者是 D5 的旋钮扫描，按「没有 consumer 不分配」，它随 D5 一起做。
+- **范围**：`tools/diagnostics/**`、`tools/tests/**`、`validation/labs/proving-ground/**`；引擎只读，只使用 ECP 现有通道（`pre_taa_hdr`、`linear_hdr`、`indirect_*`、`local_direct`、`velocity`、`depth_linear`、`geo_normal`）。
+- **集中验收**：
+  1. 时域检测器的注入测试和零误报测试全部通过；
+  2. `pg-seed-gi-lab` 自动报出 **S5**（红墙运动拖影），并给出时域 owner，台账裁切由用户目视确认；
+  3. settled 对 settled+1 的零误报基线在全部有效位姿上 PASS；
+  4. smoke 档仍 ≤ 120 s。
+- **停问**：遵守根 AGENTS.md；冻结时域阈值需要用户确认。
+- **验收结果（2026-12-09，GTX 1650 Ti，Chrome，1280×720）**：
+  1. `tools/tests/diagnostics-temporal.test.mjs` 8/8（零误报、红色拖尾注入随长度单调、去遮挡带分离、模糊单调、纯亮度变化不被当成模糊、闪烁、收敛、TAA/上游归因）；三组诊断单元测试合计 18/18。
+  2. S5：`s-redwall-turn` 与 `m-fast-pan` 共 7 个运动帧报出 `temporal.smearMaxComponentPx`，主 owner 为 `gi/diffuse-lag`；全帧证据见 `.local/diagnostics/pg-seed-gi-lab-20261209-130011/s-redwall-turn@f30-temporal-overview.png`。**待用户目视确认。**
+  3. 零误报基线（settled 对 settled+1）：7/7 个运动位姿均为 0 个误差块（误差面积 ≤ 3e-5）。
+  4. smoke 档 107.7 s ≤ 120 s；种子 smoke 改为 `s-redwall-gate`（单帧同时报出 S1 与 S5）。
+- **实现中修正**：运动位姿起跑前，先在 dt = 0 下 warm（避免把冷启动收敛记为运动滞后；修正后 settle 反事实从 0.47 回到 0.90）；sharpness 改为按块均值对比度归一化（GI 亮度滞后不再被误读为模糊）；verdict 对未运行的检测器判为不适用，而不是 INVALID。
 
 ## 决策记录
 
