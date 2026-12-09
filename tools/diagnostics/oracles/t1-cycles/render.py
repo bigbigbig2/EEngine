@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 """
-T1 physical truth generator (render diagnostics v3, D4 merged card part A).
+T1 physical truth generator (render diagnostics; scene protocol v2).
 
 Builds the Cycles scene from the SAME scene description the engine rendered (exported from the live page by
-tools/diagnostics/oracles/t1-cycles/index.mjs): world-space triangles with per-vertex normals, material
-factors, sun, constant authored environment, point lights and the exact camera view/projection matrices.
-Nothing about the scene is re-authored here, so engine and truth cannot drift apart.
+tools/diagnostics/oracles/t1-cycles/index.mjs): world-space triangles with per-vertex normals and uv0, full
+StandardMaterial description (factors + base color / normal / ORM / emissive / specular / clearcoat maps with
+KHR texture transforms), point / spot / rect / directional lights, the physical sun, and either the authored
+constant environment or the engine's own physical sky baked to an equirect map. Nothing about the scene is
+re-authored here, so engine and truth cannot drift apart.
 
-Two renders:
-  main  : all lights, full bounces  -> Combined (denoised), DiffDir/DiffInd/DiffCol, GlossDir/GlossInd/GlossCol,
-                                       Emit, Normal, Position, ContactAO (shader AOV)
-  sun   : sun only, world black, emission off, 0 bounces -> Combined, DiffDir/DiffCol, GlossDir/GlossCol
+Renders:
+  main  : all lights, full bounces  -> Combined, DiffDir/DiffInd/DiffCol, GlossDir/GlossInd/GlossCol,
+                                       TransDir/TransInd/TransCol, Emit, Normal, Position, ContactAO (shader AOV)
+  sun   : sun only, world black, other lights and emission off, 0 bounces -> Combined, DiffDir/DiffCol, GlossDir/GlossCol
 Outputs raw little-endian float32 planes <pass>.f32 (row 0 = top) plus meta.json in --out.
 
-Coordinates: EEngine right-handed Y-up (x, y, z) -> Blender right-handed Z-up (x, -z, y).
+Conventions
+  coordinates : EEngine right-handed Y-up (x, y, z) -> Blender right-handed Z-up (x, -z, y)
+  uv          : the UV layer stores (u, 1 - v) like the glTF importer, so Blender tangents match glTF / MikkTSpace
+                and normal maps keep their Y+ convention; raw textures are flipped to Blender's bottom-up rows.
+  lights      : engine color * intensity; point / spot intensity = W/sr -> Blender W = I * 4 pi; rect intensity =
+                radiant flux, radiance L = Phi / (pi * sides * A); per-type factors from calibration.json.
+  caustics    : off by default (the engine has no caustic transport); --caustics turns them on.
+
 Usage: blender -b --factory-startup --python render.py -- --desc scene.json --geom scene.bin --out DIR
 """
 import argparse
 import json
 import math
 import os
-import struct
 import sys
 import time
 
@@ -29,6 +37,8 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 E2B = Matrix(((1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
+UV_LAYER = "UV0"
+LIGHT_SCALE = {"point": 1.0, "spot": 1.0, "rect": 1.0, "directional": 1.0}
 
 
 def e2b(p):
@@ -45,6 +55,11 @@ def parse_args():
     p.add_argument("--sun-samples", type=int, default=32)
     p.add_argument("--max-bounces", type=int, default=8)
     p.add_argument("--contact-ao-distance", type=float, default=1.0)
+    p.add_argument("--no-denoise", action="store_true")
+    p.add_argument("--caustics", action="store_true")
+    p.add_argument("--glass-materials", default="")
+    p.add_argument("--skip-sun", action="store_true")
+    p.add_argument("--calibration", default="")
     p.add_argument("--cpu", action="store_true")
     return p.parse_args(argv)
 
@@ -70,37 +85,243 @@ def setup_device(scene, cpu):
     return "CPU"
 
 
-def make_material(m, contact_ao_distance):
-    mat = bpy.data.materials.new(name=m["name"] or "mat")
+# --------------------------------------------------------------------------------------------- textures
+
+def load_textures(desc, scene_dir):
+    """id -> (bpy image, meta). Raw textures are linear float RGBA (decoded by the exporter)."""
+    out = {}
+    for t in desc.get("textures", []):
+        if t.get("kind") == "raw":
+            w, h = int(t["width"]), int(t["height"])
+            data = np.fromfile(os.path.join(scene_dir, t["file"]), dtype="<f4").reshape(h, w, 4)[::-1]
+            img = bpy.data.images.new(f"tex{t['id']}", w, h, alpha=True, float_buffer=True)
+            img.colorspace_settings.name = "Non-Color"
+            img.alpha_mode = "CHANNEL_PACKED"
+            img.pixels.foreach_set(np.ascontiguousarray(data, dtype=np.float32).ravel())
+            img.update()
+            out[t["id"]] = (img, t)
+        elif t.get("kind") == "encoded":
+            img = bpy.data.images.load(os.path.join(scene_dir, t["file"]), check_existing=False)
+            img.colorspace_settings.name = "sRGB" if t.get("colorSpace") == 1 else "Non-Color"
+            img.alpha_mode = "CHANNEL_PACKED"
+            out[t["id"]] = (img, t)
+    return out
+
+
+EXTENSION = {0: "EXTEND", 1: "REPEAT", 2: "MIRROR"}
+
+
+class Graph:
+    def __init__(self, nt):
+        self.nt = nt
+        self.uv = None
+
+    def node(self, kind, **props):
+        n = self.nt.nodes.new(kind)
+        for k, v in props.items():
+            setattr(n, k, v)
+        return n
+
+    def link(self, a, b):
+        self.nt.links.new(a, b)
+
+    def uv_out(self):
+        if self.uv is None:
+            self.uv = self.node("ShaderNodeUVMap", uv_map=UV_LAYER)
+        return self.uv.outputs["UV"]
+
+    def math(self, op, a, b=None):
+        n = self.node("ShaderNodeMath", operation=op)
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = float(v)
+            else:
+                self.link(v, n.inputs[i])
+        return n.outputs[0]
+
+    def vmul(self, a, b):
+        n = self.node("ShaderNodeVectorMath", operation="MULTIPLY")
+        for i, v in enumerate((a, b)):
+            if isinstance(v, (tuple, list)):
+                n.inputs[i].default_value = (float(v[0]), float(v[1]), float(v[2]))
+            else:
+                self.link(v, n.inputs[i])
+        return n.outputs[0]
+
+    def sample(self, imgs, slot):
+        """Image Texture with the KHR transform. Returns (color socket, alpha socket) or None."""
+        if not slot or slot.get("texture") not in imgs:
+            return None
+        img, meta = imgs[slot["texture"]]
+        sx, sy = slot.get("scale", [1, 1])
+        ox, oy = slot.get("offset", [0, 0])
+        r = float(slot.get("rotation", 0.0))
+        c, s = math.cos(r), math.sin(r)
+        # Engine uv' = T R S uv (KHR); the layer stores b = (u, 1 - v), so b' = R(-r) S b + t (see module notes).
+        tx = -s * sy + ox
+        ty = -c * sy - oy + 1.0
+        mp = self.node("ShaderNodeMapping", vector_type="POINT")
+        mp.inputs["Location"].default_value = (tx, ty, 0.0)
+        mp.inputs["Rotation"].default_value = (0.0, 0.0, -r)
+        mp.inputs["Scale"].default_value = (sx, sy, 1.0)
+        self.link(self.uv_out(), mp.inputs["Vector"])
+        tex = self.node("ShaderNodeTexImage", image=img, interpolation="Linear",
+                        extension=EXTENSION.get(int(meta.get("wrapS", 1)), "REPEAT"))
+        self.link(mp.outputs["Vector"], tex.inputs["Vector"])
+        return tex.outputs["Color"], tex.outputs["Alpha"]
+
+    def channel(self, color, idx):
+        sep = self.node("ShaderNodeSeparateColor")
+        self.link(color, sep.inputs["Color"])
+        return sep.outputs[idx]
+
+    def normal_map(self, imgs, slot, strength):
+        smp = self.sample(imgs, slot)
+        if smp is None:
+            return None
+        nm = self.node("ShaderNodeNormalMap", space="TANGENT", uv_map=UV_LAYER)
+        nm.inputs["Strength"].default_value = float(strength)
+        self.link(smp[0], nm.inputs["Color"])
+        return nm.outputs["Normal"]
+
+
+# --------------------------------------------------------------------------------------------- materials
+
+def set_input(bsdf, names, value):
+    for n in names:
+        if n in bsdf.inputs:
+            bsdf.inputs[n].default_value = value
+            return bsdf.inputs[n]
+    return None
+
+
+def make_material(m, imgs, contact_ao_distance, glass):
+    mat = bpy.data.materials.new(name=m.get("name") or "mat")
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    c = m["baseColor"]
-    bsdf.inputs["Base Color"].default_value = (c[0], c[1], c[2], 1.0)
-    bsdf.inputs["Roughness"].default_value = float(m["roughness"])
-    bsdf.inputs["Metallic"].default_value = float(m["metallic"])
-    bsdf.inputs["IOR"].default_value = 1.5  # F0 0.04, glTF / StandardMaterial
-    if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.5
-    e = m.get("emissive", [0, 0, 0])
-    if max(e) > 0:
-        bsdf.inputs["Emission Color"].default_value = (e[0], e[1], e[2], 1.0)
-        bsdf.inputs["Emission Strength"].default_value = 1.0
-    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
-    ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
-    ao.samples = 16
+    g = Graph(nt)
+    out = g.node("ShaderNodeOutputMaterial")
+    maps = m.get("maps", {})
+    emissive = list(m.get("emissive", [0, 0, 0]))
+    has_emission = max(emissive) > 0
+    info = {"emission": has_emission, "bsdf": None, "emission_socket": None, "glass": glass}
+
+    base = g.sample(imgs, maps.get("baseColor"))
+    factor = m["baseColor"]
+    color = g.vmul(base[0], factor) if base else None
+
+    if m.get("unlit"):
+        em = g.node("ShaderNodeEmission")
+        if color is not None:
+            g.link(color, em.inputs["Color"])
+        else:
+            em.inputs["Color"].default_value = (factor[0], factor[1], factor[2], 1.0)
+        em.inputs["Strength"].default_value = 1.0
+        g.link(em.outputs["Emission"], out.inputs["Surface"])
+        info.update(emission=True, emission_socket=em.inputs["Strength"])
+        return mat, info
+
+    bsdf = g.node("ShaderNodeBsdfPrincipled")
+    info["bsdf"] = bsdf
+    if color is not None:
+        g.link(color, bsdf.inputs["Base Color"])
+    else:
+        bsdf.inputs["Base Color"].default_value = (factor[0], factor[1], factor[2], 1.0)
+
+    # ORM (glTF: R occlusion, G roughness, B metallic). Occlusion has no Cycles input (engine: indirect only).
+    orm = g.sample(imgs, maps.get("orm"))
+    if orm:
+        g.link(g.math("MULTIPLY", g.channel(orm[0], 1), m["roughness"]), bsdf.inputs["Roughness"])
+        g.link(g.math("MULTIPLY", g.channel(orm[0], 2), m["metallic"]), bsdf.inputs["Metallic"])
+    else:
+        bsdf.inputs["Roughness"].default_value = float(m["roughness"])
+        bsdf.inputs["Metallic"].default_value = float(m["metallic"])
+    bsdf.inputs["IOR"].default_value = float(m.get("ior", 1.5))
+
+    # KHR_materials_specular: level 0.5 = factor 1; texture A scales the factor, specular color texture RGB tints.
+    spec = g.sample(imgs, maps.get("specular"))
+    level = 0.5 * float(m.get("specular", 1.0))
+    if spec and "Specular IOR Level" in bsdf.inputs:
+        g.link(g.math("MULTIPLY", spec[1], level), bsdf.inputs["Specular IOR Level"])
+    else:
+        set_input(bsdf, ["Specular IOR Level"], level)
+    sc = m.get("specularColor", [1, 1, 1])
+    spec_col = g.sample(imgs, maps.get("specularColor"))
+    if "Specular Tint" in bsdf.inputs:
+        if spec_col:
+            g.link(g.vmul(spec_col[0], sc), bsdf.inputs["Specular Tint"])
+        else:
+            bsdf.inputs["Specular Tint"].default_value = (sc[0], sc[1], sc[2], 1.0)
+
+    nrm = g.normal_map(imgs, maps.get("normal"), m.get("normalScale", 1.0))
+    if nrm is not None:
+        g.link(nrm, bsdf.inputs["Normal"])
+
+    # Emission = factor * texture, strength 1 (engine radiance units).
+    em_tex = g.sample(imgs, maps.get("emissive"))
+    if em_tex:
+        g.link(g.vmul(em_tex[0], emissive), bsdf.inputs["Emission Color"])
+        has_emission = True
+    elif has_emission:
+        bsdf.inputs["Emission Color"].default_value = (emissive[0], emissive[1], emissive[2], 1.0)
+    bsdf.inputs["Emission Strength"].default_value = 1.0 if has_emission else 0.0
+    info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
+
+    # Clearcoat (glTF: texture R = weight, coat roughness texture G = roughness), fixed coat IOR 1.5.
+    cc = float(m.get("clearcoat", 0.0))
+    if cc > 0 and "Coat Weight" in bsdf.inputs:
+        cc_tex = g.sample(imgs, maps.get("clearcoat"))
+        if cc_tex:
+            g.link(g.math("MULTIPLY", g.channel(cc_tex[0], 0), cc), bsdf.inputs["Coat Weight"])
+        else:
+            bsdf.inputs["Coat Weight"].default_value = cc
+        ccr = float(m.get("clearcoatRoughness", 0.0))
+        ccr_tex = g.sample(imgs, maps.get("clearcoatRoughness"))
+        if ccr_tex:
+            g.link(g.math("MULTIPLY", g.channel(ccr_tex[0], 1), ccr), bsdf.inputs["Coat Roughness"])
+        else:
+            bsdf.inputs["Coat Roughness"].default_value = ccr
+        set_input(bsdf, ["Coat IOR"], 1.5)
+        cn = g.normal_map(imgs, maps.get("clearcoatNormal"), m.get("clearcoatNormalScale", 1.0))
+        if cn is not None and "Coat Normal" in bsdf.inputs:
+            g.link(cn, bsdf.inputs["Coat Normal"])
+
+    # Coverage: 2 = alpha blend (engine separate translucency / OIT), 1 = alpha test, 0 = opaque.
+    mode = int(m.get("transparencyMode", 0))
+    alpha = g.math("MULTIPLY", base[1], float(m.get("alpha", 1.0))) if base else None
+    if glass:
+        set_input(bsdf, ["Transmission Weight", "Transmission"], 1.0)
+        bsdf.inputs["Alpha"].default_value = 1.0
+    elif mode == 2:
+        if alpha is not None:
+            g.link(alpha, bsdf.inputs["Alpha"])
+        else:
+            bsdf.inputs["Alpha"].default_value = float(m.get("alpha", 1.0))
+    elif mode == 1:
+        a = alpha if alpha is not None else float(m.get("alpha", 1.0))
+        cut = float(m.get("alphaCutoff", 0.5))
+        if isinstance(a, float):
+            bsdf.inputs["Alpha"].default_value = 1.0 if a >= cut else 0.0
+        else:
+            g.link(g.math("GREATER_THAN", a, cut - 1e-6), bsdf.inputs["Alpha"])
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = "BLENDED" if mode == 2 else "DITHERED"
+
+    g.link(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    ao = g.node("ShaderNodeAmbientOcclusion", samples=16)
     ao.inputs["Distance"].default_value = float(contact_ao_distance)
-    aov = nt.nodes.new("ShaderNodeOutputAOV")
-    aov.aov_name = "ContactAO"
-    nt.links.new(ao.outputs["AO"], aov.inputs["Value"])
-    mat["eengine_emission"] = max(e) > 0
-    return mat, bsdf
+    aov = g.node("ShaderNodeOutputAOV", aov_name="ContactAO")
+    g.link(ao.outputs["AO"], aov.inputs["Value"])
+    return mat, info
 
 
-def build_meshes(desc, geom, contact_ao_distance):
-    bsdfs = []
+def build_meshes(desc, geom, contact_ao_distance, imgs=None, glass_names=()):
+    imgs = imgs or {}
+    infos = []
+    mats = {}
     for m in desc["meshes"]:
         tri = m["triangles"]
         pos = np.frombuffer(geom, dtype="<f4", count=tri * 9, offset=m["positionOffset"]).reshape(-1, 3)
@@ -118,14 +339,30 @@ def build_meshes(desc, geom, contact_ao_distance):
         me.update(calc_edges=True)
         me.polygons.foreach_set("use_smooth", np.ones(tri, dtype=bool))
         me.normals_split_custom_set([tuple(v) for v in norms])
-        mat, bsdf = make_material(m["material"], contact_ao_distance)
+        if m.get("uvOffset") is not None:
+            uv = np.frombuffer(geom, dtype="<f4", count=tri * 6, offset=m["uvOffset"]).reshape(-1, 2).copy()
+            uv[:, 1] = 1.0 - uv[:, 1]
+            layer = me.uv_layers.new(name=UV_LAYER)
+            layer.data.foreach_set("uv", uv.astype(np.float32).ravel())
+        key = json.dumps(m["material"], sort_keys=True)
+        if key not in mats:
+            mats[key] = make_material(m["material"], imgs, contact_ao_distance, (m["material"].get("name") or "") in glass_names)
+        mat, info = mats[key]
         me.materials.append(mat)
-        bsdfs.append((bsdf, m["material"].get("emissive", [0, 0, 0])))
+        infos.append(info)
         ob = bpy.data.objects.new(m["name"] or "mesh", me)
         ob.visible_shadow = bool(m.get("castShadow", True))
         bpy.context.collection.objects.link(ob)
-    return bsdfs
+    # unique material infos
+    seen, uniq = set(), []
+    for info in infos:
+        if id(info) not in seen:
+            seen.add(id(info))
+            uniq.append(info)
+    return uniq
 
+
+# --------------------------------------------------------------------------------------------- world & lights
 
 def set_world(scene, rgb):
     world = bpy.data.worlds.new("EEngineWorld")
@@ -139,6 +376,50 @@ def set_world(scene, rgb):
     out = nt.nodes.new("ShaderNodeOutputWorld")
     nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
     return bg
+
+
+def set_world_map(scene, scene_dir, env):
+    """Equirect float RGB (rows top-to-bottom, Blender convention) from the engine's physical sky bake."""
+    w, h = int(env["width"]), int(env["height"])
+    rgb = np.fromfile(os.path.join(scene_dir, env["file"]), dtype="<f4").reshape(h, w, 3)[::-1]
+    rgba = np.concatenate([rgb, np.ones((h, w, 1), dtype=np.float32)], axis=2)
+    img = bpy.data.images.new("EEngineSky", w, h, alpha=True, float_buffer=True)
+    img.colorspace_settings.name = "Non-Color"
+    img.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
+    img.update()
+    world = bpy.data.worlds.new("EEngineWorld")
+    scene.world = world
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    tex = nt.nodes.new("ShaderNodeTexEnvironment")
+    tex.image = img
+    tex.interpolation = "Linear"
+    tex.projection = "EQUIRECTANGULAR"
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Strength"].default_value = float(env.get("strength", 1.0))
+    nt.links.new(tex.outputs["Color"], bg.inputs["Color"])
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    return bg
+
+
+def set_world_from_desc(scene, desc, scene_dir):
+    if desc.get("environmentMap"):
+        return set_world_map(scene, scene_dir, desc["environmentMap"])
+    return set_world(scene, desc["environment"]["constantRadiance"])
+
+
+def _light_color(l):
+    c = l.get("color", [1, 1, 1])
+    return (float(c[0]), float(c[1]), float(c[2]))
+
+
+def _aim(ob, emit_dir_engine):
+    """Blender lights emit along local -Z: point +Z away from the emission direction."""
+    d = Vector(e2b(emit_dir_engine)).normalized()
+    ob.rotation_mode = "QUATERNION"
+    ob.rotation_quaternion = (-d).to_track_quat("Z", "Y")
 
 
 def add_sun(sun):
@@ -158,13 +439,86 @@ def add_sun(sun):
 
 def add_point(pl):
     data = bpy.data.lights.new(pl["name"] or "point", "POINT")
-    data.color = tuple(pl["color"][:3])
-    data.energy = float(pl["intensity"]) * 4.0 * math.pi  # candela -> W (isotropic)
-    data.shadow_soft_size = float(pl.get("radius", 0.05))
+    data.color = _light_color(pl)
+    data.energy = float(pl["intensity"]) * 4.0 * math.pi * LIGHT_SCALE["point"]
+    data.shadow_soft_size = max(float(pl.get("radius", 0.0) or 0.0), 0.01)
+    data.use_shadow = bool(pl.get("castsShadow", True))
     ob = bpy.data.objects.new(pl["name"] or "point", data)
     ob.location = e2b(pl["position"])
     bpy.context.collection.objects.link(ob)
     return ob
+
+
+def add_spot(sl):
+    data = bpy.data.lights.new(sl["name"] or "spot", "SPOT")
+    data.color = _light_color(sl)
+    data.energy = float(sl["intensity"]) * 4.0 * math.pi * LIGHT_SCALE["spot"]
+    angle = max(float(sl["angle"]), 1e-3)
+    data.spot_size = min(2.0 * angle, math.pi)
+    cone, pen = math.cos(angle), math.cos(angle * (1.0 - max(0.0, min(1.0, float(sl.get("penumbra", 0.0))))))
+    data.spot_blend = max(0.0, min(1.0, (pen - cone) / max(1.0 - cone, 1e-6)))
+    data.shadow_soft_size = max(float(sl.get("radius", 0.0) or 0.0), 0.01)
+    data.use_shadow = bool(sl.get("castsShadow", True))
+    ob = bpy.data.objects.new(sl["name"] or "spot", data)
+    ob.location = e2b(sl["position"])
+    _aim(ob, sl["forward"])
+    bpy.context.collection.objects.link(ob)
+    return ob
+
+
+def add_rect(rl):
+    """Engine: +Z normal emits, +X right; Phi = intensity, L = Phi / (pi * sides * A). Two-sided -> back-to-back pair."""
+    sides = 2 if rl.get("twoSided") else 1
+    obs = []
+    for k in range(sides):
+        n = Vector(e2b(rl["normal"])).normalized() * (1 if k == 0 else -1)
+        right = Vector(e2b(rl["right"]))
+        right = (right - n * right.dot(n)).normalized()
+        z = -n  # Blender area light emits along local -Z
+        y = z.cross(right).normalized()
+        data = bpy.data.lights.new(f"{rl['name'] or 'rect'}{'' if k == 0 else '.back'}", "AREA")
+        data.shape = "RECTANGLE"
+        data.size = float(rl["width"])
+        data.size_y = float(rl["height"])
+        data.color = _light_color(rl)
+        data.energy = float(rl["intensity"]) / sides * LIGHT_SCALE["rect"]
+        if hasattr(data, "spread"):
+            data.spread = math.pi
+        data.use_shadow = bool(rl.get("castsShadow", True))
+        ob = bpy.data.objects.new(data.name, data)
+        ob.matrix_world = Matrix((
+            (right.x, y.x, z.x, 0), (right.y, y.y, z.y, 0), (right.z, y.z, z.z, 0), (0, 0, 0, 1)
+        ))
+        ob.location = e2b(rl["position"])
+        bpy.context.collection.objects.link(ob)
+        obs.append(ob)
+    return obs
+
+
+def add_directional(dl):
+    data = bpy.data.lights.new(dl["name"] or "directional", "SUN")
+    data.color = _light_color(dl)
+    data.energy = float(dl["intensity"]) * LIGHT_SCALE["directional"]
+    data.angle = max(2.0 * float(dl.get("radius", 0.0) or 0.0), math.radians(0.53))
+    ob = bpy.data.objects.new(data.name, data)
+    _aim(ob, dl["forward"])
+    bpy.context.collection.objects.link(ob)
+    return ob
+
+
+def add_lights(desc):
+    """Returns (sun object or None, list of local light objects)."""
+    sun = add_sun(desc["sun"]) if desc["sun"]["enabled"] else None
+    local = []
+    for pl in desc.get("pointLights", []):
+        local.append(add_point(pl))
+    for sl in desc.get("spotLights", []):
+        local.append(add_spot(sl))
+    for rl in desc.get("rectLights", []):
+        local.extend(add_rect(rl))
+    for dl in desc.get("directionalLights", []):
+        local.append(add_directional(dl))
+    return sun, local
 
 
 def setup_camera(scene, cam, width, height):
@@ -181,8 +535,6 @@ def setup_camera(scene, cam, width, height):
     data.clip_start = cam.get("near", 0.05)
     data.clip_end = cam.get("far", 500.0)
     big = max(width, height)
-    # NDC offset of the projection's z column (-p8, -p9) shifts content; Blender shift is in units of the
-    # larger render dimension and moves the camera (content moves the opposite way).
     data.shift_x = (-p[8] * 0.5) * (width / big) * -1.0
     data.shift_y = (-p[9] * 0.5) * (height / big) * -1.0
     ob = bpy.data.objects.new("EEngineCamera", data)
@@ -192,11 +544,13 @@ def setup_camera(scene, cam, width, height):
     return {"fovYDeg": math.degrees(fov_y), "shift": [data.shift_x, data.shift_y]}
 
 
-def configure(scene, width, height, samples, bounces, denoise):
+# --------------------------------------------------------------------------------------------- render
+
+def configure(scene, width, height, samples, bounces, denoise, caustics=False, transmission=False):
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
     scene.cycles.use_adaptive_sampling = True
-    scene.cycles.adaptive_threshold = 0.01
+    scene.cycles.adaptive_threshold = 0.01 if denoise else 0.002
     scene.cycles.use_denoising = denoise
     if denoise:
         scene.cycles.denoiser = "OPENIMAGEDENOISE"
@@ -205,8 +559,10 @@ def configure(scene, width, height, samples, bounces, denoise):
     scene.cycles.max_bounces = bounces
     scene.cycles.diffuse_bounces = min(bounces, 6)
     scene.cycles.glossy_bounces = min(bounces, 6)
-    scene.cycles.transmission_bounces = min(bounces, 4)
-    scene.cycles.transparent_max_bounces = 4
+    scene.cycles.transmission_bounces = min(bounces, 8)
+    scene.cycles.transparent_max_bounces = 16
+    scene.cycles.caustics_reflective = bool(caustics)
+    scene.cycles.caustics_refractive = bool(caustics)
     scene.cycles.sample_clamp_direct = 0.0
     scene.cycles.sample_clamp_indirect = 0.0  # no clamp: clamping loses energy and would bias dark-hole checks
     scene.cycles.pixel_filter_type = "GAUSSIAN"
@@ -218,8 +574,18 @@ def configure(scene, width, height, samples, bounces, denoise):
     scene.view_settings.view_transform = "Standard"
     scene.view_settings.exposure = 0.0
     vl = scene.view_layers[0]
-    for name in ("combined", "diffuse_direct", "diffuse_indirect", "diffuse_color", "glossy_direct", "glossy_indirect", "glossy_color", "emit", "normal", "position", "z"):
-        setattr(vl, f"use_pass_{name}", True)
+    # Transmission passes only when physical glass is rendered: each extra 1080p float pass costs ~25 MB of
+    # host memory and the full set exhausted Blender's allocator on this machine.
+    names = ["combined", "diffuse_direct", "diffuse_indirect", "diffuse_color", "glossy_direct", "glossy_indirect",
+             "glossy_color", "emit", "normal", "position"]
+    if transmission:
+        names += ["transmission_direct", "transmission_indirect", "transmission_color"]
+    for name in names:
+        if hasattr(vl, f"use_pass_{name}"):
+            setattr(vl, f"use_pass_{name}", True)
+    for name in ("transmission_direct", "transmission_indirect", "transmission_color", "z"):
+        if name not in names and hasattr(vl, f"use_pass_{name}"):
+            setattr(vl, f"use_pass_{name}", False)
     if not any(a.name == "ContactAO" for a in vl.aovs):
         a = vl.aovs.add()
         a.name = "ContactAO"
@@ -284,12 +650,24 @@ MAIN_PASSES = {
     "combined": ("Image", 3),
     "diffDir": ("Diffuse Direct", 3), "diffInd": ("Diffuse Indirect", 3), "diffCol": ("Diffuse Color", 3),
     "glossDir": ("Glossy Direct", 3), "glossInd": ("Glossy Indirect", 3), "glossCol": ("Glossy Color", 3),
+    "transDir": ("Transmission Direct", 3), "transInd": ("Transmission Indirect", 3), "transCol": ("Transmission Color", 3),
     "emit": ("Emission", 3), "normal": ("Normal", 3), "position": ("Position", 3), "contactAo": ("ContactAO", 1),
 }
+REQUIRED_MAIN = ("combined", "diffDir", "diffInd", "diffCol", "glossDir", "glossInd", "glossCol", "emit", "normal", "position", "contactAo")
 SUN_PASSES = {
     "combined": ("Image", 3), "diffDir": ("Diffuse Direct", 3), "diffCol": ("Diffuse Color", 3),
     "glossDir": ("Glossy Direct", 3), "glossCol": ("Glossy Color", 3),
 }
+
+
+def load_calibration(path):
+    if path and os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            cal = json.load(f)
+        for k in LIGHT_SCALE:
+            if k in cal.get("scale", {}):
+                LIGHT_SCALE[k] = float(cal["scale"][k])
+    return dict(LIGHT_SCALE)
 
 
 def main():
@@ -300,43 +678,49 @@ def main():
         desc = json.load(f)
     with open(args.geom, "rb") as f:
         geom = f.read()
+    scene_dir = os.path.dirname(os.path.abspath(args.desc))
+    scales = load_calibration(args.calibration)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     device = setup_device(scene, args.cpu)
     width, height = desc["camera"]["width"], desc["camera"]["height"]
-    configure(scene, width, height, args.samples, args.max_bounces, True)
-    bsdfs = build_meshes(desc, geom, args.contact_ao_distance)
-    env = desc["environment"]
-    bg = set_world(scene, env["constantRadiance"])
-    sun_ob = add_sun(desc["sun"]) if desc["sun"]["enabled"] else None
-    points = [add_point(pl) for pl in desc.get("pointLights", [])]
+    denoise = not args.no_denoise
+    glass = tuple(x for x in args.glass_materials.split(",") if x)
+    configure(scene, width, height, args.samples, args.max_bounces, denoise, args.caustics, bool(glass))
+    imgs = load_textures(desc, scene_dir)
+    infos = build_meshes(desc, geom, args.contact_ao_distance, imgs, glass)
+    bg = set_world_from_desc(scene, desc, scene_dir)
+    sun_ob, local = add_lights(desc)
     cam_info = setup_camera(scene, desc["camera"], width, height)
 
     t_main, main_planes = render_passes(scene, out, "main.", MAIN_PASSES)
-
-    # Sun-only direct render: world black, local lights and emission off, no bounces.
-    bg.inputs["Strength"].default_value = 0.0
-    for ob in points:
-        ob.hide_render = True
-    for bsdf, e in bsdfs:
-        if max(e) > 0:
-            bsdf.inputs["Emission Strength"].default_value = 0.0
-    configure(scene, width, height, args.sun_samples, 0, False)
-    t_sun = 0.0
-    sun_planes = {}
-    if sun_ob is not None:
-        t_sun, sun_planes = render_passes(scene, out, "sun.", SUN_PASSES)
-    missing = [k for k in MAIN_PASSES if k not in main_planes]
+    missing = [k for k in REQUIRED_MAIN if k not in main_planes]
     if missing:
         raise RuntimeError(f"T1 main render is missing passes {missing}")
 
+    # Sun-only direct render: world black, local lights and emission off, no bounces.
+    t_sun, sun_planes = 0.0, {}
+    if sun_ob is not None and not args.skip_sun:
+        bg.inputs["Strength"].default_value = 0.0
+        for ob in local:
+            ob.hide_render = True
+        for info in infos:
+            if info["emission"] and info["emission_socket"] is not None:
+                info["emission_socket"].default_value = 0.0
+        configure(scene, width, height, args.sun_samples, 0, False, False)
+        t_sun, sun_planes = render_passes(scene, out, "sun.", SUN_PASSES)
+
     meta = {
-        "protocol": "eengine-t1-cycles-v1",
+        "protocol": "eengine-t1-cycles-v2",
         "blenderVersion": bpy.app.version_string,
         "device": device,
         "width": width, "height": height,
         "samples": args.samples, "sunSamples": args.sun_samples, "maxBounces": args.max_bounces,
+        "denoise": denoise, "caustics": bool(args.caustics), "glassMaterials": list(glass),
+        "lightScale": scales,
         "contactAoDistance": args.contact_ao_distance,
+        "environment": "map" if desc.get("environmentMap") else "constant",
+        "textures": {"loaded": len(imgs), "declared": len(desc.get("textures", []))},
         "renderSeconds": {"main": round(t_main, 2), "sun": round(t_sun, 2)},
         "camera": cam_info,
         "planes": {"main": main_planes, "sun": sun_planes},

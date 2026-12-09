@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// One-command Cycles look-parity run: preflight -> compare (engine / EEVEE / Cycles) -> FLIP + JOD + A/B page
+// -> gate against the case's parity thresholds. Guide: tools/diagnostics/README.md.
+//   node tools/diagnostics/parity.mjs [--case pg-lighting-parity] [--poses a,b] [--reference]
+//        [--scorecard <file>] [--metrics-only <compare-dir>] [--check]
+//   --check         only verify the environment (no GPU work); exit 0 when everything is ready
+//   --metrics-only  skip rendering, re-score an existing .local/diagnostics/compare-<stamp> directory
+//   --scorecard     phenomenon scorecard JSON (A/B page export) used for the "all 到位" gate item
+// Exit code: 0 = gate PASS, 1 = gate FAIL, 2 = environment / run error.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { REPO_ROOT, DEFAULT_CHROME } from "./browser/session.mjs";
+
+const MANIFEST = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
+const CALIBRATION = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");
+const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
+
+function parseArgs(argv) {
+  const o = { caseId: "pg-lighting-parity", poses: null, reference: false, scorecard: null, metricsOnly: null, check: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--case") o.caseId = argv[++i];
+    else if (a === "--poses") o.poses = argv[++i];
+    else if (a === "--reference") o.reference = true;
+    else if (a === "--scorecard") o.scorecard = resolve(argv[++i]);
+    else if (a === "--metrics-only") o.metricsOnly = resolve(argv[++i]);
+    else if (a === "--check") o.check = true;
+    else throw new Error(`unknown option ${a}`);
+  }
+  return o;
+}
+
+/** Every prerequisite that is NOT in git (new machine / new session). Returns { ok, items }. */
+export function preflight({ fix = true } = {}) {
+  const items = [];
+  const add = (name, ok, detail, howToFix) => items.push({ name, ok, detail, ...(ok ? {} : { fix: howToFix }) });
+  let manifest = null;
+  if (existsSync(MANIFEST)) {
+    try { manifest = JSON.parse(readFileSync(MANIFEST, "utf8")); } catch (e) { manifest = null; add("toolchain manifest", false, `unreadable: ${e.message}`, "fix the JSON (template: tools/diagnostics/toolchain-manifest.example.json)"); }
+  }
+  add("toolchain manifest", !!manifest, MANIFEST, "copy tools/diagnostics/toolchain-manifest.example.json to .local/tools/toolchain-manifest.json and fill the paths");
+  const blender = manifest?.blender;
+  add("Blender", !!(blender?.ready && blender.exe && existsSync(blender.exe)), blender?.exe ?? "-", "install Blender 5.3 and set blender.exe / ready=true in the manifest");
+  const py = manifest?.pythonAudit;
+  const pyOk = !!(py?.ready && py.exe && existsSync(py.exe));
+  add("Python audit stack", pyOk, py?.exe ?? "-", "install Python 3.12 and set pythonAudit.exe / sitePackages / ready=true");
+  if (pyOk) {
+    const r = spawnSync(py.exe, ["-c", "import flip_evaluator, pycvvdp, torch, cv2, numpy; print(torch.cuda.is_available())"], {
+      encoding: "utf8", env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" }, timeout: 120_000
+    });
+    const ok = r.status === 0;
+    add("Python packages (flip-evaluator, cvvdp, torch, opencv, numpy)", ok, ok ? `CUDA=${r.stdout.trim()}` : (r.stderr || r.stdout || "").trim().split(/\r?\n/).slice(-1)[0], "pip install --target <sitePackages> flip-evaluator cvvdp opencv-python numpy torch (see README)");
+  }
+  add("Chrome", existsSync(DEFAULT_CHROME), DEFAULT_CHROME, "install Chrome or set EENGINE_CHROME to chrome.exe");
+  for (const [name, p] of [
+    ["examples node_modules (vite)", "examples/node_modules/vite/dist/node/index.js"],
+    ["validation node_modules (playwright-core)", "validation/node_modules/playwright-core/index.mjs"]
+  ]) add(name, existsSync(resolve(REPO_ROOT, p)), p, `npm --prefix ${p.split("/")[0]} install`);
+  const dist = resolve(REPO_ROOT, "engine/.test-dist/render/surface/DisplayColorGrading.js");
+  if (!existsSync(dist) && fix) {
+    log("fix", { item: "engine/.test-dist", run: "npm --prefix engine run build:test" });
+    spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["--prefix", "engine", "run", "build:test"], { cwd: REPO_ROOT, stdio: "inherit", shell: process.platform === "win32" });
+  }
+  add("engine/.test-dist (engine display transform)", existsSync(dist), "engine/.test-dist", "npm --prefix engine run build:test");
+  if (!existsSync(CALIBRATION) && fix && blender?.exe && existsSync(blender.exe)) {
+    log("fix", { item: "light calibration", run: "calibrate.py (about 1 minute)" });
+    spawnSync(blender.exe, ["-b", "--factory-startup", "--python-exit-code", "1", "--python", resolve(REPO_ROOT, "tools/diagnostics/oracles/t1-cycles/calibrate.py"), "--", "--out", CALIBRATION], { stdio: "inherit", timeout: 20 * 60_000 });
+  }
+  let calOk = false, calDetail = CALIBRATION;
+  if (existsSync(CALIBRATION)) {
+    const s = JSON.parse(readFileSync(CALIBRATION, "utf8")).scale ?? {};
+    calOk = Object.values(s).length > 0 && Object.values(s).every((v) => Math.abs(v - 1) <= 0.01);
+    calDetail = JSON.stringify(s);
+  }
+  add("light calibration (<= 1%)", calOk, calDetail, "blender -b --factory-startup --python tools/diagnostics/oracles/t1-cycles/calibrate.py -- --out .local/diagnostics/t1-calibration.json");
+  return { ok: items.every((i) => i.ok), items, manifest };
+}
+
+function run(cmd, args, env) {
+  return new Promise((res) => {
+    const out = [];
+    const child = spawn(cmd, args, { cwd: REPO_ROOT, env: { ...process.env, ...env } });
+    const onLine = (buf) => {
+      for (const line of buf.toString("utf8").split(/\r?\n/)) {
+        if (!line.trim() || /\[ WARN:/.test(line)) continue;
+        out.push(line);
+        console.log(line.length > 600 ? `${line.slice(0, 600)}…` : line);
+      }
+    };
+    child.stdout.on("data", onLine);
+    child.stderr.on("data", onLine);
+    child.on("close", (code) => res({ code, out }));
+  });
+}
+
+/** Gate every pose's engine scores (and the scorecard) against thresholds.parity. */
+export function gate(metrics, parity, scorecard) {
+  const rows = [];
+  for (const p of metrics.poses) {
+    const e = p.metrics?.engine ?? {};
+    const card = scorecard?.[p.id] ?? null;
+    const cardItems = card ? Object.entries(card).filter(([, v]) => v?.s && v.s !== "不适用") : [];
+    const cardFail = cardItems.filter(([, v]) => v.s !== "到位").map(([k]) => k);
+    const checks = {
+      jod: typeof e.jod === "number" && e.jod >= parity.jodMin,
+      flipMean: typeof e.flipMean === "number" && e.flipMean <= parity.flipMeanMax,
+      flipBelow01: typeof e.pixelsBelow0_1 === "number" && e.pixelsBelow0_1 >= parity.flipBelow01Min,
+      displaySelfCheck: p.metrics?.displaySelfCheck?.pass === true,
+      scorecard: parity.scorecardAllPass ? (card ? cardFail.length === 0 : null) : true
+    };
+    const pass = Object.values(checks).every((v) => v === true);
+    rows.push({ id: p.id, pass, jod: e.jod, flipMean: e.flipMean, flipBelow01: e.pixelsBelow0_1, checks, scorecardNotPass: cardFail });
+  }
+  return { pass: rows.length > 0 && rows.every((r) => r.pass), thresholds: parity, poses: rows };
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const pf = preflight({ fix: !args.check });
+  for (const i of pf.items) log("preflight", i);
+  if (!pf.ok) { log("preflight-failed", { missing: pf.items.filter((i) => !i.ok).map((i) => i.name) }); process.exitCode = 2; return; }
+  if (args.check) { log("ready"); return; }
+  const caseDir = resolve(REPO_ROOT, "validation/labs/proving-ground", args.caseId);
+  const thresholds = JSON.parse(readFileSync(join(caseDir, "thresholds.json"), "utf8"));
+  const parity = thresholds.parity;
+  if (!parity) throw new Error(`${args.caseId}/thresholds.json has no "parity" section`);
+
+  let dir = args.metricsOnly;
+  if (!dir) {
+    const cmpArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-renderers.mjs"), "--case", args.caseId];
+    if (args.poses) cmpArgs.push("--poses", args.poses);
+    if (args.reference) cmpArgs.push("--reference");
+    const r = await run(process.execPath, cmpArgs);
+    const done = r.out.map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((j) => j?.stage === "done");
+    if (r.code !== 0 || !done) { log("compare-failed", { code: r.code }); process.exitCode = 2; return; }
+    dir = done.out;
+  }
+  const py = pf.manifest.pythonAudit;
+  const mArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-metrics.py"), dir];
+  if (args.scorecard) mArgs.push("--scorecard", args.scorecard);
+  const m = await run(py.exe, mArgs, { PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" });
+  if (m.code !== 0) { log("metrics-failed", { code: m.code }); process.exitCode = 2; return; }
+  const metrics = JSON.parse(readFileSync(join(dir, "metrics.json"), "utf8"));
+  const scorecard = args.scorecard && existsSync(args.scorecard) ? JSON.parse(readFileSync(args.scorecard, "utf8")) : null;
+  const g = gate(metrics, parity, scorecard);
+  writeFileSync(join(dir, "gate.json"), JSON.stringify(g, null, 2));
+  for (const r of g.poses) log("gate-pose", r);
+  log("gate", { pass: g.pass, dir, page: join(dir, "ab.html"), thresholds: parity, reference: args.reference });
+  process.exitCode = g.pass ? 0 : 1;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 2; });
+}

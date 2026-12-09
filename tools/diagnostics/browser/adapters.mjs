@@ -149,4 +149,5 @@ function makeHookAdapter(id, hook, defaultPage) {
 export const giLabAdapter = makeHookAdapter("gi-lab", "giLab", "/modules/gi-lab/index.html");
 export const provingGroundAdapter = makeHookAdapter("proving-ground", "provingGround", "/modules/proving-ground/sun-shadow/index.html");
 
-export const ADAPTERS = { "gi-lab": giLabAdapter, "proving-ground": provingGroundAdapter };
+export const lightingParityAdapter = makeHookAdapter("lighting-parity", "parityLab", "/modules/lighting-parity/index.html");
+export const ADAPTERS = { "gi-lab": giLabAdapter, "proving-ground": provingGroundAdapter, "lighting-parity": lightingParityAdapter };

@@ -1,0 +1,14 @@
+{
+  "id": "lighting-parity",
+  "title": "Lighting Parity · Cycles 观感对标",
+  "description": "程序化室内光照对标场景：高窗阳光与半影、色溢、多次弹射走廊、木地板清漆与抛光大理石反射、金属粗糙度阶梯、清漆车漆球、alpha 玻璃、点光 / 聚光 / 面光灯箱 / 自发光灯牌、物理天空天井。所有材质与灯光可由 T1 导出器一比一导入 Cycles 做 A/B 对比。",
+  "tags": [
+    "module",
+    "lighting",
+    "cycles",
+    "reference",
+    "procedural",
+    "diagnostics",
+    "webgpu"
+  ]
+}

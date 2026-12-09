@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""
+Perceptual scores + A/B page for a renderer comparison directory (tools/diagnostics/compare-renderers.mjs).
+
+For every pose: engine / EEVEE / Cycles images (all through the engine's own display transform) are scored
+against Cycles with NVIDIA FLIP (LDR, display-referred, 1080p at 67 px/deg) and ColorVideoVDP (JOD, image mode,
+standard_fhd display, CUDA when available). A display self-check compares the CPU engine display transform of
+the engine's linear frame with the engine's real on-screen pixels (screenshot); the scores are only meaningful
+when that check passes.
+Writes metrics.json, per-pose FLIP heatmaps and JPEG views, and ab.html (A/B switch, wipe, zoom, heatmaps,
+phenomenon scorecard kept in localStorage and exportable as JSON).
+
+Usage: python compare-metrics.py <compare-dir> [--scorecard scorecard.json]
+"""
+import argparse
+import json
+import os
+import sys
+
+import cv2
+import numpy as np
+
+PHENOMENA = [
+    ("soft-shadow", "软阴影 / 半影", "离遮挡物越远阴影越软；窗格光斑边缘"),
+    ("contact-shadow", "接触阴影", "物体贴地处的暗线、桌腿与杯子"),
+    ("color-bleed", "色溢", "红 / 绿墙把相邻白墙、天花板染色"),
+    ("multi-bounce", "多次弹射", "无直射光区域（走廊、背光面）的亮度与过渡"),
+    ("sky-falloff", "天光衰减", "从天井 / 窗口向室内逐渐变暗"),
+    ("roughness-continuity", "粗糙度连续", "金属阶梯由镜面到磨砂无断档"),
+    ("metal-reflection", "金属反射", "铬球 / 金球倒影清晰，无噪点色块"),
+    ("clearcoat", "清漆", "车漆球与木地板的清漆高光层"),
+    ("specular-occlusion", "镜面遮蔽", "缝隙、凹处、物体下方反射变暗"),
+    ("local-lights", "局部光", "点光衰减、聚光光斑、面光灯箱照明"),
+    ("emissive-lighting", "自发光照亮", "灯牌照亮周围墙面"),
+    ("transparency", "透明 / 玻璃", "玻璃隔断可见、透出背后场景"),
+    ("texture-detail", "纹理细节", "砖缝法线、木纹、大理石纹理与粗糙度变化"),
+    ("artifacts", "无瑕疵", "无马赛克、噪点、漏光、撕裂、闪烁"),
+]
+
+
+def load_rgb(path):
+    # cv2.imread cannot open non-ASCII Windows paths (the repo lives under "EEngine - 副本").
+    if not os.path.exists(path):
+        return None
+    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+def flip_ldr(ref, test):
+    import flip_evaluator
+    r = ref.astype(np.float32) / 255.0
+    t = test.astype(np.float32) / 255.0
+    err, mean, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True)
+    heat, _, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False)
+    err = np.asarray(err, dtype=np.float32)
+    if err.ndim == 3:
+        err = err[..., 0]
+    return float(mean), err, np.asarray(heat, dtype=np.float32)
+
+
+_cvvdp = None
+
+
+def jod(ref, test):
+    global _cvvdp
+    try:
+        import pycvvdp
+        import torch
+        if _cvvdp is None:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            _cvvdp = pycvvdp.cvvdp(display_name="standard_fhd", heatmap=None, quiet=True, device=device)
+        q, _ = _cvvdp.predict(test, ref, dim_order="HWC")
+        return round(float(q), 3)
+    except Exception as e:  # report, do not fail the whole run
+        return f"error: {e}"
+
+
+def write_jpg(path, rgb, q=90):
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, q])
+    if ok:
+        buf.tofile(path)
+
+
+def pose_metrics(d):
+    eng, cyc, eev = (load_rgb(os.path.join(d, f"{k}.png")) for k in ("engine", "cycles", "eevee"))
+    if eng is None or cyc is None:
+        return None
+    out = {}
+    shot = load_rgb(os.path.join(d, "engine_display.png"))
+    if shot is not None and shot.shape == eng.shape:
+        diff = np.abs(shot.astype(np.int16) - eng.astype(np.int16)).max(axis=2)
+        m, _, _ = flip_ldr(shot, eng)
+        out["displaySelfCheck"] = {
+            "meanAbsDiff255": round(float(diff.mean()), 3),
+            "p99AbsDiff255": float(np.percentile(diff, 99)),
+            "flip": round(m, 4),
+            "pass": bool(m < 0.02 and np.percentile(diff, 99) <= 6),
+        }
+    for name, img in (("engine", eng), ("eevee", eev)):
+        if img is None:
+            continue
+        m, err, heat = flip_ldr(cyc, img)
+        out[name] = {
+            "flipMean": round(m, 4),
+            "flipP95": round(float(np.percentile(err, 95)), 4),
+            "pixelsBelow0_1": round(float((err < 0.1).mean()), 4),
+            "jod": jod(cyc, img),
+        }
+        write_jpg(os.path.join(d, f"flip_{name}.jpg"), np.clip(heat * 255, 0, 255).astype(np.uint8))
+    for k, img in (("engine", eng), ("eevee", eev), ("cycles", cyc), ("engine_display", shot)):
+        if img is not None:
+            write_jpg(os.path.join(d, f"{k}.jpg"), img)
+    g = load_rgb(os.path.join(d, "cycles_glass.png"))
+    if g is not None:
+        write_jpg(os.path.join(d, "cycles_glass.jpg"), g)
+    return out
+
+
+PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>引擎 vs Cycles · A/B</title>
+<style>
+:root{color-scheme:dark}body{margin:0;font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif;background:#111;color:#ddd}
+header{display:flex;gap:8px;align-items:center;padding:8px 12px;background:#1b1b1b;flex-wrap:wrap;position:sticky;top:0;z-index:5}
+button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:4px;padding:4px 10px;cursor:pointer}
+button.on{background:#3d6cff;border-color:#3d6cff;color:#fff}
+#stage{position:relative;overflow:hidden;height:calc(100vh - 230px);background:#000;cursor:grab}
+#stage img{position:absolute;left:0;top:0;transform-origin:0 0;image-rendering:auto;user-select:none;-webkit-user-drag:none}
+#b{clip-path:inset(0 0 0 50%)}#line{position:absolute;top:0;bottom:0;width:2px;background:#fff8;pointer-events:none}
+.lbl{position:absolute;top:8px;padding:2px 8px;background:#000a;border-radius:3px;pointer-events:none;font-weight:600}
+#metrics{padding:8px 12px;display:flex;gap:24px;flex-wrap:wrap}table{border-collapse:collapse}td,th{border:1px solid #333;padding:3px 8px;text-align:left}
+.ok{color:#6c6}.bad{color:#f66}.mid{color:#fc6}#card{padding:8px 12px 40px}select{background:#222;color:#ddd;border:1px solid #444}
+small{color:#999}
+</style></head><body>
+<header><b>姿态</b><span id="poses"></span><span style="width:16px"></span><b>A</b><span id="ma"></span><b>B</b><span id="mb"></span>
+<button id="wipe">分割滑块</button><button id="fit">适配</button><small>空格 A/B 互换 · 1–6 切换 B · 滚轮缩放 · 拖动平移</small></header>
+<div id="stage"><img id="a"><img id="b"><div id="line"></div><div class="lbl" id="la" style="left:8px"></div><div class="lbl" id="lb" style="right:8px"></div></div>
+<div id="metrics"></div><div id="card"></div>
+<script>
+const DATA=__DATA__;const PH=__PH__;
+const VIEWS=[["engine","引擎"],["cycles","Cycles"],["eevee","EEVEE"],["cycles_glass","Cycles 物理玻璃"],["flip_engine","FLIP 引擎↔Cycles"],["flip_eevee","FLIP EEVEE↔Cycles"],["engine_display","引擎屏幕截图"]];
+let pose=DATA.poses[0].id,A="engine",B="cycles",wipe=true,split=.5,z=1,ox=0,oy=0;
+const $=s=>document.querySelector(s),stage=$("#stage"),ia=$("#a"),ib=$("#b");
+function btns(el,list,cur,fn){el.innerHTML="";for(const[k,n]of list){const b=document.createElement("button");b.textContent=n;if(k===cur)b.className="on";b.onclick=()=>fn(k);el.appendChild(b)}}
+function draw(){btns($("#poses"),DATA.poses.map(p=>[p.id,p.label||p.id]),pose,k=>{pose=k;draw()});btns($("#ma"),VIEWS,A,k=>{A=k;draw()});btns($("#mb"),VIEWS,B,k=>{B=k;draw()});
+ia.src=`${pose}/${A}.jpg`;ib.src=`${pose}/${B}.jpg`;$("#la").textContent="A · "+VIEWS.find(v=>v[0]===A)[1];$("#lb").textContent="B · "+VIEWS.find(v=>v[0]===B)[1];$("#wipe").className=wipe?"on":"";xf();metrics();card()}
+function xf(){for(const i of[ia,ib])i.style.transform=`translate(${ox}px,${oy}px) scale(${z})`;const w=stage.clientWidth;ib.style.clipPath=wipe?`inset(0 0 0 ${split*100}%)`:"none";ib.style.opacity=wipe?1:1;$("#line").style.display=wipe?"block":"none";$("#line").style.left=(split*w)+"px"}
+function fit(){const w=stage.clientWidth,h=stage.clientHeight;z=Math.min(w/1920,h/1080);ox=(w-1920*z)/2;oy=(h-1080*z)/2;xf()}
+stage.addEventListener("wheel",e=>{e.preventDefault();const r=stage.getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top,k=e.deltaY<0?1.15:1/1.15;ox=mx-(mx-ox)*k;oy=my-(my-oy)*k;z*=k;xf()},{passive:false});
+let drag=null;stage.addEventListener("mousedown",e=>{drag=[e.clientX,e.clientY,ox,oy,e.shiftKey]});addEventListener("mouseup",()=>drag=null);
+addEventListener("mousemove",e=>{const r=stage.getBoundingClientRect();if(drag){ox=drag[2]+e.clientX-drag[0];oy=drag[3]+e.clientY-drag[1];xf()}else if(wipe&&e.altKey){split=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));xf()}});
+stage.addEventListener("dblclick",e=>{const r=stage.getBoundingClientRect();split=(e.clientX-r.left)/r.width;xf()});
+addEventListener("keydown",e=>{if(e.target.tagName==="SELECT"||e.target.tagName==="TEXTAREA")return;if(e.code==="Space"){e.preventDefault();[A,B]=[B,A];draw()}const n=+e.key;if(n>=1&&n<=VIEWS.length){B=VIEWS[n-1][0];draw()}});
+$("#wipe").onclick=()=>{wipe=!wipe;draw()};$("#fit").onclick=fit;addEventListener("resize",fit);
+const cls=(v,good,bad,lower=true)=>typeof v!=="number"?"":(lower?(v<=good?"ok":v>=bad?"bad":"mid"):(v>=good?"ok":v<=bad?"bad":"mid"));
+function metrics(){const p=DATA.poses.find(p=>p.id===pose),m=p.metrics||{},row=(n,x)=>x?`<tr><td>${n}</td><td class="${cls(x.flipMean,.08,.2)}">${x.flipMean}</td><td>${x.flipP95}</td><td class="${cls(x.pixelsBelow0_1,.9,.6,false)}">${(x.pixelsBelow0_1*100).toFixed(1)}%</td><td class="${cls(x.jod,8.5,7,false)}">${x.jod}</td><td>${x.meanLumRatioToCycles??""}</td></tr>`:"";
+const s=m.displaySelfCheck;$("#metrics").innerHTML=`<table><tr><th>对 Cycles</th><th>FLIP 均值↓</th><th>FLIP P95↓</th><th>FLIP&lt;0.1 像素↑</th><th>JOD↑ (10=无差别)</th><th>平均亮度比</th></tr>${row("引擎",m.engine&&{...m.engine,meanLumRatioToCycles:p.lum?.engine})}${row("EEVEE",m.eevee&&{...m.eevee,meanLumRatioToCycles:p.lum?.eevee})}</table>
+<div>显示变换自检（CPU 引擎显示变换 vs 引擎真实屏幕像素）：${s?`<span class="${s.pass?"ok":"bad"}">${s.pass?"通过":"未通过"}</span> FLIP ${s.flip} · 平均差 ${s.meanAbsDiff255}/255 · P99 ${s.p99AbsDiff255}/255`:"无截图"}<br><small>${p.display?`曝光 ${p.display.exposure} · tonemap ${p.display.toneMapping} · RCAS ${p.display.rcasStrength} · 未实现：${(p.display.unsupported||[]).join("、")||"无"}`:""}</small><br><small>${(p.warnings||[]).join("<br>")}</small></div>`}
+const KEY="parity-scorecard:"+DATA.id;function load(){try{return JSON.parse(localStorage.getItem(KEY))||DATA.scorecard||{}}catch{return DATA.scorecard||{}}}
+function card(){const sc=load(),cur=sc[pose]||{};let h=`<h3>现象打分卡 · ${pose}</h3><table><tr><th>现象</th><th>看什么</th><th>判定</th><th>备注</th></tr>`;
+for(const[k,n,d]of PH){const v=cur[k]||{};h+=`<tr><td>${n}</td><td><small>${d}</small></td><td><select data-k="${k}">${["","到位","接近","差距大","不适用"].map(o=>`<option ${o===(v.s||"")?"selected":""}>${o}</option>`).join("")}</select></td><td><textarea data-n="${k}" rows="1" cols="60">${v.n||""}</textarea></td></tr>`}
+h+=`</table><p><button id="exp">导出打分卡 JSON</button> <small>判定保存在浏览器本地；首次打开时预填的是工具 / 助手的初判，以你的判定为准。</small></p>`;$("#card").innerHTML=h;
+for(const el of document.querySelectorAll("[data-k],[data-n]"))el.onchange=()=>{const sc=load();sc[pose]=sc[pose]||{};const k=el.dataset.k||el.dataset.n;sc[pose][k]=sc[pose][k]||{};if(el.dataset.k)sc[pose][k].s=el.value;else sc[pose][k].n=el.value;localStorage.setItem(KEY,JSON.stringify(sc))};
+$("#exp").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(load(),null,2)],{type:"application/json"}));a.download=`scorecard-${DATA.id}.json`;a.click()}}
+ia.onload=()=>{if(!window._fitted){window._fitted=1;fit()}};draw();
+</script></body></html>"""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dir")
+    ap.add_argument("--scorecard", default="")
+    a = ap.parse_args()
+    root = os.path.abspath(a.dir)
+    with open(os.path.join(root, "summary.json"), encoding="utf-8") as f:
+        summary = json.load(f)
+    labels = summary.get("labels", {})
+    poses = []
+    for entry in summary["poses"]:
+        if "error" in entry:
+            continue
+        d = os.path.join(root, entry["id"])
+        m = pose_metrics(d)
+        if m is None:
+            continue
+        poses.append({
+            "id": entry["id"], "label": labels.get(entry["id"], entry["id"]), "metrics": m,
+            "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": entry.get("eevee", {}).get("meanLumRatioToCycles")},
+            "display": entry.get("display"), "warnings": entry.get("warnings", []),
+        })
+        print(json.dumps({"pose": entry["id"], **m}, ensure_ascii=False), flush=True)
+    scorecard = {}
+    if a.scorecard and os.path.exists(a.scorecard):
+        with open(a.scorecard, encoding="utf-8") as f:
+            scorecard = json.load(f)
+    data = {"id": os.path.basename(root), "poses": poses, "scorecard": scorecard}
+    with open(os.path.join(root, "metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    html = PAGE.replace("__DATA__", json.dumps(data, ensure_ascii=False)).replace("__PH__", json.dumps(PHENOMENA, ensure_ascii=False))
+    with open(os.path.join(root, "ab.html"), "w", encoding="utf-8") as f:
+        f.write(html)
+    print(json.dumps({"stage": "done", "page": os.path.join(root, "ab.html")}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

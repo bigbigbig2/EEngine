@@ -1,0 +1,68 @@
+{
+  "id": "pg-lighting-parity",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "Cycles look-parity range: engine vs Cycles (physical sky bake, textures, clearcoat, alpha glass, point / spot / rect lights) at the same camera and resolution.",
+  "adapter": "lighting-parity",
+  "page": "/modules/lighting-parity/index.html",
+  "query": {
+    "exposure": "fixed"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 240,
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "hall",
+      "floor",
+      "shafts",
+      "corridor",
+      "atrium",
+      "glass"
+    ],
+    "sky": true,
+    "lighting": null,
+    "dynamicsOff": null,
+    "skyWidth": 2048,
+    "skyHeight": 1024,
+    "glass": [
+      "Glass pane (alpha)"
+    ]
+  },
+  "poses": [
+    {
+      "id": "hall",
+      "view": "hall",
+      "settleFrames": 240
+    },
+    {
+      "id": "floor",
+      "view": "floor",
+      "settleFrames": 240
+    },
+    {
+      "id": "shafts",
+      "view": "shafts",
+      "settleFrames": 240
+    },
+    {
+      "id": "corridor",
+      "view": "corridor",
+      "settleFrames": 240
+    },
+    {
+      "id": "atrium",
+      "view": "atrium",
+      "settleFrames": 240
+    },
+    {
+      "id": "glass",
+      "view": "glass",
+      "settleFrames": 240
+    }
+  ]
+}

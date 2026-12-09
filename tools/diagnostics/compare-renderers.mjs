@@ -1,0 +1,242 @@
+#!/usr/bin/env node
+// Three-way renderer comparison for gi-lab: EEngine / EEVEE / Cycles, same scene, same camera, same resolution.
+//   node tools/diagnostics/compare-renderers.mjs [--case pg-seed-gi-lab] [--poses a,b] [--eevee-samples 64]
+//        [--reference] (Cycles 1024 spp, no denoise, no caustics) [--sky] (bake the engine's physical sky for Cycles)
+//        [--glass name,name] (extra Cycles render with these materials as physical glass, gap evidence only)
+// Uses the T1 poses of pg-seed-gi-lab (authored constant environment, dynamics off: the only lighting Cycles can
+// reproduce). The scene is exported from the frame the engine just rendered (exportSceneForCycles); Cycles goes
+// through the T1 cache, EEVEE is rendered with the same scene builders (render_eevee.py).
+// All three are linear radiance; one exposure (from Cycles) and one tonemap are applied to all, so differences
+// are light transport, not grading. EEVEE is a reference line, never a truth.
+// Output: .local/diagnostics/compare-<stamp>/<pose>/{engine,eevee,cycles,triptych,engine_display}.png + summary.json
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
+import { ADAPTERS } from "./browser/adapters.mjs";
+import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
+import { blenderExe, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { luminance } from "./detectors/numeric.mjs";
+import { encodePng } from "./lib/png.mjs";
+import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
+
+const DEFAULT_POSES = ["t1-specular-floor", "t1-specular", "t1-cornell", "t1-pillars"];
+const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
+const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+
+function parseArgs(argv) {
+  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, sky: false, glass: [] };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--case") o.caseId = argv[++i];
+    else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
+    else if (argv[i] === "--reference") o.reference = true;
+    else if (argv[i] === "--sky") o.sky = true;
+    else if (argv[i] === "--glass") o.glass = argv[++i].split(",").filter(Boolean);
+    else if (argv[i] === "--eevee-samples") o.eeveeSamples = Number(argv[++i]);
+    else throw new Error(`unknown option ${argv[i]}`);
+  }
+  return o;
+}
+
+function tonemapToRgba(hdr, n, exposure) {
+  const out = new Uint8Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < 3; c++) {
+      const x = Math.max(0, (hdr[i * 3 + c] || 0) * exposure);
+      out[i * 4 + c] = Math.round(255 * Math.pow(x / (1 + x), 1 / 2.2));
+    }
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+function downsample2(rgba, w, h) {
+  const W = w >> 1, H = h >> 1, out = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) for (let c = 0; c < 4; c++) {
+    const a = ((2 * y) * w + 2 * x) * 4 + c, b = a + w * 4;
+    out[(y * W + x) * 4 + c] = (rgba[a] + rgba[a + 4] + rgba[b] + rgba[b + 4] + 2) >> 2;
+  }
+  return { data: out, w: W, h: H };
+}
+
+function triptych(panels, w, h) {
+  const small = panels.map((p) => downsample2(p, w, h));
+  const W = small[0].w, H = small[0].h, gap = 6, TW = W * small.length + gap * (small.length - 1);
+  const out = new Uint8Array(TW * H * 4).fill(255);
+  small.forEach((s, k) => {
+    for (let y = 0; y < H; y++) out.set(s.data.subarray(y * W * 4, (y + 1) * W * 4), (y * TW + k * (W + gap)) * 4);
+  });
+  return encodePng(TW, H, out);
+}
+
+function lumStats(hdr, ref, valid, n) {
+  let s = 0, r = 0, k = 0;
+  for (let i = 0; i < n; i++) {
+    if (!valid[i]) continue;
+    s += luminance(hdr[i * 3], hdr[i * 3 + 1], hdr[i * 3 + 2]);
+    r += luminance(ref[i * 3], ref[i * 3 + 1], ref[i * 3 + 2]);
+    k++;
+  }
+  return { meanLumRatioToCycles: r > 0 ? +(s / r).toFixed(3) : null, pixels: k };
+}
+
+async function renderPose(c, args, t1Options, compare) {
+  const { id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display } = c;
+  const n = width * height;
+  const tc = Date.now();
+  const t1Run = renderT1({ repoRoot: REPO_ROOT, desc: exported.desc, geom: exported.geom, textures: exported.textures, environmentMap, camera, width, height, options: t1Options });
+  if (t1Run.status !== "VALID") throw new Error(`${id}: Cycles failed: ${t1Run.reason}`);
+  const cycles = loadT1(t1Run.dir).main.combined;
+  const cyclesMs = Date.now() - tc;
+  // Self-check of sky units: camera-visible sky (depth 0) must agree between the engine and Cycles.
+  const ratios = [];
+  for (let i = 0; i < n; i += 13) {
+    if (depth[i] > 0) continue;
+    const e = luminance(engineHdr[i * 3], engineHdr[i * 3 + 1], engineHdr[i * 3 + 2]);
+    const cy = luminance(cycles[i * 3], cycles[i * 3 + 1], cycles[i * 3 + 2]);
+    if (cy > 1e-6) ratios.push(e / cy);
+  }
+  ratios.sort((a, b) => a - b);
+  const skyCheck = ratios.length ? { skyPixelsSampled: ratios.length, medianEngineOverCycles: +ratios[ratios.length >> 1].toFixed(4) } : { skyPixelsSampled: 0 };
+
+  const te = Date.now();
+  const r = spawnSync(blenderExe(REPO_ROOT), [
+    "-b", "--factory-startup", "--python-exit-code", "1",
+    "--python", resolve(REPO_ROOT, "tools/diagnostics/oracles/t1-cycles/render_eevee.py"), "--",
+    "--desc", join(t1Run.dir, "scene.json"), "--geom", join(t1Run.dir, "scene.bin"), "--out", dir,
+    "--samples", String(args.eeveeSamples)
+  ], { encoding: "utf8", timeout: 15 * 60_000, maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0 || !existsSync(join(dir, "eevee.meta.json"))) {
+    const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.split(/\r?\n/).filter(Boolean).slice(-15).join("\n");
+    throw new Error(`${id}: EEVEE failed (${r.status ?? r.signal}):\n${tail}`);
+  }
+  const eeveeMeta = JSON.parse(readFileSync(join(dir, "eevee.meta.json"), "utf8"));
+  const eb = readFileSync(join(dir, eeveeMeta.planes.combined.file));
+  const eevee = new Float32Array(eb.buffer, eb.byteOffset, eb.byteLength / 4).slice();
+  if (eevee.length !== n * 3 || cycles.length !== n * 3) throw new Error(`${id}: resolution mismatch`);
+  const eeveeMs = Date.now() - te;
+
+  // One exposure for all three, from the Cycles image (median luminance of geometry pixels -> 0.18).
+  const valid = new Uint8Array(n);
+  const lums = [];
+  for (let i = 0; i < n; i++) {
+    if (depth[i] > 0 && Number.isFinite(depth[i])) valid[i] = 1;
+    if (valid[i] && (i % 7) === 0) lums.push(luminance(cycles[i * 3], cycles[i * 3 + 1], cycles[i * 3 + 2]));
+  }
+  lums.sort((a, b) => a - b);
+  const exposure = 0.18 / Math.max(lums[lums.length >> 1] ?? 1, 1e-6);
+  // All three images go through the ENGINE's own display transform (exposure, RCAS, grade, tone curve, LUT).
+  const view = await engineDisplayTransform(REPO_ROOT, display);
+  const panels = [engineHdr, eevee, cycles].map((h) => view.apply(h, width, height));
+  writeFileSync(join(dir, "display.json"), JSON.stringify({ ...view.info, state: { fixedExposure: display.fixedExposure, displayExposure: display.displayExposure, toneMapping: display.toneMapping } }, null, 2));
+  writeFileSync(join(dir, "cycles.f32"), Buffer.from(cycles.buffer, cycles.byteOffset, cycles.byteLength));
+  ["engine", "eevee", "cycles"].forEach((name, k) => writeFileSync(join(dir, `${name}.png`), encodePng(width, height, panels[k])));
+  writeFileSync(join(dir, "triptych.png"), triptych(panels, width, height));
+  const entry = {
+    id, width, height, exposure: +exposure.toFixed(4), display: view.info,
+    engine: lumStats(engineHdr, cycles, valid, n),
+    eevee: { ...lumStats(eevee, cycles, valid, n), engineName: eeveeMeta.engine, probe: eeveeMeta.probe, renderSeconds: eeveeMeta.renderSeconds, wallMs: eeveeMs },
+    cycles: { cached: t1Run.cached, wallMs: cyclesMs, dir: t1Run.dir, options: t1Options },
+    sky: skyInfo,
+    skyCheck,
+    warnings
+  };
+  // Optional gap evidence: the same view with the named materials as physical (refracting) glass.
+  const glass = args.glass.length ? args.glass : compare.glass ?? [];
+  if (glass.length) {
+    const g = renderT1({ repoRoot: REPO_ROOT, desc: exported.desc, geom: exported.geom, textures: exported.textures, environmentMap, camera, width, height, options: { ...t1Options, glassMaterials: glass } });
+    if (g.status === "VALID") {
+      writeFileSync(join(dir, "cycles_glass.png"), encodePng(width, height, view.apply(loadT1(g.dir).main.combined, width, height)));
+      entry.cyclesGlass = { dir: g.dir, cached: g.cached };
+    } else entry.cyclesGlass = { status: g.status, reason: g.reason };
+  }
+  return entry;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
+  const compare = caseDef.compare ?? {};
+  const poseIds = args.poses ?? compare.poses ?? DEFAULT_POSES;
+  const t1Options = args.reference ? { samples: 1024, denoise: false, caustics: false, sunSamples: 64 } : {};
+  const adapter = ADAPTERS[caseDef.adapter];
+  const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `compare-${stamp()}`);
+  mkdirSync(outRoot, { recursive: true });
+  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-compare", waitMs: 120_000 });
+  let session;
+  const summary = { viewport: caseDef.viewport, environmentRadiance: caseDef.t1?.environmentRadiance, poses: [] };
+  const captured = [];
+  let wantSky = false;
+  try {
+    session = await openSession({ viewport: caseDef.viewport });
+    await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+    await adapter.ready(session);
+    await adapter.configure(session, caseDef);
+    await adapter.step(session, 2);
+    wantSky = args.sky || !!compare.sky;
+    const lighting = "lighting" in compare ? compare.lighting : wantSky ? null : "authored";
+    if (lighting) await adapter.setLighting(session, lighting);
+    const dynamicsOff = "dynamicsOff" in compare ? compare.dynamicsOff : { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
+    if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
+    const w = await adapter.waitForFrames(session);
+    if (!w.ready) throw new Error("no frame after configuring the comparison scene");
+    log("session", { origin: session.origin, out: outRoot });
+    // Phase 1 (browser + GPU): capture every pose, export its scene and sky. Blender runs only after the
+    // browser is closed: a 1080p engine page and a 1080p Cycles render together exhaust host memory
+    // (2026-12-10: Blender calloc failed at 1.17 GB with the page still open).
+    for (const id of poseIds) {
+      const pose = caseDef.poses.find((p) => p.id === id);
+      if (!pose) throw new Error(`unknown pose ${id}`);
+      const dir = join(outRoot, id);
+      mkdirSync(dir, { recursive: true });
+      await adapter.setPose(session, pose);
+      await adapter.step(session, pose.settleFrames ?? 160);
+      const ch = await captureChannels(session, ["linear_hdr", "depth_linear"]);
+      const { width, height } = ch.depth_linear;
+      const camera = ch.depth_linear.meta.camera;
+      const engineHdr = pick(ch.linear_hdr, [0, 1, 2]);
+      const depth = pick(ch.depth_linear, [0]);
+      // Canvas-only pixels for the display self-check (hide overlays, keep the frame untouched).
+      await session.page.evaluate(() => { for (const el of document.querySelectorAll("body > *:not(main), #loading, .engine-loading-screen")) el.style.visibility = "hidden"; });
+      await session.page.screenshot({ path: join(dir, "engine_display.png") });
+      const display = await captureDisplayState(session);
+      writeFileSync(join(dir, "engine.f32"), Buffer.from(engineHdr.buffer, engineHdr.byteOffset, engineHdr.byteLength));
+      const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
+      let environmentMap = null, skyInfo = null;
+      if (wantSky) {
+        const s = await session.ecp("visual", "bake_sky_equirect", { width: compare.skyWidth ?? 2048, height: compare.skyHeight ?? 1024 });
+        const b = Buffer.from(s.rgbBase64, "base64");
+        environmentMap = { width: s.width, height: s.height, data: new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4).slice() };
+        skyInfo = { width: s.width, height: s.height, skyLuminanceScale: s.skyLuminanceScale, skyIblScale: s.skyIblScale, source: s.source, groundSunIrradiance: s.groundSunIrradiance };
+        // Physical source: the snapshot sun is top-of-atmosphere; the engine lights with the ground-level value.
+        if (s.source === "physical" && exported.desc.sun.enabled) exported.desc.sun.irradiance = [...s.groundSunIrradiance];
+      }
+      const warnings = [...(exported.desc.warnings ?? []), ...distanceFadeWarnings(exported.desc, exported.geom)];
+      if (skyInfo && Math.abs(skyInfo.skyIblScale - 1) > 1e-3) warnings.push(`engine sky_ibl_scale = ${skyInfo.skyIblScale}: surfaces see a scaled sky, the camera an unscaled one (Cycles uses the camera-visible sky)`);
+      writeFileSync(join(dir, "export-warnings.json"), JSON.stringify(warnings, null, 2));
+      captured.push({ id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display });
+      log("captured", { id });
+    }
+  } finally {
+    await session?.close().catch(() => {});
+  }
+  // Phase 2 (Blender only): Cycles + EEVEE per pose; one failing pose does not abort the others.
+  try {
+    for (const c of captured) {
+      try {
+        const entry = await renderPose(c, args, t1Options, compare);
+        summary.poses.push(entry);
+        log("pose", entry);
+      } catch (error) {
+        summary.poses.push({ id: c.id, error: String(error?.message ?? error) });
+        log("pose-failed", { id: c.id, error: String(error?.message ?? error).slice(0, 2000) });
+      }
+    }
+  } finally {
+    lock.release();
+  }
+  writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summary, null, 2));
+  log("done", { out: outRoot });
+}
+
+main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });

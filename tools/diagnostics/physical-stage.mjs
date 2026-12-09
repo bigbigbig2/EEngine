@@ -45,7 +45,7 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
   const camera = base.meta.camera;
   const exported = await exportSceneForCycles(session, { environmentRadiance: cfg.environmentRadiance ?? null });
   const surface = reconstructSurface({ width, height, depth: pick(base, [1]), linearDistance: pick(base, [0]), normal: take("geo_normal", [0, 1, 2]), camera }, { sunDirection: exported.desc.sun.direction, minNdotL: -2 });
-  const t1Run = renderT1({ repoRoot: REPO_ROOT, desc: exported.desc, geom: exported.geom, camera, width, height, options: cfg.options ?? {} });
+  const t1Run = renderT1({ repoRoot: REPO_ROOT, desc: exported.desc, geom: exported.geom, textures: exported.textures, camera, width, height, options: cfg.options ?? {} });
   if (t1Run.status !== "VALID") return fail(t1Run.reason);
   const t1 = loadT1(t1Run.dir);
   if (t1.meta.width !== width || t1.meta.height !== height) return fail(`T1 ${t1.meta.width}x${t1.meta.height} != ${width}x${height}`);

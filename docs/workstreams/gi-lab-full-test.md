@@ -26,7 +26,8 @@ verifies:
 
 - **唯一活跃的渲染画质 / 性能工作线。** 2026-12-09 用户决定：不建单独的效果靶场，把 gi-lab 一个示例测透，修掉其中暴露的引擎问题；之后换其他示例时，复制同一用例模板再跑一遍。
 - 接手渲染诊断 v3：D1（内核与检测器）、D2（探针与归因）、D3（时域）已闭合；D4（物理真值、性能同账与门禁）部分完成。诊断工具链继续作为本工作线的测试手段，原工作线已归档。
-- **当前卡：T1 全量覆盖与基线台账（待用户授权开工）。**
+- **G1 gi-lab 全测与修复（2026-12-09 用户授权开工）。** 不按效果拆卡；修复按台账逐条推进。1080p 全量基线已跑 21 / 39 位姿，结果在 `.local/diagnostics/pg-seed-gi-lab-20261209-163903/ledger.partial.json`，可 `--resume` 续跑。
+- **当前卡：P1 Cycles 观感对标（2026-12-10 用户授权开工）。** 导出器 v2、`lighting-parity` 示例、引擎显示变换统一、FLIP / JOD 与 A/B 页已完成；基线见 [报告](../reports/2026-12-10-cycles-parity-baseline/README.md)（JOD 7.6–8.3，5 / 6 机位优于 EEVEE）。待做：1024 spp 参考档、门槛确认、分量对账。
 - **旧总账不作为证据**：`docs/history/audits/` 中「gi-lab specular 4×4 马赛克已消除、M11 反射 PASS」的结论，被 2026-12-09 用户截图（specular 区地面成块马赛克、金属球斑驳噪点）推翻。
 - 已知缺陷（诊断 v3 结论，阈值均为 draft，未经全量复跑）：
 
@@ -67,35 +68,65 @@ verifies:
 
 | 模块 | 目标 | 验收口径 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
-| **T1 全量覆盖与基线台账** | 覆盖矩阵铺满、全部静态位姿 T1、逐 pass 计时、全量基线台账 | [T1 卡](#t1-全量覆盖与基线台账) | 未测 | — |
-| F1 太阳阴影（VSM） | 修 S1 两个 owner | 未开卡 | — | — |
-| F2 AO | 按台账 | 未开卡 | — | — |
-| F3 GI 漫反射 | 修 S3 / S4 / S5 的 `gi/*` owner | 未开卡 | — | — |
-| F4 反射（SSSR / Mirror SDF / IBL） | 修 S2 | 未开卡 | — | — |
-| F5 时域、曝光与后处理 | 静止闪烁、切镜收敛 | 未开卡 | — | — |
-| F6 闭合 | 阈值冻结、全量复跑、性能同账无回退 | 未开卡 | — | — |
-
-F 卡的顺序和内容由 T1 台账决定，开卡前经用户确认。
+| **G1 gi-lab 全测与修复** | 全量基线台账 → 用户确认 → 按台账从上游到下游逐条修 → 全量收尾 | [G1 卡](#g1-gi-lab-全测与修复) | 基线运行中 | — |
+| **P1 Cycles 观感对标** | 导出器 v2 + `lighting-parity` 示例 + A/B 对比与现象打分卡，产出光照组合层 / GI / SSSR 重构的差距清单 | [P1 卡](#p1-cycles-观感对标) | [基线报告](../reports/2026-12-10-cycles-parity-baseline/README.md) | — |
 
 ## 模块卡
 
-### T1 全量覆盖与基线台账
+### G1 gi-lab 全测与修复
 
-- **整卡交付**：
-  1. **用户机位**：把 2026-12-09 截图的 specular 视角加入用例。内置 `specular` 机位在红墙体内，T1 往返判 INVALID，保留它做 T0 / 时域 / 反事实检测，另加一个移出红墙、构图等价的 T1 有效机位。
-  2. **矩阵补齐**：按「做法」第 1 条补位姿；全部静态位姿开 T1；每个静态位姿加 `gi` / `ssr` / `ao` / `vsm` 关闭反事实；光照预设与质量档各至少覆盖 Cornell 与 specular 两区。
-  3. **复跑欠账**：S2 新 `blockiness` 判据在 GPU 上复跑；静止闪烁与切镜收敛做归因；L0 两个位姿按位姿作用域复跑。
-  4. **性能同账**：每个位姿记录逐 pass GPU 时间并写入台账；Top 5 pass 给出工作量和本机硬件上限估算。
-  5. **提效（按需）**：全量运行超过 30 min 时，再做 GPU 侧统计归约、自适应收敛和 T1 低分辨率；不超过则不做。
-  6. **全量基线**：在当前 HEAD 跑一次全量，产出台账与报告，记录实测时长。
-- **范围**：可改 `tools/diagnostics/**`、`tools/tests/**`、`validation/labs/proving-ground/**`、`examples/modules/gi-lab/**`（只加 automation 钩子与机位）、`engine/src/devtools/**`（只新增 Capture-only 动作）。引擎生产渲染路径只读；非目标：修复渲染缺陷、冻结阈值。
-- **集中验收**：
-  1. 全量运行在当前 HEAD 完成，每个位姿都有 verdict；T1 位姿 VALID，或 INVALID 且写明原因；
-  2. 台账中每个缺陷都有 owner、裁切、真值对照、反事实一致率和耗时；
-  3. 用户对 S2–S5 及新报缺陷做一次集中目视确认；
-  4. 给出阈值冻结建议（冻结本身需用户确认）；
-  5. 点名的诊断单元测试全部通过，smoke 仍 ≤ 120 s。
-- **停问**：遵守根 AGENTS.md；冻结阈值、修改生产 ABI、需要改动生产渲染路径时停下来问。
+- **循环**：
+  1. **全量基线**：在当前 HEAD 跑 `pg-seed-gi-lab` 全部位姿，产出台账与报告，记录实测时长。随后补矩阵缺口（光照预设、质量档、动态开关、T1 位姿扩到全部静态位姿）、复跑欠账（S2 `blockiness` GPU 复跑、静止闪烁与切镜收敛归因、L0 按位姿复跑），并入同一份台账。
+  2. **用户确认**：用户对台账做一次集中目视确认（S2–S5 与新报缺陷），并决定阈值口径（软 / 硬阴影真值、像素归一化）。
+  3. **逐条修复**：按 L3 阴影 → L4 AO → L5 GI → L6 反射 → L7 时域的顺序；每条修复只跑该 owner 相关位姿加 `diag:smoke`，确认目标缺陷消失、其他缺陷不变差、耗时不回退。反事实（关 GI / SSR / AO / VSM）只对报出缺陷的位姿做。
+  4. **全量收尾**：台账清零或只剩用户认可的残差；阈值经用户确认冻结；性能同账无未解释回退；用户目视确认。
+- **时间预算**（1080p；2026-12-09 实测普通静态位姿约 24 s / 个，720p 时约 10 s；T1 缓存按相机与分辨率寻址，1080p 首次需全部重渲）：首次全量约 45–60 min，之后约 25–35 min，单条修复验证 2–5 min。全量超过 60 min 才做提效（GPU 侧统计归约、自适应收敛）；提效不得降低诊断分辨率。
+- **分辨率（2026-12-09 用户决定，强约束）**：诊断一律 **1920×1080**（用户屏幕分辨率），运行器默认值与全部用例 `viewport` 均为 1920×1080，不得改回 720p 或用低分辨率替代。白炉 `pg-t3-white-furnace` 是解析球体能量测试，与分辨率无关，保持 960×600。像素类阈值（`*Px`）原在 720p 下标定，在 1080p 下需随阈值冻结一起重新确认；S1–S5 表中的数字来自 720p，以 1080p 基线为准。
+- **性能同账**：每个位姿记录逐 pass GPU 时间；Top 5 pass 给出工作量和本机（GTX 1650 Ti）硬件上限估算。
+- **用户机位**：2026-12-09 截图对应内置 `specular` 视角（红墙体内，T1 往返判 INVALID），用于 T0 / 时域 / 反事实；T1 用墙外等价机位 `t1-specular` / `t1-specular-floor`。
+- **范围**：诊断侧可改 `tools/diagnostics/**`、`tools/tests/**`、`validation/labs/proving-ground/**`、`examples/modules/gi-lab/**`、`engine/src/devtools/**`；修复阶段按台账 owner 改对应生产代码，范围外核心系统或外部 ABI 按根 AGENTS.md 停问。
+- **提交**：基线台账（工具与用例改动）一个提交；修复按 owner 成组提交；收尾一个提交。
+- **停问**：遵守根 AGENTS.md；冻结阈值、修改外部 ABI、以画质换性能时停下来问。
+
+### P1 Cycles 观感对标
+
+- **目标**：同一场景、同一相机、同一显示变换下，引擎与 Cycles 并排看，光影现象逐项「到位」。判定口径不是逐像素相等，而是三层：感知总分（HDR-FLIP、ColorVideoVDP JOD）、现象打分卡、用户 A/B 目视。
+- **导出器 v2（`tools/diagnostics/oracles/t1-cycles/`）**：从引擎刚渲染的帧导出，不重新建模。协议升级为 `eengine-t1-scene-v2`，旧缓存自动失效。
+
+| 类别 | 引擎来源 | Cycles 映射 | 不可对齐 / 处理 |
+| --- | --- | --- | --- |
+| 几何 | 世界空间三角形 + 法线 + `uv0` + 切线（`w` 为手性） | 网格 + UV 层 + 自定义法线 | — |
+| 基础色 | `diffuse_color` × `texture_albedo`（sRGB），KHR 变换（offset / scale / rotation） | Image Texture（sRGB）× 因子，Mapping 节点同序变换 | 引擎各向异性与 mip 滤波 vs Cycles 超采样：容差内 |
+| 法线贴图 | `texture_normal`，`normal_scale`，切线空间 Y+ | Normal Map 节点（Tangent，UV 层），Strength = scale | — |
+| ORM | `texture_orm`：R 遮蔽、G 粗糙度、B 金属度（glTF） | Separate Color → 乘因子 → Roughness / Metallic | 遮蔽通道：引擎只作用于间接光，Cycles 无对应输入，**示例不用遮蔽贴图** |
+| 自发光 | `emissive_factor` × `texture_emissive` | Emission Color，Strength 1 | — |
+| 高光 | `specular_factor`、`specular_color_factor` | Specular IOR Level / Tint | — |
+| 清漆 | `clearcoat_factor` / `_roughness_factor` / 贴图 / 法线 | Coat Weight / Roughness / Normal，Coat IOR 1.5 | 引擎 Filament 清漆层 vs Principled 能量守恒层：记为已知差异 |
+| 透明 | `diffuse_color.a` < 1（Separate Translucency / OIT，alpha 混合） | Mix(Transparent, Principled, alpha)，与引擎语义一致 | **引擎不支持物理折射**（`transmission_factor > 0` 抛错）；另渲一张 Cycles 物理玻璃作差距证据 |
+| 点光 | 位置、颜色、`intensity`（W/sr）、`radius` | POINT，energy = I·4π，soft size = radius | 引擎 `distance` 窗口衰减 Cycles 无：示例取足够大的距离，导出器计算场景内最小衰减并报警 |
+| 聚光 | `forward`、`angle`、`penumbra` | SPOT，size = 2·angle，blend = (cos(angle·(1−p)) − cos angle)/(1 − cos angle)（与引擎 smoothstep 精确对应） | 同上 |
+| 面光 | +Z 法线、+X 宽、`width` / `height`、`twoSided`、L = Φ/(π·sides·A) | AREA RECTANGLE；能量单位由标定渲染确定（不猜） | `twoSided` 用背靠背两盏 |
+| 太阳 | 方向、辐照度（已含大气透过率）、0.53° | SUN，同现有 | — |
+| 天空 | 物理天空：Capture-only ECP 动作用引擎同一份大气 WGSL 求等距柱状 HDR（不含太阳盘） | World 用 Environment Texture | 只取静态时刻；雾、体积云不导出 |
+
+- **单位标定**：Blender 无头渲染面光、点光、聚光各一盏正对相机的标定场景，读回辐亮度，与引擎公式比对，写入 `calibration.json`；任何一项偏差 > 1% 时导出器拒绝渲染。
+- **示例 `examples/modules/lighting-parity/`**（全部程序化，含纹理）：
+  - 主厅：高窗斜射阳光（窗格光斑、远近半影）、红 / 绿 / 白墙（色溢）、程序化砖墙法线贴图与木地板纹理（ORM）；
+  - 抛光石材地面 + 金属到磨砂粗糙度渐变带 + 清漆车漆球与金属 / 非金属球；
+  - 深走廊：无直射光，只靠多次弹射；两盏彩色点光、一盏聚光（硬边光斑与柔边各一）、一块面光灯箱、一块自发光灯牌；
+  - 天井：物理天空天光，看窗口向室内的衰减；
+  - 透明：一块 alpha 玻璃隔断（引擎语义）；细腿桌椅、贴地箱体（接触阴影、细物体阴影）。
+  - 页面 automation hook 与 gi-lab 相同（`window.parityLab`），带命名机位。
+- **对比流程（`tools/diagnostics/compare-renderers.mjs` 扩展）**：
+  1. 引擎最高画质档静止收敛后抓线性 HDR 与显示画面；
+  2. 导出场景 + 天空 HDR → Cycles 参考档（1024 spp、不降噪、关焦散、diffuse / glossy 弹射 8）；EEVEE 作参照线；
+  3. **显示变换统一**：Capture-only ECP 动作把 Cycles / EEVEE 的线性 HDR 送进引擎自己的曝光（锁定为引擎当帧曝光）与 present pass，三张图走完全相同的 tonemap 与色彩管线；
+  4. 产出 A/B 页（切换 / 并排 / 差异热力图 / 局部放大）、感知总分与现象打分卡。
+- **范围**：可改 `tools/diagnostics/**`、`engine/src/devtools/**`（只新增 Capture-only 动作）、`examples/modules/lighting-parity/**`、`examples/index.html`（入口卡）、`validation/labs/proving-ground/**`。生产渲染路径只读。
+- **门槛（2026-12-10 用户批准，只许提高）**：每个机位 JOD ≥ 9.5、FLIP 均值 ≤ 0.05、FLIP < 0.1 像素 ≥ 90%、现象打分卡 14 项全部「到位」、显示变换自检通过、用户目视确认。写在 `pg-lighting-parity/thresholds.json` 的 `parity` 段，`node tools/diagnostics/parity.mjs` 判定。基线（2026-12-10）6 个机位全部未通过（JOD 7.6–8.3）。
+- **操作指南**：[tools/diagnostics/README.md](../../tools/diagnostics/README.md)（一条命令、新电脑环境、接入新场景、导出器支持范围、参考图误差检查、已知坑）。
+- **集中验收**：标定全部通过；每个机位三方对比出图并且往返一致（几何 ≥ 0.97）；用户看过 A/B 与打分卡。
+- **停问**：需要改生产 ABI 或生产渲染路径时停下来问。
 
 ## 待验证问题
 

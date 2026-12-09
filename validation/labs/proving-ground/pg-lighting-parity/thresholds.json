@@ -1,0 +1,13 @@
+{
+  "version": "parity-1",
+  "status": "approved",
+  "note": "Cycles look-parity gate, approved by the user 2026-12-10. Every pose: engine vs Cycles (both through the engine display transform). Raising these needs user approval; lowering is not allowed (AGENTS.md global goal).",
+  "parity": {
+    "jodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipBelow01Min": 0.9,
+    "scorecardAllPass": true,
+    "approvedAt": "2026-12-10"
+  },
+  "metrics": {}
+}

@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "YYYY-MM-DD",
+  "gpu": {
+    "name": "<GPU name>",
+    "vramMiB": 0,
+    "driverVersion": "<driver>",
+    "serialLockPath": "<repo>/.local/gpu-lock.json"
+  },
+  "blender": {
+    "ready": true,
+    "version": "5.3.0",
+    "exe": "D:/blender/blender.exe"
+  },
+  "pythonAudit": {
+    "ready": true,
+    "version": "3.12",
+    "exe": "C:/path/to/python.exe",
+    "sitePackages": "<repo>/.local/tools/render-audit-site",
+    "packages": {
+      "torch": "2.x (+cuXXX)",
+      "flipEvaluator": "1.7",
+      "pycvvdp": "0.5.x",
+      "opencv": "",
+      "numpy": ""
+    }
+  }
+}

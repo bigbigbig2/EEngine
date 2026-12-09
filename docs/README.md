@@ -19,6 +19,7 @@ verifies:
 | 继续模块或准备交接 | 下面的工作线，先看顶部状态与当前模块；设计与日志从工作线进入 |
 | 找稳定 ABI、协议或上游出处 | [规范](specs/README.md) · [ADR](adr/README.md) · [来源账本](porting/README.md) |
 | 选检查、定位失败、复现结果 | [验证入口](VALIDATION.md) · [性能基线](performance/README.md) |
+| 看专题测评结论（日期快照） | `reports/`，最新：[引擎 vs Cycles 观感对标基线（2026-12-10）](reports/2026-12-10-cycles-parity-baseline/README.md) |
 
 ## 2. 工作线
 
@@ -46,6 +47,7 @@ verifies:
 | 本轮改什么、验收什么、推进到哪 | 对应 `workstreams/` 的主页加一份日志；顶部状态、当前模块卡与证据链接。新任务在现有工作线下开卡，不另起工作线；日志只追加，不另起长期交接表 |
 | 如何验证与怎样解读证据 | `VALIDATION.md`；测试入口与断言以 runner、manifest 和测试代码为准 |
 | 实测结果 | `performance/` 对应主题页；原始数据放 `.local/`，链接到测量证据，不把报告复制到设计或日志 |
+| 专题测评报告（用户要求留存） | `reports/<日期>-<主题>/`：报告正文 + 入库的关键图与指标 JSON；日期快照，复测写新报告，不改旧数字 |
 
 - 普通修复只更新被改变的事实；不为单次讨论新建文档。模块完成更新状态与日志，设计变化改原节。工作线结束后把有用结论提炼进 `domains/`、`performance/` 或[历史架构摘要](architecture/history-summary.md)，原记录移入 `history/` 并改为 `state: history`；不为统一格式批量改历史。
 - `docs/history/` 冻结：不再维护其中的链接与数字，也不作为验收证据。

@@ -46,6 +46,9 @@ import {
 
 import { EcpAuditReadback, ECP_AOV_CHANNELS, ECP_PRODUCT_CATALOG } from "./EcpAuditReadback.js";
 import { armCaptureOverrides, CAPTURE_OVERRIDE_IDS, clearCaptureOverrides } from "./CaptureOverrides.js";
+import { bakeSkyEquirect } from "./SkyEquirectBake.js";
+import { physicalGroundSunIrradiance } from "../render/environment/PhysicalEnvironmentState.js";
+import type { PhysicalEnvironmentRuntime } from "../render/environment/PhysicalEnvironmentRuntime.js";
 
 export const ECP_PROTOCOL_VERSION = "2.0.0";
 
@@ -146,6 +149,7 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "inspect_pixel", summary: "Read exact linear HDR RGB (NaN/Inf/luminance), Reverse-Z depth, worldPos, normal, VisibilityKey, mesh & material at (u,v)", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
       { action: "inspect_pixel_full", summary: "Single-dispatch multi-channel pixel microscope returning pre/post-TAA physical Rec.709 HDR, albedo, normal, roughness/F0, emissive, localDirect, GI, SSSR, sunShadow, instanceId, and material", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
       { action: "capture_aov_float", summary: "Read back un-tonemapped linear float16/float32 AOV buffers (linear_hdr, albedo, normal, roughness_metallic, indirect_diffuse, indirect_specular, ao, depth_linear, velocity, instance_id, etc.) plus full-frame float statistics", params: { channels: "string[]?", channel: "string?", maxWidth: "int?", includeBinary: "boolean?", float32: "boolean?" } },
+      { action: "bake_sky_equirect", summary: "Capture-only: evaluate the scene's physical sky (same Hillaire LUTs) into an equirect float RGB map for offline reference renders", params: { width: "int?", height: "int?" } },
       { action: "scan_anomalies", summary: "Single-dispatch full-frame GPU compute scan over HDR radiance for NaN, Inf, negative RGB, and bright fireflies with resolved mesh/material", params: { fireflyThreshold: "number?" } }
     ]
   },
@@ -2118,6 +2122,42 @@ export class EngineAgentBridge {
       }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);
+      }
+      case "bake_sky_equirect": {
+        // Capture-only: the engine's own physical sky as an equirect map for the T1 Cycles oracle.
+        const scene = this.requireScene();
+        const worlds = (renderer as unknown as { worldStates?: Map<Scene, { physical: PhysicalEnvironmentRuntime | null }> }).worldStates;
+        const physical = worlds?.get(scene)?.physical ?? null;
+        if (!physical) throw new Error("bake_sky_equirect needs a scene with the physical environment");
+        const camera = this.requireCamera();
+        const m = camera.worldMatrix;
+        const bake = await bakeSkyEquirect(
+          renderer.device!,
+          physical,
+          [m[12]!, m[13]!, m[14]!],
+          typeof args.width === "number" ? args.width : 1024,
+          typeof args.height === "number" ? args.height : 512
+        );
+        // The physical sun is stored top-of-atmosphere; direct lighting and GI use the ground-level value.
+        const snap = scene.physical_environment.snapshot();
+        const sd = snap.sunDirectionWorld;
+        const sl = Math.hypot(sd[0]!, sd[1]!, sd[2]!) || 1;
+        const groundSunIrradiance = physicalGroundSunIrradiance(snap.sunIrradiance, sd[1]! / sl);
+        const bytes = new Uint8Array(bake.rgb.buffer, bake.rgb.byteOffset, bake.rgb.byteLength);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)));
+        return {
+          width: bake.width,
+          height: bake.height,
+          layout: "f32-rgb-linear-equirect, rows top-to-bottom, Blender Environment Texture convention",
+          skyLuminanceScale: bake.skyLuminanceScale,
+          skyIblScale: bake.skyIblScale,
+          worldToUnit: bake.worldToUnit,
+          source: scene.physical_environment.source,
+          sunIrradianceTopOfAtmosphere: [...snap.sunIrradiance],
+          groundSunIrradiance,
+          rgbBase64: btoa(bin)
+        };
       }
       default:
         throw new Error(`Unknown visual action '${action}'`);

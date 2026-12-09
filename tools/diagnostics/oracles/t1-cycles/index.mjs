@@ -19,7 +19,7 @@ export const T1_DEFAULTS = Object.freeze({
   sunSamples: 32,
   maxBounces: 8,
   contactAoDistance: 1.0,
-  timeoutMs: 15 * 60_000,
+  timeoutMs: 60 * 60_000,
   // round trip (draft)
   posAbsTol: 0.01, // m
   posRelTol: 0.004, // of camera distance
@@ -35,53 +35,154 @@ export function blenderExe(repoRoot) {
   return manifest.blender.exe;
 }
 
-/** Runs in the page. Returns { desc, geomBase64 } (geometry as one float32 buffer: positions then normals per mesh). */
+/**
+ * Runs in the page (scene protocol v2). Returns { desc, geom, textures }:
+ *   geom      one float32 buffer: per mesh positions, normals, uv0 (2 / corner, or none) - world space, unrolled
+ *   textures  [{ id, label, colorSpace, wrapS, wrapT, kind: "raw" | "encoded" | "unsupported", ... , bytes }]
+ *   desc      meshes (+ full StandardMaterial description with texture slots), point / spot / rect / directional
+ *             lights, physical sun, environment.
+ * Exported from the frame the engine just rendered, so the Cycles scene cannot drift from the engine scene.
+ */
 export async function exportSceneForCycles(session, { environmentRadiance = null } = {}) {
   const res = await session.page.evaluate(({ environmentRadiance }) => {
     const bridge = globalThis.__EENGINE_ECP__;
     const scene = bridge?.scene;
     if (!scene) throw new Error("bridge has no bound scene");
     const col = (c) => (c ? (c.r !== undefined ? [c.r, c.g, c.b] : [c[0], c[1], c[2]]) : [0, 0, 0]);
-    const parts = [];
-    const meshes = [];
-    const points = [];
+    const alphaOf = (c) => (c ? (c.a !== undefined ? c.a : c[3] ?? 1) : 1);
+    const b64 = (view) => {
+      const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(bin);
+    };
+    const warnings = [];
+    // ---- textures (deduplicated by object identity) ----
+    const textures = [];
+    const texIds = new Map();
+    const textureId = (tex) => {
+      if (!tex) return null;
+      if (texIds.has(tex)) return texIds.get(tex);
+      const id = textures.length;
+      texIds.set(tex, id);
+      // Renderer.prepare re-encodes runtime textures into cooked ImageTextureSources (label preserved); pages that
+      // want textured T1 export register the raw source textures by label before prepare.
+      const registry = globalThis.__EENGINE_T1_TEXTURE_SOURCES__;
+      const raw = !tex.image && registry && tex.label ? registry.get(tex.label) : null;
+      const img = tex.image ?? raw?.image;
+      const rec = { id, label: tex.label ?? "", wrapS: tex.wrapS, wrapT: tex.wrapT, colorSpace: img?.color_space ?? null, kind: "unsupported", fromRegistry: !!raw };
+      const src = img?.source;
+      try {
+        if (!img) {
+          rec.reason = tex.image_source ? `cooked ImageTextureSource '${tex.label}' and no raw source registered in __EENGINE_T1_TEXTURE_SOURCES__` : "texture has no image";
+        } else if (img.encoded_mime_type) {
+          const v = src instanceof ArrayBuffer ? new Uint8Array(src) : new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+          Object.assign(rec, { kind: "encoded", mime: img.encoded_mime_type, bytes: b64(v) });
+        } else if (src && ArrayBuffer.isView(src.data)) {
+          Object.assign(rec, { kind: "raw", width: src.width, height: src.height, channels: src.itemSize, dataType: img.data_type, normalized: img.normalized !== false, bytes: b64(src.data) });
+        } else if (src && (ArrayBuffer.isView(src) || src instanceof ArrayBuffer)) {
+          const v = src instanceof ArrayBuffer ? new Uint8Array(src) : src;
+          Object.assign(rec, { kind: "raw", width: img.width, height: img.height, channels: img.channel_count, dataType: img.data_type, normalized: img.normalized !== false, bytes: b64(v) });
+        } else if (src && typeof src.width === "number" && typeof OffscreenCanvas !== "undefined") {
+          const c = new OffscreenCanvas(src.width, src.height);
+          const g = c.getContext("2d");
+          g.drawImage(src, 0, 0);
+          const d = g.getImageData(0, 0, src.width, src.height).data;
+          Object.assign(rec, { kind: "raw", width: src.width, height: src.height, channels: 4, dataType: "uint8", normalized: true, bytes: b64(d) });
+        } else rec.reason = `unknown image source ${Object.prototype.toString.call(src)}`;
+      } catch (e) { rec.reason = `read failed: ${e?.message ?? e}`; }
+      if (rec.kind === "unsupported") warnings.push(`texture ${id} '${rec.label}': ${rec.reason}`);
+      textures.push(rec);
+      return id;
+    };
+    const slot = (mat, texKey, uvKey) => {
+      const tex = mat[texKey];
+      if (!tex) return null;
+      const uvSet = mat[`${uvKey}_uv_set`] ?? 0;
+      if (uvSet !== 0) warnings.push(`material '${mat.name}' ${texKey} uses uv set ${uvSet}; only uv0 is exported`);
+      return { texture: textureId(tex), uvSet, offset: [...(mat[`${uvKey}_uv_offset`] ?? [0, 0])], scale: [...(mat[`${uvKey}_uv_scale`] ?? [1, 1])], rotation: mat[`${uvKey}_uv_rotation`] ?? 0 };
+    };
+    const materialOf = (mat) => ({
+      name: mat.name ?? "",
+      unlit: !!mat.is_unlit,
+      baseColor: col(mat.diffuse_color ?? mat.base_color_factor),
+      alpha: alphaOf(mat.diffuse_color),
+      transparencyMode: mat.transparency_mode ?? 0, // 0 opaque, 1 alpha-tested, 2 transparent (alpha blend)
+      alphaCutoff: mat.alpha_cutoff ?? 0.5,
+      doubleSided: mat.draw_side === 1,
+      roughness: mat.roughness_factor ?? 1,
+      metallic: mat.metallic_factor ?? 0,
+      ior: mat.ior_factor ?? 1.5,
+      transmission: mat.transmission_factor ?? 0,
+      specular: mat.specular_factor ?? 1,
+      specularColor: col(mat.specular_color_factor ?? [1, 1, 1]),
+      emissive: col(mat.emissive_factor),
+      normalScale: mat.normal_scale ?? 1,
+      clearcoat: mat.clearcoat_factor ?? 0,
+      clearcoatRoughness: mat.clearcoat_roughness_factor ?? 0,
+      clearcoatNormalScale: mat.clearcoat_normal_scale ?? 1,
+      translucencyWeight: mat.translucency_weight ?? 0,
+      hasAppearanceGraph: mat.appearance_definition !== undefined,
+      maps: {
+        baseColor: slot(mat, "texture_albedo", "base_color"),
+        normal: slot(mat, "texture_normal", "normal"),
+        orm: slot(mat, "texture_orm", "orm"),
+        occlusion: slot(mat, "texture_occlusion", "occlusion"),
+        emissive: slot(mat, "texture_emissive", "emissive"),
+        specular: slot(mat, "texture_specular", "specular"),
+        specularColor: slot(mat, "texture_specular_color", "specular_color"),
+        clearcoat: slot(mat, "texture_clearcoat", "clearcoat"),
+        clearcoatRoughness: slot(mat, "texture_clearcoat_roughness", "clearcoat_roughness"),
+        clearcoatNormal: slot(mat, "texture_clearcoat_normal", "clearcoat_normal")
+      }
+    });
+    const matCache = new Map();
+    // ---- scene graph ----
+    const parts = [], meshes = [], points = [], spots = [], rects = [], directionals = [];
     let offset = 0;
+    const colInt = (l) => ({ color: col(l.color), intensity: l.intensity, radius: l.radius ?? 0, castsShadow: l.casts_shadow !== false });
+    const pos = (m) => [m[12], m[13], m[14]];
+    const axis = (m, k) => { const v = [m[k], m[k + 1], m[k + 2]]; const l = Math.hypot(...v) || 1; return v.map((x) => x / l); };
     scene.root.traverse((node) => {
       if (node.visible === false) return;
-      if (node.isPointLight) {
-        const m = node.worldMatrix;
-        points.push({ name: node.name ?? "", position: [m[12], m[13], m[14]], color: col(node.color), intensity: node.intensity, distance: node.distance ?? null });
+      const m = node.worldMatrix;
+      if (node.isPointLight) { points.push({ name: node.name ?? "", position: pos(m), distance: node.distance ?? null, ...colInt(node) }); return; }
+      if (node.isSpotLight) { spots.push({ name: node.name ?? "", position: pos(m), forward: axis(m, 8), angle: node.angle, penumbra: node.penumbra, distance: node.distance ?? null, ...colInt(node) }); return; }
+      if (node.isRectAreaLight) {
+        rects.push({ name: node.name ?? "", position: pos(m), normal: axis(m, 8), right: axis(m, 0), width: node.width, height: node.height, twoSided: !!node.twoSided, radiance: node.radiance, distance: node.distance ?? null, areaRole: node.areaRole ?? "auto", ...colInt(node) });
         return;
       }
+      if (node.isDirectionalLight) { directionals.push({ name: node.name ?? "", forward: axis(m, 8), ...colInt(node) }); return; }
       const geometry = node.geometry;
       if (!geometry || typeof geometry.snapshot !== "function") return;
       const snap = geometry.snapshot();
-      const pos = snap.attributes.get("position");
+      const P0 = snap.attributes.get("position");
+      if (!P0) return;
       const nor = snap.attributes.get("normal");
-      if (!pos) return;
-      const m = node.worldMatrix, idx = snap.indices, p = pos.data, cc = pos.componentCount;
-      // Normal matrix = inverse transpose of the upper 3x3 (column-major m, columns a, b, c). The rows of
-      // M^-1 are (b x c, c x a, a x b) / det, so M^-T n = (n.x (b x c) + n.y (c x a) + n.z (a x b)) / det.
+      const uvA = snap.attributes.get("uv0") ?? snap.attributes.get("uv") ?? snap.attributes.get("texcoord0");
+      const idx = snap.indices, p = P0.data, cc = P0.componentCount;
+      // Normal matrix = inverse transpose of the upper 3x3 (column-major m, columns a, b, c).
       const a = [m[0], m[1], m[2]], b = [m[4], m[5], m[6]], c = [m[8], m[9], m[10]];
       const cross = (u, v) => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
       const bc = cross(b, c), ca = cross(c, a), ab = cross(a, b);
       const det = a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
       const tri = idx.length / 3;
-      const P = new Float32Array(tri * 9), N = new Float32Array(tri * 9);
+      const P = new Float32Array(tri * 9), N = new Float32Array(tri * 9), UV = uvA ? new Float32Array(tri * 6) : null;
       for (let t = 0; t < idx.length; t++) {
         const v = idx[t] * cc, x = p[v], y = p[v + 1], z = p[v + 2];
         P[t * 3] = m[0] * x + m[4] * y + m[8] * z + m[12];
         P[t * 3 + 1] = m[1] * x + m[5] * y + m[9] * z + m[13];
         P[t * 3 + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
-        let nx, ny, nz;
+        let nx = 0, ny = 0, nz = 0;
         if (nor) {
           const w = idx[t] * nor.componentCount, ox = nor.data[w], oy = nor.data[w + 1], oz = nor.data[w + 2];
           nx = (ox * bc[0] + oy * ca[0] + oz * ab[0]) / det;
           ny = (ox * bc[1] + oy * ca[1] + oz * ab[1]) / det;
           nz = (ox * bc[2] + oy * ca[2] + oz * ab[2]) / det;
-        } else nx = ny = nz = 0;
+        }
         const l = Math.hypot(nx, ny, nz) || 1;
         N[t * 3] = nx / l; N[t * 3 + 1] = ny / l; N[t * 3 + 2] = nz / l;
+        if (UV) { const w = idx[t] * uvA.componentCount; UV[t * 2] = uvA.data[w]; UV[t * 2 + 1] = uvA.data[w + 1]; }
       }
       if (!nor) {
         for (let t = 0; t < tri; t++) {
@@ -92,37 +193,122 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
         }
       }
       const mat = node.material ?? {};
-      const material = {
-        name: mat.name ?? "",
-        baseColor: col(mat.diffuse_color ?? mat.base_color_factor),
-        roughness: mat.roughness_factor ?? 1,
-        metallic: mat.metallic_factor ?? 0,
-        emissive: col(mat.emissive_factor),
-        doubleSided: mat.draw_side !== undefined && String(mat.draw_side).toLowerCase().includes("double")
-      };
-      meshes.push({ name: node.name ?? "", triangles: tri, positionOffset: offset * 4, normalOffset: (offset + P.length) * 4, castShadow: node.castShadow !== false, material });
+      if (!matCache.has(mat)) matCache.set(mat, materialOf(mat));
+      const material = matCache.get(mat);
+      if (material.hasAppearanceGraph) warnings.push(`mesh '${node.name}' material '${material.name}' has a custom appearance graph; exported as factors + standard maps`);
+      if (material.maps.normal && !UV) warnings.push(`mesh '${node.name}' has a normal map but no uv0`);
+      const rec = { name: node.name ?? "", triangles: tri, positionOffset: offset * 4, normalOffset: (offset + P.length) * 4, uvOffset: UV ? (offset + P.length + N.length) * 4 : null, castShadow: node.castShadow !== false, material };
+      meshes.push(rec);
       parts.push(P, N);
       offset += P.length + N.length;
+      if (UV) { parts.push(UV); offset += UV.length; }
     });
     const all = new Float32Array(offset);
     let o = 0;
     for (const part of parts) { all.set(part, o); o += part.length; }
-    const bytes = new Uint8Array(all.buffer);
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     const env = scene.physical_environment;
     const snap = env.snapshot();
     return {
-      geomBase64: btoa(bin),
+      geomBase64: b64(all),
+      textures,
       desc: {
+        protocol: "eengine-t1-scene-v2",
         meshes,
         pointLights: points,
-        sun: { enabled: !!env.solarEnabled, direction: [...snap.sunDirectionWorld], irradiance: [...snap.sunIrradiance] },
-        environment: { source: env.source, constantRadiance: environmentRadiance }
+        spotLights: spots,
+        rectLights: rects,
+        directionalLights: directionals,
+        sun: { enabled: !!env.solarEnabled, direction: [...snap.sunDirectionWorld], irradiance: [...snap.sunIrradiance], angularDiameterDeg: 0.53 },
+        environment: { source: env.source, constantRadiance: environmentRadiance },
+        warnings
       }
     };
   }, { environmentRadiance });
-  return { desc: res.desc, geom: Buffer.from(res.geomBase64, "base64") };
+  const textures = res.textures.map((t) => ({ ...t, bytes: t.bytes ? Buffer.from(t.bytes, "base64") : null }));
+  return { desc: res.desc, geom: Buffer.from(res.geomBase64, "base64"), textures };
+}
+
+const halfToFloat = (h) => {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return s * f * 2 ** -24;
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * (1 + f / 1024) * 2 ** (e - 15);
+};
+const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+
+/**
+ * Decode an exported raw texture to linear float32 RGBA, rows top-to-bottom (engine order).
+ * color_space 1 = sRGB (decoded here), 0 / 2 = linear; uint16 with color_space 2 is half float (GPUTextureUpload).
+ */
+export function decodeTexture(t) {
+  if (t.kind !== "raw") return null;
+  const { width: w, height: h, channels: ch } = t;
+  const n = w * h;
+  const b = t.bytes;
+  let read;
+  if (t.dataType === "uint8" || t.dataType === "uint8clamped") { const v = new Uint8Array(b.buffer, b.byteOffset, b.byteLength); read = (i) => v[i] / 255; }
+  else if (t.dataType === "uint16") {
+    const v = new Uint16Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+    read = t.colorSpace === 2 ? (i) => halfToFloat(v[i]) : (i) => v[i] / 65535;
+  } else if (t.dataType === "float32") { const v = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); read = (i) => v[i]; }
+  else if (t.dataType === "float16") { const v = new Uint16Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); read = (i) => halfToFloat(v[i]); }
+  else throw new Error(`texture ${t.id}: unsupported data type ${t.dataType}`);
+  const out = new Float32Array(n * 4);
+  const srgb = t.colorSpace === 1;
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < 4; c++) {
+      let v;
+      if (c < ch) v = read(i * ch + c);
+      else if (c === 3) v = 1;
+      else v = ch === 1 ? read(i * ch) : 0;
+      if (srgb && c < 3) v = srgbToLinear(v);
+      out[i * 4 + c] = v;
+    }
+  }
+  return { width: w, height: h, data: out };
+}
+
+/** Write textures next to the scene: raw -> <id>.f32 (linear RGBA, rows top-to-bottom), encoded -> original bytes. */
+export function writeSceneTextures(dir, textures) {
+  const index = [];
+  for (const t of textures) {
+    const base = { id: t.id, label: t.label, wrapS: t.wrapS, wrapT: t.wrapT, colorSpace: t.colorSpace, kind: t.kind };
+    if (t.kind === "raw") {
+      const d = decodeTexture(t);
+      const file = `tex${t.id}.f32`;
+      writeFileSync(join(dir, file), Buffer.from(d.data.buffer));
+      index.push({ ...base, file, width: d.width, height: d.height, format: "f32-rgba-linear" });
+    } else if (t.kind === "encoded") {
+      const ext = t.mime === "image/png" ? "png" : t.mime === "image/jpeg" ? "jpg" : t.mime === "image/webp" ? "webp" : "bin";
+      const file = `tex${t.id}.${ext}`;
+      writeFileSync(join(dir, file), t.bytes);
+      index.push({ ...base, file, format: "encoded", mime: t.mime });
+    } else index.push({ ...base, reason: t.reason });
+  }
+  return index;
+}
+
+/** Windowed distance fade of the engine (DirectLightingReference.lightSphereDistanceAttenuation), worst case over the scene bounds. */
+export function distanceFadeWarnings(desc, geom) {
+  let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const m of desc.meshes) {
+    const p = new Float32Array(geom.buffer, geom.byteOffset + m.positionOffset, m.triangles * 9);
+    for (let i = 0; i < p.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[i + k]); hi[k] = Math.max(hi[k], p[i + k]); }
+  }
+  const out = [];
+  for (const l of [...(desc.pointLights ?? []), ...(desc.spotLights ?? []), ...(desc.rectLights ?? [])]) {
+    const cutoff = l.distance;
+    if (!(cutoff > 0) || cutoff > 1e30) continue;
+    let far = 0;
+    for (let c = 0; c < 8; c++) {
+      const q = [c & 1 ? hi[0] : lo[0], c & 2 ? hi[1] : lo[1], c & 4 ? hi[2] : lo[2]];
+      far = Math.max(far, Math.hypot(q[0] - l.position[0], q[1] - l.position[1], q[2] - l.position[2]));
+    }
+    const r = Math.max(0, far - (l.radius ?? 0)) / cutoff;
+    const fade = Math.max(0, 1 - r ** 4) ** 2;
+    if (fade < 0.98) out.push(`light '${l.name}': engine distance window ${cutoff} m fades to ${fade.toFixed(3)} at the scene bounds (${far.toFixed(1)} m); Cycles has no window`);
+  }
+  return out;
 }
 
 const sha = (...parts) => {
@@ -133,30 +319,62 @@ const sha = (...parts) => {
 
 /**
  * Render (or reuse) the T1 truth for one capture. `camera` is the capture camera meta (view / projection
- * matrices, position) and [width, height] the capture resolution.
+ * matrices, position) and [width, height] the capture resolution. `textures` is the exporter's texture list;
+ * `environmentMap` ({ width, height, data: Float32Array RGB linear, rows top-to-bottom, equirect }) replaces the
+ * constant environment (physical sky bake). Options: samples, sunSamples, maxBounces, denoise, caustics,
+ * glassMaterials (names rendered as physical glass, for gap evidence only).
  */
-export function renderT1({ repoRoot, desc, geom, camera, width, height, options = {} }) {
+export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap = null, camera, width, height, options = {} }) {
   const o = { ...T1_DEFAULTS, ...options };
-  if (desc.environment.source !== "authored" || !desc.environment.constantRadiance) {
-    return { status: "INVALID", reason: `T1 needs the authored constant environment (source=${desc.environment.source}); physical sky has no Cycles equivalent yet` };
+  if (!environmentMap && (desc.environment.source !== "authored" || !desc.environment.constantRadiance)) {
+    return { status: "INVALID", reason: `T1 needs the authored constant environment or a baked environment map (source=${desc.environment.source})` };
+  }
+  const unsupported = textures.filter((x) => x.kind === "unsupported");
+  if (unsupported.length && !o.allowMissingTextures) {
+    return { status: "INVALID", reason: `textures not exportable: ${unsupported.map((x) => `${x.id} ${x.reason}`).join("; ")}` };
   }
   // The generator script is part of the identity: any change to render.py invalidates cached truths.
   const script = resolve(repoRoot, "tools/diagnostics/oracles/t1-cycles/render.py");
-  const sceneHash = sha(JSON.stringify({ ...desc, protocol: 1 }), geom, readFileSync(script));
+  const texHash = sha(...textures.map((x) => JSON.stringify({ ...x, bytes: undefined })), ...textures.filter((x) => x.bytes).map((x) => x.bytes));
+  const envHash = environmentMap ? sha(JSON.stringify([environmentMap.width, environmentMap.height]), Buffer.from(environmentMap.data.buffer)) : "none";
+  const calibrationPath = resolve(repoRoot, ".local/diagnostics/t1-calibration.json");
+  const calibration = existsSync(calibrationPath) ? JSON.parse(readFileSync(calibrationPath, "utf8")) : null;
+  const hasLocal = (desc.pointLights?.length ?? 0) + (desc.spotLights?.length ?? 0) + (desc.rectLights?.length ?? 0) > 0;
+  if (hasLocal && !calibration && !o.allowUncalibrated) {
+    return { status: "INVALID", reason: "local lights need .local/diagnostics/t1-calibration.json (run oracles/t1-cycles/calibrate.py)" };
+  }
+  const badScale = calibration ? Object.entries(calibration.scale ?? {}).filter(([, s]) => !(Math.abs(s - 1) <= 0.01)) : [];
+  if (badScale.length && !o.allowUncalibrated) {
+    return { status: "INVALID", reason: `light calibration deviates > 1%: ${badScale.map(([k, s]) => `${k}=${s}`).join(", ")}` };
+  }
+  const sceneHash = sha(JSON.stringify({ ...desc, warnings: undefined, protocol: 2 }), geom, readFileSync(script), texHash, envHash, JSON.stringify(calibration?.scale ?? null));
   const cam = { viewMatrix: camera.viewMatrix, projectionMatrix: camera.projectionMatrix, position: camera.position, width, height };
-  const cameraHash = sha(JSON.stringify(cam), JSON.stringify({ s: o.samples, ss: o.sunSamples, b: o.maxBounces, ao: o.contactAoDistance }));
+  const quality = { s: o.samples, ss: o.sunSamples, b: o.maxBounces, ao: o.contactAoDistance, dn: o.denoise !== false, cs: !!o.caustics, g: o.glassMaterials ?? [] };
+  const cameraHash = sha(JSON.stringify(cam), JSON.stringify(quality));
   const dir = resolve(repoRoot, ".local/diagnostics/oracle-cache/t1", sceneHash, cameraHash);
   if (existsSync(join(dir, "meta.json"))) return { status: "VALID", dir, cached: true, sceneHash, cameraHash };
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "scene.json"), JSON.stringify({ ...desc, camera: cam }));
+  const texIndex = writeSceneTextures(dir, textures);
+  let env = null;
+  if (environmentMap) {
+    writeFileSync(join(dir, "environment.f32"), Buffer.from(environmentMap.data.buffer, environmentMap.data.byteOffset, environmentMap.data.byteLength));
+    env = { file: "environment.f32", width: environmentMap.width, height: environmentMap.height, format: "f32-rgb-linear-equirect", strength: environmentMap.strength ?? 1 };
+  }
+  writeFileSync(join(dir, "scene.json"), JSON.stringify({ ...desc, camera: cam, textures: texIndex, environmentMap: env }));
   writeFileSync(join(dir, "scene.bin"), geom);
   const t0 = Date.now();
-  const r = spawnSync(blenderExe(repoRoot), [
+  const args = [
     "-b", "--factory-startup", "--python-exit-code", "1", "--python", script, "--",
     "--desc", join(dir, "scene.json"), "--geom", join(dir, "scene.bin"), "--out", dir,
     "--samples", String(o.samples), "--sun-samples", String(o.sunSamples), "--max-bounces", String(o.maxBounces),
     "--contact-ao-distance", String(o.contactAoDistance)
-  ], { encoding: "utf8", timeout: o.timeoutMs, maxBuffer: 64 * 1024 * 1024 });
+  ];
+  if (o.denoise === false) args.push("--no-denoise");
+  if (o.caustics) args.push("--caustics");
+  if (o.glassMaterials?.length) args.push("--glass-materials", o.glassMaterials.join(","));
+  if (o.skipSunRender) args.push("--skip-sun");
+  if (calibration) args.push("--calibration", calibrationPath);
+  const r = spawnSync(blenderExe(repoRoot), args, { encoding: "utf8", timeout: o.timeoutMs, maxBuffer: 64 * 1024 * 1024 });
   if (r.status !== 0 || !existsSync(join(dir, "meta.json"))) {
     const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.split(/\r?\n/).filter(Boolean).slice(-12).join("\n");
     return { status: "INVALID", reason: `blender exited ${r.status ?? r.signal}: ${tail}`, dir };

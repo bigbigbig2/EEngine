@@ -24,3 +24,43 @@ verifies:
 - 诊断 v3 设计中的 L0–L7 专用靶场矩阵与 `tools/audit/` 退役规划撤销，工具本身继续使用。
 - 否决：继续建分层效果靶场。理由：用户判断逐个靶场建设效率太低；gi-lab 已覆盖五个验证区与 S1–S5，缺陷互相耦合的问题改用逐模块 Capture-only 反事实拆分。
 - 已跑：`node tools/check-docs.mjs`。未跑：GPU 与任何测试（本次只改文档和源码注释中的文档路径）。
+
+## 2026-12-09 · 诊断分辨率改为 1920×1080
+
+- 起因：用户指出诊断视口 1280×720 与其屏幕 1920×1080 不一致。无头 Chrome 不读桌面分辨率，720p 来自用例与运行器默认值（诊断 v3 为回读与 T1 速度所选）。
+- 决定（用户）：停掉进行中的 720p 全量（完成 18 个静态位姿，`shutter-near` FAIL，结果作废），改 1080p 重跑。
+- 改动：`pg-seed-gi-lab`、`pg-l0-runtime`、`pg-l3-sun-shadow-edge` 视口与 `session.mjs` 默认值改为 1920×1080；白炉保持 960×600（解析球体，与分辨率无关）。T1 缓存键含分辨率，自动重渲，不会混用 720p 真值。
+- 影响：此前全部诊断结论（S1–S5 数字、阈值标定）来自 720p，只作参考；像素类阈值需在 1080p 重新确认；smoke 预算 120 s 需在 1080p 下重测（改预算需用户确认）。
+- 否决：日常 720p、验收 1080p 的双档方案（用户选择统一 1080p）。
+
+## 2026-12-10 · P1 Cycles 观感对标：导出器 v2、天空烘焙与 lighting-parity 首图
+
+- 导出器 v2（`tools/diagnostics/oracles/t1-cycles/`，协议 `eengine-t1-scene-v2`，旧缓存自动失效）：几何带 `uv0`；材质导出全部 StandardMaterial 因子与 10 个贴图槽（KHR 变换）；点光 / 聚光 / 面光 / 平行光；纹理按原始纹素写盘（sRGB 在导出端解码为线性）。`render.py` 重写：Principled 节点图（ORM、法线、清漆、高光、自发光、alpha 混合 / 测试、可选物理玻璃）、天空贴图世界、焦散默认关闭、`--no-denoise` 参考档。
+- 光源单位标定 `calibrate.py`（2048 spp 白色 Lambert 平面）：点光 / 聚光 / 面光相对引擎公式偏差 0.06% / 0.06% / 0.07%；聚光 smoothstep 半影剖面逐点一致。标定 > 1% 时导出器拒绝渲染。
+- 物理天空：Capture-only ECP 动作 `visual.bake_sky_equirect`（`engine/src/devtools/SkyEquirectBake.ts`）用引擎同一份 Hillaire LUT 求等距柱状 HDR；同时返回地面太阳辐照度（快照里的太阳是大气层顶值，引擎直接光与 GI 用 `physicalGroundSunIrradiance` 换算后的地面值，导出时必须替换，否则 Cycles 太阳偏亮）。自检：相机可见天空像素引擎 / Cycles 中位比 0.996。
+- 新示例 `examples/modules/lighting-parity/`（全程序化纹理：砖墙、木地板、大理石、自发光灯牌、棋盘球）与用例 `pg-lighting-parity`。`Renderer.prepare` 会把运行时纹理重编码为 cooked `ImageTextureSource`（引擎实际采样的是压缩后的纹素），导出器改为从页面登记的 `__EENGINE_T1_TEXTURE_SOURCES__` 按 label 取原始纹素。
+- hall 机位首图（128 spp + 降噪，`.local/diagnostics/compare-20261209-173230/hall/`）：引擎 / Cycles 平均亮度 0.744，EEVEE 0.795。目视差距：① 墙面与天花板缺少阳光经木地板的暖色多次弹射（GI 能量与色溢不足）；② 铬球、清漆车漆球反射呈马赛克 / 斑块噪声（同 S2）；③ **alpha 玻璃隔断在引擎中不可见**，门洞上沿出现撕裂状伪影；④ 金属粗糙度阶梯的绿墙反射偏强；⑤ 金球缺少红墙反射。
+- 未做：引擎自身 tonemap 统一显示变换（目前三张图共用诊断工具的 x/(1+x)）、A/B 对比页、感知总分与现象打分卡、1024 spp 参考档。
+
+## 2026-12-10 · P1 统一显示变换与 6 机位对比
+
+- 内存：1080p 引擎页面与 1080p Cycles 同时驻留时 Blender calloc 失败（约 1.17 GB 处）。`compare-renderers.mjs` 改为两阶段：先在浏览器内抓完全部机位（线性 HDR、场景、天空、显示状态），关浏览器后再逐个渲 Cycles / EEVEE；单机位失败不中断其余机位。透射 pass 只在物理玻璃渲染时开启。
+- 显示变换统一：`tools/diagnostics/lib/engine-display.mjs` 在 CPU 上复现 `SurfacePresentPass`（曝光 → Rec.2020 → RCAS → LogC → 32³ 显示 LUT），LUT 与调色直接调用编译后的引擎 `DisplayColorGrading`（`engine/.test-dist`），不另写公式。引擎 / EEVEE / Cycles 三张图都走这条链。
+- 自检：CPU 引擎显示变换 vs 引擎真实屏幕像素，6 个机位平均差 0.37–0.57 / 255，P99 ≤ 4 / 255，通过。
+- 显示后平均亮度 引擎 / Cycles：hall 0.71、floor 0.84、shafts 0.91、corridor 0.96、atrium 0.87、glass 0.86（产物 `.local/diagnostics/compare-20261209-181157/`）。
+- 目视差距（统一显示后确认）：① 主厅间接光与暖色色溢不足，阳光照木地板后的暖反弹缺失（走廊只靠局部光时接近）；② 铬球 / 车漆 / 大理石反射马赛克与噪点（S2 复现于新场景）；③ 金球缺少环境反射，地面缺少球体倒影（屏幕外 / 粗糙镜面回退能量不足）；④ alpha 玻璃隔断在引擎中不可见（新缺陷）；⑤ 主厅东墙门洞上沿与砖墙交界处锯齿撕裂（新缺陷，仅引擎）；⑥ 走廊墙面偏青（青色点光占比偏高，待分量核对）。
+- 新增 `tools/diagnostics/compare-metrics.py`（LDR-FLIP、ColorVideoVDP JOD、FLIP 热图、A/B 页 `ab.html` 与现象打分卡）；首跑因 OpenCV 不能读非 ASCII 路径失败，已改为 `imdecode` / `imencode`，待重跑。
+
+## 2026-12-10 · P1 基线报告
+
+- FLIP / JOD 首次成功（`compare-metrics.py` 改用 `imdecode` / `imencode` 读写非 ASCII 路径）。6 机位引擎 JOD 7.65 / 7.73 / 8.28 / 7.82 / 7.92 / 8.01，EEVEE 7.14 / 7.21 / 7.24 / 8.55 / 7.62 / 7.81；引擎 FLIP 均值 0.17–0.29。
+- 报告与入库证据：[docs/reports/2026-12-10-cycles-parity-baseline/](../reports/2026-12-10-cycles-parity-baseline/README.md)（含 A/B 页、metrics.json、助手初判打分卡；约 8 MB 图片）。docs 规则新增 `reports/` 一行（用户要求单独文件夹留存）。
+- 未做：1024 spp 参考档；「95% 观感」门槛需用户确认（报告中给出草案 JOD ≥ 9.0、FLIP ≤ 0.08、FLIP<0.1 像素 ≥ 80%）。
+
+## 2026-12-10 · P1 门槛与操作指南
+
+- 门槛（用户批准，否决了 JOD ≥ 9.0 / FLIP ≤ 0.08 / ≥ 80% 的草案：「标准还要提高」）：JOD ≥ 9.5、FLIP 均值 ≤ 0.05、FLIP<0.1 像素 ≥ 90%、打分卡 14 项全「到位」。写入 `pg-lighting-parity/thresholds.json` 的 `parity` 段，只许提高。
+- 新增 `tools/diagnostics/parity.mjs`：环境自检（manifest、Blender、Python 指标包与 CUDA、Chrome、node_modules、`engine/.test-dist`、光源标定，后两项缺失自动补）→ 对比 → 打分 → 门禁，写 `gate.json`；`--check` / `--metrics-only` / `--reference` / `--scorecard`。用基线目录试跑门禁：6 个机位全部 FAIL（符合预期）。
+- 新增操作指南 `tools/diagnostics/README.md` 与 `toolchain-manifest.example.json`；`docs/VALIDATION.md` 加入口行。
+- 参考图误差：用户判断降噪档肉眼无噪点；按指南的方法（降噪档 vs 1024 spp 参考档两张 Cycles 互比，JOD ≥ 9.8 则降噪档可继续当真值）尚未执行。
+

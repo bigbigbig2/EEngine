@@ -1,0 +1,355 @@
+{
+  "viewport": [
+    1920,
+    1080
+  ],
+  "poses": [
+    {
+      "id": "hall",
+      "width": 1920,
+      "height": 1080,
+      "exposure": 17.6743,
+      "display": {
+        "exposure": 3.2,
+        "toneMapping": "engine",
+        "rcasStrength": 0,
+        "lutSize": 32,
+        "unsupported": [
+          "bloom (scene setting; page may disable it)"
+        ]
+      },
+      "engine": {
+        "meanLumRatioToCycles": 0.73,
+        "pixels": 1985235
+      },
+      "eevee": {
+        "meanLumRatioToCycles": 0.795,
+        "pixels": 1985235,
+        "engineName": "BLENDER_EEVEE",
+        "probe": {
+          "status": "baked",
+          "type": "VOLUME",
+          "seconds": 2.31
+        },
+        "renderSeconds": 7.83,
+        "wallMs": 12258
+      },
+      "cycles": {
+        "cached": false,
+        "wallMs": 98765,
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\3236ee8f0d8ef55d\\4259643ab0c99bc1",
+        "options": {}
+      },
+      "sky": {
+        "width": 2048,
+        "height": 1024,
+        "skyLuminanceScale": 1,
+        "skyIblScale": 1,
+        "source": "physical",
+        "groundSunIrradiance": [
+          4.280866360922471,
+          3.324423352424702,
+          2.6001787015092788
+        ]
+      },
+      "skyCheck": {
+        "skyPixelsSampled": 6796,
+        "medianEngineOverCycles": 0.9963
+      },
+      "warnings": [],
+      "cyclesGlass": {
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\3236ee8f0d8ef55d\\067d6b86593feb7d",
+        "cached": false
+      }
+    },
+    {
+      "id": "floor",
+      "width": 1920,
+      "height": 1080,
+      "exposure": 15.1538,
+      "display": {
+        "exposure": 3.2,
+        "toneMapping": "engine",
+        "rcasStrength": 0,
+        "lutSize": 32,
+        "unsupported": [
+          "bloom (scene setting; page may disable it)"
+        ]
+      },
+      "engine": {
+        "meanLumRatioToCycles": 0.781,
+        "pixels": 1978047
+      },
+      "eevee": {
+        "meanLumRatioToCycles": 1.101,
+        "pixels": 1978047,
+        "engineName": "BLENDER_EEVEE",
+        "probe": {
+          "status": "baked",
+          "type": "VOLUME",
+          "seconds": 1.97
+        },
+        "renderSeconds": 6.37,
+        "wallMs": 10281
+      },
+      "cycles": {
+        "cached": true,
+        "wallMs": 683,
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\45d95e73c6f43d03\\6eb976de775bb45b",
+        "options": {}
+      },
+      "sky": {
+        "width": 2048,
+        "height": 1024,
+        "skyLuminanceScale": 1,
+        "skyIblScale": 1,
+        "source": "physical",
+        "groundSunIrradiance": [
+          4.280866360922471,
+          3.324423352424702,
+          2.6001787015092788
+        ]
+      },
+      "skyCheck": {
+        "skyPixelsSampled": 7349,
+        "medianEngineOverCycles": 1.0044
+      },
+      "warnings": [],
+      "cyclesGlass": {
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\45d95e73c6f43d03\\fe36f11fc9f73bf7",
+        "cached": true
+      }
+    },
+    {
+      "id": "shafts",
+      "width": 1920,
+      "height": 1080,
+      "exposure": 16.3962,
+      "display": {
+        "exposure": 3.2,
+        "toneMapping": "engine",
+        "rcasStrength": 0,
+        "lutSize": 32,
+        "unsupported": [
+          "bloom (scene setting; page may disable it)"
+        ]
+      },
+      "engine": {
+        "meanLumRatioToCycles": 0.865,
+        "pixels": 1990334
+      },
+      "eevee": {
+        "meanLumRatioToCycles": 0.886,
+        "pixels": 1990334,
+        "engineName": "BLENDER_EEVEE",
+        "probe": {
+          "status": "baked",
+          "type": "VOLUME",
+          "seconds": 1.86
+        },
+        "renderSeconds": 6.15,
+        "wallMs": 9889
+      },
+      "cycles": {
+        "cached": true,
+        "wallMs": 679,
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\04c27416e84a4d5d\\df5da8e932460e7d",
+        "options": {}
+      },
+      "sky": {
+        "width": 2048,
+        "height": 1024,
+        "skyLuminanceScale": 1,
+        "skyIblScale": 1,
+        "source": "physical",
+        "groundSunIrradiance": [
+          4.280866360922471,
+          3.324423352424702,
+          2.6001787015092788
+        ]
+      },
+      "skyCheck": {
+        "skyPixelsSampled": 6400,
+        "medianEngineOverCycles": 0.9817
+      },
+      "warnings": [],
+      "cyclesGlass": {
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\04c27416e84a4d5d\\6d7dd633e0123c00",
+        "cached": true
+      }
+    },
+    {
+      "id": "corridor",
+      "width": 1920,
+      "height": 1080,
+      "exposure": 0.3943,
+      "display": {
+        "exposure": 3.2,
+        "toneMapping": "engine",
+        "rcasStrength": 0,
+        "lutSize": 32,
+        "unsupported": [
+          "bloom (scene setting; page may disable it)"
+        ]
+      },
+      "engine": {
+        "meanLumRatioToCycles": 0.897,
+        "pixels": 2073600
+      },
+      "eevee": {
+        "meanLumRatioToCycles": 0.848,
+        "pixels": 2073600,
+        "engineName": "BLENDER_EEVEE",
+        "probe": {
+          "status": "baked",
+          "type": "VOLUME",
+          "seconds": 2.04
+        },
+        "renderSeconds": 15.08,
+        "wallMs": 19035
+      },
+      "cycles": {
+        "cached": true,
+        "wallMs": 623,
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\fe5b6523867f95b6\\2c93330ef0326acc",
+        "options": {}
+      },
+      "sky": {
+        "width": 2048,
+        "height": 1024,
+        "skyLuminanceScale": 1,
+        "skyIblScale": 1,
+        "source": "physical",
+        "groundSunIrradiance": [
+          4.280866360922471,
+          3.324423352424702,
+          2.6001787015092788
+        ]
+      },
+      "skyCheck": {
+        "skyPixelsSampled": 0
+      },
+      "warnings": [],
+      "cyclesGlass": {
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\fe5b6523867f95b6\\d69ac3adb34f0440",
+        "cached": true
+      }
+    },
+    {
+      "id": "atrium",
+      "width": 1920,
+      "height": 1080,
+      "exposure": 26.9046,
+      "display": {
+        "exposure": 3.2,
+        "toneMapping": "engine",
+        "rcasStrength": 0,
+        "lutSize": 32,
+        "unsupported": [
+          "bloom (scene setting; page may disable it)"
+        ]
+      },
+      "engine": {
+        "meanLumRatioToCycles": 0.87,
+        "pixels": 2009724
+      },
+      "eevee": {
+        "meanLumRatioToCycles": 0.829,
+        "pixels": 2009724,
+        "engineName": "BLENDER_EEVEE",
+        "probe": {
+          "status": "baked",
+          "type": "VOLUME",
+          "seconds": 2.13
+        },
+        "renderSeconds": 7.09,
+        "wallMs": 11418
+      },
+      "cycles": {
+        "cached": true,
+        "wallMs": 757,
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\3594eddca5800cab\\332d453320ce9ec2",
+        "options": {}
+      },
+      "sky": {
+        "width": 2048,
+        "height": 1024,
+        "skyLuminanceScale": 1,
+        "skyIblScale": 1,
+        "source": "physical",
+        "groundSunIrradiance": [
+          4.280866360922471,
+          3.324423352424702,
+          2.6001787015092788
+        ]
+      },
+      "skyCheck": {
+        "skyPixelsSampled": 4915,
+        "medianEngineOverCycles": 0.9994
+      },
+      "warnings": [],
+      "cyclesGlass": {
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\3594eddca5800cab\\a6e4eec6c5cb92f2",
+        "cached": true
+      }
+    },
+    {
+      "id": "glass",
+      "width": 1920,
+      "height": 1080,
+      "exposure": 19.3105,
+      "display": {
+        "exposure": 3.2,
+        "toneMapping": "engine",
+        "rcasStrength": 0,
+        "lutSize": 32,
+        "unsupported": [
+          "bloom (scene setting; page may disable it)"
+        ]
+      },
+      "engine": {
+        "meanLumRatioToCycles": 0.99,
+        "pixels": 2055502
+      },
+      "eevee": {
+        "meanLumRatioToCycles": 0.844,
+        "pixels": 2055502,
+        "engineName": "BLENDER_EEVEE",
+        "probe": {
+          "status": "baked",
+          "type": "VOLUME",
+          "seconds": 2.02
+        },
+        "renderSeconds": 14.26,
+        "wallMs": 18204
+      },
+      "cycles": {
+        "cached": true,
+        "wallMs": 708,
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\9b153f64f079f9cd\\6df188de01dd7ae1",
+        "options": {}
+      },
+      "sky": {
+        "width": 2048,
+        "height": 1024,
+        "skyLuminanceScale": 1,
+        "skyIblScale": 1,
+        "source": "physical",
+        "groundSunIrradiance": [
+          4.280866360922471,
+          3.324423352424702,
+          2.6001787015092788
+        ]
+      },
+      "skyCheck": {
+        "skyPixelsSampled": 1393,
+        "medianEngineOverCycles": 0.9993
+      },
+      "warnings": [],
+      "cyclesGlass": {
+        "dir": "D:\\code\\EEngine - 副本\\.local\\diagnostics\\oracle-cache\\t1\\9b153f64f079f9cd\\e6313fb935bd83c8",
+        "cached": true
+      }
+    }
+  ]
+}
