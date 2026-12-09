@@ -3842,21 +3842,14 @@ fn main(
     }
   }
 
-  // Write temporal_response immediately so seed_meta & gi_reactive_val die before reflections.
-  {
-    let seed_meta = (flags >> 3u) & 7u;
-    let motion_valid = (seed_meta & 1u) != 0u;
-    let cov_code = (seed_meta >> 1u) & 3u;
-    let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
-    textureStore(
-      temporal_response,
-      vec2i(pixel),
-      vec4f(clamp(gi_reactive_val, 0.0, 1.0), select(0.0, 1.0, motion_valid), coverage_kind, select(16.0 / 255.0, 0.0, motion_valid))
-    );
-  }
+  // Pack seed_meta (3 bits) + GI reactive (8 bits) into 1 u32 VGPR so flags & gi_reactive_val
+  // die before Phase 3 while allowing Phase 3 SSSR/glossy reactivity to fold into temporal_response.
+  let packed_temp_meta = (((flags >> 3u) & 7u) << 8u) | u32(round(clamp(gi_reactive_val, 0.0, 1.0) * 255.0));
 
   // Phase 3: Unified single-site Option A inline 4-tap joint-bilateral reflection composite + HDR store.
   var env = vec3f(0.0);
+  var refl_conf_w = 0.0;
+  var active_refl_r = mat_roughness;
   if (eval_env) {
     var af_coat_n = normal;
     var af_coat_r = 0.04;
@@ -3888,7 +3881,10 @@ fn main(
         let route_w = sssr_roughness_weight(select(base_alpha, coat_alpha, select_coat), max_alpha) * refl_strength;
         let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
         let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
-        let keep = 1.0 - saturate(gather.a) * route_w;
+        let eff_conf = saturate(gather.a) * route_w;
+        refl_conf_w = eff_conf;
+        active_refl_r = select(mat_roughness, af_coat_r, select_coat);
+        let keep = 1.0 - eff_conf;
         if (select_coat) {
           coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);
         } else {
@@ -3969,6 +3965,29 @@ fn main(
   }
 
   let color = direct + env;
+  // Write temporal_response AFTER Phase 3 SSSR so glossy surfaces & mirror reflections emit
+  // physical specular-parallax reactivity to TAA/TSR (eliminating glossy floor motion smears while
+  // TAA/TSR quiet_static keeps static reflections 100% locked).
+  {
+    let seed_meta = (packed_temp_meta >> 8u) & 7u;
+    var final_reactive = f32(packed_temp_meta & 0xffu) * (1.0 / 255.0);
+    if (refl_conf_w > 0.05 && active_refl_r < 0.25) {
+      let env_luma = dot(max(env, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+      let tot_luma = dot(max(color, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+      let spec_share = saturate(env_luma / max(tot_luma, 1.0e-4));
+      let gloss_w = (1.0 - smoothstep(0.04, 0.25, active_refl_r)) * smoothstep(0.20, 0.65, spec_share);
+      let sssr_react = clamp(gloss_w * refl_conf_w * 0.45, 0.0, 0.45);
+      final_reactive = max(final_reactive, sssr_react);
+    }
+    let motion_valid = (seed_meta & 1u) != 0u;
+    let cov_code = (seed_meta >> 1u) & 3u;
+    let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
+    textureStore(
+      temporal_response,
+      vec2i(pixel),
+      vec4f(clamp(final_reactive, 0.0, 1.0), select(0.0, 1.0, motion_valid), coverage_kind, select(16.0 / 255.0, 0.0, motion_valid))
+    );
+  }
   var output_radiance = max(eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w, vec3f(0.0));
   ${
     profile.physicalSun

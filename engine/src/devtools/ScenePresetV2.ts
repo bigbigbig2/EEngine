@@ -588,6 +588,13 @@ export function applyCameraPose(
   camera.update();
   if (cut) {
     renderer?.invalidateTemporalHistory();
+    if (renderer?.autoExposureEnabled) {
+      try {
+        renderer.resetExposure();
+      } catch {
+        // View may not have rendered its first frame yet.
+      }
+    }
   }
 }
 
@@ -880,8 +887,11 @@ export function applyScenePresetV2(
       if (pe.optical) {
         dest.setOpticalProfile(pe.optical);
       }
-      if (pe.lightingDiagnostic !== undefined) {
-        dest.setLightingDiagnostic(pe.lightingDiagnostic);
+      if (pe.lightingDiagnostic !== undefined || pe.aerialPerspectiveEnabled !== undefined) {
+        dest.setLightingDiagnostic(
+          pe.lightingDiagnostic ?? dest.lightingDiagnostic,
+          pe.aerialPerspectiveEnabled ?? dest.aerialPerspectiveEnabled
+        );
       }
     }
     if (envBlock.volumetrics && scene.volumetrics) {

@@ -357,8 +357,10 @@ fn main(
       // Only perform virtual-reflection parallax reprojection when the pixel has actual camera/surface
       // motion (> 0.15 px); on static frames virtual hit_uv equals surface_uv physically (avoiding
       // TAA jitter on previous_view_projection falsely triggering a redundant 4-tap gather).
-      let has_motion = any(abs(reproj.motion) * vec2f(frame.dimensions.xy) > vec2f(0.15));
-      if (has_motion && ray_dist >= 0.0 && curr_alpha < 0.04) {
+      // Extend parallax tracking up to r <= 0.40 (alpha <= 0.16) so semi-gloss epoxy floors & wet
+      // cobblestone reproject reflections along virtual hit parallax instead of dragging surface MV smears.
+      let motion_px = length(reproj.motion * vec2f(frame.dimensions.xy));
+      if (motion_px > 0.15 && ray_dist >= 0.0 && curr_alpha <= 0.16) {
         var view_ray = view_pos;
         let length_surface = length(view_ray);
         view_ray *= (length_surface + ray_dist) / max(length_surface, 1e-20);
@@ -383,7 +385,10 @@ fn main(
       }
       accepted = selected.weight > 0.1;
       if (accepted) {
-        let max_hist = mix(32.0, 12.0, smoothstep(0.0225, 0.16, curr_alpha));
+        let rough_t = smoothstep(0.0225, 0.16, curr_alpha);
+        let static_hist = mix(32.0, 12.0, rough_t);
+        let moving_hist = mix(10.0, 5.0, rough_t);
+        let max_hist = mix(static_hist, moving_hist, smoothstep(0.35, 3.0, motion_px));
         let count = min(selected.statistics.y + select(0.5, 1.0, has_own_sample), max_hist);
         var history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
         if (!has_own_sample && curr_alpha < 0.0225) {

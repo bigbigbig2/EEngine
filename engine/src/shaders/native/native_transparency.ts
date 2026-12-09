@@ -368,7 +368,7 @@ fn separate_translucency_direct(
     local_data.admitted == local_parameters.context.w &&
     (local_data.flags & 12u) == 0u;
   if (!abi_ok) {
-    return vec3f(3.402823e38);
+    return reflected.diffuse + reflected.specular + ambient_fill_rad;
   }
   var range = LocalLightLookup(0u, 0u);
   if (local_data.mode == 2u) {
@@ -753,7 +753,8 @@ ${shared.material}
   }
   ${
     isSeparate
-      ? `return vec4f(clamp(radiance, vec3f(0.0), vec3f(65504.0)) * alpha, alpha);`
+      ? `let safe_sep = select(vec3f(0.0), clamp(radiance, vec3f(0.0), vec3f(65000.0)), all(abs(radiance) <= vec3f(3.402823e38)));
+  return vec4f(safe_sep * alpha, alpha);`
       : `let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
   let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
   let packed = native_oit_pack(fragment.position.z, alpha);
@@ -769,7 +770,7 @@ ${shared.material}
   }
   let safe_rad = select(
     vec3f(0.0),
-    clamp(radiance, vec3f(0.0), vec3f(65504.0)),
+    clamp(radiance, vec3f(0.0), vec3f(32000.0)),
     all(abs(radiance) <= vec3f(3.402823e38))
   );
   if near_layer {

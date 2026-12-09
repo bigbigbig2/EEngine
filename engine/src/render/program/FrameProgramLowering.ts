@@ -2860,6 +2860,10 @@ function compileSceneGraph(
     const isUpscaled =
       request.internalWidth !== request.outputWidth || request.internalHeight !== request.outputHeight;
     const preserveTaaHistory = temporalPolicy !== "bypass";
+    // Always render Separate Translucency into an internal-res buffer with the exact jittered
+    // camera whenever TAA/TSR is active (1.0x or <1.0x) so depth testing matches jittered sceneDepth
+    // with zero +-0.5 px Z-clipping shimmer, then unjitter-composite onto immutable Post-TAA HDR.
+    const useSeparateBuffer = isUpscaled || preserveTaaHistory;
     let separateTargetId = -1;
     let postTranslucencyHdrId = -1;
     const separateNode = graph.withStage("separate-translucency", "NativeTransparency", () =>
@@ -2872,20 +2876,7 @@ function compileSceneGraph(
         };
         const opaqueHdr = texture(separateOpaqueInput);
         const entries = buildTransparencyLightingEntries(frame, resources);
-        const targetTex = isUpscaled
-          ? texture(separateTargetId)
-          : preserveTaaHistory
-            ? texture(postTranslucencyHdrId)
-            : opaqueHdr;
-        if (!isUpscaled && preserveTaaHistory) {
-          // Copy immutable TAA history into a transient output HDR buffer (aliases dead FinalHDR -> 0 B net VRAM)
-          // so Post-TSR translucent glass NEVER contaminates next frame's TAA history.
-          command.gpu_encoder.copyTextureToTexture(
-            { texture: opaqueHdr },
-            { texture: targetTex },
-            [request.outputWidth, request.outputHeight, 1]
-          );
-        }
+        const targetTex = useSeparateBuffer ? texture(separateTargetId) : opaqueHdr;
         owners.transparency.encodeSeparateTranslucency(command, {
           geometry: nativeWinnerGeometry(
             frame.job.prepared.execution.transparent ?? frame.job.prepared.execution,
@@ -2895,7 +2886,7 @@ function compileSceneGraph(
           execution: frame.job.prepared.execution.transparent!,
           publication: frame.runtime.nativeMaterials!.publication,
           camera: resources.get(cameraBuffer) as GPUBuffer,
-          unjitteredViewProj: !isUpscaled && preserveTaaHistory ? frame.unjitteredViewProj : undefined,
+          unjitteredViewProj: undefined,
           preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
           frameIndex: frame.frameIndex,
           lightingDiagnostic:
@@ -2905,11 +2896,11 @@ function compileSceneGraph(
           worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
           depth: texture(sceneDepth),
           colorTarget: targetTex,
-          clearTarget: isUpscaled,
+          clearTarget: useSeparateBuffer,
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
         });
-        if (isUpscaled) {
+        if (useSeparateBuffer) {
           const jitter = frame.frameJitter ?? [0, 0];
           owners.transparency.encodeSeparateComposite(command, {
             opaqueHdr,
@@ -2923,7 +2914,7 @@ function compileSceneGraph(
         }
       })
     );
-    if (isUpscaled) {
+    if (useSeparateBuffer) {
       separateTargetId = separateNode.create("Transparency/separate translucency buffer", {
         kind: "transient_texture",
         width: request.internalWidth,
@@ -2935,8 +2926,6 @@ function compileSceneGraph(
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.COPY_SRC
       });
-    }
-    if (isUpscaled || preserveTaaHistory) {
       postTranslucencyHdrId = separateNode.create("Transparency/post-translucency HDR", {
         kind: "transient_texture",
         width: request.outputWidth,

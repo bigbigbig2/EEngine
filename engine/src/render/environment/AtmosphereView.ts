@@ -184,7 +184,7 @@ export class AtmosphereView {
       this.stagedSkyKey = skyKey;
     }
 
-    if (!input.skipAerial && input.snapshot.aerialPerspectiveEnabled) {
+    if (!input.skipAerial && input.snapshot.source === "physical" && input.snapshot.aerialPerspectiveEnabled) {
       const aerialData = this.aerialScratch;
       for (let i = 0; i < 16; i++) {
         aerialData[i] = input.inverseViewProjection[i] ?? 0;

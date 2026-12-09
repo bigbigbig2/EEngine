@@ -969,6 +969,15 @@ async function runTemporalSuite(outDir, viteUrl, opts, sceneKey) {
       await page.goto(`${viteUrl}${spec.path}`, { waitUntil: "domcontentloaded", timeout: 90_000 });
       await waitEcpReady(page, 120_000);
       await ecp(page, "visual", "set_ui_visible", { visible: false });
+      // Ensure scene bootstrap shading & initial VT/GI streaming settle before steady-state temporal capture.
+      {
+        const settleDeadline = Date.now() + 45_000;
+        while (Date.now() < settleDeadline) {
+          const st = await ecp(page, "session", "status", {}).catch(() => null);
+          if (st?.refinementPhase === "view-settled") break;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
       await ecp(page, "visual", "wait_settle", { frames: spec.settleFrames, waitVsmClean: true, timeoutMs: 25_000 });
 
       for (const tKey of trajKeys) {

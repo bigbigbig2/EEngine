@@ -665,11 +665,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         transmission *= native_oit_transmission(layer);
       }
     }
-    let near = textureLoad(oit_near, pixel, 0);
-    let tail_coverage = select(0.0, max(0.0, transmission - reveal), accumulation.a > 0.0);
+    let raw_near = textureLoad(oit_near, pixel, 0);
+    let near = select(vec4f(0.0), clamp(raw_near, vec4f(0.0), vec4f(65000.0)), all(abs(raw_near) <= vec4f(3.402823e38)));
+    let safe_accum = select(vec4f(0.0), clamp(accumulation, vec4f(0.0), vec4f(65000.0)), all(abs(accumulation) <= vec4f(3.402823e38)));
+    let tail_coverage = select(0.0, max(0.0, transmission - reveal), safe_accum.a > 0.0);
     var contribution = near.rgb;
-    if (accumulation.a > 0.0) {
-      contribution += tail_coverage * accumulation.rgb / accumulation.a;
+    if (safe_accum.a > 0.0) {
+      contribution += tail_coverage * safe_accum.rgb / safe_accum.a;
     }
     let weight_sum = near.a + tail_coverage;
     result = reveal * result;

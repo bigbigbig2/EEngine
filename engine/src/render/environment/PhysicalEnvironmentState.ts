@@ -244,7 +244,7 @@ export function packPhysicalAtmosphereUniform(
   // 32..47
   f32[8] = snapshot.skyLuminanceScale;
   u32[9] = PHYSICAL_LIGHTING_DIAGNOSTICS[snapshot.lightingDiagnostic];
-  u32[10] = Number(!snapshot.aerialPerspectiveEnabled);
+  u32[10] = Number(!(snapshot.source === "physical" && snapshot.aerialPerspectiveEnabled));
   u32[11] = Number(!snapshot.solarEnabled);
 
   // 48..63
