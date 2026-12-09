@@ -22,16 +22,15 @@ verifies:
 
 ## 2. 工作线
 
-- [渲染诊断系统 v3](workstreams/render-diagnostics-v3.md) · [设计](design/eengine-render-diagnostics-v3-2026-12.md) · [日志](workstreams/render-diagnostics-v3-log.md)
-- [森林与密集场景渲染管线系统性重构](workstreams/foliage-vg-vsm-refactor.md) · [设计](design/eengine-foliage-vg-vsm-refactor-2026-12.md) · [日志](workstreams/foliage-vg-vsm-refactor-log.md)
-- [局部光源 VSM 与电影级后处理](workstreams/local-vsm-and-post-process.md) · [设计](design/eengine-local-vsm-and-post-process-2026-12.md) · [日志](workstreams/local-vsm-and-post-process-log.md)
-- [动态天空、体积云雾与天气](workstreams/dynamic-sky-weather.md) · [设计](design/eengine-dynamic-sky-weather-2026-12.md) · [日志](workstreams/dynamic-sky-weather-log.md)
-- [GI](workstreams/gi.md) · [屏幕 probe + 表面缓存设计](design/eengine-gi-surface-cache-2026-11.md) · [日志](workstreams/gi-log.md)
-- [植被执行计划](workstreams/vegetation.md) · [通用实时植被系统设计](design/eengine-vegetation-system-2026-12.md) · [日志](workstreams/vegetation-log.md)
-- [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
-- [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md)
-- [View Geometry 遍历容量](workstreams/view-geometry-capacity.md)
-- [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md)
+全局目标：**极致性能（逼近硬件极限）+ AAA 顶级画质**，口径见 [AGENTS.md](../AGENTS.md)「全局目标」。
+
+| 工作线 | 状态 |
+| --- | --- |
+| [gi-lab 全量测试与修复](workstreams/gi-lab-full-test.md) · [日志](workstreams/gi-lab-full-test-log.md) · [诊断系统设计](design/eengine-render-diagnostics-v3-2026-12.md) | **主线**：一个示例测透，修引擎画质 / 性能问题 |
+| [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md) | 未闭合，暂停 |
+| [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md) | 未闭合，暂停 |
+
+已结项的工作线（V2 极致性能、渲染架构大重构、GI、植被、天空天气、局部光与后处理、森林密集场景、View Geometry 容量、PSO 冷编译、渲染诊断 v3）及两份体检 / 验收总账在 `docs/history/`，结论摘要见[历史架构摘要](architecture/history-summary.md)，实测见[性能基线](performance/README.md)。
 
 ## 3. 历史与参考
 
@@ -43,11 +42,12 @@ verifies:
 | --- | --- |
 | 产品目标、能力、不变量和稳定跨模块契约 | `PRODUCT.md`、`WEBGPU.md`、`architecture/` 与 `specs/`；跨模块决策留 `adr/`，来源留 `porting/` |
 | 现役 owner、生产/消费路径与已知缺口 | `domains/`；精确布局、默认值和可执行行为仍以源码为准 |
-| 目标结构、取舍和下一模块实现边界 | `design/`；不写日期化进度，不复制现役全链，不把未来方案当事实 |
-| 本轮改什么、验收什么、推进到哪 | 对应 `workstreams/` 的主页；顶部状态、当前模块卡与证据链接。日志只追加，不另起长期交接表 |
+| 目标结构、取舍和下一模块实现边界 | `design/`，**只用于跨模块的架构级改动**；不写日期化进度，不复制现役全链，不把未来方案当事实 |
+| 本轮改什么、验收什么、推进到哪 | 对应 `workstreams/` 的主页加一份日志；顶部状态、当前模块卡与证据链接。新任务在现有工作线下开卡，不另起工作线；日志只追加，不另起长期交接表 |
 | 如何验证与怎样解读证据 | `VALIDATION.md`；测试入口与断言以 runner、manifest 和测试代码为准 |
 | 实测结果 | `performance/` 对应主题页；原始数据放 `.local/`，链接到测量证据，不把报告复制到设计或日志 |
 
-- 普通修复只更新被改变的事实；不为单次讨论新建文档。模块完成更新状态与日志，设计变化改原节。工作线结束后留有用结论，原记录进 `history/`；不为统一格式批量改历史。
+- 普通修复只更新被改变的事实；不为单次讨论新建文档。模块完成更新状态与日志，设计变化改原节。工作线结束后把有用结论提炼进 `domains/`、`performance/` 或[历史架构摘要](architecture/history-summary.md)，原记录移入 `history/` 并改为 `state: history`；不为统一格式批量改历史。
+- `docs/history/` 冻结：不再维护其中的链接与数字，也不作为验收证据。
 - `docs/` 声明 `state: current | history`。`verifies.files` / `verifies.symbols` 只引用真实存在的关键证据，允许省略；新文档优先用映射形式，旧的平铺文件列表仍可读。
 - `npm run check:docs` 只验证状态、相对路径和证据引用。不猜正文的版本或语义，不校验标题锚点，也不把符号文本命中当成定义。精确版本由源码、产物收据和对应合同验证；引用不要写易漂移的章节号。

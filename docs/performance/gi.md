@@ -4,7 +4,7 @@ state: current
 verifies:
   files:
     - docs/VALIDATION.md
-    - docs/workstreams/gi.md
+    - docs/history/workstreams/gi.md
 ---
 
 # GI 实测

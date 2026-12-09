@@ -37,4 +37,31 @@ verifies:
   - `SSSR`: `1.25 + 2.36 ms`（大面积光滑地面）· `NativeSurface`: `2.29 ms` · `NativeExecutionBins`: `1.31 ms`
   - `OpaqueDirectional`: `1.05 ms` · `NativeTaa`: `1.05 ms` · `XeGTAO Resolve + Temporal`: `0.46 + 0.59 ms`
 
+## 2. V2 主线终版（`V2-W4A` `c58f9064`，2026-12-08）
+
+条件：GTX 1650 Ti 4 GB、Chrome 158，1080p 输出，三场景全特效，0 报错，12/12 现役 GPU Oracle PASS。原始数据：`.local/validation/v2-w4a-2026-12-08/v2-w4a-results.json`。工作线原文见[历史](../history/workstreams/v2-extreme-performance.md)。
+
+| 场景 / 档位 | 帧时间 | 相对渲染架构大重构 Wave 5（`f472d90a`） |
+| --- | --- | --- |
+| Warehouse `0.67×`（720p 内部 + TSR） | **16.089 ms / 60.85 FPS** | — （W3 → W4A `-1.178 ms`；TSR 全屏闪烁 `-43.7%`） |
+| Warehouse `1.00×` | **25.790 ms / 38.59 FPS** | `30.425 → 25.790 ms`（`-4.635 ms`） |
+| Bistro `1.00×` / `0.67×` | **14.367 / 9.377 ms** | `-3.055 / -2.774 ms` |
+| Sponza `1.00×` / `0.67×` | **10.896 / 6.656 ms** | `-4.039 ms` / FPS `2.23×` |
+
+主要收益来源：混合 Scheme 2B++（`SW_CLUSTER_MAX_EXTENT_PX = 16`、保留硬件索引光栅与插值器、`NativeExecutionBins` 4 B 空 / 一致瓦片头、`deferred_pack_mrt_fast`、VT 组缓存）、半分辨率 GI 与 SSSR（6×6 LDS）、GI 4×4 探针 LDS、几何遍历与路由融合、SW 光栅 21 VGPR 瘦身、`0.67× TSR` 平衡预设。
+
+实机否决（不要再试，除非前提改变）：
+
+| 方案 | 实测 | 原因 |
+| --- | --- | --- |
+| 纯 `MaterialDepth` 统一 VisBuffer | Bistro `+6.54 ms`、Sponza `+0.94 ms` | 大三角软件顶点拉取与重心插值慢于固定功能插值器 1.7–2.4×；`emit` 全局 `atomicLoad` 撞单 L2 缓存行；去索引丢失 80% 顶点缓存 |
+| 单趟 `16×8` VRS | `+2.062 ms` | 寄存器溢出 |
+| 独立 `AmbientFill` RenderPass | `+0.065 ms` | DRAM 读改写 |
+| 全局 Mode A `wg_lights[32]` | `+0.436 ms` | — |
+| 单线程 `2×1` SSSR | 72 VGPR 溢出 | 镜面 SDF 无上限膨胀 |
+| `sw_raster_64` `wg_dirty_mask` / ContactAO 6×6 LDS / TAA `pack4x8unorm` | `+0.225` / `+0.036–0.090` / `+0.065–0.240 ms` | — |
+| Spec A `128w`、Pass 2A 循环 `energyCompensation`、内联深层 BVH | `+0.21` / `+0.785` / `+0.51 ms` | — |
+| `512 MiB` VT 池 | 4 GB 设备换页 | — |
+
+未做：`V2-W4B`（材质生态扩展、FogView 局部阴影、GPU 蒙皮）未开卡。
 

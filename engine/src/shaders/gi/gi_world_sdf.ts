@@ -14,7 +14,7 @@ import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi
  * for a safe, allocator-free 1:1 page-table-slot <-> atlas-tile-slot mapping — a ring
  * table's own wraparound already reclaims a slot's previous content when a new page
  * coordinate rotates into it, so no separate LRU/eviction code is needed. Flagged for
- * reconciliation once G1 step 5 has real hardware numbers (see docs/workstreams/gi-log.md).
+ * reconciliation once G1 step 5 has real hardware numbers (see docs/history/workstreams/gi-log.md).
  *
  * Second deliberate simplification: the per-candidate asset-local sample reuses the
  * existing `gi_distance_lower_bound` conservative nearest-brixel lookup (already used
@@ -33,7 +33,7 @@ import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi
  * worth gating device creation on. Only the low byte of each texel is ever meaningful (the
  * same 0-255 quantised band value the design always intended); the remaining 3 bytes are
  * padding. This is a 4x memory cost over the design's 8 MiB/level estimate — see G1 step
- * 5's memory account for the real total, and docs/workstreams/gi-log.md's step 3 entry for
+ * 5's memory account for the real total, and docs/history/workstreams/gi-log.md's step 3 entry for
  * the hardware evidence. Step 3's tracer reads with plain `textureLoad` (unfiltered,
  * nearest-voxel: simplification 2 above), never a filtered sampler.
  *

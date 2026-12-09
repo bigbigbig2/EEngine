@@ -1,6 +1,6 @@
 # PSO Compile Attribution：材质 PSO 冷编译归因
 
-页面外部观察，不修改 engine/src，不改变示例配置。用于[材质 PSO 冷编译](../../../docs/workstreams/pso-cold-compile.md)工作线。
+页面外部观察，不修改 engine/src，不改变示例配置。用于[材质 PSO 冷编译](../../../docs/history/workstreams/pso-cold-compile.md)工作线。
 
 ## 运行（GPU 作业严格串行）
 

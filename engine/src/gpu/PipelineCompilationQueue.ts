@@ -27,7 +27,7 @@ export const PIPELINE_COMPILATION_MAX_CONCURRENCY = 8;
  * to [4, 8]. The driver compiles each PSO on its own CPU thread, so the bound
  * follows the host CPU rather than a fixed count. Sixteen credits once saturated
  * a 12-thread host; the upper bound keeps the driver compiler working set
- * bounded. Measured basis: docs/workstreams/pso-cold-compile.md.
+ * bounded. Measured basis: docs/history/workstreams/pso-cold-compile.md.
  */
 export function pipelineCompilationConcurrency(
   logicalProcessors: number | undefined = globalThis.navigator?.hardwareConcurrency

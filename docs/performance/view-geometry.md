@@ -3,7 +3,7 @@ id: performance/view-geometry
 state: current
 verifies:
   files:
-    - docs/workstreams/view-geometry-capacity.md
+    - docs/history/workstreams/view-geometry-capacity.md
     - engine/src/render/GeometryTraversalPlan.ts
     - engine/src/render/GeometryTraversalPlanPages.ts
     - validation/labs/pine-forest/v0-page.mjs
@@ -11,7 +11,7 @@ verifies:
 
 # View Geometry 遍历容量实测
 
-工作线见 [View Geometry 遍历容量](../workstreams/view-geometry-capacity.md)。原始产物在 `.local/validation/`，下文按目录给出。
+工作线见 [View Geometry 遍历容量](../history/workstreams/view-geometry-capacity.md)。原始产物在 `.local/validation/`，下文按目录给出。
 
 ## G1 静态波宽分批：离线批次模拟（2026-11-27，CPU）
 

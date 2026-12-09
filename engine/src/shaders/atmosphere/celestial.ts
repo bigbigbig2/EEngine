@@ -7,7 +7,7 @@
  *   Planckian O/B/A/F/G/K/M blackbody colors, power-law magnitude distribution,
  *   airmass-dependent atmospheric scintillation, and Transmittance LUT extinction
  *
- * Per architecture contract (docs/design/eengine-dynamic-sky-weather-2026-12.md):
+ * Per architecture contract (docs/history/design/eengine-dynamic-sky-weather-2026-12.md):
  * no artificial solar/lunar 22-degree ice halo, lens flare, or rainbow is synthesized here;
  * atmospheric glow around the sun and moon comes strictly from Hillaire Rayleigh + Mie scattering.
  */

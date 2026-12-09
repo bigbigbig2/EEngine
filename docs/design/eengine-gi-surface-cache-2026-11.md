@@ -18,7 +18,7 @@ verifies:
 
 # GI 设计：屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪
 
-[工作线](../workstreams/gi.md) · [日志](../workstreams/gi-log.md) · [实测](../performance/gi.md) · [现役链路](../domains/shading.md) · [来源账本](../porting/renderer.md)
+[工作线](../history/workstreams/gi.md) · [日志](../history/workstreams/gi-log.md) · [实测](../performance/gi.md) · [现役链路](../domains/shading.md) · [来源账本](../porting/renderer.md)
 
 本文是 GI 的唯一现行设计。B0/B1 的体积辐照场设计已归档，见[旧设计](../history/design/eengine-gi-world-gather-2026-11.md)和[旧工作线](../history/workstreams/gi-b0-b1.md)，只作追溯与反例来源。本文所有毫秒、字节数字，凡未标"实测"的都是源码推算，由工作线的验收实测校准；门槛只在工作线维护。
 
@@ -308,7 +308,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 ## 6. 模块闭环
 
-执行范围、门槛和状态在[工作线](../workstreams/gi.md)维护，这里只写每个模块的端到端闭环。
+执行范围、门槛和状态在[工作线](../history/workstreams/gi.md)维护，这里只写每个模块的端到端闭环。
 
 ### 6.1 G1 · World 光照层
 
@@ -363,7 +363,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 ### 6.4 G3 · 动态与扩展（详细设计）
 
-**前提与范围：** G2 已在 `8dd1236d` 闭合（1650 Ti `performance` P95 增量 `+1.62 ms`，距 4 ms 目标余量 `2.38 ms`）。G3 子模块依赖顺序为 **G3a → G3b → G3c → G3d**（G3e 可选）。经核实[植被工作线](../workstreams/vegetation.md)，植被模块 A/B 尚无生产代码，**G3d 客观前置未就绪（顺延）**；本轮完整细化并交付 **G3a + G3b + G3c**，总增量预算控制在 **≤ 0.8 ms @1650 Ti**（不突破 §6.6 的 4 ms 目标线）。
+**前提与范围：** G2 已在 `8dd1236d` 闭合（1650 Ti `performance` P95 增量 `+1.62 ms`，距 4 ms 目标余量 `2.38 ms`）。G3 子模块依赖顺序为 **G3a → G3b → G3c → G3d**（G3e 可选）。经核实[植被工作线](../history/workstreams/vegetation.md)，植被模块 A/B 尚无生产代码，**G3d 客观前置未就绪（顺延）**；本轮完整细化并交付 **G3a + G3b + G3c**，总增量预算控制在 **≤ 0.8 ms @1650 Ti**（不突破 §6.6 的 4 ms 目标线）。
 
 | 子模块 | 解决什么 | 帧增量上限（1650 Ti） | 依赖 | 状态 / 契约说明 |
 | --- | --- | --- | --- | --- |
@@ -430,7 +430,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 #### 6.4.4 G3d · MASK 与植被（前置阻塞）
 
-**客观前置未就绪：** 经核对[植被工作线](../workstreams/vegetation.md)（状态：模块 A/B 仅完成设计，尚未开工无生产代码），方案甲（植被遮挡体积）依赖的树冠包络与原型密度数据尚不存在；方案乙（coverage SDF）涉及修改 cooker / OEGPACK（触发停问条件）。本轮不强行伪造占位数据，G3d 在植被模块 B 提交后另行开卡推进。
+**客观前置未就绪：** 经核对[植被工作线](../history/workstreams/vegetation.md)（状态：模块 A/B 仅完成设计，尚未开工无生产代码），方案甲（植被遮挡体积）依赖的树冠包络与原型密度数据尚不存在；方案乙（coverage SDF）涉及修改 cooker / OEGPACK（触发停问条件）。本轮不强行伪造占位数据，G3d 在植被模块 B 提交后另行开卡推进。
 
 #### 6.4.5 G3e · 发光体采样（可选，延后）
 

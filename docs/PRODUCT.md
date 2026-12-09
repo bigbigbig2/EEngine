@@ -8,6 +8,10 @@ verifies:
 ---
 # EEngine 产品边界
 
+## 全局目标
+
+**极致性能（逼近硬件极限）+ AAA 顶级画质**，两者同时成立。这是全局强约束，定义与判定口径见 [AGENTS.md](../AGENTS.md)「全局目标」；任何工作线、设计和模块卡不得降低它。
+
 ## 定位
 
 EEngine 是面向桌面 WebGPU 的 GPU-first 渲染引擎，面向高几何密度、静态及以静态内容为主的场景。资产发布、GPU 可见性、Native Surface、光照和时域的跨模块原则见 [Native Shading](architecture/native-shading.md)。当前能力以源码和 [模块执行记录](README.md#模块入口) 为准。

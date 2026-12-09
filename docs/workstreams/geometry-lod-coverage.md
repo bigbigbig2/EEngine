@@ -6,12 +6,12 @@ verifies:
     - engine/tools/cook-offline-scene.mjs
     - engine/tools/compile-asset-release.mjs
     - validation/labs/pine-forest/v0-q-metric.mjs
-    - docs/workstreams/vegetation.md
+    - docs/history/workstreams/vegetation.md
 ---
 
 # 簇 LOD 远景覆盖保持
 
-[植被工作线](vegetation.md) · [View Geometry 遍历容量](view-geometry-capacity.md) · [验证规则](../VALIDATION.md)
+[植被工作线](../history/workstreams/vegetation.md) · [View Geometry 遍历容量](../history/workstreams/view-geometry-capacity.md) · [验证规则](../VALIDATION.md)
 
 ## 状态（2026-11-27）
 

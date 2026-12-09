@@ -26,9 +26,9 @@ verifies:
 
 # 渲染诊断系统 v3 设计：以真值和缺陷检测器为核心的效果靶场
 
-[Native Shading 不变量](../architecture/native-shading.md) · [DevTools 系统设计](EEngine-DevTools-System-Spec.md) · [验证入口](../VALIDATION.md) · [Validation Case 协议](../specs/validation-case.md) · [工作线](../workstreams/render-diagnostics-v3.md)
+[Native Shading 不变量](../architecture/native-shading.md) · [DevTools 系统设计](EEngine-DevTools-System-Spec.md) · [验证入口](../VALIDATION.md) · [Validation Case 协议](../specs/validation-case.md) · [工作线](../history/workstreams/render-diagnostics-v3.md)
 
-> **状态：已选定（2026-12-09 用户审阅批准）。** 执行状态、模块卡和阈值见[工作线](../workstreams/render-diagnostics-v3.md)。本文只写结构、取舍和模块边界，不写进度和实测流水。
+> **状态：已选定（2026-12-09 用户审阅批准）；2026-12-09 用户调整范围。** D1–D3 已闭合，D4 部分完成，执行并入 [gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md)（原工作线见 [历史](../history/workstreams/render-diagnostics-v3.md)）。**撤销**：§4 的 L0–L7 专用效果靶场、§6 中依赖专用靶场的交付，以及 §8 中以靶场为前提的 `tools/audit/` 退役；改为在 `gi-lab` 一个示例内用逐模块 Capture-only 反事实拆分耦合缺陷。其余结构（真值、探针、检测器、判定与台账、性能同账、门禁）继续有效。
 
 ---
 
@@ -262,6 +262,8 @@ gate: true
 
 ## 4. 用例矩阵（效果靶场）
 
+> **2026-12-09 撤销**：下表的专用效果靶场不再建设。现行做法是在 `gi-lab`（`pg-seed-gi-lab`）一个用例内覆盖下表各层，靠逐模块关闭的反事实拆分耦合缺陷；换示例时复制该用例模板。下表保留为「每层测什么、用什么检测器和真值」的清单。
+
 每个用例只开被测效果，其余全部关闭。先测单个效果，再测有意义的两两组合，最后测完整场景（`gi-lab`、Sponza、Bistro、Warehouse），完整场景只做冒烟检查和种子复现。
 
 | 层 | 靶场用例 | 主要检测器 | 真值 |
@@ -373,7 +375,7 @@ D1–D4 闭合后，种子集 S1–S5 全部能被自动发现和归因。之后
 | **迁入 `tools/diagnostics/`** | `white-furnace-audit.mjs`（变为 T3 用例）、`blender-cycles-aov.py`（变为 T1 生成器）、`visual-audit.py` / `visual-motion-forensics.py` 中可复用的指标算法（拆成检测器，并补齐自校准） |
 | **退役（D6）** | `run-audit.mjs` 的各个模式、`run-visual-motion-forensics.mjs`、`collect-batch*` 系列、`BASELINE_IMAGES` 旧截图基线、人工撰写结论的总账方式 |
 
-`docs/audits/` 下已有的两份总账保留作为历史，但不再作为验收依据；工作线结束时按文档规则归档。
+`docs/audits/` 下的两份总账已于 2026-12-09 移入 `docs/history/audits/`，不再作为验收依据。2026-12-09 起退役表不再以专用靶场为前提：`run-audit.mjs` 大场景模式保留，其余条目在 gi-lab 工作线中需要时逐项处理。
 
 ---
 

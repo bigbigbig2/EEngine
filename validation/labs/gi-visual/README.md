@@ -1,6 +1,6 @@
 # GI 效果测试（画面正确性 + 稳定性）
 
-什么时候跑以 [VALIDATION](../../../docs/VALIDATION.md) 和 [GI 工作线](../../../docs/workstreams/gi.md) 为准。合成 oracle 与真实场景检查提供不同证据；不要把任一用例通过当成全场景画质资格。
+什么时候跑以 [VALIDATION](../../../docs/VALIDATION.md) 和 [GI 工作线](../../../docs/history/workstreams/gi.md) 为准。合成 oracle 与真实场景检查提供不同证据；不要把任一用例通过当成全场景画质资格。
 
 ## 闭合入口
 
