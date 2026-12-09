@@ -219,9 +219,9 @@ fn main(
     var conf_max = select(0.0, confidence, has_own_sample);
 
     // Stage 1: Single LDS neighborhood pass computes moments, pre-temporal bilateral, and
-    // zero-extra-pass reconstruction for checkerboard-untraced & 2x2 mirror-deferred pixels.
-    // Smooth mirror pixels (r < 0.07) only need the 4 orthogonal neighbors (checkerboard guarantees
-    // all 4 orthogonal neighbors are traced, cutting LDS/ALU taps in half on both traced & untraced mirrors).
+    // zero-extra-pass reconstruction for checkerboard-untraced & 2x2 deferred pixels.
+    // Only traced own-sample smooth mirrors (mirror_fast) can skip diagonal taps; deferred/untraced
+    // pixels ALWAYS inspect all 8 neighbors so diagonal 2x2 leaders are never skipped.
     let is_mirror_smooth = curr_alpha < 0.0049;
     let mirror_fast = has_own_sample && is_mirror_smooth;
     for (var y = 0u; y < 3u; y++) {
@@ -230,7 +230,7 @@ fn main(
           continue;
         }
         let is_ortho = x == 1u || y == 1u;
-        if (is_mirror_smooth && !is_ortho) {
+        if (mirror_fast && !is_ortho) {
           continue;
         }
         let h_idx = (local_id.y + y) * 10u + local_id.x + x;

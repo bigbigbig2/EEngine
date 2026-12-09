@@ -583,9 +583,10 @@ fn main(
   let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
   let view_normal = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
   let raw_rnd = sssr_blue_noise(work_xy, frame.state.x);
-  // Trim extreme GGX Cauchy tail on mirrors (top 5% -> eliminates off-axis firefly pinpricks
-  // while keeping 0.6 deg mirror sharpness) and 30% on rough surfaces (r > 0.15).
-  let trim = select(0.95, 0.70, chosen_alpha > 0.0225);
+  // Trim extreme GGX Cauchy tail: tight core (0.20) on mirrors (r < 0.07) so narrow light strips
+  // and World-SDF mirror hits render crisp & solid without salt-and-pepper speckles; 0.45 on satin
+  // (r in [0.07, 0.30]) for coherent 1x1 SDF reflections; 0.70 on rough surfaces.
+  let trim = select(select(0.70, 0.45, chosen_alpha < 0.09), 0.20, chosen_alpha < 0.0049);
   let rnd = vec2f(raw_rnd.x * trim, raw_rnd.y);
   let reflected_view = sssr_reflection(normalize(view_origin), view_normal, chosen_alpha, rnd);
   // Clip ray endpoint in front of camera near plane so glossy surfaces < 1 m from camera never
@@ -713,51 +714,42 @@ fn main(
   var store_alpha = final_conf;
   var mirror_covered = false;
 
-  // Continuous miss fallback across the ENTIRE active SSSR roughness range (closes the r=0.16..0.35 dead-zone):
-  // - Mirrors (r < 0.16): 2x2 temporal-leader HW-SDF trace + adaptive footprint origin bias (0.025..0.065 m)
-  //   preserving partial HiZ hits smoothly instead of zeroing 0 < conf < 0.25.
-  // - Glossy misses (r in [0.16, maxRoughness]): directional 2x2 bilinear GI oct probe lookup smoothly
-  //   bridges HiZ misses into Pass 2B GI specular without ever emitting black (0,0,0,0) holes.
+  // Continuous miss fallback across the ENTIRE active SSSR roughness range (closes both mirror mosaic
+  // and the r=0.16..0.30 satin dead-zone):
+  // - Mirrors & satin (r < 0.30, alpha < 0.09): 1x1 full work-pixel HW-SDF trace (zero 4x4 macro-blocks)
+  //   with tight fine-voxel-clearing origin bias (0.062..0.11 m) so curved spheres never self-intersect.
+  // - Rough misses (r >= 0.30): directional 2x2 bilinear GI oct probe lookup.
   if (final_conf < 0.99 && frame.physical.z > 0.5) {
-    let is_mirror = chosen_alpha < 0.026;
-    let want_mirror_sdf = is_mirror && final_conf < 0.25 && frame.physical.w > 0.5;
+    let want_sdf = chosen_alpha < 0.09 && final_conf < 0.25 && frame.physical.w > 0.5;
     let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
     let miss_w = 1.0 - final_conf;
-    if (want_mirror_sdf) {
-      let leader_x = (frame.state.x ^ (frame.state.x >> 1u)) & 1u;
-      let leader_y = (frame.state.x >> 1u) & 1u;
-      let is_mirror_leader = ((work_xy.x & 1u) == leader_x) && ((work_xy.y & 1u) == leader_y);
+    if (want_sdf) {
       if (gi_oct.a >= 0.0) {
-        let fb_blend = 0.35 * miss_w;
+        let fb_blend = 0.80 * miss_w;
         final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
         final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
         if (distance < 0.0) {
           distance = 6.0;
         }
       }
-      if (is_mirror_leader) {
-        let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
-        let m_slot = atomicAdd(&counts[1], 1u);
-        if (m_slot < q_cap) {
-          let mirror_bias = clamp(abs(view_origin.z) * 0.008, 0.025, 0.065);
-          let mirror_origin = world_origin + chosen_normal * mirror_bias + world_dir * (mirror_bias * 0.45);
-          let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
-          let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
-          let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
-          let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
-          mirror_queue_out[m_slot] = SssrMirrorItem(
-            mirror_origin,
-            packed_tile,
-            world_dir,
-            1u | (sky_u8 << 8u) | (alpha16 << 16u)
-          );
-          mirror_covered = true;
-        }
-        store_alpha = final_conf;
-      } else {
+      let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
+      let m_slot = atomicAdd(&counts[1], 1u);
+      if (m_slot < q_cap) {
+        let mirror_bias = clamp(abs(view_origin.z) * 0.011, 0.062, 0.11);
+        let mirror_origin = world_origin + chosen_normal * mirror_bias + world_dir * 0.025;
+        let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
+        let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
+        let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
+        let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
+        mirror_queue_out[m_slot] = SssrMirrorItem(
+          mirror_origin,
+          packed_tile,
+          world_dir,
+          1u | (sky_u8 << 8u) | (alpha16 << 16u)
+        );
         mirror_covered = true;
-        store_alpha = -(final_conf + 1.0);
       }
+      store_alpha = final_conf;
     } else if (gi_oct.a >= 0.0) {
       let max_a = max(frame.settings.x, 0.06);
       let rough_t = smoothstep(0.026, max_a, chosen_alpha);
@@ -863,6 +855,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       // Snap back from the 0.06 m SDF hitEps stand-off onto the true surface voxel when the
       // air-side adjacent voxel has not been birthed or is void.
       sc = gi_world_radiance_bilinear(hit.position - hit.normal * 0.06, hit.normal);
+    }
+    if (!sc.ready) {
+      sc = gi_world_radiance_bilinear(hit.position + hit.normal * 0.06, hit.normal);
     }
     if (sc.ready) {
       rad709 = max(sc.Lo, vec3f(0.0));

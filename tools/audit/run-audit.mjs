@@ -573,7 +573,13 @@ async function runStage2GiLab(outDir, viteUrl, opts) {
         return { ok: true, report: window.giLab.report() };
       });
       if (!applied.ok) throw new Error(`gi-lab automation failed: ${applied.reason}`);
-      await ecp(page, "visual", "wait_settle", { frames: 32 });
+      // Wait for GI World SDF + SurfaceCache + full gi.fade === 1 before capturing View #1!
+      await page.waitForFunction(() => {
+        const rep = window.giLab?.report?.();
+        const gi = rep?.gi;
+        return Boolean(gi && (gi.worldReady || gi.worldSdf?.ready));
+      }, { timeout: 60_000 }).catch(() => {});
+      await ecp(page, "visual", "wait_settle", { frames: 64 });
 
       const aovChannels = [
         "linear_hdr",

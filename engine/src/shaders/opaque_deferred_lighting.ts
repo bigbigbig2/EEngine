@@ -2992,6 +2992,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var rep_pixel = min(base, dims - vec2u(1u));
   var rep_z = 0.0;
   var rep_rt2 = vec2u(0u);
+  var rep_geo_n = vec3f(0.0, 1.0, 0.0);
+  var smooth_n_acc = vec3f(0.0);
   var found = false;
   for (var k = 0u; k < 4u; k++) {
     let cand = base + vec2u(k & 1u, k >> 1u);
@@ -3002,11 +3004,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (rz > 0.0 && rz <= 1.0) {
       let rt2 = textureLoad(deferred_rt2, vec2i(cand), 0).xy;
       if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
-        rep_pixel = cand;
-        rep_z = rz;
-        rep_rt2 = rt2;
-        found = true;
-        break;
+        let cand_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+        let cand_geo = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+        if (!found) {
+          rep_pixel = cand;
+          rep_z = rz;
+          rep_rt2 = rt2;
+          rep_geo_n = cand_geo;
+          smooth_n_acc = cand_n;
+          found = true;
+        } else if (abs(rz - rep_z) <= rep_z * 0.04 && dot(cand_geo, rep_geo_n) >= 0.75) {
+          smooth_n_acc += cand_n;
+        }
       }
     }
   }
@@ -3021,17 +3030,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let position = deferred_reconstruct_position(rep_pixel, dims, rep_z, settings.inverse_view_projection);
   let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
   let normal = deferred_oct_decode(unpack2x16snorm(rep_rt2.x));
-  let geometry_normal = deferred_unpack_oct8((rep_rt2.y >> 8u) & 0xffffu);
-  let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
-  let reflection = reflect(-direction, normal);
+  let geometry_normal = rep_geo_n;
+  let smooth_len2 = dot(smooth_n_acc, smooth_n_acc);
+  let smooth_normal = select(normal, smooth_n_acc * inverseSqrt(smooth_len2), smooth_len2 > 1e-6);
+  let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, smooth_normal);
+  let reflection = reflect(-direction, smooth_normal);
 
   let gi_probe = native_gi_sample(rep_pixel, view_depth, geometry_normal);
   var gi_diff = vec3f(0.0);
   var gi_spec = vec3f(0.0);
   if (gi_probe.valid > 0.0) {
-    // Evaluate half-res diffuse SH with smooth geometry_normal so 2x2 bilateral upsample never
-    // aliases k=0's high-frequency tangent normal map onto sibling pixels during camera motion.
-    gi_diff = clamp(native_gi_eval_sh_l1(gi_probe, geometry_normal) * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
+    // Evaluate half-res diffuse SH with the 2x2 quad-averaged smooth shading normal: eliminates
+    // flat triangle facet banding on curved meshes while low-pass filtering tangent normal-map aliasing.
+    gi_diff = clamp(native_gi_eval_sh_l1(gi_probe, smooth_normal) * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
     // Exact hemisphere-radiance SH-L1 specular lookup: subtracts the uniform hemisphere cosine dipole
     // (0.5*l0*N) before evaluating directional contrast along reflection so curved/grazing metals
     // never suffer a fake -30%..-53% cos^2(theta) falloff while staying exact 1.0*L on white furnace.
@@ -3041,9 +3052,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let base_r = sh_r.x * 2.0;
     let base_g = sh_g.x * 2.0;
     let base_b = sh_b.x * 2.0;
-    let dr = sh_r.yzw - sh_r.x * 0.5 * geometry_normal;
-    let dg = sh_g.yzw - sh_g.x * 0.5 * geometry_normal;
-    let db = sh_b.yzw - sh_b.x * 0.5 * geometry_normal;
+    let dr = sh_r.yzw - sh_r.x * 0.5 * smooth_normal;
+    let dg = sh_g.yzw - sh_g.x * 0.5 * smooth_normal;
+    let db = sh_b.yzw - sh_b.x * 0.5 * smooth_normal;
     let spec_eval = vec3f(
       max(base_r + 3.0 * dot(dr, reflection), base_r * 0.25),
       max(base_g + 3.0 * dot(dg, reflection), base_g * 0.25),
@@ -3051,7 +3062,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     );
     gi_spec = clamp(spec_eval * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
   }
-  let oct_g = clamp(deferred_oct_encode(geometry_normal), vec2f(-1.0), vec2f(1.0)) * 0.5 + vec2f(0.5);
+  let oct_g = clamp(deferred_oct_encode(smooth_normal), vec2f(-1.0), vec2f(1.0)) * 0.5 + vec2f(0.5);
   let meta_x = pack4x8unorm(vec4f(oct_g, saturate(gi_probe.visibility.a), saturate(gi_probe.visibility.g)));
   textureStore(out_half_diff, hp, vec4f(gi_diff, gi_probe.valid));
   textureStore(out_half_spec, hp, vec4f(gi_spec, saturate(gi_probe.visibility.r)));
@@ -3340,8 +3351,7 @@ fn deferred_upsample_half_gi(
       best_cr = m4.zw;
     }
     let nd2 = nd * nd;
-    let nd4 = nd2 * nd2;
-    let nw = nd4 * nd4;
+    let nw = nd2 * nd2;
     let rz18 = rel_z * 18.0;
     let dw = 1.0 / (1.0 + rz18 * rz18);
     let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
@@ -3654,8 +3664,7 @@ fn main(
 
     ${
       gi
-        ? `let geometry_normal = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
-    let half_gi = deferred_upsample_half_gi(local_id.xy, view_depth, geometry_normal);
+        ? `let half_gi = deferred_upsample_half_gi(local_id.xy, view_depth, normal);
     let gi_valid = f32(half_gi.diff_valid.a);
     let gi_sky = f32(half_gi.spec_sky.a);
     let raw_far_fade = smoothstep(34.0, 40.0, view_depth);

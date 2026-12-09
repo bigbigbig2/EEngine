@@ -94,7 +94,7 @@ const BISTRO_DEFAULT_EXPOSURE = Object.freeze({
   ...DEMO_AUTO_EXPOSURE,
   settings: Object.freeze({
     ...DEMO_AUTO_EXPOSURE.settings,
-    keyValue: 0.3,
+    keyValue: 0.20,
     speedUp: 6.3,
     speedDown: 7.1
   })

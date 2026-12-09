@@ -56,9 +56,12 @@ test("Filament LogC grid, neutral grade and GT7 SDR target stay ordered", () => 
   const srgbMid = (1.055 * midGray[0] ** (1 / 2.4) - 0.055) * 255;
   assert.ok(srgbMid >= 115 && srgbMid <= 120, `expected GT7 middle gray 0.18 in [115,120]/255, got ${srgbMid.toFixed(2)}`);
   const gray = gt7SdrRec2020([1, 1, 1]);
-  assert.ok(gray[0] > 0.8 && gray[0] < 0.88, `expected GT7 white 1.0 near 0.835, got ${gray[0]}`);
+  assert.ok(gray[0] > 0.65 && gray[0] < 0.78, `expected GT7 diffuse white 1.0 near 0.70, got ${gray[0]}`);
   assert.ok(gray.every((channel) => channel > 0 && channel < 1));
+  const bright = gt7SdrRec2020([2, 2, 2]);
   const white = gt7SdrRec2020([4, 4, 4]);
+  assert.ok(bright[0] > gray[0] && bright[0] < 0.94, `expected GT7 2.0 to retain highlight headroom, got ${bright[0]}`);
+  assert.ok(white[0] > bright[0] && white[0] < 0.99, `expected GT7 4.0 to roll off smoothly without flat clipping, got ${white[0]}`);
   assert.ok(white.every((channel) => channel <= 1));
   const warm = gradeSdrRec2020([0.4, 0.3, 0.2], { temperature: 0.15 });
   const neutral = gradeSdrRec2020([0.4, 0.3, 0.2]);
@@ -77,8 +80,10 @@ test("GT7 grade covers skin, clipping and extended HDR paper white", () => {
   assert.ok(clipped.every((channel) => channel <= 1));
   const hdrGray = gradeHdrP3([1, 1, 1]);
   assert.ok(hdrGray.every((channel) => Math.abs(channel - 1.0) < 0.05));
+  const hdrMidHi = gradeHdrP3([8, 8, 8]);
   const hdrWhite = gradeHdrP3([16, 16, 16]);
-  assert.ok(hdrWhite.every((channel) => Math.abs(channel - 4) < 0.002));
+  assert.ok(hdrWhite.every((channel) => channel > 3.5 && channel <= 4.002));
+  assert.ok(hdrWhite[0] > hdrMidHi[0], "expected HDR highlights to roll off monotonically without hard clipping");
   const hdrLut = buildHdrDisplayLut(32);
   assert.equal(hdrLut.byteLength, 32 ** 3 * 8);
   assert.equal(hdrLut[3], 0x3c00);

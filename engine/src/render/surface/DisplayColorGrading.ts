@@ -169,36 +169,48 @@ function ictcpToRec2020(v: Rgb): Rgb {
   ];
 }
 
-/** Filament GT7 target in scene-linear Rec.2020; peak is relative to 100 nits. */
-function gt7Rec2020(v: Rgb, peak: number): Rgb {
-  const k = (0.444 - 1) / (0.25 - 1);
-  const ka = peak * (0.444 + k);
-  const kb = -peak * k * Math.exp(0.444 / k);
-  const kc = -1 / (k * peak);
+/**
+ * Asymptotic C1-continuous GT7-inspired tone mapper in scene-linear Rec.2020.
+ * `peak` and `paperWhite` are in 100-nit units (e.g. SDR: 2.5 / 2.5; HDR 1000 nit: 10.0 / 2.5).
+ * Anchoring the subtle filmic toe to `paperWhite` preserves identical shadow/midtone contrast across SDR and HDR,
+ * while the generalized rational shoulder asymptotes smoothly to `peak` (6+ stops of highlight roll-off with zero
+ * premature flat clipping at 1.47x white) and preserves hue via ICtCp highlight desaturation.
+ */
+function gt7Rec2020(v: Rgb, peak: number, paperWhite: number): Rgb {
+  const s0 = 0.30 * peak;
+  const d = Math.max(peak - s0, 1e-4);
+  const toeEnd = Math.min(0.26 * paperWhite, s0);
+  const toePower = 1.15;
+  const shoulderPower = 1.2;
+  const invShoulderPower = 1 / shoulderPower;
   const skewed = map(v, (x) => {
     if (x <= 0) {
       return 0;
     }
-    if (x >= 0.444 * peak) {
-      return ka + kb * Math.exp(x * kc);
+    if (x >= s0) {
+      const u = (x - s0) / d;
+      return s0 + d * (u / (1 + u ** shoulderPower) ** invShoulderPower);
     }
-    const w = smoothstep(0, 0.538, x);
-    return mix(0.538 * (x / 0.538) ** 1.28, x, w);
+    if (x < toeEnd && toeEnd > 1e-5) {
+      const w = smoothstep(0, toeEnd, x);
+      return mix(toeEnd * (x / toeEnd) ** toePower, x, w);
+    }
+    return x;
   });
   const original = rec2020ToIctcp(v);
   const mapped = rec2020ToIctcp(skewed);
-  const fade = 1 - smoothstep(0.98, 1.16, original[0] / pqEncode(peak * 100));
+  const fade = 1 - smoothstep(0.95, 1.22, original[0] / pqEncode(peak * 100));
   const chromatic = ictcpToRec2020([mapped[0], original[1] * fade, original[2] * fade]);
   return map(skewed, (x, i) => Math.min(peak, mix(x, chromatic[i]!, 0.6)));
 }
 
 /**
  * Filament GT7 SDR target: 250-nit paper white calibrated to photographic scene-linear units
- * (1.0 = paper white -> 2.5x 100-nit curve input; middle gray 0.18 -> sRGB ~117/255, P98 0.72 -> sRGB ~214/255).
+ * (middle gray 0.18 -> sRGB ~117/255, diffuse white 1.0 -> sRGB ~217/255, smooth asymptotic roll-off past 16.0).
  */
 export function gt7SdrRec2020(v: Rgb): Rgb {
   const scaled: Rgb = [v[0] * 2.5, v[1] * 2.5, v[2] * 2.5];
-  return map(gt7Rec2020(scaled, 2.5), (x) => x / 2.5);
+  return map(gt7Rec2020(scaled, 2.5, 2.5), (x) => x / 2.5);
 }
 
 function agxDefaultContrastApprox(x: number): number {
@@ -523,7 +535,7 @@ export function gradeHdrP3(input: Rgb, options: SdrGradeOptions = {}): Rgb {
       break;
     default: {
       const scaled: Rgb = [linear[0] * paperRel100, linear[1] * paperRel100, linear[2] * paperRel100];
-      extendedRec2020 = map(gt7Rec2020(scaled, peakRel100), (x) => x / paperRel100);
+      extendedRec2020 = map(gt7Rec2020(scaled, peakRel100, paperRel100), (x) => x / paperRel100);
       break;
     }
   }
