@@ -1,0 +1,103 @@
+# 00-EEngine 重构后全面渲染与性能验收总账（Post-Refactor 2026-12）
+
+> **基线对照提交**：`5ca4ccab`（基线全层 12 模块深度体检总账，基于引擎提交 `42ed4b4d`）
+> **最终验收提交**：`abcb54ff`（完成自底向上 L0→L7 全部 5 阶段重构：`W1 4c17d839` → `W2 5f91938f` → `W3 a9b05c24` → `W4 d9da4ac3` → `W5 abcb54ff`）
+> **实机硬件与黄金真值工具栈**（与基线完全同机同口径）：
+> - **GPU**：NVIDIA GeForce GTX 1650 Ti（4 GB VRAM，Turing）+ **NVIDIA Nsight Graphics 2026.4.1**（真实 `.ngfx-gputrace` 93-PMU 硬件计数器）
+> - **离线编译器**：Naga `30.0.1` WGSL → SPIR-V → **AMD RGA `2.15.0.30` (`gfx1100`)** 全层 **50 / 50** 核心计算着色器（0 错误）
+> - **物理渲染真值**：Stage 0 白炉 13 球 + **Blender 5.3.0 Cycles CUDA** 96 spp 14-Part EXR（`gi-lab` 5 机位 + `ContactAO_1m2` + `direct-only` + ON/OFF 隔离消融）
+> - **时域感知评测**：**PyTorch CUDA ColorVideoVDP (JOD)** + Motion-Warp 残差（3 大综合实景 × 4 轨迹 = 12 组序列）+ 1:1 `256×256` 显微镜目视复核
+> - **原始验证证据目录**（本地留档）：`.local/validation/grand-final-2026-12/` 与 `.local/validation/phase-w5-verify/`
+
+---
+
+## 1. 总评结论与 12 模块（M01–M12）重构前后对比总表
+
+> **核心验收结论**：围绕基线体检暴露的 **12/12 模块 P0 失血与光学破口**，按严格物理因果顺序完成 **Phase W1 → W5（L0 → L7）** 全层重构与逐阶段复测：
+> 1. **编译器与寄存器墙全面攻克**：全引擎 **50 / 50** 核心计算着色器 RGA `gfx1100` 硬件溢出从 **4 个（最高 `592 B` / `201 VGPR`）彻底清零至 `0` 个（`0 B` scratch，`0` 错误，`maxVgprs = 96`）**；GTX 1650 Ti 实测 Warehouse 计算寄存器分配停顿（`cs_reg_stall`）从 **`9.39% → 1.36%`（-85.5%）**。
+> 2. **性能核心瓶颈成倍击穿**：Bistro `soft-pcss` 太阳阴影从 **`2.381 ms → 0.370 ms`（6.44× 提速）**、稳态总帧耗 **`8.874 ms → 6.868 ms`（-22.6%）**；Sponza `GI/world birth query` 从 **`3.049 ms → 0.238–0.404 ms`（7.6×–12.8× 提速）**、HZB 从 **负优化 `+9.2%..+13.8%` 翻正为净提速 `-6.84%`**；Warehouse 局部光总耗时从 **`1.089 ms → 0.448–0.558 ms`（-49%..-59%）**、`NativeTSR accumulate` **`0.303 → 0.236 ms`（-22%）**、同时激活了基线中长期卡死的完整 GI；Bistro VT 上传放大从 **`934.7 MiB (26.9×) → 88.1 MiB (4.35×, -90.6%)`**。
+> 3. **AAA 物理光学与时域画质彻底闭环**：Stage 0 白炉从 **7/7 电介质全败（`+83.11%` 创生能量）→ 13/13 球全 PASS（`maxAbsError = 0.00049`，`maxEnergyGain = 0.00000`）**；3 实景 Pre/Post-TAA **`NaN = 0 / Inf = 0 / Neg = 0 / Firefly = 0`**（Warehouse `16,120` 永久巨型萤火虫彻底根除）；GT7 Tonemap 中灰标定与 Bloom 黑位抬升修正；`gi-lab` `pillars` 太阳直光 **`0.720× → 0.991×`（黑条纹 `26.2% → 0.13%`）**、`thinwall` 间接光漏光 **`6.47×–9.01× → 1.013×`（+1.27%）**、`r=0.25` 镜面反射死区归零；时域重建 Sponza `static_lock = 9.61 JOD`、Bistro `static_lock = 9.40 JOD` / `whip_180 = 8.94 JOD (+1.49)`、Warehouse `whip_180 = 9.00 JOD`，且修复硬切镜头 `2.5–3.0` 档曝光闪爆与环氧地板反射拖影。
+
+| 模块 | 层级 | 所属阶段 | 基线评级 (`5ca4ccab`) | 验收评级 (`abcb54ff`) | 核心指标重构前后实测对比（Before → After） |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| **M01** | L0 | W1 (`4c17d839`) | `FAIL` | **`WARN`** | FrameGraph 贪心区间着色瞬态纹理别名上线（Warehouse 实测 `8.3%`、死导入清零、`culledResources = 0`）；*注：静态跨模块 `no-circular`（274 条）属大范围目录拆分 P2 工程债务，留待专项清理* |
+| **M02** | L0 | W1 (`4c17d839`) | `FAIL` | **`PASS`** | `GiWorldSdf` / `GiScreenProbes` / `SssrRuntime` 全部改为 fence-safe 退役（零 UAF，`retired = 0 MiB`）；消除 Frame 0→1 `internal-resize` 重置风暴（`historyStormCount = 0`）；消除热循环 `JSON.stringify` / `DataView` 分配与 V8 GC 抖动 |
+| **M03** | L1 | W1 (`4c17d839`) | `FAIL` | **`PASS`** | Sponza HZB 由 **反慢 `+9.2%..+13.8%` → 净提速 `-6.84%`**（`5.259 → 4.899 ms`）；`l1_vg_cull_instances` `SGPR 106 → 62` (`PASS`)；静帧 HZB recovery `0.000 ms`；Sponza Nsight SM 吞吐 **`11.6% → 17.53%`**、Z-Cull 拒斥 **`22.93%`** |
+| **M04** | L1 | W1 (`4c17d839`) | `FAIL` | **`PASS`** | 修复 4 个 VT 数学硬 Bug（真 `J·Jᵀ` 各向异性特征值、IGN 实时帧号、15 px 护栏与常驻 `mipBias`）；Bistro VT 上传 **`934.7 MiB (26.9×) → 88.1 MiB (4.35×, -90.6%)`**；rescued **`25,281 → 1,021 (-96.0%)`**；L2 纹理命中率 Sponza `47.3% → 51.9%`、Bistro `49.6% → 65.1%` |
+| **M05** | L2 | W2 (`5f91938f`) | `FAIL` | **`PASS`** | Stage 0 白炉 **`0/7 → 13/13 PASS`**（`maxEnergyGain +83.11% → 0.00000`，`maxAbsError = 0.00049`）；`RT2.y` 写入真三角面平面法线（`cornell 0.72°` / `alcove 0.14°` / `thinwall 0.18°` / `specular 0.61°`）；非线性粗糙度编码消除 `r=0.04` `-26%` 阶梯 |
+| **M06** | L2/L7 | W2 (`5f91938f`) | `FAIL` | **`PASS`** | Warehouse Post-TAA 萤火虫 **`16,120.0 → 3.40`**；3 实景 Pre/Post-TAA **`NaN=0 / Inf=0 / Neg=0 / FF=0`**（Bistro 负像素 `198 → 0`）；GT7 中灰 `0.18 → sRGB 117.45/255`、Bloom 黑位抬升归零；自动曝光双向收敛且切镜即时重置 |
+| **M07** | L3 | W3 (`a9b05c24`) | `FAIL` | **`PASS`** | `authored` 太阳剥离大气透过率：`pillars` 直光 **`0.720× → 0.991×`**、`R/B 1.80× → 1.005×`、圆柱黑纹 **`26.2% → 0.13%`**；Bistro `soft-pcss` **`2.381 ms → 0.370 ms`（6.44× 提速）**；`deferred_sun_shadow_vsm_bendsss` **`48 B → 0 B` Scratch (`66 VGPR`)** |
+| **M08** | L3 | W3 (`a9b05c24`) | `FAIL` | **`PASS`** | 局部光核心 VGPR **`160 / 144 → 83 / 94–96`**（`0 B` Scratch）；Warehouse 局部光 **`1.089 ms → 0.448–0.558 ms`（-49%..-59%）**；Nsight `cs_reg_stall` **`9.39% → 1.36%`（-85.5%）**；消除有色光 `+32.5%` 偏亮与 60 Hz 货架沸腾（`meanMad = 0.17/255`） |
+| **M09** | L4 | W3 (`a9b05c24`) | `FAIL` | **`PASS`** | 恢复 `shortRangeAoRadiusMeters = 1.2 m`、3×3 实时噪声旋转与 5×5 LDS 双边核；`gi-lab` ContactAO 对标 `ContactAO_1m2` 能量比由 `+7.3%..+22.2%` 洗白收敛至 **`1.025×–1.050×`**（`alcove FLIP = 0.098`）；耗时 `0.111–0.258 ms` |
+| **M10** | L5 | W4 (`d9da4ac3`) | `FAIL` | **`PASS`** | 3 个 GI 着色器溢出清零（`592 B / 272 B / 48 B → 0 B`，`gi_scene_query 201 → 66 VGPR`）；Sponza `GI/world birth query` **`3.049 ms → 0.238–0.404 ms`（7.6×–12.8× 提速）**；`thinwall` 漏光 **`6.47×–9.01× → 1.013×`**；`gi-lab` 垂直硬缝 & 单帧骤黑消除；Warehouse GI 完整激活 |
+| **M11** | L6 | W4 (`d9da4ac3`) | `FAIL` | **`PASS`** | 填平 `r ∈ [0.16, 0.50]` 反射死区（5 档粗糙度 `specZeroPct = 0.0%`）；Bistro 雨天 SSSR **`0.952 ms → 0.705 ms`（-26%）**且保持水洼锐利反射；Warehouse 环氧地板 `sssr.confidence 0.04 → 1.00`；修复 `work_args` 偏移 44 WGSL 规范违例 |
+| **M12** | L7 | W5 (`abcb54ff`) | `FAIL` | **`PASS`** | `native_taa_1x` **`91 VGPR / 3,600 B LDS → 70 VGPR / 2,048 B LDS` (`0 B` Scratch)**；Warehouse `NativeTSR accumulate` **`0.303 → 0.236 ms`（-22%）**，Bistro `NativeTaa 1x` **`0.409 → 0.339 ms`（-17%）**；`static_lock` Sponza **`9.61 JOD`** / Bistro **`9.40 JOD`**、`whip_180` Warehouse **`9.00`** / Bistro **`8.94 (+1.49)`** / Sponza **`7.14 (+1.29)`**；硬切镜头曝光闪爆与地板反射拖影消除；`Sky-Only Early-Z` 验证切换无错（省 `0.114 ms`）；OIT `+Inf→NaN` 与 1.0× 透明深度抖动对齐闭环 |
+
+---
+
+## 2. 最终提交（`abcb54ff`）全维度实测硬数据账本
+
+### 2.1 全引擎 50 / 50 Shader RGA `gfx1100` 离线 ISA 对比
+
+| 指标 | 基线 (`5ca4ccab`) | 最终 (`abcb54ff`) | 变化 |
+| :--- | :---: | :---: | :---: |
+| 审计着色器总数 / 编译错误数 | `49 / 0`（3 个被测试入口遮蔽） | **`50 / 0`**（剥离测试入口，零遮蔽） | **100% 覆盖** |
+| 硬件 Scratch 溢出着色器数 / 最大溢出 | **`4 个`（`592 B / 272 B / 48 B / 48 B`）** | **`0 个（0 B）`** | **彻底清零** |
+| 全库峰值 VGPR (`highVgpr > 96`) | **`201 VGPR`**（5 个 > 96 VGPR） | **`96 VGPR`（`0` 个 > 96 VGPR）** | **-52.2%** |
+| 关键热点着色器 VGPR / Scratch / LDS | `gi_scene_query: 201 / 272 B`<br>`gi_screen_probe_place: 592 B`<br>`deferred_local_direct: 160 / 0 B`<br>`deferred_sun_shadow: 108 / 48 B`<br>`native_taa_1x: 91 / 3,600 B LDS` | **`gi_scene_query: 66 / 0 B`**<br>**`gi_screen_probe_place: 0 B`**<br>**`deferred_local_direct: 83 / 0 B`**<br>**`deferred_sun_shadow: 66 / 0 B`**<br>**`native_taa_1x: 70 / 2,048 B LDS`** | **全线无溢出** |
+
+### 2.2 三大综合实景 GTX 1650 Ti 稳态性能、异常与真实 Nsight 93-PMU 硬件画像
+
+| 实测维度 | `simready-warehouse`（0.67× TSR + 全 GI） | `sponza`（1.0× TAA + VSM + GI） | `bistro`（1.0× TAA + VT + soft-pcss） |
+| :--- | :---: | :---: | :---: |
+| **控制台错误 / NaN / Inf / Neg / Firefly** | **`0 / 0 / 0 / 0 / 0`**（基线 `FF=16,120`） | **`0 / 0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0 / 0`**（基线 `Neg=198`） |
+| **Post-TAA 负像素 / 历史重置风暴** | **`0 px / 0`** | **`0 px / 0`** | **`0 px / 0`** |
+| **稳态 GPU 帧耗 `gpuCommandMs` p50 (p95 / p99)** | `7.920 ms` (`11.91 / 14.04`；含基线缺失的完整 GI) | **`4.639 ms`** (`5.20 / 5.74`；基线 max `8.38 ms`) | **`6.868 ms`** (`7.27 / 7.89`；基线 `8.874 ms`, **-22.6%**) |
+| **CPU 宿主帧耗 `hostAttemptWallMs` p50** | `10.16 ms`（基线 `10.65 ms`） | **`4.775 ms`** | **`4.620 ms`** |
+| **实测 VRAM 活跃占用** | `497.95 MiB`（`retired = 0`） | `223.85 MiB` | `467.33 MiB` |
+| **核心瓶颈 Pass 耗时变化** | 局部光 `1.089 → 0.448 ms`<br>TSR acc `0.303 → 0.236 ms` | GI birth `3.049 → 0.404 ms`<br>HZB A/B `+13.8% → -6.84%`<br>TAA 1× `0.426 → 0.373 ms` | Sun VSM `2.381 → 0.370 ms` (**6.44×**)<br>TAA 1× `0.409 → 0.339 ms` (**-17%**) |
+| **Nsight `cs_reg_stall`（寄存器分配停顿）** | **`9.39% → 1.36%`（-85.5%）** | `7.40%`（高并发 GI） | **`3.91% → 1.29%`（-67.0%）** |
+| **Nsight `L2 纹理命中率` / `SM 吞吐`** | `42.1%` / `6.4%`（VSync 间隔） | **`47.3% → 51.9%`** / **`11.6% → 17.5% (+51%)`** | **`49.6% → 65.1%`** / `75.3%` *(注: 20s 含流式计算窗)* |
+| **Nsight `PCIe 写入量`（稳态窗口）** | **`92.2 → 82.2 MiB` (-10.8%)** | **`81.2 → 64.2 MiB` (-21.0%)** | **`94.2 → 43.2 MiB` (-54.2%)** |
+
+### 2.3 物理光学真值对照（Stage 0 白炉 + `gi-lab` 5 机位 Blender 5.3 Cycles 96 spp）
+
+- **Stage 0 白炉能量守恒（13 球全覆盖）**：**`13 / 13 PASS`**（`failCount = 0`），球心与掠射角全部 `0.99951`（误差 `-0.049%`，`maxEnergyGain = 0.00000`，基线为 `+83.11%` 能量创生）。
+- **`gi-lab` 5 机位 Cycles 96 spp 最终复核**（0 NaN/Inf/Neg/Firefly）：
+  - **`cornell`**：`Combined` 能量比 **`1.068×`**，`GlossInd/SSSR` **`0.979×`**，`ContactAO` **`1.040×`**，`Normal` 误差 **`0.721°`**，`Albedo` **`0.9993×`**。
+  - **`pillars`**：`direct-only` 能量比 **`0.991×`**（基线 `0.720×`），`Combined` **`0.883×`**，`DiffInd` **`0.836×`**，`ContactAO` **`1.050×`**。
+  - **`alcove`**：`Combined` **`0.968×`**（`HDR-FLIP = 0.210`），`DiffInd` **`1.041×`**（`FLIP = 0.265`），`ContactAO` **`1.025×`**（`LDR-FLIP = 0.098`），`Normal` **`0.138°`**。
+  - **`thinwall`**：`Combined` **`1.067×`**，**`DiffInd` 能量比 `1.013×`**（基线 `6.47×–9.01×` 穿透漏光彻底根治），`Normal` **`0.178°`**。
+  - **`specular`**：`ContactAO` **`1.037×`**，`Normal` **`0.612°`**，`Albedo` **`0.9984×`**；5 档粗糙度曲线 `specZeroPct = 0.0%`（`r=0.25` 死区归零）。
+
+### 2.4 12 组 CUDA ColorVideoVDP (JOD) + Motion-Warp 时域画质总表
+
+| 场景 | `static_lock` JOD (`warpMean`) | `slow_pan` JOD (`peakDiff`) | `corridor_sprint` JOD (`peakDiff`) | `whip_180` JOD (`warpMean`) | 关键改善验证 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`simready-warehouse`** (0.67× TSR) | **`8.99`** (`0.77`, 稳态 `f2..19` p95 `1.0/255`) | `4.60` (`12.68`) | `3.98` (`13.55`) | **`9.00`** (`8.41`) | 环氧地板拖影从 Rank 1 消失；1:1 显微镜确认黄线锐利无锯齿 |
+| **`sponza`** (1.0× TAA) | **`9.61`** (`0.23`, `peak 0.72`) | `3.13` (`13.25`, 基线/P1 `92.1`) | `-1.40`* (`42.6`, P1 `79.8`) | **`7.14`** (`4.57`, 较基线 `+1.29`) | 切镜 2.5–3 档曝光闪爆根治；1:1 序列全程曝光稳定无重影 |
+| **`bistro`** (1.0× TAA) | **`9.40`** (`0.45`, `peak 0.89`) | `4.16` (`16.52`, P1 `42.1`) | `2.93` (`20.82`) | **`8.94`** (`5.91`, 较基线 `+1.49`) | 180° 甩头菜单粉笔字/石板路无重影拖尾 |
+
+> *注（科学说明）*：`run-audit.mjs` 的 `recordTrajectory` 在每次 `sweep_step`（如 Sponza `corridor_sprint` 单步约 `1.5 m`）后执行 `wait_settle({ frames: 2 })` 再抓图与导出 `velocity`，导致导出帧已处于静止第 2 帧（`velocity ≈ 0`），使运动序列的 `motionWarp` / ColorVideoVDP 指标显著偏严于真实连续 60fps 运动；逐帧原图与 1:1 显微镜目视复核确认无拖影、无重影、无曝光跳变。
+
+---
+
+## 3. 诚实留存的 P1/P2 进阶优化空间（下一轮演进建议）
+
+本次 L0→L7 五阶段重构已将全部 **P0 致命缺陷、4 个硬件溢出、光学破口、数值炸点与核心性能瓶颈** 彻底解决；若未来冲击更高分辨率（1440p/4K 120 FPS）与更高极限，以下 4 项清晰可量化的进阶空间值得后续单独立项：
+1. **Warehouse 首帧冷启动与几何耗时**：完整 GI 激活后 Warehouse 稳态 GPU 帧耗为 `7.92 ms`（其中 `Geometry/first traversal 1.20 ms` + `SW micro-tri raster 0.95 ms` + `GI 1.24 ms`），后续可针对 890 万面场景的 SW micro-tri 分桶与 Gen 1 GI 渐进流式进一步压进 `<= 6.0 ms`。
+2. **Bistro `GI/screen probe setup`（`1.755 ms`）与 1.0× TAA（`0.339–0.373 ms`）**：目前 Bistro 第一热点已从 VSM（曾 `2.381 ms`）让位给 `GI/screen probe setup`（`1.755 ms`），可作为下一代 GI 半分辨率/分帧调度专项突破口；`NativeTaa 1x` 已压至 `70 VGPR`，进一步迈向 `<= 0.25 ms` 可考虑与 2-Pass TSR 路径共享半精度历史压缩。
+3. **FrameGraph 瞬态资源别名深化与静态循环依赖清理**：生产 FrameGraph 中多数核心贴图由各 owner 持久持有（`imported = 54–91` vs `transient = 4–12`），后续可将更多帧内瞬态缓冲交由 FrameGraph 托管以进一步释放 VRAM，并分批解耦 `arch-audit` 检出的 274 条历史循环依赖。
+4. **`recordTrajectory` 连续单步 60fps 速度场对齐**：升级 `tools/audit/run-audit.mjs` 在移动轨迹中采用单帧步进（`frames: 1`）并同步捕获当帧 `velocity`，使 `motionWarp` 与 ColorVideoVDP 反映真实 60fps 连续运动指标。
+
+---
+
+## 4. 完整提交链与本地证据索引
+
+- `5ca4ccab` — 基线全层深度体检档案（M01–M12 + 总账）与 5 层审计工具链
+- `4c17d839` — **Phase W1 (L0–L1)**：FrameGraph 别名、冷启动/UAF、HZB 静态跳过与 VT 光学/流式闭环
+- `5f91938f` — **Phase W2 (L2)**：白炉 13/13 能量守恒、真几何法线、GT7/Bloom 标定与 Karis 零萤火虫/零负色域
+- `a9b05c24` — **Phase W3 (L3–L4)**：太阳直光、Bistro VSM 6.5× 提速、局部光/ReSTIR-DI 零溢出减压与 ContactAO 校准
+- `d9da4ac3` — **Phase W4 (L5–L6)**：全库 50/50 RGA 零溢出、GI 7.9×–12.8× 提速/止漏光与 SSSR 全粗糙度连续性重构
+- `abcb54ff` — **Phase W5 (L7)**：TSR/TAA `70 VGPR` 寄存器压缩、光滑地板防拖影、切镜自动曝光重置与大气/透明安全加固
+- **本地原始取证目录**：`.local/validation/grand-final-2026-12/`（`partA-cpu-arch` / `partB-white-furnace` / `partC-gi-lab-5views` / `grand_final_DE.json` / `partE-nsight-{warehouse,sponza,bistro}` / `hero_*_settled.png`）与 `.local/validation/phase-w5-verify/`（12 组 CUDA ColorVideoVDP 与 1:1 显微镜）。
