@@ -498,6 +498,12 @@ export class EngineAgentBridge {
   private scanPipeline: GPUComputePipeline | null = null;
   private scanLayout: GPUBindGroupLayout | null = null;
   private readonly auditReadback = new EcpAuditReadback();
+  // Universal frame-lock gate for deterministic 1-frame stepping (zero overhead when resumed).
+  private bridgePaused = false;
+  private gatedRenderer: Renderer | null = null;
+  private savedRenderMethod: Renderer["render"] | null = null;
+  private savedControlsDamping: boolean | null = null;
+  private savedRenderScaleBeforeTemporalOff: number | null = null;
 
   bindFrame(renderer: Renderer, scene: Scene, camera: PerspectiveCamera): void {
     this.renderer = renderer;
@@ -534,7 +540,7 @@ export class EngineAgentBridge {
   async invoke(domain: string, action: string, args: Record<string, unknown> = {}): Promise<unknown> {
     switch (domain) {
       case "session":
-        return this.handleSession(action);
+        return this.handleSession(action, args);
       case "camera":
         return this.handleCamera(action, args);
       case "spatial":
@@ -581,7 +587,35 @@ export class EngineAgentBridge {
 
   // ── Domain 1: session ────────────────────────────────────────────────────
 
-  private handleSession(action: string): unknown {
+  private installFrameGate(renderer: Renderer): void {
+    if (this.gatedRenderer === renderer && this.savedRenderMethod !== null) {
+      return;
+    }
+    this.releaseFrameGate();
+    const orig = renderer.render;
+    this.gatedRenderer = renderer;
+    this.savedRenderMethod = orig;
+    const bridge = this;
+    (renderer as unknown as { render: Renderer["render"] }).render = function gatedRender(
+      this: Renderer,
+      ...renderArgs: Parameters<Renderer["render"]>
+    ): boolean {
+      if (bridge.bridgePaused) {
+        return false;
+      }
+      return (orig as (...a: Parameters<Renderer["render"]>) => boolean).apply(this, renderArgs);
+    } as Renderer["render"];
+  }
+
+  private releaseFrameGate(): void {
+    if (this.gatedRenderer !== null) {
+      delete (this.gatedRenderer as unknown as { render?: Renderer["render"] }).render;
+      this.gatedRenderer = null;
+      this.savedRenderMethod = null;
+    }
+  }
+
+  private async handleSession(action: string, args: Record<string, unknown> = {}): Promise<unknown> {
     switch (action) {
       case "status":
         return this.sessionStatus();
@@ -589,24 +623,97 @@ export class EngineAgentBridge {
         return this.sessionCapabilities();
       case "health":
         return this.sessionHealth();
-      case "pause":
-        if (!this.enrichment.frameControl) {
+      case "pause": {
+        const renderer = this.renderer;
+        if (!renderer && !this.enrichment.frameControl) {
           return { supported: false, paused: false };
         }
-        this.enrichment.frameControl.setPaused(true);
-        return { supported: true, paused: this.enrichment.frameControl.isPaused() };
-      case "resume":
-        if (!this.enrichment.frameControl) {
-          return { supported: false, paused: false };
+        this.bridgePaused = true;
+        const ctrl = this.resolveControls();
+        if (ctrl && "enableDamping" in ctrl && typeof ctrl.enableDamping === "boolean" && this.savedControlsDamping === null) {
+          this.savedControlsDamping = ctrl.enableDamping;
+          ctrl.enableDamping = false;
         }
-        this.enrichment.frameControl.setPaused(false);
-        return { supported: true, paused: this.enrichment.frameControl.isPaused() };
-      case "step":
-        if (!this.enrichment.frameControl) {
-          return { supported: false };
+        if (renderer) {
+          this.installFrameGate(renderer);
+          await renderer.device?.queue.onSubmittedWorkDone();
         }
-        this.enrichment.frameControl.stepFrame();
-        return { supported: true, frameCount: this.renderer?.frame_count ?? 0 };
+        this.enrichment.frameControl?.setPaused(true);
+        return {
+          supported: true,
+          paused: true,
+          frameCount: renderer?.frame_count ?? 0
+        };
+      }
+      case "resume": {
+        this.bridgePaused = false;
+        this.releaseFrameGate();
+        const ctrl = this.resolveControls();
+        if (ctrl && "enableDamping" in ctrl && this.savedControlsDamping !== null) {
+          ctrl.enableDamping = this.savedControlsDamping;
+          this.savedControlsDamping = null;
+        }
+        this.enrichment.frameControl?.setPaused(false);
+        return {
+          supported: true,
+          paused: false,
+          frameCount: this.renderer?.frame_count ?? 0
+        };
+      }
+      case "step": {
+        const renderer = this.renderer;
+        const scene = this.scene;
+        const camera = this.camera;
+        if (!renderer || !scene || !camera) {
+          if (!this.enrichment.frameControl) {
+            return { supported: false };
+          }
+          this.enrichment.frameControl.stepFrame();
+          return { supported: true, frameCount: this.renderer?.frame_count ?? 0 };
+        }
+        if (!this.bridgePaused) {
+          this.bridgePaused = true;
+          this.installFrameGate(renderer);
+          this.enrichment.frameControl?.setPaused(true);
+        }
+        const dt =
+          typeof args.dt === "number" && Number.isFinite(args.dt) && args.dt >= 0 && args.dt <= 1
+            ? args.dt
+            : 1 / 60;
+        const count =
+          typeof args.count === "number" && Number.isFinite(args.count)
+            ? Math.max(1, Math.min(120, Math.floor(args.count)))
+            : 1;
+        const rawRender = (this.savedRenderMethod ?? renderer.render) as (
+          this: Renderer,
+          scene: Scene,
+          camera: PerspectiveCamera,
+          dt: number
+        ) => boolean;
+        const startCount = renderer.frame_count;
+        for (let s = 0; s < count; s++) {
+          const before = renderer.frame_count;
+          const deadline = performance.now() + 2000;
+          while (renderer.frame_count === before && performance.now() < deadline) {
+            if (renderer.deviceLost) {
+              throw new Error("Device lost during session.step");
+            }
+            rawRender.call(renderer, scene, camera, dt);
+            if (renderer.frame_count > before) {
+              break;
+            }
+            await nextAnimationFrame();
+          }
+          await renderer.device?.queue.onSubmittedWorkDone();
+        }
+        return {
+          supported: true,
+          paused: true,
+          dt,
+          advanced: renderer.frame_count - startCount,
+          frameCount: renderer.frame_count
+        };
+      }
       default:
         throw new Error(`Unknown session action '${action}'`);
     }
@@ -666,7 +773,7 @@ export class EngineAgentBridge {
           : null;
       })(),
       uiVisible: this.uiVisible,
-      paused: this.enrichment.frameControl?.isPaused() ?? false
+      paused: this.bridgePaused || (this.enrichment.frameControl?.isPaused() ?? false)
     };
   }
 
@@ -2543,15 +2650,31 @@ export class EngineAgentBridge {
     if (typeof args.bloom === "boolean") {
       renderer.bloom_enabled = args.bloom;
     }
-    if (typeof args.temporal === "boolean") {
-      renderer.fsr3_enabled = args.temporal;
-      renderer.temporal_jitter_enabled = args.temporal;
-    }
     if (typeof args.quality === "string") {
       renderer.setQualityPreset(args.quality as "quality" | "balanced" | "performance");
     }
-    if (typeof args.renderScale === "number" && Number.isFinite(args.renderScale)) {
-      renderer.setResolutionScale(args.renderScale);
+    const hasExplicitRenderScale =
+      typeof args.renderScale === "number" && Number.isFinite(args.renderScale);
+    if (hasExplicitRenderScale) {
+      renderer.setResolutionScale(args.renderScale as number);
+      this.savedRenderScaleBeforeTemporalOff = null;
+    }
+    if (typeof args.temporal === "boolean") {
+      if (!args.temporal) {
+        if (!hasExplicitRenderScale && Math.abs(renderer.internal_resolution_scale - 1) > 1e-4) {
+          this.savedRenderScaleBeforeTemporalOff = renderer.internal_resolution_scale;
+          renderer.setResolutionScale(1);
+        }
+        renderer.fsr3_enabled = false;
+        renderer.temporal_jitter_enabled = false;
+      } else {
+        renderer.fsr3_enabled = true;
+        renderer.temporal_jitter_enabled = true;
+        if (!hasExplicitRenderScale && this.savedRenderScaleBeforeTemporalOff !== null) {
+          renderer.setResolutionScale(this.savedRenderScaleBeforeTemporalOff);
+          this.savedRenderScaleBeforeTemporalOff = null;
+        }
+      }
     }
     if (typeof args.hzb === "boolean") {
       renderer.packed_visibility_hzb_enabled = args.hzb;
