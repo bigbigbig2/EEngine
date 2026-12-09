@@ -245,7 +245,6 @@ interface ExtentAllocation {
   readonly resources: GPUBuffer[];
   readonly routeBuffers: ReadonlyArray<Readonly<{ constants: GPUBuffer; inputs: GPUBuffer }>>;
   readonly ownedHdr: GPUTexture | null;
-  lastDeferredFrameIndex: number;
   references: number;
 }
 
@@ -276,12 +275,14 @@ export class NativeSurface {
   private currentHasActivePunctualLights = true;
   private currentHasActiveRectAreaLights = true;
   private currentMicroDispatch: NativeMicroDispatchArgs | undefined;
-  private stagedDeferredGbuf: {
+  private ownedDeferredGbuf: {
     readonly width: number;
     readonly height: number;
     readonly hasExtended: boolean;
     readonly gbuf: DeferredGbufSet;
+    lastFrameIndex: number;
   } | null = null;
+  private retiredDeferredGbufBytes = 0;
   private scheme2bClearedFrameIndex = -1;
   private dummyDeferredRt3: GPUTexture | null = null;
   private dummyDeferredRt3View: GPUTextureView | null = null;
@@ -372,7 +373,67 @@ export class NativeSurface {
       this.releaseResource(gbuf.rt3);
     }
   }
-  /** Pre-acquire the Split Unified MRT target set before Visibility/Scheme 2B runs; adopted by `createState`. */
+  private deferredGbufBytes(width: number, height: number, hasExtended: boolean): number {
+    return (
+      width *
+      height *
+      (OPAQUE_DEFERRED_FAST_STRIDE_BYTES + (hasExtended ? OPAQUE_DEFERRED_EXT_STRIDE_BYTES : 0))
+    );
+  }
+  private retireOwnedDeferredGbuf(): void {
+    if (this.ownedDeferredGbuf === null) {
+      return;
+    }
+    const stale = this.ownedDeferredGbuf;
+    this.ownedDeferredGbuf = null;
+    const bytes = this.deferredGbufBytes(stale.width, stale.height, stale.hasExtended);
+    this.retiredDeferredGbufBytes += bytes;
+    const textures =
+      stale.gbuf.rt3 !== null
+        ? [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2, stale.gbuf.rt3]
+        : [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2];
+    for (const tex of textures) {
+      const handle = this.accountingHandles.get(tex);
+      if (handle) {
+        this.graphics?.resource_accounting.setRetired(handle, true);
+      }
+    }
+    const releaseStale = () => {
+      this.retiredDeferredGbufBytes = Math.max(0, this.retiredDeferredGbufBytes - bytes);
+      this.releaseDeferredGbufSet(stale.gbuf);
+    };
+    void this.lastCompletion.then(releaseStale, releaseStale);
+  }
+  /**
+   * Ensure the single persistent Split Unified MRT target set matches `(width, height, hasExtended)`.
+   * Decoupled from `ExtentAllocation` so mid-frame publication/route rebuilds NEVER orphan the
+   * GBuffer that Visibility/Scheme 2B already rasterized into on the same frame.
+   */
+  private ensureOwnedDeferredGbuf(
+    width: number,
+    height: number,
+    hasExtended: boolean
+  ): {
+    readonly width: number;
+    readonly height: number;
+    readonly hasExtended: boolean;
+    readonly gbuf: DeferredGbufSet;
+    lastFrameIndex: number;
+  } {
+    if (
+      this.ownedDeferredGbuf !== null &&
+      this.ownedDeferredGbuf.width === width &&
+      this.ownedDeferredGbuf.height === height &&
+      this.ownedDeferredGbuf.hasExtended === hasExtended
+    ) {
+      return this.ownedDeferredGbuf;
+    }
+    this.retireOwnedDeferredGbuf();
+    const gbuf = this.allocateDeferredGbufSet(width, height, hasExtended);
+    this.ownedDeferredGbuf = { width, height, hasExtended, gbuf, lastFrameIndex: -1 };
+    return this.ownedDeferredGbuf;
+  }
+  /** Pre-acquire the Split Unified MRT target set before Visibility/Scheme 2B runs; shared directly with `createState`. */
   acquireDeferredMrt(
     width: number,
     height: number,
@@ -382,35 +443,10 @@ export class NativeSurface {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot acquire Split MRT after teardown");
     }
-    const activeAlloc = this.state?.allocation;
-    if (
-      activeAlloc !== undefined &&
-      activeAlloc.deferredGbuf !== undefined &&
-      activeAlloc.width === width &&
-      activeAlloc.height === height &&
-      (activeAlloc.deferredGbuf.rt3 !== null) === hasExtended
-    ) {
-      const last = activeAlloc.lastDeferredFrameIndex;
-      const needsRt2Clear = last < 0 || frameIndex <= last || (frameIndex >>> 7) !== (last >>> 7);
-      return { mrt: activeAlloc.deferredGbuf, needsRt2Clear };
-    }
-    if (
-      this.stagedDeferredGbuf !== null &&
-      this.stagedDeferredGbuf.width === width &&
-      this.stagedDeferredGbuf.height === height &&
-      this.stagedDeferredGbuf.hasExtended === hasExtended
-    ) {
-      return { mrt: this.stagedDeferredGbuf.gbuf, needsRt2Clear: true };
-    }
-    if (this.stagedDeferredGbuf !== null) {
-      const stale = this.stagedDeferredGbuf.gbuf;
-      this.stagedDeferredGbuf = null;
-      const releaseStale = () => this.releaseDeferredGbufSet(stale);
-      void this.lastCompletion.then(releaseStale, releaseStale);
-    }
-    const gbuf = this.allocateDeferredGbufSet(width, height, hasExtended);
-    this.stagedDeferredGbuf = { width, height, hasExtended, gbuf };
-    return { mrt: gbuf, needsRt2Clear: true };
+    const slot = this.ensureOwnedDeferredGbuf(width, height, hasExtended);
+    const last = slot.lastFrameIndex;
+    const needsRt2Clear = last < 0 || frameIndex <= last || (frameIndex >>> 7) !== (last >>> 7);
+    return { mrt: slot.gbuf, needsRt2Clear };
   }
   markDeferredRt2ClearedByScheme2B(frameIndex: number): void {
     this.scheme2bClearedFrameIndex = frameIndex;
@@ -945,22 +981,17 @@ export class NativeSurface {
       (this.neutralGiTextures === null ? 0 : 40);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
-      total += allocation.deferredGbuf
-        ? allocation.width *
-          allocation.height *
-          (OPAQUE_DEFERRED_FAST_STRIDE_BYTES +
-            (allocation.deferredGbuf.rt3 !== null ? OPAQUE_DEFERRED_EXT_STRIDE_BYTES : 0))
-        : 0;
       total += allocation.deferredLocalDirect ? allocation.width * allocation.height * OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES : 0;
       total += allocation.resources.reduce((bytes, buffer) => bytes + buffer.size, 0);
     }
-    if (this.stagedDeferredGbuf !== null) {
-      total +=
-        this.stagedDeferredGbuf.width *
-        this.stagedDeferredGbuf.height *
-        (OPAQUE_DEFERRED_FAST_STRIDE_BYTES +
-          (this.stagedDeferredGbuf.hasExtended ? OPAQUE_DEFERRED_EXT_STRIDE_BYTES : 0));
+    if (this.ownedDeferredGbuf !== null) {
+      total += this.deferredGbufBytes(
+        this.ownedDeferredGbuf.width,
+        this.ownedDeferredGbuf.height,
+        this.ownedDeferredGbuf.hasExtended
+      );
     }
+    total += this.retiredDeferredGbufBytes;
     return total + this.tiles.allocatedBytes;
   }
 
@@ -1117,6 +1148,7 @@ export class NativeSurface {
         frame.preExposure,
         frame.camera,
         frame.generationSource,
+        frame.hasDeferredExtended !== false,
         ...Object.values(frame.geometry).flat(),
         ...resourceIdentity(frame.lightingEntries),
         ...frame.routes.flatMap((route) => [
@@ -1609,8 +1641,11 @@ export class NativeSurface {
       allocation.bins.plan.windowTiles[1] === Math.ceil(frame.height / 8) &&
       allocation.publication === frame.publication &&
       allocation.borrowedOutput === (frame.output !== undefined) &&
-      (allocation.deferredGbuf !== undefined) === needDeferred &&
-      (allocation.deferredGbuf !== undefined ? allocation.deferredGbuf.rt3 !== null : false) === needDeferredExt &&
+      (needDeferred
+        ? allocation.deferredGbuf !== undefined &&
+          allocation.deferredGbuf === this.ownedDeferredGbuf?.gbuf &&
+          (allocation.deferredGbuf.rt3 !== null) === needDeferredExt
+        : allocation.deferredGbuf === undefined) &&
       (allocation.deferredLocalDirect !== undefined) === needLocalDirect
     ) {
       return allocation;
@@ -1649,20 +1684,9 @@ export class NativeSurface {
       const deferredProfile = frame.routes
         .map((route) => frame.publication.descriptor(route.programIndex).deferredLighting)
         .find((profile) => profile !== undefined);
-      deferredGbuf = previous?.deferredGbuf;
-      if (deferredProfile !== undefined && deferredGbuf === undefined) {
+      if (deferredProfile !== undefined) {
         const needExt = frame.hasDeferredExtended !== false;
-        if (
-          this.stagedDeferredGbuf !== null &&
-          this.stagedDeferredGbuf.width === frame.width &&
-          this.stagedDeferredGbuf.height === frame.height &&
-          this.stagedDeferredGbuf.hasExtended === needExt
-        ) {
-          deferredGbuf = this.stagedDeferredGbuf.gbuf;
-          this.stagedDeferredGbuf = null;
-        } else {
-          deferredGbuf = this.allocateDeferredGbufSet(frame.width, frame.height, needExt);
-        }
+        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt).gbuf;
       }
       deferredLocalDirect = previous?.deferredLocalDirect;
       if (deferredProfile?.localLights && deferredLocalDirect === undefined) {
@@ -1801,7 +1825,6 @@ export class NativeSurface {
         resources,
         routeBuffers: routes.map(({ constants, inputs }) => ({ constants, inputs })),
         ownedHdr: frame.output === undefined ? hdr : null,
-        lastDeferredFrameIndex: -1,
         references: 0
       };
       allocation.references++;
@@ -1842,14 +1865,6 @@ export class NativeSurface {
         }
       }
       resources.forEach((resource) => this.releaseResource(resource));
-      if (deferredGbuf !== undefined) {
-        this.releaseResource(deferredGbuf.rt0);
-        this.releaseResource(deferredGbuf.rt1);
-        this.releaseResource(deferredGbuf.rt2);
-        if (deferredGbuf.rt3 !== null) {
-          this.releaseResource(deferredGbuf.rt3);
-        }
-      }
       if (deferredLocalDirect !== undefined) {
         this.releaseResource(deferredLocalDirect);
       }
@@ -1867,7 +1882,8 @@ export class NativeSurface {
     if (state.deferredGbuf !== undefined) {
       // Pass 1 stamps a 7-bit frame tag into RT2.y[25..31] (bit 24 is ReceivesShadow);
       // hardware-clear 8 B/px RT2 only on fresh allocation, reset, or 128-frame epoch wraparound (99.2% skipped).
-      const last = state.allocation.lastDeferredFrameIndex;
+      const gbufSlot = this.ownedDeferredGbuf;
+      const last = gbufSlot !== null && gbufSlot.gbuf === state.deferredGbuf ? gbufSlot.lastFrameIndex : -1;
       const cur = this.currentFrameIndex;
       const alreadyCleared = this.scheme2bClearedFrameIndex === cur;
       const needsClear =
@@ -1886,7 +1902,9 @@ export class NativeSurface {
         });
         clearGbuf.end();
       }
-      state.allocation.lastDeferredFrameIndex = cur;
+      if (gbufSlot !== null && gbufSlot.gbuf === state.deferredGbuf) {
+        gbufSlot.lastFrameIndex = cur;
+      }
     }
     encoder.copyBufferToBuffer(state.preExposure, 0, state.settings, 60, 4);
     encoder.copyBufferToBuffer(
@@ -2143,7 +2161,9 @@ export class NativeSurface {
       return;
     }
     if (this.preparedState !== null) {
-      this.preparedState.allocation.lastDeferredFrameIndex = -1;
+      if (this.ownedDeferredGbuf !== null) {
+        this.ownedDeferredGbuf.lastFrameIndex = -1;
+      }
       if (this.preparedState !== this.state) {
         this.release(this.preparedState);
       }
@@ -2170,12 +2190,7 @@ export class NativeSurface {
     this.bindGroups.clear();
     this.deferredLighting.releaseFrameResources();
     this.tiles.releaseFrameResources();
-    if (this.stagedDeferredGbuf !== null) {
-      const staged = this.stagedDeferredGbuf.gbuf;
-      this.stagedDeferredGbuf = null;
-      const releaseStale = () => this.releaseDeferredGbufSet(staged);
-      void this.lastCompletion.then(releaseStale, releaseStale);
-    }
+    this.retireOwnedDeferredGbuf();
     this.scheme2bClearedFrameIndex = -1;
     this.currentMicroDispatch = undefined;
     for (const state of this.roleStates.splice(0)) {
@@ -2214,14 +2229,6 @@ export class NativeSurface {
       if (allocation.ownedHdr !== null) {
         this.releaseResource(allocation.ownedHdr);
       }
-      if (allocation.deferredGbuf !== undefined) {
-        this.releaseResource(allocation.deferredGbuf.rt0);
-        this.releaseResource(allocation.deferredGbuf.rt1);
-        this.releaseResource(allocation.deferredGbuf.rt2);
-        if (allocation.deferredGbuf.rt3 !== null) {
-          this.releaseResource(allocation.deferredGbuf.rt3);
-        }
-      }
       if (allocation.deferredLocalDirect !== undefined) {
         this.releaseResource(allocation.deferredLocalDirect);
       }
@@ -2234,16 +2241,6 @@ export class NativeSurface {
     const resources: (GPUBuffer | GPUTexture)[] = [...state.resources];
     if (state.ownsHdr) {
       resources.push(state.hdr);
-    }
-    if (state.allocation.deferredGbuf !== undefined) {
-      resources.push(
-        state.allocation.deferredGbuf.rt0,
-        state.allocation.deferredGbuf.rt1,
-        state.allocation.deferredGbuf.rt2
-      );
-      if (state.allocation.deferredGbuf.rt3 !== null) {
-        resources.push(state.allocation.deferredGbuf.rt3);
-      }
     }
     if (state.allocation.deferredLocalDirect !== undefined) {
       resources.push(state.allocation.deferredLocalDirect);
@@ -2322,9 +2319,9 @@ export class NativeSurface {
         this.dummyDeferredRt3 = null;
       }
       this.dummyDeferredRt3View = null;
-      if (this.stagedDeferredGbuf !== null) {
-        this.releaseDeferredGbufSet(this.stagedDeferredGbuf.gbuf);
-        this.stagedDeferredGbuf = null;
+      if (this.ownedDeferredGbuf !== null) {
+        this.releaseDeferredGbufSet(this.ownedDeferredGbuf.gbuf);
+        this.ownedDeferredGbuf = null;
       }
       this.scheme2bClearedFrameIndex = -1;
       this.currentMicroDispatch = undefined;
@@ -2333,7 +2330,9 @@ export class NativeSurface {
     ++this.prepareEpoch;
     this.prepared = false;
     if (this.preparedState !== null) {
-      this.preparedState.allocation.lastDeferredFrameIndex = -1;
+      if (this.ownedDeferredGbuf !== null) {
+        this.ownedDeferredGbuf.lastFrameIndex = -1;
+      }
       if (this.preparedState !== this.state) {
         this.release(this.preparedState);
       }

@@ -1683,12 +1683,26 @@ fn gi_screen_probe_oct_temporal(
       max(bgCells / bgRays, 1.0),
       pMode == 256u
     );
-    let minAlpha = clamp(cellPeriod / 40.0, 0.05, 0.15);
+    let isStaticFrame = (gi_probe_params.prevDims.w & 1u) != 0u;
+    let minAlpha = select(
+      clamp(cellPeriod / 40.0, 0.05, 0.15),
+      clamp(cellPeriod / 80.0, 0.03, 0.08),
+      isStaticFrame
+    );
     let cellHits = 1.0 + wg_out_hist[pSlot] / cellPeriod;
     let steadyAlpha = clamp(1.0 / cellHits, minAlpha, 1.0);
     let respAlpha = select(0.80, 0.45, lightingResponseStage >= 2u);
     let alpha = select(steadyAlpha, respAlpha, lightingResponse);
-    outRad = mix(prevRad, newRad, alpha);
+    var blendedNew = newRad;
+    if !lightingResponse && isStaticFrame && wg_out_hist[pSlot] >= 8.0 {
+      let prevLum = dot(prevRad, vec3f(0.2126, 0.7152, 0.0722));
+      let newLum = dot(newRad, vec3f(0.2126, 0.7152, 0.0722));
+      let spikeCap = max(prevLum * 5.0, 0.12 * GI_PROBE_INTERNAL_SCALE);
+      if newLum > spikeCap {
+        blendedNew *= spikeCap / max(newLum, 1e-6);
+      }
+    }
+    outRad = mix(prevRad, blendedNew, alpha);
     let bothFinite = prevDist < GI_OCT_DIST_SKY_THRESHOLD && newDist < GI_OCT_DIST_SKY_THRESHOLD;
     outDist = select(newDist, mix(prevDist, newDist, max(alpha, 0.35)), bothFinite);
   } else if hasNew {

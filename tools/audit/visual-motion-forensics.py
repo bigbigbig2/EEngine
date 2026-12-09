@@ -417,7 +417,7 @@ def cmd_gilab_roi_forensics(args):
 # ── True 60 FPS Continuous Motion & 60 Hz Boiling Forensics ──────────────────
 
 def backward_warp_bilinear(prev_rgb: np.ndarray, vel_px: np.ndarray) -> tuple:
-    """Warp prev_rgb into current frame using engine screen-pixel velocity (prev_px = curr_px - vel_px)."""
+    """Warp prev_rgb into current frame using EcpAuditReadback velocity (prev_px = curr_px + vel_px)."""
     H, W, _ = prev_rgb.shape
     vH, vW = vel_px.shape[:2]
     scale_x = float(W) / max(float(vW), 1.0)
@@ -432,8 +432,8 @@ def backward_warp_bilinear(prev_rgb: np.ndarray, vel_px: np.ndarray) -> tuple:
         vy = raw_vy.astype(np.float32)
 
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    px = xx - vx
-    py = yy - vy
+    px = xx + vx
+    py = yy + vy
     in_bounds = (px >= 0.0) & (px <= W - 1.001) & (py >= 0.0) & (py <= H - 1.001)
 
     x0 = np.clip(np.floor(px).astype(np.int32), 0, W - 2)

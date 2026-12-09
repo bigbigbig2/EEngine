@@ -3273,7 +3273,7 @@ function compileSceneGraph(
             colorGrading: post?.colorGrading,
             toneMapping: post?.colorGrading.toneMapping ?? bindings.displayToneMapping ?? "engine",
             // 1:1 native disables Present RCAS by default (saves 4 full-res HDR taps & avoids oversharpening).
-            rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.2) : null,
+            rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.55) : null,
             frameIndex: bindings.postProcessFrameIndex ?? 0,
             localExposure: post?.localExposure,
             localExposureLogMin: LOCAL_EXPOSURE_LOG_MIN,

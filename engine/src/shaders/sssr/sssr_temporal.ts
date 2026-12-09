@@ -76,7 +76,8 @@ fn candidate(
   curr_alpha: f32,
   curr_lobe: u32,
   expected_depth: f32,
-  grazing: f32
+  grazing: f32,
+  is_virtual: bool
 ) -> Candidate {
   var result: Candidate;
   if (!sssr_inside(uv)) {
@@ -121,7 +122,10 @@ fn candidate(
     let relative_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-5);
     let similarity = dot(sssr_work_normal(old), curr_normal);
     let is_coplanar = similarity >= 0.95;
-    let max_rel = select(0.03, mix(0.04, 0.16, grazing), is_coplanar);
+    // Virtual-hit parallax shifts hit_uv across perspective grazing floors where linear depth varies
+    // along the exact same coplanar plane; accept coplanar same-instance taps up to 0.55 relative depth.
+    let surf_max_rel = select(0.03, mix(0.04, 0.16, grazing), is_coplanar);
+    let max_rel = select(surf_max_rel, mix(0.18, 0.55, grazing), is_virtual && is_coplanar);
     if (relative_error > max_rel || similarity < 0.9 || abs(sssr_work_alpha(old) - curr_alpha) > 0.1) {
       continue;
     }
@@ -132,7 +136,8 @@ fn candidate(
     }
     let previous_center = vec2f(old_full_px) + vec2f(0.5);
     let footprint = max(vec2f(0.0), vec2f(1.0) - abs(previous_center - uv * vec2f(frame.dimensions.xy)) / f32(frame.work.z));
-    let depth_k = select(80.0, mix(60.0, 16.0, grazing), is_coplanar);
+    let surf_depth_k = select(80.0, mix(60.0, 16.0, grazing), is_coplanar);
+    let depth_k = select(surf_depth_k, mix(16.0, 4.0, grazing), is_virtual && is_coplanar);
     let s1 = max(similarity, 0.0);
     let s2 = s1 * s1;
     let s4 = s2 * s2;
@@ -352,7 +357,7 @@ fn main(
       let view_n = sssr_normalize((frame.view * vec4f(curr_normal, 0.0)).xyz);
       let grazing = 1.0 - saturate(abs(dot(view_n, view_dir)));
       let surface_uv = uv - reproj.motion;
-      let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
+      let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing, false);
       var hit_history: Candidate;
       // Only perform virtual-reflection parallax reprojection when the pixel has actual camera/surface
       // motion (> 0.15 px); on static frames virtual hit_uv equals surface_uv physically (avoiding
@@ -372,7 +377,7 @@ fn main(
           let hit_uv = v_ndc * vec2f(0.5, -0.5) + vec2f(0.5);
           // Skip redundant 2nd candidate() gather when static/slow motion puts virtual hit at surface_uv.
           if (any(abs(hit_uv - surface_uv) * vec2f(frame.work.xy) > vec2f(0.25))) {
-            hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
+            hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing, true);
           }
         }
       }
@@ -386,15 +391,18 @@ fn main(
       accepted = selected.weight > 0.1;
       if (accepted) {
         let rough_t = smoothstep(0.0225, 0.16, curr_alpha);
-        let static_hist = mix(32.0, 12.0, rough_t);
+        let static_sssr = 1.0 - smoothstep(0.15, 1.0, motion_px);
+        let static_hist = mix(36.0, 20.0, rough_t);
         let moving_hist = mix(10.0, 5.0, rough_t);
-        let max_hist = mix(static_hist, moving_hist, smoothstep(0.35, 3.0, motion_px));
+        let max_hist = mix(moving_hist, static_hist, static_sssr);
         let count = min(selected.statistics.y + select(0.5, 1.0, has_own_sample), max_hist);
         var history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
         if (!has_own_sample && curr_alpha < 0.0225) {
           history_weight = clamp(max(history_weight, 0.78), 0.0, 0.94);
         }
-        let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha));
+        // Widen variance clip gently when completely static to suppress 60 Hz glossy/cobblestone boil,
+        // snapping back tight under motion so reflections never ghost.
+        let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha)) + 1.0 * static_sssr;
         let extent = sigma_mult * deviation + abs(mean) * 0.02 + vec3f(0.0001 * exp_cur);
         let clipped = select(selected.color, clamp(selected.color, mean - extent, mean + extent), total > 0.0);
         // Clamp premultiplied confidence in lockstep with clipped RGB to eliminate Hit->Miss pitch-black

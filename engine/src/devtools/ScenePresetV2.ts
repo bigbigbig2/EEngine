@@ -31,6 +31,7 @@ import type { Mesh } from "../scene/Mesh.js";
 export type Vec3Tuple = readonly [number, number, number];
 
 export interface OrbitControlsLike {
+  enabled?: boolean;
   target: { x: number; y: number; z: number; set(x: number, y: number, z: number): unknown };
   enableDamping: boolean;
   dampingFactor: number;
@@ -39,10 +40,13 @@ export interface OrbitControlsLike {
 }
 
 export interface FirstPersonControlsLike {
+  enabled?: boolean;
   movementSpeed: number;
   lookSpeed: number;
   dampingFactor: number;
   autoForward: boolean;
+  setOrientation?: () => void;
+  stop?: () => void;
 }
 
 export type CameraControlsLike = OrbitControlsLike | FirstPersonControlsLike;
@@ -574,7 +578,7 @@ export function applyCameraPose(
     camera.lookAt({ x: pose.target[0], y: pose.target[1], z: pose.target[2] });
     if (controls && "target" in controls) {
       controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
-      if (cut && typeof controls.update === "function") {
+      if (typeof controls.update === "function") {
         const prevDamping = controls.enableDamping;
         controls.enableDamping = false;
         try {
@@ -583,6 +587,11 @@ export function applyCameraPose(
           controls.enableDamping = prevDamping;
         }
       }
+    } else if (controls && typeof controls.setOrientation === "function") {
+      if (cut && typeof controls.stop === "function") {
+        controls.stop();
+      }
+      controls.setOrientation();
     }
   }
   camera.update();

@@ -605,6 +605,10 @@ fn main(
   if (abs(filter_weight_sum) > 1e-5) {
     filtered_ycocg = clamp(filtered_accum / filter_weight_sum, box9_min, box9_max);
   }
+  // Under continuous camera motion, blend toward the crisp center tap so moving frames
+  // do not compound 3x3 Lanczos2 pre-blur on top of Catmull-Rom history resampling (0% change when static).
+  let vel_pan_1x = smoothstep(0.6, 10.0, motion_speed_px);
+  filtered_ycocg = mix(filtered_ycocg, center_ycocg, 0.65 * vel_pan_1x);
   let mean9 = moment1 * (1.0 / 9.0);
   let sigma9 = sqrt(abs(moment2 * (1.0 / 9.0) - mean9 * mean9));
 
@@ -649,22 +653,23 @@ fn main(
   let lock_escape_1x = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - lighting_shift_1x) * (1.0 - smoothstep(0.10, 0.35, effective_react));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape_1x);
 
-  // Velocity-adaptive history cap: full AA during slow pans, rapid history shed on sprints/whips (14..56 px/frame).
+  // Velocity-adaptive history cap: full AA when static, crisp 4.5..14-frame shed on smooth pans (0.6..10 px/frame),
+  // and rapid 3.5-frame shed on sprints/whips (14..56 px/frame) to prevent stacked Catmull-Rom motion smear.
   let vel_decay_1x = smoothstep(14.0, 56.0, motion_speed_px);
-  let moving_cap_1x = mix(24.0, 6.0, vel_decay_1x);
+  let moving_cap_1x = mix(mix(14.0, 4.5, vel_pan_1x), 3.5, vel_decay_1x);
   let max_accum_1x = mix(moving_cap_1x, 64.0, static_lock);
   let effective_prev = min(prev_samples * (1.0 - 0.72 * activity), max_accum_1x);
   let curr_samples = clamp(effective_prev + 1.0, 1.0, 64.0);
-  let static_floor = mix(max(params.base_blend_alpha, vel_decay_1x * 0.16), 0.0, static_lock);
-  let target_floor = mix(static_floor, 0.055, foliage_bernoulli);
+  let static_floor = mix(max(params.base_blend_alpha, mix(0.24 * vel_pan_1x, 0.34, vel_decay_1x)), 0.0, static_lock);
+  let target_floor = mix(static_floor, 0.08, foliage_bernoulli);
   var alpha = clamp(max(target_floor, 1.0 / curr_samples), 0.0, 1.0);
   alpha = max(alpha, effective_react * 0.45);
 
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  // Suppress high-contrast subpixel strobe during gentle pans & static lock while keeping glossy/whips/lighting responsive.
-  let move_flicker = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(activity, vel_decay_1x));
+  // Suppress high-contrast subpixel strobe during static lock & slow drift while keeping steady pans/whips crisp.
+  let move_flicker = mix(0.65 + 0.35 * luma_diff_cube, 1.0, max(activity, max(vel_decay_1x, 0.55 * vel_pan_1x)));
   let static_flicker = mix(0.03 + 0.97 * luma_diff_cube, 1.0, lighting_shift_1x);
   let flicker_weight = mix(move_flicker, static_flicker, static_lock);
   let min_alpha = mix(0.025, mix(0.0, 0.08, lighting_shift_1x), static_lock);
@@ -1241,25 +1246,27 @@ fn main(
   let lock_escape = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - lighting_shift) * (1.0 - smoothstep(0.10, 0.35, effective_react));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape);
 
-  // Velocity-adaptive history decay: full super-sampling on slow pans, fast shed on sprints/whips (18..64 px/frame).
+  // Velocity-adaptive history decay: full super-sampling when static, crisp 4.5..14-frame shed on smooth pans
+  // (0.6..10 px/frame), and fast 3.5-frame shed on sprints/whips (18..64 px/frame).
+  let vel_pan = smoothstep(0.6, 10.0, motion_speed_px);
   let vel_decay = smoothstep(18.0, 64.0, motion_speed_px);
   let raw_contrib = clamp(upsampled_weight * params.avg_lanczos_scale, 0.0, 1.0);
-  let sample_contrib = max(raw_contrib, mix(0.15, 0.32, vel_decay));
-  let moving_cap = mix(20.0, 6.0, vel_decay);
+  let sample_contrib = max(raw_contrib, mix(mix(0.20, 0.38, vel_pan), 0.48, vel_decay));
+  let moving_cap = mix(mix(14.0, 4.5, vel_pan), 3.5, vel_decay);
   let max_accum = mix(moving_cap, 64.0, static_lock);
   let effective_prev = min(prev_samples * (1.0 - 0.72 * effective_activity), max_accum);
   let curr_samples = clamp(effective_prev + sample_contrib, 1.0, 64.0);
   let total_w = max(effective_prev + sample_contrib, 1.0e-4);
   var alpha = clamp(sample_contrib / total_w, 0.0, 1.0);
-  let moving_floor = mix(max(params.base_blend_alpha, vel_decay * 0.16), 0.0, static_lock);
-  let target_floor = mix(moving_floor, 0.055, foliage_bernoulli);
+  let moving_floor = mix(max(params.base_blend_alpha, mix(0.24 * vel_pan, 0.34, vel_decay)), 0.0, static_lock);
+  let target_floor = mix(moving_floor, 0.08, foliage_bernoulli);
   alpha = max(alpha, max(target_floor * sample_contrib, effective_react * 0.45));
 
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe during pans without smearing glossy/whips/lighting.
-  let move_damp = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(effective_activity, vel_decay));
+  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe while keeping steady pans/whips crisp.
+  let move_damp = mix(0.65 + 0.35 * luma_diff_cube, 1.0, max(effective_activity, max(vel_decay, 0.55 * vel_pan)));
   let static_damp = mix(0.03 + 0.97 * luma_diff_cube, 1.0, lighting_shift);
   let flicker_damp = mix(move_damp, static_damp, static_lock);
   let min_alpha = mix(0.025, mix(0.0, 0.08, lighting_shift), static_lock);

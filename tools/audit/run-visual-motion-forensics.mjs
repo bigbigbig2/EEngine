@@ -254,6 +254,17 @@ try {
       await page.goto(`${vite.url}${spec.path}`, { waitUntil: "domcontentloaded", timeout: 90_000 });
       await waitEcpReadyThenSettled(page, 120_000, 45_000);
       await ecp(page, "visual", "set_ui_visible", { visible: false }).catch(() => {});
+      // Wait for GI World SDF + async GiScreenProbes pipelines + initial SurfaceCache updates so
+      // static_60hz & static-iso never catch cold-start GI crossfade activation mid-capture.
+      const giWaitStart = Date.now();
+      while (Date.now() - giWaitStart < 45_000) {
+        const h = await ecp(page, "session", "health", {}).catch(() => null);
+        const gi = h?.gi;
+        if (!gi || !gi.enabled || (gi.worldReady && gi.screens > 0 && gi.probesPerUpdate > 0 && gi.worldUpdates >= 32)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
       await ecp(page, "visual", "wait_settle", { frames: spec.settleFrames, waitVsmClean: true, timeoutMs: 25_000 }).catch(() => {});
 
       // 2A. Static Pass Isolation A/B at Default Hero Camera!

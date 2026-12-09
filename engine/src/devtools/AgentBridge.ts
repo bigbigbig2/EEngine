@@ -24,6 +24,7 @@ import { summarizeSeries } from "./Statistics.js";
 import type { ScreenSpaceReflectionResolution } from "../render/reflections/ScreenSpaceReflectionsSettings.js";
 import { loadModel } from "../loaders/loadModel.js";
 import { loadAssetRelease, type AssetReleaseScene } from "../loaders/loadAssetRelease.js";
+import { lookupCameraControls } from "../camera/CameraControlsRegistry.js";
 import {
   applyCameraPose,
   applyLightSpecToInstance,
@@ -503,6 +504,7 @@ export class EngineAgentBridge {
   private gatedRenderer: Renderer | null = null;
   private savedRenderMethod: Renderer["render"] | null = null;
   private savedControlsDamping: boolean | null = null;
+  private savedControlsEnabled: boolean | null = null;
   private savedRenderScaleBeforeTemporalOff: number | null = null;
 
   bindFrame(renderer: Renderer, scene: Scene, camera: PerspectiveCamera): void {
@@ -582,7 +584,7 @@ export class EngineAgentBridge {
   }
 
   private resolveControls(): CameraControlsLike | undefined {
-    return this.enrichment.controls?.();
+    return this.enrichment.controls?.() ?? (this.camera ? lookupCameraControls(this.camera) : undefined);
   }
 
   // ── Domain 1: session ────────────────────────────────────────────────────
@@ -634,6 +636,10 @@ export class EngineAgentBridge {
           this.savedControlsDamping = ctrl.enableDamping;
           ctrl.enableDamping = false;
         }
+        if (ctrl && "enabled" in ctrl && typeof (ctrl as { enabled?: unknown }).enabled === "boolean" && this.savedControlsEnabled === null) {
+          this.savedControlsEnabled = (ctrl as { enabled: boolean }).enabled;
+          (ctrl as { enabled: boolean }).enabled = false;
+        }
         if (renderer) {
           this.installFrameGate(renderer);
           await renderer.device?.queue.onSubmittedWorkDone();
@@ -652,6 +658,10 @@ export class EngineAgentBridge {
         if (ctrl && "enableDamping" in ctrl && this.savedControlsDamping !== null) {
           ctrl.enableDamping = this.savedControlsDamping;
           this.savedControlsDamping = null;
+        }
+        if (ctrl && "enabled" in ctrl && this.savedControlsEnabled !== null) {
+          (ctrl as { enabled: boolean }).enabled = this.savedControlsEnabled;
+          this.savedControlsEnabled = null;
         }
         this.enrichment.frameControl?.setPaused(false);
         return {
@@ -673,6 +683,15 @@ export class EngineAgentBridge {
         }
         if (!this.bridgePaused) {
           this.bridgePaused = true;
+          const ctrl = this.resolveControls();
+          if (ctrl && "enableDamping" in ctrl && typeof ctrl.enableDamping === "boolean" && this.savedControlsDamping === null) {
+            this.savedControlsDamping = ctrl.enableDamping;
+            ctrl.enableDamping = false;
+          }
+          if (ctrl && "enabled" in ctrl && typeof (ctrl as { enabled?: unknown }).enabled === "boolean" && this.savedControlsEnabled === null) {
+            this.savedControlsEnabled = (ctrl as { enabled: boolean }).enabled;
+            (ctrl as { enabled: boolean }).enabled = false;
+          }
           this.installFrameGate(renderer);
           this.enrichment.frameControl?.setPaused(true);
         }
@@ -827,6 +846,14 @@ export class EngineAgentBridge {
           overflowMask: rawVsm.overflowMask
         }
       : null;
+    const giEv = this.scene ? renderer.globalIlluminationEvidence(this.scene) : null;
+    const gi = {
+      enabled: renderer.globalIlluminationSettings.enabled,
+      worldReady: Boolean(giEv?.worldReady),
+      screens: Number(giEv?.screens ?? 0),
+      probesPerUpdate: Number(giEv?.probesPerUpdate ?? 0),
+      worldUpdates: Number(giEv?.worldUpdates ?? 0)
+    };
     const acct = renderer.graphics.resource_accounting.snapshot(true);
     const liveCount = acct.resources.reduce((acc, row) => acc + row.liveCount, 0);
     const retiredCount = acct.resources.reduce((acc, row) => acc + row.retiredCount, 0);
@@ -838,6 +865,7 @@ export class EngineAgentBridge {
       devtoolsFailure: renderer.devtoolsFailure,
       frameCount: renderer.frame_count,
       vsm,
+      gi,
       resources: {
         liveBytes: acct.liveBytes,
         retiredBytes: acct.retiredBytes,

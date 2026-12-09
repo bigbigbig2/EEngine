@@ -2327,7 +2327,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.2,
+        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2412,7 +2412,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.2,
+        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2506,7 +2506,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.2,
+        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2599,7 +2599,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.2,
+        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2690,7 +2690,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.2,
+        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2781,7 +2781,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.2,
+        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
