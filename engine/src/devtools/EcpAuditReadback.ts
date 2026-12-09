@@ -92,7 +92,7 @@ ${LINEAR_REC2020_TO_REC709_WGSL}
 struct Params {
   dst_width: u32,
   dst_height: u32,
-  mode: u32, // 0 = Rec2020 * preExposure -> Rec709, 1 = raw Rec709 linear, 2 = GI half-res / 256, 3 = GI sky vis (spec.a)
+  mode: u32, // 0 = Rec2020 * preExposure -> Rec709, 1 = raw Rec709 linear, 2 = GI half-res / 256, 3 = GI sky vis (spec.a), 4 = clamped mode 0, 5 = raw texel (unitless products, e.g. visibility)
   pad0: u32,
 }
 
@@ -1224,9 +1224,11 @@ export class EcpAuditReadback {
           "SSSR reflection product is inactive"
         );
       case "sun_shadow":
+        // Unitless 0..1 visibility (rgba8unorm): read the raw texel. Dividing by pre-exposure (mode 1) scaled
+        // fully lit pixels to 1/preExposure and made every consumer of this channel misread lit as shadowed.
         return runHdrLike(
           halfGi.sunShadowMask,
-          1,
+          5,
           "linear-scalar-01",
           1,
           false,
