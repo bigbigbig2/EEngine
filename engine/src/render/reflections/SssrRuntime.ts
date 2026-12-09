@@ -75,6 +75,7 @@ export interface SssrResolvedProduct {
   readonly maxAlpha: number;
   readonly strength: number;
   readonly allowCoat: boolean;
+  readonly frameTag?: number;
 }
 
 /** Borrowed products remain live through the ordinary scene submission fence.
@@ -166,6 +167,8 @@ interface PendingFrame {
   readonly historyKey: string;
   readonly maxAlpha: number;
   readonly strength: number;
+  readonly frameTag: number;
+  readonly prevFrameTag: number;
   encoded: boolean;
   attached: boolean;
   command?: GPUCommandContext;
@@ -226,7 +229,10 @@ export class SssrRuntime {
   private active: Workset | null = null;
   private pending: PendingFrame | null = null;
   private readIndex: 0 | 1 = 0;
+  private lastMaxAlpha = 0.1225;
+  private lastStrength = 0;
   private submittedPhase = 0;
+  private lastCommittedTag = 0;
   private staticFrames = 0;
   private pendingStaticFrames = 0;
   private historyKey = "";
@@ -679,6 +685,8 @@ export class SssrRuntime {
     const historyValid =
       set === this.active && !this.invalid && !input.reset && historyKey === this.historyKey;
     const maxAlpha = screenSpaceReflectionsMaxAlpha(settings);
+    const frameTag = ((this.submittedPhase % 4095) + 1) >>> 0;
+    const prevFrameTag = historyValid ? this.lastCommittedTag : 0;
     const pending: PendingFrame = {
       input,
       set,
@@ -687,6 +695,8 @@ export class SssrRuntime {
       historyKey,
       maxAlpha,
       strength: settings.strength,
+      frameTag,
+      prevFrameTag,
       encoded: false,
       attached: false
     };
@@ -857,12 +867,12 @@ export class SssrRuntime {
       [this.submittedPhase, Number(input.prevLit.valid), Number(historyValid), diagCode],
       8
     );
-    // 12: capacity (tiles_x, max_groups_axis, hiz_max_steps = 48, mirror_queue_cap)
+    // 12: capacity (tiles_x, max_groups_axis, hiz_max_steps = 28 full / 48 low, mirror_queue_cap)
     uints.set(
       [
         set.capacity.tilesX,
         this.device.limits.maxComputeWorkgroupsPerDimension,
-        48,
+        set.capacity.rate === 1 ? 28 : 48,
         set.capacity.mirrorQueueCapacity
       ],
       12
@@ -890,18 +900,27 @@ export class SssrRuntime {
       }
     }
     this.pendingStaticFrames = cameraStatic ? Math.min(this.staticFrames + 1, 16) : 0;
+    const minStaticForChecker = set.capacity.rate === 1 ? 2 : 8;
     const useCheckerboard =
-      this.pendingStaticFrames >= 8 &&
+      this.pendingStaticFrames >= minStaticForChecker &&
       historyValid &&
       !input.diagnostic &&
       input.capture?.mode !== "raw" &&
       set.capacity.workWidth >= 16;
+    const forceClearIneligible = Boolean(input.capture || input.diagnostic);
+    const packedWorkFlags =
+      ((hasFog ? 1 : 0) |
+        (useCheckerboard ? 2 : 0) |
+        (forceClearIneligible ? 4 : 0) |
+        ((pending.frameTag & 0xfff) << 8) |
+        ((pending.prevFrameTag & 0xfff) << 20)) >>>
+      0;
     uints.set(
       [
         set.capacity.workWidth,
         set.capacity.workHeight,
         set.capacity.rate,
-        (hasFog ? 1 : 0) | (useCheckerboard ? 2 : 0)
+        packedWorkFlags
       ],
       20
     );
@@ -969,12 +988,12 @@ export class SssrRuntime {
         buffer(
           "work surface 0",
           capacity.workPixels * SSSR_WORK_SURFACE_BYTES,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
         ),
         buffer(
           "work surface 1",
           capacity.workPixels * SSSR_WORK_SURFACE_BYTES,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
         )
       ];
       const uniform = buffer(
@@ -1081,6 +1100,11 @@ export class SssrRuntime {
       size: input.diagnostic ? set.capacity.workPixels * 4 : 4
     };
     encoder.clearBuffer(set.counts);
+    // Clear the target workSurface buffer once per 4095-frame tag epoch (after initial wrap)
+    // to guarantee 0 stale-tag wrap collisions while costing 0 B on frame 0 and normal frames.
+    if (pending.frameTag === 1 && this.submittedPhase > 0) {
+      encoder.clearBuffer(set.surfaces[write]);
+    }
 
     const opticalProfile: OpticalProfile =
       input.atmosphere && input.fog?.enabled
@@ -1335,7 +1359,8 @@ export class SssrRuntime {
       rate: set.capacity.rate,
       maxAlpha,
       strength,
-      allowCoat: input.allowCoat
+      allowCoat: input.allowCoat,
+      frameTag: pending.frameTag
     };
   }
 
@@ -1365,12 +1390,15 @@ export class SssrRuntime {
     this.active = pending.set;
     this.active.unsubmittedUploads = false;
     this.readIndex = pending.write;
+    this.lastMaxAlpha = pending.maxAlpha;
+    this.lastStrength = pending.strength;
     this.previousViewProjection.set(this.pendingViewProjection);
     this.previousInverseProjection.set(this.pendingInverseProjection);
     this.previousView.set(this.pendingView);
     this.staticFrames = this.pendingStaticFrames;
     this.historyKey = pending.historyKey;
     this.submittedPhase = (this.submittedPhase + 1) >>> 0;
+    this.lastCommittedTag = pending.frameTag;
     this.invalid = false;
     this.lastFence = fence;
     this.pending = null;
@@ -1482,7 +1510,8 @@ export class SssrRuntime {
         rate: set.capacity.rate,
         maxAlpha,
         strength,
-        allowCoat: input.allowCoat
+        allowCoat: input.allowCoat,
+        frameTag: pending.frameTag
       }
     };
   }
@@ -1494,6 +1523,8 @@ export class SssrRuntime {
     rayLength: GPUTexture;
     width: number;
     height: number;
+    maxAlpha: number;
+    strength: number;
   }> | null {
     if (this.active === null) {
       return null;
@@ -1503,7 +1534,9 @@ export class SssrRuntime {
       statistics: this.active.statistics[this.readIndex]!,
       rayLength: this.active.rayLength,
       width: this.active.capacity.workWidth,
-      height: this.active.capacity.workHeight
+      height: this.active.capacity.workHeight,
+      maxAlpha: this.lastMaxAlpha,
+      strength: this.lastStrength
     };
   }
 

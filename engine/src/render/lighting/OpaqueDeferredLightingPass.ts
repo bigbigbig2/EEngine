@@ -2085,7 +2085,7 @@ export class OpaqueDeferredLightingPass {
       this.paramsFloats[1] = refl.strength;
       this.paramsFloats[2] = refl.workWidth;
       this.paramsFloats[3] = refl.workHeight;
-      this.paramsUints[0] = refl.allowCoat ? 1 : 0;
+      this.paramsUints[0] = ((refl.allowCoat ? 1 : 0) | (((refl.frameTag ?? 0) & 0xfff) << 16)) >>> 0;
       this.paramsUints[1] = refl.rate;
       this.paramsUints[2] = refl.workWidth;
       this.paramsUints[3] = refl.workHeight;

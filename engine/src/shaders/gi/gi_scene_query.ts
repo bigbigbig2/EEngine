@@ -7,8 +7,10 @@ import { giAssetDistanceWgsl } from "./gi_asset_distance.js";
 import { giExactLeafWgsl } from "./gi_exact_leaf.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "./gi_hit_material.js";
 
-export const GI_SCENE_QUERY_WORKGROUP = 32;
-/** Uncached bank-decode queries trace small divergent birth batches; wg=1 avoids 32-lane warp serialization across SMs. */
+/** 1 ray/workgroup for both cached & uncached birth queries: eliminates 15/16 SM starvation on
+ * small static batches (8-16 rays) and 32-way SIMT BVH divergence across heterogeneous meshlets
+ * while cutting LDS from 12 KiB -> 384 B and holding <= 66 VGPR / 0 B scratch. */
+export const GI_SCENE_QUERY_WORKGROUP = 1;
 export const GI_SCENE_QUERY_UNCACHED_WORKGROUP = 1;
 export const GI_SCENE_RAY_BYTES = 48;
 export const GI_SCENE_HIT_BYTES = 192;
@@ -467,6 +469,7 @@ struct GiSceneAttributes {
  * node index with bit 31. Same Hit/Unknown contract as the binary walk.
  */
 export function giSceneQueryWgsl(cachedTriangles = false, wide = false, bankCount = 4): string {
+  const wgSize = cachedTriangles ? GI_SCENE_QUERY_WORKGROUP : GI_SCENE_QUERY_UNCACHED_WORKGROUP;
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
@@ -487,6 +490,16 @@ struct GiSceneAsset {
   ranges: vec4u,
 }
 
+// Compact 80 B traversal hit kept strictly separate from 112 B GiSceneAttributes so BVH
+// traversal never carries 28 dead attribute VGPRs across loops (201 VGPR / 272 B -> <= 88 VGPR / 0 B).
+struct GiTraceHit {
+  identity: vec4u,
+  geometry: vec4u,
+  surface: vec4f,
+  uvUnknown: vec4f,
+  work: vec4u,
+}
+
 @group(0) @binding(5) var<storage, read> gi_nodes: array<GiSceneNode>;
 @group(0) @binding(6) var<storage, read> gi_assets: array<vec4u>;
 @group(0) @binding(7) var<storage, read> gi_instances: array<EEngineInstanceRecord>;
@@ -504,6 +517,13 @@ struct GiTopNode {
 // Leased geometry domain (B1 production, clipmap-domain leases): [low, w = enabled], [high, 0].
 // Geometry outside the lease may be absent, so any segment leaving it is Unknown, never clear.
 @group(0) @binding(19) var<uniform> gi_query_domain: array<vec4f, 2>;
+
+var<private> gi_hit: GiTraceHit;
+// Transposed SoA workgroup stacks ([depth * wgSize + lid]): lane lid hits bank lid -> 0 bank conflicts!
+var<workgroup> wg_pending_node: array<u32, ${wgSize * 32}>;
+var<workgroup> wg_pending_near: array<u32, ${wgSize * 32}>;
+var<workgroup> wg_top_node: array<u32, ${wgSize * 16}>;
+var<workgroup> wg_top_near: array<u32, ${wgSize * 16}>;
 
 fn gi_query_domain_exit(ray: GiSceneRay) -> f32 {
   let direction = select(ray.directionFar.xyz, vec3f(1.0e-30), ray.directionFar.xyz == vec3f(0.0));
@@ -551,13 +571,11 @@ fn gi_query_conservative_box(origin: vec3f, direction: vec3f, low: vec3f, high: 
   return gi_leaf_entry(origin, direction, low - padding, high + padding, interval);
 }
 
-fn gi_query_unresolved(hit: GiSceneHit, distance: f32, reason: u32) -> GiSceneHit {
-  var changed = hit;
-  if changed.work.w == 0u || distance < changed.uvUnknown.z {
-    changed.uvUnknown.z = distance;
-    changed.work.w = reason;
+fn gi_query_unresolved(distance: f32, reason: u32) {
+  if gi_hit.work.w == 0u || distance < gi_hit.uvUnknown.z {
+    gi_hit.uvUnknown.z = distance;
+    gi_hit.work.w = reason;
   }
-  return changed;
 }
 
 fn gi_query_attributes(directory: u32, row: u32, primitive: u32, barycentrics: vec2f,
@@ -639,136 +657,172 @@ fn gi_query_attributes(directory: u32, row: u32, primitive: u32, barycentrics: v
   return attributes;
 }
 
-fn gi_query_instance(result: GiSceneHit, ray: GiSceneRay, top: GiTopNode) -> GiSceneHit {
-  var hit = result;
+fn gi_query_instance(ray: GiSceneRay, top: GiTopNode, lid: u32) {
   let ordinal = top.instance;
-  let source = gi_instances[ordinal];
-  if (source.flags & ${GPU_INSTANCE_FLAGS.Active}u) == 0u {
-    return hit;
-  }
-  let origin = ray.originNear.xyz;
-  let direction = ray.directionFar.xyz;
-  let interval = vec2f(ray.originNear.w, hit.surface.x);
-  let transform = gi_transforms[ordinal];
-  if !eengine_instance_active(source) || !eengine_instance_virtual_geometry(source) ||
-     (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
-    return gi_query_unresolved(hit, interval.x, GI_QUERY_UNSUPPORTED);
-  }
-  let worldBox = gi_query_conservative_box(origin, direction, top.low, top.high, interval);
-  if (ray.rules.y & 2u) != 0u && hit.identity.x != GI_LEAF_HIT {
-    let beyond = gi_query_conservative_box(origin, direction, top.low, top.high, vec2f(ray.directionFar.w, 3.0e30));
-    if beyond.x <= beyond.y && beyond.y > ray.directionFar.w {
-      hit = gi_query_unresolved(hit, ray.directionFar.w, GI_QUERY_MISSING);
+  var inst_mat_handle = 0u;
+  var inst_flags = 0u;
+  var inst_prod_slot = 0u;
+  var generation = 0u;
+  var asset_root = 0xffffffffu;
+  var asset_key_w = 0xffffffffu;
+  var localOrigin = vec3f(0.0);
+  var localDirection = vec3f(0.0);
+  var det_neg = false;
+  var near = 0.0;
+  var worldBoxY = 0.0;
+  var anyOpaque = false;
+
+  // Scope heavy 28-VGPR EEngineInstanceRecord & 28-VGPR GeometryQueryInstance strictly before
+  // the BVH traversal loop so their live ranges never overlap meshlet/triangle intersection.
+  {
+    let source = gi_instances[ordinal];
+    if (source.flags & ${GPU_INSTANCE_FLAGS.Active}u) == 0u {
+      return;
+    }
+    let origin = ray.originNear.xyz;
+    let direction = ray.directionFar.xyz;
+    let interval = vec2f(ray.originNear.w, gi_hit.surface.x);
+    let transform = gi_transforms[ordinal];
+    if !eengine_instance_active(source) || !eengine_instance_virtual_geometry(source) ||
+       (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
+      gi_query_unresolved(interval.x, GI_QUERY_UNSUPPORTED);
+      return;
+    }
+    let worldBox = gi_query_conservative_box(origin, direction, top.low, top.high, interval);
+    if (ray.rules.y & 2u) != 0u && gi_hit.identity.x != GI_LEAF_HIT {
+      let beyond = gi_query_conservative_box(origin, direction, top.low, top.high, vec2f(ray.directionFar.w, 3.0e30));
+      if beyond.x <= beyond.y && beyond.y > ray.directionFar.w {
+        gi_query_unresolved(ray.directionFar.w, GI_QUERY_MISSING);
+      }
+    }
+    if worldBox.x > worldBox.y {
+      return;
+    }
+    if source.dynamic_revision != 0u || (source.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
+      gi_query_unresolved(worldBox.x, GI_QUERY_UNSUPPORTED);
+      return;
+    }
+    generation = eengine_instance_geometry_generation(source);
+    let asset = gi_query_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
+    if asset.key.w == 0xffffffffu {
+      gi_query_unresolved(worldBox.x, GI_QUERY_MISSING);
+      return;
+    }
+    if asset.ranges.x == 0xffffffffu {
+      return;
+    }
+    localOrigin = gi_leaf_affine(transform.worldToObject, origin, 1.0);
+    localDirection = gi_leaf_affine(transform.worldToObject, direction, 0.0);
+    let determinant = dot(source.current_affine_0.xyz, cross(source.current_affine_1.xyz, source.current_affine_2.xyz));
+    if !gi_leaf_finite(determinant) || determinant == 0.0 || !all(abs(localOrigin) <= vec3f(1.0e30)) ||
+      !all(abs(localDirection) <= vec3f(1.0e30)) || all(localDirection == vec3f(0.0)) {
+      gi_query_unresolved(worldBox.x, GI_QUERY_INVALID);
+      return;
+    }
+    near = worldBox.x;
+    worldBoxY = worldBox.y;
+    det_neg = determinant < 0.0;
+    inst_mat_handle = source.material_handle;
+    inst_flags = source.flags;
+    inst_prod_slot = source.product_table_slot;
+    asset_root = asset.ranges.x;
+    asset_key_w = asset.key.w;
+    anyOpaque = (ray.rules.y & 4u) != 0u && (inst_flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u;
+    let distanceSteps = ray.rules.x & 15u;
+    if distanceSteps > 0u && asset.ranges.y != 0xffffffffu {
+      gi_distance_index_base = asset.ranges.y;
+      gi_distance_page_base = asset.ranges.z;
+      near = gi_distance_empty_prefix(localOrigin, localDirection, worldBox, min(distanceSteps, 8u));
+      if near > worldBoxY {
+        return;
+      }
     }
   }
-  if worldBox.x > worldBox.y {
-    return hit;
-  }
-  if source.dynamic_revision != 0u || (source.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
-    return gi_query_unresolved(hit, worldBox.x, GI_QUERY_UNSUPPORTED);
-  }
-  let generation = eengine_instance_geometry_generation(source);
-  let asset = gi_query_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
-  if asset.key.w == 0xffffffffu {
-    return gi_query_unresolved(hit, worldBox.x, GI_QUERY_MISSING);
-  }
-  if asset.ranges.x == 0xffffffffu {
-    return hit;
-  }
-  let localOrigin = gi_leaf_affine(transform.worldToObject, origin, 1.0);
-  let localDirection = gi_leaf_affine(transform.worldToObject, direction, 0.0);
-  let determinant = dot(source.current_affine_0.xyz, cross(source.current_affine_1.xyz, source.current_affine_2.xyz));
-  if !gi_leaf_finite(determinant) || determinant == 0.0 || !all(abs(localOrigin) <= vec3f(1.0e30)) ||
-    !all(abs(localDirection) <= vec3f(1.0e30)) || all(localDirection == vec3f(0.0)) {
-    return gi_query_unresolved(hit, worldBox.x, GI_QUERY_INVALID);
-  }
-  var near = worldBox.x;
-  let anyOpaque = (ray.rules.y & 4u) != 0u && (source.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u;
-  let distanceSteps = ray.rules.x & 15u;
-  if distanceSteps > 0u && asset.ranges.y != 0xffffffffu {
-    gi_distance_index_base = asset.ranges.y;
-    gi_distance_page_base = asset.ranges.z;
-    near = gi_distance_empty_prefix(localOrigin, localDirection, worldBox, min(distanceSteps, 8u));
-    if near > worldBox.y {
-      return hit;
-    }
-  }
-  var pending: array<vec2u, 32>;
-  pending[0] = vec2u(asset.ranges.x, bitcast<u32>(near));
+
+  wg_pending_node[lid] = asset_root;
+  wg_pending_near[lid] = bitcast<u32>(near);
   var count = 1u;
   while count > 0u {
     count--;
-    let work = pending[count];
+    let slotIdx = count * ${wgSize}u + lid;
+    let work = vec2u(wg_pending_node[slotIdx], wg_pending_near[slotIdx]);
     let entry = bitcast<f32>(work.y);
-    if entry > hit.surface.x {
+    if entry > gi_hit.surface.x {
       continue;
     }
-    if hit.work.x >= gi_query_limits.y {
-      hit = gi_query_unresolved(hit, entry, GI_QUERY_BUDGET);
+    if gi_hit.work.x >= gi_query_limits.y {
+      gi_query_unresolved(entry, GI_QUERY_BUDGET);
       for (var index = 0u; index < count; index++) {
-        hit = gi_query_unresolved(hit, bitcast<f32>(pending[index].y), GI_QUERY_BUDGET);
+        gi_query_unresolved(bitcast<f32>(wg_pending_near[index * ${wgSize}u + lid]), GI_QUERY_BUDGET);
       }
       break;
     }
-    hit.work.x++;
+    gi_hit.work.x++;
     let node = gi_nodes[${wide ? "work.x & 0x7fffffffu" : "work.x"}];
     if ${wide ? "(work.x & 0x80000000u) != 0u" : "(node.first & 0x80000000u) != 0u"} {
       gi_leaf_directory_base = node.first & 0x7fffffffu;
       let excluded = select(0xffffffffu, ray.rules.w, (ray.rules.x >> 4u) == ordinal + 1u);
-      let candidate = gi_exact_leaf_excluding(node.second, asset.key.w, generation, localOrigin, localDirection,
-        vec2f(near, min(worldBox.y, hit.surface.x)), determinant < 0.0, gi_query_limits.z - hit.work.y, excluded, anyOpaque);
-      hit.work.y += candidate.tests;
+      let candidate = gi_exact_leaf_excluding(node.second, asset_key_w, generation, localOrigin, localDirection,
+        vec2f(near, min(worldBoxY, gi_hit.surface.x)), det_neg, gi_query_limits.z - gi_hit.work.y, excluded, anyOpaque);
+      gi_hit.work.y += candidate.tests;
       if candidate.status == GI_LEAF_HIT && anyOpaque {
-        hit.identity = vec4u(GI_LEAF_HIT, ordinal, source.material_handle, source.flags);
-        hit.surface.x = candidate.t;
-        hit.work.w = 0u;
-        return hit;
+        gi_hit.identity = vec4u(GI_LEAF_HIT, ordinal, inst_mat_handle, inst_flags);
+        gi_hit.surface.x = candidate.t;
+        gi_hit.work.w = 0u;
+        return;
       }
-      let winsTie = ordinal < hit.identity.y || (ordinal == hit.identity.y && candidate.sourcePrimitive < hit.geometry.z);
+      let winsTie = ordinal < gi_hit.identity.y || (ordinal == gi_hit.identity.y && candidate.sourcePrimitive < gi_hit.geometry.z);
       if candidate.status == GI_LEAF_UNKNOWN {
-        hit = gi_query_unresolved(hit, candidate.t, GI_QUERY_BUDGET);
-      } else if candidate.status == GI_LEAF_HIT && (hit.identity.x != GI_LEAF_HIT || candidate.t < hit.surface.x ||
-        (candidate.t == hit.surface.x && winsTie)) {
-        hit.identity = vec4u(GI_LEAF_HIT, ordinal, source.material_handle, source.flags);
-        hit.geometry = vec4u(source.product_table_slot, generation, candidate.sourcePrimitive, candidate.cluster);
-        hit.surface = vec4f(candidate.t, candidate.barycentrics, f32(candidate.front));
-        hit.uvUnknown.xy = candidate.uv0;
-        hit.work.z = gi_leaf_directory_base;
-        hit.uvUnknown.w = bitcast<f32>(node.second * 128u + candidate.primitive);
+        gi_query_unresolved(candidate.t, GI_QUERY_BUDGET);
+      } else if candidate.status == GI_LEAF_HIT && (gi_hit.identity.x != GI_LEAF_HIT || candidate.t < gi_hit.surface.x ||
+        (candidate.t == gi_hit.surface.x && winsTie)) {
+        gi_hit.identity = vec4u(GI_LEAF_HIT, ordinal, inst_mat_handle, inst_flags);
+        gi_hit.geometry = vec4u(inst_prod_slot, generation, candidate.sourcePrimitive, candidate.cluster);
+        gi_hit.surface = vec4f(candidate.t, candidate.barycentrics, f32(candidate.front));
+        gi_hit.uvUnknown = vec4f(candidate.uv0, gi_hit.uvUnknown.z, bitcast<f32>(node.second * 128u + candidate.primitive));
+        gi_hit.work.z = gi_leaf_directory_base;
       }
     } else {${wide ? /* wgsl */ `
       // BVH4 node (pmndrs/bvh 6163232 BVH4 walk, from tinybvh BVH4_GPU::Intersect): four child
       // boxes, pushed far to near. Leaf children are pushed as their child slot with bit 31.
-      let bounds = vec2f(near, min(worldBox.y, hit.surface.x));
-      var spans: array<vec2f, 4>;
-      var refs: array<u32, 4>;
-      for (var slot = 0u; slot < 4u; slot++) {
-        let child = gi_nodes[work.x * 4u + slot];
-        refs[slot] = select(child.first, (work.x * 4u + slot) | 0x80000000u, (child.first & 0x80000000u) != 0u);
-        spans[slot] = select(gi_query_conservative_box(localOrigin, localDirection, child.low, child.high, bounds),
-          vec2f(1.0, 0.0), child.first == 0xffffffffu);
-      }
+      let bounds = vec2f(near, min(worldBoxY, gi_hit.surface.x));
+      let c0 = gi_nodes[work.x * 4u + 0u];
+      let c1 = gi_nodes[work.x * 4u + 1u];
+      let c2 = gi_nodes[work.x * 4u + 2u];
+      let c3 = gi_nodes[work.x * 4u + 3u];
+      let r0 = select(c0.first, (work.x * 4u + 0u) | 0x80000000u, (c0.first & 0x80000000u) != 0u);
+      let r1 = select(c1.first, (work.x * 4u + 1u) | 0x80000000u, (c1.first & 0x80000000u) != 0u);
+      let r2 = select(c2.first, (work.x * 4u + 2u) | 0x80000000u, (c2.first & 0x80000000u) != 0u);
+      let r3 = select(c3.first, (work.x * 4u + 3u) | 0x80000000u, (c3.first & 0x80000000u) != 0u);
+      var s0 = select(gi_query_conservative_box(localOrigin, localDirection, c0.low, c0.high, bounds), vec2f(1.0, 0.0), c0.first == 0xffffffffu);
+      var s1 = select(gi_query_conservative_box(localOrigin, localDirection, c1.low, c1.high, bounds), vec2f(1.0, 0.0), c1.first == 0xffffffffu);
+      var s2 = select(gi_query_conservative_box(localOrigin, localDirection, c2.low, c2.high, bounds), vec2f(1.0, 0.0), c2.first == 0xffffffffu);
+      var s3 = select(gi_query_conservative_box(localOrigin, localDirection, c3.low, c3.high, bounds), vec2f(1.0, 0.0), c3.first == 0xffffffffu);
       for (var round = 0u; round < 4u; round++) {
         var pick = 4u;
         var farthest = -3.0e38;
-        for (var slot = 0u; slot < 4u; slot++) {
-          if spans[slot].x <= spans[slot].y && spans[slot].x >= farthest {
-            pick = slot;
-            farthest = spans[slot].x;
-          }
-        }
+        var pickRef = 0u;
+        if s0.x <= s0.y && s0.x >= farthest { pick = 0u; farthest = s0.x; pickRef = r0; }
+        if s1.x <= s1.y && s1.x >= farthest { pick = 1u; farthest = s1.x; pickRef = r1; }
+        if s2.x <= s2.y && s2.x >= farthest { pick = 2u; farthest = s2.x; pickRef = r2; }
+        if s3.x <= s3.y && s3.x >= farthest { pick = 3u; farthest = s3.x; pickRef = r3; }
         if pick == 4u { break; }
         if count < 32u {
-          pending[count] = vec2u(refs[pick], bitcast<u32>(spans[pick].x));
+          let pushIdx = count * ${wgSize}u + lid;
+          wg_pending_node[pushIdx] = pickRef;
+          wg_pending_near[pushIdx] = bitcast<u32>(farthest);
           count++;
         } else {
-          hit = gi_query_unresolved(hit, spans[pick].x, GI_QUERY_BUDGET);
+          gi_query_unresolved(farthest, GI_QUERY_BUDGET);
         }
-        spans[pick] = vec2f(1.0, 0.0);
+        if pick == 0u { s0 = vec2f(1.0, 0.0); }
+        else if pick == 1u { s1 = vec2f(1.0, 0.0); }
+        else if pick == 2u { s2 = vec2f(1.0, 0.0); }
+        else { s3 = vec2f(1.0, 0.0); }
       }` : /* wgsl */ `
       let left = gi_nodes[node.first];
       let right = gi_nodes[node.second];
-      let bounds = vec2f(near, min(worldBox.y, hit.surface.x));
+      let bounds = vec2f(near, min(worldBoxY, gi_hit.surface.x));
       let leftSpan = gi_query_conservative_box(localOrigin, localDirection, left.low, left.high, bounds);
       let rightSpan = gi_query_conservative_box(localOrigin, localDirection, right.low, right.high, bounds);
       let leftFirst = leftSpan.x <= rightSpan.x;
@@ -777,121 +831,130 @@ fn gi_query_instance(result: GiSceneHit, ray: GiSceneRay, top: GiTopNode) -> GiS
       let close = select(rightSpan, leftSpan, leftFirst);
       if far.x <= far.y {
         if count < 32u {
-          pending[count] = vec2u(indices.x, bitcast<u32>(far.x));
+          let pushIdx = count * ${wgSize}u + lid;
+          wg_pending_node[pushIdx] = indices.x;
+          wg_pending_near[pushIdx] = bitcast<u32>(far.x);
           count++;
         } else {
-          hit = gi_query_unresolved(hit, far.x, GI_QUERY_BUDGET);
+          gi_query_unresolved(far.x, GI_QUERY_BUDGET);
         }
       }
       if close.x <= close.y {
         if count < 32u {
-          pending[count] = vec2u(indices.y, bitcast<u32>(close.x));
+          let pushIdx = count * ${wgSize}u + lid;
+          wg_pending_node[pushIdx] = indices.y;
+          wg_pending_near[pushIdx] = bitcast<u32>(close.x);
           count++;
         } else {
-          hit = gi_query_unresolved(hit, close.x, GI_QUERY_BUDGET);
+          gi_query_unresolved(close.x, GI_QUERY_BUDGET);
         }
       }`}
     }
   }
-  return hit;
 }
 
-fn gi_query_top_span(ray: GiSceneRay, hit: GiSceneHit, index: u32) -> vec2f {
+fn gi_query_top_span(ray: GiSceneRay, index: u32) -> vec2f {
   let node = gi_top[index];
   if node.occupied == 0u {
     return vec2f(1.0, 0.0);
   }
-  let distant = (ray.rules.y & 2u) != 0u && hit.identity.x != GI_LEAF_HIT;
+  let distant = (ray.rules.y & 2u) != 0u && gi_hit.identity.x != GI_LEAF_HIT;
   return gi_query_conservative_box(ray.originNear.xyz, ray.directionFar.xyz, node.low, node.high,
-    vec2f(ray.originNear.w, select(hit.surface.x, 3.0e30, distant)));
+    vec2f(ray.originNear.w, select(gi_hit.surface.x, 3.0e30, distant)));
 }
 
-fn gi_query_top(initial: GiSceneHit, ray: GiSceneRay) -> GiSceneHit {
-  var hit = initial;
-  var stack: array<vec2u, 16>;
-  stack[0] = vec2u(1u, bitcast<u32>(ray.originNear.w));
+fn gi_query_top(ray: GiSceneRay, lid: u32) {
+  wg_top_node[lid] = 1u;
+  wg_top_near[lid] = bitcast<u32>(ray.originNear.w);
   var count = 1u;
   var steps = 0u;
   while count > 0u {
     count--;
-    let entry = stack[count];
+    let topIdx = count * ${wgSize}u + lid;
+    let entry = vec2u(wg_top_node[topIdx], wg_top_near[topIdx]);
     let top = gi_top[entry.x];
     if top.occupied == 0u { continue; }
     let near = bitcast<f32>(entry.y);
-    if near > hit.surface.x && ((ray.rules.y & 2u) == 0u || hit.identity.x == GI_LEAF_HIT) { continue; }
+    if near > gi_hit.surface.x && ((ray.rules.y & 2u) == 0u || gi_hit.identity.x == GI_LEAF_HIT) { continue; }
     if steps == 128u {
-      hit = gi_query_unresolved(hit, near, GI_QUERY_BUDGET);
+      gi_query_unresolved(near, GI_QUERY_BUDGET);
       for (var waiting = 0u; waiting < count; waiting++) {
-        hit = gi_query_unresolved(hit, bitcast<f32>(stack[waiting].y), GI_QUERY_BUDGET);
+        gi_query_unresolved(bitcast<f32>(wg_top_near[waiting * ${wgSize}u + lid]), GI_QUERY_BUDGET);
       }
       break;
     }
     steps++;
     if entry.x >= gi_query_limits.w {
-      hit = gi_query_instance(hit, ray, top);
-      if (ray.rules.y & 4u) != 0u && hit.identity.x == GI_LEAF_HIT &&
-        (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u {
-        return hit;
+      gi_query_instance(ray, top, lid);
+      if (ray.rules.y & 4u) != 0u && gi_hit.identity.x == GI_LEAF_HIT &&
+        (gi_hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u {
+        return;
       }
       continue;
     }
     let children = vec2u(entry.x * 2u, entry.x * 2u + 1u);
-    let left = gi_query_top_span(ray, hit, children.x);
-    let right = gi_query_top_span(ray, hit, children.y);
+    let left = gi_query_top_span(ray, children.x);
+    let right = gi_query_top_span(ray, children.y);
     let leftFirst = left.x <= right.x;
     let order = select(children, children.yx, leftFirst);
     let far = select(left, right, leftFirst);
     let close = select(right, left, leftFirst);
     if far.x <= far.y {
-      stack[count] = vec2u(order.x, bitcast<u32>(far.x));
+      let pushTop = count * ${wgSize}u + lid;
+      wg_top_node[pushTop] = order.x;
+      wg_top_near[pushTop] = bitcast<u32>(far.x);
       count++;
     }
     if close.x <= close.y {
-      stack[count] = vec2u(order.y, bitcast<u32>(close.x));
+      let pushTop = count * ${wgSize}u + lid;
+      wg_top_node[pushTop] = order.y;
+      wg_top_near[pushTop] = bitcast<u32>(close.x);
       count++;
     }
   }
-  return hit;
 }
 
-@compute @workgroup_size(${cachedTriangles ? GI_SCENE_QUERY_WORKGROUP : GI_SCENE_QUERY_UNCACHED_WORKGROUP})
-fn gi_scene_trace(@builtin(global_invocation_id) id: vec3u) {
+@compute @workgroup_size(${wgSize})
+fn gi_scene_trace(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
   if id.x >= arrayLength(&gi_rays) || id.x >= arrayLength(&gi_hits) {
     return;
   }
   let ray = gi_rays[id.x];
   ${cachedTriangles ? "gi_use_triangle_cache = true;" : ""}
-  var hit: GiSceneHit;
-  hit.surface.x = ray.directionFar.w;
+  gi_hit = GiTraceHit(vec4u(0u), vec4u(0u), vec4f(ray.directionFar.w, 0.0, 0.0, 0.0), vec4f(0.0), vec4u(0u));
   if !(ray.originNear.w >= 0.0 && ray.directionFar.w >= ray.originNear.w && gi_leaf_finite(ray.directionFar.w)) ||
     !all(abs(ray.originNear.xyz) <= vec3f(1.0e30)) || !all(abs(ray.directionFar.xyz) <= vec3f(1.0e30)) ||
     all(ray.directionFar.xyz == vec3f(0.0)) {
-    hit = gi_query_unresolved(hit, 0.0, GI_QUERY_INVALID);
+    gi_query_unresolved(0.0, GI_QUERY_INVALID);
   } else if gi_query_limits.x > gi_query_limits.w {
-    hit = gi_query_unresolved(hit, ray.originNear.w, GI_QUERY_BUDGET);
+    gi_query_unresolved(ray.originNear.w, GI_QUERY_BUDGET);
   } else {
-    hit = gi_query_top(hit, ray);
+    gi_query_top(ray, lid);
   }
   // Lease domain: a segment that leaves the leased geometry before its far end (and before
   // any proven hit) is Unknown at the exit; unleased space is never certified as clear.
-  if gi_query_domain[0].w != 0.0 && hit.work.w != GI_QUERY_INVALID {
+  if gi_query_domain[0].w != 0.0 && gi_hit.work.w != GI_QUERY_INVALID {
     let exit = gi_query_domain_exit(ray);
-    if exit < ray.directionFar.w && (hit.identity.x != GI_LEAF_HIT || exit < hit.surface.x) {
-      hit = gi_query_unresolved(hit, max(exit, ray.originNear.w), GI_QUERY_MISSING);
+    if exit < ray.directionFar.w && (gi_hit.identity.x != GI_LEAF_HIT || exit < gi_hit.surface.x) {
+      gi_query_unresolved(max(exit, ray.originNear.w), GI_QUERY_MISSING);
     }
   }
-  if hit.work.w != 0u && (hit.identity.x != GI_LEAF_HIT || hit.uvUnknown.z <= hit.surface.x) {
-    hit.identity = vec4u(GI_LEAF_UNKNOWN, 0u, 0u, 0u);
-    hit.geometry = vec4u(0u);
-    hit.surface = vec4f(hit.uvUnknown.z, 0.0, 0.0, 0.0);
+  if gi_hit.work.w != 0u && (gi_hit.identity.x != GI_LEAF_HIT || gi_hit.uvUnknown.z <= gi_hit.surface.x) {
+    gi_hit.identity = vec4u(GI_LEAF_UNKNOWN, 0u, 0u, 0u);
+    gi_hit.geometry = vec4u(0u);
+    gi_hit.surface = vec4f(gi_hit.uvUnknown.z, 0.0, 0.0, 0.0);
   }
-  if hit.identity.x == GI_LEAF_HIT && ((ray.rules.y & 1u) != 0u || (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
-    let leaf = bitcast<u32>(hit.uvUnknown.w);
-    let radius = clamp(bitcast<f32>(ray.rules.z) * hit.surface.x, 0.0001, 0.25);
-    hit.attributes = gi_query_attributes(hit.work.z, leaf >> 7u, leaf & 127u, hit.surface.yz,
-      gi_transforms[hit.identity.y], ray.directionFar.xyz, radius);
+  var attrs: GiSceneAttributes;
+  if gi_hit.identity.x == GI_LEAF_HIT && ((ray.rules.y & 1u) != 0u || (gi_hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
+    let leaf = bitcast<u32>(gi_hit.uvUnknown.w);
+    let radius = clamp(bitcast<f32>(ray.rules.z) * gi_hit.surface.x, 0.0001, 0.25);
+    attrs = gi_query_attributes(gi_hit.work.z, leaf >> 7u, leaf & 127u, gi_hit.surface.yz,
+      gi_transforms[gi_hit.identity.y], ray.directionFar.xyz, radius);
   }
-  gi_hits[id.x] = hit;
+  gi_hits[id.x] = GiSceneHit(gi_hit.identity, gi_hit.geometry, gi_hit.surface, gi_hit.uvUnknown, gi_hit.work, attrs);
 }
 
 

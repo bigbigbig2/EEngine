@@ -1508,6 +1508,7 @@ function compileSceneGraph(
       lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
       giContactOcclusion: request.globalIllumination !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
       giWorldCandidate: frame.gi?.active === true,
+      giFade: frame.gi?.fade ?? 1,
       cameraPosition: [
         frame.camera.worldMatrix[12]!,
         frame.camera.worldMatrix[13]!,

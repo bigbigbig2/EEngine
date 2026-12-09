@@ -3032,7 +3032,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // Evaluate half-res diffuse SH with smooth geometry_normal so 2x2 bilateral upsample never
     // aliases k=0's high-frequency tangent normal map onto sibling pixels during camera motion.
     gi_diff = clamp(native_gi_eval_sh_l1(gi_probe, geometry_normal) * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
-    gi_spec = clamp(native_gi_eval_sh_l1(gi_probe, reflection) * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
+    // Exact hemisphere-radiance SH-L1 specular lookup: subtracts the uniform hemisphere cosine dipole
+    // (0.5*l0*N) before evaluating directional contrast along reflection so curved/grazing metals
+    // never suffer a fake -30%..-53% cos^2(theta) falloff while staying exact 1.0*L on white furnace.
+    let sh_r = vec4f(gi_probe.sh_r);
+    let sh_g = vec4f(gi_probe.sh_g);
+    let sh_b = vec4f(gi_probe.sh_b);
+    let base_r = sh_r.x * 2.0;
+    let base_g = sh_g.x * 2.0;
+    let base_b = sh_b.x * 2.0;
+    let dr = sh_r.yzw - sh_r.x * 0.5 * geometry_normal;
+    let dg = sh_g.yzw - sh_g.x * 0.5 * geometry_normal;
+    let db = sh_b.yzw - sh_b.x * 0.5 * geometry_normal;
+    let spec_eval = vec3f(
+      max(base_r + 3.0 * dot(dr, reflection), base_r * 0.25),
+      max(base_g + 3.0 * dot(dg, reflection), base_g * 0.25),
+      max(base_b + 3.0 * dot(db, reflection), base_b * 0.25)
+    );
+    gi_spec = clamp(spec_eval * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
   }
   let oct_g = clamp(deferred_oct_encode(geometry_normal), vec2f(-1.0), vec2f(1.0)) * 0.5 + vec2f(0.5);
   let meta_x = pack4x8unorm(vec4f(oct_g, saturate(gi_probe.visibility.a), saturate(gi_probe.visibility.g)));
@@ -3150,6 +3167,7 @@ fn deferred_sample_reflection(
   if (work_dims.x == 0u || work_dims.y == 0u) {
     return vec4f(0.0);
   }
+  let refl_tag = (deferred_refl.layout_info.x >> 16u) & 0xfffu;
   let rate_u = max(deferred_refl.layout_info.y, 1u);
   if (rate_u == 2u) {
     let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
@@ -3163,7 +3181,7 @@ fn deferred_sample_reflection(
       let ty = t >> 1u;
       let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));
       let ws = wg_refl_ws[slot];
-      if (!sssr_work_eligible(ws) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
+      if (!sssr_work_eligible_tagged(ws, refl_tag) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
         continue;
       }
       let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
@@ -3206,7 +3224,7 @@ fn deferred_sample_reflection(
     let ty = t >> 1u;
     let coord = clamp(base + vec2i(i32(tx), i32(ty)), vec2i(0), hi);
     let ws = refl_work_surface[u32(coord.y) * work_dims.x + u32(coord.x)];
-    if (!sssr_work_eligible(ws) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
+    if (!sssr_work_eligible_tagged(ws, refl_tag) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
       continue;
     }
     let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
@@ -3643,9 +3661,11 @@ fn main(
     let raw_far_fade = smoothstep(34.0, 40.0, view_depth);
     let indoor_proven = gi_valid > 0.5 && gi_sky < 0.55;
     let gi_far_fade = select(raw_far_fade, raw_far_fade * smoothstep(0.35, 0.60, gi_sky), indoor_proven);
-    let gi_weight = gi_valid * (1.0 - gi_far_fade);
+    let gi_fade_u = settings.source_payload.x >> 16u;
+    let gi_fade = select(f32(gi_fade_u) * (1.0 / 65535.0), 1.0, gi_fade_u == 0u);
+    let gi_weight = gi_valid * (1.0 - gi_far_fade) * gi_fade;
     let gi_far_sky = select(1.0, gi_sky, indoor_proven);
-    let gi_fallback_sky = mix(gi_sky, gi_far_sky, gi_far_fade);
+    let gi_fallback_sky = mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade);
     let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * HALF_GI_DECODE_SCALE;
     gi_reactive_val = NATIVE_GI_REACTIVE * half_gi.conf_reactive.y;
     ${
@@ -3687,16 +3707,16 @@ fn main(
 
     let gi_spec_conf = smoothstep(0.25, 0.70, saturate(half_gi.conf_reactive.x));
     let gi_spec_raw_vis = saturate(gi_sky) * select(1.0, gi_spec_conf, gi_valid > 0.0);
-    // Indoor deadzone: local_spec (SH-L1) already carries escaped doorway/skylight sky bounce,
-    // so only blend unoccluded outdoor sky IBL once hemisphere sky visibility reaches genuine outdoor levels.
-    let gi_spec_vis = smoothstep(0.20, 0.55, gi_spec_raw_vis) * gi_spec_raw_vis;
+    // Smoothly ramp GI specular occlusion and local SH-L1 specular with gi_fade so cold-start
+    // activation crossfades cleanly from IBL to converged GI without a single-frame dark drop.
+    let gi_spec_vis = mix(1.0, smoothstep(0.20, 0.55, gi_spec_raw_vis) * gi_spec_raw_vis, gi_fade);
     let base_spec_occ = select(
       gi_spec_vis,
       saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * (mat_roughness * mat_roughness) - 1.0)) - 1.0 + gi_spec_vis),
       gi_valid > 0.0
     );
     var environment_radiance = vec3f(0.0);
-    if (gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
+    if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
       environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
     }
     radiance = environment_radiance * gi_far_sky;
@@ -3708,6 +3728,9 @@ fn main(
         let local_spec = mix(raw_local_spec, gi_diffuse_rgb, mat_roughness * mat_roughness);
         radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance * gi_far_sky, gi_far_fade);
       }
+    }
+    if (gi_fade < 0.9999) {
+      radiance = mix(environment_radiance, radiance, gi_fade);
     }`
         : `var diffuse_direction = normal;
     ${
@@ -3761,7 +3784,7 @@ fn main(
           gi_valid > 0.0
         );
         var coat_env = vec3f(0.0);
-        if (gi_far_fade > 1.0e-4 || coat_spec_occ > 1.0e-4) {
+        if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || coat_spec_occ > 1.0e-4) {
           coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
         }
         var coat_rad = coat_env * gi_far_sky;
@@ -3772,6 +3795,9 @@ fn main(
             let coat_local = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
             coat_rad = mix(mix(coat_local, coat_env, coat_spec_occ), coat_env * gi_far_sky, gi_far_fade);
           }
+        }
+        if (gi_fade < 0.9999) {
+          coat_rad = mix(coat_env, coat_rad, gi_fade);
         }
         coat_rad_packed = deferred_pack_rgb9e5(coat_rad);`
             : `coat_rad_packed = deferred_pack_rgb9e5(sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness));`
@@ -3851,7 +3877,7 @@ fn main(
         ? `if (lighting_mode != 2u && deferred_refl.settings.y > 0.0) {
       let max_alpha = deferred_refl.settings.x;
       let refl_strength = deferred_refl.settings.y;
-      let allow_coat = ${hasCoatSssr ? "deferred_refl.layout_info.x != 0u" : "false"};
+      let allow_coat = ${hasCoatSssr ? "(deferred_refl.layout_info.x & 1u) != 0u" : "false"};
       let base_alpha = mat_roughness * mat_roughness;
       let coat_alpha = af_coat_r * af_coat_r;
       let select_coat = allow_coat && has_coat && p3_coat_factor > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
@@ -3873,20 +3899,25 @@ fn main(
         : ""
     }
     let coat_radiance = select(vec3f(0.0), deferred_unpack_rgb9e5(coat_rad_packed) * coat_fresnel_val, coat_fresnel_val > 0.0);
-    let ao_p3 = min(ao_screen, mat_occ);
+    // When GI supplies real-time ray-traced local specular/SSSR, soften screen-space AO before
+    // specular cone occlusion so metals are grounded in crevices without double-occluding reflections.
+    let ao_p3_raw = min(ao_screen, mat_occ);
+    let ao_p3 = ${gi ? "min(mix(1.0, ao_screen, saturate(bitcast<f32>(settings.source_payload.y)) * 0.5), mat_occ)" : "ao_p3_raw"};
     let n_dot_v_p3 = saturate(dot(normal, direction));
     var dfg = unpack2x16float(cached_dfg_u);
     if (!has_cached_dfg) {
       dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v_p3, mat_roughness);
     }
     // Single-call-site specular AO shared by base + optional coat avoids 2x eengine_specular_ao_cones inlining.
-    ${directionalAo ? "let bent_p3 = deferred_oct_decode(unpack2x16snorm(bent_packed));" : ""}
+    // When GI provides real-time ray-traced local specular & SSSR, use isotropic Lagarde contact grounding
+    // instead of bent-normal sky-cone clipping so off-bent-normal reflections on curved metals stay unbiased.
+    ${directionalAo && !gi ? "let bent_p3 = deferred_oct_decode(unpack2x16snorm(bent_packed));" : ""}
     var base_specular_ao = 1.0;
     let sao_iters = select(1u, 2u, ${allowCoat ? "has_coat" : "false"});
     for (var sao_i = 0u; sao_i < sao_iters; sao_i++) {
       let sao_n = select(af_coat_n, normal, sao_i == 0u);
       let sao_r = select(af_coat_r, mat_roughness, sao_i == 0u);
-      let sao_val = ${directionalAo ? "eengine_specular_ao_cones(reflect(-direction, sao_n), bent_p3, ao_p3, sao_r)" : "eengine_specular_ao_lagarde(dot(sao_n, direction), ao_p3, sao_r)"};
+      let sao_val = ${directionalAo && !gi ? "eengine_specular_ao_cones(reflect(-direction, sao_n), bent_p3, ao_p3, sao_r)" : "eengine_specular_ao_lagarde(dot(sao_n, direction), ao_p3, sao_r)"};
       if (sao_i == 0u) {
         base_specular_ao = sao_val;
       } else {
@@ -3915,7 +3946,7 @@ fn main(
       let d_p3 = unpack4x8unorm(rt0_packed).rgb;
       let mat_diff_p3 = d_p3 * d_p3;
       let af_pos = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-      let af_diff_ao = native_diffuse_multi_bounce(ao_p3, mat_diff_p3);
+      let af_diff_ao = native_diffuse_multi_bounce(ao_p3_raw, mat_diff_p3);
       direct += eval_ambient_fill_lighting(
         af_pos,
         normal,

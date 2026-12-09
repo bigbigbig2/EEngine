@@ -44,8 +44,8 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
   assert.match(shader, /let gi_weight = gi\.a \* \(1\.0 - gi_far_fade\);/);
   assert.match(shader, /result\.visibility = vec4f\(NATIVE_GI_UNRESOLVED_SKY, 0\.0, 0\.0, 0\.0\);/);
   assert.match(shader, /if !\(probe_meta\.a > 0\.0 && probe_meta\.b > 0\.0\)/);
-  assert.match(shader, /if relative > 0\.15/);
-  assert.match(shader, /if normal_dot < 0\.65/);
+  assert.match(shader, /if relative > 0\.22/);
+  assert.match(shader, /if normal_dot < 0\.70/);
   assert.equal((shader.match(/native_gi_geometry_weight\(/g) ?? []).length, 3);
   assert.doesNotMatch(shader, /relax_score/);
   assert.match(shader, /let is_tile16 = abs\(f32\(size\.x\) \* 16\.0 - dim\.x\) <= 16\.0/);

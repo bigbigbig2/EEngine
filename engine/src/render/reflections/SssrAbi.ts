@@ -35,18 +35,10 @@ export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
-struct SssrIndirectGrid {
-  x: u32,
-  y: u32,
-  z: u32,
-}
 struct SssrIndirectWork {
-  mirror_trace: SssrIndirectGrid,
-  mirror_count: u32,
-  sparse_denoise: SssrIndirectGrid,
-  active_tile_count: u32,
-  trace_rays: SssrIndirectGrid,
-  trace_count: u32,
+  mirror_args: vec4u,
+  denoise_args: vec4u,
+  trace_args: vec4u,
 }
 `;
 
@@ -67,21 +59,38 @@ struct SssrWorkSurface {
   packed_meta: u32,
 }
 
-fn sssr_pack_work_meta_traced(alpha: f32, lobe: u32, motion_valid: bool, eligible: bool, traced: bool) -> u32 {
+fn sssr_pack_work_meta_tagged(
+  alpha: f32,
+  lobe: u32,
+  motion_valid: bool,
+  eligible: bool,
+  traced: bool,
+  frame_tag: u32
+) -> u32 {
   let a16 = pack2x16float(vec2f(clamp(alpha, 0.0, 1.0), 0.0)) & 0xffffu;
   return a16 |
     ((lobe & 1u) << 16u) |
     select(0u, 0x20000u, motion_valid) |
     select(0u, 0x40000u, eligible) |
-    select(0u, 0x80000u, traced);
+    select(0u, 0x80000u, traced) |
+    ((frame_tag & 0xfffu) << 20u);
+}
+
+fn sssr_pack_work_meta_traced(alpha: f32, lobe: u32, motion_valid: bool, eligible: bool, traced: bool) -> u32 {
+  return sssr_pack_work_meta_tagged(alpha, lobe, motion_valid, eligible, traced, 0u);
 }
 
 fn sssr_pack_work_meta(alpha: f32, lobe: u32, motion_valid: bool, eligible: bool) -> u32 {
-  return sssr_pack_work_meta_traced(alpha, lobe, motion_valid, eligible, true);
+  return sssr_pack_work_meta_tagged(alpha, lobe, motion_valid, eligible, true, 0u);
 }
 
 fn sssr_work_eligible(surface: SssrWorkSurface) -> bool {
   return (surface.packed_meta & 0x40000u) != 0u;
+}
+
+fn sssr_work_eligible_tagged(surface: SssrWorkSurface, expected_tag: u32) -> bool {
+  return (surface.packed_meta & 0x40000u) != 0u &&
+    (expected_tag == 0u || ((surface.packed_meta >> 20u) == expected_tag));
 }
 
 fn sssr_work_traced(surface: SssrWorkSurface) -> bool {

@@ -1,7 +1,7 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
-import { GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_WGSL,
+import { GI_WORLD_TRACE_BATCH_WGSL, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_RAY_BYTES,
   GI_WORLD_TRACE_WORKGROUP } from "../../shaders/gi/gi_world_trace.js";
 import type { GiWorldSdf } from "./GiWorldSdf.js";
 
@@ -13,7 +13,7 @@ const pipelines = new WeakMap<GPUDevice, Promise<Pipelines>>();
 async function compile(device: GPUDevice): Promise<Pipelines> {
   let pending = pipelines.get(device);
   if (pending === undefined) {
-    const module = device.createShaderModule({ label: "GI world trace", code: GI_WORLD_TRACE_WGSL });
+    const module = device.createShaderModule({ label: "GI world trace", code: GI_WORLD_TRACE_BATCH_WGSL });
     const compileQueue = PipelineCompilationQueue.forDevice(device);
     pending = compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world trace batch", layout: "auto",
       compute: { module, entryPoint: "gi_world_trace_batch" } }), "GI/world trace batch").then((batch) => ({ batch }));

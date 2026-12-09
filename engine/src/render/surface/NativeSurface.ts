@@ -92,6 +92,7 @@ export interface NativeSurfaceFrame {
   /** 0..1 screen-AO weight on GI diffuse (settings word 5); 0 or absent = none. */
   readonly giContactOcclusion?: number;
   readonly giWorldCandidate?: boolean;
+  readonly giFade?: number;
   readonly cameraPosition: readonly [number, number, number];
   /** GPU radiometry product; COPY_SRC enables a 4-byte GPU copy into frame uniforms. */
   readonly preExposure: GPUBuffer;
@@ -1182,7 +1183,12 @@ export class NativeSurface {
       this.currentHasActiveRectAreaLights = frame.hasActiveRectAreaLights ?? true;
       this.currentMicroDispatch = frame.microDispatch;
       floats[0] = frame.mipBias ?? 0;
-      words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1);
+      const giFadeBits =
+        frame.giWorldCandidate === true
+          ? (Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535))) << 16) >>> 0
+          : 0;
+      words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
+        (Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1) | giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;

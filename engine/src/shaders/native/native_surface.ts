@@ -333,8 +333,11 @@ fn native_gi_eval_sh_l1_channel(sh: ${H4}, dir_n: ${H3}) -> ${H} {
   let q = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_n) * inv_r), ${H}(0.0));
   let p = ${H}(1.0) + ${H}(2.0) * r;
   let a = (${H}(1.0) - r) / (${H}(1.0) + r);
+  // Exact white-furnace-calibrated non-negative SH-L1 peak: matches 1.0*l0 (r=0), 2.0*l0 (r=0.5 uniform
+  // hemisphere, eliminating Geomerics +16.7% bias), and 4.0*l0 (r=1.0 directional bounce).
+  let peak = ${H}(1.0) + r + ${H}(2.0) * r * r;
   let lobe = select(${H}(0.0), exp2(p * log2(q)), q > ${H}(${qEps}));
-  return l0 * (a + ${H}(4.0) * r * lobe);
+  return l0 * (a + (peak - a) * lobe);
 }
 
 fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
@@ -351,21 +354,21 @@ fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: v
     return 0.0;
   }
   let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-  if relative > 0.15 {
+  if relative > 0.22 {
     return 0.0;
   }
   var normal_weight = 1.0;
   if has_normal {
     let normal_dot = dot(native_gi_oct_decode(probe_meta.xy), guide_normal);
-    if normal_dot < 0.65 {
+    if normal_dot < 0.70 {
       return 0.0;
     }
-    let n_taper = saturate((normal_dot - 0.65) * (1.0 / 0.35));
+    let n_taper = saturate((normal_dot - 0.70) * (1.0 / 0.30));
     let nd2 = normal_dot * normal_dot;
     normal_weight = n_taper * n_taper * nd2 * nd2;
   }
-  let d_taper = smoothstep(0.055, 0.010, relative);
-  return d_taper * exp(-relative * 28.0) * normal_weight;
+  let d_taper = smoothstep(0.14, 0.015, relative);
+  return d_taper * exp(-relative * 14.0) * normal_weight;
 }
 
 fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {

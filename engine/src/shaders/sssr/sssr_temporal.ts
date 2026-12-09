@@ -84,14 +84,28 @@ fn candidate(
   }
   let coordinate = uv * vec2f(frame.dimensions.xy) / f32(frame.work.z) - vec2f(0.5);
   let lower = vec2i(floor(coordinate));
+  let nearest = vec2i(round(coordinate));
   let exp_ratio = current_exposure[0] / max(previous_exposure[0], 1e-20);
-  for (var tap = 0u; tap < 4u; tap++) {
-    let pixel = lower + vec2i(i32(tap & 1u), i32(tap >> 1u));
+  let prev_tag = (frame.work.w >> 20u) & 0xfffu;
+  let is_full_rate = frame.work.z == 1u;
+  // Exact-texel 1-tap fast path on full-rate static/integer-aligned reprojection using round()
+  // (avoids floor() missing 50% of pixels when float32 rounds x to x - 1e-6).
+  let single_tap = is_full_rate && all(abs(coordinate - vec2f(nearest)) < vec2f(0.02));
+  let base_px = select(lower, nearest, single_tap);
+  let tap_count = select(4u, 1u, single_tap);
+  for (var tap = 0u; tap < tap_count; tap++) {
+    let pixel = base_px + vec2i(i32(tap & 1u), i32(tap >> 1u));
     if (any(pixel < vec2i(0)) || any(pixel >= vec2i(frame.work.xy))) {
       continue;
     }
+    if (is_full_rate && tap_count > 1u) {
+      let fp_pre = max(vec2f(0.0), vec2f(1.0) - abs(vec2f(pixel) - coordinate));
+      if (fp_pre.x * fp_pre.y <= 1e-4) {
+        continue;
+      }
+    }
     let old = history_surface[sssr_work_index(vec2u(pixel))];
-    if (!sssr_work_eligible(old) || old.z <= 0.0 || sssr_work_lobe(old) != curr_lobe) {
+    if (!sssr_work_eligible_tagged(old, prev_tag) || old.z <= 0.0 || sssr_work_lobe(old) != curr_lobe) {
       continue;
     }
     let old_full_px = sssr_work_pixel(old);
@@ -119,7 +133,11 @@ fn candidate(
     let previous_center = vec2f(old_full_px) + vec2f(0.5);
     let footprint = max(vec2f(0.0), vec2f(1.0) - abs(previous_center - uv * vec2f(frame.dimensions.xy)) / f32(frame.work.z));
     let depth_k = select(80.0, mix(60.0, 16.0, grazing), is_coplanar);
-    let weight = footprint.x * footprint.y * exp(-relative_error * depth_k) * pow(max(similarity, 0.0), 16.0);
+    let s1 = max(similarity, 0.0);
+    let s2 = s1 * s1;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    let weight = footprint.x * footprint.y * exp(-relative_error * depth_k) * (s8 * s8);
     result.color += color * weight;
     result.confidence += saturate(signal.a) * weight;
     result.statistics += textureLoad(history_statistics, pixel, 0) * weight;
@@ -141,7 +159,7 @@ fn main(
   @builtin(local_invocation_index) lane: u32
 ) {
   let tile_idx = group.y * groups.x + group.x;
-  if (tile_idx >= work_args.active_tile_count) {
+  if (tile_idx >= work_args.denoise_args.w) {
     return;
   }
   let packed_tile = active_tiles[tile_idx];
@@ -164,6 +182,7 @@ fn main(
   }
 
   let surface = work_surface[index];
+  let curr_tag = (frame.work.w >> 8u) & 0xfffu;
   let center_h = (local_id.y + 1u) * 10u + local_id.x + 1u;
   let current = halo_raw[center_h];
   var result = current.rgb;
@@ -172,7 +191,7 @@ fn main(
   var accepted = false;
   var reason = 1u;
 
-  if (sssr_work_eligible(surface)) {
+  if (sssr_work_eligible_tagged(surface, curr_tag)) {
     let is_traced = sssr_work_traced(surface);
     let is_mirror_deferred = is_traced && current.a < -0.5;
     let has_own_sample = is_traced && !is_mirror_deferred;
@@ -199,16 +218,24 @@ fn main(
     var conf_min = select(1.0, confidence, has_own_sample);
     var conf_max = select(0.0, confidence, has_own_sample);
 
-    // Stage 1: Single 3x3 LDS pass over traced neighbors computes moments, pre-temporal bilateral,
-    // and zero-extra-pass reconstruction for checkerboard-untraced & 2x2 mirror-deferred pixels.
+    // Stage 1: Single LDS neighborhood pass computes moments, pre-temporal bilateral, and
+    // zero-extra-pass reconstruction for checkerboard-untraced & 2x2 mirror-deferred pixels.
+    // Smooth mirror pixels (r < 0.07) only need the 4 orthogonal neighbors (checkerboard guarantees
+    // all 4 orthogonal neighbors are traced, cutting LDS/ALU taps in half on both traced & untraced mirrors).
+    let is_mirror_smooth = curr_alpha < 0.0049;
+    let mirror_fast = has_own_sample && is_mirror_smooth;
     for (var y = 0u; y < 3u; y++) {
       for (var x = 0u; x < 3u; x++) {
         if (x == 1u && y == 1u) {
           continue;
         }
+        let is_ortho = x == 1u || y == 1u;
+        if (is_mirror_smooth && !is_ortho) {
+          continue;
+        }
         let h_idx = (local_id.y + y) * 10u + local_id.x + x;
         let hs = halo_surf[h_idx];
-        if ((hs.y & 0xc0000u) != 0xc0000u || ((hs.y >> 16u) & 1u) != curr_lobe) {
+        if ((hs.y & 0xc0000u) != 0xc0000u || (curr_tag != 0u && (hs.y >> 20u) != curr_tag) || ((hs.y >> 16u) & 1u) != curr_lobe) {
           continue;
         }
         let nbr_val = halo_raw[h_idx];
@@ -224,24 +251,30 @@ fn main(
           other_total += 1.0;
           conf_min = min(conf_min, nbr_conf);
           conf_max = max(conf_max, nbr_conf);
-          let is_ortho = x == 1u || y == 1u;
-          let k_spat = select(0.25, 0.50, is_ortho);
-          let bw = k_spat * pow(max(n_dot, 0.0), 16.0) * exp(-a_diff * 14.0);
-          nbr_filt_rgb += nbr_val.rgb * bw;
-          nbr_filt_conf += nbr_conf * bw;
-          nbr_filt_w += bw;
-          if (!has_own_sample) {
-            if (bw > best_nbr_w) {
-              best_nbr_w = bw;
-              best_nbr_off = vec2i(i32(x) - 1, i32(y) - 1);
-            }
-            if (is_ortho) {
-              ortho_rgb += nbr_val.rgb * bw;
-              ortho_conf += nbr_conf * bw;
-              ortho_w += bw;
-              if (bw > ortho_best_w) {
-                ortho_best_w = bw;
-                ortho_best_off = vec2i(i32(x) - 1, i32(y) - 1);
+          if (!mirror_fast) {
+            let k_spat = select(0.25, 0.50, is_ortho);
+            // Replace 2 SFU transcendentals (pow + exp) per tap with 4 squarings + rational decay.
+            let nd1 = max(n_dot, 0.0);
+            let nd2 = nd1 * nd1;
+            let nd4 = nd2 * nd2;
+            let nd8 = nd4 * nd4;
+            let bw = k_spat * (nd8 * nd8) / (1.0 + a_diff * 14.0);
+            nbr_filt_rgb += nbr_val.rgb * bw;
+            nbr_filt_conf += nbr_conf * bw;
+            nbr_filt_w += bw;
+            if (!has_own_sample) {
+              if (bw > best_nbr_w) {
+                best_nbr_w = bw;
+                best_nbr_off = vec2i(i32(x) - 1, i32(y) - 1);
+              }
+              if (is_ortho) {
+                ortho_rgb += nbr_val.rgb * bw;
+                ortho_conf += nbr_conf * bw;
+                ortho_w += bw;
+                if (bw > ortho_best_w) {
+                  ortho_best_w = bw;
+                  ortho_best_off = vec2i(i32(x) - 1, i32(y) - 1);
+                }
               }
             }
           }
@@ -321,7 +354,11 @@ fn main(
       let surface_uv = uv - reproj.motion;
       let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
       var hit_history: Candidate;
-      if (ray_dist >= 0.0 && curr_alpha < 0.04) {
+      // Only perform virtual-reflection parallax reprojection when the pixel has actual camera/surface
+      // motion (> 0.15 px); on static frames virtual hit_uv equals surface_uv physically (avoiding
+      // TAA jitter on previous_view_projection falsely triggering a redundant 4-tap gather).
+      let has_motion = any(abs(reproj.motion) * vec2f(frame.dimensions.xy) > vec2f(0.15));
+      if (has_motion && ray_dist >= 0.0 && curr_alpha < 0.04) {
         var view_ray = view_pos;
         let length_surface = length(view_ray);
         view_ray *= (length_surface + ray_dist) / max(length_surface, 1e-20);
@@ -331,7 +368,10 @@ fn main(
         if (v_clip.w > 0.05) {
           let v_ndc = v_clip.xy / v_clip.w;
           let hit_uv = v_ndc * vec2f(0.5, -0.5) + vec2f(0.5);
-          hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
+          // Skip redundant 2nd candidate() gather when static/slow motion puts virtual hit at surface_uv.
+          if (any(abs(hit_uv - surface_uv) * vec2f(frame.work.xy) > vec2f(0.25))) {
+            hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth, grazing);
+          }
         }
       }
       var selected = surface_history;
@@ -359,8 +399,10 @@ fn main(
         var clipped_conf = select(selected.confidence, clamp(selected.confidence, c_lo, c_hi), total > 0.0);
         let sel_max = max(selected.color.r, max(selected.color.g, selected.color.b));
         let clip_max = max(clipped.r, max(clipped.g, clipped.b));
-        if (sel_max > 1e-4 && clip_max < sel_max) {
-          clipped_conf *= clip_max / sel_max;
+        // Only dampen confidence on severe bright-outlier firefly clips (>2x), preserving steady
+        // confidence accumulation on sparse-hit glossy epoxy floors.
+        if (sel_max > 1e-4 && clip_max < sel_max * 0.5) {
+          clipped_conf *= max(clip_max / sel_max, 0.35);
         }
         result = mix(cur_rgb, clipped, history_weight);
         confidence = mix(confidence, clipped_conf, history_weight);
@@ -375,7 +417,7 @@ fn main(
     }
   }
 
-  textureStore(out_radiance, pixel, vec4f(clamp(result, vec3f(-65504.0), vec3f(65504.0)), confidence));
+  textureStore(out_radiance, pixel, vec4f(clamp(result, vec3f(0.0), vec3f(65504.0)), confidence));
   textureStore(out_statistics, pixel, stats);
   if (frame.state.w == 2u) {
     debug_values[index] = select(0.0, 1.0, accepted);

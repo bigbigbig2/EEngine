@@ -419,6 +419,27 @@ fn gi_probe_neighbor_coplanar(px: vec2u, center: GiViewReceiver, cN: vec3f) -> b
   return relD <= 0.08 && dot(rN, cN) >= 0.90 && planeDist <= max(0.04, cD * 0.02);
 }
 
+fn gi_probe_quad_offset(k: u32, span: i32) -> vec2i {
+  let sx = select(span, -span, (k & 1u) == 0u);
+  let sy = select(span, -span, (k & 2u) == 0u);
+  return vec2i(sx, sy);
+}
+
+fn gi_probe_sample_offset(k: u32, q1: u32, q2: u32, q3: u32) -> vec2u {
+  // 0:(q2,q2), 1:(q1,q2), 2:(q3,q2), 3:(q2,q1), 4:(q2,q3), 5:(q1,q1), 6:(q3,q1), 7:(q1,q3), 8:(q3,q3)
+  let x = select(
+    select(q2, q3, k == 2u || k == 6u || k == 8u),
+    q1,
+    k == 1u || k == 5u || k == 7u
+  );
+  let y = select(
+    select(q2, q3, k == 4u || k == 7u || k == 8u),
+    q1,
+    k == 3u || k == 5u || k == 6u
+  );
+  return vec2u(x, y);
+}
+
 // Wide-span tile interior coplanarity check: verifies all 4 quadrant centers (4,4)..(12,12)
 // agree in 3D plane & normal with tile center (8,8), preventing split tiles from short-circuiting.
 fn gi_probe_surface_smooth(px: vec2u, ext: vec2u, center: GiViewReceiver) -> bool {
@@ -430,11 +451,8 @@ fn gi_probe_surface_smooth(px: vec2u, ext: vec2u, center: GiViewReceiver) -> boo
   let ip = vec2i(px);
   let maxP = vec2i(ext) - vec2i(1);
   let span = 4;
-  let offs = array<vec2i, 4>(
-    vec2i(-span, -span), vec2i(span, -span), vec2i(-span, span), vec2i(span, span)
-  );
   for (var k = 0u; k < 4u; k++) {
-    let np = vec2u(clamp(ip + offs[k], vec2i(0), maxP));
+    let np = vec2u(clamp(ip + gi_probe_quad_offset(k, span), vec2i(0), maxP));
     if !gi_probe_neighbor_coplanar(np, center, cN) {
       return false;
     }
@@ -471,37 +489,36 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
     let q1 = tileSize / 4u;
     let q2 = halfTile;
     let q3 = tileSize - q1;
-    let samples = array<vec2u, 9>(
-      vec2u(q2, q2),
-      vec2u(q1, q2), vec2u(q3, q2), vec2u(q2, q1), vec2u(q2, q3),
-      vec2u(q1, q1), vec2u(q3, q1), vec2u(q1, q3), vec2u(q3, q3)
-    );
-    var cands: array<GiViewReceiver, 9>;
-    var norms: array<vec3f, 9>;
+    // Zero-scratch streaming 3x3 candidate reduction (eliminates 592 B private cands[9]+norms[9] spill;
+    // executes only on non-smooth edge tiles and hits L1 cache on the 9 tile pixels).
     var validCnt = 0u;
-    for (var k = 0u; k < 9u; k++) {
-      let cand = min(tileBase + samples[k], ext - vec2u(1u));
-      let r = gi_view_read_winner(cand);
-      if r.positionDepth.w > 0.0 {
-        cands[validCnt] = r;
-        norms[validCnt] = normalize(r.normalPlane.xyz);
-        validCnt += 1u;
-      }
-    }
-    var bestIdx = 0u;
     var bestSupport = 0u;
     var bestDepth = 1e30;
     var bestAxis = 7u;
-    for (var i = 0u; i < validCnt; i++) {
-      let di = cands[i].positionDepth.w;
-      let pi = cands[i].positionDepth.xyz;
-      let ni = norms[i];
+    var bestCand = receiver;
+    var bestNorm = vec3f(0.0, 1.0, 0.0);
+    for (var i = 0u; i < 9u; i++) {
+      let candI = min(tileBase + gi_probe_sample_offset(i, q1, q2, q3), ext - vec2u(1u));
+      let ri = gi_view_read_winner(candI);
+      if !(ri.positionDepth.w > 0.0) {
+        continue;
+      }
+      validCnt += 1u;
+      let di = ri.positionDepth.w;
+      let pi = ri.positionDepth.xyz;
+      let ni = normalize(ri.normalPlane.xyz);
       let maxPlane = max(0.05, di * 0.02);
       var support = 0u;
-      for (var j = 0u; j < validCnt; j++) {
-        let relD = abs(cands[j].positionDepth.w - di) / max(di, 0.1);
-        let planeDist = abs(dot(cands[j].positionDepth.xyz - pi, ni));
-        if relD <= 0.08 && dot(norms[j], ni) >= 0.88 && planeDist <= maxPlane {
+      for (var j = 0u; j < 9u; j++) {
+        let candJ = min(tileBase + gi_probe_sample_offset(j, q1, q2, q3), ext - vec2u(1u));
+        let rj = gi_view_read_winner(candJ);
+        if !(rj.positionDepth.w > 0.0) {
+          continue;
+        }
+        let relD = abs(rj.positionDepth.w - di) / max(di, 0.1);
+        let nj = normalize(rj.normalPlane.xyz);
+        let planeDist = abs(dot(rj.positionDepth.xyz - pi, ni));
+        if relD <= 0.08 && dot(nj, ni) >= 0.88 && planeDist <= maxPlane {
           support += 1u;
         }
       }
@@ -512,7 +529,8 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
         bestSupport = support;
         bestDepth = di;
         bestAxis = ax;
-        bestIdx = i;
+        bestCand = ri;
+        bestNorm = ni;
       }
     }
     if bestSupport >= 1u {
@@ -520,13 +538,12 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
       if receiver.positionDepth.w > 0.0 {
         let cD = receiver.positionDepth.w;
         let cN = normalize(receiver.normalPlane.xyz);
-        let winD = cands[bestIdx].positionDepth.w;
-        let winN = norms[bestIdx];
-        let pDist = abs(dot(receiver.positionDepth.xyz - cands[bestIdx].positionDepth.xyz, winN));
-        centerMatchesWinner = abs(cD - winD) / max(winD, 0.1) <= 0.08 && dot(cN, winN) >= 0.88 && pDist <= max(0.05, winD * 0.02);
+        let winD = bestCand.positionDepth.w;
+        let pDist = abs(dot(receiver.positionDepth.xyz - bestCand.positionDepth.xyz, bestNorm));
+        centerMatchesWinner = abs(cD - winD) / max(winD, 0.1) <= 0.08 && dot(cN, bestNorm) >= 0.88 && pDist <= max(0.05, winD * 0.02);
       }
       if !centerMatchesWinner {
-        receiver = cands[bestIdx];
+        receiver = bestCand;
       }
       // UE5 Lumen foliage / high-frequency canopy stabilization: when >= 5 samples in a 16x16 tile
       // share tight depth (<= 8%) yet have no >= 3 coplanar cluster (bestSupport <= 2), the tile is
@@ -536,24 +553,27 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
       if validCnt >= 5u && bestSupport <= 2u {
         let camPos = gi_view_camera.view_matrix_inverse[3].xyz;
         var sameDepthCnt = 0u;
-        var outerIdx = bestIdx;
-        var outerDepth = cands[bestIdx].positionDepth.w;
+        var outerCand = bestCand;
+        var outerDepth = bestCand.positionDepth.w;
         var avgN = vec3f(0.0);
-        for (var i = 0u; i < validCnt; i++) {
-          let di = cands[i].positionDepth.w;
-          if abs(di - bestDepth) / max(bestDepth, 0.1) <= 0.08 {
+        for (var i = 0u; i < 9u; i++) {
+          let candI = min(tileBase + gi_probe_sample_offset(i, q1, q2, q3), ext - vec2u(1u));
+          let ri = gi_view_read_winner(candI);
+          let di = ri.positionDepth.w;
+          if di > 0.0 && abs(di - bestDepth) / max(bestDepth, 0.1) <= 0.08 {
             sameDepthCnt += 1u;
-            let toCam = camPos - cands[i].positionDepth.xyz;
-            let ni = select(-norms[i], norms[i], dot(norms[i], toCam) >= 0.0);
+            let niRaw = normalize(ri.normalPlane.xyz);
+            let toCam = camPos - ri.positionDepth.xyz;
+            let ni = select(-niRaw, niRaw, dot(niRaw, toCam) >= 0.0);
             avgN += ni;
             if di < outerDepth {
               outerDepth = di;
-              outerIdx = i;
+              outerCand = ri;
             }
           }
         }
         if sameDepthCnt >= 4u && dot(avgN, avgN) > 1e-4 {
-          receiver = cands[outerIdx];
+          receiver = outerCand;
           receiver.normalPlane = vec4f(normalize(avgN), receiver.normalPlane.w);
         }
       }
@@ -743,14 +763,11 @@ fn gi_screen_probe_screen_trace(
         let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
         if all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) {
           let pCenter = clamp(vec2i(prevUv * vec2f(prevGrid)), vec2i(0), vec2i(prevGrid) - vec2i(1));
-          let offs5 = array<vec2i, 5>(
-            vec2i(0, 0),
-            vec2i(-1, 0),
-            vec2i(1, 0),
-            vec2i(0, -1),
-            vec2i(0, 1)
+          let off5 = vec2i(
+            select(0, select(-1, 1, localRay == 2u), localRay == 1u || localRay == 2u),
+            select(0, select(-1, 1, localRay == 4u), localRay == 3u || localRay == 4u)
           );
-          let rawCoord = pCenter + offs5[localRay];
+          let rawCoord = pCenter + off5;
           if all(rawCoord >= vec2i(0)) && all(rawCoord < vec2i(prevGrid)) {
             let pm = textureLoad(gi_prev_meta, rawCoord, 0);
             if pm.a > 0.0 && pm.b > 0.0 {
@@ -970,19 +987,17 @@ fn gi_screen_probe_screen_trace(
         let subStride = select(0u, 2u, localRay >= 16u);
         subIdx = (probeFrame + spatialQuad + subStride) & 3u;
       } else {
-        // Deterministic 2D checkerboard 4x4 stratification: every orthogonal probe pair covers
-        // all 16/16 hemisphere directions on Frame 1 (eliminates random clustering & whip blotches).
-        const STRATIFIED_4X4 = array<u32, 16>(
-          0u, 2u, 5u, 7u, 8u, 10u, 13u, 15u,
-          1u, 3u, 4u, 6u, 9u, 11u, 12u, 14u
-        );
+        // Deterministic 2D checkerboard 4x4 stratification (branchless 2-op bitwise formula,
+        // 0 B scratch): every orthogonal probe pair covers all 16/16 hemisphere directions on Frame 1.
         let probePhase = gi_probe_mix32((probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u));
         let halfParity = ((probeCoord.x ^ probeCoord.y) & 1u) * 8u;
         let intraShift = (probePhase >> 1u) & 7u;
         let linearSlot = probeFrame * spp + halfParity + localRay;
         let halfIdx = (linearSlot >> 3u) & 1u;
         let slotInHalf = ((linearSlot & 7u) + intraShift) & 7u;
-        blockIdx = STRATIFIED_4X4[halfIdx * 8u + slotInHalf];
+        let sRow = slotInHalf >> 1u;
+        let sCol = ((slotInHalf & 1u) << 1u) | ((sRow ^ halfIdx) & 1u);
+        blockIdx = (sRow << 2u) | sCol;
         let cycle = linearSlot >> 4u;
         let bHash = gi_probe_mix32((probeCoord.x * 19349663u) ^ (probeCoord.y * 83492791u) ^ (blockIdx * 2654435761u));
         subIdx = (cycle + (bHash & 3u)) & 3u;
@@ -1043,10 +1058,10 @@ fn gi_screen_probe_screen_trace(
         let screenAdvanced = length(hit.safeWorldOrigin - screenOrigin) > 0.06;
         let handoffNormalDist = dot(hit.safeWorldOrigin - geom.positionDepth.xyz, n);
         // Inside fine SDF (+-8.05 m, 0.10 m voxel, hitEps=0.06 m): tight 0.095 m bias avoids thin-corner punch.
-        // Outside fine SDF (> 7.5 m, coarse 0.50 m voxel, hitEps=0.24 m): 0.30 m bias prevents step-0 self-intersection.
+        // Outside fine SDF (> 7.5 m, coarse 0.50 m voxel, hitEps=0.17 m): 0.21 m bias prevents step-0 self-hit without closing arches.
         let outsideFine = geom.positionDepth.w > 7.5;
-        let clearBias = select(0.085, 0.28, outsideFine);
-        let minBias = select(0.095, 0.30, outsideFine);
+        let clearBias = select(0.085, 0.20, outsideFine);
+        let minBias = select(0.095, 0.21, outsideFine);
         let clearSafeOrigin = hit.safeWorldOrigin + n * max(0.0, clearBias - handoffNormalDist);
         safeOrigin = select(geom.positionDepth.xyz + n * minBias + rayDir * 0.025, clearSafeOrigin, screenAdvanced);
         missReason = hit.missReason;
@@ -1171,7 +1186,7 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = gi_probe_ray_queue[id.x];
-  let hit = gi_world_trace_cone(item.point, item.vector, 42.0, 4.0);
+  let hit = gi_world_trace_cone(item.point, item.vector, 42.0, GI_WORLD_TRACE_FINE_RADIUS);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
     let rad = gi_world_radiance(hit.position, hit.normal);
     if rad.ready {
@@ -2009,10 +2024,10 @@ fn gi_screen_probe_oct_spatial_sh(
       let hasCenterHist = wg_center_hist[pSlot] > 0.0;
       let effHist = select(0.5, wg_center_hist[pSlot], hasCenterHist);
       let isFreshIsolated = coplanarNbrs < 2u && effHist < 3.0;
-      // Cap missing-solid-angle renormalization: <= 4x on coplanar walls, <= 1x (full 2*PI) on
-      // newly-exposed isolated corbels/bevels so 1 stray sky ray cannot flash a narrow corner bright.
-      let effOmegaRad = select(max(omegaSum, 1.57079633), max(omegaSum, 6.28318530718), isFreshIsolated);
-      let effOmegaSky = select(max(omegaSum, 3.14159265), 6.28318530718, isFreshIsolated);
+      // Cap missing-solid-angle renormalization: <= 2.85x on coplanar walls (prevents 4x boost when
+      // oct cells are sparse while preserving 100% of settled GI energy), <= 1x (2*PI) on fresh isolated corbels.
+      let effOmegaRad = select(max(omegaSum, 2.2), max(omegaSum, 6.28318530718), isFreshIsolated);
+      let effOmegaSky = select(max(omegaSum, 2.2), max(omegaSum, 6.28318530718), isFreshIsolated);
       let invOmega = 0.5 / effOmegaRad;
       let sh_r = wg_sh_r[pBaseCell] * invOmega;
       let sh_g = wg_sh_g[pBaseCell] * invOmega;

@@ -459,12 +459,13 @@ export class GiWorldSdf {
         for (const lease of generation.leases) {
           let activeMask = "";
           for (const [local, demand] of lease.cut.assets.entries()) {
-            if (demand.active && demand.domain === null) {
+            if (demand.active) {
               activeMask += `${local},`;
             }
           }
           nextKeyParts.push(`${lease.productTableSlot}:${lease.productGeneration}:${lease.assetReferenceBegin}:[${activeMask}]`);
         }
+        nextKeyParts.push(`tier:${generation.tier}`);
         const nextKey = nextKeyParts.join("|");
         const nextRevision = generation.source.currentContentRevision;
         if (this.directory !== null && this.directoryKey === nextKey) {
@@ -488,7 +489,14 @@ export class GiWorldSdf {
             96 * 1024 * 1024,
             Math.floor(this.device.limits.maxStorageBufferBindingSize * 0.75)
           );
-          this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, maxDirectoryBytes, undefined, this.accounting).then((directory) => {
+          this.directoryPending = giBuildWorldSdfAssetDirectory(
+            this.device,
+            paired,
+            maxDirectoryBytes,
+            undefined,
+            this.accounting,
+            generation.tier === "coarse"
+          ).then((directory) => {
             if (this.stopped) {
               directory.destroy();
               return;
