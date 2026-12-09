@@ -215,5 +215,30 @@
   "smoke": [
     "pillars-close",
     "g-hall-to-gallery"
+  ],
+  "counterfactuals": [
+    {
+      "id": "filter-point",
+      "vsm": {
+        "filterMode": "point"
+      },
+      "owners": [
+        "vsm/filter"
+      ],
+      "minPx": 20,
+      "settleFrames": 24
+    },
+    {
+      "id": "bias-zero",
+      "vsm": {
+        "depthBiasTexels": 0,
+        "angularBiasTexels": 0
+      },
+      "owners": [
+        "vsm/depth-content"
+      ],
+      "minPx": 20,
+      "settleFrames": 24
+    }
   ]
 }

@@ -44,7 +44,7 @@ import {
   type Vec3Tuple
 } from "./ScenePresetV2.js";
 
-import { EcpAuditReadback, ECP_AOV_CHANNELS } from "./EcpAuditReadback.js";
+import { EcpAuditReadback, ECP_AOV_CHANNELS, ECP_PRODUCT_CATALOG } from "./EcpAuditReadback.js";
 
 export const ECP_PROTOCOL_VERSION = "2.0.0";
 
@@ -2105,7 +2105,7 @@ export class EngineAgentBridge {
         return this.auditReadback.captureAovChannels(renderer, this.requireCamera(), args);
       }
       case "list_aov_channels": {
-        return { channels: ECP_AOV_CHANNELS };
+        return { channels: ECP_AOV_CHANNELS, catalog: ECP_PRODUCT_CATALOG };
       }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);

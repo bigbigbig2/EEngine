@@ -11,7 +11,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
-import { REPO_ROOT, captureChannel, exportSceneForOracle, openSession, pick } from "./browser/session.mjs";
+import { REPO_ROOT, captureChannel, captureChannels, exportSceneForOracle, openSession, pick } from "./browser/session.mjs";
+import { attributeSunShadow, counterfactualAgreement, decodeProbe, recompositionGate } from "./attribution/sun-shadow.mjs";
 import { detectLeaks } from "./detectors/leak.mjs";
 import { detectNumeric } from "./detectors/numeric.mjs";
 import { detectShadowEdges } from "./detectors/shadow-edge.mjs";
@@ -54,7 +55,9 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
     const t0 = Date.now();
     const resolvedPose = await adapter.setPose(session, pose);
     await adapter.step(session, settle);
-    return [await analyzeCapture(session, caseDef, pose.id, outDir, { requestedPose: pose, resolvedPose, driveMs: Date.now() - t0 })];
+    const base = await analyzeCapture(session, caseDef, pose.id, outDir, { requestedPose: pose, resolvedPose, driveMs: Date.now() - t0 });
+    await runCounterfactuals(session, adapter, caseDef, pose, base, settle);
+    return [base];
   }
   const results = [];
   const captures = [...(pose.capture ?? [pose.frames ?? 30])].sort((a, b) => a - b);
@@ -86,6 +89,11 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
       const settled = await analyzeCapture(session, caseDef, `${pose.id}@f${at}-settled`, outDir, { requestedPose: pose, frame: at, settledOf: live.id });
       live.lag = classifyLag(live, settled);
       settled.lag = live.lag;
+      // Counterfactual for lag owners: the frozen settle removes exactly the update latency.
+      if (live._data?.attribution && settled._data?.engine) {
+        const owners = ["vsm/page-not-ready", "vsm/coarse-fallback", "vsm/level-fallback"];
+        live.counterfactuals = [{ id: "settle", ...counterfactualAgreement({ base: live._data.attribution, cfEngine: settled._data.engine, truth: live._data.truth, evalMask: live._data.evalMask, owners }) }];
+      }
       results.push(settled);
     }
   }
@@ -102,16 +110,63 @@ function classifyLag(live, settled) {
   return out;
 }
 
+/**
+ * Static-pose counterfactuals: remove one suspected cause (e.g. filterMode point), settle, recapture the
+ * production sun_shadow, and measure how many pixels attributed to that cause become correct. Restores the
+ * original settings afterwards. Skipped when the base attribution names fewer than `minPx` such pixels.
+ */
+async function runCounterfactuals(session, adapter, caseDef, pose, base, settle) {
+  // Counterfactuals validate attribution; they are not gates, so the smoke tier skips them (time budget).
+  if (caseDef.skipCounterfactuals) return;
+  const specs = pose.counterfactuals ?? caseDef.counterfactuals ?? [];
+  const attribution = base._data?.attribution;
+  if (!attribution || specs.length === 0) return;
+  base.counterfactuals = [];
+  for (const spec of specs) {
+    const attributed = spec.owners.reduce((s, o) => s + (attribution.pose.owners[o] ?? 0), 0);
+    if (attributed < (spec.minPx ?? 20)) {
+      base.counterfactuals.push({ id: spec.id, owners: spec.owners, attributedPx: attributed, skipped: "too few attributed pixels" });
+      continue;
+    }
+    let previous;
+    try {
+      previous = await session.page.evaluate((patch) => {
+        const r = globalThis.__EENGINE_ECP__.renderer;
+        const prev = {};
+        for (const k of Object.keys(patch)) prev[k] = r.vsmSettings[k];
+        r.setVsmSettings(patch);
+        return prev;
+      }, spec.vsm);
+    } catch (error) {
+      base.counterfactuals.push({ id: spec.id, owners: spec.owners, invalid: `setting rejected: ${String(error.message ?? error).split("\n")[0]}` });
+      continue;
+    }
+    try {
+      await adapter.step(session, spec.settleFrames ?? 24, 0); // dt = 0: same geometry/dynamics as the base capture
+      const cf = await captureChannel(session, "sun_shadow");
+      if (!cf.available) {
+        base.counterfactuals.push({ id: spec.id, owners: spec.owners, invalid: cf.reason });
+        continue;
+      }
+      base.counterfactuals.push({ id: spec.id, patch: spec.vsm, ...counterfactualAgreement({ base: attribution, cfEngine: pick(cf, [0]), truth: base._data.truth, evalMask: base._data.evalMask, owners: spec.owners }) });
+    } finally {
+      await session.page.evaluate((prev) => globalThis.__EENGINE_ECP__.renderer.setVsmSettings(prev), previous);
+      await adapter.step(session, spec.settleFrames ?? 24, 0); // dt = 0: same geometry/dynamics as the base capture
+    }
+  }
+}
+
 async function analyzeCapture(session, caseDef, id, outDir, meta) {
   const t0 = Date.now();
   const pose = { id };
   const health = await session.ecp("session", "health").catch((e) => ({ error: String(e.message ?? e) }));
-  const channels = {
-    sun_shadow: await captureChannel(session, "sun_shadow"),
-    depth_linear: await captureChannel(session, "depth_linear"),
-    geo_normal: await captureChannel(session, "geo_normal"),
-    linear_hdr: await captureChannel(session, "linear_hdr")
+  // Unit-range products travel as float16 (|err| <= 5e-4 << 1/255 gates); depth, HDR and the probe stay exact.
+  const captured = {
+    ...(await captureChannels(session, ["sun_shadow", "geo_normal"], { float32: false })),
+    ...(await captureChannels(session, ["depth_linear", "linear_hdr", "sun_shadow_probe"]))
   };
+  const probeCh = captured.sun_shadow_probe;
+  const channels = { sun_shadow: captured.sun_shadow, depth_linear: captured.depth_linear, geo_normal: captured.geo_normal, linear_hdr: captured.linear_hdr };
   const scene = await exportSceneForOracle(session);
   const captureMs = Date.now() - t0;
 
@@ -145,6 +200,24 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   const edge = detectShadowEdges({ surface, truth: oracle.truth, engine }, caseDef.detectors?.["shadow-edge"] ?? {});
   const leak = detectLeaks({ surface, truth: oracle.truth, engine, dTruth: edge.maps.dTruth }, caseDef.detectors?.leak ?? {});
   const numeric = detectNumeric({ width, height, hdr }, caseDef.detectors?.numeric ?? {});
+  // D2: decompose the production sun-shadow mask and attribute every disagreement to its first wrong stage.
+  let attribution = null;
+  if (!probeCh.available) {
+    result.attribution = { status: "INVALID", reason: probeCh.reason };
+  } else if (probeCh.width !== width || probeCh.height !== height) {
+    result.attribution = { status: "INVALID", reason: `probe ${probeCh.width}x${probeCh.height} != ${width}x${height}` };
+  } else {
+    const probe = decodeProbe(probeCh.words, width, height);
+    const gate = recompositionGate(probe, engine, surface.evalMask);
+    const edgeAndLeak = [...edge.findings.slice(0, 6), ...leak.findings.slice(0, 10)];
+    attribution = attributeSunShadow({ surface, truth: oracle.truth, engine, probe, findings: edgeAndLeak });
+    result.attribution = gate.pass
+      ? { status: "VALID", gate, pose: attribution.pose, direction: attribution.direction, vsmStatus: attribution.vsmStatus, filter: probeCh.probe?.vsmFilter, bendSss: probeCh.probe?.bendSss }
+      : { status: "INVALID", reason: "recomposition gate failed: probe does not reproduce the production mask", gate };
+    if (!gate.pass) attribution = null;
+    else edgeAndLeak.forEach((f, k) => { f.attribution = attribution.perFinding[k]; });
+  }
+  Object.defineProperty(result, "_data", { enumerable: false, value: { engine, truth: oracle.truth, evalMask: surface.evalMask, attribution } });
   let evalPx = 0;
   for (const v of surface.evalMask) evalPx += v;
   result.analysisMs = Date.now() - t1;
@@ -167,16 +240,21 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   result.invalidReasons = invalidReasons;
   result.verdict = verdict;
 
-  const panels = buildPanels({ width, height, hdr, engine, truth: oracle.truth, surface, maps: { ...leak.maps, truthEdge: edge.maps.truthEdge, engineEdge: edge.maps.engineEdge } });
-  const ovName = `${pose.id}-overview.png`;
-  writeOverview(join(outDir, ovName), panels, width, height);
-  result.overview = ovName;
+  const panels = buildPanels({ width, height, hdr, engine, truth: oracle.truth, surface, maps: { ...leak.maps, truthEdge: edge.maps.truthEdge, engineEdge: edge.maps.engineEdge }, ownerMap: attribution?.ownerMap });
   const findings = [
     ...edge.findings.slice(0, 6),
     ...leak.findings.filter((f) => f.kind === "light-leak").slice(0, 6),
     ...leak.findings.filter((f) => f.kind === "false-shadow").slice(0, 4),
     ...numeric.findings.slice(0, 4)
   ];
+  // Smoke tier: images only for poses that do not PASS (gate evidence); findings are still listed.
+  if (caseDef.lightArtifacts && verdict.status === "PASS") {
+    result.findings = findings.map((f) => ({ ...f }));
+    return result;
+  }
+  const ovName = `${pose.id}-overview.png`;
+  writeOverview(join(outDir, ovName), panels, width, height);
+  result.overview = ovName;
   result.findings = findings.map((f, k) => {
     const crop = `${pose.id}-${String(k).padStart(2, "0")}-${f.kind}.png`;
     const window = writeCrop(join(outDir, crop), panels, width, height, f.bbox);
@@ -201,6 +279,8 @@ async function runCase(session, caseId, args) {
   if (args.smoke && !caseDef.smoke) throw new Error(`${caseId} declares no smoke pose subset`);
   const poses = caseDef.poses.filter((p) => !selected || selected.includes(p.id));
   const settle = args.settle ?? caseDef.settleFrames ?? 96;
+  caseDef.skipCounterfactuals = args.smoke;
+  caseDef.lightArtifacts = args.smoke;
   const outDir = resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-${stamp()}`);
   mkdirSync(outDir, { recursive: true });
 
@@ -230,10 +310,29 @@ async function runCase(session, caseId, args) {
   ledger.run.wallMs = Date.now() - t0;
   ledger.verdict = combine(ledger.poses.map((p) => p.verdict.status));
   ledger.seeds = seedSummary(caseDef, ledger);
+  ledger.attribution = attributionSummary(ledger);
   writeReport(outDir, ledger);
   writeFileSync(resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-latest.json`), JSON.stringify({ dir: outDir, verdict: ledger.verdict, at: ledger.run.startedAt }, null, 2));
-  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds });
-  return { caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html") };
+  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution });
+  return { caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution };
+}
+
+/** Case-level evidence quality and attribution correctness: recomposition gate and pooled counterfactuals. */
+function attributionSummary(ledger) {
+  const withProbe = ledger.poses.filter((p) => p.attribution);
+  const gateFail = withProbe.filter((p) => p.attribution.status !== "VALID").map((p) => ({ id: p.id, reason: p.attribution.reason, gate: p.attribution.gate }));
+  const pooled = {};
+  for (const p of ledger.poses) {
+    for (const c of p.counterfactuals ?? []) {
+      if (c.skipped || c.invalid || !c.attributedPx) continue;
+      pooled[c.id] ??= { attributedPx: 0, fixedPx: 0, poses: 0 };
+      pooled[c.id].attributedPx += c.attributedPx;
+      pooled[c.id].fixedPx += c.fixedPx;
+      pooled[c.id].poses++;
+    }
+  }
+  for (const v of Object.values(pooled)) v.agreement = Math.round((v.fixedPx / v.attributedPx) * 10000) / 10000;
+  return { posesWithProbe: withProbe.length, gatePass: withProbe.length - gateFail.length, gateFail, counterfactuals: pooled };
 }
 
 async function main() {

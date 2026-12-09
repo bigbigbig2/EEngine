@@ -16,7 +16,9 @@ verifies:
 ## 状态（2026-12-09）
 
 - 设计已于 2026-12-09 经用户审阅批准，工作直接在 `master` 上进行，不另开分支。
-- **D1 已闭合（2026-12-09）。** 集中验收 1–4 全部满足：S1 由用户目视确认；S3 经用户批准移交 D4。下一张卡 D2 尚未开工，需要用户授权。
+- **D1 已闭合（2026-12-09）。** 集中验收 1–4 全部满足：S1 由用户目视确认；S3 经用户批准移交 D4。
+- **D2 已闭合（2026-12-09）。** 验收 1、2、3、5 全部满足；第 4 项中，冻结补帧的反事实（0.935）和合成靶场上的滤波反事实（0.96）达标，gi-lab 上的滤波反事实只有 0.63，经用户决定标为待定后闭合（见[待验证问题](#待验证问题)）。阴影阈值口径（硬/软真值、像素/texel 归一化）经用户决定暂不冻结。下一张卡 D3 尚未开工，需要用户授权。
+- D2 结论（S1 归因）：运动中的锯齿和漏光，主 owner 是 **`vsm/coarse-fallback`**：相机运动时 25%–70% 的受光像素落在粗糙回退页上，精细页来不及生成；冻结补帧后 93.5% 恢复正确。静止细遮挡物的锯齿，主 owner 是 **`vsm/depth-content`**：阴影图本身精度不足；偏置设为 0 只能修好 15%–20%，说明不是偏置问题。
 - 入口：`node tools/diagnostics/run.mjs <case-id> [...] [--smoke]`。门禁命令为 `node tools/diagnostics/run.mjs pg-seed-gi-lab pg-l3-sun-shadow-edge --smoke`，实测 111 s，预算 120 s。
 - D1 结论：太阳直接光阴影的主要缺陷有两类。第一类是**运动中阴影更新滞后**，属于 transient，冻结补帧后消失；gi-lab 快速平移时 8.8 万像素漏光，走动中锯齿 3.0 px。第二类是**细遮挡物和远处掠射受体的阴影精度不足**，属于 persistent；6 cm 柱、桌腿的阴影尖端被滤波吃掉，远处掠射地面上偏移 p99 达 10.8 px。静止的 gi-lab 18 个机位与真值一致，偏移不超过 1 px，无漏光。
 - 种子缺陷 S1–S5 的定义见[设计 §1.2](../design/eengine-render-diagnostics-v3-2026-12.md#12-种子缺陷集v3-的验收标准)。
@@ -26,7 +28,7 @@ verifies:
 | 模块 | 目标与设计 | 验收口径 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
 | **D1 内核与第一组检测器** | 用例 / 运行器 / T0 阴影真值 / numeric · shadow-edge · leak / 判定与台账（[设计 §6 D1](../design/eengine-render-diagnostics-v3-2026-12.md#d1-内核与第一组检测器下一模块写透)） | [D1 卡](#d1-内核与第一组检测器)（✅ 已闭合） | `.local/diagnostics/pg-seed-gi-lab-20261209-105845/`、`pg-l3-sun-shadow-edge-20261209-111502/`、`*-smoke-20261209-1121*`（未纳入版本管理） | 见日志 |
-| D2 探针与归因 | 设计 §6 D2 | 未开卡 | — | — |
+| **D2 探针与归因** | 产品目录 + L3 太阳可见度分解探针 + 自动归因与反事实校验（[设计 §6 D2](../design/eengine-render-diagnostics-v3-2026-12.md#d2-探针与归因)） | [D2 卡](#d2-探针与归因)（✅ 已闭合，gi-lab 滤波反事实待定） | `.local/diagnostics/pg-seed-gi-lab-20261209-121847/`、`pg-seed-gi-lab-20261209-122822/`、`pg-l3-sun-shadow-edge-20261209-120232/`、`*-smoke-20261209-1216*`（未纳入版本管理） | 见日志 |
 | D3 时域 | 设计 §6 D3 | 未开卡 | — | — |
 | D4 物理真值 | 设计 §6 D4 | 未开卡 | — | — |
 | D5 性能与画质同账 | 设计 §6 D5 | 未开卡 | — | — |
@@ -70,6 +72,35 @@ verifies:
   - 若 T0 加检测器报不出 S1/S3，或误报无法压低：按设计 §1.4 停下来，回到真值和探针思路重新评估，不进入 D2。
 - **停问**：遵守根 AGENTS.md。另外三种情况需要停下来问：阈值冻结；需要修改 Validation Case 冻结协议；需要修改效果 owner 的外部 ABI。
 
+### D2 探针与归因
+
+- **整卡交付**：
+  1. **产品目录**：ECP 每个 AOV 通道都有一份描述（owner、producer、格式与分量语义、单位 / 坐标、有效零、无效值编码、生命周期、捕获代价），通过 `list_aov_channels` 返回。新通道必须先登记描述，才能注册为可用。
+  2. **L3 太阳可见度分解探针** `sun_shadow_probe`（Capture-only）：与生产 sun-shadow pass 共用同一份 WGSL 前缀、使用同一帧的输入，逐像素输出：生产滤波后的 VSM 可见度、同一 query 下单 texel 未滤波的可见度、Bend SSS 值、query 状态、实际使用的 clip level / mip，以及按距离应选的 level。
+  3. **重组守卫**：`min(滤波可见度, Bend)` 必须逐像素重现生产 `sun_shadow`，99% 像素的误差 ≤ 1/255，否则这次归因判 INVALID。这一条同时能查出输入陈旧、资源别名复用和 WGSL 漂移。
+  4. **归因链**：对每个与 T0 真值不一致的像素，按管线顺序归到第一个出错的 owner：`vsm/page-not-ready`（MISSING / STALE / DIRTY 时采样回退为全亮）→ `vsm/coarse-fallback` → `vsm/level-fallback` → `vsm/empty-page`（页被标为空，但真值有遮挡物）→ `vsm/filter`（未滤波值正确，滤波后错误）→ `vsm/depth-content`（未滤波值也错误：分辨率、偏置或光栅）→ `bend-sss`。每条 finding 和每个位姿都给出 owner 直方图和主 owner。
+  5. **反事实校验**：归因是否正确不能只靠自洽。归为 filter 的缺陷像素，切换到 `filterMode: point` 后应该恢复正确；归为 page-not-ready / coarse / level 的缺陷像素，冻结补帧后应该恢复正确（复用 D1 的 settled 复测）。两项的一致率写进台账。
+  6. **测试**：合同测试（探针 WGSL 与生产前缀逐字一致、目录完整性）和归因单元测试（用合成的探针输入，覆盖每个 owner 以及重组守卫失败的情况）。
+- **范围**：
+  - 可改：`engine/src/devtools/**`；`engine/src/shaders/opaque_deferred_lighting.ts`（只新增导出的探针 WGSL 生成器，生产生成器保持逐字不变）；`engine/src/render/lighting/OpaqueDeferredLightingPass.ts`（只在 `lastAuditProducts` 中保留上一帧 sun-shadow 输入的引用，复用持久对象，不新增 GPU 工作或资源）。
+  - 可改：`tools/diagnostics/**`、`tools/tests/**`、`engine/tests/contract/` 新增文件、`validation/labs/proving-ground/**`。
+  - 只读：生产 ABI 与渲染路径。
+- **相对设计 §6 D2 的范围收窄（2026-12-09 用户选择以此范围闭合 D2）**：设计原文是一次补齐 L1–L7 全部中间产品。按 [Native Shading 不变量 §3](../architecture/native-shading.md)「没有 consumer 不分配」，没有检测器和真值来消费的产品，现在不登记、不实现。D2 只交付目录机制和 L3 全链；L4–L7 的产品随 D3（时域）、D4（物理真值）各自的检测器一起登记。GPU 计数器先以探针统计的形式落地（逐像素 query 状态直方图），生产 pass 内的通用计数器等有消费者时再做。
+- **集中验收**：
+  1. 合同测试与归因单元测试全部通过；
+  2. 重组守卫在 `pg-seed-gi-lab` 和 `pg-l3-sun-shadow-edge` 的全部有效位姿上 PASS；
+  3. S1 台账自动给出 owner：运动中 S1 位姿的主 owner 属于 page-not-ready / coarse / level-fallback，静止的细遮挡物位姿主 owner 属于 filter 或 depth-content；
+  4. 两项反事实一致率 ≥ 0.9（初值，随 D2 校准；冻结需要用户确认）；
+  5. smoke 档仍 ≤ 120 s。
+- **退出**：满足 1–5 即闭合。如果重组守卫通不过，说明探针不能忠实复现生产路径，此时停下来重新评估探针的取数方式。
+- **停问**：遵守根 AGENTS.md。另外两种情况需要停下来问：冻结反事实一致率阈值；需要修改生产 sun-shadow 路径本身。
+- **验收结果（2026-12-09，GTX 1650 Ti，Chrome，1280×720）**：
+  1. `engine/tests/contract/diagnostics-sun-shadow-probe.test.mjs` 3/3；`tools/tests/diagnostics-detectors.test.mjs` 与 `diagnostics-attribution.test.mjs` 合计 10/10；`npm --prefix engine run typecheck` 0 错误。
+  2. 重组守卫：种子用例 46/46、合成用例 32/32 个位姿全部 PASS（匹配率 1.0，最大误差 0.0022）。
+  3. S1 已自动给出 owner：运动位姿主 owner 为 `vsm/coarse-fallback`（例如 `g-hall-to-gallery@f40` 占 95%），静止细遮挡物位姿主 owner 为 `vsm/depth-content`（84%–96%）。
+  4. 反事实：`settle` 0.935（8 个位姿，7,921 px）✅；`filter-point` 在合成靶场 0.959（17 个位姿）✅，在 gi-lab 0.632（6 个位姿，380 px；cornell 0、pillars-close 0.24）**待定**；`bias-zero` 0.15–0.20，只作参考（说明 depth-content 不是偏置造成的），不是验收项。
+  5. smoke 档 106.9 s ≤ 120 s（每次采集只调用一次 readback，单位量程的通道用 float16 传输，PASS 位姿不出图；smoke 档不跑反事实）。
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据 |
@@ -82,6 +113,10 @@ verifies:
 | 2026-12-09 | D1 | gi-lab 自动化钩子新增 `setDynamics` / `views`（只服务诊断，不改渲染路径） | `examples/modules/gi-lab/main.ts` |
 | 2026-12-09 | D1 | 用户确认 S1 裁切；S3 移交 D4（设计 §6 D1 / D2 / D4 退出条件已同步）；种子阈值中 leak 去掉 S3 标签 | 本页验收结果 |
 | 2026-12-09 | D1 | 新增只开太阳和 VSM 的靶场页 `examples/modules/proving-ground/sun-shadow/`（不放 `example.json`，不进入画廊）；运行器支持多用例共享一个浏览器会话、`--smoke` 子集、`sweepFrames` 固定扫掠速度 | `tools/diagnostics/run.mjs` |
+| 2026-12-09 | D2 | 探针 WGSL 从生产 sun-shadow 生成器按文本派生（前缀逐字一致，由合同测试守住），而不是另写一份；生产 pass 只在 `lastAuditProducts` 中保留上一帧输入的引用，不新增 GPU 工作 | `engine/src/shaders/opaque_deferred_lighting.ts` |
+| 2026-12-09 | D2 | 探针的"未滤波"分量定义为生产 point 模式下的结果（含 clip 过渡混合），这样 filter-point 反事实与预测同口径；反事实补帧冻结时间（dt = 0） | 同上 |
+| 2026-12-09 | D2 | 否决"阴影图分辨率加倍"反事实：`clipExtentScale` 已在下限 0.25，引擎拒绝更小值；反事实设置被拒时记为 invalid，不中断运行 | `tools/diagnostics/run.mjs` |
+| 2026-12-09 | D2 | 用户决定：gi-lab 滤波反事实 0.63 标为待定，以现有范围闭合 D2（L4–L7 中间产品随 D3 / D4 登记） | 本页验收结果 |
 
 ## 待验证问题
 
@@ -90,3 +125,6 @@ verifies:
 - **T0 真值是点太阳（硬阴影），引擎是带 PCF 半影的滤波阴影**：直边二值化后两者一致；但细遮挡物（柱、桌腿）的阴影尖端在 PCF 下会被抹掉，会被计为偏移和锯齿。这既可能是"滤波半影比物理宽"的真实缺陷，也可能是真值口径的问题。阈值冻结前需要决定：是改用带太阳角半径的软阴影真值，还是把它保留为缺陷。属于 D2 / 冻结前的决策。
 - **像素口径与掠射远景**：远处掠射地面上 10 px 的偏移，对应的世界误差约 5 cm，量级在 VSM 远级 texel 附近。阈值是否要按像素足迹或 VSM texel 归一化，在冻结时决定。
 - 单次采集约 8–10 s，主要耗时在 4 个通道的全分辨率 float32 base64 回传（约 80 MB）。D6 做三档运行时，应改为只回传所需分量，或在 GPU 侧先做归约。
+  - D2 已做部分优化（单次 readback、float16），smoke 降到 106.9 s，余量很小；D6 仍需要 GPU 侧归约。
+- **gi-lab 上 `vsm/filter` 归因的可信度（D2 待定）**：探针预测的"point 模式下会正确"，与真实切换到 point 后的渲染结果，在 cornell（36 px，0）和 pillars-close（104 px，0.24）两个位姿上不一致；合成靶场上一致（0.96）。可能的原因：切换滤波模式会改变 VSM 页需求或内容，或者 gi-lab 的 VSM 预设（`depthBiasTexels 2.5`、`dirtyPageBudget 256`）下 point 路径有差异。进入条件：修复工作线动到 VSM 滤波之前，先对比探针 y 分量与真实 point 渲染的逐像素差异。
+- **运动中精细页跟不上的根因**：D2 只能定位到 `vsm/coarse-fallback`，还不能区分是 demand 摊销（Wave 4 引入的 VSM 2×2 轮转 demand）、`dirtyPageBudget` 不够，还是光栅预算的问题。归 D5（旋钮扫描）或修复工作线确认。

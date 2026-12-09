@@ -2970,6 +2970,148 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
+/** Status word layout of `opaqueDeferredSunShadowProbeWgsl` (w component). */
+export const SUN_SHADOW_PROBE_FLAGS = Object.freeze({
+  statusMask: 0xf,
+  levelShift: 4,
+  levelMask: 0xff,
+  mipShift: 12,
+  mipMask: 0xf,
+  selectedShift: 16,
+  selectedMask: 0xff,
+  receivesShadow: 1 << 24,
+  vsmActive: 1 << 25,
+  evaluated: 1 << 26,
+  transitionBlend: 1 << 27,
+  /** status value when no VSM query ran (not a receiver, VSM inactive, or invalid pixel). */
+  statusNotQueried: 7,
+  /** selected-level value when the distance selector returned VSM_INVALID_SLOT. */
+  selectedInvalid: 0xff
+});
+
+/**
+ * Diagnostic decomposition of the sun-shadow mask (devtools capture only, never in a production frame).
+ * Derived textually from `opaqueDeferredSunShadowWgsl` so declarations, VSM directory and filter code are the
+ * production bytes; only the output binding and the entry point differ. Per pixel, vec4u:
+ *   x = bitcast f32: production-filtered VSM visibility (vsm_sample_directional, Bend SSS NOT applied)
+ *   y = bitcast f32: unfiltered visibility = what production computes with filterMode "point" (single nearest
+ *       texel per endpoint, same query/reference/bias, same clip-transition blend)
+ *   z = bitcast f32: Bend SSS mask (1 when Bend SSS is off or the pixel does not receive shadows)
+ *   w = SUN_SHADOW_PROBE_FLAGS word (query status, used level/mip, distance-selected level, flags)
+ * Contract: min(x, z) reproduces the production mask for evaluated receivers (outside VSM debug views).
+ */
+export function opaqueDeferredSunShadowProbeWgsl(
+  vsmFilter: "point" | "stable-pcf" | "soft-pcss",
+  bendSss: boolean
+): string {
+  const production = opaqueDeferredSunShadowWgsl(vsmFilter, bendSss);
+  const outputDecl = "@group(0) @binding(3) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;";
+  const entry = "@compute @workgroup_size(8, 8)\nfn main(";
+  const at = production.indexOf(entry);
+  if (production.split(outputDecl).length !== 2 || at < 0) {
+    throw new Error("opaqueDeferredSunShadowWgsl changed shape; update opaqueDeferredSunShadowProbeWgsl");
+  }
+  const F = SUN_SHADOW_PROBE_FLAGS;
+  const prelude = production
+    .slice(0, at)
+    .replace(outputDecl, "@group(0) @binding(3) var<storage, read_write> probe_out: array<vec4u>;");
+  return /* wgsl */ `${prelude}
+fn probe_point_visibility(query: VsmPageQuery, light: vec3f, normal_ws: vec3f, incident_dir: vec3f) -> f32 {
+  if (query.status != VSM_QUERY_FINE && query.status != VSM_QUERY_COARSE) {
+    return 1.0;
+  }
+  // Same reference construction as vsm_sample_directional / vsm_sample_query; one texel, no filter.
+  let receiver_cosine = clamp(dot(normal_ws, incident_dir), 1e-3, 1.0);
+  let angular_bias = vsm_constants.filter_params.x * (1.0 - receiver_cosine);
+  let reference_depth = (vsm_constants.depth_range.y - light.z) * vsm_constants.depth_range.z;
+  let extent = vsm_constants.clip_origin_extent[query.level].z;
+  let texel_size = extent / f32(vsm_constants.dimensions.x * vsm_constants.dimensions.y) *
+    exp2(f32(query.mip));
+  let depth_per_texel = texel_size * vsm_constants.depth_range.z;
+  let plane_gradient = vsm_receiver_plane_gradient(normal_ws, depth_per_texel);
+  let reference = reference_depth + (vsm_constants.filter_params.y + angular_bias) * depth_per_texel;
+  return vsm_sample_point(query, light.xy, reference, plane_gradient);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let dims = settings.dimensions.xy;
+  if (any(id.xy >= dims)) {
+    return;
+  }
+  let pixel = id.xy;
+  let out_index = pixel.y * dims.x + pixel.x;
+  let one = bitcast<u32>(1.0);
+  let not_queried = ${F.statusNotQueried}u | (${F.selectedInvalid}u << ${F.selectedShift}u);
+  let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
+  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+    probe_out[out_index] = vec4u(one, one, one, not_queried);
+    return;
+  }
+  let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+    probe_out[out_index] = vec4u(one, one, one, not_queried);
+    return;
+  }
+  let receives_shadow = (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
+  let vsm_active = vsm_constants.depth_range.w != 0.0;
+  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+  let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+  let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, geometry_normal);
+  let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
+  var incident: GpuPrimitiveTypeTable;
+  incident.direction = normalize(native_physical_sun.sun_direction_world);
+  incident.color = vec3f(1.0);
+
+  var vis_filtered = 1.0;
+  var vis_unfiltered = 1.0;
+  var query_status = ${F.statusNotQueried}u;
+  var used_level = 0u;
+  var used_mip = 0u;
+  var selected_level = ${F.selectedInvalid}u;
+  var blended = false;
+  if (receives_shadow && vsm_active) {
+    vis_filtered = vsm_sample_directional(position, sun_face, incident, pixel);
+    let light = (vsm_constants.light_view * vec4f(position, 1.0)).xyz;
+    let distance = length(position - vsm_constants.selector.xyz);
+    let selected = vsm_clip_level(distance);
+    if (selected != VSM_INVALID_SLOT) {
+      selected_level = selected;
+    }
+    let query = vsm_query_directional(light.xy, distance);
+    query_status = query.status;
+    used_level = query.level;
+    used_mip = query.mip;
+    vis_unfiltered = probe_point_visibility(query, light, sun_face, incident.direction);
+    // Mirror vsm_sample_directional's clip-transition blend so y equals the production point-mode result.
+    if (query.status == VSM_QUERY_FINE && query.level == selected) {
+      let weight = vsm_clip_transition_weight(distance, query.level);
+      if (weight > 0.0) {
+        let adjacent = vsm_lookup(query.level + 1u, light.xy, 0u);
+        if (adjacent.status == VSM_QUERY_FINE || adjacent.status == VSM_QUERY_EMPTY) {
+          blended = true;
+          let adjacent_vis = select(probe_point_visibility(adjacent, light, sun_face, incident.direction), 1.0,
+            adjacent.status == VSM_QUERY_EMPTY);
+          vis_unfiltered = mix(vis_unfiltered, adjacent_vis, weight);
+        }
+      }
+    }
+  }
+  var bend_value = 1.0;
+  ${bendSss ? "if (receives_shadow) { bend_value = textureLoad(bend_sss_mask, vec2i(pixel), 0).r; }" : ""}
+  var flags = (query_status & ${F.statusMask}u) |
+    ((used_level & ${F.levelMask}u) << ${F.levelShift}u) |
+    ((used_mip & ${F.mipMask}u) << ${F.mipShift}u) |
+    ((selected_level & ${F.selectedMask}u) << ${F.selectedShift}u) |
+    ${F.evaluated >>> 0}u;
+  if (receives_shadow) { flags = flags | ${F.receivesShadow >>> 0}u; }
+  if (vsm_active) { flags = flags | ${F.vsmActive >>> 0}u; }
+  if (blended) { flags = flags | ${F.transitionBlend >>> 0}u; }
+  probe_out[out_index] = vec4u(bitcast<u32>(vis_filtered), bitcast<u32>(vis_unfiltered), bitcast<u32>(bend_value), flags);
+}
+`;
+}
+
 /**
  * V2-W2 (W2-A, Scope 372): Half-Resolution GI Pre-Resolve Pass (`ceil(W/2) x ceil(H/2)`).
  * Evicts `native_gi_sample` (4-tap + 9-tap `ring9` warp divergence) and 17-VGPR `NativeGiProbe` SH-L1

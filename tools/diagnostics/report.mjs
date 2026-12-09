@@ -14,6 +14,20 @@ const COLORS = {
   edgeEngine: [0, 230, 230]
 };
 
+/** Owner colours, index-aligned with OWNERS in attribution/sun-shadow.mjs. */
+export const OWNER_COLORS = [
+  [255, 40, 40], // vsm/page-not-ready
+  [255, 150, 0], // vsm/coarse-fallback
+  [255, 230, 0], // vsm/level-fallback
+  [200, 0, 255], // vsm/empty-page
+  [130, 130, 130], // vsm/outside-clipmap
+  [0, 220, 255], // vsm/filter
+  [40, 90, 255], // vsm/depth-content
+  [0, 210, 90], // bend-sss
+  [90, 60, 40], // not-receiver
+  [255, 255, 255] // unexplained
+];
+
 export function exposureFor(hdr, evalMask) {
   const lums = [];
   for (let i = 0; i < evalMask.length; i += 5) if (evalMask[i]) lums.push(luminance(hdr[i * 3], hdr[i * 3 + 1], hdr[i * 3 + 2]));
@@ -29,10 +43,10 @@ function tonemap(v, exposure) {
 }
 
 /** Build the 4 RGBA panels at full resolution. */
-export function buildPanels({ width, height, hdr, engine, truth, surface, maps }) {
+export function buildPanels({ width, height, hdr, engine, truth, surface, maps, ownerMap = null }) {
   const n = width * height;
   const exposure = exposureFor(hdr, surface.evalMask);
-  const panels = { hdr: new Uint8Array(n * 4), engine: new Uint8Array(n * 4), truth: new Uint8Array(n * 4), diff: new Uint8Array(n * 4) };
+  const panels = { hdr: new Uint8Array(n * 4), engine: new Uint8Array(n * 4), truth: new Uint8Array(n * 4), diff: new Uint8Array(n * 4), owner: ownerMap ? new Uint8Array(n * 4) : null };
   for (let i = 0; i < n; i++) {
     const o = i * 4;
     const r = tonemap(hdr[i * 3], exposure), g = tonemap(hdr[i * 3 + 1], exposure), b = tonemap(hdr[i * 3 + 2], exposure);
@@ -50,6 +64,11 @@ export function buildPanels({ width, height, hdr, engine, truth, surface, maps }
     else if (maps.engineEdge[i]) c = COLORS.edgeEngine;
     else { const l = Math.round((r + g + b) / 3 * 0.45); c = [l, l, l]; }
     panels.diff.set([...c, 255], o);
+    if (panels.owner) {
+      const k = ownerMap[i];
+      if (k !== 255) panels.owner.set([...OWNER_COLORS[k], 255], o);
+      else { const l = inside ? Math.round((r + g + b) / 3 * 0.3) : 20; panels.owner.set([l, l, l, 255], o); }
+    }
   }
   return panels;
 }
@@ -79,15 +98,16 @@ export function writeOverview(path, panels, width, height) {
   writeFileSync(path, encodePng(width, height, out));
 }
 
-/** 4-panel crop around a finding: 1:1 source pixels enlarged `scale`x (nearest), panels side by side. */
+/** 4- or 5-panel crop around a finding: 1:1 source pixels enlarged `scale`x (nearest), panels side by side. */
 export function writeCrop(path, panels, width, height, bbox, { size = 64, scale = 4 } = {}) {
   const cx = Math.round((bbox[0] + bbox[2]) / 2), cy = Math.round((bbox[1] + bbox[3]) / 2);
   const half = size >> 1;
   const sx = cx - half, sy = cy - half;
   const pw = size * scale, gap = 4;
-  const outW = pw * 4 + gap * 3, outH = pw;
+  const list = [panels.hdr, panels.engine, panels.truth, panels.diff, ...(panels.owner ? [panels.owner] : [])];
+  const outW = pw * list.length + gap * (list.length - 1), outH = pw;
   const out = new Uint8Array(outW * outH * 4).fill(255);
-  [panels.hdr, panels.engine, panels.truth, panels.diff].forEach((p, k) => blit(out, outW, k * (pw + gap), 0, p, width, height, sx, sy, size, size, scale));
+  list.forEach((p, k) => blit(out, outW, k * (pw + gap), 0, p, width, height, sx, sy, size, size, scale));
   writeFileSync(path, encodePng(outW, outH, out));
   return [sx, sy, sx + size - 1, sy + size - 1];
 }
@@ -101,10 +121,12 @@ export function writeReport(dir, ledger) {
     <section><h2>${esc(p.id)} ${badge(p.verdict.status)}</h2>
     ${p.invalidReasons?.length ? `<p class="INVALID">${p.invalidReasons.map(esc).join("<br>")}</p>` : ""}
     ${p.overview ? `<img class="ov" src="${esc(p.overview)}"><p class="legend">左上 引擎 HDR · 右上 引擎太阳可见度 · 左下 T0 真值 · 右下 差异（红=漏光 蓝=假阴影 黄=真值阴影边 青=引擎阴影边 紫=不评估）</p>` : ""}
+    ${p.attribution ? `<p>归因 ${badge(p.attribution.status === "VALID" ? "PASS" : "INVALID")} ${p.attribution.gate ? `重组 ${esc(p.attribution.gate.matchFraction)}（max ${esc(p.attribution.gate.maxError)}）` : esc(p.attribution.reason ?? "")} · 主 owner <b>${esc(p.attribution.pose?.dominant ?? "—")}</b> ${esc(JSON.stringify(p.attribution.pose?.owners ?? {}))} · VSM 状态 ${esc(JSON.stringify(p.attribution.vsmStatus ?? {}))}</p>` : ""}
+    ${(p.counterfactuals ?? []).map((c) => `<p>反事实 ${esc(c.id)}：${c.skipped ? esc(c.skipped) : `归因 ${esc(c.attributedPx)} px，消除后正确 ${esc(c.fixedPx)} px，一致率 <b>${esc(c.agreement)}</b>`}</p>`).join("")}
     <table><tr><th>检查</th><th>值</th><th>阈值</th><th>结果</th></tr>
     ${p.verdict.checks.map((c) => `<tr><td>${esc(c.key)}${c.seed ? ` <i>(${c.seed})</i>` : ""}</td><td>${esc(c.value ?? "")}</td><td>${c.max !== undefined ? "≤ " + c.max : c.min !== undefined ? "≥ " + c.min : ""}</td><td>${badge(c.status)}</td></tr>`).join("")}
     </table>
-    ${(p.findings ?? []).map((f) => `<figure><img src="${esc(f.crop)}"><figcaption>${esc(f.kind)} · score ${esc(f.score)} · bbox ${esc(f.bbox.join(","))} · ${esc(JSON.stringify(f.detail))}</figcaption></figure>`).join("")}
+    ${(p.findings ?? []).map((f) => `<figure><img src="${esc(f.crop)}"><figcaption>${esc(f.kind)} · score ${esc(f.score)} · bbox ${esc(f.bbox.join(","))}${f.attribution ? ` · owner <b>${esc(f.attribution.dominant ?? "—")}</b> (${esc(f.attribution.dominantShare)}) ${esc(JSON.stringify(f.attribution.owners))}` : ""} · ${esc(JSON.stringify(f.detail))}</figcaption></figure>`).join("")}
     </section>`).join("");
   writeFileSync(join(dir, "report.html"), `<!doctype html><meta charset="utf-8"><title>${esc(ledger.case.id)}</title>
 <style>body{font:13px system-ui;margin:16px;background:#111;color:#ddd}img.ov{max-width:100%}figure{margin:8px 0}figure img{image-rendering:pixelated;max-width:100%}

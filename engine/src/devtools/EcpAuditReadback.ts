@@ -10,8 +10,10 @@ import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../gpu/FinalPixelAbi.js";
 import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
 import { contactAoOutputExtent } from "../shaders/ao/contact_ao.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
+import { opaqueDeferredSunShadowProbeWgsl } from "../shaders/opaque_deferred_lighting.js";
 import { LINEAR_REC2020_TO_REC709_WGSL } from "../shaders/working_color.js";
 import type { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
+import type { SunShadowProbeInputs } from "../render/lighting/OpaqueDeferredLightingPass.js";
 import type { Renderer } from "../render/pipeline/RendererCore.js";
 import { unprojectReverseZPixel } from "./AgentBridge.js";
 
@@ -31,6 +33,7 @@ export type EcpAovChannel =
   | "sssr_raw"
   | "ao"
   | "sun_shadow"
+  | "sun_shadow_probe"
   | "depth_linear"
   | "velocity"
   | "instance_id";
@@ -51,10 +54,52 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "sssr_raw",
   "ao",
   "sun_shadow",
+  "sun_shadow_probe",
   "depth_linear",
   "velocity",
   "instance_id"
 ]);
+
+/**
+ * Product catalog (render diagnostics v3 D2): every capturable channel declares what it is before it can be
+ * registered. Lifecycle for all channels: products of the LAST COMPLETED frame, read after queue idle; no
+ * channel renders a frame unless `alteredWorkload` says so. Units refer to the decoded readback, not storage.
+ */
+export interface EcpProductDescriptor {
+  readonly channel: EcpAovChannel;
+  readonly owner: string;
+  readonly producer: string;
+  readonly components: string;
+  readonly units: string;
+  readonly invalid: string;
+  readonly resolution: "internal" | "output" | "half-internal" | "ao-native";
+  readonly alteredWorkload: boolean;
+  readonly note?: string;
+}
+
+const D = (d: EcpProductDescriptor) => Object.freeze(d);
+const GBUF = "NativeSurface deferred GBuffer (Scheme 2B) decoded by ECP";
+export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescriptor>> = Object.freeze({
+  linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
+  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "native-surface", producer: "NativeSurface HDR before temporal", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "internal", alteredWorkload: false }),
+  albedo: D({ channel: "albedo", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709 reflectance", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
+  normal: D({ channel: "normal", owner: "native-surface", producer: GBUF, components: "xyz shading normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
+  geo_normal: D({ channel: "geo_normal", owner: "native-surface", producer: GBUF, components: "xyz geometric (triangle) normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
+  roughness_metallic: D({ channel: "roughness_metallic", owner: "native-surface", producer: GBUF, components: "r=roughness, g=metallic", units: "linear scalar", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
+  emissive: D({ channel: "emissive", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
+  local_direct: D({ channel: "local_direct", owner: "local-lights", producer: "OpaqueDeferredLightingPass deferredLocalDirect", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when no local lights ran", resolution: "internal", alteredWorkload: false }),
+  indirect_diffuse: D({ channel: "indirect_diffuse", owner: "gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
+  gi_irradiance: D({ channel: "gi_irradiance", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI diffuse", components: "rgb", units: "irradiance / pi (/256 storage scale removed)", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
+  gi_sky_vis: D({ channel: "gi_sky_vis", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI specular alpha", components: "r=sky visibility", units: "0..1", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
+  indirect_specular: D({ channel: "indirect_specular", owner: "sssr+gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when neither SSSR nor GI specular ran", resolution: "internal", alteredWorkload: false }),
+  sssr_raw: D({ channel: "sssr_raw", owner: "sssr", producer: "SssrRuntime radiance", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when SSSR inactive", resolution: "internal", alteredWorkload: false }),
+  ao: D({ channel: "ao", owner: "ao", producer: "ContactAO / XeGTAO one-shot capture", components: "r=visibility", units: "0..1", invalid: "unavailable when AO disabled", resolution: "ao-native", alteredWorkload: true, note: "renders one fresh AO frame so all channels stay frame-aligned" }),
+  sun_shadow: D({ channel: "sun_shadow", owner: "vsm+bend-sss", producer: "OpaqueDeferredLightingPass sun shadow mask = min(VSM filtered, Bend SSS)", components: "r=visibility (rgb = debug colour when a VSM debug view is active)", units: "0..1 unitless (raw texel)", invalid: "1 on background and invalid pixels", resolution: "internal", alteredWorkload: false }),
+  sun_shadow_probe: D({ channel: "sun_shadow_probe", owner: "vsm+bend-sss", producer: "opaqueDeferredSunShadowProbeWgsl re-evaluated on the last frame's sun-shadow inputs", components: "uint32x4: x=f32 VSM filtered, y=f32 VSM production point-mode visibility (incl. clip transition blend), z=f32 Bend SSS, w=SUN_SHADOW_PROBE_FLAGS", units: "0..1 unitless", invalid: "w status 7 (not queried) on background, invalid and non-receiver pixels", resolution: "internal", alteredWorkload: false, note: "contract: min(x, z) reproduces sun_shadow; full resolution only (maxWidth ignored)" }),
+  depth_linear: D({ channel: "depth_linear", owner: "native-surface", producer: "NativeSurface depth", components: "x=camera distance, y=reverse-Z depth, z=valid, w=world Y", units: "meters", invalid: "all 0 on background", resolution: "internal", alteredWorkload: false }),
+  velocity: D({ channel: "velocity", owner: "temporal", producer: "NativeTemporalSeed static reprojection + dynamic velocity", components: "xy", units: "destination pixels", invalid: "0 on background or without seed view", resolution: "internal", alteredWorkload: false }),
+  instance_id: D({ channel: "instance_id", owner: "visibility", producer: "Temporal seed identity", components: "instance slot", units: "id", invalid: "background sentinel", resolution: "internal", alteredWorkload: false })
+});
 
 export interface EcpChannelStats {
   readonly count: number;
@@ -82,6 +127,7 @@ export interface EcpAovChannelResult {
   readonly preExposure?: number;
   readonly stats?: EcpChannelStats;
   readonly dataBase64?: string;
+  readonly probe?: Readonly<Record<string, unknown>>;
 }
 
 // ── Shared WGSL compute kernels (lazy-compiled only on ECP v2 calls) ─────────
@@ -640,6 +686,129 @@ interface LazyPipelines {
 
 export class EcpAuditReadback {
   private cache: LazyPipelines | null = null;
+  private readonly sunProbePipelines = new Map<string, { device: GPUDevice; pipeline: GPUComputePipeline; layouts: GPUBindGroupLayout[] } | { device: GPUDevice; error: string }>();
+
+  /**
+   * Re-evaluates the last frame's sun-shadow pass as a visibility decomposition (see
+   * opaqueDeferredSunShadowProbeWgsl). Reads only resources the production pass bound; writes one storage
+   * buffer owned by this call. Full internal resolution; no frame is rendered.
+   */
+  private async captureSunShadowProbe(
+    device: GPUDevice,
+    inputs: Readonly<SunShadowProbeInputs> | undefined,
+    surfaceWidth: number,
+    surfaceHeight: number,
+    includeBinary: boolean
+  ): Promise<EcpAovChannelResult> {
+    const ch = "sun_shadow_probe" as const;
+    if (!inputs || !inputs.active || !inputs.settings || !inputs.rt2View || !inputs.depthView) {
+      return { channel: ch, available: false, reason: "sun-shadow pass did not run on the last frame" };
+    }
+    if (inputs.width !== surfaceWidth || inputs.height !== surfaceHeight) {
+      return { channel: ch, available: false, reason: `sun-shadow inputs ${inputs.width}x${inputs.height} are stale for surface ${surfaceWidth}x${surfaceHeight}` };
+    }
+    const key = `${inputs.vsmFilter}|${inputs.bendSss ? 1 : 0}`;
+    let entry = this.sunProbePipelines.get(key);
+    if (!entry || entry.device !== device) {
+      const COMPUTE_STAGE = GPUShaderStage.COMPUTE;
+      const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE_STAGE, buffer: { type: "uniform" } });
+      const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE_STAGE, texture: { sampleType } });
+      const g1Bindings = new Set(inputs.lightingEntries.map((e) => e.binding));
+      const g1: GPUBindGroupLayoutEntry[] = [
+        { binding: 2, visibility: COMPUTE_STAGE, buffer: { type: "read-only-storage" } },
+        uniform(4),
+        uniform(8),
+        uniform(9),
+        texture(10, "depth"),
+        uniform(12),
+        ...[...g1Bindings].filter((b) => ![2, 4, 8, 9, 10, 12, 16].includes(b)).map((b) => texture(b, "unfilterable-float")),
+        { binding: 16, visibility: COMPUTE_STAGE, sampler: { type: "non-filtering" } }
+      ];
+      const layouts = [
+        device.createBindGroupLayout({
+          label: "ECP2/sun-probe-g0",
+          entries: [
+            uniform(0),
+            texture(1, "uint"),
+            texture(2, "depth"),
+            { binding: 3, visibility: COMPUTE_STAGE, buffer: { type: "storage" } }
+          ]
+        }),
+        device.createBindGroupLayout({ label: "ECP2/sun-probe-g1", entries: g1 })
+      ];
+      device.pushErrorScope("validation");
+      let pipeline: GPUComputePipeline | null = null;
+      let failure: string | null = null;
+      try {
+        const module = device.createShaderModule({ label: "ECP2/sun-shadow-probe", code: opaqueDeferredSunShadowProbeWgsl(inputs.vsmFilter, inputs.bendSss) });
+        pipeline = await device.createComputePipelineAsync({
+          label: "ECP2/sun-shadow-probe",
+          layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
+          compute: { module, entryPoint: "main" }
+        });
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+      }
+      const scoped = await device.popErrorScope();
+      if (scoped) failure = failure ?? scoped.message;
+      entry = failure || !pipeline ? { device, error: failure ?? "pipeline creation failed" } : { device, pipeline, layouts };
+      this.sunProbePipelines.set(key, entry);
+    }
+    if ("error" in entry) {
+      return { channel: ch, available: false, reason: `sun-shadow probe compile failed: ${entry.error.slice(0, 600)}` };
+    }
+    const w = inputs.width, h = inputs.height;
+    const byteLength = w * h * 16;
+    const outBuf = device.createBuffer({ label: "ECP2/sun-probe-out", size: byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const staging = device.createBuffer({ label: "ECP2/sun-probe-staging", size: byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    try {
+      device.pushErrorScope("validation");
+      const g0 = device.createBindGroup({
+        label: "ECP2/sun-probe-g0",
+        layout: entry.layouts[0]!,
+        entries: [
+          { binding: 0, resource: { buffer: inputs.settings } },
+          { binding: 1, resource: inputs.rt2View },
+          { binding: 2, resource: inputs.depthView },
+          { binding: 3, resource: { buffer: outBuf } }
+        ]
+      });
+      const g1 = device.createBindGroup({ label: "ECP2/sun-probe-g1", layout: entry.layouts[1]!, entries: [...inputs.lightingEntries] });
+      const encoder = device.createCommandEncoder({ label: "ECP2/sun-probe" });
+      const pass = encoder.beginComputePass({ label: "ECP2/sun-probe-pass" });
+      pass.setPipeline(entry.pipeline);
+      pass.setBindGroup(0, g0);
+      pass.setBindGroup(1, g1);
+      pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8), 1);
+      pass.end();
+      encoder.copyBufferToBuffer(outBuf, 0, staging, 0, byteLength);
+      device.queue.submit([encoder.finish()]);
+      const bindError = await device.popErrorScope();
+      if (bindError) {
+        return { channel: ch, available: false, reason: `sun-shadow probe bind/dispatch rejected: ${bindError.message.slice(0, 600)}` };
+      }
+      await staging.mapAsync(GPUMapMode.READ, 0, byteLength);
+      const raw = staging.getMappedRange(0, byteLength).slice(0);
+      staging.unmap();
+      const words = new Uint32Array(raw);
+      const statusCounts = new Array<number>(8).fill(0);
+      for (let i = 3; i < words.length; i += 4) statusCounts[words[i]! & 0xf]!++;
+      return {
+        channel: ch,
+        available: true,
+        width: w,
+        height: h,
+        components: 4,
+        dtype: "uint32",
+        colorSpace: "sun-shadow-probe-v1",
+        probe: { vsmFilter: inputs.vsmFilter, bendSss: inputs.bendSss, statusCounts },
+        ...(includeBinary ? { dataBase64: bytesToBase64(new Uint8Array(raw)) } : {})
+      };
+    } finally {
+      outBuf.destroy();
+      staging.destroy();
+    }
+  }
 
   private ensurePipelines(device: GPUDevice): LazyPipelines {
     if (this.cache !== null && this.cache.device === device) {
@@ -1223,6 +1392,8 @@ export class EcpAuditReadback {
           false,
           "SSSR reflection product is inactive"
         );
+      case "sun_shadow_probe":
+        return this.captureSunShadowProbe(device, halfGi.sunShadowInputs, surface.depth.width, surface.depth.height, includeBinary);
       case "sun_shadow":
         // Unitless 0..1 visibility (rgba8unorm): read the raw texel. Dividing by pre-exposure (mode 1) scaled
         // fully lit pixels to 1/preExposure and made every consumer of this channel misread lit as shadowed.

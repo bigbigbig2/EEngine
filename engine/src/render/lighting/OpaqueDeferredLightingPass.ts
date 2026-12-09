@@ -51,6 +51,19 @@ export interface OpaqueDeferredPrepareDemand {
   readonly localShadowCasters?: boolean;
 }
 
+/** Last encoded sun-shadow pass inputs, exposed through `lastAuditProducts` for devtools probes only. */
+export interface SunShadowProbeInputs {
+  active: boolean;
+  vsmFilter: "point" | "stable-pcf" | "soft-pcss";
+  bendSss: boolean;
+  width: number;
+  height: number;
+  settings: GPUBuffer | null;
+  rt2View: GPUTextureView | null;
+  depthView: GPUTextureView | null;
+  lightingEntries: readonly GPUBindGroupEntry[];
+}
+
 interface LocalPipelineEntry {
   readonly layouts: readonly GPUBindGroupLayout[];
   readonly ready: Promise<void>;
@@ -160,6 +173,22 @@ export class OpaqueDeferredLightingPass {
   private sunShadowMaskTexture: GPUTexture | null = null;
   private sunShadowMaskView: GPUTextureView | null = null;
   private sunShadowMaskSize: readonly [number, number] = [0, 0];
+  /**
+   * Diagnostic: references to the inputs of the last encoded sun-shadow pass (no copies, no GPU work), so a
+   * devtools capture can re-evaluate the same frame's visibility decomposition. Reused object; `active` is
+   * false when the last frame did not run the pass.
+   */
+  private readonly lastSunShadowInputs: SunShadowProbeInputs = {
+    active: false,
+    vsmFilter: "stable-pcf",
+    bendSss: false,
+    width: 0,
+    height: 0,
+    settings: null,
+    rt2View: null,
+    depthView: null,
+    lightingEntries: []
+  };
   private neutralLocalDirectTexture: GPUTexture | null = null;
   private neutralLocalDirectView: GPUTextureView | null = null;
   private ltcLutTexture: GPUTexture | null = null;
@@ -193,12 +222,14 @@ export class OpaqueDeferredLightingPass {
     halfGiSpec: GPUTexture | null;
     halfGiMeta: GPUTexture | null;
     sunShadowMask: GPUTexture | null;
+    sunShadowInputs: Readonly<SunShadowProbeInputs>;
   }> {
     return {
       halfGiDiff: this.halfGiDiffTexture,
       halfGiSpec: this.halfGiSpecTexture,
       halfGiMeta: this.halfGiMetaTexture,
-      sunShadowMask: this.sunShadowMaskTexture
+      sunShadowMask: this.sunShadowMaskTexture,
+      sunShadowInputs: this.lastSunShadowInputs
     };
   }
 
@@ -2199,7 +2230,18 @@ export class OpaqueDeferredLightingPass {
       sunPass.setBindGroup(1, sunG1);
       sunPass.dispatchWorkgroups(groupsX, groupsY);
       sunPass.end();
+      const probe = this.lastSunShadowInputs;
+      probe.active = true;
+      probe.vsmFilter = vsmFilter;
+      probe.bendSss = bendSss;
+      probe.width = frame.width;
+      probe.height = frame.height;
+      probe.settings = frame.settings;
+      probe.rt2View = frame.deferredGbuf.rt2View;
+      probe.depthView = depthView;
+      probe.lightingEntries = sunG1Entries;
     } else if (this.sunShadowMaskTexture !== null) {
+      this.lastSunShadowInputs.active = false;
       this.sunShadowMaskTexture.destroy();
       this.sunShadowMaskTexture = null;
       this.sunShadowMaskView = null;

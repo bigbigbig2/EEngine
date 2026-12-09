@@ -23,3 +23,12 @@ verifies:
 - 结论：太阳直接光阴影的缺陷是运动中更新滞后，以及细遮挡物 / 掠射远景的精度不足；S1 经用户确认，S3 不在直接光，移交 D4。
 - 已跑：`node --test tools/tests/diagnostics-detectors.test.mjs`（6/6）；两个用例完整运行加 smoke（111 s）；`npm --prefix validation run validate:registry`；`npm run check:docs`（新增文档无问题）；examples `tsc --noEmit`，新页零错误，7 个既有错误未变。
 - 未跑：全库测试（AGENTS.md 规则 6）；阈值仍为 draft，未冻结。
+
+## 2026-12-09 · D2 探针与归因闭合（gi-lab 滤波反事实待定）
+
+- 改动：ECP 产品目录（19 个通道，`list_aov_channels` 返回 catalog）；`sun_shadow_probe` 通道及 `opaqueDeferredSunShadowProbeWgsl`（从生产生成器派生）；`OpaqueDeferredLightingPass.lastAuditProducts.sunShadowInputs`（只存引用）；`tools/diagnostics/attribution/sun-shadow.mjs`（重组守卫、owner 链、反事实）；运行器接入归因、静态位姿反事实与冻结补帧反事实；报告中加入 owner 面板。
+- 结论：S1 运动缺陷 → `vsm/coarse-fallback`（冻结补帧修好 93.5%）；静止细遮挡物 → `vsm/depth-content`（不是偏置造成的）。
+- 取舍：范围收窄到 L3 全链和目录机制，L4–L7 随 D3 / D4；否决分辨率加倍反事实（超出引擎合法范围）。
+- 已跑：合同 3/3、单元 10/10、engine typecheck；重组守卫 78/78 个位姿；smoke 106.9 s。
+- 待定：gi-lab 上 filter-point 一致率 0.63（合成靶场 0.96），经用户决定先闭合，见工作线待验证问题。
+- 未跑：全库测试（AGENTS.md 规则 6）；一致率阈值未冻结。

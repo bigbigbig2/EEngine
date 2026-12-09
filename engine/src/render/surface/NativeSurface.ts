@@ -33,7 +33,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type SunShadowProbeInputs } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
@@ -933,6 +933,7 @@ export class NativeSurface {
       halfGiSpec: GPUTexture | null;
       halfGiMeta: GPUTexture | null;
       sunShadowMask: GPUTexture | null;
+      sunShadowInputs: Readonly<SunShadowProbeInputs>;
     }>;
   }> | null {
     const current = this.state ?? this.preparedState;

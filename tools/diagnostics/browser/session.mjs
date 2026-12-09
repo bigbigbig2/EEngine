@@ -56,6 +56,58 @@ export async function openSession({ viewport = [1280, 720], headed = false, port
   };
 }
 
+/**
+ * Read several AOV channels in ONE readback call (one queue-idle wait, one pre-exposure read). Float channels
+ * decode to { data, stride }; the uint32 probe channel decodes to { words }.
+ */
+export async function captureChannels(session, names, { float32 = true } = {}) {
+  const res = await session.ecp("visual", "capture_aov_float", { channels: names, float32 });
+  const out = {};
+  for (const name of names) {
+    const c = res.channels?.[name];
+    if (!c || !c.available) { out[name] = { available: false, reason: c?.reason ?? "missing", meta: res }; continue; }
+    const bytes = Buffer.from(c.dataBase64, "base64");
+    if (c.dtype === "uint32" && c.components === 4 && name.endsWith("_probe")) {
+      const words = new Uint32Array(bytes.byteLength / 4);
+      new Uint8Array(words.buffer).set(bytes);
+      out[name] = { available: true, width: c.width, height: c.height, words, probe: c.probe ?? null, meta: res };
+      continue;
+    }
+    let data;
+    if (c.dtype === "float16") {
+      const half = new Uint16Array(bytes.byteLength / 2);
+      new Uint8Array(half.buffer).set(bytes);
+      data = new Float32Array(half.length);
+      for (let i = 0; i < half.length; i++) data[i] = halfToFloat(half[i]);
+    } else {
+      data = new Float32Array(bytes.byteLength / 4);
+      new Uint8Array(data.buffer).set(bytes);
+    }
+    const stride = data.length / (c.width * c.height);
+    if (!Number.isInteger(stride)) throw new Error(`capture ${name}: ${data.length} floats do not tile ${c.width}x${c.height}`);
+    out[name] = { available: true, width: c.width, height: c.height, stride, data, colorSpace: c.colorSpace, meta: res };
+  }
+  return out;
+}
+
+function halfToFloat(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return s * f * 2 ** -24;
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * (1 + f / 1024) * 2 ** (e - 15);
+}
+
+/** Read one integer AOV channel (e.g. sun_shadow_probe) as raw Uint32 words. */
+export async function captureRaw(session, channel) {
+  const res = await session.ecp("visual", "capture_aov_float", { channel });
+  const c = res.channels?.[channel];
+  if (!c || !c.available) return { available: false, reason: c?.reason ?? "missing" };
+  const bytes = Buffer.from(c.dataBase64, "base64");
+  const words = new Uint32Array(bytes.byteLength / 4);
+  new Uint8Array(words.buffer).set(bytes);
+  return { available: true, width: c.width, height: c.height, words, probe: c.probe ?? null };
+}
+
 /** Read one float AOV channel as Float32Array with its per-pixel stride. */
 export async function captureChannel(session, channel) {
   const res = await session.ecp("visual", "capture_aov_float", { channel, float32: true });
