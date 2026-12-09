@@ -18,7 +18,9 @@ verifies:
 - 设计已于 2026-12-09 经用户审阅批准，工作直接在 `master` 上进行，不另开分支。
 - **D1 已闭合（2026-12-09）。** 集中验收 1–4 全部满足：S1 由用户目视确认；S3 经用户批准移交 D4。
 - **当前卡：D3 时域（实现与验收 1/3/4 已完成，验收 2 待用户目视确认 S5）。** D3 结论：运动中的时域误差主 owner 为 **`gi/diffuse-lag`**（7 个运动位姿合计约 70 万误差像素中占 99%）：转身经过红墙时，GI 漫反射跟不上相机，整间屋子的色调从暖色红光反弹跳到冷色天光，静止收敛后才恢复，而不是 TAA 历史拖尾。静止时也有问题：cornell 静止 8 帧中 6% 的像素闪烁（log 亮度标准差 > 0.15）；切镜后 48 帧内误差面积仍约 6%，未收敛。
-- **D2 已闭合（2026-12-09）。** 验收 1、2、3、5 全部满足；第 4 项中，冻结补帧的反事实（0.935）和合成靶场上的滤波反事实（0.96）达标，gi-lab 上的滤波反事实只有 0.63，经用户决定标为待定后闭合（见[待验证问题](#待验证问题)）。阴影阈值口径（硬/软真值、像素/texel 归一化）经用户决定暂不冻结。下一张卡 D3 尚未开工，需要用户授权。
+- **D4–D6 合并为一张卡（2026-12-09 用户要求）**：见 [D4 合并卡](#d4-物理真值性能同账与门禁合并卡)。S5 的目视确认并入合并卡的集中验收，与 S2–S4 一起进行。
+- **D4 合并卡：未闭合，2026-12-09 按用户要求部分提交。** 已完成：T1 Cycles 真值与往返一致性（8 个 T1 位姿全部 VALID，太阳一致率 1.0）、blockiness / dark-hole / energy-roi 检测器与物理归因、种子 T1 位姿与 S2–S4 draft 阈值、白炉 T3（PASS，误差 0.001）、L0 运行时用例、三档门禁与源文件映射、旋钮登记、Capture-only 覆盖开关与 T2 / 扫描代码。未完成：S2 证据偏弱（新判据未在 GPU 复跑）；S2–S5 用户目视确认；T2 校准（只跑 1 个位姿）；旋钮扫描与判定；L0 两个位姿 verdict 为 INVALID（判定作用域已改、未复跑）；专用 L4 / L5 / L6 靶场未建（S2 / S3 / S4 仍在 gi-lab 上测）；`tools/audit/` 退役与对照表；`docs/VALIDATION.md` 只加了门禁入口；smoke 计时。大场景用例与 `run-audit.mjs` 退役推迟到 L1/L2。
+- **D2 已闭合（2026-12-09）。** 验收 1、2、3、5 全部满足；第 4 项中，冻结补帧的反事实（0.935）和合成靶场上的滤波反事实（0.96）达标，gi-lab 上的滤波反事实只有 0.63，经用户决定标为待定后闭合（见[待验证问题](#待验证问题)）。阴影阈值口径（硬/软真值、像素/texel 归一化）经用户决定暂不冻结。
 - D2 结论（S1 归因）：运动中的锯齿和漏光，主 owner 是 **`vsm/coarse-fallback`**：相机运动时 25%–70% 的受光像素落在粗糙回退页上，精细页来不及生成；冻结补帧后 93.5% 恢复正确。静止细遮挡物的锯齿，主 owner 是 **`vsm/depth-content`**：阴影图本身精度不足；偏置设为 0 只能修好 15%–20%，说明不是偏置问题。
 - 入口：`node tools/diagnostics/run.mjs <case-id> [...] [--smoke]`。门禁命令为 `node tools/diagnostics/run.mjs pg-seed-gi-lab pg-l3-sun-shadow-edge --smoke`，实测 111 s，预算 120 s。
 - D1 结论：太阳直接光阴影的主要缺陷有两类。第一类是**运动中阴影更新滞后**，属于 transient，冻结补帧后消失；gi-lab 快速平移时 8.8 万像素漏光，走动中锯齿 3.0 px。第二类是**细遮挡物和远处掠射受体的阴影精度不足**，属于 persistent；6 cm 柱、桌腿的阴影尖端被滤波吃掉，远处掠射地面上偏移 p99 达 10.8 px。静止的 gi-lab 18 个机位与真值一致，偏移不超过 1 px，无漏光。
@@ -30,10 +32,8 @@ verifies:
 | --- | --- | --- | --- | --- |
 | **D1 内核与第一组检测器** | 用例 / 运行器 / T0 阴影真值 / numeric · shadow-edge · leak / 判定与台账（[设计 §6 D1](../design/eengine-render-diagnostics-v3-2026-12.md#d1-内核与第一组检测器下一模块写透)） | [D1 卡](#d1-内核与第一组检测器)（✅ 已闭合） | `.local/diagnostics/pg-seed-gi-lab-20261209-105845/`、`pg-l3-sun-shadow-edge-20261209-111502/`、`*-smoke-20261209-1121*`（未纳入版本管理） | 见日志 |
 | **D2 探针与归因** | 产品目录 + L3 太阳可见度分解探针 + 自动归因与反事实校验（[设计 §6 D2](../design/eengine-render-diagnostics-v3-2026-12.md#d2-探针与归因)） | [D2 卡](#d2-探针与归因)（✅ 已闭合，gi-lab 滤波反事实待定） | `.local/diagnostics/pg-seed-gi-lab-20261209-121847/`、`pg-seed-gi-lab-20261209-122822/`、`pg-l3-sun-shadow-edge-20261209-120232/`、`*-smoke-20261209-1216*`（未纳入版本管理） | 见日志 |
-| **D3 时域** | 同位姿冻结收敛帧真值 + temporal-error / flicker / convergence / sharpness 检测器 + 时域归因（[设计 §6 D3](../design/eengine-render-diagnostics-v3-2026-12.md#d3-时域)） | [D3 卡](#d3-时域) | 未测 | — |
-| D4 物理真值 | 设计 §6 D4 | 未开卡 | — | — |
-| D5 性能与画质同账 | 设计 §6 D5 | 未开卡 | — | — |
-| D6 门禁与收尾 | 设计 §6 D6 | 未开卡 | — | — |
+| **D3 时域** | 同位姿冻结收敛帧真值 + temporal-error / flicker / convergence / sharpness 检测器 + 时域归因（[设计 §6 D3](../design/eengine-render-diagnostics-v3-2026-12.md#d3-时域)） | [D3 卡](#d3-时域)（验收 2 待用户目视确认 S5） | `.local/diagnostics/pg-seed-gi-lab-20261209-130011/`（未纳入版本管理） | 见日志 |
+| **D4 物理真值、性能同账与门禁（合并卡，原 D4–D6）** | T1 Cycles 真值 + blockiness / dark-hole / energy-roi + 旋钮同账与 T2 + 三档门禁与 `tools/audit/` 退役（[设计 §6 D4–D6](../design/eengine-render-diagnostics-v3-2026-12.md#d4-物理真值)） | [D4 合并卡](#d4-物理真值性能同账与门禁合并卡)（未闭合，用户要求部分提交；剩余见状态） | `.local/diagnostics/pg-seed-gi-lab-20261209-142414/`、`pg-t3-white-furnace-20261209-143506/`、`pg-l0-runtime-latest.json`（未纳入版本管理） | 见日志 |
 
 ## 模块卡
 
@@ -129,6 +129,43 @@ verifies:
   4. smoke 档 107.7 s ≤ 120 s；种子 smoke 改为 `s-redwall-gate`（单帧同时报出 S1 与 S5）。
 - **实现中修正**：运动位姿起跑前，先在 dt = 0 下 warm（避免把冷启动收敛记为运动滞后；修正后 settle 反事实从 0.47 回到 0.90）；sharpness 改为按块均值对比度归一化（GI 亮度滞后不再被误读为模糊）；verdict 对未运行的检测器判为不适用，而不是 INVALID。
 
+### D4 物理真值、性能同账与门禁（合并卡）
+
+- **来由**：2026-12-09 用户要求把原 D4（物理真值）、D5（性能与画质同账）、D6（门禁与收尾）合并为一张卡一次完成。交付与退出条件取设计 §6 三节的并集，不删项；内部按 A → B → C 的依赖顺序推进，因为 B 的画质代价要用 A 的检测器来量，C 的源文件映射和三档门禁要覆盖 A、B 产出的全部用例。
+- **整卡交付**：
+  - **A 物理真值（原 D4）**
+    1. **T1 真值**：`pg-seed-gi-lab` 的同一份场景描述（几何、材质、灯光、相机）导出到 Cycles，`tools/audit/blender-cycles-aov.py` 迁入 `tools/diagnostics/oracles/t1-cycles/` 作为生成器；输出 HDR 以及 diffuse / glossy 直接与间接分量；按场景哈希加相机哈希缓存到 `.local/diagnostics/oracle-cache/`。
+    2. **往返一致性**：Cycles 回读的深度、法线与引擎 `depth_linear` / `geo_normal` 逐像素对齐（几何一致），太阳直接光可见度与 T0 一致，否则这次 T1 判 INVALID。
+    3. **检测器**：`blockiness`（S2，分块常数结构 / 块边界能量）、`dark-hole`（S4，相对真值的局部欠能量连通块）、`energy-roi`（S3 / S4，ROI 内 log 亮度与色度对真值的偏差）；每个检测器都有注入测试和零误报测试。
+    4. **归因**：按 D2 的产品目录登记 L4–L6 中间产品（`indirect_diffuse`、`indirect_specular`、SSSR 命中 / 回退状态、AO），把 S2 / S3 / S4 的缺陷像素归到 `reflections/*`、`gi/*`、`ao/*` 等 owner，并给出反事实一致率。
+    5. **用例**：L4 / L5 / L6 靶场用例（含设计 §6 D1 中的 `pg-l3-l5-leak`）；`pg-seed-gi-lab` 新增 S2 / S3 / S4 种子位姿；`white-furnace-audit.mjs` 迁入为 T3 用例。
+  - **B 性能与画质同账（原 D5）**
+    6. **旋钮登记**：以全库检索为准登记附录 A 的摊销 / 节流点（含 Wave 4 引入项），每个旋钮有名称、源码位置、owner 和可切换方式。
+    7. **T2 参考模式**：Capture-only altered profile，关闭全部摊销并做 64 次 jitter 累积；在 T0 用例上校准（D3 时延后到这里，见 D3 卡的范围收窄）。
+    8. **扫描与判定**：每个旋钮 on / off（或档位）扫描，画质代价用 A 与 D1–D3 的检测器对 T2 量，性能收益用 GPU timing 量，产出取舍曲线和准入判定（保留 / 收紧 / 退役建议）。只出数据和判定，不改生产默认值。
+  - **C 门禁与收尾（原 D6）**
+    9. **源文件到用例映射**：`engine/src/**` 按目录 / owner 映射到受影响的用例，改动自动选出相关用例。
+    10. **三档门禁**：`smoke / layer / full`，接入日常开发命令；补齐 L0–L2 和其他效果用例。
+    11. **`tools/audit/` 退役**：按设计 §8 处理（保留项不动，迁入项迁入 `tools/diagnostics/`，退役项删除），并给出旧用途到新流程的逐项对照表。2026-12-09 用户收窄：`run-audit.mjs` 大场景模式及其调用脚本保留到 L1/L2 靶场（见决策记录）。
+    12. **文档**：更新 `docs/VALIDATION.md` 和相关 domain 文档；`docs/audits/` 下的两份总账按文档规则标为历史。
+- **范围**：
+  - 可改：`tools/diagnostics/**`、`tools/tests/**`、`validation/labs/proving-ground/**`、`examples/modules/proving-ground/**`、`engine/src/devtools/**`（只新增 Capture-only 产品和 T2 altered profile）、`engine/tests/contract/` 新增文件、`tools/audit/**`（迁移与删除）、`docs/VALIDATION.md` 与相关 domain 文档、根 `package.json` 的门禁脚本。
+  - 只读：生产 ABI 与渲染路径。旋钮只通过已有设置或 Capture-only profile 切换。
+  - 非目标：修复任何渲染缺陷；冻结阈值；用例转正到 `validation/cases/`。
+- **前置**：Blender 5.3（`D:/blender/blender.exe`，工具链清单已标记就绪）；GTX 1650 Ti 与 Chrome WebGPU。
+- **集中验收**：
+  1. 新增检测器（blockiness / dark-hole / energy-roi）注入测试与零误报测试全部通过，D1–D3 的诊断单元测试仍全部通过；
+  2. `pg-seed-gi-lab` 自动报出 **S2、S3、S4** 并给出 owner；**S2–S5** 的台账裁切由用户一次性目视确认（同时闭合 D3 验收 2）；
+  3. T1 往返一致性通过；T2 在 T0 用例上通过校准；
+  4. 附录 A 中每个旋钮都有画质代价、性能收益数据和判定；
+  5. 三档门禁可运行，smoke ≤ 120 s，layer / full 给出实测时长；源文件映射覆盖 `engine/src/render/**` 和 `engine/src/gpu/**`；
+  6. `tools/audit/` 中有效用途已被新流程覆盖、且不再被保留工具调用的退役对象已删除，对照表逐项给出旧用途 → 新流程；`run-audit.mjs` 的大场景模式（scene / cold-start / temporal-suite / vram-soak 用于 sponza / bistro / warehouse）及其调用的脚本保留，标为「待 L1/L2 靶场」（2026-12-09 用户收窄）；
+  7. 与改动直接相关、逐个点名的测试和 `npm --prefix engine run typecheck` 通过。
+- **提交**：闭合时 3 个提交，按 A / B / C 各一个连贯意图；中间检查点不提交。
+- **退出**：满足 1–7 即闭合，D4–D6 一并完成。若 T1 往返一致性在 3 种方案后仍不过，或 Cycles 在 4 GB 显存上无法在可接受时长内出图，停下来附数据询问，B、C 中不依赖 T1 的部分继续推进。
+- **停问**：遵守根 AGENTS.md。另外需要停下来问的情况：阈值冻结；切换某个旋钮必须修改生产外部 ABI；需要修改 Validation Case 冻结协议。
+- **中断恢复**：单卡周期长，中间不提交。按 AGENTS.md「交接先落盘」，会话中断前把检查点证据、否决方案和未修缺陷记进日志，从工作树恢复。
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据 |
@@ -145,6 +182,10 @@ verifies:
 | 2026-12-09 | D2 | 探针的"未滤波"分量定义为生产 point 模式下的结果（含 clip 过渡混合），这样 filter-point 反事实与预测同口径；反事实补帧冻结时间（dt = 0） | 同上 |
 | 2026-12-09 | D2 | 否决"阴影图分辨率加倍"反事实：`clipExtentScale` 已在下限 0.25，引擎拒绝更小值；反事实设置被拒时记为 invalid，不中断运行 | `tools/diagnostics/run.mjs` |
 | 2026-12-09 | D2 | 用户决定：gi-lab 滤波反事实 0.63 标为待定，以现有范围闭合 D2（L4–L7 中间产品随 D3 / D4 登记） | 本页验收结果 |
+| 2026-12-09 | D4–D6 | 用户要求把 D4、D5、D6 合并为一张卡一次完成；交付与退出条件取三节并集，内部按物理真值 → 旋钮同账 → 门禁的依赖顺序推进，闭合时 3 个提交；S5 目视确认并入合并卡集中验收 | [D4 合并卡](#d4-物理真值性能同账与门禁合并卡) |
+| 2026-12-09 | D4 合并卡 | 用户批准扩大范围：写死在生产代码里的摊销点与 T2 参考模式，允许在各 owner 文件中加 **Capture-only 覆盖开关**（只在 devtools Capture 模式下生效，正常运行零开销、不改外部 ABI）；`run-audit.mjs` 的大场景模式（sponza / bistro / warehouse）补建新用例后再删除 | 本页 D4 合并卡、日志检查点 1 |
+| 2026-12-09 | D4 合并卡 | 用户收窄卡片（22:42）：本卡**不做**大场景用例，`pg-scene-*` 草稿删除；`run-audit.mjs` 及其调用的脚本（`white-furnace-audit.mjs`、`blender-cycles-aov.py`、`visual-audit.py`、`toolchain-paths.mjs`）保留，大场景用途标为「待 L1/L2 靶场」，`run-audit.mjs` 的退役推迟到 L1/L2 工作；只用于大场景的 `run-visual-motion-forensics.mjs` / `visual-motion-forensics.py` 同样保留 | 本页 D4 合并卡验收 6、日志 |
+| 2026-12-09 | D4 合并卡 | 用户叫停（22:48）：停止剩余工作，按已完成部分提交，卡片不闭合；本次不删除任何 `tools/audit/` 文件，不再跑 GPU；Capture-only 覆盖开关在 typecheck 通过、默认未武装的前提下一并提交 | 本页状态、日志 |
 
 ## 待验证问题
 

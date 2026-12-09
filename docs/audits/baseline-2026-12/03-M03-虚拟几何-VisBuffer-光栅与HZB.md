@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m03
+state: history
+---
 # M03（L1）：虚拟几何（VG）、VisBuffer、SW/HW 混合光栅与 HZB 剔除深度体检报告
 
 > **体检模块**：`M03`（L1 几何可见性与光栅化层） · **基线提交**：`42ed4b4d` · **综合评级**：**`FAIL`**（几何管线占仓库整帧 GPU **60.9%**，超 30% 红线一倍以上；**Sponza 开启 HZB 反慢 `+9.2% ~ +13.8%`**；Nsight 真机实锤 GPU 严重 Dispatch 屏障空泡与低 SM 占用率 `8.9%–34.6%`、`CS 寄存器分配停顿高达 9.39%`；`l1_vg_cull_instances` 吃满 `SGPR = 106/106`；Spec B 软光栅缺核心优化且 SW 合并关闭 Early-Z）

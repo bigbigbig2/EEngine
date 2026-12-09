@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m11
+state: history
+---
 # 11-M11：镜面反射（SSSR、MirrorSDF 与 IBL 交接）深度体检报告
 
 > **层级**：L6（屏幕空间反射、镜面世界 SDF 回退与环境镜面融合） · **综合评级**：**`FAIL`**（`gi-lab/specular` 5 档粗糙度金属球出现严重交接断层：`r=0.05` 偏暗 `-14.2%` 到 `r=0.50/0.95` 突跳 **`+62%..+86%`（2.48× 悬崖）**，而 `r=0.25` 掉入 **`alpha >= 0.026 && >= 0.055` 双重回退死区**致 HiZ 未命中全吐 `(0,0,0,0)`、`eeSpec` 比 Cycles 暗 `7.1×`；GI 暗将 SSSR `maxRoughness` 从 `0.60` 截断至 `0.35` 导致 **Sponza 白烧 `0.315 ms` 而有效反射 `spLuma = 0.00000`**；Warehouse 环氧地板因 GI 卡死与 `320×184` 低频追踪置信度仅 **`3.96%`**；Bistro 雨天 `puddle-low` 全率 SSSR 耗时 **`0.952 ms`** 且自信度仅 `9.53%`；`work_args` 偏移 44 违反核心 WGSL Uniform 布局规范）

@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/index
+state: history
+---
 # EEngine 2026-12 全方位渲染与性能深度体检档案（Baseline）
 
 > **体检基线提交**：`42ed4b4d`（ECP v2 零生产开销审计通道 + 5 层诊断工具链底座；体检期间不修改任何引擎渲染算法，只查真相、定根因、立门禁）。

@@ -292,6 +292,140 @@
       "capture": [
         15
       ]
+    },
+    {
+      "id": "t1-specular",
+      "seedHint": "S2 metal spheres + glossy lanes",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      },
+      "position": [
+        -5.65,
+        2.15,
+        2.85
+      ],
+      "target": [
+        -8.6,
+        0.85,
+        -1.5
+      ],
+      "note": "gi-lab's named specular view sits inside the red wall (x in [-5.38,-5.02]); the T1 round trip rejects it (Cycles sees the wall's inner face)."
+    },
+    {
+      "id": "t1-specular-floor",
+      "seedHint": "S2 floor mosaic under the sphere rows",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      },
+      "position": [
+        -6.3,
+        1.45,
+        1.9
+      ],
+      "target": [
+        -8.2,
+        0.2,
+        -1.4
+      ]
+    },
+    {
+      "id": "t1-cornell",
+      "view": "cornell",
+      "seedHint": "S3/S4 box contacts, plinth",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      }
+    },
+    {
+      "id": "t1-bluebox",
+      "position": [
+        -4.55,
+        1.55,
+        5.9
+      ],
+      "target": [
+        -3.4,
+        0.8,
+        3.1
+      ],
+      "seedHint": "S4 backlit cobalt box faces",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      }
+    },
+    {
+      "id": "t1-pillars",
+      "view": "pillars",
+      "seedHint": "S3 wall root behind pillars",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      }
+    },
+    {
+      "id": "t1-pillars-root",
+      "view": "pillars",
+      "t": 0.5,
+      "targetDy": -1.2,
+      "seedHint": "S3 wall root close-up",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      }
+    },
+    {
+      "id": "t1-thinwall",
+      "view": "thinwall",
+      "seedHint": "S3/S4 thin-wall room interior",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      }
+    },
+    {
+      "id": "t1-alcove",
+      "view": "alcove",
+      "seedHint": "S4 dark alcove",
+      "lighting": "authored",
+      "t1": true,
+      "settleFrames": 160,
+      "dynamics": {
+        "shutterAuto": false,
+        "movingBox": false,
+        "alcoveLightOrbit": false
+      }
     }
   ],
   "smoke": [
@@ -325,5 +459,24 @@
   "temporal": {
     "enabled": true,
     "baseline": true
-  }
+  },
+  "t1": {
+    "note": "D4 A: T1 Cycles truth. Poses switch to the authored preset (constant 0.08 environment + authored sun) because the physical sky has no Cycles equivalent; the defect owners (SSSR, GI, AO) are the same code paths. Scene animation is switched off for T1 poses so the exported scene equals the rendered frame.",
+    "environmentRadiance": [
+      0.080017,
+      0.080017,
+      0.080017
+    ],
+    "glossyMaxRoughness": 0.55
+  },
+  "t1Poses": [
+    "t1-specular",
+    "t1-specular-floor",
+    "t1-cornell",
+    "t1-bluebox",
+    "t1-pillars",
+    "t1-pillars-root",
+    "t1-thinwall",
+    "t1-alcove"
+  ]
 }

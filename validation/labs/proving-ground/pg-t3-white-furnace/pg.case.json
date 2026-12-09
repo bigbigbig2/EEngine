@@ -1,0 +1,14 @@
+{
+  "id": "pg-t3-white-furnace",
+  "layer": "L0",
+  "kind": "t3",
+  "description": "T3 energy conservation (migrated from tools/audit/white-furnace-audit.mjs): 10 albedo-1 spheres (roughness 0.05..1 x metallic 0/1) + 3 clearcoat spheres in a uniform L = 1 authored environment, GI / AO / SSSR / bloom / jitter / shadows off. Truth: L = 1 on every sphere.",
+  "adapter": "proving-ground",
+  "page": "/modules/proving-ground/white-furnace/index.html",
+  "viewport": [960, 600],
+  "settleFrames": 16,
+  "oracle": { "kind": "T3-white-furnace" },
+  "thresholds": "thresholds.json",
+  "poses": [{ "id": "front", "view": "front" }],
+  "smoke": ["front"]
+}

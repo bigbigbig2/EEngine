@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m09
+state: history
+---
 # 09-M09：屏幕空间 ContactAO 与 GI 遮蔽去重深度体检报告
 
 > **层级**：L4（微尺度接触遮蔽） · **综合评级**：**`FAIL`**（`gi-lab` 全 5 机位对标 Blender 5.3 1.2 m 物理真值 `ContactAO_1m2` 全线偏弱 **`+7.3%..+22.2%`**，`LDR-FLIP = 0.132..0.259`；开关 AO 隔离消融显示 Cornell 全帧能量仅变 `-2.12%`，肉眼几乎无接触感，同时却因 `THIN_OCCLUDER_COMPENSATION = 0` 在方块/立柱轮廓周围打出刺眼前景光晕；更查出 **`giEffectiveAoRadiusMeters` 在 GI 开启时暗中把半径从 `1.0 m` 砍到 `0.35 m`（缩水 `3.43×`）**；零时域历史导致半分辨率运动沸腾；`deferred_env_gi_dir_ao` 达 `97 VGPR`）

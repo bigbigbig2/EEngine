@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m12
+state: history
+---
 # 12-M12：时域重建（TSR/TAA）、运动向量、透明大气与后处理深度体检报告
 
 > **层级**：L7（时域抗锯齿与超分、透明/OIT、大气雾云与后处理终呈） · **综合评级**：**`FAIL`**（全 3 综合实景 × 4 轨迹 12 组 CUDA ColorVideoVDP 评测中 **`10/12` 跌破 AAA 门禁**——`bistro/slow_pan JOD = 2.17`、`sponza/corridor_sprint JOD = 2.40`、`sponza/static_lock JOD = 2.42`、`warehouse/corridor_sprint JOD = 4.29`；1:1 显微镜同时坐实**光泽地板零 Reactive/零虚拟反射 MV 拖影**与 **GI 单帧骤暗硬跳**；Warehouse `hall-overview` `temporal: true/false` 隔离实证 TAA/TSR 直接制造 Rec.2020→709 负值与 `65504 / P_t = 16,120` 永久锁定萤火虫；透明 OIT 存在 `+Inf → NaN` 漏洞、缺折射与局部光阴影；大气空气透视在 `authored` 模式下误开并拖废 `Sky-Only Early-Z`；默认 `scatter = 0.08` Bloom 抬升暗部黑位达 `+3.15 EV`）

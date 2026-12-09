@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m08
+state: history
+---
 # 08-M08：局部光、LocalVSM 与 ReSTIR DI / MegaLights 深度体检报告
 
 > **层级**：L3（局部直接光与随机采样降噪） · **综合评级**：**`FAIL`**（`simready-warehouse` 局部光 Pass 耗时 `0.872 ms` + 降噪 `0.119 ms` + 作业生成 `0.089 ms` = **`1.080 ms` 居仓库第二大热点**；ReSTIR Mode A 彻底丢弃时域复用 + 2×2 粗分块白噪声广播 + 细货架 `nbr_cnt < 3` 时同时关闭滤波和萤火虫钳制，直接导致仓库**60 Hz 噪点沸腾（S5）**；3 个核心局部光内核高达 **`144–160 VGPR`** 导致 GTX 1650 Ti `cs_reg_stall = 9.39%`；`PointLight` 异常除以 `luminance(color)` 导致有色点光在 `gi-lab/alcove` 系统性偏亮 **`+17.1%`（理论 `+32.5%`）**）

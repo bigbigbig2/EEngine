@@ -1,0 +1,199 @@
+{
+  "protocol": "eengine-diagnostics-source-map-v1",
+  "note": "D4 merged card part C: engine source -> proving-ground cases. First matching rule wins (rules are ordered specific -> general). Every git-tracked file under engine/src/render and engine/src/gpu must match a rule (tools/tests/diagnostics-gate.test.mjs). 'poses' limits the layer tier to a pose subset; omitted = all poses of the case. L1 (geometry/visibility) and L2 (material/VT) have no dedicated synthetic range yet: their sources run the whole-frame seed case until those ranges exist (large-scene coverage stays with tools/audit/run-audit.mjs until the L1/L2 proving grounds, user decision 2026-12-09).",
+  "rules": [
+    {
+      "id": "vsm",
+      "match": [
+        "engine/src/render/vsm/",
+        "engine/src/render/lighting/",
+        "engine/src/shaders/opaque_deferred_lighting"
+      ],
+      "layer": "L3",
+      "cases": [
+        "pg-l3-sun-shadow-edge",
+        "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "ao",
+      "match": [
+        "engine/src/render/ao/",
+        "engine/src/shaders/ao/"
+      ],
+      "layer": "L4",
+      "cases": [
+        "pg-seed-gi-lab"
+      ],
+      "poses": [
+        "t1-cornell",
+        "t1-bluebox",
+        "t1-thinwall",
+        "t1-alcove"
+      ]
+    },
+    {
+      "id": "gi",
+      "match": [
+        "engine/src/render/gi/"
+      ],
+      "layer": "L5",
+      "cases": [
+        "pg-seed-gi-lab"
+      ],
+      "poses": [
+        "t1-cornell",
+        "t1-bluebox",
+        "t1-pillars",
+        "t1-pillars-root",
+        "t1-thinwall",
+        "t1-alcove",
+        "s-redwall-turn",
+        "m-fast-pan",
+        "cornell-flicker",
+        "cornell-converge"
+      ]
+    },
+    {
+      "id": "reflections",
+      "match": [
+        "engine/src/render/reflections/"
+      ],
+      "layer": "L6",
+      "cases": [
+        "pg-seed-gi-lab"
+      ],
+      "poses": [
+        "t1-specular",
+        "t1-specular-floor",
+        "specular",
+        "specular-near",
+        "specular-close"
+      ]
+    },
+    {
+      "id": "temporal",
+      "match": [
+        "engine/src/render/temporal/",
+        "engine/src/render/post/"
+      ],
+      "layer": "L7",
+      "cases": [
+        "pg-seed-gi-lab"
+      ],
+      "poses": [
+        "s-redwall-turn",
+        "m-fast-pan",
+        "m-random-whip",
+        "cornell-flicker",
+        "cornell-converge",
+        "s-redwall-gate"
+      ]
+    },
+    {
+      "id": "brdf-energy",
+      "match": [
+        "engine/src/render/surface/",
+        "engine/src/material/",
+        "engine/src/shaders/"
+      ],
+      "layer": "L0",
+      "cases": [
+        "pg-t3-white-furnace",
+        "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "environment",
+      "match": [
+        "engine/src/render/environment/"
+      ],
+      "layer": "L5",
+      "cases": [
+        "pg-t3-white-furnace",
+        "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "virtual-texture",
+      "match": [
+        "engine/src/gpu/VirtualTexture",
+        "engine/src/render/assets/"
+      ],
+      "layer": "L2",
+      "cases": [
+        "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "geometry",
+      "match": [
+        "engine/src/gpu/Geometry",
+        "engine/src/gpu/Cluster",
+        "engine/src/gpu/Visibility",
+        "engine/src/gpu/Hzb",
+        "engine/src/render/foliage/"
+      ],
+      "layer": "L1",
+      "cases": [
+        "pg-seed-gi-lab",
+        "pg-l3-sun-shadow-edge"
+      ]
+    },
+    {
+      "id": "devtools",
+      "match": [
+        "engine/src/devtools/"
+      ],
+      "layer": "capture",
+      "cases": [
+        "pg-seed-gi-lab",
+        "pg-l3-sun-shadow-edge"
+      ]
+    },
+    {
+      "id": "frame-core",
+      "match": [
+        "engine/src/render/pipeline/",
+        "engine/src/render/program/",
+        "engine/src/render/passes/",
+        "engine/src/render/features/",
+        "engine/src/render/",
+        "engine/src/gpu/",
+        "engine/src/framegraph/"
+      ],
+      "layer": "all",
+      "cases": [
+        "pg-t3-white-furnace",
+        "pg-l0-runtime",
+        "pg-l3-sun-shadow-edge",
+        "pg-seed-gi-lab"
+      ]
+    }
+  ],
+  "tiers": {
+    "smoke": {
+      "budgetMs": 120000,
+      "cases": [
+        "pg-seed-gi-lab",
+        "pg-l3-sun-shadow-edge",
+        "pg-t3-white-furnace"
+      ],
+      "args": [
+        "--smoke"
+      ]
+    },
+    "layer": {
+      "description": "cases (and pose subsets) selected by the changed files"
+    },
+    "full": {
+      "description": "every case, every pose, T1 truths included; knob sweep with --knobs",
+      "cases": [
+        "pg-t3-white-furnace",
+        "pg-l0-runtime",
+        "pg-l3-sun-shadow-edge",
+        "pg-seed-gi-lab"
+      ]
+    }
+  }
+}

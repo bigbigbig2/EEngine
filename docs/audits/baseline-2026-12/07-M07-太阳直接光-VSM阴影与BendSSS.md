@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m07
+state: history
+---
 # 07-M07：太阳直接光、VSM 虚拟阴影图与 BendSSS 深度体检报告
 
 > **层级**：L3（直接光与太阳阴影） · **综合评级**：**`FAIL`**（`packPhysicalAtmosphereUniform` 对 `authored` 太阳强套大气透过率导致直光实测偏暗 `-28.0%`、红蓝比暖偏 `1.80×`；G-Buffer 错存平滑法线导致 `pillars` 圆柱 **`26.2%` 受光面爆出黑色垂直条纹**；Bistro 太阳阴影 **`2.381 ms`（Sponza 的 `11.8×`）** 登顶全帧第一热点；`deferred_sun_shadow_vsm_bendsss` 存在真实 **`48 B` 硬件 Scratch 寄存器溢出**）

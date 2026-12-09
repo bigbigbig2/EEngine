@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "status": "draft",
+  "note": "Draft (D4 merged card part C). vramGrowthMiB = live VRAM after undoing all toggles minus before the soak; > 8 MiB that survives the undo is treated as a leak. Freezing or changing requires user approval (AGENTS.md rule 4).",
+  "metrics": {
+    "numeric.nan": { "max": 0 },
+    "numeric.inf": { "max": 0 },
+    "numeric.negative": { "max": 0 },
+    "runtime.uncapturedErrors": { "max": 0 },
+    "runtime.vramGrowthMiB": { "max": 8 },
+    "runtime.vramPeakGrowthMiB": { "report": true },
+    "runtime.readyMs": { "report": true },
+    "runtime.framesToFirstImage": { "report": true },
+    "convergence.framesToConverge": { "report": true }
+  }
+}

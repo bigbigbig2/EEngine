@@ -14,6 +14,9 @@ import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannel, captureChannels, exportSceneForOracle, openSession, pick } from "./browser/session.mjs";
 import { attributeSunShadow, counterfactualAgreement, decodeProbe, recompositionGate } from "./attribution/sun-shadow.mjs";
 import { analyzeTemporalPair, captureHdr, captureTemporalPlanes, runConvergence, runFlicker } from "./temporal-stage.mjs";
+import { runPhysicalStage } from "./physical-stage.mjs";
+import { detectFurnace } from "./detectors/furnace.mjs";
+import { mat4Multiply } from "./lib/mat4.mjs";
 import { detectLeaks } from "./detectors/leak.mjs";
 import { detectNumeric } from "./detectors/numeric.mjs";
 import { detectShadowEdges } from "./detectors/shadow-edge.mjs";
@@ -21,6 +24,7 @@ import { reconstructSurface } from "./oracles/surface.mjs";
 import { analyticSunVisibility } from "./oracles/t0-analytic-shadow.mjs";
 import { buildPanels, writeCrop, writeOverview, writeReport } from "./report.mjs";
 import { combine, evaluateMetrics, validityChecks } from "./verdict.mjs";
+import { encodePng } from "./lib/png.mjs";
 
 const CASES_DIR = resolve(REPO_ROOT, "validation/labs/proving-ground");
 
@@ -52,11 +56,31 @@ const log = (stage, data = {}) => console.log(JSON.stringify({ stage, ...data })
  */
 async function runPose(session, adapter, caseDef, pose, outDir, settle) {
   if (pose.sun) await adapter.setSun(session, pose.sun);
+  // Scene state (lighting preset, animation switches) changes only when a pose needs a different one: each
+  // change republishes the scene, during which no view renders (waitForFrames).
+  const want = { lighting: pose.lighting ?? caseDef._lighting ?? null, dynamics: pose.dynamics ?? caseDef.dynamics ?? null };
+  const cur = caseDef._state ?? { lighting: caseDef._lighting ?? null, dynamics: caseDef.dynamics ?? null };
+  let changed = false;
+  if (want.lighting && want.lighting !== cur.lighting) { await adapter.setLighting(session, want.lighting); changed = true; }
+  if (want.dynamics && JSON.stringify(want.dynamics) !== JSON.stringify(cur.dynamics)) { await adapter.setDynamics(session, want.dynamics); changed = true; }
+  caseDef._state = want;
+  if (changed) {
+    const w = await adapter.waitForFrames(session);
+    if (!w.ready) throw new Error(`${pose.id}: renderer produced no frame within ${w.stepped} frames after the scene change`);
+  }
+  return runPoseInner(session, adapter, caseDef, pose, outDir, settle);
+}
+
+async function runPoseInner(session, adapter, caseDef, pose, outDir, settle) {
+  if (caseDef.oracle?.kind === "T3-white-furnace") return [await analyzeFurnace(session, adapter, caseDef, pose, settle, outDir)];
+  if (pose.runtime) return [await analyzeRuntime(session, adapter, caseDef, pose, settle)];
   if (!pose.motion && !pose.sweep) {
     const t0 = Date.now();
     const resolvedPose = await adapter.setPose(session, pose);
-    await adapter.step(session, settle);
+    await adapter.step(session, pose.settleFrames ?? settle, pose.settleDt ?? 1 / 60);
     const base = await analyzeCapture(session, caseDef, pose.id, outDir, { requestedPose: pose, resolvedPose, driveMs: Date.now() - t0 });
+    // D4 A: T1 physical truth for converged static poses (skipped on the smoke tier unless the pose opts in).
+    if (pose.t1 && (!caseDef.lightArtifacts || pose.t1Smoke)) await runPhysicalStage(session, caseDef, pose, base, outDir);
     await runCounterfactuals(session, adapter, caseDef, pose, base, settle);
     if (pose.flicker) await runFlicker(session, adapter, base, pose.flicker);
     if (pose.convergence) await runConvergence(session, adapter, base, pose, pose.convergence);
@@ -119,6 +143,119 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
   }
   if (pose.motion) await adapter.stopMotion(session);
   return results;
+}
+
+/**
+ * L0 frame-runtime poses (replace tools/audit/run-audit.mjs cold-start / vram-soak modes):
+ *   cold-start: reload the page, time to ready and to the first default-view frame, then a convergence curve
+ *               (checkpoints vs the converged frame) for GI / history warm-up after a cold start;
+ *   vram-soak:  VRAM ledger before, after a long motion roam with scene toggles, and after the toggles are
+ *               undone; growth that survives the undo is a leak. Device health (uncaptured errors, device lost)
+ *               is checked throughout.
+ */
+async function analyzeRuntime(session, adapter, caseDef, pose, settle) {
+  const result = { id: pose.id, requestedPose: pose, runtime: { kind: pose.runtime } };
+  const vram = async () => {
+    const s = await session.ecp("arch", "vram_snapshot", {}).catch((e) => ({ error: String(e.message ?? e) }));
+    const total = s?.liveBytes ?? null; // ResourceAccounting live bytes (retired = pending destruction, not counted)
+    return { totalMiB: typeof total === "number" ? Math.round((total / 2 ** 20) * 100) / 100 : null, error: s?.error };
+  };
+  const health = async () => summarizeHealth(await session.ecp("session", "health").catch((e) => ({ error: String(e.message ?? e) })));
+  const metrics = {};
+  if (pose.runtime === "cold-start") {
+    const t0 = Date.now();
+    await session.page.reload({ waitUntil: "domcontentloaded" });
+    await adapter.ready(session);
+    const readyMs = Date.now() - t0;
+    await adapter.configure(session, caseDef);
+    const w = await adapter.waitForFrames(session, { chunk: 1, maxFrames: 900 });
+    caseDef._state = { lighting: caseDef._lighting ?? null, dynamics: caseDef.dynamics ?? null };
+    // Convergence needs a static scene: the cold start itself keeps the case dynamics, the curve does not.
+    if (pose.dynamics) { await adapter.setDynamics(session, pose.dynamics); caseDef._state.dynamics = pose.dynamics; await adapter.waitForFrames(session); }
+    await adapter.setPose(session, pose);
+    const checkpoints = pose.checkpoints ?? [1, 4, 16, 64, 240];
+    const cps = [];
+    let done = 0;
+    for (const f of checkpoints) { await adapter.step(session, f - done); done = f; cps.push({ frame: f, hdr: await captureHdr(session) }); }
+    await adapter.step(session, settle);
+    const ref = await captureHdr(session);
+    const c = (await import("./detectors/temporal.mjs")).convergenceCurve(cps, ref, caseDef.viewport[0], caseDef.viewport[1]);
+    metrics.runtime = { readyMs, framesToFirstImage: w.ready ? w.stepped : null, coldStartMs: Date.now() - t0 };
+    metrics.convergence = c.metrics;
+    result.convergenceCurve = c.curve;
+  } else if (pose.runtime === "vram-soak") {
+    await adapter.step(session, settle);
+    const before = await vram();
+    const h0 = await health();
+    const frames = pose.frames ?? 1800;
+    const toggles = pose.toggles ?? [];
+    const per = Math.max(1, Math.floor(frames / (toggles.length + 1)));
+    await adapter.startMotion(session, pose.motion ?? "random-whip");
+    for (let k = 0; k <= toggles.length; k++) {
+      await adapter.stepRealtime(session, per, { motion: pose.motion ?? "random-whip" });
+      if (k < toggles.length) {
+        const t = toggles[k];
+        if (t.lighting) await adapter.setLighting(session, t.lighting);
+        if (t.dynamics) await adapter.setDynamics(session, t.dynamics);
+        await adapter.waitForFrames(session);
+      }
+    }
+    await adapter.stopMotion(session);
+    const peak = await vram();
+    // Undo the toggles, settle, and measure what survives.
+    if (caseDef._lighting) await adapter.setLighting(session, caseDef._lighting);
+    if (caseDef.dynamics) await adapter.setDynamics(session, caseDef.dynamics);
+    caseDef._state = { lighting: caseDef._lighting ?? null, dynamics: caseDef.dynamics ?? null };
+    await adapter.waitForFrames(session);
+    await adapter.step(session, settle);
+    const after = await vram();
+    const h1 = await health();
+    const d = (a, b) => (a.totalMiB != null && b.totalMiB != null ? Math.round((a.totalMiB - b.totalMiB) * 100) / 100 : null);
+    metrics.runtime = { frames, vramBeforeMiB: before.totalMiB, vramPeakMiB: peak.totalMiB, vramAfterMiB: after.totalMiB, vramGrowthMiB: d(after, before), vramPeakGrowthMiB: d(peak, before), deviceLost: !!h1?.deviceLost, uncapturedErrors: (h1?.uncapturedErrorCount ?? 0) - (h0?.uncapturedErrorCount ?? 0) };
+    if (before.error || after.error) result.invalidReasons = [`vram_snapshot failed: ${before.error ?? after.error}`];
+  }
+  const hdr = await captureHdr(session).catch(() => null);
+  if (hdr) metrics.numeric = detectNumeric({ width: caseDef.viewport[0], height: caseDef.viewport[1], hdr }, caseDef.detectors?.numeric ?? {}).metrics;
+  result.metrics = metrics;
+  result.invalidReasons ??= [];
+  if (pose.runtime === "vram-soak" && metrics.runtime.vramBeforeMiB == null) result.invalidReasons.push("vram_snapshot returned no total (ledger shape not recognised)");
+  // Each runtime kind is judged only on its own metrics (cold start has no VRAM soak and vice versa).
+  const own = { "cold-start": ["runtime.readyMs", "runtime.framesToFirstImage", "runtime.coldStartMs", "convergence."], "vram-soak": ["runtime.vram", "runtime.uncapturedErrors", "runtime.deviceLost", "runtime.frames"] }[pose.runtime] ?? [];
+  const th = caseDef.thresholdsResolved;
+  const scoped = { ...th, metrics: Object.fromEntries(Object.entries(th.metrics ?? {}).filter(([k]) => k.startsWith("numeric.") || own.some((p) => k.startsWith(p)))) };
+  result.verdict = result.invalidReasons.length ? { status: "INVALID", checks: [] } : evaluateMetrics(metrics, scoped);
+  return result;
+}
+
+/** T3 white furnace: analytic truth L = 1 on every albedo-1 sphere (no sun, no T0). */
+async function analyzeFurnace(session, adapter, caseDef, pose, settle, outDir) {
+  const t0 = Date.now();
+  await adapter.setPose(session, pose);
+  await adapter.step(session, pose.settleFrames ?? settle);
+  const ch = await captureChannels(session, ["linear_hdr", "depth_linear"]);
+  const result = { id: pose.id, requestedPose: pose, captureMs: Date.now() - t0 };
+  if (!ch.linear_hdr.available || !ch.depth_linear.available) {
+    result.invalidReasons = [`capture unavailable: ${ch.linear_hdr.reason ?? ch.depth_linear.reason}`];
+    result.verdict = { status: "INVALID", checks: [] };
+    return result;
+  }
+  const { width, height } = ch.linear_hdr;
+  const camera = ch.depth_linear.meta.camera;
+  const report = await adapter.report(session);
+  const hdr = pick(ch.linear_hdr, [0, 1, 2]);
+  const furnace = detectFurnace({ width, height, hdr, spheres: report.spheres ?? [], camera, mul: mat4Multiply, dist: pick(ch.depth_linear, [0]) }, caseDef.detectors?.furnace ?? {});
+  const numeric = detectNumeric({ width, height, hdr }, caseDef.detectors?.numeric ?? {});
+  const ov = `${pose.id}-overview.png`;
+  writeHdrOverview(join(outDir, ov), hdr, width, height);
+  result.overview = ov;
+  result.camera = { position: camera.position, fovDegrees: camera.fovDegrees };
+  result.resolution = [width, height];
+  result.oracle = { kind: "T3-white-furnace", truth: "L = 1" };
+  result.metrics = { furnace: furnace.metrics, numeric: numeric.metrics };
+  result.furnace = furnace.spheres;
+  result.invalidReasons = furnace.metrics.spheres < (report.spheres?.length ?? 0) ? [`only ${furnace.metrics.spheres}/${report.spheres?.length} spheres measurable`] : [];
+  result.verdict = result.invalidReasons.length ? { status: "INVALID", checks: [] } : evaluateMetrics(result.metrics, caseDef.thresholdsResolved);
+  return result;
 }
 
 function classifyLag(live, settled) {
@@ -289,6 +426,21 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   return result;
 }
 
+function writeHdrOverview(path, hdr, width, height) {
+  const hw = Math.floor(width / 2), hh = Math.floor(height / 2);
+  const lum = [];
+  for (let i = 0; i < width * height; i += 11) lum.push(0.2126 * hdr[i * 3] + 0.7152 * hdr[i * 3 + 1] + 0.0722 * hdr[i * 3 + 2]);
+  lum.sort((a, b) => a - b);
+  const ex = 0.18 / Math.max(lum[lum.length >> 1] ?? 1, 1e-6);
+  const out = new Uint8Array(hw * hh * 4);
+  for (let y = 0; y < hh; y++) for (let x = 0; x < hw; x++) {
+    const i = (y * 2) * width + x * 2;
+    for (let c = 0; c < 3; c++) { const v = Math.max(0, hdr[i * 3 + c] * ex); out[(y * hw + x) * 4 + c] = Number.isFinite(v) ? Math.round(255 * Math.pow(v / (1 + v), 1 / 2.2)) : 255; }
+    out[(y * hw + x) * 4 + 3] = 255;
+  }
+  writeFileSync(path, encodePng(hw, hh, out));
+}
+
 function summarizeHealth(h) {
   if (!h || h.error) return h;
   const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
@@ -325,6 +477,7 @@ async function runCase(session, caseId, args) {
   await adapter.configure(session, caseDef);
   await adapter.step(session, 2);
   ledger.run.pageReport = await adapter.report(session);
+  caseDef._lighting = caseDef.lighting ?? ledger.run.pageReport?.lightingPreset ?? null;
   ledger.run.loadMs = Date.now() - t0;
   for (const pose of poses) {
     for (const r of await runPose(session, adapter, caseDef, pose, outDir, settle)) {
@@ -339,10 +492,33 @@ async function runCase(session, caseId, args) {
   ledger.seeds = seedSummary(caseDef, ledger);
   ledger.attribution = attributionSummary(ledger);
   ledger.temporal = temporalSummary(ledger);
+  ledger.physical = physicalSummary(ledger);
   writeReport(outDir, ledger);
   writeFileSync(resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-latest.json`), JSON.stringify({ dir: outDir, verdict: ledger.verdict, at: ledger.run.startedAt }, null, 2));
-  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution, temporal: ledger.temporal });
-  return { caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution };
+  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution, temporal: ledger.temporal, physical: ledger.physical });
+  return { caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution, seeds: ledger.seeds, physical: ledger.physical };
+}
+
+/** T1 evidence quality (round trip) and pooled owners per seed defect. */
+function physicalSummary(ledger) {
+  const t = ledger.poses.filter((p) => p.t1);
+  if (!t.length) return null;
+  const bySeed = {};
+  for (const p of t) for (const [seed, owners] of Object.entries(p.t1.ownersBySeed ?? {})) {
+    bySeed[seed] ??= {};
+    for (const [o, px] of Object.entries(owners)) bySeed[seed][o] = (bySeed[seed][o] ?? 0) + px;
+  }
+  const main = Object.fromEntries(Object.entries(bySeed).map(([s, o]) => [s, Object.entries(o).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null]));
+  return {
+    poses: t.length,
+    valid: t.filter((p) => p.t1.status === "VALID").length,
+    invalid: t.filter((p) => p.t1.status !== "VALID").map((p) => ({ id: p.id, reason: p.t1.reason })),
+    cached: t.filter((p) => p.t1.cached).length,
+    roundTripMin: t.reduce((m, p) => Math.min(m, p.t1.roundTrip?.geometryMatch ?? 1), 1),
+    sunAgreementMin: t.reduce((m, p) => Math.min(m, p.t1.roundTrip?.sunAgreement ?? 1), 1),
+    ownersBySeed: bySeed,
+    mainOwnerBySeed: main
+  };
 }
 
 /** Case-level evidence quality and attribution correctness: recomposition gate and pooled counterfactuals. */

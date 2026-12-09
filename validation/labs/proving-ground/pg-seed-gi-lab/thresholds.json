@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "draft",
-  "note": "Draft values (D1). Freezing or changing them requires user approval (AGENTS.md rule 4). leak is not tagged S3: D1 showed the wall-root line is not in sun visibility (S3 moved to D4); sun-visibility leaks found here are late shadow updates during motion. Temporal (D3) values are drafts from the design defaults, pending calibration.",
+  "note": "Draft values (D1). Freezing or changing them requires user approval (AGENTS.md rule 4). leak is not tagged S3: D1 showed the wall-root line is not in sun visibility (S3 moved to D4); sun-visibility leaks found here are late shadow updates during motion. Temporal (D3) values are drafts from the design defaults, pending calibration. Physical (D4) S2 / S3 / S4 values are drafts against T1 Cycles truth, not frozen.",
   "metrics": {
     "numeric.nan": {
       "max": 0
@@ -50,6 +50,18 @@
     },
     "convergence.framesToConverge": {
       "report": true
+    },
+    "blockiness.blockTiles": {
+      "max": 1,
+      "seed": "S2"
+    },
+    "dark-hole.darkHoleMaxComponentPx": {
+      "max": 4000,
+      "seed": "S4"
+    },
+    "energy-roi.brightLeakMaxComponentPx": {
+      "max": 48,
+      "seed": "S3"
     }
   }
 }

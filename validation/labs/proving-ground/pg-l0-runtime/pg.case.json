@@ -1,0 +1,19 @@
+{
+  "id": "pg-l0-runtime",
+  "layer": "L0",
+  "kind": "t3",
+  "description": "L0 frame runtime (replaces tools/audit/run-audit.mjs cold-start and vram-soak modes on gi-lab): cold start to first image and convergence timeline; 30 s motion roam with lighting / dynamics toggles and VRAM ledger before / peak / after undo; device health throughout.",
+  "adapter": "gi-lab",
+  "page": "/modules/gi-lab/index.html",
+  "query": { "exposure": "fixed" },
+  "lighting": "noon",
+  "dynamics": { "shutterAuto": true, "movingBox": true, "alcoveLightOrbit": true },
+  "viewport": [1280, 720],
+  "settleFrames": 96,
+  "thresholds": "thresholds.json",
+  "poses": [
+    { "id": "cold-start", "runtime": "cold-start", "view": "cornell", "checkpoints": [1, 4, 16, 64, 240], "dynamics": { "shutterAuto": false, "movingBox": false, "alcoveLightOrbit": false } },
+    { "id": "vram-soak", "runtime": "vram-soak", "view": "cornell", "motion": "random-whip", "frames": 1800, "toggles": [{ "lighting": "authored" }, { "dynamics": { "shutterAuto": false, "movingBox": false, "alcoveLightOrbit": false } }, { "lighting": "sunset" }] }
+  ],
+  "smoke": ["cold-start"]
+}

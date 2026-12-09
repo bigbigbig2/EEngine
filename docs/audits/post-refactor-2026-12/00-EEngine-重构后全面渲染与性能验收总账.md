@@ -1,4 +1,11 @@
+---
+id: audits/post-refactor-2026-12/ledger
+state: history
+---
+
 # 00-EEngine 重构后全面渲染与性能验收总账（Post-Refactor 2026-12）
+
+> **历史资料（2026-12-09 起）**：本总账为人工撰写结论，不再作为验收依据；渲染缺陷的检出、归因与门禁以 [渲染诊断 v3](../../workstreams/render-diagnostics-v3.md) 的用例台账为准（见 [验证入口](../../VALIDATION.md)）。
 
 > **基线对照提交**：`5ca4ccab`（基线全层 12 模块深度体检总账，基于引擎提交 `42ed4b4d`）
 > **L0→L7 主线重构验收提交**：`abcb54ff`（`W1 4c17d839` → `W2 5f91938f` → `W3 a9b05c24` → `W4 d9da4ac3` → `W5 abcb54ff`）

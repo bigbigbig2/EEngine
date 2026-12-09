@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "status": "draft",
+  "note": "Gate value 0.02 carried over from tools/audit/white-furnace-audit.mjs (|L_out - 1| < 2 %). Freezing or changing requires user approval (AGENTS.md rule 4).",
+  "metrics": {
+    "numeric.nan": { "max": 0 },
+    "numeric.inf": { "max": 0 },
+    "numeric.negative": { "max": 0 },
+    "furnace.maxAbsError": { "max": 0.02 },
+    "furnace.maxEnergyGain": { "max": 0.005 },
+    "furnace.meanAbsErrorMax": { "report": true }
+  }
+}

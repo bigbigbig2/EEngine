@@ -33,6 +33,7 @@ verifies:
 | 真实 GPU 的数值、绑定或寿命 | `npm run gpu-oracle -- --list` / `npm run gpu-oracle -- <id>` | 依据 registry 选用例。先 `npm --prefix engine run build:test`，需要 `.test-dist` 的 oracle 会校验输入与输出指纹 |
 | 一个正式浏览器 Case | `node validation/src/runner/run-case.mjs <case-id> [--progress]` | Case YAML 是源；[协议](specs/validation-case.md)定义结果、新鲜度和 dispose，registry 合法不表示 Case 跑过 |
 | 格式和风格 | `npm run format:check -- <path>`、`npm run style -- <path>` | `--verify-wgsl` 是只读修饰项；只有显式 `--write` 会格式化文件 |
+| 渲染缺陷的自动检出与归因（真值对照） | `npm run diag:smoke`（预算 120 s）、`npm run diag:layer`（按改动文件选用例）、`npm run diag:full`（全部用例；`-- --knobs` 加旋钮同账）；单个用例 `node tools/diagnostics/run.mjs <case-id> [--poses a,b]` | 用例在 `validation/labs/proving-ground/`，真值 T0 解析 / T1 Cycles / T2 引擎参考 / T3 白炉；阈值为 draft，冻结需用户确认；产物在 `.local/diagnostics/`。见[渲染诊断工作线](workstreams/render-diagnostics-v3.md) |
 
 仓库跟踪的 WASM 必须有同目录收据并列出对应 hash；历史独立的 `avif_dec.wasm` 由分发闭包测试核对。涉及发布 WASM 输入时，收据失配应按构建脚本重建，不手补 hash。`inputs` 相对仓库，`hashes` 相对收据；`.test-dist` 另有自己的指纹。长检查按 `AGENTS.md` 后台执行，真实 GPU 工作串行。
 

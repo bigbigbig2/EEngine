@@ -33,6 +33,22 @@ function makeHookAdapter(id, hook, defaultPage) {
         if (dynamics) lab.setDynamics(dynamics);
       }, { preset: caseDef.lighting ?? null, dynamics: caseDef.dynamics ?? null });
     },
+    /** Per-pose lighting preset (e.g. T1 poses need the authored constant environment). */
+    async setLighting(session, preset) {
+      await call(session, ({ hook, preset }) => {
+        const lab = globalThis[hook];
+        if (!lab.setLightPreset) throw new Error("page hook has no setLightPreset");
+        lab.setLightPreset(preset);
+      }, { preset });
+    },
+    /** Per-pose scene animation switches (T1 poses render a static scene so the export equals the frame). */
+    async setDynamics(session, dynamics) {
+      await call(session, ({ hook, dynamics }) => {
+        const lab = globalThis[hook];
+        if (!lab.setDynamics) throw new Error("page hook has no setDynamics");
+        lab.setDynamics(dynamics);
+      }, { dynamics });
+    },
     async setSun(session, sun) {
       await call(session, ({ hook, sun }) => {
         const lab = globalThis[hook];
@@ -100,6 +116,26 @@ function makeHookAdapter(id, hook, defaultPage) {
     },
     async stopMotion(session) {
       await call(session, ({ hook }) => globalThis[hook].setMotion?.("off"));
+    },
+    /**
+     * After a scene-level change (lighting preset, dynamics) the renderer republishes the scene and renders no
+     * default view for a while (~200 frames for gi-lab's authored preset). Step until audit products exist
+     * again, in chunks, so the following settle measures convergence rather than republication.
+     */
+    async waitForFrames(session, { maxFrames = 900, chunk = 16 } = {}) {
+      let stepped = 0;
+      const productsReady = () => session.page.evaluate(() => {
+        const r = globalThis.__EENGINE_ECP__?.renderer;
+        return !!r?.inspectAuditProducts?.() && (r._defaultViewState?.frameCount ?? 0) > 0;
+      });
+      const startCount = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
+      while (stepped < maxFrames) {
+        await this.step(session, chunk);
+        stepped += chunk;
+        const now = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
+        if ((await productsReady()) && now > startCount) return { stepped, ready: true };
+      }
+      return { stepped, ready: false };
     },
     async startMotion(session, mode) {
       await call(session, ({ hook, mode }) => globalThis[hook].setMotion(mode), { mode });

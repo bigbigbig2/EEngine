@@ -1,3 +1,7 @@
+---
+id: audits/baseline-2026-12/m02
+state: history
+---
 # M02（L0）：冷启动、流式加载、CPU/Dawn 步调与 VRAM 浸泡深度体检报告
 
 > **体检模块**：`M02`（L0 运行时与资源生命周期层） · **基线提交**：`42ed4b4d` · **综合评级**：**`FAIL`**（`simready-warehouse` 35.7 s 首帧延迟 + 60 s 时 GI 仍未就绪；三景均发生 7–20 次冷启动历史重置风暴；V8 GC 热循环高频分配；仓库 90 s 浸泡净涨 `+49.4 MiB`；存在 `GiWorldSdf.ts:479` 未等 GPU Fence 即销毁缓冲的 UAF 隐患）
