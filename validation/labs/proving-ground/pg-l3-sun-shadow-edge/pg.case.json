@@ -1,0 +1,275 @@
+{
+  "id": "pg-l3-sun-shadow-edge",
+  "layer": "L3",
+  "kind": "proving-ground",
+  "description": "Synthetic L3 target: sun + VSM only (GI/AO/SSSR/bloom/FSR3 off), solid boxes (cube, 6 thin pillars, table, slanted wall, back wall) under a sun elevation/azimuth sweep, static and mid-motion, judged against the T0 analytic sun-visibility oracle.",
+  "adapter": "proving-ground",
+  "page": "/modules/proving-ground/sun-shadow/index.html",
+  "viewport": [
+    1280,
+    720
+  ],
+  "settleFrames": 96,
+  "oracle": {
+    "kind": "T0-analytic-sun-visibility"
+  },
+  "thresholds": "thresholds.json",
+  "gate": true,
+  "smoke": [
+    "pillars-e35a60",
+    "table-e15a60",
+    "s-overview-to-pillars-gate"
+  ],
+  "poses": [
+    {
+      "id": "overview-e60a60",
+      "view": "overview",
+      "sun": [
+        60,
+        60
+      ]
+    },
+    {
+      "id": "pillars-e60a60",
+      "view": "pillars",
+      "sun": [
+        60,
+        60
+      ]
+    },
+    {
+      "id": "table-e60a60",
+      "view": "table",
+      "sun": [
+        60,
+        60
+      ]
+    },
+    {
+      "id": "slant-e60a60",
+      "view": "slant",
+      "sun": [
+        60,
+        60
+      ]
+    },
+    {
+      "id": "grazing-e60a60",
+      "view": "grazing",
+      "sun": [
+        60,
+        60
+      ]
+    },
+    {
+      "id": "wall-e60a60",
+      "view": "wall",
+      "sun": [
+        60,
+        60
+      ]
+    },
+    {
+      "id": "overview-e35a60",
+      "view": "overview",
+      "sun": [
+        35,
+        60
+      ]
+    },
+    {
+      "id": "pillars-e35a60",
+      "view": "pillars",
+      "sun": [
+        35,
+        60
+      ]
+    },
+    {
+      "id": "table-e35a60",
+      "view": "table",
+      "sun": [
+        35,
+        60
+      ]
+    },
+    {
+      "id": "slant-e35a60",
+      "view": "slant",
+      "sun": [
+        35,
+        60
+      ]
+    },
+    {
+      "id": "grazing-e35a60",
+      "view": "grazing",
+      "sun": [
+        35,
+        60
+      ]
+    },
+    {
+      "id": "wall-e35a60",
+      "view": "wall",
+      "sun": [
+        35,
+        60
+      ]
+    },
+    {
+      "id": "overview-e15a60",
+      "view": "overview",
+      "sun": [
+        15,
+        60
+      ]
+    },
+    {
+      "id": "pillars-e15a60",
+      "view": "pillars",
+      "sun": [
+        15,
+        60
+      ]
+    },
+    {
+      "id": "table-e15a60",
+      "view": "table",
+      "sun": [
+        15,
+        60
+      ]
+    },
+    {
+      "id": "slant-e15a60",
+      "view": "slant",
+      "sun": [
+        15,
+        60
+      ]
+    },
+    {
+      "id": "grazing-e15a60",
+      "view": "grazing",
+      "sun": [
+        15,
+        60
+      ]
+    },
+    {
+      "id": "wall-e15a60",
+      "view": "wall",
+      "sun": [
+        15,
+        60
+      ]
+    },
+    {
+      "id": "overview-e35a150",
+      "view": "overview",
+      "sun": [
+        35,
+        150
+      ]
+    },
+    {
+      "id": "pillars-e35a150",
+      "view": "pillars",
+      "sun": [
+        35,
+        150
+      ]
+    },
+    {
+      "id": "table-e35a150",
+      "view": "table",
+      "sun": [
+        35,
+        150
+      ]
+    },
+    {
+      "id": "slant-e35a150",
+      "view": "slant",
+      "sun": [
+        35,
+        150
+      ]
+    },
+    {
+      "id": "grazing-e35a150",
+      "view": "grazing",
+      "sun": [
+        35,
+        150
+      ]
+    },
+    {
+      "id": "wall-e35a150",
+      "view": "wall",
+      "sun": [
+        35,
+        150
+      ]
+    },
+    {
+      "id": "s-overview-to-pillars",
+      "sun": [
+        35,
+        60
+      ],
+      "sweep": {
+        "from": {
+          "view": "overview"
+        },
+        "to": {
+          "view": "pillars"
+        }
+      },
+      "sweepFrames": 60,
+      "capture": [
+        20,
+        40
+      ]
+    },
+    {
+      "id": "s-table-to-slant",
+      "sun": [
+        35,
+        60
+      ],
+      "sweep": {
+        "from": {
+          "view": "table"
+        },
+        "to": {
+          "view": "slant"
+        }
+      },
+      "sweepFrames": 60,
+      "capture": [
+        30
+      ]
+    },
+    {
+      "id": "s-overview-to-pillars-gate",
+      "sun": [
+        35,
+        60
+      ],
+      "sweep": {
+        "from": {
+          "view": "overview"
+        },
+        "to": {
+          "view": "pillars"
+        }
+      },
+      "sweepFrames": 60,
+      "capture": [
+        40
+      ]
+    }
+  ]
+}

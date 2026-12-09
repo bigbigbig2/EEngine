@@ -460,6 +460,14 @@ Object.assign(window, {
       ui.set("shutter-open", String(open));
       updateDynamic(simSeconds, readDynamicState());
     },
+    /** Diagnostics: toggle the animated scene content (skylight shutter, orbiting box/light) deterministically. */
+    setDynamics: (patch: { shutterAuto?: boolean; movingBox?: boolean; alcoveLightOrbit?: boolean }) => {
+      if (patch.shutterAuto !== undefined) ui.set("shutter-auto", patch.shutterAuto);
+      if (patch.movingBox !== undefined) ui.set("moving-box", patch.movingBox);
+      if (patch.alcoveLightOrbit !== undefined) ui.set("alcove-light-orbit", patch.alcoveLightOrbit);
+      updateDynamic(simSeconds, readDynamicState());
+    },
+    views: GI_LAB_VIEWS,
     frames: (count = 1, dt = 1 / 60) => {
       if (!ready || !paused) throw new Error("frames requires a ready paused giLab");
       for (let i = 0; i < count; i++) stepOneFrame(dt);

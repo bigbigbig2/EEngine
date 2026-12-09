@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "status": "draft",
+  "note": "Draft values pending freeze (AGENTS.md rule 4: freezing or changing requires user approval). Same values as pg-seed-gi-lab.",
+  "metrics": {
+    "numeric.nan": {
+      "max": 0
+    },
+    "numeric.inf": {
+      "max": 0
+    },
+    "numeric.negative": {
+      "max": 0
+    },
+    "numeric.fireflies": {
+      "report": true
+    },
+    "shadow-edge.jagTileMaxPx": {
+      "max": 1.0
+    },
+    "shadow-edge.offsetAbsP99Px": {
+      "max": 2.5
+    },
+    "shadow-edge.missedEdgeFraction": {
+      "max": 0.02
+    },
+    "leak.leakMaxComponentPx": {
+      "max": 16
+    },
+    "leak.falseShadowMaxComponentPx": {
+      "max": 16
+    }
+  }
+}

@@ -1,0 +1,115 @@
+// Report artefacts: per-pose overview (engine HDR | engine shadow | oracle | diff), one 4-panel 1:1-pixel crop
+// per finding, and a static report.html over ledger.json. Only crops and metrics are stored; raw float frames
+// are re-captured on demand.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from "./lib/png.mjs";
+import { luminance } from "./detectors/numeric.mjs";
+
+const COLORS = {
+  outside: [40, 28, 52],
+  leak: [255, 40, 40],
+  falseShadow: [40, 120, 255],
+  edgeTruth: [255, 220, 0],
+  edgeEngine: [0, 230, 230]
+};
+
+export function exposureFor(hdr, evalMask) {
+  const lums = [];
+  for (let i = 0; i < evalMask.length; i += 5) if (evalMask[i]) lums.push(luminance(hdr[i * 3], hdr[i * 3 + 1], hdr[i * 3 + 2]));
+  lums.sort((a, b) => a - b);
+  const median = lums.length ? lums[lums.length >> 1] : 1;
+  return 0.18 / Math.max(median, 1e-6);
+}
+
+function tonemap(v, exposure) {
+  const x = Math.max(0, v * exposure);
+  const t = x / (1 + x);
+  return Math.round(255 * Math.pow(t, 1 / 2.2));
+}
+
+/** Build the 4 RGBA panels at full resolution. */
+export function buildPanels({ width, height, hdr, engine, truth, surface, maps }) {
+  const n = width * height;
+  const exposure = exposureFor(hdr, surface.evalMask);
+  const panels = { hdr: new Uint8Array(n * 4), engine: new Uint8Array(n * 4), truth: new Uint8Array(n * 4), diff: new Uint8Array(n * 4) };
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const r = tonemap(hdr[i * 3], exposure), g = tonemap(hdr[i * 3 + 1], exposure), b = tonemap(hdr[i * 3 + 2], exposure);
+    panels.hdr.set([r, g, b, 255], o);
+    const inside = surface.evalMask[i];
+    const e = Math.round(255 * Math.min(1, Math.max(0, engine[i])));
+    const t = Math.round(255 * Math.min(1, Math.max(0, truth[i])));
+    panels.engine.set(inside ? [e, e, e, 255] : [...COLORS.outside, 255], o);
+    panels.truth.set(inside ? [t, t, t, 255] : [...COLORS.outside, 255], o);
+    let c;
+    if (!inside) c = COLORS.outside;
+    else if (maps.leak[i]) c = COLORS.leak;
+    else if (maps.falseShadow[i]) c = COLORS.falseShadow;
+    else if (maps.truthEdge[i]) c = COLORS.edgeTruth;
+    else if (maps.engineEdge[i]) c = COLORS.edgeEngine;
+    else { const l = Math.round((r + g + b) / 3 * 0.45); c = [l, l, l]; }
+    panels.diff.set([...c, 255], o);
+  }
+  return panels;
+}
+
+function blit(dst, dstW, dx, dy, src, srcW, srcH, sx, sy, w, h, scale) {
+  for (let y = 0; y < h * scale; y++) {
+    for (let x = 0; x < w * scale; x++) {
+      const px = sx + Math.floor(x / scale), py = sy + Math.floor(y / scale);
+      const so = px >= 0 && py >= 0 && px < srcW && py < srcH ? (py * srcW + px) * 4 : -1;
+      const d = ((dy + y) * dstW + dx + x) * 4;
+      if (so < 0) dst.set([0, 0, 0, 255], d); else { dst[d] = src[so]; dst[d + 1] = src[so + 1]; dst[d + 2] = src[so + 2]; dst[d + 3] = 255; }
+    }
+  }
+}
+
+export function writeOverview(path, panels, width, height) {
+  const hw = Math.floor(width / 2), hh = Math.floor(height / 2);
+  const out = new Uint8Array(width * height * 4);
+  const order = [panels.hdr, panels.engine, panels.truth, panels.diff];
+  order.forEach((p, k) => {
+    const ox = (k % 2) * hw, oy = Math.floor(k / 2) * hh;
+    for (let y = 0; y < hh; y++) for (let x = 0; x < hw; x++) {
+      const s = ((y * 2) * width + x * 2) * 4, d = ((oy + y) * width + ox + x) * 4;
+      out[d] = p[s]; out[d + 1] = p[s + 1]; out[d + 2] = p[s + 2]; out[d + 3] = 255;
+    }
+  });
+  writeFileSync(path, encodePng(width, height, out));
+}
+
+/** 4-panel crop around a finding: 1:1 source pixels enlarged `scale`x (nearest), panels side by side. */
+export function writeCrop(path, panels, width, height, bbox, { size = 64, scale = 4 } = {}) {
+  const cx = Math.round((bbox[0] + bbox[2]) / 2), cy = Math.round((bbox[1] + bbox[3]) / 2);
+  const half = size >> 1;
+  const sx = cx - half, sy = cy - half;
+  const pw = size * scale, gap = 4;
+  const outW = pw * 4 + gap * 3, outH = pw;
+  const out = new Uint8Array(outW * outH * 4).fill(255);
+  [panels.hdr, panels.engine, panels.truth, panels.diff].forEach((p, k) => blit(out, outW, k * (pw + gap), 0, p, width, height, sx, sy, size, size, scale));
+  writeFileSync(path, encodePng(outW, outH, out));
+  return [sx, sy, sx + size - 1, sy + size - 1];
+}
+
+export function writeReport(dir, ledger) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "ledger.json"), JSON.stringify(ledger, null, 2));
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+  const badge = (s) => `<b class="${s}">${s}</b>`;
+  const rows = ledger.poses.map((p) => `
+    <section><h2>${esc(p.id)} ${badge(p.verdict.status)}</h2>
+    ${p.invalidReasons?.length ? `<p class="INVALID">${p.invalidReasons.map(esc).join("<br>")}</p>` : ""}
+    ${p.overview ? `<img class="ov" src="${esc(p.overview)}"><p class="legend">左上 引擎 HDR · 右上 引擎太阳可见度 · 左下 T0 真值 · 右下 差异（红=漏光 蓝=假阴影 黄=真值阴影边 青=引擎阴影边 紫=不评估）</p>` : ""}
+    <table><tr><th>检查</th><th>值</th><th>阈值</th><th>结果</th></tr>
+    ${p.verdict.checks.map((c) => `<tr><td>${esc(c.key)}${c.seed ? ` <i>(${c.seed})</i>` : ""}</td><td>${esc(c.value ?? "")}</td><td>${c.max !== undefined ? "≤ " + c.max : c.min !== undefined ? "≥ " + c.min : ""}</td><td>${badge(c.status)}</td></tr>`).join("")}
+    </table>
+    ${(p.findings ?? []).map((f) => `<figure><img src="${esc(f.crop)}"><figcaption>${esc(f.kind)} · score ${esc(f.score)} · bbox ${esc(f.bbox.join(","))} · ${esc(JSON.stringify(f.detail))}</figcaption></figure>`).join("")}
+    </section>`).join("");
+  writeFileSync(join(dir, "report.html"), `<!doctype html><meta charset="utf-8"><title>${esc(ledger.case.id)}</title>
+<style>body{font:13px system-ui;margin:16px;background:#111;color:#ddd}img.ov{max-width:100%}figure{margin:8px 0}figure img{image-rendering:pixelated;max-width:100%}
+table{border-collapse:collapse}td,th{border:1px solid #444;padding:2px 6px}.PASS{color:#4c4}.FAIL{color:#f55}.INVALID{color:#fb0}.INFO{color:#8af}.legend{color:#999}</style>
+<h1>${esc(ledger.case.id)} ${badge(ledger.verdict)}</h1>
+<p>HEAD ${esc(ledger.run.head)} · ${esc(ledger.run.startedAt)} · ${esc(ledger.run.adapter ?? "")} · Chrome ${esc(ledger.run.chromeVersion ?? "")} · 阈值 v${esc(ledger.thresholds.version)} (${esc(ledger.thresholds.status)})</p>
+${rows}`);
+}

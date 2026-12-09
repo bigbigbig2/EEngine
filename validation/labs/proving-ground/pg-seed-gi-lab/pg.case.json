@@ -1,0 +1,219 @@
+{
+  "id": "pg-seed-gi-lab",
+  "layer": "L3",
+  "kind": "seed",
+  "description": "Seed reproduction of the user's gi-lab recording (2026-12-09, noon sun, 60 FPS, skylight shutter auto, moving box and orbiting alcove light ON): S1 sun-shadow jaggies and S3 wall-root light leak, judged against a T0 analytic sun-visibility oracle built from the live scene each pose. Motion/sweep poses render real-time paced (no GPU sync between frames) and capture mid-motion.",
+  "adapter": "gi-lab",
+  "page": "/modules/gi-lab/index.html",
+  "query": {
+    "exposure": "fixed"
+  },
+  "lighting": "noon",
+  "dynamics": {
+    "shutterAuto": true,
+    "movingBox": true,
+    "alcoveLightOrbit": true
+  },
+  "viewport": [
+    1280,
+    720
+  ],
+  "settleFrames": 96,
+  "oracle": {
+    "kind": "T0-analytic-sun-visibility"
+  },
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "poses": [
+    {
+      "id": "cornell",
+      "view": "cornell"
+    },
+    {
+      "id": "cornell-near",
+      "view": "cornell",
+      "t": 0.45,
+      "targetDy": -1.2
+    },
+    {
+      "id": "cornell-close",
+      "view": "cornell",
+      "t": 0.7,
+      "targetDy": -1.8
+    },
+    {
+      "id": "alcove",
+      "view": "alcove"
+    },
+    {
+      "id": "alcove-near",
+      "view": "alcove",
+      "t": 0.45,
+      "targetDy": -1.2
+    },
+    {
+      "id": "alcove-close",
+      "view": "alcove",
+      "t": 0.7,
+      "targetDy": -1.8
+    },
+    {
+      "id": "specular",
+      "view": "specular"
+    },
+    {
+      "id": "specular-near",
+      "view": "specular",
+      "t": 0.45,
+      "targetDy": -1.2
+    },
+    {
+      "id": "specular-close",
+      "view": "specular",
+      "t": 0.7,
+      "targetDy": -1.8
+    },
+    {
+      "id": "pillars",
+      "view": "pillars"
+    },
+    {
+      "id": "pillars-near",
+      "view": "pillars",
+      "t": 0.45,
+      "targetDy": -1.2
+    },
+    {
+      "id": "pillars-close",
+      "view": "pillars",
+      "t": 0.7,
+      "targetDy": -1.8
+    },
+    {
+      "id": "thinwall",
+      "view": "thinwall"
+    },
+    {
+      "id": "thinwall-near",
+      "view": "thinwall",
+      "t": 0.45,
+      "targetDy": -1.2
+    },
+    {
+      "id": "thinwall-close",
+      "view": "thinwall",
+      "t": 0.7,
+      "targetDy": -1.8
+    },
+    {
+      "id": "shutter",
+      "view": "shutter"
+    },
+    {
+      "id": "shutter-near",
+      "view": "shutter",
+      "t": 0.45,
+      "targetDy": -1.2
+    },
+    {
+      "id": "shutter-close",
+      "view": "shutter",
+      "t": 0.7,
+      "targetDy": -1.8
+    },
+    {
+      "id": "m-fast-pan",
+      "motion": "fast-pan",
+      "capture": [
+        20,
+        40,
+        60
+      ]
+    },
+    {
+      "id": "m-pillar-disocclusion",
+      "motion": "pillar-disocclusion",
+      "capture": [
+        30,
+        60
+      ]
+    },
+    {
+      "id": "m-random-whip",
+      "motion": "random-whip",
+      "capture": [
+        30,
+        60
+      ]
+    },
+    {
+      "id": "m-orbit",
+      "motion": "orbit",
+      "capture": [
+        40
+      ]
+    },
+    {
+      "id": "s-hall-to-gallery",
+      "sweep": {
+        "from": {
+          "view": "cornell",
+          "t": 0.35,
+          "targetDy": -1.0
+        },
+        "to": {
+          "view": "specular",
+          "t": 0.2,
+          "targetDy": -0.8
+        }
+      },
+      "capture": [
+        20,
+        40,
+        60
+      ],
+      "sweepFrames": 60
+    },
+    {
+      "id": "s-pillars-walk",
+      "sweep": {
+        "from": {
+          "view": "pillars"
+        },
+        "to": {
+          "view": "pillars",
+          "t": 0.6,
+          "targetDy": -1.6
+        }
+      },
+      "capture": [
+        25,
+        50
+      ],
+      "sweepFrames": 50
+    },
+    {
+      "id": "g-hall-to-gallery",
+      "sweep": {
+        "from": {
+          "view": "cornell",
+          "t": 0.35,
+          "targetDy": -1.0
+        },
+        "to": {
+          "view": "specular",
+          "t": 0.2,
+          "targetDy": -0.8
+        }
+      },
+      "sweepFrames": 60,
+      "capture": [
+        40
+      ]
+    }
+  ],
+  "smoke": [
+    "pillars-close",
+    "g-hall-to-gallery"
+  ]
+}

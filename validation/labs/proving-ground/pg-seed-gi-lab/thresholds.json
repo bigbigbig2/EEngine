@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "status": "draft",
+  "note": "Draft values (D1). Freezing or changing them requires user approval (AGENTS.md rule 4). leak is not tagged S3: D1 showed the wall-root line is not in sun visibility (S3 moved to D4); sun-visibility leaks found here are late shadow updates during motion.",
+  "metrics": {
+    "numeric.nan": { "max": 0 },
+    "numeric.inf": { "max": 0 },
+    "numeric.negative": { "max": 0 },
+    "numeric.fireflies": { "report": true },
+    "shadow-edge.jagTileMaxPx": { "max": 1.0, "seed": "S1" },
+    "shadow-edge.offsetAbsP99Px": { "max": 2.5, "seed": "S1" },
+    "shadow-edge.missedEdgeFraction": { "max": 0.02 },
+    "leak.leakMaxComponentPx": { "max": 16 },
+    "leak.falseShadowMaxComponentPx": { "max": 16 }
+  }
+}
