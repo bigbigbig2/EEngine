@@ -55,7 +55,11 @@ test("buildTerrainAppearanceGraph compiles 4-layer world-space bi-planar cliff r
   assert.ok(program.inputs.some((inp) => inp.name === "uv0"));
   assert.ok(program.inputs.some((inp) => inp.name === "worldPosition"));
   assert.ok(program.inputs.some((inp) => inp.name === "worldNormal"));
-  assert.equal(compiled.samples.length, 12, "8 planar + 4 biplanar (XY/ZY albedo+normal) samples");
+  assert.equal(
+    compiled.samples.length,
+    13,
+    "8 planar + 4 warped biplanar (XY/ZY albedo+normal) + 1 oblique macro strata cliff sample"
+  );
   assert.match(program.source, /native_material_sample_/, "expected lowered native texture sample calls");
 });
 

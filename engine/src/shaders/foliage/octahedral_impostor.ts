@@ -238,7 +238,7 @@ struct BakeUniform {
   base_color: vec4f,
   // x = roughness, y = metallic, z = ao, w = translucencyWeight
   orm_sss: vec4f,
-  // x = alphaCutoff, y = hasBaseTex (0/1), z = isAlphaMasked (0/1), w = reserved
+  // x = alphaCutoff, y = hasBaseTex (0/1), z = isAlphaMasked (0/1), w = hasOrmTex (0/1)
   flags: vec4f,
   // Local submesh transform (model -> prototype space)
   model_0: vec4f,
@@ -250,6 +250,7 @@ struct BakeUniform {
 @group(0) @binding(0) var<uniform> bake: BakeUniform;
 @group(0) @binding(1) var base_tex: texture_2d<f32>;
 @group(0) @binding(2) var base_sampler: sampler;
+@group(0) @binding(3) var orm_tex: texture_2d<f32>;
 
 struct BakeVsIn {
   @location(0) position: vec3f,
@@ -319,10 +320,18 @@ fn fs_bake(in: BakeVsOut, @builtin(front_facing) front_facing: bool) -> BakeFsOu
   } else if (!front_facing) {
     n = -n;
   }
-  // Botanical abaxial leaf underside lift during bake so undersides in the atlas
-  // match near 3D mesh optics seamlessly.
+  // Subtle abaxial leaf underside lift during bake without washing out impostor luminance vs 3D meshes.
   if (!front_facing && is_foliage) {
-    albedo *= vec3f(1.16, 1.14, 1.22);
+    albedo *= vec3f(1.04, 1.03, 1.05);
+  }
+  var tex_ao = 1.0;
+  var tex_rough = 1.0;
+  var tex_metal = 1.0;
+  if (bake.flags.w > 0.5) {
+    let orm_texel = textureSample(orm_tex, base_sampler, in.uv);
+    tex_ao = orm_texel.r;
+    tex_rough = orm_texel.g;
+    tex_metal = orm_texel.b;
   }
   var out: BakeFsOut;
   // Store linear RGB encoded as sRGB-friendly unorm (sRGB encode for rgba8unorm precision)
@@ -330,9 +339,9 @@ fn fs_bake(in: BakeVsOut, @builtin(front_facing) front_facing: bool) -> BakeFsOu
   out.albedo_alpha = vec4f(srgb, saturate(alpha));
   out.normal_depth = vec4f(n * 0.5 + vec3f(0.5), saturate(in.linear_depth));
   out.orm_sss = vec4f(
-    saturate(bake.orm_sss.z * in.canopy_ao),
-    saturate(bake.orm_sss.x),
-    saturate(bake.orm_sss.y),
+    saturate(bake.orm_sss.z * in.canopy_ao * tex_ao),
+    saturate(bake.orm_sss.x * tex_rough),
+    saturate(bake.orm_sss.y * tex_metal),
     saturate(bake.orm_sss.w)
   );
   return out;
@@ -1542,12 +1551,14 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   }
 
   // Exact 1:1 parity with 3D foliage_optics.ts deep botanical interior shadow cavities
-  // (0.24 crown_ao / 0.32 sky_vis restores crisp dark branch pockets instead of flat pastel balls).
-  let crown_ao = mix(0.24, 1.0, pow(canopy_ao, 1.15));
-  let crown_sky = mix(0.32, 1.0, sky_vis);
-  let trunk_ao = mix(0.60, 1.0, canopy_ao);
-  let ground_contact = mix(0.45, 1.0, smoothstep(-0.98, -0.32, rel_obj_n.y));
-  var ao = saturate(select(orm.x * trunk_ao, crown_ao * crown_sky, is_foliage) * ground_contact);
+  // while preserving baked material ORM occlusion (tex_ao) recovered from orm.x.
+  let baked_ao_floor = select(0.55, 0.24, is_foliage);
+  let tex_ao = clamp(orm.x / max(mix(baked_ao_floor, 1.0, canopy_ao), 0.24), 0.22, 1.0);
+  let crown_ao = mix(0.20, 1.0, pow(canopy_ao, 1.22));
+  let crown_sky = mix(0.28, 1.0, sky_vis);
+  let trunk_ao = mix(0.55, 1.0, canopy_ao);
+  let ground_contact = mix(0.42, 1.0, smoothstep(-0.98, -0.32, rel_obj_n.y));
+  var ao = saturate(tex_ao * select(trunk_ao, crown_ao * crown_sky, is_foliage) * ground_contact);
   let dielectric_f0 = select(0.04, 0.024, is_foliage);
   var spec_f0 = mix(vec3f(dielectric_f0), albedo, metallic);
   ${
@@ -1702,7 +1713,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
       if (is_foliage) {
         // Restrained sub-pixel wrap only for very far mips so mid/far mountain forests retain
         // deep dramatic shadow contrast instead of washing out into flat light-green blobs.
-        let dist_wrap = smoothstep(1.2, 3.0, mip_lod) * (1.0 - normal_spread) * 0.12;
+        let dist_wrap = smoothstep(1.2, 3.0, mip_lod) * (1.0 - normal_spread) * 0.06;
         if (dist_wrap > 0.005) {
           let ndl_raw = dot(shade_normal, sun_dir);
           let ndl_soft = mix(response.no_l, clamp(0.02 + 0.52 * ndl_raw, 0.0, 0.72), dist_wrap);
@@ -1721,7 +1732,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   // Bent vertical sky bias lifts diffuse IBL lookup slightly toward unobstructed zenith sky.
   let ibl_dir = select(
     shade_normal,
-    normalize(mix(shade_normal, vec3f(0.0, 1.0, 0.0), bent_up * (1.0 - normal_spread) * 0.45)),
+    normalize(mix(shade_normal, vec3f(0.0, 1.0, 0.0), bent_up * (1.0 - normal_spread) * 0.28)),
     is_foliage
   );
   let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, ibl_dir, 0u);
@@ -1734,7 +1745,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
     let view_dep = sample_native_environment_atlas(environment_specular, environment_sampler, -view_dir, back_rough);
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
-    let sss_vis = mix(0.42, 1.0, ao);
+    let sss_vis = mix(0.16, 1.0, ao);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * sss_vis;
   }
   let spec_ao = eengine_specular_ao_lagarde(no_v, ao, roughness);

@@ -96,6 +96,7 @@ interface PreparedSubmesh {
   readonly flags: readonly [number, number, number, number];
   readonly model: Float32Array;
   readonly albedoTexture: GPUTexture;
+  readonly ormTexture: GPUTexture;
   readonly ownsTexture: boolean;
   readonly subsurfaceColor: readonly [number, number, number];
   readonly subsurfaceWeight: number;
@@ -264,9 +265,10 @@ function expandToRgba8(
   return null;
 }
 
-function tryUploadAlbedoTexture(
+function tryUploadBakeTexture(
   device: GPUDevice,
-  texture: Texture | undefined
+  texture: Texture | undefined,
+  forceLinear: boolean
 ): { readonly gpuTexture: GPUTexture; readonly hasTexture: boolean } | null {
   const image = texture?.image;
   if (!image || image.width <= 0 || image.height <= 0 || image.source == null) {
@@ -275,7 +277,8 @@ function tryUploadAlbedoTexture(
   const width = image.width;
   const height = image.height;
   // Match GPUTextureUpload / WebCookSceneSource convention: color_space === 1 is sRGB, 0/2 is linear.
-  const format: GPUTextureFormat = image.color_space === 1 ? "rgba8unorm-srgb" : "rgba8unorm";
+  const format: GPUTextureFormat =
+    !forceLinear && image.color_space === 1 ? "rgba8unorm-srgb" : "rgba8unorm";
   const src = image.source as Record<string, unknown>;
 
   // Browser external image sources (ImageBitmap / HTMLCanvasElement / OffscreenCanvas)
@@ -285,7 +288,9 @@ function tryUploadAlbedoTexture(
     (typeof OffscreenCanvas !== "undefined" && src instanceof OffscreenCanvas)
   ) {
     const gpuTex = device.createTexture({
-      label: "OctahedralImpostorBaker/albedoExternal",
+      label: forceLinear
+        ? "OctahedralImpostorBaker/ormExternal"
+        : "OctahedralImpostorBaker/albedoExternal",
       size: [width, height, 1],
       format,
       usage:
@@ -320,7 +325,9 @@ function tryUploadAlbedoTexture(
   }
 
   const gpuTex = device.createTexture({
-    label: "OctahedralImpostorBaker/albedoRaw",
+    label: forceLinear
+      ? "OctahedralImpostorBaker/ormRaw"
+      : "OctahedralImpostorBaker/albedoRaw",
     size: [width, height, 1],
     format,
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
@@ -496,9 +503,13 @@ export function bakeOctahedralImpostor(
     tempBuffers.push(iBuf);
 
     const mat = sub.material instanceof StandardMaterial ? sub.material : undefined;
-    const uploaded = mat ? tryUploadAlbedoTexture(device, mat.texture_albedo) : null;
-    if (uploaded) {
-      tempTextures.push(uploaded.gpuTexture);
+    const uploadedAlbedo = mat ? tryUploadBakeTexture(device, mat.texture_albedo, false) : null;
+    if (uploadedAlbedo) {
+      tempTextures.push(uploadedAlbedo.gpuTexture);
+    }
+    const uploadedOrm = mat ? tryUploadBakeTexture(device, mat.texture_orm, true) : null;
+    if (uploadedOrm) {
+      tempTextures.push(uploadedOrm.gpuTexture);
     }
 
     const cullMode: GPUCullMode =
@@ -539,10 +550,16 @@ export function bakeOctahedralImpostor(
       ormSss: mat
         ? [mat.roughness_factor, mat.metallic_factor, 1.0, sssW]
         : [0.8, 0.0, 1.0, 0.0],
-      flags: [alphaCutoff, uploaded ? 1.0 : 0.0, isAlphaTest ? 1.0 : 0.0, 0.0],
+      flags: [
+        alphaCutoff,
+        uploadedAlbedo ? 1.0 : 0.0,
+        isAlphaTest ? 1.0 : 0.0,
+        uploadedOrm ? 1.0 : 0.0
+      ],
       model,
-      albedoTexture: uploaded ? uploaded.gpuTexture : fallbackWhiteTex,
-      ownsTexture: uploaded !== null,
+      albedoTexture: uploadedAlbedo ? uploadedAlbedo.gpuTexture : fallbackWhiteTex,
+      ormTexture: uploadedOrm ? uploadedOrm.gpuTexture : fallbackWhiteTex,
+      ownsTexture: uploadedAlbedo !== null || uploadedOrm !== null,
       subsurfaceColor: sssColor,
       subsurfaceWeight: sssW,
       subsurfacePower: mat ? mat.subsurface_power : 12,
@@ -636,7 +653,8 @@ export function bakeOctahedralImpostor(
         buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BAKE_UNIFORM_BYTES }
       },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } }
     ]
   });
   const bakeLayout = device.createPipelineLayout({
@@ -750,7 +768,8 @@ export function bakeOctahedralImpostor(
       entries: [
         { binding: 0, resource: { buffer: bakeUbo, offset: 0, size: BAKE_UNIFORM_BYTES } },
         { binding: 1, resource: sub.albedoTexture.createView() },
-        { binding: 2, resource: baseSampler }
+        { binding: 2, resource: baseSampler },
+        { binding: 3, resource: sub.ormTexture.createView() }
       ]
     })
   );

@@ -217,20 +217,44 @@ export function buildTerrainAppearanceGraph(
     const slopeSmooth = mul(mul(slopeLin, slopeLin), sub(g.constant(3), mul(g.constant(2), slopeLin)));
     const rockMask = clamp01(add(slopeSmooth, mul(mul(rockHint, slopeSmooth), g.constant(0.35))));
 
-    // Bi-planar side weights normalized across X-facing (ZY) and Z-facing (XY) cliff planes
+    // Sharp pow(abs(n), 4) side weights narrow the 45-degree seam so X-facing (ZY)
+    // and Z-facing (XY) cliff planes never cross-hatch into a symmetric diamond waffle.
     const nx2 = mul(anx, anx);
     const nz2 = mul(anz, anz);
-    const invSide = g.operation("divide", one, g.operation("max", add(nx2, nz2), g.constant(1e-4)));
-    const wx = mul(nx2, invSide);
-    const wz = mul(nz2, invSide);
+    const nx4 = mul(nx2, nx2);
+    const nz4 = mul(nz2, nz2);
+    const invSide = g.operation("divide", one, g.operation("max", add(nx4, nz4), g.constant(1e-5)));
+    const wx = mul(nx4, invSide);
+    const wz = mul(nz4, invSide);
     const wx3 = g.combine(wx, wx, wx);
     const wz3 = g.combine(wz, wz, wz);
     const wx2 = g.combine(wx, wx);
     const wz2 = g.combine(wz, wz);
 
+    // Organic geological strata domain warp breaks axis-aligned tiling seams on steep cliffs
+    const strataWaveA = g.operation("sin", add(mul(px, g.constant(0.085)), mul(pz, g.constant(0.062))));
+    const strataWaveB = g.operation("cos", sub(mul(px, g.constant(0.19)), mul(pz, g.constant(0.14))));
+    const warpY = add(mul(strataWaveA, g.constant(1.45)), mul(strataWaveB, g.constant(0.65)));
+    const warpH = mul(
+      g.operation("cos", add(mul(py, g.constant(0.16)), mul(px, g.constant(0.05)))),
+      g.constant(0.85)
+    );
+
     const invTile = 1 / Math.max(0.5, cliff.metersPerTile ?? 7.0);
-    const uvXY = g.combine(mul(px, g.constant(invTile)), mul(py, g.constant(invTile)));
-    const uvZY = g.combine(mul(pz, g.constant(invTile)), mul(py, g.constant(invTile)));
+    const uvXY = g.combine(
+      mul(add(px, warpH), g.constant(invTile)),
+      mul(add(py, warpY), g.constant(invTile))
+    );
+    const uvZY = g.combine(
+      mul(sub(pz, warpH), g.constant(invTile)),
+      mul(add(py, warpY), g.constant(invTile))
+    );
+    // Oblique macro rock strata plane (~3.7x larger tile) breaks long-range repetition on broad ridges
+    const macroInvTile = invTile * 0.27;
+    const uvMacro = g.combine(
+      mul(sub(mul(px, g.constant(0.80)), mul(pz, g.constant(0.60))), g.constant(macroInvTile)),
+      mul(add(add(mul(py, g.constant(0.90)), mul(px, g.constant(0.18))), warpY), g.constant(macroInvTile))
+    );
 
     const cliffAlbBinding = snapshotAppearanceTexture(cliff.albedo, "srgb-rgb", [0, 0], [1, 1]);
     const cliffNormBinding = snapshotAppearanceTexture(
@@ -244,7 +268,19 @@ export function buildTerrainAppearanceGraph(
     );
     const cAlbXY = rgb(g.texture(cliffAlbBinding, uvXY));
     const cAlbZY = rgb(g.texture(cliffAlbBinding, uvZY));
-    const cAlbBi = add(mul(cAlbXY, wz3), mul(cAlbZY, wx3));
+    const cAlbDetail = add(mul(cAlbXY, wz3), mul(cAlbZY, wx3));
+    const cAlbMacro = rgb(g.texture(cliffAlbBinding, uvMacro));
+    const macroStrataLuma = add(
+      add(mul(ch(cAlbMacro, 0), g.constant(0.30)), mul(ch(cAlbMacro, 1), g.constant(0.59))),
+      mul(ch(cAlbMacro, 2), g.constant(0.11))
+    );
+    const macroStrataMod = g.operation(
+      "clamp",
+      add(g.constant(0.58), mul(macroStrataLuma, g.constant(2.1))),
+      g.constant(0.54),
+      g.constant(1.36)
+    );
+    const cAlbBi = mul(cAlbDetail, g.combine(macroStrataMod, macroStrataMod, macroStrataMod));
 
     const cNormXY = rgb(g.texture(cliffNormBinding, uvXY));
     const cNormZY = rgb(g.texture(cliffNormBinding, uvZY));
