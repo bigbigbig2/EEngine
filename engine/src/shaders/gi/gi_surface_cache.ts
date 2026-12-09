@@ -1212,7 +1212,15 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, xi0);
   let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
   if bounceHit.kind == ${0}u {
-    let radiance = gi_world_radiance(bounceHit.position, bounceHit.normal);
+    var radiance = gi_world_radiance(bounceHit.position, bounceHit.normal);
+    if !radiance.ready {
+      // Snap back from fine (0.06 m) / coarse (0.20 m) SDF hitEps stand-off onto the true surface voxel
+      // so recursive multi-bounce rays never drop ~40% of energy on unbirthed air-side voxels.
+      radiance = gi_world_radiance(bounceHit.position - bounceHit.normal * 0.06, bounceHit.normal);
+    }
+    if !radiance.ready {
+      radiance = gi_world_radiance(bounceHit.position - bounceHit.normal * 0.20, bounceHit.normal);
+    }
     if radiance.ready {
       flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
       bounceRadiance = radiance.Lo;

@@ -20,7 +20,7 @@ test("Wave 3 Pass 2B2 reads shared half-res PrevLitHistory (rgba16float + r32flo
   assert.ok(resolve.includes("gi_prev_lit_hdr: texture_2d<f32>"));
   assert.ok(resolve.includes("gi_prev_lit_depth: texture_2d<f32>"));
   assert.ok(resolve.includes("gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0)"));
-  assert.ok(resolve.includes("let rad = gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
+  assert.ok(resolve.includes("gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
 });
 
 test("Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes preserve exact 2*pi solid angle", () => {

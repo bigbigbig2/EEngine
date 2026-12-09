@@ -65,7 +65,7 @@ test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA ag
   assert.ok(RESTIR_DI_GLOSSY_R_MIN >= 0.35 && RESTIR_DI_GLOSSY_R_MAX >= 0.5);
 
   const traceWgsl = giScreenProbeScreenTraceWgsl(false, 4);
-  assert.ok(traceWgsl.includes("STRATIFIED_4X4"));
+  assert.ok(traceWgsl.includes("wg_top_blocks"));
 
   const edgeWgsl = giEdgeStabilizeWgsl();
   assert.ok(!edgeWgsl.includes("let worldN = outCoord + vec2i(dx, dy);"));

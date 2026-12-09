@@ -249,20 +249,16 @@ async function waitForHttp(url, timeoutMs = 25000) {
 
 export async function ensureVite(existingUrl) {
   if (existingUrl) return { url: existingUrl, stop() {} };
-  try {
-    const r = await fetch("http://127.0.0.1:5173/", { signal: AbortSignal.timeout(1200) });
-    if (r.ok || r.status === 404) return { url: "http://127.0.0.1:5173", stop() {} };
-  } catch {
-    // spawn isolated Vite
-  }
+  // Never reuse an arbitrary 127.0.0.1:5173 process (it may belong to another checkout or stale cache).
+  // Always spawn an isolated fresh Vite instance in examples/ with --force.
   const port = 5283;
   const url = `http://127.0.0.1:${port}`;
   const proc = spawn(
     process.platform === "win32" ? "cmd.exe" : "npx",
     process.platform === "win32"
-      ? ["/c", "npx", "vite", "--config", "examples/vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort"]
-      : ["vite", "--config", "examples/vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort"],
-    { cwd: REPO_ROOT, stdio: "ignore" }
+      ? ["/c", "npx", "vite", "--config", "vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort", "--force"]
+      : ["vite", "--config", "vite.config.ts", "--port", String(port), "--host", "127.0.0.1", "--strictPort", "--force"],
+    { cwd: path.join(REPO_ROOT, "examples"), stdio: "ignore" }
   );
   await waitForHttp(url, 30000);
   return {
@@ -573,12 +569,18 @@ async function runStage2GiLab(outDir, viteUrl, opts) {
         return { ok: true, report: window.giLab.report() };
       });
       if (!applied.ok) throw new Error(`gi-lab automation failed: ${applied.reason}`);
-      // Wait for GI World SDF + SurfaceCache + full gi.fade === 1 before capturing View #1!
+      // Wait for GI World SDF + SurfaceCache + async GiScreenProbes pipelines + initial updates before View #1!
       await page.waitForFunction(() => {
         const rep = window.giLab?.report?.();
         const gi = rep?.gi;
-        return Boolean(gi && (gi.worldReady || gi.worldSdf?.ready));
-      }, { timeout: 60_000 }).catch(() => {});
+        return Boolean(
+          gi &&
+          (gi.worldReady || gi.worldSdf?.ready) &&
+          Number(gi.probesPerUpdate ?? 0) > 0 &&
+          Number(gi.screens ?? 0) > 0 &&
+          Number(gi.worldUpdates ?? 0) >= 32
+        );
+      }, { timeout: 90_000 }).catch(() => {});
       await ecp(page, "visual", "wait_settle", { frames: 64 });
 
       const aovChannels = [
@@ -607,7 +609,7 @@ async function runStage2GiLab(outDir, viteUrl, opts) {
             window.giLab.setView(v);
           }
         }, { v: view, p: pose });
-        await ecp(page, "visual", "wait_settle", { frames: 32 });
+        await ecp(page, "visual", "wait_settle", { frames: 64 });
       };
 
       for (const view of opts.views) {

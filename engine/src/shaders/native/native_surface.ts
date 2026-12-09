@@ -414,13 +414,16 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     if weight < 1e-5 {
       continue;
     }
-    let raw0 = textureLoad(native_gi_sh0, at, 0);
     let raw1 = textureLoad(native_gi_sh1, at, 0);
+    let sky_conf = unpack2x16float(raw1.z);
+    if sky_conf.y <= 1e-4 {
+      continue;
+    }
+    let raw0 = textureLoad(native_gi_sh0, at, 0);
     let wh = ${H}(weight);
     sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
     sh_g += ${H4}(vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w))) * wh;
     sh_b += ${H4}(vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y))) * wh;
-    let sky_conf = unpack2x16float(raw1.z);
     let react_flags = unpack2x16float(raw1.w);
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
@@ -487,9 +490,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       }
       let weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
       if weight > 1e-5 {
-        let raw0 = textureLoad(native_gi_sh0, at, 0);
         let raw1 = textureLoad(native_gi_sh1, at, 0);
         let sky_conf = unpack2x16float(raw1.z);
+        if sky_conf.y <= 1e-4 {
+          continue;
+        }
+        let raw0 = textureLoad(native_gi_sh0, at, 0);
         let react_flags = unpack2x16float(raw1.w);
         let wh = ${H}(weight);
         sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
@@ -508,23 +514,26 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
       }
       let is_crease = rel <= 0.24 && raw_nd >= 0.20;
-      let is_sil = !is_crease && !fb_is_crease && raw_nd >= 0.10;
-      let is_rim = !is_crease && !is_sil && rel <= 0.04;
+      let is_rim = !is_crease && rel <= 0.20;
+      let is_sil = !is_crease && !is_rim && !fb_is_crease && raw_nd >= 0.10;
       if !is_crease && !is_sil && !is_rim {
         continue;
       }
-      let raw0 = textureLoad(native_gi_sh0, at, 0);
       let raw1 = textureLoad(native_gi_sh1, at, 0);
+      let sky_conf = unpack2x16float(raw1.z);
+      if sky_conf.y <= 1e-4 {
+        continue;
+      }
+      let raw0 = textureLoad(native_gi_sh0, at, 0);
       let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
       let dc_lum = dot(dc, vec3f(0.2126, 0.7152, 0.0722));
       let lum_den = dc_lum + 0.0005;
       let inv_lum = 1.0 / (lum_den * lum_den);
-      let sky_conf = unpack2x16float(raw1.z);
       let react_flags = unpack2x16float(raw1.w);
       if is_rim {
-        // Emergency 1-px sub-half-res doorway lintel / pillar-capital rim healer strictly on
-        // the exact same object depth (rel <= 4%) so thin bevels never drop to invalid/Sky-IBL.
-        let rw = ring_w * smoothstep(0.04, 0.0, rel) * inv_lum;
+        // Emergency sub-tile doorway lintel / box-bevel / pillar rim healer strictly on
+        // the exact same object depth (rel <= 20%) so thin side faces never drop to black/Sky-IBL.
+        let rw = ring_w * smoothstep(0.20, 0.0, rel) * inv_lum;
         if rw > 1e-9 {
           rim_dc += dc * (0.85 * rw);
           rim_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * rw;
@@ -590,14 +599,6 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         sh_b = mix(cb, sh_b, ring_cover);
         vis = mix(cvis, vis, ring_cover_f);
       }
-    } else if !has_fb && !fb_is_crease && sky_empty_cnt >= 2u && fb_w > 1e-9 {
-      let inv_s = 1.0 / fb_w;
-      let dc = fb_dc * inv_s;
-      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
-      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
-      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
-      vis = fb_vis * inv_s;
-      has_fb = true;
     } else if !has_fb && !has_c0 && rim_w > 1e-9 {
       let inv_rm = 1.0 / rim_w;
       let dc = rim_dc * inv_rm;
@@ -605,6 +606,16 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
       sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
       vis = rim_vis * inv_rm;
+      has_fb = true;
+    } else if !has_fb && !has_c0 && !fb_is_crease && fb_w > 1e-9 {
+      // Narrow indoor pillar / sub-tile background slit where no 16px probe landed inside rel <= 20%:
+      // inv_lum^2 weighting in fb_dc selects the darkest same-facing nearby probe (never bleeding bright walls).
+      let inv_s = 1.0 / fb_w;
+      let dc = fb_dc * inv_s;
+      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
+      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
+      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
+      vis = select(vec4f(fb_vis.x * 0.5, fb_vis.y, fb_vis.z, fb_vis.w), fb_vis, sky_empty_cnt >= 2u) * inv_s;
       has_fb = true;
     }
     if has_fb {

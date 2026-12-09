@@ -619,9 +619,14 @@ fn main(
   let luma_hist_raw = max(history_ycocg.x, 0.0);
   let span_x = max(box9_max.x - box9_min.x, 0.0);
   let mean_delta = abs(max(mean9.x, 0.0) - luma_hist_raw) / max(span_x * 2.5, 0.12);
+  // Strictly hull-outside luminance shift on smooth non-reactive surfaces detects uniform dark-room GI
+  // convergence (history outside the entire 3x3 hull) without disturbing static stochastic SSSR chrome.
+  let hull_outside_1x = max(max(box9_min.x - luma_hist_raw, luma_hist_raw - box9_max.x), 0.0);
+  let is_smooth_1x = (1.0 - smoothstep(0.015, 0.06, span_x)) * (1.0 - smoothstep(0.04, 0.14, raw_react));
+  let lighting_shift_1x = smoothstep(0.30, 0.90, hull_outside_1x / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth_1x;
   // Suppress steady static GI/gloss reactivity ONLY when both camera motion and lighting delta
   // are genuinely quiet; any camera pan or shifting reflection immediately unleashes full reactivity.
-  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55;
+  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55 && lighting_shift_1x < 0.25;
   let activity = select(raw_activity, raw_activity * 0.10, quiet_static);
   let effective_react = select(raw_react, raw_react * 0.10, quiet_static);
   let static_lock =
@@ -640,8 +645,8 @@ fn main(
   let safe_max = max(clip_min, clip_max);
 
   var clipped_history = clip_ycocg_to_box(safe_min, safe_max, filtered_ycocg, history_ycocg);
-  // Static pixel lock preserves subpixel super-sampling without bypassing reactive or lighting shifts.
-  let lock_escape_1x = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - smoothstep(0.10, 0.35, effective_react));
+  // Static pixel lock preserves subpixel super-sampling without bypassing reactive or hull-outside lighting shifts.
+  let lock_escape_1x = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - lighting_shift_1x) * (1.0 - smoothstep(0.10, 0.35, effective_react));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape_1x);
 
   // Velocity-adaptive history cap: full AA during slow pans, rapid history shed on sprints/whips (14..56 px/frame).
@@ -658,10 +663,11 @@ fn main(
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  // Suppress high-contrast subpixel strobe during gentle pans & static lock while keeping glossy/whips responsive.
+  // Suppress high-contrast subpixel strobe during gentle pans & static lock while keeping glossy/whips/lighting responsive.
   let move_flicker = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(activity, vel_decay_1x));
-  let flicker_weight = mix(move_flicker, 0.03 + 0.97 * luma_diff_cube, static_lock);
-  let min_alpha = mix(0.025, 0.0, static_lock);
+  let static_flicker = mix(0.03 + 0.97 * luma_diff_cube, 1.0, lighting_shift_1x);
+  let flicker_weight = mix(move_flicker, static_flicker, static_lock);
+  let min_alpha = mix(0.025, mix(0.0, 0.08, lighting_shift_1x), static_lock);
   alpha = clamp(alpha * flicker_weight, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, filtered_ycocg, alpha);
@@ -1208,7 +1214,10 @@ fn main(
   let luma_hist_raw = max(history_ycocg.x, 0.0);
   let span_x = max(box9_max.x - box9_min.x, 0.0);
   let mean_delta = abs(max(mean.x, 0.0) - luma_hist_raw) / max(span_x * 2.5, 0.12);
-  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55;
+  let hull_outside = max(max(box9_min.x - luma_hist_raw, luma_hist_raw - box9_max.x), 0.0);
+  let is_smooth = (1.0 - smoothstep(0.015, 0.06, span_x)) * (1.0 - smoothstep(0.04, 0.14, react_or_trans));
+  let lighting_shift = smoothstep(0.30, 0.90, hull_outside / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth;
+  let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55 && lighting_shift < 0.25;
   let effective_activity = select(activity, activity * 0.10, quiet_static);
   let effective_react = select(react_or_trans, react_or_trans * 0.10, quiet_static);
 
@@ -1228,8 +1237,8 @@ fn main(
   let moving_hull = clip_ycocg_to_box(box9_min, box9_max, upsampled_ycocg, clipped_history);
   clipped_history = mix(moving_hull, clipped_history, max(static_lock, foliage_bernoulli));
 
-  // Static lock escape preserves 0.67x subpixel super-sampling without bypassing lighting/gloss shifts.
-  let lock_escape = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - smoothstep(0.10, 0.35, effective_react));
+  // Static lock escape preserves 0.67x subpixel super-sampling without bypassing hull-outside lighting/gloss shifts.
+  let lock_escape = static_lock * (1.0 - smoothstep(0.50, 1.20, mean_delta)) * (1.0 - lighting_shift) * (1.0 - smoothstep(0.10, 0.35, effective_react));
   clipped_history = mix(clipped_history, history_ycocg, lock_escape);
 
   // Velocity-adaptive history decay: full super-sampling on slow pans, fast shed on sprints/whips (18..64 px/frame).
@@ -1249,10 +1258,11 @@ fn main(
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.004 + max(luma_curr, luma_hist));
   let luma_diff_cube = luma_diff * luma_diff * luma_diff;
-  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe during pans without smearing glossy/whips.
+  // Mild moving anti-flicker suppresses high-contrast LED/wire strobe during pans without smearing glossy/whips/lighting.
   let move_damp = mix(0.55 + 0.45 * luma_diff_cube, 1.0, max(effective_activity, vel_decay));
-  let flicker_damp = mix(move_damp, 0.03 + 0.97 * luma_diff_cube, static_lock);
-  let min_alpha = mix(0.025, 0.0, static_lock);
+  let static_damp = mix(0.03 + 0.97 * luma_diff_cube, 1.0, lighting_shift);
+  let flicker_damp = mix(move_damp, static_damp, static_lock);
+  let min_alpha = mix(0.025, mix(0.0, 0.08, lighting_shift), static_lock);
   alpha = clamp(alpha * flicker_damp, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, upsampled_ycocg, alpha);
