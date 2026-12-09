@@ -1,0 +1,243 @@
+{
+  "protocol": "eengine-knob-registry-v1",
+  "note": "D4 merged card part B: amortization / throttling knobs (design appendix A plus a full-repo search on 2026-12-09). switch.kind: 'setting' = existing typed renderer setter; 'capture-override' = Capture-only switch in the owner file (engine/src/devtools/CaptureOverrides.ts, armed only by the ECP diagnostic capture visual.set_capture_overrides; unarmed = production path, approved by the user 2026-12-09); 'alias' = same switch as another knob; 'not-applicable' = no rendered-quality effect or no case that renders it (verdict records why). Verdicts are written by tools/diagnostics/knobs/sweep.mjs against the T2 reference mode.",
+  "knobs": [
+    {
+      "id": "gi.screen-probe-checkerboard",
+      "owner": "gi",
+      "source": "engine/src/render/gi/GiScreenProbes.ts:1052",
+      "behavior": "50% probe trace checkerboard when static >= 8 frames or gentle motion (< 0.35 m/frame, < ~3.1 deg/frame)",
+      "trigger": "camera static or gentle motion",
+      "switch": {
+        "kind": "capture-override",
+        "override": "gi.screen-probe-checkerboard"
+      }
+    },
+    {
+      "id": "gi.surface-cache-birth",
+      "owner": "gi",
+      "source": "engine/src/render/gi/GiSurfaceCache.ts:696-715",
+      "behavior": "birth queries 128 every 4th / 192 every 2nd frame while moving; 8 cells every 8th frame when stationary",
+      "trigger": "stationarySteps",
+      "switch": {
+        "kind": "capture-override",
+        "override": "gi.surface-cache-birth"
+      }
+    },
+    {
+      "id": "gi.profile",
+      "owner": "gi",
+      "source": "engine/src/render/gi/GlobalIlluminationSettings.ts:5",
+      "behavior": "performance vs quality GI profile",
+      "trigger": "always",
+      "switch": {
+        "kind": "setting",
+        "setter": "setGlobalIlluminationSettings",
+        "base": {
+          "profile": "performance"
+        },
+        "off": {
+          "profile": "quality"
+        }
+      }
+    },
+    {
+      "id": "gi.world-sdf-compose-throttle",
+      "owner": "gi",
+      "source": "engine/src/render/gi/GiWorldSdf.ts:675",
+      "behavior": "scrolling compose limited to 64 fine / 48 coarse bricks per frame (Wave 4)",
+      "trigger": "camera translation",
+      "switch": {
+        "kind": "capture-override",
+        "override": "gi.world-sdf-compose-throttle"
+      }
+    },
+    {
+      "id": "sssr.checkerboard",
+      "owner": "sssr",
+      "source": "engine/src/render/reflections/SssrRuntime.ts:892-945",
+      "behavior": "50% temporal checkerboard trace when static or gentle motion (< 0.30 m/frame)",
+      "trigger": "camera static or gentle motion",
+      "switch": {
+        "kind": "capture-override",
+        "override": "sssr.checkerboard"
+      }
+    },
+    {
+      "id": "sssr.resolution",
+      "owner": "sssr",
+      "source": "engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts:1",
+      "behavior": "reflection trace rate quarter-rate / low-rate / full-rate",
+      "trigger": "always",
+      "switch": {
+        "kind": "setting",
+        "setter": "setScreenSpaceReflectionsSettings",
+        "base": {
+          "reflectionResolution": "low-rate"
+        },
+        "off": {
+          "reflectionResolution": "full-rate"
+        }
+      }
+    },
+    {
+      "id": "vsm.strided-receiver-demand",
+      "owner": "vsm",
+      "source": "engine/src/render/vsm/VsmReceiverDemandPass.ts:438",
+      "behavior": "receiver demand evaluated on a 2x2 rotating stride (Wave 4)",
+      "trigger": "viewport >= 320x180, no demand diagnostics, not accumulating",
+      "switch": {
+        "kind": "capture-override",
+        "override": "vsm.strided-receiver-demand"
+      }
+    },
+    {
+      "id": "vsm.dirty-page-budget",
+      "owner": "vsm",
+      "source": "engine/src/render/vsm/VsmSettings.ts:35",
+      "behavior": "dirty page rasterization budget per frame (default 64)",
+      "trigger": "page invalidation",
+      "switch": {
+        "kind": "setting",
+        "setter": "setVsmSettings",
+        "base": {
+          "dirtyPageBudget": 64
+        },
+        "off": {
+          "dirtyPageBudget": 1024
+        }
+      }
+    },
+    {
+      "id": "vt.bc7-transcode-rate",
+      "owner": "virtual-texture",
+      "source": "engine/src/gpu/VirtualTextureResidency.ts:1173",
+      "behavior": "steady-state BC7 transcode 1 super-tile every 3rd frame",
+      "trigger": "steady state",
+      "switch": {
+        "kind": "capture-override",
+        "override": "vt.bc7-transcode-rate"
+      }
+    },
+    {
+      "id": "vt.feedback-rate",
+      "owner": "virtual-texture",
+      "source": "engine/src/render/program/FrameProgramLowering.ts:282",
+      "behavior": "HW VT feedback 1/8 rate, fold 1/4 rate in steady static views",
+      "trigger": "static view",
+      "switch": {
+        "kind": "capture-override",
+        "override": "vt.feedback-rate"
+      }
+    },
+    {
+      "id": "vt.static-feedback-off",
+      "owner": "virtual-texture",
+      "source": "engine/src/gpu/VirtualTextureFeedback.ts:235",
+      "behavior": "feedback disabled on amortized static frames",
+      "trigger": "static frames",
+      "switch": {
+        "kind": "alias",
+        "of": "vt.feedback-rate",
+        "caveat": "consumer side of the same decision (VirtualTextureResidency uses the disabled buffer on frames vt.feedback-rate skips)"
+      }
+    },
+    {
+      "id": "geometry.page-streaming-mod8",
+      "owner": "geometry-streaming",
+      "source": "engine/src/gpu/GeometryPageStreamingRuntime.ts:1133",
+      "behavior": "page streaming work every 8th frame",
+      "trigger": "frameIndex % 8",
+      "switch": {
+        "kind": "capture-override",
+        "override": "geometry.page-streaming-mod8",
+        "caveat": "publication-cost calibration readback cadence; no rendered-quality effect on a loaded static scene"
+      }
+    },
+    {
+      "id": "geometry.scene-publication-amortize",
+      "owner": "scene-publication",
+      "source": "engine/src/gpu/ScenePublication.ts:1235",
+      "behavior": "whole-world native preparation amortized over model arrivals",
+      "trigger": "model arrival",
+      "switch": {
+        "kind": "not-applicable",
+        "caveat": "load-latency amortization over model arrivals; no rendered-quality effect on a loaded scene (measured by pg-l0-runtime cold start)"
+      }
+    },
+    {
+      "id": "streaming.observation-rate",
+      "owner": "renderer",
+      "source": "engine/src/render/pipeline/RendererCore.ts:6115",
+      "behavior": "streaming observation every 30 frames outside Capture",
+      "trigger": "non-capture",
+      "switch": {
+        "kind": "not-applicable",
+        "caveat": "observation cadence only; Capture already runs it every frame; no quality effect"
+      }
+    },
+    {
+      "id": "weather.cloud-quality",
+      "owner": "environment",
+      "source": "engine/src/render/environment/PhysicalWeather.ts:21-29",
+      "behavior": "1/4 or 1/2 res 2x2 temporal checkerboard (performance / balanced) vs 1/2 res full rate (quality)",
+      "trigger": "always",
+      "switch": {
+        "kind": "not-applicable",
+        "setter": "physical_environment weather quality",
+        "base": {
+          "quality": "balanced"
+        },
+        "off": {
+          "quality": "quality"
+        },
+        "caveat": "no renderer setter on proving-ground pages and no case renders clouds; needs an outdoor case"
+      }
+    },
+    {
+      "id": "clouds.slice-rotation",
+      "owner": "environment",
+      "source": "engine/src/render/environment/CloudView.ts:143,311",
+      "behavior": "8-slice rotation, interleaved update",
+      "trigger": "always",
+      "switch": {
+        "kind": "not-applicable",
+        "caveat": "WGSL-internal STBN slice rotation inside the cloud march; its cadence follows weather.cloud-quality stride; no proving-ground case renders clouds"
+      }
+    },
+    {
+      "id": "ao.xegtao-noise-rotation",
+      "owner": "ao",
+      "source": "engine/src/render/ao/XeGtaoNoise.ts:13",
+      "behavior": "64-frame temporal noise rotation relying on temporal accumulation",
+      "trigger": "temporal consumer present",
+      "switch": {
+        "kind": "capture-override",
+        "override": "ao.xegtao-noise-rotation",
+        "t2": false,
+        "caveat": "off = fixed noise phase (rotation is temporal supersampling, not throttling); excluded from the T2 set"
+      }
+    },
+    {
+      "id": "sssr.grazing-tolerance",
+      "owner": "lighting",
+      "source": "engine/src/shaders/opaque_deferred_lighting.ts:2743",
+      "behavior": "relaxed depth tolerance in the reflection upsample on grazing floors / corrugated walls (Wave 4)",
+      "trigger": "always",
+      "switch": {
+        "kind": "not-applicable",
+        "caveat": "accuracy heuristic inside the production WGSL, not an amortization or throttle; no cost to recover by turning it off; its quality effect is measured by the S2 blockiness / reflections attribution on t1-specular-floor"
+      }
+    },
+    {
+      "id": "gi.static-firefly-damping",
+      "owner": "gi",
+      "source": "not located: Wave 4 log names static GI 5x firefly damping; 2026-12-09 search finds only always-on WGSL firefly clamps (gi_screen_probe.ts soft knee / luminance clamp), which are not amortization",
+      "behavior": "unknown",
+      "trigger": "static",
+      "switch": {
+        "kind": "unlocated"
+      }
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -682,7 +683,10 @@ export class GiWorldSdf {
         : hasFinePending
           ? 64
           : 48;
-    const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, dynamicCap) : GI_WORLD_SDF_B_COMPOSE;
+    const composeBudget =
+      this.initialComposeDone && !captureAmortizationOff("gi.world-sdf-compose-throttle")
+        ? Math.min(GI_WORLD_SDF_B_COMPOSE, dynamicCap)
+        : GI_WORLD_SDF_B_COMPOSE;
     const batch = this.backlog.splice(0, composeBudget);
     const table = [this.fineTableLocal, this.coarseTableLocal] as const;
     for (let at = 0; at < batch.length; at++) {

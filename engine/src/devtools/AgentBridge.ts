@@ -45,6 +45,7 @@ import {
 } from "./ScenePresetV2.js";
 
 import { EcpAuditReadback, ECP_AOV_CHANNELS, ECP_PRODUCT_CATALOG } from "./EcpAuditReadback.js";
+import { armCaptureOverrides, CAPTURE_OVERRIDE_IDS, clearCaptureOverrides } from "./CaptureOverrides.js";
 
 export const ECP_PROTOCOL_VERSION = "2.0.0";
 
@@ -2106,6 +2107,14 @@ export class EngineAgentBridge {
       }
       case "list_aov_channels": {
         return { channels: ECP_AOV_CHANNELS, catalog: ECP_PRODUCT_CATALOG };
+      }
+      case "set_capture_overrides": {
+        // Capture-only altered workload (render diagnostics v3 knob sweep / T2 reference mode).
+        const ids = Array.isArray(args.off) ? args.off.map((id) => String(id)) : [];
+        return { ...armCaptureOverrides(ids), known: CAPTURE_OVERRIDE_IDS };
+      }
+      case "clear_capture_overrides": {
+        return { ...clearCaptureOverrides(), known: CAPTURE_OVERRIDE_IDS };
       }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);

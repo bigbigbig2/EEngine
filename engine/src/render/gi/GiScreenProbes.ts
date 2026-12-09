@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -1053,7 +1054,8 @@ export class GiScreenProbes {
       (state.staticFrames >= 8 || (gentleMotion && state.stableMotionFrames >= 4)) &&
       !resetHistory &&
       responseCode !== 1 &&
-      state.gridW >= 2;
+      state.gridW >= 2 &&
+      !captureAmortizationOff("gi.screen-probe-checkerboard");
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;

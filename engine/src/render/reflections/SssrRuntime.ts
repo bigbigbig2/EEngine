@@ -1,4 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -938,7 +939,8 @@ export class SssrRuntime {
       historyValid &&
       !input.diagnostic &&
       input.capture?.mode !== "raw" &&
-      set.capacity.workWidth >= 16;
+      set.capacity.workWidth >= 16 &&
+      !captureAmortizationOff("sssr.checkerboard");
     const forceClearIneligible = Boolean(input.capture || input.diagnostic);
     const packedWorkFlags =
       ((hasFog ? 1 : 0) |

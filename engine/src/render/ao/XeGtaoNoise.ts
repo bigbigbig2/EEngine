@@ -1,4 +1,5 @@
 import { AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclusionSettings.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 
 /** Scalar owns low-rate AO accumulation independently of color reconstruction.
  * All sequences use submitted frame identity, so abort/retry never skips a phase. */
@@ -10,6 +11,7 @@ export function xeGtaoNoiseIndex(
   if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
     throw new RangeError("XeGTAO noise requires a non-negative submitted frame index");
   }
+  if (captureAmortizationOff("ao.xegtao-noise-rotation")) return 0; // Capture-only: fixed noise phase, no temporal rotation
   return !AO_PROFILES[mode].directional || temporalConsumer ? frameIndex % 64 : 0;
 }
 

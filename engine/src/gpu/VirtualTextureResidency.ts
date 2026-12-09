@@ -1,4 +1,5 @@
 import { imagePlaneConstant } from "../assets/ImageTextureProduct.js";
+import { captureAmortizationOff } from "../devtools/CaptureOverrides.js";
 import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import type { ImageTextureLease } from "../assets/codec/ImageTexturePreparation.js";
 import type { ImagePagePlan } from "../assets/ImageTexturePages.js";
@@ -1172,7 +1173,7 @@ export class VirtualTextureResidency {
       // Cold-start bootstrap uses full 12 Super-Tiles / 64 tiles per frame for fast AVIF convergence;
       // steady-state runtime amortizes GPU BC7 transcode to 1 Super-Tile / 2 tiles every 3rd frame
       // (40 tiles/s sustained) so 67% of moving frames pay 0.00 ms BC7 transcode without stalling streaming.
-      const inBootstrap = this.lastFrame < 90 || this.resident.size < 128;
+      const inBootstrap = this.lastFrame < 90 || this.resident.size < 128 || captureAmortizationOff("vt.bc7-transcode-rate");
       const allowSteadyTranscode = inBootstrap || this.lastFrame % 3 === 0;
       const maxDecodedSuperTiles = !allowSteadyTranscode ? 0 : inBootstrap ? 12 : 1;
       const maxDecodedSuperTilePixels = inBootstrap ? 3_600_000 : 262_144;

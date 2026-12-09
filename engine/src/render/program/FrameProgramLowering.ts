@@ -1,4 +1,5 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import type { BendScreenSpaceShadowsPass } from "../lighting/BendScreenSpaceShadowsPass.js";
@@ -328,7 +329,8 @@ function compileSceneGraph(
       frame.frameIndex < 32 ||
       !vtState.complete ||
       vtState.pending > 0 ||
-      (frame.frameIndex & 3) === 0;
+      (frame.frameIndex & 3) === 0 ||
+      captureAmortizationOff("vt.feedback-rate");
     hwVtLastFrame = frame.frameIndex;
     hwVtLastActive = active;
     return active;

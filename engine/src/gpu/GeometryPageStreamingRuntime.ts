@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import { captureAmortizationOff } from "../devtools/CaptureOverrides.js";
 import type { BufferUploadRegion } from "../framegraph/BufferUploadPlan.js";
 import { geometryResidencyBid, planGeometryReplacement, selectGeometryUnusedHeadroom } from "./GeometryResidencyPolicy.js";
 import type { GeometryPageAllocationRequest, GeometryPageLease } from "./GeometryProductBytePool.js";
@@ -1130,7 +1131,7 @@ export class GeometryPageStreamingRuntimeV1 {
     consumer: object = DEFAULT_SHADOW_CONTEXT,
   ): void {
     if (
-      frameIndex % 8 !== 0 ||
+      (frameIndex % 8 !== 0 && !captureAmortizationOff("geometry.page-streaming-mod8")) ||
       (!this.#scheduler.preparingPages && !(this.#worldConvergence.get(consumer) ?? this.#observeConvergence))
     )
       return;

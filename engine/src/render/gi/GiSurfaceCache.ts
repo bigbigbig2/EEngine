@@ -1,5 +1,6 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
@@ -693,7 +694,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.stationarySteps++;
     }
     let birthBudget: number;
-    if (this.stepsSinceClear < 24) {
+    if (this.stepsSinceClear < 24 || captureAmortizationOff("gi.surface-cache-birth")) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
     } else if (this.teleportBurstSteps > 0) {
       birthBudget = (this.steps & 1) === 0 ? 192 : 0;

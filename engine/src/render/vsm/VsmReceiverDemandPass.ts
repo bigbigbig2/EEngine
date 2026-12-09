@@ -1,5 +1,6 @@
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
@@ -436,7 +437,11 @@ export class VsmReceiverDemandPass {
     );
     const spatialCoverage = graph.import_resource("VSM/receiver spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
     const useStridedDemand =
-      input.width >= 320 && input.height >= 180 && !this.demandDiagnostics && !input.accumulate;
+      input.width >= 320 &&
+      input.height >= 180 &&
+      !this.demandDiagnostics &&
+      !input.accumulate &&
+      !captureAmortizationOff("vsm.strided-receiver-demand");
     const strideControlWord = useStridedDemand ? (1 | (((input.filterPhase ?? 0) & 3) << 1)) >>> 0 : 0;
     const update = graph.add("VSM/update receiver demand constants", input, (data, _resources, context) => {
       (context.encoder as GPUCommandContext).writeBuffer(
