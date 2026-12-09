@@ -85,7 +85,11 @@ export function vsmReceiverDispatch(width: number, height: number): readonly [nu
   return [Math.ceil(width / 8), Math.ceil(height / 8)];
 }
 
-function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources): ArrayBuffer {
+function packConstants(
+  input: VsmReceiverDemandInputs,
+  resources: VsmResources,
+  strideControlWord = 0
+): ArrayBuffer {
   if (
     input.frame.lightView.length !== 16 ||
     input.frame.clipOriginExtent.length < resources.capabilities.clipLevels
@@ -100,7 +104,12 @@ function packConstants(input: VsmReceiverDemandInputs, resources: VsmResources):
     VSM_DIMENSIONS_WORD
   );
   uints.set(
-    [resources.capabilities.clipLevels, input.generation >>> 0, resources.capabilities.demandCapacity, 0],
+    [
+      resources.capabilities.clipLevels,
+      input.generation >>> 0,
+      resources.capabilities.demandCapacity,
+      strideControlWord >>> 0
+    ],
     VSM_CONTROL_WORD
   );
   floats.set([1 / input.width, 1 / input.height, 1, 0], VSM_PARAMETERS_WORD);
@@ -426,11 +435,14 @@ export class VsmReceiverDemandPass {
       input.resources.pageConstants
     );
     const spatialCoverage = graph.import_resource("VSM/receiver spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
+    const useStridedDemand =
+      input.width >= 320 && input.height >= 180 && !this.demandDiagnostics && !input.accumulate;
+    const strideControlWord = useStridedDemand ? (1 | (((input.filterPhase ?? 0) & 3) << 1)) >>> 0 : 0;
     const update = graph.add("VSM/update receiver demand constants", input, (data, _resources, context) => {
       (context.encoder as GPUCommandContext).writeBuffer(
         this.constants,
         0,
-        packConstants(data, input.resources),
+        packConstants(data, input.resources, strideControlWord),
         0,
         CONSTANT_BYTES
       );
@@ -550,7 +562,9 @@ export class VsmReceiverDemandPass {
       let pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
+      const dispatchW = useStridedDemand ? Math.ceil(input.width / 2) : input.width;
+      const dispatchH = useStridedDemand ? Math.ceil(input.height / 2) : input.height;
+      pass.dispatchWorkgroups(...vsmReceiverDispatch(dispatchW, dispatchH));
       pass.end();
       if (input.transparentExecution) {
         const execution = input.transparentExecution;

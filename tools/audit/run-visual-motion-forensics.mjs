@@ -289,6 +289,19 @@ try {
         isoPngs[key] = p;
         await ecp(page, "perf", "set_effects", patchOn);
         await ecp(page, "visual", "wait_settle", { frames: 16, timeoutMs: 15_000 });
+        if (key === "gi_off") {
+          const giDeadline = Date.now() + 20_000;
+          while (Date.now() < giDeadline) {
+            try {
+              const h = await ecp(page, "session", "health", {});
+              if (h?.gi?.worldReady && h.gi.screens > 0 && h.gi.probesPerUpdate > 0 && h.gi.worldUpdates >= 32) {
+                break;
+              }
+            } catch {}
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          await ecp(page, "visual", "wait_settle", { frames: 24, timeoutMs: 15_000 });
+        }
       }
 
       const staticRep = runPy([
@@ -500,12 +513,12 @@ try {
         perfStatic: {
           gpuCommandMs: perfStatic.gpuCommandMs,
           hostWallMs: perfStatic.hostAttemptWallMs,
-          topScopes: (perfStatic.topScopes || []).slice(0, 10).map((s) => ({ name: s.name, p50: s.p50Ms, p99: s.p99Ms }))
+          topScopes: (perfStatic.topScopes || []).slice(0, 20).map((s) => ({ name: s.name, p50: s.p50Ms, p99: s.p99Ms }))
         },
         perfMoving: {
           gpuCommandMs: perfMoving.gpuCommandMs,
           hostWallMs: perfMoving.hostAttemptWallMs,
-          topScopes: (perfMoving.topScopes || []).slice(0, 10).map((s) => ({ name: s.name, p50: s.p50Ms, p99: s.p99Ms }))
+          topScopes: (perfMoving.topScopes || []).slice(0, 20).map((s) => ({ name: s.name, p50: s.p50Ms, p99: s.p99Ms }))
         },
         staticForensics: staticRep,
         motionForensics: motionReports

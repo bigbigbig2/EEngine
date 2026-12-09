@@ -528,13 +528,15 @@ export class VsmDepthBoundsPass {
       }
 
       const pass = beginNativeComputePass(command, 202, { label: "VSM/caster bounds & dirty slots" });
-      pass.setPipeline(this.boundsPipeline.requirePrepared());
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(groups);
-      if (rebuildRange) {
-        pass.setPipeline(this.publishPipeline.requirePrepared());
+      if (data.state.rebuildDepth || rebuildRange) {
+        pass.setPipeline(this.boundsPipeline.requirePrepared());
         pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(1);
+        pass.dispatchWorkgroups(groups);
+        if (rebuildRange) {
+          pass.setPipeline(this.publishPipeline.requirePrepared());
+          pass.setBindGroup(0, group);
+          pass.dispatchWorkgroups(1);
+        }
       }
       if (spatialChanged && spatialUniform !== null && spatialCoverage !== null) {
         const pipeline = this.spatialPipeline.requirePrepared();

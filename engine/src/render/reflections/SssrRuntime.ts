@@ -235,6 +235,8 @@ export class SssrRuntime {
   private lastCommittedTag = 0;
   private staticFrames = 0;
   private pendingStaticFrames = 0;
+  private stableMotionFrames = 0;
+  private pendingStableMotionFrames = 0;
   private historyKey = "";
   private invalid = true;
   private lastFence: Promise<void> | null = null;
@@ -888,21 +890,51 @@ export class SssrRuntime {
       16
     );
     // 20: work (work_w, work_h, scale, flags: bit0=has_fog | bit1=checkerboard)
-    // Compare unjittered view matrices so TAA sub-pixel jitter never disables static checkerboard,
-    // while any camera translation or rotation immediately traces 100% of active reflection pixels.
+    // Compare unjittered view matrices: settled static AND gentle smooth motion (< 0.30 m/frame,
+    // < ~3.1 deg/frame) use 50% temporal checkerboard reconstructed via sssr_temporal virtual-hit
+    // parallax reprojection + LDS neighbor fill; fast whips and cuts drop immediately to 100% trace.
     let cameraStatic = historyValid;
-    if (cameraStatic) {
+    let gentleMotion = false;
+    if (historyValid) {
+      const v = input.camera.view;
+      const p = this.previousView;
       for (let index = 0; index < 16; index++) {
-        if (Math.abs((input.camera.view[index] ?? 0) - this.previousView[index]!) > 1e-5) {
+        if (Math.abs((v[index] ?? 0) - p[index]!) > 1e-5) {
           cameraStatic = false;
           break;
         }
       }
+      if (!cameraStatic) {
+        const v0 = v[0] ?? 0, v1 = v[1] ?? 0, v2 = v[2] ?? 0;
+        const v4 = v[4] ?? 0, v5 = v[5] ?? 0, v6 = v[6] ?? 0;
+        const v8 = v[8] ?? 0, v9 = v[9] ?? 0, v10 = v[10] ?? 0;
+        const v12 = v[12] ?? 0, v13 = v[13] ?? 0, v14 = v[14] ?? 0;
+        const p0 = p[0]!, p1 = p[1]!, p2 = p[2]!;
+        const p4 = p[4]!, p5 = p[5]!, p6 = p[6]!;
+        const p8 = p[8]!, p9 = p[9]!, p10 = p[10]!;
+        const p12 = p[12]!, p13 = p[13]!, p14 = p[14]!;
+        const rotTrace =
+          v0 * p0 + v1 * p1 + v2 * p2 +
+          v4 * p4 + v5 * p5 + v6 * p6 +
+          v8 * p8 + v9 * p9 + v10 * p10;
+        const cosAngle = (rotTrace - 1) * 0.5;
+        const ex = -(v12 * v0 + v13 * v1 + v14 * v2);
+        const ey = -(v12 * v4 + v13 * v5 + v14 * v6);
+        const ez = -(v12 * v8 + v13 * v9 + v14 * v10);
+        const px = -(p12 * p0 + p13 * p1 + p14 * p2);
+        const py = -(p12 * p4 + p13 * p5 + p14 * p6);
+        const pz = -(p12 * p8 + p13 * p9 + p14 * p10);
+        const distSq = (ex - px) * (ex - px) + (ey - py) * (ey - py) + (ez - pz) * (ez - pz);
+        gentleMotion = cosAngle > 0.9985 && distSq < 0.30 * 0.30;
+      }
     }
     this.pendingStaticFrames = cameraStatic ? Math.min(this.staticFrames + 1, 16) : 0;
+    this.pendingStableMotionFrames =
+      cameraStatic || gentleMotion ? Math.min(this.stableMotionFrames + 1, 16) : 0;
     const minStaticForChecker = set.capacity.rate === 1 ? 2 : 8;
     const useCheckerboard =
-      this.pendingStaticFrames >= minStaticForChecker &&
+      (this.pendingStaticFrames >= minStaticForChecker ||
+        (gentleMotion && this.pendingStableMotionFrames >= 4)) &&
       historyValid &&
       !input.diagnostic &&
       input.capture?.mode !== "raw" &&
@@ -1396,6 +1428,7 @@ export class SssrRuntime {
     this.previousInverseProjection.set(this.pendingInverseProjection);
     this.previousView.set(this.pendingView);
     this.staticFrames = this.pendingStaticFrames;
+    this.stableMotionFrames = this.pendingStableMotionFrames;
     this.historyKey = pending.historyKey;
     this.submittedPhase = (this.submittedPhase + 1) >>> 0;
     this.lastCommittedTag = pending.frameTag;
@@ -1425,6 +1458,7 @@ export class SssrRuntime {
     }
     this.invalid = true;
     this.staticFrames = 0;
+    this.stableMotionFrames = 0;
   }
 
   releaseHistory(): void {
@@ -1436,6 +1470,7 @@ export class SssrRuntime {
     this.active = null;
     this.invalid = true;
     this.staticFrames = 0;
+    this.stableMotionFrames = 0;
     this.historyKey = "";
     this.groups.clear();
   }

@@ -268,6 +268,7 @@ interface ScreenProbeViewResources {
   hasHistory: boolean;
   hasPrevCamPose: boolean;
   staticFrames: number;
+  stableMotionFrames: number;
   prevViewProjection: Float32Array;
   prevCamPos: Float32Array;
   prevCamFwd: Float32Array;
@@ -776,6 +777,7 @@ export class GiScreenProbes {
       hasHistory: false,
       hasPrevCamPose: false,
       staticFrames: 0,
+      stableMotionFrames: 0,
       prevViewProjection: new Float32Array(16),
       prevCamPos: new Float32Array(3),
       prevCamFwd: new Float32Array(3),
@@ -1010,12 +1012,13 @@ export class GiScreenProbes {
     u32[11] = maxHistory;
 
     let cameraStatic = state.hasHistory && !resetHistory;
-    if (cameraStatic) {
+    let gentleMotion = false;
+    if (state.hasHistory && !resetHistory) {
       if (input.cameraPosition !== undefined && state.hasPrevCamPose) {
-        const posMoved =
-          Math.abs(input.cameraPosition[0] - state.prevCamPos[0]!) > 1e-4 ||
-          Math.abs(input.cameraPosition[1] - state.prevCamPos[1]!) > 1e-4 ||
-          Math.abs(input.cameraPosition[2] - state.prevCamPos[2]!) > 1e-4;
+        const dx = input.cameraPosition[0] - state.prevCamPos[0]!;
+        const dy = input.cameraPosition[1] - state.prevCamPos[1]!;
+        const dz = input.cameraPosition[2] - state.prevCamPos[2]!;
+        const posMoved = Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4 || Math.abs(dz) > 1e-4;
         const fwdMoved =
           input.cameraForward !== undefined &&
           (Math.abs(input.cameraForward[0] - state.prevCamFwd[0]!) > 1e-4 ||
@@ -1023,6 +1026,16 @@ export class GiScreenProbes {
             Math.abs(input.cameraForward[2] - state.prevCamFwd[2]!) > 1e-4);
         if (posMoved || fwdMoved) {
           cameraStatic = false;
+          const posDistSq = dx * dx + dy * dy + dz * dz;
+          const fwdDot =
+            input.cameraForward !== undefined
+              ? input.cameraForward[0] * state.prevCamFwd[0]! +
+                input.cameraForward[1] * state.prevCamFwd[1]! +
+                input.cameraForward[2] * state.prevCamFwd[2]!
+              : 1.0;
+          // Smooth walking/panning (< 0.35 m/frame and < ~3.1 deg/frame) retains 50% temporal
+          // checkerboard; fast whips and teleports drop immediately to 100% full-rate tracing.
+          gentleMotion = posDistSq < 0.35 * 0.35 && fwdDot > 0.9985;
         }
       } else {
         for (let i = 0; i < 16; i++) {
@@ -1034,9 +1047,13 @@ export class GiScreenProbes {
       }
     }
     state.staticFrames = cameraStatic ? Math.min(state.staticFrames + 1, 16) : 0;
+    state.stableMotionFrames = cameraStatic || gentleMotion ? Math.min(state.stableMotionFrames + 1, 16) : 0;
     const responseCode = u32[9]!;
     const checkerboard =
-      state.staticFrames >= 8 && !resetHistory && responseCode !== 1 && state.gridW >= 2;
+      (state.staticFrames >= 8 || (gentleMotion && state.stableMotionFrames >= 4)) &&
+      !resetHistory &&
+      responseCode !== 1 &&
+      state.gridW >= 2;
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;

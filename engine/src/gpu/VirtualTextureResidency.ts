@@ -1169,11 +1169,14 @@ export class VirtualTextureResidency {
       bytes += layout.stagingBytes;
     }
     if (decodedOrder.length > 0 && this.transcoder) {
-      // Tight-bbox GPU upload makes each Super-Tile region transfer 7-13x smaller, allowing
-      // up to 12 Super-Tiles / 64 tiles per frame for fast AVIF cold-start convergence.
-      const maxDecodedSuperTiles = 12;
-      const maxDecodedSuperTilePixels = 3_600_000;
-      const maxDecodedPages = Math.min(maxPages - selected.length, 64);
+      // Cold-start bootstrap uses full 12 Super-Tiles / 64 tiles per frame for fast AVIF convergence;
+      // steady-state runtime amortizes GPU BC7 transcode to 1 Super-Tile / 2 tiles every 3rd frame
+      // (40 tiles/s sustained) so 67% of moving frames pay 0.00 ms BC7 transcode without stalling streaming.
+      const inBootstrap = this.lastFrame < 90 || this.resident.size < 128;
+      const allowSteadyTranscode = inBootstrap || this.lastFrame % 3 === 0;
+      const maxDecodedSuperTiles = !allowSteadyTranscode ? 0 : inBootstrap ? 12 : 1;
+      const maxDecodedSuperTilePixels = inBootstrap ? 3_600_000 : 262_144;
+      const maxDecodedPages = !allowSteadyTranscode ? 0 : Math.min(maxPages - selected.length, inBootstrap ? 64 : 2);
       let decodedTilesRecorded = 0;
       let superTilesRecorded = 0;
       let superTilePixelsRecorded = 0;
