@@ -102,3 +102,8 @@ verifies:
 - 表面缓存参数：稳态 `U_CELLS_STEADY = 2048` / 帧、`N_MAX = 32`、每次更新 1 条反弹射线；作为 GI 收敛慢与多次反弹不足的首要怀疑点，未验证（需读活跃 cell 数与样本分布）。
 - ECP `perf capture` 必须在页面内边步进边等（`knobs/sweep.mjs::measureGpu` 写法），直接调用会报 `Capture byte ceiling cannot hold its negotiated frame/sample limits`。
 
+## 2026-12-10 · 光照体系源码逐层评审（写入架构梳理文档 §3）
+
+- 结论：GI 是 AMD GI-1.0 结构（屏幕探针 + 世界哈希表面缓存）+ Lumen 软件追踪链（屏幕 HiZ → World SDF），不是 Lumen 原版；反射已是 Lumen 式统一反射（屏外 `r < 0.30` 走共用 `gi_world_trace` + 表面缓存，`r ≥ 0.30` 读 GI 八面体探针，GI 下 `> 0.35` 全交 GI），不只是屏幕空间；AO 已是短程 AO 思路（GI 下 XeGTAO 1.2 m / 权重 0.75）。骨架合理；结构性弱点是表面缓存更新模型（稳态 2048 cell / 帧、每次 1 条反弹射线）与合成层（4 份实现、魔法常数）。
+- 文档 / 注释漂移（未改，列为 Q11）：`domains/shading.md` 仍写 GI 未上屏并列出已不存在的 `OpaqueDirectionalLightPass`；`GiRenderer` 类注释停在 G1；`gi_surface_cache.ts` 头注释 `s0 = 0.25 / L_life = 120` 与代码 `0.125 / 2400` 不符；`SssrRuntime` 注释 SDF 回退阈值 0.15 与代码 0.30 不符；`GlobalIlluminationSettings` 注释短程 AO 0.35 m / 远距 26–31 m 与代码 1.2 m / 34–40 m 不符。
+

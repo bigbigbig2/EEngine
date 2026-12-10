@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 草案，待用户审阅与选型（2026-12-10）
+status: 草案，待用户审阅与选型（2026-12-10，含源码逐层评审）
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -15,45 +15,51 @@ verifies:
     - engine/src/render/gi/GiRenderer.ts
     - engine/src/render/gi/GiScreenProbes.ts
     - engine/src/render/gi/GiSurfaceCache.ts
+    - engine/src/render/gi/GiLightGrid.ts
+    - engine/src/render/gi/GlobalIlluminationSettings.ts
+    - engine/src/shaders/gi/gi_screen_probe.ts
     - engine/src/shaders/gi/gi_surface_cache.ts
+    - engine/src/shaders/gi/gi_world_sdf.ts
     - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/shaders/sssr/sssr_intersect.ts
     - tools/diagnostics/component-ledger.mjs
 ---
 
-# 光照与着色体系：现状梳理、问题分级与重构选型
+# 光照与着色体系：架构评审、问题分级与重构选型
 
-> 草案。本文只做梳理与选型，**批准前不改生产路径**。入口：[gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md)。
-> 证据：[Cycles 对标基线报告](../reports/2026-12-10-cycles-parity-baseline/README.md)、工作线日志 2026-12-10 各条、分量对账 `.local/diagnostics/ledger-20261210-022920/`、逐 pass 计时 `.local/probe/timing.json`（lighting-parity，GTX 1650 Ti，1080p，GI `quality` 档，静止收敛 300 帧后 24 帧 P50）。
-> 现行 GI 设计仍是 [GI 表面缓存设计](eengine-gi-surface-cache-2026-11.md)，本文不复制其内容，只引用它的结构与参数。
+> 草案。本文只做评审与选型，**批准前不改生产路径**。入口：[gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md)。
+> 依据：**源码**（以代码为准；类注释与领域文档有大量过时内容，见 §3.7）；[Cycles 对标基线报告](../reports/2026-12-10-cycles-parity-baseline/README.md)；分量对账 `.local/diagnostics/ledger-20261210-022920/`（附录 A）；逐 pass 计时 `.local/probe/timing.json`（lighting-parity，GTX 1650 Ti，1080p，GI `quality`，静止 300 帧后 24 帧 P50）。
+> 现行 GI 设计仍是 [GI 表面缓存设计](eengine-gi-surface-cache-2026-11.md)，本文只引用它的结构，不复制。
 
 ## 0. 结论先行
 
-1. **框架层（帧图、材质编译、可见性、GPU 驱动）是清楚的；光照层的问题集中在三处**：GI 的多次反弹能量与收敛速度、反射的回退路径、以及把各项加起来的组合层没有统一合同。
-2. **直接光基本对**（对 Cycles 0.89–1.18），**但局部光直接光太贵**：lighting-parity 只有 4 盏局部光，`ReSTIR DI spatial & shade` 一个 pass 就 8.6–10.9 ms，占整帧（26–29 ms）约 37%。这是当前最大的性能问题，比 GI（约 5 ms）还大。
-3. **间接漫反射是最大的画质误差**：主厅 0.66–0.80，几乎全是「太阳照亮表面的多次反弹」不足；同时 GI 收敛极慢（2400 帧后仍漂移 9%）。两者很可能同源：世界表面缓存每帧只更新 2048 个 cell、每次只加一次反弹（§3.4）。
-4. **建议顺序**：先做不改画面的基础（组合层 C0、局部光成本归因），再做 GI 表面缓存的收敛与能量，再做反射回退，最后透明光照体积。每一步都用分量对账 + parity 验收。具体选型见 §6，待你拍板的决策点见 §8。
+1. **整体架构合理，不是四不像。** GI 是 **AMD GI-1.0 的结构**（屏幕探针最终收集 + 世界空间哈希表面缓存），**换上 Lumen 的软件追踪链**（屏幕 HiZ → SDF）；反射已经是 Lumen 式（屏幕外走同一条 SDF + 缓存，粗糙表面复用屏幕探针），不只是屏幕空间；AO 已按 Lumen 短程 AO 的思路收窄。这套组合在「WebGPU、无硬件光追」的约束下是主流且说得通的路线。
+2. **「四不像」的观感来自三件事，不来自骨架**：命名与文档严重落后于代码（模块叫 SSSR、领域文档还写 GI 未上屏）；同类工作有两套实现（两套屏幕追踪、两套时域历史）；最终合成层堆了大量补丁常数，且有 4 份实现。
+3. **结构性弱点有两处**：GI **表面缓存的更新模型**（能量与收敛问题的主因）；**最终合成层**没有统一合同。
+4. **独立问题**：局部光没有少光路径（4 盏灯 12–14 ms，性能第一问题）；透明光照是临时方案；镜面反射受缓存格分辨率限制。
+5. **不需要推倒重来。** 要重构的是表面缓存更新与合成层；局部光少光路径、屏幕追踪合并、透明光照体积可以独立做。
 
 ## 1. 约束
 
 | 约束 | 含义 |
 | --- | --- |
 | WebGPU，无硬件光追、无 64 位原子、无 bindless | 所有求交都是 compute 软件实现（屏幕 HiZ、SDF、精确三角形查询） |
-| 开发机 GTX 1650 Ti 4 GB，1080p / 60 FPS 目标（16.7 ms） | 光照全链预算有限；`quality` 档以 RTX 2060S 为目标，1650 Ti 只承诺 `performance` |
+| 开发机 GTX 1650 Ti 4 GB，1080p / 60 FPS（16.7 ms） | `quality` 档以 RTX 2060S 为目标，1650 Ti 只承诺 `performance` |
 | [AGENTS.md](../../AGENTS.md) 全局目标：逼近硬件极限的性能 + AAA 画质，同一本账 | 画质修复不能靠加 pass 换；性能优化不能牺牲对账 |
-| [Native Shading 不变量](../architecture/native-shading.md) | 每个 opaque 像素一个 HDR 写者；Reflection / GI 必须声明与 IBL 的替换关系，不能重复叠加能量 |
+| [Native Shading 不变量](../architecture/native-shading.md) | 每个 opaque 像素一个 HDR 写者；Reflection / GI 必须声明与 IBL 的替换关系，不重复叠加能量 |
 
-## 2. 现状：一帧里光是怎么算出来的
+## 2. 一帧的光照链
 
 帧图阶段（`FrameProgramStage`，与光照有关的部分，按执行顺序）：
 
 ```
 visibility ──► vsm（太阳 VSM + 局部 VSM）──► local-light-work（簇化光源列表）
           ──► surface-gbuffer（NativeSurface 写 Split MRT RT0–RT3 + 自发光）
-          ──► contact-ao（XeGTAO / ContactAO）
-          ──► global-illumination（World SDF + 表面缓存 + 屏幕探针）
-          ──► sssr（屏幕空间反射，含 Mirror SDF 回退）
-          ──► surface（DeferredResolve：OpaqueDeferredLightingPass 合成所有光照）
-          ──► transparency（按需 OIT）──► environment-resolve（天空 / 雾 / 云合成）
+          ──► contact-ao（XeGTAO，GI 开启时收窄为短程）
+          ──► global-illumination（World：SDF 合成 + 表面缓存更新；View：屏幕探针）
+          ──► sssr（统一反射：屏幕 HiZ → World SDF / 探针 → 天空）
+          ──► surface（DeferredResolve：OpaqueDeferredLightingPass 合成全部光照）
+          ──► transparency（按需 OIT）──► environment-resolve（天空 / 雾 / 云）
           ──► native-taa / FSR3 ──► separate-translucency（Post-TSR 透明）──► 后处理 ──► present
 ```
 
@@ -61,119 +67,146 @@ visibility ──► vsm（太阳 VSM + 局部 VSM）──► local-light-work�
 
 | 路径 | 用于 | 实现 |
 | --- | --- | --- |
-| **不透明延迟（生产主路径）** | 所有受光不透明材质 | `NativeSurface/GBuffer` 按材质 Program 分桶写紧凑 Split MRT；`NativeSurface/DeferredResolve` → `OpaqueDeferredLightingPass` 统一计算光照 |
+| **不透明延迟（生产主路径）** | 受光不透明材质 | `NativeSurface/GBuffer` 按材质 Program 分桶写 Split MRT；`NativeSurface/DeferredResolve` → `OpaqueDeferredLightingPass` 统一计算光照 |
 | 不透明非延迟 | unlit、bootstrap、表面诊断 | `native_surface.ts` 全率融合着色，自带一套 `native_environment` |
-| 透明（Separate Translucency，默认） | alpha 混合 | Post-TSR 单趟前向，`native_transparency.ts`；2026-12-10 起读背后不透明表面的 GI 探针 |
+| 透明（Separate Translucency，默认） | alpha 混合 | Post-TSR 单趟前向 `native_transparency.ts`；2026-12-10 起读背后不透明表面的 GI 探针 |
 | 透明（Layered OIT，按需） | `transparency_order = "oit"` | 四近层 + 加权尾 WBOIT；间接光仍是天空 IBL |
-| 植被地被 / Impostor | 植被 | 各自的 shade pass |
 
-### 2.2 直接光
+材质前端（Material Graph → Native WGSL）与光照合成已经分离：受光材质只写 G-Buffer，光照在一个固定的 compute pass 里算。这是合理的现代延迟结构，本次不动。
 
-| 项 | 实现 | 状态 |
-| --- | --- | --- |
-| 太阳 | 物理大气太阳；`Opaque deferred/sun shadow mask`（VSM 页采样，PCF / PCSS）；云影 | 对 Cycles 0.99–1.12；S1 阴影锯齿（VSM 粗级回退 / 深度内容）未修 |
-| 局部光（点 / 聚 / 矩形） | `LocalLightWorkGenerator` 簇化 → ReSTIR DI（initial & temporal → spatial & shade → ReBLUR-lite 降噪；Mode A VRS 粗细两档、Mode B 64 光 reservoir）；矩形光 LTC；局部 VSM + Bend 屏幕接触阴影 | 对 Cycles 0.89–1.18；**成本 10.5–13.6 ms**（见 §3.1）；P1-8 局部光穿墙 |
-| 折叠矩形光（ambient fill） | ≥ 16 m、≥ 400 m² 无阴影矩形光解析折叠进 `AmbientFillUniform`，在 Phase 3B 计算 | 在多个诊断模式里重复计入（§3.5） |
-| 自发光 | G-Buffer 写 base radiance | 对 Cycles 0.81–0.94 |
-
-### 2.3 间接漫反射（GI）
-
-Lumen 式软件光追，参数见 [GI 设计](eengine-gi-surface-cache-2026-11.md) §3、§6.8–6.9：
-
-- **World SDF**：两级环形稀疏 SDF（fine / coarse），由 cook 好的资产 SDF 合成，`r8unorm` 3D 图集，砖级 DDA + 砖内 sphere tracing。
-- **世界表面辐亮度缓存**：哈希 cell，`s0 = 0.125 m`（quality），按距离 2^k 变粗；容量 2¹⁸；每 cell 存 albedo / 自发光 / 太阳可见度 / 间接辐照度。**稳态每帧只更新 `U_CELLS_STEADY = 2048` 个 cell**，每个 cell 每次最多 1 条太阳射线 + 1 条余弦反弹射线，按 `1/min(n+1, 32)` 累积；「每过一次更新多积累一次反弹」。
-- **屏幕探针**：16 px 一个（1080p 120×68），每探针 8×8 八面体方向缓存；屏幕 HiZ 命中读上一帧光照，未命中走 SDF 查表面缓存；时域 + 25-tap 视差感知空间复用 → SH-L1；另有世界砖 SH 稳压层。
-- **消费**：DeferredResolve Phase 2 对 GI 漫反射与天空 IBL 做 `mix`，权重来自 GI 有效性、天空可见度、34–40 m 远距淡出、室内判定等。
-- 成本：`GI/screen probe setup` 3.3–4.3 ms + world cache 0.5 ms + hit resolve 0.2 ms + DeferredResolve 里的 `GI half-res resolve` 0.4 ms ≈ **4.4–5.4 ms**。
-
-### 2.4 间接镜面（反射）
-
-- SSSR（`SssrRuntime`）：半分辨率 / quarter-rate 档，Base / Coat 两层，HiZ 步进；未命中走 Mirror SDF → 表面缓存（0.25 m 格子）。
-- GI 镜面：用探针 SH-L1 沿反射方向求值作为「局部镜面」，粗糙时与 GI 漫反射辐照度按 roughness² 混合。
-- 天空 IBL：预滤波八面体图集，用 GI 天空可见度遮蔽。
-- 合成：Phase 3 `radiance·(1−conf) + refl·route_w`。
-- 成本：SSSR 1.2–2.9 ms。
-
-### 2.5 AO、环境、时域
-
-- XeGTAO / ContactAO 0.84 ms；物理天空 + 大气 LUT + IBL 图集；EnvironmentResolve 0.33 ms；Native TAA 1.2 ms（`renderScale < 1` 时 FSR3）。
-
-### 2.6 整帧成本（lighting-parity，1080p，P50）
+### 2.2 整帧成本（lighting-parity，1080p，P50，ms）
 
 | 阶段 | hall | corridor | atrium |
 | --- | ---: | ---: | ---: |
 | **局部光直接光**（ReSTIR initial 1.5 + spatial & shade 8.6–10.9 + 降噪 1.0 + 簇化 0.3） | **13.8** | **13.9** | **12.4** |
-| GI（屏幕探针 + 表面缓存 + resolve） | 5.0 | 4.4 | 5.4 |
-| SSSR | 2.9 | 1.2 | 2.1 |
-| DeferredResolve 其余（GI & 环境合成 1.4–1.6 + 太阳阴影 0.6） | 2.2 | 2.1 | 2.1 |
+| GI（屏幕探针 3.3–4.3 + 表面缓存 0.5 + hit resolve 0.2 + 半分辨率 resolve 0.4） | 5.0 | 4.4 | 5.4 |
+| 反射 | 2.9 | 1.2 | 2.1 |
+| DeferredResolve 其余（GI & 环境合成 1.4–1.6 + 太阳阴影遮罩 0.6） | 2.2 | 2.1 | 2.1 |
 | AO + TAA + 环境 + present | 2.8 | 2.8 | 2.8 |
 | 几何（遍历 + 光栅） | 1.7 | 1.5 | 1.6 |
 | **整帧 GPU** | **28.8** | **26.8** | **26.4** |
 
-只有 4 盏局部光、25 个盒子的场景跑到 27–29 ms，离 16.7 ms 预算差 10 ms 以上，局部光一项就超了。
+## 3. 逐层评审（源码 vs Lumen vs AMD GI-1.0）
 
-## 3. 问题清单（附证据与分级）
+### 3.1 GI：属于哪个流派
 
-分级：**A** = 明确 bug，局部修；**B** = 参数 / 预算不当，调或小改；**C** = 架构上限，需要重构选型。
+| 层 | EEngine（源码实际） | Lumen（软件模式） | AMD GI-1.0 |
+| --- | --- | --- | --- |
+| 最终收集 | 屏幕探针：16 px 一个（1080p 120×68），每探针 8×8 八面体方向缓存；时域更新 → 3×3 视差感知复用 + SH-L1 积分 → 多尺度共面 À-Trous → 16×16 边缘稳压 → DeferredResolve 半分辨率上采样（`GiScreenProbes.encode`，单个 `GI/ScreenProbes` compute pass） | Screen Probe Gather，八面体，同类结构 | 屏幕探针 |
+| 射线求交 | 先屏幕 HiZ（`gi_screen_trace`，命中读上一帧光照）；未命中按方向分 64 桶紧缩后走 World SDF：fine 0.1 m 体素（约 7 m 环形）、coarse 0.5 m，由各资产 cook 的 SDF 合成为 `r8unorm` 3D 图集 | 屏幕 → 近处**逐网格 SDF** → 远处全局 SDF | 硬件光追 |
+| 命中点光照 | **世界哈希表面缓存**：cell 0.125 m 起、按距离 ×2^k，键含 6 主轴法线；cell 存反照率 / 自发光 / 太阳可见度 / 局部光辐照度 / 间接辐照度；读取 `L_o = Le + ρ/π·(E_sun·V_sun·n·l + E_local + E_ind)` | Mesh Cards 表面缓存 | 哈希网格缓存（同一套） |
+| 多次反弹 | 每更新一个 cell 打 1 条余弦反弹射线，读命中 cell 的 `L_o` | 表面缓存 radiosity | 同 EEngine |
+| 远场 | 无世界辐亮度缓存（源码注释 "0 WRC"） | World Radiance Cache 探针 | — |
 
-### 3.1 局部光直接光成本（C，性能第一优先）
+**取舍是对的**：没有硬件光追时用 SDF 代替求交是 Lumen 软件模式的做法；缓存用哈希 cell 而不用 Mesh Cards，GI 设计 §1.2 已论证（卡片要逐网格布卡和捕获光栅化，复杂网格有覆盖空洞，实例一多成本高）。
 
-- 证据：§2.6，`ReSTIR DI spatial & shade` 8.6–10.9 ms，4 盏光。
-- 可能原因（未归因）：spatial 阶段每像素多邻居复用 × 每个候选做 LTC 矩形 + 局部 VSM 比较 + 接触阴影；ReSTIR 设计目标是成百上千盏光，少量光时固定开销远大于直接循环。
-- 需要先做：按「光数 / 阴影开关 / 矩形光开关 / 分辨率」二分归因（不改代码，用现有开关）。
+**与 Lumen 的真实差距**：
 
-### 3.2 间接漫反射能量不足（C）
+1. **近场没有逐网格 SDF**，只有 0.1 m 全局 SDF：薄墙易漏、细物体不准（内容规范「墙厚 ≥ 10 cm」就是补丁）。在 WebGPU 上可接受，但是上限。
+2. **表面缓存的更新模型太弱（主要弱点）**：`gi_surface_cache.ts` 稳态每帧固定只更新 `U_CELLS_STEADY = 2048` 个 cell（响应期 4096–8192），每个 cell 每次 1 条太阳阴影射线 + 1 条反弹射线 + 局部光 4 候选 RIS；`E_ind` 按 `1/min(n+1, N_max)` 累积，`N_max` 随响应阶段取 2 / 6 / 32。太阳能量要经「被晒的 cell → 被反弹射线读到 → 再被屏幕探针读到」两三级才能到天花板，每一级都被更新速率卡住。与对账一致：主厅间接漫反射 0.66–0.80，几乎全是多次反弹不足；2400 帧后仍漂移 9%。
+3. **无远场辐亮度缓存**：长射线全靠 SDF + 粗 cell，远处更粗、噪声更大。
 
-- 证据：分量对账主厅四机位 0.66–0.80，误差 −7 至 −19%；Cycles 细分显示该项 28–55% 来自多次反弹、天空直接照射只占 1–4%；局部光驱动的 corridor / glass 反而 1.04–1.08。天花板只有 0.45–0.51。
-- 推断（待验证）：太阳能量要经过「太阳照亮地面 → 地面 cell 的 `L_o` → 别的 cell 的反弹射线读到 → 再被屏幕探针读到」至少两级缓存才到天花板；每级都受 §3.3 的更新速率限制，且表面缓存的 `E_ind` 只靠每次 1 条未分层射线估计。
-- 相关：gi-lab S3 漏光、S4 暗部发死、S5 红墙拖影都在 `gi/diffuse`。
+### 3.2 反射：已经不只是屏幕空间
 
-### 3.3 GI 收敛极慢（B→C）
+模块名叫 SSSR，实际是 **Lumen 式统一反射**（`SssrRuntime` + `sssr_intersect.ts`）：
 
-- 证据：corridor 480 → 2400 帧 GI 辐照度 +12%；atrium 2400 帧后仍漂移 9%；所有 160–480 帧取图的 parity 结果都低估了间接光。
-- 推断：稳态每帧 2048 个 cell 更新，场景若有数万 cell，每个 cell 几十帧才更新一次；`N_MAX = 32` 的累积窗口 × 每次只多一次反弹 → 多次反弹要上千帧才稳定。
-- 需要先做：读出活跃 cell 数与每 cell 样本数分布（已有统计 lab `world-stats.mjs`）。
+1. 屏幕 HiZ 步进（FidelityFX `FFX_SSSR_HierarchicalRaymarch`，镜面 48 步 / 粗糙 28 步）；
+2. 屏幕未命中：粗糙度 < 0.30 走**与 GI 共用的** `gi_world_trace` + 表面缓存查询（1×1 全像素 SDF 追踪）；≥ 0.30 读 GI 屏幕探针的八面体方向辐亮度（2×2 双线性）；
+3. 逃逸取天空光；
+4. GI 开启时粗糙度 > `sssrMaxRoughness = 0.35` 的表面不进反射追踪，完全交给 GI 镜面。
 
-### 3.4 反射回退质量（C）
+这与 Lumen 反射一致（同一条追踪链、粗糙复用屏幕探针），**架构没问题**。问题：
 
-- 证据：gi-lab S2 镜面马赛克（Mirror SDF → 表面缓存 0.25 m 格子，`r < 0.08` 无空间滤波，且 alpha = 1 覆盖 GI 探针混合）；P1-3 地面 / 金属球倒影缺失；分量对账主厅间接镜面 0.49–0.73，金属 / 清漆球 0.33–0.36。
-- 问题本质：屏幕外反射只能拿到粗缓存的值；「局部镜面」用 GI 漫反射辐照度冒充镜面辐亮度。
+- **屏幕外镜面的命中光照取自 0.125–0.25 m 的 cell**，镜面上看得出格子（S2 马赛克、P1-3 倒影缺失）。Lumen 软件模式有同样的限制，UE 靠硬件光追的 Hit Lighting 解决。
+- **屏幕追踪与时域历史各有两套**（`sssr_march` 与 `gi_screen_trace`；反射 Base / Coat 历史与 GI 方向历史），同类工作做两遍；Lumen 共用。
+- **阈值三处不一致**：`SssrRuntime` 类注释写 SDF 镜面回退 `r < 0.15`，`sssr_intersect.ts` 实际 `r < 0.30`，GI 上限 0.35。
+- 分量对账主厅间接镜面 0.49–0.73，金属 / 清漆球 0.33–0.36。
 
-### 3.5 组合层没有统一合同（B，基础）
+### 3.3 AO：已是短程 AO 思路
 
-- 同一项在 DeferredResolve、`native_environment`、透明前向、ECP 诊断读回里各算一遍（ECP 分量相加 ≠ 画面：corridor 0.60 vs 0.52）。
-- 交接靠魔法常数：GI 远距淡出 `smoothstep(34, 40)`、室内判定 `gi_sky < 0.55`、GI 镜面置信 `smoothstep(0.25, 0.70)`、可见度 `smoothstep(0.20, 0.55)·v`、SSSR `radiance·(1−conf) + refl·route_w`、GI 下接触 AO 减半。
-- 折叠矩形光在 direct-only 与 diffuse-only / specular-only 里都被计入。
-- 分项只能靠切诊断模式观测（要换帧、受历史影响、每机位约 5 分钟）。
+`GlobalIlluminationSettings`：GI 开启时 XeGTAO 半径收窄到 `shortRangeAoRadiusMeters = 1.2 m`，乘到 GI 漫反射上的权重 `contactOcclusion = 0.75`，24–31 m 外逐渐放宽到原半径。思路与 Lumen 短程 AO 一致（GI 负责中远距遮蔽，屏幕 AO 只管接触），**方向对**。问题：
 
-### 3.6 透明光照（C，范围小）
+- Lumen 的短程 AO 在 Screen Probe Gather 内部以全分辨率屏幕追踪得到 bent normal，与 GI 同一 owner；这里是独立 pass（0.84 ms）、独立 owner。
+- DeferredResolve 里 AO 被乘了多处（GI 接触 `gi_contact`、材质 AO `gi_mat_occ`、GI 下镜面 AO 减半 `mix(1, ao, 0.5)`、Lagarde 镜面 AO），存在重复压暗。
+- 代码与注释不一致：设置注释写短程半径默认 0.35 m、远距对齐 `gi_far_fade = smoothstep(26, 31)`，代码实际默认 1.2 m，DeferredResolve 的 GI 远距淡出是 `smoothstep(34, 40)`。
 
-- 2026-12-10 P1-4b 改为读背后不透明表面的屏幕探针，是近似：探针在背景深度求值；OIT 路径仍是天空 IBL。
+### 3.4 直接光
 
-### 3.7 明确 bug（A）
+- **太阳**：VSM + DeferredResolve 阴影遮罩，与 UE 一致，合理（对 Cycles 0.99–1.12，S1 锯齿另修）。
+- **局部光**：`LocalLightWorkGenerator` 簇化 → ReSTIR DI（initial & temporal → spatial & shade → ReBLUR-lite 降噪；Mode A VRS / Mode B reservoir）+ LTC 矩形光 + 局部 VSM + Bend 接触阴影，**相当于 UE 5.5 MegaLights**，架构对，但**没有少光路径**：4 盏灯也走完整 ReSTIR，spatial & shade 8.6–10.9 ms。MegaLights 面向大量光源；少量光应确定性逐盏计算。
+- **表面缓存里的直接光**：太阳用 SDF 阴影射线、局部光用 `GiLightGrid` 光源网格 + RIS，与屏幕上的直接光（VSM + ReSTIR）是两套计算。Lumen 也这样分，合理；风险是两边阴影不一致导致反弹偏差（例如 P1-8 局部光穿墙若只在一边发生）。
 
-| 编号 | 现象 | owner |
-| --- | --- | --- |
-| P1-8 | 主厅北墙下半段局部光是 Cycles 的 7–9 倍（穿墙） | 局部光阴影（局部 VSM / 接触阴影 / 光源距离窗） |
-| S1 | 太阳阴影锯齿 | `vsm/coarse-fallback`、`vsm/depth-content` |
-| — | 太阳直射 / 解析 0.95–0.97 | 未归因 |
+### 3.5 最终合成层：最乱的部分
 
-## 4. 哪些要重构、哪些不动
+1. **同一套合成写了 4 份**：DeferredResolve（`opaque_deferred_lighting.ts` Phase 1 / 2 / 3 / 3B）、非延迟 `native_environment`、透明前向、ECP 诊断读回的 G-Buffer 重建。ECP 那份各分量相加 ≠ 画面（corridor 0.60 vs 0.52）。
+2. **交接靠魔法常数与 `mix`**：GI 远距淡出 `smoothstep(34, 40)`、室内判定 `gi_sky < 0.55`、GI 镜面置信 `smoothstep(0.25, 0.70)`、可见度 `smoothstep(0.20, 0.55)·v`、「局部镜面」`mix(SH(R), GI 漫反射辐照度, roughness²)`（漫反射辐照度冒充镜面辐亮度）、反射合成 `radiance·(1−conf) + refl·route_w`。单看各有理由，合起来没有能量守恒约束。Lumen 的规则是：GI 开启时直接**替换**天空漫反射与 SSAO，不做加性混合。
+3. **折叠矩形光（ambient fill）在 direct-only 与 diffuse-only / specular-only 里都被计入**。
+4. **分项只能靠切诊断模式观测**：要换帧、受 GI / TAA 历史影响，对账每机位约 5 分钟。
 
-| 模块 | 结论 | 理由 |
-| --- | --- | --- |
-| 帧图、材质编译、可见性、G-Buffer、TAA | **不动** | 有清楚的 owner 与历史实测，不是本次问题来源 |
-| 太阳直接光、VSM | **局部修**（S1） | 对 Cycles 已基本一致 |
-| 局部光直接光 | **先归因，大概率要改算法分档**（§6.2） | 画质够，性能超预算一倍 |
-| 组合层 | **重构（基础，不改画面）**（§5） | 是后续所有修改的验收前提 |
-| GI 表面缓存 | **重构更新与反弹机制**（§6.1） | 能量与收敛的主要怀疑点 |
-| GI 屏幕探针、World SDF | **保留** | G6 / G7 刚重构过，G1 硬门通过；先看表面缓存修好后的残差 |
-| 反射回退 | **重构**（§6.3） | 马赛克与镜面能量 |
-| 透明光照 | **后做**（§6.4） | 只影响 glass 机位，可复用雾的 froxel |
+### 3.6 透明
 
-## 5. 组合层合同（原「光照组合层」草案并入）
+Separate Translucency 读背后不透明表面的屏幕探针（P1-4b 的近似修复），探针在背景深度求值；OIT 仍是天空 IBL。Lumen 用 Translucency Volume（视锥 froxel 中的辐照度）。
 
-**目标**：画面 = Σ 分项，逐像素、同一帧、同一份代码；每一项一个 owner、一个输入定义、一份对应的 Cycles pass。
+### 3.7 文档漂移
+
+- `docs/domains/shading.md`：仍写「GI G1 已结项、待 G2 上屏、View 端输出中性产品」，并列出已不存在的 `OpaqueDirectionalLightPass`；
+- `GiRenderer.ts` 类注释停在 G1（「每帧绑定中性 D」）；`gi_surface_cache.ts` 头注释写 `s0 = 0.25 m、L_life = 120`，代码 `s0 = 0.125`、`LIFE = 2400`；
+- `SssrRuntime` 阈值注释、`GlobalIlluminationSettings` 注释见 §3.2 / §3.3。
+
+读文档会以为架构是另一回事，这是「四不像」观感的一大来源。
+
+### 3.8 总评
+
+| 部分 | 评价 |
+| --- | --- |
+| 帧图、材质前端、G-Buffer、TAA | 合理，不动 |
+| GI 骨架（屏幕探针 + 哈希缓存 + SDF） | 合理，主流路线 |
+| GI 表面缓存更新 / 反弹 | **结构性弱点**，能量与收敛问题的主因 |
+| 反射 | 架构合理（已是 Lumen 式）；镜面受缓存分辨率限制；与 GI 重复追踪 |
+| AO | 思路合理；合成处重复遮蔽；参数与文档不一致 |
+| 太阳直接光 | 合理 |
+| 局部光 | 架构合理，缺少光路径，太贵 |
+| 最终合成层 | **乱**：无合同、4 份实现 |
+| 透明光照 | 临时方案 |
+| 文档 | 严重过时 |
+
+## 4. 问题清单（证据与分级）
+
+分级：**A** = 明确 bug / 文档错误，局部修；**B** = 参数或重复实现，小改；**C** = 结构问题，需选型。
+
+| 编号 | 问题 | 级 | 证据 |
+| --- | --- | --- | --- |
+| Q1 | 局部光无少光路径 | C | §2.2：4 盏灯 12.4–13.9 ms；未按光数 / 阴影 / 矩形光二分归因 |
+| Q2 | 间接漫反射多次反弹不足 | C | 附录 A：主厅 0.66–0.80，Cycles 中该项 28–55% 为多次反弹；天花板 0.45–0.51 |
+| Q3 | GI 收敛极慢 | C | corridor 480 → 2400 帧 GI 辐照度 +12%；atrium 2400 帧后漂移 9%；所有 160–480 帧取图低估间接光 |
+| Q4 | 屏幕外镜面命中光照分辨率低 | C | S2 马赛克、P1-3；主厅间接镜面 0.49–0.73 |
+| Q5 | 合成层无合同、4 份实现 | B | §3.5 |
+| Q6 | 两套屏幕追踪 / 时域历史 | B | §3.2 |
+| Q7 | AO 重复乘 | B | §3.3 |
+| Q8 | 透明光照临时 | C（范围小） | §3.6 |
+| Q9 | 局部光穿墙（P1-8） | A | 主厅北墙下半段局部光为 Cycles 的 7–9 倍 |
+| Q10 | 太阳阴影锯齿（S1） | A | `vsm/coarse-fallback`、`vsm/depth-content` |
+| Q11 | 文档 / 注释漂移 | A | §3.7 |
+
+Q2 与 Q3 推断同源（§3.1 第 2 条），未验证：需先读出活跃 cell 数与每 cell 样本数分布（已有统计 lab `world-stats.mjs`）。
+
+## 5. 重构范围
+
+| 模块 | 结论 |
+| --- | --- |
+| 帧图、材质前端、可见性、G-Buffer、TAA、太阳 VSM | 不动（S1 局部修） |
+| GI 屏幕探针、World SDF | 保留；表面缓存修好后看残差再定 |
+| **GI 表面缓存更新模型** | **重构**（§7.1） |
+| **最终合成层** | **重构**（§6），先做不改画面的 C0 |
+| 局部光 | 加少光路径（§7.2），先归因 |
+| 反射 | 保留架构；改命中光照（§7.3）；与 GI 合并屏幕追踪（§7.4） |
+| AO | 并入合成层合同（只乘一次）；是否并入 GI owner 见 §7.4 |
+| 透明光照 | 最后做光照体积（§7.5） |
+| 文档 | 随本草案批准一并修正 §3.7 各处 |
+
+## 6. 组合层合同
+
+**目标**：画面 = Σ 分项，逐像素、同一帧、同一份代码；每项一个 owner、一个输入定义、一份对应的 Cycles pass。
 
 | 项 | 定义 | owner | Cycles 对应 |
 | --- | --- | --- | --- |
@@ -181,77 +214,85 @@ Lumen 式软件光追，参数见 [GI 设计](eengine-gi-surface-cache-2026-11.m
 | `sun` | 太阳直接光（含阴影 / 云影） | 物理太阳 | sun 阶段 DiffDir·DiffCol + GlossDir·GlossCol |
 | `local` | 局部光直接光，**含折叠矩形光** | 局部光 | local 阶段（`render_components.py`） |
 | `diffInd` | 其余全部漫反射（天空 + 多次反弹） | GI（天空 IBL 只是 GI 的 miss） | DiffInd·DiffCol + (DiffDir − sun − local)·DiffCol |
-| `specInd` | 其余全部镜面 | 反射（SSSR → GI 追踪 → 天空 IBL，权重和 = 1） | GlossInd·GlossCol + (GlossDir − sun − local)·GlossCol |
+| `specInd` | 其余全部镜面 | 反射（屏幕 → SDF / 探针 → 天空，权重和 = 1） | GlossInd·GlossCol + (GlossDir − sun − local)·GlossCol |
 | `trans` | 透射 | 透明层 | Transmission* |
 
-规则：一份能量只属于一项；间接项只接受「辐亮度 × 权重」的凸组合；AO / 接触遮蔽在各项内部乘一次；透明前向与不透明共用同一组分项函数。
+规则：一份能量只属于一项；间接项只接受「辐亮度 × 权重」的凸组合；AO / 接触遮蔽在各项内部只乘一次；透明前向与不透明共用同一组分项函数。
 
-机制：生产合成写 `LightingTerms { emit, sun, local, diffInd, specInd }`，最后 `hdr = Σ`；诊断只是选择输出某个字段（编译期开关，冷路径 0 成本），`PhysicalLightingDiagnostic` 不再改变光照计算本身，于是没有反馈污染、切换瞬态与停帧要求；ECP 增加 `term_*` 通道，删除 G-Buffer 重建那套公式；`component-ledger` 每机位只抓一帧。
+机制：生产合成写 `LightingTerms { emit, sun, local, diffInd, specInd }`，最后 `hdr = Σ`；诊断只是选择输出某个字段（编译期开关，冷路径 0 成本），`PhysicalLightingDiagnostic` 不再改变光照计算本身；ECP 增加 `term_*` 通道，删除 G-Buffer 重建那套公式；对账每机位只抓一帧。
 
 | 阶段 | 内容 | 画面变化 | 验收 |
 | --- | --- | --- | --- |
-| C0 | 分项结构 + 诊断输出，公式原样搬入 | 无 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve 耗时 +≤ 0.1 ms |
+| C0 | 分项结构 + 诊断输出，公式原样搬入 | 无 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve +≤ 0.1 ms |
 | C1 | 折叠矩形光只属于 `local`；AO 只乘一次 | 小 | 对账 local / diffInd |
 | C2 | `specInd` 权重分配，删除「漫反射冒充镜面」 | 中 | 对账 specInd；S2 复核 |
 | C3 | `diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出 | 中 | 对账 diffInd；S3 / S4 复核 |
 | C4 | 透明前向接入同一分项函数 | 小 | glass 机位 |
 
-C2、C3 依赖 §6.1、§6.3 的结果：输入本身偏暗时，组合层改对了画面也不会变好。
+C2、C3 依赖 §7.1、§7.3：输入本身偏暗时，合成层改对了画面也不会变好。
 
-## 6. 技术选型
+## 7. 技术选型
 
-### 6.1 GI：多次反弹能量与收敛
+### 7.1 GI 表面缓存：多次反弹与收敛
 
 | 方案 | 做法 | 优点 | 风险 / 成本 | 参照 |
 | --- | --- | --- | --- | --- |
-| **A. 保留路线，重做表面缓存更新**（推荐） | 更新预算按活跃 cell 数自适应（保证每 cell N 帧内必更新）；每次更新多条分层反弹射线；太阳照亮的 cell 优先；反弹读对方 cell 的「已收敛」值而不是上一次应用值；加快收敛的历史窗口（例如按方差自适应 `N_MAX`） | 不换架构，G6 / G7 投入保留；直接针对 §3.2 / §3.3 的推断 | 推断还没验证；更新预算提高会加 world cache 的 0.5 ms | AMD GI-1.0 hash grid cache、Bevy Solari world cache |
-| B. 表面缓存改为辐照度探针体积（DDGI） | 光存在空间格点 | 收敛快、实现成熟 | 跨墙漏光是结构性的，B1 已因此否决 | DDGI |
-| C. 屏幕空间 ReSTIR GI | 逐像素路径重采样 | 画质上限高 | 依赖硬件 RT；软件射线 0.43–0.9 µs/条，不可行 | Solari、GIBS |
-| D. Radiance Cascades 3D | 分层辐亮度 | 无噪声、可扩展 | 研究阶段，WebGPU 无先例 | Split RC 2026 |
+| **A. 保留路线，重做更新模型**（推荐） | 更新预算按活跃 cell 数自适应（保证每 cell 在 N 帧内必更新）；每次多条分层反弹射线；被太阳 / 局部光照亮的 cell 优先；按方差自适应历史窗口 | 骨架与 G6 / G7 投入全部保留；直击 Q2 / Q3 | 推断未验证；表面缓存 0.5 ms 会上升 | AMD GI-1.0 hash grid cache、Bevy Solari world cache |
+| B. 改为辐照度探针体积（DDGI） | 光存在空间格点 | 收敛快、成熟 | 跨墙漏光是结构性的，B1 已因此否决 | DDGI |
+| C. 屏幕空间 ReSTIR GI | 逐像素路径重采样 | 画质上限高 | 依赖硬件光追；软件射线 0.43–0.9 µs/条，不可行 | Solari、GIBS |
+| D. Radiance Cascades 3D | 分层辐亮度 | 无噪声 | 研究阶段，WebGPU 无先例 | Split RC 2026 |
+| 附加：远场辐亮度缓存 | 在 SDF coarse 层上加稀疏辐亮度探针 | 补 §3.1 第 3 条 | 新模块 | Lumen World Radiance Cache |
 
-推荐 A：先测活跃 cell 数与样本分布，若证实是更新速率问题，按 A 改；若不是，再回到本表。
+先测活跃 cell 数与样本分布；证实是更新速率问题按 A 改，否则回到本表。
 
-### 6.2 局部光直接光：分档
+### 7.2 局部光
 
-| 方案 | 做法 | 适用 |
-| --- | --- | --- |
-| **A. 按光数分档**（推荐） | 每簇光数 ≤ k（如 8）时直接确定性循环（LTC + 阴影），不走 ReSTIR；只有大量光时启用 ReSTIR DI | 室内少量灯（大多数场景） |
-| B. 保留 ReSTIR，优化 spatial | 减邻居数、阴影只对最终样本做一次、降分辨率 spatial | 多光场景 |
-| C. 两者都做 | A 为默认，B 用于多光 | — |
+| 方案 | 做法 |
+| --- | --- |
+| **A. 按光数分档**（推荐） | 每簇光数 ≤ k（如 8）时确定性逐盏计算（LTC + 阴影），超过才走 ReSTIR DI |
+| B. 只优化 ReSTIR spatial | 减邻居、阴影只对最终样本做一次、降分辨率 |
+| C. A + B | A 默认，B 用于多光 |
 
-先做 §3.1 的归因再定。
+先做 Q1 归因再定。
 
-### 6.3 反射回退
+### 7.3 反射命中光照
 
 | 方案 | 做法 | 优点 | 风险 |
 | --- | --- | --- | --- |
-| **A. 粗糙度分流**（推荐） | `r` 大于阈值直接用屏幕探针八面体方向缓存（G6 已有 8×8 方向辐亮度，不是 SH）求值；光滑表面 SSSR 未命中时用 SDF 命中点的探针 / 缓存值并做命中距离感知的空间滤波；删除 alpha = 1 覆盖 | 复用 G6 数据；去掉 0.25 m 格子直出 | 光滑屏外反射仍受缓存分辨率限制 |
-| B. 屏外反射命中点重新着色 | SDF 命中后按命中点材质 + 直接光重新计算 | 画质最好 | 需要命中点材质查询，成本高（精确查询 0.43–0.9 µs/条） |
+| **A. 命中光照取更细的来源 + 命中距离感知滤波**（推荐） | 光滑表面 SDF 命中时优先读屏幕探针八面体方向辐亮度（命中点在屏内时）或上一帧画面重投影，否则读 cell 并按命中距离做空间滤波；删除 alpha = 1 覆盖 | 复用现有数据，成本小 | 屏外光滑反射仍受 cell 分辨率限制 |
+| B. 命中点重新着色（相当于 Lumen Hit Lighting） | SDF 命中后按命中点材质 + 直接光重新计算 | 画质最好 | 需要命中点材质查询，精确查询 0.43–0.9 µs/条，只能用于少量镜面像素 |
 
-### 6.4 透明光照
+### 7.4 屏幕追踪与短程 AO 合并
 
-推荐复用现有 3D froxel 雾网格（0.5–300 m）做透明光照体积：每 froxel 存间接辐照度 SH，从屏幕探针 / 表面缓存注入；透明前向与 OIT 都读它。参照 Lumen Translucency Volume。
+GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为基础）；可选：短程 AO 由 GI 屏幕追踪产出（Lumen 做法），删除独立 XeGTAO GI 档。收益是少一套实现与部分耗时（AO 0.84 ms 量级），风险是两条链的时域特性不同。放在 C1 之后评估。
 
-## 7. 路线（每步单独提交、单独验收）
+### 7.5 透明光照体积
+
+复用现有 3D froxel 雾网格（0.5–300 m），每 froxel 存间接辐照度 SH，从屏幕探针 / 表面缓存注入；透明前向与 OIT 都读它。参照 Lumen Translucency Volume。
+
+## 8. 路线（每步单独提交、单独验收）
 
 | 步 | 内容 | 改画面 | 验收 |
 | --- | --- | --- | --- |
-| R0 | 归因：局部光成本（§3.1）、表面缓存 cell 数与样本分布（§3.3） | 否 | 归因报告 |
-| R1 | 组合层 C0 | 否 | 闭合 ≤ 0.1%，画面 ≤ 1/255 |
-| R2 | 局部光分档（§6.2） | 否（应逐像素接近） | 对账 local 不变；整帧 −8 ms 量级 |
-| R3 | P1-8 穿墙、C1 | 小 | 对账 local |
-| R4 | GI 表面缓存（§6.1 A） | 是 | 对账 diffInd → ≥ 0.9；收敛 ≤ 300 帧；gi-lab S3–S5 |
-| R5 | 反射回退 + C2 | 是 | 对账 specInd；S2 |
+| R0 | 归因：Q1 局部光成本、Q2 / Q3 表面缓存 cell 数与样本分布；修正 §3.7 文档 | 否 | 归因报告 |
+| R1 | 合成层 C0 | 否 | 闭合 ≤ 0.1%，画面 ≤ 1/255 |
+| R2 | 局部光少光路径（§7.2） | 否（应逐像素接近） | 对账 local 不变；整帧 −8 ms 量级 |
+| R3 | Q9 穿墙、C1（含 AO 只乘一次） | 小 | 对账 local |
+| R4 | GI 表面缓存更新模型（§7.1 A） | 是 | 对账 diffInd ≥ 0.9；收敛 ≤ 300 帧；gi-lab S3–S5 |
+| R5 | 反射命中光照（§7.3）+ C2 | 是 | 对账 specInd；S2 |
 | R6 | C3 | 是 | 对账 diffInd |
-| R7 | 透明光照体积 + C4 | 是 | glass 机位 |
+| R7 | 屏幕追踪合并（§7.4） | 否（应接近） | 耗时、对账不变 |
+| R8 | 透明光照体积 + C4 | 是 | glass 机位 |
 
-## 8. 待你拍板
+## 9. 待你拍板
 
-1. 路线顺序（§7）是否认可，尤其是**性能（R2 局部光）排在画质（R4 GI）之前**。
-2. GI 选 §6.1 A（保留路线，重做表面缓存更新），还是要先比较 B / D。
-3. 局部光选 §6.2 A / B / C。
-4. 反射选 §6.3 A 还是 B。
-5. 透明光照体积是否现在立项（§6.4），还是放到最后。
+1. 总体判断：保留 GI-1.0 + Lumen 软件追踪的骨架，只重构表面缓存更新与合成层——是否认可。
+2. 路线顺序（§8），尤其是性能（R2 局部光）排在画质（R4 GI）之前。
+3. GI 选 §7.1 A，还是先比较 B / D；远场辐亮度缓存是否列入。
+4. 局部光 §7.2 A / B / C。
+5. 反射 §7.3 A 还是 B。
+6. 屏幕追踪 / 短程 AO 合并（§7.4）是否列入。
+7. 透明光照体积（§7.5）是否现在立项。
 
 ## 附录 A · 分量对账结果（2026-12-10，`.local/diagnostics/ledger-20261210-022920/`）
 
