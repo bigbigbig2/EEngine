@@ -259,10 +259,14 @@ export function createLightingParityScene() {
   box("Glass pane", [0.03, 2.2, 2.4], [5.3, 1.1, 2.6], glass, 0, false);
 
   // ---------------- corridor shell (x 6..14, z -1.5..1.5, h 3.2)
+  // Walls and ceiling start at x = 6.15, i.e. inside the hall's east wall (x 6.0..6.3): their west end faces
+  // are buried in the wall volume. Starting them at x = 6.0 made those faces coplanar with the wall's hall-side
+  // face and z-fight (2026-12-10 parity baseline P1-5, "doorway tearing"). The floor keeps x = 6.0 so the
+  // doorway threshold stays closed; its top face is not coplanar with any visible face.
   box("Corridor floor", [8.3, 0.2, 3.6], [10.15, -0.1, 0], corridorTile);
-  box("Corridor north wall", [8.3, 3.2, 0.3], [10.15, 1.6, -1.65], greyPlaster);
-  box("Corridor south wall", [8.3, 3.2, 0.3], [10.15, 1.6, 1.65], brick);
-  box("Corridor ceiling", [8.3, 0.3, 3.6], [10.15, 3.35, 0], whitePlaster);
+  box("Corridor north wall", [8.15, 3.2, 0.3], [10.225, 1.6, -1.65], greyPlaster);
+  box("Corridor south wall", [8.15, 3.2, 0.3], [10.225, 1.6, 1.65], brick);
+  box("Corridor ceiling", [8.15, 0.3, 3.6], [10.225, 3.35, 0], whitePlaster);
   box("Corridor end wall", [0.3, 3.5, 3.6], [14.15, 1.6, 0], greyPlaster);
   box("Corridor sign", [1.2, 0.3, 0.02], [9.5, 2.3, -1.49], sign, 0, false);
   box("Light box frame", [0.04, 1.0, 1.7], [13.99, 1.8, 0], lightBox, 0, false);

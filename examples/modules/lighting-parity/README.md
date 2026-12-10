@@ -13,6 +13,8 @@
 
 URL 参数：`?view=hall|floor|shafts|corridor|atrium|glass`、`?exposure=auto|fixed`、`?fixedExposure=3.2`、`?profile=quality|performance`、`?paused`、`?ecp=1`。
 
+二分开关（与 gi-lab 同名）：`?gi=0`、`?vsm=0`、`?ao=0`、`?ssr=0`、`?sky=0`（不启用物理环境）。2026-12-10 用 `?vsm=0` 定位了「开 VSM 时玻璃不可见」的缺陷。
+
 ## 对比
 
 ```

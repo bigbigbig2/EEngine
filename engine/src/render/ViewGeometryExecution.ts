@@ -976,6 +976,8 @@ export class ViewGeometryExecution {
   #currentGeneration = 0;
   #selectedEncoder?: GPUCommandEncoder;
   #selectedGeneration = 0;
+  /** Whether the cached transparent selection also encoded route + bin (forward draw packets). */
+  #selectedRouted = false;
   #packetEncoder?: GPUCommandEncoder;
   #packetGeneration = 0;
   #lastCompletion: Promise<void> = Promise.resolve();
@@ -2561,6 +2563,7 @@ export class ViewGeometryExecution {
     this.#currentGeneration = frame.generation;
     this.#selectedEncoder = undefined;
     this.#selectedGeneration = 0;
+    this.#selectedRouted = false;
     this.#packetEncoder = undefined;
     this.#packetGeneration = 0;
     const encoder = command.gpu_encoder,
@@ -2878,6 +2881,7 @@ export class ViewGeometryExecution {
         this.#currentGeneration = 0;
         this.#selectedEncoder = undefined;
         this.#selectedGeneration = 0;
+        this.#selectedRouted = false;
         this.#packetEncoder = undefined;
         this.#packetGeneration = 0;
         this.#impostorActiveThisFrame = false;
@@ -3330,6 +3334,16 @@ export class ViewGeometryExecution {
       this.#selectedEncoder === encoder &&
       this.#selectedGeneration === frame.generation
     ) {
+      // A selection-only consumer (VSM transparent receiver demand) may have run first. Its cached refs are
+      // valid for this frame, but route + bin were never encoded, so forward packets must still be routed;
+      // returning here used to leave every transparent draw count at zero (Separate Translucency invisible
+      // whenever VSM was enabled, 2026-12-10 parity baseline P1-4).
+      if (fuseRoute && !this.#selectedRouted) {
+        const route = beginNativeComputePass(encoder, 247, { label: "Geometry/transparent route after cached selection" });
+        this.encodeRouteIntoPass(route, false);
+        route.end();
+        this.#selectedRouted = true;
+      }
       consume(true);
       return;
     }
@@ -3384,6 +3398,7 @@ export class ViewGeometryExecution {
     if (cacheableSingleBatch && this.role === "transparent" && !recovery) {
       this.#selectedEncoder = encoder;
       this.#selectedGeneration = frame.generation;
+      this.#selectedRouted = fuseRoute && this.#batches.length > 0;
     }
     if (first && !recovery) consume(true);
   }

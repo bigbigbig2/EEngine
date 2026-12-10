@@ -10,7 +10,7 @@
 // are light transport, not grading. EEVEE is a reference line, never a truth.
 // Output: .local/diagnostics/compare-<stamp>/<pose>/{engine,eevee,cycles,triptych,engine_display}.png + summary.json
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
@@ -80,6 +80,48 @@ function lumStats(hdr, ref, valid, n) {
   return { meanLumRatioToCycles: r > 0 ? +(s / r).toFixed(3) : null, pixels: k };
 }
 
+/**
+ * Screen mask of alpha-blended (transparencyMode 2) meshes: ECP linear_hdr is the TAA output, captured BEFORE
+ * Post-TSR Separate Translucency, so the CPU display of it lacks transparency while the on-screen frame has it.
+ * The display self-check excludes these pixels; the engine panel itself is the on-screen frame.
+ */
+function transparentMask(desc, geom, camera, width, height) {
+  const mask = new Uint8Array(width * height);
+  const P = camera.projectionMatrix, V = camera.viewMatrix;
+  const mul = (M, v) => [0, 1, 2, 3].map((r) => M[r] * v[0] + M[4 + r] * v[1] + M[8 + r] * v[2] + M[12 + r] * v[3]);
+  let covered = 0;
+  for (const m of desc.meshes) {
+    if ((m.material?.transparencyMode ?? 0) !== 2) continue;
+    const pos = new Float32Array(geom.buffer, geom.byteOffset + m.positionOffset, m.triangles * 9);
+    for (let t = 0; t < m.triangles; t++) {
+      const s = [];
+      let behind = false;
+      for (let k = 0; k < 3; k++) {
+        const c = mul(P, mul(V, [pos[t * 9 + k * 3], pos[t * 9 + k * 3 + 1], pos[t * 9 + k * 3 + 2], 1]));
+        if (c[3] <= 1e-4) { behind = true; break; }
+        s.push([(c[0] / c[3] * 0.5 + 0.5) * width, (0.5 - c[1] / c[3] * 0.5) * height]);
+      }
+      if (behind) continue;
+      const [a, b, cc] = s;
+      const area = (b[0] - a[0]) * (cc[1] - a[1]) - (b[1] - a[1]) * (cc[0] - a[0]);
+      if (Math.abs(area) < 1e-6) continue;
+      const x0 = Math.max(0, Math.floor(Math.min(a[0], b[0], cc[0]))), x1 = Math.min(width - 1, Math.ceil(Math.max(a[0], b[0], cc[0])));
+      const y0 = Math.max(0, Math.floor(Math.min(a[1], b[1], cc[1]))), y1 = Math.min(height - 1, Math.ceil(Math.max(a[1], b[1], cc[1])));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const px = x + 0.5, py = y + 0.5;
+        const w0 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+        const w1 = (cc[0] - b[0]) * (py - b[1]) - (cc[1] - b[1]) * (px - b[0]);
+        const w2 = (a[0] - cc[0]) * (py - cc[1]) - (a[1] - cc[1]) * (px - cc[0]);
+        if ((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0)) {
+          if (!mask[y * width + x]) covered++;
+          mask[y * width + x] = 255;
+        }
+      }
+    }
+  }
+  return { mask, covered };
+}
+
 async function renderPose(c, args, t1Options, compare) {
   const { id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display } = c;
   const n = width * height;
@@ -128,13 +170,22 @@ async function renderPose(c, args, t1Options, compare) {
   // All three images go through the ENGINE's own display transform (exposure, RCAS, grade, tone curve, LUT).
   const view = await engineDisplayTransform(REPO_ROOT, display);
   const panels = [engineHdr, eevee, cycles].map((h) => view.apply(h, width, height));
+  const tmask = transparentMask(exported.desc, exported.geom, camera, width, height);
+  if (tmask.covered > 0) {
+    const rgba = new Uint8Array(n * 4);
+    for (let i = 0; i < n; i++) { rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = tmask.mask[i]; rgba[i * 4 + 3] = 255; }
+    writeFileSync(join(dir, "transparent_mask.png"), encodePng(width, height, rgba));
+  }
   writeFileSync(join(dir, "display.json"), JSON.stringify({ ...view.info, state: { fixedExposure: display.fixedExposure, displayExposure: display.displayExposure, toneMapping: display.toneMapping } }, null, 2));
   writeFileSync(join(dir, "cycles.f32"), Buffer.from(cycles.buffer, cycles.byteOffset, cycles.byteLength));
-  ["engine", "eevee", "cycles"].forEach((name, k) => writeFileSync(join(dir, `${name}.png`), encodePng(width, height, panels[k])));
-  writeFileSync(join(dir, "triptych.png"), triptych(panels, width, height));
+  // engine.png is the on-screen frame (includes Post-TSR transparency); engine_linear.png is the CPU display of
+  // ECP linear_hdr, used only for the display self-check. Triptych / A-B images are built by compare-metrics.py.
+  ["engine_linear", "eevee", "cycles"].forEach((name, k) => writeFileSync(join(dir, `${name}.png`), encodePng(width, height, panels[k])));
+  copyFileSync(join(dir, "engine_display.png"), join(dir, "engine.png"));
   const entry = {
     id, width, height, exposure: +exposure.toFixed(4), display: view.info,
-    engine: lumStats(engineHdr, cycles, valid, n),
+    engine: { ...lumStats(engineHdr, cycles, valid, n), note: "linear ratio from ECP linear_hdr (pre Separate Translucency)" },
+    transparentPixels: tmask.covered,
     eevee: { ...lumStats(eevee, cycles, valid, n), engineName: eeveeMeta.engine, probe: eeveeMeta.probe, renderSeconds: eeveeMeta.renderSeconds, wallMs: eeveeMs },
     cycles: { cached: t1Run.cached, wallMs: cyclesMs, dir: t1Run.dir, options: t1Options },
     sky: skyInfo,

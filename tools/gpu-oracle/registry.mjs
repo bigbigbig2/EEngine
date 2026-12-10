@@ -1732,6 +1732,14 @@ entry: "runPineMaterialGpu",
       "Wave 5.3 hard gate: Post-TSR Single-Pass Separate Translucency (0 B OIT, inline temporal classify unlocked, <=1/255 moving-glass vacated-background diff, 1.00x and 0.67x depth clipping & double-sided front->back self-sorting)."
   }),
   Object.freeze({
+    name: "separate-translucency-vsm",
+    file: "engine/tests/oracle/separate-translucency-vsm-gpu.mjs",
+    entry: "runSeparateTranslucencyVsmGpu",
+    timeoutMs: 120000,
+    description:
+      "Regression gate (2026-12-10 parity baseline P1-4): with the directional VSM active, the selection-only VSM transparent receiver demand must not leave Separate Translucency forward packets unrouted (alpha glass visible)."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

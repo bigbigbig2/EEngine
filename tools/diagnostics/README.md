@@ -89,6 +89,7 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 - 先看自检：`summary.json` 的 `skyCheck.medianEngineOverCycles`（天空单位，≈ 1）、`metrics.json` 的 `displaySelfCheck.pass`、`export-warnings.json`。任一异常时分数不可信。
 - `ab.html`（用浏览器打开）：空格 A/B 互换，`1–6` 切换 B 图，双击或 Alt 拖动分割线，滚轮放大、拖动平移；下方是指标表与可编辑的现象打分卡（存浏览器本地，「导出打分卡 JSON」后作为 `--scorecard` 输入）。
 - 线性 / 显示亮度比是全画面平均，只作参考，偏亮偏暗会互相抵消。
+- **引擎图取自屏幕**：ECP `linear_hdr` 是 TAA 输出，早于 Post-TSR Separate Translucency（以及降水、景深、运动模糊），所以引擎面板 `engine.png` 直接用画布截图；`engine_linear.png` 是 `linear_hdr` 经 CPU 显示变换的结果，只用于显示变换自检。自检会排除 alpha 混合网格覆盖的像素（`transparent_mask.png`）。线性亮度比仍来自 `linear_hdr`，不含透明层。
 
 ---
 
@@ -115,4 +116,5 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 - **内存**：不要在对比运行时开着 1080p 的引擎页面或别的 Blender。
 - **非 ASCII 路径**：仓库在 `EEngine - 副本` 下，OpenCV 的 `imread` / `imwrite` 打不开，脚本已改用 `imdecode` / `imencode`；新写 Python 脚本时照此处理。
 - **自动曝光**：对比页面必须固定曝光，否则 `engine-display.mjs` 直接报错。
+- **共面面片**：程序化场景里两个盒子相交时，不要让可见面落在同一平面上（会 z-fighting，引擎里表现为锯齿撕裂，Cycles 里表现为噪点）。让一侧的端面埋进另一个盒子内部。
 - **T1 缓存**：`.local/diagnostics/oracle-cache/t1/<场景哈希>/<相机哈希>/`，哈希含场景、纹理、天空、`render.py` 内容、标定与质量参数，改任何一项都会自动重渲，不会误用旧图。

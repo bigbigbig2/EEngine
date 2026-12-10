@@ -11,6 +11,12 @@ const initialPaused = query.has("paused");
 const fixedExposure = Math.max(0.1, Math.min(64, Number(query.get("fixedExposure") ?? 3.2)));
 const autoExposure = (query.get("exposure") ?? "fixed") === "auto";
 const profile = query.get("profile") === "performance" ? "performance" : "quality";
+const flag = (key: string, fallback: boolean): boolean => {
+  const raw = query.get(key);
+  return raw === null ? fallback : raw !== "0" && raw.toLowerCase() !== "false";
+};
+// Bisection switches (same names as gi-lab): ?gi=0 ?vsm=0 ?ao=0 ?ssr=0 ?sky=0 (sky=0: no physical environment).
+const giEnabled = flag("gi", true), vsmEnabled = flag("vsm", true), aoEnabled = flag("ao", true), ssrEnabled = flag("ssr", true), skyEnabled = flag("sky", true);
 const initialView = (query.get("view") && query.get("view")! in PARITY_VIEWS ? query.get("view") : "hall") as ParityViewId;
 
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
@@ -120,11 +126,11 @@ async function start(): Promise<void> {
   if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
   renderer = new Renderer({
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    enableVsm: true,
-    enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: true },
-    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: true },
-    globalIllumination: globalIlluminationSettings({ enabled: true, profile }),
+    enableVsm: vsmEnabled,
+    enablePhysicalEnvironment: skyEnabled,
+    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: aoEnabled },
+    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: ssrEnabled },
+    globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile }),
     autoExposure,
     fixedExposure,
     renderScale: 1
@@ -134,7 +140,7 @@ async function start(): Promise<void> {
     gpuErrors.push(event.error.message);
     fail(event.error);
   });
-  renderer.setVsmSettings({ ...VSM_DEMO_PRESET, depthBiasTexels: 2.5, angularBiasTexels: 0.35, dirtyPageBudget: 256 });
+  if (vsmEnabled) renderer.setVsmSettings({ ...VSM_DEMO_PRESET, depthBiasTexels: 2.5, angularBiasTexels: 0.35, dirtyPageBudget: 256 });
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");
   if (!autoExposure) renderer.setFixedExposure(fixedExposure);

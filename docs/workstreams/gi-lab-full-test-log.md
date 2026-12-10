@@ -64,3 +64,13 @@ verifies:
 - 新增操作指南 `tools/diagnostics/README.md` 与 `toolchain-manifest.example.json`；`docs/VALIDATION.md` 加入口行。
 - 参考图误差：用户判断降噪档肉眼无噪点；按指南的方法（降噪档 vs 1024 spp 参考档两张 Cycles 互比，JOD ≥ 9.8 则降噪档可继续当真值）尚未执行。
 
+## 2026-12-10 · P1-4 玻璃不可见、P1-5 门洞撕裂
+
+- P1-4 定位：`examples/modules/lighting-parity` 加二分开关 `?gi=0&vsm=0&ao=0&ssr=0&sky=0`，用画布截图（unlit 红色玻璃）逐项关闭：只有 `?vsm=0` 时玻璃出现，GI / AO / SSR 无关。根因：`VsmReceiverDemandPass` 的透明接收者需求先调用透明 `ViewGeometryExecution.selectBatches(fuseRoute = false)`，单批次缓存记下本帧已选择；随后 Separate Translucency 的 `encodePackets` 以 `fuseRoute = true` 再调用时命中缓存直接返回，route + bin 从未编码，前向 drawIndirect 计数恒为 0。修复：缓存记录是否已路由（`#selectedRouted`），命中但未路由时只补编码一次 route（不重做遍历）。
+- 回归：新增 GPU oracle `separate-translucency-vsm`（开 VSM 的 authored 太阳 + unlit 玻璃）。旧代码 FAIL（玻璃处 = 背景 149,129,104），修复后 PASS（120,177,189）；原有 `separate-translucency` 仍 PASS。lighting-parity 画布截图：修复后开 / 关 VSM 的玻璃一致。
+- 顺带发现诊断缺口：ECP `linear_hdr` 是 TAA 输出，早于 Post-TSR Separate Translucency，所以基于它的引擎图天然不含透明层（即使引擎正确）。`compare-renderers.mjs` 的引擎面板改用画布截图，`linear_hdr` 的 CPU 显示只用于自检并排除 alpha 网格像素；`run.mjs` 的缺陷诊断同样不含透明层，gi-lab 无透明物体，暂不受影响。
+- P1-5：示例场景缺陷。走廊北墙 / 南墙 / 天花板从 x = 6.0 开始，与主厅东墙 x = 6.0 的墙面共面 z-fighting；改为从 x = 6.15（埋入墙体）开始，脚本检查全场景已无室内可见共面面片。
+- 已跑：engine typecheck、lighting-parity tsc、`gpu-oracle separate-translucency(-vsm)`。未跑：全库测试（AGENTS.md 规则 6）。
+- 修复后 6 机位重跑（`.local/diagnostics/compare-20261209-192413/`，Cycles 全部重渲）：JOD hall 7.65 / floor 7.71 / shafts 8.27 / corridor 7.84 / atrium 8.03 / glass 8.11（基线 7.65/7.73/8.28/7.82/7.92/8.01）；显示自检 6/6 通过（排除透明像素 0–25.5%）。门槛仍全部未过，属预期：这两个缺陷只影响局部。目视：玻璃可见、门洞上沿不再撕裂。
+- **新观察 P1-4b**：引擎玻璃明显偏亮偏蓝（像一块半不透明的蓝板），Cycles 中几乎透明。初判：Separate Translucency 前向着色没有 GI / 反射输入，间接光只有 `separate_translucency_ambient_fill`（均匀天空环境光，无室内遮蔽），室内玻璃被室外天空照亮；从代码看物理太阳项用了 VSM 可见度（未实测）。待定位。
+

@@ -89,14 +89,25 @@ def pose_metrics(d):
         return None
     out = {}
     shot = load_rgb(os.path.join(d, "engine_display.png"))
-    if shot is not None and shot.shape == eng.shape:
-        diff = np.abs(shot.astype(np.int16) - eng.astype(np.int16)).max(axis=2)
-        m, _, _ = flip_ldr(shot, eng)
+    lin = load_rgb(os.path.join(d, "engine_linear.png"))
+    if lin is None:  # pre-2026-12-10 layout: engine.png was the CPU display of linear_hdr
+        lin = eng
+    if shot is not None and lin is not None and shot.shape == lin.shape:
+        # Self-check of the CPU engine display transform (used for Cycles / EEVEE) against the real on-screen
+        # pixels. Alpha-blended pixels are excluded: ECP linear_hdr precedes Post-TSR Separate Translucency.
+        keep = np.ones(shot.shape[:2], dtype=bool)
+        mk = load_rgb(os.path.join(d, "transparent_mask.png"))
+        if mk is not None:
+            keep = cv2.dilate((mk[..., 0] > 127).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
+        diff = np.abs(shot.astype(np.int16) - lin.astype(np.int16)).max(axis=2)
+        m, err, _ = flip_ldr(shot, lin)
+        dk, ek = diff[keep], err[keep]
         out["displaySelfCheck"] = {
-            "meanAbsDiff255": round(float(diff.mean()), 3),
-            "p99AbsDiff255": float(np.percentile(diff, 99)),
-            "flip": round(m, 4),
-            "pass": bool(m < 0.02 and np.percentile(diff, 99) <= 6),
+            "meanAbsDiff255": round(float(dk.mean()), 3),
+            "p99AbsDiff255": float(np.percentile(dk, 99)),
+            "flip": round(float(ek.mean()), 4),
+            "excludedTransparentFraction": round(float(1 - keep.mean()), 4),
+            "pass": bool(ek.mean() < 0.02 and np.percentile(dk, 99) <= 6),
         }
     for name, img in (("engine", eng), ("eevee", eev)):
         if img is None:
@@ -109,6 +120,16 @@ def pose_metrics(d):
             "jod": jod(cyc, img),
         }
         write_jpg(os.path.join(d, f"flip_{name}.jpg"), np.clip(heat * 255, 0, 255).astype(np.uint8))
+    pair = np.full((540 + 28, 960 * 2 + 8, 3), 20, np.uint8)
+    for k, img in enumerate((eng, cyc)):
+        pair[28:, k * 968:k * 968 + 960] = cv2.resize(img, (960, 540), interpolation=cv2.INTER_AREA)
+        cv2.putText(pair, ("EEngine", "Cycles")[k], (k * 968 + 8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (235, 235, 235), 1, cv2.LINE_AA)
+    write_jpg(os.path.join(d, "ab_pair.jpg"), pair, 88)
+    if eev is not None:
+        tri = np.full((540, 960 * 3 + 12, 3), 255, np.uint8)
+        for k, img in enumerate((eng, eev, cyc)):
+            tri[:, k * 966:k * 966 + 960] = cv2.resize(img, (960, 540), interpolation=cv2.INTER_AREA)
+        write_jpg(os.path.join(d, "triptych.jpg"), tri, 88)
     for k, img in (("engine", eng), ("eevee", eev), ("cycles", cyc), ("engine_display", shot)):
         if img is not None:
             write_jpg(os.path.join(d, f"{k}.jpg"), img)
