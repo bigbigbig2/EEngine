@@ -850,14 +850,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var dist = -1.0;
   var valid = false;
   if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
-    var sc = gi_world_radiance_bilinear(hit.position, hit.normal);
+    // R4a: look up (and create) on the projected surface point only; the stand-off point is a read-only
+    // retry. The old +-0.06 m retries created cells off the surface that were born VOID.
+    let hit_n = gi_world_hit_facing_normal(hit, item.direction);
+    let cache_p = gi_world_hit_cache_point(hit, item.direction);
+    var sc = gi_world_radiance_bilinear_ex(cache_p.xyz, hit_n, u32(cache_p.w + 0.5));
     if (!sc.ready) {
-      // Snap back from the 0.06 m SDF hitEps stand-off onto the true surface voxel when the
-      // air-side adjacent voxel has not been birthed or is void.
-      sc = gi_world_radiance_bilinear(hit.position - hit.normal * 0.06, hit.normal);
-    }
-    if (!sc.ready) {
-      sc = gi_world_radiance_bilinear(hit.position + hit.normal * 0.06, hit.normal);
+      sc = gi_world_radiance_bilinear_lookup(hit.position, hit_n);
     }
     if (sc.ready) {
       rad709 = max(sc.Lo, vec3f(0.0));

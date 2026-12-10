@@ -8,7 +8,7 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import {
   giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
   GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
-  GI_SURFACE_CACHE_N_BIRTH_STATIONARY, GI_SURFACE_CACHE_N_BIRTH_STEADY, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
+  GI_SURFACE_CACHE_N_BIRTH_PER_STEP, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
   GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
 } from "../../shaders/gi/gi_surface_cache.js";
 import { GI_DIRTY_BOX_LIMIT, GI_DYNAMIC_MASK_WORDS, giPackDirtyBoxes, type GiDirtyBox } from "./GiDynamicClassifier.js";
@@ -656,7 +656,6 @@ export class GiSurfaceCache extends GiGpuOwner {
     const dist2Cam = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
     const cameraTeleported = !Number.isFinite(this.lastCameraX) || dist2Cam > 1.0;
     let cameraRotated = false;
-    let largeRotation = false;
     if (input.referenceForward !== undefined) {
       const fx = input.referenceForward[0];
       const fy = input.referenceForward[1];
@@ -669,9 +668,6 @@ export class GiSurfaceCache extends GiGpuOwner {
         const dfz = fz - this.lastForwardZ;
         const diff2Fwd = dfx * dfx + dfy * dfy + dfz * dfz;
         cameraRotated = diff2Fwd > 1e-4;
-        // ~5 deg/frame (~90 px/frame at 1080p 90 deg FOV) triggers every-frame birth burst so fast
-        // whips and shakes never starve SurfaceCache voxels in newly revealed corridors.
-        largeRotation = diff2Fwd > 0.008;
       }
     }
     const sdfBacklog = input.worldSdf.pendingBacklog;
@@ -696,24 +692,13 @@ export class GiSurfaceCache extends GiGpuOwner {
     let birthBudget: number;
     if (this.stepsSinceClear < 24 || captureAmortizationOff("gi.surface-cache-birth")) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
-    } else if (this.teleportBurstSteps > 0) {
-      birthBudget = (this.steps & 1) === 0 ? 192 : 0;
-      this.teleportBurstSteps--;
-    } else if (this.stationarySteps < 48) {
-      // Amortize exact BVH birth queries across moving frames so 75% of smooth walking/panning
-      // frames pay 0.00 ms (skipping exactTrace + materials.encode), while still birthing 1,920+
-      // cells/sec (3,840+ cells/sec on fast whips).
-      if (largeRotation) {
-        birthBudget = (this.steps & 1) === 0 ? 192 : 0;
-      } else {
-        birthBudget = (this.steps & 3) === 0 ? 128 : 0;
-      }
-    } else if (this.stationarySteps >= 256 && dirtyCount === 0 && respCode === 0) {
-      // Amortized static birth budget (8 cells every 8th frame): eliminates periodic birth spikes
-      // while keeping slow background discovery active.
-      birthBudget = (this.stationarySteps & 7) === 0 ? 8 : 0;
     } else {
-      birthBudget = (this.stationarySteps & 1) === 0 ? 8 : 0;
+      // R4a (2026-12-10): one uniform budget for moving, teleporting and stationary steps. The old
+      // amortization (128–192 every 2nd / 4th moving step, 8 every 8th stationary step) left 150k
+      // requested cells unborn on lighting-parity; lifting it lowered motion frame time (the queue drains
+      // and screen probes hit ready cells), see architecture review §10.5.
+      if (this.teleportBurstSteps > 0) this.teleportBurstSteps--;
+      birthBudget = GI_SURFACE_CACHE_N_BIRTH_PER_STEP;
     }
 
     const windowSize = respCode === 1 ? GI_SURFACE_CACHE_CAPACITY : GI_SURFACE_CACHE_UPDATE_WINDOW;

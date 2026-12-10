@@ -73,9 +73,12 @@ struct GiWorldHit {
   kind: u32,
   t: f32,
   steps: u32,
-  reserved: u32,
+  // 1 = hit resolved in the fine (0.10 m) cascade, 0 = coarse (0.50 m) or no hit (R4a).
+  fine_level: u32,
   position: vec3f,
-  reserved2: f32,
+  // Distance from position back to the SDF zero set along -normal (hit stand-off: in-band SDF value plus
+  // the thin-wall pull-back's normal component). Consumers project with gi_world_hit_surface (R4a).
+  standoff: f32,
   normal: vec3f,
   reserved3: f32,
 }
@@ -426,14 +429,17 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         hit.kind = ${GI_WORLD_TRACE_KIND.hit}u;
         hit.t = localT;
         hit.steps = steps;
+        hit.fine_level = select(0u, 1u, fine);
         if computeNormal {
           let raw0 = distance / (GI_WORLD_TRACE_BAND_VOXELS * voxel);
           hit.normal = gi_world_trace_normal_in_brick(brickOrigin, inTile, raw0, localT, voxel, direction, fine);
           // Pull thin-wall hits slightly toward the incident side so SurfaceCache cell lookup stays on the hit face.
           let pullBack = select(0.0, min(0.25 * voxel, localT * 0.25), raw0 * GI_WORLD_TRACE_BAND_VOXELS < 0.30);
           hit.position = p - (direction * invSpeed) * pullBack;
+          hit.standoff = max(distance, 0.0) + pullBack * abs(dot(direction * invSpeed, hit.normal));
         } else {
           hit.position = p;
+          hit.standoff = max(distance, 0.0);
         }
         return hit;
       }
@@ -461,6 +467,56 @@ fn gi_world_trace_cone(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
 /** Visibility-only variant (skips 3-tap 3D normal gradient on shadow / occlusion rays). */
 fn gi_world_trace_occluded(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
   return gi_world_trace_impl(origin, direction, tMax, GI_WORLD_TRACE_FINE_RADIUS, false);
+}
+
+/** Hit normal oriented against the incoming ray (R4a, 2026-12-10). The tracer keeps +grad(d) unflipped,
+ * but on thin slabs (0.2–0.3 m floors / ceilings) the field, especially the 0.5 m coarse one, cannot tell
+ * which face was hit and the gradient can point along the ray. A front-face hit always faces the ray;
+ * SurfaceCache consumers use this for the cell key and the surface projection. */
+fn gi_world_hit_facing_normal(hit: GiWorldHit, direction: vec3f) -> vec3f {
+  return select(hit.normal, -hit.normal, dot(hit.normal, direction) > 0.0);
+}
+
+/** Hit point projected back onto the SDF surface (R4a). SurfaceCache cells must be created on the surface,
+ * not at the 0.06 m (fine) / 0.25 m (coarse) stand-off or a further snap-back offset: a cell more than
+ * 0.9 s from the surface is missed by its exact birth ray and is born VOID (measured: 51 % of
+ * lighting-parity's cache). Projecting along a normal that faces away from the ray pushes the point off
+ * the surface instead, hence the facing normal. */
+fn gi_world_hit_surface(hit: GiWorldHit, direction: vec3f) -> vec3f {
+  return hit.position - gi_world_hit_facing_normal(hit, direction) * min(hit.standoff, 0.30);
+}
+
+/** SurfaceCache key point for an SDF hit (R4a): xyz = point on the surface, w = 1 when a cell may be created
+ * there. Fine-cascade hits are already within the fine hit epsilon of the surface. Coarse (0.50 m) hits are
+ * not: on 0.2–0.3 m slabs the coarse zero set sits 0.3–0.5 m off the real face, and cells created there
+ * were born VOID (measured: 95 % of the remaining voids). Refine them with the fine field (resident within
+ * +-8 m of the camera); if the fine field cannot place the point on the surface, w = 0 (read-only lookup). */
+fn gi_world_hit_cache_point(hit: GiWorldHit, direction: vec3f) -> vec4f {
+  let n = gi_world_hit_facing_normal(hit, direction);
+  if hit.fine_level == 1u {
+    return vec4f(hit.position - n * min(hit.standoff, 0.30), 1.0);
+  }
+  var p = hit.position;
+  let band = GI_WORLD_TRACE_BAND_VOXELS * GI_WORLD_TRACE_FINE_VOXEL;
+  for (var k = 0u; k < 4u; k++) {
+    let d = gi_world_trace_sample(p, true);
+    if d < 0.0 {
+      // Outside the fine window (measured: not a compose backlog): only the coarse estimate exists. Create
+      // with a wide (+-0.55 m) exact birth query that snaps the cell onto the real face (w = 2).
+      return vec4f(hit.position - n * min(hit.standoff, 0.30), 2.0);
+    }
+    if d >= 0.95 * band {
+      // Fine field proves no surface within the band: a cell here would be born VOID.
+      return vec4f(hit.position - n * min(hit.standoff, 0.30), 0.0);
+    }
+    if d <= 0.25 * GI_WORLD_TRACE_FINE_VOXEL {
+      return vec4f(p - n * d, 1.0);
+    }
+    p -= n * d;
+  }
+  let d = gi_world_trace_sample(p, true);
+  let ok = d >= 0.0 && d <= 0.6 * GI_WORLD_TRACE_FINE_VOXEL;
+  return vec4f(p - n * max(d, 0.0), select(0.0, 1.0, ok));
 }
 `;
 

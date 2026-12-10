@@ -1188,12 +1188,13 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
   let item = gi_probe_ray_queue[id.x];
   let hit = gi_world_trace_cone(item.point, item.vector, 42.0, GI_WORLD_TRACE_FINE_RADIUS);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-    var rad = gi_world_radiance(hit.position, hit.normal);
+    // R4a: create the SurfaceCache cell on the projected surface point only; the stand-off point is a
+    // read-only retry (creating there and at -0.06 / -0.20 m made cells off the surface that were born VOID).
+    let hitN = gi_world_hit_facing_normal(hit, item.vector);
+    let cacheP = gi_world_hit_cache_point(hit, item.vector);
+    var rad = gi_world_radiance_ex(cacheP.xyz, hitN, u32(cacheP.w + 0.5));
     if !rad.ready {
-      rad = gi_world_radiance(hit.position - hit.normal * 0.06, hit.normal);
-    }
-    if !rad.ready {
-      rad = gi_world_radiance(hit.position - hit.normal * 0.20, hit.normal);
+      rad = gi_world_radiance_lookup(hit.position, hitN);
     }
     if rad.ready {
       gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
@@ -1297,12 +1298,10 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
   }
 
   // Fallback path: off-screen in previous frame, disoccluded, or cold-start -> Surface Cache.
+  // item.point is the screen hit (on the surface); snap-back retries are read-only (R4a).
   var rad = gi_world_radiance(item.point, item.vector);
   if !rad.ready {
-    rad = gi_world_radiance(item.point - item.vector * 0.06, item.vector);
-  }
-  if !rad.ready {
-    rad = gi_world_radiance(item.point - item.vector * 0.20, item.vector);
+    rad = gi_world_radiance_lookup(item.point - item.vector * 0.06, item.vector);
   }
   if rad.ready {
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(rad.Lo, dist);
