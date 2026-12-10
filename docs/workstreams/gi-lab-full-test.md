@@ -27,7 +27,7 @@ verifies:
 - **唯一活跃的渲染画质 / 性能工作线。** 2026-12-09 用户决定：不建单独的效果靶场，把 gi-lab 一个示例测透，修掉其中暴露的引擎问题；之后换其他示例时，复制同一用例模板再跑一遍。
 - 接手渲染诊断 v3：D1（内核与检测器）、D2（探针与归因）、D3（时域）已闭合；D4（物理真值、性能同账与门禁）部分完成。诊断工具链继续作为本工作线的测试手段，原工作线已归档。
 - **G1 gi-lab 全测与修复（2026-12-09 用户授权开工）。** 不按效果拆卡；修复按台账逐条推进。1080p 全量基线已跑 21 / 39 位姿，结果在 `.local/diagnostics/pg-seed-gi-lab-20261209-163903/ledger.partial.json`，可 `--resume` 续跑。
-- **当前卡：P1 Cycles 观感对标（2026-12-10 用户授权开工）。** 导出器 v2、`lighting-parity` 示例、引擎显示变换统一、FLIP / JOD 与 A/B 页已完成；基线见 [报告](../reports/2026-12-10-cycles-parity-baseline/README.md)（JOD 7.6–8.3，5 / 6 机位优于 EEVEE）。P1-4 / P1-4b / P1-5 已修。**分量对账（2026-12-10）**：工具 `tools/diagnostics/component-ledger.mjs`，6 机位闭合 0.99–1.01；结论：直接光基本对，差距集中在太阳 / 天空驱动的间接漫反射（0.66–0.80）与间接镜面（0.49–0.73）。光照 / 着色架构梳理与选型 [eengine-lighting-shading-architecture-2026-12](../design/eengine-lighting-shading-architecture-2026-12.md)（含源码逐层评审与组合层合同）**待用户审阅选型**。待做：1024 spp 参考档、GI 收敛慢、局部光穿墙。
+- **当前卡：P1 Cycles 观感对标（2026-12-10 用户授权开工）。** 导出器 v2、`lighting-parity` 示例、引擎显示变换统一、FLIP / JOD 与 A/B 页已完成；基线见 [报告](../reports/2026-12-10-cycles-parity-baseline/README.md)（JOD 7.6–8.3，5 / 6 机位优于 EEVEE）。P1-4 / P1-4b / P1-5 已修。**分量对账（2026-12-10）**：工具 `tools/diagnostics/component-ledger.mjs`，6 机位闭合 0.99–1.01；结论：直接光基本对，差距集中在太阳 / 天空驱动的间接漫反射（0.66–0.80）与间接镜面（0.49–0.73）。光照 / 着色架构梳理与选型 [eengine-lighting-shading-architecture-2026-12](../design/eengine-lighting-shading-architecture-2026-12.md)（含源码逐层评审与组合层合同）。**总体判断已批准；R0 归因完成（§10）**，下一步待定。待做：1024 spp 参考档、GI 收敛慢、局部光穿墙。
 - **旧总账不作为证据**：`docs/history/audits/` 中「gi-lab specular 4×4 马赛克已消除、M11 反射 PASS」的结论，被 2026-12-09 用户截图（specular 区地面成块马赛克、金属球斑驳噪点）推翻。
 - 已知缺陷（诊断 v3 结论，阈值均为 draft，未经全量复跑）：
 

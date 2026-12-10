@@ -197,7 +197,7 @@ function traceStageFor(profile: OpticalProfile): Stage {
  * Wave 3 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes).
  * Reads Split Unified MRT (`RT1/RT2/RT3`) + `UnifiedDepthPyramid` + shared `PrevLitHistory`,
  * uses 1-tap Hillaire Aerial + 1-tap Froxel Fog LUTs, inline GI `octFiltered` for rough misses
- * (`r >= 0.15`), and a 4x2 subtile HW-trilinear `r8unorm` 3D SDF mirror-miss queue (`r < 0.15`),
+ * (`r >= 0.15`), and a 4x2 subtile HW-trilinear `r8unorm` 3D SDF mirror-miss queue (`r < 0.30`),
  * feeding Pass 2B inline 4-tap bilateral upsample (Option A, zero `reflection_receivers`, zero HDR copy).
  */
 export class SssrRuntime {

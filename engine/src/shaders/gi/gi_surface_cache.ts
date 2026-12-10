@@ -14,9 +14,11 @@ import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
  * DELIBERATE SIMPLIFICATIONS (flagged, consistent with gi_world_sdf.ts / gi_world_trace.ts's
  * own convention of calling these out explicitly rather than silently deviating):
  *
- * 1. Performance profile only (cell capacity 2^18, s0 = 0.25 m, d0 = 4 m, L_life = 120
- *    frames). Quality profile constants are not implemented, matching the precedent already
- *    set by gi_world_sdf.ts / gi_world_trace.ts for G1 steps 2-3.
+ * 1. One constant set for both profiles (current: capacity 2^18, s0 = 0.125 m, d0 = 6 m,
+ *    LIFE = 2400, N_MAX = 32; see the exports below — they are the source of truth).
+ *    Birth / update budgets are chosen per serial by GiSurfaceCache.step (stationary
+ *    births are heavily throttled; 2026-12-10 R0 measured ~150k cells left unborn in
+ *    lighting-parity hall, see the architecture review).
  *
  * 2. Update priority (design: "刚就绪的 cell、本帧被查询过的 cell、轮转") is approximated as
  *    two tiers, not three: "recently queried OR inside this frame's round-robin window" is

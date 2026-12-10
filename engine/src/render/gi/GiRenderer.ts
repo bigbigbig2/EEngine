@@ -57,9 +57,8 @@ export interface GiRendererFrameInput {
 export interface GiRendererFrame {
   readonly owner: GiRenderer;
   readonly command: GPUCommandContext;
-  /** G1/G2 transitional state: always false until the screen probe + World surface cache
-   * (G2) is wired in. The frame then binds a neutral D (alpha 0: Native keeps diffuse
-   * IBL) — the approved transitional product (design doc §6.1 "先删后建"). */
+  /** True when World (SDF + surface cache) and this View's screen probes are ready and the
+   * frame binds real GI products; false binds a neutral D (alpha 0: shading keeps diffuse IBL). */
   readonly active: boolean;
   /** True when screen probes should execute on GPU (including pre-fade background warm-up). */
   readonly computeReady: boolean;
@@ -106,14 +105,13 @@ const COARSE_HALF: Readonly<Record<GlobalIlluminationSettings["profile"], number
  * Production GI owner for one scene world and device epoch: the only producer of
  * FrameProgram `indirect-diffuse`.
  *
- * Transitional state (G1 in progress, design doc `docs/design/eengine-gi-surface-cache-2026-11.md`):
- * the legacy volumetric probe field and View gather (B1) have been retired. The World
- * sparse SDF and surface radiance cache (G1) and the screen probe consumer (G2) are not
- * built yet, so every frame binds a neutral D and World never does any GI compute. The
- * geometry lease (GiSceneLease) and Native hit materials (GiSceneMaterials) are kept
- * live and current across serials — they are reused unchanged by G1's cell birth queries.
- * `GiChangeSources` tracks each change source's own key (anchor A1) so G1 can consume it
- * directly instead of re-deriving a merged epoch key.
+ * Structure (design doc `docs/design/eengine-gi-surface-cache-2026-11.md`; review
+ * `docs/design/eengine-lighting-shading-architecture-2026-12.md` §3.1): per serial, the first
+ * View drives World — geometry lease + Native hit materials, two-level sparse World SDF
+ * (`GiWorldSdf`), world hash surface radiance cache (`GiSurfaceCache`, sun / local-light /
+ * bounce updates) and the local light grid (`GiLightGrid`); every View then runs its screen
+ * probes (`GiScreenProbes`) and publishes bindings 17/18/19 to deferred shading. `GiChangeSources`
+ * tracks each change source's own key (anchor A1).
  */
 export class GiRenderer {
   private readonly views = new Map<GPUViewContext, ViewState>();
@@ -129,19 +127,11 @@ export class GiRenderer {
   /** Query VT channel for VT-sampled GI materials: prepared once, demand held until retire. */
   private queryDemandPending: Promise<void> | null = null;
   private releaseQueryDemand: (() => void) | null = null;
-  /** G1 step 2: world sparse SDF composition owner. Created lazily once the device is
-   * known; composes tiles but is never read by anything (G1 steps 3-4 are not built). */
+  /** World sparse SDF composition owner (two-level ring: fine 0.1 m, coarse 0.5 m). Created lazily. */
   private worldSdf: GiWorldSdf | null = null;
   private worldSdfPending: Promise<void> | null = null;
-  /** G1 step 4: World surface radiance cache owner. Created lazily on the same pattern as
-   * `worldSdf`. Once created, `encode()` calls `step()` every primary-View serial: cells
-   * can now actually be born, updated and read ready via the shared `gi_world_radiance`
-   * entry (anchor A2). `frame.active` still stays false (G2's screen probe, the only thing
-   * that would feed the cache fresh queries from a View, is not built) — so until G2 lands,
-   * nothing ever calls `gi_world_radiance` to create a cell's first entry, and the cache
-   * stays empty in practice even though every pass below runs correctly on an empty table.
-   * This is the expected G1/G2 module boundary (design §3.2's "创建" is a View-or-World
-   * joint responsibility), not a step 4 gap. */
+  /** World surface radiance cache owner. Created lazily; `encode()` steps it on primary-View serials
+   * (static stationary steps may be skipped, see `GiSurfaceCache.canSkipStaticStep`). */
   private surfaceCache: GiSurfaceCache | null = null;
   private surfaceCachePending: Promise<void> | null = null;
   private screenProbes: GiScreenProbes | null = null;
@@ -430,9 +420,8 @@ export class GiRenderer {
     });
   }
 
-  /** Starts background creation of the geometry lease and Native hit materials. Both are
-   * kept live across serials even though G1/G2 have no consumer for them yet: they are
-   * reused unchanged by the World SDF compose and cell-birth exact queries. */
+  /** Starts background creation of the geometry lease and Native hit materials, kept live
+   * across serials for the World SDF compose and surface cache cell-birth exact queries. */
   private prepareOwners(input: GiRendererFrameInput): void {
     const device = this.graphics.device;
     const accounting = this.graphics.resource_accounting;
@@ -741,7 +730,7 @@ export class GiRenderer {
     }
   }
 
-  /** Read-only World SDF + Surface Cache handles for Wave 3 Unified Reflections mirror (`r < 0.15`) fallback. */
+  /** Read-only World SDF + Surface Cache handles for unified reflections mirror (`r < 0.30`) fallback. */
   get reflectionWorldFallback(): { readonly worldSdf: GiWorldSdf; readonly surfaceCache: GiSurfaceCache } | null {
     if (
       this.stopped ||

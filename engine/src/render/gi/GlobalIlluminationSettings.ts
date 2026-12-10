@@ -5,7 +5,8 @@ import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceR
 export type GlobalIlluminationProfile = "performance" | "quality";
 
 /** Distance band (metres) where GI-coupled Short-Range AO smoothly widens back to the
- * user's full XeGTAO radius, aligned with NativeSurface `gi_far_fade = smoothstep(26, 31, z)`. */
+ * user's full XeGTAO radius. (Deferred GI far fade is a separate `smoothstep(34, 40, z)` in
+ * opaque_deferred_lighting.ts; the two bands are not aligned — architecture review Q7.) */
 export const GI_SHORT_RANGE_AO_FAR_START_METERS = 24;
 export const GI_SHORT_RANGE_AO_FAR_END_METERS = 31;
 
@@ -18,7 +19,7 @@ export interface GlobalIlluminationSettings {
    * Shading-only: never rebuilds GI. */
   readonly contactOcclusion: number;
   /** Near-field XeGTAO radius ceiling (metres) while GI is active, narrowing
-   * screen AO to sub-probe/sub-voxel micro-crevices (0.35 m default) so GI
+   * screen AO to sub-probe/sub-voxel micro-crevices (1.2 m default) so GI
    * owns mid/far occlusion without double-darkening corners. Beyond 24..31 m
    * XeGTAO smoothly widens back to the user's full radius. 0 disables narrowing. */
   readonly shortRangeAoRadiusMeters: number;
