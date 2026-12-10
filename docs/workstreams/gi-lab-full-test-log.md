@@ -144,4 +144,5 @@ verifies:
 
 - 用户批准 smoke 门禁预算 120 s → 300 s（1080p）：`run.mjs` `SMOKE_BUDGET_MS`、`source-map.json`、VALIDATION、本工作线同步。
 - R4a 测量（未改引擎）：诞生不限速在运动中不增耗时（整帧 mean 每段低 0.3–0.8 ms，甩镜 p95 26.9 → 24.0 ms）；但缓存占用 99.9%，51% 为 void。下一步先查 void 成因。详见[架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §10.5。
+- void 成因（只读探针）：CPU 复算诞生射线，void 99.7% 确实打不到几何，ready 100% 打得到；void 都在离表面 0.12–1.2 m 处。来源是 GI 屏幕探针 / 表面缓存反弹 / SSSR 三处 SDF 命中后的 `−0.06 n`、`−0.20 n`（SSSR `±0.06 n`）重试，每次都 `lookup_or_create`，一次命中最多建 3 个 cell。void 被查询时续命、不回收。详见 §10.6。
 
