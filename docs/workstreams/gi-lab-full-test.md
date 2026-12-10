@@ -58,7 +58,7 @@ verifies:
 
 ## 工具速查
 
-- 单用例：`node tools/diagnostics/run.mjs pg-seed-gi-lab [--poses a,b] [--smoke]`；门禁：`npm run diag:smoke`（≤ 120 s）/ `diag:layer`（按改动文件选用例）/ `diag:full`（`-- --knobs` 加旋钮同账）/ `diag:plan`。
+- 单用例：`node tools/diagnostics/run.mjs pg-seed-gi-lab [--poses a,b] [--smoke]`；门禁：`npm run diag:smoke`（≤ 300 s，1080p；2026-12-10 用户批准，原 720p 下 120 s）/ `diag:layer`（按改动文件选用例）/ `diag:full`（`-- --knobs` 加旋钮同账）/ `diag:plan`。
 - 产物：`.local/diagnostics/<run-id>/`（`ledger.json`、`report.html`、裁切），身份含 HEAD、设备、视口与用例哈希。
 - 检测器：`numeric`、`shadow-edge`、`leak`、`temporal-error`、`sharpness`、`flicker`、`convergence`、`blockiness`、`dark-hole`、`energy-roi`；白炉 T3 用例 `pg-t3-white-furnace`，运行时 L0 用例 `pg-l0-runtime`。
 - 归因：太阳阴影分解探针 `sun_shadow_probe`；时域 pre / post-TAA 分解；物理分量 owner（sun-direct / diffuse-other / specular-other / emission）。

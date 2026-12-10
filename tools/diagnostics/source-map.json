@@ -173,7 +173,7 @@
   ],
   "tiers": {
     "smoke": {
-      "budgetMs": 120000,
+      "budgetMs": 300000,
       "cases": [
         "pg-seed-gi-lab",
         "pg-l3-sun-shadow-edge",

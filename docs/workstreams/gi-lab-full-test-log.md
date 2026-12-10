@@ -140,3 +140,8 @@ verifies:
 - smoke 门禁 FAIL 项与改前相同、与局部光无关；耗时 250 s > 120 s 预算。
 - 详见[架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §10.4。
 
+## 2026-12-10 · smoke 预算 300 s；R4a 运动成本与容量测量
+
+- 用户批准 smoke 门禁预算 120 s → 300 s（1080p）：`run.mjs` `SMOKE_BUDGET_MS`、`source-map.json`、VALIDATION、本工作线同步。
+- R4a 测量（未改引擎）：诞生不限速在运动中不增耗时（整帧 mean 每段低 0.3–0.8 ms，甩镜 p95 26.9 → 24.0 ms）；但缓存占用 99.9%，51% 为 void。下一步先查 void 成因。详见[架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §10.5。
+

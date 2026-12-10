@@ -46,7 +46,9 @@ function parseArgs(argv) {
   return out;
 }
 
-const SMOKE_BUDGET_MS = 120_000;
+// 2026-12-10: 300 s at 1920×1080 (user-approved; was 120 s at 720p, measured 250 s at 1080p). Do not reach
+// the budget by lowering resolution (gi-lab workstream).
+const SMOKE_BUDGET_MS = 300_000;
 
 const git = (cmd) => { try { return execSync(`git ${cmd}`, { cwd: REPO_ROOT, encoding: "utf8" }).trim(); } catch { return "unknown"; } };
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
