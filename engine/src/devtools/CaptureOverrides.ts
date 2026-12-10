@@ -1,5 +1,9 @@
 // Capture-only amortization overrides (render diagnostics v3, D4 merged card part B; approved 2026-12-09).
 //
+// Module revert switches (lighting / shading architecture §8.1 rule 2, 2026-12-10): every image-changing change of
+// an M-module registers `revert.<module>-<change>` here; armed = the pre-change path, unarmed = production. The V3
+// exam attributes a regression by arming them one at a time on the failing poses only (quick/run.mjs --override).
+//
 // Production owners keep their amortization / throttling heuristics hard-wired. For the knob sweep and the T2
 // engine reference mode, the devtools ECP diagnostic capture (visual.set_capture_overrides) can arm a set of
 // "amortization off" switches. Each owner reads its switch with one module-level boolean test; while nothing is

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Component ledger: EEngine vs Cycles, split by rendering-equation term, same scene / camera / resolution.
-//   node tools/diagnostics/component-ledger.mjs [--case pg-lighting-parity] [--poses a,b] [--settle 200] [--pose-settle 480]
+//   node tools/diagnostics/component-ledger.mjs [--case pg-lighting-parity] [--poses a,b] [--pose-settle 2400]
+//        [--frames 1] [--shared-page] [--engine-only]
 //
 // Terms (linear radiance, per pixel):
 //   emit       surface emission                 engine "emissive-only"            Cycles Emit
@@ -10,11 +11,20 @@
 //              engine "diffuse-only" (sky IBL / GI)   Cycles DiffInd·DiffCol + (DiffDir − sun − local)·DiffCol
 //   specInd    all other specular light, same split
 //              engine "specular-only" (IBL / GI / SSSR)   Cycles GlossInd·GlossCol + (GlossDir − sun − local)·GlossCol
-// Engine terms come from PhysicalLightingDiagnostic modes; while a mode is active the previous-lit capture that
-// feeds SSSR and GI screen hits is held at the last full frame (FrameProgramLowering), so each term is what it
-// contributes to the full frame, not to a frame lit by that term alone.
-// Closure: engine "all" ≈ Σ engine terms and Cycles combined ≈ Σ Cycles terms are checked per view, so a term that
-// leaks into two diagnostic modes (or none) shows up instead of silently distorting a ratio.
+// Engine terms (M0 / C0, 2026-12-10): one frame, full lighting, no diagnostic mode switch and no sun toggle. The
+// deferred env-gi pass writes each pixel's { emit, sun, local (incl. folded rect fill), diffInd, specInd } from the
+// same statements that build the HDR pixel (ECP visual.set_lighting_terms + term_* channels; production WGSL is
+// byte-identical), and `all` is the composition's own total of the same pixel (term_total). Pixels the deferred
+// pass does not own (background, non-deferred bins) carry attributed = 0 and are excluded.
+// `display` (linear_hdr: the TAA output the viewer sees) is saved too; display / all is logged as
+// `displayOverTotal` so what happens after the composition (environment-resolve, TAA history lag) is visible
+// instead of being mixed into a term. (ECP pre_taa_hdr is not used: it reads a frame-graph transient that is
+// recycled after the frame, 2026-12-10 M0 finding.)
+// Isolation: every pose starts on a freshly loaded page (GI surface cache, screen-probe / TAA history, VSM pages
+// all cold), so a pose's numbers do not depend on which poses ran before it (the shared-page sequence of the
+// old ledger moved hall / floor by 7-8 %). --shared-page restores the old sequencing for comparison.
+// Closure: engine Σ terms / term_total (exact up to f16 storage) and Cycles combined ≈ Σ Cycles terms per view.
+// Convergence: mean pre-TAA luminance 240 frames before the capture vs at the capture is logged as `drift`.
 // Phase 1 (browser) captures and exports; phase 2 (Blender + Python) renders / reuses Cycles and writes the ledger.
 // Output: .local/diagnostics/ledger-<stamp>/<pose>/*.f32 + objects + ledger.json, report.html (component-ledger.py).
 import { spawnSync } from "node:child_process";
@@ -27,31 +37,30 @@ import { blenderExe, exportSceneForCycles, renderT1 } from "./oracles/t1-cycles/
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-const MODES = [
-  ["all", "all", true],
-  ["direct", "direct-only", true],
-  ["diffuse", "diffuse-only", true],
-  ["specular", "specular-only", true],
-  ["emissive", "emissive-only", true],
-  // Drift check: GI / temporal state must not have moved while the terms were captured.
-  ["allEnd", "all", true],
-  // Last: the sun is off, so GI has to reconverge before the next pose (its settle frames cover that).
-  ["directLocal", "direct-only", false]
+// [ledger key, ECP channel]
+const TERMS = [
+  ["emit", "term_emit"],
+  ["sun", "term_sun"],
+  ["local", "term_local"],
+  ["diffInd", "term_diff_ind"],
+  ["specInd", "term_spec_ind"]
 ];
+const DRIFT_GAP = 240;
 
 function parseArgs(argv) {
-  // Pose settle is long on purpose: corridor GI was still rising 15 % between frame 160 and 520 (2026-12-10).
-  // Per-mode settle: after a diagnostic switch the first capture still carried ~9 % of the previous mode at
-  // 48 frames (temporal history, 2026-12-10: corridor direct-only 0.291 -> 0.266 at the next capture), which
-  // showed up as a fake sun term in sunless views, 6-8 % closure excess and 16 % drift. 200 frames removes it.
-  const o = { caseId: "pg-lighting-parity", poses: null, settle: 200, poseSettle: 480 };
+  // Pose settle stays long until GI converges faster (M1 target ≤ 300 frames): corridor GI was still rising 12 %
+  // between frame 480 and 2400, and every 160–480-frame capture under-read indirect light (2026-12-10).
+  const o = { caseId: "pg-lighting-parity", poses: null, poseSettle: 2400, frames: 1, sharedPage: false, engineOnly: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
-    else if (argv[i] === "--settle") o.settle = Number(argv[++i]);
     else if (argv[i] === "--pose-settle") o.poseSettle = Number(argv[++i]);
+    else if (argv[i] === "--frames") o.frames = Math.max(1, Number(argv[++i]));
+    else if (argv[i] === "--shared-page") o.sharedPage = true;
+    else if (argv[i] === "--engine-only") o.engineOnly = true;
     else throw new Error(`unknown option ${argv[i]}`);
   }
+  if (!(o.poseSettle > DRIFT_GAP)) throw new Error(`--pose-settle must exceed ${DRIFT_GAP}`);
   return o;
 }
 
@@ -93,6 +102,81 @@ function objectRaster(desc, geom, camera, width, height) {
 }
 
 const writeF32 = (path, a) => writeFileSync(path, Buffer.from(a.buffer, a.byteOffset, a.byteLength));
+const W709 = [0.2126, 0.7152, 0.0722];
+
+/** Mean Rec.709 luminance of an rgb(a) channel over pixels where mask[i] is true. */
+function meanLum(data, stride, mask) {
+  let s = 0, n = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i]) continue;
+    const o = i * stride;
+    s += W709[0] * data[o] + W709[1] * data[o + 1] + W709[2] * data[o + 2];
+    n++;
+  }
+  return n ? s / n : 0;
+}
+
+async function preTaaMeanLuminance(session) {
+  const r = await session.ecp("visual", "capture_aov_float", { channels: ["term_total"], includeBinary: false });
+  const m = r.channels?.term_total?.stats?.mean;
+  return m ? W709[0] * m[0] + W709[1] * m[1] + W709[2] * m[2] : null;
+}
+
+/**
+ * One pose: terms armed for the whole settle (the capture variant compiles once and fills every frame), drift
+ * probe DRIFT_GAP frames before the capture, then `frames` consecutive frames averaged.
+ */
+async function capturePoseTerms(session, adapter, pose, args, dir) {
+  await session.ecp("visual", "set_lighting_terms", { on: true });
+  await adapter.setPose(session, pose);
+  await adapter.step(session, Math.max(args.poseSettle, pose.settleFrames ?? 160) - DRIFT_GAP);
+  const early = await preTaaMeanLuminance(session);
+  await adapter.step(session, DRIFT_GAP);
+  const sums = {};
+  let attributed = null, base = null;
+  for (let f = 0; f < args.frames; f++) {
+    if (f > 0) await adapter.step(session, 1);
+    const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch), ...(f === 0 ? ["depth_linear"] : [])];
+    const ch = await captureChannels(session, names, { float32: false });
+    for (const n of names) if (!ch[n].available) throw new Error(`pose ${pose.id}: ${n} unavailable: ${ch[n].reason}`);
+    if (f === 0) base = ch.depth_linear;
+    const add = (key, c) => {
+      const rgb = pick(c, [0, 1, 2]);
+      if (!sums[key]) sums[key] = new Float32Array(rgb.length);
+      for (let i = 0; i < rgb.length; i++) sums[key][i] += rgb[i] / args.frames;
+    };
+    add("all", ch.term_total);
+    add("display", ch.linear_hdr);
+    for (const [key, name] of TERMS) add(key, ch[name]);
+    const a = pick(ch.term_emit, [3]);
+    if (!attributed) attributed = new Uint8Array(a.length).fill(1);
+    for (let i = 0; i < a.length; i++) if (!(a[i] > 0.5)) attributed[i] = 0;
+  }
+  await session.ecp("visual", "set_lighting_terms", { on: false });
+  const { width, height } = base;
+  writeF32(join(dir, "depth.f32"), pick(base, [0]));
+  for (const [key, a] of Object.entries(sums)) writeF32(join(dir, `engine.${key}.f32`), a);
+  writeFileSync(join(dir, "engine.attributed.u8"), Buffer.from(attributed.buffer));
+  const terms = Object.fromEntries(TERMS.map(([k]) => [k, meanLum(sums[k], 3, attributed)]));
+  const all = meanLum(sums.all, 3, attributed);
+  const display = meanLum(sums.display, 3, attributed);
+  const late = meanLum(sums.all, 3, new Uint8Array(attributed.length).fill(1));
+  const summary = {
+    id: pose.id,
+    width,
+    height,
+    frames: args.frames,
+    poseSettle: Math.max(args.poseSettle, pose.settleFrames ?? 160),
+    attributedShare: attributed.reduce((s, v) => s + v, 0) / attributed.length,
+    terms,
+    all,
+    closure: Object.values(terms).reduce((s, v) => s + v, 0) / Math.max(all, 1e-12),
+    displayOverTotal: display / Math.max(all, 1e-12),
+    drift: early !== null ? late / Math.max(early, 1e-12) : null
+  };
+  writeFileSync(join(dir, "engine.summary.json"), JSON.stringify(summary, null, 2));
+  return { width, height, camera: base.meta.camera, summary };
+}
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
@@ -108,44 +192,32 @@ async function main() {
   try {
     try {
       session = await openSession({ viewport: caseDef.viewport });
-      await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
-      await adapter.ready(session);
-      await adapter.configure(session, caseDef);
-      await adapter.step(session, 2);
-      const lighting = "lighting" in compare ? compare.lighting : compare.sky ? null : "authored";
-      if (lighting) await adapter.setLighting(session, lighting);
-      const dynamicsOff = "dynamicsOff" in compare ? compare.dynamicsOff : { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
-      if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
-      if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
-      log("session", { out: outRoot });
+      const loadScene = async () => {
+        await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+        await adapter.ready(session);
+        await adapter.configure(session, caseDef);
+        await adapter.step(session, 2);
+        const lighting = "lighting" in compare ? compare.lighting : compare.sky ? null : "authored";
+        if (lighting) await adapter.setLighting(session, lighting);
+        const dynamicsOff = "dynamicsOff" in compare ? compare.dynamicsOff : { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
+        if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
+        if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
+      };
+      log("session", { out: outRoot, poseSettle: args.poseSettle, frames: args.frames, sharedPage: args.sharedPage, engineOnly: args.engineOnly });
+      let loaded = false;
       for (const id of poseIds) {
         const pose = caseDef.poses.find((p) => p.id === id);
         if (!pose) throw new Error(`unknown pose ${id}`);
         const dir = join(outRoot, id);
         mkdirSync(dir, { recursive: true });
-        await adapter.setPose(session, pose);
-        await adapter.step(session, Math.max(args.poseSettle, pose.settleFrames ?? 160));
-        const base = await captureChannels(session, ["depth_linear"]);
-        const { width, height } = base.depth_linear;
-        const camera = base.depth_linear.meta.camera;
-        writeF32(join(dir, "depth.f32"), pick(base.depth_linear, [0]));
-        for (const [key, mode, solar] of MODES) {
-          await session.page.evaluate(([mode, solar]) => {
-            const env = globalThis.__EENGINE_ECP__.scene.physical_environment;
-            env.setLightingDiagnostic(mode);
-            env.setSolarEnabled(solar);
-          }, [mode, solar]);
-          await adapter.step(session, args.settle);
-          const ch = await captureChannels(session, ["linear_hdr"]);
-          writeF32(join(dir, `engine.${key}.f32`), pick(ch.linear_hdr, [0, 1, 2]));
+        const t0 = Date.now();
+        if (!loaded || !args.sharedPage) {
+          await loadScene();
+          loaded = true;
         }
-        await session.page.evaluate(() => {
-          const env = globalThis.__EENGINE_ECP__.scene.physical_environment;
-          env.setLightingDiagnostic("all");
-          env.setSolarEnabled(true);
-        });
-        await adapter.step(session, 120);
-        // Export after restoring "all" + sun so the Cycles scene (and so its cache key) is the comparison scene.
+        const { width, height, camera, summary } = await capturePoseTerms(session, adapter, pose, args, dir);
+        log("engine", { ...summary, wallS: Math.round((Date.now() - t0) / 100) / 10 });
+        if (args.engineOnly) continue;
         const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
         let environmentMap = null;
         if (compare.sky) {
@@ -166,6 +238,10 @@ async function main() {
       }
     } finally {
       await session?.close().catch(() => {});
+    }
+    if (args.engineOnly) {
+      log("done", { out: outRoot, engineOnly: true });
+      return;
     }
     for (const c of captured) {
       const t1Run = renderT1({ repoRoot: REPO_ROOT, desc: c.exported.desc, geom: c.exported.geom, textures: c.exported.textures, environmentMap: c.environmentMap, camera: c.camera, width: c.width, height: c.height, options: {} });

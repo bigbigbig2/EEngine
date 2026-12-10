@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断已批准（2026-12-10）；R0 归因完成；R2a 完成（局部光直接路径阈值 2 → 8）；R4a 完成（表面缓存诞生 / void / 寿命）；路线改为模块制（§8，2026-12-10 改写，待确认）；选型待定
+status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a 完成；M0 测试提速完成（§10.8，specInd 跑间差未达退出条件，待用户定）；下一模块 M1
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -23,6 +23,10 @@ verifies:
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
     - tools/diagnostics/component-ledger.mjs
+    - tools/diagnostics/component-ledger.py
+    - tools/diagnostics/quick/run.mjs
+    - engine/src/devtools/LightingTermsCapture.ts
+    - engine/src/devtools/EcpAuditReadback.ts
 ---
 
 # 光照与着色体系：架构评审、问题分级与重构选型
@@ -188,6 +192,9 @@ Separate Translucency 读背后不透明表面的屏幕探针（P1-4b 的近似�
 | Q9 | 局部光穿墙（P1-8） | A | 主厅北墙下半段局部光为 Cycles 的 7–9 倍 |
 | Q10 | 太阳阴影锯齿（S1） | A | `vsm/coarse-fallback`、`vsm/depth-content` |
 | Q11 | 文档 / 注释漂移 | A | §3.7 |
+| Q12 | 合成之后到屏幕的画面整体暗 3.4–4.4% | 待归因 | §10.8：6 机位 `linear_hdr` / 合成合计 0.956–0.966，GI 已收敛（drift ≤ 1.005）仍在；关大气透视不变；嫌疑雾 / TAA 偏差 |
+| Q13 | ECP `pre_taa_hdr` 读到被复用的临时纹理 | A | §10.8：逐帧变化 0.04%、与 `linear_hdr` 差 0.6%，不是带抖动的 TAA 输入；历史审计里 pre / post-TAA 对比的结论需谨慎 |
+| Q14 | lighting-parity `?sky=0` 启动即 GPUValidationError | A | §10.8；出错在分项开关打开前，判断为既有问题，未在改动前代码上复现确认 |
 
 Q2 与 Q3 推断同源（§3.1 第 2 条），未验证：需先读出活跃 cell 数与每 cell 样本数分布（已有统计 lab `world-stats.mjs`）。
 
@@ -299,9 +306,9 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 
 | 模块 | 内容 | 依赖 | 改画面 | V1 快检 | 退出条件 |
 | --- | --- | --- | --- | --- | --- |
-| **M0 测试提速** | 合成层 C0（§6：`LightingTerms` 分项 + 编译期诊断输出 + ECP `term_*` 通道，删除 G-Buffer 重建那套公式）；对账改为单帧读分项（不切诊断模式、不关太阳）；每机位开跑前重置 GI 缓存与时域历史；固化快检集；开关约定 | — | 否 | 单机位闭合、画面差 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve +≤ 0.1 ms；同一代码对账连跑两次各项差 ≤ 0.01 |
+| **M0 测试提速**（完成，§10.8） | 合成层 C0（§6：`LightingTerms` 分项 + 编译期诊断输出 + ECP `term_*` 通道，删除 G-Buffer 重建那套公式）；对账改为单帧读分项（不切诊断模式、不关太阳）；每机位开跑前重置 GI 缓存与时域历史；固化快检集；开关约定 | — | 否 | 单机位闭合、画面差 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve +≤ 0.1 ms；同一代码对账连跑两次各项差 ≤ 0.01 |
 | **M1 GI 表面缓存**（原 R4 全部，含已落地的 R4a） | §7.1 A：更新预算按活跃 cell 自适应、每次多条分层反弹射线、受光 cell 优先、按方差自适应历史窗口；atrium 不收敛；北墙窗上檐 1.2–1.3×；`PrevLitHistory` 单测 | M0 | 是 | hall / floor / atrium：cell 状态与样本分布、收敛曲线（每 60 帧 GI 辐照度）、单帧 diffInd；运动探针（占用 / 耗时） | 主厅四机位 diffInd ≥ 0.9；收敛 ≤ 300 帧；运动占用与耗时不回退 |
-| **M2 合成层 C1 + C3** | 折叠矩形光只属于 `local`；AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数 | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；diffInd 不低于 M1 结果 |
+| **M2 合成层 C1 + C3** | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里） | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；diffInd 不低于 M1 结果 |
 | **M3 直接光缺陷** | Q9 局部光穿墙；Q10 太阳阴影锯齿（S1）；直接路径约 1 ms / 盏的成本（原 R2 剩余） | M0（Q10 不依赖） | 小 | 北墙 ROI 局部光比；`run.mjs pg-l3-sun-shadow-edge`（约 2 min）；计时探针 | `pg-l3-sun-shadow-edge` PASS；北墙局部光 / Cycles 上限（待定，§9）；局部光耗时不回退 |
 | **M4 反射命中光照 + C2** | §7.3 A；`specInd` 权重和 = 1，删除「漫反射冒充镜面」 | M1、M2 | 是 | 镜面 / 金属 / 清漆球 ROI；`run.mjs pg-seed-gi-lab --poses t1-specular,t1-specular-floor`（S2） | S2 两位姿 PASS；主厅 specInd 下限（待定，§9） |
 | **V3 大考** | §8.1 V3 | M1–M4 | — | — | gi-lab 台账无新增缺陷，S3–S5 较基线（`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`）改善；6 机位对账达到各模块退出条件；性能同账无未解释回退 |
@@ -326,7 +333,7 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 | 消融 / 方案比较 | 对账方式，约 3.3 h | V1 方式，约 1–1.5 h |
 | **合计等测试** | **约 10 h** | **约 4 h** |
 
-预计 M0 之后 6 机位对账约 6–8 min（仍受 2400 帧收敛限制），M1 收敛达标（≤ 300 帧）后约 2–3 min。这些是估算，M0 闭合时实测替换。
+M0 实测（§10.8）：6 机位对账约 14 min（每机位约 113 s，其中约 95 s 是 2400 帧收敛、约 15 s 是新页面加载），比旧版 15–18 min 只快一点，估算的 6–8 min 偏乐观；对账从此可信（各机位独立、闭合 1.0000–1.0002），但要变快得靠 M1 把收敛压到 ≤ 300 帧（届时每机位约 25 s，6 机位约 3 min）。单机位快检 `terms` 约 2 min，`converge` / `cells` / `timing` / `noise` 0.5–1.5 min，`motion` 约 1 min。
 
 代价：几块改动一起进大考，回退原因可能叠加。§8.1 规则 2 的开关是这条路线的前提，没有开关的改动不进大考。
 
@@ -490,6 +497,47 @@ hall 稳态（2400 帧）：容量 262,144；**未诞生（new）150,291**、就
 gi-lab smoke：失败项与改前完全相同，数值一致到小数点后 3 位（smoke 位姿的时域误差全部归 `direct-lag`，不含 T1 物理位姿），255 s，在 300 s 预算内。S3–S5 的 GI 侧变化需跑 gi-lab 全量（含 8 个 T1 位姿）确认。
 
 剩余：atrium 间接漫反射 0.66 未改善且不收敛；北墙窗上檐仍 1.2–1.3×；GI 单元测试 75 / 76（失败项 `PrevLitHistory` 改前即失败）。
+
+### 10.8 M0 测试提速（2026-12-10，用户批准模块路线后执行）
+
+**改动**（生产画面不变）：
+
+1. **分项输出（C0）**：`opaqueDeferredEnvGiWgsl` 增加 Capture-only 变体（profile `lightingTerms`，由 `engine/src/devtools/LightingTermsCapture.ts` 打开，ECP `visual.set_lighting_terms`）。变体在合成画面的同一批语句旁记下 `emit / sun / local（含折叠矩形光）/ diffInd / specInd` 和合成自身的合计，写入 48 B / 像素的存储缓冲区（f16，group 0 binding 12）；ECP 读回通道 `term_emit`、`term_sun`、`term_local`、`term_diff_ind`、`term_spec_ind`、`term_total`。生产变体逐字节不变：576 种 profile 组合（太阳 / GI / 反射 / AO / 阴影 / 涂层 / 半透 / 填充光 / 调试视图 / f16）的 WGSL 哈希与改动前一致；生产路径每帧只多一次布尔读取。
+2. **对账**（`component-ledger.mjs`）：每机位新页面冷启动；一帧全光照读分项，不再切诊断模式、不再关太阳；输出 `closure`、`displayOverTotal`、`drift`；`--engine-only` 只抓引擎。`component-ledger.py` 读新分项并排除合成不负责的像素（背景、非延迟分箱，约 4%）。
+3. **快检集** `tools/diagnostics/quick/run.mjs`：`terms`、`converge`、`noise`、`cells`、`timing`、`motion`（来源 `.local/probe/` 的 R0–R4a 探针）；`--override` 打开 Capture-only 开关做 A/B。开关约定写进 `CaptureOverrides.ts` 头注释与 [诊断工具说明](../../tools/diagnostics/README.md) §4.3：`revert.<模块>-<改动>`，打开 = 改动前路径。
+4. ECP 旧的 G-Buffer 重建通道（`indirect_diffuse` 等）对账已不再使用；`tools/audit/` 的历史脚本仍引用，未删除。
+
+**验收**（lighting-parity 1080p，GTX 1650 Ti，`.local/diagnostics/ledger-20261210-102440/`，每机位冷启动收敛 2400 帧）：
+
+| 退出条件 | 结果 |
+| --- | --- |
+| 闭合 ≤ 0.1% | 引擎 1.0000–1.0002（6 机位）；Cycles 0.998–1.006 ✅ |
+| 画面差 ≤ 1/255、DeferredResolve +≤ 0.1 ms | 生产 WGSL 逐字节相同，画面与耗时不可能变化 ✅ |
+| 连跑两次各项差 ≤ 0.01 | hall / floor 两次冷启动：sun、local、emit 完全相同；diffInd 差 0.002 / 0.007；合计差 0.003 / 0.010；**specInd 差 0.020 / 0.022 ❌** |
+
+specInd 的跑间差不是工具噪声：同一次运行中逐帧变化 ≤ 0.3%（`quick/run.mjs noise`，floor，16 帧），4 帧平均后 ≤ 0.1%；差异来自冷启动 2400 帧后反射 / GI 的状态本身（floor 每 240 帧还在涨 0.5–0.7%）。旧对账 hall / floor 7–8% 的跑间差（同页连跑）已经消失。
+
+**新口径下的对账**（引擎 / Cycles）：
+
+| 机位 | 太阳 | 局部光 | 间接漫反射 | 间接镜面 | 自发光 | 合计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hall | 0.97 | 0.94 | 0.86 | 0.71 | 1.01 | 0.87 |
+| floor | 1.07 | 1.10 | **0.73** | **0.61** | — | 0.81 |
+| shafts | 1.00 | 1.00 | **0.74** | 0.72 | — | 0.86 |
+| corridor | — | 0.95 | 1.05 | 0.84 | 1.00 | 0.99 |
+| atrium | 1.00 | 0.88 | **0.69** | **0.49** | — | 0.83 |
+| glass | — | 0.97 | 1.06 | 0.95 | — | 1.00 |
+
+与 §10.7（同一份 R4a 代码、旧口径）相比：floor 间接漫反射 0.81 → 0.73、shafts 0.85 → 0.74。旧口径的同页连跑让后面的机位继承了前面机位已经长好的缓存（额外收敛时间），并且测的是 TAA 之后的画面；新口径每个机位独立、测合成本身。M1 以新口径为准。
+
+**新发现**：
+
+1. **Q12 合成之后画面整体暗 3.4–4.4%**：6 机位 `linear_hdr` / `term_total` = 0.956–0.966，GI 收敛后（drift ≤ 1.005）仍在，各深度段大致相同，关大气透视不变。比值图在墙面上呈 GI 状的低频斑块。旧口径的每一项因此都被低估约 4%。归属待查（环境合成里的雾 / TAA 截断偏差），列入 M1 / M2 前的归因。
+2. **Q13 ECP `pre_taa_hdr` 不可信**：读的是帧图临时纹理，帧结束后已被复用：逐帧变化 0.04%（分项逐帧 2.5%）、与 `linear_hdr` 差 0.6%。`NativeSurface` 的 HDR 目标同理（读回几乎全 0）。产品目录已标注；需要上一帧合成用 `term_total`。
+3. **Q14** lighting-parity `?sky=0` 启动即 GPUValidationError（在分项开关打开之前）。
+4. **对 M1 的提示**：atrium 间接漫反射 240 帧时已到 2400 帧值的 97%（`converge`），atrium 的 0.69 主要是能量不足，不是收敛慢；floor 在 2400 帧时仍每 240 帧涨 0.5–0.7%，才是收敛慢的机位。
+
+已跑：engine `tsc --noEmit`；`node tools/test-node.mjs --strict engine/tests/unit/ecp-preset-and-bridge.test.mjs`（5 / 5）；WGSL 哈希对照；6 机位对账 1 次；hall / floor 冷启动复跑 1 次；6 个快检各 1 次。未跑：`diag:smoke` 与 gi-lab 全量（生产着色器逐字节不变、只改诊断工具链，V3 大考时统一跑）。
 
 ## 附录 A · 分量对账结果（2026-12-10，`.local/diagnostics/ledger-20261210-022920/`）
 

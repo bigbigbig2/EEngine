@@ -6,6 +6,7 @@ import {
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
 import { SSSR_WORK_SURFACE_BYTES } from "../reflections/SssrAbi.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
@@ -15,6 +16,8 @@ import {
 } from "../../shaders/native/native_surface.js";
 import {
   DEFERRED_SUN_BEND_SSS_BINDING,
+  OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING,
+  OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
@@ -102,6 +105,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const hasTranslucency = profile.hasTranslucency !== false;
   const ambientFill = profile.ambientFill !== false;
   const debugView = profile.debugView === true;
+  const lightingTerms = profile.lightingTerms === true && !debugView;
   return [
     Number(profile.physicalSun),
     Number(sunShadows),
@@ -113,7 +117,8 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(hasCoat),
     Number(hasTranslucency),
     Number(ambientFill),
-    Number(debugView)
+    Number(debugView),
+    Number(lightingTerms)
   ].join("/");
 }
 
@@ -173,6 +178,10 @@ export class OpaqueDeferredLightingPass {
   private sunShadowMaskTexture: GPUTexture | null = null;
   private sunShadowMaskView: GPUTextureView | null = null;
   private sunShadowMaskSize: readonly [number, number] = [0, 0];
+  /** Capture-only lighting-term buffer (M0 / C0); allocated only while `LightingTermsCapture` is armed. */
+  private lightingTermsBuffer: GPUBuffer | null = null;
+  private lightingTermsInfo: { width: number; height: number; frame: number } | null = null;
+  private lightingTermsFrame = 0;
   /**
    * Diagnostic: references to the inputs of the last encoded sun-shadow pass (no copies, no GPU work), so a
    * devtools capture can re-evaluate the same frame's visibility decomposition. Reused object; `active` is
@@ -223,13 +232,18 @@ export class OpaqueDeferredLightingPass {
     halfGiMeta: GPUTexture | null;
     sunShadowMask: GPUTexture | null;
     sunShadowInputs: Readonly<SunShadowProbeInputs>;
+    lightingTerms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null;
   }> {
     return {
       halfGiDiff: this.halfGiDiffTexture,
       halfGiSpec: this.halfGiSpecTexture,
       halfGiMeta: this.halfGiMetaTexture,
       sunShadowMask: this.sunShadowMaskTexture,
-      sunShadowInputs: this.lastSunShadowInputs
+      sunShadowInputs: this.lastSunShadowInputs,
+      lightingTerms:
+        this.lightingTermsBuffer !== null && this.lightingTermsInfo !== null
+          ? { buffer: this.lightingTermsBuffer, ...this.lightingTermsInfo }
+          : null
     };
   }
 
@@ -1651,7 +1665,8 @@ export class OpaqueDeferredLightingPass {
       texture(7, "unfilterable-float"),
       texture(8, "unfilterable-float"),
       texture(9, "uint"),
-      texture(10, "uint")
+      texture(10, "uint"),
+      ...(profile.lightingTerms === true && profile.debugView !== true ? [rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING)] : [])
     ];
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -2259,6 +2274,9 @@ export class OpaqueDeferredLightingPass {
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const ambientFill = frame.hasAmbientFill ?? frame.profile.ambientFill ?? false;
     const debugView = frame.hasDebugView ?? frame.profile.debugView ?? false;
+    const termsBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES;
+    const lightingTerms =
+      lightingTermsCaptureArmed() && !debugView && termsBytes <= this.device.limits.maxStorageBufferBindingSize;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       sunShadows === (frame.profile.sunShadows === true) &&
       envBendSss === (frame.profile.bendSss === true) &&
@@ -2267,7 +2285,8 @@ export class OpaqueDeferredLightingPass {
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
       ambientFill === (frame.profile.ambientFill !== false) &&
-      debugView === (frame.profile.debugView === true)
+      debugView === (frame.profile.debugView === true) &&
+      lightingTerms === (frame.profile.lightingTerms === true)
         ? frame.profile
         : {
             ...frame.profile,
@@ -2278,7 +2297,8 @@ export class OpaqueDeferredLightingPass {
             hasCoat,
             hasTranslucency,
             ambientFill,
-            debugView
+            debugView,
+            lightingTerms
           };
     const compiledEnv = this.ensureEnvSync(envProfile);
     const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;
@@ -2299,6 +2319,20 @@ export class OpaqueDeferredLightingPass {
       { binding: 9, resource: frame.deferredGbuf.rt2View },
       { binding: 10, resource: frame.deferredGbuf.rt3View }
     ];
+    if (lightingTerms) {
+      if (this.lightingTermsBuffer === null || this.lightingTermsBuffer.size !== termsBytes) {
+        this.lightingTermsBuffer?.destroy();
+        this.lightingTermsBuffer = this.device.createBuffer({
+          label: "Opaque deferred/lighting terms (capture-only)",
+          size: termsBytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        });
+      }
+      this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
+      envG0Entries.push({ binding: OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING, resource: { buffer: this.lightingTermsBuffer } });
+    } else if (this.lightingTermsBuffer !== null) {
+      this.destroyLightingTerms();
+    }
     if (reflections) {
       const refl = frame.reflectionResolved!;
       const paramsBuf = this.ensureParamsBuffer();
@@ -2417,6 +2451,7 @@ export class OpaqueDeferredLightingPass {
 
   releaseFrameResources(): void {
     this.bindGroups.clear();
+    this.destroyLightingTerms();
     this.destroyRestirReservoirs();
     this.destroyMegaLightsBuffers();
     this.destroyVrsBuffers();
@@ -2441,6 +2476,7 @@ export class OpaqueDeferredLightingPass {
     this.halfResGiPipeline = null;
     this.envPipelines.clear();
     this.bindGroups.clear();
+    this.destroyLightingTerms();
     this.destroyRestirReservoirs();
     this.destroyMegaLightsBuffers();
     this.dummyDepthPyramidTexture?.destroy();
@@ -2467,5 +2503,11 @@ export class OpaqueDeferredLightingPass {
     this.neutralAmbientFillBuffer = null;
     this.neutralAmbientFillEntry = null;
     this.solarLutSampler = null;
+  }
+
+  private destroyLightingTerms(): void {
+    this.lightingTermsBuffer?.destroy();
+    this.lightingTermsBuffer = null;
+    this.lightingTermsInfo = null;
   }
 }

@@ -5,6 +5,8 @@
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
 | **Cycles 观感对标** | 同场景、同相机、同显示变换下，引擎画面离 Cycles 有多远（感知分数 + 现象打分 + 目视） | `node tools/diagnostics/parity.mjs` |
+| **光照分项对账** | 每一项光照（太阳 / 局部光 / 间接漫反射 / 间接镜面 / 自发光）各自离 Cycles 多远 | `node tools/diagnostics/component-ledger.mjs`（§4） |
+| **快检（V1）** | 改光照 / GI 时 1–3 分钟内看分项、收敛、缓存、耗时 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
 | 缺陷诊断（gi-lab 全测） | 哪里有缺陷、属于哪个模块（真值 T0–T3 + 检测器 + 归因） | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
 
 工作线与结论：[gi-lab 全量测试工作线](../../docs/workstreams/gi-lab-full-test.md)。验证入口总表：[VALIDATION](../../docs/VALIDATION.md)。基线报告：[2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)。
@@ -118,3 +120,40 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 - **自动曝光**：对比页面必须固定曝光，否则 `engine-display.mjs` 直接报错。
 - **共面面片**：程序化场景里两个盒子相交时，不要让可见面落在同一平面上（会 z-fighting，引擎里表现为锯齿撕裂，Cycles 里表现为噪点）。让一侧的端面埋进另一个盒子内部。
 - **T1 缓存**：`.local/diagnostics/oracle-cache/t1/<场景哈希>/<相机哈希>/`，哈希含场景、纹理、天空、`render.py` 内容、标定与质量参数，改任何一项都会自动重渲，不会误用旧图。
+- **`pre_taa_hdr` 不可信**（2026-12-10）：它读的是帧图的临时纹理，帧结束后已被复用，读回的是逐帧几乎不变（0.04 %）、与 `linear_hdr` 相差 0.6 % 的图，不是带抖动的 TAA 输入。要上一帧合成结果用 `term_total`。
+
+---
+
+## 4. 光照分项对账与快检（光照架构 M0，2026-12-10）
+
+分层与使用规则见[光照与着色架构评审](../../docs/design/eengine-lighting-shading-architecture-2026-12.md) §8.1：模块内迭代只用快检（V1），模块闭合跑一次相关机位对账（V2），全量对账只在大考（V3）。
+
+### 4.1 分项对账 `component-ledger.mjs`
+
+```
+node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 2400] [--frames 1] [--engine-only] [--shared-page]
+```
+
+- **引擎分项来自同一帧全光照**：ECP `visual.set_lighting_terms { on }` 让 DeferredResolve 编译一个只在抓取时使用的变体，用合成画面的同一批语句把每个像素的 `emit / sun / local / diffInd / specInd` 和合成自身的合计写进存储缓冲区；读回通道 `term_emit`、`term_sun`、`term_local`、`term_diff_ind`、`term_spec_ind`、`term_total`（a = 1 表示该像素由延迟合成负责）。生产着色器逐字节不变（576 种 profile 组合哈希一致）。折叠矩形光（ambient fill）计入 `local`。不再切诊断模式、不再关太阳重收敛。
+- **每个机位新页面冷启动**（GI 表面缓存、屏幕探针 / TAA 历史、VSM 页全部清空），机位之间互不影响。`--shared-page` 恢复旧的同页连跑，只用于对照。
+- 每机位输出 `engine.summary.json`：各项均值、`closure`（Σ 项 / `term_total`，应在 1 ± 0.001 内）、`displayOverTotal`（`linear_hdr` / `term_total`：合成之后到屏幕这一段的增减）、`drift`（抓取帧 / 240 帧前，偏离 1 说明 GI 未收敛）。
+- `--engine-only`：只抓引擎、不渲 Cycles、不出报告（单机位约 1–2 分钟）。
+- 耗时（1080p，GTX 1650 Ti）：每机位约 115 s，其中约 15 s 加载页面、约 95 s 是 2400 帧收敛；GI 收敛达标（M1 目标 ≤ 300 帧）后可把 `--pose-settle` 降下来。
+
+### 4.2 快检 `quick/run.mjs`
+
+固定 `pg-lighting-parity`、1080p、暂停页面、每次新页面、JSON 行输出（`--out file.json` 另存）。都持有 GPU 锁，不碰 Cycles。
+
+| 检查 | 看什么 | 常用参数 |
+| --- | --- | --- |
+| `terms` | 单机位一帧分项 + 闭合（即 `component-ledger --engine-only`） | `--poses hall --settle 2400` |
+| `converge` | GI 收敛曲线：每 `--every` 帧的 `term_diff_ind` / `term_total` 均值，末尾给出到 90 / 95 / 99 % 的帧数 | `--pose atrium --frames 2400 --every 60` |
+| `cells` | GI 表面缓存：容量、占用、new / pending / ready / void、宽诞生；`--box` 给出盒内按法线轴分组的 eInd / 太阳可见度 / 反照率 | `--pose hall --settle 1200 [--box x0,y0,z0,x1,y1,z1]` |
+| `timing` | 静止收敛后逐 scope GPU 耗时（24 帧，热身 8 帧） | `--poses hall,corridor --settle 300` |
+| `motion` | 6 段平滑移动 + 甩镜时的整帧 / GI scope 耗时，每段后的缓存占用 | `--settle 600` |
+
+通用参数：`--override id[,id]` 整次运行打开 Capture-only 开关（A/B 一个模块改动）；`--query gi=0` 等页面参数。
+
+### 4.3 改画面的改动要带开关
+
+模块内每项会改画面的改动，都在 `engine/src/devtools/CaptureOverrides.ts` 登记一个 `revert.<模块>-<改动>` 开关：打开时走改动前的路径，不打开时与生产路径逐字节相同。大考（V3）出现回退时，用 `--override` 逐项关掉、只复跑报错位姿归因，不重跑全量。

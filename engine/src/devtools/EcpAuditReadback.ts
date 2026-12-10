@@ -36,7 +36,26 @@ export type EcpAovChannel =
   | "sun_shadow_probe"
   | "depth_linear"
   | "velocity"
-  | "instance_id";
+  | "instance_id"
+  | "term_emit"
+  | "term_sun"
+  | "term_local"
+  | "term_diff_ind"
+  | "term_spec_ind"
+  | "term_total";
+
+/**
+ * Lighting-term channels -> first f16 of their rgb triplet in the 24-half record (M0 / C0 composition contract;
+ * `LightingTermsCapture`). Half 15 is the attributed flag.
+ */
+const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
+  term_emit: 0,
+  term_sun: 3,
+  term_local: 6,
+  term_diff_ind: 9,
+  term_spec_ind: 12,
+  term_total: 16
+});
 
 export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "linear_hdr",
@@ -57,7 +76,13 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "sun_shadow_probe",
   "depth_linear",
   "velocity",
-  "instance_id"
+  "instance_id",
+  "term_emit",
+  "term_sun",
+  "term_local",
+  "term_diff_ind",
+  "term_spec_ind",
+  "term_total"
 ]);
 
 /**
@@ -79,9 +104,21 @@ export interface EcpProductDescriptor {
 
 const D = (d: EcpProductDescriptor) => Object.freeze(d);
 const GBUF = "NativeSurface deferred GBuffer (Scheme 2B) decoded by ECP";
+const TERM = (channel: EcpAovChannel, what: string): EcpProductDescriptor =>
+  D({
+    channel,
+    owner: "native-surface",
+    producer: "OpaqueDeferredLightingPass env-gi lighting-term buffer (same statements as the HDR pixel)",
+    components: `rgb = ${what}, a = 1 for deferred pixels the terms cover (0: background / non-deferred bins)`,
+    units: "linear Rec.709, pre-exposure removed (f16 storage)",
+    invalid: "unavailable unless visual.set_lighting_terms is armed and the env-gi pass ran on the last frame",
+    resolution: "internal",
+    alteredWorkload: true,
+    note: "capture-only shader variant; production WGSL unchanged. emit + sun + local + diff_ind + spec_ind == term_total (same frame, before environment-resolve / transparency / TAA). Full resolution only (maxWidth ignored)"
+  });
 export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescriptor>> = Object.freeze({
   linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
-  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "native-surface", producer: "NativeSurface HDR before temporal", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "internal", alteredWorkload: false }),
+  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "native-surface", producer: "NativeSurface HDR before temporal", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "internal", alteredWorkload: false, note: "KNOWN DEFECT (2026-12-10, lighting M0): the texture is a frame-graph transient read after the frame ends; it is recycled and read back temporally stable (frame-to-frame 0.04 %, ≈ linear_hdr), not the jittered TAA input. Use term_total for the composition of the last frame." }),
   albedo: D({ channel: "albedo", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709 reflectance", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   normal: D({ channel: "normal", owner: "native-surface", producer: GBUF, components: "xyz shading normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   geo_normal: D({ channel: "geo_normal", owner: "native-surface", producer: GBUF, components: "xyz geometric (triangle) normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
@@ -98,7 +135,14 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   sun_shadow_probe: D({ channel: "sun_shadow_probe", owner: "vsm+bend-sss", producer: "opaqueDeferredSunShadowProbeWgsl re-evaluated on the last frame's sun-shadow inputs", components: "uint32x4: x=f32 VSM filtered, y=f32 VSM production point-mode visibility (incl. clip transition blend), z=f32 Bend SSS, w=SUN_SHADOW_PROBE_FLAGS", units: "0..1 unitless", invalid: "w status 7 (not queried) on background, invalid and non-receiver pixels", resolution: "internal", alteredWorkload: false, note: "contract: min(x, z) reproduces sun_shadow; full resolution only (maxWidth ignored)" }),
   depth_linear: D({ channel: "depth_linear", owner: "native-surface", producer: "NativeSurface depth", components: "x=camera distance, y=reverse-Z depth, z=valid, w=world Y", units: "meters", invalid: "all 0 on background", resolution: "internal", alteredWorkload: false }),
   velocity: D({ channel: "velocity", owner: "temporal", producer: "NativeTemporalSeed static reprojection + dynamic velocity", components: "xy", units: "destination pixels", invalid: "0 on background or without seed view", resolution: "internal", alteredWorkload: false }),
-  instance_id: D({ channel: "instance_id", owner: "visibility", producer: "Temporal seed identity", components: "instance slot", units: "id", invalid: "background sentinel", resolution: "internal", alteredWorkload: false })
+  instance_id: D({ channel: "instance_id", owner: "visibility", producer: "Temporal seed identity", components: "instance slot", units: "id", invalid: "background sentinel", resolution: "internal", alteredWorkload: false }),
+  term_emit: TERM("term_emit", "surface emission"),
+  term_sun: TERM("term_sun", "physical sun / moon direct (diffuse + specular + coat + subsurface)"),
+  term_local: TERM("term_local", "local-light direct incl. folded rect-light ambient fill"),
+  term_diff_ind: TERM("term_diff_ind", "indirect diffuse (GI / sky IBL, incl. translucency back-lighting)"),
+  term_spec_ind: TERM("term_spec_ind", "indirect specular (reflections / GI specular / sky IBL, base + coat)")
+  ,
+  term_total: TERM("term_total", "the composition's own total (direct + env) of the same pixel: closure reference")
 });
 
 export interface EcpChannelStats {
@@ -557,6 +601,15 @@ function float32ToFloat16Bits(val: number): number {
   return sign | (mag > 0x7bff ? 0x7bff : mag);
 }
 
+function float16BitsToFloat32(h: number): number {
+  const s = h & 0x8000 ? -1 : 1;
+  const e = (h >> 10) & 0x1f;
+  const f = h & 0x3ff;
+  if (e === 0) return s * f * 2 ** -24;
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * (1 + f / 1024) * 2 ** (e - 15);
+}
+
 function encodeFloat32AsFloat16Base64(data: Float32Array): string {
   const half = new Uint16Array(data.length);
   for (let i = 0; i < data.length; i++) {
@@ -687,6 +740,78 @@ interface LazyPipelines {
 export class EcpAuditReadback {
   private cache: LazyPipelines | null = null;
   private readonly sunProbePipelines = new Map<string, { device: GPUDevice; pipeline: GPUComputePipeline; layouts: GPUBindGroupLayout[] } | { device: GPUDevice; error: string }>();
+  /** Raw lighting-term record of one capture call (shared by its term_* channels, dropped when the call ends). */
+  private lightingTermsRaw: { frame: number; words: Uint32Array } | null = null;
+
+  /**
+   * One lighting-term channel (M0 / C0): copies the env-gi pass's capture-only term buffer once per capture call
+   * and decodes one term's f16 triplet per pixel. a = 1 where the deferred pass attributed the pixel.
+   */
+  private async extractLightingTerm(
+    device: GPUDevice,
+    terms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null | undefined,
+    ch: EcpAovChannel,
+    preExposure: number,
+    includeBinary: boolean,
+    forceFloat32: boolean
+  ): Promise<EcpAovChannelResult> {
+    if (!terms) {
+      return {
+        channel: ch,
+        available: false,
+        reason: "lighting terms not armed (visual.set_lighting_terms) or the deferred env-gi pass did not run on the last frame"
+      };
+    }
+    const { width: w, height: h } = terms;
+    if (this.lightingTermsRaw?.frame !== terms.frame) {
+      const size = w * h * 48;
+      const read = device.createBuffer({ label: "ECP2/lighting-terms-read", size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      try {
+        const encoder = device.createCommandEncoder({ label: "ECP2/lighting-terms-copy" });
+        encoder.copyBufferToBuffer(terms.buffer, 0, read, 0, size);
+        device.queue.submit([encoder.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        this.lightingTermsRaw = { frame: terms.frame, words: new Uint32Array(read.getMappedRange().slice(0)) };
+        read.unmap();
+      } finally {
+        read.destroy();
+      }
+    }
+    const words = this.lightingTermsRaw!.words;
+    const slot = LIGHTING_TERM_SLOT[ch]!;
+    const inv = 1.0 / Math.max(preExposure, 1e-20);
+    const n = w * h;
+    const out = new Float32Array(n * 4);
+    const half = (j: number, p: number): number => {
+      const word = words[p * 12 + (j >> 1)]!;
+      return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
+    };
+    for (let p = 0; p < n; p++) {
+      const o = p * 4;
+      out[o] = half(slot, p) * inv;
+      out[o + 1] = half(slot + 1, p) * inv;
+      out[o + 2] = half(slot + 2, p) * inv;
+      out[o + 3] = half(15, p);
+    }
+    const dtype = forceFloat32 ? "float32" : "float16";
+    return {
+      channel: ch,
+      available: true,
+      width: w,
+      height: h,
+      components: 4,
+      dtype,
+      colorSpace: "linear-rec709-cdm2",
+      preExposure: roundNum(preExposure, 6),
+      stats: computeFloat4Stats(out, 3),
+      ...(includeBinary
+        ? {
+            dataBase64:
+              dtype === "float32" ? bytesToBase64(new Uint8Array(out.buffer)) : encodeFloat32AsFloat16Base64(out)
+          }
+        : {})
+    };
+  }
 
   /**
    * Re-evaluates the last frame's sun-shadow pass as a visibility decomposition (see
@@ -1131,6 +1256,7 @@ export class EcpAuditReadback {
       }
     } finally {
       aoShot?.texture.destroy();
+      this.lightingTermsRaw = null;
     }
 
     return {
@@ -1321,6 +1447,13 @@ export class EcpAuditReadback {
     };
 
     switch (ch) {
+      case "term_emit":
+      case "term_sun":
+      case "term_local":
+      case "term_diff_ind":
+      case "term_spec_ind":
+      case "term_total":
+        return this.extractLightingTerm(device, halfGi.lightingTerms, ch, preExposure, includeBinary, forceFloat32);
       case "linear_hdr":
         return runHdrLike(
           audit.taaHdr ?? surface.hdr,

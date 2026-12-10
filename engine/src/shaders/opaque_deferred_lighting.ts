@@ -113,6 +113,10 @@ export const OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES = 8;
 const DEFERRED_LOCAL_CONTACT_SHADOW_BINDING = 26;
 /** Sun BendSSS screen-space shadow mask binding inside Group 1 (reuses retired opaque_directional slot 13). */
 export const DEFERRED_SUN_BEND_SSS_BINDING = 13;
+/** Capture-only lighting-term storage buffer binding inside Group 0 of the env-gi pass (M0 / C0). */
+export const OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING = 12;
+/** Lighting-term record: 3 x vec4u (24 x f16) per pixel: 5 terms, attributed flag, composition total. */
+export const OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES = 48;
 
 const DEFERRED_SETTINGS_AND_VIEW_WGSL = /* wgsl */ `
 struct NativeSurfaceSettings {
@@ -3261,6 +3265,12 @@ export function opaqueDeferredEnvGiWgsl(
   const directionalAo = profile.ambientOcclusion === "directional";
   const H = useF16 ? "f16" : "f32";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
+  // Capture-only lighting terms (M0 / C0, `LightingTermsCapture`). Every insertion goes through T(), which is ""
+  // for production profiles, so production WGSL stays byte-identical (guarded by a hash dump of the profile matrix).
+  // Terms are taken from the same statements that build `direct` / `env`, so the terms sum to the HDR pixel by
+  // construction; the folded rect-light ambient fill belongs to `local` (composition contract §6).
+  const terms = profile.lightingTerms === true && !hasDebugView;
+  const T = (wgsl: string): string => (terms ? wgsl : "");
 
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
@@ -3317,7 +3327,28 @@ ${allowAmbientFill ? AMBIENT_FILL_WGSL : ""}
 @group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var hdr: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(4) var temporal_response: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var temporal_response: texture_storage_2d<rgba8unorm, write>;${T(`
+// Lighting terms, 3 x vec4u per pixel, f16 pairs, linear Rec.709 x pre-exposure:
+// [emit.rg][emit.b sun.r][sun.gb][local.rg] [local.b diff.r][diff.gb][spec.rg][spec.b attributed]
+// [total.rg][total.b 0][0][0]   total = the composition's own direct + env (closure reference, same frame)
+@group(0) @binding(${OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING}) var<storage, read_write> lighting_terms: array<vec4u>;
+fn lighting_terms_finite(v: vec3f, scale: f32) -> vec3f {
+  let s = v * scale;
+  return select(vec3f(0.0), clamp(s, vec3f(-65504.0), vec3f(65504.0)), all(s == s) && all(abs(s) <= vec3f(3.0e38)));
+}
+fn lighting_terms_store(pixel: vec2u, dims: vec2u, emit: vec3f, sun: vec3f, local: vec3f, diff: vec3f, spec: vec3f, total: vec3f, attributed: f32) {
+  let s = settings.camera_position_exposure.w;
+  let e = lighting_terms_finite(emit, s);
+  let su = lighting_terms_finite(sun, s);
+  let lo = lighting_terms_finite(local, s);
+  let di = lighting_terms_finite(diff, s);
+  let sp = lighting_terms_finite(spec, s);
+  let to = lighting_terms_finite(total, s);
+  let i = (pixel.y * dims.x + pixel.x) * 3u;
+  lighting_terms[i] = vec4u(pack2x16float(e.xy), pack2x16float(vec2f(e.z, su.x)), pack2x16float(su.yz), pack2x16float(lo.xy));
+  lighting_terms[i + 1u] = vec4u(pack2x16float(vec2f(lo.z, di.x)), pack2x16float(di.yz), pack2x16float(sp.xy), pack2x16float(vec2f(sp.z, attributed)));
+  lighting_terms[i + 2u] = vec4u(pack2x16float(to.xy), pack2x16float(vec2f(to.z, 0.0)), 0u, 0u);
+}`)}
 ${
   reflections
     ? /* wgsl */ `struct DeferredReflectionParams {
@@ -3608,13 +3639,15 @@ fn main(
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
-    textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));
+    textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));${T(`
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
   let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
   let flags = rt2.y;
   if (!deferred_is_valid_pixel(flags, shading_view.frame_index)) {
-    // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins. Preserve them!
+    // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins. Preserve them!${T(`
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
 
@@ -3641,14 +3674,18 @@ fn main(
 
   // Phase 1: Reconstruct position -> Direct (Emissive + LocalDirect + Physical Sun).
   // Load RT3 locally inside rare ext branches so 4-VGPR rt3 + 6-VGPR diffuse/f0 never overlap Phases 1..3.
-  var direct = vec3f(0.0);
+  var direct = vec3f(0.0);${T(`
+  var t_emit = vec3f(0.0);
+  var t_sun = vec3f(0.0);
+  var t_local = vec3f(0.0);
+  var t_diff = vec3f(0.0);`)}
   if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && has_ext) {
-    direct = deferred_unpack_rgb9e5(textureLoad(deferred_rt3, vec2i(pixel), 0).x);
+    direct = deferred_unpack_rgb9e5(textureLoad(deferred_rt3, vec2i(pixel), 0).x);${T(" t_emit = direct;")}
   }
   if (lighting_mode == 0u || lighting_mode == 4u) {
     if (all(textureDimensions(local_direct_in) == dims)) {
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
-      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;
+      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;${T(" t_local = direct - t_emit;")}
     }
   }
   var direction = normal;
@@ -3790,7 +3827,7 @@ fn main(
             transmitted +
             select(vec3f(0.0), incident * (coat_no_l * vis) * coat_brdf, has_coat);
           if (deferred_finite_vec3(contrib)) {
-            direct += contrib * canopy_sun;
+            direct += contrib * canopy_sun;${T(" t_sun += contrib * canopy_sun;")}
           }
         }
       }
@@ -4012,9 +4049,9 @@ fn main(
         : ""
     }
     if (lighting_mode == 2u) {
-      direct = diffuse * base_attenuation;
+      direct = diffuse * base_attenuation;${T(" t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_local = vec3f(0.0); t_diff = direct;")}
     } else if (lighting_mode != 3u && lighting_mode != 6u && lighting_mode != 7u) {
-      direct += diffuse * base_attenuation;
+      direct += diffuse * base_attenuation;${T(" t_diff = diffuse * base_attenuation;")}
     }
   }
 
@@ -4119,7 +4156,8 @@ fn main(
       let mat_diff_p3 = d_p3 * d_p3;
       let af_pos = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
       let af_diff_ao = native_diffuse_multi_bounce(ao_p3_raw, mat_diff_p3);
-      direct += eval_ambient_fill_lighting(
+${T(`      let t_pre_fill = direct;
+`)}      direct += eval_ambient_fill_lighting(
         af_pos,
         normal,
         direction,
@@ -4134,7 +4172,7 @@ fn main(
         af_coat_r,
         coat_specular_ao,
         lighting_mode
-      );
+      );${T(" t_local += direct - t_pre_fill;")}
     }`
         : ""
     }
@@ -4241,7 +4279,8 @@ fn main(
   }`
       : ""
   }
-  textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
+${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, 1.0);
+`)}  textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
 }
 `;
 }

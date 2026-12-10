@@ -59,12 +59,12 @@ def cycles_terms(t1_dir, h, w):
 
 
 def engine_terms(d, h, w):
+    """Per-pixel engine terms written by component-ledger.mjs from one full-lighting frame (term_* channels)."""
     e = lambda k: f32(os.path.join(d, f"engine.{k}.f32"), (h, w, 3))
-    direct, local = e("direct"), e("directLocal")
-    return {
-        "sun": direct - local, "local": local, "diffInd": e("diffuse"), "specInd": e("specular"),
-        "emit": e("emissive"), "total": e("all"),
-    }
+    terms = {t: e(t) for t in TERMS}
+    terms["total"] = e("all")
+    attributed = np.fromfile(os.path.join(d, "engine.attributed.u8"), dtype=np.uint8).reshape(h, w) > 0
+    return terms, attributed
 
 
 def lum(a):
@@ -112,7 +112,10 @@ def analyse(pose_dir):
     # Silhouettes: 1 px CPU raster vs renderer coverage differ; drop object edges from statistics.
     edges = cv2.dilate((cv2.Laplacian(oid.astype(np.float32), cv2.CV_32F) != 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     valid &= ~edges
-    E = engine_terms(pose_dir, h, w)
+    E, attributed = engine_terms(pose_dir, h, w)
+    candidates = int(valid.sum())
+    valid &= attributed
+    attributed_share = float(valid.sum()) / max(candidates, 1)
     C, CX, cinfo = cycles_terms(pose["t1"], h, w)
     n = int(valid.sum())
     mean = lambda a, m=valid: float(lum(a)[m].mean()) if m.any() else 0.0
@@ -166,9 +169,10 @@ def analyse(pose_dir):
     grid = np.concatenate(rows_img, axis=0)
     ok, buf = cv2.imencode(".jpg", cv2.cvtColor(grid, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 86])
     buf.tofile(os.path.join(pose_dir, "terms.jpg"))  # cv2.imwrite cannot write non-ASCII paths on Windows
-    drift = mean(f32(os.path.join(pose_dir, "engine.allEnd.f32"), (h, w, 3))) / max(mean(E["total"]), 1e-9) if os.path.exists(os.path.join(pose_dir, "engine.allEnd.f32")) else None
-    out = {"pose": pose["id"], "pixels": n, "engineDrift": drift, "exposure": exposure, "cyclesSamples": cinfo, "terms": rows,
-           "closure": closure, "cyclesSplit": cyclesSplit, "objects": per_object[:14]}
+    summary_path = os.path.join(pose_dir, "engine.summary.json")
+    drift = json.load(open(summary_path, encoding="utf-8")).get("drift") if os.path.exists(summary_path) else None
+    out = {"pose": pose["id"], "pixels": n, "attributedShare": attributed_share, "engineDrift": drift, "exposure": exposure,
+           "cyclesSamples": cinfo, "terms": rows, "closure": closure, "cyclesSplit": cyclesSplit, "objects": per_object[:14]}
     json.dump(out, open(os.path.join(pose_dir, "ledger.json"), "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     return out
 
@@ -206,7 +210,7 @@ def report(root, results):
 <style>body{{font:13px system-ui;margin:16px;background:#111;color:#ddd}}table{{border-collapse:collapse;margin:8px 0}}
 td,th{{border:1px solid #444;padding:3px 6px;text-align:right}}th{{background:#222}}small{{color:#999}}</style>
 <h1>分量对账：EEngine / Cycles</h1>
-<p>每格：引擎/Cycles 亮度比；小字：该项占 Cycles 合计的比例 | 该项带符号误差占 Cycles 合计（负 = 引擎偏暗）。闭合：各项之和 / 合计（引擎 / Cycles）；引擎漂移：抓完各分量后再抓的全光照 / 最初的全光照，偏离 1 说明期间 GI 或时域状态在变。</p>
+<p>每格：引擎/Cycles 亮度比；小字：该项占 Cycles 合计的比例 | 该项带符号误差占 Cycles 合计（负 = 引擎偏暗）。引擎分项来自同一帧全光照的逐像素分项输出（不切诊断模式），每机位新页面冷启动。闭合：各项之和 / 合计（引擎 / Cycles）；引擎漂移：抓取帧 / 240 帧前的画面平均亮度，偏离 1 说明 GI 仍未收敛。</p>
 <table><tr><th>机位</th>{head}<th>闭合 E / C</th><th>引擎漂移</th></tr>{''.join(rows)}</table>
 {''.join(sections)}"""
     open(os.path.join(root, "report.html"), "w", encoding="utf-8").write(doc)

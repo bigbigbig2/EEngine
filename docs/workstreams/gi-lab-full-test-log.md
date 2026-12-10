@@ -160,3 +160,12 @@ verifies:
 - 改写：架构评审 §8 改为 M0（测试提速：C0 分项输出、单帧对账、每机位重置 GI 缓存、快检集固化到 `tools/diagnostics/quick/`、Capture-only 开关约定）→ M1 GI 表面缓存 → M2 合成层 C1 + C3 → M4 反射 + C2，M3 直接光缺陷穿插 → V3 一次大考 → M5 / M6；测试分层 V0 静态 / V1 快检 / V2 模块闭合 / V3 大考，模块内不跑 V3 与 6 机位对账。§9 待决项同步改写。
 - 已跑：`node tools/check-docs.mjs`。未跑：GPU 与任何测试（只改文档）。
 
+## 2026-12-10 · M0 测试提速（用户批准模块路线与 §9 第 2–5 项建议）
+
+- 分项输出：DeferredResolve 的 Capture-only 变体（`LightingTermsCapture`，ECP `visual.set_lighting_terms`）用合成画面的同一批语句写出逐像素 `emit / sun / local / diffInd / specInd / total`，读回通道 `term_*`。生产着色器 576 种组合哈希与改动前一致。
+- 对账：每机位冷启动、一帧全光照读分项，不切诊断模式、不关太阳。6 机位闭合 1.0000–1.0002；耗时约 14 min（每机位约 113 s，95 s 是 2400 帧收敛）。新口径：间接漫反射 hall 0.86 / floor 0.73 / shafts 0.74 / atrium 0.69 / corridor 1.05 / glass 1.06；旧口径（同页连跑、TAA 后）的 floor / shafts 偏高约 0.1。
+- 可重复性：hall / floor 冷启动连跑两次，sun / local / emit 完全相同、diffInd 差 ≤ 0.007，specInd 差 0.020–0.022（未达 ≤ 0.01；逐帧噪声 ≤ 0.3%，差异来自冷启动后的反射 / GI 状态），待用户定。
+- 快检集 `tools/diagnostics/quick/run.mjs`：terms / converge / noise / cells / timing / motion，均试跑通过；motion 与 R4a 记录一致（占用 51%、void 1.8 千）。
+- 新发现：Q12 合成后到屏幕整体暗 3.4–4.4%（关大气透视不变，待归因）；Q13 ECP `pre_taa_hdr` 读到被复用的临时纹理；Q14 lighting-parity `?sky=0` 启动报 GPUValidationError；atrium 间接漫反射 240 帧即到终值 97%（缺的是能量），floor 才是收敛慢。
+- 详见[架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §10.8。已跑：engine typecheck、`ecp-preset-and-bridge.test.mjs`（5 / 5）、WGSL 哈希对照、对账 1 次 + 复跑 1 次、6 个快检。未跑：`diag:smoke`、gi-lab 全量（生产路径未变，留给 V3 大考）。
+

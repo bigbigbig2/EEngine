@@ -934,6 +934,7 @@ export class NativeSurface {
       halfGiMeta: GPUTexture | null;
       sunShadowMask: GPUTexture | null;
       sunShadowInputs: Readonly<SunShadowProbeInputs>;
+      lightingTerms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null;
     }>;
   }> | null {
     const current = this.state ?? this.preparedState;

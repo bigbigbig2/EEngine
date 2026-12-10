@@ -37,6 +37,7 @@ verifies:
 | 格式和风格 | `npm run format:check -- <path>`、`npm run style -- <path>` | `--verify-wgsl` 是只读修饰项；只有显式 `--write` 会格式化文件 |
 | 渲染缺陷的自动检出与归因（真值对照） | `npm run diag:smoke`（预算 300 s，1080p）、`npm run diag:layer`（按改动文件选用例）、`npm run diag:full`（全部用例；`-- --knobs` 加旋钮同账）；单个用例 `node tools/diagnostics/run.mjs <case-id> [--poses a,b]` | 用例在 `validation/labs/proving-ground/`，主用例 `pg-seed-gi-lab`；真值 T0 解析 / T1 Cycles / T2 引擎参考 / T3 白炉；阈值为 draft，冻结需用户确认；产物在 `.local/diagnostics/`。测试矩阵与缺陷台账见 [gi-lab 全量测试工作线](workstreams/gi-lab-full-test.md) |
 | 引擎画面离 Cycles 有多远（观感对标） | `node tools/diagnostics/parity.mjs [--case <id>] [--poses a,b] [--reference]`；只查环境用 `--check` | 同场景、同相机、同引擎显示变换下对 Cycles 算 FLIP / JOD 并生成 A/B 页；门槛在用例 `thresholds.json` 的 `parity` 段（JOD ≥ 9.5、FLIP ≤ 0.05、FLIP<0.1 像素 ≥ 90%、打分卡全「到位」，2026-12-10 用户批准，只许提高）。环境准备、接入新场景、导出器支持范围见 [诊断工具说明](../tools/diagnostics/README.md) |
+| 每项光照离 Cycles 多远（分项对账）；改光照 / GI 时的快检 | `node tools/diagnostics/component-ledger.mjs [--poses a,b] [--engine-only]`；快检 `node tools/diagnostics/quick/run.mjs <terms\|converge\|noise\|cells\|timing\|motion>` | 引擎分项来自同一帧全光照（ECP `term_*`，Capture-only 变体，生产着色器不变），每机位冷启动；闭合应在 1 ± 0.001。何时跑哪一层见[光照与着色架构评审](design/eengine-lighting-shading-architecture-2026-12.md) §8.1（模块内只跑快检），用法见[诊断工具说明](../tools/diagnostics/README.md) §4 |
 
 仓库跟踪的 WASM 必须有同目录收据并列出对应 hash；历史独立的 `avif_dec.wasm` 由分发闭包测试核对。涉及发布 WASM 输入时，收据失配应按构建脚本重建，不手补 hash。`inputs` 相对仓库，`hashes` 相对收据；`.test-dist` 另有自己的指纹。长检查按 `AGENTS.md` 后台执行，真实 GPU 工作串行。
 

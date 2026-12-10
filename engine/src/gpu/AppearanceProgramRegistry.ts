@@ -20,6 +20,12 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly hasTranslucency?: boolean;
   readonly ambientFill?: boolean;
   readonly debugView?: boolean;
+  /**
+   * Capture-only (M0 / C0): the env-gi pass also writes each pixel's lighting terms (emit, sun, local incl. folded
+   * rect fill, diffInd, specInd) to a storage buffer. Armed only by the ECP diagnostic capture
+   * (`LightingTermsCapture`); production profiles never set it and compile byte-identical WGSL.
+   */
+  readonly lightingTerms?: boolean;
 }
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */

@@ -46,6 +46,7 @@ import {
 
 import { EcpAuditReadback, ECP_AOV_CHANNELS, ECP_PRODUCT_CATALOG } from "./EcpAuditReadback.js";
 import { armCaptureOverrides, CAPTURE_OVERRIDE_IDS, clearCaptureOverrides } from "./CaptureOverrides.js";
+import { setLightingTermsCapture } from "./LightingTermsCapture.js";
 import { bakeSkyEquirect } from "./SkyEquirectBake.js";
 import { physicalGroundSunIrradiance } from "../render/environment/PhysicalEnvironmentState.js";
 import type { PhysicalEnvironmentRuntime } from "../render/environment/PhysicalEnvironmentRuntime.js";
@@ -2119,6 +2120,11 @@ export class EngineAgentBridge {
       }
       case "clear_capture_overrides": {
         return { ...clearCaptureOverrides(), known: CAPTURE_OVERRIDE_IDS };
+      }
+      case "set_lighting_terms": {
+        // Capture-only (M0 / C0): the deferred env-gi pass also writes per-pixel lighting terms, read back
+        // through capture_aov_float term_* channels from the next rendered frame on.
+        return setLightingTermsCapture(args.on !== false);
       }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);
