@@ -132,3 +132,11 @@ verifies:
 - 反事实一致率：settle 0.89、filter-point 0.72、bias-zero 0.26（静止细物体锯齿另有原因）。
 - 缺口：本台账无逐 pass GPU 耗时；R2a 耗时用 `.local/probe` 计时探针单独测。
 
+## 2026-12-10 · R2a 局部光直接路径阈值 2 → 8
+
+- 改动：`RESTIR_DI_DIRECT_MAX_LIGHTS = 8`；`RendererCore` 预热分桶改用同一常数。typecheck 通过。
+- 耗时（lighting-parity 1080p）：4 盏光 hall 27.6 → 18.7 ms、corridor 26.2 → 18.1 ms；3–8 盏省 5.5–10.0 ms；0–2 盏不变。
+- 画质：局部直接光 / Cycles hall 0.89 → 0.92、corridor 0.90 → 0.94。
+- smoke 门禁 FAIL 项与改前相同、与局部光无关；耗时 250 s > 120 s 预算。
+- 详见[架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §10.4。
+

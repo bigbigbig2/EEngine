@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断已批准（2026-12-10）；R0 归因完成；选型待定
+status: 总体判断已批准（2026-12-10）；R0 归因完成；R2a 完成（局部光直接路径阈值 2 → 8）；选型待定
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -342,6 +342,25 @@ hall 稳态（2400 帧）：容量 262,144；**未诞生（new）150,291**、就
 - R2（局部光）可以先做最小改动：提高 `RESTIR_DI_DIRECT_MAX_LIGHTS` 并实测画质 / 耗时，再看是否需要更大的分档改造。
 - R4（表面缓存）的第一步改为：诞生策略（静止也按需诞生、运动时按预算）+ 减少 void cell；测运动成本与分量对账后，再决定更新速率与反弹射线数要不要动。
 - 文档 / 注释漂移（Q11）已修：`domains/shading.md` 生产主链按源码重写；`GiRenderer`、`gi_surface_cache.ts`、`SssrRuntime`、`GlobalIlluminationSettings` 注释与代码对齐。
+
+### 10.4 R2a：局部光直接路径阈值 2 → 8（2026-12-10，用户批准调整后的路线）
+
+改动：`RESTIR_DI_DIRECT_MAX_LIGHTS` 2 → 8；`RendererCore` 管线预热分桶原来写死 `<= 2` / `> 16`，改为引用同一组常数（不改会预热错管线）。直接路径按像素簇范围逐盏循环，无数量上限，不会丢灯。
+
+测量：lighting-parity，1080p，GTX 1650 Ti，GI `quality`，GPU P50（24 帧）；6 / 8 盏为探针临时加的点光（投影，强度 3）。探针 `.local/probe/r2a-probe.mjs`，数据 `r2a-t2.json` / `r2a-t8.json`。
+
+| 可见局部光 | hall 整帧 阈值 2 → 8（ms） | corridor 整帧 阈值 2 → 8（ms） |
+| ---: | ---: | ---: |
+| 0 / 1 / 2 | 14.6 / 15.8 / 16.8 → 不变（±0.3） | 12.1 / 13.6 / 15.0 → 不变 |
+| 3 | 23.0 → **17.5（−5.5）** | 22.8 → **15.8（−7.1）** |
+| 4（场景原样） | 27.6 → **18.7（−9.0）** | 26.2 → **18.1（−8.2）** |
+| 6 | 30.9 → **20.9（−10.0）** | 27.4 → **20.3（−7.1）** |
+| 8 | 32.6 → **23.2（−9.4）** | 28.1 → **21.9（−6.3）** |
+
+- 直接路径约 1.0 ms / 盏（hall 0.97、corridor 1.07）；ReSTIR Mode B 3 盏起 7.7–9.9 ms，之后约 0.35–0.85 ms / 盏。8 盏时直接路径仍省 6–9 ms；按斜率外推交叉点约 15–20 盏，8 是保守值，没有测更多光。
+- 画质（`component-ledger.mjs --poses hall,corridor`，`.local/diagnostics/ledger-20261210-061926/`）：局部直接光 / Cycles hall 0.89 → **0.92**，corridor 0.90 → **0.94**，更接近真值（直接路径无 ReSTIR 噪声与降噪偏差）。改前数字取自附录 A（同一局部光代码，pose settle 2400）；本次 pose settle 用默认 480，GI 未完全收敛（闭合 1.02–1.04、漂移 1.015–1.02），所以只比较局部光项（direct-only、太阳关闭，与 GI 收敛无关），diffInd / 合计不可比。
+- gi-lab smoke 门禁：FAIL 项与 720p 时相同（`s-redwall-gate` 时域 / 阴影，`pg-l3-sun-shadow-edge` 太阳阴影锯齿），都与局部光无关；1080p 下像素类数值变大属阈值未重标定。门禁耗时 250 s，超出 120 s 预算（1080p 所致，待用户定预算）。
+- 剩余：4 盏光 hall 仍 18.7 ms，超出 16.7 ms；0 盏光底座已有 14.6 ms（其中 GI 4.6 ms），整帧性能缺口主要已不在局部光。直接路径 ~1 ms / 盏在 1080p 下仍偏贵（LTC + 局部 VSM + 接触阴影），列入 R2 后续。
 
 ## 附录 A · 分量对账结果（2026-12-10，`.local/diagnostics/ledger-20261210-022920/`）
 

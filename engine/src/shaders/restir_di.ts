@@ -27,7 +27,11 @@ import {
 } from "./deferred_surface_read.js";
 
 export const RESTIR_DI_NULL_LIGHT = 0xffffffff;
-export const RESTIR_DI_DIRECT_MAX_LIGHTS = 2;
+// Visible local lights at or below this count take the deterministic direct loop (LTC + local shadows, no
+// reservoirs, no denoiser); above it, ReSTIR DI. R2a (2026-12-10, lighting-parity 1080p, GTX 1650 Ti): the
+// direct loop costs ~1 ms per light while ReSTIR Mode B costs 7.7 ms at 3 lights and 15–17 ms at 8, so the
+// crossover is above 8. See docs/design/eengine-lighting-shading-architecture-2026-12.md §10.
+export const RESTIR_DI_DIRECT_MAX_LIGHTS = 8;
 export const RESTIR_DI_MODE_A_MAX_LIGHTS = 16;
 export const RESTIR_DI_INITIAL_CANDIDATES = 16;
 export const RESTIR_DI_MAX_TEMPORAL_M = 20;

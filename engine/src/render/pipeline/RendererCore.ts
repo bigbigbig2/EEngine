@@ -201,6 +201,7 @@ import { vsmSamplingDescriptorCount } from "../vsm/VsmSamplingPublicationPass.js
 import { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
 import { STREAMING_CAMERA_WORDS, STREAMING_CUT_TRANSLATION, STREAMING_CUT_ROTATION, STREAMING_CUT_PROJECTION, streamingCameraState, streamingCameraMotionIntensity, STARTUP_STAGING_BUDGET_MS, MOVING_STAGING_BUDGET_MS, STABLE_STAGING_BUDGET_MS, STREAMING_PUBLICATION_MODELS, createPackedHierarchyView, packedPreviousHzb } from "./StreamingCamera.js";
 import { renderEmptySceneFrame } from "./EmptySceneFrame.js";
+import { RESTIR_DI_DIRECT_MAX_LIGHTS, RESTIR_DI_MODE_A_MAX_LIGHTS } from "../../shaders/restir_di.js";
 
 export interface RendererInitializeOptions {
   vsmResourceBudget?: VsmResourceBudget;
@@ -440,9 +441,9 @@ export class Renderer {
     const localLightModeBucket =
       localLightDemand.localLightCount === 0
         ? "none"
-        : localLightDemand.localLightCount <= 2
+        : localLightDemand.localLightCount <= RESTIR_DI_DIRECT_MAX_LIGHTS
           ? `direct-${Number(localLightDemand.localShadowCasters)}`
-          : localLightDemand.localShadowCasters || localLightDemand.localLightCount > 16
+          : localLightDemand.localShadowCasters || localLightDemand.localLightCount > RESTIR_DI_MODE_A_MAX_LIGHTS
             ? `modeB-${Number(localLightDemand.localShadowCasters)}`
             : "modeA";
     const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasBendSss}/${prepareBendSss}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
