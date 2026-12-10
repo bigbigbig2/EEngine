@@ -161,6 +161,11 @@ export interface NativeSurfaceShaderProfile {
   readonly bootstrap?: boolean;
   /** Hardware forward profile shares eager material/light math without diagnostics. */
   readonly forward?: boolean;
+  /**
+   * Forward only: indirect diffuse / specular read the opaque screen-space GI probes behind the translucent
+   * fragment (bindings NATIVE_FORWARD_GI_BINDINGS) instead of unoccluded sky IBL. Requires `forward`.
+   */
+  readonly forwardGi?: boolean;
   readonly reflections?: SssrProfile;
   readonly compact: boolean;
   readonly unlit: boolean;
@@ -675,6 +680,104 @@ fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: 
 }
 
 export const NATIVE_GI_DIFFUSE_WGSL = nativeGiDiffuseWgsl(false);
+
+/** Forward (Separate Translucency) GI probe bindings in lighting group 1: SH0, SH1 + visibility, meta. */
+export const NATIVE_FORWARD_GI_BINDINGS = Object.freeze([40, 41, 42] as const);
+
+function sliceGiWgsl(source: string, from: string, to: string | null): string {
+  const start = source.indexOf(from);
+  const end = to === null ? source.length : source.indexOf(to, start);
+  if (start < 0 || end < 0) {
+    throw new Error(`nativeGiDiffuseWgsl layout changed: missing "${from}" / "${to}"`);
+  }
+  return source.slice(start, end);
+}
+
+/**
+ * Forward consumer of FrameProgram `indirect-diffuse` for Separate Translucency (2026-12-10 parity P1-4b:
+ * indoor alpha glass was lit by unoccluded sky IBL and read as a bright blue sheet).
+ *
+ * The probes at a translucent fragment's pixel belong to the opaque surface behind it (the fragment is
+ * depth-tested in front of that surface). They are accepted when they are not in front of the fragment; there is
+ * no normal test because the probe hemisphere belongs to the surface behind. This is the best indirect estimate
+ * the frame owns until a translucency lighting volume exists: it carries room occlusion (sky visibility) and the
+ * indoor bounce, but it is evaluated at the background depth, not at the fragment. No accepted probe (sky
+ * behind, GI disabled: 1x1 neutral textures) leaves `valid = 0` and visibility 1, i.e. the previous sky IBL.
+ * Shares the probe ABI, SH-L1 reconstruction and GI specular occlusion with the opaque consumer verbatim.
+ */
+const NATIVE_GI_FORWARD_WGSL = (() => {
+  const source = nativeGiDiffuseWgsl(false);
+  const [sh0, sh1, meta] = NATIVE_FORWARD_GI_BINDINGS;
+  return /* wgsl */ `
+@group(1) @binding(${sh0}) var native_gi_forward_sh0: texture_2d<u32>;
+@group(1) @binding(${sh1}) var native_gi_forward_sh1: texture_2d<u32>;
+@group(1) @binding(${meta}) var native_gi_forward_meta: texture_2d<f32>;
+
+${sliceGiWgsl(source, "struct NativeGiProbe {", "var<private> native_gi_cached_reactive")}
+${sliceGiWgsl(source, "fn native_gi_oct_decode(", "fn native_gi_sample(")}
+fn native_gi_forward_accept(probe_meta: vec4f, view_depth: f32) -> bool {
+  // Valid opaque probe that is not in front of the translucent fragment (a nearer occluder's silhouette probe).
+  return probe_meta.a > 0.0 && probe_meta.b > 0.0 && probe_meta.b >= view_depth * 0.9;
+}
+
+fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
+  var result: NativeGiProbe;
+  result.visibility = vec4f(1.0, 0.0, 0.0, 0.0);
+  result.valid = 0.0;
+  let size = vec2i(textureDimensions(native_gi_forward_meta));
+  let dim = vec2f(f32(shading_view.width), f32(shading_view.height));
+  let is_tile16 = abs(f32(size.x) * 16.0 - dim.x) <= 16.0 && abs(f32(size.y) * 16.0 - dim.y) <= 16.0;
+  let grid = select(
+    (vec2f(pixel) + 0.5) * (vec2f(size) / max(dim, vec2f(1.0))) - 0.5,
+    (vec2f(pixel) - vec2f(8.0)) * (1.0 / 16.0),
+    is_tile16
+  );
+  let base = vec2i(floor(grid));
+  let fraction = grid - floor(grid);
+  var sh_r = vec4f(0.0);
+  var sh_g = vec4f(0.0);
+  var sh_b = vec4f(0.0);
+  var vis = vec4f(0.0);
+  var total = 0.0;
+  // 2x2 bilinear core, then the surrounding 4x4 ring at low weight so silhouettes still find a probe.
+  for (var k = 0u; k < 16u; k++) {
+    let d = vec2i(i32(k & 3u) - 1, i32(k >> 2u) - 1);
+    let at = base + d;
+    if any(at < vec2i(0)) || any(at >= size) {
+      continue;
+    }
+    let core = all(d >= vec2i(0)) && all(d <= vec2i(1));
+    let bilinear = select(1.0 - fraction.x, fraction.x, d.x != 0) * select(1.0 - fraction.y, fraction.y, d.y != 0);
+    let weight = select(0.01, max(bilinear, 0.01), core);
+    if !native_gi_forward_accept(textureLoad(native_gi_forward_meta, at, 0), view_depth) {
+      continue;
+    }
+    let raw1 = textureLoad(native_gi_forward_sh1, at, 0);
+    let sky_conf = unpack2x16float(raw1.z);
+    if sky_conf.y <= 1e-4 {
+      continue;
+    }
+    let raw0 = textureLoad(native_gi_forward_sh0, at, 0);
+    sh_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
+    sh_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
+    sh_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;
+    let react_flags = unpack2x16float(raw1.w);
+    vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
+    total += weight;
+  }
+  if total >= 1e-5 {
+    let inv = 1.0 / total;
+    result.sh_r = sh_r * inv;
+    result.sh_g = sh_g * inv;
+    result.sh_b = sh_b * inv;
+    result.visibility = vis * inv;
+    result.valid = 1.0;
+  }
+  return result;
+}
+
+${sliceGiWgsl(source, "// Environment specular behind GI occlusion", null)}`;
+})();
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
 
 /** Native Surface consumes radiance inputs only. Alpha belongs to the independent
@@ -972,6 +1075,10 @@ export function nativeSurfaceBindingGroups(
     if (profile.finalPixel && profile.globalIllumination) {
       lighting.push(texture(17, "uint"), texture(18, "uint"), texture(19, "unfilterable-float"));
     }
+    if (profile.forward && profile.forwardGi) {
+      const [sh0, sh1, meta] = NATIVE_FORWARD_GI_BINDINGS;
+      lighting.push(texture(sh0, "uint"), texture(sh1, "uint"), texture(meta, "unfilterable-float"));
+    }
   }
   if (profile.unlit && profile.finalPixel) {
     lighting.push({ binding: 2, visibility: COMPUTE, buffer: { type: "storage" } }, uniform(9));
@@ -1241,6 +1348,9 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
     return { lighting: deferredLighting, material: deferredMaterial };
   }
   const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
+  // Forward GI: native_environment takes the GI branch, fed by the forward probe sampler (NATIVE_GI_FORWARD_WGSL).
+  const forwardGi = !!profile.forward && !!profile.forwardGi && !profile.unlit && !gi;
+  const giEnv = gi || forwardGi;
   const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap && profile.surfaceWeather !== false;
   const foliageOptics = !profile.unlit && !profile.forward && !profile.bootstrap && profile.foliageOptics !== false;
   const specAaVarExpr =
@@ -1295,7 +1405,7 @@ ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL : ""}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
-${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
+${gi ? NATIVE_GI_DIFFUSE_WGSL : forwardGi ? NATIVE_GI_FORWARD_WGSL : ""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
@@ -1339,10 +1449,10 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~40.25 m)\n  // back to unobstructed Sky IBL x AO, while keeping <= 34 m indoor rooms 100% protected.\n  let gi_far_fade = smoothstep(34.0, 40.0, view_depth);" : ""}
+  ${giEnv ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~40.25 m)\n  // back to unobstructed Sky IBL x AO, while keeping <= 34 m indoor rooms 100% protected.\n  let gi_far_fade = smoothstep(34.0, 40.0, view_depth);" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
-  let radiance = ${gi ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
+  let radiance = ${giEnv ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
   let spec_dir_albedo = environment_dfg_multi_scatter(dfg, material.specularF0);
   let diffuse_energy = environment_ibl_diffuse_energy(spec_dir_albedo);
@@ -1367,7 +1477,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     coat_response = coat_fresnel;
     let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler,
       reflect(-direction, material.coatNormal), material.coatRoughness);
-    coat_radiance = ${gi ? "mix(native_gi_specular(coat_env, gi_probe, reflect(-direction, material.coatNormal), saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade)" : "coat_env"} * coat_fresnel;
+    coat_radiance = ${giEnv ? "mix(native_gi_specular(coat_env, gi_probe, reflect(-direction, material.coatNormal), saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade)" : "coat_env"} * coat_fresnel;
     coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
   }`
       : `let base_attenuation = 1.0;
@@ -1376,8 +1486,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let coat_specular_ao = 1.0;`
   }
   ${
-    gi
-      ? `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
+    giEnv
+      ? `let gi_contact = ${forwardGi ? "vec3f(1.0)" : "mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)))"};
   let gi_weight = gi.a * (1.0 - gi_far_fade);
   let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
   var diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
@@ -1389,7 +1499,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     // combine view-independent back irradiance with view-dependent reverse-view prefiltered radiance.
     let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);
     ${
-      gi
+      giEnv
         ? `let back_irradiance = mix(back_env * gi_fallback_sky,
       select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI, gi_probe.valid > 0.0), gi_weight);`
         : "let back_irradiance = back_env;"

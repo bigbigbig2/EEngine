@@ -124,7 +124,7 @@ verifies:
 | P1-3 | 地面 / 金属球环境倒影大面积缺失 | floor、hall | `reflections/specular` 屏幕外与粗糙回退能量 | Cycles 中倒影清晰，引擎几乎为零 | 待分量对账 |
 | P1-4 | alpha 玻璃隔断不可见 | hall、glass | 透明层（Separate Translucency / OIT 合成） | Cycles alpha 同语义版本可见 | **已修（2026-12-10）**：开 VSM 时，VSM 透明接收者需求先对透明视图几何做了一次只选择、不路由的遍历，缓存命中后 Separate Translucency 的前向绘制没有被路由分箱，绘制数恒为 0（`ViewGeometryExecution.selectBatches`）；回归 oracle `separate-translucency-vsm` |
 | P1-5 | 门洞上沿与砖墙交界锯齿撕裂 | hall、glass | 未知（几何 / 深度 / 时域其中之一） | 只在引擎中出现 | **已修（2026-12-10）**：示例场景缺陷，不是引擎缺陷：走廊墙 / 天花板与主厅东墙在 x = 6.0 共面 z-fighting；改为端面埋入墙体 |
-| P1-4b | 修复 P1-4 后玻璃偏亮偏蓝、像半不透明蓝板 | hall、glass | 透明层间接光（初判：只有均匀天空环境光，无 GI / 反射） | Cycles 中几乎透明 | **新缺陷（2026-12-10）**，待定位 |
+| P1-4b | 修复 P1-4 后玻璃偏亮偏蓝、像半不透明蓝板 | hall、glass | 透明层间接光 | Cycles 中几乎透明 | **已修（2026-12-10）**：Separate Translucency 前向着色编译时没有 GI，间接漫反射 / 镜面取的是无遮挡天空 IBL，室内玻璃被天空照亮。改为读取玻璃背后不透明表面的屏幕 GI 探针（含天空可见度与室内反弹），无可用探针时退回天空 IBL。已知局限：探针在背景深度处求值，不是玻璃自身位置；OIT 着色仍用天空 IBL |
 | P1-6 | 走廊墙面偏青 | corridor | `local-lights` 或 GI 局部光反弹 | 目视 | 待分量核对 |
 | P1-7 | 绿墙在金属阶梯上的反射偏强 | hall | `reflections/specular` 粗糙度交接 | 目视 | 待核对 |
 

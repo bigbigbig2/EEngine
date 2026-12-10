@@ -55,6 +55,7 @@ import type { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import type { ContactAoPass } from "../ao/ContactAoPass.js";
 import { xeGtaoNoiseIndex } from "../ao/XeGtaoNoise.js";
+import { NATIVE_FORWARD_GI_BINDINGS } from "../../shaders/native/native_surface.js";
 import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
 import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
 import type { VsmAllocatePagesPass } from "../vsm/VsmAllocatePagesPass.js";
@@ -2566,6 +2567,25 @@ function compileSceneGraph(
         resource: { buffer: frame.ambientFillUniform }
       });
     }
+    if (request.hasLit) {
+      // Separate Translucency forward GI (P1-4b): the opaque screen probes, or 1x1 neutral probes (all invalid ->
+      // sky IBL) when GI is off this frame.
+      const [sh0, sh1, meta] = NATIVE_FORWARD_GI_BINDINGS;
+      if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined) {
+        entries.push(
+          { binding: sh0, resource: resolveTextureView(resources.get(giField)) },
+          { binding: sh1, resource: resolveTextureView(resources.get(giVisibility)) },
+          { binding: meta, resource: resolveTextureView(resources.get(giMeta)) }
+        );
+      } else {
+        const neutral = owners.surface.neutralGiEntries;
+        const remap = new Map([[17, sh0], [18, sh1], [19, meta]]);
+        for (const entry of neutral) {
+          const binding = remap.get(entry.binding);
+          if (binding !== undefined) entries.push({ ...entry, binding });
+        }
+      }
+    }
     if (frame.environment) {
       const sampler = owners.transparency.airSampler;
       entries.push(
@@ -2965,6 +2985,9 @@ function compileSceneGraph(
       separateOpaqueInput,
       cameraBuffer,
       sceneDepth,
+      giField,
+      giVisibility,
+      giMeta,
       result.frame.meshletWork.records,
       frameInstancesAfterShadow,
       result.frame.frameGeometry,

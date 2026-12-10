@@ -438,6 +438,8 @@ export function nativeTransparencyDescriptor(
     vsmFilter: isSeparate ? ("point" as const) : profile.vsmFilter,
     physicalSun: profile.physical && !profile.unlit,
     forward: true,
+    // Separate Translucency reads the opaque GI probes behind it (P1-4b); OIT shading keeps sky IBL for now.
+    forwardGi: isSeparate && !profile.unlit,
     clouds: profile.clouds,
     ambientOcclusion: "off" as const,
     reflections: "off" as const,

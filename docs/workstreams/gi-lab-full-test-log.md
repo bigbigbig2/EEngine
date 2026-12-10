@@ -74,3 +74,12 @@ verifies:
 - 修复后 6 机位重跑（`.local/diagnostics/compare-20261209-192413/`，Cycles 全部重渲）：JOD hall 7.65 / floor 7.71 / shafts 8.27 / corridor 7.84 / atrium 8.03 / glass 8.11（基线 7.65/7.73/8.28/7.82/7.92/8.01）；显示自检 6/6 通过（排除透明像素 0–25.5%）。门槛仍全部未过，属预期：这两个缺陷只影响局部。目视：玻璃可见、门洞上沿不再撕裂。
 - **新观察 P1-4b**：引擎玻璃明显偏亮偏蓝（像一块半不透明的蓝板），Cycles 中几乎透明。初判：Separate Translucency 前向着色没有 GI / 反射输入，间接光只有 `separate_translucency_ambient_fill`（均匀天空环境光，无室内遮蔽），室内玻璃被室外天空照亮；从代码看物理太阳项用了 VSM 可见度（未实测）。待定位。
 
+## 2026-12-10 · P1-4b 玻璃偏亮偏蓝
+
+- 定位：lighting-parity glass 机位，按 `PhysicalLightingDiagnostic` 分量截图，玻璃用 alpha = 0 / 0.22 切换（`Mesh` 没有 `visible` 属性，赋值无效，之前的探针对照因此不成立）。玻璃多出的亮度几乎全部在 diffuse-only 分量；直接光约 0（玻璃在阴影里），镜面很小。根因：`nativeTransparencyDescriptor` 的前向着色配置 `finalPixel = false`，`native_environment` 不编译 GI 分支，间接漫反射 = 无遮挡天空辐照度 × 反照率，镜面 = 无遮挡天空反射。最初怀疑的 ambient fill 只是折叠的大面积矩形光，与此无关。
+- 修复：`NativeSurfaceShaderProfile.forwardGi`（仅 Separate Translucency 打开）。`native_environment` 走与不透明相同的 GI 分支（漫反射 GI + `native_gi_specular` 天空可见度遮蔽），探针来自新的前向采样器 `NATIVE_GI_FORWARD_WGSL`：绑定 40/41/42 读本帧屏幕 GI 探针，接受「不在片元前方」的有效探针（不做法线测试，探针属于玻璃背后的表面），2×2 双线性 + 4×4 外圈低权重。探针 ABI、SH-L1 重建、GI 镜面遮蔽直接切自 `nativeGiDiffuseWgsl`，不透明路径生成的着色器不变。GI 关闭时绑定 1×1 中性探针，全部无效，结果等于旧行为（天空 IBL）。
+- 结果（glass 机位，玻璃中央墙面 ROI，显示值）：修复前玻璃处 (33.6, 52.8, 63.1)，修复后 (12.1, 21.6, 13.7)，背景 (5.9, 19.6, 6.0)；蓝色薄板消失，玻璃只留一层与反照率一致的淡灰白薄纱，与 Cycles 观感一致。整体仍比 Cycles 暗，是 P1-1 间接能量不足，不是透明层问题。`?gi=0` 兜底正常。
+- 已知局限：探针在背景深度处求值，悬在房间中央、离背景很远的透明物体会拿到背景处的光照；彻底解决需要透明光照体积（类似 Lumen Translucency Volume），属于新设计，未做。OIT 着色（`transparency_order = "oit"`）仍用天空 IBL。
+- 已跑：engine typecheck、`gpu-oracle separate-translucency(-vsm)`（均为 unlit 玻璃，只证明无回归与 WGSL 可编译）。lit 玻璃的验证靠 lighting-parity 截图与 6 机位对比。
+- 6 机位重跑（`.local/diagnostics/compare-20261210-001512/`，Cycles 命中缓存）：JOD hall 7.70 / floor 7.69 / shafts 8.26 / corridor 7.84 / atrium 8.07 / glass 8.36（上一版 7.65/7.71/8.27/7.84/8.03/8.11）；显示自检 6/6 通过。门槛仍未过。
+
