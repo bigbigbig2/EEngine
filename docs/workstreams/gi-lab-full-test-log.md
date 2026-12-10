@@ -92,6 +92,13 @@ verifies:
 - `ambient_fill.ts` 的折叠矩形光在 direct-only 与 diffuse-only / specular-only 两组模式里都被计入，分量相加会重复一份（lighting-parity 唯一的矩形光是 `areaRole = "direct"`，不受影响）。未改，归入组合层重构。
 - ECP 同帧分量读回（`indirect_diffuse` / `local_direct` / `indirect_specular` / `emissive`）是诊断工具自己重建的另一套合成公式，相加 ≠ 画面（corridor 0.60 vs 0.52），不能当分量基准。
 - 诊断模式切换后残留不随停帧衰减，原因是 GI 收敛慢（不是 TAA）：corridor 停 480 帧时 GI 辐照度 0.580，2000 帧后 0.651；「全光照」先抓、各分量后抓，于是闭合 1.06–1.08、无太阳机位出现 4–6% 假太阳项。每机位收敛 2400 帧后：闭合 0.994–1.014，假太阳项 ≤ 0.7%，结果可信（`.local/diagnostics/ledger-20261210-022920/`）。
-- 对账结论与表格见[光照组合层设计草案](../design/eengine-lighting-composition-2026-12.md) §7：直接光基本对；主厅四机位间接漫反射 0.66–0.80（太阳照亮表面的多次反弹不足），间接镜面 0.49–0.73；新缺陷 P1-8 局部光穿墙（Hall north wall low 7–9×）、P1-9 GI 收敛慢。
-- 设计草案 `docs/design/eengine-lighting-composition-2026-12.md` 已写，待用户批准。
+- 对账结论与表格见[光照与着色架构梳理](../design/eengine-lighting-shading-architecture-2026-12.md) 附录 A：直接光基本对；主厅四机位间接漫反射 0.66–0.80（太阳照亮表面的多次反弹不足），间接镜面 0.49–0.73；新缺陷 P1-8 局部光穿墙（Hall north wall low 7–9×）、P1-9 GI 收敛慢。
+- 设计草案已写（后并入架构梳理文档）。
+
+## 2026-12-10 · 光照 / 着色架构梳理（用户要求先梳理再动手）
+
+- 文档：[eengine-lighting-shading-architecture-2026-12](../design/eengine-lighting-shading-architecture-2026-12.md)（现状 → 问题分级 → 重构范围 → 选型 → 路线 → 待决），组合层草案并入为 §5，对账表为附录 A；原 `eengine-lighting-composition-2026-12.md` 删除。
+- 新证据：lighting-parity 逐 pass 计时（`.local/probe/timing.json`，1080p，GI quality，P50）：整帧 26.4–28.8 ms；`Opaque deferred/ReSTIR DI spatial & shade` 8.6–10.9 ms（场景只有 4 盏局部光），局部光直接光合计 12.4–13.9 ms；GI 4.4–5.4 ms；SSSR 1.2–2.9 ms。局部光成本是当前最大的性能问题，未归因。
+- 表面缓存参数：稳态 `U_CELLS_STEADY = 2048` / 帧、`N_MAX = 32`、每次更新 1 条反弹射线；作为 GI 收敛慢与多次反弹不足的首要怀疑点，未验证（需读活跃 cell 数与样本分布）。
+- ECP `perf capture` 必须在页面内边步进边等（`knobs/sweep.mjs::measureGpu` 写法），直接调用会报 `Capture byte ceiling cannot hold its negotiated frame/sample limits`。
 
