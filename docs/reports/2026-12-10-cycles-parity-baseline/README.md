@@ -119,12 +119,15 @@ verifies:
 
 | # | 现象 | 影响机位 | 怀疑 owner | 依据 | 状态 |
 | --- | --- | --- | --- | --- | --- |
+| P1-1（分量对账细化） | 间接漫反射：主厅四机位 0.66–0.80，几乎全是太阳照亮表面的多次反弹；局部光驱动的 corridor / glass 1.04–1.08 | — | GI 对太阳反弹的能量 | 见[光照组合层设计](../../design/eengine-lighting-composition-2026-12.md) §7 | 2026-12-10 |
 | P1-1 | 间接漫反射能量不足、暖色色溢缺失 | hall、shafts、atrium、floor | `gi/diffuse`（多次弹射、SH-L1 方向带宽、Surface Cache 能量） | 显示亮度 0.71–0.91×；与 gi-lab S4（总亮度 0.86–0.90×、色溢 0.51×）一致 | 待分量对账 |
 | P1-2 | 镜面反射马赛克 / 斑块噪声 | hall、floor、glass | `reflections/specular`（Mirror SDF → Surface Cache 0.25 m 格子、无空间滤波、alpha = 1 覆盖） | 与 gi-lab S2 同形态，统一显示后仍在 | 已定位到代码段 |
 | P1-3 | 地面 / 金属球环境倒影大面积缺失 | floor、hall | `reflections/specular` 屏幕外与粗糙回退能量 | Cycles 中倒影清晰，引擎几乎为零 | 待分量对账 |
 | P1-4 | alpha 玻璃隔断不可见 | hall、glass | 透明层（Separate Translucency / OIT 合成） | Cycles alpha 同语义版本可见 | **已修（2026-12-10）**：开 VSM 时，VSM 透明接收者需求先对透明视图几何做了一次只选择、不路由的遍历，缓存命中后 Separate Translucency 的前向绘制没有被路由分箱，绘制数恒为 0（`ViewGeometryExecution.selectBatches`）；回归 oracle `separate-translucency-vsm` |
 | P1-5 | 门洞上沿与砖墙交界锯齿撕裂 | hall、glass | 未知（几何 / 深度 / 时域其中之一） | 只在引擎中出现 | **已修（2026-12-10）**：示例场景缺陷，不是引擎缺陷：走廊墙 / 天花板与主厅东墙在 x = 6.0 共面 z-fighting；改为端面埋入墙体 |
 | P1-4b | 修复 P1-4 后玻璃偏亮偏蓝、像半不透明蓝板 | hall、glass | 透明层间接光 | Cycles 中几乎透明 | **已修（2026-12-10）**：Separate Translucency 前向着色编译时没有 GI，间接漫反射 / 镜面取的是无遮挡天空 IBL，室内玻璃被天空照亮。改为读取玻璃背后不透明表面的屏幕 GI 探针（含天空可见度与室内反弹），无可用探针时退回天空 IBL。已知局限：探针在背景深度处求值，不是玻璃自身位置；OIT 着色仍用天空 IBL |
+| P1-8 | 局部光穿墙：Hall north wall low 局部光直接光是 Cycles 的 7–9 倍 | floor、shafts | 局部光阴影（local VSM / 接触阴影） | Cycles 那里几乎没有局部光 | **新缺陷（2026-12-10 分量对账）**，待定位 |
+| P1-9 | GI 收敛极慢：corridor 480 → 2400 帧 GI 辐照度 +12%，atrium 2400 帧后仍漂移 9% | 全部 | `gi/*` | — | **新缺陷（2026-12-10）**，待定位 |
 | P1-6 | 走廊墙面偏青 | corridor | `local-lights` 或 GI 局部光反弹 | 目视 | 待分量核对 |
 | P1-7 | 绿墙在金属阶梯上的反射偏强 | hall | `reflections/specular` 粗糙度交接 | 目视 | 待核对 |
 

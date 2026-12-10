@@ -2514,7 +2514,13 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const source = captureLighting
+        // A lighting diagnostic (diffuse-only, direct-only, ...) replaces the lit HDR with one term. Feeding that
+        // back as the previous lit colour would make SSSR and GI screen hits reflect / bounce the isolated term,
+        // so a term would no longer be what it contributes to the full frame (2026-12-10 component ledger:
+        // SSSR -20..-40 % in diagnostic modes). Hold the last full-lighting capture instead.
+        const lightingDiagnostic =
+          (frame.view.environment.scene.physical_environment.lightingDiagnostic ?? "all") !== "all";
+        const source = captureLighting && !lightingDiagnostic
           ? {
               litColor: texture(nativeHdr),
               depth: texture(sceneDepth),
@@ -2526,7 +2532,7 @@ function compileSceneGraph(
           viewFrameIndex: frame.frameIndex,
           viewProjection: frame.view.camera.viewProjectionMatrix,
           source,
-          hold: hdrOverwrittenByDebug
+          hold: hdrOverwrittenByDebug || lightingDiagnostic
         });
       })
     );

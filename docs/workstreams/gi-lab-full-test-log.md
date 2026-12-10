@@ -83,3 +83,15 @@ verifies:
 - 已跑：engine typecheck、`gpu-oracle separate-translucency(-vsm)`（均为 unlit 玻璃，只证明无回归与 WGSL 可编译）。lit 玻璃的验证靠 lighting-parity 截图与 6 机位对比。
 - 6 机位重跑（`.local/diagnostics/compare-20261210-001512/`，Cycles 命中缓存）：JOD hall 7.70 / floor 7.69 / shafts 8.26 / corridor 7.84 / atrium 8.07 / glass 8.36（上一版 7.65/7.71/8.27/7.84/8.03/8.11）；显示自检 6/6 通过。门槛仍未过。
 
+## 2026-12-10 · 分量对账工具与诊断模式可信度
+
+- 新工具：`tools/diagnostics/component-ledger.mjs` + `component-ledger.py`，Cycles 局部光直接光阶段 `oracles/t1-cycles/render_components.py`（复用 render.py 的场景构建，写入 T1 缓存目录的 `components/`，不改 render.py，主渲染缓存保持有效；每机位约 21 s）。五项：太阳直接光、局部光直接光、间接漫反射、间接镜面、自发光。引擎侧用 `PhysicalLightingDiagnostic` 模式 + 开 / 关太阳；Cycles 侧用 main / sun / local 三阶段 pass 组合；按 CPU 光栅化的导出网格做逐物体拆分；报告 `report.html`。
+- **诊断模式反馈污染（已修）**：GI 屏幕命中与 SSSR 读的「上一帧光照」就是当前输出，诊断模式下变成只含一项的诊断图。实测 hall SSSR 在 specular-only 下 0.0170 → 0.0099（−42%）。修复：诊断模式期间 `GI/capture previous lit color` 保持上一帧全光照（`FrameProgramLowering.ts`）。复测 SSSR 在各模式下 0.0170–0.0171，不再变化。
+- **GI 收敛极慢（新缺陷，待查）**：corridor 停 480 帧后 GI 辐照度 0.580，再 2000 帧涨到 0.651（+12%），画面「全光照」+5%。对比 / 对账在 160–480 帧取图会系统性低估间接光；P1-1「间接能量不足」的一部分可能是没收敛，而不是能量真的不够。对账改为每机位收敛 2400 帧。
+- 诊断模式切换后的瞬态：corridor 从 all 切到 direct-only 后 48 帧仍有约 9% 残留（0.291 → 0.266），曾被误读为「无太阳机位的太阳项」。对账每个模式改为停 200 帧。
+- `ambient_fill.ts` 的折叠矩形光在 direct-only 与 diffuse-only / specular-only 两组模式里都被计入，分量相加会重复一份（lighting-parity 唯一的矩形光是 `areaRole = "direct"`，不受影响）。未改，归入组合层重构。
+- ECP 同帧分量读回（`indirect_diffuse` / `local_direct` / `indirect_specular` / `emissive`）是诊断工具自己重建的另一套合成公式，相加 ≠ 画面（corridor 0.60 vs 0.52），不能当分量基准。
+- 诊断模式切换后残留不随停帧衰减，原因是 GI 收敛慢（不是 TAA）：corridor 停 480 帧时 GI 辐照度 0.580，2000 帧后 0.651；「全光照」先抓、各分量后抓，于是闭合 1.06–1.08、无太阳机位出现 4–6% 假太阳项。每机位收敛 2400 帧后：闭合 0.994–1.014，假太阳项 ≤ 0.7%，结果可信（`.local/diagnostics/ledger-20261210-022920/`）。
+- 对账结论与表格见[光照组合层设计草案](../design/eengine-lighting-composition-2026-12.md) §7：直接光基本对；主厅四机位间接漫反射 0.66–0.80（太阳照亮表面的多次反弹不足），间接镜面 0.49–0.73；新缺陷 P1-8 局部光穿墙（Hall north wall low 7–9×）、P1-9 GI 收敛慢。
+- 设计草案 `docs/design/eengine-lighting-composition-2026-12.md` 已写，待用户批准。
+
