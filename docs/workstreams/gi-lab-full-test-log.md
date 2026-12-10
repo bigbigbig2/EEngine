@@ -114,3 +114,21 @@ verifies:
 - Q11 文档 / 注释漂移已修（只改注释与 `domains/shading.md`，typecheck 通过）。
 - 详细表格见[架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §10。
 
+## 2026-12-10 · gi-lab 1080p 全量基线（R2a / R4a 改动前对照）
+
+- 条件：`aafec654`，工作区干净，1920×1080，`pg-seed-gi-lab` 37 个位姿定义 → 62 次抓取（运动位姿含 settled），wall 57 min（静态约 16–20 s / 个；8 个 T1 Cycles 全部重渲，cached 0）。目录 `.local/diagnostics/pg-seed-gi-lab-20261210-050554/`（`ledger.json`、`report.html`）。
+- 有效性：控制台 / GPU 错误 0；重组门 62 / 62；T1 往返一致性 ≥ 0.9996、太阳一致 1.00；时域零误报基线 16 / 17 干净。
+- 种子缺陷全部检出（阈值仍为 draft）：
+
+| 编号 | 检出 | 量级 | 主 owner |
+| --- | --- | --- | --- |
+| S4 暗部发死 | 5 / 8 T1 位姿 | 暗洞连通块最大 400,572 px（t1-specular） | `gi/diffuse` 2.34M px，`reflections/specular` 0.39M px |
+| S3 漏光亮斑 | 6 / 8 T1 位姿 | t1-thinwall 550,074 px，其余 254–14,139 px | `gi/diffuse` 1.07M px |
+| S5 运动拖影 | 15 / 15 运动位姿（settled 全 PASS） | s-hall-to-gallery@f60 误差面积 31.3% | `gi/diffuse-lag` 511k，`reflections/specular-lag` 447k，`direct-lag` 126k，TAA 历史 261 px |
+| S1 阴影 | 跨区扫掠、转身、切镜 | 偏移 P99 最大 11.2 px，锯齿 4.7 px | `vsm/coarse-fallback`；静止细物体 `vsm/depth-content` |
+| S2 马赛克 | t1-specular、t1-specular-floor | blockTiles 7 / 12 | `reflections/specular` |
+
+- 其他：cornell 静止闪烁 8.1% 像素（720p 时 6%）；切镜 48 帧内不收敛，期间 80% 阴影边缘落在粗糙回退页；shutter-near 静止阴影边缘丢失 9.8%（`vsm/depth-content`）。t1-alcove、t1-pillars-root 全 PASS。
+- 反事实一致率：settle 0.89、filter-point 0.72、bias-zero 0.26（静止细物体锯齿另有原因）。
+- 缺口：本台账无逐 pass GPU 耗时；R2a 耗时用 `.local/probe` 计时探针单独测。
+
