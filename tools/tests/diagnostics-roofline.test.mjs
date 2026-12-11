@@ -1,0 +1,212 @@
+// Self-calibration & contract tests for the Automated Hardware Roofline (T_floor, eta) & Lifecycle Gate:
+// - Reference GPU physical constants match `docs/performance/README.md` §2.2 to 4 decimal places
+// - P1 Steady Roofline (rejects missing timestamp-query; scales internal vs output scopes under FSR3; ranks wasteMs)
+// - P2 Dynamic/Streaming Tail-Spike Gate (no fixed 16.67 ms cap; catches 75-824 ms VSM/streaming spikes)
+// - P4 Anchor A5 (`0 Pass / 0 B` when disabled)
+// - Break-Even Cost Card (`0% / 50% / 100%` hit-rate gate)
+// - Serial 4-Leg `A1 -> B1 -> B2 -> A2` ABBA thermal-drift cancellation & >5% drift invalidation
+// - End-to-end `roofline-ledger.mjs offline` CLI report generation
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  GPU_PROFILES,
+  buildViewportContext,
+  computeScopeRoofline,
+  evaluateAbba,
+  evaluateBreakEvenCard,
+  evaluateSteadyRoofline,
+  evaluateTailSpikes,
+  evaluateZeroWhenOff,
+  resolveGpuProfile
+} from "../diagnostics/lib/roofline-model.mjs";
+import { parseRooflineArgs } from "../diagnostics/roofline-ledger.mjs";
+
+test("GPU reference profiles reproduce docs/performance/README.md §2.2 physical 1080p bandwidth floors", () => {
+  const px1080 = 1920 * 1080;
+  const rgba16fBytes = px1080 * 8; // 16,588,800 B
+
+  const g1650 = resolveGpuProfile("NVIDIA GeForce GTX 1650 Ti");
+  assert.equal(g1650.id, "gtx-1650-ti");
+  const single1650Ms = (rgba16fBytes / (g1650.bandwidthGBps * 1e9)) * 1e3;
+  assert.equal(+single1650Ms.toFixed(4), 0.0864);
+  assert.equal(+(single1650Ms * 2).toFixed(4), 0.1728);
+
+  const g2060s = resolveGpuProfile("RTX 2060 SUPER");
+  assert.equal(g2060s.id, "rtx-2060-super");
+  const single2060Ms = (rgba16fBytes / (g2060s.bandwidthGBps * 1e9)) * 1e3;
+  assert.equal(+single2060Ms.toFixed(4), 0.0370);
+  assert.equal(+(single2060Ms * 2).toFixed(4), 0.0741);
+});
+
+test("computeScopeRoofline: internal-res scopes scale with FSR3 renderScale while Present stays at display output", () => {
+  const gpu = GPU_PROFILES["gtx-1650-ti"];
+  const ctxNative = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0 });
+  const ctxFsr3 = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 0.67 });
+
+  const presentNative = computeScopeRoofline({ owner: "SurfacePresentPass", name: "SurfacePresentPass/addToGraph/render-1", p50Ms: 0.35 }, gpu, ctxNative);
+  const presentFsr3 = computeScopeRoofline({ owner: "SurfacePresentPass", name: "SurfacePresentPass/addToGraph/render-1", p50Ms: 0.35 }, gpu, ctxFsr3);
+  assert.equal(presentNative.tFloorMs, presentFsr3.tFloorMs, "Present pass operates on display pixels regardless of internal scale");
+  assert.equal(presentNative.bottleneck, "Bandwidth-bound");
+  assert.ok(presentNative.eta > 0.35 && presentNative.eta < 0.45);
+
+  const defNative = computeScopeRoofline({ owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", p50Ms: 1.6 }, gpu, ctxNative);
+  const defFsr3 = computeScopeRoofline({ owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", p50Ms: 0.8 }, gpu, ctxFsr3);
+  const ratio = defFsr3.tFloorMs / defNative.tFloorMs;
+  assert.ok(Math.abs(ratio - 0.67 * 0.67) < 0.02, `internal floor ratio ${ratio} should track renderScale^2`);
+});
+
+test("P1 evaluateSteadyRoofline: rejects missing timestamp-query; passes healthy frame; flags low-eta debt & dead resources", () => {
+  const noTs = evaluateSteadyRoofline({
+    capture: { hasTimestampQuery: false, gpuCommandMs: { p50: 10 }, gpuProductionUnionMs: { p50: 9.5 } },
+    gpuProfile: "gtx-1650-ti"
+  });
+  assert.equal(noTs.status, "INVALID");
+
+  const healthyCapture = {
+    hasTimestampQuery: true,
+    gpuCommandMs: { p50: 2.1, p95: 2.3, p99: 2.4, max: 2.6 },
+    gpuProductionUnionMs: { p50: 1.95 },
+    gpuUnattributedMs: { p50: 0.15 },
+    topScopes: [
+      { owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", p50Ms: 1.45, p95Ms: 1.55 },
+      { owner: "SurfacePresentPass", name: "SurfacePresentPass/addToGraph/render-1", p50Ms: 0.36, p95Ms: 0.39 },
+      { owner: "HierarchicalZBuffer", name: "HierarchicalZBuffer/build/compute-1", p50Ms: 0.14, p95Ms: 0.16 }
+    ]
+  };
+  const fgClean = {
+    available: true,
+    summary: { livePassCount: 18, culledPassCount: 4, deadOrSingleUseResourceCount: 0, historyStormCount: 0 }
+  };
+  const ok = evaluateSteadyRoofline({ capture: healthyCapture, frameGraph: fgClean, gpuProfile: "gtx-1650-ti", thresholds: { maxLivePasses: 20 } });
+  assert.equal(ok.status, "PASS");
+  assert.equal(ok.debtScopes.length, 0);
+
+  // Inject severe Roofline bloat on Present (3.2 ms vs ~0.13 ms physical floor -> eta ~ 4.1 % < 15 %)
+  const bloated = structuredClone(healthyCapture);
+  bloated.topScopes[1].p50Ms = 3.2;
+  const bad = evaluateSteadyRoofline({ capture: bloated, frameGraph: fgClean, gpuProfile: "gtx-1650-ti" });
+  assert.equal(bad.status, "FAIL");
+  assert.equal(bad.debtScopes.length, 1);
+  assert.ok(bad.debtScopes[0].key.includes("SurfacePresentPass"));
+  assert.equal(bad.scopes[0].key, bad.debtScopes[0].key, "scopes are ranked by recoverable wasteMs");
+});
+
+test("P2 evaluateTailSpikes: abolishes 16.67 ms fixed cap while catching catastrophic VSM/streaming frame spikes", () => {
+  // Heavy 22 ms scene with tight frame-pacing (no spikes) MUST PASS (no 16.67 ms ceiling!).
+  const heavySmooth = evaluateTailSpikes({ count: 120, p50: 22.0, p95: 24.1, p99: 25.0, max: 26.5 });
+  assert.equal(heavySmooth.status, "PASS");
+
+  // Fast 11 ms scene with M8-style 92 ms VSM invalidation spike MUST FAIL.
+  const spiked = evaluateTailSpikes({ count: 120, p50: 11.2, p95: 78.4, p99: 92.1, max: 106.5 });
+  assert.equal(spiked.status, "FAIL");
+  assert.equal(spiked.checks.maxRatioOk, false);
+  assert.equal(spiked.checks.spikeExcessOk, false);
+});
+
+test("P4 evaluateZeroWhenOff: enforces strict 0 Pass / 0 B on disabled subsystems", () => {
+  const cleanFg = { available: true, passes: [{ name: "SurfacePresentPass/addToGraph/render-1", owner: "SurfacePresentPass", culled: false }] };
+  const cleanMem = { topOwners: [{ owner: "NativeTaaRuntime", bytes: 16588800 }] };
+  assert.equal(evaluateZeroWhenOff({ feature: "ao", frameGraph: cleanFg, memoryAudit: cleanMem }).status, "PASS");
+
+  const leakyFg = {
+    available: true,
+    passes: [
+      ...cleanFg.passes,
+      { name: "XeGTAO/Temporal scalar", owner: "XeGtaoTemporal", culled: false }
+    ]
+  };
+  const leakyMem = { topOwners: [...cleanMem.topOwners, { owner: "XeGtaoTemporal", bytes: 4194304 }] };
+  const fail = evaluateZeroWhenOff({ feature: "ao", frameGraph: leakyFg, memoryAudit: leakyMem });
+  assert.equal(fail.status, "FAIL");
+  assert.equal(fail.residualPassCount, 1);
+  assert.equal(fail.residualBytes, 4194304);
+});
+
+test("Break-Even Cost Card: enforces 0 / 50 / 100 % hit-rate payback gate", () => {
+  const loseAlways = evaluateBreakEvenCard({ addFixedMs: 0.4, deleteMaxMs: 0.25 });
+  assert.equal(loseAlways.status, "REJECT");
+
+  const highHitNeeded = evaluateBreakEvenCard({ addFixedMs: 0.35, deleteMaxMs: 0.5, maxBreakEvenHitRate: 0.5 });
+  assert.equal(highHitNeeded.status, "REJECT"); // needs 70 % hit rate > 50 % cap
+  assert.equal(highHitNeeded.breakEvenHitRate, 0.7);
+
+  const winner = evaluateBreakEvenCard({ addFixedMs: 0.15, deleteMaxMs: 0.6, maxBreakEvenHitRate: 0.5 });
+  assert.equal(winner.status, "PASS"); // breaks even at 25 % hit rate, saves 0.15 ms @ 50 %, 0.45 ms @ 100 %
+  assert.equal(winner.breakEvenHitRate, 0.25);
+});
+
+test("Serial 4-Leg ABBA: cancels linear thermal drift and invalidates > 5 % drift", () => {
+  const leg = (p50, s1) => ({
+    hasTimestampQuery: true,
+    gpuProductionUnionMs: { p50 },
+    topScopes: [{ owner: "SssrRuntime", name: "SssrRuntime/dispatch/compute-1", p50Ms: s1 }]
+  });
+  // Linear +0.2 ms thermal warm-up across A1->B1->B2->A2: true B improvement is -1.50 ms (-10 %).
+  const valid = evaluateAbba({
+    A1: leg(14.9, 2.4),
+    B1: leg(13.47, 0.97),
+    B2: leg(13.53, 1.03),
+    A2: leg(15.1, 2.6)
+  });
+  assert.equal(valid.status, "PASS");
+  assert.equal(valid.aMeanMs, 15.0);
+  assert.equal(valid.bMeanMs, 13.5);
+  assert.equal(valid.deltaMs, -1.5);
+  assert.equal(valid.deltaPct, -10.0);
+  assert.equal(valid.scopeDeltas[0].deltaMs, -1.5);
+
+  // 8 % thermal throttle spike between A1 and A2 -> INVALID
+  const drifted = evaluateAbba({
+    A1: leg(15.0, 2.5),
+    B1: leg(14.0, 1.5),
+    B2: leg(14.1, 1.6),
+    A2: leg(16.3, 2.8)
+  });
+  assert.equal(drifted.status, "INVALID");
+  assert.ok(drifted.aDriftPct > 5);
+});
+
+test("roofline-ledger.mjs CLI: argument parsing & offline JSON->HTML report pipeline", () => {
+  const args = parseRooflineArgs(["abba", "--a-override", "revert.m5-ao", "--pose", "atrium", "--frames", "64"]);
+  assert.equal(args.mode, "abba");
+  assert.deepEqual(args.aOverride, ["revert.m5-ao"]);
+  assert.equal(args.pose, "atrium");
+
+  const tmp = mkdtempSync(join(tmpdir(), "eengine-roofline-"));
+  try {
+    const inFile = join(tmp, "sample-capture.json");
+    writeFileSync(inFile, JSON.stringify({
+      pose: "hall",
+      viewport: [1920, 1080],
+      renderScale: 1.0,
+      capture: {
+        hasTimestampQuery: true,
+        gpuCommandMs: { p50: 1.9, p95: 2.0, p99: 2.1, max: 2.2 },
+        gpuProductionUnionMs: { p50: 1.8 },
+        gpuUnattributedMs: { p50: 0.1 },
+        topScopes: [
+          { owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", p50Ms: 1.42, p95Ms: 1.5 },
+          { owner: "SurfacePresentPass", name: "SurfacePresentPass/addToGraph/render-1", p50Ms: 0.34, p95Ms: 0.37 }
+        ]
+      },
+      frameGraph: { available: true, summary: { livePassCount: 19, culledPassCount: 5, deadOrSingleUseResourceCount: 0, historyStormCount: 0 } }
+    }));
+
+    const script = resolve(import.meta.dirname, "../diagnostics/roofline-ledger.mjs");
+    const r = spawnSync(process.execPath, [script, "offline", inFile, "--gpu", "gtx-1650-ti"], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    const done = JSON.parse(r.stdout.trim().split(/\r?\n/).at(-1));
+    assert.equal(done.status, "PASS");
+    assert.ok(existsSync(done.report));
+    const html = readFileSync(done.report, "utf8");
+    assert.ok(html.includes("Opaque deferred/GI &amp; environment"));
+    // Clean up generated output directory inside .local/diagnostics so test leaves zero clutter
+    rmSync(done.out, { recursive: true, force: true });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

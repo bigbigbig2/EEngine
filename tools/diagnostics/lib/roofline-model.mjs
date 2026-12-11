@@ -1,0 +1,801 @@
+// Physical Hardware Roofline (T_floor, eta), P1-P4 lifecycle gates, Break-Even Cost Card, and Serial 4-Leg ABBA math.
+// Codifies `docs/performance/README.md` into deterministic, unit-tested executable rules with zero fixed-FPS caps.
+
+/** Reference GPU physical peak specifications (`docs/performance/README.md` §2.2). */
+export const GPU_PROFILES = Object.freeze({
+  "gtx-1650-ti": Object.freeze({
+    id: "gtx-1650-ti",
+    name: "NVIDIA GeForce GTX 1650 Ti Mobile",
+    arch: "Turing TU117 (16 SMs, 1024 CUDA Cores)",
+    vramMiB: 4096,
+    bandwidthGBps: 192.0, // 192.0 * 10^9 B/s -> 1080p rgba16float (16.5888 MB) single-trip = 0.0864 ms
+    fp32Tflops: 3.072,
+    fp16Tflops: 6.144,
+    texGtexelsPs: 96.0
+  }),
+  "rtx-2060-super": Object.freeze({
+    id: "rtx-2060-super",
+    name: "NVIDIA GeForce RTX 2060 SUPER",
+    arch: "Turing TU106 (34 SMs, 2176 CUDA Cores)",
+    vramMiB: 8192,
+    bandwidthGBps: 448.0, // 448.0 * 10^9 B/s -> 1080p rgba16float (16.5888 MB) single-trip = 0.03703 ms
+    fp32Tflops: 7.181,
+    fp16Tflops: 14.362,
+    texGtexelsPs: 224.0
+  })
+});
+
+export function resolveGpuProfile(hint = null) {
+  if (hint && typeof hint === "object" && typeof hint.bandwidthGBps === "number") {
+    return {
+      id: hint.id ?? "custom",
+      name: hint.name ?? "Custom GPU",
+      arch: hint.arch ?? "Custom",
+      vramMiB: hint.vramMiB ?? 4096,
+      bandwidthGBps: hint.bandwidthGBps,
+      fp32Tflops: hint.fp32Tflops ?? 4.0,
+      fp16Tflops: hint.fp16Tflops ?? (hint.fp32Tflops ?? 4.0) * 2,
+      texGtexelsPs: hint.texGtexelsPs ?? 120.0
+    };
+  }
+  const s = String(hint ?? "").toLowerCase();
+  if (s.includes("2060")) return GPU_PROFILES["rtx-2060-super"];
+  if (s.includes("1650") || !s) return GPU_PROFILES["gtx-1650-ti"];
+  if (GPU_PROFILES[s]) return GPU_PROFILES[s];
+  return GPU_PROFILES["gtx-1650-ti"];
+}
+
+/**
+ * Physical minimum DRAM byte & ALU/TEX workload estimators for canonical EEngine GPU production scopes.
+ * Each rule returns `{ readBytes, writeBytes, flops, texels, activeElements, unit, note }` given viewport context:
+ *   ctx = { outputWidth, outputHeight, renderScale, activeCacheCells, skyPixelFraction }
+ * Notice: estimates represent the algorithmic *minimum necessary* cold DRAM/L2-miss traffic & arithmetic so `eta`
+ * (`T_floor / T_measured`) genuinely measures proximity to the hardware ceiling (never inflated to hide waste).
+ */
+export function buildViewportContext({
+  outputWidth = 1920,
+  outputHeight = 1080,
+  renderScale = 1.0,
+  activeCacheCells = 16384,
+  skyPixelFraction = 0.15
+} = {}) {
+  const internalWidth = Math.max(1, Math.round(outputWidth * renderScale));
+  const internalHeight = Math.max(1, Math.round(outputHeight * renderScale));
+  const outputPixels = outputWidth * outputHeight;
+  const internalPixels = internalWidth * internalHeight;
+  const halfPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2);
+  const quarterPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2); // 1/2 x 1/2 = 1/4 area
+  const probeCount = Math.ceil(internalWidth / 8) * Math.ceil(internalHeight / 8);
+  return {
+    outputWidth,
+    outputHeight,
+    renderScale,
+    internalWidth,
+    internalHeight,
+    outputPixels,
+    internalPixels,
+    halfPixels,
+    quarterPixels,
+    probeCount,
+    activeCacheCells,
+    skyPixelFraction
+  };
+}
+
+const RULES = [
+  {
+    match: (k) => k.includes("SurfacePresentPass/"),
+    eval: (c) => ({
+      activeElements: c.outputPixels,
+      unit: "output-px",
+      readBytes: c.outputPixels * 8 + 32 * 32 * 32 * 4, // linear HDR rgba16float + 32^3 SDR LUT
+      writeBytes: c.outputPixels * 4, // swapchain bgra8unorm
+      flops: c.outputPixels * 56, // exposure + Rec.709->2020 + RCAS + LogC + trilinear LUT
+      texels: c.outputPixels * 2,
+      note: "HDR rgba16f read -> grade/RCAS/3D-LUT -> SDR bgra8 write"
+    })
+  },
+  {
+    match: (k) => k.includes("NativeTaa/reconstruct"),
+    eval: (c) => ({
+      activeElements: c.outputPixels,
+      unit: "output-px",
+      readBytes: c.internalPixels * (8 + 4 + 4) + c.outputPixels * 8, // cur HDR + vel + depth + prev history
+      writeBytes: c.outputPixels * (8 + 8), // new history + resolved HDR
+      flops: c.outputPixels * 110,
+      texels: c.outputPixels * 6,
+      note: "TAA neighborhood clamp + bicubic/Catmull-Rom history reprojection"
+    })
+  },
+  {
+    match: (k) => k.includes("Temporal/NativeTSR prepare"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (8 + 4 + 4), // cur HDR + depth + velocity
+      writeBytes: c.internalPixels * 8, // prepared luma / disocclusion / lock masks
+      flops: c.internalPixels * 64,
+      texels: c.internalPixels * 3,
+      note: "FSR3/TSR internal-res depth/velocity/luma preparation"
+    })
+  },
+  {
+    match: (k) => k.includes("Temporal/NativeTSR accumulate"),
+    eval: (c) => ({
+      activeElements: c.outputPixels,
+      unit: "output-px",
+      readBytes: c.internalPixels * 16 + c.outputPixels * 12, // prepared internal + prev output history/locks
+      writeBytes: c.outputPixels * 16, // updated history + upscaled output HDR
+      flops: c.outputPixels * 160,
+      texels: c.outputPixels * 7,
+      note: "FSR3/TSR Lanczos upsampling + temporal accumulation"
+    })
+  },
+  {
+    match: (k) => k.includes("Opaque deferred/sun shadow mask"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (4 + 4 + 4), // depth + geo/shading normal + VSM page/texel footprint
+      writeBytes: c.internalPixels * 1, // r8unorm sun shadow mask
+      flops: c.internalPixels * 72,
+      texels: c.internalPixels * 5,
+      note: "VSM clipmap lookup + PCF / Bend contact shadow mask"
+    })
+  },
+  {
+    match: (k) => k.includes("Opaque deferred/GI half-res resolve"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 24 + c.probeCount * 40, // depth/normal + screen-probe SH0/SH1/meta
+      writeBytes: c.quarterPixels * 12, // half-res diffuse irradiance + skyVis/AO
+      flops: c.quarterPixels * 128,
+      texels: c.quarterPixels * 5,
+      note: "Half-res bilateral screen-probe SH-L1 interpolation"
+    })
+  },
+  {
+    match: (k) => k.includes("Opaque deferred/GI & environment"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 22 + c.quarterPixels * 16, // Split-MRT G-Buffer + depth + shadow + AO + half-res GI/SSSR
+      writeBytes: c.internalPixels * 8, // lit HDR rgba16float
+      flops: c.internalPixels * 180,
+      texels: c.internalPixels * 6,
+      note: "Full-screen deferred BSDF sun + GI + SSSR/IBL composition"
+    })
+  },
+  {
+    match: (k) => k.includes("Opaque deferred/local lights & VSM"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 24, // G-Buffer + depth + clustered/tiled light list + local VSM
+      writeBytes: c.internalPixels * 8, // HDR additive RMW (read counted in readBytes)
+      flops: c.internalPixels * 210,
+      texels: c.internalPixels * 4,
+      note: "Deferred local lights + local VSM shadow evaluation"
+    })
+  },
+  {
+    match: (k) => k.includes("ContactAO/horizon"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (4 + 4), // reverse-Z depth + packed G-Buffer normal
+      writeBytes: c.internalPixels * 1, // r8unorm contact AO
+      flops: c.internalPixels * 192,
+      texels: c.internalPixels * 10,
+      note: "Single-pass horizon contact AO + LDS bilateral filter"
+    })
+  },
+  {
+    match: (k) => k.includes("XeGTAO/prefilter") || k.includes("XeGtaoPreparationPass"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 4,
+      writeBytes: Math.round(c.internalPixels * 4 * 1.333),
+      flops: c.internalPixels * 24,
+      texels: c.internalPixels * 2,
+      note: "XeGTAO view-depth mip pyramid build"
+    })
+  },
+  {
+    match: (k) => k.includes("XeGTAO/Main") || k.includes("XeGtaoMainPass"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 8,
+      writeBytes: c.internalPixels * 2, // raw AO + edge guide
+      flops: c.internalPixels * 240,
+      texels: c.internalPixels * 14,
+      note: "XeGTAO slice/horizon integral"
+    })
+  },
+  {
+    match: (k) => k.includes("XeGTAO/Filter") || k.includes("XeGTAO/Resolve") || k.includes("XeGtaoFilterPass"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 2,
+      writeBytes: c.internalPixels * 1,
+      flops: c.internalPixels * 48,
+      texels: c.internalPixels * 5,
+      note: "XeGTAO edge-preserving spatial denoise"
+    })
+  },
+  {
+    match: (k) => k.includes("XeGTAO/Temporal"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (1 + 4 + 4 + 2), // cur AO + depth + vel + prev AO/history
+      writeBytes: c.internalPixels * 2,
+      flops: c.internalPixels * 40,
+      texels: c.internalPixels * 3,
+      note: "XeGTAO temporal accumulation"
+    })
+  },
+  {
+    match: (k) => k.includes("SssrRuntime/dispatch/compute-1"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * (12 + 16), // HZB mips + normal/roughness + prev lit HDR hits
+      writeBytes: c.quarterPixels * 8, // raw specular hit radiance + hit mask
+      flops: c.quarterPixels * 360,
+      texels: c.quarterPixels * 18,
+      note: "SSSR hierarchical screen-space ray march"
+    })
+  },
+  {
+    match: (k) => k.includes("SssrRuntime/dispatchCommon/compute-2"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 20, // raw hit + prev history + velocity + roughness
+      writeBytes: c.quarterPixels * 16, // temporal history + resolved specular
+      flops: c.quarterPixels * 140,
+      texels: c.quarterPixels * 5,
+      note: "SSSR temporal-spatial reuse & variance clamp"
+    })
+  },
+  {
+    match: (k) => k.includes("HierarchicalZBuffer/build"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 4,
+      writeBytes: Math.round(c.internalPixels * 4 * 0.334),
+      flops: c.internalPixels * 8,
+      texels: c.internalPixels,
+      note: "Single-pass SPD reverse-Z HZB mip pyramid"
+    })
+  },
+  {
+    match: (k) => k.includes("Geometry/2B Depth+ID prepass") || k.includes("NativeVisibilityPass"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 4, // vertex/index cluster stream lower bound
+      writeBytes: c.internalPixels * (8 + 4), // rg32uint visibility + depth32float
+      flops: c.internalPixels * 64,
+      texels: 0,
+      note: "Visibility buffer (rg32uint) + Reverse-Z depth raster"
+    })
+  },
+  {
+    match: (k) => k.includes("NativeExecutionBins/"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 8, // rg32uint visibility key
+      writeBytes: Math.round(c.internalPixels * 4.25), // compact material tile lists + indirect args
+      flops: c.internalPixels * 24,
+      texels: 0,
+      note: "Material tile classification & bin compaction"
+    })
+  },
+  {
+    match: (k) => k.includes("NativeSurface/") || k.includes("Geometry/2B Fast HW MRT") || k.includes("Geometry/2B Extended HW MRT"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 12, // visibility/cluster attributes + BCn VT texels
+      writeBytes: c.internalPixels * 16, // compact Split-MRT G-Buffer
+      flops: c.internalPixels * 140,
+      texels: c.internalPixels * 4,
+      note: "Split-MRT surface shading & G-Buffer pack"
+    })
+  },
+  {
+    match: (k) => k.includes("Environment/Sky-Only Early-Z"),
+    eval: (c) => {
+      const skyPx = Math.round(c.internalPixels * c.skyPixelFraction);
+      return {
+        activeElements: skyPx,
+        unit: "sky-px",
+        readBytes: c.internalPixels * 4 + skyPx * 4, // Early-Z depth check + SkyView LUT
+        writeBytes: skyPx * 8,
+        flops: skyPx * 48,
+        texels: skyPx * 2,
+        note: "Early-Z sky-only physical atmosphere resolve"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("GI/screen march"),
+    eval: (c) => {
+      const rays = c.probeCount * 64; // 8x8 oct rays per screen probe
+      return {
+        activeElements: rays,
+        unit: "probe-rays",
+        readBytes: c.probeCount * 32 + rays * 12, // probe geometry + HZB/prevLit samples
+        writeBytes: rays * 8,
+        flops: rays * 160,
+        texels: rays * 8,
+        note: "Screen-probe 8x8 octahedral HiZ ray march"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("GI/world trace") || k.includes("GI/screen world resolve"),
+    eval: (c) => {
+      const rays = c.probeCount * 32; // conservative half-miss off-screen SDF rays
+      return {
+        activeElements: rays,
+        unit: "sdf-rays",
+        readBytes: rays * 32, // sparse SDF page table + 3D brick trilinear + surface cache hash lookup
+        writeBytes: rays * 8,
+        flops: rays * 260,
+        texels: rays * 10,
+        note: "Two-level sparse World SDF sphere-tracing & SurfaceCache lookup"
+      };
+    }
+  },
+  {
+    match: (k) => k.startsWith("GI/GI/screen") || k.includes("GI/screen "),
+    eval: (c) => ({
+      activeElements: c.probeCount * 64,
+      unit: "probe-texels",
+      readBytes: c.probeCount * 64 * 8,
+      writeBytes: c.probeCount * 64 * 8,
+      flops: c.probeCount * 64 * 64,
+      texels: c.probeCount * 64 * 2,
+      note: "Screen-probe octahedral filter / SH-L1 projection / temporal"
+    })
+  },
+  {
+    match: (k) => k.includes("GI/world ") || k.includes("GI/World"),
+    eval: (c) => ({
+      activeElements: c.activeCacheCells,
+      unit: "cache-cells",
+      readBytes: c.activeCacheCells * 96,
+      writeBytes: c.activeCacheCells * 32,
+      flops: c.activeCacheCells * 640,
+      texels: c.activeCacheCells * 12,
+      note: "World SDF maintenance + SurfaceCache multi-bounce update"
+    })
+  }
+];
+
+function round(v, d = 4) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return null;
+  const k = 10 ** d;
+  return Math.round(v * k) / k;
+}
+
+/**
+ * Compute theoretical physical floor T_floor (ms) and Roofline efficiency eta = T_floor / T_measured
+ * for a single GPU scope `{ owner, name, p50Ms, p95Ms, p99Ms, meanMs }`.
+ */
+export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
+  const key = scope.owner && !scope.name.startsWith(`${scope.owner}/`) ? `${scope.owner}/${scope.name}` : scope.name;
+  const rule = RULES.find((r) => r.match(key));
+  const p50Ms = scope.p50Ms ?? scope.p50 ?? 0;
+  const p95Ms = scope.p95Ms ?? scope.p95 ?? p50Ms;
+  const p99Ms = scope.p99Ms ?? scope.p99 ?? p95Ms;
+
+  if (!rule) {
+    return {
+      key,
+      owner: scope.owner ?? null,
+      name: scope.name,
+      modeled: false,
+      p50Ms: round(p50Ms),
+      p95Ms: round(p95Ms),
+      p99Ms: round(p99Ms),
+      tFloorMs: null,
+      eta: null,
+      wasteMs: null,
+      bottleneck: "Unmodeled (Scene/Geometry-Dependent)",
+      note: "Add explicit byte/ALU traffic rule or inspect active cluster/page count"
+    };
+  }
+
+  const w = rule.eval(viewportCtx);
+  const dramBytes = w.readBytes + w.writeBytes;
+  const tBwMs = (dramBytes / (gpuProfile.bandwidthGBps * 1e9)) * 1e3;
+  const tAluMs = ((w.flops ?? 0) / (gpuProfile.fp32Tflops * 1e12)) * 1e3;
+  const tTexMs = ((w.texels ?? 0) / ((gpuProfile.texGtexelsPs ?? 96) * 1e9)) * 1e3;
+  const tFloorMs = Math.max(tBwMs, tAluMs, tTexMs);
+
+  let bottleneck = "Bandwidth-bound";
+  if (tAluMs >= tBwMs && tAluMs >= tTexMs) bottleneck = "Compute/SFU-bound";
+  else if (tTexMs >= tBwMs && tTexMs >= tAluMs) bottleneck = "Texture-bound";
+
+  const rawEta = p50Ms > 1e-6 ? tFloorMs / p50Ms : null;
+  const status =
+    rawEta === null
+      ? "idle"
+      : rawEta > 1.05
+        ? "sparse-early-out" // moved fewer bytes than full-screen dense lower bound (e.g., empty tiles skipped)
+        : rawEta < 0.15 && p50Ms >= 0.25
+          ? "roofline-debt"
+          : "healthy";
+
+  return {
+    key,
+    owner: scope.owner ?? null,
+    name: scope.name,
+    modeled: true,
+    activeElements: w.activeElements,
+    unit: w.unit,
+    readMiB: round(w.readBytes / 1048576, 3),
+    writeMiB: round(w.writeBytes / 1048576, 3),
+    dramMiB: round(dramBytes / 1048576, 3),
+    gflops: round((w.flops ?? 0) / 1e9, 4),
+    tBwMs: round(tBwMs, 4),
+    tAluMs: round(tAluMs, 4),
+    tTexMs: round(tTexMs, 4),
+    tFloorMs: round(tFloorMs, 4),
+    p50Ms: round(p50Ms, 4),
+    p95Ms: round(p95Ms, 4),
+    p99Ms: round(p99Ms, 4),
+    eta: rawEta !== null ? round(rawEta, 4) : null,
+    etaPct: rawEta !== null ? round(rawEta * 100, 1) : null,
+    wasteMs: p50Ms > 0 ? round(Math.max(0, p50Ms - tFloorMs), 4) : 0,
+    bottleneck,
+    status,
+    note: w.note
+  };
+}
+
+/**
+ * P1 Steady-State Per-Pass Hardware Roofline + Single-Queue FrameGraph Audit (`docs/performance/README.md` §3 P1).
+ * Strictly rejects captures lacking `hasTimestampQuery === true` (CPU wall time may never impersonate GPU time).
+ */
+export function evaluateSteadyRoofline({
+  capture,
+  frameGraph = null,
+  gpuProfile,
+  viewport = [1920, 1080],
+  renderScale = 1.0,
+  thresholds = {}
+}) {
+  const th = {
+    minScopeEta: 0.15, // flag passes >= 0.25 ms whose efficiency falls below 15 % of theoretical physical peak
+    minScopeMsForDebt: 0.25,
+    maxUnattributedFraction: 0.20, // single-queue barrier/encoder gap share of total GPU command span
+    maxDeadResources: 0,
+    maxHistoryStorms: 0,
+    maxLivePasses: null, // optional architecture fusion gate (e.g. M5 target <= 20)
+    ...thresholds
+  };
+
+  if (!capture || capture.hasTimestampQuery !== true) {
+    return {
+      status: "INVALID",
+      reason: "Hardware GPU timestamp-query is unavailable; CPU time cannot substitute for GPU Roofline evidence (docs/performance/README.md §3 P1)."
+    };
+  }
+  const prodP50 = capture.gpuProductionUnionMs?.p50 ?? capture.gpuCommandMs?.p50 ?? null;
+  const cmdP50 = capture.gpuCommandMs?.p50 ?? prodP50;
+  if (!(typeof prodP50 === "number" && prodP50 > 0)) {
+    return { status: "INVALID", reason: "Capture contains no valid GPU production frame timings." };
+  }
+
+  const profile = resolveGpuProfile(gpuProfile);
+  const ctx = buildViewportContext({
+    outputWidth: viewport[0],
+    outputHeight: viewport[1],
+    renderScale
+  });
+
+  const rawScopes = capture.allScopes ?? capture.topScopes ?? [];
+  const scopes = rawScopes.map((s) => computeScopeRoofline(s, profile, ctx));
+  scopes.sort((a, b) => (b.wasteMs ?? b.p50Ms ?? 0) - (a.wasteMs ?? a.p50Ms ?? 0));
+
+  let modeledFloorSumMs = 0;
+  let modeledMeasuredSumMs = 0;
+  let totalDramMiB = 0;
+  const debtScopes = [];
+  for (const s of scopes) {
+    if (s.modeled && s.tFloorMs !== null) {
+      modeledFloorSumMs += s.tFloorMs;
+      modeledMeasuredSumMs += s.p50Ms;
+      totalDramMiB += s.dramMiB;
+      if (s.p50Ms >= th.minScopeMsForDebt && s.eta !== null && s.eta < th.minScopeEta) {
+        debtScopes.push({ key: s.key, p50Ms: s.p50Ms, tFloorMs: s.tFloorMs, etaPct: s.etaPct, wasteMs: s.wasteMs, bottleneck: s.bottleneck });
+      }
+    }
+  }
+
+  const unattrP50 = capture.gpuUnattributedMs?.p50 ?? Math.max(0, cmdP50 - prodP50);
+  const unattributedFraction = cmdP50 > 0 ? unattrP50 / cmdP50 : 0;
+  const modeledEta = modeledMeasuredSumMs > 0 ? modeledFloorSumMs / modeledMeasuredSumMs : null;
+
+  const fgSummary = frameGraph?.available ? frameGraph.summary : null;
+  const deadResources = fgSummary?.deadOrSingleUseResourceCount ?? 0;
+  const historyStorms = fgSummary?.historyStormCount ?? 0;
+  const livePassCount = fgSummary?.livePassCount ?? null;
+
+  const checks = {
+    noUnattributedBarrierBloat: unattributedFraction <= th.maxUnattributedFraction,
+    noDeadTransientResources: deadResources <= th.maxDeadResources,
+    noTemporalHistoryStorms: historyStorms <= th.maxHistoryStorms,
+    scopeRooflineFloorMet: debtScopes.length === 0,
+    ...(th.maxLivePasses !== null && livePassCount !== null ? { passFusionCap: livePassCount <= th.maxLivePasses } : {})
+  };
+
+  return {
+    status: Object.values(checks).every(Boolean) ? "PASS" : "FAIL",
+    gpu: profile,
+    viewport: ctx,
+    frame: {
+      commandP50Ms: round(cmdP50),
+      commandP95Ms: round(capture.gpuCommandMs?.p95),
+      commandP99Ms: round(capture.gpuCommandMs?.p99),
+      commandMaxMs: round(capture.gpuCommandMs?.max),
+      productionUnionP50Ms: round(prodP50),
+      unattributedP50Ms: round(unattrP50),
+      unattributedFraction: round(unattributedFraction, 4),
+      modeledFloorSumMs: round(modeledFloorSumMs, 4),
+      modeledMeasuredSumMs: round(modeledMeasuredSumMs, 4),
+      modeledAggregateEta: modeledEta !== null ? round(modeledEta, 4) : null,
+      modeledAggregateEtaPct: modeledEta !== null ? round(modeledEta * 100, 1) : null,
+      modeledDramTrafficMiB: round(totalDramMiB, 2),
+      livePassCount,
+      culledPassCount: fgSummary?.culledPassCount ?? null,
+      deadOrSingleUseResourceCount: deadResources,
+      historyStormCount: historyStorms
+    },
+    checks,
+    debtScopes,
+    scopes
+  };
+}
+
+/**
+ * P2 Dynamic / Streaming / Invalidation Long-Tail Spike Gate (`docs/performance/README.md` §3 P2).
+ * Evaluates frame distribution ratios (`P99 / P50`, `Max / P50`, `Max - P50`) without imposing a fixed FPS cap.
+ */
+export function evaluateTailSpikes(frameStats, hostStats = null, thresholds = {}) {
+  const th = {
+    maxP99OverP50: 1.85,
+    maxMaxOverP50: 2.50,
+    maxAbsoluteSpikeExcessMs: 25.0, // catches 75-824 ms VSM/streaming stalls regardless of baseline speed
+    ...thresholds
+  };
+  if (!frameStats || !(frameStats.p50 > 0)) {
+    return { status: "INVALID", reason: "Missing valid GPU frame timing distribution for P2 tail evaluation." };
+  }
+  const p50 = frameStats.p50;
+  const p95 = frameStats.p95 ?? p50;
+  const p99 = frameStats.p99 ?? p95;
+  const max = frameStats.max ?? p99;
+  const p99OverP50 = p99 / p50;
+  const maxOverP50 = max / p50;
+  const spikeExcessMs = max - p50;
+
+  const checks = {
+    p99RatioOk: p99OverP50 <= th.maxP99OverP50,
+    maxRatioOk: maxOverP50 <= th.maxMaxOverP50,
+    spikeExcessOk: spikeExcessMs <= th.maxAbsoluteSpikeExcessMs
+  };
+  return {
+    status: Object.values(checks).every(Boolean) ? "PASS" : "FAIL",
+    metrics: {
+      count: frameStats.count ?? null,
+      p50Ms: round(p50),
+      p95Ms: round(p95),
+      p99Ms: round(p99),
+      maxMs: round(max),
+      p99OverP50: round(p99OverP50, 3),
+      maxOverP50: round(maxOverP50, 3),
+      spikeExcessMs: round(spikeExcessMs, 3),
+      hostMaxMs: round(hostStats?.max ?? null)
+    },
+    thresholds: th,
+    checks
+  };
+}
+
+/**
+ * P4 Anchor A5 (`0 Pass / 0 B` when feature is disabled) Gate (`docs/performance/README.md` §3 P4).
+ * Verifies that turning off a subsystem removes all its live FrameGraph passes and retains 0 B of active VRAM.
+ */
+export const FEATURE_OWNERS = Object.freeze({
+  ao: {
+    passPatterns: [/xegtao/i, /contactao/i, /\bao\b/i],
+    memoryOwners: ["XeGtaoPreparationPass", "XeGtaoMainPass", "XeGtaoFilterPass", "XeGtaoTemporal", "ContactAoPass"]
+  },
+  sssr: {
+    passPatterns: [/sssr/i],
+    memoryOwners: ["SssrRuntime", "SssrDebug"]
+  },
+  gi: {
+    passPatterns: [/^GI\//i, /screen probe/i, /surface cache/i, /world sdf/i, /gi half-res/i],
+    memoryOwners: ["GI", "GiRenderer", "GiWorldSdf", "GiSurfaceCache", "GiScreenProbes", "GiSceneLease", "GiSceneMaterials", "GiLightGrid"]
+  },
+  bloom: {
+    passPatterns: [/bloom/i],
+    memoryOwners: ["BloomPass"]
+  },
+  clouds: {
+    passPatterns: [/^Cloud/i],
+    memoryOwners: ["Cloud", "CloudPass", "CloudIBL"]
+  },
+  precipitation: {
+    passPatterns: [/precipitation/i, /lightning/i],
+    memoryOwners: ["PrecipitationPass", "PrecipitationOcclusionPass", "LightningBoltPass"]
+  }
+});
+
+export function evaluateZeroWhenOff({ feature, frameGraph, memoryAudit, allowedResidualBytes = 0 }) {
+  const spec = FEATURE_OWNERS[feature];
+  if (!spec) throw new Error(`Unknown feature '${feature}' (known: ${Object.keys(FEATURE_OWNERS).join(", ")})`);
+  if (!frameGraph?.available) return { status: "INVALID", feature, reason: "FrameGraph audit unavailable" };
+
+  const residualPasses = (frameGraph.passes ?? [])
+    .filter((p) => !p.culled && spec.passPatterns.some((re) => re.test(p.name) || (p.owner && re.test(p.owner))))
+    .map((p) => p.name);
+
+  const ownerSet = new Set(spec.memoryOwners.map((s) => s.toLowerCase()));
+  let residualBytes = 0;
+  const residualOwners = [];
+  for (const row of memoryAudit?.topOwners ?? memoryAudit?.byOwner ?? []) {
+    const ownerName = String(row.owner ?? "");
+    const bytes = row.bytes ?? (row.logicalBytes ?? 0) + (row.estimatedBytes ?? 0);
+    if (bytes > 0 && (ownerSet.has(ownerName.toLowerCase()) || spec.passPatterns.some((re) => re.test(ownerName)))) {
+      residualBytes += bytes;
+      residualOwners.push({ owner: ownerName, bytes });
+    }
+  }
+
+  const checks = {
+    zeroLivePasses: residualPasses.length === 0,
+    zeroLiveBytes: residualBytes <= allowedResidualBytes
+  };
+  return {
+    status: checks.zeroLivePasses && checks.zeroLiveBytes ? "PASS" : "FAIL",
+    feature,
+    residualPassCount: residualPasses.length,
+    residualPasses,
+    residualBytes,
+    residualOwners,
+    checks
+  };
+}
+
+/**
+ * Break-Even Cost Card Gate (`0% / 50% / 100%` hit-rate model, `docs/performance/README.md` §2.1 Rule 6).
+ * Evaluates `DELETE vs ADD`: fixed setup/classification cost `addFixedMs` vs gross work eliminated at 100 % hit rate `deleteMaxMs`
+ * (or explicit measured frame costs `{ baselineMs, at0Ms, at50Ms, at100Ms }`).
+ */
+export function evaluateBreakEvenCard({ addFixedMs, deleteMaxMs, measured = null, maxBreakEvenHitRate = 0.5 }) {
+  if (measured) {
+    const { baselineMs, at0Ms, at50Ms, at100Ms } = measured;
+    const net0 = at0Ms - baselineMs; // > 0 means regression at 0% hit
+    const net50 = at50Ms - baselineMs;
+    const net100 = at100Ms - baselineMs;
+    const gainSpan = at0Ms - at100Ms;
+    const breakEvenHitRate = gainSpan > 1e-6 ? Math.max(0, net0 / gainSpan) : Infinity;
+    const pass = net100 < 0 && net50 <= 0 && breakEvenHitRate <= maxBreakEvenHitRate;
+    return {
+      status: pass ? "PASS" : "REJECT",
+      netDeltaMs: { hit0Pct: round(net0), hit50Pct: round(net50), hit100Pct: round(net100) },
+      breakEvenHitRate: Number.isFinite(breakEvenHitRate) ? round(breakEvenHitRate, 4) : null,
+      verdictReason: !Number.isFinite(breakEvenHitRate) || net100 >= 0
+        ? "Does not pay back even at 100% ideal hit rate"
+        : breakEvenHitRate > maxBreakEvenHitRate
+          ? `Break-even hit rate ${(breakEvenHitRate * 100).toFixed(1)}% exceeds ${(maxBreakEvenHitRate * 100).toFixed(1)}% cap`
+          : "Pays back within target hit-rate envelope"
+    };
+  }
+  const net0 = addFixedMs;
+  const net50 = addFixedMs - 0.5 * deleteMaxMs;
+  const net100 = addFixedMs - deleteMaxMs;
+  const breakEvenHitRate = deleteMaxMs > 1e-6 ? addFixedMs / deleteMaxMs : Infinity;
+  const pass = net100 < 0 && breakEvenHitRate <= maxBreakEvenHitRate;
+  return {
+    status: pass ? "PASS" : "REJECT",
+    addFixedMs: round(addFixedMs),
+    deleteMaxMs: round(deleteMaxMs),
+    netDeltaMs: { hit0Pct: round(net0), hit50Pct: round(net50), hit100Pct: round(net100) },
+    breakEvenHitRate: Number.isFinite(breakEvenHitRate) ? round(breakEvenHitRate, 4) : null,
+    verdictReason: !Number.isFinite(breakEvenHitRate) || net100 >= 0
+      ? "Fixed tax >= max possible savings (unprofitable even at 100% hit rate)"
+      : breakEvenHitRate > maxBreakEvenHitRate
+        ? `Break-even hit rate ${(breakEvenHitRate * 100).toFixed(1)}% exceeds ${(maxBreakEvenHitRate * 100).toFixed(1)}% cap`
+        : "Profitable within target hit-rate envelope"
+  };
+}
+
+/**
+ * Serial 4-Leg `A1 -> B1 -> B2 -> A2` ABBA Comparison Gate (`docs/performance/README.md` §3 P1).
+ * Cancels linear thermal drift and invalidates noisy runs when `|A2 - A1|/min(A1,A2)` or `|B2 - B1|/min(B1,B2)` > `maxDriftPct` (5 %).
+ */
+export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
+  const maxDriftPct = options.maxDriftPct ?? 5.0;
+  for (const [label, leg] of [["A1", A1], ["B1", B1], ["B2", B2], ["A2", A2]]) {
+    if (!leg || leg.hasTimestampQuery !== true) {
+      return { status: "INVALID", reason: `Leg ${label} lacks hardware GPU timestamp-query.` };
+    }
+  }
+  const valOf = (leg) => leg.gpuProductionUnionMs?.p50 ?? leg.gpuCommandMs?.p50 ?? null;
+  const a1 = valOf(A1), b1 = valOf(B1), b2 = valOf(B2), a2 = valOf(A2);
+  if (![a1, b1, b2, a2].every((x) => typeof x === "number" && x > 0)) {
+    return { status: "INVALID", reason: "One or more ABBA legs reported missing/zero GPU P50." };
+  }
+
+  const aDriftPct = (Math.abs(a2 - a1) / Math.min(a1, a2)) * 100;
+  const bDriftPct = (Math.abs(b2 - b1) / Math.min(b1, b2)) * 100;
+  if (aDriftPct > maxDriftPct || bDriftPct > maxDriftPct) {
+    return {
+      status: "INVALID",
+      reason: `Thermal/clock drift exceeded ${maxDriftPct}% (aDrift=${aDriftPct.toFixed(2)}%, bDrift=${bDriftPct.toFixed(2)}%)`,
+      aDriftPct: round(aDriftPct, 2),
+      bDriftPct: round(bDriftPct, 2),
+      legsMs: { a1: round(a1), b1: round(b1), b2: round(b2), a2: round(a2) }
+    };
+  }
+
+  const meanA = 0.5 * (a1 + a2);
+  const meanB = 0.5 * (b1 + b2);
+  const deltaMs = meanB - meanA;
+  const deltaPct = (deltaMs / meanA) * 100;
+
+  // Per-scope interleaved ABBA deltas
+  const collect = (leg) => {
+    const m = new Map();
+    for (const s of leg.allScopes ?? leg.topScopes ?? []) {
+      const k = s.owner && !s.name.startsWith(`${s.owner}/`) ? `${s.owner}/${s.name}` : s.name;
+      m.set(k, s.p50Ms ?? s.p50 ?? 0);
+    }
+    return m;
+  };
+  const mA1 = collect(A1), mA2 = collect(A2), mB1 = collect(B1), mB2 = collect(B2);
+  const keys = new Set([...mA1.keys(), ...mA2.keys(), ...mB1.keys(), ...mB2.keys()]);
+  const scopeDeltas = [];
+  for (const k of keys) {
+    const sa = 0.5 * ((mA1.get(k) ?? 0) + (mA2.get(k) ?? 0));
+    const sb = 0.5 * ((mB1.get(k) ?? 0) + (mB2.get(k) ?? 0));
+    const d = sb - sa;
+    if (Math.max(sa, sb) < 0.01) continue;
+    scopeDeltas.push({
+      scope: k,
+      aMs: round(sa),
+      bMs: round(sb),
+      deltaMs: round(d),
+      deltaPct: sa > 1e-4 ? round((d / sa) * 100, 2) : null
+    });
+  }
+  scopeDeltas.sort((x, y) => Math.abs(y.deltaMs) - Math.abs(x.deltaMs));
+
+  const maxRegressionPct = options.maxRegressionPct ?? 2.0;
+  return {
+    status: deltaPct <= maxRegressionPct ? "PASS" : "FAIL",
+    legsMs: { a1: round(a1), b1: round(b1), b2: round(b2), a2: round(a2) },
+    aDriftPct: round(aDriftPct, 2),
+    bDriftPct: round(bDriftPct, 2),
+    aMeanMs: round(meanA),
+    bMeanMs: round(meanB),
+    deltaMs: round(deltaMs),
+    deltaPct: round(deltaPct, 2),
+    scopeDeltas: scopeDeltas.slice(0, 25)
+  };
+}

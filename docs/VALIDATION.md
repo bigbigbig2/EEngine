@@ -18,6 +18,7 @@ verifies:
     - tools/diagnostics/parity.mjs
     - tools/diagnostics/component-ledger.mjs
     - tools/diagnostics/video-parity.mjs
+    - tools/diagnostics/roofline-ledger.mjs
     - tools/diagnostics/oracles/t0-analytic-volume.mjs
     - tools/diagnostics/README.md
 ---
@@ -44,6 +45,7 @@ verifies:
 | 引擎画面离 Cycles 有多远（观感对标） | `node tools/diagnostics/parity.mjs [--case <id>] [--poses a,b] [--reference]`；只查环境用 `--check` | 同场景、同相机、同引擎显示变换下对 Cycles 算 FLIP / JOD 并生成 A/B 页；门槛在用例 `thresholds.json` 的 `parity` 段（JOD ≥ 9.5、FLIP ≤ 0.05、FLIP<0.1 像素 ≥ 90%、打分卡全「到位」，2026-12-10 用户批准，只许提高）。环境准备、接入新场景、导出器支持范围见 [诊断工具说明](../tools/diagnostics/README.md) |
 | 每项光照离 Cycles 多远（10+ 物理子项 & 材质层对账）；改光照 / GI 时的快检 | `node tools/diagnostics/component-ledger.mjs [--poses a,b] [--engine-only]`；快检 `node tools/diagnostics/quick/run.mjs <terms\|converge\|noise\|cells\|timing\|motion>` | 引擎分项来自同一帧全光照（ECP `term_*` + `term_sun_diff` / `term_local_diff`，生产着色器不变），默认页内确定性清空缓存（`--fast-reset`）；5 主项与含透射的 Cycles 闭合应在 1 ± 0.001。何时跑哪一层见[光照与着色架构评审](design/eengine-lighting-shading-architecture-2026-12.md) §8.1，用法见[诊断工具说明](../tools/diagnostics/README.md) §4 |
 | 复杂动态场景与 FSR3/TAA 连续视频时空对标 | `node tools/diagnostics/video-parity.mjs [--case <id>] [--poses a,b] [--render-scale 0.67] [--dynamics all]` | 双遍确定性回放（实时动态序列 vs 逐帧 `dt=0` T2 原生 1.0x 参考序列，可选 Cycles 关键帧锚定），用 ColorVideoVDP 真视频模式（`FHWC` @ 60 FPS）评视频 JOD、运动重投影高频闪烁与动态清晰度保持率，产出 `video-ab.html`；用法见[诊断工具说明](../tools/diagnostics/README.md) §5 |
+| 硬件 Roofline（$T_{\text{floor}} / \eta$）、动态长尾、`0 Pass / 0 B` 与四腿 ABBA 硬门禁 | `node tools/diagnostics/roofline-ledger.mjs <audit\|zero-tax\|abba\|offline>` | 按显卡峰值带宽/算力自动核算逐 Scope 理论物理下限 $T_{\text{floor}}$、极限效率 $\eta$ 与可回收余量（无 `timestamp-query` 直接判 `INVALID`）、P2 甩镜长尾 `P99/Max` 尖刺比、P4 关闭态 `0 Pass / 0 B` 以及串行四腿 `A1→B1→B2→A2` ABBA（热漂移 `≤ 5%`），产出 `roofline.json` 与 `report.html`；规约见 [统一性能与画质度量账本](performance/README.md) |
 
 仓库跟踪的 WASM 必须有同目录收据并列出对应 hash；历史独立的 `avif_dec.wasm` 由分发闭包测试核对。涉及发布 WASM 输入时，收据失配应按构建脚本重建，不手补 hash。`inputs` 相对仓库，`hashes` 相对收据；`.test-dist` 另有自己的指纹。长检查按 `AGENTS.md` 后台执行，真实 GPU 工作串行。
 

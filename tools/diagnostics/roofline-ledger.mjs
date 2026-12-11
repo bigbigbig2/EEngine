@@ -1,0 +1,353 @@
+#!/usr/bin/env node
+// Automated Hardware Roofline (T_floor, eta), P2 Dynamic Tail-Spike, P4 `0 Pass / 0 B` Feature-Off, and
+// Serial 4-Leg `A1 -> B1 -> B2 -> A2` ABBA Gate (`docs/performance/README.md`).
+//
+// Subcommands:
+//   node tools/diagnostics/roofline-ledger.mjs audit [--case pg-lighting-parity] [--poses hall,atrium]
+//        [--render-scale 1.0] [--frames 48] [--settle 360] [--gpu gtx-1650-ti|rtx-2060-super] [--motion]
+//   node tools/diagnostics/roofline-ledger.mjs zero-tax [--case pg-lighting-parity] [--features ao,sssr,gi,bloom]
+//   node tools/diagnostics/roofline-ledger.mjs abba --a-override <id[,id]> [--b-override <id[,id]>]
+//        [--a-effects <json>] [--b-effects <json>] [--case pg-lighting-parity] [--pose hall] [--frames 48]
+//   node tools/diagnostics/roofline-ledger.mjs offline <input.json> [--gpu gtx-1650-ti]
+//
+// Exit code: 0 = PASS, 1 = FAIL (Roofline debt / tail spike / residual pass or VRAM / ABBA regression), 2 = INVALID.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
+import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
+import { REPO_ROOT, openSession } from "./browser/session.mjs";
+import {
+  evaluateAbba,
+  evaluateSteadyRoofline,
+  evaluateTailSpikes,
+  evaluateZeroWhenOff,
+  resolveGpuProfile
+} from "./lib/roofline-model.mjs";
+
+const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
+const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+
+export function parseRooflineArgs(argv) {
+  const mode = argv[0] && !argv[0].startsWith("--") ? argv[0] : "audit";
+  const rest = argv[0] === mode ? argv.slice(1) : argv;
+  const o = {
+    mode, // "audit" | "zero-tax" | "abba" | "offline"
+    input: null,
+    caseId: "pg-lighting-parity",
+    poses: null,
+    pose: "hall",
+    renderScale: 1.0,
+    frames: 48,
+    warmup: 12,
+    settle: 360,
+    gpu: null,
+    motion: false,
+    features: ["ao", "sssr", "gi", "bloom"],
+    aOverride: [],
+    bOverride: [],
+    aEffects: null,
+    bEffects: null,
+    maxLivePasses: null,
+    minScopeEta: 0.15
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--case") o.caseId = rest[++i];
+    else if (a === "--poses") o.poses = rest[++i].split(",").filter(Boolean);
+    else if (a === "--pose") o.pose = rest[++i];
+    else if (a === "--render-scale") o.renderScale = Number(rest[++i]);
+    else if (a === "--frames") o.frames = Math.max(8, Number(rest[++i]));
+    else if (a === "--warmup") o.warmup = Math.max(2, Number(rest[++i]));
+    else if (a === "--settle") o.settle = Math.max(16, Number(rest[++i]));
+    else if (a === "--gpu") o.gpu = rest[++i];
+    else if (a === "--motion") o.motion = true;
+    else if (a === "--features") o.features = rest[++i].split(",").filter(Boolean);
+    else if (a === "--a-override") o.aOverride = rest[++i].split(",").filter(Boolean);
+    else if (a === "--b-override") o.bOverride = rest[++i].split(",").filter(Boolean);
+    else if (a === "--a-effects") o.aEffects = JSON.parse(rest[++i]);
+    else if (a === "--b-effects") o.bEffects = JSON.parse(rest[++i]);
+    else if (a === "--max-live-passes") o.maxLivePasses = Number(rest[++i]);
+    else if (a === "--min-eta") o.minScopeEta = Number(rest[++i]);
+    else if (!a.startsWith("--") && mode === "offline") o.input = resolve(a);
+    else throw new Error(`Unknown option '${a}'`);
+  }
+  return o;
+}
+
+function defaultGpuHint(cliGpu) {
+  if (cliGpu) return cliGpu;
+  const manifestPath = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
+  if (existsSync(manifestPath)) {
+    try {
+      const m = JSON.parse(readFileSync(manifestPath, "utf8"));
+      if (m.gpu?.name) return m.gpu.name;
+    } catch { /* fallback */ }
+  }
+  return "gtx-1650-ti";
+}
+
+/** Drive `frames + warmup` live stepped frames while `perf.capture` records hardware GPU timestamps for ALL scopes. */
+async function captureGpuPerf(session, { hook, frames = 48, warmup = 12, driver = null }) {
+  return session.page.evaluate(async ({ hook, frames, warmup, driver }) => {
+    const lab = globalThis[hook];
+    const bridge = globalThis.__EENGINE_ECP__;
+    const device = bridge.renderer.device;
+    let done = false, res = null, err = null;
+    const p = bridge.invoke("perf", "capture", { frames, warmup, includeDocument: true, timeoutMs: 90000 })
+      .then((x) => { res = x; })
+      .catch((e) => { err = String(e?.message ?? e); })
+      .finally(() => { done = true; });
+
+    const totalDrive = frames + warmup + 8;
+    for (let i = 0; !done && i < totalDrive + 400; i++) {
+      if (driver?.whipFrom) {
+        const k = Math.min(1, (i + 1) / Math.max(1, frames + warmup));
+        const a = ((driver.whipDeg ?? 70) * Math.PI / 180) * Math.sin(k * Math.PI * 4);
+        const f = driver.whipFrom;
+        const dx = f.target[0] - f.position[0], dz = f.target[2] - f.position[2];
+        const c = Math.cos(a), sn = Math.sin(a);
+        lab.setCamera(f.position, [f.position[0] + dx * c - dz * sn, f.target[1], f.position[2] + dx * sn + dz * c], false);
+      }
+      lab.frames(1, 1 / 60);
+      await device.queue.onSubmittedWorkDone();
+    }
+    await p;
+    if (err || !res) throw new Error(err ?? "perf.capture returned null");
+
+    // Summarize ALL production GPU scopes from `res.document` so scopes outside top-20 are never omitted.
+    let allScopes = res.topScopes ?? [];
+    const doc = res.document;
+    if (doc?.frames?.length && doc?.catalog?.scopes) {
+      const cat = new Map(doc.catalog.scopes.map((s) => [s.id, s]));
+      const series = new Map();
+      for (const fr of doc.frames) {
+        if (fr.outcome !== "submitted" || fr.finalization !== "complete") continue;
+        const perFrame = new Map();
+        for (const t of fr.timings ?? []) {
+          const sc = cat.get(t.scopeId);
+          if (!sc || sc.domain !== "gpu" || sc.role !== "production" || t.status !== "available" || t.durationMs == null) continue;
+          const key = `${sc.owner}/${sc.name}`;
+          perFrame.set(key, { owner: sc.owner, name: sc.name, ms: (perFrame.get(key)?.ms ?? 0) + t.durationMs });
+        }
+        for (const [k, v] of perFrame) {
+          if (!series.has(k)) series.set(k, { owner: v.owner, name: v.name, samples: [] });
+          series.get(k).samples.push(v.ms);
+        }
+      }
+      const pct = (arr, q) => {
+        const s = [...arr].sort((a, b) => a - b);
+        return s[Math.min(s.length - 1, Math.floor((q / 100) * (s.length - 1)))];
+      };
+      if (series.size > 0) {
+        allScopes = [...series.values()].map((e) => ({
+          owner: e.owner,
+          name: e.name,
+          samples: e.samples.length,
+          meanMs: e.samples.reduce((a, b) => a + b, 0) / e.samples.length,
+          p50Ms: pct(e.samples, 50),
+          p95Ms: pct(e.samples, 95),
+          p99Ms: pct(e.samples, 99)
+        }));
+      }
+    }
+    const { document: _drop, ...clean } = res;
+    return { ...clean, allScopes };
+  }, { hook, frames, warmup, driver });
+}
+
+export function renderRooflineHtml(report) {
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const cls = (st) => (st === "PASS" || st === "healthy" ? "ok" : st === "FAIL" || st === "roofline-debt" ? "bad" : "mid");
+  let body = "";
+
+  if (report.poses) {
+    for (const p of report.poses) {
+      const r = p.roofline;
+      const f = r.frame ?? {};
+      const rows = (r.scopes ?? []).map((s) => `<tr>
+        <td style="text-align:left">${esc(s.key)}</td>
+        <td>${s.p50Ms ?? "–"}</td>
+        <td>${s.p95Ms ?? "–"}</td>
+        <td>${s.tFloorMs ?? "–"}</td>
+        <td class="${cls(s.status)}">${s.etaPct != null ? `${s.etaPct}%` : "–"}</td>
+        <td>${s.wasteMs ?? "–"}</td>
+        <td>${s.dramMiB ?? "–"}</td>
+        <td style="text-align:left"><small>${esc(s.bottleneck)} · ${esc(s.note)}</small></td>
+      </tr>`).join("");
+      body += `<h2>机位 ${esc(p.id)} · <span class="${cls(r.status)}">${esc(r.status)}</span></h2>
+      <p>GPU Command P50 <b>${f.commandP50Ms ?? "–"} ms</b>（P99 ${f.commandP99Ms ?? "–"} ms / Max ${f.commandMaxMs ?? "–"} ms）
+      · Production Union P50 <b>${f.productionUnionP50Ms ?? "–"} ms</b>
+      · 已建模理论下限合计 <b>${f.modeledFloorSumMs ?? "–"} ms</b>（聚合效率 η = <b>${f.modeledAggregateEtaPct ?? "–"}%</b>，DRAM 流量 ${f.modeledDramTrafficMiB ?? "–"} MiB/f）
+      · 未归因单队列间隙 <b>${f.unattributedP50Ms ?? "–"} ms</b> (${f.unattributedFraction != null ? (f.unattributedFraction * 100).toFixed(1) : "–"}%)
+      · 活跃 Pass <b>${f.livePassCount ?? "–"}</b> · 死瞬态资源 <b>${f.deadOrSingleUseResourceCount ?? 0}</b></p>
+      <table><tr><th style="text-align:left">GPU Scope (按可回收余量排序)</th><th>P50 (ms)</th><th>P95 (ms)</th><th>T_floor (ms)</th><th>极限效率 η</th><th>距下限余量 (ms)</th><th>DRAM (MiB)</th><th style="text-align:left">瓶颈与字节账</th></tr>${rows}</table>`;
+      if (p.tail) {
+        const tm = p.tail.metrics ?? {};
+        body += `<p>P2 动态甩镜长尾：<span class="${cls(p.tail.status)}">${esc(p.tail.status)}</span> · P50 ${tm.p50Ms} ms / P99 ${tm.p99Ms} ms (${tm.p99OverP50}×) / Max ${tm.maxMs} ms (${tm.maxOverP50}×，尖刺超额 +${tm.spikeExcessMs} ms)</p>`;
+      }
+    }
+  }
+
+  if (report.zeroTax) {
+    const rows = report.zeroTax.map((z) => `<tr>
+      <td style="text-align:left">${esc(z.feature)}</td>
+      <td class="${cls(z.status)}">${esc(z.status)}</td>
+      <td>${z.residualPassCount}</td>
+      <td>${z.residualBytes}</td>
+      <td style="text-align:left"><small>${esc((z.residualPasses ?? []).join(", ") || "0 Pass / 0 B 达标")}</small></td>
+    </tr>`).join("");
+    body += `<h2>P4 特性关闭态 0 Pass / 0 B 审计（Anchor A5）</h2>
+    <table><tr><th style="text-align:left">子系统</th><th>判定</th><th>残留活跃 Pass</th><th>残留显存 (Bytes)</th><th style="text-align:left">详情</th></tr>${rows}</table>`;
+  }
+
+  if (report.abba) {
+    const a = report.abba;
+    const rows = (a.scopeDeltas ?? []).map((s) => `<tr>
+      <td style="text-align:left">${esc(s.scope)}</td>
+      <td>${s.aMs}</td><td>${s.bMs}</td>
+      <td class="${s.deltaMs <= 0 ? "ok" : "bad"}">${s.deltaMs > 0 ? "+" : ""}${s.deltaMs}</td>
+      <td>${s.deltaPct != null ? `${s.deltaPct > 0 ? "+" : ""}${s.deltaPct}%` : "–"}</td>
+    </tr>`).join("");
+    body += `<h2>串行四腿 A1 → B1 → B2 → A2 ABBA 归因 · <span class="${cls(a.status)}">${esc(a.status)}</span></h2>
+    <p>A 均值 <b>${a.aMeanMs ?? "–"} ms</b>（热漂移 ${a.aDriftPct ?? "–"}%） → B 均值 <b>${a.bMeanMs ?? "–"} ms</b>（热漂移 ${a.bDriftPct ?? "–"}%）
+    · 净变化 <b>${a.deltaMs ?? "–"} ms (${a.deltaPct ?? "–"}%)</b> ${a.reason ? `· 原因：${esc(a.reason)}` : ""}</p>
+    <table><tr><th style="text-align:left">GPU Scope</th><th>A (ms)</th><th>B (ms)</th><th>Δ (ms)</th><th>Δ (%)</th></tr>${rows}</table>`;
+  }
+
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>硬件 Roofline 与生命周期门禁账本</title>
+<style>body{font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif;margin:18px;background:#101216;color:#e4e6eb}
+table{border-collapse:collapse;width:100%;margin:10px 0}td,th{border:1px solid #2d323e;padding:4px 8px;text-align:right}
+th{background:#1b1f28;color:#b8c0d4}.ok{color:#66d386;font-weight:600}.bad{color:#ee6e6e;font-weight:600}.mid{color:#e6bd5d}small{color:#949cb0}</style></head>
+<body><h1>硬件 Roofline (T_floor / η) 与全生命周期门禁账本</h1>
+<p>目标显卡：<b>${esc(report.gpu?.name ?? "")}</b>（峰值带宽 ${report.gpu?.bandwidthGBps ?? "–"} GB/s · FP32 ${report.gpu?.fp32Tflops ?? "–"} TFLOPS） · 总结论：<span class="${cls(report.status)}">${esc(report.status)}</span></p>
+${body}</body></html>`;
+}
+
+async function main() {
+  const args = parseRooflineArgs(process.argv.slice(2));
+  const gpu = resolveGpuProfile(defaultGpuHint(args.gpu));
+  const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `roofline-${args.mode}-${stamp()}`);
+  mkdirSync(outRoot, { recursive: true });
+
+  if (args.mode === "offline") {
+    if (!args.input || !existsSync(args.input)) throw new Error("offline mode requires an existing capture JSON file");
+    const raw = JSON.parse(readFileSync(args.input, "utf8"));
+    const roofline = evaluateSteadyRoofline({
+      capture: raw.capture ?? raw,
+      frameGraph: raw.frameGraph ?? null,
+      gpuProfile: gpu,
+      viewport: raw.viewport ?? [1920, 1080],
+      renderScale: raw.renderScale ?? args.renderScale,
+      thresholds: { minScopeEta: args.minScopeEta, maxLivePasses: args.maxLivePasses }
+    });
+    const report = { protocol: "eengine-roofline-ledger-v1", mode: "offline", status: roofline.status, gpu, poses: [{ id: raw.pose ?? "offline", roofline }] };
+    writeFileSync(join(outRoot, "roofline.json"), JSON.stringify(report, null, 2));
+    writeFileSync(join(outRoot, "report.html"), renderRooflineHtml(report));
+    log("done", { status: report.status, out: outRoot, report: join(outRoot, "report.html") });
+    process.exitCode = report.status === "PASS" ? 0 : report.status === "INVALID" ? 2 : 1;
+    return;
+  }
+
+  const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
+  const adapter = ADAPTERS[caseDef.adapter];
+  const hook = caseDef.adapter === "lighting-parity" ? "parityLab" : caseDef.adapter === "gi-lab" ? "giLab" : "provingGround";
+  const viewport = caseDef.viewport ?? [1920, 1080];
+  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: `roofline-${args.mode}`, waitMs: 120_000 });
+  let session;
+  let report;
+  try {
+    session = await openSession({ viewport });
+    await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+    await adapter.ready(session);
+    await adapter.configure(session, caseDef);
+    await adapter.step(session, 2);
+    if (!(await adapter.waitForFrames(session)).ready) throw new Error("Renderer produced no frame after configuring scene");
+    await waitWorldSdfQuiet(session, adapter);
+    await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
+
+    if (args.mode === "audit") {
+      const poseIds = args.poses ?? (caseDef.compare?.poses?.slice(0, 2) ?? [args.pose]);
+      const poses = [];
+      for (const id of poseIds) {
+        const pose = caseDef.poses.find((p) => p.id === id);
+        if (!pose) throw new Error(`Unknown pose '${id}'`);
+        const resolved = await adapter.setPose(session, pose);
+        await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+        await adapter.step(session, args.settle);
+        const capture = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
+        const frameGraph = await session.ecp("arch", "audit_framegraph", {});
+        const roofline = evaluateSteadyRoofline({
+          capture,
+          frameGraph,
+          gpuProfile: gpu,
+          viewport,
+          renderScale: args.renderScale,
+          thresholds: { minScopeEta: args.minScopeEta, maxLivePasses: args.maxLivePasses }
+        });
+        let tail = null;
+        if (args.motion) {
+          const mCap = await captureGpuPerf(session, { hook, frames: 96, warmup: 8, driver: { whipFrom: resolved, whipDeg: 70 } });
+          tail = evaluateTailSpikes(mCap.gpuCommandMs, mCap.hostAttemptWallMs);
+        }
+        poses.push({ id, roofline, tail });
+        log("pose", { id, status: roofline.status, etaPct: roofline.frame?.modeledAggregateEtaPct, tailStatus: tail?.status ?? null });
+      }
+      const statuses = poses.flatMap((p) => [p.roofline.status, ...(p.tail ? [p.tail.status] : [])]);
+      const status = statuses.includes("INVALID") ? "INVALID" : statuses.includes("FAIL") ? "FAIL" : "PASS";
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "audit", status, gpu, poses };
+    } else if (args.mode === "zero-tax") {
+      const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
+      await adapter.setPose(session, pose);
+      await adapter.step(session, 60);
+      const zeroTax = [];
+      for (const feat of args.features) {
+        await session.ecp("perf", "set_effects", { [feat]: false });
+        await adapter.step(session, 8); // allow frame-fence retirement to destroy disabled resources
+        const fg = await session.ecp("arch", "audit_framegraph", {});
+        const mem = await session.ecp("perf", "audit_memory", {});
+        const res = evaluateZeroWhenOff({ feature: feat, frameGraph: fg, memoryAudit: mem });
+        zeroTax.push(res);
+        log("zero-tax", res);
+        await session.ecp("perf", "set_effects", { [feat]: true });
+        await adapter.step(session, 8);
+      }
+      const statuses = zeroTax.map((z) => z.status);
+      const status = statuses.includes("INVALID") ? "INVALID" : statuses.includes("FAIL") ? "FAIL" : "PASS";
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "zero-tax", status, gpu, zeroTax };
+    } else if (args.mode === "abba") {
+      const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
+      const runLeg = async (label, overrides, effects) => {
+        if (effects) await session.ecp("perf", "set_effects", effects);
+        if (overrides?.length) await session.ecp("visual", "set_capture_overrides", { off: overrides });
+        else await session.ecp("visual", "clear_capture_overrides", {});
+        await adapter.setPose(session, pose);
+        await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+        await adapter.step(session, args.settle);
+        const cap = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
+        log("abba-leg", { leg: label, unionP50Ms: cap.gpuProductionUnionMs?.p50, cmdP50Ms: cap.gpuCommandMs?.p50 });
+        return cap;
+      };
+      const A1 = await runLeg("A1", args.aOverride, args.aEffects);
+      const B1 = await runLeg("B1", args.bOverride, args.bEffects);
+      const B2 = await runLeg("B2", args.bOverride, args.bEffects);
+      const A2 = await runLeg("A2", args.aOverride, args.aEffects);
+      await session.ecp("visual", "clear_capture_overrides", {});
+      const abba = evaluateAbba({ A1, B1, B2, A2 });
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "abba", status: abba.status, gpu, abba };
+    } else {
+      throw new Error(`Unknown roofline mode '${args.mode}'`);
+    }
+  } finally {
+    await session?.close().catch(() => {});
+    lock.release();
+  }
+
+  writeFileSync(join(outRoot, "roofline.json"), JSON.stringify(report, null, 2));
+  writeFileSync(join(outRoot, "report.html"), renderRooflineHtml(report));
+  log("done", { mode: args.mode, status: report.status, out: outRoot, report: join(outRoot, "report.html") });
+  process.exitCode = report.status === "PASS" ? 0 : report.status === "INVALID" ? 2 : 1;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 2; });
+}

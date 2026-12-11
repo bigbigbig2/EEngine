@@ -12,6 +12,8 @@ verifies:
     - engine/tests/oracle/gi-quality-gpu.mjs
     - tools/diagnostics/parity.mjs
     - tools/diagnostics/component-ledger.mjs
+    - tools/diagnostics/roofline-ledger.mjs
+    - tools/diagnostics/lib/roofline-model.mjs
     - tools/diagnostics/quick/run.mjs
 ---
 
@@ -74,10 +76,10 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 | 账目维度 | 核心度量指标与物理边界 | 权威采集工具与门禁口径 |
 | :--- | :--- | :--- |
-| **P1 · 稳态逐 Pass Roofline 账** | `GPU Production Union / Span`（P50 / P95）、逐 Scope 真 GPU 时间戳、DRAM 读写字节、$T_{\text{floor}}$ 与极限效率 $\eta$、整帧活跃 Pass 数与 Dispatch/Draw 数 | `node tools/diagnostics/quick/run.mjs timing`；优化归因必须走同条件串行四腿 **`A1 → B1 → B2 → A2` ABBA**（热漂移 `aDriftPct, bDriftPct <= 5%`），无 `timestamp-query` 时严禁拿 CPU 时间冒充 |
-| **P2 · 动态与流送长尾尖刺账** | 高速甩镜（`fast-whip`）、动态光源/动态遮挡体连续运动、虚拟几何（VG）批量页发布、VSM 脏页失效窗口下的 **P95 / P99 / Max 单帧 GPU 耗时** 与主线程 `hostAttemptWallMs` | `quick/run.mjs motion`、`diag` 运动轨迹与 VSM 失效压力测试；严禁稳态达标但流送发布或阴影失效单帧飙至数十乃至数百毫秒 |
+| **P1 · 稳态逐 Pass Roofline 账** | `GPU Production Union / Span`（P50 / P95）、逐 Scope 真 GPU 时间戳、DRAM 读写字节、$T_{\text{floor}}$ 与极限效率 $\eta$、整帧活跃 Pass 数与 Dispatch/Draw 数 | `node tools/diagnostics/roofline-ledger.mjs audit`、`node tools/diagnostics/quick/run.mjs timing`；优化归因必须走同条件串行四腿 **`A1 → B1 → B2 → A2` ABBA**（`roofline-ledger.mjs abba`，热漂移 `aDriftPct, bDriftPct <= 5%`），无 `timestamp-query` 时严禁拿 CPU 时间冒充 |
+| **P2 · 动态与流送长尾尖刺账** | 高速甩镜（`fast-whip`）、动态光源/动态遮挡体连续运动、虚拟几何（VG）批量页发布、VSM 脏页失效窗口下的 **P95 / P99 / Max 单帧 GPU 耗时** 与主线程 `hostAttemptWallMs` | `roofline-ledger.mjs audit --motion`、`quick/run.mjs motion`、`diag` 运动轨迹与 VSM 失效压力测试；严禁稳态达标但流送发布或阴影失效单帧飙至数十乃至数百毫秒 |
 | **P3 · 冷启动、PSO 编译与收敛账** | 首帧 GPU 完成时间、材质 PSO 编译窗口与展开后 WGSL 体积、VT 目标 Mip 收敛与 VG `view-settled` 耗时、Range IO / Worker / GPU BCn 转码吞吐率 | `validation/labs/pso-compile-attribution/`、`run.mjs` `cold-start` 位姿；持续剥离材质无关内联代码与串行 IO/分批锁，逼近磁盘/网络与驱动并行编译上限 |
-| **P4 · 显存工作集与零残留寿命账** | 常驻池与 FrameGraph 瞬态峰值（Transient Attachment 复用率）、4 GB / 8 GB 物理工作集水位、**特性关闭态严格 `0 Pass / 0 B`（Anchor A5）**、长时漫游浸泡零未释放增长 | `ResourceAccounting`、`ecp memory`、`run.mjs` `vram-soak` 位姿与生命周期 Oracle |
+| **P4 · 显存工作集与零残留寿命账** | 常驻池与 FrameGraph 瞬态峰值（Transient Attachment 复用率）、4 GB / 8 GB 物理工作集水位、**特性关闭态严格 `0 Pass / 0 B`（Anchor A5）**、长时漫游浸泡零未释放增长 | `node tools/diagnostics/roofline-ledger.mjs zero-tax`、`ResourceAccounting`、`ecp memory`、`run.mjs` `vram-soak` 位姿与生命周期 Oracle |
 | **P5 · 光追级 AAA 真值画质同账** | ① **物理分项闭合**（`emit / sun / local / diffInd / specInd` 同帧闭合误差 `<= 0.1%`，逐项对齐 Cycles）；<br>② **Cycles 观感对标硬门禁**（同显示变换下 **ColorVideoVDP JOD `>= 9.5`**、**LDR FLIP 均值 `<= 0.05`**、**FLIP `< 0.1` 像素 `>= 90%`**、**14 项现象打分卡全「到位」** + 用户目视确认；门槛只许提高不许降低）；<br>③ **局部与时域零缺陷**（T0 解析阴影边界/漏光、T1 块伪影/暗洞/能量 ROI、T2 零摊销参考下的拖影/闪烁/收敛帧数、T3 白炉能量守恒、全帧 `0 NaN/Inf/负值`） | `node tools/diagnostics/component-ledger.mjs`、`node tools/diagnostics/parity.mjs [--reference]`、`npm run diag:smoke` / `diag:layer` / `diag:full`（含 `-- --knobs` 旋钮画质-成本取舍扫描） |
 
 ---

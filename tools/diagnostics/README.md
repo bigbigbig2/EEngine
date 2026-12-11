@@ -7,6 +7,7 @@
 | **Cycles 观感对标** | 同场景、同相机、同显示变换下，引擎画面离 Cycles 有多远（感知分数 + 现象打分 + 目视） | `node tools/diagnostics/parity.mjs` |
 | **光照分项对账（10+ 子项 & 材质分层）** | 5 主项闭合 + 太阳/局部光漫反射与高光、1 次天空 vs 多次弹射、透射、按粗糙度/金属度/清漆材质层各自离 Cycles 多远 | `node tools/diagnostics/component-ledger.mjs`（§4） |
 | **动态视频 & FSR3 时空对标** | 连续 60 FPS 多源动态轨迹 + FSR3 超分（`1.0x / 0.77x / 0.67x`）下的 ColorVideoVDP 真视频 JOD、运动重投影高频闪烁、动态清晰度保持率 | `node tools/diagnostics/video-parity.mjs`（§5） |
+| **硬件 Roofline & ABBA 自动门禁** | 逐 Scope 物理带宽/算力理论下限 $T_{\text{floor}}$、极限效率 $\eta$、P2 动态长尾尖刺、P4 关闭态 `0 Pass / 0 B`、四腿 `A1→B1→B2→A2` ABBA 归因 | `node tools/diagnostics/roofline-ledger.mjs`（§7） |
 | **参与介质 / 体积光雾解析真值** | 非网格效果（体积雾、丁达尔光束、大气单次散射、湿滑表面 PBR 映射）的双精度 T0 解析/数值真值与 Cycles 3D 密度场导出 | `tools/diagnostics/oracles/t0-analytic-volume.mjs`（§6） |
 | **快检（V1）** | 改光照 / GI 时 1–3 分钟内看分项、收敛、缓存、耗时 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
 | 缺陷诊断（gi-lab 全测） | 哪里有缺陷、属于哪个模块（真值 T0–T3 + 检测器 + 归因，支持 `--render-scale` FSR3 校验） | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
@@ -182,3 +183,22 @@ node tools/diagnostics/video-parity.mjs --metrics-only .local/diagnostics/video-
 
 - **T0 双精度解析/数值体积积分器**：内置均匀介质闭式解（`analyticUniformVolumeBeam`，用于自标定）与 IEEE-754 float64 步进积分器（`integrateVolumeRay` / `analyticVolumeImage`），支持指数高度雾、3D 体素密度场、各向同性 / Rayleigh / Henyey-Greenstein / Cornette-Shanks / 双瓣相位函数，以及基于场景三角形 BVH 的精确丁达尔体积阴影光束遮挡，不依赖引擎 Froxel 或时域历史近似。
 - **Cycles 3D 体积密度场与湿滑 PBR 材质同步**：`exportVolumeGridForCycles` 将任意世界包围盒内的引擎介质采样为确定性 `eengine-t1-volume-grid-v1`（`.f32` 三维密度栅格 + `volume.json`）供 Cycles `Principled Volume` 1:1 消费；`effectiveWetSurfaceMaterial` 将动态雨水孔隙吸光变暗与水膜清漆层（`IOR = 1.333`）映射为标准 `Principled BSDF` 参数。
+
+
+---
+
+## 7. 硬件 Roofline（$T_{\text{floor}} / \eta$）、`0 Pass / 0 B` 与四腿 ABBA 自动门禁（`roofline-ledger.mjs`）
+
+将 [统一性能与画质度量账本](../../docs/performance/README.md) 的物理公式与全生命周期考核（P1 / P2 / P4 / Break-Even / ABBA）固化为可执行代码门禁（退出码 `0 = PASS`，`1 = FAIL`，`2 = INVALID`）：
+
+```
+node tools/diagnostics/roofline-ledger.mjs audit --poses hall,atrium [--render-scale 0.67] [--motion] [--max-live-passes 20]
+node tools/diagnostics/roofline-ledger.mjs zero-tax --features ao,sssr,gi,bloom
+node tools/diagnostics/roofline-ledger.mjs abba --a-override revert.m5-ao --pose hall --frames 64
+node tools/diagnostics/roofline-ledger.mjs offline <capture.json> --gpu gtx-1650-ti
+```
+
+- **P1 稳态逐 Scope Roofline 拆账（`audit` / `offline`）**：读取硬件 GPU 时间戳全量文档（`includeDocument: true`，不截断 Top-20；缺少 `timestamp-query` 直接判 `INVALID`，严禁拿 CPU 时间冒充），按目标显卡物理峰值（默认自 `.local/tools/toolchain-manifest.json` 识别 `GTX 1650 Ti 192.0 GB/s` 或 `RTX 2060 SUPER 448.0 GB/s`）与内外分辨率（自动区分 FSR3 内部分辨率 Pass 与显示输出 Pass）计算每项 Scope 的最小必需 DRAM 读写字节、算力/纹理物理下限 $T_{\text{floor}}$、极限效率 $\eta = T_{\text{floor}} / T_{\text{p50}}$，并按**可回收余量 `wasteMs = p50 - T_floor` 降序排列**，同时审计 FrameGraph 死瞬态资源、时域历史失效风暴与单队列未归因屏障间隙。
+- **P2 动态甩镜长尾门禁（`audit --motion`）**：废除 `16.667 ms` 固定帧率及格线，专门考核高速甩镜/失效窗口下的帧分布尖刺比（`P99 / P50`、`Max / P50` 与绝对尖刺超额 `Max - P50`）。
+- **P4 特性关闭态 `0 Pass / 0 B` 审计（`zero-tax`）**：依次关闭指定子系统并等待帧栅栏回收后，校验 `audit_framegraph` 中该子系统残留活跃 Pass 数为 `0` 且 `ResourceAccounting` 残留显存为 `0 B`。
+- **串行四腿 `A1 → B1 → B2 → A2` ABBA 门禁（`abba`）**：对称抵消线性热漂移，双臂自身漂移 `> 5%` 自动判 `INVALID`，输出无偏净收益 $\Delta\text{ms} / \Delta\%$ 与逐 Scope 差值表至 `roofline.json` 与 `report.html`。
