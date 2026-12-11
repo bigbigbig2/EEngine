@@ -239,9 +239,10 @@ function perfWhile(s, spec) {
 const CHECKS = {
   async terms(o) {
     const args = ["tools/diagnostics/component-ledger.mjs", "--engine-only", "--poses", (o.poses ?? [o.pose]).join(","), "--pose-settle", String(o.settle ?? 2400)];
+    if (o.override.length) args.push("--override", o.override.join(","));
     const r = spawnSync(process.execPath, args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     for (const line of r.stdout.split(/\r?\n/)) {
-      try { const j = JSON.parse(line); if (j.stage === "engine" || j.stage === "done") emit(j); } catch { /* not a record */ }
+      try { const j = JSON.parse(line); if (j.stage === "session" || j.stage === "engine" || j.stage === "done") emit(j); } catch { /* not a record */ }
     }
     if (r.status !== 0) throw new Error(r.stderr.split(/\r?\n/).slice(-6).join(" | "));
     return "external";

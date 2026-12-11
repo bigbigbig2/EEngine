@@ -23,7 +23,7 @@ function makeHookAdapter(id, hook, defaultPage) {
           return { ready: r.ready, failure: r.failure, gpuErrors: r.gpuErrors };
         }).catch(() => null);
         const state = await Promise.race([poll, new Promise((r) => setTimeout(() => r(null), 15_000))]);
-        if (state?.failure) throw new Error(`${id} failed: ${state.failure}`);
+        if (state?.failure) throw new Error(`${id} failed: ${state.failure}${state.gpuErrors?.length ? " :: " + state.gpuErrors.join(" | ") : ""}`);
         if (state?.ready) return state;
         await new Promise((r) => setTimeout(r, 250));
       }
