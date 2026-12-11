@@ -253,7 +253,7 @@ test("CPU-GPU Sim 3 (Wave 3): PrevLitHistory mock-GPU half-res lifecycle, abort 
     viewProjection: new Float32Array(16),
     source: { litColor: dummyTex, depth: dummyTex, instanceId: dummyTex, preExposure: dummyBuf },
   });
-  assert.equal(dispatchCount, 1);
+  assert.equal(dispatchCount, 4, "half-res mip 0 capture + mips 1..3 pyramid downsample in 1 compute pass");
   assert.equal(prevLit.snapshot(2, false).valid, true);
   abortCb();
   assert.equal(prevLit.snapshot(2, false).valid, false, "aborted submit must roll back captured frame");

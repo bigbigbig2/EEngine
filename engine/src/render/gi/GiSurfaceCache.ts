@@ -9,7 +9,13 @@ import {
   giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
   GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
   GI_SURFACE_CACHE_N_BIRTH_PER_STEP, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
-  GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
+  GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_SETTLE_STEPS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
+  GI_SURFACE_CACHE_VSM_BINDINGS,
+  GI_SURFACE_CACHE_CONVERGE_STEPS, GI_SURFACE_CACHE_COUNTER_WORDS, GI_SURFACE_CACHE_K_STILL,
+  GI_SURFACE_CACHE_LIT_PRIORITY_BIT, GI_SURFACE_CACHE_LOCAL_LIGHT_BIT, GI_SURFACE_CACHE_QUEUE_FIX_BIT,
+  GI_SURFACE_CACHE_RAMP_END_STEPS, GI_SURFACE_CACHE_RAMP_START_STEPS, GI_SURFACE_CACHE_SHORT_WINDOW,
+  GI_SURFACE_CACHE_SHORT_WINDOW_BIT, GI_SURFACE_CACHE_SUN_EPOCH_BIT, GI_SURFACE_CACHE_CAMERA_STILL_BIT,
+  GI_SURFACE_CACHE_VOID_HOLD_BIT, GI_SURFACE_CACHE_VSM_EXACT_BIT,
 } from "../../shaders/gi/gi_surface_cache.js";
 import { GI_DIRTY_BOX_LIMIT, GI_DYNAMIC_MASK_WORDS, giPackDirtyBoxes, type GiDirtyBox } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
@@ -29,7 +35,9 @@ interface OwnerPipelines {
   readonly updateTrace: GPUComputePipeline;
   readonly apply: GPUComputePipeline;
 }
-const ownerPipelines = new WeakMap<GPUDevice, Map<boolean, Promise<OwnerPipelines>>>();
+const ownerPipelines = new WeakMap<GPUDevice, Map<string, Promise<OwnerPipelines>>>();
+/** update_trace of the sun-VSM variant binds one more storage buffer (13 -> 14 per stage). */
+const SUN_VSM_MIN_STORAGE_BUFFERS = 14;
 const clampPipelines = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline, GPUComputePipeline]>>();
 /** Dummy 1x1 environment texture bound at group 2 binding 2 whenever there is no authored
  * environment to sample (physical sky active, or no environment at all): the WGSL always
@@ -41,6 +49,7 @@ const sharedLayouts = new WeakMap<GPUDevice, {
   readonly group3Decay: GPUBindGroupLayout;
   readonly group3Birth: GPUBindGroupLayout;
   readonly group3Update: GPUBindGroupLayout;
+  readonly group3UpdateVsm: GPUBindGroupLayout;
   readonly group0: GPUBindGroupLayout;
   readonly empty: GPUBindGroupLayout;
 }>();
@@ -79,6 +88,13 @@ function sharedBufferLayouts(device: GPUDevice) {
       [storage(0), storage(4), storageRead(6), storageRead(7), storageRead(11)] });
     const group3Update = device.createBindGroupLayout({ label: "GI surface cache group 3 (update)", entries:
       [storage(1), storage(8), uniform(9), uniform(12), storageRead(13), storageRead(14)] });
+    const vb = GI_SURFACE_CACHE_VSM_BINDINGS;
+    const group3UpdateVsm = device.createBindGroupLayout({ label: "GI surface cache group 3 (update, sun VSM)", entries: [
+      storage(1), storage(8), uniform(9), uniform(12), storageRead(13), storageRead(14),
+      uniform(vb.constants), storageRead(vb.descriptors),
+      { binding: vb.atlas, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+      { binding: vb.sampler, visibility: GPUShaderStage.COMPUTE, sampler: { type: "non-filtering" } },
+    ] });
     const group0 = device.createBindGroupLayout({ label: "GI surface cache group 0 (World SDF tracing, shared)", entries: [
       storageRead(0), storageRead(1),
       { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
@@ -87,7 +103,7 @@ function sharedBufferLayouts(device: GPUDevice) {
       { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
     ] });
     const empty = device.createBindGroupLayout({ label: "GI surface cache empty placeholder", entries: [] });
-    layouts = { group1, group3Decay, group3Birth, group3Update, group0, empty };
+    layouts = { group1, group3Decay, group3Birth, group3Update, group3UpdateVsm, group0, empty };
     sharedLayouts.set(device, layouts);
   }
   return layouts;
@@ -122,11 +138,14 @@ function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLa
 async function compileOwner(
   device: GPUDevice,
   physical: boolean,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,
+  sunVsm = false
 ): Promise<OwnerPipelines> {
-  const module = device.createShaderModule({ label: `GI surface cache (physical=${physical})`, code: giSurfaceCacheOwnerWgsl(physical) });
+  const module = device.createShaderModule({ label: `GI surface cache (physical=${physical}, sunVsm=${sunVsm})`,
+    code: giSurfaceCacheOwnerWgsl(physical, sunVsm) });
   const compile = PipelineCompilationQueue.forDevice(device);
-  const { group0, group1, group3Decay, group3Birth, group3Update, empty } = sharedBufferLayouts(device);
+  const { group0, group1, group3Decay, group3Birth, group3Update: group3UpdateBase, group3UpdateVsm, empty } = sharedBufferLayouts(device);
+  const group3Update = sunVsm ? group3UpdateVsm : group3UpdateBase;
   const group2 = environmentLayout(device, physical);
   const decayLayout = device.createPipelineLayout({ label: `GI surface cache decay layout`,
     bindGroupLayouts: [empty, group1, empty, group3Decay] });
@@ -150,18 +169,20 @@ async function compileOwner(
 async function compile(
   device: GPUDevice,
   physical: boolean,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,
+  sunVsm = false
 ): Promise<OwnerPipelines> {
-  let byPhysical = ownerPipelines.get(device);
-  if (byPhysical === undefined) {
-    byPhysical = new Map();
-    ownerPipelines.set(device, byPhysical);
+  let byKey = ownerPipelines.get(device);
+  if (byKey === undefined) {
+    byKey = new Map();
+    ownerPipelines.set(device, byKey);
   }
-  let pending = byPhysical.get(physical);
+  const key = `${physical}/${sunVsm}`;
+  let pending = byKey.get(key);
   if (pending === undefined) {
-    pending = compileOwner(device, physical, priority);
-    byPhysical.set(physical, pending);
-    void pending.catch(() => { byPhysical!.delete(physical); });
+    pending = compileOwner(device, physical, priority, sunVsm);
+    byKey.set(key, pending);
+    void pending.catch(() => { byKey!.delete(key); });
   }
   return pending;
 }
@@ -205,6 +226,14 @@ const RESET_GROUPS = groups(Math.max(GI_SURFACE_CACHE_N_BIRTH, GI_SURFACE_CACHE_
 const DECAY_GROUPS = groups(GI_SURFACE_CACHE_CAPACITY);
 const BIRTH_GROUPS = groups(GI_SURFACE_CACHE_N_BIRTH);
 
+/** Sun VSM sampling inputs (identical to `FogVsmInputs`). */
+export interface GiSunVsmInputs {
+  readonly constants: GPUBuffer;
+  readonly descriptors: { readonly buffer: GPUBuffer; readonly offset: number; readonly size: number };
+  readonly atlas: GPUTextureView;
+  readonly sampler: GPUSampler;
+}
+
 /** Inputs the World reference camera, sun and environment that `step()` needs each serial;
  * supplied by `GiRenderer.encode` from its `GiRendererFrameInput`. */
 export interface GiSurfaceCacheStepInput {
@@ -223,6 +252,11 @@ export interface GiSurfaceCacheStepInput {
   readonly lightingResponse?: 0 | 1 | 2 | boolean;
   /** Optional G3b World light grid resources; falls back to an internal empty grid when omitted. */
   readonly lightGrid?: GiLightGridResources;
+  /**
+   * M1: this frame's sun VSM (same inputs as the froxel fog). When present, update_trace takes cell sun visibility
+   * from qualified VSM pages and keeps the SDF shadow ray only where the VSM has none.
+   */
+  readonly sunVsm?: GiSunVsmInputs;
   /** Supplied only when `materials.virtual` is true (VT-routed Native materials): the VT
    * residency owner's per-command query feedback ring (see `VirtualTextureResidency
    * .beginQueryFeedback`). NOT exercised by any GPU run yet (G1 steps 1-3 never reached a
@@ -279,6 +313,9 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly frameControlScratch = new Uint32Array(4);
   private readonly pipelinesByPhysical = new Map<boolean, OwnerPipelines>();
   private readonly pendingPhysical = new Set<boolean>();
+  /** M1 sun-VSM variants (update_trace / apply only); compiled on first use, base variant runs until ready. */
+  private readonly vsmPipelinesByPhysical = new Map<boolean, OwnerPipelines>();
+  private readonly pendingVsmPhysical = new Set<boolean>();
   private readonly pendingJobs = new Set<Promise<void>>();
   private clampPipeline: GPUComputePipeline | null = null;
   private resetLocalPipeline: GPUComputePipeline | null = null;
@@ -291,8 +328,19 @@ export class GiSurfaceCache extends GiGpuOwner {
   steps = 0;
   private stepsSinceClear = 0;
   private stationarySteps = 0;
+  /** M1 R5: steps the reference camera has been still, NOT gated by the World SDF backlog (stationarySteps is, and
+   * keeps gating the every-4th-frame skip). Drives the full still budget and the multi-ray update. */
+  private cameraStillSteps = 0;
+  private diagnosticClearPending = false;
+  private lastRaysPerUpdate = 1;
+  private lastBudgetWord = 0;
+  private lastRayWord = 0;
+  /** Sun the last step used (cachevs reads it: the world uniform has no COPY_SRC). */
+  private readonly lastSun = new Float32Array([0, 1, 0, 0, 0, 0]);
   private staticIdleFrames = 0;
   private teleportBurstSteps = 0;
+  private lastSunEpoch = -1;
+  private sunEpochBurstSteps = 0;
   private lastCameraX = Number.NaN;
   private lastCameraY = Number.NaN;
   private lastCameraZ = Number.NaN;
@@ -324,12 +372,12 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.emptyLightGridData = this.allocate("empty light grid", 128 * 4, storageWrite);
       this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 4, storage);
-      this.counters = this.allocate("decay counters", 48, storage | GPUBufferUsage.INDIRECT);
+      this.counters = this.allocate("decay counters", GI_SURFACE_CACHE_COUNTER_WORDS * 4, storage | GPUBufferUsage.INDIRECT);
       this.decayControl = this.allocate("decay control", 16, uniform);
       this.frameControl = this.allocate("frame control", 16, uniform);
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
       this.birthHits = this.allocate("birth hits", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_HIT_BYTES, storage);
-      this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storage);
+      this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storageWrite);
       this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 32, storage);
 
       const layouts = sharedBufferLayouts(device);
@@ -376,6 +424,10 @@ export class GiSurfaceCache extends GiGpuOwner {
     return Promise.all([
       GiExactTrace.prewarm(device, priority),
       compile(device, physical, priority),
+      // M1 R7: the sun-VSM variant too, so a cold start does not run SDF-only sun visibility until it compiles.
+      ...(device.limits.maxStorageBuffersPerShaderStage >= SUN_VSM_MIN_STORAGE_BUFFERS
+        ? [compile(device, physical, priority, true)]
+        : []),
       compileClamp(device, priority),
     ]).then(() => undefined);
   }
@@ -417,6 +469,9 @@ export class GiSurfaceCache extends GiGpuOwner {
             owner.pendingPhysical.delete(physical);
           })
       );
+      // M1 R7: compile the sun-VSM variant alongside, not on the first frame that supplies a VSM; otherwise the
+      // first seconds of every cold start mix SDF-ray and VSM sun visibility into the cache.
+      owner.ensureSunVsmVariant(physical);
     }
     return owner;
   }
@@ -446,6 +501,32 @@ export class GiSurfaceCache extends GiGpuOwner {
           this.pendingPhysical.delete(physical);
         })
     );
+    this.ensureSunVsmVariant(physical);
+  }
+
+  private ensureSunVsmVariant(physical: boolean): void {
+    if (
+      this.stopped ||
+      this.vsmPipelinesByPhysical.has(physical) ||
+      this.pendingVsmPhysical.has(physical) ||
+      this.device.limits.maxStorageBuffersPerShaderStage < SUN_VSM_MIN_STORAGE_BUFFERS
+    ) {
+      return;
+    }
+    this.pendingVsmPhysical.add(physical);
+    this.trackJob(
+      compile(this.device, physical, PipelineCompilationPriority.Normal, true)
+        .then(
+          (compiled) => {
+            if (this.stopped) return;
+            this.vsmPipelinesByPhysical.set(physical, compiled);
+          },
+          (error) => { console.error("GI/surface cache sun-VSM pipeline compile failed:", error); }
+        )
+        .finally(() => {
+          this.pendingVsmPhysical.delete(physical);
+        })
+    );
   }
 
   /** True once compute pipelines are compiled and ready to execute. */
@@ -463,7 +544,12 @@ export class GiSurfaceCache extends GiGpuOwner {
   get diagnostics() {
     return Object.freeze({ cursor: this.cursor, tilesCleared: this.tilesCleared,
       environmentClamps: this.environmentClamps, localLightResets: this.localLightResets,
-      localBoxInvalidations: this.localBoxInvalidations, steps: this.steps });
+      localBoxInvalidations: this.localBoxInvalidations, steps: this.steps,
+      // M1: what the last step ran (bounce rays per update, budget control word) and whether sun-VSM is compiled.
+      raysPerUpdate: this.lastRaysPerUpdate, budgetWord: this.lastBudgetWord, rayWord: this.lastRayWord,
+      sunDirection: Array.from(this.lastSun.subarray(0, 3)), sunIrradiance: Array.from(this.lastSun.subarray(3, 6)),
+      cameraStillSteps: this.cameraStillSteps, stationarySteps: this.stationarySteps,
+      sunVsmReady: this.vsmPipelinesByPhysical.size > 0 });
   }
 
   /** Uploads G3a dynamic-instance bitset (consumed in birth_apply -> dynamic hits become void). */
@@ -487,9 +573,15 @@ export class GiSurfaceCache extends GiGpuOwner {
    * (`GI_SURFACE_CACHE_LOOKUP_WGSL`, group 1). */
   get lookupResources(): { readonly keys: GPUBuffer; readonly life: GPUBuffer; readonly geometry: GPUBuffer;
     readonly material: GPUBuffer; readonly indirect: GPUBuffer; readonly sun: GPUBuffer;
-    readonly worldUniform: GPUBuffer; readonly local: GPUBuffer; readonly counters: GPUBuffer } {
+    readonly worldUniform: GPUBuffer; readonly local: GPUBuffer; readonly counters: GPUBuffer;
+    /** Last step's update lanes (cell index per lane) and staging (flags word carries GI_SURFACE_CACHE_DIAG). */
+    readonly updateQueue: GPUBuffer; readonly staging: GPUBuffer;
+    /** Last birth batch: exact hits (GiSceneHit) and their evaluated materials (GiSceneMaterial), per lane. */
+    readonly birthQueue: GPUBuffer; readonly birthHits: GPUBuffer; readonly birthMaterials: GPUBuffer } {
     return { keys: this.keys, life: this.life, geometry: this.geometry, material: this.material,
-      indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, local: this.local, counters: this.counters };
+      indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, local: this.local, counters: this.counters,
+      updateQueue: this.updateQueue, staging: this.staging,
+      birthQueue: this.birthQueue, birthHits: this.birthHits, birthMaterials: this.birthMaterials };
   }
 
   /** Clears the key array (design §3.2 "失效": material/geometry revision change ->
@@ -502,7 +594,25 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.tilesCleared++;
     this.stepsSinceClear = 0;
     this.stationarySteps = 0;
+    // M1 R2: a cleared cache restarts convergence, so the still-camera short window applies again.
+    this.cameraStillSteps = 0;
     this.staticIdleFrames = 0;
+    this.lastSunEpoch = -1;
+    this.sunEpochBurstSteps = 0;
+  }
+
+  /** Capture-only (diagnostics, 2026-12-11): ask GiRenderer to run invalidateFull at its normal full-clear point
+   * (before the GI/World pass opens; clearing inside step() hit a GPUValidationError because the shared pass is
+   * open). Used by `converge --flush` to re-converge from an empty cache once streaming has settled. */
+  requestDiagnosticClear(): void {
+    this.diagnosticClearPending = true;
+  }
+
+  /** Returns and clears the pending diagnostic clear request (GiRenderer only). */
+  takeDiagnosticClear(): boolean {
+    const pending = this.diagnosticClearPending;
+    this.diagnosticClearPending = false;
+    return pending;
   }
 
   /** Clamps every occupied cell's indirect sample count to <= 2 (design §3.2 "失效":
@@ -565,7 +675,10 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (
       this.stopped ||
       this.stepsSinceClear < 96 ||
-      this.stationarySteps < 64 ||
+      // M1 (2026-12-10): a stationary view keeps stepping every frame until it has converged (multi-bounce
+      // energy needs throughput: lighting-parity floor indirect diffuse 0.67 -> 0.94 of Cycles at 2400 frames),
+      // then drops to every 4th frame. revert.gi-cache-rate restores the old 64-step settle.
+      this.stationarySteps < (captureAmortizationOff("revert.gi-cache-rate") ? 64 : GI_SURFACE_CACHE_SETTLE_STEPS) ||
       this.teleportBurstSteps > 0 ||
       this.pendingDirtyBoxCount > 0 ||
       lightingResponse !== 0 ||
@@ -640,13 +753,66 @@ export class GiSurfaceCache extends GiGpuOwner {
     const respCode = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
     // Wave 3: hard-cap totalSubSteps = 1 always; expand 1-pass update budget to 8,192 on stage-1
     // lighting response, keep 4,096 during cold-start / stage-2 settle, and throttle to 2,048 in steady state.
+    // M1 (2026-12-10): stationary steps use the full 8,192 budget (static hall +0.16 ms/frame while settling;
+    // the update pass early-outs on empty queue slots). Moving steps keep 2,048 / 4,096: the full budget there
+    // cost +0.5–0.8 ms/frame on the lighting-parity camera route.
+    // M1 R5: the still-camera budget no longer waits for the SDF streaming backlog (revert.gi-cache-still = old gate).
+    const stillSteps = captureAmortizationOff("revert.gi-cache-still") ? this.stationarySteps : this.cameraStillSteps;
+    const cameraStill = stillSteps >= 8;
+    const stationaryFull = !captureAmortizationOff("revert.gi-cache-rate") && cameraStill;
     const updateBudget =
-      respCode === 1
+      respCode === 1 || stationaryFull
         ? GI_SURFACE_CACHE_U_CELLS_RESPONSE
         : respCode === 2 || this.stepsSinceClear < 64 || this.teleportBurstSteps > 0
           ? GI_SURFACE_CACHE_U_CELLS
           : GI_SURFACE_CACHE_U_CELLS_STEADY;
     const updateGroups = groups(updateBudget);
+    // M1 R1 / R2: K stratified bounce rays and (for the first CONVERGE_STEPS still steps) a short E_ind window, on
+    // still non-response steps only. Moving / lighting-response steps keep 1 ray and their windows, so motion cost
+    // and response behaviour do not move. R3 lit priority and R6 screen-matched local light apply to every step.
+    const queueFix = !captureAmortizationOff("revert.gi-cache-queue");
+    const sunEpochU32 = input.sunEpoch >>> 0;
+    if (this.lastSunEpoch !== sunEpochU32 || respCode !== 0) {
+      this.lastSunEpoch = sunEpochU32;
+      this.sunEpochBurstSteps = 8;
+    } else if (this.sunEpochBurstSteps > 0) {
+      this.sunEpochBurstSteps--;
+    }
+    const multiRay = !captureAmortizationOff("revert.gi-cache-multiray");
+    const multiRayStep = multiRay && respCode === 0 && cameraStill;
+    const raysPerUpdate = multiRayStep ? GI_SURFACE_CACHE_K_STILL : 1;
+    const windowEnabled = multiRayStep && !captureAmortizationOff("revert.gi-cache-window");
+    const shortWindow = windowEnabled && !queueFix && stillSteps < GI_SURFACE_CACHE_CONVERGE_STEPS;
+    // M1 queue/window convergence (2026-12-11): hold 8 rays during the initial 92 still steps (while World SDF/BLAS
+    // pages finish streaming and 1st..3rd-hop cells populate at 4/8 = 0.5 step weight), then ramp linearly 8 -> 20
+    // over still steps 92..140 (sample-value-independent, unbiased) and lock steady bounce birth to 1st-hop spawners.
+    let windowCap = 0;
+    const steadyWindowCap = queueFix ? 20 : 32;
+    if (windowEnabled && queueFix && stillSteps < GI_SURFACE_CACHE_RAMP_END_STEPS) {
+      windowCap = stillSteps < GI_SURFACE_CACHE_RAMP_START_STEPS
+        ? GI_SURFACE_CACHE_SHORT_WINDOW
+        : Math.min(steadyWindowCap, GI_SURFACE_CACHE_SHORT_WINDOW + Math.floor((stillSteps - GI_SURFACE_CACHE_RAMP_START_STEPS) / 4));
+    }
+    // M1 (2026-12-10 measurement): the adaptive budget (active / 8) cut still steps from 8,192 to ~4,650 cells on
+    // lighting-parity floor (37k queried active cells); removed. Still steps use the fixed 8,192 budget.
+    const budgetWord = (updateBudget |
+      (captureAmortizationOff("revert.gi-cache-lit-priority") ? 0 : GI_SURFACE_CACHE_LIT_PRIORITY_BIT) |
+      (queueFix ? GI_SURFACE_CACHE_QUEUE_FIX_BIT : 0) |
+      (queueFix && stillSteps >= 64 ? GI_SURFACE_CACHE_CAMERA_STILL_BIT : 0) |
+      (queueFix && stillSteps >= 160 ? GI_SURFACE_CACHE_VOID_HOLD_BIT : 0) |
+      (this.sunEpochBurstSteps > 0 ? GI_SURFACE_CACHE_SUN_EPOCH_BIT : 0)) >>> 0;
+    // The first R2 (variance-guided shortening) was removed: an all-dark 4-ray set has zero variance and tripped the
+    // test far more often than a set with a bright hit, biasing E_ind low (floor -15 % at 1,200 frames).
+    const rayWord = (raysPerUpdate |
+      (shortWindow ? GI_SURFACE_CACHE_SHORT_WINDOW_BIT : 0) |
+      (captureAmortizationOff("revert.gi-cache-vsm-exact") ? 0 : GI_SURFACE_CACHE_VSM_EXACT_BIT) |
+      (captureAmortizationOff("revert.gi-cache-local-light") ? 0 : GI_SURFACE_CACHE_LOCAL_LIGHT_BIT) |
+      ((windowCap & 0xff) << 16)) >>> 0;
+    this.lastRaysPerUpdate = raysPerUpdate;
+    this.lastBudgetWord = budgetWord;
+    this.lastRayWord = rayWord;
+    this.lastSun.set(input.sunDirection, 0);
+    this.lastSun.set(input.sunIrradiance, 3);
     const camX = input.referenceCamera[0];
     const camY = input.referenceCamera[1];
     const camZ = input.referenceCamera[2];
@@ -677,6 +843,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
       this.stationarySteps = 0;
+      this.cameraStillSteps = 0;
       this.staticIdleFrames = 0;
       this.lastCameraX = camX;
       this.lastCameraY = camY;
@@ -686,17 +853,24 @@ export class GiSurfaceCache extends GiGpuOwner {
         this.lastForwardY = input.referenceForward[1];
         this.lastForwardZ = input.referenceForward[2];
       }
-    } else if (sdfBacklog === 0) {
-      this.stationarySteps++;
+    } else {
+      this.cameraStillSteps++;
+      if (sdfBacklog === 0) this.stationarySteps++;
     }
     let birthBudget: number;
-    if (this.stepsSinceClear < 24 || captureAmortizationOff("gi.surface-cache-birth")) {
+    if (
+      this.stepsSinceClear < 24 ||
+      captureAmortizationOff("gi.surface-cache-birth") ||
+      (queueFix && stationaryFull)
+    ) {
+      // M1 queue/birth convergence: while the camera is stationary, drain requested births at full 2,048/step
+      // capacity so ~100k cold-start / bounce-discovered cells finish birthing by frame ~80–95 instead of trickling
+      // at 512/step across 240+ frames. Once the birth queue drains, GiExactTrace and GiSceneMaterials indirect-
+      // dispatch 0 workgroups (counters[4] / counters[8] == 0), so steady-state cost is unchanged; moving steps
+      // keep 512/step.
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
     } else {
-      // R4a (2026-12-10): one uniform budget for moving, teleporting and stationary steps. The old
-      // amortization (128–192 every 2nd / 4th moving step, 8 every 8th stationary step) left 150k
-      // requested cells unborn on lighting-parity; lifting it lowered motion frame time (the queue drains
-      // and screen probes hit ready cells), see architecture review §10.5.
+      // R4a (2026-12-10): uniform 512/step budget for moving / teleporting steps.
       if (this.teleportBurstSteps > 0) this.teleportBurstSteps--;
       birthBudget = GI_SURFACE_CACHE_N_BIRTH_PER_STEP;
     }
@@ -705,18 +879,32 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.decayControlScratch[0] = this.cursor;
     this.decayControlScratch[1] = windowSize;
     this.decayControlScratch[2] = ((dirtyCount & 0xffff) | (((birthBudget + 1) & 0xffff) << 16)) >>> 0;
-    this.decayControlScratch[3] = updateBudget;
+    this.decayControlScratch[3] = budgetWord;
     this.device.queue.writeBuffer(this.decayControl, 0, this.decayControlScratch);
     this.frameControlScratch[0] = input.frameIndex >>> 0;
     this.frameControlScratch[1] = respCode;
-    this.frameControlScratch[2] = updateBudget;
-    this.frameControlScratch[3] = 0;
+    this.frameControlScratch[2] = budgetWord;
+    this.frameControlScratch[3] = rayWord;
     this.device.queue.writeBuffer(this.frameControl, 0, this.frameControlScratch);
     this.cursor = (this.cursor + GI_SURFACE_CACHE_UPDATE_WINDOW) % GI_SURFACE_CACHE_CAPACITY;
 
+    // M1: sun visibility from the screen's sun VSM where it has pages (revert.gi-cache-vsm = SDF ray only).
+    const sunVsm =
+      input.sunVsm !== undefined &&
+      !captureAmortizationOff("revert.gi-cache-vsm") &&
+      this.device.limits.maxStorageBuffersPerShaderStage >= SUN_VSM_MIN_STORAGE_BUFFERS
+        ? input.sunVsm
+        : undefined;
+    let update = pipelines;
+    if (sunVsm !== undefined) {
+      const vsmPipelines = this.vsmPipelinesByPhysical.get(physical);
+      if (vsmPipelines === undefined) this.ensureSunVsmVariant(physical);
+      else update = vsmPipelines;
+    }
+    const usingVsm = sunVsm !== undefined && update !== pipelines;
     const traceResources = input.worldSdf.tracingResources;
     const worldTraceGroup = this.bindGroups.create(this.device, {
-      layout: pipelines.updateTrace.getBindGroupLayout(0),
+      layout: update.updateTrace.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: traceResources.fineTable } },
         { binding: 1, resource: { buffer: traceResources.coarseTable } },
@@ -726,12 +914,12 @@ export class GiSurfaceCache extends GiGpuOwner {
         { binding: 7, resource: traceResources.linearSampler },
       ],
     });
-    const envGroup = this.environmentGroup(pipelines.updateTrace, input);
+    const envGroup = this.environmentGroup(update.updateTrace, input);
     const lightUniform = input.lightGrid?.uniform ?? this.emptyLightUniform;
     const lightRecords = input.lightGrid?.records ?? this.emptyLightRecords;
     const lightGridData = input.lightGrid?.gridData ?? this.emptyLightGridData;
     const g3Update = this.bindGroups.create(this.device, {
-      layout: pipelines.updateTrace.getBindGroupLayout(3),
+      layout: update.updateTrace.getBindGroupLayout(3),
       entries: [
         { binding: 1, resource: { buffer: this.updateQueue } },
         { binding: 8, resource: { buffer: this.staging } },
@@ -739,6 +927,17 @@ export class GiSurfaceCache extends GiGpuOwner {
         { binding: 12, resource: { buffer: lightUniform } },
         { binding: 13, resource: { buffer: lightRecords } },
         { binding: 14, resource: { buffer: lightGridData } },
+        ...(usingVsm
+          ? [
+              { binding: GI_SURFACE_CACHE_VSM_BINDINGS.constants, resource: { buffer: sunVsm!.constants } },
+              {
+                binding: GI_SURFACE_CACHE_VSM_BINDINGS.descriptors,
+                resource: { buffer: sunVsm!.descriptors.buffer, offset: sunVsm!.descriptors.offset, size: sunVsm!.descriptors.size },
+              },
+              { binding: GI_SURFACE_CACHE_VSM_BINDINGS.atlas, resource: sunVsm!.atlas },
+              { binding: GI_SURFACE_CACHE_VSM_BINDINGS.sampler, resource: sunVsm!.sampler },
+            ]
+          : []),
       ],
     });
 
@@ -764,6 +963,7 @@ export class GiSurfaceCache extends GiGpuOwner {
 
       this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, birthCount,
         undefined, "exact", this.counters, 16, 32);
+      command.clearBuffer(this.birthMaterials, 0, birthCount * GI_SCENE_MATERIAL_BYTES);
       if (input.materials.virtual && input.feedback !== undefined) {
         input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, birthCount,
           undefined, this.counters, 16);
@@ -781,14 +981,14 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.dispatchWorkgroups(birthGroups);
     }
 
-    pass.setPipeline(pipelines.updateTrace);
+    pass.setPipeline(update.updateTrace);
     pass.setBindGroup(0, worldTraceGroup);
     pass.setBindGroup(1, this.cacheGroup1);
     pass.setBindGroup(2, envGroup);
     pass.setBindGroup(3, g3Update);
     pass.dispatchWorkgroups(updateGroups);
 
-    pass.setPipeline(pipelines.apply);
+    pass.setPipeline(update.apply);
     pass.dispatchWorkgroups(updateGroups);
     pass.end();
 

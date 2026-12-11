@@ -1694,12 +1694,31 @@ function compileSceneGraph(
               frame.gi!.resetHistory,
               request.internalWidth,
               request.internalHeight
-            ) ?? null
+            ) ?? null,
+          // M1: same sun VSM inputs as the froxel fog (atlas raster + sampling publication ran in the vsm stage).
+          sunVsm:
+            vsmAtlasDepth !== null && vsmSamplingConstants !== null && finalLighting !== undefined && frame.finalPixelLighting
+              ? {
+                  constants: resources.get(vsmSamplingConstants) as GPUBuffer,
+                  descriptors: {
+                    buffer: resources.get(finalLighting) as GPUBuffer,
+                    offset: frame.finalPixelLighting.plan.descriptorOffset,
+                    size: frame.finalPixelLighting.plan.descriptorBytes
+                  },
+                  atlas: resolveTextureView(resources.get(vsmAtlasDepth)),
+                  sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!.resource as GPUSampler
+                }
+              : undefined
         });
       })
     );
     gi.read(identity);
     gi.read(windField);
+    for (const id of [vsmAtlasDepth, vsmSamplingConstants, finalLighting]) {
+      if (id !== undefined && id !== null) {
+        gi.read(id);
+      }
+    }
     for (const id of [result.frame.depth, builtHzb, deferredGbufToken, ...vtResources]) {
       if (id !== undefined && id !== null) {
         gi.read(id);

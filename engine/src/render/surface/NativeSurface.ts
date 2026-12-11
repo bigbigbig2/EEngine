@@ -1,4 +1,5 @@
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { NATIVE_SURFACE_DEBUG_WORDS } from "../../debug/NativeSurfaceDebug.js";
 import {
   PHYSICAL_LIGHTING_DIAGNOSTICS,
@@ -1227,7 +1228,9 @@ export class NativeSurface {
           ? (Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535))) << 16) >>> 0
           : 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
-        (Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1) | giFadeBits) >>> 0;
+        (Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1) |
+          // bit 2: M1 2026-12-11 revert of the exact-at-geometric-normal SH irradiance rescale (half-res GI).
+          (Number(captureAmortizationOff("revert.gi-sh-exact")) << 2) | giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;

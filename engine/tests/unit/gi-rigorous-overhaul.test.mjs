@@ -77,7 +77,7 @@ test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolati
 test("Pass 3B uses 2x2 bilinear octahedral neighbor lookup and preserves arch shadow boundaries", () => {
   const src = giScreenProbeOctSpatialShWgsl(8);
   assert.ok(src.includes("let fCoord = nOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"));
-  assert.ok(src.includes("if tapCount >= 5u && wAcc > maxTapW + 1e-4 {"));
+  assert.ok(src.includes("if (gi_probe_params.prevDims.w & 8u) != 0u && tapCount >= 5u && wAcc > maxTapW + 1e-4 {"));
   assert.ok(src.includes("if maxTapLum > remMeanLum * 6.0 + 0.002 * GI_PROBE_INTERNAL_SCALE {"));
 });
 

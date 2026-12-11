@@ -13,6 +13,7 @@ import {
   type GiDirtyBox,
 } from "./GiDynamicClassifier.js";
 import { giWorldSdfPageCoord, giWorldSdfRingSlot, type GiWorldSdfPageCoord } from "./GiWorldSdf.js";
+import { captureAmortizationOff, captureOverrideState } from "../../devtools/CaptureOverrides.js";
 
 /** Coarse page span in world metres (matches GiWorldSdf level 1: 7 * 0.5 m = 3.5 m). */
 export const GI_LIGHT_GRID_COARSE_SPAN = Math.fround(0.5 * 7);
@@ -311,11 +312,13 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
     const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;
     const intensity = Math.max(0, Number((el as { intensity?: number }).intensity ?? 1));
     const col = (el as { color?: { r: number; g: number; b: number } }).color ?? { r: 1, g: 1, b: 1 };
-    // Match LightDatabase.writeLightColor luminance normalization so colored local lights
-    // inject identical physical radiometric power into GI SurfaceCache and direct lighting.
+    // M1 R6 (2026-12-10): same convention as LightDatabase.writeLightColor (color * intensity, no luminance
+    // normalisation). The old `intensity / lum(color)` scaling claimed to match it but did not: every non-white
+    // light reached the surface cache 1 / lum(color) brighter than the screen shades it. The luminance test stays
+    // only to skip black lights. revert.gi-cache-local-light restores the old scaling.
     const colLum = lum709(col.r, col.g, col.b);
     if (colLum <= 1e-6 || intensity <= 1e-6) continue;
-    const scale = intensity / colLum;
+    const scale = captureAmortizationOff("revert.gi-cache-local-light") ? intensity / colLum : intensity;
     const ci: [number, number, number] = [col.r * scale, col.g * scale, col.b * scale];
     const lum = lum709(ci[0], ci[1], ci[2]);
     if (lum <= 1e-6) continue;
@@ -463,6 +466,8 @@ export class GiLightGrid {
   readonly gridData: GPUBuffer;
 
   private lastRevision = -1;
+  /** M1 R6: re-extract records when the diagnostic override set changes (revert.gi-cache-local-light). */
+  private lastOverrideRevision = -1;
   private lastOrigin: GiWorldSdfPageCoord | null = null;
   private lastSnapshot: GiLightCpuRecord[] = [];
   private destroyed = false;
@@ -517,7 +522,8 @@ export class GiLightGrid {
       this.lastOrigin[0] !== origin[0] ||
       this.lastOrigin[1] !== origin[1] ||
       this.lastOrigin[2] !== origin[2];
-    const revChanged = rev !== this.lastRevision;
+    const overrideRevision = captureOverrideState().revision;
+    const revChanged = rev !== this.lastRevision || overrideRevision !== this.lastOverrideRevision;
 
     if (!revChanged && !originChanged) {
       return { changed: false, fullReset: false, dirtyBoxes: [] };
@@ -564,6 +570,7 @@ export class GiLightGrid {
     }
 
     this.lastRevision = rev;
+    this.lastOverrideRevision = overrideRevision;
     this.lastOrigin = origin;
     this.lastSnapshot = nextSnapshot;
     return { changed: revChanged, fullReset: diff.fullReset, dirtyBoxes: diff.dirtyBoxes };

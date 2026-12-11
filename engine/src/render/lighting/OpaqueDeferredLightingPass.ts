@@ -86,7 +86,9 @@ function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): stri
   return [
     Number(profile.localShadows),
     Number(profile.localContactShadows),
-    profile.ambientOcclusion
+    profile.ambientOcclusion,
+    // Capture-only lighting-terms variant of the local pass (writes the diffuse luminance into local_direct_out.a).
+    Number(profile.lightingTerms === true && profile.debugView !== true)
   ].join("/");
 }
 
@@ -1887,11 +1889,14 @@ export class OpaqueDeferredLightingPass {
       const localShadows = frame.profile.localShadows && frame.hasActiveLocalShadows !== false;
       const localContactShadows =
         frame.profile.localContactShadows && frame.hasActiveLocalContactShadows !== false;
+      // Capture-only: the local pass's lighting-terms variant follows the same arm as the env-gi term buffer.
+      const localTerms = lightingTermsCaptureArmed() && !(frame.hasDebugView ?? frame.profile.debugView ?? false);
       const localProfile: OpaqueDeferredLightingDescriptorProfile =
         localShadows === frame.profile.localShadows &&
-        localContactShadows === frame.profile.localContactShadows
+        localContactShadows === frame.profile.localContactShadows &&
+        localTerms === (frame.profile.lightingTerms === true)
           ? frame.profile
-          : { ...frame.profile, localShadows, localContactShadows };
+          : { ...frame.profile, localShadows, localContactShadows, lightingTerms: localTerms };
       const admitted = frame.admittedLocalLightCount ?? 0;
       const canUseModeB =
         frame.temporalSeedView !== undefined && frame.temporalIdentity !== undefined;

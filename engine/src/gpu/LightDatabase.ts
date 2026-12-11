@@ -32,6 +32,7 @@ import {
   packAmbientFillUniform,
   type AmbientFillLightSpec
 } from "../shaders/ambient_fill.js";
+import { LIGHT_ATTENUATION_WGSL } from "../shaders/light_attenuation.js";
 
 export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 export const LIGHT_FLAG_CASTS_SHADOW = 1;
@@ -227,37 +228,7 @@ fn rect_area_lights_slot_to_index(page_index: u32, slot: u32) -> u32 {
 
 const lightIncidentChunk = CodeChunk.from(
   `
-fn light_pow2(value: f32) -> f32 {
-    return value * value;
-}
-
-fn light_pow4(value: f32) -> f32 {
-    let squared = value * value;
-    return squared * squared;
-}
-
-fn light_sphere_distance_attenuation(
-    distance_to_center: f32,
-    radius: f32,
-    cutoff_distance: f32
-) -> f32 {
-    const MIN_RADIUS = 1.0e-2;
-    let radius_effective = max(radius, MIN_RADIUS);
-    let distance_effective = max(distance_to_center, radius_effective);
-    var attenuation = 1.0 / (distance_effective * distance_effective);
-    if (cutoff_distance > 0.0) {
-        let surface_distance = max(0.0, distance_to_center - radius);
-        attenuation *= light_pow2(saturate(1.0 - light_pow4(surface_distance / cutoff_distance)));
-    }
-    return attenuation;
-}
-
-fn light_get_spot_attenuation(cone_cos: f32, penumbra_cos: f32, angle_cos: f32) -> f32 {
-    if (cone_cos == penumbra_cos) {
-        return select(0.0, 1.0, angle_cos >= cone_cos);
-    }
-    return smoothstep(cone_cos, penumbra_cos, angle_cos);
-}
+${LIGHT_ATTENUATION_WGSL}
 
 fn get_directional_light_info(light: ${DIRECTIONAL_LIGHT_RECORD_TYPE.wgsl_ref}) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     var incident: ${LIGHT_INCIDENT_TYPE.wgsl_ref};

@@ -1178,6 +1178,7 @@ ${SHARED_STRUCTS_WGSL}
 @group(3) @binding(0) var<storage, read> gi_probe_ray_queue: array<GiScreenProbeQueueItem>;
 @group(3) @binding(1) var<storage, read> gi_probe_counters: array<u32>;
 @group(3) @binding(2) var<storage, read_write> gi_probe_ray_samples: array<vec2u>;
+@group(3) @binding(3) var<uniform> gi_probe_params: GiScreenProbeParams;
 
 @compute @workgroup_size(64)
 fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
@@ -1195,6 +1196,13 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     var rad = gi_world_radiance_ex(cacheP.xyz, hitN, u32(cacheP.w + 0.5));
     if !rad.ready {
       rad = gi_world_radiance_lookup(hit.position, hitN);
+    }
+    // M1 2026-12-11 (H27): a hit whose own cell is not ready (new / pending / void) used to drop the ray, and Pass 3B
+    // renormalised the probe over the remaining directions, i.e. filled it with the other directions' mean, biased
+    // bright in concave corners whose near (dark) hits are the unready ones. Read the coplanar 2x2 ready neighbours
+    // of the hit surface instead. prevDims.w bit 128 (revert.gi-hit-neighbor) = old drop.
+    if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+      rad = gi_world_radiance_bilinear_lookup(cacheP.xyz, hitN);
     }
     if rad.ready {
       gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
@@ -1285,7 +1293,11 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
         if bestErr <= relTol {
           let sample = textureLoad(gi_prev_lit_hdr, bestCell, 0);
           if sample.a > 0.5 {
-            let radiance = gi_lumen_soft_knee(sample.rgb);
+            // prev-lit is the shaded colour toward the CAMERA; a diffuse bounce needs the radiance toward this
+            // probe. Keep only the view-independent part (alpha = 1 + fraction, PrevLitHistory capture): the
+            // camera's sun glint / reflections otherwise enter the bounce (M1 H17: 12-38 % of screen luminance).
+            let viewIndependent = select(1.0, saturate(sample.a - 1.0), (gi_probe_params.prevDims.w & 4u) != 0u);
+            let radiance = gi_lumen_soft_knee(sample.rgb * viewIndependent);
             if dist > 32.0 {
               gi_surface_cache_inject_far_hit(item.point, item.vector, radiance);
             }
@@ -1302,6 +1314,9 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
   var rad = gi_world_radiance(item.point, item.vector);
   if !rad.ready {
     rad = gi_world_radiance_lookup(item.point - item.vector * 0.06, item.vector);
+  }
+  if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+    rad = gi_world_radiance_bilinear_lookup(item.point, item.vector);
   }
   if rad.ready {
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(rad.Lo, dist);
@@ -1683,9 +1698,18 @@ fn gi_screen_probe_oct_temporal(
       pMode == 256u
     );
     let isStaticFrame = (gi_probe_params.prevDims.w & 1u) != 0u;
+    // M1 probe lag fix (prevDims.w bit 16; revert.gi-probe-lag): with 50 % checkerboard, prio / bg cells receive a
+    // sample every 2 / 6 real frames; minAlpha 0.03..0.0375 gave open-loop tau = 67..102 frames (~111 frames closed-
+    // loop via prev-lit). Raise static minAlpha to [0.08, 0.18] (tau_prio = 25 f, tau_bg = 38 f).
+    let fastProbeSettle = (gi_probe_params.prevDims.w & 16u) != 0u;
+    let staticAlpha = select(
+      clamp(cellPeriod / 80.0, 0.03, 0.08),
+      clamp(cellPeriod / 24.0, 0.09, 0.18),
+      fastProbeSettle
+    );
     let minAlpha = select(
       clamp(cellPeriod / 40.0, 0.05, 0.15),
-      clamp(cellPeriod / 80.0, 0.03, 0.08),
+      staticAlpha,
       isStaticFrame
     );
     let cellHits = 1.0 + wg_out_hist[pSlot] / cellPeriod;
@@ -1693,7 +1717,9 @@ fn gi_screen_probe_oct_temporal(
     let respAlpha = select(0.80, 0.45, lightingResponseStage >= 2u);
     let alpha = select(steadyAlpha, respAlpha, lightingResponse);
     var blendedNew = newRad;
-    if !lightingResponse && isStaticFrame && wg_out_hist[pSlot] >= 8.0 {
+    // Static-frame spike cap: biased (a sunlit patch is legitimately >> 5x a shadowed one). Off since M1
+    // 2026-12-11; prevDims.w bit 8 (revert.gi-probe-clamps) restores it.
+    if (gi_probe_params.prevDims.w & 8u) != 0u && !lightingResponse && isStaticFrame && wg_out_hist[pSlot] >= 8.0 {
       let prevLum = dot(prevRad, vec3f(0.2126, 0.7152, 0.0722));
       let newLum = dot(newRad, vec3f(0.2126, 0.7152, 0.0722));
       let spikeCap = max(prevLum * 5.0, 0.12 * GI_PROBE_INTERNAL_SCALE);
@@ -1995,7 +2021,8 @@ fn gi_screen_probe_oct_spatial_sh(
       tapCount += 1u;
     }
 
-    if tapCount >= 5u && wAcc > maxTapW + 1e-4 {
+    // Brightest-tap rejection (> 6x the rest): biased, off since M1 2026-12-11; bit 8 restores it.
+    if (gi_probe_params.prevDims.w & 8u) != 0u && tapCount >= 5u && wAcc > maxTapW + 1e-4 {
       let remW = wAcc - maxTapW;
       let remMeanLum = dot(max(radAcc - maxTapRad * maxTapW, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) / remW;
       if maxTapLum > remMeanLum * 6.0 + 0.002 * GI_PROBE_INTERNAL_SCALE {
@@ -2279,13 +2306,23 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
     let remB = max(sh_b.x - maxTapB.x * maxTapW, 0.0);
     let remMeanLum = dot(vec3f(remR, remG, remB), vec3f(0.2126, 0.7152, 0.0722)) / remW;
     let outlierRatio = select(8.0, 5.0, cAge < 4.0);
-    if maxTapLum > remMeanLum * outlierRatio + 0.005 * GI_PROBE_INTERNAL_SCALE {
-      sh_r -= maxTapR * maxTapW;
-      sh_g -= maxTapG * maxTapW;
-      sh_b -= maxTapB * maxTapW;
-      skyAcc -= maxTapSky * maxTapW;
-      confAcc -= maxTapConf * maxTapW;
-      totalW = remW;
+    let capLum = remMeanLum * outlierRatio + 0.005 * GI_PROBE_INTERNAL_SCALE;
+    if maxTapLum > capLum {
+      if (gi_probe_params.prevDims.w & 16u) != 0u {
+        // Continuous C0 soft-clamp to capLum instead of discontinuous full-tap deletion (which dropped an 8.01x
+        // sunlit-border probe to 1.0x and biased atrium / floor dark in proportion to temporal variance; H31/H32).
+        let excess = 1.0 - capLum / max(maxTapLum, 1e-5);
+        sh_r -= maxTapR * (maxTapW * excess);
+        sh_g -= maxTapG * (maxTapW * excess);
+        sh_b -= maxTapB * (maxTapW * excess);
+      } else {
+        sh_r -= maxTapR * maxTapW;
+        sh_g -= maxTapG * maxTapW;
+        sh_b -= maxTapB * maxTapW;
+        skyAcc -= maxTapSky * maxTapW;
+        confAcc -= maxTapConf * maxTapW;
+        totalW = remW;
+      }
     }
   }
 
@@ -2705,9 +2742,14 @@ fn gi_edge_stabilize(
       if (!hasCur || probeCover < 0.65) && relW > 1e-9 {
         let invR = 1.0 / relW;
         let dc = relDc * invR;
-        let rr = vec4f(dc.r, 0.0, 0.0, 0.0);
-        let rg = vec4f(dc.g, 0.0, 0.0, 0.0);
-        let rb = vec4f(dc.b, 0.0, 0.0, 0.0);
+        // M1 2026-12-11: dc is the neighbours' SH l0 (= mean hemisphere radiance / 2), not irradiance. Encode it as
+        // the uniform-hemisphere SH (l0, l0 / 2 * n), which reconstructs to 2 l0 = irradiance / pi for both the
+        // Geomerics and the exact-at-normal evaluation; the old (l0, 0) read back as l0, half the irradiance (and 0
+        // under the exact evaluation). revert.gi-relief-dc (pixel params prevGrid.w bit 0) = old encoding.
+        let reliefL1 = select(0.5 * geoN, vec3f(0.0), (gi_px_params.prevGrid.w & 1u) != 0u);
+        let rr = vec4f(dc.r, dc.r * reliefL1);
+        let rg = vec4f(dc.g, dc.g * reliefL1);
+        let rb = vec4f(dc.b, dc.b * reliefL1);
         let rSky = relSky * invR;
         let rConf = clamp((relConf * invR) * 0.65, 0.25, 0.65);
         if !hasCur {

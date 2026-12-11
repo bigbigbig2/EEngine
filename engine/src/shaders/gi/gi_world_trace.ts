@@ -38,6 +38,9 @@ const FINE_PAGE_SPAN = FINE_VOXEL * GI_WORLD_SDF_TILE_SPAN;
 const COARSE_PAGE_SPAN = COARSE_VOXEL * GI_WORLD_SDF_TILE_SPAN;
 const FINE_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2) * FINE_PAGE_SPAN;
 const COARSE_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2) * COARSE_PAGE_SPAN;
+/** Radius around the reference camera that the fine cascade always covers, whatever page the camera sits in
+ * (one page short of FINE_RADIUS, 7.35 m). The surface cache's "fine zone" (ray bias, sun-VSM gate) derives from it. */
+export const GI_WORLD_TRACE_FINE_GUARANTEED_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2 - 1) * FINE_PAGE_SPAN;
 
 export const GI_WORLD_TRACE_S_MAX = 48;
 export const GI_WORLD_TRACE_WORKGROUP = 32;

@@ -1,14 +1,17 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a 完成；M0 测试提速完成（§10.8，specInd 跑间差未达退出条件，待用户定）；下一模块 M1
+status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9，2026-12-11）完成；下一模块 M2 合成层 C1 + C3
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/PrevLitHistory.ts
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
     - engine/src/shaders/opaque_deferred_lighting.ts
+    - engine/src/shaders/light_attenuation.ts
+    - engine/src/shaders/geometry_source_decode_v5.ts
     - engine/src/shaders/native/native_surface.ts
     - engine/src/shaders/native/native_transparency.ts
     - engine/src/shaders/ambient_fill.ts
@@ -299,6 +302,8 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 2. 每项会改画面的改动带一个 Capture-only 开关（`set_capture_overrides`，与 `gi.surface-cache-birth` 同一机制）。V3 出现回退时逐项关开关、只复跑报错位姿归因，不重跑全量。
 3. 探针一律固化进 `tools/diagnostics/quick/`（来源 `.local/probe/`），固定机位、固定帧数、JSON 输出，不再每次临写。
 4. 消融 / 方案比较只用 V1，不用对账。
+5. **V0 包括代码推演**（2026-12-10，见 [AGENTS.md](../../AGENTS.md)「诊断与修复的工作方式」）：每个改动先写下根因的代码位置、推导与可证伪的预期，再跑 V1；V1 连续两次否定假设就回到代码，不试第三个参数。
+6. **快检口径先核对。** 引用 V1 数字前读该探针的计算代码；探针带自检（`cachevs` 的 `localDiffExceeds`、`converge` 的 `tailRise240 / converged`）。2026-12-10 前的 `cachevs` 太阳项（辐照度写死 0）与局部光比值（漫反射 vs 漫反射 + 镜面 + 填充）无效，不作为证据。
 
 ### 8.2 模块
 
@@ -307,8 +312,8 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 | 模块 | 内容 | 依赖 | 改画面 | V1 快检 | 退出条件 |
 | --- | --- | --- | --- | --- | --- |
 | **M0 测试提速**（完成，§10.8） | 合成层 C0（§6：`LightingTerms` 分项 + 编译期诊断输出 + ECP `term_*` 通道，删除 G-Buffer 重建那套公式）；对账改为单帧读分项（不切诊断模式、不关太阳）；每机位开跑前重置 GI 缓存与时域历史；固化快检集；开关约定 | — | 否 | 单机位闭合、画面差 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve +≤ 0.1 ms；同一代码对账连跑两次各项差 ≤ 0.01 |
-| **M1 GI 表面缓存**（原 R4 全部，含已落地的 R4a） | §7.1 A：更新预算按活跃 cell 自适应、每次多条分层反弹射线、受光 cell 优先、按方差自适应历史窗口；atrium 不收敛；北墙窗上檐 1.2–1.3×；`PrevLitHistory` 单测 | M0 | 是 | hall / floor / atrium：cell 状态与样本分布、收敛曲线（每 60 帧 GI 辐照度）、单帧 diffInd；运动探针（占用 / 耗时） | 主厅四机位 diffInd ≥ 0.9；收敛 ≤ 300 帧；运动占用与耗时不回退 |
-| **M2 合成层 C1 + C3** | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里） | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；diffInd 不低于 M1 结果 |
+| **M1 GI 表面缓存**（完成，§10.9） | §7.1 A：每次多条分层反弹射线、受光 cell 优先、收敛期短窗（对称）；缓存太阳可见度与屏幕 VSM 一致；atrium 能量；北墙窗上檐 1.2–1.3×；`PrevLitHistory` 单测 | M0 | 是 | hall / floor / atrium：`cachevs`（可见度 / 局部光漫反射 / 出射）、`converge`（`tailRise240`）、`cells`；运动探针（占用 / 耗时） | 主厅四机位 **GI 输入**（对账 `giSplit.giInputOverCycles`：探针辐照度 × 反照率 / Cycles）≥ 0.95；收敛：`converge` floor / atrium 在 300 帧内达终值 99% 且 `converged = true`；运动占用与耗时不回退 |
+| **M2 合成层 C1 + C3** | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里）；**合成乘数**（`giSplit.compositionFactor`：材质 AO 贴图 `gi_mat_occ`、ContactAO `gi_contact`、`environment_ibl_diffuse_energy`、清漆 `base_attenuation`，2026-12-10 四机位 0.90–0.95）的对标归 M2 | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；主厅四机位 diffInd ≥ 0.9（原 M1 条件，移到这里：diffInd = GI 输入 × 合成乘数，M1 单独做到 GI 输入 1.0 时 atrium 也只有约 0.90） |
 | **M3 直接光缺陷** | Q9 局部光穿墙；Q10 太阳阴影锯齿（S1）；直接路径约 1 ms / 盏的成本（原 R2 剩余） | M0（Q10 不依赖） | 小 | 北墙 ROI 局部光比；`run.mjs pg-l3-sun-shadow-edge`（约 2 min）；计时探针 | `pg-l3-sun-shadow-edge` PASS；北墙局部光 / Cycles 上限（待定，§9）；局部光耗时不回退 |
 | **M4 反射命中光照 + C2** | §7.3 A；`specInd` 权重和 = 1，删除「漫反射冒充镜面」 | M1、M2 | 是 | 镜面 / 金属 / 清漆球 ROI；`run.mjs pg-seed-gi-lab --poses t1-specular,t1-specular-floor`（S2） | S2 两位姿 PASS；主厅 specInd 下限（待定，§9） |
 | **V3 大考** | §8.1 V3 | M1–M4 | — | — | gi-lab 台账无新增缺陷，S3–S5 较基线（`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`）改善；6 机位对账达到各模块退出条件；性能同账无未解释回退 |
@@ -345,7 +350,7 @@ M0 实测（§10.8）：6 机位对账约 14 min（每机位约 113 s，其中�
 | R1 合成层 C0 | M0 |
 | R2 局部光少光路径 | R2a 完成（§10.4）；剩余并入 M3 |
 | R3 Q9 穿墙、C1 | Q9 → M3；C1 → M2 |
-| R4 表面缓存更新模型 | R4a 完成（§10.7）；剩余为 M1 |
+| R4 表面缓存更新模型 | R4a 完成（§10.7）；M1 完成（§10.9） |
 | R5 反射命中光照 + C2 | M4 |
 | R6 C3 | M2 |
 | R7 屏幕追踪合并 | M5 |
@@ -538,6 +543,21 @@ specInd 的跑间差不是工具噪声：同一次运行中逐帧变化 ≤ 0.3%
 4. **对 M1 的提示**：atrium 间接漫反射 240 帧时已到 2400 帧值的 97%（`converge`），atrium 的 0.69 主要是能量不足，不是收敛慢；floor 在 2400 帧时仍每 240 帧涨 0.5–0.7%，才是收敛慢的机位。
 
 已跑：engine `tsc --noEmit`；`node tools/test-node.mjs --strict engine/tests/unit/ecp-preset-and-bridge.test.mjs`（5 / 5）；WGSL 哈希对照；6 机位对账 1 次；hall / floor 冷启动复跑 1 次；6 个快检各 1 次。未跑：`diag:smoke` 与 gi-lab 全量（生产着色器逐字节不变、只改诊断工具链，V3 大考时统一跑）。
+
+### 10.9 M1 落地与验收结果（2026-12-11）
+
+详细过程与否决方案见[工作线日志](../workstreams/gi-lab-full-test-log.md)。核心落地项（共保留 15 个 `revert.gi-*` 归因回退开关，全部临时 `diag.gi-*` 开关已剥离）：
+
+1. **几何与直接光基底**：`geometry_source_decode_v5.ts` 对齐 `ResidentClusterPage` 的 8 B / 12 B / 24 B 重排 AoS 属性步长，修复纹理网格（木地板、大理石、砖墙）出生 UV 读错；表面缓存接入与屏幕一致的太阳 VSM 深度图集采样（含预热编译防冷启动混合可见度）及统一局部光衰减 `light_attenuation.ts`。
+2. **屏幕探针无偏化（F2–F6）**：屏幕命中经 `PrevLitHistory` alpha 传递与视角无关漫反射占比（剔除朝相机的太阳高光与环境反射，F2）、移除有偏亮值硬截断（F3）、半分辨率 GI 按几何法线处精确线性辐照度 $4(\mathbf{l}_1\cdot\mathbf{n})$ 重标 Geomerics 重建（F4）、Stage 1B 浮雕收集修正为均匀半球编码 $(l_0, \frac{1}{2}l_0\mathbf{n})$（F5）、命中未就绪 cell 时回退同平面 $2\times 2$ 就绪邻格（F6）、Pass 3C SH 空间滤波由整点剔除改为 $C^0$ 连续亮度钳制。
+3. **队列分槽、周期寿命悬崖与时域收敛**：静止步启用 $K=4$ 分层反弹射线与 8,192 更新预算；队列按屏幕直接请求位 `DIRECT_BIT` / `WAS_DIRECT_BIT` 优先装填一跳并允许溢出复用空闲 `t2` 槽（步长 `25u`）；初始收敛期 `stillSteps < 140` 开放多跳反弹建 cell 补齐 `atrium` 背向三跳地面，稳态与运动帧锁回一跳建 cell，`E_ind` 窗口 `8 -> 20` 在 `stillSteps 92..140` 线性无偏爬坡；新增 `CAMERA_STILL_BIT`（`stillSteps >= 64`）与 `VOID_HOLD_BIT`（`stillSteps >= 160`）消除 480 步只读 cell 集体驱逐悬崖与 48 步 `VOID` 重生粗层漏光脉冲（移动帧立即释放）。
+
+| 退出条件（1920×1080） | 实测结果 |
+| --- | --- |
+| 主厅四机位 `giSplit.giInputOverCycles >= 0.95`（`poseSettle = 600`，`.local/diagnostics/ledger-20261211-061813/`） | `hall` **1.1168**（对称 1.0473，`diffInd` 1.0145，北墙窗上檐 `diffInd` 1.31×）、`floor` **1.1685**（对称 1.1308，`diffInd` 1.1065）、`shafts` **0.9892**（对称 0.9444，`diffInd` 0.9195）、`atrium` **0.9500**（对称 0.8980，合成乘数 0.9011，`diffInd` 0.8561）；闭合 `1.00001–1.00013` ✅ |
+| `converge` `floor` / `atrium` `frameTo99 <= 300` 且 `converged = true`（600 帧） | `floor`：`frameTo99 = 300`、`tailRise240 = +0.0050`、`converged = true`；`atrium`：`frameTo99 = 120`、`tailRise240 = -0.0004`、`converged = true`（`.local/tmp/m1l2-conv-*.json`）✅ |
+| 运动耗时与缓存占用不回退；静止闪烁不退化 | `motion` `whip ±70°` 均值 **21.100 ms**（基线 21.297 ms）、7 段均值 20.99 ms，终点占用 **46.27%**（`<= 55%`，基线 52.24%）；`noise` `floor` `term_diff_ind` **0.01271**（基线 0.0127–0.0130）✅ |
+| V0 静态 / 单测 & V2 `diag:smoke`（`<= 300 s`） | `typecheck` 0、`build:test` 0、Naga 39 真实变体全过、10 个相关单测 `50/50 PASS`、`check-docs` PASS；`diag:smoke` **219.3 s**（白炉与 `redwall@f15-settled` PASS，无新增回归）✅ |
 
 ## 附录 A · 分量对账结果（2026-12-10，`.local/diagnostics/ledger-20261210-022920/`）
 

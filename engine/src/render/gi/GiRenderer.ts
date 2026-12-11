@@ -22,7 +22,7 @@ import {
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
-import { GiSurfaceCache } from "./GiSurfaceCache.js";
+import { GiSurfaceCache, type GiSunVsmInputs } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
 import {
   GI_SCREEN_PROBE_GEOMETRY_BYTES,
@@ -518,6 +518,8 @@ export class GiRenderer {
     readonly gbufRt2?: GPUTexture;
     readonly gbufFrameIndex?: number;
     readonly prevLit?: PrevLitHistorySnapshot | null;
+    /** M1: this frame's sun VSM; the surface cache takes cell sun visibility from it where it has pages. */
+    readonly sunVsm?: GiSunVsmInputs;
   }): void {
     void resources;
     const command = frame.command;
@@ -605,7 +607,7 @@ export class GiRenderer {
 
         if (surfaceCache !== null && worldSdf !== null && materials !== null) {
           generation.query.ensureTopLevelBuilt(command);
-          if (events.clear) {
+          if (events.clear || surfaceCache.takeDiagnosticClear()) {
             surfaceCache.invalidateFull(command);
           } else {
             if (events.environment || events.sunDirection || events.sunIntensity) {
@@ -667,6 +669,7 @@ export class GiRenderer {
               frameIndex: frame.serial,
               lightingResponse: worldLightingResponse,
               lightGrid: this.lightGrid?.resources,
+              sunVsm: resources.sunVsm,
               feedback
             }, worldPass);
           }

@@ -993,7 +993,12 @@ export class GiScreenProbes {
     const prev: 0 | 1 = cur === 0 ? 1 : 0;
     const resetHistory = input.resetHistory || !state.hasHistory;
     const maxMip = Math.max(0, input.nearest.mipLevelCount);
-    const maxHistory = state.spp >= 16 ? 48 : 96;
+    // M1 probe lag fix (2026-12-11, revert.gi-probe-lag): under 50 % checkerboard,probe age counts traced steps
+    // (1 every 2 real frames), so maxHistory = 48 was 96 real frames and gave tau_oct = 67–102 real frames (closed-loop
+    // ~111 frames through prev-lit, dominating floor settling after the surface cache had already converged by f180).
+    // 16 traced steps = 32 real frames (512 rays/probe before 3x3 + multi-scale SH spatial + edge-stabilize temporal).
+    const fastProbeSettle = !captureAmortizationOff("revert.gi-probe-lag");
+    const maxHistory = fastProbeSettle ? (state.spp >= 16 ? 20 : 40) : (state.spp >= 16 ? 48 : 96);
     const prevLit = input.prevLit ?? null;
     const hasPrevLit = prevLit !== null && prevLit.valid && !resetHistory;
 
@@ -1059,7 +1064,15 @@ export class GiScreenProbes {
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;
-    u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0);
+    // bit 4: GI screen hits keep only the view-independent part of prev-lit (M1 2026-12-11; revert.gi-screen-diffuse).
+    // bit 8: the two biased probe spike clamps (static temporal cap, brightest-tap rejection); revert.gi-probe-clamps.
+    // bit 16: bounded 25–38 real-frame octahedral temporal time constant; revert.gi-probe-lag.
+    // bit 128: coplanar 2x2 ready-neighbour lookup on unready hit cell; revert.gi-hit-neighbor.
+    u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
+      (captureAmortizationOff("revert.gi-screen-diffuse") ? 0 : 4) |
+      (captureAmortizationOff("revert.gi-probe-clamps") ? 8 : 0) |
+      (fastProbeSettle ? 16 : 0) |
+      (captureAmortizationOff("revert.gi-hit-neighbor") ? 128 : 0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1082,12 +1095,12 @@ export class GiScreenProbes {
     pu32[7] = GI_SCREEN_PROBE_TILE;
     pu32[8] = resetHistory ? 1 : 0;
     pu32[9] = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
-    pu32[10] = 16;
+    pu32[10] = fastProbeSettle ? 12 : 16;
     pu32[11] = input.frameIndex >>> 0;
     pu32[12] = state.pxGridW;
     pu32[13] = state.pxGridH;
     pu32[14] = hasDepthPyramid ? 1 : 0;
-    pu32[15] = 0;
+    pu32[15] = captureAmortizationOff("revert.gi-relief-dc") ? 1 : 0;
     for (let i = 0; i < 16; i++) {
       pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
@@ -1229,6 +1242,7 @@ export class GiScreenProbes {
         { binding: 0, resource: { buffer: state.sortedMissQueue } },
         { binding: 1, resource: { buffer: state.counters } },
         { binding: 2, resource: { buffer: state.raySamples } },
+        { binding: 3, resource: { buffer: state.paramsUniform } },
       ],
     });
     const screenResolveG0 = this.bindGroups.create(this.device, {

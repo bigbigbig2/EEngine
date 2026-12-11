@@ -400,14 +400,28 @@ fn deferred_env_ao_directional(pixel: vec2u, dims: vec2u, reverse_z: f32, normal
  * writes 8 B/px rgba16float local direct radiance.
  */
 export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
-  const localLighting = nativeLocalLighting(true, profile.localShadows, profile.localContactShadows, true, true);
+  const lighting = nativeLocalLighting(true, profile.localShadows, profile.localContactShadows, true, true);
+  // Capture-only (lighting terms, M1 measurement fix 2026-12-10): the local pass also hands the composition the
+  // luminance of its DIFFUSE part in local_direct_out.a (production writes 0 there and nothing reads it), so the
+  // surface-cache comparison can match diffuse against diffuse. Production WGSL stays byte-identical.
+  const terms = profile.lightingTerms === true && profile.debugView !== true;
+  const DIFFUSE_RETURN = "  return reflected.diffuse + reflected.specular;";
+  if (terms && !lighting.source.includes(DIFFUSE_RETURN)) {
+    throw new Error("opaqueDeferredLocalLightWgsl: lighting-terms hook lost its anchor in nativeLocalLighting");
+  }
+  const localLighting = terms
+    ? {
+        ...lighting,
+        source: lighting.source.replace(DIFFUSE_RETURN, `  lighting_terms_local_diffuse = reflected.diffuse;\n${DIFFUSE_RETURN}`)
+      }
+    : lighting;
   const directoryDecl = FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count")[0]!.replace(
     "var<storage, read> lighting_directory",
     "var<storage, read_write> lighting_directory"
   );
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${ENVIRONMENT_BRDF_WGSL}
+${ENVIRONMENT_BRDF_WGSL}${terms ? "\nvar<private> lighting_terms_local_diffuse: vec3f;" : ""}
 ${localLighting.source}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
@@ -499,7 +513,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ) * deferred_read_canopy_atten(pixel, rt2.y);
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
-  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), 0.0));
+  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), ${
+    terms
+      ? "clamp(dot(lighting_terms_local_diffuse * deferred_read_canopy_atten(pixel, rt2.y), vec3f(0.2126, 0.7152, 0.0722)) * pre_exp, 0.0, 65504.0)"
+      : "0.0"
+  }));
 }
 `;
 }
@@ -3214,6 +3232,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // Evaluate half-res diffuse SH with the 2x2 quad-averaged smooth shading normal: eliminates
     // flat triangle facet banding on curved meshes while low-pass filtering tangent normal-map aliasing.
     gi_diff = clamp(native_gi_eval_sh_l1(gi_probe, smooth_normal) * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
+    // M1 2026-12-11: the probe SH holds hemisphere radiance about the probe normal (l0 = int L / 4pi,
+    // l1 = int L w / 4pi, gi_screen_probe Pass 3B), so at that normal irradiance / pi is exactly 4 (l1 . n), linear.
+    // The non-negative Geomerics reconstruction above is exact only for a uniform or a normal-aligned field
+    // (-4..-7 % for an off-axis bright patch, +17 % for a bright horizon ring). Rescale it so it is exact at the
+    // geometric normal; normal-map variation keeps the reconstruction's shape. revert.gi-sh-exact = old path.
+    if ((settings.source_payload.x & 4u) == 0u) {
+      let gn = geometry_normal;
+      let exact = vec3f(
+        4.0 * dot(vec3f(gi_probe.sh_r.yzw), gn),
+        4.0 * dot(vec3f(gi_probe.sh_g.yzw), gn),
+        4.0 * dot(vec3f(gi_probe.sh_b.yzw), gn)
+      );
+      let at_geo = native_gi_eval_sh_l1(gi_probe, gn);
+      let lum_w = vec3f(0.2126, 0.7152, 0.0722);
+      let l_geo = dot(max(at_geo, vec3f(0.0)), lum_w);
+      if (l_geo > 1.0e-8) {
+        gi_diff *= clamp(dot(max(exact, vec3f(0.0)), lum_w) / l_geo, 0.5, 2.0);
+      }
+    }
     // Exact hemisphere-radiance SH-L1 specular lookup: subtracts the uniform hemisphere cosine dipole
     // (0.5*l0*N) before evaluating directional contrast along reflection so curved/grazing metals
     // never suffer a fake -30%..-53% cos^2(theta) falloff while staying exact 1.0*L on white furnace.
@@ -3330,13 +3367,16 @@ ${allowAmbientFill ? AMBIENT_FILL_WGSL : ""}
 @group(0) @binding(4) var temporal_response: texture_storage_2d<rgba8unorm, write>;${T(`
 // Lighting terms, 3 x vec4u per pixel, f16 pairs, linear Rec.709 x pre-exposure:
 // [emit.rg][emit.b sun.r][sun.gb][local.rg] [local.b diff.r][diff.gb][spec.rg][spec.b attributed]
-// [total.rg][total.b 0][0][0]   total = the composition's own direct + env (closure reference, same frame)
+// [total.rg][total.b local_diff.r][local_diff.gb][sun_diff_lum 0]   total = the composition's own direct + env (closure reference)
+// local_diff (M1 measurement fix): the DIFFUSE part of local only (local-light diffuse luminance from the local
+// pass as grey + ambient-fill diffuse); not a closure term. Deterministic local-light path only (MegaLights: 0).
+// sun_diff_lum: luminance of the DIFFUSE part of sun (incident x diff_term x base_atten_sun x canopy), not closure.
 @group(0) @binding(${OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING}) var<storage, read_write> lighting_terms: array<vec4u>;
 fn lighting_terms_finite(v: vec3f, scale: f32) -> vec3f {
   let s = v * scale;
   return select(vec3f(0.0), clamp(s, vec3f(-65504.0), vec3f(65504.0)), all(s == s) && all(abs(s) <= vec3f(3.0e38)));
 }
-fn lighting_terms_store(pixel: vec2u, dims: vec2u, emit: vec3f, sun: vec3f, local: vec3f, diff: vec3f, spec: vec3f, total: vec3f, attributed: f32) {
+fn lighting_terms_store(pixel: vec2u, dims: vec2u, emit: vec3f, sun: vec3f, local: vec3f, diff: vec3f, spec: vec3f, total: vec3f, local_diff: vec3f, sun_diff: vec3f, attributed: f32) {
   let s = settings.camera_position_exposure.w;
   let e = lighting_terms_finite(emit, s);
   let su = lighting_terms_finite(sun, s);
@@ -3344,10 +3384,12 @@ fn lighting_terms_store(pixel: vec2u, dims: vec2u, emit: vec3f, sun: vec3f, loca
   let di = lighting_terms_finite(diff, s);
   let sp = lighting_terms_finite(spec, s);
   let to = lighting_terms_finite(total, s);
+  let ld = lighting_terms_finite(local_diff, s);
+  let sd = lighting_terms_finite(sun_diff, s);
   let i = (pixel.y * dims.x + pixel.x) * 3u;
   lighting_terms[i] = vec4u(pack2x16float(e.xy), pack2x16float(vec2f(e.z, su.x)), pack2x16float(su.yz), pack2x16float(lo.xy));
   lighting_terms[i + 1u] = vec4u(pack2x16float(vec2f(lo.z, di.x)), pack2x16float(di.yz), pack2x16float(sp.xy), pack2x16float(vec2f(sp.z, attributed)));
-  lighting_terms[i + 2u] = vec4u(pack2x16float(to.xy), pack2x16float(vec2f(to.z, 0.0)), 0u, 0u);
+  lighting_terms[i + 2u] = vec4u(pack2x16float(to.xy), pack2x16float(vec2f(to.z, ld.x)), pack2x16float(ld.yz), pack2x16float(vec2f(dot(sd, vec3f(0.2126, 0.7152, 0.0722)), 0.0)));
 }`)}
 ${
   reflections
@@ -3640,14 +3682,14 @@ fn main(
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
     textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));${T(`
-    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
   let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
   let flags = rt2.y;
   if (!deferred_is_valid_pixel(flags, shading_view.frame_index)) {
     // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins. Preserve them!${T(`
-    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
 
@@ -3674,10 +3716,16 @@ fn main(
 
   // Phase 1: Reconstruct position -> Direct (Emissive + LocalDirect + Physical Sun).
   // Load RT3 locally inside rare ext branches so 4-VGPR rt3 + 6-VGPR diffuse/f0 never overlap Phases 1..3.
-  var direct = vec3f(0.0);${T(`
+  var direct = vec3f(0.0);
+  // View-dependent sun specular (GGX + coat) inside 'direct'. With 'env' (specular indirect) it is the part of
+  // the shaded colour that points at the CAMERA; HDR alpha carries the remaining (view-independent) luminance
+  // fraction for GI screen hits (M1 2026-12-11, PrevLitHistory / gi_screen_probe screen resolve).
+  var view_spec = vec3f(0.0);${T(`
   var t_emit = vec3f(0.0);
   var t_sun = vec3f(0.0);
+  var t_sun_diff = vec3f(0.0);
   var t_local = vec3f(0.0);
+  var t_local_diff = vec3f(0.0);
   var t_diff = vec3f(0.0);`)}
   if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && has_ext) {
     direct = deferred_unpack_rgb9e5(textureLoad(deferred_rt3, vec2i(pixel), 0).x);${T(" t_emit = direct;")}
@@ -3685,7 +3733,7 @@ fn main(
   if (lighting_mode == 0u || lighting_mode == 4u) {
     if (all(textureDimensions(local_direct_in) == dims)) {
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
-      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;${T(" t_local = direct - t_emit;")}
+      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;${T(" t_local = direct - t_emit; t_local_diff = vec3f(textureLoad(local_direct_in, vec2i(pixel), 0).a * inv_pre_exp);")}
     }
   }
   var direction = normal;
@@ -3827,7 +3875,9 @@ fn main(
             transmitted +
             select(vec3f(0.0), incident * (coat_no_l * vis) * coat_brdf, has_coat);
           if (deferred_finite_vec3(contrib)) {
-            direct += contrib * canopy_sun;${T(" t_sun += contrib * canopy_sun;")}
+            direct += contrib * canopy_sun;
+            view_spec += (incident * (no_l * vis) * spec_b * base_atten_sun +
+              select(vec3f(0.0), incident * (coat_no_l * vis) * coat_brdf, has_coat)) * canopy_sun;${T(" t_sun += contrib * canopy_sun; t_sun_diff += incident * diff_term * base_atten_sun * canopy_sun;")}
           }
         }
       }
@@ -4049,7 +4099,7 @@ fn main(
         : ""
     }
     if (lighting_mode == 2u) {
-      direct = diffuse * base_attenuation;${T(" t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_local = vec3f(0.0); t_diff = direct;")}
+      direct = diffuse * base_attenuation;${T(" t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_sun_diff = vec3f(0.0); t_local = vec3f(0.0); t_local_diff = vec3f(0.0); t_diff = direct;")}
     } else if (lighting_mode != 3u && lighting_mode != 6u && lighting_mode != 7u) {
       direct += diffuse * base_attenuation;${T(" t_diff = diffuse * base_attenuation;")}
     }
@@ -4172,7 +4222,12 @@ ${T(`      let t_pre_fill = direct;
         af_coat_r,
         coat_specular_ao,
         lighting_mode
-      );${T(" t_local += direct - t_pre_fill;")}
+      );${T(`
+      t_local += direct - t_pre_fill;
+      if (lighting_mode == 0u || lighting_mode == 4u) {
+        t_local_diff += eval_ambient_fill_lighting(af_pos, normal, direction, mat_diff_p3, spec_weight_p3, mat_roughness,
+          af_diff_ao, base_specular_ao, has_coat, af_coat_n, coat_fresnel_val, af_coat_r, coat_specular_ao, 2u);
+      }`)}
     }`
         : ""
     }
@@ -4279,8 +4334,14 @@ ${T(`      let t_pre_fill = direct;
   }`
       : ""
   }
-${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, 1.0);
-`)}  textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
+${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_sun_diff, 1.0);
+`)}  // Alpha = view-independent luminance fraction of 'color' (1 - (env + sun specular) / color; local-light and
+  // ambient-fill specular are not separable here and stay in). Only PrevLitHistory reads it (GI screen hits);
+  // every other HDR consumer reads .rgb or passes .a through (EnvironmentResolve, FSR3 inputs).
+  let vi_total = dot(max(color, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+  let vi_spec = dot(max(env, vec3f(0.0)) + max(view_spec, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+  let view_independent = select(1.0, saturate(1.0 - vi_spec / vi_total), vi_total > 1.0e-8);
+  textureStore(hdr, vec2i(pixel), vec4f(output_radiance, view_independent));
 }
 `;
 }

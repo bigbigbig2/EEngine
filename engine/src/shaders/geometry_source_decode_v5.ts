@@ -95,20 +95,31 @@ fn geometry_v5_format(at: u32) -> GeometryV5Format {
   return f;
 }
 /**
- * Repacked V5 AoS helpers (4-byte aligned, 0 unaligned byte shifts, 100% bit-exact with V5):
+ * Repacked V5 AoS helpers: the layout written by ResidentClusterPage (ResidentClusterAbi RESIDENT_AOS_STRIDE_*), the
+ * same one resident_geometry.ts reads through HotRasterCluster stride codes:
  *   - Position stream at base (word = base >> 2):
- *       wide == 0: 8 B/v (2 words: [xy_u32, z16_u32])
+ *       wide == 0: 8 B/v (2 words: [xy_u32, z16 | tangent_sign_bit16])
  *       wide == 1: 12 B/v (3 words: [x_u32, y_u32, z_u32])
- *   - Attribute AoS stream at attr_word = (base >> 2) + n * select(2u, 3u, wide):
- *       16 B/v (4 words, mask & 48 == 0): [normal, tangent, uv0, tangent_sign_f32_bits]
- *       24 B/v (6 words, mask & 48 != 0): [normal, tangent, uv0, uv1, color, tangent_sign_f32_bits]
+ *   - Attribute AoS stream at attr_word = (base >> 2) + n * select(2u, 3u, wide), per vertex:
+ *       none (mask & 0x3e == 0): 0 words
+ *       8 B  (no tangent / uv1 / color):          [normal, uv0]
+ *       12 B (tangent, !wide, no uv1 / color):    [normal, tangent, uv0]   tangent sign = position word 1 bit 16
+ *       24 B (uv1 or color, or wide + tangent):   [normal, tangent, uv0, uv1, color, tangent_sign_f32_bits]
+ * 2026-12-11 (M1): this used to assume 16 B [normal, tangent, uv0, sign] for every non-24 B format, a layout the
+ * repacker never writes; every 8 B / 12 B mesh decoded garbage UV / normal / tangent here (GI exact-leaf UV read
+ * position words as f16: NaN and +-1e4), which made every textured GI hit sample a texture-edge texel.
  */
 fn geometry_v5_aos_attr_word(base: u32, m: GeometryV5Meshlet) -> u32 {
   let is_wide = (m.flags & ${F.widePosition}u) != 0u;
   return (base >> 2u) + m.vertex_count * select(2u, 3u, is_wide);
 }
-fn geometry_v5_aos_stride_words(mask: u32) -> u32 {
-  return select(4u, 6u, (mask & 48u) != 0u);
+/** Words per vertex of the attribute stream; same rule as ResidentClusterAbi.residentAosStrideCode. */
+fn geometry_v5_aos_stride_words(mask: u32, m: GeometryV5Meshlet) -> u32 {
+  if (mask & 0x3eu) == 0u { return 0u; }
+  let is_wide = (m.flags & ${F.widePosition}u) != 0u;
+  if (mask & 48u) != 0u || (is_wide && (mask & 4u) != 0u) { return 6u; }
+  if (mask & 4u) != 0u { return 3u; }
+  return 2u;
 }
 /** base: 4-byte aligned byte address of the meshlet's repacked position block (pre-scaled fast path). */
 fn frame_vertex_position_v5_scaled(
@@ -145,32 +156,36 @@ fn geometry_v5_oct_decode(packed: u32) -> vec3f {
   return normalize(v);
 }
 fn frame_vertex_normal_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec3f {
-  let at = geometry_v5_aos_attr_word(base, m) + vertex * geometry_v5_aos_stride_words(f.mask);
-  return geometry_v5_oct_decode(geometry_v5_word(at));
+  let stride = geometry_v5_aos_stride_words(f.mask, m);
+  if stride == 0u { return vec3f(0.0, 1.0, 0.0); }
+  return geometry_v5_oct_decode(geometry_v5_word(geometry_v5_aos_attr_word(base, m) + vertex * stride));
 }
 fn frame_vertex_tangent_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec4f {
   if (f.mask & 4u) == 0u { return vec4f(1.0, 0.0, 0.0, 1.0); }
-  let is_24b = (f.mask & 48u) != 0u;
-  let at = geometry_v5_aos_attr_word(base, m) + vertex * select(4u, 6u, is_24b);
+  let stride = geometry_v5_aos_stride_words(f.mask, m);
+  let at = geometry_v5_aos_attr_word(base, m) + vertex * stride;
   let xyz = geometry_v5_oct_decode(geometry_v5_word(at + 1u));
-  let w = bitcast<f32>(geometry_v5_word(at + select(3u, 5u, is_24b)));
-  return vec4f(xyz, w);
+  if stride == 3u {
+    // 12 B: sign in bit 16 of the (non-wide) position word 1.
+    let z_bits = geometry_v5_word((base >> 2u) + vertex * 2u + 1u);
+    return vec4f(xyz, select(1.0, -1.0, (z_bits & 0x10000u) != 0u));
+  }
+  return vec4f(xyz, bitcast<f32>(geometry_v5_word(at + 5u)));
 }
 fn frame_vertex_uv_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32, uv_set: u32) -> vec2f {
-  if uv_set == 0u && (f.mask & 8u) != 0u {
-    let at = geometry_v5_aos_attr_word(base, m) + vertex * geometry_v5_aos_stride_words(f.mask);
-    return unpack2x16float(geometry_v5_word(at + 2u));
+  let stride = geometry_v5_aos_stride_words(f.mask, m);
+  if uv_set == 0u && (f.mask & 8u) != 0u && stride != 0u {
+    let at = geometry_v5_aos_attr_word(base, m) + vertex * stride + select(2u, 1u, stride == 2u);
+    return unpack2x16float(geometry_v5_word(at));
   }
-  if uv_set == 1u && (f.mask & 16u) != 0u {
-    let at = geometry_v5_aos_attr_word(base, m) + vertex * 6u;
-    return unpack2x16float(geometry_v5_word(at + 3u));
+  if uv_set == 1u && (f.mask & 16u) != 0u && stride == 6u {
+    return unpack2x16float(geometry_v5_word(geometry_v5_aos_attr_word(base, m) + vertex * 6u + 3u));
   }
   return vec2f(0.0);
 }
 fn frame_vertex_color_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec4f {
-  if (f.mask & 32u) == 0u { return vec4f(1.0); }
-  let at = geometry_v5_aos_attr_word(base, m) + vertex * 6u;
-  return unpack4x8unorm(geometry_v5_word(at + 4u));
+  if (f.mask & 32u) == 0u || geometry_v5_aos_stride_words(f.mask, m) != 6u { return vec4f(1.0); }
+  return unpack4x8unorm(geometry_v5_word(geometry_v5_aos_attr_word(base, m) + vertex * 6u + 4u));
 }
 /**
  * Nanite (SIGGRAPH 2021, Karis et al., Slide 134) analytic per-triangle implicit tangent frame.

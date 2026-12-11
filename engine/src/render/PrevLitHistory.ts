@@ -51,21 +51,30 @@ fn capture_prev_lit_half(@builtin(global_invocation_id) id: vec3u) {
   }
 
   var rgbSum = vec3f(0.0);
+  var viSum = vec3f(0.0);
   var count = 0.0;
   let tol = bestZ * 0.03;
   for (var k = 0u; k < 4u; k++) {
     let z = zs[k];
     if z > 0.0 && z <= 1.0 && ids[k] == bestId && abs(z - bestZ) <= tol {
-      let raw = textureLoad(prev_lit_hdr_in, pxs[k], 0).rgb * invPreExp;
+      let texel = textureLoad(prev_lit_hdr_in, pxs[k], 0);
+      let raw = texel.rgb * invPreExp;
       let rec709 = max(eengine_linear_rec2020_to_rec709(raw), vec3f(0.0));
       if all(rec709 == rec709) && all(rec709 < vec3f(1.0e20)) {
-        rgbSum += min(rec709, vec3f(65000.0));
+        let rgb = min(rec709, vec3f(65000.0));
+        rgbSum += rgb;
+        // HDR alpha = view-independent luminance fraction written by deferred lighting (other writers: 1).
+        viSum += rgb * saturate(texel.a);
         count += 1.0;
       }
     }
   }
   let meanRgb = select(vec3f(0.0), clamp(rgbSum / max(count, 1.0), vec3f(0.0), vec3f(65000.0)), count > 0.0);
-  textureStore(prev_lit_hdr_out, vec2i(id.xy), vec4f(meanRgb, select(0.0, 1.0, count > 0.0)));
+  // Alpha: 0 = invalid; 1 + f = valid, f = view-independent luminance fraction of meanRgb (M1 2026-12-11).
+  // Consumers test validity with a > 0.5 (SSSR, mip downsample); GI screen hits use f (mip 0 only).
+  let lumSum = dot(rgbSum, vec3f(0.2126, 0.7152, 0.0722));
+  let viFraction = select(1.0, saturate(dot(viSum, vec3f(0.2126, 0.7152, 0.0722)) / lumSum), lumSum > 1.0e-12);
+  textureStore(prev_lit_hdr_out, vec2i(id.xy), vec4f(meanRgb, select(0.0, 1.0 + viFraction, count > 0.0)));
   textureStore(prev_lit_depth_out, vec2i(id.xy), vec4f(bestZ, 0.0, 0.0, 0.0));
 }
 `;
