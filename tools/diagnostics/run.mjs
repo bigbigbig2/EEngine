@@ -27,22 +27,24 @@ import { analyticSunVisibility } from "./oracles/t0-analytic-shadow.mjs";
 import { buildPanels, writeCrop, writeOverview, writeReport } from "./report.mjs";
 import { combine, evaluateMetrics, validityChecks } from "./verdict.mjs";
 import { encodePng } from "./lib/png.mjs";
+import { resamplePlane } from "./lib/resample.mjs";
 
 const CASES_DIR = resolve(REPO_ROOT, "validation/labs/proving-ground");
 
 function parseArgs(argv) {
-  const out = { caseIds: [], poses: null, headed: false, settle: null, smoke: false, resume: null };
+  const out = { caseIds: [], poses: null, headed: false, settle: null, smoke: false, resume: null, renderScale: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--poses") out.poses = argv[++i].split(",");
     else if (a === "--headed") out.headed = true;
     else if (a === "--smoke") out.smoke = true;
     else if (a === "--settle") out.settle = Number(argv[++i]);
+    else if (a === "--render-scale") out.renderScale = Number(argv[++i]);
     else if (a === "--resume") out.resume = argv[++i];
     else if (!a.startsWith("--")) out.caseIds.push(a);
     else throw new Error(`unknown option ${a}`);
   }
-  if (out.caseIds.length === 0) throw new Error("usage: node tools/diagnostics/run.mjs <case-id> [<case-id> ...] [--smoke] [--poses a,b] [--headed] [--settle N]");
+  if (out.caseIds.length === 0) throw new Error("usage: node tools/diagnostics/run.mjs <case-id> [<case-id> ...] [--smoke] [--poses a,b] [--headed] [--settle N] [--render-scale R]");
   return out;
 }
 
@@ -79,75 +81,90 @@ async function runPose(session, adapter, caseDef, pose, outDir, settle) {
 async function runPoseInner(session, adapter, caseDef, pose, outDir, settle) {
   if (caseDef.oracle?.kind === "T3-white-furnace") return [await analyzeFurnace(session, adapter, caseDef, pose, settle, outDir)];
   if (pose.runtime) return [await analyzeRuntime(session, adapter, caseDef, pose, settle)];
-  if (!pose.motion && !pose.sweep) {
-    const t0 = Date.now();
-    const resolvedPose = await adapter.setPose(session, pose);
-    await adapter.step(session, pose.settleFrames ?? settle, pose.settleDt ?? 1 / 60);
-    const base = await analyzeCapture(session, caseDef, pose.id, outDir, { requestedPose: pose, resolvedPose, driveMs: Date.now() - t0 });
-    // D4 A: T1 physical truth for converged static poses (skipped on the smoke tier unless the pose opts in).
-    if (pose.t1 && (!caseDef.lightArtifacts || pose.t1Smoke)) await runPhysicalStage(session, caseDef, pose, base, outDir);
-    await runCounterfactuals(session, adapter, caseDef, pose, base, settle);
-    if (pose.flicker) await runFlicker(session, adapter, base, pose.flicker);
-    if (pose.convergence) await runConvergence(session, adapter, base, pose, pose.convergence);
-    reverdict(base, caseDef);
-    return [base];
+  const temporalOn = (pose.motion || pose.sweep) && caseDef.temporal?.enabled === true && pose.temporal !== false;
+  const needTerms = !!(pose.t1 || temporalOn);
+  const wantScale = caseDef._cliRenderScale ?? pose.renderScale ?? caseDef.renderScale ?? null;
+  if (wantScale !== null) {
+    await session.ecp("perf", "set_effects", { renderScale: wantScale, temporal: true }).catch(() => {});
   }
-  const temporalOn = caseDef.temporal?.enabled === true && pose.temporal !== false;
-  const results = [];
-  const captures = [...(pose.capture ?? [pose.frames ?? 30])].sort((a, b) => a - b);
-  let from = null, to = null;
-  if (pose.sweep) {
-    from = await adapter.setPose(session, pose.sweep.from);
-    await adapter.step(session, pose.warmFrames ?? settle);
-    to = await adapter.setPose(session, pose.sweep.to);
-    await adapter.setPose(session, { position: from.position, target: from.target });
-  } else if (pose.start) {
-    await adapter.setPose(session, pose.start);
-    await adapter.step(session, pose.warmFrames ?? settle);
-  } else if (pose.motion) {
-    // Warm at the motion's current pose with frozen time, so cold-start convergence is not counted as motion lag.
-    await adapter.startMotion(session, pose.motion);
-    await adapter.step(session, pose.warmFrames ?? settle, 0);
+  if (needTerms) {
+    await session.ecp("visual", "set_lighting_terms", { on: true }).catch(() => {});
   }
-  // sweepFrames fixes the sweep speed independently of which frames are captured (smoke subsets capture fewer).
-  const total = pose.sweepFrames ?? captures[captures.length - 1];
-  let done = 0;
-  for (const at of captures) {
-    const t0 = Date.now();
-    const driver = pose.motion ? { motion: pose.motion } : { sweep: { from, to, total, offset: done } };
-    await adapter.stepRealtime(session, at - done, driver);
-    done = at;
-    const live = await analyzeCapture(session, caseDef, `${pose.id}@f${at}`, outDir, { requestedPose: pose, frame: at, driveMs: Date.now() - t0 });
-    if (temporalOn && live._data) live._data.temporal = await captureTemporalPlanes(session, live._data.width, live._data.height);
-    results.push(live);
-    if (pose.settleCheck !== false) {
-      // Frozen settle: dt = 0 keeps sim time, dynamics and camera exactly at the captured state; GPU-synced
-      // frames let async feedback catch up. Live FAIL + settled PASS = transient (update lag), both FAIL =
-      // persistent (steady-state error). Subsequent captures of this pose resume motion from here.
-      await adapter.step(session, caseDef.settleCheckFrames ?? 60, 0);
-      const settled = await analyzeCapture(session, caseDef, `${pose.id}@f${at}-settled`, outDir, { requestedPose: pose, frame: at, settledOf: live.id });
-      if (temporalOn && settled._data) {
-        settled._data.temporal = await captureTemporalPlanes(session, settled._data.width, settled._data.height);
-        let baselineHdr = null;
-        if (caseDef.temporal.baseline && !caseDef.lightArtifacts) {
-          await adapter.step(session, 1, 0);
-          baselineHdr = await captureHdr(session);
+  try {
+    if (!pose.motion && !pose.sweep) {
+      const t0 = Date.now();
+      const resolvedPose = await adapter.setPose(session, pose);
+      await adapter.step(session, pose.settleFrames ?? settle, pose.settleDt ?? 1 / 60);
+      const base = await analyzeCapture(session, caseDef, pose.id, outDir, { requestedPose: pose, resolvedPose, driveMs: Date.now() - t0 });
+      // D4 A: T1 physical truth for converged static poses (skipped on the smoke tier unless the pose opts in).
+      if (pose.t1 && (!caseDef.lightArtifacts || pose.t1Smoke)) await runPhysicalStage(session, caseDef, pose, base, outDir);
+      await runCounterfactuals(session, adapter, caseDef, pose, base, settle);
+      if (pose.flicker) await runFlicker(session, adapter, base, pose.flicker);
+      if (pose.convergence) await runConvergence(session, adapter, base, pose, pose.convergence);
+      reverdict(base, caseDef);
+      return [base];
+    }
+    const results = [];
+    const captures = [...(pose.capture ?? [pose.frames ?? 30])].sort((a, b) => a - b);
+    let from = null, to = null;
+    if (pose.sweep) {
+      from = await adapter.setPose(session, pose.sweep.from);
+      await adapter.step(session, pose.warmFrames ?? settle);
+      to = await adapter.setPose(session, pose.sweep.to);
+      await adapter.setPose(session, { position: from.position, target: from.target });
+    } else if (pose.start) {
+      await adapter.setPose(session, pose.start);
+      await adapter.step(session, pose.warmFrames ?? settle);
+    } else if (pose.motion) {
+      // Warm at the motion's current pose with frozen time, so cold-start convergence is not counted as motion lag.
+      await adapter.startMotion(session, pose.motion);
+      await adapter.step(session, pose.warmFrames ?? settle, 0);
+    }
+    // sweepFrames fixes the sweep speed independently of which frames are captured (smoke subsets capture fewer).
+    const total = pose.sweepFrames ?? captures[captures.length - 1];
+    let done = 0;
+    for (const at of captures) {
+      const t0 = Date.now();
+      const driver = pose.motion ? { motion: pose.motion } : { sweep: { from, to, total, offset: done } };
+      await adapter.stepRealtime(session, at - done, driver);
+      done = at;
+      const live = await analyzeCapture(session, caseDef, `${pose.id}@f${at}`, outDir, { requestedPose: pose, frame: at, driveMs: Date.now() - t0 });
+      if (temporalOn && live._data) live._data.temporal = await captureTemporalPlanes(session, live._data.width, live._data.height);
+      results.push(live);
+      if (pose.settleCheck !== false) {
+        // Frozen settle: dt = 0 keeps sim time, dynamics and camera exactly at the captured state; GPU-synced
+        // frames let async feedback catch up. Live FAIL + settled PASS = transient (update lag), both FAIL =
+        // persistent (steady-state error). Subsequent captures of this pose resume motion from here.
+        await adapter.step(session, caseDef.settleCheckFrames ?? 60, 0);
+        const settled = await analyzeCapture(session, caseDef, `${pose.id}@f${at}-settled`, outDir, { requestedPose: pose, frame: at, settledOf: live.id });
+        if (temporalOn && settled._data) {
+          settled._data.temporal = await captureTemporalPlanes(session, settled._data.width, settled._data.height);
+          let baselineHdr = null;
+          if (caseDef.temporal.baseline && !caseDef.lightArtifacts) {
+            await adapter.step(session, 1, 0);
+            baselineHdr = await captureHdr(session);
+          }
+          analyzeTemporalPair(live, settled, outDir, { baselineHdr, options: caseDef.detectors?.temporal ?? {} });
+          reverdict(live, caseDef);
         }
-        analyzeTemporalPair(live, settled, outDir, { baselineHdr, options: caseDef.detectors?.temporal ?? {} });
-        reverdict(live, caseDef);
+        live.lag = classifyLag(live, settled);
+        settled.lag = live.lag;
+        // Counterfactual for lag owners: the frozen settle removes exactly the update latency.
+        if (live._data?.attribution && settled._data?.engine) {
+          const owners = ["vsm/page-not-ready", "vsm/coarse-fallback", "vsm/level-fallback"];
+          live.counterfactuals = [{ id: "settle", ...counterfactualAgreement({ base: live._data.attribution, cfEngine: settled._data.engine, truth: live._data.truth, evalMask: live._data.evalMask, owners }) }];
+        }
+        results.push(settled);
       }
-      live.lag = classifyLag(live, settled);
-      settled.lag = live.lag;
-      // Counterfactual for lag owners: the frozen settle removes exactly the update latency.
-      if (live._data?.attribution && settled._data?.engine) {
-        const owners = ["vsm/page-not-ready", "vsm/coarse-fallback", "vsm/level-fallback"];
-        live.counterfactuals = [{ id: "settle", ...counterfactualAgreement({ base: live._data.attribution, cfEngine: settled._data.engine, truth: live._data.truth, evalMask: live._data.evalMask, owners }) }];
-      }
-      results.push(settled);
+    }
+    if (pose.motion) await adapter.stopMotion(session);
+    return results;
+  } finally {
+    if (needTerms) await session.ecp("visual", "set_lighting_terms", { on: false }).catch(() => {});
+    if (pose.renderScale !== undefined && caseDef._cliRenderScale == null && caseDef.renderScale == null) {
+      await session.ecp("perf", "set_effects", { renderScale: 1, temporal: true }).catch(() => {});
     }
   }
-  if (pose.motion) await adapter.stopMotion(session);
-  return results;
 }
 
 /**
@@ -340,8 +357,11 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   const invalid = [];
   if (!scene.solarEnabled) invalid.push("sun disabled in scene");
   const avail = Object.values(channels).every((c) => c.available);
-  const sizes = avail ? new Set(Object.values(channels).map((c) => `${c.width}x${c.height}`)) : new Set();
-  if (avail && sizes.size !== 1) invalid.push(`channel resolutions differ: ${[...sizes].join(" ")}`);
+  // Under FSR3 (< 1.0x render scale), G-buffer / shadow products are at internal render resolution whereas
+  // linear_hdr is at display output resolution. Require internal surface channels to agree, not match linear_hdr.
+  const internalChannels = [channels.sun_shadow, channels.depth_linear, channels.geo_normal];
+  const internalSizes = avail ? new Set(internalChannels.map((c) => `${c.width}x${c.height}`)) : new Set();
+  if (avail && internalSizes.size !== 1) invalid.push(`internal channel resolutions differ: ${[...internalSizes].join(" ")}`);
   const result = { id, ...meta, captureMs, health: summarizeHealth(health), scene: { triangles: scene.triangles.length / 9, meshes: scene.meshes.length, sunDirection: scene.sunDirection, source: scene.source } };
   if (!avail || invalid.length) {
     result.invalidReasons = [...validityChecks({ channels }), ...invalid];
@@ -350,23 +370,27 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   }
 
   const { width, height } = channels.depth_linear;
+  const hdrW = channels.linear_hdr.width, hdrH = channels.linear_hdr.height;
   const camera = channels.depth_linear.meta.camera;
   result.camera = { position: camera.position, fovDegrees: camera.fovDegrees };
-  result.resolution = [width, height];
+  result.resolution = [hdrW, hdrH];
+  if (hdrW !== width || hdrH !== height) result.internalResolution = [width, height];
   const t1 = Date.now();
+  const rawDist = pick(channels.depth_linear, [0]);
   const surface = reconstructSurface({
     width, height,
     depth: pick(channels.depth_linear, [1]),
-    linearDistance: pick(channels.depth_linear, [0]),
+    linearDistance: rawDist,
     normal: pick(channels.geo_normal, [0, 1, 2]),
     camera
   }, { sunDirection: scene.sunDirection, ...(caseDef.surface ?? {}) });
   const oracle = analyticSunVisibility(surface, scene.triangles, caseDef.oracle?.options ?? {});
   const engine = pick(channels.sun_shadow, [0]);
-  const hdr = pick(channels.linear_hdr, [0, 1, 2]);
+  const hdrDisplay = pick(channels.linear_hdr, [0, 1, 2]);
+  const hdrForPanels = (hdrW === width && hdrH === height) ? hdrDisplay : resamplePlane(hdrDisplay, hdrW, hdrH, width, height, 3);
   const edge = detectShadowEdges({ surface, truth: oracle.truth, engine }, caseDef.detectors?.["shadow-edge"] ?? {});
   const leak = detectLeaks({ surface, truth: oracle.truth, engine, dTruth: edge.maps.dTruth }, caseDef.detectors?.leak ?? {});
-  const numeric = detectNumeric({ width, height, hdr }, caseDef.detectors?.numeric ?? {});
+  const numeric = detectNumeric({ width: hdrW, height: hdrH, hdr: hdrDisplay }, caseDef.detectors?.numeric ?? {});
   // D2: decompose the production sun-shadow mask and attribute every disagreement to its first wrong stage.
   let attribution = null;
   if (!probeCh.available) {
@@ -385,7 +409,9 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
     else edgeAndLeak.forEach((f, k) => { f.attribution = attribution.perFinding[k]; });
   }
   // Per-pose working data (large arrays): non-enumerable so it never reaches the ledger; dropped after the pose.
-  Object.defineProperty(result, "_data", { enumerable: false, configurable: true, writable: true, value: { engine, truth: oracle.truth, evalMask: surface.evalMask, attribution, hdr, dist: pick(channels.depth_linear, [0]), width, height } });
+  // `hdr`, `dist`, `width`, `height` live at display output resolution (`hdrW x hdrH`) so temporal/FSR3 stages score output pixels.
+  const distDisplay = (hdrW === width && hdrH === height) ? rawDist : resamplePlane(rawDist, width, height, hdrW, hdrH, 1);
+  Object.defineProperty(result, "_data", { enumerable: false, configurable: true, writable: true, value: { engine, truth: oracle.truth, evalMask: surface.evalMask, attribution, hdr: hdrDisplay, dist: distDisplay, width: hdrW, height: hdrH, internalWidth: width, internalHeight: height } });
   let evalPx = 0;
   for (const v of surface.evalMask) evalPx += v;
   result.analysisMs = Date.now() - t1;
@@ -408,7 +434,7 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   result.invalidReasons = invalidReasons;
   result.verdict = verdict;
 
-  const panels = buildPanels({ width, height, hdr, engine, truth: oracle.truth, surface, maps: { ...leak.maps, truthEdge: edge.maps.truthEdge, engineEdge: edge.maps.engineEdge }, ownerMap: attribution?.ownerMap });
+  const panels = buildPanels({ width, height, hdr: hdrForPanels, engine, truth: oracle.truth, surface, maps: { ...leak.maps, truthEdge: edge.maps.truthEdge, engineEdge: edge.maps.engineEdge }, ownerMap: attribution?.ownerMap });
   const findings = [
     ...edge.findings.slice(0, 6),
     ...leak.findings.filter((f) => f.kind === "light-leak").slice(0, 6),
@@ -462,6 +488,7 @@ async function runCase(session, caseId, args) {
   if (args.smoke && !caseDef.smoke) throw new Error(`${caseId} declares no smoke pose subset`);
   const poses = caseDef.poses.filter((p) => !selected || selected.includes(p.id));
   const settle = args.settle ?? caseDef.settleFrames ?? 96;
+  caseDef._cliRenderScale = args.renderScale;
   caseDef.skipCounterfactuals = args.smoke;
   caseDef.lightArtifacts = args.smoke;
   const resumed = args.resume ? JSON.parse(readFileSync(join(resolve(args.resume), "ledger.partial.json"), "utf8")) : null;

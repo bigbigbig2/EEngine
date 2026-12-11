@@ -174,9 +174,12 @@ stage.addEventListener("dblclick",e=>{const r=stage.getBoundingClientRect();spli
 addEventListener("keydown",e=>{if(e.target.tagName==="SELECT"||e.target.tagName==="TEXTAREA")return;if(e.code==="Space"){e.preventDefault();[A,B]=[B,A];draw()}const n=+e.key;if(n>=1&&n<=VIEWS.length){B=VIEWS[n-1][0];draw()}});
 $("#wipe").onclick=()=>{wipe=!wipe;draw()};$("#fit").onclick=fit;addEventListener("resize",fit);
 const cls=(v,good,bad,lower=true)=>typeof v!=="number"?"":(lower?(v<=good?"ok":v>=bad?"bad":"mid"):(v>=good?"ok":v<=bad?"bad":"mid"));
-function metrics(){const p=DATA.poses.find(p=>p.id===pose),m=p.metrics||{},row=(n,x)=>x?`<tr><td>${n}</td><td class="${cls(x.flipMean,.08,.2)}">${x.flipMean}</td><td>${x.flipP95}</td><td class="${cls(x.pixelsBelow0_1,.9,.6,false)}">${(x.pixelsBelow0_1*100).toFixed(1)}%</td><td class="${cls(x.jod,8.5,7,false)}">${x.jod}</td><td>${x.meanLumRatioToCycles??""}</td></tr>`:"";
-const s=m.displaySelfCheck;$("#metrics").innerHTML=`<table><tr><th>对 Cycles</th><th>FLIP 均值↓</th><th>FLIP P95↓</th><th>FLIP&lt;0.1 像素↑</th><th>JOD↑ (10=无差别)</th><th>平均亮度比</th></tr>${row("引擎",m.engine&&{...m.engine,meanLumRatioToCycles:p.lum?.engine})}${row("EEVEE",m.eevee&&{...m.eevee,meanLumRatioToCycles:p.lum?.eevee})}</table>
-<div>显示变换自检（CPU 引擎显示变换 vs 引擎真实屏幕像素）：${s?`<span class="${s.pass?"ok":"bad"}">${s.pass?"通过":"未通过"}</span> FLIP ${s.flip} · 平均差 ${s.meanAbsDiff255}/255 · P99 ${s.p99AbsDiff255}/255`:"无截图"}<br><small>${p.display?`曝光 ${p.display.exposure} · tonemap ${p.display.toneMapping} · RCAS ${p.display.rcasStrength} · 未实现：${(p.display.unsupported||[]).join("、")||"无"}`:""}</small><br><small>${(p.warnings||[]).join("<br>")}</small></div>`}
+function metrics(){const p=DATA.poses.find(p=>p.id===pose),m=p.metrics||{},th=DATA.thresholds||{jodMin:9.5,flipMeanMax:.05,flipBelow01Min:.9};
+const e=m.engine||{},s=m.displaySelfCheck,gateOk=typeof e.jod==="number"&&e.jod>=th.jodMin&&typeof e.flipMean==="number"&&e.flipMean<=th.flipMeanMax&&typeof e.pixelsBelow0_1==="number"&&e.pixelsBelow0_1>=th.flipBelow01Min&&s?.pass===true;
+const conv=p.convergence;
+const row=(n,x)=>x?`<tr><td>${n}</td><td class="${cls(x.flipMean,th.flipMeanMax,th.flipMeanMax*2.5)}">${x.flipMean}</td><td>${x.flipP95}</td><td class="${cls(x.pixelsBelow0_1,th.flipBelow01Min,Math.max(0,th.flipBelow01Min-.15),false)}">${(x.pixelsBelow0_1*100).toFixed(1)}%</td><td class="${cls(x.jod,th.jodMin,th.jodMin-1.5,false)}">${x.jod}</td><td>${x.meanLumRatioToCycles??""}</td></tr>`:"";
+$("#metrics").innerHTML=`<table><tr><th>对 Cycles（门禁：JOD≥${th.jodMin} · FLIP≤${th.flipMeanMax} · &lt;0.1≥${(th.flipBelow01Min*100).toFixed(0)}%）</th><th>FLIP 均值↓</th><th>FLIP P95↓</th><th>FLIP&lt;0.1 像素↑</th><th>JOD↑ (10=无差别)</th><th>平均亮度比</th></tr>${row("引擎",m.engine&&{...m.engine,meanLumRatioToCycles:p.lum?.engine})}${row("EEVEE",m.eevee&&{...m.eevee,meanLumRatioToCycles:p.lum?.eevee})}</table>
+<div>门禁判定：<span class="${gateOk?"ok":"bad"}">${gateOk?"通过（达标 ≥95% 光追对标线）":"未通过"}</span>${conv?` · 收敛漂移 drift <span class="${conv.converged?"ok":"mid"}">${conv.drift}</span> (${conv.settleFrames}f)` : ""} · 显示变换自检：${s?`<span class="${s.pass?"ok":"bad"}">${s.pass?"通过":"未通过"}</span> FLIP ${s.flip} · 平均差 ${s.meanAbsDiff255}/255 · P99 ${s.p99AbsDiff255}/255`:"无截图"}<br><small>${p.display?`曝光 ${p.display.exposure} · tonemap ${p.display.toneMapping} · RCAS ${p.display.rcasStrength} · 未实现：${(p.display.unsupported||[]).join("、")||"无"}`:""}</small><br><small>${(p.warnings||[]).join("<br>")}</small></div>`}
 const KEY="parity-scorecard:"+DATA.id;function load(){try{return JSON.parse(localStorage.getItem(KEY))||DATA.scorecard||{}}catch{return DATA.scorecard||{}}}
 function card(){const sc=load(),cur=sc[pose]||{};let h=`<h3>现象打分卡 · ${pose}</h3><table><tr><th>现象</th><th>看什么</th><th>判定</th><th>备注</th></tr>`;
 for(const[k,n,d]of PH){const v=cur[k]||{};h+=`<tr><td>${n}</td><td><small>${d}</small></td><td><select data-k="${k}">${["","到位","接近","差距大","不适用"].map(o=>`<option ${o===(v.s||"")?"selected":""}>${o}</option>`).join("")}</select></td><td><textarea data-n="${k}" rows="1" cols="60">${v.n||""}</textarea></td></tr>`}
@@ -187,12 +190,22 @@ ia.onload=()=>{if(!window._fitted){window._fitted=1;fit()}};draw();
 </script></body></html>"""
 
 
+DEFAULT_PARITY_THRESHOLDS = {"jodMin": 9.5, "flipMeanMax": 0.05, "flipBelow01Min": 0.9, "scorecardAllPass": True}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
     ap.add_argument("--scorecard", default="")
+    ap.add_argument("--thresholds", default="")
     a = ap.parse_args()
     root = os.path.abspath(a.dir)
+    thresholds = dict(DEFAULT_PARITY_THRESHOLDS)
+    if a.thresholds and os.path.exists(a.thresholds):
+        with open(a.thresholds, encoding="utf-8") as f:
+            raw_th = json.load(f)
+            if isinstance(raw_th.get("parity"), dict):
+                thresholds.update(raw_th["parity"])
     with open(os.path.join(root, "summary.json"), encoding="utf-8") as f:
         summary = json.load(f)
     labels = summary.get("labels", {})
@@ -207,14 +220,14 @@ def main():
         poses.append({
             "id": entry["id"], "label": labels.get(entry["id"], entry["id"]), "metrics": m,
             "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": entry.get("eevee", {}).get("meanLumRatioToCycles")},
-            "display": entry.get("display"), "warnings": entry.get("warnings", []),
+            "display": entry.get("display"), "convergence": entry.get("convergence"), "warnings": entry.get("warnings", []),
         })
         print(json.dumps({"pose": entry["id"], **m}, ensure_ascii=False), flush=True)
     scorecard = {}
     if a.scorecard and os.path.exists(a.scorecard):
         with open(a.scorecard, encoding="utf-8") as f:
             scorecard = json.load(f)
-    data = {"id": os.path.basename(root), "poses": poses, "scorecard": scorecard}
+    data = {"id": os.path.basename(root), "thresholds": thresholds, "poses": poses, "scorecard": scorecard}
     with open(os.path.join(root, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     html = PAGE.replace("__DATA__", json.dumps(data, ensure_ascii=False)).replace("__PH__", json.dumps(PHENOMENA, ensure_ascii=False))

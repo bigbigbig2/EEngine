@@ -38,17 +38,24 @@ export async function setT2(session, set, on) {
 
 /**
  * Average `frames` jittered frames of the given float channels at frozen time (dt = 0; jitter keeps advancing).
- * Returns { width, height, mean: { [name]: Float32Array (components as listed) } }.
+ * Returns { width, height, dims: { [name]: { width, height } }, mean: { [name]: Float32Array } }.
+ * Primary `width`/`height` report the first requested channel so mixed display/internal channel lists stay unambiguous.
  */
 export async function accumulate(session, adapter, channels, { frames = T2_DEFAULTS.frames, float32 = false } = {}) {
-  const sums = {};
+  const sums = {}, dims = {};
+  const names = Object.keys(channels);
   let width = 0, height = 0;
   for (let f = 0; f < frames; f++) {
     await adapter.step(session, 1, 0);
-    const c = await captureChannels(session, Object.keys(channels), { float32 });
+    const c = await captureChannels(session, names, { float32 });
     for (const [name, comps] of Object.entries(channels)) {
       if (!c[name]?.available) throw new Error(`T2 accumulate: ${name} unavailable (${c[name]?.reason})`);
-      width = c[name].width; height = c[name].height;
+      const cw = c[name].width, ch = c[name].height;
+      if (!dims[name]) dims[name] = { width: cw, height: ch };
+      else if (dims[name].width !== cw || dims[name].height !== ch) {
+        throw new Error(`T2 accumulate: ${name} changed resolution mid-accumulate (${dims[name].width}x${dims[name].height} -> ${cw}x${ch})`);
+      }
+      if (name === names[0]) { width = cw; height = ch; }
       const v = pick(c[name], comps);
       const s = (sums[name] ??= new Float64Array(v.length));
       for (let i = 0; i < v.length; i++) s[i] += v[i];
@@ -56,5 +63,5 @@ export async function accumulate(session, adapter, channels, { frames = T2_DEFAU
   }
   const mean = {};
   for (const [name, s] of Object.entries(sums)) { const m = new Float32Array(s.length); for (let i = 0; i < s.length; i++) m[i] = s[i] / frames; mean[name] = m; }
-  return { width, height, mean, frames };
+  return { width, height, dims, mean, frames };
 }

@@ -201,15 +201,16 @@ export function convergenceCurve(checkpoints, settled, width, height, band = nul
 }
 
 /**
- * Temporal attribution for one finding region. Decides whether the error originates in TAA history (pre-TAA
+ * Temporal attribution for one finding region. Decides whether the error originates in TAA/FSR3 history (pre-TAA
  * already matches the converged frame) or upstream (pre-TAA itself lags), then splits upstream lag into the
  * captured lighting components. A component owns the region only if it explains >= 50 % of the pre-TAA delta.
- * live/settled: { post, pre, diffuse?, specular?, local? } 3-float linear planes in the same units.
+ * live/settled: { post, pre, diffuse?, specular?, local?, sun? } 3-float linear planes in the same units.
  */
 export function attributeTemporalRegion(mask, width, bbox, live, settled) {
   const [x0, y0, x1, y1] = bbox;
-  const acc = { post: 0, pre: 0, diffuse: 0, specular: 0, local: 0, direct: 0, ref: 0, n: 0 };
+  const acc = { post: 0, pre: 0, diffuse: 0, specular: 0, local: 0, sun: 0, direct: 0, ref: 0, n: 0 };
   const lum = (p, i) => (p ? luminance(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]) : 0);
+  const hasSun = !!(live.sun && settled.sun);
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
       const i = y * width + x;
@@ -226,6 +227,11 @@ export function attributeTemporalRegion(mask, width, bbox, live, settled) {
         acc[k] += Math.abs(a - b);
         restL -= a; restS -= b;
       }
+      if (hasSun) {
+        const sa = lum(live.sun, i), sb = lum(settled.sun, i);
+        acc.sun += Math.abs(sa - sb);
+        restL -= sa; restS -= sb;
+      }
       acc.direct += Math.abs(restL - restS);
     }
   }
@@ -233,11 +239,138 @@ export function attributeTemporalRegion(mask, width, bbox, live, settled) {
   const rel = (v) => round(v / Math.max(acc.ref, 1e-9), 4);
   const out = { px: acc.n, postDelta: rel(acc.post), preDelta: rel(acc.pre) };
   if (acc.pre < 0.3 * acc.post) return { owner: "temporal/taa-history", ...out };
-  const named = { "gi/diffuse-lag": acc.diffuse, "reflections/specular-lag": acc.specular, "local-lights-lag": acc.local, "direct-lag": acc.direct };
+  const named = {
+    "gi/diffuse-lag": acc.diffuse,
+    "reflections/specular-lag": acc.specular,
+    "local-lights-lag": acc.local,
+    "direct-lag": hasSun ? acc.sun + acc.direct : acc.direct
+  };
   const total = Object.values(named).reduce((s, v) => s + v, 0);
   const shares = Object.fromEntries(Object.entries(named).map(([k, v]) => [k, total ? round(v / total, 3) : 0]));
   const [best, share] = Object.entries(shares).sort((a, b) => b[1] - a[1])[0];
   return { owner: share >= 0.5 ? best : "upstream/mixed", shares, ...out };
+}
+
+/**
+ * Motion-compensated inter-frame shimmer / boiling detector for continuous dynamic & FSR3 sequences.
+ * Reprojects each pixel (x, y) in frame t back to (x - vx, y - vy) in frame t-1 using pixel-space velocity,
+ * rejects disocclusion bands and depth jumps (|d_t - d_{t-1}| / max(d_t, 0.1) > depthRelTol), and measures:
+ *   - shimmerLog2Rms: RMS of reprojected frame-to-frame log2 display luminance delta;
+ *   - shimmerP99Log2: 99th-percentile reprojected log2 luminance jump;
+ *   - signFlipRate: fraction of consecutive 3-frame tracks where (L_t - L_{t-1})*(L_{t-1} - L_{t-2}) < 0
+ *                   above `flipDeadbandLog2` (separates high-frequency temporal oscillation/fizzle from smooth lighting change);
+ *   - hotspotPx / hotspotMaxComponentPx: connected spatial regions whose temporal shimmer RMS exceeds `hotspotThresholdLog2`.
+ *
+ * Input `frames`: Array<{ hdr: Float32Array(N*3), velocity?: Float32Array(N*2), dist?: Float32Array(N) }> (>= 3 frames).
+ */
+export function detectMotionShimmer({ width, height, frames }, options = {}) {
+  const o = {
+    ...TEMPORAL_DEFAULTS,
+    depthRelTol: 0.06,
+    flipDeadbandLog2: 0.06,
+    hotspotThresholdLog2: 0.2,
+    minComponentPx: 16,
+    velocitySign: 1, // +1 when velocity = currentPx - prevPx (prevPx = currentPx - velocity)
+    ...options
+  };
+  if (!Array.isArray(frames) || frames.length < 3) throw new Error("detectMotionShimmer needs >= 3 frames");
+  const n = width * height, T = frames.length;
+  const exposure = options.exposure ?? referenceExposure(frames[0].hdr);
+  const lums = frames.map((f) => displayPlanes(f.hdr, exposure).lum);
+
+  const sampleBilinear = (plane, fx, fy) => {
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    if (x0 < 0 || y0 < 0 || x0 + 1 >= width || y0 + 1 >= height) return NaN;
+    const wx = fx - x0, wy = fy - y0;
+    const i00 = y0 * width + x0, i10 = i00 + 1, i01 = i00 + width, i11 = i01 + 1;
+    return (
+      plane[i00] * (1 - wx) * (1 - wy) +
+      plane[i10] * wx * (1 - wy) +
+      plane[i01] * (1 - wx) * wy +
+      plane[i11] * wx * wy
+    );
+  };
+
+  const sumSq = new Float32Array(n);
+  const countValid = new Uint16Array(n);
+  const prevDelta = new Float32Array(n).fill(NaN);
+  let totalPairs = 0, totalSq = 0, flipOpportunities = 0, flipCount = 0;
+  const allAbsDeltas = [];
+
+  for (let t = 1; t < T; t++) {
+    const cur = frames[t], prv = frames[t - 1];
+    const band = cur.dist && cur.velocity ? disocclusionBand(width, height, cur.dist, cur.velocity, o).band : null;
+    const nextDelta = new Float32Array(n).fill(NaN);
+    const vel = cur.velocity;
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = y * width + x;
+        if (band && band[i]) continue;
+        if (cur.dist && !(cur.dist[i] > 0 && cur.dist[i] < 1e4)) continue;
+        const vx = vel ? vel[i * 2] * o.velocitySign : 0;
+        const vy = vel ? vel[i * 2 + 1] * o.velocitySign : 0;
+        const px = x - vx, py = y - vy;
+        if (px < 1 || py < 1 || px >= width - 2 || py >= height - 2) continue;
+        if (cur.dist && prv.dist) {
+          const pd = sampleBilinear(prv.dist, px, py);
+          if (!Number.isFinite(pd) || pd <= 0 || pd >= 1e4) continue;
+          if (Math.abs(cur.dist[i] - pd) / Math.max(cur.dist[i], 0.1) > o.depthRelTol) continue;
+        }
+        const prevLum = sampleBilinear(lums[t - 1], px, py);
+        if (!Number.isFinite(prevLum)) continue;
+        const dLog = Math.log2(lums[t][i] + o.lumaEps) - Math.log2(prevLum + o.lumaEps);
+        nextDelta[i] = dLog;
+        const sq = dLog * dLog;
+        sumSq[i] += sq;
+        countValid[i]++;
+        totalSq += sq;
+        totalPairs++;
+        if ((i + t) % 5 === 0) allAbsDeltas.push(Math.abs(dLog));
+
+        const pIdx = Math.round(py) * width + Math.round(px);
+        const pdLog = prevDelta[pIdx];
+        if (Number.isFinite(pdLog)) {
+          flipOpportunities++;
+          if (Math.abs(dLog) >= o.flipDeadbandLog2 && Math.abs(pdLog) >= o.flipDeadbandLog2 && dLog * pdLog < 0) {
+            flipCount++;
+          }
+        }
+      }
+    }
+    prevDelta.set(nextDelta);
+  }
+
+  const rmsMap = new Float32Array(n);
+  const hotMask = new Uint8Array(n);
+  let hotspotPx = 0;
+  for (let i = 0; i < n; i++) {
+    if (countValid[i] < 2) continue;
+    rmsMap[i] = Math.sqrt(sumSq[i] / countValid[i]);
+    if (rmsMap[i] > o.hotspotThresholdLog2) {
+      hotMask[i] = 1;
+      hotspotPx++;
+    }
+  }
+  const comps = connectedComponents(hotMask, width, height, { minArea: o.minComponentPx, weight: rmsMap });
+  return {
+    metrics: {
+      frames: T,
+      evaluatedPairs: totalPairs,
+      shimmerLog2Rms: round(totalPairs ? Math.sqrt(totalSq / totalPairs) : 0, 4),
+      shimmerP99Log2: round(percentile(allAbsDeltas, 99), 4),
+      signFlipRate: round(flipOpportunities ? flipCount / flipOpportunities : 0, 4),
+      hotspotPx,
+      hotspotFraction: round(hotspotPx / n, 5),
+      hotspotMaxComponentPx: comps[0]?.area ?? 0
+    },
+    maps: { rmsMap, hotMask },
+    findings: comps.slice(0, o.maxFindings).map((c) => ({
+      kind: "temporal-shimmer",
+      score: c.area,
+      bbox: c.bbox,
+      detail: { areaPx: c.area, maxRmsLog2: round(c.maxWeight, 4) }
+    }))
+  };
 }
 
 function round(v, d = 3) {

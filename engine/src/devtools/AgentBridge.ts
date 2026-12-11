@@ -151,6 +151,7 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "inspect_pixel_full", summary: "Single-dispatch multi-channel pixel microscope returning pre/post-TAA physical Rec.709 HDR, albedo, normal, roughness/F0, emissive, localDirect, GI, SSSR, sunShadow, instanceId, and material", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
       { action: "capture_aov_float", summary: "Read back un-tonemapped linear float16/float32 AOV buffers (linear_hdr, albedo, normal, roughness_metallic, indirect_diffuse, indirect_specular, ao, depth_linear, velocity, instance_id, etc.) plus full-frame float statistics", params: { channels: "string[]?", channel: "string?", maxWidth: "int?", includeBinary: "boolean?", float32: "boolean?" } },
       { action: "bake_sky_equirect", summary: "Capture-only: evaluate the scene's physical sky (same Hillaire LUTs) into an equirect float RGB map for offline reference renders", params: { width: "int?", height: "int?" } },
+      { action: "reset_temporal_and_caches", summary: "Capture-only: atomically clear GI surface cache, temporal histories (TAA/FSR3/SSSR/AO/screen probes), optional VSM pages, and optional exposure metering without page reload", params: { giCache: "boolean?", vsm: "boolean?", exposure: "boolean?" } },
       { action: "scan_anomalies", summary: "Single-dispatch full-frame GPU compute scan over HDR radiance for NaN, Inf, negative RGB, and bright fireflies with resolved mesh/material", params: { fireflyThreshold: "number?" } }
     ]
   },
@@ -2125,6 +2126,45 @@ export class EngineAgentBridge {
         // Capture-only (M0 / C0): the deferred env-gi pass also writes per-pixel lighting terms, read back
         // through capture_aov_float term_* channels from the next rendered frame on.
         return setLightingTermsCapture(args.on !== false);
+      }
+      case "reset_temporal_and_caches": {
+        // Capture-only fast in-page pose isolation: clears GI surface cache + temporal histories + optional VSM/exposure
+        // without paying a cold page reload, eliminating cross-pose cache contamination on shared sessions.
+        const scene = this.scene ?? null;
+        const clearGi = args.giCache !== false;
+        const clearVsm = args.vsm === true;
+        const clearExposure = args.exposure === true;
+        let giCacheCleared = false;
+        let worldSdfPendingBacklog: number | null = null;
+        if (scene) {
+          const giState = renderer.globalIlluminationOracleWorldState(scene);
+          worldSdfPendingBacklog = (giState?.worldSdf as { pendingBacklog?: number } | undefined)?.pendingBacklog ?? null;
+          if (clearGi && giState?.surfaceCache) {
+            giState.surfaceCache.requestDiagnosticClear();
+            giCacheCleared = true;
+          }
+        }
+        if (clearVsm) {
+          renderer.invalidateVsmPages(); // also calls invalidateTemporalHistory()
+        } else {
+          renderer.invalidateTemporalHistory();
+        }
+        let exposureReset = false;
+        if (clearExposure) {
+          try {
+            renderer.resetExposure();
+            exposureReset = true;
+          } catch {
+            // Default view may not have rendered yet.
+          }
+        }
+        return {
+          giCacheCleared,
+          vsmInvalidated: clearVsm,
+          temporalInvalidated: true,
+          exposureReset,
+          worldSdfPendingBacklog
+        };
       }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);

@@ -12,9 +12,24 @@ import { reconstructSurface } from "./oracles/surface.mjs";
 import { analyticSunVisibility } from "./oracles/t0-analytic-shadow.mjs";
 import { distanceTransform } from "./lib/raster.mjs";
 import { encodePng } from "./lib/png.mjs";
+import { resamplePlane } from "./lib/resample.mjs";
 
-const FLOAT_PLANES = ["linear_hdr", "depth_linear", "indirect_diffuse", "indirect_specular", "emissive", "sssr_raw"];
-const HALF_PLANES = ["geo_normal", "roughness_metallic", "local_direct", "albedo"];
+const FLOAT_PLANES = [
+  "linear_hdr",
+  "depth_linear",
+  "term_total",
+  "term_sun",
+  "term_local",
+  "term_local_diff",
+  "term_diff_ind",
+  "term_spec_ind",
+  "term_emit",
+  "indirect_diffuse",
+  "indirect_specular",
+  "emissive",
+  "sssr_raw"
+];
+const HALF_PLANES = ["geo_normal", "roughness_metallic", "local_direct", "albedo", "ao"];
 
 function t0EdgeDistance(truth, width, height) {
   const edge = new Uint8Array(width * height);
@@ -41,7 +56,14 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
   };
   if (!base?.available || !ch.linear_hdr?.available) return fail("depth_linear / linear_hdr unavailable");
   const { width, height } = base;
-  const take = (name, comps) => (ch[name]?.available && ch[name].width === width && ch[name].height === height ? pick(ch[name], comps) : null);
+  const take = (name, comps) => {
+    const c = ch[name];
+    if (!c?.available) return null;
+    const raw = pick(c, comps);
+    if (c.width === width && c.height === height) return raw;
+    return resamplePlane(raw, c.width, c.height, width, height, comps.length);
+  };
+  const hasTerms = !!(ch.term_total?.available && (ch.term_total.stats?.max?.[0] > 0 || ch.term_total.stats?.max?.[1] > 0 || ch.term_total.stats?.max?.[2] > 0));
   const camera = base.meta.camera;
   const exported = await exportSceneForCycles(session, { environmentRadiance: cfg.environmentRadiance ?? null });
   const surface = reconstructSurface({ width, height, depth: pick(base, [1]), linearDistance: pick(base, [0]), normal: take("geo_normal", [0, 1, 2]), camera }, { sunDirection: exported.desc.sun.direction, minNdotL: -2 });
@@ -63,13 +85,43 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
     t0Dist = t0EdgeDistance(t0Truth, width, height);
   }
   const rt = roundTrip({ width, height, surface, t1, sunIrradiance: exported.desc.sun.irradiance, sunDirection: surface.sunDirection, t0Truth, t0Dist, options: cfg.options ?? {} });
-  const t1Summary = { status: rt.pass ? "VALID" : "INVALID", cached: t1Run.cached, sceneHash: t1Run.sceneHash, cameraHash: t1Run.cameraHash, renderSeconds: t1.meta.renderSeconds, device: t1.meta.device, roundTrip: { geometryMatch: rt.geometryMatch, meanPosErrM: rt.meanPosErrM, sunAgreement: rt.sunAgreement, sunPx: rt.sunPx, failures: rt.failures }, cacheDir: t1Run.dir };
+  const t1Summary = {
+    status: rt.pass ? "VALID" : "INVALID",
+    cached: t1Run.cached,
+    sceneHash: t1Run.sceneHash,
+    cameraHash: t1Run.cameraHash,
+    renderSeconds: t1.meta.renderSeconds,
+    device: t1.meta.device,
+    decompositionSource: hasTerms ? "lighting_terms" : "legacy_aov",
+    roundTrip: { geometryMatch: rt.geometryMatch, meanPosErrM: rt.meanPosErrM, sunAgreement: rt.sunAgreement, sunPx: rt.sunPx, failures: rt.failures },
+    cacheDir: t1Run.dir
+  };
   writeRoundTripMap(join(outDir, `${result.id}-t1-roundtrip.png`), width, height, surface, rt);
   t1Summary.roundTripMap = `${result.id}-t1-roundtrip.png`;
-  {
-    const hdr0 = take("linear_hdr", [0, 1, 2]);
-    t1Summary.radiometry = sunRadiometry({ n: width * height, surface, t0Truth, rt, albedo: take("albedo", [0, 1, 2]), rm: take("roughness_metallic", [0, 1]), hdr: hdr0, comps: t1Components(t1), engineParts: { ind: take("indirect_diffuse", [0, 1, 2]), spec: take("indirect_specular", [0, 1, 2]), em: take("emissive", [0, 1, 2]), loc: take("local_direct", [0, 1, 2]) }, sun: exported.desc.sun });
-  }
+
+  const hdr = take("linear_hdr", [0, 1, 2]);
+  const sunDirect = hasTerms ? take("term_sun", [0, 1, 2]) : null;
+  const localDirect = hasTerms ? take("term_local", [0, 1, 2]) : take("local_direct", [0, 1, 2]);
+  const localDiffuse = hasTerms ? take("term_local_diff", [0, 1, 2]) : null;
+  const indirectDiffuse = hasTerms ? take("term_diff_ind", [0, 1, 2]) : take("indirect_diffuse", [0, 1, 2]);
+  const indirectSpecular = hasTerms ? take("term_spec_ind", [0, 1, 2]) : take("indirect_specular", [0, 1, 2]);
+  const emissive = (hasTerms ? take("term_emit", [0, 1, 2]) : null) ?? take("emissive", [0, 1, 2]);
+  const rm = take("roughness_metallic", [0, 1]);
+  const albedo = take("albedo", [0, 1, 2]);
+
+  t1Summary.radiometry = sunRadiometry({
+    n: width * height,
+    surface,
+    t0Truth,
+    rt,
+    albedo,
+    rm,
+    hdr,
+    comps: t1Components(t1),
+    engineParts: { sun: sunDirect, ind: indirectDiffuse, spec: indirectSpecular, em: emissive, loc: localDirect },
+    sun: exported.desc.sun
+  });
+
   if (!rt.pass) {
     fail(`round trip failed (geometry ${rt.geometryMatch}, sun ${rt.sunAgreement})`);
     result.t1 = { ...t1Summary, status: "INVALID", reason: result.t1.reason };
@@ -77,12 +129,7 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
   }
 
   const comps = t1Components(t1);
-  const hdr = take("linear_hdr", [0, 1, 2]);
-  const emissive = take("emissive", [0, 1, 2]);
-  const rm = take("roughness_metallic", [0, 1]);
-  const albedo = take("albedo", [0, 1, 2]);
   const n = width * height;
-  // (radiometric calibration was computed above, before the round-trip gate, so failing poses report it too)
   const mask = new Uint8Array(n), glossy = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     if (!rt.match[i]) continue;
@@ -100,12 +147,28 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
   result.metrics = { ...(result.metrics ?? {}), blockiness: block.metrics, "dark-hole": dark.metrics, "energy-roi": energy.metrics };
 
   const findings = [...block.findings.slice(0, 4), ...dark.findings.slice(0, 6), ...energy.findings.slice(0, 6)];
-  const engineParts = { total: hdr, indirectDiffuse: take("indirect_diffuse", [0, 1, 2]), indirectSpecular: take("indirect_specular", [0, 1, 2]), emissive, localDirect: take("local_direct", [0, 1, 2]) };
+  const engineParts = {
+    total: hasTerms ? (take("term_total", [0, 1, 2]) ?? hdr) : hdr,
+    sunDirect,
+    localDirect,
+    localDiffuse,
+    indirectDiffuse,
+    indirectSpecular,
+    emissive
+  };
   const zero = new Float32Array(n * 3);
   for (const k of ["indirectDiffuse", "indirectSpecular", "emissive"]) engineParts[k] ??= zero;
   const blockMask = new Uint8Array(n);
   for (let i = 0; i < n; i++) blockMask[i] = mask[i] && glossy[i] ? 1 : 0;
-  const attr = attributePhysical({ width, height, engine: engineParts, truth: comps, findings, masks: { blockiness: blockMask, "dark-hole": dark.maps.hole, "bright-leak": energy.maps.over }, extras: { sssr: take("sssr_raw", [0, 1, 2]), contactAo: comps.contactAo } });
+  const attr = attributePhysical({
+    width,
+    height,
+    engine: engineParts,
+    truth: comps,
+    findings,
+    masks: { blockiness: blockMask, "dark-hole": dark.maps.hole, "bright-leak": energy.maps.over },
+    extras: { sssr: take("sssr_raw", [0, 1, 2]), ao: take("ao", [0]), contactAo: comps.contactAo }
+  });
   const ownersBySeed = {};
   const seedOf = { blockiness: "S2", "dark-hole": "S4", "bright-leak": "S3" };
   for (const f of findings) {
@@ -139,7 +202,9 @@ function sunRadiometry({ n, surface, t0Truth, rt, albedo, rm, hdr, comps, engine
     if (nd < 0.3) continue;
     const analytic = luminance(albedo[i * 3] * E[0], albedo[i * 3 + 1] * E[1], albedo[i * 3 + 2] * E[2]) * nd / Math.PI;
     if (!(analytic > 1e-4)) continue;
-    const sd = L(hdr, i) - L(engineParts.ind, i) - L(engineParts.spec, i) - L(engineParts.em, i) - L(engineParts.loc, i);
+    const sd = engineParts.sun
+      ? L(engineParts.sun, i)
+      : L(hdr, i) - L(engineParts.ind, i) - L(engineParts.spec, i) - L(engineParts.em, i) - L(engineParts.loc, i);
     eng.push(sd / analytic);
     cyc.push(L(comps.sunOnly, i) / analytic);
     tot.push(L(hdr, i) / Math.max(L(comps.combined, i), 1e-6));

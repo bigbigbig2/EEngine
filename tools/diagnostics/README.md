@@ -5,9 +5,11 @@
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
 | **Cycles 观感对标** | 同场景、同相机、同显示变换下，引擎画面离 Cycles 有多远（感知分数 + 现象打分 + 目视） | `node tools/diagnostics/parity.mjs` |
-| **光照分项对账** | 每一项光照（太阳 / 局部光 / 间接漫反射 / 间接镜面 / 自发光）各自离 Cycles 多远 | `node tools/diagnostics/component-ledger.mjs`（§4） |
+| **光照分项对账（10+ 子项 & 材质分层）** | 5 主项闭合 + 太阳/局部光漫反射与高光、1 次天空 vs 多次弹射、透射、按粗糙度/金属度/清漆材质层各自离 Cycles 多远 | `node tools/diagnostics/component-ledger.mjs`（§4） |
+| **动态视频 & FSR3 时空对标** | 连续 60 FPS 多源动态轨迹 + FSR3 超分（`1.0x / 0.77x / 0.67x`）下的 ColorVideoVDP 真视频 JOD、运动重投影高频闪烁、动态清晰度保持率 | `node tools/diagnostics/video-parity.mjs`（§5） |
+| **参与介质 / 体积光雾解析真值** | 非网格效果（体积雾、丁达尔光束、大气单次散射、湿滑表面 PBR 映射）的双精度 T0 解析/数值真值与 Cycles 3D 密度场导出 | `tools/diagnostics/oracles/t0-analytic-volume.mjs`（§6） |
 | **快检（V1）** | 改光照 / GI 时 1–3 分钟内看分项、收敛、缓存、耗时 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
-| 缺陷诊断（gi-lab 全测） | 哪里有缺陷、属于哪个模块（真值 T0–T3 + 检测器 + 归因） | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
+| 缺陷诊断（gi-lab 全测） | 哪里有缺陷、属于哪个模块（真值 T0–T3 + 检测器 + 归因，支持 `--render-scale` FSR3 校验） | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
 
 工作线与结论：[gi-lab 全量测试工作线](../../docs/workstreams/gi-lab-full-test.md)。验证入口总表：[VALIDATION](../../docs/VALIDATION.md)。基线报告：[2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)。
 
@@ -131,14 +133,13 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 ### 4.1 分项对账 `component-ledger.mjs`
 
 ```
-node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 2400] [--frames 1] [--engine-only] [--shared-page]
+node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 2400] [--frames 1] [--engine-only] [--fast-reset | --cold-poses | --shared-page]
 ```
 
-- **引擎分项来自同一帧全光照**：ECP `visual.set_lighting_terms { on }` 让 DeferredResolve 编译一个只在抓取时使用的变体，用合成画面的同一批语句把每个像素的 `emit / sun / local / diffInd / specInd` 和合成自身的合计写进存储缓冲区；读回通道 `term_emit`、`term_sun`、`term_local`、`term_diff_ind`、`term_spec_ind`、`term_total`（a = 1 表示该像素由延迟合成负责）。生产着色器逐字节不变（576 种 profile 组合哈希一致）。折叠矩形光（ambient fill）计入 `local`。不再切诊断模式、不再关太阳重收敛。
-- **每个机位新页面冷启动**（GI 表面缓存、屏幕探针 / TAA 历史、VSM 页全部清空），机位之间互不影响。`--shared-page` 恢复旧的同页连跑，只用于对照。
-- 每机位输出 `engine.summary.json`：各项均值、`closure`（Σ 项 / `term_total`，应在 1 ± 0.001 内）、`displayOverTotal`（`linear_hdr` / `term_total`：合成之后到屏幕这一段的增减）、`drift`（抓取帧 / 240 帧前，偏离 1 说明 GI 未收敛）。
-- `--engine-only`：只抓引擎、不渲 Cycles、不出报告（单机位约 1–2 分钟）。
-- 耗时（1080p，GTX 1650 Ti）：每机位约 115 s，其中约 15 s 加载页面、约 95 s 是 2400 帧收敛；GI 收敛达标（M1 目标 ≤ 300 帧）后可把 `--pose-settle` 降下来。
+- **5 主项闭合 + 10+ 物理子项 + BSDF 材质层对账**：ECP `visual.set_lighting_terms { on }` 在单帧全光照下输出 `term_emit`、`term_sun`（及 `term_sun_diff` 漫反射亮度 → 拆出 `sunDiffuse` 与 `sunSpecular`）、`term_local`（及 `term_local_diff` → 拆出 `localDiffuse` 与 `localSpecular`）、`term_diff_ind`、`term_spec_ind`、`term_total`；Cycles 侧同步拆出 `diffEnvDirect`（1 次天空/发光体直照）与 `diffMultiBounce`（2+ 次弹射 GI）、`specEnvDirect` 与 `specMultiBounce`、`transDirect` 与 `transIndirect`（纳入 Cycles 闭合以兼容 M6 物理折射玻璃），并按像素 `roughness_metallic` 与 `clearcoat` 分层统计（光滑镜面 `r < 0.12`、光泽介质 `0.12–0.40`、粗糙漫射 `r ≥ 0.40`、金属导体、清漆涂层）。生产着色器逐字节不变。
+- **页内确定性缓存清空（`--fast-reset`，默认开启）**：页面只加载一次并等待 World SDF 构建队列静默（`waitWorldSdfQuiet`），随后在每机位切换时通过 ECP `visual.reset_temporal_and_caches` 原子清空 GI 表面哈希缓存、VSM 页与全部时域历史（TAA / FSR3 / SSSR / ContactAO / 屏幕探针），免去每机位 15 s 的浏览器冷重载开销，同时彻底消除同页连跑的跨机位缓存污染（`compare-renderers.mjs` 亦已统一接入该页内隔离与尾部收敛漂移校验）。`--cold-poses` 强制每机位冷重载进程，`--shared-page` 仅用于复现旧版污染对照。
+- 每机位输出 `engine.summary.json`：主项与子项均值、`closure`（Σ 项 / `term_total`，应在 1 ± 0.001 内）、`displayOverTotal`（`linear_hdr` / `term_total`）、`drift`（在同一 `attributed` 延迟像素掩码上计算的抓取帧 / 240 帧前亮度比，消除天空像素稀释）。
+- `--engine-only`：只抓引擎、不渲 Cycles、不出报告。
 
 ### 4.2 快检 `quick/run.mjs`
 
@@ -157,3 +158,27 @@ node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 
 ### 4.3 改画面的改动要带开关
 
 模块内每项会改画面的改动，都在 `engine/src/devtools/CaptureOverrides.ts` 登记一个 `revert.<模块>-<改动>` 开关：打开时走改动前的路径，不打开时与生产路径逐字节相同。大考（V3）出现回退时，用 `--override` 逐项关掉、只复跑报错位姿归因，不重跑全量。
+
+---
+
+## 5. 复杂动态场景 & FSR3 连续视频时空对标（`video-parity.mjs`）
+
+静态单帧 Cycles 对标无法暴露多源并发运动下的 GI 滞后、TAA 拖影、亚像素高频沸腾（shimmer / boiling）以及 FSR3 超分在去遮挡边界的颗粒崩解与高频糊化。`video-parity.mjs` 通过双遍确定性回放补齐这一盲区：
+
+```
+node tools/diagnostics/video-parity.mjs --case pg-seed-gi-lab --poses t1-specular-floor,t1-cornell --frames 36 --fps 60 --render-scale 0.67 --dynamics all --t2-samples 24
+node tools/diagnostics/video-parity.mjs --metrics-only .local/diagnostics/video-<时间>
+```
+
+1. **第一遍（生产实时序列）**：在目标 `--render-scale`（如 `1.0` 原生 TAA、`0.77` FSR3 Quality、`0.67` FSR3 Balanced）下驱动连续相机样条轨迹与场景动态（`shutterAuto + movingBox + alcoveLightOrbit`），逐帧抓取显示分辨率 `linear_hdr` 并对齐内部分辨率深度与像素速度向量（`lib/resample.mjs`），统计运动重投影闪烁（`detectMotionShimmer`：`shimmerLog2Rms` 与正负交替翻转率 `signFlipRate`）。
+2. **第二遍（逐帧冻结时间 `dt = 0` T2 原生参考序列）**：回到同一初始相位，在原生 `1.0x` 分辨率下开启全部 T2 零摊销开关；每推进 1 个物理帧（`dt = 1/fps`）即冻结世界时钟累积 `--t2-samples` 帧抖动超采样，生成无时间滞后、无超分混叠的逐帧真值（可选 `--cycles-every N` 导出关键帧做 T1 Cycles 绝对物理锚定）。
+3. **ColorVideoVDP 真视频模式打分（`video-metrics.py`）**：将 `(T, H, W, 3)` 60 FPS 序列整体送入 `pycvvdp`（`dim_order="FHWC", frames_per_second=60`），同时激活人眼持续型与瞬态时域 CSF 通道，输出**视频 JOD**、**时域惩罚 $\Delta\text{JOD}$**（静态抽帧 JOD 减去视频 JOD）、逐帧 FLIP 曲线、**FSR3 动态清晰度保持率**，以及同步双画面慢放擦除播放器 `video-ab.html`。
+
+---
+
+## 6. 非网格效果（体积光雾 / 大气散射 / 天气湿滑表面）硬同步真值
+
+针对无法直接靠静态网格三角形导出到 Blender 的参与介质与天气材质，`oracles/t0-analytic-volume.mjs` 提供两层硬同步基准：
+
+- **T0 双精度解析/数值体积积分器**：内置均匀介质闭式解（`analyticUniformVolumeBeam`，用于自标定）与 IEEE-754 float64 步进积分器（`integrateVolumeRay` / `analyticVolumeImage`），支持指数高度雾、3D 体素密度场、各向同性 / Rayleigh / Henyey-Greenstein / Cornette-Shanks / 双瓣相位函数，以及基于场景三角形 BVH 的精确丁达尔体积阴影光束遮挡，不依赖引擎 Froxel 或时域历史近似。
+- **Cycles 3D 体积密度场与湿滑 PBR 材质同步**：`exportVolumeGridForCycles` 将任意世界包围盒内的引擎介质采样为确定性 `eengine-t1-volume-grid-v1`（`.f32` 三维密度栅格 + `volume.json`）供 Cycles `Principled Volume` 1:1 消费；`effectiveWetSurfaceMaterial` 将动态雨水孔隙吸光变暗与水膜清漆层（`IOR = 1.333`）映射为标准 `Principled BSDF` 参数。

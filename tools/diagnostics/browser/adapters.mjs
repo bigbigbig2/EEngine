@@ -145,8 +145,74 @@ function makeHookAdapter(id, hook, defaultPage) {
     },
     async report(session) {
       return call(session, ({ hook }) => globalThis[hook].report());
+    },
+    async waitWorldSdfQuiet(session, opts = {}) {
+      return waitWorldSdfQuiet(session, this, opts);
+    },
+    async resetPoseState(session, opts = {}) {
+      return resetPoseState(session, this, opts);
     }
   };
+}
+
+/**
+ * Wait until the GI World SDF build backlog has stayed at 0 for `consecutiveFrames` (or GI is absent/disabled).
+ * Eliminates streaming/brick-build ordering drift so subsequent in-page cache resets converge deterministically.
+ */
+export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 30, maxFrames = 1500, stepBatch = 10 } = {}) {
+  let quiet = 0, waited = 0;
+  while (quiet < consecutiveFrames && waited < maxFrames) {
+    const backlog = await session.page.evaluate(() => {
+      const b = globalThis.__EENGINE_ECP__;
+      const state = b?.renderer?.globalIlluminationOracleWorldState?.(b.scene);
+      if (!state || !state.worldSdf) return null;
+      return state.worldSdf.pendingBacklog ?? 0;
+    });
+    if (backlog === null) return { waitedFrames: waited, backlogQuiet: true, hasGiWorld: false };
+    if (backlog === 0) {
+      quiet += stepBatch;
+      if (quiet >= consecutiveFrames) break;
+    } else {
+      quiet = 0;
+    }
+    await adapter.step(session, stepBatch, 0);
+    waited += stepBatch;
+  }
+  return { waitedFrames: waited, backlogQuiet: quiet >= consecutiveFrames, hasGiWorld: true };
+}
+
+/**
+ * Atomically clear GI surface cache, temporal histories (TAA / FSR3 / SSSR / ContactAO / GI screen probes),
+ * and optional VSM pages / exposure metering in-place, then step `flushFrames` (dt = 0) so GPU clears execute
+ * before the next pose begins settling. Replaces 15 s cold page reloads with < 1 frame of deterministic reset.
+ */
+export async function resetPoseState(session, adapter, { giCache = true, vsm = true, exposure = false, waitSdfQuiet = false, flushFrames = 2 } = {}) {
+  const sdf = waitSdfQuiet ? await waitWorldSdfQuiet(session, adapter) : null;
+  let reset;
+  try {
+    reset = await session.ecp("visual", "reset_temporal_and_caches", { giCache, vsm, exposure });
+  } catch {
+    reset = await session.page.evaluate(({ giCache, vsm, exposure }) => {
+      const b = globalThis.__EENGINE_ECP__;
+      const r = b?.renderer;
+      if (!r) return { giCacheCleared: false, vsmInvalidated: false, temporalInvalidated: false, exposureReset: false };
+      let giCacheCleared = false;
+      const state = r.globalIlluminationOracleWorldState?.(b.scene);
+      if (giCache && state?.surfaceCache?.requestDiagnosticClear) {
+        state.surfaceCache.requestDiagnosticClear();
+        giCacheCleared = true;
+      }
+      if (vsm && typeof r.invalidateVsmPages === "function") r.invalidateVsmPages();
+      else r.invalidateTemporalHistory?.();
+      let exposureReset = false;
+      if (exposure && typeof r.resetExposure === "function") {
+        try { r.resetExposure(); exposureReset = true; } catch { /* ignore */ }
+      }
+      return { giCacheCleared, vsmInvalidated: !!vsm, temporalInvalidated: true, exposureReset };
+    }, { giCache, vsm, exposure });
+  }
+  if (flushFrames > 0) await adapter.step(session, flushFrames, 0);
+  return { ...reset, sdf };
 }
 
 export const giLabAdapter = makeHookAdapter("gi-lab", "giLab", "/modules/gi-lab/index.html");

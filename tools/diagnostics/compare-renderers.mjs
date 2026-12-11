@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { ADAPTERS } from "./browser/adapters.mjs";
+import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { blenderExe, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { luminance } from "./detectors/numeric.mjs";
@@ -25,7 +25,7 @@ const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
 
 function parseArgs(argv) {
-  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, sky: false, glass: [] };
+  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, sky: false, glass: [], poseSettle: null, coldPoses: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
@@ -33,9 +33,22 @@ function parseArgs(argv) {
     else if (argv[i] === "--sky") o.sky = true;
     else if (argv[i] === "--glass") o.glass = argv[++i].split(",").filter(Boolean);
     else if (argv[i] === "--eevee-samples") o.eeveeSamples = Number(argv[++i]);
+    else if (argv[i] === "--pose-settle") o.poseSettle = Number(argv[++i]);
+    else if (argv[i] === "--cold-poses") o.coldPoses = true;
     else throw new Error(`unknown option ${argv[i]}`);
   }
   return o;
+}
+
+function surfaceMeanLum(hdr, depth) {
+  const n = depth.length;
+  let sum = 0, count = 0;
+  for (let i = 0; i < n; i++) {
+    if (!(depth[i] > 0 && depth[i] < 1e4)) continue;
+    const L = luminance(hdr[i * 3], hdr[i * 3 + 1], hdr[i * 3 + 2]);
+    if (Number.isFinite(L)) { sum += L; count++; }
+  }
+  return count ? sum / count : 0;
 }
 
 function tonemapToRgba(hdr, n, exposure) {
@@ -184,6 +197,8 @@ async function renderPose(c, args, t1Options, compare) {
   copyFileSync(join(dir, "engine_display.png"), join(dir, "engine.png"));
   const entry = {
     id, width, height, exposure: +exposure.toFixed(4), display: view.info,
+    convergence: c.convergence ?? null,
+    isolation: c.isolation ?? null,
     engine: { ...lumStats(engineHdr, cycles, valid, n), note: "linear ratio from ECP linear_hdr (pre Separate Translucency)" },
     transparentPixels: tmask.covered,
     eevee: { ...lumStats(eevee, cycles, valid, n), engineName: eeveeMeta.engine, probe: eeveeMeta.probe, renderSeconds: eeveeMeta.renderSeconds, wallMs: eeveeMs },
@@ -215,38 +230,71 @@ async function main() {
   mkdirSync(outRoot, { recursive: true });
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-compare", waitMs: 120_000 });
   let session;
-  const summary = { viewport: caseDef.viewport, environmentRadiance: caseDef.t1?.environmentRadiance, poses: [] };
+  const summary = { viewport: caseDef.viewport, environmentRadiance: caseDef.t1?.environmentRadiance, isolationMode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", poses: [] };
   const captured = [];
   let wantSky = false;
-  try {
-    session = await openSession({ viewport: caseDef.viewport });
-    await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
-    await adapter.ready(session);
-    await adapter.configure(session, caseDef);
-    await adapter.step(session, 2);
+  const bootPage = async () => {
+    const s = await openSession({ viewport: caseDef.viewport });
+    await s.page.goto(`${s.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+    await adapter.ready(s);
+    await adapter.configure(s, caseDef);
+    await adapter.step(s, 2);
     wantSky = args.sky || !!compare.sky;
     const lighting = "lighting" in compare ? compare.lighting : wantSky ? null : "authored";
-    if (lighting) await adapter.setLighting(session, lighting);
+    if (lighting) await adapter.setLighting(s, lighting);
     const dynamicsOff = "dynamicsOff" in compare ? compare.dynamicsOff : { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
-    if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
-    const w = await adapter.waitForFrames(session);
+    if (dynamicsOff) await adapter.setDynamics(s, dynamicsOff);
+    const w = await adapter.waitForFrames(s);
     if (!w.ready) throw new Error("no frame after configuring the comparison scene");
-    log("session", { origin: session.origin, out: outRoot });
-    // Phase 1 (browser + GPU): capture every pose, export its scene and sky. Blender runs only after the
-    // browser is closed: a 1080p engine page and a 1080p Cycles render together exhaust host memory
-    // (2026-12-10: Blender calloc failed at 1.17 GB with the page still open).
+    const sdfQuiet = await waitWorldSdfQuiet(s, adapter);
+    return { s, sdfQuiet };
+  };
+  try {
+    let sdfQuiet = null;
+    if (!args.coldPoses) {
+      const booted = await bootPage();
+      session = booted.s;
+      sdfQuiet = booted.sdfQuiet;
+      log("session", { origin: session.origin, out: outRoot, isolation: "fast-in-page-reset", sdfQuiet });
+    }
+    // Phase 1 (browser + GPU): capture every pose with strict cross-pose GI surface cache & temporal reset,
+    // export its scene and sky. Blender runs only after the browser is closed (host memory budget).
     for (const id of poseIds) {
       const pose = caseDef.poses.find((p) => p.id === id);
       if (!pose) throw new Error(`unknown pose ${id}`);
       const dir = join(outRoot, id);
       mkdirSync(dir, { recursive: true });
+      if (args.coldPoses) {
+        await session?.close().catch(() => {});
+        const booted = await bootPage();
+        session = booted.s;
+        sdfQuiet = booted.sdfQuiet;
+      }
       await adapter.setPose(session, pose);
-      await adapter.step(session, pose.settleFrames ?? 160);
+      // Clear GI hash grid, VSM pages and temporal histories AFTER setting pose so no prior-pose radiance leaks.
+      const reset = await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+      const settle = args.poseSettle ?? Math.max(pose.settleFrames ?? 240, 360);
+      const tailWindow = Math.min(120, Math.max(30, Math.floor(settle / 3)));
+      const earlySteps = Math.max(1, settle - tailWindow);
+      await adapter.step(session, earlySteps);
+      const earlyCh = await captureChannels(session, ["linear_hdr", "depth_linear"], { float32: false });
+      const earlyLum = surfaceMeanLum(pick(earlyCh.linear_hdr, [0, 1, 2]), pick(earlyCh.depth_linear, [0]));
+      await adapter.step(session, settle - earlySteps);
       const ch = await captureChannels(session, ["linear_hdr", "depth_linear"]);
       const { width, height } = ch.depth_linear;
       const camera = ch.depth_linear.meta.camera;
       const engineHdr = pick(ch.linear_hdr, [0, 1, 2]);
       const depth = pick(ch.depth_linear, [0]);
+      const lateLum = surfaceMeanLum(engineHdr, depth);
+      const drift = earlyLum > 1e-6 ? +(lateLum / earlyLum).toFixed(4) : 1;
+      const convergence = {
+        settleFrames: settle,
+        tailWindowFrames: settle - earlySteps,
+        earlyMeanLum: +earlyLum.toFixed(5),
+        lateMeanLum: +lateLum.toFixed(5),
+        drift,
+        converged: Math.abs(drift - 1) <= 0.015
+      };
       // Canvas-only pixels for the display self-check (hide overlays, keep the frame untouched).
       await session.page.evaluate(() => { for (const el of document.querySelectorAll("body > *:not(main), #loading, .engine-loading-screen")) el.style.visibility = "hidden"; });
       await session.page.screenshot({ path: join(dir, "engine_display.png") });
@@ -264,9 +312,11 @@ async function main() {
       }
       const warnings = [...(exported.desc.warnings ?? []), ...distanceFadeWarnings(exported.desc, exported.geom)];
       if (skyInfo && Math.abs(skyInfo.skyIblScale - 1) > 1e-3) warnings.push(`engine sky_ibl_scale = ${skyInfo.skyIblScale}: surfaces see a scaled sky, the camera an unscaled one (Cycles uses the camera-visible sky)`);
+      if (!convergence.converged) warnings.push(`pose '${id}' GI/temporal tail drift = ${drift} over last ${convergence.tailWindowFrames} frames (> 1.5 %; consider larger --pose-settle)`);
       writeFileSync(join(dir, "export-warnings.json"), JSON.stringify(warnings, null, 2));
-      captured.push({ id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display });
-      log("captured", { id });
+      const isolation = { mode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", giCacheCleared: !!reset.giCacheCleared, vsmInvalidated: !!reset.vsmInvalidated, sdfQuiet };
+      captured.push({ id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
+      log("captured", { id, drift, converged: convergence.converged, settleFrames: settle });
     }
   } finally {
     await session?.close().catch(() => {});

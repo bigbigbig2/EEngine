@@ -1,17 +1,17 @@
 // Physical attribution (D4 merged card, part A): split a T1 disagreement region into lighting components that
 // both the engine and Cycles can produce, and name the owner whose component explains the region.
 //
-// Component mapping (engine AOV  <->  Cycles passes; C2 = sun-only, world-off, emission-off, 0-bounce render):
-//   sun-direct     total - indirect_diffuse - indirect_specular - emissive - local_direct   <->  C2.Combined
-//   diffuse-other  indirect_diffuse + local_direct                <->  (DiffDir+DiffInd)*DiffCol - C2.DiffDir*C2.DiffCol
-//   specular-other indirect_specular                              <->  (GlossDir+GlossInd)*GlossCol - C2.GlossDir*C2.GlossCol
-//   emission       emissive                                       <->  Emit
-// Sky light is "direct" in Cycles but "indirect" (IBL/GI) in the engine; subtracting the sun-only render puts
-// sky, bounce, emissive-lit and local-light lighting on the same side in both. The owner is the component whose
-// signed delta carries >= `share` of the region's total delta; otherwise `upstream/mixed`.
+// 2026-12-11 upgrade:
+// - Prefers exact single-frame pre-TAA deferred `engine.sunDirect` (`term_sun`) over post-TAA residual subtraction
+//   `total - id - is - em - loc` whenever available.
+// - Separates local-light specular (`term_local - term_local_diff`) into `specular-other` so it aligns with Cycles
+//   `(GlossDir+GlossInd)*GlossCol - C2.GlossDir*C2.GlossCol`.
+// - Separates `local-direct` (`direct/local`) from `gi/diffuse` whenever `truth.localOnly` is supplied OR local-light
+//   direct radiance dominates indirect diffuse inside a `diffuse-other` error region, eliminating the bug where point /
+//   spot / rect light mismatches were misattributed to `gi/diffuse`.
 import { luminance } from "../detectors/numeric.mjs";
 
-export const COMPONENTS = ["sun-direct", "diffuse-other", "specular-other", "emission"];
+export const COMPONENTS = ["sun-direct", "local-direct", "diffuse-other", "specular-other", "emission"];
 
 const lumAt = (a, i) => (a ? luminance(a[i * 3], a[i * 3 + 1], a[i * 3 + 2]) : 0);
 
@@ -19,20 +19,43 @@ const lumAt = (a, i) => (a ? luminance(a[i * 3], a[i * 3 + 1], a[i * 3 + 2]) : 0
 export function componentPlanes({ n, engine, truth }) {
   const E = Object.fromEntries(COMPONENTS.map((c) => [c, new Float32Array(n)]));
   const T = Object.fromEntries(COMPONENTS.map((c) => [c, new Float32Array(n)]));
+  const E_giDiff = new Float32Array(n);
+  const E_locDiff = new Float32Array(n);
+  const hasTruthLocal = !!(truth.localOnly || truth.localDiffuse);
   for (let i = 0; i < n; i++) {
     const tot = lumAt(engine.total, i), id = lumAt(engine.indirectDiffuse, i), is = lumAt(engine.indirectSpecular, i);
     const em = lumAt(engine.emissive, i), loc = lumAt(engine.localDirect, i);
-    E["sun-direct"][i] = tot - id - is - em - loc;
-    E["diffuse-other"][i] = id + loc;
-    E["specular-other"][i] = is;
+    const locDiff = engine.localDiffuse ? lumAt(engine.localDiffuse, i) : loc;
+    const locSpec = engine.localDiffuse ? Math.max(0, loc - locDiff) : 0;
+    const sun = engine.sunDirect ? lumAt(engine.sunDirect, i) : tot - id - is - em - loc;
+
+    E["sun-direct"][i] = sun;
+    E_giDiff[i] = id;
+    E_locDiff[i] = locDiff;
+    if (hasTruthLocal) {
+      E["local-direct"][i] = locDiff;
+      E["diffuse-other"][i] = id;
+    } else {
+      E["local-direct"][i] = 0;
+      E["diffuse-other"][i] = id + locDiff;
+    }
+    E["specular-other"][i] = is + locSpec;
     E.emission[i] = em;
+
     const c2 = lumAt(truth.sunOnly, i);
+    const tLocDiff = truth.localDiffuse ? lumAt(truth.localDiffuse, i) : lumAt(truth.localOnly, i);
     T["sun-direct"][i] = c2;
-    T["diffuse-other"][i] = lumAt(truth.diffuse, i) - lumAt(truth.sunOnlyDiffuse, i);
+    if (hasTruthLocal) {
+      T["local-direct"][i] = tLocDiff;
+      T["diffuse-other"][i] = lumAt(truth.diffuse, i) - lumAt(truth.sunOnlyDiffuse, i) - tLocDiff;
+    } else {
+      T["local-direct"][i] = 0;
+      T["diffuse-other"][i] = lumAt(truth.diffuse, i) - lumAt(truth.sunOnlyDiffuse, i);
+    }
     T["specular-other"][i] = lumAt(truth.glossy, i) - lumAt(truth.sunOnlyGlossy, i);
     T.emission[i] = lumAt(truth.emit, i);
   }
-  return { E, T };
+  return { E, T, E_giDiff, E_locDiff, hasTruthLocal };
 }
 
 /**
@@ -41,24 +64,27 @@ export function componentPlanes({ n, engine, truth }) {
  */
 export function attributeRegion({ width, planes, bbox, mask, share = 0.5, extras = {} }) {
   const [x0, y0, x1, y1] = bbox;
-  const delta = Object.fromEntries(COMPONENTS.map((c) => [c, 0]));
-  let px = 0, sssrLum = 0, specLum = 0, ao = 0, cao = 0, aoPx = 0;
+  const activeComponents = planes.hasTruthLocal ? COMPONENTS : COMPONENTS.filter((c) => c !== "local-direct");
+  const delta = Object.fromEntries(activeComponents.map((c) => [c, 0]));
+  let px = 0, sssrLum = 0, specLum = 0, ao = 0, cao = 0, aoPx = 0, giDiffLum = 0, locDiffLum = 0;
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
       const i = y * width + x;
       if (!mask[i]) continue;
       px++;
-      for (const c of COMPONENTS) delta[c] += planes.E[c][i] - planes.T[c][i];
+      for (const c of activeComponents) delta[c] += planes.E[c][i] - planes.T[c][i];
+      if (planes.E_giDiff) giDiffLum += planes.E_giDiff[i];
+      if (planes.E_locDiff) locDiffLum += planes.E_locDiff[i];
       if (extras.sssr) sssrLum += lumAt(extras.sssr, i);
       specLum += planes.E["specular-other"][i];
       if (extras.ao && extras.contactAo) { ao += extras.ao[i]; cao += extras.contactAo[i]; aoPx++; }
     }
   }
   if (!px) return { owner: "unattributed", px: 0 };
-  for (const c of COMPONENTS) delta[c] /= px;
-  const total = COMPONENTS.reduce((s, c) => s + delta[c], 0);
+  for (const c of activeComponents) delta[c] /= px;
+  const total = activeComponents.reduce((s, c) => s + delta[c], 0);
   const sign = Math.sign(total) || -1;
-  const aligned = COMPONENTS.map((c) => [c, delta[c] * sign]).filter(([, v]) => v > 0);
+  const aligned = activeComponents.map((c) => [c, delta[c] * sign]).filter(([, v]) => v > 0);
   const alignedSum = aligned.reduce((s, [, v]) => s + v, 0);
   aligned.sort((a, b) => b[1] - a[1]);
   const [top, topV] = aligned[0] ?? [null, 0];
@@ -66,9 +92,16 @@ export function attributeRegion({ width, planes, bbox, mask, share = 0.5, extras
   let owner = "upstream/mixed";
   if (top && topShare >= share) {
     if (top === "sun-direct") owner = "direct/sun";
+    else if (top === "local-direct") owner = "direct/local";
     else if (top === "emission") owner = "material/emission";
     else if (top === "specular-other") owner = extras.sssr ? (sssrLum < 0.1 * Math.max(specLum, 1e-9) ? "reflections/fallback" : "reflections/sssr") : "reflections/specular";
-    else owner = "gi/diffuse";
+    else {
+      // Without a separate Cycles local-light render, distinguish local-light hotspots from GI diffuse when engine
+      // localDirect carries >= 65 % of the region's non-sun diffuse radiance (and non-trivial energy).
+      const meanLoc = locDiffLum / px, meanGi = giDiffLum / px;
+      if (!planes.hasTruthLocal && meanLoc > 0.01 && meanLoc >= 1.85 * Math.max(meanGi, 1e-6)) owner = "direct/local";
+      else owner = "gi/diffuse";
+    }
     if (owner === "gi/diffuse" && sign < 0 && aoPx > 0 && cao / aoPx - ao / aoPx > 0.25) owner = "ao/over-occlusion";
   }
   const r = (v) => Math.round(v * 1e5) / 1e5;
@@ -77,7 +110,7 @@ export function attributeRegion({ width, planes, bbox, mask, share = 0.5, extras
     px,
     sign: sign > 0 ? "over" : "under",
     share: Math.round(topShare * 1000) / 1000,
-    deltaMeanLum: Object.fromEntries(COMPONENTS.map((c) => [c, r(delta[c])])),
+    deltaMeanLum: Object.fromEntries(activeComponents.map((c) => [c, r(delta[c])])),
     ...(aoPx ? { aoMean: r(ao / aoPx), contactAoMean: r(cao / aoPx) } : {})
   };
 }
@@ -105,12 +138,14 @@ export function attributePhysical({ width, height, engine, truth, findings, mask
 export function attributeBlockStructure({ width, planes, bbox, mask, tile = 32, extras = {} }) {
   const [x0, y0, x1, y1] = bbox;
   const ratios = {};
-  for (const c of ["sun-direct", "diffuse-other", "specular-other"]) {
+  const candidates = planes.hasTruthLocal
+    ? ["sun-direct", "local-direct", "diffuse-other", "specular-other"]
+    : ["sun-direct", "diffuse-other", "specular-other"];
+  for (const c of candidates) {
     const P = planes.E[c];
-    let best = 1, k = 0;
+    let best = 1;
     for (let ty = y0; ty + tile - 1 <= y1; ty += tile) {
       for (let tx = x0; tx + tile - 1 <= x1; tx += tile) {
-        // Normalise the component to the tile mean so dim components are not penalised.
         let s = 0, m = 0;
         for (let y = ty; y < ty + tile; y++) for (let x = tx; x < tx + tile; x++) { const i = y * width + x; if (mask[i]) { s += Math.max(0, P[i]); m++; } }
         const scale = m && s > 0 ? m / s : 0;
@@ -118,7 +153,6 @@ export function attributeBlockStructure({ width, planes, bbox, mask, tile = 32, 
         const L = new Float32Array(P.length);
         for (let y = ty; y < ty + tile; y++) for (let x = tx; x < tx + tile; x++) { const i = y * width + x; const v = Math.max(0, P[i]) * scale * 0.18; L[i] = v / (1 + v); }
         best = Math.max(best, blockRatio(L, width, tx, ty, tile, mask));
-        k++;
       }
     }
     ratios[c] = Math.round(best * 1000) / 1000;
@@ -128,31 +162,32 @@ export function attributeBlockStructure({ width, planes, bbox, mask, tile = 32, 
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) px += mask[y * width + x] ? 1 : 0;
   let owner = "upstream/mixed";
   if (top && top[1] > 1.5) {
-    if (top[0] === "specular-other") {
-      let s = 0, sp = 0;
-      if (extras.sssr) for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const i = y * width + x; if (mask[i]) { s += lumAt(extras.sssr, i); sp += planes.E["specular-other"][i]; } }
-      owner = extras.sssr ? (s < 0.1 * Math.max(sp, 1e-9) ? "reflections/fallback" : "reflections/sssr") : "reflections/specular";
-    } else owner = top[0] === "sun-direct" ? "direct/sun" : "gi/diffuse";
+    if (top[0] === "sun-direct") owner = "direct/sun";
+    else if (top[0] === "local-direct") owner = "direct/local";
+    else if (top[0] === "diffuse-other") owner = "gi/diffuse";
+    else if (extras.sssr) {
+      let sssr = 0, spec = 0;
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const i = y * width + x; if (mask[i]) { sssr += lumAt(extras.sssr, i); spec += planes.E["specular-other"][i]; } }
+      owner = sssr < 0.1 * Math.max(spec, 1e-9) ? "reflections/fallback" : "reflections/sssr";
+    } else owner = "reflections/specular";
   }
-  return { owner, px, componentBlockRatio: ratios };
+  return { owner, px, blockRatioByComponent: ratios };
 }
 
-function blockRatio(L, width, x0, y0, tile, mask) {
+function blockRatio(L, width, tx, ty, tile, mask) {
   let best = 1;
-  for (const P of [2, 4, 8]) {
-    for (const axis of [0, 1]) {
-      const sum = new Float64Array(P), cnt = new Float64Array(P);
-      for (let y = y0; y < y0 + tile - (axis ? 1 : 0); y++) for (let x = x0; x < x0 + tile - (axis ? 0 : 1); x++) {
-        const i = y * width + x, j = axis ? i + width : i + 1;
-        if (!mask[i] || !mask[j]) continue;
-        const ph = ((axis ? y : x) + 1) % P;
-        sum[ph] += Math.abs(L[j] - L[i]); cnt[ph]++;
+  for (const p of [2, 4, 8]) {
+    const on = [], off = [];
+    for (let y = ty; y < ty + tile; y++) {
+      for (let x = tx; x + 1 < tx + tile; x++) {
+        const i = y * width + x;
+        if (!mask[i] || !mask[i + 1]) continue;
+        (((x - tx + 1) % p === 0) ? on : off).push(Math.abs(L[i + 1] - L[i]));
       }
-      let mx = 0, tot = 0, k = 0, step = 0;
-      for (let p = 0; p < P; p++) if (cnt[p]) { const m = sum[p] / cnt[p]; tot += m; k++; if (m > mx) mx = m; }
-      step = mx;
-      if (k === P && tot > 0 && step > 0.006) best = Math.max(best, mx / (tot / k));
     }
+    if (on.length < 16 || off.length < 16) continue;
+    on.sort((a, b) => a - b); off.sort((a, b) => a - b);
+    best = Math.max(best, (on[on.length >> 1] + 1e-4) / (off[off.length >> 1] + 1e-4));
   }
   return best;
 }

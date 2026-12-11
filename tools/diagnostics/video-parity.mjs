@@ -1,0 +1,340 @@
+#!/usr/bin/env node
+// Continuous dynamic-scene & FSR3/TAA video parity validator.
+// Closes the static single-frame blind spot by validating an uninterrupted N-frame (default 60 FPS) dynamic sequence
+// with concurrent camera motion + dynamic objects/lights + optional FSR3 upscaling (< 1.0x render scale) against a
+// deterministic per-frame frozen-time (dt = 0) T2 Native-1.0x SSAA reference sequence (and optional T1 Cycles keyframes),
+// scored in ColorVideoVDP TRUE VIDEO MODE (FHWC @ fps) + per-frame FLIP + motion-compensated shimmer + sharpness retention.
+//
+// Usage:
+//   node tools/diagnostics/video-parity.mjs [--case pg-seed-gi-lab] [--poses a,b] [--frames 36] [--fps 60]
+//        [--render-scale 1.0|0.77|0.67|0.50] [--dynamics all|off|box|shutter|lights] [--t2-samples 24]
+//        [--cycles-every 0] [--metrics-only <video-dir>]
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
+import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
+import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
+import { detectMotionShimmer, detectSharpness, disocclusionBand, referenceExposure } from "./detectors/temporal.mjs";
+import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
+import { encodePng } from "./lib/png.mjs";
+import { resamplePlane } from "./lib/resample.mjs";
+import { exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { accumulate, setT2, t2Set } from "./oracles/t2-reference.mjs";
+
+const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
+const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+
+export function parseVideoArgs(argv) {
+  const o = {
+    caseId: "pg-seed-gi-lab",
+    poses: null, // [fromPose, toPose, ...] spline keyframes
+    frames: 36,
+    fps: 60,
+    renderScale: 1.0,
+    dynamics: "all", // "all" | "off" | "box" | "shutter" | "lights"
+    t2Samples: 24,
+    warmFrames: 240,
+    cyclesEvery: 0,
+    metricsOnly: null
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--case") o.caseId = argv[++i];
+    else if (a === "--poses") o.poses = argv[++i].split(",").filter(Boolean);
+    else if (a === "--frames") o.frames = Math.max(4, Number(argv[++i]));
+    else if (a === "--fps") o.fps = Math.max(1, Number(argv[++i]));
+    else if (a === "--render-scale") o.renderScale = Number(argv[++i]);
+    else if (a === "--dynamics") o.dynamics = argv[++i];
+    else if (a === "--t2-samples") o.t2Samples = Math.max(4, Number(argv[++i]));
+    else if (a === "--warm-frames") o.warmFrames = Math.max(16, Number(argv[++i]));
+    else if (a === "--cycles-every") o.cyclesEvery = Math.max(0, Number(argv[++i]));
+    else if (a === "--metrics-only") o.metricsOnly = resolve(argv[++i]);
+    else throw new Error(`unknown option ${a}`);
+  }
+  return o;
+}
+
+export function resolveDynamicsPatch(mode) {
+  if (mode === "off") return { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
+  if (mode === "box") return { shutterAuto: false, movingBox: true, alcoveLightOrbit: false };
+  if (mode === "shutter") return { shutterAuto: true, movingBox: false, alcoveLightOrbit: false };
+  if (mode === "lights") return { shutterAuto: false, movingBox: false, alcoveLightOrbit: true };
+  return { shutterAuto: true, movingBox: true, alcoveLightOrbit: true };
+}
+
+/** Smooth C1 Catmull-Rom / cubic Hermite camera spline across >= 1 keyframe poses `{ position, target }`. */
+export function evaluateCameraTrajectory(keyframes, frameIndex, totalFrames) {
+  if (!keyframes.length) throw new Error("camera trajectory needs >= 1 keyframe");
+  if (keyframes.length === 1 || totalFrames <= 1) {
+    return { position: [...keyframes[0].position], target: [...keyframes[0].target] };
+  }
+  const u = Math.max(0, Math.min(1, frameIndex / (totalFrames - 1)));
+  if (keyframes.length === 2) {
+    const s = u * u * (3 - 2 * u);
+    const lerp = (a, b) => a.map((v, k) => v + (b[k] - v) * s);
+    return { position: lerp(keyframes[0].position, keyframes[1].position), target: lerp(keyframes[0].target, keyframes[1].target) };
+  }
+  const segs = keyframes.length - 1;
+  const f = u * segs;
+  const idx = Math.min(segs - 1, Math.floor(f));
+  const t = f - idx;
+  const p0 = keyframes[Math.max(0, idx - 1)];
+  const p1 = keyframes[idx];
+  const p2 = keyframes[Math.min(segs, idx + 1)];
+  const p3 = keyframes[Math.min(segs, idx + 2)];
+  const cr = (a, b, c, d) =>
+    a.map((_, k) => {
+      const t2 = t * t, t3 = t2 * t;
+      return 0.5 * (
+        2 * b[k] +
+        (-a[k] + c[k]) * t +
+        (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t2 +
+        (-a[k] + 3 * b[k] - 3 * c[k] + d[k]) * t3
+      );
+    });
+  return {
+    position: cr(p0.position, p1.position, p2.position, p3.position),
+    target: cr(p0.target, p1.target, p2.target, p3.target)
+  };
+}
+
+function fallbackTonemapRgba(hdr, width, height, exposure) {
+  const n = width * height;
+  const out = new Uint8Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < 3; c++) {
+      const x = Math.max(0, (hdr[i * 3 + c] || 0) * exposure);
+      out[i * 4 + c] = Math.round(255 * Math.pow(x / (1 + x), 1 / 2.2));
+    }
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+async function setupDeterministicStart(session, adapter, caseDef, dynamicsPatch) {
+  await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+  await adapter.ready(session);
+  await adapter.configure(session, caseDef);
+  await adapter.step(session, 2, 0);
+  if (caseDef.lighting) await adapter.setLighting(session, caseDef.lighting);
+  await adapter.setDynamics(session, dynamicsPatch);
+  const w = await adapter.waitForFrames(session);
+  if (!w.ready) throw new Error("renderer produced no frame after scene setup");
+  await waitWorldSdfQuiet(session, adapter);
+}
+
+async function lockSharedDisplayTransform(session) {
+  // Ensure auto-exposure does not drift independently between Pass 1 (Live FSR3/TAA) and Pass 2 (T2 Reference).
+  const locked = await session.page.evaluate(() => {
+    const r = globalThis.__EENGINE_ECP__?.renderer;
+    if (!r) return null;
+    if (r.autoExposureEnabled) {
+      const cur = typeof r.fixedExposure === "number" && r.fixedExposure > 0 ? r.fixedExposure : 1.0;
+      r.setAutoExposure?.(false, cur);
+    }
+    return true;
+  });
+  try {
+    const state = await captureDisplayState(session);
+    const view = await engineDisplayTransform(REPO_ROOT, state);
+    return { mode: "engine-lut", info: view.info, apply: (hdr, w, h) => view.apply(hdr, w, h), locked };
+  } catch {
+    const ch = await captureChannels(session, ["linear_hdr"], { float32: false });
+    const exp = referenceExposure(pick(ch.linear_hdr, [0, 1, 2]));
+    return { mode: "reinhard-fallback", info: { exposure: exp, toneMapping: "reinhard-srgb" }, apply: (hdr, w, h) => fallbackTonemapRgba(hdr, w, h, exp), locked };
+  }
+}
+
+async function main() {
+  const args = parseVideoArgs(process.argv.slice(2));
+  const manifest = JSON.parse(readFileSync(resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json"), "utf8"));
+  const py = manifest.pythonAudit;
+  if (!py?.ready || !existsSync(py.exe)) throw new Error("pythonAudit not ready in .local/tools/toolchain-manifest.json");
+
+  if (args.metricsOnly) {
+    const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), args.metricsOnly], {
+      encoding: "utf8",
+      env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" },
+      stdio: "inherit"
+    });
+    process.exitCode = r.status ?? 1;
+    return;
+  }
+
+  const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
+  const adapter = ADAPTERS[caseDef.adapter];
+  const registry = JSON.parse(readFileSync(resolve(REPO_ROOT, "tools/diagnostics/knobs/registry.json"), "utf8"));
+  const t2 = t2Set(registry);
+  const dynamicsPatch = resolveDynamicsPatch(args.dynamics);
+  const dt = 1 / args.fps;
+
+  const defaultPoseList = args.poses ?? (caseDef.compare?.poses?.slice(0, 2) ?? caseDef.poses.slice(0, 2).map((p) => p.id));
+  const poseDefs = defaultPoseList.map((id) => {
+    const p = caseDef.poses.find((x) => x.id === id);
+    if (!p) throw new Error(`unknown pose '${id}' in ${args.caseId}`);
+    return p;
+  });
+
+  const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `video-${stamp()}`);
+  const framesDir = join(outRoot, "frames");
+  mkdirSync(framesDir, { recursive: true });
+
+  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-video-parity", waitMs: 120_000 });
+  let session;
+  const cyclesQueue = [];
+  let summary;
+  try {
+    session = await openSession({ viewport: caseDef.viewport ?? [1920, 1080] });
+
+    // Resolve world-space camera keyframes once on the live scene.
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch);
+    const keyframes = [];
+    for (const p of poseDefs) {
+      const resolved = await adapter.setPose(session, p);
+      keyframes.push({ id: p.id, position: resolved.position, target: resolved.target });
+    }
+
+    // ---- Pass 1: Production continuous real-time sequence at requested renderScale (e.g. 0.67x FSR3 or 1.0x TAA) ----
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch);
+    const cam0 = evaluateCameraTrajectory(keyframes, 0, args.frames);
+    await adapter.setPose(session, cam0);
+    await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+    await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
+    await adapter.step(session, args.warmFrames, 0); // converge GI & history at t = 0 without advancing dynamic clock
+    const display = await lockSharedDisplayTransform(session);
+
+    log("pass1-live", { out: outRoot, frames: args.frames, fps: args.fps, renderScale: args.renderScale, dynamics: dynamicsPatch });
+    const liveSeq = [];
+    let outW = 0, outH = 0, internalW = 0, internalH = 0;
+    for (let f = 0; f < args.frames; f++) {
+      const cam = evaluateCameraTrajectory(keyframes, f, args.frames);
+      await session.page.evaluate(({ hook, pos, tgt, cut }) => {
+        globalThis[hook].setCamera(pos, tgt, cut);
+      }, { hook: caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab", pos: cam.position, tgt: cam.target, cut: false });
+      await adapter.step(session, 1, dt);
+      const ch = await captureChannels(session, ["linear_hdr", "depth_linear", "velocity"], { float32: false });
+      outW = ch.linear_hdr.width;
+      outH = ch.linear_hdr.height;
+      internalW = ch.depth_linear.width;
+      internalH = ch.depth_linear.height;
+      const hdr = pick(ch.linear_hdr, [0, 1, 2]);
+      const dist = resamplePlane(pick(ch.depth_linear, [0]), internalW, internalH, outW, outH, 1);
+      const velocity = ch.velocity?.available
+        ? resamplePlane(pick(ch.velocity, [0, 1]), ch.velocity.width, ch.velocity.height, outW, outH, 2, {
+            scaleValues: [outW / ch.velocity.width, outH / ch.velocity.height]
+          })
+        : null;
+      const tag = String(f).padStart(3, "0");
+      writeFileSync(join(framesDir, `f${tag}_engine.png`), encodePng(outW, outH, display.apply(hdr, outW, outH)));
+      liveSeq.push({ frame: f, hdr, dist, velocity });
+    }
+    const liveShimmer = detectMotionShimmer({ width: outW, height: outH, frames: liveSeq });
+
+    // ---- Pass 2: Deterministic replay at Native 1.0x + T2 zero-amortization + frozen-time (dt=0) SSAA per frame ----
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch);
+    await session.ecp("perf", "set_effects", { renderScale: 1.0, temporal: true });
+    await setT2(session, t2, true);
+    await adapter.setPose(session, cam0);
+    await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+    await adapter.step(session, args.warmFrames, 0);
+
+    log("pass2-t2-reference", { t2Samples: args.t2Samples, cyclesEvery: args.cyclesEvery });
+    const perFrameSharpness = [];
+    const refSeq = [];
+    for (let f = 0; f < args.frames; f++) {
+      const cam = evaluateCameraTrajectory(keyframes, f, args.frames);
+      await session.page.evaluate(({ hook, pos, tgt }) => {
+        globalThis[hook].setCamera(pos, tgt, false);
+      }, { hook: caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab", pos: cam.position, tgt: cam.target });
+      // Advance simulation by exactly 1 tick (dt = 1/fps) to match Pass 1's dynamic world state at frame f,
+      // then accumulate `t2Samples` jittered frames at frozen time (dt = 0) to eliminate temporal lag & aliasing.
+      await adapter.step(session, 1, dt);
+      const acc = await accumulate(session, adapter, { linear_hdr: [0, 1, 2] }, { frames: args.t2Samples, float32: false });
+      const refHdr = acc.mean.linear_hdr;
+      const tag = String(f).padStart(3, "0");
+      writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
+      refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity });
+
+      const { band, maxVelocityPx } = disocclusionBand(outW, outH, liveSeq[f].dist, liveSeq[f].velocity);
+      const sh = detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band });
+      perFrameSharpness.push({
+        frame: f,
+        maxVelocityPx,
+        sharpRatioMedian: sh.metrics.sharpRatioMedian,
+        sharpRatioP10: sh.metrics.sharpRatioP10
+      });
+
+      if (args.cyclesEvery > 0 && f % args.cyclesEvery === 0) {
+        const ch = await captureChannels(session, ["depth_linear"], { float32: false });
+        const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
+        cyclesQueue.push({ frame: f, tag, camera: ch.depth_linear.meta.camera, exported });
+      }
+    }
+    await setT2(session, t2, false);
+    const refShimmer = detectMotionShimmer({ width: outW, height: outH, frames: refSeq });
+
+    await session.close().catch(() => {});
+    session = null;
+
+    // Optional Phase 3: Render T1 Cycles anchor keyframes after browser closes (host RAM safety).
+    const cyclesAnchors = [];
+    for (const item of cyclesQueue) {
+      const r = renderT1({
+        repoRoot: REPO_ROOT,
+        desc: item.exported.desc,
+        geom: item.exported.geom,
+        textures: item.exported.textures,
+        camera: item.camera,
+        width: outW,
+        height: outH,
+        options: {}
+      });
+      if (r.status === "VALID") {
+        const cycHdr = loadT1(r.dir).main.combined;
+        writeFileSync(join(framesDir, `f${item.tag}_cycles.png`), encodePng(outW, outH, display.apply(cycHdr, outW, outH)));
+        cyclesAnchors.push({ frame: item.frame, tag: item.tag, cached: r.cached, dir: r.dir });
+      } else {
+        cyclesAnchors.push({ frame: item.frame, tag: item.tag, error: r.reason });
+      }
+    }
+
+    summary = {
+      protocol: "eengine-video-parity-v1",
+      caseId: args.caseId,
+      keyframes,
+      dynamics: dynamicsPatch,
+      fps: args.fps,
+      frames: args.frames,
+      renderScale: args.renderScale,
+      outputResolution: [outW, outH],
+      internalResolution: [internalW, internalH],
+      t2Samples: args.t2Samples,
+      display: { mode: display.mode, ...display.info },
+      motionShimmer: {
+        engine: liveShimmer.metrics,
+        reference: refShimmer.metrics,
+        excessLog2Rms: +(liveShimmer.metrics.shimmerLog2Rms - refShimmer.metrics.shimmerLog2Rms).toFixed(4),
+        excessSignFlipRate: +(liveShimmer.metrics.signFlipRate - refShimmer.metrics.signFlipRate).toFixed(4)
+      },
+      sharpnessTimeline: perFrameSharpness,
+      cyclesAnchors
+    };
+    writeFileSync(join(outRoot, "video-summary.json"), JSON.stringify(summary, null, 2));
+  } finally {
+    await session?.close().catch(() => {});
+    lock.release();
+  }
+
+  const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), outRoot], {
+    encoding: "utf8",
+    env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" },
+    stdio: "inherit"
+  });
+  if (r.status !== 0) process.exitCode = 1;
+  log("done", { out: outRoot, page: join(outRoot, "video-ab.html") });
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });
+}

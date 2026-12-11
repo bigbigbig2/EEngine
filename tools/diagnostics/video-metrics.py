@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""
+Continuous dynamic video & FSR3/TAA spatio-temporal perceptual scorer (tools/diagnostics/video-parity.mjs).
+
+Evaluates:
+1. ColorVideoVDP TRUE VIDEO MODE (`dim_order="FHWC"`, `frames_per_second=fps`, `standard_fhd` display on CUDA/CPU):
+   activates sustained + transient temporal CSF channels so 60 Hz subpixel shimmer, FSR3 disocclusion boiling,
+   TAA ghosting trails, and motion blur are penalized in calibrated Video JOD units (10.0 = indistinguishable).
+2. Per-frame NVIDIA FLIP timeline (`mean`, `p95`, `max`, `worstFrame`, `pixelsBelow0_1`) + FLIP heatmaps.
+3. FSR3 / TAA spatial sharpness retention across motion (`sharpRatioMedian`, `sharpRatioP10`) and motion-compensated
+   temporal shimmer excess (`shimmerLog2Rms`, `signFlipRate`) from `video-summary.json`.
+4. Interactive synchronized 60 FPS / slow-motion dual-view player (`video-ab.html`) with split-wipe, frame stepping,
+   FLIP heatmap overlay, and clickable per-frame timeline chart.
+
+Usage:
+  python video-metrics.py <video-dir>
+  python video-metrics.py --self-test
+"""
+import argparse
+import json
+import os
+import sys
+
+import cv2
+import numpy as np
+
+
+def load_rgb(path):
+    if not os.path.exists(path):
+        return None
+    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+def write_jpg(path, rgb, q=88):
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, q])
+    if ok:
+        buf.tofile(path)
+
+
+def flip_frame(ref_u8, test_u8):
+    import flip_evaluator
+
+    r = ref_u8.astype(np.float32) / 255.0
+    t = test_u8.astype(np.float32) / 255.0
+    err, mean, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True)
+    heat, _, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False)
+    err = np.asarray(err, dtype=np.float32)
+    if err.ndim == 3:
+        err = err[..., 0]
+    return {
+        "flipMean": round(float(mean), 4),
+        "flipP95": round(float(np.percentile(err, 95)), 4),
+        "pixelsBelow0_1": round(float((err < 0.1).mean()), 4),
+    }, (np.asarray(heat, dtype=np.float32).clip(0, 1) * 255).astype(np.uint8)
+
+
+def video_jod(ref_fhwc, test_fhwc, fps):
+    """Score full (T, H, W, 3) uint8 sRGB sequence in ColorVideoVDP video mode, plus static mean image-mode JOD."""
+    import pycvvdp
+    import torch
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    metric = pycvvdp.cvvdp(display_name="standard_fhd", heatmap=None, quiet=True, device=device)
+    qv, _ = metric.predict(test_fhwc, ref_fhwc, dim_order="FHWC", frames_per_second=float(fps))
+    # Sample image-mode JOD on 3 evenly spaced frames to separate pure spatial loss from temporal flicker penalty!
+    T = ref_fhwc.shape[0]
+    idxs = sorted(set([0, T // 2, max(0, T - 1)]))
+    still_jods = []
+    for idx in idxs:
+        qs, _ = metric.predict(test_fhwc[idx], ref_fhwc[idx], dim_order="HWC")
+        still_jods.append(float(qs))
+    still_mean = float(np.mean(still_jods))
+    vj = float(qv)
+    return {
+        "videoJod": round(vj, 3),
+        "staticSampleJodMean": round(still_mean, 3),
+        "temporalPenaltyJod": round(still_mean - vj, 3),
+        "device": str(device),
+    }
+
+
+def laplacian_sharpness_ratio(ref_u8, test_u8):
+    rg = cv2.cvtColor(ref_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    tg = cv2.cvtColor(test_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    lr = cv2.Laplacian(rg, cv2.CV_32F)[2:-2, 2:-2]
+    lt = cv2.Laplacian(tg, cv2.CV_32F)[2:-2, 2:-2]
+    er = float(np.mean(lr ** 2))
+    et = float(np.mean(lt ** 2))
+    return round(et / max(er, 1e-8), 4)
+
+
+VIDEO_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>动态视频 & FSR3 时空对标</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:13px/1.45 system-ui,"Microsoft YaHei",sans-serif;background:#0f1013;color:#e6e6e6}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#181a20;border-bottom:1px solid #2b2f3a}
+button{background:#242832;color:#ddd;border:1px solid #393f4f;border-radius:4px;padding:4px 9px;cursor:pointer;font:inherit}
+button.on{background:#3559a6;border-color:#5a84df;color:#fff}
+#stage{position:relative;width:100vw;height:66vh;overflow:hidden;background:#07080a;user-select:none}
+#stage img{position:absolute;top:0;left:0;transform-origin:0 0;image-rendering:auto;pointer-events:none;max-width:none}
+#line{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 4px #000;pointer-events:none}
+.tag{position:absolute;top:10px;padding:3px 8px;background:rgba(0,0,0,.68);border-radius:4px;font-weight:600;pointer-events:none}
+#la{left:10px}#lb{right:10px}
+#timeline{padding:8px 14px;background:#14161b;border-top:1px solid #262a34;display:flex;align-items:center;gap:10px}
+#scrub{flex:1}
+main{padding:12px 16px;display:grid;grid-template-columns:1fr 1fr;gap:16px}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #2c303c;padding:5px 8px;text-align:right}
+th{background:#1a1d24;color:#aeb4c4}td:first-child,th:first-child{text-align:left}
+.ok{color:#67d487}.mid{color:#e6bd5d}.bad{color:#ee6e6e}small{color:#949bb0}
+canvas#chart{width:100%;height:130px;background:#151820;border:1px solid #2a2f3c;border-radius:4px;cursor:pointer}
+</style></head><body>
+<header>
+  <b>动态序列 & FSR3 对标</b>
+  <button id="play">播放</button>
+  <button id="prev">◀ 上一帧</button>
+  <button id="next">下一帧 ▶</button>
+  <span id="speeds"></span>
+  <span>A:</span><span id="ma"></span>
+  <span>B:</span><span id="mb"></span>
+  <button id="wipe" class="on">分屏擦除</button>
+  <button id="fit">适应窗口</button>
+  <small id="finfo"></small>
+</header>
+<div id="stage"><img id="a"><img id="b"><div id="line"></div><div class="tag" id="la"></div><div class="tag" id="lb"></div></div>
+<div id="timeline">
+  <span id="flabel">Frame 0</span>
+  <input id="scrub" type="range" min="0" value="0">
+</div>
+<main>
+  <section id="summary"></section>
+  <section>
+    <div><b>逐帧 FLIP（红）与清晰度保持率（蓝）时间轴</b> <small>点击跳转到最差瞬态帧</small></div>
+    <canvas id="chart" width="720" height="140"></canvas>
+  </section>
+</main>
+<script>
+const DATA=__DATA__;
+const VIEWS=[["engine","引擎实时帧"],["ref","T2 零摊销真值 (Native 1.0x)"],["flip","FLIP 误差热力图"]];
+if(DATA.hasCyclesAnchors)VIEWS.push(["cycles","T1 Cycles 关键帧"]);
+let cur=0,playing=false,speed=1,A="engine",B="ref",wipe=true,split=.5,z=1,ox=0,oy=0,lastTs=0;
+const $=s=>document.querySelector(s),stage=$("#stage"),ia=$("#a"),ib=$("#b"),scrub=$("#scrub");
+scrub.max=Math.max(0,DATA.frames.length-1);
+function btns(el,list,val,fn){el.innerHTML="";for(const[k,n]of list){const b=document.createElement("button");b.textContent=n;if(k===val)b.className="on";b.onclick=()=>fn(k);el.appendChild(b)}}
+function pad(n){return String(n).padStart(3,"0")}
+function draw(){
+  btns($("#ma"),VIEWS,A,k=>{A=k;draw()});btns($("#mb"),VIEWS,B,k=>{B=k;draw()});
+  btns($("#speeds"),[[1,"1.0x"],[0.5,"0.5x"],[0.25,"0.25x 慢放"]],speed,k=>{speed=k;draw()});
+  const f=DATA.frames[cur]||{};
+  ia.src=`frames/f${pad(cur)}_${A}.jpg`;ib.src=`frames/f${pad(cur)}_${B}.jpg`;
+  $("#la").textContent="A · "+VIEWS.find(v=>v[0]===A)[1];$("#lb").textContent="B · "+VIEWS.find(v=>v[0]===B)[1];
+  $("#wipe").className=wipe?"on":"";$("#play").textContent=playing?"暂停":"播放";
+  scrub.value=cur;
+  $("#flabel").textContent=`帧 ${cur} / ${DATA.frames.length-1}`;
+  $("#finfo").textContent=`FLIP=${f.flipMean??"-"} · P95=${f.flipP95??"-"} · 清晰度=${f.sharpRatio??"-"} · 最大运动=${f.maxVelocityPx??0}px`;
+  xf();renderChart();
+}
+function xf(){
+  for(const i of[ia,ib])i.style.transform=`translate(${ox}px,${oy}px) scale(${z})`;
+  const w=stage.clientWidth;ib.style.clipPath=wipe?`inset(0 0 0 ${split*100}%)`:"none";
+  $("#line").style.display=wipe?"block":"none";$("#line").style.left=(split*w)+"px";
+}
+function fit(){const[W,H]=DATA.outputResolution||[1920,1080];const w=stage.clientWidth,h=stage.clientHeight;z=Math.min(w/W,h/H);ox=(w-W*z)/2;oy=(h-H*z)/2;xf()}
+stage.addEventListener("wheel",e=>{e.preventDefault();const r=stage.getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top,k=e.deltaY<0?1.15:1/1.15;ox=mx-(mx-ox)*k;oy=my-(my-oy)*k;z*=k;xf()},{passive:false});
+let drag=null;stage.addEventListener("mousedown",e=>{drag=[e.clientX,e.clientY,ox,oy]});addEventListener("mouseup",()=>drag=null);
+addEventListener("mousemove",e=>{const r=stage.getBoundingClientRect();if(drag){ox=drag[2]+e.clientX-drag[0];oy=drag[3]+e.clientY-drag[1];xf()}else if(wipe&&e.altKey){split=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));xf()}});
+$("#play").onclick=()=>{playing=!playing;lastTs=performance.now();if(playing)requestAnimationFrame(tick);draw()};
+$("#prev").onclick=()=>{playing=false;cur=(cur-1+DATA.frames.length)%DATA.frames.length;draw()};
+$("#next").onclick=()=>{playing=false;cur=(cur+1)%DATA.frames.length;draw()};
+scrub.oninput=()=>{playing=false;cur=+scrub.value;draw()};
+$("#wipe").onclick=()=>{wipe=!wipe;draw()};$("#fit").onclick=fit;addEventListener("resize",fit);
+function tick(ts){if(!playing)return;const dtMs=1000/((DATA.fps||60)*speed);if(ts-lastTs>=dtMs){cur=(cur+1)%DATA.frames.length;lastTs=ts;draw()}requestAnimationFrame(tick)}
+function cls(v,g,b,lo=true){return typeof v!=="number"?"":(lo?(v<=g?"ok":v>=b?"bad":"mid"):(v>=g?"ok":v<=b?"bad":"mid"))}
+function renderSummary(){
+  const v=DATA.videoJod||{},fl=DATA.flip||{},sh=DATA.sharpness||{},ms=DATA.motionShimmer?.engine||{};
+  const [ow,oh]=DATA.outputResolution||[1920,1080],[iw,ih]=DATA.internalResolution||[ow,oh];
+  $("#summary").innerHTML=`<table>
+    <tr><th>时空与超分指标（${iw}×${ih} → ${ow}×${oh}, scale=${DATA.renderScale} @ ${DATA.fps} FPS）</th><th>实测值</th><th>物理含义</th></tr>
+    <tr><td>ColorVideoVDP 视频 JOD↑</td><td class="${cls(v.videoJod,9.3,8.2,false)}">${v.videoJod??"-"}</td><td>全序列时空 CSF 评分（10=无差别）</td></tr>
+    <tr><td>静态抽帧 JOD / 时域惩罚 ΔJOD</td><td>${v.staticSampleJodMean??"-"} / ${v.temporalPenaltyJod??"-"}</td><td>正值越大说明闪烁/拖影越扣分</td></tr>
+    <tr><td>序列 FLIP 均值 / 最差帧 (#${fl.worstFrame??0})</td><td class="${cls(fl.mean,0.05,0.12)}">${fl.mean??"-"} / ${fl.max??"-"}</td><td>全序列平均与最坏瞬态帧误差</td></tr>
+    <tr><td>运动重投影闪烁 RMS (log2) / 正负翻转率</td><td class="${cls(ms.shimmerLog2Rms,0.08,0.18)}">${ms.shimmerLog2Rms??"-"} / ${ms.signFlipRate??"-"}</td><td>剥离正常光照变化后的高频沸腾/摩尔纹</td></tr>
+    <tr><td>FSR3/TAA 动态清晰度保持率 (中位 / P10)</td><td class="${cls(sh.median,0.85,0.65,false)}">${sh.median??"-"} / ${sh.p10??"-"}</td><td>1.0=与原生参考等清晰，&lt;0.8=糊化抹平</td></tr>
+  </table>`;
+}
+function renderChart(){
+  const c=$("#chart"),g=c.getContext("2d"),W=c.width,H=c.height,N=DATA.frames.length;
+  g.clearRect(0,0,W,H);if(N<2)return;
+  const xOf=i=>16+(W-32)*(i/(N-1));
+  g.strokeStyle="#2a3040";g.beginPath();g.moveTo(16,H/2);g.lineTo(W-16,H/2);g.stroke();
+  // FLIP curve (scaled 0..0.20)
+  g.strokeStyle="#ee6e6e";g.lineWidth=2;g.beginPath();
+  DATA.frames.forEach((f,i)=>{const y=H-14-(H-28)*Math.min(1,(f.flipMean||0)/0.2);i?g.lineTo(xOf(i),y):g.moveTo(xOf(i),y)});g.stroke();
+  // Sharpness curve (scaled 0..1.25)
+  g.strokeStyle="#5ea0ef";g.lineWidth=1.8;g.beginPath();
+  DATA.frames.forEach((f,i)=>{const y=H-14-(H-28)*Math.min(1,(f.sharpRatio||0)/1.25);i?g.lineTo(xOf(i),y):g.moveTo(xOf(i),y)});g.stroke();
+  // Current frame cursor
+  g.strokeStyle="#ffffff";g.lineWidth=1.5;g.beginPath();g.moveTo(xOf(cur),6);g.lineTo(xOf(cur),H-6);g.stroke();
+}
+$("#chart").onclick=e=>{const r=e.target.getBoundingClientRect(),u=(e.clientX-r.left)/r.width;playing=false;cur=Math.max(0,Math.min(DATA.frames.length-1,Math.round(u*(DATA.frames.length-1))));draw()};
+ia.onload=()=>{if(!window._fit){window._fit=1;fit()}};renderSummary();draw();
+</script></body></html>"""
+
+
+def score_directory(root):
+    summary_path = os.path.join(root, "video-summary.json")
+    summary = json.load(open(summary_path, encoding="utf-8")) if os.path.exists(summary_path) else {}
+    frames_dir = os.path.join(root, "frames")
+    n_frames = int(summary.get("frames", 0))
+    fps = float(summary.get("fps", 60))
+    sharp_tl = {int(x["frame"]): x for x in summary.get("sharpnessTimeline", [])}
+
+    eng_list, ref_list, frame_rows = [], [], []
+    has_cycles = False
+    for f in range(n_frames):
+        tag = f"{f:03d}"
+        eng = load_rgb(os.path.join(frames_dir, f"f{tag}_engine.png"))
+        ref = load_rgb(os.path.join(frames_dir, f"f{tag}_ref.png"))
+        if eng is None or ref is None:
+            raise RuntimeError(f"missing f{tag}_engine.png or f{tag}_ref.png in {frames_dir}")
+        fl, heat = flip_frame(ref, eng)
+        write_jpg(os.path.join(frames_dir, f"f{tag}_engine.jpg"), eng)
+        write_jpg(os.path.join(frames_dir, f"f{tag}_ref.jpg"), ref)
+        write_jpg(os.path.join(frames_dir, f"f{tag}_flip.jpg"), heat)
+        cyc = load_rgb(os.path.join(frames_dir, f"f{tag}_cycles.png"))
+        cyc_flip = None
+        if cyc is not None:
+            has_cycles = True
+            write_jpg(os.path.join(frames_dir, f"f{tag}_cycles.jpg"), cyc)
+            cfl, _ = flip_frame(cyc, eng)
+            cyc_flip = cfl["flipMean"]
+
+        sr = sharp_tl.get(f, {}).get("sharpRatioMedian")
+        if sr is None:
+            sr = laplacian_sharpness_ratio(ref, eng)
+        eng_list.append(eng)
+        ref_list.append(ref)
+        frame_rows.append(
+            {
+                "frame": f,
+                **fl,
+                "sharpRatio": sr,
+                "maxVelocityPx": sharp_tl.get(f, {}).get("maxVelocityPx", 0),
+                **({"cyclesFlipMean": cyc_flip} if cyc_flip is not None else {}),
+            }
+        )
+
+    ref_fhwc = np.stack(ref_list, axis=0)
+    eng_fhwc = np.stack(eng_list, axis=0)
+    vj = video_jod(ref_fhwc, eng_fhwc, fps)
+
+    flips = [r["flipMean"] for r in frame_rows]
+    sharps = [r["sharpRatio"] for r in frame_rows]
+    worst_idx = int(np.argmax(flips)) if flips else 0
+    out = {
+        "id": os.path.basename(root),
+        "caseId": summary.get("caseId"),
+        "fps": fps,
+        "renderScale": summary.get("renderScale", 1.0),
+        "outputResolution": summary.get("outputResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
+        "internalResolution": summary.get("internalResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
+        "dynamics": summary.get("dynamics"),
+        "videoJod": vj,
+        "flip": {
+            "mean": round(float(np.mean(flips)), 4),
+            "p95": round(float(np.percentile(flips, 95)), 4),
+            "max": round(float(np.max(flips)), 4),
+            "worstFrame": worst_idx,
+            "pixelsBelow0_1Mean": round(float(np.mean([r["pixelsBelow0_1"] for r in frame_rows])), 4),
+        },
+        "sharpness": {
+            "median": round(float(np.median(sharps)), 4),
+            "p10": round(float(np.percentile(sharps, 10)), 4),
+        },
+        "motionShimmer": summary.get("motionShimmer"),
+        "hasCyclesAnchors": has_cycles,
+        "frames": frame_rows,
+    }
+    with open(os.path.join(root, "video-metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    html = VIDEO_PAGE.replace("__DATA__", json.dumps(out, ensure_ascii=False))
+    with open(os.path.join(root, "video-ab.html"), "w", encoding="utf-8") as f:
+        f.write(html)
+    print(json.dumps({"stage": "video-metrics", "videoJod": vj, "flip": out["flip"], "sharpness": out["sharpness"]}, ensure_ascii=False))
+    return out
+
+
+def self_test():
+    """Self-calibration test:
+    (a) identical 8-frame 60 FPS video -> videoJod ~ 10.0, FLIP == 0.0, sharpness == 1.0;
+    (b) temporal alternating flicker video -> temporalPenaltyJod > 0 and videoJod drops monotonically with flicker amplitude;
+    (c) blurred upscaled video -> sharpness retention drops < 0.5.
+    """
+    import tempfile
+
+    H, W, T = 96, 128, 8
+    yy, xx = np.mgrid[0:H, 0:W]
+    ref_seq = []
+    for t in range(T):
+        shift = t * 3
+        pat = 0.45 + 0.22 * np.sin((xx - shift) * 0.22) * np.cos(yy * 0.18) + 0.12 * np.sin((xx - shift) * 1.15) * np.cos(yy * 1.05)
+        rgb = np.stack([pat, pat * 0.95, pat * 0.88], axis=-1)
+        ref_seq.append((rgb.clip(0, 1) * 255).astype(np.uint8))
+    ref_fhwc = np.stack(ref_seq, axis=0)
+
+    # (a) Identity check
+    id_jod = video_jod(ref_fhwc, ref_fhwc, 60.0)
+    assert id_jod["videoJod"] >= 9.95, f"identity videoJod must be ~10: {id_jod}"
+
+    # (b) Temporal flicker injection: alternating +/- amplitude frame-to-frame
+    prev_jod = id_jod["videoJod"]
+    for amp in (14, 36):
+        flick = []
+        for t in range(T):
+            delta = amp if (t % 2 == 0) else -amp
+            flick.append(np.clip(ref_seq[t].astype(np.int16) + delta, 0, 255).astype(np.uint8))
+        fj = video_jod(ref_fhwc, np.stack(flick, axis=0), 60.0)
+        assert fj["videoJod"] < prev_jod, f"videoJod not monotonic with flicker ({amp}): {fj['videoJod']} vs {prev_jod}"
+        prev_jod = fj["videoJod"]
+
+    # (c) Full directory pipeline + monotonic blurred upscaling sharpness test
+    s_mild = laplacian_sharpness_ratio(ref_seq[0], cv2.GaussianBlur(ref_seq[0], (3, 3), 0.9))
+    s_heavy = laplacian_sharpness_ratio(ref_seq[0], cv2.GaussianBlur(ref_seq[0], (7, 7), 2.2))
+    assert 0 < s_heavy < s_mild < 0.85, f"sharpness must drop monotonically with blur: mild={s_mild}, heavy={s_heavy}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fdir = os.path.join(tmp, "frames")
+        os.makedirs(fdir)
+        for t in range(T):
+            tag = f"{t:03d}"
+            ok, b_ref = cv2.imencode(".png", cv2.cvtColor(ref_seq[t], cv2.COLOR_RGB2BGR))
+            b_ref.tofile(os.path.join(fdir, f"f{tag}_ref.png"))
+            blurred = cv2.GaussianBlur(ref_seq[t], (7, 7), 2.2)
+            ok, b_eng = cv2.imencode(".png", cv2.cvtColor(blurred, cv2.COLOR_RGB2BGR))
+            b_eng.tofile(os.path.join(fdir, f"f{tag}_engine.png"))
+        json.dump({"caseId": "synthetic", "frames": T, "fps": 60, "renderScale": 0.67, "outputResolution": [W, H], "internalResolution": [85, 64]}, open(os.path.join(tmp, "video-summary.json"), "w"))
+        out = score_directory(tmp)
+        assert out["sharpness"]["median"] < 0.35, f"heavy blurred video must drop sharpness < 0.35, got {out['sharpness']}"
+        assert out["flip"]["mean"] > 0.01
+        assert os.path.exists(os.path.join(tmp, "video-ab.html"))
+        print(json.dumps({"selfTest": "PASS", "identityJod": id_jod["videoJod"], "flicker36Jod": prev_jod, "blurSharpness": out["sharpness"]["median"]}))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dir", nargs="?", default="")
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        self_test()
+        return
+    if not a.dir:
+        ap.error("dir is required unless --self-test is passed")
+    score_directory(os.path.abspath(a.dir))
+
+
+if __name__ == "__main__":
+    main()

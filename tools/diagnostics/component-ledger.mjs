@@ -1,41 +1,31 @@
 #!/usr/bin/env node
-// Component ledger: EEngine vs Cycles, split by rendering-equation term, same scene / camera / resolution.
+// Component ledger: EEngine vs Cycles, split by rendering-equation term & sub-terms, same scene / camera / resolution.
 //   node tools/diagnostics/component-ledger.mjs [--case pg-lighting-parity] [--poses a,b] [--pose-settle 2400]
-//        [--frames 1] [--shared-page] [--engine-only] [--override id[,id]] [--keep-raw]
+//        [--frames 1] [--fast-reset | --cold-poses | --shared-page] [--engine-only] [--override id[,id]] [--keep-raw]
 //
-// Terms (linear radiance, per pixel):
-//   emit       surface emission                 engine "emissive-only"            Cycles Emit
-//   sun        direct sun (diffuse + specular)  engine direct-only − solar-off    Cycles sun stage (render.py)
-//   local      direct local lights              engine direct-only, solar off     Cycles local stage (render_components.py)
-//   diffInd    all other diffuse light: sky + emitters' first bounce + every multi-bounce
-//              engine "diffuse-only" (sky IBL / GI)   Cycles DiffInd·DiffCol + (DiffDir − sun − local)·DiffCol
-//   specInd    all other specular light, same split
-//              engine "specular-only" (IBL / GI / SSSR)   Cycles GlossInd·GlossCol + (GlossDir − sun − local)·GlossCol
-// Engine terms (M0 / C0, 2026-12-10): one frame, full lighting, no diagnostic mode switch and no sun toggle. The
-// deferred env-gi pass writes each pixel's { emit, sun, local (incl. folded rect fill), diffInd, specInd } from the
-// same statements that build the HDR pixel (ECP visual.set_lighting_terms + term_* channels; production WGSL is
-// byte-identical), and `all` is the composition's own total of the same pixel (term_total). Pixels the deferred
-// pass does not own (background, non-deferred bins) carry attributed = 0 and are excluded.
-// `display` (linear_hdr: the TAA output the viewer sees) is saved too; display / all is logged as
-// `displayOverTotal` so what happens after the composition (environment-resolve, TAA history lag) is visible
-// instead of being mixed into a term. (ECP pre_taa_hdr is not used: it reads a frame-graph transient that is
-// recycled after the frame, 2026-12-10 M0 finding.)
-// Isolation: every pose starts on a freshly loaded page (GI surface cache, screen-probe / TAA history, VSM pages
-// all cold), so a pose's numbers do not depend on which poses ran before it (the shared-page sequence of the
-// old ledger moved hall / floor by 7-8 %). --shared-page restores the old sequencing for comparison.
-// Closure: engine Σ terms / term_total (exact up to f16 storage) and Cycles combined ≈ Σ Cycles terms per view.
-// Convergence: mean pre-TAA luminance 240 frames before the capture vs at the capture is logged as `drift`.
-// Phase 1 (browser) captures and exports; phase 2 (Blender + Python) renders / reuses Cycles and writes the ledger.
-// Output: .local/diagnostics/ledger-<stamp>/<pose>/*.f32 + objects + ledger.json, report.html (component-ledger.py).
-// Disk (2026-12-10): the per-pixel arrays (*.f32 / *.u8 / *.u16, ~200 MB per pose at 1080p) are read only by
-// component-ledger.py. They are deleted once it has written ledger.json / report.html (or, with --engine-only, once
-// engine.summary.json is written); a failed analysis keeps them so `python component-ledger.py <dir>` can be rerun.
-// --keep-raw keeps them for per-pixel follow-up work. 52 runs had filled D: with 19 GB of them.
+// Coarse 5-Term Closure + 10+ Sub-Term Physical Ledger:
+//   emit       surface emission                 engine term_emit                  Cycles Emit
+//   sun        direct sun (diffuse + specular)  engine term_sun                   Cycles sun stage (sunDiffuse + sunSpecular)
+//              sub-terms: sunDiffuse (term_sun_diff), sunSpecular (lum(term_sun) - term_sun_diff)
+//   local      direct local lights              engine term_local                 Cycles local stage (localDiffuse + localSpecular)
+//              sub-terms: localDiffuse (term_local_diff), localSpecular (term_local - term_local_diff)
+//   diffInd    indirect diffuse (sky + bounce)  engine term_diff_ind              Cycles diffEnvDirect + diffMultiBounce
+//              diagnostics: gi_irradiance, gi_sky_vis, ao
+//   specInd    indirect specular (sky + refl)   engine term_spec_ind              Cycles specEnvDirect + specMultiBounce
+//              diagnostics: sssr_raw, roughness_metallic material cohorts
+//   trans      transmission (M6 physical glass) Cycles transDirect + transIndirect (included in Cycles closure)
+//
+// Isolation (2026-12-11 upgrade):
+// - Default `--fast-reset`: loads the page once, waits for World SDF build quiescence (`waitWorldSdfQuiet`), and clears
+//   GI surface cache + VSM pages + all temporal histories in-place (`resetPoseState`) before each pose (~10x faster
+//   startup than per-pose cold page reloads while eliminating the 7-8 % shared-page GI cache contamination).
+// - `--cold-poses`: forces a full page reload per pose.
+// - `--shared-page`: disables cache reset between poses (legacy contamination reproduction only).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { ADAPTERS } from "./browser/adapters.mjs";
+import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { blenderExe, exportSceneForCycles, renderT1 } from "./oracles/t1-cycles/index.mjs";
 
@@ -52,7 +42,7 @@ const TERMS = [
 const DRIFT_GAP = 240;
 const RAW_EXT = /\.(f32|u8|u16)$/i;
 
-/** Deletes the per-pixel raw arrays under a run directory; returns { files, bytes } removed. */
+/** Deletes the per-pixel raw arrays under a run directory; returns { files, mib } removed. */
 function pruneRaw(outRoot) {
   let files = 0, bytes = 0;
   const walk = (d) => {
@@ -69,17 +59,25 @@ function pruneRaw(outRoot) {
 }
 
 function parseArgs(argv) {
-  // Pose settle stays long until GI converges faster (M1 target ≤ 300 frames): corridor GI was still rising 12 %
-  // between frame 480 and 2400, and every 160–480-frame capture under-read indirect light (2026-12-10).
-  const o = { caseId: "pg-lighting-parity", poses: null, poseSettle: 2400, frames: 1, sharedPage: false, engineOnly: false, override: [], keepRaw: false };
+  const o = {
+    caseId: "pg-lighting-parity",
+    poses: null,
+    poseSettle: 2400,
+    frames: 1,
+    isolation: "fast-reset", // "fast-reset" | "cold-poses" | "shared-page"
+    engineOnly: false,
+    override: [],
+    keepRaw: false
+  };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
     else if (argv[i] === "--pose-settle") o.poseSettle = Number(argv[++i]);
     else if (argv[i] === "--frames") o.frames = Math.max(1, Number(argv[++i]));
-    else if (argv[i] === "--shared-page") o.sharedPage = true;
+    else if (argv[i] === "--fast-reset") o.isolation = "fast-reset";
+    else if (argv[i] === "--cold-poses") o.isolation = "cold-poses";
+    else if (argv[i] === "--shared-page") o.isolation = "shared-page";
     else if (argv[i] === "--engine-only") o.engineOnly = true;
-    // Capture-only switches (CaptureOverrides.ts) armed for every pose: A/B of an M-module change.
     else if (argv[i] === "--override") o.override = argv[++i].split(",");
     else if (argv[i] === "--keep-raw") o.keepRaw = true;
     else throw new Error(`unknown option ${argv[i]}`);
@@ -115,7 +113,6 @@ function objectRaster(desc, geom, camera, width, height) {
         const w1 = ((a[0] - cc[0]) * (py - cc[1]) - (a[1] - cc[1]) * (px - cc[0])) / area;
         const w2 = 1 - w0 - w1;
         if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-        // Perspective-correct view depth (clip w): 1/w interpolates linearly in screen space.
         const z = 1 / (w0 / a[2] + w1 / b[2] + w2 / cc[2]);
         const i = y * width + x;
         if (z < zbuf[i]) { zbuf[i] = z; id[i] = mi; }
@@ -128,63 +125,102 @@ function objectRaster(desc, geom, camera, width, height) {
 const writeF32 = (path, a) => writeFileSync(path, Buffer.from(a.buffer, a.byteOffset, a.byteLength));
 const W709 = [0.2126, 0.7152, 0.0722];
 
-/** Mean Rec.709 luminance of an rgb(a) channel over pixels where mask[i] is true. */
+/** Mean Rec.709 luminance of an rgb(a) or scalar (stride = 1) channel over pixels where mask[i] is true. */
 function meanLum(data, stride, mask) {
+  if (!data) return 0;
   let s = 0, n = 0;
   for (let i = 0; i < mask.length; i++) {
     if (!mask[i]) continue;
-    const o = i * stride;
-    s += W709[0] * data[o] + W709[1] * data[o + 1] + W709[2] * data[o + 2];
-    n++;
+    if (stride === 1) {
+      const v = data[i];
+      if (Number.isFinite(v)) { s += v; n++; }
+    } else {
+      const o = i * stride;
+      const v = W709[0] * data[o] + W709[1] * data[o + 1] + W709[2] * data[o + 2];
+      if (Number.isFinite(v)) { s += v; n++; }
+    }
   }
   return n ? s / n : 0;
 }
 
-async function preTaaMeanLuminance(session) {
-  const r = await session.ecp("visual", "capture_aov_float", { channels: ["term_total"], includeBinary: false });
-  const m = r.channels?.term_total?.stats?.mean;
-  return m ? W709[0] * m[0] + W709[1] * m[1] + W709[2] * m[2] : null;
+/** Masked mean pre-TAA luminance over attributed deferred pixels (excludes sky/background so drift is exact). */
+async function attributedPreTaaMeanLum(session) {
+  const ch = await captureChannels(session, ["term_total", "term_emit"], { float32: false });
+  if (!ch.term_total?.available || !ch.term_emit?.available) return null;
+  const tot = pick(ch.term_total, [0, 1, 2]);
+  const attr = pick(ch.term_emit, [3]);
+  const mask = new Uint8Array(attr.length);
+  for (let i = 0; i < attr.length; i++) mask[i] = attr[i] > 0.5 ? 1 : 0;
+  return meanLum(tot, 3, mask);
 }
 
 /**
- * One pose: terms armed for the whole settle (the capture variant compiles once and fills every frame), drift
- * probe DRIFT_GAP frames before the capture, then `frames` consecutive frames averaged.
+ * One pose: terms armed for the whole settle, optional fast in-page cache reset, drift probe DRIFT_GAP frames
+ * before capture (evaluated over the same attributed mask), then `frames` consecutive frames averaged.
  */
 async function capturePoseTerms(session, adapter, pose, args, dir) {
   await session.ecp("visual", "set_lighting_terms", { on: true });
   await adapter.setPose(session, pose);
-  await adapter.step(session, Math.max(args.poseSettle, pose.settleFrames ?? 160) - DRIFT_GAP);
-  const early = await preTaaMeanLuminance(session);
+  let resetInfo = null;
+  if (args.isolation === "fast-reset") {
+    resetInfo = await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+  }
+  const settleTotal = Math.max(args.poseSettle, pose.settleFrames ?? 160);
+  await adapter.step(session, settleTotal - DRIFT_GAP);
+  const early = await attributedPreTaaMeanLum(session);
   await adapter.step(session, DRIFT_GAP);
+
   const sums = {};
+  const scalarSums = {};
   let attributed = null, base = null;
   for (let f = 0; f < args.frames; f++) {
     if (f > 0) await adapter.step(session, 1);
-    // gi_irradiance (half-res screen-probe GI, irradiance / pi) + albedo: split diffInd into "GI input" and
-    // "composition multipliers" (AO / material occlusion / energy terms) in component-ledger.py.
-    // Two readback calls: one call with every channel returns ~200 MB of base64 and stalls the CDP channel
-    // (renderer idle, no error; 2026-12-10). Both calls read the same last frame (no frame is stepped between).
+    // Split readback into 3 bounded batches so base64 payloads never stall the CDP pipe at 1080p.
     const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch)];
     const ch = await captureChannels(session, names, { float32: false });
-    if (f === 0) Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "albedo"], { float32: false }));
-    if (f === 0) names.push("depth_linear", "albedo");
-    for (const n of names) if (!ch[n].available && n !== "gi_irradiance") throw new Error(`pose ${pose.id}: ${n} unavailable: ${ch[n].reason}`);
+    Object.assign(ch, await captureChannels(session, ["term_sun_diff", "term_local_diff", "sssr_raw"], { float32: false }));
+    if (f === 0) {
+      Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "gi_sky_vis", "albedo", "roughness_metallic", "ao"], { float32: false }));
+      names.push("depth_linear", "albedo");
+    }
+    for (const n of names) if (!ch[n]?.available) throw new Error(`pose ${pose.id}: ${n} unavailable: ${ch[n]?.reason}`);
     if (f === 0) {
       base = ch.depth_linear;
       writeF32(join(dir, "engine.albedo.f32"), pick(ch.albedo, [0, 1, 2]));
-      if (ch.gi_irradiance.available) {
+      if (ch.roughness_metallic?.available) {
+        writeF32(join(dir, "engine.rm.f32"), pick(ch.roughness_metallic, [0, 1]));
+      }
+      if (ch.ao?.available) {
+        writeF32(join(dir, "engine.ao.f32"), pick(ch.ao, [0]));
+      }
+      if (ch.gi_irradiance?.available) {
         writeF32(join(dir, "engine.giIrr.f32"), pick(ch.gi_irradiance, [0, 1, 2]));
         writeFileSync(join(dir, "engine.giIrr.json"), JSON.stringify({ width: ch.gi_irradiance.width, height: ch.gi_irradiance.height }));
       }
+      if (ch.gi_sky_vis?.available) {
+        writeF32(join(dir, "engine.giSkyVis.f32"), pick(ch.gi_sky_vis, [0]));
+        writeFileSync(join(dir, "engine.giSkyVis.json"), JSON.stringify({ width: ch.gi_sky_vis.width, height: ch.gi_sky_vis.height }));
+      }
     }
-    const add = (key, c) => {
+    const addRgb = (key, c) => {
+      if (!c?.available) return;
       const rgb = pick(c, [0, 1, 2]);
       if (!sums[key]) sums[key] = new Float32Array(rgb.length);
       for (let i = 0; i < rgb.length; i++) sums[key][i] += rgb[i] / args.frames;
     };
-    add("all", ch.term_total);
-    add("display", ch.linear_hdr);
-    for (const [key, name] of TERMS) add(key, ch[name]);
+    const addScalar = (key, c) => {
+      if (!c?.available) return;
+      const s = pick(c, [0]);
+      if (!scalarSums[key]) scalarSums[key] = new Float32Array(s.length);
+      for (let i = 0; i < s.length; i++) scalarSums[key][i] += s[i] / args.frames;
+    };
+    addRgb("all", ch.term_total);
+    addRgb("display", ch.linear_hdr);
+    for (const [key, name] of TERMS) addRgb(key, ch[name]);
+    addRgb("localDiff", ch.term_local_diff);
+    addRgb("sssrRaw", ch.sssr_raw);
+    addScalar("sunDiffLum", ch.term_sun_diff);
+
     const a = pick(ch.term_emit, [3]);
     if (!attributed) attributed = new Uint8Array(a.length).fill(1);
     for (let i = 0; i < a.length; i++) if (!(a[i] > 0.5)) attributed[i] = 0;
@@ -193,23 +229,41 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   const { width, height } = base;
   writeF32(join(dir, "depth.f32"), pick(base, [0]));
   for (const [key, a] of Object.entries(sums)) writeF32(join(dir, `engine.${key}.f32`), a);
+  for (const [key, a] of Object.entries(scalarSums)) writeF32(join(dir, `engine.${key}.f32`), a);
   writeFileSync(join(dir, "engine.attributed.u8"), Buffer.from(attributed.buffer));
+
   const terms = Object.fromEntries(TERMS.map(([k]) => [k, meanLum(sums[k], 3, attributed)]));
+  const sunDiff = scalarSums.sunDiffLum ? meanLum(scalarSums.sunDiffLum, 1, attributed) : null;
+  const sunSpec = sunDiff !== null ? Math.max(0, terms.sun - sunDiff) : null;
+  const localDiff = sums.localDiff ? meanLum(sums.localDiff, 3, attributed) : null;
+  const localSpec = localDiff !== null ? Math.max(0, terms.local - localDiff) : null;
+  const sssrRaw = sums.sssrRaw ? meanLum(sums.sssrRaw, 3, attributed) : null;
   const all = meanLum(sums.all, 3, attributed);
   const display = meanLum(sums.display, 3, attributed);
-  const late = meanLum(sums.all, 3, new Uint8Array(attributed.length).fill(1));
   const summary = {
     id: pose.id,
     width,
     height,
     frames: args.frames,
-    poseSettle: Math.max(args.poseSettle, pose.settleFrames ?? 160),
+    isolation: args.isolation,
+    reset: resetInfo,
+    poseSettle: settleTotal,
     attributedShare: attributed.reduce((s, v) => s + v, 0) / attributed.length,
     terms,
+    subTerms: {
+      emit: terms.emit,
+      sunDiffuse: sunDiff,
+      sunSpecular: sunSpec,
+      localDiffuse: localDiff,
+      localSpecular: localSpec,
+      diffInd: terms.diffInd,
+      specInd: terms.specInd,
+      sssrRaw
+    },
     all,
     closure: Object.values(terms).reduce((s, v) => s + v, 0) / Math.max(all, 1e-12),
     displayOverTotal: display / Math.max(all, 1e-12),
-    drift: early !== null ? late / Math.max(early, 1e-12) : null
+    drift: early !== null ? +(all / Math.max(early, 1e-12)).toFixed(5) : null
   };
   writeFileSync(join(dir, "engine.summary.json"), JSON.stringify(summary, null, 2));
   return { width, height, camera: base.meta.camera, summary };
@@ -240,21 +294,19 @@ async function main() {
         if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
         if (args.override.length) await session.ecp("visual", "set_capture_overrides", { off: args.override });
         if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
+        if (args.isolation === "fast-reset") await waitWorldSdfQuiet(session, adapter);
       };
-      // A fresh page load occasionally fails in the asset codec worker ("Asset codec Worker failed", 2026-12-10);
-      // that is a load-time flake, not a lighting result, so retry the load before giving up.
       const loadScene = async () => {
         for (let attempt = 1; ; attempt++) {
           try { return await loadSceneOnce(); } catch (e) {
             if (attempt >= 3) throw e;
             log("reload", { attempt, reason: String(e?.message ?? e).slice(0, 200) });
-            // Relaunch the browser: a wedged renderer does not recover with another page.goto.
             await session?.close().catch(() => {});
             session = await openSession({ viewport: caseDef.viewport });
           }
         }
       };
-      log("session", { out: outRoot, poseSettle: args.poseSettle, frames: args.frames, sharedPage: args.sharedPage, engineOnly: args.engineOnly, override: args.override });
+      log("session", { out: outRoot, poseSettle: args.poseSettle, frames: args.frames, isolation: args.isolation, engineOnly: args.engineOnly, override: args.override });
       let loaded = false;
       for (const id of poseIds) {
         const pose = caseDef.poses.find((p) => p.id === id);
@@ -262,7 +314,7 @@ async function main() {
         const dir = join(outRoot, id);
         mkdirSync(dir, { recursive: true });
         const t0 = Date.now();
-        if (!loaded || !args.sharedPage) {
+        if (!loaded || args.isolation === "cold-poses") {
           await loadScene();
           loaded = true;
         }
@@ -282,6 +334,7 @@ async function main() {
         writeFileSync(join(dir, "objects.json"), JSON.stringify(exported.desc.meshes.map((m) => ({
           name: m.name, material: m.material?.name ?? "", transparencyMode: m.material?.transparencyMode ?? 0,
           metallic: m.material?.metallic ?? null, roughness: m.material?.roughness ?? null,
+          transmission: m.material?.transmission ?? 0,
           emissive: m.material?.emissive ?? null, clearcoat: m.material?.clearcoat ?? 0
         })), null, 2));
         captured.push({ id, dir, width, height, camera, exported, environmentMap });

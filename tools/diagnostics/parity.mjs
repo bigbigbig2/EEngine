@@ -17,7 +17,7 @@ const CALIBRATION = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json")
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 
 function parseArgs(argv) {
-  const o = { caseId: "pg-lighting-parity", poses: null, reference: false, scorecard: null, metricsOnly: null, check: false };
+  const o = { caseId: "pg-lighting-parity", poses: null, reference: false, scorecard: null, metricsOnly: null, check: false, poseSettle: null, coldPoses: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--case") o.caseId = argv[++i];
@@ -25,6 +25,8 @@ function parseArgs(argv) {
     else if (a === "--reference") o.reference = true;
     else if (a === "--scorecard") o.scorecard = resolve(argv[++i]);
     else if (a === "--metrics-only") o.metricsOnly = resolve(argv[++i]);
+    else if (a === "--pose-settle") o.poseSettle = Number(argv[++i]);
+    else if (a === "--cold-poses") o.coldPoses = true;
     else if (a === "--check") o.check = true;
     else throw new Error(`unknown option ${a}`);
   }
@@ -131,13 +133,16 @@ async function main() {
     const cmpArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-renderers.mjs"), "--case", args.caseId];
     if (args.poses) cmpArgs.push("--poses", args.poses);
     if (args.reference) cmpArgs.push("--reference");
+    if (args.poseSettle) cmpArgs.push("--pose-settle", String(args.poseSettle));
+    if (args.coldPoses) cmpArgs.push("--cold-poses");
     const r = await run(process.execPath, cmpArgs);
     const done = r.out.map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((j) => j?.stage === "done");
     if (r.code !== 0 || !done) { log("compare-failed", { code: r.code }); process.exitCode = 2; return; }
     dir = done.out;
   }
   const py = pf.manifest.pythonAudit;
-  const mArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-metrics.py"), dir];
+  const thresholdsPath = join(caseDir, "thresholds.json");
+  const mArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-metrics.py"), dir, "--thresholds", thresholdsPath];
   if (args.scorecard) mArgs.push("--scorecard", args.scorecard);
   const m = await run(py.exe, mArgs, { PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" });
   if (m.code !== 0) { log("metrics-failed", { code: m.code }); process.exitCode = 2; return; }
