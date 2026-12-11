@@ -88,11 +88,11 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 | 主题分账 | 账本页面 | 当前覆盖范围与待向「物理极限 + 光追 AAA」清偿的核心欠账 |
 | :--- | :--- | :--- |
-| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线、已实证否决方案台账；待继续压缩全帧 Pass 碎片与屏障税、合并 GI/反射双份屏幕追踪与时域历史 |
-| **全局光照与反射（GI / 表面缓存 / SDF）** | [gi.md](gi.md) | 稀疏 3D SDF 追踪单价（`~19 ns/条`）、三段式 Compact Indirect 提速（`2.5–2.6×`）、表面缓存与屏幕探针实测；结合 [光照架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) 持续攻关屏外锐利镜面 Hit Lighting、动态场景 GI/VSM 零闪烁闭环与近场薄几何精度 |
-| **材质 PSO 冷编译墙** | [pso.md](pso.md) | Bistro 50 材质 PSO 编译并发与展开规模线性相关性（`r = 0.98`）归因；待将几何恢复、Surface 读取等材质无关逻辑剥离出材质 PSO |
+| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线、已实证否决方案台账；由架构评审 **M5** 合并 GI/反射双份屏幕追踪与时域历史并裁掉 GI 路径下独立 4-Pass `XeGTAO`，压缩整帧至 `≤ 18–20 Pass` 单队列下限 |
+| **全局光照、反射与透明折射（GI / SDF / Hit Lighting）** | [gi.md](gi.md) | 稀疏 3D SDF 追踪单价（`~19 ns/条`）、三段式 Compact Indirect 提速（`2.5–2.6×`）、表面缓存与屏幕探针实测；按 [光照架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) 推进 **M4**（缓存滤波与 C2）、**M3b**（动态场景零闪烁 + `GiAssetDistance` `mip0` 近场/动态逐实例 Mesh SDF）、**M6**（3D Froxel 透明体积 + `KHR_materials_transmission` 物理粗糙折射）与 **M7**（`r < 0.08` 稀疏精确三角形镜面 Hit Lighting） |
+| **材质 PSO 冷编译墙** | [pso.md](pso.md) | Bistro 50 材质 PSO 编译并发与展开规模线性相关性（`r = 0.98`）归因；排入 **M8** 将几何恢复、Surface 读取等材质无关内联逻辑剥离出 Split MRT 材质 PSO 并解锁流送并发 |
 | **植被与高密生态（Pine / Impostor）** | [vegetation.md](vegetation.md) | 双通道植被、八面体 BC7 Impostor 瘦身（`-407 MiB` VRAM）、风动林静动分离 VSM 页缓存实测 |
-| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 验证；待根治大规模流送积压与 VSM 失效恢复（`75–824 ms`）灾难性长尾尖刺 |
+| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 验证；排入 **M8** 修复 `vsm_caster_invalidation` 斜率零过滤漏洞与多帧脏页光栅硬预算，根治大规模流送与 VSM 失效恢复（`75–824 ms`）灾难性长尾尖刺 |
 | **物理大气、体积云雾与动态气象** | [clouds.md](clouds.md) | Hillaire 大气、WickedEngine 体积云、Froxel 统一雾、3D 降水与地表湿润/积雪响应的真 GPU Timestamp 与 `0 Pass / 0 B` 关闭态账本 |
 
 ---

@@ -1,14 +1,18 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9）、M2 合成层 C1 + C3（§10.10）、M3 直接光与动态阴影缺陷（§10.11，2026-12-11）完成；下一模块 M4 反射命中光照 + C2
+status: 总体判断与模块路线已批准（2026-12-10），并于 2026-12-11 按「硬件 Roofline + 光追 AAA」全局目标完成路线升级；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9）、M2 合成层 C1 + C3（§10.10）、M3 直接光与动态阴影缺陷（§10.11）完成；当前执行 M4 反射命中光照 + C2，随后按 M3b（含动态与近场逐实例 Mesh SDF）→ V3 大考 → M5（屏幕追踪/历史大融合 + 砍独立 XeGTAO）→ M6（3D Froxel 透明体积 + 物理折射）→ M7（极光滑镜面稀疏精确三角形 Hit Lighting）→ M8（VSM/流送零长尾 + 材质 PSO 编译瘦身）推进
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/render/PrevLitHistory.ts
     - engine/src/render/surface/NativeSurface.ts
+    - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
+    - engine/src/render/ao/ContactAoPass.ts
+    - engine/src/render/environment/FogView.ts
+    - engine/src/material/AppearanceGraphCompiler.ts
     - engine/src/shaders/opaque_deferred_lighting.ts
     - engine/src/shaders/light_attenuation.ts
     - engine/src/shaders/geometry_source_decode_v5.ts
@@ -18,12 +22,17 @@ verifies:
     - engine/src/render/gi/GiRenderer.ts
     - engine/src/render/gi/GiScreenProbes.ts
     - engine/src/render/gi/GiSurfaceCache.ts
+    - engine/src/render/gi/GiAssetDistance.ts
+    - engine/src/render/gi/GiExactTrace.ts
+    - engine/src/render/gi/GiSceneQuery.ts
+    - engine/src/render/gi/GiSceneMaterials.ts
     - engine/src/render/gi/GiLightGrid.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
     - engine/src/shaders/gi/gi_screen_probe.ts
     - engine/src/shaders/gi/gi_surface_cache.ts
     - engine/src/shaders/gi/gi_world_sdf.ts
     - engine/src/render/vsm/LocalVsmDirector.ts
+    - engine/src/render/vsm/VsmInvalidationPass.ts
     - engine/src/render/vsm/VsmAllocatePagesPass.ts
     - engine/src/render/vsm/VsmSamplingPublicationPass.ts
     - engine/src/shaders/vsm/vsm_local_sampling.ts
@@ -259,7 +268,8 @@ C2、C3 依赖 §7.1、§7.3：输入本身偏暗时，合成层改对了画面�
 | B. 改为辐照度探针体积（DDGI） | 光存在空间格点 | 收敛快、成熟 | 跨墙漏光是结构性的，B1 已因此否决 | DDGI |
 | C. 屏幕空间 ReSTIR GI | 逐像素路径重采样 | 画质上限高 | 依赖硬件光追；软件射线 0.43–0.9 µs/条，不可行 | Solari、GIBS |
 | D. Radiance Cascades 3D | 分层辐亮度 | 无噪声 | 研究阶段，WebGPU 无先例 | Split RC 2026 |
-| 附加：远场辐亮度缓存 | 在 SDF coarse 层上加稀疏辐亮度探针 | 补 §3.1 第 3 条 | 新模块 | Lumen World Radiance Cache |
+| 附加：近场与动态逐实例 Mesh SDF（**并入 M3b**） | 复用 `GiAssetDistance` 已驻留的资产级 `mip0` 紧凑 SDF 砖块（`512 B/brick`），对动态刚体实例与近场薄几何做实例 OBB 逆变换局部求交，未命中再走全局 `0.1 m / 0.5 m` World SDF | 0 重烘焙、0 帧延迟同时根治动态大遮挡体脱离 World SDF 与 `< 10 cm` 近场薄墙/门框/细腿几何钳制 | 需控制每步候选实例 OBB 数（`GiSceneQuery` 顶层加速） | UE5 Lumen Mesh SDF |
+| 附加：远场辐亮度缓存（**现阶段暂不开卡**） | 在 SDF coarse 层上加稀疏辐亮度探针 | 补百米级超大开阔空间长射线 | Sponza 实测 coarse 射线仅占 `1.33%`（[gi.md](../performance/gi.md)），常态近零收益却背固定更新税；待未来超大场景实测出现远场断崖再按证据触发 | Lumen World Radiance Cache |
 
 先测活跃 cell 数与样本分布；证实是更新速率问题按 A 改，否则回到本表。
 
@@ -267,26 +277,34 @@ C2、C3 依赖 §7.1、§7.3：输入本身偏暗时，合成层改对了画面�
 
 | 方案 | 做法 |
 | --- | --- |
-| **A. 按光数分档**（推荐） | 每簇光数 ≤ k（如 8）时确定性逐盏计算（LTC + 阴影），超过才走 ReSTIR DI |
+| **A. 按光数分档**（已选定） | 每簇光数 ≤ k（`RESTIR_DI_DIRECT_MAX_LIGHTS = 8`）时确定性逐盏计算（LTC + 阴影），超过才走 ReSTIR DI |
 | B. 只优化 ReSTIR spatial | 减邻居、阴影只对最终样本做一次、降分辨率 |
 | C. A + B | A 默认，B 用于多光 |
 
 先做 Q1 归因再定。
 
-### 7.3 反射命中光照
+### 7.3 反射命中光照（两阶段闭环：M4 方案 A → M7 稀疏方案 B）
 
-| 方案 | 做法 | 优点 | 风险 |
+| 方案 | 做法 | 优点 | 风险 / 边界 |
 | --- | --- | --- | --- |
-| **A. 命中光照取更细的来源 + 命中距离感知滤波**（推荐） | 光滑表面 SDF 命中时优先读屏幕探针八面体方向辐亮度（命中点在屏内时）或上一帧画面重投影，否则读 cell 并按命中距离做空间滤波；删除 alpha = 1 覆盖 | 复用现有数据，成本小 | 屏外光滑反射仍受 cell 分辨率限制 |
-| B. 命中点重新着色（相当于 Lumen Hit Lighting） | SDF 命中后按命中点材质 + 直接光重新计算 | 画质最好 | 需要命中点材质查询，精确查询 0.43–0.9 µs/条，只能用于少量镜面像素 |
+| **A. 命中光照取更细的来源 + 命中距离感知滤波**（**M4 在途主线**） | 光滑表面 SDF 命中时优先读屏幕探针八面体方向辐亮度（命中点在屏内时）或上一帧画面重投影，否则读 cell 并按命中距离做空间滤波；删除 `alpha = 1` 覆盖 | 复用现有数据，成本小，彻底消灭 S2 地面马赛克并闭合中粗糙能量 | 屏外极光滑镜面（`r < 0.08`）仍受 `0.125 m` cell 分辨率限制 |
+| **B. 有界队列稀疏精确三角形 Hit Lighting**（**M7 独立升级卡**） | 在 M4 基础上，仅对 `HiZ Miss && r < 0.08 && 高菲涅尔权重` 的极光滑镜面像素走 Compact Indirect 有界射线队列（如单帧硬封顶 `2k–4k` 条高光瓦片去重射线），直接复用现役 `GiExactTrace` + `GiSceneQuery`（GPU LBVH / BVH4 + MASK 穿透）+ `GiSceneMaterials`（含 VT）+ 太阳 VSM / 表面缓存二次光现场重着色；超预算平滑退回方案 A | 突破 `0.125 m` 表面缓存格物理上限，在 WebGPU 上还原接近硬件 RT 的屏外锐利几何倒影 | 精确查询单价 `0.43–0.9 µs/条`，必须严格稀疏门控与硬预算封顶，不中途打断在途 M4 |
 
-### 7.4 屏幕追踪与短程 AO 合并
+### 7.4 屏幕追踪、时域历史与短程 AO 大融合（M5 正式闭环）
 
-GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为基础）；可选：短程 AO 由 GI 屏幕追踪产出（Lumen 做法），删除独立 XeGTAO GI 档。收益是少一套实现与部分耗时（AO 0.84 ms 量级），风险是两条链的时域特性不同。放在 C1 之后评估。
+GI 与反射统一合并为**单套分层屏幕 HiZ 追踪与命中解析 + 共享时域历史引导**（消除 `gi_screen_trace` 与 `sssr_march` 同类负载双跑税）；同时在 GI 开启主路径下，**`1.2 m` 短程接触遮蔽直接由统一屏幕探针追踪内联产出，彻底关停独立 4-Pass `XeGTAO`（`contact-ao` 阶段严格 `0 Pass / 0 B`，立省 `~0.84–1.82 ms` 与多趟全屏显存往返）**，推动整帧向 WebGPU 单逻辑队列 `≤ 18–20 Pass` 的最小融合集合收敛。
 
-### 7.5 透明光照体积
+### 7.5 3D Froxel 透明光照体积与物理粗糙折射（M6 正式闭环）
 
-复用现有 3D froxel 雾网格（0.5–300 m），每 froxel 存间接辐照度 SH，从屏幕探针 / 表面缓存注入；透明前向与 OIT 都读它。参照 Lumen Translucency Volume。
+在同一 `NativeTransparency` 与材质编译闭环内一次性打通透明介质的两大光追 AAA 能力：
+1. **3D 透明光照体积**：复用现有 `FogView` 3D Froxel 网格（`0.5–300 m`），每 Froxel 注入屏幕探针 / 表面缓存间接辐照度 SH 与局部阴影，透明前向（Post-TSR Separate Translucency）与按需 OIT 统一采样（参照 Lumen Translucency Volume）。
+2. **物理粗糙折射（解锁 `KHR_materials_transmission`）**：移除 `transmission_factor > 0` 抛错限制，接入基于 IOR 与粗糙度锥角的 `PrevLitHistory` 多级 mip 屏幕折射步进 + 屏外环境/探针回退 + Beer-Lambert 厚度体积吸收，在 `lighting-parity` 的 `glass` 机位正面看齐 `cycles_glass.png` 物理玻璃真值。
+
+### 7.6 P2 / P3 硬件 Roofline 专项：VSM/流送零长尾与材质 PSO 编译墙剥离（M8 独立闭环）
+
+与 `gi-lab` 光照真值线正交、专门清偿 [统一性能与画质度量账本](../performance/README.md) 中 **P2（动态/流送长尾）** 与 **P3（冷启动编译与收敛）** 的零画质改动（`改画面 = 否`）系统级架构手术：
+1. **根治 VSM 失效 `75–824 ms` 灾难长尾**：修复 `vsm_caster_invalidation` 中 `maximum_slope = 10002.0` 导致的深度延迟零过滤漏洞，为虚拟几何批量页发布与阴影重绘建立严格的多帧脏页光栅硬预算与已提交页保活降级（在 `Pine Forest / Bistro` 流送压测下消灭单帧数十至数百毫秒尖刺）。
+2. **打破材质 PSO `18–45 s` 冷编译墙与流送串行锁**：针对受光不透明材质已切换至紧凑 Split MRT 的现役架构，将每个材质 PSO 重复内联的材质无关逻辑（几何恢复、Surface 读取、Seed 等，展开体积相关性 `r = 0.98`）剥离出材质前端，并同步解开 `AssetRelease` 4 并发与 VT 8-Batch 跨源分片锁。
 
 ## 8. 路线：按模块整块修，模块内快检，最后一次大考（2026-12-10 改写）
 
@@ -314,7 +332,7 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 
 ### 8.2 模块
 
-顺序：**M0 → M1（M3 可穿插）→ M2 → M4 → V3 大考 → M5 / M6**。
+顺序：**M0 → M1（M3 可穿插）→ M2 → M4 → M3b（含动态与近场逐实例 Mesh SDF）→ V3 大考 → M5（屏幕追踪与短程 AO 大融合）→ M6（3D Froxel 透明体积 + 物理折射）→ M7（极光滑镜面稀疏精确三角形 Hit Lighting）→ M8（VSM/流送零长尾 + 材质 PSO 编译瘦身）**。
 
 | 模块 | 内容 | 依赖 | 改画面 | V1 快检 | 退出条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -322,10 +340,13 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 | **M1 GI 表面缓存**（完成，§10.9） | §7.1 A：每次多条分层反弹射线、受光 cell 优先、收敛期短窗（对称）；缓存太阳可见度与屏幕 VSM 一致；atrium 能量；北墙窗上檐 1.2–1.3×；`PrevLitHistory` 单测 | M0 | 是 | hall / floor / atrium：`cachevs`（可见度 / 局部光漫反射 / 出射）、`converge`（`tailRise240`）、`cells`；运动探针（占用 / 耗时） | 主厅四机位 **GI 输入**（对账 `giSplit.giInputOverCycles`：探针辐照度 × 反照率 / Cycles）≥ 0.95；收敛：`converge` floor / atrium 在 300 帧内达终值 99% 且 `converged = true`；运动占用与耗时不回退 |
 | **M2 合成层 C1 + C3**（完成，§10.10） | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里）；**合成乘数**（`giSplit.compositionFactor`：材质 AO 贴图 `gi_mat_occ`、ContactAO `gi_contact`、`environment_ibl_diffuse_energy`、清漆 `base_attenuation`，2026-12-10 四机位 0.90–0.95）的对标归 M2 | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；主厅四机位合成乘数对标比 `giSplit.compositionFactor / cyclesColorOverAlbedo` 在 `1.00 ± 0.02` 内（2026-12-11 用户按 AGENTS.md 第 5 条批准将跨模块乘积 `diffInd ≥ 0.9` 拆归为 M2 自身移动的合成乘数对标；corridor / glass 不退化；白炉 T3 PASS） |
 | **M3 直接光缺陷**（完成，§10.11） | Q9 局部光穿墙；Q10 太阳阴影锯齿与急甩粗页退化（S1）；动态物体 / 动态光源多灯局部 VSM 0 帧延迟局部失效与静止接收面 TAA 移动阴影解锁；直接路径约 1 ms / 盏的成本（原 R2 剩余） | M0（Q10 不依赖） | 小 | 北墙 ROI 局部光比；`run.mjs pg-l3-sun-shadow-edge`（32 位姿）；`local-vsm` GPU oracle；计时探针 | `pg-l3-sun-shadow-edge` 32/32 PASS；北墙局部光 / Cycles ≤ 1.20（2026-12-11 用户拍板，实测 1.096 / 1.063）；局部光耗时下降不回退；`diag:smoke` 全绿 PASS |
-| **M4 反射命中光照 + C2** | §7.3 A；`specInd` 权重和 = 1，删除「漫反射冒充镜面」 | M1、M2 | 是 | 镜面 / 金属 / 清漆球 ROI；`run.mjs pg-seed-gi-lab --poses t1-specular,t1-specular-floor`（S2） | S2 两位姿 PASS；主厅 specInd 下限（待定，§9） |
-| **V3 大考** | §8.1 V3 | M1–M4 | — | — | gi-lab 台账无新增缺陷，S3–S5 较基线（`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`）改善；6 机位对账达到各模块退出条件；性能同账无未解释回退 |
-| M5 屏幕追踪合并（§7.4） | 大考后 | V3 | 否（应接近） | 计时、单机位分项 | 耗时下降、对账不变 |
-| M6 透明光照体积 + C4（§7.5） | 大考后 | V3 | 是 | glass 机位 | glass 机位对账 |
+| **M4 反射命中光照 + C2**（当前在途） | §7.3 A；`specInd` 权重和 = 1，删除「漫反射冒充镜面」 | M1、M2 | 是 | 镜面 / 金属 / 清漆球 ROI；`run.mjs pg-seed-gi-lab --poses t1-specular,t1-specular-floor`（S2） | S2 两位姿 PASS；主厅 specInd 下限（待定，§9） |
+| **M3b 动态场景与近场逐实例 Mesh SDF 专项**（2026-12-11 升级，M4 完成后、V3 大考前必做） | ① **动态局部光 GI 方块闪烁**（`gi_surface_cache.ts:1109` 脏盒每帧将 `E_loc` 清零为 `0` 致 90% 未抽中 cell 黑屏闪烁，且 `GiSurfaceCache.ts:844` 每帧清零 `stationarySteps` 退回单射线短窗 → 保留旧均值压短窗追随并隔离局部光脏盒与全局静止步）；② **连续运动点光 VSM 掉页漏白点与边缘硬锯齿**（`vsm_local_demand.ts` 无跨帧缓存时 `4×4` 稀疏抽样 + 缺 4 个对角邻页膨胀致细页回退粗页偏置放大捅穿球底本影，以及 `radius = 0` 下 `0.75 texel` 窄核暴露纹素锯齿）；③ **点光近距法线偏移跨 Cubemap 面 / 跨页撕裂**（`vsm_local_sampling.ts:231-312` 按 `biased_world` 重选面并重解析跨页描述符，消除墙角折线缺口）；④ **低模球近距阴影终结线多边形环与背光白麻点**（阴影终结线几何凹面补偿 + `gi-lab` 球细分合理化）；⑤ **动态大遮挡体与近场薄几何逐实例局部 Mesh SDF 求交**（不写重拍 `0.1 m` World SDF 的临时补丁，直接复用 `GiAssetDistance` 已驻留的资产 `mip0` 紧凑 SDF 砖块做动态刚体与近场薄件实例 OBB 逆变换局部求交，0 帧延迟根治天窗/移动蓝盒脱离 World SDF 失步并同步突破 `< 10 cm` 薄墙/门框/细腿近场遮蔽钳制）；⑥ **前景暗柱紧贴高曝光庭院轮廓 1–2 px 半分辨率 GI 上采样白边**（收紧 `deferred_upsample_half_gi` 深度/法线容差） | M1–M4 | 是 | `gi-lab` 动态开关全开（`shutterAuto + movingBox + alcoveLightOrbit`）+ `< 10 cm` 薄件遮蔽探针；`local-vsm` 连续运动无预热断言 | `gi-lab` 动态开关全开实机漫游零 GI 方块闪烁、天窗开合与蓝盒移动屏外 GI 实时响应、零点光球底漏光与墙角跨面撕裂、`< 10 cm` 薄几何近场不漏光；静态对账与 Roofline 耗时无未解释回退；用户实机目视确认 |
+| **V3 大考** | §8.1 V3 | M1–M4、M3b | — | — | gi-lab 台账无新增缺陷，S3–S5 较基线（`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`）改善；动态开关全开实机场景通过；6 机位对账达到各模块退出条件；性能同账无未解释回退 |
+| **M5 屏幕追踪、历史大融合与短程 AO 内联**（§7.4，2026-12-11 升级） | 合并 GI 与反射双份屏幕 HiZ 追踪和双份时域历史；GI 开启时由统一屏幕探针追踪直接内联产出 `1.2 m` 短程接触遮蔽，彻底裁掉独立 4-Pass `XeGTAO`（`contact-ao` 阶段归 `0 Pass / 0 B`），整帧向 `≤ 18–20 Pass` 单队列融合下限收敛 | V3 | 微（时域/短程 AO 等价替换） | `quick/run.mjs timing` 四腿 ABBA、单机位分项闭合与运动时域快检 | 同机 ABBA 整帧与屏幕追踪+AO 合计 GPU 耗时显著净降、活跃 Pass 数减少、关闭独立 XeGTAO 后 `0 B` 残留；6 机位分项对账与 JOD/FLIP 零退化 |
+| **M6 3D Froxel 透明体积与物理粗糙折射**（§7.5，2026-12-11 升级） | 复用 `FogView` 3D Froxel 间接辐照度体积供透明前向与 OIT 采样 + 解锁 `KHR_materials_transmission` 物理粗糙折射（IOR + `PrevLitHistory` 粗糙度 mip 屏幕折射步进 + 屏外探针回退 + Beer-Lambert 体积吸收）+ C4 透明合成合同 | V3 | 是 | `lighting-parity` `glass` 机位（对照 `cycles_glass.png`）、`modules/transparency` | `glass` 机位对 `cycles_glass.png` 物理玻璃真值 JOD / FLIP 与现象打分达标；非透明场景 `0 Pass / 0 B` 零税 |
+| **M7 极光滑镜面稀疏精确三角形 Hit Lighting**（§7.3 B，2026-12-11 新增） | 对 `HiZ Miss && r < 0.08 && 高菲涅尔权重` 的极光滑像素建立高光瓦片去重与硬预算封顶的 Compact Indirect 队列，复用 `GiExactTrace` + `GiSceneQuery` + `GiSceneMaterials`（含 VT / MASK）+ 太阳 VSM / 表面缓存二次光现场重着色，突破 `0.125 m` 表面缓存格锐度上限 | M4、M5 | 是 | 铬球 / 清漆车漆 / 抛光大理石屏外几何倒影 ROI + `quick/run.mjs timing` ABBA | 屏外锐利几何倒影清晰可辨（消除 `0.125 m` 缓存模糊天花板），极端全屏镜面机位下精确查询 GPU 增量严格受有界预算封顶且无长尾尖刺 |
+| **M8 VSM/流送零长尾与材质 PSO 冷编译瘦身**（§7.6，2026-12-11 新增） | 修复 `vsm_caster_invalidation` `maximum_slope = 10002.0` 零过滤漏洞并加多帧脏页光栅硬预算；从 Split MRT 材质 PSO 剥离几何恢复/Surface 读取等材质无关内联代码 + 解锁 `AssetRelease` 4 并发与 VT 8-Batch 串行锁 | 与 M5–M7 正交，可独立按序开卡 | 否 | `Bistro` 50 材质冷编译归因 lab、`Pine Forest / Bistro` 流送 + VSM 失效运动 P99/Max 压测、稳态 ABBA | 画面逐像素零退化；VG 批量发布与 VSM 失效窗口消除 `75–824 ms` 灾难性长尾尖刺；`Bistro` 材质 PSO 展开体积与冷编译窗口、完整视角收敛时长显著下降 |
 
 ### 8.3 时间账（2026-12-10 实测）
 
@@ -363,18 +384,20 @@ M0 实测（§10.8）：6 机位对账约 14 min（每机位约 113 s，其中�
 | R7 屏幕追踪合并 | M5 |
 | R8 透明光照体积 + C4 | M6 |
 
-## 9. 待你拍板
+## 9. 决策台账与待拍板项
 
-已定：总体判断（保留 GI-1.0 + Lumen 软件追踪骨架，只重构表面缓存更新与合成层，2026-12-10 批准）。
+已定：
+- **总体架构骨架**（2026-12-10 批准）：保留 GI-1.0 + Lumen 软件追踪骨架，重构表面缓存更新与合成层；模块路线与 V0–V3 测试分层已启用。
+- **「3 原地升级 + 2 新增模块 + 1 延后」终极目标收口路线**（2026-12-11 用户拍板）：
+  1. 在途 **M4** 保持 §7.3 方案 A + C2 不打断闭合；极光滑镜面（`HiZ Miss && r < 0.08`）有界队列稀疏精确三角形 Hit Lighting 单立为 **M7**（复用 `GiExactTrace` + `GiSceneMaterials`）；
+  2. **M3b** 第 ⑤ 项直接升级为基于 `GiAssetDistance` 已驻留 `mip0` 砖块的动态刚体与近场薄几何逐实例局部 Mesh SDF OBB 求交（一并突破 `< 10 cm` 薄几何钳制）；
+  3. **M5** 升级为屏幕追踪/历史大融合 + GI 路径下内联短程 AO 并彻底裁掉独立 4-Pass `XeGTAO`；
+  4. **M6** 升级为 3D Froxel 透明体积光 + 解锁 `KHR_materials_transmission` 物理粗糙折射（对标 `cycles_glass.png`）；
+  5. 新增 **M8** 独立清偿 P2/P3 系统级 Roofline 欠账（VSM 失效 `75–824 ms` 长尾修复与多帧脏页预算 + Split MRT 材质 PSO 剥离材质无关内联代码与流送并发解锁）；
+  6. **远场 WRC** 现阶段暂不开卡（Sponza coarse 射线仅占 `1.33%`，待超大尺度场景实测有证据再触发）。
 
-待定：
-
-1. §8 模块路线与测试分层（含规则：模块内不跑 V3 与 6 机位对账）——是否认可。
-2. M1 按 §7.1 A 做（建议）；远场辐亮度缓存等 M1 的残差出来再定。
-3. 局部光 §7.2：R2a 已证明 A 有效，建议定为 A；B 留给 > 8 盏光的场景，本场景不需要。
-4. 反射 §7.3 A（建议）还是 B。
-5. 新增验收数值（AGENTS.md 第 4 条，验收参数需你定）：M3 北墙局部光 / Cycles 上限 ≤ 1.2（2026-12-11 已拍板并完成，§10.11）；M4 主厅 specInd 下限（建议 ≥ 0.85）。
-6. M5 / M6 是大考后接着做，还是推到下一张卡。
+待定（随对应模块闭合或进入时确认）：
+1. 新增验收数值（AGENTS.md 第 4 条，验收参数需你定）：M3 北墙局部光 / Cycles 上限 ≤ 1.2（2026-12-11 已拍板并完成，§10.11）；M4 主厅 `specInd` 下限（建议 ≥ 0.85）；M7 单帧稀疏精确镜面射线硬预算上限（建议 `2,048–4,096` 条内校准）。
 
 ## 10. R0 归因结果（2026-12-10，用户批准总体判断后执行）
 

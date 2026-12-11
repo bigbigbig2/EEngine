@@ -359,3 +359,26 @@ verifies:
   - **V1d 1080p `timing` 同口径 A/B（`settle = 300`，24 帧）**：`Opaque deferred/local lights & VSM` 在 `hall` **`3.562 → 3.222 ms`（`-0.340 ms / -9.5%`）**、`floor` **`4.082 → 3.590 ms`（`-0.492 ms / -12.1%`）**、`shafts` **`4.630 → 4.271 ms`（`-0.359 ms / -7.8%`）**。
   - **V2 `npm run diag:smoke`**：耗时 **`217.7 s <= 300 s`**（`withinBudget = true`），`pg-seed-gi-lab`、`pg-l3-sun-shadow-edge`、`pg-t3-white-furnace` **三用例首次全部 `PASS`**。
   - **V2 5 机位分量对账（`.local/diagnostics/ledger-20261211-122058/ledger.json`，`poseSettle = 600`）**：闭合 `closure.engine = 0.999995–1.000156 <= 0.1%`；`Hall north wall low` 局部光 / Cycles：`floor` **`1.096×`**（`2.040e-5 vs 1.861e-5`，M2 `1.483×`）、`shafts` **`1.063×`**（`3.144e-5 vs 2.958e-5`，M2 `1.341×`），均满足 `<= 1.20`；5 机位（`hall / floor / shafts / atrium / corridor`）`sun / local / diffInd / specInd / emit / total` 全部无回退。M3 闭合，下一模块 M4。
+
+## 2026-12-11 · 用户动态交互录屏审计与 M3b 动态专项排期（排在 M4 之后、V3 大考之前）
+- 起因：M3 闭合后（`fed10b68`），用户在 `gi-lab` 1080p 实机开启完整动态交互场景（天窗挡板自动往复开合 `shutterAuto` + 蓝色反弹盒轨道移动 `movingBox` + 暗室点光连续巡游 `alcoveLightOrbit` + 自由漫游进暗室与镜面房）录制 43.37 s 视频，要求逐帧核查全部缺陷是属于后续计划还是既有模块漏测。
+- 逐帧 1:1 像素审计与源码根因定位结论：
+  1. **属于后续 M4 的既定项**：`00:08` / `00:42` 镜面房光滑金属地板成块方格马赛克、HiZ 与屏外 SDF 反射断层、右侧铬球红黑斑驳黑洞与中粗糙带噪点（对应 S2 / Q4 + 合成层 C2，`sssr_intersect.ts:884` `alpha = 1.0` 硬覆盖与无距离/锥角滤波）。
+  2. **属于 M1 遗漏的动态局部光与动态大遮挡体缺陷**：
+     - **暗室后墙大块 GI 方格呼吸闪烁（`00:22–00:30`）**：`alcoveLight`（`distance = 14 m`）每帧移动时，`GiLightGrid.ts:225-286` 产生覆盖 `28×28×28 m`（含 `3.5 m` 影响圈达 `35 m`）的 `kind = 2` 脏盒，`gi_surface_cache.ts:1109` 每帧直接执行 `gi_surface_cache_write_local(i, vec3f(0.0), 0.0)` 将脏盒内全部 cell 局部光清零为纯黑，而更新队列每步仅抽中约 10% 活跃 cell，其余 90% cell 呈纯黑交替闪烁；同时 `GiSurfaceCache.ts:844` 因 `dirtyCount > 0` 将 `stationarySteps` 永久锁为 `0`，使 M1 的 4 条分层反弹射线与窗口爬坡失效、退回单射线短窗（`E_ind <= 2`）。修复方向：保留旧辐射均值作无偏起点、仅压低累积计数至短窗指数追随，并隔离局部光脏盒与全局静止步计数。
+     - **动态天窗挡板与移动蓝盒脱离 World SDF 致屏外 GI 失步（`00:01–00:18`）**：`GiDynamicClassifier.ts:315-343` 在连续移动 4 帧后将实例移出 World SDF 与表面缓存，导致天窗合上时屏外天空可见度不降、蓝盒背向无屏外反弹与接触遮蔽。
+     - **前景暗柱紧贴高亮庭院轮廓 1–2 px 白边（`00:01`、`00:16`）**：`deferred_upsample_half_gi` 在极端明暗深度断层处的 LDS 邻域回退混入背景亮探针。
+  3. **属于 M3 漏测的连续运动点光 VSM 缺陷**：
+     - **球底阴影中心白点漏光与边缘硬锯齿（`00:25–00:28`）**：点光每帧移动使 `transformGen` 每帧递增、6 面旧页 100% 作废无跨帧缓存，而 `vsm_local_demand.ts:93` 仍用 `4×4` 稀疏子像素抽样且边界膨胀漏掉 4 个对角邻页，交角细页漏采回退 `mip 3/4` 粗页后 `bias_world` 放大 `8–16×` 捅穿本影；同时 `alcoveLight.radius = 0` 使 PCSS 核锁在下限 `0.75 texel`，在 TAA `static_lock` 解锁后暴露原始纹素锯齿。
+     - **近距白盒墙角跨 Cubemap 面 / 跨页阴影折线撕裂（`00:30.5–00:32.5`）**：`vsm_local_sampling.ts:231-312` 用未偏移 `world_pos` 选 Cubemap 面与虚拟页，加 `bias_world` 后跨出 `90°` 面棱线或页边框被硬 `clamp` 在 `4 texel` 槽边。
+     - **低模球近距阴影终结线多边形环与背光白麻点（`00:22`、`00:26–00:27`）**：`40×20` 低模球插值光滑法线受光区与 `geom_n_vsm` 几何平面偏移在掠射晨昏线交错及背面越界漏光。
+- 用户拍板排期（2026-12-11）：**先按原顺序推进 M4（反射命中光照 + C2）**；将上述动态缺陷正式立为 **「M3b 动态场景专项修复（动态阴影与动态 GI 补漏）」** 写入架构评审 §8.2 与工作线台账，**紧接在 M4 闭合之后、进入 V3 大考之前执行**，并直接以 `gi-lab` 动态开关全开（天窗自动开合 + 蓝盒移动 + 暗室点光巡游）作为实机验收场景。
+
+## 2026-12-11 · 对齐「硬件 Roofline + 光追 AAA」终极目标的模块路线升级（3 项原地升级 + 新增 M7/M8）
+- 起因：统一性能与画质度量账本（`1f91ae7f`）落库后，对照现役 `engine/src/render/` 代码底座（`GiAssetDistance.ts` 已驻留 `mip0` 紧凑资产 SDF 砖块、`GiExactTrace.ts + GiSceneQuery.ts + GiSceneMaterials.ts` 已具备带 LBVH/BVH4 与 MASK 穿透的精确三角形查询能力）审视原 M4–M6 计划与全局终极目标之间的 4 项结构性缺口，拍板确定「3 合 + 2 拆 + 1 延后」路线并写入 [架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) §7–§9：
+  1. **不打断在途 M4，单立 `M7`（极光滑镜面稀疏精确三角形 Hit Lighting）**：M4 继续按 §7.3 方案 A + C2 闭合；V3 与 M5 之后新增 `M7`，对 `HiZ Miss && r < 0.08 && 高菲涅尔权重` 的像素走有界队列 Compact Indirect 精确三角形查询与现场重着色（复用 `GiExactTrace` + `GiSceneMaterials` + 太阳 VSM / 表面缓存二次光），突破 `0.125 m` 表面缓存格锐度上限。
+  2. **`M3b` 原地升级为动态场景与近场逐实例 Mesh SDF 专项**：第 ⑤ 项不写重拍 `0.1 m` World SDF 的临时补丁，直接复用 `GiAssetDistance` `mip0` 砖块做动态刚体与近场薄件实例 OBB 逆变换局部求交，同时根治动态遮挡体脱离 World SDF 失步与 `< 10 cm` 薄几何近场遮蔽钳制。
+  3. **`M5` 原地升级为屏幕追踪/历史大融合 + 短程 AO 内联**：合并 GI 与反射双份屏幕 HiZ 步进和时域历史，GI 路径下由统一屏幕探针追踪内联产出 `1.2 m` 短程遮蔽并彻底裁掉独立 4-Pass `XeGTAO`（`contact-ao` 归 `0 Pass / 0 B`），压减单队列 Pass 与屏障税。
+  4. **`M6` 原地升级为 3D Froxel 透明体积 + 物理粗糙折射**：在 `NativeTransparency` 同卡内同时接入 `FogView` Froxel 3D 间接光体积并解锁 `KHR_materials_transmission` 物理粗糙折射与体积吸收，在 `glass` 机位直接对标 `cycles_glass.png`。
+  5. **新增 `M8`（VSM/流送零长尾 + 材质 PSO 冷编译瘦身）**：独立于 `gi-lab` 画质线（`改画面 = 否`），修复 `vsm_caster_invalidation` `maximum_slope = 10002.0` 零过滤漏洞并加多帧脏页光栅硬预算以消灭 `75–824 ms` 失效长尾；从 Split MRT 材质 PSO 剥离材质无关内联代码并解锁 `AssetRelease` / VT 串行锁。
+  6. **远场 WRC 明确暂不开卡**：Sponza 实测 coarse 射线仅占 `1.33%`，避免无实测收益下背固定更新税；待未来超大开阔场景实测出现远场衰减再按证据触发。
