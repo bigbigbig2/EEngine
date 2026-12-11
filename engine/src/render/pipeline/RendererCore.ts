@@ -2314,7 +2314,8 @@ export class Renderer {
       internalHeight: state.height,
       outputWidth: state.outputWidth,
       outputHeight: state.outputHeight,
-      frameIndex: state.frameCount
+      frameIndex: state.frameCount,
+      jitteredProjectionMatrix: state.lastJitteredProjection
     };
   }
 
@@ -5013,6 +5014,30 @@ export class Renderer {
       const environment = this._environments.obtain(scene);
       const { activeSets, textureBankMask } = this.obtainShadingFacts(runtime);
       const hasLit = runtime.nativeMaterials!.hasLit;
+      const prePatchCasterRevision = world.casterRevision;
+      const patchResult = firstWorldView
+        ? (this._publications.get(scene)?.encodeFields(this._graphics.render_world, command) ??
+          this._graphics.render_world.encodePendingPatch(scene, command))
+        : null;
+      if (firstWorldView) {
+        batch.motion.set(scene, world.motionRevision + Number((patchResult?.transformCount ?? 0) > 0));
+      }
+      const materialPublication = runtime.nativeMaterials!;
+      const coverageChanged = firstWorldView ? materialPublication.prepareFrame(command) : false;
+      if (
+        coverageChanged ||
+        (firstWorldView && materialPublication.viewDependentCoverage) ||
+        (patchResult !== null && patchResult.dirtyInstanceCount > 0)
+      ) {
+        const previousCasterRevision = world.casterRevision;
+        if (previousCasterRevision >= 0xfffffffe) {
+          throw new RangeError("VSM caster publication revision exhausted");
+        }
+        world.casterRevision = previousCasterRevision + 1;
+        command.onAborted.addOne(() => {
+          world.casterRevision = previousCasterRevision;
+        });
+      }
       let localVsmPlan: LocalVsmFramePlan | null = null;
       let localVsmShadowIdsChanged = false;
       if (firstWorldView) {
@@ -5038,10 +5063,13 @@ export class Renderer {
           world.vsm !== null &&
           world.vsm.profile !== "shadow-disabled" &&
           world.vsm.capabilities.localReservedSlots > 0;
+        const localCasterRev = captureAmortizationOff("revert.vsm-local-dynamic-invalidation")
+          ? prePatchCasterRevision
+          : world.casterRevision;
         const localVsmPrepared = this._localVsmDirector.prepare(
           scene.lights,
           [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
-          world.casterRevision >>> 0,
+          localCasterRev >>> 0,
           {
             enabled: localVsmAllowed,
             filterMode: this._vsmSettings.localShadowFilterMode,
@@ -5074,33 +5102,11 @@ export class Renderer {
       view.setViewportSize(width, height, state.lastFence);
       view.setJitter(frameJitter[0], frameJitter[1]);
       view.setUpscaleRatio(state.outputWidth / width, state.outputHeight / height);
-      const patchResult = firstWorldView
-        ? (this._publications.get(scene)?.encodeFields(this._graphics.render_world, command) ??
-          this._graphics.render_world.encodePendingPatch(scene, command))
-        : null;
-      if (firstWorldView) {
-        batch.motion.set(scene, world.motionRevision + Number((patchResult?.transformCount ?? 0) > 0));
-      }
-      const materialPublication = runtime.nativeMaterials!;
-      const coverageChanged = firstWorldView ? materialPublication.prepareFrame(command) : false;
-      if (
-        coverageChanged ||
-        (firstWorldView && materialPublication.viewDependentCoverage) ||
-        (patchResult !== null && patchResult.dirtyInstanceCount > 0)
-      ) {
-        const previousCasterRevision = world.casterRevision;
-        if (previousCasterRevision >= 0xfffffffe) {
-          throw new RangeError("VSM caster publication revision exhausted");
-        }
-        world.casterRevision = previousCasterRevision + 1;
-        command.onAborted.addOne(() => {
-          world.casterRevision = previousCasterRevision;
-        });
-      }
       if (cameraCut || cameraChanged) {
         view.invalidateHistory();
       }
       view.update(command);
+      state.lastJitteredProjection = Float32Array.from(view.gpu_camera_state.projectionMatrix);
       if (world.physical !== null) {
         state.atmosphereView.encode(command, {
           parameters: world.physical.parameters,
@@ -5683,7 +5689,10 @@ export class Renderer {
                 atlasDimension: world.vsm.capabilities.atlasDimension,
                 slotStride: LOCAL_VSM_SLOT_STRIDE,
                 border: LOCAL_VSM_BORDER,
-                temporalPhase: temporalPolicy !== "bypass" ? frameIndex % VSM_FILTER_NOISE_PHASES : 0
+                temporalPhase: temporalPolicy !== "bypass" ? frameIndex % VSM_FILTER_NOISE_PHASES : 0,
+                flags:
+                  (Number(captureAmortizationOff("revert.direct-local-vsm-normal-bias")) << 0) |
+                  (Number(captureAmortizationOff("revert.direct-local-pcss-umbra")) << 1)
               }
             : undefined;
         finalPixelLighting = state.lighting.prepare(

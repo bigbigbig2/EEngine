@@ -44,7 +44,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       entry.slot_y * constants.dimensions.y + entry.slot_x != id.x ||
       entry.projection_epoch != constants.identity.x || entry.content_namespace != constants.identity.y ||
       entry.mip != slot_meta.mip) { return; }
-  var static_dirty = atomicLoad(&damages.all_dirty) != 0u || atomicLoad(&damages.invalid) != 0u;
+  let global_depth_invalid = atomicLoad(&damages.all_dirty) != 0u || atomicLoad(&damages.invalid) != 0u;
+  var static_dirty = global_depth_invalid;
   var dynamic_dirty = false;
   let count = atomicLoad(&damages.count);
   if (count > arrayLength(&damages.records)) { static_dirty = true; }
@@ -132,6 +133,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else {
       pages[slot_meta.virtual_page].flags = (entry.flags | 2u | VSM_PAGE_DYNAMIC_ONLY) & ~4u;
       metas[id.x].flags = (slot_meta.flags | 2u | VSM_PAGE_DYNAMIC_ONLY) & ~4u;
+    }
+    if (global_depth_invalid) {
+      pages[slot_meta.virtual_page].reserved_0 = 0u;
+      metas[id.x].reserved_0 = 0u;
     }
     pages[slot_meta.virtual_page].deferred_caster_depth = 0u;
     atomicStore(&content[1], 1u);

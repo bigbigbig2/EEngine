@@ -11,7 +11,8 @@ import { mat4Invert, mat4Multiply, mat4ProjectPoint } from "../lib/mat4.mjs";
 export function reconstructSurface(frame, opts) {
   const { width, height, depth, linearDistance, normal, camera } = frame;
   const n = width * height;
-  const invVP = mat4Invert(mat4Multiply(camera.projectionMatrix, camera.viewMatrix));
+  const proj = camera.jitteredProjectionMatrix ?? camera.projectionMatrix;
+  const invVP = mat4Invert(mat4Multiply(proj, camera.viewMatrix));
   const [cx, cy, cz] = camera.position;
   const [lx, ly, lz] = normalize(opts.sunDirection);
   const minNdotL = opts.minNdotL ?? 0.1;

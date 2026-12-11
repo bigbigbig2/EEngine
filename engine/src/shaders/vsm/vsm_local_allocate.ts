@@ -8,18 +8,44 @@
  *      and per-face dirty linked lists, and updates compact 4-byte sampling descriptors.
  *   6. finalize_indirect: populates Clear + Raster indirect draw arguments.
  */
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
+
+export const LOCAL_VSM_MAX_CASTER_DAMAGES_WGSL = 512;
 
 export const VSM_LOCAL_ALLOCATE_WGSL = /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
   camera_pos_fov: vec4f,
   viewport_and_lights: vec4u, // width, height, lightCount, faceCount
   atlas_and_frame: vec4u,     // atlasPagesPerAxis, localSlotBase, localSlotCount, frameSerial
-  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags
+  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags | (instanceHighWater << 8)
 }
+
+struct LocalCasterSnapshot {
+  min_flags: vec4f, // xyz = world AABB min, w = bitcast<f32>(flags_key)
+  max_rev: vec4f,   // xyz = world AABB max, w = bitcast<f32>(rev_key)
+}
+
+struct LocalCasterDamage {
+  old_min: vec4f, // xyz = prior world min, w = 1.0 if valid caster else 0.0
+  old_max: vec4f, // xyz = prior world max
+  new_min: vec4f, // xyz = current world min, w = 1.0 if valid caster else 0.0
+  new_max: vec4f, // xyz = current world max
+}
+
+struct LocalCasterDamages {
+  count: atomic<u32>,
+  all_dirty: atomic<u32>,
+  reserved0: atomic<u32>,
+  reserved1: atomic<u32>,
+  records: array<LocalCasterDamage>,
+}
+
+const LOCAL_MAX_CASTER_DAMAGES: u32 = ${LOCAL_VSM_MAX_CASTER_DAMAGES_WGSL}u;
 
 struct DirtyPagesBuffer {
   dirty_count: atomic<u32>,
@@ -61,6 +87,9 @@ const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BI
 @group(0) @binding(9) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read_write> indirect_args: array<atomic<u32>>;
 @group(0) @binding(11) var<storage, read_write> diagnostics: array<atomic<u32>>;
+@group(0) @binding(12) var<storage, read> scene_instances: array<EEngineInstanceRecord>;
+@group(0) @binding(13) var<storage, read_write> caster_snapshots: array<LocalCasterSnapshot>;
+@group(0) @binding(14) var<storage, read_write> caster_damages: LocalCasterDamages;
 
 // Diagnostics word indices:
 // 0: requested_pages, 1: cache_hits, 2: dirty_pages, 3: static_dirty,
@@ -116,6 +145,8 @@ fn clear_frame(@builtin(global_invocation_id) gid: vec3u) {
     atomicStore(&dirty_pages.dynamic_only_count, 0u);
     atomicStore(&dirty_pages.overflow_count, 0u);
     atomicStore(&dirty_face_mask[0], 0u);
+    atomicStore(&caster_damages.count, 0u);
+    atomicStore(&caster_damages.all_dirty, select(0u, 1u, (constants.partition_and_flags.w & 4u) != 0u));
   }
   if (i < LOCAL_VSM_MAX_FACES) {
     atomicStore(&dirty_face_mask[DIRTY_FACE_HEAD_BASE + i], 0xffffffffu);
@@ -124,6 +155,138 @@ fn clear_frame(@builtin(global_invocation_id) gid: vec3u) {
   if (i < mask_words) {
     atomicStore(&dirty_face_mask[DIRTY_FACE_BITSET_BASE + i], 0u);
   }
+}
+
+const LOCAL_CASTER_RELEVANT_FLAGS: u32 = ${
+  GPU_INSTANCE_FLAGS.Active |
+  GPU_INSTANCE_FLAGS.CastsShadow |
+  GPU_INSTANCE_FLAGS.AlphaTested |
+  GPU_INSTANCE_FLAGS.DoubleSided |
+  GPU_INSTANCE_FLAGS.Transparent |
+  GPU_INSTANCE_FLAGS.GeometryPending
+}u;
+
+// Dispatched ONLY on frames where staticSceneVersion changed or snapshots initialize (0 workgroups on static frames).
+// Compares each instance's current world AABB against its persistent GPU snapshot and emits moved caster old/new AABBs
+// so untouched local lights and untouched shadow pages stay 100% cached when objects move in multi-light scenes.
+@compute @workgroup_size(64)
+fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
+  let slot = gid.x + gid.y * 65535u * 64u;
+  let ctrl = constants.partition_and_flags.w;
+  let high_water = ctrl >> 8u;
+  if (slot >= high_water || slot >= arrayLength(&scene_instances) || slot >= arrayLength(&caster_snapshots)) {
+    return;
+  }
+  let inst = scene_instances[slot];
+  let is_caster =
+    (inst.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u) ==
+      ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u &&
+    (inst.flags & ${GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) == 0u;
+  var w_min = vec3f(0.0);
+  var w_max = vec3f(0.0);
+  var flags_key = 0u;
+  var rev_key = 0u;
+  if (is_caster) {
+    let o2w = eengine_instance_current_object_to_world(inst);
+    let l_min = inst.bounds_min.xyz;
+    let l_max = inst.bounds_max.xyz;
+    if (all(l_max >= l_min) && all(abs(l_min) < vec3f(1e18)) && all(abs(l_max) < vec3f(1e18))) {
+      let center = (l_min + l_max) * 0.5;
+      let half_ext = (l_max - l_min) * 0.5;
+      let w_center = (o2w * vec4f(center, 1.0)).xyz;
+      let w_ext = abs(o2w[0].xyz) * half_ext.x + abs(o2w[1].xyz) * half_ext.y + abs(o2w[2].xyz) * half_ext.z;
+      if (all(abs(w_center) + w_ext < vec3f(1e18))) {
+        w_min = w_center - w_ext;
+        w_max = w_center + w_ext;
+        flags_key = (inst.flags & LOCAL_CASTER_RELEVANT_FLAGS) | 1u;
+        rev_key = inst.geometry_record_index ^ (eengine_instance_geometry_generation(inst) << 16u);
+      }
+    }
+  }
+  let next_snap = LocalCasterSnapshot(
+    vec4f(w_min, bitcast<f32>(flags_key)),
+    vec4f(w_max, bitcast<f32>(rev_key))
+  );
+  if ((ctrl & 1u) != 0u) {
+    caster_snapshots[slot] = next_snap;
+    return;
+  }
+  let prev_snap = caster_snapshots[slot];
+  let prev_flags = bitcast<u32>(prev_snap.min_flags.w);
+  let prev_rev = bitcast<u32>(prev_snap.max_rev.w);
+  let changed =
+    prev_flags != flags_key ||
+    (flags_key != 0u &&
+      (prev_rev != rev_key ||
+        any(abs(prev_snap.min_flags.xyz - w_min) > vec3f(1e-4)) ||
+        any(abs(prev_snap.max_rev.xyz - w_max) > vec3f(1e-4))));
+  if (!changed) {
+    return;
+  }
+  caster_snapshots[slot] = next_snap;
+  if (prev_flags == 0u && flags_key == 0u) {
+    return;
+  }
+  let idx = atomicAdd(&caster_damages.count, 1u);
+  if (idx < LOCAL_MAX_CASTER_DAMAGES) {
+    caster_damages.records[idx] = LocalCasterDamage(
+      vec4f(prev_snap.min_flags.xyz, select(0.0, 1.0, prev_flags != 0u)),
+      vec4f(prev_snap.max_rev.xyz, 0.0),
+      vec4f(w_min, select(0.0, 1.0, flags_key != 0u)),
+      vec4f(w_max, 0.0)
+    );
+  } else {
+    atomicStore(&caster_damages.all_dirty, 1u);
+  }
+}
+
+fn aabb_overlaps_face_tile(
+  bmin: vec3f,
+  bmax: vec3f,
+  light_pos: vec3f,
+  light_range2: f32,
+  vp: mat4x4f,
+  tile_lo: vec2f,
+  tile_hi: vec2f
+) -> bool {
+  let cl = clamp(light_pos, bmin, bmax);
+  let d = cl - light_pos;
+  if (dot(d, d) > light_range2) {
+    return false;
+  }
+  var u_min = 2.0;
+  var v_min = 2.0;
+  var u_max = -1.0;
+  var v_max = -1.0;
+  var any_in_front = false;
+  var straddles_near = false;
+  for (var corner = 0u; corner < 8u; corner++) {
+    let p = vec3f(
+      select(bmin.x, bmax.x, (corner & 1u) != 0u),
+      select(bmin.y, bmax.y, (corner & 2u) != 0u),
+      select(bmin.z, bmax.z, (corner & 4u) != 0u)
+    );
+    let clip = vp * vec4f(p, 1.0);
+    if (clip.w <= 1e-4) {
+      straddles_near = true;
+    } else {
+      any_in_front = true;
+      let inv_w = 1.0 / clip.w;
+      let u = clip.x * inv_w * 0.5 + 0.5;
+      let v = 0.5 - clip.y * inv_w * 0.5;
+      u_min = min(u_min, u);
+      v_min = min(v_min, v);
+      u_max = max(u_max, u);
+      v_max = max(v_max, v);
+    }
+  }
+  if (!any_in_front) {
+    return false;
+  }
+  if (straddles_near) {
+    return true;
+  }
+  return u_max >= tile_lo.x && u_min <= tile_hi.x && v_max >= tile_lo.y && v_min <= tile_hi.y;
 }
 
 @compute @workgroup_size(64)
@@ -142,9 +305,52 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
   var stale = face >= face_count;
   if (!stale) {
     let proj = face_projections[face];
-    stale =
-      proj.face_info.z != slot_meta.transform_gen ||
-      proj.face_info.w != slot_meta.static_version;
+    if (proj.face_info.z != slot_meta.transform_gen) {
+      stale = true;
+    } else if (proj.face_info.w != slot_meta.static_version) {
+      let ctrl = constants.partition_and_flags.w;
+      let revert_dyn = (ctrl & 8u) != 0u;
+      let global_fallback = revert_dyn || (ctrl & 4u) != 0u || atomicLoad(&caster_damages.all_dirty) != 0u;
+      if (global_fallback) {
+        stale = true;
+      } else if ((ctrl & 2u) != 0u) {
+        let dmg_count = min(atomicLoad(&caster_damages.count), LOCAL_MAX_CASTER_DAMAGES);
+        if (dmg_count > 0u) {
+          let mip = (slot_meta.face_and_mip >> 16u) & 0xfu;
+          let px = (slot_meta.face_and_mip >> 20u) & 0x3fu;
+          let py = (slot_meta.face_and_mip >> 26u) & 0x3fu;
+          let axis_f = f32(local_vsm_mip_axis(mip));
+          let gutter_uv = 5.0 / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
+          let tile_lo = vec2f(f32(px), f32(py)) / axis_f - vec2f(gutter_uv);
+          let tile_hi = vec2f(f32(px + 1u), f32(py + 1u)) / axis_f + vec2f(gutter_uv);
+          let l_pos = proj.light_pos_and_range.xyz;
+          let l_range2 = proj.light_pos_and_range.w * proj.light_pos_and_range.w;
+          for (var d = 0u; d < dmg_count; d++) {
+            let dmg = caster_damages.records[d];
+            if (dmg.old_min.w > 0.5 && aabb_overlaps_face_tile(dmg.old_min.xyz, dmg.old_max.xyz, l_pos, l_range2, proj.light_view_proj, tile_lo, tile_hi)) {
+              stale = true;
+              break;
+            }
+            if (dmg.new_min.w > 0.5 && aabb_overlaps_face_tile(dmg.new_min.xyz, dmg.new_max.xyz, l_pos, l_range2, proj.light_view_proj, tile_lo, tile_hi)) {
+              stale = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!stale) {
+        // Advance surviving untouched slot to the current staticSceneVersion so touch_and_collect_misses
+        // treats it as a 100% cache hit (0 raster work!).
+        meta_table[local_slot].static_version = proj.face_info.w;
+        let entry_keep = slot_meta.virtual_entry;
+        if (entry_keep < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE) {
+          let pe_keep = page_table[entry_keep];
+          if ((pe_keep.slot_and_flags & 0xffffu) == local_slot) {
+            page_table[entry_keep].gen_and_version = proj.face_info.z ^ proj.face_info.w;
+          }
+        }
+      }
+    }
   }
   if (stale) {
     let entry = slot_meta.virtual_entry;

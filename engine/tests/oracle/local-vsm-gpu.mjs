@@ -250,7 +250,7 @@ function buildLocalShadowScene() {
   // Large matte floor at y = 0
   addBox("floor", floorMat, 0, -0.5, 0, 40, 1, 40);
   // Blocker wall casting a huge clean shadow along +X/+Z diagonal from PointLight at (0, 2.2, 0)
-  addBox("point-blocker", blockerMat, 1.8, 1.5, 1.8, 1.8, 3.0, 1.8);
+  const pointBlocker = addBox("point-blocker", blockerMat, 1.8, 1.5, 1.8, 1.8, 3.0, 1.8);
   // Secondary pillar for SpotLight shadow test on the left side
   addBox("spot-blocker", blockerMat, -4.5, 1.2, 0.0, 1.2, 2.4, 1.2);
 
@@ -283,13 +283,13 @@ function buildLocalShadowScene() {
   spotLight.notifyChanged();
   scene.add(spotLight);
 
-  return { scene, pointLight, spotLight };
+  return { scene, pointLight, spotLight, pointBlocker };
 }
 
 export async function runLocalVsmGpuOracle() {
   const kernels = await evaluationImageKernels();
   const gpuErrors = [];
-  const { scene, pointLight, spotLight } = buildLocalShadowScene();
+  const { scene, pointLight, spotLight, pointBlocker } = buildLocalShadowScene();
   const width = 640;
   const height = 360;
   const canvas = new OffscreenCanvas(1920, 1080);
@@ -464,6 +464,34 @@ export async function runLocalVsmGpuOracle() {
   const recachedDiag = await readLocalVsmDiagnostics(device, renderer.localVsmStats.diagnosticsBuffer);
   assert.equal(recachedDiag.dirtyPages, 0, `Post-move static frame must return to 0 dirty pages (got ${recachedDiag.dirtyPages})`);
 
+  // --- Gate 3b: Dynamic Moving-Object Multi-Light Partial Invalidation (0-Frame Lag) ---
+  // Move ONLY the shadow-casting blocker box while all 8 lights remain completely static.
+  pointBlocker.position.set(1.95, 1.5, 1.8);
+  pointBlocker.updateMatrices();
+  await pumpFrames(renderer, view, 1);
+  const movedCasterDiag = await readLocalVsmDiagnostics(device, renderer.localVsmStats.diagnosticsBuffer);
+  assert.ok(
+    movedCasterDiag.dirtyPages > 0,
+    `Moving a shadow caster must dirty overlapped Local VSM pages on the SAME frame (got dirtyPages=${movedCasterDiag.dirtyPages})`
+  );
+  assert.ok(
+    movedCasterDiag.cacheHits > 0 && movedCasterDiag.dirtyPages < movedCasterDiag.requestedPages,
+    `Moving 1 caster must NOT globally wipe untouched static lights/pages (hits=${movedCasterDiag.cacheHits}, dirty=${movedCasterDiag.dirtyPages}/${movedCasterDiag.requestedPages})`
+  );
+  // Settle subpixel receiver demand phases on newly disoccluded floor, then assert 0 dirty pages & 0 draw items
+  await pumpFrames(renderer, view, 4);
+  const settledCasterDiag = await readLocalVsmDiagnostics(device, renderer.localVsmStats.diagnosticsBuffer);
+  assert.equal(
+    settledCasterDiag.dirtyPages,
+    0,
+    `Post-caster-move static frame must return to 0 dirty pages (got ${settledCasterDiag.dirtyPages})`
+  );
+  assert.equal(
+    settledCasterDiag.emittedDrawItems,
+    0,
+    `Post-caster-move static frame must emit 0 draw items (got ${settledCasterDiag.emittedDrawItems})`
+  );
+
   // --- Gate 4: 1920x1080 Real GPUQuerySet("timestamp") Budget ---
   const perfTarget = device.createTexture({
     label: "LocalVSM/Perf1080pTarget",
@@ -485,8 +513,9 @@ export async function runLocalVsmGpuOracle() {
     jitter: false,
     fixedExposure: 1.0,
   });
-  // Settle 1080p cache across 5 frames before measuring steady-state GPU timestamps
-  await pumpFrames(renderer, perfView, 5);
+  // Settle 1080p cache across all 16 phases of VSM_LOCAL_DEMAND_WGSL's 4x4 sub-pixel sweep
+  // (stays < LOCAL_VSM_STATIC_CONVERGE_FRAMES=20 on the median sample so real GPU passes are timed!)
+  await pumpFrames(renderer, perfView, 16);
 
   const probe = installLocalVsmTimestampProbe(device);
   const steadySamples = [];
@@ -549,6 +578,8 @@ export async function runLocalVsmGpuOracle() {
     cachedDrawItems: cachedDiag.emittedDrawItems,
     movedDirtyPages: movedDiag.dirtyPages,
     movedStaticCacheHits: movedDiag.cacheHits,
+    movedCasterDirtyPages: movedCasterDiag.dirtyPages,
+    movedCasterCacheHits: movedCasterDiag.cacheHits,
     dynamicDirtyPages1080p: dynamicDiag.dirtyPages,
     dynamicDrawItems1080p: dynamicDiag.emittedDrawItems,
     steadyMedianMs1080p: steadyMedianMs,

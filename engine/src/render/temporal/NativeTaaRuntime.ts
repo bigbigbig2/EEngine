@@ -1,3 +1,4 @@
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -625,18 +626,30 @@ fn main(
   let mean_delta = abs(max(mean9.x, 0.0) - luma_hist_raw) / max(span_x * 2.5, 0.12);
   // Strictly hull-outside luminance shift on smooth non-reactive surfaces detects uniform dark-room GI
   // convergence (history outside the entire 3x3 hull) without disturbing static stochastic SSSR chrome.
+  // M3 (2026-12-11): also unlock static_lock when a moving shadow/light sweeps across a static textured
+  // or penumbra surface (hull_outside_1x exceeds local 3x3 contrast span_x; 0 on static jittered edges
+  // where history stays inside [box9_min, box9_max]).
   let hull_outside_1x = max(max(box9_min.x - luma_hist_raw, luma_hist_raw - box9_max.x), 0.0);
   let is_smooth_1x = (1.0 - smoothstep(0.015, 0.06, span_x)) * (1.0 - smoothstep(0.04, 0.14, raw_react));
-  let lighting_shift_1x = smoothstep(0.30, 0.90, hull_outside_1x / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth_1x;
+  let smooth_shift_1x = smoothstep(0.30, 0.90, hull_outside_1x / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth_1x;
+  let revert_shadow_unlock_1x = params.reserved0 > 0.5;
+  let shadow_shift_1x = select(
+    smoothstep(0.45, 1.15, hull_outside_1x / max(span_x * 1.15 + 0.012, max(luma_curr, luma_hist_raw) * 0.18)) *
+      (1.0 - smoothstep(0.08, 0.25, raw_react)),
+    0.0,
+    revert_shadow_unlock_1x
+  );
+  let lighting_shift_1x = max(smooth_shift_1x, shadow_shift_1x);
   // Suppress steady static GI/gloss reactivity ONLY when both camera motion and lighting delta
   // are genuinely quiet; any camera pan or shifting reflection immediately unleashes full reactivity.
   let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55 && lighting_shift_1x < 0.25;
   let activity = select(raw_activity, raw_activity * 0.10, quiet_static);
   let effective_react = select(raw_react, raw_react * 0.10, quiet_static);
-  let static_lock =
+  let static_lock_base =
     (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
     (1.0 - activity) *
     smoothstep(5.0, 16.0, prev_samples);
+  let static_lock = select(static_lock_base * (1.0 - 0.85 * shadow_shift_1x), static_lock_base, revert_shadow_unlock_1x);
   let base_gamma = mix(mix(params.variance_gamma, 3.0, static_lock), 0.95, activity);
   let gamma = mix(base_gamma, params.foliage_gamma_max, foliage_bernoulli);
 
@@ -1221,15 +1234,24 @@ fn main(
   let mean_delta = abs(max(mean.x, 0.0) - luma_hist_raw) / max(span_x * 2.5, 0.12);
   let hull_outside = max(max(box9_min.x - luma_hist_raw, luma_hist_raw - box9_max.x), 0.0);
   let is_smooth = (1.0 - smoothstep(0.015, 0.06, span_x)) * (1.0 - smoothstep(0.04, 0.14, react_or_trans));
-  let lighting_shift = smoothstep(0.30, 0.90, hull_outside / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth;
+  let smooth_shift = smoothstep(0.30, 0.90, hull_outside / max(span_x * 2.5, max(luma_curr, luma_hist_raw) * 0.22 + 0.004)) * is_smooth;
+  let revert_shadow_unlock = params.reserved0 > 0.5;
+  let shadow_shift = select(
+    smoothstep(0.45, 1.15, hull_outside / max(span_x * 1.15 + 0.012, max(luma_curr, luma_hist_raw) * 0.18)) *
+      (1.0 - smoothstep(0.08, 0.25, react_or_trans)),
+    0.0,
+    revert_shadow_unlock
+  );
+  let lighting_shift = max(smooth_shift, shadow_shift);
   let quiet_static = motion_speed_px < 0.05 && mean_delta < 0.55 && lighting_shift < 0.25;
   let effective_activity = select(activity, activity * 0.10, quiet_static);
   let effective_react = select(react_or_trans, react_or_trans * 0.10, quiet_static);
 
-  let static_lock =
+  let static_lock_base =
     (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
     (1.0 - effective_activity) *
     smoothstep(5.0, 16.0, prev_samples);
+  let static_lock = select(static_lock_base * (1.0 - 0.85 * shadow_shift), static_lock_base, revert_shadow_unlock);
   let base_scale = mix(mix(1.50, 3.0, static_lock), 0.95, effective_activity);
   let box_scale = mix(base_scale, params.foliage_gamma_max, foliage_bernoulli);
 
@@ -1763,7 +1785,7 @@ export class NativeTaaRuntime {
     this.uniformU32[19] = frame.hasTransparencyMask ? 1 : 0;
     this.uniformF32[20] = 2.5;
     this.uniformF32[21] = avgLanczosScale;
-    this.uniformF32[22] = 0.0;
+    this.uniformF32[22] = captureAmortizationOff("revert.taa-shadow-shift-unlock") ? 1.0 : 0.0;
     this.uniformF32[23] = 0.0;
 
     command.writeBuffer(this.uniforms, 0, this.uniformScratch, 0, NATIVE_TAA_UNIFORM_BYTES);

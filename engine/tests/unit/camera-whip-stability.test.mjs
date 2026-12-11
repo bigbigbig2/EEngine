@@ -86,4 +86,10 @@ test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA ag
   assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("textureLoad(dilated_velocity, vel_px, 0)"));
   assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("min(1.38"));
   assert.ok(NATIVE_TAA_WGSL.includes("vel_decay_1x"));
+
+  // M3: static-receiver moving-shadow unlock prevents static_lock from retaining multi-second ghost trails
+  assert.ok(NATIVE_TAA_WGSL.includes("let shadow_shift_1x = select("));
+  assert.ok(NATIVE_TAA_WGSL.includes("1.0 - 0.85 * shadow_shift_1x"));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("let shadow_shift = select("));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("1.0 - 0.85 * shadow_shift"));
 });

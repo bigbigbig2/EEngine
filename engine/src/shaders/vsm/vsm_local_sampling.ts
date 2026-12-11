@@ -24,12 +24,24 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
   var filter_radius_texels = 1.85;
   if (filter_mode == 2u) {
     // Physical PCSS blocker search within physical border safety margin (<= 3.5 texels).
+    // Derivation (M3 2026-12-11 Cost Card):
+    //   PCF taps LOCAL_VSM_VOGEL_8[1,3,5,7] reach max radius 0.9682 * 3.5 = 3.389 texels.
+    //   Blocker taps LOCAL_VSM_VOGEL_8[0,2,4,6] reach outer radius 0.9039 * search_texels.
+    //   With search_texels >= 3.5 (up to 3.75 -> outer tap 3.390 texels, clamped inside 3.5-texel border),
+    //   the 4 perimeter blocker taps + 1 center texel strictly envelope the entire 3.389-texel PCF disk,
+    //   allowing solid umbra pixels (blocker_count == 4 && center occluded) to early-out and skip 4 HW
+    //   compare taps (~21M TMU compare fetches deleted per 1080p frame in occluded rooms).
+    let revert_pcss_umbra = (local_flags & 2u) != 0u;
     let h_p = local_vsm_read_header(shadow_id).params;
     let near_p = h_p.x;
     let far_p = h_p.y;
     let light_radius = h_p.z;
     let receiver_lin = local_vsm_linearize_depth(ref_depth, near_p, far_p);
-    let search_texels = clamp((light_radius / max(world_texel, 1e-4)) * 0.75, 1.0, 3.25);
+    let search_texels = select(
+      clamp(max((light_radius / max(world_texel, 1e-4)) * 0.85, 3.5), 1.0, 3.75),
+      clamp((light_radius / max(world_texel, 1e-4)) * 0.75, 1.0, 3.25),
+      revert_pcss_umbra
+    );
 
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
@@ -49,10 +61,15 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     let avg_blocker = blocker_sum / blocker_count;
     let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
     filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
-    // UE5/Frostbite PCSS umbra early-out: when all 4 blocker taps across the wider search disk
-    // are occluded and the computed penumbra fits strictly inside that search disk, skip PCF.
-    if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-      return 0.0;
+    if (revert_pcss_umbra) {
+      if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
+        return 0.0;
+      }
+    } else if (blocker_count >= 3.5 && filter_radius_texels <= max(search_texels, 3.5)) {
+      let d_center = textureLoad(vsm_atlas_depth, vec2i(clamp(center_texel, slot_min, slot_max)), 0);
+      if (d_center > ref_depth) {
+        return 0.0;
+      }
     }
   }
 
@@ -251,14 +268,28 @@ fn vsm_sample_local_shadow_mode(
   }
 
   // Adaptive world-space Normal Offset Bias proportional to the resolved virtual texel size.
+  // Derivation (M3 Q9 2026-12-11, Holbert GDC 2011 Normal Offset Law):
+  //   Displacing world_pos by delta_n along world_normal before projecting into light clip space
+  //   already provides delta_z_ray = delta_n / cos(theta) depth clearance relative to the tangent
+  //   receiver plane (n . dx = 0). Requiring delta_n / cos(theta) >= R_tap * world_texel * tan(theta)
+  //   cancels 1 / cos(theta) on both sides, yielding delta_n ~ world_texel * sin(theta) (slope_scale).
+  //   Multiplying by tan(theta) double-divided by cos(theta) (5.46 * world_texel at ndl = 0.285),
+  //   pushing Hall north wall low 5..9 cm south into the hall and widening the east doorway lit wedge.
+  let local_flags = (lighting_ranges.local_shadow_desc.w >> 16u) & 0xffffu;
+  let revert_normal_bias = (local_flags & 1u) != 0u;
   let focal_scale = local_vsm_focal_scale(face_idx);
   let axis_f = f32(local_vsm_mip_axis(resolved_mip));
   let face_texels = axis_f * f32(LOCAL_VSM_PAGE_SIZE);
   let world_texel = (2.0 * base_clip.w / focal_scale) / face_texels;
   let slope_scale = sqrt(max(1.0 - ndl * ndl, 0.0));
   let slope_tan = clamp(slope_scale / max(ndl, 0.22), 0.0, 3.2);
-  let bias_world = world_texel * bias_scale * (0.6 + 0.95 * slope_tan);
-  let biased_world = world_pos + world_normal * bias_world + l_dir * (world_texel * 0.5);
+  let bias_world = select(
+    world_texel * bias_scale * (0.35 + 0.85 * slope_scale),
+    world_texel * bias_scale * (0.6 + 0.95 * slope_tan),
+    revert_normal_bias
+  );
+  let ray_bias = select(world_texel * 0.35, world_texel * 0.5, revert_normal_bias);
+  let biased_world = world_pos + world_normal * bias_world + l_dir * ray_bias;
 
   let clip = local_vsm_project(face_idx, biased_world);
   if (clip.w <= 1e-4) {

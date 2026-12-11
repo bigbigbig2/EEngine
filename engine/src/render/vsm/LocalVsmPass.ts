@@ -9,6 +9,7 @@
  *   6. Indirect perspective page rasterization into VsmResources.atlasDepth (vsmLocalRasterWgsl)
  *   7. Publication of lightHeaders + faceProjections + 4-byte descriptors into FinalPixel lighting_directory
  */
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
@@ -148,6 +149,7 @@ export class LocalVsmPass {
 
   private demandPipeline?: PreparedComputePipeline;
   private clearFramePipeline?: PreparedComputePipeline;
+  private collectCasterDamagesPipeline?: PreparedComputePipeline;
   private invalidatePipeline?: PreparedComputePipeline;
   private touchPipeline?: PreparedComputePipeline;
   private collectFreePipeline?: PreparedComputePipeline;
@@ -165,6 +167,9 @@ export class LocalVsmPass {
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly depthViews = new WeakMap<GPUTexture, GPUTextureView>();
   private committedStatic: LocalVsmStaticState | null = null;
+  private casterSnapshotsValid = false;
+  private casterSnapshotEpoch = -1;
+  private committedCasterVersion = -1;
   private generation = 0;
   private destroyed = false;
 
@@ -286,6 +291,7 @@ export class LocalVsmPass {
         compute: { module: allocModule, entryPoint },
       });
     this.clearFramePipeline = makeAlloc("clear_frame");
+    this.collectCasterDamagesPipeline = makeAlloc("collect_caster_damages");
     this.invalidatePipeline = makeAlloc("invalidate_stale_slots");
     this.touchPipeline = makeAlloc("touch_and_collect_misses");
     this.collectFreePipeline = makeAlloc("collect_free_slots");
@@ -360,6 +366,7 @@ export class LocalVsmPass {
     this.prepareJob = Promise.all([
       this.demandPipeline!.prepare(),
       this.clearFramePipeline!.prepare(),
+      this.collectCasterDamagesPipeline!.prepare(),
       this.invalidatePipeline!.prepare(),
       this.touchPipeline!.prepare(),
       this.collectFreePipeline!.prepare(),
@@ -427,7 +434,29 @@ export class LocalVsmPass {
 
     this.ensurePipelines();
     const { base: localSlotBase, count: localSlotCount } = vsmResources.localSlotRange;
+    const wasAllocated = this.resources.isAllocated && this.resources.slotCount === localSlotCount;
     this.resources.ensureAllocated(localSlotCount);
+    if (!wasAllocated) {
+      this.casterSnapshotsValid = false;
+      this.casterSnapshotEpoch = -1;
+      this.committedCasterVersion = -1;
+    }
+    const highWaterCount = Math.min(0xffffff, Math.max(0, inputs.scene.highWaterCount >>> 0));
+    const snapshotRegrew = this.resources.ensureCasterCapacity(highWaterCount, (old) =>
+      command.destroyAfterGpuDone(old)
+    );
+    const revertDynamic = captureAmortizationOff("revert.vsm-local-dynamic-invalidation");
+    const epochChanged = this.casterSnapshotEpoch !== inputs.scene.resourceEpoch;
+    const needInitSnapshots = !revertDynamic && (!this.casterSnapshotsValid || epochChanged || snapshotRegrew);
+    const forceGlobalSceneInvalidate =
+      !revertDynamic &&
+      this.casterSnapshotsValid &&
+      (epochChanged || snapshotRegrew) &&
+      plan.staticSceneVersion !== this.committedCasterVersion;
+    const checkCasterDamage =
+      !revertDynamic &&
+      !needInitSnapshots &&
+      plan.staticSceneVersion !== this.committedCasterVersion;
 
     // Converged static-frame fast path (mirrors VsmReceiverDemandPass transactional viewState reuse):
     // once camera, scene casters, streaming content, atlas partition, and all local light projections
@@ -435,6 +464,8 @@ export class LocalVsmPass {
     // visible local VSM page is already resident in atlasDepth and sampling_descriptors.
     const priorStatic = this.committedStatic;
     const domainMatches =
+      !needInitSnapshots &&
+      !checkCasterDamage &&
       priorStatic !== null &&
       this.matchesStaticDomain(priorStatic, inputs, localSlotBase, localSlotCount);
     if (domainMatches && priorStatic.stableFrames >= LOCAL_VSM_STATIC_CONVERGE_FRAMES) {
@@ -483,7 +514,13 @@ export class LocalVsmPass {
     this.constantsU32[28] = vsmResources.capabilities.atlasDimension >>> 0;
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     this.constantsU32[30] = dirtyBudget >>> 0;
-    this.constantsU32[31] = 0;
+    const ctrlLow =
+      (needInitSnapshots ? 1 : 0) |
+      (checkCasterDamage ? 2 : 0) |
+      (forceGlobalSceneInvalidate ? 4 : 0) |
+      (revertDynamic ? 8 : 0) |
+      (plan.anyTransformChanged ? 16 : 0);
+    this.constantsU32[31] = ((highWaterCount << 8) | ctrlLow) >>> 0;
 
     const constantsBuf = this.resources.getBuffer("constants");
     const lightHeadersBuf = this.resources.getBuffer("lightHeaders");
@@ -499,6 +536,8 @@ export class LocalVsmPass {
     const cullIndirectBuf = this.resources.getBuffer("cullIndirect");
     const drawItemsBuf = this.resources.getBuffer("drawItems");
     const diagnosticsBuf = this.resources.getBuffer("diagnostics");
+    const casterSnapshotsBuf = this.resources.getBuffer("casterSnapshots");
+    const casterDamagesBuf = this.resources.getBuffer("casterDamages");
 
     command.writeBuffer(constantsBuf, 0, this.constantsScratch, 0, LOCAL_VSM_CONSTANTS_BYTES);
     command.writeBuffer(
@@ -517,6 +556,7 @@ export class LocalVsmPass {
     );
 
     const clearFramePipe = this.clearFramePipeline!.requirePrepared();
+    const collectCasterDamagesPipe = this.collectCasterDamagesPipeline!.requirePrepared();
     const invalidatePipe = this.invalidatePipeline!.requirePrepared();
     const demandPipe = this.demandPipeline!.requirePrepared();
     const touchPipe = this.touchPipeline!.requirePrepared();
@@ -543,6 +583,9 @@ export class LocalVsmPass {
         9: drawItemsBuf,
         10: indirectArgsBuf,
         11: diagnosticsBuf,
+        12: inputs.scene.instances,
+        13: casterSnapshotsBuf,
+        14: casterDamagesBuf,
       };
       return this.bindGroups.create(this.device, {
         label,
@@ -576,14 +619,24 @@ export class LocalVsmPass {
     allocPass.setPipeline(clearFramePipe);
     allocPass.setBindGroup(
       0,
-      makeAllocGroup(clearFramePipe, "LocalVSM/clear_frame", [0, 5, 7, 8, 9, 10, 11])
+      makeAllocGroup(clearFramePipe, "LocalVSM/clear_frame", [0, 5, 7, 8, 9, 10, 11, 14])
     );
     allocPass.dispatchWorkgroups(Math.ceil(clearWorkItems / 64));
+
+    if ((needInitSnapshots || checkCasterDamage) && highWaterCount > 0) {
+      const dmgGroups = Math.ceil(highWaterCount / 64);
+      allocPass.setPipeline(collectCasterDamagesPipe);
+      allocPass.setBindGroup(
+        0,
+        makeAllocGroup(collectCasterDamagesPipe, "LocalVSM/collect_caster_damages", [0, 12, 13, 14])
+      );
+      allocPass.dispatchWorkgroups(Math.min(dmgGroups, 65535), Math.ceil(dmgGroups / 65535));
+    }
 
     allocPass.setPipeline(invalidatePipe);
     allocPass.setBindGroup(
       0,
-      makeAllocGroup(invalidatePipe, "LocalVSM/invalidate", [0, 1, 2, 3, 4])
+      makeAllocGroup(invalidatePipe, "LocalVSM/invalidate", [0, 1, 2, 3, 4, 14])
     );
     allocPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
 
@@ -918,9 +971,18 @@ export class LocalVsmPass {
       viewMatrixCopy && projMatrixCopy && !domainMatches ? plan.headerWords.slice(0, headerLen) : null;
     const faceWordsCopy =
       viewMatrixCopy && projMatrixCopy && !domainMatches ? plan.faceWords.slice(0, faceLen) : null;
+    const committedSceneEpoch = inputs.scene.resourceEpoch;
+    const committedSnapshotsReady = !revertDynamic && highWaterCount > 0;
     command.onFinished.addOne(() => {
       if (this.destroyed) {
         return;
+      }
+      if (committedSnapshotsReady) {
+        this.casterSnapshotsValid = true;
+        this.casterSnapshotEpoch = committedSceneEpoch;
+        this.committedCasterVersion = staticSceneVersion;
+      } else if (revertDynamic) {
+        this.casterSnapshotsValid = false;
       }
       if (!viewMatrixCopy || !projMatrixCopy || !atlasDepth) {
         this.committedStatic = null;
@@ -966,6 +1028,9 @@ export class LocalVsmPass {
 
   releaseForRuntime(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     this.committedStatic = null;
+    this.casterSnapshotsValid = false;
+    this.casterSnapshotEpoch = -1;
+    this.committedCasterVersion = -1;
     this.bindGroups.clear();
     this.destroyMaskedPipelines(command);
     for (const [camera, state] of this.geometryStates) {
@@ -979,6 +1044,9 @@ export class LocalVsmPass {
 
   releaseForIdle(command?: GPUCommandContext): void {
     this.committedStatic = null;
+    this.casterSnapshotsValid = false;
+    this.casterSnapshotEpoch = -1;
+    this.committedCasterVersion = -1;
     this.bindGroups.clear();
     this.destroyMaskedPipelines(command);
     for (const [camera, state] of this.geometryStates) {
@@ -995,6 +1063,9 @@ export class LocalVsmPass {
   destroy(): void {
     this.destroyed = true;
     this.committedStatic = null;
+    this.casterSnapshotsValid = false;
+    this.casterSnapshotEpoch = -1;
+    this.committedCasterVersion = -1;
     this.bindGroups.clear();
     this.destroyMaskedPipelines();
     for (const state of this.geometryStates.values()) {

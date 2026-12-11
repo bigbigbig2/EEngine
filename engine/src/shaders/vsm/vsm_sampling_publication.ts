@@ -17,6 +17,7 @@ ${VSM_SAMPLING_TYPES_WGSL}
 ${VSM_SPATIAL_FLAGS_WGSL}
 override initialize: bool = false;
 override refresh_spatial: bool = false;
+override retain_committed_dirty: bool = true;
 
 fn vsm_publish_descriptor(index: u32) {
   let pages = max(1u, constants.dimensions.x);
@@ -53,7 +54,8 @@ fn vsm_publish_descriptor(index: u32) {
       } else if (
           (entry.flags & 6u) != 0u &&
           (entry.flags & ${VSM_PAGE_FLAG_DYNAMIC_ONLY | VSM_PAGE_FLAG_STATIC_CACHED}u) !=
-            ${VSM_PAGE_FLAG_DYNAMIC_ONLY | VSM_PAGE_FLAG_STATIC_CACHED}u
+            ${VSM_PAGE_FLAG_DYNAMIC_ONLY | VSM_PAGE_FLAG_STATIC_CACHED}u &&
+          (!retain_committed_dirty || entry.reserved_0 == 0u || (entry.flags & 4u) != 0u)
         ) {
         result.status = VSM_QUERY_DIRTY;
       }

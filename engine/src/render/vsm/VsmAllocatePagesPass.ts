@@ -1,3 +1,4 @@
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
@@ -59,11 +60,14 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
   const profile = input.resources.capabilities;
   const sunSlots = input.resources.activeSunSlots;
   const data = new ArrayBuffer(VSM_RESIDENCY_CONSTANT_BYTES);
+  const revertDirtyPriority = captureAmortizationOff("revert.vsm-requested-dirty-priority")
+    ? 0x80000000
+    : 0;
   new Uint32Array(data).set([
     input.generation,
     profile.demandCapacity,
     sunSlots,
-    profile.clipLevels,
+    (profile.clipLevels | revertDirtyPriority) >>> 0,
     profile.virtualPagesPerAxis,
     profile.atlasPagesPerAxis,
     profile.virtualEntryCount,

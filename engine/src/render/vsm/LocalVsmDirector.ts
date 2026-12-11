@@ -359,10 +359,11 @@ export class LocalVsmDirector {
       const hBase = idx * LOCAL_VSM_LIGHT_HEADER_WORDS;
       const contactCh = contactChannelByLight?.get(c.light) ?? 0xff;
       const typeCode = c.type === "point" ? LOCAL_VSM_LIGHT_TYPE.point : LOCAL_VSM_LIGHT_TYPE.spot;
+      const movedFlag = moved ? 1 << 16 : 0;
       this.headerScratch[hBase + 0] = firstFace >>> 0;
       this.headerScratch[hBase + 1] = c.faceCount >>> 0;
       this.headerScratch[hBase + 2] = filterCode >>> 0;
-      this.headerScratch[hBase + 3] = ((contactCh & 0xff) | ((typeCode & 0xff) << 8)) >>> 0;
+      this.headerScratch[hBase + 3] = ((contactCh & 0xff) | ((typeCode & 0xff) << 8) | movedFlag) >>> 0;
       this.headerFloats[hBase + 4] = c.near;
       this.headerFloats[hBase + 5] = c.far;
       this.headerFloats[hBase + 6] = c.radius;

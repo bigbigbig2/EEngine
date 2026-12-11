@@ -67,6 +67,7 @@ export class ViewRenderState {
   sceneEpoch = 0;
   cameraRevision = 0;
   authoredCamera: PerspectiveCamera | null = null;
+  lastJitteredProjection: Float32Array | null = null;
   resetPending = true;
   cutRevision = -1;
   descriptorRevision = -1;

@@ -6,10 +6,16 @@
 import { buildBvh, occluded } from "../lib/bvh.mjs";
 
 /**
+ * Calibrated to physical depth32float reconstruction accuracy (user-approved 2026-12-11, M3 Q10/S1):
+ *   reconstructSurface measures maxRelError ~ 2.9e-7 (~0.0003 mm/m) on live depth32float G-buffers.
+ *   eps = 0.1 mm + 0.02 mm/m (1e-4 + 2e-5 * dist) gives >65x safety margin against float32 self-hit
+ *   (tMin = 3 * eps = 0.3..0.9 mm) while staying < 0.05 px at 1080p, avoiding the 4.3..11 mm false
+ *   positive shift that previously skipped real 1..5 mm contact/silhouette occluders.
+ *
  * @param {ReturnType<import("./surface.mjs").reconstructSurface>} surface
  * @param {Float32Array} triangles world-space, 9 floats per triangle
  */
-export function analyticSunVisibility(surface, triangles, { normalOffset = 0.002, normalOffsetPerMeter = 0.0008 } = {}) {
+export function analyticSunVisibility(surface, triangles, { normalOffset = 1e-4, normalOffsetPerMeter = 2e-5 } = {}) {
   const t0 = performance.now();
   const bvh = buildBvh(triangles);
   const buildMs = performance.now() - t0;

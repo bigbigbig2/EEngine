@@ -171,6 +171,7 @@ fn main(
       let header = light_headers[light_idx];
       let first_face = header.info.x;
       let face_count = header.info.y;
+      let header_moved = (header.info.w & 0x10000u) != 0u;
       if (face_count == 0u || first_face >= constants.viewport_and_lights.w) {
         continue;
       }
@@ -207,10 +208,40 @@ fn main(
       let ratio = (world_pixel * 1.5) / max(vsm_texel_world, 1e-6);
       let mip = min(u32(floor(log2(max(ratio, 1.0)))), LOCAL_VSM_MIP_COUNT - 1u);
       let axis = local_vsm_mip_axis(mip);
-      let page_xy = min(vec2u(uv * f32(axis)), vec2u(axis - 1u));
+      let axis_f = f32(axis);
+      let max_p = vec2u(axis - 1u);
+      let page_xy = min(vec2u(uv * axis_f), max_p);
       mark_entry_fast(local_vsm_entry_index(face_idx, mip, page_xy));
 
-      if (mip < LOCAL_VSM_MIP_COUNT - 1u && (lane & 7u) == 0u) {
+      let ctrl_flags = constants.partition_and_flags.w;
+      let any_dynamic_frame = (ctrl_flags & 8u) == 0u && (ctrl_flags & 22u) != 0u;
+      let light_moved = any_dynamic_frame && (header_moved || (ctrl_flags & 6u) != 0u);
+      if (light_moved) {
+        // When a local light moves/rotates (header.info.w bit 16) or a shadow caster moves
+        // (constants.partition_and_flags.w bits 1..2), dilate across the 4.5-texel PCF/bias page border
+        // and seed mip 3 (4x4 priority-0 coarse fallback) so dynamic shadow edges never drop border pages.
+        let margin_uv = 4.5 / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
+        let lo_xy = min(vec2u(max(uv - vec2f(margin_uv), vec2f(0.0)) * axis_f), max_p);
+        let hi_xy = min(vec2u(min(uv + vec2f(margin_uv), vec2f(0.999999)) * axis_f), max_p);
+        if (lo_xy.x != page_xy.x) {
+          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(lo_xy.x, page_xy.y)));
+        }
+        if (hi_xy.x != page_xy.x) {
+          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(hi_xy.x, page_xy.y)));
+        }
+        if (lo_xy.y != page_xy.y) {
+          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, lo_xy.y)));
+        }
+        if (hi_xy.y != page_xy.y) {
+          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, hi_xy.y)));
+        }
+        if (mip < 3u) {
+          let m3_axis = local_vsm_mip_axis(3u);
+          let m3_xy = min(vec2u(uv * f32(m3_axis)), vec2u(m3_axis - 1u));
+          mark_entry_fast(local_vsm_entry_index(face_idx, 3u, m3_xy));
+        }
+      }
+      if (mip < LOCAL_VSM_MIP_COUNT - 1u && (light_moved || (lane & 7u) == 0u)) {
         let coarse_axis = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
         let coarse_xy = min(vec2u(uv * f32(coarse_axis)), vec2u(coarse_axis - 1u));
         mark_entry_fast(local_vsm_entry_index(face_idx, LOCAL_VSM_MIP_COUNT - 1u, coarse_xy));

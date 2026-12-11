@@ -4,7 +4,7 @@
  * Production invariant: 0 B GPU allocations and 0 FrameGraph passes when unused.
  * All pipelines and 1x1 fallback textures are lazily created on first ECP v2 invocation.
  */
-import { mat4Invert } from "../core/math/Mat4.js";
+import { mat4Invert, mat4Multiply } from "../core/math/Mat4.js";
 import { decodeVisibilityKey } from "../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../gpu/FinalPixelAbi.js";
 import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
@@ -1247,7 +1247,13 @@ export class EcpAuditReadback {
 
     camera.update();
     const invVP = new Float32Array(16);
-    mat4Invert(invVP, camera.viewProjectionMatrix);
+    if (audit.jitteredProjectionMatrix) {
+      const jitteredVP = new Float32Array(16);
+      mat4Multiply(jitteredVP, audit.jitteredProjectionMatrix, camera.viewMatrix);
+      mat4Invert(invVP, jitteredVP);
+    } else {
+      mat4Invert(invVP, camera.viewProjectionMatrix);
+    }
 
     try {
       for (const ch of requested) {
@@ -1288,7 +1294,10 @@ export class EcpAuditReadback {
         near: camera.near,
         far: camera.far,
         viewMatrix: [...camera.viewMatrix],
-        projectionMatrix: [...camera.projectionMatrix]
+        projectionMatrix: [...camera.projectionMatrix],
+        jitteredProjectionMatrix: audit.jitteredProjectionMatrix
+          ? [...audit.jitteredProjectionMatrix]
+          : undefined
       },
       channels: results
     };

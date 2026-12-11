@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9）、M2 合成层 C1 + C3（§10.10，2026-12-11）完成；下一模块 M3 直接光缺陷 / M4 反射命中光照 + C2
+status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9）、M2 合成层 C1 + C3（§10.10）、M3 直接光与动态阴影缺陷（§10.11，2026-12-11）完成；下一模块 M4 反射命中光照 + C2
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -23,6 +23,13 @@ verifies:
     - engine/src/shaders/gi/gi_screen_probe.ts
     - engine/src/shaders/gi/gi_surface_cache.ts
     - engine/src/shaders/gi/gi_world_sdf.ts
+    - engine/src/render/vsm/LocalVsmDirector.ts
+    - engine/src/render/vsm/VsmAllocatePagesPass.ts
+    - engine/src/render/vsm/VsmSamplingPublicationPass.ts
+    - engine/src/shaders/vsm/vsm_local_sampling.ts
+    - engine/src/shaders/vsm/vsm_local_allocate.ts
+    - engine/src/shaders/vsm/vsm_allocate_pages.ts
+    - engine/src/render/temporal/NativeTaaRuntime.ts
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
     - tools/diagnostics/component-ledger.mjs
@@ -314,7 +321,7 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 | **M0 测试提速**（完成，§10.8） | 合成层 C0（§6：`LightingTerms` 分项 + 编译期诊断输出 + ECP `term_*` 通道，删除 G-Buffer 重建那套公式）；对账改为单帧读分项（不切诊断模式、不关太阳）；每机位开跑前重置 GI 缓存与时域历史；固化快检集；开关约定 | — | 否 | 单机位闭合、画面差 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve +≤ 0.1 ms；同一代码对账连跑两次各项差 ≤ 0.01 |
 | **M1 GI 表面缓存**（完成，§10.9） | §7.1 A：每次多条分层反弹射线、受光 cell 优先、收敛期短窗（对称）；缓存太阳可见度与屏幕 VSM 一致；atrium 能量；北墙窗上檐 1.2–1.3×；`PrevLitHistory` 单测 | M0 | 是 | hall / floor / atrium：`cachevs`（可见度 / 局部光漫反射 / 出射）、`converge`（`tailRise240`）、`cells`；运动探针（占用 / 耗时） | 主厅四机位 **GI 输入**（对账 `giSplit.giInputOverCycles`：探针辐照度 × 反照率 / Cycles）≥ 0.95；收敛：`converge` floor / atrium 在 300 帧内达终值 99% 且 `converged = true`；运动占用与耗时不回退 |
 | **M2 合成层 C1 + C3**（完成，§10.10） | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里）；**合成乘数**（`giSplit.compositionFactor`：材质 AO 贴图 `gi_mat_occ`、ContactAO `gi_contact`、`environment_ibl_diffuse_energy`、清漆 `base_attenuation`，2026-12-10 四机位 0.90–0.95）的对标归 M2 | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；主厅四机位合成乘数对标比 `giSplit.compositionFactor / cyclesColorOverAlbedo` 在 `1.00 ± 0.02` 内（2026-12-11 用户按 AGENTS.md 第 5 条批准将跨模块乘积 `diffInd ≥ 0.9` 拆归为 M2 自身移动的合成乘数对标；corridor / glass 不退化；白炉 T3 PASS） |
-| **M3 直接光缺陷** | Q9 局部光穿墙；Q10 太阳阴影锯齿（S1）；直接路径约 1 ms / 盏的成本（原 R2 剩余） | M0（Q10 不依赖） | 小 | 北墙 ROI 局部光比；`run.mjs pg-l3-sun-shadow-edge`（约 2 min）；计时探针 | `pg-l3-sun-shadow-edge` PASS；北墙局部光 / Cycles 上限（待定，§9）；局部光耗时不回退 |
+| **M3 直接光缺陷**（完成，§10.11） | Q9 局部光穿墙；Q10 太阳阴影锯齿与急甩粗页退化（S1）；动态物体 / 动态光源多灯局部 VSM 0 帧延迟局部失效与静止接收面 TAA 移动阴影解锁；直接路径约 1 ms / 盏的成本（原 R2 剩余） | M0（Q10 不依赖） | 小 | 北墙 ROI 局部光比；`run.mjs pg-l3-sun-shadow-edge`（32 位姿）；`local-vsm` GPU oracle；计时探针 | `pg-l3-sun-shadow-edge` 32/32 PASS；北墙局部光 / Cycles ≤ 1.20（2026-12-11 用户拍板，实测 1.096 / 1.063）；局部光耗时下降不回退；`diag:smoke` 全绿 PASS |
 | **M4 反射命中光照 + C2** | §7.3 A；`specInd` 权重和 = 1，删除「漫反射冒充镜面」 | M1、M2 | 是 | 镜面 / 金属 / 清漆球 ROI；`run.mjs pg-seed-gi-lab --poses t1-specular,t1-specular-floor`（S2） | S2 两位姿 PASS；主厅 specInd 下限（待定，§9） |
 | **V3 大考** | §8.1 V3 | M1–M4 | — | — | gi-lab 台账无新增缺陷，S3–S5 较基线（`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`）改善；6 机位对账达到各模块退出条件；性能同账无未解释回退 |
 | M5 屏幕追踪合并（§7.4） | 大考后 | V3 | 否（应接近） | 计时、单机位分项 | 耗时下降、对账不变 |
@@ -348,8 +355,8 @@ M0 实测（§10.8）：6 机位对账约 14 min（每机位约 113 s，其中�
 | --- | --- |
 | R0 归因 | 完成（§10） |
 | R1 合成层 C0 | M0 |
-| R2 局部光少光路径 | R2a 完成（§10.4）；剩余并入 M3 |
-| R3 Q9 穿墙、C1 | Q9 → M3；C1 → M2（完成，§10.10） |
+| R2 局部光少光路径 | R2a 完成（§10.4）；剩余并入 M3（完成，§10.11） |
+| R3 Q9 穿墙、C1 | Q9 → M3（完成，§10.11）；C1 → M2（完成，§10.10） |
 | R4 表面缓存更新模型 | R4a 完成（§10.7）；M1 完成（§10.9） |
 | R5 反射命中光照 + C2 | M4 |
 | R6 C3 | M2（完成，§10.10） |
@@ -366,7 +373,7 @@ M0 实测（§10.8）：6 机位对账约 14 min（每机位约 113 s，其中�
 2. M1 按 §7.1 A 做（建议）；远场辐亮度缓存等 M1 的残差出来再定。
 3. 局部光 §7.2：R2a 已证明 A 有效，建议定为 A；B 留给 > 8 盏光的场景，本场景不需要。
 4. 反射 §7.3 A（建议）还是 B。
-5. 新增验收数值（AGENTS.md 第 4 条，验收参数需你定）：M3 北墙局部光 / Cycles 上限（建议 ≤ 1.2）；M4 主厅 specInd 下限（建议 ≥ 0.85）。
+5. 新增验收数值（AGENTS.md 第 4 条，验收参数需你定）：M3 北墙局部光 / Cycles 上限 ≤ 1.2（2026-12-11 已拍板并完成，§10.11）；M4 主厅 specInd 下限（建议 ≥ 0.85）。
 6. M5 / M6 是大考后接着做，还是推到下一张卡。
 
 ## 10. R0 归因结果（2026-12-10，用户批准总体判断后执行）
@@ -573,6 +580,24 @@ specInd 的跑间差不是工具噪声：同一次运行中逐帧变化 ≤ 0.3%
 | 主厅四机位合成乘数对标 `compositionFactor / cyclesColorOverAlbedo ∈ [0.98, 1.02]`（`.local/diagnostics/ledger-20261211-073945/`，`poseSettle = 600`） | `hall` `0.9412 / 0.9381` = **1.0033**（`diffInd` `1.0145 → 1.0387`）、`floor` `0.9710 / 0.9678` = **1.0033**（`diffInd` `1.1065 → 1.1607`）、`shafts` `0.9616 / 0.9553` = **1.0066**（`diffInd` `0.9195 → 0.9622`）、`atrium` `0.9432 / 0.9461` = **0.9970**（`diffInd` `0.8559 → 0.8814`，剩余 `-1.9%` 来自 M1 对称 GI 辐照度 `0.8842`，留待 V3 复核）✅ |
 | `corridor` / `glass` 不退化 & 合成耗时不回退 | V1 `terms` 同口径 A/B（`settle = 600`）：`corridor` `local +2.41%`、`diffInd +6.08%`、`emit 0.00%`，`glass` `local +1.38%`、`diffInd +4.34%`、`emit 0.00%`；`hall` DeferredResolve `p50` **1.644 ms**（M1 `1.708 ms`）✅ |
 | V0 静态 / 单测 & V2 `diag:smoke`（`<= 300 s`） | `typecheck` 0、`build:test` 0、Naga `50/50` 变体全过、相关单测全过、`check-docs` PASS；`diag:smoke` **219.2 s**（`pg-t3-white-furnace` 白炉能量守恒与 `redwall@f15-settled` PASS，无新增回归）✅ |
+
+### 10.11 M3 直接光与动态阴影缺陷落地与验收结果（2026-12-11）
+
+详细过程见[工作线日志](../workstreams/gi-lab-full-test-log.md)。核心落地项（共新增 5 个 `revert.*` 归因回退开关：`revert.direct-local-vsm-normal-bias`、`revert.direct-local-pcss-umbra`、`revert.vsm-requested-dirty-priority`、`revert.vsm-local-dynamic-invalidation`、`revert.taa-shadow-shift-unlock`）：
+
+1. **Q9 局部光穿墙抑制（`vsm_local_sampling.ts`、`native_local_lighting.ts`、`opaque_deferred_lighting.ts`，开关 `revert.direct-local-vsm-normal-bias`）**：原局部光 VSM 法线偏移按固定 `world_texel * bias_scale` 推离接收面，掠射或背光墙根处偏移矢量穿入 `0.15–0.22 m` 薄墙受光侧。改为 Holbert $\sin\theta$ 斜率缩放 `bias_world = world_texel * bias_scale * (0.35 + 0.85 * sqrt(max(1 - ndl^2, 0)))` 叠加强度受控的沿光程 `0.35 * world_texel` 偏移，`Hall north wall low` 局部光 / Cycles 由 M2 的 `1.483×`（`floor`）/ `1.341×`（`shafts`）压至 **`1.096×` / `1.063×`**（远低于 `<= 1.20` 门限）。
+2. **局部光少光直接路径成本削减（`vsm_local_sampling.ts`、`opaque_deferred_lighting.ts`，开关 `revert.direct-local-pcss-umbra`）**：局部光软阴影 PCSS 阻塞搜索加入中心纹素验证与本影包络提前退出（`blocker_count >= 3.5` 且中心深度被遮挡时跳过后续 4 次硬件比较采样），并将 `deferred_rt0.a` 与 `ao_visibility` 推迟至确认存在有效直射光或首盏未全遮挡局部光时按需读取；同口径 1080p A/B 实测 `Opaque deferred/local lights & VSM` 在 `hall` / `floor` / `shafts` 分别下降 **`3.562 → 3.222 ms`（`-9.5%`）**、**`4.082 → 3.590 ms`（`-12.1%`）**、**`4.630 → 4.271 ms`（`-7.8%`）**。
+3. **Q10 / S1 太阳阴影靶场校准与动态遮挡急甩粗页退化根治（`EcpAuditReadback.ts`、`RendererCore.ts`、`ViewRenderState.ts`、`surface.mjs`、`t0-analytic-shadow.mjs`、`vsm_allocate_pages.ts`、`vsm_caster_invalidation.ts`、`vsm_receiver_demand.ts`、`vsm_sampling_publication.ts`、`VsmSamplingPublicationPass.ts`，开关 `revert.vsm-requested-dirty-priority`）**：
+   - 补齐 `inspectAuditProducts()` 的预 TAA 抖动投影矩阵 `jitteredProjectionMatrix` 用于深度反投影（消除斜向地面 `0.5–1.5 mm` 地下偏移造成的 `370,748 px` 伪自遮挡，同时保持 T1 Cycles 非抖动相机矩阵零缓存失效），并将 T0 解析射线起点偏移校准至 `depth32float` 量纲（`1e-4 + 2e-5 * dist`），`pg-l3-sun-shadow-edge` **32/32 位姿全部 `PASS`**。
+   - 方向光 VSM `publish_dirty` 升级为 6 级调度（Tier 0 粗页 → Tier 1 请求态未提交新页 `reserved_0 == 0` → Tier 2 请求态跨帧等待页 `dirty_since < frameSerial` 及近距 `clip <= 2` → Tier 3 当帧重标脏请求页 → Tier 4 屏外积压 → Tier 5 分离态动态页），跳过空粗页请求，并对未发生全局 `depth_range` 扩张且当帧未进入清除队列（`(flags & 4u) == 0`）的已提交页保留 1 帧精细采样，彻底消除 `gi-lab` `s-redwall-gate@f15` 急甩时的 `24.87%` 粗页退化（`coarse: 0.24872 → 0`、`leakMaxComponentPx: 5010 → 0`、`jagTileMaxPx: 1.16 → 0.429`、`smearMaxComponentPx: 71067 → 28`）。
+4. **动态物体 / 动态光源复杂多灯局部 VSM 与静止接收面 TAA 解锁（`RendererCore.ts`、`LocalVsmDirector.ts`、`LocalVsmResources.ts`、`LocalVsmPass.ts`、`vsm_local_allocate.ts`、`vsm_local_demand.ts`、`NativeTaaRuntime.ts`，开关 `revert.vsm-local-dynamic-invalidation`、`revert.taa-shadow-shift-unlock`）**：将 `encodeFields()` 与 `casterRevision++` 前移至 `LocalVsmDirector.prepare()` 之前实现 **0 帧延迟**响应；GPU 侧 `collect_caster_damages` + `aabb_overlaps_face_tile` 仅失效重叠面片并对未触及静态槽位原地推进版本号（稳态 0 原子访存），动态帧启用 `±4.5` 纹素边界膨胀与 `mip 3/4` 粗页预热，ReSTIR Mode B 动态光源限制 `M <= 4`；1.0x TAA 与 TSR 在 `static_lock` 路径检测 `hull_outside` 解锁静止接收面上的移动阴影残影。
+
+| 退出条件（1920×1080） | 实测结果 |
+| --- | --- |
+| `pg-l3-sun-shadow-edge` 全量（`.local/diagnostics/pg-l3-sun-shadow-edge-20261211-104817/`） | **32 / 32 位姿全部 `PASS`**（含 8 个高速扫掠/静止位姿；`jagTileMaxPx <= 0.791 <= 1.0`、`offsetAbsP99Px <= 1 <= 2.5`、`leakMaxComponentPx = 0`）✅ |
+| 北墙局部光穿墙 `Hall north wall low` `local` / Cycles `<= 1.20`（`.local/diagnostics/ledger-20261211-122058/`，`poseSettle = 600`） | `floor` **`1.096×`**（M2 `1.483×`，R0 `8.6×`）、`shafts` **`1.063×`**（M2 `1.341×`，R0 `7.3×`），闭合 `0.999995–1.000156 <= 0.1%`，其余 5 机位分项零退化 ✅ |
+| 局部光直接路径耗时不回退（1080p 24 帧同口径 A/B） | `Opaque deferred/local lights & VSM`：`hall` **`3.562 → 3.222 ms`（`-9.5%`）**、`floor` **`4.082 → 3.590 ms`（`-12.1%`）**、`shafts` **`4.630 → 4.271 ms`（`-7.8%`）** ✅ |
+| 动态物体多灯 `local-vsm` GPU Oracle & V2 `npm run diag:smoke`（`<= 300 s`） | `local-vsm` **PASS**（8 灯移物 0 帧延迟局部失效 `256` 页 / 保活 `349` 页，1080p 稳态 **`0.2968 ms <= 0.35 ms`**、动态 **`0.7974 ms <= 1.40 ms`**）；`diag:smoke` **全绿 PASS**（`pg-seed-gi-lab`、`pg-l3-sun-shadow-edge`、`pg-t3-white-furnace` 三用例全 PASS，耗时 **`217.7 s <= 300 s`**）✅ |
 
 ## 附录 A · 分量对账结果（2026-12-10，`.local/diagnostics/ledger-20261210-022920/`）
 

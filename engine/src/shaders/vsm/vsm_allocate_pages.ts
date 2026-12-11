@@ -46,6 +46,7 @@ struct Candidates {
 @group(0) @binding(10) var<storage, read_write> scan: array<vec4u>;
 @group(0) @binding(12) var<storage, read_write> indirect: array<u32>;
 var<workgroup> prefix: array<vec4u, 64>;
+var<workgroup> prefix_extra: array<vec2u, 64>;
 var<workgroup> oldest_slot: u32;
 
 fn scan_lanes(lane: u32, value: vec4u) -> vec4u {
@@ -61,6 +62,20 @@ fn scan_lanes(lane: u32, value: vec4u) -> vec4u {
     workgroupBarrier();
   }
   return prefix[lane] - value;
+}
+fn scan_lanes_extra(lane: u32, value: vec2u) -> vec2u {
+  prefix_extra[lane] = value;
+  workgroupBarrier();
+  for (var stride = 1u; stride < 64u; stride *= 2u) {
+    var prior = vec2u(0u);
+    if (lane >= stride) {
+      prior = prefix_extra[lane - stride];
+    }
+    workgroupBarrier();
+    prefix_extra[lane] += prior;
+    workgroupBarrier();
+  }
+  return prefix_extra[lane] - value;
 }
 fn is_requested(page: u32) -> bool {
   return page < constants.dimensions.z && (requested[page / 32u] & (1u << (page % 32u))) != 0u;
@@ -220,10 +235,25 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
     flags, constants.control.x, slot, 0u, constants.dimensions.w);
   atomicStore(&content[1], 1u);
 }
+// M3 6-tier dirty scheduling (2026-12-11, fixes s-redwall-gate@f15 24.87% coarse fallback):
+//   In scenes with large moving casters (e.g. gi-lab 4.16x4.16 m skylight shutter + movingBox with
+//   clipExtentScale = 0.25 -> baseExtent = 1.0 m), caster motion re-dirties ~375 requested fine pages
+//   every frame (> dirtyPageBudget = 256). Placing re-dirtied already-committed (reserved_0 > 0) near
+//   pages ahead of newly uncovered never-committed (reserved_0 == 0) camera-whip pages starved newly
+//   whipped Clip 4..5 pages for the entire sweep, and ascending-slot scanning starved high-slot dynamic
+//   pages across frames.
+//   Tiers:
+//     0: coarse mip-5 pages
+//     1: requested & never-yet-committed (reserved_0 == 0) fine pages -> 0-frame commit on camera whips
+//     2: requested & aged (dirty_since < frameSerial, >= 1 frame old) OR ultra-near (clip <= 2) fine pages
+//        -> strict <= 1-frame refresh bound across all dynamic caster slots without ascending-slot starvation
+//     3: requested & same-frame re-dirtied fine pages
+//     4: !is_requested off-screen dirty backlog (served after all requested tiers + 1-slot oldest fairness)
+//     5: separated-mode WPO dynamic-only pages
 fn dirty_tier(slot: u32) -> u32 {
   let slot_meta = metas[slot];
   if (slot_meta.virtual_page >= constants.dimensions.z) {
-    return 4u;
+    return 6u;
   }
   let entry = pages[slot_meta.virtual_page];
   let is_dirty = (entry.flags & 11u) == 11u && entry.generation == constants.control.x &&
@@ -231,27 +261,29 @@ fn dirty_tier(slot: u32) -> u32 {
     entry.slot_y * constants.dimensions.y + entry.slot_x == slot && slot_meta.generation == constants.control.x &&
     (slot_meta.flags & 11u) == 11u && slot_meta.owner == slot && slot_meta.mip == entry.mip;
   if (!is_dirty) {
-    return 4u;
+    return 6u;
   }
-  // Tier 3: dynamic-only page (staticAtlasDepth already cached, 0 static geometry
-  // cost). Uses the expanded separated-mode dynamic budget above static_budget.
   if ((entry.flags & 32u) != 0u) {
-    return 3u;
+    return 5u;
   }
-  // Restore valid coarse fallback first, then prioritize near-camera requested clips (clip <= 3)
-  // ahead of far-clip & backlog pages so foreground shadows converge within 1-2 frames after whips.
   if (slot < constants.identity.z) {
     return 0u;
   }
   if (is_requested(slot_meta.virtual_page)) {
     let coord = vsm_page_entry_coordinates(slot_meta.virtual_page, constants.dimensions.x);
-    if (coord.x <= 3u) {
+    if ((constants.control.w & 0x80000000u) != 0u) {
+      return select(4u, 1u, coord.x <= 3u);
+    }
+    if (entry.reserved_0 == 0u) {
       return 1u;
     }
-    return 2u;
+    let aged = slot_meta.dirty_since != 0u && slot_meta.dirty_since < constants.dimensions.w;
+    if (aged || coord.x <= 2u) {
+      return 2u;
+    }
+    return 3u;
   }
-  // Tier 2: far requested & unrequested dirty (backlog draining)
-  return 2u;
+  return 4u;
 }
 @compute @workgroup_size(64)
 fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
@@ -272,7 +304,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       let slot = word * 32u + bit;
       if (slot >= constants.control.z) { continue; }
 
-      if (dirty_tier(slot) >= 4u) {
+      if (dirty_tier(slot) >= 6u) {
         continue;
       }
       let age = metas[slot].dirty_since;
@@ -299,7 +331,8 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   let oldest_selected = workgroupUniformLoad(&oldest_slot);
   let reserved = select(0u, 1u, oldest_selected != 0xffffffffu);
 
-  var counts = vec4u(0u);
+  var counts03 = vec4u(0u);
+  var counts45 = vec2u(0u);
   for (var word = begin; word < end; word++) {
     var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
     while (dirty_bits != 0u) {
@@ -309,15 +342,23 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       if (slot >= constants.control.z) { continue; }
 
       let tier = dirty_tier(slot);
-      if (tier < 4u && slot != oldest_selected) {
-        counts[tier]++;
+      if (tier < 6u && slot != oldest_selected) {
+        if (tier < 4u) {
+          counts03[tier]++;
+        } else if (tier == 4u) {
+          counts45.x++;
+        } else {
+          counts45.y++;
+        }
       }
     }
   }
 
-  let base = scan_lanes(lane, counts);
-  let total = prefix[63];
-  let total_dirty = total.x + total.y + total.z + total.w + reserved;
+  let base03 = scan_lanes(lane, counts03);
+  let total03 = prefix[63];
+  let base45 = scan_lanes_extra(lane, counts45);
+  let total45 = prefix_extra[63];
+  let total_dirty = total03.x + total03.y + total03.z + total03.w + total45.x + total45.y + reserved;
 
   // Low 16 bits = static-dirty cap; high 16 bits (when nonzero) = total cap in
   // separated static/dynamic mode so dynamic-only pages never starve while
@@ -325,20 +366,26 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   let packed_budget = constants.identity.w;
   let packed_total = packed_budget >> 16u;
   let raw_static = select(packed_budget, packed_budget & 0xffffu, packed_total != 0u);
-  let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 3u;
+  let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 5u;
   let static_reserved = select(reserved, 0u, oldest_is_dynamic);
   // V2-W3 Frame-0 Coarse Floor: allow Tier-0 coarse fallback pages to burst up to the allocated
   // raster pageCapacity (total_budget) without ever overflowing VsmGeometryRaster.pageCapacity.
   let base_static_budget = min(select(raw_static, constants.control.z, raw_static == 0u), constants.control.z);
   let total_budget = min(select(base_static_budget, max(base_static_budget, packed_total), packed_total != 0u), constants.control.z);
-  let static_budget = min(max(base_static_budget, total.x + static_reserved), total_budget);
+  let static_budget = min(max(base_static_budget, total03.x + static_reserved), total_budget);
   let static_rem = static_budget - min(static_budget, static_reserved);
-  let take0 = min(total.x, static_rem);
-  let take1 = min(total.y, static_rem - take0);
-  let take2 = min(total.z, static_rem - take0 - take1);
-  let total_used = reserved + take0 + take1 + take2;
-  let take3 = min(total.w, total_budget - min(total_budget, total_used));
-  let total_selected = total_used + take3;
+  let take0 = min(total03.x, static_rem);
+  let rem1 = static_rem - take0;
+  let take1 = min(total03.y, rem1);
+  let rem2 = rem1 - take1;
+  let take2 = min(total03.z, rem2);
+  let rem3 = rem2 - take2;
+  let take3 = min(total03.w, rem3);
+  let rem4 = rem3 - take3;
+  let take4 = min(total45.x, rem4);
+  let total_used = reserved + take0 + take1 + take2 + take3 + take4;
+  let take5 = min(total45.y, total_budget - min(total_budget, total_used));
+  let total_selected = total_used + take5;
 
   if (lane == 63u) {
     allocation.attempted = total_dirty;
@@ -351,10 +398,17 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
     atomicStore(&telemetry[7], total_dirty - total_selected);
   }
 
-  var at0 = reserved + base.x;
-  var at1 = reserved + take0 + base.y;
-  var at2 = reserved + take0 + take1 + base.z;
-  var at3 = reserved + take0 + take1 + take2 + base.w;
+  let lim0 = reserved + take0;
+  let lim1 = lim0 + take1;
+  let lim2 = lim1 + take2;
+  let lim3 = lim2 + take3;
+  let lim4 = lim3 + take4;
+  var at0 = reserved + base03.x;
+  var at1 = lim0 + base03.y;
+  var at2 = lim1 + base03.z;
+  var at3 = lim2 + base03.w;
+  var at4 = lim3 + base45.x;
+  var at5 = lim4 + base45.y;
 
   for (var word = begin; word < end; word++) {
     var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
@@ -366,7 +420,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
 
       let tier = dirty_tier(slot);
       let slot_meta = metas[slot];
-      if (tier >= 4u) {
+      if (tier >= 6u) {
         atomicAnd(&descriptor_mutations[dirty_word_offset() + slot / 32u], ~(1u << (slot % 32u)));
         if ((slot_meta.flags & 4u) != 0u) {
           metas[slot].flags = slot_meta.flags & ~4u;
@@ -376,21 +430,29 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       var entry = pages[slot_meta.virtual_page];
       var selected = slot == oldest_selected;
       var at = 0u;
-      if (!selected && tier == 0u && at0 < reserved + take0) {
+      if (!selected && tier == 0u && at0 < lim0) {
         at = at0;
         at0++;
         selected = true;
-      } else if (!selected && tier == 1u && at1 < reserved + take0 + take1) {
+      } else if (!selected && tier == 1u && at1 < lim1) {
         at = at1;
         at1++;
         selected = true;
-      } else if (!selected && tier == 2u && at2 < reserved + take0 + take1 + take2) {
+      } else if (!selected && tier == 2u && at2 < lim2) {
         at = at2;
         at2++;
         selected = true;
-      } else if (!selected && tier == 3u && at3 < total_selected) {
+      } else if (!selected && tier == 3u && at3 < lim3) {
         at = at3;
         at3++;
+        selected = true;
+      } else if (!selected && tier == 4u && at4 < lim4) {
+        at = at4;
+        at4++;
+        selected = true;
+      } else if (!selected && tier == 5u && at5 < total_selected) {
+        at = at5;
+        at5++;
         selected = true;
       }
       if (slot_meta.dirty_since == 0u) {

@@ -34,16 +34,22 @@ export type LocalVsmBufferKey =
   | "indirectArgs"
   | "cullIndirect"
   | "drawItems"
-  | "diagnostics";
+  | "diagnostics"
+  | "casterSnapshots"
+  | "casterDamages";
 
 export const LOCAL_VSM_INDIRECT_BYTES = 256;
 /** Header of dirtyPages buffer: dirtyCount, staticDirtyCount, dynamicOnlyCount, overflowCount. */
 export const LOCAL_VSM_DIRTY_HEADER_BYTES = 16;
+export const LOCAL_VSM_CASTER_SNAPSHOT_STRIDE_BYTES = 32;
+export const LOCAL_VSM_MAX_CASTER_DAMAGES = 512;
+export const LOCAL_VSM_CASTER_DAMAGES_BYTES = 16 + LOCAL_VSM_MAX_CASTER_DAMAGES * 64;
 
 export class LocalVsmResources {
   private readonly buffers = new Map<LocalVsmBufferKey, GPUBuffer>();
-  private readonly handles: ResourceHandle[] = [];
+  private readonly handles = new Map<LocalVsmBufferKey, ResourceHandle>();
   private allocatedSlots = 0;
+  private casterSnapshotCapacity = 0;
   private destroyed = false;
 
   constructor(
@@ -155,6 +161,59 @@ export class LocalVsmResources {
       LOCAL_VSM_DIAGNOSTICS_BYTES,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
+    this.create(
+      "casterDamages",
+      LOCAL_VSM_CASTER_DAMAGES_BYTES,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    this.casterSnapshotCapacity = 256;
+    this.create(
+      "casterSnapshots",
+      this.casterSnapshotCapacity * LOCAL_VSM_CASTER_SNAPSHOT_STRIDE_BYTES,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+  }
+
+  /**
+   * Ensure `casterSnapshots` holds at least `requiredInstances` records.
+   * Returns `true` when the buffer was freshly reallocated (caller must re-seed snapshots).
+   */
+  ensureCasterCapacity(
+    requiredInstances: number,
+    retireOld?: (buffer: GPUBuffer) => void
+  ): boolean {
+    if (this.destroyed || this.buffers.size === 0) {
+      return false;
+    }
+    const needed = Math.max(1, requiredInstances);
+    if (needed <= this.casterSnapshotCapacity && this.buffers.has("casterSnapshots")) {
+      return false;
+    }
+    let nextCap = Math.max(256, this.casterSnapshotCapacity);
+    while (nextCap < needed) {
+      nextCap *= 2;
+    }
+    const oldBuf = this.buffers.get("casterSnapshots");
+    const oldHandle = this.handles.get("casterSnapshots");
+    if (oldHandle) {
+      this.accounting?.destroyed(oldHandle);
+      this.handles.delete("casterSnapshots");
+    }
+    if (oldBuf) {
+      this.buffers.delete("casterSnapshots");
+      if (retireOld) {
+        retireOld(oldBuf);
+      } else {
+        oldBuf.destroy();
+      }
+    }
+    this.casterSnapshotCapacity = nextCap;
+    this.create(
+      "casterSnapshots",
+      nextCap * LOCAL_VSM_CASTER_SNAPSHOT_STRIDE_BYTES,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    return true;
   }
 
   getBuffer(key: LocalVsmBufferKey): GPUBuffer {
@@ -167,15 +226,16 @@ export class LocalVsmResources {
 
   /** Release all Local VSM buffers back to 0 B when local shadows become inactive (A5). */
   releaseBuffers(): void {
-    for (const handle of this.handles) {
+    for (const handle of this.handles.values()) {
       this.accounting?.destroyed(handle);
     }
-    this.handles.length = 0;
+    this.handles.clear();
     for (const buffer of this.buffers.values()) {
       buffer.destroy();
     }
     this.buffers.clear();
     this.allocatedSlots = 0;
+    this.casterSnapshotCapacity = 0;
   }
 
   destroy(): void {
@@ -192,7 +252,8 @@ export class LocalVsmResources {
     });
     this.buffers.set(key, buffer);
     if (this.accounting) {
-      this.handles.push(
+      this.handles.set(
+        key,
         this.accounting.created(
           {
             owner: "LocalVsmResources",

@@ -72,11 +72,14 @@ export function nativeLocalLighting(
 fn native_local_accumulate(
   tuple: u32,
   pixel_u: vec2u,
+  dims: vec2u,
+  reverse_z: f32,
   rt2: vec2u,
   world_pos: vec3f,
   mapped_normal: vec3f,
   view_dir: vec3f,
-  occ_packed: vec2u,
+  occ_ready: ptr<function, bool>,
+  occ_packed: ptr<function, vec2u>,
   ltc_ctx: ptr<function, LtcPixelContext>,
   reflected: ptr<function, ReflectedLight>
 ) {
@@ -161,6 +164,12 @@ fn native_local_accumulate(
   if (shadow <= 0.0) {
     return;
   }
+  if (!(*occ_ready)) {
+    let mat_occ = textureLoad(deferred_rt0, vec2i(pixel_u), 0).a;
+    *occ_packed = deferred_surface_occlusion_packed(pixel_u, dims, reverse_z, mapped_normal, mat_occ);
+    *occ_ready = true;
+  }
+  let occ_val = *occ_packed;
 
   // Phase 2: Prepare compact LtcPixelContext BEFORE loading rect light fields so
   // StandardMaterial and RectAreaLight payloads never overlap in registers.
@@ -187,7 +196,7 @@ fn native_local_accumulate(
       range_window = w * w;
     }
     let to_closest_dir = select(-source.direction, to_closest_vec * inv_dist, dist2 > 1.0e-10);
-    let visibility = native_light_visibility(shadow, deferred_micro_visibility_packed(to_closest_dir, occ_packed, mapped_normal));
+    let visibility = native_light_visibility(shadow, deferred_micro_visibility_packed(to_closest_dir, occ_val, mapped_normal));
     let eff_radiance = source.color * (visibility * range_window);
     let ctx = *ltc_ctx;
 
@@ -248,7 +257,7 @@ fn native_local_accumulate(
     } else {
       incident = get_spot_light_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos);
     }
-    incident.color *= native_light_visibility(shadow, deferred_micro_visibility_packed(incident.direction, occ_packed, mapped_normal));
+    incident.color *= native_light_visibility(shadow, deferred_micro_visibility_packed(incident.direction, occ_val, mapped_normal));
     let surf_ps = deferred_surface_unpack_local(pixel_u, rt2);
     let geom_ps = SurfaceGeometry(mapped_normal, surf_ps.geometry_normal, world_pos, view_dir);
     re_direct_physical(incident, geom_ps, surf_ps.material, reflected);
@@ -257,16 +266,22 @@ fn native_local_accumulate(
 
 fn shade_standard_material_direct(
   pixel_u: vec2u,
+  dims: vec2u,
+  reverse_z: f32,
   rt2: vec2u,
   world_pos: vec3f,
   mapped_normal: vec3f,
   view_dir: vec3f,
-  view_depth: f32,
-  occ_packed: vec2u
+  view_depth: f32
 ) -> vec3f {
   var reflected: ReflectedLight;
+  var occ_ready = false;
+  var occ_packed = vec2u(0u);
   var directional_mask = directional_lights_iteration_mask(&node);
   if (directional_mask != 0u) {
+    let mat_occ = textureLoad(deferred_rt0, vec2i(pixel_u), 0).a;
+    occ_packed = deferred_surface_occlusion_packed(pixel_u, dims, reverse_z, mapped_normal, mat_occ);
+    occ_ready = true;
     let surf_d = deferred_surface_unpack_local(pixel_u, rt2);
     let geom_d = SurfaceGeometry(mapped_normal, surf_d.geometry_normal, world_pos, view_dir);
     while directional_mask != 0u {
@@ -300,7 +315,7 @@ fn shade_standard_material_direct(
   let total_local = list_cnt0 + list_cnt1;
   for (var i = 0u; i < total_local; i++) {
     let idx = select(list_off1 + (i - list_cnt0), list_off0 + i, i < list_cnt0);
-    native_local_accumulate(local_data.ids[idx], pixel_u, rt2, world_pos, mapped_normal, view_dir, occ_packed, &ltc_ctx, &reflected);
+    native_local_accumulate(local_data.ids[idx], pixel_u, dims, reverse_z, rt2, world_pos, mapped_normal, view_dir, &occ_ready, &occ_packed, &ltc_ctx, &reflected);
   }
   return reflected.diffuse + reflected.specular;
 }`

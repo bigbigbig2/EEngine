@@ -43,7 +43,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   // M2 composition layer C1 + C3 (2026-12-11: single occlusion, single-source diffInd, dielectric diffuse energy)
   "revert.comp-single-ao",
   "revert.comp-single-diff",
-  "revert.comp-dielectric-energy"
+  "revert.comp-dielectric-energy",
+  // M3 direct lighting & dynamic shadow defects (2026-12-11: Q9/Q10/S1, PCSS umbra cost, dynamic object/light VSM & TAA unlock)
+  "revert.direct-local-vsm-normal-bias",
+  "revert.direct-local-pcss-umbra",
+  "revert.vsm-requested-dirty-priority",
+  "revert.vsm-local-dynamic-invalidation",
+  "revert.taa-shadow-shift-unlock"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

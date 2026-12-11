@@ -398,6 +398,9 @@ fn mark_coarse(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let entry = vsm_world_page_entry_index(level, 5u, world, pages);
+  if (!receiver_page_may_filter(entry)) {
+    return;
+  }
   mark_requested_page(entry);
 }
 

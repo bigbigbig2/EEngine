@@ -1,4 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import type { VsmResources } from "./VsmResources.js";
 import { VSM_MAX_CLIP_LEVELS, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -30,13 +31,24 @@ export function vsmSamplingDescriptorCount(pages: number, levels: number): numbe
  * CPU initialization bookkeeping advances only on submit, never on abort. */
 export class VsmSamplingPublicationPass {
   async preparePipelines(): Promise<void> {
-    await Promise.all([this.pipeline.prepare(), this.initialize.prepare(), this.refresh.prepare(), this.finish.prepare()]);
+    await Promise.all([
+      this.pipeline.prepare(),
+      this.legacyPipeline.prepare(),
+      this.initialize.prepare(),
+      this.legacyInitialize.prepare(),
+      this.refresh.prepare(),
+      this.legacyRefresh.prepare(),
+      this.finish.prepare()
+    ]);
   }
 
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
+  private readonly legacyPipeline: PreparedComputePipeline;
   private readonly initialize: PreparedComputePipeline;
+  private readonly legacyInitialize: PreparedComputePipeline;
   private readonly refresh: PreparedComputePipeline;
+  private readonly legacyRefresh: PreparedComputePipeline;
   private readonly finish: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
   private destroyed = false;
@@ -66,14 +78,28 @@ export class VsmSamplingPublicationPass {
     });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
     const module = device.createShaderModule({ code: VSM_SAMPLING_PUBLICATION_WGSL });
+    this.legacyPipeline = new PreparedComputePipeline(device, {
+      label: "VSM/sampling descriptor publication (legacy dirty)",
+      layout,
+      compute: { module, entryPoint: "main", constants: { retain_committed_dirty: 0 } }
+    });
     this.initialize = new PreparedComputePipeline(device, {
       label: "VSM/initialize persistent descriptors",
       layout,
       compute: { module, entryPoint: "main", constants: { initialize: 1 } }
     });
+    this.legacyInitialize = new PreparedComputePipeline(device, {
+      label: "VSM/initialize persistent descriptors (legacy dirty)",
+      layout,
+      compute: { module, entryPoint: "main", constants: { initialize: 1, retain_committed_dirty: 0 } }
+    });
     this.refresh = new PreparedComputePipeline(device, {
       label: "VSM/refresh spatial descriptor flags", layout,
       compute: { module, entryPoint: "main", constants: { refresh_spatial: 1 } }
+    });
+    this.legacyRefresh = new PreparedComputePipeline(device, {
+      label: "VSM/refresh spatial descriptor flags (legacy dirty)", layout,
+      compute: { module, entryPoint: "main", constants: { refresh_spatial: 1, retain_committed_dirty: 0 } }
     });
     this.finish = new PreparedComputePipeline(device, {
       label: "VSM/finish descriptor initialization",
@@ -152,16 +178,17 @@ export class VsmSamplingPublicationPass {
       const descriptorBuffer = resources.get(output) as GPUBuffer;
       const epoch = data.resources.samplingDescriptorEpoch;
       const initialize = this.initializedEpochs.get(descriptorBuffer) !== epoch;
+      const legacyDirty = captureAmortizationOff("revert.vsm-requested-dirty-priority");
       if (initialize) {
-        pass.setPipeline(this.initialize.requirePrepared());
+        pass.setPipeline((legacyDirty ? this.legacyInitialize : this.initialize).requirePrepared());
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(groups);
       } else if (data.resources.spatialUpdated(context.encoder as GPUCommandContext)) {
-        pass.setPipeline(this.refresh.requirePrepared());
+        pass.setPipeline((legacyDirty ? this.legacyRefresh : this.refresh).requirePrepared());
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(groups);
       }
-      pass.setPipeline(this.pipeline.requirePrepared());
+      pass.setPipeline((legacyDirty ? this.legacyPipeline : this.pipeline).requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(Math.ceil(count / 32) / 64));
       if (initialize) {

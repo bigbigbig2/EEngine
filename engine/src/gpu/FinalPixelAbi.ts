@@ -379,6 +379,7 @@ export interface LocalVsmDirectorySegment {
   readonly slotStride: number;
   readonly border: number;
   readonly temporalPhase: number;
+  readonly flags?: number;
 }
 
 export interface FinalPixelLightingDirectoryPlan {
@@ -459,7 +460,10 @@ export function planFinalPixelLightingDirectory(
       : 0;
   const packedFilter =
     localShadow && localShadowFaceCount > 0
-      ? ((localShadow.border & 0xff) | ((localShadow.temporalPhase & 0xff) << 8)) >>> 0
+      ? ((localShadow.border & 0xff) |
+          ((localShadow.temporalPhase & 0xff) << 8) |
+          (((localShadow.flags ?? 0) & 0xffff) << 16)) >>>
+        0
       : 0;
   return Object.freeze({
     lookupCount,

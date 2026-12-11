@@ -325,9 +325,148 @@ test("Sun VSM partitionEpoch transitions bump projectionEpoch atomically across 
   );
   const projWords = new Uint32Array(vsmProjectionMod.packVsmProjection(fakeFrame));
   assert.equal(allocWords[8], s3.projectionEpoch, "VsmAllocatePagesPass must write frame.projectionEpoch");
-  assert.equal(
-    projWords[vsmProjectionAbi.VSM_IDENTITY_BYTE_OFFSET / 4],
-    allocWords[8],
-    "VsmProjection identity.x must match VsmAllocatePagesPass identity.x when partitionEpoch > 0"
+    assert.equal(
+      projWords[vsmProjectionAbi.VSM_IDENTITY_BYTE_OFFSET / 4],
+      allocWords[8],
+      "VsmProjection identity.x must match VsmAllocatePagesPass identity.x when partitionEpoch > 0"
+    );
+});
+
+test("M3 Local/Sun VSM dynamic invalidation, 6-tier requested dirty priority, Holbert bias, and revert switches", async () => {
+  const captureOverrides = await import("../../.test-dist/devtools/CaptureOverrides.js");
+  const { VSM_ALLOCATE_PAGES_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_allocate_pages.js");
+  const { VSM_RECEIVER_DEMAND_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_receiver_demand.js");
+  const { VSM_LOCAL_ALLOCATE_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_local_allocate.js");
+  const { VSM_LOCAL_DEMAND_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_local_demand.js");
+  const { VSM_LOCAL_SAMPLING_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_local_sampling.js");
+
+  const m3Switches = [
+    "revert.direct-local-vsm-normal-bias",
+    "revert.direct-local-pcss-umbra",
+    "revert.vsm-requested-dirty-priority",
+    "revert.vsm-local-dynamic-invalidation",
+    "revert.taa-shadow-shift-unlock"
+  ];
+  for (const sw of m3Switches) {
+    assert.ok(captureOverrides.CAPTURE_OVERRIDE_IDS.includes(sw), `Missing CaptureOverrides switch: ${sw}`);
+  }
+  try {
+    captureOverrides.armCaptureOverrides(m3Switches);
+    for (const sw of m3Switches) {
+      assert.equal(captureOverrides.captureAmortizationOff(sw), true);
+    }
+
+    // FinalPixelAbi packs M3 local shadow flags into local_shadow_desc.w high 16 bits without clobbering low 16 bits.
+    const limits = {
+      minStorageBufferOffsetAlignment: 256,
+      maxBufferSize: 256 * 1024 * 1024,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024
+    };
+    const dir = finalPixel.planFinalPixelLightingDirectory(limits, 1024, 16384, 0, {
+      lightCount: 2,
+      faceCount: 7,
+      atlasDimension: 4096,
+      slotStride: 72,
+      border: 4,
+      temporalPhase: 2,
+      flags: 3
+    });
+    assert.equal(dir.words[15] & 0xff, 4);
+    assert.equal((dir.words[15] >>> 8) & 0xff, 2);
+    assert.equal(dir.words[15] >>> 16, 3);
+
+    // LocalVsmDirector stamps movedFlag (1 << 16) ONLY on the frame a light moves, clearing it on static follow-up.
+    const scene = new Scene();
+    const director = new directorMod.LocalVsmDirector();
+    const pl = new PointLight();
+    pl.position.set(1, 3, 1);
+    pl.intensity = 25;
+    pl.distance = 12;
+    pl.casts_shadow = true;
+    pl.updateMatrices();
+    pl.notifyChanged();
+    scene.add(pl);
+
+    const fInit = director.prepare(scene.lights, [0, 2, 8], 1);
+    assert.notEqual(fInit.plan.headerWords[3] & (1 << 16), 0, "Initial activation marks light movedFlag");
+    const fStatic = director.prepare(scene.lights, [0, 2, 8], 1);
+    assert.equal(fStatic.plan.headerWords[3] & (1 << 16), 0, "Steady static frame clears movedFlag");
+    pl.position.set(1.4, 3, 1);
+    pl.updateMatrices();
+    pl.notifyChanged();
+    const fMoved = director.prepare(scene.lights, [0, 2, 8], 1);
+    assert.notEqual(fMoved.plan.headerWords[3] & (1 << 16), 0, "Moving light sets movedFlag on that frame");
+    const fSettled = director.prepare(scene.lights, [0, 2, 8], 1);
+    assert.equal(fSettled.plan.headerWords[3] & (1 << 16), 0, "Post-move static frame clears movedFlag");
+
+    // VsmAllocatePagesPass revert bit (0x80000000 in control.w) toggles cleanly with CaptureOverrides.
+    const fakeResources = {
+      namespace: 1,
+      capabilities: {
+        demandCapacity: 1024,
+        clipLevels: 10,
+        virtualPagesPerAxis: 64,
+        pageSize: 64,
+        border: 4,
+        atlasPagesPerAxis: 56,
+        atlasDimension: 4096,
+        virtualEntryCount: 10 * (64 * 64 + 4),
+        coarseReservedSlots: 40,
+        residentSlots: 3136,
+        sunSlotsWhenLocalActive: 2112
+      },
+      activeSunSlots: 3136,
+      partitionEpoch: 0
+    };
+    const fakeFrame = vsmProjectionMod.buildVsmDirectionalFrameConstants(
+      [0.3, 0.8, 0.5],
+      [0, 2, 10],
+      160,
+      fakeResources,
+      1,
+      1,
+      vsmSettingsMod.VSM_DEFAULT_SETTINGS
+    );
+    const armedWords = new Uint32Array(
+      vsmAllocateMod.packVsmResidencyConstants({
+        demand: 0,
+        priority: 0,
+        resources: fakeResources,
+        generation: 1,
+        frameSerial: 1,
+        contentVersion: 0,
+        frame: fakeFrame
+      })
+    );
+    assert.notEqual((armedWords[3] & 0x80000000) >>> 0, 0);
+    captureOverrides.clearCaptureOverrides();
+    const prodWords = new Uint32Array(
+      vsmAllocateMod.packVsmResidencyConstants({
+        demand: 0,
+        priority: 0,
+        resources: fakeResources,
+        generation: 1,
+        frameSerial: 1,
+        contentVersion: 0,
+        frame: fakeFrame
+      })
+    );
+    assert.equal((prodWords[3] & 0x80000000) >>> 0, 0);
+  } finally {
+    captureOverrides.clearCaptureOverrides();
+  }
+
+  // WGSL shader contract checks
+  assert.match(VSM_ALLOCATE_PAGES_WGSL, /fn dirty_tier\(/);
+  assert.match(VSM_ALLOCATE_PAGES_WGSL, /prefix_extra: array<vec2u, 64>/);
+  assert.match(VSM_RECEIVER_DEMAND_WGSL, /if \(!receiver_page_may_filter\(entry\)\)\s*\{\s*return;\s*\}/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn collect_caster_damages\(/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn aabb_overlaps_face_tile\(/);
+  assert.match(
+    VSM_LOCAL_DEMAND_WGSL,
+    /let light_moved = any_dynamic_frame && \(header_moved \|\| \(ctrl_flags & 6u\) != 0u\);/
   );
+  assert.match(VSM_LOCAL_DEMAND_WGSL, /mark_entry_fast\(local_vsm_entry_index\(face_idx, 3u, m3_xy\)\);/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL, /let slope_scale = sqrt\(max\(1\.0 - ndl \* ndl, 0\.0\)\);/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL, /blocker_count >= 3\.5/);
 });

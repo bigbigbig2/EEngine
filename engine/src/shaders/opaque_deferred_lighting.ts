@@ -499,17 +499,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, mapped_normal);
-  let mat_occ = textureLoad(deferred_rt0, vec2i(pixel), 0).a;
-  let occ_packed = deferred_surface_occlusion_packed(pixel, dims, reverse_z, mapped_normal, mat_occ);
 
+  // M3 Cost Card: defer RT0.a + XeGTAO ao_visibility unpack lazily inside shade_standard_material_direct
+  // until at least one light passes backface culling and shadow > 0 (0 ULP difference; skips ~85% of
+  // RT0/AO bandwidth on occluded hall pixels).
   let local_direct = shade_standard_material_direct(
     pixel,
+    dims,
+    reverse_z,
     rt2,
     position,
     mapped_normal,
     direction,
-    view_depth,
-    occ_packed
+    view_depth
   ) * deferred_read_canopy_atten(pixel, rt2.y);
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
@@ -1939,13 +1941,17 @@ fn main(
       if (matched) {
         let m_c = f32(r_c.m);
         let m_p_raw = min(f32(prev_r.m), f32(RESTIR_MAX_TEMPORAL_M));
-        let m_p = select(min(m_p_raw, 1.0), m_p_raw, prev_r.vis_ok);
         let p_c_at_c = r_c.target_pdf;
         let p_p_at_c = select(
           0.0,
           restir_eval_phat(prev_r.light_tuple, position, mapped_normal, relaxed_hemi, wg_admitted),
           prev_r.vis_ok && prev_r.weight_w > 0.0 && prev_r.light_tuple != RESTIR_NULL_LIGHT
         );
+        // When a dynamic local light moves/rotates, p_p_at_c diverges from prev_r.target_pdf on static
+        // receivers; cap M_prev to 4 so moving lights shed stale 20-frame weights ~5x faster.
+        let light_shifted = abs(p_p_at_c - prev_r.target_pdf) > 0.25 * max(max(p_p_at_c, prev_r.target_pdf), 1.0e-5);
+        let m_p_capped = select(m_p_raw, min(m_p_raw, 4.0), light_shifted);
+        let m_p = select(min(m_p_capped, 1.0), m_p_capped, prev_r.vis_ok);
         // Same surface point after triple rejection: p_c_at_p === p_c_at_c, p_p_at_p === prev_r.target_pdf.
         let denom_c = m_c * p_c_at_c + m_p * p_c_at_c;
         let mis_c = select(select(0.0, 1.0, p_c_at_c > 0.0), (m_c * p_c_at_c) / denom_c, denom_c > 0.0);
