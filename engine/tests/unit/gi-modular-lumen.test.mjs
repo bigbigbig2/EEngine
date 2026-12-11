@@ -30,7 +30,7 @@ const GI_DIFFUSE_BINDINGS_STUB = /* wgsl */ `
 
 test("Modular Lumen Step 1A: GI Short-Range AO narrows near radius and restores far radius beyond 24..31 m", () => {
   const gi = globalIlluminationSettings({ enabled: true });
-  assert.equal(gi.shortRangeAoRadiusMeters, 1.2);
+  assert.equal(gi.shortRangeAoRadiusMeters, 0.35);
   assert.equal(GI_SHORT_RANGE_AO_FAR_START_METERS, 24);
   assert.equal(GI_SHORT_RANGE_AO_FAR_END_METERS, 31);
 
@@ -40,9 +40,9 @@ test("Modular Lumen Step 1A: GI Short-Range AO narrows near radius and restores 
     farRadiusMeters: 0
   });
 
-  // GI active with larger user radius -> narrows near to 1.2 m and passes far = 1.25 m.
+  // GI active with larger user radius -> narrows near to 0.35 m and passes far = 1.25 m.
   assert.deepEqual(giEffectiveAoRadiusMeters(1.25, true, gi), {
-    radiusMeters: 1.2,
+    radiusMeters: 0.35,
     farRadiusMeters: 1.25
   });
 
@@ -124,7 +124,7 @@ test("Modular Lumen Step 1B: GI caps active SSSR maxRoughness to avoid redundant
   // Validation rejects out-of-range settings.
   assert.throws(() => globalIlluminationSettings({ shortRangeAoRadiusMeters: -0.1 }), RangeError);
   assert.throws(() => globalIlluminationSettings({ sssrMaxRoughness: 1.2 }), RangeError);
-  assert.equal(GLOBAL_ILLUMINATION_DEFAULTS.contactOcclusion, 0.75);
+  assert.equal(GLOBAL_ILLUMINATION_DEFAULTS.contactOcclusion, 0);
 });
 
 test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebGPU core limits", () => {

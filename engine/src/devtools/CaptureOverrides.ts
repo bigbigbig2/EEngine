@@ -39,7 +39,11 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.gi-cache-still",
   "revert.gi-cache-local-light",
   "revert.gi-cache-queue",
-  "revert.gi-probe-lag"
+  "revert.gi-probe-lag",
+  // M2 composition layer C1 + C3 (2026-12-11: single occlusion, single-source diffInd, dielectric diffuse energy)
+  "revert.comp-single-ao",
+  "revert.comp-single-diff",
+  "revert.comp-dielectric-energy"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

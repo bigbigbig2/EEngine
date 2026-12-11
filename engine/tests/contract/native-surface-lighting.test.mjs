@@ -81,12 +81,12 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; blends wi
   assert.doesNotMatch(descriptor.source, /native_gi_visibility_channels|native_gi_sky_visibility|native_gi_widened/);
   assert.match(
     descriptor.source,
-    /mix\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_sky,\s+gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi_weight\)/
+    /var diffuse = select\(\s*mix\(irradiance \* material\.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_fallback_sky,\s*gi\.rgb \* material\.diffuse \* gi_ao, gi_weight\),\s*gi\.rgb \* material\.diffuse \* gi_ao,\s*gi_weight >= 0\.9999\s*\) \* diffuse_energy;/
   );
-  // Weighted screen contact AO on GI diffuse (screen visibility only, word 5).
+  // Single-occlusion GI diffuse AO with revert.comp-single-ao support.
   assert.match(
     descriptor.source,
-    /let gi_contact = mix\(vec3f\(1.0\), native_diffuse_multi_bounce\(occlusion.screen_visibility, material.diffuse\), saturate\(bitcast<f32>\(settings.source_payload.y\)\)\);/
+    /native_diffuse_multi_bounce\(min\(occlusion\.material_visibility, mix\(1\.0, occlusion\.screen_visibility, contact_strength\)\), material\.diffuse\)/
   );
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
   assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture?.sampleType === "uint"));

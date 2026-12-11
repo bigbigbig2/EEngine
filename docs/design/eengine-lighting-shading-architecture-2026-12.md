@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9，2026-12-11）完成；下一模块 M2 合成层 C1 + C3
+status: 总体判断与模块路线已批准（2026-12-10）；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9）、M2 合成层 C1 + C3（§10.10，2026-12-11）完成；下一模块 M3 直接光缺陷 / M4 反射命中光照 + C2
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -313,7 +313,7 @@ GI 与反射共用一套屏幕 HiZ 追踪与命中解析（`gi_screen_trace` 为
 | --- | --- | --- | --- | --- | --- |
 | **M0 测试提速**（完成，§10.8） | 合成层 C0（§6：`LightingTerms` 分项 + 编译期诊断输出 + ECP `term_*` 通道，删除 G-Buffer 重建那套公式）；对账改为单帧读分项（不切诊断模式、不关太阳）；每机位开跑前重置 GI 缓存与时域历史；固化快检集；开关约定 | — | 否 | 单机位闭合、画面差 | 闭合 ≤ 0.1%；画面差 ≤ 1/255；DeferredResolve +≤ 0.1 ms；同一代码对账连跑两次各项差 ≤ 0.01 |
 | **M1 GI 表面缓存**（完成，§10.9） | §7.1 A：每次多条分层反弹射线、受光 cell 优先、收敛期短窗（对称）；缓存太阳可见度与屏幕 VSM 一致；atrium 能量；北墙窗上檐 1.2–1.3×；`PrevLitHistory` 单测 | M0 | 是 | hall / floor / atrium：`cachevs`（可见度 / 局部光漫反射 / 出射）、`converge`（`tailRise240`）、`cells`；运动探针（占用 / 耗时） | 主厅四机位 **GI 输入**（对账 `giSplit.giInputOverCycles`：探针辐照度 × 反照率 / Cycles）≥ 0.95；收敛：`converge` floor / atrium 在 300 帧内达终值 99% 且 `converged = true`；运动占用与耗时不回退 |
-| **M2 合成层 C1 + C3** | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里）；**合成乘数**（`giSplit.compositionFactor`：材质 AO 贴图 `gi_mat_occ`、ContactAO `gi_contact`、`environment_ibl_diffuse_energy`、清漆 `base_attenuation`，2026-12-10 四机位 0.90–0.95）的对标归 M2 | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；主厅四机位 diffInd ≥ 0.9（原 M1 条件，移到这里：diffInd = GI 输入 × 合成乘数，M1 单独做到 GI 输入 1.0 时 atrium 也只有约 0.90） |
+| **M2 合成层 C1 + C3**（完成，§10.10） | AO / 接触遮蔽只乘一次；`diffInd` 单一来源，删除合成处 IBL 回退混合与远距淡出常数（「折叠矩形光只属于 `local`」已由 M0 分项输出解决：生产合成本来只算一次，重复计入只发生在旧诊断模式里）；**合成乘数**（`giSplit.compositionFactor`：材质 AO 贴图 `gi_mat_occ`、ContactAO `gi_contact`、`environment_ibl_diffuse_energy`、清漆 `base_attenuation`，2026-12-10 四机位 0.90–0.95）的对标归 M2 | M0、M1 | 小 / 中 | 单机位分项闭合；corridor / glass（局部光驱动）不变差 | 闭合 ≤ 0.1%；主厅四机位合成乘数对标比 `giSplit.compositionFactor / cyclesColorOverAlbedo` 在 `1.00 ± 0.02` 内（2026-12-11 用户按 AGENTS.md 第 5 条批准将跨模块乘积 `diffInd ≥ 0.9` 拆归为 M2 自身移动的合成乘数对标；corridor / glass 不退化；白炉 T3 PASS） |
 | **M3 直接光缺陷** | Q9 局部光穿墙；Q10 太阳阴影锯齿（S1）；直接路径约 1 ms / 盏的成本（原 R2 剩余） | M0（Q10 不依赖） | 小 | 北墙 ROI 局部光比；`run.mjs pg-l3-sun-shadow-edge`（约 2 min）；计时探针 | `pg-l3-sun-shadow-edge` PASS；北墙局部光 / Cycles 上限（待定，§9）；局部光耗时不回退 |
 | **M4 反射命中光照 + C2** | §7.3 A；`specInd` 权重和 = 1，删除「漫反射冒充镜面」 | M1、M2 | 是 | 镜面 / 金属 / 清漆球 ROI；`run.mjs pg-seed-gi-lab --poses t1-specular,t1-specular-floor`（S2） | S2 两位姿 PASS；主厅 specInd 下限（待定，§9） |
 | **V3 大考** | §8.1 V3 | M1–M4 | — | — | gi-lab 台账无新增缺陷，S3–S5 较基线（`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`）改善；6 机位对账达到各模块退出条件；性能同账无未解释回退 |
@@ -349,10 +349,10 @@ M0 实测（§10.8）：6 机位对账约 14 min（每机位约 113 s，其中�
 | R0 归因 | 完成（§10） |
 | R1 合成层 C0 | M0 |
 | R2 局部光少光路径 | R2a 完成（§10.4）；剩余并入 M3 |
-| R3 Q9 穿墙、C1 | Q9 → M3；C1 → M2 |
+| R3 Q9 穿墙、C1 | Q9 → M3；C1 → M2（完成，§10.10） |
 | R4 表面缓存更新模型 | R4a 完成（§10.7）；M1 完成（§10.9） |
 | R5 反射命中光照 + C2 | M4 |
-| R6 C3 | M2 |
+| R6 C3 | M2（完成，§10.10） |
 | R7 屏幕追踪合并 | M5 |
 | R8 透明光照体积 + C4 | M6 |
 
@@ -558,6 +558,21 @@ specInd 的跑间差不是工具噪声：同一次运行中逐帧变化 ≤ 0.3%
 | `converge` `floor` / `atrium` `frameTo99 <= 300` 且 `converged = true`（600 帧） | `floor`：`frameTo99 = 300`、`tailRise240 = +0.0050`、`converged = true`；`atrium`：`frameTo99 = 120`、`tailRise240 = -0.0004`、`converged = true`（`.local/tmp/m1l2-conv-*.json`）✅ |
 | 运动耗时与缓存占用不回退；静止闪烁不退化 | `motion` `whip ±70°` 均值 **21.100 ms**（基线 21.297 ms）、7 段均值 20.99 ms，终点占用 **46.27%**（`<= 55%`，基线 52.24%）；`noise` `floor` `term_diff_ind` **0.01271**（基线 0.0127–0.0130）✅ |
 | V0 静态 / 单测 & V2 `diag:smoke`（`<= 300 s`） | `typecheck` 0、`build:test` 0、Naga 39 真实变体全过、10 个相关单测 `50/50 PASS`、`check-docs` PASS；`diag:smoke` **219.3 s**（白炉与 `redwall@f15-settled` PASS，无新增回归）✅ |
+
+### 10.10 M2 合成层 C1 + C3 落地与验收结果（2026-12-11）
+
+详细过程见[工作线日志](../workstreams/gi-lab-full-test-log.md)。核心落地项（共新增 3 个 `revert.comp-*` 归因回退开关：`revert.comp-single-ao`、`revert.comp-single-diff`、`revert.comp-dielectric-energy`）：
+
+1. **C1 单次遮蔽与短程 AO 激活**：修复 `GlobalIlluminationSettings.ts` 原 `shortRangeAoRadiusMeters = 1.2 m > radiusMeters = 1.0 m` 导致短程 AO 收窄恒不生效的死代码，默认改为 `shortRangeAoRadiusMeters: 0.35 m`、`contactOcclusion: 0`（同步 `RendererCore.ts`、`FrameProgramLowering.ts`、`examples/modules/gi-lab/panel.ts`）；`opaque_deferred_lighting.ts` 与 `native_surface.ts` 对 GI 漫反射统一采用单次 `min(mat_occ, mix(1.0, ao_screen, contact_strength))`，消除光线追踪 GI 上的 `1.457 m` 房间级 XeGTAO 二次压暗与材质遮蔽双乘。
+2. **C1 半金属漫反射介电界面能量校准**：`mat_diffuse = base * (1 - metallic)` 已剔除金属导体份额，底层漫反射在 `environment_dfg_multi_scatter` 中改为仅按上覆介电界面 `diff_f0 = min(mat_f0, vec3f(0.04))` 衰减，消除导体菲涅耳二次扣减（`Clearcoat paint sphere` `metallic = 0.55` 合成乘数由 `0.5085` 升至 `0.8676`，Cycles `0.848`；白炉 T3 能量守恒 `PASS`）。
+3. **C3 `diffInd` 单一来源与 LDS 细边兜底**：GI 激活时删除合成层 `diffInd` 上的 `34..40 m` 远距淡出与 `gi_sky` 天空 IBL 回退混合（`gi_weight >= 0.9999` 时跳过 `environment_diffuse` 贴图采样，`hall` `Opaque deferred/GI & environment` `p50` 由 `1.708 ms` 降至 `1.644 ms`）；`deferred_upsample_half_gi` 对 `2×2` 双线性落空的 1 px 亚像素轮廓回退扫描已加载的 `6×6` workgroup LDS 邻域（0 额外全局内存读取）；前向透明 `forwardGi` 保持隔离留待 M6 C4。同时修复 `tools/diagnostics/quick/run.mjs` `terms` 子命令漏传 `--override` 的缺陷。
+
+| 退出条件（1920×1080） | 实测结果 |
+| --- | --- |
+| 分项闭合 `closure.engine <= 0.1%` | 主厅四机位 `1.000008–1.000123`（`<= 0.013%`），`corridor 1.000158`、`glass 1.000191`（均 `<= 0.019%`）✅ |
+| 主厅四机位合成乘数对标 `compositionFactor / cyclesColorOverAlbedo ∈ [0.98, 1.02]`（`.local/diagnostics/ledger-20261211-073945/`，`poseSettle = 600`） | `hall` `0.9412 / 0.9381` = **1.0033**（`diffInd` `1.0145 → 1.0387`）、`floor` `0.9710 / 0.9678` = **1.0033**（`diffInd` `1.1065 → 1.1607`）、`shafts` `0.9616 / 0.9553` = **1.0066**（`diffInd` `0.9195 → 0.9622`）、`atrium` `0.9432 / 0.9461` = **0.9970**（`diffInd` `0.8559 → 0.8814`，剩余 `-1.9%` 来自 M1 对称 GI 辐照度 `0.8842`，留待 V3 复核）✅ |
+| `corridor` / `glass` 不退化 & 合成耗时不回退 | V1 `terms` 同口径 A/B（`settle = 600`）：`corridor` `local +2.41%`、`diffInd +6.08%`、`emit 0.00%`，`glass` `local +1.38%`、`diffInd +4.34%`、`emit 0.00%`；`hall` DeferredResolve `p50` **1.644 ms**（M1 `1.708 ms`）✅ |
+| V0 静态 / 单测 & V2 `diag:smoke`（`<= 300 s`） | `typecheck` 0、`build:test` 0、Naga `50/50` 变体全过、相关单测全过、`check-docs` PASS；`diag:smoke` **219.2 s**（`pg-t3-white-furnace` 白炉能量守恒与 `redwall@f15-settled` PASS，无新增回归）✅ |
 
 ## 附录 A · 分量对账结果（2026-12-10，`.local/diagnostics/ledger-20261210-022920/`）
 

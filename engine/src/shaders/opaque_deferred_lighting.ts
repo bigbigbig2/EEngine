@@ -3616,6 +3616,40 @@ fn deferred_upsample_half_gi(
     out.conf_reactive = best_cr;
     return out;
   }
+  // M2 C3 (2026-12-11): when single-source diffInd is active ((source_payload.x & 16u) == 0u), scan the
+  // already-loaded 6x6 half-res workgroup LDS tile (zero extra global reads) so sub-quad 1-px thin silhouettes
+  // resolve to the closest same-surface probe instead of falling back to Sky IBL mixing.
+  if ((settings.source_payload.x & 16u) == 0u) {
+    var lds_best_score = 1.0e9;
+    var lds_slot = 0u;
+    var lds_found = false;
+    var lds_cr = vec2f(0.0);
+    for (var s = 0u; s < 36u; s++) {
+      let sm = wg_gi_meta[s];
+      if (sm.y == 0u || f32(wg_gi_diff[s].a) <= 0.0) {
+        continue;
+      }
+      let s_rel = abs(bitcast<f32>(sm.y) - view_depth) * inv_z;
+      if (s_rel > 0.65) {
+        continue;
+      }
+      let sm4 = unpack4x8unorm(sm.x);
+      let s_nd = saturate(dot(geometry_normal, deferred_oct_decode(sm4.xy * 2.0 - vec2f(1.0))));
+      let score = s_rel + (1.0 - s_nd) * 0.35;
+      if (score < lds_best_score) {
+        lds_best_score = score;
+        lds_slot = s;
+        lds_cr = sm4.zw;
+        lds_found = true;
+      }
+    }
+    if (lds_found) {
+      out.diff_valid = wg_gi_diff[lds_slot];
+      out.spec_sky = wg_gi_spec[lds_slot];
+      out.conf_reactive = lds_cr;
+      return out;
+    }
+  }
   out.diff_valid = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
   out.spec_sky = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(NATIVE_GI_UNRESOLVED_SKY));
   out.conf_reactive = vec2f(0.0, 0.0);
@@ -3921,14 +3955,23 @@ fn main(
         ? `let half_gi = deferred_upsample_half_gi(local_id.xy, view_depth, normal);
     let gi_valid = f32(half_gi.diff_valid.a);
     let gi_sky = f32(half_gi.spec_sky.a);
+    let gi_active = (settings.source_payload.x & 2u) != 0u;
+    let single_ao = (settings.source_payload.x & 8u) == 0u;
+    let single_diff = (settings.source_payload.x & 16u) == 0u;
     let raw_far_fade = smoothstep(34.0, 40.0, view_depth);
     let indoor_proven = gi_valid > 0.5 && gi_sky < 0.55;
     let gi_far_fade = select(raw_far_fade, raw_far_fade * smoothstep(0.35, 0.60, gi_sky), indoor_proven);
     let gi_fade_u = settings.source_payload.x >> 16u;
     let gi_fade = select(f32(gi_fade_u) * (1.0 / 65535.0), 1.0, gi_fade_u == 0u);
-    let gi_weight = gi_valid * (1.0 - gi_far_fade) * gi_fade;
+    // M2 C3 (2026-12-11): active GI is the single diffInd owner (Sky IBL is only GI's ray-miss radiance;
+    // no 34..40 m diffuse far-fade or gi_sky IBL fallback mix). Revert bit 4 restores the old blend.
+    let gi_weight = select(
+      gi_valid * (1.0 - gi_far_fade) * gi_fade,
+      select(0.0, 1.0, gi_active && gi_valid > 1.0e-4),
+      single_diff
+    );
     let gi_far_sky = select(1.0, gi_sky, indoor_proven);
-    let gi_fallback_sky = mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade);
+    let gi_fallback_sky = select(mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade), 1.0, single_diff);
     let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * HALF_GI_DECODE_SCALE;
     gi_reactive_val = NATIVE_GI_REACTIVE * half_gi.conf_reactive.y;
     ${
@@ -3936,7 +3979,7 @@ fn main(
         ? `dbg_gi_diff = gi_diffuse_rgb;
     dbg_gi_valid = gi_valid;
     dbg_gi_sky = gi_sky;
-    dbg_gi_far_fade = gi_far_fade;
+    dbg_gi_far_fade = select(gi_far_fade, 0.0, single_diff);
     dbg_gi_conf = saturate(half_gi.conf_reactive.x);
     dbg_gi_reject = saturate(half_gi.conf_reactive.y);`
         : ""
@@ -3957,14 +4000,22 @@ fn main(
     }
     if (gi_weight > 0.0) {
       let contact_strength = saturate(bitcast<f32>(settings.source_payload.y));
-      let gi_contact = select(
-        vec3f(1.0),
-        mix(vec3f(1.0), native_diffuse_multi_bounce(ao_screen, mat_diffuse), contact_strength),
-        contact_strength > 0.0
-      );
-      let gi_mat_occ = native_diffuse_multi_bounce(mat_occ, mat_diffuse);
-      ${hasDebugView ? "dbg_gi_scale = gi_contact * gi_mat_occ;" : ""}
-      let gi_diffuse = gi_diffuse_rgb * mat_diffuse * gi_mat_occ * gi_contact;
+      // M2 C1 (2026-12-11): apply diffuse occlusion at most once via min(mat_occ, opt-in screen contact),
+      // never multiplying gi_mat_occ * gi_contact on top of ray-traced GI occlusion (revert bit 3 = old path).
+      var gi_ao: vec3f;
+      if (single_ao) {
+        let eff_gi_occ = min(mat_occ, mix(1.0, ao_screen, contact_strength));
+        gi_ao = native_diffuse_multi_bounce(eff_gi_occ, mat_diffuse);
+      } else {
+        let gi_contact = select(
+          vec3f(1.0),
+          mix(vec3f(1.0), native_diffuse_multi_bounce(ao_screen, mat_diffuse), contact_strength),
+          contact_strength > 0.0
+        );
+        gi_ao = native_diffuse_multi_bounce(mat_occ, mat_diffuse) * gi_contact;
+      }
+      ${hasDebugView ? "dbg_gi_scale = gi_ao;" : ""}
+      let gi_diffuse = gi_diffuse_rgb * mat_diffuse * gi_ao;
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);
     }
 
@@ -4015,7 +4066,11 @@ fn main(
       cached_dfg_u = pack2x16float(dfg_p2);
       has_cached_dfg = true;
     }
-    diffuse *= environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg_p2, mat_f0));
+    // M2 C1 (2026-12-11): mat_diffuse = base * (1 - metallic) already excludes the metallic conductor fraction;
+    // attenuate the dielectric diffuse sub-layer only by its overlying dielectric interface F0 (<= 0.04),
+    // matching Cycles Principled BSDF without double-subtracting metallic reflectance (revert bit 5 = old mat_f0).
+    let diff_f0 = select(min(mat_f0, vec3f(0.04)), mat_f0, (settings.source_payload.x & 32u) != 0u);
+    diffuse *= environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg_p2, diff_f0));
 
     ${
       allowCoat || allowTranslucency
@@ -4305,9 +4360,10 @@ ${T(`      let t_pre_fill = direct;
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
         let ibl_inc = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
+        let dbg_single = (settings.source_payload.x & 16u) == 0u;
         let dbg_far_sky = select(1.0, dbg_gi_sky, dbg_gi_valid > 0.5 && dbg_gi_sky < 0.55);
-        let fb_sky = mix(dbg_gi_sky, dbg_far_sky, dbg_gi_far_fade);
-        let gi_w = dbg_gi_valid * (1.0 - dbg_gi_far_fade);
+        let fb_sky = select(mix(dbg_gi_sky, dbg_far_sky, dbg_gi_far_fade), 1.0, dbg_single);
+        let gi_w = select(dbg_gi_valid * (1.0 - dbg_gi_far_fade), select(0.0, 1.0, (settings.source_payload.x & 2u) != 0u && dbg_gi_valid > 1.0e-4), dbg_single);
         let used = mix(ibl_inc * fb_sky, dbg_gi_diff * dbg_gi_scale, gi_w);
         let e = max(used * dbg_exp, vec3f(0.0));
         dbg_rgb = pow(e / (vec3f(1.0) + e), vec3f(1.0 / 2.2));

@@ -1509,7 +1509,12 @@ function compileSceneGraph(
       generationSource: frame.job.prepared.execution.refs,
       frameIndex: frame.frameIndex,
       lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
-      giContactOcclusion: request.globalIllumination !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
+      giContactOcclusion:
+        request.globalIllumination !== undefined
+          ? (captureAmortizationOff("revert.comp-single-ao") && (frame.gi?.owner.contactOcclusion ?? 0) === 0
+              ? 0.75
+              : (frame.gi?.owner.contactOcclusion ?? 0))
+          : 0,
       giWorldCandidate: frame.gi?.active === true,
       giFade: frame.gi?.fade ?? 1,
       cameraPosition: [

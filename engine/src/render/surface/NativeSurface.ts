@@ -1228,9 +1228,17 @@ export class NativeSurface {
           ? (Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535))) << 16) >>> 0
           : 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
-        (Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1) |
+        (Number(frame.diagnostic?.borders ?? false) |
+          (Number(frame.giWorldCandidate === true) << 1) |
           // bit 2: M1 2026-12-11 revert of the exact-at-geometric-normal SH irradiance rescale (half-res GI).
-          (Number(captureAmortizationOff("revert.gi-sh-exact")) << 2) | giFadeBits) >>> 0;
+          (Number(captureAmortizationOff("revert.gi-sh-exact")) << 2) |
+          // bit 3: M2 C1 2026-12-11 revert of single-occlusion GI AO contract (restores gi_mat_occ * gi_contact).
+          (Number(captureAmortizationOff("revert.comp-single-ao")) << 3) |
+          // bit 4: M2 C3 2026-12-11 revert of single-source diffInd (restores 34..40 m far-fade & IBL fallback mix).
+          (Number(captureAmortizationOff("revert.comp-single-diff")) << 4) |
+          // bit 5: M2 C1 2026-12-11 revert of dielectric-only F0 in diffuse IBL/GI energy conservation.
+          (Number(captureAmortizationOff("revert.comp-dielectric-energy")) << 5) |
+          giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;

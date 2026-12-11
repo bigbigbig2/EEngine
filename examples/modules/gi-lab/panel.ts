@@ -69,7 +69,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
           value: "all"
         },
         { key: "sky-ibl-scale", label: "天空 GI / IBL 能量倍率", kind: "number", value: 1.0, min: 0, max: 4, step: 0.05 },
-        { key: "gi-contact-ao", label: "GI 接触遮蔽强度 (ContactAO)", kind: "number", value: 0.75, min: 0, max: 1, step: 0.05 },
+        { key: "gi-contact-ao", label: "GI 接触遮蔽强度 (ContactAO)", kind: "number", value: 0, min: 0, max: 1, step: 0.05 },
         { key: "invalidate-gi-history", label: "清除时域历史（观察收敛）", kind: "action" },
         control("reset-camera", { label: "重置当前机位" })
       ]

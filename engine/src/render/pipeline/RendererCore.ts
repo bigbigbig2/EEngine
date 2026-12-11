@@ -3,12 +3,14 @@ import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironm
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import {
   notifyAgentBridgeFrame,
   shouldAutoAttachAgentBridge
 } from "../../devtools/AgentBridge.js";
 import { GiRenderer, type GiRendererFrame } from "../gi/GiRenderer.js";
 import {
+  GLOBAL_ILLUMINATION_DEFAULTS,
   giEffectiveAoRadiusMeters,
   giEffectiveSssrSettings,
   globalIlluminationSettings,
@@ -5163,10 +5165,15 @@ export class Renderer {
         });
       }
       const giCouplingActive = giFrame !== null && giFrame.active;
+      const effectiveGiAoSettings =
+        captureAmortizationOff("revert.comp-single-ao") &&
+        giSettings.shortRangeAoRadiusMeters === GLOBAL_ILLUMINATION_DEFAULTS.shortRangeAoRadiusMeters
+          ? { ...giSettings, shortRangeAoRadiusMeters: 1.2 }
+          : giSettings;
       const aoRadiusCoupling = giEffectiveAoRadiusMeters(
         ambientOcclusion.radiusMeters,
         giCouplingActive,
-        giSettings
+        effectiveGiAoSettings
       );
       const effectiveAmbientOcclusion =
         aoRadiusCoupling.farRadiusMeters > 0

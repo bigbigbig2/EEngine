@@ -41,7 +41,7 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
     globalIllumination: true
   }).source;
 
-  assert.match(shader, /let gi_weight = gi\.a \* \(1\.0 - gi_far_fade\);/);
+  assert.match(shader, /let gi_weight = select\(gi\.a \* \(1\.0 - gi_far_fade\), select\(0\.0, 1\.0, gi_active && gi\.a > 1\.0e-4\), single_diff\);/);
   assert.match(shader, /result\.visibility = vec4f\(NATIVE_GI_UNRESOLVED_SKY, 0\.0, 0\.0, 0\.0\);/);
   assert.match(shader, /if !\(probe_meta\.a > 0\.0 && probe_meta\.b > 0\.0\)/);
   assert.match(shader, /if relative > 0\.22/);

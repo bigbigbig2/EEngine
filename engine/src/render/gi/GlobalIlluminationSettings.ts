@@ -5,23 +5,23 @@ import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceR
 export type GlobalIlluminationProfile = "performance" | "quality";
 
 /** Distance band (metres) where GI-coupled Short-Range AO smoothly widens back to the
- * user's full XeGTAO radius. (Deferred GI far fade is a separate `smoothstep(34, 40, z)` in
- * opaque_deferred_lighting.ts; the two bands are not aligned — architecture review Q7.) */
+ * user's full XeGTAO radius for far direct-light micro-shadowing once sub-voxel 0.35 m
+ * crevices subside below 1 px. (M2 C3 removed the separate 34..40 m GI diffuse far fade.) */
 export const GI_SHORT_RANGE_AO_FAR_START_METERS = 24;
 export const GI_SHORT_RANGE_AO_FAR_END_METERS = 31;
 
 export interface GlobalIlluminationSettings {
   readonly enabled: boolean;
   readonly profile: GlobalIlluminationProfile;
-  /** 0..1 weight of screen AO (XeGTAO, multi-bounce) applied on top of GI
-   * diffuse, restoring contact occlusion finer than the GI voxels / probe
-   * spacing (cf. Lumen short-range AO). 0 = GI diffuse uses no screen AO.
-   * Shading-only: never rebuilds GI. */
+  /** 0..1 opt-in weight of short-range screen AO (XeGTAO) combined via `min(mat_occ, ...)`
+   * with authored material AO on GI diffuse. M2 C1 default = 0: GI screen + World SDF rays
+   * already resolve macroscopic and contact occlusion, so GI replaces SSAO directly without
+   * double-darkening corners or normal-mapped walls. Shading-only: never rebuilds GI. */
   readonly contactOcclusion: number;
-  /** Near-field XeGTAO radius ceiling (metres) while GI is active, narrowing
-   * screen AO to sub-probe/sub-voxel micro-crevices (1.2 m default) so GI
-   * owns mid/far occlusion without double-darkening corners. Beyond 24..31 m
-   * XeGTAO smoothly widens back to the user's full radius. 0 disables narrowing. */
+  /** Near-field XeGTAO radius ceiling (metres) while GI is active (0.35 m sub-probe / sub-voxel
+   * micro-crevice ceiling, architecture review §3.3 Q7/Q11; previously 1.2 m exceeded the 1.0 m
+   * default AO radius and never narrowed). Beyond 24..31 m XeGTAO widens back to the user's
+   * full radius. 0 disables narrowing. */
   readonly shortRangeAoRadiusMeters: number;
   /** Active SSSR perceptual roughness ceiling while GI is active (0.35 default).
    * Surfaces rougher than this skip noisy redundant SSSR screen tracing and
@@ -32,8 +32,8 @@ export interface GlobalIlluminationSettings {
 export const GLOBAL_ILLUMINATION_DEFAULTS: GlobalIlluminationSettings = Object.freeze({
   enabled: false,
   profile: "performance",
-  contactOcclusion: 0.75,
-  shortRangeAoRadiusMeters: 1.2,
+  contactOcclusion: 0,
+  shortRangeAoRadiusMeters: 0.35,
   sssrMaxRoughness: 0.35
 });
 

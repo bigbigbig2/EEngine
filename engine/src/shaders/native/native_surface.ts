@@ -1455,7 +1455,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let radiance = ${giEnv ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
   let spec_dir_albedo = environment_dfg_multi_scatter(dfg, material.specularF0);
-  let diffuse_energy = environment_ibl_diffuse_energy(spec_dir_albedo);
+  let diff_f0 = ${profile.forward ? "min(material.specularF0, vec3f(0.04))" : "select(min(material.specularF0, vec3f(0.04)), material.specularF0, (settings.source_payload.x & 32u) != 0u)"};
+  let diffuse_energy = environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg, diff_f0));
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
   let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
@@ -1487,11 +1488,30 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   }
   ${
     giEnv
-      ? `let gi_contact = ${forwardGi ? "vec3f(1.0)" : "mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)))"};
+      ? forwardGi
+        ? `let gi_ao = native_diffuse_multi_bounce(occlusion.material_visibility, material.diffuse);
   let gi_weight = gi.a * (1.0 - gi_far_fade);
   let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
   var diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
-    gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight) * diffuse_energy;`
+    gi.rgb * material.diffuse * gi_ao, gi_weight) * diffuse_energy;`
+        : `let gi_active = (settings.source_payload.x & 2u) != 0u;
+  let single_ao = (settings.source_payload.x & 8u) == 0u;
+  let single_diff = (settings.source_payload.x & 16u) == 0u;
+  let contact_strength = saturate(bitcast<f32>(settings.source_payload.y));
+  let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), contact_strength);
+  let gi_ao = select(
+    occlusion.material_visibility * gi_contact,
+    native_diffuse_multi_bounce(min(occlusion.material_visibility, mix(1.0, occlusion.screen_visibility, contact_strength)), material.diffuse),
+    single_ao
+  );
+  let gi_weight = select(gi.a * (1.0 - gi_far_fade), select(0.0, 1.0, gi_active && gi.a > 1.0e-4), single_diff);
+  let gi_fallback_sky = select(mix(gi_sky, 1.0, gi_far_fade), 1.0, single_diff);
+  var diffuse = select(
+    mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
+      gi.rgb * material.diffuse * gi_ao, gi_weight),
+    gi.rgb * material.diffuse * gi_ao,
+    gi_weight >= 0.9999
+  ) * diffuse_energy;`
       : "var diffuse = irradiance * material.diffuse * diffuse_energy * RECIPROCAL_PI * diffuse_ao;"
   }
   if (material.translucencyWeight > 0.0) {
@@ -1513,7 +1533,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let specular = radiance * spec_dir_albedo * base_specular_ao;
   ${
     gi && profile.diagnostic
-      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)), gi_far_fade);"
+      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, gi_ao, pixel, saturate(dot(normal, direction)), select(gi_far_fade, 0.0, single_diff));"
       : ""
   }
   if (lighting_mode == 2u) {
