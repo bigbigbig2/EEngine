@@ -55,6 +55,9 @@ export interface VsmSettings {
   /** Minimum sun angular delta (radians) before invalidating the directional VSM cache
    * (0 = invalidate on every f32 change; default 0.002 rad prevents 24h sky cache thrashing). */
   readonly sunDirectionHysteresisRad: number;
+  /** Adaptively bounds per-frame static dirty-page selection on high-density scenes
+   * (> 4,096 active instances) by page-caster work product without reallocating raster buffers. */
+  readonly adaptiveDirtyPageBudget: boolean;
 }
 
 export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
@@ -76,7 +79,8 @@ export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   localShadowsEnabled: true,
   localShadowFilterMode: "soft-pcss",
   localShadowNormalBias: 1.5,
-  sunDirectionHysteresisRad: 0.002
+  sunDirectionHysteresisRad: 0.002,
+  adaptiveDirtyPageBudget: true
 });
 
 /** Return the active filter profile. */
@@ -182,6 +186,9 @@ export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSetti
     next.sunDirectionHysteresisRad > 0.1
   ) {
     throw new RangeError("VSM sunDirectionHysteresisRad must be finite in [0, 0.1] radians");
+  }
+  if (typeof next.adaptiveDirtyPageBudget !== "boolean") {
+    throw new RangeError("VSM adaptiveDirtyPageBudget must be a boolean");
   }
   return Object.freeze(next);
 }

@@ -368,16 +368,20 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   let raw_static = select(packed_budget, packed_budget & 0xffffu, packed_total != 0u);
   let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 5u;
   let static_reserved = select(reserved, 0u, oldest_is_dynamic);
-  // V2-W3 Frame-0 Coarse Floor: allow Tier-0 coarse fallback pages to burst up to the allocated
-  // raster pageCapacity (total_budget) without ever overflowing VsmGeometryRaster.pageCapacity.
+  // M8 Roofline Tail Fix: never let Tier-0 coarse bursts bypass base_static_budget into total_budget
+  // (which previously dumped all 160 world-spanning coarse pages into 1 frame), and share static_rem
+  // 50/50 whenever Tier-1 uncommitted fine pages are waiting so near-camera fine shadows commit on
+  // Frame 0 while unused fine quota automatically backfills into Tier-0 coarse pages.
   let base_static_budget = min(select(raw_static, constants.control.z, raw_static == 0u), constants.control.z);
   let total_budget = min(select(base_static_budget, max(base_static_budget, packed_total), packed_total != 0u), constants.control.z);
-  let static_budget = min(max(base_static_budget, total03.x + static_reserved), total_budget);
+  let static_budget = base_static_budget;
   let static_rem = static_budget - min(static_budget, static_reserved);
-  let take0 = min(total03.x, static_rem);
-  let rem1 = static_rem - take0;
+  let coarse_cap = select(static_rem, max(1u, (static_rem + 1u) / 2u), total03.y > 0u && static_rem > 1u);
+  let take0_initial = min(total03.x, coarse_cap);
+  let rem1 = static_rem - take0_initial;
   let take1 = min(total03.y, rem1);
-  let rem2 = rem1 - take1;
+  let take0 = take0_initial + min(total03.x - take0_initial, rem1 - take1);
+  let rem2 = static_rem - take0 - take1;
   let take2 = min(total03.z, rem2);
   let rem3 = rem2 - take2;
   let take3 = min(total03.w, rem3);

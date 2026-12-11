@@ -5325,16 +5325,23 @@ export class Renderer {
         sunDirection,
         this._vsmSettings.sunDirectionHysteresisRad
       );
+      const activeCasterCount = vsmEnabled
+        ? this._graphics.gpu_scene.domain(runtime.instanceHandle).physicalSlots.length
+        : 0;
       const vsmPreview = vsmEnabled
-        ? buildVsmDirectionalFrameConstants(
-            vsmSunDirection,
-            origin,
-            extent,
-            world.vsm!,
-            world.generation.currentGeneration,
-            world.generation.currentProjectionEpoch,
-            effectiveVsmSettings
-          )
+        ? {
+            ...buildVsmDirectionalFrameConstants(
+              vsmSunDirection,
+              origin,
+              extent,
+              world.vsm!,
+              world.generation.currentGeneration,
+              world.generation.currentProjectionEpoch,
+              effectiveVsmSettings
+            ),
+            activeCasterCount,
+            streamingActive: streaming !== null && streaming !== undefined
+          }
         : null;
       const vsmSourceRevision = streaming?.contentRevision ?? 0;
       const bindings = this._graphics.render_world.bindings();

@@ -14,6 +14,7 @@ import type { VsmResources, VsmBufferKey } from "./VsmResources.js";
 import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import {
   packVsmDirtyPageBudgets,
+  resolveVsmCasterComplexityPageBudget,
   type VsmFoliageWpoFrame
 } from "../../shaders/vsm/vsm_foliage_wpo.js";
 
@@ -63,6 +64,12 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
   const revertDirtyPriority = captureAmortizationOff("revert.vsm-requested-dirty-priority")
     ? 0x80000000
     : 0;
+  const configuredBudget = input.frame.settings?.dirtyPageBudget ?? 64;
+  const adaptiveStaticBudget = resolveVsmCasterComplexityPageBudget(
+    configuredBudget,
+    input.frame.activeCasterCount ?? 0,
+    input.frame.settings?.adaptiveDirtyPageBudget ?? true
+  );
   new Uint32Array(data).set([
     input.generation,
     profile.demandCapacity,
@@ -77,7 +84,7 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     profile.coarseReservedSlots,
     packVsmDirtyPageBudgets(
       sunSlots,
-      input.frame.settings?.dirtyPageBudget ?? 64,
+      adaptiveStaticBudget,
       Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic)
     )
   ]);

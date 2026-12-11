@@ -381,8 +381,8 @@ export class GeometryPageStreamingRuntimeV1 {
     }
     this.#publicationBatchPages = publicationBatchPages;
     this.#publicationPayloadBytes = options.publicationPayloadBytes ?? 8 * 1024 * 1024;
-    this.#publicationMetadataBytes = options.publicationMetadataBytes ?? 64 * 1024;
-    this.#publicationMetadataRegions = options.publicationMetadataRegions ?? 2048;
+    this.#publicationMetadataBytes = options.publicationMetadataBytes ?? 256 * 1024;
+    this.#publicationMetadataRegions = options.publicationMetadataRegions ?? 8192;
     for (const limit of [this.#publicationPayloadBytes, this.#publicationMetadataBytes, this.#publicationMetadataRegions]) {
       if (!Number.isSafeInteger(limit) || limit < 1) {
         throw new RangeError("Geometry publication byte/region targets must be positive integers");
@@ -976,7 +976,7 @@ export class GeometryPageStreamingRuntimeV1 {
     // frames), while keeping full VSM damage pacing whenever the camera is moving.
     const moving = this.#scheduler.cameraState === "moving";
     const stationaryBacklogBurst =
-      !moving && (!this.#shadowValid || this.#scheduler.stagedCount >= 8);
+      !moving && (!this.#shadowValid || this.#scheduler.stagedCount > 0);
     const opportunity =
       stationaryBacklogBurst ||
       directExpired ||

@@ -22,6 +22,8 @@ export interface VsmDirectionalFrameConstants {
   readonly settings?: Readonly<VsmSettings>;
   readonly cameraPosition: readonly [number, number, number];
   readonly shadowDepthExtent?: number;
+  readonly activeCasterCount?: number;
+  readonly streamingActive?: boolean;
 }
 
 function normalize3(x: number, y: number, z: number): [number, number, number] {

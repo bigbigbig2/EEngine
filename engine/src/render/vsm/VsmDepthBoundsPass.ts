@@ -22,7 +22,11 @@ import {
 } from "../../shaders/vsm/vsm_depth_bounds.js";
 import { VSM_CASTER_INVALIDATION_WGSL } from "../../shaders/vsm/vsm_caster_invalidation.js";
 import { VSM_SPATIAL_COVERAGE_WGSL } from "../../shaders/vsm/vsm_spatial_coverage.js";
-import { VSM_WPO_INACTIVE_FRAME, type VsmFoliageWpoFrame } from "../../shaders/vsm/vsm_foliage_wpo.js";
+import {
+  VSM_WPO_INACTIVE_FRAME,
+  resolveVsmStreamingMinDepthQuantum,
+  type VsmFoliageWpoFrame
+} from "../../shaders/vsm/vsm_foliage_wpo.js";
 import { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { VsmResources } from "./VsmResources.js";
@@ -426,6 +430,12 @@ export class VsmDepthBoundsPass {
           : [0, wpo.fadeRatio, wpo.separateStaticDynamic ? 1 : 0, 0],
         28
       );
+      const maxClipExtent = data.frame.clipOriginExtent.at(-1)?.[2] ?? 0;
+      const minDepthQuantum = resolveVsmStreamingMinDepthQuantum(
+        maxClipExtent,
+        Boolean(data.frame.streamingActive) || this.sourceHeaderCount > 0
+      );
+      packedFloats.set([minDepthQuantum, 0, 0, 0], 32);
       command.writeBuffer(this.constants, 0, packed, 0, VSM_CASTER_BOUNDS_CONSTANT_BYTES);
       if (this.sourceUploadRevision !== this.submittedUploadRevision) {
         const revision = this.sourceUploadRevision;

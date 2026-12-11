@@ -106,7 +106,7 @@ export class GpuModelResidency {
   private readonly assetReleases = new WeakMap<ResidentModelPart, () => void>();
   /** Model opening is bounded before providers can fetch metadata or enqueue
    * codec work. Memory/IO/Worker/page-ready credits remain their own owners. */
-  private readonly preparation = new CookedAssetCredit({ total: 8, encoded: 0, ready: 0 });
+  private readonly preparation = new CookedAssetCredit({ total: 16, encoded: 0, ready: 0 });
 
   constructor(
     private readonly device: GPUDevice,

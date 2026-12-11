@@ -6,7 +6,7 @@ import {
 import { VSM_WPO_WEIGHT_WGSL } from "./vsm_foliage_wpo.js";
 
 export const VSM_CASTER_SNAPSHOT_BYTES = GPU_INSTANCE_RECORD_STRIDE + 32;
-export const VSM_CASTER_BOUNDS_CONSTANT_BYTES = 128;
+export const VSM_CASTER_BOUNDS_CONSTANT_BYTES = 144;
 export const VSM_CASTER_DAMAGE_RECORD_BYTES = 48;
 export const VSM_CASTER_DAMAGE_HEADER_BYTES = 16;
 /** Per asset-reference influence record: min xyz, revision, max xyz, flags. */
@@ -41,6 +41,7 @@ struct BoundsConstants {
   control: vec4u, // invalidate MASK, Product header count, rebuild depth range, remap snapshots
   wpo_origin_dist: vec4f, // xyz: wpo origin, w: wpo disable distance (0 = disabled)
   wpo_params: vec4f, // x: wind max displacement, y: fade ratio, z: separateStaticDynamic (0/1), w: wind ticked (0/1)
+  depth_policy: vec4f, // x: min depth quantum (prevents repeated mid-streaming all_dirty nukes), yzw: reserved
 }
 struct CasterSnapshot {
   instance: EEngineInstanceRecord,
@@ -348,7 +349,8 @@ fn publish_depth(@builtin(local_invocation_index) lane: u32) {
         minimum = min(minimum, prior.x);
         maximum = max(maximum, prior.y);
       }
-      let quantum = exp2(ceil(log2(max(maximum - minimum, 0.02))));
+      let min_quantum = max(0.02, constants.depth_policy.x);
+      let quantum = exp2(ceil(log2(max(maximum - minimum, min_quantum))));
       if (reset || prior.w == 0.0 || minimum < prior.x) {
         minimum = (floor(minimum / quantum) - 1.0) * quantum;
       }

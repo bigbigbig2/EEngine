@@ -31,6 +31,7 @@ export interface AssetAccessEvent {
 export type AssetAccessObserver = (event: AssetAccessEvent) => void;
 type AccessContext = Pick<AssetAccessEvent, "cell">;
 const RELEASE_ENCODED_BYTES = 64 * 1024 ** 2;
+const RELEASE_LOCATOR_CONCURRENCY = 16;
 export interface ReleaseRoot {
   readonly schema: "eengine-asset-release-v2";
   readonly profile: "exact-soa4-query4-image5-scene1";
@@ -62,7 +63,9 @@ export class AssetRelease {
   #locatorReads = 0;
   #locatorHits = 0;
   #locatorEvictions = 0;
+  readonly #rangeConcurrency: number;
   readonly #ioCredit: CookedAssetCredit;
+  readonly #locatorCredit: CookedAssetCredit;
   #scheduler?: AssetRangeScheduler;
   readonly #startupLocations = new Map<string, ReleaseBlobLocation>();
   readonly #startupBytes = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -87,11 +90,17 @@ export class AssetRelease {
     if (
       !Number.isSafeInteger(rangeConcurrency) ||
       rangeConcurrency < 1 ||
-      rangeConcurrency > 16
+      rangeConcurrency > 64
     ) {
-      throw new RangeError("Release range concurrency must be in 1..16");
+      throw new RangeError("Release range concurrency must be in 1..64");
     }
+    this.#rangeConcurrency = rangeConcurrency;
     this.#ioCredit = new CookedAssetCredit({ total: rangeConcurrency, encoded: RELEASE_ENCODED_BYTES, ready: 0 });
+    this.#locatorCredit = new CookedAssetCredit({
+      total: RELEASE_LOCATOR_CONCURRENCY,
+      encoded: RELEASE_ENCODED_BYTES,
+      ready: 0
+    });
   }
 
   static async open(
@@ -141,14 +150,15 @@ export class AssetRelease {
   async #io<T>(
     work: (signal: AbortSignal) => Promise<T>,
     signal?: AbortSignal,
-    bytes = 512 * 1024
+    bytes = 512 * 1024,
+    credit: CookedAssetCredit = this.#ioCredit
   ): Promise<T> {
     const bounded = AbortSignal.any([
       this.#abort.signal,
       AbortSignal.timeout(30000),
       ...(signal ? [signal] : [])
     ]);
-    const release = await this.#ioCredit.acquire({ total: 1, encoded: bytes, ready: 0 }, 1, bounded);
+    const release = await credit.acquire({ total: 1, encoded: bytes, ready: 0 }, 1, bounded);
     try {
       bounded.throwIfAborted();
       return await work(bounded);
@@ -173,27 +183,32 @@ export class AssetRelease {
     if (!entry) {
       throw new Error("Missing release blob prefix");
     }
-    const pending = this.#io(async (bounded) => {
-      const response = await fetch(new URL(relativeUri(entry.uri), this.url), { signal: bounded });
-      const bytes = await boundedResponse(response, entry.bytes, entry.bytes);
-      this.#reads++;
-      this.#fetchedBytes += bytes.length;
-      if ((await imageTextureHash(bytes)) !== entry.id) {
-        throw new Error("Release locator page hash mismatch");
-      }
-      bounded.throwIfAborted();
-      const records = new ReleaseLocatorPage(bytes, prefix);
-      this.#locatorReads++;
-      while (this.#pages.size && this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes) {
-        const key = this.#pages.keys().next().value!;
-        this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
-        this.#pages.delete(key);
-        this.#locatorEvictions++;
-      }
-      this.#metadataBytes += records.retainedBytes;
-      this.#pages.set(prefix, records);
-      return records;
-    }).finally(() => this.#pending.delete(prefix));
+    const pending = this.#io(
+      async (bounded) => {
+        const response = await fetch(new URL(relativeUri(entry.uri), this.url), { signal: bounded });
+        const bytes = await boundedResponse(response, entry.bytes, entry.bytes);
+        this.#reads++;
+        this.#fetchedBytes += bytes.length;
+        if ((await imageTextureHash(bytes)) !== entry.id) {
+          throw new Error("Release locator page hash mismatch");
+        }
+        bounded.throwIfAborted();
+        const records = new ReleaseLocatorPage(bytes, prefix);
+        this.#locatorReads++;
+        while (this.#pages.size && this.#metadataBytes + records.retainedBytes > this.#locatorCacheBytes) {
+          const key = this.#pages.keys().next().value!;
+          this.#metadataBytes -= this.#pages.get(key)!.retainedBytes;
+          this.#pages.delete(key);
+          this.#locatorEvictions++;
+        }
+        this.#metadataBytes += records.retainedBytes;
+        this.#pages.set(prefix, records);
+        return records;
+      },
+      undefined,
+      entry.bytes,
+      this.#locatorCredit
+    ).finally(() => this.#pending.delete(prefix));
     this.#pending.set(prefix, pending);
     return pending;
   }
@@ -477,6 +492,7 @@ export class AssetRelease {
   }
   evidence() {
     const io = this.#ioCredit.evidence();
+    const locatorIo = this.#locatorCredit.evidence();
     return {
       reads: this.#reads,
       fetchedBytes: this.#fetchedBytes,
@@ -485,10 +501,12 @@ export class AssetRelease {
       locatorReads: this.#locatorReads,
       locatorHits: this.#locatorHits,
       locatorEvictions: this.#locatorEvictions,
-      inFlight: io.used.total,
-      inFlightEncodedBytes: io.used.encoded,
-      peakEncodedBytes: io.peak.encoded,
-      waiting: io.waiting,
+      inFlight: io.used.total + locatorIo.used.total,
+      payloadInFlight: io.used.total,
+      locatorInFlight: locatorIo.used.total,
+      inFlightEncodedBytes: io.used.encoded + locatorIo.used.encoded,
+      peakEncodedBytes: Math.max(io.peak.encoded, locatorIo.peak.encoded),
+      waiting: io.waiting + locatorIo.waiting,
       startupRetainedBytes: this.#startupRetainedBytes,
       rangeScheduling: this.#scheduler?.evidence() ?? null
     };
@@ -584,7 +602,9 @@ export class AssetRelease {
         );
       }
       for (const [id, location] of installed) this.#startupLocations.set(id, location);
-      this.#scheduler = new AssetRangeScheduler();
+      this.#scheduler = new AssetRangeScheduler({
+        maxConcurrentRanges: Math.max(24, this.#rangeConcurrency)
+      });
     } finally {
       this.#startupInstalling = false;
     }

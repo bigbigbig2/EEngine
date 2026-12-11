@@ -17,6 +17,56 @@ export const VSM_WPO_FADE_RATIO = 0.2;
 export const VSM_WPO_ORIGIN_DEADZONE_METERS = 1.0;
 /** Dynamic-only pages skip 100% of static geometry; allow up to 256/frame so near swaying shadows stay crisp in fine mips. */
 export const VSM_WPO_SEPARATED_DIRTY_BUDGET = 256;
+/** Physical Roofline page-caster work ceiling (64 pages x 4,096 casters = 262,144 units) keeping single-frame VSM bursts bounded on 15k..2M+ forests. */
+export const VSM_MAX_PAGE_CASTER_WORK_UNITS = 262_144;
+export const VSM_MIN_ADAPTIVE_DIRTY_PAGE_BUDGET = 8;
+
+export function resolveVsmCasterComplexityPageBudget(
+  dirtyPageBudget: number,
+  activeCasterCount = 0,
+  adaptive = true
+): number {
+  if (
+    !adaptive ||
+    dirtyPageBudget <= 0 ||
+    !Number.isFinite(activeCasterCount) ||
+    activeCasterCount <= 4096
+  ) {
+    return dirtyPageBudget;
+  }
+  const cap = Math.max(
+    VSM_MIN_ADAPTIVE_DIRTY_PAGE_BUDGET,
+    Math.floor(VSM_MAX_PAGE_CASTER_WORK_UNITS / activeCasterCount)
+  );
+  return Math.min(dirtyPageBudget, cap);
+}
+
+export function resolveVsmStreamingMinDepthQuantum(
+  maxClipExtent: number,
+  streamingActive: boolean
+): number {
+  if (!streamingActive || !Number.isFinite(maxClipExtent) || maxClipExtent <= 0) {
+    return 0.02;
+  }
+  const target = Math.max(64, maxClipExtent * 0.25);
+  return Math.min(1024, Math.max(64, 2 ** Math.ceil(Math.log2(target))));
+}
+
+export function resolveVsmTier0CoarseAndFineTakeCpu(
+  staticRem: number,
+  tier0CoarseCount: number,
+  tier1FineCount: number
+): { readonly take0: number; readonly take1: number } {
+  const rem = Math.max(0, staticRem >>> 0);
+  const c0 = Math.max(0, tier0CoarseCount >>> 0);
+  const c1 = Math.max(0, tier1FineCount >>> 0);
+  const coarseCap = c1 > 0 && rem > 1 ? Math.max(1, Math.floor((rem + 1) / 2)) : rem;
+  const take0Initial = Math.min(c0, coarseCap);
+  const rem1 = rem - take0Initial;
+  const take1 = Math.min(c1, rem1);
+  const take0 = take0Initial + Math.min(c0 - take0Initial, rem1 - take1);
+  return { take0, take1 };
+}
 
 export function resolveVsmEffectivePageBudget(
   residentSlots: number,

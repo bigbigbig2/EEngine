@@ -22,9 +22,14 @@ interface Request {
   readonly reject: (error: unknown) => void;
 }
 
+export interface AssetRangeSchedulerOptions {
+  readonly maxBytes?: number;
+  readonly maxConcurrentRanges?: number;
+}
+
 export class AssetRangeScheduler {
   private readonly abort = new AbortController();
-  private readonly credit = new CookedAssetCredit({ total: 16 * 1024 ** 2, encoded: 8, ready: 0 });
+  private readonly credit: CookedAssetCredit;
   private pending: Request[] = [];
   private scheduled = false;
   private outstanding = 0;
@@ -44,6 +49,22 @@ export class AssetRangeScheduler {
     string,
     { promise: Promise<ArrayBuffer>; abort: AbortController; users: number; done: boolean }
   >();
+
+  constructor(options: AssetRangeSchedulerOptions = {}) {
+    const maxBytes = options.maxBytes ?? 32 * 1024 ** 2;
+    const maxConcurrentRanges = options.maxConcurrentRanges ?? 24;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1024 * 1024 || maxBytes > 256 * 1024 ** 2) {
+      throw new RangeError("Range scheduler byte credit must be in 1 MiB..256 MiB");
+    }
+    if (
+      !Number.isSafeInteger(maxConcurrentRanges) ||
+      maxConcurrentRanges < 1 ||
+      maxConcurrentRanges > 64
+    ) {
+      throw new RangeError("Range scheduler concurrency must be in 1..64");
+    }
+    this.credit = new CookedAssetCredit({ total: maxBytes, encoded: maxConcurrentRanges, ready: 0 });
+  }
 
   setDemand(ranges: readonly { uri: string; offset: string; bytes: number }[]): void {
     this.demand.clear();
@@ -226,7 +247,7 @@ export class AssetRangeScheduler {
       this.logicalRequests++;
       if (!this.scheduled) {
         this.scheduled = true;
-        setTimeout(() => this.flush(), 0);
+        queueMicrotask(() => this.flush());
       }
     });
   };
@@ -236,7 +257,7 @@ export class AssetRangeScheduler {
     const pending = this.pending.splice(0, 256);
     if (this.pending.length) {
       this.scheduled = true;
-      setTimeout(() => this.flush(), 0);
+      queueMicrotask(() => this.flush());
     }
     const live: Request[] = [];
     for (const request of pending) {

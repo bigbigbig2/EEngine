@@ -272,7 +272,7 @@ export class AssetReleaseScene {
     }
     const release = await AssetRelease.open(url, signal, observeAccess, {
       locatorCacheBytes: options.locatorCacheBytes,
-      rangeConcurrency: options.rangeConcurrency
+      rangeConcurrency: options.rangeConcurrency ?? 24
     });
     // Begin downloading the 2.8 MB startup index in parallel with scene/material JSON.
     release.prefetchStartupIndex();
@@ -860,11 +860,38 @@ export class AssetReleaseScene {
     const keys: string[] = [];
     let placements = 0;
     try {
+      const waveSize = 8;
+      let wave: CellEntry[] = [];
+      const flushWave = async () => {
+        if (wave.length === 0) {
+          return;
+        }
+        const current = wave;
+        wave = [];
+        const results = await Promise.allSettled(
+          current.map(async (cell) => {
+            await this.activateCell(cell, scene, signal);
+            return cell;
+          })
+        );
+        for (const res of results) {
+          if (res.status === "fulfilled") {
+            keys.push(res.value.key);
+            placements += res.value.count;
+          }
+        }
+        const failure = results.find((res): res is PromiseRejectedResult => res.status === "rejected");
+        if (failure) {
+          throw failure.reason;
+        }
+      };
       for await (const cell of this.cells(signal)) {
-        await this.activateCell(cell, scene, signal);
-        keys.push(cell.key);
-        placements += cell.count;
+        wave.push(cell);
+        if (wave.length >= waveSize) {
+          await flushWave();
+        }
       }
+      await flushWave();
       if (placements !== this.product.placements)
         throw new Error("Complete scene directory omitted authored placements");
       let detached = false;
@@ -928,23 +955,44 @@ export class AssetReleaseScene {
         this.deactivateCell(key);
       }
     };
+    const runBlockWave = async (
+      jobs: readonly { cell: CellEntry; blocks: readonly number[] }[]
+    ): Promise<void> => {
+      for (let start = 0; start < jobs.length; start += 8) {
+        const slice = jobs.slice(start, start + 8);
+        const results = await Promise.allSettled(
+          slice.map((job) => this.activateCellBlocks(job.cell, job.blocks, scene, signal))
+        );
+        for (const res of results) {
+          if (res.status === "fulfilled") {
+            attached.push(res.value);
+          }
+        }
+        const failure = results.find((res): res is PromiseRejectedResult => res.status === "rejected");
+        if (failure) {
+          throw failure.reason;
+        }
+      }
+    };
     try {
       if (!prefetched) {
         await this.release.prefetchStartup(plan.dependencies, signal);
       }
       const selections = new Map(plan.selected.map(({ cell, blocks }) => [cell, blocks]));
+      const startupJobs: { cell: CellEntry; blocks: readonly number[] }[] = [];
       for (const [index, cell] of plan.cells.entries()) {
         const entry = { key: cell.key, count: cell.count, blob: cell.blob, bounds: [...cell.bounds] };
         const selected = plan.selectedBlocks ? selections.get(index) ?? [] : cell.blocks.map(({ index }) => index);
         const wanted = new Set(selected);
         for (let first = 0; first < selected.length; first += 32) {
-          attached.push(await this.activateCellBlocks(entry, selected.slice(first, first + 32), scene, signal));
+          startupJobs.push({ cell: entry, blocks: selected.slice(first, first + 32) });
         }
         const blocks = cell.blocks.map(({ index }) => index).filter((block) => !wanted.has(block));
         if (blocks.length) {
           remaining.push({ cell: entry, blocks, next: 0 });
         }
       }
+      await runBlockWave(startupJobs);
       return {
         get remaining() { return remaining.length !== 0; },
         finishStartup: () => {
@@ -955,26 +1003,24 @@ export class AssetReleaseScene {
         },
         advance: async () => {
           // Attach up to 512 remaining off-screen blocks per advance (16 x 32-block chunks)
-          // so post-first-frame off-screen membership lands in a single GpuScene mutation
-          // rather than 4+ sequential waves that repeatedly full-invalidate VSM and GiWorldSdf.
+          // in 8-way parallel waves so post-first-frame off-screen membership lands in a single
+          // GpuScene mutation without 16 sequential IO round-trips.
           let budget = 512;
+          const jobs: { cell: CellEntry; blocks: readonly number[] }[] = [];
           while (budget > 0 && remaining.length > 0) {
             const batch = remaining[0]!;
             const take = Math.min(32, budget, batch.blocks.length - batch.next);
-            attached.push(
-              await this.activateCellBlocks(
-                batch.cell,
-                batch.blocks.slice(batch.next, batch.next + take),
-                scene,
-                signal
-              )
-            );
+            jobs.push({
+              cell: batch.cell,
+              blocks: batch.blocks.slice(batch.next, batch.next + take)
+            });
             batch.next += take;
             budget -= take;
             if (batch.next >= batch.blocks.length) {
               remaining.shift();
             }
           }
+          await runBlockWave(jobs);
         },
         detach
       };
