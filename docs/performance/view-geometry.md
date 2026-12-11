@@ -11,7 +11,7 @@ verifies:
 
 # View Geometry 遍历容量实测
 
-工作线见 [View Geometry 遍历容量](../history/workstreams/view-geometry-capacity.md)。原始产物在 `.local/validation/`，下文按目录给出。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。工作线见 [View Geometry 遍历容量](../history/workstreams/view-geometry-capacity.md)。原始产物在 `.local/validation/`，下文按目录给出。
 
 ## G1 静态波宽分批：离线批次模拟（2026-11-27，CPU）
 

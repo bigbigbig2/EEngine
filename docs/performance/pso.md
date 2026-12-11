@@ -9,7 +9,7 @@ verifies:
 
 # 材质 PSO 冷编译
 
-口径规则见 [性能基线入口](README.md)。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。
 
 ## 2.6 材质 PSO 冷编译（2026-11-21，RTX 2060 SUPER 8 GB，驱动 610.88，i7-11700 8C/16T，Chrome 156，`1203a2f2`）
 

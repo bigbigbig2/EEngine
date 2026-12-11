@@ -1,6 +1,6 @@
 # EEngine
 
-GPU-Driven WebGPU Rendering Engine，面向现代实时渲染与高几何密度场景。当前处于 pre-v0.1：先完善功能效果，再集中优化完整组合；目标不等于已完成的能力或性能资格。
+GPU-Driven WebGPU Rendering Engine，面向现代实时渲染与高几何密度场景。全局目标为**逼近硬件物理极限的极致性能（Hardware Roofline）**与**媲美顶级现代化光线追踪 AAA 游戏引擎的画质**（废除 1080p 60 FPS 等固定帧预算封顶口径，度量规约见 [AGENTS.md](AGENTS.md) 与 [统一性能与画质度量账本](docs/performance/README.md)）。当前处于 pre-v0.1：目标不等于已完成的能力或性能资格，现役能力以源码与实测账本为准。
 
 ## Repository
 

@@ -20,7 +20,7 @@ verifies:
 
 [日志](gi-lab-full-test-log.md) · [诊断系统设计](../design/eengine-render-diagnostics-v3-2026-12.md) · [gi-lab 示例](../../examples/modules/gi-lab/README.md) · [种子用例](../../validation/labs/proving-ground/pg-seed-gi-lab/pg.case.json) · [验证入口](../VALIDATION.md) · [诊断 v3 原工作线（历史）](../history/workstreams/render-diagnostics-v3.md)
 
-**全局目标**：极致性能（逼近硬件极限）+ AAA 顶级画质，口径见 [AGENTS.md](../../AGENTS.md)「全局目标」。本工作线是它在 gi-lab 上的落地。
+**全局目标**：极致性能（逼近硬件物理极限 Hardware Roofline）+ 媲美顶级现代化光线追踪 AAA 游戏引擎画质（废除 `1080p 60 FPS` 等固定帧预算封顶口径），定义与核算规约见 [AGENTS.md](../../AGENTS.md)「全局目标」与 [统一性能与画质度量账本](../performance/README.md)。本工作线是它在 gi-lab 上的落地。
 
 ## 状态（2026-12-11）
 
@@ -50,7 +50,7 @@ verifies:
    - 效果：L0 运行时与错误、L2 材质 BRDF、L3 太阳直射 / VSM、L3b 局部光、L4 AO、L5 GI、L6 反射、L7 时域 / 曝光 / 后处理。
    - 状态：静止收敛、运动（平移、甩镜、绕柱去遮挡、跨区扫掠）、切镜收敛、静止闪烁、光照预设、动态开关、质量档 `performance` / `quality`。
 2. **真值**：T0 解析太阳可见度（每个位姿）；T1 Cycles（全部静态位姿，内容哈希缓存）；T2 引擎参考 / 冻结收敛帧（时域）；T3 白炉（材质能量）；以及逐模块 Capture-only 开关的反事实。
-3. **性能同账**：每个位姿同时记录逐 pass GPU 时间；Top pass 在本机（GTX 1650 Ti）估算硬件上限效率。画质修复和性能优化共用这本账。
+3. **性能同账**：每个位姿同时记录逐 pass 真 GPU 时间戳；重点 pass 按 [统一性能与画质度量账本](../performance/README.md) 核算工作量、目标 GPU（如本机 GTX 1650 Ti）理论物理下限 $T_{\text{floor}}$ 与 Roofline 效率 $\eta$，同步盯防运动/失效长尾。画质修复和性能优化共用这本账。
 4. **缺陷台账**：按 owner 汇总、按严重度排序；每条都有复现位姿、裁切、真值对照、反事实一致率和该 owner 的耗时。
 5. **修复顺序**：按渲染链从上游到下游，上游错误会污染下游：L3 阴影 → L4 AO → L5 GI → L6 反射 → L7 时域。每修一项跑 `diag:layer` 加该 owner 的位姿，确认目标缺陷消失、其他缺陷不变差、耗时不回退。
 6. **完成标准**：台账清零或只剩用户认可的残差；阈值经用户确认冻结；性能账无未解释回退；用户目视确认。
@@ -82,7 +82,7 @@ verifies:
   4. **全量收尾**：台账清零或只剩用户认可的残差；阈值经用户确认冻结；性能同账无未解释回退；用户目视确认。
 - **时间预算**（1080p；2026-12-09 实测普通静态位姿约 24 s / 个，720p 时约 10 s；T1 缓存按相机与分辨率寻址，1080p 首次需全部重渲）：首次全量约 45–60 min，之后约 25–35 min，单条修复验证 2–5 min。全量超过 60 min 才做提效（GPU 侧统计归约、自适应收敛）；提效不得降低诊断分辨率。
 - **分辨率（2026-12-09 用户决定，强约束）**：诊断一律 **1920×1080**（用户屏幕分辨率），运行器默认值与全部用例 `viewport` 均为 1920×1080，不得改回 720p 或用低分辨率替代。白炉 `pg-t3-white-furnace` 是解析球体能量测试，与分辨率无关，保持 960×600。像素类阈值（`*Px`）原在 720p 下标定，在 1080p 下需随阈值冻结一起重新确认；S1–S5 表中的数字来自 720p，以 1080p 基线为准。
-- **性能同账**：每个位姿记录逐 pass GPU 时间；Top 5 pass 给出工作量和本机（GTX 1650 Ti）硬件上限估算。
+- **性能同账**：每个位姿记录逐 pass 真 GPU 时间；Top 5 pass 按 [统一性能与画质度量账本](../performance/README.md) 给出活跃工作量、字节/算力账及本机（GTX 1650 Ti）Roofline 物理下限效率估算。
 - **用户机位**：2026-12-09 截图对应内置 `specular` 视角（红墙体内，T1 往返判 INVALID），用于 T0 / 时域 / 反事实；T1 用墙外等价机位 `t1-specular` / `t1-specular-floor`。
 - **范围**：诊断侧可改 `tools/diagnostics/**`、`tools/tests/**`、`validation/labs/proving-ground/**`、`examples/modules/gi-lab/**`、`engine/src/devtools/**`；修复阶段按台账 owner 改对应生产代码，范围外核心系统或外部 ABI 按根 AGENTS.md 停问。
 - **提交**：基线台账（工具与用例改动）一个提交；修复按 owner 成组提交；收尾一个提交。

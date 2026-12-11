@@ -47,7 +47,7 @@ verifies:
 
 2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见终止记录（历史归档 `6c526446:docs/design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md`）。
 
-2026-10-14 起按用户方向先完善功能效果，再集中优化完整组合。V5 已落地实现继续使用，未完成的性能资格保留责任；不以旧性能计划先通过作为 AO、VT 等新功能的统一前置。长期目标仍为 GPU-Driven、WebGPU Native、AAA 画面与可持续扩展，低内存设备按实际能力与工作集分档；按2026-10-17用户要求，4GB不是复杂大场景或全部效果的质量承诺。
+2026-10-14 起按用户方向先完善功能效果，再集中优化完整组合。V5 已落地实现继续使用，未完成的性能资格保留责任；不以旧性能计划先通过作为 AO、VT 等新功能的统一前置。现行全局最高强约束已统一为：**GPU-Driven、WebGPU Native、逼近硬件物理极限（Hardware Roofline）的极致性能、媲美顶级现代化光线追踪 AAA 游戏引擎的画质与可持续扩展**（彻底废除 `1080p 60 FPS / 16.667 ms` 等固定帧预算封顶口径；4 GB 与 8 GB+ 设备按实际物理工作集准入，4 GB 不构成超大规模工作集全驻留保证，但在各自承载的工作集内执行同等严格的硬件 Roofline 效率与物理无偏画质要求，见 [AGENTS.md](../../AGENTS.md) 与 [统一性能与画质度量账本](../performance/README.md)）。
 
 ## 1. 唯一生产路径与职责
 

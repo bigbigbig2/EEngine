@@ -18,7 +18,7 @@ verifies:
 
 # 体积云实测
 
-口径规则见 [性能基线入口](README.md)。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。
 
 ## 3.1 W3-R 忠实移植体积云真 GPU Timestamp 实测（2026-12-02，NVIDIA Turing RTX 2060 级，Chrome 158 Headless，1920×1080，`GPUQuerySet("timestamp")`）
 

@@ -18,12 +18,12 @@ verifies:
 | 追当前帧、资产或效果的执行路径 | [领域与 Owner 索引](domains/README.md) → 相关源码与直接消费者 |
 | 继续模块或准备交接 | 下面的工作线，先看顶部状态与当前模块；设计与日志从工作线进入 |
 | 找稳定 ABI、协议或上游出处 | [规范](specs/README.md) · [ADR](adr/README.md) · [来源账本](porting/README.md) |
-| 选检查、定位失败、复现结果 | [验证入口](VALIDATION.md) · [性能基线](performance/README.md) |
+| 选检查、定位失败、复现结果 | [验证入口](VALIDATION.md) · [统一性能与画质度量账本](performance/README.md) |
 | 看专题测评结论（日期快照） | `reports/`，最新：[引擎 vs Cycles 观感对标基线（2026-12-10）](reports/2026-12-10-cycles-parity-baseline/README.md) |
 
 ## 2. 工作线
 
-全局目标：**极致性能（逼近硬件极限）+ AAA 顶级画质**，口径见 [AGENTS.md](../AGENTS.md)「全局目标」。
+全局目标：**极致性能（逼近硬件物理极限 Hardware Roofline）+ 媲美顶级现代化光线追踪 AAA 游戏引擎画质**（废除 `1080p 60 FPS` 等固定帧预算封顶口径），定义与核算规约见 [AGENTS.md](../AGENTS.md)「全局目标」与 [统一性能与画质度量账本](performance/README.md)。
 
 | 工作线 | 状态 |
 | --- | --- |
@@ -31,7 +31,7 @@ verifies:
 | [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md) | 未闭合，暂停 |
 | [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md) | 未闭合，暂停 |
 
-已结项的工作线（V2 极致性能、渲染架构大重构、GI、植被、天空天气、局部光与后处理、森林密集场景、View Geometry 容量、PSO 冷编译、渲染诊断 v3）及两份体检 / 验收总账在 `docs/history/`，结论摘要见[历史架构摘要](architecture/history-summary.md)，实测见[性能基线](performance/README.md)。
+已结项的工作线（V2 极致性能、渲染架构大重构、GI、植被、天空天气、局部光与后处理、森林密集场景、View Geometry 容量、PSO 冷编译、渲染诊断 v3）及两份体检 / 验收总账在 `docs/history/`，结论摘要见[历史架构摘要](architecture/history-summary.md)，实测与待清偿架构欠账见[统一性能与画质度量账本](performance/README.md)。
 
 ## 3. 历史与参考
 

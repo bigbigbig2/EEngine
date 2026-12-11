@@ -10,7 +10,7 @@ verifies:
 
 # 植被实测
 
-口径规则见 [性能基线入口](README.md)。设备：RTX 2060 SUPER 8 GB，Chrome（Headless 157/158），1920×1080，SSE 4，VSM 开。原始数据在 `.local/validation/`，不入库。逐次过程见 Git 历史（`b166c43d` 及之前）。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。设备：RTX 2060 SUPER 8 GB，Chrome（Headless 157/158），1920×1080，SSE 4，VSM 开。原始数据在 `.local/validation/`，不入库。逐次过程见 Git 历史（`b166c43d` 及之前）。
 
 ## 现役基线（新设计的出发点）
 

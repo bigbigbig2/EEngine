@@ -5,7 +5,7 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, sh
 
 # EEngine Director (ECP v1)
 
-使用 **EEngine Control Plane (`ECP v1`)** 闭环驱动 EEngine 实时场景的零付费资产接入、影视级布光与 Lookdev、高频 WGSL/Pass 热替换调试、全帧 HDR/NaN 排错与 60 FPS 硬件性能门禁。
+使用 **EEngine Control Plane (`ECP v1`)** 闭环驱动 EEngine 实时场景的零付费资产接入、影视级布光与 Lookdev、高频 WGSL/Pass 热替换调试、全帧 HDR/NaN 排错与硬件物理极限（Roofline）/ 光追 AAA 真值性能画质门禁。
 
 ## 入口与硬性护栏
 
@@ -41,7 +41,7 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, sh
 6. **画质与性能门禁 + 一键写回代码**：
    - 有参考图或基线图时运行 `diff baseline.png` 检查 SSIM / PSNR / MAE 与差异热力图；
    - 运行 `scan-hdr` 确认全帧 `0 NaN / 0 Inf / 0 负值`；
-   - 运行 `perf` / `abba` / `memory` 守住帧时与显存预算；
+   - 运行 `perf` / `abba` / `memory` 按[统一性能与画质度量账本](../../../docs/performance/README.md)核验逐 Pass Roofline 效率与显存工作集；
    - 达标后导出版本化 JSON 与可直接嵌入源码的 TypeScript 代码：
      ```powershell
      node tools/ecp.mjs preset-export lookdev.preset.json

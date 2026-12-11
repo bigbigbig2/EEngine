@@ -59,8 +59,8 @@ verifies:
 | 约束 | 含义 |
 | --- | --- |
 | WebGPU，无硬件光追、无 64 位原子、无 bindless | 所有求交都是 compute 软件实现（屏幕 HiZ、SDF、精确三角形查询） |
-| 开发机 GTX 1650 Ti 4 GB，1080p / 60 FPS（16.7 ms） | `quality` 档以 RTX 2060S 为目标，1650 Ti 只承诺 `performance` |
-| [AGENTS.md](../../AGENTS.md) 全局目标：逼近硬件极限的性能 + AAA 画质，同一本账 | 画质修复不能靠加 pass 换；性能优化不能牺牲对账 |
+| 桌面独显硬件物理极限（Hardware Roofline），废除 `1080p 60 FPS / 16.7 ms` 固定帧预算封顶口径 | `1920×1080（DPR 1）` 仅作标准诊断与真值对标基准视口；开发基准卡 GTX 1650 Ti（4 GB，`192.0 GB/s`）与对照卡 RTX 2060 SUPER（8 GB，`448.0 GB/s`）按物理工作集准入，在各自工作集内执行同等逐 Pass $T_{\text{floor}}$ / $\eta$ 核算（见 [统一性能与画质度量账本](../performance/README.md)） |
+| [AGENTS.md](../../AGENTS.md) 全局目标：逼近硬件物理极限（Hardware Roofline）+ 媲美顶级现代化光追 AAA 引擎画质，同一本账 | 画质修复不能靠加冗余 pass 或调魔法常数换；性能优化不能牺牲 Cycles 分项对账与感知/时域真值 |
 | [Native Shading 不变量](../architecture/native-shading.md) | 每个 opaque 像素一个 HDR 写者；Reflection / GI 必须声明与 IBL 的替换关系，不重复叠加能量 |
 
 ## 2. 一帧的光照链

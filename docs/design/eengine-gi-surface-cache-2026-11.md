@@ -30,11 +30,11 @@ verifies:
 | --- | --- | --- |
 | 桌面 WebGPU 2026 core，无硬件 RT；不默认依赖 64 位原子、bindless、mesh shader | [PRODUCT](../PRODUCT.md)、[WEBGPU](../WEBGPU.md) | 所有求交都是 compute 软件实现；只用 32 位原子 |
 | 高几何密度、大量实例、以静态为主 | PRODUCT | 世界侧成本不能随三角形数或实例数增长；静态内容稳态应几乎零更新 |
-| 1080p / DPR 1 / 60 FPS；开发机 GTX 1650 Ti，目标卡 RTX 2060 SUPER（暂无整机数据） | PRODUCT | 1650 Ti 只承诺 `performance` 档；`quality` 档以 2060S 为目标，1650 Ti 上只记录 |
-| full-rate fused NativeSurface，不建通用 G-buffer，NativeSurface 是唯一 opaque HDR 写者 | [Native Shading 不变量](../architecture/native-shading.md) §1、§3 | GI 只产出低分辨率产品，由 NativeSurface 用自己的材质法线求值；GI 与 diffuse IBL 是替换/混合关系，不叠加 |
+| 基准视口 `1920×1080 / DPR 1`，废除 `60 FPS` 固定帧预算封顶口径；开发基准卡 GTX 1650 Ti（4 GB），桌面对照卡 RTX 2060 SUPER（8 GB） | [PRODUCT](../PRODUCT.md)、[统一性能与画质度量账本](../performance/README.md) | 4 GB 与 8 GB+ 设备按物理工作集准入，在各自工作集内执行同等逐 Pass 硬件 Roofline 下限效率（$T_{\text{floor}}$ / $\eta$）与现代光追 AAA 真值门禁 |
+| full-rate fused NativeSurface，不建通用 G-buffer，NativeSurface 是唯一 opaque HDR 写者 | [Native Shading 不变量](../architecture/native-shading.md) §1、§3 | GI 只产出低分辨率产品，由 NativeSurface 用自己的材质法线求值；GI 与 diffuse IBL 是替换/混合关系，不叠加（现役受光不透明表面已演进为紧凑 Split MRT + `OpaqueDeferredLightingPass`，见[光照架构评审](eengine-lighting-shading-architecture-2026-12.md)） |
 | 自由相机、实时太阳与天空、少量 transform/material patch | 原 GI 合同（沿用） | 相机移动不能让已收敛的光照失效；换光有快路径；patch 有明确失效语义 |
 
-**画质目标（不是硬门）：** 多次反弹的漫反射 GI；屏幕内接触级细节（来自屏幕追踪）；离屏颜色正确（来自真实材质）；≥ 10 cm 的墙体不漏光；粗糙镜面使用 GI 的天空可见度做遮蔽。**非目标：** 镜面级离屏精确反射、厚度 < 10 cm 的严格不漏光、蒙皮/全动态内容的高质量 GI、任意数量局部灯（列入后续模块）。
+**G1–G5 初始建设期画质边界（注：现役全局硬门已升级为 [AGENTS.md](../../AGENTS.md) 与 [统一性能与画质度量账本](../performance/README.md) P5 光追 AAA 真值同账）：** 多次反弹的漫反射 GI；屏幕内接触级细节（来自屏幕追踪）；离屏颜色正确（来自真实材质）；≥ 10 cm 的墙体不漏光；粗糙镜面使用 GI 的天空可见度做遮蔽。**本初始设计尚未覆盖、已转入后续架构演进的欠账：** 极光滑屏外锐利镜面反射（M4 / 稀疏精确三角形 Hit Lighting）、厚度 < 10 cm 薄几何近场精细遮蔽（逐实例近场 Mesh SDF）、全动态场景 0 帧延迟 GI 闭环（M3b）与多局部光源间接光。
 
 ### 1.2 决策：选 "屏幕 probe + 世界表面缓存" 流派
 
@@ -452,7 +452,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 用户的目标是"极致高性能 + 高效果"。按 EEngine 的定位，这个目标分两档兑现，而不是一套参数通吃：
 
-| 能力 | performance（1650 Ti 承诺） | quality（2060S 目标） | 引入模块 |
+| 能力 | `performance` 档（G1–G4 建设期定义） | `quality` 档（G1–G4 建设期定义） | 引入模块 |
 | --- | --- | --- | --- |
 | 太阳 + 天空多次反弹、离屏颜色 | ✓ | ✓ | G1 + G2 |
 | 屏内接触细节 | 16 px probe（4 spp） | 16 px probe（8 spp） | G2 |
@@ -461,9 +461,9 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 | 运动物体不打断 GI | ✓（运动物体只作为接收者） | ✓ | G3a |
 | 大实例数 / 植被遮挡 | ✓（体积近似） | ✓ | G3c / G3d |
 | 粗糙镜面兜底 | probe SH 段 | 加射线段 | G4a |
-| 帧预算（GI 增量 P95） | ≤ 6 ms 硬门 / ≤ 4 ms 目标（G2）；每个 G3 子模块另给增量上限 | 2060S 实测后定 | — |
+| 建设期阶段性增量上限（现役已被 Roofline 账本取代） | G2 历史上限 ≤ 6 ms 硬门 / ≤ 4 ms 目标 | 2060S 实测校准 | — |
 
-每个 G3 / G4 子模块开工时，都要在工作线写明自己的帧增量上限，所有子模块之和不能突破上表的预算。超出就先用本层的调节杠杆，不挤占其他层的预算。
+> 注：上表毫秒数为 2026-11 G2–G4 首次连通阶段的准入护栏；现役生产性能考核已废除固定毫秒配额封顶，统一按 [统一性能与画质度量账本](../performance/README.md) 逐 Pass 硬件 Roofline 物理下限（$T_{\text{floor}}$ / $\eta$）与动态长尾同账执行。
 
 ### 6.7 G5 · C-WebGPU 动态稳态架构升级（详细设计）
 

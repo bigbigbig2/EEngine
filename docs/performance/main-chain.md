@@ -9,11 +9,11 @@ verifies:
 
 # V6 主链基线
 
-口径规则见 [性能基线入口](README.md)。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。
 
 ## 1. V6 主链（无 GI）硬件实测基线（GTX 1650 Ti 4 GiB，1920×1080，DPR 1，Scale 1.0）
 
-条件：Chrome Headless 156、NVIDIA Driver 581.42、i7-10750H，同资产原 Cooked Release，串行四腿 `A1→B1→B2→A2` ABBA，各腿 256 帧（自然往返 768 帧）。**注意：GTX 1650 Ti 不是目标 8 GB 显卡（RTX 2060 SUPER 正式 V6 整合复测尚待执行）。**
+条件：Chrome Headless 156、NVIDIA Driver 581.42、i7-10750H，同资产原 Cooked Release，串行四腿 `A1→B1→B2→A2` ABBA，各腿 256 帧（自然往返 768 帧）。**注：本组数据采集于 4 GB 开发基准卡 GTX 1650 Ti（`192.0 GB/s`）；8 GB 桌面对照卡 RTX 2060 SUPER（`448.0 GB/s`）按账本双卡物理规格独立核算 Roofline 效率。**
 
 ### 1.1 各模块累计收益摘要
 

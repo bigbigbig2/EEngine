@@ -41,7 +41,7 @@ verifies:
 | **反射** | `SssrRuntime.ts`、`sssr_intersect.ts` | 名为 SSSR，实为统一反射：屏幕 HiZ 步进；屏外粗糙度 < 0.30 走与 GI 共用的 `gi_world_trace` + 表面缓存，≥ 0.30 读 GI 屏幕探针方向辐亮度；逃逸取天空。GI 开启时粗糙度 > `sssrMaxRoughness = 0.35` 全交 GI 镜面。 |
 | **光照合成** | `OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts` | `NativeSurface/DeferredResolve`：Phase 1 直接光（自发光 + 局部光 + 太阳）→ Phase 2 GI 漫反射与 IBL 混合 → Phase 3 反射合成 → Phase 3B ambient fill。无统一分项合同（评审 Q5）。 |
 | **透明、统一雾与环境合成** | `NativeTransparency.ts`、`FogView.ts`、`LightShaftsPass.ts`、`EnvironmentResolvePass.ts` | 默认 Post-TSR Separate Translucency（间接光读背后不透明表面的 GI 探针，2026-12-10）；按需四近层 + 加权尾 WBOIT（间接光为天空 IBL）。W2 三段统一雾（`0.5–300 m` 时域 3D Froxel + `> 300 m` 双层解析高度雾 + 可选 `1/4` Res 远景太阳光束）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |
-| **体积云视图（`CloudView`）** | `CloudView.ts`、`CloudTemporal.ts`、`PhysicalWeather.ts`、`shaders/clouds.ts` | 引擎默认（2026-11-24）1/2 内部分辨率网格 + 4×4 交错、march jitter 开、Catmull-Rom 合成；1/4 网格只允许 smooth（sharp 被夹到 2×2 texel 会出 4×4 像素阶梯）。全分辨率网格必须配 8×8 交错（2×2 时积分约 15.7 ms）。已知缺口：相机运动时细节约减半。数字见[性能基线](../performance/README.md)「体积云视图网格与时域」。 |
+| **体积云视图（`CloudView`）** | `CloudView.ts`、`CloudTemporal.ts`、`PhysicalWeather.ts`、`shaders/clouds.ts` | 引擎默认（2026-11-24）1/2 内部分辨率网格 + 4×4 交错、march jitter 开、Catmull-Rom 合成；1/4 网格只允许 smooth（sharp 被夹到 2×2 texel 会出 4×4 像素阶梯）。全分辨率网格必须配 8×8 交错（2×2 时积分约 15.7 ms）。已知缺口：相机运动时细节约减半。实测见[体积云分账](../performance/clouds.md)（总纲见[统一性能与画质度量账本](../performance/README.md)）。 |
 
 ## GI 设置与内容约束
 

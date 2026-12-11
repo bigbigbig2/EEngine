@@ -3,26 +3,101 @@ id: performance/readme
 state: current
 verifies:
   files:
+    - AGENTS.md
+    - docs/PRODUCT.md
     - docs/VALIDATION.md
+    - docs/architecture/native-shading.md
     - validation/labs/architecture-reconstruction/run.mjs
     - validation/labs/gi-visual/gate.mjs
     - engine/tests/oracle/gi-quality-gpu.mjs
+    - tools/diagnostics/parity.mjs
+    - tools/diagnostics/component-ledger.mjs
+    - tools/diagnostics/quick/run.mjs
 ---
 
-# 性能基线
+# 统一性能与画质度量账本（Hardware Roofline & AAA Parity Ledger）
 
-实测摘要写入下方对应主题页，证据口径见 [验证入口](../VALIDATION.md#验收证据)。原始产物留 `.local/`；从工作树移出的旧大文件按需用 `git show 6c526446:docs/performance/<path>` 查阅。
+本页是 EEngine 全引擎性能与画质同账的**唯一权威度量规约与实测总入口**，承载 [AGENTS.md](../../AGENTS.md)「全局目标」与 [产品边界](../PRODUCT.md) 的落地核算。证据采集与运行门禁见 [验证入口](../VALIDATION.md#验收证据) 与 [诊断工具说明](../../tools/diagnostics/README.md)；原始实测产物存放在 `.local/`。
 
+---
 
-| 主题 | 页面 |
-| --- | --- |
-| V6 主链（无 GI） | [main-chain.md](main-chain.md) |
-| GI（含计时注意、画质定量） | [gi.md](gi.md) |
-| 材质 PSO 冷编译 | [pso.md](pso.md) |
-| 植被（Pine、OEGPACK 7） | [vegetation.md](vegetation.md) |
-| View Geometry 遍历容量 | [view-geometry.md](view-geometry.md) |
-| 体积云 | [clouds.md](clouds.md) |
+## 1. 账本总纲：废除固定帧预算，锚定双极物理标尺
 
-## 3. 历史数据
+EEngine 的工程度量同时受以下两条不可妥协的全局硬约束支配，绝不以一方换另一方：
 
-Surfel GI V2 与 GI V3（M0–M5）的隔离实测已随方案退役，见 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 与 Git `7241c20a` 及之前版本。V6 各阶段的完整过程见 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。
+1. **性能标尺——逼近硬件物理极限（Hardware Roofline）**
+   - **彻底废除「1080p 60 FPS / 16.667 ms 帧预算」式的及格线与封顶线**。`1920×1080（DPR 1）` 仅作为统一诊断与跨渲染器真值对标的基准视口，绝不是性能优化的终点。
+   - 无论当前整帧耗时是 `25 ms` 还是 `5 ms`，只要任一 Pass 的实测耗时显著偏离其在目标 GPU 上的 **理论物理下限（DRAM/L2 带宽下限、ALU/纹理吞吐下限）**，或存在同类工作重复执行、冗余全屏显存往返、单队列 Pass 碎片屏障空转、低占用率及流送/失效长尾尖刺，即判定为**未清偿的性能欠账**。
+2. **画质标尺——媲美顶级现代化光线追踪 AAA 游戏引擎**
+   - **脱离画质真值账的性能数字一律无效**。禁止靠有偏近似、能量截断、降低内部物理精度或魔法常数混合换取耗时下降。
+   - 所有模块与整帧性能账必须绑定同提交、同场景下的离线物理真值（T0 解析射线、T1 Blender Cycles 参考档、T2 零摊销参考、T3 白炉物理不变量），在直接光半影、多跳间接漫反射与色溢、锐利至粗糙连续过渡的屏内外镜面反射、近场薄几何精细遮蔽、全动态场景 0 帧延迟光影及物理大气/透明介质上，正面看齐现代顶级光线追踪 AAA 游戏引擎（如 UE5 硬件/软件 Lumen 与实时路径追踪标杆）。
+
+---
+
+## 2. 逐 Pass 硬件物理极限（Roofline）核算模型
+
+任何现役热点剖析、新效果准入（Cost Card）与性能优化归因，必须按以下物理模型逐 Pass / Scope 拆账，不接受未解释的黑盒毫秒数：
+
+### 2.1 理论物理下限与极限效率公式
+
+对单个 GPU Scope / Pass，先由源码与活跃工作集推算算法最小必需资源消耗，再除以目标 GPU 的物理峰值吞吐，得到该 Pass 的**理论物理下限 $T_{\text{floor}}$** 与 **Roofline 硬件极限效率 $\eta$**：
+
+$$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac{W_{\text{alu}}}{FLOPS_{\text{peak}}},\; \frac{W_{\text{tex}}}{TEX_{\text{peak}}}\right), \qquad \eta = \frac{T_{\text{floor}}}{T_{\text{measured}}} \in (0, 100\%]$$
+
+每个登记入账的重点 Pass 必须说清以下 **6 项物理指标**：
+
+1. **活跃工作量（Active Work Elements）**：实际参与计算的像素、瓦片（Tile）、几何簇（Cluster）、屏幕探针（Probe）或射线数。可稀疏化的工作（如镜面追踪、局部光着色、脏页更新）禁止无条件退化为全屏盲扫。
+2. **内存层次字节账（Memory Hierarchy Bytes）**：最小必需显存读字节 $B_{\text{read}}$ 与写字节 $B_{\text{write}}$（区分穿透至 GDDR/DRAM 的冷字节与命中 L2 / Workgroup LDS / 寄存器的热字节）。
+3. **算力与采样指令账（Compute & Texture Ops）**：核心 FP32 / FP16 算术指令、超越函数（SFU）、纹理采样（Texture Fetch）与原子操作次数。
+4. **瓶颈归属与微架构损耗（Bottleneck & Micro-Architecture Tax）**：
+   - 明确标注瓶颈类型：`Bandwidth-bound`（带宽受限）、`Compute/SFU-bound`（算力受限）、`Occupancy/Latency-bound`（寄存器或延迟受限）或 `Barrier/Dispatch-bound`（调度与屏障受限）。
+   - 核查三大硬件铁律：**① VGPR 寄存器压力**（避免超阈值引发本地显存 Spill 与低 Occupancy）；**② Subgroup / Wave 发散率**（长尾发散追踪必须走队列压实 Compact Indirect）；**③ Fragment 100% 零 UAV 铁律**（凡依赖硬件 Early-Z 与 DCC 的 MRT 光栅 Pass 严禁绑定 `read_write` Storage，防止驱动强制退化 Late-Z 导致带宽暴涨）。
+5. **WebGPU 单队列 Pass 与屏障税（Single-Queue Pass Fusion）**：WebGPU 仅暴露单逻辑 `GPUQueue`，无显式多队列 Async Compute 重叠。每多拆一个独立 Pass，就多付一次全屏/半屏中间纹理读写与队列屏障排空成本；同类追踪、时域历史与后处理必须向最小融合 Pass 集合收敛。
+6. **优化盈亏平衡门禁（0 / 50 / 100% Break-Even Gate）**：为节省工作引入的分箱、缓存或预过滤，必须提前推算 `0% / 50% / 100%` 命中率下的净耗时变化与盈亏平衡点（见 [Native Shading §5](../architecture/native-shading.md)）；理想命中下都不赚钱，或常态零收益却引入高额固定税的方案直接否决并记入「实机否决台账」。
+
+### 2.2 仓库校准硬件物理峰值档案（Reference GPU Profiles）
+
+核算 $T_{\text{floor}}$ 与 $\eta$ 时，统一使用实测显卡的真实物理规格作为分母（新增测试设备须先在此登记硬件峰值与 Capability Fingerprint）：
+
+| 硬件角色与型号 | 架构 / 计算单元 | 理论 FP32 / FP16 峰值算力 | 显存规格与理论峰值带宽 $BW_{\text{peak}}$ | 1080p（2.07M px）单趟 `rgba16float`（8 B/px，16.59 MB）纯带宽物理下限 |
+| :--- | :--- | ---: | ---: | ---: |
+| **开发基准卡**：NVIDIA GTX 1650 Ti Mobile | Turing TU117 · 16 SMs（1024 Cores） | `~3.07 TFLOPS` / `~6.14 TFLOPS` | 4 GB GDDR6（128-bit）· **`192.0 GB/s`** | 单读或单写 **`0.0864 ms`** · 读+写一趟 **`0.1728 ms`** |
+| **桌面对照卡**：NVIDIA RTX 2060 SUPER | Turing TU106 · 34 SMs（2176 Cores） | `~7.18 TFLOPS` / `~14.36 TFLOPS` | 8 GB GDDR6（256-bit）· **`448.0 GB/s`** | 单读或单写 **`0.0370 ms`** · 读+写一趟 **`0.0741 ms`** |
+
+> 注：硬件实测可持续有效带宽通常约为理论峰值的 `75%–85%`。当某全屏带宽型 Pass 的实测耗时为上述纯字节物理下限的数倍以上时，必须定位出多出来的字节往返、Cache 抖动、未压缩格式或低效分支，不得以“整帧够快”略过。
+
+---
+
+## 3. 五维统一性能与画质同账（全生命周期考核）
+
+禁止用单一「静态相机稳态 P50 均值」掩盖动态卡顿、冷启动阻塞或画质劣化。完整账本由以下五个正交维度共同闭合：
+
+| 账目维度 | 核心度量指标与物理边界 | 权威采集工具与门禁口径 |
+| :--- | :--- | :--- |
+| **P1 · 稳态逐 Pass Roofline 账** | `GPU Production Union / Span`（P50 / P95）、逐 Scope 真 GPU 时间戳、DRAM 读写字节、$T_{\text{floor}}$ 与极限效率 $\eta$、整帧活跃 Pass 数与 Dispatch/Draw 数 | `node tools/diagnostics/quick/run.mjs timing`；优化归因必须走同条件串行四腿 **`A1 → B1 → B2 → A2` ABBA**（热漂移 `aDriftPct, bDriftPct <= 5%`），无 `timestamp-query` 时严禁拿 CPU 时间冒充 |
+| **P2 · 动态与流送长尾尖刺账** | 高速甩镜（`fast-whip`）、动态光源/动态遮挡体连续运动、虚拟几何（VG）批量页发布、VSM 脏页失效窗口下的 **P95 / P99 / Max 单帧 GPU 耗时** 与主线程 `hostAttemptWallMs` | `quick/run.mjs motion`、`diag` 运动轨迹与 VSM 失效压力测试；严禁稳态达标但流送发布或阴影失效单帧飙至数十乃至数百毫秒 |
+| **P3 · 冷启动、PSO 编译与收敛账** | 首帧 GPU 完成时间、材质 PSO 编译窗口与展开后 WGSL 体积、VT 目标 Mip 收敛与 VG `view-settled` 耗时、Range IO / Worker / GPU BCn 转码吞吐率 | `validation/labs/pso-compile-attribution/`、`run.mjs` `cold-start` 位姿；持续剥离材质无关内联代码与串行 IO/分批锁，逼近磁盘/网络与驱动并行编译上限 |
+| **P4 · 显存工作集与零残留寿命账** | 常驻池与 FrameGraph 瞬态峰值（Transient Attachment 复用率）、4 GB / 8 GB 物理工作集水位、**特性关闭态严格 `0 Pass / 0 B`（Anchor A5）**、长时漫游浸泡零未释放增长 | `ResourceAccounting`、`ecp memory`、`run.mjs` `vram-soak` 位姿与生命周期 Oracle |
+| **P5 · 光追级 AAA 真值画质同账** | ① **物理分项闭合**（`emit / sun / local / diffInd / specInd` 同帧闭合误差 `<= 0.1%`，逐项对齐 Cycles）；<br>② **Cycles 观感对标硬门禁**（同显示变换下 **ColorVideoVDP JOD `>= 9.5`**、**LDR FLIP 均值 `<= 0.05`**、**FLIP `< 0.1` 像素 `>= 90%`**、**14 项现象打分卡全「到位」** + 用户目视确认；门槛只许提高不许降低）；<br>③ **局部与时域零缺陷**（T0 解析阴影边界/漏光、T1 块伪影/暗洞/能量 ROI、T2 零摊销参考下的拖影/闪烁/收敛帧数、T3 白炉能量守恒、全帧 `0 NaN/Inf/负值`） | `node tools/diagnostics/component-ledger.mjs`、`node tools/diagnostics/parity.mjs [--reference]`、`npm run diag:smoke` / `diag:layer` / `diag:full`（含 `-- --knobs` 旋钮画质-成本取舍扫描） |
+
+---
+
+## 4. 现役性能分账索引与核心待清偿架构欠账
+
+各子系统的实测历史、ABBA 证据与实机否决台账分列于以下主题页：
+
+| 主题分账 | 账本页面 | 当前覆盖范围与待向「物理极限 + 光追 AAA」清偿的核心欠账 |
+| :--- | :--- | :--- |
+| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线、已实证否决方案台账；待继续压缩全帧 Pass 碎片与屏障税、合并 GI/反射双份屏幕追踪与时域历史 |
+| **全局光照与反射（GI / 表面缓存 / SDF）** | [gi.md](gi.md) | 稀疏 3D SDF 追踪单价（`~19 ns/条`）、三段式 Compact Indirect 提速（`2.5–2.6×`）、表面缓存与屏幕探针实测；结合 [光照架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) 持续攻关屏外锐利镜面 Hit Lighting、动态场景 GI/VSM 零闪烁闭环与近场薄几何精度 |
+| **材质 PSO 冷编译墙** | [pso.md](pso.md) | Bistro 50 材质 PSO 编译并发与展开规模线性相关性（`r = 0.98`）归因；待将几何恢复、Surface 读取等材质无关逻辑剥离出材质 PSO |
+| **植被与高密生态（Pine / Impostor）** | [vegetation.md](vegetation.md) | 双通道植被、八面体 BC7 Impostor 瘦身（`-407 MiB` VRAM）、风动林静动分离 VSM 页缓存实测 |
+| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 验证；待根治大规模流送积压与 VSM 失效恢复（`75–824 ms`）灾难性长尾尖刺 |
+| **物理大气、体积云雾与动态气象** | [clouds.md](clouds.md) | Hillaire 大气、WickedEngine 体积云、Froxel 统一雾、3D 降水与地表湿润/积雪响应的真 GPU Timestamp 与 `0 Pass / 0 B` 关闭态账本 |
+
+---
+
+## 5. 历史归档与追溯边界
+
+- 从当前工作树移出的早期原始大文件按需通过 `git show 6c526446:docs/performance/<path>` 查阅。
+- 已退役的 Surfel GI V2 与 GI V3（M0–M5）隔离实测归档于 [GI V3 M0–M5 设计](../history/design/eengine-gi-v3-surface-radiance-2026-11.md) 及 Git `7241c20a` 之前版本；V6 早期阶段性整合过程归档于 [V6 全引擎收敛记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。历史归档仅供推演溯源与单价参照，不作为现役达标依据。
