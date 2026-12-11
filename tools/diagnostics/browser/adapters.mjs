@@ -14,12 +14,15 @@ function makeHookAdapter(id, hook, defaultPage) {
     async ready(session, timeoutMs = 120_000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        const state = await call(session, ({ hook }) => {
+        // A wedged renderer (seen on lighting-parity loads, 2026-12-10: renderer and GPU process idle) never
+        // answers page.evaluate; race each poll so the deadline is real and the caller can relaunch.
+        const poll = call(session, ({ hook }) => {
           const lab = globalThis[hook];
           if (!lab) return null;
           const r = lab.report();
           return { ready: r.ready, failure: r.failure, gpuErrors: r.gpuErrors };
         }).catch(() => null);
+        const state = await Promise.race([poll, new Promise((r) => setTimeout(() => r(null), 15_000))]);
         if (state?.failure) throw new Error(`${id} failed: ${state.failure}`);
         if (state?.ready) return state;
         await new Promise((r) => setTimeout(r, 250));

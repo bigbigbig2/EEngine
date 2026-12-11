@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Component ledger: EEngine vs Cycles, split by rendering-equation term, same scene / camera / resolution.
 //   node tools/diagnostics/component-ledger.mjs [--case pg-lighting-parity] [--poses a,b] [--pose-settle 2400]
-//        [--frames 1] [--shared-page] [--engine-only]
+//        [--frames 1] [--shared-page] [--engine-only] [--override id[,id]] [--keep-raw]
 //
 // Terms (linear radiance, per pixel):
 //   emit       surface emission                 engine "emissive-only"            Cycles Emit
@@ -27,8 +27,12 @@
 // Convergence: mean pre-TAA luminance 240 frames before the capture vs at the capture is logged as `drift`.
 // Phase 1 (browser) captures and exports; phase 2 (Blender + Python) renders / reuses Cycles and writes the ledger.
 // Output: .local/diagnostics/ledger-<stamp>/<pose>/*.f32 + objects + ledger.json, report.html (component-ledger.py).
+// Disk (2026-12-10): the per-pixel arrays (*.f32 / *.u8 / *.u16, ~200 MB per pose at 1080p) are read only by
+// component-ledger.py. They are deleted once it has written ledger.json / report.html (or, with --engine-only, once
+// engine.summary.json is written); a failed analysis keeps them so `python component-ledger.py <dir>` can be rerun.
+// --keep-raw keeps them for per-pixel follow-up work. 52 runs had filled D: with 19 GB of them.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
@@ -46,11 +50,28 @@ const TERMS = [
   ["specInd", "term_spec_ind"]
 ];
 const DRIFT_GAP = 240;
+const RAW_EXT = /\.(f32|u8|u16)$/i;
+
+/** Deletes the per-pixel raw arrays under a run directory; returns { files, bytes } removed. */
+function pruneRaw(outRoot) {
+  let files = 0, bytes = 0;
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (RAW_EXT.test(e.name)) {
+        try { const n = statSync(p).size; rmSync(p, { force: true }); files++; bytes += n; } catch { /* keep going */ }
+      }
+    }
+  };
+  if (existsSync(outRoot)) walk(outRoot);
+  return { files, mib: Math.round(bytes / 1048576) };
+}
 
 function parseArgs(argv) {
   // Pose settle stays long until GI converges faster (M1 target ≤ 300 frames): corridor GI was still rising 12 %
   // between frame 480 and 2400, and every 160–480-frame capture under-read indirect light (2026-12-10).
-  const o = { caseId: "pg-lighting-parity", poses: null, poseSettle: 2400, frames: 1, sharedPage: false, engineOnly: false };
+  const o = { caseId: "pg-lighting-parity", poses: null, poseSettle: 2400, frames: 1, sharedPage: false, engineOnly: false, override: [], keepRaw: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
@@ -58,6 +79,9 @@ function parseArgs(argv) {
     else if (argv[i] === "--frames") o.frames = Math.max(1, Number(argv[++i]));
     else if (argv[i] === "--shared-page") o.sharedPage = true;
     else if (argv[i] === "--engine-only") o.engineOnly = true;
+    // Capture-only switches (CaptureOverrides.ts) armed for every pose: A/B of an M-module change.
+    else if (argv[i] === "--override") o.override = argv[++i].split(",");
+    else if (argv[i] === "--keep-raw") o.keepRaw = true;
     else throw new Error(`unknown option ${argv[i]}`);
   }
   if (!(o.poseSettle > DRIFT_GAP)) throw new Error(`--pose-settle must exceed ${DRIFT_GAP}`);
@@ -136,10 +160,23 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   let attributed = null, base = null;
   for (let f = 0; f < args.frames; f++) {
     if (f > 0) await adapter.step(session, 1);
-    const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch), ...(f === 0 ? ["depth_linear"] : [])];
+    // gi_irradiance (half-res screen-probe GI, irradiance / pi) + albedo: split diffInd into "GI input" and
+    // "composition multipliers" (AO / material occlusion / energy terms) in component-ledger.py.
+    // Two readback calls: one call with every channel returns ~200 MB of base64 and stalls the CDP channel
+    // (renderer idle, no error; 2026-12-10). Both calls read the same last frame (no frame is stepped between).
+    const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch)];
     const ch = await captureChannels(session, names, { float32: false });
-    for (const n of names) if (!ch[n].available) throw new Error(`pose ${pose.id}: ${n} unavailable: ${ch[n].reason}`);
-    if (f === 0) base = ch.depth_linear;
+    if (f === 0) Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "albedo"], { float32: false }));
+    if (f === 0) names.push("depth_linear", "albedo");
+    for (const n of names) if (!ch[n].available && n !== "gi_irradiance") throw new Error(`pose ${pose.id}: ${n} unavailable: ${ch[n].reason}`);
+    if (f === 0) {
+      base = ch.depth_linear;
+      writeF32(join(dir, "engine.albedo.f32"), pick(ch.albedo, [0, 1, 2]));
+      if (ch.gi_irradiance.available) {
+        writeF32(join(dir, "engine.giIrr.f32"), pick(ch.gi_irradiance, [0, 1, 2]));
+        writeFileSync(join(dir, "engine.giIrr.json"), JSON.stringify({ width: ch.gi_irradiance.width, height: ch.gi_irradiance.height }));
+      }
+    }
     const add = (key, c) => {
       const rgb = pick(c, [0, 1, 2]);
       if (!sums[key]) sums[key] = new Float32Array(rgb.length);
@@ -192,7 +229,7 @@ async function main() {
   try {
     try {
       session = await openSession({ viewport: caseDef.viewport });
-      const loadScene = async () => {
+      const loadSceneOnce = async () => {
         await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
         await adapter.ready(session);
         await adapter.configure(session, caseDef);
@@ -201,9 +238,23 @@ async function main() {
         if (lighting) await adapter.setLighting(session, lighting);
         const dynamicsOff = "dynamicsOff" in compare ? compare.dynamicsOff : { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
         if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
+        if (args.override.length) await session.ecp("visual", "set_capture_overrides", { off: args.override });
         if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
       };
-      log("session", { out: outRoot, poseSettle: args.poseSettle, frames: args.frames, sharedPage: args.sharedPage, engineOnly: args.engineOnly });
+      // A fresh page load occasionally fails in the asset codec worker ("Asset codec Worker failed", 2026-12-10);
+      // that is a load-time flake, not a lighting result, so retry the load before giving up.
+      const loadScene = async () => {
+        for (let attempt = 1; ; attempt++) {
+          try { return await loadSceneOnce(); } catch (e) {
+            if (attempt >= 3) throw e;
+            log("reload", { attempt, reason: String(e?.message ?? e).slice(0, 200) });
+            // Relaunch the browser: a wedged renderer does not recover with another page.goto.
+            await session?.close().catch(() => {});
+            session = await openSession({ viewport: caseDef.viewport });
+          }
+        }
+      };
+      log("session", { out: outRoot, poseSettle: args.poseSettle, frames: args.frames, sharedPage: args.sharedPage, engineOnly: args.engineOnly, override: args.override });
       let loaded = false;
       for (const id of poseIds) {
         const pose = caseDef.poses.find((p) => p.id === id);
@@ -240,7 +291,7 @@ async function main() {
       await session?.close().catch(() => {});
     }
     if (args.engineOnly) {
-      log("done", { out: outRoot, engineOnly: true });
+      log("done", { out: outRoot, engineOnly: true, ...(args.keepRaw ? { raw: "kept" } : { rawPruned: pruneRaw(outRoot) }) });
       return;
     }
     for (const c of captured) {
@@ -266,7 +317,8 @@ async function main() {
   const env = { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" };
   const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/component-ledger.py"), outRoot], { encoding: "utf8", env, stdio: "inherit" });
   if (r.status !== 0) process.exitCode = 1;
-  log("done", { out: outRoot, report: join(outRoot, "report.html") });
+  const raw = args.keepRaw ? { raw: "kept" } : r.status !== 0 ? { raw: "kept (analysis failed)" } : { rawPruned: pruneRaw(outRoot) };
+  log("done", { out: outRoot, report: join(outRoot, "report.html"), ...raw });
 }
 
 main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });

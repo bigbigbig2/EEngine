@@ -49,6 +49,9 @@ def cycles_terms(t1_dir, h, w):
         "specInd": m("glossInd") * m("glossCol") + resG,
         "emit": m("emit"),
         "total": m("combined"),
+        # Not a term: Cycles diffuse colour pass = closure weight (Principled base colour x layering under the
+        # specular layer, which falls at grazing). Used by the symmetric GI irradiance ratio (gi_split).
+        "diffColor": m("diffCol"),
     }
     extra = {
         "sunDiffuse": sunD, "sunSpecular": sunG, "localDiffuse": locD, "localSpecular": locG,
@@ -65,6 +68,24 @@ def engine_terms(d, h, w):
     terms["total"] = e("all")
     attributed = np.fromfile(os.path.join(d, "engine.attributed.u8"), dtype=np.uint8).reshape(h, w) > 0
     return terms, attributed
+
+
+def gi_split(d, h, w, E, C, valid):
+    """diffInd = (GI input) x (composition multipliers). GI input = screen-probe GI irradiance/pi x albedo, before
+    AO / material occlusion / IBL energy terms. Returns ratios vs Cycles diffInd over non-metal valid pixels.
+    Also returns gi x Cycles diffCol: the SAME colour / layering weight as Cycles' diffInd x diffCol, so its ratio
+    compares irradiance only (M1 2026-12-11: gi x engine albedo omits the view-dependent 1 - E_spec(n.v) that both
+    the engine composition and Cycles apply, which biased the old ratio high at grazing views)."""
+    gp = os.path.join(d, "engine.giIrr.f32")
+    if not os.path.exists(gp):
+        return None, None, None
+    gm = json.load(open(os.path.join(d, "engine.giIrr.json"), encoding="utf-8"))
+    gi = np.fromfile(gp, dtype="<f4").reshape(gm["height"], gm["width"], 3)
+    gi = cv2.resize(gi, (w, h), interpolation=cv2.INTER_LINEAR)
+    alb = np.fromfile(os.path.join(d, "engine.albedo.f32"), dtype="<f4").reshape(h, w, 3)
+    raw = gi * alb
+    m = valid & (lum(alb) > 0.02)
+    return raw, m, gi * C["diffColor"]
 
 
 def lum(a):
@@ -117,6 +138,7 @@ def analyse(pose_dir):
     valid &= attributed
     attributed_share = float(valid.sum()) / max(candidates, 1)
     C, CX, cinfo = cycles_terms(pose["t1"], h, w)
+    giRaw, giMask, giSym = gi_split(pose_dir, h, w, E, C, valid)
     n = int(valid.sum())
     mean = lambda a, m=valid: float(lum(a)[m].mean()) if m.any() else 0.0
     ct = mean(C["total"])
@@ -135,6 +157,14 @@ def analyse(pose_dir):
         "cycles": sum(mean(C[t]) for t in TERMS) / max(ct, 1e-9),
     }
     cyclesSplit = {k: mean(v) / ct for k, v in CX.items()}
+    giSplit = None
+    if giRaw is not None and giMask.any():
+        er, ed, cd = mean(giRaw, giMask), mean(E["diffInd"], giMask), mean(C["diffInd"], giMask)
+        es = mean(giSym, giMask)
+        giSplit = {"giInputOverCycles": er / cd if cd > 1e-9 else None, "compositionFactor": ed / er if er > 1e-9 else None,
+                   "diffIndOverCycles": ed / cd if cd > 1e-9 else None, "pixelShare": float(giMask.sum()) / max(n, 1),
+                   "giIrradianceOverCycles": es / cd if cd > 1e-9 else None,
+                   "cyclesColorOverAlbedo": es / er if er > 1e-9 else None}
     per_object = []
     for i, o in enumerate(objects):
         m = valid & (oid == i)
@@ -148,6 +178,13 @@ def analyse(pose_dir):
             rec["terms"][t] = {"engine": me, "cycles": mc, "ratio": (me / mc) if mc > 1e-9 else None,
                                "share": mc / cto if cto > 0 else None}
         rec["errorShareOfView"] = float((lum(E["total"]) - lum(C["total"]))[m].sum()) / max(float(lum(C["total"])[valid].sum()), 1e-9)
+        if giRaw is not None:
+            mg = m & giMask
+            if mg.sum() > 0.5 * m.sum():
+                er, ed, cd = mean(giRaw, mg), mean(E["diffInd"], mg), mean(C["diffInd"], mg)
+                es = mean(giSym, mg)
+                rec["giSplit"] = {"giInput": er / cd if cd > 1e-9 else None, "composition": ed / er if er > 1e-9 else None,
+                                  "giIrradiance": es / cd if cd > 1e-9 else None}
         per_object.append(rec)
     per_object.sort(key=lambda r: abs(r["errorShareOfView"]), reverse=True)
 
@@ -171,7 +208,7 @@ def analyse(pose_dir):
     buf.tofile(os.path.join(pose_dir, "terms.jpg"))  # cv2.imwrite cannot write non-ASCII paths on Windows
     summary_path = os.path.join(pose_dir, "engine.summary.json")
     drift = json.load(open(summary_path, encoding="utf-8")).get("drift") if os.path.exists(summary_path) else None
-    out = {"pose": pose["id"], "pixels": n, "attributedShare": attributed_share, "engineDrift": drift, "exposure": exposure,
+    out = {"pose": pose["id"], "pixels": n, "attributedShare": attributed_share, "engineDrift": drift, "exposure": exposure, "giSplit": giSplit,
            "cyclesSamples": cinfo, "terms": rows, "closure": closure, "cyclesSplit": cyclesSplit, "objects": per_object[:14]}
     json.dump(out, open(os.path.join(pose_dir, "ledger.json"), "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     return out
@@ -224,7 +261,7 @@ def main():
         if os.path.isdir(d) and os.path.exists(os.path.join(d, "pose.json")):
             r = analyse(d)
             results.append(r)
-            print(json.dumps({"pose": r["pose"], "closure": r["closure"], "drift": r["engineDrift"],
+            print(json.dumps({"pose": r["pose"], "closure": r["closure"], "drift": r["engineDrift"], "giSplit": r["giSplit"],
                               "ratio": {t: r["terms"][t]["ratio"] for t in TERMS + ["total"]},
                               "share": {t: r["terms"][t]["shareOfCyclesTotal"] for t in TERMS},
                               "errShare": {t: r["terms"][t]["signedErrorShare"] for t in TERMS + ["total"]}}, ensure_ascii=False))
