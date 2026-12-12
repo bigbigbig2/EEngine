@@ -388,3 +388,8 @@ verifies:
 - [工作线](gi-lab-full-test.md#a-可信对照)保留 M4 在途和 M3b → V3 顺序。A 承接诊断专题与 D4，已定义首个负控和整卡退出，尚未实施。M8 的 `1d9f44da` 已含部分资产及页预算改动，实机资格待补。
 - [设计 C7](../design/eengine-endgame-architecture-v2.md)与[计划 A/J](../design/eengine-endgame-refactoring-plan-v2.md)区分生产/T2、T2/Cycles、生产/Cycles。旧静态分数、锚帧与计时筛选按各自覆盖范围保留。现有视频参考、分项及 Scope 的缺证见[验证入口](../VALIDATION.md)。
 - 此次只整理开工与验收文档及文档检查。研究原件保留，渲染结果、双卡性能与用户目视均待实际验证。
+
+## 2026-12-12 · A 迭代效率与准确性复审
+
+- 以 `018eff6b` 保存 M4 在途实现，`843717d8` 保存设计与研究原件。只读 `gate.mjs plan` 复现运行时、shader 和诊断采集脚本的选例差异。对照 `quick/run.mjs` 和 `component-ledger.mjs` 确认分项快检等待和参数传递边界。
+- [计划 §2.4](../design/eengine-endgame-refactoring-plan-v2.md#24-小改动怎样快速得出可信结论)将选例、预算、快慢路径同域校准、缓存失效与超时负控列入 A。当前仅核对选例和源码，自动限时、实机耗时及误差界待实施与验证。
