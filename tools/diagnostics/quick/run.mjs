@@ -31,6 +31,8 @@
 //   --override id[,id]   arm Capture-only overrides (CaptureOverrides.ts) for the whole run (A/B of an M-module switch)
 //   --query k=v[&k=v]    extra page query (e.g. gi=0, ssr=0, profile=performance)
 //   --out file.json      also write the collected records
+// Each check accepts only the options it consumes (ACCEPTS); any other option is an error instead of being
+// silently dropped, and the first record (`stage: "effective"`) echoes every effective value (plan V2 §2.6, A1).
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -41,25 +43,79 @@ import { REPO_ROOT, captureChannels, openSession } from "../browser/session.mjs"
 const CASE_ID = "pg-lighting-parity";
 const W709 = [0.2126, 0.7152, 0.0722];
 
-function parse(argv) {
+const COMMON = ["override", "query", "out"];
+/** Options each check really consumes (terms forwards its options to component-ledger.mjs). */
+export const ACCEPTS = {
+  terms: ["poses", "pose", "settle", "frames", ...COMMON],
+  converge: ["pose", "frames", "every", "flush", ...COMMON],
+  noise: ["pose", "settle", "frames", ...COMMON],
+  cells: ["pose", "settle", "box", ...COMMON],
+  sunsrc: ["pose", "settle", ...COMMON],
+  specshare: ["pose", "settle", ...COMMON],
+  cachevs: ["pose", "settle", ...COMMON],
+  timing: ["poses", "pose", "settle", ...COMMON],
+  motion: ["settle", ...COMMON]
+};
+/** Per-check defaults (previously one global --frames 2400 also fed noise, which caps it at 64). */
+const DEFAULTS = {
+  terms: { settle: 2400, frames: 1 },
+  converge: { frames: 2400, every: 60 },
+  noise: { settle: 2400, frames: 64 },
+  cells: { settle: 1200 },
+  sunsrc: { settle: 240 },
+  specshare: { settle: 600 },
+  cachevs: { settle: 1200 },
+  timing: { settle: 300 },
+  motion: { settle: 600 }
+};
+const FLAG = { "--poses": "poses", "--pose": "pose", "--settle": "settle", "--frames": "frames", "--every": "every", "--box": "box", "--override": "override", "--query": "query", "--out": "out", "--flush": "flush" };
+
+export function parse(argv) {
   const [check, ...rest] = argv;
-  const o = { check, poses: null, pose: "hall", settle: null, frames: 2400, every: 60, box: null, override: [], query: "", out: null, flush: false };
+  if (!ACCEPTS[check]) throw new Error(`usage: run.mjs <${Object.keys(ACCEPTS).join("|")}> [options]`);
+  const o = { check, poses: null, pose: "hall", settle: null, frames: null, every: null, box: null, override: [], query: "", out: null, flush: false, given: [] };
+  const positive = (a, s) => {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) throw new Error(`${a} needs a positive number, got ${JSON.stringify(s)}`);
+    return n;
+  };
   for (let i = 0; i < rest.length; i++) {
-    const a = rest[i], v = () => rest[++i];
+    const a = rest[i];
+    const v = () => {
+      const s = rest[++i];
+      if (s === undefined || s.startsWith("--")) throw new Error(`${a} needs a value`);
+      return s;
+    };
     if (a === "--poses") o.poses = v().split(",");
     else if (a === "--pose") o.pose = v();
-    else if (a === "--settle") o.settle = Number(v());
-    else if (a === "--frames") o.frames = Number(v());
-    else if (a === "--every") o.every = Number(v());
+    else if (a === "--settle") o.settle = positive(a, v());
+    else if (a === "--frames") o.frames = positive(a, v());
+    else if (a === "--every") o.every = positive(a, v());
     else if (a === "--box") o.box = v().split(",").map(Number);
     else if (a === "--override") o.override = v().split(",");
     else if (a === "--query") o.query = v();
     else if (a === "--out") o.out = v();
     else if (a === "--flush") o.flush = true;
     else throw new Error(`unknown option ${a}`);
+    o.given.push(FLAG[a]);
   }
-  if (!CHECKS[o.check]) throw new Error(`usage: run.mjs <${Object.keys(CHECKS).join("|")}> [options]`);
+  const rejected = [...new Set(o.given)].filter((k) => !ACCEPTS[check].includes(k));
+  if (rejected.length) throw new Error(`${check} does not use ${rejected.map((k) => `--${k}`).join(", ")} (accepts ${ACCEPTS[check].map((k) => `--${k}`).join(", ")})`);
+  for (const [k, d] of Object.entries(DEFAULTS[check])) o[k] ??= d;
   return o;
+}
+
+/** Effective values of every option the check consumes (first output record). */
+export function effective(o) {
+  return { stage: "effective", check: o.check, given: [...new Set(o.given)], options: Object.fromEntries(ACCEPTS[o.check].map((k) => [k, o[k]])) };
+}
+
+/** component-ledger.mjs argv of the terms check: every option terms accepts is forwarded. */
+export function termsArgs(o) {
+  const args = ["tools/diagnostics/component-ledger.mjs", "--engine-only", "--poses", (o.poses ?? [o.pose]).join(","), "--pose-settle", String(o.settle), "--frames", String(o.frames)];
+  if (o.override.length) args.push("--override", o.override.join(","));
+  if (o.query) args.push("--query", o.query);
+  return args;
 }
 
 const records = [];
@@ -236,11 +292,9 @@ function perfWhile(s, spec) {
   }, spec);
 }
 
-const CHECKS = {
+export const CHECKS = {
   async terms(o) {
-    const args = ["tools/diagnostics/component-ledger.mjs", "--engine-only", "--poses", (o.poses ?? [o.pose]).join(","), "--pose-settle", String(o.settle ?? 2400)];
-    if (o.override.length) args.push("--override", o.override.join(","));
-    const r = spawnSync(process.execPath, args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(process.execPath, termsArgs(o), { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     for (const line of r.stdout.split(/\r?\n/)) {
       try { const j = JSON.parse(line); if (j.stage === "session" || j.stage === "engine" || j.stage === "done") emit(j); } catch { /* not a record */ }
     }
@@ -665,6 +719,7 @@ const CHECKS = {
 
 async function main() {
   const o = parse(process.argv.slice(2));
+  emit(effective(o));
   const t0 = Date.now();
   if (o.check === "terms") {
     await CHECKS.terms(o);
@@ -691,4 +746,6 @@ async function main() {
   if (o.out) writeFileSync(resolve(o.out), JSON.stringify(records, null, 2));
 }
 
-main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });
+}

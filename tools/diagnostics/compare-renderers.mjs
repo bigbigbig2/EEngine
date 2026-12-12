@@ -230,7 +230,7 @@ async function main() {
   mkdirSync(outRoot, { recursive: true });
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-compare", waitMs: 120_000 });
   let session;
-  const summary = { viewport: caseDef.viewport, environmentRadiance: caseDef.t1?.environmentRadiance, isolationMode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", poses: [] };
+  const summary = { viewport: caseDef.viewport, environmentRadiance: caseDef.t1?.environmentRadiance, isolationMode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", requested: [...poseIds], poses: [] };
   const captured = [];
   let wantSky = false;
   const bootPage = async () => {

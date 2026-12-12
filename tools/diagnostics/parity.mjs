@@ -6,11 +6,18 @@
 //   --check         only verify the environment (no GPU work); exit 0 when everything is ready
 //   --metrics-only  skip rendering, re-score an existing .local/diagnostics/compare-<stamp> directory
 //   --scorecard     phenomenon scorecard JSON (A/B page export) used for the "all 到位" gate item
-// Exit code: 0 = gate PASS, 1 = gate FAIL, 2 = environment / run error.
+// The judged pose set is the request (--poses, else the `requested` list compare-renderers recorded); a requested
+// pose that failed, is missing or duplicated can never be dropped from the verdict. Each pose's scorecard must
+// cover all 14 PHENOMENA keys; "不适用" needs a written reason and an all-"不适用" card is INVALID.
+// Exit code (verdict.mjs contract): 0 PASS, 1 FAIL, 2 INVALID, 3 run error, 4 UNCOVERED / PENDING
+// (missing toolchain host, missing scorecard).
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { REPO_ROOT, DEFAULT_CHROME } from "./browser/session.mjs";
+import { CARD_STATES, PHENOMENA_KEYS } from "./lib/phenomena.mjs";
+import { summarize } from "./lib/evidence-set.mjs";
+import { combine, exitCodeFor } from "./verdict.mjs";
 
 const MANIFEST = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
 const CALIBRATION = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");
@@ -96,32 +103,66 @@ function run(cmd, args, env) {
   });
 }
 
-/** Gate every pose's engine scores (and the scorecard) against thresholds.parity. */
-export function gate(metrics, parity, scorecard) {
+/**
+ * One pose's phenomenon card: PENDING without a card (human input missing); INVALID for a missing, unknown or
+ * unfilled key, a "不适用" without reason, or an all-"不适用" card; FAIL for any 接近 / 差距大; else PASS.
+ */
+export function judgeScorecard(card) {
+  if (!card) return { status: "PENDING", reasons: ["no scorecard for this pose (fill ab.html, export, re-run with --metrics-only --scorecard)"], notPass: [] };
+  const reasons = [];
+  const missing = PHENOMENA_KEYS.filter((k) => !(k in card));
+  const unknown = Object.keys(card).filter((k) => !PHENOMENA_KEYS.includes(k));
+  const unfilled = PHENOMENA_KEYS.filter((k) => k in card && !CARD_STATES.includes(card[k]?.s));
+  const naNoReason = PHENOMENA_KEYS.filter((k) => card[k]?.s === "不适用" && !String(card[k]?.n ?? "").trim());
+  if (missing.length) reasons.push(`missing keys: ${missing.join(",")}`);
+  if (unknown.length) reasons.push(`unknown keys: ${unknown.join(",")}`);
+  if (unfilled.length) reasons.push(`unfilled keys: ${unfilled.join(",")}`);
+  if (naNoReason.length) reasons.push(`不适用 without a written reason: ${naNoReason.join(",")}`);
+  if (PHENOMENA_KEYS.every((k) => card[k]?.s === "不适用")) reasons.push("every key is 不适用");
+  const notPass = PHENOMENA_KEYS.filter((k) => card[k]?.s === "接近" || card[k]?.s === "差距大");
+  const status = reasons.length ? (notPass.length ? "FAIL" : "INVALID") : notPass.length ? "FAIL" : "PASS";
+  return { status, reasons, notPass };
+}
+
+const metricState = (v, ok) => (typeof v === "number" && Number.isFinite(v) ? (ok(v) ? "PASS" : "FAIL") : "INVALID");
+
+/**
+ * Gate every requested pose's engine scores and scorecard against thresholds.parity.
+ * `expected` is the requested pose set; without it the `requested` list recorded by compare-renderers is used,
+ * and without either the whole verdict is INVALID (the remainder of a run cannot define its own scope).
+ */
+export function gate(metrics, parity, scorecard, { expected = null } = {}) {
   const rows = [];
-  for (const p of metrics.poses) {
+  for (const p of metrics.poses ?? []) {
     const e = p.metrics?.engine ?? {};
-    const card = scorecard?.[p.id] ?? null;
-    const cardItems = card ? Object.entries(card).filter(([, v]) => v?.s && v.s !== "不适用") : [];
-    const cardFail = cardItems.filter(([, v]) => v.s !== "到位").map(([k]) => k);
+    const card = judgeScorecard(scorecard?.[p.id] ?? null);
     const checks = {
-      jod: typeof e.jod === "number" && e.jod >= parity.jodMin,
-      flipMean: typeof e.flipMean === "number" && e.flipMean <= parity.flipMeanMax,
-      flipBelow01: typeof e.pixelsBelow0_1 === "number" && e.pixelsBelow0_1 >= parity.flipBelow01Min,
-      displaySelfCheck: p.metrics?.displaySelfCheck?.pass === true,
-      scorecard: parity.scorecardAllPass ? (card ? cardFail.length === 0 : null) : true
+      jod: metricState(e.jod, (v) => v >= parity.jodMin),
+      flipMean: metricState(e.flipMean, (v) => v <= parity.flipMeanMax),
+      flipBelow01: metricState(e.pixelsBelow0_1, (v) => v >= parity.flipBelow01Min),
+      // A failed display self-check makes every score of the pose meaningless: evidence, not a defect.
+      displaySelfCheck: p.metrics?.displaySelfCheck?.pass === true ? "PASS" : "INVALID",
+      scorecard: parity.scorecardAllPass ? card.status : "INFO"
     };
-    const pass = Object.values(checks).every((v) => v === true);
-    rows.push({ id: p.id, pass, jod: e.jod, flipMean: e.flipMean, flipBelow01: e.pixelsBelow0_1, checks, scorecardNotPass: cardFail });
+    const status = combine(Object.values(checks));
+    rows.push({ id: p.id, status, pass: status === "PASS", jod: e.jod, flipMean: e.flipMean, flipBelow01: e.pixelsBelow0_1, checks, scorecardNotPass: card.notPass, scorecardReasons: card.reasons });
   }
-  return { pass: rows.length > 0 && rows.every((r) => r.pass), thresholds: parity, poses: rows };
+  for (const inv of metrics.invalid ?? []) rows.push({ id: inv.id, status: "INVALID", pass: false, reason: inv.reason });
+  const items = rows.map((r) => ({ id: r.id, status: r.status }));
+  const request = expected ?? metrics.requested ?? null;
+  const evidence = summarize(items, request ?? items.map((i) => i.id));
+  if (!request) {
+    evidence.status = combine([evidence.status, "INVALID"]);
+    evidence.reasons._request = "no requested pose set recorded (re-run compare-renderers or pass --poses)";
+  }
+  return { status: evidence.status, pass: evidence.status === "PASS", thresholds: parity, poses: rows, evidence };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const pf = preflight({ fix: !args.check });
   for (const i of pf.items) log("preflight", i);
-  if (!pf.ok) { log("preflight-failed", { missing: pf.items.filter((i) => !i.ok).map((i) => i.name) }); process.exitCode = 2; return; }
+  if (!pf.ok) { log("preflight-failed", { status: "PENDING", missing: pf.items.filter((i) => !i.ok).map((i) => i.name) }); process.exitCode = exitCodeFor("PENDING"); return; }
   if (args.check) { log("ready"); return; }
   const caseDir = resolve(REPO_ROOT, "validation/labs/proving-ground", args.caseId);
   const thresholds = JSON.parse(readFileSync(join(caseDir, "thresholds.json"), "utf8"));
@@ -137,7 +178,7 @@ async function main() {
     if (args.coldPoses) cmpArgs.push("--cold-poses");
     const r = await run(process.execPath, cmpArgs);
     const done = r.out.map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((j) => j?.stage === "done");
-    if (r.code !== 0 || !done) { log("compare-failed", { code: r.code }); process.exitCode = 2; return; }
+    if (r.code !== 0 || !done) { log("compare-failed", { code: r.code }); process.exitCode = 3; return; }
     dir = done.out;
   }
   const py = pf.manifest.pythonAudit;
@@ -145,16 +186,17 @@ async function main() {
   const mArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-metrics.py"), dir, "--thresholds", thresholdsPath];
   if (args.scorecard) mArgs.push("--scorecard", args.scorecard);
   const m = await run(py.exe, mArgs, { PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" });
-  if (m.code !== 0) { log("metrics-failed", { code: m.code }); process.exitCode = 2; return; }
+  if (m.code !== 0) { log("metrics-failed", { code: m.code }); process.exitCode = 3; return; }
   const metrics = JSON.parse(readFileSync(join(dir, "metrics.json"), "utf8"));
   const scorecard = args.scorecard && existsSync(args.scorecard) ? JSON.parse(readFileSync(args.scorecard, "utf8")) : null;
-  const g = gate(metrics, parity, scorecard);
+  if (args.scorecard && !scorecard) throw new Error(`--scorecard ${args.scorecard} does not exist`);
+  const g = gate(metrics, parity, scorecard, { expected: args.poses ? args.poses.split(",").filter(Boolean) : null });
   writeFileSync(join(dir, "gate.json"), JSON.stringify(g, null, 2));
   for (const r of g.poses) log("gate-pose", r);
-  log("gate", { pass: g.pass, dir, page: join(dir, "ab.html"), thresholds: parity, reference: args.reference });
-  process.exitCode = g.pass ? 0 : 1;
+  log("gate", { status: g.status, pass: g.pass, sets: g.evidence.sets, missing: g.evidence.missing, duplicate: g.evidence.duplicate, unexpected: g.evidence.unexpected, dir, page: join(dir, "ab.html"), thresholds: parity, reference: args.reference });
+  process.exitCode = exitCodeFor(g.status);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
-  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 2; });
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 3; });
 }

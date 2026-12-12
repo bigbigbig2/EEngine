@@ -5,7 +5,7 @@
     "name": "<GPU name>",
     "vramMiB": 0,
     "driverVersion": "<driver>",
-    "serialLockPath": "<repo>/.local/gpu-lock.json"
+    "serialLockPath": "<home>/.eengine/gpu-lock.json (machine-wide; EENGINE_GPU_LOCK overrides)"
   },
   "blender": {
     "ready": true,

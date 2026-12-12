@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // Render diagnostics v3 runner (D1).
 //   node tools/diagnostics/run.mjs <case-id> [<case-id> ...] [--smoke] [--poses a,b] [--headed] [--settle N] [--resume <run-dir>]
-// --smoke runs each case's `smoke` pose subset (gate set; budget 120 s for the whole invocation, one browser).
+// --smoke runs each case's `smoke` pose subset (gate set; budget 300 s at 1080p for the whole invocation, one browser).
 // Every finished pose is written to <run-dir>/ledger.partial.json; --resume <run-dir> continues an interrupted
-// run of ONE case in the same directory, skipping poses already recorded (same HEAD required).
+// run of ONE case in the same directory, skipping poses already recorded (the full receipt must match: HEAD,
+// working-tree delta, case, thresholds, source map, diagnostics tools, effective arguments, GPU lock).
+// The expected result set is fixed from the request before anything renders: unknown or duplicated pose ids are
+// errors, and missing / duplicated / unexpected results are UNCOVERED / INVALID (verdict.mjs state contract).
+// Exit code: 0 PASS, 1 FAIL, 2 INVALID, 3 run error, 4 UNCOVERED / PENDING.
 // Loads validation/labs/proving-ground/<case-id>/pg.case.json, renders each pose with explicit frame stepping,
 // captures engine products, builds the T0 oracle from the live scene, runs detectors, applies versioned
 // thresholds, and writes .local/diagnostics/<case-id>-<stamp>/{ledger.json,report.html,*.png}.
@@ -11,7 +15,7 @@
 import { execSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
+import { acquireGpuLock, gpuLockPath } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannel, captureChannels, exportSceneForOracle, openSession, pick } from "./browser/session.mjs";
 import { attributeSunShadow, counterfactualAgreement, decodeProbe, recompositionGate } from "./attribution/sun-shadow.mjs";
@@ -25,7 +29,8 @@ import { detectShadowEdges } from "./detectors/shadow-edge.mjs";
 import { reconstructSurface } from "./oracles/surface.mjs";
 import { analyticSunVisibility } from "./oracles/t0-analytic-shadow.mjs";
 import { buildPanels, writeCrop, writeOverview, writeReport } from "./report.mjs";
-import { combine, evaluateMetrics, validityChecks } from "./verdict.mjs";
+import { combine, evaluateMetrics, exitCodeFor, validityChecks } from "./verdict.mjs";
+import { buildReceipt, expectedResultIds, receiptMismatch, selectPoses, summarize } from "./lib/evidence-set.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { resamplePlane } from "./lib/resample.mjs";
 
@@ -481,26 +486,37 @@ function summarizeHealth(h) {
 async function runCase(session, caseId, args) {
   const caseDir = join(CASES_DIR, caseId);
   const caseDef = JSON.parse(readFileSync(join(caseDir, "pg.case.json"), "utf8"));
-  caseDef.thresholdsResolved = JSON.parse(readFileSync(join(caseDir, caseDef.thresholds ?? "thresholds.json"), "utf8"));
+  const thresholdsFile = join(caseDir, caseDef.thresholds ?? "thresholds.json");
+  caseDef.thresholdsResolved = JSON.parse(readFileSync(thresholdsFile, "utf8"));
   const adapter = ADAPTERS[caseDef.adapter];
   if (!adapter) throw new Error(`unknown adapter ${caseDef.adapter}`);
-  const selected = args.poses ?? (args.smoke ? caseDef.smoke : null);
-  if (args.smoke && !caseDef.smoke) throw new Error(`${caseId} declares no smoke pose subset`);
-  const poses = caseDef.poses.filter((p) => !selected || selected.includes(p.id));
+  const poses = selectPoses(caseDef, { poses: args.poses, smoke: args.smoke });
+  const expected = poses.flatMap((p) => expectedResultIds(p));
   const settle = args.settle ?? caseDef.settleFrames ?? 96;
   caseDef._cliRenderScale = args.renderScale;
   caseDef.skipCounterfactuals = args.smoke;
   caseDef.lightArtifacts = args.smoke;
+  const receipt = buildReceipt({
+    repoRoot: REPO_ROOT,
+    caseDir,
+    thresholdsFile,
+    args: { caseId, poses: poses.map((p) => p.id), smoke: args.smoke, settle, renderScale: args.renderScale },
+    extra: { gpuLock: gpuLockPath(REPO_ROOT), chromeVersion: session.chromeVersion ?? null }
+  });
   const resumed = args.resume ? JSON.parse(readFileSync(join(resolve(args.resume), "ledger.partial.json"), "utf8")) : null;
   if (resumed && resumed.case?.id !== caseDef.id) throw new Error(`--resume ledger is for ${resumed.case?.id}, not ${caseDef.id}`);
-  if (resumed && resumed.run.head !== git("rev-parse --short HEAD")) throw new Error(`--resume ledger was recorded at ${resumed.run.head}; HEAD is now ${git("rev-parse --short HEAD")}`);
+  if (resumed) {
+    const diff = receiptMismatch(resumed.receipt, receipt);
+    if (diff.length) throw new Error(`--resume refused: receipt differs in ${diff.join(", ")} (recorded at ${resumed.run?.head ?? "?"}); start a fresh run`);
+  }
   const outDir = resumed ? resolve(args.resume) : resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-${stamp()}`);
   mkdirSync(outDir, { recursive: true });
 
   const ledger = resumed ?? {
     protocol: "eengine-diagnostics-ledger-v1",
     case: { id: caseDef.id, layer: caseDef.layer, kind: caseDef.kind },
-    run: { head: git("rev-parse --short HEAD"), dirty: git("status --porcelain -- engine examples").length > 0, startedAt: new Date().toISOString(), adapter: caseDef.adapter, viewport: caseDef.viewport, settleFrames: settle, smoke: args.smoke, chromeVersion: session.chromeVersion },
+    receipt,
+    run: { head: git("rev-parse --short HEAD"), dirty: receipt.dirty, startedAt: new Date().toISOString(), adapter: caseDef.adapter, viewport: caseDef.viewport, settleFrames: settle, smoke: args.smoke, chromeVersion: session.chromeVersion },
     thresholds: { version: caseDef.thresholdsResolved.version, status: caseDef.thresholdsResolved.status },
     poses: []
   };
@@ -530,15 +546,17 @@ async function runCase(session, caseId, args) {
   }
   ledger.run.consoleErrors = session.consoleErrors.slice(errorsBefore, errorsBefore + 50);
   ledger.run.wallMs = priorWallMs + (Date.now() - t0);
-  ledger.verdict = combine(ledger.poses.map((p) => p.verdict.status));
+  ledger.evidence = summarize(ledger.poses.map((p) => ({ id: p.id, status: p.verdict.status })), expected);
+  ledger.verdict = ledger.evidence.status;
   ledger.seeds = seedSummary(caseDef, ledger);
   ledger.attribution = attributionSummary(ledger);
   ledger.temporal = temporalSummary(ledger);
   ledger.physical = physicalSummary(ledger);
   writeReport(outDir, ledger);
   writeFileSync(resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-latest.json`), JSON.stringify({ dir: outDir, verdict: ledger.verdict, at: ledger.run.startedAt }, null, 2));
-  log("case", { case: caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution, temporal: ledger.temporal, physical: ledger.physical });
-  return { caseId, verdict: ledger.verdict, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution, seeds: ledger.seeds, physical: ledger.physical };
+  const { sets, missing, duplicate, unexpected, complete } = ledger.evidence;
+  log("case", { case: caseId, verdict: ledger.verdict, complete, sets, missing, duplicate, unexpected, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution, temporal: ledger.temporal, physical: ledger.physical });
+  return { caseId, verdict: ledger.verdict, complete, sets, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution, seeds: ledger.seeds, physical: ledger.physical };
 }
 
 /** T1 evidence quality (round trip) and pooled owners per seed defect. */
@@ -614,7 +632,7 @@ async function main() {
   const verdict = combine(results.map((r) => r.verdict));
   const budget = args.smoke ? { budgetMs: SMOKE_BUDGET_MS, withinBudget: wallMs <= SMOKE_BUDGET_MS } : {};
   log("done", { verdict, wallMs, ...budget, cases: results });
-  process.exitCode = verdict === "PASS" ? 0 : verdict === "FAIL" ? 1 : 2;
+  process.exitCode = exitCodeFor(verdict);
 }
 
 /** Which seed defects this run reproduced: a seed is "reported" when any pose FAILs one of its checks. */

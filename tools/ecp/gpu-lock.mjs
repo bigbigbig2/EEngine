@@ -3,8 +3,16 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 
-export function gpuLockPath(repoRoot) {
-  return path.join(repoRoot, ".local", "gpu-lock.json");
+/**
+ * Machine-wide GPU lock file (refactoring plan V2 §1.2 / §2.6). One path for every worktree of this machine, so
+ * two worktrees can never hold the GPU at the same time; the former `<worktree>/.local/gpu-lock.json` only
+ * serialised processes of one worktree. `EENGINE_GPU_LOCK` overrides the path (tests, unusual hosts); the
+ * effective path is recorded in run receipts. `repoRoot` is kept for API compatibility and is NOT part of the path.
+ */
+export function gpuLockPath(_repoRoot) {
+  const override = process.env.EENGINE_GPU_LOCK;
+  if (override) return path.resolve(override);
+  return path.join(os.homedir(), ".eengine", "gpu-lock.json");
 }
 
 export function isProcessAlive(pid) {
@@ -44,7 +52,7 @@ function delay(ms) {
 }
 
 /**
- * Acquire the repository-wide exclusive GPU lock (`.local/gpu-lock.json`).
+ * Acquire the machine-wide exclusive GPU lock (see gpuLockPath).
  * Recovers automatically from dead PIDs (stale locks) and never races on creation (`wx`).
  */
 export async function acquireGpuLock({
@@ -65,6 +73,7 @@ export async function acquireGpuLock({
       pid: process.pid,
       token,
       host: os.hostname(),
+      repoRoot: repoRoot ? path.resolve(repoRoot) : null,
       acquiredAt: new Date().toISOString(),
       command
     };
@@ -98,7 +107,7 @@ export async function acquireGpuLock({
       }
       if (Date.now() >= deadline) {
         const holder = status.record
-          ? `owner=${status.record.owner} pid=${status.record.pid} since=${status.record.acquiredAt}`
+          ? `owner=${status.record.owner} pid=${status.record.pid} worktree=${status.record.repoRoot ?? "?"} since=${status.record.acquiredAt}`
           : "unreadable lock file";
         throw new Error(
           `GPU lock busy (${lockFile}): held by ${holder}. Wait for the active GPU task to finish or stop it first.`

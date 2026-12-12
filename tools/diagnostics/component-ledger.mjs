@@ -2,6 +2,7 @@
 // Component ledger: EEngine vs Cycles, split by rendering-equation term & sub-terms, same scene / camera / resolution.
 //   node tools/diagnostics/component-ledger.mjs [--case pg-lighting-parity] [--poses a,b] [--pose-settle 2400]
 //        [--frames 1] [--fast-reset | --cold-poses | --shared-page] [--engine-only] [--override id[,id]] [--keep-raw]
+//        [--query k=v[&k=v]]   (extra page query, forwarded by quick/run.mjs terms)
 //
 // Coarse 5-Term Closure + 10+ Sub-Term Physical Ledger:
 //   emit       surface emission                 engine term_emit                  Cycles Emit
@@ -58,7 +59,7 @@ function pruneRaw(outRoot) {
   return { files, mib: Math.round(bytes / 1048576) };
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const o = {
     caseId: "pg-lighting-parity",
     poses: null,
@@ -67,7 +68,8 @@ function parseArgs(argv) {
     isolation: "fast-reset", // "fast-reset" | "cold-poses" | "shared-page"
     engineOnly: false,
     override: [],
-    keepRaw: false
+    keepRaw: false,
+    query: ""
   };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
@@ -80,6 +82,7 @@ function parseArgs(argv) {
     else if (argv[i] === "--engine-only") o.engineOnly = true;
     else if (argv[i] === "--override") o.override = argv[++i].split(",");
     else if (argv[i] === "--keep-raw") o.keepRaw = true;
+    else if (argv[i] === "--query") o.query = argv[++i];
     else throw new Error(`unknown option ${argv[i]}`);
   }
   if (!(o.poseSettle > DRIFT_GAP)) throw new Error(`--pose-settle must exceed ${DRIFT_GAP}`);
@@ -284,7 +287,8 @@ async function main() {
     try {
       session = await openSession({ viewport: caseDef.viewport });
       const loadSceneOnce = async () => {
-        await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+        const url = `${session.origin}${adapter.url(caseDef)}`;
+        await session.page.goto(args.query ? `${url}${url.includes("?") ? "&" : "?"}${args.query}` : url, { waitUntil: "domcontentloaded" });
         await adapter.ready(session);
         await adapter.configure(session, caseDef);
         await adapter.step(session, 2);
@@ -374,4 +378,6 @@ async function main() {
   log("done", { out: outRoot, report: join(outRoot, "report.html"), ...raw });
 }
 
-main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });
+}

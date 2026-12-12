@@ -193,6 +193,28 @@ ia.onload=()=>{if(!window._fitted){window._fitted=1;fit()}};draw();
 DEFAULT_PARITY_THRESHOLDS = {"jodMin": 9.5, "flipMeanMax": 0.05, "flipBelow01Min": 0.9, "scorecardAllPass": True}
 
 
+def collect_poses(summary, root, metrics_fn, labels):
+    """Score every pose of summary.json. A pose that failed to render or lacks engine / Cycles images is kept in
+    `invalid` with its reason instead of being skipped, so parity.mjs can judge it against the requested set
+    (refactoring plan V2 §2.6, A1)."""
+    poses, invalid = [], []
+    for entry in summary.get("poses", []):
+        pid = entry.get("id")
+        if "error" in entry:
+            invalid.append({"id": pid, "reason": f"render failed: {entry['error']}"})
+            continue
+        m = metrics_fn(os.path.join(root, pid))
+        if m is None:
+            invalid.append({"id": pid, "reason": "engine.png or cycles.png missing or unreadable"})
+            continue
+        poses.append({
+            "id": pid, "label": labels.get(pid, pid), "metrics": m,
+            "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": entry.get("eevee", {}).get("meanLumRatioToCycles")},
+            "display": entry.get("display"), "convergence": entry.get("convergence"), "warnings": entry.get("warnings", []),
+        })
+    return poses, invalid
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
@@ -209,25 +231,16 @@ def main():
     with open(os.path.join(root, "summary.json"), encoding="utf-8") as f:
         summary = json.load(f)
     labels = summary.get("labels", {})
-    poses = []
-    for entry in summary["poses"]:
-        if "error" in entry:
-            continue
-        d = os.path.join(root, entry["id"])
-        m = pose_metrics(d)
-        if m is None:
-            continue
-        poses.append({
-            "id": entry["id"], "label": labels.get(entry["id"], entry["id"]), "metrics": m,
-            "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": entry.get("eevee", {}).get("meanLumRatioToCycles")},
-            "display": entry.get("display"), "convergence": entry.get("convergence"), "warnings": entry.get("warnings", []),
-        })
-        print(json.dumps({"pose": entry["id"], **m}, ensure_ascii=False), flush=True)
+    poses, invalid = collect_poses(summary, root, pose_metrics, labels)
+    for p in poses:
+        print(json.dumps({"pose": p["id"], **p["metrics"]}, ensure_ascii=False), flush=True)
+    for p in invalid:
+        print(json.dumps({"pose": p["id"], "invalid": p["reason"]}, ensure_ascii=False), flush=True)
     scorecard = {}
     if a.scorecard and os.path.exists(a.scorecard):
         with open(a.scorecard, encoding="utf-8") as f:
             scorecard = json.load(f)
-    data = {"id": os.path.basename(root), "thresholds": thresholds, "poses": poses, "scorecard": scorecard}
+    data = {"id": os.path.basename(root), "thresholds": thresholds, "requested": summary.get("requested"), "poses": poses, "invalid": invalid, "scorecard": scorecard}
     with open(os.path.join(root, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     html = PAGE.replace("__DATA__", json.dumps(data, ensure_ascii=False)).replace("__PH__", json.dumps(PHENOMENA, ensure_ascii=False))

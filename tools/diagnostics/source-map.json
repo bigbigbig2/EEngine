@@ -1,6 +1,6 @@
 {
-  "protocol": "eengine-diagnostics-source-map-v1",
-  "note": "D4 merged card part C: engine source -> proving-ground cases. First matching rule wins (rules are ordered specific -> general). Every git-tracked file under engine/src/render and engine/src/gpu must match a rule (tools/tests/diagnostics-gate.test.mjs). 'poses' limits the layer tier to a pose subset; omitted = all poses of the case. L1 (geometry/visibility) and L2 (material/VT) have no dedicated synthetic range yet: their sources run the whole-frame seed case until those ranges exist (large-scene coverage stays with tools/audit/run-audit.mjs until the L1/L2 proving grounds, user decision 2026-12-09).",
+  "protocol": "eengine-diagnostics-source-map-v2",
+  "note": "Changed file -> proving-ground cases and CPU checks (refactoring plan V2 §2.6, A1). A file uses the UNION of every matching non-fallback rule; 'fallback' rules apply only when no specific rule matches; an 'exclusive' match (docs) replaces all others. 'caseFromPath' selects the proving-ground case whose directory contains the file (pg.case.json, thresholds). 'checks' are CPU checks: unit-tests (named files only), docs (tools/check-docs.mjs), metrics-only (recompute of a prior run, not automated yet: reported UNCOVERED). A file no rule covers is UNCOVERED, never silently passed. Every git-tracked file under engine/src/render and engine/src/gpu must match a rule (tools/tests/diagnostics-gate.test.mjs). 'poses' limits a case to a pose subset; omitted = all poses. L1 (geometry/visibility) and L2 (material/VT) have no dedicated synthetic range yet: their sources run the whole-frame seed case (user decision 2026-12-09).",
   "rules": [
     {
       "id": "vsm",
@@ -35,7 +35,8 @@
     {
       "id": "gi",
       "match": [
-        "engine/src/render/gi/"
+        "engine/src/render/gi/",
+        "engine/src/shaders/gi/"
       ],
       "layer": "L5",
       "cases": [
@@ -57,7 +58,8 @@
     {
       "id": "reflections",
       "match": [
-        "engine/src/render/reflections/"
+        "engine/src/render/reflections/",
+        "engine/src/shaders/sssr/"
       ],
       "layer": "L6",
       "cases": [
@@ -94,8 +96,7 @@
       "id": "brdf-energy",
       "match": [
         "engine/src/render/surface/",
-        "engine/src/material/",
-        "engine/src/shaders/"
+        "engine/src/material/"
       ],
       "layer": "L0",
       "cases": [
@@ -158,8 +159,6 @@
         "engine/src/render/program/",
         "engine/src/render/passes/",
         "engine/src/render/features/",
-        "engine/src/render/",
-        "engine/src/gpu/",
         "engine/src/framegraph/"
       ],
       "layer": "all",
@@ -168,6 +167,106 @@
         "pg-l0-runtime",
         "pg-l3-sun-shadow-edge",
         "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "shaders-fallback",
+      "fallback": true,
+      "match": [
+        "engine/src/shaders/"
+      ],
+      "layer": "L0",
+      "cases": [
+        "pg-t3-white-furnace",
+        "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "frame-fallback",
+      "fallback": true,
+      "match": [
+        "engine/src/render/",
+        "engine/src/gpu/"
+      ],
+      "layer": "all",
+      "cases": [
+        "pg-t3-white-furnace",
+        "pg-l0-runtime",
+        "pg-l3-sun-shadow-edge",
+        "pg-seed-gi-lab"
+      ]
+    },
+    {
+      "id": "diagnostics-tools",
+      "match": [
+        "tools/diagnostics/",
+        "tools/tests/diagnostics-"
+      ],
+      "layer": "tool",
+      "cases": [],
+      "checks": [
+        {
+          "kind": "unit-tests",
+          "tests": [
+            "tools/tests/diagnostics-attribution.test.mjs",
+            "tools/tests/diagnostics-detectors.test.mjs",
+            "tools/tests/diagnostics-evidence-set.test.mjs",
+            "tools/tests/diagnostics-gate.test.mjs",
+            "tools/tests/diagnostics-physical.test.mjs",
+            "tools/tests/diagnostics-roofline.test.mjs",
+            "tools/tests/diagnostics-temporal.test.mjs",
+            "tools/tests/diagnostics-upgrade.test.mjs"
+          ]
+        },
+        {
+          "kind": "metrics-only"
+        }
+      ]
+    },
+    {
+      "id": "gpu-lock",
+      "match": [
+        "tools/ecp/gpu-lock.mjs",
+        "tools/tests/gpu-lock-machine.test.mjs"
+      ],
+      "layer": "tool",
+      "cases": [],
+      "checks": [
+        {
+          "kind": "unit-tests",
+          "tests": [
+            "tools/tests/gpu-lock-machine.test.mjs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "proving-ground",
+      "match": [
+        "validation/labs/proving-ground/"
+      ],
+      "caseFromPath": true,
+      "layer": "case",
+      "cases": []
+    },
+    {
+      "id": "docs",
+      "exclusive": true,
+      "match": [
+        "docs/"
+      ],
+      "suffix": [
+        ".md"
+      ],
+      "layer": "docs",
+      "cases": [],
+      "checks": [
+        {
+          "kind": "docs",
+          "command": [
+            "tools/check-docs.mjs"
+          ]
+        }
       ]
     }
   ],

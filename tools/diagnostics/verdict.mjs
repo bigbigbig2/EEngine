@@ -1,6 +1,19 @@
-// Verdict: applies versioned case thresholds to detector metrics. PASS / FAIL / INVALID — INVALID means the
-// evidence itself is unusable (missing product, reconstruction mismatch, empty evaluation domain) and must never
-// be read as a pass. Metrics without a threshold entry are reported but do not gate.
+// Verdict: applies versioned case thresholds to detector metrics, and owns the judgement-state contract
+// (refactoring plan V2 §2 "判定状态合同", A1). Item states:
+//   PASS       evidence valid and within thresholds
+//   FAIL       evidence valid, result out of bounds (a real defect: always reported first)
+//   INVALID    evidence identity, completeness or self-check failed — never read as a pass
+//   UNCOVERED  an expected item was not selected, not produced, or no rule covers it; an empty input is UNCOVERED
+//   PENDING    an external host or reference is missing (Blender, assets, board, human scorecard)
+// INFO checks are reported but never gate: a pose whose only checks are INFO is UNCOVERED.
+// Exit codes (highest-priority state wins): FAIL 1 > INVALID 2 > run error 3 > UNCOVERED/PENDING 4 > PASS 0.
+// FAIL outranks INVALID so a real defect is never hidden behind broken sibling evidence; reports keep both sets.
+
+export const STATES = Object.freeze(["PASS", "FAIL", "INVALID", "UNCOVERED", "PENDING"]);
+/** Run-level state of a crashed sub-run (not an item state). */
+export const ERROR = "ERROR";
+const PRIORITY = ["FAIL", "INVALID", ERROR, "UNCOVERED", "PENDING", "PASS"];
+const EXIT = { PASS: 0, FAIL: 1, INVALID: 2, [ERROR]: 3, UNCOVERED: 4, PENDING: 4 };
 
 export function evaluateMetrics(metricsByDetector, thresholds) {
   const checks = [];
@@ -26,9 +39,23 @@ export function evaluateMetrics(metricsByDetector, thresholds) {
 }
 
 export function combine(statuses) {
-  if (statuses.includes("INVALID")) return "INVALID";
-  if (statuses.includes("FAIL")) return "FAIL";
-  return "PASS";
+  const gating = statuses.filter((s) => s !== "INFO");
+  for (const s of gating) if (!PRIORITY.includes(s)) throw new Error(`unknown judgement state ${JSON.stringify(s)}`);
+  if (!gating.length) return "UNCOVERED";
+  return PRIORITY.find((p) => gating.includes(p));
+}
+
+export function exitCodeFor(status) {
+  if (!(status in EXIT)) throw new Error(`unknown judgement state ${JSON.stringify(status)}`);
+  return EXIT[status];
+}
+
+export function statusForExitCode(code) {
+  if (code === 0) return "PASS";
+  if (code === 1) return "FAIL";
+  if (code === 2) return "INVALID";
+  if (code === 4) return "UNCOVERED";
+  return ERROR;
 }
 
 /** Evidence validity gates: run before thresholds so a broken capture cannot pass. */

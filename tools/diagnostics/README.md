@@ -29,7 +29,7 @@ node tools/diagnostics/parity.mjs --metrics-only .local/diagnostics/compare-<时
 node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场景（见 §1.4）
 ```
 
-退出码：`0` 现行门禁通过，`1` 门禁未通过，`2` 环境或运行错误。`--check` 调用 `preflight({fix:false})`，其余模式缺少 `engine/.test-dist` 或光源标定时会自动补做。首次生成 `ab.html` 后还需人工填写、导出并以 `--metrics-only` 加 `--scorecard` 复判。`scorecardAllPass` 开启时缺卡会使判定失败。当前实现可能忽略失败位姿、空卡和未填写的键，必须复核请求集合与 `compare-metrics.py` 的 `PHENOMENA` 全部 14 键。现行脚本比较舍入后的数值，边界结果待 A 卡补原始精度。
+退出码按[判定状态合同](../../docs/design/eengine-endgame-refactoring-plan-v2.md#a-的三段提交与资格矩阵)（`verdict.mjs`）：`0` PASS，`1` FAIL，`2` INVALID，`3` 运行错误，`4` UNCOVERED / PENDING（缺工具链宿主或打分卡）。`--check` 调用 `preflight({fix:false})`，其余模式缺少 `engine/.test-dist` 或光源标定时会自动补做。首次生成 `ab.html` 后还需人工填写、导出并以 `--metrics-only` 加 `--scorecard` 复判。判定集合取 `--poses`，否则取 `compare-renderers.mjs` 记在 `summary.json` 的 `requested`；出错位姿由 `compare-metrics.py` 记入 `metrics.json` 的 `invalid`，缺失、重复或意外位姿都不能被丢弃。打分卡必须覆盖 `lib/phenomena.mjs` 的 14 键（与 `PHENOMENA` 一致），「不适用」须写原因，全「不适用」、缺键、错键或未填为 INVALID，缺卡为 PENDING。现行脚本比较舍入后的数值，边界结果待 A3 补原始精度。
 
 流程（`parity.mjs` 串起三个脚本）：
 
@@ -117,7 +117,7 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 
 ## 3. 已知坑
 
-- **GPU 串行**：所有入口都持有 `.local/gpu-lock.json`。进程被强杀后锁可能残留：确认持有进程已不存在再删除。
+- **GPU 串行**：所有入口都持有整机唯一的 `~/.eengine/gpu-lock.json`（`EENGINE_GPU_LOCK` 可覆盖，实际路径写入运行收据），不同工作树互斥。持有进程已退出的锁会自动回收；忙时报错会写出持有者的 PID 与工作树。
 - **内存**：不要在对比运行时开着 1080p 的引擎页面或别的 Blender。
 - **非 ASCII 路径**：仓库在 `EEngine - 副本` 下，OpenCV 的 `imread` / `imwrite` 打不开，脚本已改用 `imdecode` / `imencode`；新写 Python 脚本时照此处理。
 - **自动曝光**：对比页面必须固定曝光，否则 `engine-display.mjs` 直接报错。

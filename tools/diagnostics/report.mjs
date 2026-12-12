@@ -177,8 +177,9 @@ export function writeReport(dir, ledger) {
     </section>`).join("");
   writeFileSync(join(dir, "report.html"), `<!doctype html><meta charset="utf-8"><title>${esc(ledger.case.id)}</title>
 <style>body{font:13px system-ui;margin:16px;background:#111;color:#ddd}img.ov{max-width:100%}figure{margin:8px 0}figure img{image-rendering:pixelated;max-width:100%}
-table{border-collapse:collapse}td,th{border:1px solid #444;padding:2px 6px}.PASS{color:#4c4}.FAIL{color:#f55}.INVALID{color:#fb0}.INFO{color:#8af}.legend{color:#999}</style>
+table{border-collapse:collapse}td,th{border:1px solid #444;padding:2px 6px}.PASS{color:#4c4}.FAIL{color:#f55}.INVALID{color:#fb0}.UNCOVERED{color:#d7f}.PENDING{color:#aaa}.INFO{color:#8af}.legend{color:#999}</style>
 <h1>${esc(ledger.case.id)} ${badge(ledger.verdict)}</h1>
 <p>HEAD ${esc(ledger.run.head)} · ${esc(ledger.run.startedAt)} · ${esc(ledger.run.adapter ?? "")} · Chrome ${esc(ledger.run.chromeVersion ?? "")} · 阈值 v${esc(ledger.thresholds.version)} (${esc(ledger.thresholds.status)})</p>
+${ledger.evidence ? `<p>期望 ${esc(ledger.evidence.expected.length)} · 实到 ${esc(ledger.evidence.actual.length)} · ${Object.entries(ledger.evidence.sets).map(([k, v]) => `${badge(k)} ${esc(v.length)}`).join(" · ")}${ledger.evidence.missing.length ? ` · 缺失 ${esc(ledger.evidence.missing.join(","))}` : ""}${ledger.evidence.duplicate.length ? ` · 重复 ${esc(ledger.evidence.duplicate.join(","))}` : ""}${ledger.evidence.unexpected.length ? ` · 意外 ${esc(ledger.evidence.unexpected.join(","))}` : ""}</p>` : ""}
 ${rows}`);
 }
