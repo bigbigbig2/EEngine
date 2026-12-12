@@ -10,6 +10,7 @@
 | **硬件 Roofline & ABBA 自动门禁** | 逐 Scope 物理带宽/算力理论下限 $T_{\text{floor}}$、极限效率 $\eta$、P2 动态长尾尖刺、P4 关闭态 `0 Pass / 0 B`、四腿 `A1→B1→B2→A2` ABBA 归因 | `node tools/diagnostics/roofline-ledger.mjs`（§7） |
 | **参与介质 / 体积光雾解析真值** | 非网格效果（体积雾、丁达尔光束、大气单次散射、湿滑表面 PBR 映射）的双精度 T0 解析/数值真值与 Cycles 3D 密度场导出 | `tools/diagnostics/oracles/t0-analytic-volume.mjs`（§6） |
 | **快检（V1）** | 单机位按假设选择分项、收敛、缓存或计时，按根规则限制范围 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
+| **A2 采集 L1** | 速度对解析投影（`velocity-check.mjs`）、写域捕获与 tap 负控（`capture-check.mjs`）、分项 RGB 闭合与缺证表（`terms-check.mjs`）、Capture 关闭态 WGSL 与分配对照（`wgsl-identity.mjs`）。各约 30–60 秒，单浏览器、整机 GPU 锁 | 见计划 V2 §2.7。`pre_taa_hdr` 需先 `visual.set_capture_taps {taps:["taa.input"]}`，否则明确不可用；`velocity` 为当前减上一帧、未抖动，w 为路径码 |
 | 缺陷诊断（gi-lab） | T0–T3、检测器与归因。`--render-scale` 改内部尺寸，实际超分走 Native TSR | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
 
 [终局架构 V2](../../docs/design/eengine-endgame-architecture-v2.md) · [验证入口](../../docs/VALIDATION.md) · [gi-lab 场景记录](../../docs/workstreams/gi-lab-full-test.md) · [2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)

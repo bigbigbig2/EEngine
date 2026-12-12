@@ -2304,7 +2304,10 @@ export class Renderer {
       seed: {
         identity: state.seed.oracleIdentityTexture(),
         dynamicVelocity: state.seed.oracleSeedTexture(),
-        viewBuffer: state.seed.oracleViewBuffer()
+        viewBuffer: state.seed.oracleViewBuffer(),
+        instanceRevs: state.seed.oracleInstanceRevsBuffer(),
+        sourceInstances: this._graphics.render_world.bindings().scene.instances ?? null,
+        jitterDelta: state.nativeTaa.submittedJitterDeltaUv()
       },
       sssr: state.reflection?.lastProducts ?? null,
       exposureBuffer: state.exposure.lastExposureBuffer,

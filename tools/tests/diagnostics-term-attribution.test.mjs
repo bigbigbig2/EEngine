@@ -1,0 +1,59 @@
+// Contribution table and RGB closure judge (refactoring plan V2 §2.2 step 4, A2 / Q7). CPU only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CLOSURE_TERMS, CONTRIBUTION_TABLE, judgeClosure, missingEvidence } from "../diagnostics/lib/term-attribution.mjs";
+
+const N = 4000;
+function frame(fill) {
+  const planes = {};
+  for (const k of [...CLOSURE_TERMS, "term_total", "term_local_diff"]) planes[k] = new Float32Array(N * 4);
+  for (let p = 0; p < N; p++) {
+    const t = { term_emit: [0.01, 0.02, 0.0], term_sun: [0.5, 0.4, 0.3], term_local: [0.2, 0.1, 0.05], term_diff_ind: [0.1, 0.12, 0.15], term_spec_ind: [0.05, 0.05, 0.06] };
+    fill?.(t, p);
+    for (const k of CLOSURE_TERMS) { planes[k].set([...t[k], 1], p * 4); }
+    const tot = [0, 1, 2].map((c) => CLOSURE_TERMS.reduce((s, k) => s + t[k][c], 0));
+    planes.term_total.set([...(t.total ?? tot), 1], p * 4);
+    planes.term_local_diff.set([...(t.localDiff ?? t.term_local.map((v) => v * 0.8)), 1], p * 4);
+  }
+  return planes;
+}
+
+test("closure: a consistent frame passes; missing channels are UNCOVERED", () => {
+  const ok = judgeClosure(frame(), N);
+  assert.equal(ok.status, "PASS", JSON.stringify(ok));
+  assert.equal(ok.covered, N);
+  const { term_spec_ind, ...noSpec } = frame();
+  assert.equal(judgeClosure(noSpec, N).status, "UNCOVERED");
+});
+
+test("negative controls: cancelling errors, equal-luminance colour swap, duplicated environment, non-finite, broken split", () => {
+  // +e on half the pixels, -e on the other half: signed frame residual ~0, absolute residual large.
+  const cancel = judgeClosure(frame((t, p) => { t.total = [0, 1, 2].map((c) => CLOSURE_TERMS.reduce((s, k) => s + t[k][c], 0) + (p % 2 ? 0.05 : -0.05)); }), N);
+  assert.equal(cancel.status, "FAIL", JSON.stringify(cancel));
+  assert.ok(Math.abs(cancel.frameSignedResidual[0]) < 1e-3, "signed residual cancels");
+  // total with the same Rec.709 luminance but swapped colour.
+  const swap = judgeClosure(frame((t) => { const s = [0, 1, 2].map((c) => CLOSURE_TERMS.reduce((a, k) => a + t[k][c], 0)); t.total = [s[2], s[1], s[0]]; }), N);
+  assert.equal(swap.status, "FAIL");
+  // environment light counted twice in the terms (total written once).
+  const dup = judgeClosure(frame((t) => { t.total = [0, 1, 2].map((c) => CLOSURE_TERMS.reduce((s, k) => s + t[k][c], 0)); t.term_diff_ind = t.term_diff_ind.map((v) => 2 * v); }), N);
+  assert.equal(dup.status, "FAIL");
+  const nan = judgeClosure(frame((t, p) => { if (p === 7) t.term_sun = [NaN, 0.4, 0.3]; }), N);
+  assert.equal(nan.status, "INVALID");
+  assert.equal(nan.nonFinitePixels, 1);
+  const split = judgeClosure(frame((t, p) => { if (p < 10) t.localDiff = t.term_local.map((v) => v * 1.5); }), N);
+  assert.equal(split.status, "INVALID", "term_local_diff > term_local");
+  // A red local light with its diffuse written as grey LUMINANCE (the production carrier) is consistent.
+  const grey = judgeClosure(frame((t) => { t.term_local = [0.3, 0.0, 0.0]; const l = 0.2126 * 0.3 * 0.8; t.localDiff = [l, l, l]; }), N);
+  assert.equal(grey.status, "PASS", JSON.stringify(grey));
+  // f16-scale rounding stays inside the budget.
+  const round = judgeClosure(frame((t) => { t.total = [0, 1, 2].map((c) => CLOSURE_TERMS.reduce((s, k) => s + t[k][c], 0) * (1 + 2 ** -11)); }), N);
+  assert.equal(round.status, "PASS", JSON.stringify(round));
+});
+
+test("table: every path without an RGB writer is PENDING evidence with an owner", () => {
+  const miss = missingEvidence();
+  assert.ok(miss.length >= 6);
+  for (const m of miss) { assert.equal(m.status, "PENDING"); assert.ok(m.owner, m.path); assert.ok(m.gap, m.path); }
+  assert.ok(CONTRIBUTION_TABLE.some((r) => r.carrier === "term_sun_diff" && r.form === "luminance"), "sun split is luminance only");
+  assert.ok(CONTRIBUTION_TABLE.some((r) => r.carrier === "term_local_diff" && r.form === "luminance"), "local split is luminance only");
+});

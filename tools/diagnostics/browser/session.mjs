@@ -85,7 +85,7 @@ export async function captureChannels(session, names, { float32 = true } = {}) {
     }
     const stride = data.length / (c.width * c.height);
     if (!Number.isInteger(stride)) throw new Error(`capture ${name}: ${data.length} floats do not tile ${c.width}x${c.height}`);
-    out[name] = { available: true, width: c.width, height: c.height, stride, data, colorSpace: c.colorSpace, meta: res };
+    out[name] = { available: true, width: c.width, height: c.height, stride, data, colorSpace: c.colorSpace, probe: c.probe ?? null, meta: res };
   }
   return out;
 }
@@ -117,7 +117,7 @@ export async function captureChannel(session, channel) {
   const data = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
   const stride = data.length / (c.width * c.height);
   if (!Number.isInteger(stride)) throw new Error(`capture ${channel}: ${data.length} floats do not tile ${c.width}x${c.height}`);
-  return { available: true, width: c.width, height: c.height, stride, data: Float32Array.from(data), colorSpace: c.colorSpace, meta: res };
+  return { available: true, width: c.width, height: c.height, stride, data: Float32Array.from(data), colorSpace: c.colorSpace, probe: c.probe ?? null, meta: res };
 }
 
 export function pick(channel, components) {

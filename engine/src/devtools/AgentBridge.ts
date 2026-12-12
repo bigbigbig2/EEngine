@@ -46,6 +46,7 @@ import {
 
 import { EcpAuditReadback, ECP_AOV_CHANNELS, ECP_PRODUCT_CATALOG } from "./EcpAuditReadback.js";
 import { armCaptureOverrides, CAPTURE_OVERRIDE_IDS, clearCaptureOverrides } from "./CaptureOverrides.js";
+import { armCaptureTaps, CAPTURE_TAP_IDS, clearCaptureTaps } from "./CaptureTaps.js";
 import { setLightingTermsCapture } from "./LightingTermsCapture.js";
 import { bakeSkyEquirect } from "./SkyEquirectBake.js";
 import { physicalGroundSunIrradiance } from "../render/environment/PhysicalEnvironmentState.js";
@@ -2122,6 +2123,29 @@ export class EngineAgentBridge {
       case "clear_capture_overrides": {
         return { ...clearCaptureOverrides(), known: CAPTURE_OVERRIDE_IDS };
       }
+      case "set_capture_taps": {
+        // Capture-only in-pass copies of transient products at their real write domain (plan V2 §2.2 step 3).
+        const ids = Array.isArray(args.taps) ? args.taps.map((id) => String(id)) : [];
+        return { ...armCaptureTaps(ids), known: CAPTURE_TAP_IDS };
+      }
+      case "clear_capture_taps": {
+        return { ...clearCaptureTaps(), known: CAPTURE_TAP_IDS };
+      }
+      case "poison_taa_input_transient": {
+        // Negative control (plan V2 §2.2 step 3): overwrite the recycled transient NativeTaa last read with a known
+        // pattern after submit. pre_taa_hdr_legacy must then read the pattern; the taa.input tap must not.
+        const renderer = this.requireRenderer();
+        const tex = renderer.inspectAuditProducts()?.preTaaHdr ?? null;
+        if (!tex) return { poisoned: false, reason: "no NativeTaa input texture recorded" };
+        if (tex.format !== "rgba16float") return { poisoned: false, reason: `unsupported format ${tex.format}` };
+        if ((tex.usage & GPUTextureUsage.COPY_DST) === 0) return { poisoned: false, reason: "transient lacks COPY_DST" };
+        const value = typeof args.value === "number" ? args.value : 4096;
+        const half = float32ToHalf(value);
+        const data = new Uint16Array(tex.width * 4 * tex.height);
+        for (let i = 0; i < tex.width * tex.height; i++) data.set([half, 0, half, 0x3c00], i * 4);
+        renderer.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: tex.width * 8 }, [tex.width, tex.height]);
+        return { poisoned: true, value, width: tex.width, height: tex.height, label: tex.label ?? "" };
+      }
       case "set_lighting_terms": {
         // Capture-only (M0 / C0): the deferred env-gi pass also writes per-pixel lighting terms, read back
         // through capture_aov_float term_* channels from the next rendered frame on.
@@ -2973,4 +2997,19 @@ export function enrichAgentBridgeIfActive(enrichment: AgentBridgeEnrichment): ()
     return () => {};
   }
   return getAgentBridge(true)!.enrich(enrichment);
+}
+
+/** IEEE 754 binary16 of a finite f32 (round to nearest even; capture negative controls only). */
+function float32ToHalf(value: number): number {
+  const u = new Uint32Array(new Float32Array([value]).buffer)[0]!;
+  const sign = (u >>> 16) & 0x8000;
+  const exp = ((u >>> 23) & 0xff) - 127 + 15;
+  let mant = u & 0x7fffff;
+  if (exp <= 0) return sign;
+  if (exp >= 31) return sign | 0x7c00;
+  const round = mant & 0x1fff;
+  mant >>>= 13;
+  let h = sign | (exp << 10) | mant;
+  if (round > 0x1000 || (round === 0x1000 && (mant & 1) !== 0)) h++;
+  return h;
 }

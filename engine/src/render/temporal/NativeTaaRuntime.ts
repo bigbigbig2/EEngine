@@ -1,4 +1,5 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { abortCaptureTaps, captureTapArmed, commitCaptureTaps, recordCaptureTap } from "../../devtools/CaptureTaps.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -1339,6 +1340,10 @@ export class NativeTaaRuntime {
   private generationValue = 0;
   private frameIndex = -1;
   private previousJitter: readonly [number, number] = [0, 0];
+  /** Capture export only (plan V2 §2.2 step 2, A2): jitter delta of the prepared / last committed frame, so
+   * ECP velocity can be unjittered exactly as this pass does (`motion - jitter_delta_uv`). Never read on GPU. */
+  private preparedJitterDeltaUv: readonly [number, number] = [0, 0];
+  private submittedJitterDelta: { readonly uv: readonly [number, number]; readonly frameIndex: number } | null = null;
   private historyValid = false;
   private lastFence: Promise<void> = Promise.resolve();
   private retiredBytes = 0;
@@ -1777,6 +1782,7 @@ export class NativeTaaRuntime {
     this.uniformF32[11] = jitter[1];
     this.uniformF32[12] = (jitter[0] - previousJitter[0]) / frame.width;
     this.uniformF32[13] = (jitter[1] - previousJitter[1]) / frame.height;
+    this.preparedJitterDeltaUv = [this.uniformF32[12]!, this.uniformF32[13]!];
     this.uniformF32[14] = upscale ? 0.055 : 0.07;
     this.uniformF32[15] = 1.25;
     this.uniformU32[16] = historyValid ? 1 : 0;
@@ -1835,6 +1841,7 @@ export class NativeTaaRuntime {
     this.previousJitter = [0, 0];
     this.historyValid = false;
     this.generationValue += 1;
+    this.submittedJitterDelta = null;
     this.bindGroups.clear();
   }
 
@@ -1931,6 +1938,8 @@ export class NativeTaaRuntime {
           const factsId = data.input.inlineClassify ? data.input.response! : data.input.reactiveMask!;
           const colorRes = resources.get(data.input.color) as GPUTexture & { gpu_texture?: GPUTexture };
           runtime.lastInputTex = colorRes?.gpu_texture ?? colorRes ?? null;
+          // Capture-only (plan V2 §2.2 step 3): copy the real reconstruction input before the transient aliases.
+          if (captureTapArmed("taa.input")) recordCaptureTap(command, "taa.input", runtime.lastInputTex, runtime.pending?.frameIndex ?? -1);
           const group = runtime.bindGroups.create(runtime.device, {
             layout: runtime.layout,
             entries: [
@@ -2194,6 +2203,8 @@ export class NativeTaaRuntime {
         const runtime = data.runtimeRef.runtime;
         const colorRes = resources.get(data.input.color) as GPUTexture & { gpu_texture?: GPUTexture };
         runtime.lastInputTex = colorRes?.gpu_texture ?? colorRes ?? null;
+        // Capture-only (plan V2 §2.2 step 3): copy the real reconstruction input before the transient aliases.
+        if (captureTapArmed("taa.input")) recordCaptureTap(command, "taa.input", runtime.lastInputTex, runtime.pending?.frameIndex ?? -1);
         const group = runtime.bindGroups.create(runtime.device, {
           layout: runtime.tsrAccumulateLayout,
           entries: [
@@ -2254,14 +2265,17 @@ export class NativeTaaRuntime {
     }
     this.previousJitter = this.pending.jitter;
     this.frameIndex = this.pending.frameIndex;
+    this.submittedJitterDelta = Object.freeze({ uv: this.preparedJitterDeltaUv, frameIndex: this.pending.frameIndex });
     this.index = this.writeIndex;
     this.historyValid = true;
     this.lastFence = fence;
     this.pending = null;
     this.checkpoint = null;
+    commitCaptureTaps(["taa.input"]);
   }
 
   abort(): void {
+    abortCaptureTaps(["taa.input"]);
     if (this.checkpoint === null) {
       this.pending = null;
       return;
@@ -2285,6 +2299,7 @@ export class NativeTaaRuntime {
     this.historyValid = false;
     this.frameIndex = -1;
     this.previousJitter = [0, 0];
+    this.submittedJitterDelta = null;
   }
 
   releaseHistory(): void {
@@ -2299,6 +2314,7 @@ export class NativeTaaRuntime {
     this.frameIndex = -1;
     this.previousJitter = [0, 0];
     this.historyValid = false;
+    this.submittedJitterDelta = null;
     this.bindGroups.clear();
   }
 
@@ -2324,6 +2340,11 @@ export class NativeTaaRuntime {
     } else {
       destroyAll();
     }
+  }
+
+  /** Capture export only: jitter delta (uv) the last committed frame removed from Seed motion, or null. */
+  submittedJitterDeltaUv(): { readonly uv: readonly [number, number]; readonly frameIndex: number } | null {
+    return this.submittedJitterDelta;
   }
 
   jitterEvidence() {

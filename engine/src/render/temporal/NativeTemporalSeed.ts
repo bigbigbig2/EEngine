@@ -153,6 +153,12 @@ export class NativeTemporalSeed {
     return this.viewBuffer;
   }
 
+  /** Read-only GPU handle to the [curr | prev] instance revision buffer; after commit the view buffer's
+   * rev_control.x addresses the committed frame's half (cold diagnostics, never allocates or submits). */
+  oracleInstanceRevsBuffer(): GPUBuffer | null {
+    return this.instanceRevsBuffer;
+  }
+
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting,

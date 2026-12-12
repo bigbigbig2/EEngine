@@ -6,7 +6,15 @@
  */
 import { mat4Invert, mat4Multiply } from "../core/math/Mat4.js";
 import { decodeVisibilityKey } from "../gpu/GpuVisibilityKeyAbi.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_TEMPORAL_GROUND_COVER_SENTINEL,
+  NATIVE_TEMPORAL_IMPOSTOR_SENTINEL,
+  NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  NATIVE_TEMPORAL_SKY_SENTINEL,
+  TEMPORAL_SEED_CODEC_WGSL,
+  temporalMotionHelperWgsl
+} from "../gpu/FinalPixelAbi.js";
+import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
 import { contactAoOutputExtent } from "../shaders/ao/contact_ao.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
@@ -16,10 +24,12 @@ import type { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
 import type { SunShadowProbeInputs } from "../render/lighting/OpaqueDeferredLightingPass.js";
 import type { Renderer } from "../render/pipeline/RendererCore.js";
 import { unprojectReverseZPixel } from "./AgentBridge.js";
+import { captureTapRecord, captureTapState } from "./CaptureTaps.js";
 
 export type EcpAovChannel =
   | "linear_hdr"
   | "pre_taa_hdr"
+  | "pre_taa_hdr_legacy"
   | "albedo"
   | "normal"
   | "geo_normal"
@@ -31,6 +41,7 @@ export type EcpAovChannel =
   | "gi_sky_vis"
   | "indirect_specular"
   | "sssr_raw"
+  | "sssr_trace"
   | "ao"
   | "sun_shadow"
   | "sun_shadow_probe"
@@ -66,6 +77,7 @@ const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
 export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "linear_hdr",
   "pre_taa_hdr",
+  "pre_taa_hdr_legacy",
   "albedo",
   "normal",
   "geo_normal",
@@ -77,6 +89,7 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "gi_sky_vis",
   "indirect_specular",
   "sssr_raw",
+  "sssr_trace",
   "ao",
   "sun_shadow",
   "sun_shadow_probe",
@@ -126,7 +139,8 @@ const TERM = (channel: EcpAovChannel, what: string): EcpProductDescriptor =>
   });
 export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescriptor>> = Object.freeze({
   linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
-  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "native-surface", producer: "NativeSurface HDR before temporal", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "internal", alteredWorkload: false, note: "KNOWN DEFECT (2026-12-10, lighting M0): the texture is a frame-graph transient read after the frame ends; it is recycled and read back temporally stable (frame-to-frame 0.04 %, ≈ linear_hdr), not the jittered TAA input. Use term_total for the composition of the last frame." }),
+  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.input: in-pass copy of the NativeTaa / Native TSR colour input (the real reconstruction input, jittered, after environment / OIT)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.input and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "internal", alteredWorkload: true, note: "plan V2 §2.2 step 3 (A2): replaces the post-frame read of a recycled frame-graph transient (kept as pre_taa_hdr_legacy for the negative control). Armed tap = one copyTextureToTexture per frame, no shader change" }),
+  pre_taa_hdr_legacy: D({ channel: "pre_taa_hdr_legacy", owner: "temporal", producer: "NativeTaa lastInputTex read after submit (frame-graph transient, recycled)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "content is whatever reused the slot; negative control only, never evidence", resolution: "internal", alteredWorkload: false }),
   albedo: D({ channel: "albedo", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709 reflectance", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   normal: D({ channel: "normal", owner: "native-surface", producer: GBUF, components: "xyz shading normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   geo_normal: D({ channel: "geo_normal", owner: "native-surface", producer: GBUF, components: "xyz geometric (triangle) normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
@@ -138,11 +152,12 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   gi_sky_vis: D({ channel: "gi_sky_vis", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI specular alpha", components: "r=sky visibility", units: "0..1", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
   indirect_specular: D({ channel: "indirect_specular", owner: "sssr+gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when neither SSSR nor GI specular ran", resolution: "internal", alteredWorkload: false }),
   sssr_raw: D({ channel: "sssr_raw", owner: "sssr", producer: "SssrRuntime radiance", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when SSSR inactive", resolution: "internal", alteredWorkload: false }),
+  sssr_trace: D({ channel: "sssr_trace", owner: "sssr", producer: "SssrRuntime raw trace product (Refl/Trace: HiZ trace + mirror SDF world fallback, before Refl/Denoise)", components: "rgb, a=hit confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when SSSR inactive", resolution: "internal", alteredWorkload: false, note: "stage split (plan V2 §2.2 step 3): sssr_trace = trace (+ world fallback, not separable without an in-pass tap), sssr_raw = denoise/temporal resolve, term_spec_ind = composed x BSDF. Work resolution: map to the same pixel domain before masking" }),
   ao: D({ channel: "ao", owner: "ao", producer: "ContactAO / XeGTAO one-shot capture", components: "r=visibility", units: "0..1", invalid: "unavailable when AO disabled", resolution: "ao-native", alteredWorkload: true, note: "renders one fresh AO frame so all channels stay frame-aligned" }),
   sun_shadow: D({ channel: "sun_shadow", owner: "vsm+bend-sss", producer: "OpaqueDeferredLightingPass sun shadow mask = min(VSM filtered, Bend SSS)", components: "r=visibility (rgb = debug colour when a VSM debug view is active)", units: "0..1 unitless (raw texel)", invalid: "1 on background and invalid pixels", resolution: "internal", alteredWorkload: false }),
   sun_shadow_probe: D({ channel: "sun_shadow_probe", owner: "vsm+bend-sss", producer: "opaqueDeferredSunShadowProbeWgsl re-evaluated on the last frame's sun-shadow inputs", components: "uint32x4: x=f32 VSM filtered, y=f32 VSM production point-mode visibility (incl. clip transition blend), z=f32 Bend SSS, w=SUN_SHADOW_PROBE_FLAGS", units: "0..1 unitless", invalid: "w status 7 (not queried) on background, invalid and non-receiver pixels", resolution: "internal", alteredWorkload: false, note: "contract: min(x, z) reproduces sun_shadow; full resolution only (maxWidth ignored)" }),
   depth_linear: D({ channel: "depth_linear", owner: "native-surface", producer: "NativeSurface depth", components: "x=camera distance, y=reverse-Z depth, z=valid, w=world Y", units: "meters", invalid: "all 0 on background", resolution: "internal", alteredWorkload: false }),
-  velocity: D({ channel: "velocity", owner: "temporal", producer: "NativeTemporalSeed static reprojection + dynamic velocity", components: "xy", units: "destination pixels", invalid: "0 on background or without seed view", resolution: "internal", alteredWorkload: false }),
+  velocity: D({ channel: "velocity", owner: "temporal", producer: "FinalPixelAbi temporal_reproject_pixel (the production Seed reprojection: static, rigid, dynamic seed, ground-cover / impostor, sky) minus the NativeTaa jitter delta", components: "xy = current - previous (prev_px = cur_px - v), z = production valid, w = VELOCITY_PATH code", units: "destination pixels, unjittered", invalid: "xy = 0 and z = 0 when production has no valid history (w says why)", resolution: "internal", alteredWorkload: false, note: "plan V2 §2.2 step 2 (A2): replaces the hand-written copy that had the static sign reversed, decoded the 21+21+22-bit seed as two halves and ignored rigid instances and sky" }),
   instance_id: D({ channel: "instance_id", owner: "visibility", producer: "Temporal seed identity", components: "instance slot", units: "id", invalid: "background sentinel", resolution: "internal", alteredWorkload: false }),
   term_emit: TERM("term_emit", "surface emission"),
   term_sun: TERM("term_sun", "physical sun / moon direct (diffuse + specular + coat + subsurface)"),
@@ -329,12 +344,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 const AOV_DEPTH_VEL_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
 
 struct DepthVelParams {
   inv_view_proj: mat4x4f,
   cam_pos_mode: vec4f, // xyz = camPos, w = mode (0 = depth_linear, 1 = velocity)
-  dims: vec4u,         // dst_w, dst_h, has_seed_view, pad
+  dims: vec4u,         // dst_w, dst_h, has_seed_view, has_jitter_delta
+  jitter_delta: vec4f, // xy = NativeTaa jitter_delta_uv of the committed frame
 }
 
 @group(0) @binding(0) var depth_tex: texture_depth_2d;
@@ -342,6 +360,41 @@ struct DepthVelParams {
 @group(0) @binding(2) var<uniform> seed_view: NativeTemporalSeedView;
 @group(0) @binding(3) var<uniform> params: DepthVelParams;
 @group(0) @binding(4) var<storage, read_write> out_f32: array<vec4f>;
+@group(0) @binding(5) var identity_tex: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(7) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "dyn_vel_tex",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
+
+// VELOCITY_PATH codes (w). Labels mirror the branch order of temporal_reproject_pixel; the motion itself
+// always comes from that function.
+const VP_NO_HISTORY: f32 = 0.0;
+const VP_STATIC: f32 = 1.0;
+const VP_RIGID: f32 = 2.0;
+const VP_DYNAMIC_SEED: f32 = 3.0;
+const VP_SKY: f32 = 4.0;
+const VP_SENTINEL_SEED: f32 = 5.0;
+const VP_GRID_MISMATCH: f32 = 6.0;
+const VP_NO_SEED_VIEW: f32 = 7.0;
+
+fn velocity_path(pixel: vec2u, depth: f32, id: u32) -> f32 {
+  if (seed_view.control.z == 0u || id == 0u) { return VP_NO_HISTORY; }
+  if (id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u || id == ${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u) { return VP_SENTINEL_SEED; }
+  if (id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u || !(depth > 0.0 && depth <= 1.0)) { return VP_SKY; }
+  let slot = id - 1u;
+  var rev_flags = 1u;
+  if (slot < seed_view.rev_control.z && seed_view.rev_control.x + slot < arrayLength(&instance_revs)) {
+    rev_flags = instance_revs[seed_view.rev_control.x + slot].w;
+  }
+  if ((rev_flags & 1u) == 0u) { return VP_NO_HISTORY; }
+  if ((rev_flags & 4u) != 0u && seed_view.control.w != 0u && textureLoad(dyn_vel_tex, vec2i(pixel), 0).y != 0u) { return VP_DYNAMIC_SEED; }
+  if ((rev_flags & 2u) != 0u && slot < arrayLength(&source_instances)) { return VP_RIGID; }
+  return VP_STATIC;
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -370,34 +423,29 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  // Velocity mode: analytic static reprojection + dynamic override (in destination pixels)
-  if (depth <= 0.0 || params.dims.z == 0u || seed_view.control.z == 0u) {
-    out_f32[gid.y * dst_w + gid.x] = vec4f(0.0, 0.0, 0.0, 0.0);
+  // Velocity mode (plan V2 §2.2 step 2, A2): the production Seed reprojection at the source pixel, then the
+  // same jitter removal NativeTaa applies (unjittered = motion - jitter_delta_uv). current - previous, in
+  // destination pixels: prev_px = cur_px - v.
+  let o = gid.y * dst_w + gid.x;
+  if (params.dims.z == 0u) {
+    out_f32[o] = vec4f(0.0, 0.0, 0.0, VP_NO_SEED_VIEW);
     return;
   }
-  var motion_px = vec2f(0.0);
-  var is_dynamic = 0.0;
-  if (seed_view.control.w != 0u) {
-    let dv_dims = vec2i(textureDimensions(dyn_vel_tex));
-    let dvc = clamp(sc, vec2i(0), max(dv_dims - vec2i(1), vec2i(0)));
-    let raw_dv = textureLoad(dyn_vel_tex, dvc, 0);
-    if ((raw_dv.x | raw_dv.y) != 0u) {
-      let mv_uv = unpack2x16float(raw_dv.x);
-      motion_px = mv_uv * vec2f(f32(dst_w), f32(dst_h));
-      is_dynamic = 1.0;
-    }
+  if (any(src_dims != vec2i(seed_view.control.xy))) {
+    out_f32[o] = vec4f(0.0, 0.0, 0.0, VP_GRID_MISMATCH);
+    return;
   }
-  if (is_dynamic < 0.5) {
-    let ndc_x = u * 2.0 - 1.0;
-    let ndc_y = 1.0 - v * 2.0;
-    let prev_clip = seed_view.prev_clip_from_curr_ndc * vec4f(ndc_x, ndc_y, depth, 1.0);
-    if (abs(prev_clip.w) > 1.0e-9) {
-      let prev_ndc = prev_clip.xy / prev_clip.w;
-      let prev_uv = vec2f(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-      motion_px = (prev_uv - vec2f(u, v)) * vec2f(f32(dst_w), f32(dst_h));
-    }
+  let pixel = vec2u(sc);
+  let id = textureLoad(identity_tex, sc, 0).x;
+  let r = temporal_reproject_pixel(pixel, depth, id);
+  let path = velocity_path(pixel, depth, id);
+  if (!r.valid) {
+    out_f32[o] = vec4f(0.0, 0.0, 0.0, path);
+    return;
   }
-  out_f32[gid.y * dst_w + gid.x] = vec4f(motion_px.x, motion_px.y, 1.0, is_dynamic);
+  let unjittered_uv = r.motion - select(vec2f(0.0), params.jitter_delta.xy, params.dims.w != 0u);
+  let motion_px = unjittered_uv * vec2f(f32(dst_w), f32(dst_h));
+  out_f32[o] = vec4f(motion_px, 1.0, path);
 }
 `;
 
@@ -744,6 +792,7 @@ interface LazyPipelines {
   readonly dummyUintTex: GPUTexture;
   readonly dummyExposureBuf: GPUBuffer;
   readonly dummySeedViewBuf: GPUBuffer;
+  readonly dummyStorageBuf: GPUBuffer;
 }
 
 export class EcpAuditReadback {
@@ -999,7 +1048,10 @@ export class EcpAuditReadback {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     const depthVelPipeline = device.createComputePipeline({
@@ -1082,6 +1134,12 @@ export class EcpAuditReadback {
       size: 512,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    // Read-only storage stand-ins for instance revisions / source instance records (one zero record each).
+    const dummyStorageBuf = device.createBuffer({
+      label: "ECP2/dummy-storage",
+      size: Math.max(16, GPU_INSTANCE_RECORD_STRIDE),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
 
     this.cache = {
       device,
@@ -1098,7 +1156,8 @@ export class EcpAuditReadback {
       dummyFloatTex,
       dummyUintTex,
       dummyExposureBuf,
-      dummySeedViewBuf
+      dummySeedViewBuf,
+      dummyStorageBuf
     };
     return this.cache;
   }
@@ -1485,14 +1544,25 @@ export class EcpAuditReadback {
           false,
           "No linear HDR texture available"
         );
-      case "pre_taa_hdr":
+      case "pre_taa_hdr": {
+        // Real write domain only (A2): no fallback to the transient or to surface.hdr.
+        const { record, reason } = captureTapRecord("taa.input");
+        if (!record) return { channel: ch, available: false, reason: reason ?? "taa.input tap unavailable" };
+        const committed = audit.seed.jitterDelta?.frameIndex ?? null;
+        if (committed === null || record.ownerFrame !== committed) {
+          return { channel: ch, available: false, reason: `stale taa.input tap: tap frame ${record.ownerFrame}, committed TAA frame ${committed}` };
+        }
+        const r = await runHdrLike(record.texture, 0, "linear-rec709-cdm2", 3, false, "taa.input tap texture missing");
+        return { ...r, probe: { source: "capture-tap taa.input", taaFrame: record.ownerFrame, commitSerial: record.commitSerial, sourceLabel: record.sourceLabel, grid: [record.width, record.height], tap: captureTapState() } };
+      }
+      case "pre_taa_hdr_legacy":
         return runHdrLike(
-          (audit as { preTaaHdr?: GPUTexture | null }).preTaaHdr ?? surface.hdr,
+          (audit as { preTaaHdr?: GPUTexture | null }).preTaaHdr ?? null,
           0,
           "linear-rec709-cdm2",
           3,
           false,
-          "No pre-TAA HDR texture available"
+          "NativeTaa has not recorded an input texture"
         );
       case "albedo":
         return runGbufLike(0, "linear-rec709", false);
@@ -1538,6 +1608,15 @@ export class EcpAuditReadback {
           return { channel: ch, available: false, reason: "Neither SSSR nor GI specular product is active" };
         }
         return runGbufLike(6, "linear-rec709-cdm2", false);
+      case "sssr_trace":
+        return runHdrLike(
+          audit.sssr?.raw ?? null,
+          4,
+          "linear-rec709-cdm2",
+          3,
+          false,
+          "SSSR reflection product is inactive"
+        );
       case "sssr_raw":
         return runHdrLike(
           audit.sssr?.radiance ?? null,
@@ -1618,7 +1697,7 @@ export class EcpAuditReadback {
       case "velocity": {
         const [w, h] = this.resolveTargetSize(surface.depth.width, surface.depth.height, maxWidth);
         const byteLength = w * h * 16;
-        const paramRaw = new ArrayBuffer(96);
+        const paramRaw = new ArrayBuffer(112);
         const paramF32 = new Float32Array(paramRaw);
         const paramU32 = new Uint32Array(paramRaw);
         paramF32.set(invVP, 0);
@@ -1629,11 +1708,14 @@ export class EcpAuditReadback {
         paramU32[20] = w;
         paramU32[21] = h;
         paramU32[22] = audit.seed.viewBuffer ? 1 : 0;
-        paramU32[23] = 0;
+        const jitterDelta = audit.seed.jitterDelta;
+        paramU32[23] = jitterDelta ? 1 : 0;
+        paramF32[24] = jitterDelta?.uv[0] ?? 0;
+        paramF32[25] = jitterDelta?.uv[1] ?? 0;
 
         const paramBuf = device.createBuffer({
           label: `ECP2/dv-params-${ch}`,
-          size: 96,
+          size: 112,
           usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
         const outBuf = device.createBuffer({
@@ -1651,7 +1733,10 @@ export class EcpAuditReadback {
               { binding: 1, resource: (audit.seed.dynamicVelocity ?? pipes.dummyUintTex).createView() },
               { binding: 2, resource: { buffer: audit.seed.viewBuffer ?? pipes.dummySeedViewBuf } },
               { binding: 3, resource: { buffer: paramBuf } },
-              { binding: 4, resource: { buffer: outBuf } }
+              { binding: 4, resource: { buffer: outBuf } },
+              { binding: 5, resource: (audit.seed.identity ?? pipes.dummyUintTex).createView() },
+              { binding: 6, resource: { buffer: audit.seed.instanceRevs ?? pipes.dummyStorageBuf } },
+              { binding: 7, resource: { buffer: audit.seed.sourceInstances ?? pipes.dummyStorageBuf } }
             ]
           });
           const raw = await this.runComputeReadback(device, pipes.depthVelPipeline, bg, outBuf, byteLength, w, h);
@@ -1666,6 +1751,17 @@ export class EcpAuditReadback {
             dtype: "float32",
             colorSpace: ch === "velocity" ? "screen-pixels-xy" : "meters-reverse-z",
             stats,
+            ...(ch === "velocity"
+              ? {
+                  probe: {
+                    convention: "current-minus-previous",
+                    grid: [w, h],
+                    sourceGrid: [surface.depth.width, surface.depth.height],
+                    jitterRemoved: jitterDelta ? { uv: [...jitterDelta.uv], taaFrameIndex: jitterDelta.frameIndex } : null,
+                    paths: { 0: "no-history", 1: "static", 2: "rigid", 3: "dynamic-seed", 4: "sky", 5: "sentinel-seed", 6: "grid-mismatch", 7: "no-seed-view" }
+                  }
+                }
+              : {}),
             ...(includeBinary ? { dataBase64: bytesToBase64(new Uint8Array(raw)) } : {})
           };
         } finally {

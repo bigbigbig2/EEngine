@@ -47,7 +47,7 @@ verifies:
 
 ## 1. 当前状态与执行顺序
 
-**[A 可信对照与证据身份](#2-a-可信对照与证据身份)由单一负责人连续施工，分 A1 → A2 → A3 三次提交。A1 已闭合并开放 Q1–Q4（见 [§2.6](#26-a1-施工单与闭合记录)），A2 待开工。** 对应架构 C7。每段闭合即按[资格矩阵](#a-的三段提交与资格矩阵)开放对应资格，下游只等待自己需要的资格，不等整卡。A3 闭合后，从验收提交启动[三个工作树的 B–J 分工](#12-a-闭合后的三个工作树)。原光照路线中的 M 编号用于追溯已有实现、缺陷与验收约束，映射见 §1.1。
+**[A 可信对照与证据身份](#2-a-可信对照与证据身份)由单一负责人连续施工，分 A1 → A2 → A3 三次提交。A1、A2 已闭合，开放 Q1–Q7（见 [§2.6](#26-a1-施工单与闭合记录)、[§2.7](#27-a2-闭合记录)），A3 待开工。按资格矩阵，B、C 可以开工。** 对应架构 C7。每段闭合即按[资格矩阵](#a-的三段提交与资格矩阵)开放对应资格，下游只等待自己需要的资格，不等整卡。A3 闭合后，从验收提交启动[三个工作树的 B–J 分工](#12-a-闭合后的三个工作树)。原光照路线中的 M 编号用于追溯已有实现、缺陷与验收约束，映射见 §1.1。
 
 **接入基线。** `1d9f44da` 已包含 `a3cfe994` 的 Roofline 工具和 M8 的部分 VSM/资产修改，真实长尾由 D 复核。`018eff6b` 保存 M4 反射在途实现，S2、主厅、分项和性能仍待复验。接手时记录 HEAD、受影响文件实际内容、生成 WGSL 与产物指纹。A 的采集路径与普通生产路径分别记录身份。缺少合格速度、亮度、计时或内存信号时，涉及该信号的决策保留待验证。文中 `文件:行` 以 `eca9daa3` 为准，落笔前按符号复核，失配的行号不作为证据。
 
@@ -191,7 +191,7 @@ H 和 I 各有两个相互衔接的交付点。**生产顺序为 G → H 的 M5 
 |---|---|---|---|---|---|
 | A1 · 集合、身份与判定 | 工具能否拒绝不完整、错身份或空的证据 | 步骤 1；判定状态合同；全仓选例覆盖；续跑与收据身份；快检参数透传；整机 GPU 锁 | 不使用 | 点名单测与负控全部按预期；四条变更回放的选中集合与覆盖缺口可复算 | Q1 集合与身份、Q2 判定传播、Q3 选例覆盖、Q4 GPU 互斥 |
 | A2 · 采集 ABI | 生产信号能否在真实写域、同帧、同口径读出 | 步骤 2–4；速度约定及全部消费者同次切换；图内捕获与 alias 负控；分项互斥表与缺证 | 串行，单机位 L1 | CPU 解析夹具先行；Capture 关闭时 0 Pass / 0 B 且生产 WGSL 逐字节不变；各采集点负控在实机触发 | Q5 速度与身份、Q6 写域捕获、Q7 分项归属 |
-| A3 · 参考与成本 | 参考误差、硬件成本能否与引擎缺陷分开 | 步骤 5–7；T1/T2 身份与噪声；Scope 标识与工作量；ABBA 判胜；§2.4 效率验收；§2.5 集中验收 | 串行，L1 与一次 L2 | §2.5 全表；至少一次真实 L1 ≤120 秒且与 L2 同域一致 | Q8 T1/T2 资格、Q9 计时与工作量、Q10 资源寿命、Q11 L1 快检 |
+| A3 · 参考与成本 | 参考误差、硬件成本能否与引擎缺陷分开 | 步骤 5–7；T1/T2 身份与噪声；Scope 标识与工作量；ABBA 判胜；§2.4 效率验收；§2.5 集中验收；动态覆盖矩阵 | 串行，L1 与一次 L2 | §2.5 全表；至少一次真实 L1 ≤120 秒且与 L2 同域一致；矩阵机读文件及其自检 | Q8 T1/T2 资格、Q9 计时与工作量、Q10 资源寿命、Q11 L1 快检、Q12 动态覆盖矩阵 |
 
 **资格矩阵。** 开工只看“开工所需”；退出要求“退出所需”全部满足，或已声明限制适用域。资格因缺外部宿主（Blender、正式资产、对应板卡）而待验证时，只阻止依赖它的判定，不阻止其他工作。
 
@@ -201,18 +201,42 @@ H 和 I 各有两个相互衔接的交付点。**生产顺序为 G → H 的 M5 
 | C 查询与失效 | Q1–Q6 | 另加 Q9、Q10 |
 | D 工作集与长尾 | Q1–Q4、Q9、Q10 | 另加 Q11 |
 | M4 复验与 E | Q1–Q7 | 另加 Q8、Q9 |
-| F / M3b | Q1–Q11 | 同左；动态 T1 序列缺宿主时 F 不得退出 |
-| V3、G–J | A 整卡 | 按 §7.2 |
+| F / M3b | Q1–Q12 | 同左；本卡负责的矩阵行退出 UNCOVERED；动态 T1 序列缺宿主时 F 不得退出 |
+| V3、G–J | A 整卡 | 按 §7.2；各卡负责的矩阵行退出 UNCOVERED，J 要求矩阵全部行闭合或带证据限制适用域 |
 
 **判定状态合同（A1）。** 逐项状态只有五种：`PASS`；`FAIL`，证据有效而结果越界；`INVALID`，证据身份、完整性或自检失败；`UNCOVERED`，预期项未被选中、未实到或无规则覆盖；`PENDING`，缺外部宿主或参考。汇总保留五个集合，任何一项都不遮盖另一项。空输入是 `UNCOVERED`，不是 `PASS`。退出码按优先级取最高项：有效 `FAIL`=1，`INVALID`=2，运行错误=3，`UNCOVERED`/`PENDING`=4，全部 `PASS`=0。只有期望集合与实到集合相等且全部 `PASS` 才返回 0。`FAIL` 优先是为了让真实缺陷始终可见，报告同时列出无效项。§7.4 的模块状态由此映射：全集 `PASS` 为满足，`FAIL` 为未达，`INVALID` 为无效，`UNCOVERED`/`PENDING` 为待验证。候选否决与限制适用域只能由附证据的结论写入，不由脚本授予。
 
-**生产文件白名单（A2/A3 预先授权）。** `engine/src/devtools/EcpAuditReadback.ts`、`AgentBridge.ts`、`NativeScopeCatalog.ts`；为诊断读者声明图内节点所需的 `engine/src/framegraph/FrameGraph.ts`；采集点所在的 `render/program/FrameProgramLowering.ts`、`render/temporal/NativeTaaRuntime.ts`、`render/reflections/SssrRuntime.ts`、`render/gi/GiScreenProbes.ts`、`render/pipeline/RendererCore.ts`、`render/surface/NativeSurface.ts`，仅限导出、Scope 标识和 Capture 挂点。`gpu/FinalPixelAbi.ts` 只复用，不改编码。硬约束：Capture 关闭时生产 WGSL 与 A 开工基线逐字节一致，专属 Pass、分配、清零和读回均为 0。超出白名单或必须改生产编码时停下请示。
+**生产文件白名单（A2/A3 预先授权）。** `engine/src/devtools/EcpAuditReadback.ts`、`AgentBridge.ts`、`NativeScopeCatalog.ts`；为诊断读者声明图内节点所需的 `engine/src/framegraph/FrameGraph.ts`；采集点所在的 `render/program/FrameProgramLowering.ts`、`render/temporal/NativeTaaRuntime.ts`、`render/reflections/SssrRuntime.ts`、`render/gi/GiScreenProbes.ts`、`render/pipeline/RendererCore.ts`、`render/surface/NativeSurface.ts`，以及 A2 补入的 `render/temporal/NativeTemporalSeed.ts`（只加只读 `oracle*` 访问器），仅限导出、Scope 标识和 Capture 挂点。`gpu/FinalPixelAbi.ts` 只复用，不改编码。硬约束：Capture 关闭时生产 WGSL 与 A 开工基线逐字节一致，专属 Pass、分配、清零和读回均为 0。超出白名单或必须改生产编码时停下请示。
 
 **L1 120 秒口径（A3 校准）。** 不降分辨率、不降采样质量、不提前结束。需要已收敛状态的问题，在 `tools/ecp/daemon.mjs` 常驻热会话上执行：会话启动、加载与首次收敛记为 `T固定`，单列且只付一次；热会话带构建、配置与状态身份，身份变化即作废，并由 A3 证明其单机位判定与独立冷起一致。120 秒从派发计到结论，含稳定、回读、分析与清理。首帧、历史隔离与冷启动问题不得用热会话，改用解析最小场景或最小事件。两种都做不到时该问题升到 L2，不缩样本凑时限。smoke 维持 1080p 300 秒（`run.mjs:51`，2026-12-10 用户定）。
 
 **速度约定（A2）。** 统一导出当前减上一帧、未抖动、输出网格像素的速度，`prev = cur − v`，附有效位、expected depth 与实例身份。`EcpAuditReadback.ts:397` 的静态分支现为上一帧减当前，与 `detectors/temporal.mjs:273` 的约定相反。生产者与 `detectors/temporal.mjs`、`temporal-stage.mjs`、`video-parity.mjs`、`lib/resample.mjs` 在 A2 同一提交切换，以解析投影负控：当前 x=100、上一帧 x=90 时输出 `+10`。
 
 **效率验收取舍。** §2.4 不另建调度系统。A1 交付选例覆盖与缺口、显式超时和分段墙钟记录；A3 用实测分段墙钟校准 L1 估算并完成效率验收。不做基于历史的自动排程。
+
+**动态覆盖矩阵（A3 交付，2026-12-12 用户定）。** 综合动态不能等到 J 才第一次跑。A3 交付机读文件 `tools/diagnostics/dynamic-coverage.json`，每行固定 `事件 / 场景 / 现有用例与位姿 / 当前真值层级 / 缺口 / 负责模块 / 状态`。真值层级从低到高分为冻结自收敛、T2、T1 序列、T0 解析。A3 同时交付点名单测，检查三件事：引用的用例与位姿必须存在；每个非 PASS 行必须有负责模块；事件集合必须覆盖 §7.2 动态维度和 F 的六类问题。建表只做清点与登记，不触发任何运行。补真值时按 §2.4 走最小样本，全量按根规则单独授权。各卡退出时说明自己让哪些行脱离了 UNCOVERED，J 只按这张预先冻结的表复核。下表是 A3 落表时的初始行，依据 `eca9daa3` 的用例清点：
+
+| 事件 | 现有用例与位姿 | 当前真值 | 缺口 | 负责 |
+|---|---|---|---|---|
+| 相机快速平移 | `pg-seed-gi-lab` `m-fast-pan` | 冻结自收敛 | T2、T1 序列 | A3 建参考，I 验收 |
+| 相机暴力甩 | `m-random-whip`；`pg-l0-runtime` `vram-soak`；快检 `motion` 的 ±70° 急甩 | 自收敛；计时仅短窗 | T1 序列；P2 的 P99/Max | I；D |
+| 相机环绕 | `m-orbit` | 自收敛 | T1 序列 | I |
+| 去遮挡 | `m-pillar-disocclusion` | 自收敛 | T0 暴露帧与期望运动 | I |
+| 镜头扫移 | gi-lab 7 个、阴影用例 3 个 `s-`/`g-` 位姿 | 自收敛；阴影用例对 T0 太阳可见度 | T1 序列 | F、I |
+| 切镜、同一世界第二次进入 | 无 | — | 全部 | A3（T2），I |
+| 分辨率切换 | 无 | — | 全部 | I |
+| 单灯开关 | 无 | — | T0/T1 首帧响应 | F，B 提供灯集合 |
+| 灯光绕圈 | gi-lab 默认 `alcoveLightOrbit`，只作背景动态 | 无独立判定 | 固定相机单灯 T1 | F |
+| 运动点光扫页边与四角 | 无 | — | T0 遮挡 | F |
+| 太阳与天气阶跃 | 无 | — | T1 序列 | I，E 提供入射 |
+| 刚体移动 | gi-lab 默认 `movingBox`，只作背景动态 | 无独立判定 | 固定相机单刚体 T1（即 §2.5 动态 T1 样本） | A3，F |
+| 镜中物移动（相机固定） | 无 | — | T1 序列 | H/M7 |
+| 风场 WPO 植被 | 无 | — | T0 速度、T1 | G、I |
+| 薄件与小于 10 cm 物体运动 | 无 | — | T0 | F |
+| 流送与缺页尖刺 | 无 | — | P2/P3 事件窗口 | D |
+| 组合：快门 + 方块 + 灯绕圈 + 相机甩 | gi-lab 运动位姿（三种动态默认全开） | 自收敛 | T1 序列、首帧响应、最差片段 | F 首验，J |
+
+场景维度单列。现有动态全部来自 `pg-seed-gi-lab`，`pg-lighting-parity` 没有任何动态位姿；室内外过渡、`sssr-kitchen`、`pine-forest`、Bistro 与动态天气的动态行由 G/H/I 补用例，J 复核。
 
 ### 2.1 交付范围与前置
 
@@ -346,6 +370,85 @@ H 和 I 各有两个相互衔接的交付点。**生产顺序为 G → H 的 M5 
 - `engine/tests/**` 与 `tools/` 下其他脚本尚无选例规则，按 UNCOVERED 如实报告。
 - `quick/run.mjs` 运行错误仍返回 1，`roofline-ledger.mjs`、`component-ledger.mjs`、`video-parity.mjs` 的退出码按计划分别在 A2/A3 对齐。
 - 旧版 `.local/gpu-lock.json` 不再被读取：A1 合入前已启动、仍持旧锁的进程需等其结束后再启动新任务。
+
+### 2.7 A2 闭合记录
+
+**结论（2026-12-12）。** 速度约定、写域捕获和分项归属都已落地，每个采集点的负控都在实机采集上触发过。Capture 关闭时生产 WGSL 与 `a7ad98eb` 逐字节一致，分配也一致。开放 Q5–Q7。动态覆盖矩阵节的文档改动并入本提交。
+
+#### 步骤 2 速度约定：已完成（2026-12-12）
+
+**根因（读源码确认）。** 生产 `FinalPixelAbi.ts` 的 `temporal_reproject_pixel` 输出 `uv − prev_uv`，带抖动，由 NativeTaa 减去 `jitter_delta_uv` 后使用。旧审计着色器是另写的一份副本，有四处缺陷：
+- 静态分支写成 `prev_uv − uv`，符号与 `detectors/temporal.mjs:273` 的约定相反；
+- 动态速度用 `unpack2x16float` 解码，而生产编码是 21+21+22 bit 种子；
+- 刚体实例的 `previous_from_current` 分支、地被/替身哨兵和天空分支都没有实现，天空直接写 0；
+- 没有去抖动。
+
+**改动。**
+- `EcpAuditReadback.ts` 直接调用生产 `temporal_reproject_pixel`，再减去 NativeTaa 同帧的 `jitter_delta_uv`。导出约定为当前减上一帧、未抖动、目标网格像素，`prev = cur − v`；z 为生产有效位，w 为路径码（0 无历史、1 静态、2 刚体、3 动态种子、4 天空、5 哨兵、6 网格不符、7 无种子视图）。`probe` 字段记录约定、网格、实际去除的抖动差及其所属 TAA 帧。
+- `NativeTaaRuntime.ts` 在 commit 时保存本帧抖动差，`NativeTemporalSeed.ts` 增加只读的 `oracleInstanceRevsBuffer()`，`RendererCore.inspectAuditProducts` 转交实例修订与源实例缓冲。这三处都只改 CPU 侧，生产 WGSL 未变。
+- `browser/session.mjs` 透传 `probe`。
+- 消费者无需改动：`detectMotionShimmer` 原本就按 `prev = cur − v`（`velocitySign: 1`），之前只是生产者给反了；`disocclusionBand` 只用模长。
+
+**证据。**
+
+| 项 | 结果 |
+|---|---|
+| CPU 解析参考 `tools/tests/diagnostics-velocity.test.mjs` | 3 通过。x=100、上一帧 x=90 时输出 +10，回溯到 90；反号、未去抖动（0.4 px）、无有效位、刚体当静态、用错 `camPrev` 都会被判非 PASS |
+| L1 `node tools/diagnostics/velocity-check.mjs`（`pg-seed-gi-lab` `cornell`，1920×1080，墙钟 39 秒） | 相机右移 0.03 m：判定 2,012,806 个静态像素，p95 误差 0.0001 px，最大 0.00028 px，平均 −4.278 px 与解析值一致。下一帧相机不动：p95 0.00012 px，而当帧抖动差约为 (−0.81, 0.33) px，未去抖动必然失败。开 `movingBox`：104,701 个刚体像素全部有运动，最大 11.67 px，同时静态像素 p95 0.00008 px。结果在 `.local/validation/a2-velocity-20261212T090757.json` |
+| 误差预算 | 种子量化半步 0.0018 px、f32 矩阵约 0.002 px、抖动采样点偏移不超过 0.01 px，门槛取 0.05 px（p95，排除深度台阶像素） |
+
+**相关引擎单测。** 点名运行与改动文件直接相关的 6 个文件（`camera-whip-stability`、`diagnostics-sun-shadow-probe`、`final-pixel-phase1`、`direction-a-pipeline-squeeze`、`m1-temporal-seed-codec`、`wave1-pipeline-overhaul`），14 通过、9 失败。撤回本段 `engine/src` 改动、在 `a7ad98eb` 上重跑，失败的 9 项逐一相同，所以都是既有失败，与本段无关。其中 6 项不在 `tools/test-node-known-failures.json` 里：`final-pixel-phase1` 5 项、`wave1-pipeline-overhaul` W1.4 1 项。`direction-a-pipeline-squeeze` A1–A3 已登记。这几项断言的是已被替换的 Seed 与着色器布局，归属 3 号工作树（Seed/TAA），A 不修。
+
+**遗留。** 刚体速度只验证了存在与运动，尚无解析期望；天空在纯平移下应为 0，尚未单独判定；地被、替身和动态种子路径要有对应场景才能覆盖。这几项在 A3 动态覆盖矩阵中登记。
+
+#### 步骤 3 写域捕获
+
+**根因。** `NativeTaaRuntime` 在 TAA/TSR pass 里只保存了 FrameGraph transient 的引用（`lastInputTex`），审计在帧结束后才去读它，读到的是被复用后的内容。
+
+**改动。**
+- 新增 `engine/src/devtools/CaptureTaps.ts`，沿用 `CaptureOverrides` 的单布尔模式：每个 owner 只读一次 `captureTapArmed(id)`。
+- 武装 `taa.input` 后，TAA 与 TSR 两条 pass 在开始 dispatch 前各做一次 `copyTextureToTexture`，拷到 tap 自己的 staging 纹理。tap 是一个 copy，不是新 shader，也不新增图节点。
+- 帧编码时写 pending，NativeTaa commit 时发布，abort 时丢弃。每条记录带 TAA 帧号和单调提交序号，审计只接受与已提交 TAA 帧一致的记录。
+- `pre_taa_hdr` 改读 tap，没有任何回退；旧路径保留为 `pre_taa_hdr_legacy`，只作负控。
+- 新增 ECP 动词 `visual.set_capture_taps`、`clear_capture_taps`，以及负控用的 `poison_taa_input_transient`。
+- `SssrRuntime.lastProducts` 增加 `raw`，新增通道 `sssr_trace`。分段为：`sssr_trace` 是 trace 加世界补查（两者在同一 pass 内，不加 in-pass tap 分不开，记为缺证）；`sssr_raw` 是降噪和时域 resolve 之后；`term_spec_ind` 是乘 BSDF 之后的合成。
+
+**L1 证据。** `node tools/diagnostics/capture-check.mjs`，`specular` 机位，墙钟 33 秒，全部 PASS。
+- 未武装和武装后尚未出帧两种情况，`pre_taa_hdr` 都明确不可用。
+- 出一帧后，tap 带上 TAA 帧号（174）。
+- 相机不动再出一帧，帧号连续，内容变化 0.84%，正是抖动后的输入。
+- 往被回收的 transient 写入 4096 的图案：legacy 读数从 0.036 变成 412，tap 一个值都没变。
+- 清除 tap 后 staging 为 0 B。
+- SSSR trace（960×540）与 resolve 输出不同，降噪确实执行了。
+
+**留给 E 的发现（INFO，不判定）。** 同一静止帧上，TAA 输入均值比输出高 4.3%（1.0426，两次运行分别是 1.0465 和 1.0426），也就是重建后偏暗 4.3%，与 Q12 终端暗化一致。tap 的身份由帧号、抖动变化和负控三条独立证明，这个差值归重建本身，交 E 在 Q12 下定位。
+
+#### 步骤 4 分项归属
+
+- 新增 `tools/diagnostics/lib/term-attribution.mjs`，内容是 C3 路径到引擎通道的互斥表：每行写明载体、形式（RGB、亮度或无）和缺口 owner。缺写者的 9 行返回 PENDING，不用“总量减其余”去推。
+- 读源码确认：`term_sun_diff` 只有亮度；`term_local_diff` 是局部 pass 漫射亮度的灰值加 RGB 补光，MegaLights 路径为 0（`opaque_deferred_lighting.ts:518–521、4068、4629`）。所以局部光 RGB 分瓣是缺证（归 B），派生的局部镜面只能做亮度交叉检查。
+- 闭合按 RGB 逐通道判，同时看有符号残差和绝对残差，非有限值在任何清洗之前计数。f16 预算：每像素 0.4%·最大项，整帧 |残差|/总量不超过 0.1%。
+
+**证据。**
+- CPU 单测 `tools/tests/diagnostics-term-attribution.test.mjs` 4 项，正负相抵、R/B 互换、环境光重复计入、NaN、分瓣损坏均判非 PASS；红色局部光配灰度漫射判 PASS。
+- L1 `node tools/diagnostics/terms-check.mjs`，`cornell`、`specular`、`alcove` 三个机位，约 52 秒，全部 PASS。约 207 万个覆盖像素中超出预算的为 0，整帧绝对残差约 2.2–2.5×10⁻⁴。三类负控在真实采集上分别判 FAIL、FAIL、INVALID。
+- 过程中有一次实机失败值得记录：第一版判定按逐通道比较 `term_local_diff`，在 `alcove` 上把 120 万像素判为 INVALID。原因是我把亮度载体当成了 RGB，并非通道损坏。改为亮度比较，并补了彩色光对照。
+- 另有一次运行在 `alcove` 卡住超过 4 分钟，重跑在 52 秒内完成。已给每个机位加 90 秒显式超时：超时记为 ERROR，并停止派发后续机位。
+
+#### 闭合项
+
+| 项 | 结果 |
+|---|---|
+| Capture 关闭态 | `node tools/diagnostics/wgsl-identity.mjs`，在 `a7ad98eb` 与 A2 上各渲染 120 帧，不调用任何 ECP：143 个 shader 模块 sha256 完全相同，98 个纹理、531 个缓冲的数量和字节全部相同 |
+| 首次 `diag:smoke`（A1 合同下） | 3 个用例、7 个结果全部 PASS，期望集合与实到集合相等，墙钟 111 秒（预算 300 秒），退出 0。没有位姿因为只有 INFO 检查而变成 UNCOVERED，A1 记下的风险没有发生 |
+| 实机负控 | 速度：反号和保留抖动差（0.50, 0.33 px）都判 FAIL。捕获：未武装、过期、投毒都按预期。分项：三类全部触发 |
+| 点名单测 | 11 个诊断文件 69 通过；引擎 `tsc --noEmit` 通过；6 个相关引擎单测的 9 项失败与 `a7ad98eb` 逐项相同 |
+
+**A2 不做、已登记。**
+- 雾前表面与最终显示的 tap（需要 `FrameProgramLowering` 雾前与独立透明之后的挂点），归 A3 或 I；
+- SSSR 单次 trace 与世界补查拆分（需 in-pass tap）；
+- 太阳和局部光的 RGB 分瓣写者（B/E）；
+- 刚体速度的解析期望、天空与哨兵路径（已在动态覆盖矩阵登记）。
 
 ## 3. 基线修复与原路线承接
 

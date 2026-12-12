@@ -1562,6 +1562,8 @@ export class SssrRuntime {
   /** Cold diagnostic access to the latest committed SSSR resolved radiance product. */
   get lastProducts(): Readonly<{
     radiance: GPUTexture;
+    /** Trace output (before denoise) of the last encoded frame; single-buffered, cold diagnostics only. */
+    raw: GPUTexture;
     statistics: GPUTexture;
     rayLength: GPUTexture;
     width: number;
@@ -1574,6 +1576,7 @@ export class SssrRuntime {
     }
     return {
       radiance: this.active.radiance[this.readIndex]!,
+      raw: this.active.raw,
       statistics: this.active.statistics[this.readIndex]!,
       rayLength: this.active.rayLength,
       width: this.active.capacity.workWidth,

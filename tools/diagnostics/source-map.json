@@ -215,7 +215,9 @@
             "tools/tests/diagnostics-physical.test.mjs",
             "tools/tests/diagnostics-roofline.test.mjs",
             "tools/tests/diagnostics-temporal.test.mjs",
-            "tools/tests/diagnostics-upgrade.test.mjs"
+            "tools/tests/diagnostics-term-attribution.test.mjs",
+            "tools/tests/diagnostics-upgrade.test.mjs",
+            "tools/tests/diagnostics-velocity.test.mjs"
           ]
         },
         {
