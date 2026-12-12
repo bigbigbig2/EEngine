@@ -164,6 +164,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalShadows?: boolean;
   readonly hasActiveLocalContactShadows?: boolean;
   readonly admittedLocalLightCount?: number;
+  readonly lightRevision?: number;
   readonly lightTopologyRevision?: number;
   readonly restirReset?: boolean;
   readonly frameIndex?: number;
@@ -2071,10 +2072,12 @@ export class NativeSurface {
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         admittedLocalLightCount: resolve?.admittedLocalLightCount,
+        lightRevision: resolve?.lightRevision,
         lightTopologyRevision: resolve?.lightTopologyRevision,
         restirReset: resolve?.restirReset,
         frameIndex: resolve?.frameIndex,
         preExposure: resolve?.preExposure,
+        preExposureBuffer: state.preExposure,
         temporalSeedView: resolve?.temporalSeedView,
         temporalIdentity: resolve?.temporalIdentity,
         hasCoat: state.deferredGbuf.rt3 !== null && this.currentHasDeferredCoat,

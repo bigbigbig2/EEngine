@@ -7,7 +7,7 @@ import { daemonRpc } from "../ecp/client.mjs";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession } from "./browser/session.mjs";
-import { CLOSURE_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
+import { CLOSURE_TERMS, LOCAL_SUB_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
 import { withBudget } from "./lib/l1-budget.mjs";
 import {
   DEFAULT_COLD_AUDIT_EVERY,
@@ -25,7 +25,7 @@ import { combine, exitCodeFor } from "./verdict.mjs";
 
 export const TERMS_CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
-const CHANNELS = [...CLOSURE_TERMS, "term_total", "term_local_diff"];
+const CHANNELS = [...CLOSURE_TERMS, "term_total", ...LOCAL_SUB_TERMS];
 
 export function parseTermsArgs(argv) {
   const o = { views: ["cornell", "specular", "alcove"], out: null, settle: 120, viewTimeoutMs: 90_000, warm: false, auditEvery: DEFAULT_COLD_AUDIT_EVERY, ledger: null };
@@ -66,7 +66,12 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
       await adapter.step(session, args.settle);
       settleMs += Date.now() - ts;
       const tj = Date.now();
-      const ch = await captureChannels(session, CHANNELS, { float32: true });
+      const ch = {};
+      for (const k of CHANNELS) {
+        const single = await captureChannels(session, [k], { float32: false });
+        ch[k] = single[k];
+        if (!ch[k]?.available) break;
+      }
       const unavailable = CHANNELS.filter((k) => !ch[k].available);
       if (unavailable.length) {
         pending[view] = { status: "UNCOVERED", reasons: unavailable.map((k) => `${k}: ${ch[k].reason}`) };
@@ -81,17 +86,45 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
         judgeMs += Date.now() - tj;
         return;
       }
+      const frames = new Set(CHANNELS.map((k) => ch[k].meta?.frameCount));
+      if (frames.size !== 1) {
+        pending[view] = { status: "INVALID", reasons: [`term capture frames differ across batches: ${[...frames].join(" ")}`] };
+        judgeMs += Date.now() - tj;
+        return;
+      }
       const planes = Object.fromEntries(CHANNELS.map((k) => [k, ch[k].data]));
       pending[view] = judgeClosure(planes, n);
-      const clone = () => Object.fromEntries(Object.entries(planes).map(([k, v]) => [k, Float32Array.from(v)]));
-      const swap = clone();
-      for (let p = 0; p < n; p++) { const r = swap.term_total[p * 4]; swap.term_total[p * 4] = swap.term_total[p * 4 + 2]; swap.term_total[p * 4 + 2] = r; }
-      const dup = clone();
-      for (let p = 0; p < n * 4; p++) if (p % 4 !== 3) dup.term_diff_ind[p] *= 2;
-      const nan = clone();
-      { let p = 0; while (p < n && !(nan.term_total[p * 4 + 3] > 0.5)) p++; nan.term_sun[p * 4] = NaN; }
-      const controls = { swapRB: judgeClosure(swap, n).status, envTwice: judgeClosure(dup, n).status, nonFinite: judgeClosure(nan, n).status };
-      const fired = controls.swapRB === "FAIL" && controls.envTwice === "FAIL" && controls.nonFinite === "INVALID";
+      const swapTotal = Float32Array.from(planes.term_total);
+      for (let p = 0; p < n; p++) { const r = swapTotal[p * 4]; swapTotal[p * 4] = swapTotal[p * 4 + 2]; swapTotal[p * 4 + 2] = r; }
+      const dupDiff = Float32Array.from(planes.term_diff_ind);
+      for (let p = 0; p < n * 4; p++) if (p % 4 !== 3) dupDiff[p] *= 2;
+      let nanIdx = 0;
+      while (nanIdx < n && !(planes.term_total[nanIdx * 4 + 3] > 0.5)) nanIdx++;
+      const savedSun = planes.term_sun[nanIdx * 4];
+      planes.term_sun[nanIdx * 4] = NaN;
+      let nonFiniteStatus;
+      try {
+        nonFiniteStatus = judgeClosure(planes, n).status;
+      } finally {
+        planes.term_sun[nanIdx * 4] = savedSun;
+      }
+      const controls = {
+        swapRB: judgeClosure({ ...planes, term_total: swapTotal }, n).status,
+        envTwice: judgeClosure({ ...planes, term_diff_ind: dupDiff }, n).status,
+        nonFinite: nonFiniteStatus
+      };
+      let localControlOk = true;
+      if ((pending[view].localSplitPixels ?? 0) > 0) {
+        const swapLocalDiff = Float32Array.from(planes.term_local_diff);
+        for (let p = 0; p < n; p++) {
+          const r = swapLocalDiff[p * 4], b = swapLocalDiff[p * 4 + 2];
+          swapLocalDiff[p * 4] = b * (0.0722 / 0.2126);
+          swapLocalDiff[p * 4 + 2] = r * (0.2126 / 0.0722);
+        }
+        controls.swapLocalIsoLuma = judgeClosure({ ...planes, term_local_diff: swapLocalDiff }, n).status;
+        localControlOk = controls.swapLocalIsoLuma === "FAIL";
+      }
+      const fired = controls.swapRB === "FAIL" && controls.envTwice === "FAIL" && controls.nonFinite === "INVALID" && localControlOk;
       pending[view].controls = controls;
       if (!fired) {
         pending[view].status = combine([pending[view].status, "INVALID"]);

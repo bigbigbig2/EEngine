@@ -17,12 +17,14 @@ import { captureAmortizationOff, captureOverrideState } from "../../devtools/Cap
 
 /** Coarse page span in world metres (matches GiWorldSdf level 1: 7 * 0.5 m = 3.5 m). */
 export const GI_LIGHT_GRID_COARSE_SPAN = Math.fround(0.5 * 7);
-/** Maximum local lights stored per coarse page (design §6.4.2, anchor A7). */
+/** Top-K acceleration tier capacity per coarse page (design §6.4.2, Card B B3). */
 export const GI_LIGHT_GRID_K_LIGHT = 32;
-/** Maximum infinite-range point/spot lights + non-sun directional lights in the global list. */
+/** Top-K acceleration tier capacity for infinite-range + non-sun directional lights in the global list. */
 export const GI_LIGHT_GRID_GLOBAL_MAX = 64;
-/** Maximum total light records uploaded to GI World (point + spot + non-sun directional). */
+/** Initial resident light-record capacity (grows dynamically without truncation when active lights > 1024). */
 export const GI_LIGHT_GRID_MAX_LIGHTS = 1024;
+/** Initial overflow tail-pool word capacity appended to `gi_light_grid_data` (grows dynamically when exceeded). */
+export const GI_LIGHT_GRID_INITIAL_TAIL_WORDS = 4096;
 /** RIS candidate draws per updated cell (design §6.4.2). */
 export const GI_LIGHT_GRID_RIS_CANDIDATES = 4;
 
@@ -53,27 +55,42 @@ export interface GiLightCpuRecord {
   readonly rectHalfH?: number;
   /** Two-sided flag for GI_LIGHT_TYPE_RECT_AREA. */
   readonly twoSided?: boolean;
-  /** Sorting weight `luminance * max(range, 1)` used when a coarse page exceeds K_light. */
+  /** Sorting weight `luminance * max(range, 1)` used to partition Top-K acceleration tier vs overflow tail tier. */
   readonly importance: number;
 }
 
 export interface GiLightGridBuildResult {
   readonly lightCount: number;
   readonly globalCount: number;
+  readonly globalTailCount: number;
   readonly pageOverflows: number;
   readonly globalOverflows: number;
   readonly recordOverflow: number;
+  readonly displacedImportance: number;
+  readonly compensatedImportance: number;
   readonly recordData: Float32Array;
   readonly pageCounts: Uint32Array;
   readonly pageIndices: Uint32Array;
   readonly globalIndices: Uint32Array;
+  /** `2 * slots` words: `[pageTailOffset, pageTailCount]` per coarse page slot (offset relative to `tailPool`). */
+  readonly pageTailMeta: Uint32Array;
+  /** Compact overflow index pool: `[globalTail (0..globalTailCount), ...pageTail slices]`. */
+  readonly tailPool: Uint32Array;
 }
 
 const lum709 = (r: number, g: number, b: number): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
+function effectiveLightReachRadius(l: GiLightCpuRecord): number {
+  if (l.type === GI_LIGHT_TYPE_RECT_AREA) {
+    return l.range + Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5);
+  }
+  return l.range + Math.max(0, l.radius ?? 0);
+}
+
 /**
- * Pure CPU coarse-page light binning (no GPU, unit-testable).
+ * Pure CPU coarse-page light binning with lossless overflow tail pool (Card B B3, no GPU, unit-testable).
  * Aligns 1:1 with GiWorldSdf's 23^3 toroidal coarse page table (`GI_WORLD_SDF_TABLE_DIM`).
+ * Every active light (>32 per page, >64 global, >1024 total) remains reachable with strictly positive probability.
  */
 export function giBuildLightGridCpu(
   lights: readonly GiLightCpuRecord[],
@@ -83,14 +100,15 @@ export function giBuildLightGridCpu(
   globalMax = GI_LIGHT_GRID_GLOBAL_MAX
 ): GiLightGridBuildResult {
   const slots = dim * dim * dim;
-  const lightCount = Math.min(lights.length, GI_LIGHT_GRID_MAX_LIGHTS);
-  const recordOverflow = Math.max(0, lights.length - GI_LIGHT_GRID_MAX_LIGHTS);
+  const lightCount = lights.length;
+  const recordOverflow = 0;
 
-  // 16 floats (64 B) per light record
+  // 16 floats (64 B) per light record — uploads all active lights without 1024-cap dropping.
   const recordData = new Float32Array(new ArrayBuffer(Math.max(1, lightCount) * 64));
   const pageCounts = new Uint32Array(new ArrayBuffer(slots * 4));
   const pageIndices = new Uint32Array(new ArrayBuffer(slots * kLight * 4));
   const globalIndices = new Uint32Array(new ArrayBuffer(globalMax * 4));
+  const pageTailMeta = new Uint32Array(new ArrayBuffer(slots * 2 * 4));
 
   const half = Math.floor(dim / 2);
   const span = GI_LIGHT_GRID_COARSE_SPAN;
@@ -101,9 +119,8 @@ export function giBuildLightGridCpu(
   const minPageZ = coarseOrigin[2] - half;
   const maxPageZ = coarseOrigin[2] + (dim - 1 - half);
 
-  // Per-page candidate arrays only allocated for touched pages to keep CPU build fast.
-  const touched = new Map<number, { idx: number; imp: number }[]>();
-  const globalList: { idx: number; imp: number }[] = [];
+  const touched = new Map<number, { idx: number; imp: number; id: number }[]>();
+  const globalList: { idx: number; imp: number; id: number }[] = [];
 
   for (let i = 0; i < lightCount; i++) {
     const l = lights[i]!;
@@ -137,14 +154,11 @@ export function giBuildLightGridCpu(
     }
 
     if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) {
-      globalList.push({ idx: i, imp: l.importance });
+      globalList.push({ idx: i, imp: l.importance, id: l.id });
       continue;
     }
 
-    const r =
-      l.type === GI_LIGHT_TYPE_RECT_AREA
-        ? l.range + Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5)
-        : l.range;
+    const r = effectiveLightReachRadius(l);
     const p0x = Math.max(minPageX, Math.floor((l.posOrDir[0] - r) / span));
     const p1x = Math.min(maxPageX, Math.floor((l.posOrDir[0] + r) / span));
     const p0y = Math.max(minPageY, Math.floor((l.posOrDir[1] - r) / span));
@@ -155,7 +169,6 @@ export function giBuildLightGridCpu(
     for (let pz = p0z; pz <= p1z; pz++) {
       for (let py = p0y; py <= p1y; py++) {
         for (let px = p0x; px <= p1x; px++) {
-          // Exact sphere-AABB overlap test against coarse page box.
           const bx0 = px * span;
           const by0 = py * span;
           const bz0 = pz * span;
@@ -165,7 +178,9 @@ export function giBuildLightGridCpu(
           const dx = l.posOrDir[0] - cx;
           const dy = l.posOrDir[1] - cy;
           const dz = l.posOrDir[2] - cz;
-          if (dx * dx + dy * dy + dz * dz > r * r) continue;
+          if (dx * dx + dy * dy + dz * dz > r * r) {
+            continue;
+          }
 
           const slot = giWorldSdfRingSlot([px, py, pz], dim);
           let arr = touched.get(slot);
@@ -173,17 +188,53 @@ export function giBuildLightGridCpu(
             arr = [];
             touched.set(slot, arr);
           }
-          arr.push({ idx: i, imp: l.importance });
+          arr.push({ idx: i, imp: l.importance, id: l.id });
         }
       }
     }
   }
 
+  const byImpDesc = (
+    a: { idx: number; imp: number; id: number },
+    b: { idx: number; imp: number; id: number }
+  ): number => b.imp - a.imp || a.id - b.id || a.idx - b.idx;
+
+  let globalOverflows = 0;
+  let displacedImportance = 0;
+  let compensatedImportance = 0;
+  const tailChunks: number[] = [];
+
+  if (globalList.length > globalMax) {
+    globalList.sort(byImpDesc);
+    globalOverflows = globalList.length - globalMax;
+  }
+  const globalCount = Math.min(globalList.length, globalMax);
+  for (let j = 0; j < globalCount; j++) {
+    globalIndices[j] = globalList[j]!.idx;
+  }
+  const globalTailCount = globalOverflows;
+  for (let j = globalCount; j < globalList.length; j++) {
+    const item = globalList[j]!;
+    tailChunks.push(item.idx);
+    displacedImportance += item.imp;
+    compensatedImportance += item.imp;
+  }
+
   let pageOverflows = 0;
   for (const [slot, arr] of touched) {
     if (arr.length > kLight) {
-      arr.sort((a, b) => b.imp - a.imp);
-      pageOverflows += arr.length - kLight;
+      arr.sort(byImpDesc);
+      const overflowCount = arr.length - kLight;
+      pageOverflows += overflowCount;
+      const tailOffset = tailChunks.length;
+      pageTailMeta[slot * 2] = tailOffset;
+      pageTailMeta[slot * 2 + 1] = overflowCount;
+      for (let j = kLight; j < arr.length; j++) {
+        const item = arr[j]!;
+        tailChunks.push(item.idx);
+        displacedImportance += item.imp;
+        compensatedImportance += item.imp;
+      }
     }
     const n = Math.min(arr.length, kLight);
     pageCounts[slot] = n;
@@ -193,35 +244,91 @@ export function giBuildLightGridCpu(
     }
   }
 
-  let globalOverflows = 0;
-  if (globalList.length > globalMax) {
-    globalList.sort((a, b) => b.imp - a.imp);
-    globalOverflows = globalList.length - globalMax;
-  }
-  const globalCount = Math.min(globalList.length, globalMax);
-  for (let j = 0; j < globalCount; j++) {
-    globalIndices[j] = globalList[j]!.idx;
-  }
+  const tailPool = Uint32Array.from(tailChunks);
 
   return {
     lightCount,
     globalCount,
+    globalTailCount,
     pageOverflows,
     globalOverflows,
     recordOverflow,
+    displacedImportance,
+    compensatedImportance,
     recordData,
     pageCounts,
     pageIndices,
     globalIndices,
+    pageTailMeta,
+    tailPool,
   };
 }
 
+/**
+ * Exact CPU mirror of `gi_surface_cache_update_trace`'s unbiased 2-tier RIS (`Top-K` acceleration tier + `Tail` overflow tier).
+ * Allocates 3 draws to `Top-K` and 1 draw to `Tail` whenever both tiers are non-empty, guaranteeing every active light
+ * has strictly positive proposal probability and exact unit expectation `E[est] === sum_i irradiance(i)`.
+ */
+export function giTwoTierRisSampleCpu(
+  built: GiLightGridBuildResult,
+  pageSlot: number | null,
+  evalIrradiance: (lightIndex: number) => number,
+  nextU32: () => number,
+  kLight = GI_LIGHT_GRID_K_LIGHT
+): number {
+  const pageCount = pageSlot !== null ? (built.pageCounts[pageSlot] ?? 0) : 0;
+  const pageTailOffset = pageSlot !== null ? (built.pageTailMeta[pageSlot * 2] ?? 0) : 0;
+  const pageTailCount = pageSlot !== null ? (built.pageTailMeta[pageSlot * 2 + 1] ?? 0) : 0;
+  const globalCount = built.globalCount;
+  const globalTailCount = built.globalTailCount;
+  const topTotal = pageCount + globalCount;
+  const tailTotal = pageTailCount + globalTailCount;
+  if (topTotal + tailTotal === 0) {
+    return 0;
+  }
+  const tailDraws = tailTotal > 0 ? (topTotal > 0 ? 1 : 4) : 0;
+  const topDraws = topTotal > 0 ? Math.min(topTotal, 4 - tailDraws) : 0;
+  const draws = topDraws + tailDraws;
+  let wSum = 0;
+  let chosenIrr = 0;
+  let chosenW = 0;
+  for (let m = 0; m < draws; m++) {
+    const rng = nextU32() >>> 0;
+    let lightIdx = 0;
+    let tierScale = 0;
+    if (m < topDraws) {
+      const pick = topTotal <= topDraws ? m : rng % topTotal;
+      lightIdx =
+        pick < pageCount
+          ? built.pageIndices[pageSlot! * kLight + pick]!
+          : built.globalIndices[pick - pageCount]!;
+      tierScale = topTotal / topDraws;
+    } else {
+      const tIdx = m - topDraws;
+      const pick = tailTotal <= tailDraws ? tIdx : rng % tailTotal;
+      lightIdx =
+        pick < pageTailCount
+          ? built.tailPool[pageTailOffset + pick]!
+          : built.tailPool[pick - pageTailCount]!;
+      tierScale = tailTotal / tailDraws;
+    }
+    const irr = Math.max(0, evalIrradiance(lightIdx));
+    const weight = irr * tierScale;
+    wSum += weight;
+    const u = (nextU32() >>> 0) / 4294967295;
+    if (weight > 0 && u * wSum < weight) {
+      chosenIrr = irr;
+      chosenW = irr;
+    }
+  }
+  return wSum > 0 && chosenW > 0 ? chosenIrr * (wSum / Math.max(chosenW, 1e-7)) : 0;
+}
+
 function lightAabb(l: GiLightCpuRecord): GiDirtyBox | null {
-  if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) return null;
-  const r =
-    l.type === GI_LIGHT_TYPE_RECT_AREA
-      ? l.range + Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5)
-      : l.range;
+  if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) {
+    return null;
+  }
+  const r = effectiveLightReachRadius(l);
   return {
     min: [l.posOrDir[0] - r, l.posOrDir[1] - r, l.posOrDir[2] - r],
     max: [l.posOrDir[0] + r, l.posOrDir[1] + r, l.posOrDir[2] + r],
@@ -266,16 +373,22 @@ export function giDiffLightSnapshots(
   next: readonly GiLightCpuRecord[]
 ): { readonly fullReset: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
   const prevById = new Map<number, GiLightCpuRecord>();
-  for (const l of previous) prevById.set(l.id, l);
+  for (const l of previous) {
+    prevById.set(l.id, l);
+  }
   const nextById = new Map<number, GiLightCpuRecord>();
-  for (const l of next) nextById.set(l.id, l);
+  for (const l of next) {
+    nextById.set(l.id, l);
+  }
 
   const raw: GiDirtyBox[] = [];
   let fullReset = false;
 
   for (const l of next) {
     const old = prevById.get(l.id);
-    if (old !== undefined && sameLightRecord(old, l)) continue;
+    if (old !== undefined && sameLightRecord(old, l)) {
+      continue;
+    }
     const bNew = lightAabb(l);
     const bOld = old !== undefined ? lightAabb(old) : null;
     if (bNew === null || (old !== undefined && bOld === null)) {
@@ -283,11 +396,15 @@ export function giDiffLightSnapshots(
       break;
     }
     raw.push(bNew);
-    if (bOld !== null) raw.push(bOld);
+    if (bOld !== null) {
+      raw.push(bOld);
+    }
   }
   if (!fullReset) {
     for (const old of previous) {
-      if (nextById.has(old.id)) continue;
+      if (nextById.has(old.id)) {
+        continue;
+      }
       const bOld = lightAabb(old);
       if (bOld === null) {
         fullReset = true;
@@ -305,28 +422,31 @@ export function giDiffLightSnapshots(
 
 /** Extracts CPU light records from `GPULightCollection.source.elements`. */
 export function giExtractLightRecords(lights: GPULightCollection | undefined): GiLightCpuRecord[] {
-  if (lights === undefined) return [];
+  if (lights === undefined) {
+    return [];
+  }
   const out: GiLightCpuRecord[] = [];
   let fallbackId = 1;
   for (const el of lights.source.elements) {
     const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;
     const intensity = Math.max(0, Number((el as { intensity?: number }).intensity ?? 1));
     const col = (el as { color?: { r: number; g: number; b: number } }).color ?? { r: 1, g: 1, b: 1 };
-    // M1 R6 (2026-12-10): same convention as LightDatabase.writeLightColor (color * intensity, no luminance
-    // normalisation). The old `intensity / lum(color)` scaling claimed to match it but did not: every non-white
-    // light reached the surface cache 1 / lum(color) brighter than the screen shades it. The luminance test stays
-    // only to skip black lights. revert.gi-cache-local-light restores the old scaling.
     const colLum = lum709(col.r, col.g, col.b);
-    if (colLum <= 1e-6 || intensity <= 1e-6) continue;
+    if (colLum <= 1e-6 || intensity <= 1e-6) {
+      continue;
+    }
     const scale = captureAmortizationOff("revert.gi-cache-local-light") ? intensity / colLum : intensity;
     const ci: [number, number, number] = [col.r * scale, col.g * scale, col.b * scale];
     const lum = lum709(ci[0], ci[1], ci[2]);
-    if (lum <= 1e-6) continue;
+    if (lum <= 1e-6) {
+      continue;
+    }
 
     if ((el as PointLight).isPointLight === true) {
       const p = el as PointLight;
       const pos = typeof p.getWorldPosition === "function" ? p.getWorldPosition() : p.position;
       const range = Math.max(0, Number(p.distance ?? 0));
+      const radius = Math.max(0, Number((p as { radius?: number }).radius ?? 0));
       out.push({
         id,
         type: GI_LIGHT_TYPE_POINT,
@@ -336,8 +456,8 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         spotDir: [0, -1, 0],
         coneCos: -1,
         penumbraCos: -1,
-        radius: Math.max(0, Number((p as { radius?: number }).radius ?? 0)),
-        importance: lum * Math.max(range, 1),
+        radius,
+        importance: lum * Math.max(range + radius, 1),
       });
     } else if ((el as SpotLight).isSpotLight === true) {
       const s = el as SpotLight;
@@ -345,6 +465,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
       const dir = (s as { world_direction?: { x: number; y: number; z: number } }).world_direction ?? { x: 0, y: -1, z: 0 };
       const dLen = Math.hypot(dir.x, dir.y, dir.z) || 1;
       const range = Math.max(0, Number(s.distance ?? 0));
+      const radius = Math.max(0, Number((s as { radius?: number }).radius ?? 0));
       const angle = Number((s as { angle?: number }).angle ?? Math.PI / 4);
       const penumbra = Number((s as { penumbra?: number }).penumbra ?? 0);
       const coneCos = Math.cos(angle);
@@ -358,8 +479,8 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         spotDir: [dir.x / dLen, dir.y / dLen, dir.z / dLen],
         coneCos,
         penumbraCos,
-        radius: Math.max(0, Number((s as { radius?: number }).radius ?? 0)),
-        importance: lum * Math.max(range, 1),
+        radius,
+        importance: lum * Math.max(range + radius, 1),
       });
     } else if ((el as RectAreaLight).isRectAreaLight === true) {
       const r = el as RectAreaLight;
@@ -407,6 +528,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
       const range = !Number.isFinite(rawDist) || rawDist <= 0 || rawDist >= 1e18 ? 0 : rawDist;
       const halfW = Math.max(1e-4, Number(r.width ?? 1) * 0.5);
       const halfH = Math.max(1e-4, Number(r.height ?? 1) * 0.5);
+      const radius = Math.hypot(halfW, halfH);
       out.push({
         id,
         type: GI_LIGHT_TYPE_RECT_AREA,
@@ -416,12 +538,12 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         spotDir: [dx, dy, dz],
         coneCos: 0,
         penumbraCos: 0,
-        radius: Math.hypot(halfW, halfH),
+        radius,
         rectRight: [rx, ry, rz],
         rectHalfW: halfW,
         rectHalfH: halfH,
         twoSided: Boolean(r.twoSided),
-        importance: lum * Math.max(range > 0 ? range : 25, 1),
+        importance: lum * Math.max(range > 0 ? range + radius : 25, 1),
       });
     } else if ((el as DirectionalLight).isDirectionalLight === true) {
       const d = el as DirectionalLight;
@@ -447,7 +569,10 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
 export const GI_LIGHT_GRID_GLOBAL_OFFSET = 0;
 export const GI_LIGHT_GRID_COUNTS_OFFSET = GI_LIGHT_GRID_GLOBAL_MAX;
 export const GI_LIGHT_GRID_INDICES_OFFSET = GI_LIGHT_GRID_GLOBAL_MAX + GI_WORLD_SDF_TABLE_SLOTS;
-export const GI_LIGHT_GRID_DATA_WORDS = GI_LIGHT_GRID_INDICES_OFFSET + GI_WORLD_SDF_TABLE_SLOTS * GI_LIGHT_GRID_K_LIGHT;
+export const GI_LIGHT_GRID_TAIL_META_OFFSET =
+  GI_LIGHT_GRID_INDICES_OFFSET + GI_WORLD_SDF_TABLE_SLOTS * GI_LIGHT_GRID_K_LIGHT;
+export const GI_LIGHT_GRID_TAIL_POOL_OFFSET = GI_LIGHT_GRID_TAIL_META_OFFSET + GI_WORLD_SDF_TABLE_SLOTS * 2;
+export const GI_LIGHT_GRID_DATA_WORDS = GI_LIGHT_GRID_TAIL_POOL_OFFSET + GI_LIGHT_GRID_INITIAL_TAIL_WORDS;
 
 export interface GiLightGridResources {
   readonly uniform: GPUBuffer;
@@ -455,18 +580,31 @@ export interface GiLightGridResources {
   readonly gridData: GPUBuffer;
 }
 
+function nextCapacity(current: number, needed: number): number {
+  let cap = Math.max(1, current);
+  while (cap < needed) {
+    cap *= 2;
+  }
+  return cap;
+}
+
 /**
- * GPU owner for G3b World Coarse-Page Light Grid.
+ * GPU owner for G3b World Coarse-Page Light Grid with lossless overflow tail pool (Card B B3).
  * Rebuilds only when `lights.publicationRevision` or coarse window origin changes.
  */
 export class GiLightGrid {
-  private readonly handles: ResourceHandle[] = [];
   readonly uniform: GPUBuffer;
-  readonly records: GPUBuffer;
-  readonly gridData: GPUBuffer;
+  records: GPUBuffer;
+  gridData: GPUBuffer;
+
+  private uniformHandle: ResourceHandle | null = null;
+  private recordsHandle: ResourceHandle | null = null;
+  private gridDataHandle: ResourceHandle | null = null;
+  private readonly pendingRetired = new Set<{ buf: GPUBuffer; handle: ResourceHandle | null }>();
+  private recordCapacity = GI_LIGHT_GRID_MAX_LIGHTS;
+  private gridDataWordsCapacity = GI_LIGHT_GRID_DATA_WORDS;
 
   private lastRevision = -1;
-  /** M1 R6: re-extract records when the diagnostic override set changes (revert.gi-cache-local-light). */
   private lastOverrideRevision = -1;
   private lastOrigin: GiWorldSdfPageCoord | null = null;
   private lastSnapshot: GiLightCpuRecord[] = [];
@@ -474,24 +612,63 @@ export class GiLightGrid {
 
   lightCount = 0;
   globalCount = 0;
+  globalTailCount = 0;
+  tailPoolWords = 0;
   pageOverflows = 0;
   globalOverflows = 0;
+  displacedImportance = 0;
+  compensatedImportance = 0;
   rebuilds = 0;
 
   constructor(private readonly device: GPUDevice, private readonly accounting?: ResourceAccounting) {
-    const makeBuf = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-      const b = device.createBuffer({ label, size, usage });
-      if (accounting !== undefined) {
-        this.handles.push(accounting.created({ kind: "buffer", category: "resident", owner: "GI/light grid", label, bytes: size }, b));
-      }
-      return b;
-    };
     const st = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    // Uniform: origin.xyz (i32) + pad, counts: lightCount, globalCount, kLight, dim (u32) = 32 B
-    this.uniform = makeBuf("GI light grid uniform", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    this.records = makeBuf("GI light grid records", GI_LIGHT_GRID_MAX_LIGHTS * 64, st);
-    this.gridData = makeBuf("GI light grid packed data", GI_LIGHT_GRID_DATA_WORDS * 4, st);
-    device.queue.writeBuffer(this.uniform, 0, new Uint32Array([0, 0, 0, 0, 0, 0, GI_LIGHT_GRID_K_LIGHT, GI_WORLD_SDF_TABLE_DIM]));
+    const u = this.createTrackedBuffer("GI light grid uniform", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.uniform = u.buf;
+    this.uniformHandle = u.handle;
+    const rec = this.createTrackedBuffer("GI light grid records", this.recordCapacity * 64, st);
+    this.records = rec.buf;
+    this.recordsHandle = rec.handle;
+    const gd = this.createTrackedBuffer("GI light grid packed data", this.gridDataWordsCapacity * 4, st);
+    this.gridData = gd.buf;
+    this.gridDataHandle = gd.handle;
+    device.queue.writeBuffer(
+      this.uniform,
+      0,
+      new Uint32Array([0, 0, 0, 0, 0, 0, GI_LIGHT_GRID_K_LIGHT, GI_WORLD_SDF_TABLE_DIM])
+    );
+  }
+
+  private createTrackedBuffer(
+    label: string,
+    size: number,
+    usage: GPUBufferUsageFlags
+  ): { buf: GPUBuffer; handle: ResourceHandle | null } {
+    const buf = this.device.createBuffer({ label, size, usage });
+    const handle =
+      this.accounting !== undefined
+        ? this.accounting.created({ kind: "buffer", category: "resident", owner: "GI/light grid", label, bytes: size }, buf)
+        : null;
+    return { buf, handle };
+  }
+
+  private retireBufferAfterQueue(buf: GPUBuffer, handle: ResourceHandle | null): void {
+    const item = { buf, handle };
+    this.pendingRetired.add(item);
+    const finalize = () => {
+      if (!this.pendingRetired.delete(item)) {
+        return;
+      }
+      item.buf.destroy();
+      if (item.handle !== null && this.accounting !== undefined) {
+        this.accounting.destroyed(item.handle);
+      }
+    };
+    const fence = this.device.queue.onSubmittedWorkDone?.();
+    if (fence && typeof fence.then === "function") {
+      void fence.then(finalize, finalize);
+    } else {
+      finalize();
+    }
   }
 
   get resources(): GiLightGridResources {
@@ -514,7 +691,9 @@ export class GiLightGrid {
     lights: GPULightCollection | undefined,
     referenceCamera: readonly [number, number, number]
   ): { readonly changed: boolean; readonly fullReset: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
-    if (this.destroyed) return { changed: false, fullReset: false, dirtyBoxes: [] };
+    if (this.destroyed) {
+      return { changed: false, fullReset: false, dirtyBoxes: [] };
+    }
     const rev = lights?.publicationRevision ?? 0;
     const origin = giWorldSdfPageCoord(referenceCamera, 1);
     const originChanged =
@@ -536,12 +715,41 @@ export class GiLightGrid {
         : { fullReset: false, dirtyBoxes: [] as readonly GiDirtyBox[] };
 
     const prevLightCount = this.lightCount;
+    const prevTailWords = this.tailPoolWords;
     const built = giBuildLightGridCpu(nextSnapshot, origin);
     this.lightCount = built.lightCount;
     this.globalCount = built.globalCount;
+    this.globalTailCount = built.globalTailCount;
+    this.tailPoolWords = built.tailPool.length;
     this.pageOverflows += built.pageOverflows;
     this.globalOverflows += built.globalOverflows;
+    this.displacedImportance = built.displacedImportance;
+    this.compensatedImportance = built.compensatedImportance;
     this.rebuilds++;
+
+    const st = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    if (built.lightCount > this.recordCapacity) {
+      const nextRecCap = nextCapacity(this.recordCapacity, built.lightCount);
+      const prevBuf = this.records;
+      const prevHandle = this.recordsHandle;
+      const rec = this.createTrackedBuffer("GI light grid records", nextRecCap * 64, st);
+      this.records = rec.buf;
+      this.recordsHandle = rec.handle;
+      this.recordCapacity = nextRecCap;
+      this.retireBufferAfterQueue(prevBuf, prevHandle);
+    }
+
+    const neededGridWords = GI_LIGHT_GRID_TAIL_POOL_OFFSET + built.tailPool.length;
+    if (neededGridWords > this.gridDataWordsCapacity) {
+      const nextWordsCap = nextCapacity(this.gridDataWordsCapacity, neededGridWords);
+      const prevBuf = this.gridData;
+      const prevHandle = this.gridDataHandle;
+      const gd = this.createTrackedBuffer("GI light grid packed data", nextWordsCap * 4, st);
+      this.gridData = gd.buf;
+      this.gridDataHandle = gd.handle;
+      this.gridDataWordsCapacity = nextWordsCap;
+      this.retireBufferAfterQueue(prevBuf, prevHandle);
+    }
 
     const uBuf = new ArrayBuffer(32);
     const i32 = new Int32Array(uBuf);
@@ -549,7 +757,7 @@ export class GiLightGrid {
     i32[0] = origin[0];
     i32[1] = origin[1];
     i32[2] = origin[2];
-    i32[3] = 0;
+    i32[3] = built.globalTailCount;
     u32[4] = built.lightCount;
     u32[5] = built.globalCount;
     u32[6] = GI_LIGHT_GRID_K_LIGHT;
@@ -557,15 +765,57 @@ export class GiLightGrid {
 
     this.device.queue.writeBuffer(this.uniform, 0, uBuf);
     if (built.lightCount > 0) {
-      this.device.queue.writeBuffer(this.records, 0, built.recordData.buffer as ArrayBuffer, built.recordData.byteOffset, built.lightCount * 64);
+      this.device.queue.writeBuffer(
+        this.records,
+        0,
+        built.recordData.buffer as ArrayBuffer,
+        built.recordData.byteOffset,
+        built.lightCount * 64
+      );
     }
     if (built.globalCount > 0) {
-      this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_GLOBAL_OFFSET * 4, built.globalIndices.buffer as ArrayBuffer, built.globalIndices.byteOffset, built.globalCount * 4);
+      this.device.queue.writeBuffer(
+        this.gridData,
+        GI_LIGHT_GRID_GLOBAL_OFFSET * 4,
+        built.globalIndices.buffer as ArrayBuffer,
+        built.globalIndices.byteOffset,
+        built.globalCount * 4
+      );
     }
     if (built.lightCount > 0 || prevLightCount > 0) {
-      this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_COUNTS_OFFSET * 4, built.pageCounts.buffer as ArrayBuffer, built.pageCounts.byteOffset, built.pageCounts.byteLength);
+      this.device.queue.writeBuffer(
+        this.gridData,
+        GI_LIGHT_GRID_COUNTS_OFFSET * 4,
+        built.pageCounts.buffer as ArrayBuffer,
+        built.pageCounts.byteOffset,
+        built.pageCounts.byteLength
+      );
       if (built.lightCount > 0) {
-        this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_INDICES_OFFSET * 4, built.pageIndices.buffer as ArrayBuffer, built.pageIndices.byteOffset, built.pageIndices.byteLength);
+        this.device.queue.writeBuffer(
+          this.gridData,
+          GI_LIGHT_GRID_INDICES_OFFSET * 4,
+          built.pageIndices.buffer as ArrayBuffer,
+          built.pageIndices.byteOffset,
+          built.pageIndices.byteLength
+        );
+      }
+      if (built.tailPool.length > 0 || prevTailWords > 0) {
+        this.device.queue.writeBuffer(
+          this.gridData,
+          GI_LIGHT_GRID_TAIL_META_OFFSET * 4,
+          built.pageTailMeta.buffer as ArrayBuffer,
+          built.pageTailMeta.byteOffset,
+          built.pageTailMeta.byteLength
+        );
+      }
+      if (built.tailPool.length > 0) {
+        this.device.queue.writeBuffer(
+          this.gridData,
+          GI_LIGHT_GRID_TAIL_POOL_OFFSET * 4,
+          built.tailPool.buffer as ArrayBuffer,
+          built.tailPool.byteOffset,
+          built.tailPool.byteLength
+        );
       }
     }
 
@@ -577,13 +827,30 @@ export class GiLightGrid {
   }
 
   destroy(): void {
-    if (this.destroyed) return;
+    if (this.destroyed) {
+      return;
+    }
     this.destroyed = true;
     this.uniform.destroy();
     this.records.destroy();
     this.gridData.destroy();
     if (this.accounting !== undefined) {
-      for (const h of this.handles) this.accounting.destroyed(h);
+      if (this.uniformHandle !== null) {
+        this.accounting.destroyed(this.uniformHandle);
+      }
+      if (this.recordsHandle !== null) {
+        this.accounting.destroyed(this.recordsHandle);
+      }
+      if (this.gridDataHandle !== null) {
+        this.accounting.destroyed(this.gridDataHandle);
+      }
     }
+    for (const item of this.pendingRetired) {
+      item.buf.destroy();
+      if (item.handle !== null && this.accounting !== undefined) {
+        this.accounting.destroyed(item.handle);
+      }
+    }
+    this.pendingRetired.clear();
   }
 }

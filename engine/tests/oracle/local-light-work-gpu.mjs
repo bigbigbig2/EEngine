@@ -150,7 +150,7 @@ export async function runLocalLightWorkGpuOracle(device) {
         view: depth.createView(),
         depthLoadOp: "clear",
         depthStoreOp: "store",
-        depthClearValue: 0.1 / sampleDepth
+        depthClearValue: empty ? 0 : 0.1 / sampleDepth
       }
     });
     pass.end();
@@ -257,7 +257,7 @@ export async function runLocalLightWorkGpuOracle(device) {
   try {
     await owner.ready;
     const rows = [];
-    for (const count of [0, 1, 4, 8, 32, 257]) rows.push(await run(count));
+    for (const count of [0, 1, 4, 8, 32, 65, 257]) rows.push(await run(count));
     rows.push(await run(32, { empty: true }));
     for (const sampleDepth of [0.1, 100, 10000]) rows.push(await run(32, { sampleDepth }));
     rows.push(await run(32, { dispatchWidth: 2 }));

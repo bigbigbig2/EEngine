@@ -268,6 +268,7 @@ export async function runRestirDiParityGpu() {
       maxFlicker <= 0.005,
       `Epoxy clearcoat 60-frame flicker ${(maxFlicker * 100).toFixed(3)}% > 0.5%`
     );
+    renderer.fsr3_enabled = false;
 
     // -------------------------------------------------------------------------
     // Case 3: 64-light Mode B O(1) scaling + 16 B/px reservoir + Local VSM visibility feedback
@@ -315,6 +316,115 @@ export async function runRestirDiParityGpu() {
     await drawN(view4, 12);
     assert.deepEqual(errors, []);
 
+    // -------------------------------------------------------------------------
+    // Case 4 (Card B B1+B2): 65-light overflow (`k_pix = 65 > 64`) width-2 vs width-3 vs item #52 (`ids[130]`) parity
+    // -------------------------------------------------------------------------
+    const runSingleActiveAmong65 = async (heroSlot) => {
+      const sc = new Scene();
+      sc.physical_environment.setSource("none");
+      sc.physical_environment.setSolarEnabled(false);
+      sc.add(Mesh.from(createPlaneGeometry(36, 36), matte));
+      const lights = [];
+      for (let i = 0; i < 65; i++) {
+        if (i === heroSlot) {
+          lights.push(makeLight(0, 7.0, 0, 2.2, 2.2, 320, [1.0, 0.94, 0.88], 28));
+        } else {
+          // Admitted overlapping finite light with negligible intensity so cluster count k_pix === 65 (> 64!).
+          lights.push(makeLight(((i % 8) - 3.5) * 0.5, 9.5, (Math.floor(i / 8) - 4) * 0.5, 0.4, 0.4, 1e-4, [1, 1, 1], 32));
+        }
+      }
+      for (const l of lights) sc.add(l);
+      const v = renderer.createView({ scene: sc, camera, target, fixedExposure: 1, temporal: true });
+      await renderer.prepare(sc);
+      const getHdr = () => [...renderer.viewStates.values()].at(-1).surface.lastProducts.hdr;
+      // Settle temporal M=20 history for 28 frames, then average 32 frames of linear HDR.
+      await drawN(v, 28);
+      let acc = 0;
+      const nAvg = 32;
+      for (let f = 0; f < nAvg; f++) {
+        await drawN(v, 1);
+        const roi = await readHdrRoiStats(renderer.device, getHdr(), 96, 80, 160, 128);
+        acc += roi.luma;
+      }
+      return acc / nAvg;
+    };
+
+    // Exact 1-light Direct ground truth for the hero light alone:
+    const sceneHeroExact = new Scene();
+    sceneHeroExact.physical_environment.setSource("none");
+    sceneHeroExact.physical_environment.setSolarEnabled(false);
+    sceneHeroExact.add(Mesh.from(createPlaneGeometry(36, 36), matte));
+    sceneHeroExact.add(makeLight(0, 7.0, 0, 2.2, 2.2, 320, [1.0, 0.94, 0.88], 28));
+    const viewHeroExact = renderer.createView({ scene: sceneHeroExact, camera, target, fixedExposure: 1, temporal: false });
+    await renderer.prepare(sceneHeroExact);
+    await drawN(viewHeroExact, 2);
+    const heroExactLuma = (
+      await readHdrRoiStats(
+        renderer.device,
+        [...renderer.viewStates.values()].at(-1).surface.lastProducts.hdr,
+        96,
+        80,
+        160,
+        128
+      )
+    ).luma;
+    assert.ok(heroExactLuma > 0.04, `Expected non-trivial 65-light hero ground truth, got ${heroExactLuma}`);
+
+    const lumaSlot10Width2 = await runSingleActiveAmong65(10); // width-2 stratum
+    const lumaSlot52Offset130 = await runSingleActiveAmong65(52); // ids[130] address sentinel
+    const lumaSlot64Width3 = await runSingleActiveAmong65(64); // width-3 last stratum [62, 65)
+    const errSlot10 = Math.abs(lumaSlot10Width2 - heroExactLuma) / heroExactLuma;
+    const errSlot52 = Math.abs(lumaSlot52Offset130 - heroExactLuma) / heroExactLuma;
+    const errSlot64 = Math.abs(lumaSlot64Width3 - heroExactLuma) / heroExactLuma;
+    const swapWidth2Vs3 = Math.abs(lumaSlot10Width2 - lumaSlot64Width3) / heroExactLuma;
+    assert.ok(
+      errSlot10 <= 0.04 && errSlot52 <= 0.04 && errSlot64 <= 0.04 && swapWidth2Vs3 <= 0.04,
+      `65-light overflow C4/address parity failed: exact=${heroExactLuma.toFixed(5)} slot10=${lumaSlot10Width2.toFixed(5)} slot52=${lumaSlot52Offset130.toFixed(5)} slot64=${lumaSlot64Width3.toFixed(5)}`
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 5 (Card B B2): Glossy 8-light specular control-variate residual parity vs 1-by-1 Direct
+    // -------------------------------------------------------------------------
+    const scene5 = new Scene();
+    scene5.physical_environment.setSource("none");
+    scene5.physical_environment.setSolarEnabled(false);
+    const glossyMetal = new StandardMaterial();
+    glossyMetal.diffuse_color.set(0.75, 0.78, 0.82, 1);
+    glossyMetal.roughness_factor = 0.14; // glossy_w === 1.0!
+    glossyMetal.metallic_factor = 0.85;
+    scene5.add(Mesh.from(createPlaneGeometry(24, 24), glossyMetal));
+    const glossyLights = [];
+    for (let i = 0; i < 8; i++) {
+      const gx = (i - 3.5) * 1.4;
+      glossyLights.push(makeLight(gx, 5.5, -3.5, 1.6, 2.2, 130, [1.0, 0.95, 0.9], 26));
+    }
+    const view5 = renderer.createView({ scene: scene5, camera, target, fixedExposure: 1, temporal: false });
+    const getHdr5 = () => [...renderer.viewStates.values()].at(-1).surface.lastProducts.hdr;
+    let exactGlossyLuma = 0;
+    for (const gl of glossyLights) {
+      scene5.add(gl);
+      await renderer.prepare(scene5);
+      await drawN(view5, 2);
+      const roi = await readHdrRoiStats(renderer.device, getHdr5(), 80, 64, 176, 144);
+      exactGlossyLuma += roi.luma;
+      scene5.remove(gl);
+    }
+    assert.ok(exactGlossyLuma > 0.03, `Expected glossy specular ground truth > 0.03, got ${exactGlossyLuma}`);
+    for (const gl of glossyLights) scene5.add(gl);
+    await renderer.prepare(scene5);
+    let glossyModeASum = 0;
+    for (let f = 0; f < 32; f++) {
+      await drawN(view5, 1);
+      const roi = await readHdrRoiStats(renderer.device, getHdr5(), 80, 64, 176, 144);
+      glossyModeASum += roi.luma;
+    }
+    const glossyModeAMean = glossyModeASum / 32;
+    const glossyRelErr = Math.abs(glossyModeAMean - exactGlossyLuma) / exactGlossyLuma;
+    assert.ok(
+      glossyRelErr <= 0.04,
+      `Glossy 8-light specular parity error ${(glossyRelErr * 100).toFixed(2)}% > 4% (modeA=${glossyModeAMean.toFixed(5)} exact=${exactGlossyLuma.toFixed(5)})`
+    );
+
     const frames = readDevToolsFrames(renderer.devtools, 4);
     return {
       ok: true,
@@ -325,6 +435,13 @@ export async function runRestirDiParityGpu() {
       epoxyMaxFlickerPct: Number((maxFlicker * 100).toFixed(4)),
       modeB64ReservoirBytes: modeBBytes,
       modeB64Luma: Number(modeBRoi.luma.toFixed(5)),
+      overflow65ErrPct: {
+        slot10Width2: Number((errSlot10 * 100).toFixed(3)),
+        slot52Offset130: Number((errSlot52 * 100).toFixed(3)),
+        slot64Width3: Number((errSlot64 * 100).toFixed(3)),
+        swapWidth2Vs3: Number((swapWidth2Vs3 * 100).toFixed(3))
+      },
+      glossy8SpecErrPct: Number((glossyRelErr * 100).toFixed(3)),
       recentFrames: frames.length
     };
   } finally {

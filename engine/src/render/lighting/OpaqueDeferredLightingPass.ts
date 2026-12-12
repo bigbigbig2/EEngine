@@ -18,6 +18,7 @@ import {
   DEFERRED_SUN_BEND_SSS_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES,
+  OPAQUE_DEFERRED_LOCAL_TERMS_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
@@ -82,12 +83,18 @@ interface EnvPipelineEntry {
 const COMPUTE = GPUShaderStage.COMPUTE;
 const VRS_META_INIT = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
 
-function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
+function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
     Number(profile.localShadows),
     Number(profile.localContactShadows),
-    profile.ambientOcclusion,
-    // Capture-only lighting-terms variant of the local pass (writes the diffuse luminance into local_direct_out.a).
+    profile.ambientOcclusion
+  ].join("/");
+}
+
+function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
+  return [
+    localShadeProfileKey(profile),
+    // Capture-only lighting-terms variant of the deterministic local pass (writes packed RGB diffuse/specular to local_terms_out).
     Number(profile.lightingTerms === true && profile.debugView !== true)
   ].join("/");
 }
@@ -141,6 +148,7 @@ export class OpaqueDeferredLightingPass {
   private restirModeBInitialPipeline: LocalPipelineEntry | null = null;
   private readonly restirModeBSpatialPipelines = new Map<string, LocalPipelineEntry>();
   private megaLightsDenoisePipeline: LocalPipelineEntry | null = null;
+  private megaLightsDenoiseTermsPipeline: LocalPipelineEntry | null = null;
   private megaDiffTexture: GPUTexture | null = null;
   private megaDiffView: GPUTextureView | null = null;
   private megaSpecTexture: GPUTexture | null = null;
@@ -179,15 +187,22 @@ export class OpaqueDeferredLightingPass {
   private restirReservoirSize: readonly [number, number] = [0, 0];
   private restirHistoryValid = false;
   private restirLastTopologyRevision = -1;
+  private restirLastLightRevision = -1;
   private restirLastPreExposure = 1.0;
+  private restirPrevPreExposureBuffer: GPUBuffer | null = null;
   private restirFrameCounter = 0;
   private sunShadowMaskTexture: GPUTexture | null = null;
   private sunShadowMaskView: GPUTextureView | null = null;
   private sunShadowMaskSize: readonly [number, number] = [0, 0];
-  /** Capture-only lighting-term buffer (M0 / C0); allocated only while `LightingTermsCapture` is armed. */
+  /** Capture-only lighting-term buffer & RGB local-lobe carrier (M0 / C0 / Card B); 0 B while unarmed. */
   private lightingTermsBuffer: GPUBuffer | null = null;
   private lightingTermsInfo: { width: number; height: number; frame: number } | null = null;
   private lightingTermsFrame = 0;
+  private localTermsTexture: GPUTexture | null = null;
+  private localTermsView: GPUTextureView | null = null;
+  private localTermsSize: readonly [number, number] = [0, 0];
+  private neutralLocalTermsTexture: GPUTexture | null = null;
+  private neutralLocalTermsView: GPUTextureView | null = null;
   /**
    * Diagnostic: references to the inputs of the last encoded sun-shadow pass (no copies, no GPU work), so a
    * devtools capture can re-evaluate the same frame's visibility decomposition. Reused object; `active` is
@@ -449,7 +464,7 @@ export class OpaqueDeferredLightingPass {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
-    const key = localProfileKey(modeAProfile);
+    const key = localShadeProfileKey(modeAProfile);
     const existing = this.restirModeACoarsePipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -483,7 +498,7 @@ export class OpaqueDeferredLightingPass {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
-    const key = localProfileKey(modeAProfile);
+    const key = localShadeProfileKey(modeAProfile);
     const existing = this.restirModeACoarseCoatPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -517,7 +532,7 @@ export class OpaqueDeferredLightingPass {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
-    const key = localProfileKey(modeAProfile);
+    const key = localShadeProfileKey(modeAProfile);
     const existing = this.restirModeAPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -576,7 +591,7 @@ export class OpaqueDeferredLightingPass {
     profile: OpaqueDeferredLightingDescriptorProfile,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = localProfileKey(profile);
+    const key = localShadeProfileKey(profile);
     const existing = this.restirModeBSpatialPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -883,7 +898,7 @@ export class OpaqueDeferredLightingPass {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
-    const key = localProfileKey(modeAProfile);
+    const key = localShadeProfileKey(modeAProfile);
     const existing = this.restirModeACoarsePipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -903,7 +918,7 @@ export class OpaqueDeferredLightingPass {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
-    const key = localProfileKey(modeAProfile);
+    const key = localShadeProfileKey(modeAProfile);
     const existing = this.restirModeACoarseCoatPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -923,7 +938,7 @@ export class OpaqueDeferredLightingPass {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
-    const key = localProfileKey(modeAProfile);
+    const key = localShadeProfileKey(modeAProfile);
     const existing = this.restirModeAPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -993,7 +1008,7 @@ export class OpaqueDeferredLightingPass {
   }
 
   private ensureRestirModeBSpatialSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
-    const key = localProfileKey(profile);
+    const key = localShadeProfileKey(profile);
     const existing = this.restirModeBSpatialPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -1009,7 +1024,7 @@ export class OpaqueDeferredLightingPass {
     return entry;
   }
 
-  private buildMegaLightsDenoiseResources(): {
+  private buildMegaLightsDenoiseResources(lightingTerms = false): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
   } {
@@ -1032,11 +1047,14 @@ export class OpaqueDeferredLightingPass {
       texture(5, "uint"),
       texture(6, "unfilterable-float"),
       texture(7, "unfilterable-float"),
-      uniform(8)
+      uniform(8),
+      ...(lightingTerms
+        ? [{ binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba32uint" as const, access: "write-only" as const } }]
+        : [])
     ];
     return {
       layouts: [this.device.createBindGroupLayout({ entries: g0 })],
-      source: opaqueDeferredMegaLightsDenoiseWgsl()
+      source: opaqueDeferredMegaLightsDenoiseWgsl(lightingTerms)
     };
   }
 
@@ -1068,11 +1086,28 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
-  private ensureMegaLightsDenoiseSync(): LocalPipelineEntry {
+  private ensureMegaLightsDenoiseSync(lightingTerms = false): LocalPipelineEntry {
+    if (lightingTerms) {
+      if (
+        this.megaLightsDenoiseTermsPipeline !== null &&
+        this.megaLightsDenoiseTermsPipeline.pipeline !== undefined
+      ) {
+        return this.megaLightsDenoiseTermsPipeline;
+      }
+      const { layouts, source } = this.buildMegaLightsDenoiseResources(true);
+      const pipeline = this.device.createComputePipeline({
+        label: "Opaque deferred MegaLights ReBLUR-lite denoise/terms",
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+      });
+      const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
+      this.megaLightsDenoiseTermsPipeline = entry;
+      return entry;
+    }
     if (this.megaLightsDenoisePipeline !== null && this.megaLightsDenoisePipeline.pipeline !== undefined) {
       return this.megaLightsDenoisePipeline;
     }
-    const { layouts, source } = this.buildMegaLightsDenoiseResources();
+    const { layouts, source } = this.buildMegaLightsDenoiseResources(false);
     const pipeline = this.device.createComputePipeline({
       label: "Opaque deferred MegaLights ReBLUR-lite denoise",
       layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
@@ -1204,18 +1239,33 @@ export class OpaqueDeferredLightingPass {
   private destroyRestirReservoirs(): void {
     if (
       this.restirReservoirHistory !== null ||
-      this.restirReservoirIntermediate !== null
+      this.restirReservoirIntermediate !== null ||
+      this.restirPrevPreExposureBuffer !== null
     ) {
       this.restirReservoirHistory?.destroy();
       this.restirReservoirIntermediate?.destroy();
+      this.restirPrevPreExposureBuffer?.destroy();
       this.restirReservoirHistory = null;
       this.restirReservoirHistoryView = null;
       this.restirReservoirIntermediate = null;
       this.restirReservoirIntermediateView = null;
+      this.restirPrevPreExposureBuffer = null;
       this.restirReservoirSize = [0, 0];
       this.restirHistoryValid = false;
+      this.restirLastLightRevision = -1;
       this.bindGroups.clear();
     }
+  }
+
+  private ensureRestirPrevPreExposureBuffer(): GPUBuffer {
+    if (this.restirPrevPreExposureBuffer === null) {
+      this.restirPrevPreExposureBuffer = this.device.createBuffer({
+        label: "Opaque deferred/ReSTIR DI prev pre-exposure",
+        size: 4,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+    }
+    return this.restirPrevPreExposureBuffer;
   }
 
   private ensureRestirParamsBuffer(): GPUBuffer {
@@ -1576,6 +1626,7 @@ export class OpaqueDeferredLightingPass {
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
 
+    const localTerms = profile.lightingTerms === true && profile.debugView !== true;
     const localG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
       texture(1, "unfilterable-float"),
@@ -1583,7 +1634,10 @@ export class OpaqueDeferredLightingPass {
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       texture(4, "unfilterable-float"),
       texture(5, "uint"),
-      texture(6, "uint")
+      texture(6, "uint"),
+      ...(localTerms
+        ? [{ binding: 7, visibility: COMPUTE, storageTexture: { format: "rgba32uint" as const, access: "write-only" as const } }]
+        : [])
     ];
     const localG1: GPUBindGroupLayoutEntry[] = [
       read(0),
@@ -1676,7 +1730,9 @@ export class OpaqueDeferredLightingPass {
       texture(8, "unfilterable-float"),
       texture(9, "uint"),
       texture(10, "uint"),
-      ...(profile.lightingTerms === true && profile.debugView !== true ? [rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING)] : [])
+      ...(profile.lightingTerms === true && profile.debugView !== true
+        ? [rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING), texture(OPAQUE_DEFERRED_LOCAL_TERMS_BINDING, "uint")]
+        : [])
     ];
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -1765,6 +1821,42 @@ export class OpaqueDeferredLightingPass {
     this.neutralLocalDirectTexture = tex;
     this.neutralLocalDirectView = createNativeTextureView(tex);
     return this.neutralLocalDirectView;
+  }
+
+  private ensureLocalTermsView(width: number, height: number): GPUTextureView {
+    if (
+      this.localTermsTexture !== null &&
+      this.localTermsView !== null &&
+      this.localTermsSize[0] === width &&
+      this.localTermsSize[1] === height
+    ) {
+      return this.localTermsView;
+    }
+    this.localTermsTexture?.destroy();
+    this.localTermsTexture = this.device.createTexture({
+      label: "Opaque deferred/local lobe RGB terms (capture-only)",
+      size: [width, height],
+      format: "rgba32uint",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.localTermsView = createNativeTextureView(this.localTermsTexture);
+    this.localTermsSize = [width, height];
+    this.bindGroups.clear();
+    return this.localTermsView;
+  }
+
+  private ensureNeutralLocalTermsView(): GPUTextureView {
+    if (this.neutralLocalTermsView !== null) {
+      return this.neutralLocalTermsView;
+    }
+    this.neutralLocalTermsTexture = this.device.createTexture({
+      label: "Opaque deferred/neutral local lobe RGB terms (capture-only)",
+      size: [1, 1],
+      format: "rgba32uint",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.neutralLocalTermsView = createNativeTextureView(this.neutralLocalTermsTexture);
+    return this.neutralLocalTermsView;
   }
 
   private ensureParamsBuffer(): GPUBuffer {
@@ -1909,10 +2001,12 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveLocalShadows?: boolean;
       readonly hasActiveLocalContactShadows?: boolean;
       readonly admittedLocalLightCount?: number;
+      readonly lightRevision?: number;
       readonly lightTopologyRevision?: number;
       readonly restirReset?: boolean;
       readonly frameIndex?: number;
       readonly preExposure?: number;
+      readonly preExposureBuffer?: GPUBuffer;
       readonly temporalSeedView?: GPUBuffer;
       readonly temporalIdentity?: GPUTexture;
       readonly hasCoat?: boolean;
@@ -1927,6 +2021,10 @@ export class OpaqueDeferredLightingPass {
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
     const depthView = createNativeTextureView(frame.depth);
+    const debugView = frame.hasDebugView ?? frame.profile.debugView ?? false;
+    const termsBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES;
+    const lightingTerms =
+      lightingTermsCaptureArmed() && !debugView && termsBytes <= this.device.limits.maxStorageBufferBindingSize;
     let ranLocalPass = false;
 
     // Pass 2A: Direct (N <= 2) | ReSTIR Mode A (0-B 1-Pass, !localShadows && N <= 16) | ReSTIR Mode B (2-Pass Spatiotemporal)
@@ -1939,8 +2037,9 @@ export class OpaqueDeferredLightingPass {
       const localShadows = frame.profile.localShadows && frame.hasActiveLocalShadows !== false;
       const localContactShadows =
         frame.profile.localContactShadows && frame.hasActiveLocalContactShadows !== false;
-      // Capture-only: the local pass's lighting-terms variant follows the same arm as the env-gi term buffer.
-      const localTerms = lightingTermsCaptureArmed() && !(frame.hasDebugView ?? frame.profile.debugView ?? false);
+      // Capture-only: the local pass's lighting-terms variant follows the exact same arm as the env-gi term buffer.
+      const localTerms = lightingTerms;
+      const localTermsView = localTerms ? this.ensureLocalTermsView(frame.width, frame.height) : null;
       const localProfile: OpaqueDeferredLightingDescriptorProfile =
         localShadows === frame.profile.localShadows &&
         localContactShadows === frame.profile.localContactShadows &&
@@ -1958,7 +2057,7 @@ export class OpaqueDeferredLightingPass {
         !useModeB &&
         !localShadows &&
         admitted > RESTIR_DI_DIRECT_MAX_LIGHTS &&
-        (admitted <= RESTIR_DI_MODE_A_MAX_LIGHTS || !canUseModeB);
+        admitted <= RESTIR_DI_MODE_A_MAX_LIGHTS;
 
       const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
       if (localProfile.localShadows && !useModeA) {
@@ -1975,7 +2074,7 @@ export class OpaqueDeferredLightingPass {
         this.destroyVrsBuffers();
         const compiledInit = this.ensureRestirModeBInitialSync();
         const compiledSpatial = this.ensureRestirModeBSpatialSync(localProfile);
-        const compiledDenoise = this.ensureMegaLightsDenoiseSync();
+        const compiledDenoise = this.ensureMegaLightsDenoiseSync(localTerms);
         const { historyView, intermediateView, megaDiffView, megaSpecView, resized } = this.ensureRestirReservoirs(
           frame.width,
           frame.height
@@ -1986,7 +2085,12 @@ export class OpaqueDeferredLightingPass {
           frame.restirReset === true ||
           (frame.lightTopologyRevision !== undefined &&
             frame.lightTopologyRevision !== this.restirLastTopologyRevision);
-        const preExposure = Math.min(Math.max(frame.preExposure ?? 1.0, 1e-4), 1e4);
+        const lightRevisionChanged =
+          !resetHistory &&
+          frame.lightRevision !== undefined &&
+          this.restirLastLightRevision >= 0 &&
+          frame.lightRevision !== this.restirLastLightRevision;
+        const preExposure = Math.min(Math.max(frame.preExposure ?? 1.0, 1e-6), 1e6);
         const prevPreExposure = resetHistory ? preExposure : this.restirLastPreExposure;
         const paramsBuf = this.ensureRestirParamsBuffer();
         this.restirParamsFloats[0] = preExposure;
@@ -1996,8 +2100,17 @@ export class OpaqueDeferredLightingPass {
         this.restirParamsUints[0] = resetHistory ? 1 : 0;
         this.restirParamsUints[1] = (frame.frameIndex ?? this.restirFrameCounter) >>> 0;
         this.restirParamsUints[2] = admitted >>> 0;
-        this.restirParamsUints[3] = 0;
+        this.restirParamsUints[3] = lightRevisionChanged ? 1 : 0;
         this.device.queue.writeBuffer(paramsBuf, 0, this.restirParamsData);
+        const gpuPreExpBuf =
+          frame.preExposure === undefined && frame.preExposureBuffer !== undefined
+            ? frame.preExposureBuffer
+            : null;
+        const prevPreExpBuf = gpuPreExpBuf !== null ? this.ensureRestirPrevPreExposureBuffer() : null;
+        if (gpuPreExpBuf !== null && prevPreExpBuf !== null) {
+          encoder.copyBufferToBuffer(gpuPreExpBuf, 0, paramsBuf, 0, 4);
+          encoder.copyBufferToBuffer(resetHistory ? gpuPreExpBuf : prevPreExpBuf, 0, paramsBuf, 4, 4);
+        }
 
         const initG0 = this.bindGroups.create(this.device, {
           layout: compiledInit.layouts[0]!,
@@ -2077,7 +2190,8 @@ export class OpaqueDeferredLightingPass {
             { binding: 5, resource: frame.deferredGbuf.rt2View },
             { binding: 6, resource: megaDiffView },
             { binding: 7, resource: megaSpecView },
-            { binding: 8, resource: shadingViewEntry.resource }
+            { binding: 8, resource: shadingViewEntry.resource },
+            ...(localTermsView !== null ? [{ binding: 9, resource: localTermsView }] : [])
           ]
         });
         const denoisePass = beginNativeComputePass(encoder, 374, {
@@ -2087,10 +2201,16 @@ export class OpaqueDeferredLightingPass {
         denoisePass.setBindGroup(0, denoiseG0);
         denoisePass.dispatchWorkgroups(groupsX, groupsY);
         denoisePass.end();
+        if (gpuPreExpBuf !== null && prevPreExpBuf !== null) {
+          encoder.copyBufferToBuffer(gpuPreExpBuf, 0, prevPreExpBuf, 0, 4);
+        }
 
         this.restirHistoryValid = true;
         if (frame.lightTopologyRevision !== undefined) {
           this.restirLastTopologyRevision = frame.lightTopologyRevision;
+        }
+        if (frame.lightRevision !== undefined) {
+          this.restirLastLightRevision = frame.lightRevision;
         }
         this.restirLastPreExposure = preExposure;
         this.restirFrameCounter = (this.restirFrameCounter + 1) >>> 0;
@@ -2101,7 +2221,7 @@ export class OpaqueDeferredLightingPass {
         const compiledCoarse = this.ensureRestirModeACoarseSync(localProfile);
         const compiledCoarseCoat = this.ensureRestirModeACoarseCoatSync(localProfile);
         const compiledFine = this.ensureRestirModeASync(localProfile);
-        const compiledDenoise = this.ensureMegaLightsDenoiseSync();
+        const compiledDenoise = this.ensureMegaLightsDenoiseSync(localTerms);
         const { quadBuffer, metaBuffer } = this.ensureVrsBuffers(frame.width, frame.height);
         const { megaDiffView, megaSpecView } = this.ensureMegaLightsBuffers(frame.width, frame.height);
         this.device.queue.writeBuffer(metaBuffer, 0, VRS_META_INIT);
@@ -2206,7 +2326,8 @@ export class OpaqueDeferredLightingPass {
             { binding: 5, resource: frame.deferredGbuf.rt2View },
             { binding: 6, resource: megaDiffView },
             { binding: 7, resource: megaSpecView },
-            { binding: 8, resource: shadingViewEntry.resource }
+            { binding: 8, resource: shadingViewEntry.resource },
+            ...(localTermsView !== null ? [{ binding: 9, resource: localTermsView }] : [])
           ]
         });
         const denoisePass = beginNativeComputePass(encoder, 374, {
@@ -2231,7 +2352,8 @@ export class OpaqueDeferredLightingPass {
             { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) },
             { binding: 4, resource: frame.deferredGbuf.rt1View },
             { binding: 5, resource: frame.deferredGbuf.rt2View },
-            { binding: 6, resource: frame.deferredGbuf.rt3View }
+            { binding: 6, resource: frame.deferredGbuf.rt3View },
+            ...(localTermsView !== null ? [{ binding: 7, resource: localTermsView }] : [])
           ]
         });
         const g1Entries: GPUBindGroupEntry[] = [
@@ -2328,10 +2450,6 @@ export class OpaqueDeferredLightingPass {
     const hasCoat = frame.hasCoat ?? frame.profile.hasCoat ?? true;
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const ambientFill = frame.hasAmbientFill ?? frame.profile.ambientFill ?? false;
-    const debugView = frame.hasDebugView ?? frame.profile.debugView ?? false;
-    const termsBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES;
-    const lightingTerms =
-      lightingTermsCaptureArmed() && !debugView && termsBytes <= this.device.limits.maxStorageBufferBindingSize;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       sunShadows === (frame.profile.sunShadows === true) &&
       envBendSss === (frame.profile.bendSss === true) &&
@@ -2384,8 +2502,20 @@ export class OpaqueDeferredLightingPass {
         });
       }
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
-      envG0Entries.push({ binding: OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING, resource: { buffer: this.lightingTermsBuffer } });
-    } else if (this.lightingTermsBuffer !== null) {
+      envG0Entries.push(
+        { binding: OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING, resource: { buffer: this.lightingTermsBuffer } },
+        {
+          binding: OPAQUE_DEFERRED_LOCAL_TERMS_BINDING,
+          resource: ranLocalPass
+            ? this.ensureLocalTermsView(frame.width, frame.height)
+            : this.ensureNeutralLocalTermsView()
+        }
+      );
+    } else if (
+      this.lightingTermsBuffer !== null ||
+      this.localTermsTexture !== null ||
+      this.neutralLocalTermsTexture !== null
+    ) {
       this.destroyLightingTerms();
     }
     if (reflections) {
@@ -2540,6 +2670,7 @@ export class OpaqueDeferredLightingPass {
     this.restirModeBInitialPipeline = null;
     this.restirModeBSpatialPipelines.clear();
     this.megaLightsDenoisePipeline = null;
+    this.megaLightsDenoiseTermsPipeline = null;
     this.sunShadowPipelines.clear();
     this.halfResGiPipeline = null;
     this.envPipelines.clear();
@@ -2580,8 +2711,19 @@ export class OpaqueDeferredLightingPass {
   }
 
   private destroyLightingTerms(): void {
+    const hadTextures = this.localTermsTexture !== null || this.neutralLocalTermsTexture !== null;
     this.lightingTermsBuffer?.destroy();
     this.lightingTermsBuffer = null;
     this.lightingTermsInfo = null;
+    this.localTermsTexture?.destroy();
+    this.localTermsTexture = null;
+    this.localTermsView = null;
+    this.localTermsSize = [0, 0];
+    this.neutralLocalTermsTexture?.destroy();
+    this.neutralLocalTermsTexture = null;
+    this.neutralLocalTermsView = null;
+    if (hadTextures) {
+      this.bindGroups.clear();
+    }
   }
 }

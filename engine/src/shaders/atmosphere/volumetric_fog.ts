@@ -13,7 +13,7 @@
  *   energy-conserving analytical Beer-Lambert raymarch accumulation along Z slices into the 3D Integrated Volume.
  */
 
-import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
+import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
   LIGHT_FLAG_TWO_SIDED,
@@ -176,6 +176,7 @@ ${LOCAL_LIGHT_TYPES_WGSL}`
 @group(1) @binding(5) var<storage, read> local_light_work: LocalLightData;
 @group(1) @binding(6) var<uniform> local_light_params: LocalLightParameters;
 @group(1) @binding(7) var<storage, read> local_light_lookup: array<LocalLightLookup>;
+${localLightConsumerHelpersWgsl("local_light_work", "fog_local_light")}
 
 fn fog_eval_local_light(
   tuple: u32,
@@ -190,6 +191,7 @@ fn fog_eval_local_light(
   var l_pos = vec3f(0.0);
   var l_color = vec3f(0.0);
   var l_cutoff = 0.0;
+  var l_radius = 0.0;
   var l_atten = 1.0;
   var l_min_dist2 = 0.04;
   if (kind == 0u) {
@@ -197,15 +199,19 @@ fn fog_eval_local_light(
     l_pos = l.position;
     l_color = l.color;
     l_cutoff = l.distance;
+    l_radius = max(l.radius, 0.0);
+    l_min_dist2 = max(0.04, l_radius * l_radius);
   } else if (kind == 1u) {
     let l = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
     l_pos = l.position;
     l_color = l.color;
     l_cutoff = l.distance;
+    l_radius = max(l.radius, 0.0);
+    l_min_dist2 = max(0.04, l_radius * l_radius);
     let to_sample = sample_world - l_pos;
     let d_len = max(length(to_sample), 1e-4);
     let cos_spot = dot(to_sample / d_len, normalize(l.direction));
-    l_atten = smoothstep(l.coneCos, l.penumbraCos, cos_spot);
+    l_atten = light_get_spot_attenuation(l.coneCos, l.penumbraCos, cos_spot);
   } else {
     let l = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
     let to_sample = sample_world - l.position;
@@ -226,7 +232,9 @@ fn fog_eval_local_light(
   }
   let delta = l_pos - sample_world;
   let dist2 = dot(delta, delta);
-  if (l_cutoff > 0.0 && l_cutoff < 1e18 && dist2 >= l_cutoff * l_cutoff) {
+  let has_cutoff = l_cutoff > 0.0 && l_cutoff < 1e18;
+  let bound = l_radius + l_cutoff;
+  if (has_cutoff && dist2 >= bound * bound) {
     return vec3f(0.0);
   }
   if (l_atten <= 1e-5) {
@@ -235,8 +243,9 @@ fn fog_eval_local_light(
   let dist = sqrt(max(dist2, 1e-4));
   let l_dir_to = delta / dist;
   var range_window = 1.0;
-  if (l_cutoff > 0.0 && l_cutoff < 1e18) {
-    let ratio = dist / l_cutoff;
+  if (has_cutoff) {
+    let surface_dist = max(0.0, dist - l_radius);
+    let ratio = surface_dist / l_cutoff;
     let r2 = ratio * ratio;
     let w = max(1.0 - r2 * r2, 0.0);
     range_window = w * w;
@@ -587,32 +596,43 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       withLocalLights
         ? `if ((fog.control_and_counts.x & FOG_FLAG_LOCAL_LIGHTS_BIT) != 0u) {
-      let z0_d = fog_froxel_slice_to_depth(f32(id.z) / dims_f.z, near_m, far_m);
-      let z1_d = fog_froxel_slice_to_depth(f32(id.z + 1u) / dims_f.z, near_m, far_m);
-      let froxel_dz = max(z1_d - z0_d, 0.05);
-      if (local_light_work.mode == 2u) {
-        let view_depth = max(-(local_light_params.view * vec4f(sample_world, 1.0)).z, local_light_params.depth.x);
-        let pixel = min(
-          vec2u(jittered_uv * vec2f(local_light_params.grid.xy)),
-          max(local_light_params.grid.xy, vec2u(1u)) - vec2u(1u)
-        );
-        let cluster_idx = local_light_cluster(pixel, view_depth, local_light_params);
-        if (cluster_idx < arrayLength(&local_light_lookup)) {
-          let range = local_light_lookup[cluster_idx];
-          for (var li = 0u; li < range.count; li++) {
-            let tuple = local_light_work.ids[local_light_work.indices_offset + range.offset + li];
-            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
+      let abi_ok =
+        local_light_work.abi == 1u &&
+        local_light_work.epoch == local_light_params.context.x &&
+        local_light_work.frame == local_light_params.context.y &&
+        local_light_work.publication == local_light_params.context.z &&
+        local_light_work.admitted == local_light_params.context.w &&
+        (local_light_work.flags & 12u) == 0u;
+      if (abi_ok) {
+        let z0_d = fog_froxel_slice_to_depth(f32(id.z) / dims_f.z, near_m, far_m);
+        let z1_d = fog_froxel_slice_to_depth(f32(id.z + 1u) / dims_f.z, near_m, far_m);
+        let froxel_dz = max(z1_d - z0_d, 0.05);
+        var range = LocalLightLookup(0u, 0u);
+        if (local_light_work.mode == 2u) {
+          let view_depth = max(-(local_light_params.view * vec4f(sample_world, 1.0)).z, local_light_params.depth.x);
+          let pixel = min(
+            vec2u(jittered_uv * vec2f(local_light_params.grid.xy)),
+            max(local_light_params.grid.xy, vec2u(1u)) - vec2u(1u)
+          );
+          let cluster_idx = local_light_cluster(pixel, view_depth, local_light_params);
+          if (cluster_idx < arrayLength(&local_light_lookup)) {
+            range = local_light_lookup[cluster_idx];
           }
         }
-        for (var gi = 0u; gi < local_light_work.global_count; gi++) {
-          let tuple = local_light_work.ids[local_light_work.global_offset + gi];
-          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
-        }
-      } else if (local_light_work.mode == 1u) {
-        let light_count = min(local_light_work.admitted, fog.control_and_counts.w);
+        let raw_count = fog_local_light_receiver_count(range.count);
+        let light_count = select(raw_count, min(raw_count, fog.control_and_counts.w), local_light_work.mode == 1u && fog.control_and_counts.w > 0u);
         for (var li = 0u; li < light_count; li++) {
-          let tuple = local_light_work.ids[local_light_work.all_offset + li];
-          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
+          let tuple = fog_local_light_receiver_tuple(li, range.offset, range.count);
+          var dup = false;
+          for (var k = 0u; k < li; k++) {
+            if (fog_local_light_receiver_tuple(k, range.offset, range.count) == tuple) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
+          }
         }
       }
     }`

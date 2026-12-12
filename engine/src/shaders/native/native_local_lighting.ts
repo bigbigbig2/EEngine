@@ -7,7 +7,7 @@ import {
   RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../../gpu/LightDatabase.js";
-import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
+import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import { ltcGgxWgsl } from "../ltc_ggx.js";
 import {
@@ -298,24 +298,23 @@ fn shade_standard_material_direct(
   }
   var ltc_ctx: LtcPixelContext;
   ltc_ctx.flags_coat_f = 0u;
-  var list_off0 = 0u;
-  var list_cnt0 = 0u;
-  var list_off1 = 0u;
-  var list_cnt1 = 0u;
-  if (local_data.mode == 1u) {
-    list_off0 = local_data.all_offset;
-    list_cnt0 = local_data.admitted;
-  } else if (local_data.mode == 2u) {
-    let range = ${lookup};
-    list_off0 = local_data.indices_offset + range.offset;
-    list_cnt0 = range.count;
-    list_off1 = local_data.global_offset;
-    list_cnt1 = local_data.global_count;
+  var range = LocalLightLookup(0u, 0u);
+  if (local_data.mode == 2u) {
+    range = ${lookup};
   }
-  let total_local = list_cnt0 + list_cnt1;
+  let total_local = local_light_receiver_count(range.count);
   for (var i = 0u; i < total_local; i++) {
-    let idx = select(list_off1 + (i - list_cnt0), list_off0 + i, i < list_cnt0);
-    native_local_accumulate(local_data.ids[idx], pixel_u, dims, reverse_z, rt2, world_pos, mapped_normal, view_dir, &occ_ready, &occ_packed, &ltc_ctx, &reflected);
+    let tuple = local_light_receiver_tuple(i, range.offset, range.count);
+    var dup = false;
+    for (var k = 0u; k < i; k++) {
+      if (local_light_receiver_tuple(k, range.offset, range.count) == tuple) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      native_local_accumulate(tuple, pixel_u, dims, reverse_z, rt2, world_pos, mapped_normal, view_dir, &occ_ready, &occ_packed, &ltc_ctx, &reflected);
+    }
   }
   return reflected.diffuse + reflected.specular;
 }`
@@ -469,24 +468,23 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
   ltc_ctx.flags_coat_f = 0u;
   // Single native_local_accumulate call site across mode 1 (all) and mode 2 (cluster + global)
   // prevents 3x inlining of Local VSM + LTC inside deferred_local_direct.
-  var list_off0 = 0u;
-  var list_cnt0 = 0u;
-  var list_off1 = 0u;
-  var list_cnt1 = 0u;
-  if (local_data.mode == 1u) {
-    list_off0 = local_data.all_offset;
-    list_cnt0 = local_data.admitted;
-  } else if (local_data.mode == 2u) {
-    let range = ${lookup};
-    list_off0 = local_data.indices_offset + range.offset;
-    list_cnt0 = range.count;
-    list_off1 = local_data.global_offset;
-    list_cnt1 = local_data.global_count;
+  var range = LocalLightLookup(0u, 0u);
+  if (local_data.mode == 2u) {
+    range = ${lookup};
   }
-  let total_local = list_cnt0 + list_cnt1;
+  let total_local = local_light_receiver_count(range.count);
   for (var i = 0u; i < total_local; i++) {
-    let idx = select(list_off1 + (i - list_cnt0), list_off0 + i, i < list_cnt0);
-    native_local_accumulate(local_data.ids[idx], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
+    let tuple = local_light_receiver_tuple(i, range.offset, range.count);
+    var dup = false;
+    for (var k = 0u; k < i; k++) {
+      if (local_light_receiver_tuple(k, range.offset, range.count) == tuple) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      native_local_accumulate(tuple, geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
+    }
   }
   // Direct-only diagnostics exclude emission without subtractive cancellation.
   let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);
@@ -498,6 +496,7 @@ ${LOCAL_LIGHT_TYPES_WGSL}
 @group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
 ${lookupDeclaration}
 @group(1) @binding(3) var<storage, read> local_data: LocalLightData;
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 `,
     source: /* wgsl */ `
 const PI: f32 = 3.1415926535897932384626433832795;

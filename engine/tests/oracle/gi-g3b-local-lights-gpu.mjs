@@ -209,6 +209,33 @@ export async function runGiG3bLocalLightsGpu() {
     await device.queue.onSubmittedWorkDone();
     const farSample = await readProbeAvgLuminance(device, renderer, scene, canvas);
 
+    // Card B B3: 33 overlapping point lights in the same coarse page where 32 higher-importance lights
+    // sit outside an opaque baffle box (occluded from the room) while the 33rd lowest-importance light
+    // (displaced out of Top-32 into tailPool!) sits inside the room near the bounce wall -> must light back wall!
+    scene.remove(point);
+    const outerBaffle = boxMesh(geometry, matte([0.02, 0.02, 0.02]), [DRIFT_X + 2.4, -0.5, -2.0], [DRIFT_X + 2.7, 3.2, 2.0]);
+    scene.add(outerBaffle);
+    const overflowLights = [];
+    for (let i = 0; i < 32; i++) {
+      const dummy = new PointLight();
+      dummy.color = new Color(1.0, 1.0, 1.0);
+      dummy.intensity = 120.0 + i; // higher importance -> occupies all 32 Top-K slots of the coarse page!
+      dummy.distance = 3.2;
+      dummy.position.set(DRIFT_X + 2.95, 1.4, ((i % 8) - 3.5) * 0.15);
+      scene.add(dummy);
+      overflowLights.push(dummy);
+    }
+    const tailHero = new PointLight();
+    tailHero.color = new Color(1.0, 0.85, 0.65);
+    tailHero.intensity = 65.0; // lowest importance (#33) -> placed in overflow tailPool!
+    tailHero.distance = 3.0;
+    tailHero.position.set(DRIFT_X + 1.0, 1.4, 0.0);
+    scene.add(tailHero);
+    await renderer.prepare(scene);
+    for (let i = 0; i < 75; i++) await stepFrame();
+    await device.queue.onSubmittedWorkDone();
+    const tailSample = await readProbeAvgLuminance(device, renderer, scene, canvas);
+
     const checks = {
       lightGridPopulated: (onSample.state.lightGrid?.lightCount ?? 0) >= 1,
       zeroPageOverflows: (onSample.state.lightGrid?.pageOverflows ?? -1) === 0,
@@ -216,7 +243,12 @@ export async function runGiG3bLocalLightsGpu() {
       zeroFullClearsOnLightMove: afterMove.changeCounters.clears === clears0,
       farDrift200mLightGridPopulated: (farSample.state.lightGrid?.lightCount ?? 0) >= 1,
       farDrift200mLumNonZero: farSample.lum > 0.001,
-      worldReady: afterMove.worldReady === true && farSample.state.worldReady === true,
+      overflow33TailRecorded:
+        (tailSample.state.lightGrid?.lightCount ?? 0) === 33 &&
+        (tailSample.state.lightGrid?.tailPoolWords ?? 0) >= 1 &&
+        tailSample.state.lightGrid?.compensatedImportance === tailSample.state.lightGrid?.displacedImportance,
+      overflow33TailLumNonZero: tailSample.lum > 0.001,
+      worldReady: afterMove.worldReady === true && farSample.state.worldReady === true && tailSample.state.worldReady === true,
       zeroGpuErrors: errors.length === 0,
     };
 

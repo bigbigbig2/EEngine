@@ -59,16 +59,19 @@ verifies:
 
 ## 1. 当前状态与执行顺序
 
-**R0b 已闭合，共同验收基线已冻结；当前由三个 Worktree 按 [§1.2](#12-r0b-后的三个工作树) 从同一验收提交并行推进 B、C、D。** 接手只需读本节、对应施工卡和[验证入口](../VALIDATION.md)，旧实验按需查证。
+**R0b 与 B 已闭合；当前按用户确定的单工作树、单卡串行顺序在 `master` 上推进 C（随后 D / TSR-a / E）。** 接手只需读本节、对应施工卡和[验证入口](../VALIDATION.md)，旧实验按需查证。
 
 | 进度 | 已有证据 | 下一责任与边界 |
 |---|---|---|
 | A 已按测量范围交付 | A1 `a7ad98eb` 集合与判定，A2 `c1cb4c06` 采集，A3 `bb1fd764` 参考与成本。见[适用域](#资格与适用域) | Q8–Q11 仍有限制。T2 重访失败交 C，P4 归属与峰值交 D。动态表的 PASS 表示有测量证据，画质另判 |
 | R0a 已提交 | `941c5e28` 统一观看条件 Q13、判定档配置、局部/HDR 报告与计时检查 | Q15 仅作报告，深度、法线、实例边缘及局部双种子地板仍缺证。旧 128 spp 只供定位 |
 | **R0b 已闭合** | `--ready-only` 首帧与清理实机通过；`Q14` 判定档 `hall,floor` 双种子基线、门禁单位参考地板（`t1-judge-floor.py`）与 `hall` 合并反弹上限（无截断）已落盘；`Q16` 热会话 L1 代码与负控单测就位；`Q17` 锁频支持结论、逐段时钟防掩盖与 `32 ns` tick GCD 已实机闭合（见[§2.9 闭合记录](#29-r0--b-前置对标补强)） | 引擎 FLIP（`~0.20` vs 参考对地板 `~0.10`）、最差 ROI 与暗部 EV 漏光高出地板 `2–3×`，原样交 B/E；`1024 spp` 不降噪开焦散对 `9.5 JOD / 0.05 FLIP` 终局门禁不可分辨（`seedPair` JOD `7.025/7.069`），限制适用域并交 E/J 通过双种子线性均值/增 spp 或 `--no-caustics` 分解升级；`Q16` 实机认证挂 C/D 启用热会话前；`Q17` 完整 ABBA 随 D 首次判 `netWin` 执行 |
-| **B/C/D 并行启动** | [工作树分工与共享文件](#12-r0b-后的三个工作树) · [首轮任务](#3-基线修复与原路线承接) | 从本 R0b 验收 SHA 统一建三棵工作树并行开工。E 还需 B、C、M4，F 还需相关 D/E 结果 |
+| **B 已闭合，C 接棒（单工作树串行）** | B1 局部光基址/跨切片/全消费者接收集合统一、B2 `C4` 分层无偏概率与双瓣目标/控制变量镜面残差/存活校验/RGB 三项分瓣闭合（`terms-check` 3 机位 + 4 负控全绿，`wgsl-identity` 0 Pass / 0 B）、B3 `GiLightGrid` 无截断全量上传 + Top-32/64 与页尾池两层无偏 RIS 全部实机通过（见[§3 B 闭合记录](#b--让每个光源可达并可计量)）；`hall,floor` 对 R0b `seed 0` FLIP 分别降至 `0.1892 / 0.1966`（`<0.1` 升至 `22.64% / 15.41%`） | 下一步串行进入 **C**（GI 查询、表面缓存哈希/脏集合、T2 重访复现性与 `floor` 尾窗漂移），随后推进 **D / TSR-a / E** |
+| **TSR-a 与 D 并行（3 牵头）** | [时域重建设计](eengine-temporal-reconstruction-2026-12.md)：按源码推算，0.67 在 hall 上理想可省约 9.8 ms（D/H 去浪费后约 7.6 ms）；提案的 R1 主因被推翻，推断主因依次为细线被运动包围盒裁掉、仅超分开启的 RCAS、光泽反应性下限、历史重复重采样 | [TSR-a](#tsr-a--超分测量与重建选型)：扩展解析矩阵测超分、三臂同场、逐机制单变量选型，退出时冻结内部分辨率链交 D/H；最终重建与默认 renderScale 留在 I 卡的 TSR-b |
 
 **交接规则。** 本节维护进度和下一步，[资格矩阵](#a-的三段提交与资格矩阵)限定测量能支持哪些结论。§2.6–2.8 是 A 的历史记录。新发现直接记到最先能修复它的生产模块，避免在 R0 前置范围内累计后续专项。实测与原始收据分别归[统一账本](../performance/README.md)和 `.local/`。
+
+**物理判定分辨率（2026-12-13 定）。** B–H 各卡的物理判定一律在 renderScale 1.0 下做。默认 0.67 的工具（如 `video-parity`）在这些卡里显式传 1.0，或把 0.67 的结果只记在 `E−U` 一层，由 TSR-a/TSR-b 负责。否则运动包围盒、超分锐化与反应性下限造成的损失会被误归到其他模块（[设计 §3](eengine-temporal-reconstruction-2026-12.md)）。
 
 **接入基线。** `1d9f44da` 已包含 `a3cfe994` 的 Roofline 工具和 M8 的部分 VSM/资产修改，真实长尾由 D 复核。`018eff6b` 保存 M4 反射在途实现，S2、主厅、分项和性能仍待复验。接手时记录 HEAD、受影响文件实际内容、生成 WGSL 与产物指纹。A 的采集路径与普通生产路径分别记录身份。缺少合格速度、亮度、计时或内存信号时，涉及该信号的决策保留待验证。文中 `文件:行` 以 `eca9daa3` 为准，落笔前按符号复核，失配的行号不作为证据。
 
@@ -79,6 +82,7 @@ verifies:
 | B | 直接光与 GI 光列表的完整性 | R0b 共同基线、A 的分项和集合校验 | 错误光源集合会污染所有采样与阴影对比 | 光 ID、概率、分项及多灯可见性基线可信 |
 | C | GI 查询、缓存、动态失效与恢复 | R0b 共同基线、A 的版本、计数和动态对照 | 先排除复位、地址、状态和容量导致的表观噪声 | 有效域、缺失原因、恢复与事务生命周期可追踪 |
 | D | 工作集准入、流送、PSO 与长尾 | R0b 共同基线、A 的关闭态筛查。D 建完整分配账，B/C 提供最终压力输入 | 新索引、材质产品和历史都依赖可用峰值 | 两档可准入规模、资源与编译增量有证据 |
+| TSR-a | 超分测量与重建选型 | R0b 共同基线；与 D 并行，不依赖 B/C/E/F/H | 0.67 是全引擎最大的单项性能杠杆，内部分辨率链决定 D 的 Roofline 下限与 H 的 SSSR 设计 | 机制选型门 G-SR0 的数据、冻结的重建方案与内部分辨率链 |
 | E | 主次命中 BSDF、环境与估计器 | A、B、C、稳定的 M4 对照 | 材质、入射和重建的误差可分别归属 | 同输入的主次命中、环境与逐瓣误差可判定 |
 | F | 动态近场与局部阴影，完成 M3b 范围 | M4 及下表列出的 A–E 相关输入 | 确认哪些误差来自几何，哪些来自缓存、滤波或阴影页 | 六类动态判例闭合后才有 V3 资格 |
 | V3 | 原路线中期集成验收 | M4、M3b、相关测量资格 | 在大规模换表示前冻结可工作的真值与性能基线 | 失败项回到责任模块，复核合格再切换下游 |
@@ -94,6 +98,9 @@ flowchart LR
     R0b --> B[光源集合]
     R0b --> C[查询与失效]
     R0b --> D[工作集和生命周期]
+    R0b --> TSRa[TSR-a 超分测量与重建选型]
+    TSRa -->|内部分辨率链| D
+    TSRa -.->|SSSR 分辨率与反应性| H
     B -.->|真实光列表压力| D
     C -.->|查询高水位| D
     B --> E[BSDF 与估计器]
@@ -145,7 +152,7 @@ R0b 负责人将验收提交、构建与输入指纹、判定档参考目录、�
 |---|---|---|
 | 1 · 光照与材质 `refactor/lighting` | `render/lighting/`、`GiLightGrid.ts`、`GiHitMaterial.ts`、`shaders/gi/gi_hit_material.ts`、`shaders/opaque_deferred_lighting.ts`、`render/reflections/`、`shaders/sssr/`。负责局部阴影可见性、环境光学及透明求值 | 稳定光源集合、单位、逐瓣贡献与 PDF、材质本征值、透射和置信度。附解析或 Cycles 误差和实际成本 |
 | 2 · 几何与查询 `refactor/geometry` | `render/gi/` 与 `shaders/gi/` 中其余查询、缓存、屏幕探针和调度，`ViewGeometryExecution.ts`、`ShadowGeometryWork.ts`、可见性、植被与几何烘焙 | 表面与命中身份、姿态、覆盖、有效域、距离、属性及未解析原因。附 T0、动态首帧、缓存与查询成本 |
-| 3 · 执行与重建 `refactor/runtime` | `ResourceAccounting.ts`、VG/VT 驻留、流送、PSO、FrameGraph、`TemporalFabric.ts`、`FinalPixelAbi.ts`、`NativeTaaRuntime.ts` | 分配与退休、设备准入、工作量与计时归属、运动输入和最终重建。附资源峰值、P1–P4、动态画质回归 |
+| 3 · 执行与重建 `refactor/runtime` | `ResourceAccounting.ts`、VG/VT 驻留、流送、PSO、FrameGraph、`TemporalFabric.ts`、`FinalPixelAbi.ts`、`NativeTaaRuntime.ts`；与 D 并行负责 [TSR-a](#tsr-a--超分测量与重建选型) | 分配与退休、设备准入、工作量与计时归属、运动输入和最终重建。附资源峰值、P1–P4、动态画质回归；TSR-a 退出时交冻结的内部分辨率链 |
 
 **文件归属按产品确定。** 1 写 `OpaqueDeferredLightingPass.ts`、`NativeTransparency.ts` 和 `native_transparency.ts`。2 写 `GiRenderer.ts`、`GiSurfaceCache.ts`、`gi_surface_cache.ts`、`GiSceneMaterials.ts` 和几何可见性 ABI。3 统一写 `RendererCore.ts`、`FrameCoordinator.ts`、`FrameProgramLowering.ts`、`FrameProducts.ts` 与 `GraphicsContext.ts` 的跨模块接线。`NativeSurface.ts`、`NativeExecutionBins.ts` 由 3 管资源和执行，1 管 `native_surface.ts`、`native_packet_visibility.ts` 的材质与像素求值，2 提供 winner、primitive 和导数对照。跨域改动先交输入输出样例和失败语义，同一文件同一轮只由一人落笔。文件转交随共同基线更新，禁止三份不同布局同时进入生产。
 
@@ -653,6 +660,13 @@ H 和 I 各有两个相互衔接的交付点。**生产顺序为 G → H 的 M5 
 
 依据 `engine/tests/unit/restir-di-abi.test.mjs`、`engine/tests/oracle/restir-di-parity-gpu.mjs`、`engine/tests/oracle/gi-g3b-local-lights-gpu.mjs` 补上述反例。退出要求候选与解析枚举一致、无丢失或重复贡献、分项正确、动态响应和 P1/P2 成本均入账。若仅更正地址仍有偏差，保留该证据并转概率层；不能从一个像素亮度推导整套替代方案。
 
+**B 闭合记录（2026-12-12）。**
+
+- **B1 地址不变量与跨消费者接收集合统一。** 在 `GpuLocalLightWorkAbi.ts` 提取共享 WGSL 基址与切片 helper（`local_light_work_global_tuple_base`、`local_light_work_cluster_tuple_base`、`local_light_work_z_slice`），修复 `opaque_deferred_lighting.ts` Mode B tile-gather 漏加 `local_data.indices_offset` 误读 `[0..global_count)` 的越界错位，并将 `wg_slice_mask` 改为精确 24-bit 跨切片并集 + tuple 去重；修复 `OpaqueDeferredLightingPass.ts` 在 `!canUseModeB && admitted > 16` 时清零 `localLightCount` 的断流缺陷（回退至完整 `mode = 1` 集群直算）；将 `native_transparency.ts` 前 16 截断升级为 `S = min(k_pix, 16)` 无偏分层采样并接入 `abi_ok` 守卫，同步对齐 `volumetric_fog.ts`（`abi_ok`、`l_radius + l_cutoff` 有效半径与聚光锥角裁剪）。`local-light-work-gpu.mjs`（补齐 `count = 65` 与空帧 Reverse-Z `depthClearValue = 0`）实机全绿。
+- **B2 `C4` 分层概率、双瓣目标、复用消融与 RGB 分瓣写者。** `restir_di.ts` 与 Mode A 溢出域统一实现 `S = min(K, 32)` 半开区间分层 `[floor(sK/S), floor((s+1)K/S))`、拒绝采样 `(0u - n_s) % n_s`、无偏 `W = sum(n_s * phat) / phat_sel`（移除 `K * 2.5` 有偏截断）；Pass 2A-1 在 0 额外 G-Buffer 读取下改用 `diffuse + view-reflection GGX` 双瓣 `phat`；Mode A/B 镜面残差升级为控制变量 `det(Y) + W * (1 - det(Y))`（消除 Top-2/3 之外 100% 镜面丢失）；补齐 `GPUDatabase` 页表/位图 `restir_light_tuple_is_live` 存活校验、`lightingLightRevision` 暗室唤醒与删灯拒绝、与阴影结果无关的历史 `M` 更新（消除阴影边界 `+15%..+200%` 增亮偏置）及 GPU 侧 `[Pcur, Pprev]` 预曝光尺度比。Capture 武装时扩展 15-word（`60 B/px`）写入真实 RGB `term_local_diff`、`term_local_spec`、`term_ambient_fill`，`term-attribution.mjs` 闭合 B 名下 3 项 `PENDING`（剩余 6 项归 E/H/I），`EcpAuditReadback.ts` 改为 `<= 16 MiB` 条带流式读回。`restir-di-parity-gpu.mjs`（含 65 灯第 52 项 `offset = 130` 宽 2/宽 3 互换误差 `0.034%` 与 8 镜面灯残差 `0.004%`）、`terms-check.mjs`（3 机位 `badPixels = 0` + 4 项负控含等亮度色交换 `swapLocalIsoLuma` 全触发）与 `wgsl-identity.mjs`（未武装 143 模块 / 98 纹理 / 531 缓冲 0 额外开销）全部通过。
+- **B3 `GiLightGrid` 全量可达与两层无偏 RIS。** `GiLightGrid.ts`、`GiRenderer.ts` 与 `gi_surface_cache.ts` 取消 `1024` 灯硬截断（动态扩容 + fence 安全回收），粗页相交改为 `range + radius`，保留每页 Top-32 / 全局 Top-64 加速层并将溢出灯写入 `pageTailMeta + tailPool`，在着色器执行 `3` Top-K + `1` Tail 两层无偏 RIS，同时记录 `displacedImportance` / `compensatedImportance` 审计指标。单测 `gi-g3-light-grid.test.mjs`（31/32/33 同页、63/64/65 全局、1050 扩容）与实机 `gi-g3b-local-lights-gpu.mjs`（含 33 灯外挡板遮挡 Top-32 仅第 33 盏尾池灯照亮房间）全绿。
+- **R0b 基线同条件复验（`renderScale: 1.0`，`seed 0`，`compare-20261212-190437` vs `compare-20261212-142243`）。** `hall` FLIP `0.1968 -> 0.1892`（`< 0.1` `19.24% -> 22.64%`，最差 64 px ROI `0.7163 -> 0.7035`，HDR-FLIP `0.4043 -> 0.3935`，PU21 `27.887 -> 27.959 dB`，线性亮度比 `0.813 -> 0.840`，EV `-2..+1` 负偏收敛 `5–9 pp`，JOD `6.891 -> 6.876` 处双种子噪点顶内）；`floor` JOD `7.060 -> 7.068`、FLIP `0.2006 -> 0.1966`（`< 0.1` `14.10% -> 15.41%`，最差 ROI `0.5947 -> 0.5828`，HDR-FLIP `0.3675 -> 0.3622`，PU21 `29.151 -> 29.202 dB`，EV `-3` 偏差 `-0.0334 -> -0.0016`）。暗部 EV `-6..-4` 漏光（归 C/F 近场遮蔽与缓存厚度）及 `floor` 360 帧尾窗漂移 `1.0453`（归 C）按职责移交后续卡。
+
 ### C · 修复缓存可达性、失效与容量恢复
 
 | 顺序 | 最小反例 | 必须保持的结果与消费者 |
@@ -700,6 +714,21 @@ M4 沿用原有 `t1-specular` 和 `t1-specular-floor` 两位姿、主厅与六�
 
 最后组合 `shutterAuto + movingBox + alcoveLightOrbit`，复核无预热运动、静态和快速切镜。按原 V3 的 gi-lab 缺陷台账、S3–S5、六机位、动态组合与性能同账做一次集中验收，保留用户目视环节。A–F 的内部检查均不能代替 V3。暂停的几何专项仅复用反例，跨模块扩展按根规则确认。
 
+### TSR-a · 超分测量与重建选型
+
+**3 牵头，与 D 并行，不依赖 B/C/E/F/H。** 设计与源码推算见[时域重建设计](eengine-temporal-reconstruction-2026-12.md)。目标是 1080p、0.67 内部分辨率下静止与运动的清晰度、细线和稳定性不劣于原生 1.0 + TAA。主线为路线 C（保留 Native TSR 两遍骨架，按数据移植 FSR 3.1 机制，FSR3 同场作对照与保底），C′ 混合分辨率作候选；神经超分在 1650 Ti 上只研究，动态分辨率排除。
+
+| 步骤 | 内容 | 层级 | 退出证据 |
+|---|---|---|---|
+| a0 读码与小修 | 复核设计 §2 的事实；抖动序列 `trunc` 改 `ceil`（0.67 → 18 相）；更正 Bistro 注释与 `balanced` 预设说明 | L0 | 点名单测 |
+| a1 T-SR0 | 扩展 `final-pixel-temporal-matrix-gpu.mjs`：内部 1.0/0.77/0.67/0.58 → 1080p 输出、生产抖动相数；原生 TAA、0.67 Native TSR、0.67 FSR3 三臂同场；补平移、急甩、去遮挡、0.5/1/1.5 px 细线、运动斜边、阶跃亮度族；两边锐化同口径 | L0 代码 + L1 | FSR3 臂复现原结果；去历史、加 1 帧延迟、加锐化三项负控被对应指标检出 |
+| a2 基线读数 | 三臂全族读数；逐条证实或否决设计 §3.1–3.5 的推断信号（如 1 px 细线约每 3 帧丢一次） | L1 | 每条推断的结论写回设计 |
+| a3 机制实验 | M1 历史有效性由重投影置信度决定（原生共用）、M2 细特征锁、M3 亮度不稳定、M4 运动裁剪只用方差椭球、M5 历史重采样核、M6 RCAS 同口径标定、M7 超原生 MIP 偏置；逐个单变量，附 ABBA 成本 | 每项一次 L1 | 每个机制过 G-SR0 或否决，附数据 |
+| a4 T-SR1 | 原生 1.0、关 TAA 混合与摊销、冻结世界累积 16–64 抖动样本；`pg-seed-gi-lab` 运动位姿与 Bistro 的首轮 `E(0.67)−U` 对 `E(1.0)−U` | L2 后台 | 初步读数，不作采用判定 |
+| a5 选型 | 冻结重建方案与内部分辨率链（SSSR rate、GI 探针 tile、透明、几何 LOD 解耦） | — | 写入本节与设计 §6，交 D 与 H |
+
+**门禁 G-SR0。** 每个机制在细线保持、运动 MTF50、运动补偿闪烁、拖尾长度、去遮挡恢复帧数上逐项不劣于原生 TAA 与 FSR3 臂，能量偏差不超过原生。提交：TSR-a1（a0–a2，测量与基线，不改生产画面），TSR-a2（a3、a5，生产重建改动并删除旧路径）。a4 在 a2 期间后台产出。
+
 ## 4. 高风险路线的最小证伪实验
 
 每行设计为具备依赖后约 1–2 个工程日内可给出第一项否决证据的独立实验，完整生产迁移另计。先固定单变量和最小输入，能在 L0 判错时停止向 GPU 升级。表中零错址、零越界、集合相等和守恒属于正确性要求。新性能阈值只作候选选型依据，未经确认不写入正式验收参数。
@@ -716,7 +745,7 @@ M4 沿用原有 `t1-specular` 和 `t1-specular-floor` 两位姿、主厅与六�
 | 阴影与多灯，B/F | 固定接收区域，扫 8/9/16/17/64/65/128 和更大光集。分别改变是否投影、半影、可见列表与隐藏强光，测事件首帧 | 强光入选概率为零、不同接收点错误共享阴影、缺页当空或区域偏差不收敛即停。确定性/VSM 作对照 |
 | 缓存与级联，C/E | 封闭漫反射盒、拐角发光体、交错薄墙。固定同一命中流，对比哈希、分跳更新与稀疏级联 | 能量与可用方向相关、稳态随噪声漂移、屏外反弹视角依赖或显存超准入则缩小适用域 |
 | 介质与透明，A/E | 固定均匀雾的两段解析结果，再用同一异质网格、移动云影、室内局部灯、玻璃板/球与 TIR | 平移相机改变固定世界光段、段乘积不闭合、实体出口错误或覆盖层重复即停。优先修路径定义 |
-| 时域与超分，A/E | 解析细线、正弦与阶跃，Native 原生与 0.67/0.77、独立 FSR3 对照，同一外部参考。逐项改拒绝、历史长度、重建核和锐化 | 靠模糊降闪、亮度偏移、拖尾加长或透明层漏测均不具备选型资格。神经重建需独立训练集与成本证据 |
+| 时域与超分，TSR-a | 解析细线（0.5/1/1.5 px）、西门子星、正弦、运动斜边与阶跃；内部 1.0/0.77/0.67/0.58，生产抖动相数；原生 TAA、0.67 Native TSR、0.67 FSR 3.1 三臂同场，两边锐化同口径。机制 M1–M7 逐项单变量 | 任一 G-SR0 指标劣于原生 TAA 或 FSR3 臂即否决该机制。靠模糊降闪、亮度偏移、拖尾加长或透明层漏测均不具备选型资格。神经重建需独立训练集与成本证据 |
 | 资源与执行，A/D | 零请求、半命中、全命中，冷热 PSO、VG 发布撞上 VSM、VT 父页保活、关闭再开、损失设备和迟到 promise | 重复计账、物理峰值未回收、锁死、丢需求或 P99/Max 成本转移即停。保留最后可复现构建与失败输入 |
 
 **六类射线单独记账。** 短程 opaque any-hit、短程 MASK any-hit、相干镜面 closest-hit、中粗糙镜面、非相干漫射、动态 TLAS 更新后的混合查询。逐类记录请求数、真正进入后端的条数、命中/逃逸/未解析、步数分布、补查、排序、属性、光照和重建。TLAS 构建单列。对某类有 N 条后端请求，若基线可替代时间为 `Tbase`，候选固定成本及其他增量为 `Tother`，所需 `R>N/(Tbase−Tother)`。分母非正可直接否决该优化路径。画质新增项单独核算 ADD 与物理下界，不以降质凑吞吐。
@@ -739,14 +768,14 @@ M4 沿用原有 `t1-specular` 和 `t1-specular-floor` 两位姿、主厅与六�
 
 先完成环境与介质段接口、光源和云影一致性，再接 OIT、Separate Translucency、实体折射和世界天气场。为 M6 补齐真实 Blender 体积输入、颜色消光、坐标与密度采样自对照，验证相同网格和介质单位。单层、嵌套、屏外和遮挡恢复分别计账。复查屏幕光束与 Froxel 重叠贡献。云形或水洼位置变化与光传输误差独立评价。
 
-最后由实际生产 Native TSR 消费共同运动、事件、分瓣置信度与透明响应。T-SR0 用解析目标，T-SR1 用同仿真、独立抖动的引擎超采样，T-SR2 用独立算法作行业参照。分别测动态清晰度、JOD、逐帧 FLIP、MTF、能量和拖尾，再与 Cycles 视频核对。单个场景中的锐化或去噪结果不能决定默认 renderScale。
+**TSR-b（最终重建）。** 在 TSR-a 冻结的重建方案上，由实际生产 Native TSR 消费共同运动、事件、分瓣置信度与透明响应：接 M7 的虚像运动与反射置信度、M6 的透明响应；光泽反应性改为由上游方差推导（需 H 的 SSSR 降噪输出方差）；独立透明进入累积或独立累积；按 T-SR1 联合 MTF 与闪烁标定 RCAS 与 MIP 偏置；跑 T-SR2 行业参照（XeSS DP4a 两档设备、DLSS 仅 2060 SUPER，只作排名）；两档设备上执行采用门 G-SR1（`E(0.67)−U` 相对 `E(1.0)−U` 非劣效，去遮挡带单列），据此决定默认 renderScale 与 `balanced` 预设（几何 LOD 与分辨率解耦）。单个场景中的锐化或去噪结果不能决定默认 renderScale。若仅去遮挡带不过，按根规则交用户决定取舍。设计见[时域重建设计 §7.2](eengine-temporal-reconstruction-2026-12.md)。
 
 ## 6. 半年资源安排与取舍
 
 | 参考窗口 | 关键路径 | 可提前准备 | 延误时优先保留 |
 |---|---|---|---|
 | 第 1–4 周 | A1 → A2 → A3 → R0a → R0b，冻结三树共同基线 | B/C 的 CPU 反例、D 的分配事件字典、资产身份 | 先获得可信测量，延后所有预计提速承诺 |
-| 第 4–8 周 | B/C 闭环，D 首批真实峰值，E 入射与材质对齐 | 近场候选、透明和体积参考、独立解析 TSR 输入 | 保留正确性、首帧失效和资源准入，推迟大规模新池 |
+| 第 4–8 周 | B/C 闭环，D 首批真实峰值，E 入射与材质对齐；TSR-a 与 D 并行 | 近场候选、透明和体积参考 | 保留正确性、首帧失效和资源准入，推迟大规模新池 |
 | 第 6–12 周 | D/E 与近场实验；F 在 E 交付受影响分项后进入六类问题，V3 前置复核 | 主可见性、植被与光源候选的隔离实验 | 优先完成 M3b；实验失败记录否决并维持可验证基线 |
 | 第 12–20 周 | V3 合格后按决策推进 G/H | 介质段、天气与重建接口先在验证侧消费 | 缩小未获胜的算法适用域，保留全部未达项 |
 | 第 20–26 周 | I 和 J，跨场景耦合、双卡长尾、目视确认 | 复用同身份参考与已通过的孤立证据 | 优先消除可见失效。延期或缺设备时报告未验证，不降低目标 |

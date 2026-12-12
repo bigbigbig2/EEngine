@@ -2139,6 +2139,7 @@ function compileSceneGraph(
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
           hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
           admittedLocalLightCount: frame.view.environment.lights.activeLocalLightIds.length,
+          lightRevision: frame.lightingLightRevision,
           lightTopologyRevision: frame.lightingTopologyRevision,
           restirReset: frame.restirReset,
           frameIndex: frame.frameIndex,

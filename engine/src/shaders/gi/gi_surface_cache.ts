@@ -2089,23 +2089,34 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let totalLights = gi_light_grid_uniform.counts.x;
   if totalLights > 0u && surfaceActive {
     let dim = gi_light_grid_uniform.counts.w;
+    let slots = dim * dim * dim;
     let kLight = gi_light_grid_uniform.counts.z;
     let globalCount = gi_light_grid_uniform.counts.y;
+    let globalTailCount = u32(max(gi_light_grid_uniform.origin.w, 0));
+    let tailMetaBase = 64u + slots * (1u + kLight);
+    let tailPoolBase = tailMetaBase + slots * 2u;
     let halfDim = i32(dim / 2u);
     let cCoord = vec3i(floor(geometry.position / 3.5));
     let deltaC = cCoord - gi_light_grid_uniform.origin.xyz;
     var pageCount = 0u;
     var pageSlot = 0u;
+    var pageTailOffset = 0u;
+    var pageTailCount = 0u;
     if all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim)) {
       let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
       let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
       let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
       pageSlot = (wz * dim + wy) * dim + wx;
       pageCount = gi_light_grid_data[64u + pageSlot];
+      pageTailOffset = gi_light_grid_data[tailMetaBase + pageSlot * 2u];
+      pageTailCount = gi_light_grid_data[tailMetaBase + pageSlot * 2u + 1u];
     }
-    let candTotal = pageCount + globalCount;
-    if candTotal > 0u {
-      let draws = min(candTotal, 4u);
+    let topTotal = pageCount + globalCount;
+    let tailTotal = pageTailCount + globalTailCount;
+    if (topTotal + tailTotal) > 0u {
+      let tailDraws = select(0u, select(4u, 1u, topTotal > 0u), tailTotal > 0u);
+      let topDraws = select(0u, min(topTotal, 4u - tailDraws), topTotal > 0u);
+      let draws = topDraws + tailDraws;
       var wSum = 0.0;
       var chosenIrr = vec3f(0.0);
       var chosenDir = vec3f(0.0, 1.0, 0.0);
@@ -2115,12 +2126,25 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       var rng = seed ^ 0x517cc1b7u;
       for (var m = 0u; m < draws; m++) {
         rng = gi_surface_cache_mix32(rng + m * 1013u);
-        let pick = select(rng % candTotal, m, candTotal <= 4u);
         var lightIdx = 0u;
-        if pick < pageCount {
-          lightIdx = gi_light_grid_data[64u + dim * dim * dim + pageSlot * kLight + pick];
+        var tierScale = 0.0;
+        if m < topDraws {
+          let pick = select(rng % topTotal, m, topTotal <= topDraws);
+          if pick < pageCount {
+            lightIdx = gi_light_grid_data[64u + slots + pageSlot * kLight + pick];
+          } else {
+            lightIdx = gi_light_grid_data[pick - pageCount];
+          }
+          tierScale = f32(topTotal) / f32(topDraws);
         } else {
-          lightIdx = gi_light_grid_data[pick - pageCount];
+          let tIdx = m - topDraws;
+          let pick = select(rng % tailTotal, tIdx, tailTotal <= tailDraws);
+          if pick < pageTailCount {
+            lightIdx = gi_light_grid_data[tailPoolBase + pageTailOffset + pick];
+          } else {
+            lightIdx = gi_light_grid_data[tailPoolBase + (pick - pageTailCount)];
+          }
+          tierScale = f32(tailTotal) / f32(tailDraws);
         }
         let rec = gi_light_records[lightIdx];
         let lightXi = vec2f(
@@ -2129,7 +2153,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
         );
         let evalRes = gi_eval_local_light_irradiance(rec, geometry.position, geometry.normal, lightXi, screenMatchedLocal);
         let targetPdf = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
-        let weight = targetPdf * f32(candTotal);
+        let weight = targetPdf * tierScale;
         wSum += weight;
         let u = f32(gi_surface_cache_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
         if weight > 0.0 && u * wSum < weight {
@@ -2162,7 +2186,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
         let lightClear = lHit.kind == ${1}u || (lHit.kind == ${2}u && lHit.t >= tMax);
         if lightClear {
           flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-          localIrradiance = chosenIrr * ((wSum / f32(draws)) / max(chosenW, 1e-7));
+          localIrradiance = chosenIrr * (wSum / max(chosenW, 1e-7));
         } else if lHit.kind == ${0}u {
           flags |= GI_SURFACE_CACHE_LOCAL_VALID;
           localIrradiance = vec3f(0.0);

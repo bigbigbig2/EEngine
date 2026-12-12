@@ -55,11 +55,13 @@ export type EcpAovChannel =
   | "term_spec_ind"
   | "term_total"
   | "term_local_diff"
+  | "term_local_spec"
+  | "term_ambient_fill"
   | "term_sun_diff";
 
 /**
- * Lighting-term channels -> first f16 of their rgb triplet in the 24-half record (M0 / C0 composition contract;
- * `LightingTermsCapture`). Half 15 is the attributed flag.
+ * Lighting-term channels -> first f16 of their rgb triplet in the 30-half (15 u32 word, 60 B/px) record
+ * (M0 / C0 / Card B composition contract; `LightingTermsCapture`). Half 15 is the attributed flag.
  */
 const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
   term_emit: 0,
@@ -68,10 +70,12 @@ const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
   term_diff_ind: 9,
   term_spec_ind: 12,
   term_total: 16,
-  // M1 measurement fix: diffuse part of term_local only (not a closure term).
+  // Card B RGB sub-terms of term_local (term_local_diff + term_local_spec == term_local; term_ambient_fill subset).
   term_local_diff: 19,
   // Single half (luminance), returned as grey rgb.
-  term_sun_diff: 22
+  term_sun_diff: 22,
+  term_local_spec: 24,
+  term_ambient_fill: 27
 });
 
 export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
@@ -103,6 +107,8 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "term_spec_ind",
   "term_total",
   "term_local_diff",
+  "term_local_spec",
+  "term_ambient_fill",
   "term_sun_diff"
 ]);
 
@@ -166,7 +172,9 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_spec_ind: TERM("term_spec_ind", "indirect specular (reflections / GI specular / sky IBL, base + coat)")
   ,
   term_total: TERM("term_total", "the composition's own total (direct + env) of the same pixel: closure reference"),
-  term_local_diff: TERM("term_local_diff", "DIFFUSE part of term_local (local-light diffuse luminance as grey + ambient-fill diffuse); not a closure term; deterministic local-light path only, MegaLights path reads 0"),
+  term_local_diff: TERM("term_local_diff", "RGB DIFFUSE lobe of term_local (Direct + ReSTIR Mode A/B local diffuse + ambient-fill diffuse); sub-term: term_local_diff + term_local_spec == term_local"),
+  term_local_spec: TERM("term_local_spec", "RGB SPECULAR lobe of term_local (Direct + ReSTIR Mode A/B local specular + ambient-fill specular); sub-term: term_local_diff + term_local_spec == term_local"),
+  term_ambient_fill: TERM("term_ambient_fill", "RGB authored rect-light ambient-fill contribution inside term_local (subset of term_local_diff + term_local_spec)"),
   term_sun_diff: TERM("term_sun_diff", "luminance of the DIFFUSE part of term_sun (no specular / coat), as grey rgb; not a closure term")
 });
 
@@ -798,12 +806,10 @@ interface LazyPipelines {
 export class EcpAuditReadback {
   private cache: LazyPipelines | null = null;
   private readonly sunProbePipelines = new Map<string, { device: GPUDevice; pipeline: GPUComputePipeline; layouts: GPUBindGroupLayout[] } | { device: GPUDevice; error: string }>();
-  /** Raw lighting-term record of one capture call (shared by its term_* channels, dropped when the call ends). */
-  private lightingTermsRaw: { frame: number; words: Uint32Array } | null = null;
-
   /**
-   * One lighting-term channel (M0 / C0): copies the env-gi pass's capture-only term buffer once per capture call
-   * and decodes one term's f16 triplet per pixel. a = 1 where the deferred pass attributed the pixel.
+   * One lighting-term channel (M0 / C0 / Card B): streams the env-gi pass's capture-only 60 B/px term buffer
+   * in <=16 MiB row strips directly from WebGPU's mapped range (zero 124 MiB `ArrayBuffer.slice(0)` allocation in
+   * COOP/COEP PartitionAlloc) and decodes one term's f16 triplet per pixel. a = 1 where attributed.
    */
   private async extractLightingTerm(
     device: GPUDevice,
@@ -821,37 +827,52 @@ export class EcpAuditReadback {
       };
     }
     const { width: w, height: h } = terms;
-    if (this.lightingTermsRaw?.frame !== terms.frame) {
-      const size = w * h * 48;
-      const read = device.createBuffer({ label: "ECP2/lighting-terms-read", size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      try {
-        const encoder = device.createCommandEncoder({ label: "ECP2/lighting-terms-copy" });
-        encoder.copyBufferToBuffer(terms.buffer, 0, read, 0, size);
-        device.queue.submit([encoder.finish()]);
-        await read.mapAsync(GPUMapMode.READ);
-        this.lightingTermsRaw = { frame: terms.frame, words: new Uint32Array(read.getMappedRange().slice(0)) };
-        read.unmap();
-      } finally {
-        read.destroy();
-      }
-    }
-    const words = this.lightingTermsRaw!.words;
     const slot = LIGHTING_TERM_SLOT[ch]!;
     const grey = ch === "term_sun_diff";
     const inv = 1.0 / Math.max(preExposure, 1e-20);
     const n = w * h;
     const out = new Float32Array(n * 4);
-    const half = (j: number, p: number): number => {
-      const word = words[p * 12 + (j >> 1)]!;
-      return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
-    };
-    for (let p = 0; p < n; p++) {
-      const o = p * 4;
-      out[o] = half(slot, p) * inv;
-      // term_sun_diff is one half (luminance): replicate, never read past the 24-half record.
-      out[o + 1] = grey ? out[o] : half(slot + 1, p) * inv;
-      out[o + 2] = grey ? out[o] : half(slot + 2, p) * inv;
-      out[o + 3] = half(15, p);
+    const rowBytes = w * 60;
+    const stripRows = Math.max(1, Math.min(h, Math.floor((16 * 1024 * 1024) / Math.max(rowBytes, 60))));
+    const maxStripBytes = stripRows * rowBytes;
+    const read = device.createBuffer({
+      label: "ECP2/lighting-terms-strip",
+      size: maxStripBytes,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+    });
+    try {
+      for (let y0 = 0; y0 < h; y0 += stripRows) {
+        const rows = Math.min(stripRows, h - y0);
+        const stripBytes = rows * rowBytes;
+        const srcOffset = y0 * rowBytes;
+        const encoder = device.createCommandEncoder({ label: "ECP2/lighting-terms-copy" });
+        encoder.copyBufferToBuffer(terms.buffer, srcOffset, read, 0, stripBytes);
+        device.queue.submit([encoder.finish()]);
+        await read.mapAsync(GPUMapMode.READ, 0, stripBytes);
+        try {
+          const words = new Uint32Array(read.getMappedRange(0, stripBytes));
+          const stripPixels = rows * w;
+          const dstBasePixel = y0 * w;
+          for (let lp = 0; lp < stripPixels; lp++) {
+            const wBase = lp * 15;
+            const halfAt = (j: number): number => {
+              const word = words[wBase + (j >> 1)]!;
+              return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
+            };
+            const o = (dstBasePixel + lp) * 4;
+            const rVal = halfAt(slot) * inv;
+            out[o] = rVal;
+            // term_sun_diff is one half (luminance): replicate, never read past the 30-half record.
+            out[o + 1] = grey ? rVal : halfAt(slot + 1) * inv;
+            out[o + 2] = grey ? rVal : halfAt(slot + 2) * inv;
+            out[o + 3] = halfAt(15);
+          }
+        } finally {
+          read.unmap();
+        }
+      }
+    } finally {
+      read.destroy();
     }
     const dtype = forceFloat32 ? "float32" : "float16";
     return {
@@ -1332,7 +1353,6 @@ export class EcpAuditReadback {
       }
     } finally {
       aoShot?.texture.destroy();
-      this.lightingTermsRaw = null;
     }
 
     return {
@@ -1533,6 +1553,8 @@ export class EcpAuditReadback {
       case "term_spec_ind":
       case "term_total":
       case "term_local_diff":
+      case "term_local_spec":
+      case "term_ambient_fill":
       case "term_sun_diff":
         return this.extractLightingTerm(device, halfGi.lightingTerms, ch, preExposure, includeBinary, forceFloat32);
       case "linear_hdr":

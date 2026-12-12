@@ -28,7 +28,7 @@ import {
   RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../gpu/LightDatabase.js";
-import { LOCAL_LIGHT_TYPES_WGSL } from "../gpu/GpuLocalLightWorkAbi.js";
+import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../gpu/GpuLocalLightWorkAbi.js";
 import { AMBIENT_FILL_WGSL } from "./ambient_fill.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "./lighting_brdf.js";
 import { ltcGgxWgsl } from "./ltc_ggx.js";
@@ -115,8 +115,11 @@ const DEFERRED_LOCAL_CONTACT_SHADOW_BINDING = 26;
 export const DEFERRED_SUN_BEND_SSS_BINDING = 13;
 /** Capture-only lighting-term storage buffer binding inside Group 0 of the env-gi pass (M0 / C0). */
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING = 12;
-/** Lighting-term record: 3 x vec4u (24 x f16) per pixel: 5 terms, attributed flag, composition total. */
-export const OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES = 48;
+/** Capture-only local diffuse/specular packed split texture binding inside Group 0 of the env-gi pass (B). */
+export const OPAQUE_DEFERRED_LOCAL_TERMS_BINDING = 13;
+/** Lighting-term record: 15 x u32 (30 x f16) per pixel: 5 closure terms, attributed flag, total, local_diff, sun_diff_lum, local_spec, ambient_fill. */
+export const OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS = 15;
+export const OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES = OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS * 4;
 
 const DEFERRED_SETTINGS_AND_VIEW_WGSL = /* wgsl */ `
 struct NativeSurfaceSettings {
@@ -412,7 +415,10 @@ export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDesc
   const localLighting = terms
     ? {
         ...lighting,
-        source: lighting.source.replace(DIFFUSE_RETURN, `  lighting_terms_local_diffuse = reflected.diffuse;\n${DIFFUSE_RETURN}`)
+        source: lighting.source.replace(
+          DIFFUSE_RETURN,
+          `  lighting_terms_local_diffuse = reflected.diffuse;\n  lighting_terms_local_specular = reflected.specular;\n${DIFFUSE_RETURN}`
+        )
       }
     : lighting;
   const directoryDecl = FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count")[0]!.replace(
@@ -421,7 +427,7 @@ export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDesc
   );
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${ENVIRONMENT_BRDF_WGSL}${terms ? "\nvar<private> lighting_terms_local_diffuse: vec3f;" : ""}
+${ENVIRONMENT_BRDF_WGSL}${terms ? "\nvar<private> lighting_terms_local_diffuse: vec3f;\nvar<private> lighting_terms_local_specular: vec3f;" : ""}
 ${localLighting.source}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
@@ -434,7 +440,7 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;
+@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}
 
 // Group 1: Local lighting, Local VSM, and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -453,7 +459,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let pixel = id.xy;
   let lighting_mode = shading_view.lighting_mode;
-  if (lighting_mode != 0u && lighting_mode != 4u) {
+  if (lighting_mode != 0u && lighting_mode != 4u) {${terms ? "\n    textureStore(local_terms_out, vec2i(pixel), vec4u(0u));" : ""}
     return;
   }
   // Coherent scalar early-out when no direct point/spot/authored-directional lights are active (daytime).
@@ -469,12 +475,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     (local_data.flags & 12u);
   let abi_ok = abi_diff == 0u;
   if (abi_ok && local_data.admitted == 0u && directional_lights_iteration_mask(&node) == 0u) {
-    textureStore(local_direct_out, vec2i(pixel), vec4f(0.0));
+    textureStore(local_direct_out, vec2i(pixel), vec4f(0.0));${terms ? "\n    textureStore(local_terms_out, vec2i(pixel), vec4u(0u));" : ""}
     return;
   }
 
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {${terms ? "\n    textureStore(local_terms_out, vec2i(pixel), vec4u(0u));" : ""}
     return;
   }
   let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
@@ -488,12 +494,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ) {
     let pre_range = final_pixel_receiver_lookup(local_light_cluster(pixel, view_depth, local_parameters));
     if (pre_range.count == 0u) {
-      textureStore(local_direct_out, vec2i(pixel), vec4f(0.0));
+      textureStore(local_direct_out, vec2i(pixel), vec4f(0.0));${terms ? "\n      textureStore(local_terms_out, vec2i(pixel), vec4u(0u));" : ""}
       return;
     }
   }
   let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {${terms ? "\n    textureStore(local_terms_out, vec2i(pixel), vec4u(0u));" : ""}
     return;
   }
 
@@ -515,35 +521,43 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ) * deferred_read_canopy_atten(pixel, rt2.y);
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
-  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), ${
+  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), 0.0));${
     terms
-      ? "clamp(dot(lighting_terms_local_diffuse * deferred_read_canopy_atten(pixel, rt2.y), vec3f(0.2126, 0.7152, 0.0722)) * pre_exp, 0.0, 65504.0)"
-      : "0.0"
-  }));
+      ? `
+  let can_terms = deferred_read_canopy_atten(pixel, rt2.y);
+  let ld_terms = clamp(lighting_terms_local_diffuse * can_terms * pre_exp, vec3f(0.0), vec3f(65504.0));
+  let ls_terms = clamp(lighting_terms_local_specular * can_terms * pre_exp, vec3f(0.0), vec3f(65504.0));
+  textureStore(local_terms_out, vec2i(pixel), vec4u(
+    pack2x16float(ld_terms.rg),
+    pack2x16float(vec2f(ld_terms.b, ls_terms.r)),
+    pack2x16float(ls_terms.gb),
+    1u
+  ));`
+      : ""
+  }
 }
 `;
 }
 
 function restirClusterListHelpersWgsl(): string {
   return /* wgsl */ `
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 fn restir_pixel_light_count(range_count: u32) -> u32 {
-  if (local_data.mode == 1u) {
-    return local_data.admitted;
-  }
-  if (local_data.mode == 2u) {
-    return range_count + local_data.global_count;
-  }
-  return 0u;
+  return local_light_receiver_count(range_count);
 }
 
 fn restir_pixel_light_tuple(index: u32, range_offset: u32, range_count: u32) -> u32 {
-  if (local_data.mode == 1u) {
-    return local_data.ids[local_data.all_offset + index];
+  return local_light_receiver_tuple(index, range_offset, range_count);
+}
+
+fn restir_unique_all_tuple(index: u32) -> u32 {
+  let t = local_light_all_tuple(index);
+  for (var k = 0u; k < index; k++) {
+    if (local_light_all_tuple(k) == t) {
+      return RESTIR_NULL_LIGHT;
+    }
   }
-  if (index < range_count) {
-    return local_data.ids[local_data.indices_offset + range_offset + index];
-  }
-  return local_data.ids[local_data.global_offset + (index - range_count)];
+  return t;
 }
 `;
 }
@@ -921,6 +935,7 @@ ${directoryDecl}
 ${deferredLocalOcclusionFunctionWgsl(profile.ambientOcclusion)}
 ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 
+${restirClusterListHelpersWgsl()}
 ${restirAuthoredDirectionalsWgsl()}
 
 @compute @workgroup_size(64)
@@ -930,7 +945,7 @@ fn main(
 ) {
   let wg_admitted = select(0u, local_data.admitted, local_data.abi == 1u && local_data.admitted <= 16u);
   if (lid < wg_admitted) {
-    wg_lights[lid] = restir_load_cached_light(local_data.ids[local_data.all_offset + lid]);
+    wg_lights[lid] = restir_load_cached_light(restir_unique_all_tuple(lid));
   }
   workgroupBarrier();
 
@@ -993,7 +1008,7 @@ fn main(
     let ign0_c = fract(52.9829189 * fract(0.06711056 * f32(qx + f_off_c * 17u) + 0.00583715 * f32(qy + f_off_c * 31u)));
     let frame_seed_c = shading_view.frame_index * 668265263u + 1442695041u;
     for (var i = 0u; i < wg_admitted; i++) {
-      let phat = restir_wg_phat(i, position, mapped_normal, false);
+      let phat = restir_wg_phat(i, position, mapped_normal, settings.camera_position_exposure.xyz, false);
       if (phat > 0.0) {
         let u_step = restir_ign_step_fast(ign0_c, i, frame_seed_c);
         if (phat > top_d_ev) {
@@ -1194,6 +1209,7 @@ ${directoryDecl}
 ${deferredLocalOcclusionFunctionWgsl(profile.ambientOcclusion)}
 ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 
+${restirClusterListHelpersWgsl()}
 ${restirAuthoredDirectionalsWgsl()}
 
 @compute @workgroup_size(64)
@@ -1203,7 +1219,7 @@ fn main(
 ) {
   let wg_admitted = select(0u, local_data.admitted, local_data.abi == 1u && local_data.admitted <= 16u);
   if (lid < wg_admitted) {
-    wg_lights[lid] = restir_load_cached_light(local_data.ids[local_data.all_offset + lid]);
+    wg_lights[lid] = restir_load_cached_light(restir_unique_all_tuple(lid));
   }
   workgroupBarrier();
 
@@ -1366,65 +1382,90 @@ fn main(
       }
 
       let inv_top0 = 1.0 / max(top0_score, 1.0e-8);
+      let has_t0 = need_top2 && top0_idx != 0xffu;
       let top1_fade = select(
         0.0,
         smoothstep(0.030, 0.100, top1_score * inv_top0),
-        need_top2 && top1_idx != 0xffu && top1_idx != top0_idx
+        has_t0 && top1_idx != 0xffu && top1_idx != top0_idx
       );
-      let top2_fade = select(
+      let raw_top2_fade = select(
         0.0,
         smoothstep(0.160, 0.300, top2_score * inv_top0),
-        need_top2 && top2_idx != 0xffu && top2_idx != top0_idx && top2_idx != top1_idx
+        has_t0 && top2_idx != 0xffu && top2_idx != top0_idx && top2_idx != top1_idx
       );
-      let rem_bw = 1.0 - glossy_w_base;
-      let rem_cw = select(0.0, 1.0 - glossy_w_coat, coat_factor_p1 > 0.0);
+      // Count how many of the 4 shading slots are occupied before top2 so top2 only claims deterministic
+      // weight when it fits in s0..s3 (guaranteeing 100% unbiased control-variate residual 1 - det(idx)).
+      let base_slots =
+        select(0u, 1u, top_d_idx != 0xffu) +
+        select(0u, 1u, diff_idx != 0xffu && diff_phat > 0.0);
+      let t0_new = select(0u, 1u, has_t0 && top0_idx != top_d_idx && top0_idx != diff_idx);
+      let t1_new = select(0u, 1u, top1_fade > 0.0 && top1_idx != top_d_idx && top1_idx != diff_idx);
+      let t2_fits =
+        top2_idx == top_d_idx ||
+        top2_idx == diff_idx ||
+        (base_slots + t0_new + t1_new) < 4u;
+      let top2_fade = select(0.0, raw_top2_fade, t2_fits);
+
+      let coat_on = coat_factor_p1 > 0.0;
+      let eff_gc = select(0.0, glossy_w_coat, coat_on);
+      let full_cw = select(0.0, 1.0, coat_on);
       var b0 = 0.0; var c0 = 0.0;
       var b1 = 0.0; var c1 = 0.0;
       var b2 = 0.0; var c2 = 0.0;
       var b3 = 0.0; var c3 = 0.0;
 
       if (top_d_idx != 0xffu) {
+        let td_f = select(
+          select(0.0, top2_fade, top2_fade > 0.0 && top_d_idx == top2_idx),
+          select(top1_fade, 1.0, top_d_idx == top0_idx),
+          has_t0 && (top_d_idx == top0_idx || (top1_fade > 0.0 && top_d_idx == top1_idx))
+        );
         s0_idx = top_d_idx;
         has_top_d = true;
-        b0 = rem_bw;
-        c0 = rem_cw;
+        b0 = 1.0 - glossy_w_base * td_f;
+        c0 = full_cw - eff_gc * td_f;
         shade_count = 1u;
       }
       if (diff_idx != 0xffu && diff_phat > 0.0) {
+        let df_f = select(
+          select(0.0, top2_fade, top2_fade > 0.0 && diff_idx == top2_idx),
+          select(top1_fade, 1.0, diff_idx == top0_idx),
+          has_t0 && (diff_idx == top0_idx || (top1_fade > 0.0 && diff_idx == top1_idx))
+        );
         let dw = w_sum_d / diff_phat;
         s1_idx = diff_idx;
         s1_dw = dw;
-        b1 = dw * rem_bw;
-        c1 = dw * rem_cw;
+        b1 = dw * (1.0 - glossy_w_base * df_f);
+        c1 = dw * (full_cw - eff_gc * df_f);
         shade_count = 2u;
       }
-      if (need_top2 && top0_idx != 0xffu) {
+      if (has_t0) {
         if (shade_count >= 1u && top0_idx == s0_idx) {
           b0 += glossy_w_base;
-          c0 += glossy_w_coat;
+          c0 += eff_gc;
         } else if (shade_count >= 2u && top0_idx == s1_idx) {
           b1 += glossy_w_base;
-          c1 += glossy_w_coat;
+          c1 += eff_gc;
         } else if (shade_count == 0u) {
           s0_idx = top0_idx;
           b0 = glossy_w_base;
-          c0 = glossy_w_coat;
+          c0 = eff_gc;
           shade_count = 1u;
         } else if (shade_count == 1u) {
           s1_idx = top0_idx;
           b1 = glossy_w_base;
-          c1 = glossy_w_coat;
+          c1 = eff_gc;
           shade_count = 2u;
         } else {
           s2_idx = top0_idx;
           b2 = glossy_w_base;
-          c2 = glossy_w_coat;
+          c2 = eff_gc;
           shade_count = 3u;
         }
       }
       if (top1_fade > 0.0) {
         let t1_bw = glossy_w_base * top1_fade;
-        let t1_cw = glossy_w_coat * top1_fade;
+        let t1_cw = eff_gc * top1_fade;
         if (shade_count >= 1u && top1_idx == s0_idx) {
           b0 += t1_bw;
           c0 += t1_cw;
@@ -1458,7 +1499,7 @@ fn main(
       }
       if (top2_fade > 0.0) {
         let t2_bw = glossy_w_base * top2_fade;
-        let t2_cw = glossy_w_coat * top2_fade;
+        let t2_cw = eff_gc * top2_fade;
         if (shade_count >= 1u && top2_idx == s0_idx) {
           b0 += t2_bw;
           c0 += t2_cw;
@@ -1661,8 +1702,7 @@ fn restir_reproject_prev(pixel: vec2u, dims: vec2u, reverse_z: f32) -> RestirTem
   return out;
 }
 
-var<workgroup> wg_min_slice: atomic<u32>;
-var<workgroup> wg_max_slice: atomic<u32>;
+var<workgroup> wg_slice_mask: atomic<u32>;
 var<workgroup> wg_tile_tuples: array<u32, 64>;
 var<workgroup> wg_tile_cnt: u32;
 var<workgroup> wg_tile_overflow: u32;
@@ -1729,45 +1769,54 @@ fn main(
     wg_admitted = local_data.admitted;
     wg_exact_tile = true;
     if (lid < wg_admitted) {
-      wg_lights[lid] = restir_load_cached_light(local_data.ids[local_data.all_offset + lid]);
+      wg_lights[lid] = restir_load_cached_light(restir_unique_all_tuple(lid));
     }
     workgroupBarrier();
   } else if (local_data.mode == 2u) {
     if (lid == 0u) {
-      atomicStore(&wg_min_slice, 0xffffffffu);
-      atomicStore(&wg_max_slice, 0u);
+      atomicStore(&wg_slice_mask, 0u);
       wg_tile_cnt = 0u;
       wg_tile_overflow = 0u;
     }
     workgroupBarrier();
     if (pixel_valid) {
       let s = local_light_slice(view_depth, local_parameters);
-      atomicMin(&wg_min_slice, s);
-      atomicMax(&wg_max_slice, s);
+      atomicOr(&wg_slice_mask, 1u << s);
     }
     workgroupBarrier();
     if (lid == 0u) {
-      let s_lo = atomicLoad(&wg_min_slice);
-      let s_hi = atomicLoad(&wg_max_slice);
+      var slice_mask = atomicLoad(&wg_slice_mask) & 0x00ffffffu;
       var cnt = 0u;
       var ovf = 0u;
-      if (s_lo <= s_hi) {
+      if (slice_mask != 0u) {
         let g_cnt = local_data.global_count;
         for (var gi = 0u; gi < g_cnt; gi++) {
-          let t = local_data.ids[local_data.global_offset + gi];
-          if (cnt < 64u) {
-            wg_tile_tuples[cnt] = t;
-            cnt += 1u;
-          } else {
-            ovf = 1u;
+          let t = local_light_global_tuple(gi);
+          var dup = false;
+          for (var k = 0u; k < cnt; k++) {
+            if (wg_tile_tuples[k] == t) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            if (cnt < 64u) {
+              wg_tile_tuples[cnt] = t;
+              cnt += 1u;
+            } else {
+              ovf = 1u;
+              break;
+            }
           }
         }
         let tile = min((wg_id.xy * 8u) / 32u, local_parameters.grid.zw - vec2u(1u));
-        for (var s = s_lo; s <= s_hi && ovf == 0u; s++) {
+        while (slice_mask != 0u && ovf == 0u) {
+          let s = countTrailingZeros(slice_mask);
+          slice_mask &= slice_mask - 1u;
           let cluster = tile.x + (tile.y + s * local_parameters.grid.w) * local_parameters.grid.z;
           let r = final_pixel_receiver_lookup(cluster);
           for (var ci = 0u; ci < r.count; ci++) {
-            let t = local_data.ids[r.offset + ci];
+            let t = local_light_cluster_tuple(r.offset, ci);
             var dup = false;
             for (var k = 0u; k < cnt; k++) {
               if (wg_tile_tuples[k] == t) {
@@ -1808,6 +1857,10 @@ fn main(
   }
 
   let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
+  // Align Pass 2A-1 evaluation normal with the reservoir's oct8-packed normal so Spatial Pass 2A-2
+  // evaluates canonical & neighbor target PDFs on the exact same normal domain.
+  let r_normal = deferred_unpack_oct8(deferred_pack_oct8(mapped_normal));
+  let cam_pos = settings.camera_position_exposure.xyz;
   let relaxed_hemi = (rt2.y & (${OPAQUE_DEFERRED_FLAG_COAT}u | ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)) != 0u;
   let instance_id = textureLoad(instance_id_tex, vec2i(pixel), 0).x;
   let id_tag10 = restir_id_tag10(instance_id);
@@ -1819,7 +1872,7 @@ fn main(
   let k_pix = restir_pixel_light_count(range.count);
 
   var rng = restir_rng_init(pixel, restir_params.control.y, 1337u);
-  var r_c = RestirReservoir(RESTIR_NULL_LIGHT, 0.0, 0.0, view_depth, 0u, true, id_tag10, mapped_normal);
+  var r_c = RestirReservoir(RESTIR_NULL_LIGHT, 0.0, 0.0, view_depth, 0u, true, id_tag10, r_normal);
 
   if (k_pix > 0u) {
     var w_sum = 0.0;
@@ -1827,7 +1880,7 @@ fn main(
     var chosen_phat = 0.0;
     if (wg_exact_tile && wg_admitted > 0u) {
       for (var i = 0u; i < wg_admitted; i++) {
-        let phat = restir_wg_phat(i, position, mapped_normal, relaxed_hemi);
+        let phat = restir_wg_phat(i, position, r_normal, cam_pos, relaxed_hemi);
         if (phat > 0.0) {
           w_sum += phat;
           if (chosen == RESTIR_NULL_LIGHT || restir_rand_f32(&rng) * w_sum < phat) {
@@ -1842,15 +1895,32 @@ fn main(
         r_c.target_pdf = chosen_phat;
         r_c.weight_w = w_sum / chosen_phat;
       }
-    } else if (k_pix <= 16u) {
-      for (var i = 0u; i < k_pix; i++) {
-        let tuple = restir_pixel_light_tuple(i, range.offset, range.count);
-        let phat = restir_cached_phat(restir_load_cached_light(tuple), position, mapped_normal, relaxed_hemi);
-        if (phat > 0.0) {
-          w_sum += phat;
-          if (chosen == RESTIR_NULL_LIGHT || restir_rand_f32(&rng) * w_sum < phat) {
-            chosen = tuple;
-            chosen_phat = phat;
+    } else {
+      // C4 unbiased half-open stratified draw S = min(K, 32): [floor(sK/S), floor((s+1)K/S)),
+      // weighting each stratum draw by its exact width n_s (deterministic n_s = 1 for K <= 32,
+      // unbiased W = sum(n_s * phat_i) / phat_selected with zero K * 2.5 tail truncation).
+      let strata = min(k_pix, 32u);
+      for (var s = 0u; s < strata; s++) {
+        let draw = restir_stratified_draw(s, strata, k_pix, &rng);
+        let tuple = restir_pixel_light_tuple(draw.x, range.offset, range.count);
+        var dup = false;
+        if (k_pix <= 32u) {
+          for (var k = 0u; k < draw.x; k++) {
+            if (restir_pixel_light_tuple(k, range.offset, range.count) == tuple) {
+              dup = true;
+              break;
+            }
+          }
+        }
+        if (!dup) {
+          let phat = restir_cached_phat(restir_load_cached_light(tuple), position, r_normal, cam_pos, relaxed_hemi);
+          let w_s = phat * f32(draw.y);
+          if (w_s > 0.0) {
+            w_sum += w_s;
+            if (chosen == RESTIR_NULL_LIGHT || restir_rand_f32(&rng) * w_sum < w_s) {
+              chosen = tuple;
+              chosen_phat = phat;
+            }
           }
         }
       }
@@ -1859,30 +1929,6 @@ fn main(
         r_c.light_tuple = chosen;
         r_c.target_pdf = chosen_phat;
         r_c.weight_w = w_sum / chosen_phat;
-      }
-    } else {
-      // Stratified 32-bin candidate draw for >64-light overflow tiles (reduces M=1 snow variance >4x).
-      let inv_cand_pdf = f32(k_pix) * (1.0 / 32.0);
-      for (var s = 0u; s < 32u; s++) {
-        let lo = (s * k_pix) / 32u;
-        let hi = max(((s + 1u) * k_pix) / 32u, lo + 1u);
-        let idx = min(lo + u32(restir_rand_f32(&rng) * f32(hi - lo)), k_pix - 1u);
-        let tuple = restir_pixel_light_tuple(idx, range.offset, range.count);
-        let phat = restir_cached_phat(restir_load_cached_light(tuple), position, mapped_normal, relaxed_hemi);
-        if (phat > 0.0) {
-          w_sum += phat;
-          if (chosen == RESTIR_NULL_LIGHT || restir_rand_f32(&rng) * w_sum < phat) {
-            chosen = tuple;
-            chosen_phat = phat;
-          }
-        }
-      }
-      r_c.m = 1u;
-      if (chosen != RESTIR_NULL_LIGHT && chosen_phat > 0.0) {
-        r_c.light_tuple = chosen;
-        r_c.target_pdf = chosen_phat;
-        // Soft-cap extreme 1-in-60 cutoff/grazing RIS spikes under random 16-candidate overflow.
-        r_c.weight_w = min((w_sum * inv_cand_pdf) / chosen_phat, f32(k_pix) * 2.5);
       }
     }
   }
@@ -1942,37 +1988,50 @@ fn main(
         let m_c = f32(r_c.m);
         let m_p_raw = min(f32(prev_r.m), f32(RESTIR_MAX_TEMPORAL_M));
         let p_c_at_c = r_c.target_pdf;
-        let p_p_at_c = select(
+        let raw_p_p = select(
           0.0,
-          restir_eval_phat(prev_r.light_tuple, position, mapped_normal, relaxed_hemi, wg_admitted),
-          prev_r.vis_ok && prev_r.weight_w > 0.0 && prev_r.light_tuple != RESTIR_NULL_LIGHT
+          restir_eval_phat(prev_r.light_tuple, position, r_normal, cam_pos, relaxed_hemi, wg_admitted),
+          prev_r.light_tuple != RESTIR_NULL_LIGHT
         );
-        // When a dynamic local light moves/rotates, p_p_at_c diverges from prev_r.target_pdf on static
-        // receivers; cap M_prev to 4 so moving lights shed stale 20-frame weights ~5x faster.
-        let light_shifted = abs(p_p_at_c - prev_r.target_pdf) > 0.25 * max(max(p_p_at_c, prev_r.target_pdf), 1.0e-5);
-        let m_p_capped = select(m_p_raw, min(m_p_raw, 4.0), light_shifted);
-        let m_p = select(min(m_p_capped, 1.0), m_p_capped, prev_r.vis_ok);
-        // Same surface point after triple rejection: p_c_at_p === p_c_at_c, p_p_at_p === prev_r.target_pdf.
-        let denom_c = m_c * p_c_at_c + m_p * p_c_at_c;
-        let mis_c = select(select(0.0, 1.0, p_c_at_c > 0.0), (m_c * p_c_at_c) / denom_c, denom_c > 0.0);
-        let denom_p = m_p * prev_r.target_pdf + m_c * p_p_at_c;
-        let mis_p = select(0.0, (m_p * prev_r.target_pdf) / denom_p, denom_p > 0.0);
+        let prev_deleted_or_off =
+          prev_r.light_tuple != RESTIR_NULL_LIGHT &&
+          prev_r.target_pdf > 0.0 &&
+          !(raw_p_p > 0.0);
+        let dark_woke_up =
+          (restir_params.control.w & 1u) != 0u &&
+          prev_r.light_tuple == RESTIR_NULL_LIGHT &&
+          p_c_at_c > 0.0;
+        if (!prev_deleted_or_off && !dark_woke_up) {
+          // When a dynamic local light moves/rotates, raw_p_p diverges from prev_r.target_pdf on static
+          // receivers; cap M_prev to 4 so moving lights shed stale 20-frame weights ~5x faster.
+          // Keep M_prev strictly independent of prev_r.vis_ok so shadowed draws never induce positive M-clamp bias!
+          let light_shifted =
+            prev_r.light_tuple != RESTIR_NULL_LIGHT &&
+            abs(raw_p_p - prev_r.target_pdf) > 0.25 * max(max(raw_p_p, prev_r.target_pdf), 1.0e-5);
+          let m_p = select(m_p_raw, min(m_p_raw, 4.0), light_shifted);
+          let p_p_at_c = select(0.0, raw_p_p, prev_r.vis_ok && prev_r.weight_w > 0.0);
+          // Same surface point after triple rejection: p_c_at_p === p_c_at_c, p_p_at_p === prev_r.target_pdf.
+          let denom_c = m_c * p_c_at_c + m_p * p_c_at_c;
+          let mis_c = select(select(0.0, 1.0, p_c_at_c > 0.0), (m_c * p_c_at_c) / denom_c, denom_c > 0.0);
+          let denom_p = m_p * prev_r.target_pdf + m_c * raw_p_p;
+          let mis_p = select(0.0, (m_p * prev_r.target_pdf) / denom_p, denom_p > 0.0);
 
-        let w_c = mis_c * p_c_at_c * r_c.weight_w;
-        let w_p = mis_p * p_p_at_c * prev_r.weight_w;
-        let w_sum_m = w_c + w_p;
+          let w_c = mis_c * p_c_at_c * r_c.weight_w;
+          let w_p = mis_p * p_p_at_c * prev_r.weight_w;
+          let w_sum_m = w_c + w_p;
 
-        var merged_tuple = r_c.light_tuple;
-        var merged_phat = p_c_at_c;
-        if (w_p > 0.0 && restir_rand_f32(&rng) * w_sum_m < w_p) {
-          merged_tuple = prev_r.light_tuple;
-          merged_phat = p_p_at_c;
+          var merged_tuple = r_c.light_tuple;
+          var merged_phat = p_c_at_c;
+          if (w_p > 0.0 && restir_rand_f32(&rng) * w_sum_m < w_p) {
+            merged_tuple = prev_r.light_tuple;
+            merged_phat = p_p_at_c;
+          }
+          out_r.light_tuple = select(RESTIR_NULL_LIGHT, merged_tuple, merged_phat > 0.0 && w_sum_m > 0.0);
+          out_r.target_pdf = merged_phat;
+          out_r.weight_w = select(0.0, w_sum_m / merged_phat, merged_phat > 0.0 && w_sum_m > 0.0);
+          out_r.m = min(u32(m_c + m_p), RESTIR_MAX_TEMPORAL_M);
+          out_r.vis_ok = true;
         }
-        out_r.light_tuple = select(RESTIR_NULL_LIGHT, merged_tuple, merged_phat > 0.0 && w_sum_m > 0.0);
-        out_r.target_pdf = merged_phat;
-        out_r.weight_w = select(0.0, w_sum_m / merged_phat, merged_phat > 0.0 && w_sum_m > 0.0);
-        out_r.m = min(u32(m_c + m_p), RESTIR_MAX_TEMPORAL_M);
-        out_r.vis_ok = true;
       }
     }
   }
@@ -2029,8 +2088,7 @@ ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHA
 ${restirClusterListHelpersWgsl()}
 ${restirAuthoredDirectionalsWgsl()}
 
-var<workgroup> wg_min_slice: atomic<u32>;
-var<workgroup> wg_max_slice: atomic<u32>;
+var<workgroup> wg_slice_mask: atomic<u32>;
 // First 64 entries hold tile-gather tuples before Phase 1; after Phase 1B, all 256 entries
 // store bank-conflict-free SOA per-thread shading slot tuples (si * 64u + lid, 0 barriers).
 var<workgroup> wg_tile_tuples: array<u32, 256>;
@@ -2166,44 +2224,53 @@ fn main(
     wg_admitted = local_data.admitted;
     wg_exact_tile = true;
     if (lid < wg_admitted) {
-      wg_lights[lid] = restir_load_cached_light(local_data.ids[local_data.all_offset + lid]);
+      wg_lights[lid] = restir_load_cached_light(restir_unique_all_tuple(lid));
     }
     workgroupBarrier();
   } else if (local_data.admitted > 64u && local_data.mode == 2u) {
     if (lid == 0u) {
-      atomicStore(&wg_min_slice, 0xffffffffu);
-      atomicStore(&wg_max_slice, 0u);
+      atomicStore(&wg_slice_mask, 0u);
       wg_tile_cnt = 0u;
       wg_tile_overflow = 0u;
     }
     workgroupBarrier();
     if (pixel_valid) {
       let s = local_light_slice(view_depth, local_parameters);
-      atomicMin(&wg_min_slice, s);
-      atomicMax(&wg_max_slice, s);
+      atomicOr(&wg_slice_mask, 1u << s);
     }
     workgroupBarrier();
     if (lid == 0u) {
-      let s_lo = atomicLoad(&wg_min_slice);
-      let s_hi = atomicLoad(&wg_max_slice);
+      var slice_mask = atomicLoad(&wg_slice_mask) & 0x00ffffffu;
       var cnt = 0u;
       var ovf = 0u;
-      if (s_lo <= s_hi) {
+      if (slice_mask != 0u) {
         let g_cnt = local_data.global_count;
         for (var gi = 0u; gi < g_cnt; gi++) {
-          if (cnt >= 64u) {
-            ovf = 1u;
-            break;
+          let t = local_light_global_tuple(gi);
+          var dup = false;
+          for (var k = 0u; k < cnt; k++) {
+            if (wg_tile_tuples[k] == t) {
+              dup = true;
+              break;
+            }
           }
-          wg_tile_tuples[cnt] = local_data.ids[local_data.global_offset + gi];
-          cnt += 1u;
+          if (!dup) {
+            if (cnt >= 64u) {
+              ovf = 1u;
+              break;
+            }
+            wg_tile_tuples[cnt] = t;
+            cnt += 1u;
+          }
         }
         let tile = min((wg_id.xy * 8u) / 32u, local_parameters.grid.zw - vec2u(1u));
-        for (var s = s_lo; s <= s_hi && ovf == 0u; s++) {
+        while (slice_mask != 0u && ovf == 0u) {
+          let s = countTrailingZeros(slice_mask);
+          slice_mask &= slice_mask - 1u;
           let cluster = tile.x + (tile.y + s * local_parameters.grid.w) * local_parameters.grid.z;
           let r = final_pixel_receiver_lookup(cluster);
           for (var ci = 0u; ci < r.count; ci++) {
-            let t = local_data.ids[r.offset + ci];
+            let t = local_light_cluster_tuple(r.offset, ci);
             var dup = false;
             for (var k = 0u; k < cnt; k++) {
               if (wg_tile_tuples[k] == t) {
@@ -2314,13 +2381,13 @@ fn main(
         let px_s = vec2u(px_packed & 0xffffu, px_packed >> 16u);
         let nr = restir_unpack_reservoir(textureLoad(in_reservoir, vec2i(px_s), 0), pre_exp);
         let wi = f32(nr.m) / m_total;
-        let p_c_ni = restir_eval_phat(nr.light_tuple, position, r_c.normal, relaxed_hemi, wg_admitted);
+        let p_c_ni = restir_eval_phat(nr.light_tuple, position, r_c.normal, cam_pos, relaxed_hemi, wg_admitted);
         let pos_i = restir_reconstruct_view_pos(px_s, dims, nr.linear_depth, settings.inverse_view_projection, settings.view_matrix, cam_pos);
         var p_i_yc = 0.0;
         if (c_wg_idx < 64u) {
-          p_i_yc = restir_wg_phat(c_wg_idx, pos_i, nr.normal, relaxed_hemi);
+          p_i_yc = restir_wg_phat(c_wg_idx, pos_i, nr.normal, cam_pos, relaxed_hemi);
         } else {
-          p_i_yc = restir_eval_phat(r_c.light_tuple, pos_i, nr.normal, relaxed_hemi, 0u);
+          p_i_yc = restir_eval_phat(r_c.light_tuple, pos_i, nr.normal, cam_pos, relaxed_hemi, 0u);
         }
 
         let denom_i = m_neighbors * nr.target_pdf + m_c * p_c_ni;
@@ -2430,9 +2497,10 @@ fn main(
         }
         let k_pix = restir_pixel_light_count(range.count);
         let scan_n = min(k_pix, 32u);
+        var mrp_rng = restir_rng_init(pixel, restir_params.control.y, 6151u);
         for (var i = 0u; i < scan_n; i++) {
-          let idx = select(i, (i * k_pix) / 32u, k_pix > 32u);
-          let tuple = restir_pixel_light_tuple(idx, range.offset, range.count);
+          let draw = restir_stratified_draw(i, scan_n, k_pix, &mrp_rng);
+          let tuple = restir_pixel_light_tuple(draw.x, range.offset, range.count);
           let score = restir_cached_mrp_score(restir_load_cached_light(tuple), position, view_dir, refl_n, refl_dir, alpha_min);
           if (score > top0_score) {
             top2_score = top1_score;
@@ -2463,18 +2531,24 @@ fn main(
     let out_tuple = out_r_packed.x;
     let out_w = bitcast<f32>(out_r_packed.y);
     if (out_tuple != RESTIR_NULL_LIGHT && out_w > 0.0) {
-      let chosen_is_top01 = out_tuple == top0_tuple || out_tuple == top1_tuple;
+      let chosen_is_top01 =
+        need_top2 &&
+        ((top0_tuple != RESTIR_NULL_LIGHT && out_tuple == top0_tuple) ||
+          (top1_tuple != RESTIR_NULL_LIGHT && top1_tuple != top0_tuple && out_tuple == top1_tuple));
       let chosen_top_w = select(
         select(0.0, top2_fade, out_tuple == top2_tuple && top2_fade > 0.0),
         1.0,
         chosen_is_top01
       );
+      let det_b = glossy_w_base * chosen_top_w;
+      let det_c = glossy_w_coat * chosen_top_w;
       has_chosen = true;
       s0_tuple = out_tuple;
       s0_dw = out_w;
+      // Unbiased control-variate specular weight: det(Y) + W * (1 - det(Y)) integrates to 1.0 for every light!
       s0_bcw = pack2x16float(vec2f(
-        out_w * (1.0 - glossy_w_base) + glossy_w_base * chosen_top_w,
-        out_w * (1.0 - glossy_w_coat) + glossy_w_coat * chosen_top_w
+        det_b + out_w * (1.0 - det_b),
+        det_c + out_w * (1.0 - det_c)
       ));
       shade_count = 1u;
     }
@@ -2589,10 +2663,10 @@ fn main(
   let s0_sh = sh_v.x;
   wg_slot_bcw[256u + lid] = pack4x8unorm(sh_v);
 
-  // Visibility feedback: block occluded samples from propagating across temporal history.
+  // Visibility feedback: zero occluded sample weight across temporal history while keeping M outcome-independent!
   if (has_chosen && s0_sh <= 0.01) {
     out_r_packed.y = 0u;
-    out_r_packed.w = (out_r_packed.w & 0xffffffc0u) | min(out_r_packed.w & 0x1fu, 1u);
+    out_r_packed.w = out_r_packed.w & ~(1u << 5u);
   }
   textureStore(out_history_reservoir, vec2i(pixel), out_r_packed);
 
@@ -2618,9 +2692,12 @@ fn main(
   var demod_diff = vec3f(0.0);
   var spec_and_dir = vec3f(0.0);
   if (dir_mask != 0u) {
-    let surf_d = deferred_surface_unpack_local(pixel, rt2);
+    var surf_d = deferred_surface_unpack_local(pixel, rt2);
+    surf_d.material.diffuse = vec3f(1.0);
     let geom_d = SurfaceGeometry(mapped_normal, surf_d.geometry_normal, position, view_dir);
-    spec_and_dir += restir_shade_authored_directionals(geom_d, surf_d.material, deferred_unpack_occlusion_packed(occ_packed, mapped_normal));
+    let dir_r = restir_shade_authored_directionals_split(geom_d, surf_d.material, deferred_unpack_occlusion_packed(occ_packed, mapped_normal));
+    demod_diff += dir_r.diffuse;
+    spec_and_dir += dir_r.specular;
   }
 
   var ltc_ctx: LtcPixelContext;
@@ -2666,7 +2743,8 @@ fn main(
  * Filters demodulated diffuse + roughness-adaptive specular with 3x3 depth/normal stopping, then
  * re-modulates full-res RT0 albedo into `local_direct_out` (0 Pass 2B ABI change, razor-sharp albedo/mirrors).
  */
-export function opaqueDeferredMegaLightsDenoiseWgsl(): string {
+export function opaqueDeferredMegaLightsDenoiseWgsl(lightingTerms = false): string {
+  const T = (wgsl: string): string => (lightingTerms ? wgsl : "");
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 ${DEFERRED_CODEC_WGSL}
@@ -2679,7 +2757,7 @@ ${DEFERRED_CODEC_WGSL}
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(6) var mega_diff_in: texture_2d<f32>;
 @group(0) @binding(7) var mega_spec_in: texture_2d<f32>;
-@group(0) @binding(8) var<uniform> shading_view: NativeShadingView;
+@group(0) @binding(8) var<uniform> shading_view: NativeShadingView;${T("\n@group(0) @binding(9) var local_terms_out: texture_storage_2d<rgba32uint, write>;")}
 
 // 10x10 workgroup halo (3,600 B LDS, 100% bit-exact with rgba16float inputs):
 // decodes oct16 normals and luma ONCE per halo pixel (5.8x fewer SFU ops in the 3x3 bilateral loop).
@@ -2696,11 +2774,11 @@ fn main(
   @builtin(workgroup_id) group_id: vec3u
 ) {
   let lighting_mode = shading_view.lighting_mode;
-  if (lighting_mode != 0u && lighting_mode != 4u) {
+  let dims = settings.dimensions.xy;
+  if (lighting_mode != 0u && lighting_mode != 4u) {${T("\n    if (all(id.xy < dims)) {\n      textureStore(local_terms_out, vec2i(id.xy), vec4u(0u));\n    }")}
     return;
   }
 
-  let dims = settings.dimensions.xy;
   let dims_i = vec2i(dims);
   let tile_origin = vec2i(group_id.xy * 8u) - vec2i(1);
   for (var idx = lid; idx < 100u; idx += 64u) {
@@ -2746,7 +2824,7 @@ fn main(
   let cidx = u32(cy * 10 + cx);
   let rz = wg_ml_z[cidx];
   if (!(rz > 0.0)) {
-    textureStore(local_direct_out, pixel, vec4f(0.0));
+    textureStore(local_direct_out, pixel, vec4f(0.0));${T("\n    textureStore(local_terms_out, pixel, vec4u(0u));")}
     return;
   }
 
@@ -2884,7 +2962,15 @@ fn main(
     ((safe_diff + nbr_diff) / (1.0 + nbr_diff_w)) * albedo +
     ((safe_spec + nbr_spec) / (1.0 + nbr_spec_w));
   let pre_exp_ml = max(settings.camera_position_exposure.w, 1.0e-6);
-  textureStore(local_direct_out, pixel, vec4f(clamp(final_local * pre_exp_ml, vec3f(0.0), vec3f(65504.0)), 0.0));
+  textureStore(local_direct_out, pixel, vec4f(clamp(final_local * pre_exp_ml, vec3f(0.0), vec3f(65504.0)), 0.0));${T(`
+  let ml_diff_terms = clamp((((safe_diff + nbr_diff) / (1.0 + nbr_diff_w)) * albedo) * pre_exp_ml, vec3f(0.0), vec3f(65504.0));
+  let ml_spec_terms = clamp(((safe_spec + nbr_spec) / (1.0 + nbr_spec_w)) * pre_exp_ml, vec3f(0.0), vec3f(65504.0));
+  textureStore(local_terms_out, pixel, vec4u(
+    pack2x16float(ml_diff_terms.rg),
+    pack2x16float(vec2f(ml_diff_terms.b, ml_spec_terms.r)),
+    pack2x16float(ml_spec_terms.gb),
+    1u
+  ));`)}
 }
 `;
 }
@@ -3610,18 +3696,33 @@ ${allowAmbientFill ? AMBIENT_FILL_WGSL : ""}
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var temporal_response: texture_storage_2d<rgba8unorm, write>;${T(`
-// Lighting terms, 3 x vec4u per pixel, f16 pairs, linear Rec.709 x pre-exposure:
-// [emit.rg][emit.b sun.r][sun.gb][local.rg] [local.b diff.r][diff.gb][spec.rg][spec.b attributed]
-// [total.rg][total.b local_diff.r][local_diff.gb][sun_diff_lum 0]   total = the composition's own direct + env (closure reference)
-// local_diff (M1 measurement fix): the DIFFUSE part of local only (local-light diffuse luminance from the local
-// pass as grey + ambient-fill diffuse); not a closure term. Deterministic local-light path only (MegaLights: 0).
-// sun_diff_lum: luminance of the DIFFUSE part of sun (incident x diff_term x base_atten_sun x canopy), not closure.
-@group(0) @binding(${OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING}) var<storage, read_write> lighting_terms: array<vec4u>;
+// Lighting terms, 15 x u32 (30 x f16) per pixel, linear Rec.709 x pre-exposure:
+// [0..3]:   [emit.rg][emit.b sun.r][sun.gb][local.rg]
+// [4..7]:   [local.b diff.r][diff.gb][spec.rg][spec.b attributed]
+// [8..11]:  [total.rg][total.b local_diff.r][local_diff.gb][sun_diff_lum 0]
+// [12..14]: [local_spec.rg][local_spec.b ambient_fill.r][ambient_fill.gb]
+// All local sub-terms (local_diff, local_spec, ambient_fill) are direct RGB writers across Direct + MegaLights.
+@group(0) @binding(${OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING}) var<storage, read_write> lighting_terms: array<u32>;
+@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TERMS_BINDING}) var local_terms_in: texture_2d<u32>;
 fn lighting_terms_finite(v: vec3f, scale: f32) -> vec3f {
   let s = v * scale;
   return select(vec3f(0.0), clamp(s, vec3f(-65504.0), vec3f(65504.0)), all(s == s) && all(abs(s) <= vec3f(3.0e38)));
 }
-fn lighting_terms_store(pixel: vec2u, dims: vec2u, emit: vec3f, sun: vec3f, local: vec3f, diff: vec3f, spec: vec3f, total: vec3f, local_diff: vec3f, sun_diff: vec3f, attributed: f32) {
+fn lighting_terms_store(
+  pixel: vec2u,
+  dims: vec2u,
+  emit: vec3f,
+  sun: vec3f,
+  local: vec3f,
+  diff: vec3f,
+  spec: vec3f,
+  total: vec3f,
+  local_diff: vec3f,
+  local_spec: vec3f,
+  ambient_fill_term: vec3f,
+  sun_diff: vec3f,
+  attributed: f32
+) {
   let s = settings.camera_position_exposure.w;
   let e = lighting_terms_finite(emit, s);
   let su = lighting_terms_finite(sun, s);
@@ -3630,11 +3731,25 @@ fn lighting_terms_store(pixel: vec2u, dims: vec2u, emit: vec3f, sun: vec3f, loca
   let sp = lighting_terms_finite(spec, s);
   let to = lighting_terms_finite(total, s);
   let ld = lighting_terms_finite(local_diff, s);
+  let ls = lighting_terms_finite(local_spec, s);
+  let af = lighting_terms_finite(ambient_fill_term, s);
   let sd = lighting_terms_finite(sun_diff, s);
-  let i = (pixel.y * dims.x + pixel.x) * 3u;
-  lighting_terms[i] = vec4u(pack2x16float(e.xy), pack2x16float(vec2f(e.z, su.x)), pack2x16float(su.yz), pack2x16float(lo.xy));
-  lighting_terms[i + 1u] = vec4u(pack2x16float(vec2f(lo.z, di.x)), pack2x16float(di.yz), pack2x16float(sp.xy), pack2x16float(vec2f(sp.z, attributed)));
-  lighting_terms[i + 2u] = vec4u(pack2x16float(to.xy), pack2x16float(vec2f(to.z, ld.x)), pack2x16float(ld.yz), pack2x16float(vec2f(dot(sd, vec3f(0.2126, 0.7152, 0.0722)), 0.0)));
+  let i = (pixel.y * dims.x + pixel.x) * ${OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS}u;
+  lighting_terms[i + 0u] = pack2x16float(e.xy);
+  lighting_terms[i + 1u] = pack2x16float(vec2f(e.z, su.x));
+  lighting_terms[i + 2u] = pack2x16float(su.yz);
+  lighting_terms[i + 3u] = pack2x16float(lo.xy);
+  lighting_terms[i + 4u] = pack2x16float(vec2f(lo.z, di.x));
+  lighting_terms[i + 5u] = pack2x16float(di.yz);
+  lighting_terms[i + 6u] = pack2x16float(sp.xy);
+  lighting_terms[i + 7u] = pack2x16float(vec2f(sp.z, attributed));
+  lighting_terms[i + 8u] = pack2x16float(to.xy);
+  lighting_terms[i + 9u] = pack2x16float(vec2f(to.z, ld.x));
+  lighting_terms[i + 10u] = pack2x16float(ld.yz);
+  lighting_terms[i + 11u] = pack2x16float(vec2f(dot(sd, vec3f(0.2126, 0.7152, 0.0722)), 0.0));
+  lighting_terms[i + 12u] = pack2x16float(ls.xy);
+  lighting_terms[i + 13u] = pack2x16float(vec2f(ls.z, af.x));
+  lighting_terms[i + 14u] = pack2x16float(af.yz);
 }`)}
 ${
   reflections
@@ -4014,14 +4129,14 @@ fn main(
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
     textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));${T(`
-    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
   let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
   let flags = rt2.y;
   if (!deferred_is_valid_pixel(flags, shading_view.frame_index)) {
     // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins. Preserve them!${T(`
-    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
 
@@ -4058,6 +4173,8 @@ fn main(
   var t_sun_diff = vec3f(0.0);
   var t_local = vec3f(0.0);
   var t_local_diff = vec3f(0.0);
+  var t_local_spec = vec3f(0.0);
+  var t_ambient_fill = vec3f(0.0);
   var t_diff = vec3f(0.0);`)}
   if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && has_ext) {
     direct = deferred_unpack_rgb9e5(textureLoad(deferred_rt3, vec2i(pixel), 0).x);${T(" t_emit = direct;")}
@@ -4065,7 +4182,18 @@ fn main(
   if (lighting_mode == 0u || lighting_mode == 4u) {
     if (all(textureDimensions(local_direct_in) == dims)) {
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
-      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;${T(" t_local = direct - t_emit; t_local_diff = vec3f(textureLoad(local_direct_in, vec2i(pixel), 0).a * inv_pre_exp);")}
+      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;${T(`
+      t_local = direct - t_emit;
+      if (all(textureDimensions(local_terms_in) == dims)) {
+        let lt_u = textureLoad(local_terms_in, vec2i(pixel), 0);
+        if (lt_u.w != 0u) {
+          let lt_rg = unpack2x16float(lt_u.x);
+          let lt_bs = unpack2x16float(lt_u.y);
+          let lt_sgb = unpack2x16float(lt_u.z);
+          t_local_diff = vec3f(lt_rg, lt_bs.x) * inv_pre_exp;
+          t_local_spec = vec3f(lt_bs.y, lt_sgb) * inv_pre_exp;
+        }
+      }`)}
     }
   }
   var direction = normal;
@@ -4624,10 +4752,17 @@ ${T(`      let t_pre_fill = direct;
         coat_specular_ao,
         lighting_mode
       );${T(`
-      t_local += direct - t_pre_fill;
-      if (lighting_mode == 0u || lighting_mode == 4u) {
+      let af_added = direct - t_pre_fill;
+      t_ambient_fill += af_added;
+      t_local += af_added;
+      if (lighting_mode == 0u || lighting_mode == 4u || lighting_mode == 2u) {
         t_local_diff += eval_ambient_fill_lighting(af_pos, normal, direction, mat_diff_p3, spec_weight_p3, mat_roughness,
           af_diff_ao, base_specular_ao, has_coat, af_coat_n, coat_fresnel_val, af_coat_r, coat_specular_ao, 2u);
+      }
+      if (lighting_mode == 0u || lighting_mode == 4u || lighting_mode == 3u || lighting_mode == 6u || lighting_mode == 7u) {
+        let af_spec_mode = select(lighting_mode, 3u, lighting_mode == 0u || lighting_mode == 4u);
+        t_local_spec += eval_ambient_fill_lighting(af_pos, normal, direction, mat_diff_p3, spec_weight_p3, mat_roughness,
+          af_diff_ao, base_specular_ao, has_coat, af_coat_n, coat_fresnel_val, af_coat_r, coat_specular_ao, af_spec_mode);
       }`)}
     }`
         : ""
@@ -4736,7 +4871,7 @@ ${T(`      let t_pre_fill = direct;
   }`
       : ""
   }
-${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_sun_diff, 1.0);
+${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_ambient_fill, t_sun_diff, 1.0);
 `)}  // Alpha = view-independent luminance fraction of 'color' (1 - (env + sun specular) / color; local-light and
   // ambient-fill specular are not separable here and stay in). Only PrevLitHistory reads it (GI screen hits);
   // every other HDR consumer reads .rgb or passes .a through (EnvironmentResolve, FSR3 inputs).

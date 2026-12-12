@@ -836,8 +836,12 @@ export class GiRenderer {
       lightGrid: this.lightGrid === null ? null : Object.freeze({
         lightCount: this.lightGrid.lightCount,
         globalCount: this.lightGrid.globalCount,
+        globalTailCount: this.lightGrid.globalTailCount,
+        tailPoolWords: this.lightGrid.tailPoolWords,
         pageOverflows: this.lightGrid.pageOverflows,
         globalOverflows: this.lightGrid.globalOverflows,
+        displacedImportance: this.lightGrid.displacedImportance,
+        compensatedImportance: this.lightGrid.compensatedImportance,
         rebuilds: this.lightGrid.rebuilds,
       }),
     });

@@ -9,6 +9,7 @@ import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { AppearanceRenderDescriptor } from "../../gpu/AppearanceProgramRegistry.js";
 import { NATIVE_AMBIENT_FILL_BINDING, NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../../gpu/FinalPixelAbi.js";
+import { localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { AMBIENT_FILL_WGSL } from "../ambient_fill.js";
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
@@ -147,24 +148,33 @@ fn separate_luma(rgb: vec3f) -> f32 {
   return dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
 }
 
+${localLightConsumerHelpersWgsl("local_data", "separate_local_light")}
 fn separate_pixel_light_count(range_count: u32) -> u32 {
-  if (local_data.mode == 1u) {
-    return local_data.admitted;
-  }
-  if (local_data.mode == 2u) {
-    return range_count + local_data.global_count;
-  }
-  return 0u;
+  return separate_local_light_receiver_count(range_count);
 }
 
 fn separate_pixel_light_tuple(index: u32, range_offset: u32, range_count: u32) -> u32 {
-  if (local_data.mode == 1u) {
-    return local_data.ids[local_data.all_offset + index];
+  return separate_local_light_receiver_tuple(index, range_offset, range_count);
+}
+
+fn separate_pcg(v_in: u32) -> u32 {
+  let state = v_in * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn separate_stratified_index(lo: u32, n_s: u32, rng: ptr<function, u32>) -> u32 {
+  if (n_s <= 1u) {
+    return lo;
   }
-  if (index < range_count) {
-    return local_data.ids[local_data.indices_offset + range_offset + index];
+  let threshold = (0u - n_s) % n_s;
+  for (var attempt = 0u; attempt < 4u; attempt++) {
+    *rng = separate_pcg(*rng);
+    if (*rng >= threshold) {
+      return lo + (*rng % n_s);
+    }
   }
-  return local_data.ids[local_data.global_offset + (index - range_count)];
+  return lo + (*rng % n_s);
 }
 
 fn separate_ggx_spec(n: vec3f, v: vec3f, l: vec3f, alpha: f32, f0: vec3f) -> vec3f {
@@ -379,10 +389,31 @@ fn separate_translucency_direct(
     let refl_n = select(geometry.shading_normal, material.coatNormal, material.coatFactor > 0.0 && material.coatRoughness < material.roughness);
     let refl_dir = reflect(-geometry.view_direction, refl_n);
     let want_diff = any(material.diffuse > vec3f(1.0e-4));
-    let scan_n = min(k_pix, 16u);
-    for (var i = 0u; i < scan_n; i++) {
-      let tuple = separate_pixel_light_tuple(i, range.offset, range.count);
-      separate_accumulate_light(tuple, geometry, material, occlusion, refl_n, refl_dir, want_diff, &reflected);
+    let strata = min(k_pix, 16u);
+    let px_u = vec2u(max(pixel, vec2f(0.0)));
+    var rng = separate_pcg(px_u.x + separate_pcg(px_u.y + separate_pcg(shading_view.frame_index * 17u + 4099u)));
+    for (var s = 0u; s < strata; s++) {
+      let lo = (s * k_pix) / strata;
+      let hi = ((s + 1u) * k_pix) / strata;
+      let n_s = hi - lo;
+      let idx = separate_stratified_index(lo, n_s, &rng);
+      let tuple = separate_pixel_light_tuple(idx, range.offset, range.count);
+      var dup = false;
+      if (k_pix <= 16u) {
+        for (var k = 0u; k < idx; k++) {
+          if (separate_pixel_light_tuple(k, range.offset, range.count) == tuple) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (!dup) {
+        var step_light: ReflectedLight;
+        separate_accumulate_light(tuple, geometry, material, occlusion, refl_n, refl_dir, want_diff, &step_light);
+        let stratum_w = f32(n_s);
+        reflected.diffuse += step_light.diffuse * stratum_w;
+        reflected.specular += step_light.specular * stratum_w;
+      }
     }
   }
   let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);

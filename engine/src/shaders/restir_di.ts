@@ -152,7 +152,7 @@ export function packReservoir16BCpu(
   reservoir: RestirReservoirCpu,
   preExposure = 1.0
 ): Uint32Array {
-  const safePreExp = clampCpu(preExposure, 1e-4, 1e4);
+  const safePreExp = clampCpu(preExposure, 1e-6, 1e6);
   f32View[0] = Number.isFinite(reservoir.weightW) && reservoir.weightW > 0 ? reservoir.weightW : 0;
   const wBits = u32View[0]!;
   const phatHalf = float32ToFloat16Bits(clampCpu(reservoir.targetPdf * safePreExp, 0, 65000));
@@ -170,7 +170,7 @@ export function unpackReservoir16BCpu(
   words: Uint32Array,
   preExposure = 1.0
 ): RestirReservoirCpu {
-  const safePreExp = clampCpu(preExposure, 1e-4, 1e4);
+  const safePreExp = clampCpu(preExposure, 1e-6, 1e6);
   const lightTuple = words[0]! >>> 0;
   u32View[0] = words[1]! >>> 0;
   const weightW = f32View[0]!;
@@ -288,6 +288,181 @@ export function grisPairwiseMisMergeCpu(
 }
 
 /**
+ * Half-open stratum `[floor(s * K / S), floor((s + 1) * K / S))` for `S = min(K, maxStrata)`.
+ * Partitions `[0, K)` into `S` pairwise-disjoint non-empty strata of widths `n_s >= 1` with `sum(n_s) === K`.
+ */
+export function stratifiedHalfOpenBoundsCpu(
+  stratum: number,
+  strataCount: number,
+  candidateCount: number
+): { readonly lo: number; readonly hi: number; readonly width: number } {
+  const k = candidateCount >>> 0;
+  const sCount = Math.max(1, Math.min(k, strataCount >>> 0));
+  const s = Math.max(0, Math.min(sCount - 1, stratum | 0));
+  const lo = Math.floor((s * k) / sCount);
+  const hi = Math.floor(((s + 1) * k) / sCount);
+  return { lo, hi, width: hi - lo };
+}
+
+/**
+ * Exact analytic enumeration of expected estimator value `E[W * I(Y == activeIndex)]` when `activeIndex`
+ * is the sole positive-target candidate among `candidateCount` candidates (`S = min(K, 32)`):
+ *   - `"c4-unbiased"`: `W = (n_s * phat) / phat = n_s`, picked with prob `1 / n_s` -> exact `1.0` in all strata!
+ *   - `"legacy-fixed-k32"`: legacy `lo = floor(sK/32), hi = max(floor((s+1)K/32), lo+1), W = K/32` -> biased (`65/64`, `65/96`)!
+ */
+export function analyticStratifiedSingleActiveExpectationCpu(
+  candidateCount: number,
+  activeIndex: number,
+  mode: "c4-unbiased" | "legacy-fixed-k32" = "c4-unbiased",
+  maxStrata = 32
+): number {
+  const k = candidateCount >>> 0;
+  if (k === 0 || activeIndex < 0 || activeIndex >= k) {
+    return 0;
+  }
+  if (mode === "legacy-fixed-k32") {
+    let expected = 0;
+    const invCandPdf = k / 32;
+    for (let s = 0; s < 32; s++) {
+      const lo = Math.floor((s * k) / 32);
+      const hi = Math.max(Math.floor(((s + 1) * k) / 32), lo + 1);
+      const width = hi - lo;
+      let hits = 0;
+      for (let j = 0; j < width; j++) {
+        const idx = Math.min(lo + j, k - 1);
+        if (idx === activeIndex) {
+          hits++;
+        }
+      }
+      // Note: for K < 32, multiple strata can hit activeIndex simultaneously; only 1 active light means
+      // if m strata hit activeIndex, w_sum = m * phat, W = m * (K / 32). By linearity of expectation:
+      expected += (hits / width) * invCandPdf;
+    }
+    return expected;
+  }
+  const sCount = Math.min(k, maxStrata >>> 0);
+  let totalProbTimesWeight = 0;
+  for (let s = 0; s < sCount; s++) {
+    const { lo, hi, width } = stratifiedHalfOpenBoundsCpu(s, sCount, k);
+    for (let idx = lo; idx < hi; idx++) {
+      if (idx === activeIndex) {
+        const pDraw = 1 / width;
+        const wOut = width;
+        totalProbTimesWeight += pDraw * wOut;
+      }
+    }
+  }
+  return totalProbTimesWeight;
+}
+
+/**
+ * Exact CPU mirror of C4 `S = min(K, 32)` half-open stratified RIS (`stratifiedRisSampleCpu`).
+ * Supports single-variable ablation of:
+ *   - `weightCapMultiplier` (`null` = unbiased vs `2.5` = legacy `K * 2.5` truncation)
+ *   - `discreteModuloNoReject` (`false` = unbiased rejection sampling vs `true` = non-uniform `u32 % n_s`
+ *     using exact discrete probability `count(j) / 2^32` per Architecture V2 §6.1).
+ */
+export function stratifiedRisSampleCpu(
+  phats: readonly number[],
+  rngU32: () => number,
+  options: {
+    readonly maxStrata?: number;
+    readonly weightCapMultiplier?: number | null;
+    readonly discreteModuloNoReject?: boolean;
+  } = {}
+): { readonly lightIndex: number; readonly weightW: number; readonly targetPdf: number; readonly m: number } {
+  const k = phats.length;
+  if (k <= 0) {
+    return { lightIndex: -1, weightW: 0, targetPdf: 0, m: 0 };
+  }
+  const strata = Math.min(k, options.maxStrata ?? 32);
+  let wSum = 0;
+  let chosen = -1;
+  let chosenPhat = 0;
+  const TWO_POW_32 = 4294967296;
+
+  for (let s = 0; s < strata; s++) {
+    const { lo, width } = stratifiedHalfOpenBoundsCpu(s, strata, k);
+    let localOffset = 0;
+    let invDrawProb = width;
+    if (width > 1) {
+      if (options.discreteModuloNoReject === true) {
+        const raw = rngU32() >>> 0;
+        localOffset = raw % width;
+        const baseCount = Math.floor(TWO_POW_32 / width);
+        const rem = TWO_POW_32 % width;
+        const exactDiscreteCount = baseCount + (localOffset < rem ? 1 : 0);
+        invDrawProb = TWO_POW_32 / exactDiscreteCount;
+      } else {
+        const threshold = (TWO_POW_32 - width) % width;
+        let raw = rngU32() >>> 0;
+        for (let attempt = 0; attempt < 8 && raw < threshold; attempt++) {
+          raw = rngU32() >>> 0;
+        }
+        localOffset = raw % width;
+        invDrawProb = width;
+      }
+    }
+    const idx = lo + localOffset;
+    const phat = Math.max(0, phats[idx] ?? 0);
+    const wS = phat * invDrawProb;
+    if (wS > 0) {
+      wSum += wS;
+      const u = ((rngU32() >>> 8) & 0xffffff) / 16777216;
+      if (chosen < 0 || u * wSum < wS) {
+        chosen = idx;
+        chosenPhat = phat;
+      }
+    }
+  }
+
+  if (chosen < 0 || !(chosenPhat > 0) || !(wSum > 0)) {
+    return { lightIndex: -1, weightW: 0, targetPdf: 0, m: 1 };
+  }
+  let weightW = wSum / chosenPhat;
+  if (typeof options.weightCapMultiplier === "number" && Number.isFinite(options.weightCapMultiplier)) {
+    weightW = Math.min(weightW, k * options.weightCapMultiplier);
+  }
+  return { lightIndex: chosen, weightW, targetPdf: chosenPhat, m: 1 };
+}
+
+/**
+ * Exact CPU mirror of the `[Deterministic Top-K] + [Stochastic RIS Residual (1 - d(Y))]` control-variate
+ * specular decomposition. Guarantees `E[shaded_spec] === sum_i L_spec(i)` across all roughnesses and overlaps.
+ */
+export function controlVariateTopKSpecularWeightsCpu(params: {
+  readonly glossyWeight: number;
+  readonly chosenIndex: number;
+  readonly chosenWeightW: number;
+  readonly top0Index: number;
+  readonly top1Index: number;
+  readonly top1Fade?: number;
+  readonly top2Index: number;
+  readonly top2Fade: number;
+}): ReadonlyMap<number, number> {
+  const g = clampCpu(params.glossyWeight, 0, 1);
+  const f1 = clampCpu(params.top1Fade ?? 1, 0, 1);
+  const f2 = clampCpu(params.top2Fade, 0, 1);
+  const det = new Map<number, number>();
+  if (g > 0 && params.top0Index >= 0) {
+    det.set(params.top0Index, g);
+    if (params.top1Index >= 0 && !det.has(params.top1Index) && f1 > 0) {
+      det.set(params.top1Index, g * f1);
+    }
+    if (params.top2Index >= 0 && !det.has(params.top2Index) && f2 > 0) {
+      det.set(params.top2Index, g * f2);
+    }
+  }
+  const total = new Map<number, number>(det);
+  if (params.chosenIndex >= 0 && params.chosenWeightW > 0) {
+    const dChosen = det.get(params.chosenIndex) ?? 0;
+    const residual = params.chosenWeightW * (1 - dChosen);
+    total.set(params.chosenIndex, dChosen + residual);
+  }
+  return total;
+}
+
+/**
  * Shared WGSL primitives for Wave 5.2 ReSTIR DI:
  *   - PCG RNG + toroidally-shifted Jimenez IGN blue-noise step generator
  *   - 16 B/px self-contained reservoir pack/unpack (`rgba32uint`)
@@ -354,9 +529,34 @@ fn restir_rng_init(pixel: vec2u, frame_index: u32, salt: u32) -> u32 {
   return restir_pcg(pixel.x + restir_pcg(pixel.y + restir_pcg(frame_index * 17u + salt)));
 }
 
+fn restir_rand_u32(state: ptr<function, u32>) -> u32 {
+  *state = restir_pcg(*state);
+  return *state;
+}
+
 fn restir_rand_f32(state: ptr<function, u32>) -> f32 {
   *state = restir_pcg(*state);
   return f32(*state >> 8u) * (1.0 / 16777216.0);
+}
+
+// Half-open stratified draw [floor(s * K / S), floor((s + 1) * K / S)) for S = min(K, 32).
+// Returns vec2u(candidate_index, stratum_width) with exact uniform 1 / stratum_width probability via 32-bit rejection.
+fn restir_stratified_draw(s: u32, strata: u32, k_pix: u32, rng: ptr<function, u32>) -> vec2u {
+  let lo = (s * k_pix) / strata;
+  let hi = ((s + 1u) * k_pix) / strata;
+  let n_s = hi - lo;
+  if (n_s <= 1u) {
+    return vec2u(lo, 1u);
+  }
+  let threshold = (0u - n_s) % n_s;
+  var r = restir_rand_u32(rng);
+  for (var attempt = 0u; attempt < 4u; attempt++) {
+    if (r >= threshold) {
+      break;
+    }
+    r = restir_rand_u32(rng);
+  }
+  return vec2u(lo + (r % n_s), n_s);
 }
 
 // Toroidally-shifted Jimenez IGN: exact blue-noise spatial spectrum across pixels
@@ -384,8 +584,9 @@ fn restir_glossy_weight(roughness: f32) -> f32 {
 }
 
 fn restir_pack_reservoir(r: RestirReservoir, pre_exposure: f32) -> vec4u {
+  let eff_exp = clamp(pre_exposure, 1.0e-6, 1.0e6);
   let safe_w = select(0.0, r.weight_w, r.weight_w > 0.0 && r.weight_w < 3.402823e38 && r.light_tuple != RESTIR_NULL_LIGHT);
-  let phat_scaled = clamp(r.target_pdf * pre_exposure, 0.0, 65000.0);
+  let phat_scaled = clamp(r.target_pdf * eff_exp, 0.0, 65000.0);
   let lin_z = clamp(r.linear_depth, 0.0, 65000.0);
   let z_word = pack2x16float(vec2f(phat_scaled, lin_z));
   let m_bits = min(r.m, 31u);
@@ -396,12 +597,13 @@ fn restir_pack_reservoir(r: RestirReservoir, pre_exposure: f32) -> vec4u {
 }
 
 fn restir_unpack_reservoir(raw: vec4u, pre_exposure: f32) -> RestirReservoir {
+  let eff_exp = clamp(pre_exposure, 1.0e-6, 1.0e6);
   let z_pair = unpack2x16float(raw.z);
   let w_word = raw.w;
   return RestirReservoir(
     raw.x,
     bitcast<f32>(raw.y),
-    z_pair.x / max(pre_exposure, 1.0e-4),
+    z_pair.x / eff_exp,
     z_pair.y,
     w_word & 31u,
     ((w_word >> 5u) & 1u) != 0u,
@@ -410,10 +612,55 @@ fn restir_unpack_reservoir(raw: vec4u, pre_exposure: f32) -> RestirReservoir {
   );
 }
 
+fn restir_light_tuple_is_live(tuple: u32) -> bool {
+  if (tuple == RESTIR_NULL_LIGHT) {
+    return false;
+  }
+  let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
+  var address = 0xffffffffu;
+  var bitmap = 0u;
+  var bit = 0u;
+  if (kind == 0u) {
+    let page = slot / POINT_LIGHTS_ELEMENTS_PER_PAGE;
+    if (page >= ${POINT_LIGHT_DESCRIPTOR.page_limit}u) {
+      return false;
+    }
+    bit = (slot % POINT_LIGHTS_ELEMENTS_PER_PAGE) % 32u;
+    address = point_lights_page_address(&node, page);
+    if (address != 0xffffffffu) {
+      bitmap = point_lights_page_bitmap_word(&node, address, (slot % POINT_LIGHTS_ELEMENTS_PER_PAGE) / 32u);
+    }
+  } else if (kind == 1u) {
+    let page = slot / SPOT_LIGHTS_ELEMENTS_PER_PAGE;
+    if (page >= ${SPOT_LIGHT_DESCRIPTOR.page_limit}u) {
+      return false;
+    }
+    bit = (slot % SPOT_LIGHTS_ELEMENTS_PER_PAGE) % 32u;
+    address = spot_lights_page_address(&node, page);
+    if (address != 0xffffffffu) {
+      bitmap = spot_lights_page_bitmap_word(&node, address, (slot % SPOT_LIGHTS_ELEMENTS_PER_PAGE) / 32u);
+    }
+  } else if (kind == 2u) {
+    let page = slot / RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE;
+    if (page >= ${RECT_AREA_LIGHT_DESCRIPTOR.page_limit}u) {
+      return false;
+    }
+    bit = (slot % RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE) % 32u;
+    address = rect_area_lights_page_address(&node, page);
+    if (address != 0xffffffffu) {
+      bitmap = rect_area_lights_page_bitmap_word(&node, address, (slot % RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE) / 32u);
+    }
+  } else {
+    return false;
+  }
+  return address != 0xffffffffu && (bitmap & (1u << bit)) != 0u;
+}
+
 fn restir_load_cached_light(tuple: u32) -> RestirCachedLight {
   var out: RestirCachedLight;
   out.light_info = vec4u(RESTIR_NULL_LIGHT, 0u, 0u, 0u);
-  if (tuple == RESTIR_NULL_LIGHT) {
+  if (!restir_light_tuple_is_live(tuple)) {
     return out;
   }
   let slot = tuple & 0xffffffu;
@@ -495,11 +742,23 @@ fn restir_cached_point_spot_info(L: RestirCachedLight, pos: vec3f) -> GpuPrimiti
   return incident;
 }
 
-// Albedo-normalized, zero-bias, full-support incident-irradiance proxy target PDF
-// operating on pre-decoded RestirCachedLight (zero GPUDatabase reads, zero divisions for rects).
-// Depends ONLY on (pos, normal, relaxed_hemi) + light record so spatial/temporal GRIS Pairwise MIS
-// can evaluate neighbor_target(canonical_light) from the 16 B self-contained reservoir with ZERO G-Buffer read!
-fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f32 {
+// Dual-lobe (diffuse hemisphere + view-reflection GGX cone) proxy boost depending ONLY on
+// (pos, normal, cam_pos) + light record so spatial/temporal GRIS Pairwise MIS stays 100% symmetric
+// from the 16 B self-contained reservoir with ZERO extra G-Buffer reads in Pass 2A-1.
+fn restir_spec_proxy_boost(pos: vec3f, normal: vec3f, cam_pos: vec3f, wi: vec3f, ang_r2: f32) -> f32 {
+  let to_cam = cam_pos - pos;
+  let cam_d2 = dot(to_cam, to_cam);
+  let view_dir = select(normal, to_cam * inverseSqrt(cam_d2), cam_d2 > 1.0e-10);
+  let refl_dir = reflect(-view_dir, normal);
+  let r_dot_l = saturate(dot(refl_dir, wi));
+  let a_broad = 0.14 + 0.35 * ang_r2;
+  let k_broad = a_broad / max(1.0 - r_dot_l + a_broad, 1.0e-3);
+  let a_med = 0.04 + 0.25 * ang_r2;
+  let k_med = a_med / max(1.0 - r_dot_l + a_med, 1.0e-3);
+  return 0.28 * (k_broad * k_broad) + 0.14 * (k_med * k_med);
+}
+
+fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, cam_pos: vec3f, relaxed_hemi: bool) -> f32 {
   let lum = restir_luma(L.color_area.xyz);
   if (L.light_info.x == RESTIR_NULL_LIGHT || !(lum > 0.0)) {
     return 0.0;
@@ -545,8 +804,11 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
       max(abs(emitter_cos_raw) * inv_dc, 0.15),
       two_sided
     );
-    let cos_surf = clamp(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
-    return max(lum * range_window * omega * cos_light * cos_surf, 1.0e-6);
+    let dir_c = to_closest * inv_dist;
+    let cos_surf = clamp(max(dot(dir_c, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
+    let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dist * inv_dist), 0.0, 0.64);
+    let spec_term = restir_spec_proxy_boost(pos, normal, cam_pos, dir_c, ang_r2);
+    return max(lum * range_window * omega * cos_light * (cos_surf + spec_term), 1.0e-6);
   }
   let incident = restir_cached_point_spot_info(L, pos);
   let ps_lum = restir_luma(incident.color);
@@ -557,7 +819,8 @@ fn restir_cached_phat(L: RestirCachedLight, pos: vec3f, normal: vec3f, relaxed_h
   if (!relaxed_hemi && no_l <= 0.0) {
     return 0.0;
   }
-  return max(ps_lum * max(no_l, 0.05) * RECIPROCAL_PI, 1.0e-6);
+  let spec_term = restir_spec_proxy_boost(pos, normal, cam_pos, incident.direction, incident.radius * incident.radius);
+  return max(ps_lum * (max(no_l, 0.05) + spec_term) * RECIPROCAL_PI, 1.0e-6);
 }
 
 // Fast Trowbridge-Reitz GGX solid-angle specular ranking estimate at a candidate point on a RectAreaLight.
@@ -913,7 +1176,7 @@ fn restir_find_wg_index(tuple: u32, wg_admitted: u32) -> u32 {
   return 0xffu;
 }
 
-fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f32 {
+fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, cam_pos: vec3f, relaxed_hemi: bool) -> f32 {
   let info = wg_lights[idx].light_info;
   let ca = wg_lights[idx].color_area;
   let lum = restir_luma(ca.xyz);
@@ -965,10 +1228,13 @@ fn restir_wg_phat(idx: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool) -> f3
       max(abs(emitter_cos_raw) * inv_dc, 0.15),
       two_sided
     );
-    let cos_surf = clamp(max(dot(to_closest * inv_dist, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
-    return max(lum * range_window * omega * cos_light * cos_surf, 1.0e-6);
+    let dir_c = to_closest * inv_dist;
+    let cos_surf = clamp(max(dot(dir_c, normal), max_z_n * inv_dist * 0.5), 0.05, 1.0);
+    let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dist * inv_dist), 0.0, 0.64);
+    let spec_term = restir_spec_proxy_boost(pos, normal, cam_pos, dir_c, ang_r2);
+    return max(lum * range_window * omega * cos_light * (cos_surf + spec_term), 1.0e-6);
   }
-  return restir_cached_phat(wg_lights[idx], pos, normal, relaxed_hemi);
+  return restir_cached_phat(wg_lights[idx], pos, normal, cam_pos, relaxed_hemi);
 }
 
 fn restir_wg_mrp_score(
@@ -1184,17 +1450,17 @@ fn restir_wg_eval_mode_a(
   return vec2f(ps_phat, ps_mrp);
 }
 
-fn restir_eval_phat(tuple: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool, wg_admitted: u32) -> f32 {
+fn restir_eval_phat(tuple: u32, pos: vec3f, normal: vec3f, cam_pos: vec3f, relaxed_hemi: bool, wg_admitted: u32) -> f32 {
   if (tuple == RESTIR_NULL_LIGHT) {
     return 0.0;
   }
   if (wg_admitted > 0u) {
     let idx = restir_find_wg_index(tuple, wg_admitted);
     if (idx < ${wgCap}u) {
-      return restir_wg_phat(idx, pos, normal, relaxed_hemi);
+      return restir_wg_phat(idx, pos, normal, cam_pos, relaxed_hemi);
     }${wgCap === 16 ? "\n    return 0.0;" : ""}
   }
-  ${wgCap === 16 ? "return 0.0;" : "return restir_cached_phat(restir_load_cached_light(tuple), pos, normal, relaxed_hemi);"}
+  ${wgCap === 16 ? "return 0.0;" : "return restir_cached_phat(restir_load_cached_light(tuple), pos, normal, cam_pos, relaxed_hemi);"}
 }
 `;
 }
@@ -1270,6 +1536,9 @@ export function restirShadeHelpersWgsl(
     wgOnly
       ? ` else { return 1.0; }`
       : ` else {
+    if (!restir_light_tuple_is_live(tuple)) {
+      return 1.0;
+    }
     let slot = tuple & 0xffffffu;
     if (kind == 2u) {
       let s = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
@@ -1334,7 +1603,7 @@ export function restirShadeHelpersWgsl(
   let kind = tuple >> 24u;`
     : /* wgsl */ `
   let tuple = select(tuple_in, wg_lights[wg_idx].light_info.x, wg_idx < ${wgCap}u);
-  if (tuple == RESTIR_NULL_LIGHT) {
+  if (tuple == RESTIR_NULL_LIGHT || (wg_idx >= ${wgCap}u && !restir_light_tuple_is_live(tuple))) {
     return out;
   }
   let kind = tuple >> 24u;`;
