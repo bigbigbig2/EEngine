@@ -88,9 +88,9 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 **P5 的最终适用范围**为逐机位静态画面与 60 FPS 连续动态序列，均以相同场景、时刻及显示条件的独立 Cycles 参考对照。按用户 V2 目标，除既有 LDR FLIP 均值要求外同时要求中位数 ≤ 0.05。五主项同帧记账闭合与 11+ 光传输子项、五类 BSDF 的外部真值误差分别报告，物理闭合残差 ≤ 0.1%。外部误差的分母、零值处理、参考不确定度与同域对照见[设计 C7](../design/eengine-endgame-architecture-v2.md)。目标中的“95%”由各项独立约束表达，JOD 9.5 不能换算成物理正确率。
 
-[静态现行配置](../../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)已判 JOD、FLIP **均值**、低于 0.1 的像素比例、显示自检和提交的打分结果。中位数、完整卡片与请求集合、全路径独立对账、完整动态 Cycles 视频仍需实施。按[计划 J](../design/eengine-endgame-refactoring-plan-v2.md)逐项复核，未完成正式校准的格子保留待验证，禁止更换参考或放宽门槛。
+[静态现行配置](../../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)已判 JOD、FLIP **均值**、低于 0.1 的像素比例、显示自检，A1 已接入请求集合与 14 键检查。正式资格仍需判定档参考、原始精度、中位数、全路径独立对账与完整动态 Cycles 序列。局部与 HDR 统计只报告。按[计划 J](../design/eengine-endgame-refactoring-plan-v2.md)逐项复核，未完成正式校准的格子保留待验证。
 
-现役 `roofline-ledger` 是诊断与筛选工具。计时范围需要核对融合后的实际工作，未建模范围可能已含在 production union 中。`audit --motion` 的逐帧等待无法覆盖连续在途压力，`zero-tax` 读取的内存摘要会截断，`evaluateAbba` 默认允许 2% 回归。P1–P4 按[验证入口](../VALIDATION.md)与[计划 V2 的 A 卡](../design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)逐项补证。P1–P5 同条件有证、用户实机确认后才有最终资格。
+`roofline-ledger` 分开输出回归筛查（默认允许 2% 回退）与同臂标定后的 `abba.netWin`。净胜还需确认同设备、同窗口、计时合格和画质零退化。`audit --motion` 有单次采集帧数及逐帧等待限制，`zero-tax` 的前 20 项内存摘要与名称匹配只供定位。D 要核对全部分配、共享消费者、最后 fence 和连续在途事件。P1–P5 同条件有证、用户实机确认后才有最终资格。
 
 ## 4. 现役性能分账索引与核心待清偿架构欠账
 

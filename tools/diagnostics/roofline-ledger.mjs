@@ -17,7 +17,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { sampleGpuClocks } from "./lib/gpu-clock.mjs";
+import { probeGpuClockLock, sampleGpuClocks } from "./lib/gpu-clock.mjs";
+import { buildReceipt } from "./lib/evidence-set.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, openSession } from "./browser/session.mjs";
 import {
@@ -291,6 +292,27 @@ async function main() {
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("Renderer produced no frame after configuring scene");
     await waitWorldSdfQuiet(session, adapter);
     await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
+    const capabilities = await session.ecp("session", "capabilities", {}).catch(() => null);
+    const adapterInfo = await session.page.evaluate(async () => {
+      const a = await navigator.gpu?.requestAdapter?.();
+      const info = a?.info ?? null;
+      return info
+        ? { vendor: info.vendor ?? null, architecture: info.architecture ?? null, device: info.device ?? null, description: info.description ?? null }
+        : null;
+    }).catch(() => null);
+    const initialClock = sampleGpuClocks();
+    const clockLock = probeGpuClockLock({ sample: initialClock });
+    const host = {
+      chromeVersion: session.chromeVersion ?? null,
+      adapter: adapterInfo,
+      hasTimestampQuery: capabilities?.hasTimestampQuery ?? null,
+      driverVersion: initialClock.driverVersion ?? null,
+      gpuName: initialClock.name ?? null,
+      clockLock,
+      gpuLockFile: lock.lockFile
+    };
+    const caseDir = resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}`);
+    const receipt = buildReceipt({ repoRoot: REPO_ROOT, caseDir, args, extra: { gpuLockFile: lock.lockFile, chromeVersion: session.chromeVersion ?? null, driverVersion: initialClock.driverVersion ?? null } });
 
     if (args.mode === "audit") {
       const poseIds = args.poses ?? (caseDef.compare?.poses?.slice(0, 2) ?? [args.pose]);
@@ -317,12 +339,17 @@ async function main() {
           tail = evaluateTailSpikes(mCap.gpuCommandMs, mCap.hostAttemptWallMs);
         }
         if (capture.scopeKeyCollisions?.length) roofline.status = "INVALID";
-        poses.push({ id, roofline, tail, scopeKeyCollisions: capture.scopeKeyCollisions ?? [] });
+        const timing = {
+          timestampResolution: capture.timestampResolution ?? null,
+          clock: capture.clock ?? null,
+          frameSamplesMs: capture.frameSamplesMs ?? null
+        };
+        poses.push({ id, roofline, timing, tail, scopeKeyCollisions: capture.scopeKeyCollisions ?? [] });
         log("pose", { id, status: roofline.status, etaPct: roofline.frame?.modeledAggregateEtaPct, tailStatus: tail?.status ?? null });
       }
       const statuses = poses.flatMap((p) => [p.roofline.status, ...(p.tail ? [p.tail.status] : [])]);
       const status = combine(statuses);
-      report = { protocol: "eengine-roofline-ledger-v1", mode: "audit", status, gpu, poses };
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "audit", status, gpu, host, receipt, poses };
     } else if (args.mode === "zero-tax") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
       await adapter.setPose(session, pose);
@@ -341,7 +368,7 @@ async function main() {
       }
       const statuses = zeroTax.map((z) => z.status);
       const status = combine(statuses);
-      report = { protocol: "eengine-roofline-ledger-v1", mode: "zero-tax", status, gpu, zeroTax };
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "zero-tax", status, gpu, host, receipt, zeroTax };
     } else if (args.mode === "abba") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
       const runLeg = async (label, overrides, effects) => {
@@ -358,12 +385,22 @@ async function main() {
         const samples = caps.flatMap((c) => c.frameSamplesMs ?? []);
         const sorted = [...samples].sort((x, y) => x - y);
         const p50 = sorted.length ? sorted[Math.floor(0.5 * (sorted.length - 1))] : cap.gpuProductionUnionMs?.p50;
-        // Timing evidence of the merged leg: worst timestamp resolution over the captures, clocks from first to last.
+        // Timing evidence of the merged leg: preserve every capture segment so start/end clocks can never hide mid-leg drift (plan V2 §2.9 R0b · Q17).
         const res = caps.map((c) => c.timestampResolution).filter(Boolean);
         const worst = res.length === caps.length ? res.reduce((w, r) => (r.quantized || Number(r.gcdNs) > Number(w.gcdNs) ? r : w)) : null;
         const timestampResolution = worst ? { ...worst, samples: Math.min(...res.map((r) => r.samples)) } : null;
-        const clock = { before: caps[0].clock?.before, after: caps[caps.length - 1].clock?.after };
-        const merged = { ...cap, frameSamplesMs: samples, gpuProductionUnionMs: { ...(cap.gpuProductionUnionMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []), timestampResolution, clock };
+        const clockSamples = caps.flatMap((c) => [c.clock?.before, c.clock?.after]).filter(Boolean);
+        const clock = { before: caps[0].clock?.before, after: caps[caps.length - 1].clock?.after, samples: clockSamples };
+        const segments = caps.map((c, index) => ({
+          index,
+          capturedFrames: c.capturedFrames ?? null,
+          completeGpuFrames: c.completeGpuFrames ?? null,
+          unionP50Ms: c.gpuProductionUnionMs?.p50 ?? null,
+          commandP50Ms: c.gpuCommandMs?.p50 ?? null,
+          timestampResolution: c.timestampResolution ?? null,
+          clock: c.clock ?? null
+        }));
+        const merged = { ...cap, frameSamplesMs: samples, gpuProductionUnionMs: { ...(cap.gpuProductionUnionMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []), timestampResolution, clock, segments };
         log("abba-leg", { leg: label, unionP50Ms: p50, frames: samples.length, captures: caps.length });
         return merged;
       };
@@ -378,17 +415,31 @@ async function main() {
       const calPath = resolve(REPO_ROOT, ".local/validation", `abba-null-${String(gpu?.id ?? gpu?.name ?? "gpu").replace(/[^\w.-]+/g, "_")}.json`);
       const cal = !sameArmsRun && existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
       const abba = evaluateAbba({ A1, B1, B2, A2 }, { nullResidualMs: cal?.nullResidualMs ?? null });
-      if (sameArmsRun && Number.isFinite(abba.netWin?.diffMs)) {
-        // Runs accumulate; the calibration is the LARGEST identical-arms residual seen on this host (two runs on
-        // GTX 1650 Ti gave 0.22 and 0.02 ms: one run alone would understate the positional/thermal effect).
+      let updatedCalibration = cal;
+      if (sameArmsRun && abba.status !== "INVALID" && Number.isFinite(abba.netWin?.diffMs)) {
+        // Runs accumulate only when timing/clock validity passed; the calibration is the LARGEST identical-arms residual seen on this host.
         const prev = existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
         const runs = [...(prev?.runs ?? []), { pose: args.pose, frames: args.frames, captures: args.captures, residualMs: Math.abs(abba.netWin.diffMs), legMeansMs: abba.netWin.legMeansMs, out: outRoot, at: new Date().toISOString() }];
         mkdirSync(resolve(calPath, ".."), { recursive: true });
-        writeFileSync(calPath, JSON.stringify({ protocol: "eengine-abba-null-v2", gpu, nullResidualMs: Math.max(...runs.map((x) => x.residualMs)), runs }, null, 2));
+        updatedCalibration = { protocol: "eengine-abba-null-v2", gpu, nullResidualMs: Math.max(...runs.map((x) => x.residualMs)), runs };
+        writeFileSync(calPath, JSON.stringify(updatedCalibration, null, 2));
       }
       const collisions = [A1, B1, B2, A2].flatMap((l) => l.scopeKeyCollisions ?? []);
-      log("abba", { regression: abba.status, deltaPct: abba.deltaPct, netWin: abba.netWin, sameArms: sameArmsRun, calibration: cal ? calPath : null });
-      report = { protocol: "eengine-roofline-ledger-v1", mode: "abba", status: collisions.length ? "INVALID" : abba.status, gpu, sameArms: sameArmsRun, calibration: cal, abba, scopeKeyCollisions: collisions };
+      log("abba", { regression: abba.status, deltaPct: abba.deltaPct, netWin: abba.netWin, sameArms: sameArmsRun, calibration: existsSync(calPath) ? calPath : null });
+      report = {
+        protocol: "eengine-roofline-ledger-v1",
+        mode: "abba",
+        status: collisions.length ? "INVALID" : abba.status,
+        gpu,
+        host,
+        receipt,
+        sameArms: sameArmsRun,
+        calibrationSource: existsSync(calPath) ? calPath : null,
+        calibration: updatedCalibration,
+        abba,
+        legs: { A1, B1, B2, A2 },
+        scopeKeyCollisions: collisions
+      };
     } else {
       throw new Error(`Unknown roofline mode '${args.mode}'`);
     }

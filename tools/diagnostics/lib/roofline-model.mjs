@@ -10,7 +10,7 @@ export const TIMESTAMP_MIN_SAMPLES = 16;
  * Timing self-proof (refactoring plan V2 §2.9 R0-5): null when the capture proves unquantized timestamps and stable
  * clocks, else the INVALID reason. A capture without the evidence is not evidence.
  */
-export function timingInvalidReason(capture) {
+function singleTimingInvalidReason(capture) {
   const ts = capture?.timestampResolution;
   if (!ts || !(ts.samples >= TIMESTAMP_MIN_SAMPLES)) {
     return `no timestamp-resolution evidence (needs >= ${TIMESTAMP_MIN_SAMPLES} raw GPU ticks)`;
@@ -19,6 +19,23 @@ export function timingInvalidReason(capture) {
     return `GPU timestamps are quantized (raw tick GCD ${ts.gcdNs} ns): run with chrome://flags/#enable-webgpu-developer-features`;
   }
   return clockInvalidReason(capture.clock);
+}
+
+export function timingInvalidReason(capture) {
+  const top = singleTimingInvalidReason(capture);
+  if (top) return top;
+  if (Array.isArray(capture?.segments) && capture.segments.length > 0) {
+    for (let i = 0; i < capture.segments.length; i++) {
+      const segBad = singleTimingInvalidReason(capture.segments[i]);
+      if (segBad) return `segment ${i}: ${segBad}`;
+    }
+    const allClockSamples = capture.segments.flatMap((s) => [s?.clock?.before, s?.clock?.after]).filter(Boolean);
+    if (allClockSamples.length >= 2) {
+      const spanBad = clockInvalidReason({ samples: allClockSamples });
+      if (spanBad) return spanBad;
+    }
+  }
+  return null;
 }
 
 /** Reference GPU physical peak specifications (`docs/performance/README.md` §2.2). */

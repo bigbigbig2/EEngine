@@ -21,8 +21,10 @@ import {
   evaluateSteadyRoofline,
   evaluateTailSpikes,
   evaluateZeroWhenOff,
-  resolveGpuProfile
+  resolveGpuProfile,
+  timingInvalidReason
 } from "../diagnostics/lib/roofline-model.mjs";
+import { clockInvalidReason, probeGpuClockLock, sampleGpuClocks } from "../diagnostics/lib/gpu-clock.mjs";
 import { parseRooflineArgs } from "../diagnostics/roofline-ledger.mjs";
 
 test("GPU reference profiles reproduce docs/performance/README.md §2.2 physical 1080p bandwidth floors", () => {
@@ -209,4 +211,69 @@ test("roofline-ledger.mjs CLI: argument parsing & offline JSON->HTML report pipe
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("Q17 timing self-proof: multi-segment clocks prevent start/end masking and probeGpuClockLock resets on success", () => {
+  const clk = (sm, mem = 6000) => ({ available: true, smMHz: sm, memMHz: mem });
+  const tsOk = { samples: 64, gcdNs: "1", quantized: false };
+
+  // Matching start (1860 MHz) and end (1860 MHz) MUST NOT mask a mid-leg dip to 1710 MHz (8.8% > 2%).
+  const maskedLeg = {
+    hasTimestampQuery: true,
+    timestampResolution: tsOk,
+    clock: { before: clk(1860), after: clk(1860), samples: [clk(1860), clk(1860), clk(1710), clk(1710), clk(1860), clk(1860)] },
+    segments: [
+      { timestampResolution: tsOk, clock: { before: clk(1860), after: clk(1860) } },
+      { timestampResolution: tsOk, clock: { before: clk(1710), after: clk(1710) } },
+      { timestampResolution: tsOk, clock: { before: clk(1860), after: clk(1860) } }
+    ]
+  };
+  assert.match(clockInvalidReason(maskedLeg.clock), /across 6 capture samples/);
+  assert.match(timingInvalidReason(maskedLeg), /moved/);
+
+  // Segment-level quantized timestamps must be caught even if top-level looks fine.
+  const segQuantized = {
+    hasTimestampQuery: true,
+    timestampResolution: tsOk,
+    clock: { before: clk(1860), after: clk(1860) },
+    segments: [
+      { timestampResolution: tsOk, clock: { before: clk(1860), after: clk(1860) } },
+      { timestampResolution: { samples: 64, gcdNs: "65536", quantized: true }, clock: { before: clk(1860), after: clk(1860) } }
+    ]
+  };
+  assert.match(timingInvalidReason(segQuantized), /segment 1: GPU timestamps are quantized/);
+
+  // sampleGpuClocks parses 6-column CSV with driverVersion.
+  const parsed = sampleGpuClocks({
+    run: () => ({ status: 0, stdout: "NVIDIA GeForce GTX 1650 Ti, 581.42, 1860, 6000, 1950, 0x0000000000000004\n" })
+  });
+  assert.equal(parsed.available, true);
+  assert.equal(parsed.driverVersion, "581.42");
+  assert.equal(parsed.smMHz, 1860);
+
+  // probeGpuClockLock: unsupported / insufficient permission on mobile GPU falls back to bracketed sampling.
+  const callsUnsup = [];
+  const unsup = probeGpuClockLock({
+    sample: parsed,
+    run: (_exe, args) => {
+      callsUnsup.push(args.join(" "));
+      return { status: 3, stderr: "Setting applications clocks is not supported for GPU 00000000:01:00.0." };
+    }
+  });
+  assert.equal(unsup.attempted, true);
+  assert.equal(unsup.supported, false);
+  assert.equal(unsup.policy, "bracketed-sampling-2pct-gate");
+  assert.deepEqual(callsUnsup, ["-lgc 1860,1860", "-lmc 6000,6000"]);
+
+  // probeGpuClockLock: if locking succeeds, immediately resets with -rgc / -rmc.
+  const callsSup = [];
+  const sup = probeGpuClockLock({
+    sample: parsed,
+    run: (_exe, args) => {
+      callsSup.push(args.join(" "));
+      return { status: 0, stdout: "Clocks set." };
+    }
+  });
+  assert.equal(sup.supported, true);
+  assert.deepEqual(callsSup, ["-lgc 1860,1860", "-rgc", "-lmc 6000,6000", "-rmc"]);
 });

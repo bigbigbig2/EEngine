@@ -1,39 +1,45 @@
 #!/usr/bin/env node
-// L1 write-domain capture check (refactoring plan V2 §2.2 step 3, A2 / Q6): one gi-lab view, dynamics off.
-//   node tools/diagnostics/capture-check.mjs [--view cornell] [--out file.json]
-// Controls (each must come out as stated, otherwise the run FAILs):
-//   unarmed      pre_taa_hdr unavailable while the taa.input tap is not armed (no silent fallback)
-//   stale        armed but no frame committed since arming -> unavailable
-//   tap          after one frame: tap available, tagged with the committed TAA frame
-//   jitter       static camera, next frame: the tap is tagged with the next TAA frame and its content changes
-//                (jittered reconstruction input). The input/output mean ratio is REPORTED, not gated: it measures
-//                the reconstruction's energy (plan V2 §3 E, Q12), not the capture; the tap's identity rests on
-//                the frame tag, the jitter change and the poison control.
-//   poison       a known pattern written into the recycled transient after submit: pre_taa_hdr_legacy reads the
-//                pattern, the tap is bit-identical to its pre-poison read
-//   off          clearing the taps frees every staging byte and pre_taa_hdr is unavailable again
-//   sssr stages  sssr_trace and sssr_raw both available on the same grid and not identical (denoise ran)
-// Exit code follows verdict.mjs. Summary (no pixel arrays) in .local/validation/a2-capture-<stamp>.json.
+// L1 write-domain capture check (refactoring plan V2 §2.2 step 3, A2 / Q6; warm-session L1 support §2.9 R0-4 / Q16).
+//   node tools/diagnostics/capture-check.mjs [--view specular] [--settle 240] [--warm] [--out file.json]
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { daemonRpc } from "../ecp/client.mjs";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession } from "./browser/session.mjs";
+import {
+  DEFAULT_COLD_AUDIT_EVERY,
+  buildL1Receipt,
+  defaultWarmLedgerPath,
+  gateWarmL1Run,
+  loadWarmLedger,
+  prepareZeroStateL1Session,
+  readPageStateManifest,
+  recordColdRunInLedger,
+  saveWarmLedger,
+  withTimeout
+} from "./lib/warm-l1.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
 
-const CASE = "pg-seed-gi-lab";
+export const CAPTURE_CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
-const OFF = { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
 
-function parseArgs(argv) {
-  const o = { view: "specular", out: null, settle: 240 };
+export function parseCaptureArgs(argv) {
+  const o = { view: "specular", out: null, settle: 240, warm: false, auditEvery: DEFAULT_COLD_AUDIT_EVERY, ledger: null };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--view") o.view = argv[++i];
     else if (argv[i] === "--settle") o.settle = Number(argv[++i]);
     else if (argv[i] === "--out") o.out = argv[++i];
+    else if (argv[i] === "--warm") o.warm = true;
+    else if (argv[i] === "--audit-every") o.auditEvery = Number(argv[++i]);
+    else if (argv[i] === "--ledger") o.ledger = argv[++i];
     else throw new Error(`unknown option ${argv[i]}`);
   }
   return o;
+}
+
+export function canonicalCaptureArgs(args) {
+  return { view: args.view ?? "specular", settle: Number(args.settle ?? 240) };
 }
 
 const W709 = [0.2126, 0.7152, 0.0722];
@@ -59,26 +65,19 @@ function relDiff(a, b) {
   return { rel: m > 0 ? (2 * d) / m : 0, changedValues: changed };
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
-  const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${CASE}/pg.case.json`), "utf8"));
+export async function runCaptureOnPreparedSession(session, args, caseDef, { quiet = false } = {}) {
   const adapter = ADAPTERS[caseDef.adapter];
-  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "a2-capture", waitMs: 120_000 });
-  const t0 = Date.now();
+  const emit = quiet ? () => {} : log;
   const r = {};
   const cap = (s, names) => captureChannels(s, names, { float32: true });
-  let session;
+  const tSettle = Date.now();
   try {
-    session = await openSession({ viewport: caseDef.viewport });
-    await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
-    await adapter.ready(session);
-    await adapter.configure(session, caseDef);
-    await adapter.setDynamics(session, OFF);
-    if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
     await adapter.setPose(session, { view: args.view });
     await adapter.step(session, args.settle);
-    log("loaded", { ms: Date.now() - t0, view: args.view });
+    const settleMs = Date.now() - tSettle;
+    emit("settled", { settleMs, view: args.view });
 
+    const tJudge = Date.now();
     await session.ecp("visual", "clear_capture_taps", {});
     const unarmed = await cap(session, ["pre_taa_hdr"]);
     r.unarmed = { status: unarmed.pre_taa_hdr.available ? "FAIL" : "PASS", reason: unarmed.pre_taa_hdr.reason ?? null };
@@ -100,8 +99,10 @@ async function main() {
     const frameAdvanced = f2.pre_taa_hdr.probe?.taaFrame === (f1.pre_taa_hdr.probe?.taaFrame ?? -9) + 1;
     r.jitter = {
       status: change && change.changedValues > 0 && frameAdvanced ? "PASS" : "FAIL",
-      frameToFrame: change, frameAdvanced,
-      reconstructionEnergy: { status: "INFO", owner: "E (Q12)", inputOverOutputMean: energy, inputMean: sTap?.mean ?? null, outputMean: sOut?.mean ?? null }, taaFrames: [f1.pre_taa_hdr.probe?.taaFrame, f2.pre_taa_hdr.probe?.taaFrame]
+      frameToFrame: change,
+      frameAdvanced,
+      reconstructionEnergy: { status: "INFO", owner: "E (Q12)", inputOverOutputMean: energy, inputMean: sTap?.mean ?? null, outputMean: sOut?.mean ?? null },
+      taaFrames: [f1.pre_taa_hdr.probe?.taaFrame, f2.pre_taa_hdr.probe?.taaFrame]
     };
 
     const before = await cap(session, ["pre_taa_hdr", "pre_taa_hdr_legacy"]);
@@ -111,32 +112,118 @@ async function main() {
     const legacyAfter = stats(after.pre_taa_hdr_legacy), legacyBefore = stats(before.pre_taa_hdr_legacy);
     r.poison = {
       status: poison.poisoned && tapSame?.changedValues === 0 && legacyAfter && legacyBefore && legacyAfter.mean > 10 * Math.max(legacyBefore.mean, 1e-6) ? "PASS" : poison.poisoned ? "FAIL" : "UNCOVERED",
-      poison, tapChangedValues: tapSame?.changedValues ?? null, legacyMeanBefore: legacyBefore?.mean ?? null, legacyMeanAfter: legacyAfter?.mean ?? null
+      poison,
+      tapChangedValues: tapSame?.changedValues ?? null,
+      legacyMeanBefore: legacyBefore?.mean ?? null,
+      legacyMeanAfter: legacyAfter?.mean ?? null
     };
 
     const sssr = await cap(session, ["sssr_trace", "sssr_raw"]);
     const sd = relDiff(sssr.sssr_trace, sssr.sssr_raw);
     r.sssrStages = {
       status: !sssr.sssr_trace.available || !sssr.sssr_raw.available ? "UNCOVERED" : sssr.sssr_trace.width === sssr.sssr_raw.width && sd && sd.changedValues > 0 ? "PASS" : "FAIL",
-      trace: stats(sssr.sssr_trace), resolved: stats(sssr.sssr_raw), traceVsResolved: sd, reasons: [sssr.sssr_trace.reason, sssr.sssr_raw.reason].filter(Boolean)
+      trace: stats(sssr.sssr_trace),
+      resolved: stats(sssr.sssr_raw),
+      traceVsResolved: sd,
+      reasons: [sssr.sssr_trace.reason, sssr.sssr_raw.reason].filter(Boolean)
     };
 
     const cleared = await session.ecp("visual", "clear_capture_taps", {});
     const offCap = await cap(session, ["pre_taa_hdr"]);
     r.off = { status: cleared.stagingBytes === 0 && !cleared.armed && !offCap.pre_taa_hdr.available ? "PASS" : "FAIL", cleared, armedStagingBytes: armedState.stagingBytes };
-    for (const [k, v] of Object.entries(r)) log(k, v);
+    for (const [k, v] of Object.entries(r)) emit(k, v);
+    const judgeMs = Date.now() - tJudge;
+    return { status: combine(Object.values(r).map((x) => x.status)), results: r, timings: { settleMs, judgeMs } };
   } finally {
-    await session?.close().catch(() => {});
-    lock.release();
+    await withTimeout(session.ecp("visual", "clear_capture_taps", {}), 3000, "capture teardown").catch(() => {});
   }
-  const status = combine(Object.values(r).map((x) => x.status));
-  const summary = { protocol: "eengine-a2-capture-v1", case: CASE, view: args.view, wallMs: Date.now() - t0, status, results: r };
-  const dir = resolve(REPO_ROOT, ".local/validation");
-  mkdirSync(dir, { recursive: true });
-  const out = args.out ? resolve(args.out) : join(dir, `a2-capture-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}.json`);
-  writeFileSync(out, JSON.stringify(summary, null, 2));
-  log("done", { status, wallMs: summary.wallMs, out });
-  process.exitCode = exitCodeFor(status);
 }
 
-main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 3; });
+export async function runColdCaptureCheck(rawArgs = {}) {
+  const args = { view: "specular", settle: 240, ...rawArgs };
+  const cArgs = canonicalCaptureArgs(args);
+  const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${CAPTURE_CASE}/pg.case.json`), "utf8"));
+  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "a2-capture", waitMs: 120_000 });
+  const t0 = Date.now();
+  let session;
+  let prep;
+  let outRun;
+  let afterManifest = null;
+  let cleanupMs = 0;
+  try {
+    session = await openSession({ viewport: caseDef.viewport });
+    prep = await prepareZeroStateL1Session(session, { repoRoot: REPO_ROOT, caseDef, tearDownFirst: false });
+    outRun = await withTimeout(runCaptureOnPreparedSession(session, cArgs, caseDef, { quiet: !!rawArgs.quiet }), 90_000, "capture check");
+    afterManifest = await readPageStateManifest(session, { repoRoot: REPO_ROOT, adapterId: caseDef.adapter });
+  } finally {
+    const tc = Date.now();
+    await session?.close().catch(() => {});
+    lock.release();
+    cleanupMs = Date.now() - tc;
+  }
+  const wallMs = Date.now() - t0;
+  const receipt = buildL1Receipt({
+    repoRoot: REPO_ROOT,
+    checkId: "capture",
+    caseId: CAPTURE_CASE,
+    args: cArgs,
+    mode: "cold",
+    extra: { gpuLockFile: lock.lockFile, chromeVersion: session?.chromeVersion ?? null }
+  });
+  return {
+    protocol: "eengine-a2-capture-v1",
+    mode: "cold",
+    case: CAPTURE_CASE,
+    view: cArgs.view,
+    settleFrames: cArgs.settle,
+    wallMs,
+    timings: {
+      startupMs: session?.startupMs ?? null,
+      loadMs: prep?.timings?.loadMs ?? null,
+      settleMs: outRun.timings.settleMs,
+      judgeMs: outRun.timings.judgeMs,
+      cleanupMs,
+      totalMs: wallMs
+    },
+    stateManifest: { before: prep.before, after: afterManifest },
+    receipt,
+    status: outRun.status,
+    results: outRun.results
+  };
+}
+
+async function main() {
+  const args = parseCaptureArgs(process.argv.slice(2));
+  const cArgs = canonicalCaptureArgs(args);
+  const ledgerPath = args.ledger ? resolve(args.ledger) : defaultWarmLedgerPath(REPO_ROOT);
+  const ledger = loadWarmLedger(ledgerPath);
+  let summary;
+  if (args.warm) {
+    const t0 = Date.now();
+    const warmRes = await daemonRpc("diag", "run_l1", { check: "capture", args: cArgs }, { timeoutMs: 150_000 });
+    warmRes.wallMs = Date.now() - t0;
+    const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${CAPTURE_CASE}/pg.case.json`), "utf8"));
+    summary = gateWarmL1Run({
+      checkId: "capture",
+      warmSummary: warmRes,
+      expectedState: { viewport: caseDef.viewport, renderScale: 1 },
+      ledger,
+      auditEvery: args.auditEvery
+    });
+    saveWarmLedger(ledgerPath, ledger);
+  } else {
+    summary = await runColdCaptureCheck(cArgs);
+    recordColdRunInLedger(ledger, "capture", summary);
+    saveWarmLedger(ledgerPath, ledger);
+  }
+  const dir = resolve(REPO_ROOT, ".local/validation");
+  mkdirSync(dir, { recursive: true });
+  const out = args.out ? resolve(args.out) : join(dir, `a2-capture-${args.warm ? "warm-" : ""}${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}.json`);
+  writeFileSync(out, JSON.stringify(summary, null, 2));
+  log("done", { mode: summary.mode, status: summary.status, downgraded: summary.downgraded ?? false, wallMs: summary.wallMs, out });
+  process.exitCode = exitCodeFor(summary.status);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 3; });
+}

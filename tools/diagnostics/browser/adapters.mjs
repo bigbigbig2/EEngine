@@ -13,21 +13,35 @@ function makeHookAdapter(id, hook, defaultPage) {
     },
     async ready(session, timeoutMs = 120_000) {
       const deadline = Date.now() + timeoutMs;
+      let lastState = "no response";
       while (Date.now() < deadline) {
         // A wedged renderer (seen on lighting-parity loads, 2026-12-10: renderer and GPU process idle) never
         // answers page.evaluate; race each poll so the deadline is real and the caller can relaunch.
         const poll = call(session, ({ hook }) => {
           const lab = globalThis[hook];
-          if (!lab) return null;
-          const r = lab.report();
-          return { ready: r.ready, failure: r.failure, gpuErrors: r.gpuErrors };
-        }).catch(() => null);
-        const state = await Promise.race([poll, new Promise((r) => setTimeout(() => r(null), 15_000))]);
+          if (!lab) return { phase: `waiting for ${hook}` };
+          const loading = document.querySelector(".engine-loading-screen");
+          const phase = loading?.dataset.stage ?? document.getElementById("phase")?.textContent;
+          const detail = loading?.querySelector(".els-detail")?.textContent;
+          try {
+            const report = lab.report();
+            return { ready: report.ready, failure: report.failure, gpuErrors: report.gpuErrors, frame: report.frame, phase, detail };
+          } catch (error) {
+            return { phase, detail, reportError: error.message };
+          }
+        }).catch((error) => ({ evaluationError: error.message }));
+        let timer;
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ phase: "page.evaluate timed out" }), Math.min(15_000, deadline - Date.now()));
+        });
+        const state = await Promise.race([poll, timeout]).finally(() => clearTimeout(timer));
         if (state?.failure) throw new Error(`${id} failed: ${state.failure}${state.gpuErrors?.length ? " :: " + state.gpuErrors.join(" | ") : ""}`);
         if (state?.ready) return state;
+        lastState = JSON.stringify(state);
+        if (session.page.isClosed()) throw new Error(`${id} page closed before ready: ${lastState}`);
         await new Promise((r) => setTimeout(r, 250));
       }
-      throw new Error(`${id} did not become ready`);
+      throw new Error(`${id} did not become ready: ${lastState}`);
     },
     async configure(session, caseDef) {
       await call(session, ({ hook, preset, dynamics }) => {

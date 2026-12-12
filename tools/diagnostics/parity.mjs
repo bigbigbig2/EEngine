@@ -24,7 +24,7 @@ const CALIBRATION = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json")
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 
 function parseArgs(argv) {
-  const o = { caseId: "pg-lighting-parity", poses: null, reference: false, scorecard: null, metricsOnly: null, check: false, poseSettle: null, coldPoses: false, seed: null };
+  const o = { caseId: "pg-lighting-parity", poses: null, reference: false, scorecard: null, metricsOnly: null, check: false, poseSettle: null, coldPoses: false, seed: null, noGlass: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--case") o.caseId = argv[++i];
@@ -35,6 +35,7 @@ function parseArgs(argv) {
     else if (a === "--pose-settle") o.poseSettle = Number(argv[++i]);
     else if (a === "--cold-poses") o.coldPoses = true;
     else if (a === "--seed") o.seed = Number(argv[++i]);
+    else if (a === "--no-glass") o.noGlass = true;
     else if (a === "--check") o.check = true;
     else throw new Error(`unknown option ${a}`);
   }
@@ -178,6 +179,7 @@ async function main() {
     if (args.poseSettle) cmpArgs.push("--pose-settle", String(args.poseSettle));
     if (args.coldPoses) cmpArgs.push("--cold-poses");
     if (args.seed !== null) cmpArgs.push("--seed", String(args.seed));
+    if (args.noGlass) cmpArgs.push("--no-glass");
     const r = await run(process.execPath, cmpArgs);
     const done = r.out.map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((j) => j?.stage === "done");
     if (r.code !== 0 || !done) { log("compare-failed", { code: r.code }); process.exitCode = 3; return; }

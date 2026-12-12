@@ -1,6 +1,6 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
-本页描述当前脚本实际提供的证据。开工清单与待补的判定见[计划 V2 的 A 卡](../../docs/design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)，最终画质与成本要求见[统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
+本页描述当前脚本实际提供的证据。开工看[计划 V2 §1](../../docs/design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)，最终画质与成本要求见[统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
 
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 | **硬件 Roofline & ABBA 自动门禁** | 逐 Scope 物理带宽/算力理论下限 $T_{\text{floor}}$、极限效率 $\eta$、P2 动态长尾尖刺、P4 关闭态 `0 Pass / 0 B`、四腿 `A1→B1→B2→A2` ABBA 归因 | `node tools/diagnostics/roofline-ledger.mjs`（§7） |
 | **参与介质 / 体积光雾解析真值** | 非网格效果（体积雾、丁达尔光束、大气单次散射、湿滑表面 PBR 映射）的双精度 T0 解析/数值真值与 Cycles 3D 密度场导出 | `tools/diagnostics/oracles/t0-analytic-volume.mjs`（§6） |
 | **快检（V1）** | 单机位按假设选择分项、收敛、缓存或计时，按根规则限制范围 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
-| **A3 参考与成本** | T1 双种子噪声（`parity.mjs --seed N` 后用 `t1-seed-noise.mjs`）、T2 资格（`t2-check.mjs`）、固定相机单刚体动态 T1（`dynamic-t1.mjs`）、动态覆盖矩阵（`dynamic-coverage.json`）。`roofline-ledger.mjs` 单次最多采 32 帧并连采（`--captures`）；`abba` 的 `netWin` 必须有同机相同两臂标定 | 见计划 V2 §2.8 |
+| **A3 参考与成本** | T1 双种子噪声（`parity.mjs --seed N` 后用 `t1-seed-noise.mjs`）、T2 资格（`t2-check.mjs`）、固定相机单刚体动态 T1（`dynamic-t1.mjs`）、动态覆盖矩阵（`dynamic-coverage.json`）。`roofline-ledger.mjs` 的 ABBA 默认每次采 32 帧并连采（`--captures`），`netWin` 必须有同机相同两臂标定 | 见计划 V2 §2.8 |
 | **A2 采集 L1** | 速度对解析投影（`velocity-check.mjs`）、写域捕获与 tap 负控（`capture-check.mjs`）、分项 RGB 闭合与缺证表（`terms-check.mjs`）、Capture 关闭态 WGSL 与分配对照（`wgsl-identity.mjs`）。各约 30–60 秒，单浏览器、整机 GPU 锁 | 见计划 V2 §2.7。`pre_taa_hdr` 需先 `visual.set_capture_taps {taps:["taa.input"]}`，否则明确不可用；`velocity` 为当前减上一帧、未抖动，w 为路径码 |
 | 缺陷诊断（gi-lab） | T0–T3、检测器与归因。`--render-scale` 改内部尺寸，实际超分走 Native TSR | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
 
@@ -58,7 +58,21 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 
 ### 1.3 参考图本身的误差
 
-默认主图为 128 spp 上限并启用 OIDN，可用来观察差距。`--reference` 将主图上限改为 1024、太阳 64、关闭降噪和焦散。`oracles/t1-cycles/render.py` 仍使用自适应采样，默认总反弹 8，漫射和光泽分别至多 6。正式对标还需独立种子与提高实际各瓣深度后的收敛证据。若两份参考的差异足以改变判定，应先解决参考精度，见[设计 C7](../../docs/design/eengine-endgame-architecture-v2.md)。
+迭代档主图上限 128 spp，启用 OIDN。`--reference` 使用 `T1_JUDGE`，主图 1024 spp、太阳 64 spp、焦散开、Filter Glossy 0，关闭降噪和自适应采样。`--metrics-only` 复用原采集档位。提交判定前核对 `summary.json` 的请求及 `cycles.options`、缓存 `meta.json` 的实际设置和 `gate.json`。参考身份和门槛依据见[设计 C7](../../docs/design/eengine-endgame-architecture-v2.md)。
+
+**R0b 操作顺序。** 下列为独立命令。实机串行，先检查首帧和退出，再按[计划 R0b](../../docs/design/eengine-endgame-refactoring-plan-v2.md#r0b-接手与退出)安排重渲。`--ready-only` 只走浏览器至所选机位产生有效帧，清理会话并释放锁后输出 `ready-only`。页面未就绪时保留最后阶段及控制台信息，先定位失败。
+
+```text
+node tools/diagnostics/compare-renderers.mjs --case pg-lighting-parity --poses hall --ready-only
+node tools/diagnostics/parity.mjs --poses hall,floor --cold-poses --reference --seed 0 --no-glass
+node tools/diagnostics/parity.mjs --poses hall,floor --cold-poses --reference --seed 1 --no-glass
+node tools/diagnostics/t1-seed-noise.mjs <seed0目录> <seed1目录> --out .local/validation/r0b-t1-seed-noise.json
+python tools/diagnostics/t1-judge-floor.py <seed0目录> <seed1目录> --thresholds validation/labs/proving-ground/pg-lighting-parity/thresholds.json --out .local/validation/r0b-q14-judge-floor.json
+node tools/diagnostics/compare-renderers.mjs --case pg-lighting-parity --poses hall --cold-poses --reference --seed 0 --max-bounces 10 --lobe-bounces 8,8,10 --no-glass
+node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis all-lobes --noise .local/validation/r0b-t1-seed-noise.json
+```
+
+`parity` 返回 1 可能是有效画质失败，先检查两次采集是否完整；`--no-glass` 跳过仅作差距旁证的 `cycles_glass.png` 额外重渲。`t1-seed-noise` 对照同场景、同相机、同质量、不同种子，校验实际读取的线性 RGB 主图与清单；`t1-judge-floor.py` 在相同引擎显示变换与观看几何下计算双种子参考互评（`seedPair`）的 FLIP / JOD 地板，直接判定当前 spp 下的门禁可分辨性（`gateResolvable`）。反弹截断检验默认总上限 8、漫射/光泽/透射 6/6/8：先在固定 `--seed 0` 下用 `--max-bounces 10 --lobe-bounces 8,8,10` 一次合并抬高筛查（`t1-variant-delta.mjs --axis all-lobes`），落在双种子自噪声地板内即证毕；若超出地板再拆单变量（`--axis diffuse|glossy|transmission`），并先核实场景实际存在被测光路。`--no-caustics` 单独跑焦散分解（`--axis caustics`）。变体与主参考比较时必须固定 seed，双种子工具仅用于估算参考噪声。
 
 ### 1.4 接入一个新场景
 
@@ -119,13 +133,13 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 
 ## 3. 已知坑
 
-- **GPU 串行**：所有入口都持有整机唯一的 `~/.eengine/gpu-lock.json`（`EENGINE_GPU_LOCK` 可覆盖，实际路径写入运行收据），不同工作树互斥。持有进程已退出的锁会自动回收；忙时报错会写出持有者的 PID 与工作树。
+- **GPU 串行**：使用 `acquireGpuLock` 的工作树在同一用户下默认共用 `~/.eengine/gpu-lock.json`。检查 `EENGINE_GPU_LOCK` 最终解析路径一致。`parity` 的 CUDA 预检、可能的 Blender 标定和 Python 评分位于对照子进程持锁区间之外，须纳入同一串行窗口。
 - **内存**：不要在对比运行时开着 1080p 的引擎页面或别的 Blender。
 - **非 ASCII 路径**：仓库在 `EEngine - 副本` 下，OpenCV 的 `imread` / `imwrite` 打不开，脚本已改用 `imdecode` / `imencode`；新写 Python 脚本时照此处理。
 - **自动曝光**：对比页面必须固定曝光，否则 `engine-display.mjs` 直接报错。
 - **共面面片**：程序化场景里两个盒子相交时，不要让可见面落在同一平面上（会 z-fighting，引擎里表现为锯齿撕裂，Cycles 里表现为噪点）。让一侧的端面埋进另一个盒子内部。
 - **T1 缓存**：`.local/diagnostics/oracle-cache/t1/<场景哈希>/<相机哈希>/`，主键含场景、几何、纹理、天空、`render.py`、标定比例、相机与质量参数。另核对 Blender 版本、采样种子、独立 `render_components.py` 与局部光阶段设置；只命中 `meta.json` 不能证明这些条件一致。
-- **`pre_taa_hdr` 不可信**（2026-12-10）：它读的是帧图的临时纹理，帧结束后已被复用，读回的是逐帧几乎不变（0.04 %）、与 `linear_hdr` 相差 0.6 % 的图，不是带抖动的 TAA 输入。要上一帧合成结果用 `term_total`。
+- **`pre_taa_hdr`**：A2 后从 `taa.input` 图内副本读取，先武装 tap，再渲染并核对提交序号。旧 transient 引用的历史读数作废。
 
 ---
 
@@ -174,9 +188,9 @@ node tools/diagnostics/video-parity.mjs --case pg-seed-gi-lab --poses t1-specula
 node tools/diagnostics/video-parity.mjs --metrics-only .local/diagnostics/video-<时间>
 ```
 
-1. 第一遍按实际比例运行原生 TAA 或 Native TSR，抓取 `linear_hdr`、深度和速度。当前诊断速度存在符号、定点解码和刚体运动覆盖风险。依赖该通道的 shimmer 和去遮挡结果需由 A 校准。
-2. 第二遍回到原生 1.0x，`temporal:true`，逐时刻推进一次再冻结 `dt=0`，默认累积 24 帧 `linear_hdr`。该结果可能继承历史。`--cycles-every N` 可额外导出锚帧，核对相机、天空和质量设置后单独分析。
-3. `video-metrics.py` 以 `FHWC` 将生产与 T2 序列送入 ColorVideoVDP，输出 `video-ab.html`。锚帧另算 `cyclesFlipMean`。即使设 `--cycles-every 1`，视频 JOD 的参考数组仍取 `_ref.png`。逐帧 Cycles 视频与含独立透明的最终显示评分待 A 接入。
+1. 第一遍按实际比例运行原生 TAA 或 Native TSR，抓取 `linear_hdr`、深度和无抖动速度，按 `prev = cur − v` 重投影。刚体、WPO、天空等分支的证据范围见动态覆盖矩阵。
+2. 第二遍回到原生 1.0x，由 `settleT2` 验稳定，冻结时刻后默认累积 24 帧 `pre_taa_hdr`，核对 tap 提交序号。二次到访仍需独立冷起。`--cycles-every N` 可额外导出锚帧。
+3. `video-metrics.py` 以 `FHWC` 将生产与 T2 序列送入 ColorVideoVDP，输出 `video-ab.html`。锚帧另算 `cyclesFlipMean`。`dynamic-t1.mjs` 独立验证固定相机单刚体的逐帧 Cycles 对照。移动相机、天气和独立透明后的最终显示按 F/I/J 复验。
 
 ---
 
@@ -197,11 +211,11 @@ node tools/diagnostics/video-parity.mjs --metrics-only .local/diagnostics/video-
 ```
 node tools/diagnostics/roofline-ledger.mjs audit --poses hall,atrium [--render-scale 0.67] [--motion] [--max-live-passes 20]
 node tools/diagnostics/roofline-ledger.mjs zero-tax --features ao,sssr,gi,bloom
-node tools/diagnostics/roofline-ledger.mjs abba --a-override revert.comp-single-ao --pose hall --frames 64
+node tools/diagnostics/roofline-ledger.mjs abba --a-override revert.comp-single-ao --pose hall --frames 32 --captures 3
 node tools/diagnostics/roofline-ledger.mjs offline <capture.json> --gpu gtx-1650-ti
 ```
 
-- **P1**：时间戳与工作量模型分开报告。模型使用固定探针数假设，Scope 241 和 185 的归属需重新核对。无时间戳时计时无效，未建模和小于 0.25 ms 的范围可能逃过低效率判定。指定 `--gpu` 后核对实际适配器，缺型号时脚本会选默认档。
-- **P2**：`audit --motion` 的甩镜采集逐帧等待 `onSubmittedWorkDone()`，另需正常在途、流送发布和失效事件证据。
+- **P1**：SSSR 184 为 Trace，185 为 Denoise。241 对应融合探针，核对实际分辨率、射线数及棋盘格。时间戳量化、时钟漂移和建模覆盖分别报告，设备档须与实际适配器匹配。
+- **P2**：`audit --motion` 仍一次请求 96 帧，超过 A3 记录的单次 45 帧预算，并逐帧等待 `onSubmittedWorkDone()`。交 D 补正常在途、流送发布和失效事件的完整采集。
 - **P4**：`zero-tax` 在切换后推进八帧再读图和内存。`audit_memory` 的 `topOwners` 只含前 20 项。正式关闭态要查最后使用 fence 与全部专属资源、调度和读回。
-- **ABBA**：A1 → B1 → B2 → A2，两侧各自漂移超过 5% 判 `INVALID`。`evaluateAbba` 默认允许 2% 回归。记录实际变体、开关回读、同条件画质与统计不确定度后再判断净胜。
+- **ABBA**：A1 → B1 → B2 → A2。默认每腿 3 次、每次 32 帧，CLI 的 `--frames` 截到 8–40。重复腿漂移上限 5%，R0 时钟首尾偏差上限 2%。`status` 允许 2% 回归，净胜另查 `abba.netWin`、同臂标定、逐段计时证据和同条件画质。

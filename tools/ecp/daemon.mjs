@@ -5,7 +5,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { acquireGpuLock, releaseGpuLock } from "./gpu-lock.mjs";
+import { acquireGpuLock, readGpuLockStatus, releaseGpuLock } from "./gpu-lock.mjs";
 import { analyzePng, composeContactSheet, diffPngs } from "./image-analysis.mjs";
 import {
   HOTSWAP_BOUNDARIES,
@@ -355,6 +355,7 @@ async function main() {
       chromium,
       executablePath: opts.chrome,
       headless: !opts.headed,
+      transport: "cdp",
       extraArgs: [...CHROME_ARGS]
     });
 
@@ -752,7 +753,8 @@ async function main() {
             "visual.diff",
             "visual.sweep_capture",
             "perf.abba",
-            "pipeline.cook"
+            "pipeline.cook",
+            "diag.run_l1"
           ],
           bridgeToolsets
         };
@@ -1477,6 +1479,145 @@ async function main() {
           const servedUrl = `${viteOrigin}/ecp-local/${mountId}/release.json`;
           return await callBridge("scene", "mount_cooked", { ...args, url: servedUrl });
         }
+      }
+
+      // ── Daemon-level Warm-Session L1 Diagnostic Runner (plan V2 §2.9 R0-4 / Q16) ──
+      if (domain === "diag" && action === "run_l1") {
+        const check = String(args.check ?? "");
+        const checkArgs = args.args && typeof args.args === "object" ? args.args : {};
+        const tamper = args.tamper && typeof args.tamper === "object" ? args.tamper : null;
+        const lockState = readGpuLockStatus(REPO_ROOT);
+        if (!lockState.locked || lockState.record?.pid !== process.pid) {
+          throw new Error(`ECP daemon does not hold the machine-wide GPU lock (${lockState.lockFile})`);
+        }
+        const warmMod = await import(pathToFileURL(path.join(REPO_ROOT, "tools", "diagnostics", "lib", "warm-l1.mjs")).href);
+        let spec;
+        if (check === "velocity") {
+          const m = await import(pathToFileURL(path.join(REPO_ROOT, "tools", "diagnostics", "velocity-check.mjs")).href);
+          spec = {
+            protocol: "eengine-a2-velocity-v1",
+            caseId: m.VELOCITY_CASE,
+            cArgs: m.canonicalVelocityArgs(checkArgs),
+            run: m.runVelocityOnPreparedSession,
+            extraFields: (ca, out) => ({ view: ca.view, shiftM: ca.shift, settleFrames: ca.settle, results: out.results })
+          };
+        } else if (check === "capture") {
+          const m = await import(pathToFileURL(path.join(REPO_ROOT, "tools", "diagnostics", "capture-check.mjs")).href);
+          spec = {
+            protocol: "eengine-a2-capture-v1",
+            caseId: m.CAPTURE_CASE,
+            cArgs: m.canonicalCaptureArgs(checkArgs),
+            run: m.runCaptureOnPreparedSession,
+            extraFields: (ca, out) => ({ view: ca.view, settleFrames: ca.settle, results: out.results })
+          };
+        } else if (check === "terms") {
+          const m = await import(pathToFileURL(path.join(REPO_ROOT, "tools", "diagnostics", "terms-check.mjs")).href);
+          spec = {
+            protocol: "eengine-a2-terms-v1",
+            caseId: m.TERMS_CASE,
+            cArgs: m.canonicalTermsArgs(checkArgs),
+            run: m.runTermsOnPreparedSession,
+            extraFields: (ca, out) => ({ viewsRequested: ca.views, settleFrames: ca.settle, views: out.views, missingEvidence: out.missingEvidence })
+          };
+        } else {
+          throw new Error(`Unknown warm L1 check '${check}' (expected velocity | capture | terms)`);
+        }
+
+        const casePath = path.join(REPO_ROOT, "validation", "labs", "proving-ground", spec.caseId, "pg.case.json");
+        const caseDef = JSON.parse(fs.readFileSync(casePath, "utf8"));
+        const consoleErrors = [];
+        const onConsole = (msg) => {
+          if (msg.type() === "error") {
+            consoleErrors.push(msg.text().slice(0, 400));
+          }
+        };
+        const onPageError = (err) => consoleErrors.push(String(err?.message ?? err).slice(0, 400));
+        page.on("console", onConsole);
+        page.on("pageerror", onPageError);
+
+        const diagSession = {
+          origin: viteOrigin,
+          page,
+          consoleErrors,
+          chromeVersion: launchedBrowser.chromeVersion,
+          ecp: (d, a, p = {}) => callBridge(d, a, p)
+        };
+
+        const t0 = Date.now();
+        let prep;
+        let outRun;
+        let afterManifest = null;
+        let cleanupMs = 0;
+        try {
+          pageLogs.length = 0;
+          prep = await warmMod.prepareZeroStateL1Session(diagSession, {
+            repoRoot: REPO_ROOT,
+            caseDef,
+            tearDownFirst: true,
+            tamper
+          });
+          if (Array.isArray(caseDef.viewport) && caseDef.viewport.length === 2) {
+            viewport = { width: caseDef.viewport[0], height: caseDef.viewport[1] };
+          }
+          activeExample = caseDef.adapter;
+          activeUrl = page.url();
+          outRun = await spec.run(diagSession, spec.cArgs, caseDef, { quiet: true });
+          afterManifest = await warmMod.readPageStateManifest(diagSession, {
+            repoRoot: REPO_ROOT,
+            adapterId: caseDef.adapter
+          });
+        } finally {
+          const tc = Date.now();
+          page.off("console", onConsole);
+          page.off("pageerror", onPageError);
+          if (tamper) {
+            await callBridge("visual", "clear_capture_taps", {}).catch(() => {});
+            await callBridge("visual", "clear_capture_overrides", {}).catch(() => {});
+            await callBridge("visual", "set_lighting_terms", { on: false }).catch(() => {});
+            await callBridge("visual", "set_debug_view", { view: "none" }).catch(() => {});
+            await callBridge("perf", "set_effects", { renderScale: 1, bloom: false }).catch(() => {});
+          }
+          snapshotLoadedModules();
+          writeStateFile();
+          cleanupMs = Date.now() - tc;
+        }
+        const totalMs = Date.now() - t0;
+        const receipt = warmMod.buildL1Receipt({
+          repoRoot: REPO_ROOT,
+          checkId: check,
+          caseId: spec.caseId,
+          args: spec.cArgs,
+          mode: "warm",
+          extra: {
+            gpuLockFile: gpuLock.lockFile,
+            chromeVersion: launchedBrowser.chromeVersion,
+            daemonPid: process.pid
+          }
+        });
+        return {
+          protocol: spec.protocol,
+          mode: "warm",
+          case: spec.caseId,
+          ...spec.extraFields(spec.cArgs, outRun),
+          wallMs: totalMs,
+          timings: {
+            startupMs: 0,
+            resetMs: prep.timings.resetMs,
+            loadMs: prep.timings.loadMs,
+            settleMs: outRun.timings.settleMs,
+            judgeMs: outRun.timings.judgeMs,
+            cleanupMs,
+            totalMs
+          },
+          stateManifest: { before: prep.before, after: afterManifest },
+          receipt,
+          daemon: {
+            pid: process.pid,
+            chromeVersion: launchedBrowser.chromeVersion,
+            gpuLockFile: gpuLock.lockFile
+          },
+          status: outRun.status
+        };
       }
 
       // Forward all engine-domain RPCs straight to EngineAgentBridge.

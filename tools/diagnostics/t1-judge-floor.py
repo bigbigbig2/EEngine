@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""
+Judge-tier reference floor in GATE units (refactoring plan V2 §2.9 R0b / Q14).
+
+t1-seed-noise.mjs reports the Cycles self-noise as an RGB relative MAD, which is not the unit the parity gate uses.
+This tool scores the two independent-seed Cycles references against each other with the SAME FLIP / ColorVideoVDP
+setup and viewing geometry as compare-metrics.py, so the gate's resolving power is known before any engine result is
+read against it:
+
+  seedPair    FLIP / JOD of Cycles seed B against Cycles seed A (both through the engine display transform)
+  engine      engine against each seed (engine image of run A), to show how much of the engine error the
+              reference noise alone can explain
+  resolvable  whether the gate thresholds (jodMin, flipMeanMax, flipBelow01Min) sit outside the seed-pair floor.
+              A seed pair is two noisy estimates, so its distance over-states a single reference's noise; this is
+              the conservative side for deciding that a gate is NOT resolvable.
+
+Usage: python t1-judge-floor.py <compare-dir seed A> <compare-dir seed B> [--out file.json] [--thresholds file]
+Exit: 0 measured, 2 INVALID (identity mismatch or not independent), 3 error.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import sys
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("compare_metrics", os.path.join(HERE, "compare-metrics.py"))
+cm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cm)
+
+IGNORED_META = {"seed", "renderSeconds", "outputs", "planes"}
+
+
+def ref_identity(dir_):
+    with open(os.path.join(dir_, "meta.json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    cfg = {k: v for k, v in meta.items() if k not in IGNORED_META}
+    if isinstance(cfg.get("settings"), dict):
+        cfg["settings"] = {k: v for k, v in cfg["settings"].items() if k != "seed"}
+    return meta.get("seed"), cfg
+
+
+def stats(ref, test):
+    mean, err, _ = cm.flip_ldr(ref, test)
+    return {
+        "flipMean": round(mean, 4),
+        "flipP95": round(float(np.percentile(err, 95)), 4),
+        "flipBelow01": round(float((err < 0.1).mean()), 4),
+        "jod": cm.jod(ref, test),
+    }
+
+
+def pose_entry(summary, pid):
+    rows = [p for p in summary.get("poses", []) if p.get("id") == pid]
+    return rows[0] if len(rows) == 1 else None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("a")
+    ap.add_argument("b")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--thresholds", default="")
+    args = ap.parse_args()
+    cm.VIEW = cm.vg.require()
+    th = dict(cm.DEFAULT_PARITY_THRESHOLDS)
+    if args.thresholds and os.path.exists(args.thresholds):
+        with open(args.thresholds, encoding="utf-8") as f:
+            raw = json.load(f)
+            th.update(raw.get("parity", {}) if isinstance(raw.get("parity"), dict) else {})
+    roots = [os.path.abspath(args.a), os.path.abspath(args.b)]
+    sums = []
+    for r in roots:
+        with open(os.path.join(r, "summary.json"), encoding="utf-8") as f:
+            sums.append(json.load(f))
+    ids = [p["id"] for p in sums[0].get("poses", []) if pose_entry(sums[1], p["id"])]
+    poses, statuses = {}, []
+    for pid in ids:
+        ea, eb = pose_entry(sums[0], pid), pose_entry(sums[1], pid)
+        try:
+            da, db = ea["cycles"]["dir"], eb["cycles"]["dir"]
+            sa, ia = ref_identity(da)
+            sb, ib = ref_identity(db)
+            if os.path.abspath(da) == os.path.abspath(db) or sa == sb:
+                raise ValueError("not independent: same seed or cache")
+            if ia != ib:
+                diff = sorted(k for k in set(ia) | set(ib) if ia.get(k) != ib.get(k))
+                raise ValueError(f"reference identity differs beyond seed: {diff}")
+            ca = cm.load_rgb(os.path.join(roots[0], pid, "cycles.png"))
+            cb = cm.load_rgb(os.path.join(roots[1], pid, "cycles.png"))
+            eng = cm.load_rgb(os.path.join(roots[0], pid, "engine.png"))
+            if ca is None or cb is None or eng is None:
+                raise ValueError("cycles.png / engine.png missing")
+            pair = stats(ca, cb)
+            vs_a, vs_b = stats(ca, eng), stats(cb, eng)
+            jod_ok = isinstance(pair["jod"], (int, float))
+            resolvable = {
+                "jod": bool(jod_ok and pair["jod"] > th["jodMin"]),
+                "flipMean": pair["flipMean"] < th["flipMeanMax"],
+                "flipBelow01": pair["flipBelow01"] > th["flipBelow01Min"],
+            }
+            poses[pid] = {
+                "status": "PASS",
+                "seeds": [sa, sb],
+                "tier": ia.get("tier"),
+                "samples": ia.get("samples"),
+                "seedPair": pair,
+                "engineVsSeedA": vs_a,
+                "engineVsSeedB": vs_b,
+                "resolvable": resolvable,
+                "gateResolvable": all(resolvable.values()),
+            }
+            statuses.append("PASS")
+        except Exception as e:  # identity problems are INVALID, never a silent pass
+            poses[pid] = {"status": "INVALID", "reason": str(e)}
+            statuses.append("INVALID")
+        print(json.dumps({"pose": pid, **poses[pid]}, ensure_ascii=False), flush=True)
+    status = "INVALID" if (not statuses or "INVALID" in statuses) else "PASS"
+    out = {"protocol": "eengine-r0b-judge-floor-v1", "status": status, "runs": roots, "thresholds": th,
+           "viewingGeometry": cm.VIEW[1], "poses": poses}
+    path = args.out or os.path.join(os.path.dirname(os.path.dirname(HERE)), ".local", "validation", "r0b-q14-judge-floor.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    print(json.dumps({"stage": "done", "status": status, "out": path}, ensure_ascii=False))
+    sys.exit(0 if status == "PASS" else 2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(json.dumps({"stage": "error", "error": str(e)}, ensure_ascii=False))
+        sys.exit(3)

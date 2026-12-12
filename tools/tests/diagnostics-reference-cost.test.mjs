@@ -2,15 +2,115 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
 import { verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
 import { precisionGate, withBudget } from "../diagnostics/lib/l1-budget.mjs";
+import { parseComparisonArgs, runComparison } from "../diagnostics/compare-renderers.mjs";
+import { compareSeedPair } from "../diagnostics/t1-seed-noise.mjs";
+import { compareSingleVariableVariant } from "../diagnostics/t1-variant-delta.mjs";
+import { lightingParityAdapter } from "../diagnostics/browser/adapters.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
+
+test("R0b: failed startup and first-frame checks close the session and release the lock before rendering references", async (context) => {
+  const dir = mkdtempSync(join(tmpdir(), "ee-parity-boot-"));
+  const lock = join(dir, "test.lock");
+  const previous = process.env.EENGINE_GPU_LOCK;
+  process.env.EENGINE_GPU_LOCK = lock;
+  try {
+    for (const coldPoses of [false, true]) {
+      let closes = 0;
+      const open = async () => ({
+        origin: "http://localhost",
+        page: { async goto() {}, async evaluate() { return { failure: "fixture ready failure" }; } },
+        async close() {
+          assert.ok(existsSync(lock));
+          closes++;
+        }
+      });
+      const scene = { adapter: "lighting-parity", poses: [{ id: "hall" }] };
+      await assert.rejects(runComparison(scene, { coldPoses }, ["hall"], dir, {}, open), /fixture ready failure/);
+      assert.equal(closes, 1);
+      assert.equal(existsSync(lock), false);
+    }
+    const args = parseComparisonArgs(["--case", "pg-lighting-parity", "--poses", "hall", "--ready-only"]);
+    assert.throws(() => parseComparisonArgs(["--ready-only", "--poses", "hall,floor"]), /one --poses/);
+    let closes = 0;
+    const wait = context.mock.method(lightingParityAdapter, "waitForFrames", async () => ({ ready: true }));
+    const open = async () => ({
+      origin: "http://localhost", consoleErrors: [],
+      page: {
+        async goto() {},
+        async evaluate() { return { ready: true, frame: 1 }; }
+      },
+      async close() { closes++; }
+    });
+    const scene = { adapter: "lighting-parity", poses: [{ id: "hall" }] };
+    const output = join(dir, "unused");
+    const result = await runComparison(scene, args, args.poses, output, {}, open);
+    assert.equal(result.firstFrame, true);
+    assert.equal(result.status, "PASS");
+    assert.equal(wait.mock.callCount(), 2);
+    assert.equal(closes, 1);
+    wait.mock.mockImplementation(async () => new Promise(() => {}));
+    const timeout = await runComparison(scene, args, args.poses, output, {}, open, 50);
+    assert.equal(timeout.status, "UNCOVERED");
+    assert.equal(timeout.timedOut, true);
+    assert.equal(closes, 2);
+    assert.equal(existsSync(output), false);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    if (previous === undefined) delete process.env.EENGINE_GPU_LOCK;
+    else process.env.EENGINE_GPU_LOCK = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R0b: raising transmission also requires a sufficient total bounce cap", () => {
+  const options = ["--reference", "--lobe-bounces", ",,10"];
+  assert.throws(() => parseComparisonArgs(options), /exceeds/);
+  assert.throws(() => parseComparisonArgs(["--max-bounces", "12"]), /reference/);
+  assert.throws(() => parseComparisonArgs(["--reference", "--max-bounces", "NaN"]), /invalid bounce/);
+  const args = parseComparisonArgs([...options, "--max-bounces", "12", "--no-glass"]);
+  assert.equal(args.maxBounces, 12);
+  assert.equal(args.noGlass, true);
+  assert.deepEqual(args.lobeBounces, { diffuse: null, glossy: null, transmission: 10 });
+  assert.throws(() => parseComparisonArgs(["--no-glass", "--glass", "Glass pane (alpha)"]), /cannot be combined/);
+});
+
+test("R0b: only the seed may vary in a seed-noise pair", () => {
+  const root = mkdtempSync(join(tmpdir(), "ee-seed-pair-"));
+  function fixture(seed, { samples = 1024, view = 0, value = 1, scene = "scene" } = {}) {
+    const dir = join(root, scene, String(seed));
+    mkdirSync(dir, { recursive: true });
+    const file = "main.combined.f32";
+    const bytes = Buffer.from(new Float32Array([value, value, value]).buffer);
+    const camera = { width: 1, height: 1, viewMatrix: [view], projectionMatrix: [1] };
+    const meta = { width: 1, height: 1, samples, seed, settings: { seed, samples },
+      planes: { main: { combined: { file, components: 3 } } },
+      outputs: { [file]: { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } } };
+    writeFileSync(join(dir, "scene.json"), JSON.stringify({ camera }));
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(meta));
+    writeFileSync(join(dir, file), bytes);
+    return { dir, options: { seed } };
+  }
+  try {
+    const first = fixture(0);
+    const pair = compareSeedPair(first, fixture(1, { value: 2 }));
+    assert.equal(pair.status, "PASS");
+    assert.equal(pair.lumRatio, 2);
+    assert.equal(compareSeedPair(first, first).status, "INVALID");
+    for (const mismatch of [{ samples: 128 }, { view: 2 }, { scene: "other" }, { value: NaN }]) {
+      assert.equal(compareSeedPair(first, fixture(1, mismatch)).status, "INVALID");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("viewport: 1080p screen probes are 120x68 = 8160 (tile 16), 8 or 32 rays, checkerboard halves the traced set", () => {
   const c = buildViewportContext({ outputWidth: 1920, outputHeight: 1080 });
@@ -140,4 +240,65 @@ test("L1 budget: a deliberate timeout and an unresolvable difference are both UN
   assert.equal(precisionGate({ measured: 0.01, noise: 0.015 }).status, "UNCOVERED", "1 % gap under 2x a 1.5 % seed noise");
   assert.equal(precisionGate({ measured: 0.2, noise: 0.015 }), null, "20 % gap is resolvable");
   assert.equal(precisionGate({ measured: NaN, noise: 0.01 }).status, "UNCOVERED");
+});
+
+test("Q14 single-variable T1 variant comparator: enforces fixed seed & single axis and classifies against dual-seed noise floor", () => {
+  const root = mkdtempSync(join(tmpdir(), "ee-t1-var-"));
+  function makeVariant(tag, { seed = 0, caustics = true, maxBounces = 8, diffuse = 6, glossy = 6, transmission = 8, value = 1.0 } = {}) {
+    const dir = join(root, "sceneA", tag);
+    mkdirSync(dir, { recursive: true });
+    const file = "main.combined.f32";
+    const bytes = Buffer.from(new Float32Array([value, value, value]).buffer);
+    const camera = { width: 1, height: 1, viewMatrix: [1], projectionMatrix: [1] };
+    const meta = {
+      width: 1,
+      height: 1,
+      samples: 1024,
+      seed,
+      caustics,
+      maxBounces,
+      lobeBounces: { diffuse, glossy, transmission },
+      settings: {
+        seed,
+        samples: 1024,
+        caustics_reflective: caustics,
+        caustics_refractive: caustics,
+        max_bounces: maxBounces,
+        diffuse_bounces: diffuse,
+        glossy_bounces: glossy,
+        transmission_bounces: transmission
+      },
+      planes: { main: { combined: { file, components: 3 } } },
+      outputs: { [file]: { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } }
+    };
+    writeFileSync(join(dir, "scene.json"), JSON.stringify({ camera }));
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(meta));
+    writeFileSync(join(dir, file), bytes);
+    return { dir };
+  }
+  try {
+    const base = makeVariant("base", { value: 1.0 });
+    const noCaus = makeVariant("nocaus", { caustics: false, value: 0.98 });
+    const diff8 = makeVariant("diff8", { maxBounces: 10, diffuse: 8, value: 1.002 });
+    const wrongSeed = makeVariant("wrongseed", { seed: 1, caustics: false, value: 0.98 });
+    const multiAxis = makeVariant("multiaxis", { maxBounces: 10, diffuse: 8, glossy: 8, value: 1.002 });
+
+    const rCaus = compareSingleVariableVariant(base, noCaus, { axis: "caustics", dualSeedRelMad: [0.005, 0.005, 0.005] });
+    assert.equal(rCaus.status, "PASS");
+    assert.equal(rCaus.vsNoiseFloor.withinSeedNoiseFloor, false);
+
+    const rDiff = compareSingleVariableVariant(base, diff8, { axis: "diffuse", dualSeedRelMad: [0.005, 0.005, 0.005] });
+    assert.equal(rDiff.status, "PASS");
+    assert.equal(rDiff.vsNoiseFloor.withinSeedNoiseFloor, true);
+
+    const allUp = makeVariant("allup", { maxBounces: 10, diffuse: 8, glossy: 8, transmission: 10, value: 1.002 });
+    const rAll = compareSingleVariableVariant(base, allUp, { axis: "all-lobes", dualSeedRelMad: [0.005, 0.005, 0.005] });
+    assert.equal(rAll.status, "PASS");
+    assert.equal(rAll.vsNoiseFloor.withinSeedNoiseFloor, true);
+
+    assert.equal(compareSingleVariableVariant(base, wrongSeed, { axis: "caustics" }).status, "INVALID");
+    assert.equal(compareSingleVariableVariant(base, multiAxis, { axis: "diffuse" }).status, "INVALID");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

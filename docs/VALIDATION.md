@@ -31,14 +31,14 @@ verifies:
 
 ## 终局对标的证据边界
 
-全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)进入。[C7](design/eengine-endgame-architecture-v2.md#91-第一项可实施设计测量闭环)定义可比较的产品，[计划 V2 §2 的 A 卡](design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)规定实施与验收，[统一账本](performance/README.md)定义目标。疑难问题可回查[诊断专题](research/2026-12-12-diagnostics-truth-and-roofline.md)。执行 J 时要同时提交独立参考、真实生产帧、性能和目视证据。当前脚本的退出码仅对其实际读取与检查的字段有效。
+全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)进入。[C7](design/eengine-endgame-architecture-v2.md#91-第一项可实施设计测量闭环)定义可比较的产品，[计划 §1](design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)维护当前阶段和前置，[统一账本](performance/README.md)定义目标。执行 J 时要同时提交独立参考、真实生产帧、性能和目视证据。脚本退出码仅对实际读取和检查的字段有效。
 
 | 要回答的问题 | 对照 | 当前限制 |
 |---|---|---|
-| 最终画面离 Blender 光追多远 | 同一帧或连续序列的生产最终显示与 Cycles 显示 | 静态 `parity` 已有截图对照，需复核位姿全集、完整人工卡和参考收敛。动态须新增完整 T1 序列评分 |
-| 实时重建损失多少 | live 与独立冻结、原生超采样的 T2 | 当前 `video-parity` 的 T2 累积重建后 `linear_hdr`，历史可能污染。速度 AOV 位布局、符号与刚体分支需校正 |
+| 最终画面离 Blender 光追多远 | 同一帧或连续序列的生产最终显示与 Cycles 显示 | 静态 `parity` 校验请求集合和 14 键，R0b 已落地判定档双种子参考（1024 spp、不降噪、Filter Glossy 0、焦散开、37.84 ppd）。`dynamic-t1.mjs` 已覆盖固定相机单刚体，完整视频与独立透明另验 |
+| 实时重建损失多少 | live 与独立冻结、原生超采样的 T2 | A2 复用生产速度约定。A3 的 T2 累积 `pre_taa_hdr`，只在已校准的单次到访域使用。复位与二次到访复现失败交 C |
 | 引擎物理模型的上限 | 收敛 T2 与独立 T1 的同域线性 RGB，另用 T0、T3 验证不变量 | 校准前不能把 T2 当独立物理真值。缺少的环境、多跳、透射、介质信号标缺证 |
-| 一项提速是否可采用 | 同输入生产 ABBA、逐 Scope 工作量与 P1–P5 | 当前自动脚本是筛选工具。需补真实工作量、全 owner、连续在途与统计不确定度。60 FPS 为视频时钟 |
+| 一项提速是否可采用 | 同输入生产 ABBA、逐 Scope 工作量与 P1–P5 | 回归筛查和 `abba.netWin` 分列。核实同机同臂标定、时钟、时间戳与采样窗口，再查实际工作量、全 owner、连续在途和画质。60 FPS 为视频时钟 |
 
 ## 选择入口
 
@@ -53,7 +53,8 @@ verifies:
 | 一个正式浏览器 Case | `node validation/src/runner/run-case.mjs <case-id> [--progress]` | Case YAML 是源；[协议](specs/validation-case.md)定义结果、新鲜度和 dispose，registry 合法不表示 Case 跑过 |
 | 格式和风格 | `npm run format:check -- <path>`、`npm run style -- <path>` | `--verify-wgsl` 是只读修饰项；只有显式 `--write` 会格式化文件 |
 | 渲染缺陷与归因 | `npm run diag:plan` 查当前映射；`node tools/diagnostics/run.mjs <case-id> --poses a,b` 选定向位姿；`diag:smoke`、`diag:layer`、`diag:full` 见 [source-map](../tools/diagnostics/source-map.json) | `layer` 对全仓变更取规则并集：引擎源码选用例，诊断工具选点名单测并要求 metrics-only 复算，用例目录选该用例，文档走 `check-docs`；无规则覆盖的文件和空选择记 UNCOVERED（退出码 4）。`full` 目前配置白炉、运行时、阴影边界和 gi-lab 四个用例。静态 parity、component ledger、视频和 Roofline 各有独立入口。全量只在明确下令后运行 |
-| 静态 Cycles | `node tools/diagnostics/parity.mjs --poses hall,floor --reference`；打分后用 `--metrics-only <目录> --scorecard <文件>` 复判 | `--check` 仅预检依赖。缺少人工卡无法满足现行规则。核对[阈值](../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)、请求与实到位姿、参考配置和卡片完整性，详见[工具说明](../tools/diagnostics/README.md) |
+| 对照页启动与首帧 | `node tools/diagnostics/compare-renderers.mjs --case pg-lighting-parity --poses hall --ready-only` | 实机独占，使用原页面与渲染路径。仅检查加载、首帧和清理，跳过 Blender。失败时先查阶段与控制台错误 |
+| 静态 Cycles | `node tools/diagnostics/parity.mjs --poses hall,floor --reference --seed 0`，独立种子另跑，再按[工具说明](../tools/diagnostics/README.md)比较 | `--check` 会查询 CUDA，`--metrics-only` 可能使用 CUDA。复算沿用原参考身份。缺人工卡保留待判，核对[阈值](../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)、请求与实际结果 |
 | 光照分项与材质 | `node tools/diagnostics/component-ledger.mjs --poses hall,floor`；`--engine-only` 仅引擎侧；`node tools/diagnostics/quick/run.mjs terms` 快检 | 五主项的内部闭合与 Cycles 逐项差距分列。子项中六项引擎侧为空，多灯漫射通道缺失会污染高光归属。默认快速重置与参考质量都需独立核验 |
 | Native TAA / TSR 动态对照 | `node tools/diagnostics/video-parity.mjs --case pg-seed-gi-lab --render-scale 0.67 --dynamics all` | `FHWC` 按视频时钟评价 live/T2。`--cycles-every N` 仅增加锚帧 FLIP。`linear_hdr` 早于独立透明和部分后处理 |
 | Roofline、长尾、关闭态与 ABBA | `node tools/diagnostics/roofline-ledger.mjs <audit\|zero-tax\|abba\|offline>` | 无 `timestamp-query` 的计时不可用。检查 GPU 型号、模型覆盖、逐帧等待与 Top 20 截断。现有 ABBA 回归容差不能证明优化净胜，详见[统一账本](performance/README.md) |

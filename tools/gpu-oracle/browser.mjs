@@ -32,6 +32,22 @@ import { basename, join, resolve } from "node:path";
 
 export const PROFILE_PREFIX = "gpu-oracle-profile-";
 
+/**
+ * Windows only: force-kill every process still running against this throwaway profile (orphaned renderer / GPU
+ * helpers). The profile directory name carries a random suffix, so the match cannot hit an unrelated Chrome.
+ * Returns the killed PIDs.
+ */
+export function killProfileOrphans(profileDir) {
+  if (process.platform !== "win32" || !profileDir) return [];
+  const tag = basename(resolve(profileDir));
+  if (!tag.startsWith(PROFILE_PREFIX)) return [];
+  const query = `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${tag}*' } | ForEach-Object { $_.ProcessId }`;
+  const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", query], { encoding: "utf8", windowsHide: true, timeout: 15_000 });
+  const pids = String(r.stdout ?? "").split(/\s+/).map(Number).filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+  for (const pid of pids) spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+  return pids;
+}
+
 const CDP_SWITCHES = [
   "--disable-field-trial-config",
   "--disable-background-networking",
@@ -127,7 +143,7 @@ async function launchWithPlaywright({ chromium, executablePath, headless, extraA
       if (closed) return;
       closed = true;
       try {
-        await browser.close();
+        await Promise.race([browser.close(), sleep(4000)]);
       } catch {}
     },
   };
@@ -235,7 +251,7 @@ async function launchWithCdpAttach({
       closed = true;
       await killChrome(child, exited, logFd, profileDir);
       try {
-        await browser.close();
+        await Promise.race([browser.close(), sleep(4000)]);
       } catch {}
     },
   };
@@ -296,6 +312,13 @@ export async function launchChrome({
 }
 
 async function killChrome(child, exited, logFd, profileDir) {
+  // Windows: take the whole tree down FIRST. Killing the browser process alone orphans its renderer / GPU helpers
+  // (taskkill /T can no longer find them once the parent is gone); R0b saw a 2.6 GB renderer survive a failed run
+  // and push the next runs into D3D12 / Wasm out-of-memory.
+  if (process.platform === "win32" && child.exitCode === null && child.signalCode === null) {
+    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    await Promise.race([exited, sleep(1500)]);
+  }
   if (child.exitCode === null && child.signalCode === null) {
     child.kill();
     await Promise.race([exited, sleep(1500)]);
@@ -305,6 +328,7 @@ async function killChrome(child, exited, logFd, profileDir) {
     spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
     await Promise.race([exited, sleep(1500)]);
   }
+  killProfileOrphans(profileDir);
   try {
     closeSync(logFd);
   } catch {}

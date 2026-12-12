@@ -1,6 +1,6 @@
 {
   "protocol": "eengine-dynamic-coverage-v1",
-  "note": "Refactoring plan V2 §2 'A 的三段提交与资格矩阵' (A3, user decision 2026-12-12). One row per dynamic event. truth: none < self-settle (frozen self-convergence) < T2 < T1-sequence < T0. status: PASS only when the row's required truth is met with evidence; otherwise UNCOVERED with the owning module. Listing only: no row triggers a run. tools/tests/diagnostics-dynamic-coverage.test.mjs checks references, owners and event coverage.",
+  "note": "Refactoring plan V2 §2 'A 的三段提交与资格矩阵' (A3, user decision 2026-12-12). One row per dynamic event. truth: none < self-settle (frozen self-convergence) < T2 < T1-sequence < T0. status: PASS only when the row's required truth is met with evidence; otherwise UNCOVERED with the owning module. Listing only: no row triggers a run. tools/tests/diagnostics-reference-cost.test.mjs checks references, owners and event coverage.",
   "truthLevels": [
     "none",
     "self-settle",
@@ -135,9 +135,9 @@
       "uses": [],
       "truth": "none",
       "need": "T2",
-      "owner": "A3",
+      "owner": "C",
       "status": "UNCOVERED",
-      "gap": "no case; T2 independent-history restart"
+      "gap": "Reproduce independent T2 history after A→A and A→B→A resets, then hand the camera-cut sequence to I."
     },
     {
       "event": "resolution-switch",

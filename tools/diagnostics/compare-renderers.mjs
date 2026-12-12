@@ -16,33 +16,60 @@ import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
-import { T1_JUDGE, blenderExe, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { T1_DEFAULTS, T1_JUDGE, blenderExe, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { luminance } from "./detectors/numeric.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
+import { L1_BUDGET_MS, withBudget } from "./lib/l1-budget.mjs";
+import { exitCodeFor } from "./verdict.mjs";
 
 const DEFAULT_POSES = ["t1-specular-floor", "t1-specular", "t1-cornell", "t1-pillars"];
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
 
-function parseArgs(argv) {
-  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, noCaustics: false, lobeBounces: null, sky: false, glass: [], poseSettle: null, coldPoses: false, seed: 0 };
+function bounceCount(value) {
+  const count = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(count)) throw new Error(`invalid bounce count: ${value}`);
+  return count;
+}
+
+export function parseComparisonArgs(argv) {
+  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, noCaustics: false, lobeBounces: null, sky: false, glass: [], noGlass: false, poseSettle: null, coldPoses: false, seed: 0 };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
     else if (argv[i] === "--reference") o.reference = true;
+    else if (argv[i] === "--ready-only") o.readyOnly = true;
     else if (argv[i] === "--no-caustics") o.noCaustics = true;
+    else if (argv[i] === "--max-bounces") o.maxBounces = bounceCount(argv[++i]);
     else if (argv[i] === "--lobe-bounces") {
-      const [diffuse, glossy, transmission] = argv[++i].split(",").map((x) => (x === "" ? null : Number(x)));
+      const parts = argv[++i]?.split(",");
+      if (parts?.length !== 3 || parts.every((value) => !value)) throw new Error("--lobe-bounces needs diffuse,glossy,transmission");
+      const [diffuse, glossy, transmission] = parts.map((value) => value === "" ? null : bounceCount(value));
       o.lobeBounces = { diffuse, glossy, transmission };
     }
     else if (argv[i] === "--sky") o.sky = true;
     else if (argv[i] === "--glass") o.glass = argv[++i].split(",").filter(Boolean);
+    else if (argv[i] === "--no-glass") o.noGlass = true;
     else if (argv[i] === "--eevee-samples") o.eeveeSamples = Number(argv[++i]);
     else if (argv[i] === "--pose-settle") o.poseSettle = Number(argv[++i]);
     else if (argv[i] === "--cold-poses") o.coldPoses = true;
     else if (argv[i] === "--seed") o.seed = Number(argv[++i]);
     else throw new Error(`unknown option ${argv[i]}`);
+  }
+  if (o.noGlass && o.glass.length) {
+    throw new Error("--no-glass cannot be combined with --glass");
+  }
+  if ((o.noCaustics || o.lobeBounces || o.maxBounces !== undefined) && !o.reference) {
+    throw new Error("--no-caustics / --max-bounces / --lobe-bounces require --reference");
+  }
+  const total = o.maxBounces ?? T1_DEFAULTS.maxBounces;
+  if (Object.values(o.lobeBounces ?? {}).some((count) => count !== null && count > total)) {
+    throw new Error(`lobe cap exceeds --max-bounces ${total}`);
+  }
+  if (!Number.isSafeInteger(o.seed) || o.seed < 0) throw new Error("--seed needs a non-negative integer");
+  if (o.readyOnly && (o.reference || o.poses?.length !== 1 || !o.poses[0])) {
+    throw new Error("--ready-only requires one --poses entry without --reference");
   }
   return o;
 }
@@ -215,7 +242,7 @@ async function renderPose(c, args, t1Options, compare) {
     warnings
   };
   // Optional gap evidence: the same view with the named materials as physical (refracting) glass.
-  const glass = args.glass.length ? args.glass : compare.glass ?? [];
+  const glass = args.noGlass ? [] : args.glass.length ? args.glass : compare.glass ?? [];
   if (glass.length) {
     const g = renderT1({ repoRoot: REPO_ROOT, desc: exported.desc, geom: exported.geom, textures: exported.textures, environmentMap, camera, width, height, options: { ...t1Options, glassMaterials: glass } });
     if (g.status === "VALID") {
@@ -227,46 +254,116 @@ async function renderPose(c, args, t1Options, compare) {
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const args = parseComparisonArgs(process.argv.slice(2));
   const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
   const compare = caseDef.compare ?? {};
   const poseIds = args.poses ?? compare.poses ?? DEFAULT_POSES;
   // Cycles seed is part of the T1 identity (A3): two seeds measure the reference's own noise.
-  if ((args.noCaustics || args.lobeBounces) && !args.reference) throw new Error("--no-caustics / --lobe-bounces only apply to the --reference tier");
   const t1Options = {
-    ...(args.reference ? { ...T1_JUDGE, caustics: !args.noCaustics, ...(args.lobeBounces ? { lobeBounces: args.lobeBounces } : {}) } : {}),
+    ...(args.reference ? T1_JUDGE : {}),
+    ...(args.noCaustics ? { caustics: false } : {}),
+    ...(args.maxBounces !== undefined ? { maxBounces: args.maxBounces } : {}),
+    ...(args.lobeBounces ? { lobeBounces: args.lobeBounces } : {}),
     seed: args.seed
   };
-  const adapter = ADAPTERS[caseDef.adapter];
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `compare-${stamp()}`);
-  mkdirSync(outRoot, { recursive: true });
-  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-compare", waitMs: 120_000 });
-  let session;
+  if (!args.readyOnly) mkdirSync(outRoot, { recursive: true });
+  const summary = await runComparison(caseDef, args, poseIds, outRoot, t1Options);
+  if (args.readyOnly) {
+    log("ready-only", summary);
+    process.exitCode = exitCodeFor(summary.status);
+    return;
+  }
+  writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summary, null, 2));
+  log("done", { out: outRoot });
+}
+
+export async function runComparison(caseDef, args, poseIds, outRoot, t1Options, startSession = openSession, budgetMs = L1_BUDGET_MS) {
+  const started = Date.now();
   const summary = { viewport: caseDef.viewport, environmentRadiance: caseDef.t1?.environmentRadiance, isolationMode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", requested: [...poseIds], poses: [] };
-  const captured = [];
-  let wantSky = false;
-  const bootPage = async () => {
-    const s = await openSession({ viewport: caseDef.viewport });
-    await s.page.goto(`${s.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
-    await adapter.ready(s);
-    await adapter.configure(s, caseDef);
-    await adapter.step(s, 2);
-    wantSky = args.sky || !!compare.sky;
+  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-compare", waitMs: args.readyOnly ? 0 : 120_000 });
+  try {
+    if (args.readyOnly) {
+      const pose = caseDef.poses.find((entry) => entry.id === poseIds[0]);
+      if (!pose) throw new Error(`unknown pose ${poseIds[0]}`);
+      const session = await startSession({ viewport: caseDef.viewport });
+      let result;
+      try {
+        const remaining = Math.max(0, budgetMs - (Date.now() - started));
+        if (remaining > 0) result = await withBudget(checkFirstFrame(session, caseDef, pose, args.sky), remaining, "first frame");
+      } finally {
+        await session.close();
+      }
+      const wallMs = Date.now() - started;
+      if (!result || wallMs > budgetMs) result = { status: "UNCOVERED", timedOut: true, reasons: ["first frame exceeded total budget"] };
+      return { caseId: args.caseId, pose: pose.id, wallMs, ...result };
+    }
+    const captured = await capturePoses(caseDef, args, poseIds, outRoot, startSession);
+    for (const capture of captured) {
+      try {
+        const entry = await renderPose(capture, args, t1Options, caseDef.compare ?? {});
+        summary.poses.push(entry);
+        log("pose", entry);
+      } catch (error) {
+        summary.poses.push({ id: capture.id, error: String(error?.message ?? error) });
+        log("pose-failed", { id: capture.id, error: String(error?.message ?? error).slice(0, 2000) });
+      }
+    }
+  } finally {
+    lock.release();
+  }
+  return summary;
+}
+
+async function configurePage(session, caseDef, wantSky) {
+  const adapter = ADAPTERS[caseDef.adapter];
+  const compare = caseDef.compare ?? {};
+  try {
+    await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+    const ready = await adapter.ready(session);
+    log("page-ready", { frame: ready.frame, phase: ready.phase });
+    await adapter.configure(session, caseDef);
+    await adapter.step(session, 2);
     const lighting = "lighting" in compare ? compare.lighting : wantSky ? null : "authored";
-    if (lighting) await adapter.setLighting(s, lighting);
+    if (lighting) await adapter.setLighting(session, lighting);
     const dynamicsOff = "dynamicsOff" in compare ? compare.dynamicsOff : { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
-    if (dynamicsOff) await adapter.setDynamics(s, dynamicsOff);
-    const w = await adapter.waitForFrames(s);
-    if (!w.ready) throw new Error("no frame after configuring the comparison scene");
-    const sdfQuiet = await waitWorldSdfQuiet(s, adapter);
-    return { s, sdfQuiet };
+    if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
+    const frames = await adapter.waitForFrames(session);
+    if (!frames.ready) throw new Error("no frame after configuring the comparison scene");
+  } catch (error) {
+    log("page-failed", { error: error.message, consoleErrors: session.consoleErrors?.slice(-5) });
+    throw error;
+  }
+}
+
+async function checkFirstFrame(session, caseDef, pose, sky) {
+  const adapter = ADAPTERS[caseDef.adapter];
+  await configurePage(session, caseDef, sky || !!caseDef.compare?.sky);
+  await adapter.setPose(session, pose);
+  const frames = await adapter.waitForFrames(session);
+  if (!frames.ready) throw new Error(`no frame for pose ${pose.id}`);
+  const report = await adapter.report(session);
+  if (!report.ready || report.failure || report.gpuErrors?.length || session.consoleErrors.length) {
+    throw new Error(`invalid first frame for ${pose.id}: ${JSON.stringify({ failure: report.failure, gpuErrors: report.gpuErrors, consoleErrors: session.consoleErrors.slice(-5) })}`);
+  }
+  return { status: "PASS", firstFrame: true, frame: report.frame };
+}
+
+async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
+  const adapter = ADAPTERS[caseDef.adapter];
+  const compare = caseDef.compare ?? {};
+  const wantSky = args.sky || !!compare.sky;
+  let session;
+  const captured = [];
+  const bootPage = async () => {
+    session = await startSession({ viewport: caseDef.viewport });
+    await configurePage(session, caseDef, wantSky);
+    return waitWorldSdfQuiet(session, adapter);
   };
   try {
     let sdfQuiet = null;
     if (!args.coldPoses) {
-      const booted = await bootPage();
-      session = booted.s;
-      sdfQuiet = booted.sdfQuiet;
+      sdfQuiet = await bootPage();
       log("session", { origin: session.origin, out: outRoot, isolation: "fast-in-page-reset", sdfQuiet });
     }
     // Phase 1 (browser + GPU): capture every pose with strict cross-pose GI surface cache & temporal reset,
@@ -274,15 +371,15 @@ async function main() {
     for (const id of poseIds) {
       const pose = caseDef.poses.find((p) => p.id === id);
       if (!pose) throw new Error(`unknown pose ${id}`);
-      const dir = join(outRoot, id);
-      mkdirSync(dir, { recursive: true });
       if (args.coldPoses) {
-        await session?.close().catch(() => {});
-        const booted = await bootPage();
-        session = booted.s;
-        sdfQuiet = booted.sdfQuiet;
+        const previous = session;
+        session = undefined;
+        await previous?.close();
+        sdfQuiet = await bootPage();
       }
       await adapter.setPose(session, pose);
+      const dir = join(outRoot, id);
+      mkdirSync(dir, { recursive: true });
       // Clear GI hash grid, VSM pages and temporal histories AFTER setting pose so no prior-pose radiance leaks.
       const reset = await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
       const settle = args.poseSettle ?? Math.max(pose.settleFrames ?? 240, 360);
@@ -330,26 +427,15 @@ async function main() {
       captured.push({ id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
       log("captured", { id, drift, converged: convergence.converged, settleFrames: settle });
     }
+    return captured;
+  } catch (error) {
+    log("capture-failed", { out: outRoot, completed: captured.map((item) => item.id), consoleErrors: session?.consoleErrors?.slice(-5) });
+    throw error;
   } finally {
-    await session?.close().catch(() => {});
+    await session?.close();
   }
-  // Phase 2 (Blender only): Cycles + EEVEE per pose; one failing pose does not abort the others.
-  try {
-    for (const c of captured) {
-      try {
-        const entry = await renderPose(c, args, t1Options, compare);
-        summary.poses.push(entry);
-        log("pose", entry);
-      } catch (error) {
-        summary.poses.push({ id: c.id, error: String(error?.message ?? error) });
-        log("pose-failed", { id: c.id, error: String(error?.message ?? error).slice(0, 2000) });
-      }
-    }
-  } finally {
-    lock.release();
-  }
-  writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summary, null, 2));
-  log("done", { out: outRoot });
 }
 
-main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 1; });
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((error) => { console.error(error?.stack ?? error); process.exitCode = 1; });
+}

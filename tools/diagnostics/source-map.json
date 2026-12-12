@@ -200,7 +200,10 @@
       "id": "diagnostics-tools",
       "match": [
         "tools/diagnostics/",
-        "tools/tests/diagnostics-"
+        "tools/tests/diagnostics-",
+        "tools/ecp/daemon.mjs",
+        "tools/ecp/client.mjs",
+        "tools/gpu-oracle/browser.mjs"
       ],
       "layer": "tool",
       "cases": [],
@@ -220,7 +223,8 @@
             "tools/tests/diagnostics-term-attribution.test.mjs",
             "tools/tests/diagnostics-upgrade.test.mjs",
             "tools/tests/diagnostics-velocity.test.mjs",
-            "tools/tests/diagnostics-viewing-geometry.test.mjs"
+            "tools/tests/diagnostics-viewing-geometry.test.mjs",
+            "tools/tests/diagnostics-warm-l1.test.mjs"
           ]
         },
         {

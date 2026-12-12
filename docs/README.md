@@ -17,7 +17,7 @@ verifies:
 
 从问题找 owner，不从历史版本号找实现。**现役行为以源码及直接消费者为准；设计不是上线证明，验证结果也不是产品承诺。**
 
-**本轮全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)开始。** 架构定义 C1–C7，配套[重构计划 V2](design/eengine-endgame-refactoring-plan-v2.md)维护 A–J 的状态、依赖和退出条件。首项是[计划 §2 · A 可信对照与证据身份](design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)。验收口径查[验证入口](VALIDATION.md)和[统一账本](performance/README.md)。
+**本轮全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)开始。** 架构定义 C1–C7。接手时先看[重构计划 V2 §1 当前状态](design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)，按该页指定的模块继续。验收口径查[验证入口](VALIDATION.md)和[统一账本](performance/README.md)。
 
 ## 1. 从哪里开始
 

@@ -23,17 +23,20 @@ export async function openSession({ viewport = [1920, 1080], headed = false, por
     logLevel: "warn",
     server: { host: "127.0.0.1", port, strictPort: false, hmr: false, watch: null }
   });
-  await server.listen();
-  const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   let launched;
   try {
-    launched = await launchChrome({ chromium, executablePath: chrome, headless: !headed, extraArgs: CHROME_ARGS });
+    await server.listen();
+    launched = await launchChrome({ chromium, executablePath: chrome, headless: !headed, transport: "cdp", extraArgs: CHROME_ARGS });
+    await launched.page.setViewportSize({ width: viewport[0], height: viewport[1] });
   } catch (error) {
-    await server.close();
+    try { await launched?.close(); } finally {
+      server.httpServer?.closeAllConnections?.();
+      await Promise.race([server.close(), new Promise((r) => setTimeout(r, 3000))]);
+    }
     throw error;
   }
+  const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   const page = launched.page;
-  await page.setViewportSize({ width: viewport[0], height: viewport[1] });
   const consoleErrors = [];
   page.on("console", (msg) => { if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 400)); });
   page.on("pageerror", (err) => consoleErrors.push(String(err?.message ?? err).slice(0, 400)));
@@ -51,7 +54,10 @@ export async function openSession({ viewport = [1920, 1080], headed = false, por
       }, { d: domain, a: action, p: args });
     },
     async close() {
-      try { await launched.close(); } finally { await server.close(); }
+      try { await launched.close(); } finally {
+        server.httpServer?.closeAllConnections?.();
+        await Promise.race([server.close(), new Promise((r) => setTimeout(r, 3000))]);
+      }
     }
   };
 }
