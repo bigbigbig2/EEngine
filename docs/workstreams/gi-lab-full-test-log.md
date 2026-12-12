@@ -382,3 +382,9 @@ verifies:
   4. **`M6` 原地升级为 3D Froxel 透明体积 + 物理粗糙折射**：在 `NativeTransparency` 同卡内同时接入 `FogView` Froxel 3D 间接光体积并解锁 `KHR_materials_transmission` 物理粗糙折射与体积吸收，在 `glass` 机位直接对标 `cycles_glass.png`。
   5. **新增 `M8`（VSM/流送零长尾 + 材质 PSO 冷编译瘦身）**：独立于 `gi-lab` 画质线（`改画面 = 否`），修复 `vsm_caster_invalidation` `maximum_slope = 10002.0` 零过滤漏洞并加多帧脏页光栅硬预算以消灭 `75–824 ms` 失效长尾；从 Split MRT 材质 PSO 剥离材质无关内联代码并解锁 `AssetRelease` / VT 串行锁。
   6. **远场 WRC 明确暂不开卡**：Sponza 实测 coarse 射线仅占 `1.33%`，避免无实测收益下背固定更新税；待未来超大开阔场景实测出现远场衰减再按证据触发。
+
+## 2026-12-12 · V2 开工交接与测量资格
+
+- [工作线](gi-lab-full-test.md#a-可信对照)保留 M4 在途和 M3b → V3 顺序。A 承接诊断专题与 D4，已定义首个负控和整卡退出，尚未实施。M8 的 `1d9f44da` 已含部分资产及页预算改动，实机资格待补。
+- [设计 C7](../design/eengine-endgame-architecture-v2.md)与[计划 A/J](../design/eengine-endgame-refactoring-plan-v2.md)区分生产/T2、T2/Cycles、生产/Cycles。旧静态分数、锚帧与计时筛选按各自覆盖范围保留。现有视频参考、分项及 Scope 的缺证见[验证入口](../VALIDATION.md)。
+- 此次只整理开工与验收文档及文档检查。研究原件保留，渲染结果、双卡性能与用户目视均待实际验证。

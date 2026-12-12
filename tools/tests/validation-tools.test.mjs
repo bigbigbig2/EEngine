@@ -95,6 +95,15 @@ test("documentation checks references without treating historical version labels
   await write("docs/history/old.md", "---\nstate: history\n---\n[old link](removed.md)\n");
   const check = () => run(root, process.execPath, "tools/check-docs.mjs");
   expectStatus(check(), 0, /2 files.*1 verifies/);
+  await write("docs/README.md", "---\nstate: current\nresearchSources:\n  report.md: { state: current }\n---\n");
+  await write("docs/research/report.md", "[original](<D:/old tree/docs/design.md:3>)\n[local](../design.md)\n");
+  expectStatus(check(), 0, /4 files, 2 links, 1 verifies/);
+  await write("docs/research/report.md", "[missing](<D:/old tree/engine/src/missing.ts:21>)\n[local](missing.md)\n");
+  await write("docs/research/other.md", "missing header");
+  const invalid = check();
+  expectStatus(invalid, 1, /broken link: .*engine\/src\/missing.ts/);
+  assert.match(invalid.stdout, /broken link: missing.md/);
+  assert.match(invalid.stdout, /other.md: frontmatter must declare/);
   await write(".agents/skills/eengine-example/SKILL.md", "[broken](missing.md)\n");
   await write("docs/design.md", "---\nstate: current\nverifies: {files: src/index.ts}\n---\n");
   expectStatus(check(), 1, /verifies\.files must be a list/);

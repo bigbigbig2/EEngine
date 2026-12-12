@@ -31,5 +31,5 @@ verifies:
 
 ## 已知缺口与待处理项
 
-- **VT 8-Batch 跨源分片锁**：`VirtualTextureResidency.pump()` 在 `batches.size >= 8` 上限下强制不同 `(source, level)` 拆批，叠加 `AssetRelease` 4 并发与逐块 SHA-256，导致 Bistro 冷启动目标 Mip 收敛仍滞留在 36–37s（`ready P95 = 0`）。
+- **VT 流送收敛**：`VirtualTextureResidency.pump()` 在 `batches.size >= 24` 时停止新批次。物理槽可回收性、解码和每帧上传配额仍会限制吞吐。结合[资产入口](virtual-assets.md)核实父页保活、实际反馈至目标 mip 首次消费与换代峰值。
 - **残留旧材质 Store**：`GpuMaterialStore`（`GpuClosureMaterialAbi`/`GpuShadingMaterialAbi`）仍挂在 `GraphicsContext` 与 `GpuRenderWorld`，已列为 Phase 0 清理项。

@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 总体判断与模块路线已批准（2026-12-10），并于 2026-12-11 按「硬件 Roofline + 光追 AAA」全局目标完成路线升级；R0、R2a、R4a、M0（§10.8）、M1 GI 表面缓存（§10.9）、M2 合成层 C1 + C3（§10.10）、M3 直接光与动态阴影缺陷（§10.11）完成；当前执行 M4 反射命中光照 + C2，随后按 M3b（含动态与近场逐实例 Mesh SDF）→ V3 大考 → M5（屏幕追踪/历史大融合 + 砍独立 XeGTAO）→ M6（3D Froxel 透明体积 + 物理折射）→ M7（极光滑镜面稀疏精确三角形 Hit Lighting）→ M8（VSM/流送零长尾 + 材质 PSO 编译瘦身）推进
+status: 保留已批准的光照模块目标与原合成合同，进度与当前开工范围见 gi-lab 工作线
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -50,9 +50,11 @@ verifies:
 
 # 光照与着色体系：架构评审、问题分级与重构选型
 
-> 草案。本文只做评审与选型，**批准前不改生产路径**。入口：[gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md)。
+> 本文保留原评审、已批准目标与决策记录。候选技术的生产准入以对应模块的实证为准。
 > 依据：**源码**（以代码为准；类注释与领域文档有大量过时内容，见 §3.7）；[Cycles 对标基线报告](../reports/2026-12-10-cycles-parity-baseline/README.md)；分量对账 `.local/diagnostics/ledger-20261210-022920/`（附录 A）；逐 pass 计时 `.local/probe/timing.json`（lighting-parity，GTX 1650 Ti，1080p，GI `quality`，静止 300 帧后 24 帧 P50）。
 > 现行 GI 设计仍是 [GI 表面缓存设计](eengine-gi-surface-cache-2026-11.md)，本文只引用它的结构，不复制。
+
+> **接手入口**：[工作线顶部状态](../workstreams/gi-lab-full-test.md)决定当期范围。[终局 V2](eengine-endgame-architecture-v2.md)补充跨系统合同，[重构计划](eengine-endgame-refactoring-plan-v2.md)给出证据依赖。下文 C0–C4 均指原合成合同。原评审的测量、旋钮和源码注释保留当时口径；现役选路查[着色领域](../domains/shading.md)，跨版本结论按 A 卡复验。
 
 ## 0. 结论先行
 
@@ -84,7 +86,7 @@ visibility ──► vsm（太阳 VSM + 局部 VSM）──► local-light-work�
           ──► sssr（统一反射：屏幕 HiZ → World SDF / 探针 → 天空）
           ──► surface（DeferredResolve：OpaqueDeferredLightingPass 合成全部光照）
           ──► transparency（按需 OIT）──► environment-resolve（天空 / 雾 / 云）
-          ──► native-taa / FSR3 ──► separate-translucency（Post-TSR 透明）──► 后处理 ──► present
+          ──► Native TAA / Native TSR ──► separate-translucency（Post-TSR 透明）──► 后处理 ──► present
 ```
 
 ### 2.1 着色路径
@@ -303,8 +305,8 @@ GI 与反射统一合并为**单套分层屏幕 HiZ 追踪与命中解析 + 共�
 ### 7.6 P2 / P3 硬件 Roofline 专项：VSM/流送零长尾与材质 PSO 编译墙剥离（M8 独立闭环）
 
 与 `gi-lab` 光照真值线正交、专门清偿 [统一性能与画质度量账本](../performance/README.md) 中 **P2（动态/流送长尾）** 与 **P3（冷启动编译与收敛）** 的零画质改动（`改画面 = 否`）系统级架构手术：
-1. **根治 VSM 失效 `75–824 ms` 灾难长尾**：修复 `vsm_caster_invalidation` 中 `maximum_slope = 10002.0` 导致的深度延迟零过滤漏洞，为虚拟几何批量页发布与阴影重绘建立严格的多帧脏页光栅硬预算与已提交页保活降级（在 `Pine Forest / Bistro` 流送压测下消灭单帧数十至数百毫秒尖刺）。
-2. **打破材质 PSO `18–45 s` 冷编译墙与流送串行锁**：针对受光不透明材质已切换至紧凑 Split MRT 的现役架构，将每个材质 PSO 重复内联的材质无关逻辑（几何恢复、Surface 读取、Seed 等，展开体积相关性 `r = 0.98`）剥离出材质前端，并同步解开 `AssetRelease` 4 并发与 VT 8-Batch 跨源分片锁。
+1. **VSM 失效长尾**：核对现役 `maximum_slope`、静动态分离、粗细页竞争和已提交页保活。以实际页与投射体重叠、首帧阴影、最老债务和 P99/Max 核实预算，避免把延后工作当作已消除。
+2. **材质 PSO 与流送**：按实际展开和首次消费定位重复代码，比较几何恢复、Surface 读取与 Seed 的前端提取成本。分别复核场景和底层 Range 并发、VT 物理槽与上传、完整着色和视角收敛。现役参数见[资产](../domains/virtual-assets.md)与[材质](../domains/materials-textures.md)。
 
 ## 8. 路线：按模块整块修，模块内快检，最后一次大考（2026-12-10 改写）
 
@@ -317,9 +319,9 @@ GI 与反射统一合并为**单套分层屏幕 HiZ 追踪与命中解析 + 共�
 | 层 | 内容 | 单次耗时 | 何时跑 |
 | --- | --- | ---: | --- |
 | V0 静态 | typecheck；与改动文件直接相关、逐个点名的单测（AGENTS.md 第 6 条） | < 1 min | 每次改动 |
-| V1 快检 | 本模块的专用探针（§8.2 各模块列出）：单机位或 ROI，读回统计 / 分项 / 计时 | 1–3 min | 模块内迭代，随时跑 |
+| V1 快检 | 本模块的专用探针，单机位或 ROI，读回统计 / 分项 / 计时 | ≤ 2 min | 已写下假设且 V0 无法回答时 |
 | V2 模块闭合 | `diag:smoke` + 本模块相关位姿（`run.mjs --poses`）+ 相关机位对账 | 10–20 min | 每个模块退出时一次 |
-| V3 大考 | gi-lab 全量 + 6 机位对账 + `parity.mjs`（FLIP / JOD） | 约 1.5 h，无人值守 | M1–M4 全部闭合后一次 |
+| V3 大考 | gi-lab 全量 + 6 机位对账 + `parity.mjs`（FLIP / JOD） | 旧估算约 1.5 h，参考重建与目视另计 | M4、M3b 和相关测量资格齐备，用户明确下令全量后一次 |
 
 规则：
 
@@ -332,7 +334,7 @@ GI 与反射统一合并为**单套分层屏幕 HiZ 追踪与命中解析 + 共�
 
 ### 8.2 模块
 
-顺序：**M0 → M1（M3 可穿插）→ M2 → M4 → M3b（含动态与近场逐实例 Mesh SDF）→ V3 大考 → M5（屏幕追踪与短程 AO 大融合）→ M6（3D Froxel 透明体积 + 物理折射）→ M7（极光滑镜面稀疏精确三角形 Hit Lighting）→ M8（VSM/流送零长尾 + 材质 PSO 编译瘦身）**。
+生产依赖为 **M0 → M1（M3 可穿插）→ M2 → M4 → M3b → V3 → M5 → M6 → M7**。M8 可独立复核。V2 A 校准涉及的通道后再判相应模块，具体衔接见[计划](eengine-endgame-refactoring-plan-v2.md)。
 
 | 模块 | 内容 | 依赖 | 改画面 | V1 快检 | 退出条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -346,7 +348,7 @@ GI 与反射统一合并为**单套分层屏幕 HiZ 追踪与命中解析 + 共�
 | **M5 屏幕追踪、历史大融合与短程 AO 内联**（§7.4，2026-12-11 升级） | 合并 GI 与反射双份屏幕 HiZ 追踪和双份时域历史；GI 开启时由统一屏幕探针追踪直接内联产出 `1.2 m` 短程接触遮蔽，彻底裁掉独立 4-Pass `XeGTAO`（`contact-ao` 阶段归 `0 Pass / 0 B`），整帧向 `≤ 18–20 Pass` 单队列融合下限收敛 | V3 | 微（时域/短程 AO 等价替换） | `quick/run.mjs timing` 四腿 ABBA、单机位分项闭合与运动时域快检 | 同机 ABBA 整帧与屏幕追踪+AO 合计 GPU 耗时显著净降、活跃 Pass 数减少、关闭独立 XeGTAO 后 `0 B` 残留；6 机位分项对账与 JOD/FLIP 零退化 |
 | **M6 3D Froxel 透明体积与物理粗糙折射**（§7.5，2026-12-11 升级） | 复用 `FogView` 3D Froxel 间接辐照度体积供透明前向与 OIT 采样 + 解锁 `KHR_materials_transmission` 物理粗糙折射（IOR + `PrevLitHistory` 粗糙度 mip 屏幕折射步进 + 屏外探针回退 + Beer-Lambert 体积吸收）+ C4 透明合成合同 | V3 | 是 | `lighting-parity` `glass` 机位（对照 `cycles_glass.png`）、`modules/transparency` | `glass` 机位对 `cycles_glass.png` 物理玻璃真值 JOD / FLIP 与现象打分达标；非透明场景 `0 Pass / 0 B` 零税 |
 | **M7 极光滑镜面稀疏精确三角形 Hit Lighting**（§7.3 B，2026-12-11 新增） | 对 `HiZ Miss && r < 0.08 && 高菲涅尔权重` 的极光滑像素建立高光瓦片去重与硬预算封顶的 Compact Indirect 队列，复用 `GiExactTrace` + `GiSceneQuery` + `GiSceneMaterials`（含 VT / MASK）+ 太阳 VSM / 表面缓存二次光现场重着色，突破 `0.125 m` 表面缓存格锐度上限 | M4、M5 | 是 | 铬球 / 清漆车漆 / 抛光大理石屏外几何倒影 ROI + `quick/run.mjs timing` ABBA | 屏外锐利几何倒影清晰可辨（消除 `0.125 m` 缓存模糊天花板），极端全屏镜面机位下精确查询 GPU 增量严格受有界预算封顶且无长尾尖刺 |
-| **M8 VSM/流送零长尾与材质 PSO 冷编译瘦身**（§7.6，2026-12-11 新增） | 修复 `vsm_caster_invalidation` `maximum_slope = 10002.0` 零过滤漏洞并加多帧脏页光栅硬预算；从 Split MRT 材质 PSO 剥离几何恢复/Surface 读取等材质无关内联代码 + 解锁 `AssetRelease` 4 并发与 VT 8-Batch 串行锁 | 与 M5–M7 正交，可独立按序开卡 | 否 | `Bistro` 50 材质冷编译归因 lab、`Pine Forest / Bistro` 流送 + VSM 失效运动 P99/Max 压测、稳态 ABBA | 画面逐像素零退化；VG 批量发布与 VSM 失效窗口消除 `75–824 ms` 灾难性长尾尖刺；`Bistro` 材质 PSO 展开体积与冷编译窗口、完整视角收敛时长显著下降 |
+| **M8 VSM/流送零长尾与材质 PSO 冷编译瘦身**（§7.6） | 核验已有 VSM 与 Range 改动，再按实际瓶颈处理剩余发布、PSO 与驻留峰值 | 与 M5–M7 正交，可独立开卡 | 否 | `Bistro` 50 材质冷编译归因 lab、`Pine Forest / Bistro` 流送 + VSM 失效运动 P99/Max 压测、稳态 ABBA | 画面逐像素零退化；VG 批量发布与 VSM 失效窗口消除 `75–824 ms` 灾难性长尾尖刺；`Bistro` 材质 PSO 展开体积与冷编译窗口、完整视角收敛时长显著下降 |
 
 ### 8.3 时间账（2026-12-10 实测）
 

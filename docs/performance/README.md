@@ -54,7 +54,7 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 4. **瓶颈归属与微架构损耗（Bottleneck & Micro-Architecture Tax）**：
    - 明确标注瓶颈类型：`Bandwidth-bound`（带宽受限）、`Compute/SFU-bound`（算力受限）、`Occupancy/Latency-bound`（寄存器或延迟受限）或 `Barrier/Dispatch-bound`（调度与屏障受限）。
    - 核查三大硬件铁律：**① VGPR 寄存器压力**（避免超阈值引发本地显存 Spill 与低 Occupancy）；**② Subgroup / Wave 发散率**（长尾发散追踪必须走队列压实 Compact Indirect）；**③ Fragment 100% 零 UAV 铁律**（凡依赖硬件 Early-Z 与 DCC 的 MRT 光栅 Pass 严禁绑定 `read_write` Storage，防止驱动强制退化 Late-Z 导致带宽暴涨）。
-5. **WebGPU 单队列 Pass 与屏障税（Single-Queue Pass Fusion）**：WebGPU 仅暴露单逻辑 `GPUQueue`，无显式多队列 Async Compute 重叠。每多拆一个独立 Pass，就多付一次全屏/半屏中间纹理读写与队列屏障排空成本；同类追踪、时域历史与后处理必须向最小融合 Pass 集合收敛。
+5. **WebGPU 单队列 Pass 与屏障税（Single-Queue Pass Fusion）**：WebGPU 暴露单逻辑 `GPUQueue`。分别核算宏观图节点、实际 pass、dispatch/draw、跨阶段存取和依赖空隙。仅对确有物化的中间产品计读写，核对融合后寄存器、发散、同步与整帧收益。不能按 Pass 数直接推断全屏往返或固定屏障毫秒数。
 6. **优化盈亏平衡门禁（0 / 50 / 100% Break-Even Gate）**：为节省工作引入的分箱、缓存或预过滤，必须提前推算 `0% / 50% / 100%` 命中率下的净耗时变化与盈亏平衡点（见 [Native Shading §5](../architecture/native-shading.md)）；理想命中下都不赚钱，或常态零收益却引入高额固定税的方案直接否决并记入「实机否决台账」。
 
 ### 2.2 仓库校准硬件物理峰值档案（Reference GPU Profiles）
@@ -84,17 +84,25 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 ---
 
+### 3.1 终局判定与现行自动化的距离
+
+**P5 的最终适用范围**为逐机位静态画面与 60 FPS 连续动态序列，均以相同场景、时刻及显示条件的独立 Cycles 参考对照。按用户 V2 目标，除既有 LDR FLIP 均值要求外同时要求中位数 ≤ 0.05。五主项同帧记账闭合与 11+ 光传输子项、五类 BSDF 的外部真值误差分别报告，物理闭合残差 ≤ 0.1%。外部误差的分母、零值处理、参考不确定度与同域对照见[设计 C7](../design/eengine-endgame-architecture-v2.md)。目标中的“95%”由各项独立约束表达，JOD 9.5 不能换算成物理正确率。
+
+[静态现行配置](../../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)已判 JOD、FLIP **均值**、低于 0.1 的像素比例、显示自检和提交的打分结果。中位数、完整卡片与请求集合、全路径独立对账、完整动态 Cycles 视频仍需实施。按[计划 J](../design/eengine-endgame-refactoring-plan-v2.md)逐项复核，未完成正式校准的格子保留待验证，禁止更换参考或放宽门槛。
+
+现役 `roofline-ledger` 是诊断与筛选工具。计时范围需要核对融合后的实际工作，未建模范围可能已含在 production union 中。`audit --motion` 的逐帧等待无法覆盖连续在途压力，`zero-tax` 读取的内存摘要会截断，`evaluateAbba` 默认允许 2% 回归。P1–P4 按[验证入口](../VALIDATION.md)与[工作线 A](../workstreams/gi-lab-full-test.md#a-可信对照)逐项补证。P1–P5 同条件有证、用户实机确认后才有最终资格。
+
 ## 4. 现役性能分账索引与核心待清偿架构欠账
 
 各子系统的实测历史、ABBA 证据与实机否决台账分列于以下主题页：
 
 | 主题分账 | 账本页面 | 当前覆盖范围与待向「物理极限 + 光追 AAA」清偿的核心欠账 |
 | :--- | :--- | :--- |
-| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线、已实证否决方案台账；由架构评审 **M5** 合并 GI/反射双份屏幕追踪与时域历史并裁掉 GI 路径下独立 4-Pass `XeGTAO`，压缩整帧至 `≤ 18–20 Pass` 单队列下限 |
+| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线及否决台账。M5 以真实可合并工作、短程 AO 等价、零残留和同条件净胜裁决。原 Pass 数为探索目标，物理下限须从依赖和工作量推导 |
 | **全局光照、反射与透明折射（GI / SDF / Hit Lighting）** | [gi.md](gi.md) | 稀疏 3D SDF 追踪单价（`~19 ns/条`）、三段式 Compact Indirect 提速（`2.5–2.6×`）、表面缓存与屏幕探针实测；按 [光照架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) 推进 **M4**（缓存滤波与 C2）、**M3b**（动态场景零闪烁 + `GiAssetDistance` `mip0` 近场/动态逐实例 Mesh SDF）、**M6**（3D Froxel 透明体积 + `KHR_materials_transmission` 物理粗糙折射）与 **M7**（`r < 0.08` 稀疏精确三角形镜面 Hit Lighting） |
 | **材质 PSO 冷编译墙** | [pso.md](pso.md) | Bistro 50 材质 PSO 编译并发与展开规模线性相关性（`r = 0.98`）归因；排入 **M8** 将几何恢复、Surface 读取等材质无关内联逻辑剥离出 Split MRT 材质 PSO 并解锁流送并发 |
 | **植被与高密生态（Pine / Impostor）** | [vegetation.md](vegetation.md) | 双通道植被、八面体 BC7 Impostor 瘦身（`-407 MiB` VRAM）、风动林静动分离 VSM 页缓存实测 |
-| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 验证；排入 **M8** 修复 `vsm_caster_invalidation` 斜率零过滤漏洞与多帧脏页光栅硬预算，根治大规模流送与 VSM 失效恢复（`75–824 ms`）灾难性长尾尖刺 |
+| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 的既有证据。M8 的流送、VSM 页预算改动需在连续运动、批量发布和复合失效期间复核实际候选对、页年龄、P99/Max 和首帧阴影 |
 | **物理大气、体积云雾与动态气象** | [clouds.md](clouds.md) | Hillaire 大气、WickedEngine 体积云、Froxel 统一雾、3D 降水与地表湿润/积雪响应的真 GPU Timestamp 与 `0 Pass / 0 B` 关闭态账本 |
 
 ---

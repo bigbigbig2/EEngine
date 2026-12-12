@@ -28,7 +28,7 @@ verifies:
 | **FrameProgram & Lowering** | `FrameProgram.ts`、`FrameProgramLowering.ts` | 根据场景与特性选择逻辑产品并降低为单帧提交的 FrameGraph，拓扑由 `CompiledFrameGraphCache` 缓存并每帧 late-bind。 |
 | **FrameGraph & Coordinator** | `FrameGraph.ts`、`GPUCommandContext.ts`、`FrameCoordinator.ts` | 管理宏依赖、单次队列提交、成功 submit 推进角色、abort 回滚与 fence 后资源退休。 |
 | **瞬态池与记账** | `GPUTextureAllocator.ts`、`GPUBufferAllocator.ts`、`ResourceAccounting.ts` | 瞬态纹理采用 128→96 MiB 软水位扫描回收（仅回收已过 fence 且非近期对象）；按物理资源独立记账。 |
-| **时域与后处理（V6 M1）** | `NativeTaaRuntime.ts`、`Fsr3UpscalerRuntime.ts`、`NativeTemporalSeed.ts`、`BloomPass.ts`、`SurfacePresentPass.ts` | `scale === 1.0` 使用单 Pass `NativeTaaRuntime` + `rg32uint` 8B Seed（支持 `"inline-taa"` 省去独立分类 Pass）；`scale < 1.0` 走 FSR3；两者按 Fence 互斥释放历史。`BloomPass` 仅产出半分辨率 `up0`，与 5-tap RCAS 融合进 `SurfacePresentPass`。 |
+| **时域与后处理** | `NativeTaaRuntime.ts`、`NativeTemporalSeed.ts`、`FrameProgramLowering.ts`、`SurfacePresentPass.ts` | `native` 和 `upscale` 都进 `nativeTaa.addToGraph`。前者走原生 TAA，后者走 Native TSR Prepare / Accumulate。`Fsr3UpscalerRuntime` 供独立测试对照。实例身份与按需动态速度见 `FinalPixelAbi.ts`。`linear_hdr` 抓重建输出，独立透明与最终显示另取。 |
 | **物理天空 IBL（V6 M1）** | `PhysicalEnvironmentRuntime.ts`、`PhysicalSkyIblResources.ts` | 晴空探针使用 `0.75 * step` Schmitt-Trigger 滞回；在线更新分 6 阶段渐进构建，首帧同步完成。 |
 
 ## 已知缺口与待处理项

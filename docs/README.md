@@ -1,14 +1,23 @@
 ---
 id: docs/readme
 state: current
+researchSources:
+  carbon.md: { state: current }
+  gpt6a.md: { state: current }
+  gpt6av2.md: { state: current }
 verifies:
   files:
     - tools/check-docs.mjs
+    - docs/design/eengine-endgame-architecture-v2.md
+    - docs/design/eengine-endgame-refactoring-plan-v2.md
+    - docs/workstreams/gi-lab-full-test.md
 ---
 
 # EEngine 工程知识入口
 
 从问题找 owner，不从历史版本号找实现。**现役行为以源码及直接消费者为准；设计不是上线证明，验证结果也不是产品承诺。**
+
+**开工先读 [gi-lab 工作线顶部状态](workstreams/gi-lab-full-test.md)。** 这里维护当前生产模块、下一张可开工卡与尚缺证据。接手 V2 时，从[可信对照 A](workstreams/gi-lab-full-test.md#a-可信对照)进入[重构计划](design/eengine-endgame-refactoring-plan-v2.md)，再按涉及的产品查[七个合同](design/eengine-endgame-architecture-v2.md)。验收口径查[验证入口](VALIDATION.md)和[统一账本](performance/README.md)。
 
 ## 1. 从哪里开始
 
@@ -20,6 +29,7 @@ verifies:
 | 找稳定 ABI、协议或上游出处 | [规范](specs/README.md) · [ADR](adr/README.md) · [来源账本](porting/README.md) |
 | 选检查、定位失败、复现结果 | [验证入口](VALIDATION.md) · [统一性能与画质度量账本](performance/README.md) |
 | 看专题测评结论（日期快照） | `reports/`，最新：[引擎 vs Cycles 观感对标基线（2026-12-10）](reports/2026-12-10-cycles-parity-baseline/README.md) |
+| 看面向全局目标的研究提案（问题诊断 + 方向，非计划） | [研究提案](research/README.md) |
 
 ## 2. 工作线
 
@@ -27,7 +37,7 @@ verifies:
 
 | 工作线 | 状态 |
 | --- | --- |
-| [gi-lab 全量测试与修复](workstreams/gi-lab-full-test.md) · [日志](workstreams/gi-lab-full-test-log.md) · [诊断系统设计](design/eengine-render-diagnostics-v3-2026-12.md) | **主线**：一个示例测透，修引擎画质 / 性能问题 |
+| [gi-lab 全量测试与修复](workstreams/gi-lab-full-test.md) · [日志](workstreams/gi-lab-full-test-log.md) · [光照路线](design/eengine-lighting-shading-architecture-2026-12.md) · [诊断系统设计](design/eengine-render-diagnostics-v3-2026-12.md) | **主线**。M 编号指生产目标，V2 字母指重构依赖，具体衔接见工作线。 |
 | [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md) | 未闭合，暂停 |
 | [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md) | 未闭合，暂停 |
 
@@ -36,6 +46,8 @@ verifies:
 ## 3. 历史与参考
 
 [历史架构摘要](architecture/history-summary.md)是退休路线入口；旧设计和验证记录按需从 `docs/history/` 或 Git 查，不作为开工清单。效果设计从对应 [domain](domains/README.md) 进入。
+
+遇到分歧时回查[诊断专题](research/2026-12-12-diagnostics-truth-and-roofline.md)、[时域专题](research/2026-12-12-temporal-upscaling.md)、[天气专题](research/2026-12-12-weather-and-environment.md)、[终局总审](research/2026-12-12-endgame-architecture-review.md)、[Carbon](research/carbon.md)、[GPT6A](research/gpt6a.md)及[交叉审查原文](research/gpt6av2.md)。先对齐各自代码基线，再从当前 producer 追到消费者。采用与否及依据见 V2 设计和现役工作线。
 
 ## 4. 文档规则
 
@@ -48,8 +60,10 @@ verifies:
 | 如何验证与怎样解读证据 | `VALIDATION.md`；测试入口与断言以 runner、manifest 和测试代码为准 |
 | 实测结果 | `performance/` 对应主题页；原始数据放 `.local/`，链接到测量证据，不把报告复制到设计或日志 |
 | 专题测评报告（用户要求留存） | `reports/<日期>-<主题>/`：报告正文 + 入库的关键图与指标 JSON；日期快照，复测写新报告，不改旧数字 |
+| 研究提案（用户要求留存） | `research/<日期>-<主题>.md`：问题诊断、方向与取舍、待决策与开放问题；日期快照，不是现役事实、设计或计划，进入实施前须重新详细分析并转为 `design/` 或模块卡 |
 
 - 普通修复只更新被改变的事实；不为单次讨论新建文档。模块完成更新状态与日志，设计变化改原节。工作线结束后把有用结论提炼进 `domains/`、`performance/` 或[历史架构摘要](architecture/history-summary.md)，原记录移入 `history/` 并改为 `state: history`；不为统一格式批量改历史。
 - `docs/history/` 冻结：不再维护其中的链接与数字，也不作为验收证据。
 - `docs/` 声明 `state: current | history`。`verifies.files` / `verifies.symbols` 只引用真实存在的关键证据，允许省略；新文档优先用映射形式，旧的平铺文件列表仍可读。
+- 为保留外部研究原件，本页 `researchSources` 按 `docs/research/` 直属文件名登记原件的 `state`。仅缺少内嵌头的已登记原件读取此元数据。检查器仍检查引用，原文中的 Windows 工作树链接按 `docs/`、`engine/src/` 等仓库相对路径查对应文件，原快照行号仅供定位。新撰写的提案照常使用内嵌头。
 - `npm run check:docs` 只验证状态、相对路径和证据引用。不猜正文的版本或语义，不校验标题锚点，也不把符号文本命中当成定义。精确版本由源码、产物收据和对应合同验证；引用不要写易漂移的章节号。

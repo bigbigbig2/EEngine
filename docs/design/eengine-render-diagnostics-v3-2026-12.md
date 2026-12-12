@@ -26,7 +26,9 @@ verifies:
 
 # 渲染诊断系统 v3 设计：以真值和缺陷检测器为核心的效果靶场
 
-[Native Shading 不变量](../architecture/native-shading.md) · [DevTools 系统设计](EEngine-DevTools-System-Spec.md) · [验证入口](../VALIDATION.md) · [Validation Case 协议](../specs/validation-case.md) · [工作线](../history/workstreams/render-diagnostics-v3.md)
+[Native Shading 不变量](../architecture/native-shading.md) · [DevTools 系统设计](EEngine-DevTools-System-Spec.md) · [验证入口](../VALIDATION.md) · [Validation Case 协议](../specs/validation-case.md) · [现役 A 卡](../workstreams/gi-lab-full-test.md#a-可信对照)
+
+> 原 D4 中涉及证据完整性、测量纠偏和判定的任务按[V2 计划 A](eengine-endgame-refactoring-plan-v2.md)承接。诊断 v3 仍提供工具结构与历史设计依据。正式对标需逐项核对当前生产消费者、实际命令覆盖和参考资格。
 
 > **状态：已选定（2026-12-09 用户审阅批准）；2026-12-09 用户调整范围。** D1–D3 已闭合，D4 部分完成，执行并入 [gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md)（原工作线见 [历史](../history/workstreams/render-diagnostics-v3.md)）。**撤销**：§4 的 L0–L7 专用效果靶场、§6 中依赖专用靶场的交付，以及 §8 中以靶场为前提的 `tools/audit/` 退役；改为在 `gi-lab` 一个示例内用逐模块 Capture-only 反事实拆分耦合缺陷。其余结构（真值、探针、检测器、判定与台账、性能同账、门禁）继续有效。
 

@@ -4,7 +4,7 @@
 //
 // For every Markdown file git tracks or would track (docs/, AGENTS.md files,
 // package READMEs; node_modules and .local excluded by .gitignore):
-//   - docs/** must declare frontmatter `state: current` or `state: history`;
+//   - docs/** must declare state inline or via docs/README.md for imported research;
 //   - `current` docs: `verifies` is parsed in both shapes
 //       verifies:            verifies:
 //         files:               - path
@@ -37,6 +37,8 @@ const files = [...new Set(execFileSync("git", ["ls-files", "--cached", "--others
   ));
 const problems = [];
 const report = (file, message) => problems.push(`${file}: ${message}`);
+const docIndex = "docs/README.md";
+const researchSources = new Map();
 
 function verifiesLists(file, value) {
   if (value === undefined) return { files: [], symbols: [] };
@@ -58,9 +60,35 @@ function verifiesLists(file, value) {
 
 const isFile = (path) => existsSync(path) && statSync(path).isFile();
 
+function registerResearchSources(sources) {
+  if (sources === undefined) return;
+  if (!sources || typeof sources !== "object" || Array.isArray(sources)) {
+    report(docIndex, "researchSources must map original filenames to metadata");
+    return;
+  }
+  for (const [name, metadata] of Object.entries(sources)) {
+    const file = `docs/research/${name}`;
+    if (!/^[^/\\]+\.md$/.test(name) || name === "README.md" || !files.includes(file)) {
+      report(docIndex, `invalid or missing research source: ${name}`);
+      continue;
+    }
+    researchSources.set(file, metadata);
+  }
+}
+
+function researchLink(target) {
+  const local = /^[a-z]:[\\/]/i.test(target);
+  if (!local) return target;
+  const path = target.replaceAll("\\", "/").replace(/:\d+(?::\d+)?$/, "");
+  const suffix = path.match(/\/(docs|engine\/src|tools|validation|examples)\/(.+)$/);
+  if (!suffix || /(?:^|\/)\.\.(?:\/|$)|%2e/i.test(path)) return null;
+  return `../../${suffix[1]}/${suffix[2]}`;
+}
+
 let checkedLinks = 0;
 let checkedVerifies = 0;
-for (const file of files) {
+const orderedFiles = files.includes(docIndex) ? [docIndex, ...files.filter((file) => file !== docIndex)] : files;
+for (const file of orderedFiles) {
   const text = readFileSync(resolve(root, file), "utf8");
   const isDoc = file.startsWith("docs/");
   const isHistory = file.startsWith("docs/history/");
@@ -74,6 +102,8 @@ for (const file of files) {
       continue;
     }
   }
+  if (file === docIndex) registerResearchSources(meta?.researchSources);
+  if (!header && !/^---\r?\n/.test(text) && researchSources.has(file)) meta = researchSources.get(file);
   if (isDoc) {
     if (!meta || (meta.state !== "current" && meta.state !== "history")) {
       report(file, "frontmatter must declare `state: current` or `state: history`");
@@ -103,18 +133,24 @@ for (const file of files) {
   if (isHistory) continue;
   // Strip fenced code blocks and inline code: paths there are examples, not links.
   const body = text.slice(header?.[0].length ?? 0).replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
-  for (const match of body.matchAll(/\]\(([^)\s]+)\)/g)) {
-    const target = match[1].split("#")[0];
+  for (const match of body.matchAll(/\]\((?:<([^>\r\n]+)>|([^)\s]+))\)/g)) {
+    const link = match[1] ?? match[2];
+    const raw = link.split("#")[0];
+    const target = researchSources.has(file) ? researchLink(raw) : raw;
+    if (target === null) {
+      report(file, `unresolved research link: ${raw}`);
+      continue;
+    }
     if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("/")) continue;
     checkedLinks++;
     let decoded;
     try {
       decoded = decodeURI(target);
     } catch {
-      report(file, `invalid link encoding: ${match[1]}`);
+      report(file, `invalid link encoding: ${link}`);
       continue;
     }
-    if (!existsSync(resolve(root, dirname(file), decoded))) report(file, `broken link: ${match[1]}`);
+    if (!existsSync(resolve(root, dirname(file), decoded))) report(file, `broken link: ${link}`);
   }
 }
 

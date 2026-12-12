@@ -31,14 +31,14 @@ EEngine 是面向桌面 WebGPU 的 GPU-first 现代实时渲染引擎，面向�
 - Runtime Asset 与 `GpuAssetStore`、`GpuScene`、Packed Scene GPU 资源所有权严格分离。
 - hierarchy/SSE/HZB culling/work generation 与混合 SW+HW 光栅在 GPU producer 到 indirect consumer 之间闭环，禁止本帧 GPU→CPU→GPU 回读控制。
 - Visibility 输出紧凑 `VisibilityKey + Depth`，为表面求值提供精确几何与材质身份；受光不透明表面与非延迟路径按真实跨 Pass 消费者与硬件 DCC/带宽成本契约组织（见 [Shading 领域事实](domains/shading.md) 与 [Native Shading](architecture/native-shading.md)）。
-- 单一主管线统一组织直接光（VSM + 簇化少光直通 / ReSTIR DI）、软件光线追踪全局光照与反射（屏幕 HiZ + 稀疏 SDF + 世界表面缓存 + 屏幕探针）、物理大气云雾气象与时域重建（Native TAA / FSR3）；各效果作为具名 Provider 遵守单一能量守恒合成合同，不各自复制 Renderer 主链。
+- 单一主管线组织直接光（VSM + 少光直通 / ReSTIR DI）、软件光线追踪全局光照与反射（屏幕 HiZ + 稀疏 SDF + 世界表面缓存 + 屏幕探针）、物理大气云雾气象与时域重建（Native TAA / Native TSR）。各效果作为具名 Provider 遵守单一能量守恒合成合同。
 - Feature 关闭时严格移除对应 Pass、常驻/瞬态资源、history、readback 和提交开销（`0 Pass / 0 B`）。
 
 ## 性能与画质度量目标（废除固定帧预算及格线）
 
 - **废除“1080p 60 FPS / 16.667 ms”固定帧预算终点**：`1920×1080、DPR 1` 仅作为标准诊断、分项对账与跨渲染器真值比对的基准视口，不作为性能封顶线或及格豁免线。
 - **硬件物理极限（Roofline）标尺**：在任意目标桌面独显上，逐 Pass 与整帧耗时直接对标该 GPU 的理论物理下限（有效显存读写字节带宽、算力/采样吞吐、寄存器占用率、单逻辑队列最少融合 Pass 与屏障数），并同步约束动态/流送/失效 P99 与 Max 单帧长尾、PSO 冷编译与资产流送收敛吞吐。
-- **现代光追 AAA 画质真值标尺**：在同一场景、相机与显示变换下，直接对标离线路径追踪真值（Blender Cycles 参考档）与现代顶级光线追踪 AAA 游戏引擎的完整光影表现（分项闭合误差 ≤ 0.1%，观感对标 JOD ≥ 9.5、FLIP ≤ 0.05、FLIP < 0.1 像素 ≥ 90%、现象打分卡全「到位」且时域无拖影闪烁）。
+- **现代光追 AAA 画质真值标尺**：相同场景、相机、单位、仿真时刻和显示变换下，静态与连续动态都对标 Blender Cycles 独立参考。物理分项、感知分数、局部和时域缺陷、现象卡及实机目视共同判定，门槛见[统一账本 P5](performance/README.md)。跨系统实现见[终局架构 V2](design/eengine-endgame-architecture-v2.md)。
 - **设备与物理工作集边界**：不同显存容量设备（如 4 GB 开发卡与 8 GB+ 主流/高端独显）按实际物理工作集准入与能力档位验证（4 GB 不构成超大规模工作集全驻留保证），但在各自承载的工作集内执行同等严格的硬件 Roofline 效率与物理无偏画质要求。完整核算模型见 [统一性能与画质度量账本](performance/README.md)。
 
 ## 非目标

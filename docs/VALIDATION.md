@@ -29,23 +29,34 @@ verifies:
 
 **测试只证伪已写下的假设。** 跑任何检查前先按 [AGENTS.md](../AGENTS.md)「诊断与修复的工作方式」 做完代码推演，写明要证伪的假设、预期结果和耗时；引用诊断工具的数字前先核对它的计算口径；不用对账或全量测试做调参循环。
 
+## 终局对标的证据边界
+
+开工查[工作线 A 卡](workstreams/gi-lab-full-test.md#a-可信对照)。[诊断专题](research/2026-12-12-diagnostics-truth-and-roofline.md)列出问题与备选，[计划 A](design/eengine-endgame-refactoring-plan-v2.md)定义如何让测量可信，[设计 C7](design/eengine-endgame-architecture-v2.md)定义可比较的产品，[账本 P5](performance/README.md)定义目标。执行 J 时要同时提交独立参考、真实生产帧、性能和目视证据。当前脚本的退出码仅对其实际读取与检查的字段有效。
+
+| 要回答的问题 | 对照 | 当前限制 |
+|---|---|---|
+| 最终画面离 Blender 光追多远 | 同一帧或连续序列的生产最终显示与 Cycles 显示 | 静态 `parity` 已有截图对照，需复核位姿全集、完整人工卡和参考收敛。动态须新增完整 T1 序列评分 |
+| 实时重建损失多少 | live 与独立冻结、原生超采样的 T2 | 当前 `video-parity` 的 T2 累积重建后 `linear_hdr`，历史可能污染。速度 AOV 位布局、符号与刚体分支需校正 |
+| 引擎物理模型的上限 | 收敛 T2 与独立 T1 的同域线性 RGB，另用 T0、T3 验证不变量 | 校准前不能把 T2 当独立物理真值。缺少的环境、多跳、透射、介质信号标缺证 |
+| 一项提速是否可采用 | 同输入生产 ABBA、逐 Scope 工作量与 P1–P5 | 当前自动脚本是筛选工具。需补真实工作量、全 owner、连续在途与统计不确定度。60 FPS 为视频时钟 |
+
 ## 选择入口
 
 | 要证明什么 | 从仓库根目录执行 | 边界 |
 | --- | --- | --- |
 | 文档和本仓库自有 skill 的链接/证据路径 | `npm run check:docs` | 不做 TypeScript 或浏览器验证 |
 | 三处 TypeScript、文档、已发布 WASM 收据 | `npm run check:quick` | 增量编译；不构建 `.test-dist`，不跑测试 |
-| 本模块 Node 单元/合同 | 先 `npm --prefix engine run build:test`，再 `node tools/test-node.mjs --strict "<测试路径或 glob>"` | 定向不按台账豁免；`npm run check:unit` 是全部 `engine/tests/unit` 的台账对照，可显式加 `-- --strict` |
+| 本模块 Node 单元/合同 | 需要引擎构建时先 `npm --prefix engine run build:test`，再 `node tools/test-node.mjs --strict "<具体测试文件>"` | 逐文件点名，定向不按台账豁免；全库检查仅在用户明确下令时运行 |
 | 全库 Node 欠账对照 | `npm run test:node` | **仅在用户明确下令时运行**（AGENTS.md 规则 6），不是模块验收步骤；建新鲜测试产物，再比较已知失败；零退出不代表全绿 |
 | runner、registry、构建指纹或 artifact 协议 | `npm run test:infra`；只触及单一工具可用 `node --test tools/tests/<name>.test.mjs` | 使用已安装的 Node/TypeScript 依赖，不调用原生编译器、不构建发行包、不启动 GPU |
 | 真实 GPU 的数值、绑定或寿命 | `npm run gpu-oracle -- --list` / `npm run gpu-oracle -- <id>` | 依据 registry 选用例。先 `npm --prefix engine run build:test`，需要 `.test-dist` 的 oracle 会校验输入与输出指纹 |
 | 一个正式浏览器 Case | `node validation/src/runner/run-case.mjs <case-id> [--progress]` | Case YAML 是源；[协议](specs/validation-case.md)定义结果、新鲜度和 dispose，registry 合法不表示 Case 跑过 |
 | 格式和风格 | `npm run format:check -- <path>`、`npm run style -- <path>` | `--verify-wgsl` 是只读修饰项；只有显式 `--write` 会格式化文件 |
-| 渲染缺陷的自动检出与归因（真值对照） | `npm run diag:smoke`（预算 300 s，1080p）、`npm run diag:layer`（按改动文件选用例）、`npm run diag:full`（全部用例；`-- --knobs` 加旋钮同账）；单个用例 `node tools/diagnostics/run.mjs <case-id> [--poses a,b]` | 用例在 `validation/labs/proving-ground/`，主用例 `pg-seed-gi-lab`；真值 T0 解析 / T1 Cycles / T2 引擎参考 / T3 白炉；阈值为 draft，冻结需用户确认；产物在 `.local/diagnostics/`。测试矩阵与缺陷台账见 [gi-lab 全量测试工作线](workstreams/gi-lab-full-test.md) |
-| 引擎画面离 Cycles 有多远（观感对标） | `node tools/diagnostics/parity.mjs [--case <id>] [--poses a,b] [--reference]`；只查环境用 `--check` | 同场景、同相机、同引擎显示变换下对 Cycles 算 FLIP / JOD 并生成 A/B 页；门槛在用例 `thresholds.json` 的 `parity` 段（JOD ≥ 9.5、FLIP ≤ 0.05、FLIP<0.1 像素 ≥ 90%、打分卡全「到位」，2026-12-10 用户批准，只许提高）。环境准备、接入新场景、导出器支持范围见 [诊断工具说明](../tools/diagnostics/README.md) |
-| 每项光照离 Cycles 多远（10+ 物理子项 & 材质层对账）；改光照 / GI 时的快检 | `node tools/diagnostics/component-ledger.mjs [--poses a,b] [--engine-only]`；快检 `node tools/diagnostics/quick/run.mjs <terms\|converge\|noise\|cells\|timing\|motion>` | 引擎分项来自同一帧全光照（ECP `term_*` + `term_sun_diff` / `term_local_diff`，生产着色器不变），默认页内确定性清空缓存（`--fast-reset`）；5 主项与含透射的 Cycles 闭合应在 1 ± 0.001。何时跑哪一层见[光照与着色架构评审](design/eengine-lighting-shading-architecture-2026-12.md) §8.1，用法见[诊断工具说明](../tools/diagnostics/README.md) §4 |
-| 复杂动态场景与 FSR3/TAA 连续视频时空对标 | `node tools/diagnostics/video-parity.mjs [--case <id>] [--poses a,b] [--render-scale 0.67] [--dynamics all]` | 双遍确定性回放（实时动态序列 vs 逐帧 `dt=0` T2 原生 1.0x 参考序列，可选 Cycles 关键帧锚定），用 ColorVideoVDP 真视频模式（`FHWC` @ 60 FPS）评视频 JOD、运动重投影高频闪烁与动态清晰度保持率，产出 `video-ab.html`；用法见[诊断工具说明](../tools/diagnostics/README.md) §5 |
-| 硬件 Roofline（$T_{\text{floor}} / \eta$）、动态长尾、`0 Pass / 0 B` 与四腿 ABBA 硬门禁 | `node tools/diagnostics/roofline-ledger.mjs <audit\|zero-tax\|abba\|offline>` | 按显卡峰值带宽/算力自动核算逐 Scope 理论物理下限 $T_{\text{floor}}$、极限效率 $\eta$ 与可回收余量（无 `timestamp-query` 直接判 `INVALID`）、P2 甩镜长尾 `P99/Max` 尖刺比、P4 关闭态 `0 Pass / 0 B` 以及串行四腿 `A1→B1→B2→A2` ABBA（热漂移 `≤ 5%`），产出 `roofline.json` 与 `report.html`；规约见 [统一性能与画质度量账本](performance/README.md) |
+| 渲染缺陷与归因 | `npm run diag:plan` 查当前映射；`node tools/diagnostics/run.mjs <case-id> --poses a,b` 选定向位姿；`diag:smoke`、`diag:layer`、`diag:full` 见 [source-map](../tools/diagnostics/source-map.json) | `layer` 只读取引擎源码映射。`full` 目前配置白炉、运行时、阴影边界和 gi-lab 四个用例。静态 parity、component ledger、视频和 Roofline 各有独立入口。全量只在明确下令后运行 |
+| 静态 Cycles | `node tools/diagnostics/parity.mjs --poses hall,floor --reference`；打分后用 `--metrics-only <目录> --scorecard <文件>` 复判 | `--check` 仅预检依赖。缺少人工卡无法满足现行规则。核对[阈值](../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)、请求与实到位姿、参考配置和卡片完整性，详见[工具说明](../tools/diagnostics/README.md) |
+| 光照分项与材质 | `node tools/diagnostics/component-ledger.mjs --poses hall,floor`；`--engine-only` 仅引擎侧；`node tools/diagnostics/quick/run.mjs terms` 快检 | 五主项的内部闭合与 Cycles 逐项差距分列。子项中六项引擎侧为空，多灯漫射通道缺失会污染高光归属。默认快速重置与参考质量都需独立核验 |
+| Native TAA / TSR 动态对照 | `node tools/diagnostics/video-parity.mjs --case pg-seed-gi-lab --render-scale 0.67 --dynamics all` | `FHWC` 按视频时钟评价 live/T2。`--cycles-every N` 仅增加锚帧 FLIP。`linear_hdr` 早于独立透明和部分后处理 |
+| Roofline、长尾、关闭态与 ABBA | `node tools/diagnostics/roofline-ledger.mjs <audit\|zero-tax\|abba\|offline>` | 无 `timestamp-query` 的计时不可用。检查 GPU 型号、模型覆盖、逐帧等待与 Top 20 截断。现有 ABBA 回归容差不能证明优化净胜，详见[统一账本](performance/README.md) |
 
 仓库跟踪的 WASM 必须有同目录收据并列出对应 hash；历史独立的 `avif_dec.wasm` 由分发闭包测试核对。涉及发布 WASM 输入时，收据失配应按构建脚本重建，不手补 hash。`inputs` 相对仓库，`hashes` 相对收据；`.test-dist` 另有自己的指纹。长检查按 `AGENTS.md` 后台执行，真实 GPU 工作串行。
 

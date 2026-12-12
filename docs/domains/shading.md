@@ -29,17 +29,17 @@ verifies:
 
 ## 当前生产主链（按执行顺序）
 
-2026-12-10 按源码重写，结构评审与问题清单见[光照与着色架构评审](../design/eengine-lighting-shading-architecture-2026-12.md)。帧图阶段见 `FrameProgramStage`（`FrameProgram.ts`）。
+按 `FrameProgramLowering` 的生产消费者定位。M4 的在途分支需随构建指纹复核，设计取舍见[原光照路线](../design/eengine-lighting-shading-architecture-2026-12.md)与[七个合同](../design/eengine-endgame-architecture-v2.md)。
 
 | 阶段 / Owner | 核心源码入口 | 当前实现事实 |
 | :--- | :--- | :--- |
-| **G-Buffer** | `NativeSurface.ts`、`shaders/native/native_surface.ts` | 受光不透明材质由 `NativeSurface/GBuffer` 按 `(Program, BindingSet)` 分桶写 Split MRT（RT0 漫反射 + 材质 AO、RT1 F0 + 粗糙度、RT2 法线 + 标志、RT3 扩展：清漆 / 透光 / 自发光）。unlit、bootstrap、表面诊断仍走全率融合着色（`native_environment`）。 |
+| **G-Buffer** | `NativeSurface.ts`、`native_packet_visibility.ts`、`native_execution_bins.ts` | 2B 硬件路径和剩余 winner 的 Compute 求值共享 Split MRT。基础 RT0/1/2 共 16 B/px，扩展 RT3 开启时整图另分配 16 B/px。uniform tile 保留 8×8 局部性，mixed tile 再压实。 |
 | **太阳** | VSM（`render/vsm/*`）、`OpaqueDeferredLightingPass` 的 `sun shadow mask` | VSM 页采样（PCF / PCSS）+ 云影，在 DeferredResolve 中计算。 |
-| **局部光** | `LocalLightWorkGenerator.ts`、`OpaqueDeferredLightingPass.ts`、`restir_di.ts`、`ltc_ggx.ts` | 簇化光源列表 → ReSTIR DI（initial & temporal → spatial & shade → ReBLUR-lite 降噪；Mode A VRS、Mode B reservoir）；矩形光 LTC；局部 VSM + Bend 屏幕接触阴影。≥ 16 m、≥ 400 m² 的无阴影矩形光折叠进 `AmbientFillUniform`（`ambient_fill.ts`）。**没有少光路径**（4 盏灯约 12–14 ms，见评审 Q1）。 |
-| **AO** | `render/ao/*`、`xegtao_*.ts` | XeGTAO 固定率管线；GI 开启时收窄为短程 AO（`shortRangeAoRadiusMeters = 1.2 m`，乘到 GI 漫反射的权重 `contactOcclusion = 0.75`，24–31 m 外放宽）。 |
-| **GI** | `render/gi/*`、`shaders/gi/*` | **已上屏**。AMD GI-1.0 结构 + Lumen 软件追踪链：World 侧两级稀疏 SDF（fine 0.1 m / coarse 0.5 m，由资产 SDF 合成）+ 世界哈希表面缓存（`s0 = 0.125 m`，容量 2¹⁸，稳态每帧更新 2048 cell，每次 1 条太阳射线 + 1 条反弹射线 + 局部光 RIS）；View 侧屏幕探针（16 px，8×8 八面体方向缓存，屏幕 HiZ → SDF → 表面缓存 / 天空，时域 + 视差复用 → SH-L1 → À-Trous → 边缘稳压）；DeferredResolve 半分辨率上采样后与天空 IBL 混合。见[设计](../design/eengine-gi-surface-cache-2026-11.md) §3、§6.8–6.9。 |
-| **反射** | `SssrRuntime.ts`、`sssr_intersect.ts` | 名为 SSSR，实为统一反射：屏幕 HiZ 步进；屏外粗糙度 < 0.30 走与 GI 共用的 `gi_world_trace` + 表面缓存，≥ 0.30 读 GI 屏幕探针方向辐亮度；逃逸取天空。GI 开启时粗糙度 > `sssrMaxRoughness = 0.35` 全交 GI 镜面。 |
-| **光照合成** | `OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts` | `NativeSurface/DeferredResolve`：Phase 1 直接光（自发光 + 局部光 + 太阳）→ Phase 2 GI 漫反射与 IBL 混合 → Phase 3 反射合成 → Phase 3B ambient fill。无统一分项合同（评审 Q5）。 |
+| **局部光** | `LocalLightWorkGenerator.ts`、`OpaqueDeferredLightingPass.ts`、`restir_di.ts` | 工作生成的 DIRECT/SPARSE 与着色选路分开。正常时域输入下，按 `activeLocalLightIds.length` 选路，≤8 直算，9–16 有活动局部阴影走 B、否则 A，>16 走 B。矩形光 LTC、局部 VSM、Bend 与额外 ambient fill 各自核账。 |
+| **AO** | `render/ao/`、`GlobalIlluminationSettings.ts` | GI 实际生效时应用短程耦合。设置默认 `shortRangeAoRadiusMeters=0.35`、`contactOcclusion=0`，另记录场景覆盖和诊断回退。 |
+| **GI** | `GiSceneLease.ts`、`GiWorldSdf.ts`、`GiSurfaceCache.ts`、`GiScreenProbes.ts` | 两级 World SDF 0.1/0.5 m；2¹⁸ 个 56 B 主体 cell，更新随响应、静止、积压而变。每 16 px 一探针，performance/quality 各 8/32 条射线、4×4/8×8 八面体，支持棋盘格。见[表面缓存设计](../design/eengine-gi-surface-cache-2026-11.md)。 |
+| **反射** | `SssrRuntime.ts`、`sssr_intersect.ts`、`GlobalIlluminationSettings.ts` | 屏幕 Hi-Z、上一提交雾前辐亮度、GI 方向探针与有界世界查询。GI 实际激活时 `giEffectiveSssrSettings` 默认收窄上限到 0.35。M4 的 SDF 选择受置信度、能力和回退位影响。 |
+| **光照合成** | `OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts` | `NativeSurface/DeferredResolve` 按有效 GI、IBL、反射来源与置信度合成。Capture 可写五主项。Mode A/B 的局部漫射、环境与多跳等测量限制见[验证入口](../VALIDATION.md)。 |
 | **透明、统一雾与环境合成** | `NativeTransparency.ts`、`FogView.ts`、`LightShaftsPass.ts`、`EnvironmentResolvePass.ts` | 默认 Post-TSR Separate Translucency（间接光读背后不透明表面的 GI 探针，2026-12-10）；按需四近层 + 加权尾 WBOIT（间接光为天空 IBL）。W2 三段统一雾（`0.5–300 m` 时域 3D Froxel + `> 300 m` 双层解析高度雾 + 可选 `1/4` Res 远景太阳光束）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |
 | **体积云视图（`CloudView`）** | `CloudView.ts`、`CloudTemporal.ts`、`PhysicalWeather.ts`、`shaders/clouds.ts` | 引擎默认（2026-11-24）1/2 内部分辨率网格 + 4×4 交错、march jitter 开、Catmull-Rom 合成；1/4 网格只允许 smooth（sharp 被夹到 2×2 texel 会出 4×4 像素阶梯）。全分辨率网格必须配 8×8 交错（2×2 时积分约 15.7 ms）。已知缺口：相机运动时细节约减半。实测见[体积云分账](../performance/clouds.md)（总纲见[统一性能与画质度量账本](../performance/README.md)）。 |
 
@@ -47,7 +47,7 @@ verifies:
 
 - **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion, shortRangeAoRadiusMeters, sssrMaxRoughness }`（`GlobalIlluminationSettings.ts`，默认关闭）。
 - **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个；本帧第一个 View 驱动 World）→ `GiSceneLease` + `GiWorldSdf` + `GiSurfaceCache` + `GiLightGrid`（每 serial 一次）→ 每个 View 的 `GiScreenProbes` → NativeSurface / DeferredResolve 绑定 17/18/19、反射绑定 27（八面体方向辐亮度）。
-- **内容约束**：会挡光的墙体厚度 ≥ 10 cm（fine SDF 0.1 m），见设计 §7。
+- **覆盖边界**：既有内容约束要求墙厚 ≥ 10 cm。体素尺寸本身无法保证遮挡；需核对资产实际 mip、MASK 标志、动态排除和候选完整性。更薄几何的真实遮挡由 M3b 单独验证。
 
 ### 已知陷阱（不要重复）
 

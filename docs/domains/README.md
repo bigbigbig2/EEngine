@@ -16,5 +16,5 @@ verifies:
 | [Virtual Assets](virtual-assets.md) | AssetRelease、几何容器与 Cooked/Web 准备、`ScenePublication` 与 `GpuModelResidency` |
 | [Visibility](visibility.md) | `ViewGeometryExecution`、HZB、VisibilityKey ABI5 与 VSM 阴影管线 |
 | [Materials & Textures](materials-textures.md) | `GpuNativeMaterialScene`、AppearanceGraph、TextureResidency、VT 流送与图像编解码 |
-| [Shading](shading.md) | `OpaqueDirectionalLightPass`、`NativeSurface`、LocalLights、XeGTAO、SSSR、透明/天气与 GI |
+| [Shading](shading.md) | `NativeSurface`、`OpaqueDeferredLightingPass`、LocalLights、XeGTAO、SSSR、透明/天气与 GI |
 | [Platform](platform.md) | WebGPU 2026 能力协商、构建/测试工具与浏览器验证宿主 |
