@@ -335,7 +335,7 @@ async function main() {
     env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" },
     stdio: "inherit"
   });
-  if (r.status !== 0) process.exitCode = 1;
+  if (r.status !== 0) process.exitCode = r.status === 2 ? 2 : 1; // 2 = INVALID (viewing geometry)
   log("done", { out: outRoot, page: join(outRoot, "video-ab.html") });
 }
 

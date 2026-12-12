@@ -3,8 +3,9 @@
 Perceptual scores + A/B page for a renderer comparison directory (tools/diagnostics/compare-renderers.mjs).
 
 For every pose: engine / EEVEE / Cycles images (all through the engine's own display transform) are scored
-against Cycles with NVIDIA FLIP (LDR, display-referred, 1080p at 67 px/deg) and ColorVideoVDP (JOD, image mode,
-standard_fhd display, CUDA when available). A display self-check compares the CPU engine display transform of
+against Cycles with NVIDIA FLIP (LDR, display-referred) and ColorVideoVDP (JOD, image mode, CUDA when available),
+both under the single viewing geometry of viewing-geometry.json (lib/viewing_geometry.py; mismatch = INVALID,
+exit 2). A display self-check compares the CPU engine display transform of
 the engine's linear frame with the engine's real on-screen pixels (screenshot); the scores are only meaningful
 when that check passes.
 Writes metrics.json, per-pose FLIP heatmaps and JPEG views, and ab.html (A/B switch, wipe, zoom, heatmaps,
@@ -19,6 +20,11 @@ import sys
 
 import cv2
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import viewing_geometry as vg  # noqa: E402
+
+VIEW = None  # (geometry, identity) after vg.require()
 
 PHENOMENA = [
     ("soft-shadow", "软阴影 / 半影", "离遮挡物越远阴影越软；窗格光斑边缘"),
@@ -52,8 +58,9 @@ def flip_ldr(ref, test):
     import flip_evaluator
     r = ref.astype(np.float32) / 255.0
     t = test.astype(np.float32) / 255.0
-    err, mean, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True)
-    heat, _, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False)
+    params = vg.flip_parameters(VIEW[0])
+    err, mean, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True, parameters=params)
+    heat, _, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False, parameters=params)
     err = np.asarray(err, dtype=np.float32)
     if err.ndim == 3:
         err = err[..., 0]
@@ -70,7 +77,7 @@ def jod(ref, test):
         import torch
         if _cvvdp is None:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            _cvvdp = pycvvdp.cvvdp(display_name="standard_fhd", heatmap=None, quiet=True, device=device)
+            _cvvdp = pycvvdp.cvvdp(display_name=VIEW[0]["cvvdpDisplay"], heatmap=None, quiet=True, device=device)
         q, _ = _cvvdp.predict(test, ref, dim_order="HWC")
         return round(float(q), 3)
     except Exception as e:  # report, do not fail the whole run
@@ -81,6 +88,149 @@ def write_jpg(path, rgb, q=90):
     ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, q])
     if ok:
         buf.tofile(path)
+
+
+# ---- R0-3 (refactoring plan V2 §2.9): local and pre-tonemap statistics. REPORT only: none of these gate a pose
+# until their thresholds are calibrated against the two-seed noise floor and a human flip test and approved.
+ROI_SIZE = 64
+ROI_STRIDE = 32
+EDGE_DILATE = 5
+BOOT_BLOCK = 32
+BOOT_N = 200
+EV_RANGE = (-6, 6)
+EV_MIN_PIXELS = 1000
+REC709_Y = (0.2126, 0.7152, 0.0722)
+
+
+def worst_rois(err, size=ROI_SIZE, stride=ROI_STRIDE, top=5):
+    """Mean error of every size x size window (stride), the `top` worst non-overlapping ones."""
+    h, w = err.shape
+    if h < size or w < size:
+        return []
+    ii = cv2.integral(err.astype(np.float64))
+    cand = []
+    for y in range(0, h - size + 1, stride):
+        for x in range(0, w - size + 1, stride):
+            s = ii[y + size, x + size] - ii[y, x + size] - ii[y + size, x] + ii[y, x]
+            cand.append((s / (size * size), x, y))
+    cand.sort(reverse=True)
+    picked = []
+    for m, x, y in cand:
+        if all(abs(x - px) >= size or abs(y - py) >= size for _, px, py in picked):
+            picked.append((m, x, y))
+        if len(picked) == top:
+            break
+    return [{"x": int(x), "y": int(y), "size": size, "mean": round(float(m), 4)} for m, x, y in picked]
+
+
+def edge_band(ref_rgb, dilate=EDGE_DILATE):
+    """Reference Canny edges dilated to a band (depth / normal / ID edges join once the compare dir exports them)."""
+    e = cv2.Canny(cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2GRAY), 50, 150)
+    return cv2.dilate(e, np.ones((dilate, dilate), np.uint8)) > 0
+
+
+def block_bootstrap(err, stat, block=BOOT_BLOCK, n=BOOT_N, seed=0):
+    """95% interval of stat(err) resampling whole blocks, so spatially correlated errors are not counted as independent."""
+    h, w = err.shape
+    by, bx = h // block, w // block
+    if by * bx < 2:
+        return None
+    blocks = err[:by * block, :bx * block].reshape(by, block, bx, block).swapaxes(1, 2).reshape(by * bx, block * block)
+    rng = np.random.default_rng(seed)
+    vals = [stat(blocks[rng.integers(0, len(blocks), len(blocks))].ravel()) for _ in range(n)]
+    lo, hi = np.percentile(vals, [2.5, 97.5])
+    return [round(float(lo), 4), round(float(hi), 4)]
+
+
+def local_stats(err, ref_rgb):
+    band = edge_band(ref_rgb)
+    rois = worst_rois(err)
+    p95 = lambda a: float(np.percentile(a, 95))
+    return {
+        "verdict": "REPORT",
+        "flipP95": round(p95(err), 4),
+        "flipP99": round(float(np.percentile(err, 99)), 4),
+        "flipP999": round(float(np.percentile(err, 99.9)), 4),
+        "worstRoiMean": rois[0]["mean"] if rois else None,
+        "worstRois": rois,
+        "edgeBand": {"fraction": round(float(band.mean()), 4),
+                     "mean": round(float(err[band].mean()), 4) if band.any() else None,
+                     "p95": round(p95(err[band]), 4) if band.any() else None},
+        "ci95": {"mean": block_bootstrap(err, np.mean), "p95": block_bootstrap(err, p95)},
+        "noiseFloor": "PENDING: needs a second-seed reference (oracles t1-seed-noise.mjs)",
+    }
+
+
+def luminance709(lin):
+    return lin[..., 0] * REC709_Y[0] + lin[..., 1] * REC709_Y[1] + lin[..., 2] * REC709_Y[2]
+
+
+def ev_band_bias(eng_lin, ref_lin, ev_range=EV_RANGE, min_pixels=EV_MIN_PIXELS):
+    """Signed luminance bias sum(E-C)/sum(C) per EV band of the reference relative to its median (dark-region masking)."""
+    ye, yc = luminance709(eng_lin), luminance709(ref_lin)
+    pos = yc > 0
+    if not pos.any():
+        return []
+    med = float(np.median(yc[pos]))
+    ev = np.floor(np.log2(np.maximum(yc, 1e-30) / med))
+    out = []
+    for k in range(ev_range[0], ev_range[1] + 1):
+        m = pos & (ev == k) if ev_range[0] < k < ev_range[1] else pos & ((ev <= k) if k == ev_range[0] else (ev >= k))
+        n = int(m.sum())
+        if n < min_pixels:
+            continue
+        out.append({"ev": k, "pixels": n, "signedBias": round(float((ye[m] - yc[m]).sum() / yc[m].sum()), 4)})
+    return out
+
+
+def load_f32(path, shape):
+    if not os.path.exists(path):
+        return None
+    a = np.fromfile(path, dtype=np.float32)
+    h, w = shape
+    return a.reshape(h, w, 3) if a.size == h * w * 3 else None
+
+
+def pu21_psnr(eng_lin, ref_lin, peak_nits):
+    from pycvvdp.utils import PU
+    pu = PU()
+    e = pu.encode(np.clip(luminance709(eng_lin) * peak_nits, pu.L_min, pu.L_max))
+    c = pu.encode(np.clip(luminance709(ref_lin) * peak_nits, pu.L_min, pu.L_max))
+    mse = float(np.mean((np.asarray(e) - np.asarray(c)) ** 2))
+    return round(20 * np.log10(pu.peak) - 10 * np.log10(max(mse, 1e-12)), 3)
+
+
+def hdr_stats(d, shape):
+    """Pre-tonemap statistics on the exposed linear frames (engine.f32 / cycles.f32, same space as the display input)."""
+    e, c = load_f32(os.path.join(d, "engine.f32"), shape), load_f32(os.path.join(d, "cycles.f32"), shape)
+    if e is None or c is None:
+        return None
+    try:
+        with open(os.path.join(d, "display.json"), encoding="utf-8") as f:
+            exposure = float(json.load(f)["exposure"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"verdict": "INVALID", "reason": "display.json lacks the frame exposure"}
+    nonfinite = int((~np.isfinite(e)).sum() + (~np.isfinite(c)).sum())  # counted before sanitizing
+    e = np.clip(np.nan_to_num(e * exposure, nan=0.0, posinf=0.0, neginf=0.0), 0, None)
+    c = np.clip(np.nan_to_num(c * exposure, nan=0.0, posinf=0.0, neginf=0.0), 0, None)
+    import flip_evaluator
+    herr, hmean, _ = flip_evaluator.evaluate(c, e, "HDR", inputsRGB=False, applyMagma=False, computeMeanError=True,
+                                             parameters=vg.flip_parameters(VIEW[0]))
+    herr = np.asarray(herr, dtype=np.float32)
+    if herr.ndim == 3:
+        herr = herr[..., 0]
+    yc = luminance709(c)
+    hi = yc > 8 * float(np.median(yc[yc > 0])) if (yc > 0).any() else np.zeros_like(yc, bool)
+    return {
+        "verdict": "REPORT",
+        "nonFinite": nonfinite,
+        "hdrFlipMean": round(float(hmean), 4),
+        "hdrFlipP95": round(float(np.percentile(herr, 95)), 4),
+        "highlight": {"fraction": round(float(hi.mean()), 4),
+                      "hdrFlipP95": round(float(np.percentile(herr[hi], 95)), 4) if hi.any() else None},
+        "pu21PsnrDb": pu21_psnr(e, c, VIEW[0]["peakNits"]),
+        "evBands": ev_band_bias(e, c),
+    }
 
 
 def pose_metrics(d):
@@ -119,6 +269,11 @@ def pose_metrics(d):
             "pixelsBelow0_1": round(float((err < 0.1).mean()), 4),
             "jod": jod(cyc, img),
         }
+        if name == "engine":
+            out[name]["local"] = local_stats(err, cyc)
+            hdr = hdr_stats(d, eng.shape[:2])
+            if hdr is not None:
+                out[name]["hdr"] = hdr
         write_jpg(os.path.join(d, f"flip_{name}.jpg"), np.clip(heat * 255, 0, 255).astype(np.uint8))
     pair = np.full((540 + 28, 960 * 2 + 8, 3), 20, np.uint8)
     for k, img in enumerate((eng, cyc)):
@@ -216,11 +371,13 @@ def collect_poses(summary, root, metrics_fn, labels):
 
 
 def main():
+    global VIEW
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
     ap.add_argument("--scorecard", default="")
     ap.add_argument("--thresholds", default="")
     a = ap.parse_args()
+    VIEW = vg.require()
     root = os.path.abspath(a.dir)
     thresholds = dict(DEFAULT_PARITY_THRESHOLDS)
     if a.thresholds and os.path.exists(a.thresholds):
@@ -240,7 +397,7 @@ def main():
     if a.scorecard and os.path.exists(a.scorecard):
         with open(a.scorecard, encoding="utf-8") as f:
             scorecard = json.load(f)
-    data = {"id": os.path.basename(root), "thresholds": thresholds, "requested": summary.get("requested"), "poses": poses, "invalid": invalid, "scorecard": scorecard}
+    data = {"id": os.path.basename(root), "thresholds": thresholds, "viewingGeometry": VIEW[1], "requested": summary.get("requested"), "poses": poses, "invalid": invalid, "scorecard": scorecard}
     with open(os.path.join(root, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     html = PAGE.replace("__DATA__", json.dumps(data, ensure_ascii=False)).replace("__PH__", json.dumps(PHENOMENA, ensure_ascii=False))

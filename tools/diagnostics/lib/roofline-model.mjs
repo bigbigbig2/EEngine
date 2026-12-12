@@ -1,5 +1,25 @@
 // Physical Hardware Roofline (T_floor, eta), P1-P4 lifecycle gates, Break-Even Cost Card, and Serial 4-Leg ABBA math.
 // Codifies `docs/performance/README.md` into deterministic, unit-tested executable rules with zero fixed-FPS caps.
+import { clockInvalidReason } from "./gpu-clock.mjs";
+
+/** Raw GPU tick GCD at or above this is quantized (Chrome 100 µs, Dawn mask ≈ 65.5 µs); unquantized ticks reach 1 ns. */
+export const TIMESTAMP_MAX_RESOLUTION_NS = 1000;
+export const TIMESTAMP_MIN_SAMPLES = 16;
+
+/**
+ * Timing self-proof (refactoring plan V2 §2.9 R0-5): null when the capture proves unquantized timestamps and stable
+ * clocks, else the INVALID reason. A capture without the evidence is not evidence.
+ */
+export function timingInvalidReason(capture) {
+  const ts = capture?.timestampResolution;
+  if (!ts || !(ts.samples >= TIMESTAMP_MIN_SAMPLES)) {
+    return `no timestamp-resolution evidence (needs >= ${TIMESTAMP_MIN_SAMPLES} raw GPU ticks)`;
+  }
+  if (ts.quantized === true || !(Number(ts.gcdNs) < TIMESTAMP_MAX_RESOLUTION_NS)) {
+    return `GPU timestamps are quantized (raw tick GCD ${ts.gcdNs} ns): run with chrome://flags/#enable-webgpu-developer-features`;
+  }
+  return clockInvalidReason(capture.clock);
+}
 
 /** Reference GPU physical peak specifications (`docs/performance/README.md` §2.2). */
 export const GPU_PROFILES = Object.freeze({
@@ -525,6 +545,8 @@ export function evaluateSteadyRoofline({
       reason: "Hardware GPU timestamp-query is unavailable; CPU time cannot substitute for GPU Roofline evidence (docs/performance/README.md §3 P1)."
     };
   }
+  const timingBad = timingInvalidReason(capture);
+  if (timingBad) return { status: "INVALID", reason: timingBad };
   const prodP50 = capture.gpuProductionUnionMs?.p50 ?? capture.gpuCommandMs?.p50 ?? null;
   const cmdP50 = capture.gpuCommandMs?.p50 ?? prodP50;
   if (!(typeof prodP50 === "number" && prodP50 > 0)) {
@@ -810,6 +832,8 @@ export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
     if (!leg || leg.hasTimestampQuery !== true) {
       return { status: "INVALID", reason: `Leg ${label} lacks hardware GPU timestamp-query.` };
     }
+    const timingBad = timingInvalidReason(leg);
+    if (timingBad) return { status: "INVALID", reason: `Leg ${label}: ${timingBad}` };
   }
   const valOf = (leg) => leg.gpuProductionUnionMs?.p50 ?? leg.gpuCommandMs?.p50 ?? null;
   const a1 = valOf(A1), b1 = valOf(B1), b2 = valOf(B2), a2 = valOf(A2);

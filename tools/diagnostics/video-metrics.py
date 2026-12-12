@@ -24,6 +24,11 @@ import sys
 import cv2
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import viewing_geometry as vg  # noqa: E402
+
+VIEW = None  # (geometry, identity) after vg.require(); FLIP ppd and the CVVDP display come only from here
+
 
 def load_rgb(path):
     if not os.path.exists(path):
@@ -45,8 +50,9 @@ def flip_frame(ref_u8, test_u8):
 
     r = ref_u8.astype(np.float32) / 255.0
     t = test_u8.astype(np.float32) / 255.0
-    err, mean, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True)
-    heat, _, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False)
+    params = vg.flip_parameters(VIEW[0])
+    err, mean, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True, parameters=params)
+    heat, _, _ = flip_evaluator.evaluate(r, t, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False, parameters=params)
     err = np.asarray(err, dtype=np.float32)
     if err.ndim == 3:
         err = err[..., 0]
@@ -63,7 +69,7 @@ def video_jod(ref_fhwc, test_fhwc, fps):
     import torch
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    metric = pycvvdp.cvvdp(display_name="standard_fhd", heatmap=None, quiet=True, device=device)
+    metric = pycvvdp.cvvdp(display_name=VIEW[0]["cvvdpDisplay"], heatmap=None, quiet=True, device=device)
     qv, _ = metric.predict(test_fhwc, ref_fhwc, dim_order="FHWC", frames_per_second=float(fps))
     # Sample image-mode JOD on 3 evenly spaced frames to separate pure spatial loss from temporal flicker penalty!
     T = ref_fhwc.shape[0]
@@ -261,6 +267,7 @@ def score_directory(root):
         "outputResolution": summary.get("outputResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
         "internalResolution": summary.get("internalResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
         "dynamics": summary.get("dynamics"),
+        "viewingGeometry": VIEW[1],
         "videoJod": vj,
         "flip": {
             "mean": round(float(np.mean(flips)), 4),
@@ -343,10 +350,12 @@ def self_test():
 
 
 def main():
+    global VIEW
     ap = argparse.ArgumentParser()
     ap.add_argument("dir", nargs="?", default="")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
+    VIEW = vg.require()
     if a.self_test:
         self_test()
         return

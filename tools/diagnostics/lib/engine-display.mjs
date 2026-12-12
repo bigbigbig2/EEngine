@@ -8,6 +8,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { unsupportedDisplayEffects } from "./display-guard.mjs";
 
 const M709_TO_2020 = [
   [0.627404, 0.329282, 0.0433136],
@@ -34,7 +35,13 @@ export async function captureDisplayState(session) {
       fixedExposure: r.fixedExposure,
       displayExposure: r.displayExposure ?? 1,
       toneMapping,
-      post
+      post,
+      // Effective state, not the scene setting: the page may switch bloom off on the renderer (R0 guard fix).
+      effective: {
+        bloom: r.bloom_enabled === true,
+        depthOfField: post.depthOfField?.enabled === true,
+        motionBlur: post.motionBlur?.enabled === true
+      }
     };
   });
 }
@@ -67,12 +74,10 @@ export async function engineDisplayTransform(repoRoot, state) {
   const exposure = state.fixedExposure * (state.displayExposure ?? 1);
   const rawRcas = cg.rcasAtNative === false ? 0 : (cg.rcasSharpness ?? post.rcasSharpness ?? 0);
   const rcas = rawRcas > 0 && packRcas ? packRcas(rawRcas) : 0;
-  const unsupported = [];
-  if ((cg.chromaticAberration ?? 0) > 1e-4) unsupported.push("chromatic aberration");
-  if (post.localExposure?.enabled) unsupported.push("local exposure");
-  if (post.bloom?.enabled) unsupported.push("bloom (scene setting; page may disable it)");
-  if ((cg.vignetteIntensity ?? 0) > 1e-4) unsupported.push("vignette");
-  if ((post.filmFinish?.grainIntensity ?? cg.grainIntensity ?? 0) > 1e-4) unsupported.push("film grain");
+  const unsupported = unsupportedDisplayEffects(state);
+  // An effect the CPU transform does not reproduce would be applied to the engine frame only: the comparison would be
+  // silently invalid. Reporting is not enough (plan V2 §2.9 R0 guard fix).
+  if (unsupported.length) throw new Error(`INVALID display state: unsupported effects active: ${unsupported.join(", ")}`);
   const info = { exposure, toneMapping: state.toneMapping ?? "engine", rcasStrength: rcas, lutSize: N, unsupported };
 
   const sample = (r, gg, b, out, o) => {

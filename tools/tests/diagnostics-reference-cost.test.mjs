@@ -59,7 +59,7 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   assert.match(sssr, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
 });
 
-const leg = (p50, samples) => ({ hasTimestampQuery: true, gpuProductionUnionMs: { p50 }, frameSamplesMs: samples, allScopes: [] });
+const leg = (p50, samples) => ({ hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } }, gpuProductionUnionMs: { p50 }, frameSamplesMs: samples, allScopes: [] });
 function noisy(mean, n, seed) {
   let s = seed;
   const rnd = () => ((s = (s * 1103515245 + 12345) % 2 ** 31) / 2 ** 31) - 0.5;

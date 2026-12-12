@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Three-way renderer comparison for gi-lab: EEngine / EEVEE / Cycles, same scene, same camera, same resolution.
 //   node tools/diagnostics/compare-renderers.mjs [--case pg-seed-gi-lab] [--poses a,b] [--eevee-samples 64]
-//        [--reference] (Cycles 1024 spp, no denoise, no caustics) [--sky] (bake the engine's physical sky for Cycles)
+//        [--reference] (decision tier T1_JUDGE: 1024 spp, no denoise, no adaptive stop, Filter Glossy 0, caustics on)
+//        [--no-caustics] (decomposition only) [--lobe-bounces d,g,t] (per-lobe truncation check) [--sky] (bake the engine's physical sky for Cycles)
 //        [--glass name,name] (extra Cycles render with these materials as physical glass, gap evidence only)
 // Uses the T1 poses of pg-seed-gi-lab (authored constant environment, dynamics off: the only lighting Cycles can
 // reproduce). The scene is exported from the frame the engine just rendered (exportSceneForCycles); Cycles goes
@@ -15,7 +16,7 @@ import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
-import { blenderExe, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { T1_JUDGE, blenderExe, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { luminance } from "./detectors/numeric.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
@@ -25,11 +26,16 @@ const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
 
 function parseArgs(argv) {
-  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, sky: false, glass: [], poseSettle: null, coldPoses: false, seed: 0 };
+  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, noCaustics: false, lobeBounces: null, sky: false, glass: [], poseSettle: null, coldPoses: false, seed: 0 };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
     else if (argv[i] === "--reference") o.reference = true;
+    else if (argv[i] === "--no-caustics") o.noCaustics = true;
+    else if (argv[i] === "--lobe-bounces") {
+      const [diffuse, glossy, transmission] = argv[++i].split(",").map((x) => (x === "" ? null : Number(x)));
+      o.lobeBounces = { diffuse, glossy, transmission };
+    }
     else if (argv[i] === "--sky") o.sky = true;
     else if (argv[i] === "--glass") o.glass = argv[++i].split(",").filter(Boolean);
     else if (argv[i] === "--eevee-samples") o.eeveeSamples = Number(argv[++i]);
@@ -226,7 +232,11 @@ async function main() {
   const compare = caseDef.compare ?? {};
   const poseIds = args.poses ?? compare.poses ?? DEFAULT_POSES;
   // Cycles seed is part of the T1 identity (A3): two seeds measure the reference's own noise.
-  const t1Options = { ...(args.reference ? { samples: 1024, denoise: false, caustics: false, sunSamples: 64 } : {}), seed: args.seed };
+  if ((args.noCaustics || args.lobeBounces) && !args.reference) throw new Error("--no-caustics / --lobe-bounces only apply to the --reference tier");
+  const t1Options = {
+    ...(args.reference ? { ...T1_JUDGE, caustics: !args.noCaustics, ...(args.lobeBounces ? { lobeBounces: args.lobeBounces } : {}) } : {}),
+    seed: args.seed
+  };
   const adapter = ADAPTERS[caseDef.adapter];
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `compare-${stamp()}`);
   mkdirSync(outRoot, { recursive: true });

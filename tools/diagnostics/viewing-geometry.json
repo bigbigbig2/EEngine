@@ -1,0 +1,12 @@
+{
+  "protocol": "eengine-viewing-geometry/1",
+  "note": "Single viewing geometry for every perceptual metric (refactoring plan V2 §2.9 R0-1). FLIP pixels-per-degree and the ColorVideoVDP display model are both derived from this file and cross-checked at start-up; a mismatch makes the run INVALID (exit 2). Chosen 2026-12-12: ColorVideoVDP standard_fhd (24-inch 1080p, 0.6 m, 200 cd/m^2, 250 lux). It is stricter than FLIP's former 67 px/deg default, so thresholds only tighten. Changing any field changes metric identity: re-baseline Q8/Q14.",
+  "resolution": [1920, 1080],
+  "diagonalInches": 24,
+  "distanceM": 0.6,
+  "peakNits": 200,
+  "contrast": 1000,
+  "ambientLux": 250,
+  "cvvdpDisplay": "standard_fhd",
+  "ppd": 37.8425
+}

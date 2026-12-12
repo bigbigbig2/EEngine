@@ -65,6 +65,13 @@ def parse_args():
     p.add_argument("--calibration", default="")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--seed", type=int, default=0)
+    # R0-2 (plan V2 §2.9): reference specification. Filter Glossy trades accuracy for noise (Blender default 1.0) and
+    # is always written explicitly; --judge is the decision tier (no adaptive stop, light threshold 0, no scrambling).
+    p.add_argument("--filter-glossy", type=float, default=0.0)
+    p.add_argument("--judge", action="store_true")
+    p.add_argument("--diffuse-bounces", type=int, default=None)
+    p.add_argument("--glossy-bounces", type=int, default=None)
+    p.add_argument("--transmission-bounces", type=int, default=None)
     return p.parse_args(argv)
 
 
@@ -550,11 +557,25 @@ def setup_camera(scene, cam, width, height):
 
 # --------------------------------------------------------------------------------------------- render
 
-def configure(scene, width, height, samples, bounces, denoise, caustics=False, transmission=False):
+JUDGE_SETTINGS = ("samples", "seed", "use_adaptive_sampling", "adaptive_threshold", "use_denoising", "max_bounces",
+                  "diffuse_bounces", "glossy_bounces", "transmission_bounces", "transparent_max_bounces", "volume_bounces",
+                  "caustics_reflective", "caustics_refractive", "sample_clamp_direct", "sample_clamp_indirect",
+                  "blur_glossy", "pixel_filter_type", "filter_width", "light_sampling_threshold",
+                  "auto_scrambling_distance", "scrambling_distance", "use_light_tree")
+
+
+def configure(scene, width, height, samples, bounces, denoise, caustics=False, transmission=False,
+              filter_glossy=0.0, judge=False, lobes=None):
+    if judge and denoise:
+        raise ValueError("judge tier renders without denoising (refactoring plan V2 §2.9 R0-2)")
+    lobes = dict(lobes or {})
+    for k, v in lobes.items():
+        if v is not None and v > bounces:
+            raise ValueError(f"{k} bounce cap {v} exceeds max bounces {bounces}: raise the total with the lobe")
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
     scene.cycles.seed = SEED
-    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.use_adaptive_sampling = not judge
     scene.cycles.adaptive_threshold = 0.01 if denoise else 0.002
     scene.cycles.use_denoising = denoise
     if denoise:
@@ -562,9 +583,9 @@ def configure(scene, width, height, samples, bounces, denoise, caustics=False, t
         scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
         scene.cycles.denoising_prefilter = "ACCURATE"
     scene.cycles.max_bounces = bounces
-    scene.cycles.diffuse_bounces = min(bounces, 6)
-    scene.cycles.glossy_bounces = min(bounces, 6)
-    scene.cycles.transmission_bounces = min(bounces, 8)
+    scene.cycles.diffuse_bounces = lobes.get("diffuse") if lobes.get("diffuse") is not None else min(bounces, 6)
+    scene.cycles.glossy_bounces = lobes.get("glossy") if lobes.get("glossy") is not None else min(bounces, 6)
+    scene.cycles.transmission_bounces = lobes.get("transmission") if lobes.get("transmission") is not None else min(bounces, 8)
     scene.cycles.transparent_max_bounces = 16
     scene.cycles.caustics_reflective = bool(caustics)
     scene.cycles.caustics_refractive = bool(caustics)
@@ -572,6 +593,14 @@ def configure(scene, width, height, samples, bounces, denoise, caustics=False, t
     scene.cycles.sample_clamp_indirect = 0.0  # no clamp: clamping loses energy and would bias dark-hole checks
     scene.cycles.pixel_filter_type = "GAUSSIAN"
     scene.cycles.filter_width = 1.0
+    scene.cycles.blur_glossy = float(filter_glossy)
+    if judge:
+        if hasattr(scene.cycles, "light_sampling_threshold"):
+            scene.cycles.light_sampling_threshold = 0.0
+        if hasattr(scene.cycles, "auto_scrambling_distance"):
+            scene.cycles.auto_scrambling_distance = False
+        if hasattr(scene.cycles, "scrambling_distance"):
+            scene.cycles.scrambling_distance = 1.0
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
@@ -595,6 +624,21 @@ def configure(scene, width, height, samples, bounces, denoise, caustics=False, t
         a = vl.aovs.add()
         a.name = "ContactAO"
         a.type = "VALUE"
+    # Post-condition: read the settings back from Blender; a silently ignored property is a wrong reference.
+    settings = {k: getattr(scene.cycles, k) for k in JUDGE_SETTINGS if hasattr(scene.cycles, k)}
+    expect = {"blur_glossy": float(filter_glossy), "use_adaptive_sampling": not judge, "use_denoising": bool(denoise),
+              "sample_clamp_direct": 0.0, "sample_clamp_indirect": 0.0, "pixel_filter_type": "GAUSSIAN", "filter_width": 1.0}
+    if judge:
+        expect.update({"light_sampling_threshold": 0.0, "auto_scrambling_distance": False})
+    bad = {}
+    for k, v in expect.items():
+        got = settings.get(k, "<missing>")
+        same = abs(got - v) <= 1e-6 if isinstance(v, float) and isinstance(got, (int, float)) else got == v
+        if not same:
+            bad[k] = {"got": got, "want": v}
+    if bad:
+        raise RuntimeError(f"T1 configure post-condition failed: {bad}")
+    return settings
 
 
 def render_passes(scene, out_dir, prefix, wanted):
@@ -693,7 +737,9 @@ def main():
     width, height = desc["camera"]["width"], desc["camera"]["height"]
     denoise = not args.no_denoise
     glass = tuple(x for x in args.glass_materials.split(",") if x)
-    configure(scene, width, height, args.samples, args.max_bounces, denoise, args.caustics, bool(glass))
+    lobes = {"diffuse": args.diffuse_bounces, "glossy": args.glossy_bounces, "transmission": args.transmission_bounces}
+    settings = configure(scene, width, height, args.samples, args.max_bounces, denoise, args.caustics, bool(glass),
+                         filter_glossy=args.filter_glossy, judge=args.judge, lobes=lobes)
     imgs = load_textures(desc, scene_dir)
     infos = build_meshes(desc, geom, args.contact_ao_distance, imgs, glass)
     bg = set_world_from_desc(scene, desc, scene_dir)
@@ -714,7 +760,7 @@ def main():
         for info in infos:
             if info["emission"] and info["emission_socket"] is not None:
                 info["emission_socket"].default_value = 0.0
-        configure(scene, width, height, args.sun_samples, 0, False, False)
+        configure(scene, width, height, args.sun_samples, 0, False, False, filter_glossy=args.filter_glossy, judge=args.judge)
         t_sun, sun_planes = render_passes(scene, out, "sun.", SUN_PASSES)
 
     meta = {
@@ -724,6 +770,9 @@ def main():
         "width": width, "height": height,
         "samples": args.samples, "sunSamples": args.sun_samples, "maxBounces": args.max_bounces, "seed": args.seed,
         "denoise": denoise, "caustics": bool(args.caustics), "glassMaterials": list(glass),
+        "tier": "judge" if args.judge else "iterate", "filterGlossy": args.filter_glossy,
+        "lobeBounces": {k: v for k, v in lobes.items() if v is not None},
+        "settings": settings,
         "lightScale": scales,
         "contactAoDistance": args.contact_ao_distance,
         "environment": "map" if desc.get("environmentMap") else "constant",

@@ -212,13 +212,15 @@
             "tools/tests/diagnostics-detectors.test.mjs",
             "tools/tests/diagnostics-evidence-set.test.mjs",
             "tools/tests/diagnostics-gate.test.mjs",
+            "tools/tests/diagnostics-local-stats.test.mjs",
             "tools/tests/diagnostics-physical.test.mjs",
             "tools/tests/diagnostics-reference-cost.test.mjs",
             "tools/tests/diagnostics-roofline.test.mjs",
             "tools/tests/diagnostics-temporal.test.mjs",
             "tools/tests/diagnostics-term-attribution.test.mjs",
             "tools/tests/diagnostics-upgrade.test.mjs",
-            "tools/tests/diagnostics-velocity.test.mjs"
+            "tools/tests/diagnostics-velocity.test.mjs",
+            "tools/tests/diagnostics-viewing-geometry.test.mjs"
           ]
         },
         {

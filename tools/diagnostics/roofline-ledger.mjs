@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
+import { sampleGpuClocks } from "./lib/gpu-clock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, openSession } from "./browser/session.mjs";
 import {
@@ -96,7 +97,14 @@ function defaultGpuHint(cliGpu) {
 }
 
 /** Drive `frames + warmup` live stepped frames while `perf.capture` records hardware GPU timestamps for ALL scopes. */
-async function captureGpuPerf(session, { hook, frames = 48, warmup = 12, driver = null }) {
+async function captureGpuPerf(session, opts) {
+  // R0-5: bracket every capture with GPU clock samples (clock locking is unsupported on mobile GPUs).
+  const before = sampleGpuClocks();
+  const cap = await captureGpuPerfInPage(session, opts);
+  return { ...cap, clock: { before, after: sampleGpuClocks() } };
+}
+
+async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, driver = null }) {
   return session.page.evaluate(async ({ hook, frames, warmup, driver }) => {
     const lab = globalThis[hook];
     const bridge = globalThis.__EENGINE_ECP__;
@@ -350,7 +358,12 @@ async function main() {
         const samples = caps.flatMap((c) => c.frameSamplesMs ?? []);
         const sorted = [...samples].sort((x, y) => x - y);
         const p50 = sorted.length ? sorted[Math.floor(0.5 * (sorted.length - 1))] : cap.gpuProductionUnionMs?.p50;
-        const merged = { ...cap, frameSamplesMs: samples, gpuProductionUnionMs: { ...(cap.gpuProductionUnionMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []) };
+        // Timing evidence of the merged leg: worst timestamp resolution over the captures, clocks from first to last.
+        const res = caps.map((c) => c.timestampResolution).filter(Boolean);
+        const worst = res.length === caps.length ? res.reduce((w, r) => (r.quantized || Number(r.gcdNs) > Number(w.gcdNs) ? r : w)) : null;
+        const timestampResolution = worst ? { ...worst, samples: Math.min(...res.map((r) => r.samples)) } : null;
+        const clock = { before: caps[0].clock?.before, after: caps[caps.length - 1].clock?.after };
+        const merged = { ...cap, frameSamplesMs: samples, gpuProductionUnionMs: { ...(cap.gpuProductionUnionMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []), timestampResolution, clock };
         log("abba-leg", { leg: label, unionP50Ms: p50, frames: samples.length, captures: caps.length });
         return merged;
       };

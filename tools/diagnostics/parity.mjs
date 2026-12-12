@@ -188,6 +188,7 @@ async function main() {
   const mArgs = [resolve(REPO_ROOT, "tools/diagnostics/compare-metrics.py"), dir, "--thresholds", thresholdsPath];
   if (args.scorecard) mArgs.push("--scorecard", args.scorecard);
   const m = await run(py.exe, mArgs, { PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" });
+  if (m.code === 2) { log("metrics-invalid", { code: m.code, reason: "viewing geometry (tools/diagnostics/viewing-geometry.json)" }); process.exitCode = 2; return; }
   if (m.code !== 0) { log("metrics-failed", { code: m.code }); process.exitCode = 3; return; }
   const metrics = JSON.parse(readFileSync(join(dir, "metrics.json"), "utf8"));
   const scorecard = args.scorecard && existsSync(args.scorecard) ? JSON.parse(readFileSync(args.scorecard, "utf8")) : null;

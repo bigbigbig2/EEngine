@@ -67,7 +67,7 @@ test("P1 evaluateSteadyRoofline: rejects missing timestamp-query; passes healthy
   assert.equal(noTs.status, "INVALID");
 
   const healthyCapture = {
-    hasTimestampQuery: true,
+    hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } },
     gpuCommandMs: { p50: 2.1, p95: 2.3, p99: 2.4, max: 2.6 },
     gpuProductionUnionMs: { p50: 1.95 },
     gpuUnattributedMs: { p50: 0.15 },
@@ -141,7 +141,7 @@ test("Break-Even Cost Card: enforces 0 / 50 / 100 % hit-rate payback gate", () =
 
 test("Serial 4-Leg ABBA: cancels linear thermal drift and invalidates > 5 % drift", () => {
   const leg = (p50, s1) => ({
-    hasTimestampQuery: true,
+    hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } },
     gpuProductionUnionMs: { p50 },
     topScopes: [{ owner: "SssrRuntime", name: "SssrRuntime/Refl/Trace", p50Ms: s1 }]
   });
@@ -184,7 +184,7 @@ test("roofline-ledger.mjs CLI: argument parsing & offline JSON->HTML report pipe
       viewport: [1920, 1080],
       renderScale: 1.0,
       capture: {
-        hasTimestampQuery: true,
+        hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } },
         gpuCommandMs: { p50: 1.9, p95: 2.0, p99: 2.1, max: 2.2 },
         gpuProductionUnionMs: { p50: 1.8 },
         gpuUnattributedMs: { p50: 0.1 },

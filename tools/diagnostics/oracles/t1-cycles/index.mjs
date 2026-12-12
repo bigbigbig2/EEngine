@@ -20,6 +20,9 @@ export const T1_DEFAULTS = Object.freeze({
   sunSamples: 32,
   maxBounces: 8,
   contactAoDistance: 1.0,
+  filterGlossy: 0, // R0-2: always explicit (Blender default 1.0 blurs glossy and loses lighting detail)
+  judge: false,
+  lobeBounces: null, // { diffuse, glossy, transmission } caps for the per-lobe truncation check
   timeoutMs: 60 * 60_000,
   // round trip (draft)
   posAbsTol: 0.01, // m
@@ -29,6 +32,20 @@ export const T1_DEFAULTS = Object.freeze({
   minSunAgreement: 0.97, // draft
   sunEdgeMarginPx: 3
 });
+
+/**
+ * Decision-tier reference (refactoring plan V2 §2.9 R0-2, user decision 2026-12-12): 1024 spp, no denoising, no
+ * adaptive stop, Filter Glossy 0, caustics ON (a caustics-off render is decomposition only, never the truth).
+ */
+export const T1_JUDGE = Object.freeze({ samples: 1024, sunSamples: 64, denoise: false, caustics: true, judge: true, filterGlossy: 0 });
+
+/** Quality part of the T1 identity: every option that changes the rendered truth. */
+export function t1Quality(o) {
+  return {
+    s: o.samples, ss: o.sunSamples, b: o.maxBounces, ao: o.contactAoDistance, dn: o.denoise !== false, cs: !!o.caustics,
+    g: o.glassMaterials ?? [], sd: o.seed ?? 0, fg: o.filterGlossy ?? 0, jd: !!o.judge, lb: o.lobeBounces ?? null
+  };
+}
 
 /** Blender version recorded by the toolchain manifest (part of every T1 identity). */
 export function blenderVersion(repoRoot) {
@@ -378,7 +395,8 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
   const blender = blenderVersion(repoRoot);
   const sceneHash = sha(JSON.stringify({ ...desc, warnings: undefined, protocol: 2 }), geom, readFileSync(script), texHash, envHash, JSON.stringify(calibration?.scale ?? null), `blender ${blender}`);
   const cam = { viewMatrix: camera.viewMatrix, projectionMatrix: camera.projectionMatrix, position: camera.position, width, height };
-  const quality = { s: o.samples, ss: o.sunSamples, b: o.maxBounces, ao: o.contactAoDistance, dn: o.denoise !== false, cs: !!o.caustics, g: o.glassMaterials ?? [], sd: o.seed ?? 0 };
+  if (o.judge && o.denoise !== false) return { status: "INVALID", reason: "judge-tier T1 must not be denoised (plan V2 §2.9 R0-2)" };
+  const quality = t1Quality(o);
   const cameraHash = sha(JSON.stringify(cam), JSON.stringify(quality));
   const dir = resolve(repoRoot, ".local/diagnostics/oracle-cache/t1", sceneHash, cameraHash);
   let staleReason = null;
@@ -403,6 +421,9 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
     "--samples", String(o.samples), "--sun-samples", String(o.sunSamples), "--max-bounces", String(o.maxBounces),
     "--contact-ao-distance", String(o.contactAoDistance), "--seed", String(o.seed ?? 0)
   ];
+  args.push("--filter-glossy", String(o.filterGlossy ?? 0));
+  if (o.judge) args.push("--judge");
+  for (const [lobe, n] of Object.entries(o.lobeBounces ?? {})) if (n != null) args.push(`--${lobe}-bounces`, String(n));
   if (o.denoise === false) args.push("--no-denoise");
   if (o.caustics) args.push("--caustics");
   if (o.glassMaterials?.length) args.push("--glass-materials", o.glassMaterials.join(","));

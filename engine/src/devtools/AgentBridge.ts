@@ -2680,6 +2680,32 @@ export class EngineAgentBridge {
         .sort((a, b) => b.p50Ms - a.p50Ms)
         .slice(0, 20);
 
+      // Timestamp self-proof (refactoring plan V2 §2.9 R0-5): the GCD of all raw GPU ticks reveals quantization
+      // (Chrome 100 µs, Dawn mask ≈ 65.5 µs). Read-only over the captured document; no GPU work.
+      let tickGcd = BigInt(0);
+      let tickSamples = 0;
+      const gcd = (a: bigint, b: bigint): bigint => {
+        while (b !== BigInt(0)) {
+          [a, b] = [b, a % b];
+        }
+        return a;
+      };
+      for (const frame of doc.frames) {
+        for (const t of frame.timings) {
+          for (const raw of [t.rawStartNs, t.rawEndNs]) {
+            if (raw !== null) {
+              tickGcd = gcd(tickGcd, BigInt(raw));
+              tickSamples++;
+            }
+          }
+        }
+      }
+      const timestampResolution = {
+        samples: tickSamples,
+        gcdNs: tickSamples ? tickGcd.toString() : null,
+        quantized: tickSamples ? tickGcd >= BigInt(1000) : null
+      };
+
       const roundStats = (s: ReturnType<typeof summarizeSeries>) =>
         s
           ? {
@@ -2701,6 +2727,7 @@ export class EngineAgentBridge {
         warmupFrames: doc.capture.warmupSuccessfulFrames,
         completeGpuFrames,
         hasTimestampQuery: renderer.device.features.has("timestamp-query"),
+        timestampResolution,
         elapsedMs: roundNum(performance.now() - startAt, 2),
         gpuCommandMs: roundStats(summarizeSeries(commandMs)),
         gpuProductionUnionMs: roundStats(summarizeSeries(productionUnionMs)),

@@ -36,7 +36,8 @@ verifies:
 | [画质真值校验与硬件 Roofline 度量体系](2026-12-12-diagnostics-truth-and-roofline.md) | `a774b091` | 现有诊断体系能否锁死目标：门禁拓扑断开、测量缺陷导致假阴性、Goodhart 漏洞、Roofline 无计算代码 | 测量失败可见 → 几何约定单一来源 → T2 重定义 → 接入门禁 → 指标补盲 → Roofline 最小闭环 |
 | [时域超分（FSR3 / Native TSR）](./2026-12-12-temporal-upscaling.md) | `a774b091` | 0.67 下锯齿 / 抖动的根因；生产路径实为自研 Native TSR；DLSS 等的可用性 | 超分真值 T-SR0 ~ T-SR2；根因 R1–R8；长期参数预测神经超分 |
 | [天气与环境光传输](./2026-12-12-weather-and-environment.md) | `a774b091` | GI 看不到云、光束重复计入、地表天气标量化、无辐亮度真值、性能口径不可用 | 环境辐亮度单一来源；统一参与介质体积；天气真值 W-T0 ~ W-T3；云体素化、地表空间场、状态物理化 |
-| [终局架构重审与前沿调研（十大模块）](./2026-12-12-endgame-architecture-review.md) | `a774b091` | 十大模块差距矩阵；12 个架构盲区（有偏估计器链、可见性表示、植被例外化、4 GiB 显存超订、Roofline 测量失真等）；外部路线选型 | 三层可见性（Hi-Z + 近场簇 BVH + 远场 SDF）；统一间接光服务；VisBuffer 直出；随机可见性阴影；统一显存仲裁器；23 个证伪微基准 |
+| [对标 Cycles 缺口调研与方案（重做版）](./2026-12-12-cycles-parity-gap-closure.md) | `bb1fd764` | A 之后参考设置（Filter Glossy、自适应采样）、观看几何（FLIP 67 vs CVVDP 37.8 ppd）、整帧均值三处会带偏结论；体积真值、0 帧动态口径、引擎侧真缺陷、可接受损失与测试效率 | R0 补强卡（计划 V2 §2.9）后再开 B；E−U 层非劣效判定；GI 表面缓存命中着色与 specular AA 修复 |
+| [终局架构重审与前沿调研（十大模块）](./2026-12-12-endgame-architecture-review.md) | `a774b091` | 十大模块差距矩阵；12 个架构盲区（有偏估计器链、可见性表示、植被例外化、4 GiB 显存超订、Roofline 测量失真等）；外部路线选型 | 三层可见性（Hi-Z + 近场簇 BVH + 远场 SDF）；统一间接光服务；VisBuf
 
 ## 跨提案的共同主线
 
