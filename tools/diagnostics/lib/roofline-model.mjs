@@ -57,15 +57,22 @@ export function buildViewportContext({
   outputHeight = 1080,
   renderScale = 1.0,
   activeCacheCells = 16384,
-  skyPixelFraction = 0.15
+  skyPixelFraction = 0.15,
+  // GI screen probes (gi_screen_probe.ts): GI_SCREEN_PROBE_TILE = 16 px per probe; performance traces 8 and quality
+  // 32 rays per probe; the temporal checkerboard traces half of the probes per frame. Pass the live values
+  // (GiRenderer.cost.probesPerUpdate / profile) when known; defaults are 1080p performance, full rate.
+  probeTile = 16,
+  raysPerProbe = 8,
+  probeCheckerboard = false
 } = {}) {
   const internalWidth = Math.max(1, Math.round(outputWidth * renderScale));
   const internalHeight = Math.max(1, Math.round(outputHeight * renderScale));
   const outputPixels = outputWidth * outputHeight;
   const internalPixels = internalWidth * internalHeight;
-  const halfPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2);
   const quarterPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2); // 1/2 x 1/2 = 1/4 area
-  const probeCount = Math.ceil(internalWidth / 8) * Math.ceil(internalHeight / 8);
+  // Real probe grid (was internal / 8: 4x the probes and, with 64 rays, 2,073,600 rays at 1080p).
+  const probeCount = Math.ceil(internalWidth / probeTile) * Math.ceil(internalHeight / probeTile);
+  const tracedProbes = probeCheckerboard ? Math.ceil(Math.ceil(internalWidth / probeTile) / 2) * Math.ceil(internalHeight / probeTile) : probeCount;
   return {
     outputWidth,
     outputHeight,
@@ -74,13 +81,21 @@ export function buildViewportContext({
     internalHeight,
     outputPixels,
     internalPixels,
-    halfPixels,
     quarterPixels,
     probeCount,
+    tracedProbes,
+    raysPerProbe,
     activeCacheCells,
     skyPixelFraction
   };
 }
+
+// Stages inside the fused screen-probe Scope besides march and world resolve (GiScreenProbes.ts dispatch order).
+const FUSED_SCREEN_STAGES = Object.freeze([
+  "GI/screen probe placement", "GI/screen hit resolve", "GI/screen project", "GI/screen cache store",
+  "GI/screen filter near", "GI/screen filter far", "GI/screen reconstruct", "GI/screen temporal",
+  "GI/screen denoise near", "GI/screen denoise far", "GI/screen probe reproject"
+]);
 
 const RULES = [
   {
@@ -240,7 +255,7 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("SssrRuntime/dispatch/compute-1"),
+    match: (k) => k.includes("SssrRuntime/Refl/Trace"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
@@ -252,7 +267,7 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("SssrRuntime/dispatchCommon/compute-2"),
+    match: (k) => k.includes("SssrRuntime/Refl/Denoise"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
@@ -329,7 +344,7 @@ const RULES = [
   {
     match: (k) => k.includes("GI/screen march"),
     eval: (c) => {
-      const rays = c.probeCount * 64; // 8x8 oct rays per screen probe
+      const rays = c.tracedProbes * c.raysPerProbe; // real traced probes x rays per probe
       return {
         activeElements: rays,
         unit: "probe-rays",
@@ -353,6 +368,24 @@ const RULES = [
         flops: rays * 260,
         texels: rays * 10,
         note: "Two-level sparse World SDF sphere-tracing & SurfaceCache lookup"
+      };
+    }
+  },
+  {
+    // One Scope (241) around the 13 screen-probe dispatches (GiScreenProbes.ts "GI/ScreenProbes"). The floor is
+    // the SUM of the stage floors measured against the single span; it never borrows one stage's model.
+    match: (k) => k.includes("GI/screen probes fused"),
+    eval: (c) => {
+      const parts = ["GI/screen march", "GI/screen world resolve", ...FUSED_SCREEN_STAGES].map((name) => RULES.find((r) => r.match(name)).eval(c));
+      const sum = (f) => parts.reduce((s, p) => s + p[f], 0);
+      return {
+        activeElements: c.tracedProbes * c.raysPerProbe,
+        unit: "probe-rays (fused)",
+        readBytes: sum("readBytes"),
+        writeBytes: sum("writeBytes"),
+        flops: sum("flops"),
+        texels: sum("texels"),
+        note: `fused screen-probe span: sum of ${parts.length} stage floors (march + world resolve + ${FUSED_SCREEN_STAGES.length} filter/projection stages)`
       };
     }
   },
@@ -729,6 +762,48 @@ export function evaluateBreakEvenCard({ addFixedMs, deleteMaxMs, measured = null
  * Serial 4-Leg `A1 -> B1 -> B2 -> A2` ABBA Comparison Gate (`docs/performance/README.md` §3 P1).
  * Cancels linear thermal drift and invalidates noisy runs when `|A2 - A1|/min(A1,A2)` or `|B2 - B1|/min(B1,B2)` > `maxDriftPct` (5 %).
  */
+/**
+ * Net-win judgement for an optimisation claim (plan V2 §7.1 rule 4).
+ * Independent unit = LEG, not frame: every leg is reset, re-settled and runs at its own thermal point, and the
+ * real identical-arms run on GTX 1650 Ti (A3, 2026-12-12) showed a 0.22 ms (~1 %) leg-to-leg residual that a
+ * frame-block interval called "significant". The decision interval therefore uses the pooled leg variance
+ * s² = ((A1−A2)² + (B1−B2)²) / 4 with df = 2 (t = 4.303, 95 %), SE(diff) = s. Frame blocks of `blockFrames`
+ * only add a within-leg floor (SE = max(leg SE, block SE)).
+ * Even leg units do not remove the POSITIONAL effect (legs 2–3 run hotter; ABBA cancels only linear drift): the
+ * same identical-arms run gave legs 23.42 / 23.73 / 23.77 / 23.53 ms, a 0.27 ms "difference" with a leg interval
+ * that excludes zero. So a claim also needs the same-host identical-arms calibration `nullResidualMs` (plan V2
+ * §2.4: a difference inside the self-comparison noise stays undecided); the half-width is at least 2x it, and
+ * without a calibration the result is UNCOVERED. PASS (net win) only when the upper bound < 0; FAIL
+ * ("regression") only when the lower bound > 0; otherwise UNCOVERED. Identical arms and a 1 % slower B never PASS.
+ */
+export function abbaNetWin({ A1, B1, B2, A2 }, { blockFrames = 8, minBlocks = 6, tLeg = 4.303, tBlock = 2.0, nullResidualMs = null } = {}) {
+  const series = [A1, A2, B1, B2].map((l) => (Array.isArray(l?.frameSamplesMs) ? l.frameSamplesMs : null));
+  if (!series.every(Array.isArray)) return { status: "UNCOVERED", reason: "legs carry no raw frameSamplesMs" };
+  const mean = (x) => x.reduce((p, q) => p + q, 0) / x.length;
+  const blocks = (s) => { const out = []; for (let i = 0; i + blockFrames <= s.length; i += blockFrames) out.push(mean(s.slice(i, i + blockFrames))); return out; };
+  const [ba1, ba2, bb1, bb2] = series.map(blocks);
+  const A = [...ba1, ...ba2], B = [...bb1, ...bb2];
+  if (A.length < minBlocks || B.length < minBlocks) return { status: "UNCOVERED", reason: `blocks A=${A.length} B=${B.length} < ${minBlocks}` };
+  const [a1, a2, b1, b2] = series.map(mean);
+  const diff = 0.5 * (b1 + b2) - 0.5 * (a1 + a2);
+  const legSe = Math.sqrt(((a1 - a2) ** 2 + (b1 - b2) ** 2) / 4);
+  const varOf = (x, m) => x.reduce((p, q) => p + (q - m) ** 2, 0) / (x.length - 1);
+  const mA = mean(A), mB = mean(B);
+  const blockSe = Math.sqrt(varOf(A, mA) / A.length + varOf(B, mB) / B.length);
+  const calibrated = Number.isFinite(nullResidualMs);
+  const half = Math.max(tLeg * legSe, tBlock * blockSe, calibrated ? 2 * Math.abs(nullResidualMs) : 0);
+  const upper = diff + half, lower = diff - half;
+  const status = !calibrated ? "UNCOVERED" : upper < 0 ? "PASS" : lower > 0 ? "FAIL" : "UNCOVERED";
+  return {
+    status,
+    claim: !calibrated ? "no identical-arms calibration on this host: no claim" : status === "PASS" ? "net win" : status === "FAIL" ? "regression" : "unresolved (inside the calibrated null band)",
+    nullResidualMs: calibrated ? round(nullResidualMs, 5) : null,
+    diffMs: round(diff, 5), upperMs: round(upper, 5), lowerMs: round(lower, 5),
+    legSeMs: round(legSe, 5), blockSeMs: round(blockSe, 5), legMeansMs: [a1, b1, b2, a2].map((v) => round(v, 4)),
+    blocks: { A: A.length, B: B.length, blockFrames }
+  };
+}
+
 export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
   const maxDriftPct = options.maxDriftPct ?? 5.0;
   for (const [label, leg] of [["A1", A1], ["B1", B1], ["B2", B2], ["A2", A2]]) {
@@ -788,7 +863,9 @@ export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
 
   const maxRegressionPct = options.maxRegressionPct ?? 2.0;
   return {
+    // Regression screen only (≤ +2 % by default): PASS here never means "faster". Optimisation claims use netWin.
     status: deltaPct <= maxRegressionPct ? "PASS" : "FAIL",
+    netWin: abbaNetWin({ A1, B1, B2, A2 }, { nullResidualMs: options.nullResidualMs ?? null }),
     legsMs: { a1: round(a1), b1: round(b1), b2: round(b2), a2: round(a2) },
     aDriftPct: round(aDriftPct, 2),
     bDriftPct: round(bDriftPct, 2),

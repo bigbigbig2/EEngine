@@ -821,7 +821,7 @@ export class GiRenderer {
       worldEpoch: this.changeSources.sunEpoch,
       worldUpdates: this.surfaceCache?.diagnostics.steps ?? 0,
       epochCycles: 0,
-      probesPerUpdate: this.screenProbes?.ready ? giScreenProbeGrid(1920, 1080).count : 0,
+      probesPerUpdate: this.screenProbes?.ready ? this.screenProbes.probeCount : 0,
       viewSnapshot: false,
       viewSerial: -1,
       changeCounters: this.lastChangeCounters,

@@ -1,0 +1,143 @@
+// A3 reference identity, cost attribution and dynamic coverage (refactoring plan V2 §2.2 steps 5–7). CPU only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
+import { verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
+import { precisionGate, withBudget } from "../diagnostics/lib/l1-budget.mjs";
+
+const ROOT = resolve(import.meta.dirname, "../..");
+
+test("viewport: 1080p screen probes are 120x68 = 8160 (tile 16), 8 or 32 rays, checkerboard halves the traced set", () => {
+  const c = buildViewportContext({ outputWidth: 1920, outputHeight: 1080 });
+  assert.equal(c.probeCount, 8160);
+  assert.equal(c.tracedProbes * c.raysPerProbe, 65_280);
+  assert.equal("halfPixels" in c, false, "the unused duplicate of quarterPixels is gone");
+  const q = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, raysPerProbe: 32, probeCheckerboard: true });
+  assert.equal(q.tracedProbes * q.raysPerProbe, 130_560);
+  assert.equal(buildViewportContext({ raysPerProbe: 32 }).tracedProbes * 32, 261_120);
+});
+
+test("cost models: SSSR Trace and Denoise get different floors; the fused screen-probe span sums its 13 stage floors", () => {
+  const gpu = resolveGpuProfile("GTX 1650 Ti");
+  const ctx = buildViewportContext({});
+  const floor = (name) => computeScopeRoofline({ owner: "x", name, p50Ms: 1 }, gpu, ctx);
+  const trace = floor("SssrRuntime/Refl/Trace"), denoise = floor("SssrRuntime/Refl/Denoise");
+  assert.ok(trace.modeled && denoise.modeled && trace.tFloorMs > 0 && denoise.tFloorMs > 0);
+  // Both move 36 B / quarter-px (same bandwidth floor); the stage models differ in ALU and texture work.
+  assert.notEqual(trace.gflops, denoise.gflops);
+  assert.ok(trace.tAluMs > denoise.tAluMs, "trace (360 flop/px) costs more ALU than denoise (140)");
+  const fused = floor("GI/screen probes fused");
+  const parts = ["GI/screen march", "GI/screen world resolve", "GI/screen probe placement", "GI/screen hit resolve", "GI/screen project", "GI/screen cache store", "GI/screen filter near", "GI/screen filter far", "GI/screen reconstruct", "GI/screen temporal", "GI/screen denoise near", "GI/screen denoise far", "GI/screen probe reproject"].map(floor);
+  assert.equal(parts.length, 13);
+  assert.ok(fused.modeled && parts.every((p) => p.modeled));
+  const sumMiB = parts.reduce((a, s) => a + s.dramMiB, 0);
+  assert.ok(Math.abs(fused.dramMiB - sumMiB) <= 0.002 * parts.length, `fused ${fused.dramMiB} MiB vs stages ${sumMiB}`);
+  assert.ok(fused.tFloorMs > floor("GI/screen march").tFloorMs, "never just one stage's model");
+});
+
+test("scope catalog: production GPU scopes have unique ids and unique owner/name keys (no silent summing)", async (t) => {
+  const built = resolve(ROOT, "engine/.test-dist/devtools/NativeScopeCatalog.js");
+  if (!existsSync(built)) { t.skip("engine/.test-dist missing (npm --prefix engine run build:test)"); return; }
+  const { NATIVE_SCOPE_CATALOG } = await import(pathToFileURL(built).href);
+  const ids = NATIVE_SCOPE_CATALOG.map((s) => s.id);
+  assert.equal(new Set(ids).size, ids.length, "duplicate scope ids");
+  const keys = NATIVE_SCOPE_CATALOG.filter((s) => s.domain === "gpu" && s.role === "production").map((s) => `${s.owner}/${s.name}`);
+  const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
+  assert.deepEqual(dup, []);
+  const byId = Object.fromEntries(NATIVE_SCOPE_CATALOG.map((s) => [s.id, s.name]));
+  assert.equal(byId[184], "SssrRuntime/Refl/Trace");
+  assert.equal(byId[185], "SssrRuntime/Refl/Denoise");
+  assert.equal(byId[241], "GI/screen probes fused");
+  assert.equal(byId[260], "Cloud/temporal resolve", "was a duplicate of retired 290 Cloud/reconstruction");
+  const sssr = readFileSync(resolve(ROOT, "engine/src/render/reflections/SssrRuntime.ts"), "utf8");
+  assert.match(sssr, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/Trace" \}\)/);
+  assert.match(sssr, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
+});
+
+const leg = (p50, samples) => ({ hasTimestampQuery: true, gpuProductionUnionMs: { p50 }, frameSamplesMs: samples, allScopes: [] });
+function noisy(mean, n, seed) {
+  let s = seed;
+  const rnd = () => ((s = (s * 1103515245 + 12345) % 2 ** 31) / 2 ** 31) - 0.5;
+  return Array.from({ length: n }, () => mean * (1 + 0.01 * rnd()));
+}
+
+test("ABBA: the regression screen and the net-win claim are separate; identical arms and 1 % slower never win", () => {
+  const A = noisy(10, 96, 1), A2 = noisy(10, 96, 2);
+  const same = evaluateAbba({ A1: leg(10, A), B1: leg(10, noisy(10, 96, 3)), B2: leg(10, noisy(10, 96, 4)), A2: leg(10, A2) });
+  assert.equal(same.status, "PASS", "screen: no regression");
+  assert.notEqual(same.netWin.status, "PASS", "identical arms are no speed-up");
+  const slower = evaluateAbba({ A1: leg(10, A), B1: leg(10.1, noisy(10.1, 96, 5)), B2: leg(10.1, noisy(10.1, 96, 6)), A2: leg(10, A2) });
+  assert.equal(slower.status, "PASS", "+1 % passes the +2 % regression screen ...");
+  assert.notEqual(slower.netWin.status, "PASS", "... but is never a net win");
+  const faster = evaluateAbba({ A1: leg(10, A), B1: leg(9.5, noisy(9.5, 96, 7)), B2: leg(9.5, noisy(9.5, 96, 8)), A2: leg(10, A2) }, { nullResidualMs: 0.1 });
+  const uncal = evaluateAbba({ A1: leg(10, A), B1: leg(9.5, noisy(9.5, 96, 7)), B2: leg(9.5, noisy(9.5, 96, 8)), A2: leg(10, A2) });
+  assert.equal(uncal.netWin.status, "UNCOVERED", "no identical-arms calibration, no claim");
+  const slowerCal = evaluateAbba({ A1: leg(10, A), B1: leg(10.1, noisy(10.1, 96, 5)), B2: leg(10.1, noisy(10.1, 96, 6)), A2: leg(10, A2) }, { nullResidualMs: 0.1 });
+  assert.notEqual(slowerCal.netWin.status, "PASS");
+  assert.equal(faster.netWin.status, "PASS");
+  assert.equal(faster.netWin.claim, "net win");
+  assert.equal(abbaNetWin({ A1: leg(10), B1: leg(9), B2: leg(9), A2: leg(10) }).status, "UNCOVERED", "no raw samples, no claim");
+  // Real identical-arms legs (GTX 1650 Ti, hall, 96 frames each): per-leg means 23.41 / 23.72 / 23.77 / 23.53 ms.
+  // A frame-block interval called this a significant regression; the leg-unit interval must leave it unresolved.
+  const at = (m) => noisy(m, 96, Math.round(m * 1000));
+  const real = abbaNetWin({ A1: leg(0, at(23.42)), B1: leg(0, at(23.73)), B2: leg(0, at(23.77)), A2: leg(0, at(23.53)) });
+  assert.equal(real.status, "UNCOVERED", "uncalibrated");
+  // Calibrated with its own residual (0.27 ms), the identical-arms run stays inside the null band.
+  const realCal = abbaNetWin({ A1: leg(0, at(23.42)), B1: leg(0, at(23.73)), B2: leg(0, at(23.77)), A2: leg(0, at(23.53)) }, { nullResidualMs: 0.275 });
+  assert.equal(realCal.status, "UNCOVERED", JSON.stringify(realCal));
+});
+
+test("T1 cache: meta.json alone is not evidence; a deleted, edited or unlisted output makes the entry stale", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ee-t1-"));
+  try {
+    const put = (f, s) => writeFileSync(join(dir, f), s);
+    put("combined.f32", "abcd");
+    const h = createHash("sha256").update("abcd").digest("hex");
+    put("meta.json", JSON.stringify({ blenderVersion: "5.3.0", outputs: { "combined.f32": { bytes: 4, sha256: h } } }));
+    assert.equal(verifyT1Cache(dir, { blender: "5.3.0" }).ok, true);
+    assert.match(verifyT1Cache(dir, { blender: "4.2.0" }).reason, /Blender/);
+    put("combined.f32", "abce");
+    assert.match(verifyT1Cache(dir).reason, /content changed/);
+    unlinkSync(join(dir, "combined.f32"));
+    assert.match(verifyT1Cache(dir).reason, /missing/);
+    put("meta.json", JSON.stringify({ blenderVersion: "5.3.0" }));
+    assert.match(verifyT1Cache(dir).reason, /no output manifest/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dynamic coverage matrix: references exist, every open row has an owner, J and F events are all listed", () => {
+  const m = JSON.parse(readFileSync(resolve(ROOT, "tools/diagnostics/dynamic-coverage.json"), "utf8"));
+  const events = new Set(m.rows.map((r) => r.event));
+  for (const [group, list] of Object.entries(m.requiredEvents)) for (const e of list) assert.ok(events.has(e), `${group}: ${e} has a row`);
+  assert.equal(events.size, m.rows.length, "one row per event");
+  const cases = {};
+  for (const r of m.rows) {
+    assert.ok(m.truthLevels.includes(r.truth) && m.truthLevels.includes(r.need), r.event);
+    assert.ok(["PASS", "UNCOVERED", "PENDING"].includes(r.status), r.event);
+    if (r.status !== "PASS") assert.ok(r.owner && r.gap, `${r.event}: open rows need owner and gap`);
+    else assert.ok(r.evidence && m.truthLevels.indexOf(r.truth) >= m.truthLevels.indexOf(r.need), `${r.event}: PASS needs evidence at the required truth`);
+    for (const u of r.uses) {
+      cases[u.case] ??= JSON.parse(readFileSync(resolve(ROOT, "validation/labs/proving-ground", u.case, "pg.case.json"), "utf8"));
+      assert.ok(cases[u.case].poses.some((p) => p.id === u.pose), `${r.event}: ${u.case}/${u.pose}`);
+      if (u.tool) assert.ok(existsSync(resolve(ROOT, u.tool)), u.tool);
+    }
+  }
+});
+
+test("L1 budget: a deliberate timeout and an unresolvable difference are both UNDECIDED, never FAIL or PASS", async () => {
+  const slow = new Promise((res) => setTimeout(() => res({ status: "PASS" }), 200));
+  const r = await withBudget(slow, 20, "probe");
+  assert.equal(r.status, "UNCOVERED");
+  assert.equal(r.timedOut, true);
+  assert.deepEqual(await withBudget(Promise.resolve({ status: "FAIL" }), 1000, "fast"), { status: "FAIL" }, "inside the budget the real verdict stands");
+  assert.equal(precisionGate({ measured: 0.01, noise: 0.015 }).status, "UNCOVERED", "1 % gap under 2x a 1.5 % seed noise");
+  assert.equal(precisionGate({ measured: 0.2, noise: 0.015 }), null, "20 % gap is resolvable");
+  assert.equal(precisionGate({ measured: NaN, noise: 0.01 }).status, "UNCOVERED");
+});

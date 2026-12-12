@@ -143,7 +143,7 @@ test("Serial 4-Leg ABBA: cancels linear thermal drift and invalidates > 5 % drif
   const leg = (p50, s1) => ({
     hasTimestampQuery: true,
     gpuProductionUnionMs: { p50 },
-    topScopes: [{ owner: "SssrRuntime", name: "SssrRuntime/dispatch/compute-1", p50Ms: s1 }]
+    topScopes: [{ owner: "SssrRuntime", name: "SssrRuntime/Refl/Trace", p50Ms: s1 }]
   });
   // Linear +0.2 ms thermal warm-up across A1->B1->B2->A2: true B improvement is -1.50 ms (-10 %).
   const valid = evaluateAbba({

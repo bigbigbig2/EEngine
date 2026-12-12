@@ -504,6 +504,13 @@ export class GiScreenProbes {
     return this.views.size;
   }
 
+  /** Probes actually allocated across live views (real internal grids, not an assumed 1080p view). */
+  get probeCount(): number {
+    let n = 0;
+    for (const view of this.views.values()) n += view.gridW * view.gridH;
+    return n;
+  }
+
   get byteLength(): number {
     let total = this.dummyNoise.size + (this.noiseBuffer?.size ?? 0);
     for (const view of this.views.values()) {

@@ -1,0 +1,313 @@
+{
+  "protocol": "eengine-dynamic-coverage-v1",
+  "note": "Refactoring plan V2 §2 'A 的三段提交与资格矩阵' (A3, user decision 2026-12-12). One row per dynamic event. truth: none < self-settle (frozen self-convergence) < T2 < T1-sequence < T0. status: PASS only when the row's required truth is met with evidence; otherwise UNCOVERED with the owning module. Listing only: no row triggers a run. tools/tests/diagnostics-dynamic-coverage.test.mjs checks references, owners and event coverage.",
+  "truthLevels": [
+    "none",
+    "self-settle",
+    "T2",
+    "T1-sequence",
+    "T0"
+  ],
+  "requiredEvents": {
+    "J §7.2 dynamics": [
+      "mirrored-object-move",
+      "moving-light",
+      "sun-weather-step",
+      "camera-whip",
+      "wpo",
+      "streaming",
+      "disocclusion",
+      "resolution-switch"
+    ],
+    "F six defects": [
+      "light-toggle",
+      "moving-point-light-pages",
+      "cube-face-offset",
+      "low-poly-terminator",
+      "dynamic-large-and-thin",
+      "dark-pillar-white-edge"
+    ]
+  },
+  "rows": [
+    {
+      "event": "camera-fast-pan",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "m-fast-pan"
+        }
+      ],
+      "truth": "self-settle",
+      "need": "T1-sequence",
+      "owner": "I",
+      "status": "UNCOVERED",
+      "gap": "T1 sequence (dynamic-t1.mjs supports a fixed camera only; camera trajectories owed by I)"
+    },
+    {
+      "event": "camera-whip",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "m-random-whip"
+        },
+        {
+          "case": "pg-l0-runtime",
+          "pose": "vram-soak"
+        }
+      ],
+      "truth": "self-settle",
+      "need": "T1-sequence",
+      "owner": "I",
+      "status": "UNCOVERED",
+      "gap": "T1 sequence; P2 P99/Max (D)"
+    },
+    {
+      "event": "camera-orbit",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "m-orbit"
+        }
+      ],
+      "truth": "self-settle",
+      "need": "T1-sequence",
+      "owner": "I",
+      "status": "UNCOVERED",
+      "gap": "T1 sequence"
+    },
+    {
+      "event": "disocclusion",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "m-pillar-disocclusion"
+        }
+      ],
+      "truth": "self-settle",
+      "need": "T0",
+      "owner": "I",
+      "status": "UNCOVERED",
+      "gap": "T0 exposure frame and expected motion"
+    },
+    {
+      "event": "camera-sweep",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "s-hall-to-gallery"
+        },
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "s-pillars-walk"
+        },
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "s-redwall-turn"
+        },
+        {
+          "case": "pg-l3-sun-shadow-edge",
+          "pose": "s-overview-to-pillars"
+        }
+      ],
+      "truth": "self-settle",
+      "need": "T1-sequence",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "T1 sequence; shadow case already judged against T0 sun visibility"
+    },
+    {
+      "event": "camera-static-pan-velocity",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "t1-cornell",
+          "tool": "tools/diagnostics/velocity-check.mjs"
+        }
+      ],
+      "truth": "T0",
+      "need": "T0",
+      "owner": "A2",
+      "status": "PASS",
+      "evidence": "plan V2 §2.7: 2,012,806 static pixels p95 0.0001 px against the analytic projection"
+    },
+    {
+      "event": "camera-cut-and-reentry",
+      "uses": [],
+      "truth": "none",
+      "need": "T2",
+      "owner": "A3",
+      "status": "UNCOVERED",
+      "gap": "no case; T2 independent-history restart"
+    },
+    {
+      "event": "resolution-switch",
+      "uses": [],
+      "truth": "none",
+      "need": "T2",
+      "owner": "I",
+      "status": "UNCOVERED",
+      "gap": "no case"
+    },
+    {
+      "event": "light-toggle",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "first-frame response vs T0/T1; B supplies the light set"
+    },
+    {
+      "event": "moving-light",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "m-fast-pan",
+          "note": "alcoveLightOrbit only as background dynamics"
+        }
+      ],
+      "truth": "none",
+      "need": "T1-sequence",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "fixed camera, single light T1"
+    },
+    {
+      "event": "moving-point-light-pages",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "receiver track over page edges and corners"
+    },
+    {
+      "event": "cube-face-offset",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "face/page footprint of offset world points"
+    },
+    {
+      "event": "low-poly-terminator",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "geometric vs shading normal on fixed geometry"
+    },
+    {
+      "event": "dynamic-large-and-thin",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "mip0 OBB / World SDF / exact cluster at the same pose"
+    },
+    {
+      "event": "dark-pillar-white-edge",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "1–2 px foreground/background band"
+    },
+    {
+      "event": "sun-weather-step",
+      "uses": [],
+      "truth": "none",
+      "need": "T1-sequence",
+      "owner": "I",
+      "status": "UNCOVERED",
+      "gap": "no case; E supplies incident light"
+    },
+    {
+      "event": "rigid-body-move",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "t1-cornell",
+          "tool": "tools/diagnostics/dynamic-t1.mjs"
+        }
+      ],
+      "truth": "T1-sequence",
+      "need": "T1-sequence",
+      "owner": "A3",
+      "status": "PASS",
+      "evidence": "plan V2 §2.8: 5 consecutive 60 FPS frames + pre/recovery, per-frame Cycles 128 spp, geometry identity bound through scene.bin, one-frame offset caught 4/4, video JOD 7.08 (engine gap, owner F)"
+    },
+    {
+      "event": "mirrored-object-move",
+      "uses": [],
+      "truth": "none",
+      "need": "T1-sequence",
+      "owner": "H",
+      "status": "UNCOVERED",
+      "gap": "fixed camera, reflected object moves"
+    },
+    {
+      "event": "wpo",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "G",
+      "status": "UNCOVERED",
+      "gap": "wind WPO velocity (dynamic-seed path) and T1"
+    },
+    {
+      "event": "thin-object-motion",
+      "uses": [],
+      "truth": "none",
+      "need": "T0",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "objects below 10 cm"
+    },
+    {
+      "event": "streaming",
+      "uses": [],
+      "truth": "none",
+      "need": "T1-sequence",
+      "owner": "D",
+      "status": "UNCOVERED",
+      "gap": "P2/P3 event windows"
+    },
+    {
+      "event": "combined-shutter-box-light-whip",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "m-random-whip"
+        }
+      ],
+      "truth": "self-settle",
+      "need": "T1-sequence",
+      "owner": "F",
+      "status": "UNCOVERED",
+      "gap": "T1 sequence, first-frame response, worst segment; J re-checks"
+    }
+  ],
+  "scenes": {
+    "covered": [
+      "pg-seed-gi-lab",
+      "pg-l3-sun-shadow-edge",
+      "pg-l0-runtime"
+    ],
+    "noDynamics": [
+      "pg-lighting-parity",
+      "pg-t3-white-furnace"
+    ],
+    "missing": {
+      "indoor-outdoor": "G/I",
+      "sssr-kitchen": "H",
+      "pine-forest": "G",
+      "bistro": "J",
+      "dynamic-weather": "I"
+    }
+  }
+}

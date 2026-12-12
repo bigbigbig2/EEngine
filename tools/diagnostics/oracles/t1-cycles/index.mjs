@@ -10,12 +10,13 @@
 //    agreement with T0. A T1 that fails the round trip is INVALID evidence, never a truth.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { luminance } from "../../detectors/numeric.mjs";
 
 export const T1_DEFAULTS = Object.freeze({
   samples: 128,
+  seed: 0,
   sunSamples: 32,
   maxBounces: 8,
   contactAoDistance: 1.0,
@@ -28,6 +29,33 @@ export const T1_DEFAULTS = Object.freeze({
   minSunAgreement: 0.97, // draft
   sunEdgeMarginPx: 3
 });
+
+/** Blender version recorded by the toolchain manifest (part of every T1 identity). */
+export function blenderVersion(repoRoot) {
+  try { return JSON.parse(readFileSync(resolve(repoRoot, ".local/tools/toolchain-manifest.json"), "utf8")).blender?.version ?? "unknown"; } catch { return "unknown"; }
+}
+
+/**
+ * Cache entry check (plan V2 §2.4): meta.json alone is not evidence. Every output listed in meta.outputs must
+ * exist with the recorded size and sha256; a cache written before the manifest existed, a deleted or edited
+ * plane, or a Blender version change makes the entry stale.
+ */
+export function verifyT1Cache(dir, { blender = null, hash = true } = {}) {
+  const metaPath = join(dir, "meta.json");
+  if (!existsSync(metaPath)) return { ok: false, reason: "no meta.json" };
+  const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+  if (!meta.outputs || !Object.keys(meta.outputs).length) return { ok: false, reason: "meta.json has no output manifest (pre-A3 cache)" };
+  if (blender && meta.blenderVersion && !String(meta.blenderVersion).startsWith(String(blender).split(".").slice(0, 2).join("."))) {
+    return { ok: false, reason: `rendered by Blender ${meta.blenderVersion}, toolchain is ${blender}` };
+  }
+  for (const [file, rec] of Object.entries(meta.outputs)) {
+    const fp = join(dir, file);
+    if (!existsSync(fp)) return { ok: false, reason: `output ${file} missing` };
+    if (statSync(fp).size !== rec.bytes) return { ok: false, reason: `output ${file} size changed` };
+    if (hash && createHash("sha256").update(readFileSync(fp)).digest("hex") !== rec.sha256) return { ok: false, reason: `output ${file} content changed` };
+  }
+  return { ok: true, meta };
+}
 
 export function blenderExe(repoRoot) {
   const manifest = JSON.parse(readFileSync(resolve(repoRoot, ".local/tools/toolchain-manifest.json"), "utf8"));
@@ -347,12 +375,18 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
   if (badScale.length && !o.allowUncalibrated) {
     return { status: "INVALID", reason: `light calibration deviates > 1%: ${badScale.map(([k, s]) => `${k}=${s}`).join(", ")}` };
   }
-  const sceneHash = sha(JSON.stringify({ ...desc, warnings: undefined, protocol: 2 }), geom, readFileSync(script), texHash, envHash, JSON.stringify(calibration?.scale ?? null));
+  const blender = blenderVersion(repoRoot);
+  const sceneHash = sha(JSON.stringify({ ...desc, warnings: undefined, protocol: 2 }), geom, readFileSync(script), texHash, envHash, JSON.stringify(calibration?.scale ?? null), `blender ${blender}`);
   const cam = { viewMatrix: camera.viewMatrix, projectionMatrix: camera.projectionMatrix, position: camera.position, width, height };
-  const quality = { s: o.samples, ss: o.sunSamples, b: o.maxBounces, ao: o.contactAoDistance, dn: o.denoise !== false, cs: !!o.caustics, g: o.glassMaterials ?? [] };
+  const quality = { s: o.samples, ss: o.sunSamples, b: o.maxBounces, ao: o.contactAoDistance, dn: o.denoise !== false, cs: !!o.caustics, g: o.glassMaterials ?? [], sd: o.seed ?? 0 };
   const cameraHash = sha(JSON.stringify(cam), JSON.stringify(quality));
   const dir = resolve(repoRoot, ".local/diagnostics/oracle-cache/t1", sceneHash, cameraHash);
-  if (existsSync(join(dir, "meta.json"))) return { status: "VALID", dir, cached: true, sceneHash, cameraHash };
+  let staleReason = null;
+  if (existsSync(join(dir, "meta.json"))) {
+    const v = verifyT1Cache(dir, { blender });
+    if (v.ok) return { status: "VALID", dir, cached: true, sceneHash, cameraHash, seed: o.seed ?? 0, blender };
+    staleReason = v.reason; // re-render below; the reason is reported with the fresh result
+  }
   mkdirSync(dir, { recursive: true });
   const texIndex = writeSceneTextures(dir, textures);
   let env = null;
@@ -367,7 +401,7 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
     "-b", "--factory-startup", "--python-exit-code", "1", "--python", script, "--",
     "--desc", join(dir, "scene.json"), "--geom", join(dir, "scene.bin"), "--out", dir,
     "--samples", String(o.samples), "--sun-samples", String(o.sunSamples), "--max-bounces", String(o.maxBounces),
-    "--contact-ao-distance", String(o.contactAoDistance)
+    "--contact-ao-distance", String(o.contactAoDistance), "--seed", String(o.seed ?? 0)
   ];
   if (o.denoise === false) args.push("--no-denoise");
   if (o.caustics) args.push("--caustics");
@@ -379,7 +413,9 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
     const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.split(/\r?\n/).filter(Boolean).slice(-12).join("\n");
     return { status: "INVALID", reason: `blender exited ${r.status ?? r.signal}: ${tail}`, dir };
   }
-  return { status: "VALID", dir, cached: false, wallMs: Date.now() - t0, sceneHash, cameraHash };
+  const fresh = verifyT1Cache(dir, { blender, hash: false });
+  if (!fresh.ok) return { status: "INVALID", reason: `fresh render fails its own manifest: ${fresh.reason}`, dir };
+  return { status: "VALID", dir, cached: false, wallMs: Date.now() - t0, sceneHash, cameraHash, seed: o.seed ?? 0, blender, ...(staleReason ? { replacedStaleCache: staleReason } : {}) };
 }
 
 /** Load all planes; normals/positions converted Blender (x, y, z) -> engine (x, z, -y). */

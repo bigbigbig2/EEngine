@@ -2704,6 +2704,8 @@ export class EngineAgentBridge {
         elapsedMs: roundNum(performance.now() - startAt, 2),
         gpuCommandMs: roundStats(summarizeSeries(commandMs)),
         gpuProductionUnionMs: roundStats(summarizeSeries(productionUnionMs)),
+        // Raw per-frame series (plan V2 §2.2 step 6, A3): ABBA net-win blocks need the samples, not the summary.
+        frameSamples: { productionUnionMs: productionUnionMs.map((v) => roundNum(v, 4)), commandMs: commandMs.map((v) => roundNum(v, 4)) },
         gpuUnattributedMs: roundStats(summarizeSeries(unattributedMs)),
         hostAttemptWallMs: roundStats(summarizeSeries(hostWallMs)),
         lastStageScopeSumMs: lastNativeSummary?.stageScopeSumMs ?? {},

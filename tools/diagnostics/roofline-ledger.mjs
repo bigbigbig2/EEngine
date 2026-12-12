@@ -10,7 +10,10 @@
 //        [--a-effects <json>] [--b-effects <json>] [--case pg-lighting-parity] [--pose hall] [--frames 48]
 //   node tools/diagnostics/roofline-ledger.mjs offline <input.json> [--gpu gtx-1650-ti]
 //
-// Exit code: 0 = PASS, 1 = FAIL (Roofline debt / tail spike / residual pass or VRAM / ABBA regression), 2 = INVALID.
+// Exit code (verdict.mjs contract): 0 PASS, 1 FAIL (Roofline debt / tail spike / residual pass or VRAM / ABBA
+// regression), 2 INVALID (incl. two production scopes sharing one owner/name key: their times would be summed),
+// 3 run error, 4 UNCOVERED. abba reports two judgements: `status` = regression screen (≤ +2 %), `abba.netWin` =
+// the only basis for an optimisation claim (block-mean interval, B−A upper bound < 0).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
@@ -23,6 +26,7 @@ import {
   evaluateZeroWhenOff,
   resolveGpuProfile
 } from "./lib/roofline-model.mjs";
+import { combine, exitCodeFor } from "./verdict.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
@@ -37,7 +41,11 @@ export function parseRooflineArgs(argv) {
     poses: null,
     pose: "hall",
     renderScale: 1.0,
-    frames: 48,
+    // perf.capture admits at most 45 frames: DevToolsRuntime reserves a 2,654,464 B JSON bound per frame (512 spans x 4 KiB +
+    // 128 metric samples) against the 124,085,760 B store budget, so the former default 48 always threw "Capture byte
+    // ceiling" (A3 finding, engine-side alignment owed by D). Longer series concatenate captures (--captures).
+    frames: 32,
+    captures: 3,
     warmup: 12,
     settle: 360,
     gpu: null,
@@ -56,7 +64,8 @@ export function parseRooflineArgs(argv) {
     else if (a === "--poses") o.poses = rest[++i].split(",").filter(Boolean);
     else if (a === "--pose") o.pose = rest[++i];
     else if (a === "--render-scale") o.renderScale = Number(rest[++i]);
-    else if (a === "--frames") o.frames = Math.max(8, Number(rest[++i]));
+    else if (a === "--frames") o.frames = Math.max(8, Math.min(40, Number(rest[++i])));
+    else if (a === "--captures") o.captures = Math.max(1, Number(rest[++i]));
     else if (a === "--warmup") o.warmup = Math.max(2, Number(rest[++i]));
     else if (a === "--settle") o.settle = Math.max(16, Number(rest[++i]));
     else if (a === "--gpu") o.gpu = rest[++i];
@@ -117,6 +126,16 @@ async function captureGpuPerf(session, { hook, frames = 48, warmup = 12, driver 
     // Summarize ALL production GPU scopes from `res.document` so scopes outside top-20 are never omitted.
     let allScopes = res.topScopes ?? [];
     const doc = res.document;
+    let scopeKeyCollisions = [];
+    if (doc?.catalog?.scopes) {
+      const ids = new Map();
+      for (const s of doc.catalog.scopes) {
+        if (s.domain !== "gpu" || s.role !== "production") continue;
+        const k = `${s.owner}/${s.name}`;
+        ids.set(k, [...(ids.get(k) ?? []), s.id]);
+      }
+      scopeKeyCollisions = [...ids].filter(([, v]) => v.length > 1).map(([key, v]) => ({ key, ids: v }));
+    }
     if (doc?.frames?.length && doc?.catalog?.scopes) {
       const cat = new Map(doc.catalog.scopes.map((s) => [s.id, s]));
       const series = new Map();
@@ -151,7 +170,7 @@ async function captureGpuPerf(session, { hook, frames = 48, warmup = 12, driver 
       }
     }
     const { document: _drop, ...clean } = res;
-    return { ...clean, allScopes };
+    return { ...clean, allScopes, scopeKeyCollisions, frameSamplesMs: res.frameSamples?.productionUnionMs ?? null };
   }, { hook, frames, warmup, driver });
 }
 
@@ -244,7 +263,7 @@ async function main() {
     writeFileSync(join(outRoot, "roofline.json"), JSON.stringify(report, null, 2));
     writeFileSync(join(outRoot, "report.html"), renderRooflineHtml(report));
     log("done", { status: report.status, out: outRoot, report: join(outRoot, "report.html") });
-    process.exitCode = report.status === "PASS" ? 0 : report.status === "INVALID" ? 2 : 1;
+    process.exitCode = exitCodeFor(report.status);
     return;
   }
 
@@ -289,11 +308,12 @@ async function main() {
           const mCap = await captureGpuPerf(session, { hook, frames: 96, warmup: 8, driver: { whipFrom: resolved, whipDeg: 70 } });
           tail = evaluateTailSpikes(mCap.gpuCommandMs, mCap.hostAttemptWallMs);
         }
-        poses.push({ id, roofline, tail });
+        if (capture.scopeKeyCollisions?.length) roofline.status = "INVALID";
+        poses.push({ id, roofline, tail, scopeKeyCollisions: capture.scopeKeyCollisions ?? [] });
         log("pose", { id, status: roofline.status, etaPct: roofline.frame?.modeledAggregateEtaPct, tailStatus: tail?.status ?? null });
       }
       const statuses = poses.flatMap((p) => [p.roofline.status, ...(p.tail ? [p.tail.status] : [])]);
-      const status = statuses.includes("INVALID") ? "INVALID" : statuses.includes("FAIL") ? "FAIL" : "PASS";
+      const status = combine(statuses);
       report = { protocol: "eengine-roofline-ledger-v1", mode: "audit", status, gpu, poses };
     } else if (args.mode === "zero-tax") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
@@ -312,7 +332,7 @@ async function main() {
         await adapter.step(session, 8);
       }
       const statuses = zeroTax.map((z) => z.status);
-      const status = statuses.includes("INVALID") ? "INVALID" : statuses.includes("FAIL") ? "FAIL" : "PASS";
+      const status = combine(statuses);
       report = { protocol: "eengine-roofline-ledger-v1", mode: "zero-tax", status, gpu, zeroTax };
     } else if (args.mode === "abba") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
@@ -323,17 +343,39 @@ async function main() {
         await adapter.setPose(session, pose);
         await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
         await adapter.step(session, args.settle);
-        const cap = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
-        log("abba-leg", { leg: label, unionP50Ms: cap.gpuProductionUnionMs?.p50, cmdP50Ms: cap.gpuCommandMs?.p50 });
-        return cap;
+        // Concatenate `captures` back-to-back captures so the net-win blocks have enough independent units.
+        const caps = [];
+        for (let k = 0; k < args.captures; k++) caps.push(await captureGpuPerf(session, { hook, frames: args.frames, warmup: k === 0 ? args.warmup : 2 }));
+        const cap = caps[0];
+        const samples = caps.flatMap((c) => c.frameSamplesMs ?? []);
+        const sorted = [...samples].sort((x, y) => x - y);
+        const p50 = sorted.length ? sorted[Math.floor(0.5 * (sorted.length - 1))] : cap.gpuProductionUnionMs?.p50;
+        const merged = { ...cap, frameSamplesMs: samples, gpuProductionUnionMs: { ...(cap.gpuProductionUnionMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []) };
+        log("abba-leg", { leg: label, unionP50Ms: p50, frames: samples.length, captures: caps.length });
+        return merged;
       };
       const A1 = await runLeg("A1", args.aOverride, args.aEffects);
       const B1 = await runLeg("B1", args.bOverride, args.bEffects);
       const B2 = await runLeg("B2", args.bOverride, args.bEffects);
       const A2 = await runLeg("A2", args.aOverride, args.aEffects);
       await session.ecp("visual", "clear_capture_overrides", {});
-      const abba = evaluateAbba({ A1, B1, B2, A2 });
-      report = { protocol: "eengine-roofline-ledger-v1", mode: "abba", status: abba.status, gpu, abba };
+      // Same-host identical-arms calibration (plan V2 §2.4): a run with identical arms WRITES the null residual; every
+      // other ABBA reads it, and without one its net-win judgement stays UNCOVERED.
+      const sameArmsRun = JSON.stringify([args.aOverride, args.aEffects]) === JSON.stringify([args.bOverride, args.bEffects]);
+      const calPath = resolve(REPO_ROOT, ".local/validation", `abba-null-${String(gpu?.id ?? gpu?.name ?? "gpu").replace(/[^\w.-]+/g, "_")}.json`);
+      const cal = !sameArmsRun && existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
+      const abba = evaluateAbba({ A1, B1, B2, A2 }, { nullResidualMs: cal?.nullResidualMs ?? null });
+      if (sameArmsRun && Number.isFinite(abba.netWin?.diffMs)) {
+        // Runs accumulate; the calibration is the LARGEST identical-arms residual seen on this host (two runs on
+        // GTX 1650 Ti gave 0.22 and 0.02 ms: one run alone would understate the positional/thermal effect).
+        const prev = existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
+        const runs = [...(prev?.runs ?? []), { pose: args.pose, frames: args.frames, captures: args.captures, residualMs: Math.abs(abba.netWin.diffMs), legMeansMs: abba.netWin.legMeansMs, out: outRoot, at: new Date().toISOString() }];
+        mkdirSync(resolve(calPath, ".."), { recursive: true });
+        writeFileSync(calPath, JSON.stringify({ protocol: "eengine-abba-null-v2", gpu, nullResidualMs: Math.max(...runs.map((x) => x.residualMs)), runs }, null, 2));
+      }
+      const collisions = [A1, B1, B2, A2].flatMap((l) => l.scopeKeyCollisions ?? []);
+      log("abba", { regression: abba.status, deltaPct: abba.deltaPct, netWin: abba.netWin, sameArms: sameArmsRun, calibration: cal ? calPath : null });
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "abba", status: collisions.length ? "INVALID" : abba.status, gpu, sameArms: sameArmsRun, calibration: cal, abba, scopeKeyCollisions: collisions };
     } else {
       throw new Error(`Unknown roofline mode '${args.mode}'`);
     }
@@ -345,9 +387,9 @@ async function main() {
   writeFileSync(join(outRoot, "roofline.json"), JSON.stringify(report, null, 2));
   writeFileSync(join(outRoot, "report.html"), renderRooflineHtml(report));
   log("done", { mode: args.mode, status: report.status, out: outRoot, report: join(outRoot, "report.html") });
-  process.exitCode = report.status === "PASS" ? 0 : report.status === "INVALID" ? 2 : 1;
+  process.exitCode = exitCodeFor(report.status);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
-  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 2; });
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 3; });
 }

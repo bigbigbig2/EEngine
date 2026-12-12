@@ -1240,7 +1240,8 @@ export class SssrRuntime {
     });
 
     // Pass Scope 1 (`Refl/Trace`): Classify+Compact -> Prepare -> 100%-Active-Warp Indirect HiZ -> Mirror SDF Queue
-    const tracePass = beginNativeComputePass(encoder, 185, { label: "Refl/Trace" });
+    // Distinct Scope per stage (plan V2 §2.3): Trace 184, Denoise 185, so P1 never sums both under one model.
+    const tracePass = beginNativeComputePass(encoder, 184, { label: "Refl/Trace" });
     tracePass.setPipeline(classifyPipe);
     tracePass.setBindGroup(0, traceG0);
     tracePass.setBindGroup(1, classifyG1);

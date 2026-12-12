@@ -45,6 +45,9 @@ def e2b(p):
     return (float(p[0]), -float(p[2]), float(p[1]))
 
 
+SEED = 0  # Cycles sampling seed (--seed); part of the T1 identity
+
+
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     p = argparse.ArgumentParser()
@@ -61,6 +64,7 @@ def parse_args():
     p.add_argument("--skip-sun", action="store_true")
     p.add_argument("--calibration", default="")
     p.add_argument("--cpu", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
     return p.parse_args(argv)
 
 
@@ -549,6 +553,7 @@ def setup_camera(scene, cam, width, height):
 def configure(scene, width, height, samples, bounces, denoise, caustics=False, transmission=False):
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
+    scene.cycles.seed = SEED
     scene.cycles.use_adaptive_sampling = True
     scene.cycles.adaptive_threshold = 0.01 if denoise else 0.002
     scene.cycles.use_denoising = denoise
@@ -672,6 +677,8 @@ def load_calibration(path):
 
 def main():
     args = parse_args()
+    global SEED
+    SEED = args.seed
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
     with open(args.desc, "r", encoding="utf-8") as f:
@@ -715,7 +722,7 @@ def main():
         "blenderVersion": bpy.app.version_string,
         "device": device,
         "width": width, "height": height,
-        "samples": args.samples, "sunSamples": args.sun_samples, "maxBounces": args.max_bounces,
+        "samples": args.samples, "sunSamples": args.sun_samples, "maxBounces": args.max_bounces, "seed": args.seed,
         "denoise": denoise, "caustics": bool(args.caustics), "glassMaterials": list(glass),
         "lightScale": scales,
         "contactAoDistance": args.contact_ao_distance,
@@ -726,6 +733,15 @@ def main():
         "planes": {"main": main_planes, "sun": sun_planes},
         "coordinates": "planes in Blender world space (x, y, z) = engine (x, -z, y); convert on load",
     }
+    # Output manifest (plan V2 §2.4): a cache hit is valid only while every listed file still has this size and hash.
+    import hashlib
+    outputs = {}
+    for group in (main_planes, sun_planes):
+        for plane in group.values():
+            fp = os.path.join(out, plane["file"])
+            with open(fp, "rb") as fh:
+                outputs[plane["file"]] = {"bytes": os.path.getsize(fp), "sha256": hashlib.sha256(fh.read()).hexdigest()}
+    meta["outputs"] = outputs
     with open(os.path.join(out, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
     print(f"[t1] done device={device} main={t_main:.1f}s sun={t_sun:.1f}s -> {out}", flush=True)

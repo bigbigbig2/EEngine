@@ -25,7 +25,7 @@ const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
 
 function parseArgs(argv) {
-  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, sky: false, glass: [], poseSettle: null, coldPoses: false };
+  const o = { caseId: "pg-seed-gi-lab", poses: null, eeveeSamples: 64, reference: false, sky: false, glass: [], poseSettle: null, coldPoses: false, seed: 0 };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--case") o.caseId = argv[++i];
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",");
@@ -35,6 +35,7 @@ function parseArgs(argv) {
     else if (argv[i] === "--eevee-samples") o.eeveeSamples = Number(argv[++i]);
     else if (argv[i] === "--pose-settle") o.poseSettle = Number(argv[++i]);
     else if (argv[i] === "--cold-poses") o.coldPoses = true;
+    else if (argv[i] === "--seed") o.seed = Number(argv[++i]);
     else throw new Error(`unknown option ${argv[i]}`);
   }
   return o;
@@ -224,7 +225,8 @@ async function main() {
   const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
   const compare = caseDef.compare ?? {};
   const poseIds = args.poses ?? compare.poses ?? DEFAULT_POSES;
-  const t1Options = args.reference ? { samples: 1024, denoise: false, caustics: false, sunSamples: 64 } : {};
+  // Cycles seed is part of the T1 identity (A3): two seeds measure the reference's own noise.
+  const t1Options = { ...(args.reference ? { samples: 1024, denoise: false, caustics: false, sunSamples: 64 } : {}), seed: args.seed };
   const adapter = ADAPTERS[caseDef.adapter];
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `compare-${stamp()}`);
   mkdirSync(outRoot, { recursive: true });

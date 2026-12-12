@@ -12,6 +12,7 @@ import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession } from "./browser/session.mjs";
 import { CLOSURE_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
+import { withBudget } from "./lib/l1-budget.mjs";
 
 const CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
@@ -38,6 +39,7 @@ async function main() {
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "a2-terms", waitMs: 120_000 });
   const t0 = Date.now();
   const views = {};
+  const pending = {}; // judgeView writes here; copied to views only when it finished inside the budget
   let session;
   try {
     session = await openSession({ viewport: caseDef.viewport });
@@ -48,33 +50,24 @@ async function main() {
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
     await session.ecp("visual", "set_lighting_terms", { on: true });
     log("loaded", { ms: Date.now() - t0 });
-    const withTimeout = (p, ms, what) => {
-      let timer;
-      const guard = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${what} exceeded ${ms / 1000} s`)), ms); });
-      return Promise.race([p, guard]).finally(() => clearTimeout(timer));
-    };
     for (const view of args.views) {
-      // Explicit per-view timeout (plan V2 §2.4): a hang is reported as a run ERROR for that view, the run stops
-      // dispatching (the page state is unknown) and never counts as an algorithm failure.
-      try {
-        await withTimeout(judgeView(view), args.viewTimeoutMs, `view ${view}`);
-      } catch (e) {
-        views[view] = { status: "ERROR", reasons: [String(e?.message ?? e)] };
-        log("view", { view, ...views[view] });
-        break;
-      }
+      // Explicit per-view budget (plan V2 §2.4): a hang is UNDECIDED for that view, dispatching stops (page state
+      // unknown), and it never counts as an algorithm failure.
+      const r = await withBudget(judgeView(view).then(() => null, (err) => ({ status: "ERROR", reasons: [String(err?.message ?? err)] })), args.viewTimeoutMs, `view ${view}`);
+      if (r?.timedOut || r?.status === "ERROR") { views[view] = { status: r.status, reasons: r.reasons }; log("view", { view, ...views[view] }); break; }
+      views[view] = pending[view];
     }
     async function judgeView(view) {
       await adapter.setPose(session, { view });
       await adapter.step(session, args.settle);
       const ch = await captureChannels(session, CHANNELS, { float32: true });
       const unavailable = CHANNELS.filter((k) => !ch[k].available);
-      if (unavailable.length) { views[view] = { status: "UNCOVERED", reasons: unavailable.map((k) => `${k}: ${ch[k].reason}`) }; log("view", { view, ...views[view] }); return; }
+      if (unavailable.length) { pending[view] = { status: "UNCOVERED", reasons: unavailable.map((k) => `${k}: ${ch[k].reason}`) }; log("view", { view, ...pending[view] }); return; }
       const n = ch.term_total.width * ch.term_total.height;
       const sizes = new Set(CHANNELS.map((k) => `${ch[k].width}x${ch[k].height}`));
-      if (sizes.size !== 1) { views[view] = { status: "INVALID", reasons: [`term grids differ: ${[...sizes].join(" ")}`] }; return; }
+      if (sizes.size !== 1) { pending[view] = { status: "INVALID", reasons: [`term grids differ: ${[...sizes].join(" ")}`] }; return; }
       const planes = Object.fromEntries(CHANNELS.map((k) => [k, ch[k].data]));
-      views[view] = judgeClosure(planes, n);
+      pending[view] = judgeClosure(planes, n);
       // Negative controls on the real capture (each must stop the pass): swapped R/B of total (equal-ish
       // luminance colour error), environment counted twice, one non-finite term value.
       const clone = () => Object.fromEntries(Object.entries(planes).map(([k, v]) => [k, Float32Array.from(v)]));
@@ -83,9 +76,9 @@ async function main() {
       const nan = clone(); { let p = 0; while (p < n && !(nan.term_total[p * 4 + 3] > 0.5)) p++; nan.term_sun[p * 4] = NaN; }
       const controls = { swapRB: judgeClosure(swap, n).status, envTwice: judgeClosure(dup, n).status, nonFinite: judgeClosure(nan, n).status };
       const fired = controls.swapRB === "FAIL" && controls.envTwice === "FAIL" && controls.nonFinite === "INVALID";
-      views[view].controls = controls;
-      if (!fired) { views[view].status = combine([views[view].status, "INVALID"]); (views[view].reasons ??= []).push(`a negative control did not fire on real data: ${JSON.stringify(controls)}`); }
-      log("view", { view, ...views[view] });
+      pending[view].controls = controls;
+      if (!fired) { pending[view].status = combine([pending[view].status, "INVALID"]); (pending[view].reasons ??= []).push(`a negative control did not fire on real data: ${JSON.stringify(controls)}`); }
+      log("view", { view, ...pending[view] });
     }
   } finally {
     await session?.ecp("visual", "set_lighting_terms", { on: false }).catch(() => {});

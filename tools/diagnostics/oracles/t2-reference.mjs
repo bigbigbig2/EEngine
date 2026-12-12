@@ -30,10 +30,49 @@ export async function applySetting(session, setter, patch) {
   }, { setter, patch });
 }
 
-/** Enter T2 (all overrides armed + full-rate settings) or leave it (production). */
+/** Enter T2 (all overrides armed + full-rate settings + the taa.input capture tap) or leave it (production). */
 export async function setT2(session, set, on) {
   for (const s of set.settings) await applySetting(session, s.setter, on ? s.off : s.base).catch(() => {});
+  // A3: T2 averages the real reconstruction INPUT (pre_taa_hdr = taa.input tap, plan V2 §2.7), which carries no
+  // TAA history; the tap is part of the T2 altered workload and is cleared with it.
+  await session.ecp("visual", on ? "set_capture_taps" : "clear_capture_taps", on ? { taps: ["taa.input"] } : {});
   return armOverrides(session, on ? set.overrides : []);
+}
+
+/**
+ * Settle T2 before accumulating (A3 finding): setT2 switches GI to the quality profile and SSSR to full rate; the
+ * variants compile asynchronously and go live frames later, each switch resetting GI convergence and TAA history.
+ * Step in windows of `window` frames and read the tap; settled = no TAA history restart inside the last window and
+ * the frame-mean luminance changed by <= `tol` (relative) over `stableWindows` consecutive windows. Returns
+ * { settled, frames, windows: [{ mean, resets }] }; never settled within `maxFrames` -> settled: false.
+ */
+export async function settleT2(session, adapter, { window = 30, stableWindows = 3, tol = 0.002, maxFrames = 1500 } = {}) {
+  const st = await session.ecp("visual", "set_capture_taps", { taps: ["taa.input"] });
+  if (!st.armed) throw new Error("settleT2: taa.input tap could not be armed");
+  const windows = [];
+  let frames = 0, lastTaa = null, stable = 0;
+  while (frames < maxFrames) {
+    let resets = 0, mean = null;
+    for (let i = 0; i < window; i++) {
+      await adapter.step(session, 1, 0);
+      frames++;
+      if (i % 10 !== 9) continue;
+      const c = await captureChannels(session, ["pre_taa_hdr"], { float32: false });
+      if (!c.pre_taa_hdr.available) continue;
+      const taa = c.pre_taa_hdr.probe?.taaFrame;
+      if (lastTaa !== null && taa <= lastTaa) resets++;
+      lastTaa = taa;
+      const v = pick(c.pre_taa_hdr, [0, 1, 2]);
+      let s = 0, n = 0;
+      for (let k = 0; k < v.length; k += 3) { const l = 0.2126 * v[k] + 0.7152 * v[k + 1] + 0.0722 * v[k + 2]; if (Number.isFinite(l)) { s += l; n++; } }
+      mean = n ? s / n : null;
+    }
+    const prev = windows.at(-1)?.mean ?? null;
+    windows.push({ mean, resets });
+    stable = resets === 0 && prev !== null && mean !== null && Math.abs(mean / prev - 1) <= tol ? stable + 1 : 0;
+    if (stable >= stableWindows) return { settled: true, frames, windows };
+  }
+  return { settled: false, frames, windows };
 }
 
 /**
@@ -45,9 +84,21 @@ export async function accumulate(session, adapter, channels, { frames = T2_DEFAU
   const sums = {}, dims = {};
   const names = Object.keys(channels);
   let width = 0, height = 0;
+  if (names.includes("pre_taa_hdr")) {
+    const st = await session.ecp("visual", "set_capture_taps", { taps: ["taa.input"] });
+    if (!st.armed) throw new Error("T2 accumulate: taa.input tap could not be armed");
+  }
+  let lastTapFrame = null;
   for (let f = 0; f < frames; f++) {
     await adapter.step(session, 1, 0);
     const c = await captureChannels(session, names, { float32 });
+    if (c.pre_taa_hdr?.available) {
+      // Every sample must be a NEW committed reconstruction input, never a repeated frame. The tap's commit serial
+      // is monotonic; the TAA frame index is not (it restarts at 0 whenever history is invalidated).
+      const tf = c.pre_taa_hdr.probe?.commitSerial;
+      if (typeof tf !== "number" || (lastTapFrame !== null && tf <= lastTapFrame)) throw new Error(`T2 accumulate: taa.input commit ${tf} does not advance past ${lastTapFrame}`);
+      lastTapFrame = tf;
+    }
     for (const [name, comps] of Object.entries(channels)) {
       if (!c[name]?.available) throw new Error(`T2 accumulate: ${name} unavailable (${c[name]?.reason})`);
       const cw = c[name].width, ch = c[name].height;

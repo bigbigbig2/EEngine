@@ -20,7 +20,7 @@ import { captureDisplayState, engineDisplayTransform } from "./lib/engine-displa
 import { encodePng } from "./lib/png.mjs";
 import { resamplePlane } from "./lib/resample.mjs";
 import { exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
-import { accumulate, setT2, t2Set } from "./oracles/t2-reference.mjs";
+import { accumulate, setT2, settleT2, t2Set } from "./oracles/t2-reference.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
@@ -238,8 +238,10 @@ async function main() {
     await adapter.setPose(session, cam0);
     await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
     await adapter.step(session, args.warmFrames, 0);
-
-    log("pass2-t2-reference", { t2Samples: args.t2Samples, cyclesEvery: args.cyclesEvery });
+    // A3: T2 is a reference only after it reached a steady state at frozen time (variants live, no TAA restart).
+    const t2Settle = await settleT2(session, adapter);
+    log("pass2-t2-reference", { t2Samples: args.t2Samples, cyclesEvery: args.cyclesEvery, t2Settled: t2Settle.settled, t2SettleFrames: t2Settle.frames });
+    if (!t2Settle.settled) throw new Error(`T2 reference did not settle within ${t2Settle.frames} frozen frames: not a qualified reference`);
     const perFrameSharpness = [];
     const refSeq = [];
     for (let f = 0; f < args.frames; f++) {
@@ -250,8 +252,10 @@ async function main() {
       // Advance simulation by exactly 1 tick (dt = 1/fps) to match Pass 1's dynamic world state at frame f,
       // then accumulate `t2Samples` jittered frames at frozen time (dt = 0) to eliminate temporal lag & aliasing.
       await adapter.step(session, 1, dt);
-      const acc = await accumulate(session, adapter, { linear_hdr: [0, 1, 2] }, { frames: args.t2Samples, float32: false });
-      const refHdr = acc.mean.linear_hdr;
+      // A3: average the jittered reconstruction INPUT (taa.input tap) at frozen time instead of the TAA output, so
+      // the reference carries no history from frame f-1 (plan V2 §2.2 step 5; was temporal:true + linear_hdr).
+      const acc = await accumulate(session, adapter, { pre_taa_hdr: [0, 1, 2] }, { frames: args.t2Samples, float32: false });
+      const refHdr = acc.mean.pre_taa_hdr;
       const tag = String(f).padStart(3, "0");
       writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
       refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity });
