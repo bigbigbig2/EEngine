@@ -157,6 +157,10 @@ export class OpaqueDeferredLightingPass {
   private halfGiMetaTexture: GPUTexture | null = null;
   private halfGiMetaView: GPUTextureView | null = null;
   private halfGiSize: readonly [number, number] = [0, 0];
+  private dummyGiOctTexture: GPUTexture | null = null;
+  private dummyGiOctView: GPUTextureView | null = null;
+  private dummyGiProbeGeomBuffer: GPUBuffer | null = null;
+  private halfGiLinearSampler: GPUSampler | null = null;
   private readonly useF16: boolean;
   private readonly envPipelines = new Map<string, EnvPipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
@@ -1366,7 +1370,11 @@ export class OpaqueDeferredLightingPass {
       texture(2, "uint"),
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
-      { binding: 5, visibility: COMPUTE, storageTexture: { format: "rg32uint", access: "write-only" } }
+      { binding: 5, visibility: COMPUTE, storageTexture: { format: "rg32uint", access: "write-only" } },
+      texture(6, "float"),
+      texture(7, "float"),
+      { binding: 8, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 9, visibility: COMPUTE, sampler: { type: "filtering" } }
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -1836,6 +1844,46 @@ export class OpaqueDeferredLightingPass {
     return this.neutralAmbientFillEntry;
   }
 
+  private ensureDummyGiOctView(): GPUTextureView {
+    if (this.dummyGiOctView !== null) {
+      return this.dummyGiOctView;
+    }
+    this.dummyGiOctTexture = this.device.createTexture({
+      label: "Opaque deferred/dummy GI octFiltered",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.dummyGiOctView = createNativeTextureView(this.dummyGiOctTexture);
+    return this.dummyGiOctView;
+  }
+
+  private ensureDummyGiProbeGeomBuffer(): GPUBuffer {
+    if (this.dummyGiProbeGeomBuffer !== null) {
+      return this.dummyGiProbeGeomBuffer;
+    }
+    this.dummyGiProbeGeomBuffer = this.device.createBuffer({
+      label: "Opaque deferred/dummy GI probe geometry",
+      size: 32,
+      usage: GPUBufferUsage.STORAGE
+    });
+    return this.dummyGiProbeGeomBuffer;
+  }
+
+  private ensureHalfGiLinearSampler(): GPUSampler {
+    if (this.halfGiLinearSampler !== null) {
+      return this.halfGiLinearSampler;
+    }
+    this.halfGiLinearSampler = this.device.createSampler({
+      label: "Opaque deferred/half-res GI oct sampler",
+      minFilter: "linear",
+      magFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
+    return this.halfGiLinearSampler;
+  }
+
   encode(
     encoder: GPUCommandEncoder,
     frame: {
@@ -1872,6 +1920,8 @@ export class OpaqueDeferredLightingPass {
       readonly hasAmbientFill?: boolean;
       readonly hasDebugView?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
+      readonly giOctFiltered?: GPUTexture;
+      readonly giProbeGeometry?: GPUBuffer;
     }
   ): void {
     const groupsX = Math.ceil(frame.width / 8);
@@ -2381,7 +2431,20 @@ export class OpaqueDeferredLightingPass {
           { binding: 2, resource: frame.deferredGbuf.rt2View },
           { binding: 3, resource: halfGiTargets.diffView },
           { binding: 4, resource: halfGiTargets.specView },
-          { binding: 5, resource: halfGiTargets.metaView }
+          { binding: 5, resource: halfGiTargets.metaView },
+          { binding: 6, resource: frame.deferredGbuf.rt1View },
+          {
+            binding: 7,
+            resource:
+              frame.giOctFiltered !== undefined
+                ? createNativeTextureView(frame.giOctFiltered)
+                : this.ensureDummyGiOctView()
+          },
+          {
+            binding: 8,
+            resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
+          },
+          { binding: 9, resource: this.ensureHalfGiLinearSampler() }
         ]
       });
       const halfGiG1Wanted = new Set<number>([4, 17, 18, 19]);
@@ -2489,6 +2552,12 @@ export class OpaqueDeferredLightingPass {
     this.dummyDepthPyramidView = null;
     this.destroyVrsBuffers();
     this.destroyHalfGiTargets();
+    this.dummyGiOctTexture?.destroy();
+    this.dummyGiOctTexture = null;
+    this.dummyGiOctView = null;
+    this.dummyGiProbeGeomBuffer?.destroy();
+    this.dummyGiProbeGeomBuffer = null;
+    this.halfGiLinearSampler = null;
     this.restirParamsBuffer?.destroy();
     this.restirParamsBuffer = null;
     this.sunShadowMaskTexture?.destroy();

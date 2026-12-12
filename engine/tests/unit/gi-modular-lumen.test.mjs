@@ -149,6 +149,9 @@ test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebG
   const mirrorPhys = reflMirrorSdfTraceWgsl(true, false);
   assert.match(mirrorPhys, /gi_world_trace\(/);
   assert.match(mirrorPhys, /gi_world_radiance\(/);
+  assert.match(mirrorPhys, /gi_world_radiance_cone_ex\(/);
+  assert.match(mirrorPhys, /var prev_lit_hdr: texture_2d<f32>;/);
+  assert.match(mirrorPhys, /let combined_exp = hiz_premul_exp \+ rad709/);
   assert.ok((mirrorPhys.match(/var<storage\b/g) ?? []).length <= 16, "mirrorSdf storage buffers <= 16");
   assert.ok((mirrorPhys.match(/texture_storage_/g) ?? []).length <= 4, "mirrorSdf storage textures <= 4");
 

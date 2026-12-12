@@ -2144,7 +2144,13 @@ function compileSceneGraph(
           frameIndex: frame.frameIndex,
           temporalSeedView: resources.get(seedView) as GPUBuffer,
           temporalIdentity: texture(identity),
-          reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined
+          reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,
+          giOctFiltered:
+            frame.gi?.active && giOctFiltered !== undefined ? texture(giOctFiltered) : undefined,
+          giProbeGeometry:
+            frame.gi?.active && giProbeGeom !== undefined
+              ? (resources.get(giProbeGeom) as GPUBuffer)
+              : undefined
         });
         if (
           frameTemporalPolicy(request) === "bypass" &&
@@ -2183,6 +2189,8 @@ function compileSceneGraph(
       giField,
       giVisibility,
       giMeta,
+      giOctFiltered,
+      giProbeGeom,
       physicalEnvironmentSun,
       atmosphereEnvironment,
       cloudProducts?.parameters

@@ -149,9 +149,11 @@ fn main(
     var chosen_pixel = min(base_px, frame.dimensions.xy - vec2u(1u));
     var chosen: SssrCandidate;
 
+    let m4_refl = (frame.work.w & 8u) == 0u;
     let want_trace_slot = !checkerboard || (((work_xy.x ^ work_xy.y ^ frame.state.x) & 1u) == 0u);
     var skip_sky = false;
-    var flat_block = scale == 1u || !want_trace_slot;
+    var hzb_flat = scale == 1u;
+    var flat_block = scale == 1u || (!m4_refl && !want_trace_slot);
     if (scale == 2u) {
       let hzb_dims = textureDimensions(depth_hierarchy, 0);
       if (all(work_xy < hzb_dims)) {
@@ -159,6 +161,7 @@ fn main(
         if (!(hzb.y > 0.0)) {
           skip_sky = true;
         } else if (hzb.x > 0.0 && (hzb.y - hzb.x) <= hzb.y * 0.015) {
+          hzb_flat = true;
           flat_block = true;
         }
       }
@@ -167,7 +170,8 @@ fn main(
     if (!skip_sky) {
       if (flat_block) {
         chosen = sssr_read_mrt_candidate(chosen_pixel);
-      } else {
+      }
+      if (!flat_block || (m4_refl && scale == 2u && !chosen.eligible)) {
         var best_z = -1.0;
         var best_alpha = 1e9;
         for (var oy = 0u; oy < 2u; oy++) {
@@ -188,7 +192,12 @@ fn main(
     }
 
     let work_idx = sssr_work_index(work_xy);
-    let traced = chosen.eligible && want_trace_slot;
+    // M4 (§7.3 A, 2026-12-11): trace 100% of smooth mirrors (r < 0.12 -> alpha < 0.0144) and curved
+    // non-flat silhouettes (!hzb_flat, e.g. Chrome / Gold / Clearcoat spheres) every frame so sharp
+    // doorway reflections never exhibit 4-px/8-px even-odd checkerboard column steps (S2 t1-specular-floor)
+    // and curved sphere rims never drop 50% of work pixels to untraced black holes.
+    let force_full_trace = m4_refl && (chosen.alpha < 0.0144 || !hzb_flat);
+    let traced = chosen.eligible && (want_trace_slot || force_full_trace);
     let force_clear = (frame.work.w & 4u) != 0u;
     let curr_tag = (frame.work.w >> 8u) & 0xfffu;
     if (chosen.eligible) {
@@ -274,12 +283,9 @@ struct ReflGiProbeGeom {
 }
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
-@group(0) @binding(1) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(2) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(3) var gbuf_rt3: texture_2d<u32>;
 @group(0) @binding(4) var final_depth: texture_depth_2d;
 @group(0) @binding(5) var depth_hierarchy: texture_2d<f32>;
-@group(0) @binding(6) var work_identity: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> current_exposure: array<f32>;
 
 @group(1) @binding(0) var<storage, read> work_surface_in: array<SssrWorkSurface>;
@@ -363,11 +369,17 @@ fn sssr_march(origin: vec3f, direction: vec3f, alpha: f32) -> SssrHit {
   }
   var distance = min(initial_t.x, initial_t.y);
   position = origin + distance * direction;
-  // Keep mip=0 start for smooth/mirror surfaces (r < 0.15) so puddles never self-intersect mip 1;
-  // rough rays (r >= 0.15) safely start at mip 1 with tighter step caps on full-rate.
-  let is_rough = alpha >= 0.0225;
+  // Keep mip=0 start for smooth/satin surfaces (r < 0.20 under M4) so marble/puddles never self-intersect mip 1;
+  // under M4 give low-rate (half-res) rough rays the full 48-step budget so reflections reach across 1080p rooms.
+  let m4_march = (frame.work.w & 8u) == 0u;
+  let is_rough = alpha >= select(0.0225, 0.04, m4_march);
   var mip = select(0, 1, is_rough && frame.dimensions.z >= 1u);
-  let max_steps = select(frame.capacity.z, min(frame.capacity.z, select(28u, 20u, frame.work.z == 1u)), is_rough);
+  let rough_steps = select(
+    select(28u, 20u, frame.work.z == 1u),
+    select(frame.capacity.z, 28u, frame.work.z == 1u),
+    m4_march
+  );
+  let max_steps = select(frame.capacity.z, min(frame.capacity.z, rough_steps), is_rough);
   for (var iteration = 0u; iteration < max_steps; iteration++) {
     if (!sssr_finite3(position) || !sssr_inside(position.xy) || position.z < 0.0 || position.z > 1.0) {
       return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
@@ -455,13 +467,13 @@ fn sssr_endpoint_length(hit: SssrHit, view_origin: vec3f) -> f32 {
   return min(distance, 65000.0);
 }
 
-fn refl_gi_probe_basis(n: vec3f) -> mat3x3f {
+fn refl_gi_probe_local(n: vec3f, dir: vec3f) -> vec3f {
   let s = select(-1.0, 1.0, n.z >= 0.0);
   let a = -1.0 / (s + n.z);
   let b = n.x * n.y * a;
   let t = vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
   let bit = vec3f(b, s + n.y * n.y * a, -n.y);
-  return mat3x3f(t, bit, n);
+  return vec3f(dot(dir, t), dot(dir, bit), max(dot(dir, n), 0.05));
 }
 
 fn refl_gi_hemi_oct_encode(v: vec3f) -> vec2f {
@@ -494,10 +506,14 @@ fn refl_sample_gi_oct(
   let oct_size_f = f32(oct_dims.x / probe_dims.x);
   let p_grid = (vec2f(full_pixel) - vec2f(8.0)) * (1.0 / 16.0);
   let p0 = vec2i(floor(p_grid));
-  let pf = clamp(p_grid - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  let pf_lin = clamp(p_grid - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  let m4_pf = (frame.work.w & 8u) == 0u;
+  let pf = select(pf_lin, pf_lin * pf_lin * (vec2f(3.0) - 2.0 * pf_lin), m4_pf);
   let max_probe = vec2i(probe_dims) - vec2i(1);
   let plane_tol = max(0.18, view_depth * 0.04);
 
+  let m4_oct = (frame.work.w & 8u) == 0u;
+  let min_oct_nd = select(0.65, 0.52, m4_oct);
   var rad_acc = vec3f(0.0);
   var sky_acc = 0.0;
   var w_acc = 0.0;
@@ -513,17 +529,19 @@ fn refl_sample_gi_oct(
       let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
       let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
       let rel_lim = select(0.16, 0.38, n_dot >= 0.92 && plane_d <= 0.14);
-      if (n_dot < 0.65 || rel_d > rel_lim || plane_d > plane_tol) {
+      if (n_dot < min_oct_nd || rel_d > rel_lim || plane_d > plane_tol) {
         continue;
       }
-      let basis = refl_gi_probe_basis(p_n);
-      let local_raw = vec3f(
-        dot(reflection_dir, basis[0]),
-        dot(reflection_dir, basis[1]),
-        max(dot(reflection_dir, p_n), 0.05)
-      );
+      let bx = select(1.0 - pf.x, pf.x, dx == 1);
+      let by = select(1.0 - pf.y, pf.y, dy == 1);
+      let nd2 = n_dot * n_dot;
+      let w_geom = smoothstep(0.52, 0.76, n_dot) *
+        (1.0 - smoothstep(rel_lim * 0.65, rel_lim, rel_d)) *
+        (1.0 - smoothstep(plane_tol * 0.65, plane_tol, plane_d));
+      let w = select(max(bx * by, 0.01) * (nd2 * nd2), (bx * by) * w_geom * (nd2 * nd2), m4_oct);
+      let local_raw = refl_gi_probe_local(p_n, reflection_dir);
       let local_len2 = dot(local_raw, local_raw);
-      if (!(local_len2 > 1e-8)) {
+      if (w <= 1e-6 || !(local_len2 > 1e-8)) {
         continue;
       }
       let local_dir = local_raw * inverseSqrt(local_len2);
@@ -531,20 +549,58 @@ fn refl_sample_gi_oct(
       let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
       let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
       let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
-      if (oct_val.a < 0.0) {
-        continue;
-      }
       let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
-      if (!sssr_finite3(rad709)) {
-        continue;
+      if (oct_val.a >= 0.0 && sssr_finite3(rad709)) {
+        rad_acc += rad709 * w;
+        sky_acc += saturate(oct_val.a) * w;
+        w_acc += w;
       }
-      let bx = select(1.0 - pf.x, pf.x, dx == 1);
-      let by = select(1.0 - pf.y, pf.y, dy == 1);
-      let nd2 = n_dot * n_dot;
-      let w = max(bx * by, 0.01) * (nd2 * nd2);
-      rad_acc += rad709 * w;
-      sky_acc += saturate(oct_val.a) * w;
-      w_acc += w;
+    }
+  }
+  if (w_acc <= 1e-5 && m4_oct) {
+    // M4 (§7.3 A, 2026-12-11): curved sphere silhouettes (Chrome / Gold / Clearcoat paint, r ~ 0.45-0.55 m)
+    // frequently straddle the 16 px screen-probe grid with n_dot in [0.20, 0.65); scan 3x3 relaxed on-surface
+    // probes with C0-continuous distance fade so round(p_grid) never introduces 16 px / 8 px step boundaries.
+    let center_p = vec2i(round(p_grid));
+    let wide_plane_tol = max(0.45, view_depth * 0.08);
+    for (var wy = -1; wy <= 1; wy++) {
+      for (var wx = -1; wx <= 1; wx++) {
+        let at = clamp(center_p + vec2i(wx, wy), vec2i(0), max_probe);
+        let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+        if (geom.normalValid.w <= 0.5) {
+          continue;
+        }
+        let p_n = geom.normalValid.xyz;
+        let n_dot = dot(p_n, surface_normal);
+        let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
+        let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
+        if (n_dot < 0.20 || rel_d > 0.38 || plane_d > wide_plane_tol) {
+          continue;
+        }
+        let dp = vec2f(at) - p_grid;
+        let k_spat = smoothstep(1.5, 0.35, max(abs(dp.x), abs(dp.y))) / (1.0 + dot(dp, dp));
+        let w_geom = smoothstep(0.20, 0.45, n_dot) *
+          (1.0 - smoothstep(0.24, 0.38, rel_d)) *
+          (1.0 - smoothstep(wide_plane_tol * 0.65, wide_plane_tol, plane_d));
+        let nd_pos = max(n_dot, 0.05);
+        let w = k_spat * w_geom * (nd_pos * nd_pos) / (1.0 + rel_d * 12.0);
+        let local_raw = refl_gi_probe_local(p_n, reflection_dir);
+        let local_len2 = dot(local_raw, local_raw);
+        if (w <= 1e-6 || !(local_len2 > 1e-8)) {
+          continue;
+        }
+        let local_dir = local_raw * inverseSqrt(local_len2);
+        let oct_uv = refl_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
+        let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
+        let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
+        let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
+        let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+        if (oct_val.a >= 0.0 && sssr_finite3(rad709)) {
+          rad_acc += rad709 * w;
+          sky_acc += saturate(oct_val.a) * w;
+          w_acc += w;
+        }
+      }
     }
   }
   if (w_acc <= 1e-5) {
@@ -583,10 +639,13 @@ fn main(
   let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
   let view_normal = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
   let raw_rnd = sssr_blue_noise(work_xy, frame.state.x);
-  // Trim extreme GGX Cauchy tail: tight core (0.20) on mirrors (r < 0.07) so narrow light strips
-  // and World-SDF mirror hits render crisp & solid without salt-and-pepper speckles; 0.45 on satin
-  // (r in [0.07, 0.30]) for coherent 1x1 SDF reflections; 0.70 on rough surfaces.
-  let trim = select(select(0.70, 0.45, chosen_alpha < 0.09), 0.20, chosen_alpha < 0.0049);
+  // Trim extreme GGX Cauchy tail: tight core on mirrors (r < 0.07) so narrow light strips render crisp;
+  // under M4 full-range World-SDF + unbiased temporal integration, retain 0.82..0.92 of the Heitz GGX VNDF
+  // lobe on glossy floors and metals (r in [0.07, 0.55]) so grazing rays reach high windows and sunlit walls.
+  let m4_trim = (frame.work.w & 8u) == 0u;
+  let trim_legacy = select(select(0.70, 0.45, chosen_alpha < 0.09), 0.20, chosen_alpha < 0.0049);
+  let trim_m4 = select(select(0.88, 0.65, chosen_alpha < 0.04), 0.25, chosen_alpha < 0.0049);
+  let trim = select(trim_legacy, trim_m4, m4_trim);
   let rnd = vec2f(raw_rnd.x * trim, raw_rnd.y);
   let reflected_view = sssr_reflection(normalize(view_origin), view_normal, chosen_alpha, rnd);
   // Clip ray endpoint in front of camera near plane so glossy surfaces < 1 m from camera never
@@ -607,11 +666,37 @@ fn main(
   }
 
   var hit_rad709 = vec3f(0.0);
+  var hit_surf_world = world_origin;
+  var hit_surf_axis = 2u;
+  var hit_has_surf = false;
   let exp_cur = current_exposure[0];
+  let m4_refl = (frame.work.w & 8u) == 0u;
   if (confidence > 0.0 && frame.state.y != 0u) {
+    let hit_px = sssr_clamp(vec2i(hit.position.xy * vec2f(frame.dimensions.xy)));
+    let hit_surf_z = textureLoad(final_depth, hit_px, 0);
+    let use_surf_z = m4_refl && hit_surf_z > 0.0 && hit_surf_z <= 1.0;
+    let hit_z_proj = select(hit.position.z, hit_surf_z, use_surf_z);
     let hit_clip_inv = frame.inv_view_projection * vec4f(
-      hit.position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit.position.z, 1.0);
+      hit.position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit_z_proj, 1.0);
     let hit_world = hit_clip_inv.xyz / hit_clip_inv.w;
+    if (use_surf_z) {
+      hit_surf_world = hit_world;
+      hit_has_surf = true;
+      let hit_rt2 = textureLoad(gbuf_rt2, hit_px, 0).xy;
+      let hit_sn = select(
+        -world_dir,
+        deferred_oct_decode(unpack2x16snorm(hit_rt2.x)),
+        deferred_is_valid_pixel(hit_rt2.y, frame.dimensions.w)
+      );
+      let ha = abs(hit_sn);
+      if (ha.x >= ha.y && ha.x >= ha.z) {
+        hit_surf_axis = select(1u, 0u, hit_sn.x >= 0.0);
+      } else if (ha.y >= ha.z) {
+        hit_surf_axis = select(3u, 2u, hit_sn.y >= 0.0);
+      } else {
+        hit_surf_axis = select(5u, 4u, hit_sn.z >= 0.0);
+      }
+    }
     let prev_clip = frame.prev_lit_view_projection * vec4f(hit_world, 1.0);
     if (prev_clip.w > 0.05) {
       let prev_ndc = prev_clip.xyz / prev_clip.w;
@@ -645,13 +730,25 @@ fn main(
           }
         }
         if (best_err <= rel_tol) {
+          let m4_hiz_sample = (frame.work.w & 8u) == 0u;
           let num_mips = textureNumLevels(prev_lit_hdr);
           var sample = vec4f(0.0);
-          if (num_mips > 1u && chosen_alpha >= 0.01) {
-            let lod = clamp(log2(max(1.0, distance * chosen_alpha * 12.0)), 0.0, f32(num_mips - 1u));
+          if (m4_hiz_sample || (num_mips > 1u && chosen_alpha >= 0.01)) {
+            let lod_scale = select(12.0, 4.0, m4_hiz_sample);
+            let max_lod = select(f32(num_mips - 1u), min(2.0, f32(num_mips - 1u)), m4_hiz_sample);
+            let lod = select(
+              0.0,
+              clamp(log2(max(1.0, distance * chosen_alpha * lod_scale)), 0.0, max_lod),
+              num_mips > 1u && chosen_alpha >= 0.01
+            );
             sample = textureSampleLevel(prev_lit_hdr, linear_sampler, prev_uv, lod);
-            if (!(sample.a > 0.5)) {
+            // At mip 0 valid opaque texels store alpha = 1.0 + viFraction in [1.0, 2.0] while invalid/sky
+            // texels store 0.0; at mip >= 1 valid texels store alpha = 1.0 so sample.a is exact valid coverage.
+            let min_valid_a = select(0.5, select(0.35, 0.99, lod < 0.95), m4_hiz_sample);
+            if (!(sample.a >= min_valid_a)) {
               sample = textureLoad(prev_lit_hdr, best_cell, 0);
+            } else if (m4_hiz_sample && lod >= 0.95 && sample.a < 0.999) {
+              sample = vec4f(sample.rgb / max(sample.a, 0.35), 1.0);
             }
           } else {
             sample = textureLoad(prev_lit_hdr, best_cell, 0);
@@ -714,51 +811,110 @@ fn main(
   var store_alpha = final_conf;
   var mirror_covered = false;
 
-  // Continuous miss fallback across the ENTIRE active SSSR roughness range (closes both mirror mosaic
-  // and the r=0.16..0.30 satin dead-zone):
-  // - Mirrors & satin (r < 0.30, alpha < 0.09): 1x1 full work-pixel HW-SDF trace (zero 4x4 macro-blocks)
-  //   with tight fine-voxel-clearing origin bias (0.062..0.11 m) so curved spheres never self-intersect.
-  // - Rough misses (r >= 0.30): directional 2x2 bilinear GI oct probe lookup.
-  if (final_conf < 0.99 && frame.physical.z > 0.5) {
-    let want_sdf = chosen_alpha < 0.09 && final_conf < 0.25 && frame.physical.w > 0.5;
+  // Continuous miss fallback across the ENTIRE active SSSR roughness range:
+  // - M4 (§7.3 A, 2026-12-11): extends World-SDF fallback across all active SSSR roughnesses
+  //   (chosen_alpha < frame.settings.x, covering Gold sphere r=0.32 & satin floors) whenever final_conf < 0.85,
+  //   pre-fills full-energy 1.0 * miss_w directional probe radiance (zero 0.55..0.85 damping), and packs
+  //   (hiz_conf, hiz_premul) so Refl/MirrorSdfTrace composes c_hiz * L_hiz + (1 - c_hiz) * L_world
+  //   convexly without an alpha = 1.0 overwrite or final_conf = 0.25 step cliff.
+  let want_hiz_glint = m4_refl && hit_has_surf && final_conf >= 0.85 && chosen_alpha < frame.settings.x && frame.physical.w > 0.5;
+  if ((final_conf < 0.99 || want_hiz_glint) && frame.physical.z > 0.5) {
     let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
     let miss_w = 1.0 - final_conf;
-    if (want_sdf) {
+    if (m4_refl) {
+      let hiz_conf = final_conf;
+      let hiz_premul_exp = final_rad709_premul;
+      let want_sdf = chosen_alpha < frame.settings.x && hiz_conf < 0.85 && frame.physical.w > 0.5;
+      let want_glint = !want_sdf && want_hiz_glint;
+      var on_screen_sky = false;
+      if (want_sdf && hiz_conf <= 0.0 && hit.endpoint_valid != 0u && distance >= 32.0 && world_dir.y > 0.01) {
+        // Exact projective frustum-convexity sky check: both world_origin and hit.position (walked >= 32 m in mip-0
+        // HiZ with surface_z < ray_z everywhere) lie inside the view frustum; if a 5-tap 2 px cross at hit.position.xy
+        // hits G-buffer sky (z == 0), the 3D ray escaped through an on-screen skylight/window with 1-px precision.
+        let far_uv = hit.position.xy;
+        if (all(far_uv > vec2f(0.01)) && all(far_uv < vec2f(0.99))) {
+          let far_px = sssr_clamp(vec2i(far_uv * vec2f(frame.dimensions.xy)));
+          let z0 = textureLoad(final_depth, far_px, 0);
+          let z1 = textureLoad(final_depth, sssr_clamp(far_px + vec2i(2, 0)), 0);
+          let z2 = textureLoad(final_depth, sssr_clamp(far_px - vec2i(2, 0)), 0);
+          let z3 = textureLoad(final_depth, sssr_clamp(far_px + vec2i(0, 2)), 0);
+          let z4 = textureLoad(final_depth, sssr_clamp(far_px - vec2i(0, 2)), 0);
+          on_screen_sky = max(z0, max(max(z1, z2), max(z3, z4))) <= 0.0;
+        }
+      }
       if (gi_oct.a >= 0.0) {
-        let fb_blend = 0.80 * miss_w;
-        final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
-        final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
+        final_rad709_premul += gi_oct.rgb * (exp_cur * miss_w);
+        final_conf = 1.0;
+        store_alpha = 1.0;
         if (distance < 0.0) {
-          distance = 6.0;
+          distance = -8.0;
         }
       }
       let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
-      let m_slot = atomicAdd(&counts[1], 1u);
-      if (m_slot < q_cap) {
-        let mirror_bias = clamp(abs(view_origin.z) * 0.011, 0.062, 0.11);
-        let mirror_origin = world_origin + chosen_normal * mirror_bias + world_dir * 0.025;
-        let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
-        let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
-        let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
-        let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
-        mirror_queue_out[m_slot] = SssrMirrorItem(
-          mirror_origin,
-          packed_tile,
-          world_dir,
-          1u | (sky_u8 << 8u) | (alpha16 << 16u)
-        );
-        mirror_covered = true;
+      let allow_glint = !want_glint || atomicLoad(&counts[1]) < ((q_cap * 3u) >> 2u);
+      if ((want_sdf || want_glint) && allow_glint) {
+        let m_slot = atomicAdd(&counts[1], 1u);
+        if (m_slot < q_cap) {
+          // Clear 0.10 m fine-SDF voxel hitEps (0.06 m) + half-voxel quantization on curved spheres
+          // while tilting bias along world_dir so sphere bottom-contact rays never plunge underground.
+          let mirror_bias = clamp(0.085 + abs(view_origin.z) * 0.008, 0.095, 0.16);
+          let bias_dir = sssr_normalize(chosen_normal + world_dir * 0.45);
+          let sdf_origin = world_origin + bias_dir * mirror_bias + world_dir * 0.025;
+          let mirror_origin = select(sdf_origin, hit_surf_world, want_glint);
+          let rough_u5 = u32(round(clamp(sqrt(max(chosen_alpha, 0.0)) / 0.63, 0.0, 1.0) * 31.0)) & 0x1fu;
+          let axis_bits = select(0u, hit_surf_axis, want_glint);
+          let packed_tile = (work_xy.x & 0xfffu) | ((work_xy.y & 0xfffu) << 12u) | (rough_u5 << 24u) | (axis_bits << 29u);
+          let base_for_q = select(hiz_premul_exp, final_rad709_premul, want_glint);
+          let packed_hiz = select(deferred_pack_rgb9e5(base_for_q), 0xffffffffu, on_screen_sky);
+          let dir_scale = select(1.0 + clamp(hiz_conf, 0.0, 0.99), 3.0 + clamp(hiz_conf, 0.0, 0.999), want_glint);
+          mirror_queue_out[m_slot] = SssrMirrorItem(
+            mirror_origin,
+            packed_tile,
+            world_dir * dir_scale,
+            packed_hiz
+          );
+          mirror_covered = want_sdf;
+        }
       }
-      store_alpha = final_conf;
-    } else if (gi_oct.a >= 0.0) {
-      let max_a = max(frame.settings.x, 0.06);
-      let rough_t = smoothstep(0.026, max_a, chosen_alpha);
-      let gi_blend = mix(0.85, 0.55, rough_t) * miss_w;
-      final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
-      final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
-      store_alpha = final_conf;
-      if (distance < 0.0) {
-        distance = 6.0;
+    } else if (final_conf < 0.99) {
+      let want_sdf = chosen_alpha < 0.09 && final_conf < 0.25 && frame.physical.w > 0.5;
+      if (want_sdf) {
+        if (gi_oct.a >= 0.0) {
+          let fb_blend = 0.80 * miss_w;
+          final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
+          final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
+          if (distance < 0.0) {
+            distance = 6.0;
+          }
+        }
+        let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
+        let m_slot = atomicAdd(&counts[1], 1u);
+        if (m_slot < q_cap) {
+          let mirror_bias = clamp(abs(view_origin.z) * 0.011, 0.062, 0.11);
+          let mirror_origin = world_origin + chosen_normal * mirror_bias + world_dir * 0.025;
+          let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
+          let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
+          let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
+          let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
+          mirror_queue_out[m_slot] = SssrMirrorItem(
+            mirror_origin,
+            packed_tile,
+            world_dir,
+            1u | (sky_u8 << 8u) | (alpha16 << 16u)
+          );
+          mirror_covered = true;
+        }
+        store_alpha = final_conf;
+      } else if (gi_oct.a >= 0.0) {
+        let max_a = max(frame.settings.x, 0.06);
+        let rough_t = smoothstep(0.026, max_a, chosen_alpha);
+        let gi_blend = mix(0.85, 0.55, rough_t) * miss_w;
+        final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
+        final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
+        store_alpha = final_conf;
+        if (distance < 0.0) {
+          distance = 6.0;
+        }
       }
     }
   }
@@ -834,6 +990,9 @@ ${SSSR_INDIRECT_LAYOUT_WGSL}
 @group(3) @binding(3) var<uniform> frame: SssrFrame;
 @group(3) @binding(4) var raw_out: texture_storage_2d<rgba16float, write>;
 @group(3) @binding(5) var ray_length_out: texture_storage_2d<r16float, write>;
+@group(3) @binding(6) var prev_lit_hdr: texture_2d<f32>;
+@group(3) @binding(7) var prev_lit_depth: texture_2d<f32>;
+@group(3) @binding(8) var prev_lit_sampler: sampler;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -842,50 +1001,245 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = mirror_queue[id.x];
-  let item_alpha = unpack2x16float(item.mask_alpha >> 16u).x;
-  let mirror_fine_max = select(3.0, GI_WORLD_TRACE_FINE_RADIUS, item_alpha < 0.01);
-  let mirror_t_max = select(42.0, 64.0, item_alpha < 0.01);
-  let hit = gi_world_trace_cone(item.origin, item.direction, mirror_t_max, mirror_fine_max);
-  var rad709 = vec3f(0.0);
-  var dist = -1.0;
-  var valid = false;
-  if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
-    // R4a: look up (and create) on the projected surface point only; the stand-off point is a read-only
-    // retry. The old +-0.06 m retries created cells off the surface that were born VOID.
-    let hit_n = gi_world_hit_facing_normal(hit, item.direction);
-    let cache_p = gi_world_hit_cache_point(hit, item.direction);
-    var sc = gi_world_radiance_bilinear_ex(cache_p.xyz, hit_n, u32(cache_p.w + 0.5));
-    if (!sc.ready) {
-      sc = gi_world_radiance_bilinear_lookup(hit.position, hit_n);
+  let m4_refl = (frame.work.w & 8u) == 0u;
+  if (!m4_refl) {
+    let item_alpha = unpack2x16float(item.mask_alpha >> 16u).x;
+    let mirror_fine_max = select(3.0, GI_WORLD_TRACE_FINE_RADIUS, item_alpha < 0.01);
+    let mirror_t_max = select(42.0, 64.0, item_alpha < 0.01);
+    let hit = gi_world_trace_cone(item.origin, item.direction, mirror_t_max, mirror_fine_max);
+    var rad709 = vec3f(0.0);
+    var dist = -1.0;
+    var valid = false;
+    if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
+      let hit_n = gi_world_hit_facing_normal(hit, item.direction);
+      let cache_p = gi_world_hit_cache_point(hit, item.direction);
+      var sc = gi_world_radiance_bilinear_ex(cache_p.xyz, hit_n, u32(cache_p.w + 0.5));
+      if (!sc.ready) {
+        sc = gi_world_radiance_bilinear_lookup(hit.position, hit_n);
+      }
+      if (sc.ready) {
+        rad709 = max(sc.Lo, vec3f(0.0));
+        dist = min(max(hit.t, 0.0), 65000.0);
+        valid = true;
+      }
+    } else if (hit.kind == ${GI_WORLD_TRACE_KIND.escape}u) {
+      rad709 = max(gi_environment(item.origin, item.direction), vec3f(0.0));
+      dist = 512.0;
+      valid = true;
     }
-    if (sc.ready) {
-      rad709 = max(sc.Lo, vec3f(0.0));
-      dist = min(max(hit.t, 0.0), 65000.0);
+    if (!valid) {
+      return;
+    }
+    let rad2020 = clamp(sssr_to2020(rad709 * current_exposure[0]), vec3f(0.0), vec3f(65504.0));
+    let base_x = item.packed_tile & 0xffffu;
+    let base_y = item.packed_tile >> 16u;
+    let mask = item.mask_alpha & 0xffu;
+    for (var b = 0u; b < 8u; b++) {
+      if ((mask & (1u << b)) != 0u) {
+        let px = vec2u(base_x + (b & 3u), base_y + (b >> 2u));
+        if (all(px < frame.work.xy)) {
+          textureStore(raw_out, vec2i(px), vec4f(rad2020, 1.0));
+          textureStore(ray_length_out, vec2i(px), vec4f(dist, 0.0, 0.0, 0.0));
+        }
+      }
+    }
+    return;
+  }
+
+  // M4 (§7.3 A, 2026-12-11):
+  // 1) Decode 1x1 work pixel, roughness, exact unit world_dir, hiz_conf, and hiz_premul_exp.
+  // 2) Keep fine 0.10 m World SDF across room spans (8.05 m -> 5.5 m at r = 0.35, removing 3.0 m coarse cliff).
+  // 3) On World-SDF hit, prioritize unoccluded front-facing on-screen PrevLitHistory reprojection (mip-filtered
+  //    by cone footprint) before falling back to C1 normal-straddle-safe cone-filtered SurfaceCache radiance.
+  // 4) Convexly compose hiz_premul + (1 - hiz_conf) * world_rad (alpha = 1.0) instead of alpha = 1 overwrite.
+  let px = vec2u(item.packed_tile & 0xfffu, (item.packed_tile >> 12u) & 0xfffu);
+  if (!all(px < frame.work.xy)) {
+    return;
+  }
+  let item_r = f32((item.packed_tile >> 24u) & 0x1fu) * (0.63 / 31.0);
+  let item_alpha = item_r * item_r;
+  let dir_len = length(item.direction);
+  let world_dir = item.direction / max(dir_len, 1.0e-6);
+  if (dir_len >= 2.5) {
+    let hiz_c = clamp(dir_len - 3.0, 0.0, 1.0);
+    let hit_axis = (item.packed_tile >> 29u) & 7u;
+    let cam_world = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+    let to_cam = cam_world - item.origin;
+    let to_cam_dir = to_cam / max(length(to_cam), 1.0e-4);
+    let delta_sun = gi_world_sun_spec_delta_at_axis(item.origin, -world_dir, to_cam_dir, item_r, hit_axis, false);
+    if (max(delta_sun.x, max(delta_sun.y, delta_sun.z)) > 1.0e-4) {
+      let base_exp = deferred_unpack_rgb9e5(item.mask_alpha);
+      let combined_hiz = base_exp + delta_sun * (current_exposure[0] * hiz_c);
+      let store_a = select(1.0, hiz_c, hiz_c >= 0.99);
+      textureStore(raw_out, vec2i(px), vec4f(clamp(sssr_to2020(combined_hiz), vec3f(0.0), vec3f(65504.0)), store_a));
+    }
+    return;
+  }
+  let hiz_conf = clamp(dir_len - 1.0, 0.0, 0.99);
+  let on_screen_sky = item.mask_alpha == 0xffffffffu;
+  if (on_screen_sky) {
+    let sky_rad = max(gi_environment(item.origin, world_dir), vec3f(0.0));
+    let sky_2020 = clamp(sssr_to2020(sky_rad * current_exposure[0]), vec3f(0.0), vec3f(65504.0));
+    textureStore(raw_out, vec2i(px), vec4f(sky_2020, 1.0));
+    textureStore(ray_length_out, vec2i(px), vec4f(512.0, 0.0, 0.0, 0.0));
+    return;
+  }
+  let hiz_premul_exp = deferred_unpack_rgb9e5(item.mask_alpha);
+
+  // Keep fine 0.10 m World SDF active across the entire camera-centered resident fine window (2 * 8.05 m = 16.1 m;
+  // GI_WORLD_TRACE_OUT_OF_WINDOW automatically hands off to coarse 0.50 m the instant worldPos exits the fine cube),
+  // preventing 1.6 m window and doorway apertures from sealing shut on glossy/metallic spheres (up to r = 0.35).
+  let mirror_fine_max = mix(GI_WORLD_TRACE_FINE_RADIUS * 3.0, 5.0, smoothstep(0.34, 0.55, item_r));
+  var hit = gi_world_trace_cone(item.origin, world_dir, 64.0, mirror_fine_max);
+  if (
+    hit.kind == ${GI_WORLD_TRACE_KIND.unknown}u &&
+    hit.steps >= GI_WORLD_TRACE_S_MAX &&
+    hit.t > 2.0 &&
+    hit.t < 42.0
+  ) {
+    // Escaping window/atrium ray spent most of its 48-step budget inside fine interior bricks; run a coarse-only
+    // continuation (fineMaxT = 0.0 -> 3.5 m empty-brick DDA) to either confirm sky escape or hit far outer walls.
+    let base_t = hit.t;
+    var cont = gi_world_trace_cone(item.origin + world_dir * base_t, world_dir, 64.0 - base_t, 0.0);
+    cont.t += base_t;
+    hit = cont;
+  }
+  var rad709 = vec3f(0.0);
+  var store_dist = -1.0;
+  var valid = false;
+
+  if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
+    let hit_n = gi_world_hit_facing_normal(hit, world_dir);
+    let surf_p = gi_world_hit_surface(hit, world_dir);
+    let cone_radius = hit.t * item_r;
+    var screen_rad709 = vec3f(0.0);
+    var screen_w = 0.0;
+
+    if (frame.state.y != 0u) {
+      let cam_world = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+      let to_cam = cam_world - surf_p;
+      let to_cam_len = length(to_cam);
+      // Only accept PrevLitHistory when the hit surface faces the camera (prevents thin pillars/walls
+      // from reading their camera-facing front side when the reflection ray struck their hidden back side).
+      if (to_cam_len > 1.0e-4 && dot(hit_n, to_cam / to_cam_len) > 0.04) {
+        let lit_dims = textureDimensions(prev_lit_hdr, 0);
+        let max_cell = vec2i(lit_dims) - vec2i(1);
+        // Coarse 0.50 m SDF hits (> 8.05 m from camera, e.g. atrium sunlit south brick wall & east green wall)
+        // stop 0.15-0.40 m in front of the true triangle; test 3 push steps along -hit_n against prev_lit_depth
+        // so PrevLitHistory locks onto the exact on-screen sunlit surface UV and depth.
+        let push_steps = select(3u, 1u, hit.fine_level == 1u);
+        var best_err = 1e9;
+        var best_cell = vec2i(0);
+        var best_uv = vec2f(0.5);
+        var best_w = 1.0;
+        var best_tol = 0.06;
+        for (var ps = 0u; ps < push_steps; ps++) {
+          let cand_p = surf_p - hit_n * (f32(ps) * 0.18);
+          let prev_clip = frame.prev_lit_view_projection * vec4f(cand_p, 1.0);
+          if (prev_clip.w <= 0.05) {
+            continue;
+          }
+          let prev_ndc = prev_clip.xyz / prev_clip.w;
+          let prev_uv = vec2f(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+          if (!(all(prev_uv > vec2f(0.002)) && all(prev_uv < vec2f(0.998)) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0)) {
+            continue;
+          }
+          let rel_tol = select(
+            clamp(0.10 + 0.006 * prev_clip.w, 0.10, 0.20),
+            clamp(0.045 + 0.003 * prev_clip.w, 0.045, 0.10),
+            hit.fine_level == 1u
+          );
+          let lit_pos = prev_uv * vec2f(lit_dims);
+          let base_cell = vec2i(floor(lit_pos - vec2f(0.5)));
+          for (var dy = 0; dy <= 1; dy++) {
+            for (var dx = 0; dx <= 1; dx++) {
+              let c = clamp(base_cell + vec2i(dx, dy), vec2i(0), max_cell);
+              let pz = textureLoad(prev_lit_depth, c, 0).x;
+              if (pz > 0.0) {
+                let err = abs(pz - prev_ndc.z) / max(pz, prev_ndc.z);
+                if (err <= rel_tol && err < best_err) {
+                  best_err = err;
+                  best_cell = c;
+                  best_uv = prev_uv;
+                  best_w = prev_clip.w;
+                  best_tol = rel_tol;
+                }
+              }
+            }
+          }
+        }
+        if (best_err <= best_tol) {
+          let num_mips = textureNumLevels(prev_lit_hdr);
+          let cone_px = (cone_radius / max(best_w, 0.25)) * f32(lit_dims.y);
+          let max_lod = min(2.0, f32(max(num_mips, 1u) - 1u));
+          let lod = clamp(log2(max(1.0, cone_px * 0.25)), 0.0, max_lod);
+          var sample = textureSampleLevel(prev_lit_hdr, prev_lit_sampler, best_uv, lod);
+          let min_a = select(0.35, 0.99, lod < 0.95);
+          if (!(sample.a >= min_a)) {
+            sample = textureLoad(prev_lit_hdr, best_cell, 0);
+          } else if (lod >= 0.95 && sample.a < 0.999) {
+            sample = vec4f(sample.rgb / max(sample.a, 0.35), 1.0);
+          }
+          if (sample.a > 0.5) {
+            let border = smoothstep(vec2f(0.002), vec2f(0.035), best_uv) *
+              (vec2f(1.0) - smoothstep(vec2f(0.965), vec2f(0.998), best_uv));
+            screen_w = border.x * border.y * (1.0 - smoothstep(best_tol * 0.65, best_tol, best_err));
+            let to_cam_dir = to_cam / to_cam_len;
+            let delta_sun_prev = gi_world_sun_spec_delta_at_axis(
+              surf_p,
+              -world_dir,
+              to_cam_dir,
+              item_r,
+              gi_surface_cache_axis(hit_n),
+              hit.fine_level == 0u
+            );
+            screen_rad709 = max(sample.rgb, vec3f(0.0)) + delta_sun_prev;
+          }
+        }
+      }
+    }
+
+    var cache_rad709 = vec3f(0.0);
+    var cache_ready = false;
+    if (screen_w < 0.999) {
+      let cache_p = gi_world_hit_cache_point(hit, world_dir);
+      var sc = gi_world_radiance_cone_ex(cache_p.xyz, hit_n, -world_dir, item_r, cone_radius, u32(cache_p.w + 0.5));
+      if (!sc.ready) {
+        sc = gi_world_radiance_cone_ex(hit.position, hit_n, -world_dir, item_r, cone_radius, 0u);
+      }
+      if (sc.ready) {
+        cache_rad709 = max(sc.Lo, vec3f(0.0));
+        cache_ready = true;
+      }
+    }
+
+    let hit_dist = min(max(hit.t, 0.0), 60000.0);
+    if (cache_ready && screen_w > 0.0) {
+      rad709 = mix(cache_rad709, screen_rad709, screen_w);
+      store_dist = -(hit_dist + 2.0);
+      valid = true;
+    } else if (screen_w > 0.0) {
+      rad709 = screen_rad709;
+      store_dist = -(hit_dist + 2.0);
+      valid = true;
+    } else if (cache_ready) {
+      rad709 = cache_rad709;
+      store_dist = -(hit_dist + 2.0);
       valid = true;
     }
   } else if (hit.kind == ${GI_WORLD_TRACE_KIND.escape}u) {
-    // Ray geometrically escaped the World SDF into the sky: use unattenuated environment radiance
-    // without re-multiplying by hemisphere-average sky_vis (eliminates indoor chrome double-darkening).
-    rad709 = max(gi_environment(item.origin, item.direction), vec3f(0.0));
-    dist = 512.0;
+    rad709 = max(gi_environment(item.origin, world_dir), vec3f(0.0));
+    store_dist = 512.0;
     valid = true;
   }
+
   if (!valid) {
     return;
   }
-  let rad2020 = clamp(sssr_to2020(rad709 * current_exposure[0]), vec3f(0.0), vec3f(65504.0));
-  let base_x = item.packed_tile & 0xffffu;
-  let base_y = item.packed_tile >> 16u;
-  let mask = item.mask_alpha & 0xffu;
-  for (var b = 0u; b < 8u; b++) {
-    if ((mask & (1u << b)) != 0u) {
-      let px = vec2u(base_x + (b & 3u), base_y + (b >> 2u));
-      if (all(px < frame.work.xy)) {
-        textureStore(raw_out, vec2i(px), vec4f(rad2020, 1.0));
-        textureStore(ray_length_out, vec2i(px), vec4f(dist, 0.0, 0.0, 0.0));
-      }
-    }
-  }
+  let combined_exp = hiz_premul_exp + rad709 * (current_exposure[0] * (1.0 - hiz_conf));
+  let rad2020 = clamp(sssr_to2020(combined_exp), vec3f(0.0), vec3f(65504.0));
+  textureStore(raw_out, vec2i(px), vec4f(rad2020, 1.0));
+  textureStore(ray_length_out, vec2i(px), vec4f(store_dist, 0.0, 0.0, 0.0));
 }
 `;
 }

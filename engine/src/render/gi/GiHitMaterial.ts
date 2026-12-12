@@ -19,13 +19,19 @@ export function giHitMaterialBindings(
   source: Omit<NativeMaterialBindingSource, "program" | "alphaMaxLod" | "visibility" | "sharedTextureAbi" | "physicalProfile">,
   masked: boolean
 ) {
-  const roots = Object.fromEntries(
-    ["baseColor", "metallic", "emissive", "normalTS", "normalTSValidity"].flatMap((name) => {
-      const output = source.graph.outputs[name];
-      return output === undefined ? [] : [[name, output]];
-    })
-  );
-  const graph = selectAppearanceProductProgram(source.graph, roots);
+  const baseNames = ["baseColor", "metallic", "emissive", "normalTS", "normalTSValidity"];
+  const specNames = [...baseNames, "roughness", "coatWeight", "coatRoughness"];
+  const pickRoots = (names: readonly string[]) =>
+    Object.fromEntries(
+      names.flatMap((name) => {
+        const output = source.graph.outputs[name];
+        return output === undefined ? [] : [[name, output]];
+      })
+    );
+  const specGraph = selectAppearanceProductProgram(source.graph, pickRoots(specNames));
+  const graph = supportsHitInputs(specGraph)
+    ? specGraph
+    : selectAppearanceProductProgram(source.graph, pickRoots(baseNames));
   const coverageGraph = masked ? nativeMaterialCoverageProgram(source.graph) : null;
   if (!supportsHitInputs(graph) || (coverageGraph !== null && !supportsHitInputs(coverageGraph))) {
     return null;

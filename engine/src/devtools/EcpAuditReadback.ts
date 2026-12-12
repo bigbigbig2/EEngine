@@ -629,17 +629,16 @@ function encodeFloat32AsFloat16Base64(data: Float32Array): string {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 32768;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    const end = Math.min(bytes.length, i + chunk);
-    let part = "";
-    for (let j = i; j < end; j++) {
-      part += String.fromCharCode(bytes[j]!);
-    }
-    binary += part;
+  const nativeToBase64 = (bytes as unknown as { toBase64?: () => string }).toBase64;
+  if (typeof nativeToBase64 === "function") {
+    return nativeToBase64.call(bytes);
   }
-  return btoa(binary);
+  const chunks: string[] = [];
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length))));
+  }
+  return btoa(chunks.join(""));
 }
 
 function roundNum(v: number, digits = 5): number {

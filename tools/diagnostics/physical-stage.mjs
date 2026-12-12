@@ -47,7 +47,15 @@ function t0EdgeDistance(truth, width, height) {
 export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
   const cfg = { ...(caseDef.t1 ?? {}), ...(pose.t1 === true ? {} : pose.t1 ?? {}) };
   const t0 = Date.now();
-  const ch = { ...(await captureChannels(session, FLOAT_PLANES)), ...(await captureChannels(session, HALF_PLANES, { float32: false })) };
+  // Read non-term float planes, all 7 lighting-term planes (single lightingTermsRaw map), and half planes
+  // in 3 bounded batches so Base64 payloads stay well below V8's 536 MB String::kMaxLength ceiling at 1080p.
+  const termPlanes = FLOAT_PLANES.filter((n) => n.startsWith("term_"));
+  const baseFloatPlanes = FLOAT_PLANES.filter((n) => !n.startsWith("term_"));
+  const ch = {
+    ...(await captureChannels(session, baseFloatPlanes)),
+    ...(await captureChannels(session, termPlanes)),
+    ...(await captureChannels(session, HALF_PLANES, { float32: false }))
+  };
   const base = ch.depth_linear;
   const fail = (reason) => {
     result.t1 = { status: "INVALID", reason };

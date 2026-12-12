@@ -49,7 +49,10 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.direct-local-pcss-umbra",
   "revert.vsm-requested-dirty-priority",
   "revert.vsm-local-dynamic-invalidation",
-  "revert.taa-shadow-shift-unlock"
+  "revert.taa-shadow-shift-unlock",
+  // M4 reflection hit lighting (§7.3 A) & composition layer C2 (2026-12-11: single convex specInd, no diffuse-as-spec)
+  "revert.refl-hit-lighting",
+  "revert.comp-single-spec"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

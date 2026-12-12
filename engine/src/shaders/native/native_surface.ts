@@ -676,6 +676,45 @@ fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: 
   let local_radiance = native_gi_eval_sh_l1(probe, reflection_dir);
   return mix(local_radiance, environment, occlusion);
 }
+
+// M4 C2 (2026-12-11): single-source convex SH-L1 GI specular along Frostbite/Lagarde dominant GGX reflection
+// direction with dipole damping (1.0 * L0 exact on white furnace, no indoor sky-IBL double-mix or diffuse-as-spec).
+fn native_gi_specular_c2(
+  environment: vec3f,
+  probe: NativeGiProbe,
+  surface_normal: vec3f,
+  reflection_dir: vec3f,
+  roughness: f32
+) -> vec3f {
+  if probe.valid <= 0.0 {
+    let conf_gate = smoothstep(0.25, 0.70, saturate(probe.visibility.a));
+    let raw_vis = saturate(probe.visibility.r);
+    let visibility = smoothstep(0.20, 0.55, raw_vis) * raw_vis * conf_gate;
+    return environment * visibility;
+  }
+  let alpha = roughness * roughness;
+  let dom_f = (1.0 - alpha) * (sqrt(max(1.0 - alpha, 0.0)) + alpha);
+  let raw_dir = mix(surface_normal, reflection_dir, dom_f);
+  let dir_len2 = dot(raw_dir, raw_dir);
+  let spec_dir = select(surface_normal, raw_dir * inverseSqrt(dir_len2), dir_len2 > 1e-6);
+  let dipole_atten = 1.0 - 0.35 * alpha;
+  let sh_r = vec4f(probe.sh_r);
+  let sh_g = vec4f(probe.sh_g);
+  let sh_b = vec4f(probe.sh_b);
+  let base_r = sh_r.x * 2.0;
+  let base_g = sh_g.x * 2.0;
+  let base_b = sh_b.x * 2.0;
+  let dr = sh_r.yzw - sh_r.x * 0.5 * surface_normal;
+  let dg = sh_g.yzw - sh_g.x * 0.5 * surface_normal;
+  let db = sh_b.yzw - sh_b.x * 0.5 * surface_normal;
+  let spec_raw = vec3f(
+    max(base_r + 3.0 * dipole_atten * dot(dr, spec_dir), base_r * 0.25),
+    max(base_g + 3.0 * dipole_atten * dot(dg, spec_dir), base_g * 0.25),
+    max(base_b + 3.0 * dipole_atten * dot(db, spec_dir), base_b * 0.25)
+  );
+  let cos_lim = max(native_gi_eval_sh_l1(probe, surface_normal), vec3f(0.0));
+  return mix(spec_raw, cos_lim, alpha * alpha);
+}
 `;
 }
 
@@ -1452,7 +1491,14 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   ${giEnv ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~40.25 m)\n  // back to unobstructed Sky IBL x AO, while keeping <= 34 m indoor rooms 100% protected.\n  let gi_far_fade = smoothstep(34.0, 40.0, view_depth);" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
-  let radiance = ${giEnv ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
+  ${giEnv && !forwardGi ? "let single_spec = (settings.source_payload.x & 64u) == 0u && (settings.source_payload.x & 2u) != 0u;" : ""}
+  let radiance = ${
+    giEnv
+      ? forwardGi
+        ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)"
+        : "select(mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade), native_gi_specular_c2(environment_radiance, gi_probe, normal, reflection, material.roughness), single_spec)"
+      : "environment_radiance"
+  };
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
   let spec_dir_albedo = environment_dfg_multi_scatter(dfg, material.specularF0);
   let diff_f0 = ${profile.forward ? "min(material.specularF0, vec3f(0.04))" : "select(min(material.specularF0, vec3f(0.04)), material.specularF0, (settings.source_payload.x & 32u) != 0u)"};
@@ -1476,9 +1522,16 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     );
     base_attenuation = 1.0 - coat_fresnel;
     coat_response = coat_fresnel;
+    let coat_refl = reflect(-direction, material.coatNormal);
     let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler,
-      reflect(-direction, material.coatNormal), material.coatRoughness);
-    coat_radiance = ${giEnv ? "mix(native_gi_specular(coat_env, gi_probe, reflect(-direction, material.coatNormal), saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade)" : "coat_env"} * coat_fresnel;
+      coat_refl, material.coatRoughness);
+    coat_radiance = ${
+      giEnv
+        ? forwardGi
+          ? "mix(native_gi_specular(coat_env, gi_probe, coat_refl, saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade)"
+          : "select(mix(native_gi_specular(coat_env, gi_probe, coat_refl, saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade), native_gi_specular_c2(coat_env, gi_probe, material.coatNormal, coat_refl, material.coatRoughness), single_spec)"
+        : "coat_env"
+    } * coat_fresnel;
     coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
   }`
       : `let base_attenuation = 1.0;

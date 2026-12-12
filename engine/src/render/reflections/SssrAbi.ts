@@ -16,14 +16,15 @@ export const SSSR_UNIFORM_BYTES = 608;
 /** Wave 3 compact 16 B work surface (down from 24 B, -7.91 MiB @ 1080p):
  *  pixel (u32), z (f32), packed_normal (u32 oct16), packed_meta (u32: f16 alpha | lobe | motion_valid | eligible). */
 export const SSSR_WORK_SURFACE_BYTES = 16;
-/** Mirror (r < 0.15) 4x2 subtile miss queue item: origin(12)+packedTile(4)+dir(12)+maskAlpha(4) = 32 B. */
+/** World-SDF fallback queue item (active SSSR roughness range r < sssrMaxRoughness = 0.35):
+ * origin(12) + packedTile(4) + dir(12) + maskAlpha(4) = 32 B. */
 export const SSSR_MIRROR_ITEM_BYTES = 32;
 export const SSSR_MIRROR_QUEUE_MAX = 4096;
 
-/** Dynamic mirror-miss queue capacity (2x2 temporal-leader coalesced: covers >50% of 1080p screen
- * simultaneously missing HiZ within the <42 MiB owned working-set ceiling). */
+/** Dynamic mirror-miss queue capacity (covers full 1x1 smooth/glossy mirror surfaces and 1/2 checkerboard
+ * glossy surfaces @ 1080p with zero workgroup-boundary truncation within the <42 MiB owned working-set ceiling). */
 export function sssrMirrorQueueCapacity(tiles: number): number {
-  return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, tiles * 8), 65536);
+  return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, Math.floor(tiles * 10.5)), 85680);
 }
 export const SSSR_COUNT_BYTES = 16;
 export const SSSR_TRACE_ARGS_BYTES = 16;

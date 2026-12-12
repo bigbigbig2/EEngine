@@ -52,6 +52,7 @@ struct GiHitMaterial {
   diffuse: vec3f,
   emission: vec3f,
   tangentNormal: vec3f,
+  packedSpec: f32,
 }
 
 fn gi_hit_interpolate(first: array<vec4f, ${count}>, second: array<vec4f, ${count}>,
@@ -80,10 +81,18 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let values = native_material_evaluate(base, inputs);
   let color = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
+  let roughness = clamp(${scalar("roughness", "0.88")}, 0.04, 1.0);
+  let coat = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
+  let coatR = clamp(${scalar("coatRoughness", "0.08")}, 0.04, 1.0);
+  let f0Base = clamp(mix(vec3f(0.04), min(color, vec3f(1.0)), metallic), vec3f(0.04), vec3f(1.0));
+  let coatSpecShare = clamp(sqrt(coat) * (0.82 - 0.30 * coatR), 0.0, 0.85);
+  let f0Eff = clamp(f0Base * (1.0 - 0.04 * coat) + vec3f(0.04 * coat), vec3f(0.04), vec3f(1.0));
+  let rEff = clamp(mix(roughness, min(roughness, max(coatR, 0.05)), coatSpecShare), 0.04, 1.0);
+  let specWord = pack4x8unorm(vec4f(f0Eff, rEff));
   let emission = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
-  return GiHitMaterial(color * (1.0 - metallic), emission, normal);
+  return GiHitMaterial(color * (1.0 - metallic), emission, normal, bitcast<f32>(specWord));
 }`}
 `;
 }

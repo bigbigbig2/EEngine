@@ -114,7 +114,7 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
   }
   gi_materials[index].diffuse = vec4f(material.diffuse, 1.0);
   gi_materials[index].emission = vec4f(material.emission, gi_materials[index].emission.w);
-  gi_materials[index].normal = vec4f(mapped, 0.0);
+  gi_materials[index].normal = vec4f(mapped, material.packedSpec);
 `}
 }
 `;

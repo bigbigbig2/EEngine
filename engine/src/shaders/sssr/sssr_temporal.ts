@@ -53,9 +53,10 @@ ${temporalMotionHelperWgsl({
   sourceInstances: "source_instances"
 })}
 
-// 10x10 halo: 100 * (16 + 8) = 2,400 B LDS (<= 2,560 B -> peak SM occupancy on Turing).
-var<workgroup> halo_raw: array<vec4f, 100>;
-var<workgroup> halo_surf: array<vec2u, 100>; // x = packed_normal, y = packed_meta
+// 12x12 halo (2-px border around 8x8 tile): 144 * (16 + 8) = 3,456 B LDS (full SM occupancy, enables
+// zero-extra-pass 5x5 GGX cone-footprint bilateral pre-filter on distant off-screen World-SDF voxel hits).
+var<workgroup> halo_raw: array<vec4f, 144>;
+var<workgroup> halo_surf: array<vec2u, 144>; // x = packed_normal, y = packed_meta
 
 struct Candidate {
   color: vec3f,
@@ -174,9 +175,9 @@ fn main(
   let pixel = vec2i(work_xy);
   let index = select(0u, sssr_work_index(work_xy), valid);
 
-  let origin = vec2i(tile_xy * 8u) - vec2i(1);
-  for (var halo_index = lane; halo_index < 100u; halo_index += 64u) {
-    let hp = sssr_work_clamp(origin + vec2i(i32(halo_index % 10u), i32(halo_index / 10u)));
+  let origin = vec2i(tile_xy * 8u) - vec2i(2);
+  for (var halo_index = lane; halo_index < 144u; halo_index += 64u) {
+    let hp = sssr_work_clamp(origin + vec2i(i32(halo_index % 12u), i32(halo_index / 12u)));
     halo_raw[halo_index] = textureLoad(raw, hp, 0);
     let hs = work_surface[sssr_work_index(vec2u(hp))];
     halo_surf[halo_index] = vec2u(hs.packed_normal, hs.packed_meta);
@@ -188,7 +189,7 @@ fn main(
 
   let surface = work_surface[index];
   let curr_tag = (frame.work.w >> 8u) & 0xfffu;
-  let center_h = (local_id.y + 1u) * 10u + local_id.x + 1u;
+  let center_h = (local_id.y + 2u) * 12u + local_id.x + 2u;
   let current = halo_raw[center_h];
   var result = current.rgb;
   var confidence = saturate(current.a);
@@ -227,18 +228,34 @@ fn main(
     // zero-extra-pass reconstruction for checkerboard-untraced & 2x2 deferred pixels.
     // Only traced own-sample smooth mirrors (mirror_fast) can skip diagonal taps; deferred/untraced
     // pixels ALWAYS inspect all 8 neighbors so diagonal 2x2 leaders are never skipped.
+    let m4_refl = (frame.work.w & 8u) == 0u;
+    var raw_ray_dist = -1.0;
+    if (has_own_sample) {
+      raw_ray_dist = textureLoad(ray_length, pixel, 0).x;
+    }
+    // M4 (§7.3 A, 2026-12-11): off-screen World-SDF / SurfaceCache voxel hits store -(dist + 2.0) <= -2.0
+    // in ray_length while true on-screen HiZ / PrevLitHistory hits store +dist >= 0.0. Keep on-screen
+    // mirror hits 100% sharp (mirror_fast, spatial_w = 0) while enabling 8-neighbor LDS bilateral
+    // smoothing (spatial_w >= 0.78) on off-screen voxel hits to erase 0.10-0.25 m voxel facet steps.
+    let is_voxel_hit = m4_refl && has_own_sample && raw_ray_dist <= -2.0;
+    let vox_cone_m = select(0.0, max(-raw_ray_dist - 2.0, 0.25) * sqrt(max(curr_alpha, 4.0e-4)), is_voxel_hit);
+    let ring2_scale = smoothstep(0.06, 0.26, vox_cone_m);
     let is_mirror_smooth = curr_alpha < 0.0049;
-    let mirror_fast = has_own_sample && is_mirror_smooth;
+    let mirror_fast = has_own_sample && is_mirror_smooth && !is_voxel_hit;
+    let min_nbr_ndot = select(0.9, 0.65, m4_refl);
+    var vox_acc_rgb = vec3f(0.0);
+    var vox_acc_conf = 0.0;
+    var vox_acc_w = 0.0;
     for (var y = 0u; y < 3u; y++) {
       for (var x = 0u; x < 3u; x++) {
         if (x == 1u && y == 1u) {
           continue;
         }
         let is_ortho = x == 1u || y == 1u;
-        if (mirror_fast && !is_ortho) {
+        if (!m4_refl && mirror_fast && !is_ortho) {
           continue;
         }
-        let h_idx = (local_id.y + y) * 10u + local_id.x + x;
+        let h_idx = (local_id.y + 1u + y) * 12u + local_id.x + 1u + x;
         let hs = halo_surf[h_idx];
         if ((hs.y & 0xc0000u) != 0xc0000u || (curr_tag != 0u && (hs.y >> 20u) != curr_tag) || ((hs.y >> 16u) & 1u) != curr_lobe) {
           continue;
@@ -249,7 +266,7 @@ fn main(
         }
         let n_dot = dot(deferred_oct_decode(unpack2x16snorm(hs.x)), curr_normal);
         let a_diff = abs(unpack2x16float(hs.y & 0xffffu).x - curr_alpha);
-        if (n_dot > 0.9 && a_diff <= 0.12) {
+        if (n_dot > min_nbr_ndot && a_diff <= 0.12) {
           let nbr_conf = saturate(nbr_val.a);
           other_mean += nbr_val.rgb;
           other_second += nbr_val.rgb * nbr_val.rgb;
@@ -263,10 +280,18 @@ fn main(
             let nd2 = nd1 * nd1;
             let nd4 = nd2 * nd2;
             let nd8 = nd4 * nd4;
-            let bw = k_spat * (nd8 * nd8) / (1.0 + a_diff * 14.0);
+            let geom_w = (nd8 * nd8) / (1.0 + a_diff * 14.0);
+            let bw = k_spat * geom_w;
             nbr_filt_rgb += nbr_val.rgb * bw;
             nbr_filt_conf += nbr_conf * bw;
             nbr_filt_w += bw;
+            if (is_voxel_hit) {
+              // Separable [0.14, 0.20, 0.32, 0.20, 0.14] inner ring weights: ortho = 0.32*0.20 = 0.064, diag = 0.20*0.20 = 0.040.
+              let vw = select(0.040, 0.064, is_ortho) * geom_w;
+              vox_acc_rgb += nbr_val.rgb * vw;
+              vox_acc_conf += nbr_conf * vw;
+              vox_acc_w += vw;
+            }
             if (!has_own_sample) {
               if (bw > best_nbr_w) {
                 best_nbr_w = bw;
@@ -286,17 +311,54 @@ fn main(
         }
       }
     }
+    if (is_voxel_hit && ring2_scale > 1.0e-3) {
+      let w2 = 0.14 * ring2_scale;
+      for (var oy = -2; oy <= 2; oy++) {
+        for (var ox = -2; ox <= 2; ox++) {
+          if (abs(ox) < 2 && abs(oy) < 2) {
+            continue;
+          }
+          let h_idx = u32(i32(local_id.y) + 2 + oy) * 12u + u32(i32(local_id.x) + 2 + ox);
+          let hs = halo_surf[h_idx];
+          if ((hs.y & 0xc0000u) != 0xc0000u || (curr_tag != 0u && (hs.y >> 20u) != curr_tag) || ((hs.y >> 16u) & 1u) != curr_lobe) {
+            continue;
+          }
+          let nbr_val = halo_raw[h_idx];
+          if (nbr_val.a < -0.5) {
+            continue;
+          }
+          let n_dot = dot(deferred_oct_decode(unpack2x16snorm(hs.x)), curr_normal);
+          let a_diff = abs(unpack2x16float(hs.y & 0xffffu).x - curr_alpha);
+          if (n_dot > min_nbr_ndot && a_diff <= 0.12) {
+            let nd1 = max(n_dot, 0.0);
+            let nd2 = nd1 * nd1;
+            let nd4 = nd2 * nd2;
+            let nd8 = nd4 * nd4;
+            let geom_w = (nd8 * nd8) / (1.0 + a_diff * 14.0);
+            let wx = select(select(0.32, 0.20, abs(ox) == 1), w2, abs(ox) == 2);
+            let wy = select(select(0.32, 0.20, abs(oy) == 1), w2, abs(oy) == 2);
+            let vw = wx * wy * geom_w;
+            vox_acc_rgb += nbr_val.rgb * vw;
+            vox_acc_conf += saturate(nbr_val.a) * vw;
+            vox_acc_w += vw;
+          }
+        }
+      }
+    }
 
     var cur_rgb = current.rgb;
     var ray_dist = -1.0;
     if (has_own_sample) {
-      ray_dist = textureLoad(ray_length, pixel, 0).x;
+      ray_dist = raw_ray_dist;
     } else if (ortho_best_w > 0.0) {
       ray_dist = textureLoad(ray_length, sssr_work_clamp(pixel + ortho_best_off), 0).x;
     } else if (best_nbr_w > 0.0) {
       ray_dist = textureLoad(ray_length, sssr_work_clamp(pixel + best_nbr_off), 0).x;
     } else {
       ray_dist = textureLoad(ray_length, pixel, 0).x;
+    }
+    if (m4_refl && ray_dist <= -2.0) {
+      ray_dist = -ray_dist - 2.0;
     }
     if (!has_own_sample) {
       if (ortho_w > 1e-5) {
@@ -308,6 +370,8 @@ fn main(
       }
     } else {
       // Glossy/rough-surface firefly clamp (r >= 0.07 -> alpha >= 0.0049), leaving smooth mirrors untouched.
+      // Under M4, sssr_luma is in unexposed physical radiance units: preserve legitimate 100:1 sunlit-patch and
+      // sky-window GGX cone hits (L ~ 0.5..4.0) while still capping >32x / >50 numerical grazing singularities.
       let rough_clamp = smoothstep(0.0049, 0.04, curr_alpha);
       if (rough_clamp > 0.0 && other_total >= 2.0) {
         let nbr_mean = other_mean / other_total;
@@ -315,19 +379,28 @@ fn main(
         let cur_luma = sssr_luma(cur_rgb, exp_cur);
         let nbr_luma = sssr_luma(nbr_mean, exp_cur);
         let nbr_dev_luma = sssr_luma(nbr_dev, exp_cur);
-        let firefly_cap = max(nbr_luma + 2.5 * nbr_dev_luma, nbr_luma * 3.5) + 0.0002 * exp_cur;
+        let legacy_cap = max(nbr_luma + 2.5 * nbr_dev_luma, nbr_luma * 3.5) + 0.0002 * exp_cur;
+        let m4_cap = max(nbr_luma + 12.0 * nbr_dev_luma, nbr_luma * 32.0) + max(nbr_luma * 8.0, 0.35);
+        let firefly_cap = select(legacy_cap, m4_cap, m4_refl);
         if (cur_luma > firefly_cap) {
           cur_rgb *= mix(1.0, firefly_cap / max(cur_luma, 1e-10), rough_clamp);
         }
       }
 
-      // Roughness-adaptive pre-temporal spatial blend using clamped cur_rgb: 0.0 for r < 0.08 (alpha < 0.0064 -> razor-sharp mirrors!),
-      // ramps smoothly across r in [0.08, 0.25] so disoccluded rough tiles heal on frame 1 with 0 multi-frame blur.
-      let spatial_w = smoothstep(0.0064, 0.0625, curr_alpha) * 0.88;
-      if (spatial_w > 1e-3 && nbr_filt_w > 0.0) {
+      // Roughness-adaptive pre-temporal spatial blend using clamped cur_rgb: 0.0 for on-screen r < 0.08
+      // (alpha < 0.0064 -> razor-sharp mirrors!), ramps smoothly across r in [0.08, 0.25], and applies
+      // separable 5x5 [0.14, 0.20, 0.32, 0.20, 0.14] GGX cone-footprint LDS filter when is_voxel_hit
+      // (center weight w00 = 0.32 * 0.32 = 0.1024; step sharpness s / nb = 1.60 << 2.50, exact 1.0 * L0).
+      let base_spatial_w = smoothstep(0.0064, 0.0625, curr_alpha) * 0.88;
+      if (is_voxel_hit && vox_acc_w > 1e-4) {
+        let w00 = 0.1024;
+        let inv_vw = 1.0 / (w00 + vox_acc_w);
+        cur_rgb = (cur_rgb * w00 + vox_acc_rgb) * inv_vw;
+        confidence = (confidence * w00 + vox_acc_conf) * inv_vw;
+      } else if (base_spatial_w > 1e-3 && nbr_filt_w > 0.0) {
         let inv_fw = 1.0 / (1.0 + nbr_filt_w);
-        cur_rgb = mix(cur_rgb, (cur_rgb + nbr_filt_rgb) * inv_fw, spatial_w);
-        confidence = mix(confidence, (confidence + nbr_filt_conf) * inv_fw, spatial_w);
+        cur_rgb = mix(cur_rgb, (cur_rgb + nbr_filt_rgb) * inv_fw, base_spatial_w);
+        confidence = mix(confidence, (confidence + nbr_filt_conf) * inv_fw, base_spatial_w);
       }
     }
 
@@ -402,8 +475,10 @@ fn main(
         }
         // Widen variance clip gently when completely static to suppress 60 Hz glossy/cobblestone boil,
         // snapping back tight under motion so reflections never ghost.
-        let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha)) + 1.0 * static_sssr;
-        let extent = sigma_mult * deviation + abs(mean) * 0.02 + vec3f(0.0001 * exp_cur);
+        let glossy_static = select(0.0, static_sssr * smoothstep(0.0064, 0.09, curr_alpha), m4_refl);
+        let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha)) + 1.0 * static_sssr + 10.0 * glossy_static;
+        let hist_headroom = abs(selected.color) * (0.90 * glossy_static);
+        let extent = sigma_mult * deviation + abs(mean) * 0.02 + hist_headroom + vec3f(0.0001 * exp_cur);
         let clipped = select(selected.color, clamp(selected.color, mean - extent, mean + extent), total > 0.0);
         // Clamp premultiplied confidence in lockstep with clipped RGB to eliminate Hit->Miss pitch-black
         // tar smears (0,0,0,0.926) and Miss->Hit 2x energy flashes (rad,0.074).
@@ -414,7 +489,7 @@ fn main(
         let clip_max = max(clipped.r, max(clipped.g, clipped.b));
         // Only dampen confidence on severe bright-outlier firefly clips (>2x), preserving steady
         // confidence accumulation on sparse-hit glossy epoxy floors.
-        if (sel_max > 1e-4 && clip_max < sel_max * 0.5) {
+        if (sel_max > 1e-4 && clip_max < sel_max * 0.5 && glossy_static < 0.25) {
           clipped_conf *= max(clip_max / sel_max, 0.35);
         }
         result = mix(cur_rgb, clipped, history_weight);

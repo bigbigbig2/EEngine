@@ -126,7 +126,7 @@ test("Wave 3 Unified Reflections capacity: single-lobe 74 B/workPx, zero receive
   assert.equal(p.lobeCount, 1);
   assert.equal(p.receiverBytes, 0);
   assert.equal(p.depthBytes, 0);
-  assert.equal(p.mirrorQueueCapacity, Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, p.tiles * 8), 65536));
+  assert.equal(p.mirrorQueueCapacity, Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, Math.floor(p.tiles * 10.5)), 85680));
   assert.equal(p.rayBytes, p.mirrorQueueCapacity * SSSR_MIRROR_ITEM_BYTES);
   assert.equal(p.workWidth, 960);
   assert.equal(p.workHeight, 540);

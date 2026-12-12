@@ -171,6 +171,8 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly temporalSeedView?: GPUBuffer;
   readonly temporalIdentity?: GPUTexture;
   readonly reflectionResolved?: SssrResolvedProduct;
+  readonly giOctFiltered?: GPUTexture;
+  readonly giProbeGeometry?: GPUBuffer;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -1238,6 +1240,8 @@ export class NativeSurface {
           (Number(captureAmortizationOff("revert.comp-single-diff")) << 4) |
           // bit 5: M2 C1 2026-12-11 revert of dielectric-only F0 in diffuse IBL/GI energy conservation.
           (Number(captureAmortizationOff("revert.comp-dielectric-energy")) << 5) |
+          // bit 6: M4 C2 2026-12-11 revert of single convex specInd & dominant-GGX SH-L1 specular.
+          (Number(captureAmortizationOff("revert.comp-single-spec")) << 6) |
           giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
@@ -2077,7 +2081,9 @@ export class NativeSurface {
         hasTranslucency: state.deferredGbuf.rt3 !== null && this.currentHasDeferredTranslucency,
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,
-        reflectionResolved: resolve?.reflectionResolved
+        reflectionResolved: resolve?.reflectionResolved,
+        giOctFiltered: resolve?.giOctFiltered,
+        giProbeGeometry: resolve?.giProbeGeometry
       });
     }
     this.encoded = true;

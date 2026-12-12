@@ -1,4 +1,5 @@
 import { SSSR_WORK_SURFACE_WGSL } from "../../render/reflections/SssrAbi.js";
+import { DEFERRED_RGB9E5_CODEC_WGSL } from "../deferred_surface_read.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
 
 // FidelityFX SDK c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, MIT.
@@ -50,6 +51,7 @@ struct SssrFrame {
 
 export const SSSR_COLOR_WGSL = /* wgsl */ `
 ${LINEAR_REC709_TO_REC2020_WGSL}
+${DEFERRED_RGB9E5_CODEC_WGSL}
 fn sssr_to709(c: vec3f) -> vec3f {
   return mat3x3f(
     vec3f(1.660490394, -0.124549970, -0.018151119),

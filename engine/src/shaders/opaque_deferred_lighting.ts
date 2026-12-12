@@ -3164,9 +3164,220 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 @group(0) @binding(3) var out_half_diff: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var out_half_spec: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var out_half_meta: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(6) var deferred_rt1: texture_2d<f32>;
+@group(0) @binding(7) var gi_oct_filtered: texture_2d<f32>;
+
+struct HalfGiProbeGeom {
+  positionDepth: vec4f,
+  normalValid: vec4f,
+}
+
+@group(0) @binding(8) var<storage, read> gi_probe_geom: array<HalfGiProbeGeom>;
+@group(0) @binding(9) var gi_oct_sampler: sampler;
 
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 ${giDiffuseWgsl}
+
+fn half_gi_probe_basis(n: vec3f) -> mat3x3f {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bit = vec3f(b, s + n.y * n.y * a, -n.y);
+  return mat3x3f(t, bit, n);
+}
+
+fn half_gi_hemi_oct_encode(v: vec3f) -> vec2f {
+  let vz = max(v.z, 0.0);
+  let p = v.xy / max(abs(v.x) + abs(v.y) + vz, 1.0e-7);
+  return vec2f(p.x + p.y, p.x - p.y);
+}
+
+fn half_gi_eval_probe_oct(
+  at: vec2i,
+  oct_size_f: f32,
+  inv_oct_dims: vec2f,
+  p_n: vec3f,
+  spec_dir: vec3f,
+  cone_spread: f32
+) -> vec4f {
+  let basis = half_gi_probe_basis(p_n);
+  let local_raw = vec3f(
+    dot(spec_dir, basis[0]),
+    dot(spec_dir, basis[1]),
+    max(dot(spec_dir, p_n), 0.05)
+  );
+  let local_len2 = dot(local_raw, local_raw);
+  if !(local_len2 > 1.0e-8) {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  let local_dir = local_raw * inverseSqrt(local_len2);
+  let oct_uv = half_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
+  let hi_px = vec2f(oct_size_f - 0.5);
+  let center_px = clamp(oct_uv * oct_size_f, vec2f(0.5), hi_px);
+  let tile_base = vec2f(at) * oct_size_f;
+  let tap_cnt = select(1u, select(5u, 9u, cone_spread > 0.55), cone_spread > 1.0e-3);
+  let diag_off = cone_spread * 0.70710678;
+  var rad_sum = vec3f(0.0);
+  var sky_sum = 0.0;
+  var w_sum = 0.0;
+  for (var k = 0u; k < tap_cnt; k++) {
+    var off = vec2f(0.0);
+    var tw = select(1.0, select(0.40, 0.24, tap_cnt > 5u), tap_cnt > 1u);
+    let card_w = select(0.15, 0.11, tap_cnt > 5u);
+    if k == 1u {
+      off = vec2f(-cone_spread, 0.0);
+      tw = card_w;
+    } else if k == 2u {
+      off = vec2f(cone_spread, 0.0);
+      tw = card_w;
+    } else if k == 3u {
+      off = vec2f(0.0, -cone_spread);
+      tw = card_w;
+    } else if k == 4u {
+      off = vec2f(0.0, cone_spread);
+      tw = card_w;
+    } else if k == 5u {
+      off = vec2f(-diag_off, -diag_off);
+      tw = 0.08;
+    } else if k == 6u {
+      off = vec2f(diag_off, -diag_off);
+      tw = 0.08;
+    } else if k == 7u {
+      off = vec2f(-diag_off, diag_off);
+      tw = 0.08;
+    } else if k == 8u {
+      off = vec2f(diag_off, diag_off);
+      tw = 0.08;
+    }
+    let sample_px = clamp(center_px + off, vec2f(0.5), hi_px);
+    let oct_val = textureSampleLevel(gi_oct_filtered, gi_oct_sampler, (tile_base + sample_px) * inv_oct_dims, 0.0);
+    if oct_val.a >= 0.0 {
+      let rad = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+      if all(abs(rad) <= vec3f(3.402823466e38)) {
+        rad_sum += rad * tw;
+        sky_sum += saturate(oct_val.a) * tw;
+        w_sum += tw;
+      }
+    }
+  }
+  if w_sum <= 1.0e-4 {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  return vec4f(rad_sum / w_sum, saturate(sky_sum / w_sum));
+}
+
+fn half_gi_sample_oct_cone(
+  full_pixel: vec2u,
+  world_pos: vec3f,
+  view_depth: f32,
+  surface_normal: vec3f,
+  spec_dir: vec3f,
+  roughness: f32
+) -> vec4f {
+  let dims = settings.dimensions.xy;
+  let probe_dims = (dims + vec2u(15u)) / 16u;
+  let oct_dims = textureDimensions(gi_oct_filtered, 0);
+  let probe_count = probe_dims.x * probe_dims.y;
+  if (
+    oct_dims.x <= 1u ||
+    probe_dims.x == 0u ||
+    probe_dims.y == 0u ||
+    oct_dims.x < probe_dims.x * 4u ||
+    arrayLength(&gi_probe_geom) < probe_count
+  ) {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  let oct_size_f = f32(oct_dims.x / probe_dims.x);
+  let inv_oct_dims = vec2f(1.0) / vec2f(oct_dims);
+  let cone_spread = clamp((roughness * roughness - 0.04) * 2.2, 0.0, min(1.35, oct_size_f * 0.22));
+  let p_grid = (vec2f(full_pixel) - vec2f(8.0)) * (1.0 / 16.0);
+  let p0 = vec2i(floor(p_grid));
+  let pf_lin = clamp(p_grid - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  // C1 Hermite interpolation across the 16 px screen-probe grid removes piecewise-linear derivative kinks (S2).
+  let pf = pf_lin * pf_lin * (vec2f(3.0) - 2.0 * pf_lin);
+  let max_probe = vec2i(probe_dims) - vec2i(1);
+  let plane_tol = max(0.18, view_depth * 0.04);
+
+  var rad_acc = vec3f(0.0);
+  var sky_acc = 0.0;
+  var w_acc = 0.0;
+  for (var dy = 0; dy <= 1; dy++) {
+    for (var dx = 0; dx <= 1; dx++) {
+      let at = clamp(p0 + vec2i(dx, dy), vec2i(0), max_probe);
+      let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+      if geom.normalValid.w <= 0.5 {
+        continue;
+      }
+      let p_n = geom.normalValid.xyz;
+      let n_dot = dot(p_n, surface_normal);
+      let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
+      let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
+      let rel_lim = select(0.16, 0.38, n_dot >= 0.92 && plane_d <= 0.14);
+      if n_dot < 0.52 || rel_d > rel_lim || plane_d > plane_tol {
+        continue;
+      }
+      let oct_val = half_gi_eval_probe_oct(at, oct_size_f, inv_oct_dims, p_n, spec_dir, cone_spread);
+      if oct_val.a < 0.0 {
+        continue;
+      }
+      let bx = select(1.0 - pf.x, pf.x, dx == 1);
+      let by = select(1.0 - pf.y, pf.y, dy == 1);
+      let w_geom = smoothstep(0.52, 0.76, n_dot) *
+        (1.0 - smoothstep(rel_lim * 0.65, rel_lim, rel_d)) *
+        (1.0 - smoothstep(plane_tol * 0.65, plane_tol, plane_d));
+      let nd2 = n_dot * n_dot;
+      let w = (bx * by) * w_geom * (nd2 * nd2);
+      if w <= 1.0e-6 {
+        continue;
+      }
+      rad_acc += oct_val.rgb * w;
+      sky_acc += oct_val.a * w;
+      w_acc += w;
+    }
+  }
+  if w_acc <= 1.0e-5 {
+    let center_p = vec2i(round(p_grid));
+    let wide_plane_tol = max(0.45, view_depth * 0.08);
+    for (var wy = -1; wy <= 1; wy++) {
+      for (var wx = -1; wx <= 1; wx++) {
+        let at = clamp(center_p + vec2i(wx, wy), vec2i(0), max_probe);
+        let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+        if geom.normalValid.w <= 0.5 {
+          continue;
+        }
+        let p_n = geom.normalValid.xyz;
+        let n_dot = dot(p_n, surface_normal);
+        let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
+        let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
+        if n_dot < 0.20 || rel_d > 0.38 || plane_d > wide_plane_tol {
+          continue;
+        }
+        let dp = vec2f(at) - p_grid;
+        let k_spat = smoothstep(1.5, 0.35, max(abs(dp.x), abs(dp.y))) / (1.0 + dot(dp, dp));
+        let w_geom = smoothstep(0.20, 0.45, n_dot) *
+          (1.0 - smoothstep(0.24, 0.38, rel_d)) *
+          (1.0 - smoothstep(wide_plane_tol * 0.65, wide_plane_tol, plane_d));
+        let nd_pos = max(n_dot, 0.05);
+        let w = k_spat * w_geom * (nd_pos * nd_pos) / (1.0 + rel_d * 12.0);
+        if w <= 1.0e-6 {
+          continue;
+        }
+        let oct_val = half_gi_eval_probe_oct(at, oct_size_f, inv_oct_dims, p_n, spec_dir, cone_spread);
+        if oct_val.a < 0.0 {
+          continue;
+        }
+        rad_acc += oct_val.rgb * w;
+        sky_acc += oct_val.a * w;
+        w_acc += w;
+      }
+    }
+  }
+  if w_acc <= 1.0e-5 {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  return vec4f(rad_acc / w_acc, saturate(sky_acc / w_acc));
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -3269,11 +3480,39 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let dr = sh_r.yzw - sh_r.x * 0.5 * smooth_normal;
     let dg = sh_g.yzw - sh_g.x * 0.5 * smooth_normal;
     let db = sh_b.yzw - sh_b.x * 0.5 * smooth_normal;
-    let spec_eval = vec3f(
-      max(base_r + 3.0 * dot(dr, reflection), base_r * 0.25),
-      max(base_g + 3.0 * dot(dg, reflection), base_g * 0.25),
-      max(base_b + 3.0 * dot(db, reflection), base_b * 0.25)
+    var spec_dir = reflection;
+    var dipole_atten = 1.0;
+    let single_spec_half = (settings.source_payload.x & 64u) == 0u;
+    var rep_r = 0.5;
+    var rep_a = 0.25;
+    if (single_spec_half) {
+      // M4 C2 (2026-12-11): evaluate 64-bin cone-filtered octahedral screen-probe radiance along the
+      // Frostbite/Lagarde dominant GGX reflection direction for glossy/clearcoat-base lobes (r < 0.78),
+      // blending smoothly into exact cosine-weighted hemisphere radiance (gi_diff) as r -> 1.0.
+      // Preserves exact 1.0 * L0 on white furnace while restoring localized window/sun-patch highlights
+      // on clearcoat base lobes (wood floor, metallic car paint) and semi-rough dielectrics.
+      rep_r = deferred_decode_roughness(textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a);
+      rep_a = rep_r * rep_r;
+      let dom_f = (1.0 - rep_a) * (sqrt(max(1.0 - rep_a, 0.0)) + rep_a);
+      spec_dir = native_safe_normal(mix(smooth_normal, reflection, dom_f), smooth_normal);
+      dipole_atten = 1.0 - 0.35 * rep_a;
+    }
+    var spec_eval = vec3f(
+      max(base_r + 3.0 * dipole_atten * dot(dr, spec_dir), base_r * 0.25),
+      max(base_g + 3.0 * dipole_atten * dot(dg, spec_dir), base_g * 0.25),
+      max(base_b + 3.0 * dipole_atten * dot(db, spec_dir), base_b * 0.25)
     );
+    if (single_spec_half) {
+      let cos_spec = max(gi_diff * (1.0 / HALF_GI_ENCODE_SCALE), vec3f(0.0));
+      spec_eval = mix(spec_eval, cos_spec, rep_a * rep_a);
+      if (rep_r < 0.86) {
+        let oct_spec = half_gi_sample_oct_cone(rep_pixel, position, view_depth, smooth_normal, spec_dir, rep_r);
+        if (oct_spec.a >= 0.0) {
+          let oct_w = 1.0 - smoothstep(0.62, 0.86, rep_r);
+          spec_eval = mix(spec_eval, oct_spec.rgb, oct_w);
+        }
+      }
+    }
     gi_spec = clamp(spec_eval * HALF_GI_ENCODE_SCALE, vec3f(0.0), vec3f(65000.0));
   }
   let oct_g = clamp(deferred_oct_encode(smooth_normal), vec2f(-1.0), vec2f(1.0)) * 0.5 + vec2f(0.5);
@@ -3418,7 +3657,8 @@ fn deferred_sample_reflection(
   local_xy: vec2u,
   reverse_z: f32,
   target_normal: vec3f,
-  target_lobe: u32
+  target_lobe: u32,
+  target_alpha: f32
 ) -> vec4f {
   let work_dims = deferred_refl.layout_info.zw;
   if (work_dims.x == 0u || work_dims.y == 0u) {
@@ -3443,28 +3683,35 @@ fn deferred_sample_reflection(
       }
       let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
       let n_dot = dot(sssr_work_normal(ws), target_normal);
-      if (n_dot < 0.75) {
-        continue;
-      }
-      if (rel_z < fb_rel && rel_z < 0.25) {
+      let single_spec_up = (settings.source_payload.x & 64u) == 0u;
+      let fb_min_ndot = select(0.75, 0.30, single_spec_up);
+      let fb_max_rel = select(0.28, 0.44, single_spec_up && n_dot > 0.95);
+      if (n_dot >= fb_min_ndot && rel_z < fb_rel && rel_z < fb_max_rel) {
         fb_rel = rel_z;
         fb_val = vec4f(wg_refl_rad[slot]);
       }
-      if (rel_z > 0.08) {
+      let min_ndot = select(0.75, 0.52, single_spec_up);
+      if (n_dot < min_ndot) {
+        continue;
+      }
+      let max_rel_z = select(0.08, select(0.15, 0.42, n_dot > 0.95), single_spec_up);
+      if (rel_z > max_rel_z) {
         continue;
       }
       let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
       let nd2 = n_dot * n_dot;
       let nd4 = nd2 * nd2;
-      let rz25 = rel_z * 25.0;
-      let w = sw_t * (1.0 / (1.0 + rz25 * rz25)) * (nd4 * nd4);
+      let rz_s = rel_z * select(25.0, select(16.0, 3.5, n_dot > 0.95), single_spec_up);
+      let w_edge = select(1.0, smoothstep(0.52, 0.74, n_dot) * (1.0 - smoothstep(max_rel_z * 0.72, max_rel_z, rel_z)), single_spec_up);
+      let w_rough = select(1.0, 1.0 / (1.0 + abs(sssr_work_alpha(ws) - target_alpha) * 16.0), single_spec_up);
+      let w = sw_t * w_edge * w_rough * (1.0 / (1.0 + rz_s * rz_s)) * (nd4 * nd4);
       accum += vec4f(wg_refl_rad[slot]) * w;
       wsum += w;
     }
     if (wsum > 1.0e-5) {
       return accum / wsum;
     }
-    if (fb_rel < 0.25) {
+    if (fb_rel < 0.44) {
       return fb_val;
     }
     return vec4f(0.0);
@@ -3504,7 +3751,50 @@ fn deferred_sample_reflection(
     return accum / wsum;
   }
   return vec4f(0.0);
+}${
+      hasCoatSssr
+        ? `
+
+fn deferred_sample_coat_base_lds(
+  local_xy: vec2u,
+  reverse_z: f32,
+  target_normal: vec3f,
+  base_roughness: f32,
+  coat_gather: vec4f
+) -> vec4f {
+  if (max(deferred_refl.layout_info.y, 1u) != 2u) {
+    return coat_gather;
+  }
+  let refl_tag = (deferred_refl.layout_info.x >> 16u) & 0xfffu;
+  let center = clamp(vec2i((local_xy + vec2u(1u)) >> vec2u(1u)), vec2i(1), vec2i(4));
+  var wide_acc = vec4f(0.0);
+  var wide_w = 0.0;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let slot = u32(center.y + dy) * 6u + u32(center.x + dx);
+      let ws = wg_refl_ws[slot];
+      if (!sssr_work_eligible_tagged(ws, refl_tag) || sssr_work_lobe(ws) != 1u || !(ws.z > 0.0)) {
+        continue;
+      }
+      let n_dot = dot(sssr_work_normal(ws), target_normal);
+      let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
+      let max_rel = select(0.18, 0.44, n_dot > 0.95);
+      if (n_dot < 0.60 || rel_z > max_rel) {
+        continue;
+      }
+      let k_sp = select(select(0.35, 0.65, dx == 0 || dy == 0), 1.0, dx == 0 && dy == 0);
+      let w = k_sp * (n_dot * n_dot) / (1.0 + rel_z * 8.0);
+      wide_acc += vec4f(wg_refl_rad[slot]) * w;
+      wide_w += w;
+    }
+  }
+  if (wide_w > 1.0e-5) {
+    return mix(coat_gather, wide_acc / wide_w, smoothstep(0.14, 0.48, base_roughness));
+  }
+  return coat_gather;
 }`
+        : ""
+    }`
     : ""
 }
 @group(0) @binding(7) var local_direct_in: texture_2d<f32>;
@@ -3582,8 +3872,10 @@ fn deferred_upsample_half_gi(
     let m4 = unpack4x8unorm(h_meta.x);
     let hn = deferred_oct_decode(m4.xy * 2.0 - vec2f(1.0));
     let nd = saturate(dot(geometry_normal, hn));
+    let single_spec_gi = (settings.source_payload.x & 64u) == 0u;
+    let tier3_rel = select(0.30, 0.45, single_spec_gi && nd > 0.95);
     var tier = 0u;
-    if (rel_z < 0.30 && nd > 0.35) {
+    if (rel_z < tier3_rel && nd > 0.35) {
       tier = 3u;
     } else if (rel_z < 0.15 && nd > 0.10) {
       tier = 2u;
@@ -3598,7 +3890,7 @@ fn deferred_upsample_half_gi(
     }
     let nd2 = nd * nd;
     let nw = nd2 * nd2;
-    let rz18 = rel_z * 18.0;
+    let rz18 = rel_z * select(18.0, 5.0, single_spec_gi && nd > 0.95);
     let dw = 1.0 / (1.0 + rz18 * rz18);
     let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
     let w = bw * dw * nw;
@@ -4025,32 +4317,50 @@ fn main(
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);
     }
 
+    let single_spec = (settings.source_payload.x & 64u) == 0u;
     let gi_spec_conf = smoothstep(0.25, 0.70, saturate(half_gi.conf_reactive.x));
     let gi_spec_raw_vis = saturate(gi_sky) * select(1.0, gi_spec_conf, gi_valid > 0.0);
     // Smoothly ramp GI specular occlusion and local SH-L1 specular with gi_fade so cold-start
     // activation crossfades cleanly from IBL to converged GI without a single-frame dark drop.
     let gi_spec_vis = mix(1.0, smoothstep(0.20, 0.55, gi_spec_raw_vis) * gi_spec_raw_vis, gi_fade);
-    let base_spec_occ = select(
-      gi_spec_vis,
-      saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * (mat_roughness * mat_roughness) - 1.0)) - 1.0 + gi_spec_vis),
-      gi_valid > 0.0
-    );
-    var environment_radiance = vec3f(0.0);
-    if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
-      environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
-    }
-    radiance = environment_radiance * gi_far_sky;
-    if (gi_far_fade < 0.9999) {
-      if (gi_valid <= 0.0) {
-        radiance = mix(environment_radiance * gi_spec_vis, environment_radiance * gi_far_sky, gi_far_fade);
-      } else if (base_spec_occ < 0.999) {
-        let raw_local_spec = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
-        let local_spec = mix(raw_local_spec, gi_diffuse_rgb, mat_roughness * mat_roughness);
-        radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance * gi_far_sky, gi_far_fade);
+    if (single_spec) {
+      // M4 C2 (2026-12-11): active GI probe is the single non-SSSR specInd owner (screen probes already
+      // evaluate physical sky on escaped rays); deletes indoor sky-IBL base_spec_occ / gi_far_fade double-mixing
+      // and deletes mix(raw_local_spec, gi_diffuse_rgb, r^2) diffuse-masquerading-as-specular.
+      let gi_has_spec = gi_active && gi_valid > 1.0e-4;
+      if (gi_has_spec) {
+        radiance = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+        if (gi_fade < 0.9999) {
+          let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+          radiance = mix(env_rad, radiance, gi_fade);
+        }
+      } else {
+        let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+        radiance = env_rad * select(1.0, gi_spec_vis, gi_active);
       }
-    }
-    if (gi_fade < 0.9999) {
-      radiance = mix(environment_radiance, radiance, gi_fade);
+    } else {
+      let base_spec_occ = select(
+        gi_spec_vis,
+        saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * (mat_roughness * mat_roughness) - 1.0)) - 1.0 + gi_spec_vis),
+        gi_valid > 0.0
+      );
+      var environment_radiance = vec3f(0.0);
+      if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
+        environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+      }
+      radiance = environment_radiance * gi_far_sky;
+      if (gi_far_fade < 0.9999) {
+        if (gi_valid <= 0.0) {
+          radiance = mix(environment_radiance * gi_spec_vis, environment_radiance * gi_far_sky, gi_far_fade);
+        } else if (base_spec_occ < 0.999) {
+          let raw_local_spec = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+          let local_spec = mix(raw_local_spec, gi_diffuse_rgb, mat_roughness * mat_roughness);
+          radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance * gi_far_sky, gi_far_fade);
+        }
+      }
+      if (gi_fade < 0.9999) {
+        radiance = mix(environment_radiance, radiance, gi_fade);
+      }
     }`
         : `var diffuse_direction = normal;
     ${
@@ -4102,26 +4412,41 @@ fn main(
         let coat_refl = reflect(-direction, coat_normal);
         ${
           gi
-            ? `let coat_spec_occ = select(
-          gi_spec_vis,
-          saturate(pow(saturate(coat_n_dot_v) + gi_spec_vis, exp2(-16.0 * (coat_roughness * coat_roughness) - 1.0)) - 1.0 + gi_spec_vis),
-          gi_valid > 0.0
-        );
-        var coat_env = vec3f(0.0);
-        if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || coat_spec_occ > 1.0e-4) {
-          coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
-        }
-        var coat_rad = coat_env * gi_far_sky;
-        if (gi_far_fade < 0.9999) {
-          if (gi_valid <= 0.0) {
-            coat_rad = mix(coat_env * gi_spec_vis, coat_env * gi_far_sky, gi_far_fade);
-          } else if (coat_spec_occ < 0.999) {
-            let coat_local = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
-            coat_rad = mix(mix(coat_local, coat_env, coat_spec_occ), coat_env * gi_far_sky, gi_far_fade);
+            ? `var coat_rad = vec3f(0.0);
+        if (single_spec) {
+          let gi_has_coat_spec = gi_active && gi_valid > 1.0e-4;
+          if (gi_has_coat_spec) {
+            coat_rad = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+            if (gi_fade < 0.9999) {
+              let coat_env_cf = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
+              coat_rad = mix(coat_env_cf, coat_rad, gi_fade);
+            }
+          } else {
+            let coat_env_fb = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
+            coat_rad = coat_env_fb * select(1.0, gi_spec_vis, gi_active);
           }
-        }
-        if (gi_fade < 0.9999) {
-          coat_rad = mix(coat_env, coat_rad, gi_fade);
+        } else {
+          let coat_spec_occ = select(
+            gi_spec_vis,
+            saturate(pow(saturate(coat_n_dot_v) + gi_spec_vis, exp2(-16.0 * (coat_roughness * coat_roughness) - 1.0)) - 1.0 + gi_spec_vis),
+            gi_valid > 0.0
+          );
+          var coat_env = vec3f(0.0);
+          if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || coat_spec_occ > 1.0e-4) {
+            coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
+          }
+          coat_rad = coat_env * gi_far_sky;
+          if (gi_far_fade < 0.9999) {
+            if (gi_valid <= 0.0) {
+              coat_rad = mix(coat_env * gi_spec_vis, coat_env * gi_far_sky, gi_far_fade);
+            } else if (coat_spec_occ < 0.999) {
+              let coat_local = vec3f(half_gi.spec_sky.rgb) * HALF_GI_DECODE_SCALE;
+              coat_rad = mix(mix(coat_local, coat_env, coat_spec_occ), coat_env * gi_far_sky, gi_far_fade);
+            }
+          }
+          if (gi_fade < 0.9999) {
+            coat_rad = mix(coat_env, coat_rad, gi_fade);
+          }
         }
         coat_rad_packed = deferred_pack_rgb9e5(coat_rad);`
             : `coat_rad_packed = deferred_pack_rgb9e5(sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness));`
@@ -4201,8 +4526,9 @@ fn main(
       let select_base = !select_coat && base_alpha < max_alpha && lighting_mode != 7u;
       if (select_coat || select_base) {
         let target_n = select(normal, af_coat_n, select_coat);
-        let gather = deferred_sample_reflection(pixel, local_id.xy, reverse_z, target_n, select(0u, 1u, select_coat));
-        let route_w = sssr_roughness_weight(select(base_alpha, coat_alpha, select_coat), max_alpha) * refl_strength;
+        let target_a = select(base_alpha, coat_alpha, select_coat);
+        let gather = deferred_sample_reflection(pixel, local_id.xy, reverse_z, target_n, select(0u, 1u, select_coat), target_a);
+        let route_w = sssr_roughness_weight(target_a, max_alpha) * refl_strength;
         let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
         let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
         let eff_conf = saturate(gather.a) * route_w;
@@ -4211,6 +4537,20 @@ fn main(
         let keep = 1.0 - eff_conf;
         if (select_coat) {
           coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);
+          ${
+            hasCoatSssr
+              ? `if ((settings.source_payload.x & 64u) == 0u && lighting_mode != 7u && mat_roughness < 0.72) {
+            let coalign = saturate((dot(normal, af_coat_n) - 0.82) * (1.0 / 0.14));
+            let base_coat_w = (1.0 - smoothstep(0.36, 0.72, mat_roughness)) * refl_strength * coalign;
+            if (base_coat_w > 1.0e-3) {
+              let base_gather = deferred_sample_coat_base_lds(local_id.xy, reverse_z, normal, mat_roughness, gather);
+              let base_refl_709 = max(eengine_linear_rec2020_to_rec709(base_gather.rgb) * inv_exp, vec3f(0.0));
+              let base_keep = 1.0 - saturate(base_gather.a) * base_coat_w;
+              radiance = radiance * base_keep + base_refl_709 * base_coat_w;
+            }
+          }`
+              : ""
+          }
         } else {
           radiance = radiance * keep + refl_709 * route_w;
         }

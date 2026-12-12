@@ -151,6 +151,10 @@ test("Pass 2A & 2B: Split MRT LocalLight early-out and Option A inline 4-tap bil
   assert.match(halfGiWgsl, /out_half_diff/);
   assert.match(halfGiWgsl, /out_half_spec/);
   assert.match(halfGiWgsl, /out_half_meta/);
+  assert.match(halfGiWgsl, /var deferred_rt1: texture_2d<f32>;/);
+  assert.match(halfGiWgsl, /var gi_oct_filtered: texture_2d<f32>;/);
+  assert.match(halfGiWgsl, /half_gi_sample_oct_cone\(/);
+  assert.match(halfGiWgsl, /let dom_f = \(1\.0 - rep_a\)/);
 
   const envWgsl = opaqueDeferredEnvGiWgsl(deferredProfile, NATIVE_GI_DIFFUSE_WGSL);
   assert.match(envWgsl, /var deferred_rt0: texture_2d<f32>;/);

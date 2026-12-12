@@ -295,7 +295,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
       hit.steps = steps;
       return hit;
     }
-    let radius = select(GI_WORLD_TRACE_COARSE_RADIUS, min(GI_WORLD_TRACE_FINE_RADIUS, fineMaxT), fine);
+    let radius = select(GI_WORLD_TRACE_COARSE_RADIUS, min(GI_WORLD_TRACE_COARSE_RADIUS, fineMaxT), fine);
     if t >= radius {
       if fine {
         fine = false;

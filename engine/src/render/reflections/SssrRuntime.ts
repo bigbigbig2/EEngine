@@ -194,11 +194,12 @@ function traceStageFor(profile: OpticalProfile): Stage {
 }
 
 /**
- * Wave 3 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes).
+ * Wave 3 / M4 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes).
  * Reads Split Unified MRT (`RT1/RT2/RT3`) + `UnifiedDepthPyramid` + shared `PrevLitHistory`,
- * uses 1-tap Hillaire Aerial + 1-tap Froxel Fog LUTs, inline GI `octFiltered` for rough misses
- * (`r >= 0.15`), and a 4x2 subtile HW-trilinear `r8unorm` 3D SDF mirror-miss queue (`r < 0.30`),
- * feeding Pass 2B inline 4-tap bilateral upsample (Option A, zero `reflection_receivers`, zero HDR copy).
+ * uses 1-tap Hillaire Aerial + 1-tap Froxel Fog LUTs, inline GI `octFiltered` directional probe radiance,
+ * and a 1x1 work-pixel HW-trilinear `r8unorm` 3D World-SDF fallback queue across the entire active SSSR
+ * roughness range (`r < sssrMaxRoughness = 0.35`, prioritizing on-screen `PrevLitHistory` reprojection before
+ * cone-footprint-filtered SurfaceCache lookup), feeding Pass 2B inline 4-tap bilateral upsample (Option A).
  */
 export class SssrRuntime {
   private readonly groups = new GpuBindGroupCache(128);
@@ -942,10 +943,12 @@ export class SssrRuntime {
       set.capacity.workWidth >= 16 &&
       !captureAmortizationOff("sssr.checkerboard");
     const forceClearIneligible = Boolean(input.capture || input.diagnostic);
+    const revertReflHitLighting = captureAmortizationOff("revert.refl-hit-lighting");
     const packedWorkFlags =
       ((hasFog ? 1 : 0) |
         (useCheckerboard ? 2 : 0) |
         (forceClearIneligible ? 4 : 0) |
+        (revertReflHitLighting ? 8 : 0) |
         ((pending.frameTag & 0xfff) << 8) |
         ((pending.prevFrameTag & 0xfff) << 20)) >>>
       0;
@@ -1313,7 +1316,10 @@ export class SssrRuntime {
           { binding: 2, resource: { buffer: input.currentExposure, size: 4 } },
           { binding: 3, resource: { buffer: set.uniform } },
           { binding: 4, resource: this.view(set.raw) },
-          { binding: 5, resource: this.view(set.rayLength) }
+          { binding: 5, resource: this.view(set.rayLength) },
+          { binding: 6, resource: input.prevLit.hdrView },
+          { binding: 7, resource: input.prevLit.depthView },
+          { binding: 8, resource: this.linearSampler }
         ]
       });
       tracePass.setPipeline(mirrorPipe);
