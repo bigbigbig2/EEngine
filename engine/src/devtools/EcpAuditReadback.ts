@@ -29,6 +29,7 @@ import { captureTapRecord, captureTapState } from "./CaptureTaps.js";
 export type EcpAovChannel =
   | "linear_hdr"
   | "pre_taa_hdr"
+  | "post_taa_hdr"
   | "pre_taa_hdr_legacy"
   | "albedo"
   | "normal"
@@ -81,6 +82,7 @@ const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
 export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "linear_hdr",
   "pre_taa_hdr",
+  "post_taa_hdr",
   "pre_taa_hdr_legacy",
   "albedo",
   "normal",
@@ -146,6 +148,7 @@ const TERM = (channel: EcpAovChannel, what: string): EcpProductDescriptor =>
 export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescriptor>> = Object.freeze({
   linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
   pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.input: in-pass copy of the NativeTaa / Native TSR colour input (the real reconstruction input, jittered, after environment / OIT)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.input and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "internal", alteredWorkload: true, note: "plan V2 §2.2 step 3 (A2): replaces the post-frame read of a recycled frame-graph transient (kept as pre_taa_hdr_legacy for the negative control). Armed tap = one copyTextureToTexture per frame, no shader change" }),
+  post_taa_hdr: D({ channel: "post_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.output: in-pass copy of the NativeTaa / Native TSR reconstructed linear HDR output before SeparateTranslucency, Bloom, tone-mapping, and SurfacePresentPass RCAS", components: "rgb, a=lock confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.output and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "output", alteredWorkload: true, note: "TSR-a1 (a0): isolates pure temporal reconstruction output from downstream SeparateTranslucency, Bloom, and Present RCAS. Armed tap = one copyTextureToTexture per frame, zero shader change" }),
   pre_taa_hdr_legacy: D({ channel: "pre_taa_hdr_legacy", owner: "temporal", producer: "NativeTaa lastInputTex read after submit (frame-graph transient, recycled)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "content is whatever reused the slot; negative control only, never evidence", resolution: "internal", alteredWorkload: false }),
   albedo: D({ channel: "albedo", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709 reflectance", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   normal: D({ channel: "normal", owner: "native-surface", producer: GBUF, components: "xyz shading normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
@@ -1576,6 +1579,39 @@ export class EcpAuditReadback {
         }
         const r = await runHdrLike(record.texture, 0, "linear-rec709-cdm2", 3, false, "taa.input tap texture missing");
         return { ...r, probe: { source: "capture-tap taa.input", taaFrame: record.ownerFrame, commitSerial: record.commitSerial, sourceLabel: record.sourceLabel, grid: [record.width, record.height], tap: captureTapState() } };
+      }
+      case "post_taa_hdr": {
+        const { record, reason } = captureTapRecord("taa.output");
+        if (!record) {
+          return { channel: ch, available: false, reason: reason ?? "taa.output tap unavailable" };
+        }
+        const committed = audit.seed.jitterDelta?.frameIndex ?? null;
+        if (committed === null || record.ownerFrame !== committed) {
+          return {
+            channel: ch,
+            available: false,
+            reason: `stale taa.output tap: tap frame ${record.ownerFrame}, committed TAA frame ${committed}`
+          };
+        }
+        const r = await runHdrLike(
+          record.texture,
+          0,
+          "linear-rec709-cdm2",
+          3,
+          false,
+          "taa.output tap texture missing"
+        );
+        return {
+          ...r,
+          probe: {
+            source: "capture-tap taa.output",
+            taaFrame: record.ownerFrame,
+            commitSerial: record.commitSerial,
+            sourceLabel: record.sourceLabel,
+            grid: [record.width, record.height],
+            tap: captureTapState()
+          }
+        };
       }
       case "pre_taa_hdr_legacy":
         return runHdrLike(

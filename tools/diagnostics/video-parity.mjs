@@ -7,8 +7,8 @@
 //
 // Usage:
 //   node tools/diagnostics/video-parity.mjs [--case pg-seed-gi-lab] [--poses a,b] [--frames 36] [--fps 60]
-//        [--render-scale 1.0|0.77|0.67|0.50] [--dynamics all|off|box|shutter|lights] [--t2-samples 24]
-//        [--cycles-every 0] [--metrics-only <video-dir>]
+//        [--render-scale 1.0|0.77|0.67|0.58|0.50] [--dynamics all|off|box|shutter|lights] [--t2-samples 32]
+//        [--domain display|taa-output] [--cycles-every 0] [--metrics-only <video-dir>]
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -33,7 +33,8 @@ export function parseVideoArgs(argv) {
     fps: 60,
     renderScale: 1.0,
     dynamics: "all", // "all" | "off" | "box" | "shutter" | "lights"
-    t2Samples: 24,
+    t2Samples: 32, // integer multiple of Halton periods (8 / 16 / 32) to eliminate fractional-phase bias
+    domain: "display", // "display" (linear_hdr) | "taa-output" (CaptureTaps taa.output -> post_taa_hdr)
     warmFrames: 240,
     cyclesEvery: 0,
     metricsOnly: null
@@ -47,6 +48,11 @@ export function parseVideoArgs(argv) {
     else if (a === "--render-scale") o.renderScale = Number(argv[++i]);
     else if (a === "--dynamics") o.dynamics = argv[++i];
     else if (a === "--t2-samples") o.t2Samples = Math.max(4, Number(argv[++i]));
+    else if (a === "--domain") {
+      const dom = argv[++i];
+      if (dom !== "display" && dom !== "taa-output") throw new Error(`unknown --domain ${dom} (expected display|taa-output)`);
+      o.domain = dom;
+    }
     else if (a === "--warm-frames") o.warmFrames = Math.max(16, Number(argv[++i]));
     else if (a === "--cycles-every") o.cyclesEvery = Math.max(0, Number(argv[++i]));
     else if (a === "--metrics-only") o.metricsOnly = resolve(argv[++i]);
@@ -200,11 +206,16 @@ async function main() {
     const cam0 = evaluateCameraTrajectory(keyframes, 0, args.frames);
     await adapter.setPose(session, cam0);
     await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+    const liveHdrChannel = args.domain === "taa-output" ? "post_taa_hdr" : "linear_hdr";
     await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
+    if (args.domain === "taa-output") {
+      const st = await session.ecp("visual", "set_capture_taps", { taps: ["taa.output"] });
+      if (!st.armed) throw new Error("video-parity: taa.output tap could not be armed");
+    }
     await adapter.step(session, args.warmFrames, 0); // converge GI & history at t = 0 without advancing dynamic clock
     const display = await lockSharedDisplayTransform(session);
 
-    log("pass1-live", { out: outRoot, frames: args.frames, fps: args.fps, renderScale: args.renderScale, dynamics: dynamicsPatch });
+    log("pass1-live", { out: outRoot, frames: args.frames, fps: args.fps, renderScale: args.renderScale, domain: args.domain, dynamics: dynamicsPatch });
     const liveSeq = [];
     let outW = 0, outH = 0, internalW = 0, internalH = 0;
     for (let f = 0; f < args.frames; f++) {
@@ -213,12 +224,14 @@ async function main() {
         globalThis[hook].setCamera(pos, tgt, cut);
       }, { hook: caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab", pos: cam.position, tgt: cam.target, cut: false });
       await adapter.step(session, 1, dt);
-      const ch = await captureChannels(session, ["linear_hdr", "depth_linear", "velocity"], { float32: false });
-      outW = ch.linear_hdr.width;
-      outH = ch.linear_hdr.height;
+      const ch = await captureChannels(session, [liveHdrChannel, "depth_linear", "velocity"], { float32: false });
+      const liveHdr = ch[liveHdrChannel];
+      if (!liveHdr?.available) throw new Error(`video-parity: channel ${liveHdrChannel} unavailable (${liveHdr?.reason ?? "unknown"})`);
+      outW = liveHdr.width;
+      outH = liveHdr.height;
       internalW = ch.depth_linear.width;
       internalH = ch.depth_linear.height;
-      const hdr = pick(ch.linear_hdr, [0, 1, 2]);
+      const hdr = pick(liveHdr, [0, 1, 2]);
       const dist = resamplePlane(pick(ch.depth_linear, [0]), internalW, internalH, outW, outH, 1);
       const velocity = ch.velocity?.available
         ? resamplePlane(pick(ch.velocity, [0, 1]), ch.velocity.width, ch.velocity.height, outW, outH, 2, {
@@ -228,6 +241,9 @@ async function main() {
       const tag = String(f).padStart(3, "0");
       writeFileSync(join(framesDir, `f${tag}_engine.png`), encodePng(outW, outH, display.apply(hdr, outW, outH)));
       liveSeq.push({ frame: f, hdr, dist, velocity });
+    }
+    if (args.domain === "taa-output") {
+      await session.ecp("visual", "clear_capture_taps", {});
     }
     const liveShimmer = detectMotionShimmer({ width: outW, height: outH, frames: liveSeq });
 
@@ -311,6 +327,7 @@ async function main() {
       fps: args.fps,
       frames: args.frames,
       renderScale: args.renderScale,
+      domain: args.domain,
       outputResolution: [outW, outH],
       internalResolution: [internalW, internalH],
       t2Samples: args.t2Samples,

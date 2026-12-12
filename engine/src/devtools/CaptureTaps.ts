@@ -15,7 +15,7 @@
 // drops it on abort. Readers get only committed records, each stamped with a monotonic commit serial.
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
-export const CAPTURE_TAP_IDS = Object.freeze(["taa.input"] as const);
+export const CAPTURE_TAP_IDS = Object.freeze(["taa.input", "taa.output"] as const);
 export type CaptureTapId = (typeof CAPTURE_TAP_IDS)[number];
 
 export interface CaptureTapRecord {
@@ -25,7 +25,7 @@ export interface CaptureTapRecord {
   readonly height: number;
   readonly format: GPUTextureFormat;
   readonly sourceLabel: string;
-  /** Owner frame index the copy belongs to (NativeTaa frameIndex for taa.input). */
+  /** Owner frame index the copy belongs to (NativeTaa frameIndex for taa.input / taa.output). */
   readonly ownerFrame: number;
   /** Monotonic serial of the commit that published this record. */
   readonly commitSerial: number;

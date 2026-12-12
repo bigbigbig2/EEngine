@@ -3,6 +3,7 @@
 // noise does not dominate: per-channel x/(1+x) after an exposure that maps the reference median to 0.18.
 import { connectedComponents, distanceTransform, percentile } from "../lib/raster.mjs";
 import { luminance } from "./numeric.mjs";
+export { applySyntheticUnsharpHalo, measureSlantedEdgeIso12233 } from "../../../engine/tests/oracle/lib/tsr-slanted-edge-metrics.mjs";
 
 export const TEMPORAL_DEFAULTS = Object.freeze({
   lumaThreshold: 0.35, // |log2| of tonemapped luminance ratio (~27 %)

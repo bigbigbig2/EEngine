@@ -2018,6 +2018,15 @@ export class NativeTaaRuntime {
             Math.ceil(data.input.height / 8)
           );
           compute.end();
+          if (captureTapArmed("taa.output")) {
+            const outRes = resources.get(writtenHistory) as GPUTexture & { gpu_texture?: GPUTexture };
+            recordCaptureTap(
+              command,
+              "taa.output",
+              outRes?.gpu_texture ?? outRes ?? null,
+              runtime.pending?.frameIndex ?? -1
+            );
+          }
 
           if (data.input.inlineClassify && data.seedRef !== undefined) {
             data.seedRef.owner.acceptInlineClassification(command, data.seedRef.owner.frame);
@@ -2229,6 +2238,15 @@ export class NativeTaaRuntime {
           Math.ceil(outputHeight / 8)
         );
         compute.end();
+        if (captureTapArmed("taa.output")) {
+          const outRes = resources.get(writtenHistory) as GPUTexture & { gpu_texture?: GPUTexture };
+          recordCaptureTap(
+            command,
+            "taa.output",
+            outRes?.gpu_texture ?? outRes ?? null,
+            runtime.pending?.frameIndex ?? -1
+          );
+        }
       }
     );
 
@@ -2271,11 +2289,11 @@ export class NativeTaaRuntime {
     this.lastFence = fence;
     this.pending = null;
     this.checkpoint = null;
-    commitCaptureTaps(["taa.input"]);
+    commitCaptureTaps(["taa.input", "taa.output"]);
   }
 
   abort(): void {
-    abortCaptureTaps(["taa.input"]);
+    abortCaptureTaps(["taa.input", "taa.output"]);
     if (this.checkpoint === null) {
       this.pending = null;
       return;

@@ -1019,6 +1019,24 @@ entry: "runPineMaterialGpu",
       "Six frozen 1080p 256-frame dynamic families, bounded GPU metrics and 8phase history, HDR/display/peak/energy/trail/settling."
   }),
   Object.freeze({
+    name: "final-pixel-tsr-baseline-matrix",
+    file: "engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    entry: "runFinalPixelTsrBaselineMatrixGpuOracle",
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 1800000,
+    description:
+      "TSR-a1 multi-scale 3-arm baseline (1.0x NativeTaa, 0.67x NativeTSR, 0.67x 14-Pass FSR3 unsharpened) across 7 analytic families (same-owner disocclusion, 0.35 px/f creep, subpixel wires, ISO 12233 slanted-edge MTF50 + Overshoot) + 4 negative controls."
+  }),
+  Object.freeze({
+    name: "final-pixel-tsr-v2-parity-matrix",
+    file: "engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    entry: "runFinalPixelTsrParityMatrixGpuOracle",
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 2400000,
+    description:
+      "TSR-a2 strict parity gate: 0.67x and 0.58x 3-Pass Native TSR v2 must match or beat 14-Pass FSR3 across all 7 analytic families with <=0.5% signed energy bias and <=3% slanted-edge overshoot."
+  }),
+  Object.freeze({
     name: "native-temporal-identity",
     file: "engine/tests/oracle/native-temporal-identity-gpu.mjs",
     entry: "runNativeTemporalIdentityGpuOracle",

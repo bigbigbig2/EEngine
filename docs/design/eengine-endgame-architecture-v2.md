@@ -15,13 +15,41 @@ verifies:
     - engine/src/shaders/gi/gi_surface_cache.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
     - engine/src/gpu/FinalPixelAbi.ts
+    - engine/src/render/RenderTargets.ts
+    - engine/src/render/TemporalJitterController.ts
+    - engine/src/render/RendererConfig.ts
+    - engine/src/render/temporal/NativeTaaRuntime.ts
+    - engine/src/render/surface/NativeTransparency.ts
+    - engine/src/render/surface/SurfacePresentPass.ts
+    - engine/src/render/passes/fsr3/Fsr3LumaInstabilityPass.ts
+    - engine/src/render/passes/fsr3/Fsr3PrepareReactivityPass.ts
+    - engine/src/render/passes/fsr3/Fsr3AccumulateShader.ts
+    - engine/src/devtools/CaptureTaps.ts
+    - engine/src/devtools/EcpAuditReadback.ts
+    - engine/src/devtools/NativeScopeCatalog.ts
+    - engine/tests/oracle/lib/tsr-slanted-edge-metrics.mjs
+    - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs
+    - engine/tests/contract/tsr-v2-multiscale-oracle.test.mjs
+    - tools/gpu-oracle/registry.mjs
     - tools/diagnostics/component-ledger.py
     - tools/diagnostics/lib/roofline-model.mjs
+    - tools/diagnostics/video-parity.mjs
+    - tools/diagnostics/video-metrics.py
+    - tools/diagnostics/dynamic-t1.mjs
+    - tools/audit/shader-isa-audit.mjs
   symbols:
     - engine/src/render/gi/GiSceneLease.ts#GiSceneGeneration
     - engine/src/render/gi/GiDynamicClassifier.ts#giPackDirtyBoxes
     - engine/src/render/gi/GlobalIlluminationSettings.ts#giEffectiveSssrSettings
+    - engine/src/render/RenderTargets.ts#setDepthHistoryEnabled
+    - engine/src/gpu/FinalPixelAbi.ts#temporal_reproject_pixel
+    - engine/src/render/temporal/NativeTaaRuntime.ts#NATIVE_TSR_PREPARE_WGSL
     - engine/src/render/temporal/NativeTaaRuntime.ts#NATIVE_TSR_ACCUMULATE_WGSL
+    - engine/src/render/passes/fsr3/Fsr3LumaInstabilityPass.ts#compute_instability
+    - engine/src/render/passes/fsr3/Fsr3PrepareReactivityPass.ts#thin_feature_confidence
+    - tools/diagnostics/detectors/temporal.mjs#measureSlantedEdgeIso12233
+    - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrBaselineMatrixGpuOracle
+    - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrParityMatrixGpuOracle
     - engine/src/shaders/gi/gi_scene_query.ts#gi_query_top
     - engine/src/shaders/view_geometry_route.ts#finalize_hw_cull_bins
 ---
@@ -60,7 +88,7 @@ verifies:
 | [GPT6A](../research/gpt6a.md) | 哈希删除、UNKNOWN、权重截断、关闭态与流送 | 撤回 68 bit 装入 8 B 的布局及固定显存切分。未建模 Scope 与未归属时间分开；ContactAO 是 Cycles 独立 AOV |
 | [交叉审查](../research/gpt6av2.md) | 追踪跨模块错址、GI 失效覆盖、精确查询容量和计时归属 | M8 已进入当前主树。以实际 shader 和发布代际复核触发条件，影响量待测 |
 | [诊断专题](../research/2026-12-12-diagnostics-truth-and-roofline.md) | 速度、T2、完整性、参考校准和局部误差 | 自动账本已存在，需校正工作量与计时映射 |
-| [超分专题](../research/2026-12-12-temporal-upscaling.md) | 生产 Native TSR 与三层超分对照 | 历史计数上限不能直接当作独立样本数。R1–R8 的影响需分开测量 |
+| [超分专题](../research/2026-12-12-temporal-upscaling.md) | 3-Pass 有状态 Native TSR v2、仓内/MIT 机制优先移植与四级时域真值 | 核实生产超分为 2-Pass `NativeTaaRuntime`（非 14-Pass `Fsr3UpscalerRuntime`）；补齐 R9–R11 与 Q12 源码根因，否决动态分辨率、雾后 `RT0` 反照率解调及无 Tensor Core 的重型 UNet/MLP |
 | [天气专题](../research/2026-12-12-weather-and-environment.md) | 固定密度场的光传输对照、环境共源、天气空间场 | 屏幕命中可以继承主表面云影。世界命中、逃逸和任意介质段仍需补齐 |
 
 ## 2. 一帧的数据流与所有权
@@ -221,15 +249,67 @@ flowchart TD
 
 ## 7. C5 · 时域、事件与重建
 
-`FrameProgramLowering.ts:2906` 的 native/upscale 都调用 `NativeTaaRuntime`。低于原生分辨率进入 Prepare 和 Accumulate 两遍。独立 FSR3 实现作为对照。`TemporalFabric` 发布抖动和版本，效果保留各自的历史、矩与拒绝原因。所有 consumer 以实际像素域、jitter、pre-exposure、view ID 和提交 serial 匹配；静态、刚体、WPO、天空、地被、impostor、独立透明分别有 validity。
+### 7.1 现役生产路径与源码根因
 
-统一约定为 `m_j=uv_cur−uv_prev`，`m=m_j−(Jcur/Scur−Jprev/Sprev)`，`uv_history=uv_cur_unjittered−m`。`J` 是按 raster 方向表达的抖动像素，`S` 是对应内部分辨率。输出像素速度为 `m·Sout`。匹配几何身份时使用该产品所在的抖动网格。分辨率切换无有效映射时清对应历史，空图、越界与零速度编码分开。
+**生产路由事实。** `FrameProgramLowering.ts:2906` 将 `temporalPolicy === "native"`（`1.0×` 单趟 `NATIVE_TAA_WGSL`）与 `"upscale"`（`<1.0×` 两遍 `NATIVE_TSR_PREPARE_WGSL` `:703` + `NATIVE_TSR_ACCUMULATE_WGSL` `:1004`）统一路由至 `NativeTaaRuntime.ts`；`render/passes/fsr3/Fsr3UpscalerRuntime.ts`（14-Pass AMD FSR 3.1.4 MIT 移植）在生产代码零实例化，仅作验证侧独立对照（`T-SR2`）。`TemporalFabric` 发布抖动和代际，所有 consumer 以实际像素域、jitter、pre-exposure、view ID 和提交 serial 匹配；静态、刚体、WPO、天空、地被、impostor、OIT 与独立透明分别维护 validity。统一速度约定为 `m_j=uv_cur−uv_prev`，`m=m_j−(Jcur/Scur−Jprev/Sprev)`，`uv_history=uv_cur_unjittered−m`，输出网格像素速度为 `m·Sout`；分辨率切换无有效映射时清空对应历史，空图、越界与零速度编码分开。
 
-镜面保留 surface 和 virtual 两类候选。`sssr_temporal.ts:441` 依赖接收面运动和命中距离，固定相机下被反射物移动仍可改变结果。精确几何命中保留对方实例、上一姿态和局部位置，平面镜用反射变换求虚像，曲率候选仅作为局部近轴近似。跨实例共面复用必须通过平面、材质、遮挡及两端身份校验。将反射主导度、命中可靠性和光照事件送至 TSR，避免将镜像速度套给整块底色。透明 OIT 和独立透明分别测入历史与独立重建的成本。
+| 代号 | 定位源码（`b3995616`） | 物理与画面后果 |
+|---|---|---|
+| R1/R2/R3 运动锁崩塌与邻域硬截顶 | `NativeTaaRuntime.ts:649-694, 1251-1287, 1299` | `static_lock` 用 `1 − smoothstep(0.02, 0.25, motion_speed_px)`，速度一过 `0.25` 输出 px/帧即归零：历史被拉回 `3×3` 低分 `box9`（`0.67×` 下跨 `~4.5×4.5` 输出 px），累积上限从 `64` 砍至 `14→4.5→3.5`，且输出 RGB 被 `rgb9_max` 硬截顶，当帧抖动未踩中的 `1 px` 细线与亚像素高光在慢移中周期性断裂闪烁 |
+| R12 极端 HDR 高光 `0.9990` 提前截顶 | `NativeTaaRuntime.ts:117, 618, 694, 1226, 1299` | `karis_untonemap`（`:117`）原本支持完整 FP16 上限 `65503.0 / 65504.0`，但 `1.0×` 与 `<1.0×` 出口硬写 `vec3f(0.9990)`（逆映射上限仅 `999.0`），在 `pre_exposure = 1.0` 或强太阳镜面反射（如 `family 4` `4096..8192` 峰值）下直接削掉 `75%–88%` 峰值能量 |
+| R10 同实例自遮挡失明 | `NativeTaaRuntime.ts:830, 913-969`；`FinalPixelAbi.ts:348, 353`；`RenderTargets.ts:70` | `inline_classify` 只比对 `previous_identity == curr_id`（`r32uint` 实例 ID），未绑上一帧深度；同一合并网格实例的前景柱遮挡/暴露后墙时 `curr_id == prev_id`，`disocclusion_activity == 0`。同时寄存器中已算出的 `result.expected_depth`（`-prev_view.z`）被丢弃，零拷贝 ping-pong `depthPrevious` 未启用 |
+| R11 亚像素距离权重被地板覆盖 | `NativeTaaRuntime.ts:1276-1277` | `sample_contrib = max(raw_contrib, mix(mix(0.20, 0.38, vel_pan), 0.48, vel_decay))` 在运动中强行抬高远离输出像素中心（偏移达 `1.06` 输出 px）的低分插值权重，破坏亚像素相位选择性并导致运动糊化 |
+| Q12 凹映射终端暗化与外圈振铃钳制 | `NativeTaaRuntime.ts:111-119, 1024, 1063-1078, 1298-1301` | 空间 `3×3` Lanczos2、5-tap Catmull-Rom 与时域 `mix` 全程在全局凹函数 `clean / (1 + max3(clean))` 域求值（Jensen 不等式 `E[f(X)] < f(E[X])` 叠加非对称裁剪，A2 实测同一静止帧 `taa.input` 比输出亮 `4.3%`）；`:1072-1077` 用跨越 `4×4` 的全部 5 个 tap 钳制 Catmull-Rom，未收紧到中心 `2×2` 纹素，保留负瓣暗边 |
+| R6/R8 负偏置不足、相数截断与预设耦合 | `FrameProgramLowering.ts:351, 1536, 3352-3359`；`TemporalJitterController.ts:53`；`RendererConfig.ts:65-72` | `0.67×` 下 `mipBias = log2(0.67) = -0.58`（缺超采样 `-1.0` 偏置，收敛态应至 `-1.58`）；Halton 相数原用 `Math.trunc` 得 `17`（`TSR-a0` 已改为 `Math.ceil` 取 `18`）；`"balanced"` 将 `renderScale: 0.67` 与粗糙几何 LOD（`sseThreshold: 1.5, motionSseScale: 2`）绑死；Present 单次色调域 RCAS（`0.55`，`SurfacePresentPass.ts:169`）默认仅在超分开启 |
+| R4/R9/R5 上游反应度、虚像与独立透明耦合 | `NativeTaaRuntime.ts:870, 1286`；`sssr_temporal.ts:441`；`NativeTransparency.ts:726` | 光泽表面固定高 `reactive` 抬高 `alpha` 下限（R4）；SSSR 尚未向 TSR 提供曲面/平面命中距离引导的虚像运动候选与反射主导度（R9）；OIT 已通过 `transparentReceiver` 进 TSR，而 `Separate Translucency` 在 TSR 后做去抖动双线性合成（Scope `370`），`<1.0×` 下缺时域超采样（R5） |
 
-**Q12 与 H31 待归因。** 灰度 `T(x)=x/(1+x)`，固定正权重、样本以概率 p 取 L，否则为零，逆变换后为 `pL/(1+L(1−p))`。这证明一个偏差机制。真实实现存在 `max3`、负核、裁剪与变化的 α。`PrevLitHistory.ts:106` 的 mip 重加权、`gi_screen_probe.ts:1239` 的 soft knee、`:1419` 的亮度上限、`:2308` 的最大 tap 处理与最终时域各自做单变量验证。屏幕 soft knee 本身渐近于 24，不能把同一条射线再按 24 计一次固定损失。当前 `GiSurfaceCache.ts:781` 的静止更新是 4 条反弹射线、默认窗口 8→20，区分每步射线数、有效方向数与历史容量。
+**Q12 与 H31 分离归因。** 灰度 `T(x)=x/(1+x)` 下样本以概率 `p` 取 `L`、否则为 `0` 时逆变换为 `pL/(1+L(1−p)) < pL`。除 TSR 自身的全局凹映射与 `0.9990` 截顶外，`PrevLitHistory.ts:106` 的 mip 重加权、`gi_screen_probe.ts:1239` 的 soft knee（渐近 `24`，不重复计固定损失）、`:1419` 亮度上限、`:2308` 最大 tap 处理与 `GiSurfaceCache.ts:781`（4 条反弹射线、窗口 `8→20`）须在固定同一输入的单变量实验中逐级剥离。
 
-先测线性域保持、固定几何重投影、独立先验裁剪和分层采样。样本参与权重计算时，写出条件期望、对称性和零支持反例；把剩余能量扩散到邻域只能证明区域总和。对线性 EMA，`α/(2−α)` 是白噪声输入方差比。两级输入相关，须按合成冲激响应平方求和。固定历史系数 0.926 与 63/64 时群延迟约 75.5 帧、方差比约 1/153，均为简化模型。实机按开灯、关灯、遮挡出现/移除、材质/天气突变的帧 ID 测首次响应、残余积分和收敛。首帧错光不能由后续平均抵消。
+### 7.2 3-Pass 有状态 Native TSR v2 架构与否决边界
+
+**架构否决边界。**
+1. **否决神经 UNet 与重型逐像素 MLP 作为双卡生产主路径**：GTX 1650 Ti（Turing `TU117`，`6.14 FP16 TFLOPS`、`~12.3 INT8 DP4a TOPS`，**无 Tensor Core**）无硬件矩阵单元，且 WebGPU `chromium_experimental_subgroup_matrix` 非标准可移植能力；`0.67×` 下 `~18 GOPs` 级 UNet（如 Arm NSS 4 层网络）或 `1600 MACs/px`（`6.64 GOPs`）内联 MLP 在 `TU117` 上受 `DP4A` 打包与 `>72 VGPR` 寄存器溢出限制，单超分耗时达 `1.2–8+ ms`，直接抵消 `0.67×` 整帧收益。动态分辨率因破坏固定视口清晰度合同被排除。
+2. **否决将 `Prepare` 前移至 `NativeSurface` 之后以及雾后 `RT0` 反照率解调**：`GroundCover`、`OpaqueDeferredLightingPass`、`OctahedralImpostorPass` 与 `OIT` 在 `NativeSurface` 之后继续写入深度、seed、reactive、identity 与 `transparentReceiver`，且 `FinalPixelAbi.ts` 已为 GI/SSSR 提供 4-FMA 内联重投影；同时 `RT0` 本身处于 `0.67×` 抖动网格（无 `1080p` 零帧引导），用雾与高光混合后的 `EnvironmentResolve` 输出除以漫射反照率会在暗反照率高光与浓雾边缘产生严重除法光晕。
+
+**生产目标流水线（保持 `FrameProgramLowering.ts:2908` 编排位置不变）。**
+- **Pass 1 · `TSR Prepare + DepthDisocclusion + LumaInstability + ThinRidge`（内部分辨率，`0.67×` 为 `1286×724`，`8×8` WG + `10×10` LDS）**：启用 `RenderTargets.setDepthHistoryEnabled(true)` 绑定零拷贝 `depthPrevious`，直接消费 `temporal_reproject_pixel` 已算出的 `expected_depth` 与上一帧 4-tap 视角自适应分离度阈值完成物理深度去遮挡（根治 `R10`，无需独立原子深度散射 Pass）；内联 4 帧同向振荡检测更新 `lumaHistory`（`rgba16float` ping-pong）；内联 9-tap 四象限团块排除的 `thin_feature_confidence` 直接写入 `prepared_masks.a`（省掉 `1080p` `new_locks` 纹理与清零 RenderPass）；在 `H/M7` 就绪后按反射主导度择优消费虚像运动引导（`R9`）。
+- **Pass 2 · `BlockShadingChange`（`ceil(W_in/8)×ceil(H_in/8)` WG，`0.67×` 下 `161×91` WG 写出 `322×181` `4×4` 块网格）**：聚合 `4×4` 预曝光归一化的对数亮度，写入 `rgba32uint` 打包的 8 帧 `f16` 环形块历史 `blockMemory`，输出平滑块级光照/阴影变化率 `shading_change`（`r8unorm`）。以单个微 Pass 替代 FSR 3.1 的 4-Pass SPD 金字塔，并严格执行**阴影变化与几何薄线锁解耦**（移动阴影扫过铁丝网/栅栏时仅放宽颜色椭球与混合率，不击碎几何锁）。
+- **Pass 3 · `Subpixel Lanczos2 + Variance-Ellipsoid Accumulate`（输出分辨率 `1920×1080`，`8×8` WG + `10×10` LDS）**：移除 `static_lock`、运动 `box9` 硬裁剪、`rgb9_max / 0.9990` 截顶与 `0.20..0.48` 距离权重地板（闭合 `R1/R2/R3/R11`）；采用 YCoCg 方差椭球 `scaled_box = max(variance * vec3f(1.7, 1.0, 1.0) * box_scale, eps)` 配合 `max(instability, lock_contribution, foliage)` 连续逃逸；5-tap Catmull-Rom 历史重采样收紧至**中心 `2×2` 纹素包络**防负瓣振铃；空间核与时域 `mix` 改为**分段膝点线性域**（常规亮度 `L <= K` 纯线性无偏保均值以根治 `Q12`，仅在膝点 `K >= 1.0` 以上做软压缩抑制极端 HDR 火萤）。`1.0×` `NATIVE_TAA_WGSL` 同步共享 `depthPrevious` 深度去遮挡、膝点线性域与去 `static_lock/rgb9_max` 修正，保证 `1.0×` 与 `0.67×` 物理均值一致。
+
+### 7.3 优先移植来源映射与双线性通道隔离
+
+按机制吻合度优先从仓内已验证 MIT 源码与成熟 WebGPU 实现点对点移植，避免手搓经验常数：
+
+| 机制 | 上游供体、固定版本与许可 | 本地落点与裁剪边界 |
+|---|---|---|
+| 4 帧同向振荡 `compute_instability` | 仓内 `render/passes/fsr3/Fsr3LumaInstabilityPass.ts:43-72, 98-108`（FidelityFX SDK v1.1.4 `c6efa6bf` · MIT） | 内联至 Pass 1 `NativeTaaRuntime.ts`；将原 `:106` 硬编码 `vec2f(3840, 2160)` 改为动态 `vec2f(params.output_resolution)` |
+| 亚像素薄脊线锁 `thin_feature_confidence` 与椭球逃逸 | 仓内 `Fsr3PrepareReactivityPass.ts:127-163`、`Fsr3AccumulateShader.ts:224-256`（FidelityFX SDK v1.1.4 · MIT） | 脊线置信度在 Pass 1 直写低分 `prepared_masks.a`，Pass 3 中心对齐采样并执行锁累积与 YCoCg 椭球逃逸，删去 `new_locks` 全屏清零与散射写 |
+| 视角自适应深度去遮挡 `compute_disocclusion` | 仓内 `Fsr3PrepareReactivityPass.ts:60-98` + 本地 `RenderTargets.ts:70` + `FinalPixelAbi.ts:348` | 以寄存器现成 `expected_depth` 对 `depthPrevious` 做 4-tap 双线性分离度判定（`1.37e-5 * half_viewport_width * depth_threshold`），0 原子深度重构缓冲 |
+| 8 帧 `f16` 环形块阴影变化与 `2×2` 防振铃 | `@pmndrs/upscaler`（MIT，`shadingChange.ts` 8 帧 `rgba32uint` 环形块记忆、中心 `2×2` Catmull-Rom 过冲钳制、平坦区零体积 `eps`） | 落为 Pass 2 `BlockShadingChange` 与 Pass 3 历史采样；纠正仓内 `Fsr3AccumulateShader.ts:225` 将 `shading_change` 混入 `lifetime_factor` 误杀静态几何锁的缺陷 |
+| 归一化亚像素样本质量累加器 `M_t` | *Frozen History*（`arXiv:2610.15752`）亚像素距离加权收敛记忆 + 现役 `SurfacePresentPass.ts:169` 单次色调域 RCAS | `M_t` 仅累积真实 Lanczos 亚像素中心核贡献 `raw_contrib`，收敛至 `>=16` 有效相后驱动渐进负 MIP 偏置（`0.67×` 达 `-1.58`） |
+
+**硬件双线性滤波通道隔离约束（禁止基数打包进 `histories.color.a`）。** `histories.color` 为 `rgba16float`，其 `.a` 通道仅 `16-bit f16`（10 位尾数）且在 `sample_history_catmull_rom` 中经 `textureSampleLevel(..., linear_clamp, ...)` 硬件双线性插值。若将 `lock ∈ [0, 2]` 与样本累加器 `M_t ∈ [0, 16]` 基数打包进同一 `.a` 通道，相邻像素 `lock` 跳变时双线性插值会产生高位向低位的进位串扰，直接污染薄线边缘的 `M_t`。因此规定：`histories.color.a`（`f16`）**专存连续 `lock`**（精确支持 `0.1 / jitter_phase_count` 逐帧微衰减）；另配一对 `1920×1080 r8unorm` ping-pong `convergenceHistory` **专存归一化 `M_t / 16.0 ∈ [0, 1]`**（256 级步长 `0.0627`，硬件双线性采样天然无串扰）。
+
+### 7.4 GPU 绑定预算、Cost Card 与资源生命周期
+
+**单历史直出架构事实（`NativeTaaRuntime.ts:1484, 2242` & `FrameProgramLowering.ts:2908-2946`）。** 生产 `NativeTaaRuntime` 并不双写 `next_history + resolved_hdr` 两张 `1080p rgba16float`，而是仅向 `histories.color[writeIndex]` 写入**唯一一张** `16.59 MB` `rgba16float`，下游 `SeparateTranslucency`（在 `preserveTaaHistory` 下另建目标缓冲，不覆盖历史）、`Bloom` 与 `SurfacePresentPass` 直接只读消费该历史槽。因此 Pass 3 增加 `next_convergence`（`r8unorm`，`2.07 MB`）后仅需 **`2` 张 write-only 存储纹理（`<= 4`）**，写带宽仅 `18.66 MB`（`roofline-model.mjs` 已同步修正旧双写虚高下界）。以 `1080p` 输出、`0.67×` 内部分辨率（`1286×724 = 931,064` 内部像素 → `1920×1080 = 2,073,600` 输出像素）核算：
+
+| Pipeline / Scope | 精确绑定布局与 WebGPU 核心上限校验 | 冷 DRAM 读写与物理下限 `T_floor`（1650 Ti `192 GB/s` / 2060S `448 GB/s`） | 寄存器与 LDS 边界 |
+|---|---|---|---|
+| Pass 1 `Temporal/NativeTSR prepare`（Scope `360`，`1286×724`） | 只读纹理 `9 <= 16`（`depth`、`depthPrevious`、`input_color`、`seed`、`response`、`curr_id`、`prev_id`、`receiver`、`prev_luma_history`），uniform `2 <= 12`，storage `4 <= 8`，**write-only 存储纹理 `3 <= 4`**（`dilated_velocity rg16f`、`tsr_meta rgba8`、`next_luma_history rgba16f`） | 读 `33.52 MB` + 写 `14.90 MB` = **`48.42 MB`**；`T_floor = 0.252 / 0.108 ms` | `10×10` LDS `0.8 KiB`，目标 `<=56 VGPR`（0 spill） |
+| Pass 2 `Temporal/NativeTSR block shading`（Scope `375`，`322×181` 块网格） | 只读纹理 `2 <= 16`（直接读 Pass 1 刚写出的 `next_luma_history.r` 免重读 RGB + `prev_block_memory rgba32uint`），uniform `1 <= 12`，**write-only 存储纹理 `2 <= 4`**（`next_block_memory rgba32uint`、`shading_change r8unorm`） | 冷读 `8.38 MB`（Pass 1 后 L2 热态 `~1.5 MB`）+ 写 `0.99 MB` = **`9.37 MB` 冷 / `~2.5 MB` 热**；`T_floor = 0.049 / 0.013 ms` | `4×4` 归约 LDS `0.25 KiB`，`<=32 VGPR` |
+| Pass 3 `Temporal/NativeTSR accumulate`（Scope `361`，`1920×1080`） | 只读纹理 `6 <= 16`（`input_color`、`previous_history`、`dilated_velocity`、`tsr_meta`、`shading_change`、`prev_convergence`），uniform `1 <= 12`，storage `2 <= 8`（`pre/prior_exposure`），**write-only 存储纹理 `2 <= 4`**（`output_history rgba16f`、`next_convergence r8unorm`） | 读 `33.61 MB` + 写 `18.66 MB` = **`52.27 MB`**；`T_floor = 0.272 / 0.117 ms` | `10×10` YCoCg LDS `1.6 KiB`，目标 `<=64 VGPR`（0 spill） |
+| **3-Pass 闭环合计（对比现役 2-Pass `70.42–77.86 MB` / 实测 `1.16 ms`）** | 全链路零非标扩展，每阶段 `storageTextures <= 3`（严守核心规范 `<=4`）；`NativeTaaUniforms` 扩至 `112 B`（保留槽 `0..22` 兼容，新增 `half_viewport_width`、`knee_k`、`frame_ring_slot`） | 总冷流量 **`110.06 MB`**（热态 **`~95.6 MB`**），**`T_floor = 0.498–0.573 ms`（1650 Ti）/ `0.214–0.246 ms`（2060S）** | 推算 1650 Ti 实测 **`~1.55–1.70 ms`**（较 2-Pass 仅增 `+0.39–0.54 ms`，较 14-Pass FSR3 省一半以上，换取整帧 `5–9+ ms` 净收益） |
+
+**工作集与生命周期合同。** 相对现役 2-Pass（常驻双缓冲 `histories.color` `31.64 MiB` + `previousIdentity` `3.55 MiB`），3-Pass 超分激活态新增常驻历史共 **`+16.39 MiB`**：`depthPrevious`（`1286×724 depth32float`，`3.55 MiB`，复用 `RenderTargets` 既有槽位）、`lumaHistory×2`（`1286×724 rgba16float`，`7.10 MiB`）、`blockMemory×2`（`322×181 rgba32uint`，`1.78 MiB`）、`convergenceHistory×2`（`1920×1080 r8unorm`，`3.96 MiB`）。当 `temporalPolicy === "bypass"` 时惰性释放全部专属历史并关闭 `depthPrevious`，最后 reader fence 后 **`0 Pass / 0 B`**；`"native"` `1.0×` 模式不分配 `blockMemory / lumaHistory / convergenceHistory`。帧编码中止（abort）不推进 ping-pong 索引与抖动计数；切镜（cut）、设备丢失恢复或内外分辨率变化在当帧将 `history_valid` 置零，由首帧空间核安全初始化全部四组历史。
+
+### 7.5 四级时域真值与 Roofline 双轨判定合同
+
+时域超分禁止仅凭静态单帧或经后处理锐化后的观感放行，统一采用四级正交真值与硬件 Roofline 双轨死卡：
+1. **`T-SR0` 解析刺激矩阵预言机（`engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs`，已登记 `final-pixel-tsr-baseline-matrix` 与 `final-pixel-tsr-v2-parity-matrix`）**：支持 `1.0 / 0.77 / 0.67 / 0.58` 内部分辨率输入（生产 `Rec.2020` 工作色域 + `21+21+22 bit` `pack_temporal_seed` + `NativeTemporalSeedView` ABI）与 `1080p` 解析盒积分真值对比，生产 `NativeTaaRuntime` 与仓内 14-Pass `Fsr3UpscalerRuntime`（直读 `"FSR3/current color"` 未锐化层实现两边锐化同口径）同场运行；覆盖 `0..6` 七大刺激族，其中 `family 6` 同时考核 **同实例 ID（`owner == 1u`）前景柱横移去遮挡尾迹（验证 `R10`）**、`0.35 px/frame` 慢移蠕动、`0.5/1.0/1.5 px` 亚像素多线径细线及 `5°` 斜刃刀口（由 `tsr-slanted-edge-metrics.mjs#measureSlantedEdgeIso12233` 同步计算 **ISO 12233 斜刃 `MTF50`** 与 **边缘过冲率 `Overshoot <= 3%`**，封死靠 RCAS 拉白边刷二阶导清晰度的路径）。静态/动态有符号能量偏差须 `<= 0.5%`（同步检验 `R12` `8192` 峰值保留）。
+2. **`T-SR1` 同仿真零历史超采样序列真值（`video-parity.mjs --domain taa-output` + `video-metrics.py`）**：在 `CaptureTaps.ts` 同时采集 `taa.input`（`pre_taa_hdr`）与 **`taa.output`（`EcpAuditReadback.ts` `post_taa_hdr`，TSR 重建直接输出、独立透明与 Present RCAS 之前）**，在冻结世界（`dt = 0`）、关闭全链摊销（`setT2`）下按 **Halton 周期整数倍（L1 `16` 帧、L2 `32/64` 帧）** 累积 `1.0×` `pre_taa_hdr`，100% 剥离上游光照误差、纯粹审判 TSR 重建器。送入 `ColorVideoVDP` 真视频模式（`FHWC @ 60 FPS`, `37.84 ppd`），要求 `videoJod >= 9.40`、纯时域闪烁惩罚 `temporalPenaltyJod = staticSampleJodMean − videoJod <= 0.25 JOD`、动态清晰度保持率中位数 `>= 0.90`（`P10 >= 0.78`）、重投影闪烁超额 `excessLog2Rms <= 0.03`。除 `pg-seed-gi-lab` 几何白盒外，必须包含高频 BCn 纹理/细栅栏慢移序列（Sponza / Bistro）以检验 `-1.58` MIP 偏置。
+3. **`G-SR1` 超分非劣效采用门与 `T1 Cycles 60 Hz` 连续物理视频（扩展 `dynamic-t1.mjs`）**：同轨迹执行 `E(0.67) − U` 对 `E(1.0) − U` 单侧非劣效判定（去遮挡带单列，全序列 `ΔvideoJod <= 0.15 JOD` 且整帧 GPU 时间净省 `>= 30%`；若极限高频纹理超出 `0.15 JOD` 则由 `Q-SR1` 切 `0.77×`，并解耦 `RendererConfig.ts` `"balanced"` 的几何 LOD 降级）。终局 `dynamic-t1.mjs` 扩展支持样条连续相机轨迹导出至 Blender Cycles（**严禁开启 Cycles 快门运动模糊 `use_motion_blur = False`**，保持瞬时时刻针孔清晰真值；连续帧须固定采样序列并配合多子均值或 `--no-caustics` 分解压低帧间蒙特卡洛颗粒沸腾，先经双跑自检证明参考序列自身 `videoJod >= 9.7` 后，再按全局 `JOD >= 9.5 / FLIP <= 0.05` 判定 `live/Cycles`）。
+4. **硬件 Roofline 与零溢出门禁**：`NativeScopeCatalog.ts` 与 `roofline-model.mjs` 同步登记 3-Pass 最小必要冷字节与算术下限（严禁计入冗余读写虚抬 `η`），结合 `32 ns` 未量化时间戳四腿串行 ABBA 与 `tools/audit/shader-isa-audit.mjs` 静态/后端编译检查，要求 GTX 1650 Ti 3-Pass 合计 P50 `<= 1.75 ms`、`η >= 32%`、**`0 B` 寄存器溢出（`lmem spill == 0`）**、`bypass` 关闭态 `0 Pass / 0 B`。
 
 ## 8. C6 · 物理工作集、流送与执行
 
@@ -247,6 +327,7 @@ flowchart TD
 | SSSR | `78W+4T+32C+819200+608+16+48`，W 为工作像素，T 为 8×8 瓦片，C 为实际队列容量 | quarter/low/full 约 11.08/41.99/157.77 MiB，按 `SssrAbi.ts:245`，不含调试产品和替换峰值 |
 | Mode B 与阴影 | 两份 16 B reservoir 加两份 8 B 解调产品；4096² depth32 单图 | 94.92 MiB；VSM 单图 64 MiB，`VsmAtlasRasterPass.ts:426` 分离模式可再加 64 MiB，局部光共享 atlas |
 | Froxel | 三份 RGBA16F，`24×Nx×Ny×Nz` | performance/balanced/quality 分别 13.50/21.09/31.64 MiB |
+| 时域重建（Native TAA / 3-Pass TSR v2） | `1080p` 输出历史 `2×8 B/px` + `r8` 收敛历史 `2×1 B/px`；`0.67×` 内部 `prevId + prevDepth + 2×lumaHist` + `blockMem` | 现役 `35.19 MiB`；3-Pass TSR v2 激活态增量 `+16.39 MiB`（总 `51.58 MiB`），`1.0×` 仅增 `depthPrevious`，`bypass` 关闭态 `0 B` |
 
 两档统一执行 `可准入增量 = 经设备校准的可用工作集 − 已承诺的唯一物理量 − 本次不可复用峰值 − 已验证外部余量`。4 GiB 优先测单 View、精确域分片、无三角缓存与最紧 replacement；8 GiB 加测更大域、并行驻留代数和可选缓存。每档分别测相同内容交集与最大准入规模。申请失败时先取消预取、回收无读者缓存、复用同形空闲块、分批上传或推迟整代发布。最低正确集仍无法容纳时返回明确的工作集限制和欠缺字节。任何改变可见 LOD、阴影、有效光路或采样质量的策略需另行裁决。
 
@@ -268,7 +349,7 @@ M8 的 `activeCasterCount` 取实例域数量，静态预算有 8 页下限。`m
 |---|---|---|
 | 可见性与速度 | `FinalPixelAbi.ts` 的 21+21+22 bit seed，按 `temporal_reproject_pixel` 的静态、刚体、WPO、天空分支取 motion、expected depth、valid、身份和 jitter | A2 的 `EcpAuditReadback.ts` 复用生产重投影，输出当前减上一帧的无抖动像素速度。静态相机平移已有解析对照，刚体、风场与天空按动态矩阵分别核验 |
 | 物理合成 | `opaque_deferred_lighting.ts` 的 term、局部光执行模式、输入/输出色域、预曝光、有效零和清洗前异常 | `component-ledger`、`physical-stage`、`quick`。`local_direct_out.a` 在 MegaLights 为 0，确定性路线也只携带亮度。新增真实分瓣写者前标缺证，不以总量减零推导镜面 |
-| 环境与重建 | 分别读雾前 HDR、环境/OIT 后真实重建输入、重建输出、独立透明与后处理后显示。记录工作尺寸、视口、颜色变换和倍率 | `pre_taa_hdr` 读已武装的 `taa.input` 图内副本，`linear_hdr` 在独立透明之前。雾前和最终显示仍需取证。按提交序号检查重复读取、尺寸错配和历史污染 |
+| 环境与重建 | 分别读雾前 HDR、环境/OIT 后真实重建输入、TSR 直接输出（独立透明与 RCAS 前）、独立透明后与 Present 显示后。记录工作尺寸、视口、颜色变换和倍率 | `pre_taa_hdr` 读 `taa.input` 图内副本，`post_taa_hdr` 读 `taa.output` 图内副本（未武装时 `0 Pass / 0 B`、生产 WGSL 零改动），隔离独立透明与 Present RCAS 锐化对清晰度指标的干扰；按 `ownerFrame === jitterDelta.frameIndex` 与 `commitSerial` 强校验帧同步 |
 | 反射 | 区分追踪、世界补查、降噪和乘 BSDF 后的 `specInd`，记录预乘置信度、瓣、来源和半径 | `sssr_trace` 包含同一 Pass 内的追踪与补查，`sssr_raw` 为降噪及时域 resolve 后结果。两者按工作分辨率映射到同域掩码。单独追踪与补查仍缺独立信号 |
 | 计时、工作量和内存 | 记录 `scopeId + occurrence + passId + variant + active counts`、生产 union/span、提交、独占字节、峰值与退休 | `roofline-ledger`、`roofline-model`、资源审计与 ABBA。丢样本、未知归属、缺 owner 或不支持时间戳显式标缺证 |
 
@@ -285,7 +366,7 @@ M8 的 `activeCasterCount` 取实例域数量，静态预算有 8 页下限。`m
 
 按相同有效域分别输出 `Σ分项−合成` 记账残差、`E_i−C_i` 的有符号贡献、RGB 绝对误差和局部结构。按镜面介电、光泽介电、粗糙介电、金属、清漆分层；清漆是可重叠标签，另列薄壁、透射和介质。每格保存有效计数、参考量、分母与不确定度。零参考项使用绝对漏能及相对整帧贡献，暗部另报 EV 分带。内部面、未腐蚀轮廓、背景、透明、未归属和反射切换带各自保留。参考噪声高于判定能力时增加独立参考或报告待验证。`component-ledger.py:237` 的六个空项与 `:339` 的内部闭合不能替代逐项物理对照。
 
-视频分别比较 live/T2、T2/Cycles、live/Cycles。JOD 用完整时间轴和一致观察参数，附最差事件窗口、逐帧 FLIP 分布、拖影积分、频响与 disocclusion 恢复。正式判定使用未舍入值。`video-parity.mjs` 以 T2 为参考，Cycles 锚帧只支持该帧的误差分析。`dynamic-t1.mjs` 已有固定相机单刚体的短序列。静态最终截图已含独立透明，视频要另补最终显示通道。
+视频分别比较 live/T2、T2/Cycles、live/Cycles。JOD 用完整时间轴和一致观察参数（`ColorVideoVDP` `FHWC @ 60 FPS`, `37.84 ppd`），附 `temporalPenaltyJod`、最差事件窗口、逐帧 FLIP 分布、斜刃 `MTF50 / Overshoot` 与 disocclusion 恢复。正式判定使用未舍入值。`video-parity.mjs` 以 Halton 整周期（`16/32/64` 帧）累积的 `1.0×` T2 为无历史重建真值；`dynamic-t1.mjs` 从固定相机单刚体扩展至样条连续相机轨迹的 Cycles 瞬时快门（`use_motion_blur = False`）序列，并先校验参考序列双跑自噪声地板（`videoJod >= 9.7`）。视频同时采集 `taa.output` 与最终显示通道以分离重建、独立透明和 RCAS。
 
 ### 9.3 从 Blender 参考到可判定的画质差距
 
@@ -327,6 +408,7 @@ Turing 以每 SM 65536 个 32 bit 寄存器、32 warp、16 block、至多 64 KiB
 | [HRC](https://arxiv.org/abs/2505.02041)、[Split RC](https://arxiv.org/abs/2607.20384) | 前者主体为二维，后者可作稀疏三维低频竞争方案。OptiX 的结果不能移作 WebGPU 性能证明 |
 | [GRIS](https://research.nvidia.com/publication/2022-07_generalized-resampled-importance-sampling-foundations-restir)、[RTXDI](https://github.com/NVIDIA-RTX/RTXDI-Library/blob/b67f61cd0bfa6792acbf5429bb29a68ee5cdd808/Include/Rtxdi/DI/Reservoir.hlsli)、[MegaLights](https://advances.realtimerendering.com/s2025/content/MegaLights_Stochastic_Direct_Lighting_2025.pdf) | 归一化、跨域重评估和可见列表引导。保留隐藏光完整支持域 |
 | [Kajiya](https://github.com/EmbarkStudios/kajiya/blob/9fdec0f074f9f822d395f9cfd041b58749e32303/assets/shaders/rtr/temporal_filter.hlsl)、[NRD RELAX](https://github.com/NVIDIA-RTX/NRD/blob/006f37a55a557c80f69a59d883787e37b0f56a9f/Shaders/RELAX_TemporalAccumulation.cs.hlsl) | 双重投影与命中距离。按接收端与反射端分别验证 |
+| [FidelityFX FSR 3.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55)（仓内 `passes/fsr3/` · MIT）、[@pmndrs/upscaler](https://github.com/pmndrs/upscaler)（MIT）、[Frozen History](https://arxiv.org/abs/2610.15752) | 移植 4 帧同向振荡、9-tap 薄脊线锁、视角自适应深度去遮挡、8 帧 `rgba32uint` 环形块阴影变化（与几何锁解耦）、`2×2` 历史防振铃及归一化亚像素收敛累加器 `M_t`（独立 `r8unorm` 隔离硬件双线性串扰） |
 | [OpenPBR](https://academysoftwarefoundation.github.io/OpenPBR/)、[Cycles 微表面](https://github.com/blender/blender/blob/353a351c3e3f6f25e3f13efb9609c75a44f23aa5/intern/cycles/kernel/closure/bsdf_microfacet.h)、[Filament](https://github.com/google/filament/blob/0b7ed2431b55684822cc4e7686aa57604a57e8c1/shaders/src/surface_shading_lit.fs) | 分层和方向反照率。参考渲染器用于数值核验，按实际 Blender 版本锁定节点语义 |
 | [Hillaire](https://sebh.github.io/publications/egsr2020.pdf)、[Wicked Engine](https://github.com/turanszkij/WickedEngine/blob/42f03d3b89adf2afe6087555b8d96e6399a24dd2/WickedEngine/shaders/volumetricCloud_shadow_renderCS.hlsl)、[Dawn indirect 校验](https://github.com/google/dawn/blob/5010325064130190536edd1b9794a80dbd414034/src/dawn/native/IndirectDrawValidationEncoder.cpp) | 云透射和天空 LUT 共源；indirect 验证与分批成本按实际后端测量 |
 

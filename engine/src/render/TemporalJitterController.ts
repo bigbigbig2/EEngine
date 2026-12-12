@@ -48,9 +48,9 @@ export class TemporalJitterController {
 
 const ZERO_FRAME_JITTER = Object.freeze([0, 0]) as readonly [number, number];
 
-/** FidelityFX SDK 1.1.4 Halton phase rule; offsets are raster pixels. */
+/** FidelityFX SDK 1.1.4 Halton phase rule (ceil ensures >= 8 * scale^2 coverage at 0.67x/0.77x/0.58x); offsets are raster pixels. */
 export function fsr3JitterPhaseCount(renderWidth: number, outputWidth: number): number {
-  return Math.max(1, Math.trunc(8 * (outputWidth / Math.max(1, renderWidth)) ** 2));
+  return Math.max(1, Math.ceil(8 * (outputWidth / Math.max(1, renderWidth)) ** 2));
 }
 
 export function resolveFrameJitter(
@@ -59,7 +59,9 @@ export function resolveFrameJitter(
   taaJitter: readonly [number, number],
   nssJitter: readonly [number, number],
 ): readonly [number, number] {
-  if (nssEnabled) return nssJitter;
+  if (nssEnabled) {
+    return nssJitter;
+  }
   return temporalEnabled ? taaJitter : ZERO_FRAME_JITTER;
 }
 

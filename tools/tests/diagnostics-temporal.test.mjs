@@ -1,7 +1,8 @@
 // Render diagnostics v3 D3: temporal detector self-calibration on synthetic frames.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { attributeTemporalRegion, convergenceCurve, detectFlicker, detectSharpness, detectTemporalError, disocclusionBand } from "../diagnostics/detectors/temporal.mjs";
+import { applySyntheticUnsharpHalo, attributeTemporalRegion, convergenceCurve, detectFlicker, detectSharpness, detectTemporalError, disocclusionBand, measureSlantedEdgeIso12233 } from "../diagnostics/detectors/temporal.mjs";
+import { parseVideoArgs } from "../diagnostics/video-parity.mjs";
 
 const W = 160, H = 120, N = W * H;
 
@@ -124,4 +125,38 @@ test("attribution: TAA-only smear vs upstream diffuse lag", () => {
   const gi = attributeTemporalRegion(mask, W, bbox, { post: flat(0.7), pre: flat(0.7), diffuse: flat(0.5), specular: flat(0.05), local: flat(0) }, settled);
   assert.equal(gi.owner, "gi/diffuse-lag");
   assert.equal(gi.shares["gi/diffuse-lag"], 1);
+});
+
+test("ISO 12233 slanted-edge MTF50 & Overshoot: separates true sharpness from unsharp halo ringing", () => {
+  const ew = 96, eh = 160;
+  const edge = new Float32Array(ew * eh);
+  const slope = Math.tan((5 * Math.PI) / 180);
+  for (let y = 0; y < eh; y++) {
+    for (let x = 0; x < ew; x++) {
+      let s = 0;
+      for (let sy = 0; sy < 8; sy++) {
+        const ex = ew * 0.5 + (y + (sy + 0.5) / 8 - eh * 0.5) * slope;
+        for (let sx = 0; sx < 8; sx++) s += x + (sx + 0.5) / 8 >= ex ? 1.2 : 0.15;
+      }
+      edge[y * ew + x] = s / 64;
+    }
+  }
+  const clean = measureSlantedEdgeIso12233(edge, ew, eh);
+  assert.equal(clean.ringingPass, true);
+  assert.ok(clean.mtf50CyclesPerPx > 0.4);
+
+  const ringed = measureSlantedEdgeIso12233(applySyntheticUnsharpHalo(edge, ew, eh, 0.65), ew, eh);
+  assert.ok(ringed.mtf50CyclesPerPx > clean.mtf50CyclesPerPx);
+  assert.equal(ringed.ringingPass, false);
+  assert.ok(ringed.ringingRatio > 0.03);
+});
+
+test("video-parity parseVideoArgs defaults t2Samples to integer Halton period 32 and supports --domain taa-output", () => {
+  const def = parseVideoArgs([]);
+  assert.equal(def.t2Samples, 32);
+  assert.equal(def.domain, "display");
+  const taaDom = parseVideoArgs(["--render-scale", "0.67", "--domain", "taa-output"]);
+  assert.equal(taaDom.renderScale, 0.67);
+  assert.equal(taaDom.domain, "taa-output");
+  assert.throws(() => parseVideoArgs(["--domain", "invalid"]), /unknown --domain/);
 });

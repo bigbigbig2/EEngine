@@ -277,3 +277,23 @@ test("Q17 timing self-proof: multi-segment clocks prevent start/end masking and 
   assert.equal(sup.supported, true);
   assert.deepEqual(callsSup, ["-lgc 1860,1860", "-rgc", "-lmc 6000,6000", "-rmc"]);
 });
+
+test("NativeTaa and 3-Pass NativeTSR scopes enforce single-output rgba16f write floor and 1/16 block-shading scaling", () => {
+  const gpu = GPU_PROFILES["gtx-1650-ti"];
+  const ctx1x = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0 });
+  const ctx067 = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 0.67 });
+
+  const taa1x = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "NativeTaa/reconstruct", p50Ms: 0.45 }, gpu, ctx1x);
+  assert.equal(taa1x.modeled, true);
+  assert.equal(taa1x.writeMiB, +(1920 * 1080 * 8 / 1048576).toFixed(3), "single histories.color[writeIndex] rgba16f write");
+
+  const prep = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "Temporal/NativeTSR prepare", p50Ms: 0.25 }, gpu, ctx067);
+  const block = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "Temporal/NativeTSR block shading", p50Ms: 0.04 }, gpu, ctx067);
+  const accum = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "Temporal/NativeTSR accumulate", p50Ms: 0.35 }, gpu, ctx067);
+  assert.equal(prep.modeled, true);
+  assert.equal(block.modeled, true);
+  assert.equal(accum.modeled, true);
+  assert.equal(block.activeElements, Math.ceil(ctx067.internalWidth / 4) * Math.ceil(ctx067.internalHeight / 4));
+  assert.equal(accum.writeMiB, +(1920 * 1080 * 8 / 1048576).toFixed(3), "accumulate writes single output_history rgba16f");
+  assert.ok(block.tFloorMs < prep.tFloorMs && prep.tFloorMs < accum.tFloorMs);
+});

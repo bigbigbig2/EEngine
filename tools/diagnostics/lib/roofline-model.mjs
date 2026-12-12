@@ -152,11 +152,11 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.outputPixels,
       unit: "output-px",
-      readBytes: c.internalPixels * (8 + 4 + 4) + c.outputPixels * 8, // cur HDR + vel + depth + prev history
-      writeBytes: c.outputPixels * (8 + 8), // new history + resolved HDR
+      readBytes: c.internalPixels * (8 + 4 + 8 + 4) + c.outputPixels * 8, // cur HDR + depth + seed + identity/response + prev history
+      writeBytes: c.outputPixels * 8, // NativeTaaRuntime writes single histories.color[writeIndex] rgba16float
       flops: c.outputPixels * 110,
       texels: c.outputPixels * 6,
-      note: "TAA neighborhood clamp + bicubic/Catmull-Rom history reprojection"
+      note: "TAA neighborhood clamp + Catmull-Rom/Lanczos history reprojection (single rgba16f write)"
     })
   },
   {
@@ -164,23 +164,38 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * (8 + 4 + 4), // cur HDR + depth + velocity
-      writeBytes: c.internalPixels * 8, // prepared luma / disocclusion / lock masks
+      readBytes: c.internalPixels * (4 + 8 + 4 + 8), // depth + seed + response + curr/prev identity (2-Pass) / luma+prevDepth (3-Pass)
+      writeBytes: c.internalPixels * 8, // dilatedVelocity rg16f (4 B) + tsrMeta rgba8 (4 B)
       flops: c.internalPixels * 64,
       texels: c.internalPixels * 3,
-      note: "FSR3/TSR internal-res depth/velocity/luma preparation"
+      note: "NativeTSR internal-res depth dilation, disocclusion & luma preparation"
     })
+  },
+  {
+    match: (k) => k.includes("Temporal/NativeTSR block shading"),
+    eval: (c) => {
+      const blocks = Math.ceil(c.internalWidth / 4) * Math.ceil(c.internalHeight / 4);
+      return {
+        activeElements: blocks,
+        unit: "internal-4x4-blocks",
+        readBytes: c.internalPixels * 2 + blocks * 16, // 4x4 internal luma footprint + prev_block_memory rgba32uint
+        writeBytes: blocks * 17, // next_block_memory rgba32uint (16 B) + shading_change r8unorm (1 B)
+        flops: blocks * 96,
+        texels: c.internalPixels + blocks,
+        note: "NativeTSR 1/4x1/4 8-frame f16 sliding-window shading-change detector"
+      };
+    }
   },
   {
     match: (k) => k.includes("Temporal/NativeTSR accumulate"),
     eval: (c) => ({
       activeElements: c.outputPixels,
       unit: "output-px",
-      readBytes: c.internalPixels * 16 + c.outputPixels * 12, // prepared internal + prev output history/locks
-      writeBytes: c.outputPixels * 16, // updated history + upscaled output HDR
+      readBytes: c.internalPixels * (8 + 4 + 4) + c.outputPixels * 8, // input HDR + dilatedVelocity + tsrMeta + prev_history rgba16f
+      writeBytes: c.outputPixels * 8, // single output_history rgba16float write (+1 B convergence in 3-Pass)
       flops: c.outputPixels * 160,
-      texels: c.outputPixels * 7,
-      note: "FSR3/TSR Lanczos upsampling + temporal accumulation"
+      texels: c.outputPixels * 13,
+      note: "NativeTSR Lanczos2 upsampling + temporal accumulation (single rgba16f history/output write)"
     })
   },
   {
