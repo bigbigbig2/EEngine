@@ -90,7 +90,7 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 [静态现行配置](../../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)已判 JOD、FLIP **均值**、低于 0.1 的像素比例、显示自检和提交的打分结果。中位数、完整卡片与请求集合、全路径独立对账、完整动态 Cycles 视频仍需实施。按[计划 J](../design/eengine-endgame-refactoring-plan-v2.md)逐项复核，未完成正式校准的格子保留待验证，禁止更换参考或放宽门槛。
 
-现役 `roofline-ledger` 是诊断与筛选工具。计时范围需要核对融合后的实际工作，未建模范围可能已含在 production union 中。`audit --motion` 的逐帧等待无法覆盖连续在途压力，`zero-tax` 读取的内存摘要会截断，`evaluateAbba` 默认允许 2% 回归。P1–P4 按[验证入口](../VALIDATION.md)与[工作线 A](../workstreams/gi-lab-full-test.md#a-可信对照)逐项补证。P1–P5 同条件有证、用户实机确认后才有最终资格。
+现役 `roofline-ledger` 是诊断与筛选工具。计时范围需要核对融合后的实际工作，未建模范围可能已含在 production union 中。`audit --motion` 的逐帧等待无法覆盖连续在途压力，`zero-tax` 读取的内存摘要会截断，`evaluateAbba` 默认允许 2% 回归。P1–P4 按[验证入口](../VALIDATION.md)与[计划 V2 的 A 卡](../design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)逐项补证。P1–P5 同条件有证、用户实机确认后才有最终资格。
 
 ## 4. 现役性能分账索引与核心待清偿架构欠账
 

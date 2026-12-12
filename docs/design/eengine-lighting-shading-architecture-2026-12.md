@@ -1,7 +1,7 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
 state: current
-status: 保留已批准的光照模块目标与原合成合同，进度与当前开工范围见 gi-lab 工作线
+status: 保留已批准的光照模块目标与原合成合同，当前执行范围见终局重构计划 V2
 verifies:
   files:
     - engine/src/render/program/FrameProgram.ts
@@ -54,7 +54,7 @@ verifies:
 > 依据：**源码**（以代码为准；类注释与领域文档有大量过时内容，见 §3.7）；[Cycles 对标基线报告](../reports/2026-12-10-cycles-parity-baseline/README.md)；分量对账 `.local/diagnostics/ledger-20261210-022920/`（附录 A）；逐 pass 计时 `.local/probe/timing.json`（lighting-parity，GTX 1650 Ti，1080p，GI `quality`，静止 300 帧后 24 帧 P50）。
 > 现行 GI 设计仍是 [GI 表面缓存设计](eengine-gi-surface-cache-2026-11.md)，本文只引用它的结构，不复制。
 
-> **接手入口**：[工作线顶部状态](../workstreams/gi-lab-full-test.md)决定当期范围。[终局 V2](eengine-endgame-architecture-v2.md)补充跨系统合同，[重构计划](eengine-endgame-refactoring-plan-v2.md)给出证据依赖。下文 C0–C4 均指原合成合同。原评审的测量、旋钮和源码注释保留当时口径；现役选路查[着色领域](../domains/shading.md)，跨版本结论按 A 卡复验。
+> 本轮全引擎重构遵循[终局架构 V2](eengine-endgame-architecture-v2.md)，当前范围和原 M 编号映射见[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)。下文 C0–C4 均指原合成合同。原评审的测量、旋钮和源码注释保留当时口径。现役选路查[着色领域](../domains/shading.md)，跨版本结论按 A 卡复验。
 
 ## 0. 结论先行
 

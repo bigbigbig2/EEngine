@@ -393,3 +393,7 @@ verifies:
 
 - 以 `018eff6b` 保存 M4 在途实现，`843717d8` 保存设计与研究原件。只读 `gate.mjs plan` 复现运行时、shader 和诊断采集脚本的选例差异。对照 `quick/run.mjs` 和 `component-ledger.mjs` 确认分项快检等待和参数传递边界。
 - [计划 §2.4](../design/eengine-endgame-refactoring-plan-v2.md#24-小改动怎样快速得出可信结论)将选例、预算、快慢路径同域校准、缓存失效与超时负控列入 A。当前仅核对选例和源码，自动限时、实机耗时及误差界待实施与验证。
+
+## 2026-12-12 · 全引擎施工入口更正
+
+- 以上两条交接中的 A 卡已迁入[重构计划 V2 §2](../design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)。全引擎设计以[终局架构 V2](../design/eengine-endgame-architecture-v2.md)为准。本日志仅供回查 gi-lab 场景、既有缺陷与旧测量。

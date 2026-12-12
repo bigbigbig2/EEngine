@@ -7,6 +7,7 @@ verifies:
     - docs/WEBGPU.md
     - docs/architecture/native-shading.md
     - docs/performance/README.md
+    - docs/design/eengine-endgame-refactoring-plan-v2.md
     - docs/design/eengine-lighting-shading-architecture-2026-12.md
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/render/pipeline/RendererCore.ts
@@ -27,7 +28,9 @@ verifies:
 
 # EEngine 终局架构 V2 · 七个跨系统合同与重构设计
 
-**设计提案，待验证。** `state: current` 表示本提案在用。本文给出推荐结构、可被推翻的选择与实现边界。所有新算法、性能收益、跨设备资格、Cycles 一致性和目视结论均待验证。实施顺序、依赖、判例及退出条件见[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)。
+**本轮全引擎重构从本文开始。** C1–C7 定义跨系统合同和选型边界。[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)维护当前状态、A–J 执行顺序、施工卡与退出条件。候选算法、性能收益、跨设备资格、Cycles 一致性和目视结论均须以实际证据判定。
+
+第一项工作从[第 9 节 C7 的测量闭环](#91-第一项可实施设计测量闭环)进入[计划 V2 的 A 卡](eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)。A 为全引擎建立可复现的画质与性能对照。GI 场景提供部分反例，覆盖范围还包括几何、材质、阴影、时域、流送、显存和执行成本。
 
 ## 1. 决策与目标
 
@@ -42,13 +45,13 @@ verifies:
 | 阴影 | 保留稳定太阳 VSM 与少光确定性路径。局部光按接收域比较枚举、RIS、重用和精确可见性 | 被遮强光、窄缝面光、百灯运动下同一真值与成本前沿 |
 | 工作集 | 在大分配之前按设备、世界、视图和在途事务联合准入。优先去重、复用和回收无用页 | 完整分配时间线、物理驻留或迁移证据、峰值与 P99/Max |
 
-硬目标沿用[产品合同](../PRODUCT.md)和[统一账本 P5](../performance/README.md)。静态及 60 FPS 动态序列以独立 Cycles 对照，同帧响应光影变化，覆盖 11+ 光传输子项、五类材质与 14 项现象。60 FPS 描述视频采样时钟，性能用硬件 Roofline 与全生命周期证据判定。两档设备在各自准入的工作集内执行相同画质合同。目标、现有可执行项与仍缺的证据分别查[验证入口](../VALIDATION.md)和[工作线 A 卡](../workstreams/gi-lab-full-test.md#a-可信对照)。
+硬目标沿用[产品合同](../PRODUCT.md)和[统一账本 P1–P5](../performance/README.md)。静态及 60 FPS 动态序列以独立 Cycles 对照，同帧响应光影变化，覆盖 11+ 光传输子项、五类材质与 14 项现象。60 FPS 描述视频采样时钟，性能用硬件 Roofline 与全生命周期证据判定。两档设备在各自准入的工作集内执行相同画质合同。现有工具和证据缺口见[验证入口](../VALIDATION.md)。
 
 **证据口径。** 本文的“事实”来自可定位的生产分支，“推导”附触发条件与公式，“候选”需要实验，“待验证”涵盖缺失的真机、反例、参考精度或用户确认。观察到可达的错误分支，只能确定该输入的行为，无法直接估算具体场景的帧时、FLIP 或亮度损失。文中数值预算算例用于淘汰自相矛盾的方案。
 
 ### 1.1 基线与来源分歧
 
-读码基线为 `1d9f44da` 加工作树内在途 M4。`a774b091` 后增加了 `a3cfe994` 的自动 Roofline，M8 已包含流送和方向光页预算改动。复现须记录工作树内容指纹及实际生成的 WGSL。下文 `render/`、`gpu/`、`shaders/` 等简写相对 `engine/src/`，行号用于定位该快照，符号及调用点优先。
+读码基线为 `1d9f44da` 加在途 M4，后者已保存于 `018eff6b`。`a774b091` 后增加了 `a3cfe994` 的自动 Roofline，M8 已包含流送和方向光页预算改动。复现须记录工作树内容指纹及实际生成的 WGSL。下文 `render/`、`gpu/`、`shaders/` 等简写相对 `engine/src/`，行号用于定位该快照，符号及调用点优先。
 
 | 研究输入 | 采用 | V2 修订 |
 |---|---|---|
@@ -327,4 +330,4 @@ Turing 以每 SM 65536 个 32 bit 寄存器、32 warp、16 block、至多 64 KiB
 | [OpenPBR](https://academysoftwarefoundation.github.io/OpenPBR/)、[Cycles 微表面](https://github.com/blender/blender/blob/353a351c3e3f6f25e3f13efb9609c75a44f23aa5/intern/cycles/kernel/closure/bsdf_microfacet.h)、[Filament](https://github.com/google/filament/blob/0b7ed2431b55684822cc4e7686aa57604a57e8c1/shaders/src/surface_shading_lit.fs) | 分层和方向反照率。参考渲染器用于数值核验，按实际 Blender 版本锁定节点语义 |
 | [Hillaire](https://sebh.github.io/publications/egsr2020.pdf)、[Wicked Engine](https://github.com/turanszkij/WickedEngine/blob/42f03d3b89adf2afe6087555b8d96e6399a24dd2/WickedEngine/shaders/volumetricCloud_shadow_renderCS.hlsl)、[Dawn indirect 校验](https://github.com/google/dawn/blob/5010325064130190536edd1b9794a80dbd414034/src/dawn/native/IndirectDrawValidationEncoder.cpp) | 云透射和天空 LUT 共源；indirect 验证与分批成本按实际后端测量 |
 
-上述引用用于算法比较与独立对照。实际移植前按[来源账本](../porting/README.md)核对版本、许可、必要阶段及本地变换。验证侧保留对照，生产侧一次切换完整 producer、消费者、缓存键、清空、失败恢复及退休责任。迁移现有语义断言，删除被替代的生产依赖。选择与证据状态由[配套计划](eengine-endgame-refactoring-plan-v2.md)映射回[现有工作线](../workstreams/gi-lab-full-test.md)。
+上述引用用于算法比较与独立对照。实际移植前按[来源账本](../porting/README.md)核对版本、许可、必要阶段及本地变换。验证侧保留对照，生产侧一次切换完整 producer、消费者、缓存键、清空、失败恢复及退休责任。迁移现有语义断言，删除被替代的生产依赖。选择与证据状态见[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)。

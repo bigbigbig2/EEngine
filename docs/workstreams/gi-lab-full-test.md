@@ -23,7 +23,7 @@ verifies:
     - engine/src/devtools/CaptureOverrides.ts
 ---
 
-# gi-lab 全量测试与修复工作线
+# gi-lab 场景基线与缺陷记录
 
 [日志](gi-lab-full-test-log.md) · [诊断系统设计](../design/eengine-render-diagnostics-v3-2026-12.md) · [gi-lab 示例](../../examples/modules/gi-lab/README.md) · [种子用例](../../validation/labs/proving-ground/pg-seed-gi-lab/pg.case.json) · [验证入口](../VALIDATION.md) · [诊断 v3 原工作线（历史）](../history/workstreams/render-diagnostics-v3.md)
 
@@ -31,21 +31,13 @@ verifies:
 
 ## 状态（2026-12-12）
 
-**生产在途：M4 反射命中光照与原合成合同 C2。下一张可开工的验证卡：[A 可信对照](#a-可信对照)，尚未实施。** M4 继续按原卡推进，A 先做独立的证据完整性和已知答案控制，接入共享文件前对齐工作树。实际比较使用同一可复现快照，受影响的历史结论在通道校准后重判。
+<a id="a-可信对照"></a>
 
-| 接手任务 | 执行入口 | 退出或交接 |
-|---|---|---|
-| 继续 M4 | [光照设计与模块表](../design/eengine-lighting-shading-architecture-2026-12.md) | S2 两位姿、主厅与分项、成本及用户目视。主厅下限仍待定 |
-| 开始 V2 | [A 卡](#a-可信对照) → [计划与专题映射](../design/eengine-endgame-refactoring-plan-v2.md) → [C7 测量设计](../design/eengine-endgame-architecture-v2.md) | 验证工具能判对与错，交付带缺口的生产基线。A 只授予测量资格 |
-| 收口 M3b / V3 | [原六类缺陷](../design/eengine-lighting-shading-architecture-2026-12.md)与[计划 F](../design/eengine-endgame-refactoring-plan-v2.md) | M4 → M3b → V3。按实际依赖带入 B/C/D/E 相关证据。完整替换工作按整卡边界执行 |
-| 核验 M8 | `1d9f44da` 已含流送和 VSM 部分实现，见[可见性](../domains/visibility.md)与[资产链](../domains/virtual-assets.md) | P2/P3 实机长尾、PSO 与跨系统峰值仍待核验。按 D 复核已有实现 |
-| 最终交付 | [计划 J](../design/eengine-endgame-refactoring-plan-v2.md)与[统一账本 P1–P5](../performance/README.md) | 独立 Cycles 静态与动态、物理分项、全部现象、硬件成本、用户目视全部满足才闭合 |
-
-M 编号保留原工作目标，V2 字母表达跨模块依赖。`P1 Cycles` 是本工作线的历史卡名，性能账 `P1` 指稳态性能。旧设计的 C0–C4 用“原合成合同”标识，V2 C1–C7 见七合同设计。开工与进度只维护在本页及[日志](gi-lab-full-test-log.md)。
+**本轮全引擎重构从[终局架构 V2](../design/eengine-endgame-architecture-v2.md)进入。** [重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md)统一维护 A–J 的状态与施工卡，原日志引用的 [A 卡已迁入计划 §2](../design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)。本页保留 gi-lab 的 G1、P1、S1–S5、动态缺陷和复现记录，供相关模块回查。下文的 `P1 Cycles` 是原场景卡名，性能账中的 `P1` 指稳态性能。
 
 ## 基线与待复核缺陷（2026-12-11 快照）
 
-- **唯一活跃的渲染画质 / 性能工作线。** 2026-12-09 用户决定：不建单独的效果靶场，把 gi-lab 一个示例测透，修掉其中暴露的引擎问题；之后换其他示例时，复制同一用例模板再跑一遍。
+- 2026-12-09 的场景验证方案先把 gi-lab 一个示例测透，修掉其中暴露的引擎问题，再复用用例模板验证其他场景。
 - 接手渲染诊断 v3：D1（内核与检测器）、D2（探针与归因）、D3（时域）已闭合；D4（物理真值、性能同账与门禁）部分完成。诊断工具链继续作为本工作线的测试手段，原工作线已归档。
 - **G1 gi-lab 全测与修复（2026-12-09 用户授权开工）。** 不按效果拆卡；修复按台账逐条推进。**1080p 全量基线（2026-12-10，`aafec654`，62 位姿，57 min）**：`.local/diagnostics/pg-seed-gi-lab-20261210-050554/`，S1–S5 全部检出，汇总见[日志](gi-lab-full-test-log.md)。这是 R2a / R4a 的改动前对照；`dd0b4714` 的半截台账作废。
 - **P1 Cycles 观感对标**（2026-12-10 用户授权开工）。导出器 v2、`lighting-parity`、显示自检、FLIP / JOD 与 A/B 页已有[六机位基线](../reports/2026-12-10-cycles-parity-baseline/README.md)。P1-4 / P1-4b / P1-5 与 R0、R2a、R4a、M0–M3 的原口径结果见[光照评审](../design/eengine-lighting-shading-architecture-2026-12.md)和[日志](gi-lab-full-test-log.md)。S1–S5 的历史归因需按 A 的信号资格复核，尤其是运动、屏外反射和多灯子项。
@@ -92,20 +84,9 @@ M 编号保留原工作目标，V2 字母表达跨模块依赖。`P1 Cycles` 是
 | 模块 | 目标 | 验收口径 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
 | **G1 gi-lab 全测与修复** | 基线台账、复核与缺陷收口 | [G1 卡](#g1-gi-lab-全测与修复) | 旧基线已记录，V3 待验 | — |
-| **A 可信对照** | 证据完整性、生产信号、参考校准和成本归属 | [A 卡](#a-可信对照) | 可开工，待实施和实机验证 | — |
 | **P1 Cycles 观感对标** | 导出器 v2 + `lighting-parity` 示例 + A/B 对比与现象打分卡，产出光照组合层 / GI / SSSR 重构的差距清单 | [P1 卡](#p1-cycles-观感对标) | [基线报告](../reports/2026-12-10-cycles-parity-baseline/README.md) | — |
 
 ## 模块卡
-
-### A 可信对照
-
-- **要决定的事**：哪些信号能支持 M4、M3b 及后续 V2 的取舍。完整范围见[执行顺序、专题映射与退出条件](../design/eengine-endgame-refactoring-plan-v2.md)。[诊断专题](../research/2026-12-12-diagnostics-truth-and-roofline.md)保留当时的推导和备选值，施工按当前源码重新验证。
-- **第一步**：记录 HEAD、工作树、构建和用例身份。先读 `tools/diagnostics/compare-metrics.py`、`parity.mjs`、`gate.mjs`、`source-map.json` 与 `tools/tests/diagnostics-gate.test.mjs`。用两个预期位姿的完整合格夹具，分别让其中一个位姿失败、将一个打分卡置空，验证两种负例都能独立阻止通过。先让这两种负例可判，再接实机通道。
-- **迭代成本**：按[执行计划 §2.4](../design/eengine-endgame-refactoring-plan-v2.md#24-小改动怎样快速得出可信结论)先复现选例过宽和漏选。每次变更列质量与成本影响，L0 能判错就结束该实验。L1 只跑单变量、单机位或单事件，含准备和清理 ≤120 秒。超时或分辨不出差异时保留未决。退出时交付真实快检与集中验收同域对照、限时负例和复用失效证据。
-- **改动边界**：以 `tools/diagnostics/`、`tools/tests/`、现有 proving-ground 用例、显式 Capture 和必要的生产者读出为范围。图内读出、采样身份和计时点要覆盖实际消费者并验证关闭态。生产光照算法、采样预算、默认画质与门槛调整归后续相应卡。M4 与 A 共用的文件先逐项核对现有差异。
-- **前置与资源**：L0 可从纯 CPU 固定输入开始。真实捕获需要新鲜构建、生产宿主和独占 GPU，T1 需要 Blender、场景导出与标定，显示指标需要匹配的 Python 运行环境。缺一项时继续独立工作，保留受阻的信号和证据项。测试选择、预计耗时、写入量、超时和串行约束见[验证入口](../VALIDATION.md)。
-- **整卡输出**：按同一身份交付预期与实到集合、对照和负例结果、实际生产捕获与 T1/T2/T3 校准、计时/内存覆盖、失败归属与复现入口。以 `pg-lighting-parity` 和 `pg-seed-gi-lab` 的代表性输入跑通实机判定，覆盖一条短动态逐帧 Cycles 对照。A 的退出与 J 的跨场景资格分开记账。缺必要证据时只记录已校准子集，保留未闭合项。
-- **交接**：工具正确检出画质失败时，保留失败及原始身份交给对应生产模块。禁止把发现的差距通过放宽阈值、删除机位或更改参考消掉。内部步骤连续推进，执行边界与停问沿用[根规则](../../AGENTS.md)。
 
 ### G1 gi-lab 全测与修复
 

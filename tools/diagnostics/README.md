@@ -1,6 +1,6 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
-本页描述当前脚本实际提供的证据。开工清单与待补的判定见[工作线 A](../../docs/workstreams/gi-lab-full-test.md#a-可信对照)，最终画质与成本要求见[统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
+本页描述当前脚本实际提供的证据。开工清单与待补的判定见[计划 V2 的 A 卡](../../docs/design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)，最终画质与成本要求见[统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
 
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 | **快检（V1）** | 单机位按假设选择分项、收敛、缓存或计时，按根规则限制范围 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
 | 缺陷诊断（gi-lab） | T0–T3、检测器与归因。`--render-scale` 改内部尺寸，实际超分走 Native TSR | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
 
-工作线与结论：[gi-lab 全量测试工作线](../../docs/workstreams/gi-lab-full-test.md)。验证入口总表：[VALIDATION](../../docs/VALIDATION.md)。基线报告：[2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)。
+[终局架构 V2](../../docs/design/eengine-endgame-architecture-v2.md) · [验证入口](../../docs/VALIDATION.md) · [gi-lab 场景记录](../../docs/workstreams/gi-lab-full-test.md) · [2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)
 
 ---
 
@@ -113,7 +113,7 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 | 引擎编译产物 | `npm --prefix engine run build:test`（显示变换调用编译后的 `DisplayColorGrading`；缺失时 `parity.mjs` 自动补） |
 | 光源标定 | 每台机器 / Blender 版本一次：`blender -b --factory-startup --python tools/diagnostics/oracles/t1-cycles/calibrate.py -- --out .local/diagnostics/t1-calibration.json`（缺失时自动补） |
 
-新会话恢复进度：读工作线顶部「状态」与日志最后几条，再看 `docs/reports/` 最新报告；原始数据在 `.local/diagnostics/`。
+新会话从[计划 V2 的当前状态](../../docs/design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)恢复进度，按需查对应报告和 `.local/diagnostics/` 的原始数据。
 
 ## 3. 已知坑
 

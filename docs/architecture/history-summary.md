@@ -20,7 +20,7 @@ state: history
 
 ## 2026-12 已结项工作线
 
-原文已移入 `docs/history/workstreams/` 与 `docs/history/design/`（冻结，不作验收证据）。现役事实以源码为准；遗留项若在 gi-lab 全测中复现，按 [gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md) 处理。
+原文已移入 `docs/history/workstreams/` 与 `docs/history/design/`（冻结，不作验收证据）。现役事实以源码为准。遗留项可查 [gi-lab 场景记录](../workstreams/gi-lab-full-test.md)，按[终局架构 V2](../design/eengine-endgame-architecture-v2.md)及[重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md)归入相应模块。
 
 | 工作线 | 结论 | 遗留 |
 | --- | --- | --- |

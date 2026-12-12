@@ -17,7 +17,7 @@ verifies:
 
 从问题找 owner，不从历史版本号找实现。**现役行为以源码及直接消费者为准；设计不是上线证明，验证结果也不是产品承诺。**
 
-**开工先读 [gi-lab 工作线顶部状态](workstreams/gi-lab-full-test.md)。** 这里维护当前生产模块、下一张可开工卡与尚缺证据。接手 V2 时，从[可信对照 A](workstreams/gi-lab-full-test.md#a-可信对照)进入[重构计划](design/eengine-endgame-refactoring-plan-v2.md)，再按涉及的产品查[七个合同](design/eengine-endgame-architecture-v2.md)。验收口径查[验证入口](VALIDATION.md)和[统一账本](performance/README.md)。
+**本轮全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)开始。** 架构定义 C1–C7，配套[重构计划 V2](design/eengine-endgame-refactoring-plan-v2.md)维护 A–J 的状态、依赖和退出条件。首项是[计划 §2 · A 可信对照与证据身份](design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)。验收口径查[验证入口](VALIDATION.md)和[统一账本](performance/README.md)。
 
 ## 1. 从哪里开始
 
@@ -25,7 +25,7 @@ verifies:
 | --- | --- |
 | 确认产品负载、能力档和长期约束 | [产品边界](PRODUCT.md) · [WebGPU 能力合同](WEBGPU.md) · [Native Shading 不变量](architecture/native-shading.md) |
 | 追当前帧、资产或效果的执行路径 | [领域与 Owner 索引](domains/README.md) → 相关源码与直接消费者 |
-| 继续模块或准备交接 | 下面的工作线，先看顶部状态与当前模块；设计与日志从工作线进入 |
+| 继续全引擎重构或准备交接 | [重构计划 V2 的当前状态与执行顺序](design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序) |
 | 找稳定 ABI、协议或上游出处 | [规范](specs/README.md) · [ADR](adr/README.md) · [来源账本](porting/README.md) |
 | 选检查、定位失败、复现结果 | [验证入口](VALIDATION.md) · [统一性能与画质度量账本](performance/README.md) |
 | 看专题测评结论（日期快照） | `reports/`，最新：[引擎 vs Cycles 观感对标基线（2026-12-10）](reports/2026-12-10-cycles-parity-baseline/README.md) |
@@ -37,11 +37,12 @@ verifies:
 
 | 工作线 | 状态 |
 | --- | --- |
-| [gi-lab 全量测试与修复](workstreams/gi-lab-full-test.md) · [日志](workstreams/gi-lab-full-test-log.md) · [光照路线](design/eengine-lighting-shading-architecture-2026-12.md) · [诊断系统设计](design/eengine-render-diagnostics-v3-2026-12.md) | **主线**。M 编号指生产目标，V2 字母指重构依赖，具体衔接见工作线。 |
+| [终局架构 V2](design/eengine-endgame-architecture-v2.md) · [重构计划 V2](design/eengine-endgame-refactoring-plan-v2.md) | **全引擎主线**。七个跨系统合同与 A–J 执行计划。原 M 编号的依赖映射见计划 §1.1。 |
+| [gi-lab 场景记录](workstreams/gi-lab-full-test.md) · [日志](workstreams/gi-lab-full-test-log.md) · [原光照路线](design/eengine-lighting-shading-architecture-2026-12.md) · [诊断 v3](design/eengine-render-diagnostics-v3-2026-12.md) | 复现原有缺陷、回查旧测量与用例。 |
 | [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md) | 未闭合，暂停 |
 | [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md) | 未闭合，暂停 |
 
-已结项的工作线（V2 极致性能、渲染架构大重构、GI、植被、天空天气、局部光与后处理、森林密集场景、View Geometry 容量、PSO 冷编译、渲染诊断 v3）及两份体检 / 验收总账在 `docs/history/`，结论摘要见[历史架构摘要](architecture/history-summary.md)，实测与待清偿架构欠账见[统一性能与画质度量账本](performance/README.md)。
+早期「V2 极致性能」、渲染架构大重构、GI、植被、天空天气、局部光与后处理、森林密集场景、View Geometry 容量、PSO 冷编译、渲染诊断 v3 的原记录及两份体检 / 验收总账在 `docs/history/`。结论摘要见[历史架构摘要](architecture/history-summary.md)，实测与待清偿架构欠账见[统一性能与画质度量账本](performance/README.md)。
 
 ## 3. 历史与参考
 
@@ -56,7 +57,7 @@ verifies:
 | 产品目标、能力、不变量和稳定跨模块契约 | `PRODUCT.md`、`WEBGPU.md`、`architecture/` 与 `specs/`；跨模块决策留 `adr/`，来源留 `porting/` |
 | 现役 owner、生产/消费路径与已知缺口 | `domains/`；精确布局、默认值和可执行行为仍以源码为准 |
 | 目标结构、取舍和下一模块实现边界 | `design/`，**只用于跨模块的架构级改动**；不写日期化进度，不复制现役全链，不把未来方案当事实 |
-| 本轮改什么、验收什么、推进到哪 | 对应 `workstreams/` 的主页加一份日志；顶部状态、当前模块卡与证据链接。新任务在现有工作线下开卡，不另起工作线；日志只追加，不另起长期交接表 |
+| 本轮改什么、验收什么、推进到哪 | 全引擎重构由[计划 V2](design/eengine-endgame-refactoring-plan-v2.md)统一维护当前状态、模块卡与证据链接。专项在对应 `workstreams/` 主页和日志记录，日志只追加 |
 | 如何验证与怎样解读证据 | `VALIDATION.md`；测试入口与断言以 runner、manifest 和测试代码为准 |
 | 实测结果 | `performance/` 对应主题页；原始数据放 `.local/`，链接到测量证据，不把报告复制到设计或日志 |
 | 专题测评报告（用户要求留存） | `reports/<日期>-<主题>/`：报告正文 + 入库的关键图与指标 JSON；日期快照，复测写新报告，不改旧数字 |

@@ -26,11 +26,11 @@ verifies:
 
 # 渲染诊断系统 v3 设计：以真值和缺陷检测器为核心的效果靶场
 
-[Native Shading 不变量](../architecture/native-shading.md) · [DevTools 系统设计](EEngine-DevTools-System-Spec.md) · [验证入口](../VALIDATION.md) · [Validation Case 协议](../specs/validation-case.md) · [现役 A 卡](../workstreams/gi-lab-full-test.md#a-可信对照)
+[Native Shading 不变量](../architecture/native-shading.md) · [DevTools 系统设计](EEngine-DevTools-System-Spec.md) · [验证入口](../VALIDATION.md) · [Validation Case 协议](../specs/validation-case.md) · [终局架构 V2](eengine-endgame-architecture-v2.md) · [计划 V2 的 A 卡](eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)
 
 > 原 D4 中涉及证据完整性、测量纠偏和判定的任务按[V2 计划 A](eengine-endgame-refactoring-plan-v2.md)承接。诊断 v3 仍提供工具结构与历史设计依据。正式对标需逐项核对当前生产消费者、实际命令覆盖和参考资格。
 
-> **状态：已选定（2026-12-09 用户审阅批准）；2026-12-09 用户调整范围。** D1–D3 已闭合，D4 部分完成，执行并入 [gi-lab 全量测试工作线](../workstreams/gi-lab-full-test.md)（原工作线见 [历史](../history/workstreams/render-diagnostics-v3.md)）。**撤销**：§4 的 L0–L7 专用效果靶场、§6 中依赖专用靶场的交付，以及 §8 中以靶场为前提的 `tools/audit/` 退役；改为在 `gi-lab` 一个示例内用逐模块 Capture-only 反事实拆分耦合缺陷。其余结构（真值、探针、检测器、判定与台账、性能同账、门禁）继续有效。
+> **2026-12-09 原决策。** D1–D3 已闭合，D4 部分完成，当时并入 [gi-lab 场景验证](../workstreams/gi-lab-full-test.md)（原工作线见 [历史](../history/workstreams/render-diagnostics-v3.md)）。**撤销**：§4 的 L0–L7 专用效果靶场、§6 中依赖专用靶场的交付，以及 §8 中以靶场为前提的 `tools/audit/` 退役；改为在 `gi-lab` 一个示例内用逐模块 Capture-only 反事实拆分耦合缺陷。其余结构（真值、探针、检测器、判定与台账、性能同账、门禁）继续有效。
 
 ---
 
@@ -377,7 +377,7 @@ D1–D4 闭合后，种子集 S1–S5 全部能被自动发现和归因。之后
 | **迁入 `tools/diagnostics/`** | `white-furnace-audit.mjs`（变为 T3 用例）、`blender-cycles-aov.py`（变为 T1 生成器）、`visual-audit.py` / `visual-motion-forensics.py` 中可复用的指标算法（拆成检测器，并补齐自校准） |
 | **退役（D6）** | `run-audit.mjs` 的各个模式、`run-visual-motion-forensics.mjs`、`collect-batch*` 系列、`BASELINE_IMAGES` 旧截图基线、人工撰写结论的总账方式 |
 
-`docs/audits/` 下的两份总账已于 2026-12-09 移入 `docs/history/audits/`，不再作为验收依据。2026-12-09 起退役表不再以专用靶场为前提：`run-audit.mjs` 大场景模式保留，其余条目在 gi-lab 工作线中需要时逐项处理。
+`docs/audits/` 下的两份总账已于 2026-12-09 移入 `docs/history/audits/`，不再作为验收依据。2026-12-09 起退役表不再以专用靶场为前提。保留 `run-audit.mjs` 大场景模式，其余条目按[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)涉及的实际消费者逐项核对。
 
 ---
 

@@ -31,7 +31,7 @@ verifies:
 
 ## 终局对标的证据边界
 
-开工查[工作线 A 卡](workstreams/gi-lab-full-test.md#a-可信对照)。[诊断专题](research/2026-12-12-diagnostics-truth-and-roofline.md)列出问题与备选，[计划 A](design/eengine-endgame-refactoring-plan-v2.md)定义如何让测量可信，[设计 C7](design/eengine-endgame-architecture-v2.md)定义可比较的产品，[账本 P5](performance/README.md)定义目标。执行 J 时要同时提交独立参考、真实生产帧、性能和目视证据。当前脚本的退出码仅对其实际读取与检查的字段有效。
+全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)进入。[C7](design/eengine-endgame-architecture-v2.md#91-第一项可实施设计测量闭环)定义可比较的产品，[计划 V2 §2 的 A 卡](design/eengine-endgame-refactoring-plan-v2.md#2-a-可信对照与证据身份)规定实施与验收，[统一账本](performance/README.md)定义目标。疑难问题可回查[诊断专题](research/2026-12-12-diagnostics-truth-and-roofline.md)。执行 J 时要同时提交独立参考、真实生产帧、性能和目视证据。当前脚本的退出码仅对其实际读取与检查的字段有效。
 
 | 要回答的问题 | 对照 | 当前限制 |
 |---|---|---|
