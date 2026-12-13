@@ -5,9 +5,9 @@ import {
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
 } from "../deferred_surface_read.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
-import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "./gi_surface_cache.js";
+import { GI_SURFACE_CACHE_FEEDBACK_WGSL, GI_SURFACE_CACHE_LOOKUP_WGSL } from "./gi_surface_cache.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
-import { GI_WORLD_TRACE_FAR_RADIUS, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
+import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
 
 /** G6-P screen probe tile size in internal pixels (16x16 grid, 120x68 at 1080p, no checkerboard holes). */
 export const GI_SCREEN_PROBE_TILE = 16;
@@ -1187,7 +1187,9 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = gi_probe_ray_queue[id.x];
-  let hit = gi_world_trace_cone(item.point, item.vector, ${GI_WORLD_TRACE_FAR_RADIUS + 8.0}, GI_WORLD_TRACE_FINE_RADIUS);
+  // Exceed the full L2 clipmap diagonal (472.5 m) so unobstructed sky rays starting anywhere
+  // inside L1/L2 reach OUT_OF_WINDOW and return ESCAPE instead of stopping early as CLEAR_TO_END.
+  let hit = gi_world_trace_cone(item.point, item.vector, 512.0, GI_WORLD_TRACE_FINE_RADIUS);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
     // R4a: create the SurfaceCache cell on the projected surface point only; the stand-off point is a
     // read-only retry (creating there and at -0.06 / -0.20 m made cells off the surface that were born VOID).
@@ -1757,7 +1759,7 @@ export function giScreenProbeOctSpatialShWgsl(
   const reduceStart = octCells >> 1;
   return /* wgsl */ `
 ${sharedStructsWgsl(octSize)}
-${worldFeedback ? GI_SURFACE_CACHE_LOOKUP_WGSL : ""}
+${worldFeedback ? `${GI_SURFACE_CACHE_LOOKUP_WGSL}\n${GI_SURFACE_CACHE_FEEDBACK_WGSL}` : ""}
 
 @group(0) @binding(0) var<uniform> gi_probe_params: GiScreenProbeParams;
 @group(0) @binding(1) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
@@ -2143,29 +2145,26 @@ fn gi_screen_probe_oct_spatial_sh(
         let slot = gi_surface_cache_find_ready_readonly_at_lod(cPos, axis, lod);
         if slot >= 0 {
           let cellGeom = gi_surface_cache_read_geometry(u32(slot));
-          if dot(cellGeom.normal, cN) >= 0.80 {
-            let prevClip = gi_probe_params.prevViewProjection * vec4f(cellGeom.position, 1.0);
-            if prevClip.w > 0.0 {
-              let prevNdc = prevClip.xyz / prevClip.w;
-              let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-              let tilePx = f32(max(gi_probe_params.cfg.x, 1u));
-              let ownerCoord = vec2i(floor(prevUv * vec2f(gi_probe_params.dims.xy) / tilePx));
-              if all(ownerCoord == probeCoord) {
-                let normScale = (6.28318530718 / max(omegaSum, 4.2)) * GI_PROBE_INTERNAL_INV_SCALE;
-                gi_surface_cache_apply_sh2_feedback(
-                  u32(slot),
-                  wg_sh_r[pBaseCell],
-                  wg_sh_g[pBaseCell],
-                  wg_sh_b[pBaseCell],
-                  wg_sh2_r[pBaseCell],
-                  wg_sh2_g[pBaseCell],
-                  wg_sh2_b[pBaseCell],
-                  wg_sh2_c[pBaseCell],
-                  normScale,
-                  confidence
-                );
-              }
-            }
+          let cellSize = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+          let deltaCell = cellGeom.position - cPos;
+          // View-independent coplanarity & cell-footprint proximity guard (works on both static and
+          // moving cameras; FEEDBACK_BIT atomicOr guarantees at most 1 probe writes each cell per frame).
+          if dot(cellGeom.normal, cN) >= 0.80 &&
+            abs(dot(deltaCell, cN)) <= 0.35 * cellSize &&
+            dot(deltaCell, deltaCell) <= (0.85 * cellSize) * (0.85 * cellSize) {
+            let normScale = (6.28318530718 / max(omegaSum, 4.2)) * GI_PROBE_INTERNAL_INV_SCALE;
+            gi_surface_cache_apply_sh2_feedback(
+              u32(slot),
+              wg_sh_r[pBaseCell],
+              wg_sh_g[pBaseCell],
+              wg_sh_b[pBaseCell],
+              wg_sh2_r[pBaseCell],
+              wg_sh2_g[pBaseCell],
+              wg_sh2_b[pBaseCell],
+              wg_sh2_c[pBaseCell],
+              normScale,
+              confidence
+            );
           }
         }
       }`

@@ -714,6 +714,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   ): boolean {
     if (
       this.stopped ||
+      captureAmortizationOff("gi.surface-cache-birth") ||
       this.stepsSinceClear < 96 ||
       // M1 (2026-12-10): a stationary view keeps stepping every frame until it has converged (multi-bounce
       // energy needs throughput: lighting-parity floor indirect diffuse 0.67 -> 0.94 of Cycles at 2400 frames),
@@ -823,6 +824,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     const sharcSteady =
       queueFix &&
+      !captureAmortizationOff("gi.surface-cache-birth") &&
+      !captureAmortizationOff("revert.gi-cache-rate") &&
       respCode === 0 &&
       settledStillSteps >= GI_SURFACE_CACHE_RAMP_END_STEPS &&
       this.dirtyBurstSteps === 0 &&

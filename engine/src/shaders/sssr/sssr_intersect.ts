@@ -1005,7 +1005,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (!m4_refl) {
     let item_alpha = unpack2x16float(item.mask_alpha >> 16u).x;
     let mirror_fine_max = select(3.0, GI_WORLD_TRACE_FINE_RADIUS, item_alpha < 0.01);
-    let mirror_t_max = select(42.0, 64.0, item_alpha < 0.01);
+    let mirror_t_max = select(144.0, 512.0, gi_world_trace_has_far());
     let hit = gi_world_trace_cone(item.origin, item.direction, mirror_t_max, mirror_fine_max);
     var rad709 = vec3f(0.0);
     var dist = -1.0;
@@ -1090,17 +1090,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   // GI_WORLD_TRACE_OUT_OF_WINDOW automatically hands off to coarse 0.50 m the instant worldPos exits the fine cube),
   // preventing 1.6 m window and doorway apertures from sealing shut on glossy/metallic spheres (up to r = 0.35).
   let mirror_fine_max = mix(GI_WORLD_TRACE_FINE_RADIUS * 3.0, 5.0, smoothstep(0.34, 0.55, item_r));
-  var hit = gi_world_trace_cone(item.origin, world_dir, 64.0, mirror_fine_max);
+  // Exceed the full diagonal of the active clipmap (L1 139.4 m / L2 472.5 m) so sky rays never stop
+  // short inside L2 air as CLEAR_TO_END/UNKNOWN instead of returning ESCAPE.
+  let trace_t_max = select(144.0, 512.0, gi_world_trace_has_far());
+  let cont_t_cap = select(42.0, GI_WORLD_TRACE_FAR_RADIUS, gi_world_trace_has_far());
+  var hit = gi_world_trace_cone(item.origin, world_dir, trace_t_max, mirror_fine_max);
   if (
     hit.kind == ${GI_WORLD_TRACE_KIND.unknown}u &&
     hit.steps >= GI_WORLD_TRACE_S_MAX &&
     hit.t > 2.0 &&
-    hit.t < 42.0
+    hit.t < cont_t_cap
   ) {
     // Escaping window/atrium ray spent most of its 48-step budget inside fine interior bricks; run a coarse-only
-    // continuation (fineMaxT = 0.0 -> 3.5 m empty-brick DDA) to either confirm sky escape or hit far outer walls.
+    // continuation (fineMaxT = 0.0 -> 3.5 m / 14.0 m empty-brick DDA) to either confirm sky escape or hit far outer walls.
     let base_t = hit.t;
-    var cont = gi_world_trace_cone(item.origin + world_dir * base_t, world_dir, 64.0 - base_t, 0.0);
+    var cont = gi_world_trace_cone(item.origin + world_dir * base_t, world_dir, trace_t_max - base_t, 0.0);
     cont.t += base_t;
     hit = cont;
   }

@@ -180,7 +180,8 @@ function readCells(s, box) {
     const need = box ? [res.keys, res.life, res.geometry, res.indirect, res.sun, res.material, res.counters] : [res.keys, res.life, res.counters];
     const bufs = await Promise.all(need.map(read));
     const keys = new Uint32Array(bufs[0]), life = new Uint32Array(bufs[1]);
-    const N = keys.length, st = [0, 0, 0, 0];
+    // keys carries an 8,192-word active bitset appended after the GI_SURFACE_CACHE_CAPACITY (life.length) cells.
+    const N = Math.min(keys.length, life.length), st = [0, 0, 0, 0];
     let empty = 0, wide = 0;
     for (let i = 0; i < N; i++) { if (keys[i] < 3) { empty++; continue; } st[(life[i] >> 16) & 3]++; wide += (life[i] >> 19) & 1; }
     const out = { capacity: N, occupancy: +((N - empty) / N).toFixed(4), wide, byState: { new: st[0], pending: st[1], ready: st[2], void: st[3] } };
@@ -339,7 +340,8 @@ export const CHECKS = {
           await rb.mapAsync(GPUMapMode.READ); const a = rb.getMappedRange().slice(0); rb.unmap(); rb.destroy(); return a;
         };
         const [kb, lb, ib] = await Promise.all([res.keys, res.life, res.indirect].map(read));
-        const keys = new Uint32Array(kb), life = new Uint32Array(lb), ind = new Uint32Array(ib), N = keys.length, iw = ind.length / N;
+        const keys = new Uint32Array(kb), life = new Uint32Array(lb), ind = new Uint32Array(ib);
+        const N = Math.min(keys.length, life.length), iw = ind.length / N;
         const f16 = (h) => { const e = (h >> 10) & 31, m = h & 1023; return e === 0 ? m * 2 ** -24 : e === 31 ? NaN : (1 + m / 1024) * 2 ** (e - 15); };
         let n = 0, sum = 0, hist = 0;
         for (let i = 0; i < N; i++) {
@@ -525,7 +527,7 @@ export const CHECKS = {
       const [kb, lb, gb, ib, sb, mb, ob] = await Promise.all([res.keys, res.life, res.geometry, res.indirect, res.sun, res.material, res.local].map(read));
       const keys = new Uint32Array(kb), life = new Uint32Array(lb), gu = new Uint32Array(gb), gf = new Float32Array(gb);
       const ind = new Uint32Array(ib), sun = new Uint32Array(sb), mat = new Uint32Array(mb), loc = new Uint32Array(ob);
-      const N = keys.length, iw = ind.length / N, mw = mat.length / N, lw = loc.length / N;
+      const N = Math.min(keys.length, life.length), iw = ind.length / N, mw = mat.length / N, lw = loc.length / N;
       const f16 = (h) => { const e = (h >> 10) & 31, m = h & 1023, sg = h & 0x8000 ? -1 : 1; return e === 0 ? sg * m * 2 ** -24 : e === 31 ? NaN : sg * (1 + m / 1024) * 2 ** (e - 15); };
       const snorm = (v) => Math.max(-1, ((v << 16) >> 16) / 32767);
       const sunDir = diag.sunDirection, sunIrr = diag.sunIrradiance;

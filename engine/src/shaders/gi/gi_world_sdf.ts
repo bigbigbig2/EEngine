@@ -547,7 +547,9 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
               }
               nearest0 = min(nearest0, wd0);
             } else if !fine && orthogonal && obbDist0 > 0.0 {
-              let minClamp = select(voxelSize * 0.75, voxelSize * 0.42, far);
+              // Keep OBB fallback strictly above hitEps (0.50 * voxelSize) for both L1 and L2 so hollow/concave
+              // far buildings never solidify into false OBB walls.
+              let minClamp = voxelSize * 0.75;
               nearest0 = min(nearest0, max(obbDist0, minClamp));
             }
           }
@@ -580,7 +582,7 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
               }
               nearest1 = min(nearest1, wd1);
             } else if !fine && orthogonal && obbDist1 > 0.0 {
-              let minClamp = select(voxelSize * 0.75, voxelSize * 0.42, far);
+              let minClamp = voxelSize * 0.75;
               nearest1 = min(nearest1, max(obbDist1, minClamp));
             }
           }

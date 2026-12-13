@@ -402,9 +402,9 @@ export async function runGiWorldStatsGpu() {
     let occupied = 0, adjacentClusters = 0;
     const byState = { new: 0, pending: 0, ready: 0, void: 0 };
     for (let i = 0; i < GI_SURFACE_CACHE_CAPACITY; i++) {
-      if (keys[i] !== 0) {
+      if (keys[i] >= 3) {
         occupied++;
-        if (keys[(i + GI_SURFACE_CACHE_CAPACITY - 1) % GI_SURFACE_CACHE_CAPACITY] !== 0) adjacentClusters++;
+        if (keys[(i + GI_SURFACE_CACHE_CAPACITY - 1) % GI_SURFACE_CACHE_CAPACITY] >= 3) adjacentClusters++;
         const st = (life[i] >> 16) & 3;
         if (st === GI_SURFACE_CACHE_STATE.new) byState.new++;
         else if (st === GI_SURFACE_CACHE_STATE.pending) byState.pending++;

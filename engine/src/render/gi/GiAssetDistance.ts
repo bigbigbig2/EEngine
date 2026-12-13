@@ -169,11 +169,16 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
     }
     return { indexWord, pageWord };
   };
-  // Phase 1: admit mip 2 (coarse) across all active assets first so coarse coverage never starves.
+  // Phase 1: admit mip 2 (coarse) across all active (+-63 m leased) assets first so near/mid coverage never starves.
+  // Phase 2: admit mip 0 (fine) for active (+-63 m) assets before inactive far-field assets so near 0.10 m fine SDF
+  //          never loses budget to far silhouettes.
+  // Phase 3: admit mip 2 ONLY for inactive far-field assets (63..161 m) from remaining directory budget so Level-2
+  //          +-161 m SDF populates far silhouettes without coupling the +-63 m exact BLAS lease.
   const staged: {
     key: readonly [number, number, number];
     source: GeometryMeshSdfSourceV1;
     local: number;
+    active: boolean;
     coarsenRatio: number;
     mip2: CompactedMip | null;
     mip0: CompactedMip | null;
@@ -190,14 +195,15 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
         key: [lease.productTableSlot, lease.productGeneration, lease.assetReferenceBegin + local],
         source,
         local,
+        active: true,
         coarsenRatio,
         mip2: takeCompacted(source, local, 2),
         mip0: null
       });
     }
   }
-  // Phase 2: admit mip 0 (fine) prioritizing auto-coarsened architectural assets (whose mip 2 is
-  // 4x coarser than world voxelSize) before un-coarsened props (whose mip 2 already matches 0.4m).
+  // Phase 2: admit mip 0 (fine) strictly for active (+-63 m) assets, prioritizing auto-coarsened architectural assets
+  // (whose mip 2 is 4x coarser than world voxelSize) before un-coarsened props (whose mip 2 already matches 0.4m).
   // On Gen 1 ("coarse") cold-start of large multi-asset worlds (> 4 MiB mip 0 bricks, e.g. Warehouse/Bistro),
   // publish mip 2 immediately so GI lights up within seconds, then Gen 2 ("fine") upgrades mip 0 in background.
   let estimatedMip0Bytes = 0;
@@ -221,6 +227,29 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
     entry.mip0 = mip0;
     if (mip0 === null && entry.mip2 !== null) {
       mip0FallbackRows++;
+    }
+  }
+  // Phase 3: admit mip 2 ONLY for inactive far-field assets (63..161 m) from remaining budget.
+  for (const { source, lease } of opened) {
+    const minH = sourceMinBrixel.get(source) ?? 1;
+    for (const [local, demand] of lease.cut.assets.entries()) {
+      if (demand.active) {
+        continue;
+      }
+      const asset = source.section.assets[local];
+      if (asset === undefined) {
+        continue;
+      }
+      const coarsenRatio = minH > 0 ? asset.brixelSize / minH : 1;
+      staged.push({
+        key: [lease.productTableSlot, lease.productGeneration, lease.assetReferenceBegin + local],
+        source,
+        local,
+        active: false,
+        coarsenRatio,
+        mip2: takeCompacted(source, local, 2),
+        mip0: null
+      });
     }
   }
   const pageTasks: {
@@ -252,7 +281,7 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
         ? excluded || hasCookedBricks
           ? 1
           : 0
-        : entry.mip0 === null && entry.mip2 !== null && (asset?.brickCount[0] ?? 0) > 0
+        : entry.active && entry.mip0 === null && entry.mip2 !== null && (asset?.brickCount[0] ?? 0) > 0
           ? 2
           : 0;
     return {

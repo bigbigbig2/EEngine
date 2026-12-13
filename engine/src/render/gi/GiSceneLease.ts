@@ -102,7 +102,7 @@ export class GiSceneLease {
     private readonly accounting: ResourceAccounting | undefined,
     private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined
   ) {
-    const minStorageBuffers = 8;
+    const minStorageBuffers = 12;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
     if (maxStorage < minStorageBuffers) {
       throw new Error(

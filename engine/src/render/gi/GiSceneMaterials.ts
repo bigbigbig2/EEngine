@@ -318,11 +318,12 @@ export class GiSceneMaterials extends GiGpuOwner {
         { binding: 7, resource: outRange },
       ],
     });
-    const classify = timestampWrites === undefined && this.passes[phase].length > 0
-      ? command.beginComputePass({ label: "GI classify hit routes" }, 324)
-      : this.passes[phase].length === 0 && timestampWrites !== undefined
-        ? command.gpu_encoder.beginComputePass({ label: "GI classify hit routes", timestampWrites })
-        : command.beginComputePass({ label: "GI classify hit routes" }, 324);
+    const classify =
+      timestampWrites === undefined
+        ? command.beginComputePass({ label: "GI classify hit routes" }, 324)
+        : this.passes[phase].length === 0
+          ? command.gpu_encoder.beginComputePass({ label: "GI classify hit routes", timestampWrites })
+          : command.gpu_encoder.beginComputePass({ label: "GI classify hit routes" });
     classify.setPipeline(this.classify);
     classify.setBindGroup(0, classifyGroup);
     if (indirectDispatch !== undefined) {

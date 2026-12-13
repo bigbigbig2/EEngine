@@ -241,6 +241,7 @@ export class SssrRuntime {
   private pendingStableMotionFrames = 0;
   private historyKey = "";
   private invalid = true;
+  private clearSurfacesPending: [boolean, boolean] = [false, false];
   private lastFence: Promise<void> | null = null;
   private retiredBytes = 0;
   private retiredGpuBytes = 0;
@@ -1137,9 +1138,13 @@ export class SssrRuntime {
       size: input.diagnostic ? set.capacity.workPixels * 4 : 4
     };
     encoder.clearBuffer(set.counts);
-    // Clear the target workSurface buffer once per 4095-frame tag epoch (after initial wrap)
-    // to guarantee 0 stale-tag wrap collisions while costing 0 B on frame 0 and normal frames.
-    if (pending.frameTag === 1 && this.submittedPhase > 0) {
+    // Clear the target workSurface buffer after invalidate() (both ping-pong slots) and once per
+    // 4095-frame tag epoch (frameTag 1 & 2 cover both ping-pong buffers) so stale 12-bit tags
+    // can never collide across pose revisits or epoch wraps while costing 0 B on steady frames.
+    if (
+      this.clearSurfacesPending[write] ||
+      ((pending.frameTag === 1 || pending.frameTag === 2) && this.submittedPhase >= 2)
+    ) {
       encoder.clearBuffer(set.surfaces[write]);
     }
 
@@ -1427,6 +1432,9 @@ export class SssrRuntime {
     }
     if (pending.set !== this.active) {
       this.retire(this.active, this.lastFence);
+      this.clearSurfacesPending = [false, false];
+    } else {
+      this.clearSurfacesPending[pending.write] = false;
     }
     this.active = pending.set;
     this.active.unsubmittedUploads = false;
@@ -1466,6 +1474,7 @@ export class SssrRuntime {
       throw new Error("Unified Reflections invalidation requires a frame boundary");
     }
     this.invalid = true;
+    this.clearSurfacesPending = [true, true];
     this.submittedPhase = 0;
     this.staticFrames = 0;
     this.stableMotionFrames = 0;
@@ -1479,6 +1488,7 @@ export class SssrRuntime {
     this.retire(this.active, this.lastFence);
     this.active = null;
     this.invalid = true;
+    this.clearSurfacesPending = [false, false];
     this.submittedPhase = 0;
     this.staticFrames = 0;
     this.stableMotionFrames = 0;

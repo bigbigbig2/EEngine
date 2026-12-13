@@ -366,6 +366,8 @@ export class GiWorldSdf {
   private tablePatchPipeline: GPUComputePipeline | null = null;
   private pipelinePending: Promise<void> | null = null;
   private initialComposeDone = false;
+  private farTilesComposed = 0;
+  private farWindowActive = false;
   private diagnosticResetPending = false;
   private stopped = false;
   /** True while the active generation's instance count exceeds `GI_SCENE_INSTANCE_LIMIT` (Card C C3);
@@ -618,6 +620,8 @@ export class GiWorldSdf {
 
   private resetLiveTablesColdStart(): void {
     this.initialComposeDone = false;
+    this.farTilesComposed = 0;
+    this.farWindowActive = false;
     this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED);
     this.fineTableLocal.subarray(0, GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
     this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED);
@@ -626,6 +630,30 @@ export class GiWorldSdf {
     this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
     this.device.queue.writeBuffer(this.windowUniform, 0, this.zeroWindowUniform);
     this.previousOrigin = [null, null, null];
+  }
+
+  private writeWindowUniform(): void {
+    const fineOrigin = this.previousOrigin[0];
+    const coarseOrigin = this.previousOrigin[1];
+    const farOrigin = this.previousOrigin[2];
+    const fy16 = (farOrigin?.[1] ?? 0) & 0xffff;
+    const fx16 = (farOrigin?.[0] ?? 0) & 0xffff;
+    const fz16 = (farOrigin?.[2] ?? 0) & 0xffff;
+    this.windowScratch[0] = fineOrigin?.[0] ?? 0;
+    this.windowScratch[1] = fineOrigin?.[1] ?? 0;
+    this.windowScratch[2] = fineOrigin?.[2] ?? 0;
+    this.windowScratch[3] =
+      ((fineOrigin !== null ? 1 : 0) |
+        (farOrigin !== null && this.farWindowActive ? 2 : 0) |
+        (coarseOrigin !== null ? 4 : 0) |
+        8 |
+        (fy16 << 16)) |
+      0;
+    this.windowScratch[4] = coarseOrigin?.[0] ?? 0;
+    this.windowScratch[5] = coarseOrigin?.[1] ?? 0;
+    this.windowScratch[6] = coarseOrigin?.[2] ?? 0;
+    this.windowScratch[7] = (fx16 | (fz16 << 16)) | 0;
+    this.device.queue.writeBuffer(this.windowUniform, 0, this.windowScratch);
   }
 
   /** Requests a full cold-start World SDF table & origin reset on the next `compose()` (Card C C7 diagnostic revisit). */
@@ -669,7 +697,7 @@ export class GiWorldSdf {
         this.directoryGeneration = -1;
         this.resetLiveTablesColdStart();
       }
-      sharedPass?.end();
+      // Do NOT end `sharedPass`: when supplied, GiRenderer transfers pass ownership to GiSurfaceCache.step().
       return;
     }
     this.currentInstanceOverflow = false;
@@ -780,7 +808,14 @@ export class GiWorldSdf {
         }
       }
     }
-    if (this.directory === null || this.pipeline === null || this.tablePatchPipeline === null) return;
+    if (
+      this.directory === null ||
+      this.directoryGeneration !== generation.serial ||
+      this.pipeline === null ||
+      this.tablePatchPipeline === null
+    ) {
+      return;
+    }
 
     let originChanged = false;
     const fineNew: GiWorldSdfRequest[] = [];
@@ -814,8 +849,9 @@ export class GiWorldSdf {
     }
     if (fineNew.length > 0 || coarseNew.length > 0 || farNew.length > 0) {
       // Compose the immediate near-field fine sphere (up to 1536 fine pages = ~4.8 m radius,
-      // 3 cold-start batches) strictly BEFORE coarse/far pages so near-camera rays never drop from
-      // uncomposed fine UNKNOWN into 0.5 m coarse voxels and poison SurfaceCache cells.
+      // 3 cold-start batches) strictly BEFORE coarse/far pages so near-camera rays never hit
+      // uncomposed near-field fine UNKNOWN. Interleave L2 far pages across the remaining L0/L1
+      // stream so L2 populates promptly while `farWindowActive` stays false until initial L2 pages finish.
       const fineLead = !this.initialComposeDone ? Math.min(fineNew.length, 1536) : 0;
       const ordered: GiWorldSdfRequest[] = [];
       for (let i = 0; i < fineLead; i++) {
@@ -823,37 +859,25 @@ export class GiWorldSdf {
       }
       const remFine = fineNew.length - fineLead;
       const maxLen = Math.max(remFine, coarseNew.length);
+      let farCursor = 0;
       for (let i = 0; i < maxLen; i++) {
-        if (i < remFine) ordered.push(fineNew[fineLead + i]!);
-        if (i < coarseNew.length) ordered.push(coarseNew[i]!);
+        if (i < remFine) {
+          ordered.push(fineNew[fineLead + i]!);
+        }
+        if (i < coarseNew.length) {
+          ordered.push(coarseNew[i]!);
+        }
+        if ((i & 3) === 3 && farCursor < farNew.length) {
+          ordered.push(farNew[farCursor++]!);
+        }
       }
-      for (let i = 0; i < farNew.length; i++) {
-        ordered.push(farNew[i]!);
+      while (farCursor < farNew.length) {
+        ordered.push(farNew[farCursor++]!);
       }
       this.backlog.unshift(...ordered);
     }
     if (originChanged) {
-      const fineOrigin = this.previousOrigin[0];
-      const coarseOrigin = this.previousOrigin[1];
-      const farOrigin = this.previousOrigin[2];
-      const fy16 = (farOrigin?.[1] ?? 0) & 0xffff;
-      const fx16 = (farOrigin?.[0] ?? 0) & 0xffff;
-      const fz16 = (farOrigin?.[2] ?? 0) & 0xffff;
-      this.windowScratch[0] = fineOrigin?.[0] ?? 0;
-      this.windowScratch[1] = fineOrigin?.[1] ?? 0;
-      this.windowScratch[2] = fineOrigin?.[2] ?? 0;
-      this.windowScratch[3] =
-        ((fineOrigin !== null ? 1 : 0) |
-          (farOrigin !== null ? 2 : 0) |
-          (coarseOrigin !== null ? 4 : 0) |
-          8 |
-          (fy16 << 16)) |
-        0;
-      this.windowScratch[4] = coarseOrigin?.[0] ?? 0;
-      this.windowScratch[5] = coarseOrigin?.[1] ?? 0;
-      this.windowScratch[6] = coarseOrigin?.[2] ?? 0;
-      this.windowScratch[7] = (fx16 | (fz16 << 16)) | 0;
-      this.device.queue.writeBuffer(this.windowUniform, 0, this.windowScratch);
+      this.writeWindowUniform();
     }
     if (originChanged || this.backlogNeedsCompaction) {
       giWorldSdfCompactRequests(this.backlog, this.previousOrigin, GI_WORLD_SDF_TABLE_DIM, this.backlogSlots);
@@ -977,8 +1001,26 @@ export class GiWorldSdf {
     pass.dispatchWorkgroups(batch.length);
     if (ownPass) pass.end();
     const previousInitialComposeDone = this.initialComposeDone;
+    const previousFarWindowActive = this.farWindowActive;
+    let farInBatch = 0;
+    for (let at = 0; at < batch.length; at++) {
+      if (batch[at]!.level === 2) {
+        farInBatch++;
+      }
+    }
     this.tilesComposed += batch.length;
-    if (this.backlog.length === 0) this.initialComposeDone = true;
+    this.farTilesComposed += farInBatch;
+    if (this.backlog.length === 0) {
+      this.initialComposeDone = true;
+    }
+    if (
+      !this.farWindowActive &&
+      this.farTilesComposed > 0 &&
+      !this.backlog.some((item) => item.level === 2)
+    ) {
+      this.farWindowActive = true;
+      this.writeWindowUniform();
+    }
     command.observeSubmission({
       submitted: () => {},
       aborted: () => {
@@ -993,7 +1035,12 @@ export class GiWorldSdf {
         this.backlog.unshift(...batch);
         this.backlogNeedsCompaction = true;
         this.tilesComposed -= batch.length;
+        this.farTilesComposed -= farInBatch;
         this.initialComposeDone = previousInitialComposeDone;
+        if (this.farWindowActive !== previousFarWindowActive) {
+          this.farWindowActive = previousFarWindowActive;
+          this.writeWindowUniform();
+        }
       },
       failed: () => {},
     });
@@ -1026,6 +1073,7 @@ export class GiWorldSdf {
       !this.diagnosticResetPending &&
       this.pipeline !== null &&
       this.directory !== null &&
+      this.directoryGeneration >= 0 &&
       this.previousOrigin[0] !== null &&
       this.previousOrigin[1] !== null &&
       this.previousOrigin[2] !== null &&

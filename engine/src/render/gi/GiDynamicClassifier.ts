@@ -353,17 +353,7 @@ export function giCompactDirtyBoxesLinear(
     const cz = Math.floor(((v.min[2] + v.max[2]) * 0.5) / GI_DIRTY_PAGE_SPAN_M);
     const pKey = `${cx},${cy},${cz}`;
     const existing = pageMap.get(pKey);
-    if (existing !== undefined && pageMap.size >= maxCompactBoxes) {
-      existing.min[0] = Math.min(existing.min[0], v.min[0]);
-      existing.min[1] = Math.min(existing.min[1], v.min[1]);
-      existing.min[2] = Math.min(existing.min[2], v.min[2]);
-      existing.max[0] = Math.max(existing.max[0], v.max[0]);
-      existing.max[1] = Math.max(existing.max[1], v.max[1]);
-      existing.max[2] = Math.max(existing.max[2], v.max[2]);
-      existing.influenceRadius = Math.max(existing.influenceRadius, v.influenceRadius);
-      existing.eventMask |= v.eventMask;
-      merges++;
-    } else if (existing !== undefined) {
+    if (existing !== undefined) {
       existing.min[0] = Math.min(existing.min[0], v.min[0]);
       existing.min[1] = Math.min(existing.min[1], v.min[1]);
       existing.min[2] = Math.min(existing.min[2], v.min[2]);
@@ -393,14 +383,30 @@ export function giCompactDirtyBoxesLinear(
         eventMask: v.eventMask,
       });
     } else {
-      // Fold any remaining overflow into the nearest-bucket tail slot so 100% coverage is mathematically preserved.
-      const last = out[out.length - 1]!;
-      const unionMask = giDirtyBoxEventMask(last) | v.eventMask;
-      out[out.length - 1] = {
-        min: [Math.min(last.min[0], v.min[0]), Math.min(last.min[1], v.min[1]), Math.min(last.min[2], v.min[2])],
-        max: [Math.max(last.max[0], v.max[0]), Math.max(last.max[1], v.max[1]), Math.max(last.max[2], v.max[2])],
+      // Fold any >1,024 overflow into the spatially nearest compacted box to preserve 100% coverage without corridor bloat.
+      const vcx = (v.min[0] + v.max[0]) * 0.5;
+      const vcy = (v.min[1] + v.max[1]) * 0.5;
+      const vcz = (v.min[2] + v.max[2]) * 0.5;
+      let bestIdx = out.length - 1;
+      let bestDist2 = Infinity;
+      for (let j = 0; j < out.length; j++) {
+        const cand = out[j]!;
+        const dx = (cand.min[0] + cand.max[0]) * 0.5 - vcx;
+        const dy = (cand.min[1] + cand.max[1]) * 0.5 - vcy;
+        const dz = (cand.min[2] + cand.max[2]) * 0.5 - vcz;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bestDist2) {
+          bestDist2 = d2;
+          bestIdx = j;
+        }
+      }
+      const target = out[bestIdx]!;
+      const unionMask = giDirtyBoxEventMask(target) | v.eventMask;
+      out[bestIdx] = {
+        min: [Math.min(target.min[0], v.min[0]), Math.min(target.min[1], v.min[1]), Math.min(target.min[2], v.min[2])],
+        max: [Math.max(target.max[0], v.max[0]), Math.max(target.max[1], v.max[1]), Math.max(target.max[2], v.max[2])],
         kind: kindFromEventMask(unionMask),
-        influenceRadius: Math.max(last.influenceRadius, v.influenceRadius),
+        influenceRadius: Math.max(target.influenceRadius, v.influenceRadius),
         eventMask: unionMask,
       };
       merges++;
@@ -451,24 +457,32 @@ export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[]): {
   const bucketLists = new Map<number, number[]>();
   let unionEventMask = 0;
 
+  const invPageSpanF32 = Math.fround(1 / GI_DIRTY_PAGE_SPAN_M);
+  // Cover both f64 floor(v / 3.5) and GPU f32 floor(f32(v) * f32(1/3.5)) so negative multiples of 3.5
+  // (e.g. -10.5 where f32 product rounds to -3.0000001 -> page -4) never miss GPU bitmask invalidation.
+  const pageMin = (v: number): number =>
+    Math.min(Math.floor(v / GI_DIRTY_PAGE_SPAN_M), Math.floor(Math.fround(Math.fround(v) * invPageSpanF32)));
+  const pageMax = (v: number): number =>
+    Math.max(Math.floor(v / GI_DIRTY_PAGE_SPAN_M), Math.floor(Math.fround(Math.fround(v) * invPageSpanF32)));
+
   for (let i = 0; i < count; i++) {
     const b = compacted.boxes[i]!;
     const mask = giDirtyBoxEventMask(b);
     unionEventMask |= mask;
     const r = Math.max(0, b.influenceRadius);
-    const coreMinX = Math.floor(b.min[0] / GI_DIRTY_PAGE_SPAN_M);
-    const coreMaxX = Math.floor(b.max[0] / GI_DIRTY_PAGE_SPAN_M);
-    const coreMinY = Math.floor(b.min[1] / GI_DIRTY_PAGE_SPAN_M);
-    const coreMaxY = Math.floor(b.max[1] / GI_DIRTY_PAGE_SPAN_M);
-    const coreMinZ = Math.floor(b.min[2] / GI_DIRTY_PAGE_SPAN_M);
-    const coreMaxZ = Math.floor(b.max[2] / GI_DIRTY_PAGE_SPAN_M);
+    const coreMinX = pageMin(b.min[0]);
+    const coreMaxX = pageMax(b.max[0]);
+    const coreMinY = pageMin(b.min[1]);
+    const coreMaxY = pageMax(b.max[1]);
+    const coreMinZ = pageMin(b.min[2]);
+    const coreMaxZ = pageMax(b.max[2]);
 
-    const haloMinX = Math.floor((b.min[0] - r) / GI_DIRTY_PAGE_SPAN_M);
-    const haloMaxX = Math.floor((b.max[0] + r) / GI_DIRTY_PAGE_SPAN_M);
-    const haloMinY = Math.floor((b.min[1] - r) / GI_DIRTY_PAGE_SPAN_M);
-    const haloMaxY = Math.floor((b.max[1] + r) / GI_DIRTY_PAGE_SPAN_M);
-    const haloMinZ = Math.floor((b.min[2] - r) / GI_DIRTY_PAGE_SPAN_M);
-    const haloMaxZ = Math.floor((b.max[2] + r) / GI_DIRTY_PAGE_SPAN_M);
+    const haloMinX = pageMin(b.min[0] - r);
+    const haloMaxX = pageMax(b.max[0] + r);
+    const haloMinY = pageMin(b.min[1] - r);
+    const haloMaxY = pageMax(b.max[1] + r);
+    const haloMinZ = pageMin(b.min[2] - r);
+    const haloMaxZ = pageMax(b.max[2] + r);
 
     const spanPages = (haloMaxX - haloMinX + 1) * (haloMaxY - haloMinY + 1) * (haloMaxZ - haloMinZ + 1);
     if (spanPages > GI_DIRTY_PAGE_BUCKETS) {

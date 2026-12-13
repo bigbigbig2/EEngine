@@ -561,7 +561,8 @@ export async function runGiG2SponzaGpu() {
       const lifeWords = await readBufferTyped(device, wState.surfaceCache.lookupResources.life, Uint32Array, wState.surfaceCache.lookupResources.life.size);
       const keyWords = await readBufferTyped(device, wState.surfaceCache.lookupResources.keys, Uint32Array, wState.surfaceCache.lookupResources.keys.size);
       const counts = { tag, new: 0, pending: 0, ready: 0, void: 0, occupied: 0 };
-      for (let i = 0; i < keyWords.length; i++) {
+      const cellCount = Math.min(keyWords.length, lifeWords.length);
+      for (let i = 0; i < cellCount; i++) {
         if (keyWords[i] < 3) continue;
         counts.occupied++;
         const st = (lifeWords[i] >>> 16) & 3;

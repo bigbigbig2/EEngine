@@ -501,7 +501,10 @@ export async function runGiSdfTraceSponzaGpu() {
         } else if (kind === GI_WORLD_TRACE_KIND.escape) {
           classified++; // also acceptable: the nearby surface was just outside the fine band's actual reach
           nearSurfaceByKind.escape++;
-        } else if (kind === GI_WORLD_TRACE_KIND.unknown && repSteps < 48 && repT >= ray.tMax - 1e-3) {
+        } else if (
+          kind === GI_WORLD_TRACE_KIND.clearToEnd ||
+          (kind === GI_WORLD_TRACE_KIND.unknown && repSteps < 48 && repT >= ray.tMax - 1e-3)
+        ) {
           // Cleanly cleared [0, tMax] without hitting any surface or exhausting S_max;
           // gi_world_trace returns Unknown at tMax < COARSE_RADIUS rather than Escape.
           classified++;

@@ -101,12 +101,31 @@ export class GiExactTrace extends GiGpuOwner {
     }
     this.observe(command);
     query.encode(command, rays, hits, count, 0, 0, timings?.(`${stage} query`), indirectDispatch, indirectOffset, uncachedQueryIndirectOffset);
-    if (!materials.hasCoverage) {
-      return;
-    }
     const coverageBytes = count * GI_SCENE_MATERIAL_BYTES;
     const rayBytes = count * GI_SCENE_RAY_BYTES;
     const hitBytes = count * GI_SCENE_HIT_BYTES;
+    if (!materials.hasCoverage) {
+      // Anchor A3: if no coverage routes were compiled yet an AlphaTested instance was struck,
+      // convert that unresolved MASK hit to GI_LEAF_UNKNOWN (2u) instead of leaving solid GI_LEAF_HIT.
+      command.clearBuffer(this.coverage, 0, coverageBytes);
+      command.copyBufferToBuffer(this.continuationReset, 0, this.continuationIndirect[0], 0, 32);
+      this.pass(
+        command,
+        0,
+        count,
+        [
+          [0, rays, 0, rayBytes],
+          [1, hits, 0, hitBytes],
+          [2, this.coverage, 0, coverageBytes],
+          [3, this.continuation, 0, rayBytes],
+          [5, this.continuationIndirect[0], 0, 32],
+        ],
+        timings?.(`${stage} mask`),
+        indirectDispatch,
+        indirectOffset
+      );
+      return;
+    }
     command.clearBuffer(this.coverage, 0, coverageBytes);
     materials.encode(command, hits, this.coverage, true, undefined, count, timings?.(`${stage} coverage`), indirectDispatch, indirectOffset);
     command.copyBufferToBuffer(this.continuationReset, 0, this.continuationIndirect[0], 0, 32);

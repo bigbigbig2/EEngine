@@ -58,7 +58,7 @@ export const GI_WORLD_TRACE_S_MAX = 112;
 export const GI_WORLD_TRACE_WORKGROUP = 32;
 export const GI_WORLD_TRACE_RAY_BYTES = 32;
 export const GI_WORLD_TRACE_HIT_BYTES = 48;
-export const GI_WORLD_TRACE_KIND = Object.freeze({ hit: 0, escape: 1, unknown: 2 });
+export const GI_WORLD_TRACE_KIND = Object.freeze({ hit: 0, escape: 1, unknown: 2, clearToEnd: 3 });
 
 export const GI_WORLD_TRACE_WGSL = /* wgsl */ `
 // Ported traversal & R8_UNORM brick sphere-trace from AMD FidelityFX SDK Brixelizer
@@ -382,8 +382,15 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
   var t = 0.0;
   var level = 0u;
   var steps = 0u;
+  var hasProvenStep = false;
   loop {
-    if steps >= GI_WORLD_TRACE_S_MAX || t >= tMax {
+    if t >= tMax {
+      hit.kind = select(${GI_WORLD_TRACE_KIND.unknown}u, ${GI_WORLD_TRACE_KIND.clearToEnd}u, hasProvenStep);
+      hit.t = t;
+      hit.steps = steps;
+      return hit;
+    }
+    if steps >= GI_WORLD_TRACE_S_MAX {
       hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
       hit.t = t;
       hit.steps = steps;
@@ -392,17 +399,11 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     let fine = level == 0u;
     let far = level == 2u;
     let fineLimit = min(GI_WORLD_TRACE_COARSE_RADIUS, fineMaxT);
-    let radius = select(select(GI_WORLD_TRACE_COARSE_RADIUS, fineLimit, fine), GI_WORLD_TRACE_FAR_RADIUS, far);
-    if t >= radius {
-      if level < maxLevel {
-        level++;
-        continue;
-      }
-      hit.kind = ${GI_WORLD_TRACE_KIND.escape}u;
-      hit.t = t;
-      hit.steps = steps;
-      return hit;
+    if fine && t >= fineLimit {
+      level = 1u;
+      continue;
     }
+    let tLimit = select(tMax, min(tMax, fineLimit), fine);
     let worldPos = origin + direction * t;
     let voxel = select(select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine), GI_WORLD_TRACE_FAR_VOXEL, far);
     let span = select(select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine), GI_WORLD_TRACE_FAR_SPAN, far);
@@ -411,7 +412,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
 
     if entry == GI_WORLD_TRACE_PAGE_EMPTY {
       // Zero-texture-read Amanatides-Woo 3D per-brick DDA across L0/L1/L2 page table.
-      let tLimit = min(tMax, radius);
+      hasProvenStep = true;
       let tDelta = vec3f(
         select(1.0e30, abs(span * invDir.x), hasX),
         select(1.0e30, abs(span * invDir.y), hasY),
@@ -455,18 +456,15 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         level++;
         continue;
       }
-      hit.kind = select(${GI_WORLD_TRACE_KIND.unknown}u, ${GI_WORLD_TRACE_KIND.escape}u, steps > 0u);
+      hit.kind = select(${GI_WORLD_TRACE_KIND.unknown}u, ${GI_WORLD_TRACE_KIND.escape}u, hasProvenStep);
       hit.t = t;
       hit.steps = steps;
       return hit;
     }
 
     if entry == GI_WORLD_TRACE_PAGE_UNKNOWN {
-      steps++;
-      if level < maxLevel {
-        level++;
-        continue;
-      }
+      // Anchor A3: never escalate an uncomposed page into a coarser cascade (which culls small blockers)
+      // or count it as proven traversal progress toward ESCAPE.
       hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
       hit.t = t;
       hit.steps = steps;
@@ -484,11 +482,17 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     // Coarse (0.50 m) & Far (2.00 m): 0.50*voxel waterproofs enclosed room/building slabs against sky tunneling.
     let hitEps = select(0.50 * voxel, 0.60 * voxel, fine);
     let grazeMin = select(0.36 * voxel, 0.45 * voxel, fine);
-    let brickExitT = min(min(tMax, radius), t + gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span));
+    let brickExitT = min(tLimit, t + gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span));
     var localT = t;
     var exitedBrick = false;
     for (var inner = 0u; inner < 8u; inner++) {
-      if steps >= GI_WORLD_TRACE_S_MAX || localT >= tMax {
+      if localT >= tMax {
+        hit.kind = select(${GI_WORLD_TRACE_KIND.clearToEnd}u, ${GI_WORLD_TRACE_KIND.unknown}u, partialBrick || !hasProvenStep);
+        hit.t = localT;
+        hit.steps = steps;
+        return hit;
+      }
+      if steps >= GI_WORLD_TRACE_S_MAX {
         hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
         hit.t = localT;
         hit.steps = steps;
@@ -503,6 +507,9 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         hit.t = localT;
         hit.steps = steps;
         return hit;
+      }
+      if !partialBrick {
+        hasProvenStep = true;
       }
       if distance < hitEps {
         // Restrict grazeMin pierce-skip to fine diffuse/cone rays (computeNormal == true) so
@@ -547,16 +554,14 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         return hit;
       }
       localT += 0.99 * distance * invSpeed;
-      if localT > brickExitT {
+      if localT >= brickExitT {
         exitedBrick = true;
         break;
       }
     }
     if exitedBrick && partialBrick {
-      if level < maxLevel {
-        level++;
-        continue;
-      }
+      // Anchor A3: a partial brick omitted at least one occluder; never escalate to a coarser
+      // cascade where that occluder may be culled into PAGE_EMPTY (localT >= brickExitT also covers tMax).
       hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
       hit.t = localT;
       hit.steps = steps;
@@ -564,7 +569,6 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     }
     t = select(localT, max(localT, brickExitT + (1.0e-3 * voxel) * invSpeed), exitedBrick);
   }
-  return hit;
 }
 
 fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
@@ -611,7 +615,10 @@ fn gi_world_hit_cache_point(hit: GiWorldHit, direction: vec3f) -> vec4f {
     return vec4f(hit.position - n * min(hit.standoff, 0.30), 1.0);
   }
   if (u32(hit.reserved3 + 0.5) & 4u) != 0u {
-    return vec4f(hit.position - n * min(hit.standoff, 1.25), 2.0);
+    // Level-2 far hits (2.0 m voxel, outside L1 +-40.25 m and often beyond +-63 m GiSceneLease BLAS):
+    // strictly read-only lookup (w = 0) so on-screen injected LOD 3/4 cells can still be read without
+    // spawning doomed out-of-domain exact birth rays that poison the cache with STATE_VOID.
+    return vec4f(hit.position - n * min(hit.standoff, 1.25), 0.0);
   }
   var p = hit.position;
   let band = GI_WORLD_TRACE_BAND_VOXELS * GI_WORLD_TRACE_FINE_VOXEL;

@@ -309,3 +309,24 @@ test("C2/C3 dirty-debt & spatial-page bitmask WGSL contract: unscheduled dirty c
   assert.match(wgsl, /\(eventMask & 4u\) != 0u/);
   assert.match(wgsl, /\(eventMask & 8u\) != 0u/);
 });
+
+test("C3 f32 reciprocal boundary: negative multiples of 3.5 (-10.5, -14.0, -35.0) match GPU floor(cellPos * f32(1/3.5))", () => {
+  const invSpanF32 = Math.fround(1 / GI_DIRTY_PAGE_SPAN_M);
+  for (const x of [-10.5, -14.0, -21.0, -35.0, -73.5]) {
+    const packed = giPackDirtyBoxes([{
+      min: [x, -10.5, -10.5],
+      max: [x + 0.5, -10.0, -10.0],
+      kind: GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
+      influenceRadius: 0,
+      eventMask: GI_DIRTY_EVENT_LOCAL_LIGHT,
+    }]);
+    const gpuPx = Math.floor(Math.fround(Math.fround(x) * invSpanF32));
+    const gpuPy = Math.floor(Math.fround(Math.fround(-10.5) * invSpanF32));
+    const bk = giDirtyPageBucket(gpuPx, gpuPy, gpuPy);
+    assert.notEqual(
+      packed.pageBitmask[bk >>> 5] & (1 << (bk & 31)),
+      0,
+      `GPU f32 page (${gpuPx},${gpuPy},${gpuPy}) for x=${x} must be set in pageBitmask`
+    );
+  }
+});

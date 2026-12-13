@@ -1,4 +1,8 @@
-import { GI_WORLD_TRACE_FINE_GUARANTEED_RADIUS, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
+import {
+  GI_WORLD_TRACE_FINE_GUARANTEED_RADIUS,
+  GI_WORLD_TRACE_KIND,
+  GI_WORLD_TRACE_WGSL,
+} from "./gi_world_trace.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
 import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
@@ -1617,9 +1621,16 @@ fn gi_surface_cache_inject_far_hit(p: vec3f, n: vec3f, radiance: vec3f) {
   let nextIrr = select(sampleIrr, mix(ind.xyz, sampleIrr, 0.125), ind.w >= 1.0);
   gi_surface_cache_write_indirect(idx, nextIrr, nextCount);
 }
+`;
+
+export const GI_SURFACE_CACHE_LOOKUP_WGSL = /* wgsl */ `
+${CELL_BYTES_WGSL}
+${CELL_STORAGE_WGSL}
+`;
 
 /** Card C SHaRC 2.0: 9-coefficient SH-L2 Clamped-Cosine (A0 = pi, A1 = 2*pi/3, A2 = pi/4) directional feedback
- * from screen probes into existing READY world surface-cache cells within <= 14 storage bindings and 16 B/cell. */
+ * from screen probes into existing READY world surface-cache cells (kept separate from read-only lookup WGSL). */
+export const GI_SURFACE_CACHE_FEEDBACK_WGSL = /* wgsl */ `
 fn gi_surface_cache_eval_sh2_clamped_cosine(
   gn: vec3f,
   sh01R: vec4f,
@@ -1670,7 +1681,7 @@ fn gi_surface_cache_apply_sh2_feedback(
     return;
   }
   let cellGeom = gi_surface_cache_read_geometry(slot);
-  var eSh2 = gi_surface_cache_eval_sh2_clamped_cosine(
+  let eSh2 = gi_surface_cache_eval_sh2_clamped_cosine(
     cellGeom.normal,
     sh01R,
     sh01G,
@@ -1686,18 +1697,11 @@ fn gi_surface_cache_apply_sh2_feedback(
     gi_surface_cache_write_indirect(slot, eSh2, 1.0);
     return;
   }
-  if ind.w >= 4.0 {
-    eSh2 = min(eSh2, max(ind.xyz * 4.0 + vec3f(2.0), vec3f(8.0)));
-  }
+  // Symmetric linear blend (no upper-only spike clamp that would introduce negative bias on lighting brighten events).
   let alpha = clamp(0.06 * confidence, 0.01, 0.06);
   let nextCount = min(ind.w + 0.25, 20.0);
   gi_surface_cache_write_indirect(slot, mix(ind.xyz, eSh2, alpha), nextCount);
 }
-`;
-
-export const GI_SURFACE_CACHE_LOOKUP_WGSL = /* wgsl */ `
-${CELL_BYTES_WGSL}
-${CELL_STORAGE_WGSL}
 `;
 
 /** Scratch resources for the owner kernels below (group 3); declared once, each entry
@@ -1955,7 +1959,10 @@ fn gi_surface_cache_decay_slot(i: u32) -> bool {
         return false;
       }
       if resetLocal {
-        gi_surface_cache_write_local(i, vec3f(0.0), 0.0);
+        // Keep prior E_loc.xyz as starting estimate while setting count = 0 so the very first update
+        // overwrites it 100% cleanly (newCount = 1.0) without flashing black squares on unscheduled cells.
+        let locPrev = gi_surface_cache_read_local(i);
+        gi_surface_cache_write_local(i, locPrev.xyz, 0.0);
       }
       if clampIndirect {
         let ind = gi_surface_cache_read_indirect(i);
@@ -1995,7 +2002,9 @@ fn gi_surface_cache_decay_slot(i: u32) -> bool {
       return false;
     }
     let nextState = select(state, GI_SURFACE_CACHE_STATE_NEW, forceRebirth && !isVoid);
-    let nextLife = select(max(lifeVal - 1u, minReadyLife), GI_SURFACE_CACHE_LIFE, (queried && !isVoid) || forceRebirth || dirtyTouched);
+    let minKeepLife = max(minReadyLife, select(0u, 1u, owesDirtyUpdate));
+    let decLife = select(lifeVal - 1u, 0u, lifeVal == 0u);
+    let nextLife = select(max(decLife, minKeepLife), GI_SURFACE_CACHE_LIFE, (queried && !isVoid) || forceRebirth || dirtyTouched);
     let keepDirect = select(
       select(0u, GI_SURFACE_CACHE_WAS_DIRECT_BIT, direct),
       old & GI_SURFACE_CACHE_DIRECT_BIT,
@@ -2523,6 +2532,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     gi_surface_cache_staging[i * 2u + 1u] = vec4f(0.0);
     return;
   }
+  let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
   let geometry = gi_surface_cache_read_geometry(cellIndex);
   let material = gi_surface_cache_read_material(cellIndex);
   let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
@@ -2563,7 +2573,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       ((vsmQuery.status == VSM_QUERY_FINE && vsmQuery.level == vsm_clip_level(vsmDist)) || vsmQuery.status == VSM_QUERY_EMPTY);
     var vsmVis = 1.0;
     if vsmFine {
-      vsmVis = vsm_sample_directional(vsmP, geometry.normal, incident, vec2f(f32(cellIndex & 1023u), f32(cellIndex >> 10u)));
+      vsmVis = vsm_sample_directional(vsmP, geometry.normal, incident, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u)));
     }
     if cellDist <= GI_SURFACE_CACHE_FINE_ZONE {
       if !vsmFine { diag |= ${1 << 14}u; } else if !vsm_visibility_qualified { diag |= ${1 << 15}u; }
@@ -2592,13 +2602,13 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     flags |= GI_SURFACE_CACHE_SUN_VALID;
   }
 
-  let seed = cellIndex * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
+  let seed = cellKey * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
   // R2 quasi-Monte-Carlo low-discrepancy cosine-hemisphere bounce rays per cell update:
-  // driven strictly by frameIndex so unready/UNKNOWN hits never stall a cell on one direction.
+  // driven strictly by spatial cellKey + frameIndex so GPU CAS hash-slot ordering never shifts RNG phase.
   // M1 R1: K consecutive points of the same R2 sequence per update (K = 1 reproduces the old single ray).
   // M1 R4: each ray counts on its own; an unready / UNKNOWN hit drops only that ray, not the whole update
   // (no coarse-LOD / environment substitute: +2 LOD and sky fill leak through 0.22 m walls, see radiance_ex).
-  let cellBase = gi_surface_cache_hash2((cellIndex * 2654435761u) ^ 0x9e3779b9u);
+  let cellBase = gi_surface_cache_hash2((cellKey * 2654435761u) ^ 0x9e3779b9u);
   let kRays = clamp(rayControl & 0xffu, 1u, 8u);
   var bounceSum = vec3f(0.0);
   var validRays = 0u;
@@ -2644,10 +2654,11 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       bounceSum += rayRadiance;
     }
   }
-  if validRays > 0u {
+  if validRays == kRays {
     flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
-    // Card C USGRF: never divide partial tuples by validRays (strict non-renormalization of UNKNOWN rays);
-    // divide by full kRays and let apply hold prior indirect.xyz for the (kRays - validRays) unresolved directions.
+    // Card C USGRF: strict non-renormalization of UNKNOWN rays — only commit complete unbiased kRays tuples
+    // (never divide partial sums by validRays and never blend 0.0 into cold-start cells); incomplete tuples
+    // stay queued via QUERIED_BIT below and retry on the next R2 direction.
     bounceRadiance = bounceSum * (1.0 / f32(kRays));
   }
   if validRays < kRays {
@@ -2743,20 +2754,19 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
         if length(origin + chosenDir * tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
           diag |= ${1 << 19}u;
         }
-        if lHit.kind == 0u {
+        if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
           diag |= ${1 << 17}u;
           if lHit.t > tMax - 0.5 { diag |= ${1 << 18}u; }
-        } else if lHit.kind == 2u && lHit.t < tMax {
+        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
           diag |= ${1 << 20}u;
         }
-        // gi_world_trace returns Escape (kind 1) on clipmap exit and Unknown (kind 2) with
-        // hit.t >= tMax when a finite shadow ray cleanly reaches tMax through valid resident space
-        // without hitting any obstacle or encountering any UNKNOWN page (which always returns hit.t < tMax).
-        let lightClear = lHit.kind == ${1}u || (lHit.kind == ${2}u && lHit.t >= tMax);
+        // Only ESCAPE (1u) or explicit CLEAR_TO_END (3u) proves an unobstructed shadow ray; UNKNOWN (2u)
+        // from PAGE_UNKNOWN, PAGE_PARTIAL_BIT, or S_max exhaustion must never leak local light through walls.
+        let lightClear = lHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || lHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u;
         if lightClear {
           flags |= GI_SURFACE_CACHE_LOCAL_VALID;
           localIrradiance = chosenIrr * (wSum / max(chosenW, 1e-7));
-        } else if lHit.kind == ${0}u {
+        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
           flags |= GI_SURFACE_CACHE_LOCAL_VALID;
           localIrradiance = vec3f(0.0);
         }
@@ -2814,15 +2824,12 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     } else if (gi_surface_cache_frame_control.pad2 & GI_SURFACE_CACHE_SHORT_WINDOW_ON) != 0u {
       maxCount = min(maxCount, GI_SURFACE_CACHE_SHORT_WINDOW);
     }
-    // Card C USGRF: bounceRadiance is pre-scaled by 1/kTotal (never renormalized by 1/validRays);
-    // unresolved rays hold prior indirect.xyz so cold-start 1-ray hits never spike by kTotal/validRays
-    // while narrow-aperture rays (e.g. window rooms) are never discarded when a sibling ray is unready.
+    // Card C USGRF: GI_SURFACE_CACHE_BOUNCE_VALID is only set when validRays == kRays (complete unbiased tuple).
     let kTotal = f32(clamp(gi_surface_cache_frame_control.pad2 & 0xffu, 1u, 8u));
     let kValid = clamp(validRays, 1.0, kTotal);
     let history = min(indirect.w, max(maxCount - kValid, 0.0));
-    let missingFrac = saturate((kTotal - kValid) / kTotal);
-    let sample = GI_SURFACE_CACHE_PI * bounceRadiance + indirect.xyz * missingFrac;
-    let alpha = kTotal / max(history + kTotal, 1.0);
+    let sample = GI_SURFACE_CACHE_PI * bounceRadiance;
+    let alpha = kValid / max(history + kValid, 1.0);
     let newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
     gi_surface_cache_write_indirect(cellIndex, newIndirect, min(history + kValid, maxCount));
   }
@@ -2875,7 +2882,8 @@ fn gi_surface_cache_reset_local(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if i >= GI_SURFACE_CACHE_CAPACITY { return; }
   if !gi_surface_cache_key_is_live(atomicLoad(&gi_surface_cache_keys[i])) { return; }
-  gi_surface_cache_write_local(i, vec3f(0.0), 0.0);
+  let localPrev = gi_surface_cache_read_local(i);
+  gi_surface_cache_write_local(i, localPrev.xyz, 0.0);
   let indirect = gi_surface_cache_read_indirect(i);
   if indirect.w > 2.0 {
     gi_surface_cache_write_indirect(i, indirect.xyz, 2.0);

@@ -3670,13 +3670,13 @@ fn deferred_brdf_ggx(no_l: f32, no_v: f32, no_h: f32, vo_h: f32, f0: vec3f, alph
   let f = f0 + (vec3f(1.0) - f0) * (om2 * om2 * om);
   return f * (v * d);
 }
-fn deferred_finite_vec3(v: vec3f) -> bool {
-  return all(v == v) && all(abs(v) <= vec3f(3.402823e38));
-}
 ${atmosphereUniformSunWgsl()}
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
 ${clouds ? cloudBindingsWgsl(1, 21, true) : ""}`
     : ""
+}
+fn deferred_finite_vec3(v: vec3f) -> bool {
+  return all(v == v) && all(abs(v) <= vec3f(3.402823e38));
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}

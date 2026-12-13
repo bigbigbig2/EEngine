@@ -214,7 +214,8 @@ test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, 
 
   probes.encode(mockCommand, encodeInput);
   assert.deepEqual(passLabels, ["GI/ScreenProbes"]);
-  assert.deepEqual(g1BindingSets, [[0, 1, 4, 6]]);
+  // Group 1 binds keys(0), life(1), geometry Plane-1 identity(2), indirect(4), worldUniform(6).
+  assert.deepEqual(g1BindingSets, [[0, 1, 2, 4, 6]]);
 
   assert.equal(typeof abortCb, "function");
   abortCb();

@@ -110,7 +110,8 @@ fn gi_finalize_material(@builtin(local_invocation_index) lid: u32) {
     workgroupBarrier();
     for (var step = 0u; step < 8u; step++) {
       let stride = 1u << step;
-      let addend = select(0u, wg_route_scan[lid - stride], lid >= stride);
+      let srcIdx = select(0u, lid - stride, lid >= stride);
+      let addend = select(0u, wg_route_scan[srcIdx], lid >= stride);
       workgroupBarrier();
       wg_route_scan[lid] += addend;
       workgroupBarrier();
