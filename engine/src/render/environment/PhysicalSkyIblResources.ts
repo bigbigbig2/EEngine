@@ -1,6 +1,7 @@
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { ENVIRONMENT_DIFFUSE_SAMPLE_COUNT } from "../../shaders/environment_prefilter.js";
 import {
   PHYSICAL_SKY_DFG_WGSL,
@@ -148,7 +149,10 @@ export class PhysicalSkyIblResources {
   private lastDone: Promise<unknown> = Promise.resolve();
   private _clearSkyUpdatesEnabled = true;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     if (
       Number(device.limits.maxTextureDimension2D) < Math.max(...octahedralAtlasExtent(SKY_RESOLUTION)) ||
       Number(device.limits.maxComputeWorkgroupsPerDimension) < SKY_RESOLUTION / 8
@@ -220,6 +224,7 @@ export class PhysicalSkyIblResources {
         usage: GPUBufferUsage.UNIFORM,
         mappedAtCreation: true
       });
+      this.accounting?.trackBuffer(buffer, "PhysicalSkyIblResources", "resident");
       new Uint8Array(buffer.getMappedRange()).set(new Uint8Array(bytes));
       buffer.unmap();
       return buffer;
@@ -262,6 +267,12 @@ export class PhysicalSkyIblResources {
         format: "rgba16float",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
+      this.accounting?.trackTexture(
+        texture,
+        DFG_RESOLUTION * DFG_RESOLUTION * 8,
+        "PhysicalSkyIblResources",
+        "resident"
+      );
       dfg = { texture, view: texture.createView(), users: 0, ready: false, recorded: new WeakSet() };
       dfgByDevice.set(device, dfg);
     }
@@ -714,6 +725,7 @@ export class PhysicalSkyIblResources {
         size: Math.max(16, data.byteLength),
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.accounting?.trackBuffer(buffer, "PhysicalSkyIblResources", "work-cache");
       set.uniforms.set(label, buffer);
       this.device.queue.writeBuffer(buffer, 0, data);
       return buffer;
@@ -724,6 +736,7 @@ export class PhysicalSkyIblResources {
       usage: GPUBufferUsage.UNIFORM,
       mappedAtCreation: true
     });
+    this.accounting?.trackBuffer(mapped, "PhysicalSkyIblResources", "transient");
     new Uint8Array(mapped.getMappedRange()).set(
       new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
     );
@@ -1077,10 +1090,12 @@ export class PhysicalSkyIblResources {
         step.job.stage++;
         step.state.job = step.job;
         const temporary = step.job.set.temporary.splice(0);
-        void done.then(
-          () => temporary.forEach((b) => b.destroy()),
-          () => temporary.forEach((b) => b.destroy())
-        );
+        temporary.forEach((b) => this.accounting?.retirePhysical(b));
+        const dropTemp = () => temporary.forEach((b) => {
+          this.accounting?.destroyedPhysical(b);
+          b.destroy();
+        });
+        void done.then(dropTemp, dropTemp);
       }
       this.scopes.set(step.scope, step.state);
     }
@@ -1106,10 +1121,12 @@ export class PhysicalSkyIblResources {
         step.job.stage++;
         step.state.job = step.job;
         const temporary = step.job.set.temporary.splice(0);
-        void done.then(
-          () => temporary.forEach((b) => b.destroy()),
-          () => temporary.forEach((b) => b.destroy())
-        );
+        temporary.forEach((b) => this.accounting?.retirePhysical(b));
+        const dropTemp = () => temporary.forEach((b) => {
+          this.accounting?.destroyedPhysical(b);
+          b.destroy();
+        });
+        void done.then(dropTemp, dropTemp);
       }
       this.clearScopes.set(step.scope, step.state);
     }
@@ -1155,12 +1172,16 @@ export class PhysicalSkyIblResources {
       this.retired.add(set);
     }
     const temporary = borrowed.flatMap((set) => set.temporary.splice(0));
+    temporary.forEach((buffer) => this.accounting?.retirePhysical(buffer));
     const release = (): void => {
       for (const set of evicted) {
         this.retired.delete(set);
         this.recycleSet(set);
       }
-      temporary.forEach((buffer) => buffer.destroy());
+      temporary.forEach((buffer) => {
+        this.accounting?.destroyedPhysical(buffer);
+        buffer.destroy();
+      });
     };
     void done.then(release, release);
   }
@@ -1173,7 +1194,10 @@ export class PhysicalSkyIblResources {
     this.selectedClearScopes.clear();
     for (const step of this.steps.splice(0)) {
       const temporary = step.job.set.temporary.splice(0);
-      temporary.forEach((b) => b.destroy());
+      temporary.forEach((b) => {
+        this.accounting?.destroyedPhysical(b);
+        b.destroy();
+      });
       if (step.created) {
         this.cloudOwner!.releaseSelection(step.job.clouds, this.lastDone);
         this.destroySet(step.job.set);
@@ -1184,7 +1208,10 @@ export class PhysicalSkyIblResources {
         continue;
       }
       const temporary = step.job.set.temporary.splice(0);
-      temporary.forEach((b) => b.destroy());
+      temporary.forEach((b) => {
+        this.accounting?.destroyedPhysical(b);
+        b.destroy();
+      });
       if (step.created) {
         step.state.job = null;
         if (!this.pending.includes(step.job.set) && !this.cached.includes(step.job.set)) {
@@ -1242,12 +1269,20 @@ export class PhysicalSkyIblResources {
     this.active = null;
     this.cached.length = 0;
     this.retired.clear();
+    this.accounting?.destroyedPhysical(this.diffuseParamsBuffer);
     this.diffuseParamsBuffer.destroy();
-    this.filterMipBuffers.forEach((buffer) => buffer.destroy());
-    this.atlasMipBuffers.forEach((buffer) => buffer.destroy());
+    this.filterMipBuffers.forEach((buffer) => {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    });
+    this.atlasMipBuffers.forEach((buffer) => {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    });
     this.dfgGroups.clear();
     this.dfg.users--;
     if (this.dfg.users === 0) {
+      this.accounting?.destroyedPhysical(this.dfgTexture);
       this.dfgTexture.destroy();
       dfgByDevice.delete(this.device);
     }
@@ -1278,6 +1313,14 @@ export class PhysicalSkyIblResources {
       throw new RangeError("Physical sky active/job/pending/retired sets exceed sixteen admitted roles");
     }
     const allocated: GPUTexture[] = [];
+    const mipChainBytes = (base: number, mips: number, bpp: number): number => {
+      let total = 0;
+      for (let m = 0; m < mips; m++) {
+        const s = Math.max(1, base >> m);
+        total += s * s * bpp;
+      }
+      return total;
+    };
     const make = (label: string): GPUTexture => {
       const texture = this.device.createTexture({
         label,
@@ -1286,6 +1329,12 @@ export class PhysicalSkyIblResources {
         format: "rgba16float",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
+      this.accounting?.trackTexture(
+        texture,
+        mipChainBytes(SKY_RESOLUTION, SKY_MIP_COUNT, 8),
+        "PhysicalSkyIblResources",
+        "work-cache"
+      );
       allocated.push(texture);
       return texture;
     };
@@ -1302,6 +1351,12 @@ export class PhysicalSkyIblResources {
           format: "rgba16float",
           usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
         });
+        this.accounting?.trackTexture(
+          texture,
+          extent[0] * extent[1] * 8,
+          "PhysicalSkyIblResources",
+          "work-cache"
+        );
         allocated.push(texture);
         return texture;
       };
@@ -1312,6 +1367,7 @@ export class PhysicalSkyIblResources {
         format: "rgba16float",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
+      this.accounting?.trackTexture(diffuseAtlas, 34 * 35 * 8, "PhysicalSkyIblResources", "work-cache");
       allocated.push(diffuseAtlas);
       const set: SkySet = {
         key,
@@ -1332,7 +1388,10 @@ export class PhysicalSkyIblResources {
       this.allocations.add(set);
       return set;
     } catch (error) {
-      allocated.forEach((texture) => texture.destroy());
+      allocated.forEach((texture) => {
+        this.accounting?.destroyedPhysical(texture);
+        texture.destroy();
+      });
       throw error;
     }
   }
@@ -1343,12 +1402,21 @@ export class PhysicalSkyIblResources {
     }
     set.destroyed = true;
     this.allocations.delete(set);
+    this.accounting?.destroyedPhysical(set.source);
     set.source.destroy();
+    this.accounting?.destroyedPhysical(set.atlas);
     set.atlas.destroy();
+    this.accounting?.destroyedPhysical(set.diffuseAtlas);
     set.diffuseAtlas.destroy();
-    set.temporary.forEach((buffer) => buffer.destroy());
+    set.temporary.forEach((buffer) => {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    });
     set.temporary.length = 0;
-    set.uniforms.forEach((buffer) => buffer.destroy());
+    set.uniforms.forEach((buffer) => {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    });
     set.uniforms.clear();
     set.bindGroups.clear();
   }

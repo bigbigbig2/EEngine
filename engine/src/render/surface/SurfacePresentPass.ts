@@ -4,6 +4,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupResourceCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   BLUE_NOISE_TILE_SIZE,
@@ -394,7 +395,8 @@ export class SurfacePresentPass {
   constructor(
     private readonly device: GPUDevice,
     private readonly format: GPUTextureFormat,
-    profile: "sdr" | "hdr" = "sdr"
+    profile: "sdr" | "hdr" = "sdr",
+    private readonly accounting?: ResourceAccounting
   ) {
     this.profile = profile;
     this.exposure = device.createBuffer({
@@ -402,6 +404,7 @@ export class SurfacePresentPass {
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.exposure, "SurfacePresentPass", "resident");
     device.queue.writeBuffer(this.exposure, 0, new Float32Array([1, 0, 0, 0]));
 
     this.uniformBuffer = device.createBuffer({
@@ -409,6 +412,7 @@ export class SurfacePresentPass {
       size: PRESENT_UNIFORM_STRIDE * PRESENT_UNIFORM_SLOTS,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.uniformBuffer, "SurfacePresentPass", "resident");
 
     this.zeroGlowTexture = device.createTexture({
       label: "Surface/present zero bloom",
@@ -416,6 +420,7 @@ export class SurfacePresentPass {
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
+    this.accounting?.trackTexture(this.zeroGlowTexture, 8, "SurfacePresentPass", "resident");
     this.zeroGlowView = this.zeroGlowTexture.createView();
 
     const dirtSize = 256;
@@ -425,6 +430,12 @@ export class SurfacePresentPass {
       format: "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
+    this.accounting?.trackTexture(
+      this.defaultDirtTexture,
+      dirtSize * dirtSize * 4,
+      "SurfacePresentPass",
+      "resident"
+    );
     device.queue.writeTexture(
       { texture: this.defaultDirtTexture },
       buildProceduralLensDirtRgba8(dirtSize),
@@ -439,6 +450,12 @@ export class SurfacePresentPass {
       format: "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
+    this.accounting?.trackTexture(
+      this.blueNoiseTexture,
+      BLUE_NOISE_TILE_SIZE * BLUE_NOISE_TILE_SIZE * 4,
+      "SurfacePresentPass",
+      "resident"
+    );
     device.queue.writeTexture(
       { texture: this.blueNoiseTexture },
       getBlueNoiseTileRgba8(),
@@ -454,6 +471,7 @@ export class SurfacePresentPass {
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
+    this.accounting?.trackTexture(this.dummyLocalExposureTexture, 8, "SurfacePresentPass", "resident");
     this.dummyLocalExposureView = this.dummyLocalExposureTexture.createView({ dimension: "3d" });
 
     const lutSize = 32;
@@ -464,6 +482,12 @@ export class SurfacePresentPass {
       format: profile === "hdr" ? "rgba16float" : "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
+    this.accounting?.trackTexture(
+      this.lutTexture,
+      lutSize * lutSize * lutSize * (profile === "hdr" ? 8 : 4),
+      "SurfacePresentPass",
+      "resident"
+    );
     this.uploadDisplayLut({ toneMapping: "engine" });
     this.lutView = this.lutTexture.createView({ dimension: "3d" });
     this.lutSampler = device.createSampler({
@@ -862,13 +886,18 @@ export class SurfacePresentPass {
   }
 
   destroy(): void {
-    this.lutTexture.destroy();
-    this.zeroGlowTexture.destroy();
-    this.defaultDirtTexture.destroy();
-    this.blueNoiseTexture.destroy();
-    this.dummyLocalExposureTexture.destroy();
-    this.exposure.destroy();
-    this.uniformBuffer.destroy();
+    for (const res of [
+      this.lutTexture,
+      this.zeroGlowTexture,
+      this.defaultDirtTexture,
+      this.blueNoiseTexture,
+      this.dummyLocalExposureTexture,
+      this.exposure,
+      this.uniformBuffer
+    ]) {
+      this.accounting?.destroyedPhysical(res);
+      res.destroy();
+    }
     this.bindings.clear();
     this.debugBindings.clear();
   }

@@ -311,6 +311,66 @@ export class ResourceAccounting {
     this.recordEvent("destroyed", current);
   }
 
+  trackBuffer(
+    buffer: GPUBuffer,
+    owner: string,
+    category: AccountedResourceCategory = "resident",
+    state?: ResourceLifecycleState
+  ): ResourceHandle {
+    return this.created(
+      {
+        kind: "buffer",
+        owner,
+        category,
+        ...(state === undefined ? {} : { state }),
+        bytes: buffer.size,
+        ...(buffer.label ? { label: buffer.label } : {})
+      },
+      buffer
+    );
+  }
+
+  trackTexture(
+    texture: GPUTexture,
+    bytes: number,
+    owner: string,
+    category: AccountedResourceCategory = "resident",
+    state?: ResourceLifecycleState
+  ): ResourceHandle {
+    return this.created(
+      {
+        kind: "texture",
+        owner,
+        category,
+        ...(state === undefined ? {} : { state }),
+        bytes,
+        ...(texture.label ? { label: texture.label } : {})
+      },
+      texture
+    );
+  }
+
+  retirePhysical(physical: object | null | undefined): void {
+    if (!physical) {
+      return;
+    }
+    const handle = this.physical.get(physical);
+    if (handle !== undefined && this.resources.get(handle.id) === handle) {
+      this.setState(handle, "retiring");
+    }
+  }
+
+  destroyedPhysical(physical: object | null | undefined): void {
+    if (!physical) {
+      return;
+    }
+    const handle = this.physical.get(physical);
+    if (handle !== undefined && this.resources.get(handle.id) === handle) {
+      this.physical.delete(physical);
+      this.destroyed(handle);
+    }
+  }
+
   stateOf(handle: ResourceHandle): ResourceLifecycleState {
     if (this.resources.get(handle.id) !== handle) {
       throw new Error("Unknown accounting resource");

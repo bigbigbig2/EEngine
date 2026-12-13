@@ -290,3 +290,58 @@ test("Card D5: compact FrameStore and DevToolsRuntime admit >= 300 (512) continu
     owner.destroy();
   }
 });
+
+test("Card D1/D4: ResourceAccounting physical helpers, 8 GiB VRAM governor tier, and vsm-invalidation mutex", async () => {
+  const { mergeRendererConfig, DEFAULT_RENDERER_CONFIG } = await import(
+    "../../.test-dist/render/RendererConfig.js"
+  );
+  const { arbitrateVsmInvalidationMutex } = await import(
+    "../../.test-dist/render/pipeline/RendererCore.js"
+  );
+
+  // 1. ResourceAccounting trackBuffer / trackTexture / retirePhysical / destroyedPhysical
+  const accounting = new ResourceAccounting();
+  const fakeBuf = { size: 4096, label: "VSM/test", destroy() {} };
+  const fakeTex = { label: "VSM/atlas", destroy() {} };
+  accounting.trackBuffer(fakeBuf, "VsmResources", "resident");
+  accounting.trackTexture(fakeTex, 16 * 1024 * 1024, "VsmResources", "atlas");
+  assert.equal(accounting.snapshot(false).uniquePhysicalCount, 2);
+  accounting.retirePhysical(fakeBuf);
+  assert.equal(accounting.snapshot(true).retiredBytes, 4096);
+  accounting.destroyedPhysical(fakeBuf);
+  accounting.destroyedPhysical(fakeBuf); // idempotent
+  accounting.destroyedPhysical(fakeTex);
+  assert.equal(accounting.snapshot(false).totalBytes, 0);
+  assert.equal(accounting.snapshot(false).uniquePhysicalCount, 0);
+
+  // 2. GpuVramGovernor 8 GiB tier parameterization via RendererConfig
+  const GIB = 1024 ** 3;
+  const merged8g = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {
+    vramGovernor: { budgetBytes: 8 * GIB }
+  });
+  assert.equal(merged8g.vramGovernor?.budgetBytes, 8 * GIB);
+  const gov8g = new GpuVramGovernor(accounting, merged8g.vramGovernor);
+  assert.equal(gov8g.budgetBytes, 8 * GIB);
+  assert.ok(
+    gov8g.softWatermarkBytes >= Math.floor(6.6 * GIB) && gov8g.softWatermarkBytes <= Math.ceil(6.8 * GIB),
+    `Expected ~6.7 GiB watermark on 8 GiB tier, got ${gov8g.softWatermarkBytes}`
+  );
+
+  // 3. Card D4 single-heavy-event mutex for "vsm-invalidation"
+  assert.deepEqual(arbitrateVsmInvalidationMutex(null, true, true), {
+    nextHeavyEvent: "vsm-invalidation",
+    deferInvalidation: false
+  });
+  assert.deepEqual(arbitrateVsmInvalidationMutex("vg-vt-upload", true, true), {
+    nextHeavyEvent: "vg-vt-upload",
+    deferInvalidation: true
+  });
+  assert.deepEqual(arbitrateVsmInvalidationMutex("bank-growth", true, false), {
+    nextHeavyEvent: "bank-growth",
+    deferInvalidation: false
+  });
+  assert.deepEqual(arbitrateVsmInvalidationMutex("pso-switch", false, true), {
+    nextHeavyEvent: "pso-switch",
+    deferInvalidation: false
+  });
+});

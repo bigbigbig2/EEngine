@@ -5,6 +5,7 @@ import {
   VSM_PROJECTION_CONSTANT_BYTES as VSM_ABI_BYTES
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { VsmGenerationState } from "./VsmGeneration.js";
@@ -25,12 +26,16 @@ export class VsmInvalidationPass {
   private readonly constants: GPUBuffer;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.constants = device.createBuffer({
       label: "VSM/window invalidation constants",
       size: VSM_ABI_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.constants, "VsmInvalidationPass", "resident");
     this.layout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -156,6 +161,7 @@ export class VsmInvalidationPass {
     return node.write(contentResource);
   }
   destroy(): void {
+    this.accounting?.destroyedPhysical(this.constants);
     this.constants.destroy();
   }
 }

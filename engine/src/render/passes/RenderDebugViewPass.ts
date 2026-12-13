@@ -498,21 +498,25 @@ export class RenderDebugViewPass {
         format: NATIVE_TEMPORAL_IDENTITY_FORMAT,
         usage: GPUTextureUsage.TEXTURE_BINDING
       });
+      this.graphics.resource_accounting.trackTexture(this.dummyIdentity, 4, "RenderDebugViewPass", "profiler");
       this.dummySeedView = device.createBuffer({
         label: "RenderDebugView/dummy seed view",
         size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
         usage: GPUBufferUsage.UNIFORM
       });
+      this.graphics.resource_accounting.trackBuffer(this.dummySeedView, "RenderDebugViewPass", "profiler");
       this.dummyInstanceRevs = device.createBuffer({
         label: "RenderDebugView/dummy instance revs",
         size: 16,
         usage: GPUBufferUsage.STORAGE
       });
+      this.graphics.resource_accounting.trackBuffer(this.dummyInstanceRevs, "RenderDebugViewPass", "profiler");
       this.dummySourceInstances = device.createBuffer({
         label: "RenderDebugView/dummy source instances",
         size: GPU_INSTANCE_RECORD_STRIDE,
         usage: GPUBufferUsage.STORAGE
       });
+      this.graphics.resource_accounting.trackBuffer(this.dummySourceInstances, "RenderDebugViewPass", "profiler");
     }
     return {
       identityView: this.dummyIdentity.createView(),
@@ -523,13 +527,18 @@ export class RenderDebugViewPass {
   }
 
   destroy(): void {
-    this.dummyIdentity?.destroy();
+    for (const res of [
+      this.dummyIdentity,
+      this.dummySeedView,
+      this.dummyInstanceRevs,
+      this.dummySourceInstances
+    ]) {
+      this.graphics.resource_accounting.destroyedPhysical(res);
+      res?.destroy();
+    }
     this.dummyIdentity = undefined;
-    this.dummySeedView?.destroy();
     this.dummySeedView = undefined;
-    this.dummyInstanceRevs?.destroy();
     this.dummyInstanceRevs = undefined;
-    this.dummySourceInstances?.destroy();
     this.dummySourceInstances = undefined;
   }
 }

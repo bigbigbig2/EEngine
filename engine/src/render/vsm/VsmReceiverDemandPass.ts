@@ -13,6 +13,7 @@ import {
   VSM_CASTER_DEPTH_BYTE_OFFSET
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import {
   packVsmProjection,
   VSM_PROJECTION_CONSTANT_BYTES,
@@ -218,7 +219,8 @@ export class VsmReceiverDemandPass {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly demandDiagnostics = false
+    private readonly demandDiagnostics = false,
+    private readonly accounting?: ResourceAccounting
   ) {
     if (device.limits.maxStorageBuffersPerShaderStage < 6 + Number(demandDiagnostics)) {
       throw new RangeError("VSM receiver demand exceeds negotiated storage bindings");
@@ -231,6 +233,7 @@ export class VsmReceiverDemandPass {
         GPUBufferUsage.COPY_DST |
         (this.demandDiagnostics ? GPUBufferUsage.COPY_SRC : 0)
     });
+    this.accounting?.trackBuffer(this.constants, "VsmReceiverDemandPass", "resident");
     this.layout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -311,6 +314,7 @@ export class VsmReceiverDemandPass {
       size: VSM_RESIDENCY_CONSTANT_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.compactConstants, "VsmReceiverDemandPass", "resident");
     this.compactPipeline = new PreparedComputePipeline(device, {
       label: "VSM/compact active demand words",
       layout: "auto",
@@ -380,12 +384,14 @@ export class VsmReceiverDemandPass {
         throw new RangeError("VSM demand diagnostic capacity exceeds device limits");
       }
       if (this.diagnosticWorkgroups?.size !== size) {
+        this.accounting?.destroyedPhysical(this.diagnosticWorkgroups);
         this.diagnosticWorkgroups?.destroy();
         this.diagnosticWorkgroups = this.device.createBuffer({
           label: "Diagnostic/VSM receiver workgroups",
           size,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
         });
+        this.accounting?.trackBuffer(this.diagnosticWorkgroups, "VsmReceiverDemandPass", "profiler");
       }
       diagnostic = graph.import_resource(
         "Diagnostic/VSM receiver workgroups",
@@ -748,8 +754,11 @@ export class VsmReceiverDemandPass {
 
   destroy(): void {
     this.bindGroups.clear();
+    this.accounting?.destroyedPhysical(this.constants);
     this.constants.destroy();
+    this.accounting?.destroyedPhysical(this.compactConstants);
     this.compactConstants.destroy();
+    this.accounting?.destroyedPhysical(this.diagnosticWorkgroups);
     this.diagnosticWorkgroups?.destroy();
   }
 

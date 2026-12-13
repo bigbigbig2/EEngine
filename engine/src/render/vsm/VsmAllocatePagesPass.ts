@@ -3,6 +3,7 @@ import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_MAX_CLIP_LEVELS, VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -117,12 +118,16 @@ export class VsmAllocatePagesPass {
   private readonly pipelines = new Map<Stage, PreparedComputePipeline>();
   private readonly bindings = new WeakMap<VsmResources, Map<string, GPUBindGroup>>();
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.constants = device.createBuffer({
       label: "VSM/complete residency constants",
       size: VSM_RESIDENCY_CONSTANT_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.constants, "VsmAllocatePagesPass", "resident");
     const scan = device.createShaderModule({
       label: "VSM/unique request prefix",
       code: VSM_DEMAND_SCAN_WGSL
@@ -347,6 +352,7 @@ export class VsmAllocatePagesPass {
   }
 
   destroy(): void {
+    this.accounting?.destroyedPhysical(this.constants);
     this.constants.destroy();
   }
 }

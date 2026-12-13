@@ -22,6 +22,7 @@ import type { StoreBudget } from "../devtools/FrameStore.js";
 import type { NativeSurfaceCostSlice } from "../shaders/native/native_surface.js";
 import { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "../shaders/native/native_surface_probes.js";
 import type { VirtualGeometryResidencyOptionsV1 } from "../gpu/VirtualGeometryResidency.js";
+import type { GpuVramGovernorOptions } from "../gpu/GpuVramGovernor.js";
 
 export interface RendererDiagnosticExperiment {
   readonly nativeCostSlice?: Exclude<NativeSurfaceCostSlice, "Q0">;
@@ -167,6 +168,8 @@ export interface RendererConfig {
     readonly maxBytes?: number;
     readonly ownerMaxBytes?: number;
   }>;
+  /** Optional device VRAM budget tier override for GpuVramGovernor (defaults to 4 GiB / ~3.35 GiB watermark). */
+  readonly vramGovernor?: GpuVramGovernorOptions;
   readonly requiredFeatures?: readonly GPUFeatureName[];
   readonly requiredLimits?: Readonly<{
     maxStorageBuffersPerShaderStage?: number;
@@ -220,7 +223,10 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
         ...override.geometryProducts?.residency
       })
     }),
-    frameGeometry: Object.freeze({ ...base.frameGeometry, ...override.frameGeometry })
+    frameGeometry: Object.freeze({ ...base.frameGeometry, ...override.frameGeometry }),
+    ...(override.vramGovernor || base.vramGovernor
+      ? { vramGovernor: Object.freeze({ ...base.vramGovernor, ...override.vramGovernor }) }
+      : {})
   });
 }
 

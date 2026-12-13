@@ -1,5 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import {
   HILLAIRE_MULTI_SCATTERING_WGSL,
   HILLAIRE_SKY_IRRADIANCE_WGSL,
@@ -104,7 +105,10 @@ export class AtmosphereLutResources {
   private pendingTicket = 0;
   private retired: LutSet[] = [];
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     const limits = device.limits;
     if (
       limits.maxTextureDimension2D < 256 ||
@@ -155,6 +159,7 @@ export class AtmosphereLutResources {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       mappedAtCreation: true,
     });
+    this.accounting?.trackBuffer(this.defaultParameters, "AtmosphereLutResources", "resident");
     new Uint8Array(this.defaultParameters.getMappedRange()).set(
       new Uint8Array(packPhysicalAtmosphereUniform(DEFAULT_SNAPSHOT, 1))
     );
@@ -327,6 +332,10 @@ export class AtmosphereLutResources {
       throw new Error("Stale or unrecorded atmosphere LUT submission");
     }
     if (this.active !== this.pending) {
+      for (const tex of this.active.textures) {
+        this.accounting?.retirePhysical(tex);
+      }
+      this.accounting?.retirePhysical(this.active.skyViewUniform);
       this.retired.push(this.active);
     }
     this.active = this.pending;
@@ -362,6 +371,7 @@ export class AtmosphereLutResources {
     this.retired.forEach((set) => this.destroySet(set));
     this.retired = [];
     this.pending = null;
+    this.accounting?.destroyedPhysical(this.defaultParameters);
     this.defaultParameters.destroy();
     this.state = "destroyed";
   }
@@ -382,6 +392,12 @@ export class AtmosphereLutResources {
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.COPY_SRC,
       });
+      this.accounting?.trackTexture(
+        texture,
+        size[0] * size[1] * size[2] * 8,
+        "AtmosphereLutResources",
+        "work-cache"
+      );
       textures.push(texture);
       sourceTextures[name] = texture;
       views[name] = texture.createView({ dimension: "2d" });
@@ -400,6 +416,7 @@ export class AtmosphereLutResources {
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.accounting?.trackBuffer(skyViewUniform, "AtmosphereLutResources", "resident");
     return {
       views: Object.freeze(views),
       sampler,
@@ -411,8 +428,10 @@ export class AtmosphereLutResources {
 
   private destroySet(set: LutSet): void {
     for (const texture of set.textures) {
+      this.accounting?.destroyedPhysical(texture);
       texture.destroy();
     }
+    this.accounting?.destroyedPhysical(set.skyViewUniform);
     set.skyViewUniform.destroy();
   }
 }

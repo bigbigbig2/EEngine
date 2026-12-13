@@ -107,9 +107,9 @@ export class PhysicalEnvironmentRuntime {
     private readonly accounting?: ResourceAccounting
   ) {
     this.clouds = new CloudResources(device, accounting);
-    this.luts = new AtmosphereLutResources(device);
+    this.luts = new AtmosphereLutResources(device, accounting);
     this.wind = new GlobalWindField(device, accounting);
-    this.ibl = new PhysicalSkyIblResources(device);
+    this.ibl = new PhysicalSkyIblResources(device, accounting);
     this.parameters = device.createBuffer({
       label: "PhysicalEnvironment/parameters",
       size: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,

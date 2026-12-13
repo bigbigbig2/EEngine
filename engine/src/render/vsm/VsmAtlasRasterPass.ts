@@ -152,16 +152,19 @@ export class VsmAtlasRasterPass {
       size: CONSTANT_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    graphics.resource_accounting.trackBuffer(this.constants, "VsmAtlasRasterPass", "resident");
     this.commitConstants = device.createBuffer({
       label: "VSM/content commit constants",
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    graphics.resource_accounting.trackBuffer(this.commitConstants, "VsmAtlasRasterPass", "resident");
     this.restoreSwParams = device.createBuffer({
       label: "VSM/restore static sw params",
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    graphics.resource_accounting.trackBuffer(this.restoreSwParams, "VsmAtlasRasterPass", "resident");
     this.clearLayout = {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
@@ -683,9 +686,10 @@ export class VsmAtlasRasterPass {
     this.samplingPublication.destroy();
     this.nativePass?.destroy();
     this.nativePass = null;
-    this.constants.destroy();
-    this.commitConstants.destroy();
-    this.restoreSwParams.destroy();
+    for (const buffer of [this.constants, this.commitConstants, this.restoreSwParams]) {
+      this.graphics.resource_accounting.destroyedPhysical(buffer);
+      buffer.destroy();
+    }
   }
 
   /** Borrowed Scene source/publication is retained only through its last GPU fence. */

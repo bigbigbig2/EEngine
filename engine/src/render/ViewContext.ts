@@ -76,12 +76,17 @@ export class GPUViewContext {
     this.hierarchical_z_buffer = new HierarchicalZBuffer(graphics);
     // The first frame seeds this buffer after the current camera upload. A
     // constructor-time copy would read the not-yet-uploaded current buffer.
-    this.gpu_previous_camera_state = new GPUCameraState(device, camera.camera.clone());
+    this.gpu_previous_camera_state = new GPUCameraState(
+      device,
+      camera.camera.clone(),
+      graphics.resource_accounting
+    );
     this.uniform_buffer = device.createBuffer({
       label: "GPUViewContext/uj/Yu",
       size: GPU_VIEW_TYPE.size,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    graphics.resource_accounting.trackBuffer(this.uniform_buffer, "GPUViewContext", "resident");
   }
 
   get gpu_scene_environment(): GPUSceneEnvironmentContext {
@@ -201,6 +206,7 @@ export class GPUViewContext {
 
   destroy(): void {
     this.camera.destroy();
+    this.graphics.resource_accounting.destroyedPhysical(this.uniform_buffer);
     this.uniform_buffer.destroy();
     this.gpu_previous_camera_state.destroy();
     this.hierarchical_z_buffer.destroy();

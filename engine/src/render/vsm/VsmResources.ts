@@ -1,4 +1,5 @@
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { VsmCapabilities } from "./VsmCapabilities.js";
 import { VSM_RASTER_STATUS_BYTES, VSM_RASTER_STATUS_LIVE_BYTES } from "../../gpu/GpuVsmGeometryAbi.js";
 import { VSM_ADMISSION_ABI, VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
@@ -134,7 +135,8 @@ export class VsmResources {
 
   private constructor(
     private readonly device: GPUDevice,
-    readonly capabilities: VsmCapabilities
+    readonly capabilities: VsmCapabilities,
+    private readonly accounting?: ResourceAccounting
   ) {
     if (nextContentNamespace >= 0xfffffffe) {
       throw new RangeError("VSM content namespace exhausted");
@@ -158,6 +160,12 @@ export class VsmResources {
       format: "depth32float",
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
     });
+    this.accounting?.trackTexture(
+      this.atlasDepth,
+      capabilities.atlasDimension * capabilities.atlasDimension * 4,
+      "VsmResources",
+      "atlas"
+    );
     this.atlasDepthView = this.atlasDepth.createView({ dimension: "2d", aspect: "all" });
     this.createBuffer(
       "pageTable",
@@ -271,8 +279,12 @@ export class VsmResources {
     ]);
   }
 
-  static create(device: GPUDevice, capabilities: VsmCapabilities): VsmResources {
-    return new VsmResources(device, capabilities);
+  static create(
+    device: GPUDevice,
+    capabilities: VsmCapabilities,
+    accounting?: ResourceAccounting
+  ): VsmResources {
+    return new VsmResources(device, capabilities, accounting);
   }
 
   get staticAtlasDepth(): GPUTexture | null {
@@ -301,6 +313,12 @@ export class VsmResources {
         format: "depth32float",
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
       });
+      this.accounting?.trackTexture(
+        this._staticAtlasDepth,
+        this.capabilities.atlasDimension * this.capabilities.atlasDimension * 4,
+        "VsmResources",
+        "atlas"
+      );
       this._staticAtlasDepthView = this._staticAtlasDepth.createView({ dimension: "2d", aspect: "all" });
     }
     return { texture: this._staticAtlasDepth, view: this._staticAtlasDepthView };
@@ -445,6 +463,7 @@ export class VsmResources {
       })
     );
     const buffer = this.buffers.get(key)!;
+    this.accounting?.trackBuffer(buffer, "VsmResources", "resident");
     const mapped = buffer.getMappedRange();
     new Uint8Array(mapped).fill(0);
     if (initial !== undefined) {
@@ -456,11 +475,16 @@ export class VsmResources {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.accounting?.destroyedPhysical(this.atlasDepth);
     this.atlasDepth?.destroy();
+    this.accounting?.destroyedPhysical(this._staticAtlasDepth);
     this._staticAtlasDepth?.destroy();
     this._staticAtlasDepth = null;
     this._staticAtlasDepthView = null;
-    for (const buffer of this.buffers.values()) buffer.destroy();
+    for (const buffer of this.buffers.values()) {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    }
     this.buffers.clear();
   }
 }

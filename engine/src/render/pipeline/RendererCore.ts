@@ -253,7 +253,34 @@ export interface ViewFrameBatch {
   readonly environmentSnapshots: Map<Scene, ReturnType<Scene["physical_environment"]["snapshot"]>>;
   readonly devicePrepared: Set<object>;
   /** Card D4 single-heavy-event exclusivity token per frame (`bank-growth`, `pso-switch`, `vg-vt-upload`, `vsm-invalidation`). */
-  heavyEvent: null | "bank-growth" | "pso-switch" | "vg-vt-upload" | "vsm-invalidation";
+  heavyEvent: FrameHeavyEvent;
+}
+
+export type FrameHeavyEvent =
+  | null
+  | "bank-growth"
+  | "pso-switch"
+  | "vg-vt-upload"
+  | "vsm-invalidation";
+
+/** Card D4 single-heavy-event mutex arbitration for VSM full invalidation.
+ * Never defers before initial VSM convergence; once converged, defers non-structural full
+ * invalidation by 1 frame if another heavy event already claimed the current frame. */
+export function arbitrateVsmInvalidationMutex(
+  heavyEvent: FrameHeavyEvent,
+  fullInvalidate: boolean,
+  initialConverged: boolean
+): { readonly nextHeavyEvent: FrameHeavyEvent; readonly deferInvalidation: boolean } {
+  if (!fullInvalidate) {
+    return { nextHeavyEvent: heavyEvent, deferInvalidation: false };
+  }
+  if (heavyEvent === null || heavyEvent === "vsm-invalidation") {
+    return { nextHeavyEvent: "vsm-invalidation", deferInvalidation: false };
+  }
+  if (!initialConverged) {
+    return { nextHeavyEvent: heavyEvent, deferInvalidation: false };
+  }
+  return { nextHeavyEvent: heavyEvent, deferInvalidation: true };
 }
 
 export interface RendererCapabilities {
@@ -3574,7 +3601,8 @@ export class Renderer {
       config.virtualTextures,
       config.imageTextureKernels,
       config.diagnosticExperiment,
-      config.foliage
+      config.foliage,
+      config.vramGovernor
     );
     await this._graphics.initialize();
     this.devtools.setCaptureMetadata({
@@ -3607,15 +3635,17 @@ export class Renderer {
           throw new Error("Renderer initialization ended before VSM setup");
         }
       }
-      this._vsm = VsmResources.create(device, vsmCapabilities);
-      this._vsmDepthBounds = new VsmDepthBoundsPass(device);
+      const accounting = this._graphics.resource_accounting;
+      this._vsm = VsmResources.create(device, vsmCapabilities, accounting);
+      this._vsmDepthBounds = new VsmDepthBoundsPass(device, accounting);
       this._vsmReceiverDemand = new VsmReceiverDemandPass(
         device,
-        config.diagnosticExperiment?.vsmReceiverDemand
+        config.diagnosticExperiment?.vsmReceiverDemand,
+        accounting
       );
-      this._vsmAllocatePages = new VsmAllocatePagesPass(device);
+      this._vsmAllocatePages = new VsmAllocatePagesPass(device, accounting);
       this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
-      this._vsmInvalidation = new VsmInvalidationPass(device);
+      this._vsmInvalidation = new VsmInvalidationPass(device, accounting);
       this._localVsmPass = new LocalVsmPass(this._graphics);
     }
     this._frameCoordinator = new FrameCoordinator(this._graphics);
@@ -3649,9 +3679,14 @@ export class Renderer {
       }
     }
     this._contactAo = new ContactAoPass(device, this._graphics.resource_accounting);
-    this._present = new SurfacePresentPass(device, this._format, this._displayProfile);
+    this._present = new SurfacePresentPass(
+      device,
+      this._format,
+      this._displayProfile,
+      this._graphics.resource_accounting
+    );
     this.presents.set(this._format, this._present);
-    this._environmentResolve = new EnvironmentResolvePass(device);
+    this._environmentResolve = new EnvironmentResolvePass(device, this._graphics.resource_accounting);
     this._impostorPass = new OctahedralImpostorPass(device, this._graphics.resource_accounting);
     this._groundCoverPass = new GroundCoverPass(device, this._graphics.resource_accounting);
     this._bendSssPass = new BendScreenSpaceShadowsPass(device, this._graphics.resource_accounting);
@@ -3666,13 +3701,13 @@ export class Renderer {
     if (this.autoExposureOverride !== null) {
       this._defaultViewState.exposure.setAutoExposure(this.autoExposureOverride, this.fixedExposure);
     }
-    this.viewOutput = new ViewOutputPass(device);
+    this.viewOutput = new ViewOutputPass(device, this._graphics.resource_accounting);
     this._sssrDebug = new SssrDebug(device);
     this._bloom = new BloomPass(device, this._graphics.resource_accounting);
     this._bloom.setLensFlare(this._lensFlareSettings);
-    this._localExposure = new LocalExposurePass(device);
-    this._depthOfField = new DiaphragmDofPass(device);
-    this._motionBlur = new MotionBlurPass(device);
+    this._localExposure = new LocalExposurePass(device, this._graphics.resource_accounting);
+    this._depthOfField = new DiaphragmDofPass(device, this._graphics.resource_accounting);
+    this._motionBlur = new MotionBlurPass(device, this._graphics.resource_accounting);
     this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
 
     // The pinned Takram LUT profile is device-local and recorded into the
@@ -4074,8 +4109,8 @@ export class Renderer {
           );
         }
         world = new WorldRenderState(
-          this._vsm ? VsmResources.create(this.device, this._vsm.capabilities) : null,
-          this._vsm ? new VsmDepthBoundsPass(this.device) : null,
+          this._vsm ? VsmResources.create(this.device, this._vsm.capabilities, this._graphics.resource_accounting) : null,
+          this._vsm ? new VsmDepthBoundsPass(this.device, this._graphics.resource_accounting) : null,
           physical
         );
       }
@@ -4090,7 +4125,8 @@ export class Renderer {
       present = new SurfacePresentPass(
         this.device,
         format,
-        format === "rgba16float" ? this._displayProfile : "sdr"
+        format === "rgba16float" ? this._displayProfile : "sdr",
+        this._graphics.resource_accounting
       );
       present.setToneMapping(this._displayToneMapping);
       present.setExposure(this.presentationExposure);
@@ -5512,22 +5548,43 @@ export class Renderer {
           separateStaticDynamicCache: windWpoActive && this._vsmSettings.separateStaticDynamicCache,
           wpoOriginKey: windWpoActive ? wpoOriginKey : ""
         });
-        familyVsm = { generation, projection: vsmPreview, wpo: vsmWpo };
+        const mutex = arbitrateVsmInvalidationMutex(
+          batch.heavyEvent,
+          vsmEnabled && generation.fullInvalidate && !generation.resized,
+          world.vsmInitialConverged
+        );
+        batch.heavyEvent = mutex.nextHeavyEvent;
+        let effectiveGeneration = generation;
+        if (mutex.deferInvalidation) {
+          world.generation.abort();
+          effectiveGeneration = {
+            ...generation,
+            fullInvalidate: false,
+            rebuildDepth: false,
+            rebuildDepthRange: false,
+            invalidateMask: false,
+            pageQuantumChanged: false,
+            resized: false,
+            wpoConfigChanged: false
+          };
+        } else {
+          const pendingGeneration = generation;
+          const pendingWpoOrigin = wpoOrigin;
+          const pendingWindRevision = windSnapshot.revision;
+          command.observeSubmission({
+            submitted: () => {
+              world.generation.commit(pendingGeneration);
+              if (windWpoActive || world.vsmWpoOrigin !== null) {
+                world.vsmWpoOrigin = pendingWpoOrigin;
+                world.lastVsmWindRevision = pendingWindRevision;
+              }
+            },
+            aborted: () => world.generation.abort(),
+            failed: () => world.generation.invalidate()
+          });
+        }
+        familyVsm = { generation: effectiveGeneration, projection: vsmPreview, wpo: vsmWpo };
         batch.vsm.set(scene, familyVsm);
-        const pendingGeneration = generation;
-        const pendingWpoOrigin = wpoOrigin;
-        const pendingWindRevision = windSnapshot.revision;
-        command.observeSubmission({
-          submitted: () => {
-            world.generation.commit(pendingGeneration);
-            if (windWpoActive || world.vsmWpoOrigin !== null) {
-              world.vsmWpoOrigin = pendingWpoOrigin;
-              world.lastVsmWindRevision = pendingWindRevision;
-            }
-          },
-          aborted: () => world.generation.abort(),
-          failed: () => world.generation.invalidate()
-        });
       }
       const vsmWpo = familyVsm.wpo;
       const vsmGeneration = firstWorldView
@@ -5639,6 +5696,7 @@ export class Renderer {
           inlineClassify: inlineTemporalClassify,
           hasTransparentReceiver: hasOit,
           hasTransparencyMask: hasOit || hasClouds,
+          hasPreviousDepth: state.targets.hasDepthHistory,
           historyReadIndex: state.seed.frame.historyReadIndex
         });
       }

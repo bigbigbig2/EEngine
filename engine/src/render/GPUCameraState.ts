@@ -5,6 +5,7 @@
 import type { Camera } from "../camera/Camera.js";
 import type { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
 import { writeWgslToBuffer } from "../core/WgslBufferIO.js";
 import { PACKED_CAMERA_TYPE } from "../shaders/packed_camera.js";
 
@@ -35,7 +36,8 @@ export class GPUCameraState {
 
   constructor(
     private readonly device: GPUDevice,
-    private cameraValue: Camera
+    private cameraValue: Camera,
+    private readonly accounting?: ResourceAccounting
   ) {
     this.buffer = device.createBuffer({
       label: "GPUCameraState/Ud",
@@ -43,6 +45,7 @@ export class GPUCameraState {
       usage:
         GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
+    this.accounting?.trackBuffer(this.buffer, "GPUCameraState", "resident");
   }
 
   get gpu_buffer(): GPUBuffer {
@@ -138,6 +141,7 @@ export class GPUCameraState {
   }
 
   destroy(): void {
+    this.accounting?.destroyedPhysical(this.buffer);
     this.buffer.destroy();
   }
 }

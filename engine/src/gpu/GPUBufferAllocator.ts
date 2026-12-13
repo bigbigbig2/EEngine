@@ -404,13 +404,19 @@ export class GPUBufferAllocator {
 }
 
 export class GPUNativeBufferAllocator {
-  constructor(private readonly device: GPUDevice) {}
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly resourceAccounting?: ResourceAccounting
+  ) {}
 
   get(descriptor: GPUBufferDescriptor): GPUBuffer {
-    return this.device.createBuffer(descriptor);
+    const buffer = this.device.createBuffer(descriptor);
+    this.resourceAccounting?.trackBuffer(buffer, "GPUNativeBufferAllocator", "transient");
+    return buffer;
   }
 
   release(buffer: GPUBuffer): boolean {
+    this.resourceAccounting?.destroyedPhysical(buffer);
     buffer.destroy();
     return true;
   }

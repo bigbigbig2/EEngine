@@ -37,7 +37,7 @@ import { geometryProductGpuBudgetEvidence } from "./GeometryProductGpuBudget.js"
 import type { VirtualTextureSettings } from "./VirtualTextureAbi.js";
 import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAbi.js";
 import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
-import { GpuVramGovernor, type GpuVramGovernorEvidence } from "./GpuVramGovernor.js";
+import { GpuVramGovernor, type GpuVramGovernorEvidence, type GpuVramGovernorOptions } from "./GpuVramGovernor.js";
 import { FoliageNoise } from "../render/foliage/FoliageNoise.js";
 import { GlobalWindField } from "../render/foliage/GlobalWindField.js";
 import { OctahedralImpostorAtlas } from "../render/foliage/OctahedralImpostorAtlas.js";
@@ -88,7 +88,7 @@ export class GraphicsContext {
   readonly samplers: GPUSamplerCache;
   readonly instrumentation: RendererInstrumentation;
   readonly resource_accounting = new ResourceAccounting();
-  readonly vram_governor = new GpuVramGovernor(this.resource_accounting);
+  readonly vram_governor: GpuVramGovernor;
   readonly foliage: Readonly<FoliageSettings>;
   readonly foliageNoise: FoliageNoise;
   readonly globalWind: GlobalWindField;
@@ -114,9 +114,11 @@ export class GraphicsContext {
     private readonly virtualTextureSettings?: Partial<VirtualTextureSettings>,
     private readonly imageKernelSource?: ImageKernelSource,
     readonly diagnosticExperiment: RendererDiagnosticExperiment = {},
-    foliage?: Partial<FoliageSettings>
+    foliage?: Partial<FoliageSettings>,
+    vramGovernor?: GpuVramGovernorOptions
   ) {
     this.device = device;
+    this.vram_governor = new GpuVramGovernor(this.resource_accounting, vramGovernor);
     this.foliage = foliageSettings(foliage);
     this.foliageNoise = new FoliageNoise(device, this.resource_accounting);
     this.globalWind = new GlobalWindField(device, this.resource_accounting);
@@ -127,7 +129,7 @@ export class GraphicsContext {
     PipelineCompilationQueue.forDevice(device).diagnostics = instrumentation.runtime;
     this.collectionLimitsValue = new GPUCollectionLimits(device);
     this.buffer_allocator_main = new GPUBufferAllocator(device, this.resource_accounting);
-    this.buffer_allocator_native = new GPUNativeBufferAllocator(device);
+    this.buffer_allocator_native = new GPUNativeBufferAllocator(device, this.resource_accounting);
     this.buffer_allocator_staging = new GPUStagingBufferAllocator(device, this.resource_accounting);
     this.allocator_textures = new GPUTextureAllocator(device, this.resource_accounting);
     this.shader_modules = new ShaderModuleCache(device);

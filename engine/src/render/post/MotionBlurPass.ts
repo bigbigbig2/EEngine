@@ -30,6 +30,7 @@ import {
 import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   DEFAULT_MOTION_BLUR_SETTINGS,
@@ -445,7 +446,10 @@ export class MotionBlurPass {
   private readonly bindGroups = new GpuBindGroupCache();
   private destroyed = false;
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {}
 
   private ensurePipelines(): void {
     if (this.prepTilePipeline) {
@@ -526,6 +530,7 @@ export class MotionBlurPass {
         size: UNIFORM_RING_SLOTS * UNIFORM_STRIDE,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.accounting?.trackBuffer(this.uniformBuffer, "MotionBlurPass", "work-cache");
     }
     return this.uniformBuffer;
   }
@@ -788,21 +793,25 @@ export class MotionBlurPass {
         format: NATIVE_TEMPORAL_IDENTITY_FORMAT,
         usage: GPUTextureUsage.TEXTURE_BINDING
       });
+      this.accounting?.trackTexture(this.dummyIdentity, 4, "MotionBlurPass", "work-cache");
       this.dummySeedView = this.device.createBuffer({
         label: "MotionBlur/dummy seed view",
         size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
         usage: GPUBufferUsage.UNIFORM
       });
+      this.accounting?.trackBuffer(this.dummySeedView, "MotionBlurPass", "work-cache");
       this.dummyInstanceRevs = this.device.createBuffer({
         label: "MotionBlur/dummy instance revs",
         size: 16,
         usage: GPUBufferUsage.STORAGE
       });
+      this.accounting?.trackBuffer(this.dummyInstanceRevs, "MotionBlurPass", "work-cache");
       this.dummySourceInstances = this.device.createBuffer({
         label: "MotionBlur/dummy source instances",
         size: GPU_INSTANCE_RECORD_STRIDE,
         usage: GPUBufferUsage.STORAGE
       });
+      this.accounting?.trackBuffer(this.dummySourceInstances, "MotionBlurPass", "work-cache");
     }
     return {
       identity: this.dummyIdentity,
@@ -817,15 +826,20 @@ export class MotionBlurPass {
       return;
     }
     this.destroyed = true;
-    this.uniformBuffer?.destroy();
+    for (const res of [
+      this.uniformBuffer,
+      this.dummyIdentity,
+      this.dummySeedView,
+      this.dummyInstanceRevs,
+      this.dummySourceInstances
+    ]) {
+      this.accounting?.destroyedPhysical(res);
+      res?.destroy();
+    }
     this.uniformBuffer = undefined;
-    this.dummyIdentity?.destroy();
     this.dummyIdentity = undefined;
-    this.dummySeedView?.destroy();
     this.dummySeedView = undefined;
-    this.dummyInstanceRevs?.destroy();
     this.dummyInstanceRevs = undefined;
-    this.dummySourceInstances?.destroy();
     this.dummySourceInstances = undefined;
     this.prepTilePipeline = undefined;
     this.neighborMaxPipeline = undefined;

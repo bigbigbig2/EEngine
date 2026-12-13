@@ -21,6 +21,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   DEFAULT_DEPTH_OF_FIELD_SETTINGS,
@@ -617,7 +618,10 @@ export class DiaphragmDofPass {
   private readonly bindGroups = new GpuBindGroupCache();
   private destroyed = false;
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {}
 
   private ensurePipelines(): void {
     if (this.setupPipeline) {
@@ -753,6 +757,7 @@ export class DiaphragmDofPass {
         size: UNIFORM_RING_SLOTS * UNIFORM_STRIDE,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.accounting?.trackBuffer(this.uniformBuffer, "DiaphragmDofPass", "work-cache");
     }
     return this.uniformBuffer;
   }
@@ -1075,6 +1080,7 @@ export class DiaphragmDofPass {
       return;
     }
     this.destroyed = true;
+    this.accounting?.destroyedPhysical(this.uniformBuffer);
     this.uniformBuffer?.destroy();
     this.uniformBuffer = undefined;
     this.setupPipeline = undefined;

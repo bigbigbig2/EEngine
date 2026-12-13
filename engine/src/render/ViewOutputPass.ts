@@ -1,4 +1,5 @@
 import { PreparedRenderPipeline } from "../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { beginNativeRenderPass } from "../devtools/NativeScopes.js";
 
@@ -20,12 +21,16 @@ export class ViewOutputPass {
   private readonly pipelines = new Map<GPUTextureFormat, PreparedRenderPipeline>();
   private readonly origins: GPUBuffer;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.origins = device.createBuffer({
       label: "View/output origin",
       size: 8,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.origins, "ViewOutputPass", "resident");
   }
 
   prepare(format: GPUTextureFormat): Promise<void> {
@@ -73,6 +78,7 @@ export class ViewOutputPass {
   }
 
   destroy(): void {
+    this.accounting?.destroyedPhysical(this.origins);
     this.origins.destroy();
   }
 }

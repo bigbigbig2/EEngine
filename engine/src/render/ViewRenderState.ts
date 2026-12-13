@@ -110,6 +110,7 @@ export class ViewRenderState {
       // new Views and device-epoch rebuilds through the source state.
       programs?.exposure.settings ?? config.exposure,
       programs?.exposure,
+      graphics.resource_accounting
     );
     this.nativeTaa = new NativeTaaRuntime(device, graphics.resource_accounting, programs?.nativeTaa);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
@@ -117,7 +118,7 @@ export class ViewRenderState {
     this.clouds = new CloudView(device, graphics.resource_accounting);
     this.fog = new FogView(device, graphics.resource_accounting);
     this.lightShafts = new LightShaftsPass(device, graphics.resource_accounting);
-    this.atmosphereView = new AtmosphereView(device);
+    this.atmosphereView = new AtmosphereView(device, graphics.resource_accounting);
     this.precipitationOcclusion = new PrecipitationOcclusionPass(graphics);
     this.precipitation = new PrecipitationPass(device, graphics.resource_accounting);
     this.lightningBolt = new LightningBoltPass(device, graphics.resource_accounting);

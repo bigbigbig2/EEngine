@@ -17,6 +17,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   DEFAULT_LOCAL_EXPOSURE_SETTINGS,
@@ -245,7 +246,10 @@ export class LocalExposurePass {
   private readonly bindGroups = new GpuBindGroupCache();
   private destroyed = false;
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {}
 
   private ensurePipelines(): void {
     if (this.clearPipeline) {
@@ -360,6 +364,7 @@ export class LocalExposurePass {
         size: UNIFORM_RING_SLOTS * UNIFORM_STRIDE,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.accounting?.trackBuffer(this.uniformBuffer, "LocalExposurePass", "work-cache");
     }
     return this.uniformBuffer;
   }
@@ -523,6 +528,7 @@ export class LocalExposurePass {
 
   destroy(): void {
     this.destroyed = true;
+    this.accounting?.destroyedPhysical(this.uniformBuffer);
     this.uniformBuffer?.destroy();
     this.uniformBuffer = null;
     this.bindGroups.clear();

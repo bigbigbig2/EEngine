@@ -23,7 +23,7 @@ export class ViewManager {
       context = new GPUViewContext(
         this.graphics,
         environment,
-        new GPUCameraState(this.graphics.device!, camera)
+        new GPUCameraState(this.graphics.device!, camera, this.graphics.resource_accounting)
       );
       this.contexts.set(view, context);
     }

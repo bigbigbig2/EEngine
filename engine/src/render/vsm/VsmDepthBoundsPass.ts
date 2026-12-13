@@ -9,6 +9,7 @@ import {
   VSM_PROJECTION_CONSTANT_BYTES as VSM_ABI_BYTES
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -78,17 +79,22 @@ export class VsmDepthBoundsPass {
   private readonly publishPipeline: PreparedComputePipeline;
   private readonly spatialPipeline: PreparedComputePipeline;
   private readonly spatialPublication: PreparedComputePipeline;
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.constants = device.createBuffer({
       label: "VSM/depth bounds constants",
       size: VSM_CASTER_BOUNDS_CONSTANT_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.constants, "VsmDepthBoundsPass", "resident");
     this.scratch = device.createBuffer({
       label: "VSM/depth bounds partial",
       size: 32,
       usage: GPUBufferUsage.STORAGE
     });
+    this.accounting?.trackBuffer(this.scratch, "VsmDepthBoundsPass", "work-cache");
     this.snapshots = this.createStorage("VSM/caster snapshot", VSM_CASTER_SNAPSHOT_BYTES);
     this.unusedInput = this.createStorage("VSM/unused topology inputs", VSM_CASTER_SNAPSHOT_BYTES);
     this.sources = this.createStorage("VSM/caster source stamps", 16);
@@ -105,6 +111,7 @@ export class VsmDepthBoundsPass {
       size: VSM_ABI_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.accounting?.trackBuffer(this.dirtyConstants, "VsmDepthBoundsPass", "resident");
     this.layout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -168,10 +175,22 @@ export class VsmDepthBoundsPass {
     ) {
       throw new RangeError(`${label} exceeds negotiated capacity`);
     }
-    return this.device.createBuffer({
+    const buffer = this.device.createBuffer({
       label,
       size,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    this.accounting?.trackBuffer(buffer, "VsmDepthBoundsPass", "work-cache");
+    return buffer;
+  }
+
+  private retireAfterGpuDone(command: GPUCommandContext, buffer: GPUBuffer): void {
+    this.accounting?.retirePhysical(buffer);
+    command.destroyAfterGpuDone({
+      destroy: () => {
+        this.accounting?.destroyedPhysical(buffer);
+        buffer.destroy();
+      }
     });
   }
   prepareFrame(
@@ -202,7 +221,8 @@ export class VsmDepthBoundsPass {
         size: bytes,
         usage: GPUBufferUsage.STORAGE
       });
-      command.destroyAfterGpuDone(this.scratch);
+      this.accounting?.trackBuffer(next, "VsmDepthBoundsPass", "work-cache");
+      this.retireAfterGpuDone(command, this.scratch);
       this.scratch = next;
     }
     if (remapOrdinals || instanceCount * VSM_CASTER_SNAPSHOT_BYTES > this.snapshots.size) {
@@ -210,17 +230,23 @@ export class VsmDepthBoundsPass {
       const next = this.createStorage("VSM/caster snapshot", Math.max(1, instanceCount) * VSM_CASTER_SNAPSHOT_BYTES);
       command.onFinished.addOne(() => {
         this.remap = undefined;
-        void command.gpuDone.then(() => previous.destroy(), () => previous.destroy());
+        this.accounting?.retirePhysical(previous);
+        const drop = () => {
+          this.accounting?.destroyedPhysical(previous);
+          previous.destroy();
+        };
+        void command.gpuDone.then(drop, drop);
       });
       command.onAborted.addOne(() => {
         this.remap = undefined;
         this.snapshots = previous;
+        this.accounting?.destroyedPhysical(next);
         next.destroy();
       });
       this.snapshots = next;
       if (remapOrdinals) {
         const ordinals = this.createStorage("VSM/topology remap", remapOrdinals.byteLength);
-        command.destroyAfterGpuDone(ordinals);
+        this.retireAfterGpuDone(command, ordinals);
         command.writeBuffer(ordinals, 0, remapOrdinals.buffer, 0, remapOrdinals.byteLength);
         this.remap = { previous, ordinals, workCount };
       }
@@ -229,7 +255,7 @@ export class VsmDepthBoundsPass {
       VSM_CASTER_DAMAGE_HEADER_BYTES + Math.max(1, workCount) * VSM_CASTER_DAMAGE_RECORD_BYTES;
     if (damageBytes > this.damages.size) {
       const next = this.createStorage("VSM/caster damages", damageBytes);
-      command.destroyAfterGpuDone(this.damages);
+      this.retireAfterGpuDone(command, this.damages);
       this.damages = next;
     }
     if (state.rebuildDepth || instanceCount !== this.submittedInstanceCount) {
@@ -252,7 +278,7 @@ export class VsmDepthBoundsPass {
       const words = Math.max(4, headers * 4 + assets);
       if (words * 4 > this.sources.size) {
         const next = this.createStorage("VSM/caster source stamps", words * 4);
-        command.destroyAfterGpuDone(this.sources);
+        this.retireAfterGpuDone(command, this.sources);
         this.sources = next;
         this.submittedSourceWords = new Uint32Array(0);
         this.sourceWords = new Uint32Array(words);
@@ -260,7 +286,7 @@ export class VsmDepthBoundsPass {
       const influenceWordCount = words * VSM_RESIDENCY_INFLUENCE_WORDS;
       if (influenceWordCount * 4 > this.influences.size) {
         const next = this.createStorage("VSM/residency influences", influenceWordCount * 4);
-        command.destroyAfterGpuDone(this.influences);
+        this.retireAfterGpuDone(command, this.influences);
         this.influences = next;
         this.submittedInfluenceWords = new Uint32Array(0);
         this.influenceWords = new Uint32Array(influenceWordCount);
@@ -600,13 +626,18 @@ export class VsmDepthBoundsPass {
     return { depthRange: produce.write(product), contentVersion: produce.write(input.contentVersion) };
   }
   destroy(): void {
-    this.constants.destroy();
-    this.scratch.destroy();
-    this.snapshots.destroy();
-    this.unusedInput.destroy();
-    this.sources.destroy();
-    this.influences.destroy();
-    this.damages.destroy();
-    this.dirtyConstants.destroy();
+    for (const buffer of [
+      this.constants,
+      this.scratch,
+      this.snapshots,
+      this.unusedInput,
+      this.sources,
+      this.influences,
+      this.damages,
+      this.dirtyConstants
+    ]) {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    }
   }
 }

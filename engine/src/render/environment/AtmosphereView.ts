@@ -1,6 +1,7 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import {
   HILLAIRE_AERIAL_PERSPECTIVE_WGSL,
   HILLAIRE_SKY_VIEW_WGSL,
@@ -65,7 +66,10 @@ export class AtmosphereView {
   private readonly aerialScratch = new Float32Array(20);
   private destroyed = false;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.skyViewPipeline = new PreparedComputePipeline(device, {
       label: "AtmosphereView/SkyView",
       layout: "auto",
@@ -90,6 +94,7 @@ export class AtmosphereView {
       format: "rgba16float",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
+    this.accounting?.trackTexture(this.skyViewTexture, 192 * 108 * 8, "AtmosphereView", "work-cache");
     this.aerialTexture = device.createTexture({
       label: "AtmosphereView/aerialPerspective",
       size: [32, 32, 32],
@@ -97,6 +102,7 @@ export class AtmosphereView {
       format: "rgba16float",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
+    this.accounting?.trackTexture(this.aerialTexture, 32 * 32 * 32 * 8, "AtmosphereView", "work-cache");
 
     this.skyView = this.skyViewTexture.createView({ dimension: "2d" });
     this.aerialPerspective = this.aerialTexture.createView({ dimension: "3d" });
@@ -106,11 +112,13 @@ export class AtmosphereView {
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.accounting?.trackBuffer(this.skyViewUniform, "AtmosphereView", "resident");
     this.aerialUniform = device.createBuffer({
       label: "AtmosphereView/aerialUniform",
       size: 80,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.accounting?.trackBuffer(this.aerialUniform, "AtmosphereView", "resident");
   }
 
   async preparePipelines(): Promise<void> {
@@ -265,9 +273,13 @@ export class AtmosphereView {
       return;
     }
     this.destroyed = true;
+    this.accounting?.destroyedPhysical(this.skyViewTexture);
     this.skyViewTexture.destroy();
+    this.accounting?.destroyedPhysical(this.aerialTexture);
     this.aerialTexture.destroy();
+    this.accounting?.destroyedPhysical(this.skyViewUniform);
     this.skyViewUniform.destroy();
+    this.accounting?.destroyedPhysical(this.aerialUniform);
     this.aerialUniform.destroy();
     this.skyViewGroup = null;
     this.aerialGroup = null;

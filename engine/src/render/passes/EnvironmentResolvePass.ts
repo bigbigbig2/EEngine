@@ -6,6 +6,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetViews.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
@@ -876,13 +877,17 @@ export class EnvironmentResolvePass {
   private readonly blackView: GPUTextureView;
   private readonly sampler: GPUSampler;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.black = device.createTexture({
       label: "Environment/unused authored source",
       size: [1, 1],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
+    this.accounting?.trackTexture(this.black, 8, "EnvironmentResolvePass", "resident");
     this.blackView = this.black.createView();
     this.sampler = device.createSampler({
       label: "Environment/optical LUT",
@@ -1338,6 +1343,7 @@ export class EnvironmentResolvePass {
 
   destroy(): void {
     this.groups.clear();
+    this.accounting?.destroyedPhysical(this.black);
     this.black.destroy();
   }
 }

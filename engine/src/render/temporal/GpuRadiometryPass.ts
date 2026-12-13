@@ -1,5 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -302,7 +303,8 @@ export class GpuRadiometryPass {
     autoExposure = true,
     fixedExposure = 1,
     settings: Partial<ExposureSettings> = {},
-    programs?: GpuRadiometryPass
+    programs?: GpuRadiometryPass,
+    private readonly accounting?: ResourceAccounting
   ) {
     if (!Number.isFinite(fixedExposure) || fixedExposure < 1e-6 || fixedExposure > 64) {
       throw new RangeError("GPU radiometry fixed exposure must be in [1e-6, 64]");
@@ -379,6 +381,7 @@ export class GpuRadiometryPass {
           GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         mappedAtCreation: true
       });
+      this.accounting?.trackBuffer(buffer, "GpuRadiometryPass", "history");
       new Float32Array(buffer.getMappedRange()).set(this.initialState);
       buffer.unmap();
       return buffer;
@@ -524,6 +527,7 @@ export class GpuRadiometryPass {
       size: EXPOSURE_STATE_BYTES,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
+    this.accounting?.trackBuffer(staging, "GpuRadiometryPass", "readback");
     try {
       const encoder = this.device.createCommandEncoder({ label: "Radiometry/one-shot diagnostic" });
       encoder.copyBufferToBuffer(source, 0, staging, 0, EXPOSURE_STATE_BYTES);
@@ -545,6 +549,7 @@ export class GpuRadiometryPass {
         compensationEv: this.autoExposure ? Math.log2((v[0]! * v[1]!) / this.policy.keyValue) : 0
       });
     } finally {
+      this.accounting?.destroyedPhysical(staging);
       staging.destroy();
     }
   }
@@ -653,7 +658,10 @@ export class GpuRadiometryPass {
     }
     this.destroyed = true;
     this.bindGroups.clear();
-    for (const buffer of this.buffers) buffer.destroy();
+    for (const buffer of this.buffers) {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    }
   }
 }
 
