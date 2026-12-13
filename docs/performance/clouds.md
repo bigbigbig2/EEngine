@@ -69,6 +69,19 @@ verifies:
 
 - **全气象联合总账（1920×1080 `balanced` 暴雨雷暴全开峰值，含 `W5-R + W7-R` AAA 重构、UE5 对标精修与移除 2D 圆柱幕帘后）**：Phase 1 大气/云/雾/光束（含 `64³` 清晰度精修后）+ `W5-R` AAA 降水（`1.45 MiB`）+ `W7-R` AAA 地表响应（`+0 B`）+ `W6` 瞬态云地分叉闪电全栈显存约 `55.3 MiB`（`disableWeatherEffects()` 一键严格归 **`0 B`**），Post-FSR3 全分辨率降水 + 闪电总耗时 **`0.0728 ms`**（裕量 `> 7.5×`），W7-R 零 PSO 膨胀且 `sky-weather-showcase` 1080p 实景稳跑 **143–144 FPS**、0 WebGPU 错误（完整 JSON 与 1080p 高空俯视/平视对照图落盘 `.local/validation/dynamic-sky-weather/{w5-r-w7-r, ue5-parity-after, w5-r-no-curtain}/`）。
 
+## 3.4 V2 Card E（`USGRF` Pillar 1 + `W5` 3D 天气空间场 + `W6` 零鬼影）RTX 2060 SUPER 实机账（2026-12-13）
+
+- **3 级 `16 m` 云 BSM + `64×64×16` 视角无关 `CloudLightGrid` + 单趟 0 帧 `SkyCloudField`**（`volumetric-clouds-w3` & `sky-ibl-dfg` GPU Oracle 全 `PASS`，0 GPU 错）：
+  - BSM 扩至 `[2048, 14000, 65000] m`（`3×256² rgba16f = 1.50 MiB`，近场 `16.0 m/texel`）：全量更新 **`0.438 ms`**、稳态交替更新 **`0.1178 ms`**，`bsmMinT = 0`、`bsmMaxT = 1`，云隙体积光对比度 **`211.97×`**。
+  - `CloudLightGrid`（`64×64×16 = 0.50 MiB`）+ `CloudView` 实测：`performance = 0.2763 ms`、`balanced = 0.8163 ms`、`quality = 1.8388 ms`，`hzbEarlyOut = 10.65×`，`lightningBoostRatio = 221.84`，`idleZeroVramVerified = true`；退役 `PhysicalSkyIblResources` 0.1 s 节流与 6 阶段发布滞后，改为单趟 0 帧 `64²` `SkyCloudField` + LDS `SH-L2` + 解析云地闪电注入 + 同帧 `128²` GGX。
+- **`W6` 3 帧闪电脉冲零鬼影验证**（`lightning-w6` GPU Oracle `PASS`，0 GPU 错）：
+  - 实机捕获并修复 `FogView.ts` Froxel `0.90` 时域 EMA 在闪电起灭边沿未冲洗导致的 15 帧残影（修前 `f3 = 0.0618 / f15 = 0.0160`）。
+  - 修复后实测：`wallSilentMeanLuma = 0.0090` → 闪电 `f0..f2` **`wallDuringBoltMeanLuma = 0.3535`**（`brightPixels = 0`，0 帧同帧漫反射+反射响应）→ 熄灭后 **`wallPostF3MeanLuma = 0.0091`、`wallPostF15MeanLuma = 0.0091`**，**`ghostDeltaF3 = 0`、`ghostDeltaF15 = 0`**；`silentBoltBytes = postReleaseBytes = 0`，`opticalRevisionUnchanged = true`。
+- **`W5` 唯一 `PrecipitationOcclusionPass` 3D 天气 + `0.002` 真镜面水洼**（`surface-weather-w7` GPU Oracle `PASS`，0 GPU 错）：
+  - 复用 `512² ±40 m` 遮挡图 + `L1/L2 SDF` `+Y` 远场遮蔽供 `NativeSurface` 与 `GiSurfaceCache` 共用（`+0` 采样纹理、关态 `0 B`），剥离积雪 albedo 太阳/视角依赖并统一水膜 `IOR = 1.333` + Lagarde 孔隙暗化。
+  - 实测：`wetOutRoughness = 0.0235`（突破旧 `0.04` 钳制）、`sssrWetDelta = 0.427`、180° 换太阳 **`snowSunSwapMeanDrift = 0` / `snowSunSwapMaxDrift = 0`**、`indoorWetAlbedoDiff = indoorSnowDiff = verticalWallSnowDiff = exemptSnowDiff = 0`、`dryEarlyOutDeltaMs = 0.0005`、`wetRippleDeltaMs = 0.0009`、`snowDeltaMs = 0.0003`、`occBytesAfter = 0`。
+- **关闭态 `0 Pass / 0 B`（`zero-tax` 7/7 `PASS`）**：`.local/diagnostics/roofline-zero-tax-20261213-182053/` 验证 `clouds`、`precipitation`、`weather`、`gi`、`sssr`、`ao`、`bloom` 全项归零。
+
 ---
 
 ## 2.16 历史归档：旧版体积云视图网格与时域（2026-11-24，W3 返工前）
