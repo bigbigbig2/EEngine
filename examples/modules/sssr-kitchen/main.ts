@@ -429,11 +429,11 @@ const metricsTimer = ui.panel.onRefresh(
       renderer.graphics.render_world.runtime(scene)?.nativeMaterials?.reflectionProfile ?? "off";
     const temporal = renderer.temporalHistoryEvidence();
     const reconstruction =
-      temporal.reconstruction === "fsr3"
-        ? temporal.temporalPolicy === "native"
-          ? "FSR3 Native AA"
-          : "FSR3 Upscaling"
-        : "颜色时域关闭";
+      temporal.reconstruction === "native-taa"
+        ? "Native TAA"
+        : temporal.reconstruction === "native-tsr"
+          ? "Native TSR"
+          : "颜色时域关闭";
     const lobes = reflectionProfile === "base-coat" ? 2 : reflectionProfile === "base" ? 1 : 0;
     ui.text(
       "pipeline",

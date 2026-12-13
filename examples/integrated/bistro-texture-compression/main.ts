@@ -706,8 +706,7 @@ function refreshDetails(): void {
   aoControls.refresh();
   sssrControls.refresh();
   const jitterEvidence = state.temporal?.jitter;
-  const committedJitter =
-    jitterEvidence && "committed" in jitterEvidence ? jitterEvidence.committed : jitterEvidence?.lastJitter;
+  const committedJitter = jitterEvidence?.lastJitter;
   const renderValues: Record<string, string> = {
     effects: [
       state.vsm && "VSM",

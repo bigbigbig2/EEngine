@@ -388,7 +388,7 @@ async function start(): Promise<void> {
       telemetryNote.textContent = [
         `${submittedFps.toFixed(1)} FPS · ${gi.worldReady ? "GI 就绪" : "GI 构建中"} (${gi.profile}) · ${mb} MiB`,
         `SDF 局部失效: ${gi.worldSdf?.localTilesInvalidated ?? 0} · 全清: ${gi.changeCounters?.clears ?? 0} · 动态体: ${gi.dynamicClassifier?.dynamicCount ?? 0}`,
-        `LightGrid: ${gi.lightGrid?.lightCount ?? 0} 灯 · RoughSpec 调度: ${gi.roughSpecular?.dispatches ?? 0} · GPU错: ${gpuErrors.length}`
+        `LightGrid: ${gi.lightGrid?.lightCount ?? 0} 灯 · Screen Views: ${gi.screens} · GPU错: ${gpuErrors.length}`
       ].join("\n");
     },
     { folder: diagFolder, intervalMs: 500 }

@@ -676,8 +676,7 @@ function refreshDetails(): void {
     ui.output(id).setAttribute("aria-pressed", String(renderer.render_debug_view === view));
   }
   const jitterEvidence = state.temporal?.jitter;
-  const committedJitter =
-    jitterEvidence && "committed" in jitterEvidence ? jitterEvidence.committed : jitterEvidence?.lastJitter;
+  const committedJitter = jitterEvidence?.lastJitter;
   const renderValues: Record<string, string> = {
     effects: [
       state.vsm && "VSM",
@@ -871,7 +870,7 @@ async function start(): Promise<void> {
       abort.signal,
       setPhase,
       geometryCapacityBytes,
-      reflectionMaterials.register,
+      (materials) => reflectionMaterials.register(materials),
       (value) => {
         framing = value;
         frameScene();
