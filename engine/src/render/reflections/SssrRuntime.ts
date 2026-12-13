@@ -1475,7 +1475,9 @@ export class SssrRuntime {
     }
     this.invalid = true;
     this.clearSurfacesPending = [true, true];
+    this.readIndex = 0;
     this.submittedPhase = 0;
+    this.lastCommittedTag = 0;
     this.staticFrames = 0;
     this.stableMotionFrames = 0;
   }

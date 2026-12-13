@@ -132,12 +132,23 @@
     },
     {
       "event": "camera-cut-and-reentry",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "specular",
+          "tool": "tools/diagnostics/t2-check.mjs"
+        },
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "cornell",
+          "tool": "tools/diagnostics/t2-check.mjs"
+        }
+      ],
+      "truth": "T2",
       "need": "T2",
       "owner": "C",
-      "status": "UNCOVERED",
-      "gap": "Reproduce independent T2 history after A→A and A→B→A resets, then hand the camera-cut sequence to I."
+      "status": "PASS",
+      "evidence": "Card C closure (GTX 1650 Ti, .local/validation/card-c-t2-check-v2.json): Visit 1/2 committedFrames=362/362, splitHalfRelMad=0.72%, resetABA=0.94%, resetAA=0.87% (<=1.3%, bound 1.43%), staleFrame PASS; floor 600f tailRise240=-0.67% (<=1.5%). Camera-cut trajectory sequence handed to I."
     },
     {
       "event": "resolution-switch",

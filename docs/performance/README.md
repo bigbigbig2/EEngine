@@ -98,11 +98,11 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 | 主题分账 | 账本页面 | 当前覆盖范围与待向「物理极限 + 光追 AAA」清偿的核心欠账 |
 | :--- | :--- | :--- |
-| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线及否决台账。M5 以真实可合并工作、短程 AO 等价、零残留和同条件净胜裁决。原 Pass 数为探索目标，物理下限须从依赖和工作量推导 |
-| **全局光照、反射与透明折射（GI / SDF / Hit Lighting）** | [gi.md](gi.md) | 稀疏 3D SDF 追踪单价（`~19 ns/条`）、三段式 Compact Indirect 提速（`2.5–2.6×`）、表面缓存与屏幕探针实测；按 [光照架构评审](../design/eengine-lighting-shading-architecture-2026-12.md) 推进 **M4**（缓存滤波与 C2）、**M3b**（动态场景零闪烁 + `GiAssetDistance` `mip0` 近场/动态逐实例 Mesh SDF）、**M6**（3D Froxel 透明体积 + `KHR_materials_transmission` 物理粗糙折射）与 **M7**（`r < 0.08` 稀疏精确三角形镜面 Hit Lighting） |
-| **材质 PSO 冷编译墙** | [pso.md](pso.md) | Bistro 50 材质 PSO 编译并发与展开规模线性相关性（`r = 0.98`）归因；排入 **M8** 将几何恢复、Surface 读取等材质无关内联逻辑剥离出 Split MRT 材质 PSO 并解锁流送并发 |
-| **植被与高密生态（Pine / Impostor）** | [vegetation.md](vegetation.md) | 双通道植被、八面体 BC7 Impostor 瘦身（`-407 MiB` VRAM）、风动林静动分离 VSM 页缓存实测 |
-| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 的既有证据。M8 的流送、VSM 页预算改动需在连续运动、批量发布和复合失效期间复核实际候选对、页年龄、P99/Max 和首帧阴影 |
+| **主渲染链与综合实景（V6 / V2）** | [main-chain.md](main-chain.md) | Bistro / Sponza / Warehouse / Dungeon 稳态与运动基线及否决台账。V2 按 [重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md) 推进 **G**（`Hybrid 2B-Uber` + `MicroVisAttr` + `8×8` 稀疏闭包池退役全屏 `RT3`）与 **H/M5**（内联 `32-bit VBAO` 退役 `ContactAoPass`/`XeGtao*`），全部以真实工作量、零残留和同条件 ABBA 净胜裁决 |
+| **全局光照、反射与透明折射（GI / SDF / Hit Lighting）** | [gi.md](gi.md) | 稀疏 3D SDF 追踪单价（`~19 ns/条`）、Compact Indirect 提速（`2.5–2.6×`）及 **Card C 实机闭合账**（`SHaRC 2.0` 活跃压实、`L2 ±161 m` SDF、`t2-check PASS`、`Scope 326` 1650 Ti `1.84 → 1.092 ms`）。后续按 [重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md) 推进 **E**（`USGRF` 零帧天空云闪电 + `octFiltered` 解耦）、**F**（双窗 1 帧重置 + M3b 六类动态）、**H/M5 & H/M7**（`Merged-CWBVH-8` + `HybridReflectionsRuntime` `64-Bin` 解耦、`r < 0.25` 精确三角补查与 `R9` 虚像运动）与 **I/M6**（Froxel 耦合 + 实体玻璃折射） |
+| **材质 PSO 冷编译墙** | [pso.md](pso.md) | Bistro 50 材质 PSO 编译并发与展开规模线性相关性（`r = 0.98`）归因；按 V2 排入 **D**（清零同步管线编译 + 单 `GPUShaderModule` WGSL `override` 特化 + 通用 2-PSO `1/8 VT Feedback`）与 **G**（解除 `!usesVt` 落地 `Uber-VT-Pure` + `MicroVisAttr` 解耦） |
+| **植被与高密生态（Pine / Impostor）** | [vegetation.md](vegetation.md) | 双通道植被、八面体 BC7 Impostor 瘦身（`-407 MiB` VRAM）、风动林静动分离 VSM 页缓存实测；全链路植被覆盖与透射光学归 V2 **G** |
+| **View Geometry 遍历容量与流送长尾** | [view-geometry.md](view-geometry.md) | 百万实例静态波宽分批与 `traversalDropped = 0` 的既有证据；V2 **D** 根治 `vsm_foliage_wpo.ts:33` `<= 4096` 旁路（改为簇页三角发生量预算）与 `18.33 ms` 固定流送常数（改为静默基线 EMA 边际预算），并在连续运动与复合失效窗口复核 P99/Max |
 | **物理大气、体积云雾与动态气象** | [clouds.md](clouds.md) | Hillaire 大气、WickedEngine 体积云、Froxel 统一雾、3D 降水与地表湿润/积雪响应的真 GPU Timestamp 与 `0 Pass / 0 B` 关闭态账本 |
 
 ---

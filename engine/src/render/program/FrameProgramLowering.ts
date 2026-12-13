@@ -721,7 +721,7 @@ function compileSceneGraph(
           filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
           accumulate: !bindings.vsmFirstView,
           temporal: temporalFilterEnabled,
-          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
+          filterPhase: temporalFilterEnabled ? bindings.aoSampleIndex % VSM_FILTER_NOISE_PHASES : 0
         }))
       )
     );

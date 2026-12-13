@@ -29,7 +29,7 @@ verifies:
 
 ## 当前生产主链（按执行顺序）
 
-按 `FrameProgramLowering` 的生产消费者定位。M4 的在途分支需随构建指纹复核，设计取舍见[原光照路线](../design/eengine-lighting-shading-architecture-2026-12.md)与[七个合同](../design/eengine-endgame-architecture-v2.md)。
+按 `FrameProgramLowering` 的生产消费者定位。全引擎 V2 重构与七大跨系统合同见[终局架构 V2](../design/eengine-endgame-architecture-v2.md)与[重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md)。
 
 | 阶段 / Owner | 核心源码入口 | 当前实现事实 |
 | :--- | :--- | :--- |
@@ -37,8 +37,8 @@ verifies:
 | **太阳** | VSM（`render/vsm/*`）、`OpaqueDeferredLightingPass` 的 `sun shadow mask` | VSM 页采样（PCF / PCSS）+ 云影，在 DeferredResolve 中计算。 |
 | **局部光** | `LocalLightWorkGenerator.ts`、`OpaqueDeferredLightingPass.ts`、`restir_di.ts` | 工作生成的 DIRECT/SPARSE 与着色选路分开。正常时域输入下，按 `activeLocalLightIds.length` 选路，≤8 直算，9–16 有活动局部阴影走 B、否则 A，>16 走 B。矩形光 LTC、局部 VSM、Bend 与额外 ambient fill 各自核账。 |
 | **AO** | `render/ao/`、`GlobalIlluminationSettings.ts` | GI 实际生效时应用短程耦合。设置默认 `shortRangeAoRadiusMeters=0.35`、`contactOcclusion=0`，另记录场景覆盖和诊断回退。 |
-| **GI** | `GiSceneLease.ts`、`GiWorldSdf.ts`、`GiSurfaceCache.ts`、`GiScreenProbes.ts` | 两级 World SDF 0.1/0.5 m；2¹⁸ 个 56 B 主体 cell，更新随响应、静止、积压而变。每 16 px 一探针，performance/quality 各 8/32 条射线、4×4/8×8 八面体，支持棋盘格。见[表面缓存设计](../design/eengine-gi-surface-cache-2026-11.md)。 |
-| **反射** | `SssrRuntime.ts`、`sssr_intersect.ts`、`GlobalIlluminationSettings.ts` | 屏幕 Hi-Z、上一提交雾前辐亮度、GI 方向探针与有界世界查询。GI 实际激活时 `giEffectiveSssrSettings` 默认收窄上限到 0.35。M4 的 SDF 选择受置信度、能力和回退位影响。 |
+| **GI** | `GiSceneLease.ts`、`GiWorldSdf.ts`、`GiSurfaceCache.ts`、`GiScreenProbes.ts`、`GiSceneMaterials.ts`、`GiDynamicClassifier.ts` | 三级稀疏 World SDF（`0.1 / 0.5 / 2.0 m`，L2 远场覆盖 `±161 m XZ / ±63 m Y`）+ 每页 4 B 覆盖原因标志；`2¹⁸` 个 `72 B/cell`（`18.00 MiB` + `32 KiB` 活跃位图）墓碑安全开放寻址 `SHaRC 2.0` 表面缓存（128-WG 活跃位图 `decay` + 间接派发 + `SH-L2` 屏幕探针就地回灌）；空间页脏位图与 `4C` 计数-扫描-散射命中材质队列；每 16 px 一探针，`performance/quality` 各 8/32 射线、4×4/8×8 八面体。 |
+| **反射** | `SssrRuntime.ts`、`sssr_intersect.ts`、`GlobalIlluminationSettings.ts` | 屏幕 Hi-Z、上一提交雾前辐亮度、GI 方向探针与有界世界查询（L2 远场扩至 `144/512 m`）。GI 实际激活时 `giEffectiveSssrSettings` 默认收窄上限到 `0.35`；V2 `H/M7` 将重构为 `HybridReflectionsRuntime`（`64-Bin` 解耦与 `r < 0.25` 精确三角补查）。 |
 | **光照合成** | `OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts` | `NativeSurface/DeferredResolve` 按有效 GI、IBL、反射来源与置信度合成。Capture 可写五主项。Mode A/B 的局部漫射、环境与多跳等测量限制见[验证入口](../VALIDATION.md)。 |
 | **透明、统一雾与环境合成** | `NativeTransparency.ts`、`FogView.ts`、`LightShaftsPass.ts`、`EnvironmentResolvePass.ts` | 默认 Post-TSR Separate Translucency（间接光读背后不透明表面的 GI 探针，2026-12-10）；按需四近层 + 加权尾 WBOIT（间接光为天空 IBL）。W2 三段统一雾（`0.5–300 m` 时域 3D Froxel + `> 300 m` 双层解析高度雾 + 可选 `1/4` Res 远景太阳光束）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |
 | **体积云视图（`CloudView`）** | `CloudView.ts`、`CloudTemporal.ts`、`PhysicalWeather.ts`、`shaders/clouds.ts` | 引擎默认（2026-11-24）1/2 内部分辨率网格 + 4×4 交错、march jitter 开、Catmull-Rom 合成；1/4 网格只允许 smooth（sharp 被夹到 2×2 texel 会出 4×4 像素阶梯）。全分辨率网格必须配 8×8 交错（2×2 时积分约 15.7 ms）。已知缺口：相机运动时细节约减半。实测见[体积云分账](../performance/clouds.md)（总纲见[统一性能与画质度量账本](../performance/README.md)）。 |
@@ -65,4 +65,4 @@ verifies:
 
 ## 已知缺口与待处理项
 
-- **单帧最大热点与冷编译耦合**：Bistro `NativeSurface` 约 6.0 ms（整帧约 40%），首个完整材质 31–44 s（50 个材质 PSO 编译）。2026-11-20 W3 原型把它拆成材质前端 + 固定光照合成：GPU 只少 0.27 ms，编译墙不变（成本在含多次纹理/VT 采样的材质前端本身，不在共享光照代码），原型已撤回，见[最终收敛执行记录](../history/implementation/eengine-final-convergence-execution-2026-11.md) §10。冷编译的下一步需要按 PSO 的 source 构成逐项归因。（以上为 2026-11 Bistro 数据；受光材质改为 G-Buffer + DeferredResolve 后未复测，原文提到的独立 `OpaqueDirectional` pass 已不存在。）
+- **单帧热点与冷编译耦合**：Bistro `NativeSurface` 受遗留 `!usesVt` 门控与 `24` 类上限溢出影响约 `4.51–6.42 ms`，冷启动 50 材质 PSO 编译窗 `28–47.6 s`（详见 [PSO 分账](../performance/pso.md) 与 [终局架构 V2 §3.1 / §8.2](../design/eengine-endgame-architecture-v2.md)）。现已按 V2 排入 **D**（清零同步 PSO + 单 `GPUShaderModule` WGSL `override` 特化 + 通用 2-PSO `1/8 VT Feedback`）与 **G**（解除 `!usesVt` 落地 `Hybrid 2B-Uber` + `MicroVisAttrInterpolate` + `8×8` 变长闭包池退役全屏 `RT3`）。

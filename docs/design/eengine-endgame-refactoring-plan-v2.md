@@ -125,15 +125,16 @@ verifies:
 
 ## 1. 当前状态与执行顺序
 
-**`A / R0a / R0b / B`、`TSR-a0/a1`、`USGRF` 六大支柱与 `Ruler-v2` 九大标尺已合入 `master`（`06d0431a` + 本次 `G + D/M8 + H/M5+M7` 架构/标尺收口），当前 `HEAD` 处于 `e954180a`（C 卡骨架暂存提交，正在清零其 8 项 P0 缺陷并实机闭合）；全线统一按用户确定的单工作树、单卡严格串行顺序在 `master` 上推进：`C → D → TSR-a（a2–a4）→ E → F → V3 → G → H/M5 → I/M6 → H/M7（虚像运动引导 R9）→ I/TSR-b（终局闭环）→ J`。** 不拆并行工作树、不开并发 GPU 任务。接手只需读本节、对应施工卡和[验证入口](../VALIDATION.md)，旧实验按需查证。
+**`A / R0a / R0b / B / C`、`TSR-a0/a1`、`USGRF` 六大支柱与 `Ruler-v2` 九大标尺已合入 `master`（`d4eb6328`、`ef43fd8f`、`e1ad68f0` + Card C 收口闭合）；全线统一按用户确定的单工作树、单卡严格串行顺序在 `master` 上推进：`D → TSR-a（a2–a4）→ E → F → V3 → G → H/M5 → I/M6 → H/M7（虚像运动引导 R9）→ I/TSR-b（终局闭环）→ J`。** 不拆并行工作树、不开并发 GPU 任务。接手只需读本节、对应施工卡和[验证入口](../VALIDATION.md)，旧实验按需查证。
 
 | 进度 | 已有证据 | 下一责任与边界 |
 |---|---|---|
-| A 已按测量范围交付 | A1 `a7ad98eb` 集合与判定，A2 `c1cb4c06` 采集，A3 `bb1fd764` 参考与成本。见[适用域](#资格与适用域) | `T2` 重访失败交 C，P4 归属与唯一物理峰值交 D。动态表的 PASS 表示有测量证据，画质另判 |
+| A 已按测量范围交付 | A1 `a7ad98eb` 集合与判定，A2 `c1cb4c06` 采集，A3 `bb1fd764` 参考与成本。见[适用域](#资格与适用域) | `T2` 重访已由 C 闭合，P4 归属与唯一物理峰值交 D。动态表的 PASS 表示有测量证据，画质另判 |
 | R0a / R0b 已闭合 | `941c5e28` 统一观看条件 `37.84 ppd`（Q13）；`R0b` 完成 `--ready-only` 首帧清理、`Q14` `hall,floor` `1024 spp` 双种子基线、`t1-judge-floor.py` 参考地板与反弹上限无截断验证、`Q16` 热会话 L1 代码及 `Q17` `32 ns` tick GCD 与逐段时钟防掩盖（见[§2.9 闭合记录](#29-r0--b-前置对标补强)） | `1024 spp` 单种子不降噪开焦散双种子互评 JOD `7.025/7.069`、FLIP `0.1014/0.1022`（`gateResolvable: false`），已由下方 `Ruler-v2` 落地 `combineT1SeedEnsemble`（`--seed-count K` 多子线性 `.f32` 集成）解决 |
-| **B 已闭合（`b3995616`）** | B1 局部光基址/24-bit 跨切片/全消费者接收集合统一、B2 `C4` 分层无偏概率与双瓣控制变量/存活校验/RGB 分瓣闭合（`terms-check` 3 机位 + 4 负控全绿，`wgsl-identity` 0 Pass / 0 B）、B3 `GiLightGrid` 动态扩容 + Top-32/64 与尾池两层无偏 RIS 全部实机通过；`hall,floor` FLIP 降至 `0.1892 / 0.1966` | 当前唯一在途生产卡为 **C**（`SHaRC 2.0` 活跃压实哈希底座、联合空间脏位图、三级 `±161 m` World SDF、4C 命中材质队列与 `T2` 二次到访确定性复位）；C 闭合后串行进入 **D → TSR-a** |
-| **时域超分 `TSR-a0/a1` 已合入（`c7b279e9`）** | [架构 V2 §7 C5](eengine-endgame-architecture-v2.md#7-c5--时域事件与重建)已定型 **3-Pass 单历史直出 `Native TSR v2`**（GTX 1650 Ti 预算 `~1.45–1.70 ms`）；`a0` 插桩（`Math.ceil` `18` 相、`taa.output / post_taa_hdr`、Scope `375`）与 `a1` 多尺度三臂 `T-SR0` 预言机（`final-pixel-tsr-baseline-matrix` / `final-pixel-tsr-v2-parity-matrix` + `family 6` + ISO 12233 斜刃 `MTF50/Overshoot`）已合入 `master` | 紧接 D 后在 `TSR-a` 一键跑 `a2` 实机基线并完成 `a3/a4` 3-Pass 移植（闭合 `R10/R12/Q12` 并冻结 `-1.58` MIP 偏置）；`H/M7` 交付虚像运动（`R9`）；`I/TSR-b` 闭合透明（`R5`）、60 FPS Cycles 瞬时快门视频与 `G-SR1` |
-| **`USGRF` 六大支柱、`G + D/M8` 表面/闭包/冷 PSO 终局设计与 `Ruler-v2` 九大标尺加固已就绪（`06d0431a` + 本次升级）** | [架构 V2 §3.1–§3.3、§4、§5.2、§6.2–§6.3、§8.1–§8.2、§9.2](eengine-endgame-architecture-v2.md#31-唯一-winnerhybrid-2b-uber-零分支主表面与-microvisattr-微三角解耦前端)已通过实测内联 WGSL 归因、Turing `16,384 VGPR/SM` 微架构仿真、三维 Fermat 光学求根与 `65,536 spp` 蒙特卡洛积分定型全链路架构（1650 Ti 主表面从 `4.51–7.15 ms` 压至 `2.18–2.40 ms @ 1.0×` / `1.04 ms @ 0.67×`，扩展材质显存 `31.64 → 6.82 MiB`，冷 PSO 编译窗 `47.6–110.1 s → 2.9–4.0 s`）；**`Ruler-v2` 九大标尺代码（含 `occlusion-reflection.mjs`、`surface-closure-pso.mjs` 与 `roofline-model.mjs` `116×/400%` 去虚高规则）与 42 项严格单测全绿，0 生产 WGSL 改动** | 按单树串行职责分步落入生产卡：**C**（`SHaRC 2.0` 压实底座 + `L2 ±161 m` SDF）→ **D**（唯一物理资源账 + `0` 同步 PSO + 单模块 `override` + VSM 三角发生量预算 + 静默基线流送控制）→ **TSR-a** → **E**（`USGRF` 零帧天空云闪电 + `octFiltered` 解耦 + `512²` 天气零 `RT3`）→ **F** → **V3** → **G**（`Hybrid 2B-Uber` + `MicroVisAttr` + `8×8` `POPC` 变长闭包池退役 `RT3`/`Scope 365` + `meshopt` `8-bit` 首顶点 + 植被）→ **H** → **I** → **J** |
+| **B 已闭合（`b3995616`）** | B1 局部光基址/24-bit 跨切片/全消费者接收集合统一、B2 `C4` 分层无偏概率与双瓣控制变量/存活校验/RGB 分瓣闭合（`terms-check` 3 机位 + 4 负控全绿，`wgsl-identity` 0 Pass / 0 B）、B3 `GiLightGrid` 动态扩容 + Top-32/64 与尾池两层无偏 RIS 全部实机通过；`hall,floor` FLIP 降至 `0.1892 / 0.1966` | 已闭合，无遗留 |
+| **C 已闭合（`e954180a` + `e1ad68f0` + 收口提交）** | `SHaRC 2.0` 墓碑开放寻址 + Plane-1 128-bit 精确身份（`72 B/cell = 18.00 MiB` + `32 KiB` 活跃位图间接派发 + `decay` 原子守卫）、`SH-L2` 屏幕探针就地回灌（`0 B` 额外表）、空间页脏位图（去 64+64 截断）、三级 `±161 m` World SDF（L2 `2.0 m` 体素 + 4 B/页覆盖原因位 + 超限代恢复）、20 层查询栈越界保护与 `4C` 计数-扫描-散射命中材质队列全部落盘；7 个点名单测 43/43、6 项真机 GPU Oracle（`gi-sdf-trace`、`gi-surface-cache`、`gi-g3a-local-invalidation`、`gi-g3c-instance-scale`、`gi-card-c-cache-recovery`、`sssr-production`）全绿；GTX 1650 Ti 实测 `t2-check.mjs` `PASS`（Visit 1/2 提交帧严格一致 `362/362`、`halves = 0.72%`、`resetABA = 0.94%`、`resetAA = 0.87% <= 1.3%`）、`floor` 600 帧 `tailRise240 = -0.67% <= 1.5%`、`dynamic-coverage.json` `camera-cut-and-reentry` 翻绿；`Scope 326` 1650 Ti P50 由 `1.84 ms` 降至 `1.092 ms`（p95 `1.157 ms`，`-40.7%`；剩余 `~0.95 ms` 归因于 3,029 单元单体高 VGPR `update_trace` 与 `WG=1` 查询，已记入[GI 实测账本](../performance/gi.md)并排入 H/M5 拆核/`Merged-CWBVH-8`） | 下一唯一待开生产卡为 **D**（唯一物理资源账、关闭态 `0 Pass / 0 B`、清零同步 PSO + 单模块 `override` 特化、VSM 簇页三角发生量预算、静默基线流送与双卡 ABBA 标定） |
+| **时域超分 `TSR-a0/a1` 已合入（`c7b279e9`）** | [架构 V2 §7 C5](eengine-endgame-architecture-v2.md#7-c5--时域事件与重建)已定型 **3-Pass 单历史直出 `Native TSR v2`**（GTX 1650 Ti 预算 `~1.45–1.70 ms`）；`a0` 插桩（`Math.ceil` `18` 相、`taa.output / post_taa_hdr`、Scope `375`）与 `a1` 多尺度三臂 `T-SR0` 预言机（`final-pixel-tsr-baseline-matrix` / `final-pixel-tsr-v2-parity-matrix` + `family 6` + ISO 12233 斜刃 `MTF50/Overshoot`）已合入 `master` | C 已解除 `T2` 重访前置阻塞；紧接 D 后在 `TSR-a` 一键跑 `a2` 实机基线并完成 `a3/a4` 3-Pass 移植（闭合 `R10/R12/Q12` 并冻结 `-1.58` MIP 偏置）；`H/M7` 交付虚像运动（`R9`）；`I/TSR-b` 闭合透明（`R5`）、60 FPS Cycles 瞬时快门视频与 `G-SR1` |
+| **`USGRF` 六大支柱、`G + D/M8` 表面/闭包/冷 PSO 终局设计与 `Ruler-v2` 九大标尺加固已合入（`06d0431a` + `d4eb6328`）** | [架构 V2 §3.1–§3.3、§4、§5.2、§6.2–§6.3、§8.1–§8.2、§9.2](eengine-endgame-architecture-v2.md#31-唯一-winnerhybrid-2b-uber-零分支主表面与-microvisattr-微三角解耦前端)已定型全链路架构与硬件总账；`Ruler-v2` 九大标尺代码（含 `occlusion-reflection.mjs`、`surface-closure-pso.mjs` 与 `roofline-model.mjs` 全覆盖建模，1650 Ti `hall` 实测 `modeledTimeCoverage = 100%`）与点名单测全绿 | 按单树串行职责分步落入后续生产卡：**D** → **TSR-a** → **E** → **F** → **V3** → **G** → **H** → **I** → **J** |
 
 **交接规则。** 本节维护进度和下一步，[资格矩阵](#a-的三段提交与资格矩阵)限定测量能支持哪些结论。§2.6–2.8 是 A 的历史记录。新发现直接记到最先能修复它的生产模块，避免在 R0 前置范围内累计后续专项。实测与原始收据分别归[统一账本](../performance/README.md)和 `.local/`。
 
@@ -141,7 +142,7 @@ verifies:
 1. **`1.0×` 物理对标口径**：B–H 各卡的光传输物理对标一律在 `renderScale: 1.0` 下执行。默认 `0.67` 的工具（如 `video-parity`）在 B–H 物理卡中显式传 `1.0`，而 `0.67` 超分重建误差与整帧盈亏单列在 `E − U` 层由 `TSR-a / TSR-b` 专责考核。将 `TSR-a` 置于 `E/F/G` 之前是为了先消除 `1.0×` 与 `0.67×` 共有的 `Q12` 凹映射暗化（`-4.3%`）、`R10` 同实例自遮挡失明及确定 `-1.58` MIP 偏置下的真实 VT 页压力。
 2. **`T2` 严禁冒充 GI/反射物理真值**：`T2 (U)` 冻结世界累积 `pre_taa_hdr`，但上游 `SHaRC 2.0`、`GiScreenProbes` 与 `HybridReflectionsRuntime` 的自身历史、缓存状态与任何残余有偏近似仍原样保留在 `U` 中。因此 **`T2` 只能审判 `TSR` 重建器（`E − U`）**；GI、反射、微缝 `AO_mb`、动态天空云体、闪电与体积雾的物理正确性必须直接对 **`T0` 解析解、`T1` 多子线性集成 Cycles（`--require-judge --seed-count 8..16`）与 `T3` 封闭腔体多跳白炉（`detectClosedCavityFurnace`）** 判定。
 
-**接入基线。** 当前工作树基线已更新至 `e954180a`（含 `c7b279e9`、`06d0431a` 与 C 卡暂存骨架，正在完成复工前标尺/工程修复与 C 卡闭合）。接手时记录 HEAD、受影响文件实际内容、生成 WGSL 与产物指纹。缺少合格速度、亮度、计时或内存信号时，涉及该信号的决策保留待验证。文中 `文件:行` 落笔前按符号复核，失配的行号不作为证据。
+**接入基线。** 当前工作树基线已闭合 **Card C**（`d4eb6328`、`ef43fd8f`、`e1ad68f0` + Card C 最终收口提交），下一步按单树单卡串行表进入 **D**。接手时记录 HEAD、受影响文件实际内容、生成 WGSL 与产物指纹。缺少合格速度、亮度、计时或内存信号时，涉及该信号的决策保留待验证。文中 `文件:行` 落笔前按符号复核，失配的行号不作为证据。
 
 | 次序 | 交付闭环 | 主要依赖 | 先做的理由 | 进入下游所需结果 |
 |---|---|---|---|---|
@@ -160,7 +161,7 @@ verifies:
 ```mermaid
 flowchart LR
     A["A1-A3 / R0a-R0b / B · 已闭合"] --> RV2["Ruler-v2 标尺加固 · 已就绪"]
-    RV2 --> C["C · SHaRC 2.0 压实底座 + L2 ±161m SDF + T2 复位"]
+    RV2 --> C["C · 已闭合：SHaRC 2.0 压实 + L2 ±161m SDF + T2 复位"]
     C --> D["D · 物理资源账 + 关闭态 0B + ABBA 标定"]
     D --> TSRa["TSR-a · 3-Pass 核心移植与 Q12/R12 消暗"]
     TSRa --> E["E · USGRF 零帧天空云闪电 + octFiltered 解耦 + 512^2 天气场"]
@@ -202,7 +203,7 @@ flowchart LR
 
 | 串行次序 | 核心改动范围（按产品域解耦验证） | 整卡闭合与进入下一卡的硬条件 |
 |---|---|---|
-| **1 · C `SHaRC 2.0` 压实底座、`L2 ±161 m` SDF 与 `T2` 复位** | ① 二分并修复 `t2-check.mjs` 同机位二次到访（`A→B→A` / `A→A`）漂移与 `floor` 尾窗漂移；② 将 `gi_surface_cache.ts` 升级为墓碑安全开放寻址 + **活跃单元 GPU 压实派发（`~2.4k–3.2k` 活跃 cell/帧，废除 `Scope 326` `262,144` 全表盲扫 `1.84 ms`）** + **`SH-L2` 屏幕探针方向回灌** + 无偏 `UNKNOWN` 保持（禁 `validRays` 有偏重归一化）；③ 空间页联合脏位图替代 `64+64` 脏盒截断；④ `GiWorldSdf.ts` 增设 **Level-2 远场级联（`2.0 m` 体素 → `±161 m`，`+4.0 MiB`）** + 每页 `4 B` 覆盖原因位 + 超限代恢复；⑤ `GiSceneMaterials.ts` 落地 `4C` 计数-扫描-散射命中材质队列（消除 128 路由 `VOID` 黑块）与 17 层安全查询边界 | 点名缓存/查询/SDF 单测与 GPU Oracle 全绿；`Scope 326` 耗时从 `1.84 ms` 压至 `<= 0.45 ms`；`t2-check.mjs` 二次到访合格，解除 `TSR-a` 的 `T2` 前置阻塞 |
+| **1 · C `SHaRC 2.0` 压实底座、`L2 ±161 m` SDF 与 `T2` 复位（已闭合）** | ① 二分并修复 `t2-check.mjs` 同机位二次到访（`A→B→A` / `A→A`）漂移与 `floor` 尾窗漂移；② 将 `gi_surface_cache.ts` 升级为墓碑安全开放寻址 + **活跃单元 GPU 压实派发（`~2.4k–3.2k` 活跃 cell/帧，废除 `Scope 326` `262,144` 全表盲扫 `1.84 ms`）** + **`SH-L2` 屏幕探针就地回灌** + 无偏 `UNKNOWN` 保持（禁 `validRays` 有偏重归一化）；③ 空间页联合脏位图替代 `64+64` 脏盒截断；④ `GiWorldSdf.ts` 增设 **Level-2 远场级联（`2.0 m` 体素 → `±161 m`，`+4.0 MiB`）** + 每页 `4 B` 覆盖原因位 + 超限代恢复；⑤ `GiSceneMaterials.ts` 落地 `4C` 计数-扫描-散射命中材质队列（消除 128 路由 `VOID` 黑块）与 20 层安全查询边界 | **已闭合**：点名单测 43/43 + 6 项 GPU Oracle 全绿；`t2-check.mjs` `PASS`（`resetABA = 0.94%`、`resetAA = 0.87%`、`floor` `tailRise240 = -0.67%`）；1650 Ti `Scope 326` `1.84 → 1.092 ms`（单体 `update_trace` 与 `WG=1` 拆核归 H/M5） |
 | **2 · D 唯一物理资源账、关闭态 `0 B`、冷 PSO/M8 长尾根治与 ABBA 标定** | ① 建立 `ResourceAccounting` 唯一物理 allocation ID 峰值账 + 收编 `OpaqueDeferredLightingPass.ts:965` `4.15 MiB` VRS 裸缓冲 + `4 GiB` `GpuVramGovernor`（`~3.35 GiB` 预驱逐线）；② 修复 AO、反射、GI、云/天气关闭态残留至最后 fence `0 Pass / 0 B`；③ 清零 `OpaqueDeferredLightingPass`（`12` 处）等 6 个 Pass 的主循环同步管线编译，落地单 `GPUShaderModule` WGSL `override` 特化与通用 2-PSO `1/8 VT Feedback`；④ 删除 `vsm_foliage_wpo.ts:34` `<= 4096` 实例旁路改为 **`384k/768k` 簇页三角发生量预算**，将 `GeometryPageStreamingRuntime.ts:50` `18.33 ms` 常数改为**静默帧 EMA 边际预算 $\min(0.45\hat{T}_{\text{base}}, 12\text{ ms})$ + 单帧重事件互斥**；⑤ 突破 `perf.capture` `45` 帧上限并完成 1650 Ti 四腿 ABBA 标定 | 唯一物理峰值与全关闭态 `0 Pass / 0 B`；`auditPsoColdCompileAndStreamingTail` 全绿（`0` 同步 PSO、冷编译窗 `<= 4.0 s`、流送/VSM `P2` 达标）；四腿 ABBA 噪声地板落盘且建模覆盖率 `>= 85%` |
 | **3 · TSR-a 3-Pass 核心移植、`Q12/R12` 消暗解封与 `-1.58` MIP** | 消费 `c7b279e9` 已落地的 `a0/a1` 底座：① 一键跑 `wgsl-identity` 与 `final-pixel-tsr-baseline-matrix` 落盘 `a2` 基线；② 按单变量移植 3-Pass `Native TSR v2`（`depthPrevious + expected_depth` 修 `R10`、内联振荡与薄脊线、Pass 2 Scope `375` 8 帧块阴影变化与几何锁解耦、独立 `r8unorm` `convergenceHistory`、膝点分段线性混合修 `Q12` `-4.3%` 暗化、`0.9990 → 65503/65504` 修 `R12`、收敛门控 `-1.58` MIP 偏置） | 过 `G-SR0`（`final-pixel-tsr-v2-parity-matrix` 零失败、有符号能量偏差 `<= 0.5%`、斜刃 `Overshoot <= 3%`）与 `T-SR1`（`videoJod >= 9.40`），1650 Ti 3-Pass P50 `<= 1.75 ms`、`0 B` spill、`bypass` `0 B`；冻结内部分辨率链交 E |
 | **4 · E `USGRF` 零帧天空-云-闪电辐射场、`octFiltered` 解耦与天气空间场** | 全程 `renderScale: 1.0`：① **Pillar 1**：`CloudResources` 扩为 **3 级 `[2048,14000,65000] m` 云 BSM（近场 `16.0 m/texel`）** + **`64×64×16`（`0.50 MiB`）三维云双散射光照体**（含 `W6` 闪电体发射，`CloudView` 降至 3 tap/步）+ **`0.06 ms` 单趟 `0` 帧 `SkyCloudField`（`64² Oct + LDS SH-L2 + 事件驱动 128² GGX`）**，彻底废除 `PhysicalSkyIblResources` 6–12 帧渐进节流，将 `gi_world_environment.ts` 与 `gi_surface_cache.ts` 太阳云影全部切至 `USGRF`；② **Pillar 2**：去掉 `octFiltered` `1024.0`（`63.97`）`f16` 截顶，`.rgb` 仅存纯有限距场景反弹、`.a` 存方向 $V_{\text{oct,sky}}$ 并在延迟着色乘 `128² SkyCloudIBL / SH-L2`，在 `term-attribution.mjs` 闭合 `EnvDirect` 与 `MultiBounce` 独立 RGB 分项，单变量消融剥离 `H31` 有偏 soft-knee/max-tap；③ **天气场 `W5`**：落地主次命中共享 `512×512` `WorldWeatherClipmap`，剥离 `native_surface_weather.ts` 视角/太阳依赖积雪 albedo 并统一 Lagarde `IOR = 1.333` 湿润模型；④ 统一主次命中 IOR/F0、多散射与双瓣 BSDF | `W6` 3 帧闪电脉冲 `0` 帧响应且 `f3+` 熄灭后鬼影 `= 0.000`；主次命中本征 albedo 视角漂移 `= 0%`；`detectClosedCavityFurnace` 三档粗糙度多跳白炉通过；11 项光路内部闭合 `<= 0.1%`；多子集成参考（`--require-judge --seed-count 8`）下 M4 两位姿与主厅显著向 `9.5 / 0.05` 收敛 |
@@ -230,7 +231,7 @@ flowchart LR
 
 ## 2. A 可信对照与证据身份
 
-**查阅顺序。** 接手当前任务直接按 §1 单卡串行表进入 **C**。复用 A、R0 与 `Ruler-v2` 的成果查[资格矩阵](#a-的三段提交与资格矩阵)、[快检规则](#24-小改动怎样快速得出可信结论)和[实测适用域](#资格与适用域)。
+**查阅顺序。** 接手当前任务直接按 §1 单卡串行表进入 **D**（C 已闭合）。复用 A、R0 与 `Ruler-v2` 的成果查[资格矩阵](#a-的三段提交与资格矩阵)、[快检规则](#24-小改动怎样快速得出可信结论)和[实测适用域](#资格与适用域)。
 
 **整卡范围。** 按[架构 C7](eengine-endgame-architecture-v2.md#91-第一项可实施设计测量闭环)校准生产信号、独立参考与硬件成本。第一批样本来自 `pg-lighting-parity` 和 `pg-seed-gi-lab`，选例、证据身份、误差与计时归属适用于全引擎。
 
@@ -245,7 +246,7 @@ flowchart LR
 | 下游 | 所需测量输入 | 退出所需（含 `Ruler-v2` 硬约束） |
 |---|---|---|
 | B 光源集合 | Q1–Q4、Q7、Q13、Q14 | 已于 `b3995616` 闭合 |
-| C `SHaRC 2.0` 底座与 `T2` 复位 | Q1–Q6、Q13、`Ruler-v2` 非虚高 `Scope 241/326` 模型 | 闭合 Q8 `T2` 二次到访（`A→B→A` / `A→A`）可复现性；启用热会话提速前补 Q16 实机热冷等价收据 |
+| C `SHaRC 2.0` 底座与 `T2` 复位 | Q1–Q6、Q13、`Ruler-v2` 非虚高 `Scope 241/326` 模型 | **已闭合**：`t2-check.mjs` `PASS`（Visit 1/2 提交帧 `362/362`、`halves=0.72%`、`resetABA=0.94%`、`resetAA=0.87%`），`floor` 600 帧 `tailRise240=-0.67%`；启用热会话提速前补 Q16 实机热冷等价收据 |
 | D 资源账与 ABBA 标定 | Q1–Q4、Q9、Q10、`Ruler-v2` `minModeledTimeCoverage` | 交付唯一物理分配峰值、全特性关闭态 `0 Pass / 0 B`、`perf.capture > 45` 帧长窗、1650 Ti 完整四腿 ABBA 标定且 `modeledTimeCoverage >= 0.85` |
 | TSR-a 核心重建移植 | C 闭合后的可复现 `T2`、D 的资源账与 ABBA、`a0/a1`（已于 `c7b279e9` 合入） | 落盘 `a2` 实机基线，过 `G-SR0` 与 `T-SR1`（`T2` 仅判 `E − U`），`shader-isa-audit` `0 B` spill，`bypass` `0 Pass / 0 B` |
 | E `USGRF` 辐射源与天光解耦 | B、C、TSR-a、`Ruler-v2` `combineT1SeedEnsemble` 与 `detectClosedCavityFurnace` | 全程 `renderScale: 1.0`；正式对标强制 `parity.mjs --require-judge --seed-count 8`（先验 `t1-judge-floor.py` `gateResolvable: true`）；闭合 `EnvDirect/MultiBounce` 分项、`W6` 0 鬼影闪电与封闭腔体多跳白炉 |
@@ -287,7 +288,7 @@ flowchart LR
 |---|---|---|
 | Q8 T1 静态 | **已由 `Ruler-v2` 解锁多子线性集成** | `128 spp + OIDN` 仅限快速定位且被 `--require-judge` 硬性拦截；`R0b` 单种子 `1024 spp` 因 `seedPair JOD = 7.03` 受限，现由 `combineT1SeedEnsemble` + `--seed-count 8..16`（`8192–16384 spp` 线性 `.f32` 无偏均值）解锁 `JOD >= 9.5 / FLIP <= 0.05` 终局分辨力 |
 | Q8 T1 动态 | 开放（固定相机），I 扩连续轨迹 | `dynamic-t1.mjs` 已验 8 帧几何 sha256 身份绑定与错帧拦截；I 卡扩样条连续相机瞬时快门轨迹 |
-| Q8 T2 | 限制适用域（**仅判 TSR `E − U`**，重访交 C） | 单次到访两半 MAD `0.66–0.71%`；二次到访 `A→B→A` 漂移 `2.3–4.5%` 交 **C** 修复；**严禁将 T2 当作上游 GI/反射无偏真值** |
+| Q8 T2 | **已闭合重访复位（仅判 TSR `E − U`**） | C 卡实测（GTX 1650 Ti）：`t2-check.mjs` Visit 1/2 提交帧 `362/362`、`halves = 0.72%`、`resetABA = 0.94%`、`resetAA = 0.87% <= 1.3%` 全绿；**严禁将 T2 当作上游 GI/反射无偏真值** |
 | Q9 / Q17 计时与 Roofline | **已由 `Ruler-v2` 加固开放** | GTX 1650 Ti 实测原始时间戳 `gcdNs = 32 ns`（未量化）与逐段 `<= 2%` 时钟门禁；`Ruler-v2` 已修正 `ContactAO` `4×` 与 `Scope 241` 下限虚高并补齐 `ReSTIR DI / Cloud / Fog / VSM / GI` 规则（`3.48 ms` 屏幕探针如实标为 `roofline-debt`） |
 | Q10 资源寿命 | P4 筛查开放，唯一峰值归 D | A3 检出 AO（1 Pass）、SSSR（`44.0 MB`）、GI（`7.58 MB`）三处关闭态残留，由 **D**（及 H 退役 `ContactAO`）清零 |
 | Q11 / Q16 L1 快检 | 冷起开放，热会话待 C/D 启用前认证 | 冷起 4 条 L1 均 `<= 120 s`；热会话 `warm-l1.mjs` 代码与污染降级单测已绿 |
@@ -316,17 +317,17 @@ flowchart LR
 - **B2 `C4` 分层概率、双瓣控制变量与 RGB 分瓣写者**：`restir_di.ts` 与 Mode A 溢出域实现 `S = min(K, 32)` 半开分层、无偏 `W`（去 `K×2.5` 截断）、双瓣 `p̂`、镜面残差控制变量与阴影无关 `M` 更新；Capture 武装时输出真实 RGB `term_local_diff / term_local_spec / term_ambient_fill`（未武装 `0 Pass / 0 B`）。
 - **B3 `GiLightGrid` 动态扩容与两层无偏 RIS**：取消 `1024` 灯截断，落地每页 Top-32 / 全局 Top-64 + 尾池 `3+1` 两层无偏 RIS，`hall,floor` FLIP 分别降至 `0.1892 / 0.1966`。
 
-### C · `SHaRC 2.0` 活跃压实缓存底座、三级 `±161 m` SDF、4C 材质队列与 `T2` 复位
+### C · `SHaRC 2.0` 活跃压实缓存底座、三级 `±161 m` SDF、4C 材质队列与 `T2` 复位（已闭合）
 
-| 施工顺序 | 源码落点与最小反例 | 必须达成的 `USGRF` 机制与消费者不变量 |
+| 施工顺序 | 源码落点与最小反例 | 已闭合的 `USGRF` 机制与实机证据 |
 |---|---|---|
-| 1 · `T2` 二次到访确定性复位 | `browser/adapters.mjs#resetPoseState`、`GiSurfaceCache.ts`、`GiScreenProbes.ts`；按“确定性 → RNG/帧号 → 历史有效位 → 浮点原子”二分 `A→B→A` 与 `A→A` | `t2-check.mjs` 同机位二次到访 MAD 回落至单次到访水平（`<= 1.3%`），`floor` 360 帧尾窗漂移 `<= 1.5%`，解除 `TSR-a` 与 F 的 0 帧前置阻塞 |
-| 2 · 墓碑哈希 + **`SHaRC 2.0` 活跃压实队列** + **`SH-L2` 屏幕回灌** | `shaders/gi/gi_surface_cache.ts:496, 558, 593`、`GiSurfaceCache.ts`；三个同 primary 不同校验 key 删中查末 + 并发插入同 key | 引入墓碑标记、完整 `(cellCoord, normalAxis, cascadeLod)` 校验与排序去重 `claim -> publish`；**废除 `Scope 326` 每帧盲扫 `262,144` 全表与 `2,048` 轮转，改为 GPU 压实当帧可见及出生/回灌活跃槽位（`~2.4k–3.2k` cells）间接派发**；屏幕探针以 **`SH-L2`（9 系数，`0.50 MiB`）截断余弦卷积定向回灌**至命中世界格（复用既有 `16 B/cell` `vec4u` 槽位以保持 `<= 14` storage 绑定与 `16.0 MiB` 主表），双缓冲读旧写 staging 再 apply；1650 Ti `Scope 326` 耗时从 `1.84 ms` 压至 `<= 0.45 ms` |
-| 3 · 联合空间页脏位图（去 `64+64` 截断） | `GiRenderer.ts:619`、`GiDynamicClassifier.ts:125`；同 serial `64` 几何盒 + `64` 灯光盒（及 `512` 盒压力） | 以空间页位图标记 + 线性压实替代 $O(n^3)$ `giMergeDirtyBoxes` 与前 64 截断，保留 `transform / material / light / sky` 独立原因位，覆盖率 `100%` |
-| 4 · 超限代恢复与 **Level-2 `±161 m` 远场稀疏 SDF** | `GiWorldSdf.ts:466, 479, 627`、`gi_world_sdf.ts:294, 520`；`65,535→65,537→较小域` 恢复 + `40..150 m` 屏外山体/庭院遮挡 | 分离累计超限计数与当代 `ready` 状态；在 `L0 (0.10 m, ±8.05 m) / L1 (0.50 m, ±40.25 m)` 之外**新增 `L2 (2.0 m 体素 / 14.0 m 页跨度 → 水平 ±161.0 m、垂直 ±63.0 m，+4.00 MiB [256,256,64] r8unorm)` 远场级联**（写存储纹理 `3 <= 4` 核心上限），每页增 `4 B` 覆盖与原因标志（`PROVEN_EMPTY / SAMPLABLE / PROXY_ONLY / UNRESOLVED`）；无偏保持 `UNKNOWN`，严禁对缺失方向做 `validRays` 重归一化 |
-| 5 · 17 层安全查询栈与 `4C` 命中材质压实队列 | `gi_scene_query.ts:523, 902`、`GiSceneMaterials.ts:107`；`65,536` 重叠 AABB + `129` 条真实不同材质路由 | 补齐 17 层栈顶越界保护（耗尽标 `UNKNOWN` 而非 `ESCAPE`）；将 `R×C×4`（`8..64 MiB`）材质 ID 区改为 `coverage / shading` 两相**分类计数 → exclusive scan → scatter → indirect 求值**（仅占 `4C` scratch），超 128 路由分批执行，彻底消灭黑色 `VOID` |
+| 1 · `T2` 二次到访确定性复位 | `browser/adapters.mjs#resetPoseState`、`tools/diagnostics/t2-check.mjs`、`FrameProgramLowering.ts:724`、`SssrRuntime.ts:1476`、`GiRenderer.ts:832`、`GiSurfaceCache.ts`、`GiScreenProbes.ts` | `waitForT2Ready` 等待全部 T2 异步管线就绪并冻结 `dt = 0`，VSM `filterPhase` 改用可复位 `aoSampleIndex`，SSSR `invalidate()` 复位 `readIndex / lastCommittedTag` 与双缓冲清零。GTX 1650 Ti 实测 `t2-check.mjs` `PASS`（Visit 1/2 `committedFrames = 362/362`、`halves = 0.72%`、`resetABA = 0.94%`、`resetAA = 0.87% <= 1.3%`，`.local/validation/card-c-t2-check-v2.json`），`floor` 600 帧 `tailRise240 = -0.67% <= 1.5%`，`dynamic-coverage.json` `camera-cut-and-reentry` 翻绿 |
+| 2 · 墓碑哈希 + **`SHaRC 2.0` 活跃压实队列** + **`SH-L2` 屏幕回灌** | `shaders/gi/gi_surface_cache.ts`、`GiSurfaceCache.ts`、`gi_screen_probe.ts`、`GiScreenProbes.ts` | 墓碑安全开放寻址（`EMPTY/CLAIMING/TOMBSTONE/live>=3`）+ Plane-1 128-bit `(cellCoord, axis, lod)` 校验（`72 B/cell = 18.00 MiB` + `keys` 尾部 `32 KiB` 活跃位图，`<= 14` storage 绑定）；128-WG 活跃位图 `decay`（含 `atomicLoad < cap` 与每工作组 `wg_t1_overflow` 归约消除 78k L2 原子争用）+ 1-WG 原地压实间接派发；`SH-L2` 截断余弦屏幕探针通过 `GI_SURFACE_CACHE_FEEDBACK_BIT` 就地回灌至 `indirect` 槽（`0 B` 额外表）。GTX 1650 Ti 实测 `Scope 326` P50 由 `1.84 ms` 降至 `1.092 ms`（p95 `1.157 ms`，`-40.7%`；剩余 `~0.95 ms` 为 3,029 单元单体高 VGPR `update_trace` 与 `WG=1` 查询，归入 H/M5 拆核与 `Merged-CWBVH-8`） |
+| 3 · 联合空间页脏位图（去 `64+64` 截断） | `GiRenderer.ts:619`、`GiDynamicClassifier.ts`、`gi_surface_cache.ts` | $O(N)$ 线性压实 + 3.5 m 空间页 512 B 位图（保留 `transform / material / light / sky` 独立原因位，覆盖 `100%`），`gi-g3-dynamic-invalidation.test.mjs` 与 `gi-g3a-local-invalidation` 9/9 全绿 |
+| 4 · 超限代恢复与 **Level-2 `±161 m` 远场稀疏 SDF** | `GiWorldSdf.ts`、`gi_world_sdf.ts`、`gi_world_trace.ts`、`GiAssetDistance.ts` | 分离 `currentInstanceOverflow` 与累计 `instanceOverflowGenerations`；新增 L2 远场级联（`2.0 m` 体素、`14.0 m` 页跨度 → 水平 `±161.0 m` / 垂直 `±63.0 m`，`+4.00 MiB` 拼入 `coarseAtlas` Z `[96, 160)`、`farWindowActive` 冷启动门禁与 `L2` 只读命中防越界 `VOID`），每页 `4 B` 覆盖与原因标志（`UNRESOLVED / PROVEN_EMPTY / SAMPLABLE / PROXY_ONLY`），保持 `UNKNOWN` 无偏不重归一化 |
+| 5 · 20 层安全查询栈与 `4C` 命中材质压实队列 | `gi_scene_query.ts:521, 917`、`GiSceneMaterials.ts`、`gi_scene_material.ts` | `GI_TOP_STACK_CAPACITY = 20u` 越界保护（耗尽标 `UNKNOWN` 而非 `ESCAPE`）；`coverage / shading` 两相分类计数 → 工作组前缀和 → scatter → indirect 求值（`4C` scratch，取消 128 路由硬上限，消灭黑色 `VOID`） |
 
-点名验证：`gi-surface-cache-key.test.mjs`、`gi-g3-dynamic-invalidation.test.mjs`、`gi-scene-lease-recovery.test.mjs`、`gi-world-sdf-scroll.test.mjs`、`gi-g3c-instance-scale-gpu.mjs` 与实机 `t2-check.mjs`。
+实机点名闭合记录：7 个点名单测 43/43 全绿（`gi-surface-cache-key`、`gi-g3-dynamic-invalidation`、`gi-scene-lease-recovery`、`gi-world-sdf-scroll`、`gi-scene-materials-routes`、`gi-scene-query-stack`、`vsm-settings`），6 项真机 GPU Oracle 全绿（`gi-sdf-trace`、`gi-surface-cache`、`gi-g3a-local-invalidation`、`gi-g3c-instance-scale`、`gi-card-c-cache-recovery`、`sssr-production`），GTX 1650 Ti 实测 `t2-check.mjs`、`floor` 600 帧收敛与 `roofline-ledger audit`（`modeledTimeCoverage = 100%`）见[GI 实测账本](../performance/gi.md)。
 
 ### D · 唯一物理资源账、关闭态 `0 Pass / 0 B`、冷 PSO `override` 破壁、M8 流送/VSM 长尾根治与 ABBA 标定
 

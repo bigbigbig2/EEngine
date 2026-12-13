@@ -36,4 +36,4 @@ verifies:
 
 ## 已知缺口与待处理项
 
-- **VG 发布与 VSM 长尾**：`vsm_caster_invalidation.ts` 的 `maximum_slope` 现为 64。M8 已在 `VsmAllocatePagesPass` 接入 `resolveVsmCasterComplexityPageBudget`，按实例域数量控制静态页预算，最小自适应上限 8。需同时核对实际候选对、SAT、页年龄、近景首帧、P99/Max 和阴影缺页，见[重构计划 D](../design/eengine-endgame-refactoring-plan-v2.md)。
+- **VG 发布与 VSM 长尾**：`vsm_caster_invalidation.ts` 的 `maximum_slope` 现为 64；`vsm_foliage_wpo.ts:33` 仍有 `activeCasterCount <= 4096` 旁路导致建筑场景批量流送时 VSM 单帧长尾尖刺，且 `GeometryPageStreamingRuntime.ts:50` 仍使用 `18.33 ms` 固定常数。V2 [重构计划 D](../design/eengine-endgame-refactoring-plan-v2.md) 排入删除 `<= 4096` 旁路改为簇页三角发生量预算与静默帧 EMA 边际流送控制器。

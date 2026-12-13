@@ -67,3 +67,14 @@ B0/B1 体积辐照场以及更早的屏幕 probe + 稠密 SDF 链（方案 S、W
 
 * 策略 2 余下 ~10% 差异全部源于 `towardCamera` 掠射线在廊柱/薄板侧壁触发 G1 无符号 SDF `0.6 × voxel` 提前命中，非接力误差。
 * **VT `beginQueryFeedback`**：203/203 全部成功、0 异常；产生 40,653 个 READY cell（40,601 非零 albedo，覆盖 131 种纹理颜色桶）。已在 `FrameProgramLowering.ts` 补齐 GI 节点对 `vtResources` / `vtFeedback` 的显式 FrameGraph 读写边并移除 `GiRenderer.ts` 静默 `try/catch`。
+
+## 3. V2 Card C 实机闭合账（2026-12-13，GTX 1650 Ti 4 GiB & RTX 2060 SUPER 8 GiB）
+
+- **交付范围**：`SHaRC 2.0` 墓碑开放寻址 + Plane-1 128-bit 精确身份（`72 B/cell = 18.00 MiB` + `32 KiB` 活跃位图间接派发 + `decay` 原子守卫）、`SH-L2` 屏幕探针就地回灌（`0 B` 额外表）、空间页脏位图、三级 `±161 m` World SDF（`+4.00 MiB` L2 级联 + `4 B`/页覆盖原因标志 + 超限代恢复）、20 层查询栈保护、`4C` 命中材质队列与 `T2` 二次到访确定性复位。
+- **T2 二次到访与收敛（GTX 1650 Ti，Chrome 158，1920×1080）**：
+  - `node tools/diagnostics/t2-check.mjs`（`.local/validation/card-c-t2-check-v2.json`）：**`PASS`**；`prewarm` 等待 204 帧至全量 T2 管线就绪零 deferral，Visit 1 / Visit 2 严格一致 `committedFrames = 362 / 362`、`settle = 120 / 120`，`splitHalfRelMad = 0.72%`、`resetABA = 0.94%`、`resetAA = 0.87%`（均 `<= 1.3%` 及 `1.43%` 门限），`staleFrame PASS`。
+  - `quick/run.mjs converge --pose floor --frames 600 --every 60 --flush`：f240→f600 `diffInd` `tailRise240 = -0.67%`（`|drift| <= 1.5%`），`meanEind` `0.06294 → 0.06294`（波动 `0.01%`）。
+- **逐 Scope GPU 耗时与 Roofline（GTX 1650 Ti，`pg-lighting-parity / hall`，1920×1080，`.local/diagnostics/roofline-audit-20261213-090844/`）**：
+  - `modeledTimeCoverage = 100%`（`unmodeledScopeCount = 0`），整帧 `commandP50 = 25.11 ms` / `productionUnionP50 = 24.87 ms`。
+  - **`Scope 326`（`GI/world cache update`）**：由 Card C 前 `1.84 ms` 降至 **`1.092 ms P50`**（p95 `1.157 ms`，`-40.7%`）；`Scope 324`（`GI/world birth query`，`WG=1`）为 `0.179 ms`。实测 `decay` 加原子守卫仅省 `~0.03 ms`，确认剩余 `~0.95 ms` 瓶颈在 `3,029` 活跃单元于单体高 VGPR `update_trace` 核内执行 VSM 16-tap + 三级 SDF 反弹 + 局部光 RIS 阴影射线，已归入后续 **H/M5** 拆核与 `Merged-CWBVH-8` 清偿。
+- **GPU Oracle 与点名单测**：7 个点名单测 43/43 全绿；6 项真机 GPU Oracle（`gi-sdf-trace`、`gi-surface-cache`、`gi-g3a-local-invalidation`、`gi-g3c-instance-scale`、`gi-card-c-cache-recovery`、`sssr-production`）全 PASS、0 GPU 错误。

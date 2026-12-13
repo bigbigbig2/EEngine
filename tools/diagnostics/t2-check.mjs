@@ -82,18 +82,64 @@ async function main() {
     await adapter.setDynamics(session, OFF);
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
     const settles = [];
+    const readFrameCount = () => session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
+    const waitForT2Ready = async ({ maxFrames = 300, batch = 4, postWarm = 16 } = {}) => {
+      let stepped = 0;
+      let stableBatches = 0;
+      let lastState = null;
+      while (stepped < maxFrames) {
+        const before = await readFrameCount();
+        await adapter.step(session, batch, 0);
+        stepped += batch;
+        const after = await readFrameCount();
+        const committed = after - before;
+        const st = await session.page.evaluate(() => {
+          const b = globalThis.__EENGINE_ECP__;
+          const r = b?.renderer;
+          const gi = b?.scene ? r?.globalIlluminationEvidence?.(b.scene) : null;
+          const res = r?.resolutionEvidence?.() ?? null;
+          const giState = b?.scene ? r?.globalIlluminationOracleWorldState?.(b.scene) : null;
+          const physical = Boolean(b?.scene?.physical_environment?.source === "physical");
+          const screenReady = giState?.screenProbes?.isReadyFor?.(gi?.profile ?? "quality", physical) ?? true;
+          return {
+            profile: gi?.profile ?? null,
+            worldReady: Boolean(gi?.worldReady),
+            probesPerUpdate: gi?.probesPerUpdate ?? 0,
+            sunVsmReady: gi?.surfaceCache?.sunVsmReady ?? true,
+            screenReady,
+            lastDeferral: res?.lastDeferral ?? "none",
+          };
+        });
+        lastState = { ...st, committed, stepped };
+        const readyNow =
+          committed === batch &&
+          st.lastDeferral === "none" &&
+          st.profile === "quality" &&
+          st.worldReady &&
+          st.screenReady &&
+          st.probesPerUpdate > 0 &&
+          st.sunVsmReady;
+        stableBatches = readyNow ? stableBatches + 1 : 0;
+        if (stableBatches >= 2) break;
+      }
+      if (postWarm > 0) await adapter.step(session, postWarm, 0);
+      return lastState;
+    };
     const visit = async (view) => {
       await adapter.setPose(session, { view });
+      const beforeReset = await readFrameCount();
       await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
-      await adapter.step(session, args.settle);
+      await adapter.step(session, args.settle, 0);
       const s = await settleT2(session, adapter);
-      settles.push({ view, settled: s.settled, frames: s.frames, lastWindows: s.windows.slice(-4) });
+      const afterSettle = await readFrameCount();
+      settles.push({ view, settled: s.settled, frames: s.frames, committedFrames: afterSettle - beforeReset, lastWindows: s.windows.slice(-4) });
       return s.settled;
     };
     await setT2(session, t2, true);
-    // Prewarm T2 async quality-GI / full-SSSR compute pipelines before Visit 1's deterministic reset
-    // so Visit 1 does not run mid-flight pipeline switches that shift its settle frame count & RNG phase vs Visit 2/3.
-    await adapter.step(session, 60, 0);
+    // Prewarm T2 async quality-GI / sun-VSM / full-SSSR compute pipelines and clear frame deferrals
+    // before Visit 1's deterministic reset so Visit 1/2/3 execute identical committed frame counts & RNG phases.
+    const prewarm = await waitForT2Ready();
+    log("prewarm", prewarm);
     if (!(await visit(args.view))) {
       // The reference never reached a steady state at frozen time: T2 is not qualified on this build (INVALID).
       r.settle = { status: "INVALID", reasons: [`T2 did not settle at ${args.view}`], settles };
@@ -116,7 +162,7 @@ async function main() {
     r.staleFrame = { status: sameFrame ? "PASS" : "FAIL", note: "accumulate() rejects a non-advancing tap commit; two reads without a render share one commit", commits: [s1.pre_taa_hdr.probe?.commitSerial, s2.pre_taa_hdr.probe?.commitSerial] };
 
     await visit(args.other);
-    await adapter.step(session, 30);
+    await adapter.step(session, 30, 0);
     if (!(await visit(args.view))) r.resetSettle = { status: "INVALID", reasons: [`T2 did not re-settle at ${args.view} after ${args.other}`], settles };
     const second = await tapAverage(session, adapter, args.samples);
     const aba = relMad(first.mean, second.mean);
