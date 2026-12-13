@@ -57,7 +57,21 @@ verifies:
     - engine/src/gpu/PipelineCompilationQueue.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/ResourceAccounting.ts
+    - engine/src/gpu/GpuVsmProjectionAbi.ts
+    - engine/src/gpu/GpuLocalVsmAbi.ts
+    - engine/src/gpu/GpuVsmGeometryAbi.ts
+    - engine/src/render/vsm/VsmResources.ts
+    - engine/src/render/vsm/VsmCapabilities.ts
+    - engine/src/render/vsm/VsmSettings.ts
+    - engine/src/render/vsm/LocalVsmDirector.ts
+    - engine/src/render/ShadowMeshletBounds.ts
+    - engine/src/render/lighting/BendScreenSpaceShadowsPass.ts
     - engine/src/shaders/vsm/vsm_foliage_wpo.ts
+    - engine/src/shaders/vsm/vsm_sampling.ts
+    - engine/src/shaders/vsm/vsm_local_sampling.ts
+    - engine/src/shaders/vsm/vsm_geometry.ts
+    - engine/src/shaders/vsm/vsm_receiver_demand.ts
+    - engine/src/shaders/restir_di.ts
     - tools/diagnostics/detectors/furnace.mjs
     - tools/diagnostics/detectors/occlusion-reflection.mjs
     - tools/diagnostics/detectors/surface-closure-pso.mjs
@@ -103,6 +117,13 @@ verifies:
     - engine/src/gpu/GpuNativeMaterialPublication.ts#NATIVE_MRT_MAX_CLASSES
     - engine/src/gpu/UberStandardMaterialBindings.ts#createUberStandardMaterialBindings
     - engine/src/shaders/vsm/vsm_foliage_wpo.ts#resolveVsmCasterComplexityPageBudget
+    - engine/src/gpu/GpuVsmProjectionAbi.ts#VSM_BORDER
+    - engine/src/render/vsm/VsmResources.ts#ensureStaticAtlas
+    - engine/src/render/vsm/VsmSettings.ts#VSM_DEFAULT_SETTINGS
+    - engine/src/render/vsm/LocalVsmDirector.ts#isRectAreaLight
+    - engine/src/shaders/vsm/vsm_sampling.ts#vsm_sample_jimenez_fourteen
+    - engine/src/shaders/vsm/vsm_geometry.ts#prepare_source
+    - engine/src/shaders/vsm/vsm_local_sampling.ts#vsm_sample_local_shadow_mode
     - engine/src/gpu/GeometryPageStreamingRuntime.ts#GeometryPageStreamingRuntimeV1
     - tools/diagnostics/parity.mjs#parseParityArgs
     - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrBaselineMatrixGpuOracle
@@ -127,7 +148,7 @@ verifies:
 | 几何与软件光追 | 保留混合光栅。屏幕 Hi-Z、近场 **`Merged-CWBVH-8`**（`WG=64` + `uint2` 位栈 + `4 KiB` LDS 短栈，受寄存器约束达 `10/32–16/32` Warps 满额活跃 lane 驻留并保住 `64 KiB` L1 划分）与**三级稀疏 World SDF（扩至 `±161 m`）**按射线足迹协作；显式否决 `WG=64 + 24 KiB` 未压缩二叉栈负优化 | 同域 T0 覆盖率、Turing `0 B` 寄存器溢出与六类射线整链 ABBA 盈亏 |
 | 着色、稀疏闭包与天气表面 | **`Hybrid 2B-Uber` 零 `switch` 纯 VT 硬件着色（解除 `!usesVt` 与 `24` 类溢出）+ `MicroVisAttrInterpolate`（`<= 36 VGPR` 解耦微三角插值）+ `8×8` 双位图 `POPC` 变长（`0 / 16 / 32 B`）OpenPBR 稀疏材质闭包池（退役 `31.64 MiB` 全屏 `RT3` 与 `40 B` 非标 `Scope 365`）**；主次命中共享 **`512×512` `World Weather Clipmap`** 且天气湿润/积雪零 `RT3` 膨胀 | 含共面守卫、双 Mip VT 接缝、`8-bit` `meshopt` 首顶点 primitive 恢复、OpenPBR 多瓣闭合与四腿 ABBA 净胜 |
 | 统一天空-云雾-GI 光传输（`USGRF`） | **六大支柱 `USGRF`（`Unified Sky-Cloud-GI Radiative Fabric`）**：① `3-Cascade 16 m` 云 BSM + `64×64×16` 云双散射光照体 + `0.06 ms` 零帧天空-云-闪电辐射场；② `octFiltered` 方向性天光-反弹解耦（去 `63.97` 截顶，`0 B` 增量降粗糙光泽误差 `4.5×`）；③ `Merged-CWBVH-8`；④ `SHaRC 2.0` 活跃压实双窗世界缓存 + `SH-L2` 屏幕探针回灌；⑤ Froxel `(LocalGI, V_sky)` 耦合与 `LightShaftsPass` 退役；⑥ **`HybridReflectionsRuntime`（`64-Bin` 方向分桶 + 遍历/`4C` 着色解耦 + 双瓣清漆分治 + 近轴曲率-速度放大率虚像雅可比 `R9`）+ 延迟内联 `32-bit` 可见性位图（`VBAO`）条件区间比多跳 `AO_mb` 与 `Bitmask-GGX` 方向镜面遮蔽**（退役独立 `ContactAoPass` 与死代码 `XeGtao*`） | 逐瓣无偏闭合、冬季阴云/破云光柱/云内闪电 0 帧响应、薄件透光与掠射镜面遮蔽、凸球面动体反射及双卡硬件 Roofline 净胜 |
-| 阴影 | 保留稳定太阳 VSM（叠乘 `16 m` 近场云 BSM）与少光确定性路径。局部光采用已闭合的无偏分层 ReSTIR DI 与两层无偏 `GiLightGrid` | 被遮强光、窄缝面光、百灯运动与破云天光下同一真值与成本前沿 |
+| 阴影（`VSM 2.0` + 混合光追 + 自适应 MegaLights） | **`VSM 2.0` 无边距 `64×64` 单池（动静同池按需配对，退役双倍整张静态 Atlas、`HPB` + `8×4 ReceiverMask` + `8×8 Min/Max HZB` + SW 叶芯）**；太阳采用 **`8×4` 半影分类器 → 近场 `0–45 m` 1-SPP `Merged-CWBVH-8` / 远场 `45 m–2 km` `SMRT` → MIT `FFX_DNSR` 物理半影半径稀疏降噪**（叠乘 `16 m` 云 BSM）；局部光分离无阴影解析直算、静态点/聚光 **Selected-Light 缓存 Local VSM**、以及**矩形/双面面积光 + 动灯 + `>64` 溢出灯的 `Hi-Z → Merged-CWBVH-8` 棋盘格自适应 MegaLights** | 薄件/细线 `T0`、各向异性面光软半影与 `0–45 m` 太阳半影 Cycles `T1`、近远场 `39–45 m` 过渡无接缝、密林风动 VSM Roofline 与百灯运动四腿 ABBA 净胜 |
 | 时域、冷起 PSO 与流送工作集 | **3-Pass 有状态 `Native TSR v2`**（`0.67× → 1.0×` 单历史直出 + 独立 `r8unorm` 收敛历史 + 膝点线性无偏域）；**单模块 WGSL `override` 特化 + 通用 2-PSO `1/8 VT 反馈` + `0` 主循环同步管线编译**（冷编译窗 `47.6–110.1 s → 2.9–4.0 s`）；**VSM 簇页三角发生量预算** + **静默基线边际流送与单帧重事件互斥** + `GpuVramGovernor` 唯一物理准入，关闭态最后 fence `0 Pass / 0 B` | 完整分配时间线、冷起 PSO 编译收据、流送/VSM `P2` 长尾（`P99/P50 <= 1.85`）、`G-SR0/G-SR1` 与 `ColorVideoVDP` 连续 60 FPS 视频真值 |
 
 硬目标沿用[产品合同](../PRODUCT.md)和[统一账本 P1–P5](../performance/README.md)。静态及 60 FPS 动态序列以独立 Cycles 对照，**0 帧同帧响应动态天空、体积云、闪电、局部光与遮挡阶跃**，覆盖 11+ 光传输子项、五类材质与 14 项现象。60 FPS 描述视频采样时钟，性能用硬件 Roofline（$\eta = T_{\text{floor}} / T_{\text{measured}}$，无固定 `16.67 ms` 上限）与全生命周期证据判定。标准浏览器 WebGPU 当前无跨平台硬件 `ray_query` 标准接口，且基准下限卡 **GTX 1650 Ti Mobile**（Turing `TU117`，`16 SMs`、`1.0 MiB L2`、`4 GiB`、`192 GB/s`、`3.072 FP32 / 6.144 FP16 TFLOPS`、`96 GTex/s`，**无 RT Core、无 Tensor Core**）与主流甜点卡 **RTX 2060 SUPER**（Turing `TU106`，`34 SMs`、`4.0 MiB L2`、`8 GiB`、`448 GB/s`、`7.181 FP32 / 14.362 FP16 TFLOPS`、`224 GTex/s`）均必须在纯 Compute/Raster 路径上跑出物理极限吞吐与等同离线光追的画面。现有工具和证据缺口见[验证入口](../VALIDATION.md)。
@@ -158,8 +179,8 @@ flowchart TD
     domain --> world["Merged-CWBVH-8 索引、三级 ±161m World SDF 与 SHaRC 2.0 缓存失效"]
     visibility --> surface["唯一 winner、表面产品与 512x512 世界天气本征调制"]
     usgrf --> surface
-    surface --> shadow["接收需求、VSM 页发布（叠乘 16m 云 BSM）与无偏光源列表"]
-    surface --> rays["屏幕探针与 64-Bin 排序分级反射射线生成"]
+    surface --> shadow["VSM 2.0（64x64 无边距单池 + HPB/ReceiverMask/8x8 HZB + 16m 云 BSM）与无偏光源列表"]
+    surface --> rays["屏幕探针、8x4 半影/面光阴影射线与 64-Bin 排序分级反射射线生成"]
     previous["上一提交的雾前表面辐亮度与 SH-L2 屏幕回灌"] --> world
     previous --> rays
     world --> hit["Hi-Z -> Merged-CWBVH-8 -> 三级 SDF 分层查询与命中材质"]
@@ -168,7 +189,7 @@ flowchart TD
     shadow --> hit
     hit --> indirect["SHaRC 2.0 双窗缓存、octFiltered 天光-反弹解耦与 HybridReflections"]
     usgrf --> indirect
-    shadow --> direct["直接光（太阳 + 分层无偏 ReSTIR DI）"]
+    shadow --> direct["直接光（太阳 CWBVH/SMRT+FFX_DNSR + 静态 Local VSM + 面积/动灯自适应 MegaLights）"]
     surface --> direct
     direct --> hdr["线性雾前表面 HDR（内联 16x16 LDS 32-bit VBAO 条件区间比 + Bitmask-GGX 镜面遮蔽）"]
     indirect --> hdr
@@ -188,7 +209,8 @@ flowchart TD
 | `USGRF` 天气与天空云辐射场，每 World/serial 同帧发布 | `CloudResources`（3 级 BSM + `64×64×16` 云光照体 + 0 帧 `64² Oct / SH-L2 / 128² GGX`）、`WorldWeatherClipmap`（`512²`） | `NativeSurface`、`GiHitMaterial`、`SHaRC 2.0`、`GiScreenProbes`、`HybridReflectionsRuntime`、`CloudView`、`FogView`、`OpaqueDeferredLighting`。0 帧版本对齐，天气/云关闭时退化为纯大气解析路径且专属体纹理 `0 B` |
 | 世界变化集、查询域与三级距离场，每 World/serial | `GpuScene`、`GiSceneLease`、`GiWorldSdf`（`L0/L1/L2 ±161 m`） | `Merged-CWBVH-8` TLAS、三级 SDF、VSM、`SHaRC 2.0` 双窗重置、`FogView` 室内遮蔽与历史拒绝 |
 | 唯一 Winner、基础 `16 B` Split-MRT（`RT0..RT2`）、`8×8` 双位图变长 OpenPBR 闭包池与内联 `32-bit VBAO` 遮蔽，每 View/内部像素 | `ViewGeometryExecution`（`2B-Uber`）、`NativeSurface`（`MicroVisAttr + TileClosureShade`）、`OpaqueDeferredLighting` Phase 2 `16×16` LDS | 直接光、GI 条件区间比 `W_micro`、`Bitmask-GGX` 镜面遮蔽、`HybridReflections`、时域、VT、拾取。全屏 `RT3`、`Scope 365`、`ContactAoPass` 与 `XeGtao*` 退役后 `0 Pass / 0 B` |
-| 查询请求、区间结果、解耦间接光（`octFiltered.rgb` 局部反弹 + `.a` $V_{\text{sky}}$），每活跃工作项 | 请求归效果，查询归几何，命中求值归材质，方向解耦归 `GiScreenProbes` | 阴影、间接漫射、粗糙/镜面反射（含虚像运动 `R9`）、透明、介质。最后消费者后复用 scratch |
+| `VSM 2.0` 阴影底座与混合半影产物（`64×64` 单池、`HPB`/`ReceiverMask`/`8×8 Min/Max HZB`、`FFX_DNSR` `r32uint` 历史），每 View/帧 | `VsmAtlasRasterPass`、`ShadowMeshletBounds`、`LocalVsmPass`、`SunShadow`（分类+CWBVH/SMRT+`FFX_DNSR`）、`OpaqueDeferredLightingPass` | 太阳/局部直接光、`SHaRC 2.0` 世界缓存、`HybridReflections` 二次命中、`FogView` Froxel 与透明。废除双倍整张静态 Atlas，阴影关闭态最后 fence 后 `0 Pass / 0 B` |
+| 查询请求、区间结果、解耦间接光（`octFiltered.rgb` 局部反弹 + `.a` $V_{\text{sky}}$），每活跃工作项 | 请求归效果，查询归几何，命中求值归材质，方向解耦归 `GiScreenProbes` | 阴影（太阳近场半影 + 面积/动灯 MegaLights + 屏外 GI 太阳补查）、间接漫射、粗糙/镜面反射（含虚像运动 `R9`）、透明、介质。最后消费者后复用 scratch |
 | 雾前 HDR、逐瓣统计、光学段 `(T,S)` 与显示历史 | 光照合成、各效果、`FogView`/`EnvironmentResolve`、`NativeTaaRuntime` | `PrevLitHistory`、透明、3-Pass `TSR v2`、Present、显式 Capture。读旧写新，成功提交才推进历史 |
 
 **事务规则。** CPU 为本次发布准备候选版本并预留同时存活的空间。编码前核对 device epoch、World/View、资源世代、写域和能力键。提交中止恢复旧版本、ping 索引和本次消费的脏集合；提交成功后登记读写 fence。设备丢失使本代 handle、异步 PSO、map、IO 回调和计时证据失效。异步结果携带发起时的版本和租约，迟到结果只退休自己的资源。跨帧需保留信息的效果按事件决定拒绝范围（如 `SHaRC 2.0` 快慢双窗方差重置），禁止用清空整个世界为有效黑块掩盖局部更新。详见[Native Shading](../architecture/native-shading.md)与[运行时领域](../domains/frame-runtime.md)。
@@ -334,7 +356,7 @@ flowchart TD
 `FrameProgramLowering.ts:2141` 传入全局 active local IDs 数，`OpaqueDeferredLightingPass.ts:1950` 按有效灯数与时域状态路由 Direct / Mode A / Mode B。卡 `B`（`b3995616`）已完整闭合三项核心不变量，后续 `C–J` 严禁破坏：
 1. **地址与接收域统一（B1）**：`GpuLocalLightWorkAbi.ts` 统一 `indices_offset` 基址与 24-bit 跨切片并集去重，消除 Mode B 越界误读 `ids[0]` 与 `!canUseModeB && admitted > 16` 断流，主表面、透明与 `FogView` 共享同一有效半径与锥角集合。
 2. **分层无偏概率与双瓣控制变量（B2）**：`restir_di.ts` 与 Mode A 溢出域统一采用 `S = min(K, 32)` 半开分层、`W = Σ(n_s·p̂_i)/p̂_selected`（移除 `K×2.5` 有偏截断）、漫射+GGX 双瓣 `p̂`、镜面残差控制变量 `det(Y) + W·(1 − det(Y))` 及与阴影结果解耦的 `M` 更新，Capture 武装时输出真实 RGB `term_local_diff / term_local_spec`。
-3. **`GiLightGrid` 全量可达与两层无偏 RIS（B3）**：取消 `1024` 灯硬截断，保留每页 Top-32 / 全局 Top-64 加速层并将溢出灯写入 `pageTailMeta + tailPool`，在 `gi_surface_cache.ts` 执行 `3` Top-K + `1` Tail 两层无偏 RIS。Local VSM 受 64 灯与 128 face 预算约束，重要灯缺页时在 H 卡与 `Merged-CWBVH-8` 短程有限段遮挡补查对比盈亏。
+3. **`GiLightGrid` 全量可达与两层无偏 RIS（B3）**：取消 `1024` 灯硬截断，保留每页 Top-32 / 全局 Top-64 加速层并将溢出灯写入 `pageTailMeta + tailPool`，在 `gi_surface_cache.ts` 执行 `3` Top-K + `1` Tail 两层无偏 RIS。Local VSM 的 `64` 灯 / `128` 面硬上限、面积光针孔失真及 `>8` 灯 ReSTIR Mode B 性能断崖由 **§6.4（`H2` 阴影终局卡：`VSM 2.0 + 混合半影光追 + 自适应 MegaLights`）** 借 `H/M5` `Merged-CWBVH-8` 彻底根治。
 
 ### 6.2 `USGRF` 方向性天光-反弹解耦、`SHaRC 2.0` 世界缓存、分级混合反射与微缝多跳遮蔽（Pillars 2, 4, 6）
 
@@ -421,6 +443,63 @@ flowchart TD
 | **天空+云雾+GI+反射+AO+超分子系统合计** | **`15.39 / 5.90 ms`**（`155.4 MiB`，`η = 15.8%`） | `16.65 ms`（`195.5 MiB`） | `12.75 ms`（`163.5 MiB`） | **`5.64 / 2.19 ms`**（`131.6 MiB`，`η = 28.4%`） | **`4.27 / 1.67 ms`**（`T_floor = 1.23 ms`，**`113.5 MiB`，省 `-41.9 MiB`，`η = 28.9%`**） |
 | **加上主可见性 + VSM + ReSTIR DI + Present 整帧总耗时（等效吞吐）** | **`22.25 ms`（`44.9 FPS`）/ `8.84 ms`（`113.1 FPS`）** | `20.40 ms`（`49.0 FPS`） | `16.50 ms`（`60.6 FPS`） | **`11.84 ms`（`84.5 FPS`）/ `4.85 ms`（`206.1 FPS`）** | **`7.72 ms`（`129.5 FPS`）/ `3.15 ms`（`317.3 FPS`）** |
 
+> **叠加 `H2`（§6.4 `VSM 2.0 + 混合半影光追 + 自适应 MegaLights`）后的整帧增量净收益**：太阳阴影求值在 `0.67×` 1650 Ti 上由现役 `PCSS + BendSSS ≈ 0.75 ms` 降至 **`0.411 ms`**（反省 `-0.34 ms` 且近场太阳零悬浮/真宽半影对齐 Cycles）；`16–256` 混合阴影/面积局部光由 `15–17 ms` 悬崖压至 **`1.1–1.5 ms`**（2060S `0.45–0.65 ms`）；风动密林 VSM 光栅由 `8.454 ms` 压至 **`~1.6–2.2 ms`**；且废除双倍整张静态 Atlas 后，阴影常驻显存在 `4 GiB` 净省 **`-53.4 MiB`**（`0.67×`）/ **`-41.8 MiB`**（`1.0×`），在 `8 GiB` 净省 **`-242.4 MiB`**（`0.67×`）。
+
+### 6.4 `VSM 2.0` 底层光栅、混合半影光追阴影与自适应 MegaLights（`H2` 阴影终局设计）
+
+**插入边界与前置说明。** 既有 V2 路线已将方向光/局部光 VSM 与 `BendSSS` 作为可用底座，并通过 Card D 根治了 `vsm_foliage_wpo.ts:34` `<= 4096` 旁路长尾，通过 Card F 闭合动态点光掉页/跨面撕裂等局部缺陷；但面向「媲美顶级光追 AAA + 逼近硬件 Roofline」的双终局目标，逐行复核现役 VSM 与局部光源码仍暴露 **5 项结构性硬缺口**。其中太阳近场真物理软半影、矩形/双面面积光各向异性软影与动灯/溢出灯射线可见性强依赖 `H/M5` 落成的 **`Merged-CWBVH-8`** 与 `G` 落成的 **植被微不透明分类**，因此 **`H2` 精准排入 `H/M5` 之后、`I/M6`（Froxel 体积雾消费阴影）与 `J` 终局大决算之前**，以一次架构切换彻底补齐阴影短板。
+
+#### 1. 现役源码五大实证病灶（逐行代码真相）
+1. **`72×72` 非 2 的幂物理槽步长破坏 Turing 硬件 Z-Cull 对齐并浪费 `23.4%` 图集效率**（`gpu/GpuVsmProjectionAbi.ts:3-4`、`render/vsm/VsmCapabilities.ts:90`、`shaders/vsm/vsm_geometry.ts:130`）：现役硬写 `VSM_PAGE_SIZE = 64`、`VSM_BORDER = 4`，单物理槽步长 `72×72 = 5,184` 纹素，其中 `21.0%` 为重复边距（`4096²` 仅容 `56² = 3,136` 槽，有效内部纹素率 **`76.6%`**；`8192²` 容 `113² = 12,769` 槽，有效率 **`77.9%`**）；边距外扩使页面积膨胀 `(72/64)² = 1.266×`，抬升跨页三角发生量 `15%–25%`；更隐蔽的是 `72` 不能被 `16` 整除，导致奇数槽横跨 Turing `16×16 / 32×32` 硬件 Z-Cull 与深度压缩瓦片边界，相邻不相关级联/灯光槽互相污染深度压缩状态。
+2. **静/动分离双倍分配整张完整 `depth32float` 图集**（`render/vsm/VsmResources.ts:300-324`）：`ensureStaticAtlas()` 在场景激活任意风动 WPO 植被时即分配第二张完整同尺寸静态图集（`4096²` `+64 MiB`，`8192²` `+256 MiB`），即便活跃动静叠加页仅 `80–256` 张（占全图集 `< 8%`），在 `4 GiB` 1650 Ti 上直接吞掉 `128+ MiB` 物理显存。
+3. **`O(簇 × 脏页)` 线性剔除、无 `ReceiverMask` / 无页级 HZB 且 MASK 树叶全落 HW 光栅**（`shaders/vsm/vsm_geometry.ts:239-255, 705-708`、`shaders/vsm/vsm_receiver_demand.ts:140-141`）：`prepare_source` 对每个候选簇暴力遍历全部 `allocation.written`（最多 `256–1024`）脏页；`vsm_receiver_demand.ts:141, 200` 的 `receiver_minimum_depth` 实为写入 `pcss_blur` 而非接收面深度，未能剔除位于所有可见接收面后方的投射体；`can_sw = is_opaque` 使全部 Alpha-Test 树叶强制绕过 `24.8` SW 软光栅走 HW 片段 VT 采样，导致 `polyhaven_pine_fir_forest` `needle-backlight` 在仅 `256` 动态脏页时 VSM 飙至 **`8.454 ms`**（[vegetation.md](../performance/vegetation.md)）。
+4. **太阳阴影默认非接触硬化且宽半影/薄几何存在物理天花板**（`render/vsm/VsmSettings.ts:66`、`shaders/vsm/vsm_sampling.ts:75, 498, 570`）：生产默认 `filterMode: "stable-pcf"`（Castano 13 固定核高斯模糊，20–36 次深度比较但零接触硬化）；切换 `"soft-pcss"` 后，`:75` 对 `query.level >= 2u` 强退回 `stable-pcf`，且 `:498, 570` 将 blocker 搜索半径硬锁 `<= 8.0` 纹素、滤波核硬锁 `<= 6.0` 纹素，无法拉开大太阳盘/多云软阴影；单层深度高度场在薄栏杆/树枝/窗框处仍有斜射悬浮（peter-panning）或漏光，仅靠屏幕空间 `BendSSS`（`0.20–0.51 ms`）难补屏外与背面遮挡。
+5. **矩形面积光被单面 `158°` 针孔 Spot 冒充、双面零阴影且多灯存在 `15–17 ms` ReSTIR 断崖**（`render/vsm/LocalVsmDirector.ts:185, 210-217`、`shaders/vsm/vsm_local_sampling.ts:63`、`render/lighting/OpaqueDeferredLightingPass.ts:2401-2411`）：`LocalVsmDirector.ts:185` 直接跳过所有双面 `RectAreaLight`（`0` 阴影），单面矩形光以单个 `158°` 针孔透视面（`> 79°` 离轴漏影）加各向同性伪半径 `0.22 * min(width, height)` 与 `3.5` 纹素夹限近似，几何上不可能产生 Cycles 级距离依赖各向异性面光软半影；`OpaqueDeferredLightingPass.ts:2405-2406` 在 `localShadows && admitted > 8` 或无阴影 `admitted > 16` 时全员切入全分辨率 ReSTIR Mode B（1650 Ti 实测 `15–17 ms`、`castShadow=false` 亦耗 `12.23 ms`），且 Local VSM 硬顶 `64` 灯 / `128` 面并静态预留 `256/1024/4096` 槽（`GpuLocalVsmAbi.ts:7-8, 136`）。
+
+#### 2. 四套阴影候选架构定量比选（Turing `TU117` 1650 Ti / `TU106` 2060S）
+
+| 阴影架构候选 | 对标 Cycles 画质上限（太阳半影 / 薄几何 / 面积光 / 百灯） | `0.67×` 1650 Ti 太阳求值 / 多灯 / 密林光栅 | `4 GiB` 阴影显存（含双层 WPO） | 定型裁决 |
+|---|---|---|---|---|
+| ① 现役 VSM + 仅升级 UE5 SMRT（不接 CWBVH） | 太阳宽半影改善；**薄件仍有单层深度漏光/悬浮；矩形面光仍无物理各向异性软影；`>64` 灯缺影** | `~0.65 ms` / 仍 `15–17 ms` / 仍 `8.45 ms` | `~136.5 MiB` | **淘汰**（薄件、面光与百灯均达不到终局真值） |
+| ② 退役 VSM，全屏纯软件光追（`Merged-CWBVH-8` `1 SPP`） | 近场满分，但**超 CWBVH 域（`>45–80 m`）远山林海失影** | 全屏 `1080p` 太阳 + 密林 Alpha-Test `any-hit` **`4.0–8.0 ms`** | `~25 MiB`（缺远场） | **定量证伪否决**（无 RT Core 扛不住全屏树叶 VT `any-hit` 与大世界射程） |
+| ③ 太阳保留现役 VSM + 局部光全面改纯 MegaLights | 局部光满分；**太阳停在 `stable-pcf / 6 px PCSS`**；静态室内固定灯放弃 `0.00 ms` 缓存白跑射线 | `0.75 ms` / `~1.5 ms` / `8.45 ms` | `~136.5 MiB` | **淘汰**（主光源太阳短板明显且静态灯浪费算力） |
+| **④ V2 定型：`VSM 2.0` 无边距单池 + `8×4` 半影选择性 `CWBVH-8` / `SMRT` + MIT `FFX_DNSR` + 自适应 MegaLights** | **正面看齐 Cycles**：`0–45 m` 太阳/薄件/面光/动灯 = **真三角形光追阴影**（任意宽半影、零悬浮）；`45 m–2 km` **`SMRT` 无缝接管**；静态点/聚光零噪点 | **`0.411 ms`**（2060S **`0.176 ms`**）/ **`1.1–1.5 ms`**（消崖 `10×`）/ **`~1.6–2.2 ms`**（提速 `4×`） | **`83.10 MiB`（`0.67×`） / `94.68 MiB`（`1.0×`）**（省 `-53.4 / -41.8 MiB`；8 GiB 省 **`-242.4 MiB`**） | **正式采用**（兼得光栅缓存零稳态税与软件光追物理真值） |
+
+#### 3. 四大支柱、物理方程与 WebGPU 硬件约束规范
+
+1. **支柱 1 · 太阳混合光追阴影（`AMD FidelityFX Hybrid Shadows` + `UE5 SMRT` + MIT `FFX_DNSR` + `SIGMA` 半影方程）**：
+   - **Pass 1 · `SunShadow/Classify`（`8×4` 瓦片分类，`11.5 B/px` → `10.7 / 23.8 MB`，1650 Ti $T_{\text{floor}} = 0.056 / 0.124$ ms，实估 `0.08 / 0.17 ms`）**：每像素读深度（`4 B`）、几何法线（`4 B`）与所在 VSM 物理页的 **`8×8` 保守 `[floor16(min_z), ceil16(max_z)]` 深度块（`r32uint` 单次 `4 B` 读取）**。背光（$N\cdot L \le 0$）、Reverse-Z 严格 `receiver_z > block_max_z + ε`（全亮）或无空洞且 `receiver_z < block_min_z - ε`（全黑）的像素直接写死 `1.0 / 0.0` 短路跳过（典型场景筛掉 **`75%–85%`** 像素）；为防 `< 15 cm` 亚纹素细铁丝/树枝被 VSM 漏判，保持 `Clip 0` 原生密度并在 `GiDynamicClassifier` 对薄实例所在页置 `HAS_THIN_CASTER` 位，强制其重叠 `8×4` 瓦片入队。
+   - **Pass 2 · `SunShadow/ResolvePenumbra`（仅对 `15%–25%` 活跃半影瓦片 `dispatchWorkgroupsIndirect`）**：
+     - **近中场（`0–45 m`，CWBVH 驻留域）**：每像素按 STBN 蓝噪向物理太阳盘（角半径 $\theta_{\text{sun}}$，默认 $0.266^\circ$ 或任意多云软角）发射 **1 条相干 `any-hit` 射线**进 `Merged-CWBVH-8`，并用 VSM 块 `[min_z, max_z]` 换算世界深度区间 $[t_{\min}, t_{\max}]$ 收窄遍历。`0.67×`（`931,064` 像素）按 `22%` 活跃计仅 **`205k` 条相干 `any-hit` 射线**，以 1650 Ti 保守 `1,500 kRays/ms` 计耗时 **`0.137 ms`**（`1.0×` `456k` 射线 **`0.304 ms`**；2060S **`0.059 / 0.130 ms`**）。近场太阳由此获得亚毫米级真实接触阴影（含屏外/背光遮挡），可对太阳分支退役屏幕空间 `BendSSS`（`-0.20 ms`；`BendSSS` 仅作远场草地可选回退）。
+     - **远场（`45 m–2 km` 或超出 CWBVH 域 / 远距高密树冠）**：同构发射 **1 条 VSM 2.0 `SMRT` 射线**（沿太阳锥步进 `6` 步 `textureLoad` VSM 深度页，突破 `6` 纹素夹限并消除 `level >= 2` 退化硬 PCF），在 `[39 m, 45 m]` 区间以 STBN 蓝噪随机混切交接。**双域统一输出完全同量纲的 `(vis_bit, blocker_dist_m)`**。
+   - **Pass 3 · 升级版 MIT `FFX_DNSR` 稀疏时空降噪（`15.6 B/px` 摊销 → `14.5 / 32.3 MB`，1650 Ti $T_{\text{floor}} = 0.076 / 0.168$ ms，实估 `0.19 / 0.42 ms`）**：忠实移植 MIT `AMD FidelityFX Shadow Denoiser` 的 `8×4` `1-bit/px` 位图打包、时间重投影（复用 `FinalPixelAbi` 无抖动速度与 `3×3 / 5×5` 局部矩裁剪防运动拖尾）与 **2 遍稀疏 À-Trous（间接派发跳过 `75%` 非半影瓦片）**；融合 NRD SIGMA 公开物理方程（**零闭源代码移植**），按遮挡距离动态绑定空间滤波像素宽度：
+     $$w_{\text{px}} = \operatorname{clamp}\!\left(\frac{d_{\text{hit}}\cdot\tan\theta_{\text{sun}}}{\text{pixelWorldSize}(z)},\; 1.0,\; 24.0\right)$$
+     接触处（$d_{\text{hit}} \to 0$）锁死 `1 px` 刀锋锐度，远投半影平滑无噪；历史态打包为单槽 **`r32uint`（`f16 mean [0..1]` + `u8 std_dev` + `u8 history_len`，`4 B/px`，双缓冲 `7.10 MiB @ 0.67× / 15.82 MiB @ 1.0×`）**，兼具 `16-bit` 零暗部色带与半带宽优势。三 Pass 太阳阴影总计：1650 Ti **`0.411 ms`**（$T_{\text{floor}} = 0.183$ ms, $\eta = 44.4\%$ @ `0.67×`）/ **`0.916 ms`**（`1.0×`），2060S **`0.176 / 0.393 ms`**。
+
+2. **支柱 2 · 自适应混合 MegaLights（解耦无阴影灯、缓存静态 Local VSM 与 `CWBVH-8` 面积/动灯射线）**：
+   - **无阴影灯剥离**：修改 `OpaqueDeferredLightingPass.ts:2403-2411`，将 `castShadow == false` 光源与阴影光源彻底分流——无阴影灯走轻量分簇解析循环（32 盏 `< 0.12 ms`），**永不触发重型 ReSTIR Mode B 阴影与降噪税**。
+   - **物理分流三类阴影局部光**：① **静态点光 / 聚光（半径小、位置不变、配额内）** 保留 **Selected-Light 缓存 Local VSM**（仅通过屏幕瓦片/ReSTIR 筛选的重要灯触发页需求，稳态光栅 **`0.00 ms`**，采样仅 1 次硬件比较且零噪点）；② **单/双面 `RectAreaLight`、球形/管状面光** 不再走单面 `158°` 针孔 Spot 假阴影，改为 LTC/立体角重要性采样灯面 2D 点，以 **SIGGRAPH 2025 MegaLights 棋盘格 `0.5 ray/px`** 先做 **屏幕 Hi-Z 短距（`0.5–1.5 m`）预追踪（拦截 `35%–50%` 近遮挡）**，未命中再投 **`Merged-CWBVH-8` 短程 `any-hit` 射线（截断至灯面距离，`0.67×` 约 `280k` 短射线 ≈ `0.28 ms` on 1650 Ti）**，交由既有解调 `ReBLUR-lite`（或少灯时共享 `FFX_DNSR`）降噪，**原生输出 Cycles 级各向异性距离依赖面积光软半影**；③ **高频移动点/聚光（如 `M3b` 轨道灯）与超 `64` 灯溢出阴影灯** 自动路由至同条 `Hi-Z → Merged-CWBVH-8` 路径，消除动态 6 面 Cubemap 脏页风暴、跨面撕裂与 64 灯硬天花板，将 `16–256` 混合阴影局部光从 `15–17 ms` 压至 **`1.1–1.5 ms`（1650 Ti `0.67×`）/ `0.45–0.65 ms`（2060S `0.67×`）**。
+
+3. **支柱 3 · `VSM 2.0` 底层光栅、单池显存与 WebGPU 绑定合规（`maxStorageBuffersPerShaderStage <= 15`）**：
+   - **`64×64` 无边距 2 的幂物理槽（`VSM_BORDER: 4 → 0`）**：`4096²`（`64 MiB`）有效槽数由 `3,136 → 4,096`（**`+30.6%`**，`100%` 空间利用）；`8192²`（`256 MiB`）由 `12,769 → 16,384`（**`+28.3%`**）；彻底对齐 Turing `16×16/32×32` 硬件 Z-Cull 瓦片并消除 `1.266×` 边距三角发生量膨胀。`SMRT` 使用整数坐标 `textureLoad` 零跨槽渗色；`LocalVsm` 硬件双线性采样沿用 `vsm_local_sampling.ts:311-312` `[slot_origin + 0.5, slot_origin + 63.5]` 纹素中心钳制防跨槽越界，太阳页边回退沿用 `vsm_sampling.ts:266-358` 跨页查表。
+   - **单池动静按需配对（退役双倍整张静态 Atlas）**：删除 `VsmResources.ts:300` 的全尺寸 `_staticAtlasDepth`。纯静态页（`85%–95%`）仅占 **1 槽**且零拷贝直采；仅当某虚拟页同时存在静态与活跃动态/WPO 投射体时，从同一 `4,096` 槽池（或惰性小容量叠加槽）配对 `composite_slot`：每帧对这 `~100–256` 张动态页执行一次静态深度合并拷贝（`256 × 64² × 4 B × 2 = 8.39 MB`，1650 Ti $T_{\text{floor}} = \mathbf{0.044\text{ ms}}$ / 2060S `0.019 ms`），再仅光栅动态物，采样端保持 100% 单纹理零额外读取。
+   - **三级 GPU 剔除 + SW 叶芯快路径（且严守 `<= 15` storage 绑定）**：
+     - 构造单一紧凑辅助缓冲 `vsm_cull_aux` 打包三项结构：① **Timberdoodle 6 级 `2-bit` 脏页金字塔 `HPB`**（`bit0 = static_dirty`, `bit1 = dynamic_dirty`，10 级 Clipmap 仅 **`13.36 KiB`**，全驻 L1）；② **UE 5.6/5.7 `8×4` `ReceiverMask`**（每页 `1 u32`，10 级共 **`160 KiB`**，由 `vsm_receiver_demand.ts` 顺手 `atomicOr` 免费写入）；③ **每物理槽 `8×8` 保守 `Min/Max` 深度 HZB**（`r32uint` 打包 `floor16(min_z) | (ceil16(max_z) << 16)`，4,096 槽仅 **`1.00 MiB`**，16,384 槽 `4.00 MiB`）；同时复用既有 `VsmResources` `receiverMinimumDepth`（`+0 B`）存储真实光空间 **`receiver_max_light_z`**。
+     - **WebGPU 绑定合规**：因 `vsm_geometry.ts:174-187` `prepare_source` 已使用 `14` 个 storage 绑定（逼近 `VsmCapabilities.ts:148` 的 `15/16` 上限），将 `HPB` $O(1)$ 脏页剔除、动态页 `8×4 ReceiverMask` + `receiver_max_light_z` 剔除及 `Page HZB` 静态遮挡剔除**前置合入仅占 `4` storage 绑定的 `ShadowMeshletBounds` 阶段**（合包单一 `vsm_cull_aux` 后仅 `5 <= 15` 绑定，被剔除簇直接写 `valid = 0u` 不进下游）！
+     - **密林 MASK 提速**：联动 Card G 的 `MeshSdfMask` 烘焙 **每簇 `2-bit` 不透明分类**（`全透 / 纯不透明 / 混合`），纯不透明树叶内芯免去片元 VT Alpha-Test 直通现役 `24.8` 定点 SW `atomicMax` 软光栅，配合 `8×4 ReceiverMask` + `receiver_max_light_z` + `Page HZB` 剔除，预计将 `needle-backlight` 风动密林 VSM 光栅由 **`8.454 ms` 压至 `~1.6–2.2 ms`（`~4×` 提速）**。
+
+4. **支柱 4 · 全管线唯一阴影真值合同**：
+   - 屏外 `SHaRC 2.0` 世界缓存与 `HybridReflections` 二次命中太阳可见性优先 1-tap 查 `VSM 2.0` 常驻页，未覆盖或薄几何区补发 **`Merged-CWBVH-8` 短程 `any-hit` 射线**，再远退 `L2 ±161 m` SDF，根治屏内 VSM 与屏外 SDF 遮挡分叉；`I/M6` `FogView` Froxel 直接复用 `VSM 2.0`、`16 m` 云 BSM 与 Selected-Light Local VSM。
+
+#### 4. 双卡显存净变账本与三项可证伪风险护栏
+* **阴影子系统显存净账（含风动静动分离 + `FFX_DNSR`）**：
+  * `4 GiB`（`4096²`）：现役双 Atlas `128.0 + ~8.5 MiB`（含 VSM/LocalVSM 驻留表）= **`136.5 MiB`** → `VSM 2.0` 单池 `64.0` + 驻留表 `8.5` + `HPB/RecvMask/PageHZB` `1.17` + `FFX_DNSR`（`0.67×` 常驻 `7.10` + 可复用 scratch `2.33`；`1.0×` `15.82 + 5.19`）= **`83.10 MiB`（`0.67×`，净省 `-53.40 MiB`）/ `94.68 MiB`（`1.0×`，净省 `-41.82 MiB`）**。
+  * `8 GiB`（`8192²`）：现役双 Atlas `520.5 MiB` → `VSM 2.0` **`278.10 MiB`（`0.67×`，净省 `-242.40 MiB`）/ `289.68 MiB`（`1.0×`，净省 `-230.82 MiB`）**。阴影关闭态最后 fence 后严格 `0 Pass / 0 B`。
+* **三项可证伪风险与硬护栏**：
+  1. **密林树叶 `CWBVH-8` `any-hit` 发散护栏**：若密集松针使 `any-hit` 触发多次 VT 采样导致 1650 Ti 太阳 CWBVH 耗时超 `0.45 ms`，通过 Card G `2-bit` 微不透明块跳过纯透/纯实微元，并将高密树冠的 CWBVH 太阳切分半径收紧至 `25 m`（更远平滑交回 `VSM 2.0 SMRT`）。
+  2. **`[39 m, 45 m]` 近远场交接缝护栏**：强制 `CWBVH` 与 `SMRT` 输出统一米制 `blocker_dist_m` 给同一 `FFX_DNSR`，在 `video-parity` 相机巡航序列下检查交接带无可见移动接缝。
+  3. **对 `H/M5` 独立解耦护栏**：支柱 3（`VSM 2.0` 无边距单池 + 三级剔除 + `SW` 叶芯）与 `VSM SMRT + FFX_DNSR` 零依赖 `CWBVH-8`，即便某场景需受限关闭软件光追阴影也能独立成立并交付 `-53 MiB` 显存与 UE5 级接触硬化宽半影。
+
 ## 7. C5 · 时域、事件与重建
 
 ### 7.1 现役生产路径与源码根因
@@ -500,7 +579,7 @@ flowchart TD
 | 每 View Screen Probes（含 `octFiltered` 解耦与内联微缝 `AO_mb`） | `P(24o²+128+76s)+80Q+896`（`1.0×` `P=8160`，`0.67×` `P=81×46=3726`），**省掉独立 `ContactAO` 缓冲** | `1.0×` performance 约 `18.60 MiB`，**`0.67×` 降至 `8.55 MiB`** |
 | `HybridReflectionsRuntime`（原 `SssrRuntime`） | 分级风险压实队列 + 半分时空历史 + `R9` 虚像运动引导 | `1.0×` 半分约 `17.8 MiB`，**`0.67×` 半分（`643×362`）降至 `9.4 MiB`**；关闭态最后 fence 后 `0 Pass / 0 B` |
 | `USGRF` 天空、3 级云 BSM、`64×64×16` 云光照体与 Froxel | `3×256²` BSM（**`1.50 MiB`**）+ `64×64×16` 视角无关光照体（`0.50 MiB`）+ `64² Oct + 128² GGX`（`0.37 MiB`）+ Froxel `128×72×64`（`21.09 MiB` balanced） | 云体/闪电辐射核心 **`2.37 MiB`**，**删除 `LightShaftsPass` 瞬态纹理**；云关闭时体纹理与 BSM 释放为 `0 B` |
-| Mode B ReSTIR DI 与 VSM 阴影 | 两份 `16 B` reservoir + 两份 `8 B` 解调产品；`4096² depth32` 单图 `64 MiB` | `0.67×` 下 ReSTIR DI 缓冲从 `94.92 MiB` 降至 **`42.62 MiB`**，大幅释放 1650 Ti `4 GiB` 准入余量 |
+| Mode B ReSTIR DI、自适应 MegaLights 与 `VSM 2.0` 阴影 | 两份 `16 B` reservoir + 两份 `8 B` 解调产品；**`VSM 2.0` 无边距 `64×64` 单池 `4096²` `64 MiB`（4,096 槽，退役第二张 `64/256 MiB` 静态 Atlas）+ `HPB/ReceiverMask/PageHZB` `1.17 MiB` + `FFX_DNSR` `r32uint` 双缓冲 `7.10 / 15.82 MiB`（`0.67× / 1.0×`）** | `0.67×` 下 ReSTIR DI 降至 **`42.62 MiB`**，`VSM 2.0` 相对双图集静动分离在 `4 GiB` 净省 **`-53.40 MiB`**（`8 GiB` 省 **`-242.40 MiB`**）；阴影/局部光关闭态 `0 Pass / 0 B` |
 | 时域重建（Native TAA / 3-Pass TSR v2） | `1080p` 单输出历史双槽 `31.64 MiB` + `r8` 收敛历史 `3.96 MiB` + `0.67×` `prevId + prevDepth + 2×lumaHist (14.21 MiB) + blockMem`（`23.09 MiB`） | 3-Pass TSR v2 总计 **`58.69 MiB`**（较现役 **`+23.50 MiB`**，被上游 `0.67×` 缩减超额抵消）；`bypass` `0 B` |
 
 两档统一执行 `可准入增量 = 经设备校准的可用工作集 − 已承诺的唯一物理量 − 本次不可复用峰值 − 已验证外部余量`。4 GiB 优先测单 View、精确域分片、簇内联压缩三角与最紧 replacement；8 GiB 加测更大域、并行驻留代数和可选缓存。申请失败时先取消预取、回收无读者缓存、复用同形空闲块、分批上传或推迟整代发布。最低正确集仍无法容纳时返回明确的工作集限制和欠缺字节。
@@ -601,6 +680,7 @@ flowchart TD
 | [FidelityFX FSR 3.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55)（仓内 `passes/fsr3/` · MIT）、[`@pmndrs/upscaler`](https://github.com/pmndrs/upscaler)（MIT）、[Frozen History](https://arxiv.org/abs/2610.15752) | 移植 3-Pass `Native TSR v2`：4 帧同向振荡、9-tap 薄脊线锁、视角自适应深度去遮挡、8 帧 `rgba32uint` 块阴影变化（与几何锁解耦）、`2×2` 防振铃与独立 `r8unorm` 归一化收敛历史 |
 | [Lazarek 等，GPU Zen 4 (2026) *Visibility Buffer & Deferred Rendering in DOOM: The Dark Ages*](https://dokumen.pub/gpu-zen-4-advanced-rendering-techniques.html)、[Wihlidal，GDC 2024 *Nanite GPU Driven Materials*](https://media.gdcvault.com/gdc2024/Slides/GDC+slide+presentations/Nanite+GPU+Driven+Materials.pdf)、[Olejnik，SIGGRAPH 2026 *COD MW4 Hybrid F+/V+*](https://advances.realtimerendering.com/s2026/content/SIGGRAPH2026%20-%20Micha%C5%82%20Olejnik%20-%20Variable%20Rate%20Ray%20Tracing%20in%20COD%20MW4.pdf) | 定型 `Hybrid 2B-Uber`（`86%` 大三角零分支纯 VT 硬件光栅）+ `MicroVisAttrInterpolate`（`<= 36 VGPR` 解耦 `14%` 微三角透视重心插值），兼得硬件固定功能插值吞吐与微三角零 quad 浪费 |
 | [Hillaire & de Rousiers，SIGGRAPH 2023 *Unreal Engine Substrate*](https://advances.realtimerendering.com/s2023/2023%20Siggraph%20-%20Substrate.pdf)、[OpenPBR 1.1](https://academysoftwarefoundation.github.io/OpenPBR/)、[Cycles 微表面](https://github.com/blender/blender/blob/353a351c3e3f6f25e3f13efb9609c75a44f23aa5/intern/cycles/kernel/closure/bsdf_microfacet.h) | 定型 `8×8` 双位图 `POPC` 变长（`0 / 16 / 32 B/px`）稀疏材质闭包池与天气零 `RT3` 解耦，退役 `31.64 MiB` 全屏 `RT3` 与 `40 B` 非标 MRT，完整承载 OpenPBR `F82-Tint / EON / Coat Δ & η_s / Fuzz / Anisotropy / Thin-Walled` |
-| [Kapoulkine `zeux/meshoptimizer` (`meshopt_generateProvokingIndexBuffer` · MIT)](https://github.com/zeux/meshoptimizer/blob/master/src/meshoptimizer.h)、[`Sunset-Flock/Timberdoodle` (Apache-2.0)](https://graphics-programming.org/blog/virtual-shadow-maps)、[Chromium Dawn `#592718538`](https://issuetracker.google.com/issues/592718538)、[`luma.gl` `#3425`](https://github.com/visgl/luma.gl/issues/3425) | 可移植 `8-bit` 循环保向首顶点编码无损恢复索引 MRT `local_primitive`（省 `66.7%` VS 调用，零非标扩展）；VSM 簇页三角发生量预算根治 `<= 4096` 实例旁路；单 `GPUShaderModule` + WGSL `override` 特化将冷起 PSO 编译窗从 `47.6–110.1 s` 压至 `2.9–4.0 s` |
+| [Kapoulkine `zeux/meshoptimizer` (`meshopt_generateProvokingIndexBuffer` · MIT)](https://github.com/zeux/meshoptimizer/blob/master/src/meshoptimizer.h)、[`Sunset-Flock/Timberdoodle` (Apache-2.0 · *GPU Zen 3* VSM)](https://graphics-programming.org/blog/virtual-shadow-maps)、[Chromium Dawn `#592718538`](https://issuetracker.google.com/issues/592718538)、[`luma.gl` `#3425`](https://github.com/visgl/luma.gl/issues/3425) | 可移植 `8-bit` 循环保向首顶点编码无损恢复索引 MRT `local_primitive`（省 `66.7%` VS 调用，零非标扩展）；VSM 簇页三角发生量预算与 **6 级 `2-bit` `HPB` 脏页金字塔（`13.36 KiB`）**将 `O(簇×脏页)` 降为 `O(1)`；单 `GPUShaderModule` + WGSL `override` 特化将冷起 PSO 编译窗从 `47.6–110.1 s` 压至 `2.9–4.0 s` |
+| [AMD FidelityFX *Hybrid Shadows / Classifier / Shadow Denoiser (`FFX_DNSR`)* · MIT](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)、[Epic *UE 5.0–5.7 Virtual Shadow Maps & SMRT / Receiver Mask*（Lauritzen / Olsson）](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine)、[Narkowicz & Costa，SIGGRAPH 2025 *MegaLights: Stochastic Direct Lighting*](https://advances.realtimerendering.com/s2025/index.html) | 忠实移植 MIT `FFX Classifier + FFX_DNSR`（`8×4` 半影瓦片分类短路 `75%–85%` 像素 + 稀疏 À-Trous）并融入公开物理半影宽度方程 $w_{\text{px}}(d_{\text{hit}}, \theta_{\text{sun}})$（严禁移植闭源 NRD 代码）；原生重写 UE5 `SMRT` 远场步进、`8×4 ReceiverMask` 动态页剔除及 SIGGRAPH 2025 MegaLights 棋盘格 `0.5 ray/px` + 屏幕 Hi-Z 预追踪 + LTC 面光软阴影，合构 `H2` `VSM 2.0` 阴影终局 |
 
 上述引用用于算法比较与独立对照。实际移植前按[来源账本](../porting/README.md)核对版本、许可、必要阶段及本地变换。验证侧保留对照，生产侧一次切换完整 producer、消费者、缓存键、清空、失败恢复及退休责任。迁移现有语义断言，删除被替代的生产依赖。选择与证据状态见[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)。
