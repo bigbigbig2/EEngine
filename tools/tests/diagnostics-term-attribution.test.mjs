@@ -74,13 +74,26 @@ test("negative controls: cancelling errors, equal-luminance colour swap, iso-lum
   assert.equal(round.status, "PASS", JSON.stringify(round));
 });
 
-test("table: Card B local diffuse, local specular, and ambient fill are RGB writers; remaining non-RGB rows are PENDING", () => {
+test("table: Card B + Card E promote sun/local/env/gi split rows to real RGB writers; only Card I transmission rows remain PENDING", () => {
   const miss = missingEvidence();
   assert.equal(miss.filter((m) => m.owner === "B").length, 0, "Card B closed all 3 local/ambient-fill rows");
-  assert.ok(miss.length >= 6);
-  for (const m of miss) { assert.equal(m.status, "PENDING"); assert.ok(m.owner, m.path); assert.ok(m.gap, m.path); }
-  assert.ok(CONTRIBUTION_TABLE.some((r) => r.carrier === "term_sun_diff" && r.form === "luminance"), "sun split remains luminance until Card E");
-  for (const ch of ["term_local_diff", "term_local_spec", "term_ambient_fill"]) {
-    assert.ok(CONTRIBUTION_TABLE.some((r) => r.carrier === ch && r.form === "rgb" && r.owner === null), `${ch} must be a real RGB writer`);
+  assert.equal(miss.filter((m) => m.owner === "E").length, 0, "Card E closed all 6 sun/env/gi RGB split rows");
+  assert.equal(miss.length, 2, "Only Card I transmission + participating media remain pending");
+  for (const m of miss) { assert.equal(m.status, "PENDING"); assert.equal(m.owner, "I", m.path); assert.ok(m.gap, m.path); }
+  for (const ch of [
+    "term_local_diff",
+    "term_local_spec",
+    "term_ambient_fill",
+    "term_sun_diff",
+    "term_sun_spec",
+    "term_env_diff",
+    "term_gi_diff",
+    "term_env_spec",
+    "term_gi_spec",
+  ]) {
+    assert.ok(
+      CONTRIBUTION_TABLE.some((r) => typeof r.carrier === "string" && r.carrier.includes(ch) && r.form === "rgb"),
+      `${ch} must be a real RGB writer`
+    );
   }
 });

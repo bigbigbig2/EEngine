@@ -217,12 +217,22 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
       if (!scalarSums[key]) scalarSums[key] = new Float32Array(s.length);
       for (let i = 0; i < s.length; i++) scalarSums[key][i] += s[i] / args.frames;
     };
+    const addLuma = (key, c) => {
+      if (!c?.available) return;
+      const rgb = pick(c, [0, 1, 2]);
+      const nPx = rgb.length / 3;
+      if (!scalarSums[key]) scalarSums[key] = new Float32Array(nPx);
+      for (let i = 0; i < nPx; i++) {
+        const lum = 0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2];
+        scalarSums[key][i] += lum / args.frames;
+      }
+    };
     addRgb("all", ch.term_total);
     addRgb("display", ch.linear_hdr);
     for (const [key, name] of TERMS) addRgb(key, ch[name]);
     addRgb("localDiff", ch.term_local_diff);
     addRgb("sssrRaw", ch.sssr_raw);
-    addScalar("sunDiffLum", ch.term_sun_diff);
+    addLuma("sunDiffLum", ch.term_sun_diff);
 
     const a = pick(ch.term_emit, [3]);
     if (!attributed) attributed = new Uint8Array(a.length).fill(1);

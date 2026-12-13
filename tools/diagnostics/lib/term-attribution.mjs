@@ -20,21 +20,29 @@
 const W709 = [0.2126, 0.7152, 0.0722];
 export const CLOSURE_TERMS = Object.freeze(["term_emit", "term_sun", "term_local", "term_diff_ind", "term_spec_ind"]);
 export const LOCAL_SUB_TERMS = Object.freeze(["term_local_diff", "term_local_spec", "term_ambient_fill"]);
+export const USGRF_SUB_TERMS = Object.freeze([
+  "term_sun_diff",
+  "term_sun_spec",
+  "term_env_diff",
+  "term_gi_diff",
+  "term_env_spec",
+  "term_gi_spec"
+]);
 
 /** C3 paths -> engine carrier. form: rgb | luminance | none. */
 export const CONTRIBUTION_TABLE = Object.freeze([
   { path: "emission", carrier: "term_emit", form: "rgb", owner: null },
   { path: "sun direct (diffuse + specular + coat + subsurface)", carrier: "term_sun", form: "rgb", owner: null },
-  { path: "sun direct diffuse lobe", carrier: "term_sun_diff", form: "luminance", owner: "E", gap: "luminance only: RGB diffuse/specular split of the sun is missing evidence" },
-  { path: "sun direct specular lobe", carrier: null, form: "none", owner: "E", gap: "no writer; luminance(term_sun) - term_sun_diff is a cross-check only, not evidence" },
+  { path: "sun direct diffuse lobe", carrier: "term_sun_diff", form: "rgb", owner: null, note: "Card E RGB direct writer (diffuse + subsurface); term_sun_diff + term_sun_spec == term_sun" },
+  { path: "sun direct specular lobe", carrier: "term_sun_spec", form: "rgb", owner: null, note: "Card E RGB direct writer (base GGX + coat); term_sun_diff + term_sun_spec == term_sun" },
   { path: "local direct (incl. folded rect-light ambient fill)", carrier: "term_local", form: "rgb", owner: null, note: "sub-decomposed in RGB by term_local_diff + term_local_spec == term_local and term_ambient_fill" },
   { path: "local direct diffuse lobe", carrier: "term_local_diff", form: "rgb", owner: null, note: "real RGB writer across Direct + ReSTIR Mode A/B (includes ambient-fill diffuse)" },
   { path: "local direct specular lobe", carrier: "term_local_spec", form: "rgb", owner: null, note: "real RGB writer across Direct + ReSTIR Mode A/B (includes ambient-fill specular)" },
   { path: "ambient fill", carrier: "term_ambient_fill", form: "rgb", owner: null, note: "real RGB writer for authored rect-light ambient fill (subset of term_local_diff + term_local_spec)" },
   { path: "indirect diffuse (sky + bounce, incl. translucency back-lighting)", carrier: "term_diff_ind", form: "rgb", owner: null },
-  { path: "indirect diffuse: environment direct vs multi-bounce", carrier: null, form: "none", owner: "C/E", gap: "no split writer" },
+  { path: "indirect diffuse: environment direct vs multi-bounce", carrier: "term_env_diff+term_gi_diff", form: "rgb", owner: null, note: "Card E USGRF Pillar 2 RGB split (0-frame SkyCloudField EnvDirect vs finite-distance MultiBounce); term_env_diff + term_gi_diff == term_diff_ind" },
   { path: "indirect specular (reflections / GI specular / sky IBL, base + coat)", carrier: "term_spec_ind", form: "rgb", owner: null },
-  { path: "indirect specular: environment direct vs multi-bounce", carrier: null, form: "none", owner: "H", gap: "no split writer" },
+  { path: "indirect specular: environment direct vs multi-bounce", carrier: "term_env_spec+term_gi_spec", form: "rgb", owner: "H", note: "Card E USGRF Pillar 2 RGB split for GI/rough specular & IBL (term_env_spec + term_gi_spec == term_spec_ind); smooth SSSR sky hits remain folded in term_gi_spec until Card H" },
   { path: "transmission direct / indirect", carrier: null, form: "none", owner: "I", gap: "not in the deferred term buffer (transparency resolves after)" },
   { path: "participating media", carrier: null, form: "none", owner: "I", gap: "fog / volumetrics composite after the term buffer" }
 ]);
@@ -53,6 +61,14 @@ export function judgeClosure(planes, n, { relTol = PIXEL_REL_TOL, absTol = PIXEL
   if (missing.length) return { status: "UNCOVERED", reasons: [`missing channels: ${missing.join(",")}`] };
   const total = planes.term_total;
   const hasRgbLocalSplit = Boolean(planes.term_local_diff && planes.term_local_spec);
+  const subSplits = [
+    { key: "sun", parent: "term_sun", a: "term_sun_diff", b: "term_sun_spec" },
+    { key: "diffInd", parent: "term_diff_ind", a: "term_env_diff", b: "term_gi_diff" },
+    { key: "specInd", parent: "term_spec_ind", a: "term_env_spec", b: "term_gi_spec" }
+  ].filter((s) => Boolean(planes[s.a] && planes[s.b]));
+  const subStats = Object.fromEntries(
+    subSplits.map((s) => [s.key, { bad: 0, neg: 0, pixels: 0, abs: [0, 0, 0], sum: [0, 0, 0] }])
+  );
   let covered = 0, nonFinite = 0, bad = 0, negative = 0, localSpecNegative = 0, localSubBad = 0, ambientFillBad = 0, splitPixels = 0;
   const signed = [0, 0, 0], abs = [0, 0, 0], sumTotal = [0, 0, 0];
   const localSubAbs = [0, 0, 0], sumLocal = [0, 0, 0];
@@ -110,6 +126,24 @@ export function judgeClosure(planes, n, { relTol = PIXEL_REL_TOL, absTol = PIXEL
         if (lo - ld < -(relTol * Math.abs(lo) + absTol)) localSpecNegative++;
       }
     }
+    for (const s of subSplits) {
+      const st = subStats[s.key];
+      let sumAny = 0;
+      for (let c = 0; c < 3; c++) {
+        const pv = planes[s.parent][p * 4 + c];
+        const av = planes[s.a][p * 4 + c];
+        const bv = planes[s.b][p * 4 + c];
+        if (!Number.isFinite(av) || !Number.isFinite(bv)) { finite = false; continue; }
+        if (av < -absTol || bv < -absTol) st.neg++;
+        const maxSub = Math.max(Math.abs(pv), Math.abs(av), Math.abs(bv));
+        const subRes = av + bv - pv;
+        st.abs[c] += Math.abs(subRes);
+        st.sum[c] += Math.max(pv, 0);
+        sumAny += Math.abs(av) + Math.abs(bv);
+        if (Math.abs(subRes) > relTol * maxSub + absTol) st.bad++;
+      }
+      if (finite && sumAny > 0) st.pixels++;
+    }
     if (!finite) { nonFinite++; continue; }
     if (pixelBad) bad++;
   }
@@ -132,11 +166,36 @@ export function judgeClosure(planes, n, { relTol = PIXEL_REL_TOL, absTol = PIXEL
   if (hasRgbLocalSplit && (localSubBadFraction > maxBadFraction || localSubFrameFail)) {
     reasons.push(`RGB local sub-closure (term_local_diff + term_local_spec != term_local): bad=${localSubBad}, frame=${localSubFrameAbs.map((v) => (v === null ? "-" : v.toExponential(2))).join(", ")}`);
   }
+  let subClosureInvalid = false;
+  let subClosureFail = false;
+  const subClosures = {};
+  for (const s of subSplits) {
+    const st = subStats[s.key];
+    const subFrameAbs = [0, 1, 2].map((c) => (st.sum[c] > 1e-6 ? st.abs[c] / st.sum[c] : null));
+    const subBadFrac = st.bad / (covered * 3);
+    const subFrameFail = [0, 1, 2].some(
+      (c) => st.sum[c] > 0 && st.abs[c] > frameTol * st.sum[c] + Math.max(st.pixels, 1) * absTol
+    );
+    if (st.neg > 0) {
+      subClosureInvalid = true;
+      reasons.push(`${st.neg} channel values where ${s.a} or ${s.b} < 0`);
+    }
+    if (subBadFrac > maxBadFraction || subFrameFail) {
+      subClosureFail = true;
+      reasons.push(`RGB ${s.key} sub-closure (${s.a} + ${s.b} != ${s.parent}): bad=${st.bad}, frame=${subFrameAbs.map((v) => (v === null ? "-" : v.toExponential(2))).join(", ")}`);
+    }
+    subClosures[s.key] = {
+      pixels: st.pixels,
+      badChannels: st.bad,
+      negChannels: st.neg,
+      frameAbsResidual: subFrameAbs.map((v) => (v === null ? null : +v.toExponential(3)))
+    };
+  }
   const frameFail = frameAbs.some((v) => v !== null && v > frameTol);
   if (frameFail) reasons.push(`frame |residual| / total = ${frameAbs.map((v) => (v === null ? "-" : v.toExponential(2))).join(", ")} > ${frameTol}`);
-  const status = nonFinite || localSpecNegative || ambientFillBad
+  const status = nonFinite || localSpecNegative || ambientFillBad || subClosureInvalid
     ? "INVALID"
-    : badFraction > maxBadFraction || frameFail || localSubBadFraction > maxBadFraction || localSubFrameFail
+    : badFraction > maxBadFraction || frameFail || localSubBadFraction > maxBadFraction || localSubFrameFail || subClosureFail
       ? "FAIL"
       : "PASS";
   return {
@@ -146,6 +205,7 @@ export function judgeClosure(planes, n, { relTol = PIXEL_REL_TOL, absTol = PIXEL
     frameSignedResidual: frameSigned.map((v) => (v === null ? null : +v.toExponential(3))),
     frameAbsResidual: frameAbs.map((v) => (v === null ? null : +v.toExponential(3))),
     ...(hasRgbLocalSplit ? { localSubFrameAbsResidual: localSubFrameAbs.map((v) => (v === null ? null : +v.toExponential(3))) } : {}),
+    ...(subSplits.length ? { subClosures } : {}),
     reasons
   };
 }

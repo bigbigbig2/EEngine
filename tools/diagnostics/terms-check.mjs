@@ -7,7 +7,7 @@ import { daemonRpc } from "../ecp/client.mjs";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession } from "./browser/session.mjs";
-import { CLOSURE_TERMS, LOCAL_SUB_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
+import { CLOSURE_TERMS, LOCAL_SUB_TERMS, USGRF_SUB_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
 import { withBudget } from "./lib/l1-budget.mjs";
 import {
   DEFAULT_COLD_AUDIT_EVERY,
@@ -25,7 +25,7 @@ import { combine, exitCodeFor } from "./verdict.mjs";
 
 export const TERMS_CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
-const CHANNELS = [...CLOSURE_TERMS, "term_total", ...LOCAL_SUB_TERMS];
+const CHANNELS = [...CLOSURE_TERMS, "term_total", ...LOCAL_SUB_TERMS, ...USGRF_SUB_TERMS];
 
 export function parseTermsArgs(argv) {
   const o = { views: ["cornell", "specular", "alcove"], out: null, settle: 120, viewTimeoutMs: 90_000, warm: false, auditEvery: DEFAULT_COLD_AUDIT_EVERY, ledger: null };
