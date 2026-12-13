@@ -181,7 +181,8 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     // Split readback into 3 bounded batches so base64 payloads never stall the CDP pipe at 1080p.
     const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch)];
     const ch = await captureChannels(session, names, { float32: false });
-    Object.assign(ch, await captureChannels(session, ["term_sun_diff", "term_local_diff", "sssr_raw"], { float32: false }));
+    Object.assign(ch, await captureChannels(session, ["term_sun_diff", "term_sun_spec", "term_local_diff", "sssr_raw"], { float32: false }));
+    Object.assign(ch, await captureChannels(session, ["term_env_diff", "term_gi_diff", "term_env_spec", "term_gi_spec"], { float32: false }));
     if (f === 0) {
       Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "gi_sky_vis", "albedo", "roughness_metallic", "ao"], { float32: false }));
       names.push("depth_linear", "albedo");
@@ -232,6 +233,12 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     for (const [key, name] of TERMS) addRgb(key, ch[name]);
     addRgb("localDiff", ch.term_local_diff);
     addRgb("sssrRaw", ch.sssr_raw);
+    addRgb("sunDiff", ch.term_sun_diff);
+    addRgb("sunSpec", ch.term_sun_spec);
+    addRgb("envDiff", ch.term_env_diff);
+    addRgb("giDiff", ch.term_gi_diff);
+    addRgb("envSpec", ch.term_env_spec);
+    addRgb("giSpec", ch.term_gi_spec);
     addLuma("sunDiffLum", ch.term_sun_diff);
 
     const a = pick(ch.term_emit, [3]);
@@ -246,10 +253,14 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   writeFileSync(join(dir, "engine.attributed.u8"), Buffer.from(attributed.buffer));
 
   const terms = Object.fromEntries(TERMS.map(([k]) => [k, meanLum(sums[k], 3, attributed)]));
-  const sunDiff = scalarSums.sunDiffLum ? meanLum(scalarSums.sunDiffLum, 1, attributed) : null;
-  const sunSpec = sunDiff !== null ? Math.max(0, terms.sun - sunDiff) : null;
+  const sunDiff = sums.sunDiff ? meanLum(sums.sunDiff, 3, attributed) : (scalarSums.sunDiffLum ? meanLum(scalarSums.sunDiffLum, 1, attributed) : null);
+  const sunSpec = sums.sunSpec ? meanLum(sums.sunSpec, 3, attributed) : (sunDiff !== null ? Math.max(0, terms.sun - sunDiff) : null);
   const localDiff = sums.localDiff ? meanLum(sums.localDiff, 3, attributed) : null;
   const localSpec = localDiff !== null ? Math.max(0, terms.local - localDiff) : null;
+  const envDiff = sums.envDiff ? meanLum(sums.envDiff, 3, attributed) : null;
+  const giDiff = sums.giDiff ? meanLum(sums.giDiff, 3, attributed) : null;
+  const envSpec = sums.envSpec ? meanLum(sums.envSpec, 3, attributed) : null;
+  const giSpec = sums.giSpec ? meanLum(sums.giSpec, 3, attributed) : null;
   const sssrRaw = sums.sssrRaw ? meanLum(sums.sssrRaw, 3, attributed) : null;
   const all = meanLum(sums.all, 3, attributed);
   const display = meanLum(sums.display, 3, attributed);
@@ -270,7 +281,11 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
       localDiffuse: localDiff,
       localSpecular: localSpec,
       diffInd: terms.diffInd,
+      diffEnvDirect: envDiff,
+      diffMultiBounce: giDiff,
       specInd: terms.specInd,
+      specEnvDirect: envSpec,
+      specMultiBounce: giSpec,
       sssrRaw
     },
     all,

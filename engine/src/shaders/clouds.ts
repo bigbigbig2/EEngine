@@ -867,11 +867,17 @@ fn cloud_sample_light_grid(
     if (edge_fade <= 0.0) {
       return lg;
     }
-    let far_tau = select(0.5, cloud_bsm_macro_tau_fast(world_m), !light_env.use_moon);
+    var far_tau = 0.5;
+    if (!light_env.use_moon) {
+      far_tau = cloud_bsm_macro_tau_fast(world_m);
+    }
     let far_env = cloud_sample_ambient_light(h_clamped, light_env.sky_irr_hemi) + cloud_eval_lightning(planet_m);
     return mix(lg, vec4f(far_env, far_tau), edge_fade);
   }
-  let far_tau = select(0.5, cloud_bsm_macro_tau_fast(world_m), !light_env.use_moon);
+  var far_tau = 0.5;
+  if (!light_env.use_moon) {
+    far_tau = cloud_bsm_macro_tau_fast(world_m);
+  }
   let far_env = cloud_sample_ambient_light(h_clamped, light_env.sky_irr_hemi) + cloud_eval_lightning(planet_m);
   return vec4f(far_env, far_tau);
 }
@@ -948,6 +954,7 @@ fn cloud_march_ray(
   let phases = cloud_sample_participating_media_phase(cos_theta, clamp(p.lighting.z, 0.25, 0.92));
   let ms_scat = clamp(p.wind_shear.w, 0.0, 0.82);
   let ms_ext = clamp(p.lighting.w, 0.15, 0.85);
+  let media = cloud_sample_participating_media(ms_scat, ms_ext, vec3f(1.0));
   let base_albedo = clamp(1.0 - p.irradiance_absorption.w, 0.5, 0.99);
 
   var accum_l = vec3f(0.0);
@@ -1023,7 +1030,6 @@ fn cloud_march_ray(
 
           // USGRF Pillar 1: 1-tap hardware-trilinear view-independent Cloud Light Grid (replaces 4-6 step
           // sun shadow march + ground-bounce loop while keeping sharp 3D density boundaries + real-time HG-Draine).
-          let media = cloud_sample_participating_media(ms_scat, ms_ext, vec3f(1.0));
           let lg = cloud_sample_light_grid(pos_planet, fine_s.height_frac, light_env);
           let tau_sun = max(lg.a, 0.0);
 

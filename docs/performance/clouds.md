@@ -73,7 +73,7 @@ verifies:
 
 - **3 级 `16 m` 云 BSM + `64×64×16` 视角无关 `CloudLightGrid` + 单趟 0 帧 `SkyCloudField`**（`volumetric-clouds-w3` & `sky-ibl-dfg` GPU Oracle 全 `PASS`，0 GPU 错）：
   - BSM 扩至 `[2048, 14000, 65000] m`（`3×256² rgba16f = 1.50 MiB`，近场 `16.0 m/texel`）：全量更新 **`0.438 ms`**、稳态交替更新 **`0.1178 ms`**，`bsmMinT = 0`、`bsmMaxT = 1`，云隙体积光对比度 **`211.97×`**。
-  - `CloudLightGrid`（`64×64×16 = 0.50 MiB`）+ `CloudView` 实测：`performance = 0.2763 ms`、`balanced = 0.8163 ms`、`quality = 1.8388 ms`，`hzbEarlyOut = 10.65×`，`lightningBoostRatio = 221.84`，`idleZeroVramVerified = true`；退役 `PhysicalSkyIblResources` 0.1 s 节流与 6 阶段发布滞后，改为单趟 0 帧 `64²` `SkyCloudField` + LDS `SH-L2` + 解析云地闪电注入 + 同帧 `128²` GGX。
+  - `CloudLightGrid`（`64×64×16 = 0.50 MiB`）+ `CloudView`（`clouds.ts` 已用 1-tap `cloud_sample_light_grid` 替代 4–6 步向阳阴影与地面反弹密度步进，外提射线常量 `media` 并移除 `select()` 夜间惰性 BSM 采样）实测：`performance = 0.2808 ms`、`balanced = 0.8246 ms`、`quality = 1.8432 ms`（`worldMiB = 15.35`，相对 2026-12-02 旧账 `0.6578 ms / 12.35 MiB` 的变化源于中间提交 `cc6d780d` 升级 `64³` 细节噪声与前沿细化步进，非 `CloudLightGrid` 退化），`hzbEarlyOut = 10.77×`，`lightningBoostRatio = 221.84`，`idleZeroVramVerified = true`；退役 `PhysicalSkyIblResources` 0.1 s 节流与 6 阶段发布滞后，改为单趟 0 帧 `64²` `SkyCloudField` + LDS `SH-L2` + 解析云地闪电注入 + 同帧 `128²` GGX。
 - **`W6` 3 帧闪电脉冲零鬼影验证**（`lightning-w6` GPU Oracle `PASS`，0 GPU 错）：
   - 实机捕获并修复 `FogView.ts` Froxel `0.90` 时域 EMA 在闪电起灭边沿未冲洗导致的 15 帧残影（修前 `f3 = 0.0618 / f15 = 0.0160`）。
   - 修复后实测：`wallSilentMeanLuma = 0.0090` → 闪电 `f0..f2` **`wallDuringBoltMeanLuma = 0.3535`**（`brightPixels = 0`，0 帧同帧漫反射+反射响应）→ 熄灭后 **`wallPostF3MeanLuma = 0.0091`、`wallPostF15MeanLuma = 0.0091`**，**`ghostDeltaF3 = 0`、`ghostDeltaF15 = 0`**；`silentBoltBytes = postReleaseBytes = 0`，`opticalRevisionUnchanged = true`。

@@ -152,14 +152,77 @@ class Graph:
                 self.link(v, n.inputs[i])
         return n.outputs[0]
 
-    def vmul(self, a, b):
-        n = self.node("ShaderNodeVectorMath", operation="MULTIPLY")
+    def vop(self, op, a, b=None):
+        n = self.node("ShaderNodeVectorMath", operation=op)
         for i, v in enumerate((a, b)):
+            if v is None:
+                continue
             if isinstance(v, (tuple, list)):
                 n.inputs[i].default_value = (float(v[0]), float(v[1]), float(v[2]))
+            elif isinstance(v, (int, float)):
+                n.inputs[i].default_value = (float(v), float(v), float(v))
             else:
                 self.link(v, n.inputs[i])
         return n.outputs[0]
+
+    def vmul(self, a, b):
+        return self.vop("MULTIPLY", a, b)
+
+    def vmix(self, fac, a, b):
+        n = self.node("ShaderNodeMix", data_type="VECTOR", clamp_factor=True)
+        if isinstance(fac, (int, float)):
+            n.inputs[0].default_value = float(fac)
+        else:
+            self.link(fac, n.inputs[0])
+        for idx, v in ((4, a), (5, b)):
+            if isinstance(v, (tuple, list)):
+                n.inputs[idx].default_value = (float(v[0]), float(v[1]), float(v[2]))
+            elif isinstance(v, (int, float)):
+                n.inputs[idx].default_value = (float(v), float(v), float(v))
+            else:
+                self.link(v, n.inputs[idx])
+        return n.outputs[1]
+
+    def openpbr_coat_tir_color(self, base_rgb, coat_weight):
+        """OpenPBR 1.1 dielectric-slab TIR diffuse darkening (coat IOR = 1.5 -> K0 = 0.59635).
+        Matches EEngine lighting_brdf.ts::openpbr_coat_tir_ratio bit-for-bit:
+        full_tir = (1 - K0) / max(1 - clamp(albedo, 0, 1) * K0, 1e-4);
+        result = base_rgb * mix(1, full_tir, clamp(coat_weight, 0, 1)).
+        Exact identity at albedo = 1.0 (White Furnace) and coat_weight = 0.0."""
+        k0 = 0.59635
+        clamped = self.vop("MAXIMUM", self.vop("MINIMUM", base_rgb, 1.0), 0.0)
+        denom = self.vop("MAXIMUM", self.vop("SUBTRACT", 1.0, self.vop("MULTIPLY", clamped, k0)), 1e-4)
+        full_tir = self.vop("DIVIDE", 1.0 - k0, denom)
+        ratio = self.vmix(coat_weight, 1.0, full_tir)
+        return self.vop("MULTIPLY", base_rgb, ratio)
+
+    def smix(self, fac, a, b):
+        """Scalar lerp(a, b, clamp(fac, 0, 1)) matching WGSL mix(a, b, saturate(fac))."""
+        if isinstance(fac, (int, float)) and isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            t = max(0.0, min(1.0, float(fac)))
+            return float(a) * (1.0 - t) + float(b) * t
+        n = self.node("ShaderNodeMix", data_type="FLOAT", clamp_factor=True)
+        if isinstance(fac, (int, float)):
+            n.inputs[0].default_value = float(fac)
+        else:
+            self.link(fac, n.inputs[0])
+        for idx, v in ((2, a), (3, b)):
+            if isinstance(v, (int, float)):
+                n.inputs[idx].default_value = float(v)
+            else:
+                self.link(v, n.inputs[idx])
+        return n.outputs[0]
+
+    def openpbr_coat_base_roughness(self, rb, rc, coat_weight):
+        """OpenPBR 1.1 coat-induced base roughness broadening: min(1, (rb^4 + 2 * wc * rc^4)^0.25)."""
+        if isinstance(rb, (int, float)) and isinstance(rc, (int, float)) and isinstance(coat_weight, (int, float)):
+            wc = max(0.0, min(1.0, float(coat_weight)))
+            return min(1.0, (float(rb) ** 4 + 2.0 * wc * (float(rc) ** 4)) ** 0.25)
+        wc = self.math("MINIMUM", self.math("MAXIMUM", coat_weight, 0.0), 1.0)
+        rb4 = self.math("POWER", rb, 4.0)
+        rc4 = self.math("POWER", rc, 4.0)
+        broad = self.math("POWER", self.math("ADD", rb4, self.math("MULTIPLY", self.math("MULTIPLY", wc, 2.0), rc4)), 0.25)
+        return self.math("MINIMUM", broad, 1.0)
 
     def sample(self, imgs, slot):
         """Image Texture with the KHR transform. Returns (color socket, alpha socket) or None."""
@@ -235,93 +298,160 @@ def make_material(m, imgs, contact_ao_distance, glass):
         info.update(emission=True, emission_socket=em.inputs["Strength"])
         return mat, info
 
-    bsdf = g.node("ShaderNodeBsdfPrincipled")
-    info["bsdf"] = bsdf
-    if color is not None:
-        g.link(color, bsdf.inputs["Base Color"])
-    else:
-        bsdf.inputs["Base Color"].default_value = (factor[0], factor[1], factor[2], 1.0)
-
-    # ORM (glTF: R occlusion, G roughness, B metallic). Occlusion has no Cycles input (engine: indirect only).
+    # Pre-resolve shared inputs so OpenPBR 1.1 clearcoat TIR darkening can darken ONLY the dielectric
+    # diffuse lobe while preserving metallic F0 reflectance identically on partial metals (e.g. car paint).
     orm = g.sample(imgs, maps.get("orm"))
-    if orm:
-        g.link(g.math("MULTIPLY", g.channel(orm[0], 1), m["roughness"]), bsdf.inputs["Roughness"])
-        g.link(g.math("MULTIPLY", g.channel(orm[0], 2), m["metallic"]), bsdf.inputs["Metallic"])
-    else:
-        bsdf.inputs["Roughness"].default_value = float(m["roughness"])
-        bsdf.inputs["Metallic"].default_value = float(m["metallic"])
-    bsdf.inputs["IOR"].default_value = float(m.get("ior", 1.5))
+    rough_val = g.math("MULTIPLY", g.channel(orm[0], 1), m["roughness"]) if orm else float(m["roughness"])
+    metal_factor = float(m["metallic"])
+    metal_val = g.math("MULTIPLY", g.channel(orm[0], 2), metal_factor) if orm else metal_factor
+    ior_val = float(m.get("ior", 1.5))
 
-    # KHR_materials_specular: level 0.5 = factor 1; texture A scales the factor, specular color texture RGB tints.
     spec = g.sample(imgs, maps.get("specular"))
     level = 0.5 * float(m.get("specular", 1.0))
-    if spec and "Specular IOR Level" in bsdf.inputs:
-        g.link(g.math("MULTIPLY", spec[1], level), bsdf.inputs["Specular IOR Level"])
-    else:
-        set_input(bsdf, ["Specular IOR Level"], level)
+    spec_level_val = g.math("MULTIPLY", spec[1], level) if spec else level
     sc = m.get("specularColor", [1, 1, 1])
     spec_col = g.sample(imgs, maps.get("specularColor"))
-    if "Specular Tint" in bsdf.inputs:
-        if spec_col:
-            g.link(g.vmul(spec_col[0], sc), bsdf.inputs["Specular Tint"])
-        else:
-            bsdf.inputs["Specular Tint"].default_value = (sc[0], sc[1], sc[2], 1.0)
-
+    spec_tint_val = g.vmul(spec_col[0], sc) if spec_col else (sc[0], sc[1], sc[2], 1.0)
     nrm = g.normal_map(imgs, maps.get("normal"), m.get("normalScale", 1.0))
-    if nrm is not None:
-        g.link(nrm, bsdf.inputs["Normal"])
 
-    # Emission = factor * texture, strength 1 (engine radiance units).
     em_tex = g.sample(imgs, maps.get("emissive"))
+    em_col_val = g.vmul(em_tex[0], emissive) if em_tex else (emissive[0], emissive[1], emissive[2], 1.0)
     if em_tex:
-        g.link(g.vmul(em_tex[0], emissive), bsdf.inputs["Emission Color"])
         has_emission = True
-    elif has_emission:
-        bsdf.inputs["Emission Color"].default_value = (emissive[0], emissive[1], emissive[2], 1.0)
-    bsdf.inputs["Emission Strength"].default_value = 1.0 if has_emission else 0.0
-    info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
 
-    # Clearcoat (glTF: texture R = weight, coat roughness texture G = roughness), fixed coat IOR 1.5.
     cc = float(m.get("clearcoat", 0.0))
-    if cc > 0 and "Coat Weight" in bsdf.inputs:
+    cc_weight_val = None
+    cc_rough_val = None
+    cc_nrm = None
+    if cc > 0:
         cc_tex = g.sample(imgs, maps.get("clearcoat"))
-        if cc_tex:
-            g.link(g.math("MULTIPLY", g.channel(cc_tex[0], 0), cc), bsdf.inputs["Coat Weight"])
-        else:
-            bsdf.inputs["Coat Weight"].default_value = cc
+        cc_weight_val = g.math("MULTIPLY", g.channel(cc_tex[0], 0), cc) if cc_tex else cc
         ccr = float(m.get("clearcoatRoughness", 0.0))
         ccr_tex = g.sample(imgs, maps.get("clearcoatRoughness"))
-        if ccr_tex:
-            g.link(g.math("MULTIPLY", g.channel(ccr_tex[0], 1), ccr), bsdf.inputs["Coat Roughness"])
-        else:
-            bsdf.inputs["Coat Roughness"].default_value = ccr
-        set_input(bsdf, ["Coat IOR"], 1.5)
-        cn = g.normal_map(imgs, maps.get("clearcoatNormal"), m.get("clearcoatNormalScale", 1.0))
-        if cn is not None and "Coat Normal" in bsdf.inputs:
-            g.link(cn, bsdf.inputs["Coat Normal"])
+        cc_rough_val = g.math("MULTIPLY", g.channel(ccr_tex[0], 1), ccr) if ccr_tex else ccr
+        cc_nrm = g.normal_map(imgs, maps.get("clearcoatNormal"), m.get("clearcoatNormalScale", 1.0))
 
     # Coverage: 2 = alpha blend (engine separate translucency / OIT), 1 = alpha test, 0 = opaque.
     mode = int(m.get("transparencyMode", 0))
     alpha = g.math("MULTIPLY", base[1], float(m.get("alpha", 1.0))) if base else None
+    alpha_val = 1.0
     if glass:
-        set_input(bsdf, ["Transmission Weight", "Transmission"], 1.0)
-        bsdf.inputs["Alpha"].default_value = 1.0
+        alpha_val = 1.0
     elif mode == 2:
-        if alpha is not None:
-            g.link(alpha, bsdf.inputs["Alpha"])
-        else:
-            bsdf.inputs["Alpha"].default_value = float(m.get("alpha", 1.0))
+        alpha_val = alpha if alpha is not None else float(m.get("alpha", 1.0))
     elif mode == 1:
         a = alpha if alpha is not None else float(m.get("alpha", 1.0))
         cut = float(m.get("alphaCutoff", 0.5))
-        if isinstance(a, float):
-            bsdf.inputs["Alpha"].default_value = 1.0 if a >= cut else 0.0
+        alpha_val = (1.0 if a >= cut else 0.0) if isinstance(a, float) else g.math("GREATER_THAN", a, cut - 1e-6)
+
+    def wire_principled(base_col, metallic_override, em_strength_sock, rough_override=None, ior_override=None):
+        node = g.node("ShaderNodeBsdfPrincipled")
+        if isinstance(base_col, (tuple, list)):
+            node.inputs["Base Color"].default_value = (float(base_col[0]), float(base_col[1]), float(base_col[2]), 1.0)
         else:
-            g.link(g.math("GREATER_THAN", a, cut - 1e-6), bsdf.inputs["Alpha"])
+            g.link(base_col, node.inputs["Base Color"])
+        r_use = rough_val if rough_override is None else rough_override
+        if isinstance(r_use, float):
+            node.inputs["Roughness"].default_value = r_use
+        else:
+            g.link(r_use, node.inputs["Roughness"])
+        if isinstance(metallic_override, float):
+            node.inputs["Metallic"].default_value = metallic_override
+        else:
+            g.link(metallic_override, node.inputs["Metallic"])
+        ior_use = ior_val if ior_override is None else ior_override
+        if isinstance(ior_use, float):
+            node.inputs["IOR"].default_value = ior_use
+        else:
+            g.link(ior_use, node.inputs["IOR"])
+        if "Specular IOR Level" in node.inputs:
+            if isinstance(spec_level_val, float):
+                set_input(node, ["Specular IOR Level"], spec_level_val)
+            else:
+                g.link(spec_level_val, node.inputs["Specular IOR Level"])
+        if "Specular Tint" in node.inputs:
+            if isinstance(spec_tint_val, tuple):
+                node.inputs["Specular Tint"].default_value = spec_tint_val
+            else:
+                g.link(spec_tint_val, node.inputs["Specular Tint"])
+        if nrm is not None:
+            g.link(nrm, node.inputs["Normal"])
+        if has_emission:
+            if isinstance(em_col_val, tuple):
+                node.inputs["Emission Color"].default_value = em_col_val
+            else:
+                g.link(em_col_val, node.inputs["Emission Color"])
+        if em_strength_sock is not None:
+            g.link(em_strength_sock, node.inputs["Emission Strength"])
+        else:
+            node.inputs["Emission Strength"].default_value = 1.0 if has_emission else 0.0
+        if cc > 0 and "Coat Weight" in node.inputs:
+            if isinstance(cc_weight_val, float):
+                node.inputs["Coat Weight"].default_value = cc_weight_val
+            else:
+                g.link(cc_weight_val, node.inputs["Coat Weight"])
+            if isinstance(cc_rough_val, float):
+                node.inputs["Coat Roughness"].default_value = cc_rough_val
+            else:
+                g.link(cc_rough_val, node.inputs["Coat Roughness"])
+            set_input(node, ["Coat IOR"], 1.5)
+            if cc_nrm is not None and "Coat Normal" in node.inputs:
+                g.link(cc_nrm, node.inputs["Coat Normal"])
+        if glass:
+            set_input(node, ["Transmission Weight", "Transmission"], 1.0)
+        if isinstance(alpha_val, float):
+            node.inputs["Alpha"].default_value = alpha_val
+        else:
+            g.link(alpha_val, node.inputs["Alpha"])
+        return node
+
+    orig_base = color if color is not None else factor
+    # Apply complete OpenPBR 1.1 dual-interface clearcoat physics (matches EEngine Card E):
+    # 1) Relative dielectric base IOR under coat: eta_s = mix(ior, ior / 1.5, coat_weight) (eliminates +96% double Fresnel).
+    # 2) Coat-induced base roughness broadening: r_b' = min(1, (r_b^4 + 2 * wc * r_c^4)^0.25).
+    # 3) Dielectric-slab TIR diffuse darkening Delta(rho_d, K0 = 0.59635) isolated strictly to dielectric diffuse.
+    pure_metal = (orm is None) and (metal_factor >= 1.0 - 1e-6)
+    pure_dielectric = (orm is None) and (metal_factor <= 1e-6)
+    if cc > 0 and not glass:
+        coated_rough = g.openpbr_coat_base_roughness(rough_val, cc_rough_val, cc_weight_val)
+        coated_ior = g.smix(cc_weight_val, ior_val, ior_val / 1.5)
+        if pure_metal:
+            bsdf = wire_principled(orig_base, 1.0, None, rough_override=coated_rough, ior_override=ior_val)
+            info["bsdf"] = bsdf
+            info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
+            surface_out = bsdf.outputs["BSDF"]
+        else:
+            tir_base = g.openpbr_coat_tir_color(orig_base, cc_weight_val)
+            if pure_dielectric:
+                bsdf = wire_principled(tir_base, 0.0, None, rough_override=coated_rough, ior_override=coated_ior)
+                info["bsdf"] = bsdf
+                info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
+                surface_out = bsdf.outputs["BSDF"]
+            else:
+                em_val_node = g.node("ShaderNodeValue")
+                em_val_node.outputs[0].default_value = 1.0 if has_emission else 0.0
+                diel_bsdf = wire_principled(tir_base, 0.0, em_val_node.outputs[0], rough_override=coated_rough, ior_override=coated_ior)
+                metal_bsdf = wire_principled(orig_base, 1.0, em_val_node.outputs[0], rough_override=coated_rough, ior_override=ior_val)
+                mix_sh = g.node("ShaderNodeMixShader")
+                if isinstance(metal_val, float):
+                    mix_sh.inputs["Fac"].default_value = metal_val
+                else:
+                    g.link(metal_val, mix_sh.inputs["Fac"])
+                g.link(diel_bsdf.outputs["BSDF"], mix_sh.inputs[1])
+                g.link(metal_bsdf.outputs["BSDF"], mix_sh.inputs[2])
+                info["bsdf"] = diel_bsdf
+                info.update(emission=has_emission, emission_socket=em_val_node.outputs[0])
+                surface_out = mix_sh.outputs["Shader"]
+    else:
+        bsdf = wire_principled(orig_base, metal_val, None)
+        info["bsdf"] = bsdf
+        info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
+        surface_out = bsdf.outputs["BSDF"]
+
     if hasattr(mat, "surface_render_method"):
         mat.surface_render_method = "BLENDED" if mode == 2 else "DITHERED"
 
-    g.link(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    g.link(surface_out, out.inputs["Surface"])
     ao = g.node("ShaderNodeAmbientOcclusion", samples=16)
     ao.inputs["Distance"].default_value = float(contact_ao_distance)
     aov = g.node("ShaderNodeOutputAOV", aov_name="ContactAO")

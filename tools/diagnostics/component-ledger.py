@@ -164,8 +164,16 @@ def engine_terms(d, h, w):
     attributed = np.fromfile(os.path.join(d, "engine.attributed.u8"), dtype=np.uint8).reshape(h, w) > 0
 
     sub = {}
+    sun_diff_rgb_p = os.path.join(d, "engine.sunDiff.f32")
+    sun_spec_rgb_p = os.path.join(d, "engine.sunSpec.f32")
     sun_diff_p = os.path.join(d, "engine.sunDiffLum.f32")
-    if os.path.exists(sun_diff_p):
+    if os.path.exists(sun_diff_rgb_p):
+        sub["sunDiffuse"] = f32(sun_diff_rgb_p, (h, w, 3))
+        if os.path.exists(sun_spec_rgb_p):
+            sub["sunSpecular"] = f32(sun_spec_rgb_p, (h, w, 3))
+        else:
+            sub["sunSpecular"] = np.maximum(0.0, terms["sun"] - sub["sunDiffuse"])
+    elif os.path.exists(sun_diff_p):
         sd_lum = f32(sun_diff_p, (h, w))
         sun_lum = lum(terms["sun"])
         sub["sunDiffuseLum"] = sd_lum
@@ -175,6 +183,15 @@ def engine_terms(d, h, w):
         ld = f32(loc_diff_p, (h, w, 3))
         sub["localDiffuse"] = ld
         sub["localSpecular"] = np.maximum(0.0, terms["local"] - ld)
+    for key, fname in (
+        ("diffEnvDirect", "engine.envDiff.f32"),
+        ("diffMultiBounce", "engine.giDiff.f32"),
+        ("specEnvDirect", "engine.envSpec.f32"),
+        ("specMultiBounce", "engine.giSpec.f32"),
+    ):
+        p = os.path.join(d, fname)
+        if os.path.exists(p):
+            sub[key] = f32(p, (h, w, 3))
     sssr_p = os.path.join(d, "engine.sssrRaw.f32")
     if os.path.exists(sssr_p):
         raw_s = np.fromfile(sssr_p, dtype="<f4")
@@ -257,16 +274,16 @@ def compute_subterms(E, ES, CX, valid, ct):
     """Build 11-entry physical sub-term ledger reconciling Engine direct sub-terms + Cycles indirect/trans splits."""
     mean_l = lambda arr, m=valid: float(lum(arr)[m].mean()) if m.any() else 0.0
     eng_map = {
-        "sunDiffuse": mean_l(ES["sunDiffuseLum"]) if "sunDiffuseLum" in ES else None,
-        "sunSpecular": mean_l(ES["sunSpecularLum"]) if "sunSpecularLum" in ES else None,
+        "sunDiffuse": mean_l(ES["sunDiffuse"]) if "sunDiffuse" in ES else (mean_l(ES["sunDiffuseLum"]) if "sunDiffuseLum" in ES else None),
+        "sunSpecular": mean_l(ES["sunSpecular"]) if "sunSpecular" in ES else (mean_l(ES["sunSpecularLum"]) if "sunSpecularLum" in ES else None),
         "localDiffuse": mean_l(ES["localDiffuse"]) if "localDiffuse" in ES else None,
         "localSpecular": mean_l(ES["localSpecular"]) if "localSpecular" in ES else None,
         "emit": mean_l(E["emit"]),
-        # Engine shades 1-bounce sky and multi-bounce GI together in `diffInd` (and sky IBL + SSSR/world fallback in `specInd`).
-        "diffEnvDirect": None,
-        "diffMultiBounce": None,
-        "specEnvDirect": None,
-        "specMultiBounce": None,
+        # Card E USGRF Pillar 2: decoupled RGB 1-bounce SkyCloud (EnvDirect) vs multi-bounce local GI/reflections (MultiBounce).
+        "diffEnvDirect": mean_l(ES["diffEnvDirect"]) if "diffEnvDirect" in ES else None,
+        "diffMultiBounce": mean_l(ES["diffMultiBounce"]) if "diffMultiBounce" in ES else None,
+        "specEnvDirect": mean_l(ES["specEnvDirect"]) if "specEnvDirect" in ES else None,
+        "specMultiBounce": mean_l(ES["specMultiBounce"]) if "specMultiBounce" in ES else None,
         "transDirect": None,
         "transIndirect": None,
     }
