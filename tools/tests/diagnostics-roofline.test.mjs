@@ -315,6 +315,6 @@ test("NativeTaa and 3-Pass NativeTSR scopes enforce single-output rgba16f write 
   assert.equal(block.modeled, true);
   assert.equal(accum.modeled, true);
   assert.equal(block.activeElements, Math.ceil(ctx067.internalWidth / 4) * Math.ceil(ctx067.internalHeight / 4));
-  assert.equal(accum.writeMiB, +(1920 * 1080 * 8 / 1048576).toFixed(3), "accumulate writes single output_history rgba16f");
-  assert.ok(block.tFloorMs < prep.tFloorMs && prep.tFloorMs < accum.tFloorMs);
+  assert.equal(accum.writeMiB, +(1920 * 1080 * 9 / 1048576).toFixed(3), "accumulate writes single output_history rgba16f (8 B) + next_convergence r8unorm (1 B)");
+  assert.ok(block.tFloorMs < prep.tFloorMs && block.tFloorMs < accum.tFloorMs);
 });

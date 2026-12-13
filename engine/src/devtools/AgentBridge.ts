@@ -2818,6 +2818,29 @@ export class EngineAgentBridge {
   }
 
   private applyEffectsPatch(renderer: Renderer, args: Record<string, unknown>): Record<string, unknown> {
+    const before = {
+      ao: renderer.ambientOcclusionSettings.enabled,
+      aoMode: renderer.ambientOcclusionSettings.mode,
+      sssr: renderer.screenSpaceReflectionsSettings.enabled,
+      reflectionResolution: renderer.screenSpaceReflectionsSettings.reflectionResolution,
+      gi: renderer.globalIlluminationSettings.enabled,
+      shadows: renderer.shadowVisibilityEnabled,
+      bloom: renderer.bloom_enabled,
+      clouds: this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false,
+      precipitation: this.scene
+        ? this.scene.weather.enabled && this.scene.weather.snapshot().controls.precipitationEnabled
+        : false,
+      weather: this.scene ? this.scene.weather.enabled : false,
+      quality: renderer.quality_preset ?? null,
+      renderScale: renderer.internal_resolution_scale,
+      temporal: renderer.fsr3_enabled,
+      temporalJitter: renderer.temporal_jitter_enabled,
+      hzb: renderer.packed_visibility_hzb_enabled,
+      lateHzb: renderer.packed_visibility_current_hzb_late_recheck_enabled,
+      vsmBudget: renderer.vsmSettings.dirtyPageBudget,
+      sseThreshold: renderer.packed_visibility_sse_threshold,
+      peripherySseBoost: renderer.packed_visibility_periphery_sse_boost
+    };
     if (typeof args.ao === "boolean") {
       renderer.setAmbientOcclusionSettings({ enabled: args.ao });
     }
@@ -2909,7 +2932,30 @@ export class EngineAgentBridge {
     if (typeof args.peripherySseBoost === "number" && Number.isFinite(args.peripherySseBoost)) {
       renderer.packed_visibility_periphery_sse_boost = Math.max(0, args.peripherySseBoost);
     }
-    renderer.invalidateTemporalHistory();
+    const changed =
+      before.ao !== renderer.ambientOcclusionSettings.enabled ||
+      before.aoMode !== renderer.ambientOcclusionSettings.mode ||
+      before.sssr !== renderer.screenSpaceReflectionsSettings.enabled ||
+      before.reflectionResolution !== renderer.screenSpaceReflectionsSettings.reflectionResolution ||
+      before.gi !== renderer.globalIlluminationSettings.enabled ||
+      before.shadows !== renderer.shadowVisibilityEnabled ||
+      before.bloom !== renderer.bloom_enabled ||
+      before.clouds !== (this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false) ||
+      before.precipitation !==
+        (this.scene ? this.scene.weather.enabled && this.scene.weather.snapshot().controls.precipitationEnabled : false) ||
+      before.weather !== (this.scene ? this.scene.weather.enabled : false) ||
+      before.quality !== (renderer.quality_preset ?? null) ||
+      Math.abs(before.renderScale - renderer.internal_resolution_scale) > 1e-4 ||
+      before.temporal !== renderer.fsr3_enabled ||
+      before.temporalJitter !== renderer.temporal_jitter_enabled ||
+      before.hzb !== renderer.packed_visibility_hzb_enabled ||
+      before.lateHzb !== renderer.packed_visibility_current_hzb_late_recheck_enabled ||
+      before.vsmBudget !== renderer.vsmSettings.dirtyPageBudget ||
+      Math.abs(before.sseThreshold - renderer.packed_visibility_sse_threshold) > 1e-6 ||
+      Math.abs(before.peripherySseBoost - renderer.packed_visibility_periphery_sse_boost) > 1e-6;
+    if (changed) {
+      renderer.invalidateTemporalHistory();
+    }
     return {
       ao: renderer.ambientOcclusionSettings.enabled,
       sssr: renderer.screenSpaceReflectionsSettings.enabled,

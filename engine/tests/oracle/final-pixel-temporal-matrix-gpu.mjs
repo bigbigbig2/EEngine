@@ -1604,6 +1604,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
           jitter,
           reset,
           inlineClassify: true,
+          hasPreviousDepth: frame > 0 && !reset,
         }
       );
     } else {

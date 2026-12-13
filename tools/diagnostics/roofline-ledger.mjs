@@ -377,11 +377,13 @@ async function main() {
         const resolved = await adapter.setPose(session, pose);
         await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
         await adapter.step(session, args.settle);
+        const frameGraphBeforeSteady = await session.ecp("arch", "audit_framegraph", {});
         const capture = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
         const frameGraph = await session.ecp("arch", "audit_framegraph", {});
         const roofline = evaluateSteadyRoofline({
           capture,
           frameGraph,
+          frameGraphBeforeSteady,
           gpuProfile: gpu,
           viewport,
           renderScale: args.renderScale,

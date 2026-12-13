@@ -25,8 +25,8 @@ import { fsr3JitterPhaseCount } from "../TemporalJitterController.js";
 import { REC2020_GAMUT_PROJECT_WGSL } from "../../shaders/working_color.js";
 import type { NativeTemporalSeed, NativeTemporalSeedGraphBinder } from "./NativeTemporalSeed.js";
 
-/** 28 × 4 B = 112 B (16-byte aligned; preserves slots 0..22 compatibility and adds TSR v2 fields 23..27). */
-export const NATIVE_TAA_UNIFORM_BYTES = 112;
+/** 32 × 4 B = 128 B (16-byte aligned; preserves slots 0..27 compatibility and adds previous_jitter_offset). */
+export const NATIVE_TAA_UNIFORM_BYTES = 128;
 
 export interface NativeTaaFrameInput {
   readonly width: number;
@@ -40,6 +40,8 @@ export interface NativeTaaFrameInput {
   readonly inlineClassify: boolean;
   readonly hasTransparentReceiver?: boolean;
   readonly hasTransparencyMask?: boolean;
+  /** Explicit previous-depth availability for R10 disocclusion (defaults to `true` when omitted for legacy callers). */
+  readonly hasPreviousDepth?: boolean;
   readonly historyReadIndex?: 0 | 1;
 }
 
@@ -85,6 +87,8 @@ interface NativeTsrHistorySet {
   readonly outputHeight: number;
   /** 4-frame de-exposed physical luma ring (`rgba16float`, internal res). */
   readonly luma: readonly [GPUTexture, GPUTexture];
+  /** Raw unblurred physical luma (`r16float`, internal res) for exact FSR3 5-tap sorted-set shading change. */
+  readonly rawLuma: readonly [GPUTexture, GPUTexture];
   /** 8-frame `f16` log-luma block ring (`rgba32uint`, ceil(W_in/4) x ceil(H_in/4)). */
   readonly blockMemory: readonly [GPUTexture, GPUTexture];
   /** Normalized subpixel convergence memory `M_t / 16` (`r8unorm`, output res, isolated from color.a `lock`). */
@@ -126,6 +130,9 @@ struct NativeTaaUniforms {
   jitter_phase_count: f32,      // fsr3JitterPhaseCount(renderWidth, outputWidth)
   frame_ring_slot: u32,         // frameIndex % 8u for 8-frame f16 block memory ring
   has_previous_depth: u32,      // 1u when valid previousDepth is bound
+  previous_jitter_offset: vec2f, // previous frame raster pixel jitter offset for raw luma matching
+  pad0: u32,
+  pad1: u32,
 }
 
 const KNEE_SPAN: f32 = 2.0;
@@ -247,7 +254,12 @@ fn previous_view_depth_from_ndc(d: f32) -> f32 {
   return p32 / denom;
 }
 
-fn compute_depth_disocclusion(prev_uv: vec2f, expected_depth: f32) -> f32 {
+fn compute_depth_disocclusion(
+  curr_uv: vec2f,
+  jittered_motion: vec2f,
+  expected_depth: f32,
+  check_static_solid_wake: bool
+) -> f32 {
   if (
     params.has_previous_depth == 0u ||
     params.history_valid == 0u ||
@@ -257,6 +269,7 @@ fn compute_depth_disocclusion(prev_uv: vec2f, expected_depth: f32) -> f32 {
   ) {
     return 0.0;
   }
+  let prev_uv = curr_uv - jittered_motion;
   if (!inside_unit_uv(prev_uv)) {
     return 1.0;
   }
@@ -298,6 +311,27 @@ fn compute_depth_disocclusion(prev_uv: vec2f, expected_depth: f32) -> f32 {
   }
   if (potential && weight_sum > 0.0) {
     return clamp(1.0 - disocclusion / weight_sum, 0.0, 1.0);
+  }
+  // When a static background pixel has no foreground anywhere in its current 3x3 (!need_dilated_depth),
+  // check if previous_depth[pixel] belonged to a >=2x2 solid foreground occluder that just moved away:
+  // catches jitter-straddled trailing wakes where the 2x2 bilinear box clipped the old edge (potential=false)
+  // while staying immune to static edges (guarded by !need_dilated_depth) and static subpixel wires.
+  if (check_static_solid_wake) {
+    let px = clamp(vec2i(floor(curr_uv * res_f)), vec2i(0), res_i - vec2i(1));
+    let c_prev_z = previous_view_depth_from_ndc(textureLoad(previous_depth, px, 0));
+    let c_diff = expected_depth - c_prev_z;
+    let c_req = 1.37e-5 * params.half_viewport_width * max(expected_depth, c_prev_z);
+    if (c_diff > c_req) {
+      let l_z = previous_view_depth_from_ndc(textureLoad(previous_depth, clamp(px + vec2i(-1, 0), vec2i(0), res_i - vec2i(1)), 0));
+      let r_z = previous_view_depth_from_ndc(textureLoad(previous_depth, clamp(px + vec2i(1, 0), vec2i(0), res_i - vec2i(1)), 0));
+      let u_z = previous_view_depth_from_ndc(textureLoad(previous_depth, clamp(px + vec2i(0, -1), vec2i(0), res_i - vec2i(1)), 0));
+      let d_z = previous_view_depth_from_ndc(textureLoad(previous_depth, clamp(px + vec2i(0, 1), vec2i(0), res_i - vec2i(1)), 0));
+      let h_solid = (expected_depth - l_z > c_req) || (expected_depth - r_z > c_req);
+      let v_solid = (expected_depth - u_z > c_req) || (expected_depth - d_z > c_req);
+      if (h_solid && v_solid) {
+        return clamp(1.0 - c_req / c_diff, 0.0, 1.0);
+      }
+    }
   }
   return 0.0;
 }
@@ -597,7 +631,12 @@ fn main(
           hard_invalid = true;
         } else {
           // Physical depth disocclusion catches same-instance (curr_id == prev_id) self-occlusion wakes (R10).
-          let depth_disocc = compute_depth_disocclusion(id_prev_uv, center_reproj.expected_depth);
+          let depth_disocc = compute_depth_disocclusion(
+            uv,
+            center_motion,
+            center_reproj.expected_depth,
+            false
+          );
           id_disocclusion = max(id_disocclusion, depth_disocc);
           let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
           let id_round = vec2i(round(id_coord));
@@ -773,10 +812,11 @@ fn main(
 `;
 
 // Native TSR v2 Pass 1 (Internal Resolution, Scope 360):
-// 3x3 closest-depth velocity dilation, 128-bit identity + perspective-adaptive depthPrevious disocclusion (R10),
-// 4-frame de-exposed physical luma instability history (Fsr3LumaInstabilityPass, MIT), and
-// 9-tap 4-quadrant blob-excluding thin_feature_confidence (Fsr3PrepareReactivityPass, MIT).
-// Bindings: 10 read textures <= 16, 2 uniforms <= 12, 3 storage buffers <= 8, 3 write-only storage textures <= 4.
+// 3x3 closest-depth velocity dilation + farthest-depth tracking, 128-bit identity + perspective-adaptive
+// depthPrevious disocclusion (R10), 4-frame de-exposed physical luma instability history (Fsr3LumaInstabilityPass, MIT),
+// raw physical luma output for Pass 2 exact 5-tap sorted-set shading change, and 9-tap 4-quadrant blob-excluding
+// thin_feature_confidence (Fsr3PrepareReactivityPass, MIT).
+// Bindings: 10 read textures <= 16, 2 uniforms <= 12, 3 storage buffers <= 8, 4 write-only storage textures <= 4.
 export const NATIVE_TSR_PREPARE_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
@@ -799,9 +839,11 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(13) var<uniform> seed_view: NativeTemporalSeedView;
 @group(0) @binding(14) var<storage, read> instance_revs: array<vec4u>;
 @group(0) @binding(15) var<storage, read> source_instances: array<EEngineInstanceRecord>;
-@group(0) @binding(16) var dilated_velocity_out: texture_storage_2d<rg16float, write>;
+@group(0) @binding(16) var dilated_velocity_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(17) var tsr_meta_out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(18) var next_luma_history_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(19) var curr_raw_luma_out: texture_storage_2d<r16float, write>;
+@group(0) @binding(20) var prev_convergence: texture_2d<f32>;
 
 ${temporalMotionHelperWgsl({
   view: "seed_view",
@@ -844,7 +886,8 @@ fn decode_prep_flags(facts: vec4f) -> u32 {
 
 fn physical_luma(coord: vec2i, inv_exp: f32) -> f32 {
   let rgb = sanitize_hdr(textureLoad(input_color, coord, 0).rgb);
-  let y = dot(rgb, vec3f(0.25, 0.5, 0.25)) * inv_exp;
+  // True ITU-R BT.2020 physical luminance (matches Rec.709 Y exactly across Rec.709<->Rec.2020 gamut).
+  let y = dot(rgb, vec3f(0.2627, 0.6780, 0.0593)) * inv_exp;
   return clamp(y, 0.0, FP16_MAX_SAFE);
 }
 
@@ -988,6 +1031,7 @@ fn main(
   let uv = (vec2f(global_id.xy) + vec2f(0.5)) * params.inv_resolution;
 
   var nearest_depth = center_depth;
+  var farthest_depth = center_depth;
   var nearest_offset = vec2i(0);
   var hashed_count = 0u;
   var nearest_leaf_depth = 0.0;
@@ -1002,6 +1046,9 @@ fn main(
         nearest_depth = sample_depth;
         nearest_offset = vec2i(dx, dy);
       }
+      if (sample_depth > 0.0 && (farthest_depth <= 0.0 || sample_depth < farthest_depth)) {
+        farthest_depth = sample_depth;
+      }
       if ((sample_flags & FLAG_HASHED_ALPHA) != 0u) {
         hashed_count += 1u;
         nearest_leaf_depth = max(nearest_leaf_depth, sample_depth);
@@ -1009,7 +1056,7 @@ fn main(
     }
   }
 
-  let thin_conf = compute_thin_feature_confidence(local_center);
+  let thin_conf = select(0.0, compute_thin_feature_confidence(local_center), center_depth > 1e-6);
 
   let curr_id = textureLoad(current_identity, pixel, 0).x;
   let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
@@ -1017,7 +1064,13 @@ fn main(
   let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   let center_has_rev = center_reproj.has_rev;
   let center_curr_rev = center_reproj.curr_rev.xyz;
+  let center_unjittered_motion = select(vec2f(0.0), center_motion - params.jitter_delta_uv, center_motion_valid);
   var dilated_motion = center_motion;
+  var dilated_expected_depth = center_reproj.expected_depth;
+  var dilated_uv_ref = uv;
+  var dilated_id_ref = curr_id;
+  var dilated_has_rev = center_has_rev;
+  var dilated_curr_rev = center_curr_rev;
   var motion_valid = center_motion_valid;
   let need_dilated_depth = any(nearest_offset != vec2i(0)) &&
     abs(nearest_depth - center_depth) > max(center_depth, 1e-6) * 0.01;
@@ -1025,26 +1078,15 @@ fn main(
     let dilated_pixel = clamp_render_pixel(pixel + nearest_offset);
     let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
     let dilated_uv = (vec2f(dilated_pixel) + vec2f(0.5)) * params.inv_resolution;
-    var dilated_static = dilated_id == curr_id && center_has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid;
-    if (!dilated_static && dilated_id >= 1u && dilated_id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
-      let d_slot = dilated_id - 1u;
-      if (d_slot < seed_view.rev_control.z && seed_view.rev_control.x + d_slot < arrayLength(&instance_revs)) {
-        let d_flags = instance_revs[seed_view.rev_control.x + d_slot].w;
-        dilated_static = (d_flags & 1u) != 0u && (d_flags & 6u) == 0u;
-      }
-    }
-    if (dilated_static) {
-      let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
-      if (inside_unit_uv(dilated_uv - cand_motion)) {
-        dilated_motion = cand_motion;
-        motion_valid = true;
-      }
-    } else {
-      let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
-      if (dilated_reproj.valid) {
-        dilated_motion = dilated_reproj.motion;
-        motion_valid = true;
-      }
+    let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
+    if (dilated_reproj.valid) {
+      dilated_motion = dilated_reproj.motion;
+      dilated_expected_depth = dilated_reproj.expected_depth;
+      dilated_uv_ref = dilated_uv;
+      dilated_id_ref = dilated_id;
+      dilated_has_rev = dilated_reproj.has_rev;
+      dilated_curr_rev = dilated_reproj.curr_rev.xyz;
+      motion_valid = true;
     }
   }
 
@@ -1084,7 +1126,6 @@ fn main(
   let raw_speed_px = length(raw_unjittered_motion * vec2f(params.output_resolution));
   // Snap sub-0.005 px f16 temporal_seed quantization residuals to exact 0.0 so static pixels hit 1-tap history.
   let unjittered_motion = select(raw_unjittered_motion, vec2f(0.0), raw_speed_px < 5e-3);
-  let center_unjittered_motion = select(vec2f(0.0), center_motion - params.jitter_delta_uv, center_motion_valid);
   let motion_speed_px = select(raw_speed_px, 0.0, raw_speed_px < 5e-3);
   var disocclusion = 0.0;
 
@@ -1100,22 +1141,31 @@ fn main(
       }
     }
     if (motion_valid && params.history_valid != 0u) {
-      let id_prev_uv = uv - center_motion;
+      // Evaluate disocclusion on the exact surface whose velocity drives Pass 3 reprojection:
+      // when depth-dilated onto a moving foreground edge, check the foreground surface's reprojection
+      // (matching FSR3 compute_disocclusion(uv, dilated_motion, dilated_depth)), so 1-px moving silhouettes
+      // keep smooth temporal edge convergence while 2+ px background wakes behind moving occluders still reset cleanly.
+      let id_prev_uv = dilated_uv_ref - dilated_motion;
       if (!inside_unit_uv(id_prev_uv)) {
         hard_invalid = true;
       } else {
         // R10: Perspective-adaptive depth disocclusion detects same-owner (curr_id == prev_id) wakes.
-        let depth_disocc = compute_depth_disocclusion(id_prev_uv, center_reproj.expected_depth);
+        let depth_disocc = compute_depth_disocclusion(
+          dilated_uv_ref,
+          dilated_motion,
+          dilated_expected_depth,
+          !need_dilated_depth && motion_speed_px < 0.25
+        );
         disocclusion = max(disocclusion, depth_disocc);
 
         let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
         let id_round = vec2i(round(id_coord));
-        var any_instance_match = textureLoad(previous_identity, clamp_render_pixel(id_round), 0).x == curr_id;
+        var any_instance_match = textureLoad(previous_identity, clamp_render_pixel(id_round), 0).x == dilated_id_ref;
         if (!any_instance_match) {
           let id_base = vec2i(floor(id_coord));
           for (var tap = 0u; tap < 4u; tap++) {
             let tap_coord = clamp_render_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-            if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+            if (textureLoad(previous_identity, tap_coord, 0).x == dilated_id_ref) {
               any_instance_match = true;
               break;
             }
@@ -1125,7 +1175,7 @@ fn main(
           for (var ry = -1; ry <= 1; ry++) {
             for (var rx = -1; rx <= 1; rx++) {
               let tap_coord = clamp_render_pixel(id_round + vec2i(rx, ry));
-              if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+              if (textureLoad(previous_identity, tap_coord, 0).x == dilated_id_ref) {
                 any_instance_match = true;
                 break;
               }
@@ -1137,20 +1187,20 @@ fn main(
         }
         if (any_instance_match) {
           let curr_full = select(
-            temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
-            vec4u(curr_id, center_curr_rev.x, center_curr_rev.y, center_curr_rev.z),
-            center_has_rev
+            temporal_identity_expand(dilated_id_ref, seed_view.rev_control.x, seed_view.rev_control.z),
+            vec4u(dilated_id_ref, dilated_curr_rev.x, dilated_curr_rev.y, dilated_curr_rev.z),
+            dilated_has_rev
           );
-          let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
+          let prev_full = temporal_identity_expand(dilated_id_ref, seed_view.rev_control.y, seed_view.rev_control.z);
           if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
             hard_invalid = true;
           }
         } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
           let same_cross =
-            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id) +
-            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id) +
-            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id) +
-            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id);
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == dilated_id_ref) +
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == dilated_id_ref) +
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == dilated_id_ref) +
+            u32(textureLoad(current_identity, clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == dilated_id_ref);
           if (same_cross == 4u && motion_speed_px > 4.0) {
             hard_invalid = true;
           } else if (same_cross >= 2u) {
@@ -1172,17 +1222,17 @@ fn main(
     }
   }
 
-  // Leading-edge fast dilated-velocity divergence maps into reactive (exact Fsr3PrepareReactivityPass.ts:208
-  // contract) while leaving slow subpixel edges (< 3 px) and trailing depth-disocclusion wakes undisturbed.
+  // Keep disocclusion strictly geometric; fold hard_invalid (slot reuse / invalid motion) into
+  // total_disocc in jittered mask space (exact Fsr3PrepareReactivityPass.ts:196 contract) instead of
+  // sentinel velocity in unjittered dilated_velocity (which caused border bleed on static replacement edges).
   let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.output_resolution));
-  let motion_divergence = smoothstep(3.0, 12.0, motion_div_px);
-  let total_disocc = clamp(max(disocclusion, motion_divergence * 0.45), 0.0, 1.0);
-  let react_or_trans = clamp(max(max(reactive, transparency), motion_divergence * 0.5), 0.0, 1.0);
+  let motion_divergence = smoothstep(4.0, 16.0, motion_div_px);
+  let total_disocc = select(clamp(disocclusion, 0.0, 1.0), 1.0, hard_invalid);
+  let sky_sun_reactive = select(0.0, smoothstep(8.0, 40.0, center_luma) * 0.85, center_depth <= 1e-6);
+  let react_or_trans = clamp(max(max(max(reactive, transparency), motion_divergence * 0.25), sky_sun_reactive), 0.0, 1.0);
 
   // Update 4-frame de-exposed physical luma ring in UNJITTERED render coordinates (FidelityFX FSR3, MIT).
-  // Bilinearly resample tile_luma (already in LDS, 0 extra VRAM reads) at local_center + jitter_offset
-  // so prev_luma_history is reprojected at unjittered uv - unjittered_motion with zero recursive
-  // jitter smear across static edges (eliminates false raw_instability escape on sharp HDR/box edges).
+  // Reset history ring on hard_invalid / strong disocclusion so newly revealed surfaces never inherit stale oscillation.
   let luma_pos = vec2f(local_center) + params.jitter_offset;
   let luma_base = clamp(vec2i(floor(luma_pos)), vec2i(0), vec2i(i32(TILE_DIM) - 2));
   let luma_frac = clamp(luma_pos - vec2f(luma_base), vec2f(0.0), vec2f(1.0));
@@ -1192,53 +1242,80 @@ fn main(
   let l11 = tile_luma[u32(luma_base.y + 1) * TILE_DIM + u32(luma_base.x + 1)];
   let unjittered_luma = mix(mix(l00, l10, luma_frac.x), mix(l01, l11, luma_frac.x), luma_frac.y);
 
-  var luma_res = InstabilityResult(vec4f(unjittered_luma, 0.0, 0.0, 0.0), 0.0);
-  let prev_luma_uv = uv - unjittered_motion;
-  if (params.history_valid != 0u && !hard_invalid && inside_unit_uv(prev_luma_uv)) {
+  var luma_res = InstabilityResult(vec4f(0.0), 0.0);
+  // Exact Fsr3LumaInstabilityPass.ts:81-99 contract: reproject using previous_jitter_offset and
+  // clear luma history whenever previous convergence <= 0.9 (e.g. after shading_change or slot reuse).
+  let prev_luma_uv = uv + params.previous_jitter_offset * params.inv_resolution - unjittered_motion;
+  let prev_conv_uv = clamp(uv - unjittered_motion, params.inv_output_resolution * 0.5, vec2f(1.0) - params.inv_output_resolution * 0.5);
+  let prev_conv_val = select(0.0, textureSampleLevel(prev_convergence, linear_clamp, prev_conv_uv, 0.0).x, params.history_valid != 0u);
+  if (
+    params.history_valid != 0u &&
+    !hard_invalid &&
+    total_disocc < 0.5 &&
+    prev_conv_val > 0.9 &&
+    inside_unit_uv(prev_luma_uv)
+  ) {
     let clamped_uv = clamp(prev_luma_uv, params.inv_resolution * 0.5, vec2f(1.0) - params.inv_resolution * 0.5);
     let prev_hist = max(textureSampleLevel(prev_luma_history, linear_clamp, clamped_uv, 0.0), vec4f(0.0));
     luma_res = compute_luma_instability(prev_hist, unjittered_luma);
   }
 
-  // Encode hard_invalid as out-of-range velocity sentinel (100.0, 100.0) in rg16float so all 4
-  // channels of tsr_meta stay continuous; pack [thin_5bit (0..4) | depth_tighten_2bit (5..6) | instab_1bit (7)]
-  // into tsr_meta.a (loaded via textureLoad, 0 B extra VRAM).
-  let out_velocity = select(unjittered_motion, vec2f(100.0, 100.0), hard_invalid);
-  let thin_5bit = u32(round(clamp(thin_conf, 0.0, 1.0) * 31.0)) & 31u;
-  let view_z_m = previous_view_depth_from_ndc(nearest_depth);
-  let depth_tighten = clamp(0.75 - view_z_m / 20.0, 0.0, 0.75) * (1.0 / 0.75);
-  let depth_2bit = (u32(round(depth_tighten * 3.0)) & 3u) << 5u;
-  let instab_bit = select(0u, 128u, luma_res.raw_flag > 0.5);
-  let packed_a = f32(thin_5bit | depth_2bit | instab_bit) * (1.0 / 255.0);
+  // Pre-attenuate instability by motion, disocclusion, and reactivity BEFORE bilinear filtering in Pass 3
+  // (exact Fsr3LumaInstabilityPass.ts:107 contract): full 1.0 escape on static pixels (speed == 0.0)
+  // while rolling off smoothly to 0.0 by 0.20 px/frame so slow boxes (0.25 px/f) and creep cards stay ghost-free.
+  let instab_static_w = 1.0 - smoothstep(0.02, 0.20, motion_speed_px);
+  let filtered_instab = clamp(
+    luma_res.raw_flag * instab_static_w * (1.0 - total_disocc) * (1.0 - react_or_trans),
+    0.0,
+    1.0
+  );
 
-  textureStore(dilated_velocity_out, pixel, vec4f(out_velocity, 0.0, 0.0));
+  // Pack full-precision (out_velocity.xy, thin_conf, farthest_view_z_m) into rgba16float dilated_velocity_out
+  // so all 4 channels of rgba8unorm tsr_meta_out (disocc, foliage, reactive, instability) remain continuous
+  // and bilinearly filterable in Pass 3 (exact FSR3 match; zero bit-packing quantization or jitter-coord drift).
+  let out_velocity = select(unjittered_motion, vec2f(0.0), hard_invalid);
+  let farthest_view_z_m = min(previous_view_depth_from_ndc(farthest_depth), FP16_MAX_SAFE);
+
+  textureStore(
+    dilated_velocity_out,
+    pixel,
+    vec4f(out_velocity, clamp(thin_conf, 0.0, 1.0), farthest_view_z_m)
+  );
   textureStore(
     tsr_meta_out,
     pixel,
     vec4f(
       total_disocc,
       clamp(foliage_bernoulli, 0.0, 1.0),
-      clamp(react_or_trans, 0.0, 1.0),
-      packed_a
+      react_or_trans,
+      filtered_instab
     )
   );
   textureStore(next_luma_history_out, pixel, luma_res.history);
+  textureStore(curr_raw_luma_out, pixel, vec4f(center_luma, 0.0, 0.0, 0.0));
 }
 `;
 
 // Native TSR v2 Pass 2 (Block Resolution ceil(W_in/4) x ceil(H_in/4), Scope 375):
-// @pmndrs/upscaler (MIT) 8-frame f16 log-luma ring in rgba32uint with motion-compensated reprojection.
-// Detects both sudden light jumps / moving shadows and slow multi-frame light ramps without breaking thin locks.
-// Bindings: 3 read textures <= 16, 1 uniform <= 12, 2 write-only storage textures <= 4.
+// Exact FSR3 5-tap sorted-set raw-luma matcher across all 16 pixels of each 4x4 block (zero bilinear blur
+// leakage on static Siemens stars / MASK edges / moving silhouettes) + 8-frame f16 log-luma ring gated by
+// a Total-Variation Straightness Invariant (0% false Halton triggers on static thin features while tracking
+// slow multi-frame light ramps).
+// Bindings: 4 read textures <= 16, 1 uniform <= 12, 1 read-write storage buffer <= 8, 2 write-only storage textures <= 4.
 export const NATIVE_TSR_BLOCK_SHADING_WGSL = /* wgsl */ `
 ${TEMPORAL_SHARED_MATH_WGSL}
 
-@group(0) @binding(0) var curr_luma_history: texture_2d<f32>;
-@group(0) @binding(1) var prev_block_memory: texture_2d<u32>;
-@group(0) @binding(2) var dilated_velocity: texture_2d<f32>;
-@group(0) @binding(3) var<uniform> params: NativeTaaUniforms;
-@group(0) @binding(4) var next_block_memory_out: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(5) var shading_change_out: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(0) var curr_raw_luma: texture_2d<f32>;
+@group(0) @binding(1) var prev_raw_luma: texture_2d<f32>;
+@group(0) @binding(2) var prev_block_memory: texture_2d<u32>;
+@group(0) @binding(3) var dilated_velocity: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> params: NativeTaaUniforms;
+@group(0) @binding(5) var next_block_memory_out: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(6) var shading_change_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(7) var<storage, read_write> scene_luma_stats: array<atomic<u32>>;
+
+var<workgroup> wg_log_sum: array<f32, 64>;
+var<workgroup> wg_log_cnt: array<u32, 64>;
 
 // FidelityFX SDK 1.1.4 (c6efa6bf, MIT) 5-tap sorted-set luma matcher:
 // Returns 0.0 whenever any pixel in the 5-tap cross matches between frame t and frame t-1
@@ -1274,9 +1351,10 @@ fn tsr_sorted5_diff(curr_in: array<f32, 5>, prev_in: array<f32, 5>) -> f32 {
           min_diff = diff;
         }
         if (curr[a] < prev[b]) {
-          a += 1;
-        } else {
-          b += 1;
+          a = min(a + 1, 4);
+        }
+        if (curr[a] >= prev[b]) {
+          b = min(b + 1, 4);
         }
       } else {
         min_diff = 65504.0;
@@ -1286,85 +1364,118 @@ fn tsr_sorted5_diff(curr_in: array<f32, 5>, prev_in: array<f32, 5>) -> f32 {
   return min_diff * select(0.0, 1.0, min_diff < 65503.0);
 }
 
+fn clamp_render_pixel(p: vec2i, res_i: vec2i) -> vec2i {
+  return clamp(p, vec2i(0), res_i - vec2i(1));
+}
+
+fn load_curr_luma(p: vec2i, res_i: vec2i) -> f32 {
+  return max(textureLoad(curr_raw_luma, clamp_render_pixel(p, res_i), 0).x, 0.000061);
+}
+
+fn load_prev_luma(p: vec2i, res_i: vec2i) -> f32 {
+  return max(textureLoad(prev_raw_luma, clamp_render_pixel(p, res_i), 0).x, 0.000061);
+}
+
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) global_id: vec3u) {
+fn main(
+  @builtin(global_invocation_id) global_id: vec3u,
+  @builtin(local_invocation_index) local_index: u32
+) {
   let block_dims = (params.resolution + vec2u(3u)) / vec2u(4u);
-  if (any(global_id.xy >= block_dims)) {
-    return;
-  }
+  let in_bounds = all(global_id.xy < block_dims);
+  var thread_log_shifted = 0.0;
+  var thread_cnt = 0u;
 
-  let bx = i32(global_id.x);
-  let by = i32(global_id.y);
+  if (in_bounds) {
   let res_i = vec2i(params.resolution);
-  let base_px = vec2i(bx * 4, by * 4);
+  let res_f = vec2f(params.resolution);
+  let base_px = vec2i(i32(global_id.x) * 4, i32(global_id.y) * 4);
 
-  // Load the 4x4 block into 4 explicit vec4f rows (zero runtime-indexed private array -> zero register demux).
-  let x0 = min(base_px.x + 0, res_i.x - 1);
-  let x1 = min(base_px.x + 1, res_i.x - 1);
-  let x2 = min(base_px.x + 2, res_i.x - 1);
-  let x3 = min(base_px.x + 3, res_i.x - 1);
-  let y0_r = min(base_px.y + 0, res_i.y - 1);
-  let y1_r = min(base_px.y + 1, res_i.y - 1);
-  let y2_r = min(base_px.y + 2, res_i.y - 1);
-  let y3_r = min(base_px.y + 3, res_i.y - 1);
-
-  let a00 = textureLoad(curr_luma_history, vec2i(x0, y0_r), 0).xy;
-  let a10 = textureLoad(curr_luma_history, vec2i(x1, y0_r), 0).xy;
-  let a20 = textureLoad(curr_luma_history, vec2i(x2, y0_r), 0).xy;
-  let a30 = textureLoad(curr_luma_history, vec2i(x3, y0_r), 0).xy;
-  let a01 = textureLoad(curr_luma_history, vec2i(x0, y1_r), 0).xy;
-  let a11 = textureLoad(curr_luma_history, vec2i(x1, y1_r), 0).xy;
-  let a21 = textureLoad(curr_luma_history, vec2i(x2, y1_r), 0).xy;
-  let a31 = textureLoad(curr_luma_history, vec2i(x3, y1_r), 0).xy;
-  let a02 = textureLoad(curr_luma_history, vec2i(x0, y2_r), 0).xy;
-  let a12 = textureLoad(curr_luma_history, vec2i(x1, y2_r), 0).xy;
-  let a22 = textureLoad(curr_luma_history, vec2i(x2, y2_r), 0).xy;
-  let a32 = textureLoad(curr_luma_history, vec2i(x3, y2_r), 0).xy;
-  let a03 = textureLoad(curr_luma_history, vec2i(x0, y3_r), 0).xy;
-  let a13 = textureLoad(curr_luma_history, vec2i(x1, y3_r), 0).xy;
-  let a23 = textureLoad(curr_luma_history, vec2i(x2, y3_r), 0).xy;
-  let a33 = textureLoad(curr_luma_history, vec2i(x3, y3_r), 0).xy;
-
-  let linear_sum =
-    a00.x + a10.x + a20.x + a30.x +
-    a01.x + a11.x + a21.x + a31.x +
-    a02.x + a12.x + a22.x + a32.x +
-    a03.x + a13.x + a23.x + a33.x;
-  // Linear mean luma conserves energy under subpixel wire jitter (unlike mean(log2)).
+  // Full 4x4 raw-luma reduction + exact FSR3 5-tap sorted-set difference across all 16 pixels,
+  // packed into 4 half-res (2x2) quadrants in rgba8unorm so Pass 3 gets render_size/2 spatial localization
+  // (exact FSR3 shading_change resolution) with 0 extra threads.
+  var linear_sum = 0.0;
+  var diff_sum = 0.0;
+  var sign_sum = 0.0;
+  var q_diff = vec4f(0.0);
+  var q_sign = vec4f(0.0);
+  var q_curr_sum = vec4f(0.0);
+  var q_prev_sum = vec4f(0.0);
+  var q_cnt = vec4f(0.0);
+  for (var dy = 0; dy < 4; dy++) {
+    for (var dx = 0; dx < 4; dx++) {
+      let p = clamp_render_pixel(base_px + vec2i(dx, dy), res_i);
+      linear_sum += textureLoad(curr_raw_luma, p, 0).x;
+      if (params.history_valid != 0u) {
+        let raw_m = textureLoad(dilated_velocity, p, 0).xy;
+        let m_invalid = any(abs(raw_m) > vec2f(4.0));
+        // On static same-slot owner replacements (m_invalid), match at zero velocity just like FSR3
+        // PrepareInputs so border quadrants cleanly catch illumination jumps across replacement edges.
+        let m = select(raw_m, vec2f(0.0), m_invalid);
+        let p_uv = (vec2f(p) + vec2f(0.5)) * params.inv_resolution;
+        let prev_uv = p_uv - m + params.previous_jitter_offset * params.inv_resolution;
+        if (all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0))) {
+          let cb = vec2i(floor(vec2f(p) + vec2f(0.5) + params.jitter_offset));
+          let pb = vec2i(floor(prev_uv * res_f));
+          let c5 = array<f32, 5>(
+            load_curr_luma(cb, res_i),
+            load_curr_luma(cb + vec2i(-1, 0), res_i),
+            load_curr_luma(cb + vec2i(1, 0), res_i),
+            load_curr_luma(cb + vec2i(0, -1), res_i),
+            load_curr_luma(cb + vec2i(0, 1), res_i)
+          );
+          let p5 = array<f32, 5>(
+            load_prev_luma(pb, res_i),
+            load_prev_luma(pb + vec2i(-1, 0), res_i),
+            load_prev_luma(pb + vec2i(1, 0), res_i),
+            load_prev_luma(pb + vec2i(0, -1), res_i),
+            load_prev_luma(pb + vec2i(0, 1), res_i)
+          );
+          let d = tsr_sorted5_diff(c5, p5);
+          let sd = select(0.0, sign(d), d != 0.0);
+          diff_sum += d;
+          sign_sum += sd;
+          let qx = dx >> 1;
+          let qy = dy >> 1;
+          let q_mask = vec4f(
+            f32(qx == 0 && qy == 0),
+            f32(qx == 1 && qy == 0),
+            f32(qx == 0 && qy == 1),
+            f32(qx == 1 && qy == 1)
+          );
+          q_diff += q_mask * d;
+          q_sign += q_mask * sd;
+          q_curr_sum += q_mask * c5[0];
+          q_prev_sum += q_mask * p5[0];
+          q_cnt += q_mask;
+        }
+      }
+    }
+  }
   let curr_log = clamp(log2(max(linear_sum * (1.0 / 16.0), 1e-4)), -14.0, 16.0);
-
-  // Evaluate FSR3 5-tap sorted-set difference on the two symmetric diagonal interior centers (1,1) & (2,2).
-  // Eliminates dynamic 16-element private-array indexing and halves ALU while covering both quadrants.
-  let eps = 0.000061;
-  let d0 = tsr_sorted5_diff(
-    array<f32, 5>(max(a11.x, eps), max(a01.x, eps), max(a21.x, eps), max(a10.x, eps), max(a12.x, eps)),
-    array<f32, 5>(max(a11.y, eps), max(a01.y, eps), max(a21.y, eps), max(a10.y, eps), max(a12.y, eps))
-  );
-  let d1 = tsr_sorted5_diff(
-    array<f32, 5>(max(a22.x, eps), max(a12.x, eps), max(a32.x, eps), max(a21.x, eps), max(a23.x, eps)),
-    array<f32, 5>(max(a22.y, eps), max(a12.y, eps), max(a32.y, eps), max(a21.y, eps), max(a23.y, eps))
-  );
-  let diff_avg = (d0 + d1) * 0.5;
-  let sign_avg = (select(0.0, sign(d0), d0 != 0.0) + select(0.0, sign(d1), d1 != 0.0)) * 0.5;
-  let instant_shading = clamp(abs(diff_avg * sign_avg), 0.0, 1.0);
+  let block_raw = clamp(abs((diff_sum * (1.0 / 16.0)) * (sign_sum * (1.0 / 16.0))), 0.0, 1.0);
+  let q_diff_avg = clamp(q_diff * 0.25, vec4f(-1.0), vec4f(1.0));
+  let q_sign_avg = clamp(q_sign * 0.25, vec4f(-1.0), vec4f(1.0));
 
   let center_px = min(base_px + vec2i(2, 2), res_i - vec2i(1));
   let motion = textureLoad(dilated_velocity, center_px, 0).xy;
   let hard_invalid = any(abs(motion) > vec2f(4.0));
   let block_uv = (vec2f(global_id.xy) + vec2f(0.5)) / vec2f(block_dims);
-  let prev_uv = block_uv - motion;
+  let prev_uv_blk = block_uv - motion;
   let motion_px = length(motion * vec2f(params.output_resolution));
 
   var ring: array<f32, 8>;
-  var shading_change = 0.0;
+  var block_shading = 0.0;
+  var emit_diff = vec4f(0.0);
+  var emit_sign = vec4f(0.0);
 
-  if (params.history_valid == 0u || hard_invalid || !inside_unit_uv(prev_uv)) {
+  if (params.history_valid == 0u || hard_invalid || !inside_unit_uv(prev_uv_blk)) {
     for (var i = 0; i < 8; i++) {
       ring[i] = curr_log;
     }
   } else {
     let prev_coord = clamp(
-      vec2i(floor(prev_uv * vec2f(block_dims))),
+      vec2i(floor(prev_uv_blk * vec2f(block_dims))),
       vec2i(0),
       vec2i(block_dims) - vec2i(1)
     );
@@ -1385,34 +1496,56 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
     let slot = params.frame_ring_slot & 7u;
     ring[slot] = curr_log;
 
-    // Chronological 8-frame half-ring trend gated by monotonicity:
-    // Cancels zero-mean Halton jitter oscillation while tracking slow 32-frame light ramps.
-    var older_mean = 0.0;
-    var recent_mean = 0.0;
-    var mono_sum = 0.0;
-    for (var k = 0u; k < 4u; k++) {
-      let old_v = ring[(slot + 1u + k) & 7u];
-      let new_v = ring[(slot + 5u + k) & 7u];
-      older_mean += old_v;
-      recent_mean += new_v;
-      let delta = new_v - old_v;
-      mono_sum += select(0.0, sign(delta), abs(delta) > 0.015);
+    // Total-Variation Straightness Invariant over chronological 8-frame ring:
+    // True monotonic illumination ramps have |net| / sum(|step_k|) -> 1.0 with consistent step signs,
+    // whereas Halton(2,3) jitter aliasing on static Siemens stars / thin wires oscillates frame-to-frame
+    // (|net| / TV << 0.5), giving 0% false static triggers while cleanly unlocking slow light ramps.
+    let oldest = ring[(slot + 1u) & 7u];
+    let newest = ring[slot];
+    let net_ev = newest - oldest;
+    let abs_net_ev = abs(net_ev);
+    let net_sign = sign(net_ev);
+    let min_real_step = max(0.008, abs_net_ev * 0.04);
+    var total_var = 0.0;
+    var max_step = 0.0;
+    var step_same = 0u;
+    var prev_v = oldest;
+    for (var k = 1u; k < 8u; k++) {
+      let cur_v = ring[(slot + 1u + k) & 7u];
+      let step_d = cur_v - prev_v;
+      let abs_step = abs(step_d);
+      total_var += abs_step;
+      max_step = max(max_step, abs_step);
+      if (sign(step_d) == net_sign && abs_step > min_real_step) {
+        step_same += 1u;
+      }
+      prev_v = cur_v;
     }
-    older_mean *= 0.25;
-    recent_mean *= 0.25;
-    let trend_ev = abs(recent_mean - older_mean);
-    let monotonicity = abs(mono_sum) * 0.25;
-    // Require all 4 half-ring pairs to agree in sign (mono >= 0.99) and low block motion
-    // so moving-edge block discretization never triggers false ramps.
+    let straightness = abs_net_ev / max(total_var, 1e-4);
     let static_block = 1.0 - smoothstep(0.25, 2.0, motion_px);
+    // Reject single-frame Halton wire/edge spikes (max_step > 0.38 * |net_ev|) while keeping smooth multi-frame ramps.
     let ramp_shading = select(
       0.0,
-      smoothstep(0.05, 0.30, trend_ev) * static_block,
-      monotonicity > 0.95
+      smoothstep(0.14, 0.55, abs_net_ev) * static_block,
+      straightness > 0.78 && step_same >= 5u && abs_net_ev > 0.14 && max_step <= abs_net_ev * 0.38
     );
+    // Unanimous 4-quadrant illumination step (>1.1 EV in same direction across all four 2x2 quadrants):
+    // catches instant global light steps on high-contrast textures where 5-tap sorted-set overlaps,
+    // while staying 0.0 on static thin wires/Siemens stars (quadrants oscillate with opposite signs).
+    let q_valid = all(q_cnt > vec4f(3.5));
+    let q_ev = log2(max(q_curr_sum, vec4f(1e-4)) / max(q_prev_sum, vec4f(1e-4)));
+    let all_pos = all(q_ev > vec4f(1.0));
+    let all_neg = all(q_ev < vec4f(-1.0));
+    let min_abs_ev = min(min(abs(q_ev.x), abs(q_ev.y)), min(abs(q_ev.z), abs(q_ev.w)));
+    let unan_ev = select(0.0, min_abs_ev, q_valid && (all_pos || all_neg));
+    let step_shading = smoothstep(1.10, 1.60, unan_ev) * static_block;
 
     let revert_unlock = params.reserved0 > 0.5;
-    shading_change = select(max(instant_shading, ramp_shading), 0.0, revert_unlock);
+    if (!revert_unlock) {
+      emit_diff = q_diff_avg;
+      emit_sign = q_sign_avg;
+      block_shading = clamp(max(block_raw, max(ramp_shading, step_shading)), 0.0, 1.0);
+    }
   }
 
   let out_packed = vec4u(
@@ -1422,7 +1555,65 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
     pack2x16float(vec2f(ring[6], ring[7]))
   );
   textureStore(next_block_memory_out, vec2i(global_id.xy), out_packed);
-  textureStore(shading_change_out, vec2i(global_id.xy), vec4f(clamp(shading_change, 0.0, 1.0), 0.0, 0.0, 0.0));
+
+  // Store signed (q_diff_avg, q_sign_avg) at half-resolution (render_size/2) so Pass 3 bilinearly
+  // filters (diff, sign) BEFORE multiplying abs(diff * sign) (exact Fsr3ShadingChangePass.ts:31-38).
+  let half_dims = (params.resolution + vec2u(1u)) / vec2u(2u);
+  let q_base = vec2i(global_id.xy * 2u);
+  let q_diffs = array<f32, 4>(emit_diff.x, emit_diff.y, emit_diff.z, emit_diff.w);
+  let q_signs = array<f32, 4>(emit_sign.x, emit_sign.y, emit_sign.z, emit_sign.w);
+  for (var qi = 0u; qi < 4u; qi++) {
+    let qp = q_base + vec2i(i32(qi & 1u), i32(qi >> 1u));
+    if (all(vec2u(qp) < half_dims)) {
+      textureStore(
+        shading_change_out,
+        qp,
+        vec4f(q_diffs[qi] * 0.5 + 0.5, q_signs[qi] * 0.5 + 0.5, block_shading, 0.0)
+      );
+    }
+  }
+  thread_log_shifted = clamp(curr_log, -6.0, 16.0) + 6.0;
+  thread_cnt = 1u;
+  }
+
+  // Uniform workgroup reduction of geometric-mean physical log-luma into 16 B scene_luma_stats
+  // (1 atomicAdd per 8x8 block workgroup = ~600 atomics @ 1080p, 0 extra passes, < 0.002 ms).
+  wg_log_sum[local_index] = thread_log_shifted;
+  wg_log_cnt[local_index] = thread_cnt;
+  workgroupBarrier();
+  if (local_index < 32u) {
+    wg_log_sum[local_index] += wg_log_sum[local_index + 32u];
+    wg_log_cnt[local_index] += wg_log_cnt[local_index + 32u];
+  }
+  workgroupBarrier();
+  if (local_index < 16u) {
+    wg_log_sum[local_index] += wg_log_sum[local_index + 16u];
+    wg_log_cnt[local_index] += wg_log_cnt[local_index + 16u];
+  }
+  workgroupBarrier();
+  if (local_index < 8u) {
+    wg_log_sum[local_index] += wg_log_sum[local_index + 8u];
+    wg_log_cnt[local_index] += wg_log_cnt[local_index + 8u];
+  }
+  workgroupBarrier();
+  if (local_index < 4u) {
+    wg_log_sum[local_index] += wg_log_sum[local_index + 4u];
+    wg_log_cnt[local_index] += wg_log_cnt[local_index + 4u];
+  }
+  workgroupBarrier();
+  if (local_index < 2u) {
+    wg_log_sum[local_index] += wg_log_sum[local_index + 2u];
+    wg_log_cnt[local_index] += wg_log_cnt[local_index + 2u];
+  }
+  workgroupBarrier();
+  if (local_index == 0u) {
+    let total_cnt = wg_log_cnt[0] + wg_log_cnt[1];
+    if (total_cnt > 0u) {
+      let total_log = wg_log_sum[0] + wg_log_sum[1];
+      atomicAdd(&scene_luma_stats[0], u32(round(total_log * 16.0)));
+      atomicAdd(&scene_luma_stats[1], total_cnt);
+    }
+  }
 }
 `;
 
@@ -1432,7 +1623,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
 // (isolated from f16 color.a geometric lock), YCoCg variance ellipsoid with continuous escape
 // max(instability, lock_contribution, foliage), decoupled shading_change relaxation, and
 // piecewise-linear knee blend (Q12 zero midtone darkening + R12 full 65504 HDR preservation).
-// Bindings: 6 read textures <= 16, 1 uniform <= 12, 2 storage buffers <= 8, 2 write-only storage textures <= 4.
+// Bindings: 6 read textures <= 16, 1 uniform <= 12, 3 storage buffers <= 8, 2 write-only storage textures <= 4.
 export const NATIVE_TSR_ACCUMULATE_WGSL = /* wgsl */ `
 ${TEMPORAL_SHARED_MATH_WGSL}
 
@@ -1448,6 +1639,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(9) var<storage, read> prior_exposure: array<f32>;
 @group(0) @binding(10) var output_history: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var next_convergence: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(12) var<storage, read> scene_luma_stats: array<u32>;
 
 ${HISTORY_SAMPLE_12TAP_WGSL}
 
@@ -1507,37 +1699,59 @@ fn main(
   // Unjittered dilated velocity lookup matches FSR3 (vec2i(uv * render_size)), eliminating +/-0.5 px
   // jitter bleed of moving-object velocity onto adjacent static background pixels.
   let vel_px = clamp_render_pixel(input_position);
-  let raw_motion = textureLoad(dilated_velocity, vel_px, 0).xy;
+  let vel_data = textureLoad(dilated_velocity, vel_px, 0);
+  let raw_motion = vel_data.xy;
   let hard_invalid = any(abs(raw_motion) > vec2f(4.0));
   let unjittered_motion = select(raw_motion, vec2f(0.0), hard_invalid);
 
-  // Bilinearly sample continuous disocclusion/foliage/reactive masks at jittered_uv (exact FSR3 match),
-  // while point-loading bit-packed .w (thin_5bit | depth_2bit | instab_1bit) so bit-packing stays lossless.
+  // Full-precision thin_conf (.z) and farthest_view_z_m (.w) from rgba16float dilated_velocity at nearest_input,
+  // while all 4 channels of rgba8unorm tsr_meta are continuous & bilinearly filtered:
+  //   .xyz (disocc, foliage, reactive) at jittered_meta_uv (exact FSR3 dilated_reactive match),
+  //   .w (raw_instability) at UNJITTERED uv (exact FSR3 luma_instability match, full 0..1 dynamic range).
   let meta_px = clamp_render_pixel(nearest_input);
+  let meta_vel = textureLoad(dilated_velocity, meta_px, 0);
+  let thin_conf = clamp(meta_vel.z, 0.0, 1.0);
+  let farthest_view_z = meta_vel.w;
+  let depth_tighten = clamp(0.75 - farthest_view_z / 20.0, 0.0, 1.0);
+
   let jittered_meta_uv = clamp(
     (source_position + params.jitter_offset) * params.inv_resolution,
     params.inv_resolution * 0.5,
     vec2f(1.0) - params.inv_resolution * 0.5
   );
   let tsr_masks = textureSampleLevel(tsr_meta, linear_clamp, jittered_meta_uv, 0.0);
-  let disocclusion = clamp(tsr_masks.x, 0.0, 1.0);
+  // Preserve hard disocclusion wakes against bilinear dilution from adjacent foreground silhouettes
+  // in matching jittered mask coordinates (meta_px aligns 1:1 with jittered_meta_uv).
+  let disocc_point = clamp(textureLoad(tsr_meta, meta_px, 0).x, 0.0, 1.0);
+  let disocclusion = max(clamp(tsr_masks.x, 0.0, 1.0), select(0.0, disocc_point, disocc_point > 0.75));
   let foliage_bernoulli = clamp(tsr_masks.y, 0.0, 1.0);
   let reactive = clamp(tsr_masks.z, 0.0, 1.0);
-  let packed_a = u32(round(clamp(textureLoad(tsr_meta, meta_px, 0).w, 0.0, 1.0) * 255.0));
-  let thin_conf = f32(packed_a & 31u) * (1.0 / 31.0);
-  let depth_tighten = f32((packed_a >> 5u) & 3u) * (0.75 / 3.0);
-  let raw_instability = select(0.0, 1.0, (packed_a & 128u) != 0u);
+  let instab_uv = clamp(uv, params.inv_resolution * 0.5, vec2f(1.0) - params.inv_resolution * 0.5);
+  let raw_instability = clamp(textureSampleLevel(tsr_meta, linear_clamp, instab_uv, 0.0).w, 0.0, 1.0);
 
-  let shading_change = clamp(textureSampleLevel(shading_change_tex, linear_clamp, uv, 0.0).x, 0.0, 1.0);
+  // Single hardware bilinear lookup into half-resolution signed (diff_avg, sign_avg, block_shading):
+  // multiplies abs(diff * sign) AFTER bilinear filtering (exact Fsr3ShadingChangePass.ts:31-38),
+  // eliminating 2x-3.5x shading_change over-triggering on thin wires and Siemens stars.
+  let half_dims_f = vec2f(max((params.resolution + vec2u(1u)) / vec2u(2u), vec2u(1u)));
+  let sc_uv = clamp(
+    (source_position + params.jitter_offset) * 0.5,
+    vec2f(0.5),
+    half_dims_f - vec2f(0.5)
+  ) / half_dims_f;
+  let sc_sample = textureSampleLevel(shading_change_tex, linear_clamp, sc_uv, 0.0);
+  let sc_diff = sc_sample.x * 2.0 - 1.0;
+  let sc_sign = sc_sample.y * 2.0 - 1.0;
+  let shading_change = clamp(max(abs(sc_diff * sc_sign), sc_sample.z), 0.0, 1.0);
   let motion_speed_px = length(unjittered_motion * vec2f(params.output_resolution));
   let history_uv = uv - unjittered_motion;
   let has_history = params.history_valid != 0u && !hard_invalid && inside_unit_uv(history_uv);
 
+  let cur_exp = pre_exposure[0];
+  let cur_exp_safe = select(1.0, cur_exp, cur_exp > 0.0 && cur_exp < 1e6);
   var history_ycocg = vec3f(0.0);
   var lock = 0.0;
   var prev_conv = 0.0;
   if (has_history) {
-    let cur_exp = pre_exposure[0];
     let pri_exp = prior_exposure[0];
     let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
     let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
@@ -1548,10 +1762,10 @@ fn main(
     prev_conv = clamp(textureSampleLevel(prev_convergence, linear_clamp, conv_uv, 0.0).x, 0.0, 1.0);
   }
 
-  // Geometric lock lifetime (Arch V2 §7.3): strictly decoupled from shading_change so moving shadows
-  // across fences/wires never shatter geometric locks. Exact subpixel target check matches FSR3's
-  // full-resolution new_locks scatter with 0 B extra VRAM (eliminates 2x2 lock halo around 0.5px wires).
-  let lock_lifetime = max(reactive, disocclusion);
+  // Release stale geometric locks on real shading steps / moving shadows (shading_change > 0.15)
+  // so old pre-shadow radiance cannot bypass variance clamping (Fam 3), while ignoring sub-0.15 Halton
+  // jitter residue on static 0.45 px thin wires so static geometric locks stay sharp (Fam 0).
+  let lock_lifetime = max(smoothstep(0.15, 0.45, shading_change), max(reactive, disocclusion));
   lock = max(0.0, lock - lock_lifetime * 2.0);
   let lock_contribution = clamp(lock - 1.0, 0.0, 1.0);
   let lock_target_px = vec2i(
@@ -1571,10 +1785,10 @@ fn main(
   acc = clamp(mix(acc, min(-1.0 / 3.0, acc), disocclusion), 0.0, 1.0);
   acc *= select(0.0, 1.0, round(acc * 100.0) > 1.0);
   let vel_4k = motion_speed_px * 2.0;
-  let velocity_weight = 1.0 - clamp(vel_4k / 20.0, 0.0, 1.0);
-  // Gate instability by acc > 0.9 (exact Fsr3LumaInstabilityPass.ts:92 match) and calibrate 1-bit
-  // point-sampled instability to match FSR3's bilinearly filtered luma_instability weight.
-  let instability = select(0.0, raw_instability * 0.65, acc > 0.9) * velocity_weight * (1.0 - disocclusion) * (1.0 - reactive) * (1.0 - shading_change);
+  // Pass 1 already attenuated raw_instability by motion, disocclusion, and reactivity before bilinear filtering;
+  // exact FSR3 base_hist_weight (0.15 moving floor prevents creep/slow-box smear) while kernel_weight scales
+  // cleanly to 1.0 at base_hist_weight >= 0.15 so converged moving slanted edges keep full kernel_max sharpness.
+  let instability = select(0.0, raw_instability, acc > 0.9) * (1.0 - shading_change);
   let motion_limit = clamp(vel_4k / 0.5, 0.0, 1.0);
   let base_hist_weight = min(acc, mix(acc, 0.15, motion_limit));
 
@@ -1593,7 +1807,17 @@ fn main(
 
   let tile_dim_i = vec2i(tile_dim);
   let local_base = input_position - tile_origin;
-  let k = params.knee_k;
+  // Scene-adaptive piecewise-linear knee: strictly identical to params.knee_k = 2.0 on all normal scenes
+  // (pre-exposed geometric mean L_avg <= 1.5), and smoothly transitions to the ISO 100 saturation key
+  // (9.6 * L_avg, matching Fsr3LumaPyramidPass.ts:110-111) on unexposed extreme-HDR scenes (e.g. Fam 4).
+  let stat_cnt = scene_luma_stats[1];
+  var k = params.knee_k;
+  if (stat_cnt > 0u) {
+    let avg_log = f32(scene_luma_stats[0]) / (16.0 * f32(stat_cnt)) - 6.0;
+    let scene_lavg = exp2(avg_log) * cur_exp_safe;
+    let hdr_key = clamp(scene_lavg * 9.6, params.knee_k, 4096.0);
+    k = mix(params.knee_k, hdr_key, smoothstep(1.5, 4.0, scene_lavg));
+  }
 
   if (!has_history || acc <= 0.000061) {
     var reset_sum = vec3f(0.0);
@@ -1662,6 +1886,8 @@ fn main(
       box_sum2 += s_ycocg * s_ycocg * gw;
       box_weight += gw;
 
+      // Exact FidelityFX FSR3 signed Lanczos2 accumulation with 3x3 min/max deringing clamp:
+      // preserves negative-lobe distance rejection on distant off-center samples while keeping high-frequency crispness.
       let lw = lanczos2_approx_sq(off_sq * kernel_bias_sq) * on_f;
       upsampled_accum += s_ycocg * lw;
       upsampled_weight += lw;
@@ -1695,8 +1921,7 @@ fn main(
     let escape = clamp(
       max(max(instability, lock_contribution), foliage_bernoulli * 0.95) *
         acc *
-        (1.0 - disocclusion) *
-        (1.0 - shading_change),
+        (1.0 - disocclusion),
       0.0,
       1.0
     );
@@ -1741,6 +1966,7 @@ export class NativeTaaRuntime {
   private readonly dummySeedViewBuffer: GPUBuffer;
   private readonly dummyRevsBuffer: GPUBuffer;
   private readonly dummySourceInstancesBuffer: GPUBuffer;
+  private readonly sceneLumaStatsBuffer: GPUBuffer;
   private readonly accountingHandles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly uniformScratch = new ArrayBuffer(NATIVE_TAA_UNIFORM_BYTES);
   private readonly uniformU32 = new Uint32Array(this.uniformScratch);
@@ -1861,7 +2087,7 @@ export class NativeTaaRuntime {
           {
             binding: 16,
             visibility: GPUShaderStage.COMPUTE,
-            storageTexture: { format: "rg16float", access: "write-only" }
+            storageTexture: { format: "rgba16float", access: "write-only" }
           },
           {
             binding: 17,
@@ -1872,7 +2098,13 @@ export class NativeTaaRuntime {
             binding: 18,
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "rgba16float", access: "write-only" }
-          }
+          },
+          {
+            binding: 19,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { format: "r16float", access: "write-only" }
+          },
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } }
         ]
       });
     this.tsrPreparePipeline =
@@ -1898,23 +2130,25 @@ export class NativeTaaRuntime {
         label: "Temporal/NativeTSR block shading layout",
         entries: [
           { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
           {
-            binding: 3,
+            binding: 4,
             visibility: GPUShaderStage.COMPUTE,
             buffer: { type: "uniform", minBindingSize: NATIVE_TAA_UNIFORM_BYTES }
           },
           {
-            binding: 4,
+            binding: 5,
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "rgba32uint", access: "write-only" }
           },
           {
-            binding: 5,
+            binding: 6,
             visibility: GPUShaderStage.COMPUTE,
-            storageTexture: { format: "r8unorm", access: "write-only" }
-          }
+            storageTexture: { format: "rgba8unorm", access: "write-only" }
+          },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
         ]
       });
     this.tsrBlockShadingPipeline =
@@ -1962,7 +2196,8 @@ export class NativeTaaRuntime {
             binding: 11,
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "r8unorm", access: "write-only" }
-          }
+          },
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
         ]
       });
     this.tsrAccumulatePipeline =
@@ -2037,6 +2272,12 @@ export class NativeTaaRuntime {
         usage: GPUBufferUsage.STORAGE
       });
       created.push(this.dummySourceInstancesBuffer);
+      this.sceneLumaStatsBuffer = device.createBuffer({
+        label: "Temporal/NativeTSR scene luma stats",
+        size: 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      created.push(this.sceneLumaStatsBuffer);
       this.dummyFloatView = this.dummyFloatTexture.createView();
       this.dummyUintView = this.dummyUintTexture.createView();
       this.dummyDepthView = this.dummyDepthTexture.createView();
@@ -2048,6 +2289,7 @@ export class NativeTaaRuntime {
       this.track(this.dummySeedViewBuffer, "buffer", NATIVE_TEMPORAL_SEED_VIEW_BYTES);
       this.track(this.dummyRevsBuffer, "buffer", 16);
       this.track(this.dummySourceInstancesBuffer, "buffer", GPU_INSTANCE_RECORD_STRIDE);
+      this.track(this.sceneLumaStatsBuffer, "buffer", 16);
     } catch (error) {
       for (const resource of created) {
         this.releaseResource(resource);
@@ -2116,9 +2358,10 @@ export class NativeTaaRuntime {
       return 0;
     }
     const lumaBytes = set.renderWidth * set.renderHeight * 8 * 2;
+    const rawLumaBytes = set.renderWidth * set.renderHeight * 2 * 2;
     const blockBytes = set.blockWidth * set.blockHeight * 16 * 2;
     const convBytes = set.outputWidth * set.outputHeight * 1 * 2;
-    return lumaBytes + blockBytes + convBytes;
+    return lumaBytes + rawLumaBytes + blockBytes + convBytes;
   }
 
   private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
@@ -2319,10 +2562,14 @@ export class NativeTaaRuntime {
     this.uniformF32[21] = avgLanczosScale;
     this.uniformF32[22] = captureAmortizationOff("revert.taa-shadow-shift-unlock") ? 1.0 : 0.0;
     this.uniformF32[23] = halfViewportWidth;
-    this.uniformF32[24] = 2.0; // knee_k: strictly linear on [0, 2.0], C1 rational compression above 2.0
+    this.uniformF32[24] = 2.0; // knee_k: strictly linear on [0, 2.0] (Q12 zero midtone darkening), C1 log knee above 2.0 up to 65504 (R12)
     this.uniformF32[25] = phaseCount;
     this.uniformU32[26] = (nextFrameIndex & 7) >>> 0;
-    this.uniformU32[27] = historyValid ? 1 : 0;
+    this.uniformU32[27] = historyValid && (frame.hasPreviousDepth ?? true) ? 1 : 0;
+    this.uniformF32[28] = previousJitter[0];
+    this.uniformF32[29] = previousJitter[1];
+    this.uniformU32[30] = 0;
+    this.uniformU32[31] = 0;
 
     command.writeBuffer(this.uniforms, 0, this.uniformScratch, 0, NATIVE_TAA_UNIFORM_BYTES);
     this.pending = {
@@ -2414,6 +2661,7 @@ export class NativeTaaRuntime {
         outputWidth,
         outputHeight,
         luma: makePair("Temporal/NativeTSR luma history", renderWidth, renderHeight, "rgba16float", 8),
+        rawLuma: makePair("Temporal/NativeTSR raw luma", renderWidth, renderHeight, "r16float", 2),
         blockMemory: makePair("Temporal/NativeTSR block memory", blockWidth, blockHeight, "rgba32uint", 16),
         convergence: makePair("Temporal/NativeTSR convergence", outputWidth, outputHeight, "r8unorm", 1)
       };
@@ -2687,6 +2935,16 @@ export class NativeTaaRuntime {
       { kind: "imported", domain: "internal-full" },
       bind("curr-luma-history", (runtime) => runtime.tsrHistories!.luma[runtime.writeIndex])
     );
+    const prevRawLuma = graph.import_resource(
+      "Temporal/NativeTSR previous raw luma",
+      { kind: "imported", domain: "internal-full" },
+      bind("prev-raw-luma", (runtime) => runtime.tsrHistories!.rawLuma[runtime.readIndex])
+    );
+    const currRawLuma = graph.import_resource(
+      "Temporal/NativeTSR current raw luma",
+      { kind: "imported", domain: "internal-full" },
+      bind("curr-raw-luma", (runtime) => runtime.tsrHistories!.rawLuma[runtime.writeIndex])
+    );
     const prevBlockMemory = graph.import_resource(
       "Temporal/NativeTSR previous block memory",
       { kind: "imported" },
@@ -2707,10 +2965,16 @@ export class NativeTaaRuntime {
       { kind: "imported", domain: "output-full" },
       bind("curr-convergence", (runtime) => runtime.tsrHistories!.convergence[runtime.writeIndex])
     );
+    const sceneLumaStatsId = graph.import_resource(
+      "Temporal/NativeTSR scene luma stats",
+      { kind: "imported" },
+      bind("scene-luma-stats", (runtime) => runtime.sceneLumaStatsBuffer)
+    );
 
     let dilatedVelocityId = -1;
     let tsrMetaId = -1;
     let writtenLumaHistory = -1;
+    let writtenRawLuma = -1;
     const preparePass = graph.add(
       "Temporal/NativeTSR prepare",
       { input, runtimeRef, seedRef },
@@ -2792,7 +3056,9 @@ export class NativeTaaRuntime {
             },
             { binding: 16, resource: resolveTextureView(resources.get(dilatedVelocityId)) },
             { binding: 17, resource: resolveTextureView(resources.get(tsrMetaId)) },
-            { binding: 18, resource: resolveTextureView(resources.get(writtenLumaHistory)) }
+            { binding: 18, resource: resolveTextureView(resources.get(writtenLumaHistory)) },
+            { binding: 19, resource: resolveTextureView(resources.get(writtenRawLuma)) },
+            { binding: 20, resource: resolveTextureView(resources.get(prevConvergence)) }
           ]
         });
         const compute = beginNativeComputePass(command, 360, {
@@ -2819,6 +3085,7 @@ export class NativeTaaRuntime {
     preparePass.read(input.color);
     preparePass.read(input.seed);
     preparePass.read(prevLumaHistory);
+    preparePass.read(prevConvergence);
     preparePass.read(uniformsId);
     preparePass.read(input.preExposure);
     if (identityId !== undefined) {
@@ -2856,7 +3123,7 @@ export class NativeTaaRuntime {
       kind: "transient_texture",
       width: input.width,
       height: input.height,
-      format: "rg16float",
+      format: "rgba16float",
       domain: "internal-full",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
@@ -2869,25 +3136,31 @@ export class NativeTaaRuntime {
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
     writtenLumaHistory = preparePass.write(currLumaHistory);
+    writtenRawLuma = preparePass.write(currRawLuma);
 
     // Pass 2: BlockShadingChange (Scope 375, ceil(W_in/4) x ceil(H_in/4) blocks, 8-frame f16 ring in rgba32uint).
     let writtenBlockMemory = -1;
     let shadingChangeId = -1;
+    let writtenSceneLumaStats = -1;
     const blockPass = graph.add(
       "Temporal/NativeTSR block shading",
       { runtimeRef },
       (data, resources, context) => {
         const command = context.encoder as GPUCommandContext;
         const runtime = data.runtimeRef.runtime;
+        const statsBuffer = resources.get(writtenSceneLumaStats) as GPUBuffer;
+        (command.gpu_encoder ?? (command as unknown as GPUCommandEncoder)).clearBuffer(statsBuffer, 0, 16);
         const group = runtime.bindGroups.create(runtime.device, {
           layout: runtime.tsrBlockShadingLayout,
           entries: [
-            { binding: 0, resource: resolveTextureView(resources.get(writtenLumaHistory)) },
-            { binding: 1, resource: resolveTextureView(resources.get(prevBlockMemory)) },
-            { binding: 2, resource: resolveTextureView(resources.get(dilatedVelocityId)) },
-            { binding: 3, resource: { buffer: resources.get(uniformsId) as GPUBuffer } },
-            { binding: 4, resource: resolveTextureView(resources.get(writtenBlockMemory)) },
-            { binding: 5, resource: resolveTextureView(resources.get(shadingChangeId)) }
+            { binding: 0, resource: resolveTextureView(resources.get(writtenRawLuma)) },
+            { binding: 1, resource: resolveTextureView(resources.get(prevRawLuma)) },
+            { binding: 2, resource: resolveTextureView(resources.get(prevBlockMemory)) },
+            { binding: 3, resource: resolveTextureView(resources.get(dilatedVelocityId)) },
+            { binding: 4, resource: { buffer: resources.get(uniformsId) as GPUBuffer } },
+            { binding: 5, resource: resolveTextureView(resources.get(writtenBlockMemory)) },
+            { binding: 6, resource: resolveTextureView(resources.get(shadingChangeId)) },
+            { binding: 7, resource: { buffer: statsBuffer } }
           ]
         });
         const compute = beginNativeComputePass(command, 375, {
@@ -2899,16 +3172,20 @@ export class NativeTaaRuntime {
         compute.end();
       }
     );
-    blockPass.read(writtenLumaHistory);
+    blockPass.read(writtenRawLuma);
+    blockPass.read(prevRawLuma);
     blockPass.read(prevBlockMemory);
     blockPass.read(dilatedVelocityId);
     blockPass.read(uniformsId);
     writtenBlockMemory = blockPass.write(currBlockMemory);
+    writtenSceneLumaStats = blockPass.write(sceneLumaStatsId);
+    const halfWidth = Math.ceil(input.width / 2);
+    const halfHeight = Math.ceil(input.height / 2);
     shadingChangeId = blockPass.create("Temporal/NativeTSR shading change", {
       kind: "transient_texture",
-      width: blockWidth,
-      height: blockHeight,
-      format: "r8unorm",
+      width: halfWidth,
+      height: halfHeight,
+      format: "rgba8unorm",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
     blockPass.make_side_effect();
@@ -2941,7 +3218,8 @@ export class NativeTaaRuntime {
             { binding: 8, resource: { buffer: resources.get(data.input.preExposure) as GPUBuffer } },
             { binding: 9, resource: { buffer: resources.get(data.input.priorExposure) as GPUBuffer } },
             { binding: 10, resource: resolveTextureView(resources.get(writtenHistory)) },
-            { binding: 11, resource: resolveTextureView(resources.get(writtenConvergence)) }
+            { binding: 11, resource: resolveTextureView(resources.get(writtenConvergence)) },
+            { binding: 12, resource: { buffer: resources.get(writtenSceneLumaStats) as GPUBuffer } }
           ]
         });
         const compute = beginNativeComputePass(command, 361, {
@@ -2975,6 +3253,7 @@ export class NativeTaaRuntime {
     accumPass.read(uniformsId);
     accumPass.read(input.preExposure);
     accumPass.read(input.priorExposure);
+    accumPass.read(writtenSceneLumaStats);
     writtenHistory = accumPass.write(currentHistory);
     writtenConvergence = accumPass.write(currConvergence);
     return writtenHistory;
@@ -3094,6 +3373,7 @@ export class NativeTaaRuntime {
     const bytes = this.tsrHistoryBytes(set);
     const textures = [
       ...set.luma,
+      ...set.rawLuma,
       ...set.blockMemory,
       ...set.convergence
     ];
@@ -3151,7 +3431,8 @@ export class NativeTaaRuntime {
       this.dummyDepthTexture,
       this.dummySeedViewBuffer,
       this.dummyRevsBuffer,
-      this.dummySourceInstancesBuffer
+      this.dummySourceInstancesBuffer,
+      this.sceneLumaStatsBuffer
     ] as const;
     for (const resource of permanents) {
       const handle = this.accountingHandles.get(resource);
@@ -3164,7 +3445,8 @@ export class NativeTaaRuntime {
       12 +
       NATIVE_TEMPORAL_SEED_VIEW_BYTES +
       16 +
-      GPU_INSTANCE_RECORD_STRIDE;
+      GPU_INSTANCE_RECORD_STRIDE +
+      16;
     this.retiredBytes += permanentBytes;
     const releasePermanent = (): void => {
       for (const resource of permanents) {

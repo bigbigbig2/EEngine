@@ -210,11 +210,11 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * (4 + 8 + 4 + 8), // depth + seed + response + curr/prev identity (2-Pass) / luma+prevDepth (3-Pass)
-      writeBytes: c.internalPixels * 8, // dilatedVelocity rg16f (4 B) + tsrMeta rgba8 (4 B)
-      flops: c.internalPixels * 64,
-      texels: c.internalPixels * 3,
-      note: "NativeTSR internal-res depth dilation, disocclusion & luma preparation"
+      readBytes: c.internalPixels * (4 + 4 + 8 + 8 + 4 + 8 + 8), // depth + prevDepth + color + seed + response + curr/prev identity + prev_luma_history
+      writeBytes: c.internalPixels * (8 + 4 + 8 + 2), // dilatedVelocity rgba16f (8 B) + tsrMeta rgba8 (4 B) + next_luma_history rgba16f (8 B) + curr_raw_luma r16f (2 B)
+      flops: c.internalPixels * 96,
+      texels: c.internalPixels * 5,
+      note: "NativeTSR internal-res depth dilation, disocclusion, raw luma & instability preparation"
     })
   },
   {
@@ -224,11 +224,11 @@ const RULES = [
       return {
         activeElements: blocks,
         unit: "internal-4x4-blocks",
-        readBytes: c.internalPixels * 2 + blocks * 16, // 4x4 internal luma footprint + prev_block_memory rgba32uint
-        writeBytes: blocks * 17, // next_block_memory rgba32uint (16 B) + shading_change r8unorm (1 B)
-        flops: blocks * 96,
-        texels: c.internalPixels + blocks,
-        note: "NativeTSR 1/4x1/4 8-frame f16 sliding-window shading-change detector"
+        readBytes: c.internalPixels * (2 + 2 + 8) + blocks * 16, // curr/prev raw luma r16f + dilated_velocity rgba16f + prev_block_memory rgba32uint
+        writeBytes: blocks * 32, // next_block_memory rgba32uint (16 B) + 4x half-res shading_change rgba8unorm (16 B)
+        flops: c.internalPixels * 48 + blocks * 96,
+        texels: c.internalPixels * 3 + blocks,
+        note: "NativeTSR 1/4x1/4 raw 5-tap sorted-set + 8-frame straightness shading-change detector"
       };
     }
   },
@@ -237,11 +237,11 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.outputPixels,
       unit: "output-px",
-      readBytes: c.internalPixels * (8 + 4 + 4) + c.outputPixels * 8, // input HDR + dilatedVelocity + tsrMeta + prev_history rgba16f
-      writeBytes: c.outputPixels * 8, // single output_history rgba16float write (+1 B convergence in 3-Pass)
+      readBytes: c.internalPixels * (8 + 8 + 4) + c.outputPixels * (8 + 1), // input HDR + dilatedVelocity rgba16f + tsrMeta rgba8 + prev_history rgba16f + prev_convergence r8
+      writeBytes: c.outputPixels * (8 + 1), // output_history rgba16f (8 B) + next_convergence r8unorm (1 B)
       flops: c.outputPixels * 160,
-      texels: c.outputPixels * 13,
-      note: "NativeTSR Lanczos2 upsampling + temporal accumulation (single rgba16f history/output write)"
+      texels: c.outputPixels * 14,
+      note: "NativeTSR Lanczos2 upsampling + temporal accumulation + r8 convergence memory"
     })
   },
   {
@@ -1156,6 +1156,7 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
 export function evaluateSteadyRoofline({
   capture,
   frameGraph = null,
+  frameGraphBeforeSteady = null,
   gpuProfile,
   viewport = [1920, 1080],
   renderScale = 1.0,
@@ -1229,7 +1230,20 @@ export function evaluateSteadyRoofline({
 
   const fgSummary = frameGraph?.available ? frameGraph.summary : null;
   const deadResources = fgSummary?.deadOrSingleUseResourceCount ?? 0;
-  const historyStorms = fgSummary?.historyStormCount ?? 0;
+  // When both start-of-steady and end-of-steady snapshots are provided, detect ANY steady-window
+  // invalidation (delta > 0 on an active history) rather than conflating intentional startup / multi-pose
+  // reset_temporal_and_caches calls with runtime invalidation storms.
+  let historyStorms = fgSummary?.historyStormCount ?? 0;
+  if (frameGraph?.available && frameGraphBeforeSteady?.available) {
+    const beforeCounts = new Map(
+      (frameGraphBeforeSteady.temporal?.histories ?? []).map((h) => [h.name, Number(h.invalidationCount ?? 0)])
+    );
+    historyStorms = (frameGraph.temporal?.histories ?? []).filter((h) => {
+      if (!h.active) return false;
+      const before = beforeCounts.get(h.name) ?? 0;
+      return Number(h.invalidationCount ?? 0) - before > 0;
+    }).length;
+  }
   const livePassCount = fgSummary?.livePassCount ?? null;
 
   const checks = {
