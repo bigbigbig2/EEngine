@@ -62,3 +62,22 @@ verifies:
 
 画面（`scene-0.png`，线性相对误差）：A1↔A2 0.48%，A1↔B1 0.36%，A2↔B2 0.46%。时间戳以约 0.066 ms 为量化步长，P50 相同是量化造成的。
 
+## 2.7 Card D 收口复测：Fresh-Profile Bistro 冷启动（2026-12-13，RTX 2060 SUPER 8 GB，Card D + TSR-a 收口）
+
+原件 `.local/audit/pso-compile/2026-12-13T16-50-21.596Z-bistro-capture/`（独立全新 Chrome Profile，关闭 shader 磁盘缓存，并发上限 8）。本轮验证 Card D 清零主循环同步管线编译（`syncPipelineCreations = 0`）、单 `GPUShaderModule` + WGSL `override` 特化及数据驱动 2-PSO `1/8 HW VT Feedback` 后的 Bistro 冷启动实际收益与剩余瓶颈。
+
+| Bistro Fresh-Profile 冷加载指标 | 2026-11-21 基线（并发 4） | 2026-12-13 Card D（并发 8） | 变化 |
+| --- | ---: | ---: | ---: |
+| 材质 Program / PSO 数（失败数） | 50 / 50（0） | **19 / 19（0）** | **-62.0%** |
+| 材质 PSO 编译总时长（sum） | 70.9 s | **40.97 s** | **-42.2%** |
+| 单 PSO 中位 / 最大编译时长 | 1.25 / 4.41 s | 2.10 / 5.76 s | +68% / +31%（单片展开含新光追/VT 路径） |
+| 去注释 WGSL 总规模 / 中位 | 3.58 MB / 70.0 KB | **1.78 MB / 96.2 KB** | **-50.3%** |
+| 初始化完成 / 首次提交 / 首个完成帧 | 2.3 / 15.2 / 15.5 s | 4.58 / 16.30 / 16.40 s | — |
+| `nativeMaterialsMs`（着色器源码生成与调度） | — | **3.87 s** | — |
+| 材质 PSO 编译窗口（首个模块至末个 PSO） | 7.4 → 26.6 s（19.2 s） | 10.92 → 31.07 s（**20.15 s**） | 有效并行度 2.03 |
+| 首个完整材质完成时间 | 28.0 s | **24.68 s** | **-11.9%** |
+| 首次提交 → 首个完整材质：`rAF > 50 ms` / p95 / max | — / — / 116 ms | **4 次 / 14.1 ms / 104.1 ms** | `syncPipelineCreations = 0` |
+
+**诚实差距与下一步归属（Card G）：** 尽管材质管线总数（`-62%`）、WGSL 体积（`-50.3%`）与编译总和（`-42.2%`）显著下降且主线程同步编译已彻底清零，但总编译窗口 `20.15 s`（及 `firstFullMaterialCompletedAtMs = 24.68 s`）距离终局 `<= 4.0 s` 仍有明显差距。相关性分析显示瓶颈未转移：编译耗时与展开后内联体积（`inlinedBytes r = 0.88`，对数斜率 `1.74`）、内联纹理采样数（`r = 0.86`）及 `virtual_texture`（`r = 0.86`）强相关，原因在于现役 `GpuNativeMaterialScene.ts` 仍对 19 个 `!usesVt` / 变体材质各自生成完整计算着色器核。该瓶颈按 [重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md) 正式挂账至 **Card G**（解除 `!usesVt` 封锁落地零 `switch` `Uber-VT-Pure` + 拆出 `MicroVisAttrInterpolate` 微三角前端），届时再行 Fresh-Profile 复测验证 `<= 4.0 s`。
+
+
