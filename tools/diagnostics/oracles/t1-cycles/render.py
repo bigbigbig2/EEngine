@@ -217,11 +217,16 @@ class Graph:
         """OpenPBR 1.1 coat-induced base roughness broadening: min(1, (rb^4 + 2 * wc * rc^4)^0.25)."""
         if isinstance(rb, (int, float)) and isinstance(rc, (int, float)) and isinstance(coat_weight, (int, float)):
             wc = max(0.0, min(1.0, float(coat_weight)))
-            return min(1.0, (float(rb) ** 4 + 2.0 * wc * (float(rc) ** 4)) ** 0.25)
+            rb_c = max(0.0, float(rb))
+            rc_c = max(0.0, float(rc))
+            return min(1.0, (rb_c ** 4 + 2.0 * wc * (rc_c ** 4)) ** 0.25)
         wc = self.math("MINIMUM", self.math("MAXIMUM", coat_weight, 0.0), 1.0)
-        rb4 = self.math("POWER", rb, 4.0)
-        rc4 = self.math("POWER", rc, 4.0)
-        broad = self.math("POWER", self.math("ADD", rb4, self.math("MULTIPLY", self.math("MULTIPLY", wc, 2.0), rc4)), 0.25)
+        rb_c = self.math("MAXIMUM", rb, 0.0)
+        rc_c = self.math("MAXIMUM", rc, 0.0)
+        rb4 = self.math("POWER", rb_c, 4.0)
+        rc4 = self.math("POWER", rc_c, 4.0)
+        sum4 = self.math("MAXIMUM", self.math("ADD", rb4, self.math("MULTIPLY", self.math("MULTIPLY", wc, 2.0), rc4)), 1e-12)
+        broad = self.math("POWER", sum4, 0.25)
         return self.math("MINIMUM", broad, 1.0)
 
     def sample(self, imgs, slot):
@@ -411,7 +416,7 @@ def make_material(m, imgs, contact_ao_distance, glass):
     # 2) Coat-induced base roughness broadening: r_b' = min(1, (r_b^4 + 2 * wc * r_c^4)^0.25).
     # 3) Dielectric-slab TIR diffuse darkening Delta(rho_d, K0 = 0.59635) isolated strictly to dielectric diffuse.
     pure_metal = (orm is None) and (metal_factor >= 1.0 - 1e-6)
-    pure_dielectric = (orm is None) and (metal_factor <= 1e-6)
+    pure_dielectric = metal_factor <= 1e-6
     if cc > 0 and not glass:
         coated_rough = g.openpbr_coat_base_roughness(rough_val, cc_rough_val, cc_weight_val)
         coated_ior = g.smix(cc_weight_val, ior_val, ior_val / 1.5)
