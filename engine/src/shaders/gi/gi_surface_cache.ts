@@ -4,6 +4,8 @@ import {
   GI_WORLD_TRACE_WGSL,
 } from "./gi_world_trace.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
+import { cloudBindingsWgsl } from "../clouds.js";
+import { giSurfaceWeatherWgsl } from "../native/native_surface_weather.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
 import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
@@ -623,14 +625,16 @@ struct GiSurfaceCacheGeometry {
 
 fn gi_surface_cache_write_material(slot: u32, albedo: vec3f, emission: vec3f, specWord: u32) {
   let base = slot * ${GI_SURFACE_CACHE_MATERIAL_WORDS}u;
-  let spec4 = select(vec4f(0.04, 0.04, 0.04, 0.88), unpack4x8unorm(specWord), specWord != 0u);
-  let rEff = clamp(spec4.a, 0.04, 1.0);
-  let f0Unit = clamp((spec4.rgb - vec3f(0.04)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
-  let r5 = u32(round(f0Unit.r * 31.0)) & 31u;
-  let g6 = u32(round(f0Unit.g * 63.0)) & 63u;
-  let b5 = u32(round(f0Unit.b * 31.0)) & 31u;
+  // specWord carries floorless sqrt-encoded (sqrt(F0.rgb), sqrt(roughness)) matching deferred RT1 codec.
+  // Default fallback when specWord == 0u: F0 = 0.04 (sqrt=0.2), roughness = 0.88 (sqrt=0.93808315).
+  let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(specWord), specWord != 0u);
+  let rSqrt = clamp(spec4.a, 0.04472136, 1.0);
+  let f0Sqrt = clamp(spec4.rgb, vec3f(0.0), vec3f(1.0));
+  let r5 = u32(round(f0Sqrt.r * 31.0)) & 31u;
+  let g6 = u32(round(f0Sqrt.g * 63.0)) & 63u;
+  let b5 = u32(round(f0Sqrt.b * 31.0)) & 31u;
   let f0Rgb565 = r5 | (g6 << 5u) | (b5 << 11u);
-  gi_surface_cache_material[base] = pack4x8unorm(vec4f(albedo, rEff));
+  gi_surface_cache_material[base] = pack4x8unorm(vec4f(albedo, rSqrt));
   gi_surface_cache_material[base + 1u] = pack2x16float(emission.xy);
   gi_surface_cache_material[base + 2u] = (pack2x16float(vec2f(emission.z, 0.0)) & 0xffffu) | (f0Rgb565 << 16u);
 }
@@ -648,14 +652,14 @@ fn gi_surface_cache_read_material(slot: u32) -> GiSurfaceCacheMaterialValue {
   let w0 = unpack4x8unorm(gi_surface_cache_material[base]);
   let w2 = gi_surface_cache_material[base + 2u];
   let f0Bits = w2 >> 16u;
-  let f0Unit = vec3f(
+  let f0Sqrt = vec3f(
     f32(f0Bits & 31u) * (1.0 / 31.0),
     f32((f0Bits >> 5u) & 63u) * (1.0 / 63.0),
     f32((f0Bits >> 11u) & 31u) * (1.0 / 31.0)
   );
   result.albedo = w0.rgb;
-  result.roughness = clamp(select(0.88, w0.a, w0.a > 0.01), 0.04, 1.0);
-  result.f0 = vec3f(0.04) + f0Unit * 0.96;
+  result.roughness = select(0.88, max(0.002, w0.a * w0.a), w0.a > 0.001);
+  result.f0 = f0Sqrt * f0Sqrt;
   result.emission = vec3f(unpack2x16float(gi_surface_cache_material[base + 1u]),
     unpack2x16float(w2 & 0xffffu).x);
   return result;
@@ -1123,8 +1127,17 @@ fn gi_surface_cache_eval_slot_sun_spec(
   let vhOm = 1.0 - voH;
   let vhOm2 = vhOm * vhOm;
   let fSun = material.f0 + (vec3f(1.0) - material.f0) * (vhOm2 * vhOm2 * vhOm);
+  // Fdez-Agüera (JCGT 2019) multi-scattering GGX energy compensation matching primary BRDF.
+  let msP = clamp(rConv, 0.002, 1.0);
+  let msP2 = msP * msP;
+  let msE = clamp(
+    1.0 - msP2 * (0.39976 + 0.24150 * ndotv + 0.09411 * msP + 1.26988 * ndotv * msP - 0.82848 * ndotv * ndotv - 0.46991 * msP2),
+    0.28,
+    1.0
+  );
+  let msComp = vec3f(1.0) + material.f0 * (1.0 / msE - 1.0);
   let sunIrr = gi_surface_cache_world.sunIrradiance.xyz * (sun.x * ndotl);
-  return min(sunIrr * (dTerm * vTerm) * fSun, vec3f(28.0));
+  return min(sunIrr * (dTerm * vTerm) * fSun * msComp, vec3f(28.0));
 }
 
 fn gi_surface_cache_eval_slot_directional(
@@ -1145,8 +1158,10 @@ fn gi_surface_cache_eval_slot_directional(
   let schlick = om2 * om2 * om;
   let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
   let gSchlick = gloss * schlick;
-  // Exact white-furnace identity: (1 - m)*(1 - fdEnv) + fEnv == 1.0 identically for all m, r, ndotv.
-  let fdEnv = 0.04 + 0.96 * gSchlick;
+  // Exact white-furnace identity for any dielectric F0 <= 0.04 (including water 0.0204 & coated base 0.0) and metals:
+  // (1 - m)*(1 - fdEnv) + fEnv == 1.0 identically for all m, r, ndotv.
+  let diffF0 = min(material.f0, vec3f(0.04));
+  let fdEnv = diffF0 + (vec3f(1.0) - diffF0) * gSchlick;
   let fEnv = material.f0 + (vec3f(1.0) - material.f0) * gSchlick;
 
   // Invert sub-voxel diffuse-firefly emissive compression (knee 1.5 -> asymptote 3.5) for direct specular
@@ -1757,7 +1772,9 @@ ${CELL_BYTES_WGSL}
 ${CELL_STORAGE_WGSL}
 ${SCRATCH_WGSL}
 ${GI_WORLD_TRACE_WGSL}
+${giSurfaceWeatherWgsl()}
 ${giWorldEnvironmentWgsl(physical)}
+${physical ? cloudBindingsWgsl(2, 8, true) : ""}
 ${LIGHT_ATTENUATION_WGSL}
 ${sunVsm ? giSurfaceCacheSunVsmWgsl() : ""}
 
@@ -2335,7 +2352,25 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         let compressed = 1.5 + 2.0 * (excess / (excess + 2.0));
         cellEmission *= compressed / emEnergy;
       }
-      gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, cellEmission, bitcast<u32>(material.normal.w));
+      var cellAlbedo = material.diffuse.rgb;
+      var cellSpecWord = bitcast<u32>(material.normal.w);
+      if (
+        gi_surface_weather.params.x > 1.0e-4 ||
+        gi_surface_weather.params.y > 1.0e-4 ||
+        gi_surface_weather.params.z > 1.0e-4
+      ) {
+        let cellGeomW = gi_surface_cache_read_geometry(cellIndex);
+        let spec4W = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(cellSpecWord), cellSpecWord != 0u);
+        let f0RawW = spec4W.rgb * spec4W.rgb;
+        let rRawW = max(0.002, spec4W.a * spec4W.a);
+        let weathered = gi_apply_world_weather(cellGeomW.position, cellGeomW.normal, cellAlbedo, f0RawW, rRawW);
+        cellAlbedo = weathered.albedo;
+        cellSpecWord = pack4x8unorm(vec4f(
+          sqrt(clamp(weathered.f0, vec3f(0.0), vec3f(1.0))),
+          sqrt(clamp(weathered.roughness, 0.002, 1.0))
+        ));
+      }
+      gi_surface_cache_write_material(cellIndex, cellAlbedo, cellEmission, cellSpecWord);
       // Seed newborn cell E_ind from an adjacent converged LOD (+1 coarser first, then -1 finer)
       // so walking across 4 m / 8 m LOD boundaries does not cold-start fresh cells at black.
       let existingInd = gi_surface_cache_read_indirect(cellIndex);
@@ -2556,7 +2591,8 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
 
   let ndotl = dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz);
   let albedoLuminance = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
-  let surfaceActive = albedoLuminance > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.05;
+  let surfaceActive = albedoLuminance > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.01;
+  ${physical ? "let cloudSunVis = select(1.0, cloud_solar_world(geometry.position), ndotl > 0.0 && surfaceActive);" : "let cloudSunVis = 1.0;"}
   var sunFraction = 0.0;
   var sunFromVsm = false;
   ${sunVsm ? `if ndotl > 0.0 && surfaceActive {
@@ -2588,7 +2624,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     }
     if vsmFine && vsm_visibility_qualified {
       sunFromVsm = true;
-      sunFraction = clamp(vsmVis, 0.0, 1.0);
+      sunFraction = clamp(vsmVis * cloudSunVis, 0.0, 1.0);
       flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
     }
   }` : ""}
@@ -2602,7 +2638,12 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     if sunHit.kind == ${0}u {
       flags |= GI_SURFACE_CACHE_SUN_VALID;
     } else if sunHit.kind == ${1}u {
-      flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
+      if (cloudSunVis < 0.9999) {
+        sunFraction = clamp(cloudSunVis, 0.0, 1.0);
+        flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
+      } else {
+        flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
+      }
     }
   } else {
     // Facing away from sun or zero albedo: sun visibility is deterministically 0;

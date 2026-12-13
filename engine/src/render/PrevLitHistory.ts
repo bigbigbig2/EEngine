@@ -99,13 +99,12 @@ fn downsample_prev_lit_mip(@builtin(global_invocation_id) id: vec3u) {
       let p = min(base + vec2u(dx, dy), src_dims - vec2u(1u));
       let s = textureLoad(src_mip, vec2i(p), 0);
       if s.a > 0.5 {
-        let rgb = max(s.rgb, vec3f(0.0));
-        let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
-        // Gentle highlight-preserving Karis weight (0.02 vs 0.25) retains lamp/emissive energy
-        // in glossy reflection mips while suppressing extreme >50 single-pixel fireflies.
-        let w = 1.0 / (1.0 + lum * 0.02);
-        sum_rgb += rgb * w;
-        sum_w += w;
+        let raw = max(s.rgb, vec3f(0.0));
+        // Card E H31: unbiased uniform box average preserves expectation across high-variance reflection mips
+        // (removes Karis 1/(1 + 0.02*lum) luminance-dependent darkening while retaining finite FP16 clamp).
+        let rgb = select(vec3f(0.0), clamp(raw, vec3f(0.0), vec3f(65000.0)), all(raw == raw) && all(abs(raw) <= vec3f(3.402823e38)));
+        sum_rgb += rgb;
+        sum_w += 1.0;
         valid_cnt += 1.0;
       }
     }

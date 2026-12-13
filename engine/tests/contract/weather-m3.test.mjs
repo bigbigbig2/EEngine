@@ -108,8 +108,8 @@ test("W3-R cloud admission, 3-tier quality specs, and 288 B ABI packing (incl. W
     windAdvectXZ: [45, -18],
     windDir: [0.8, 0.6],
   });
-  assert.equal(CLOUD_PARAMETERS_BYTES, 288);
-  assert.equal(data.byteLength, 288);
+  assert.equal(CLOUD_PARAMETERS_BYTES, 320);
+  assert.equal(data.byteLength, 320);
   assert.equal(data[0], 1); // enabled
   assert.equal(data[1], Math.fround(0.52)); // coverage
   assert.equal(data[2], 12.5); // time
@@ -168,9 +168,9 @@ test("W3-R anti-shortcut WGSL contracts: WickedEngine 4-octave MS, sebh tiling, 
   assert.doesNotMatch(CLOUD_DENSITY_AND_LIGHTING_WGSL, /silver_boost|silver_lining/);
   assert.doesNotMatch(CLOUD_DENSITY_AND_LIGHTING_WGSL, /\*\s*2\.8/);
   assert.doesNotMatch(CLOUD_DENSITY_AND_LIGHTING_WGSL, /\*\s*1\.45/);
-  // Lightweight IBL must NOT delegate to full cloud_march_ray
+  // Lightweight IBL must NOT delegate to full cloud_march_ray; USGRF Pillar 1 reads 1-tap CloudLightGrid
   assert.doesNotMatch(CLOUD_IBL_WGSL, /cloud_march_ray/);
-  assert.match(CLOUD_IBL_WGSL, /cloud_bsm_optical_depth/);
+  assert.match(CLOUD_IBL_WGSL, /cloud_sample_light_grid/);
 
   // 3. CloudView: HZB single-tap depth, Takram 5-tap Catmull-Rom + clipAABB + getClosestFragment, zero nested depth loop
   const cloudViewSrc = await readFile(

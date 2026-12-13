@@ -29,7 +29,7 @@ fn environment_ibl_diffuse_energy(directional_albedo: vec3f) -> vec3f {
 
 fn environment_approx_ggx_energy_compensation(no_v: f32, roughness: f32, f0: vec3f) -> vec3f {
   let nv = clamp(no_v, 0.0, 1.0);
-  let p = clamp(roughness, 0.04, 1.0);
+  let p = clamp(roughness, 0.002, 1.0);
   let p2 = p * p;
   let e_approx = clamp(
     1.0 - p2 * (0.39976 + 0.24150 * nv + 0.09411 * p + 1.26988 * nv * p - 0.82848 * nv * nv - 0.46991 * p2),
@@ -52,8 +52,19 @@ fn environment_clearcoat_dfg_fresnel(
   roughness: f32,
   weight: f32
 ) -> f32 {
-  let coat_dfg = sample_environment_dfg(lut, linear_clamp, clamp(no_v, 0.0, 1.0), clamp(roughness, 0.04, 1.0));
+  let coat_dfg = sample_environment_dfg(lut, linear_clamp, clamp(no_v, 0.0, 1.0), clamp(roughness, 0.002, 1.0));
   let coat_e = environment_dfg_multi_scatter(coat_dfg, vec3f(0.04)).x;
   return clamp(coat_e * weight, 0.0, 1.0);
+}
+
+// OpenPBR 1.1 / Cycles Principled v2 clearcoat TIR diffuse darkening ratio (coat IOR = 1.5 -> K0 = 0.59635).
+// Exact 1.0 at albedo = 1.0 (White Furnace), -42.5% saturation deepening at albedo = 0.5 with coat = 1.0.
+fn environment_coat_tir_ratio(albedo: vec3f, weight: f32) -> vec3f {
+  if (weight <= 0.0) {
+    return vec3f(1.0);
+  }
+  let k0 = 0.59635;
+  let full_tir = vec3f(1.0 - k0) / max(vec3f(1.0) - clamp(albedo, vec3f(0.0), vec3f(1.0)) * k0, vec3f(1.0e-4));
+  return mix(vec3f(1.0), full_tir, clamp(weight, 0.0, 1.0));
 }
 `;

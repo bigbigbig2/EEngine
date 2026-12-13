@@ -12,6 +12,7 @@ import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from
 import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "../gi/gi_world_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../gi/gi_surface_cache.js";
 import { giWorldEnvironmentWgsl } from "../gi/gi_world_environment.js";
+import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
 
 export { SSSR_VNDF_WGSL };
 
@@ -274,6 +275,7 @@ ${SSSR_MATH_WGSL}
 ${SSSR_MIRROR_ITEM_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${SSSR_VNDF_WGSL}
+${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${air ? ATMOSPHERE_RUNTIME_WGSL : ""}
 ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 
@@ -303,6 +305,7 @@ struct ReflGiProbeGeom {
 @group(2) @binding(0) var gi_oct_filtered: texture_2d<f32>;
 @group(2) @binding(1) var<storage, read> gi_probe_geom: array<ReflGiProbeGeom>;
 @group(2) @binding(2) var linear_sampler: sampler;
+@group(2) @binding(9) var env_specular_atlas: texture_2d<f32>;
 ${
   air
     ? `
@@ -489,7 +492,8 @@ fn refl_sample_gi_oct(
   world_pos: vec3f,
   view_depth: f32,
   surface_normal: vec3f,
-  reflection_dir: vec3f
+  reflection_dir: vec3f,
+  inv_oct_scale: f32
 ) -> vec4f {
   let probe_dims = (frame.dimensions.xy + vec2u(15u)) / 16u;
   let oct_dims = textureDimensions(gi_oct_filtered, 0);
@@ -549,7 +553,7 @@ fn refl_sample_gi_oct(
       let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
       let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
       let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
-      let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+      let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * inv_oct_scale, vec3f(0.0), vec3f(65000.0));
       if (oct_val.a >= 0.0 && sssr_finite3(rad709)) {
         rad_acc += rad709 * w;
         sky_acc += saturate(oct_val.a) * w;
@@ -594,7 +598,7 @@ fn refl_sample_gi_oct(
         let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
         let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
         let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
-        let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+        let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * inv_oct_scale, vec3f(0.0), vec3f(65000.0));
         if (oct_val.a >= 0.0 && sssr_finite3(rad709)) {
           rad_acc += rad709 * w;
           sky_acc += saturate(oct_val.a) * w;
@@ -819,7 +823,14 @@ fn main(
   //   convexly without an alpha = 1.0 overwrite or final_conf = 0.25 step cliff.
   let want_hiz_glint = m4_refl && hit_has_surf && final_conf >= 0.85 && chosen_alpha < frame.settings.x && frame.physical.w > 0.5;
   if ((final_conf < 0.99 || want_hiz_glint) && frame.physical.z > 0.5) {
-    let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
+    let inv_oct_scale = 1.0 / clamp(exp_cur, 1.0e-4, 1.0e4);
+    let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir, inv_oct_scale);
+    let oct_sky_rad = select(
+      vec3f(0.0),
+      gi_oct.a * sample_native_environment_atlas(env_specular_atlas, linear_sampler, world_dir, sqrt(max(chosen_alpha, 0.0))),
+      gi_oct.a > 1.0e-4 && textureDimensions(env_specular_atlas, 0).x > 1u
+    );
+    let oct_total_rad = gi_oct.rgb + oct_sky_rad;
     let miss_w = 1.0 - final_conf;
     if (m4_refl) {
       let hiz_conf = final_conf;
@@ -843,7 +854,7 @@ fn main(
         }
       }
       if (gi_oct.a >= 0.0) {
-        final_rad709_premul += gi_oct.rgb * (exp_cur * miss_w);
+        final_rad709_premul += oct_total_rad * (exp_cur * miss_w);
         final_conf = 1.0;
         store_alpha = 1.0;
         if (distance < 0.0) {
@@ -881,7 +892,7 @@ fn main(
       if (want_sdf) {
         if (gi_oct.a >= 0.0) {
           let fb_blend = 0.80 * miss_w;
-          final_rad709_premul += gi_oct.rgb * (exp_cur * fb_blend);
+          final_rad709_premul += oct_total_rad * (exp_cur * fb_blend);
           final_conf = clamp(final_conf + fb_blend, 0.0, 1.0);
           if (distance < 0.0) {
             distance = 6.0;
@@ -909,7 +920,7 @@ fn main(
         let max_a = max(frame.settings.x, 0.06);
         let rough_t = smoothstep(0.026, max_a, chosen_alpha);
         let gi_blend = mix(0.85, 0.55, rough_t) * miss_w;
-        final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
+        final_rad709_premul += oct_total_rad * (exp_cur * gi_blend);
         final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
         store_alpha = final_conf;
         if (distance < 0.0) {

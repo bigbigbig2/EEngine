@@ -76,6 +76,10 @@ export interface PhysicalWeatherSnapshot {
   readonly lightningRadius?: number;
   readonly lightningColor?: readonly [number, number, number];
   readonly lightningIntensity?: number;
+  // USGRF Pillar 1: cloud-to-ground lightning bolt endpoints for analytic SkyCloudField solid-angle splat
+  readonly lightningBoltTop?: readonly [number, number, number];
+  readonly lightningBoltGround?: readonly [number, number, number];
+  readonly lightningBoltIntensity?: number;
 }
 
 export const CLOUD_SHAPE_SCALE_DEFAULT = 3600;
@@ -225,7 +229,8 @@ export class PhysicalWeatherInput {
       !(next.marchJitter === undefined || typeof next.marchJitter === "boolean" || next.marchJitter === "spatial") ||
       !validScale(next.cloudReactive, 0, 1) ||
       !validScale(next.lightningRadius, 0, 50000) ||
-      !validScale(next.lightningIntensity, 0, 1000)
+      !validScale(next.lightningIntensity, 0, 1000) ||
+      !validScale(next.lightningBoltIntensity, 0, 1000)
     ) {
       throw new RangeError("Invalid physical weather input");
     }
@@ -247,6 +252,24 @@ export class PhysicalWeatherInput {
               next.lightningColor[0],
               next.lightningColor[1],
               next.lightningColor[2],
+            ] as const),
+          }
+        : {}),
+      ...(next.lightningBoltTop
+        ? {
+            lightningBoltTop: Object.freeze([
+              next.lightningBoltTop[0],
+              next.lightningBoltTop[1],
+              next.lightningBoltTop[2],
+            ] as const),
+          }
+        : {}),
+      ...(next.lightningBoltGround
+        ? {
+            lightningBoltGround: Object.freeze([
+              next.lightningBoltGround[0],
+              next.lightningBoltGround[1],
+              next.lightningBoltGround[2],
             ] as const),
           }
         : {}),
@@ -286,12 +309,16 @@ export interface PackCloudParametersOptions {
   readonly lightZ?: readonly [number, number, number];
   readonly cascade0Anchor?: readonly [number, number, number];
   readonly cascade1Anchor?: readonly [number, number, number];
+  readonly cascade2Anchor?: readonly [number, number, number];
   readonly cascade0Extent?: number;
   readonly cascade1Extent?: number;
+  readonly cascade2Extent?: number;
+  readonly lightGridOrigin?: readonly [number, number, number];
+  readonly lightGridHalfExtent?: number;
 }
 
 /**
- * Packs the 288-byte (18 vec4f) W3-R CloudParameters uniform matching CLOUD_TYPES_WGSL.
+ * Packs the 320-byte (20 vec4f) USGRF Pillar 1 CloudParameters uniform matching CLOUD_TYPES_WGSL.
  */
 export function packCloudParameters(
   weather: PhysicalWeatherSnapshot,
@@ -323,8 +350,12 @@ export function packCloudParameters(
   const lz = options?.lightZ ?? [sun[0] ?? 0, sun[1] ?? 1, sun[2] ?? 0];
   const c0 = options?.cascade0Anchor ?? [anchor[0] ?? 0, anchor[1] ?? 0, anchor[2] ?? 0];
   const c1 = options?.cascade1Anchor ?? c0;
-  const ext0 = options?.cascade0Extent ?? 14000;
-  const ext1 = options?.cascade1Extent ?? 65000;
+  const c2 = options?.cascade2Anchor ?? c1;
+  const ext0 = options?.cascade0Extent ?? 2048;
+  const ext1 = options?.cascade1Extent ?? 14000;
+  const ext2 = options?.cascade2Extent ?? 65000;
+  const lgOrigin = options?.lightGridOrigin ?? [anchor[0] ?? 0, anchor[1] ?? 0, anchor[2] ?? 0];
+  const lgHalfExtent = options?.lightGridHalfExtent ?? 16000;
 
   // Strictly energy-conserving multi-scattering decay factors (a <= 0.82, b in [0.15, 0.85])
   const msScattering = Math.max(0.0, Math.min(0.82, weather.multiScatterBoost));
@@ -410,6 +441,10 @@ export function packCloudParameters(
   data.set([lPos[0], lPos[1], lPos[2], weather.lightningRadius ?? 0], 64);
   // 17: lightning_color_intensity
   data.set([lCol[0], lCol[1], lCol[2], weather.lightningIntensity ?? 0], 68);
+  // 18: cascade2_anchor (w = cascade2_extent_m)
+  data.set([c2[0], c2[1], c2[2], ext2], 72);
+  // 19: light_grid_origin_extent (w = half_extent_m)
+  data.set([lgOrigin[0], lgOrigin[1], lgOrigin[2], lgHalfExtent], 76);
 
   return data;
 }

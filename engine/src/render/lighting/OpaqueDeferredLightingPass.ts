@@ -22,8 +22,11 @@ import {
 } from "../../shaders/native/native_surface.js";
 import {
   DEFERRED_SUN_BEND_SSS_BINDING,
+  OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES,
+  OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING,
+  OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES,
   OPAQUE_DEFERRED_LOCAL_TERMS_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
@@ -164,6 +167,7 @@ export class OpaqueDeferredLightingPass {
   private dummyDepthPyramidView: GPUTextureView | null = null;
   private readonly sunShadowPipelines = new Map<string, LocalPipelineEntry>();
   private halfResGiPipeline: LocalPipelineEntry | null = null;
+  private halfResGiTermsPipeline: LocalPipelineEntry | null = null;
   private halfGiDiffTexture: GPUTexture | null = null;
   private halfGiDiffView: GPUTextureView | null = null;
   private halfGiSpecTexture: GPUTexture | null = null;
@@ -171,8 +175,12 @@ export class OpaqueDeferredLightingPass {
   private halfGiMetaTexture: GPUTexture | null = null;
   private halfGiMetaView: GPUTextureView | null = null;
   private halfGiSize: readonly [number, number] = [0, 0];
+  private halfGiEnvBuffer: GPUBuffer | null = null;
+  private halfGiEnvSize: readonly [number, number] = [0, 0];
   private dummyGiOctTexture: GPUTexture | null = null;
   private dummyGiOctView: GPUTextureView | null = null;
+  private dummyGiEnvShTexture: GPUTexture | null = null;
+  private dummyGiEnvShView: GPUTextureView | null = null;
   private dummyGiProbeGeomBuffer: GPUBuffer | null = null;
   private halfGiLinearSampler: GPUSampler | null = null;
   private readonly useF16: boolean;
@@ -200,8 +208,9 @@ export class OpaqueDeferredLightingPass {
   private sunShadowMaskTexture: GPUTexture | null = null;
   private sunShadowMaskView: GPUTextureView | null = null;
   private sunShadowMaskSize: readonly [number, number] = [0, 0];
-  /** Capture-only lighting-term buffer & RGB local-lobe carrier (M0 / C0 / Card B); 0 B while unarmed. */
+  /** Capture-only lighting-term buffer & RGB local/env/sun sub-term carriers (M0 / C0 / Card B / Card E); 0 B while unarmed. */
   private lightingTermsBuffer: GPUBuffer | null = null;
+  private lightingTermsExtBuffer: GPUBuffer | null = null;
   private lightingTermsInfo: { width: number; height: number; frame: number } | null = null;
   private lightingTermsFrame = 0;
   private localTermsTexture: GPUTexture | null = null;
@@ -335,7 +344,7 @@ export class OpaqueDeferredLightingPass {
     halfGiMeta: GPUTexture | null;
     sunShadowMask: GPUTexture | null;
     sunShadowInputs: Readonly<SunShadowProbeInputs>;
-    lightingTerms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null;
+    lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
   }> {
     return {
       halfGiDiff: this.halfGiDiffTexture,
@@ -345,7 +354,7 @@ export class OpaqueDeferredLightingPass {
       sunShadowInputs: this.lastSunShadowInputs,
       lightingTerms:
         this.lightingTermsBuffer !== null && this.lightingTermsInfo !== null
-          ? { buffer: this.lightingTermsBuffer, ...this.lightingTermsInfo }
+          ? { buffer: this.lightingTermsBuffer, extBuffer: this.lightingTermsExtBuffer, ...this.lightingTermsInfo }
           : null
     };
   }
@@ -1543,7 +1552,7 @@ export class OpaqueDeferredLightingPass {
     return this.sunShadowMaskView;
   }
 
-  private buildHalfResGiResources(): {
+  private buildHalfResGiResources(lightingTerms = false): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
   } {
@@ -1567,10 +1576,18 @@ export class OpaqueDeferredLightingPass {
       texture(6, "float"),
       texture(7, "float"),
       { binding: 8, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 9, visibility: COMPUTE, sampler: { type: "filtering" } }
+      { binding: 9, visibility: COMPUTE, sampler: { type: "filtering" } },
+      texture(10, "uint"),
+      texture(11, "uint"),
+      ...(lightingTerms
+        ? [{ binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }]
+        : [])
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
+      texture(5, "float"),
+      texture(6, "float"),
+      { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } },
       texture(17, "uint"),
       texture(18, "uint"),
       texture(19, "unfilterable-float")
@@ -1580,18 +1597,22 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: opaqueDeferredHalfResGiWgsl(NATIVE_GI_DIFFUSE_WGSL, false)
+      source: opaqueDeferredHalfResGiWgsl(NATIVE_GI_DIFFUSE_WGSL, false, lightingTerms)
     };
   }
 
-  private prepareHalfResGi(priority = PipelineCompilationPriority.Normal): Promise<void> {
-    if (this.halfResGiPipeline !== null) {
-      return this.halfResGiPipeline.ready;
+  private prepareHalfResGi(
+    priority = PipelineCompilationPriority.Normal,
+    lightingTerms = false
+  ): Promise<void> {
+    const existing = lightingTerms ? this.halfResGiTermsPipeline : this.halfResGiPipeline;
+    if (existing !== null) {
+      return existing.ready;
     }
-    const { layouts, source } = this.buildHalfResGiResources();
+    const { layouts, source } = this.buildHalfResGiResources(lightingTerms);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
-      "Opaque deferred/GI half-res resolve/f32",
+      lightingTerms ? "Opaque deferred/GI half-res resolve/f32/terms" : "Opaque deferred/GI half-res resolve/f32",
       layouts,
       source,
       priority
@@ -1600,22 +1621,64 @@ export class OpaqueDeferredLightingPass {
         entry.pipeline = pipeline;
       })
       .catch((error) => {
-        if (this.halfResGiPipeline === entry) {
+        if (lightingTerms) {
+          if (this.halfResGiTermsPipeline === entry) this.halfResGiTermsPipeline = null;
+        } else if (this.halfResGiPipeline === entry) {
           this.halfResGiPipeline = null;
         }
         throw error;
       });
     Object.assign(entry, { ready });
-    this.halfResGiPipeline = entry;
+    if (lightingTerms) {
+      this.halfResGiTermsPipeline = entry;
+    } else {
+      this.halfResGiPipeline = entry;
+    }
     return ready;
   }
 
-  private getReadyHalfResGiOrKickAsync(): LocalPipelineEntry | null {
-    if (this.halfResGiPipeline !== null && this.halfResGiPipeline.pipeline !== undefined) {
-      return this.halfResGiPipeline;
+  private getReadyHalfResGiOrKickAsync(lightingTerms = false): LocalPipelineEntry | null {
+    const existing = lightingTerms ? this.halfResGiTermsPipeline : this.halfResGiPipeline;
+    if (existing !== null && existing.pipeline !== undefined) {
+      return existing;
     }
-    void this.prepareHalfResGi(PipelineCompilationPriority.Material).catch(() => undefined);
+    void this.prepareHalfResGi(PipelineCompilationPriority.Material, lightingTerms).catch(() => undefined);
     return null;
+  }
+
+  private ensureHalfGiEnvTargets(halfWidth: number, halfHeight: number): GPUBuffer {
+    if (
+      this.halfGiEnvBuffer !== null &&
+      this.halfGiEnvSize[0] === halfWidth &&
+      this.halfGiEnvSize[1] === halfHeight
+    ) {
+      return this.halfGiEnvBuffer;
+    }
+    this.destroyHalfGiEnvTargets();
+    const byteLength = Math.max(16, halfWidth * halfHeight * 16);
+    this.halfGiEnvBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/half-res GI env (capture-only)",
+        size: byteLength,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      byteLength,
+      "Opaque deferred/half-res GI env (capture-only)",
+      "OpaqueDeferredLighting",
+      "profiler"
+    );
+    this.halfGiEnvSize = [halfWidth, halfHeight];
+    this.bindGroups.clear();
+    return this.halfGiEnvBuffer;
+  }
+
+  private destroyHalfGiEnvTargets(immediate = false): void {
+    if (this.halfGiEnvBuffer !== null) {
+      this.releaseTracked(this.halfGiEnvBuffer, immediate);
+      this.halfGiEnvBuffer = null;
+      this.halfGiEnvSize = [0, 0];
+      this.bindGroups.clear();
+    }
   }
 
   private ensureHalfGiTargets(width: number, height: number): {
@@ -1721,6 +1784,7 @@ export class OpaqueDeferredLightingPass {
       this.halfGiSize = [0, 0];
       this.bindGroups.clear();
     }
+    this.destroyHalfGiEnvTargets(immediate);
   }
 
   private prepareEnv(
@@ -1893,9 +1957,14 @@ export class OpaqueDeferredLightingPass {
       texture(9, "uint"),
       texture(10, "uint"),
       ...(profile.lightingTerms === true && profile.debugView !== true
-        ? [rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING), texture(OPAQUE_DEFERRED_LOCAL_TERMS_BINDING, "uint")]
+        ? [
+            rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING),
+            texture(OPAQUE_DEFERRED_LOCAL_TERMS_BINDING, "uint"),
+            rw(OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING)
+          ]
         : [])
     ];
+    const envTerms = profile.lightingTerms === true && profile.debugView !== true;
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
       texture(5, "float"),
@@ -1914,7 +1983,10 @@ export class OpaqueDeferredLightingPass {
         ? [
             texture(17, "unfilterable-float"),
             texture(18, "unfilterable-float"),
-            texture(19, "uint")
+            texture(19, "uint"),
+            ...(envTerms
+              ? [{ binding: OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING, visibility: COMPUTE, buffer: { type: "read-only-storage" as const } }]
+              : [])
           ]
         : []),
       ...(profile.ambientFill !== false ? [uniform(NATIVE_AMBIENT_FILL_BINDING)] : [])
@@ -2153,6 +2225,26 @@ export class OpaqueDeferredLightingPass {
     return this.dummyGiOctView;
   }
 
+  private ensureDummyGiEnvShView(): GPUTextureView {
+    if (this.dummyGiEnvShView !== null) {
+      return this.dummyGiEnvShView;
+    }
+    this.dummyGiEnvShTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/dummy GI env SH",
+        size: [1, 1],
+        format: "rgba32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      }),
+      1,
+      1,
+      "rgba32uint",
+      "Opaque deferred/dummy GI env SH"
+    );
+    this.dummyGiEnvShView = createNativeTextureView(this.dummyGiEnvShTexture);
+    return this.dummyGiEnvShView;
+  }
+
   private ensureDummyGiProbeGeomBuffer(): GPUBuffer {
     if (this.dummyGiProbeGeomBuffer !== null) {
       return this.dummyGiProbeGeomBuffer;
@@ -2224,6 +2316,8 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveGlobalIllumination?: boolean;
       readonly giOctFiltered?: GPUTexture;
       readonly giProbeGeometry?: GPUBuffer;
+      readonly giEnvDiffuse?: GPUTexture;
+      readonly giEnvVisibility?: GPUTexture;
     }
   ): void {
     const groupsX = Math.ceil(frame.width / 8);
@@ -2231,8 +2325,12 @@ export class OpaqueDeferredLightingPass {
     const depthView = createNativeTextureView(frame.depth);
     const debugView = frame.hasDebugView ?? frame.profile.debugView ?? false;
     const termsBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES;
+    const termsExtBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES;
     const lightingTerms =
-      lightingTermsCaptureArmed() && !debugView && termsBytes <= this.device.limits.maxStorageBufferBindingSize;
+      lightingTermsCaptureArmed() &&
+      !debugView &&
+      termsBytes <= this.device.limits.maxStorageBufferBindingSize &&
+      termsExtBytes <= this.device.limits.maxStorageBufferBindingSize;
     let ranLocalPass = false;
 
     // Pass 2A: Direct (N <= 2) | ReSTIR Mode A (0-B 1-Pass, !localShadows && N <= 16) | ReSTIR Mode B (2-Pass Spatiotemporal)
@@ -2673,7 +2771,7 @@ export class OpaqueDeferredLightingPass {
     const wantGi =
       frame.profile.globalIllumination && (frame.hasActiveGlobalIllumination ?? true);
     const compiledHalfGi = wantGi
-      ? this.getReadyHalfResGiOrKickAsync()
+      ? this.getReadyHalfResGiOrKickAsync(lightingTerms)
       : null;
     const effectiveGi = wantGi && compiledHalfGi !== null;
     const effectiveSunShadows = sunShadows && sunShadowMaskView !== null;
@@ -2751,6 +2849,20 @@ export class OpaqueDeferredLightingPass {
           "profiler"
         );
       }
+      if (this.lightingTermsExtBuffer === null || this.lightingTermsExtBuffer.size !== termsExtBytes) {
+        this.releaseTracked(this.lightingTermsExtBuffer);
+        this.lightingTermsExtBuffer = this.trackBuffer(
+          this.device.createBuffer({
+            label: "Opaque deferred/lighting terms ext (capture-only)",
+            size: termsExtBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          }),
+          termsExtBytes,
+          "Opaque deferred/lighting terms ext (capture-only)",
+          "OpaqueDeferredLighting",
+          "profiler"
+        );
+      }
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
       envG0Entries.push(
         { binding: OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING, resource: { buffer: this.lightingTermsBuffer } },
@@ -2759,12 +2871,15 @@ export class OpaqueDeferredLightingPass {
           resource: ranLocalPass
             ? this.ensureLocalTermsView(frame.width, frame.height)
             : this.ensureNeutralLocalTermsView()
-        }
+        },
+        { binding: OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING, resource: { buffer: this.lightingTermsExtBuffer } }
       );
     } else if (
       this.lightingTermsBuffer !== null ||
+      this.lightingTermsExtBuffer !== null ||
       this.localTermsTexture !== null ||
-      this.neutralLocalTermsTexture !== null
+      this.neutralLocalTermsTexture !== null ||
+      this.halfGiEnvBuffer !== null
     ) {
       this.destroyLightingTerms();
     }
@@ -2797,36 +2912,60 @@ export class OpaqueDeferredLightingPass {
       readonly diffView: GPUTextureView;
       readonly specView: GPUTextureView;
       readonly metaView: GPUTextureView;
+      readonly envBuffer?: GPUBuffer;
       readonly halfWidth: number;
       readonly halfHeight: number;
     } | null = null;
     if (envProfile.globalIllumination && compiledHalfGi !== null) {
-      halfGiTargets = this.ensureHalfGiTargets(frame.width, frame.height);
+      const baseHalfGi = this.ensureHalfGiTargets(frame.width, frame.height);
+      const envHalfGi = lightingTerms
+        ? this.ensureHalfGiEnvTargets(baseHalfGi.halfWidth, baseHalfGi.halfHeight)
+        : null;
+      if (!lightingTerms) {
+        this.destroyHalfGiEnvTargets();
+      }
+      halfGiTargets = envHalfGi !== null ? { ...baseHalfGi, envBuffer: envHalfGi } : baseHalfGi;
+      const halfGiG0Entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: { buffer: frame.settings } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: frame.deferredGbuf.rt2View },
+        { binding: 3, resource: halfGiTargets.diffView },
+        { binding: 4, resource: halfGiTargets.specView },
+        { binding: 5, resource: halfGiTargets.metaView },
+        { binding: 6, resource: frame.deferredGbuf.rt1View },
+        {
+          binding: 7,
+          resource:
+            frame.giOctFiltered !== undefined
+              ? createNativeTextureView(frame.giOctFiltered)
+              : this.ensureDummyGiOctView()
+        },
+        {
+          binding: 8,
+          resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
+        },
+        { binding: 9, resource: this.ensureHalfGiLinearSampler() },
+        {
+          binding: 10,
+          resource:
+            frame.giEnvDiffuse !== undefined
+              ? createNativeTextureView(frame.giEnvDiffuse)
+              : this.ensureDummyGiEnvShView()
+        },
+        {
+          binding: 11,
+          resource:
+            frame.giEnvVisibility !== undefined
+              ? createNativeTextureView(frame.giEnvVisibility)
+              : this.ensureDummyGiEnvShView()
+        },
+        ...(envHalfGi !== null ? [{ binding: 12, resource: { buffer: envHalfGi } }] : [])
+      ];
       const halfGiG0 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[0]!,
-        entries: [
-          { binding: 0, resource: { buffer: frame.settings } },
-          { binding: 1, resource: depthView },
-          { binding: 2, resource: frame.deferredGbuf.rt2View },
-          { binding: 3, resource: halfGiTargets.diffView },
-          { binding: 4, resource: halfGiTargets.specView },
-          { binding: 5, resource: halfGiTargets.metaView },
-          { binding: 6, resource: frame.deferredGbuf.rt1View },
-          {
-            binding: 7,
-            resource:
-              frame.giOctFiltered !== undefined
-                ? createNativeTextureView(frame.giOctFiltered)
-                : this.ensureDummyGiOctView()
-          },
-          {
-            binding: 8,
-            resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
-          },
-          { binding: 9, resource: this.ensureHalfGiLinearSampler() }
-        ]
+        entries: halfGiG0Entries
       });
-      const halfGiG1Wanted = new Set<number>([4, 17, 18, 19]);
+      const halfGiG1Wanted = new Set<number>([4, 5, 6, 15, 17, 18, 19]);
       const halfGiG1 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[1]!,
         entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
@@ -2868,7 +3007,10 @@ export class OpaqueDeferredLightingPass {
         ? [
             { binding: 17, resource: halfGiTargets.diffView },
             { binding: 18, resource: halfGiTargets.specView },
-            { binding: 19, resource: halfGiTargets.metaView }
+            { binding: 19, resource: halfGiTargets.metaView },
+            ...(lightingTerms && halfGiTargets.envBuffer !== undefined
+              ? [{ binding: OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING, resource: { buffer: halfGiTargets.envBuffer } }]
+              : [])
           ]
         : []),
       ...(ambientFill && !hasAmbientFillEntry ? [this.ensureNeutralAmbientFillEntry()] : []),
@@ -2926,6 +3068,7 @@ export class OpaqueDeferredLightingPass {
     this.megaLightsDenoiseTermsPipeline = null;
     this.sunShadowPipelines.clear();
     this.halfResGiPipeline = null;
+    this.halfResGiTermsPipeline = null;
     this.envPipelines.clear();
     this.shaderModules.clear();
     this.bindGroups.clear();
@@ -2940,6 +3083,9 @@ export class OpaqueDeferredLightingPass {
     this.releaseTracked(this.dummyGiOctTexture, true);
     this.dummyGiOctTexture = null;
     this.dummyGiOctView = null;
+    this.releaseTracked(this.dummyGiEnvShTexture, true);
+    this.dummyGiEnvShTexture = null;
+    this.dummyGiEnvShView = null;
     this.releaseTracked(this.dummyGiProbeGeomBuffer, true);
     this.dummyGiProbeGeomBuffer = null;
     this.halfGiLinearSampler = null;
@@ -2965,9 +3111,14 @@ export class OpaqueDeferredLightingPass {
   }
 
   private destroyLightingTerms(immediate = false): void {
-    const hadTextures = this.localTermsTexture !== null || this.neutralLocalTermsTexture !== null;
+    const hadTextures =
+      this.localTermsTexture !== null ||
+      this.neutralLocalTermsTexture !== null ||
+      this.halfGiEnvBuffer !== null;
     this.releaseTracked(this.lightingTermsBuffer, immediate);
     this.lightingTermsBuffer = null;
+    this.releaseTracked(this.lightingTermsExtBuffer, immediate);
+    this.lightingTermsExtBuffer = null;
     this.lightingTermsInfo = null;
     this.releaseTracked(this.localTermsTexture, immediate);
     this.localTermsTexture = null;
@@ -2976,6 +3127,7 @@ export class OpaqueDeferredLightingPass {
     this.releaseTracked(this.neutralLocalTermsTexture, immediate);
     this.neutralLocalTermsTexture = null;
     this.neutralLocalTermsView = null;
+    this.destroyHalfGiEnvTargets(immediate);
     if (hadTextures) {
       this.bindGroups.clear();
     }

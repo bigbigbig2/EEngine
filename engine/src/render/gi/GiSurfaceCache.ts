@@ -26,6 +26,12 @@ import {
   type GiDirtyBox,
 } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
+import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
+import { SURFACE_WEATHER_UNIFORM_BYTES } from "../../shaders/atmosphere/precipitation.js";
+import {
+  GI_SURFACE_WEATHER_OCCLUSION_BINDING,
+  GI_SURFACE_WEATHER_UNIFORM_BINDING,
+} from "../../shaders/native/native_surface_weather.js";
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
 import { GiExactTrace } from "./GiExactTrace.js";
@@ -52,10 +58,53 @@ const clampPipelines = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeli
  * declares that binding (gi_world_environment.ts), so a valid view must be supplied even
  * when its sampled value is never read for this frame's chosen branch. */
 const dummyEnvironmentViews = new WeakMap<GPUDevice, GPUTextureView>();
+const dummyCloudSolarMap = new WeakMap<GPUDevice, { readonly parameters: GPUBuffer; readonly bsm: GPUTextureView }>();
+const dummySurfaceWeatherMap = new WeakMap<GPUDevice, { readonly uniform: GPUBuffer; readonly occlusionPacked: GPUBuffer }>();
+
+function dummySurfaceWeather(device: GPUDevice): { readonly uniform: GPUBuffer; readonly occlusionPacked: GPUBuffer } {
+  let pair = dummySurfaceWeatherMap.get(device);
+  if (pair === undefined) {
+    const uniform = device.createBuffer({
+      label: "GI surface cache dummy surface weather uniform",
+      size: SURFACE_WEATHER_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const occlusionPacked = device.createBuffer({
+      label: "GI surface cache dummy precipitation occlusion",
+      size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    pair = { uniform, occlusionPacked };
+    dummySurfaceWeatherMap.set(device, pair);
+  }
+  return pair;
+}
+
+function dummyCloudSolar(device: GPUDevice): { readonly parameters: GPUBuffer; readonly bsm: GPUTextureView } {
+  let pair = dummyCloudSolarMap.get(device);
+  if (pair === undefined) {
+    const parameters = device.createBuffer({
+      label: "GI surface cache dummy cloud params",
+      size: CLOUD_PARAMETERS_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const bsmTex = device.createTexture({
+      label: "GI surface cache dummy cloud BSM",
+      size: [1, 1, 3],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    pair = { parameters, bsm: bsmTex.createView({ dimension: "2d-array" }) };
+    dummyCloudSolarMap.set(device, pair);
+  }
+  return pair;
+}
 const sharedLayouts = new WeakMap<GPUDevice, {
   readonly group1: GPUBindGroupLayout;
+  readonly group1BirthApply: GPUBindGroupLayout;
   readonly group3Decay: GPUBindGroupLayout;
-  readonly group3Birth: GPUBindGroupLayout;
+  readonly group3BirthRays: GPUBindGroupLayout;
+  readonly group3BirthApply: GPUBindGroupLayout;
   readonly group3Update: GPUBindGroupLayout;
   readonly group3UpdateVsm: GPUBindGroupLayout;
   readonly group0: GPUBindGroupLayout;
@@ -90,10 +139,20 @@ function sharedBufferLayouts(device: GPUDevice) {
       ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } });
     const group1 = device.createBindGroupLayout({ label: "GI surface cache group 1 (shared)", entries:
       [storage(0), storage(1), storage(2), storage(3), storage(4), storage(5), uniform(6), storage(7)] });
+    const group1BirthApply = device.createBindGroupLayout({ label: "GI surface cache group 1 (birth apply)", entries:
+      [storage(0), storage(1), storage(2), storage(3), storage(4), uniform(6)] });
     const group3Decay = device.createBindGroupLayout({ label: "GI surface cache group 3 (decay)", entries:
       [storage(0), storage(1), storage(2), uniform(3), storageRead(10)] });
-    const group3Birth = device.createBindGroupLayout({ label: "GI surface cache group 3 (birth)", entries:
-      [storage(0), storage(4), storageRead(6), storageRead(7), storageRead(11)] });
+    const group3BirthRays = device.createBindGroupLayout({ label: "GI surface cache group 3 (birth rays)", entries:
+      [storage(0), storage(4)] });
+    const group3BirthApply = device.createBindGroupLayout({ label: "GI surface cache group 3 (birth apply)", entries: [
+      storage(0),
+      storageRead(6),
+      storageRead(7),
+      storageRead(11),
+      uniform(GI_SURFACE_WEATHER_UNIFORM_BINDING),
+      storageRead(GI_SURFACE_WEATHER_OCCLUSION_BINDING),
+    ] });
     const group3Update = device.createBindGroupLayout({ label: "GI surface cache group 3 (update)", entries:
       [storage(1), storage(8), uniform(9), uniform(12), storageRead(13), storageRead(14)] });
     const vb = GI_SURFACE_CACHE_VSM_BINDINGS;
@@ -111,7 +170,7 @@ function sharedBufferLayouts(device: GPUDevice) {
       { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
     ] });
     const empty = device.createBindGroupLayout({ label: "GI surface cache empty placeholder", entries: [] });
-    layouts = { group1, group3Decay, group3Birth, group3Update, group3UpdateVsm, group0, empty };
+    layouts = { group1, group1BirthApply, group3Decay, group3BirthRays, group3BirthApply, group3Update, group3UpdateVsm, group0, empty };
     sharedLayouts.set(device, layouts);
   }
   return layouts;
@@ -129,7 +188,7 @@ function sharedBufferLayouts(device: GPUDevice) {
  * proven-working reference; check it specifically the first time a physical-sky scene drives
  * GI. */
 function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLayout {
-  const entries: GPUBindGroupLayoutEntry[] = physical ? [] : [
+  const entries: GPUBindGroupLayoutEntry[] = [
     { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
   ];
   if (physical) {
@@ -138,6 +197,8 @@ function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLa
       { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
       { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
       { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+      { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
     );
   }
   return device.createBindGroupLayout({ label: `GI surface cache group 2 (physical=${physical})`, entries });
@@ -152,13 +213,15 @@ async function compileOwner(
   const module = device.createShaderModule({ label: `GI surface cache (physical=${physical}, sunVsm=${sunVsm})`,
     code: giSurfaceCacheOwnerWgsl(physical, sunVsm) });
   const compile = PipelineCompilationQueue.forDevice(device);
-  const { group0, group1, group3Decay, group3Birth, group3Update: group3UpdateBase, group3UpdateVsm, empty } = sharedBufferLayouts(device);
+  const { group0, group1, group1BirthApply, group3Decay, group3BirthRays, group3BirthApply, group3Update: group3UpdateBase, group3UpdateVsm, empty } = sharedBufferLayouts(device);
   const group3Update = sunVsm ? group3UpdateVsm : group3UpdateBase;
   const group2 = environmentLayout(device, physical);
   const decayLayout = device.createPipelineLayout({ label: `GI surface cache decay layout`,
     bindGroupLayouts: [empty, group1, empty, group3Decay] });
-  const birthLayout = device.createPipelineLayout({ label: `GI surface cache birth layout`,
-    bindGroupLayouts: [empty, group1, empty, group3Birth] });
+  const birthRaysLayout = device.createPipelineLayout({ label: `GI surface cache birth rays layout`,
+    bindGroupLayouts: [empty, group1, empty, group3BirthRays] });
+  const birthApplyLayout = device.createPipelineLayout({ label: `GI surface cache birth apply layout`,
+    bindGroupLayouts: [group0, group1BirthApply, empty, group3BirthApply] });
   const updateLayout = device.createPipelineLayout({ label: `GI surface cache update layout (physical=${physical})`,
     bindGroupLayouts: [group0, group1, group2, group3Update] });
   const run = (entryPoint: string, layout: GPUPipelineLayout) => compile.run(() => device.createComputePipelineAsync({
@@ -167,8 +230,8 @@ async function compileOwner(
     run("gi_surface_cache_reset_queues", decayLayout),
     run("gi_surface_cache_decay", decayLayout),
     run("gi_surface_cache_compact_queues", decayLayout),
-    run("gi_surface_cache_birth_rays_pass", birthLayout),
-    run("gi_surface_cache_birth_apply", birthLayout),
+    run("gi_surface_cache_birth_rays_pass", birthRaysLayout),
+    run("gi_surface_cache_birth_apply", birthApplyLayout),
     run("gi_surface_cache_update_trace", updateLayout),
     run("gi_surface_cache_apply", updateLayout),
   ]);
@@ -261,11 +324,11 @@ export interface GiSurfaceCacheStepInput {
   readonly lightingResponse?: 0 | 1 | 2 | boolean;
   /** Optional G3b World light grid resources; falls back to an internal empty grid when omitted. */
   readonly lightGrid?: GiLightGridResources;
-  /**
-   * M1: this frame's sun VSM (same inputs as the froxel fog). When present, update_trace takes cell sun visibility
-   * from qualified VSM pages and keeps the SDF shadow ray only where the VSM has none.
-   */
+  /** M1: this frame's sun VSM (same inputs as the froxel fog). When present, update_trace takes cell sun visibility
+   * from qualified VSM pages and keeps the SDF shadow ray only where the VSM has none. */
   readonly sunVsm?: GiSunVsmInputs;
+  /** W5: shared 3D surface weather uniform + 512² packed PrecipitationOcclusionPass buffer (null when weather off). */
+  readonly surfaceWeather?: { readonly uniform: GPUBuffer; readonly occlusionPacked: GPUBuffer } | null;
   /** Supplied only when `materials.virtual` is true (VT-routed Native materials): the VT
    * residency owner's per-command query feedback ring (see `VirtualTextureResidency
    * .beginQueryFeedback`). NOT exercised by any GPU run yet (G1 steps 1-3 never reached a
@@ -313,8 +376,9 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly exactTrace: GiExactTrace;
   private readonly emptyGroup: GPUBindGroup;
   private readonly cacheGroup1: GPUBindGroup;
+  private readonly cacheGroup1BirthApply: GPUBindGroup;
   private readonly g3Decay: GPUBindGroup;
-  private readonly g3Birth: GPUBindGroup;
+  private readonly g3BirthRays: GPUBindGroup;
   private readonly bindGroups = new GpuBindGroupCache(64);
   private readonly worldUniformBuf = new ArrayBuffer(48);
   private readonly worldUniformF32 = new Float32Array(this.worldUniformBuf);
@@ -403,6 +467,18 @@ export class GiSurfaceCache extends GiGpuOwner {
         entries: [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
           .map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
+      this.cacheGroup1BirthApply = device.createBindGroup({
+        label: "GI surface cache group 1 (birth apply)",
+        layout: layouts.group1BirthApply,
+        entries: [
+          { binding: 0, resource: { buffer: this.keys } },
+          { binding: 1, resource: { buffer: this.life } },
+          { binding: 2, resource: { buffer: this.geometry } },
+          { binding: 3, resource: { buffer: this.material } },
+          { binding: 4, resource: { buffer: this.indirect } },
+          { binding: 6, resource: { buffer: this.worldUniform } },
+        ],
+      });
       this.g3Decay = device.createBindGroup({
         label: "GI surface cache decay g3",
         layout: layouts.group3Decay,
@@ -414,15 +490,12 @@ export class GiSurfaceCache extends GiGpuOwner {
           { binding: 10, resource: { buffer: this.dirtyBoxesBuffer } },
         ],
       });
-      this.g3Birth = device.createBindGroup({
-        label: "GI surface cache birth g3",
-        layout: layouts.group3Birth,
+      this.g3BirthRays = device.createBindGroup({
+        label: "GI surface cache birth rays g3",
+        layout: layouts.group3BirthRays,
         entries: [
           { binding: 0, resource: { buffer: this.birthQueue } },
           { binding: 4, resource: { buffer: this.birthRaysBuffer } },
-          { binding: 6, resource: { buffer: this.birthHits } },
-          { binding: 7, resource: { buffer: this.birthMaterials } },
-          { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
         ],
       });
     } catch (error) {
@@ -690,11 +763,17 @@ export class GiSurfaceCache extends GiGpuOwner {
     const device = this.device;
     if (input.physical !== null) {
       const p = input.physical;
+      const skyCloudField =
+        p.ibl !== null && p.ibl.hasDynamicSkyContent ? p.ibl.views.skyCloudField : dummyEnvironment(device);
+      const cloudDummy = dummyCloudSolar(device);
       return this.bindGroups.create(device, { layout: pipeline.getBindGroupLayout(2), entries: [
+        { binding: 2, resource: skyCloudField },
         { binding: 3, resource: { buffer: p.parameters } },
         { binding: 4, resource: p.luts.views.transmittance },
         { binding: 5, resource: p.luts.views.worldSkyView },
         { binding: 7, resource: p.luts.sampler },
+        { binding: 8, resource: { buffer: p.clouds?.parameters ?? cloudDummy.parameters } },
+        { binding: 9, resource: p.clouds?.bsm ?? cloudDummy.bsm },
       ] });
     }
     return this.bindGroups.create(device, { layout: pipeline.getBindGroupLayout(2), entries: [
@@ -1028,7 +1107,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthPass.setBindGroup(0, this.emptyGroup);
       birthPass.setBindGroup(1, this.cacheGroup1);
       birthPass.setBindGroup(2, this.emptyGroup);
-      birthPass.setBindGroup(3, this.g3Birth);
+      birthPass.setBindGroup(3, this.g3BirthRays);
       birthPass.dispatchWorkgroupsIndirect(this.counters, 80);
       birthPass.end();
 
@@ -1046,11 +1125,23 @@ export class GiSurfaceCache extends GiGpuOwner {
 
     pass = command.beginComputePass({ label: "GI/World update" }, 326);
     if (birthBudget > 0) {
+      const weatherRes = input.surfaceWeather ?? dummySurfaceWeather(this.device);
+      const g3BirthApply = this.bindGroups.create(this.device, {
+        layout: pipelines.birthApply.getBindGroupLayout(3),
+        entries: [
+          { binding: 0, resource: { buffer: this.birthQueue } },
+          { binding: 6, resource: { buffer: this.birthHits } },
+          { binding: 7, resource: { buffer: this.birthMaterials } },
+          { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
+          { binding: GI_SURFACE_WEATHER_UNIFORM_BINDING, resource: { buffer: weatherRes.uniform } },
+          { binding: GI_SURFACE_WEATHER_OCCLUSION_BINDING, resource: { buffer: weatherRes.occlusionPacked } },
+        ],
+      });
       pass.setPipeline(pipelines.birthApply);
-      pass.setBindGroup(0, this.emptyGroup);
-      pass.setBindGroup(1, this.cacheGroup1);
+      pass.setBindGroup(0, worldTraceGroup);
+      pass.setBindGroup(1, this.cacheGroup1BirthApply);
       pass.setBindGroup(2, this.emptyGroup);
-      pass.setBindGroup(3, this.g3Birth);
+      pass.setBindGroup(3, g3BirthApply);
       pass.dispatchWorkgroupsIndirect(this.counters, 80);
     }
 

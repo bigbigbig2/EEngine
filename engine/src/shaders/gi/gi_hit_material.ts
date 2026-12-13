@@ -81,18 +81,48 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let values = native_material_evaluate(base, inputs);
   let color = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
-  let roughness = clamp(${scalar("roughness", "0.88")}, 0.04, 1.0);
+  let rawRoughness = clamp(${scalar("roughness", "0.88")}, 0.002, 1.0);
+  let ior = max(${scalar("ior", "1.5")}, 1.0);
+  let specWeight = clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0);
+  let specColor = max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
   let coat = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
-  let coatR = clamp(${scalar("coatRoughness", "0.08")}, 0.04, 1.0);
-  let f0Base = clamp(mix(vec3f(0.04), min(color, vec3f(1.0)), metallic), vec3f(0.04), vec3f(1.0));
-  let coatSpecShare = clamp(sqrt(coat) * (0.82 - 0.30 * coatR), 0.0, 0.85);
-  let f0Eff = clamp(f0Base * (1.0 - 0.04 * coat) + vec3f(0.04 * coat), vec3f(0.04), vec3f(1.0));
-  let rEff = clamp(mix(roughness, min(roughness, max(coatR, 0.05)), coatSpecShare), 0.04, 1.0);
-  let specWord = pack4x8unorm(vec4f(f0Eff, rEff));
+  let coatR = clamp(${scalar("coatRoughness", "0.08")}, 0.002, 1.0);
+  // OpenPBR / Cycles Principled v2 dual-interface unification with primary NativeSurface:
+  // 1) Relative base dielectric IOR eta_s = mix(ior, ior / 1.5, coat) (eliminates +96% double Fresnel).
+  // 2) Coat-induced base roughness broadening r_b' = (r_b^4 + 2 * coat * r_c^4)^(1/4).
+  // 3) Clearcoat TIR diffuse darkening Delta(rho_d, K0 = 0.59635), exact 1.0 at rho_d = 1 (White Furnace).
+  let etaS = mix(ior, ior * (1.0 / 1.5), coat);
+  let f0Diel = (etaS - 1.0) / (etaS + 1.0);
+  let f0Base = clamp(
+    mix(vec3f(f0Diel * f0Diel), min(color, vec3f(1.0)), metallic) * specWeight * specColor,
+    vec3f(0.0),
+    vec3f(1.0)
+  );
+  let rb2 = rawRoughness * rawRoughness;
+  let rc2 = coatR * coatR;
+  let roughness = select(
+    rawRoughness,
+    clamp(sqrt(sqrt(rb2 * rb2 + 2.0 * coat * rc2 * rc2)), 0.002, 1.0),
+    coat > 0.0
+  );
+  let f0Coat = 0.04 * coat;
+  let f0Eff = clamp(f0Base * (1.0 - f0Coat) + vec3f(f0Coat), vec3f(0.0), vec3f(1.0));
+  let basePeak = max(f0Base.r, max(f0Base.g, f0Base.b)) * (1.0 - f0Coat);
+  let coatSpecShare = select(0.0, clamp(f0Coat / max(f0Coat + basePeak, 1.0e-4), 0.0, 1.0), coat > 0.0);
+  let rEff = clamp(mix(roughness, coatR, coatSpecShare), 0.002, 1.0);
+  // Floorless sqrt encoding matching deferred RT1 codec (unlocks F0 < 0.04 e.g. water 0.0204 & roughness 0.002).
+  let specWord = pack4x8unorm(vec4f(sqrt(f0Eff), sqrt(rEff)));
+  let baseDiff = color * (1.0 - metallic);
+  let k0 = 0.59635;
+  let tirRatio = select(
+    vec3f(1.0),
+    mix(vec3f(1.0), vec3f(1.0 - k0) / max(vec3f(1.0) - min(baseDiff, vec3f(1.0)) * k0, vec3f(1.0e-4)), coat),
+    coat > 0.0
+  );
   let emission = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
-  return GiHitMaterial(color * (1.0 - metallic), emission, normal, bitcast<f32>(specWord));
+  return GiHitMaterial(baseDiff * tirRatio, emission, normal, bitcast<f32>(specWord));
 }`}
 `;
 }

@@ -268,7 +268,9 @@ export class PhysicalEnvironmentRuntime {
             cameraPosition,
             snapshot.timeSeconds,
             this.luts.views.irradiance,
-            this.wind
+            this.wind,
+            this.luts.views.transmittance,
+            this.luts.sampler
           )
         : null;
     const previousClearAnchor =

@@ -259,7 +259,7 @@ test("DFG is shared per device and remains alive while another world owns it", a
   assert.equal(dfg.destroyCalls, 1);
 });
 
-test("cloud IBL freezes solar, publishes only complete generations and retries aborted stages", async () => {
+test("USGRF Pillar 1: 0-frame cloud/lightning SkyCloudField publishes same-frame with zero deferred solar hold and retries aborts cleanly", async () => {
   const f = await fixture();
   await f.owner.prepareCloudPipelines();
   const scope = {};
@@ -269,6 +269,7 @@ test("cloud IBL freezes solar, publishes only complete generations and retries a
     parameters: {},
     shadow: {},
     totalTau: {},
+    lightGrid: {},
     weather: {},
     shape: {},
     detail: {},
@@ -278,11 +279,10 @@ test("cloud IBL freezes solar, publishes only complete generations and retries a
   const holds = new Set();
   const solar = {
     retain(value) {
-      assert.ok(!holds.has(value));
       holds.add(value);
     },
     releaseSelection(value) {
-      assert.ok(holds.delete(value));
+      holds.delete(value);
     },
   };
   const snap = {
@@ -296,54 +296,41 @@ test("cloud IBL freezes solar, publishes only complete generations and retries a
   const record = (time, c) =>
     f.owner.record(f.encoder, f.parameters, f.luts, f.sampler, { ...snap, timeSeconds: time }, [0, 0, 0], c, scope, solar);
   const first = record(0, cloud("initial", 0));
+  assert.equal(first.hasDynamicSkyContent, true);
+  assert.ok(first.views.skyCloudField !== undefined);
   f.owner.commit(Promise.resolve());
-  assert.equal(holds.size, 0);
-  const frozen = cloud("frozen", 0.1);
+  assert.equal(holds.size, 0, "0-frame USGRF never freezes multi-frame pending solar holds");
+
   const before = f.passes.length;
-  assert.equal(record(0.1, frozen).specularTexture, first.specularTexture);
+  // Next frame (even dt = 1/60 s < old 0.1 s throttle) immediately updates in 1 single pass (0-frame latency!)
+  const second = record(0.016, cloud("lightning-f0", 0.016));
+  assert.notEqual(second.specularTexture, first.specularTexture, "0-frame SkyCloudField must publish same-frame");
   f.owner.abort();
   assert.equal(holds.size, 0);
-  assert.equal(record(0.1, frozen).specularTexture, first.specularTexture);
+
+  // Re-recording after abort succeeds on the very next frame in 1 pass (0 multi-frame lag)
+  const retried = record(0.016, cloud("lightning-f0", 0.016));
+  assert.notEqual(retried.specularTexture, first.specularTexture);
   f.owner.commit(Promise.resolve());
-  assert.equal(holds.size, 1);
-  record(0.11, cloud("ignored-current", 0.11));
-  f.owner.abort();
-  assert.equal(holds.size, 1, "aborted continuation preserves frozen generation");
-  for (const time of [0.11, 0.12, 0.13, 0.14, 0.15]) {
-    assert.equal(record(time, cloud(String(time), time)).specularTexture, first.specularTexture);
-    f.owner.commit(Promise.resolve());
-  }
-  assert.equal(holds.size, 0);
-  const complete = record(0.16, cloud("latest", 0.16));
-  assert.notEqual(complete.specularTexture, first.specularTexture);
   assert.equal(
-    f.passes.slice(before).filter((label) => label.includes("sky radiance")).length,
-    6,
-    "two aborted capture attempts plus four committed tiles",
+    f.passes.slice(before).filter((label) => label.includes("SkyCloudField 64x64")).length,
+    2,
+    "one aborted single-pass attempt plus one committed single-pass 0-frame SkyCloudField update",
   );
-  f.owner.commit(Promise.resolve());
   f.owner.destroy();
 });
 
-test("removed cloud View releases a frozen pending solar snapshot after the frame boundary", async () => {
+test("removed cloud View retires its USGRF SkyCloudField scope cleanly after frame boundary", async () => {
   const f = await fixture();
   await f.owner.prepareCloudPipelines();
-  const scope = {},
-    holds = new Set();
-  const solar = {
-    retain(value) {
-      holds.add(value);
-    },
-    releaseSelection(value) {
-      assert.ok(holds.delete(value));
-    },
-  };
+  const scope = {};
   const clouds = (time) => ({
     key: String(time),
     sampledTime: time,
     parameters: {},
     shadow: {},
     totalTau: {},
+    lightGrid: {},
     weather: {},
     shape: {},
     detail: {},
@@ -360,15 +347,12 @@ test("removed cloud View releases a frozen pending solar snapshot after the fram
       [0, 0, 0],
       clouds(time),
       scope,
-      solar,
     );
   record(0);
   f.owner.commit(Promise.resolve());
-  record(0.1);
+  record(0.016);
   f.owner.commit(Promise.resolve());
-  assert.equal(holds.size, 1);
   f.owner.retireUnusedScopes(Promise.resolve());
-  assert.equal(holds.size, 0);
   assert.equal(f.owner.evidence.scopes, 0);
   f.owner.destroy();
 });

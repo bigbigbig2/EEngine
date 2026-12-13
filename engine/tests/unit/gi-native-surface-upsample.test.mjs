@@ -66,7 +66,7 @@ test("gi_screen_probe shaders include jitter-stable placement, octahedral histor
   assert.match(octTemp, /all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
   assert.match(octTemp, /else if hasPrev && lightingResponseStage != 1u/);
   assert.match(octTemp, /let rem = wg_prev_hist\[pSlot\] \* 0\.75 - 1\.0;/);
-  assert.match(octTemp, /let maxLum = 24\.0 \* GI_PROBE_INTERNAL_SCALE;/);
+  assert.match(octTemp, /let maxLum = 24\.0 \* curScale;/);
 
   const octSpatial = giScreenProbeOctSpatialShWgsl();
   assert.match(octSpatial, /let planeDist = abs\(dot\(nPos - cPos, cN\)\);/);

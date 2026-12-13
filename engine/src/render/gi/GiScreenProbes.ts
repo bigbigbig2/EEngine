@@ -23,6 +23,7 @@ import {
   giScreenProbeGrid,
   giScreenProbeOctProbesPerWg,
   giScreenProbeOctSize,
+  giScreenProbeOctSkyWords,
   giScreenProbeOctSpatialShWgsl,
   giScreenProbeOctTemporalWgsl,
   giScreenProbePlaceWgsl,
@@ -44,6 +45,9 @@ export interface GiScreenProbeOutput {
   readonly identity: GPUTexture;
   readonly octFiltered: GPUTexture;
   readonly probeGeometry: GPUBuffer;
+  /** 0-frame spatial-only directional EnvDirect SH-L1 (120x68 rgba32uint, E_pre scaled, zero temporal EMA). */
+  readonly envDiffuse: GPUTexture;
+  readonly envVisibility: GPUTexture;
 }
 
 export interface GiScreenProbeEncodeInput {
@@ -70,6 +74,8 @@ export interface GiScreenProbeEncodeInput {
   readonly surfaceCache: GiSurfaceCache;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
+  readonly preExposureBuffer?: GPUBuffer;
+  readonly prevPreExposureBuffer?: GPUBuffer;
   readonly wind?: GlobalWindBindings;
 }
 
@@ -77,8 +83,10 @@ interface ScreenProbeCorePipelines {
   readonly place: GPUComputePipeline;
   readonly prepare: GPUComputePipeline;
   readonly sortMisses: GPUComputePipeline;
+  readonly worldTrace: GPUComputePipeline;
   readonly screenResolve: GPUComputePipeline;
   readonly probeShSpatial2: GPUComputePipeline;
+  readonly probeEnvShSpatial: GPUComputePipeline;
   readonly probeShSpatial3: GPUComputePipeline;
   readonly probeShSpatial4: GPUComputePipeline;
   readonly probeShSpatial8: GPUComputePipeline;
@@ -88,12 +96,11 @@ interface ScreenProbeCorePipelines {
 interface ScreenProbeOctPipelines {
   readonly screenTrace: GPUComputePipeline;
   readonly octTemporal: GPUComputePipeline;
-  readonly octSpatialSh: GPUComputePipeline;
 }
 
 const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
 const octPipelineCache = new WeakMap<GPUDevice, Map<4 | 8, Promise<ScreenProbeOctPipelines>>>();
-const worldTracePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
+const octSpatialShPipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
 
 function compileCompute(
   device: GPUDevice,
@@ -126,18 +133,22 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe place", giScreenProbePlaceWgsl(), "gi_screen_probe_place", priority),
       compileCompute(device, "GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare", priority),
       compileCompute(device, "GI/screen probe sort misses", giScreenProbeSortMissesWgsl(), "gi_screen_probe_sort_misses", priority),
+      compileCompute(device, "GI/screen probe world trace", giScreenProbeWorldTraceWgsl(true), "gi_screen_probe_world_trace", priority),
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
       compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe env sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s4", giScreenProbeShSpatialWgsl(4, 10), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
-    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeShSpatial3, probeShSpatial4, probeShSpatial8, edgeStabilize]) => ({
+    ]).then(([place, prepare, sortMisses, worldTrace, screenResolve, probeShSpatial2, probeEnvShSpatial, probeShSpatial3, probeShSpatial4, probeShSpatial8, edgeStabilize]) => ({
       place,
       prepare,
       sortMisses,
+      worldTrace,
       screenResolve,
       probeShSpatial2,
+      probeEnvShSpatial,
       probeShSpatial3,
       probeShSpatial4,
       probeShSpatial8,
@@ -168,11 +179,9 @@ function compileOctPipelines(
     pending = Promise.all([
       compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize), "gi_screen_probe_screen_trace", priority),
       compileCompute(device, `GI/screen probe oct temporal ${suffix}`, giScreenProbeOctTemporalWgsl(octSize), "gi_screen_probe_oct_temporal", priority),
-      compileCompute(device, `GI/screen probe oct spatial sh ${suffix}`, giScreenProbeOctSpatialShWgsl(octSize, true), "gi_screen_probe_oct_spatial_sh", priority),
-    ]).then(([screenTrace, octTemporal, octSpatialSh]) => ({
+    ]).then(([screenTrace, octTemporal]) => ({
       screenTrace,
       octTemporal,
-      octSpatialSh,
     }));
     byOct.set(octSize, pending);
     void pending.catch(() => {
@@ -182,23 +191,31 @@ function compileOctPipelines(
   return pending;
 }
 
-function compileWorldTracePipeline(
+function compileOctSpatialShPipeline(
   device: GPUDevice,
+  octSize: 4 | 8,
   physical: boolean,
   priority = PipelineCompilationPriority.Normal
 ): Promise<GPUComputePipeline> {
-  let byPhysical = worldTracePipelineCache.get(device);
-  if (byPhysical === undefined) {
-    byPhysical = new Map();
-    worldTracePipelineCache.set(device, byPhysical);
+  let byKey = octSpatialShPipelineCache.get(device);
+  if (byKey === undefined) {
+    byKey = new Map();
+    octSpatialShPipelineCache.set(device, byKey);
   }
-  let pending = byPhysical.get(physical);
+  const key = `${octSize}:${physical ? "phys" : "auth"}`;
+  let pending = byKey.get(key);
   if (pending === undefined) {
-    const label = physical ? "GI/screen probe world trace (physical)" : "GI/screen probe world trace (authored)";
-    pending = compileCompute(device, label, giScreenProbeWorldTraceWgsl(physical), "gi_screen_probe_world_trace", priority);
-    byPhysical.set(physical, pending);
+    const label = `GI/screen probe oct spatial sh ${octSize}x${octSize} (${physical ? "physical" : "authored"})`;
+    pending = compileCompute(
+      device,
+      label,
+      giScreenProbeOctSpatialShWgsl(octSize, true, physical),
+      "gi_screen_probe_oct_spatial_sh",
+      priority
+    );
+    byKey.set(key, pending);
     void pending.catch(() => {
-      byPhysical!.delete(physical);
+      byKey!.delete(key);
     });
   }
   return pending;
@@ -220,6 +237,7 @@ interface ScreenProbeViewResources {
   readonly handles: ResourceHandle[];
   readonly octHistory: readonly [GPUTexture, GPUTexture];
   readonly octHistoryView: readonly [GPUTextureView, GPUTextureView];
+  readonly octSkyHistory: readonly [GPUBuffer, GPUBuffer];
   readonly octFiltered: GPUTexture;
   readonly octFilteredView: GPUTextureView;
   readonly tempMeta: readonly [GPUTexture, GPUTexture];
@@ -234,6 +252,11 @@ interface ScreenProbeViewResources {
   readonly probeShTmp0View: GPUTextureView;
   readonly probeShTmp1: GPUTexture;
   readonly probeShTmp1View: GPUTextureView;
+  readonly probeEnvSh: GPUBuffer;
+  readonly outEnvSh0: GPUTexture;
+  readonly outEnvSh0View: GPUTextureView;
+  readonly outEnvSh1: GPUTexture;
+  readonly outEnvSh1View: GPUTextureView;
   readonly probeFiltMeta: GPUTexture;
   readonly probeFiltMetaView: GPUTextureView;
   // Direct ping-pong Anchor A6 output textures (eliminates 5 intermediate pixel-denoise textures).
@@ -255,6 +278,7 @@ interface ScreenProbeViewResources {
   readonly gbufCtrlUniform: GPUBuffer;
   cachedPipes: ScreenProbeCorePipelines | null;
   cachedOctPipes: ScreenProbeOctPipelines | null;
+  cachedOctSpatialPipe: GPUComputePipeline | null;
   placeG1: readonly [GPUBindGroup, GPUBindGroup] | null;
   screenTraceG1: GPUBindGroup | null;
   prepareG0: GPUBindGroup | null;
@@ -265,6 +289,7 @@ interface ScreenProbeViewResources {
   probeShSpatial3G0: GPUBindGroup | null;
   probeShSpatial4G0: GPUBindGroup | null;
   probeShSpatial8G0: GPUBindGroup | null;
+  probeEnvShSpatialG0: GPUBindGroup | null;
   ping: 0 | 1;
   hasHistory: boolean;
   hasPrevCamPose: boolean;
@@ -312,7 +337,7 @@ export class GiScreenProbes {
   private noiseHandle: ResourceHandle | null = null;
   private pipelines: ScreenProbeCorePipelines | null = null;
   private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
-  private readonly worldTracePipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly octSpatialShPipelines = new Map<string, GPUComputePipeline>();
   private readonly pendingVariants = new Set<string>();
   private readonly pendingJobs = new Set<Promise<void>>();
   private stopped = false;
@@ -364,7 +389,7 @@ export class GiScreenProbes {
     return Promise.all([
       compileCorePipelines(device, priority),
       compileOctPipelines(device, options.octSize, priority),
-      compileWorldTracePipeline(device, options.physical, priority),
+      compileOctSpatialShPipeline(device, options.octSize, options.physical, priority),
     ]).then(() => undefined);
   }
 
@@ -379,17 +404,13 @@ export class GiScreenProbes {
       owner.pipelines = compiled;
     });
     owner.trackJob(coreJob);
-    if (initial?.octSize !== undefined) {
-      owner.ensureOctVariant(initial.octSize);
-    } else {
-      owner.ensureOctVariant(4);
-      owner.ensureOctVariant(8);
-    }
-    if (initial?.physical !== undefined) {
-      owner.ensureWorldTraceVariant(initial.physical);
-    } else {
-      owner.ensureWorldTraceVariant(false);
-      owner.ensureWorldTraceVariant(true);
+    const octSizes: readonly (4 | 8)[] = initial?.octSize !== undefined ? [initial.octSize] : [4, 8];
+    const physList: readonly boolean[] = initial?.physical !== undefined ? [initial.physical] : [false, true];
+    for (const octSize of octSizes) {
+      owner.ensureOctVariant(octSize);
+      for (const phys of physList) {
+        owner.ensureOctSpatialShVariant(octSize, phys);
+      }
     }
     return owner;
   }
@@ -427,16 +448,17 @@ export class GiScreenProbes {
     this.trackJob(job);
   }
 
-  private ensureWorldTraceVariant(physical: boolean): void {
-    const key = `wt:${physical}`;
-    if (this.stopped || this.worldTracePipelines.has(physical) || this.pendingVariants.has(key)) {
+  private ensureOctSpatialShVariant(octSize: 4 | 8, physical: boolean): void {
+    const mapKey = `${octSize}:${physical ? "phys" : "auth"}`;
+    const key = `osh:${mapKey}`;
+    if (this.stopped || this.octSpatialShPipelines.has(mapKey) || this.pendingVariants.has(key)) {
       return;
     }
     this.pendingVariants.add(key);
-    const job = compileWorldTracePipeline(this.device, physical)
+    const job = compileOctSpatialShPipeline(this.device, octSize, physical)
       .then((compiled) => {
         if (this.stopped) return;
-        this.worldTracePipelines.set(physical, compiled);
+        this.octSpatialShPipelines.set(mapKey, compiled);
       })
       .finally(() => {
         this.pendingVariants.delete(key);
@@ -486,7 +508,7 @@ export class GiScreenProbes {
       !this.stopped &&
       this.pipelines !== null &&
       this.octPipelines.size > 0 &&
-      this.worldTracePipelines.size > 0
+      this.octSpatialShPipelines.size > 0
     );
   }
 
@@ -494,10 +516,11 @@ export class GiScreenProbes {
     if (this.stopped) return false;
     const octSize = giScreenProbeOctSize(profile);
     const octReady = this.octPipelines.has(octSize);
-    const wtReady = this.worldTracePipelines.has(physical);
+    const oshKey = `${octSize}:${physical ? "phys" : "auth"}`;
+    const oshReady = this.octSpatialShPipelines.has(oshKey);
     if (!octReady) this.ensureOctVariant(octSize);
-    if (!wtReady) this.ensureWorldTraceVariant(physical);
-    return this.pipelines !== null && octReady && wtReady;
+    if (!oshReady) this.ensureOctSpatialShVariant(octSize, physical);
+    return this.pipelines !== null && octReady && oshReady;
   }
 
   get viewCount(): number {
@@ -540,6 +563,8 @@ export class GiScreenProbes {
     readonly outSh0: GPUTexture;
     readonly outSh1: GPUTexture;
     readonly outMeta: GPUTexture;
+    readonly outEnvSh0: GPUTexture;
+    readonly outEnvSh1: GPUTexture;
   } | null {
     const state = view !== undefined ? this.views.get(view) : this.views.values().next().value;
     if (state === undefined) {
@@ -572,6 +597,8 @@ export class GiScreenProbes {
       get outMeta() {
         return state.outMeta[lastWritten()];
       },
+      outEnvSh0: state.outEnvSh0,
+      outEnvSh1: state.outEnvSh1,
     };
   }
 
@@ -605,6 +632,8 @@ export class GiScreenProbes {
       identity: state.outMeta[writeSlot],
       octFiltered: state.octFiltered,
       probeGeometry: state.probeGeometry,
+      envDiffuse: state.outEnvSh0,
+      envVisibility: state.outEnvSh1,
     };
   }
 
@@ -665,6 +694,12 @@ export class GiScreenProbes {
       makeOctTex("GI/screen probe oct atlas A"),
       makeOctTex("GI/screen probe oct atlas B"),
     ];
+    const octSkyBytes = giScreenProbeOctSkyWords(grid.count, octSize) * 4;
+    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const octSkyHistory: readonly [GPUBuffer, GPUBuffer] = [
+      makeBuf("GI/screen probe oct sky A", octSkyBytes, rw),
+      makeBuf("GI/screen probe oct sky B", octSkyBytes, rw),
+    ];
     const octFiltered = makeOctTex("GI/screen probe oct filtered");
     const tempMeta: readonly [GPUTexture, GPUTexture] = [
       makeTex("GI/screen probe temp meta A", "rgba16float", 8),
@@ -678,6 +713,9 @@ export class GiScreenProbes {
     const probeSh1 = makeTex("GI/screen probe SH1", "rgba32uint", 16);
     const probeShTmp0 = makeTex("GI/screen probe SH0 tmp", "rgba32uint", 16);
     const probeShTmp1 = makeTex("GI/screen probe SH1 tmp", "rgba32uint", 16);
+    const probeEnvSh = makeBuf("GI/screen probe env SH", Math.max(1, grid.count) * 32, rw);
+    const outEnvSh0 = makeTex("GI/screen probe out env SH0", "rgba32uint", 16);
+    const outEnvSh1 = makeTex("GI/screen probe out env SH1", "rgba32uint", 16);
     const probeFiltMeta = makeTex("GI/screen probe filt meta", "rgba16float", 8);
     const outSh0: readonly [GPUTexture, GPUTexture] = [
       makePxTex("GI/screen probe out SH0 A", "rgba32uint", 16),
@@ -692,7 +730,6 @@ export class GiScreenProbes {
       makePxTex("GI/screen probe out meta B", "rgba16float", 8),
     ];
 
-    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     const probeGeometry = makeBuf("GI/screen probe geometry", grid.count * GI_SCREEN_PROBE_GEOMETRY_BYTES, rw);
     const raySamples = makeBuf("GI/screen probe ray samples", maxRays * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, rw);
     const rayDirs = makeBuf("GI/screen probe ray dirs", maxRays * GI_SCREEN_PROBE_RAY_DIR_BYTES, rw);
@@ -737,6 +774,7 @@ export class GiScreenProbes {
       handles,
       octHistory,
       octHistoryView: [octHistory[0].createView(), octHistory[1].createView()],
+      octSkyHistory,
       octFiltered,
       octFilteredView: octFiltered.createView(),
       tempMeta,
@@ -751,6 +789,11 @@ export class GiScreenProbes {
       probeShTmp0View: probeShTmp0.createView(),
       probeShTmp1,
       probeShTmp1View: probeShTmp1.createView(),
+      probeEnvSh,
+      outEnvSh0,
+      outEnvSh0View: outEnvSh0.createView(),
+      outEnvSh1,
+      outEnvSh1View: outEnvSh1.createView(),
       probeFiltMeta,
       probeFiltMetaView: probeFiltMeta.createView(),
       outSh0,
@@ -771,6 +814,7 @@ export class GiScreenProbes {
       gbufCtrlUniform,
       cachedPipes: null,
       cachedOctPipes: null,
+      cachedOctSpatialPipe: null,
       placeG1: null,
       screenTraceG1: null,
       prepareG0: null,
@@ -781,6 +825,7 @@ export class GiScreenProbes {
       probeShSpatial3G0: null,
       probeShSpatial4G0: null,
       probeShSpatial8G0: null,
+      probeEnvShSpatialG0: null,
       ping: 0,
       hasHistory: false,
       hasPrevCamPose: false,
@@ -798,9 +843,14 @@ export class GiScreenProbes {
   private ensureViewBindGroups(
     state: ScreenProbeViewResources,
     pipes: ScreenProbeCorePipelines,
-    octPipes: ScreenProbeOctPipelines
+    octPipes: ScreenProbeOctPipelines,
+    octSpatialPipe: GPUComputePipeline
   ): void {
-    if (state.cachedPipes === pipes && state.cachedOctPipes === octPipes) {
+    if (
+      state.cachedPipes === pipes &&
+      state.cachedOctPipes === octPipes &&
+      state.cachedOctSpatialPipe === octSpatialPipe
+    ) {
       return;
     }
     const device = this.device;
@@ -859,6 +909,8 @@ export class GiScreenProbes {
           { binding: 6, resource: state.probeAgeView[prev] },
           { binding: 7, resource: state.octHistoryView[cur] },
           { binding: 8, resource: state.probeAgeView[cur] },
+          { binding: 9, resource: { buffer: state.octSkyHistory[prev] } },
+          { binding: 10, resource: { buffer: state.octSkyHistory[cur] } },
         ],
       });
     };
@@ -866,7 +918,7 @@ export class GiScreenProbes {
     const makeOctSpatialSh = (cur: 0 | 1): GPUBindGroup =>
       device.createBindGroup({
         label: `GI/screen oct spatial sh g0 (${cur})`,
-        layout: octPipes.octSpatialSh.getBindGroupLayout(0),
+        layout: octSpatialPipe.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
           { binding: 1, resource: { buffer: state.probeGeometry } },
@@ -877,6 +929,8 @@ export class GiScreenProbes {
           { binding: 6, resource: state.probeSh1View },
           { binding: 7, resource: state.probeFiltMetaView },
           { binding: 8, resource: state.octFilteredView },
+          { binding: 9, resource: { buffer: state.octSkyHistory[cur] } },
+          { binding: 10, resource: { buffer: state.probeEnvSh } },
         ],
       });
     state.octSpatialShG0 = [makeOctSpatialSh(0), makeOctSpatialSh(1)];
@@ -891,6 +945,18 @@ export class GiScreenProbes {
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.probeShTmp0View },
         { binding: 6, resource: state.probeShTmp1View },
+      ],
+    });
+    state.probeEnvShSpatialG0 = device.createBindGroup({
+      label: "GI/screen probe env sh spatial s1 g0",
+      layout: pipes.probeEnvShSpatial.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: { buffer: state.probeEnvSh } },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.outEnvSh0View },
+        { binding: 6, resource: state.outEnvSh1View },
       ],
     });
     state.probeShSpatial3G0 = device.createBindGroup({
@@ -934,11 +1000,14 @@ export class GiScreenProbes {
     });
     state.cachedPipes = pipes;
     state.cachedOctPipes = octPipes;
+    state.cachedOctSpatialPipe = octSpatialPipe;
   }
 
   private destroyViewResources(state: ScreenProbeViewResources): void {
     state.octHistory[0].destroy();
     state.octHistory[1].destroy();
+    state.octSkyHistory[0].destroy();
+    state.octSkyHistory[1].destroy();
     state.octFiltered.destroy();
     state.tempMeta[0].destroy();
     state.tempMeta[1].destroy();
@@ -948,6 +1017,9 @@ export class GiScreenProbes {
     state.probeSh1.destroy();
     state.probeShTmp0.destroy();
     state.probeShTmp1.destroy();
+    state.probeEnvSh.destroy();
+    state.outEnvSh0.destroy();
+    state.outEnvSh1.destroy();
     state.probeFiltMeta.destroy();
     state.outSh0[0].destroy();
     state.outSh0[1].destroy();
@@ -980,14 +1052,15 @@ export class GiScreenProbes {
     }
     const physical = input.physical !== null;
     const octPipes = this.octPipelines.get(state.octSize);
-    const worldTracePipe = this.worldTracePipelines.get(physical);
+    const oshKey = `${state.octSize}:${physical ? "phys" : "auth"}`;
+    const octSpatialPipe = this.octSpatialShPipelines.get(oshKey);
     if (octPipes === undefined) this.ensureOctVariant(state.octSize);
-    if (worldTracePipe === undefined) this.ensureWorldTraceVariant(physical);
-    if (octPipes === undefined || worldTracePipe === undefined) {
+    if (octSpatialPipe === undefined) this.ensureOctSpatialShVariant(state.octSize, physical);
+    if (octPipes === undefined || octSpatialPipe === undefined) {
       return;
     }
 
-    this.ensureViewBindGroups(state, pipes, octPipes);
+    this.ensureViewBindGroups(state, pipes, octPipes, octSpatialPipe);
 
     const rollbackPing = state.ping;
     const rollbackHasHistory = state.hasHistory;
@@ -1075,20 +1148,26 @@ export class GiScreenProbes {
     // bit 8: the two biased probe spike clamps (static temporal cap, brightest-tap rejection); revert.gi-probe-clamps.
     // bit 16: bounded 25–38 real-frame octahedral temporal time constant; revert.gi-probe-lag.
     // bit 128: coplanar 2x2 ready-neighbour lookup on unready hit cell; revert.gi-hit-neighbor.
+    // bit 256: Card E H31 legacy noise-dependent clamps (8/24 soft-knee, 24.0 ray lum cap, Pass 4 outlier clip); revert.gi-h31-bias.
     u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
       (captureAmortizationOff("revert.gi-screen-diffuse") ? 0 : 4) |
       (captureAmortizationOff("revert.gi-probe-clamps") ? 8 : 0) |
       (fastProbeSettle ? 16 : 0) |
-      (captureAmortizationOff("revert.gi-hit-neighbor") ? 128 : 0);
+      (captureAmortizationOff("revert.gi-hit-neighbor") ? 128 : 0) |
+      (captureAmortizationOff("revert.gi-h31-bias") ? 256 : 0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
     const prevLitVp = hasPrevLit ? prevLit.viewProjection : prevGpuVp;
     f32.set(prevLitVp, 32);
+    f32[48] = 1.0;
+    f32[49] = 1.0;
+    f32[50] = 0.0;
+    f32[51] = 0.0;
     this.device.queue.writeBuffer(state.paramsUniform, 0, this.paramsData);
 
-    // Upload edge-stabilize uniform parameters up front so all 10 dispatches coalesce into 1 compute pass.
+    // Upload edge-stabilize uniform parameters up front so all dispatches coalesce into 1 compute pass.
     const pu32 = this.pixelParamsU32;
     const pf32 = this.pixelParamsF32;
     const hasDepthPyramid = input.nearest.format === "rg32float" && input.nearest.width >= 2 && input.nearest.height >= 2;
@@ -1111,7 +1190,22 @@ export class GiScreenProbes {
     for (let i = 0; i < 16; i++) {
       pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
+    pf32[32] = 1.0;
+    pf32[33] = 1.0;
+    pf32[34] = 0.0;
+    pf32[35] = 0.0;
     this.device.queue.writeBuffer(state.pixelParamsUniform, 0, this.pixelParamsData);
+
+    // GPU-driven camera pre-exposure copy (0 CPU readback): feeds identical live E_pre to GI probes & EdgeStabilize.
+    if (input.preExposureBuffer !== undefined) {
+      const prevExpBuf = resetHistory
+        ? input.preExposureBuffer
+        : (input.prevPreExposureBuffer ?? input.preExposureBuffer);
+      command.gpu_encoder.copyBufferToBuffer(input.preExposureBuffer, 0, state.paramsUniform, 192, 4);
+      command.gpu_encoder.copyBufferToBuffer(prevExpBuf, 0, state.paramsUniform, 196, 4);
+      command.gpu_encoder.copyBufferToBuffer(input.preExposureBuffer, 0, state.pixelParamsUniform, 128, 4);
+      command.gpu_encoder.copyBufferToBuffer(prevExpBuf, 0, state.pixelParamsUniform, 132, 4);
+    }
 
     if (this.dummyGbufRt2View === null) {
       this.dummyGbufRt2Tex = this.device.createTexture({
@@ -1199,7 +1293,7 @@ export class GiScreenProbes {
     });
     const worldTraceG0 = this.bindGroups.create(this.device, {
       label: "GI/screen world trace sdf g0",
-      layout: worldTracePipe.getBindGroupLayout(0),
+      layout: pipes.worldTrace.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: traceRes.fineTable } },
         { binding: 1, resource: { buffer: traceRes.coarseTable } },
@@ -1211,7 +1305,7 @@ export class GiScreenProbes {
     });
     const worldTraceG1 = this.bindGroups.create(this.device, {
       label: "GI/screen world trace sc g1",
-      layout: worldTracePipe.getBindGroupLayout(1),
+      layout: pipes.worldTrace.getBindGroupLayout(1),
       entries: [
         cacheRes.keys,
         cacheRes.life,
@@ -1223,28 +1317,9 @@ export class GiScreenProbes {
         cacheRes.local,
       ].map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
-    const skyView = physical
-      ? (input.physical!.atmosphereView?.skyView ?? input.physical!.luts.views.worldSkyView)
-      : (input.authoredEnvironment ?? this.getDummyEnvironment());
-    const worldTraceG2 = physical
-      ? this.bindGroups.create(this.device, {
-          label: "GI/screen world trace env phys g2",
-          layout: worldTracePipe.getBindGroupLayout(2),
-          entries: [
-            { binding: 3, resource: { buffer: input.physical!.parameters } },
-            { binding: 4, resource: input.physical!.luts.views.transmittance },
-            { binding: 5, resource: skyView },
-            { binding: 7, resource: input.physical!.luts.sampler },
-          ],
-        })
-      : this.bindGroups.create(this.device, {
-          label: "GI/screen world trace env auth g2",
-          layout: worldTracePipe.getBindGroupLayout(2),
-          entries: [{ binding: 2, resource: skyView }],
-        });
-    const worldTraceG3 = this.bindGroups.create(this.device, {
-      label: "GI/screen world trace io g3",
-      layout: worldTracePipe.getBindGroupLayout(3),
+    const worldTraceG2 = this.bindGroups.create(this.device, {
+      label: "GI/screen world trace io g2",
+      layout: pipes.worldTrace.getBindGroupLayout(2),
       entries: [
         { binding: 0, resource: { buffer: state.sortedMissQueue } },
         { binding: 1, resource: { buffer: state.counters } },
@@ -1252,6 +1327,30 @@ export class GiScreenProbes {
         { binding: 3, resource: { buffer: state.paramsUniform } },
       ],
     });
+    const skyView = physical
+      ? (input.physical!.atmosphereView?.skyView ?? input.physical!.luts.views.worldSkyView)
+      : (input.authoredEnvironment ?? this.getDummyEnvironment());
+    const skyCloudField =
+      physical && input.physical!.ibl !== null && input.physical!.ibl.hasDynamicSkyContent
+        ? input.physical!.ibl.views.skyCloudField
+        : this.getDummyEnvironment();
+    const octSpatialShG2 = physical
+      ? this.bindGroups.create(this.device, {
+          label: "GI/oct spatial sh env phys g2",
+          layout: octSpatialPipe.getBindGroupLayout(2),
+          entries: [
+            { binding: 2, resource: skyCloudField },
+            { binding: 3, resource: { buffer: input.physical!.parameters } },
+            { binding: 4, resource: input.physical!.luts.views.transmittance },
+            { binding: 5, resource: skyView },
+            { binding: 7, resource: input.physical!.luts.sampler },
+          ],
+        })
+      : this.bindGroups.create(this.device, {
+          label: "GI/oct spatial sh env auth g2",
+          layout: octSpatialPipe.getBindGroupLayout(2),
+          entries: [{ binding: 2, resource: skyView }],
+        });
     const screenResolveG0 = this.bindGroups.create(this.device, {
       label: "GI/screen hit resolve g0",
       layout: pipes.screenResolve.getBindGroupLayout(0),
@@ -1291,7 +1390,7 @@ export class GiScreenProbes {
     });
     const octSpatialShG1 = this.bindGroups.create(this.device, {
       label: "GI/oct spatial sh sc g1",
-      layout: octPipes.octSpatialSh.getBindGroupLayout(1),
+      layout: octSpatialPipe.getBindGroupLayout(1),
       entries: [
         { binding: 0, resource: { buffer: cacheRes.keys } },
         { binding: 1, resource: { buffer: cacheRes.life } },
@@ -1359,15 +1458,14 @@ export class GiScreenProbes {
     pass.setBindGroup(0, state.sortMissesG0!);
     pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
 
-    // 4. Indirect World HW-SDF Trace + Surface Cache (0 WRC)
-    pass.setPipeline(worldTracePipe);
+    // 4. Indirect World HW-SDF Trace + Surface Cache (0 WRC; ESCAPE marks sky visibility only)
+    pass.setPipeline(pipes.worldTrace);
     pass.setBindGroup(0, worldTraceG0);
     pass.setBindGroup(1, worldTraceG1);
     pass.setBindGroup(2, worldTraceG2);
-    pass.setBindGroup(3, worldTraceG3);
     pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
 
-    // 5. Indirect Screen-Hit Resolve (shared prev_lit_hdr_half + inline soft-knee + far LOD 3/4 inject)
+    // 5. Indirect Screen-Hit Resolve (shared prev_lit_hdr_half + far LOD 3/4 inject)
     pass.setPipeline(pipes.screenResolve);
     pass.setBindGroup(0, screenResolveG0);
     pass.setBindGroup(1, screenResolveG1);
@@ -1376,20 +1474,26 @@ export class GiScreenProbes {
     const octProbesPerWg = giScreenProbeOctProbesPerWg(state.octSize);
     const octDispatchX = Math.ceil(state.gridW / octProbesPerWg);
 
-    // 6. Octahedral Directional Temporal Update
+    // 6. Octahedral Directional Temporal Update (L_local + V_oct_sky)
     pass.setPipeline(octPipes.octTemporal);
     pass.setBindGroup(0, state.octTemporalG0![cur]);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
-    // 7. Octahedral 3x3 Parallax Reuse + SH-L1/SH-L2 Integrate & World-Cache Clamped-Cosine Feedback
-    pass.setPipeline(octPipes.octSpatialSh);
+    // 7. Octahedral 3x3 Parallax Reuse + Decoupled SH_local / 0-Frame SH_env & World-Cache Feedback
+    pass.setPipeline(octSpatialPipe);
     pass.setBindGroup(0, state.octSpatialShG0![cur]);
     pass.setBindGroup(1, octSpatialShG1);
+    pass.setBindGroup(2, octSpatialShG2);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
     // 8-11. Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (s1, s2 all probes; s4, s8 history-gated disocclusion only)
     pass.setPipeline(pipes.probeShSpatial2);
     pass.setBindGroup(0, state.probeShSpatial2G0!);
+    pass.dispatchWorkgroups(gx, gy);
+
+    // 8B. 1-Pass Spatial-Only Coplanar 3x3 on 0-Frame EnvDirect SH-L1 (zero temporal EMA -> 0.000 lightning ghost)
+    pass.setPipeline(pipes.probeEnvShSpatial);
+    pass.setBindGroup(0, state.probeEnvShSpatialG0!);
     pass.dispatchWorkgroups(gx, gy);
 
     pass.setPipeline(pipes.probeShSpatial3);

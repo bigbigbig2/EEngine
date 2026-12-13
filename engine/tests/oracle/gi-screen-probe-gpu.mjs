@@ -10,7 +10,7 @@ import {
   GI_OCT_DIST_SKY_THRESHOLD,
   GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_OCT_SIZE, GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_RAY_DIR_BYTES, GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GI_SCREEN_PROBE_TILE,
-  giScreenProbeOctEncode, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
+  giScreenProbeOctEncode, giScreenProbeOctSkyWords, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { PREV_LIT_CAPTURE_WGSL } from "../../.test-dist/render/PrevLitHistory.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
@@ -267,6 +267,9 @@ async function checkProbeHistoryRetirement(device) {
     const raySamples = makeBuffer(spp * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GPUBufferUsage.STORAGE);
     const rayDirs = makeBuffer(spp * GI_SCREEN_PROBE_RAY_DIR_BYTES, GPUBufferUsage.STORAGE);
     const octHistory = [makeTexture("rgba16float", [octSize, octSize]), makeTexture("rgba16float", [octSize, octSize])];
+    const octSkyBytes = giScreenProbeOctSkyWords(1, octSize) * 4;
+    const octSkyHistory = [makeBuffer(octSkyBytes, GPUBufferUsage.STORAGE), makeBuffer(octSkyBytes, GPUBufferUsage.STORAGE)];
+    const outEnvSh = makeBuffer(32, GPUBufferUsage.STORAGE);
     const ageHistory = [makeTexture("r32uint"), makeTexture("r32uint")];
     const meta = makeTexture("rgba16float");
     const output = [
@@ -279,6 +282,7 @@ async function checkProbeHistoryRetirement(device) {
     const paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
     new Uint32Array(paramsData).set([16, 16, 1, 1, 16, spp, 0, 1, 0, 0, 0, 24, 1, 1, 0, 0]);
     new Float32Array(paramsData, 64).set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    new Float32Array(paramsData, 192).set([1024, 1024, 0, 0]);
     device.queue.writeBuffer(params, 0, paramsData);
     device.queue.writeBuffer(geometry, 0, new Float32Array([0.0625, -0.0625, 0, 1, 0, 0, 1, 1]));
     write(meta, new Uint16Array([0, 0, encodeFloat16(1), encodeFloat16(1)]));
@@ -325,14 +329,16 @@ async function checkProbeHistoryRetirement(device) {
         runPass(commands, octTemporal, [
           { buffer: params }, { buffer: geometry }, { buffer: raySamples }, { buffer: rayDirs },
           octHistory[prev].createView(), meta.createView(), ageHistory[prev].createView(),
-          octHistory[next].createView(), ageHistory[next].createView()
+          octHistory[next].createView(), ageHistory[next].createView(),
+          { buffer: octSkyHistory[prev] }, { buffer: octSkyHistory[next] }
         ]);
         prev = next;
       }
       runPass(commands, octSpatialSh, [
         { buffer: params }, { buffer: geometry },
         octHistory[prev].createView(), meta.createView(), ageHistory[prev].createView(),
-        ...output.map((texture) => texture.createView())
+        ...output.map((texture) => texture.createView()),
+        { buffer: octSkyHistory[prev] }, { buffer: outEnvSh }
       ]);
       device.queue.submit([commands.finish()]);
       return prev;
@@ -435,10 +441,12 @@ async function checkProbeEdgeSampling(device, renderer, scene, grid, point, view
 }
 
 async function readProbeGridSh(device, screenRes) {
-  const [sh0R, sh1R, metaR] = await Promise.all([
+  const [sh0R, sh1R, metaR, env0R, env1R] = await Promise.all([
     readTexture2D(device, screenRes.outSh0, "rgba32uint"),
     readTexture2D(device, screenRes.outSh1, "rgba32uint"),
     readTexture2D(device, screenRes.outMeta, "rgba16float"),
+    readTexture2D(device, screenRes.outEnvSh0, "rgba32uint"),
+    readTexture2D(device, screenRes.outEnvSh1, "rgba32uint"),
   ]);
   return {
     width: sh0R.width,
@@ -449,6 +457,12 @@ async function readProbeGridSh(device, screenRes) {
     row0: sh0R.bytesPerRow / 4,
     row1: sh1R.bytesPerRow / 4,
     rowM: metaR.bytesPerRow / 2,
+    envWidth: env0R.width,
+    envHeight: env0R.height,
+    env0: new Uint32Array(env0R.raw),
+    env1: new Uint32Array(env1R.raw),
+    rowE0: env0R.bytesPerRow / 4,
+    rowE1: env1R.bytesPerRow / 4,
   };
 }
 
@@ -460,11 +474,22 @@ function sampleProbeGridD(grid, px, py, normal) {
   const a0 = ty * grid.row0 + tx * 4;
   const a1 = ty * grid.row1 + tx * 4;
   const u16f = (w, hi) => decodeFloat16(hi ? (w >>> 16) & 0xffff : w & 0xffff);
-  return [
+  const local = [
     evalShChannel(u16f(grid.sh0[a0], 0), u16f(grid.sh0[a0], 1), u16f(grid.sh0[a0 + 1], 0), u16f(grid.sh0[a0 + 1], 1), normal[0], normal[1], normal[2]),
     evalShChannel(u16f(grid.sh0[a0 + 2], 0), u16f(grid.sh0[a0 + 2], 1), u16f(grid.sh0[a0 + 3], 0), u16f(grid.sh0[a0 + 3], 1), normal[0], normal[1], normal[2]),
     evalShChannel(u16f(grid.sh1[a1], 0), u16f(grid.sh1[a1], 1), u16f(grid.sh1[a1 + 1], 0), u16f(grid.sh1[a1 + 1], 1), normal[0], normal[1], normal[2]),
   ];
+  // USGRF Pillar 2: outSh0/1 stores pure finite-distance MultiBounce L_local; outEnvSh0/1 stores 0-frame directional EnvDirect L_env.
+  const ex = Math.max(0, Math.min(grid.envWidth - 1, Math.floor((px * grid.envWidth) / WIDTH)));
+  const ey = Math.max(0, Math.min(grid.envHeight - 1, Math.floor((py * grid.envHeight) / HEIGHT)));
+  const e0 = ey * grid.rowE0 + ex * 4;
+  const e1 = ey * grid.rowE1 + ex * 4;
+  const env = [
+    evalShChannel(u16f(grid.env0[e0], 0), u16f(grid.env0[e0], 1), u16f(grid.env0[e0 + 1], 0), u16f(grid.env0[e0 + 1], 1), normal[0], normal[1], normal[2]),
+    evalShChannel(u16f(grid.env0[e0 + 2], 0), u16f(grid.env0[e0 + 2], 1), u16f(grid.env0[e0 + 3], 0), u16f(grid.env0[e0 + 3], 1), normal[0], normal[1], normal[2]),
+    evalShChannel(u16f(grid.env1[e1], 0), u16f(grid.env1[e1], 1), u16f(grid.env1[e1 + 1], 0), u16f(grid.env1[e1 + 1], 1), normal[0], normal[1], normal[2]),
+  ];
+  return [local[0] + env[0], local[1] + env[1], local[2] + env[2]];
 }
 
 async function readBufferU32(device, src, byteLength) {

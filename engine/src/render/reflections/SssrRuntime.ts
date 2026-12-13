@@ -95,6 +95,7 @@ export interface SssrFrameInput {
   readonly nearestDepth: GPUTexture;
   readonly prevLit: PrevLitHistorySnapshot;
   readonly atmosphere?: PhysicalEnvironmentView | null;
+  readonly environmentSpecular?: GPUTextureView | null;
   readonly fog?: FogFrame | null;
   readonly gi?: {
     readonly octFiltered: GPUTexture;
@@ -383,7 +384,8 @@ export class SssrRuntime {
             entries: [
               sampled(0, "float"),
               storage(1, false),
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+              { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+              sampled(9, "float")
             ]
           })
         ],
@@ -398,7 +400,8 @@ export class SssrRuntime {
               uniform(3),
               sampled(4, "float", "2d"),
               sampled(5, "float", "3d"),
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+              { binding: 6, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+              sampled(9, "float")
             ]
           })
         ],
@@ -415,7 +418,8 @@ export class SssrRuntime {
               sampled(5, "float", "3d"),
               { binding: 6, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
               uniform(7),
-              sampled(8, "float", "3d")
+              sampled(8, "float", "3d"),
+              sampled(9, "float")
             ]
           })
         ]
@@ -1212,6 +1216,10 @@ export class SssrRuntime {
         { binding: 10, resource: debug }
       ]
     });
+    const envSpecView =
+      input.environmentSpecular ??
+      input.atmosphere?.ibl?.views.specular ??
+      this.dummyGiOctView;
     const traceG2Entries: GPUBindGroupEntry[] = [
       {
         binding: 0,
@@ -1221,7 +1229,8 @@ export class SssrRuntime {
         binding: 1,
         resource: { buffer: input.gi ? input.gi.probeGeometry : this.dummyGiProbeGeom }
       },
-      { binding: 2, resource: this.linearSampler }
+      { binding: 2, resource: this.linearSampler },
+      { binding: 9, resource: envSpecView }
     ];
     if (opticalProfile !== "none" && input.atmosphere) {
       traceG2Entries.push(
@@ -1300,11 +1309,16 @@ export class SssrRuntime {
           cacheRes.local
         ].map((buffer, binding) => ({ binding, resource: { buffer } }))
       });
+      const mirrorSkyField =
+        wf.physical !== null && wf.physical.ibl !== null && wf.physical.ibl.hasDynamicSkyContent
+          ? wf.physical.ibl.views.skyCloudField
+          : this.dummyAuthoredEnvView;
       const mirrorG2 =
         wf.physical !== null
           ? this.groups.create(this.device, {
               layout: mirrorPipe.getBindGroupLayout(2),
               entries: [
+                { binding: 2, resource: mirrorSkyField },
                 { binding: 3, resource: { buffer: wf.physical.parameters } },
                 { binding: 4, resource: wf.physical.luts.views.transmittance },
                 {

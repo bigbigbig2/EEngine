@@ -753,14 +753,14 @@ export async function runVolumetricCloudsW3GpuOracle(device) {
     const { sel: firstSel, gpuTimings: firstTimings } = await runCloudFrame(nearSunCam, 0.0, "base", true, {
       profile: true,
     });
-    const bsmFullGpuMs = Number((firstTimings["Cloud/BSM 2-Cascade"] ?? 0).toFixed(4));
-    assert.ok(bsmFullGpuMs > 0, `2-Cascade BSM GPU timestamp must be recorded, got ${bsmFullGpuMs}`);
+    const bsmFullGpuMs = Number((firstTimings["Cloud/BSM 3-Cascade"] ?? 0).toFixed(4));
+    assert.ok(bsmFullGpuMs > 0, `3-Cascade BSM GPU timestamp must be recorded, got ${bsmFullGpuMs}`);
 
-    // Verify alternating single-cascade wind-drift BSM update is faster than full 2-cascade BSM
+    // Verify alternating single-cascade wind-drift BSM update is faster than full 3-cascade BSM
     const { gpuTimings: driftTimings } = await runCloudFrame(nearSunCam, 4.0, "base", false, {
       profile: true,
     });
-    const bsmAltGpuMs = Number((driftTimings["Cloud/BSM 2-Cascade"] ?? 0).toFixed(4));
+    const bsmAltGpuMs = Number((driftTimings["Cloud/BSM 3-Cascade"] ?? 0).toFixed(4));
 
     // Noise statistics + 3D seamless periodic wrap check
     const noiseStats = await sampleNoiseStatsAndTiling(device, firstSel);
@@ -786,10 +786,10 @@ export async function runVolumetricCloudsW3GpuOracle(device) {
     );
 
     // -----------------------------------------------------------------------
-    // 2. 2-Cascade 3-Channel BSM + Altitude Profile + FogView Cloud-Gap God Rays
+    // 2. USGRF Pillar 1: 3-Cascade 3-Channel BSM (1.50 MiB) + 64x64x16 LightGrid (0.50 MiB) x 2 slots <= 4.2 MiB
     // -----------------------------------------------------------------------
     const bsmBytes = envRuntime.clouds.evidence.bsmBytes;
-    assert.ok(bsmBytes <= 3.1 * 1024 * 1024, `BSM pool bytes bounded, got ${bsmBytes}`);
+    assert.ok(bsmBytes <= 4.2 * 1024 * 1024, `BSM + LightGrid pool bytes bounded, got ${bsmBytes}`);
 
     const bsmSamples = await sampleBsmChannelsAndProfile(device, firstSel, 24, 18000);
     let bsmMinT = 1;

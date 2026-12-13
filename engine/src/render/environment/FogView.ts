@@ -122,8 +122,10 @@ export class FogView {
   private frameIndex = 0;
   private prevViewProj = new Float32Array(16);
   private prevCameraWorld: [number, number, number] = [0, 0, 0];
+  private prevLightningPeak = 0;
   private stagedViewProj: Float32Array | null = null;
   private stagedCameraWorld: readonly [number, number, number] | null = null;
+  private stagedLightningPeak: number | null = null;
   private stagedFroxelEncoded = false;
   private destroyed = false;
 
@@ -170,7 +172,7 @@ export class FogView {
     });
     this.dummyCloudBsmTex = device.createTexture({
       label: "FogView/dummy cloud BSM",
-      size: [1, 1, 2],
+      size: [1, 1, 3],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -491,6 +493,12 @@ export class FogView {
       camera.position.z,
     ];
     const lightningFlash: readonly [number, number, number] = options?.lightningFlash ?? [0, 0, 0];
+    const curLightningPeak = Math.max(lightningFlash[0], lightningFlash[1], lightningFlash[2]);
+    // USGRF Pillar 1: flush Froxel temporal EMA on lightning onset/extinction so W6 flashes hit on f0 and leave 0.000 ghost on f3+.
+    const lightningJump =
+      Math.abs(curLightningPeak - this.prevLightningPeak) > 0.05 ||
+      (curLightningPeak > 1e-4) !== (this.prevLightningPeak > 1e-4);
+    const useFroxelHistory = this.historyValid && froxelEnabled && !lightningJump;
 
     let activeSet: FroxelTextureSet | null = null;
     if (froxelEnabled) {
@@ -526,7 +534,7 @@ export class FogView {
     if (height.shadows) {
       flags |= FOG_FLAG_SHADOWS;
     }
-    if (this.historyValid && froxelEnabled) {
+    if (useFroxelHistory) {
       flags |= FOG_FLAG_HISTORY_VALID;
     }
     if (scene.physical_environment?.weather?.snapshot().enabled) {
@@ -557,7 +565,7 @@ export class FogView {
       secondHeightFalloff: height.secondHeightFalloff,
       noiseStrength: height.noiseStrength,
       noiseScale: height.noiseScale,
-      temporalBlend: height.temporalBlend,
+      temporalBlend: useFroxelHistory ? height.temporalBlend : 0.0,
       flags,
       volumeCount,
       frameIndex: this.frameIndex,
@@ -574,6 +582,7 @@ export class FogView {
 
     this.stagedViewProj = viewProj;
     this.stagedCameraWorld = cameraWorld;
+    this.stagedLightningPeak = curLightningPeak;
     this.stagedFroxelEncoded = false;
 
     const bytes = activeSet?.bytes ?? 0;
@@ -748,6 +757,10 @@ export class FogView {
       this.prevCameraWorld[2] = this.stagedCameraWorld[2];
       this.stagedCameraWorld = null;
     }
+    if (this.stagedLightningPeak !== null) {
+      this.prevLightningPeak = this.stagedLightningPeak;
+      this.stagedLightningPeak = null;
+    }
     this.stagedFroxelEncoded = false;
 
     if (this.retiredSets.length > 0) {
@@ -769,6 +782,7 @@ export class FogView {
   abort(): void {
     this.stagedViewProj = null;
     this.stagedCameraWorld = null;
+    this.stagedLightningPeak = null;
     this.stagedFroxelEncoded = false;
   }
 

@@ -34,6 +34,12 @@ var atmosphere_sampler: sampler;
     : "";
   const environment = physical
     ? /* wgsl */ `
+  // USGRF Pillar 1: when dynamic clouds or lightning are active, environment_map holds the
+  // 0-frame SkyCloudField (already scaled by sky_luminance_scale * sky_ibl_scale). On clear
+  // sky without dynamic clouds/lightning, a 1x1 dummy is bound and we evaluate Hillaire LUTs.
+  if (textureDimensions(environment_map, 0).x > 1u) {
+    return sample_native_environment_mip(environment_map, direction, 0u);
+  }
   let planet = atmosphere_world_to_planet_radius(position, atmosphere.world_to_unit, atmosphere.bottom_radius);
   let value = atmosphere_sky_radiance_lut(
     planet,

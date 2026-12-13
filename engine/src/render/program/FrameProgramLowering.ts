@@ -1350,6 +1350,8 @@ function compileSceneGraph(
   let giMeta: ResourceId | undefined;
   let giOctFiltered: ResourceId | undefined;
   let giProbeGeom: ResourceId | undefined;
+  let giEnvDiffuse: ResourceId | undefined;
+  let giEnvVisibility: ResourceId | undefined;
   let groundCoverVis: ResourceId | undefined;
   let groundCoverDepth: ResourceId | undefined;
   let bendSssMask: ResourceId | undefined;
@@ -1723,13 +1725,25 @@ function compileSceneGraph(
                   atlas: resolveTextureView(resources.get(vsmAtlasDepth)),
                   sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!.resource as GPUSampler
                 }
-              : undefined
+              : undefined,
+          preExposureBuffer: resources.get(gpuPreviousExposure) as GPUBuffer,
+          prevPreExposureBuffer: resources.get(gpuPriorExposure) as GPUBuffer,
+          surfaceWeather:
+            surfaceWeatherUniform !== undefined && precipitationOcclusionPacked !== undefined && frame.precipitationOcclusion?.active
+              ? {
+                  uniform: resources.get(surfaceWeatherUniform) as GPUBuffer,
+                  occlusionPacked: resources.get(precipitationOcclusionPacked) as GPUBuffer,
+                  stateKey: frame.precipitationOcclusion.surfaceStateKey
+                }
+              : null
         });
       })
     );
     gi.read(identity);
     gi.read(windField);
-    for (const id of [vsmAtlasDepth, vsmSamplingConstants, finalLighting]) {
+    gi.read(gpuPreviousExposure);
+    gi.read(gpuPriorExposure);
+    for (const id of [vsmAtlasDepth, vsmSamplingConstants, finalLighting, surfaceWeatherUniform, precipitationOcclusionPacked]) {
       if (id !== undefined && id !== null) {
         gi.read(id);
       }
@@ -1775,6 +1789,20 @@ function compileSceneGraph(
         "GI/probe geometry",
         { kind: "imported" },
         bind("gi-probe-geom", (bindings) => bindings.gi!.probeGeometry)
+      )
+    );
+    giEnvDiffuse = gi.write(
+      graph.import_resource(
+        "GI/probe env diffuse SH0",
+        { kind: "imported" },
+        bind("gi-env-diffuse", (bindings) => bindings.gi!.envDiffuse)
+      )
+    );
+    giEnvVisibility = gi.write(
+      graph.import_resource(
+        "GI/probe env visibility SH1",
+        { kind: "imported" },
+        bind("gi-env-visibility", (bindings) => bindings.gi!.envVisibility)
       )
     );
   }
@@ -1842,6 +1870,10 @@ function compileSceneGraph(
               nearestDepth: texture(builtHzb!),
               prevLit: prevLitSnap,
               atmosphere: frame.environment,
+              environmentSpecular:
+                frame.environment?.ibl?.views.specular ??
+                frame.view.environment.lights.authoredIbl.views.specular ??
+                null,
               fog: frame.fog ?? null,
               gi:
                 frame.gi && frame.gi.active && giOctFiltered !== undefined && giProbeGeom !== undefined
@@ -2162,7 +2194,11 @@ function compileSceneGraph(
           giProbeGeometry:
             frame.gi?.active && giProbeGeom !== undefined
               ? (resources.get(giProbeGeom) as GPUBuffer)
-              : undefined
+              : undefined,
+          giEnvDiffuse:
+            frame.gi?.active && giEnvDiffuse !== undefined ? texture(giEnvDiffuse) : undefined,
+          giEnvVisibility:
+            frame.gi?.active && giEnvVisibility !== undefined ? texture(giEnvVisibility) : undefined
         });
         if (
           frameTemporalPolicy(request) === "bypass" &&
@@ -2203,6 +2239,8 @@ function compileSceneGraph(
       giMeta,
       giOctFiltered,
       giProbeGeom,
+      giEnvDiffuse,
+      giEnvVisibility,
       physicalEnvironmentSun,
       atmosphereEnvironment,
       cloudProducts?.parameters

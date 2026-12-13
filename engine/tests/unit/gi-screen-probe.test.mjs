@@ -122,7 +122,10 @@ test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation,
   const worldPhysical = giScreenProbeWorldTraceWgsl(true);
   assert.match(worldAuthored, /gi_world_trace\(/);
   assert.match(worldAuthored, /gi_world_radiance\(/);
-  assert.match(worldPhysical, /atmosphere_sky_radiance_lut\(/);
+  // USGRF Pillar 2: Pass 2B1 packs pure finite-distance L_local (0.0 on ESCAPE); 0-frame sky is evaluated in Pass 3B!
+  assert.match(worldPhysical, /GI_OCT_DIST_SKY_VALUE/);
+  const octSpatialPhys = giScreenProbeOctSpatialShWgsl(8, false, true);
+  assert.match(octSpatialPhys, /atmosphere_sky_radiance_lut\(|gi_world_sky_cloud_field/);
 
   const hitResolve = giScreenProbeScreenResolveWgsl();
   assert.match(hitResolve, /gi_world_radiance\(/);

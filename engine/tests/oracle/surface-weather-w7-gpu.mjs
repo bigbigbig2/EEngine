@@ -386,6 +386,9 @@ export async function runSurfaceWeatherW7GpuOracle() {
   const drySssrOffFrame = await readTargetRgba8(device, targetTex);
 
   renderer.render_debug_view = RenderDebugView.Roughness;
+  // Wait for D3 async debugView PSO compilation to settle before capturing dry diagnostic baselines.
+  await pumpFrames(renderer, view, scene, 2, 1 / 60);
+  await new Promise((r) => setTimeout(r, 250));
   await pumpFrames(renderer, view, scene, 3, 1 / 60);
   const dryRoughFrame = await readTargetRgba8(device, targetTex);
 
@@ -438,7 +441,12 @@ export async function runSurfaceWeatherW7GpuOracle() {
     wetOutAlb.luma < dryOutAlb.luma * 0.72,
     `Expected strong Lagarde outdoor wet albedo darkening (dry=${dryOutAlb.luma.toFixed(3)}, wet=${wetOutAlb.luma.toFixed(3)})`
   );
-  assert.ok(indoorWetAlbedoDiff < 0.005, `Indoor floor leaked wetness albedo delta=${indoorWetAlbedoDiff}`);
+  const dryInAlb = samplePatch(dryAlbedoFrame, probeIndoor.px, probeIndoor.py, 10);
+  const wetInAlb = samplePatch(wetAlbedoFrame, probeIndoor.px, probeIndoor.py, 10);
+  assert.ok(
+    indoorWetAlbedoDiff < 0.005,
+    `Indoor floor leaked wetness albedo delta=${indoorWetAlbedoDiff} (dryIn=${dryInAlb.luma.toFixed(4)}, wetIn=${wetInAlb.luma.toFixed(4)}, dryOut=${dryOutAlb.luma.toFixed(4)}, wetOut=${wetOutAlb.luma.toFixed(4)}, redraws=${state?.precipitationOcclusion?.redrawCount ?? -1}, bytes=${state?.precipitationOcclusion?.allocatedBytes ?? -1})`
+  );
   assert.ok(exemptWetAlbedoDiff < 0.005, `Exempt weatherResponse=false slab leaked wetness delta=${exemptWetAlbedoDiff}`);
 
   // 1B: Roughness drop outdoors (0.88 -> < 0.16), unchanged indoors & on exempt slab
@@ -586,12 +594,31 @@ export async function runSurfaceWeatherW7GpuOracle() {
   assert.ok(wallSnowDiff < 0.008, `Vertical brick wall leaked snow delta=${wallSnowDiff}`);
   assert.ok(exemptSnowDiff < 0.005, `Exempt weatherResponse=false slab leaked snow delta=${exemptSnowDiff}`);
 
+  // Card E Pillar 4 (W5): 0% intrinsic snow albedo drift when sun direction swings 180 deg!
+  scene.weather.setAstronomy({ override: { sunElevationDeg: 12, sunAzimuthDeg: 35 } });
+  await pumpFrames(renderer, view, scene, 3, 1 / 60);
+  const snowAlbedoSunSwapFrame = await readTargetRgba8(device, targetTex);
+  const snowSunSwapDrift = patchDiffL1(
+    snowAlbedoFrame,
+    snowAlbedoSunSwapFrame,
+    probeOutdoorPuddle.px,
+    probeOutdoorPuddle.py,
+    16
+  );
+  assert.ok(
+    snowSunSwapDrift.max < 0.004,
+    `W5 snow intrinsic albedo must have 0% drift on sun swap (mean=${snowSunSwapDrift.mean.toFixed(4)}, max=${snowSunSwapDrift.max.toFixed(4)})`
+  );
+  scene.weather.setAstronomy({ override: { sunElevationDeg: 38, sunAzimuthDeg: 215 } });
+
   report.snowAndIsolation = {
     dryOutAlbedoLuma: round4(dryOutAlb.luma),
     snowOutAlbedoLuma: round4(snowOutAlb.luma),
     indoorSnowDiff: round4(indoorSnowDiff),
     verticalWallSnowDiff: round4(wallSnowDiff),
     exemptSnowDiff: round4(exemptSnowDiff),
+    snowSunSwapMeanDrift: round4(snowSunSwapDrift.mean),
+    snowSunSwapMaxDrift: round4(snowSunSwapDrift.max),
   };
 
   // =========================================================================

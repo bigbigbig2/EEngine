@@ -58,7 +58,12 @@ export type EcpAovChannel =
   | "term_local_diff"
   | "term_local_spec"
   | "term_ambient_fill"
-  | "term_sun_diff";
+  | "term_sun_diff"
+  | "term_sun_spec"
+  | "term_env_diff"
+  | "term_gi_diff"
+  | "term_env_spec"
+  | "term_gi_spec";
 
 /**
  * Lighting-term channels -> first f16 of their rgb triplet in the 30-half (15 u32 word, 60 B/px) record
@@ -73,10 +78,20 @@ const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
   term_total: 16,
   // Card B RGB sub-terms of term_local (term_local_diff + term_local_spec == term_local; term_ambient_fill subset).
   term_local_diff: 19,
-  // Single half (luminance), returned as grey rgb.
+  // Legacy fallback luminance half (used only if extBuffer absent); Card E reads RGB term_sun_diff from extBuffer.
   term_sun_diff: 22,
   term_local_spec: 24,
   term_ambient_fill: 27
+});
+
+/** Card E extended RGB sub-term channels -> first f16 in the 18-half (9 u32 word, 36 B/px) extBuffer record. */
+const LIGHTING_TERM_EXT_SLOT: Readonly<Record<string, number>> = Object.freeze({
+  term_sun_diff: 0,
+  term_sun_spec: 3,
+  term_env_diff: 6,
+  term_gi_diff: 9,
+  term_env_spec: 12,
+  term_gi_spec: 15
 });
 
 export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
@@ -111,7 +126,12 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "term_local_diff",
   "term_local_spec",
   "term_ambient_fill",
-  "term_sun_diff"
+  "term_sun_diff",
+  "term_sun_spec",
+  "term_env_diff",
+  "term_gi_diff",
+  "term_env_spec",
+  "term_gi_spec"
 ]);
 
 /**
@@ -157,7 +177,7 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   emissive: D({ channel: "emissive", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   local_direct: D({ channel: "local_direct", owner: "local-lights", producer: "OpaqueDeferredLightingPass deferredLocalDirect", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when no local lights ran", resolution: "internal", alteredWorkload: false }),
   indirect_diffuse: D({ channel: "indirect_diffuse", owner: "gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
-  gi_irradiance: D({ channel: "gi_irradiance", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI diffuse", components: "rgb", units: "irradiance / pi (/256 storage scale removed)", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
+  gi_irradiance: D({ channel: "gi_irradiance", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI diffuse", components: "rgb", units: "irradiance / pi (camera pre-exposure storage scale removed)", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
   gi_sky_vis: D({ channel: "gi_sky_vis", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI specular alpha", components: "r=sky visibility", units: "0..1", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
   indirect_specular: D({ channel: "indirect_specular", owner: "sssr+gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when neither SSSR nor GI specular ran", resolution: "internal", alteredWorkload: false }),
   sssr_raw: D({ channel: "sssr_raw", owner: "sssr", producer: "SssrRuntime radiance", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when SSSR inactive", resolution: "internal", alteredWorkload: false }),
@@ -178,7 +198,12 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_local_diff: TERM("term_local_diff", "RGB DIFFUSE lobe of term_local (Direct + ReSTIR Mode A/B local diffuse + ambient-fill diffuse); sub-term: term_local_diff + term_local_spec == term_local"),
   term_local_spec: TERM("term_local_spec", "RGB SPECULAR lobe of term_local (Direct + ReSTIR Mode A/B local specular + ambient-fill specular); sub-term: term_local_diff + term_local_spec == term_local"),
   term_ambient_fill: TERM("term_ambient_fill", "RGB authored rect-light ambient-fill contribution inside term_local (subset of term_local_diff + term_local_spec)"),
-  term_sun_diff: TERM("term_sun_diff", "luminance of the DIFFUSE part of term_sun (no specular / coat), as grey rgb; not a closure term")
+  term_sun_diff: TERM("term_sun_diff", "RGB DIFFUSE + subsurface lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
+  term_sun_spec: TERM("term_sun_spec", "RGB SPECULAR (base GGX + coat) lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
+  term_env_diff: TERM("term_env_diff", "RGB 0-frame environment direct (SkyCloudField / IBL) portion of term_diff_ind; sub-term: term_env_diff + term_gi_diff == term_diff_ind"),
+  term_gi_diff: TERM("term_gi_diff", "RGB finite-distance MultiBounce GI portion of term_diff_ind; sub-term: term_env_diff + term_gi_diff == term_diff_ind"),
+  term_env_spec: TERM("term_env_spec", "RGB 0-frame environment direct (SkyCloudIBL / IBL) portion of term_spec_ind; sub-term: term_env_spec + term_gi_spec == term_spec_ind"),
+  term_gi_spec: TERM("term_gi_spec", "RGB finite-distance MultiBounce GI + SSSR reflection portion of term_spec_ind; sub-term: term_env_spec + term_gi_spec == term_spec_ind")
 });
 
 export interface EcpChannelStats {
@@ -238,15 +263,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let sc = clamp(vec2i(i32(floor(u * f32(src_dims.x))), i32(floor(v * f32(src_dims.y)))), vec2i(0), max(src_dims - vec2i(1), vec2i(0)));
   let raw = textureLoad(src_tex, sc, 0);
   let pre_exp = max(exposure_buf[0], 1.0e-20);
+  let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
   var out_val = raw;
   if (params.mode == 0u) {
     out_val = vec4f(eengine_linear_rec2020_to_rec709(raw.rgb) / pre_exp, raw.a);
   } else if (params.mode == 1u) {
     out_val = vec4f(raw.rgb / pre_exp, raw.a);
   } else if (params.mode == 2u) {
-    out_val = vec4f(raw.rgb * (1.0 / 256.0), raw.a);
+    out_val = vec4f(raw.rgb / gi_scale, raw.a);
   } else if (params.mode == 3u) {
-    out_val = vec4f(raw.a, raw.rgb * (1.0 / 256.0));
+    out_val = vec4f(raw.a, raw.rgb / gi_scale);
   } else if (params.mode == 4u) {
     out_val = vec4f(max(eengine_linear_rec2020_to_rec709(raw.rgb) / pre_exp, vec3f(0.0)), raw.a);
   }
@@ -325,7 +351,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let gdims = vec2i(textureDimensions(gi_diff_tex));
     let gc = clamp(vec2i(i32(floor(u * f32(gdims.x))), i32(floor(v * f32(gdims.y)))), vec2i(0), max(gdims - vec2i(1), vec2i(0)));
     let gi_raw = textureLoad(gi_diff_tex, gc, 0);
-    let gi_irrad = gi_raw.rgb * (1.0 / 256.0);
+    let inv_gi_scale = clamp(params.inv_pre_exp, 1.0e-4, 1.0e4);
+    let gi_irrad = gi_raw.rgb * inv_gi_scale;
     out_val = vec4f(gi_irrad * diffuse * valid, gi_raw.a * valid);
   } else if (params.mode == 6u) {
     let alpha = roughness * roughness;
@@ -334,8 +361,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if ((params.flags & 1u) != 0u) {
       let gdims = vec2i(textureDimensions(gi_spec_tex));
       let gc = clamp(vec2i(i32(floor(u * f32(gdims.x))), i32(floor(v * f32(gdims.y)))), vec2i(0), max(gdims - vec2i(1), vec2i(0)));
-      let gi_spec = max(textureLoad(gi_spec_tex, gc, 0).rgb * (1.0 / 256.0), vec3f(0.0));
-      let gi_diff = max(textureLoad(gi_diff_tex, gc, 0).rgb * (1.0 / 256.0), vec3f(0.0));
+      let inv_gi_scale = clamp(params.inv_pre_exp, 1.0e-4, 1.0e4);
+      let gi_spec = max(textureLoad(gi_spec_tex, gc, 0).rgb * inv_gi_scale, vec3f(0.0));
+      let gi_diff = max(textureLoad(gi_diff_tex, gc, 0).rgb * inv_gi_scale, vec3f(0.0));
       spec_rad = mix(gi_spec, gi_diff, alpha);
     }
     if ((params.flags & 2u) != 0u && alpha < params.sssr_max_alpha && params.sssr_strength > 0.0) {
@@ -610,17 +638,18 @@ fn main() {
   out_words[34] = bitcast<u32>(ld_phys.b);
   out_words[35] = bitcast<u32>(ld.a);
 
-  // 36..39: GI irradiance / 256 + gi_valid
+  // 36..39: GI irradiance / gi_scale + gi_valid
+  let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
   let gd = textureLoad(gi_diff_tex, scaled_coord(u, v, vec2i(textureDimensions(gi_diff_tex))), 0);
-  let gi_rgb = gd.rgb * (1.0 / 256.0);
+  let gi_rgb = gd.rgb / gi_scale;
   out_words[36] = bitcast<u32>(gi_rgb.r);
   out_words[37] = bitcast<u32>(gi_rgb.g);
   out_words[38] = bitcast<u32>(gi_rgb.b);
   out_words[39] = bitcast<u32>(gd.a);
 
-  // 40..43: GI local spec / 256 + gi_sky
+  // 40..43: GI local spec / gi_scale + gi_sky
   let gs = textureLoad(gi_spec_tex, scaled_coord(u, v, vec2i(textureDimensions(gi_spec_tex))), 0);
-  let gs_rgb = gs.rgb * (1.0 / 256.0);
+  let gs_rgb = gs.rgb / gi_scale;
   out_words[40] = bitcast<u32>(gs_rgb.r);
   out_words[41] = bitcast<u32>(gs_rgb.g);
   out_words[42] = bitcast<u32>(gs_rgb.b);
@@ -816,7 +845,7 @@ export class EcpAuditReadback {
    */
   private async extractLightingTerm(
     device: GPUDevice,
-    terms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null | undefined,
+    terms: Readonly<{ buffer: GPUBuffer; extBuffer?: GPUBuffer | null; width: number; height: number; frame: number }> | null | undefined,
     ch: EcpAovChannel,
     preExposure: number,
     includeBinary: boolean,
@@ -830,12 +859,22 @@ export class EcpAuditReadback {
       };
     }
     const { width: w, height: h } = terms;
-    const slot = LIGHTING_TERM_SLOT[ch]!;
-    const grey = ch === "term_sun_diff";
+    const extSlot = LIGHTING_TERM_EXT_SLOT[ch];
+    const useExt = extSlot !== undefined && terms.extBuffer !== null && terms.extBuffer !== undefined;
+    if (extSlot !== undefined && !useExt && ch !== "term_sun_diff") {
+      return {
+        channel: ch,
+        available: false,
+        reason: `extended lighting terms buffer unavailable for ${ch}`
+      };
+    }
+    const slot = useExt ? extSlot : LIGHTING_TERM_SLOT[ch]!;
+    const grey = !useExt && ch === "term_sun_diff";
     const inv = 1.0 / Math.max(preExposure, 1e-20);
     const n = w * h;
     const out = new Float32Array(n * 4);
     const rowBytes = w * 60;
+    const extRowBytes = w * 36;
     const stripRows = Math.max(1, Math.min(h, Math.floor((16 * 1024 * 1024) / Math.max(rowBytes, 60))));
     const maxStripBytes = stripRows * rowBytes;
     const read = device.createBuffer({
@@ -843,17 +882,32 @@ export class EcpAuditReadback {
       size: maxStripBytes,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
     });
+    const readExt = useExt
+      ? device.createBuffer({
+          label: "ECP2/lighting-terms-ext-strip",
+          size: stripRows * extRowBytes,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+        })
+      : null;
     try {
       for (let y0 = 0; y0 < h; y0 += stripRows) {
         const rows = Math.min(stripRows, h - y0);
         const stripBytes = rows * rowBytes;
         const srcOffset = y0 * rowBytes;
+        const extStripBytes = rows * extRowBytes;
+        const extSrcOffset = y0 * extRowBytes;
         const encoder = device.createCommandEncoder({ label: "ECP2/lighting-terms-copy" });
         encoder.copyBufferToBuffer(terms.buffer, srcOffset, read, 0, stripBytes);
+        if (useExt && readExt !== null) {
+          encoder.copyBufferToBuffer(terms.extBuffer!, extSrcOffset, readExt, 0, extStripBytes);
+        }
         device.queue.submit([encoder.finish()]);
-        await read.mapAsync(GPUMapMode.READ, 0, stripBytes);
+        await (useExt && readExt !== null
+          ? Promise.all([read.mapAsync(GPUMapMode.READ, 0, stripBytes), readExt.mapAsync(GPUMapMode.READ, 0, extStripBytes)])
+          : read.mapAsync(GPUMapMode.READ, 0, stripBytes));
         try {
           const words = new Uint32Array(read.getMappedRange(0, stripBytes));
+          const extWords = useExt && readExt !== null ? new Uint32Array(readExt.getMappedRange(0, extStripBytes)) : null;
           const stripPixels = rows * w;
           const dstBasePixel = y0 * w;
           for (let lp = 0; lp < stripPixels; lp++) {
@@ -863,19 +917,33 @@ export class EcpAuditReadback {
               return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
             };
             const o = (dstBasePixel + lp) * 4;
-            const rVal = halfAt(slot) * inv;
-            out[o] = rVal;
-            // term_sun_diff is one half (luminance): replicate, never read past the 30-half record.
-            out[o + 1] = grey ? rVal : halfAt(slot + 1) * inv;
-            out[o + 2] = grey ? rVal : halfAt(slot + 2) * inv;
-            out[o + 3] = halfAt(15);
+            if (useExt && extWords !== null) {
+              const eBase = lp * 9;
+              const extHalfAt = (j: number): number => {
+                const word = extWords[eBase + (j >> 1)]!;
+                return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
+              };
+              out[o] = extHalfAt(slot) * inv;
+              out[o + 1] = extHalfAt(slot + 1) * inv;
+              out[o + 2] = extHalfAt(slot + 2) * inv;
+              out[o + 3] = halfAt(15);
+            } else {
+              const rVal = halfAt(slot) * inv;
+              out[o] = rVal;
+              // Legacy fallback: term_sun_diff is one half (luminance): replicate, never read past the 30-half record.
+              out[o + 1] = grey ? rVal : halfAt(slot + 1) * inv;
+              out[o + 2] = grey ? rVal : halfAt(slot + 2) * inv;
+              out[o + 3] = halfAt(15);
+            }
           }
         } finally {
           read.unmap();
+          readExt?.unmap();
         }
       }
     } finally {
       read.destroy();
+      readExt?.destroy();
     }
     const dtype = forceFloat32 ? "float32" : "float16";
     return {
@@ -1559,6 +1627,11 @@ export class EcpAuditReadback {
       case "term_local_spec":
       case "term_ambient_fill":
       case "term_sun_diff":
+      case "term_sun_spec":
+      case "term_env_diff":
+      case "term_gi_diff":
+      case "term_env_spec":
+      case "term_gi_spec":
         return this.extractLightingTerm(device, halfGi.lightingTerms, ch, preExposure, includeBinary, forceFloat32);
       case "linear_hdr":
         return runHdrLike(

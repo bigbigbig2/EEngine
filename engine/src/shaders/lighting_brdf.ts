@@ -89,6 +89,18 @@ fn finite_f32(value: f32) -> bool {
   return value == value && abs(value) <= 3.402823e38;
 }
 
+// OpenPBR 1.1 / Cycles Principled v2 internal total reflection (TIR) clearcoat diffuse darkening.
+// For coat IOR = 1.5, K0 = 1 - (1 - E_avg(1.5)) / 1.5^2 = 0.59635.
+// Exact identity at albedo = 1.0 (White Furnace): (1 - K0) / (1 - K0) == 1.0 for every coat_weight.
+fn openpbr_coat_tir_ratio(albedo: vec3f, coat_weight: f32) -> vec3f {
+  if (coat_weight <= 0.0) {
+    return vec3f(1.0);
+  }
+  let k0 = 0.59635;
+  let full_tir = vec3f(1.0 - k0) / max(vec3f(1.0) - clamp(albedo, vec3f(0.0), vec3f(1.0)) * k0, vec3f(1.0e-4));
+  return mix(vec3f(1.0), full_tir, clamp(coat_weight, 0.0, 1.0));
+}
+
 fn prepare_direct_physical_sphere(
   light_direction: vec3f,
   angular_radius: f32,
@@ -103,14 +115,14 @@ fn prepare_direct_physical_sphere(
   let no_v = saturate(dot(n, v));
   let vo_h = saturate(dot(v, h));
   let no_h = saturate(dot(n, h));
-  let base_alpha = max(material.roughness * material.roughness, 0.002);
+  let base_alpha = max(material.roughness * material.roughness, 1.0e-4);
   let radius_clamped = clamp(angular_radius, 0.0, 0.95);
   // Karis (SIGGRAPH 2013) sphere/disk light specular roughness broadening + energy normalization.
   // Bit-for-bit identical to point evaluation when angular_radius <= 0.
-  let spec_alpha = select(base_alpha, clamp(base_alpha + 0.5 * radius_clamped, 0.002, 1.0), radius_clamped > 0.0);
+  let spec_alpha = select(base_alpha, clamp(base_alpha + 0.5 * radius_clamped, 1.0e-4, 1.0), radius_clamped > 0.0);
   let alpha_ratio = select(1.0, base_alpha / spec_alpha, radius_clamped > 0.0);
   let spec_norm = alpha_ratio * alpha_ratio;
-  let ms_p = clamp(material.roughness, 0.04, 1.0);
+  let ms_p = clamp(material.roughness, 0.002, 1.0);
   let ms_p2 = ms_p * ms_p;
   let ms_e = clamp(
     1.0 - ms_p2 * (0.39976 + 0.24150 * no_v + 0.09411 * ms_p + 1.26988 * no_v * ms_p - 0.82848 * no_v * no_v - 0.46991 * ms_p2),
@@ -123,8 +135,9 @@ fn prepare_direct_physical_sphere(
     V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) *
     D_GGX(spec_alpha * spec_alpha, no_h * no_h) *
     material.energyCompensation * ms_comp * spec_norm;
-  // Energy-conserving dielectric diffuse: attenuate transmitted radiance by (1 - F(V.H)).
-  let diffuse = material.diffuse * clamp(vec3f(1.0) - direct_fresnel, vec3f(0.0), vec3f(1.0));
+  // Energy-conserving dielectric diffuse: attenuate transmitted radiance by (1 - F(V.H)),
+  // plus OpenPBR TIR darkening ratio when coated (exact 1.0 when diffuse == 1.0 or coat == 0.0).
+  var diffuse = material.diffuse * clamp(vec3f(1.0) - direct_fresnel, vec3f(0.0), vec3f(1.0));
   let translucency = material.translucency * material.translucencyWeight;
   let thickness = saturate(material.subsurfaceThickness);
   let has_subsurface = material.translucencyWeight > 0.0 && any(translucency > vec3f(0.0));
@@ -142,16 +155,17 @@ fn prepare_direct_physical_sphere(
   var coat_no_l = 0.0;
   var coat_brdf = 0.0;
   if (material.coatFactor > 0.0) {
-    // Filament clearCoatLobe: GGX D, Kelemen V and fixed 1.5-IOR F0.
+    // Filament clearCoatLobe + OpenPBR TIR diffuse darkening: GGX D, Kelemen V and fixed 1.5-IOR F0.
     let coat_no_h = saturate(dot(material.coatNormal, h));
     coat_no_l = saturate(dot(material.coatNormal, l));
-    let base_coat_alpha = max(material.coatRoughness * material.coatRoughness, 0.002);
-    let coat_alpha = select(base_coat_alpha, clamp(base_coat_alpha + 0.5 * radius_clamped, 0.002, 1.0), radius_clamped > 0.0);
+    let base_coat_alpha = max(material.coatRoughness * material.coatRoughness, 1.0e-4);
+    let coat_alpha = select(base_coat_alpha, clamp(base_coat_alpha + 0.5 * radius_clamped, 1.0e-4, 1.0), radius_clamped > 0.0);
     let coat_ratio = select(1.0, base_coat_alpha / coat_alpha, radius_clamped > 0.0);
     let coat_fresnel = (0.04 + 0.96 * pow(1.0 - vo_h, 5.0)) * material.coatFactor;
     coat_brdf = D_GGX(coat_alpha * coat_alpha, coat_no_h * coat_no_h) *
       (0.25 / max(vo_h * vo_h, 0.0000039)) * coat_fresnel * (coat_ratio * coat_ratio);
     base_attenuation = 1.0 - coat_fresnel;
+    diffuse *= openpbr_coat_tir_ratio(material.diffuse, material.coatFactor);
   }
   return DirectPhysicalResponse(diffuse, specular, no_l, base_attenuation,
     coat_no_l, coat_brdf, translucency, subsurface, thickness, has_subsurface, material.coatFactor > 0.0);

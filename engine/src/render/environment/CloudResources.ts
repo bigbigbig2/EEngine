@@ -25,6 +25,7 @@ import {
 } from "../../shaders/atmosphere/cloud_noise.js";
 import {
   CLOUD_DENSITY_WGSL,
+  CLOUD_LIGHT_GRID_COMPUTE_WGSL,
   CLOUD_PARAMETERS_BYTES,
   CLOUD_TYPES_WGSL,
 } from "../../shaders/clouds.js";
@@ -42,6 +43,8 @@ export interface CloudSelection {
   readonly sunlight: readonly number[];
   readonly bsm: GPUTextureView;
   readonly bsmTexture: GPUTexture;
+  readonly lightGrid: GPUTextureView;
+  readonly lightGridTexture: GPUTexture;
   /** Alias preserved for transitional callers inspecting shadow view. */
   readonly shadow: GPUTextureView;
   readonly weather: GPUTextureView;
@@ -87,6 +90,11 @@ export function cloudLayoutEntries(
       visibility: stage,
       texture: { sampleType: "float", viewDimension: "2d-array" },
     },
+    {
+      binding: first + 8,
+      visibility: stage,
+      texture: { sampleType: "float", viewDimension: "3d" },
+    },
   ];
 }
 
@@ -110,6 +118,7 @@ export function cloudEntries(
     { binding: first + 5, resource: selection.sampler },
     { binding: first + 6, resource: selection.irradiance },
     { binding: first + 7, resource: selection.bsm },
+    { binding: first + 8, resource: selection.lightGrid },
   ];
 }
 
@@ -131,21 +140,26 @@ interface BsmSet {
   selection: CloudSelection;
   parameters: GPUBuffer;
   bsmTexture: GPUTexture;
+  lightGridTexture: GPUTexture;
   authoredWeatherTex: GPUTexture | null;
   holds: number;
   reusable: boolean;
 }
 
 const BSM_RES = 256;
-const BSM_CASCADES = 2;
-const BSM_EXTENTS: readonly [number, number] = [14000, 65000];
+const BSM_CASCADES = 3;
+const BSM_EXTENTS: readonly [number, number, number] = [2048, 14000, 65000];
+const LIGHT_GRID_W = 64;
+const LIGHT_GRID_H = 64;
+const LIGHT_GRID_D = 16;
+const LIGHT_GRID_HALF_EXTENT_M = 16000;
 
-// WickedEngine volumetricCloud_shadow_renderCS.hlsl port:
+// WickedEngine volumetricCloud_shadow_renderCS.hlsl port upgraded to USGRF Pillar 1 3-Cascade [2048, 14000, 65000] m:
 // Angle-adaptive 18-28 step Beer Shadow Map outputting (frontDepthKm, meanExtinction, maxOpticalDepth, coverage).
 const CLOUD_BSM_COMPUTE_WGSL = /* wgsl */ `
 ${CLOUD_TYPES_WGSL}
 struct BsmDispatchInfo {
-  // x: base_cascade (0 or 1), y: cascade_count (1 or 2), z..w: reserved
+  // x: base_cascade (0..2), y: cascade_count (1..3), z..w: reserved
   info: vec4u,
 };
 @group(0) @binding(0) var<uniform> cloud_parameters: CloudParameters;
@@ -165,7 +179,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let cascade = bsm_dispatch.info.x + id.z;
-  if (cascade >= 2u) {
+  if (cascade >= 3u) {
     return;
   }
 
@@ -175,8 +189,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 
-  let anchor = select(p.cascade0_anchor.xyz, p.cascade1_anchor.xyz, cascade > 0u);
-  let extent = select(p.light_x.w, p.light_y.w, cascade > 0u);
+  let anchor = select(
+    select(p.cascade0_anchor.xyz, p.cascade1_anchor.xyz, cascade == 1u),
+    p.cascade2_anchor.xyz,
+    cascade >= 2u
+  );
+  let extent = select(
+    select(p.light_x.w, p.light_y.w, cascade == 1u),
+    max(p.cascade2_anchor.w, 1.0),
+    cascade >= 2u
+  );
   let uv = (vec2f(id.xy) + 0.5) / vec2f(dims) * 2.0 - 1.0;
   let world_m = anchor + (p.light_x.xyz * uv.x + p.light_y.xyz * uv.y) * extent;
   let sun_dir = normalize(p.sun_scattering.xyz);
@@ -199,7 +221,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let ndotl = clamp(sun_dir.y, 0.0, 1.0);
   let sample_count = u32(round(mix(28.0, 18.0, ndotl)));
   let ds = span / f32(sample_count);
-  let shape_mip = select(0.5, 1.5, cascade > 0u);
+  let shape_mip = select(select(0.0, 0.5, cascade == 1u), 1.5, cascade >= 2u);
 
   var front_depth_m = span;
   var hit = false;
@@ -269,6 +291,8 @@ export class CloudResources {
   private mip3dPipe: PreparedComputePipeline | null = null;
   private bsmPipe: PreparedComputePipeline | null = null;
   private bsmBindGroupLayout: GPUBindGroupLayout | null = null;
+  private lightGridPipe: PreparedComputePipeline | null = null;
+  private lightGridBindGroupLayout: GPUBindGroupLayout | null = null;
   private bsmAlternateParity = 0;
 
   private active: BsmSet[] = [];
@@ -308,7 +332,7 @@ export class CloudResources {
     });
     this.track(this.dummyParametersBuffer, "buffer", CLOUD_PARAMETERS_BYTES, "PhysicalEnvironment/cloud-dummy");
     this.dummyBsmTexture = device.createTexture({
-      label: "Cloud/dummy BSM 1x1x2",
+      label: "Cloud/dummy BSM 1x1x3",
       size: [1, 1, BSM_CASCADES],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -371,6 +395,7 @@ export class CloudResources {
     let bsmBytes = 0;
     for (const s of all) {
       bsmBytes += s.bsmTexture.width * s.bsmTexture.height * s.bsmTexture.depthOrArrayLayers * 8;
+      bsmBytes += s.lightGridTexture.width * s.lightGridTexture.height * s.lightGridTexture.depthOrArrayLayers * 8;
       bsmBytes += s.parameters.size;
       if (s.authoredWeatherTex) {
         bsmBytes += s.authoredWeatherTex.width * s.authoredWeatherTex.height * 4;
@@ -453,10 +478,38 @@ export class CloudResources {
       ],
     });
     this.bsmPipe = new PreparedComputePipeline(this.device, {
-      label: "Cloud/BSM2Cascade",
+      label: "Cloud/BSM3Cascade",
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.bsmBindGroupLayout] }),
       compute: {
         module: this.device.createShaderModule({ code: CLOUD_BSM_COMPUTE_WGSL }),
+        entryPoint: "main",
+      },
+    });
+    this.lightGridBindGroupLayout = this.device.createBindGroupLayout({
+      label: "Cloud/LightGrid64x64x16 Layout",
+      entries: [
+        { binding: 0, visibility: STAGE_COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 2, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 3, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 4, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 5, visibility: STAGE_COMPUTE, sampler: { type: "filtering" } },
+        { binding: 6, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 7, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
+        { binding: 8, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 9, visibility: STAGE_COMPUTE, sampler: { type: "filtering" } },
+        {
+          binding: 10,
+          visibility: STAGE_COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "3d" },
+        },
+      ],
+    });
+    this.lightGridPipe = new PreparedComputePipeline(this.device, {
+      label: "Cloud/LightGrid64x64x16",
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.lightGridBindGroupLayout] }),
+      compute: {
+        module: this.device.createShaderModule({ code: CLOUD_LIGHT_GRID_COMPUTE_WGSL }),
         entryPoint: "main",
       },
     });
@@ -474,6 +527,7 @@ export class CloudResources {
       this.bakeWeatherPipe!.prepare(),
       this.mip3dPipe!.prepare(),
       this.bsmPipe!.prepare(),
+      this.lightGridPipe!.prepare(),
     ]);
     if (!this.noiseBaked) {
       if (!this.noiseBaking) {
@@ -663,7 +717,9 @@ export class CloudResources {
     anchor: readonly [number, number, number],
     time = snapshot.timeSeconds,
     irradiance?: GPUTextureView,
-    windField?: GlobalWindField
+    windField?: GlobalWindField,
+    transmittance?: GPUTextureView,
+    lutSampler?: GPUSampler
   ): CloudSelection | null {
     const weather = snapshot.weather;
     if (!weather || !weather.enabled) {
@@ -708,6 +764,13 @@ export class CloudResources {
     };
     const c0Anchor = snapAnchor(BSM_EXTENTS[0]);
     const c1Anchor = snapAnchor(BSM_EXTENTS[1]);
+    const c2Anchor = snapAnchor(BSM_EXTENTS[2]);
+    const lgVoxel = (LIGHT_GRID_HALF_EXTENT_M * 2) / LIGHT_GRID_W;
+    const lgOrigin: [number, number, number] = [
+      Math.round(meters[0] / lgVoxel) * lgVoxel,
+      0,
+      Math.round(meters[2] / lgVoxel) * lgVoxel,
+    ];
 
     // Consume W2 GlobalWindField integrated advection directly (smooth, zero teleporting on wind changes!).
     const windAdvectXZ: readonly [number, number] = windField
@@ -731,6 +794,8 @@ export class CloudResources {
       weather.revision,
       c0Anchor,
       c1Anchor,
+      c2Anchor,
+      lgOrigin,
       snapshot.sunDirectionWorld,
       snapshot.sunIrradiance,
       snapshot.solarEnabled,
@@ -739,6 +804,12 @@ export class CloudResources {
       optical.groundAlbedo,
       snapshot.skyLuminanceScale,
       snapshot.worldToUnit,
+      weather.lightningIntensity ?? 0,
+      weather.lightningPosition ?? null,
+      weather.lightningRadius ?? 0,
+      weather.lightningBoltIntensity ?? 0,
+      weather.lightningBoltTop ?? null,
+      weather.lightningBoltGround ?? null,
     ]);
     const key = `${staticKey}|${qAdvX},${qAdvZ}`;
 
@@ -779,8 +850,12 @@ export class CloudResources {
         lightZ: [z[0], z[1], z[2]],
         cascade0Anchor: c0Anchor,
         cascade1Anchor: c1Anchor,
+        cascade2Anchor: c2Anchor,
         cascade0Extent: BSM_EXTENTS[0],
         cascade1Extent: BSM_EXTENTS[1],
+        cascade2Extent: BSM_EXTENTS[2],
+        lightGridOrigin: lgOrigin,
+        lightGridHalfExtent: LIGHT_GRID_HALF_EXTENT_M,
       }
     );
 
@@ -789,19 +864,21 @@ export class CloudResources {
 
     let parameters: GPUBuffer;
     let bsmTexture: GPUTexture;
+    let lightGridTexture: GPUTexture;
     let authoredWeatherTex: GPUTexture | null = null;
     if (reused) {
       parameters = reused.parameters;
       bsmTexture = reused.bsmTexture;
+      lightGridTexture = reused.lightGridTexture;
     } else {
       parameters = this.device.createBuffer({
-        label: "Cloud/Parameters288B",
+        label: "Cloud/Parameters320B",
         size: CLOUD_PARAMETERS_BYTES,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       this.track(parameters, "buffer", CLOUD_PARAMETERS_BYTES);
       bsmTexture = this.device.createTexture({
-        label: "Cloud/BSM 2x256^2 RGBA16F",
+        label: "Cloud/BSM 3x256^2 RGBA16F",
         size: [BSM_RES, BSM_RES, BSM_CASCADES],
         format: "rgba16float",
         usage:
@@ -814,6 +891,24 @@ export class CloudResources {
         bsmTexture,
         "texture",
         estimateTextureBytes({ format: "rgba16float", width: BSM_RES, height: BSM_RES, depthOrArrayLayers: BSM_CASCADES })
+      );
+      lightGridTexture = this.device.createTexture({
+        label: "Cloud/LightGrid 64x64x16 RGBA16F",
+        size: [LIGHT_GRID_W, LIGHT_GRID_H, LIGHT_GRID_D],
+        dimension: "3d",
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.track(
+        lightGridTexture,
+        "texture",
+        estimateTextureBytes({
+          format: "rgba16float",
+          width: LIGHT_GRID_W,
+          height: LIGHT_GRID_H,
+          depthOrArrayLayers: LIGHT_GRID_D,
+          dimension: "3d",
+        })
       );
     }
     command.writeBuffer(parameters, 0, data.buffer, 0, data.byteLength);
@@ -842,6 +937,7 @@ export class CloudResources {
 
     const spec = resolveCloudGridSpec(weather);
     const bsmView = bsmTexture.createView({ dimension: "2d-array" });
+    const lightGridView = lightGridTexture.createView({ dimension: "3d" });
     // Only invalidate temporal history on structural grid/projection switches (quality/divisor/stride/field),
     // NEVER on smooth sun motion, time-of-day cycling, or slider edits (eliminates strobe jitter!).
     const historyKey = JSON.stringify([
@@ -857,6 +953,8 @@ export class CloudResources {
       sunlight: snapshot.solarEnabled ? [...snapshot.sunIrradiance] : [0, 0, 0],
       bsm: bsmView,
       bsmTexture,
+      lightGrid: lightGridView,
+      lightGridTexture,
       shadow: bsmView,
       weather: weatherView,
       shape: this.noiseSet.baseShapeView,
@@ -879,6 +977,7 @@ export class CloudResources {
       selection,
       parameters,
       bsmTexture,
+      lightGridTexture,
       authoredWeatherTex,
       holds: 0,
       reusable: authoredWeatherTex === null,
@@ -886,19 +985,22 @@ export class CloudResources {
     this.bySelection.set(selection, set);
     this.pending.push(set);
 
-    // Alternating single-cascade refresh on wind-only drift; full 2-cascade update on sun/weather/cut changes.
+    // Round-robin single-cascade refresh on wind-only drift; full 3-cascade update on sun/weather/lightning/cut changes.
     let baseCascade = 0;
     let cascadeCount = BSM_CASCADES;
     if (prevSameStatic && prevSameStatic.bsmTexture !== bsmTexture) {
-      baseCascade = this.bsmAlternateParity & 1;
-      this.bsmAlternateParity ^= 1;
+      baseCascade = this.bsmAlternateParity % BSM_CASCADES;
+      this.bsmAlternateParity = (this.bsmAlternateParity + 1) % BSM_CASCADES;
       cascadeCount = 1;
-      const keepCascade = 1 - baseCascade;
-      command.gpu_encoder.copyTextureToTexture(
-        { texture: prevSameStatic.bsmTexture, origin: [0, 0, keepCascade] },
-        { texture: bsmTexture, origin: [0, 0, keepCascade] },
-        [BSM_RES, BSM_RES, 1]
-      );
+      for (let layer = 0; layer < BSM_CASCADES; layer++) {
+        if (layer !== baseCascade) {
+          command.gpu_encoder.copyTextureToTexture(
+            { texture: prevSameStatic.bsmTexture, origin: [0, 0, layer] },
+            { texture: bsmTexture, origin: [0, 0, layer] },
+            [BSM_RES, BSM_RES, 1]
+          );
+        }
+      }
     }
 
     const dispatchInfo = command.allocateTransientBufferAndLoad(
@@ -907,7 +1009,7 @@ export class CloudResources {
     );
 
     const bsmPipe = this.bsmPipe!.requirePrepared();
-    const pass = beginNativeComputePass(command, 288, { label: "Cloud/BSM 2-Cascade" });
+    const pass = beginNativeComputePass(command, 288, { label: "Cloud/BSM 3-Cascade" });
     pass.setPipeline(bsmPipe);
     pass.setBindGroup(
       0,
@@ -927,6 +1029,32 @@ export class CloudResources {
     );
     pass.dispatchWorkgroups(BSM_RES / 8, BSM_RES / 8, cascadeCount);
     pass.end();
+
+    // USGRF Pillar 1: 64x64x16 view-independent Cloud Light Grid (0.50 MiB, ambient + ground + W6 lightning + tau_sun).
+    const lgPipe = this.lightGridPipe!.requirePrepared();
+    const lgPass = beginNativeComputePass(command, 288, { label: "Cloud/LightGrid 64x64x16" });
+    lgPass.setPipeline(lgPipe);
+    lgPass.setBindGroup(
+      0,
+      this.device.createBindGroup({
+        layout: this.lightGridBindGroupLayout!,
+        entries: [
+          { binding: 0, resource: { buffer: parameters } },
+          { binding: 1, resource: weatherView },
+          { binding: 2, resource: this.noiseSet.baseShapeView },
+          { binding: 3, resource: this.noiseSet.detailErosionView },
+          { binding: 4, resource: this.noiseSet.curlNoiseView },
+          { binding: 5, resource: this.sampler },
+          { binding: 6, resource: irradiance },
+          { binding: 7, resource: bsmView },
+          { binding: 8, resource: transmittance ?? irradiance },
+          { binding: 9, resource: lutSampler ?? this.sampler },
+          { binding: 10, resource: lightGridView },
+        ],
+      })
+    );
+    lgPass.dispatchWorkgroups(LIGHT_GRID_W / 8, LIGHT_GRID_H / 8, LIGHT_GRID_D / 2);
+    lgPass.end();
     recordNativeFact(command.gpu_encoder, "weather.solarUpdated", 1);
 
     return selection;
@@ -999,6 +1127,7 @@ export class CloudResources {
   private disposeSet(set: BsmSet): void {
     this.untrackAndDestroy(set.parameters);
     this.untrackAndDestroy(set.bsmTexture);
+    this.untrackAndDestroy(set.lightGridTexture);
     this.untrackAndDestroy(set.authoredWeatherTex);
   }
 
@@ -1022,6 +1151,7 @@ export class CloudResources {
       this.retired.add(set);
       this.markRetiring(set.parameters);
       this.markRetiring(set.bsmTexture);
+      this.markRetiring(set.lightGridTexture);
       this.markRetiring(set.authoredWeatherTex);
       const wait = Promise.all([done, this.lastUse.get(set) ?? Promise.resolve()]);
       const cleanup = () => {

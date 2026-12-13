@@ -959,12 +959,20 @@ fn native_visibility_fragment(
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
   let base_diffuse = base * (1.0 - metallic);
-  let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
-  let eff_roughness = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.04, 1.0);
+  let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.002, 1.0);
+  let raw_roughness_aa = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.002, 1.0);
   let eff_occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
+  let coat_factor_init = ${isExtended ? `clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
+  let base_coat_roughness = ${isExtended ? `clamp(${scalar("coatRoughness", "1.0")}, 0.002, 1.0)` : "1.0"};
+  let eff_coat_roughness = ${isExtended ? "clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.002, 1.0)" : "1.0"};
+  // OpenPBR / Cycles Principled v2 dual-interface clearcoat (0 ALU when !isExtended via constant-folded coat_factor_init == 0).
   let ior = max(${scalar("ior", "1.5")}, 1.0);
-  let f0 = (ior - 1.0) / (ior + 1.0);
+  let eta_s = mix(ior, ior * (1.0 / 1.5), coat_factor_init);
+  let f0 = (eta_s - 1.0) / (eta_s + 1.0);
   let eff_specular_f0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let rb2_hw = raw_roughness_aa * raw_roughness_aa;
+  let rc2_hw = eff_coat_roughness * eff_coat_roughness;
+  let eff_roughness = ${isExtended ? "select(raw_roughness_aa, clamp(sqrt(sqrt(rb2_hw * rb2_hw + 2.0 * coat_factor_init * rc2_hw * rc2_hw)), 0.002, 1.0), coat_factor_init > 0.0)" : "raw_roughness_aa"};
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   let receives_shadow = (fragment.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
   let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
@@ -995,9 +1003,8 @@ fn native_visibility_fragment(
   material.translucencyWeight = ${isExtended ? `clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
   material.subsurfacePower = ${isExtended ? `clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0)` : "12.0"};
   material.subsurfaceThickness = ${isExtended ? `clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0)` : "0.35"};
-  material.coatFactor = ${isExtended ? `clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
-  let base_coat_roughness = ${isExtended ? `clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0)` : "1.0"};
-  material.coatRoughness = ${isExtended ? "clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.04, 1.0)" : "1.0"};
+  material.coatFactor = coat_factor_init;
+  material.coatRoughness = eff_coat_roughness;
   material.coatNormal = ${isExtended && hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
   let position = fragment.world_position.xyz;
   ${

@@ -70,10 +70,13 @@ export interface GiRendererFrame {
   readonly visibility: GPUTexture;
   /** Probe grid metadata: oct normal (rg), linear view depth (b), valid bit (a) (rgba16float, binding 19). */
   readonly identity: GPUTexture;
-  /** Spatially-filtered directional probe octahedral radiance (1024x linear Rec.709, a=skyVis or <0 Unknown, binding 27). */
+  /** Spatially-filtered directional probe octahedral radiance (E_pre * L_local, a=V_oct_sky or <0 Unknown, binding 27). */
   readonly octFiltered: GPUTexture;
   /** Screen probe geometry buffer (world position/depth + normal/valid, binding 28). */
   readonly probeGeometry: GPUBuffer;
+  /** 0-frame spatial-only directional EnvDirect SH-L1 (120x68 rgba32uint, E_pre scaled, zero temporal EMA). */
+  readonly envDiffuse: GPUTexture;
+  readonly envVisibility: GPUTexture;
   readonly serial: number;
   readonly sampleFrameIndex: number;
   readonly primary: boolean;
@@ -167,6 +170,7 @@ export class GiRenderer {
   private responseFrame = -1;
   private diagnosticSerialOffset: number | null = null;
   private diagnosticResetSerialPending = false;
+  private lastWeatherStateKey = 0;
 
   constructor(
     private readonly graphics: GraphicsContext,
@@ -385,6 +389,8 @@ export class GiRenderer {
     let identity = this.neutralMeta;
     let octFiltered = this.neutralOctFiltered;
     let probeGeometry = this.neutralProbeGeometry;
+    let envDiffuse = this.neutralSh0;
+    let envVisibility = this.neutralSh1;
     if (override !== null) {
       active = true;
       fade = 1;
@@ -410,6 +416,8 @@ export class GiRenderer {
         identity = output.identity;
         octFiltered = output.octFiltered;
         probeGeometry = output.probeGeometry;
+        envDiffuse = output.envDiffuse;
+        envVisibility = output.envVisibility;
       }
     } else {
       state.warmFrames = 0;
@@ -425,6 +433,8 @@ export class GiRenderer {
       identity,
       octFiltered,
       probeGeometry,
+      envDiffuse,
+      envVisibility,
       serial: input.frameIndex,
       sampleFrameIndex,
       primary,
@@ -578,6 +588,15 @@ export class GiRenderer {
     readonly prevLit?: PrevLitHistorySnapshot | null;
     /** M1: this frame's sun VSM; the surface cache takes cell sun visibility from it where it has pages. */
     readonly sunVsm?: GiSunVsmInputs;
+    /** USGRF Pillar 2: live GPU camera pre-exposure buffers (current & previous frame). */
+    readonly preExposureBuffer?: GPUBuffer;
+    readonly prevPreExposureBuffer?: GPUBuffer;
+    /** W5: shared 3D surface weather uniform + 512² packed occlusion buffer + quantized state key. */
+    readonly surfaceWeather?: {
+      readonly uniform: GPUBuffer;
+      readonly occlusionPacked: GPUBuffer;
+      readonly stateKey: number;
+    } | null;
   }): void {
     void resources;
     const command = frame.command;
@@ -585,7 +604,7 @@ export class GiRenderer {
     const lease = this.lease;
     // World CPU state before this frame: restored when the command aborts, so change-source
     // counters only count frames that reached the queue.
-    const rollback = { encodedSerial: this.encodedSerial, lastSceneRevision: this.lastSceneRevision, changeSources: this.changeSources.save() };
+    const rollback = { encodedSerial: this.encodedSerial, lastSceneRevision: this.lastSceneRevision, lastWeatherStateKey: this.lastWeatherStateKey, changeSources: this.changeSources.save() };
     command.observeSubmission({
       submitted: (fence) => {
         this.lastFence = fence;
@@ -598,6 +617,7 @@ export class GiRenderer {
         }
         this.encodedSerial = rollback.encodedSerial;
         this.lastSceneRevision = rollback.lastSceneRevision;
+        this.lastWeatherStateKey = rollback.lastWeatherStateKey;
         this.changeSources.restore(rollback.changeSources);
       },
       failed: () => {}
@@ -665,7 +685,10 @@ export class GiRenderer {
 
         if (surfaceCache !== null && worldSdf !== null && materials !== null) {
           generation.query.ensureTopLevelBuilt(command);
-          if (events.clear || surfaceCache.takeDiagnosticClear()) {
+          const weatherKeyNow = resources.surfaceWeather?.stateKey ?? 0;
+          const weatherChanged = weatherKeyNow !== this.lastWeatherStateKey;
+          this.lastWeatherStateKey = weatherKeyNow;
+          if (events.clear || weatherChanged || surfaceCache.takeDiagnosticClear()) {
             surfaceCache.invalidateFull(command);
           } else {
             if (events.environment || events.sunDirection || events.sunIntensity) {
@@ -689,6 +712,7 @@ export class GiRenderer {
             : 0;
           const worldDynamic =
             events.clear ||
+            weatherChanged ||
             events.environment ||
             events.sunDirection ||
             events.sunIntensity ||
@@ -728,6 +752,7 @@ export class GiRenderer {
               lightingResponse: worldLightingResponse,
               lightGrid: this.lightGrid?.resources,
               sunVsm: resources.sunVsm,
+              surfaceWeather: resources.surfaceWeather ?? null,
               feedback
             }, worldPass);
           }
@@ -786,6 +811,8 @@ export class GiRenderer {
         surfaceCache: this.surfaceCache,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
+        preExposureBuffer: resources.preExposureBuffer,
+        prevPreExposureBuffer: resources.prevPreExposureBuffer,
         wind: this.graphics.globalWind.bindings,
       });
     }

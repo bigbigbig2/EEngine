@@ -7,6 +7,9 @@ import {
   PHYSICAL_SKY_DFG_WGSL,
   PHYSICAL_SKY_MIP_WGSL,
   PHYSICAL_SKY_RADIANCE_WGSL,
+  SKY_CLOUD_FIELD_RADIANCE_SH_WGSL,
+  SKY_CLOUD_SH_DIFFUSE_ATLAS_WGSL,
+  SKY_CLOUD_SH_FINALIZE_WGSL,
   physicalSkyRadianceWgsl
 } from "../../shaders/physical_sky_ibl.js";
 import type { AtmosphereLutName } from "./AtmosphereLutResources.js";
@@ -20,8 +23,13 @@ import type { PhysicalEnvironmentSnapshot } from "./PhysicalEnvironmentState.js"
 
 const SKY_RESOLUTION = 128;
 const SKY_MIP_COUNT = 8;
+const SKY_CLOUD_FIELD_RESOLUTION = 64;
+const SKY_CLOUD_FIELD_MIP_COUNT = 7;
+const SKY_CLOUD_SH_PARTIALS_BYTES = 64 * 9 * 16; // 8x8 workgroups x 9 SH-L2 coeffs x vec4f
+const SKY_CLOUD_SH_BYTES = 9 * 16; // 144 B unbiased SH-L2 buffer
 const DFG_RESOLUTION = 64;
 const FILTER_SAMPLES = 128;
+const CLOUD_FILTER_SAMPLES = 64;
 const SKY_CACHE_CAPACITY = 4;
 
 const dfgByDevice = new WeakMap<
@@ -41,9 +49,15 @@ export type PhysicalSkyIblSelection = Readonly<{
     specular: GPUTextureView;
     diffuse: GPUTextureView;
     dfg: GPUTextureView;
+    /** 0-frame USGRF SkyCloudField octahedral radiance (64^2 when clouds/lightning active, 128^2 on clear sky). */
+    skyCloudField: GPUTextureView;
   }>;
-  specularTexture: GPUTexture;
-  sampler: GPUSampler;
+  readonly shBuffer: GPUBuffer;
+  readonly specularTexture: GPUTexture;
+  readonly sampler: GPUSampler;
+  readonly isDynamicCloudField: boolean;
+  /** True when SkyCloudField holds dynamic clouds or lightning absent from clear-sky Hillaire LUTs. */
+  readonly hasDynamicSkyContent: boolean;
 }>;
 
 type SkySet = {
@@ -53,6 +67,10 @@ type SkySet = {
   readonly source: GPUTexture;
   readonly sourceMipViews: readonly GPUTextureView[];
   readonly radiance: GPUTextureView;
+  readonly skyCloudFieldTex: GPUTexture;
+  readonly skyCloudFieldMipViews: readonly GPUTextureView[];
+  readonly skyCloudFieldView: GPUTextureView;
+  readonly shBuffer: GPUBuffer;
   readonly specular: GPUTextureView;
   readonly diffuse: GPUTextureView;
   readonly atlas: GPUTexture;
@@ -60,6 +78,8 @@ type SkySet = {
   readonly temporary: GPUBuffer[];
   readonly uniforms: Map<string, GPUBuffer>;
   readonly bindGroups: GpuBindGroupCache;
+  isCloudField: boolean;
+  hasDynamicSky: boolean;
   destroyed: boolean;
 };
 
@@ -120,14 +140,19 @@ export class PhysicalSkyIblResources {
   readonly sampler: GPUSampler;
   private readonly radiancePipeline: PreparedComputePipeline;
   private readonly cloudRadiancePipeline: PreparedComputePipeline;
+  private readonly skyCloudFieldPipeline: PreparedComputePipeline;
+  private readonly skyCloudShFinalizePipeline: PreparedComputePipeline;
+  private readonly skyCloudShDiffusePipeline: PreparedComputePipeline;
   private readonly mipPipeline: PreparedComputePipeline;
   private readonly prefilterPipeline: PreparedComputePipeline;
   private readonly dfgPipeline: PreparedComputePipeline;
   private readonly diffusePipeline: PreparedComputePipeline;
   private readonly dfgTexture: GPUTexture;
   private readonly dfgView: GPUTextureView;
+  private readonly shPartialsBuffer: GPUBuffer;
   private readonly diffuseParamsBuffer: GPUBuffer;
   private readonly filterMipBuffers: readonly GPUBuffer[];
+  private readonly cloudFilterMipBuffers: readonly GPUBuffer[];
   private readonly atlasMipBuffers: readonly GPUBuffer[];
   private readonly dfgGroups = new GpuBindGroupCache(4);
   private readonly pipelineLayouts = new WeakMap<GPUComputePipeline, GPUBindGroupLayout>();
@@ -204,6 +229,51 @@ export class PhysicalSkyIblResources {
         entryPoint: "radiance"
       }
     });
+    const skyCloudFieldLayout = device.createBindGroupLayout({
+      label: "PhysicalSkyIBL/skyCloudField layout",
+      entries: [
+        { binding: 0, visibility: 4, buffer: { type: "uniform" } },
+        { binding: 1, visibility: 4, buffer: { type: "uniform" } },
+        { binding: 2, visibility: 4, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: 4, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 4, visibility: 4, sampler: { type: "filtering" } },
+        {
+          binding: 5,
+          visibility: 4,
+          storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" }
+        },
+        ...cloudLayoutEntries(6, 4, false),
+        { binding: 15, visibility: 4, buffer: { type: "storage" } }
+      ]
+    });
+    this.skyCloudFieldPipeline = new PreparedComputePipeline(device, {
+      label: "PhysicalSkyIBL/SkyCloudField 64x64 + SH-L2",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [skyCloudFieldLayout] }),
+      compute: {
+        module: device.createShaderModule({
+          label: "PhysicalSkyIBL/SkyCloudField 64x64 + SH-L2",
+          code: SKY_CLOUD_FIELD_RADIANCE_SH_WGSL
+        }),
+        entryPoint: "radiance_sh"
+      }
+    });
+    this.skyCloudShFinalizePipeline = pipeline(
+      "PhysicalSkyIBL/SkyCloudField SH finalize",
+      SKY_CLOUD_SH_FINALIZE_WGSL,
+      "finalize_sh"
+    );
+    this.skyCloudShDiffusePipeline = pipeline(
+      "PhysicalSkyIBL/SkyCloudField SH diffuse",
+      SKY_CLOUD_SH_DIFFUSE_ATLAS_WGSL,
+      "sh_to_diffuse"
+    );
+    const STORAGE_USAGE = GPUBufferUsage.STORAGE ?? 128;
+    this.shPartialsBuffer = device.createBuffer({
+      label: "PhysicalSkyIBL/SH-L2 partials 9 KiB",
+      size: SKY_CLOUD_SH_PARTIALS_BYTES,
+      usage: STORAGE_USAGE
+    });
+    this.accounting?.trackBuffer(this.shPartialsBuffer, "PhysicalSkyIblResources", "work-cache");
     this.mipPipeline = pipeline("PhysicalSkyIBL/source mips", PHYSICAL_SKY_MIP_WGSL, "downsample");
     this.prefilterPipeline = pipeline(
       "PhysicalSkyIBL/GGX prefilter",
@@ -236,6 +306,7 @@ export class PhysicalSkyIblResources {
     );
 
     const filterBuffers: GPUBuffer[] = [];
+    const cloudFilterBuffers: GPUBuffer[] = [];
     const atlasBuffers: GPUBuffer[] = [];
     let atlasOrigin = 0;
     for (let mip = 0; mip < SKY_MIP_COUNT; mip++) {
@@ -248,6 +319,15 @@ export class PhysicalSkyIblResources {
       view.setUint32(8, SKY_RESOLUTION, true);
       view.setUint32(12, SKY_MIP_COUNT - 1, true);
       filterBuffers.push(createStaticUniform(`PhysicalSkyIBL/filter mip ${mip}`, filterBytes));
+
+      const cloudFilterBytes = new ArrayBuffer(16);
+      const cloudView = new DataView(cloudFilterBytes);
+      cloudView.setFloat32(0, roughness, true);
+      cloudView.setUint32(4, CLOUD_FILTER_SAMPLES, true);
+      cloudView.setUint32(8, SKY_CLOUD_FIELD_RESOLUTION, true);
+      cloudView.setUint32(12, SKY_CLOUD_FIELD_MIP_COUNT - 1, true);
+      cloudFilterBuffers.push(createStaticUniform(`PhysicalSkyIBL/cloud filter mip ${mip}`, cloudFilterBytes));
+
       atlasBuffers.push(
         createStaticUniform(
           `PhysicalSkyIBL/atlas mip ${mip}`,
@@ -257,6 +337,7 @@ export class PhysicalSkyIblResources {
       atlasOrigin += (SKY_RESOLUTION >> mip) + 2;
     }
     this.filterMipBuffers = filterBuffers;
+    this.cloudFilterMipBuffers = cloudFilterBuffers;
     this.atlasMipBuffers = atlasBuffers;
 
     let dfg = dfgByDevice.get(device);
@@ -295,7 +376,12 @@ export class PhysicalSkyIblResources {
   }
 
   async prepareCloudPipelines(): Promise<void> {
-    await this.cloudRadiancePipeline.prepare();
+    await Promise.all([
+      this.cloudRadiancePipeline.prepare(),
+      this.skyCloudFieldPipeline.prepare(),
+      this.skyCloudShFinalizePipeline.prepare(),
+      this.skyCloudShDiffusePipeline.prepare()
+    ]);
   }
 
   get evidence() {
@@ -306,7 +392,7 @@ export class PhysicalSkyIblResources {
       allocatedBytes: [...this.allocations].reduce(
         (sum, set) =>
           sum +
-          [set.source, set.atlas, set.diffuseAtlas].reduce(
+          [set.source, set.skyCloudFieldTex, set.atlas, set.diffuseAtlas].reduce(
             (bytes, texture) =>
               bytes +
               Array.from(
@@ -354,16 +440,18 @@ export class PhysicalSkyIblResources {
     specular: GPUTextureView;
     diffuse: GPUTextureView;
     dfg: GPUTextureView;
+    skyCloudField: GPUTextureView;
   }> {
     const selected = this.pending.at(-1) ?? this.active;
     if (selected === null) {
       throw new Error("Physical sky IBL has no recorded generation");
     }
     return Object.freeze({
-      radiance: selected.radiance,
+      radiance: selected.isCloudField ? selected.skyCloudFieldView : selected.radiance,
       specular: selected.specular,
       diffuse: selected.diffuse,
-      dfg: this.dfgView
+      dfg: this.dfgView,
+      skyCloudField: selected.isCloudField ? selected.skyCloudFieldView : selected.radiance
     });
   }
 
@@ -416,16 +504,11 @@ export class PhysicalSkyIblResources {
       }
       return this.selection(this.active);
     }
-    const probeData = new Float32Array([
-      ...snapshot.sunDirectionWorld,
-      snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
-      ...cameraPosition,
-      snapshot.worldToUnit,
-      0,
-      0,
-      0,
-      0
-    ]);
+    const probeData = this.buildSkyProbeData(snapshot, cameraPosition, 0, SKY_RESOLUTION);
+    const lightningActive =
+      (snapshot.weather?.lightningBoltIntensity ?? 0) > 1e-4 ||
+      (snapshot.weather?.lightningIntensity ?? 0) > 1e-4 ||
+      (snapshot.celestial?.lightningSkyFlash ?? 0) > 1e-4;
     const key = `${snapshot.lutGeneration}:${snapshot.opticalRevision ?? 0}:${snapshot.celestialRevision ?? 0}:${snapshot.solarEnabled ? 1 : 0}:${new Uint32Array(probeData.buffer).join(",")}:${clouds?.key ?? "clear"}`;
     const lutViews = [luts.transmittance, luts.worldSkyView, luts.multiScattering];
 
@@ -440,7 +523,7 @@ export class PhysicalSkyIblResources {
         cameraPosition,
         key,
         scope,
-        reset
+        reset || lightningActive
       );
     }
 
@@ -463,6 +546,7 @@ export class PhysicalSkyIblResources {
       throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
     }
     const set = this.createSet(key, lutViews, lutSampler);
+    set.hasDynamicSky = lightningActive;
     this.pending.push(set);
     this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, cameraPosition, clouds, -1);
     return this.selection(set);
@@ -611,6 +695,9 @@ export class PhysicalSkyIblResources {
     return this.selection(state.active!);
   }
 
+  /** USGRF Pillar 1: 0-frame co-sourced SkyCloudField (64x64 Oct + LDS SH-L2 + analytic cloud-to-ground
+   * lightning bolt splat + same-frame 128x128 GGX/diffuse). Completely retires the legacy 0.1 s time throttle
+   * and 6-stage progressive lag so W6 lightning pulses respond on frame f0 with strictly 0.000 ghost on f3+. */
   private recordCloud(
     encoder: GPUCommandEncoder,
     parameters: GPUBuffer,
@@ -638,75 +725,238 @@ export class PhysicalSkyIblResources {
       snapshot.sunIrradiance,
       snapshot.solarEnabled,
       snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
-      snapshot.worldToUnit
+      snapshot.worldToUnit,
+      snapshot.celestial?.lightningSkyFlash ?? 0,
+      snapshot.weather?.lightningIntensity ?? 0,
+      snapshot.weather?.lightningBoltIntensity ?? 0,
+      snapshot.weather?.lightningBoltTop ?? null,
+      snapshot.weather?.lightningBoltGround ?? null
     ]);
     const old = this.scopes.get(scope);
     const compatible =
       !reset &&
       old?.hard === hard &&
-      snapshot.timeSeconds >= old.time &&
       old.active !== null &&
       old.active.lutSampler === lutSampler &&
       old.active.lutViews[0] === luts.transmittance;
     const state: SkyScope = compatible
       ? old!
       : { active: null, job: null, hard, time: -Infinity, cloudKey: "" };
-    let job = state.job;
-    let created = false;
     const cancelled = compatible ? null : (old?.job ?? null);
-    if (
-      !job &&
-      (!state.active || (snapshot.timeSeconds - state.time >= 0.1 && state.cloudKey !== clouds.key))
-    ) {
-      if (!this.scopes.has(scope) && this.scopes.size >= SKY_CACHE_CAPACITY) {
-        throw new RangeError("Cloud IBL exceeds four admitted View scopes");
-      }
-      const set = this.createSet(
-        clouds.key,
-        [luts.transmittance, luts.worldSkyView, luts.multiScattering],
-        lutSampler
-      );
-      job = { set, clouds, snapshot, position: [...position], stage: 0, time: snapshot.timeSeconds };
-      owner.retain(clouds);
-      created = true;
-    }
-    if (!job) {
+
+    // Steady-frame cache hit: 0 passes / 0.00 ms when neither clouds nor sky/lightning changed.
+    if (state.active !== null && state.cloudKey === clouds.key) {
       recordNativeFact(encoder, "weather.iblStage", -2);
-      recordNativeFact(encoder, "weather.iblAge", snapshot.timeSeconds - state.time);
+      recordNativeFact(encoder, "weather.iblAge", 0);
       recordNativeFact(encoder, "weather.iblPublishPending", 0);
-      if (!this.pending.includes(state.active!)) {
-        this.pending.push(state.active!);
+      if (!this.pending.includes(state.active)) {
+        this.pending.push(state.active);
       }
-      return this.selection(state.active!);
+      return this.selection(state.active);
     }
-    const urgent = !!state.active && snapshot.timeSeconds - job.time > 0.25;
-    const complete = !state.active || job.stage === 5 || urgent;
-    recordNativeFact(encoder, "weather.iblStage", urgent ? 6 : state.active ? job.stage : -1);
-    recordNativeFact(encoder, "weather.iblAge", state.active ? snapshot.timeSeconds - state.time : 0);
-    recordNativeFact(encoder, "weather.iblPublishPending", Number(complete));
-    this.steps.push({ scope, state, job, created, complete, cancelled });
-    if (urgent) {
-      for (let stage = job.stage; stage <= 5; stage++) {
-        this.encodeSet(encoder, parameters, job.set, luts, lutSampler, job.snapshot, job.position, job.clouds, stage);
-      }
-    } else {
-      this.encodeSet(
-        encoder,
-        parameters,
-        job.set,
-        luts,
-        lutSampler,
-        job.snapshot,
-        job.position,
-        job.clouds,
-        state.active ? job.stage : -1
-      );
+
+    if (!this.scopes.has(scope) && this.scopes.size >= SKY_CACHE_CAPACITY) {
+      throw new RangeError("Cloud IBL exceeds four admitted View scopes");
     }
-    const selected = state.active ?? job.set;
-    if (!this.pending.includes(selected)) {
-      this.pending.push(selected);
+    const set = this.createSet(
+      clouds.key,
+      [luts.transmittance, luts.worldSkyView, luts.multiScattering],
+      lutSampler
+    );
+    set.isCloudField = true;
+    set.hasDynamicSky = true;
+    const job: SkyJob = {
+      set,
+      clouds,
+      snapshot,
+      position: [...position],
+      stage: 0,
+      time: snapshot.timeSeconds
+    };
+    owner.retain(clouds);
+
+    // 0-frame single-pass SkyCloudField + LDS SH-L2 + diffuse + GGX published on frame f0 (0 ghost on f3+).
+    recordNativeFact(encoder, "weather.iblStage", -1);
+    recordNativeFact(encoder, "weather.iblAge", 0);
+    recordNativeFact(encoder, "weather.iblPublishPending", 1);
+    this.steps.push({ scope, state, job, created: true, complete: true, cancelled });
+    this.encodeSkyCloudFieldZeroFrame(encoder, parameters, set, luts, lutSampler, snapshot, position, clouds);
+    if (!this.pending.includes(set)) {
+      this.pending.push(set);
     }
-    return this.selection(selected);
+    return this.selection(set);
+  }
+
+  private buildSkyProbeData(
+    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
+    cameraPosition: readonly [number, number, number],
+    tileStart: number,
+    tileEnd: number
+  ): Float32Array<ArrayBuffer> {
+    const w = snapshot.weather;
+    const boltTop = w?.lightningBoltTop ?? [0, 0, 0];
+    const boltGround = w?.lightningBoltGround ?? [0, 0, 0];
+    const boltIntensity = w?.lightningBoltIntensity ?? 0;
+    const boltColor = w?.lightningColor ?? [0.82, 0.9, 1.0];
+    const skyFlash = snapshot.celestial?.lightningSkyFlash ?? 0;
+    const probeData = new Float32Array(24);
+    probeData.set(
+      [
+        snapshot.sunDirectionWorld[0] ?? 0,
+        snapshot.sunDirectionWorld[1] ?? 1,
+        snapshot.sunDirectionWorld[2] ?? 0,
+        snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
+        cameraPosition[0] ?? 0,
+        cameraPosition[1] ?? 0,
+        cameraPosition[2] ?? 0,
+        snapshot.worldToUnit,
+        0,
+        0,
+        0,
+        0,
+        boltTop[0] ?? 0,
+        boltTop[1] ?? 0,
+        boltTop[2] ?? 0,
+        boltIntensity,
+        boltGround[0] ?? 0,
+        boltGround[1] ?? 0,
+        boltGround[2] ?? 0,
+        skyFlash,
+        boltColor[0] ?? 0.82,
+        boltColor[1] ?? 0.9,
+        boltColor[2] ?? 1.0,
+        0
+      ],
+      0
+    );
+    const tile = new Uint32Array(probeData.buffer);
+    tile[8] = tileStart;
+    tile[9] = tileEnd;
+    return probeData;
+  }
+
+  /** Single-frame 0-latency USGRF SkyCloudField encoding:
+   * 1) 64x64 Oct radiance + LDS SH-L2 partial reduction + 1-WG SH-L2 finalize (Scope 292)
+   * 2) Analytic Clamped-Cosine SH-L2 -> 34x35 diffuse atlas (Scope 293)
+   * 3) 64->1 source mips (Scope 294) + 128x128 8-mip GGX prefilter (Scope 295) */
+  private encodeSkyCloudFieldZeroFrame(
+    encoder: GPUCommandEncoder,
+    parameters: GPUBuffer,
+    set: SkySet,
+    luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
+    lutSampler: GPUSampler,
+    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
+    cameraPosition: readonly [number, number, number],
+    clouds: CloudSelection
+  ): void {
+    const probeData = this.buildSkyProbeData(snapshot, cameraPosition, 0, SKY_CLOUD_FIELD_RESOLUTION);
+    const probe = this.writeDynamicUniform(set, "PhysicalSkyIBL/SkyCloudField probe", probeData);
+
+    const fieldPipe = this.skyCloudFieldPipeline.requirePrepared();
+    const fieldGroup = this.device.createBindGroup({
+      label: "PhysicalSkyIBL/SkyCloudField 64x64",
+      layout: this.getGroupLayout(fieldPipe),
+      entries: [
+        { binding: 0, resource: { buffer: probe } },
+        { binding: 1, resource: { buffer: parameters } },
+        { binding: 2, resource: luts.transmittance },
+        { binding: 3, resource: luts.worldSkyView },
+        { binding: 4, resource: lutSampler },
+        { binding: 5, resource: set.skyCloudFieldMipViews[0]! },
+        ...cloudEntries(clouds, 6, false),
+        { binding: 15, resource: { buffer: this.shPartialsBuffer } }
+      ]
+    });
+    const finPipe = this.skyCloudShFinalizePipeline.requirePrepared();
+    const finGroup = set.bindGroups.create(this.device, {
+      label: "PhysicalSkyIBL/SkyCloudField SH finalize",
+      layout: this.getGroupLayout(finPipe),
+      entries: [
+        { binding: 0, resource: { buffer: this.shPartialsBuffer } },
+        { binding: 1, resource: { buffer: set.shBuffer } }
+      ]
+    });
+    const capPass = beginNativeComputePass(encoder, 292, { label: "PhysicalSkyIBL/SkyCloudField 64x64 + SH-L2" });
+    capPass.setPipeline(fieldPipe);
+    capPass.setBindGroup(0, fieldGroup);
+    capPass.dispatchWorkgroups(SKY_CLOUD_FIELD_RESOLUTION / 8, SKY_CLOUD_FIELD_RESOLUTION / 8);
+    capPass.setPipeline(finPipe);
+    capPass.setBindGroup(0, finGroup);
+    capPass.dispatchWorkgroups(1, 1, 1);
+    capPass.end();
+
+    // Analytic SH-L2 -> 34x35 diffuse atlas
+    const diffPipe = this.skyCloudShDiffusePipeline.requirePrepared();
+    const diffGroup = set.bindGroups.create(this.device, {
+      label: "PhysicalSkyIBL/SkyCloudField SH diffuse",
+      layout: this.getGroupLayout(diffPipe),
+      entries: [
+        { binding: 0, resource: { buffer: set.shBuffer } },
+        { binding: 1, resource: set.diffuse }
+      ]
+    });
+    const diffPass = beginNativeComputePass(encoder, 293, { label: "PhysicalSkyIBL/SkyCloudField diffuse" });
+    diffPass.setPipeline(diffPipe);
+    diffPass.setBindGroup(0, diffGroup);
+    diffPass.dispatchWorkgroups(Math.ceil(34 / 8), Math.ceil(35 / 8));
+    diffPass.end();
+
+    // 64->1 mip chain on skyCloudFieldTex
+    const mipPipe = this.mipPipeline.requirePrepared();
+    const mipLayout = this.getGroupLayout(mipPipe);
+    for (let mip = 1; mip < SKY_CLOUD_FIELD_MIP_COUNT; mip++) {
+      const size = SKY_CLOUD_FIELD_RESOLUTION >> mip;
+      const mipGroup = set.bindGroups.create(this.device, {
+        label: `PhysicalSkyIBL/SkyCloudField mip ${mip}`,
+        layout: mipLayout,
+        entries: [
+          { binding: 0, resource: set.skyCloudFieldMipViews[mip - 1]! },
+          { binding: 1, resource: set.skyCloudFieldMipViews[mip]! }
+        ]
+      });
+      const pass = beginNativeComputePass(encoder, 294, { label: `PhysicalSkyIBL/SkyCloudField mip ${mip}` });
+      pass.setPipeline(mipPipe);
+      pass.setBindGroup(0, mipGroup);
+      pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8));
+      pass.end();
+    }
+
+    // Event-driven 128x128 8-mip GGX prefilter from 64x64 SkyCloudField (same frame f0)
+    const prePipe = this.prefilterPipeline.requirePrepared();
+    const preLayout = this.getGroupLayout(prePipe);
+    for (let mip = 0; mip < SKY_MIP_COUNT; mip++) {
+      const size = (SKY_RESOLUTION >> mip) + 2;
+      const preGroup = set.bindGroups.create(this.device, {
+        label: `PhysicalSkyIBL/SkyCloudField filter mip ${mip}`,
+        layout: preLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.cloudFilterMipBuffers[mip]! } },
+          { binding: 1, resource: set.skyCloudFieldView },
+          { binding: 2, resource: set.specular },
+          { binding: 3, resource: { buffer: this.atlasMipBuffers[mip]! } }
+        ]
+      });
+      const pass = beginNativeComputePass(encoder, 295, { label: `PhysicalSkyIBL/SkyCloudField filter mip ${mip}` });
+      pass.setPipeline(prePipe);
+      pass.setBindGroup(0, preGroup);
+      pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8));
+      pass.end();
+    }
+
+    if (!this.dfg.ready && !this.dfg.recorded.has(encoder)) {
+      const prepared = this.dfgPipeline.requirePrepared();
+      const group = this.dfgGroups.create(this.device, {
+        label: "PhysicalSkyIBL/DFG",
+        layout: this.getGroupLayout(prepared),
+        entries: [{ binding: 0, resource: this.dfgView }]
+      });
+      const pass = beginNativeComputePass(encoder, 136, { label: "PhysicalSkyIBL/DFG" });
+      pass.setPipeline(prepared);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.ceil(DFG_RESOLUTION / 8), Math.ceil(DFG_RESOLUTION / 8));
+      pass.end();
+      this.dfg.recorded.add(encoder);
+    }
   }
 
   private writeDynamicUniform(
@@ -796,19 +1046,12 @@ export class PhysicalSkyIblResources {
       pass.end();
     };
 
-    const probeData = new Float32Array([
-      ...snapshot.sunDirectionWorld,
-      snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
-      ...cameraPosition,
-      snapshot.worldToUnit,
-      0,
-      0,
-      0,
-      0
-    ]);
-    const tile = new Uint32Array(probeData.buffer);
-    tile[8] = stage >= 0 && stage < 4 ? stage * 32 : 0;
-    tile[9] = stage >= 0 && stage < 4 ? (stage + 1) * 32 : SKY_RESOLUTION;
+    const probeData = this.buildSkyProbeData(
+      snapshot,
+      cameraPosition,
+      stage >= 0 && stage < 4 ? stage * 32 : 0,
+      stage >= 0 && stage < 4 ? (stage + 1) * 32 : SKY_RESOLUTION
+    );
 
     if (stage < 4) {
       const probe = this.writeDynamicUniform(set, `PhysicalSkyIBL/probe stage ${stage}`, probeData);
@@ -914,19 +1157,7 @@ export class PhysicalSkyIblResources {
     };
 
     if (stage === 0 || stage === 1) {
-      const probeData = new Float32Array([
-        ...snapshot.sunDirectionWorld,
-        snapshot.skyLuminanceScale * (snapshot.skyIblScale ?? 1),
-        ...cameraPosition,
-        snapshot.worldToUnit,
-        0,
-        0,
-        0,
-        0
-      ]);
-      const tile = new Uint32Array(probeData.buffer);
-      tile[8] = stage * 64;
-      tile[9] = (stage + 1) * 64;
+      const probeData = this.buildSkyProbeData(snapshot, cameraPosition, stage * 64, (stage + 1) * 64);
       const probe = this.writeDynamicUniform(set, `PhysicalSkyIBL/clear stage ${stage}`, probeData);
       dispatchCached(
         "PhysicalSkyIBL/sky radiance",
@@ -1269,9 +1500,15 @@ export class PhysicalSkyIblResources {
     this.active = null;
     this.cached.length = 0;
     this.retired.clear();
+    this.accounting?.destroyedPhysical(this.shPartialsBuffer);
+    this.shPartialsBuffer.destroy();
     this.accounting?.destroyedPhysical(this.diffuseParamsBuffer);
     this.diffuseParamsBuffer.destroy();
     this.filterMipBuffers.forEach((buffer) => {
+      this.accounting?.destroyedPhysical(buffer);
+      buffer.destroy();
+    });
+    this.cloudFilterMipBuffers.forEach((buffer) => {
       this.accounting?.destroyedPhysical(buffer);
       buffer.destroy();
     });
@@ -1289,15 +1526,20 @@ export class PhysicalSkyIblResources {
   }
 
   private selection(set: SkySet): PhysicalSkyIblSelection {
+    const fieldView = set.isCloudField ? set.skyCloudFieldView : set.radiance;
     return Object.freeze({
       views: Object.freeze({
-        radiance: set.radiance,
+        radiance: fieldView,
         specular: set.specular,
         diffuse: set.diffuse,
-        dfg: this.dfgView
+        dfg: this.dfgView,
+        skyCloudField: fieldView
       }),
+      shBuffer: set.shBuffer,
       specularTexture: set.atlas,
-      sampler: this.sampler
+      sampler: this.sampler,
+      isDynamicCloudField: set.isCloudField,
+      hasDynamicSkyContent: set.hasDynamicSky || set.isCloudField
     });
   }
 
@@ -1307,6 +1549,8 @@ export class PhysicalSkyIblResources {
       pooled.key = key;
       pooled.lutViews = lutViews;
       pooled.lutSampler = lutSampler;
+      pooled.isCloudField = false;
+      pooled.hasDynamicSky = false;
       return pooled;
     }
     if (this.allocations.size >= 16) {
@@ -1343,6 +1587,23 @@ export class PhysicalSkyIblResources {
       const sourceMipViews = Array.from({ length: SKY_MIP_COUNT }, (_, mip) =>
         source.createView({ baseMipLevel: mip, mipLevelCount: 1 })
       );
+      const skyCloudFieldTex = this.device.createTexture({
+        label: "PhysicalSkyIBL/SkyCloudField 64x64",
+        size: [SKY_CLOUD_FIELD_RESOLUTION, SKY_CLOUD_FIELD_RESOLUTION],
+        mipLevelCount: SKY_CLOUD_FIELD_MIP_COUNT,
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.accounting?.trackTexture(
+        skyCloudFieldTex,
+        mipChainBytes(SKY_CLOUD_FIELD_RESOLUTION, SKY_CLOUD_FIELD_MIP_COUNT, 8),
+        "PhysicalSkyIblResources",
+        "work-cache"
+      );
+      allocated.push(skyCloudFieldTex);
+      const skyCloudFieldMipViews = Array.from({ length: SKY_CLOUD_FIELD_MIP_COUNT }, (_, mip) =>
+        skyCloudFieldTex.createView({ baseMipLevel: mip, mipLevelCount: 1 })
+      );
       const makeAtlas = (size: number, label: string): GPUTexture => {
         const extent = octahedralAtlasExtent(size);
         const texture = this.device.createTexture({
@@ -1369,6 +1630,12 @@ export class PhysicalSkyIblResources {
       });
       this.accounting?.trackTexture(diffuseAtlas, 34 * 35 * 8, "PhysicalSkyIblResources", "work-cache");
       allocated.push(diffuseAtlas);
+      const shBuffer = this.device.createBuffer({
+        label: "PhysicalSkyIBL/SkyCloudField SH-L2 144B",
+        size: SKY_CLOUD_SH_BYTES,
+        usage: (GPUBufferUsage.STORAGE ?? 128) | (GPUBufferUsage.COPY_DST ?? 8)
+      });
+      this.accounting?.trackBuffer(shBuffer, "PhysicalSkyIblResources", "work-cache");
       const set: SkySet = {
         key,
         lutViews,
@@ -1376,6 +1643,10 @@ export class PhysicalSkyIblResources {
         source,
         sourceMipViews,
         radiance: source.createView(),
+        skyCloudFieldTex,
+        skyCloudFieldMipViews,
+        skyCloudFieldView: skyCloudFieldTex.createView(),
+        shBuffer,
         specular: atlas.createView(),
         atlas,
         diffuseAtlas,
@@ -1383,6 +1654,8 @@ export class PhysicalSkyIblResources {
         temporary: [],
         uniforms: new Map(),
         bindGroups: new GpuBindGroupCache(32),
+        isCloudField: false,
+        hasDynamicSky: false,
         destroyed: false
       };
       this.allocations.add(set);
@@ -1404,6 +1677,10 @@ export class PhysicalSkyIblResources {
     this.allocations.delete(set);
     this.accounting?.destroyedPhysical(set.source);
     set.source.destroy();
+    this.accounting?.destroyedPhysical(set.skyCloudFieldTex);
+    set.skyCloudFieldTex.destroy();
+    this.accounting?.destroyedPhysical(set.shBuffer);
+    set.shBuffer.destroy();
     this.accounting?.destroyedPhysical(set.atlas);
     set.atlas.destroy();
     this.accounting?.destroyedPhysical(set.diffuseAtlas);

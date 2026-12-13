@@ -130,15 +130,15 @@ fn deferred_is_valid_pixel(flags: u32, frame_index: u32) -> bool {
   return (flags & ${OPAQUE_DEFERRED_VALID_TAG_MASK}u) == deferred_expected_valid_flags(frame_index);
 }
 
-// Non-linear UNORM8 roughness codec: remaps [0.04, 1.0] -> [0, 1] with sqrt curve so
-// low-roughness glossy steps (r = 0.04..0.15) eliminate dead codes 0..9 and cut 1-LSB GGX peak jump from -26% to <0.2%.
+// Floorless quadratic UNORM8 roughness codec: u = round(sqrt(r) * 255), r = max(0.002, (u/255)^2).
+// Unlocks true mirror peaks (r = 0.002..0.04) and 0.024 rain puddles with 0 B extra G-Buffer cost.
 fn deferred_encode_roughness(r: f32) -> f32 {
-  return sqrt(clamp((r - 0.04) * (1.0 / 0.96), 0.0, 1.0));
+  return sqrt(clamp(r, 0.0, 1.0));
 }
 
 fn deferred_decode_roughness(enc: f32) -> f32 {
   let t = clamp(enc, 0.0, 1.0);
-  return 0.04 + 0.96 * t * t;
+  return max(0.002, t * t);
 }
 `;
 

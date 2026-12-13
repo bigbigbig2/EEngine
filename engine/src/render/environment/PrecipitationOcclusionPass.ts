@@ -76,6 +76,8 @@ export interface PrecipitationOcclusionFrame {
   readonly mainExecution: ViewGeometryExecution | null;
   readonly runtime: GpuRenderWorldRuntime | null;
   readonly demandFrameIndex: number;
+  /** Quantized (1/16 step) surface weather state key for GI SurfaceCache invalidation on dry<->wet/snow transitions. */
+  readonly surfaceStateKey: number;
 }
 
 interface OcclusionExecutionRecord {
@@ -414,6 +416,11 @@ export class PrecipitationOcclusionPass {
       this.stagedCommit = null;
     }
 
+    const qWet = Math.min(255, Math.max(0, Math.round(input.wetness * 16)));
+    const qPuddle = Math.min(255, Math.max(0, Math.round(input.puddleLevel * 16)));
+    const qSnow = Math.min(255, Math.max(0, Math.round(input.snowAccumulation * 16)));
+    const surfaceStateKey = qWet | (qPuddle << 8) | (qSnow << 16);
+
     return {
       active: true,
       needsRedraw,
@@ -428,6 +435,7 @@ export class PrecipitationOcclusionPass {
       mainExecution: input.mainExecution,
       runtime: input.runtime,
       demandFrameIndex: input.demandFrameIndex ?? 1,
+      surfaceStateKey,
     };
   }
 

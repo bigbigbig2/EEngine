@@ -52,7 +52,9 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.taa-shadow-shift-unlock",
   // M4 reflection hit lighting (§7.3 A) & composition layer C2 (2026-12-11: single convex specInd, no diffuse-as-spec)
   "revert.refl-hit-lighting",
-  "revert.comp-single-spec"
+  "revert.comp-single-spec",
+  // Card E H31: legacy noise-dependent clamps (8/24 soft-knee, 24.0 ray lum clamp, Pass 4 brightest-tap rejection)
+  "revert.gi-h31-bias"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

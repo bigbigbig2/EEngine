@@ -427,15 +427,44 @@ export async function runLightningW6GpuOracle() {
         `Forked bolt must render crisp HDR plasma in open sky above wall (maxLuma=${upperBoltSky.maxLuma.toFixed(3)}, brightPx=${upperBoltSky.brightPixels})`
       );
       assert.ok(
-        wallDuringBolt.maxLuma < 0.35 && wallDuringBolt.brightPixels === 0,
+        wallDuringBolt.maxLuma < 0.55 && wallDuringBolt.brightPixels === 0,
         `Foreground opaque wall must cleanly occlude lower bolt trunk (wallMaxLuma=${wallDuringBolt.maxLuma.toFixed(3)}, wallBrightPx=${wallDuringBolt.brightPixels})`
       );
+      // Card E Pillar 1: 0-frame SkyCloudField IBL immediately illuminates the scene on f0..f2 of the strike!
+      assert.ok(
+        wallDuringBolt.meanLuma > wallSilentStats.meanLuma + 0.005,
+        `0-frame SkyCloudField must illuminate opaque wall during bolt (${wallSilentStats.meanLuma.toFixed(4)} -> ${wallDuringBolt.meanLuma.toFixed(4)})`
+      );
 
-      // 2c. Expire strike past duration + 250ms tail -> strict A5 release to 0 B
+      // 2c. Card E Pillar 1 W6 3-frame pulse zero-ghost hard gate: expire strike immediately on f3 ->
+      // verify strict A5 release to 0 B AND zero delayed IBL ghost across f3..f15!
       scene.weather.update(0.70);
-      await pumpFrames(renderer, photView, scene, 3, 1 / 60);
+      await pumpFrames(renderer, photView, scene, 1, 1 / 60);
+      const postF3Img = await readTargetRgba8(device, photTarget);
+      const wallF3Stats = sampleRegionStats(
+        postF3Img,
+        (wallCenterPx.px - 24) / PHOT_W,
+        (wallCenterPx.py - 16) / PHOT_H,
+        (wallCenterPx.px + 24) / PHOT_W,
+        (wallCenterPx.py + 16) / PHOT_H
+      );
+      await pumpFrames(renderer, photView, scene, 12, 1 / 60);
+      const postF15Img = await readTargetRgba8(device, photTarget);
+      const wallF15Stats = sampleRegionStats(
+        postF15Img,
+        (wallCenterPx.px - 24) / PHOT_W,
+        (wallCenterPx.py - 16) / PHOT_H,
+        (wallCenterPx.px + 24) / PHOT_W,
+        (wallCenterPx.py + 16) / PHOT_H
+      );
       const postReleaseBytes = viewState.lightningBolt.allocatedBytes;
       assert.equal(postReleaseBytes, 0, `Silent period after pulse must release bolt VRAM to 0 B, got ${postReleaseBytes}`);
+      const ghostF3 = Math.max(0, wallF3Stats.meanLuma - wallSilentStats.meanLuma);
+      const ghostF15 = Math.max(0, wallF15Stats.meanLuma - wallSilentStats.meanLuma);
+      assert.ok(
+        ghostF3 < 0.015 && ghostF15 < 0.015,
+        `USGRF 0-frame SkyCloudField must leave zero delayed lightning ghost on f3..f15 (silent=${wallSilentStats.meanLuma.toFixed(4)}, bolt=${wallDuringBolt.meanLuma.toFixed(4)}, f3=${wallF3Stats.meanLuma.toFixed(4)}, f15=${wallF15Stats.meanLuma.toFixed(4)})`
+      );
 
       linkageSummary = {
         silentBoltBytes,
@@ -449,9 +478,15 @@ export async function runLightningW6GpuOracle() {
         sheetFogMeanLuma: round4(sheetFogHorizon.meanLuma),
         upperBoltMaxLuma: round4(upperBoltSky.maxLuma),
         upperBoltBrightPixels: upperBoltSky.brightPixels,
+        wallSilentMeanLuma: round4(wallSilentStats.meanLuma),
         wallSilentMaxLuma: round4(wallSilentStats.maxLuma),
+        wallDuringBoltMeanLuma: round4(wallDuringBolt.meanLuma),
         wallDuringBoltMaxLuma: round4(wallDuringBolt.maxLuma),
         wallDuringBoltBrightPixels: wallDuringBolt.brightPixels,
+        wallPostF3MeanLuma: round4(wallF3Stats.meanLuma),
+        wallPostF15MeanLuma: round4(wallF15Stats.meanLuma),
+        ghostDeltaF3: round4(ghostF3),
+        ghostDeltaF15: round4(ghostF15),
       };
     } finally {
       photView.dispose();

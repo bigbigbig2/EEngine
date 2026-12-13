@@ -175,6 +175,8 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveGlobalIllumination?: boolean;
   readonly giOctFiltered?: GPUTexture;
   readonly giProbeGeometry?: GPUBuffer;
+  readonly giEnvDiffuse?: GPUTexture;
+  readonly giEnvVisibility?: GPUTexture;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -2088,7 +2090,9 @@ export class NativeSurface {
         reflectionResolved: resolve?.reflectionResolved,
         hasActiveGlobalIllumination: resolve?.hasActiveGlobalIllumination,
         giOctFiltered: resolve?.giOctFiltered,
-        giProbeGeometry: resolve?.giProbeGeometry
+        giProbeGeometry: resolve?.giProbeGeometry,
+        giEnvDiffuse: resolve?.giEnvDiffuse,
+        giEnvVisibility: resolve?.giEnvVisibility
       });
     }
     this.encoded = true;

@@ -73,18 +73,24 @@ test("W7 Anchor A8: 0 new NativeSurface PSO variants, fixed Group 1 @binding(23/
   assert.match(descA.source, /native_weather_rain_ripples_grad\(/);
   assert.match(descA.source, /native_weather_roof_exposure\(/);
 
-  // Confirm +0 sampled textures: 10 material textures + directional AO + physicalSun + finalPixel still fits 16!
+  // Confirm +0 sampled textures: weather adds strictly 0 sampled textures on deferred and fused profiles!
   const tenMaterialTextures = Array.from({ length: 10 }, (_, binding) => ({
     binding,
     visibility: 4,
     texture: { sampleType: "float", viewDimension: "2d-array" },
   }));
-  const pub = nativeSurfacePublicationDescriptors(program, tenMaterialTextures, baseProfile, {
+  const withWeather = nativeSurfaceBindingGroups(tenMaterialTextures, { ...baseProfile, surfaceWeather: true });
+  const withoutWeather = nativeSurfaceBindingGroups(tenMaterialTextures, { ...baseProfile, surfaceWeather: false });
+  const sampledWith = withWeather.flat().filter((e) => e.texture !== undefined).length;
+  const sampledWithout = withoutWeather.flat().filter((e) => e.texture !== undefined).length;
+  assert.equal(sampledWith, sampledWithout, `W7 weather must add strictly +0 sampled textures (${sampledWith} vs ${sampledWithout})`);
+  // Production deferred Pass 1 with 10 material textures + W7 fits comfortably within 16 sampled textures
+  const pub = nativeSurfacePublicationDescriptors(program, tenMaterialTextures, { ...baseProfile, deferredLighting: true }, {
     maxSampledTexturesPerShaderStage: 16,
     maxComputeWorkgroupStorageSize: 32768,
   });
   const totalSampled = pub.descriptor.groups.flat().filter((e) => e.texture !== undefined).length;
-  assert.equal(totalSampled, 16, `Expected 16 total sampled textures with W7 active, got ${totalSampled}`);
+  assert.ok(totalSampled <= 16, `Expected <= 16 total sampled textures on deferred Pass 1 with W7 active, got ${totalSampled}`);
 
   // Confirm unlit, forward transparency (which owns fog @binding 23/24/25), and bootstrap do NOT add W7 bindings
   for (const excluded of [

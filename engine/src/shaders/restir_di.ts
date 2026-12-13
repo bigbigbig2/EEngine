@@ -1822,6 +1822,15 @@ fn restir_shade_preshadowed_split(
       if (eval_diffuse) {
         let ltc_diff_energy = clamp(vec3f(1.0) - spec_fresnel, vec3f(0.0), vec3f(1.0));
         add_diff = eff_radiance * ltc_diff_energy * (f_diff * base_atten * dw);
+        ${
+          leanCoarse
+            ? ""
+            : `if (has_coat_ctx && all(pixel < textureDimensions(deferred_rt3))) {
+          let rt0_c = textureLoad(deferred_rt0, vec2i(pixel), 0).rgb;
+          let rt3_cw = unpack4x8unorm(textureLoad(deferred_rt3, vec2i(pixel), 0).w).x;
+          add_diff *= openpbr_coat_tir_ratio(rt0_c * rt0_c, rt3_cw);
+        }`
+        }
       }
       if (eval_base_spec) {
         add_spec = eff_radiance * spec_fresnel * (f_spec * base_atten * bcw.x);
@@ -1862,8 +1871,10 @@ fn restir_shade_preshadowed_split(
     ${
       leanCoarse
         ? `let mat_ps = deferred_unpack_local_fast(pixel, mapped_normal);
+    let coat_tir_ps = vec3f(1.0);
     let geom_ps = SurfaceGeometry(mapped_normal, deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu), world_pos, view_dir);`
         : `var surf_ps = deferred_surface_unpack_local(pixel, rt2);
+    let coat_tir_ps = openpbr_coat_tir_ratio(surf_ps.material.diffuse, surf_ps.material.coatFactor);
     surf_ps.material.diffuse = vec3f(1.0);
     let mat_ps = surf_ps.material;
     let geom_ps = SurfaceGeometry(mapped_normal, surf_ps.geometry_normal, world_pos, view_dir);`
@@ -1874,7 +1885,7 @@ fn restir_shade_preshadowed_split(
     var add_diff = vec3f(0.0);
     var add_spec = vec3f(0.0);
     if (dw > 0.0) {
-      let direct_diff_brdf = response.diffuse * RECIPROCAL_PI;
+      let direct_diff_brdf = response.diffuse * coat_tir_ps * RECIPROCAL_PI;
       ${
         leanCoarse
           ? `add_diff = eff_irrad * (direct_diff_brdf * response.no_l * base_att * dw);`

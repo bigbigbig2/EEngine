@@ -993,6 +993,12 @@ export class WeatherController {
       lightningRadius: lightningState?.cloudLight.radius ?? 0,
       lightningColor: lightningState?.cloudLight.color ?? [0.74, 0.85, 1.0],
       lightningIntensity: lightningState?.cloudLight.intensity ?? 0,
+      lightningBoltTop: lightningState?.activeBolt?.topPosition ?? [0, 0, 0],
+      lightningBoltGround: lightningState?.activeBolt?.groundPosition ?? [0, 0, 0],
+      lightningBoltIntensity:
+        lightningState?.activeBolt && lightningState.envelope > 0
+          ? lightningState.envelope * Math.max(lightningState.cloudLight.intensity, 1.0)
+          : 0,
       ...ov?.clouds,
     };
     const cloudsRec = cloudsPayload as Record<string, unknown>;
@@ -1003,6 +1009,8 @@ export class WeatherController {
         wind: cloudsPayload.wind ? [...cloudsPayload.wind] : undefined,
         lightningPosition: cloudsPayload.lightningPosition ? [...cloudsPayload.lightningPosition] : undefined,
         lightningColor: cloudsPayload.lightningColor ? [...cloudsPayload.lightningColor] : undefined,
+        lightningBoltTop: cloudsPayload.lightningBoltTop ? [...cloudsPayload.lightningBoltTop] : undefined,
+        lightningBoltGround: cloudsPayload.lightningBoltGround ? [...cloudsPayload.lightningBoltGround] : undefined,
       };
     }
 
