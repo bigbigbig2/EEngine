@@ -90,10 +90,17 @@ B0/B1 体积辐照场以及更早的屏幕 probe + 稠密 SDF 链（方案 S、W
 - **物理闭合、白炉与 8-Seed Cycles 真值账**：
   - `terms-check.mjs`（`.local/validation/a2-terms-20261213T185130.json`）：**`PASS`**，`downgraded = false`，`pendingRows = 2`（仅余 Card I 透明/介质），6.19M 像素 `0` 错/`0` 非有限/`0` 负，RGB 子闭合 `sun <= 0.034%`、`diffInd <= 0.030%`、`specInd <= 0.028%`（均 `<= 0.1%`），4/4 负控触发。
   - `pg-t3-white-furnace`（`.local/diagnostics/pg-t3-white-furnace-20261213-182611/`）& `white-furnace-audit`：**13/13 球 `PASS`**（含 3 个清漆球，`mean = 0.9995`、`maxAbsError = 0.001`、`maxEnergyGain = 0`、`0 NaN/Inf/neg`）。
-  - 8-Seed Cycles 判定档 `pg-lighting-parity`（对齐前 `.local/diagnostics/compare-20261213-185151/` 对 Card E 前 `113649/`，`8 × 1024 = 8,192` 有效 spp）：6 机位均 JOD `7.949 → 7.953`（`corridor` FLIP `0.2272 → 0.2164`、`atrium` JOD `7.789 → 7.881`、`glass` `worstRoi 0.5832 → 0.5122`）。随后经用户拍板按**方案 A**在 [render.py](../../tools/diagnostics/oracles/t1-cycles/render.py) 同步补齐 OpenPBR 1.1 完整三项清漆物理（TIR 暗化 $\Delta(\rho_d, K_0=0.59635)$ + 相对折射率 $\eta_s$ 消除 Cycles `+96%` 双菲涅尔 + 底瓣展宽 $r_b'$，严格隔离金属 $F_0$），新 1-seed 判定档实测（`.local/diagnostics/compare-20261213-194102/`）：`hall (0,1024)` 阳光清漆木地板 `E/C = 1.005`、`hall (256,960)` `E/C = 1.001`，`hall` FLIP `0.2979 → 0.2544`（`-0.0435`）、`pixelsBelow0_1` `7.87% → 12.57%`、`shafts` FLIP `0.2790 → 0.2522`（`-0.0268`）、`atrium` FLIP `0.3177 → 0.3019`（`-0.0158`）。
+  - **完整 6 机位 × 8-Seed OpenPBR 1.1 Cycles 判定档**（[render.py](../../tools/diagnostics/oracles/t1-cycles/render.py) @ `059d25b7` 同步落地 $\Delta_{\text{TIR}} + \eta_s + r_b'$，`.local/diagnostics/compare-20261213-195233/` 对 Card E 前 `113649/`，`8 × 1024 = 8,192` 有效 spp，48 组缓存已永久落盘 `.local/diagnostics/oracle-cache/t1/`）：**6/6 机位 JOD / FLIP / hdrFLIP / `<0.1` 占比全线净胜**：
+    - `hall`：JOD `7.673 → 7.674`、FLIP `0.2866 → 0.2575`（`-0.0291`，中位 `0.2896 → 0.2665`）、`<0.1` `7.8% → 11.6%`、hdrFLIP `0.5949 → 0.5636`、阳光清漆木地板 `E/C = 1.001..1.005`；
+    - `floor`：JOD `7.678 → 7.691`（`+0.013`）、FLIP `0.2931 → 0.2628`（`-0.0303`）、hdrFLIP `0.5270 → 0.4985`；
+    - `shafts`：JOD `8.266 → 8.302`（`+0.036`）、FLIP `0.2649 → 0.2357`（`-0.0292`）、`<0.1` `12.6% → 15.3%`、hdrFLIP `0.5242 → 0.4971`；
+    - `corridor`：JOD `8.030 → 8.045`（`+0.015`）、FLIP `0.2272 → 0.2158`（`-0.0114`，中位 `0.1857 → 0.1667`）、`<0.1` `17.8% → 20.4%`、hdrFLIP `0.3133 → 0.2955`；
+    - `atrium`：JOD `7.789 → 7.933`（`+0.144`）、FLIP `0.3143 → 0.2828`（`-0.0315`）、hdrFLIP `0.6610 → 0.6106`；
+    - `glass`：JOD `8.255 → 8.270`（`+0.015`）、FLIP `0.2679 → 0.2588`（`-0.0091`）、hdrFLIP `0.6059 → 0.5938`；
+    - **6 机位均值**：JOD **`7.949 → 7.986`（`+0.037`）**、FLIP **`0.2757 → 0.2522`（`-0.0234`，`-8.5%`）**、FLIP 中位 **`0.2746 → 0.2492`**、hdrFLIP **`0.5377 → 0.5099`**。
   - **外部 Cycles Light-Group 分项对账（`component-ledger.mjs`，`.local/diagnostics/ledger-20261213-193602/`）**：正式接入 Card E 4 路 RGB 间接分项与 2 路太阳分项：
     - `atrium`：`sunDiffuse E/C = 1.005`、`sunSpecular = 0.997`、`localDiffuse = 1.061`、**`diffEnvDirect = 0.915`（`errShare = -0.34%`）**、`diffMultiBounce = 0.577`（`errShare = -12.1%`）、`specMultiBounce = 0.509`（`errShare = -5.5%`）；
     - `hall`：`sunSpecular E/C = 0.980`、`emit = 1.006`、`localDiffuse = 1.054`、**`diffEnvDirect = 0.845`（`errShare = -0.14%`）**、`diffMultiBounce = 0.734`（`errShare = -9.4%`）、`specMultiBounce = 0.702`（`errShare = -6.1%`）。
     - **归因结论**：`EnvDirect` 与 Cycles 误差 `< 0.35%` 整帧占比，确认零天光-反弹正负抵消；剩余间接漫射与镜面欠账精准隔离在 `diffMultiBounce`（归 **F** 双窗重置 + **H/M5** `Merged-CWBVH-8` / `VBAO` 多跳比）与 `specMultiBounce`（归 **H/M7** `HybridReflectionsRuntime`）。
-  - **显式挂账**：① 真 GPU 封闭腔体多跳白炉（`detectClosedCavityFurnace`）挂账 **V3 中期验收**必过门禁；② 上述 `GI/HalfResGi` `+0.39 ms` ADD 成本与窄亮条 `r=0.18..0.45` 光泽 RelRMSE 挂账 **H/M5 + H/M7** 统一重构清偿；③ 6 机位 8-seed 新 OpenPBR 1.1 Cycles 缓存空闲后台补齐；GTX 1650 Ti 交叉收据归 **J**。
+  - **显式挂账**：① 真 GPU 封闭腔体多跳白炉（`detectClosedCavityFurnace`）挂账 **V3 中期验收**必过门禁；② 上述 `GI/HalfResGi` `+0.39 ms` ADD 成本与窄亮条 `r=0.18..0.45` 光泽 RelRMSE 挂账 **H/M5 + H/M7** 统一重构清偿；③ GTX 1650 Ti 交叉收据归 **J**。
   - GPU Oracle：`gi-screen-probe`、`gi-surface-cache` 全绿（0 GPU 错）；点名单测 16 文件 **97/97** 全绿。
