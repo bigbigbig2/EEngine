@@ -46,8 +46,14 @@ import {
  * retirement fence per batch.
  */
 const HEADROOM_PUBLICATION_BATCHES = 4;
-/** Moving-camera publication frames may take this much of a 60 Hz frame before shrinking. */
-const PUBLICATION_GPU_TARGET_MS = (1000 / 60) * 1.1;
+/**
+ * Card D4 quiet-baseline EMA marginal streaming budget:
+ * ΔT_budget = min(0.45 * T_base, 12.0 ms), completely abolishing any fixed 60 Hz / 16.67 ms target.
+ */
+const PUBLICATION_MARGINAL_RATIO = 0.45;
+const PUBLICATION_MARGINAL_CAP_MS = 12.0;
+/** Minimum normal page progress per moving frame so streaming never stalls under load. */
+const PUBLICATION_MIN_MOVING_PAGES = 2;
 /** Smallest moving batch as a fraction of the half-size moving batch (64 → 8 pages). */
 const PUBLICATION_MIN_SCALE = 1 / 8;
 const PUBLICATION_SCALE_STEP = 1 / 8;
@@ -144,6 +150,8 @@ export interface GeometryPageStreamingRuntimeEvidenceV1 {
     gpuScale: number;
     gpuScaleDowns: number;
     gpuQuietIntervalMs: number;
+    marginalBudgetMs: number;
+    usesFixed60HzTarget: false;
     lastMetadataRegions: number;
     lastMetadataCopies: number;
     /** Delayed counters from the existing 88-byte publication receipt. */
@@ -984,7 +992,7 @@ export class GeometryPageStreamingRuntimeV1 {
       this.#scheduler.publicationUrgent(nowMs, this.#maxPublicationWaitMs);
     const movingScale = 0.5 * this.#publicationScale;
     const batchPages = moving
-      ? Math.max(1, Math.floor(this.#publicationBatchPages * movingScale))
+      ? Math.max(PUBLICATION_MIN_MOVING_PAGES, Math.floor(this.#publicationBatchPages * movingScale))
       : this.#publicationBatchPages;
     const batchPayloadBytes = moving
       ? Math.max(1, Math.floor(this.#publicationPayloadBytes * movingScale))
@@ -1640,7 +1648,9 @@ export class GeometryPageStreamingRuntimeV1 {
       this.#publicationScale = 1;
       return;
     }
-    const target = Math.max(PUBLICATION_GPU_TARGET_MS, this.#gpuQuietIntervalMs * 1.1);
+    const baseMs = this.#gpuQuietIntervalMs > 0 ? this.#gpuQuietIntervalMs : interval;
+    const deltaBudgetMs = Math.min(PUBLICATION_MARGINAL_RATIO * baseMs, PUBLICATION_MARGINAL_CAP_MS);
+    const target = baseMs + deltaBudgetMs;
     if (interval > target) {
       this.#publicationScale = Math.max(PUBLICATION_MIN_SCALE, this.#publicationScale * 0.5);
       this.#publicationScaleDowns++;
@@ -1711,6 +1721,11 @@ export class GeometryPageStreamingRuntimeV1 {
         gpuScale: this.#publicationScale,
         gpuScaleDowns: this.#publicationScaleDowns,
         gpuQuietIntervalMs: this.#gpuQuietIntervalMs,
+        marginalBudgetMs:
+          this.#gpuQuietIntervalMs > 0
+            ? Math.min(PUBLICATION_MARGINAL_RATIO * this.#gpuQuietIntervalMs, PUBLICATION_MARGINAL_CAP_MS)
+            : PUBLICATION_MARGINAL_CAP_MS,
+        usesFixed60HzTarget: false as const,
         lastMetadataRegions: this.#publicationLastRegions,
         lastMetadataCopies: this.#publicationLastCopies,
         shadowStatus: this.#shadowStatus,

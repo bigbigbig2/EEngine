@@ -12,6 +12,11 @@ import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeS
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
+import {
   CLOUD_BAKE_BASE_SHAPE_WGSL,
   CLOUD_BAKE_CURL_WGSL,
   CLOUD_BAKE_DETAIL_EROSION_WGSL,
@@ -273,8 +278,12 @@ export class CloudResources {
   private readonly bySelection = new WeakMap<CloudSelection, BsmSet>();
   private readonly lastUse = new WeakMap<BsmSet, Promise<unknown>>();
   private destroyed = false;
+  private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     if (
       device.limits.maxTextureDimension3D < 128 ||
       device.limits.maxTextureDimension2D < 512 ||
@@ -297,13 +306,52 @@ export class CloudResources {
       size: CLOUD_PARAMETERS_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.track(this.dummyParametersBuffer, "buffer", CLOUD_PARAMETERS_BYTES, "PhysicalEnvironment/cloud-dummy");
     this.dummyBsmTexture = device.createTexture({
       label: "Cloud/dummy BSM 1x1x2",
       size: [1, 1, BSM_CASCADES],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
+    this.track(
+      this.dummyBsmTexture,
+      "texture",
+      estimateTextureBytes({ format: "rgba16float", width: 1, height: 1, depthOrArrayLayers: BSM_CASCADES }),
+      "PhysicalEnvironment/cloud-dummy"
+    );
     this.dummyBsmView = this.dummyBsmTexture.createView({ dimension: "2d-array" });
+  }
+
+  private track(
+    resource: GPUBuffer | GPUTexture,
+    kind: "buffer" | "texture",
+    bytes: number,
+    owner = "Cloud/Resources"
+  ): void {
+    if (this.accounting !== undefined) {
+      this.handles.set(
+        resource,
+        this.accounting.created({ owner, category: "resident", kind, bytes, label: resource.label }, resource)
+      );
+    }
+  }
+
+  private markRetiring(resource: GPUBuffer | GPUTexture | null | undefined): void {
+    if (!resource) return;
+    const h = this.handles.get(resource);
+    if (h !== undefined) {
+      this.accounting?.setState(h, "retiring");
+    }
+  }
+
+  private untrackAndDestroy(resource: GPUBuffer | GPUTexture | null | undefined): void {
+    if (!resource) return;
+    const h = this.handles.get(resource);
+    if (h !== undefined) {
+      this.handles.delete(resource);
+      this.accounting?.destroyed(h);
+    }
+    resource.destroy();
   }
 
   get dummyParameters(): GPUBuffer {
@@ -454,6 +502,11 @@ export class CloudResources {
       format: "rgba8unorm",
       usage: texUsage3d,
     });
+    this.track(
+      baseShape,
+      "texture",
+      estimateTextureBytes({ format: "rgba8unorm", width: 128, height: 128, depthOrArrayLayers: 128, mipLevelCount: baseMips, dimension: "3d" })
+    );
     const detailErosion = this.device.createTexture({
       label: "Cloud/DetailErosion 64^3 RGBA8",
       size: [64, 64, 64],
@@ -462,6 +515,11 @@ export class CloudResources {
       format: "rgba8unorm",
       usage: texUsage3d,
     });
+    this.track(
+      detailErosion,
+      "texture",
+      estimateTextureBytes({ format: "rgba8unorm", width: 64, height: 64, depthOrArrayLayers: 64, mipLevelCount: detailMips, dimension: "3d" })
+    );
     const curlNoise = this.device.createTexture({
       label: "Cloud/CurlNoise 128^2 RGBA8",
       size: [128, 128, 1],
@@ -469,6 +527,7 @@ export class CloudResources {
       format: "rgba8unorm",
       usage: texUsage2d,
     });
+    this.track(curlNoise, "texture", estimateTextureBytes({ format: "rgba8unorm", width: 128, height: 128 }));
     const defaultWeatherMap = this.device.createTexture({
       label: "Cloud/WeatherMap 512^2 RGBA8",
       size: [512, 512, 1],
@@ -476,6 +535,7 @@ export class CloudResources {
       format: "rgba8unorm",
       usage: texUsage2d,
     });
+    this.track(defaultWeatherMap, "texture", estimateTextureBytes({ format: "rgba8unorm", width: 512, height: 512 }));
 
     const encoder = this.device.createCommandEncoder({ label: "Cloud/OneTimeNoiseBake" });
     const encode3dMipChain = (tex: GPUTexture, size: number, mips: number) => {
@@ -739,6 +799,7 @@ export class CloudResources {
         size: CLOUD_PARAMETERS_BYTES,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
+      this.track(parameters, "buffer", CLOUD_PARAMETERS_BYTES);
       bsmTexture = this.device.createTexture({
         label: "Cloud/BSM 2x256^2 RGBA16F",
         size: [BSM_RES, BSM_RES, BSM_CASCADES],
@@ -749,6 +810,11 @@ export class CloudResources {
           GPUTextureUsage.COPY_SRC |
           GPUTextureUsage.COPY_DST,
       });
+      this.track(
+        bsmTexture,
+        "texture",
+        estimateTextureBytes({ format: "rgba16float", width: BSM_RES, height: BSM_RES, depthOrArrayLayers: BSM_CASCADES })
+      );
     }
     command.writeBuffer(parameters, 0, data.buffer, 0, data.byteLength);
 
@@ -760,6 +826,11 @@ export class CloudResources {
         format: "rgba8unorm",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
+      this.track(
+        authoredWeatherTex,
+        "texture",
+        estimateTextureBytes({ format: "rgba8unorm", width: weather.field.width, height: weather.field.height })
+      );
       this.device.queue.writeTexture(
         { texture: authoredWeatherTex },
         weather.field.rgba,
@@ -926,9 +997,9 @@ export class CloudResources {
   }
 
   private disposeSet(set: BsmSet): void {
-    set.parameters.destroy();
-    set.bsmTexture.destroy();
-    set.authoredWeatherTex?.destroy();
+    this.untrackAndDestroy(set.parameters);
+    this.untrackAndDestroy(set.bsmTexture);
+    this.untrackAndDestroy(set.authoredWeatherTex);
   }
 
   /** Releases active BSM + noise set when clouds are turned off (Anchor A5 0-VRAM idle). */
@@ -949,6 +1020,9 @@ export class CloudResources {
 
     for (const set of toDispose) {
       this.retired.add(set);
+      this.markRetiring(set.parameters);
+      this.markRetiring(set.bsmTexture);
+      this.markRetiring(set.authoredWeatherTex);
       const wait = Promise.all([done, this.lastUse.get(set) ?? Promise.resolve()]);
       const cleanup = () => {
         this.retired.delete(set);
@@ -964,11 +1038,15 @@ export class CloudResources {
       this.noiseSet = null;
       this.noiseBaked = false;
       this.noiseBaking = null;
+      this.markRetiring(staleNoise.baseShape);
+      this.markRetiring(staleNoise.detailErosion);
+      this.markRetiring(staleNoise.curlNoise);
+      this.markRetiring(staleNoise.defaultWeatherMap);
       const cleanupNoise = () => {
-        staleNoise.baseShape.destroy();
-        staleNoise.detailErosion.destroy();
-        staleNoise.curlNoise.destroy();
-        staleNoise.defaultWeatherMap.destroy();
+        this.untrackAndDestroy(staleNoise.baseShape);
+        this.untrackAndDestroy(staleNoise.detailErosion);
+        this.untrackAndDestroy(staleNoise.curlNoise);
+        this.untrackAndDestroy(staleNoise.defaultWeatherMap);
       };
       void done.then(cleanupNoise, cleanupNoise);
     }
@@ -985,14 +1063,14 @@ export class CloudResources {
       this.disposeSet(set);
     }
     if (this.noiseSet) {
-      this.noiseSet.baseShape.destroy();
-      this.noiseSet.detailErosion.destroy();
-      this.noiseSet.curlNoise.destroy();
-      this.noiseSet.defaultWeatherMap.destroy();
+      this.untrackAndDestroy(this.noiseSet.baseShape);
+      this.untrackAndDestroy(this.noiseSet.detailErosion);
+      this.untrackAndDestroy(this.noiseSet.curlNoise);
+      this.untrackAndDestroy(this.noiseSet.defaultWeatherMap);
       this.noiseSet = null;
       this.noiseBaked = false;
     }
-    this.dummyParametersBuffer.destroy();
-    this.dummyBsmTexture.destroy();
+    this.untrackAndDestroy(this.dummyParametersBuffer);
+    this.untrackAndDestroy(this.dummyBsmTexture);
   }
 }

@@ -5,6 +5,11 @@
  */
 import { recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
 
 /** 2x2 Bayer sub-pixel order: (0,0), (1,1), (1,0), (0,1) -> 4-frame full convergence (~66 ms @ 60 FPS). */
 const BAYER_2X2_ORDER = [0, 3, 1, 2] as const;
@@ -36,8 +41,21 @@ export class CloudTemporal {
   private prevWindAdvect: [number, number] = [0, 0];
   private step = 0;
   private pending = false;
+  private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {}
+
+  private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
+    if (this.accounting !== undefined) {
+      this.handles.set(
+        resource,
+        this.accounting.created({ owner: "Cloud/Temporal", category: "history", kind, bytes, label: resource.label }, resource)
+      );
+    }
+  }
 
   get allocatedBytes(): number {
     if (this.radianceRoles.length === 0) {
@@ -59,28 +77,29 @@ export class CloudTemporal {
       GPUTextureUsage.STORAGE_BINDING |
       GPUTextureUsage.COPY_SRC;
     for (let i = 0; i < 2; i++) {
-      this.radianceRoles.push(
-        this.device.createTexture({
-          label: `Cloud/TemporalRadiance ${i}`,
-          size: [width, height],
-          format: "rgba16float",
-          usage,
-        })
-      );
-      this.depthRoles.push(
-        this.device.createTexture({
-          label: `Cloud/TemporalDepth ${i}`,
-          size: [width, height],
-          format: "rgba16float",
-          usage,
-        })
-      );
+      const radTex = this.device.createTexture({
+        label: `Cloud/TemporalRadiance ${i}`,
+        size: [width, height],
+        format: "rgba16float",
+        usage,
+      });
+      this.track(radTex, "texture", estimateTextureBytes({ format: "rgba16float", width, height }));
+      this.radianceRoles.push(radTex);
+      const depTex = this.device.createTexture({
+        label: `Cloud/TemporalDepth ${i}`,
+        size: [width, height],
+        format: "rgba16float",
+        usage,
+      });
+      this.track(depTex, "texture", estimateTextureBytes({ format: "rgba16float", width, height }));
+      this.depthRoles.push(depTex);
     }
     this.camera = this.device.createBuffer({
       label: "Cloud/PrevCamera",
       size: cameraBytes,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.track(this.camera, "buffer", cameraBytes);
     this.width = width;
     this.height = height;
     this.valid = false;
@@ -189,10 +208,23 @@ export class CloudTemporal {
     this.height = 0;
     this.valid = false;
     this.step = 0;
+    const resources: (GPUBuffer | GPUTexture)[] = [...rad, ...dep, ...(cam ? [cam] : [])];
+    const retiredHandles: ResourceHandle[] = [];
+    for (const res of resources) {
+      const h = this.handles.get(res);
+      if (h !== undefined) {
+        this.handles.delete(res);
+        this.accounting?.setState(h, "retiring");
+        retiredHandles.push(h);
+      }
+    }
     const dispose = () => {
       rad.forEach((t) => t.destroy());
       dep.forEach((t) => t.destroy());
       cam?.destroy();
+      for (const h of retiredHandles) {
+        this.accounting?.destroyed(h);
+      }
     };
     void done.then(dispose, dispose);
   }

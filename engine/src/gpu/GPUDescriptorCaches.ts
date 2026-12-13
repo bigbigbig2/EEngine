@@ -554,6 +554,10 @@ export class RenderPipelineCache {
     return promise;
   }
 
+  hasPrepared(descriptor: CachedRenderPipelineDescriptor): boolean {
+    return this.cache.has(new DescriptorKey(normalizeRenderPipelineDescriptor(descriptor)));
+  }
+
   requirePrepared(descriptor: CachedRenderPipelineDescriptor): GPURenderPipeline {
     const pipeline = this.cache.get(new DescriptorKey(normalizeRenderPipelineDescriptor(descriptor)));
     if (!pipeline) {
@@ -714,6 +718,10 @@ export class ComputePipelineCache {
       });
     this.preparing.set(key, promise);
     return promise;
+  }
+
+  hasPrepared(descriptor: CachedComputePipelineDescriptor): boolean {
+    return this.cache.has(new DescriptorKey(normalizeComputePipelineDescriptor(descriptor)));
   }
 
   requirePrepared(descriptor: CachedComputePipelineDescriptor): GPUComputePipeline {

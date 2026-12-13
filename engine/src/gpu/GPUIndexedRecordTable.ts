@@ -154,8 +154,16 @@ export class GPUIndexedRecordTable<T> {
       0,
       this.uploadSize,
     );
+    if (
+      typeof command.device.createComputePipelineAsync === "function" &&
+      !command.compute_pipelines.hasPrepared(GPU_INDEXED_RECORD_UPLOAD_PIPELINE)
+    ) {
+      void command.compute_pipelines.prepare(GPU_INDEXED_RECORD_UPLOAD_PIPELINE).catch(() => undefined);
+      return;
+    }
     const pass = command.constructComputePass({
       pipeline: GPU_INDEXED_RECORD_UPLOAD_PIPELINE,
+      prepared: command.compute_pipelines.hasPrepared(GPU_INDEXED_RECORD_UPLOAD_PIPELINE),
       bindings: [[{ buffer: settings }, { buffer: records }, { buffer: this.buffer }]],
     }, 215);
     pass.dispatchWorkgroups(Math.ceil(count / 128), 1, 1);

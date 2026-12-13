@@ -172,6 +172,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly temporalSeedView?: GPUBuffer;
   readonly temporalIdentity?: GPUTexture;
   readonly reflectionResolved?: SssrResolvedProduct;
+  readonly hasActiveGlobalIllumination?: boolean;
   readonly giOctFiltered?: GPUTexture;
   readonly giProbeGeometry?: GPUBuffer;
 }
@@ -531,7 +532,7 @@ export class NativeSurface {
     try {
       const jobs: Promise<void>[] = [];
       if (overrides.DeferredCtor) {
-        nextDeferred = new overrides.DeferredCtor(this.device);
+        nextDeferred = new overrides.DeferredCtor(this.device, this.graphics?.resource_accounting);
         if (publication && publication.deferredLightingProfiles.length > 0) {
           for (const profile of publication.deferredLightingProfiles) {
             jobs.push(nextDeferred.prepare({ ...profile, bendSss: profile.physicalSun && bendSss }));
@@ -633,7 +634,7 @@ export class NativeSurface {
       }
     }
     this.tiles = new NativeExecutionTiles(device, finalPixel, graphics, programs?.tiles);
-    this.deferredLighting = new OpaqueDeferredLightingPass(device);
+    this.deferredLighting = new OpaqueDeferredLightingPass(device, graphics?.resource_accounting);
     void device.lost.then(() => this.destroy());
   }
 
@@ -2085,6 +2086,7 @@ export class NativeSurface {
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved,
+        hasActiveGlobalIllumination: resolve?.hasActiveGlobalIllumination,
         giOctFiltered: resolve?.giOctFiltered,
         giProbeGeometry: resolve?.giProbeGeometry
       });

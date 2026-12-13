@@ -108,10 +108,10 @@ export function storeAllocationBytes(budget: StoreBudget): number {
     }
   }
   const frames = budget.liveFrames + budget.captureFrames;
-  // Typed-array storage plus reserved UTF-16 reason/clock references. JS object/GC
-  // overhead is engine-dependent and reported separately, never claimed as exact heap use.
-  const metricBytes = M.Count * 8 + 8 + 1 + REASON_LIMIT * 2 + 8;
-  const timingBytes = T.Count * 8 + 16 + 2 + (REASON_LIMIT * 2 + 8) * 2;
+  // Compact typed-array storage: interned 1-byte clock IDs + sparse non-null reason maps.
+  // Cuts per-frame reserved footprint by ~12x so >= 512 continuous capture frames fit inside 128 MiB.
+  const metricBytes = M.Count * 8 + 8 + 1 + 8;
+  const timingBytes = T.Count * 8 + 16 + 2 + 1 + 8;
   const bytes =
     frames *
       (H.Count * 8 +
@@ -136,13 +136,15 @@ export class FrameStore {
   private readonly metrics: Float64Array;
   private readonly metricU64: BigUint64Array;
   private readonly metricStatus: Uint8Array;
-  private readonly metricReasons: (string | null)[];
+  private readonly metricReasons = new Map<number, string>();
   private readonly timings: Float64Array;
   private readonly timingRaw: BigUint64Array;
   private readonly timingStatus: Uint8Array;
   private readonly timingHasRaw: Uint8Array;
-  private readonly timingReasons: (string | null)[];
-  private readonly clocks: (string | null)[];
+  private readonly timingReasons = new Map<number, string>();
+  private readonly clockIds: Uint8Array;
+  private readonly clockTable: string[] = [];
+  private readonly clockIndex = new Map<string, number>();
   private readonly profiles: (PreparedProfile | null)[];
   private readonly frameReasons: (string | null)[];
   private readonly jobIds: number[][];
@@ -168,13 +170,11 @@ export class FrameStore {
     this.metrics = new Float64Array(count * budget.metricsPerFrame * M.Count);
     this.metricU64 = new BigUint64Array(count * budget.metricsPerFrame);
     this.metricStatus = new Uint8Array(count * budget.metricsPerFrame);
-    this.metricReasons = new Array(count * budget.metricsPerFrame).fill(null);
     this.timings = new Float64Array(count * budget.spansPerFrame * T.Count);
     this.timingRaw = new BigUint64Array(count * budget.spansPerFrame * 2);
     this.timingStatus = new Uint8Array(count * budget.spansPerFrame);
     this.timingHasRaw = new Uint8Array(count * budget.spansPerFrame);
-    this.timingReasons = new Array(count * budget.spansPerFrame).fill(null);
-    this.clocks = new Array(count * budget.spansPerFrame).fill(null);
+    this.clockIds = new Uint8Array(count * budget.spansPerFrame);
     this.profiles = new Array(count).fill(null);
     this.frameReasons = new Array(count).fill(null);
     this.jobIds = Array.from({ length: count }, () => []);
@@ -187,7 +187,43 @@ export class FrameStore {
       this.timings.byteLength +
       this.timingRaw.byteLength +
       this.timingStatus.byteLength +
-      this.timingHasRaw.byteLength;
+      this.timingHasRaw.byteLength +
+      this.clockIds.byteLength;
+  }
+
+  private internClock(domain: string): number {
+    const existing = this.clockIndex.get(domain);
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (this.clockTable.length >= 255) {
+      throw new RangeError("Too many unique clock domains in FrameStore");
+    }
+    const id = this.clockTable.length + 1;
+    this.clockTable.push(domain);
+    this.clockIndex.set(domain, id);
+    return id;
+  }
+
+  private clockAt(sample: number): string | null {
+    const id = this.clockIds[sample]!;
+    return id === 0 ? null : (this.clockTable[id - 1] ?? null);
+  }
+
+  private setMetricReason(sample: number, reason: string | null): void {
+    if (reason === null) {
+      this.metricReasons.delete(sample);
+    } else {
+      this.metricReasons.set(sample, reason);
+    }
+  }
+
+  private setTimingReason(sample: number, reason: string | null): void {
+    if (reason === null) {
+      this.timingReasons.delete(sample);
+    } else {
+      this.timingReasons.set(sample, reason);
+    }
   }
 
   get revision(): number {
@@ -275,7 +311,7 @@ export class FrameStore {
             : "not-sampled"
           : selection.capability;
       this.metricStatus[sample] = SAMPLE_STATUSES.indexOf(status);
-      this.metricReasons[sample] = boundedText(selection.reason);
+      this.setMetricReason(sample, boundedText(selection.reason));
       if (status === "pending") {
         this.put(slot, H.Pending, this.get(slot, H.Pending) + 1);
       }
@@ -357,7 +393,7 @@ export class FrameStore {
     }
     this.metricStatus[sample] = SAMPLE_STATUSES.indexOf(status);
     this.put(handle.slot, H.Pending, this.get(handle.slot, H.Pending) - 1);
-    this.metricReasons[sample] = reason;
+    this.setMetricReason(sample, reason);
     this.metrics[sample * M.Count + M.Observed] = at;
     this.publish(handle.slot);
   }
@@ -385,7 +421,7 @@ export class FrameStore {
         !Number.isInteger(parent) ||
         parent < 0 ||
         parent >= index ||
-        this.clocks[this.timingOffset(handle.slot, parent)] !== timing.clockDomain
+        this.clockAt(this.timingOffset(handle.slot, parent)) !== timing.clockDomain
       ) {
         throw new Error("Invalid timing parent or clock domain");
       }
@@ -405,8 +441,8 @@ export class FrameStore {
     this.timings[base + T.Serial] = this.nextSample = incrementSerial(this.nextSample);
     this.timingStatus[sample] = 1;
     this.timingHasRaw[sample] = 0;
-    this.timingReasons[sample] = null;
-    this.clocks[sample] = timing.clockDomain;
+    this.setTimingReason(sample, null);
+    this.clockIds[sample] = this.internClock(timing.clockDomain);
     this.put(handle.slot, H.TimingCount, index + 1);
     this.put(handle.slot, H.Pending, this.get(handle.slot, H.Pending) + 1);
     this.publish(handle.slot);
@@ -512,7 +548,7 @@ export class FrameStore {
     }
     this.metricStatus[sample] = SAMPLE_STATUSES.indexOf(status);
     this.put(ticket.slot, H.Pending, this.get(ticket.slot, H.Pending) - 1);
-    this.metricReasons[sample] = reason;
+    this.setMetricReason(sample, reason);
     this.metrics[sample * M.Count + M.Observed] = at;
     this.publish(ticket.slot);
     return true;
@@ -556,7 +592,7 @@ export class FrameStore {
     this.timings[sample * T.Count + T.Observed] = at;
     this.timingStatus[sample] = SAMPLE_STATUSES.indexOf(status);
     this.put(ticket.slot, H.Pending, this.get(ticket.slot, H.Pending) - 1);
-    this.timingReasons[sample] = reason;
+    this.setTimingReason(sample, reason);
     if (raw) {
       this.timingHasRaw[sample] = 1;
       this.timingRaw[sample * 2] = raw[0];
@@ -635,7 +671,7 @@ export class FrameStore {
       const sample = this.metricOffset(handle.slot, index);
       if (this.metricStatus[sample] === 1) {
         this.metricStatus[sample] = SAMPLE_STATUSES.indexOf(status);
-        this.metricReasons[sample] = reason;
+        this.setMetricReason(sample, reason);
         this.metrics[sample * M.Count + M.Observed] = at;
       }
     }
@@ -643,7 +679,7 @@ export class FrameStore {
       const sample = this.timingOffset(handle.slot, index);
       if (this.timingStatus[sample] === 1) {
         this.timingStatus[sample] = SAMPLE_STATUSES.indexOf(status);
-        this.timingReasons[sample] = reason;
+        this.setTimingReason(sample, reason);
         this.timings[sample * T.Count + T.Observed] = at;
       }
     }
@@ -707,7 +743,7 @@ export class FrameStore {
             : descriptor.scalar === "u64"
               ? this.metricU64[sample]!.toString()
               : this.metrics[sample * M.Count + M.Value]!,
-        reason: this.metricReasons[sample]!,
+        reason: this.metricReasons.get(sample) ?? null,
         observedAtHostMs: this.metrics[sample * M.Count + M.Observed]!
       });
     }
@@ -721,14 +757,14 @@ export class FrameStore {
         topologyId: nullable(this.timings[base + T.Topology]!),
         passId: nullable(this.timings[base + T.Pass]!),
         parentTimingIndex: nullable(this.timings[base + T.Parent]!),
-        clockDomain: this.clocks[sample]!,
+        clockDomain: this.clockAt(sample)!,
         status,
         startMs: status === "available" ? nullable(this.timings[base + T.Start]!) : null,
         durationMs: status === "available" ? this.timings[base + T.Duration]! : null,
         rawStartNs: this.timingHasRaw[sample] ? this.timingRaw[sample * 2]!.toString() : null,
         rawEndNs: this.timingHasRaw[sample] ? this.timingRaw[sample * 2 + 1]!.toString() : null,
         observedAtHostMs: this.timings[base + T.Observed]!,
-        reason: this.timingReasons[sample]!
+        reason: this.timingReasons.get(sample) ?? null
       });
     }
     return result;
@@ -834,9 +870,15 @@ export class FrameStore {
       this.jobIds[slot]!.length = 0;
       this.observationIds[slot]!.length = 0;
     }
-    this.metricReasons.fill(null, this.budget.liveFrames * this.budget.metricsPerFrame);
-    this.timingReasons.fill(null, this.budget.liveFrames * this.budget.spansPerFrame);
-    this.clocks.fill(null, this.budget.liveFrames * this.budget.spansPerFrame);
+    const liveMetricEnd = this.budget.liveFrames * this.budget.metricsPerFrame;
+    const liveTimingEnd = this.budget.liveFrames * this.budget.spansPerFrame;
+    for (const k of this.metricReasons.keys()) {
+      if (k >= liveMetricEnd) this.metricReasons.delete(k);
+    }
+    for (const k of this.timingReasons.keys()) {
+      if (k >= liveTimingEnd) this.timingReasons.delete(k);
+    }
+    this.clockIds.fill(0, liveTimingEnd);
     this.captureCount = 0;
     this.captureCursor = 0;
     this.captureReservations = 0;
@@ -858,9 +900,15 @@ export class FrameStore {
     if (!changed) {
       return;
     }
-    this.metricReasons.fill(null, 0, this.budget.liveFrames * this.budget.metricsPerFrame);
-    this.timingReasons.fill(null, 0, this.budget.liveFrames * this.budget.spansPerFrame);
-    this.clocks.fill(null, 0, this.budget.liveFrames * this.budget.spansPerFrame);
+    const liveMetricEnd = this.budget.liveFrames * this.budget.metricsPerFrame;
+    const liveTimingEnd = this.budget.liveFrames * this.budget.spansPerFrame;
+    for (const k of this.metricReasons.keys()) {
+      if (k < liveMetricEnd) this.metricReasons.delete(k);
+    }
+    for (const k of this.timingReasons.keys()) {
+      if (k < liveTimingEnd) this.timingReasons.delete(k);
+    }
+    this.clockIds.fill(0, 0, liveTimingEnd);
     this.publication = incrementSerial(this.publication);
   }
 

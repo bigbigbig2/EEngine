@@ -114,7 +114,7 @@ export class ViewRenderState {
     this.nativeTaa = new NativeTaaRuntime(device, graphics.resource_accounting, programs?.nativeTaa);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
     this.transparency = new NativeTransparency(graphics);
-    this.clouds = new CloudView(device);
+    this.clouds = new CloudView(device, graphics.resource_accounting);
     this.fog = new FogView(device, graphics.resource_accounting);
     this.lightShafts = new LightShaftsPass(device, graphics.resource_accounting);
     this.atmosphereView = new AtmosphereView(device);

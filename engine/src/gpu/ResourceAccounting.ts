@@ -9,20 +9,44 @@ export type AccountedResourceCategory =
   | "readback"
   | "profiler";
 
+export type ResourceLifecycleState =
+  | "preparing"
+  | "published"
+  | "transient-active"
+  | "reusable-cache"
+  | "upload-readback"
+  | "retiring";
+
+export const RESOURCE_LIFECYCLE_STATES: readonly ResourceLifecycleState[] = Object.freeze([
+  "preparing",
+  "published",
+  "transient-active",
+  "reusable-cache",
+  "upload-readback",
+  "retiring"
+]);
+
 export interface ResourceAccountedInput {
   readonly kind: AccountedResourceKind;
   readonly category?: AccountedResourceCategory;
+  readonly state?: ResourceLifecycleState;
   readonly owner: string;
   readonly bytes: number;
   readonly label?: string;
 }
 
-export interface ResourceHandle extends Omit<ResourceAccountedInput, "category"> {
+export interface ResourceHandle extends Omit<ResourceAccountedInput, "category" | "state"> {
   readonly id: number;
   readonly category: AccountedResourceCategory;
 }
 
 export interface ResourceCategorySnapshot {
+  readonly bytes: number;
+  readonly peakBytes: number;
+  readonly count: number;
+}
+
+export interface ResourceStateSnapshot {
   readonly bytes: number;
   readonly peakBytes: number;
   readonly count: number;
@@ -36,6 +60,7 @@ export interface ResourceAccountingSnapshot {
     kind: string;
     liveCount: number;
     retiredCount: number;
+    retiredBytes: number;
     knownLogicalBytes: number;
     estimatedFootprintBytes: number;
     unknownSizeCount: number;
@@ -46,10 +71,12 @@ export interface ResourceAccountingSnapshot {
   readonly retiredBytes: number;
   readonly livePeakBytes: number;
   readonly retiredPeakBytes: number;
+  readonly uniquePhysicalCount: number;
   readonly createdCount: number;
   readonly destroyedCount: number;
   readonly counts: Readonly<Record<AccountedResourceKind, number>>;
   readonly categories: Readonly<Partial<Record<AccountedResourceCategory, ResourceCategorySnapshot>>>;
+  readonly byState: Readonly<Record<ResourceLifecycleState, ResourceStateSnapshot>>;
   readonly owners: Readonly<Record<string, Readonly<Partial<Record<AccountedResourceKind, number>>>>>;
 }
 
@@ -86,10 +113,18 @@ export class ResourceAccounting {
   private readonly retired = new Set<number>();
   private readonly physical = new WeakMap<object, ResourceHandle>();
   private readonly resources = new Map<number, ResourceHandle>();
+  private readonly resourceStates = new Map<number, ResourceLifecycleState>();
+  private readonly preRetireState = new Map<number, ResourceLifecycleState>();
   private readonly categoryStats = new Map<
     AccountedResourceCategory,
     { bytes: number; peakBytes: number; count: number }
   >();
+  private readonly stateStats = new Map<
+    ResourceLifecycleState,
+    { bytes: number; peakBytes: number; count: number }
+  >(
+    RESOURCE_LIFECYCLE_STATES.map((state) => [state, { bytes: 0, peakBytes: 0, count: 0 }])
+  );
 
   private recording: {
     capacity: number;
@@ -98,6 +133,22 @@ export class ResourceAccounting {
     droppedEvents: number;
     sequence: number;
   } | null = null;
+
+  get totalBytes(): number {
+    return this.currentBytes;
+  }
+
+  get liveBytes(): number {
+    return this.currentBytes - this.retiredBytes;
+  }
+
+  get currentRetiredBytes(): number {
+    return this.retiredBytes;
+  }
+
+  get peakTotalBytes(): number {
+    return this.peakBytes;
+  }
 
   resourceDetails(): ResourceAccountingRecording["initial"] {
     return [...this.resources.values()].map((resource) => ({
@@ -194,17 +245,28 @@ export class ResourceAccounting {
         return existing;
       }
     }
+    const categoryName = input.category ?? "resident";
+    const initialState = input.state ?? defaultLifecycleStateForCategory(categoryName);
     const handle = Object.freeze({
-      ...input,
-      category: input.category ?? "resident",
+      kind: input.kind,
+      owner: input.owner,
+      bytes: input.bytes,
+      ...(input.label === undefined ? {} : { label: input.label }),
+      category: categoryName,
       id: this.nextId++
     });
     this.resources.set(handle.id, handle);
+    this.resourceStates.set(handle.id, initialState);
     this.revision++;
     if (physical) {
       this.physical.set(physical, handle);
     }
     this.currentBytes += handle.bytes;
+    if (initialState === "retiring") {
+      this.retired.add(handle.id);
+      this.retiredBytes += handle.bytes;
+      this.retiredPeakBytes = Math.max(this.retiredPeakBytes, this.retiredBytes);
+    }
     this.peakBytes = Math.max(this.peakBytes, this.currentBytes);
     this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
     this.createdCount++;
@@ -217,6 +279,10 @@ export class ResourceAccounting {
     category.count++;
     category.peakBytes = Math.max(category.peakBytes, category.bytes);
     this.categoryStats.set(handle.category, category);
+    const stateBucket = this.stateStats.get(initialState)!;
+    stateBucket.bytes += handle.bytes;
+    stateBucket.count++;
+    stateBucket.peakBytes = Math.max(stateBucket.peakBytes, stateBucket.bytes);
     this.recordEvent("created", handle);
     return handle;
   }
@@ -227,6 +293,9 @@ export class ResourceAccounting {
       throw new Error(`Resource ${handle.id} is already released, unknown, or belongs to another ledger`);
     }
     this.resources.delete(handle.id);
+    const currentState = this.resourceStates.get(handle.id) ?? "published";
+    this.resourceStates.delete(handle.id);
+    this.preRetireState.delete(handle.id);
     this.revision++;
     this.currentBytes -= current.bytes;
     if (this.retired.delete(handle.id)) {
@@ -236,27 +305,67 @@ export class ResourceAccounting {
     const category = this.categoryStats.get(current.category)!;
     category.bytes -= current.bytes;
     category.count--;
+    const stateBucket = this.stateStats.get(currentState)!;
+    stateBucket.bytes -= current.bytes;
+    stateBucket.count--;
     this.recordEvent("destroyed", current);
+  }
+
+  stateOf(handle: ResourceHandle): ResourceLifecycleState {
+    if (this.resources.get(handle.id) !== handle) {
+      throw new Error("Unknown accounting resource");
+    }
+    return this.resourceStates.get(handle.id) ?? "published";
+  }
+
+  setState(handle: ResourceHandle, nextState: ResourceLifecycleState): void {
+    if (this.resources.get(handle.id) !== handle) {
+      throw new Error("Unknown accounting resource");
+    }
+    const prevState = this.resourceStates.get(handle.id) ?? "published";
+    if (prevState === nextState) {
+      return;
+    }
+    const prevBucket = this.stateStats.get(prevState)!;
+    prevBucket.bytes -= handle.bytes;
+    prevBucket.count--;
+    const nextBucket = this.stateStats.get(nextState)!;
+    nextBucket.bytes += handle.bytes;
+    nextBucket.count++;
+    nextBucket.peakBytes = Math.max(nextBucket.peakBytes, nextBucket.bytes);
+    this.resourceStates.set(handle.id, nextState);
+    this.revision++;
+    if (nextState === "retiring" && prevState !== "retiring") {
+      this.preRetireState.set(handle.id, prevState);
+      if (!this.retired.has(handle.id)) {
+        this.retired.add(handle.id);
+        this.retiredBytes += handle.bytes;
+      }
+      this.retiredPeakBytes = Math.max(this.retiredPeakBytes, this.retiredBytes);
+      this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
+      this.recordEvent("retired", handle);
+    } else if (prevState === "retiring" && nextState !== "retiring") {
+      this.preRetireState.delete(handle.id);
+      if (this.retired.delete(handle.id)) {
+        this.retiredBytes -= handle.bytes;
+      }
+      this.retiredPeakBytes = Math.max(this.retiredPeakBytes, this.retiredBytes);
+      this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
+      this.recordEvent("reactivated", handle);
+    }
   }
 
   setRetired(handle: ResourceHandle, retired: boolean): void {
     if (this.resources.get(handle.id) !== handle) {
       throw new Error("Unknown accounting resource");
     }
-    const changed = retired !== this.retired.has(handle.id);
-    if (retired && !this.retired.has(handle.id)) {
-      this.revision++;
-      this.retired.add(handle.id);
-      this.retiredBytes += handle.bytes;
+    if (retired) {
+      this.setState(handle, "retiring");
+      return;
     }
-    if (!retired && this.retired.delete(handle.id)) {
-      this.revision++;
-      this.retiredBytes -= handle.bytes;
-    }
-    this.retiredPeakBytes = Math.max(this.retiredPeakBytes, this.retiredBytes);
-    this.livePeakBytes = Math.max(this.livePeakBytes, this.currentBytes - this.retiredBytes);
-    if (changed) {
-      this.recordEvent(retired ? "retired" : "reactivated", handle);
+    if (this.retired.has(handle.id)) {
+      const restore = this.preRetireState.get(handle.id) ?? defaultLifecycleStateForCategory(handle.category);
+      this.setState(handle, restore === "retiring" ? "published" : restore);
     }
   }
 
@@ -283,14 +392,19 @@ export class ResourceAccounting {
             kind: resource.kind,
             liveCount: 0,
             retiredCount: 0,
+            retiredBytes: 0,
             knownLogicalBytes: 0,
             estimatedFootprintBytes: 0,
             unknownSizeCount: 0
           };
           rows.set(key, row);
         }
+        const isRetired = this.retired.has(resource.id);
         row.liveCount++;
-        row.retiredCount += Number(this.retired.has(resource.id));
+        if (isRetired) {
+          row.retiredCount++;
+          row.retiredBytes += resource.bytes;
+        }
         if (resource.kind === "buffer") {
           row.knownLogicalBytes += resource.bytes;
         } else if (resource.kind === "texture" && resource.bytes > 0) {
@@ -320,6 +434,7 @@ export class ResourceAccounting {
       retiredBytes: this.retiredBytes,
       livePeakBytes: this.livePeakBytes,
       retiredPeakBytes: this.retiredPeakBytes,
+      uniquePhysicalCount: this.resources.size,
       createdCount: this.createdCount,
       destroyedCount: this.destroyedCount,
       counts: Object.freeze({ ...counts }),
@@ -330,6 +445,14 @@ export class ResourceAccounting {
             Object.freeze({ ...values })
           ])
         )
+      ),
+      byState: Object.freeze(
+        Object.fromEntries(
+          RESOURCE_LIFECYCLE_STATES.map((state) => [
+            state,
+            Object.freeze({ ...this.stateStats.get(state)! })
+          ])
+        ) as Record<ResourceLifecycleState, ResourceStateSnapshot>
       ),
       owners: Object.freeze(
         Object.fromEntries(
@@ -503,5 +626,21 @@ function validateInput(input: ResourceAccountedInput): void {
 function assertPositiveInteger(value: number, name: string): void {
   if (!Number.isInteger(value) || value <= 0) {
     throw new RangeError(`${name} must be a positive integer`);
+  }
+}
+
+function defaultLifecycleStateForCategory(
+  category: AccountedResourceCategory
+): ResourceLifecycleState {
+  switch (category) {
+    case "transient":
+      return "transient-active";
+    case "work-cache":
+      return "reusable-cache";
+    case "upload":
+    case "readback":
+      return "upload-readback";
+    default:
+      return "published";
   }
 }

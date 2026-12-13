@@ -1323,13 +1323,13 @@ export function evaluateTailSpikes(frameStats, hostStats = null, thresholds = {}
  */
 const REFLECTION_OWNER_SPEC = Object.freeze({
   passPatterns: [/sssr/i, /hybridreflections/i, /^Refl\//i],
-  memoryOwners: ["SssrRuntime", "SssrDebug", "HybridReflectionsRuntime", "HybridReflectionsDebug"]
+  memoryOwners: ["SSSR", "SssrRuntime", "SssrDebug", "HybridReflectionsRuntime", "HybridReflectionsDebug"]
 });
 
 export const FEATURE_OWNERS = Object.freeze({
   ao: {
     passPatterns: [/xegtao/i, /contactao/i, /\bao\b/i],
-    memoryOwners: ["XeGtaoPreparationPass", "XeGtaoMainPass", "XeGtaoFilterPass", "XeGtaoTemporal", "ContactAoPass"]
+    memoryOwners: ["ContactAO", "ContactAoPass", "XeGtaoPreparationPass", "XeGtaoMainPass", "XeGtaoFilterPass", "XeGtaoTemporal"]
   },
   sssr: REFLECTION_OWNER_SPEC,
   reflections: REFLECTION_OWNER_SPEC,
@@ -1339,19 +1339,27 @@ export const FEATURE_OWNERS = Object.freeze({
   },
   bloom: {
     passPatterns: [/bloom/i],
-    memoryOwners: ["BloomPass"]
+    memoryOwners: ["Bloom", "BloomPass"]
   },
   clouds: {
     passPatterns: [/^Cloud/i],
-    memoryOwners: ["Cloud", "CloudPass", "CloudIBL"]
+    memoryOwners: ["Cloud", "Cloud/Resources", "Cloud/View", "Cloud/Temporal", "CloudPass", "CloudIBL"]
   },
   precipitation: {
     passPatterns: [/precipitation/i, /lightning/i],
-    memoryOwners: ["PrecipitationPass", "PrecipitationOcclusionPass", "LightningBoltPass"]
+    memoryOwners: ["Precipitation", "PrecipitationPass", "PrecipitationOcclusion", "PrecipitationOcclusionPass", "LightningBolt", "LightningBoltPass"]
   },
   weather: {
-    passPatterns: [/weatherclipmap/i, /worldweather/i],
-    memoryOwners: ["WorldWeatherClipmap", "WeatherClipmapResources"]
+    passPatterns: [/weatherclipmap/i, /worldweather/i, /^GlobalWind\//i, /SurfaceWeather/i, /precipitation/i, /lightning/i],
+    memoryOwners: [
+      "WorldWeatherClipmap",
+      "WeatherClipmapResources",
+      "GlobalWind",
+      "SurfaceWeather",
+      "Precipitation",
+      "PrecipitationOcclusion",
+      "LightningBolt"
+    ]
   }
 });
 
@@ -1371,7 +1379,7 @@ export function evaluateZeroWhenOff({ feature, frameGraph, memoryAudit, allowedR
   const ownerSet = new Set(spec.memoryOwners.map((s) => s.toLowerCase()));
   let residualBytes = 0;
   const residualOwners = [];
-  for (const row of memoryAudit?.topOwners ?? memoryAudit?.byOwner ?? []) {
+  for (const row of memoryAudit?.byOwner ?? memoryAudit?.topOwners ?? []) {
     const ownerName = String(row.owner ?? "");
     const bytes = row.bytes ?? (row.logicalBytes ?? 0) + (row.estimatedBytes ?? 0);
     if (bytes > 0 && (ownerSet.has(ownerName.toLowerCase()) || spec.passPatterns.some((re) => re.test(ownerName)))) {

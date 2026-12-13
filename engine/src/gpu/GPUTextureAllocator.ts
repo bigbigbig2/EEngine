@@ -208,6 +208,48 @@ export class GPUTextureAllocator {
     this.scanIndex = 0;
   }
 
+  /** Proactively evict oldest idle reusable cached textures down to `targetCachedBytes`
+   * without invalidating in-flight cache epochs (Card D1 GpuVramGovernor). */
+  trimTo(targetCachedBytes: number): number {
+    const cap = Math.max(0, targetCachedBytes);
+    if (this.cachedBytes <= cap || this.texture_cache.length === 0) {
+      return 0;
+    }
+    let reclaimed = 0;
+    const candidates: { index: number; releasedAt: number; bytes: number }[] = [];
+    for (let i = 0; i < this.texture_cache.length; i++) {
+      const texture = this.texture_cache[i]!;
+      if (this.lastSubmission.has(texture)) {
+        continue;
+      }
+      const entry = this.entries.get(texture)!;
+      candidates.push({ index: i, releasedAt: entry.releasedAt, bytes: entry.bytes });
+    }
+    candidates.sort((a, b) => a.releasedAt - b.releasedAt);
+    const removeIndices: number[] = [];
+    let projected = this.cachedBytes;
+    for (const candidate of candidates) {
+      if (projected <= cap) {
+        break;
+      }
+      removeIndices.push(candidate.index);
+      projected -= candidate.bytes;
+    }
+    removeIndices.sort((a, b) => b - a);
+    for (const idx of removeIndices) {
+      const texture = this.texture_cache.splice(idx, 1)[0]!;
+      const entry = this.entries.get(texture)!;
+      this.cachedBytes -= entry.bytes;
+      this.watermarkEvictedBytes += entry.bytes;
+      reclaimed += entry.bytes;
+      this.destroyTexture(texture);
+    }
+    if (this.scanIndex >= this.texture_cache.length) {
+      this.scanIndex = 0;
+    }
+    return reclaimed;
+  }
+
   private cacheReleased(context: GPUTextureContext): void {
     const entry = this.entries.get(context)!;
     if (this.destroyed || entry.epoch !== this.cacheEpoch) {

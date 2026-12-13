@@ -36,6 +36,7 @@ export interface AppearanceProgramDescriptor {
   readonly workgroupSize: number;
   /** WGSL workgroup allocation, including padding; negotiated before resources. */
   readonly workgroupStorageBytes?: number;
+  readonly constants?: Readonly<Record<string, GPUPipelineConstantValue>>;
   readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
 }
 
@@ -111,6 +112,7 @@ export function immutableAppearanceProgramDescriptor(descriptor: AppearanceProgr
 export class AppearanceProgramRegistry {
   private readonly renderEntries = new Map<string, RenderEntry>();
   private readonly entries = new Map<string, Entry>();
+  private readonly shaderModules = new Map<string, GPUShaderModule>();
   private readonly queue: Entry[] = [];
   private readonly stopListeners = new Set<(reason: Error) => void>();
   private readonly fieldPublications = new Map<string, number>();
@@ -528,7 +530,13 @@ export class AppearanceProgramRegistry {
     let module: GPUShaderModule, layouts: GPUBindGroupLayout[], pipelineLayout: GPUPipelineLayout;
     let creationError: Promise<GPUError | null>;
     try {
-      module = this.device.createShaderModule({ label: "Appearance/program", code: entry.descriptor.source });
+      const cachedModule = this.shaderModules.get(entry.descriptor.source);
+      if (cachedModule !== undefined) {
+        module = cachedModule;
+      } else {
+        module = this.device.createShaderModule({ label: "Appearance/program", code: entry.descriptor.source });
+        this.shaderModules.set(entry.descriptor.source, module);
+      }
       layouts = entry.descriptor.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
       pipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
     } finally {
@@ -547,7 +555,13 @@ export class AppearanceProgramRegistry {
     const pipeline = await this.device.createComputePipelineAsync({
       label: "Appearance/program",
       layout: pipelineLayout,
-      compute: { module, entryPoint: entry.descriptor.entryPoint }
+      compute: entry.descriptor.constants
+        ? {
+            module,
+            entryPoint: entry.descriptor.entryPoint,
+            constants: { ...entry.descriptor.constants }
+          }
+        : { module, entryPoint: entry.descriptor.entryPoint }
     });
     if (this.failure !== null) throw this.failure;
     return Object.freeze({ pipeline, layouts: Object.freeze(layouts) });
@@ -560,6 +574,7 @@ export class AppearanceProgramRegistry {
     this.queue.length = 0;
     this.entries.clear();
     this.renderEntries.clear();
+    this.shaderModules.clear();
     for (const callback of this.stopListeners) callback(reason);
     this.stopListeners.clear();
   }

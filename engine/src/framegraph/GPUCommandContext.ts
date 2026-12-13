@@ -128,6 +128,10 @@ export class GPUCommandContext {
     return this.#graphics.textures;
   }
 
+  get compute_pipelines() {
+    return this.#graphics.compute_pipelines;
+  }
+
   get closed(): boolean {
     return this.#finished;
   }

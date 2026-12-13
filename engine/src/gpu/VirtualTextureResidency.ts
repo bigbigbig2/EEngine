@@ -273,6 +273,7 @@ export class VirtualTextureResidency {
   private rescued = 0;
   private limited = false;
   private limitedReleaseFrames = 0;
+  private externalMemoryPressure = false;
   private failure: string | null = null;
   private feedbackBuffer: GPUBuffer;
   private encoded: GPUCommandContext | null = null;
@@ -1735,6 +1736,22 @@ export class VirtualTextureResidency {
     }
   }
 
+  /** External VRAM pressure hint from GpuVramGovernor; shortens hold window and suppresses speculation. */
+  setMemoryPressure(high: boolean): void {
+    const next = Boolean(high);
+    if (this.externalMemoryPressure === next) return;
+    this.externalMemoryPressure = next;
+    if (next) {
+      for (const batch of this.batches) {
+        if (batch.speculative) {
+          for (const page of batch.pages) {
+            if (page.pending === batch && page.refs === 0) this.discard(page);
+          }
+        }
+      }
+    }
+  }
+
   private updateWanted(
     value: VirtualTextureObservation<readonly (Page | undefined)[]>,
     query: boolean,
@@ -1766,7 +1783,7 @@ export class VirtualTextureResidency {
     }
     // Hold across 24 frames (12 under pressure) so 64-frame Halton 1/8 HW VT Feedback and
     // TAA jitter boundary oscillations avoid unnecessary steady-state tile drop/re-request churn.
-    const holdWindow = query ? 1 : this.limited ? 12 : 24;
+    const holdWindow = query ? 1 : (this.limited || this.externalMemoryPressure) ? 12 : 24;
     for (const page of wanted) {
       if (value.frame - page[stamp] < holdWindow) continue;
       wanted.delete(page);
@@ -2006,6 +2023,7 @@ export class VirtualTextureResidency {
     if (
       !this.settings.prefetch ||
       this.limited ||
+      this.externalMemoryPressure ||
       this.predicted.size === 0 ||
       this.batches.size >= 24 ||
       this.prefetched.size >= 32 ||

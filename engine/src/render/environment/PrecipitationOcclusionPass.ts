@@ -709,6 +709,7 @@ export class PrecipitationOcclusionPass {
           kind: "texture",
           category: "work-cache",
           bytes: depthBytes,
+          label: depthTexture.label,
         },
         depthTexture
       ),
@@ -718,17 +719,39 @@ export class PrecipitationOcclusionPass {
           kind: "buffer",
           category: "work-cache",
           bytes: PRECIPITATION_OCCLUSION_PACKED_BYTES,
+          label: packedDepthBuffer.label,
         },
         packedDepthBuffer
       ),
       this.graphics.resource_accounting.created(
         {
-          owner: "PrecipitationOcclusion/uniforms",
+          owner: "PrecipitationOcclusion/surfaceWeather",
           kind: "buffer",
           category: "work-cache",
-          bytes: SURFACE_WEATHER_UNIFORM_BYTES + PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES + 16,
+          bytes: SURFACE_WEATHER_UNIFORM_BYTES,
+          label: surfaceWeatherBuffer.label,
         },
         surfaceWeatherBuffer
+      ),
+      this.graphics.resource_accounting.created(
+        {
+          owner: "PrecipitationOcclusion/viewUniform",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES,
+          label: viewUniformBuffer.label,
+        },
+        viewUniformBuffer
+      ),
+      this.graphics.resource_accounting.created(
+        {
+          owner: "PrecipitationOcclusion/indirectArgs",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: 16,
+          label: indirectArgsBuffer.label,
+        },
+        indirectArgsBuffer
       ),
     ];
 

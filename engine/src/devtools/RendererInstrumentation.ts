@@ -243,7 +243,7 @@ export const VISIBILITY_COUNTERS = [
 ] as const;
 export const DEFAULT_RENDERER_DEVTOOLS_BUDGET: StoreBudget = Object.freeze({
   liveFrames: 120,
-  captureFrames: 64,
+  captureFrames: 512,
   spansPerFrame: 512,
   metricsPerFrame: 128,
   maxJobs: 32,

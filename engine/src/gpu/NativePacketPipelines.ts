@@ -13,6 +13,7 @@ import {
 } from "../shaders/deferred_surface_read.js";
 import {
   nativePacketMrtShader,
+  nativePacketUniversalVtFeedbackShader,
   nativePacketVisibilityShader,
   nativePacketVtFeedbackShader,
   nativeWindVelocityShader,
@@ -188,6 +189,8 @@ export async function prepareNativePacketPipelines(
   let windVisSides = 0;
   let windMrtSides = 0;
   const mrtDepthRasterSides = new Map<number, number>();
+  let hasVtOpaque = false;
+  let hasVtMasked = false;
   for (const mrtClass of publication.mrtClasses) {
     mrtDepthRasterSides.set(
       mrtClass.rasterClass,
@@ -198,7 +201,10 @@ export async function prepareNativePacketPipelines(
     }
     const mrtShader = nativePacketMrtShader(mrtClass, banks, mrtRasterCaps);
     const hasVtFeedback = (mrtClass.program.vtFeedbackSlots?.length ?? 0) > 0;
-    const vtFbShader = hasVtFeedback ? nativePacketVtFeedbackShader(mrtClass, banks, mrtRasterCaps) : undefined;
+    if (hasVtFeedback) {
+      if (mrtClass.masked) hasVtMasked = true;
+      else hasVtOpaque = true;
+    }
     for (const side of [0, 1] as const) {
       if ((mrtClass.sides & (1 << side)) === 0) continue;
       jobs.push(
@@ -206,13 +212,24 @@ export async function prepareNativePacketPipelines(
           nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back", mrtClass.tier)
         )
       );
-      if (vtFbShader) {
-        jobs.push(
-          graphics.render_pipelines.prepare(
-            nativePacketVtFeedbackPipelineDescriptor(vtFbShader, side ? "none" : "back", mrtClass.masked)
-          )
-        );
-      }
+    }
+  }
+  // Card D3: Universal 2-PSO data-driven 1/8 HW VT Feedback (Opaque + Masked, cullMode: "none").
+  if (hasVtOpaque || hasVtMasked) {
+    const universalVtFbShader = nativePacketUniversalVtFeedbackShader(banks, mrtRasterCaps);
+    if (hasVtOpaque) {
+      jobs.push(
+        graphics.render_pipelines.prepare(
+          nativePacketVtFeedbackPipelineDescriptor(universalVtFbShader, "none", false)
+        )
+      );
+    }
+    if (hasVtMasked) {
+      jobs.push(
+        graphics.render_pipelines.prepare(
+          nativePacketVtFeedbackPipelineDescriptor(universalVtFbShader, "none", true)
+        )
+      );
     }
   }
   for (let rasterIndex = 0; rasterIndex < publication.rasterClasses.length; rasterIndex++) {

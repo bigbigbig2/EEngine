@@ -1,4 +1,5 @@
 import { VSM_PAGE_WORK_WGSL, VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_RASTER_COMPLETION_WGSL } from "../../gpu/GpuVsmGeometryAbi.js";
 import { VSM_BORDER, VSM_MAX_CLIP_LEVELS, VSM_PAGE_SIZE } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
@@ -13,6 +14,7 @@ struct Constants {
   dimensions: vec4u, // pages, atlas axis, entries, submitted frame serial
   identity: vec4u, // projection epoch, namespace, coarse reserved slots, dirty page budget
   clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
+  budget: vec4u, // max_triangle_incidences (0=unbounded), default_slot_tris, 0, 0
 };
 struct Request {
   virtual_page: u32,
@@ -27,6 +29,7 @@ struct Requests {
   records: array<Request>,
 };
 ${VSM_PAGE_WORK_WGSL}
+${VSM_RASTER_COMPLETION_WGSL}
 struct Candidates {
   coarse_count: u32,
   fine_count: u32,
@@ -45,6 +48,7 @@ struct Candidates {
 @group(0) @binding(9) var<storage, read_write> content: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read_write> scan: array<vec4u>;
 @group(0) @binding(12) var<storage, read_write> indirect: array<u32>;
+@group(0) @binding(13) var<storage, read> raster_status: VsmRasterStatus;
 var<workgroup> prefix: array<vec4u, 64>;
 var<workgroup> prefix_extra: array<vec2u, 64>;
 var<workgroup> oldest_slot: u32;
@@ -476,6 +480,49 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
         pages[slot_meta.virtual_page].flags = entry.flags & ~4u;
         metas[slot].flags = slot_meta.flags & ~4u;
       }
+    }
+  }
+
+  // Card D4: GPU cluster-page triangle incidence budget (384k bounded / 768k high).
+  // Truncates lowest-priority tail of allocation.records in strict 3-tier order while always
+  // admitting >= 1 page for forward progress. Zero CPU readback, zero extra passes.
+  workgroupBarrier();
+  let max_tris = constants.budget.x;
+  if (lane == 0u && max_tris > 0u && total_selected > 1u) {
+    let default_tris = max(1u, constants.budget.y);
+    var static_avg = default_tris;
+    if (raster_status.static_dirty_pages > 0u && raster_status.static_triangles > 0u) {
+      static_avg = clamp(raster_status.static_triangles / raster_status.static_dirty_pages, 512u, max_tris);
+    } else if (raster_status.dirty_count > 0u && (raster_status.incidences > 0u || raster_status.incidence_high > 0u)) {
+      let approx_total = select(raster_status.incidences, 0xffffffffu, raster_status.incidence_high > 0u);
+      static_avg = clamp(approx_total / raster_status.dirty_count, 512u, max_tris);
+    }
+    var dynamic_avg = max(256u, static_avg / 4u);
+    if (raster_status.dynamic_only_pages > 0u && raster_status.dynamic_triangles > 0u) {
+      dynamic_avg = clamp(raster_status.dynamic_triangles / raster_status.dynamic_only_pages, 256u, max_tris);
+    }
+    var accum_tris = 0u;
+    var kept = 0u;
+    for (var i = 0u; i < total_selected; i++) {
+      let rec = allocation.records[i];
+      let is_dyn_only = (rec.flags & 64u) != 0u && (rec.flags & 32u) == 0u;
+      let is_coarse = (rec.flags & 16u) != 0u;
+      let page_tris = select(select(static_avg, static_avg * 2u, is_coarse), dynamic_avg, is_dyn_only);
+      if (i > 0u && accum_tris + page_tris > max_tris) {
+        break;
+      }
+      accum_tris += page_tris;
+      kept = i + 1u;
+    }
+    if (kept < total_selected) {
+      for (var j = kept; j < total_selected; j++) {
+        let drop = allocation.records[j];
+        pages[drop.virtual_page].flags = pages[drop.virtual_page].flags & ~4u;
+        metas[drop.slot].flags = metas[drop.slot].flags & ~4u;
+      }
+      allocation.written = kept;
+      indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4}] = (kept + 63u) / 64u;
+      atomicStore(&telemetry[7], total_dirty - kept);
     }
   }
 }

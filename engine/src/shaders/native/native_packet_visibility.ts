@@ -1475,3 +1475,349 @@ ${slotEvalBlocks}
     ...(useImmediateRoute ? { immediateSize: 16 } : {})
   });
 }
+
+/**
+ * Card D3 Universal 2-PSO Data-Driven `1/8 HW VT Feedback` shader (`Opaque` + `Masked`).
+ *
+ * Replaces per-material-class unrolled VT feedback PSOs (up to 48 PSOs) with 2 permanent PSOs
+ * reading a compact `vt_fb_table` storage buffer (`@group(2) @binding(1)`):
+ *   - Header (4 u32): `[directoryCount, slotTableOffset, totalSlots, 0]`
+ *   - Per-material header (`directoryCount * 2 u32` at word 4):
+ *       `[firstSlotIndex, slotCount | (screenPriority ? 0x80000000u : 0u)]`
+ *   - Per-slot descriptor (`4 u32 = 16 B` at `slotTableOffset`):
+ *       `w0 = metadataSlot | (samplerSlot << 16)`
+ *       `w1 = transformSlot(0xffff=none) | (shareSlot(0xffff=none) << 16)`
+ *       `w2 = uvSetSlot(0xffff=static) | (uvInput << 16) | (uvCount << 18) | (maxAniso << 20)`
+ *       `w3 = 0u`
+ */
+export function nativePacketUniversalVtFeedbackShader(
+  banks: number,
+  capabilities: NativePacketRasterCapabilities = {}
+): NativePacketVisibilityShader {
+  const indexedMrt = capabilities.indexedMrt ?? false;
+  const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
+  const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false);
+
+  const source = /* wgsl */ `
+${useImmediateRoute ? "requires immediate_address_space;\n" : ""}${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_GEOMETRY_WGSL}
+${FINAL_PIXEL_DIRECTORY_WGSL}
+${residentGeometryBanks(0, 7, banks)}
+${RESIDENT_GEOMETRY_WGSL}
+struct NativeVtFeedbackView {
+  clip_from_world: mat4x4f,
+  jitter_and_bias: vec4f,
+  dims_and_frame: vec4u,
+}
+@group(0) @binding(0) var<storage, read> hw_clusters: array<ViewClusterRef>;
+@group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
+@group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(4) var<uniform> view: NativeVtFeedbackView;
+${useFirstInstance ? "" : useImmediateRoute ? "var<immediate> route: vec4u;\n" : "@group(0) @binding(5) var<uniform> route: vec4u;\n"}${useFirstInstance ? "" : "@group(0) @binding(6) var<storage, read> hw_bin_control: array<u32>;\n"}
+${foliageWindConsumerWgsl(1, 1, 2, 3)}
+@group(1) @binding(4) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+@group(2) @binding(0) var<storage, read> native_constants: array<u32>;
+@group(2) @binding(1) var<storage, read> vt_fb_table: array<u32>;
+${nativePublicationCachedConstantAccessors("native_constants")}
+
+struct VtFbMeta {
+  w0: u32,
+  h0: u32,
+  base0: u32,
+  levels: u32,
+  tail: u32,
+  is_sq_pot: bool,
+}
+struct VtFbCoord {
+  uv: vec2f,
+  pmax: f32,
+  pmin: f32,
+}
+fn vt_fb_meta(material: u32, metadata: u32, packed: u32) -> VtFbMeta {
+  return VtFbMeta(
+    max(1u, u32(native_material_constant(material, metadata))),
+    max(1u, u32(native_material_constant(material, metadata + 1u))),
+    u32(native_material_constant(material, metadata + 2u)),
+    max(1u, packed & 31u),
+    (packed >> 5u) & 31u,
+    (packed & 1024u) != 0u
+  );
+}
+fn vt_fb_coord(extent: vec2f, address: u32, original_uv: vec2f, source_dx: vec2f, source_dy: vec2f) -> VtFbCoord {
+  let tex_dx = source_dx * extent;
+  let tex_dy = source_dy * extent;
+  let ja = tex_dx.x * tex_dx.x + tex_dy.x * tex_dy.x;
+  let jb = tex_dx.x * tex_dx.y + tex_dy.x * tex_dy.y;
+  let jc = tex_dx.y * tex_dx.y + tex_dy.y * tex_dy.y;
+  let jdisc = sqrt(max(0.0, (ja - jc) * (ja - jc) + 4.0 * jb * jb));
+  let pmax = sqrt(max(0.0, (ja + jc + jdisc) * 0.5));
+  let pmin = sqrt(max(0.0, (ja + jc - jdisc) * 0.5));
+  var uv = original_uv;
+  let mode_u = address & 3u;
+  let mode_v = (address >> 2u) & 3u;
+  if (mode_u == 0u) {
+    uv.x = clamp(uv.x, 0.0, 1.0);
+  } else if (mode_u == 1u) {
+    uv.x = fract(uv.x);
+  } else {
+    let wrapped_x = uv.x - 2.0 * floor(uv.x * 0.5);
+    uv.x = select(wrapped_x, 2.0 - wrapped_x, wrapped_x > 1.0);
+  }
+  if (mode_v == 0u) {
+    uv.y = clamp(uv.y, 0.0, 1.0);
+  } else if (mode_v == 1u) {
+    uv.y = fract(uv.y);
+  } else {
+    let wrapped_y = uv.y - 2.0 * floor(uv.y * 0.5);
+    uv.y = select(wrapped_y, 2.0 - wrapped_y, wrapped_y > 1.0);
+  }
+  return VtFbCoord(uv, pmax, pmin);
+}
+fn vt_fb_transform_coord_always(
+  material: u32,
+  transform_slot: u32,
+  metadata: u32,
+  sampler_slot: u32,
+  c: vec2f,
+  dx: vec2f,
+  dy: vec2f
+) -> VtFbCoord {
+  let extent = vec2f(native_material_constant(material, metadata), native_material_constant(material, metadata + 1u));
+  let address = u32(native_material_constant(material, sampler_slot)) & 15u;
+  let offset = vec2f(native_material_constant(material, transform_slot), native_material_constant(material, transform_slot + 1u));
+  let scale = vec2f(native_material_constant(material, transform_slot + 2u), native_material_constant(material, transform_slot + 3u));
+  let rot = vec2f(native_material_constant(material, transform_slot + 4u), native_material_constant(material, transform_slot + 5u));
+  let sc = c * scale;
+  let sdx = dx * scale;
+  let sdy = dy * scale;
+  let tc = offset + vec2f(rot.x * sc.x - rot.y * sc.y, rot.y * sc.x + rot.x * sc.y);
+  let tdx = vec2f(rot.x * sdx.x - rot.y * sdx.y, rot.y * sdx.x + rot.x * sdx.y);
+  let tdy = vec2f(rot.x * sdy.x - rot.y * sdy.y, rot.y * sdy.x + rot.x * sdy.y);
+  return vt_fb_coord(extent, address, tc, tdx, tdy);
+}
+fn vt_fb_transform_coord(
+  material: u32,
+  transform_slot: u32,
+  metadata: u32,
+  sampler_slot: u32,
+  share_slot: u32,
+  c: vec2f,
+  dx: vec2f,
+  dy: vec2f
+) -> VtFbCoord {
+  let share = u32(native_material_constant(material, share_slot));
+  if ((share & 8u) != 0u) {
+    let extent = vec2f(native_material_constant(material, metadata), native_material_constant(material, metadata + 1u));
+    let address = u32(native_material_constant(material, sampler_slot)) & 15u;
+    return vt_fb_coord(extent, address, c, dx, dy);
+  }
+  return vt_fb_transform_coord_always(material, transform_slot, metadata, sampler_slot, c, dx, dy);
+}
+fn vt_fb_page_at(vt_meta: VtFbMeta, level: u32, uv: vec2f) -> u32 {
+  let mw = max(1u, vt_meta.w0 >> level);
+  let mh = max(1u, vt_meta.h0 >> level);
+  let extent = vec2f(f32(mw), f32(mh));
+  let grid_dims = (vec2u(mw, mh) + vec2u(127u)) >> vec2u(7u);
+  let tile = min(vec2u(floor(uv * extent * (1.0 / 128.0))), grid_dims - vec2u(1u));
+  let eff = min(level, vt_meta.tail);
+  var base = vt_meta.base0;
+  if (vt_meta.is_sq_pot) {
+    let g0 = vt_meta.w0 >> 7u;
+    let g2 = g0 * g0;
+    base += ((g2 - (g2 >> (2u * eff))) * 4u) / 3u;
+  } else {
+    for (var m = 0u; m < eff; m++) {
+      let lw = max(1u, vt_meta.w0 >> m);
+      let lh = max(1u, vt_meta.h0 >> m);
+      base += ((lw + 127u) >> 7u) * ((lh + 127u) >> 7u);
+    }
+  }
+  return base + select(tile.y * grid_dims.x + tile.x, 0u, level >= vt_meta.tail);
+}
+fn vt_fb_insert(ids: vec4u, encoded: u32) -> vec4u {
+  let page = encoded & 0x00ffffffu;
+  if (ids.x == 0xffffffffu) { return vec4u(encoded, ids.y, ids.z, ids.w); }
+  if ((ids.x & 0x00ffffffu) == page) { return ids; }
+  if (ids.y == 0xffffffffu) { return vec4u(ids.x, encoded, ids.z, ids.w); }
+  if ((ids.y & 0x00ffffffu) == page) { return ids; }
+  if (ids.z == 0xffffffffu) { return vec4u(ids.x, ids.y, encoded, ids.w); }
+  if ((ids.z & 0x00ffffffu) == page) { return ids; }
+  if (ids.w == 0xffffffffu) { return vec4u(ids.x, ids.y, ids.z, encoded); }
+  return ids;
+}
+
+var<private> raster_cluster: HotRasterCluster;
+struct NativeVtFeedbackVertex {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat, first) material: u32,
+  @location(1) uv0: vec2f,
+  @location(2) uv1: vec2f,
+  @location(3) uv2: vec2f,
+}
+
+@vertex
+fn native_visibility_vertex(
+  @builtin(vertex_index) vertex_index: u32${indexedMrt ? "" : ",\n  @builtin(instance_index) instance_index: u32"}
+) -> NativeVtFeedbackVertex {
+  var output: NativeVtFeedbackVertex;
+  ${
+    indexedMrt
+      ? `let cluster_idx = vertex_index >> 7u;
+  let local_vertex = vertex_index & 127u;
+  let cluster_ref = hw_clusters[cluster_idx];
+  raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let instance = frame_instances[cluster_ref.instance_slot];`
+      : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
+  let cluster_ref = hw_clusters[cluster_idx];
+  let tri_idx = vertex_index / 3u;
+  let counts_word = resident_heap[cluster_ref.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 3u];
+  if (tri_idx >= ((counts_word >> 8u) & 255u)) {
+    output.position = vec4f(bitcast<f32>(0x7fc00000u | (vertex_index & 0u)));
+    return output;
+  }
+  raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let instance = frame_instances[cluster_ref.instance_slot];
+  var tri = resident_triangle(raster_cluster, tri_idx);
+  if (hot_instance_mirrored(instance.flags)) {
+    tri = tri.xzy;
+  }
+  let corner = vertex_index - tri_idx * 3u;
+  let local_vertex = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);`
+  }
+  let local_position = resident_position(raster_cluster, local_vertex);
+  var world_pos_xyz = hot_instance_world_position(instance, local_position);
+  if ((instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let cold_inst = source_instances[cluster_ref.instance_slot];
+    let has_vc = resident_has_vertex_color(raster_cluster);
+    let wind_bits = eengine_instance_wind_params_bits(cold_inst);
+    world_pos_xyz += foliage_wind_displace(
+      local_position,
+      resident_normal(raster_cluster, local_vertex),
+      world_pos_xyz,
+      vec3f(instance.affine_0.w, instance.affine_1.w, instance.affine_2.w),
+      cold_inst.bounds_min.xyz,
+      cold_inst.bounds_max.xyz,
+      has_vc,
+      select(vec4f(1.0), resident_color(raster_cluster, local_vertex), has_vc),
+      wind_bits,
+      false
+    );
+  }
+  var clip = view.clip_from_world * vec4f(world_pos_xyz, 1.0);
+  clip.x += view.jitter_and_bias.x * clip.w;
+  clip.y += view.jitter_and_bias.y * clip.w;
+  output.position = clip;
+  output.material = hot_instance_material(instance);
+  output.uv0 = resident_uv(raster_cluster, local_vertex, 0u);
+  output.uv1 = resident_uv(raster_cluster, local_vertex, 1u);
+  output.uv2 = resident_uv(raster_cluster, local_vertex, 2u);
+  return output;
+}
+
+@fragment
+fn native_visibility_fragment(fragment: NativeVtFeedbackVertex) -> @location(0) vec4u {
+  native_init_constant_offset();
+  let uv0_dx = dpdx(fragment.uv0);
+  let uv0_dy = dpdy(fragment.uv0);
+  let uv1_dx = dpdx(fragment.uv1);
+  let uv1_dy = dpdy(fragment.uv1);
+  let uv2_dx = dpdx(fragment.uv2);
+  let uv2_dy = dpdy(fragment.uv2);
+  var out_ids = vec4u(0xffffffffu);
+  let dir_count = vt_fb_table[0u];
+  if (fragment.material >= dir_count) {
+    return out_ids;
+  }
+  let hdr_base = 4u + fragment.material * 2u;
+  let first_slot = vt_fb_table[hdr_base];
+  let count_and_flags = vt_fb_table[hdr_base + 1u];
+  let slot_count = count_and_flags & 0x7fffffffu;
+  if (slot_count == 0u) {
+    return out_ids;
+  }
+  let entry = native_material_entry(fragment.material);
+  let fb_dims = vec2f(f32(view.dims_and_frame.x), f32(view.dims_and_frame.y));
+  let is_imp = ((count_and_flags & 0x80000000u) != 0u) && all(abs(fragment.position.xy - fb_dims * 0.5) < fb_dims * 0.25);
+  let imp_bit = select(0u, 0x20000000u, is_imp);
+  let slot_table_offset = vt_fb_table[1u];
+  for (var i = 0u; i < slot_count; i++) {
+    if (slot_count > 4u && ((i + view.dims_and_frame.z) % slot_count) >= 4u) {
+      continue;
+    }
+    let desc_off = slot_table_offset + (first_slot + i) * 4u;
+    let w0 = vt_fb_table[desc_off];
+    let w1 = vt_fb_table[desc_off + 1u];
+    let w2 = vt_fb_table[desc_off + 2u];
+    let metadata_slot = w0 & 0xffffu;
+    let packed_meta = u32(native_material_constant(entry.constant_base, metadata_slot + 3u));
+    if (packed_meta == 0u) {
+      continue;
+    }
+    let sampler_slot = (w0 >> 16u) & 0xffffu;
+    let transform_slot = w1 & 0xffffu;
+    let share_slot = (w1 >> 16u) & 0xffffu;
+    let uv_set_slot = w2 & 0xffffu;
+    let static_uv_idx = (w2 >> 16u) & 3u;
+    let uv_count = (w2 >> 18u) & 3u;
+    let max_aniso_u = (w2 >> 20u) & 31u;
+    var uv_idx = static_uv_idx;
+    if (uv_set_slot != 0xffffu && uv_count > 1u) {
+      uv_idx = (u32(native_material_constant(entry.constant_base, uv_set_slot)) >> 2u) & 3u;
+    }
+    let slot_uv = select(select(fragment.uv0, fragment.uv1, uv_idx == 1u), fragment.uv2, uv_idx >= 2u);
+    let slot_dx = select(select(uv0_dx, uv1_dx, uv_idx == 1u), uv2_dx, uv_idx >= 2u);
+    let slot_dy = select(select(uv0_dy, uv1_dy, uv_idx == 1u), uv2_dy, uv_idx >= 2u);
+    let vt_meta = vt_fb_meta(entry.constant_base, metadata_slot, packed_meta);
+    var coord: VtFbCoord;
+    if (transform_slot != 0xffffu && share_slot != 0xffffu) {
+      coord = vt_fb_transform_coord(entry.constant_base, transform_slot, metadata_slot, sampler_slot, share_slot, slot_uv, slot_dx, slot_dy);
+    } else if (transform_slot != 0xffffu) {
+      coord = vt_fb_transform_coord_always(entry.constant_base, transform_slot, metadata_slot, sampler_slot, slot_uv, slot_dx, slot_dy);
+    } else {
+      let extent = vec2f(native_material_constant(entry.constant_base, metadata_slot), native_material_constant(entry.constant_base, metadata_slot + 1u));
+      let address = u32(native_material_constant(entry.constant_base, sampler_slot)) & 15u;
+      coord = vt_fb_coord(extent, address, slot_uv, slot_dx, slot_dy);
+    }
+    let aniso = select(1.0, clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, f32(max_aniso_u)), max_aniso_u > 1u);
+    let lambda = clamp(log2(max(coord.pmax / aniso, 1e-12)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
+    let level = u32(floor(lambda));
+    let page = vt_fb_page_at(vt_meta, level, coord.uv);
+    let encoded = (page & 0x00ffffffu) | ((level & 15u) << 24u) | select(0u, 0x10000000u, level >= vt_meta.tail) | imp_bit;
+    out_ids = vt_fb_insert(out_ids, encoded);
+  }
+  return out_ids;
+}
+`;
+  const read = (binding: number, visibility: number): GPUBindGroupLayoutEntry => ({
+    binding,
+    visibility,
+    buffer: { type: "read-only-storage" }
+  });
+  const uniform = (binding: number, visibility: number, size: number): GPUBindGroupLayoutEntry => ({
+    binding,
+    visibility,
+    buffer: { type: "uniform", minBindingSize: size }
+  });
+  const group0: GPUBindGroupLayoutEntry[] = [
+    read(0, 1),
+    read(2, 1),
+    read(3, 1),
+    uniform(4, 3, 96),
+    ...(!useFirstInstance && !useImmediateRoute ? [uniform(5, 1, 16)] : []),
+    ...(!useFirstInstance ? [read(6, 1)] : [])
+  ];
+  for (let bank = 0; bank < banks; bank++) group0.push(read(7 + bank, 1));
+  const group1: GPUBindGroupLayoutEntry[] = [
+    ...foliageWindConsumerLayoutEntries(1, 2, 3, 1),
+    read(4, 1)
+  ];
+  const group2: GPUBindGroupLayoutEntry[] = [read(0, 2), read(1, 2)];
+  return Object.freeze({
+    source,
+    groups: Object.freeze([group0, group1, group2]),
+    vertexEntryPoint: "native_visibility_vertex",
+    fragmentEntryPoint: "native_visibility_fragment",
+    ...(useImmediateRoute ? { immediateSize: 16 } : {})
+  });
+}

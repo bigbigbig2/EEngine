@@ -82,8 +82,8 @@ import {
 } from "../shaders/view_geometry_cull.js";
 import {
   nativePacketMrtShader,
+  nativePacketUniversalVtFeedbackShader,
   nativePacketVisibilityShader,
-  nativePacketVtFeedbackShader,
   nativeWindVelocityShader
 } from "../shaders/native/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
@@ -2162,6 +2162,43 @@ export class ViewGeometryExecution {
       return entry;
     };
 
+    // Card D3: Universal 2-PSO data-driven 1/8 HW VT Feedback shared across all MRT classes.
+    const anyVtFeedback = publication.mrtClasses.some(
+      (mrtClass) => (mrtClass.program.vtFeedbackSlots?.length ?? 0) > 0
+    );
+    const universalVtFbShader = anyVtFeedback
+      ? nativePacketUniversalVtFeedbackShader(banks.length, mrtRasterCaps)
+      : undefined;
+    const universalVtFbGroups = universalVtFbShader
+      ? (() => {
+          const layouts = universalVtFbShader.groups.map((entries) =>
+            this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
+          );
+          const wind = this.graphics.globalWind.bindings;
+          return [
+            device.createBindGroup({ layout: layouts[0]!, entries: vtFeedbackGroup0Entries }),
+            device.createBindGroup({
+              layout: layouts[1]!,
+              entries: [
+                { binding: 1, resource: { buffer: wind.uniformBuffer } },
+                { binding: 2, resource: wind.textureView },
+                { binding: 3, resource: wind.sampler },
+                { binding: 4, resource: { buffer: this.scene.instances } }
+              ]
+            }),
+            device.createBindGroup({
+              layout: layouts[2]!,
+              entries: [
+                { binding: 0, resource: { buffer: publication.data } },
+                { binding: 1, resource: { buffer: publication.vtFeedbackTable } }
+              ]
+            })
+          ];
+        })()
+      : undefined;
+    let universalVtFbOpaquePipeline: GPURenderPipeline | undefined;
+    let universalVtFbMaskedPipeline: GPURenderPipeline | undefined;
+
     for (let mrtIndex = 0; mrtIndex < publication.mrtClasses.length; mrtIndex++) {
       const mrtClass = publication.mrtClasses[mrtIndex]!;
       const depthMeta = obtainDepthRasterClass(mrtClass.rasterClass);
@@ -2208,34 +2245,6 @@ export class ViewGeometryExecution {
           ? device.createBindGroup({ layout: windMrtGroup0Layout, entries: indexedGroup0Entries })
           : undefined;
       const hasVtFeedback = (mrtClass.program.vtFeedbackSlots?.length ?? 0) > 0;
-      const vtFbShader = hasVtFeedback
-        ? nativePacketVtFeedbackShader(mrtClass, banks.length, mrtRasterCaps)
-        : undefined;
-      const vtFbGroups = vtFbShader
-        ? (() => {
-            const layouts = vtFbShader.groups.map((entries) =>
-              this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
-            );
-            const g1Entries: GPUBindGroupEntry[] = [];
-            if (mrtClass.wind) {
-              const wind = this.graphics.globalWind.bindings;
-              g1Entries.push(
-                { binding: 1, resource: { buffer: wind.uniformBuffer } },
-                { binding: 2, resource: wind.textureView },
-                { binding: 3, resource: wind.sampler },
-                { binding: 4, resource: { buffer: this.scene.instances } }
-              );
-            }
-            return [
-              device.createBindGroup({ layout: layouts[0]!, entries: vtFeedbackGroup0Entries }),
-              device.createBindGroup({ layout: layouts[1]!, entries: g1Entries }),
-              device.createBindGroup({
-                layout: layouts[2]!,
-                entries: [{ binding: 0, resource: { buffer: publication.data } }]
-              })
-            ];
-          })()
-        : undefined;
       for (let side = 0; side < 2; side++) {
         if ((mrtClass.sides & (1 << side)) === 0) continue;
         const bin = this.#visBinCount + mrtIndex * 2 + side;
@@ -2274,12 +2283,17 @@ export class ViewGeometryExecution {
         } else {
           fastMrtRoutes.push(mrtRoute);
         }
-        if (vtFbShader && vtFbGroups) {
+        if (hasVtFeedback && universalVtFbShader && universalVtFbGroups) {
+          const vtFbPipeline = mrtClass.masked
+            ? (universalVtFbMaskedPipeline ??= this.graphics.render_pipelines.requirePrepared(
+                nativePacketVtFeedbackPipelineDescriptor(universalVtFbShader, "none", true)
+              ))
+            : (universalVtFbOpaquePipeline ??= this.graphics.render_pipelines.requirePrepared(
+                nativePacketVtFeedbackPipelineDescriptor(universalVtFbShader, "none", false)
+              ));
           const vtFbRoute: Route = {
-            pipeline: this.graphics.render_pipelines.requirePrepared(
-              nativePacketVtFeedbackPipelineDescriptor(vtFbShader, cullMode, mrtClass.masked)
-            ),
-            groups: vtFbGroups,
+            pipeline: vtFbPipeline,
+            groups: universalVtFbGroups,
             bin
           };
           if (mrtClass.masked) {

@@ -5,6 +5,11 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
+import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   CONTACT_AO_TILE_INTERIOR,
@@ -67,10 +72,48 @@ export class ContactAoPass {
   private dummyGbufTexture: GPUTexture | null = null;
   private dummyGbufView: GPUTextureView | null = null;
   private uniformBuffer: GPUBuffer | null = null;
+  private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private diagnosticCaptureTarget: GPUTexture | null = null;
   private destroyed = false;
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {}
+
+  private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
+    if (this.accounting !== undefined) {
+      this.handles.set(
+        resource,
+        this.accounting.created({ owner: "ContactAO", category: "resident", kind, bytes, label: resource.label }, resource)
+      );
+    }
+  }
+
+  private retireResource(resource: GPUBuffer | GPUTexture | null, fence?: Promise<unknown>): void {
+    if (resource === null) {
+      return;
+    }
+    const handle = this.handles.get(resource);
+    this.handles.delete(resource);
+    if (fence === undefined) {
+      resource.destroy();
+      if (handle !== undefined) {
+        this.accounting?.destroyed(handle);
+      }
+      return;
+    }
+    if (handle !== undefined) {
+      this.accounting?.setState(handle, "retiring");
+    }
+    const finalize = () => {
+      resource.destroy();
+      if (handle !== undefined) {
+        this.accounting?.destroyed(handle);
+      }
+    };
+    void fence.then(finalize, finalize);
+  }
 
   /** Cold diagnostic one-shot copy of the next encoded AO texture (0 B / 0 Pass when unused). */
   armDiagnosticCapture(target: GPUTexture): void {
@@ -106,6 +149,11 @@ export class ContactAoPass {
       );
       this.hilbertTexture = tex;
       this.hilbertView = createNativeTextureView(tex);
+      this.track(
+        tex,
+        "texture",
+        estimateTextureBytes({ format: "r16uint", width: XE_GTAO_HILBERT_SIZE, height: XE_GTAO_HILBERT_SIZE })
+      );
     }
     if (this.dummyGbufTexture === null) {
       const dummy = this.device.createTexture({
@@ -116,6 +164,7 @@ export class ContactAoPass {
       });
       this.dummyGbufTexture = dummy;
       this.dummyGbufView = createNativeTextureView(dummy);
+      this.track(dummy, "texture", estimateTextureBytes({ format: "rg32uint", width: 1, height: 1 }));
     }
     if (this.uniformBuffer === null) {
       this.uniformBuffer = this.device.createBuffer({
@@ -123,6 +172,7 @@ export class ContactAoPass {
         size: CONTACT_AO_UNIFORM_BYTES,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.track(this.uniformBuffer, "buffer", CONTACT_AO_UNIFORM_BYTES);
     }
   }
 
@@ -315,6 +365,22 @@ export class ContactAoPass {
     this.bindGroups.clear();
   }
 
+  /** Releases all GPU buffers/textures after the last reader fence so disabled AO holds 0 B. */
+  release(fence: Promise<unknown> = Promise.resolve()): void {
+    if (this.hilbertTexture === null && this.dummyGbufTexture === null && this.uniformBuffer === null) {
+      return;
+    }
+    this.bindGroups.clear();
+    this.retireResource(this.hilbertTexture, fence);
+    this.hilbertTexture = null;
+    this.hilbertView = null;
+    this.retireResource(this.dummyGbufTexture, fence);
+    this.dummyGbufTexture = null;
+    this.dummyGbufView = null;
+    this.retireResource(this.uniformBuffer, fence);
+    this.uniformBuffer = null;
+  }
+
   destroy(): void {
     if (this.destroyed) {
       return;
@@ -324,13 +390,13 @@ export class ContactAoPass {
     this.bindGroups.clear();
     this.pipelines.clear();
     this.layouts.clear();
-    this.hilbertTexture?.destroy();
+    this.retireResource(this.hilbertTexture);
     this.hilbertTexture = null;
     this.hilbertView = null;
-    this.dummyGbufTexture?.destroy();
+    this.retireResource(this.dummyGbufTexture);
     this.dummyGbufTexture = null;
     this.dummyGbufView = null;
-    this.uniformBuffer?.destroy();
+    this.retireResource(this.uniformBuffer);
     this.uniformBuffer = null;
   }
 }

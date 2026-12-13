@@ -1109,9 +1109,26 @@ export class GpuNativeMaterialScene {
     }
   }
 
+  /** True when a non-boot candidate publication is ready to replace the active publication. */
+  hasReadyCandidateSwitch(): boolean {
+    return (
+      this.candidate !== null &&
+      this.candidate.ready &&
+      this.active !== null &&
+      !this.active.bootstrap &&
+      this.candidate !== this.active
+    );
+  }
+
   /** Returns alpha invalidation conservatively; the VSM owner owns its history. */
-  prepareFrame(command: GPUCommandContext): boolean {
-    const selected = this.candidate ?? this.active;
+  prepareFrame(command: GPUCommandContext, allowCandidateSwitch = true): boolean {
+    const deferSwitch =
+      !allowCandidateSwitch &&
+      this.candidate !== null &&
+      this.active !== null &&
+      this.active.ready &&
+      !this.active.bootstrap;
+    const selected = deferSwitch ? this.active : (this.candidate ?? this.active);
     if (selected === null || !selected.ready || this.prepared !== null || command.closed) {
       throw new Error("Native scene frame requires a completely ready publication");
     }

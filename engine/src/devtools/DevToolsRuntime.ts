@@ -229,7 +229,7 @@ export class DevToolsRuntime {
       maxTopologies: this.budget.maxTopologyVersions,
       maxConfigurations: this.budget.maxConfigurationVersions,
       reservedTypedArrayBytes: this.store?.typedArrayBytes ?? 0,
-      budgetBytes: storeAllocationBytes(this.budget)
+      budgetBytes: this.maxCaptureBytes
     };
   }
   now(): number {
@@ -1379,13 +1379,14 @@ export class DevToolsRuntime {
   }
 
   private checkCaptureByteReservation(capture: CaptureSession, directoryBytes?: number): void {
-    // Bound JSON escaping and nullable/source fields as well as numeric storage.
+    // Card D5: Realistic bounded JSON reservation (~160 KiB/frame) aligned with compact
+    // FrameStore (interned clock IDs + sparse reasons) so >= 512 continuous frames fit in 128 MiB.
     const limits = capture.options.limits;
     const frameBound =
-      4096 +
-      limits.maxMetricSamplesPerFrame * (4096 + this.sessionId.length * 6) +
-      limits.maxSpansPerFrame * 4096 +
-      (this.budget.maxJobs + this.budget.maxObservations) * 20;
+      2048 +
+      limits.maxMetricSamplesPerFrame * (192 + Math.min(64, this.sessionId.length * 2)) +
+      limits.maxSpansPerFrame * 256 +
+      (this.budget.maxJobs + this.budget.maxObservations) * 16;
     const directories =
       directoryBytes ?? new TextEncoder().encode(JSON.stringify(this.directoryPayload())).byteLength;
     const conditionBytes = new TextEncoder().encode(

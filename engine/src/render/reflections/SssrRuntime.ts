@@ -292,34 +292,40 @@ export class SssrRuntime {
       size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
       usage: GPUBufferUsage.UNIFORM
     });
+    this.track(this.dummySeedView, "buffer", NATIVE_TEMPORAL_SEED_VIEW_BYTES);
     this.dummyInstanceRevs = device.createBuffer({
       label: "Refl/dummy instance revs",
       size: 16,
       usage: GPUBufferUsage.STORAGE
     });
+    this.track(this.dummyInstanceRevs, "buffer", 16);
     this.dummySourceInstances = device.createBuffer({
       label: "Refl/dummy source instances",
       size: GPU_INSTANCE_RECORD_STRIDE,
       usage: GPUBufferUsage.STORAGE
     });
+    this.track(this.dummySourceInstances, "buffer", GPU_INSTANCE_RECORD_STRIDE);
     this.dummyGiOct = device.createTexture({
       label: "Refl/dummy GI oct",
       size: [1, 1],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
+    this.track(this.dummyGiOct, "texture", 8);
     this.dummyGiOctView = this.dummyGiOct.createView();
     this.dummyGiProbeGeom = device.createBuffer({
       label: "Refl/dummy GI probe geom",
       size: GI_SCREEN_PROBE_GEOMETRY_BYTES,
       usage: GPUBufferUsage.STORAGE
     });
+    this.track(this.dummyGiProbeGeom, "buffer", GI_SCREEN_PROBE_GEOMETRY_BYTES);
     this.dummyAuthoredEnv = device.createTexture({
       label: "Refl/dummy authored env",
       size: [1, 1],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
+    this.track(this.dummyAuthoredEnv, "texture", 8);
     this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
   }
 
@@ -1633,12 +1639,12 @@ export class SssrRuntime {
     const releaseGlobals = (): void => {
       this.releaseResource(this.noiseTables);
       this.releaseResource(this.dummyDiagnostic);
-      this.dummySeedView.destroy();
-      this.dummyInstanceRevs.destroy();
-      this.dummySourceInstances.destroy();
-      this.dummyGiOct.destroy();
-      this.dummyGiProbeGeom.destroy();
-      this.dummyAuthoredEnv.destroy();
+      this.releaseResource(this.dummySeedView);
+      this.releaseResource(this.dummyInstanceRevs);
+      this.releaseResource(this.dummySourceInstances);
+      this.releaseResource(this.dummyGiOct);
+      this.releaseResource(this.dummyGiProbeGeom);
+      this.releaseResource(this.dummyAuthoredEnv);
       this.globalsAlive = false;
     };
     void (this.lastFence ?? this.initializationFence).then(releaseGlobals, releaseGlobals);

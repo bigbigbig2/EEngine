@@ -261,7 +261,12 @@ export class GlobalWindField {
     }
 
     if (plan.needsDispatch) {
-      this.ensurePipelineSync();
+      if (this.pipeline === undefined) {
+        // Card D3: zero synchronous pipeline creation in main loop; kick async compilation
+        // and defer committed wind state so the next frame dispatches once prepared.
+        void this.preparePipelines().catch(() => undefined);
+        return plan.activeMaxDisplacement;
+      }
       const encoder = command.gpu_encoder;
       if (plan.needsCopyPrev) {
         encoder.copyTextureToTexture(
@@ -330,28 +335,6 @@ export class GlobalWindField {
       generation: 0
     };
     this.lastUploadedFlags = -1;
-  }
-
-  private ensurePipelineSync(): void {
-    if (this.pipeline !== undefined) {
-      return;
-    }
-    this.ensureStaticResources();
-    const module = this.device.createShaderModule({
-      label: "Foliage/global wind update shader",
-      code: WIND_FIELD_UPDATE_WGSL
-    });
-    this.pipeline = this.device.createComputePipeline({
-      label: "Foliage/global wind update pipeline",
-      layout: this.device.createPipelineLayout({
-        label: "Foliage/global wind update pipeline layout",
-        bindGroupLayouts: [this.bindGroupLayout!]
-      }),
-      compute: {
-        module,
-        entryPoint: "wind_field_update"
-      }
-    });
   }
 
   private ensureStaticResources(): void {

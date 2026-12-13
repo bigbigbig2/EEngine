@@ -17,6 +17,10 @@ import {
   SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
 } from "../../shaders/native/native_transparency.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import {
+  PipelineCompilationPriority,
+  PipelineCompilationQueue
+} from "../../gpu/PipelineCompilationQueue.js";
 import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
 import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
 
@@ -198,52 +202,23 @@ export class NativeTransparency {
       label: "Transparency/separate composite shader",
       code: SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
     });
-    this.compositeReady = device
-      .createRenderPipelineAsync({
-        label: "Transparency/separate composite",
-        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-        vertex: { module, entryPoint: "vs_main" },
-        fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
-        primitive: { topology: "triangle-list" }
-      })
+    this.compositeReady = PipelineCompilationQueue.forDevice(device)
+      .run(
+        () =>
+          device.createRenderPipelineAsync({
+            label: "Transparency/separate composite",
+            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+            vertex: { module, entryPoint: "vs_main" },
+            fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
+            primitive: { topology: "triangle-list" }
+          }),
+        "Transparency/separate composite",
+        PipelineCompilationPriority.Material
+      )
       .then((pipeline) => {
         this.compositePipeline = pipeline;
       });
     return this.compositeReady;
-  }
-
-  private ensureCompositePipelineSync(): {
-    readonly layout: GPUBindGroupLayout;
-    readonly pipeline: GPURenderPipeline;
-  } {
-    if (this.compositePipeline !== null && this.compositeLayout !== null) {
-      return { layout: this.compositeLayout, pipeline: this.compositePipeline };
-    }
-    const device = this.graphics.device;
-    const layout =
-      this.compositeLayout ??
-      device.createBindGroupLayout({
-        label: "Transparency/separate composite layout",
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-          { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 16 } }
-        ]
-      });
-    this.compositeLayout = layout;
-    const module = device.createShaderModule({
-      label: "Transparency/separate composite shader",
-      code: SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
-    });
-    this.compositePipeline = device.createRenderPipeline({
-      label: "Transparency/separate composite",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      vertex: { module, entryPoint: "vs_main" },
-      fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
-      primitive: { topology: "triangle-list" }
-    });
-    return { layout, pipeline: this.compositePipeline };
   }
 
   private ensureNeutralAmbientFillEntry(): GPUBindGroupEntry {
@@ -734,7 +709,24 @@ export class NativeTransparency {
       return;
     }
     const device = this.graphics.device;
-    const { layout, pipeline } = this.ensureCompositePipelineSync();
+    if (this.compositePipeline === null || this.compositeLayout === null) {
+      // Card D3: zero synchronous PSO creation in main loop; pass through opaque HDR while compiling async.
+      void this.prepareSeparatePipelines().catch(() => undefined);
+      if (
+        frame.opaqueHdr.width === frame.outputHdr.width &&
+        frame.opaqueHdr.height === frame.outputHdr.height &&
+        frame.opaqueHdr.format === frame.outputHdr.format
+      ) {
+        command.gpu_encoder.copyTextureToTexture(
+          { texture: frame.opaqueHdr },
+          { texture: frame.outputHdr },
+          [frame.outputHdr.width, frame.outputHdr.height, 1]
+        );
+      }
+      return;
+    }
+    const layout = this.compositeLayout;
+    const pipeline = this.compositePipeline;
     if (this.compositeParamsBuffer === null) {
       this.compositeParamsBuffer = device.createBuffer({
         label: "Transparency/separate composite params",

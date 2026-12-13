@@ -2148,6 +2148,7 @@ export class EcpAuditReadback {
 
     return {
       available: true,
+      frameCount: renderer.frame_count,
       cacheKey: fg.cacheKey,
       summary: {
         totalPasses: passes.length,

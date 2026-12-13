@@ -125,15 +125,51 @@ export class MipmapGenerator {
     filter: number = TextureFilterType.Linear,
   ): void {
     this.queue.push({ texture, descriptor, filter });
+    if (typeof this.device.createRenderPipelineAsync !== "function") return;
+    const linearFormat = SRGB_TO_LINEAR_FORMAT[texture.format] ?? descriptor.format;
+    const config = MIPMAP_FILTER_CONFIGS[filter] ?? MIPMAP_FILTER_CONFIGS[TextureFilterType.Linear]!;
+    void this.graphics.render_pipelines.prepare(this.obtainPipeline(linearFormat, config.base_filter)).catch(() => undefined);
+    if (config.filter !== config.base_filter) {
+      void this.graphics.render_pipelines.prepare(this.obtainPipeline(linearFormat, config.filter)).catch(() => undefined);
+    }
   }
 
   update(timeBudgetMs = Number.POSITIVE_INFINITY, command?: GPUCommandContext): void {
     const started = performance.now();
-    while (this.queue.length > 0) {
-      const scheduled = this.queue.shift()!;
+    let idx = 0;
+    while (idx < this.queue.length) {
+      const scheduled = this.queue[idx]!;
+      if (!this.arePipelinesPrepared(scheduled.texture, scheduled.descriptor, scheduled.filter)) {
+        idx++;
+        continue;
+      }
+      this.queue.splice(idx, 1);
       this.generateMipmap(scheduled.texture, scheduled.descriptor, scheduled.filter, command);
       if (performance.now() - started >= timeBudgetMs) break;
     }
+  }
+
+  private arePipelinesPrepared(
+    source: GPUTexture,
+    descriptor: GPUTextureDescriptor,
+    filter: number,
+  ): boolean {
+    if (source.mipLevelCount <= 1 || typeof this.device.createRenderPipelineAsync !== "function") return true;
+    const linearFormat = SRGB_TO_LINEAR_FORMAT[source.format] ?? descriptor.format;
+    const config = MIPMAP_FILTER_CONFIGS[filter] ?? MIPMAP_FILTER_CONFIGS[TextureFilterType.Linear]!;
+    const base = this.obtainPipeline(linearFormat, config.base_filter);
+    if (!this.graphics.render_pipelines.hasPrepared(base)) {
+      void this.graphics.render_pipelines.prepare(base).catch(() => undefined);
+      return false;
+    }
+    if (config.filter !== config.base_filter) {
+      const fin = this.obtainPipeline(linearFormat, config.filter);
+      if (!this.graphics.render_pipelines.hasPrepared(fin)) {
+        void this.graphics.render_pipelines.prepare(fin).catch(() => undefined);
+        return false;
+      }
+    }
+    return true;
   }
 
   flush(command?: GPUCommandContext): void {
@@ -366,7 +402,11 @@ export class MipmapGenerator {
       layout: MIPMAP_BIND_GROUP_LAYOUT,
       entries: [this.sampler, input, { buffer: params, offset: paramsOffset, size: MIPMAP_PARAMS_BYTES }],
     });
-    pass.setPipeline(this.graphics.render_pipelines.obtain(pipeline));
+    pass.setPipeline(
+      this.graphics.render_pipelines.hasPrepared(pipeline)
+        ? this.graphics.render_pipelines.requirePrepared(pipeline)
+        : this.graphics.render_pipelines.obtain(pipeline)
+    );
     pass.setBindGroup(0, group);
     pass.draw(3, 1, 0, 0);
     pass.end();

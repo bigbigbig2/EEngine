@@ -138,8 +138,8 @@ export class GeometryProductBytePool {
     return pool;
   }
 
-  static prepareDeviceFrame(device: GPUDevice, command: GPUCommandContext): void {
-    pools.get(device)?.prepareFrame(command);
+  static prepareDeviceFrame(device: GPUDevice, command: GPUCommandContext): boolean {
+    return pools.get(device)?.prepareFrame(command) ?? false;
   }
   static capacityPending(device: GPUDevice): boolean {
     const pool = pools.get(device);
@@ -403,13 +403,14 @@ export class GeometryProductBytePool {
     });
   }
 
-  prepareFrame(command: GPUCommandContext): void {
+  prepareFrame(command: GPUCommandContext): boolean {
     if (this.#candidate !== undefined) {
       if (this.#candidate.command !== command) {
         throw new Error("Geometry pool already belongs to another unsubmitted command");
       }
-      return;
+      return true;
     }
+    let grew = false;
     if (this.#requestedBank >= 0) {
       const bytes = this.#requestedBytes;
       const bank = this.#requestedBank;
@@ -427,6 +428,7 @@ export class GeometryProductBytePool {
           this.#settleWaiters(new RangeError("Geometry growth peak exceeds the configured GPU budget"));
         }
       } else {
+        grew = true;
         const resources = [...this.#active.resources];
         resources[bank] = this.#createBank(bytes, bank, transientBudgetCap);
         const generation = this.#generation(resources);
@@ -489,6 +491,7 @@ export class GeometryProductBytePool {
     for (const listener of this.#listeners) {
       listener(command, this.bankBytes);
     }
+    return grew;
   }
 
   evidence() {

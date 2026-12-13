@@ -3,6 +3,7 @@ import { AtmosphereLutResources } from "./AtmosphereLutResources.js";
 import type { AtmosphereView } from "./AtmosphereView.js";
 import { CloudResources, type CloudSelection } from "./CloudResources.js";
 import { GlobalWindField } from "./GlobalWindField.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
   DEFAULT_GLOBAL_WIND,
   packPhysicalAtmosphereUniform,
@@ -99,17 +100,32 @@ export class PhysicalEnvironmentRuntime {
   private _clearSkyProbeVerticalStepMeters = DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
   private committedClearAnchors = new WeakMap<object, readonly [number, number, number]>();
   private readonly stagedClearAnchors = new Map<object, readonly [number, number, number]>();
+  private readonly parametersHandle: ResourceHandle | null;
 
-  constructor(private readonly device: GPUDevice) {
-    this.clouds = new CloudResources(device);
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
+    this.clouds = new CloudResources(device, accounting);
     this.luts = new AtmosphereLutResources(device);
-    this.wind = new GlobalWindField(device);
+    this.wind = new GlobalWindField(device, accounting);
     this.ibl = new PhysicalSkyIblResources(device);
     this.parameters = device.createBuffer({
       label: "PhysicalEnvironment/parameters",
       size: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
+    this.parametersHandle =
+      accounting?.created(
+        {
+          owner: "PhysicalEnvironment",
+          category: "resident",
+          kind: "buffer",
+          bytes: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
+          label: this.parameters.label,
+        },
+        this.parameters
+      ) ?? null;
   }
 
   async preparePipelines(includeIbl = true): Promise<void> {
@@ -148,7 +164,8 @@ export class PhysicalEnvironmentRuntime {
   record(
     encoder: GPUCommandEncoder,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
-    writeBuffer?: (buffer: GPUBuffer, data: ArrayBuffer) => void
+    writeBuffer?: (buffer: GPUBuffer, data: ArrayBuffer) => void,
+    windGpuConsumersActive = true
   ): number | null {
     if (this.destroyed) {
       throw new Error("Physical environment runtime is destroyed");
@@ -157,7 +174,13 @@ export class PhysicalEnvironmentRuntime {
       throw new Error("Physical environment submission is already recorded");
     }
     const active = this.state.active?.snapshot;
-    this.wind.record(encoder, snapshot.wind ?? DEFAULT_GLOBAL_WIND, snapshot.timeSeconds, writeBuffer);
+    this.wind.record(
+      encoder,
+      snapshot.wind ?? DEFAULT_GLOBAL_WIND,
+      snapshot.timeSeconds,
+      writeBuffer,
+      windGpuConsumersActive
+    );
     if (active !== undefined && this.luts.ready && sameEnvironment(active, snapshot)) {
       return null;
     }
@@ -380,6 +403,9 @@ export class PhysicalEnvironmentRuntime {
     this.wind.destroy();
     this.luts.destroy();
     this.parameters.destroy();
+    if (this.parametersHandle !== null) {
+      this.accounting?.destroyed(this.parametersHandle);
+    }
   }
 }
 

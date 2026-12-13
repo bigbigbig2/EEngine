@@ -21,6 +21,7 @@ import {
   type CachedRenderPipelineDescriptor
 } from "./GPUDescriptorCaches.js";
 import { GPUBufferWrapper } from "./GPUBufferWrapper.js";
+import { GPU_INDEXED_RECORD_UPLOAD_PIPELINE } from "./GPUIndexedRecordTable.js";
 import { RendererInstrumentation } from "../devtools/RendererInstrumentation.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { RendererDiagnosticExperiment } from "../render/RendererConfig.js";
@@ -36,6 +37,7 @@ import { geometryProductGpuBudgetEvidence } from "./GeometryProductGpuBudget.js"
 import type { VirtualTextureSettings } from "./VirtualTextureAbi.js";
 import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAbi.js";
 import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
+import { GpuVramGovernor, type GpuVramGovernorEvidence } from "./GpuVramGovernor.js";
 import { FoliageNoise } from "../render/foliage/FoliageNoise.js";
 import { GlobalWindField } from "../render/foliage/GlobalWindField.js";
 import { OctahedralImpostorAtlas } from "../render/foliage/OctahedralImpostorAtlas.js";
@@ -53,6 +55,7 @@ export interface GraphicsMemoryEvidence {
   readonly reclaimableBytes: number;
   readonly fragmentationBytes: number;
   readonly owners: Readonly<Record<string, Readonly<Record<string, number>>>>;
+  readonly vramGovernor: GpuVramGovernorEvidence;
   readonly limitations: readonly string[];
 }
 export interface GraphicsOwnerCreationEvidence {
@@ -85,6 +88,7 @@ export class GraphicsContext {
   readonly samplers: GPUSamplerCache;
   readonly instrumentation: RendererInstrumentation;
   readonly resource_accounting = new ResourceAccounting();
+  readonly vram_governor = new GpuVramGovernor(this.resource_accounting);
   readonly foliage: Readonly<FoliageSettings>;
   readonly foliageNoise: FoliageNoise;
   readonly globalWind: GlobalWindField;
@@ -143,6 +147,9 @@ export class GraphicsContext {
     );
     this.textures = new GPUTextureManager(this);
     this.samplers = new GPUSamplerCache(device);
+    if (typeof device.createComputePipelineAsync === "function") {
+      void this.compute_pipelines.prepare(GPU_INDEXED_RECORD_UPLOAD_PIPELINE).catch(() => undefined);
+    }
   }
 
   get timer_increment(): number {
@@ -522,6 +529,7 @@ export class GraphicsContext {
         transientBuffers: Object.freeze({ ...buffers }),
         transientTextures: Object.freeze({ ...textures })
       }),
+      vramGovernor: this.vram_governor.evidence(),
       limitations: Object.freeze([
         "allocatedBytes is the legacy GraphicsContext owner subtotal, not the complete renderer; accounting includes registered effect owners and retiring generations",
         "accounting texture bytes are estimated footprints; neither number includes driver heaps, residency, pipelines or unregistered external targets",

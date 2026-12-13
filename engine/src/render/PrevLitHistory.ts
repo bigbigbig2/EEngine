@@ -192,6 +192,7 @@ export class PrevLitHistory {
   private width = 0;
   private height = 0;
   private readonly handles: ResourceHandle[] = [];
+  private readonly dummyHandles: ResourceHandle[] = [];
   private readonly bindGroups = new GpuBindGroupCache(32);
   private readonly views = new WeakMap<GPUTexture, GPUTextureView>();
   private pipeline: GPUComputePipeline | null = null;
@@ -243,6 +244,18 @@ export class PrevLitHistory {
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
       this.dummyDepthView = this.dummyDepthTex.createView();
+      if (this.accounting !== undefined) {
+        this.dummyHandles.push(
+          this.accounting.created(
+            { kind: "texture", category: "resident", owner: "Shared/prev lit half", label: this.dummyHdrTex.label, bytes: 8 },
+            this.dummyHdrTex
+          ),
+          this.accounting.created(
+            { kind: "texture", category: "resident", owner: "Shared/prev lit half", label: this.dummyDepthTex.label, bytes: 4 },
+            this.dummyDepthTex
+          )
+        );
+      }
     }
     return {
       hdr: this.dummyHdrTex,
@@ -288,11 +301,11 @@ export class PrevLitHistory {
     if (this.accounting !== undefined) {
       this.handles.push(
         this.accounting.created(
-          { kind: "texture", category: "resident", owner: "GI/prev lit half", label: this.hdrTex.label, bytes: hdrBytes },
+          { kind: "texture", category: "history", owner: "Shared/prev lit half", label: this.hdrTex.label, bytes: hdrBytes },
           this.hdrTex
         ),
         this.accounting.created(
-          { kind: "texture", category: "resident", owner: "GI/prev lit half", label: this.depthTex.label, bytes: halfW * halfH * 4 },
+          { kind: "texture", category: "history", owner: "Shared/prev lit half", label: this.depthTex.label, bytes: halfW * halfH * 4 },
           this.depthTex
         )
       );
@@ -417,7 +430,33 @@ export class PrevLitHistory {
     });
   }
 
-  private releaseTextures(): void {
+  /** Releases half-res lit history and dummy textures after the given fence (0 B when neither GI nor SSSR is active). */
+  release(fence: Promise<unknown> = this.lastFence): void {
+    this.releaseTextures(fence);
+    const oldDummyHdr = this.dummyHdrTex;
+    const oldDummyDepth = this.dummyDepthTex;
+    const oldDummyHandles = this.dummyHandles.splice(0);
+    this.dummyHdrTex = null;
+    this.dummyHdrView = null;
+    this.dummyDepthTex = null;
+    this.dummyDepthView = null;
+    if (oldDummyHdr === null && oldDummyDepth === null) {
+      return;
+    }
+    for (const h of oldDummyHandles) {
+      this.accounting?.setState(h, "retiring");
+    }
+    const dispose = (): void => {
+      oldDummyHdr?.destroy();
+      oldDummyDepth?.destroy();
+      for (const h of oldDummyHandles) {
+        this.accounting?.destroyed(h);
+      }
+    };
+    void Promise.all([this.lastFence, fence]).then(dispose, dispose);
+  }
+
+  private releaseTextures(fence: Promise<unknown> = this.lastFence): void {
     this.bindGroups.clear();
     const oldHdr = this.hdrTex;
     const oldDepth = this.depthTex;
@@ -430,8 +469,12 @@ export class PrevLitHistory {
     this.depthView = null;
     this.width = 0;
     this.height = 0;
+    this.capturedViewFrame = -2;
     if (oldHdr === null && oldDepth === null) {
       return;
+    }
+    for (const handle of oldHandles) {
+      this.accounting?.setState(handle, "retiring");
     }
     const release = (): void => {
       oldHdr?.destroy();
@@ -440,18 +483,12 @@ export class PrevLitHistory {
         this.accounting?.destroyed(handle);
       }
     };
-    void this.lastFence.then(release, release);
+    void Promise.all([this.lastFence, fence]).then(release, release);
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.releaseTextures();
-    this.dummyHdrTex?.destroy();
-    this.dummyDepthTex?.destroy();
-    this.dummyHdrTex = null;
-    this.dummyHdrView = null;
-    this.dummyDepthTex = null;
-    this.dummyDepthView = null;
+    this.release(this.lastFence);
   }
 }

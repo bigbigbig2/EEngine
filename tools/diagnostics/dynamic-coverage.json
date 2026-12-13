@@ -59,7 +59,7 @@
       "need": "T1-sequence",
       "owner": "I",
       "status": "UNCOVERED",
-      "gap": "T1 sequence; P2 P99/Max (D)"
+      "gap": "T1 sequence (300-frame P2 P99/Max PASS on GTX 1650 Ti in D: P99/P50=1.121, Max/P50=1.129)"
     },
     {
       "event": "camera-orbit",

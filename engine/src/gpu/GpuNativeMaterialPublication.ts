@@ -176,6 +176,8 @@ export class GpuNativeMaterialPublication {
   readonly transparentDirectory: GPUBuffer;
   readonly rasterConstants: GPUBuffer;
   readonly rasterDirectory: GPUBuffer;
+  readonly vtFeedbackTable: GPUBuffer;
+  readonly hasVtFeedback: boolean;
   readonly materialSlotCount: number;
   readonly ready: Promise<void>;
   private readonly physicalBytes: number;
@@ -693,6 +695,50 @@ export class GpuNativeMaterialPublication {
         directory.set([entry.signature, entry.valueRevision], entry.materialSlot * directoryWords + 4);
       }
       this.data.unmap();
+      // Build compact data-driven VT feedback table for the universal 2-PSO 1/8 HW VT Feedback pass.
+      const vtSlotWords: number[] = [];
+      const vtHeaders = new Uint32Array(directoryCount * 2);
+      for (const source of sources) {
+        const fbSlots = source.program.vtFeedbackSlots;
+        if (!fbSlots || fbSlots.length === 0) continue;
+        const firstSlot = vtSlotWords.length >>> 2;
+        const screenPriorityBit = source.program.virtualTextureScreenPriority ? 0x80000000 : 0;
+        vtHeaders[source.materialSlot * 2] = firstSlot >>> 0;
+        vtHeaders[source.materialSlot * 2 + 1] = ((fbSlots.length & 0x7fffffff) | screenPriorityBit) >>> 0;
+        for (const slot of fbSlots) {
+          const uvInputIdx = slot.uvInput === "uv1" ? 1 : slot.uvInput === "uv2" ? 2 : 0;
+          const uvCount = Math.max(1, Math.min(3, slot.uvCount ?? 1));
+          const uvSetSlot = slot.uvSetSlot !== undefined && uvCount > 1 ? slot.uvSetSlot & 0xffff : 0xffff;
+          const maxAnisoU = slot.linear && slot.maxAniso > 1 ? Math.min(16, Math.round(slot.maxAniso)) & 31 : 0;
+          const transformSlot = slot.transformSlot >= 0 ? slot.transformSlot & 0xffff : 0xffff;
+          const shareSlot = slot.shareSlot >= 0 ? slot.shareSlot & 0xffff : 0xffff;
+          const w0 = ((slot.metadataSlot & 0xffff) | ((slot.samplerSlot & 0xffff) << 16)) >>> 0;
+          const w1 = (transformSlot | (shareSlot << 16)) >>> 0;
+          const w2 = (uvSetSlot | (uvInputIdx << 16) | (uvCount << 18) | (maxAnisoU << 20)) >>> 0;
+          vtSlotWords.push(w0, w1, w2, 0);
+        }
+      }
+      const totalVtSlots = vtSlotWords.length >>> 2;
+      this.hasVtFeedback = totalVtSlots > 0;
+      const vtSlotTableOffset = 4 + directoryCount * 2;
+      const vtTableWords = Math.max(4, vtSlotTableOffset + vtSlotWords.length);
+      this.vtFeedbackTable = device.createBuffer({
+        label: "Native/VT feedback descriptor table",
+        size: vtTableWords * 4,
+        usage: GPUBufferUsage.STORAGE,
+        mappedAtCreation: true
+      });
+      buffers.push(this.vtFeedbackTable);
+      const vtMapped = new Uint32Array(this.vtFeedbackTable.getMappedRange());
+      vtMapped[0] = directoryCount >>> 0;
+      vtMapped[1] = vtSlotTableOffset >>> 0;
+      vtMapped[2] = totalVtSlots >>> 0;
+      vtMapped[3] = 0;
+      vtMapped.set(vtHeaders, 4);
+      if (vtSlotWords.length > 0) {
+        vtMapped.set(vtSlotWords, vtSlotTableOffset);
+      }
+      this.vtFeedbackTable.unmap();
       for (const buffer of buffers) {
         const handle = accounting?.created(
           {
@@ -872,6 +918,7 @@ export class GpuNativeMaterialPublication {
     this.data.destroy();
     this.rasterConstants.destroy();
     this.rasterDirectory.destroy();
+    this.vtFeedbackTable.destroy();
     if (this.transparentDirectory !== this.rasterDirectory) {
       this.transparentDirectory.destroy();
     }

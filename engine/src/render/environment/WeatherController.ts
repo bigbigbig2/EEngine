@@ -471,6 +471,7 @@ export class WeatherController {
       precipitationEnabled: false,
       surfaceWeatherEnabled: false,
       lightningEnabled: false,
+      windSpeed: 0,
     });
     this.surfaceState = Object.freeze({
       wetness: 0,
@@ -933,7 +934,7 @@ export class WeatherController {
     if (this.foliageWind !== null && (ctrl.syncFoliageWind ?? true)) {
       const fDir = windPayload.direction ?? [Math.cos(windRad), Math.sin(windRad)];
       const fSpeed = clamp(windPayload.speedMetersPerSecond ?? windSpeed, 0, 100);
-      const fGust = clamp(windPayload.gustStrength ?? resolved.wind.gustStrength, 0, 4);
+      const fGust = fSpeed > 0 ? clamp(windPayload.gustStrength ?? resolved.wind.gustStrength, 0, 4) : 0;
       const foliageRec: Record<string, unknown> = {
         direction: fDir,
         speed: fSpeed,

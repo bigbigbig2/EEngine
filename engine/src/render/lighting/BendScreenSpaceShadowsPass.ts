@@ -343,49 +343,12 @@ export class BendScreenSpaceShadowsPass {
     return job;
   }
 
-  private ensurePipeline(): void {
+  private ensureReadyOrKickAsync(): boolean {
     if (this.pipeline && this.localPipeline && this.downsamplePipeline) {
-      return;
+      return true;
     }
-    this.ensureLayoutsAndBuffers();
-    if (!this.pipeline) {
-      const module = this.device.createShaderModule({
-        label: `BendSSS/compute-${this.outputFormat}`,
-        code: bendSssComputeWgsl(this.outputFormat)
-      });
-      this.pipeline = this.device.createComputePipeline({
-        label: `BendSSS/pipeline-${this.outputFormat}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.layout!] }),
-        compute: { module, entryPoint: "main" }
-      });
-    }
-    if (!this.localPipeline) {
-      const localModule = this.device.createShaderModule({
-        label: `BendSSS/local-compute-${this.outputFormat}`,
-        code: bendSssComputeWgsl(
-          this.outputFormat,
-          BEND_SSS_LOCAL_SAMPLE_COUNT,
-          BEND_SSS_LOCAL_FADE_OUT_SAMPLES,
-          "r32float"
-        )
-      });
-      this.localPipeline = this.device.createComputePipeline({
-        label: `BendSSS/local-pipeline-${this.outputFormat}`,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.localLayout!] }),
-        compute: { module: localModule, entryPoint: "main" }
-      });
-    }
-    if (!this.downsamplePipeline) {
-      const downsampleModule = this.device.createShaderModule({
-        label: "BendSSS/half-depth-downsample",
-        code: bendSssHalfDepthDownsampleWgsl()
-      });
-      this.downsamplePipeline = this.device.createComputePipeline({
-        label: "BendSSS/half-depth-pipeline",
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.downsampleLayout!] }),
-        compute: { module: downsampleModule, entryPoint: "main" }
-      });
-    }
+    void this.preparePipelines(PipelineCompilationPriority.Material).catch(() => undefined);
+    return false;
   }
 
   private ensureHalfDepthTexture(width: number, height: number): GPUTexture {
@@ -523,7 +486,9 @@ export class BendScreenSpaceShadowsPass {
         `BendScreenSpaceShadowsPass expects output format ${this.outputFormat}, got ${inputs.outputTexture.format}`
       );
     }
-    this.ensurePipeline();
+    if (!this.ensureReadyOrKickAsync()) {
+      return;
+    }
     const p: BendSssParameters = {
       ...DEFAULT_BEND_SSS_PARAMETERS,
       ...inputs.settings
@@ -554,7 +519,9 @@ export class BendScreenSpaceShadowsPass {
         `BendScreenSpaceShadowsPass expects local output format ${this.outputFormat}, got ${inputs.outputArrayTexture.format}`
       );
     }
-    this.ensurePipeline();
+    if (!this.ensureReadyOrKickAsync()) {
+      return;
+    }
     const depthView = inputs.depthTexture.createView({ aspect: "depth-only" });
     const count = Math.min(inputs.lights.length, BEND_SSS_MAX_LOCAL_LIGHTS);
     const near = Math.max(inputs.cameraNear, 0.005);

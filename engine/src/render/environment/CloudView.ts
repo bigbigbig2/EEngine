@@ -25,6 +25,11 @@ import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { deserialize_texture_image } from "../../texture/deserialize_texture_image.js";
 import { cloudEntries, cloudLayoutEntries, type CloudSelection } from "./CloudResources.js";
 import { CloudTemporal } from "./CloudTemporal.js";
+import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
 
 const STAGE_COMPUTE = 4;
 
@@ -514,9 +519,36 @@ export class CloudView {
   private noiseView: GPUTextureView | null = null;
   private stopped = false;
   private lastFence: Promise<unknown> = Promise.resolve();
+  private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
 
-  constructor(private readonly device: GPUDevice) {
-    this.temporal = new CloudTemporal(device);
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
+    this.temporal = new CloudTemporal(device, accounting);
+  }
+
+  private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
+    if (this.accounting !== undefined) {
+      this.handles.set(
+        resource,
+        this.accounting.created({ owner: "Cloud/View", category: "work-cache", kind, bytes, label: resource.label }, resource)
+      );
+    }
+  }
+
+  private ensureDummyHzb(): GPUTextureView {
+    if (this.dummyHzbView === null) {
+      this.dummyHzb = this.device.createTexture({
+        label: "Cloud/DummyHZB",
+        size: [1, 1],
+        format: "rg16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.track(this.dummyHzb, "texture", estimateTextureBytes({ format: "rg16float", width: 1, height: 1 }));
+      this.dummyHzbView = this.dummyHzb.createView();
+    }
+    return this.dummyHzbView;
   }
 
   get luminance(): GPUTexture {
@@ -649,13 +681,6 @@ export class CloudView {
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge",
     });
-    this.dummyHzb = this.device.createTexture({
-      label: "Cloud/DummyHZB",
-      size: [1, 1],
-      format: "rg16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING,
-    });
-    this.dummyHzbView = this.dummyHzb.createView();
   }
 
   private ensureNoise(): void {
@@ -668,6 +693,16 @@ export class CloudView {
       format: "r8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
+    this.track(
+      this.noise,
+      "texture",
+      estimateTextureBytes({
+        format: "r8unorm",
+        width: CLOUD_NOISE_SIZE,
+        height: CLOUD_NOISE_SIZE,
+        depthOrArrayLayers: CLOUD_NOISE_SLICES,
+      })
+    );
     this.noiseView = this.noise.createView({ dimension: "2d-array" });
     this.uploadNoise(cloudPlaceholderNoise());
     void loadCloudStbn().then(
@@ -733,19 +768,23 @@ export class CloudView {
 
     this.ensureNoise();
     this.temporal.allocate(w, h, PACKED_CAMERA_TYPE.size);
-    const makeRenderTex = (label: string) =>
-      this.device.createTexture({
+    const makeRenderTex = (label: string) => {
+      const tex = this.device.createTexture({
         label,
         size: [renderW, renderH],
         format: "rgba16float",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
       });
+      this.track(tex, "texture", estimateTextureBytes({ format: "rgba16float", width: renderW, height: renderH }));
+      return tex;
+    };
 
     const parameters = this.device.createBuffer({
       label: "Cloud/ViewParameters",
       size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.track(parameters, "buffer", 32);
     this.device.queue.writeBuffer(
       parameters,
       0,
@@ -786,8 +825,7 @@ export class CloudView {
       this.stopped ||
       !this.raymarchPipe ||
       !this.resolvePipe ||
-      !this.noiseView ||
-      !this.dummyHzbView
+      !this.noiseView
     ) {
       throw new Error("CloudView requires prepared live products");
     }
@@ -824,7 +862,7 @@ export class CloudView {
     const rayPipe = this.raymarchPipe.requirePrepared();
     const resPipe = this.resolvePipe.requirePrepared();
     const depthView = depth.createView();
-    const hzbView = hzb !== null ? hzb.createView() : this.dummyHzbView;
+    const hzbView = hzb !== null ? hzb.createView() : this.ensureDummyHzb();
     const curRadView = p.luminance.createView();
     const curDepView = p.transmission.createView();
 
@@ -898,6 +936,23 @@ export class CloudView {
     const n = this.noise;
     this.noise = null;
     this.noiseView = null;
+    const hzb = this.dummyHzb;
+    this.dummyHzb = null;
+    this.dummyHzbView = null;
+    const resources: (GPUBuffer | GPUTexture)[] = [
+      ...(p ? [p.luminance, p.transmission, p.parameters] : []),
+      ...(n ? [n] : []),
+      ...(hzb ? [hzb] : [])
+    ];
+    const retiredHandles: ResourceHandle[] = [];
+    for (const res of resources) {
+      const h = this.handles.get(res);
+      if (h !== undefined) {
+        this.handles.delete(res);
+        this.accounting?.setState(h, "retiring");
+        retiredHandles.push(h);
+      }
+    }
     const dispose = () => {
       if (p) {
         p.luminance.destroy();
@@ -905,6 +960,10 @@ export class CloudView {
         p.parameters.destroy();
       }
       n?.destroy();
+      hzb?.destroy();
+      for (const h of retiredHandles) {
+        this.accounting?.destroyed(h);
+      }
     };
     void done.then(dispose, dispose);
   }
@@ -912,8 +971,5 @@ export class CloudView {
   destroy(): void {
     this.stopped = true;
     this.release(this.lastFence);
-    this.dummyHzb?.destroy();
-    this.dummyHzb = null;
-    this.dummyHzbView = null;
   }
 }

@@ -32,6 +32,10 @@ import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
+import {
+  PipelineCompilationPriority,
+  PipelineCompilationQueue
+} from "../../gpu/PipelineCompilationQueue.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import { VSM_LOCAL_ALLOCATE_WGSL } from "../../shaders/vsm/vsm_local_allocate.js";
 import { VSM_LOCAL_DEMAND_WGSL } from "../../shaders/vsm/vsm_local_demand.js";
@@ -160,7 +164,10 @@ export class LocalVsmPass {
   private clearAtlasPipeline?: PreparedRenderPipeline;
   private rasterBackPipeline?: PreparedRenderPipeline;
   private rasterNonePipeline?: PreparedRenderPipeline;
-  private readonly maskedPipelines = new Map<string, { readonly pipeline: GPURenderPipeline; readonly frameInputsBuffer: GPUBuffer }>();
+  private readonly maskedPipelines = new Map<
+    string,
+    { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer }
+  >();
   private maskedPublication: object | null = null;
 
   private readonly geometryStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
@@ -820,22 +827,44 @@ export class LocalVsmPass {
               visibility: GPUShaderStage.FRAGMENT
             }))
           });
-          const pipeline = this.device.createRenderPipeline({
-            label: `LocalVSM/raster_masked_${classIdx}`,
-            layout: this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout, g2Layout] }),
-            vertex: { module: mod, entryPoint: "vs" },
-            fragment: { module: mod, entryPoint: "fs", targets: [] },
-            primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-            depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
-          });
           const frameInputsBuffer = this.device.createBuffer({
             label: `LocalVSM/masked_frame_inputs_${classIdx}`,
             size: Math.max(16, route.frameInputs.byteLength),
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
           });
           this.device.queue.writeBuffer(frameInputsBuffer, 0, route.frameInputs);
-          cached = { pipeline, frameInputsBuffer };
-          this.maskedPipelines.set(key, cached);
+          const entry: { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer } = {
+            pipeline: null,
+            frameInputsBuffer
+          };
+          this.maskedPipelines.set(key, entry);
+          // Card D3: compile masked LocalVSM PSO asynchronously (0 sync compiles in main loop).
+          void PipelineCompilationQueue.forDevice(this.device)
+            .run(
+              () =>
+                this.device.createRenderPipelineAsync({
+                  label: `LocalVSM/raster_masked_${classIdx}`,
+                  layout: this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout, g2Layout] }),
+                  vertex: { module: mod, entryPoint: "vs" },
+                  fragment: { module: mod, entryPoint: "fs", targets: [] },
+                  primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+                  depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
+                }),
+              `LocalVSM/raster_masked_${classIdx}`,
+              PipelineCompilationPriority.Normal
+            )
+            .then(
+              (pipeline) => {
+                if (this.maskedPipelines.get(key) === entry) {
+                  entry.pipeline = pipeline;
+                }
+              },
+              () => undefined
+            );
+          cached = entry;
+        }
+        if (cached.pipeline === null) {
+          continue;
         }
         const g0 = this.bindGroups.create(this.device, {
           label: `LocalVSM/masked_${classIdx}_g0`,

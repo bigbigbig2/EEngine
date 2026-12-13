@@ -2,6 +2,10 @@ import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccou
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import {
+  PipelineCompilationPriority,
+  PipelineCompilationQueue
+} from "../../gpu/PipelineCompilationQueue.js";
 import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../environment/PhysicalEnvironmentState.js";
 import { foliageWeatherLayoutEntry, FOLIAGE_WEATHER_UNIFORM_BINDING } from "../../shaders/foliage/foliage_weather.js";
 import {
@@ -81,7 +85,8 @@ export interface ImpostorRenderInputs {
 }
 
 interface ShadePipelineVariant {
-  readonly pipeline: GPUComputePipeline;
+  pipeline?: GPUComputePipeline;
+  ready?: Promise<void>;
   readonly group0Layout: GPUBindGroupLayout;
   readonly group1Layout: GPUBindGroupLayout;
   readonly group2Layout: GPUBindGroupLayout;
@@ -104,6 +109,8 @@ export class OctahedralImpostorPass {
   // Scope 330: indirect prepare + hysteresis bitmap stamp
   private prepareUbo: GPUBuffer | undefined;
   private prepareLayout: GPUBindGroupLayout | undefined;
+  private prepareQueued = false;
+  private prepareReady: Promise<void> | undefined;
   private writeArgsPipe: GPUComputePipeline | undefined;
   private stampBitmapPipe: GPUComputePipeline | undefined;
 
@@ -113,6 +120,8 @@ export class OctahedralImpostorPass {
   private readonly viewCpu = new Float32Array(IMPOSTOR_VIEW_UNIFORM_BYTES / 4);
   private visGroup0Layout: GPUBindGroupLayout | undefined;
   private visGroup1Layout: GPUBindGroupLayout | undefined;
+  private visQueued = false;
+  private visReady: Promise<void> | undefined;
   private visPipeline: GPURenderPipeline | undefined;
 
   // Scope 331: 1x deferred compute shade variants
@@ -123,6 +132,8 @@ export class OctahedralImpostorPass {
   private shadowPairsBuf: GPUBuffer | undefined;
   private shadowIndirectBuf: GPUBuffer | undefined;
   private shadowCullLayout: GPUBindGroupLayout | undefined;
+  private shadowQueued = false;
+  private shadowReady: Promise<void> | undefined;
   private shadowCullPipe: GPUComputePipeline | undefined;
   private shadowClampPipe: GPUComputePipeline | undefined;
   private shadowRasterG0Layout: GPUBindGroupLayout | undefined;
@@ -135,11 +146,44 @@ export class OctahedralImpostorPass {
     private readonly accounting?: ResourceAccounting
   ) {}
 
+  async preparePipelines(options: {
+    readonly vsmFilter: VsmFilterMode | null;
+    readonly temporal: boolean;
+    readonly physicalSun: boolean;
+    readonly hasLights: boolean;
+    readonly surfaceWeather: boolean;
+    readonly shadows?: boolean;
+  }): Promise<void> {
+    if (this.destroyed) return;
+    this.ensurePrepareResources();
+    this.ensureVisibilityResources();
+    const shade = this.getOrCreateShadeVariant(
+      options.vsmFilter,
+      options.temporal,
+      options.physicalSun,
+      options.hasLights,
+      options.surfaceWeather
+    );
+    const jobs: Promise<void>[] = [];
+    if (this.prepareReady) jobs.push(this.prepareReady);
+    if (this.visReady) jobs.push(this.visReady);
+    if (shade.ready) jobs.push(shade.ready);
+    if (options.shadows) {
+      this.ensureVsmShadowResources();
+      if (this.shadowReady) jobs.push(this.shadowReady);
+    }
+    await Promise.all(jobs);
+  }
+
   encodePrepareIndirect(encoder: GPUCommandEncoder, inputs: ImpostorPrepareIndirectInputs): void {
     if (this.destroyed) {
       throw new Error("OctahedralImpostorPass is destroyed");
     }
     this.ensurePrepareResources();
+    encoder.clearBuffer(inputs.nextBitmap, 0, inputs.bitmapWords * 4);
+    if (!this.writeArgsPipe || !this.stampBitmapPipe) {
+      return;
+    }
     const prepData = new Uint32Array([
       inputs.maxInstances >>> 0,
       inputs.bitmapWords >>> 0,
@@ -147,7 +191,6 @@ export class OctahedralImpostorPass {
       0
     ]);
     this.device.queue.writeBuffer(this.prepareUbo!, 0, prepData);
-    encoder.clearBuffer(inputs.nextBitmap, 0, inputs.bitmapWords * 4);
 
     const bg = this.device.createBindGroup({
       label: "OctahedralImpostorPass/prepareBg",
@@ -194,6 +237,9 @@ export class OctahedralImpostorPass {
       inputs.hasLights,
       surfaceWeather
     );
+    if (!this.visPipeline || !variant.pipeline) {
+      return;
+    }
 
     // Pack 432-byte ImpostorViewUniform (6 mat4x4f + 3 vec4f).
     const f = this.viewCpu;
@@ -377,6 +423,9 @@ export class OctahedralImpostorPass {
         { binding: 7, resource: { buffer: this.shadowIndirectBuf! } }
       ]
     });
+    if (!this.shadowCullPipe || !this.shadowClampPipe || !this.shadowRasterPipe) {
+      return;
+    }
 
     const cullGroups = Math.min(65535, Math.max(1, Math.ceil(inputs.instanceCount / 64)));
     const cullPass = beginNativeComputePass(encoder, SCOPE_IMPOSTOR_PREPARE, {
@@ -472,7 +521,8 @@ export class OctahedralImpostorPass {
   }
 
   private ensurePrepareResources(): void {
-    if (this.writeArgsPipe !== undefined) return;
+    if (this.prepareQueued) return;
+    this.prepareQueued = true;
     this.prepareUbo = this.device.createBuffer({
       label: "OctahedralImpostorPass/prepareUbo",
       size: 16,
@@ -507,20 +557,42 @@ export class OctahedralImpostorPass {
       label: "OctahedralImpostorPass/prepareShader",
       code: IMPOSTOR_PREPARE_INDIRECT_WGSL
     });
-    this.writeArgsPipe = this.device.createComputePipeline({
-      label: "OctahedralImpostorPass/writeArgs",
-      layout,
-      compute: { module: mod, entryPoint: "write_args" }
-    });
-    this.stampBitmapPipe = this.device.createComputePipeline({
-      label: "OctahedralImpostorPass/stampBitmap",
-      layout,
-      compute: { module: mod, entryPoint: "stamp_bitmap" }
-    });
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const writeArgsJob = queue
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "OctahedralImpostorPass/writeArgs",
+            layout,
+            compute: { module: mod, entryPoint: "write_args" }
+          }),
+        "OctahedralImpostorPass/writeArgs",
+        PipelineCompilationPriority.Material
+      )
+      .then((p) => {
+        if (!this.destroyed) this.writeArgsPipe = p;
+      });
+    const stampBitmapJob = queue
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "OctahedralImpostorPass/stampBitmap",
+            layout,
+            compute: { module: mod, entryPoint: "stamp_bitmap" }
+          }),
+        "OctahedralImpostorPass/stampBitmap",
+        PipelineCompilationPriority.Material
+      )
+      .then((p) => {
+        if (!this.destroyed) this.stampBitmapPipe = p;
+      });
+    this.prepareReady = Promise.all([writeArgsJob, stampBitmapJob]).then(() => undefined);
+    void this.prepareReady.catch(() => undefined);
   }
 
   private ensureVisibilityResources(): void {
-    if (this.visPipeline !== undefined) return;
+    if (this.visQueued) return;
+    this.visQueued = true;
     // 6-triangle fan for the 8-vertex circumscribed regular octagon (36 bytes, 4-byte aligned).
     const indices = new Uint16Array([
       0, 1, 2,
@@ -594,22 +666,32 @@ export class OctahedralImpostorPass {
       label: "OctahedralImpostorPass/visShader",
       code: IMPOSTOR_VISIBILITY_RASTER_WGSL
     });
-    this.visPipeline = this.device.createRenderPipeline({
-      label: "OctahedralImpostorPass/visPipe",
-      layout: visLayout,
-      vertex: { module: visMod, entryPoint: "vs_impostor_vis" },
-      fragment: {
-        module: visMod,
-        entryPoint: "fs_impostor_vis",
-        targets: [{ format: "r32uint" }]
-      },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: {
-        format: "depth32float",
-        depthWriteEnabled: true,
-        depthCompare: "greater"
-      }
-    });
+    this.visReady = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        () =>
+          this.device.createRenderPipelineAsync({
+            label: "OctahedralImpostorPass/visPipe",
+            layout: visLayout,
+            vertex: { module: visMod, entryPoint: "vs_impostor_vis" },
+            fragment: {
+              module: visMod,
+              entryPoint: "fs_impostor_vis",
+              targets: [{ format: "r32uint" }]
+            },
+            primitive: { topology: "triangle-list", cullMode: "none" },
+            depthStencil: {
+              format: "depth32float",
+              depthWriteEnabled: true,
+              depthCompare: "greater"
+            }
+          }),
+        "OctahedralImpostorPass/visPipe",
+        PipelineCompilationPriority.Material
+      )
+      .then((p) => {
+        if (!this.destroyed) this.visPipeline = p;
+      });
+    void this.visReady.catch(() => undefined);
   }
 
   private getOrCreateShadeVariant(
@@ -699,27 +781,38 @@ export class OctahedralImpostorPass {
       label: `OctahedralImpostorPass/shadeShader-${key}`,
       code
     });
-    const pipeline = this.device.createComputePipeline({
-      label: `OctahedralImpostorPass/shadePipe-${key}`,
-      layout,
-      compute: { module: mod, entryPoint: "cs_impostor_shade" }
-    });
-
     const variant: ShadePipelineVariant = {
-      pipeline,
       group0Layout,
       group1Layout,
       group2Layout,
       requiredLightingBindings
     };
     this.shadeVariants.set(key, variant);
+    variant.ready = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: `OctahedralImpostorPass/shadePipe-${key}`,
+            layout,
+            compute: { module: mod, entryPoint: "cs_impostor_shade" }
+          }),
+        `OctahedralImpostorPass/shadePipe-${key}`,
+        PipelineCompilationPriority.Material
+      )
+      .then((pipeline) => {
+        if (!this.destroyed && this.shadeVariants.get(key) === variant) {
+          variant.pipeline = pipeline;
+        }
+      });
+    void variant.ready.catch(() => undefined);
     return variant;
   }
 
   private ensureVsmShadowResources(): void {
-    if (this.shadowRasterPipe !== undefined) {
+    if (this.shadowQueued) {
       return;
     }
+    this.shadowQueued = true;
     this.shadowCfgUbo = this.device.createBuffer({
       label: "OctahedralImpostorPass/vsmShadowCfg",
       size: 32,
@@ -778,16 +871,35 @@ export class OctahedralImpostorPass {
       label: "OctahedralImpostorPass/vsmShadowCullShader",
       code: IMPOSTOR_VSM_SHADOW_CULL_WGSL
     });
-    this.shadowCullPipe = this.device.createComputePipeline({
-      label: "OctahedralImpostorPass/vsmShadowCullPipe",
-      layout: cullPipeLayout,
-      compute: { module: cullMod, entryPoint: "cull_shadow_pairs" }
-    });
-    this.shadowClampPipe = this.device.createComputePipeline({
-      label: "OctahedralImpostorPass/vsmShadowClampPipe",
-      layout: cullPipeLayout,
-      compute: { module: cullMod, entryPoint: "clamp_shadow_args" }
-    });
+    const shadowQueue = PipelineCompilationQueue.forDevice(this.device);
+    const cullJob = shadowQueue
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "OctahedralImpostorPass/vsmShadowCullPipe",
+            layout: cullPipeLayout,
+            compute: { module: cullMod, entryPoint: "cull_shadow_pairs" }
+          }),
+        "OctahedralImpostorPass/vsmShadowCullPipe",
+        PipelineCompilationPriority.Material
+      )
+      .then((p) => {
+        if (!this.destroyed) this.shadowCullPipe = p;
+      });
+    const clampJob = shadowQueue
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "OctahedralImpostorPass/vsmShadowClampPipe",
+            layout: cullPipeLayout,
+            compute: { module: cullMod, entryPoint: "clamp_shadow_args" }
+          }),
+        "OctahedralImpostorPass/vsmShadowClampPipe",
+        PipelineCompilationPriority.Material
+      )
+      .then((p) => {
+        if (!this.destroyed) this.shadowClampPipe = p;
+      });
 
     const V = GPUShaderStage.VERTEX;
     const F = GPUShaderStage.FRAGMENT;
@@ -819,17 +931,28 @@ export class OctahedralImpostorPass {
       label: "OctahedralImpostorPass/vsmShadowRasterShader",
       code: IMPOSTOR_VSM_SHADOW_RASTER_WGSL
     });
-    this.shadowRasterPipe = this.device.createRenderPipeline({
-      label: "OctahedralImpostorPass/vsmShadowRasterPipe",
-      layout: rasterPipeLayout,
-      vertex: { module: rasterMod, entryPoint: "vs_impostor_vsm" },
-      fragment: { module: rasterMod, entryPoint: "fs_impostor_vsm", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: {
-        format: "depth32float",
-        depthWriteEnabled: true,
-        depthCompare: "greater"
-      }
-    });
+    const rasterJob = shadowQueue
+      .run(
+        () =>
+          this.device.createRenderPipelineAsync({
+            label: "OctahedralImpostorPass/vsmShadowRasterPipe",
+            layout: rasterPipeLayout,
+            vertex: { module: rasterMod, entryPoint: "vs_impostor_vsm" },
+            fragment: { module: rasterMod, entryPoint: "fs_impostor_vsm", targets: [] },
+            primitive: { topology: "triangle-list", cullMode: "none" },
+            depthStencil: {
+              format: "depth32float",
+              depthWriteEnabled: true,
+              depthCompare: "greater"
+            }
+          }),
+        "OctahedralImpostorPass/vsmShadowRasterPipe",
+        PipelineCompilationPriority.Material
+      )
+      .then((p) => {
+        if (!this.destroyed) this.shadowRasterPipe = p;
+      });
+    this.shadowReady = Promise.all([cullJob, clampJob, rasterJob]).then(() => undefined);
+    void this.shadowReady.catch(() => undefined);
   }
 }

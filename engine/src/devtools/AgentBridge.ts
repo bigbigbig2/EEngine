@@ -2772,25 +2772,36 @@ export class EngineAgentBridge {
       own.count += row.liveCount;
       byOwner.set(row.owner, own);
     }
-    const topOwners = [...byOwner.entries()]
+    const allOwners = [...byOwner.entries()]
       .map(([owner, v]) => ({
         owner,
         bytes: v.logicalBytes + v.estimatedBytes,
         miB: roundNum((v.logicalBytes + v.estimatedBytes) / 1048576, 3),
         count: v.count
       }))
-      .sort((a, b) => b.bytes - a.bytes)
-      .slice(0, 20);
+      .sort((a, b) => b.bytes - a.bytes);
+    const topOwners = allOwners.slice(0, 20);
     const liveCount = snap.resources.reduce((acc, row) => acc + row.liveCount, 0);
     const retiredCount = snap.resources.reduce((acc, row) => acc + row.retiredCount, 0);
     return {
       revision: snap.revision,
+      totalBytes: snap.totalBytes,
+      totalMiB: roundNum(snap.totalBytes / 1048576, 3),
+      peakBytes: snap.peakBytes,
+      peakMiB: roundNum(snap.peakBytes / 1048576, 3),
       liveBytes: snap.liveBytes,
       liveMiB: roundNum(snap.liveBytes / 1048576, 3),
+      livePeakBytes: snap.livePeakBytes,
+      livePeakMiB: roundNum(snap.livePeakBytes / 1048576, 3),
       retiredBytes: snap.retiredBytes,
       retiredMiB: roundNum(snap.retiredBytes / 1048576, 3),
+      retiredPeakBytes: snap.retiredPeakBytes,
+      retiredPeakMiB: roundNum(snap.retiredPeakBytes / 1048576, 3),
+      uniquePhysicalCount: snap.uniquePhysicalCount,
       liveCount,
       retiredCount,
+      byState: snap.byState,
+      vramGovernor: renderer.graphics.vram_governor.evidence(),
       byCategory: Object.fromEntries(
         [...byCategory.entries()].map(([k, v]) => [
           k,
@@ -2801,6 +2812,7 @@ export class EngineAgentBridge {
           }
         ])
       ),
+      byOwner: allOwners,
       topOwners
     };
   }
@@ -2830,6 +2842,31 @@ export class EngineAgentBridge {
     }
     if (typeof args.bloom === "boolean") {
       renderer.bloom_enabled = args.bloom;
+    }
+    if (typeof args.clouds === "boolean" && this.scene) {
+      this.scene.physical_environment.weather.configure({ enabled: args.clouds });
+      if (this.scene.weather.enabled) {
+        this.scene.weather.configure({ cloudsEnabled: args.clouds });
+      }
+    }
+    if (typeof args.precipitation === "boolean" && this.scene) {
+      if (args.precipitation) {
+        if (!this.scene.weather.enabled) {
+          this.scene.weather.enable("lightRain");
+        }
+        this.scene.weather.configure({ precipitationEnabled: true });
+      } else if (this.scene.weather.enabled) {
+        this.scene.weather.configure({ precipitationEnabled: false, lightningEnabled: false });
+      }
+    }
+    if (typeof args.weather === "boolean" && this.scene) {
+      if (args.weather) {
+        this.scene.weather.enable("lightRain");
+      } else {
+        this.scene.weather.disableWeatherEffects();
+        this.scene.weather.disable();
+        this.scene.wind.configure({ speed: 0, gust: 0 });
+      }
     }
     if (typeof args.quality === "string") {
       renderer.setQualityPreset(args.quality as "quality" | "balanced" | "performance");
@@ -2879,6 +2916,11 @@ export class EngineAgentBridge {
       gi: renderer.globalIlluminationSettings.enabled,
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
+      clouds: this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false,
+      precipitation: this.scene
+        ? this.scene.weather.enabled && this.scene.weather.snapshot().controls.precipitationEnabled
+        : false,
+      weather: this.scene ? this.scene.weather.enabled : false,
       temporal: renderer.fsr3_enabled,
       quality: renderer.quality_preset ?? null,
       renderScale: roundNum(renderer.internal_resolution_scale, 4),

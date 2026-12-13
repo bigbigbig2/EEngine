@@ -99,7 +99,14 @@ export class FrameCoordinator {
   private failedCompletionCount = 0;
   private peakInFlight = 0;
 
-  private readonly transientOverlapBudget = 256 * 1024 ** 2;
+  private transientOverlapBudget = 256 * 1024 ** 2;
+  /** Adjust transient overlap budget (used by GpuVramGovernor under 4 GiB pressure). */
+  setTransientOverlapBudget(bytes: number): void {
+    if (!Number.isFinite(bytes) || bytes < 32 * 1024 ** 2) {
+      throw new RangeError("transientOverlapBudget must be >= 32 MiB");
+    }
+    this.transientOverlapBudget = Math.floor(bytes);
+  }
   /** Bounded desktop admission policy; changing it never releases resources. */
   get maxFramesInFlight(): number {
     return FRAME_ADMISSION_LIMITS[this.profile];

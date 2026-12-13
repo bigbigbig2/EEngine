@@ -1,7 +1,7 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import { VSM_MAX_CLIP_LEVELS, VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -15,6 +15,8 @@ import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import {
   packVsmDirtyPageBudgets,
   resolveVsmCasterComplexityPageBudget,
+  resolveVsmTriangleIncidenceBudget,
+  VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE,
   type VsmFoliageWpoFrame
 } from "../../shaders/vsm/vsm_foliage_wpo.js";
 
@@ -92,6 +94,15 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
   for (let level = 0; level < profile.clipLevels; level++) {
     floats.set(input.frame.clipOriginExtent[level]!, 12 + level * 4);
   }
+  const budgetWordOffset = 12 + VSM_MAX_CLIP_LEVELS * 4;
+  const maxTriIncidences = resolveVsmTriangleIncidenceBudget(
+    input.resources.profile,
+    input.frame.settings?.adaptiveDirtyPageBudget ?? true
+  );
+  new Uint32Array(data).set(
+    [maxTriIncidences >>> 0, VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE >>> 0, 0, 0],
+    budgetWordOffset
+  );
   return data;
 }
 
@@ -219,6 +230,7 @@ export class VsmAllocatePagesPass {
       bind(8, "overflowCounters");
       bind(11, "descriptorMutations");
       bind(12, "demandIndirect");
+      bind(13, "rasterStatus");
     }
     const group = this.device.createBindGroup({
       label: `VSM/${name}`,
@@ -252,7 +264,8 @@ export class VsmAllocatePagesPass {
       "admissionStatistics",
       "descriptorMutations",
       "allocation",
-      "overflowCounters"
+      "overflowCounters",
+      "rasterStatus"
     ];
     const handles = new Map<VsmBufferKey, ResourceId>();
     for (const key of keys) {
@@ -313,7 +326,11 @@ export class VsmAllocatePagesPass {
     produce.read(input.priority);
     const published = new Map<VsmBufferKey, ResourceId>();
     for (const [key, handle] of handles) {
-      published.set(key, produce.write(handle));
+      if (key === "rasterStatus") {
+        produce.read(handle);
+      } else {
+        published.set(key, produce.write(handle));
+      }
     }
     const contentVersion = produce.write(input.contentVersion);
     produce.make_side_effect();

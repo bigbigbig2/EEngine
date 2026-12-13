@@ -3622,11 +3622,8 @@ export function opaqueDeferredEnvGiWgsl(
 ): string {
   const gi = profile.globalIllumination;
   const reflections = profile.reflections !== "off";
-  const allowCoat = profile.hasCoat !== false;
-  const allowTranslucency = profile.hasTranslucency !== false;
   const allowAmbientFill = profile.ambientFill !== false;
   const hasDebugView = profile.debugView === true;
-  const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
   const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
@@ -3641,7 +3638,9 @@ export function opaqueDeferredEnvGiWgsl(
   const T = (wgsl: string): string => (terms ? wgsl : "");
 
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+override HAS_COAT: bool = true;
+override HAS_TRANSLUCENCY: bool = true;
+${reflections ? "override HAS_COAT_SSSR: bool = false;\n" : ""}${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
 const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
 const HALF_GI_DECODE_SCALE: f32 = 1.0 / 256.0;
@@ -3866,9 +3865,7 @@ fn deferred_sample_reflection(
     return accum / wsum;
   }
   return vec4f(0.0);
-}${
-      hasCoatSssr
-        ? `
+}
 
 fn deferred_sample_coat_base_lds(
   local_xy: vec2u,
@@ -3908,8 +3905,6 @@ fn deferred_sample_coat_base_lds(
   }
   return coat_gather;
 }`
-        : ""
-    }`
     : ""
 }
 @group(0) @binding(7) var local_direct_in: texture_2d<f32>;
@@ -4148,8 +4143,8 @@ fn main(
   let mat_roughness = deferred_decode_roughness(f0_r.a);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3));
-  let has_coat = ${allowCoat ? `(flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && has_ext` : "false"};
-  let has_translucent = ${allowTranslucency ? `(flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext` : "false"};
+  let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && has_ext;
+  let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;
   let lighting_mode = shading_view.lighting_mode;
 
   // Compact AO unpack (1 VGPR for scalar/off, 2 VGPRs for directional with oct16 packed bent_normal).
@@ -4257,9 +4252,7 @@ fn main(
         if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
           canopy_sun = unpack4x8unorm(rt3_s.w).z;
         }
-        ${
-          allowCoat
-            ? `if (has_coat) {
+        if (HAS_COAT && has_coat) {
           let ext_w = unpack4x8unorm(rt3_s.w);
           let cf = ext_w.x;
           let cr = deferred_decode_roughness(ext_w.y);
@@ -4274,12 +4267,8 @@ fn main(
           let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
           coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
           base_atten_sun = 1.0 - c_fres;
-        }`
-            : ""
         }
-        ${
-          allowTranslucency
-            ? `if (has_translucent) {
+        if (HAS_TRANSLUCENCY && has_translucent) {
           let trans = unpack4x8unorm(rt3_s.z);
           sub_tint = trans.rgb * trans.a;
           has_sub = trans.a > 0.0 && any(sub_tint > vec3f(0.0));
@@ -4297,8 +4286,6 @@ fn main(
             let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
             sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
           }
-        }`
-            : ""
         }
       }
       if (no_l != 0.0 || (has_sub && sub_val != 0.0) || (has_coat && coat_no_l != 0.0 && coat_brdf != 0.0)) {
@@ -4516,13 +4503,9 @@ fn main(
     let diff_f0 = select(min(mat_f0, vec3f(0.04)), mat_f0, (settings.source_payload.x & 32u) != 0u);
     diffuse *= environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg_p2, diff_f0));
 
-    ${
-      allowCoat || allowTranslucency
-        ? `if (has_coat || has_translucent) {
+    if ((HAS_COAT || HAS_TRANSLUCENCY) && (has_coat || has_translucent)) {
       let rt3_p2 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-      ${
-        allowCoat
-          ? `if (has_coat) {
+      if (HAS_COAT && has_coat) {
         let ext_w = unpack4x8unorm(rt3_p2.w);
         let coat_factor = ext_w.x;
         let coat_roughness = deferred_decode_roughness(ext_w.y);
@@ -4579,12 +4562,8 @@ fn main(
         coat_rad_packed = deferred_pack_rgb9e5(coat_rad);`
             : `coat_rad_packed = deferred_pack_rgb9e5(sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness));`
         }
-      }`
-          : ""
       }
-      ${
-        allowTranslucency
-          ? `if (has_translucent) {
+      if (HAS_TRANSLUCENCY && has_translucent) {
         let trans = unpack4x8unorm(rt3_p2.z);
         if (trans.a > 0.0) {
           let sub_thick = select(unpack4x8unorm(rt3_p2.w).w, unpack4x8unorm(rt3_p2.y).x, !has_coat);
@@ -4606,11 +4585,7 @@ fn main(
           let sss_attenuation = (1.0 - saturate(sub_thick)) * (0.5 * RECIPROCAL_PI);
           diffuse += trans.rgb * trans.a * (back_irradiance + view_dependent) * sss_attenuation * mat_occ;
         }
-      }`
-          : ""
       }
-    }`
-        : ""
     }
     if (lighting_mode == 2u) {
       direct = diffuse * base_attenuation;${T(" t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_sun_diff = vec3f(0.0); t_local = vec3f(0.0); t_local_diff = vec3f(0.0); t_diff = direct;")}
@@ -4631,23 +4606,19 @@ fn main(
     var af_coat_n = normal;
     var af_coat_r = 0.04;
     var p3_coat_factor = 0.0;
-    ${
-      allowCoat
-        ? `if (has_coat) {
+    if (HAS_COAT && has_coat) {
       let rt3_p3 = textureLoad(deferred_rt3, vec2i(pixel), 0);
       let cw_p3 = unpack4x8unorm(rt3_p3.w).xy;
       p3_coat_factor = cw_p3.x;
       af_coat_r = deferred_decode_roughness(cw_p3.y);
       af_coat_n = deferred_unpack_coat_normal(rt3_p3.y, has_translucent);
-    }`
-        : ""
     }
     ${
       reflections
         ? `if (lighting_mode != 2u && deferred_refl.settings.y > 0.0) {
       let max_alpha = deferred_refl.settings.x;
       let refl_strength = deferred_refl.settings.y;
-      let allow_coat = ${hasCoatSssr ? "(deferred_refl.layout_info.x & 1u) != 0u" : "false"};
+      let allow_coat = HAS_COAT_SSSR && ((deferred_refl.layout_info.x & 1u) != 0u);
       let base_alpha = mat_roughness * mat_roughness;
       let coat_alpha = af_coat_r * af_coat_r;
       let select_coat = allow_coat && has_coat && p3_coat_factor > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
@@ -4665,9 +4636,7 @@ fn main(
         let keep = 1.0 - eff_conf;
         if (select_coat) {
           coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);
-          ${
-            hasCoatSssr
-              ? `if ((settings.source_payload.x & 64u) == 0u && lighting_mode != 7u && mat_roughness < 0.72) {
+          if (HAS_COAT_SSSR && (settings.source_payload.x & 64u) == 0u && lighting_mode != 7u && mat_roughness < 0.72) {
             let coalign = saturate((dot(normal, af_coat_n) - 0.82) * (1.0 / 0.14));
             let base_coat_w = (1.0 - smoothstep(0.36, 0.72, mat_roughness)) * refl_strength * coalign;
             if (base_coat_w > 1.0e-3) {
@@ -4676,8 +4645,6 @@ fn main(
               let base_keep = 1.0 - saturate(base_gather.a) * base_coat_w;
               radiance = radiance * base_keep + base_refl_709 * base_coat_w;
             }
-          }`
-              : ""
           }
         } else {
           radiance = radiance * keep + refl_709 * route_w;
@@ -4701,7 +4668,7 @@ fn main(
     // instead of bent-normal sky-cone clipping so off-bent-normal reflections on curved metals stay unbiased.
     ${directionalAo && !gi ? "let bent_p3 = deferred_oct_decode(unpack2x16snorm(bent_packed));" : ""}
     var base_specular_ao = 1.0;
-    let sao_iters = select(1u, 2u, ${allowCoat ? "has_coat" : "false"});
+    let sao_iters = select(1u, 2u, HAS_COAT && has_coat);
     for (var sao_i = 0u; sao_i < sao_iters; sao_i++) {
       let sao_n = select(af_coat_n, normal, sao_i == 0u);
       let sao_r = select(af_coat_r, mat_roughness, sao_i == 0u);

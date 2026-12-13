@@ -978,39 +978,31 @@ export class PrecipitationPass {
 
     const handles: ResourceHandle[] = [];
     if (this.accounting) {
-      handles.push(
-        this.accounting.created(
-          {
-            owner: "Precipitation/particles",
-            kind: "buffer",
-            category: "work-cache",
-            bytes: spec.particleBufferBytes + SPLASHES_BUFFER_BYTES,
-          },
-          particlesBuffer
-        ),
-        this.accounting.created(
-          {
-            owner: "Precipitation/visibleIndices",
-            kind: "buffer",
-            category: "work-cache",
-            bytes:
-              spec.indexBufferBytes +
-              PRECIPITATION_COUNTERS_BYTES +
-              SPLASH_INDICES_BUFFER_BYTES +
-              PRECIPITATION_SPLASH_CTRL_BYTES,
-          },
-          visibleIndicesBuffer
-        ),
-        this.accounting.created(
-          {
-            owner: "Precipitation/opticalAtlas",
-            kind: "texture",
-            category: "work-cache",
-            bytes: ATLAS_TEX_BYTES,
-          },
-          opticalAtlasTex
-        )
-      );
+      const addBuf = (owner: string, buf: GPUBuffer, size: number) => {
+        handles.push(
+          this.accounting!.created({ owner, kind: "buffer", category: "work-cache", bytes: size, label: buf.label }, buf)
+        );
+      };
+      const addTex = (owner: string, tex: GPUTexture, size: number) => {
+        handles.push(
+          this.accounting!.created({ owner, kind: "texture", category: "work-cache", bytes: size, label: tex.label }, tex)
+        );
+      };
+      addBuf("Precipitation/particles", particlesBuffer, spec.particleBufferBytes);
+      addBuf("Precipitation/visibleIndices", visibleIndicesBuffer, spec.indexBufferBytes);
+      addBuf("Precipitation/counters", countersBuffer, PRECIPITATION_COUNTERS_BYTES);
+      addBuf("Precipitation/splashes", splashesBuffer, SPLASHES_BUFFER_BYTES);
+      addBuf("Precipitation/visibleSplashIndices", visibleSplashIndicesBuffer, SPLASH_INDICES_BUFFER_BYTES);
+      addBuf("Precipitation/splashCtrl", splashCtrlBuffer, PRECIPITATION_SPLASH_CTRL_BYTES);
+      addBuf("Precipitation/simUniform", simUniformBuffer, PRECIPITATION_SIM_UNIFORM_BYTES);
+      addBuf("Precipitation/renderUniform", renderUniformBuffer, PRECIPITATION_RENDER_UNIFORM_BYTES);
+      addTex("Precipitation/opticalAtlas", opticalAtlasTex, ATLAS_TEX_BYTES);
+      addTex("Precipitation/fallbackOcclusion", fallbackOcclusionTex, 4);
+      addBuf("Precipitation/fallbackSurfaceWeather", fallbackSurfaceWeatherBuffer, SURFACE_WEATHER_UNIFORM_BYTES);
+      addBuf("Precipitation/fallbackWind", fallbackWindBuffer, GLOBAL_WIND_UNIFORM_BYTES);
+      addTex("Precipitation/fallbackGust", fallbackGustTex, 8);
+      addBuf("Precipitation/fallbackCloudParams", fallbackCloudParamsBuffer, CLOUD_PARAMETERS_BYTES);
+      addTex("Precipitation/fallbackCloudBsm", fallbackCloudBsmTex, 16);
     }
 
     this.pool = {

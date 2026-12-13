@@ -4,6 +4,11 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import {
+  estimateTextureBytes,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { BloomSettings } from "../post/PostProcessSettings.js";
 
@@ -643,8 +648,12 @@ export class BloomPass {
   private readonly lensFlareF32 = new Float32Array(this.lensFlareScratch);
   private lensFlareSettings: Readonly<LensFlareSettings> = DEFAULT_LENS_FLARE_SETTINGS;
   private readonly bindGroups = new GpuBindGroupCache();
+  private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.sampler = device.createSampler({
       label: "Bloom/linear clamp",
       minFilter: "linear",
@@ -836,6 +845,40 @@ export class BloomPass {
     ]);
   }
 
+  private track(resource: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number): void {
+    if (this.accounting !== undefined) {
+      this.handles.set(
+        resource,
+        this.accounting.created({ owner: "Bloom", category: "resident", kind, bytes, label: resource.label }, resource)
+      );
+    }
+  }
+
+  private retireResource(resource: GPUBuffer | GPUTexture | null, fence?: Promise<unknown>): void {
+    if (resource === null) {
+      return;
+    }
+    const handle = this.handles.get(resource);
+    this.handles.delete(resource);
+    if (fence === undefined) {
+      resource.destroy();
+      if (handle !== undefined) {
+        this.accounting?.destroyed(handle);
+      }
+      return;
+    }
+    if (handle !== undefined) {
+      this.accounting?.setState(handle, "retiring");
+    }
+    const finalize = () => {
+      resource.destroy();
+      if (handle !== undefined) {
+        this.accounting?.destroyed(handle);
+      }
+    };
+    void fence.then(finalize, finalize);
+  }
+
   private obtainDummyStorageView(): GPUTextureView {
     if (!this.dummyStorageView) {
       this.dummyStorageTex = this.device.createTexture({
@@ -844,6 +887,7 @@ export class BloomPass {
         format: "rgba16float",
         usage: GPUTextureUsage.STORAGE_BINDING
       });
+      this.track(this.dummyStorageTex, "texture", estimateTextureBytes({ format: "rgba16float", width: 1, height: 1 }));
       this.dummyStorageView = this.dummyStorageTex.createView();
     }
     return this.dummyStorageView;
@@ -856,17 +900,20 @@ export class BloomPass {
         size: LENS_FLARE_UNIFORM_BYTES,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.track(this.lensFlareUniform, "buffer", LENS_FLARE_UNIFORM_BYTES);
     }
     return this.lensFlareUniform;
   }
 
   private obtainUniformBuffer(): GPUBuffer {
     if (!this.uniformBuffer) {
+      const size = UNIFORM_RING_SLOTS * UNIFORM_STRIDE;
       this.uniformBuffer = this.device.createBuffer({
         label: "Bloom/params ring",
-        size: UNIFORM_RING_SLOTS * UNIFORM_STRIDE,
+        size,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
+      this.track(this.uniformBuffer, "buffer", size);
     }
     return this.uniformBuffer;
   }
@@ -1245,12 +1292,27 @@ export class BloomPass {
     return upTexId;
   }
 
-  destroy(): void {
-    this.uniformBuffer?.destroy();
+  /** Releases persistent Bloom buffers/dummies after last reader fence so disabled Bloom holds 0 B. */
+  release(fence: Promise<unknown> = Promise.resolve()): void {
+    if (this.uniformBuffer === null && this.lensFlareUniform === null && this.dummyStorageTex === null) {
+      return;
+    }
+    this.retireResource(this.uniformBuffer, fence);
     this.uniformBuffer = null;
-    this.lensFlareUniform?.destroy();
+    this.retireResource(this.lensFlareUniform, fence);
     this.lensFlareUniform = null;
-    this.dummyStorageTex?.destroy();
+    this.retireResource(this.dummyStorageTex, fence);
+    this.dummyStorageTex = null;
+    this.dummyStorageView = null;
+    this.bindGroups.clear();
+  }
+
+  destroy(): void {
+    this.retireResource(this.uniformBuffer);
+    this.uniformBuffer = null;
+    this.retireResource(this.lensFlareUniform);
+    this.lensFlareUniform = null;
+    this.retireResource(this.dummyStorageTex);
     this.dummyStorageTex = null;
     this.dummyStorageView = null;
     this.bindGroups.clear();

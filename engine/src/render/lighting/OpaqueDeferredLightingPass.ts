@@ -5,6 +5,12 @@ import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
+import {
+  estimateTextureBytes,
+  type AccountedResourceCategory,
+  type ResourceAccounting,
+  type ResourceHandle
+} from "../../gpu/ResourceAccounting.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
@@ -227,10 +233,86 @@ export class OpaqueDeferredLightingPass {
   private neutralAmbientFillBuffer: GPUBuffer | null = null;
   private neutralAmbientFillEntry: GPUBindGroupEntry | null = null;
   private solarLutSampler: GPUSampler | null = null;
+  private readonly trackedHandles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
+  private readonly shaderModules = new Map<string, GPUShaderModule>();
   private destroyed = false;
 
-  constructor(private readonly device: GPUDevice) {
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
     this.useF16 = device.features?.has("shader-f16") ?? false;
+  }
+
+  private trackBuffer(
+    buffer: GPUBuffer,
+    bytes: number,
+    label: string,
+    owner = "OpaqueDeferredLighting",
+    category: AccountedResourceCategory = "resident"
+  ): GPUBuffer {
+    if (this.accounting !== undefined) {
+      this.trackedHandles.set(
+        buffer,
+        this.accounting.created({ kind: "buffer", owner, category, bytes, label })
+      );
+    }
+    return buffer;
+  }
+
+  private trackTexture(
+    texture: GPUTexture,
+    width: number,
+    height: number,
+    format: GPUTextureFormat,
+    label: string,
+    owner = "OpaqueDeferredLighting",
+    category: AccountedResourceCategory = "resident",
+    depthOrArrayLayers = 1
+  ): GPUTexture {
+    if (this.accounting !== undefined) {
+      this.trackedHandles.set(
+        texture,
+        this.accounting.created({
+          kind: "texture",
+          owner,
+          category,
+          bytes: estimateTextureBytes({ format, width, height, depthOrArrayLayers }),
+          label
+        })
+      );
+    }
+    return texture;
+  }
+
+  private releaseTracked(resource: GPUBuffer | GPUTexture | null, immediate = false): void {
+    if (resource === null) {
+      return;
+    }
+    const handle = this.trackedHandles.get(resource);
+    this.trackedHandles.delete(resource);
+    if (immediate) {
+      resource.destroy();
+      if (handle !== undefined) {
+        this.accounting?.destroyed(handle);
+      }
+      return;
+    }
+    if (handle !== undefined) {
+      this.accounting?.setState(handle, "retiring");
+    }
+    const finalize = () => {
+      resource.destroy();
+      if (handle !== undefined) {
+        this.accounting?.destroyed(handle);
+      }
+    };
+    const done = this.device.queue?.onSubmittedWorkDone?.();
+    if (done !== undefined) {
+      void done.then(finalize, finalize);
+    } else {
+      finalize();
+    }
   }
 
   /** Live ReSTIR Mode B reservoir memory in bytes (0 B in Direct and Mode A). */
@@ -280,20 +362,30 @@ export class OpaqueDeferredLightingPass {
     return this.solarLutSampler;
   }
 
+  private obtainShaderModule(label: string, code: string): GPUShaderModule {
+    let mod = this.shaderModules.get(code);
+    if (mod === undefined) {
+      mod = this.device.createShaderModule({ label, code });
+      this.shaderModules.set(code, mod);
+    }
+    return mod;
+  }
+
   private compileComputePipeline(
     label: string,
     layouts: readonly GPUBindGroupLayout[],
     source: string,
-    priority: PipelineCompilationPriority
+    priority: PipelineCompilationPriority,
+    constants?: Record<string, GPUPipelineConstantValue>
   ): Promise<GPUComputePipeline> {
     return PipelineCompilationQueue.forDevice(this.device).run(
       async () => {
-        const module = this.device.createShaderModule({ label, code: source });
+        const module = this.obtainShaderModule(label, source);
         const layout = this.device.createPipelineLayout({ bindGroupLayouts: [...layouts] });
         return await this.device.createComputePipelineAsync({
           label,
           layout,
-          compute: { module, entryPoint: "main" }
+          compute: constants ? { module, entryPoint: "main", constants } : { module, entryPoint: "main" }
         });
       },
       label,
@@ -309,8 +401,28 @@ export class OpaqueDeferredLightingPass {
       throw new Error("Opaque deferred lighting owner is destroyed");
     }
     const jobs: Promise<void>[] = [this.prepareEnv(profile, PipelineCompilationPriority.Material)];
+    if (profile.ambientFill === undefined) {
+      jobs.push(
+        this.prepareEnv({ ...profile, ambientFill: false }, PipelineCompilationPriority.Material)
+      );
+    }
     if (profile.globalIllumination) {
       jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
+      // Also prewarm the non-GI env variant so GI warmup frames and dynamic GI-off transitions never miss.
+      jobs.push(
+        this.prepareEnv(
+          { ...profile, globalIllumination: false },
+          PipelineCompilationPriority.Material
+        )
+      );
+      if (profile.ambientFill === undefined) {
+        jobs.push(
+          this.prepareEnv(
+            { ...profile, globalIllumination: false, ambientFill: false },
+            PipelineCompilationPriority.Material
+          )
+        );
+      }
     }
     if (profile.physicalSun && profile.sunShadows) {
       const filter = profile.vsmFilter ?? "stable-pcf";
@@ -876,25 +988,20 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private ensureRestirModeAVrsClassifySync(): LocalPipelineEntry {
+  private getReadyRestirModeAVrsClassifyOrKickAsync(): LocalPipelineEntry | null {
     if (
       this.restirModeAVrsClassifyPipeline !== null &&
       this.restirModeAVrsClassifyPipeline.pipeline !== undefined
     ) {
       return this.restirModeAVrsClassifyPipeline;
     }
-    const { layouts, source } = this.buildRestirModeAVrsClassifyResources();
-    const pipeline = this.device.createComputePipeline({
-      label: "Opaque deferred ReSTIR Mode A VRS classify",
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.restirModeAVrsClassifyPipeline = entry;
-    return entry;
+    void this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
-  private ensureRestirModeACoarseSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+  private getReadyRestirModeACoarseOrKickAsync(
+    profile: OpaqueDeferredLightingDescriptorProfile
+  ): LocalPipelineEntry | null {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
@@ -903,18 +1010,13 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "coarse");
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred ReSTIR Mode A coarse/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.restirModeACoarsePipelines.set(key, entry);
-    return entry;
+    void this.prepareRestirModeACoarse(modeAProfile, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
-  private ensureRestirModeACoarseCoatSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+  private getReadyRestirModeACoarseCoatOrKickAsync(
+    profile: OpaqueDeferredLightingDescriptorProfile
+  ): LocalPipelineEntry | null {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
@@ -923,18 +1025,13 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "coarse-coat");
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred ReSTIR Mode A coarse-coat/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.restirModeACoarseCoatPipelines.set(key, entry);
-    return entry;
+    void this.prepareRestirModeACoarseCoat(modeAProfile, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
-  private ensureRestirModeASync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+  private getReadyRestirModeAOrKickAsync(
+    profile: OpaqueDeferredLightingDescriptorProfile
+  ): LocalPipelineEntry | null {
     const modeAProfile: OpaqueDeferredLightingDescriptorProfile = profile.localShadows
       ? { ...profile, localShadows: false }
       : profile;
@@ -943,15 +1040,8 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildRestirModeAResources(modeAProfile, "fine");
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred ReSTIR Mode A fine/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.restirModeAPipelines.set(key, entry);
-    return entry;
+    void this.prepareRestirModeA(modeAProfile, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
   private ensureVrsBuffers(width: number, height: number): {
@@ -962,29 +1052,42 @@ export class OpaqueDeferredLightingPass {
     const halfH = Math.max(1, (height + 1) >> 1);
     const maxQuads = halfW * halfH;
     if (this.vrsMetaBuffer === null) {
-      this.vrsMetaBuffer = this.device.createBuffer({
-        label: "Opaque deferred/Mode A VRS meta",
-        size: 48,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
-      });
+      this.vrsMetaBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/Mode A VRS meta",
+          size: 48,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        }),
+        48,
+        "Opaque deferred/Mode A VRS meta",
+        "OpaqueDeferredLighting",
+        "work-cache"
+      );
     }
     if (this.vrsQuadBuffer === null || this.vrsQuadCapacity < maxQuads) {
-      this.vrsQuadBuffer?.destroy();
-      this.vrsQuadBuffer = this.device.createBuffer({
-        label: "Opaque deferred/Mode A VRS quad queue",
-        size: Math.max(8, maxQuads * 8),
-        usage: GPUBufferUsage.STORAGE
-      });
+      this.releaseTracked(this.vrsQuadBuffer);
+      const quadBytes = Math.max(8, maxQuads * 8);
+      this.vrsQuadBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/Mode A VRS quad queue",
+          size: quadBytes,
+          usage: GPUBufferUsage.STORAGE
+        }),
+        quadBytes,
+        "Opaque deferred/Mode A VRS quad queue",
+        "OpaqueDeferredLighting",
+        "work-cache"
+      );
       this.vrsQuadCapacity = maxQuads;
       this.bindGroups.clear();
     }
     return { quadBuffer: this.vrsQuadBuffer, metaBuffer: this.vrsMetaBuffer };
   }
 
-  private destroyVrsBuffers(): void {
+  private destroyVrsBuffers(immediate = false): void {
     if (this.vrsQuadBuffer !== null || this.vrsMetaBuffer !== null) {
-      this.vrsQuadBuffer?.destroy();
-      this.vrsMetaBuffer?.destroy();
+      this.releaseTracked(this.vrsQuadBuffer, immediate);
+      this.releaseTracked(this.vrsMetaBuffer, immediate);
       this.vrsQuadBuffer = null;
       this.vrsMetaBuffer = null;
       this.vrsQuadCapacity = 0;
@@ -992,36 +1095,24 @@ export class OpaqueDeferredLightingPass {
     }
   }
 
-  private ensureRestirModeBInitialSync(): LocalPipelineEntry {
+  private getReadyRestirModeBInitialOrKickAsync(): LocalPipelineEntry | null {
     if (this.restirModeBInitialPipeline !== null && this.restirModeBInitialPipeline.pipeline !== undefined) {
       return this.restirModeBInitialPipeline;
     }
-    const { layouts, source } = this.buildRestirModeBInitialResources();
-    const pipeline = this.device.createComputePipeline({
-      label: "Opaque deferred ReSTIR Mode B initial",
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.restirModeBInitialPipeline = entry;
-    return entry;
+    void this.prepareRestirModeBInitial(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
-  private ensureRestirModeBSpatialSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+  private getReadyRestirModeBSpatialOrKickAsync(
+    profile: OpaqueDeferredLightingDescriptorProfile
+  ): LocalPipelineEntry | null {
     const key = localShadeProfileKey(profile);
     const existing = this.restirModeBSpatialPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildRestirModeBSpatialResources(profile);
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred ReSTIR Mode B spatial/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.restirModeBSpatialPipelines.set(key, entry);
-    return entry;
+    void this.prepareRestirModeBSpatial(profile, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
   private buildMegaLightsDenoiseResources(lightingTerms = false): {
@@ -1059,12 +1150,38 @@ export class OpaqueDeferredLightingPass {
   }
 
   private prepareMegaLightsDenoise(
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,
+    lightingTerms = false
   ): Promise<void> {
+    if (lightingTerms) {
+      if (this.megaLightsDenoiseTermsPipeline !== null) {
+        return this.megaLightsDenoiseTermsPipeline.ready;
+      }
+      const { layouts, source } = this.buildMegaLightsDenoiseResources(true);
+      const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+      const ready = this.compileComputePipeline(
+        "Opaque deferred MegaLights ReBLUR-lite denoise/terms",
+        layouts,
+        source,
+        priority
+      )
+        .then((pipeline) => {
+          entry.pipeline = pipeline;
+        })
+        .catch((error) => {
+          if (this.megaLightsDenoiseTermsPipeline === entry) {
+            this.megaLightsDenoiseTermsPipeline = null;
+          }
+          throw error;
+        });
+      Object.assign(entry, { ready });
+      this.megaLightsDenoiseTermsPipeline = entry;
+      return ready;
+    }
     if (this.megaLightsDenoisePipeline !== null) {
       return this.megaLightsDenoisePipeline.ready;
     }
-    const { layouts, source } = this.buildMegaLightsDenoiseResources();
+    const { layouts, source } = this.buildMegaLightsDenoiseResources(false);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
       "Opaque deferred MegaLights ReBLUR-lite denoise",
@@ -1086,48 +1203,31 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
-  private ensureMegaLightsDenoiseSync(lightingTerms = false): LocalPipelineEntry {
-    if (lightingTerms) {
-      if (
-        this.megaLightsDenoiseTermsPipeline !== null &&
-        this.megaLightsDenoiseTermsPipeline.pipeline !== undefined
-      ) {
-        return this.megaLightsDenoiseTermsPipeline;
-      }
-      const { layouts, source } = this.buildMegaLightsDenoiseResources(true);
-      const pipeline = this.device.createComputePipeline({
-        label: "Opaque deferred MegaLights ReBLUR-lite denoise/terms",
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-      });
-      const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-      this.megaLightsDenoiseTermsPipeline = entry;
-      return entry;
+  private getReadyMegaLightsDenoiseOrKickAsync(lightingTerms = false): LocalPipelineEntry | null {
+    const existing = lightingTerms ? this.megaLightsDenoiseTermsPipeline : this.megaLightsDenoisePipeline;
+    if (existing !== null && existing.pipeline !== undefined) {
+      return existing;
     }
-    if (this.megaLightsDenoisePipeline !== null && this.megaLightsDenoisePipeline.pipeline !== undefined) {
-      return this.megaLightsDenoisePipeline;
-    }
-    const { layouts, source } = this.buildMegaLightsDenoiseResources(false);
-    const pipeline = this.device.createComputePipeline({
-      label: "Opaque deferred MegaLights ReBLUR-lite denoise",
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.megaLightsDenoisePipeline = entry;
-    return entry;
+    void this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material, lightingTerms).catch(() => undefined);
+    return null;
   }
 
   private ensureDummyDepthPyramidView(): GPUTextureView {
     if (this.dummyDepthPyramidView !== null) {
       return this.dummyDepthPyramidView;
     }
-    this.dummyDepthPyramidTexture = this.device.createTexture({
-      label: "Opaque deferred/dummy depth pyramid",
-      size: [1, 1],
-      format: "rg32float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.dummyDepthPyramidTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/dummy depth pyramid",
+        size: [1, 1],
+        format: "rg32float",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      }),
+      1,
+      1,
+      "rg32float",
+      "Opaque deferred/dummy depth pyramid"
+    );
     this.dummyDepthPyramidView = createNativeTextureView(this.dummyDepthPyramidTexture);
     return this.dummyDepthPyramidView;
   }
@@ -1150,18 +1250,34 @@ export class OpaqueDeferredLightingPass {
       };
     }
     this.destroyMegaLightsBuffers();
-    this.megaDiffTexture = this.device.createTexture({
-      label: "Opaque deferred/MegaLights demod diffuse",
-      size: [width, height],
-      format: "rgba16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.megaSpecTexture = this.device.createTexture({
-      label: "Opaque deferred/MegaLights specular",
-      size: [width, height],
-      format: "rgba16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.megaDiffTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/MegaLights demod diffuse",
+        size: [width, height],
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      }),
+      width,
+      height,
+      "rgba16float",
+      "Opaque deferred/MegaLights demod diffuse",
+      "OpaqueDeferredLighting",
+      "work-cache"
+    );
+    this.megaSpecTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/MegaLights specular",
+        size: [width, height],
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      }),
+      width,
+      height,
+      "rgba16float",
+      "Opaque deferred/MegaLights specular",
+      "OpaqueDeferredLighting",
+      "work-cache"
+    );
     this.megaDiffView = createNativeTextureView(this.megaDiffTexture);
     this.megaSpecView = createNativeTextureView(this.megaSpecTexture);
     this.megaLightsSize = [width, height];
@@ -1172,10 +1288,10 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private destroyMegaLightsBuffers(): void {
+  private destroyMegaLightsBuffers(immediate = false): void {
     if (this.megaDiffTexture !== null || this.megaSpecTexture !== null) {
-      this.megaDiffTexture?.destroy();
-      this.megaSpecTexture?.destroy();
+      this.releaseTracked(this.megaDiffTexture, immediate);
+      this.releaseTracked(this.megaSpecTexture, immediate);
       this.megaDiffTexture = null;
       this.megaDiffView = null;
       this.megaSpecTexture = null;
@@ -1210,18 +1326,34 @@ export class OpaqueDeferredLightingPass {
       };
     }
     this.destroyRestirReservoirs();
-    this.restirReservoirHistory = this.device.createTexture({
-      label: "Opaque deferred/ReSTIR DI reservoir history",
-      size: [width, height],
-      format: "rgba32uint",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.restirReservoirIntermediate = this.device.createTexture({
-      label: "Opaque deferred/ReSTIR DI reservoir intermediate",
-      size: [width, height],
-      format: "rgba32uint",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.restirReservoirHistory = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/ReSTIR DI reservoir history",
+        size: [width, height],
+        format: "rgba32uint",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      }),
+      width,
+      height,
+      "rgba32uint",
+      "Opaque deferred/ReSTIR DI reservoir history",
+      "OpaqueDeferredLighting",
+      "history"
+    );
+    this.restirReservoirIntermediate = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/ReSTIR DI reservoir intermediate",
+        size: [width, height],
+        format: "rgba32uint",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      }),
+      width,
+      height,
+      "rgba32uint",
+      "Opaque deferred/ReSTIR DI reservoir intermediate",
+      "OpaqueDeferredLighting",
+      "work-cache"
+    );
     this.restirReservoirHistoryView = createNativeTextureView(this.restirReservoirHistory);
     this.restirReservoirIntermediateView = createNativeTextureView(this.restirReservoirIntermediate);
     this.restirReservoirSize = [width, height];
@@ -1236,15 +1368,15 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private destroyRestirReservoirs(): void {
+  private destroyRestirReservoirs(immediate = false): void {
     if (
       this.restirReservoirHistory !== null ||
       this.restirReservoirIntermediate !== null ||
       this.restirPrevPreExposureBuffer !== null
     ) {
-      this.restirReservoirHistory?.destroy();
-      this.restirReservoirIntermediate?.destroy();
-      this.restirPrevPreExposureBuffer?.destroy();
+      this.releaseTracked(this.restirReservoirHistory, immediate);
+      this.releaseTracked(this.restirReservoirIntermediate, immediate);
+      this.releaseTracked(this.restirPrevPreExposureBuffer, immediate);
       this.restirReservoirHistory = null;
       this.restirReservoirHistoryView = null;
       this.restirReservoirIntermediate = null;
@@ -1259,22 +1391,32 @@ export class OpaqueDeferredLightingPass {
 
   private ensureRestirPrevPreExposureBuffer(): GPUBuffer {
     if (this.restirPrevPreExposureBuffer === null) {
-      this.restirPrevPreExposureBuffer = this.device.createBuffer({
-        label: "Opaque deferred/ReSTIR DI prev pre-exposure",
-        size: 4,
-        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-      });
+      this.restirPrevPreExposureBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/ReSTIR DI prev pre-exposure",
+          size: 4,
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+        }),
+        4,
+        "Opaque deferred/ReSTIR DI prev pre-exposure",
+        "OpaqueDeferredLighting",
+        "history"
+      );
     }
     return this.restirPrevPreExposureBuffer;
   }
 
   private ensureRestirParamsBuffer(): GPUBuffer {
     if (this.restirParamsBuffer === null) {
-      this.restirParamsBuffer = this.device.createBuffer({
-        label: "Opaque deferred/ReSTIR DI params",
-        size: RESTIR_DI_PARAMS_BYTES,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      });
+      this.restirParamsBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/ReSTIR DI params",
+          size: RESTIR_DI_PARAMS_BYTES,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        }),
+        RESTIR_DI_PARAMS_BYTES,
+        "Opaque deferred/ReSTIR DI params"
+      );
     }
     return this.restirParamsBuffer;
   }
@@ -1358,24 +1500,17 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private ensureSunShadowSync(
+  private getReadySunShadowOrKickAsync(
     vsmFilter: "point" | "stable-pcf" | "soft-pcss",
     bendSss: boolean
-  ): LocalPipelineEntry {
+  ): LocalPipelineEntry | null {
     const key = sunShadowProfileKey(vsmFilter, bendSss);
     const existing = this.sunShadowPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildSunShadowResources(vsmFilter, bendSss);
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred sun-shadow/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.sunShadowPipelines.set(key, entry);
-    return entry;
+    void this.prepareSunShadow(vsmFilter, bendSss, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
   private ensureSunShadowMaskView(width: number, height: number): GPUTextureView {
@@ -1387,13 +1522,21 @@ export class OpaqueDeferredLightingPass {
     ) {
       return this.sunShadowMaskView;
     }
-    this.sunShadowMaskTexture?.destroy();
-    this.sunShadowMaskTexture = this.device.createTexture({
-      label: "Opaque deferred/sun shadow mask",
-      size: [width, height],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.releaseTracked(this.sunShadowMaskTexture);
+    this.sunShadowMaskTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/sun shadow mask",
+        size: [width, height],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      }),
+      width,
+      height,
+      "rgba8unorm",
+      "Opaque deferred/sun shadow mask",
+      "OpaqueDeferredLighting",
+      "work-cache"
+    );
     this.sunShadowMaskView = createNativeTextureView(this.sunShadowMaskTexture);
     this.sunShadowMaskSize = [width, height];
     this.bindGroups.clear();
@@ -1467,19 +1610,12 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
-  private ensureHalfResGiSync(): LocalPipelineEntry {
+  private getReadyHalfResGiOrKickAsync(): LocalPipelineEntry | null {
     if (this.halfResGiPipeline !== null && this.halfResGiPipeline.pipeline !== undefined) {
       return this.halfResGiPipeline;
     }
-    const { layouts, source } = this.buildHalfResGiResources();
-    const pipeline = this.device.createComputePipeline({
-      label: "Opaque deferred/GI half-res resolve/f32",
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
-    this.halfResGiPipeline = entry;
-    return entry;
+    void this.prepareHalfResGi(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
   private ensureHalfGiTargets(width: number, height: number): {
@@ -1511,24 +1647,48 @@ export class OpaqueDeferredLightingPass {
     }
     this.destroyHalfGiTargets();
     const usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
-    this.halfGiDiffTexture = this.device.createTexture({
-      label: "Opaque deferred/half-res GI diffuse",
-      size: [halfWidth, halfHeight],
-      format: "rgba16float",
-      usage
-    });
-    this.halfGiSpecTexture = this.device.createTexture({
-      label: "Opaque deferred/half-res GI specular",
-      size: [halfWidth, halfHeight],
-      format: "rgba16float",
-      usage
-    });
-    this.halfGiMetaTexture = this.device.createTexture({
-      label: "Opaque deferred/half-res GI meta",
-      size: [halfWidth, halfHeight],
-      format: "rg32uint",
-      usage
-    });
+    this.halfGiDiffTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/half-res GI diffuse",
+        size: [halfWidth, halfHeight],
+        format: "rgba16float",
+        usage
+      }),
+      halfWidth,
+      halfHeight,
+      "rgba16float",
+      "Opaque deferred/half-res GI diffuse",
+      "GI/half-res resolve",
+      "work-cache"
+    );
+    this.halfGiSpecTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/half-res GI specular",
+        size: [halfWidth, halfHeight],
+        format: "rgba16float",
+        usage
+      }),
+      halfWidth,
+      halfHeight,
+      "rgba16float",
+      "Opaque deferred/half-res GI specular",
+      "GI/half-res resolve",
+      "work-cache"
+    );
+    this.halfGiMetaTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/half-res GI meta",
+        size: [halfWidth, halfHeight],
+        format: "rg32uint",
+        usage
+      }),
+      halfWidth,
+      halfHeight,
+      "rg32uint",
+      "Opaque deferred/half-res GI meta",
+      "GI/half-res resolve",
+      "work-cache"
+    );
     this.halfGiDiffView = createNativeTextureView(this.halfGiDiffTexture);
     this.halfGiSpecView = createNativeTextureView(this.halfGiSpecTexture);
     this.halfGiMetaView = createNativeTextureView(this.halfGiMetaTexture);
@@ -1543,15 +1703,15 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
-  private destroyHalfGiTargets(): void {
+  private destroyHalfGiTargets(immediate = false): void {
     if (
       this.halfGiDiffTexture !== null ||
       this.halfGiSpecTexture !== null ||
       this.halfGiMetaTexture !== null
     ) {
-      this.halfGiDiffTexture?.destroy();
-      this.halfGiSpecTexture?.destroy();
-      this.halfGiMetaTexture?.destroy();
+      this.releaseTracked(this.halfGiDiffTexture, immediate);
+      this.releaseTracked(this.halfGiSpecTexture, immediate);
+      this.releaseTracked(this.halfGiMetaTexture, immediate);
       this.halfGiDiffTexture = null;
       this.halfGiDiffView = null;
       this.halfGiSpecTexture = null;
@@ -1572,7 +1732,7 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, source } = this.buildEnvResources(profile);
+    const { layouts, source, constants } = this.buildEnvResources(profile);
     const entry: EnvPipelineEntry = {
       layouts,
       ready: Promise.resolve()
@@ -1581,7 +1741,8 @@ export class OpaqueDeferredLightingPass {
       `Opaque deferred env-gi/${key}`,
       layouts,
       source,
-      priority
+      priority,
+      constants
     )
       .then((pipeline) => {
         entry.pipeline = pipeline;
@@ -1689,6 +1850,7 @@ export class OpaqueDeferredLightingPass {
   private buildEnvResources(profile: OpaqueDeferredLightingDescriptorProfile): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
+    readonly constants: Record<string, GPUPipelineConstantValue>;
   } {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -1757,67 +1919,69 @@ export class OpaqueDeferredLightingPass {
         : []),
       ...(profile.ambientFill !== false ? [uniform(NATIVE_AMBIENT_FILL_BINDING)] : [])
     ];
+    const allowCoat = profile.hasCoat !== false;
+    const allowTranslucency = profile.hasTranslucency !== false;
+    const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
     return {
       layouts: [
         this.device.createBindGroupLayout({ entries: envG0 }),
         this.device.createBindGroupLayout({ entries: envG1 })
       ],
-      source: opaqueDeferredEnvGiWgsl(profile, "", this.useF16)
+      source: opaqueDeferredEnvGiWgsl(profile, "", this.useF16),
+      constants: {
+        HAS_COAT: allowCoat ? 1 : 0,
+        HAS_TRANSLUCENCY: allowTranslucency ? 1 : 0,
+        ...(profile.reflections !== "off" ? { HAS_COAT_SSSR: hasCoatSssr ? 1 : 0 } : {})
+      } as Record<string, GPUPipelineConstantValue>
     };
   }
 
-  private ensureLocalSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+  private getReadyLocalOrKickAsync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry | null {
     const key = localProfileKey(profile);
     const existing = this.localPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildLocalResources(profile);
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred local/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: LocalPipelineEntry = {
-      layouts,
-      ready: Promise.resolve(),
-      pipeline
-    };
-    this.localPipelines.set(key, entry);
-    return entry;
+    void this.prepareLocal(profile, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
   }
 
-  private ensureEnvSync(profile: OpaqueDeferredLightingDescriptorProfile): EnvPipelineEntry {
+  private getReadyEnvOrKickAsync(profile: OpaqueDeferredLightingDescriptorProfile): EnvPipelineEntry | null {
     const key = envProfileKey(profile);
     const existing = this.envPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { layouts, source } = this.buildEnvResources(profile);
-    const pipeline = this.device.createComputePipeline({
-      label: `Opaque deferred env-gi/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-    });
-    const entry: EnvPipelineEntry = {
-      layouts,
-      ready: Promise.resolve(),
-      pipeline
-    };
-    this.envPipelines.set(key, entry);
-    return entry;
+    void this.prepareEnv(profile, PipelineCompilationPriority.Material).catch(() => undefined);
+    // Card D3: HAS_COAT / HAS_TRANSLUCENCY are pure WGSL override constants with identical bind-group
+    // layouts. While the narrowed override specialization compiles asynchronously, execute the
+    // already-prepared superset (hasCoat=true, hasTranslucency=true) for zero black frames & zero sync stalls.
+    if (profile.hasCoat === false || profile.hasTranslucency === false) {
+      const supersetKey = envProfileKey({ ...profile, hasCoat: true, hasTranslucency: true });
+      const superset = this.envPipelines.get(supersetKey);
+      if (superset !== undefined && superset.pipeline !== undefined) {
+        return superset;
+      }
+    }
+    return null;
   }
 
   private ensureNeutralLocalDirectView(): GPUTextureView {
     if (this.neutralLocalDirectView !== null) {
       return this.neutralLocalDirectView;
     }
-    const tex = this.device.createTexture({
-      label: "Opaque deferred/neutral local direct",
-      size: [1, 1],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
+    const tex = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/neutral local direct",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      }),
+      1,
+      1,
+      "rgba16float",
+      "Opaque deferred/neutral local direct"
+    );
     this.neutralLocalDirectTexture = tex;
     this.neutralLocalDirectView = createNativeTextureView(tex);
     return this.neutralLocalDirectView;
@@ -1832,13 +1996,21 @@ export class OpaqueDeferredLightingPass {
     ) {
       return this.localTermsView;
     }
-    this.localTermsTexture?.destroy();
-    this.localTermsTexture = this.device.createTexture({
-      label: "Opaque deferred/local lobe RGB terms (capture-only)",
-      size: [width, height],
-      format: "rgba32uint",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.releaseTracked(this.localTermsTexture);
+    this.localTermsTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/local lobe RGB terms (capture-only)",
+        size: [width, height],
+        format: "rgba32uint",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      }),
+      width,
+      height,
+      "rgba32uint",
+      "Opaque deferred/local lobe RGB terms (capture-only)",
+      "OpaqueDeferredLighting",
+      "profiler"
+    );
     this.localTermsView = createNativeTextureView(this.localTermsTexture);
     this.localTermsSize = [width, height];
     this.bindGroups.clear();
@@ -1849,23 +2021,35 @@ export class OpaqueDeferredLightingPass {
     if (this.neutralLocalTermsView !== null) {
       return this.neutralLocalTermsView;
     }
-    this.neutralLocalTermsTexture = this.device.createTexture({
-      label: "Opaque deferred/neutral local lobe RGB terms (capture-only)",
-      size: [1, 1],
-      format: "rgba32uint",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.neutralLocalTermsTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/neutral local lobe RGB terms (capture-only)",
+        size: [1, 1],
+        format: "rgba32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      }),
+      1,
+      1,
+      "rgba32uint",
+      "Opaque deferred/neutral local lobe RGB terms (capture-only)",
+      "OpaqueDeferredLighting",
+      "profiler"
+    );
     this.neutralLocalTermsView = createNativeTextureView(this.neutralLocalTermsTexture);
     return this.neutralLocalTermsView;
   }
 
   private ensureParamsBuffer(): GPUBuffer {
     if (this.paramsBuffer === null) {
-      this.paramsBuffer = this.device.createBuffer({
-        label: "Opaque deferred/reflection params",
-        size: 32,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      });
+      this.paramsBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/reflection params",
+          size: 32,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        }),
+        32,
+        "Opaque deferred/reflection params"
+      );
     }
     return this.paramsBuffer;
   }
@@ -1874,12 +2058,21 @@ export class OpaqueDeferredLightingPass {
     if (this.ltcLutEntries !== null) {
       return this.ltcLutEntries;
     }
-    const lutTex = this.device.createTexture({
-      label: "Opaque deferred/LTC GGX LUT 2d-array",
-      size: [LTC_GGX_TEX_DIM, LTC_GGX_TEX_DIM, LTC_GGX_TEX_LAYERS],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-    });
+    const lutTex = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/LTC GGX LUT 2d-array",
+        size: [LTC_GGX_TEX_DIM, LTC_GGX_TEX_DIM, LTC_GGX_TEX_LAYERS],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+      }),
+      LTC_GGX_TEX_DIM,
+      LTC_GGX_TEX_DIM,
+      "rgba16float",
+      "Opaque deferred/LTC GGX LUT 2d-array",
+      "OpaqueDeferredLighting",
+      "resident",
+      LTC_GGX_TEX_LAYERS
+    );
     this.device.queue.writeTexture(
       { texture: lutTex },
       createLtcGgxLutData(),
@@ -1924,11 +2117,15 @@ export class OpaqueDeferredLightingPass {
     if (this.neutralAmbientFillEntry !== null) {
       return this.neutralAmbientFillEntry;
     }
-    this.neutralAmbientFillBuffer = this.device.createBuffer({
-      label: "Opaque deferred/neutral AmbientFill uniform",
-      size: AMBIENT_FILL_UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM
-    });
+    this.neutralAmbientFillBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/neutral AmbientFill uniform",
+        size: AMBIENT_FILL_UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      }),
+      AMBIENT_FILL_UNIFORM_BYTES,
+      "Opaque deferred/neutral AmbientFill uniform"
+    );
     this.neutralAmbientFillEntry = {
       binding: NATIVE_AMBIENT_FILL_BINDING,
       resource: { buffer: this.neutralAmbientFillBuffer }
@@ -1940,12 +2137,18 @@ export class OpaqueDeferredLightingPass {
     if (this.dummyGiOctView !== null) {
       return this.dummyGiOctView;
     }
-    this.dummyGiOctTexture = this.device.createTexture({
-      label: "Opaque deferred/dummy GI octFiltered",
-      size: [1, 1],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.dummyGiOctTexture = this.trackTexture(
+      this.device.createTexture({
+        label: "Opaque deferred/dummy GI octFiltered",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      }),
+      1,
+      1,
+      "rgba16float",
+      "Opaque deferred/dummy GI octFiltered"
+    );
     this.dummyGiOctView = createNativeTextureView(this.dummyGiOctTexture);
     return this.dummyGiOctView;
   }
@@ -1954,11 +2157,15 @@ export class OpaqueDeferredLightingPass {
     if (this.dummyGiProbeGeomBuffer !== null) {
       return this.dummyGiProbeGeomBuffer;
     }
-    this.dummyGiProbeGeomBuffer = this.device.createBuffer({
-      label: "Opaque deferred/dummy GI probe geometry",
-      size: 32,
-      usage: GPUBufferUsage.STORAGE
-    });
+    this.dummyGiProbeGeomBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/dummy GI probe geometry",
+        size: 32,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      32,
+      "Opaque deferred/dummy GI probe geometry"
+    );
     return this.dummyGiProbeGeomBuffer;
   }
 
@@ -2014,6 +2221,7 @@ export class OpaqueDeferredLightingPass {
       readonly hasAmbientFill?: boolean;
       readonly hasDebugView?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
+      readonly hasActiveGlobalIllumination?: boolean;
       readonly giOctFiltered?: GPUTexture;
       readonly giProbeGeometry?: GPUBuffer;
     }
@@ -2072,9 +2280,12 @@ export class OpaqueDeferredLightingPass {
 
       if (useModeB) {
         this.destroyVrsBuffers();
-        const compiledInit = this.ensureRestirModeBInitialSync();
-        const compiledSpatial = this.ensureRestirModeBSpatialSync(localProfile);
-        const compiledDenoise = this.ensureMegaLightsDenoiseSync(localTerms);
+        const compiledInit = this.getReadyRestirModeBInitialOrKickAsync();
+        const compiledSpatial = this.getReadyRestirModeBSpatialOrKickAsync(localProfile);
+        const compiledDenoise = this.getReadyMegaLightsDenoiseOrKickAsync(localTerms);
+        if (compiledInit === null || compiledSpatial === null || compiledDenoise === null) {
+          ranLocalPass = false;
+        } else {
         const { historyView, intermediateView, megaDiffView, megaSpecView, resized } = this.ensureRestirReservoirs(
           frame.width,
           frame.height
@@ -2214,14 +2425,24 @@ export class OpaqueDeferredLightingPass {
         }
         this.restirLastPreExposure = preExposure;
         this.restirFrameCounter = (this.restirFrameCounter + 1) >>> 0;
+        }
       } else if (useModeA) {
         // V2-W2 (W2-B) + Demodulated MegaLights Denoise: Classify -> Coarse 2x2 -> Fine 1x1 -> ReBLUR-Lite 3x3.
         this.destroyRestirReservoirs();
-        const compiledClassify = this.ensureRestirModeAVrsClassifySync();
-        const compiledCoarse = this.ensureRestirModeACoarseSync(localProfile);
-        const compiledCoarseCoat = this.ensureRestirModeACoarseCoatSync(localProfile);
-        const compiledFine = this.ensureRestirModeASync(localProfile);
-        const compiledDenoise = this.ensureMegaLightsDenoiseSync(localTerms);
+        const compiledClassify = this.getReadyRestirModeAVrsClassifyOrKickAsync();
+        const compiledCoarse = this.getReadyRestirModeACoarseOrKickAsync(localProfile);
+        const compiledCoarseCoat = this.getReadyRestirModeACoarseCoatOrKickAsync(localProfile);
+        const compiledFine = this.getReadyRestirModeAOrKickAsync(localProfile);
+        const compiledDenoise = this.getReadyMegaLightsDenoiseOrKickAsync(localTerms);
+        if (
+          compiledClassify === null ||
+          compiledCoarse === null ||
+          compiledCoarseCoat === null ||
+          compiledFine === null ||
+          compiledDenoise === null
+        ) {
+          ranLocalPass = false;
+        } else {
         const { quadBuffer, metaBuffer } = this.ensureVrsBuffers(frame.width, frame.height);
         const { megaDiffView, megaSpecView } = this.ensureMegaLightsBuffers(frame.width, frame.height);
         this.device.queue.writeBuffer(metaBuffer, 0, VRS_META_INIT);
@@ -2337,12 +2558,16 @@ export class OpaqueDeferredLightingPass {
         denoisePass.setBindGroup(0, denoiseG0);
         denoisePass.dispatchWorkgroups(groupsX, groupsY);
         denoisePass.end();
+        }
       } else {
         // Direct (N <= 2): immediately release any Mode B reservoir or Mode A VRS/MegaLights buffers.
         this.destroyRestirReservoirs();
         this.destroyMegaLightsBuffers();
         this.destroyVrsBuffers();
-        const compiledLocal = this.ensureLocalSync(localProfile);
+        const compiledLocal = this.getReadyLocalOrKickAsync(localProfile);
+        if (compiledLocal === null) {
+          ranLocalPass = false;
+        } else {
         const g0 = this.bindGroups.create(this.device, {
           layout: compiledLocal.layouts[0]!,
           entries: [
@@ -2373,6 +2598,7 @@ export class OpaqueDeferredLightingPass {
         pass.setBindGroup(1, g1);
         pass.dispatchWorkgroups(groupsX, groupsY);
         pass.end();
+        }
       }
     } else {
       this.destroyRestirReservoirs();
@@ -2392,7 +2618,8 @@ export class OpaqueDeferredLightingPass {
     let sunShadowMaskView: GPUTextureView | null = null;
     if (sunShadows) {
       const vsmFilter = frame.profile.vsmFilter ?? "stable-pcf";
-      const compiledSun = this.ensureSunShadowSync(vsmFilter, bendSss);
+      const compiledSun = this.getReadySunShadowOrKickAsync(vsmFilter, bendSss);
+      if (compiledSun !== null) {
       sunShadowMaskView = this.ensureSunShadowMaskView(frame.width, frame.height);
       const sunG0 = this.bindGroups.create(this.device, {
         layout: compiledSun.layouts[0]!,
@@ -2432,9 +2659,10 @@ export class OpaqueDeferredLightingPass {
       probe.rt2View = frame.deferredGbuf.rt2View;
       probe.depthView = depthView;
       probe.lightingEntries = sunG1Entries;
+      }
     } else if (this.sunShadowMaskTexture !== null) {
       this.lastSunShadowInputs.active = false;
-      this.sunShadowMaskTexture.destroy();
+      this.releaseTracked(this.sunShadowMaskTexture);
       this.sunShadowMaskTexture = null;
       this.sunShadowMaskView = null;
       this.sunShadowMaskSize = [0, 0];
@@ -2442,7 +2670,14 @@ export class OpaqueDeferredLightingPass {
     }
 
     // Pass 2B: Physical Sun Direct (1-tap precomputed Sun Shadow Mask) + GI + IBL + bilateral ContactAO + Option A inline Reflections + HDR
-    const envBendSss = !sunShadows && bendSss;
+    const wantGi =
+      frame.profile.globalIllumination && (frame.hasActiveGlobalIllumination ?? true);
+    const compiledHalfGi = wantGi
+      ? this.getReadyHalfResGiOrKickAsync()
+      : null;
+    const effectiveGi = wantGi && compiledHalfGi !== null;
+    const effectiveSunShadows = sunShadows && sunShadowMaskView !== null;
+    const envBendSss = !effectiveSunShadows && bendSss;
     const effectiveReflections =
       frame.profile.reflections !== "off" && frame.reflectionResolved !== undefined
         ? frame.profile.reflections
@@ -2451,7 +2686,8 @@ export class OpaqueDeferredLightingPass {
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const ambientFill = frame.hasAmbientFill ?? frame.profile.ambientFill ?? false;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
-      sunShadows === (frame.profile.sunShadows === true) &&
+      effectiveGi === frame.profile.globalIllumination &&
+      effectiveSunShadows === (frame.profile.sunShadows === true) &&
       envBendSss === (frame.profile.bendSss === true) &&
       clouds === (frame.profile.clouds === true) &&
       effectiveReflections === frame.profile.reflections &&
@@ -2463,7 +2699,8 @@ export class OpaqueDeferredLightingPass {
         ? frame.profile
         : {
             ...frame.profile,
-            sunShadows,
+            globalIllumination: effectiveGi,
+            sunShadows: effectiveSunShadows,
             bendSss: envBendSss,
             clouds,
             reflections: effectiveReflections,
@@ -2473,7 +2710,14 @@ export class OpaqueDeferredLightingPass {
             debugView,
             lightingTerms
           };
-    const compiledEnv = this.ensureEnvSync(envProfile);
+    // Card D2: release half-res GI targets immediately when GI is off, even if the non-GI env PSO is still compiling asynchronously.
+    if (!wantGi) {
+      this.destroyHalfGiTargets();
+    }
+    const compiledEnv = this.getReadyEnvOrKickAsync(envProfile);
+    if (compiledEnv === null) {
+      return;
+    }
     const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;
     const hasAo = envProfile.ambientOcclusion !== "off";
     const envG0Entries: GPUBindGroupEntry[] = [
@@ -2494,12 +2738,18 @@ export class OpaqueDeferredLightingPass {
     ];
     if (lightingTerms) {
       if (this.lightingTermsBuffer === null || this.lightingTermsBuffer.size !== termsBytes) {
-        this.lightingTermsBuffer?.destroy();
-        this.lightingTermsBuffer = this.device.createBuffer({
-          label: "Opaque deferred/lighting terms (capture-only)",
-          size: termsBytes,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-        });
+        this.releaseTracked(this.lightingTermsBuffer);
+        this.lightingTermsBuffer = this.trackBuffer(
+          this.device.createBuffer({
+            label: "Opaque deferred/lighting terms (capture-only)",
+            size: termsBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          }),
+          termsBytes,
+          "Opaque deferred/lighting terms (capture-only)",
+          "OpaqueDeferredLighting",
+          "profiler"
+        );
       }
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
       envG0Entries.push(
@@ -2550,8 +2800,7 @@ export class OpaqueDeferredLightingPass {
       readonly halfWidth: number;
       readonly halfHeight: number;
     } | null = null;
-    if (envProfile.globalIllumination) {
-      const compiledHalfGi = this.ensureHalfResGiSync();
+    if (envProfile.globalIllumination && compiledHalfGi !== null) {
       halfGiTargets = this.ensureHalfGiTargets(frame.width, frame.height);
       const halfGiG0 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[0]!,
@@ -2647,6 +2896,10 @@ export class OpaqueDeferredLightingPass {
     pass.end();
   }
 
+  releaseHalfGiTargets(): void {
+    this.destroyHalfGiTargets();
+  }
+
   releaseFrameResources(): void {
     this.bindGroups.clear();
     this.destroyLightingTerms();
@@ -2654,7 +2907,7 @@ export class OpaqueDeferredLightingPass {
     this.destroyMegaLightsBuffers();
     this.destroyVrsBuffers();
     this.destroyHalfGiTargets();
-    this.sunShadowMaskTexture?.destroy();
+    this.releaseTracked(this.sunShadowMaskTexture);
     this.sunShadowMaskTexture = null;
     this.sunShadowMaskView = null;
     this.sunShadowMaskSize = [0, 0];
@@ -2674,52 +2927,53 @@ export class OpaqueDeferredLightingPass {
     this.sunShadowPipelines.clear();
     this.halfResGiPipeline = null;
     this.envPipelines.clear();
+    this.shaderModules.clear();
     this.bindGroups.clear();
-    this.destroyLightingTerms();
-    this.destroyRestirReservoirs();
-    this.destroyMegaLightsBuffers();
-    this.dummyDepthPyramidTexture?.destroy();
+    this.destroyLightingTerms(true);
+    this.destroyRestirReservoirs(true);
+    this.destroyMegaLightsBuffers(true);
+    this.releaseTracked(this.dummyDepthPyramidTexture, true);
     this.dummyDepthPyramidTexture = null;
     this.dummyDepthPyramidView = null;
-    this.destroyVrsBuffers();
-    this.destroyHalfGiTargets();
-    this.dummyGiOctTexture?.destroy();
+    this.destroyVrsBuffers(true);
+    this.destroyHalfGiTargets(true);
+    this.releaseTracked(this.dummyGiOctTexture, true);
     this.dummyGiOctTexture = null;
     this.dummyGiOctView = null;
-    this.dummyGiProbeGeomBuffer?.destroy();
+    this.releaseTracked(this.dummyGiProbeGeomBuffer, true);
     this.dummyGiProbeGeomBuffer = null;
     this.halfGiLinearSampler = null;
-    this.restirParamsBuffer?.destroy();
+    this.releaseTracked(this.restirParamsBuffer, true);
     this.restirParamsBuffer = null;
-    this.sunShadowMaskTexture?.destroy();
+    this.releaseTracked(this.sunShadowMaskTexture, true);
     this.sunShadowMaskTexture = null;
     this.sunShadowMaskView = null;
     this.sunShadowMaskSize = [0, 0];
-    this.paramsBuffer?.destroy();
+    this.releaseTracked(this.paramsBuffer, true);
     this.paramsBuffer = null;
-    this.neutralLocalDirectTexture?.destroy();
+    this.releaseTracked(this.neutralLocalDirectTexture, true);
     this.neutralLocalDirectTexture = null;
     this.neutralLocalDirectView = null;
-    this.ltcLutTexture?.destroy();
+    this.releaseTracked(this.ltcLutTexture, true);
     this.ltcLutTexture = null;
     this.ltcLutEntries = null;
     this.localVsmCompareEntry = null;
-    this.neutralAmbientFillBuffer?.destroy();
+    this.releaseTracked(this.neutralAmbientFillBuffer, true);
     this.neutralAmbientFillBuffer = null;
     this.neutralAmbientFillEntry = null;
     this.solarLutSampler = null;
   }
 
-  private destroyLightingTerms(): void {
+  private destroyLightingTerms(immediate = false): void {
     const hadTextures = this.localTermsTexture !== null || this.neutralLocalTermsTexture !== null;
-    this.lightingTermsBuffer?.destroy();
+    this.releaseTracked(this.lightingTermsBuffer, immediate);
     this.lightingTermsBuffer = null;
     this.lightingTermsInfo = null;
-    this.localTermsTexture?.destroy();
+    this.releaseTracked(this.localTermsTexture, immediate);
     this.localTermsTexture = null;
     this.localTermsView = null;
     this.localTermsSize = [0, 0];
-    this.neutralLocalTermsTexture?.destroy();
+    this.releaseTracked(this.neutralLocalTermsTexture, immediate);
     this.neutralLocalTermsTexture = null;
     this.neutralLocalTermsView = null;
     if (hadTextures) {

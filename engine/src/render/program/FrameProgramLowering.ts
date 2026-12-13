@@ -2146,6 +2146,7 @@ function compileSceneGraph(
           temporalSeedView: resources.get(seedView) as GPUBuffer,
           temporalIdentity: texture(identity),
           reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,
+          hasActiveGlobalIllumination: Boolean(frame.gi?.active),
           giOctFiltered:
             frame.gi?.active && giOctFiltered !== undefined ? texture(giOctFiltered) : undefined,
           giProbeGeometry:
@@ -2540,8 +2541,14 @@ function compileSceneGraph(
     const hdrOverwrittenByDebug = nativeSurfaceDebugMode(request.debugView) !== 0;
     const captureLighting = !hdrOverwrittenByDebug;
     const prevLitStage = request.globalIllumination !== undefined ? "global-illumination" : "sssr";
-    const giCap = graph.withStage(prevLitStage, "GI/captureLit", () =>
-      graph.add("GI/capture previous lit color", nativeFrame, (data, resources, context) => {
+    const prevLitLabel =
+      request.globalIllumination !== undefined
+        ? "GI/capture previous lit color"
+        : "SSSR/capture previous lit color";
+    const prevLitScopeName =
+      request.globalIllumination !== undefined ? "GI/captureLit" : "SSSR/captureLit";
+    const giCap = graph.withStage(prevLitStage, prevLitScopeName, () =>
+      graph.add(prevLitLabel, nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };

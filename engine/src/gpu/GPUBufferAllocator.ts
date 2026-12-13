@@ -247,6 +247,53 @@ export class GPUBufferAllocator {
     this.scanIndex = 0;
   }
 
+  /** Proactively evict idle aged then recent cached buffers down to `targetCachedBytes`
+   * without invalidating in-flight cache epochs (Card D1 GpuVramGovernor). */
+  trimTo(targetCachedBytes: number): number {
+    const cap = Math.max(0, targetCachedBytes);
+    if (this.recentBytes + this.agedBytes <= cap) {
+      return 0;
+    }
+    let reclaimed = 0;
+    const trimList = (list: CachedBuffer[], isAged: boolean): void => {
+      const indices: number[] = [];
+      for (let i = 0; i < list.length; i++) {
+        if (!this.lastSubmission.has(list[i]!.buffer)) {
+          indices.push(i);
+        }
+      }
+      indices.sort((a, b) => list[a]!.last_use_time - list[b]!.last_use_time);
+      const toRemove: number[] = [];
+      let total = this.recentBytes + this.agedBytes;
+      for (const idx of indices) {
+        if (total <= cap) {
+          break;
+        }
+        toRemove.push(idx);
+        total -= list[idx]!.buffer.size;
+      }
+      toRemove.sort((a, b) => b - a);
+      for (const idx of toRemove) {
+        const entry = list.splice(idx, 1)[0]!;
+        if (isAged) {
+          this.agedBytes -= entry.buffer.size;
+        } else {
+          this.recentBytes -= entry.buffer.size;
+        }
+        reclaimed += entry.buffer.size;
+        this.destroyBuffer(entry.buffer);
+      }
+    };
+    trimList(this.aged, true);
+    if (this.recentBytes + this.agedBytes > cap) {
+      trimList(this.recent, false);
+    }
+    if (this.scanIndex >= this.recent.length) {
+      this.scanIndex = 0;
+    }
+    return reclaimed;
+  }
+
   private cacheReleased(buffer: GPUBuffer): void {
     if (this.destroyed || this.resourceEpoch.get(buffer) !== this.cacheEpoch) {
       this.destroyBuffer(buffer);

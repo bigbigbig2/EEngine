@@ -43,10 +43,8 @@ export function parseRooflineArgs(argv) {
     poses: null,
     pose: "hall",
     renderScale: 1.0,
-    // perf.capture admits at most 45 frames: DevToolsRuntime reserves a 2,654,464 B JSON bound per frame (512 spans x 4 KiB +
-    // 128 metric samples) against the 124,085,760 B store budget, so the former default 48 always threw "Capture byte
-    // ceiling" (A3 finding, engine-side alignment owed by D). Longer series concatenate captures (--captures).
-    frames: 32,
+    // Card D5: FrameStore supports >= 512 continuous capture frames in a single session.
+    frames: 48,
     captures: 3,
     warmup: 12,
     settle: 360,
@@ -67,7 +65,7 @@ export function parseRooflineArgs(argv) {
     else if (a === "--poses") o.poses = rest[++i].split(",").filter(Boolean);
     else if (a === "--pose") o.pose = rest[++i];
     else if (a === "--render-scale") o.renderScale = Number(rest[++i]);
-    else if (a === "--frames") o.frames = Math.max(8, Math.min(40, Number(rest[++i])));
+    else if (a === "--frames") o.frames = Math.max(8, Math.min(512, Number(rest[++i])));
     else if (a === "--captures") o.captures = Math.max(1, Number(rest[++i]));
     else if (a === "--warmup") o.warmup = Math.max(2, Number(rest[++i]));
     else if (a === "--settle") o.settle = Math.max(16, Number(rest[++i]));
@@ -345,15 +343,15 @@ async function main() {
         });
         let tail = null;
         if (args.motion) {
-          // Chunk 96 motion frames into 3 x 32-frame captures so DevToolsRuntime's 45-frame store bound is respected.
-          const gpuSamples = [];
-          const wallSamples = [];
-          for (let seg = 0; seg < 3; seg++) {
-            const mCap = await captureGpuPerf(session, { hook, frames: 32, warmup: seg === 0 ? 8 : 2, driver: { whipFrom: resolved, whipDeg: 70 } });
-            if (Array.isArray(mCap.gpuCommandMs)) gpuSamples.push(...mCap.gpuCommandMs);
-            if (Array.isArray(mCap.hostAttemptWallMs)) wallSamples.push(...mCap.hostAttemptWallMs);
-          }
-          tail = evaluateTailSpikes(gpuSamples, wallSamples);
+          // Card D5: Single continuous >= 300-frame motion capture (no artificial 45-frame segmentation).
+          const motionFrames = Math.max(300, args.frames);
+          const mCap = await captureGpuPerf(session, {
+            hook,
+            frames: motionFrames,
+            warmup: 8,
+            driver: { whipFrom: resolved, whipDeg: 70 }
+          });
+          tail = evaluateTailSpikes(mCap.gpuCommandMs, mCap.hostAttemptWallMs);
         }
         if (capture.scopeKeyCollisions?.length) roofline.status = "INVALID";
         const timing = {
@@ -371,17 +369,44 @@ async function main() {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
       await adapter.setPose(session, pose);
       await adapter.step(session, 60);
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const stepCommitted = async (minCommitted = 3, maxWaitMs = 20000) => {
+        const beforeFg = await session.ecp("arch", "audit_framegraph", {});
+        const baseFrame = Number(beforeFg?.frameCount ?? 0);
+        let curFg = beforeFg;
+        let lastFrame = baseFrame;
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+          await adapter.step(session, 2);
+          curFg = await session.ecp("arch", "audit_framegraph", {});
+          const curFrame = Number(curFg?.frameCount ?? 0);
+          if (curFrame >= baseFrame + minCommitted) break;
+          // If renderer deferred while async PSO compilation is in flight, yield wall time so
+          // the browser GPU process can finish compiling instead of spinning through step budget.
+          if (curFrame === lastFrame) await sleepMs(50);
+          lastFrame = curFrame;
+        }
+        // Extra drain frames + brief settle so GPU queue fences resolve and retiring resources destroy cleanly.
+        await adapter.step(session, 4);
+        await sleepMs(40);
+        return await session.ecp("arch", "audit_framegraph", {});
+      };
+      const initialEffects = await session.ecp("perf", "set_effects", {});
       const zeroTax = [];
       for (const feat of args.features) {
+        const wasOn = Boolean(initialEffects?.[feat]);
+        if (!wasOn) {
+          await session.ecp("perf", "set_effects", { [feat]: true });
+          await stepCommitted(2);
+        }
         await session.ecp("perf", "set_effects", { [feat]: false });
-        await adapter.step(session, 8); // allow frame-fence retirement to destroy disabled resources
-        const fg = await session.ecp("arch", "audit_framegraph", {});
+        const fg = await stepCommitted(4);
         const mem = await session.ecp("perf", "audit_memory", {});
         const res = evaluateZeroWhenOff({ feature: feat, frameGraph: fg, memoryAudit: mem });
         zeroTax.push(res);
         log("zero-tax", res);
-        await session.ecp("perf", "set_effects", { [feat]: true });
-        await adapter.step(session, 8);
+        await session.ecp("perf", "set_effects", { [feat]: wasOn });
+        await stepCommitted(2);
       }
       const statuses = zeroTax.map((z) => z.status);
       const status = combine(statuses);

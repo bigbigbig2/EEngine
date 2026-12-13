@@ -20,6 +20,29 @@ export const VSM_WPO_SEPARATED_DIRTY_BUDGET = 256;
 /** Physical Roofline page-caster work ceiling (64 pages x 4,096 casters = 262,144 units) keeping single-frame VSM bursts bounded on 15k..2M+ forests. */
 export const VSM_MAX_PAGE_CASTER_WORK_UNITS = 262_144;
 export const VSM_MIN_ADAPTIVE_DIRTY_PAGE_BUDGET = 8;
+/**
+ * Card D4 GPU cluster-page triangle incidence budgets (triangles / frame):
+ * - Bounded (4 GiB / mid-tier GPU, e.g., GTX 1650 Ti): 384,000 tris/frame.
+ * - High-end (desktop discrete >= 8 GiB / high profile): 768,000 tris/frame.
+ * Replaces the legacy low-caster-count bypass so low-instance high-poly
+ * meshes and dense forests are both bounded on the same physical triangle metric.
+ */
+export const VSM_TRIANGLE_INCIDENCE_BUDGET_BOUNDED = 384_000;
+export const VSM_TRIANGLE_INCIDENCE_BUDGET_HIGH = 768_000;
+/** Cold-frame prior triangles per dirty page before first GPU `VsmRasterStatus.incidences` measurement (64 x 6k = 384k). */
+export const VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE = 6_000;
+
+export function resolveVsmTriangleIncidenceBudget(
+  profile: string,
+  adaptive = true
+): number {
+  if (!adaptive) {
+    return 0;
+  }
+  return profile === "vsm-directional-high"
+    ? VSM_TRIANGLE_INCIDENCE_BUDGET_HIGH
+    : VSM_TRIANGLE_INCIDENCE_BUDGET_BOUNDED;
+}
 
 export function resolveVsmCasterComplexityPageBudget(
   dirtyPageBudget: number,
@@ -30,7 +53,7 @@ export function resolveVsmCasterComplexityPageBudget(
     !adaptive ||
     dirtyPageBudget <= 0 ||
     !Number.isFinite(activeCasterCount) ||
-    activeCasterCount <= 4096
+    activeCasterCount <= 0
   ) {
     return dirtyPageBudget;
   }
