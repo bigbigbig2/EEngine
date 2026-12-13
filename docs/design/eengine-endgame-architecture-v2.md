@@ -57,6 +57,14 @@ verifies:
     - engine/src/gpu/PipelineCompilationQueue.ts
     - engine/src/gpu/GeometryPageStreamingRuntime.ts
     - engine/src/gpu/ResourceAccounting.ts
+    - engine/src/gpu/VirtualTextureAbi.ts
+    - engine/src/gpu/VirtualTextureResidency.ts
+    - engine/src/gpu/ImageTextureTranscoder.ts
+    - engine/src/shaders/gpu_bc_encoder/directxtex_bc7.ts
+    - engine/src/shaders/gpu_bc_encoder/betsy_bc4_bc5.ts
+    - engine/src/assets/ImageTextureProduct.ts
+    - engine/src/assets/codec/ImageTextureCook.ts
+    - engine/src/assets/codec/GeometryZstd.ts
     - engine/src/gpu/GpuVsmProjectionAbi.ts
     - engine/src/gpu/GpuLocalVsmAbi.ts
     - engine/src/gpu/GpuVsmGeometryAbi.ts
@@ -125,6 +133,15 @@ verifies:
     - engine/src/shaders/vsm/vsm_geometry.ts#prepare_source
     - engine/src/shaders/vsm/vsm_local_sampling.ts#vsm_sample_local_shadow_mode
     - engine/src/gpu/GeometryPageStreamingRuntime.ts#GeometryPageStreamingRuntimeV1
+    - engine/src/gpu/VirtualTextureAbi.ts#virtualTextureSettings
+    - engine/src/gpu/VirtualTextureResidency.ts#VirtualTextureResidency
+    - engine/src/gpu/ImageTextureTranscoder.ts#ImageTextureTranscoder
+    - engine/src/shaders/gpu_bc_encoder/directxtex_bc7.ts#DIRECTXTEX_BC7_WGSL
+    - engine/src/shaders/gpu_bc_encoder/directxtex_bc7.ts#EncodeBlockCS
+    - engine/src/shaders/gpu_bc_encoder/betsy_bc4_bc5.ts#BETSY_BC5_WGSL
+    - engine/src/assets/ImageTextureProduct.ts#validateImageTextureDirectory
+    - engine/src/assets/codec/ImageTextureCook.ts#cookImageTexture
+    - engine/src/assets/codec/GeometryZstd.ts#decodeGeometryZstd
     - tools/diagnostics/parity.mjs#parseParityArgs
     - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrBaselineMatrixGpuOracle
     - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrParityMatrixGpuOracle
@@ -149,7 +166,7 @@ verifies:
 | 着色、稀疏闭包与天气表面 | **`Hybrid 2B-Uber` 零 `switch` 纯 VT 硬件着色（解除 `!usesVt` 与 `24` 类溢出）+ `MicroVisAttrInterpolate`（`<= 36 VGPR` 解耦微三角插值）+ `8×8` 双位图 `POPC` 变长（`0 / 16 / 32 B`）OpenPBR 稀疏材质闭包池（退役 `31.64 MiB` 全屏 `RT3` 与 `40 B` 非标 `Scope 365`）**；主次命中共享 **`512×512` `World Weather Clipmap`** 且天气湿润/积雪零 `RT3` 膨胀 | 含共面守卫、双 Mip VT 接缝、`8-bit` `meshopt` 首顶点 primitive 恢复、OpenPBR 多瓣闭合与四腿 ABBA 净胜 |
 | 统一天空-云雾-GI 光传输（`USGRF`） | **六大支柱 `USGRF`（`Unified Sky-Cloud-GI Radiative Fabric`）**：① `3-Cascade 16 m` 云 BSM + `64×64×16` 云双散射光照体 + `0.06 ms` 零帧天空-云-闪电辐射场；② `octFiltered` 方向性天光-反弹解耦（去 `63.97` 截顶，`0 B` 增量降粗糙光泽误差 `4.5×`）；③ `Merged-CWBVH-8`；④ `SHaRC 2.0` 活跃压实双窗世界缓存 + `SH-L2` 屏幕探针回灌；⑤ Froxel `(LocalGI, V_sky)` 耦合与 `LightShaftsPass` 退役；⑥ **`HybridReflectionsRuntime`（`64-Bin` 方向分桶 + 遍历/`4C` 着色解耦 + 双瓣清漆分治 + 近轴曲率-速度放大率虚像雅可比 `R9`）+ 延迟内联 `32-bit` 可见性位图（`VBAO`）条件区间比多跳 `AO_mb` 与 `Bitmask-GGX` 方向镜面遮蔽**（退役独立 `ContactAoPass` 与死代码 `XeGtao*`） | 逐瓣无偏闭合、冬季阴云/破云光柱/云内闪电 0 帧响应、薄件透光与掠射镜面遮蔽、凸球面动体反射及双卡硬件 Roofline 净胜 |
 | 阴影（`VSM 2.0` + 混合光追 + 自适应 MegaLights） | **`VSM 2.0` 无边距 `64×64` 单池（动静同池按需配对，退役双倍整张静态 Atlas、`HPB` + `8×4 ReceiverMask` + `8×8 Min/Max HZB` + SW 叶芯）**；太阳采用 **`8×4` 半影分类器 → 近场 `0–45 m` 1-SPP `Merged-CWBVH-8` / 远场 `45 m–2 km` `SMRT` → MIT `FFX_DNSR` 物理半影半径稀疏降噪**（叠乘 `16 m` 云 BSM）；局部光分离无阴影解析直算、静态点/聚光 **Selected-Light 缓存 Local VSM**、以及**矩形/双面面积光 + 动灯 + `>64` 溢出灯的 `Hi-Z → Merged-CWBVH-8` 棋盘格自适应 MegaLights** | 薄件/细线 `T0`、各向异性面光软半影与 `0–45 m` 太阳半影 Cycles `T1`、近远场 `39–45 m` 过渡无接缝、密林风动 VSM Roofline 与百灯运动四腿 ABBA 净胜 |
-| 时域、冷起 PSO 与流送工作集 | **3-Pass 有状态 `Native TSR v2`**（`0.67× → 1.0×` 单历史直出 + 独立 `r8unorm` 收敛历史 + 膝点线性无偏域）；**单模块 WGSL `override` 特化 + 通用 2-PSO `1/8 VT 反馈` + `0` 主循环同步管线编译**（冷编译窗 `47.6–110.1 s → 2.9–4.0 s`）；**VSM 簇页三角发生量预算** + **静默基线边际流送与单帧重事件互斥** + `GpuVramGovernor` 唯一物理准入，关闭态最后 fence `0 Pass / 0 B` | 完整分配时间线、冷起 PSO 编译收据、流送/VSM `P2` 长尾（`P99/P50 <= 1.85`）、`G-SR0/G-SR1` 与 `ColorVideoVDP` 连续 60 FPS 视频真值 |
+| 时域、冷起 PSO 与流送工作集 | **3-Pass 有状态 `Native TSR v2`**（`0.67× → 1.0×` 单历史直出 + 独立 `r8unorm` 收敛历史 + 膝点线性无偏域）；**单模块 WGSL `override` 特化 + 通用 2-PSO `1/8 VT 反馈` + `0` 主循环同步管线编译**（冷编译窗 `47.6–110.1 s → 2.9–4.0 s`）；**RDO 双门禁自适应 `TV-MicroNTC + u16 Guided-BC7` 单核直出虚拟纹理超压缩流送**（包体缩 `3×–8×`，1650 Ti 24 页转码 `3.04 → 0.21 ms`，暂存池 `72 → <= 2 MiB`，稳态 `0.00 ms / 0 VGPR`）；**VSM 簇页三角发生量预算** + **静默基线边际流送与单帧重事件互斥** + `GpuVramGovernor` 唯一物理准入，关闭态最后 fence `0 Pass / 0 B` | 完整分配时间线、冷起 PSO 编译收据、VT RDO 双门禁 `FLIP <= 0.045` / 跨 Super-Tile 裙边一致性与 `0 B` spill 审计、流送/VSM `P2` 长尾（`P99/P50 <= 1.85`）、`G-SR0/G-SR1` 与 `ColorVideoVDP` 连续 60 FPS 视频真值 |
 
 硬目标沿用[产品合同](../PRODUCT.md)和[统一账本 P1–P5](../performance/README.md)。静态及 60 FPS 动态序列以独立 Cycles 对照，**0 帧同帧响应动态天空、体积云、闪电、局部光与遮挡阶跃**，覆盖 11+ 光传输子项、五类材质与 14 项现象。60 FPS 描述视频采样时钟，性能用硬件 Roofline（$\eta = T_{\text{floor}} / T_{\text{measured}}$，无固定 `16.67 ms` 上限）与全生命周期证据判定。标准浏览器 WebGPU 当前无跨平台硬件 `ray_query` 标准接口，且基准下限卡 **GTX 1650 Ti Mobile**（Turing `TU117`，`16 SMs`、`1.0 MiB L2`、`4 GiB`、`192 GB/s`、`3.072 FP32 / 6.144 FP16 TFLOPS`、`96 GTex/s`，**无 RT Core、无 Tensor Core**）与主流甜点卡 **RTX 2060 SUPER**（Turing `TU106`，`34 SMs`、`4.0 MiB L2`、`8 GiB`、`448 GB/s`、`7.181 FP32 / 14.362 FP16 TFLOPS`、`224 GTex/s`）均必须在纯 Compute/Raster 路径上跑出物理极限吞吐与等同离线光追的画面。现有工具和证据缺口见[验证入口](../VALIDATION.md)。
 
@@ -581,6 +598,7 @@ flowchart TD
 | `USGRF` 天空、3 级云 BSM、`64×64×16` 云光照体与 Froxel | `3×256²` BSM（**`1.50 MiB`**）+ `64×64×16` 视角无关光照体（`0.50 MiB`）+ `64² Oct + 128² GGX`（`0.37 MiB`）+ Froxel `128×72×64`（`21.09 MiB` balanced） | 云体/闪电辐射核心 **`2.37 MiB`**，**删除 `LightShaftsPass` 瞬态纹理**；云关闭时体纹理与 BSM 释放为 `0 B` |
 | Mode B ReSTIR DI、自适应 MegaLights 与 `VSM 2.0` 阴影 | 两份 `16 B` reservoir + 两份 `8 B` 解调产品；**`VSM 2.0` 无边距 `64×64` 单池 `4096²` `64 MiB`（4,096 槽，退役第二张 `64/256 MiB` 静态 Atlas）+ `HPB/ReceiverMask/PageHZB` `1.17 MiB` + `FFX_DNSR` `r32uint` 双缓冲 `7.10 / 15.82 MiB`（`0.67× / 1.0×`）** | `0.67×` 下 ReSTIR DI 降至 **`42.62 MiB`**，`VSM 2.0` 相对双图集静动分离在 `4 GiB` 净省 **`-53.40 MiB`**（`8 GiB` 省 **`-242.40 MiB`**）；阴影/局部光关闭态 `0 Pass / 0 B` |
 | 时域重建（Native TAA / 3-Pass TSR v2） | `1080p` 单输出历史双槽 `31.64 MiB` + `r8` 收敛历史 `3.96 MiB` + `0.67×` `prevId + prevDepth + 2×lumaHist (14.21 MiB) + blockMem`（`23.09 MiB`） | 3-Pass TSR v2 总计 **`58.69 MiB`**（较现役 **`+23.50 MiB`**，被上游 `0.67×` 缩减超额抵消）；`bypass` `0 B` |
+| 虚拟纹理物理图集、小贴图提升池与 GPU 转码暂存（`VirtualTextureAbi` + `ImageTextureTranscoder`） | 矫正 `:48-61` 将 `4 GiB` 卡误判为 `desktopProfile`（原 `144 物理池 + 32 元数据 + 16 上传 = 192` + `256` 小贴图提升 + `48+24 = 72` 暂存 = **`520 MiB`** 峰值）；`4 GiB` 档**优先保住物理图集 `128–144 MiB`（防 `-1.58` MIP 偏置槽抖动）**，主砍虚高小贴图提升池至 `<= 32–48 MiB`、`uploadBytes 4–8 MiB`，并以单核 `FusedMicroNtcGuidedBc7Bc5CS` 环形缓冲替代 `72 MiB` `ImageBitmap/bc7Scratch` 暂存 | **`4 GiB` 档纹理子系统上限压至 `<= 194–208 MiB`（较现役 `520 MiB` 释放 `~312–326 MiB` 物理余量，其中转码暂存 `72 → <= 2 MiB`）**；`8 GiB` 档 `192 + 256 + 2 = 450 MiB` |
 
 两档统一执行 `可准入增量 = 经设备校准的可用工作集 − 已承诺的唯一物理量 − 本次不可复用峰值 − 已验证外部余量`。4 GiB 优先测单 View、精确域分片、簇内联压缩三角与最紧 replacement；8 GiB 加测更大域、并行驻留代数和可选缓存。申请失败时先取消预取、回收无读者缓存、复用同形空闲块、分批上传或推迟整代发布。最低正确集仍无法容纳时返回明确的工作集限制和欠缺字节。
 
@@ -609,6 +627,49 @@ flowchart TD
 #### 3. 静默基线边际流送控制器、单帧重事件互斥与 `4 GiB` 主动驱逐水位
 - **废除 `18.33 ms` 60 Hz 硬编码常数**：`gpu/GeometryPageStreamingRuntime.ts:50` 硬写 `PUBLICATION_GPU_TARGET_MS = (1000 / 60) * 1.1`（`18.33 ms`），既违背项目“无固定 60 FPS 上限”的 Roofline 铁律，又在 `4.5 ms` 基线的 RTX 2060S 上允许单帧暴涨 `4.1×` 击穿 `P2`（`Max/P50 <= 2.50`），而在 `25.8 ms` 重载 1650 Ti 场景上又把流送永久饿死在 `1/8` 最小批量！V2 改为跟踪近期**无流送静默帧 EMA 基线 $\hat{T}_{\text{base}}$**，将每帧流送与失效重绘的**边际 GPU 增量预算**锁定为 $\Delta T_{\text{budget}} = \min\bigl(0.45\,\hat{T}_{\text{base}},\, 12.0\text{ ms}\bigr)$（自动天然满足 `P99/P50 <= 1.85` 与 `Max - P50 <= 25 ms`），同时保证最低前进速率 `>= 2` 簇页/帧绝不饥饿死锁。
 - **单帧重事件互斥（Single-Heavy-Event Frame Exclusivity）与未记账缓冲封口**：严禁在同一帧叠加执行 ① 几何/材质 Storage Bank 2 倍扩容拷贝、② 新材质 PSO 快照切换、③ VG+VT 大批量页上传 + VSM 失效（分摊至相邻 2–3 帧串行交错）；同时将 `OpaqueDeferredLightingPass.ts:965-973` 直接调用 `device.createBuffer` 创建的 `4.15 MiB` Mode A VRS 缓冲等全部裸分配收归 `ResourceAccounting`，并在 `4 GiB` 设备建立 **`~3.35 GiB` 物理预驱逐安全水位（`GpuVramGovernor`）**，在触碰 Windows WDDM 系统内存换页悬崖（`> 800 ms` 卡死）前主动按帧龄驱逐屏外冷 LOD 页与闲置瞬态池。
+
+#### 4. RDO 双门禁自适应 `TV-MicroNTC + u16 Guided-BC7` 单核直出虚拟纹理流送（`G.6a` 零重烘止血 → `G.6b` 随 V5 重烘投产）
+针对 `Uber-VT-Pure`（§3.1）将全场景标准 OpenPBR 材质 `100%` 归并入虚拟纹理后带来的**百兆级 Web 场景包体压力**与**现役运行时 `AVIF -> DirectXTex BC7` 转码长尾**，结合源码逐行复核与 Chrome Dawn WebGPU + `libzstd`（Level 9）+ D3D11 比特精确解码 + `37.84 ppd` `LDR-FLIP` 闭环实测，定位四大现役瓶颈并定型四项校准机制与五项工程护栏：
+
+**现役源码四大实证瓶颈：**
+1. **`ImageTextureTranscoder.ts:222, 359-364, 948-1000` `"fast"` 档隐藏的 `TryMode137CS` 算力陷阱（`3.044 ms` / 24 物理页）**：`:359-364` 在 `bc7Quality === "fast"` 下仅跳过 `TryMode02CS`，仍无条件执行 `TryMode137CS`（每个 `4×4` 块独占 `64` 线程穷举全部 `64` 种双子集分区，`bc7-rgb` 达 `148,448 ops/block`、`bc7-rgba` 达 `243,680 ops/block`，在 `bc7ScratchA/B` 间串行乒乓 4–5 个 Pass，真正打包的 `EncodeBlockCS` 仅占 `< 0.3%` 算力）。在 `GTX 1650 Ti` 上单批转码 `8` 个逻辑 8 通道瓦片（`16` 页 `BC7` + `8` 页 `BC5`）耗时高达 **`3.044 ms`**（若直接把朴素 NTC `RGBA8` 喂给无引导 `Try137` 更会恶化至 **`3.607 ms`**）；同时 AV1 `YCbCr` 变换有损量化易污染切线法线与 `r <= 0.02` 镜面粗糙度。
+2. **`VirtualTextureResidency.ts:1173-1181` 两极化节流死结（稳态 `600 ms` 糊贴图滞后 vs 冷启动 `+10–12 ms` 尖刺）**：为躲避 `Try137` 开销，现役稳态被限死在每 `3` 帧仅转码 `1` 个 Super-Tile / `2` 张单平面页（仅 `13.3` 个三平面 PBR 瓦片/秒，快速甩头出现 `24` 张新页需排 **`36` 帧 = `600 ms`** 才收敛）；而在前 `90` 帧、`resident.size < 128` 或 `captureAmortizationOff("vt.bc7-transcode-rate")` 评测态瞬间放行 `64` 页/帧，直接砸出 **`~10–12 ms`** GPU 尾延迟尖刺。
+3. **`VirtualTextureAbi.ts:48-61` `4 GiB` 设备桌面池误判与 `72 MiB` `ImageBitmap` 暂存膨胀**：`:48-50` 仅凭 `limits === undefined || maxStorageBufferBindingSize >= 512 MiB`（`GTX 1650 Ti` 在 Dawn 下报告 `>= 1 GiB`）将 `4 GiB` 独显判为 `desktopProfile = true`（划出 `64+64+16 物理池 + 32 元数据 + 16 上传 = 192 MiB` 与 `256 MiB` `<= 1K` 小贴图提升池），叠加 `ImageTextureTranscoder.ts:217-218, 424` 依赖 `ImageBitmap -> copyExternalImageToTexture` 预留的 `48 + 24 = 72 MiB` 暂存，总上限高达 **`520 MiB`**（注：该项与第 2 项在已闭合的 Card D 中尚未修改，诚实归入 **Card `G.6a` 零重烘前置止血**）；且 `bc-page` 单页 `144²` 独立打包承受 $144^2/128^2 = 1.2656\times$（`+26.56%`）裙边重复税（`528²` `4×4` Super-Tile 仅 $+6.35\%$）。
+4. **`SharedTableGroup` 单平面拆散调度（`VirtualTextureResidency.ts:46-52, 491-526, 1184-1225`）**：虽已在 `vt_page_table`（`rgba16uint`）将同材质三平面合绑于 `.r/.g/.b`，但物理页槽准入与 LRU 淘汰仍按单平面独立执行，不适配跨通道联合解码。
+
+**经真机 WebGPU + `37.84 ppd` `FLIP` 实测校准的四项终局机制（禁止未调整的 `1/2` 网格一刀切原案）：**
+1. **调整一 · 扩展 `1/1` 全分辨率稀疏细节层 `G_hi` + 全变分正则（TV）+ 镜面感知损失（零额外 MLP FLOPs 破奈奎斯特墙）**：
+   - 实测证明纯 `1/2` 分辨率（`72×72`）顶层网格在 `1 px` 锐利字模贴花（`28.59 dB`、`FLIP 0.0687–0.0892`）与高频湿碎石水洼（`r = 0.022`）上无法穿过 Cycles `FLIP <= 0.05` 门禁。定型金字塔采用 **`1/1` 直接纹素索引稀疏细节层 `G_hi`（`2` 或 `4` 通道，零双线性模糊）+ `1/2 L_0`（`4` 通道双线性）+ `1/4 L_1`（`4` 通道双线性）+ 可选 `1/8 L_2` + `4` 维精确整数子格相位**，保持 MLP 输入严格恒为 **`16` 维（`0` 额外 MACs，且减少双线性 tap 数）**。
+   - 离线训练引入 Huber 平滑 L1 全变分正则 $\lambda_{\text{TV}}$（吸收 `arXiv:2612.12666` 字节可压缩网格原理，使平坦区 `G_hi` 坍缩为零游程被 `Zstd-9` 压空，实测无 TV 时潜网格体积暴涨 `3.5×–7.4×`）与粗糙度反比加权 $\propto 1/(r + 0.03)$ 法线/粗糙度感知损失。
+2. **调整二 · 对齐 `EncodeBlockCS` 全 8 模式的 `16-bit (u16)` 引导头 + 核内局部 P-bit 重拟合**：
+   - 核对 `directxtex_bc7.ts:1216-1316` 确立每 `4×4` 块精确 **`u16` 引导头**（每 `u32` 打包 2 块，零跨字位拼接）：`mode[2:0]`（全 `0..7` 模式）| `index_selector[3]` | `part_local[9:4]`（核内对 `Mode 0/2` 自动 `+64u` 索引 `candidateSectionBit2`）| `aux[15:10]`（`Mode 4/5` 为 `rotation`，其余为参考 `p_bits`，其中 Mode 0 6-bit 满载）；双 `BC7` 平面引导头经 `Zstd-9` 压缩后仅占 **`0.067–0.149 B/texel`**。
+   - 核内在 `threadInBlock < 3u` 针对 NTC 解码纹素的实际子集包围盒对 `2` 或 `4` 组 `p_bits` 执行局部重拟合（仅 `< 40 ops/block`），实测在 `r = 0.012..0.06` 拉丝金属接缝页上较无引导 `Mode 6` 将三光源 GGX 着色 PSNR 从 **`17.53 dB` 拉升至 `41.60–48.51 dB`（`+24.07 ~ +30.98 dB`），`FLIP Mean` 从 `0.0942` 压至 `0.0144–0.0254`**。
+3. **调整三 · 单核融合 `FusedMicroNtcGuidedBc7Bc5CS`（外积流式累加锁死 `<= 28 VGPR` 零溢出 + 零中间 `RGBA8` 直出三平面）**：
+   - 仅在 VT 新瓦片流送入驻帧异步派发 `@workgroup_size(64, 1, 1)`（每 `144²` 瓦片 `1,296 / 4 = 324` WGs = `9 × 36`），**稳态渲染帧 `0.00 ms / 0 额外 VGPR`（100% 走免费硬件 `BC7/BC5` TMU）**。
+   - `16 -> 32 -> 32 -> 8` `f16` 权重（`16×32+32 + 32×32+32 + 32×8+8 = 1,864` 参数 = **`3,728 B`** = `233 × vec4<u32>`）置于 `var<uniform>` 常数缓冲（100% 驻留 Turing 每 SM `64 KiB` Constant Cache 经 `LDC` 广播）；激活函数采用零 `exp()` 的 `LeakyReLU(0.125)` 与线性截断输出，100% 避开 Turing SFU `1/4` 吞吐瓶颈。
+   - **消除 `h1[32]` 寄存器数组**：第 2 隐藏层神经元 `h1_o` 算出即向 `acc_out: array<f32, 8>`（或 `array<vec4<f16>, 2>`）做流式外积 FMA 累加，使 `enable f16` 路径峰值寄存器锁死在 **`~24–28 VGPR`**（纯 `f32` 回退路径 `~40–44 VGPR`，`lmem spill == 0`）。
+   - 寄存器内一次产出 8 通道纹素后，时分复用同一份 `5,632 B`（`5.5 KiB`）`var<workgroup> shared_temp`（`TU117` 单 SM 可驻 `11` WGs，保住 `64 KiB` L1）依次调用仓内 MIT `EncodeBlockCS` 直出 Plane 0/Plane 2 `BC7`，并以去工作组原子归并版的仓内 MIT `betsy_pack_bc4_indices`（原 `betsy_bc4_bc5.ts:90-91` 使用 `atomic<u32>`）直出 Plane 1 `BC5`，接 `copyBufferToTexture` 刷入物理图集；Worker 端复用 `GeometryZstd.ts` 解压字节流，GPU 暂存从 `72 MiB` 缩至 **`<= 2 MiB` 环形缓冲**，`SharedTableGroup.pagesByOffset[localOffset]` 对材质独占 8 通道资产升级为 `(r, g, b)` 三平面成组准入/驱逐。
+4. **调整四 · 离线 RDO 双门禁自动择优器（数学锁死全场景 Cycles `FLIP <= 0.05` 零退化）**：
+   - 真机实测复现了 `arXiv:2612.12666` 交叉律：在大片纯色+锐利几何贴花（如工业喷漆字模）上，离线 `bc-page + Zstd-9`（`0.574 B/tx`，`FLIP = 0.0090`）比达标 NTC（`0.854 B/tx`，`FLIP = 0.0375`）更小且更准；而在极高熵碎石+`r = 0.022` 镜面水洼上 NTC 处于 `FLIP = 0.0543` 临界边沿。
+   - 因此 `ImageTextureCook / asset-core` 对每个 `528×528` Super-Tile 执行**离线双门禁判定**：**仅当 `NTC_zstd_bytes <= 0.85 * BC_zstd_bytes` 且三光源 OpenPBR 校验 `tile_FLIP_mean <= 0.045`（`@ 37.84 ppd`）时发射 `kind: "ntc-guided-bc"`；否则无损自动回退至 `kind: "bc-page"`（或可选接入 Apache-2.0 `Basis Universal v2.5 XUBC7` `3.5–5.6 bpp` 比特级无损 `BC7` 超压缩块）**。
+
+**五项强制工程护栏（堵死实产边界漏洞）：**
+1. **`exact-r` 无损直通与色彩空间隔离**：`ImageTextureProduct.ts:40, 56-64` 中面向 `MASK` 植被/铁网的 `exact-r`（`nvtt-bilinear-coverage-v1`）精确 Alpha 覆盖平面**严禁进入神经网络拟合**，保持无损直通以守住 G.5 植被覆盖率不漂移；`Plane 0`（sRGB 编码）与 `Plane 1/2`（线性法线/ORM）训练与输出解码空间严格区分，禁止线性截断引入暗部量化或法线长度畸变。
+2. **非 8 通道、HDR Emissive 与跨材质共享贴图分流**：仅**材质独占的标准 8 通道三平面 PBR 资产**启用 `ntc-guided-bc` 与 `SharedTableGroup` 成组驻留；跨多材质复用的单平面共享贴图、`1/2` 平面资产、`BC4` 标量图及 `> 1.0` HDR 自发光贴图一律自动路由至单平面 `bc-page / XUBC7`，避免共享引用计数与成组淘汰冲突。
+3. **离线烘焙快/慢双档与内容哈希增量缓存**：`ImageTextureCook` 强制拆分 **`cook:dev`（零神经训练，秒级直出 `bc-page + Zstd`，不阻塞日常迭代）** 与 **`cook:release`（GPU 批量训练 + RDO 双门禁，按源码贴图内容哈希增量缓存，只重训变更 Super-Tile）**。
+4. **跨 `528×528` Super-Tile `8 px` 重叠裙边一致性门禁**：不同 `528×528` Super-Tile 各自拥有独立 MLP 权重，离线训练需对 `8 px` 裙边区域加权约束，并在 G.6 验收加入跨 Super-Tile 边界 `8 px` 重叠区误差检测，杜绝 `-1.58` MIP + 16× 各向异性采样下的 `512 px` 方格接缝。
+5. **`4 GiB` 显存削减优先级**：在 `Uber-VT-Pure` 全员进 VT + `-1.58` MIP 偏置下，**优先保住 `128–144 MiB` 物理图集槽容量防页抖动**，主要裁减虚高的 `smallPromotionBudgetBytes`（`256 → <= 32–48 MiB`）与 `ImageTextureTranscoder` 暂存（`72 → <= 2 MiB`）。
+
+**Chrome Dawn WebGPU + `libzstd` (Level 9) + D3D11 硬件解码 + `37.84 ppd` OpenPBR 三光源 GGX 原型验证基准（单瓦片 `144² × 8 ch`，裸 `2×BC7 + 1×BC5 = 62,208 B = 3.000 B/tx`）：**
+
+| 测试材质原型 / 流送架构 | Zstd-9 载荷 (`B/tx`) | 1650 Ti / 2060S 24 物理页 GPU 耗时 | P0 `BC7` PSNR / `BC5` 法线角误差 | 三光源 GGX `FLIP Mean` (`< 0.10` 占比) | RDO 双门禁裁决 |
+|---|---|---|---|---|---|
+| 现役独立 `AVIF` + `DirectXTex Try456+Try137` + `Betsy BC5` | `~1.170`（100×2K 约 `624 MiB`） | `3.044 ms` / `1.321 ms`（稳态限流 2 页/3 帧） | YCbCr 易损光滑法线/粗糙度 | 高光边缘振铃风险 | **由 G.6 替代** |
+| 朴素 `NTC` + 现役无引导 `Try137` / 或强制单子集 `Mode 6` | `~0.340–0.693` | `Try137` `3.607 ms` / `Mode 6` `0.21 ms` | 拉丝金属接缝 `Mode 6` 着色崩至 `17.53 dB` | `0.0942`（`86.6%` **失败**） | **显式否决** |
+| **`brushed_metal_r002`** · 单核融合 `TV-MicroNTC + u16 Guided-BC7` | **`0.302–0.693`**（省 **`4.3×–10.0×`**，较 Zstd-BC 省 **`2.1×–4.7×`**） | **`0.208 ms` / `0.095 ms`**（快 **`14.6×`**） | `37.70–45.05 dB` / `1.23°–2.56°` | **`0.0144–0.0254`（`99.6%–100%` PASS）** | **选中 `ntc-guided-bc`** |
+| **`foliage_leaf_cutout`** · 单核融合 `TV-MicroNTC + u16 Guided-BC7` | **`0.683–1.097`**（`V1` 远景档 `0.193` 省 `15.5×`） | **`0.208 ms` / `0.095 ms`** | `38.41–43.44 dB` / `1.12°–2.76°` | **`0.0192–0.0348`（`94.6%–96.9%` PASS）** | **选中 `ntc-guided-bc`** |
+| **`hazard_stencil_decal`** · 双门禁对比（NTC `0.854` vs `bc-page` `0.574`） | **`0.574`**（自动选 `bc-page` Zstd，省 `5.23×`） | **`0.017 ms` / `0.013 ms`** | `55.71 dB` / `0.010°`（NTC V3 达 `43.16 dB`） | **`0.0090`（`99.9%` PASS；NTC V3 `0.0375`）** | **门禁择优 `bc-page`** |
+| **`cobblestone_wet` (`r=0.022`)** · 双门禁对比（NTC `FLIP 0.0543` vs `bc-page`） | `2.547`（或 `XUBC7` 无损 `~1.72`；NTC V3 `1.79`） | `0.017–0.037 ms` | `46.32 dB` / `1.824°`（NTC V3 `39.51 dB`） | **`0.0289`（`97.1%` PASS；拦下 `0.0543` 临界块）** | **门禁兜底保真** |
 
 ## 9. C7 · 真值、Roofline 与 `Ruler-v2` 证据资格
 
@@ -682,5 +743,6 @@ flowchart TD
 | [Hillaire & de Rousiers，SIGGRAPH 2023 *Unreal Engine Substrate*](https://advances.realtimerendering.com/s2023/2023%20Siggraph%20-%20Substrate.pdf)、[OpenPBR 1.1](https://academysoftwarefoundation.github.io/OpenPBR/)、[Cycles 微表面](https://github.com/blender/blender/blob/353a351c3e3f6f25e3f13efb9609c75a44f23aa5/intern/cycles/kernel/closure/bsdf_microfacet.h) | 定型 `8×8` 双位图 `POPC` 变长（`0 / 16 / 32 B/px`）稀疏材质闭包池与天气零 `RT3` 解耦，退役 `31.64 MiB` 全屏 `RT3` 与 `40 B` 非标 MRT，完整承载 OpenPBR `F82-Tint / EON / Coat Δ & η_s / Fuzz / Anisotropy / Thin-Walled` |
 | [Kapoulkine `zeux/meshoptimizer` (`meshopt_generateProvokingIndexBuffer` · MIT)](https://github.com/zeux/meshoptimizer/blob/master/src/meshoptimizer.h)、[`Sunset-Flock/Timberdoodle` (Apache-2.0 · *GPU Zen 3* VSM)](https://graphics-programming.org/blog/virtual-shadow-maps)、[Chromium Dawn `#592718538`](https://issuetracker.google.com/issues/592718538)、[`luma.gl` `#3425`](https://github.com/visgl/luma.gl/issues/3425) | 可移植 `8-bit` 循环保向首顶点编码无损恢复索引 MRT `local_primitive`（省 `66.7%` VS 调用，零非标扩展）；VSM 簇页三角发生量预算与 **6 级 `2-bit` `HPB` 脏页金字塔（`13.36 KiB`）**将 `O(簇×脏页)` 降为 `O(1)`；单 `GPUShaderModule` + WGSL `override` 特化将冷起 PSO 编译窗从 `47.6–110.1 s` 压至 `2.9–4.0 s` |
 | [AMD FidelityFX *Hybrid Shadows / Classifier / Shadow Denoiser (`FFX_DNSR`)* · MIT](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)、[Epic *UE 5.0–5.7 Virtual Shadow Maps & SMRT / Receiver Mask*（Lauritzen / Olsson）](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine)、[Narkowicz & Costa，SIGGRAPH 2025 *MegaLights: Stochastic Direct Lighting*](https://advances.realtimerendering.com/s2025/index.html) | 忠实移植 MIT `FFX Classifier + FFX_DNSR`（`8×4` 半影瓦片分类短路 `75%–85%` 像素 + 稀疏 À-Trous）并融入公开物理半影宽度方程 $w_{\text{px}}(d_{\text{hit}}, \theta_{\text{sun}})$（严禁移植闭源 NRD 代码）；原生重写 UE5 `SMRT` 远场步进、`8×4 ReceiverMask` 动态页剔除及 SIGGRAPH 2025 MegaLights 棋盘格 `0.5 ray/px` + 屏幕 Hi-Z 预追踪 + LTC 面光软阴影，合构 `H2` `VSM 2.0` 阴影终局 |
+| [Ye 等，2026-12 *Byte-Compressible Feature Grids for Neural Texture Compression* (`arXiv:2612.12666`)](https://arxiv.org/html/2612.12666v1)、[Vaidyanathan 等，SIGGRAPH 2023 *NTC*](https://research.nvidia.com/labs/rtr/neural_texture_compression/)、[`Basis Universal v2.5 XUBC7` (Apache-2.0)](https://binomialllc.github.io/basis_universal/)、仓内 `DirectXTex BC7` + `Godot Betsy BC5`（MIT） | 定型 RDO 双门禁自适应 `TV-MicroNTC + u16 Guided-BC7` 单核融合转码（严格洁净室自研绕开 `RTXNTC` 专有许可与 `MetalNTC` 非商用限制）：`1/1` 稀疏细节层 + TV 正则 + `3.64 KiB` Constant-Cache `f16` MLP + 仓内 MIT `EncodeBlockCS/Betsy` 单核直出三平面，1650 Ti 24 页转码 `3.04 → 0.21 ms`、暂存池 `72 → <= 2 MiB`，离线 `FLIP <= 0.045` 与字节交叉门禁自动回退 `bc-page / XUBC7` 无损块，并约束 `exact-r` 无损直通、跨 Super-Tile `8 px` 裙边一致性与 `cook:dev / cook:release` 分层 |
 
 上述引用用于算法比较与独立对照。实际移植前按[来源账本](../porting/README.md)核对版本、许可、必要阶段及本地变换。验证侧保留对照，生产侧一次切换完整 producer、消费者、缓存键、清空、失败恢复及退休责任。迁移现有语义断言，删除被替代的生产依赖。选择与证据状态见[重构计划 V2](eengine-endgame-refactoring-plan-v2.md)。
