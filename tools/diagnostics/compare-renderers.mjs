@@ -215,7 +215,7 @@ async function renderPose(c, args, t1Options, compare) {
       camera,
       width,
       height,
-      options: { ...t1Options, seed: runSeed }
+      options: { ...t1Options, seed: runSeed, ...(k > 0 ? { skipSunRender: true } : {}) }
     });
     if (t1Run.status !== "VALID") {
       throw new Error(`${id} (seed ${runSeed}): Cycles failed: ${t1Run.reason}`);
@@ -228,7 +228,7 @@ async function renderPose(c, args, t1Options, compare) {
   if (seedCount === 1) {
     cycles = loadT1(primaryRun.dir).main.combined;
   } else {
-    const ens = combineT1SeedEnsemble(runs);
+    const ens = combineT1SeedEnsemble(runs, { planes: ["main.combined"] });
     if (ens.status !== "VALID") {
       throw new Error(`${id}: Cycles ensemble invalid: ${ens.reason}`);
     }

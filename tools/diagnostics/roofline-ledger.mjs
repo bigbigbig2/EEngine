@@ -58,7 +58,8 @@ export function parseRooflineArgs(argv) {
     aEffects: null,
     bEffects: null,
     maxLivePasses: null,
-    minScopeEta: 0.15
+    minScopeEta: 0.15,
+    minModeledCoverage: 0.85
   };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -79,6 +80,7 @@ export function parseRooflineArgs(argv) {
     else if (a === "--b-effects") o.bEffects = JSON.parse(rest[++i]);
     else if (a === "--max-live-passes") o.maxLivePasses = Number(rest[++i]);
     else if (a === "--min-eta") o.minScopeEta = Number(rest[++i]);
+    else if (a === "--min-coverage") o.minModeledCoverage = Math.max(0, Math.min(1, Number(rest[++i])));
     else if (!a.startsWith("--") && mode === "offline") o.input = resolve(a);
     else throw new Error(`Unknown option '${a}'`);
   }
@@ -266,7 +268,11 @@ async function main() {
       gpuProfile: gpu,
       viewport: raw.viewport ?? [1920, 1080],
       renderScale: raw.renderScale ?? args.renderScale,
-      thresholds: { minScopeEta: args.minScopeEta, maxLivePasses: args.maxLivePasses }
+      thresholds: {
+        minScopeEta: args.minScopeEta,
+        maxLivePasses: args.maxLivePasses,
+        minModeledTimeCoverage: args.minModeledCoverage > 0 ? args.minModeledCoverage : null
+      }
     });
     const report = { protocol: "eengine-roofline-ledger-v1", mode: "offline", status: roofline.status, gpu, poses: [{ id: raw.pose ?? "offline", roofline }] };
     writeFileSync(join(outRoot, "roofline.json"), JSON.stringify(report, null, 2));
@@ -331,12 +337,23 @@ async function main() {
           gpuProfile: gpu,
           viewport,
           renderScale: args.renderScale,
-          thresholds: { minScopeEta: args.minScopeEta, maxLivePasses: args.maxLivePasses }
+          thresholds: {
+            minScopeEta: args.minScopeEta,
+            maxLivePasses: args.maxLivePasses,
+            minModeledTimeCoverage: args.minModeledCoverage > 0 ? args.minModeledCoverage : null
+          }
         });
         let tail = null;
         if (args.motion) {
-          const mCap = await captureGpuPerf(session, { hook, frames: 96, warmup: 8, driver: { whipFrom: resolved, whipDeg: 70 } });
-          tail = evaluateTailSpikes(mCap.gpuCommandMs, mCap.hostAttemptWallMs);
+          // Chunk 96 motion frames into 3 x 32-frame captures so DevToolsRuntime's 45-frame store bound is respected.
+          const gpuSamples = [];
+          const wallSamples = [];
+          for (let seg = 0; seg < 3; seg++) {
+            const mCap = await captureGpuPerf(session, { hook, frames: 32, warmup: seg === 0 ? 8 : 2, driver: { whipFrom: resolved, whipDeg: 70 } });
+            if (Array.isArray(mCap.gpuCommandMs)) gpuSamples.push(...mCap.gpuCommandMs);
+            if (Array.isArray(mCap.hostAttemptWallMs)) wallSamples.push(...mCap.hostAttemptWallMs);
+          }
+          tail = evaluateTailSpikes(gpuSamples, wallSamples);
         }
         if (capture.scopeKeyCollisions?.length) roofline.status = "INVALID";
         const timing = {

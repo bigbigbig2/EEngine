@@ -178,10 +178,17 @@ export function detectClosedCavityFurnace(
   const worstCohortRelError = Object.values(cohorts).length > 0
     ? Math.max(...Object.values(cohorts).map((c) => Math.abs(c.signedRelBias)))
     : Math.abs(overall.signedRelBias);
+  const worstCohortTailError = Object.values(cohorts).length > 0
+    ? Math.max(...Object.values(cohorts).map((c) => c.maxRelError))
+    : overall.maxRelError;
+  const maxTailRelError = options.maxTailRelError ?? Math.max(maxRelError * 2.5, 0.08);
 
+  // Enforce both mean bias and p05/p95 tail bounds so +20% / -20% spatial cancellation cannot slip through as PASS.
   const pass =
     Math.abs(overall.signedRelBias) <= maxRelError &&
     worstCohortRelError <= maxRelError &&
+    overall.maxRelError <= maxTailRelError &&
+    worstCohortTailError <= maxTailRelError &&
     maxSeamStep <= maxSeamStepRel;
 
   return {
@@ -193,9 +200,12 @@ export function detectClosedCavityFurnace(
       p05Ratio: overall.p05Ratio,
       p95Ratio: overall.p95Ratio,
       signedRelBias: overall.signedRelBias,
+      overallMaxRelError: overall.maxRelError,
       maxEnergyGainRel: round4(Math.max(0, overall.p95Ratio - 1, overall.meanRatio - 1)),
       maxEnergyLossRel: round4(Math.max(0, 1 - overall.p05Ratio, 1 - overall.meanRatio)),
       worstCohortRelError: round4(worstCohortRelError),
+      worstCohortTailError: round4(worstCohortTailError),
+      maxTailRelError: round4(maxTailRelError),
       maxRoughnessSeamStepRel: round4(maxSeamStep)
     },
     cohorts

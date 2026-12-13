@@ -593,6 +593,8 @@ async function main() {
 
   const summary = {
     asic: opts.asic,
+    isaProxyNotice:
+      "Cross-ISA offline register-pressure proxy (AMD RGA RDNA3). True NVIDIA Turing SASS VGPR / lmem spill == 0 must be verified on hardware via tools/audit/nsight-bridge.mjs (Nsight Graphics).",
     nagaVersion: naga.nagaVersion,
     rgaVersion: manifest.shaderIsa.rgaVersion,
     totalAudited: results.length,

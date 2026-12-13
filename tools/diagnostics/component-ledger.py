@@ -51,7 +51,9 @@ COHORT_LABEL = {
     "glossy_dielectric": "光泽介质 (0.12 ≤ r < 0.40)",
     "rough_dielectric": "粗糙漫射介质 (r ≥ 0.40)",
     "metallic": "金属导体 (metallic ≥ 0.5)",
-    "clearcoat": "清漆涂层 (clearcoat > 0.05)",
+    "clearcoat": "清漆涂层合计 (clearcoat > 0.05)",
+    "clearcoat_rough_base": "清漆·粗糙底瓣 (coat > 0.05, r_base ≥ 0.22)",
+    "clearcoat_glossy_base": "清漆·锐利底瓣 (coat > 0.05, r_base < 0.22)",
 }
 W709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
@@ -63,6 +65,33 @@ def f32(path, shape):
 
 def lum(a):
     return a @ W709 if a.ndim == 3 else a
+
+
+def tail_and_chroma_stats(e_arr, c_arr, mask, total_c_lum):
+    """Compute P95 |log2(E/C)| (anti-cancellation) and P95 normalized RGB chromaticity error."""
+    if not mask.any():
+        return None, None
+    le = lum(e_arr)[mask]
+    lc = lum(c_arr)[mask]
+    lt = total_c_lum[mask]
+    active = (lc > 0.01 * np.maximum(lt, 1e-6)) & (lc > 1e-6)
+    p95_log2 = None
+    if active.any():
+        abs_l2 = np.abs(np.log2(np.maximum(le[active], 1e-7) / np.maximum(lc[active], 1e-7)))
+        p95_log2 = float(np.percentile(abs_l2, 95))
+    p95_chroma = None
+    if e_arr.ndim == 3 and c_arr.ndim == 3 and active.any():
+        ep = np.maximum(e_arr[mask][active], 0.0)
+        cp = np.maximum(c_arr[mask][active], 0.0)
+        es = np.sum(ep, axis=-1, keepdims=True)
+        cs = np.sum(cp, axis=-1, keepdims=True)
+        both = (es[..., 0] > 1e-6) & (cs[..., 0] > 1e-6)
+        if both.any():
+            ce = ep[both] / es[both]
+            cc = cp[both] / cs[both]
+            dc = np.linalg.norm(ce - cc, axis=-1)
+            p95_chroma = float(np.percentile(dc, 95))
+    return p95_log2, p95_chroma
 
 
 def cycles_terms(t1_dir, h, w):
@@ -274,29 +303,36 @@ def compute_material_cohorts(E, C, ES, objects, oid, valid):
         masks["rough_dielectric"] = valid & non_metal & (rough >= 0.40)
         masks["metallic"] = valid & (metal >= 0.5)
     masks["clearcoat"] = cc_mask
+    if rm is not None:
+        masks["clearcoat_rough_base"] = cc_mask & (rm[..., 0] >= 0.22)
+        masks["clearcoat_glossy_base"] = cc_mask & (rm[..., 0] < 0.22)
 
     mean_l = lambda arr, m: float(lum(arr)[m].mean()) if m.any() else 0.0
-    total_cycles_sum = max(float(lum(C["total"])[valid].sum()), 1e-9)
+    c_tot_lum = lum(C["total"])
+    total_cycles_sum = max(float(c_tot_lum[valid].sum()), 1e-9)
     cohorts = {}
     for key, m in masks.items():
         px = int(m.sum())
-        if px < max(16, int(0.001 * n)):
+        if px < max(8, int(0.0005 * n)):
             continue
         cto = mean_l(C["total"], m)
         rec = {
             "label": COHORT_LABEL[key],
             "pixels": px,
             "pixelShare": float(px) / n,
-            "errorShareOfView": float((lum(E["total"]) - lum(C["total"]))[m].sum()) / total_cycles_sum,
+            "errorShareOfView": float((lum(E["total"]) - c_tot_lum)[m].sum()) / total_cycles_sum,
             "terms": {},
         }
         for t in TERMS + ["total"]:
             me, mc = mean_l(E[t], m), mean_l(C[t], m)
+            p95_l2, p95_ch = tail_and_chroma_stats(E[t], C[t], m, c_tot_lum)
             rec["terms"][t] = {
                 "engine": me,
                 "cycles": mc,
                 "ratio": (me / mc) if mc > 1e-9 else None,
                 "share": (mc / cto) if cto > 0 else None,
+                "p95AbsLog2": p95_l2,
+                "p95ChromaErr": p95_ch,
             }
         if "sssrRaw" in ES:
             rec["sssrMeanLum"] = mean_l(ES["sssrRaw"], m)
@@ -311,23 +347,28 @@ def analyse(pose_dir):
     oid = np.fromfile(os.path.join(pose_dir, "objects.u16"), dtype="<u2").reshape(h, w)
     depth = f32(os.path.join(pose_dir, "depth.f32"), (h, w))
     transparent = np.array([o["transparencyMode"] == 2 for o in objects] + [True])
-    valid = (oid != 0xFFFF) & np.isfinite(depth) & (depth > 0)
-    valid &= ~transparent[np.minimum(oid, len(objects))]
-    edges = cv2.dilate((cv2.Laplacian(oid.astype(np.float32), cv2.CV_32F) != 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    valid &= ~edges
+    base_opaque = (oid != 0xFFFF) & np.isfinite(depth) & (depth > 0)
+    base_opaque &= ~transparent[np.minimum(oid, len(objects))]
+    oid_lap = (cv2.Laplacian(oid.astype(np.float32), cv2.CV_32F) != 0).astype(np.uint8)
+    edges = cv2.dilate(oid_lap, np.ones((3, 3), np.uint8)) > 0
+    rim_band = (cv2.dilate(oid_lap, np.ones((5, 5), np.uint8)) > 0) & base_opaque
+    valid = base_opaque & ~edges
     E, ES, attributed = engine_terms(pose_dir, h, w)
     candidates = int(valid.sum())
     valid &= attributed
+    rim_band &= attributed
     attributed_share = float(valid.sum()) / max(candidates, 1)
     C, CX, cinfo = cycles_terms(pose["t1"], h, w)
     giRaw, giMask, giSym = gi_split(pose_dir, h, w, E, C, valid)
     n = int(valid.sum())
     mean = lambda a, m=valid: float(lum(a)[m].mean()) if m.any() else 0.0
     ct = mean(C["total"])
+    c_tot_lum = lum(C["total"])
     rows = {}
     for t in TERMS + ["trans", "total"]:
         me, mc = mean(E[t]), mean(C[t])
         err = lum(E[t]) - lum(C[t])
+        p95_l2, p95_ch = tail_and_chroma_stats(E[t], C[t], valid, c_tot_lum)
         rows[t] = {
             "engine": me,
             "cycles": mc,
@@ -335,6 +376,29 @@ def analyse(pose_dir):
             "shareOfCyclesTotal": mc / ct if ct > 0 else None,
             "signedErrorShare": float(err[valid].mean()) / ct if ct > 0 and valid.any() else None,
             "absErrorShare": float(np.abs(err)[valid].mean()) / ct if ct > 0 and valid.any() else None,
+            "p95AbsLog2": p95_l2,
+            "p95ChromaErr": p95_ch,
+        }
+    contact_rim = None
+    rim_px = int(rim_band.sum())
+    if rim_px > 0:
+        rim_ct = max(mean(C["total"], rim_band), 1e-9)
+        rim_terms = {}
+        for t in ("diffInd", "specInd", "total"):
+            rme, rmc = mean(E[t], rim_band), mean(C[t], rim_band)
+            rp95_l2, rp95_ch = tail_and_chroma_stats(E[t], C[t], rim_band, c_tot_lum)
+            rim_terms[t] = {
+                "engine": rme,
+                "cycles": rmc,
+                "ratio": (rme / rmc) if rmc > 1e-9 else None,
+                "signedErrorShare": float((lum(E[t]) - lum(C[t]))[rim_band].mean()) / rim_ct,
+                "p95AbsLog2": rp95_l2,
+                "p95ChromaErr": rp95_ch,
+            }
+        contact_rim = {
+            "pixels": rim_px,
+            "pixelShare": float(rim_px) / max(int((base_opaque & attributed).sum()), 1),
+            "terms": rim_terms,
         }
     closure = {
         "engine": sum(mean(E[t]) for t in TERMS) / max(mean(E["total"]), 1e-9),
@@ -429,6 +493,7 @@ def analyse(pose_dir):
         "terms": rows,
         "subTerms": subTerms,
         "materialCohorts": materialCohorts,
+        "contactRim": contact_rim,
         "closure": closure,
         "cyclesSplit": cyclesSplit,
         "objects": per_object[:14],
@@ -536,7 +601,7 @@ def self_test():
         cdir = os.path.join(t1dir, "components")
         os.makedirs(pdir)
         os.makedirs(cdir)
-        h, w = 8, 8
+        h, w = 16, 16
 
         def wf(folder, name, arr):
             arr.astype("<f4").tofile(os.path.join(folder, name))
@@ -594,8 +659,8 @@ def self_test():
             wf(pdir, f"engine.{k}.f32", a)
         wf(pdir, "engine.sunDiffLum.f32", lum(sun_dd * col))
         rm = np.zeros((h, w, 2), np.float32)
-        rm[:4, :, 0] = 0.05  # mirror_smooth
-        rm[4:, :, 0] = 0.70  # rough_dielectric
+        rm[:8, :, 0] = 0.05  # mirror_smooth
+        rm[8:, :, 0] = 0.70  # rough_dielectric
         wf(pdir, "engine.rm.f32", rm)
         wf(pdir, "depth.f32", np.full((h, w), 5.0, np.float32))
         np.ones((h, w), np.uint8).tofile(os.path.join(pdir, "engine.attributed.u8"))
@@ -610,9 +675,45 @@ def self_test():
         for st in ("sunDiffuse", "sunSpecular", "localDiffuse", "localSpecular"):
             assert abs(res["subTerms"][st]["ratio"] - 1.0) < 1e-4, f"Sub-term {st} ratio != 1: {res['subTerms'][st]}"
         assert "mirror_smooth" in res["materialCohorts"] and "rough_dielectric" in res["materialCohorts"]
-        report(tmp, [res])
+        assert res["terms"]["specInd"]["p95AbsLog2"] < 1e-5
+        assert res["terms"]["specInd"]["p95ChromaErr"] < 1e-5
+
+        # Negative controls:
+        # 1) Multi-object boundary with a +150% contact-rim specular leak + top/bottom spatial cancellation + R/B chroma swap
+        oid_arr = np.zeros((h, w), np.uint16)
+        oid_arr[8:, :] = 1
+        oid_arr.tofile(os.path.join(pdir, "objects.u16"))
+        json.dump(
+            [
+                {"name": "Floor", "material": "CoatMetal", "transparencyMode": 0, "clearcoat": 0.9},
+                {"name": "Leg", "material": "CoatRough", "transparencyMode": 0, "clearcoat": 0.9},
+            ],
+            open(os.path.join(pdir, "objects.json"), "w"),
+        )
+        # Top interior rows 0..4 get ~1.9x specInd (with R/B chroma skew), bottom interior rows 11..15 get 0.1x -> mean cancels, p95 catches!
+        e_si_bad = e_si.copy()
+        e_si_bad[:5, :, 0] = e_si[:5, :, 0] * 3.2
+        e_si_bad[:5, :, 2] = e_si[:5, :, 2] * 0.1
+        e_si_bad[11:, :, :] = e_si[11:, :, :] * 0.1
+        # Contact rim rows 6..9 get 2.6x specular leak
+        e_si_bad[6:10, :, :] = e_si[6:10, :, :] * 2.6
+        wf(pdir, "engine.specInd.f32", e_si_bad)
+        wf(pdir, "engine.all.f32", e_sun + e_loc + e_di + e_si_bad + emit)
+        res_neg = analyse(pdir)
+        assert res_neg["contactRim"] is not None and res_neg["contactRim"]["pixels"] > 0, "contactRim band must not be masked out"
+        assert res_neg["contactRim"]["terms"]["specInd"]["ratio"] > 2.0, f"contactRim must catch crevice specular leak: {res_neg['contactRim']}"
+        assert res_neg["terms"]["specInd"]["p95AbsLog2"] > 1.0, "p95AbsLog2 must catch spatial positive/negative cancellation"
+        assert res_neg["terms"]["specInd"]["p95ChromaErr"] > 0.15, "p95ChromaErr must catch chromaticity crosstalk"
+        assert "clearcoat_glossy_base" in res_neg["materialCohorts"] and "clearcoat_rough_base" in res_neg["materialCohorts"]
+
+        report(tmp, [res, res_neg])
         assert os.path.exists(os.path.join(tmp, "report.html"))
-        print(json.dumps({"selfTest": "PASS", "closure": res["closure"], "cohorts": list(res["materialCohorts"].keys())}))
+        print(json.dumps({
+            "selfTest": "PASS",
+            "closure": res["closure"],
+            "cohorts": list(res_neg["materialCohorts"].keys()),
+            "contactRimLeakRatio": round(res_neg["contactRim"]["terms"]["specInd"]["ratio"], 3),
+        }))
 
 
 def main():

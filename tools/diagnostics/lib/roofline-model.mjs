@@ -118,13 +118,20 @@ export function buildViewportContext({
   cloudQuarterResFraction = 0.25,
   froxelCount = 128 * 72 * 64,
   vsmActivePages = 64,
-  activeBvhPrimitives = 16384
+  activeBvhPrimitives = 16384,
+  // Hybrid 2B-Uber + MicroVisAttr + Sparse 8x8 Tile-Bitmask Closure Pool active pixel fractions:
+  // prevents 400% screen-pixel double-counting across Fast HW MRT / Extended MRT / NativeSurface / 1/8 VT Feedback.
+  hwMrtFraction = 0.86,
+  microComputeFraction = 0.14,
+  extClosureFraction = 0.12,
+  windClusterFraction = 0.08
 } = {}) {
   const internalWidth = Math.max(1, Math.round(outputWidth * renderScale));
   const internalHeight = Math.max(1, Math.round(outputHeight * renderScale));
   const outputPixels = outputWidth * outputHeight;
   const internalPixels = internalWidth * internalHeight;
   const quarterPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2); // 1/2 x 1/2 = 1/4 area
+  const eighthPixels = Math.ceil(internalWidth / 8) * Math.ceil(internalHeight / 8); // 1/8 x 1/8 = 1/64 area (HW VT feedback & 8x8 tiles)
   const probeGridWidth = Math.ceil(internalWidth / probeTile);
   const probeGridHeight = Math.ceil(internalHeight / probeTile);
   const probeCount = probeGridWidth * probeGridHeight;
@@ -138,6 +145,8 @@ export function buildViewportContext({
     outputPixels,
     internalPixels,
     quarterPixels,
+    eighthPixels,
+    tile8x8Count: eighthPixels,
     probeCount,
     tracedProbes,
     raysPerProbe,
@@ -148,7 +157,11 @@ export function buildViewportContext({
     vsmActivePages,
     activeBvhPrimitives,
     activeCacheCells,
-    skyPixelFraction
+    skyPixelFraction,
+    hwMrtFraction,
+    microComputeFraction,
+    extClosureFraction,
+    windClusterFraction
   };
 }
 
@@ -391,6 +404,42 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/ClassifyBinSort"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 16, // Split-MRT surface + depth + curvature quad
+      writeBytes: c.quarterPixels * 12, // compact workSurface + 64-bin sorted ray queue
+      flops: c.quarterPixels * 64,
+      texels: c.quarterPixels * 4,
+      note: "Hybrid reflections tile classify, curvature estimation & 1-pass 64-bin direction-roughness sort"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceGeometry"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 20, // sorted ray queue + HZB + Merged-CWBVH-8 / L0-L1 SDF nodes
+      writeBytes: c.quarterPixels * 8, // compact hit record / 4C material route queue
+      flops: c.quarterPixels * 240,
+      texels: c.quarterPixels * 10,
+      note: "Hybrid reflections <=40-VGPR direction-sorted Hi-Z & Merged-CWBVH-8 pure geometry traversal"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/ShadeHits"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 18, // 4C compacted hits + PrevLitHistory + GiHitMaterial + WorldWeatherClipmap + SkyCloudIBL
+      writeBytes: c.quarterPixels * 10, // raw specular radiance + R9 paraxial curvature-velocity virtual motion
+      flops: c.quarterPixels * 160,
+      texels: c.quarterPixels * 8,
+      note: "Hybrid reflections 4C material-compacted hit shading & R9 paraxial curvature-velocity virtual motion"
+    })
+  },
+  {
     match: (k) => k.includes("SssrRuntime/Refl/Trace") || k.includes("HybridReflectionsRuntime/Refl/Trace"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
@@ -451,16 +500,106 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("NativeSurface/") || k.includes("Geometry/2B Fast HW MRT") || k.includes("Geometry/2B Extended HW MRT") || k.includes("Geometry/2B Wind Velocity") || k.includes("Geometry/HW 1/8 VT Feedback"),
+    match: (k) => k.includes("Geometry/HW 1/8 VT Feedback"),
     eval: (c) => ({
-      activeElements: c.internalPixels,
-      unit: "internal-px",
-      readBytes: c.internalPixels * 12, // visibility/cluster attributes + BCn VT texels
-      writeBytes: c.internalPixels * 16, // compact Split-MRT G-Buffer
-      flops: c.internalPixels * 140,
-      texels: c.internalPixels * 4,
-      note: "Split-MRT surface shading & G-Buffer pack"
+      activeElements: c.eighthPixels,
+      unit: "eighth-px",
+      readBytes: c.eighthPixels * 12, // 1/8x1/8 depth/vis + cluster UV attributes (zero BCn texture samples)
+      writeBytes: c.eighthPixels * 4, // 1/8x1/8 u32 vt_feedback page request
+      flops: c.eighthPixels * 64,
+      texels: 0,
+      note: "1/8x1/8 resolution hardware stochastic dual-mip VT page feedback (1/64 internal pixels)"
     })
+  },
+  {
+    match: (k) => k.includes("Geometry/2B Wind Velocity"),
+    eval: (c) => {
+      const px = Math.max(1, Math.round(c.internalPixels * c.windClusterFraction));
+      return {
+        activeElements: px,
+        unit: "wind-px",
+        readBytes: px * 16,
+        writeBytes: px * 4,
+        flops: px * 72,
+        texels: 0,
+        note: "WPO/foliage cluster motion-vector velocity sub-pass"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("NativeSurface/MicroVisAttrInterpolate"),
+    eval: (c) => {
+      const px = Math.max(1, Math.round(c.internalPixels * c.microComputeFraction));
+      return {
+        activeElements: px,
+        unit: "micro-px",
+        readBytes: px * 16, // rg32uint vis + V5 compressed cluster vertex/index attributes
+        writeBytes: px * 16, // compact perspective-correct UV + analytic ddx/ddy + oct normal/tangent
+        flops: px * 96,
+        texels: 0,
+        note: "idTech-8-style <=36-VGPR decoupled micro-triangle attribute & analytic gradient interpolation"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("NativeSurface/TileClosureShade"),
+    eval: (c) => {
+      const px = Math.max(1, Math.round(c.internalPixels * c.extClosureFraction));
+      return {
+        activeElements: px,
+        unit: "closure-px",
+        readBytes: c.tile8x8Count * 16 + px * 16, // active ext tile queue + interpolated attributes + BCn VT
+        writeBytes: c.tile8x8Count * 32 + px * 20, // 32 B 8x8 dual-bitmask POPC header + 16-32 B variable OpenPBR closure slabs
+        flops: px * 144,
+        texels: px * 3,
+        note: "8x8 Dual-Bitmask (POPC) Variable-Slab (0/16/32 B) sparse OpenPBR closure pool evaluation"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Geometry/2B Fast HW MRT") || k.includes("Geometry/2B-Uber Fast HW MRT"),
+    eval: (c) => {
+      const px = Math.max(1, Math.round(c.internalPixels * c.hwMrtFraction));
+      return {
+        activeElements: px,
+        unit: "hw-mrt-px",
+        readBytes: px * 12, // Early-Z equal depth + visibility winner identity guard + shared VT BCn atlases
+        writeBytes: px * 16, // compact Split-MRT G-Buffer (RT0 + RT1 + RT2 = 16 B/px)
+        flops: px * 120,
+        texels: px * 4,
+        note: "Scheme 2B-Uber zero-switch VT hardware Early-Z Split-MRT surface shading"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Geometry/2B Extended HW MRT"),
+    eval: (c) => {
+      const px = Math.max(1, Math.round(c.internalPixels * c.extClosureFraction));
+      return {
+        activeElements: px,
+        unit: "ext-mrt-px",
+        readBytes: px * 12,
+        writeBytes: px * 32, // legacy RT0..RT3 (32 B color, 40 B total non-Core attachment bytes; retired in G)
+        flops: px * 160,
+        texels: px * 5,
+        note: "Legacy Extended HW MRT (slated for retirement in favor of 8x8 Sparse Tile Closure Pool)"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("NativeSurface/"),
+    eval: (c) => {
+      const px = Math.max(1, Math.round(c.internalPixels * c.microComputeFraction));
+      return {
+        activeElements: px,
+        unit: "micro-px",
+        readBytes: px * 16, // micro-triangle attributes + shared VT BCn atlases + 512^2 WorldWeatherClipmap
+        writeBytes: px * 16, // compact Split-MRT G-Buffer (RT0 + RT1 + RT2 = 16 B/px)
+        flops: px * 140,
+        texels: px * 4,
+        note: "Micro-triangle / MASK compute surface shading (exposes !usesVt / 24-class spill when p50Ms bloats)"
+      };
+    }
   },
   {
     match: (k) => k.includes("Environment/Sky-Only Early-Z"),
@@ -685,6 +824,117 @@ const RULES = [
       flops: c.quarterPixels * 64,
       texels: c.quarterPixels * 5,
       note: "Post-process HDR bloom / local-exposure pyramid stage"
+    })
+  },
+  {
+    match: (k) => k.includes("ViewGeometryExecution/Geometry/first traversal") || k.includes("ViewGeometryExecution/Geometry/second traversal"),
+    eval: () => {
+      const workItems = 65536;
+      return {
+        activeElements: workItems,
+        unit: "vg-clusters",
+        readBytes: workItems * 64,
+        writeBytes: workItems * 32,
+        flops: workItems * 96,
+        texels: 0,
+        note: "Two-phase Virtual Geometry BVH/DAG traversal & HZB occlusion culling"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("ViewGeometryExecution/Geometry/frozen instances"),
+    eval: () => {
+      const instances = 16384;
+      return {
+        activeElements: instances,
+        unit: "instances",
+        readBytes: instances * 128,
+        writeBytes: instances * 32,
+        flops: instances * 64,
+        texels: 0,
+        note: "Frozen instance transform/bounds & frustum visibility preparation"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("HierarchicalWorkGenerator/") || k.includes("MeshletWorkCandidate/") || k.includes("ShadowMeshletBounds/") || k.includes("FrameGeometryVertices/") || k.includes("GeometryQueryWorkingSet/"),
+    eval: () => {
+      const workItems = 65536;
+      return {
+        activeElements: workItems,
+        unit: "vg-clusters",
+        readBytes: workItems * 64,
+        writeBytes: workItems * 32,
+        flops: workItems * 96,
+        texels: 0,
+        note: "Virtual Geometry hierarchical BVH/DAG culling, meshlet candidate compaction & query working set"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("LocalLightWorkGenerator/"),
+    eval: (c) => {
+      const tiles = Math.ceil(c.internalWidth / 16) * Math.ceil(c.internalHeight / 16);
+      return {
+        activeElements: tiles,
+        unit: "light-tiles",
+        readBytes: tiles * 64,
+        writeBytes: tiles * 32,
+        flops: tiles * 128,
+        texels: 0,
+        note: "Local light tile-slice culling and active worklist generation"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("VirtualTextureFeedback/"),
+    eval: (c) => ({
+      activeElements: c.eighthPixels,
+      unit: "vt-feedback-px",
+      readBytes: c.eighthPixels * 4,
+      writeBytes: c.eighthPixels * 4,
+      flops: c.eighthPixels * 16,
+      texels: 0,
+      note: "Virtual texture feedback buffer tile reduction & residency request packing"
+    })
+  },
+  {
+    match: (k) => k.includes("PrecipitationOcclusionPass/"),
+    eval: () => {
+      const texels = 512 * 512;
+      return {
+        activeElements: texels,
+        unit: "occ-texels",
+        readBytes: texels * 4,
+        writeBytes: texels * 4,
+        flops: texels * 16,
+        texels: 0,
+        note: "512x512 top-down orthographic roof shelter / precipitation occlusion depth map"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("PrecipitationPass/") || k.includes("LightningBoltPass/"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "weather-fx",
+      readBytes: c.quarterPixels * 8,
+      writeBytes: c.quarterPixels * 8,
+      flops: c.quarterPixels * 32,
+      texels: c.quarterPixels,
+      note: "3D precipitation simulation/render or forked lightning bolt pass"
+    })
+  },
+  {
+    match: (k) => k.includes("GroundCoverPass/") || k.includes("OctahedralImpostorPass/"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "foliage-px",
+      readBytes: c.quarterPixels * 24,
+      writeBytes: c.quarterPixels * 16,
+      flops: c.quarterPixels * 96,
+      texels: c.quarterPixels * 4,
+      note: "Instanced ground-cover grass / distant octahedral tree impostor pass"
     })
   },
   {
@@ -1098,6 +1348,10 @@ export const FEATURE_OWNERS = Object.freeze({
   precipitation: {
     passPatterns: [/precipitation/i, /lightning/i],
     memoryOwners: ["PrecipitationPass", "PrecipitationOcclusionPass", "LightningBoltPass"]
+  },
+  weather: {
+    passPatterns: [/weatherclipmap/i, /worldweather/i],
+    memoryOwners: ["WorldWeatherClipmap", "WeatherClipmapResources"]
   }
 });
 

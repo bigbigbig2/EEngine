@@ -60,7 +60,9 @@ export function t1Quality(o) {
     sd: o.seed ?? 0,
     fg: o.filterGlossy ?? 0,
     jd: !!o.judge,
-    lb: o.lobeBounces ?? null
+    lb: o.lobeBounces ?? null,
+    // Keep default (skipSunRender falsy) byte-identical to existing R0b caches while isolating skip-sun ensemble seeds.
+    ...(o.skipSunRender ? { noSun: true } : {})
   };
 }
 
@@ -622,17 +624,18 @@ export function loadT1(dir) {
 
 /**
  * Unbiased linear-radiance ensemble average across K >= 2 independent-seed T1 cache directories (variance = sigma^2 / K).
- * Rejects duplicate seeds/directories, mismatched scene/camera/settings identity, or non-finite radiance values.
+ * Streams one seed at a time (cutting peak RAM & HDD I/O by Kx when `planes` is narrowed, e.g. `["main.combined"]`),
+ * and rejects duplicate seeds/directories, mismatched scene/camera/blender/settings identity, or non-finite radiance values.
  */
-export function combineT1SeedEnsemble(runs, { blender = null, hash = true } = {}) {
+export function combineT1SeedEnsemble(runs, { blender = null, hash = true, planes = null } = {}) {
   if (!Array.isArray(runs) || runs.length < 2) {
     return { status: "INVALID", reason: "combineT1SeedEnsemble requires >= 2 independent-seed T1 runs" };
   }
+  const planeAllow = Array.isArray(planes) && planes.length > 0 ? new Set(planes) : null;
   const dirs = [];
   const seeds = [];
-  const loaded = [];
-  let baseCfg = null;
-  let baseCam = null;
+  const metas = [];
+  let baseIdentity = null;
 
   for (const item of runs) {
     const dir = typeof item === "string" ? item : item?.dir;
@@ -655,85 +658,145 @@ export function combineT1SeedEnsemble(runs, { blender = null, hash = true } = {}
     if (seeds.includes(seed)) {
       return { status: "INVALID", reason: `duplicate seed ${seed} in T1 ensemble` };
     }
-    const cfg = {
+    const sceneJsonPath = join(absDir, "scene.json");
+    const sceneObj = existsSync(sceneJsonPath) ? JSON.parse(readFileSync(sceneJsonPath, "utf8")) : null;
+    const sceneBinPath = join(absDir, "scene.bin");
+    const sceneBinSig = existsSync(sceneBinPath)
+      ? (hash
+          ? createHash("sha256").update(readFileSync(sceneBinPath)).digest("hex")
+          : String(statSync(sceneBinPath).size))
+      : null;
+    const blenderMajorMinor = meta.blenderVersion ? String(meta.blenderVersion).split(".").slice(0, 2).join(".") : null;
+    const identity = JSON.stringify({
       width: meta.width,
       height: meta.height,
       samples: meta.samples,
       tier: meta.tier ?? null,
-      settings: meta.settings ? { ...meta.settings, seed: undefined } : null
-    };
-    const sceneJsonPath = join(absDir, "scene.json");
-    const camJson = existsSync(sceneJsonPath) ? JSON.stringify(JSON.parse(readFileSync(sceneJsonPath, "utf8")).camera ?? null) : null;
-    if (!baseCfg) {
-      baseCfg = JSON.stringify(cfg);
-      baseCam = camJson;
-    } else if (JSON.stringify(cfg) !== baseCfg || camJson !== baseCam) {
-      return { status: "INVALID", reason: "T1 ensemble members differ in resolution, camera, or render quality settings" };
+      blenderMajorMinor,
+      glassMaterials: meta.glassMaterials ?? null,
+      lightScale: meta.lightScale ?? meta.calibrationScale ?? null,
+      settings: meta.settings ? { ...meta.settings, seed: undefined } : null,
+      sceneHash: typeof item === "object" && item?.sceneHash ? item.sceneHash : null,
+      sceneBinSig,
+      camera: sceneObj?.camera ?? null,
+      environment: sceneObj?.environment ?? null,
+      environmentMap: sceneObj?.environmentMap ?? null,
+      sun: sceneObj?.sun ?? null,
+      meshCount: Array.isArray(sceneObj?.meshes) ? sceneObj.meshes.length : null
+    });
+    if (!baseIdentity) {
+      baseIdentity = identity;
+    } else if (identity !== baseIdentity) {
+      return { status: "INVALID", reason: "T1 ensemble members differ in scene, blender, resolution, camera, or render quality identity" };
     }
     dirs.push(absDir);
     seeds.push(seed);
-    loaded.push(loadT1(absDir));
+    metas.push(meta);
   }
 
-  const k = loaded.length;
+  const k = dirs.length;
   const invK = 1 / k;
-  const averageGroup = (groupName) => {
-    const keys = Object.keys(loaded[0][groupName] ?? {});
-    const out = {};
-    for (const key of keys) {
-      if (!loaded.every((entry) => entry[groupName]?.[key]?.length === loaded[0][groupName][key].length)) {
-        continue;
-      }
-      const len = loaded[0][groupName][key].length;
-      if (key === "position" || key === "normal") {
-        out[key] = loaded[0][groupName][key].slice();
-        continue;
-      }
-      const sum = new Float32Array(len);
-      for (let m = 0; m < k; m++) {
-        const src = loaded[m][groupName][key];
-        for (let i = 0; i < len; i++) {
-          const val = src[i];
-          if (!Number.isFinite(val)) {
-            return { error: `non-finite value in ${groupName}.${key} of seed ${seeds[m]}` };
-          }
-          sum[i] += val;
-        }
-      }
-      for (let i = 0; i < len; i++) {
-        sum[i] *= invK;
-      }
-      out[key] = sum;
+  const half = Math.floor(k / 2);
+
+  const loadPlane = (dir, meta, groupName, key) => {
+    const p = meta.planes?.[groupName]?.[key];
+    if (!p?.file) {
+      return null;
     }
-    return { out };
+    const buf = readFileSync(join(dir, p.file));
+    const data = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4).slice();
+    if (key === "position" || key === "normal") {
+      for (let i = 0; i < data.length; i += 3) {
+        const y = data[i + 1];
+        data[i + 1] = data[i + 2];
+        data[i + 2] = -y;
+      }
+    }
+    return data;
   };
 
-  const mainAvg = averageGroup("main");
-  if (mainAvg.error) {
-    return { status: "INVALID", reason: mainAvg.error };
+  const outGroups = { main: {}, sun: {} };
+  const accumulators = { main: new Map(), sun: new Map() };
+  let halfA = null;
+  let halfB = null;
+
+  for (const groupName of ["main", "sun"]) {
+    for (const key of Object.keys(metas[0].planes?.[groupName] ?? {})) {
+      const fqKey = `${groupName}.${key}`;
+      if (planeAllow && !planeAllow.has(fqKey)) {
+        continue;
+      }
+      if (!metas.every((m) => m.planes?.[groupName]?.[key]?.file)) {
+        continue;
+      }
+      if (key === "position" || key === "normal") {
+        outGroups[groupName][key] = loadPlane(dirs[0], metas[0], groupName, key);
+        continue;
+      }
+      accumulators[groupName].set(key, null);
+    }
   }
-  const sunAvg = averageGroup("sun");
-  if (sunAvg.error) {
-    return { status: "INVALID", reason: sunAvg.error };
+
+  for (let m = 0; m < k; m++) {
+    for (const groupName of ["main", "sun"]) {
+      for (const [key, acc] of accumulators[groupName].entries()) {
+        const src = loadPlane(dirs[m], metas[m], groupName, key);
+        if (!src) {
+          continue;
+        }
+        let sum = acc;
+        if (!sum) {
+          sum = new Float64Array(src.length);
+          accumulators[groupName].set(key, sum);
+          if (groupName === "main" && key === "combined" && half >= 1) {
+            halfA = new Float64Array(src.length);
+            halfB = new Float64Array(src.length);
+          }
+        } else if (src.length !== sum.length) {
+          return { status: "INVALID", reason: `plane length mismatch in ${groupName}.${key} of seed ${seeds[m]}` };
+        }
+        const isFirstHalf = groupName === "main" && key === "combined" && half >= 1 && m < half;
+        const isSecondHalf = groupName === "main" && key === "combined" && half >= 1 && m >= k - half;
+        for (let i = 0; i < src.length; i++) {
+          const val = src[i];
+          if (!Number.isFinite(val)) {
+            return { status: "INVALID", reason: `non-finite value in ${groupName}.${key} of seed ${seeds[m]}` };
+          }
+          sum[i] += val;
+          if (isFirstHalf) {
+            halfA[i] += val;
+          } else if (isSecondHalf) {
+            halfB[i] += val;
+          }
+        }
+      }
+    }
+  }
+
+  for (const groupName of ["main", "sun"]) {
+    for (const [key, sum] of accumulators[groupName].entries()) {
+      if (!sum) {
+        continue;
+      }
+      const out = new Float32Array(sum.length);
+      for (let i = 0; i < sum.length; i++) {
+        out[i] = sum[i] * invK;
+      }
+      outGroups[groupName][key] = out;
+    }
   }
 
   // Split-half linear RGB relative MAD (`firstHalf` vs `secondHalf`) quantifies residual Monte Carlo self-noise.
-  const half = Math.floor(k / 2);
-  const combLen = mainAvg.out.combined.length;
+  const combLen = outGroups.main.combined?.length ?? 0;
   const splitHalfRelMad = [0, 0, 0];
-  if (half >= 1) {
+  if (half >= 1 && halfA && halfB && combLen > 0) {
+    const invHalf = 1 / half;
     for (let c = 0; c < 3; c++) {
       let absDiff = 0;
       let meanSum = 0;
       for (let idx = c; idx < combLen; idx += 3) {
-        let a = 0;
-        let b = 0;
-        for (let m = 0; m < half; m++) {
-          a += loaded[m].main.combined[idx];
-          b += loaded[k - 1 - m].main.combined[idx];
-        }
-        a /= half;
-        b /= half;
+        const a = halfA[idx] * invHalf;
+        const b = halfB[idx] * invHalf;
         absDiff += Math.abs(a - b);
         meanSum += 0.5 * (a + b);
       }
@@ -741,7 +804,7 @@ export function combineT1SeedEnsemble(runs, { blender = null, hash = true } = {}
     }
   }
 
-  const perSeedSamples = loaded[0].meta.samples ?? 0;
+  const perSeedSamples = metas[0].samples ?? 0;
   return {
     status: "VALID",
     seedCount: k,
@@ -750,9 +813,9 @@ export function combineT1SeedEnsemble(runs, { blender = null, hash = true } = {}
     samplesPerSeed: perSeedSamples,
     effectiveSamples: perSeedSamples * k,
     splitHalfRelMad,
-    meta: { ...loaded[0].meta, seeds, seedCount: k, effectiveSamples: perSeedSamples * k },
-    main: mainAvg.out,
-    sun: sunAvg.out
+    meta: { ...metas[0], seeds, seedCount: k, effectiveSamples: perSeedSamples * k },
+    main: outGroups.main,
+    sun: outGroups.sun
   };
 }
 
