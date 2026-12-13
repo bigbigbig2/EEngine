@@ -25,7 +25,7 @@ import {
   timingInvalidReason
 } from "../diagnostics/lib/roofline-model.mjs";
 import { clockInvalidReason, probeGpuClockLock, sampleGpuClocks } from "../diagnostics/lib/gpu-clock.mjs";
-import { parseRooflineArgs } from "../diagnostics/roofline-ledger.mjs";
+import { aggregateMotionTailCaptures, parseRooflineArgs } from "../diagnostics/roofline-ledger.mjs";
 
 test("GPU reference profiles reproduce docs/performance/README.md §2.2 physical 1080p bandwidth floors", () => {
   const px1080 = 1920 * 1080;
@@ -107,6 +107,27 @@ test("P2 evaluateTailSpikes: abolishes 16.67 ms fixed cap while catching catastr
   assert.equal(spiked.status, "FAIL");
   assert.equal(spiked.checks.maxRatioOk, false);
   assert.equal(spiked.checks.spikeExcessOk, false);
+
+  // 3 x 32-frame chunked perf.capture payloads from roofline-ledger --motion must aggregate frameSamples.commandMs cleanly.
+  const smoothChunks = [0, 1, 2].map(() => ({
+    gpuCommandMs: { p50: 15.0, p95: 16.0, max: 16.5 },
+    frameSamples: { commandMs: Array.from({ length: 32 }, (_, i) => 14.5 + (i % 4) * 0.3) },
+    hostAttemptWallMs: { max: 19.2 }
+  }));
+  const smoothTail = aggregateMotionTailCaptures(smoothChunks);
+  assert.equal(smoothTail.status, "PASS");
+  assert.equal(smoothTail.metrics.count, 96);
+  assert.equal(smoothTail.metrics.hostMaxMs, 19.2);
+
+  const spikedChunks = structuredClone(smoothChunks);
+  spikedChunks[1].frameSamples.commandMs[10] = 68.4;
+  spikedChunks[1].hostAttemptWallMs.max = 75.0;
+  const spikedTail = aggregateMotionTailCaptures(spikedChunks);
+  assert.equal(spikedTail.status, "FAIL");
+  assert.equal(spikedTail.metrics.count, 96);
+  assert.equal(spikedTail.metrics.maxMs, 68.4);
+  assert.equal(spikedTail.metrics.hostMaxMs, 75.0);
+  assert.equal(aggregateMotionTailCaptures([{ gpuCommandMs: { p50: 15 } }]).status, "INVALID");
 });
 
 test("P4 evaluateZeroWhenOff: enforces strict 0 Pass / 0 B on disabled subsystems", () => {

@@ -130,6 +130,21 @@ async function setupDeterministicStart(session, adapter, caseDef, dynamicsPatch)
   await waitWorldSdfQuiet(session, adapter);
 }
 
+async function waitPreparedAtFrozenTime(session, adapter, { timeoutMs = 20_000 } = {}) {
+  const startCount = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await adapter.step(session, 1, 0);
+    const ready = await session.page.evaluate((prev) => {
+      const r = globalThis.__EENGINE_ECP__?.renderer;
+      return !!r?.inspectAuditProducts?.() && (r._defaultViewState?.frameCount ?? 0) > prev;
+    }, startCount);
+    if (ready) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`video-parity: renderer did not produce prepared audit products within ${timeoutMs} ms at frozen time`);
+}
+
 async function lockSharedDisplayTransform(session) {
   // Ensure auto-exposure does not drift independently between Pass 1 (Live FSR3/TAA) and Pass 2 (T2 Reference).
   const locked = await session.page.evaluate(() => {
@@ -212,21 +227,8 @@ async function main() {
       const st = await session.ecp("visual", "set_capture_taps", { taps: ["taa.output"] });
       if (!st.armed) throw new Error("video-parity: taa.output tap could not be armed");
     }
-    // Wait until async pipeline preparation for the requested renderScale finishes and commits real frames.
-    {
-      const fg0 = await session.ecp("arch", "audit_framegraph", {});
-      const baseFrame = Number(fg0?.frameCount ?? 0);
-      let lastFrame = baseFrame;
-      const deadline = Date.now() + 20000;
-      while (Date.now() < deadline) {
-        await adapter.step(session, 2, 0);
-        const fg = await session.ecp("arch", "audit_framegraph", {});
-        const cur = Number(fg?.frameCount ?? 0);
-        if (cur >= baseFrame + 2) break;
-        if (cur === lastFrame) await new Promise((r) => setTimeout(r, 50));
-        lastFrame = cur;
-      }
-    }
+    // Wait for async extent/upscale pipeline preparation (e.g. 0.67x FSR3/TSR) at dt=0 before warm-up frames.
+    await waitPreparedAtFrozenTime(session, adapter);
     await adapter.step(session, args.warmFrames, 0); // converge GI & history at t = 0 without advancing dynamic clock
     const display = await lockSharedDisplayTransform(session);
 
@@ -268,6 +270,7 @@ async function main() {
     await setT2(session, t2, true);
     await adapter.setPose(session, cam0);
     await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+    await waitPreparedAtFrozenTime(session, adapter);
     await adapter.step(session, args.warmFrames, 0);
     // A3: T2 is a reference only after it reached a steady state at frozen time (variants live, no TAA restart).
     const t2Settle = await settleT2(session, adapter);

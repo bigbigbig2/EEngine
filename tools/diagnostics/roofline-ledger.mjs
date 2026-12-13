@@ -183,6 +183,40 @@ async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, d
   }, { hook, frames, warmup, driver });
 }
 
+export function aggregateMotionTailCaptures(captures) {
+  const gpuSamples = [];
+  let hostMax = null;
+  for (const cap of captures ?? []) {
+    const chunk = Array.isArray(cap?.frameSamples?.commandMs)
+      ? cap.frameSamples.commandMs
+      : Array.isArray(cap?.frameSamplesMs)
+        ? cap.frameSamplesMs
+        : [];
+    for (const v of chunk) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) gpuSamples.push(v);
+    }
+    const hm = typeof cap?.hostAttemptWallMs?.max === "number" && Number.isFinite(cap.hostAttemptWallMs.max)
+      ? cap.hostAttemptWallMs.max
+      : Array.isArray(cap?.hostAttemptWallMs) && cap.hostAttemptWallMs.length
+        ? Math.max(...cap.hostAttemptWallMs.filter((v) => typeof v === "number" && Number.isFinite(v)))
+        : null;
+    if (hm !== null) hostMax = hostMax === null ? hm : Math.max(hostMax, hm);
+  }
+  if (!gpuSamples.length) {
+    return evaluateTailSpikes(null, hostMax !== null ? { max: hostMax } : null);
+  }
+  const sorted = [...gpuSamples].sort((a, b) => a - b);
+  const pct = (q) => sorted[Math.min(sorted.length - 1, Math.floor((q / 100) * (sorted.length - 1)))];
+  const gpuStats = {
+    count: sorted.length,
+    p50: pct(50),
+    p95: pct(95),
+    p99: pct(99),
+    max: sorted[sorted.length - 1]
+  };
+  return evaluateTailSpikes(gpuStats, hostMax !== null ? { max: hostMax } : null);
+}
+
 export function renderRooflineHtml(report) {
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const cls = (st) => (st === "PASS" || st === "healthy" ? "ok" : st === "FAIL" || st === "roofline-debt" ? "bad" : "mid");
