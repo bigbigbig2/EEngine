@@ -18,7 +18,9 @@ import {
 import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 import {
   NATIVE_TAA_WGSL,
-  NATIVE_TSR_ACCUMULATE_WGSL
+  NATIVE_TSR_ACCUMULATE_WGSL,
+  NATIVE_TSR_BLOCK_SHADING_WGSL,
+  NATIVE_TSR_PREPARE_WGSL
 } from "../../.test-dist/render/temporal/NativeTaaRuntime.js";
 
 function makeCamera(yawRad, x = 0, y = 0, z = 0) {
@@ -82,14 +84,21 @@ test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA ag
   assert.ok(SSSR_TEMPORAL_WGSL.includes("clipped_conf"));
   assert.ok(SSSR_TEMPORAL_WGSL.includes("v_clip.w > 0.05"));
 
-  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("let vel_px = clamp_render_pixel(nearest_input);"));
+  // TSR-a (Native TSR v2 3-Pass + 1.0x TAA alignment):
+  // - Perspective-adaptive depthPrevious disocclusion (R10)
+  // - Full-resolution 12-tap Lanczos2 linear history with center 2x2 deringing clamp
+  // - Independent 8-frame block shading-change detector decoupled from geometric lock (R1-R3)
+  // - Piecewise-linear knee tonemap on [0, K] with full FP16 65504 preservation (Q12/R12)
+  assert.ok(NATIVE_TSR_PREPARE_WGSL.includes("compute_depth_disocclusion("));
+  assert.ok(NATIVE_TSR_BLOCK_SHADING_WGSL.includes("block_memory_out"));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("let vel_px = clamp_render_pixel(input_position);"));
   assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("textureLoad(dilated_velocity, vel_px, 0)"));
-  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("min(1.38"));
-  assert.ok(NATIVE_TAA_WGSL.includes("vel_decay_1x"));
-
-  // M3: static-receiver moving-shadow unlock prevents static_lock from retaining multi-second ghost trails
-  assert.ok(NATIVE_TAA_WGSL.includes("let shadow_shift_1x = select("));
-  assert.ok(NATIVE_TAA_WGSL.includes("1.0 - 0.85 * shadow_shift_1x"));
-  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("let shadow_shift = select("));
-  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("1.0 - 0.85 * shadow_shift"));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("sample_history_lanczos12("));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("knee_tonemap("));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("min(1.99"));
+  assert.ok(NATIVE_TAA_WGSL.includes("compute_depth_disocclusion("));
+  assert.ok(NATIVE_TAA_WGSL.includes("sample_history_lanczos12("));
+  assert.ok(NATIVE_TAA_WGSL.includes("knee_tonemap("));
+  assert.ok(!NATIVE_TAA_WGSL.includes("static_lock"), "1.0x TAA must not re-introduce static_lock ghosting");
+  assert.ok(!NATIVE_TSR_ACCUMULATE_WGSL.includes("min(y, 0.9990)"), "TSR must not clip specular radiance via 0.9990 Reinhard");
 });

@@ -42,6 +42,7 @@ export type SceneFrameBindings = Readonly<{
   view: GPUViewContext;
   hzb: HierarchicalZBuffer;
   depth: GPUTextureContext;
+  previousDepth?: GPUTextureContext;
   swapchain: GPUTextureView;
   runtime: GpuRenderWorldRuntime;
   preExposure: PreExposureContract;

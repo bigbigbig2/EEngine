@@ -296,6 +296,22 @@ async function main() {
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("Renderer produced no frame after configuring scene");
     await waitWorldSdfQuiet(session, adapter);
     await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
+    // Wait for async pipeline compilation (e.g. 3-Pass Native TSR v2 at renderScale < 1.0) to finish
+    // and commit at least 2 real frames before driving the perf capture loop.
+    {
+      const fg0 = await session.ecp("arch", "audit_framegraph", {});
+      const baseFrame = Number(fg0?.frameCount ?? 0);
+      let lastFrame = baseFrame;
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        await adapter.step(session, 2);
+        const fg = await session.ecp("arch", "audit_framegraph", {});
+        const cur = Number(fg?.frameCount ?? 0);
+        if (cur >= baseFrame + 2) break;
+        if (cur === lastFrame) await new Promise((r) => setTimeout(r, 50));
+        lastFrame = cur;
+      }
+    }
     const capabilities = await session.ecp("session", "capabilities", {}).catch(() => null);
     const adapterInfo = await session.page.evaluate(async () => {
       const a = await navigator.gpu?.requestAdapter?.();
@@ -414,7 +430,21 @@ async function main() {
     } else if (args.mode === "abba") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
       const runLeg = async (label, overrides, effects) => {
-        if (effects) await session.ecp("perf", "set_effects", effects);
+        if (effects) {
+          await session.ecp("perf", "set_effects", effects);
+          const fg0 = await session.ecp("arch", "audit_framegraph", {});
+          const baseFrame = Number(fg0?.frameCount ?? 0);
+          let lastFrame = baseFrame;
+          const deadline = Date.now() + 20_000;
+          while (Date.now() < deadline) {
+            await adapter.step(session, 2);
+            const fg = await session.ecp("arch", "audit_framegraph", {});
+            const cur = Number(fg?.frameCount ?? 0);
+            if (cur >= baseFrame + 2) break;
+            if (cur === lastFrame) await new Promise((r) => setTimeout(r, 50));
+            lastFrame = cur;
+          }
+        }
         if (overrides?.length) await session.ecp("visual", "set_capture_overrides", { off: overrides });
         else await session.ecp("visual", "clear_capture_overrides", {});
         await adapter.setPose(session, pose);

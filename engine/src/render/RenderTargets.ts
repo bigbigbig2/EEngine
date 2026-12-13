@@ -130,6 +130,10 @@ export class RenderTargets {
     return this.depthHistoryEnabled ? 2 : 1;
   }
 
+  get hasDepthHistory(): boolean {
+    return this.depthHistoryEnabled;
+  }
+
   get previousDepthBytes(): number {
     if (!this.depthHistoryEnabled) return 0;
     return this.depthPrevious.gpu_memory_usage;
@@ -158,7 +162,11 @@ export class RenderTargets {
         // Hierarchical depth lives in the dedicated rg16float HZB owner. The
         // double-buffered depth32float targets expose and preserve mip 0 only.
         mipLevelCount: 1,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC |
+          GPUTextureUsage.COPY_DST
       })
     );
   }

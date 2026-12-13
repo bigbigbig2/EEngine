@@ -165,6 +165,7 @@ async function collectCoreShaders() {
   const radMod = await importEngineModule("render/temporal/GpuRadiometryPass.js");
   await safeAdd("native_taa_1x", "temporal", () => taaMod.NATIVE_TAA_WGSL);
   await safeAdd("native_tsr_prepare", "temporal", () => taaMod.NATIVE_TSR_PREPARE_WGSL);
+  await safeAdd("native_tsr_block_shading", "temporal", () => taaMod.NATIVE_TSR_BLOCK_SHADING_WGSL);
   await safeAdd("native_tsr_accumulate", "temporal", () => taaMod.NATIVE_TSR_ACCUMULATE_WGSL);
   await safeAdd("temporal_seed_classify", "temporal", () => seedMod.NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL);
   await safeAdd("radiometry_histogram_reduce", "temporal", () => radMod.GPU_RADIOMETRY_WGSL);

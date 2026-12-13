@@ -5071,6 +5071,22 @@ export class Renderer {
       }
 
       state.targets.setFrameIndex(sampleIndex);
+      const wantDepthHistory = temporalPolicy !== "bypass";
+      const retiredPreviousDepth = state.targets.setDepthHistoryEnabled(
+        this._graphics.textures,
+        wantDepthHistory
+      );
+      if (retiredPreviousDepth !== null) {
+        const retireFence = state.lastFence;
+        void retireFence.then(
+          () => {
+            retiredPreviousDepth.destroy();
+          },
+          () => {
+            retiredPreviousDepth.destroy();
+          }
+        );
+      }
       const environmentSource =
         scene.physical_environment.source === "physical" && world.physical === null
           ? "none"
@@ -5994,6 +6010,7 @@ export class Renderer {
         view,
         hzb,
         depth: state.targets.depth,
+        previousDepth: state.targets.hasDepthHistory ? state.targets.depthPrevious : undefined,
         swapchain: this.observationOutput(observation, batch).createView(),
         runtime,
         preExposure,

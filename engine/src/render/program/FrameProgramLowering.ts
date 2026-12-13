@@ -37,6 +37,7 @@ import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "..
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
+import { fsr3JitterPhaseCount } from "../TemporalJitterController.js";
 import type {
   VisibilityFeature,
   PackedVisibilityOutputs,
@@ -336,6 +337,19 @@ function compileSceneGraph(
     hwVtLastActive = active;
     return active;
   };
+  const resolveTsrMipBias = (frame: SceneFrameBindings): number => {
+    if (request.internalWidth >= request.outputWidth) {
+      return 0;
+    }
+    const baseBias = Math.log2(request.internalWidth / request.outputWidth);
+    if (frameTemporalPolicy(request) === "bypass") {
+      return baseBias;
+    }
+    const phaseCount = fsr3JitterPhaseCount(request.internalWidth, request.outputWidth);
+    const converged = Math.min(1, Math.max(0, frame.nativeTaa.preparedFrameIndex / Math.max(1, phaseCount)));
+    // Convergence-gated -1.0 super-sampling MIP bias (reaches log2(0.67) - 1.0 = -1.58 once 1 Halton cycle settles).
+    return baseBias - converged;
+  };
   const makeScheme2BContext = (
     currentDeferredGbuf: ResourceId | undefined,
     currentVtFeedback: ResourceId | undefined,
@@ -348,10 +362,7 @@ function compileSceneGraph(
             const frame = nativeFrame.bindings;
             return {
               enable: scheme2bEnabledFor(frame),
-              mipBias:
-                request.internalWidth < request.outputWidth
-                  ? Math.log2(request.internalWidth / request.outputWidth)
-                  : 0,
+              mipBias: resolveTsrMipBias(frame),
               frameIndex: frame.frameIndex,
               lightingMode:
                 PHYSICAL_LIGHTING_DIAGNOSTICS[
@@ -1533,8 +1544,7 @@ function compileSceneGraph(
       depth: frame.depth.gpu_texture,
       reactive: texture(reactive),
       temporalActive: frameTemporalPolicy(request) !== "bypass",
-      mipBias:
-        request.internalWidth < request.outputWidth ? Math.log2(request.internalWidth / request.outputWidth) : 0,
+      mipBias: resolveTsrMipBias(frame),
       geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
       publication: material.publication,
       routes: material.routes,
@@ -2912,12 +2922,18 @@ function compileSceneGraph(
   }
   let reconstructedRadiance = reconstructionInput;
   if (temporalPolicy === "native" || temporalPolicy === "upscale") {
+    const previousDepthId = graph.import_resource(
+      "Temporal/previous depth",
+      { kind: "imported", domain: "internal-full", label: "depth32float previous" },
+      bind("previous-depth", (bindings) => bindings.previousDepth ?? bindings.depth)
+    );
     reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
       initial.nativeTaa.addToGraph(
         graph,
         {
           color: reconstructionInput,
           depth: sceneDepth,
+          previousDepth: previousDepthId,
           seed,
           response: inlineTemporalClassify ? reactive : undefined,
           identity,
@@ -2941,6 +2957,29 @@ function compileSceneGraph(
         (name, resolve) => bind(`native-taa/${name}`, (bindings) => resolve(bindings.nativeTaa))
       )
     );
+    // When GroundCover replaced sceneDepth with transient gcDepthId, copy final sceneDepth back
+    // into persistent depthCurrent after NativeTaa so next frame's depthPrevious sees grass + impostors.
+    if (sceneDepth !== result.frame.depth) {
+      const syncDepthNode = graph.withStage("native-taa", "NativeTaa", () =>
+        graph.add("Temporal/sync depth history", nativeFrame, (data, resources, context) => {
+          const frame = data.bindings;
+          const command = context.encoder as GPUCommandContext;
+          const src = resources.get(sceneDepth) as GPUTexture & { gpu_texture?: GPUTexture };
+          const dst = frame.depth.gpu_texture;
+          const srcTex = src?.gpu_texture ?? src;
+          if (srcTex && dst && srcTex !== dst) {
+            command.gpu_encoder.copyTextureToTexture(
+              { texture: srcTex },
+              { texture: dst },
+              [request.internalWidth, request.internalHeight, 1]
+            );
+          }
+        })
+      );
+      syncDepthNode.read(sceneDepth);
+      syncDepthNode.read(reconstructedRadiance);
+      syncDepthNode.make_side_effect();
+    }
   }
   if (hasSeparateTranslucency && !aoTemporalPreview) {
     const separateOpaqueInput = reconstructedRadiance;

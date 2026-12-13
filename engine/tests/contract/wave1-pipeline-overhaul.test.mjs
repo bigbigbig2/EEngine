@@ -35,6 +35,7 @@ import { AO_PROFILES } from "../../.test-dist/render/ao/AmbientOcclusionSettings
 import {
   NATIVE_TAA_WGSL,
   NATIVE_TSR_PREPARE_WGSL,
+  NATIVE_TSR_BLOCK_SHADING_WGSL,
   NATIVE_TSR_ACCUMULATE_WGSL
 } from "../../.test-dist/render/temporal/NativeTaaRuntime.js";
 import { opaqueDeferredEnvGiWgsl, opaqueDeferredSunShadowWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -127,12 +128,16 @@ test("W1.3: ContactAoPass uses half-res ceil extent, Core r16float/r32uint outpu
   assert.match(dirWgsl, /var<workgroup> wg_ao_bent/);
 });
 
-test("W1.4: NativeTaaRuntime unifies 1.00x static 1-tap fast path and 0.50x..0.99x 2-pass Native TSR", () => {
+test("W1.4: NativeTaaRuntime unifies 1.00x 1-pass TAA and 0.50x..0.99x 3-pass Native TSR v2", () => {
   assert.match(NATIVE_TAA_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /var<workgroup> tile_depth/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /dilated_velocity/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /tsr_meta/);
+  assert.match(NATIVE_TSR_PREPARE_WGSL, /luma_history_out/);
+  assert.match(NATIVE_TSR_BLOCK_SHADING_WGSL, /block_memory_out/);
+  assert.match(NATIVE_TSR_BLOCK_SHADING_WGSL, /shading_change_out/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /lanczos2_approx_sq|lanczos2/);
-  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /sample_history_catmull_rom|catmull_rom/);
+  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /sample_history_lanczos12/);
+  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /next_convergence/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
 });

@@ -212,6 +212,21 @@ async function main() {
       const st = await session.ecp("visual", "set_capture_taps", { taps: ["taa.output"] });
       if (!st.armed) throw new Error("video-parity: taa.output tap could not be armed");
     }
+    // Wait until async pipeline preparation for the requested renderScale finishes and commits real frames.
+    {
+      const fg0 = await session.ecp("arch", "audit_framegraph", {});
+      const baseFrame = Number(fg0?.frameCount ?? 0);
+      let lastFrame = baseFrame;
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline) {
+        await adapter.step(session, 2, 0);
+        const fg = await session.ecp("arch", "audit_framegraph", {});
+        const cur = Number(fg?.frameCount ?? 0);
+        if (cur >= baseFrame + 2) break;
+        if (cur === lastFrame) await new Promise((r) => setTimeout(r, 50));
+        lastFrame = cur;
+      }
+    }
     await adapter.step(session, args.warmFrames, 0); // converge GI & history at t = 0 without advancing dynamic clock
     const display = await lockSharedDisplayTransform(session);
 

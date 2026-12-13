@@ -1263,7 +1263,10 @@ function summarizeMetricTotals(records, groups, familyLabel, frame, armId) {
     for (let roi = 0; roi < 8; roi++) {
       for (let k = 0; k < 12; k++) {
         const value = records[(group * 8 + roi) * 12 + k];
-        assert.ok(Number.isFinite(value), `${familyLabel}/${frame}/${armId}: non-finite metric`);
+        assert.ok(
+          Number.isFinite(value),
+          `${familyLabel}/${frame}/${armId}: non-finite metric (group=${group}, roi=${roi}, k=${k}, value=${value})`
+        );
         totals[roi][k] = k === 2 || k === 10 ? Math.max(totals[roi][k], value) : totals[roi][k] + value;
       }
     }
@@ -1400,9 +1403,30 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
         createTex(rw, rh, NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
         createTex(rw, rh, NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
       ],
-      depth: createTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+      depth: [
+        createTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+        createTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+      ],
     };
   }
+
+  // Exact finite Reverse-Z projection matching depthPipeline: d = ((1000*0.1)/999.9)/z - 0.1/999.9.
+  // Passing [inv(P), I, I, P] guarantees P * inv(P) = I (zero static camera motion) while supplying
+  // valid p22 = 0.1/999.9, p32 = 100/999.9 for perspective-adaptive depthPrevious disocclusion (R10).
+  const tsrP22 = 0.1 / 999.9;
+  const tsrP32 = (1000.0 * 0.1) / 999.9;
+  const tsrReverseZProj = Object.freeze([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, tsrP22, -1,
+    0, 0, tsrP32, 0,
+  ]);
+  const tsrReverseZInvProj = Object.freeze([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 0, 1 / tsrP32,
+    0, 0, -1, tsrP22 / tsrP32,
+  ]);
 
   function writeFixtureBuffer({ rw, rh, family, frame, phasePeriod, flags, jitter, prevJitter, exp, prevExp }) {
     const ab = new ArrayBuffer(64);
@@ -1440,7 +1464,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
       dom.rw,
       dom.rh,
       frame > 0 && !reset,
-      [IDENTITY_MAT4, IDENTITY_MAT4, IDENTITY_MAT4, IDENTITY_MAT4],
+      [tsrReverseZInvProj, IDENTITY_MAT4, IDENTITY_MAT4, tsrReverseZProj],
       {
         hasDynamicVelocity: true,
         currRevBase: currSlot * 4,
@@ -1491,7 +1515,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
     const dp = enc.beginRenderPass({
       colorAttachments: [],
       depthStencilAttachment: {
-        view: dom.depth.createView(),
+        view: dom.depth[currSlot].createView(),
         depthClearValue: 0,
         depthLoadOp: "clear",
         depthStoreOp: "store",
@@ -1520,7 +1544,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
           bindEntry(2, dom.idU1[currSlot]),
           bindEntry(3, dom.idU1[prevSlot]),
           bindEntry(4, dom.classified),
-          bindEntry(5, dom.depth),
+          bindEntry(5, dom.depth[currSlot]),
           bindEntry(6, seedViewBuf),
           bindEntry(7, instanceRevsBuf),
           bindEntry(8, dummySourceInstancesBuf),
@@ -1611,7 +1635,8 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
         graph,
         {
           color: imp("color", dom.color2020),
-          depth: imp("depth", dom.depth),
+          depth: imp("depth", dom.depth[currSlot]),
+          previousDepth: frame > 0 && !reset ? imp("previousDepth", dom.depth[prevSlot]) : null,
           seed: imp("seed", dom.seedPacked),
           response: imp("response", dom.response),
           identity: imp("identity", dom.idU1[currSlot]),
@@ -1636,7 +1661,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
         graph,
         {
           color: imp("color", dom.color709),
-          depth: imp("depth", dom.depth),
+          depth: imp("depth", dom.depth[currSlot]),
           motion: imp("motion", dom.seedPacked),
           reactiveMask: imp("reactive", dom.classified),
           validityMask: imp("validity", dom.classified),
@@ -1783,16 +1808,24 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
     scaleDomains.set(scale, allocateRenderDomain(rw, rh));
   }
 
+  const phase1xCount = fsr3JitterPhaseCount(outputWidth, outputWidth);
   const maxPhaseCount = Math.max(
     8,
     ...scales.map((s) => fsr3JitterPhaseCount(scaleDomains.get(s).rw, outputWidth))
   );
-  const armCount = 1 + scales.length * 2;
-  const phasePools = Array.from({ length: armCount }, () =>
+  // Scales execute sequentially: reuse 3 pools (native1x=8, nativeLow=maxPhase, fsr3Low=maxPhase)
+  // instead of 5x24=120 1080p rgba16f textures (~2.0 GB -> ~929 MB, prevents 4 GiB VRAM thrashing).
+  const phasePools = [
+    Array.from({ length: phase1xCount }, () =>
+      createTex(outputWidth, outputHeight, "rgba16float", GPUTextureUsage.STORAGE_BINDING)
+    ),
     Array.from({ length: maxPhaseCount }, () =>
       createTex(outputWidth, outputHeight, "rgba16float", GPUTextureUsage.STORAGE_BINDING)
-    )
-  );
+    ),
+    Array.from({ length: maxPhaseCount }, () =>
+      createTex(outputWidth, outputHeight, "rgba16float", GPUTextureUsage.STORAGE_BINDING)
+    ),
+  ];
 
   const scaleReports = [];
   const allCandidateGapFailures = [];
@@ -1873,7 +1906,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
             family,
             frame,
             phasePeriod: phaseLow,
-            phaseTextures: phasePools[1 + si * 2],
+            phaseTextures: phasePools[1],
             jitter: jitterLow,
             prevJitter: prevJitterLow,
             exp,
@@ -1891,7 +1924,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
             family,
             frame,
             phasePeriod: phaseLow,
-            phaseTextures: phasePools[2 + si * 2],
+            phaseTextures: phasePools[2],
             jitter: jitterLow,
             prevJitter: prevJitterLow,
             exp,
@@ -2001,7 +2034,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
           family: 6,
           frame: f,
           phasePeriod: phaseLow,
-          phaseTextures: phasePools[0],
+          phaseTextures: phasePools[1],
           jitter: j,
           prevJitter: prevJ,
           exp: 1,
@@ -2017,7 +2050,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
           family: 6,
           frame: f,
           phasePeriod: phaseLow,
-          phaseTextures: phasePools[1],
+          phaseTextures: phasePools[2],
           jitter: j,
           prevJitter: prevJ,
           exp: 1,
@@ -2049,7 +2082,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
           family: 6,
           frame: f,
           phasePeriod: phaseLow,
-          phaseTextures: phasePools[0],
+          phaseTextures: phasePools[1],
           jitter: j,
           prevJitter: prevJ,
           exp: 1,
