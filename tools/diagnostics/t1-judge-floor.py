@@ -3,19 +3,17 @@
 Judge-tier reference floor in GATE units (refactoring plan V2 §2.9 R0b / Q14).
 
 t1-seed-noise.mjs reports the Cycles self-noise as an RGB relative MAD, which is not the unit the parity gate uses.
-This tool scores the two independent-seed Cycles references against each other with the SAME FLIP / ColorVideoVDP
-setup and viewing geometry as compare-metrics.py, so the gate's resolving power is known before any engine result is
-read against it:
+This tool scores two independent-seed (or two disjoint multi-seed ensemble) Cycles references against each other with
+the SAME FLIP / ColorVideoVDP setup and viewing geometry as compare-metrics.py, so the gate's resolving power is
+known before any engine result is read against it:
 
-  seedPair    FLIP / JOD of Cycles seed B against Cycles seed A (both through the engine display transform)
-  engine      engine against each seed (engine image of run A), to show how much of the engine error the
-              reference noise alone can explain
-  resolvable  whether the gate thresholds (jodMin, flipMeanMax, flipBelow01Min) sit outside the seed-pair floor.
-              A seed pair is two noisy estimates, so its distance over-states a single reference's noise; this is
-              the conservative side for deciding that a gate is NOT resolvable.
+  seedPair    FLIP (mean, median, p95, <0.1) / JOD of Cycles B against Cycles A (both through the engine display transform)
+  engine      engine against each reference (engine image of run A)
+  resolvable  whether the gate thresholds (jodMin, flipMeanMax, flipMedianMax, flipBelow01Min) sit outside the
+              reference-pair floor.
 
-Usage: python t1-judge-floor.py <compare-dir seed A> <compare-dir seed B> [--out file.json] [--thresholds file]
-Exit: 0 measured, 2 INVALID (identity mismatch or not independent), 3 error.
+Usage: python t1-judge-floor.py <compare-dir A> <compare-dir B> [--out file.json] [--thresholds file]
+Exit: 0 measured, 2 INVALID (identity mismatch or overlapping seeds), 3 error.
 """
 import argparse
 import importlib.util
@@ -33,7 +31,22 @@ spec.loader.exec_module(cm)
 IGNORED_META = {"seed", "renderSeconds", "outputs", "planes"}
 
 
-def ref_identity(dir_):
+def ref_identity(cycles_rec):
+    ens = cycles_rec.get("seedEnsemble")
+    if isinstance(ens, dict) and isinstance(ens.get("seeds"), list) and isinstance(ens.get("dirs"), list) and ens["dirs"]:
+        seeds = [int(s) for s in ens["seeds"]]
+        _, cfg0 = single_dir_identity(ens["dirs"][0])
+        for d in ens["dirs"][1:]:
+            _, cfg_k = single_dir_identity(d)
+            if cfg_k != cfg0:
+                diff = sorted(k for k in set(cfg0) | set(cfg_k) if cfg0.get(k) != cfg_k.get(k))
+                raise ValueError(f"ensemble member identity differs: {diff}")
+        return seeds, {**cfg0, "seedCount": len(seeds)}
+    seed, cfg = single_dir_identity(cycles_rec["dir"])
+    return [seed], {**cfg, "seedCount": 1}
+
+
+def single_dir_identity(dir_):
     with open(os.path.join(dir_, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     cfg = {k: v for k, v in meta.items() if k not in IGNORED_META}
@@ -46,6 +59,7 @@ def stats(ref, test):
     mean, err, _ = cm.flip_ldr(ref, test)
     return {
         "flipMean": round(mean, 4),
+        "flipMedian": round(float(np.median(err)), 4),
         "flipP95": round(float(np.percentile(err, 95)), 4),
         "flipBelow01": round(float((err < 0.1).mean()), 4),
         "jod": cm.jod(ref, test),
@@ -80,11 +94,10 @@ def main():
     for pid in ids:
         ea, eb = pose_entry(sums[0], pid), pose_entry(sums[1], pid)
         try:
-            da, db = ea["cycles"]["dir"], eb["cycles"]["dir"]
-            sa, ia = ref_identity(da)
-            sb, ib = ref_identity(db)
-            if os.path.abspath(da) == os.path.abspath(db) or sa == sb:
-                raise ValueError("not independent: same seed or cache")
+            sa, ia = ref_identity(ea["cycles"])
+            sb, ib = ref_identity(eb["cycles"])
+            if set(sa) & set(sb):
+                raise ValueError(f"not independent: overlapping seeds {sorted(set(sa) & set(sb))}")
             if ia != ib:
                 diff = sorted(k for k in set(ia) | set(ib) if ia.get(k) != ib.get(k))
                 raise ValueError(f"reference identity differs beyond seed: {diff}")
@@ -96,16 +109,19 @@ def main():
             pair = stats(ca, cb)
             vs_a, vs_b = stats(ca, eng), stats(cb, eng)
             jod_ok = isinstance(pair["jod"], (int, float))
+            med_cap = th.get("flipMedianMax", th["flipMeanMax"])
             resolvable = {
                 "jod": bool(jod_ok and pair["jod"] > th["jodMin"]),
                 "flipMean": pair["flipMean"] < th["flipMeanMax"],
+                "flipMedian": pair["flipMedian"] < med_cap,
                 "flipBelow01": pair["flipBelow01"] > th["flipBelow01Min"],
             }
             poses[pid] = {
                 "status": "PASS",
-                "seeds": [sa, sb],
+                "seeds": [sa[0], sb[0]] if len(sa) == 1 and len(sb) == 1 else [sa, sb],
                 "tier": ia.get("tier"),
                 "samples": ia.get("samples"),
+                "effectiveSamples": int(ia.get("samples", 0)) * int(ia.get("seedCount", 1)),
                 "seedPair": pair,
                 "engineVsSeedA": vs_a,
                 "engineVsSeedB": vs_b,
@@ -118,8 +134,14 @@ def main():
             statuses.append("INVALID")
         print(json.dumps({"pose": pid, **poses[pid]}, ensure_ascii=False), flush=True)
     status = "INVALID" if (not statuses or "INVALID" in statuses) else "PASS"
-    out = {"protocol": "eengine-r0b-judge-floor-v1", "status": status, "runs": roots, "thresholds": th,
-           "viewingGeometry": cm.VIEW[1], "poses": poses}
+    out = {
+        "protocol": "eengine-r0b-judge-floor-v2",
+        "status": status,
+        "runs": roots,
+        "thresholds": th,
+        "viewingGeometry": cm.VIEW[1],
+        "poses": poses,
+    }
     path = args.out or os.path.join(os.path.dirname(os.path.dirname(HERE)), ".local", "validation", "r0b-q14-judge-floor.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:

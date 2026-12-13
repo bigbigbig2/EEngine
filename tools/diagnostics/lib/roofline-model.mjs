@@ -23,16 +23,22 @@ function singleTimingInvalidReason(capture) {
 
 export function timingInvalidReason(capture) {
   const top = singleTimingInvalidReason(capture);
-  if (top) return top;
+  if (top) {
+    return top;
+  }
   if (Array.isArray(capture?.segments) && capture.segments.length > 0) {
     for (let i = 0; i < capture.segments.length; i++) {
       const segBad = singleTimingInvalidReason(capture.segments[i]);
-      if (segBad) return `segment ${i}: ${segBad}`;
+      if (segBad) {
+        return `segment ${i}: ${segBad}`;
+      }
     }
     const allClockSamples = capture.segments.flatMap((s) => [s?.clock?.before, s?.clock?.after]).filter(Boolean);
     if (allClockSamples.length >= 2) {
       const spanBad = clockInvalidReason({ samples: allClockSamples });
-      if (spanBad) return spanBad;
+      if (spanBad) {
+        return spanBad;
+      }
     }
   }
   return null;
@@ -76,16 +82,21 @@ export function resolveGpuProfile(hint = null) {
     };
   }
   const s = String(hint ?? "").toLowerCase();
-  if (s.includes("2060")) return GPU_PROFILES["rtx-2060-super"];
-  if (s.includes("1650") || !s) return GPU_PROFILES["gtx-1650-ti"];
-  if (GPU_PROFILES[s]) return GPU_PROFILES[s];
+  if (s.includes("2060")) {
+    return GPU_PROFILES["rtx-2060-super"];
+  }
+  if (s.includes("1650") || !s) {
+    return GPU_PROFILES["gtx-1650-ti"];
+  }
+  if (GPU_PROFILES[s]) {
+    return GPU_PROFILES[s];
+  }
   return GPU_PROFILES["gtx-1650-ti"];
 }
 
 /**
  * Physical minimum DRAM byte & ALU/TEX workload estimators for canonical EEngine GPU production scopes.
- * Each rule returns `{ readBytes, writeBytes, flops, texels, activeElements, unit, note }` given viewport context:
- *   ctx = { outputWidth, outputHeight, renderScale, activeCacheCells, skyPixelFraction }
+ * Each rule returns `{ readBytes, writeBytes, flops, texels, activeElements, unit, note }` given viewport context.
  * Notice: estimates represent the algorithmic *minimum necessary* cold DRAM/L2-miss traffic & arithmetic so `eta`
  * (`T_floor / T_measured`) genuinely measures proximity to the hardware ceiling (never inflated to hide waste).
  */
@@ -100,16 +111,24 @@ export function buildViewportContext({
   // (GiRenderer.cost.probesPerUpdate / profile) when known; defaults are 1080p performance, full rate.
   probeTile = 16,
   raysPerProbe = 8,
-  probeCheckerboard = false
+  probeCheckerboard = false,
+  probeWorldMissFraction = 0.5,
+  // ContactAoPass defaults to half-resolution (`quarterPixels`); pass false only when full-resolution AO is forced.
+  contactAoHalfRes = true,
+  cloudQuarterResFraction = 0.25,
+  froxelCount = 128 * 72 * 64,
+  vsmActivePages = 64,
+  activeBvhPrimitives = 16384
 } = {}) {
   const internalWidth = Math.max(1, Math.round(outputWidth * renderScale));
   const internalHeight = Math.max(1, Math.round(outputHeight * renderScale));
   const outputPixels = outputWidth * outputHeight;
   const internalPixels = internalWidth * internalHeight;
   const quarterPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2); // 1/2 x 1/2 = 1/4 area
-  // Real probe grid (was internal / 8: 4x the probes and, with 64 rays, 2,073,600 rays at 1080p).
-  const probeCount = Math.ceil(internalWidth / probeTile) * Math.ceil(internalHeight / probeTile);
-  const tracedProbes = probeCheckerboard ? Math.ceil(Math.ceil(internalWidth / probeTile) / 2) * Math.ceil(internalHeight / probeTile) : probeCount;
+  const probeGridWidth = Math.ceil(internalWidth / probeTile);
+  const probeGridHeight = Math.ceil(internalHeight / probeTile);
+  const probeCount = probeGridWidth * probeGridHeight;
+  const tracedProbes = probeCheckerboard ? Math.ceil(probeGridWidth / 2) * probeGridHeight : probeCount;
   return {
     outputWidth,
     outputHeight,
@@ -122,6 +141,12 @@ export function buildViewportContext({
     probeCount,
     tracedProbes,
     raysPerProbe,
+    probeWorldMissFraction,
+    contactAoHalfRes,
+    cloudQuarterResFraction,
+    froxelCount,
+    vsmActivePages,
+    activeBvhPrimitives,
     activeCacheCells,
     skyPixelFraction
   };
@@ -129,14 +154,22 @@ export function buildViewportContext({
 
 // Stages inside the fused screen-probe Scope besides march and world resolve (GiScreenProbes.ts dispatch order).
 const FUSED_SCREEN_STAGES = Object.freeze([
-  "GI/screen probe placement", "GI/screen hit resolve", "GI/screen project", "GI/screen cache store",
-  "GI/screen filter near", "GI/screen filter far", "GI/screen reconstruct", "GI/screen temporal",
-  "GI/screen denoise near", "GI/screen denoise far", "GI/screen probe reproject"
+  "GI/screen probe placement",
+  "GI/screen hit resolve",
+  "GI/screen project",
+  "GI/screen cache store",
+  "GI/screen filter near",
+  "GI/screen filter far",
+  "GI/screen reconstruct",
+  "GI/screen temporal",
+  "GI/screen denoise near",
+  "GI/screen denoise far",
+  "GI/screen probe reproject"
 ]);
 
 const RULES = [
   {
-    match: (k) => k.includes("SurfacePresentPass/"),
+    match: (k) => k.includes("SurfacePresentPass/") || k.includes("View/viewport output"),
     eval: (c) => ({
       activeElements: c.outputPixels,
       unit: "output-px",
@@ -199,7 +232,7 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("Opaque deferred/sun shadow mask"),
+    match: (k) => k.includes("Opaque deferred/sun shadow mask") || k.includes("Opaque directional/position-only resolve"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
@@ -211,15 +244,63 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("Opaque deferred/ReSTIR DI initial"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (20 + 16), // Split-MRT G-Buffer + depth + prev temporal reservoir (16 B)
+      writeBytes: c.internalPixels * 16, // initial/temporal DI reservoir (16 B)
+      flops: c.internalPixels * 240,
+      texels: c.internalPixels * 4,
+      note: "ReSTIR DI stratified candidate generation + temporal reuse"
+    })
+  },
+  {
+    match: (k) => k.includes("Opaque deferred/ReSTIR DI spatial"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (20 + 32), // G-Buffer + current & spatial neighbor reservoirs + VSM shadow
+      writeBytes: c.internalPixels * (16 + 16), // spatial reservoir (16 B) + demodulated diffuse/specular (2x8 B)
+      flops: c.internalPixels * 280,
+      texels: c.internalPixels * 6,
+      note: "ReSTIR DI spatial Jacobian reuse + dual-lobe demodulated shading"
+    })
+  },
+  {
+    match: (k) => k.includes("Opaque deferred/ReSTIR DI ReBLUR-lite"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 28, // demodulated diffuse/specular + history + depth/normal
+      writeBytes: c.internalPixels * 16, // denoised demodulated diffuse/specular
+      flops: c.internalPixels * 160,
+      texels: c.internalPixels * 6,
+      note: "ReSTIR DI ReBLUR-lite variance-guided spatial-temporal denoise"
+    })
+  },
+  {
     match: (k) => k.includes("Opaque deferred/GI half-res resolve"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
-      readBytes: c.quarterPixels * 24 + c.probeCount * 40, // depth/normal + screen-probe SH0/SH1/meta
+      readBytes: c.quarterPixels * 24 + c.probeCount * 40, // depth/normal + screen-probe SH/meta
       writeBytes: c.quarterPixels * 12, // half-res diffuse irradiance + skyVis/AO
       flops: c.quarterPixels * 128,
       texels: c.quarterPixels * 5,
-      note: "Half-res bilateral screen-probe SH-L1 interpolation"
+      note: "Half-res bilateral screen-probe SH interpolation"
+    })
+  },
+  {
+    match: (k) => k.includes("GI/rough specular"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 24 + c.probeCount * 64 * 8, // half-res normal/roughness/depth + 8x8 octFiltered
+      writeBytes: c.quarterPixels * 8, // half-res glossy local bounce + directional sky visibility
+      flops: c.quarterPixels * 144,
+      texels: c.quarterPixels * 6,
+      note: "Half-res directional glossy screen-probe cone + high-res Sky-Cloud IBL factorization"
     })
   },
   {
@@ -248,15 +329,18 @@ const RULES = [
   },
   {
     match: (k) => k.includes("ContactAO/horizon"),
-    eval: (c) => ({
-      activeElements: c.internalPixels,
-      unit: "internal-px",
-      readBytes: c.internalPixels * (4 + 4), // reverse-Z depth + packed G-Buffer normal
-      writeBytes: c.internalPixels * 1, // r8unorm contact AO
-      flops: c.internalPixels * 192,
-      texels: c.internalPixels * 10,
-      note: "Single-pass horizon contact AO + LDS bilateral filter"
-    })
+    eval: (c) => {
+      const aoPx = c.contactAoHalfRes === false ? c.internalPixels : c.quarterPixels;
+      return {
+        activeElements: aoPx,
+        unit: c.contactAoHalfRes === false ? "internal-px" : "quarter-px",
+        readBytes: aoPx * (4 + 4), // reverse-Z depth + packed G-Buffer normal
+        writeBytes: aoPx * 1, // r8unorm contact AO
+        flops: aoPx * 192,
+        texels: aoPx * 10,
+        note: "Single-pass horizon contact AO + LDS bilateral filter (default half-res quarter-px)"
+      };
+    }
   },
   {
     match: (k) => k.includes("XeGTAO/prefilter") || k.includes("XeGtaoPreparationPass"),
@@ -307,7 +391,7 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("SssrRuntime/Refl/Trace"),
+    match: (k) => k.includes("SssrRuntime/Refl/Trace") || k.includes("HybridReflectionsRuntime/Refl/Trace"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
@@ -315,11 +399,11 @@ const RULES = [
       writeBytes: c.quarterPixels * 8, // raw specular hit radiance + hit mask
       flops: c.quarterPixels * 360,
       texels: c.quarterPixels * 18,
-      note: "SSSR hierarchical screen-space ray march"
+      note: "Hybrid reflections hierarchical screen-space & world fallback ray trace"
     })
   },
   {
-    match: (k) => k.includes("SssrRuntime/Refl/Denoise"),
+    match: (k) => k.includes("SssrRuntime/Refl/Denoise") || k.includes("HybridReflectionsRuntime/Refl/Denoise"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
@@ -327,11 +411,11 @@ const RULES = [
       writeBytes: c.quarterPixels * 16, // temporal history + resolved specular
       flops: c.quarterPixels * 140,
       texels: c.quarterPixels * 5,
-      note: "SSSR temporal-spatial reuse & variance clamp"
+      note: "Hybrid reflections temporal-spatial reuse & variance clamp"
     })
   },
   {
-    match: (k) => k.includes("HierarchicalZBuffer/build"),
+    match: (k) => k.includes("HierarchicalZBuffer/build") || k.includes("NearestDepth/reverse-Z mip"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
@@ -339,7 +423,7 @@ const RULES = [
       writeBytes: Math.round(c.internalPixels * 4 * 0.334),
       flops: c.internalPixels * 8,
       texels: c.internalPixels,
-      note: "Single-pass SPD reverse-Z HZB mip pyramid"
+      note: "Single-pass SPD reverse-Z depth mip pyramid"
     })
   },
   {
@@ -355,19 +439,19 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("NativeExecutionBins/"),
+    match: (k) => k.includes("NativeExecutionBins/") || k.includes("NativeRasterWorkPartitions/") || k.includes("NativeTemporalSeed/"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * 8, // rg32uint visibility key
+      readBytes: c.internalPixels * 8, // rg32uint visibility / temporal seed key
       writeBytes: Math.round(c.internalPixels * 4.25), // compact material tile lists + indirect args
       flops: c.internalPixels * 24,
       texels: 0,
-      note: "Material tile classification & bin compaction"
+      note: "Material/seed tile classification & bin compaction"
     })
   },
   {
-    match: (k) => k.includes("NativeSurface/") || k.includes("Geometry/2B Fast HW MRT") || k.includes("Geometry/2B Extended HW MRT"),
+    match: (k) => k.includes("NativeSurface/") || k.includes("Geometry/2B Fast HW MRT") || k.includes("Geometry/2B Extended HW MRT") || k.includes("Geometry/2B Wind Velocity") || k.includes("Geometry/HW 1/8 VT Feedback"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
@@ -394,6 +478,228 @@ const RULES = [
     }
   },
   {
+    match: (k) => k.includes("Environment/empty input clear"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: 0, // ZeroGeometryEnvironment.ts:61 loadOp: "clear" render pass (zero reads, zero draws)
+      writeBytes: c.internalPixels * (8 + 4), // rgba16float empty opaque + depth32float clear store
+      flops: 0,
+      texels: 0,
+      note: "Zero-geometry empty opaque rgba16float + depth32float clear render pass"
+    })
+  },
+  {
+    match: (k) => k.includes("EnvironmentResolvePass/"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (8 + 4 + 8), // pre-fog HDR + depth + integrated cloud/fog
+      writeBytes: c.internalPixels * 8, // resolved environment HDR
+      flops: c.internalPixels * 48,
+      texels: c.internalPixels * 4,
+      note: "Unified sky, cloud & volumetric fog radiative segment composition"
+    })
+  },
+  {
+    match: (k) => k.includes("Foliage/bend screen-space shadows"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 4, // reverse-Z depth buffer wavefront march
+      writeBytes: c.internalPixels * 1, // r8unorm contact shadow mask
+      flops: c.internalPixels * 48,
+      texels: c.internalPixels * 2,
+      note: "Bend studio wavefront screen-space contact shadow compute pass"
+    })
+  },
+  {
+    match: (k) => k.includes("AtmosphereLutResources/"),
+    eval: () => {
+      const lutTexels = 256 * 64 + 192 * 108 + 32 * 32 * 32;
+      return {
+        activeElements: lutTexels,
+        unit: "lut-texels",
+        readBytes: lutTexels * 8,
+        writeBytes: lutTexels * 8,
+        flops: lutTexels * 192,
+        texels: lutTexels * 8,
+        note: "Physical atmosphere transmittance, multi-scatter, SkyView & AerialPerspective LUT update"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Cloud/solar BSM"),
+    eval: () => {
+      const bsmTexels = 3 * 256 * 256;
+      return {
+        activeElements: bsmTexels,
+        unit: "bsm-texels",
+        readBytes: bsmTexels * 8,
+        writeBytes: bsmTexels * 8,
+        flops: bsmTexels * 256,
+        texels: bsmTexels * 16,
+        note: "Multi-cascade volumetric cloud Beer-Shadow Map optical depth march"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Cloud/view integration") || k.includes("Cloud/initial integration") || k.includes("Cloud/repair integration"),
+    eval: (c) => {
+      const cloudRays = Math.max(1, Math.round(c.internalPixels * c.cloudQuarterResFraction));
+      return {
+        activeElements: cloudRays,
+        unit: "cloud-rays",
+        readBytes: cloudRays * 32,
+        writeBytes: cloudRays * 16,
+        flops: cloudRays * 640,
+        texels: cloudRays * 48,
+        note: "Volumetric cloud dual-scattering ray march"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Cloud/temporal resolve") || k.includes("Cloud/reconstruction") || k.includes("Cloud/history classify") || k.includes("Opaque endpoint ") || k.includes("Cloud/demand") || k.includes("Cloud/initial queue") || k.includes("Cloud/repair "),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 24,
+      writeBytes: c.quarterPixels * 16,
+      flops: c.quarterPixels * 96,
+      texels: c.quarterPixels * 6,
+      note: "Volumetric cloud temporal classification, endpoint repair & bilateral reconstruction"
+    })
+  },
+  {
+    match: (k) => k.includes("CloudIBL/") || k.includes("PhysicalSkyIblResources/"),
+    eval: () => {
+      const octTexels = 128 * 128;
+      return {
+        activeElements: octTexels,
+        unit: "ibl-texels",
+        readBytes: octTexels * 16,
+        writeBytes: octTexels * 12,
+        flops: octTexels * 320,
+        texels: octTexels * 16,
+        note: "Unified dynamic Sky-Cloud-Lightning octahedral IBL & SH-L2 field update"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("FogView/inject") || k.includes("Fog/source injection") || k.includes("Fog/media coefficients") || k.includes("Fog/local light receiver union"),
+    eval: (c) => ({
+      activeElements: c.froxelCount,
+      unit: "froxels",
+      readBytes: c.froxelCount * 24,
+      writeBytes: c.froxelCount * 16,
+      flops: c.froxelCount * 192,
+      texels: c.froxelCount * 6,
+      note: "3D Froxel media coefficients, sun/cloud BSM, local light & GI multi-scatter injection"
+    })
+  },
+  {
+    match: (k) => k.includes("FogView/integrate") || k.includes("Camera joint transmission prefix"),
+    eval: (c) => ({
+      activeElements: c.froxelCount,
+      unit: "froxels",
+      readBytes: c.froxelCount * 8,
+      writeBytes: c.froxelCount * 8,
+      flops: c.froxelCount * 32,
+      texels: c.froxelCount,
+      note: "3D Froxel Beer-Lambert front-to-back segment prefix integration (T_AB, S_AB)"
+    })
+  },
+  {
+    match: (k) => k.includes("LightShafts/"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 8,
+      writeBytes: c.quarterPixels * 8,
+      flops: c.quarterPixels * 96,
+      texels: c.quarterPixels * 8,
+      note: "Legacy screen-space radial light shafts (superseded when Froxel volumetric fog is active)"
+    })
+  },
+  {
+    match: (k) => k.includes("VsmReceiverDemandPass/") || k.includes("LocalVSM/demand"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.internalPixels * 4, // depth buffer demand classification
+      writeBytes: 16384 * 4, // virtual page request flags
+      flops: c.quarterPixels * 32,
+      texels: c.quarterPixels,
+      note: "VSM receiver depth scan & virtual page demand marking"
+    })
+  },
+  {
+    match: (k) => k.includes("VsmAtlasRasterPass/") || k.includes("VsmGeometryRaster/") || k.includes("VSM/static-layer") || k.includes("LocalVSM/raster"),
+    eval: (c) => {
+      const shadowTexels = c.vsmActivePages * 128 * 128;
+      return {
+        activeElements: shadowTexels,
+        unit: "vsm-texels",
+        readBytes: shadowTexels * 4,
+        writeBytes: shadowTexels * 4,
+        flops: shadowTexels * 64,
+        texels: 0,
+        note: "VSM / LocalVSM physical page-confined depth rasterization"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("VsmAllocatePagesPass/") || k.includes("VsmDepthBoundsPass/") || k.includes("VsmInvalidationPass/") || k.includes("VsmSamplingPublicationPass/") || k.includes("VSM/selected dirty hierarchy") || k.includes("LocalVSM/allocate"),
+    eval: () => {
+      const pages = 16384;
+      return {
+        activeElements: pages,
+        unit: "vsm-pages",
+        readBytes: pages * 16,
+        writeBytes: pages * 16,
+        flops: pages * 48,
+        texels: 0,
+        note: "VSM virtual page allocation, dirty invalidation & HZB bounds maintenance"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Transparency/"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 16,
+      writeBytes: c.quarterPixels * 16,
+      flops: c.quarterPixels * 128,
+      texels: c.quarterPixels * 4,
+      note: "Layered OIT / Separate Translucency shading & composite lower bound"
+    })
+  },
+  {
+    match: (k) => k.includes("BloomPass/") || k.includes("LocalExposure/"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 8,
+      writeBytes: c.quarterPixels * 8,
+      flops: c.quarterPixels * 64,
+      texels: c.quarterPixels * 5,
+      note: "Post-process HDR bloom / local-exposure pyramid stage"
+    })
+  },
+  {
+    match: (k) => k.includes("GI/LBVH build & refit"),
+    eval: (c) => ({
+      activeElements: c.activeBvhPrimitives,
+      unit: "bvh-primitives",
+      readBytes: c.activeBvhPrimitives * 64,
+      writeBytes: c.activeBvhPrimitives * 64,
+      flops: c.activeBvhPrimitives * 192,
+      texels: 0,
+      note: "GPU Morton radix sort + BVH/CWBVH internal node refit"
+    })
+  },
+  {
     match: (k) => k.includes("GI/screen march"),
     eval: (c) => {
       const rays = c.tracedProbes * c.raysPerProbe; // real traced probes x rays per probe
@@ -411,7 +717,7 @@ const RULES = [
   {
     match: (k) => k.includes("GI/world trace") || k.includes("GI/screen world resolve"),
     eval: (c) => {
-      const rays = c.probeCount * 32; // conservative half-miss off-screen SDF rays
+      const rays = Math.max(1, Math.round(c.tracedProbes * c.raysPerProbe * c.probeWorldMissFraction));
       return {
         activeElements: rays,
         unit: "sdf-rays",
@@ -419,9 +725,48 @@ const RULES = [
         writeBytes: rays * 8,
         flops: rays * 260,
         texels: rays * 10,
-        note: "Two-level sparse World SDF sphere-tracing & SurfaceCache lookup"
+        note: "Two-level sparse World SDF sphere-tracing & SurfaceCache lookup (off-screen miss subset)"
       };
     }
+  },
+  {
+    match: (k) => k.includes("GI/screen hit resolve"),
+    eval: (c) => {
+      const rays = c.tracedProbes * c.raysPerProbe;
+      return {
+        activeElements: rays,
+        unit: "probe-rays",
+        readBytes: rays * 16, // hit coords + prevLit radiance / sky visibility
+        writeBytes: rays * 8, // resolved probe ray radiance + distance
+        flops: rays * 96,
+        texels: rays * 2,
+        note: "Screen-probe per-ray screen/world hit radiance & sky-visibility resolve"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("GI/screen probe placement") || k.includes("GI/screen cache store") || k.includes("GI/screen probe reproject"),
+    eval: (c) => ({
+      activeElements: c.probeCount,
+      unit: "probes",
+      readBytes: c.probeCount * 64, // depth/normal tile + previous probe header
+      writeBytes: c.probeCount * 32, // placed/reprojected probe header or world-cache feedback entry
+      flops: c.probeCount * 128,
+      texels: c.probeCount * 2,
+      note: "Screen-probe per-tile placement, temporal reprojection & world-cache feedback"
+    })
+  },
+  {
+    match: (k) => k.includes("GI/screen project"),
+    eval: (c) => ({
+      activeElements: c.probeCount,
+      unit: "probes",
+      readBytes: c.probeCount * 64 * 8, // 8x8 octahedral filtered probe radiance
+      writeBytes: c.probeCount * 48, // SH-L1/L2 irradiance coefficients + sky visibility
+      flops: c.probeCount * 64 * 36,
+      texels: c.probeCount * 64,
+      note: "Screen-probe 8x8 octahedral -> SH irradiance projection"
+    })
   },
   {
     // One Scope (241) around the 13 screen-probe dispatches (GiScreenProbes.ts "GI/ScreenProbes"). The floor is
@@ -450,7 +795,7 @@ const RULES = [
       writeBytes: c.probeCount * 64 * 8,
       flops: c.probeCount * 64 * 64,
       texels: c.probeCount * 64 * 2,
-      note: "Screen-probe octahedral filter / SH-L1 projection / temporal"
+      note: "Screen-probe 8x8 octahedral spatial/temporal filter & denoise"
     })
   },
   {
@@ -468,7 +813,9 @@ const RULES = [
 ];
 
 function round(v, d = 4) {
-  if (typeof v !== "number" || !Number.isFinite(v)) return null;
+  if (typeof v !== "number" || !Number.isFinite(v)) {
+    return null;
+  }
   const k = 10 ** d;
   return Math.round(v * k) / k;
 }
@@ -509,8 +856,11 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
   const tFloorMs = Math.max(tBwMs, tAluMs, tTexMs);
 
   let bottleneck = "Bandwidth-bound";
-  if (tAluMs >= tBwMs && tAluMs >= tTexMs) bottleneck = "Compute/SFU-bound";
-  else if (tTexMs >= tBwMs && tTexMs >= tAluMs) bottleneck = "Texture-bound";
+  if (tAluMs >= tBwMs && tAluMs >= tTexMs) {
+    bottleneck = "Compute/SFU-bound";
+  } else if (tTexMs >= tBwMs && tTexMs >= tAluMs) {
+    bottleneck = "Texture-bound";
+  }
 
   const rawEta = p50Ms > 1e-6 ? tFloorMs / p50Ms : null;
   const status =
@@ -559,6 +909,7 @@ export function evaluateSteadyRoofline({
   gpuProfile,
   viewport = [1920, 1080],
   renderScale = 1.0,
+  viewportOptions = {},
   thresholds = {}
 }) {
   const th = {
@@ -568,6 +919,7 @@ export function evaluateSteadyRoofline({
     maxDeadResources: 0,
     maxHistoryStorms: 0,
     maxLivePasses: null, // optional architecture fusion gate (e.g. M5 target <= 20)
+    minModeledTimeCoverage: null, // optional anti-exemption gate (e.g. >= 0.85 prevents unmodeled scopes from hiding debt)
     ...thresholds
   };
 
@@ -578,7 +930,9 @@ export function evaluateSteadyRoofline({
     };
   }
   const timingBad = timingInvalidReason(capture);
-  if (timingBad) return { status: "INVALID", reason: timingBad };
+  if (timingBad) {
+    return { status: "INVALID", reason: timingBad };
+  }
   const prodP50 = capture.gpuProductionUnionMs?.p50 ?? capture.gpuCommandMs?.p50 ?? null;
   const cmdP50 = capture.gpuCommandMs?.p50 ?? prodP50;
   if (!(typeof prodP50 === "number" && prodP50 > 0)) {
@@ -589,7 +943,8 @@ export function evaluateSteadyRoofline({
   const ctx = buildViewportContext({
     outputWidth: viewport[0],
     outputHeight: viewport[1],
-    renderScale
+    renderScale,
+    ...viewportOptions
   });
 
   const rawScopes = capture.allScopes ?? capture.topScopes ?? [];
@@ -598,6 +953,8 @@ export function evaluateSteadyRoofline({
 
   let modeledFloorSumMs = 0;
   let modeledMeasuredSumMs = 0;
+  let unmodeledMeasuredSumMs = 0;
+  let unmodeledScopeCount = 0;
   let totalDramMiB = 0;
   const debtScopes = [];
   for (const s of scopes) {
@@ -608,9 +965,14 @@ export function evaluateSteadyRoofline({
       if (s.p50Ms >= th.minScopeMsForDebt && s.eta !== null && s.eta < th.minScopeEta) {
         debtScopes.push({ key: s.key, p50Ms: s.p50Ms, tFloorMs: s.tFloorMs, etaPct: s.etaPct, wasteMs: s.wasteMs, bottleneck: s.bottleneck });
       }
+    } else {
+      unmodeledMeasuredSumMs += s.p50Ms ?? 0;
+      unmodeledScopeCount += 1;
     }
   }
 
+  const totalScopeSumMs = modeledMeasuredSumMs + unmodeledMeasuredSumMs;
+  const modeledTimeCoverage = totalScopeSumMs > 0 ? modeledMeasuredSumMs / totalScopeSumMs : 1.0;
   const unattrP50 = capture.gpuUnattributedMs?.p50 ?? Math.max(0, cmdP50 - prodP50);
   const unattributedFraction = cmdP50 > 0 ? unattrP50 / cmdP50 : 0;
   const modeledEta = modeledMeasuredSumMs > 0 ? modeledFloorSumMs / modeledMeasuredSumMs : null;
@@ -625,7 +987,8 @@ export function evaluateSteadyRoofline({
     noDeadTransientResources: deadResources <= th.maxDeadResources,
     noTemporalHistoryStorms: historyStorms <= th.maxHistoryStorms,
     scopeRooflineFloorMet: debtScopes.length === 0,
-    ...(th.maxLivePasses !== null && livePassCount !== null ? { passFusionCap: livePassCount <= th.maxLivePasses } : {})
+    ...(th.maxLivePasses !== null && livePassCount !== null ? { passFusionCap: livePassCount <= th.maxLivePasses } : {}),
+    ...(th.minModeledTimeCoverage !== null ? { modeledCoverageMet: modeledTimeCoverage >= th.minModeledTimeCoverage } : {})
   };
 
   return {
@@ -642,6 +1005,9 @@ export function evaluateSteadyRoofline({
       unattributedFraction: round(unattributedFraction, 4),
       modeledFloorSumMs: round(modeledFloorSumMs, 4),
       modeledMeasuredSumMs: round(modeledMeasuredSumMs, 4),
+      unmodeledMeasuredSumMs: round(unmodeledMeasuredSumMs, 4),
+      unmodeledScopeCount,
+      modeledTimeCoverage: round(modeledTimeCoverage, 4),
       modeledAggregateEta: modeledEta !== null ? round(modeledEta, 4) : null,
       modeledAggregateEtaPct: modeledEta !== null ? round(modeledEta * 100, 1) : null,
       modeledDramTrafficMiB: round(totalDramMiB, 2),
@@ -705,15 +1071,18 @@ export function evaluateTailSpikes(frameStats, hostStats = null, thresholds = {}
  * P4 Anchor A5 (`0 Pass / 0 B` when feature is disabled) Gate (`docs/performance/README.md` §3 P4).
  * Verifies that turning off a subsystem removes all its live FrameGraph passes and retains 0 B of active VRAM.
  */
+const REFLECTION_OWNER_SPEC = Object.freeze({
+  passPatterns: [/sssr/i, /hybridreflections/i, /^Refl\//i],
+  memoryOwners: ["SssrRuntime", "SssrDebug", "HybridReflectionsRuntime", "HybridReflectionsDebug"]
+});
+
 export const FEATURE_OWNERS = Object.freeze({
   ao: {
     passPatterns: [/xegtao/i, /contactao/i, /\bao\b/i],
     memoryOwners: ["XeGtaoPreparationPass", "XeGtaoMainPass", "XeGtaoFilterPass", "XeGtaoTemporal", "ContactAoPass"]
   },
-  sssr: {
-    passPatterns: [/sssr/i],
-    memoryOwners: ["SssrRuntime", "SssrDebug"]
-  },
+  sssr: REFLECTION_OWNER_SPEC,
+  reflections: REFLECTION_OWNER_SPEC,
   gi: {
     passPatterns: [/^GI\//i, /screen probe/i, /surface cache/i, /world sdf/i, /gi half-res/i],
     memoryOwners: ["GI", "GiRenderer", "GiWorldSdf", "GiSurfaceCache", "GiScreenProbes", "GiSceneLease", "GiSceneMaterials", "GiLightGrid"]
@@ -734,8 +1103,12 @@ export const FEATURE_OWNERS = Object.freeze({
 
 export function evaluateZeroWhenOff({ feature, frameGraph, memoryAudit, allowedResidualBytes = 0 }) {
   const spec = FEATURE_OWNERS[feature];
-  if (!spec) throw new Error(`Unknown feature '${feature}' (known: ${Object.keys(FEATURE_OWNERS).join(", ")})`);
-  if (!frameGraph?.available) return { status: "INVALID", feature, reason: "FrameGraph audit unavailable" };
+  if (!spec) {
+    throw new Error(`Unknown feature '${feature}' (known: ${Object.keys(FEATURE_OWNERS).join(", ")})`);
+  }
+  if (!frameGraph?.available) {
+    return { status: "INVALID", feature, reason: "FrameGraph audit unavailable" };
+  }
 
   const residualPasses = (frameGraph.passes ?? [])
     .filter((p) => !p.culled && spec.passPatterns.some((re) => re.test(p.name) || (p.owner && re.test(p.owner))))
@@ -813,47 +1186,50 @@ export function evaluateBreakEvenCard({ addFixedMs, deleteMaxMs, measured = null
 }
 
 /**
- * Serial 4-Leg `A1 -> B1 -> B2 -> A2` ABBA Comparison Gate (`docs/performance/README.md` §3 P1).
- * Cancels linear thermal drift and invalidates noisy runs when `|A2 - A1|/min(A1,A2)` or `|B2 - B1|/min(B1,B2)` > `maxDriftPct` (5 %).
- */
-/**
  * Net-win judgement for an optimisation claim (plan V2 §7.1 rule 4).
- * Independent unit = LEG, not frame: every leg is reset, re-settled and runs at its own thermal point, and the
- * real identical-arms run on GTX 1650 Ti (A3, 2026-12-12) showed a 0.22 ms (~1 %) leg-to-leg residual that a
- * frame-block interval called "significant". The decision interval therefore uses the pooled leg variance
- * s² = ((A1−A2)² + (B1−B2)²) / 4 with df = 2 (t = 4.303, 95 %), SE(diff) = s. Frame blocks of `blockFrames`
- * only add a within-leg floor (SE = max(leg SE, block SE)).
- * Even leg units do not remove the POSITIONAL effect (legs 2–3 run hotter; ABBA cancels only linear drift): the
- * same identical-arms run gave legs 23.42 / 23.73 / 23.77 / 23.53 ms, a 0.27 ms "difference" with a leg interval
- * that excludes zero. So a claim also needs the same-host identical-arms calibration `nullResidualMs` (plan V2
- * §2.4: a difference inside the self-comparison noise stays undecided); the half-width is at least 2x it, and
- * without a calibration the result is UNCOVERED. PASS (net win) only when the upper bound < 0; FAIL
- * ("regression") only when the lower bound > 0; otherwise UNCOVERED. Identical arms and a 1 % slower B never PASS.
+ * Independent unit = LEG, not frame: every leg is reset, re-settled and runs at its own thermal point.
  */
 export function abbaNetWin({ A1, B1, B2, A2 }, { blockFrames = 8, minBlocks = 6, tLeg = 4.303, tBlock = 2.0, nullResidualMs = null } = {}) {
   const series = [A1, A2, B1, B2].map((l) => (Array.isArray(l?.frameSamplesMs) ? l.frameSamplesMs : null));
-  if (!series.every(Array.isArray)) return { status: "UNCOVERED", reason: "legs carry no raw frameSamplesMs" };
+  if (!series.every(Array.isArray)) {
+    return { status: "UNCOVERED", reason: "legs carry no raw frameSamplesMs" };
+  }
   const mean = (x) => x.reduce((p, q) => p + q, 0) / x.length;
-  const blocks = (s) => { const out = []; for (let i = 0; i + blockFrames <= s.length; i += blockFrames) out.push(mean(s.slice(i, i + blockFrames))); return out; };
+  const blocks = (s) => {
+    const out = [];
+    for (let i = 0; i + blockFrames <= s.length; i += blockFrames) {
+      out.push(mean(s.slice(i, i + blockFrames)));
+    }
+    return out;
+  };
   const [ba1, ba2, bb1, bb2] = series.map(blocks);
-  const A = [...ba1, ...ba2], B = [...bb1, ...bb2];
-  if (A.length < minBlocks || B.length < minBlocks) return { status: "UNCOVERED", reason: `blocks A=${A.length} B=${B.length} < ${minBlocks}` };
+  const A = [...ba1, ...ba2];
+  const B = [...bb1, ...bb2];
+  if (A.length < minBlocks || B.length < minBlocks) {
+    return { status: "UNCOVERED", reason: `blocks A=${A.length} B=${B.length} < ${minBlocks}` };
+  }
   const [a1, a2, b1, b2] = series.map(mean);
   const diff = 0.5 * (b1 + b2) - 0.5 * (a1 + a2);
   const legSe = Math.sqrt(((a1 - a2) ** 2 + (b1 - b2) ** 2) / 4);
   const varOf = (x, m) => x.reduce((p, q) => p + (q - m) ** 2, 0) / (x.length - 1);
-  const mA = mean(A), mB = mean(B);
+  const mA = mean(A);
+  const mB = mean(B);
   const blockSe = Math.sqrt(varOf(A, mA) / A.length + varOf(B, mB) / B.length);
   const calibrated = Number.isFinite(nullResidualMs);
   const half = Math.max(tLeg * legSe, tBlock * blockSe, calibrated ? 2 * Math.abs(nullResidualMs) : 0);
-  const upper = diff + half, lower = diff - half;
+  const upper = diff + half;
+  const lower = diff - half;
   const status = !calibrated ? "UNCOVERED" : upper < 0 ? "PASS" : lower > 0 ? "FAIL" : "UNCOVERED";
   return {
     status,
     claim: !calibrated ? "no identical-arms calibration on this host: no claim" : status === "PASS" ? "net win" : status === "FAIL" ? "regression" : "unresolved (inside the calibrated null band)",
     nullResidualMs: calibrated ? round(nullResidualMs, 5) : null,
-    diffMs: round(diff, 5), upperMs: round(upper, 5), lowerMs: round(lower, 5),
-    legSeMs: round(legSe, 5), blockSeMs: round(blockSe, 5), legMeansMs: [a1, b1, b2, a2].map((v) => round(v, 4)),
+    diffMs: round(diff, 5),
+    upperMs: round(upper, 5),
+    lowerMs: round(lower, 5),
+    legSeMs: round(legSe, 5),
+    blockSeMs: round(blockSe, 5),
+    legMeansMs: [a1, b1, b2, a2].map((v) => round(v, 4)),
     blocks: { A: A.length, B: B.length, blockFrames }
   };
 }
@@ -865,10 +1241,15 @@ export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
       return { status: "INVALID", reason: `Leg ${label} lacks hardware GPU timestamp-query.` };
     }
     const timingBad = timingInvalidReason(leg);
-    if (timingBad) return { status: "INVALID", reason: `Leg ${label}: ${timingBad}` };
+    if (timingBad) {
+      return { status: "INVALID", reason: `Leg ${label}: ${timingBad}` };
+    }
   }
   const valOf = (leg) => leg.gpuProductionUnionMs?.p50 ?? leg.gpuCommandMs?.p50 ?? null;
-  const a1 = valOf(A1), b1 = valOf(B1), b2 = valOf(B2), a2 = valOf(A2);
+  const a1 = valOf(A1);
+  const b1 = valOf(B1);
+  const b2 = valOf(B2);
+  const a2 = valOf(A2);
   if (![a1, b1, b2, a2].every((x) => typeof x === "number" && x > 0)) {
     return { status: "INVALID", reason: "One or more ABBA legs reported missing/zero GPU P50." };
   }
@@ -899,14 +1280,19 @@ export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
     }
     return m;
   };
-  const mA1 = collect(A1), mA2 = collect(A2), mB1 = collect(B1), mB2 = collect(B2);
+  const mA1 = collect(A1);
+  const mA2 = collect(A2);
+  const mB1 = collect(B1);
+  const mB2 = collect(B2);
   const keys = new Set([...mA1.keys(), ...mA2.keys(), ...mB1.keys(), ...mB2.keys()]);
   const scopeDeltas = [];
   for (const k of keys) {
     const sa = 0.5 * ((mA1.get(k) ?? 0) + (mA2.get(k) ?? 0));
     const sb = 0.5 * ((mB1.get(k) ?? 0) + (mB2.get(k) ?? 0));
     const d = sb - sa;
-    if (Math.max(sa, sb) < 0.01) continue;
+    if (Math.max(sa, sb) < 0.01) {
+      continue;
+    }
     scopeDeltas.push({
       scope: k,
       aMs: round(sa),

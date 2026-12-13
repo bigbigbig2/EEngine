@@ -107,12 +107,19 @@
     {
       "id": "environment",
       "match": [
-        "engine/src/render/environment/"
+        "engine/src/render/environment/",
+        "engine/src/shaders/atmosphere/",
+        "engine/src/shaders/clouds.ts",
+        "engine/src/shaders/fog.ts",
+        "engine/src/shaders/physical_sky_ibl.ts",
+        "engine/src/shaders/native/native_surface_weather.ts",
+        "engine/src/shaders/foliage/foliage_weather.ts"
       ],
       "layer": "L5",
       "cases": [
         "pg-t3-white-furnace",
-        "pg-seed-gi-lab"
+        "pg-seed-gi-lab",
+        "pg-lighting-parity"
       ]
     },
     {
@@ -222,6 +229,7 @@
             "tools/tests/diagnostics-temporal.test.mjs",
             "tools/tests/diagnostics-term-attribution.test.mjs",
             "tools/tests/diagnostics-upgrade.test.mjs",
+            "tools/tests/diagnostics-usgrf-ruler-v2.test.mjs",
             "tools/tests/diagnostics-velocity.test.mjs",
             "tools/tests/diagnostics-viewing-geometry.test.mjs",
             "tools/tests/diagnostics-warm-l1.test.mjs"

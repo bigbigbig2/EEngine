@@ -90,8 +90,8 @@ def write_jpg(path, rgb, q=90):
         buf.tofile(path)
 
 
-# ---- R0-3 (refactoring plan V2 §2.9): local and pre-tonemap statistics. REPORT only: none of these gate a pose
-# until their thresholds are calibrated against the two-seed noise floor and a human flip test and approved.
+# ---- R0-3 (refactoring plan V2 §2.9): local and pre-tonemap statistics. REPORT only by default until explicit
+# thresholds (e.g. worstRoiMeanMax / hdrFlipMeanMax) are calibrated against the multi-seed floor and approved.
 ROI_SIZE = 64
 ROI_STRIDE = 32
 EDGE_DILATE = 5
@@ -137,7 +137,18 @@ def block_bootstrap(err, stat, block=BOOT_BLOCK, n=BOOT_N, seed=0):
         return None
     blocks = err[:by * block, :bx * block].reshape(by, block, bx, block).swapaxes(1, 2).reshape(by * bx, block * block)
     rng = np.random.default_rng(seed)
-    vals = [stat(blocks[rng.integers(0, len(blocks), len(blocks))].ravel()) for _ in range(n)]
+    num_blocks = len(blocks)
+    if stat is np.mean:
+        # Exact identity for equal-sized blocks: mean of resampled pixels == mean of resampled block means (1024x less memory).
+        block_means = blocks.mean(axis=1, dtype=np.float64)
+        vals = [float(block_means[rng.integers(0, num_blocks, num_blocks)].mean()) for _ in range(n)]
+    else:
+        # Reuse a single scratch buffer across resamples so CUDA-heavy Windows processes do not hit commit exhaustion.
+        scratch = np.empty_like(blocks)
+        vals = []
+        for _ in range(n):
+            np.take(blocks, rng.integers(0, num_blocks, num_blocks), axis=0, out=scratch)
+            vals.append(float(stat(scratch.ravel())))
     lo, hi = np.percentile(vals, [2.5, 97.5])
     return [round(float(lo), 4), round(float(hi), 4)]
 
@@ -146,6 +157,7 @@ def local_stats(err, ref_rgb):
     band = edge_band(ref_rgb)
     rois = worst_rois(err)
     p95 = lambda a: float(np.percentile(a, 95))
+    p95_inplace = lambda a: float(np.percentile(a, 95, overwrite_input=True))
     return {
         "verdict": "REPORT",
         "flipP95": round(p95(err), 4),
@@ -156,7 +168,7 @@ def local_stats(err, ref_rgb):
         "edgeBand": {"fraction": round(float(band.mean()), 4),
                      "mean": round(float(err[band].mean()), 4) if band.any() else None,
                      "p95": round(p95(err[band]), 4) if band.any() else None},
-        "ci95": {"mean": block_bootstrap(err, np.mean), "p95": block_bootstrap(err, p95)},
+        "ci95": {"mean": block_bootstrap(err, np.mean), "p95": block_bootstrap(err, p95_inplace)},
         "noiseFloor": "PENDING: needs a second-seed reference (oracles t1-seed-noise.mjs)",
     }
 
@@ -225,6 +237,7 @@ def hdr_stats(d, shape):
         "verdict": "REPORT",
         "nonFinite": nonfinite,
         "hdrFlipMean": round(float(hmean), 4),
+        "hdrFlipMedian": round(float(np.median(herr)), 4),
         "hdrFlipP95": round(float(np.percentile(herr, 95)), 4),
         "highlight": {"fraction": round(float(hi.mean()), 4),
                       "hdrFlipP95": round(float(np.percentile(herr[hi], 95)), 4) if hi.any() else None},
@@ -265,6 +278,7 @@ def pose_metrics(d):
         m, err, heat = flip_ldr(cyc, img)
         out[name] = {
             "flipMean": round(m, 4),
+            "flipMedian": round(float(np.median(err)), 4),
             "flipP95": round(float(np.percentile(err, 95)), 4),
             "pixelsBelow0_1": round(float((err < 0.1).mean()), 4),
             "jod": jod(cyc, img),
@@ -329,11 +343,12 @@ stage.addEventListener("dblclick",e=>{const r=stage.getBoundingClientRect();spli
 addEventListener("keydown",e=>{if(e.target.tagName==="SELECT"||e.target.tagName==="TEXTAREA")return;if(e.code==="Space"){e.preventDefault();[A,B]=[B,A];draw()}const n=+e.key;if(n>=1&&n<=VIEWS.length){B=VIEWS[n-1][0];draw()}});
 $("#wipe").onclick=()=>{wipe=!wipe;draw()};$("#fit").onclick=fit;addEventListener("resize",fit);
 const cls=(v,good,bad,lower=true)=>typeof v!=="number"?"":(lower?(v<=good?"ok":v>=bad?"bad":"mid"):(v>=good?"ok":v<=bad?"bad":"mid"));
-function metrics(){const p=DATA.poses.find(p=>p.id===pose),m=p.metrics||{},th=DATA.thresholds||{jodMin:9.5,flipMeanMax:.05,flipBelow01Min:.9};
-const e=m.engine||{},s=m.displaySelfCheck,gateOk=typeof e.jod==="number"&&e.jod>=th.jodMin&&typeof e.flipMean==="number"&&e.flipMean<=th.flipMeanMax&&typeof e.pixelsBelow0_1==="number"&&e.pixelsBelow0_1>=th.flipBelow01Min&&s?.pass===true;
+function metrics(){const p=DATA.poses.find(p=>p.id===pose),m=p.metrics||{},th=DATA.thresholds||{jodMin:9.5,flipMeanMax:.05,flipMedianMax:.05,flipBelow01Min:.9};
+const medCap=th.flipMedianMax??th.flipMeanMax;
+const e=m.engine||{},s=m.displaySelfCheck,gateOk=typeof e.jod==="number"&&e.jod>=th.jodMin&&typeof e.flipMean==="number"&&e.flipMean<=th.flipMeanMax&&(e.flipMedian===undefined||e.flipMedian<=medCap)&&typeof e.pixelsBelow0_1==="number"&&e.pixelsBelow0_1>=th.flipBelow01Min&&s?.pass===true;
 const conv=p.convergence;
-const row=(n,x)=>x?`<tr><td>${n}</td><td class="${cls(x.flipMean,th.flipMeanMax,th.flipMeanMax*2.5)}">${x.flipMean}</td><td>${x.flipP95}</td><td class="${cls(x.pixelsBelow0_1,th.flipBelow01Min,Math.max(0,th.flipBelow01Min-.15),false)}">${(x.pixelsBelow0_1*100).toFixed(1)}%</td><td class="${cls(x.jod,th.jodMin,th.jodMin-1.5,false)}">${x.jod}</td><td>${x.meanLumRatioToCycles??""}</td></tr>`:"";
-$("#metrics").innerHTML=`<table><tr><th>对 Cycles（门禁：JOD≥${th.jodMin} · FLIP≤${th.flipMeanMax} · &lt;0.1≥${(th.flipBelow01Min*100).toFixed(0)}%）</th><th>FLIP 均值↓</th><th>FLIP P95↓</th><th>FLIP&lt;0.1 像素↑</th><th>JOD↑ (10=无差别)</th><th>平均亮度比</th></tr>${row("引擎",m.engine&&{...m.engine,meanLumRatioToCycles:p.lum?.engine})}${row("EEVEE",m.eevee&&{...m.eevee,meanLumRatioToCycles:p.lum?.eevee})}</table>
+const row=(n,x)=>x?`<tr><td>${n}</td><td class="${cls(x.flipMean,th.flipMeanMax,th.flipMeanMax*2.5)}">${x.flipMean}</td><td class="${cls(x.flipMedian,medCap,medCap*2.5)}">${x.flipMedian??""}</td><td>${x.flipP95}</td><td class="${cls(x.pixelsBelow0_1,th.flipBelow01Min,Math.max(0,th.flipBelow01Min-.15),false)}">${(x.pixelsBelow0_1*100).toFixed(1)}%</td><td class="${cls(x.jod,th.jodMin,th.jodMin-1.5,false)}">${x.jod}</td><td>${x.meanLumRatioToCycles??""}</td></tr>`:"";
+$("#metrics").innerHTML=`<table><tr><th>对 Cycles（门禁：JOD≥${th.jodMin} · FLIP均值/中位≤${th.flipMeanMax}/${medCap} · &lt;0.1≥${(th.flipBelow01Min*100).toFixed(0)}%）</th><th>FLIP 均值↓</th><th>FLIP 中位↓</th><th>FLIP P95↓</th><th>FLIP&lt;0.1 像素↑</th><th>JOD↑ (10=无差别)</th><th>平均亮度比</th></tr>${row("引擎",m.engine&&{...m.engine,meanLumRatioToCycles:p.lum?.engine})}${row("EEVEE",m.eevee&&{...m.eevee,meanLumRatioToCycles:p.lum?.eevee})}</table>
 <div>门禁判定：<span class="${gateOk?"ok":"bad"}">${gateOk?"通过（达标 ≥95% 光追对标线）":"未通过"}</span>${conv?` · 收敛漂移 drift <span class="${conv.converged?"ok":"mid"}">${conv.drift}</span> (${conv.settleFrames}f)` : ""} · 显示变换自检：${s?`<span class="${s.pass?"ok":"bad"}">${s.pass?"通过":"未通过"}</span> FLIP ${s.flip} · 平均差 ${s.meanAbsDiff255}/255 · P99 ${s.p99AbsDiff255}/255`:"无截图"}<br><small>${p.display?`曝光 ${p.display.exposure} · tonemap ${p.display.toneMapping} · RCAS ${p.display.rcasStrength} · 未实现：${(p.display.unsupported||[]).join("、")||"无"}`:""}</small><br><small>${(p.warnings||[]).join("<br>")}</small></div>`}
 const KEY="parity-scorecard:"+DATA.id;function load(){try{return JSON.parse(localStorage.getItem(KEY))||DATA.scorecard||{}}catch{return DATA.scorecard||{}}}
 function card(){const sc=load(),cur=sc[pose]||{};let h=`<h3>现象打分卡 · ${pose}</h3><table><tr><th>现象</th><th>看什么</th><th>判定</th><th>备注</th></tr>`;
@@ -345,7 +360,13 @@ ia.onload=()=>{if(!window._fitted){window._fitted=1;fit()}};draw();
 </script></body></html>"""
 
 
-DEFAULT_PARITY_THRESHOLDS = {"jodMin": 9.5, "flipMeanMax": 0.05, "flipBelow01Min": 0.9, "scorecardAllPass": True}
+DEFAULT_PARITY_THRESHOLDS = {
+    "jodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
+    "flipBelow01Min": 0.9,
+    "scorecardAllPass": True,
+}
 
 
 def collect_poses(summary, root, metrics_fn, labels):
@@ -363,9 +384,14 @@ def collect_poses(summary, root, metrics_fn, labels):
             invalid.append({"id": pid, "reason": "engine.png or cycles.png missing or unreadable"})
             continue
         poses.append({
-            "id": pid, "label": labels.get(pid, pid), "metrics": m,
+            "id": pid,
+            "label": labels.get(pid, pid),
+            "metrics": m,
+            "cycles": entry.get("cycles"),
             "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": entry.get("eevee", {}).get("meanLumRatioToCycles")},
-            "display": entry.get("display"), "convergence": entry.get("convergence"), "warnings": entry.get("warnings", []),
+            "display": entry.get("display"),
+            "convergence": entry.get("convergence"),
+            "warnings": entry.get("warnings", []),
         })
     return poses, invalid
 
@@ -397,13 +423,21 @@ def main():
     if a.scorecard and os.path.exists(a.scorecard):
         with open(a.scorecard, encoding="utf-8") as f:
             scorecard = json.load(f)
-    data = {"id": os.path.basename(root), "thresholds": thresholds, "viewingGeometry": VIEW[1], "requested": summary.get("requested"), "poses": poses, "invalid": invalid, "scorecard": scorecard}
+    data = {
+        "id": os.path.basename(root),
+        "thresholds": thresholds,
+        "viewingGeometry": VIEW[1],
+        "requested": summary.get("requested"),
+        "poses": poses,
+        "invalid": invalid,
+        "scorecard": scorecard,
+    }
     with open(os.path.join(root, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     html = PAGE.replace("__DATA__", json.dumps(data, ensure_ascii=False)).replace("__PH__", json.dumps(PHENOMENA, ensure_ascii=False))
     with open(os.path.join(root, "ab.html"), "w", encoding="utf-8") as f:
         f.write(html)
-    print(json.dumps({"stage": "done", "page": os.path.join(root, "ab.html")}, ensure_ascii=False))
+    print(json.dumps({"stage": "done", "page": os.path.join(root, "ab.html"), "invalid": len(invalid)}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
