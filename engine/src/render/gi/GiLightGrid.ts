@@ -8,8 +8,8 @@ import { GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_SLOTS } from "../../shaders/
 import {
   GI_CACHE_INFLUENCE_RADIUS_M,
   GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
-  GI_DIRTY_BOX_LIMIT,
-  giMergeDirtyBoxes,
+  GI_DIRTY_COMPACT_BOX_LIMIT,
+  giCompactDirtyBoxesLinear,
   type GiDirtyBox,
 } from "./GiDynamicClassifier.js";
 import { giWorldSdfPageCoord, giWorldSdfRingSlot, type GiWorldSdfPageCoord } from "./GiWorldSdf.js";
@@ -396,7 +396,15 @@ export function giDiffLightSnapshots(
       break;
     }
     raw.push(bNew);
-    if (bOld !== null) {
+    if (
+      bOld !== null &&
+      (Math.abs(bOld.min[0] - bNew.min[0]) > 1e-5 ||
+        Math.abs(bOld.min[1] - bNew.min[1]) > 1e-5 ||
+        Math.abs(bOld.min[2] - bNew.min[2]) > 1e-5 ||
+        Math.abs(bOld.max[0] - bNew.max[0]) > 1e-5 ||
+        Math.abs(bOld.max[1] - bNew.max[1]) > 1e-5 ||
+        Math.abs(bOld.max[2] - bNew.max[2]) > 1e-5)
+    ) {
       raw.push(bOld);
     }
   }
@@ -416,7 +424,7 @@ export function giDiffLightSnapshots(
   if (fullReset) {
     return { fullReset: true, dirtyBoxes: [] };
   }
-  const { boxes } = giMergeDirtyBoxes(raw, GI_DIRTY_BOX_LIMIT);
+  const { boxes } = giCompactDirtyBoxesLinear(raw, GI_DIRTY_COMPACT_BOX_LIMIT);
   return { fullReset: false, dirtyBoxes: boxes };
 }
 

@@ -7,7 +7,7 @@ import {
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "./gi_surface_cache.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
-import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
+import { GI_WORLD_TRACE_FAR_RADIUS, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
 
 /** G6-P screen probe tile size in internal pixels (16x16 grid, 120x68 at 1080p, no checkerboard holes). */
 export const GI_SCREEN_PROBE_TILE = 16;
@@ -1187,7 +1187,7 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = gi_probe_ray_queue[id.x];
-  let hit = gi_world_trace_cone(item.point, item.vector, 42.0, GI_WORLD_TRACE_FINE_RADIUS);
+  let hit = gi_world_trace_cone(item.point, item.vector, ${GI_WORLD_TRACE_FAR_RADIUS + 8.0}, GI_WORLD_TRACE_FINE_RADIUS);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
     // R4a: create the SurfaceCache cell on the projected surface point only; the stand-off point is a
     // read-only retry (creating there and at -0.06 / -0.20 m made cells off the surface that were born VOID).
@@ -1743,15 +1743,21 @@ fn gi_screen_probe_oct_temporal(
 `;
 }
 
-/** Pass 3B: Workgroup Shared-Memory 3x3 Parallax-Corrected Directional Reuse + Exact SH-L1 Integration (scope 234).
- * Always launches 64-thread workgroups: 4x4x4 (4 probes/WG) in performance, 8x8x1 (1 probe/WG) in quality. */
-export function giScreenProbeOctSpatialShWgsl(octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE): string {
+/** Pass 3B: Workgroup Shared-Memory 3x3 Parallax-Corrected Directional Reuse + Exact SH-L1/SH-L2 Integration (scope 241).
+ * Always launches 64-thread workgroups: 4x4x4 (4 probes/WG) in performance, 8x8x1 (1 probe/WG) in quality.
+ * When `worldFeedback` is enabled, reduces 9-coefficient SH-L2 Clamped-Cosine irradiance (A0=pi, A1=2*pi/3, A2=pi/4)
+ * and deterministically feeds converged screen probes back into existing READY world surface-cache cells. */
+export function giScreenProbeOctSpatialShWgsl(
+  octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE,
+  worldFeedback = false
+): string {
   const octCells = octSize * octSize;
   const probesPerWg = giScreenProbeOctProbesPerWg(octSize);
   const totalCells = octCells * probesPerWg;
   const reduceStart = octCells >> 1;
   return /* wgsl */ `
 ${sharedStructsWgsl(octSize)}
+${worldFeedback ? GI_SURFACE_CACHE_LOOKUP_WGSL : ""}
 
 @group(0) @binding(0) var<uniform> gi_probe_params: GiScreenProbeParams;
 @group(0) @binding(1) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
@@ -1778,6 +1784,10 @@ var<workgroup> wg_coplanar_cnt: array<atomic<u32>, ${probesPerWg}>;
 var<workgroup> wg_sh_r: array<vec4f, ${totalCells}>;
 var<workgroup> wg_sh_g: array<vec4f, ${totalCells}>;
 var<workgroup> wg_sh_b: array<vec4f, ${totalCells}>;
+var<workgroup> wg_sh2_r: array<vec4f, ${totalCells}>;
+var<workgroup> wg_sh2_g: array<vec4f, ${totalCells}>;
+var<workgroup> wg_sh2_b: array<vec4f, ${totalCells}>;
+var<workgroup> wg_sh2_c: array<vec3f, ${totalCells}>;
 var<workgroup> wg_aux: array<vec2f, ${totalCells}>; // x=skyWeightedOmega, y=validOmega
 
 // 3x3 coplanar directional gather footprint (+-16 px) paired with R2 QMC SurfaceCache.
@@ -1880,6 +1890,10 @@ fn gi_screen_probe_oct_spatial_sh(
   wg_sh_r[flatCell] = vec4f(0.0);
   wg_sh_g[flatCell] = vec4f(0.0);
   wg_sh_b[flatCell] = vec4f(0.0);
+  wg_sh2_r[flatCell] = vec4f(0.0);
+  wg_sh2_g[flatCell] = vec4f(0.0);
+  wg_sh2_b[flatCell] = vec4f(0.0);
+  wg_sh2_c[flatCell] = vec3f(0.0);
   wg_aux[flatCell] = vec2f(0.0);
 
   let octOutCoord = probeCoord * i32(GI_OCT_SIZE) + vec2i(localId.xy);
@@ -2040,6 +2054,17 @@ fn gi_screen_probe_oct_spatial_sh(
       wg_sh_r[flatCell] = vec4f(cellRad.r, cellRad.r * dCenter) * dOmega;
       wg_sh_g[flatCell] = vec4f(cellRad.g, cellRad.g * dCenter) * dOmega;
       wg_sh_b[flatCell] = vec4f(cellRad.b, cellRad.b * dCenter) * dOmega;
+      let sh2Basis = vec4f(
+        dCenter.x * dCenter.y,
+        dCenter.y * dCenter.z,
+        dCenter.x * dCenter.z,
+        3.0 * dCenter.z * dCenter.z - 1.0
+      ) * dOmega;
+      let sh2Cos2 = (dCenter.x * dCenter.x - dCenter.y * dCenter.y) * dOmega;
+      wg_sh2_r[flatCell] = sh2Basis * cellRad.r;
+      wg_sh2_g[flatCell] = sh2Basis * cellRad.g;
+      wg_sh2_b[flatCell] = sh2Basis * cellRad.b;
+      wg_sh2_c[flatCell] = cellRad * sh2Cos2;
       wg_aux[flatCell] = vec2f(cellSky * dOmega, dOmega);
     }
   }
@@ -2051,6 +2076,10 @@ fn gi_screen_probe_oct_spatial_sh(
       wg_sh_r[flatCell] += wg_sh_r[flatCell + stride];
       wg_sh_g[flatCell] += wg_sh_g[flatCell + stride];
       wg_sh_b[flatCell] += wg_sh_b[flatCell + stride];
+      wg_sh2_r[flatCell] += wg_sh2_r[flatCell + stride];
+      wg_sh2_g[flatCell] += wg_sh2_g[flatCell + stride];
+      wg_sh2_b[flatCell] += wg_sh2_b[flatCell + stride];
+      wg_sh2_c[flatCell] += wg_sh2_c[flatCell + stride];
       wg_aux[flatCell] += wg_aux[flatCell + stride];
     }
     workgroupBarrier();
@@ -2098,6 +2127,50 @@ fn gi_screen_probe_oct_spatial_sh(
       textureStore(gi_out_sh0, probeCoord, gi_probe_pack_sh0(sh_r, sh_g));
       textureStore(gi_out_sh1, probeCoord, gi_probe_pack_sh1(sh_b, skyVis, confidence, reactivity, histNorm));
       textureStore(gi_out_meta, probeCoord, wg_center_meta[pSlot]);
+      ${
+        worldFeedback
+          ? `if !isFreshIsolated &&
+        gi_probe_params.flags.x == 0u &&
+        effHist >= 4.0 &&
+        omegaSum >= 4.2 &&
+        confidence >= 0.55 {
+        let cPos = cGeom.positionDepth.xyz;
+        let cN = cGeom.normalValid.xyz;
+        let distance = length(cPos - gi_surface_cache_world.referenceCamera.xyz);
+        let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+        let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+        let axis = gi_surface_cache_axis(cN);
+        let slot = gi_surface_cache_find_ready_readonly_at_lod(cPos, axis, lod);
+        if slot >= 0 {
+          let cellGeom = gi_surface_cache_read_geometry(u32(slot));
+          if dot(cellGeom.normal, cN) >= 0.80 {
+            let prevClip = gi_probe_params.prevViewProjection * vec4f(cellGeom.position, 1.0);
+            if prevClip.w > 0.0 {
+              let prevNdc = prevClip.xyz / prevClip.w;
+              let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+              let tilePx = f32(max(gi_probe_params.cfg.x, 1u));
+              let ownerCoord = vec2i(floor(prevUv * vec2f(gi_probe_params.dims.xy) / tilePx));
+              if all(ownerCoord == probeCoord) {
+                let normScale = (6.28318530718 / max(omegaSum, 4.2)) * GI_PROBE_INTERNAL_INV_SCALE;
+                gi_surface_cache_apply_sh2_feedback(
+                  u32(slot),
+                  wg_sh_r[pBaseCell],
+                  wg_sh_g[pBaseCell],
+                  wg_sh_b[pBaseCell],
+                  wg_sh2_r[pBaseCell],
+                  wg_sh2_g[pBaseCell],
+                  wg_sh2_b[pBaseCell],
+                  wg_sh2_c[pBaseCell],
+                  normScale,
+                  confidence
+                );
+              }
+            }
+          }
+        }
+      }`
+          : ""
+      }
     } else {
       textureStore(gi_out_sh0, probeCoord, vec4u(0u));
       textureStore(gi_out_sh1, probeCoord, vec4u(0u));

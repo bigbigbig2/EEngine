@@ -5,6 +5,19 @@ import type { NativeMaterialProgram } from "../native/native_material.js";
 
 export const GI_SCENE_MATERIAL_BYTES = 48;
 export const GI_SCENE_MATERIAL_WORKGROUP = 32;
+export const GI_SCENE_MATERIAL_SCAN_WORKGROUP = 256;
+
+/** Explicit negative reason codes written to `diffuse.w` (shading) or `emission.w` (coverage)
+ * as `-f32(reason)` when a hit cannot be evaluated through any Native material route (Card C C6). */
+export const GI_MATERIAL_UNRESOLVED_REASON = Object.freeze({
+  unsupportedInput: 1,
+  missingSlot: 2,
+  degenerateFootprint: 3,
+  transparent: 4,
+  missingBindingSet: 5,
+  missingCoverage: 6,
+});
+export const GI_MATERIAL_UNRESOLVED_TAG = 0x80000000;
 
 export const GI_SCENE_MATERIAL_WGSL = /* wgsl */ `
 struct GiSceneMaterial {
@@ -16,44 +29,120 @@ struct GiSceneMaterial {
 
 export const GI_MATERIAL_QUEUE_WGSL = /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
+${GI_SCENE_MATERIAL_WGSL}
 struct GiMaterialQueueSettings { range: vec4u, }
 @group(0) @binding(0) var<storage, read> gi_hits: array<GiSceneHit>;
 @group(0) @binding(1) var<storage, read> gi_routes: array<vec2u>;
-@group(0) @binding(2) var<storage, read_write> gi_queue: array<u32>;
-@group(0) @binding(3) var<storage, read_write> gi_args: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> gi_dispatch: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> gi_tickets: array<vec2u>;
+// Two u32 words per route: [2*r] = route hit count, [2*r + 1] = exclusive prefix offset in gi_queue.
+@group(0) @binding(3) var<storage, read_write> gi_counts: array<atomic<u32>>;
 @group(0) @binding(4) var<uniform> gi_settings: GiMaterialQueueSettings;
+@group(0) @binding(5) var<storage, read_write> gi_dispatch: array<vec4u>;
+@group(0) @binding(6) var<storage, read_write> gi_queue: array<u32>;
+@group(0) @binding(7) var<storage, read_write> gi_materials: array<GiSceneMaterial>;
 
-@compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
-fn gi_classify_material(@builtin(global_invocation_id) id: vec3u) {
-  if id.x >= min(gi_settings.range.y, arrayLength(&gi_hits)) {
-    return;
-  }
-  let hit = gi_hits[id.x];
-  if hit.identity.x != 1u || hit.attributes.geometric.w == 0.0 || hit.identity.z >= arrayLength(&gi_routes) {
-    return;
-  }
-  let pair = gi_routes[hit.identity.z];
-  if gi_settings.range.w != 0u && (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u {
-    return;
-  }
-  let route = select(pair.x, pair.y, gi_settings.range.w != 0u);
-  if route == 0u || route > gi_settings.range.x {
-    return;
-  }
-  let argsAt = (route - 1u) * 4u;
-  let slot = atomicAdd(&gi_args[argsAt + 3u], 1u);
-  let capacity = gi_settings.range.z;
-  if slot < capacity {
-    gi_queue[(route - 1u) * capacity + slot] = id.x;
+fn gi_stamp_unresolved(index: u32, isCoverage: bool, reason: u32) {
+  let code = -f32(max(reason, 1u));
+  if isCoverage {
+    gi_materials[index].emission.w = code;
+  } else {
+    gi_materials[index].diffuse.w = code;
   }
 }
 
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
-fn gi_finalize_material(@builtin(global_invocation_id) id: vec3u) {
-  if id.x >= gi_settings.range.x { return; }
-  let count = min(gi_settings.range.z, atomicLoad(&gi_args[id.x * 4u + 3u]));
-  gi_dispatch[id.x] = vec4u((count + ${GI_SCENE_MATERIAL_WORKGROUP - 1}u) / ${GI_SCENE_MATERIAL_WORKGROUP}u, 1u, 1u, count);
+fn gi_classify_material(@builtin(global_invocation_id) id: vec3u) {
+  let limit = min(gi_settings.range.y, arrayLength(&gi_hits));
+  if id.x < arrayLength(&gi_tickets) {
+    gi_tickets[id.x] = vec2u(0u, 0u);
+  }
+  if id.x >= limit {
+    return;
+  }
+  let hit = gi_hits[id.x];
+  if hit.identity.x != 1u {
+    return;
+  }
+  let isCoverage = gi_settings.range.w != 0u;
+  if isCoverage && (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u {
+    return;
+  }
+  if hit.attributes.geometric.w == 0.0 {
+    gi_stamp_unresolved(id.x, isCoverage, ${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u);
+    return;
+  }
+  if hit.identity.z >= arrayLength(&gi_routes) {
+    gi_stamp_unresolved(id.x, isCoverage, ${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u);
+    return;
+  }
+  let pair = gi_routes[hit.identity.z];
+  let route = select(pair.x, pair.y, isCoverage);
+  if (route & 0x80000000u) != 0u {
+    gi_stamp_unresolved(id.x, isCoverage, route & 0x7fffffffu);
+    return;
+  }
+  if route == 0u || route > gi_settings.range.x {
+    gi_stamp_unresolved(id.x, isCoverage, ${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u);
+    return;
+  }
+  let slot = atomicAdd(&gi_counts[(route - 1u) * 2u], 1u);
+  let capacity = gi_settings.range.z;
+  if slot < capacity && id.x < arrayLength(&gi_tickets) {
+    gi_tickets[id.x] = vec2u(route, slot);
+  }
+}
+
+var<workgroup> wg_route_scan: array<u32, ${GI_SCENE_MATERIAL_SCAN_WORKGROUP}>;
+
+@compute @workgroup_size(${GI_SCENE_MATERIAL_SCAN_WORKGROUP})
+fn gi_finalize_material(@builtin(local_invocation_index) lid: u32) {
+  let numRoutes = gi_settings.range.x;
+  let cap = gi_settings.range.z;
+  var base = 0u;
+  var runningTotal = 0u;
+  while base < numRoutes {
+    let r = base + lid;
+    var c = 0u;
+    if r < numRoutes {
+      c = min(cap, atomicLoad(&gi_counts[r * 2u]));
+    }
+    wg_route_scan[lid] = c;
+    workgroupBarrier();
+    for (var step = 0u; step < 8u; step++) {
+      let stride = 1u << step;
+      let addend = select(0u, wg_route_scan[lid - stride], lid >= stride);
+      workgroupBarrier();
+      wg_route_scan[lid] += addend;
+      workgroupBarrier();
+    }
+    let prefix = runningTotal + wg_route_scan[lid] - c;
+    if r < numRoutes {
+      atomicStore(&gi_counts[r * 2u], c);
+      atomicStore(&gi_counts[r * 2u + 1u], prefix);
+      gi_dispatch[r] = vec4u((c + ${GI_SCENE_MATERIAL_WORKGROUP - 1}u) / ${GI_SCENE_MATERIAL_WORKGROUP}u, 1u, 1u, prefix);
+    }
+    runningTotal += wg_route_scan[${GI_SCENE_MATERIAL_SCAN_WORKGROUP - 1}u];
+    workgroupBarrier();
+    base += ${GI_SCENE_MATERIAL_SCAN_WORKGROUP}u;
+  }
+}
+
+@compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
+fn gi_scatter_material(@builtin(global_invocation_id) id: vec3u) {
+  let limit = min(gi_settings.range.y, arrayLength(&gi_tickets));
+  if id.x >= limit {
+    return;
+  }
+  let ticket = gi_tickets[id.x];
+  if ticket.x == 0u || ticket.x > gi_settings.range.x {
+    return;
+  }
+  let routeIdx = ticket.x - 1u;
+  let prefix = atomicLoad(&gi_counts[routeIdx * 2u + 1u]);
+  let dst = prefix + ticket.y;
+  if dst < arrayLength(&gi_queue) {
+    gi_queue[dst] = id.x;
+  }
 }
 `;
 
@@ -93,10 +182,12 @@ fn native_material_constant(base: u32, offset: u32) -> f32 {
 
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
 fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
-  if id.x >= min(gi_route.y, gi_counts[gi_route.x * 4u + 3u]) {
+  let routeCount = min(gi_route.y, gi_counts[gi_route.x * 2u]);
+  if id.x >= routeCount {
     return;
   }
-  let index = gi_queue[gi_route.x * gi_route.y + id.x];
+  let queueOffset = gi_counts[gi_route.x * 2u + 1u];
+  let index = gi_queue[queueOffset + id.x];
   let hit = gi_hits[index];
   let base = gi_base[hit.identity.z];
   var inputs: NativeMaterialInputs;

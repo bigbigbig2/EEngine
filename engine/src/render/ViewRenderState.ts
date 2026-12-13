@@ -72,6 +72,7 @@ export class ViewRenderState {
   cutRevision = -1;
   descriptorRevision = -1;
   frameCount = 0;
+  samplePhaseBase = 0;
   worldBaseline = -1;
   lastFence: Promise<void> = Promise.resolve();
   output: GPUTexture | null = null;
@@ -128,9 +129,12 @@ export class ViewRenderState {
 
   invalidate(): void {
     this.resetPending = true;
+    this.samplePhaseBase = this.frameCount;
     this.temporal.invalidate();
     this.nativeTaa.invalidate();
     this.seed.invalidate();
+    this.reflection?.invalidate();
+    this.fog.resetHistory();
     this.precipitationOcclusion.invalidate();
     this.precipitation.invalidate();
     this.lightningBolt.invalidate();

@@ -562,7 +562,7 @@ export async function runGiG2SponzaGpu() {
       const keyWords = await readBufferTyped(device, wState.surfaceCache.lookupResources.keys, Uint32Array, wState.surfaceCache.lookupResources.keys.size);
       const counts = { tag, new: 0, pending: 0, ready: 0, void: 0, occupied: 0 };
       for (let i = 0; i < keyWords.length; i++) {
-        if (keyWords[i] === 0) continue;
+        if (keyWords[i] < 3) continue;
         counts.occupied++;
         const st = (lifeWords[i] >>> 16) & 3;
         if (st === GI_SURFACE_CACHE_STATE.new) counts.new++;

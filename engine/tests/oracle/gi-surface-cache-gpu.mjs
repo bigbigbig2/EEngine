@@ -30,7 +30,7 @@ const HEIGHT = 360;
 const EVAL_SAMPLES = 64;
 const SETTLE_FRAMES = 144;
 const EVAL_RAY_BIAS = 0.14;
-const EVAL_T_MAX = 100.0;
+const EVAL_T_MAX = 250.0;
 
 const EVAL_WGSL = /* wgsl */ `
 ${GI_WORLD_TRACE_WGSL}

@@ -212,7 +212,10 @@ export async function resetPoseState(session, adapter, { giCache = true, vsm = t
       if (!r) return { giCacheCleared: false, vsmInvalidated: false, temporalInvalidated: false, exposureReset: false };
       let giCacheCleared = false;
       const state = r.globalIlluminationOracleWorldState?.(b.scene);
-      if (giCache && state?.surfaceCache?.requestDiagnosticClear) {
+      if (giCache && state?.resetDiagnosticState) {
+        state.resetDiagnosticState();
+        giCacheCleared = true;
+      } else if (giCache && state?.surfaceCache?.requestDiagnosticClear) {
         state.surfaceCache.requestDiagnosticClear();
         giCacheCleared = true;
       }

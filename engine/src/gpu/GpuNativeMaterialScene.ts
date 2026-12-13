@@ -59,7 +59,8 @@ import {
   type UberStandardTier
 } from "./UberStandardMaterialBindings.js";
 import { NativeMaterialProducts } from "./NativeMaterialProducts.js";
-import { giHitMaterialBindings } from "../render/gi/GiHitMaterial.js";
+import { giResolveHitMaterialBindings } from "../render/gi/GiHitMaterial.js";
+import { GI_MATERIAL_UNRESOLVED_REASON } from "../shaders/gi/gi_scene_material.js";
 import type { TextureBindingSet, TextureQueryLease } from "./TextureResidency.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import {
@@ -473,18 +474,50 @@ export class GpuNativeMaterialScene {
     });
   }
 
-  buildGiMaterialSources(lease: NativeSceneResourceLease) {
+  buildGiMaterialSources(lease: NativeSceneResourceLease): {
+    readonly slot: number;
+    readonly bindingSet: number;
+    readonly material: NativeMaterialBindings | null;
+    readonly materialConstants: Float32Array<ArrayBuffer> | null;
+    readonly coverage: NativeMaterialBindings | null;
+    readonly coverageConstants: Float32Array<ArrayBuffer> | null;
+    readonly emissionBound: number;
+    readonly unresolvedReason?: number;
+    readonly unsupportedInputs?: readonly string[];
+  }[] {
     if (!lease.valid) {
       throw new Error("GI material sources require a retained Native publication");
     }
     const sets = this.bindingSets();
-    return this.materialSources.flatMap((source, index) => {
+    return this.materialSources.map((source, index) => {
       const profile = this.materialProfiles[index]!;
-      const bindingSet = sets.find((candidate) => candidate.id === source.textureBindingSetId);
-      if (profile.transparent || bindingSet === undefined) {
-        return [];
+      const snapshot = lease.sources[index];
+      if (profile.transparent) {
+        return {
+          slot: source.materialSlot,
+          bindingSet: snapshot?.bindingSet ?? 0,
+          material: null,
+          materialConstants: null,
+          coverage: null,
+          coverageConstants: null,
+          emissionBound: 0,
+          unresolvedReason: GI_MATERIAL_UNRESOLVED_REASON.transparent,
+        };
       }
-      const bound = giHitMaterialBindings({
+      const bindingSet = sets.find((candidate) => candidate.id === source.textureBindingSetId);
+      if (bindingSet === undefined || snapshot === undefined) {
+        return {
+          slot: source.materialSlot,
+          bindingSet: snapshot?.bindingSet ?? 0,
+          material: null,
+          materialConstants: null,
+          coverage: null,
+          coverageConstants: null,
+          emissionBound: 0,
+          unresolvedReason: GI_MATERIAL_UNRESOLVED_REASON.missingBindingSet,
+        };
+      }
+      const resolved = giResolveHitMaterialBindings({
         graph: source.graph,
         bindingSet,
         textureRoutingRefs: source.textureRefs,
@@ -494,10 +527,19 @@ export class GpuNativeMaterialScene {
         obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
         group: 1,
       }, profile.masked);
-      if (bound === null) {
-        return [];
+      if (!resolved.ok) {
+        return {
+          slot: source.materialSlot,
+          bindingSet: snapshot.bindingSet,
+          material: null,
+          materialConstants: null,
+          coverage: null,
+          coverageConstants: null,
+          emissionBound: 0,
+          unresolvedReason: GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput,
+          unsupportedInputs: resolved.unsupportedInputs,
+        };
       }
-      const snapshot = lease.sources[index]!;
       const constants = (bindings: NativeMaterialBindings, coverage: boolean) => {
         const program = bindings.program;
         const parameters = coverage ? snapshot.coverage?.parameters : snapshot.parameters;
@@ -521,16 +563,16 @@ export class GpuNativeMaterialScene {
         }
         return result;
       };
-      const materialConstants = constants(bound.material, false);
-      return [{
+      const materialConstants = constants(resolved.material, false);
+      return {
         slot: source.materialSlot,
         bindingSet: snapshot.bindingSet,
-        material: bound.material,
+        material: resolved.material,
         materialConstants,
-        coverage: bound.coverage,
-        coverageConstants: bound.coverage === null ? null : constants(bound.coverage, true),
-        emissionBound: giEmissionBound(source, bound.material.program, materialConstants),
-      }];
+        coverage: resolved.coverage,
+        coverageConstants: resolved.coverage === null ? null : constants(resolved.coverage, true),
+        emissionBound: giEmissionBound(source, resolved.material.program, materialConstants),
+      };
     });
   }
 

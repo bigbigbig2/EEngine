@@ -75,6 +75,7 @@ export interface GiRendererFrame {
   /** Screen probe geometry buffer (world position/depth + normal/valid, binding 28). */
   readonly probeGeometry: GPUBuffer;
   readonly serial: number;
+  readonly sampleFrameIndex: number;
   readonly primary: boolean;
   readonly resetHistory: boolean;
   /** 0 = steady, 1 = fast initial lighting/cold-start response, 2 = multi-bounce settle response. */
@@ -122,6 +123,8 @@ export class GiRenderer {
   /** Native owner identity of `materialsOwner`. A replaced material owner restarts its
    * revision at 1, so revision alone does not identify a snapshot across owners. */
   private materialsIdentity = -1;
+  private latestMaterialsIdentity = -1;
+  private latestMaterialsRevision = 0;
   private materialsPending: Promise<void> | null = null;
   private materialLease: { release(): void } | null = null;
   /** Query VT channel for VT-sampled GI materials: prepared once, demand held until retire. */
@@ -162,6 +165,8 @@ export class GiRenderer {
   } | null = null;
   private responseUntil = -1;
   private responseFrame = -1;
+  private diagnosticSerialOffset: number | null = null;
+  private diagnosticResetSerialPending = false;
 
   constructor(
     private readonly graphics: GraphicsContext,
@@ -356,6 +361,14 @@ export class GiRenderer {
     const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
     const override = this.oracleProbeOverride;
     const physical = input.physical !== null;
+    if (this.diagnosticResetSerialPending) {
+      this.diagnosticSerialOffset = input.frameIndex;
+      this.diagnosticResetSerialPending = false;
+    }
+    const sampleFrameIndex =
+      this.diagnosticSerialOffset !== null
+        ? Math.max(0, input.frameIndex - this.diagnosticSerialOffset)
+        : input.frameIndex;
     const worldReady =
       this.worldSdf !== null &&
       this.worldSdf.ready &&
@@ -363,7 +376,7 @@ export class GiRenderer {
       this.surfaceCache.isReadyFor(physical) &&
       this.materialsOwner !== null &&
       this.lease?.generation !== null &&
-      this.worldSdf.instanceOverflowGenerations === 0;
+      !this.worldSdf.currentInstanceOverflow;
     let active = false;
     let computeReady = false;
     let fade = 0;
@@ -413,6 +426,7 @@ export class GiRenderer {
       octFiltered,
       probeGeometry,
       serial: input.frameIndex,
+      sampleFrameIndex,
       primary,
       resetHistory: input.resetHistory,
       lightingResponse: response,
@@ -456,14 +470,45 @@ export class GiRenderer {
     const revision = native?.revision ?? 0;
     const contentRevision = native?.giContentRevision ?? revision;
     const identity = native?.identity ?? -1;
+    this.latestMaterialsIdentity = identity;
+    this.latestMaterialsRevision = revision;
+    if (this.materialsOwner !== null && identity !== this.materialsIdentity) {
+      // Never reuse a previous Native material owner's routes/constants across distinct owner identities.
+      const staleOwner = this.materialsOwner;
+      const staleLease = this.materialLease;
+      this.materialsOwner = null;
+      this.materialLease = null;
+      this.materialsRevision = -1;
+      this.materialsContentRevision = -1;
+      this.materialsIdentity = -1;
+      this.retireAfterNextSubmit(async () => {
+        await staleOwner.retire();
+        staleLease?.release();
+      });
+    }
     const materialsStale = revision !== this.materialsRevision || identity !== this.materialsIdentity;
     if (native !== null && native !== undefined && revision !== 0 && materialsStale &&
       this.materialsPending === null) {
       // The material lease is admitted in the frame command that publishes it.
       const lease = native.retainGiResources(input.command);
-      this.materialsPending = GiSceneMaterials.create(device, lease, native.buildGiMaterialSources(lease),
+      let builtSources: ReturnType<typeof native.buildGiMaterialSources>;
+      try {
+        builtSources = native.buildGiMaterialSources(lease);
+      } catch (error) {
+        lease.release();
+        throw error;
+      }
+      this.materialsPending = GiSceneMaterials.create(device, lease, builtSources,
         MATERIAL_ENTRIES, MATERIAL_BYTES).then((materials) => {
-        if (this.stopped) { void materials.retire(); lease.release(); return; }
+        if (
+          this.stopped ||
+          identity !== this.latestMaterialsIdentity ||
+          revision < this.latestMaterialsRevision
+        ) {
+          void materials.retire();
+          lease.release();
+          return;
+        }
         const previous = this.materialsOwner;
         const previousLease = this.materialLease;
         this.materialsOwner = materials;
@@ -479,7 +524,20 @@ export class GiRenderer {
             previousLease?.release();
           });
         }
-      }, (error) => { lease.release(); this.failure = error; }).finally(() => { this.materialsPending = null; });
+      }, (error) => {
+        lease.release();
+        if (this.materialsOwner !== null && revision !== this.materialsRevision) {
+          const superseded = this.materialsOwner;
+          const supersededLease = this.materialLease;
+          this.materialsOwner = null;
+          this.materialLease = null;
+          this.retireAfterNextSubmit(async () => {
+            await superseded.retire();
+            supersededLease?.release();
+          });
+        }
+        this.failure = error;
+      }).finally(() => { this.materialsPending = null; });
     }
     const materials = this.materialsOwner;
     if (materials !== null && materials.virtual && this.releaseQueryDemand === null && this.queryDemandPending === null) {
@@ -666,7 +724,7 @@ export class GiRenderer {
               sunEpoch: this.changeSources.sunEpoch,
               physical: input.physical,
               authoredEnvironment: input.authoredEnvironment,
-              frameIndex: frame.serial,
+              frameIndex: frame.sampleFrameIndex,
               lightingResponse: worldLightingResponse,
               lightGrid: this.lightGrid?.resources,
               sunVsm: resources.sunVsm,
@@ -709,7 +767,7 @@ export class GiRenderer {
         width: input.width,
         height: input.height,
         profile: this.settings.profile,
-        frameIndex: frame.serial,
+        frameIndex: frame.sampleFrameIndex,
         resetHistory: frame.resetHistory,
         lightingResponse: frame.lightingResponse,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
@@ -770,6 +828,21 @@ export class GiRenderer {
     this.retireView(view);
   }
 
+  /** Resets World SDF, SurfaceCache, ScreenProbes, warmup fade, and GI sample serials for deterministic revisit (Card C C7). */
+  resetDiagnosticState(): void {
+    if (this.stopped) return;
+    this.surfaceCache?.requestDiagnosticClear();
+    this.worldSdf?.requestDiagnosticReset();
+    this.screenProbes?.resetDiagnosticState();
+    for (const v of this.views.values()) {
+      v.warmFrames = 0;
+    }
+    this.diagnosticResetSerialPending = true;
+    this.responseUntil = -1;
+    this.responseFrame = -1;
+    this.lightingReference = null;
+  }
+
   /** Test-only hook (G1 step 5's `gi-sdf-trace` Sponza oracle): the live lease generation
    * (exact/coverage-error query, ground truth for a precise first-hit comparison) and the
    * World SDF owner's tracing resources (fine/coarse page tables + atlases), once both
@@ -778,6 +851,7 @@ export class GiRenderer {
     readonly surfaceCache: GiSurfaceCache | null;
     readonly materials: GiSceneMaterials | null;
     readonly screenProbes: GiScreenProbes | null;
+    readonly resetDiagnosticState: () => void;
     readonly vtFeedback: { readonly attempted: number; readonly succeeded: number; readonly threw: number;
       readonly lastError: string | null; readonly firstSuccessFrame: number | null } } | null {
     const generation = this.lease?.generation ?? null;
@@ -788,6 +862,7 @@ export class GiRenderer {
       surfaceCache: this.surfaceCache,
       materials: this.materialsOwner,
       screenProbes: this.screenProbes,
+      resetDiagnosticState: () => this.resetDiagnosticState(),
       vtFeedback: { ...this.vtFeedbackStats }
     };
   }
@@ -803,9 +878,9 @@ export class GiRenderer {
         this.surfaceCache.ready &&
         this.materialsOwner !== null &&
         generation !== null &&
-        this.worldSdf.instanceOverflowGenerations === 0,
+        !this.worldSdf.currentInstanceOverflow,
       capacityFailure:
-        this.worldSdf !== null && this.worldSdf.instanceOverflowGenerations > 0
+        this.worldSdf !== null && this.worldSdf.currentInstanceOverflow
           ? "instance-limit-overflow"
           : null,
       views: this.views.size,

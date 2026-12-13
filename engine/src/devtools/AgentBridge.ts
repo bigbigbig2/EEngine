@@ -2163,9 +2163,14 @@ export class EngineAgentBridge {
         if (scene) {
           const giState = renderer.globalIlluminationOracleWorldState(scene);
           worldSdfPendingBacklog = (giState?.worldSdf as { pendingBacklog?: number } | undefined)?.pendingBacklog ?? null;
-          if (clearGi && giState?.surfaceCache) {
-            giState.surfaceCache.requestDiagnosticClear();
-            giCacheCleared = true;
+          if (clearGi && giState) {
+            if (typeof giState.resetDiagnosticState === "function") {
+              giState.resetDiagnosticState();
+              giCacheCleared = true;
+            } else if (giState.surfaceCache) {
+              giState.surfaceCache.requestDiagnosticClear();
+              giCacheCleared = true;
+            }
           }
         }
         if (clearVsm) {

@@ -1466,6 +1466,7 @@ export class SssrRuntime {
       throw new Error("Unified Reflections invalidation requires a frame boundary");
     }
     this.invalid = true;
+    this.submittedPhase = 0;
     this.staticFrames = 0;
     this.stableMotionFrames = 0;
   }
@@ -1478,6 +1479,7 @@ export class SssrRuntime {
     this.retire(this.active, this.lastFence);
     this.active = null;
     this.invalid = true;
+    this.submittedPhase = 0;
     this.staticFrames = 0;
     this.stableMotionFrames = 0;
     this.historyKey = "";

@@ -29,6 +29,7 @@ export interface GiSceneGeneration {
   readonly transforms: GeometryQueryTransforms;
   readonly query: GiSceneQuery;
   readonly leases: readonly GeometryQueryGeometryLease[];
+  readonly products?: readonly VirtualGeometryResidency[];
 }
 
 interface Pending {
@@ -38,11 +39,13 @@ interface Pending {
   readonly queryBytes: number;
   readonly fineErrorIndex: number;
   readonly source: GeometryQueryInstanceSnapshot;
+  readonly products: readonly VirtualGeometryResidency[];
   sets: readonly { product: VirtualGeometryResidency; set: GeometryQueryWorkingSet }[];
   readonly cuts: (GeometryQueryCut | undefined)[];
   readonly selectedErrors: number[];
   readonly requested: boolean[];
   building: boolean;
+  abandoned: boolean;
 }
 
 export const GI_LEASE_MAX_BYTES_PERFORMANCE = 64 * 1024 * 1024;
@@ -98,7 +101,15 @@ export class GiSceneLease {
     private readonly scene: GpuScene,
     private readonly accounting: ResourceAccounting | undefined,
     private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined
-  ) {}
+  ) {
+    const minStorageBuffers = 8;
+    const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
+    if (maxStorage < minStorageBuffers) {
+      throw new Error(
+        `GI/scene lease requires maxStorageBuffersPerShaderStage >= ${minStorageBuffers} (got ${maxStorage})`
+      );
+    }
+  }
 
   get generation(): GiSceneGeneration | null {
     return this.current;
@@ -161,13 +172,13 @@ export class GiSceneLease {
     if (!this.scene.queryBindingsReadable(command)) {
       return;
     }
-    const productCountMismatch =
-      this.current !== null && this.current.leases.length !== input.products.length;
-    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productCountMismatch);
+    const productMismatch =
+      this.current !== null && !this.matchesGenerationProducts(this.current, input.products);
+    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productMismatch);
     const outside = this.current === null || !this.contains(input.window);
     if (
       stale &&
-      !productCountMismatch &&
+      !productMismatch &&
       !outside &&
       input.allowInPlaceRefresh === true &&
       !input.trailingTransactions &&
@@ -177,6 +188,20 @@ export class GiSceneLease {
       this.current.transforms.refresh(command);
       this.current.query.invalidateTopLevel();
       stale = false;
+    }
+    if (this.pending !== null) {
+      const pendingProductsMismatch =
+        this.pending.products.length !== input.products.length ||
+        this.pending.products.some((p, idx) => p !== input.products[idx]);
+      if (pendingProductsMismatch || input.products.length === 0) {
+        this.abandon(this.pending);
+      }
+    }
+    if ((stale || productMismatch) && this.current !== null) {
+      // Scene content or product set changed (including shrinking from an overflowed/huge domain):
+      // reset fine-cut step-down state so smaller valid domains recover full fine quality.
+      this.fineErrorIndex = 0;
+      this.coarseSufficient = false;
     }
     const needsFineUpgrade =
       this.current !== null &&
@@ -198,7 +223,7 @@ export class GiSceneLease {
       return;
     }
     const pending = this.pending;
-    if (pending === null || pending.building) {
+    if (pending === null || pending.building || pending.abandoned) {
       return;
     }
     if (!pending.source.isCurrent(command)) {
@@ -226,6 +251,9 @@ export class GiSceneLease {
       command.observeSubmission({
         submitted: () => {
           queueMicrotask(() => {
+            if (pending.abandoned || this.pending !== pending || this.stopped) {
+              return;
+            }
             try {
               this.tryBuild(pending);
             } catch (error) {
@@ -240,10 +268,13 @@ export class GiSceneLease {
     }
     void Promise.all(
       pending.sets.map(async ({ set }, index) => {
-        if (pending.cuts[index] !== undefined) {
+        if (pending.cuts[index] !== undefined || pending.abandoned) {
           return;
         }
         const cut = await set.consumeCompleted(frameIndex - 2, streaming);
+        if (pending.abandoned || this.pending !== pending || this.stopped) {
+          return;
+        }
         if (cut !== undefined) {
           pending.cuts[index] = cut;
           if (streaming !== undefined) {
@@ -252,14 +283,60 @@ export class GiSceneLease {
         }
       })
     ).then(
-      () => this.tryBuild(pending),
+      () => {
+        if (pending.abandoned || this.pending !== pending || this.stopped) {
+          return;
+        }
+        this.tryBuild(pending);
+      },
       (error) => {
+        if (pending.abandoned || this.stopped) {
+          return;
+        }
         if (this.pending === pending) {
           this.abandon(pending);
         }
         this.failure = error;
       }
     );
+  }
+
+  private matchesGenerationProducts(
+    generation: GiSceneGeneration,
+    products: readonly VirtualGeometryResidency[]
+  ): boolean {
+    if (generation.leases.length !== products.length) {
+      return false;
+    }
+    if (generation.products !== undefined && generation.products.length === products.length) {
+      for (let i = 0; i < products.length; i++) {
+        if (generation.products[i] !== products[i]) {
+          return false;
+        }
+        const lease = generation.leases[i]!;
+        const prod = products[i]!;
+        if (
+          !prod.publicationActive ||
+          lease.productTableSlot !== prod.productTableSlot ||
+          lease.productGeneration !== prod.productGeneration
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    for (let i = 0; i < products.length; i++) {
+      const lease = generation.leases[i]!;
+      const prod = products[i]!;
+      if (
+        !prod.publicationActive ||
+        lease.productTableSlot !== prod.productTableSlot ||
+        lease.productGeneration !== prod.productGeneration
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private begin(
@@ -286,11 +363,13 @@ export class GiSceneLease {
       queryBytes,
       fineErrorIndex,
       source,
+      products: [...input.products],
       sets: [],
       cuts: input.products.map(() => undefined),
       selectedErrors: input.products.map(() => (tier === "coarse" ? FAR_ERROR : FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR)),
       requested: input.products.map(() => false),
-      building: true
+      building: true,
+      abandoned: false
     };
     this.pending = pending;
     const domain = {
@@ -361,7 +440,7 @@ export class GiSceneLease {
       }))
     ).then(
       (sets) => {
-        if (this.pending !== pending || this.stopped) {
+        if (pending.abandoned || this.pending !== pending || this.stopped) {
           for (const { set } of sets) {
             set.retire();
           }
@@ -371,6 +450,9 @@ export class GiSceneLease {
         pending.building = false;
       },
       (error) => {
+        if (pending.abandoned || this.stopped) {
+          return;
+        }
         if (this.pending === pending) {
           this.abandon(pending);
         }
@@ -485,8 +567,21 @@ export class GiSceneLease {
       low: [center[0] - extent, center[1] - extent, center[2] - extent],
       high: [center[0] + extent, center[1] + extent, center[2] + extent]
     };
+    let leasesReleased = false;
+    const releaseLeasesOnce = (): void => {
+      if (leasesReleased) return;
+      leasesReleased = true;
+      for (const lease of leases) {
+        lease.release();
+      }
+    };
     void (async () => {
       const transforms = await GeometryQueryTransforms.create(this.device, pending.source, this.accounting);
+      if (pending.abandoned || this.pending !== pending || this.stopped) {
+        transforms.destroy();
+        releaseLeasesOnce();
+        return;
+      }
       let query: GiSceneQuery;
       try {
         query = await GiSceneQuery.create(
@@ -508,21 +603,21 @@ export class GiSceneLease {
         );
       } catch (error) {
         transforms.destroy();
+        if (pending.abandoned || this.pending !== pending || this.stopped) {
+          releaseLeasesOnce();
+          return;
+        }
         if (error instanceof RangeError && this.pending === pending && this.stepDownFineCut(pending)) {
-          for (const lease of leases) {
-            lease.release();
-          }
+          releaseLeasesOnce();
           this.abandon(pending);
           return;
         }
         throw error;
       }
-      if (this.pending !== pending || this.stopped) {
+      if (pending.abandoned || this.pending !== pending || this.stopped) {
         await query.retire();
         transforms.destroy();
-        for (const lease of leases) {
-          lease.release();
-        }
+        releaseLeasesOnce();
         return;
       }
       const previous = this.current;
@@ -533,7 +628,8 @@ export class GiSceneLease {
         source: pending.source,
         transforms,
         query,
-        leases
+        leases,
+        products: pending.sets.map(({ product }) => product)
       });
       this.pending = null;
       for (const { set } of pending.sets) {
@@ -544,8 +640,9 @@ export class GiSceneLease {
         this.release(previous, this.lastFence);
       }
     })().catch((error) => {
-      for (const lease of leases) {
-        lease.release();
+      releaseLeasesOnce();
+      if (pending.abandoned || this.stopped) {
+        return;
       }
       if (this.pending === pending) {
         this.abandon(pending);
@@ -555,7 +652,11 @@ export class GiSceneLease {
   }
 
   private abandon(pending: Pending): void {
-    this.pending = null;
+    if (pending.abandoned) return;
+    pending.abandoned = true;
+    if (this.pending === pending) {
+      this.pending = null;
+    }
     for (const { set } of pending.sets) set.retire();
     pending.source.destroy();
   }

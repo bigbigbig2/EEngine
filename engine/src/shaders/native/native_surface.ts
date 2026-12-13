@@ -519,7 +519,7 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
       }
       let is_crease = rel <= 0.24 && raw_nd >= 0.20;
-      let is_rim = !is_crease && rel <= 0.20;
+      let is_rim = !is_crease && rel <= 0.20 && raw_nd >= -0.35;
       let is_sil = !is_crease && !is_rim && !fb_is_crease && raw_nd >= 0.10;
       if !is_crease && !is_sil && !is_rim {
         continue;

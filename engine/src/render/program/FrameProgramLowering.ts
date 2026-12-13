@@ -2142,7 +2142,7 @@ function compileSceneGraph(
           lightRevision: frame.lightingLightRevision,
           lightTopologyRevision: frame.lightingTopologyRevision,
           restirReset: frame.restirReset,
-          frameIndex: frame.frameIndex,
+          frameIndex: frame.aoSampleIndex,
           temporalSeedView: resources.get(seedView) as GPUBuffer,
           temporalIdentity: texture(identity),
           reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,

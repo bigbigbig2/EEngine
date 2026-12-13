@@ -518,21 +518,26 @@ struct GiTopNode {
 // Geometry outside the lease may be absent, so any segment leaving it is Unknown, never clear.
 @group(0) @binding(19) var<uniform> gi_query_domain: array<vec4f, 2>;
 
+const GI_TOP_STACK_CAPACITY: u32 = 20u;
 var<private> gi_hit: GiTraceHit;
 // Transposed SoA workgroup stacks ([depth * wgSize + lid]): lane lid hits bank lid -> 0 bank conflicts!
+// Top-level BVH over up to 65,536 (2^16) overlapping leaves requires 17 stack entries when both children
+// intersect along a root-to-leaf spine (Card C C4); 20 entries give headroom plus explicit overflow guards.
 var<workgroup> wg_pending_node: array<u32, ${wgSize * 32}>;
 var<workgroup> wg_pending_near: array<u32, ${wgSize * 32}>;
-var<workgroup> wg_top_node: array<u32, ${wgSize * 16}>;
-var<workgroup> wg_top_near: array<u32, ${wgSize * 16}>;
+var<workgroup> wg_top_node: array<u32, ${wgSize * 20}>;
+var<workgroup> wg_top_near: array<u32, ${wgSize * 20}>;
 
 fn gi_query_domain_exit(ray: GiSceneRay) -> f32 {
-  let direction = select(ray.directionFar.xyz, vec3f(1.0e-30), ray.directionFar.xyz == vec3f(0.0));
-  let a = (gi_query_domain[0].xyz - ray.originNear.xyz) / direction;
-  let b = (gi_query_domain[1].xyz - ray.originNear.xyz) / direction;
-  let entry = max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z));
-  let exit = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z));
-  // An origin outside the lease is unresolved from its start.
-  return select(0.0, max(exit, 0.0), entry <= 0.0 && exit >= 0.0);
+  let span = gi_leaf_entry(
+    ray.originNear.xyz,
+    ray.directionFar.xyz,
+    gi_query_domain[0].xyz,
+    gi_query_domain[1].xyz,
+    vec2f(-3.0e38, 3.0e38)
+  );
+  // An origin outside the lease (or missing the domain box on a zero-direction axis) is unresolved from its start.
+  return select(0.0, max(span.y, 0.0), span.x <= 0.0 && span.y >= 0.0);
 }
 
 const GI_QUERY_MISSING: u32 = 1u;
@@ -761,9 +766,18 @@ fn gi_query_instance(ray: GiSceneRay, top: GiTopNode, lid: u32) {
     let node = gi_nodes[${wide ? "work.x & 0x7fffffffu" : "work.x"}];
     if ${wide ? "(work.x & 0x80000000u) != 0u" : "(node.first & 0x80000000u) != 0u"} {
       gi_leaf_directory_base = node.first & 0x7fffffffu;
-      let excluded = select(0xffffffffu, ray.rules.w, (ray.rules.x >> 4u) == ordinal + 1u);
-      let candidate = gi_exact_leaf_excluding(node.second, asset_key_w, generation, localOrigin, localDirection,
-        vec2f(near, min(worldBoxY, gi_hit.surface.x)), det_neg, gi_query_limits.z - gi_hit.work.y, excluded, anyOpaque);
+      let prevMaskOrdPlus1 = ray.rules.x >> 4u;
+      let hasPrevMask = prevMaskOrdPlus1 != 0u;
+      let prevMaskOrd = select(0u, prevMaskOrdPlus1 - 1u, hasPrevMask);
+      let excluded = select(0xffffffffu, ray.rules.w, hasPrevMask && ordinal == prevMaskOrd);
+      let floorMode = select(
+        0u,
+        select(0u, select(1u, 2u, ordinal == prevMaskOrd), ordinal <= prevMaskOrd),
+        hasPrevMask
+      );
+      let candidate = gi_exact_leaf_continuation(node.second, asset_key_w, generation, localOrigin, localDirection,
+        vec2f(near, min(worldBoxY, gi_hit.surface.x)), det_neg, gi_query_limits.z - gi_hit.work.y, excluded, anyOpaque,
+        ray.originNear.w, floorMode);
       gi_hit.work.y += candidate.tests;
       if candidate.status == GI_LEAF_HIT && anyOpaque {
         gi_hit.identity = vec4u(GI_LEAF_HIT, ordinal, inst_mat_handle, inst_flags);
@@ -876,7 +890,7 @@ fn gi_query_top(ray: GiSceneRay, lid: u32) {
     if top.occupied == 0u { continue; }
     let near = bitcast<f32>(entry.y);
     if near > gi_hit.surface.x && ((ray.rules.y & 2u) == 0u || gi_hit.identity.x == GI_LEAF_HIT) { continue; }
-    if steps == 128u {
+    if steps == select(128u, 512u, gi_query_limits.w > 512u) {
       gi_query_unresolved(near, GI_QUERY_BUDGET);
       for (var waiting = 0u; waiting < count; waiting++) {
         gi_query_unresolved(bitcast<f32>(wg_top_near[waiting * ${wgSize}u + lid]), GI_QUERY_BUDGET);
@@ -900,16 +914,24 @@ fn gi_query_top(ray: GiSceneRay, lid: u32) {
     let far = select(left, right, leftFirst);
     let close = select(right, left, leftFirst);
     if far.x <= far.y {
-      let pushTop = count * ${wgSize}u + lid;
-      wg_top_node[pushTop] = order.x;
-      wg_top_near[pushTop] = bitcast<u32>(far.x);
-      count++;
+      if count < GI_TOP_STACK_CAPACITY {
+        let pushTop = count * ${wgSize}u + lid;
+        wg_top_node[pushTop] = order.x;
+        wg_top_near[pushTop] = bitcast<u32>(far.x);
+        count++;
+      } else {
+        gi_query_unresolved(far.x, GI_QUERY_BUDGET);
+      }
     }
     if close.x <= close.y {
-      let pushTop = count * ${wgSize}u + lid;
-      wg_top_node[pushTop] = order.y;
-      wg_top_near[pushTop] = bitcast<u32>(close.x);
-      count++;
+      if count < GI_TOP_STACK_CAPACITY {
+        let pushTop = count * ${wgSize}u + lid;
+        wg_top_node[pushTop] = order.y;
+        wg_top_near[pushTop] = bitcast<u32>(close.x);
+        count++;
+      } else {
+        gi_query_unresolved(close.x, GI_QUERY_BUDGET);
+      }
     }
   }
 }

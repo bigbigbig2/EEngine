@@ -3,7 +3,14 @@ import type { GpuNativeMaterialScene } from "../../gpu/GpuNativeMaterialScene.js
 import type { NativeMaterialBindings } from "../../gpu/NativeMaterialBindings.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
-import { GI_MATERIAL_QUEUE_WGSL, GI_SCENE_MATERIAL_BYTES, GI_SCENE_MATERIAL_WORKGROUP, giSceneMaterialWgsl } from "../../shaders/gi/gi_scene_material.js";
+import {
+  GI_MATERIAL_QUEUE_WGSL,
+  GI_MATERIAL_UNRESOLVED_REASON,
+  GI_MATERIAL_UNRESOLVED_TAG,
+  GI_SCENE_MATERIAL_BYTES,
+  GI_SCENE_MATERIAL_WORKGROUP,
+  giSceneMaterialWgsl,
+} from "../../shaders/gi/gi_scene_material.js";
 import { GI_SCENE_HIT_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 
@@ -11,35 +18,69 @@ type Source = ReturnType<GpuNativeMaterialScene["buildGiMaterialSources"]>[numbe
 type Lease = ReturnType<GpuNativeMaterialScene["retainGiResources"]>;
 type Route = { readonly bindings: NativeMaterialBindings; readonly bindingSet: number; readonly bases: Uint32Array<ArrayBuffer> };
 type Pass = { readonly pipeline: GPUComputePipeline; readonly resources: GPUBindGroup; readonly settings: GPUBuffer; readonly bases: GPUBuffer; readonly virtual: boolean };
-const MAX_ROUTES = 128;
-const classPipelines = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline, GPUComputePipeline]>>();
+type QueuePipelines = readonly [
+  classify: GPUComputePipeline,
+  finalize: GPUComputePipeline,
+  scatter: GPUComputePipeline,
+];
+const classPipelines = new WeakMap<GPUDevice, Promise<QueuePipelines>>();
 const evaluatorPipelines = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
+
+function routeLayoutSignature(bindings: NativeMaterialBindings): string {
+  return bindings.layoutEntries
+    .map(
+      (entry) =>
+        `${entry.binding}:${entry.visibility}:${entry.buffer?.type ?? ""}:${entry.sampler?.type ?? ""}:${entry.texture?.sampleType ?? ""}:${entry.texture?.viewDimension ?? ""}:${entry.storageTexture?.format ?? ""}`
+    )
+    .join(",");
+}
+
+export interface GiUnresolvedMaterialSlot {
+  readonly reason: number;
+  readonly unsupportedInputs?: readonly string[];
+}
 
 export class GiSceneMaterials extends GiGpuOwner {
   private readonly constants: GPUBuffer;
   private readonly directory: GPUBuffer;
+  private readonly tickets: GPUBuffer;
   private readonly queue: GPUBuffer;
   private readonly counters: GPUBuffer;
   private readonly indirect: GPUBuffer;
   private readonly settings: readonly [GPUBuffer, GPUBuffer];
   private readonly passes: readonly [readonly Pass[], readonly Pass[]];
   readonly virtual: boolean;
+  readonly routeCounts: readonly [number, number];
+  readonly unresolvedSlots: ReadonlyMap<number, GiUnresolvedMaterialSlot>;
   get hasCoverage(): boolean { return this.passes[1].length !== 0; }
 
-  private constructor(device: GPUDevice, readonly lease: Lease, private readonly classify: GPUComputePipeline, private readonly finalize: GPUComputePipeline,
-    routes: readonly [readonly Route[], readonly Route[]], pipelines: readonly [readonly GPUComputePipeline[], readonly GPUComputePipeline[]],
-    constants: Float32Array<ArrayBuffer>, directory: Uint32Array<ArrayBuffer>,
+  private constructor(
+    device: GPUDevice,
+    readonly lease: Lease,
+    private readonly classify: GPUComputePipeline,
+    private readonly finalize: GPUComputePipeline,
+    private readonly scatter: GPUComputePipeline,
+    routes: readonly [readonly Route[], readonly Route[]],
+    pipelines: readonly [readonly GPUComputePipeline[], readonly GPUComputePipeline[]],
+    constants: Float32Array<ArrayBuffer>,
+    directory: Uint32Array<ArrayBuffer>,
+    unresolvedSlots: ReadonlyMap<number, GiUnresolvedMaterialSlot>,
     private readonly capacity: number,
-    maximumBytes: number, accounting?: ResourceAccounting) {
+    maximumBytes: number,
+    accounting?: ResourceAccounting
+  ) {
     super(device, "GI/native hit", maximumBytes, accounting);
-    this.releases.push(lease.release);
+    this.routeCounts = [routes[0].length, routes[1].length];
+    this.unresolvedSlots = unresolvedSlots;
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
       const maxRoutes = Math.max(1, routes[0].length, routes[1].length);
       this.constants = this.allocate("constants", constants.byteLength, storage);
       this.directory = this.allocate("route directory", directory.byteLength, storage);
-      this.queue = this.allocate("bounded hit IDs", maxRoutes * capacity * 4, GPUBufferUsage.STORAGE);
-      this.counters = this.allocate("route counters", maxRoutes * 16, storage);
+      // Card C C6: O(C) counting prefix-sum scatter replaces O(R * C) queue allocation and removes MAX_ROUTES = 128 cap.
+      this.tickets = this.allocate("hit route tickets", capacity * 8, GPUBufferUsage.STORAGE);
+      this.queue = this.allocate("compacted hit IDs", capacity * 4, GPUBufferUsage.STORAGE);
+      this.counters = this.allocate("route counters & offsets", maxRoutes * 8, storage);
       this.indirect = this.allocate("indirect arguments", maxRoutes * 16, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE);
       this.settings = [0, 1].map((phase) => {
         const settings = this.allocate("classifier settings", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -60,14 +101,129 @@ export class GiSceneMaterials extends GiGpuOwner {
       this.virtual = routes[0].some((route) => route.bindings.program.virtualTextures === true);
       device.queue.writeBuffer(this.constants, 0, constants);
       device.queue.writeBuffer(this.directory, 0, directory);
+      // Register lease release only after all allocations succeed so failed create() calls
+      // never double-release or leave partial residue across retries.
+      let leaseReleased = false;
+      this.releases.push(() => {
+        if (leaseReleased) return;
+        leaseReleased = true;
+        lease.release();
+      });
     } catch (error) {
       this.destroy();
       throw error;
     }
   }
 
-  static async create(device: GPUDevice, lease: Lease, sources: readonly Source[], capacity: number,
-    maximumBytes: number, accounting?: ResourceAccounting): Promise<GiSceneMaterials> {
+  static async create(
+    device: GPUDevice,
+    lease: Lease,
+    sources: readonly Source[],
+    capacity: number,
+    maximumBytes: number,
+    accounting?: ResourceAccounting
+  ): Promise<GiSceneMaterials> {
+    if (!Number.isSafeInteger(capacity) || capacity < 1) {
+      throw new RangeError("GI material capacity must be a positive integer");
+    }
+    const maxStorageBuffers = device.limits?.maxStorageBuffersPerShaderStage ?? 8;
+    // Queue classify binds 5 storage buffers (`hits, directory, tickets, counts, materials`) + 1 uniform (`settings`);
+    // route evaluation binds 6 storage buffers in group 0 + 1 optional VT feedback buffer in group 2 + any group 1 storage buffers.
+    let requiredStorageBuffers = 6;
+    for (const source of sources) {
+      for (const bindings of [source.material, source.coverage]) {
+        if (bindings === null) continue;
+        const group1Storage = bindings.layoutEntries.filter((e) => e.buffer !== undefined && e.buffer.type !== "uniform").length;
+        const total = 6 + group1Storage + (bindings.program.virtualTextures ? 1 : 0);
+        if (total > requiredStorageBuffers) {
+          requiredStorageBuffers = total;
+        }
+      }
+    }
+    if (maxStorageBuffers < requiredStorageBuffers) {
+      throw new Error(
+        `GI/native hit requires maxStorageBuffersPerShaderStage >= ${requiredStorageBuffers} (got ${maxStorageBuffers})`
+      );
+    }
+
+    const count = lease.publication.materialSlotCount;
+    const directory = new Uint32Array(Math.max(1, count) * 2);
+    const defaultMissingWord = (GI_MATERIAL_UNRESOLVED_TAG | GI_MATERIAL_UNRESOLVED_REASON.missingSlot) >>> 0;
+    directory.fill(defaultMissingWord);
+    const unresolvedSlots = new Map<number, GiUnresolvedMaterialSlot>();
+    const routes: [Route[], Route[]] = [[], []];
+    const values: Float32Array<ArrayBuffer>[] = [];
+    let words = 0;
+
+    for (const source of sources) {
+      if (source.slot >= count) {
+        throw new RangeError("GI material has no Native directory slot");
+      }
+      if (!(source.emissionBound >= 0) || !Number.isFinite(source.emissionBound)) {
+        throw new RangeError("GI material emission bound must be finite and non-negative");
+      }
+      if (source.unresolvedReason !== undefined) {
+        const reasonWord = (GI_MATERIAL_UNRESOLVED_TAG | (source.unresolvedReason & 0x7fffffff)) >>> 0;
+        directory[source.slot * 2] = reasonWord;
+        directory[source.slot * 2 + 1] = reasonWord;
+        unresolvedSlots.set(source.slot, {
+          reason: source.unresolvedReason,
+          ...(source.unsupportedInputs !== undefined ? { unsupportedInputs: source.unsupportedInputs } : {}),
+        });
+        continue;
+      }
+      for (const phase of [0, 1] as const) {
+        const bindings = phase === 0 ? source.material : source.coverage;
+        const constants = phase === 0 ? source.materialConstants : source.coverageConstants;
+        if (bindings === null || constants === null) {
+          const reason =
+            phase === 1
+              ? GI_MATERIAL_UNRESOLVED_REASON.missingCoverage
+              : GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput;
+          directory[source.slot * 2 + phase] = (GI_MATERIAL_UNRESOLVED_TAG | reason) >>> 0;
+          if (phase === 0) {
+            unresolvedSlots.set(source.slot, { reason });
+          }
+          continue;
+        }
+        let routeIndex = routes[phase].findIndex(
+          (candidate) =>
+            candidate.bindingSet === source.bindingSet &&
+            candidate.bindings.program.key === bindings.program.key &&
+            candidate.bindings.entries.length === bindings.entries.length &&
+            candidate.bindings.entries.every((entry, index) => entry.resource === bindings.entries[index]!.resource)
+        );
+        if (routeIndex < 0) {
+          const route: Route = { bindings, bindingSet: source.bindingSet, bases: new Uint32Array(Math.max(1, count)) };
+          routeIndex = routes[phase].length;
+          routes[phase].push(route);
+        }
+        const route = routes[phase][routeIndex]!;
+        directory[source.slot * 2 + phase] = routeIndex + 1;
+        route.bases[source.slot] = words;
+        values.push(constants);
+        words += constants.length;
+      }
+    }
+
+    // Pre-flight total GPU byte check against `maximumBytes` BEFORE compiling or allocating buffers so
+    // an oversized generation fails atomically with 0 leaked buffers or stale cache mutation.
+    const maxRoutes = Math.max(1, routes[0].length, routes[1].length);
+    const totalRoutePasses = routes[0].length + routes[1].length;
+    const baseSlotBytes = Math.max(1, count) * 4;
+    const estimatedBytes =
+      Math.max(1, words) * 4 +
+      directory.byteLength +
+      capacity * 8 +
+      capacity * 4 +
+      maxRoutes * 8 +
+      maxRoutes * 16 +
+      32 +
+      totalRoutePasses * (16 + baseSlotBytes);
+    if (estimatedBytes > maximumBytes) {
+      throw new RangeError(`GI/native hit exceeds its byte budget (${estimatedBytes} > ${maximumBytes})`);
+    }
+
     let classifier = classPipelines.get(device);
     if (classifier === undefined) {
       const compile = PipelineCompilationQueue.forDevice(device);
@@ -77,45 +233,13 @@ export class GiSceneMaterials extends GiGpuOwner {
           compute: { module, entryPoint: "gi_classify_material" } })),
         compile.run(() => device.createComputePipelineAsync({ label: "GI material finalize", layout: "auto",
           compute: { module, entryPoint: "gi_finalize_material" } })),
+        compile.run(() => device.createComputePipelineAsync({ label: "GI material scatter", layout: "auto",
+          compute: { module, entryPoint: "gi_scatter_material" } })),
       ]);
       classPipelines.set(device, classifier);
       void classifier.catch(() => { classPipelines.delete(device); });
     }
-    const count = lease.publication.materialSlotCount;
-    const directory = new Uint32Array(Math.max(1, count) * 2);
-    const routes: [Route[], Route[]] = [[], []];
-    const values: Float32Array<ArrayBuffer>[] = [];
-    let words = 0;
-    for (const source of sources) {
-      if (source.slot >= count) {
-        throw new RangeError("GI material has no Native directory slot");
-      }
-      // CPU admission only (G1 retired the GPU emission table with its sole reader; G3e may restore it).
-      if (!(source.emissionBound >= 0) || !Number.isFinite(source.emissionBound)) {
-        throw new RangeError("GI material emission bound must be finite and non-negative");
-      }
-      for (const phase of [0, 1] as const) {
-        const bindings = phase === 0 ? source.material : source.coverage;
-        const constants = phase === 0 ? source.materialConstants : source.coverageConstants;
-        if (bindings === null || constants === null) {
-          continue;
-        }
-        let route = routes[phase].find((candidate) => candidate.bindingSet === source.bindingSet &&
-          candidate.bindings.program.key === bindings.program.key && candidate.bindings.entries.length === bindings.entries.length &&
-          candidate.bindings.entries.every((entry, index) => entry.resource === bindings.entries[index]!.resource));
-        if (route === undefined) {
-          if (routes[phase].length >= MAX_ROUTES) {
-            continue;
-          }
-          route = { bindings, bindingSet: source.bindingSet, bases: new Uint32Array(Math.max(1, count)) };
-          routes[phase].push(route);
-        }
-        directory[source.slot * 2 + phase] = routes[phase].indexOf(route) + 1;
-        route.bases[source.slot] = words;
-        values.push(constants);
-        words += constants.length;
-      }
-    }
+
     const constants = new Float32Array(Math.max(1, words));
     let offset = 0;
     for (const value of values) {
@@ -128,7 +252,7 @@ export class GiSceneMaterials extends GiGpuOwner {
       evaluatorPipelines.set(device, cached);
     }
     const pending = [0, 1].map((phase) => Promise.all(routes[phase]!.map(({ bindings }) => {
-      const key = `${phase}/${bindings.program.key}`;
+      const key = `${phase}/${bindings.program.virtualTextures ? "vt" : "std"}/${bindings.program.key}/${routeLayoutSignature(bindings)}`;
       let pipeline = cached!.get(key);
       if (pipeline === undefined) {
         pipeline = PipelineCompilationQueue.forDevice(device).run(() => {
@@ -150,9 +274,22 @@ export class GiSceneMaterials extends GiGpuOwner {
       }
       return pipeline;
     })));
-    const [[classify, finalize], shading, coverage] = await Promise.all([classifier, pending[0]!, pending[1]!]);
-    return new GiSceneMaterials(device, lease, classify, finalize, routes, [shading, coverage], constants, directory, capacity,
-      maximumBytes, accounting);
+    const [[classify, finalize, scatter], shading, coverage] = await Promise.all([classifier, pending[0]!, pending[1]!]);
+    return new GiSceneMaterials(
+      device,
+      lease,
+      classify,
+      finalize,
+      scatter,
+      routes,
+      [shading, coverage],
+      constants,
+      directory,
+      unresolvedSlots,
+      capacity,
+      maximumBytes,
+      accounting
+    );
   }
 
   encode(command: GPUCommandContext, hits: GPUBuffer, output: GPUBuffer, coverage: boolean, feedback?: GPUBuffer,
@@ -160,7 +297,7 @@ export class GiSceneMaterials extends GiGpuOwner {
     indirectDispatch?: GPUBuffer, indirectOffset = 0): void {
     this.observe(command);
     const phase = Number(coverage) as 0 | 1;
-    if (count === 0 || this.passes[phase].length === 0) {
+    if (count === 0) {
       return;
     }
     if (!Number.isSafeInteger(count) || count < 0 || count > this.capacity ||
@@ -169,12 +306,23 @@ export class GiSceneMaterials extends GiGpuOwner {
     }
     command.clearBuffer(this.counters);
     const hitRange = { buffer: hits, size: count * GI_SCENE_HIT_BYTES };
-    const classifyGroup = this.device.createBindGroup({ layout: this.classify.getBindGroupLayout(0), entries:
-      [hitRange, { buffer: this.directory }, { buffer: this.queue }, { buffer: this.counters }, { buffer: this.settings[phase] }]
-        .map((resource, binding) => ({ binding, resource })) });
-    const classify = timestampWrites === undefined
+    const outRange = { buffer: output, size: count * GI_SCENE_MATERIAL_BYTES };
+    const classifyGroup = this.device.createBindGroup({
+      layout: this.classify.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: hitRange },
+        { binding: 1, resource: { buffer: this.directory } },
+        { binding: 2, resource: { buffer: this.tickets } },
+        { binding: 3, resource: { buffer: this.counters } },
+        { binding: 4, resource: { buffer: this.settings[phase] } },
+        { binding: 7, resource: outRange },
+      ],
+    });
+    const classify = timestampWrites === undefined && this.passes[phase].length > 0
       ? command.beginComputePass({ label: "GI classify hit routes" }, 324)
-      : command.gpu_encoder.beginComputePass({ label: "GI classify hit routes" });
+      : this.passes[phase].length === 0 && timestampWrites !== undefined
+        ? command.gpu_encoder.beginComputePass({ label: "GI classify hit routes", timestampWrites })
+        : command.beginComputePass({ label: "GI classify hit routes" }, 324);
     classify.setPipeline(this.classify);
     classify.setBindGroup(0, classifyGroup);
     if (indirectDispatch !== undefined) {
@@ -182,14 +330,31 @@ export class GiSceneMaterials extends GiGpuOwner {
     } else {
       classify.dispatchWorkgroups(Math.ceil(count / GI_SCENE_MATERIAL_WORKGROUP));
     }
+    if (this.passes[phase].length === 0) {
+      classify.end();
+      return;
+    }
     classify.setPipeline(this.finalize);
     classify.setBindGroup(0, this.device.createBindGroup({ layout: this.finalize.getBindGroupLayout(0), entries: [
       { binding: 3, resource: { buffer: this.counters } },
       { binding: 4, resource: { buffer: this.settings[phase] } },
       { binding: 5, resource: { buffer: this.indirect } },
     ] }));
-    classify.dispatchWorkgroups(Math.ceil(this.passes[phase].length / GI_SCENE_MATERIAL_WORKGROUP));
+    classify.dispatchWorkgroups(1);
+    classify.setPipeline(this.scatter);
+    classify.setBindGroup(0, this.device.createBindGroup({ layout: this.scatter.getBindGroupLayout(0), entries: [
+      { binding: 2, resource: { buffer: this.tickets } },
+      { binding: 3, resource: { buffer: this.counters } },
+      { binding: 4, resource: { buffer: this.settings[phase] } },
+      { binding: 6, resource: { buffer: this.queue } },
+    ] }));
+    if (indirectDispatch !== undefined) {
+      classify.dispatchWorkgroupsIndirect(indirectDispatch, indirectOffset);
+    } else {
+      classify.dispatchWorkgroups(Math.ceil(count / GI_SCENE_MATERIAL_WORKGROUP));
+    }
     classify.end();
+
     const evaluate = timestampWrites === undefined
       ? command.beginComputePass({ label: "GI native hit evaluation" }, 324)
       : command.gpu_encoder.beginComputePass({ label: "GI native hit evaluation", timestampWrites });
@@ -197,7 +362,7 @@ export class GiSceneMaterials extends GiGpuOwner {
       evaluate.setPipeline(route.pipeline);
       evaluate.setBindGroup(0, this.device.createBindGroup({ layout: route.pipeline.getBindGroupLayout(0), entries:
         [hitRange, { buffer: this.queue }, { buffer: this.counters }, { buffer: route.bases }, { buffer: this.constants },
-          { buffer: output, size: count * GI_SCENE_MATERIAL_BYTES }, { buffer: route.settings }]
+          outRange, { buffer: route.settings }]
           .map((resource, binding) => ({ binding, resource })) }));
       evaluate.setBindGroup(1, route.resources);
       if (route.virtual) {

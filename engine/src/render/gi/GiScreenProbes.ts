@@ -168,7 +168,7 @@ function compileOctPipelines(
     pending = Promise.all([
       compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize), "gi_screen_probe_screen_trace", priority),
       compileCompute(device, `GI/screen probe oct temporal ${suffix}`, giScreenProbeOctTemporalWgsl(octSize), "gi_screen_probe_oct_temporal", priority),
-      compileCompute(device, `GI/screen probe oct spatial sh ${suffix}`, giScreenProbeOctSpatialShWgsl(octSize), "gi_screen_probe_oct_spatial_sh", priority),
+      compileCompute(device, `GI/screen probe oct spatial sh ${suffix}`, giScreenProbeOctSpatialShWgsl(octSize, true), "gi_screen_probe_oct_spatial_sh", priority),
     ]).then(([screenTrace, octTemporal, octSpatialSh]) => ({
       screenTrace,
       octTemporal,
@@ -1289,12 +1289,24 @@ export class GiScreenProbes {
         { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
       ],
     });
+    const octSpatialShG1 = this.bindGroups.create(this.device, {
+      label: "GI/oct spatial sh sc g1",
+      layout: octPipes.octSpatialSh.getBindGroupLayout(1),
+      entries: [
+        { binding: 0, resource: { buffer: cacheRes.keys } },
+        { binding: 1, resource: { buffer: cacheRes.life } },
+        { binding: 2, resource: { buffer: cacheRes.geometry } },
+        { binding: 4, resource: { buffer: cacheRes.indirect } },
+        { binding: 6, resource: { buffer: cacheRes.worldUniform } },
+      ],
+    });
     const edgeG1 = this.bindGroups.create(this.device, {
       label: "GI/edge stabilize sc ro g1",
       layout: pipes.edgeStabilize.getBindGroupLayout(1),
       entries: [
         { binding: 0, resource: { buffer: cacheRes.keys } },
         { binding: 1, resource: { buffer: cacheRes.life } },
+        { binding: 2, resource: { buffer: cacheRes.geometry } },
         { binding: 4, resource: { buffer: cacheRes.indirect } },
         { binding: 6, resource: { buffer: cacheRes.worldUniform } },
       ],
@@ -1369,9 +1381,10 @@ export class GiScreenProbes {
     pass.setBindGroup(0, state.octTemporalG0![cur]);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
-    // 7. Octahedral 3x3 Parallax Reuse + SH-L1 Integrate
+    // 7. Octahedral 3x3 Parallax Reuse + SH-L1/SH-L2 Integrate & World-Cache Clamped-Cosine Feedback
     pass.setPipeline(octPipes.octSpatialSh);
     pass.setBindGroup(0, state.octSpatialShG0![cur]);
+    pass.setBindGroup(1, octSpatialShG1);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
     // 8-11. Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (s1, s2 all probes; s4, s8 history-gated disocclusion only)
@@ -1436,6 +1449,24 @@ export class GiScreenProbes {
     if (state === undefined) return;
     this.views.delete(view);
     void fence.catch(() => undefined).then(() => this.destroyViewResources(state));
+  }
+
+  /** Resets per-view temporal history & ping-pong phase for deterministic same-pose revisit (Card C C7). */
+  resetDiagnosticState(): void {
+    if (this.stopped) return;
+    for (const state of this.views.values()) {
+      state.ping = 0;
+      state.hasHistory = false;
+      state.hasPrevCamPose = false;
+      state.staticFrames = 0;
+      state.stableMotionFrames = 0;
+      state.prevViewProjection.fill(0);
+      state.prevCamPos.fill(0);
+      state.prevCamFwd.fill(0);
+      state.rollbackPrevVp.fill(0);
+      state.rollbackPrevCamPos.fill(0);
+      state.rollbackPrevCamFwd.fill(0);
+    }
   }
 
   async retire(fence: Promise<void> = Promise.resolve()): Promise<void> {

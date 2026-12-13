@@ -1,0 +1,1257 @@
+import assert from "node:assert/strict";
+import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
+import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_STRIDE, packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { geometryQueryTransformsWgsl } from "../../.test-dist/shaders/geometry_query_instances.js";
+import {
+  GI_SURFACE_CACHE_CAPACITY,
+  GI_SURFACE_CACHE_GEOMETRY_WORDS,
+  GI_SURFACE_CACHE_IDENTITY_WORDS,
+  GI_SURFACE_CACHE_INDIRECT_WORDS,
+  GI_SURFACE_CACHE_KEY_CLAIMING,
+  GI_SURFACE_CACHE_KEY_EMPTY,
+  GI_SURFACE_CACHE_KEY_TOMBSTONE,
+  GI_SURFACE_CACHE_LOCAL_WORDS,
+  GI_SURFACE_CACHE_LOOKUP_WGSL,
+  GI_SURFACE_CACHE_MATERIAL_WORDS,
+  GI_SURFACE_CACHE_S0,
+  GI_SURFACE_CACHE_STATE,
+  giSurfaceCacheChecksum,
+  giSurfaceCacheSeed,
+} from "../../.test-dist/shaders/gi/gi_surface_cache.js";
+import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
+import { GiExactTrace } from "../../.test-dist/render/gi/GiExactTrace.js";
+import { GiSceneMaterials } from "../../.test-dist/render/gi/GiSceneMaterials.js";
+import {
+  GI_MATERIAL_UNRESOLVED_REASON,
+  GI_SCENE_MATERIAL_BYTES,
+} from "../../.test-dist/shaders/gi/gi_scene_material.js";
+import { giResolveHitMaterialBindings } from "../../.test-dist/render/gi/GiHitMaterial.js";
+import { giBuildWorldSdfAssetDirectory } from "../../.test-dist/render/gi/GiAssetDistance.js";
+import {
+  giWorldSdfComposeWgsl,
+  GI_WORLD_SDF_ATLAS_DEPTH,
+  GI_WORLD_SDF_ATLAS_HEIGHT,
+  GI_WORLD_SDF_ATLAS_WIDTH,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS,
+  GI_WORLD_SDF_PAGE_EMPTY,
+  GI_WORLD_SDF_PAGE_PARTIAL_BIT,
+  GI_WORLD_SDF_PAGE_PROXY_BIT,
+  GI_WORLD_SDF_PAGE_REASON_MISSING_REP,
+  GI_WORLD_SDF_PAGE_STATUS_PROVEN_EMPTY,
+  GI_WORLD_SDF_PAGE_STATUS_SAMPLABLE,
+  GI_WORLD_SDF_PAGE_UNKNOWN,
+  GI_WORLD_SDF_REQUEST_WORDS,
+  GI_WORLD_SDF_TABLE_DIM,
+  GI_WORLD_SDF_TABLE_SLOTS,
+} from "../../.test-dist/shaders/gi/gi_world_sdf.js";
+import {
+  GI_WORLD_TRACE_BATCH_WGSL,
+  GI_WORLD_TRACE_KIND,
+} from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { MESH_SDF_ASSET_FLAGS } from "../../.test-dist/assets/MeshSdfFormatV1.js";
+import { meshSdfSourceFromPagesV1 } from "../../.test-dist/assets/geometry-product/GeometryMeshSdfSourceV1.js";
+import { encodeEcov } from "../../.test-dist/material/AlphaCoverage.js";
+import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
+import { standardAppearanceParameters } from "../../.test-dist/material/AppearanceRuntimeInputs.js";
+import { nativeMaterialParameters } from "../../.test-dist/shaders/native/native_material.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { TransparencyMode } from "../../.test-dist/material/enums.js";
+import { Color } from "../../.test-dist/core/Color.js";
+import { Texture } from "../../.test-dist/texture/Texture.js";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
+import {
+  createDefaultWebGeometryCookerModule,
+  encodeWebCanonicalGeometryV1,
+  encodeWebGeometryCookRecipeV1,
+  WEB_GEOMETRY_ATTRIBUTE_POSITION,
+  WEB_GEOMETRY_ATTRIBUTE_UV0,
+  WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS,
+  WEB_GEOMETRY_MESHLET_MASK,
+  WEB_GEOMETRY_MESHLET_OPAQUE,
+} from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
+import { cookWasmGeometryProductRevisionV1 } from "../../.test-dist/assets/geometry-product/WasmGeometryProductV1.js";
+import { evaluationImageKernels, fixtureImageBatch, fixtureImageSource } from "./texture-fixture.mjs";
+
+async function readBufferU32(device, src, bytes = src.size) {
+  const staging = device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, staging, 0, bytes);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = new Uint32Array(staging.getMappedRange().slice(0));
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+function cookPanel(masked = false, revision = 0) {
+  const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  const vertices = new Float32Array(corners.length * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS);
+  for (const [index, corner] of corners.entries()) {
+    const begin = index * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS;
+    vertices.set([0, ...corner], begin);
+    vertices.set(corner, begin + 10);
+  }
+  const canonical = encodeWebCanonicalGeometryV1([{
+    materialId: 0,
+    vertices,
+    indices: new Uint32Array([0, 2, 1, 0, 3, 2]),
+    generateNormals: true,
+    meshletFlags: masked ? WEB_GEOMETRY_MESHLET_MASK : WEB_GEOMETRY_MESHLET_OPAQUE,
+    attributeMask: WEB_GEOMETRY_ATTRIBUTE_POSITION | WEB_GEOMETRY_ATTRIBUTE_UV0,
+  }]);
+  return Promise.resolve(createDefaultWebGeometryCookerModule()).then((cooker) =>
+    cookWasmGeometryProductRevisionV1(cooker, canonical, encodeWebGeometryCookRecipeV1(), {
+      producerId: masked ? "card-c-mask-panel" : "card-c-opaque-panel",
+      producerVersion: "1",
+      revision,
+      sourceIdentityKind: "content-sha256",
+      sourceIdentityHash: new Uint8Array(32),
+      maxDecodedProductBytes: 4 * 262144,
+    })
+  );
+}
+
+// ============================================================================
+// C1: Real-GPU Surface Cache Hash Table Reachability, Uniqueness & Identity
+// ============================================================================
+async function checkC1SurfaceCacheGpu(device) {
+  const plane1Stride = GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS;
+  const owned = [];
+  const make = (label, size, usage) => {
+    const buf = device.createBuffer({ label, size, usage });
+    owned.push(buf);
+    return buf;
+  };
+  try {
+    const storageRw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const keys = make("c1-keys", GI_SURFACE_CACHE_CAPACITY * 4, storageRw);
+    const life = make("c1-life", GI_SURFACE_CACHE_CAPACITY * 4, storageRw);
+    const geometry = make("c1-geom", GI_SURFACE_CACHE_CAPACITY * plane1Stride * 4, storageRw);
+    const material = make("c1-mat", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storageRw);
+    const indirect = make("c1-ind", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_INDIRECT_WORDS * 4, storageRw);
+    const sun = make("c1-sun", GI_SURFACE_CACHE_CAPACITY * 4, storageRw);
+    const worldUniform = make("c1-world", 64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const local = make("c1-local", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_LOCAL_WORDS * 4, storageRw);
+    const out = make("c1-out", 64 * 4, storageRw);
+
+    const worldData = new Float32Array(16);
+    // sunDirection = [0, 1, 0, 1], sunIrradiance = [3.14159265, 3.14159265, 3.14159265, 0], referenceCamera = [0, 0, 0, 0]
+    worldData.set([0, 1, 0, 1, Math.PI, Math.PI, Math.PI, 0, 0, 0, 0, 0]);
+    device.queue.writeBuffer(worldUniform, 0, worldData);
+
+    // Find 3 distinct LOD-0 +Y cells (axis = 2, dist < 11.5 m < 2*D0=12 m) with identical primary = seed % CAPACITY and distinct checksums
+    const axis = 2; // +Y
+    const lod = 0;
+    let targetPrimary = -1;
+    const colliding = [];
+    const byPrimary = new Map();
+    for (let iy = -20; iy <= 20 && colliding.length < 3; iy++) {
+      for (let ix = -55; ix <= 55 && colliding.length < 3; ix++) {
+        for (let iz = -55; iz <= 55 && colliding.length < 3; iz++) {
+          const seed = giSurfaceCacheSeed([ix, iy, iz], axis, lod);
+          const primary = seed % GI_SURFACE_CACHE_CAPACITY;
+          const checksum = giSurfaceCacheChecksum(seed);
+          let list = byPrimary.get(primary);
+          if (!list) {
+            list = [];
+            byPrimary.set(primary, list);
+          }
+          if (!list.some((item) => item.checksum === checksum)) {
+            list.push({ ix, iy, iz, seed, primary, checksum });
+            if (list.length === 3) {
+              targetPrimary = primary;
+              colliding.push(...list);
+            }
+          }
+        }
+      }
+    }
+    assert.equal(colliding.length, 3, "must find 3 colliding cells with same primary and distinct checksums");
+    const cellCenter = (c) => [
+      (c.ix + 0.5) * GI_SURFACE_CACHE_S0,
+      (c.iy + 0.05) * GI_SURFACE_CACHE_S0,
+      (c.iz + 0.5) * GI_SURFACE_CACHE_S0,
+    ];
+    const [p0, p1, p2] = colliding.map(cellCenter);
+    // Distinct cells for concurrent insert, uninitialized states, and checksum-collision disambiguation
+    const pRace = [12.5 * GI_SURFACE_CACHE_S0, 0.05 * GI_SURFACE_CACHE_S0, -17.5 * GI_SURFACE_CACHE_S0];
+    const pClaim = [-21.5 * GI_SURFACE_CACHE_S0, 0.05 * GI_SURFACE_CACHE_S0, 9.5 * GI_SURFACE_CACHE_S0];
+    const pNew = [-31.5 * GI_SURFACE_CACHE_S0, 0.05 * GI_SURFACE_CACHE_S0, 9.5 * GI_SURFACE_CACHE_S0];
+    const pAliasB = [43.5 * GI_SURFACE_CACHE_S0, 0.05 * GI_SURFACE_CACHE_S0, -29.5 * GI_SURFACE_CACHE_S0];
+
+    const wgsl = /* wgsl */ `
+${GI_SURFACE_CACHE_LOOKUP_WGSL}
+@group(0) @binding(0) var<storage, read_write> out_words: array<atomic<u32>>;
+
+fn write_ready_payload(slot: u32, p: vec3f, cell: vec3i, axis: u32, lod: u32, radVal: f32) {
+  gi_surface_cache_write_geometry(slot, p, vec3f(0.0, 1.0, 0.0));
+  gi_surface_cache_write_identity(slot, cell, axis, lod);
+  gi_surface_cache_write_material(slot, vec3f(0.8), vec3f(radVal), 0u);
+  gi_surface_cache_write_indirect(slot, vec3f(radVal * 3.14159265), 8.0);
+  gi_surface_cache_sun[slot] = gi_surface_cache_pack_sun(1.0, 1u);
+  atomicStore(&gi_surface_cache_life[slot], 400u | (${GI_SURFACE_CACHE_STATE.ready}u << 16u));
+}
+
+@compute @workgroup_size(1)
+fn setup_and_probe() {
+  let n = vec3f(0.0, 1.0, 0.0);
+  let p0 = vec3f(${p0[0]}, ${p0[1]}, ${p0[2]});
+  let p1 = vec3f(${p1[0]}, ${p1[1]}, ${p1[2]});
+  let p2 = vec3f(${p2[0]}, ${p2[1]}, ${p2[2]});
+
+  // 1. Insert 3 colliding keys k0, k1, k2
+  let s0 = gi_surface_cache_lookup_or_create(p0, n, false);
+  let s1 = gi_surface_cache_lookup_or_create(p1, n, false);
+  let s2 = gi_surface_cache_lookup_or_create(p2, n, false);
+  write_ready_payload(s0.slot, p0, vec3i(${colliding[0].ix}, ${colliding[0].iy}, ${colliding[0].iz}), 2u, 0u, 1.25);
+  write_ready_payload(s1.slot, p1, vec3i(${colliding[1].ix}, ${colliding[1].iy}, ${colliding[1].iz}), 2u, 0u, 2.50);
+  write_ready_payload(s2.slot, p2, vec3i(${colliding[2].ix}, ${colliding[2].iy}, ${colliding[2].iz}), 2u, 0u, 3.75);
+
+  // Delete middle key k1 via TOMBSTONE
+  atomicStore(&gi_surface_cache_life[s1.slot], 0u);
+  atomicStore(&gi_surface_cache_keys[s1.slot], GI_SURFACE_CACHE_KEY_TOMBSTONE);
+
+  // Verify 3rd key k2 remains reachable across all 4 lookup families:
+  // (a) diffuse lookup
+  let diff2 = gi_world_radiance_core(p2, n, 0u, GI_SURFACE_CACHE_QUERIED_BIT);
+  // (b) directional / specular cone lookup
+  let spec2 = gi_world_radiance_cone_ex(p2, n, vec3f(0.0, 1.0, 0.0), 0.15, 0.05, 0u);
+  // (c) neighborhood bilinear lookup
+  let neigh2 = gi_world_radiance_bilinear_lookup(p2, n);
+  // (d) cross-LOD / readonly irradiance lookup
+  let lodSlot2 = gi_surface_cache_find_ready_at_lod(p2, 2u, 0u);
+  let irr2 = gi_world_irradiance(p2, n);
+
+  atomicStore(&out_words[0], u32(s0.created && s1.created && s2.created));
+  atomicStore(&out_words[1], u32(diff2.ready && diff2.Lo.x > 3.5));
+  atomicStore(&out_words[2], u32(spec2.ready && spec2.Lo.x > 1.0));
+  atomicStore(&out_words[3], u32(neigh2.ready && neigh2.Lo.x > 3.5));
+  atomicStore(&out_words[4], u32(lodSlot2 == i32(s2.slot) && irr2.ready && irr2.diffuse.x > 1.0));
+
+  // Verify deleted middle k1 is NOT readable across all 4 families
+  let diff1 = gi_world_radiance_core(p1, n, 0u, 0u);
+  let spec1 = gi_world_radiance_cone_ex(p1, n, vec3f(0.0, 1.0, 0.0), 0.15, 0.05, 0u);
+  let neigh1 = gi_world_radiance_bilinear_lookup(p1, n);
+  let irr1 = gi_world_irradiance(p1, n);
+  atomicStore(&out_words[5], u32(!diff1.ready && !spec1.ready && !neigh1.ready && !irr1.ready));
+
+  // 2. Uninitialized states: CLAIMING (1u) with READY life bit, and valid checksum with STATE_NEW (0u)
+  let pClaim = vec3f(${pClaim[0]}, ${pClaim[1]}, ${pClaim[2]});
+  let cClaim = vec3i(floor(pClaim / GI_SURFACE_CACHE_S0));
+  let slotClaim = gi_surface_cache_seed(cClaim, 2u, 0u) % GI_SURFACE_CACHE_CAPACITY;
+  write_ready_payload(slotClaim, pClaim, cClaim, 2u, 0u, 5.0);
+  atomicStore(&gi_surface_cache_keys[slotClaim], GI_SURFACE_CACHE_KEY_CLAIMING);
+  let claimBlocked = !gi_world_radiance_core(pClaim, n, 0u, 0u).ready &&
+    !gi_world_radiance_cone_ex(pClaim, n, n, 0.15, 0.05, 0u).ready &&
+    !gi_world_radiance_bilinear_lookup(pClaim, n).ready &&
+    !gi_world_irradiance(pClaim, n).ready;
+
+  let pNew = vec3f(${pNew[0]}, ${pNew[1]}, ${pNew[2]});
+  let sNew = gi_surface_cache_lookup_or_create(pNew, n, false);
+  let newBlocked = sNew.created &&
+    !gi_world_radiance_core(pNew, n, 0u, 0u).ready &&
+    !gi_world_radiance_cone_ex(pNew, n, n, 0.15, 0.05, 0u).ready &&
+    !gi_world_radiance_bilinear_lookup(pNew, n).ready &&
+    !gi_world_irradiance(pNew, n).ready;
+  atomicStore(&out_words[6], u32(claimBlocked && newBlocked));
+
+  // 3. Same 32-bit checksum with distinct 128-bit quantized coordinates (Plane-1 identity disambiguation)
+  let pB = vec3f(${pAliasB[0]}, ${pAliasB[1]}, ${pAliasB[2]});
+  let cellB = vec3i(floor(pB / GI_SURFACE_CACHE_S0));
+  let seedB = gi_surface_cache_seed(cellB, 2u, 0u);
+  let slotB = seedB % GI_SURFACE_CACHE_CAPACITY;
+  let cellFakeA = cellB + vec3i(1024, 0, -512);
+  write_ready_payload(slotB, pB, cellFakeA, 2u, 0u, 9.0);
+  atomicStore(&gi_surface_cache_keys[slotB], gi_surface_cache_checksum(seedB));
+  let aliasRejected = !gi_surface_cache_lookup_existing(pB, n).found &&
+    !gi_world_radiance_core(pB, n, 0u, 0u).ready &&
+    !gi_world_radiance_cone_ex(pB, n, n, 0.15, 0.05, 0u).ready &&
+    !gi_world_radiance_bilinear_lookup(pB, n).ready &&
+    !gi_world_irradiance(pB, n).ready;
+  atomicStore(&out_words[7], u32(aliasRejected));
+
+  // Pre-seed a TOMBSTONE at pRace's primary slot so 64 racing threads must probe past a tombstone
+  let pRace = vec3f(${pRace[0]}, ${pRace[1]}, ${pRace[2]});
+  let cellRace = vec3i(floor(pRace / GI_SURFACE_CACHE_S0));
+  let primaryRace = gi_surface_cache_seed(cellRace, 2u, 0u) % GI_SURFACE_CACHE_CAPACITY;
+  atomicStore(&gi_surface_cache_keys[primaryRace], GI_SURFACE_CACHE_KEY_TOMBSTONE);
+  atomicStore(&gi_surface_cache_keys[(primaryRace + 1u) % GI_SURFACE_CACHE_CAPACITY], GI_SURFACE_CACHE_KEY_TOMBSTONE);
+}
+
+@compute @workgroup_size(64)
+fn concurrent_insert(@builtin(local_invocation_index) lid: u32) {
+  let n = vec3f(0.0, 1.0, 0.0);
+  let pRace = vec3f(${pRace[0]}, ${pRace[1]}, ${pRace[2]});
+  let res = gi_surface_cache_lookup_or_create(pRace, n, false);
+  if res.created {
+    atomicAdd(&out_words[8], 1u);
+  }
+  if res.found {
+    atomicAdd(&out_words[9], 1u);
+  }
+  workgroupBarrier();
+  if lid == 0u {
+    let cellRace = vec3i(floor(pRace / GI_SURFACE_CACHE_S0));
+    let seedRace = gi_surface_cache_seed(cellRace, 2u, 0u);
+    let primaryRace = seedRace % GI_SURFACE_CACHE_CAPACITY;
+    let checksumRace = gi_surface_cache_checksum(seedRace);
+    var liveCount = 0u;
+    for (var probe = 0u; probe < 8u; probe++) {
+      let slot = (primaryRace + probe) % GI_SURFACE_CACHE_CAPACITY;
+      if atomicLoad(&gi_surface_cache_keys[slot]) == checksumRace &&
+        gi_surface_cache_identity_matches(slot, cellRace, 2u, 0u) {
+        liveCount++;
+      }
+    }
+    atomicStore(&out_words[10], liveCount);
+  }
+}
+`;
+    const mod = device.createShaderModule({ label: "card-c-c1", code: wgsl });
+    const info = await mod.getCompilationInfo();
+    assert.deepEqual(info.messages.filter((m) => m.type === "error").map((m) => m.message), []);
+    const pSetup = await device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint: "setup_and_probe" } });
+    const pRacePipe = await device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint: "concurrent_insert" } });
+    const cacheBuffers = [keys, life, geometry, material, indirect, sun, worldUniform, local];
+    const g1Setup = device.createBindGroup({
+      layout: pSetup.getBindGroupLayout(1),
+      entries: cacheBuffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+    const g0Setup = device.createBindGroup({
+      layout: pSetup.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: out } }],
+    });
+    // Race bindgroup only touches the subset statically used by concurrent_insert
+    const raceEntries = [];
+    for (const [binding, buffer] of cacheBuffers.entries()) {
+      // keys(0), life(1), geometry(2), material(3), indirect(4), sun(5), worldUniform(6), local(7) are all touched by lookup_or_create
+      raceEntries.push({ binding, resource: { buffer } });
+    }
+    const g1Race = device.createBindGroup({ layout: pRacePipe.getBindGroupLayout(1), entries: raceEntries });
+    const g0Race = device.createBindGroup({
+      layout: pRacePipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: out } }],
+    });
+
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pSetup);
+    pass.setBindGroup(0, g0Setup);
+    pass.setBindGroup(1, g1Setup);
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(pRacePipe);
+    pass.setBindGroup(0, g0Race);
+    pass.setBindGroup(1, g1Race);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+
+    const res = await readBufferU32(device, out, 16 * 4);
+    assert.equal(res[0], 1, "C1: 3 colliding keys inserted");
+    assert.equal(res[1], 1, "C1: 3rd key reachable via diffuse lookup after middle tombstone");
+    assert.equal(res[2], 1, "C1: 3rd key reachable via specular/directional lookup after middle tombstone");
+    assert.equal(res[3], 1, "C1: 3rd key reachable via neighborhood bilinear lookup after middle tombstone");
+    assert.equal(res[4], 1, "C1: 3rd key reachable via cross-LOD & readonly irradiance lookup after middle tombstone");
+    assert.equal(res[5], 1, "C1: tombstoned middle key unreadable across all 4 lookup families");
+    assert.equal(res[6], 1, "C1: KEY_CLAIMING and STATE_NEW records unreadable across all 4 lookup families");
+    assert.equal(res[7], 1, "C1: distinct coordinates with identical 32-bit checksum disambiguated via Plane-1 identity");
+    assert.equal(res[8], 1, "C1: 64-thread concurrent same-key insert across tombstones created exactly 1 record");
+    assert.equal(res[10], 1, "C1: probe chain holds at most 1 live record for concurrent same-key insert");
+    return {
+      primary: targetPrimary,
+      checksums: colliding.map((c) => c.checksum),
+      concurrentCreated: res[8],
+      liveRecords: res[10],
+    };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    for (const buf of owned) buf.destroy();
+  }
+}
+
+// ============================================================================
+// C4: Real-GPU 65,536 Overlapping AABBs (17-deep stack), Domain Zero-Dir,
+// Mirror Transform & 6-Layer Stacked MASK Continuation
+// ============================================================================
+async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
+  const graphics = new GraphicsContext(device, undefined, {}, undefined, undefined, await evaluationImageKernels());
+  const products = new GeometryProductMultiRuntimeV1(device, {
+    metadataBytes: 2 * 1024 * 1024,
+    residency: { configuredCapacityBytes: 8 * 1024 * 1024 },
+  });
+  const residency = new TextureResidency(graphics, { promoteSmallVirtualTextures: false });
+  const owned = [];
+  const leases = [];
+  let query64k = null;
+  let queryMask = null;
+  let exactTrace = null;
+  let materials = null;
+  let maskImage = null;
+  const buf = (label, size, usage, data) => {
+    const b = device.createBuffer({ label, size, usage });
+    owned.push(b);
+    if (data) device.queue.writeBuffer(b, 0, data);
+    return b;
+  };
+  try {
+    const cookedOpaque = await cookPanel(false, 0);
+    const cookedMask = await cookPanel(true, 1);
+    const shardOpaque = await products.load({
+      descriptor: cookedOpaque.product,
+      readPage: cookedOpaque.readPage.bind(cookedOpaque),
+      release: cookedOpaque.release.bind(cookedOpaque),
+    });
+    const shardMask = await products.load({
+      descriptor: cookedMask.product,
+      readPage: cookedMask.readPage.bind(cookedMask),
+      release: cookedMask.release.bind(cookedMask),
+    });
+    const leaseOpaque = shardOpaque.residency.retainQueryGeometry(undefined, 8192);
+    const leaseMask = shardMask.residency.retainQueryGeometry(undefined, 8192);
+    leases.push(leaseOpaque, leaseMask);
+
+    // --- Part 4a: 65,536 overlapping AABBs + domain high-boundary zero-dir + negative-det mirror ---
+    const N = 65536;
+    const sourceBytes = new Uint8Array(N * GPU_INSTANCE_RECORD_STRIDE);
+    const identityWords = new Uint32Array(N * 4);
+    let cpuClosestT = Infinity;
+    let cpuClosestOrdinal = -1;
+    for (let i = 0; i < N; i++) {
+      // Every instance spans y in [0, 2], z in [0, 2] and x in [xPlane, xPlane] with slightly jittered bounds
+      // so all 65,536 AABBs overlap the ray [0, 1, 1] -> +X, forcing dual-child traversal down the 16-level binary LBVH (17 stack entries)!
+      const mirrored = i === 0;
+      const xPlane = i === 0 ? 1.75 : 2.05 + ((i * 7919) % 64) * 0.0625;
+      if (xPlane < cpuClosestT) {
+        cpuClosestT = xPlane;
+        cpuClosestOrdinal = i;
+      }
+      const sx = mirrored ? -1 : 1;
+      const sy = mirrored ? 2 : 2;
+      const sz = 2;
+      const model = new Float32Array([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, xPlane, 0, 0, 1]);
+      sourceBytes.set(packGpuInstanceRecord({
+        geometryRecordIndex: leaseOpaque.assetReferenceBegin,
+        geometryGeneration: leaseOpaque.productGeneration,
+        productTableSlot: leaseOpaque.productTableSlot,
+        instanceLifetimeGeneration: 1,
+        materialHandle: 0,
+        flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry,
+        debugId: i + 1,
+        boundsSphere: [0, 0.5, 0.5, 1.5],
+        boundsMin: [-0.25, 0, 0],
+        boundsMax: [0.25, 1, 1],
+        currentObjectToWorld: model,
+        previousObjectToWorld: model,
+      }), i * GPU_INSTANCE_RECORD_STRIDE);
+      identityWords.set([i + 1, 1, 0, 1], i * 4);
+    }
+    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const source64k = {
+      sourceSnapshot: buf("64k-snapshot", sourceBytes.byteLength, storage, sourceBytes),
+      count: N,
+      records: buf("64k-records", N * 128, storage),
+      bounds: buf("64k-bounds", N * 32, storage),
+    };
+    const id64k = buf("64k-id", identityWords.byteLength, storage, identityWords);
+    const transformPipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: geometryQueryTransformsWgsl() }), entryPoint: "main" },
+    });
+    const domain = { low: [-1, -1, -1], high: [10, 1.5, 1.5] };
+    query64k = await GiSceneQuery.create(device, source64k, [leaseOpaque], 32 * 1024 * 1024, undefined, undefined, true, false, domain);
+
+    // 3 rays:
+    // Ray 0: center ray [0, 1.0, 1.0] -> [1, 0, 0] hitting mirrored closest panel 0 at t = 1.75
+    // Ray 1: ray right on domain high boundary y = 1.5 with zero y/z direction [0, 1.5, 1.0] -> [1, 0, 0] (previously falsely treated as outside domain!)
+    // Ray 2: ray outside domain [0, 1.6, 1.0] -> [1, 0, 0] -> must be GI_LEAF_UNKNOWN (status = 2)
+    const rays64kData = new ArrayBuffer(3 * GI_SCENE_RAY_BYTES);
+    const rf = new Float32Array(rays64kData);
+    const ru = new Uint32Array(rays64kData);
+    rf.set([0, 1.0, 1.0, 0, 1, 0, 0, 8], 0);
+    ru[9] = 1; // rules.y & 1u: evaluate attributes (world geometric & shading normals)
+    rf[10] = 0.02; // rules.z: positive ray cone angle so footprint.valid == true
+    rf.set([0, 1.5, 1.0, 0, 1, 0, 0, 8], 12);
+    ru[12 + 9] = 1;
+    rf[12 + 10] = 0.02;
+    rf.set([0, 1.6, 1.0, 0, 1, 0, 0, 8], 24);
+    const rays64kBuf = buf("64k-rays", rays64kData.byteLength, storage, rays64kData);
+    const hits64kBuf = buf("64k-hits", 3 * GI_SCENE_HIT_BYTES, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+
+    const cmd1 = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    try {
+      const p = cmd1.gpu_encoder.beginComputePass();
+      p.setPipeline(transformPipe);
+      p.setBindGroup(0, device.createBindGroup({
+        layout: transformPipe.getBindGroupLayout(0),
+        entries: [source64k.sourceSnapshot, id64k, source64k.records, source64k.bounds].map((b, binding) => ({ binding, resource: { buffer: b } })),
+      }));
+      p.dispatchWorkgroups(Math.ceil(N / 64));
+      p.end();
+      query64k.encode(cmd1, rays64kBuf, hits64kBuf, 3);
+      cmd1.finish();
+      await cmd1.gpuDone;
+    } finally {
+      if (!cmd1.closed) cmd1.abort();
+    }
+    const hits64kU32 = await readBufferU32(device, hits64kBuf);
+    const hits64kF32 = new Float32Array(hits64kU32.buffer);
+    const strideWords = GI_SCENE_HIT_BYTES / 4;
+    // Ray 0: exact closest hit on mirrored instance 0 at t = 1.75 (surface.x = word 8, attributes.geometric.x = word 24, attributes.normal.x = word 28)
+    assert.equal(hits64kU32[0], 1, "C4: 65,536 overlapping AABBs ray 0 must hit");
+    assert.equal(hits64kU32[1], cpuClosestOrdinal, "C4: ray 0 must match CPU closest ordinal");
+    assert.ok(Math.abs(hits64kF32[8] - cpuClosestT) < 1e-4, `C4: ray 0 distance ${hits64kF32[8]} != ${cpuClosestT}`);
+    assert.ok(hits64kF32[24] < -0.99 && hits64kF32[28] < -0.99, `C4: mirrored transform outward normal must face -X, got geom=${hits64kF32[24]}, shading=${hits64kF32[28]}`);
+    // Ray 1: zero-direction on high domain boundary y == domain.high.y must NOT falsely exit domain at t = 0
+    assert.equal(hits64kU32[strideWords], 1, "C4: zero-direction ray on domain high boundary must hit, not falsely exit domain");
+    assert.ok(Math.abs(hits64kF32[strideWords + 8] - cpuClosestT) < 1e-4, "C4: domain high-boundary ray hit distance matches");
+    // Ray 2: genuinely outside domain -> GI_LEAF_UNKNOWN (2u), never miss (0u)
+    assert.equal(hits64kU32[2 * strideWords], 2, "C4: outside-domain ray must report UNKNOWN (2u), never miss (0u)");
+
+    // --- Part 4b: Multi-layer (5 cutout MASK + 1 opaque, and 7 cutout MASK > 6 steps) via GiExactTrace ---
+    await residency.prepare();
+    const maskMips = [0, 1, 2].map((lvl) => {
+      const ext = 4 >> lvl;
+      const rgba = new Uint8Array(ext * ext * 4);
+      for (let y = 0; y < ext; y++) {
+        for (let x = 0; x < ext; x++) {
+          const opaque = x >= Math.ceil(ext / 2);
+          rgba.set([220, 40, 40, opaque ? 255 : 0], (y * ext + x) * 4);
+        }
+      }
+      return { width: ext, height: ext, rgba };
+    });
+    maskImage = await fixtureImageSource("color-rgba", maskMips, { exactAlpha: true, virtual: false });
+    const matOpaque = new StandardMaterial();
+    matOpaque.diffuse_color = new Color(0.2, 0.8, 0.3, 1);
+    const matMask = new StandardMaterial();
+    matMask.texture_albedo = Texture.fromImageSource(maskImage.source);
+    matMask.transparency_mode = TransparencyMode.AlphaTested;
+    matMask.alpha_cutoff = 0.5;
+
+    const pub = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const stage = residency.stage([matOpaque, matMask], pub);
+    try {
+      await residency.uploadImages(stage.materials, pub, (rec) => fixtureImageBatch(graphics, rec));
+      pub.finish();
+      await pub.gpuDone;
+    } catch (e) {
+      if (!pub.closed) pub.abort(e);
+      throw e;
+    }
+    const buildSource = (mat, slot, masked) => {
+      const graph = compileCanonicalMaterial(mat).appearance;
+      const bSet = stage.bindings.bindingSets.find((entry) => entry.id === stage.materialBindingSetIds.get(mat));
+      const resolved = giResolveHitMaterialBindings({
+        graph,
+        bindingSet: bSet,
+        textureRoutingRefs: stage.materialTextureRoutingRefs.get(mat),
+        textureMipRanges: stage.textureMipRanges,
+        texturePublications: stage.surfacePublications,
+        obtainSampler: (d) => device.createSampler(d),
+        group: 1,
+      }, masked);
+      assert.equal(resolved.ok, true);
+      const params = standardAppearanceParameters(mat);
+      const vals = (prog, extra) => {
+        const base = nativeMaterialParameters(prog, Object.fromEntries(
+          Object.keys(prog.parameterSlots).filter((n) => params.has(n)).map((n) => [n, [params.get(n)]])
+        ));
+        return Float32Array.from([...base, ...extra]);
+      };
+      return {
+        slot,
+        bindingSet: bSet.id,
+        material: resolved.material,
+        materialConstants: vals(resolved.material.program, [0, 0]),
+        coverage: resolved.coverage,
+        coverageConstants: resolved.coverage ? vals(resolved.coverage.program, [0.5, 0]) : null,
+        emissionBound: 0,
+      };
+    };
+    const matSources = [buildSource(matOpaque, 0, false), buildSource(matMask, 1, true)];
+    materials = await GiSceneMaterials.create(
+      device,
+      { publication: { materialSlotCount: 2 }, valid: true, release() {}, releaseAfter: () => Promise.resolve() },
+      matSources,
+      16,
+      4 * 1024 * 1024
+    );
+    exactTrace = await GiExactTrace.create(device, 16);
+
+    // Stack A (y in [0, 1]): 5 MASK layers at x = 1.0, 1.5, 2.0, 2.5, 3.0 + 1 opaque backing at x = 3.5
+    // Stack B (y in [2, 3]): 7 MASK layers at x = 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0 + 1 opaque at x = 4.5
+    const layers = [
+      ...[1.0, 1.5, 2.0, 2.5, 3.0].map((x) => ({ x, y: 0, masked: true })),
+      { x: 3.5, y: 0, masked: false },
+      ...[1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0].map((x) => ({ x, y: 2, masked: true })),
+      { x: 4.5, y: 2, masked: false },
+    ];
+    const maskInstBytes = new Uint8Array(layers.length * GPU_INSTANCE_RECORD_STRIDE);
+    const maskIdWords = new Uint32Array(layers.length * 4);
+    for (const [idx, layer] of layers.entries()) {
+      const lease = layer.masked ? leaseMask : leaseOpaque;
+      const m = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, layer.x, layer.y, 0, 1]);
+      maskInstBytes.set(packGpuInstanceRecord({
+        geometryRecordIndex: lease.assetReferenceBegin,
+        geometryGeneration: lease.productGeneration,
+        productTableSlot: lease.productTableSlot,
+        instanceLifetimeGeneration: 1,
+        materialHandle: layer.masked ? 1 : 0,
+        flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry | (layer.masked ? GPU_INSTANCE_FLAGS.AlphaTested : 0),
+        debugId: idx + 1,
+        boundsSphere: [0, 0.5, 0.5, 1],
+        boundsMin: [0, 0, 0],
+        boundsMax: [0, 1, 1],
+        currentObjectToWorld: m,
+        previousObjectToWorld: m,
+      }), idx * GPU_INSTANCE_RECORD_STRIDE);
+      maskIdWords.set([idx + 1, 1, 0, 1], idx * 4);
+    }
+    const maskSource = {
+      sourceSnapshot: buf("mask-snap", maskInstBytes.byteLength, storage, maskInstBytes),
+      count: layers.length,
+      records: buf("mask-rec", layers.length * 128, storage),
+      bounds: buf("mask-bnds", layers.length * 32, storage),
+    };
+    const maskIdBuf = buf("mask-id", maskIdWords.byteLength, storage, maskIdWords);
+    queryMask = await GiSceneQuery.create(device, maskSource, [leaseOpaque, leaseMask], 4 * 1024 * 1024);
+
+    // In cookPanel, local Position = [0, u, v] with UV0 = [u, v].
+    // Ray A0: y = 0.75 (u = 0.75 >= 0.5 -> opaque texel) -> stops at first MASK layer x = 1.0!
+    // Ray A1: y = 0.25 (u = 0.25 < 0.5 -> transparent texel) -> skips all 5 MASK layers and hits opaque backing at x = 3.5!
+    // Ray B0: y = 2.25 (u = 0.25 < 0.5 -> transparent texel across 7 MASK layers > 6 max steps) -> marks UNKNOWN (2u), never miss (0u)!
+    const maskRaysData = new ArrayBuffer(3 * GI_SCENE_RAY_BYTES);
+    const mrf = new Float32Array(maskRaysData);
+    mrf.set([0, 0.75, 0.5, 0, 1, 0, 0, 10], 0);
+    mrf.set([0, 0.25, 0.5, 0, 1, 0, 0, 10], 12);
+    mrf.set([0, 2.25, 0.5, 0, 1, 0, 0, 10], 24);
+    const maskRaysBuf = buf("mask-rays", maskRaysData.byteLength, storage, maskRaysData);
+    const maskHitsBuf = buf("mask-hits", 3 * GI_SCENE_HIT_BYTES, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+
+    const cmd2 = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    try {
+      const p = cmd2.gpu_encoder.beginComputePass();
+      p.setPipeline(transformPipe);
+      p.setBindGroup(0, device.createBindGroup({
+        layout: transformPipe.getBindGroupLayout(0),
+        entries: [maskSource.sourceSnapshot, maskIdBuf, maskSource.records, maskSource.bounds].map((b, binding) => ({ binding, resource: { buffer: b } })),
+      }));
+      p.dispatchWorkgroups(1);
+      p.end();
+      exactTrace.trace(cmd2, queryMask, materials, maskRaysBuf, maskHitsBuf, 3);
+      cmd2.finish();
+      await cmd2.gpuDone;
+    } finally {
+      if (!cmd2.closed) cmd2.abort();
+    }
+    const mhU32 = await readBufferU32(device, maskHitsBuf);
+    const mhF32 = new Float32Array(mhU32.buffer);
+    assert.equal(mhU32[0], 1, "C4: opaque half of MASK hits first layer");
+    assert.ok(Math.abs(mhF32[8] - 1.0) < 1e-4, `C4: opaque half distance ${mhF32[8]} != 1.0`);
+    assert.equal(mhU32[strideWords], 1, "C4: cutout half of 5-layer MASK stack reaches opaque backing");
+    assert.ok(Math.abs(mhF32[strideWords + 8] - 3.5) < 1e-4, `C4: 5-layer MASK continuation distance ${mhF32[strideWords + 8]} != 3.5`);
+    assert.equal(mhU32[2 * strideWords], 2, "C4: >6 rejected MASK layers must report GI_LEAF_UNKNOWN (2u), never miss (0u)");
+
+    return {
+      overlappingInstances: N,
+      closestT: hits64kF32[8],
+      domainBoundaryHit: true,
+      fiveLayerMaskResolvedT: mhF32[strideWords + 8],
+      sevenLayerMaskExhaustedStatus: mhU32[2 * strideWords],
+    };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    await exactTrace?.retire();
+    await materials?.retire();
+    await queryMask?.retire();
+    await query64k?.retire();
+    for (const l of leases) l.release();
+    residency.destroy();
+    maskImage?.source.close();
+    maskImage?.preparation.dispose();
+    for (const b of owned) b.destroy();
+    products.destroy();
+    graphics.destroy();
+  }
+}
+
+// ============================================================================
+// C5: Real-GPU MASK SDF Admission, 257-Candidate Compose Streaming & Flags
+// ============================================================================
+async function checkC5MaskSdfAnd257CandidatesGpu(device) {
+  const graphics = new GraphicsContext(device);
+  const products = new GeometryProductMultiRuntimeV1(device, {
+    metadataBytes: 1024 * 1024,
+    residency: { configuredCapacityBytes: 4 * 1024 * 1024 },
+  });
+  const owned = [];
+  const ownedTextures = [];
+  const leases = [];
+  let query = null;
+  let directory = null;
+  const buf = (label, size, usage, data) => {
+    const b = device.createBuffer({ label, size, usage });
+    owned.push(b);
+    if (data) device.queue.writeBuffer(b, 0, data);
+    return b;
+  };
+  try {
+    // Cook a solid box-like MASK asset with explicit ecov (MESH_SDF_ASSET_FLAGS.maskCoverage) + an asset with NO SDF
+    const corners = [
+      [-0.1, -0.1, -0.1], [0.1, -0.1, -0.1], [0.1, 0.1, -0.1], [-0.1, 0.1, -0.1],
+      [-0.1, -0.1, 0.1], [0.1, -0.1, 0.1], [0.1, 0.1, 0.1], [-0.1, 0.1, 0.1],
+    ];
+    const boxIdx = [
+      0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+      0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+      0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5,
+    ];
+    const verts = new Float32Array(8 * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS);
+    for (let i = 0; i < 8; i++) {
+      verts.set(corners[i], i * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS);
+      verts.set([0.5, 0.5], i * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS + 10);
+    }
+    const cooker = await createDefaultWebGeometryCookerModule();
+    const cookedMask = await cookWasmGeometryProductRevisionV1(
+      cooker,
+      encodeWebCanonicalGeometryV1([{
+        materialId: 0,
+        vertices: verts,
+        indices: new Uint32Array(boxIdx),
+        generateNormals: true,
+        meshletFlags: WEB_GEOMETRY_MESHLET_MASK,
+        attributeMask: WEB_GEOMETRY_ATTRIBUTE_POSITION | WEB_GEOMETRY_ATTRIBUTE_UV0,
+      }]),
+      encodeWebGeometryCookRecipeV1(),
+      {
+        producerId: "card-c-c5-mask",
+        producerVersion: "1",
+        revision: 0,
+        sourceIdentityKind: "content-sha256",
+        sourceIdentityHash: new Uint8Array(32),
+        maxDecodedProductBytes: 4 * 262144,
+      }
+    );
+    const ecov = encodeEcov({
+      width: 2, height: 2, uvSet: 0, wrapU: 1, wrapV: 1, cutoff: 0.5,
+      affine: [1, 0, 0, 1, 0, 0], texels: Uint8Array.of(255, 255, 255, 255),
+    });
+    const sdf = await cookedMask.buildMeshSdf({ maxInstanceScales: [2], maskCoverages: [ecov] });
+    const sdfSource = meshSdfSourceFromPagesV1(sdf.sectionBytes.slice(), 1, sdf.pages.map((p) => p.slice(0)));
+    assert.ok((sdfSource.section.assets[0].flags & MESH_SDF_ASSET_FLAGS.maskCoverage) !== 0, "C5: cooked asset has maskCoverage flag");
+
+    const cookedNoSdf = await cookPanel(false, 2);
+    const shardMask = await products.load({
+      descriptor: cookedMask.product,
+      readPage: cookedMask.readPage.bind(cookedMask),
+      release: cookedMask.release.bind(cookedMask),
+    });
+    const shardNoSdf = await products.load({
+      descriptor: cookedNoSdf.product,
+      readPage: cookedNoSdf.readPage.bind(cookedNoSdf),
+      release: cookedNoSdf.release.bind(cookedNoSdf),
+    });
+    // Attach openMeshSdf to shardMask.residency and null to shardNoSdf.residency
+    shardMask.residency.openMeshSdf = async () => sdfSource;
+    shardNoSdf.residency.openMeshSdf = async () => null;
+
+    const leaseMask = shardMask.residency.retainQueryGeometry(undefined, 4096);
+    const leaseNoSdf = shardNoSdf.residency.retainQueryGeometry(undefined, 4096);
+    leases.push(leaseMask, leaseNoSdf);
+
+    // Verify giBuildWorldSdfAssetDirectory admits MASK SDF (repStatus = 0) and flags missing SDF (repStatus = 1)
+    directory = await giBuildWorldSdfAssetDirectory(
+      device,
+      [
+        { product: shardMask.residency, lease: leaseMask },
+        { product: shardNoSdf.residency, lease: leaseNoSdf },
+      ],
+      16 * 1024 * 1024
+    );
+    assert.equal(directory.rows, 1, "C5: admitted MASK SDF row recorded (missing-SDF product falls through to absent-key MISSING_REP)");
+
+    // Place 257 candidates overlapping fine brick (0, 0, 0) ([0..0.7]^3):
+    // - 256 larger instances (scale 1.2) placed at [0.80, 0.80, 0.80] (local [-0.12..+0.12] + compose margin overlaps [0..0.7]^3 corner, far from ray y=0.35, z=0.35)
+    // - 257th smallest instance (scale 0.5, index 256) right at [0.35, 0.35, 0.35] blocking ray [0.05, 0.35, 0.35] -> +X!
+    // - Plus 1 missing-SDF instance (index 257) inside coarse brick (4, 0, 0) ([14.0..17.5] x [0..3.5]^2) at [15.5, 1.5, 1.5]!
+    const totalInst = 258;
+    const snapBytes = new Uint8Array(totalInst * GPU_INSTANCE_RECORD_STRIDE);
+    const idWords = new Uint32Array(totalInst * 4);
+    for (let i = 0; i < totalInst; i++) {
+      const isTarget257 = i === 256;
+      const isMissingRep = i === 257;
+      const lease = isMissingRep ? leaseNoSdf : leaseMask;
+      const s = isMissingRep ? 1.0 : isTarget257 ? 0.5 : 1.2 + (i % 7) * 0.02;
+      const tx = isMissingRep ? 15.5 : isTarget257 ? 0.35 : 0.78;
+      const ty = isMissingRep ? 1.0 : isTarget257 ? 0.35 : 0.78;
+      const tz = isMissingRep ? 1.0 : isTarget257 ? 0.35 : 0.78;
+      const m = new Float32Array([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, tx, ty, tz, 1]);
+      snapBytes.set(packGpuInstanceRecord({
+        geometryRecordIndex: lease.assetReferenceBegin,
+        geometryGeneration: lease.productGeneration,
+        productTableSlot: lease.productTableSlot,
+        instanceLifetimeGeneration: 1,
+        materialHandle: 0,
+        flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry,
+        debugId: i + 1,
+        boundsSphere: [0, 0, 0, 0.3],
+        boundsMin: isMissingRep ? [0, 0, 0] : [-0.1, -0.1, -0.1],
+        boundsMax: isMissingRep ? [0.1, 1, 1] : [0.1, 0.1, 0.1],
+        currentObjectToWorld: m,
+        previousObjectToWorld: m,
+      }), i * GPU_INSTANCE_RECORD_STRIDE);
+      idWords.set([i + 1, 1, 0, 1], i * 4);
+    }
+    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const src = {
+      sourceSnapshot: buf("c5-snap", snapBytes.byteLength, storage, snapBytes),
+      count: totalInst,
+      records: buf("c5-rec", totalInst * 128, storage),
+      bounds: buf("c5-bnds", totalInst * 32, storage),
+    };
+    const idBuf = buf("c5-id", idWords.byteLength, storage, idWords);
+    const transformPipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: geometryQueryTransformsWgsl() }), entryPoint: "main" },
+    });
+    query = await GiSceneQuery.create(device, src, [leaseMask, leaseNoSdf], 4 * 1024 * 1024);
+
+    // Compile real giWorldSdfComposeWgsl() and GI_WORLD_TRACE_BATCH_WGSL on Dawn WebGPU
+    const composeMod = device.createShaderModule({ label: "card-c-c5-compose", code: giWorldSdfComposeWgsl() });
+    const composeInfo = await composeMod.getCompilationInfo();
+    assert.deepEqual(composeInfo.messages.filter((m) => m.type === "error").map((m) => m.message), []);
+    const composePipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: composeMod, entryPoint: "gi_world_sdf_compose" },
+    });
+    const tracePipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: GI_WORLD_TRACE_BATCH_WGSL }), entryPoint: "gi_world_trace_batch" },
+    });
+
+    const mkAtlas = (label, depth) => {
+      const t = device.createTexture({
+        label,
+        dimension: "3d",
+        size: [GI_WORLD_SDF_ATLAS_WIDTH, GI_WORLD_SDF_ATLAS_HEIGHT, depth],
+        format: "r8unorm",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      ownedTextures.push(t);
+      return t;
+    };
+    const fineAtlas = mkAtlas("c5-fine-atlas", GI_WORLD_SDF_ATLAS_DEPTH);
+    const coarseAtlas = mkAtlas("c5-coarse-atlas", GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH);
+    const initTable = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS * 2);
+    initTable.fill(GI_WORLD_SDF_PAGE_UNKNOWN, 0, GI_WORLD_SDF_TABLE_SLOTS);
+    // Request 0: fine brick (0, 0, 0) at slot 0 (257 overlapping candidates, 257th smallest at center)
+    // Request 1: fine brick (3, 0, 0) at slot 3 (empty -> must write PAGE_EMPTY)
+    // Request 2: coarse brick (4, 0, 0) at slot 4 (missing-SDF instance -> must write PAGE_PARTIAL_BIT)
+    initTable[0] = 0;
+    initTable[3] = 3;
+    const coarseInit = new Uint32Array(GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS * 2);
+    coarseInit.fill(GI_WORLD_SDF_PAGE_UNKNOWN, 0, GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS);
+    coarseInit[4] = (1 << 30) | 4;
+    const fineTable = buf("c5-fine-tbl", initTable.byteLength, storage | GPUBufferUsage.COPY_SRC, initTable);
+    const coarseTable = buf("c5-coarse-tbl", coarseInit.byteLength, storage | GPUBufferUsage.COPY_SRC, coarseInit);
+    const reqWords = new Int32Array(3 * GI_WORLD_SDF_REQUEST_WORDS);
+    reqWords.set([0, 0, 0, 0, 0, 0, 0, 0], 0);
+    reqWords.set([3, 0, 0, 0, 3, 0, 0, 0], 8);
+    reqWords.set([4, 0, 0, 1, 4, 0, 0, 0], 16);
+    const reqBuf = buf("c5-reqs", reqWords.byteLength, storage, reqWords);
+    const dynMask = buf("c5-dyn", 2048 * 4, storage);
+
+    const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    try {
+      const p0 = cmd.gpu_encoder.beginComputePass();
+      p0.setPipeline(transformPipe);
+      p0.setBindGroup(0, device.createBindGroup({
+        layout: transformPipe.getBindGroupLayout(0),
+        entries: [src.sourceSnapshot, idBuf, src.records, src.bounds].map((b, binding) => ({ binding, resource: { buffer: b } })),
+      }));
+      p0.dispatchWorkgroups(Math.ceil(totalInst / 64));
+      p0.end();
+      query.ensureTopLevelBuilt(cmd);
+      const cands = query.topLevelCandidates;
+      const p1 = cmd.gpu_encoder.beginComputePass();
+      p1.setPipeline(composePipe);
+      p1.setBindGroup(0, device.createBindGroup({
+        layout: composePipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: reqBuf } },
+          { binding: 1, resource: { buffer: directory.directory } },
+          { binding: 2, resource: { buffer: directory.index } },
+          { binding: 3, resource: { buffer: directory.pages } },
+          { binding: 4, resource: { buffer: cands.top } },
+          { binding: 5, resource: { buffer: cands.limits } },
+          { binding: 6, resource: { buffer: cands.instances } },
+          { binding: 7, resource: { buffer: cands.transforms } },
+          { binding: 8, resource: fineAtlas.createView() },
+          { binding: 9, resource: coarseAtlas.createView() },
+          { binding: 10, resource: { buffer: dynMask } },
+          { binding: 11, resource: { buffer: fineTable } },
+          { binding: 12, resource: { buffer: coarseTable } },
+        ],
+      }));
+      p1.dispatchWorkgroups(3);
+      p1.end();
+      cmd.finish();
+      await cmd.gpuDone;
+    } finally {
+      if (!cmd.closed) cmd.abort();
+    }
+
+    const fineTblOut = await readBufferU32(device, fineTable, (GI_WORLD_SDF_TABLE_SLOTS + 16) * 4);
+    const coarseTblOut = await readBufferU32(device, coarseTable, (GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS + 16) * 4);
+    assert.equal(fineTblOut[0], 0, "C5: 257-candidate brick composed as occupied exact slot 0");
+    assert.equal(fineTblOut[GI_WORLD_SDF_TABLE_SLOTS + 0] & 0xf, GI_WORLD_SDF_PAGE_STATUS_SAMPLABLE, "C5: Plane-1 status marks 257-candidate brick SAMPLABLE");
+    assert.equal(fineTblOut[3], GI_WORLD_SDF_PAGE_EMPTY, "C5: proven-empty brick marked PAGE_EMPTY");
+    assert.equal(fineTblOut[GI_WORLD_SDF_TABLE_SLOTS + 3] & 0xf, GI_WORLD_SDF_PAGE_STATUS_PROVEN_EMPTY, "C5: Plane-1 status marks empty brick PROVEN_EMPTY");
+    assert.equal(
+      (coarseTblOut[4] & GI_WORLD_SDF_PAGE_PARTIAL_BIT) !== 0,
+      true,
+      `C5: missing-SDF brick must carry PAGE_PARTIAL_BIT (got 0x${coarseTblOut[4].toString(16)})`
+    );
+    assert.equal(
+      (coarseTblOut[GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS + 4] & GI_WORLD_SDF_PAGE_REASON_MISSING_REP) !== 0,
+      true,
+      "C5: Plane-1 status records MISSING_REP reason bit"
+    );
+
+    // Trace 2 rays through GI_WORLD_TRACE_BATCH_WGSL:
+    // Ray 0: [0.05, 0.35, 0.35] -> [1, 0, 0] inside fine brick (0, 0, 0) -> must HIT 257th smallest occluder at x ~ 0.30!
+    // Ray 1: [14.2, 1.0, 1.0] -> [1, 0, 0] traversing partial coarse brick (4, 0, 0) where SDF is empty due to missing rep -> must return UNKNOWN (never ESCAPE)!
+    const half = Math.floor(GI_WORLD_SDF_TABLE_DIM / 2);
+    // Align ring slots: for origin = [half, half, half], coord (cx, 0, 0) maps to slot ((0)*23 + 0)*23 + cx = cx!
+    const winUniform = buf("c5-win", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, Int32Array.of(half, half, half, 1, half, half, half, 1));
+    const traceRays = buf("c5-trays", 2 * 32, storage, Float32Array.of(
+      0.05, 0.35, 0.35, 0.65, 1, 0, 0, 0,
+      14.2, 1.0, 1.0, 50.0, 1, 0, 0, 0
+    ));
+    const traceHits = buf("c5-thits", 2 * 48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+    const enc = device.createCommandEncoder();
+    const tp = enc.beginComputePass();
+    tp.setPipeline(tracePipe);
+    tp.setBindGroup(0, device.createBindGroup({
+      layout: tracePipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: fineTable } },
+        { binding: 1, resource: { buffer: coarseTable } },
+        { binding: 2, resource: fineAtlas.createView() },
+        { binding: 3, resource: coarseAtlas.createView() },
+        { binding: 4, resource: { buffer: winUniform } },
+        { binding: 5, resource: { buffer: traceRays } },
+        { binding: 6, resource: { buffer: traceHits } },
+        { binding: 7, resource: sampler },
+      ],
+    }));
+    tp.dispatchWorkgroups(1);
+    tp.end();
+    device.queue.submit([enc.finish()]);
+
+    const thU32 = await readBufferU32(device, traceHits);
+    const thF32 = new Float32Array(thU32.buffer);
+    assert.equal(thU32[0], GI_WORLD_TRACE_KIND.hit, "C5: 257th smallest sole occluder must produce a World SDF HIT");
+    assert.ok(thF32[1] > 0.15 && thF32[1] < 0.36, `C5: 257th occluder hit distance in expected range: ${thF32[1]}`);
+    assert.equal(thU32[12], GI_WORLD_TRACE_KIND.unknown, "C5: exiting a PAGE_PARTIAL_BIT coarse brick must classify as UNKNOWN, never ESCAPE");
+
+    return {
+      maskCoverageAdmitted: true,
+      occluder257HitT: thF32[1],
+      emptyBrickSentinel: fineTblOut[3] === GI_WORLD_SDF_PAGE_EMPTY,
+      partialBrickUnknown: thU32[12] === GI_WORLD_TRACE_KIND.unknown,
+      proxyBitDefined: GI_WORLD_SDF_PAGE_PROXY_BIT === 0x20000000,
+    };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    directory?.destroy();
+    await query?.retire();
+    for (const l of leases) l.release();
+    for (const t of ownedTextures) t.destroy();
+    for (const b of owned) b.destroy();
+    products.destroy();
+    graphics.destroy();
+  }
+}
+
+// ============================================================================
+// C6: Real-GPU 127 / 128 / 129 Distinct Routes (incl. VT & Coverage) +
+// Unsupported Graph Input Negative Reason Stamping & Zero Retire Residue
+// ============================================================================
+async function checkC6Materials129RoutesGpu(device) {
+  const graphics = new GraphicsContext(device, undefined, {}, undefined, undefined, await evaluationImageKernels());
+  const residency = new TextureResidency(graphics, { promoteSmallVirtualTextures: false });
+  const owned = [];
+  let vtImage = null;
+  let maskImage = null;
+  let releaseDemand = null;
+  try {
+    await residency.prepare();
+    // 1. Virtual Texture (10 mips, 512->1, non-constant checkerboard so constant-plane folding does not collapse VT)
+    const vtMips = Array.from({ length: 10 }, (_, lvl) => {
+      const ext = 512 >> lvl;
+      const rgba = new Uint8Array(ext * ext * 4);
+      for (let y = 0; y < ext; y++) {
+        for (let x = 0; x < ext; x++) {
+          rgba.set(((x ^ y) & 1) !== 0 ? [40, 200, 120, 255] : [80, 160, 220, 255], (y * ext + x) * 4);
+        }
+      }
+      return { width: ext, height: ext, rgba };
+    });
+    vtImage = await fixtureImageSource("color-rgb", vtMips, { exactAlpha: false, virtual: true });
+    // 2. MASK Texture (non-constant RGB with solid alpha = 255 at uv=(0.5,0.5))
+    const maskMips = [0, 1, 2].map((lvl) => {
+      const ext = 4 >> lvl;
+      const rgba = new Uint8Array(ext * ext * 4);
+      for (let y = 0; y < ext; y++) {
+        for (let x = 0; x < ext; x++) {
+          rgba.set([x < Math.floor(ext / 2) ? 160 : 200, 80, 40, 255], (y * ext + x) * 4);
+        }
+      }
+      return { width: ext, height: ext, rgba };
+    });
+    maskImage = await fixtureImageSource("color-rgba", maskMips, { exactAlpha: true, virtual: false });
+
+    const matFlat = new StandardMaterial();
+    matFlat.diffuse_color = new Color(0.5, 0.25, 0.75, 1);
+    const matVt = new StandardMaterial();
+    matVt.texture_albedo = Texture.fromImageSource(vtImage.source);
+    const matMask = new StandardMaterial();
+    matMask.texture_albedo = Texture.fromImageSource(maskImage.source);
+    matMask.transparency_mode = TransparencyMode.AlphaTested;
+    matMask.alpha_cutoff = 0.5;
+
+    const pub = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+    const stage = residency.stage([matFlat, matVt, matMask], pub);
+    try {
+      await residency.uploadImages(stage.materials, pub, (rec) => fixtureImageBatch(graphics, rec));
+      pub.finish();
+      await pub.gpuDone;
+    } catch (e) {
+      if (!pub.closed) pub.abort(e);
+      throw e;
+    }
+
+    const resolveMat = (mat, masked) => {
+      const graph = compileCanonicalMaterial(mat).appearance;
+      const bSet = stage.bindings.bindingSets.find((entry) => entry.id === stage.materialBindingSetIds.get(mat));
+      const res = giResolveHitMaterialBindings({
+        graph,
+        bindingSet: bSet,
+        textureRoutingRefs: stage.materialTextureRoutingRefs.get(mat),
+        textureMipRanges: stage.textureMipRanges,
+        texturePublications: stage.surfacePublications,
+        obtainSampler: (d) => device.createSampler(d),
+        group: 1,
+      }, masked);
+      assert.equal(res.ok, true);
+      return { bindings: res, bSetId: bSet.id };
+    };
+    const flatBase = resolveMat(matFlat, false);
+    const vtBase = resolveMat(matVt, false);
+    const maskBase = resolveMat(matMask, true);
+    assert.equal(vtBase.bindings.material.program.virtualTextures, true, "C6: VT route uses virtualTextures");
+    assert.ok(maskBase.bindings.coverage !== null, "C6: MASK route has coverage bindings");
+
+    const vt = residency.virtualTextures;
+    await vt.enableQueryFeedback();
+    releaseDemand = vt.retainQueryDemand();
+
+    const makeFlatConstants = (prog, rgb) => {
+      const m = new StandardMaterial();
+      m.diffuse_color = new Color(rgb[0], rgb[1], rgb[2], 1);
+      const params = standardAppearanceParameters(m);
+      const base = nativeMaterialParameters(prog, Object.fromEntries(
+        Object.keys(prog.parameterSlots).filter((n) => params.has(n)).map((n) => [n, [params.get(n)]])
+      ));
+      return Float32Array.from([...base, 0, 0]);
+    };
+    const vtParams = standardAppearanceParameters(matVt);
+    const vtConsts = Float32Array.from([
+      ...nativeMaterialParameters(vtBase.bindings.material.program, Object.fromEntries(
+        Object.keys(vtBase.bindings.material.program.parameterSlots).filter((n) => vtParams.has(n)).map((n) => [n, [vtParams.get(n)]])
+      )),
+      0, 0,
+    ]);
+    const maskParams = standardAppearanceParameters(matMask);
+    const maskMatConsts = Float32Array.from([
+      ...nativeMaterialParameters(maskBase.bindings.material.program, Object.fromEntries(
+        Object.keys(maskBase.bindings.material.program.parameterSlots).filter((n) => maskParams.has(n)).map((n) => [n, [maskParams.get(n)]])
+      )),
+      0, 0,
+    ]);
+    const maskCovConsts = Float32Array.from([
+      ...nativeMaterialParameters(maskBase.bindings.coverage.program, Object.fromEntries(
+        Object.keys(maskBase.bindings.coverage.program.parameterSlots).filter((n) => maskParams.has(n)).map((n) => [n, [maskParams.get(n)]])
+      )),
+      0.5, 0,
+    ]);
+
+    const verifiedCounts = [];
+    for (const routeTarget of [127, 128, 129]) {
+      const accounting = new ResourceAccounting();
+      const totalSlots = routeTarget + 1; // +1 unsupported graph input slot at the end
+      const sources = [];
+      // Slot 0: VT route
+      sources.push({
+        slot: 0,
+        bindingSet: 1000,
+        material: vtBase.bindings.material,
+        materialConstants: vtConsts,
+        coverage: null,
+        coverageConstants: null,
+        emissionBound: 0,
+      });
+      // Slot 1: MASK route (with coverage)
+      sources.push({
+        slot: 1,
+        bindingSet: 1001,
+        material: maskBase.bindings.material,
+        materialConstants: maskMatConsts,
+        coverage: maskBase.bindings.coverage,
+        coverageConstants: maskCovConsts,
+        emissionBound: 0,
+      });
+      // Slots 2 .. routeTarget - 1: genuinely distinct routes (distinct bindingSet IDs force distinct routes in GiSceneMaterials!)
+      for (let s = 2; s < routeTarget; s++) {
+        const r = ((s * 37) % 100) / 120 + 0.1;
+        const g = ((s * 73) % 100) / 120 + 0.1;
+        const b = ((s * 19) % 100) / 120 + 0.1;
+        sources.push({
+          slot: s,
+          bindingSet: 2000 + s,
+          material: flatBase.bindings.material,
+          materialConstants: makeFlatConstants(flatBase.bindings.material.program, [r, g, b]),
+          coverage: null,
+          coverageConstants: null,
+          emissionBound: 0,
+        });
+      }
+      // Slot `routeTarget`: explicit unsupported graph input material
+      sources.push({
+        slot: routeTarget,
+        bindingSet: 9999,
+        material: null,
+        materialConstants: null,
+        coverage: null,
+        coverageConstants: null,
+        emissionBound: 0,
+        unresolvedReason: GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput,
+        unsupportedInputs: ["worldPosition"],
+      });
+
+      const mats = await GiSceneMaterials.create(
+        device,
+        { publication: { materialSlotCount: totalSlots }, valid: true, release() {}, releaseAfter: () => Promise.resolve() },
+        sources,
+        totalSlots,
+        16 * 1024 * 1024,
+        accounting
+      );
+      assert.equal(mats.routeCounts[0], routeTarget, `C6: must admit all ${routeTarget} shading routes`);
+      assert.equal(mats.routeCounts[1], 1, "C6: must admit MASK coverage route");
+
+      // Build totalSlots synthetic GiSceneHit records (1 hit per slot)
+      const hitsBufData = new ArrayBuffer(totalSlots * GI_SCENE_HIT_BYTES);
+      const hu = new Uint32Array(hitsBufData);
+      const hf = new Float32Array(hitsBufData);
+      const hitWords = GI_SCENE_HIT_BYTES / 4;
+      for (let s = 0; s < totalSlots; s++) {
+        const base = s * hitWords;
+        const flags = s === 1 ? GPU_INSTANCE_FLAGS.AlphaTested : 0;
+        hu.set([1, s, s, flags], base); // status=1, ordinal=s, materialHandle=s, flags
+        hf.set([0.5, 0.5, 0, 0], base + 12); // uv0 = (0.5, 0.5)
+        hf.set([1, 1, 1, 1], base + 20); // color
+        hf.set([1, 0, 0, 1], base + 24); // geometric.w = 1 (valid footprint)
+        hf.set([1, 0, 0, 1], base + 28); // normal
+        hf.set([0, 1, 0, 1], base + 32); // tangent
+        hf.set([0.01, 0, 0, 0.01], base + 36); // uv0Footprint
+      }
+      const hitsGpu = device.createBuffer({
+        size: hitsBufData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const outGpu = device.createBuffer({
+        size: totalSlots * GI_SCENE_MATERIAL_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(hitsGpu, 0, hitsBufData);
+
+      const cmd = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+      try {
+        vt.prepareFrame(cmd, routeTarget, "card-c-c6");
+        vt.encodeUploads(cmd);
+        const feedback = vt.beginQueryFeedback(cmd);
+        cmd.clearBuffer(outGpu);
+        mats.encode(cmd, hitsGpu, outGpu, true, undefined, totalSlots);
+        mats.encode(cmd, hitsGpu, outGpu, false, feedback, totalSlots);
+        vt.finishFeedback(cmd);
+        cmd.finish();
+        await cmd.gpuDone;
+      } finally {
+        if (!cmd.closed) cmd.abort();
+      }
+
+      const outU32 = await readBufferU32(device, outGpu);
+      const outF32 = new Float32Array(outU32.buffer);
+      const matWords = GI_SCENE_MATERIAL_BYTES / 4; // 12 floats
+      for (let s = 0; s < routeTarget; s++) {
+        const b = s * matWords;
+        assert.equal(outF32[b + 3], 1.0, `C6 (${routeTarget} routes): route ${s} must resolve diffuse.w == 1.0 (got ${outF32[b + 3]})`);
+        if (s >= 2) {
+          const expR = ((s * 37) % 100) / 120 + 0.1;
+          assert.ok(Math.abs(outF32[b] - expR) < 1e-3, `C6 (${routeTarget} routes): route ${s} albedo R=${outF32[b]} != ${expR}`);
+        }
+      }
+      // Slot 1 coverage must be evaluated (1 + 1 = 2.0 for opaque alpha)
+      assert.equal(outF32[1 * matWords + 7], 2.0, "C6: MASK coverage route evaluated emission.w == 2.0");
+      // Slot `routeTarget` (unsupported input) must carry explicit negative reason -1.0, NOT 0.0
+      assert.equal(
+        outF32[routeTarget * matWords + 3],
+        -GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput,
+        `C6 (${routeTarget} routes): unsupported input must stamp negative reason -1, got ${outF32[routeTarget * matWords + 3]}`
+      );
+
+      hitsGpu.destroy();
+      outGpu.destroy();
+      await mats.retire();
+      await device.queue.onSubmittedWorkDone();
+      const snap = accounting.snapshot();
+      assert.equal(snap.totalBytes, 0, `C6 (${routeTarget} routes): zero owner byte residue after retire`);
+      assert.equal(snap.retiredBytes, 0, `C6 (${routeTarget} routes): zero retired byte residue after retire`);
+      verifiedCounts.push(routeTarget);
+    }
+    return { verifiedRouteCounts: verifiedCounts, unsupportedReasonCode: -GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    releaseDemand?.();
+    residency.destroy();
+    vtImage?.source.close();
+    vtImage?.preparation.dispose();
+    maskImage?.source.close();
+    maskImage?.preparation.dispose();
+    for (const b of owned) b.destroy();
+    graphics.destroy();
+  }
+}
+
+export async function runGiCardCCacheRecoveryGpu(device) {
+  const c1 = await checkC1SurfaceCacheGpu(device);
+  const c4 = await checkC4QueryStackAndMultiLayerMaskGpu(device);
+  const c5 = await checkC5MaskSdfAnd257CandidatesGpu(device);
+  const c6 = await checkC6Materials129RoutesGpu(device);
+  return {
+    passed: true,
+    c1,
+    c4,
+    c5,
+    c6,
+  };
+}

@@ -83,7 +83,6 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
           if (
             (asset.flags &
               (MESH_SDF_ASSET_FLAGS.maskExcluded |
-                MESH_SDF_ASSET_FLAGS.maskCoverage |
                 MESH_SDF_ASSET_FLAGS.blendExcluded)) === 0 &&
             (asset.brickCount[0]! > 0 || asset.brickCount[2]! > 0) &&
             asset.brixelSize > 0
@@ -113,7 +112,6 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
     if (
       (asset.flags &
         (MESH_SDF_ASSET_FLAGS.maskExcluded |
-          MESH_SDF_ASSET_FLAGS.maskCoverage |
           MESH_SDF_ASSET_FLAGS.blendExcluded)) !== 0 ||
       count === 0
     ) {
@@ -238,15 +236,39 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   }
   const resolveRef = (ref: CompactedMip | null): readonly [number, number] =>
     ref === null ? [GI_WORLD_SDF_NO_INDEX, GI_WORLD_SDF_NO_INDEX] : [ref.indexWord, ref.pageWord];
-  const rows = staged.map((entry) => ({
-    key: entry.key,
-    mip0: resolveRef(entry.mip0),
-    mip2: resolveRef(entry.mip2)
-  }));
+  const rows = staged.map((entry) => {
+    const asset = entry.source.section.assets[entry.local];
+    const excluded =
+      asset === undefined ||
+      (asset.flags & (MESH_SDF_ASSET_FLAGS.maskExcluded | MESH_SDF_ASSET_FLAGS.blendExcluded)) !== 0;
+    const hasCookedBricks =
+      asset !== undefined && ((asset.brickCount[0] ?? 0) > 0 || (asset.brickCount[2] ?? 0) > 0);
+    // row.key.w representation status (Card C C5):
+    //   0 = exact mip representation (or proven-empty resolved MASK coverage with 0 bricks)
+    //   1 = missing representation (maskExcluded/blendExcluded or cooked bricks dropped by budget)
+    //   2 = coarse proxy (mip0 had bricks in cooked asset but fell back to mip2)
+    const status =
+      entry.mip0 === null && entry.mip2 === null
+        ? excluded || hasCookedBricks
+          ? 1
+          : 0
+        : entry.mip0 === null && entry.mip2 !== null && (asset?.brickCount[0] ?? 0) > 0
+          ? 2
+          : 0;
+    return {
+      key: entry.key,
+      status,
+      mip0: resolveRef(entry.mip0),
+      mip2: resolveRef(entry.mip2)
+    };
+  });
   rows.sort((left, right) => left.key[0]! - right.key[0]! || left.key[1]! - right.key[1]! || left.key[2]! - right.key[2]!);
   const directoryWords = new Uint32Array(Math.max(1, rows.length) * GI_WORLD_SDF_ASSET_ENTRY_WORDS);
+  if (rows.length === 0) {
+    directoryWords.fill(GI_WORLD_SDF_NO_INDEX);
+  }
   for (const [at, row] of rows.entries()) {
-    directoryWords.set([...row.key, 0, ...row.mip0, ...row.mip2], at * GI_WORLD_SDF_ASSET_ENTRY_WORDS);
+    directoryWords.set([...row.key, row.status, ...row.mip0, ...row.mip2], at * GI_WORLD_SDF_ASSET_ENTRY_WORDS);
   }
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
   const directory = device.createBuffer({ label: "GI world SDF asset directory", size: Math.max(16, directoryWords.byteLength), usage });
@@ -344,7 +366,7 @@ export function giAssetDistanceMip(
   if (asset === undefined || dimensions === undefined || count === undefined || first === undefined) {
     throw new RangeError("GI distance mip is outside the Product");
   }
-  if ((asset.flags & (MESH_SDF_ASSET_FLAGS.maskExcluded | MESH_SDF_ASSET_FLAGS.maskCoverage |
+  if ((asset.flags & (MESH_SDF_ASSET_FLAGS.maskExcluded |
     MESH_SDF_ASSET_FLAGS.blendExcluded)) !== 0 || count === 0) {
     return null;
   }

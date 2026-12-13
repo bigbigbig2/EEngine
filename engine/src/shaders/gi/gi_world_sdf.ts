@@ -53,17 +53,33 @@ import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi
 export const GI_WORLD_SDF_TILE_BRIXELS = MESH_SDF_BRICK_BRIXELS_V1; // 8 voxels / axis / tile
 export const GI_WORLD_SDF_TILE_SPAN = MESH_SDF_BRICK_SPAN_V1; // 7 sample intervals / tile
 export const GI_WORLD_SDF_BAND_VOXELS = MESH_SDF_BAND_BRIXELS_V1; // encoded distance band, in voxels
-export const GI_WORLD_SDF_FINE_VOXEL = 0.1; // fine cascade voxel size (0.7 m page span, +-8.05 m)
-export const GI_WORLD_SDF_COARSE_VOXEL = 0.5; // coarse cascade voxel size (3.5 m page span, +-40.25 m)
-export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout -> 256x256x96 r8unorm 3D)
-/** Performance-profile ring table dimension (pages / axis), both levels. */
+export const GI_WORLD_SDF_FINE_VOXEL = 0.1; // L0 fine cascade voxel size (0.7 m page span, +-8.05 m)
+export const GI_WORLD_SDF_COARSE_VOXEL = 0.5; // L1 coarse cascade voxel size (3.5 m page span, +-40.25 m)
+export const GI_WORLD_SDF_FAR_VOXEL = 2.0; // L2 far cascade voxel size (14.0 m page span, +-161.0 m XZ, +-63.0 m Y)
+export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout -> 256x256xZ r8unorm 3D)
+/** Ring table dimension (pages / axis) for L0 and L1 cascades. */
 export const GI_WORLD_SDF_TABLE_DIM = 23;
-export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3;
+export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3; // 12,167
+/** L2 far cascade ring dimensions (23 x 9 x 23 = 4,761 pages -> +-161.0 m horizontal, +-63.0 m vertical). */
+export const GI_WORLD_SDF_FAR_TABLE_DIM_XZ = 23;
+export const GI_WORLD_SDF_FAR_TABLE_DIM_Y = 9;
+export const GI_WORLD_SDF_FAR_TABLE_SLOTS =
+  GI_WORLD_SDF_FAR_TABLE_DIM_XZ * GI_WORLD_SDF_FAR_TABLE_DIM_Y * GI_WORLD_SDF_FAR_TABLE_DIM_XZ; // 4,761
+export const GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS =
+  GI_WORLD_SDF_TABLE_SLOTS + GI_WORLD_SDF_FAR_TABLE_SLOTS; // 16,928
 export const GI_WORLD_SDF_ATLAS_WIDTH = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS; // 256
 export const GI_WORLD_SDF_ATLAS_HEIGHT = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS; // 256
-export const GI_WORLD_SDF_ATLAS_DEPTH =
-  Math.ceil(GI_WORLD_SDF_TABLE_SLOTS / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)) *
-  GI_WORLD_SDF_TILE_BRIXELS; // 96
+export const GI_WORLD_SDF_COARSE_ATLAS_LAYERS = Math.ceil(
+  GI_WORLD_SDF_TABLE_SLOTS / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)
+); // 12 brick layers = 96 Z-texels
+export const GI_WORLD_SDF_ATLAS_DEPTH = GI_WORLD_SDF_COARSE_ATLAS_LAYERS * GI_WORLD_SDF_TILE_BRIXELS; // 96 (6.00 MiB)
+/** L2 far cascade brick pool appended at Z >= 96 of `coarseAtlas`: [256, 256, 64] r8unorm = +4.00 MiB (8,192 bricks >= 4,761 L2 slots). */
+export const GI_WORLD_SDF_FAR_ATLAS_LAYERS = 8;
+export const GI_WORLD_SDF_FAR_ATLAS_DEPTH = GI_WORLD_SDF_FAR_ATLAS_LAYERS * GI_WORLD_SDF_TILE_BRIXELS; // 64 (+4.00 MiB)
+export const GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH =
+  GI_WORLD_SDF_ATLAS_DEPTH + GI_WORLD_SDF_FAR_ATLAS_DEPTH; // 160 (10.00 MiB L1+L2, 16.00 MiB L0+L1+L2)
+export const GI_WORLD_SDF_FAR_ATLAS_SLOT_BASE =
+  GI_WORLD_SDF_COARSE_ATLAS_LAYERS * GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID; // 12,288
 export const GI_WORLD_SDF_K_COMPOSE = 256;
 export const GI_WORLD_SDF_B_COMPOSE = 512;
 // G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
@@ -82,8 +98,26 @@ export const GI_WORLD_SDF_WORKGROUP_Z = GI_WORLD_SDF_TILE_BRIXELS / 2; // 4 (hal
  * slot index, proven empty, or not yet composed/over budget). */
 export const GI_WORLD_SDF_PAGE_UNKNOWN = 0xffffffff;
 export const GI_WORLD_SDF_PAGE_EMPTY = 0xfffffffe;
+/** High-bit page-table tags on occupied ring slots (< 2^29, Card C C5):
+ * - PROXY_BIT: tile is occupied and at least one fine candidate fell back to coarse mip 2 proxy
+ * - PARTIAL_BIT: tile is occupied alongside an unrepresented candidate or capped traversal (hits remain valid; brick exit without hit resolves to UNKNOWN) */
+export const GI_WORLD_SDF_PAGE_SLOT_MASK = 0x1fffffff;
+export const GI_WORLD_SDF_PAGE_PROXY_BIT = 0x20000000;
+export const GI_WORLD_SDF_PAGE_PARTIAL_BIT = 0x40000000;
+/** Per-page 4 B Plane-1 coverage & reason directory flags (Card C USGRF, < 150 KiB across L0/L1/L2):
+ * - bits [0..3]: coverage status (`UNRESOLVED=0`, `PROVEN_EMPTY=1`, `SAMPLABLE=2`, `PROXY_ONLY=3`)
+ * - bits [4..15]: diagnostic reason mask (`OVERFLOW`, `INCOMPLETE`, `MISSING_REP`, `MIP2_PROXY`)
+ * - bits [16..31]: clamped 16-bit static candidate count evaluated for this brick. */
+export const GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED = 0;
+export const GI_WORLD_SDF_PAGE_STATUS_PROVEN_EMPTY = 1;
+export const GI_WORLD_SDF_PAGE_STATUS_SAMPLABLE = 2;
+export const GI_WORLD_SDF_PAGE_STATUS_PROXY_ONLY = 3;
+export const GI_WORLD_SDF_PAGE_REASON_OVERFLOW = 1 << 4;
+export const GI_WORLD_SDF_PAGE_REASON_INCOMPLETE = 1 << 5;
+export const GI_WORLD_SDF_PAGE_REASON_MISSING_REP = 1 << 6;
+export const GI_WORLD_SDF_PAGE_REASON_MIP2_PROXY = 1 << 7;
 /** One compose request, 8 u32 words (32 B, matches storage buffer alignment conventions
- * used elsewhere in this module): page coordinate (i32 x3), level (0 = fine, 1 = coarse),
+ * used elsewhere in this module): page coordinate (i32 x3), level (0 = L0 fine, 1 = L1 coarse, 2 = L2 far),
  * ring slot, then 3 reserved words (padding only; never read). */
 export const GI_WORLD_SDF_REQUEST_WORDS = 8;
 
@@ -275,38 +309,39 @@ fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32
 }
 
 var<workgroup> gi_world_sdf_candidates: array<u32, ${GI_WORLD_SDF_K_COMPOSE}>;
-var<workgroup> gi_world_sdf_cand_size: array<f32, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_cand_rows: array<vec4u, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_cand_meta: array<vec2f, ${GI_WORLD_SDF_K_COMPOSE}>;
-var<workgroup> gi_world_sdf_candidate_count: atomic<u32>;
-var<workgroup> gi_world_sdf_overflow: atomic<u32>;
+var<workgroup> gi_world_sdf_candidate_count: u32;
+var<workgroup> gi_world_sdf_bvh_stack: array<u32, 64>;
+var<workgroup> gi_world_sdf_bvh_sp: u32;
+var<workgroup> gi_world_sdf_bvh_visited: u32;
+var<workgroup> gi_world_sdf_overflow: u32;
+var<workgroup> gi_world_sdf_incomplete: atomic<u32>;
+var<workgroup> gi_world_sdf_used_proxy: atomic<u32>;
+var<workgroup> gi_world_sdf_had_missing_rep: atomic<u32>;
+var<workgroup> gi_world_sdf_total_cands: u32;
 var<workgroup> gi_world_sdf_tile_occupied: atomic<u32>;
 
-/** Gathers up to K_COMPOSE non-deformable instances (anchor A8) whose world AABB overlaps
- * \`low\`..\`high\`, by walking the shared top-level BVH. Sub-voxel micro-props are culled
- * by cascade resolution and dense tiles keep the K_COMPOSE largest instances rather than
- * poisoning the entire tile to permanent PAGE_UNKNOWN. Invocation 0 only. */
-fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f, fine: bool) {
-  if gi_world_sdf_limits.x > gi_world_sdf_limits.w {
-    atomicStore(&gi_world_sdf_overflow, 1u);
-    return;
-  }
-  let minExtent = select(0.35, 0.05, fine);
-  var stack: array<u32, 32>;
-  var count = 1u;
-  stack[0] = 1u;
-  var visited = 0u;
-  var bestCount = 0u;
-  var minSize = 1.0e30;
-  var minSlot = 0u;
-  while count != 0u {
-    count--;
-    let index = stack[count];
-    let node = gi_world_sdf_top[index];
-    visited++;
-    if visited > 32768u {
+/** Streams up to K_COMPOSE non-deformable instances (anchor A8) per batch whose world AABB
+ * overlaps \`low\`..\`high\`, pausing and resuming the 64-entry BVH stack across up to 4 batches
+ * (1,024 candidates/tile) so a 257th small sole occluder is never dropped and >32,768-visit /
+ * >1,024-candidate truncations explicitly flag \`gi_world_sdf_incomplete\` instead of falsely
+ * certifying PAGE_EMPTY. Invocation 0 only. */
+fn gi_world_sdf_gather_batch(low: vec3f, high: vec3f, level: u32) {
+  let minExtent = select(select(${GI_WORLD_SDF_COARSE_VOXEL * 0.7}, 1.0e-5, level == 0u), 1.25, level == 2u);
+  var sp = gi_world_sdf_bvh_sp;
+  var visited = gi_world_sdf_bvh_visited;
+  var batchCount = 0u;
+  while sp != 0u && batchCount < ${GI_WORLD_SDF_K_COMPOSE}u {
+    if visited >= 32768u {
+      atomicStore(&gi_world_sdf_incomplete, 1u);
+      sp = 0u;
       break;
     }
+    sp--;
+    let index = gi_world_sdf_bvh_stack[sp];
+    let node = gi_world_sdf_top[index];
+    visited++;
     if any(node.high < low) || any(node.low > high) {
       continue;
     }
@@ -319,9 +354,6 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f, fine: bool) {
       if maxAxis < minExtent {
         continue;
       }
-      // Rank dense-tile Top-K by AABB half-surface-area rather than 1D maxAxis so 2D
-      // architectural roof panels, walls, and floors always outrank thin 1D pipes/truss chords.
-      let surfArea = ext.x * ext.y + ext.y * ext.z + ext.z * ext.x;
       let dynWord = node.instance >> 5u;
       if dynWord < arrayLength(&gi_world_sdf_dynamic_mask) &&
         (gi_world_sdf_dynamic_mask[dynWord] & (1u << (node.instance & 31u))) != 0u {
@@ -335,39 +367,24 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f, fine: bool) {
       if (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
         continue;
       }
-      if bestCount < ${GI_WORLD_SDF_K_COMPOSE}u {
-        gi_world_sdf_candidates[bestCount] = node.instance;
-        gi_world_sdf_cand_size[bestCount] = surfArea;
-        if surfArea < minSize {
-          minSize = surfArea;
-          minSlot = bestCount;
-        }
-        bestCount++;
-      } else if surfArea > minSize {
-        gi_world_sdf_candidates[minSlot] = node.instance;
-        gi_world_sdf_cand_size[minSlot] = surfArea;
-        var nextMin = gi_world_sdf_cand_size[0];
-        var nextSlot = 0u;
-        for (var k = 1u; k < ${GI_WORLD_SDF_K_COMPOSE}u; k++) {
-          let sz = gi_world_sdf_cand_size[k];
-          if sz < nextMin {
-            nextMin = sz;
-            nextSlot = k;
-          }
-        }
-        minSize = nextMin;
-        minSlot = nextSlot;
-      }
+      gi_world_sdf_candidates[batchCount] = node.instance;
+      batchCount++;
       continue;
     }
-    if node.occupied == 0u || count + 2u > 32u {
+    if node.occupied == 0u {
       continue;
     }
-    stack[count] = index * 2u;
-    stack[count + 1u] = index * 2u + 1u;
-    count += 2u;
+    if sp + 2u > 64u {
+      atomicStore(&gi_world_sdf_incomplete, 1u);
+      continue;
+    }
+    gi_world_sdf_bvh_stack[sp] = index * 2u;
+    gi_world_sdf_bvh_stack[sp + 1u] = index * 2u + 1u;
+    sp += 2u;
   }
-  atomicStore(&gi_world_sdf_candidate_count, bestCount);
+  gi_world_sdf_bvh_sp = sp;
+  gi_world_sdf_bvh_visited = visited;
+  gi_world_sdf_candidate_count = batchCount;
 }
 
 @compute @workgroup_size(${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP_Z})
@@ -375,141 +392,214 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
   @builtin(local_invocation_index) flat: u32) {
   let request = gi_world_sdf_requests[tile.x];
   let fine = request.level == 0u;
-  let voxelSize = select(${GI_WORLD_SDF_COARSE_VOXEL}, ${GI_WORLD_SDF_FINE_VOXEL}, fine);
+  let far = request.level == 2u;
+  let voxelSize = select(select(${GI_WORLD_SDF_COARSE_VOXEL}, ${GI_WORLD_SDF_FINE_VOXEL}, fine), ${GI_WORLD_SDF_FAR_VOXEL}, far);
   let pageOrigin = vec3f(request.page) * f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize;
   let bandWorld = f32(${GI_WORLD_SDF_BAND_VOXELS}) * voxelSize;
+  let expand = vec3f(bandWorld);
+  let gatherLow = pageOrigin - expand;
+  let gatherHigh = pageOrigin + f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize + expand;
 
   if flat == 0u {
-    atomicStore(&gi_world_sdf_candidate_count, 0u);
-    atomicStore(&gi_world_sdf_overflow, 0u);
+    gi_world_sdf_candidate_count = 0u;
+    gi_world_sdf_total_cands = 0u;
+    gi_world_sdf_bvh_visited = 0u;
+    let over = gi_world_sdf_limits.x > gi_world_sdf_limits.w;
+    gi_world_sdf_overflow = select(0u, 1u, over);
+    atomicStore(&gi_world_sdf_incomplete, 0u);
+    atomicStore(&gi_world_sdf_used_proxy, 0u);
+    atomicStore(&gi_world_sdf_had_missing_rep, 0u);
     atomicStore(&gi_world_sdf_tile_occupied, 0u);
-    let expand = vec3f(bandWorld);
-    // Candidate gather covers the WHOLE tile (both z-halves) up front, independent of
-    // which z-half this invocation will later process below -- the expand bounds already
-    // span the full 8-brixel tile, so one gather correctly serves both passes.
-    gi_world_sdf_gather_candidates(pageOrigin - expand, pageOrigin + f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize + expand, fine);
-  }
-  workgroupBarrier();
-
-  let overflow = atomicLoad(&gi_world_sdf_overflow);
-  let candidates = min(atomicLoad(&gi_world_sdf_candidate_count), ${GI_WORLD_SDF_K_COMPOSE}u);
-  // Cooperatively pre-resolve per-candidate asset directory binary searches, minScale,
-  // orthogonality, and tryMip0 once across the workgroup (eliminates 512x redundant work/tile).
-  if overflow == 0u && flat < candidates {
-    let instanceIndex = gi_world_sdf_candidates[flat];
-    let source = gi_world_sdf_instances[instanceIndex];
-    let transform = gi_world_sdf_transforms[instanceIndex];
-    let generation = eengine_instance_geometry_generation(source);
-    let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
-    let c0col = vec3f(transform.objectToWorld[0], transform.objectToWorld[1], transform.objectToWorld[2]);
-    let c1col = vec3f(transform.objectToWorld[4], transform.objectToWorld[5], transform.objectToWorld[6]);
-    let c2col = vec3f(transform.objectToWorld[8], transform.objectToWorld[9], transform.objectToWorld[10]);
-    let l0 = length(c0col);
-    let l1 = length(c1col);
-    let l2 = length(c2col);
-    let minScale = min(l0, min(l1, l2));
-    let ml0 = max(l0, 1.0e-12);
-    let ml1 = max(l1, 1.0e-12);
-    let ml2 = max(l2, 1.0e-12);
-    let orthogonal = abs(dot(c0col, c1col)) <= 1.0e-3 * ml0 * ml1 &&
-                     abs(dot(c0col, c2col)) <= 1.0e-3 * ml0 * ml2 &&
-                     abs(dot(c1col, c2col)) <= 1.0e-3 * ml1 * ml2;
-    var tryMip0 = fine;
-    if !fine && row.mip0.x != 0xffffffffu {
-      let mip0HWorld = bitcast<f32>(gi_world_sdf_index[row.mip0.x + 3u]) * minScale;
-      tryMip0 = mip0HWorld >= voxelSize * 0.45;
+    if !over && gi_world_sdf_limits.x > 0u {
+      gi_world_sdf_bvh_stack[0] = 1u;
+      gi_world_sdf_bvh_sp = 1u;
+    } else {
+      gi_world_sdf_bvh_sp = 0u;
     }
-    let flags = select(0u, 1u, tryMip0) | select(0u, 2u, orthogonal);
-    gi_world_sdf_cand_rows[flat] = vec4u(row.mip0, row.mip2);
-    gi_world_sdf_cand_meta[flat] = vec2f(minScale, bitcast<f32>(flags));
   }
-  workgroupBarrier();
+  let overflow = workgroupUniformLoad(&gi_world_sdf_overflow);
 
+  let atlasSlot = select(request.slot, ${GI_WORLD_SDF_FAR_ATLAS_SLOT_BASE}u + request.slot, far);
   let tileOrigin = vec3u(
-    (request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
-    ((request.slot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
-    (request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u
+    (atlasSlot % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
+    ((atlasSlot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
+    (atlasSlot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u
   );
 
-  // Evaluate both z-halves (z and z+4) per candidate while source/transform/row stay hot in registers,
-  // using exact OBB lower-bound early-out before brick table search & 8-corner SDF sampling.
   let worldPos0 = pageOrigin + vec3f(f32(local.x), f32(local.y), f32(local.z)) * voxelSize;
   let zStepWorld = f32(${GI_WORLD_SDF_WORKGROUP_Z}) * voxelSize;
   var nearest0 = bandWorld;
   var nearest1 = bandWorld;
+  var localIncomplete = false;
+  var localMissingRep = false;
+  var localProxy = false;
+
   if overflow == 0u {
-    for (var c = 0u; c < candidates; c++) {
-      let row = gi_world_sdf_cand_rows[c];
-      if row.x == 0xffffffffu && row.z == 0xffffffffu { continue; }
-      let candMeta = gi_world_sdf_cand_meta[c];
-      let minScale = candMeta.x;
-      let flags = bitcast<u32>(candMeta.y);
-      let tryMip0 = (flags & 1u) != 0u;
-      let orthogonal = (flags & 2u) != 0u;
-      let instanceIndex = gi_world_sdf_candidates[c];
-      let source = gi_world_sdf_instances[instanceIndex];
-      let transform = gi_world_sdf_transforms[instanceIndex];
-      let boundsMin = source.bounds_min.xyz;
-      let boundsMax = source.bounds_max.xyz;
-      let local0 = gi_world_sdf_affine(transform.worldToObject, worldPos0, 1.0);
-      let local1 = local0 + vec3f(transform.worldToObject[8], transform.worldToObject[9], transform.worldToObject[10]) * zStepWorld;
+    for (var batch = 0u; batch < 4u; batch++) {
+      if workgroupUniformLoad(&gi_world_sdf_bvh_sp) == 0u {
+        break;
+      }
+      if flat == 0u {
+        gi_world_sdf_gather_batch(gatherLow, gatherHigh, request.level);
+        gi_world_sdf_total_cands += gi_world_sdf_candidate_count;
+      }
+      let candidates = min(workgroupUniformLoad(&gi_world_sdf_candidate_count), ${GI_WORLD_SDF_K_COMPOSE}u);
+      if flat < candidates {
+        let instanceIndex = gi_world_sdf_candidates[flat];
+        let source = gi_world_sdf_instances[instanceIndex];
+        let transform = gi_world_sdf_transforms[instanceIndex];
+        let generation = eengine_instance_geometry_generation(source);
+        let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
+        let c0col = vec3f(transform.objectToWorld[0], transform.objectToWorld[1], transform.objectToWorld[2]);
+        let c1col = vec3f(transform.objectToWorld[4], transform.objectToWorld[5], transform.objectToWorld[6]);
+        let c2col = vec3f(transform.objectToWorld[8], transform.objectToWorld[9], transform.objectToWorld[10]);
+        let l0 = length(c0col);
+        let l1 = length(c1col);
+        let l2 = length(c2col);
+        let minScale = min(l0, min(l1, l2));
+        let ml0 = max(l0, 1.0e-12);
+        let ml1 = max(l1, 1.0e-12);
+        let ml2 = max(l2, 1.0e-12);
+        let orthogonal = abs(dot(c0col, c1col)) <= 1.0e-3 * ml0 * ml1 &&
+                         abs(dot(c0col, c2col)) <= 1.0e-3 * ml0 * ml2 &&
+                         abs(dot(c1col, c2col)) <= 1.0e-3 * ml1 * ml2;
+        var tryMip0 = fine;
+        if !fine && row.mip0.x != 0xffffffffu {
+          let mip0HWorld = bitcast<f32>(gi_world_sdf_index[row.mip0.x + 3u]) * minScale;
+          tryMip0 = mip0HWorld >= voxelSize * 0.45;
+        }
+        let missingRep = row.mip0.x == 0xffffffffu && row.mip2.x == 0xffffffffu && row.key.w != 0u;
+        let isProxy = fine && row.mip0.x == 0xffffffffu && row.mip2.x != 0xffffffffu && row.key.w == 2u;
+        let flags = select(0u, 1u, tryMip0) |
+                    select(0u, 2u, orthogonal) |
+                    select(0u, 4u, missingRep) |
+                    select(0u, 8u, isProxy);
+        gi_world_sdf_cand_rows[flat] = vec4u(row.mip0, row.mip2);
+        gi_world_sdf_cand_meta[flat] = vec2f(minScale, bitcast<f32>(flags));
+      }
+      workgroupBarrier();
 
-      // Half 0 (local.z)
-      {
-        var obbDist0 = 0.0;
-        var skip0 = false;
-        if orthogonal {
-          let outside0 = local0 - clamp(local0, boundsMin, boundsMax);
-          if dot(outside0, outside0) > 0.0 {
-            obbDist0 = length(gi_world_sdf_affine(transform.objectToWorld, outside0, 0.0));
-            skip0 = obbDist0 >= nearest0;
+      for (var c = 0u; c < candidates; c++) {
+        let row = gi_world_sdf_cand_rows[c];
+        let candMeta = gi_world_sdf_cand_meta[c];
+        let minScale = candMeta.x;
+        let flags = bitcast<u32>(candMeta.y);
+        let tryMip0 = (flags & 1u) != 0u;
+        let orthogonal = (flags & 2u) != 0u;
+        let missingRep = (flags & 4u) != 0u;
+        let isProxy = (flags & 8u) != 0u;
+        if row.x == 0xffffffffu && row.z == 0xffffffffu {
+          if missingRep {
+            let instanceIndex = gi_world_sdf_candidates[c];
+            let source = gi_world_sdf_instances[instanceIndex];
+            let transform = gi_world_sdf_transforms[instanceIndex];
+            let boundsMin = source.bounds_min.xyz;
+            let boundsMax = source.bounds_max.xyz;
+            let local0 = gi_world_sdf_affine(transform.worldToObject, worldPos0, 1.0);
+            let local1 = local0 + vec3f(transform.worldToObject[8], transform.worldToObject[9], transform.worldToObject[10]) * zStepWorld;
+            var overlaps = !orthogonal;
+            if orthogonal {
+              let out0 = local0 - clamp(local0, boundsMin, boundsMax);
+              let out1 = local1 - clamp(local1, boundsMin, boundsMax);
+              let d0 = length(gi_world_sdf_affine(transform.objectToWorld, out0, 0.0));
+              let d1 = length(gi_world_sdf_affine(transform.objectToWorld, out1, 0.0));
+              overlaps = min(d0, d1) <= bandWorld;
+            }
+            if overlaps {
+              localIncomplete = true;
+              localMissingRep = true;
+            }
+          }
+          continue;
+        }
+        let instanceIndex = gi_world_sdf_candidates[c];
+        let source = gi_world_sdf_instances[instanceIndex];
+        let transform = gi_world_sdf_transforms[instanceIndex];
+        let boundsMin = source.bounds_min.xyz;
+        let boundsMax = source.bounds_max.xyz;
+        let local0 = gi_world_sdf_affine(transform.worldToObject, worldPos0, 1.0);
+        let local1 = local0 + vec3f(transform.worldToObject[8], transform.worldToObject[9], transform.worldToObject[10]) * zStepWorld;
+
+        // Half 0 (local.z)
+        {
+          var obbDist0 = 0.0;
+          var skip0 = false;
+          if orthogonal {
+            let outside0 = local0 - clamp(local0, boundsMin, boundsMax);
+            if dot(outside0, outside0) > 0.0 {
+              obbDist0 = length(gi_world_sdf_affine(transform.objectToWorld, outside0, 0.0));
+              skip0 = obbDist0 >= nearest0;
+            }
+          }
+          if !skip0 {
+            var wd0 = -1.0;
+            var usedFallback0 = false;
+            if tryMip0 && row.x != 0xffffffffu {
+              wd0 = gi_world_sdf_asset_world_distance(local0, row.x, row.y, transform, minScale, obbDist0);
+            }
+            if wd0 < 0.0 && row.z != 0xffffffffu {
+              wd0 = gi_world_sdf_asset_world_distance(local0, row.z, row.w, transform, minScale, obbDist0);
+              usedFallback0 = isProxy;
+            }
+            if wd0 >= 0.0 {
+              if wd0 < nearest0 && usedFallback0 {
+                localProxy = true;
+              }
+              nearest0 = min(nearest0, wd0);
+            } else if !fine && orthogonal && obbDist0 > 0.0 {
+              let minClamp = select(voxelSize * 0.75, voxelSize * 0.42, far);
+              nearest0 = min(nearest0, max(obbDist0, minClamp));
+            }
           }
         }
-        if !skip0 {
-          var wd0 = -1.0;
-          if tryMip0 && row.x != 0xffffffffu {
-            wd0 = gi_world_sdf_asset_world_distance(local0, row.x, row.y, transform, minScale, obbDist0);
+
+        // Half 1 (local.z + 4)
+        {
+          var obbDist1 = 0.0;
+          var skip1 = false;
+          if orthogonal {
+            let outside1 = local1 - clamp(local1, boundsMin, boundsMax);
+            if dot(outside1, outside1) > 0.0 {
+              obbDist1 = length(gi_world_sdf_affine(transform.objectToWorld, outside1, 0.0));
+              skip1 = obbDist1 >= nearest1;
+            }
           }
-          if wd0 < 0.0 && row.z != 0xffffffffu {
-            wd0 = gi_world_sdf_asset_world_distance(local0, row.z, row.w, transform, minScale, obbDist0);
-          }
-          if wd0 >= 0.0 {
-            nearest0 = min(nearest0, wd0);
-          } else if !fine && orthogonal && obbDist0 > 0.0 && obbDist0 < voxelSize * 1.1 {
-            // Preserve 1-Lipschitz coarse approach strictly in the 1-voxel shell outside thin
-            // anisotropically scaled slabs without turning interior air bricks non-empty.
-            nearest0 = min(nearest0, max(obbDist0, voxelSize * 0.75));
+          if !skip1 {
+            var wd1 = -1.0;
+            var usedFallback1 = false;
+            if tryMip0 && row.x != 0xffffffffu {
+              wd1 = gi_world_sdf_asset_world_distance(local1, row.x, row.y, transform, minScale, obbDist1);
+            }
+            if wd1 < 0.0 && row.z != 0xffffffffu {
+              wd1 = gi_world_sdf_asset_world_distance(local1, row.z, row.w, transform, minScale, obbDist1);
+              usedFallback1 = isProxy;
+            }
+            if wd1 >= 0.0 {
+              if wd1 < nearest1 && usedFallback1 {
+                localProxy = true;
+              }
+              nearest1 = min(nearest1, wd1);
+            } else if !fine && orthogonal && obbDist1 > 0.0 {
+              let minClamp = select(voxelSize * 0.75, voxelSize * 0.42, far);
+              nearest1 = min(nearest1, max(obbDist1, minClamp));
+            }
           }
         }
       }
-
-      // Half 1 (local.z + 4)
-      {
-        var obbDist1 = 0.0;
-        var skip1 = false;
-        if orthogonal {
-          let outside1 = local1 - clamp(local1, boundsMin, boundsMax);
-          if dot(outside1, outside1) > 0.0 {
-            obbDist1 = length(gi_world_sdf_affine(transform.objectToWorld, outside1, 0.0));
-            skip1 = obbDist1 >= nearest1;
-          }
-        }
-        if !skip1 {
-          var wd1 = -1.0;
-          if tryMip0 && row.x != 0xffffffffu {
-            wd1 = gi_world_sdf_asset_world_distance(local1, row.x, row.y, transform, minScale, obbDist1);
-          }
-          if wd1 < 0.0 && row.z != 0xffffffffu {
-            wd1 = gi_world_sdf_asset_world_distance(local1, row.z, row.w, transform, minScale, obbDist1);
-          }
-          if wd1 >= 0.0 {
-            nearest1 = min(nearest1, wd1);
-          } else if !fine && orthogonal && obbDist1 > 0.0 && obbDist1 < voxelSize * 1.1 {
-            nearest1 = min(nearest1, max(obbDist1, voxelSize * 0.75));
-          }
-        }
-      }
+      workgroupBarrier();
     }
+    if flat == 0u && gi_world_sdf_bvh_sp > 0u {
+      atomicStore(&gi_world_sdf_incomplete, 1u);
+    }
+  }
+  if localIncomplete {
+    atomicStore(&gi_world_sdf_incomplete, 1u);
+  }
+  if localMissingRep {
+    atomicStore(&gi_world_sdf_had_missing_rep, 1u);
+  }
+  if localProxy {
+    atomicStore(&gi_world_sdf_used_proxy, 1u);
   }
   let q0 = u32(round(clamp(nearest0 / bandWorld, 0.0, 1.0) * 255.0));
   let q1 = u32(round(clamp(nearest1 / bandWorld, 0.0, 1.0) * 255.0));
@@ -517,20 +607,58 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
     atomicStore(&gi_world_sdf_tile_occupied, 1u);
   }
   workgroupBarrier();
+  let incomplete = atomicLoad(&gi_world_sdf_incomplete) != 0u;
+  let hadMissingRep = atomicLoad(&gi_world_sdf_had_missing_rep) != 0u;
+  let usedProxy = atomicLoad(&gi_world_sdf_used_proxy) != 0u;
   let tileEmpty = overflow == 0u && atomicLoad(&gi_world_sdf_tile_occupied) == 0u;
-  // GPU-owned page table: EMPTY and UNKNOWN live directly in fineTable/coarseTable so
-  // empty-brick DDA skips air with 0 3D texture reads, and empty/overflow tiles skip all
-  // 512 textureStore writes into the r8unorm 3D atlas (Anchor A3 preserved).
+  // GPU-owned page table + Plane-1 4 B coverage & reason directory (Anchor A3, Card C USGRF):
+  // - overflow or (tileEmpty && incomplete) -> PAGE_UNKNOWN (UNRESOLVED, never false PAGE_EMPTY)
+  // - tileEmpty && !incomplete -> PAGE_EMPTY (PROVEN_EMPTY)
+  // - occupied -> atlasSlot | (usedProxy ? PAGE_PROXY_BIT : 0) | (incomplete ? PAGE_PARTIAL_BIT : 0) (SAMPLABLE / PROXY_ONLY)
   if flat == 0u {
+    let occupiedEntry =
+      atlasSlot |
+      select(0u, ${GI_WORLD_SDF_PAGE_PROXY_BIT}u, usedProxy) |
+      select(0u, ${GI_WORLD_SDF_PAGE_PARTIAL_BIT}u, incomplete);
+    let emptyEntry = select(${GI_WORLD_SDF_PAGE_EMPTY}u, ${GI_WORLD_SDF_PAGE_UNKNOWN}u, incomplete);
     let entry = select(
-      select(request.slot, ${GI_WORLD_SDF_PAGE_EMPTY}u, tileEmpty),
+      select(occupiedEntry, emptyEntry, tileEmpty),
       ${GI_WORLD_SDF_PAGE_UNKNOWN}u,
       overflow != 0u
     );
+    let occupiedStatus = select(${GI_WORLD_SDF_PAGE_STATUS_SAMPLABLE}u, ${GI_WORLD_SDF_PAGE_STATUS_PROXY_ONLY}u, usedProxy);
+    let statusCode = select(
+      select(occupiedStatus, select(${GI_WORLD_SDF_PAGE_STATUS_PROVEN_EMPTY}u, ${GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED}u, incomplete), tileEmpty),
+      ${GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED}u,
+      overflow != 0u
+    );
+    let reasonBits =
+      select(0u, ${GI_WORLD_SDF_PAGE_REASON_OVERFLOW}u, overflow != 0u) |
+      select(0u, ${GI_WORLD_SDF_PAGE_REASON_INCOMPLETE}u, incomplete) |
+      select(0u, ${GI_WORLD_SDF_PAGE_REASON_MISSING_REP}u, hadMissingRep) |
+      select(0u, ${GI_WORLD_SDF_PAGE_REASON_MIP2_PROXY}u, usedProxy);
+    let statusWord = statusCode | reasonBits | (min(gi_world_sdf_total_cands, 65535u) << 16u);
     if fine {
       gi_world_sdf_fine_table[request.slot] = entry;
+      if arrayLength(&gi_world_sdf_fine_table) >= ${2 * GI_WORLD_SDF_TABLE_SLOTS}u {
+        gi_world_sdf_fine_table[${GI_WORLD_SDF_TABLE_SLOTS}u + request.slot] = statusWord;
+      }
+    } else if far {
+      let farIdx = ${GI_WORLD_SDF_TABLE_SLOTS}u + request.slot;
+      if farIdx < arrayLength(&gi_world_sdf_coarse_table) {
+        gi_world_sdf_coarse_table[farIdx] = entry;
+      }
+      if arrayLength(&gi_world_sdf_coarse_table) >= ${2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u {
+        gi_world_sdf_coarse_table[${GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u + farIdx] = statusWord;
+      }
     } else {
       gi_world_sdf_coarse_table[request.slot] = entry;
+      if arrayLength(&gi_world_sdf_coarse_table) >= ${2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u {
+        gi_world_sdf_coarse_table[${GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u + request.slot] = statusWord;
+      } else if arrayLength(&gi_world_sdf_coarse_table) >= ${2 * GI_WORLD_SDF_TABLE_SLOTS}u &&
+        arrayLength(&gi_world_sdf_coarse_table) < ${2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u {
+        gi_world_sdf_coarse_table[${GI_WORLD_SDF_TABLE_SLOTS}u + request.slot] = statusWord;
+      }
     }
   }
   if overflow == 0u && !tileEmpty {
@@ -565,11 +693,26 @@ fn gi_world_sdf_table_patch(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let packed = gi_world_sdf_patch_slots[id.x];
-  let slot = packed & 0x7fffffffu;
-  if (packed & 0x80000000u) == 0u {
+  let level = (packed >> 30u) & 3u;
+  let slot = packed & 0x3fffffffu;
+  if level == 0u {
     gi_world_sdf_fine_table[slot] = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
+    if arrayLength(&gi_world_sdf_fine_table) >= ${2 * GI_WORLD_SDF_TABLE_SLOTS}u {
+      gi_world_sdf_fine_table[${GI_WORLD_SDF_TABLE_SLOTS}u + slot] = ${GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED}u;
+    }
+  } else if level == 2u {
+    let farIdx = ${GI_WORLD_SDF_TABLE_SLOTS}u + slot;
+    if farIdx < arrayLength(&gi_world_sdf_coarse_table) {
+      gi_world_sdf_coarse_table[farIdx] = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
+    }
+    if arrayLength(&gi_world_sdf_coarse_table) >= ${2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u {
+      gi_world_sdf_coarse_table[${GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u + farIdx] = ${GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED}u;
+    }
   } else {
     gi_world_sdf_coarse_table[slot] = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
+    if arrayLength(&gi_world_sdf_coarse_table) >= ${2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u {
+      gi_world_sdf_coarse_table[${GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u + slot] = ${GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED}u;
+    }
   }
 }
 `;

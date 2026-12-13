@@ -339,8 +339,14 @@ async function checkProbeHistoryRetirement(device) {
     };
     const read = async () => {
       const sh = new Uint32Array((await readTexture2D(device, output[0], "rgba32uint")).raw);
+      const sh1 = new Uint32Array((await readTexture2D(device, output[1], "rgba32uint")).raw);
       const guide = new Uint16Array((await readTexture2D(device, output[2], "rgba16float")).raw);
-      return { radiance: decodeFloat16(sh[0] & 0xffff) / 1024, depth: decodeFloat16(guide[2]), valid: decodeFloat16(guide[3]) };
+      assert.equal(decodeFloat16(guide[3]), 1, "valid surface probe keeps geometry guide meta.a=1 for disocclusion healing");
+      return {
+        radiance: decodeFloat16(sh[0] & 0xffff) / 1024,
+        depth: decodeFloat16(guide[2]),
+        valid: decodeFloat16((sh1[2] >>> 16) & 0xffff) > 0 ? 1 : 0,
+      };
     };
     const heldIndex = step(0, 1);
     const held = await read();

@@ -3,7 +3,7 @@ import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
+import type { GeometryQueryGeometryLease, VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import {
   giWorldSdfComposeWgsl,
   giWorldSdfTablePatchWgsl,
@@ -11,9 +11,16 @@ import {
   GI_WORLD_SDF_ATLAS_HEIGHT,
   GI_WORLD_SDF_ATLAS_WIDTH,
   GI_WORLD_SDF_B_COMPOSE,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS,
   GI_WORLD_SDF_COARSE_VOXEL,
+  GI_WORLD_SDF_FAR_TABLE_DIM_XZ,
+  GI_WORLD_SDF_FAR_TABLE_DIM_Y,
+  GI_WORLD_SDF_FAR_TABLE_SLOTS,
+  GI_WORLD_SDF_FAR_VOXEL,
   GI_WORLD_SDF_FINE_VOXEL,
   GI_WORLD_SDF_K_COMPOSE,
+  GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED,
   GI_WORLD_SDF_PAGE_UNKNOWN,
   GI_WORLD_SDF_REQUEST_WORDS,
   GI_WORLD_SDF_TABLE_DIM,
@@ -22,29 +29,61 @@ import {
 } from "../../shaders/gi/gi_world_sdf.js";
 import { giBuildWorldSdfAssetDirectory, type GiWorldSdfAssetDirectory } from "./GiAssetDistance.js";
 import { GI_SCENE_INSTANCE_LIMIT } from "../../shaders/gi/gi_scene_query.js";
-import { GI_DYNAMIC_MASK_WORDS, GI_DIRTY_BOX_KIND_TRANSFORM, type GiDirtyBox } from "./GiDynamicClassifier.js";
+import {
+  GI_DYNAMIC_MASK_WORDS,
+  GI_DIRTY_EVENT_TRANSFORM,
+  giDirtyBoxEventMask,
+  type GiDirtyBox,
+} from "./GiDynamicClassifier.js";
 import type { GiSceneGeneration } from "./GiSceneLease.js";
 
 /** Page span (world metres spanned by one tile) per level: 7 sample intervals (the mesh
- * SDF brick span) times that level's voxel size (0.10 m fine -> 0.70 m, 0.50 m coarse -> 3.50 m). */
-const VOXEL_SIZE: readonly [number, number] = [Math.fround(GI_WORLD_SDF_FINE_VOXEL), Math.fround(GI_WORLD_SDF_COARSE_VOXEL)];
+ * SDF brick span) times that level's voxel size (0.10 m fine -> 0.70 m, 0.50 m coarse -> 3.50 m, 2.00 m far -> 14.00 m). */
+export type GiWorldSdfLevel = 0 | 1 | 2;
+export type GiWorldSdfTableDims = number | readonly [number, number, number];
+const VOXEL_SIZE: readonly [number, number, number] = [
+  Math.fround(GI_WORLD_SDF_FINE_VOXEL),
+  Math.fround(GI_WORLD_SDF_COARSE_VOXEL),
+  Math.fround(GI_WORLD_SDF_FAR_VOXEL),
+];
 const TILE_SPAN = 7;
-const PAGE_SPAN: readonly [number, number] = [Math.fround(VOXEL_SIZE[0] * TILE_SPAN), Math.fround(VOXEL_SIZE[1] * TILE_SPAN)];
+const PAGE_SPAN: readonly [number, number, number] = [
+  Math.fround(VOXEL_SIZE[0] * TILE_SPAN),
+  Math.fround(VOXEL_SIZE[1] * TILE_SPAN),
+  Math.fround(VOXEL_SIZE[2] * TILE_SPAN),
+];
+const LEVEL_DIMS: readonly [
+  readonly [number, number, number],
+  readonly [number, number, number],
+  readonly [number, number, number],
+] = [
+  [GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_DIM],
+  [GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_DIM],
+  [GI_WORLD_SDF_FAR_TABLE_DIM_XZ, GI_WORLD_SDF_FAR_TABLE_DIM_Y, GI_WORLD_SDF_FAR_TABLE_DIM_XZ],
+];
+const TOTAL_TABLE_SLOTS = GI_WORLD_SDF_TABLE_SLOTS + GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS;
 
 export type GiWorldSdfPageCoord = readonly [number, number, number];
-type GiWorldSdfRequest = { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 };
+type GiWorldSdfRequest = { readonly coord: GiWorldSdfPageCoord; readonly level: GiWorldSdfLevel };
 
-function giWorldSdfContains(coord: GiWorldSdfPageCoord, origin: GiWorldSdfPageCoord, dim: number): boolean {
-  const half = Math.floor(dim / 2);
-  const offsetX = coord[0] - origin[0] + half;
-  const offsetY = coord[1] - origin[1] + half;
-  const offsetZ = coord[2] - origin[2] + half;
-  return offsetX >= 0 && offsetX < dim && offsetY >= 0 && offsetY < dim && offsetZ >= 0 && offsetZ < dim;
+function resolveTableDims(dim: GiWorldSdfTableDims): readonly [number, number, number] {
+  return typeof dim === "number" ? [dim, dim, dim] : dim;
+}
+
+function giWorldSdfContains(coord: GiWorldSdfPageCoord, origin: GiWorldSdfPageCoord, dim: GiWorldSdfTableDims): boolean {
+  const [dimX, dimY, dimZ] = resolveTableDims(dim);
+  const halfX = Math.floor(dimX / 2);
+  const halfY = Math.floor(dimY / 2);
+  const halfZ = Math.floor(dimZ / 2);
+  const offsetX = coord[0] - origin[0] + halfX;
+  const offsetY = coord[1] - origin[1] + halfY;
+  const offsetZ = coord[2] - origin[2] + halfZ;
+  return offsetX >= 0 && offsetX < dimX && offsetY >= 0 && offsetY < dimY && offsetZ >= 0 && offsetZ < dimZ;
 }
 
 /** Integer page coordinate containing `worldPosition` for `level`'s page span. Exported
  * for the scroll-request unit tests. */
-export function giWorldSdfPageCoord(worldPosition: readonly [number, number, number], level: 0 | 1): GiWorldSdfPageCoord {
+export function giWorldSdfPageCoord(worldPosition: readonly [number, number, number], level: GiWorldSdfLevel): GiWorldSdfPageCoord {
   const span = PAGE_SPAN[level];
   return [Math.floor(worldPosition[0] / span), Math.floor(worldPosition[1] / span), Math.floor(worldPosition[2] / span)];
 }
@@ -53,12 +92,12 @@ export function giWorldSdfPageCoord(worldPosition: readonly [number, number, num
  * Hysteresis-stabilised ring-window origin (Schmitt deadband): once an origin is established,
  * an axis only scrolls when the camera moves more than `(hysteresisPages + 0.5) * pageSpan`
  * away from the current origin page's centre. Eliminates boundary chatter during small camera
- * orbits/wobbles while preserving ample fine/coarse SDF radius in every direction.
+ * orbits/wobbles while preserving ample fine/coarse/far SDF radius in every direction.
  */
 export function giWorldSdfStableOrigin(
   previous: GiWorldSdfPageCoord | null,
   worldPosition: readonly [number, number, number],
-  level: 0 | 1,
+  level: GiWorldSdfLevel,
   hysteresisPages = level === 0 ? 2 : 1
 ): GiWorldSdfPageCoord {
   const target = giWorldSdfPageCoord(worldPosition, level);
@@ -76,26 +115,29 @@ export function giWorldSdfStableOrigin(
 
 /**
  * Pure ring-scroll logic (no GPU, no allocation): the page coordinates that are inside the
- * `dim`^3 window centred at `next` but were NOT inside the window centred at `previous`
- * (same `dim`). `previous === null` (cold start / lease regeneration) means "everything in
- * `next`'s window is new". Exported standalone so it can be unit-tested without a device.
+ * `dim` window centred at `next` but were NOT inside the window centred at `previous`
+ * (same `dim`, isotropic or `[dimX, dimY, dimZ]`). `previous === null` (cold start / lease regeneration)
+ * means "everything in `next`'s window is new". Exported standalone so it can be unit-tested without a device.
  */
 export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, next: GiWorldSdfPageCoord,
-  dim: number, forward?: readonly [number, number, number]): GiWorldSdfPageCoord[] {
-  const half = Math.floor(dim / 2);
+  dim: GiWorldSdfTableDims, forward?: readonly [number, number, number]): GiWorldSdfPageCoord[] {
+  const [dimX, dimY, dimZ] = resolveTableDims(dim);
+  const halfX = Math.floor(dimX / 2);
+  const halfY = Math.floor(dimY / 2);
+  const halfZ = Math.floor(dimZ / 2);
   const requests: GiWorldSdfPageCoord[] = [];
-  const prevX = previous !== null ? previous[0] - half : 0;
-  const prevY = previous !== null ? previous[1] - half : 0;
-  const prevZ = previous !== null ? previous[2] - half : 0;
-  for (let dz = -half; dz <= dim - 1 - half; dz++) {
+  const prevX = previous !== null ? previous[0] - halfX : 0;
+  const prevY = previous !== null ? previous[1] - halfY : 0;
+  const prevZ = previous !== null ? previous[2] - halfZ : 0;
+  for (let dz = -halfZ; dz <= dimZ - 1 - halfZ; dz++) {
     const cz = next[2] + dz;
-    const zIn = previous !== null && cz >= prevZ && cz < prevZ + dim;
-    for (let dy = -half; dy <= dim - 1 - half; dy++) {
+    const zIn = previous !== null && cz >= prevZ && cz < prevZ + dimZ;
+    for (let dy = -halfY; dy <= dimY - 1 - halfY; dy++) {
       const cy = next[1] + dy;
-      const yzIn = zIn && cy >= prevY && cy < prevY + dim;
-      for (let dx = -half; dx <= dim - 1 - half; dx++) {
+      const yzIn = zIn && cy >= prevY && cy < prevY + dimY;
+      for (let dx = -halfX; dx <= dimX - 1 - halfX; dx++) {
         const cx = next[0] + dx;
-        if (yzIn && cx >= prevX && cx < prevX + dim) continue;
+        if (yzIn && cx >= prevX && cx < prevX + dimX) continue;
         requests.push([cx, cy, cz]);
       }
     }
@@ -112,9 +154,6 @@ export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, n
     const dy = c[1] - next[1];
     const dz = c[2] - next[2];
     const d2 = dx * dx + dy * dy + dz * dz;
-    // Keep the immediate surrounding sphere (d2 <= 48, ~+-4.8 m in fine) omnidirectionally
-    // prioritized so cold-start fine pages behind/beside the camera never stay UNKNOWN while
-    // coarse pages are already composed (prevents 0.5 m coarse-fallback thin-wall leaks).
     if (!hasForward) return d2;
     const isForward = dx * fx + dy * fy + dz * fz > 0;
     if (d2 <= 48) return isForward ? d2 - 0.1 : d2;
@@ -124,34 +163,117 @@ export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, n
   return requests;
 }
 
-/** Toroidal ring-table slot for a page coordinate (Euclidean mod, always in [0, dim)). */
-export function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: number): number {
-  const wrap = (v: number) => ((v % dim) + dim) % dim;
-  return (wrap(coord[2]) * dim + wrap(coord[1])) * dim + wrap(coord[0]);
+/** Toroidal ring-table slot for a page coordinate (Euclidean mod, isotropic or `[dimX, dimY, dimZ]`). */
+export function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: GiWorldSdfTableDims): number {
+  const [dimX, dimY, dimZ] = resolveTableDims(dim);
+  const wrap = (v: number, d: number) => ((v % d) + d) % d;
+  return (wrap(coord[2], dimZ) * dimY + wrap(coord[1], dimY)) * dimX + wrap(coord[0], dimX);
 }
 
-/** Retain the highest-priority request per live slot, separately for each level. */
+/** Retain the highest-priority request per live slot, separately for each level (L0, L1, L2). */
 export function giWorldSdfCompactRequests(
   pending: GiWorldSdfRequest[],
-  origins: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null],
+  origins: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null, (GiWorldSdfPageCoord | null)?],
   dim: number,
-  seen: Uint8Array
+  seen?: Uint8Array
 ): void {
-  seen.fill(0);
   const slots = dim ** 3;
+  const farDims: readonly [number, number, number] = [dim, Math.min(dim, GI_WORLD_SDF_FAR_TABLE_DIM_Y), dim];
+  const farSlots = farDims[0] * farDims[1] * farDims[2];
+  const totalSlots = 2 * slots + farSlots;
+  const bitset = seen !== undefined && seen.length >= totalSlots ? seen : new Uint8Array(totalSlots);
+  bitset.fill(0);
   let count = 0;
   for (const request of pending) {
-    const origin = origins[request.level];
-    if (origin === null || !giWorldSdfContains(request.coord, origin, dim)) {
+    const origin = origins[request.level] ?? null;
+    const levelDim: GiWorldSdfTableDims = request.level === 2 ? farDims : dim;
+    if (origin === null || !giWorldSdfContains(request.coord, origin, levelDim)) {
       continue;
     }
-    const key = request.level * slots + giWorldSdfRingSlot(request.coord, dim);
-    if (seen[key] === 0) {
-      seen[key] = 1;
+    const base = request.level === 0 ? 0 : request.level === 1 ? slots : 2 * slots;
+    const key = base + giWorldSdfRingSlot(request.coord, levelDim);
+    if (bitset[key] === 0) {
+      bitset[key] = 1;
       pending[count++] = request;
     }
   }
   pending.length = count;
+}
+
+/**
+ * Deduplicates packed page-table reset words (`(((level << 30) | slot) >>> 0)`) in-place using
+ * a dedicated bitset independent of `giWorldSdfCompactRequests` (Card C C5), guaranteeing
+ * `pendingResets.length <= 2 * slots + farSlots` so scroll + dirty-box overlap on the same ring slot
+ * can never overflow or truncate unique reset entries.
+ */
+export function giWorldSdfCompactTableResets(
+  pendingResets: number[],
+  slots = GI_WORLD_SDF_TABLE_SLOTS,
+  seen?: Uint8Array,
+  farSlots = GI_WORLD_SDF_FAR_TABLE_SLOTS
+): void {
+  if (pendingResets.length <= 1) return;
+  const total = 2 * slots + farSlots;
+  const bitset = seen !== undefined && seen.length >= total ? seen : new Uint8Array(total);
+  bitset.fill(0);
+  let count = 0;
+  for (let i = 0; i < pendingResets.length; i++) {
+    const packed = pendingResets[i]! >>> 0;
+    const level = (packed >>> 30) & 3;
+    const slot = packed & 0x3fffffff;
+    const maxLevelSlots = level === 2 ? farSlots : slots;
+    if (level > 2 || slot >= maxLevelSlots) continue;
+    const idx = (level === 0 ? 0 : level === 1 ? slots : 2 * slots) + slot;
+    if (bitset[idx] === 0) {
+      bitset[idx] = 1;
+      pendingResets[count++] = packed;
+    }
+  }
+  pendingResets.length = count;
+}
+
+/**
+ * Pairs `generation.leases` with their owning `VirtualGeometryResidency` products by
+ * `(productTableSlot, productGeneration)` identity rather than raw array index (Card C C3),
+ * surviving same-length product reordering and rejecting stale/mismatched product lists.
+ */
+export function giPairProductsWithLeases(
+  generation: GiSceneGeneration,
+  products: readonly VirtualGeometryResidency[]
+): { readonly product: VirtualGeometryResidency; readonly lease: GeometryQueryGeometryLease }[] | null {
+  const out: { product: VirtualGeometryResidency; lease: GeometryQueryGeometryLease }[] = [];
+  for (let i = 0; i < generation.leases.length; i++) {
+    const lease = generation.leases[i]!;
+    let matched: VirtualGeometryResidency | undefined;
+    const genProd = generation.products?.[i];
+    if (
+      genProd !== undefined &&
+      genProd.publicationActive &&
+      genProd.productTableSlot === lease.productTableSlot &&
+      genProd.productGeneration === lease.productGeneration &&
+      products.some(
+        (p) =>
+          p === genProd ||
+          (p.publicationActive &&
+            p.productTableSlot === lease.productTableSlot &&
+            p.productGeneration === lease.productGeneration)
+      )
+    ) {
+      matched = genProd;
+    } else {
+      matched = products.find(
+        (p) =>
+          p.publicationActive &&
+          p.productTableSlot === lease.productTableSlot &&
+          p.productGeneration === lease.productGeneration
+      );
+    }
+    if (matched === undefined) {
+      return null;
+    }
+    out.push({ product: matched, lease });
+  }
+  return out;
 }
 
 function atlasDimensions(): readonly [number, number, number] {
@@ -225,22 +347,32 @@ export class GiWorldSdf {
   private directoryKey = "";
   private directoryContentRevision = -1;
   private directoryPending: Promise<void> | null = null;
+  private directoryPendingSerial = -1;
+  private directoryAbort: AbortController | null = null;
+  private latestObservedSerial = -1;
   private readonly pendingDirectoryDestroys = new Set<Promise<void>>();
   private readonly zeroWindowUniform = new Int32Array(8);
   private readonly atlasBytes: number;
-  private previousOrigin: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null] = [null, null];
+  private previousOrigin: readonly [
+    GiWorldSdfPageCoord | null,
+    GiWorldSdfPageCoord | null,
+    GiWorldSdfPageCoord | null,
+  ] = [null, null, null];
   private readonly backlog: GiWorldSdfRequest[] = [];
-  private readonly backlogSlots = new Uint8Array(2 * GI_WORLD_SDF_TABLE_SLOTS);
+  private readonly backlogSlots = new Uint8Array(TOTAL_TABLE_SLOTS);
+  private readonly resetSlots = new Uint8Array(TOTAL_TABLE_SLOTS);
   private backlogNeedsCompaction = false;
   private pipeline: GPUComputePipeline | null = null;
   private tablePatchPipeline: GPUComputePipeline | null = null;
   private pipelinePending: Promise<void> | null = null;
   private initialComposeDone = false;
+  private diagnosticResetPending = false;
   private stopped = false;
-  /** Set when a generation's true instance count exceeds `GI_SCENE_INSTANCE_LIMIT`: the
-   * shared top-level index silently truncates past that point (GiSceneQuery.ts), so
-   * composition refuses to trust it rather than silently building from a truncated
-   * index (design §6.3 "G1 已知局限"). Composing resumes once the count drops back down. */
+  /** True while the active generation's instance count exceeds `GI_SCENE_INSTANCE_LIMIT` (Card C C3);
+   * clears automatically once a subsequent generation returns within capacity. */
+  currentInstanceOverflow = false;
+  private lastOverflowSerial = -1;
+  /** Cumulative count of distinct generations whose instance count exceeded `GI_SCENE_INSTANCE_LIMIT`. */
   instanceOverflowGenerations = 0;
   tilesComposed = 0;
   localTilesInvalidated = 0;
@@ -253,10 +385,10 @@ export class GiWorldSdf {
     // back to compare against CPU-decoded expectations). No functional effect on the
     // compose/trace kernels themselves.
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const texture = (label: string): GPUTexture => {
-      const [width, height, depth] = atlasDimensions();
-      // Wave 3: [256, 256, 96] r8unorm 3D texture (6.00 MiB/level = 12.00 MiB total, +-0 VRAM vs packed r32uint),
-      // enabling 1-tap hardware-trilinear textureSampleLevel and direct r8unorm 3D storage write (texture-formats-tier1).
+    const texture = (label: string, depth: number): GPUTexture => {
+      const [width, height] = atlasDimensions();
+      // Wave 3 + Card C USGRF: [256, 256, 96] fine (6.00 MiB) + [256, 256, 160] coarse+far (10.00 MiB = 6.00 MiB L1 + 4.00 MiB L2)
+      // r8unorm 3D textures enabling 1-tap hardware-trilinear textureSampleLevel and direct r8unorm 3D storage write.
       const value = device.createTexture({ label, size: [width, height, depth], format: "r8unorm", dimension: "3d",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
       if (accounting !== undefined) {
@@ -265,12 +397,16 @@ export class GiWorldSdf {
       }
       return value;
     };
-    this.fineTable = device.createBuffer({ label: "GI world SDF fine page table", size: GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
-    this.coarseTable = device.createBuffer({ label: "GI world SDF coarse page table", size: GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
-    this.fineAtlas = texture("GI/world SDF fine atlas");
-    this.coarseAtlas = texture("GI/world SDF coarse atlas");
-    const [atlasW, atlasH, atlasD] = atlasDimensions();
-    this.atlasBytes = 2 * atlasW * atlasH * atlasD;
+    this.fineTable = device.createBuffer({ label: "GI world SDF fine page table", size: 2 * GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
+    this.coarseTable = device.createBuffer({
+      label: "GI world SDF coarse+far page table",
+      size: 2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS * 4,
+      usage,
+    });
+    this.fineAtlas = texture("GI/world SDF fine atlas", GI_WORLD_SDF_ATLAS_DEPTH);
+    this.coarseAtlas = texture("GI/world SDF coarse+far atlas", GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH);
+    const [atlasW, atlasH, fineAtlasD] = atlasDimensions();
+    this.atlasBytes = atlasW * atlasH * (fineAtlasD + GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH);
     this.fineAtlasView = this.fineAtlas.createView();
     this.coarseAtlasView = this.coarseAtlas.createView();
     this.linearSampler = device.createSampler({
@@ -287,7 +423,7 @@ export class GiWorldSdf {
     this.requests = device.createBuffer({ label: "GI world SDF requests",
       size: GI_WORLD_SDF_B_COMPOSE * GI_WORLD_SDF_REQUEST_WORDS * 4, usage });
     this.patchSlotsBuffer = device.createBuffer({ label: "GI world SDF table patch slots",
-      size: 2 * GI_WORLD_SDF_TABLE_SLOTS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      size: TOTAL_TABLE_SLOTS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.patchCountUniform = device.createBuffer({ label: "GI world SDF table patch count",
       size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.dynamicMaskBuffer = device.createBuffer({ label: "GI world SDF dynamic mask",
@@ -302,8 +438,10 @@ export class GiWorldSdf {
           label: buffer.label, bytes: buffer.size }, buffer));
       }
     }
-    this.fineTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-    this.coarseTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.fineTableLocal = new Uint32Array(2 * GI_WORLD_SDF_TABLE_SLOTS);
+    this.fineTableLocal.subarray(0, GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.coarseTableLocal = new Uint32Array(2 * GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS);
+    this.coarseTableLocal.subarray(0, GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
     device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
     device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
   }
@@ -316,6 +454,15 @@ export class GiWorldSdf {
   }
 
   static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiWorldSdf> {
+    const minStorageBuffers = 10;
+    const minStorageTextures = 2;
+    const maxBuffers = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
+    const maxTextures = device.limits?.maxStorageTexturesPerShaderStage ?? minStorageTextures;
+    if (maxBuffers < minStorageBuffers || maxTextures < minStorageTextures) {
+      throw new Error(
+        `GI/world SDF requires maxStorageBuffersPerShaderStage >= ${minStorageBuffers} (got ${maxBuffers}) and maxStorageTexturesPerShaderStage >= ${minStorageTextures} (got ${maxTextures})`
+      );
+    }
     const owner = new GiWorldSdf(device, accounting);
     owner.pipelinePending = compile(device).then((compiled) => {
       if (owner.stopped) return;
@@ -380,41 +527,58 @@ export class GiWorldSdf {
     this.device.queue.writeBuffer(this.dynamicMaskBuffer, 0, mask.buffer as ArrayBuffer, mask.byteOffset, words * 4);
   }
 
+  private setLocalMirrorEntry(level: GiWorldSdfLevel, slot: number, entry: number): void {
+    if (level === 0) {
+      this.fineTableLocal[slot] = entry;
+      if (entry === GI_WORLD_SDF_PAGE_UNKNOWN) {
+        this.fineTableLocal[GI_WORLD_SDF_TABLE_SLOTS + slot] = GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED;
+      }
+      return;
+    }
+    const idx = level === 1 ? slot : GI_WORLD_SDF_TABLE_SLOTS + slot;
+    this.coarseTableLocal[idx] = entry;
+    if (entry === GI_WORLD_SDF_PAGE_UNKNOWN) {
+      this.coarseTableLocal[GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS + idx] = GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED;
+    }
+  }
+
   /**
-   * G3a local SDF invalidation: marks every fine/coarse page overlapping any transform/visibility
+   * G3a local SDF invalidation: marks every fine/coarse/far page overlapping any transform/visibility
    * dirty box (expanded by 1 brick band width) as UNKNOWN (anchor A3) and prepends them to the
    * front of `backlog` for priority re-composition without clearing unaffected tiles.
    */
   invalidateBoxes(boxes: readonly GiDirtyBox[]): number {
     if (this.stopped || boxes.length === 0) return 0;
-    const half = Math.floor(GI_WORLD_SDF_TABLE_DIM / 2);
     const priority: GiWorldSdfRequest[] = [];
     const seen = new Set<string>();
-    const tables = [this.fineTableLocal, this.coarseTableLocal] as const;
     let invalidated = 0;
 
     for (const box of boxes) {
-      if (box.kind !== GI_DIRTY_BOX_KIND_TRANSFORM) continue;
-      for (const level of [0, 1] as const) {
+      if ((giDirtyBoxEventMask(box) & GI_DIRTY_EVENT_TRANSFORM) === 0) continue;
+      for (const level of [0, 1, 2] as const) {
         const origin = this.previousOrigin[level];
         if (origin === null) continue;
+        const [dimX, dimY, dimZ] = LEVEL_DIMS[level];
+        const halfX = Math.floor(dimX / 2);
+        const halfY = Math.floor(dimY / 2);
+        const halfZ = Math.floor(dimZ / 2);
         const span = PAGE_SPAN[level];
         const band = VOXEL_SIZE[level] * 4;
-        const p0x = Math.max(origin[0] - half, Math.floor((box.min[0] - band) / span));
-        const p1x = Math.min(origin[0] + (GI_WORLD_SDF_TABLE_DIM - 1 - half), Math.floor((box.max[0] + band) / span));
-        const p0y = Math.max(origin[1] - half, Math.floor((box.min[1] - band) / span));
-        const p1y = Math.min(origin[1] + (GI_WORLD_SDF_TABLE_DIM - 1 - half), Math.floor((box.max[1] + band) / span));
-        const p0z = Math.max(origin[2] - half, Math.floor((box.min[2] - band) / span));
-        const p1z = Math.min(origin[2] + (GI_WORLD_SDF_TABLE_DIM - 1 - half), Math.floor((box.max[2] + band) / span));
+        const p0x = Math.max(origin[0] - halfX, Math.floor((box.min[0] - band) / span));
+        const p1x = Math.min(origin[0] + (dimX - 1 - halfX), Math.floor((box.max[0] + band) / span));
+        const p0y = Math.max(origin[1] - halfY, Math.floor((box.min[1] - band) / span));
+        const p1y = Math.min(origin[1] + (dimY - 1 - halfY), Math.floor((box.max[1] + band) / span));
+        const p0z = Math.max(origin[2] - halfZ, Math.floor((box.min[2] - band) / span));
+        const p1z = Math.min(origin[2] + (dimZ - 1 - halfZ), Math.floor((box.max[2] + band) / span));
         for (let pz = p0z; pz <= p1z; pz++) {
           for (let py = p0y; py <= p1y; py++) {
             for (let px = p0x; px <= p1x; px++) {
               const key = `${level}:${px},${py},${pz}`;
               if (seen.has(key)) continue;
               seen.add(key);
-              const slot = giWorldSdfRingSlot([px, py, pz], GI_WORLD_SDF_TABLE_DIM);
-              tables[level][slot] = GI_WORLD_SDF_PAGE_UNKNOWN;
-              this.pendingTableResets.push(((level << 31) | slot) >>> 0);
+              const slot = giWorldSdfRingSlot([px, py, pz], LEVEL_DIMS[level]);
+              this.setLocalMirrorEntry(level, slot, GI_WORLD_SDF_PAGE_UNKNOWN);
+              this.pendingTableResets.push((((level << 30) | slot) >>> 0));
               priority.push({ coord: [px, py, pz], level });
               invalidated++;
             }
@@ -433,28 +597,40 @@ export class GiWorldSdf {
   private enqueueLiveInPlaceRefresh(): void {
     const fineOrigin = this.previousOrigin[0];
     const coarseOrigin = this.previousOrigin[1];
-    if (fineOrigin === null || coarseOrigin === null) {
+    const farOrigin = this.previousOrigin[2];
+    if (fineOrigin === null || coarseOrigin === null || farOrigin === null) {
       this.resetLiveTablesColdStart();
       return;
     }
-    const fineRefresh = giWorldSdfScrollRequests(null, fineOrigin, GI_WORLD_SDF_TABLE_DIM);
-    const coarseRefresh = giWorldSdfScrollRequests(null, coarseOrigin, GI_WORLD_SDF_TABLE_DIM);
+    const fineRefresh = giWorldSdfScrollRequests(null, fineOrigin, LEVEL_DIMS[0]);
+    const coarseRefresh = giWorldSdfScrollRequests(null, coarseOrigin, LEVEL_DIMS[1]);
+    const farRefresh = giWorldSdfScrollRequests(null, farOrigin, LEVEL_DIMS[2]);
     const maxLen = Math.max(fineRefresh.length, coarseRefresh.length);
     for (let i = 0; i < maxLen; i++) {
       if (i < fineRefresh.length) this.backlog.push({ coord: fineRefresh[i]!, level: 0 });
       if (i < coarseRefresh.length) this.backlog.push({ coord: coarseRefresh[i]!, level: 1 });
+    }
+    for (let i = 0; i < farRefresh.length; i++) {
+      this.backlog.push({ coord: farRefresh[i]!, level: 2 });
     }
     this.backlogNeedsCompaction = true;
   }
 
   private resetLiveTablesColdStart(): void {
     this.initialComposeDone = false;
-    this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-    this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED);
+    this.fineTableLocal.subarray(0, GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED);
+    this.coarseTableLocal.subarray(0, GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
     this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
     this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
     this.device.queue.writeBuffer(this.windowUniform, 0, this.zeroWindowUniform);
-    this.previousOrigin = [null, null];
+    this.previousOrigin = [null, null, null];
+  }
+
+  /** Requests a full cold-start World SDF table & origin reset on the next `compose()` (Card C C7 diagnostic revisit). */
+  requestDiagnosticReset(): void {
+    this.diagnosticResetPending = true;
   }
 
   compose(command: GPUCommandContext, generation: GiSceneGeneration,
@@ -463,26 +639,47 @@ export class GiWorldSdf {
     cameraForward?: readonly [number, number, number],
     sharedPass?: GPUComputePassEncoder): void {
     if (this.stopped) return;
+    this.latestObservedSerial = Math.max(this.latestObservedSerial, generation.serial);
+    if (this.diagnosticResetPending) {
+      this.diagnosticResetPending = false;
+      this.backlog.length = 0;
+      this.pendingTableResets.length = 0;
+      this.tilesComposed = 0;
+      this.resetLiveTablesColdStart();
+    }
     if (generation.source.count > GI_SCENE_INSTANCE_LIMIT) {
-      // The shared top-level index (GiSceneQuery.ts) silently caps its leaf count at
-      // GI_SCENE_INSTANCE_LIMIT; composing from it here would silently drop instances
-      // from the world SDF. Refuse loudly instead (design §6.3 "G1 已知局限").
-      this.instanceOverflowGenerations++;
+      // The shared top-level index (GiSceneQuery.ts) caps its leaf count at GI_SCENE_INSTANCE_LIMIT;
+      // refuse composition AND clear live tables so an overflowing generation never borrows stale prior-generation tiles,
+      // while allowing seamless recovery as soon as a newer generation drops back to <= GI_SCENE_INSTANCE_LIMIT (Card C C3).
+      this.currentInstanceOverflow = true;
+      if (this.lastOverflowSerial !== generation.serial) {
+        this.lastOverflowSerial = generation.serial;
+        this.instanceOverflowGenerations++;
+      }
+      this.directoryAbort?.abort();
+      this.backlog.length = 0;
+      this.pendingTableResets.length = 0;
+      if (
+        this.tilesComposed > 0 ||
+        this.previousOrigin[0] !== null ||
+        this.previousOrigin[1] !== null ||
+        this.previousOrigin[2] !== null
+      ) {
+        this.tilesComposed = 0;
+        this.directoryGeneration = -1;
+        this.resetLiveTablesColdStart();
+      }
+      sharedPass?.end();
       return;
     }
-    // Fixes the G1 step 2 known gap: gi_top is only actually built as a side effect of a
-    // ray batch through GiSceneQuery.encode(). Nothing calls encode() yet (G2/G3 are not
-    // wired), so without this the compose kernel's candidate gather always read a
-    // zero-initialised gi_top and found no candidates. Idempotent — a no-op once built.
+    this.currentInstanceOverflow = false;
     generation.query.ensureTopLevelBuilt(command);
+    if (this.directoryPending !== null && this.directoryPendingSerial !== generation.serial) {
+      this.directoryAbort?.abort();
+    }
     if (this.directoryGeneration !== generation.serial && this.directoryPending === null) {
-      // Pairing simplification (flagged, not verified against reordering): GiSceneGeneration
-      // does not expose which VirtualGeometryResidency each retained lease came from, so this
-      // zips the current frame's `products` with `generation.leases` by index — the same
-      // order GiSceneLease.tryBuild() itself built `leases` in, from whatever `products` list
-      // was current when that generation's window was opened. A length mismatch (the
-      // products list changed shape since) skips the rebuild this frame rather than guess.
-      if (products.length === generation.leases.length) {
+      const paired = giPairProductsWithLeases(generation, products);
+      if (paired !== null) {
         const nextKeyParts: string[] = [];
         for (const lease of generation.leases) {
           let activeMask = "";
@@ -502,37 +699,49 @@ export class GiWorldSdf {
             this.directoryContentRevision = nextRevision;
             this.backlog.length = 0;
             this.pendingTableResets.length = 0;
-            if (this.initialComposeDone && this.previousOrigin[0] !== null && this.previousOrigin[1] !== null) {
+            if (
+              this.previousOrigin[0] !== null &&
+              this.previousOrigin[1] !== null &&
+              this.previousOrigin[2] !== null
+            ) {
               this.enqueueLiveInPlaceRefresh();
             } else {
               this.resetLiveTablesColdStart();
             }
           }
         } else {
-          const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
           const builtSerial = generation.serial;
+          const abortController = new AbortController();
+          this.directoryAbort = abortController;
+          this.directoryPendingSerial = builtSerial;
           const maxDirectoryBytes = Math.min(
             96 * 1024 * 1024,
             Math.floor(this.device.limits.maxStorageBufferBindingSize * 0.75)
           );
-          this.directoryPending = giBuildWorldSdfAssetDirectory(
+          const pendingJob = giBuildWorldSdfAssetDirectory(
             this.device,
             paired,
             maxDirectoryBytes,
-            undefined,
+            abortController.signal,
             this.accounting,
             generation.tier === "coarse"
           ).then((directory) => {
-            if (this.stopped) {
+            if (
+              this.stopped ||
+              abortController.signal.aborted ||
+              this.currentInstanceOverflow ||
+              builtSerial < this.latestObservedSerial ||
+              builtSerial <= this.directoryGeneration
+            ) {
               directory.destroy();
               return;
             }
             const previousDirectory = this.directory;
             const canRefreshInPlace =
               previousDirectory !== null &&
-              this.initialComposeDone &&
               this.previousOrigin[0] !== null &&
-              this.previousOrigin[1] !== null;
+              this.previousOrigin[1] !== null &&
+              this.previousOrigin[2] !== null;
             this.directory = directory;
             this.directoryGeneration = builtSerial;
             this.directoryKey = nextKey;
@@ -541,10 +750,6 @@ export class GiWorldSdf {
             this.pendingTableResets.length = 0;
             this.bindGroups.clear();
             if (canRefreshInPlace) {
-              // Live directory swap (streaming LOD upgrade or async asset arrival while World SDF
-              // is already active): keep the existing 3D atlas, page tables, and windowUniform 100%
-              // traceable so GI never blacks out for 6+ frames or forces a global history reset,
-              // and refresh every active ring page in-place center-out via `this.backlog`.
               this.enqueueLiveInPlaceRefresh();
             } else {
               this.resetLiveTablesColdStart();
@@ -562,7 +767,16 @@ export class GiWorldSdf {
                 this.pendingDirectoryDestroys.delete(retirePromise);
               });
             }
-          }, () => undefined).finally(() => { this.directoryPending = null; });
+          }, () => undefined).finally(() => {
+            if (this.directoryPending === pendingJob) {
+              this.directoryPending = null;
+              this.directoryPendingSerial = -1;
+            }
+            if (this.directoryAbort === abortController) {
+              this.directoryAbort = null;
+            }
+          });
+          this.directoryPending = pendingJob;
         }
       }
     }
@@ -571,27 +785,36 @@ export class GiWorldSdf {
     let originChanged = false;
     const fineNew: GiWorldSdfRequest[] = [];
     const coarseNew: GiWorldSdfRequest[] = [];
-    for (let level = 0 as 0 | 1; level < 2; level++) {
+    const farNew: GiWorldSdfRequest[] = [];
+    const nextOrigins: [
+      GiWorldSdfPageCoord | null,
+      GiWorldSdfPageCoord | null,
+      GiWorldSdfPageCoord | null,
+    ] = [this.previousOrigin[0], this.previousOrigin[1], this.previousOrigin[2]];
+    for (const level of [0, 1, 2] as const) {
       const previous = this.previousOrigin[level];
       const origin = giWorldSdfStableOrigin(previous, cameraWorld, level);
       if (previous === null || previous[0] !== origin[0] || previous[1] !== origin[1] || previous[2] !== origin[2]) {
-        const target = level === 0 ? fineNew : coarseNew;
-        const localTable = level === 0 ? this.fineTableLocal : this.coarseTableLocal;
-        for (const coord of giWorldSdfScrollRequests(previous, origin, GI_WORLD_SDF_TABLE_DIM, cameraForward)) {
-          const slot = giWorldSdfRingSlot(coord, GI_WORLD_SDF_TABLE_DIM);
-          localTable[slot] = GI_WORLD_SDF_PAGE_UNKNOWN;
+        const target = level === 0 ? fineNew : level === 1 ? coarseNew : farNew;
+        const dims = LEVEL_DIMS[level];
+        for (const coord of giWorldSdfScrollRequests(previous, origin, dims, cameraForward)) {
+          const slot = giWorldSdfRingSlot(coord, dims);
+          this.setLocalMirrorEntry(level, slot, GI_WORLD_SDF_PAGE_UNKNOWN);
           if (previous !== null) {
-            this.pendingTableResets.push(((level << 31) | slot) >>> 0);
+            this.pendingTableResets.push((((level << 30) | slot) >>> 0));
           }
           target.push({ coord, level });
         }
-        this.previousOrigin = level === 0 ? [origin, this.previousOrigin[1]] : [this.previousOrigin[0], origin];
+        nextOrigins[level] = origin;
         originChanged = true;
       }
     }
-    if (fineNew.length > 0 || coarseNew.length > 0) {
+    if (originChanged) {
+      this.previousOrigin = nextOrigins;
+    }
+    if (fineNew.length > 0 || coarseNew.length > 0 || farNew.length > 0) {
       // Compose the immediate near-field fine sphere (up to 1536 fine pages = ~4.8 m radius,
-      // 3 cold-start batches) strictly BEFORE coarse pages so near-camera rays never drop from
+      // 3 cold-start batches) strictly BEFORE coarse/far pages so near-camera rays never drop from
       // uncomposed fine UNKNOWN into 0.5 m coarse voxels and poison SurfaceCache cells.
       const fineLead = !this.initialComposeDone ? Math.min(fineNew.length, 1536) : 0;
       const ordered: GiWorldSdfRequest[] = [];
@@ -604,19 +827,32 @@ export class GiWorldSdf {
         if (i < remFine) ordered.push(fineNew[fineLead + i]!);
         if (i < coarseNew.length) ordered.push(coarseNew[i]!);
       }
+      for (let i = 0; i < farNew.length; i++) {
+        ordered.push(farNew[i]!);
+      }
       this.backlog.unshift(...ordered);
     }
     if (originChanged) {
       const fineOrigin = this.previousOrigin[0];
       const coarseOrigin = this.previousOrigin[1];
+      const farOrigin = this.previousOrigin[2];
+      const fy16 = (farOrigin?.[1] ?? 0) & 0xffff;
+      const fx16 = (farOrigin?.[0] ?? 0) & 0xffff;
+      const fz16 = (farOrigin?.[2] ?? 0) & 0xffff;
       this.windowScratch[0] = fineOrigin?.[0] ?? 0;
       this.windowScratch[1] = fineOrigin?.[1] ?? 0;
       this.windowScratch[2] = fineOrigin?.[2] ?? 0;
-      this.windowScratch[3] = fineOrigin !== null ? 1 : 0;
+      this.windowScratch[3] =
+        ((fineOrigin !== null ? 1 : 0) |
+          (farOrigin !== null ? 2 : 0) |
+          (coarseOrigin !== null ? 4 : 0) |
+          8 |
+          (fy16 << 16)) |
+        0;
       this.windowScratch[4] = coarseOrigin?.[0] ?? 0;
       this.windowScratch[5] = coarseOrigin?.[1] ?? 0;
       this.windowScratch[6] = coarseOrigin?.[2] ?? 0;
-      this.windowScratch[7] = coarseOrigin !== null ? 1 : 0;
+      this.windowScratch[7] = (fx16 | (fz16 << 16)) | 0;
       this.device.queue.writeBuffer(this.windowUniform, 0, this.windowScratch);
     }
     if (originChanged || this.backlogNeedsCompaction) {
@@ -624,6 +860,14 @@ export class GiWorldSdf {
       this.backlogNeedsCompaction = false;
     }
 
+    if (this.pendingTableResets.length > 1) {
+      giWorldSdfCompactTableResets(
+        this.pendingTableResets,
+        GI_WORLD_SDF_TABLE_SLOTS,
+        this.resetSlots,
+        GI_WORLD_SDF_FAR_TABLE_SLOTS
+      );
+    }
     const patchBatch = this.pendingTableResets.length > 0 ? this.pendingTableResets.splice(0) : null;
     const hasCompose = this.backlog.length > 0;
     if (!hasCompose && patchBatch === null) {
@@ -637,8 +881,7 @@ export class GiWorldSdf {
     // GPU-owned page table prologue: mark scrolled-in / invalidated slots UNKNOWN without clobbering
     // GPU-written EMPTY sentinels on untouched slots.
     if (patchBatch !== null) {
-      const maxSlots = 2 * GI_WORLD_SDF_TABLE_SLOTS;
-      const count = Math.min(patchBatch.length, maxSlots);
+      const count = Math.min(patchBatch.length, TOTAL_TABLE_SLOTS);
       const patchData = new Uint32Array(count);
       for (let i = 0; i < count; i++) patchData[i] = patchBatch[i]!;
       this.device.queue.writeBuffer(this.patchSlotsBuffer, 0, patchData);
@@ -672,14 +915,14 @@ export class GiWorldSdf {
       return;
     }
 
-    // Full B_COMPOSE (512) during initial cold-start streaming; in steady-state walking/panning,
-    // throttle scrolling compose to 64 fine / 48 coarse (128 only on huge >8192 teleport backlogs)
-    // so ring-window edge updates stay <= 0.5 ms/frame while draining well ahead of camera arrival.
+    // Full B_COMPOSE (512) during initial cold-start streaming AND on large camera cuts/teleports
+    // (> 2,048 queued tiles, e.g. hall -> floor pose jump scrolling >12k pages) so SDF drains in ~30 frames;
+    // in steady-state walking/panning (<= 1,058 pages/scroll), throttle to 64 fine / 48 coarse.
     const backlogLen = this.backlog.length;
     const hasFinePending = this.backlog.some((item) => item.level === 0);
     const dynamicCap =
-      backlogLen > 8192
-        ? 128
+      !this.initialComposeDone || backlogLen > 2048
+        ? GI_WORLD_SDF_B_COMPOSE
         : hasFinePending
           ? 64
           : 48;
@@ -688,11 +931,10 @@ export class GiWorldSdf {
         ? Math.min(GI_WORLD_SDF_B_COMPOSE, dynamicCap)
         : GI_WORLD_SDF_B_COMPOSE;
     const batch = this.backlog.splice(0, composeBudget);
-    const table = [this.fineTableLocal, this.coarseTableLocal] as const;
     for (let at = 0; at < batch.length; at++) {
       const request = batch[at]!;
-      const slot = giWorldSdfRingSlot(request.coord, GI_WORLD_SDF_TABLE_DIM);
-      table[request.level][slot] = slot;
+      const slot = giWorldSdfRingSlot(request.coord, LEVEL_DIMS[request.level]);
+      this.setLocalMirrorEntry(request.level, slot, slot);
       const base = at * GI_WORLD_SDF_REQUEST_WORDS;
       this.requestsScratch[base] = request.coord[0] | 0;
       this.requestsScratch[base + 1] = request.coord[1] | 0;
@@ -744,7 +986,8 @@ export class GiWorldSdf {
           return;
         }
         for (const request of batch) {
-          table[request.level][giWorldSdfRingSlot(request.coord, GI_WORLD_SDF_TABLE_DIM)] = GI_WORLD_SDF_PAGE_UNKNOWN;
+          const slot = giWorldSdfRingSlot(request.coord, LEVEL_DIMS[request.level]);
+          this.setLocalMirrorEntry(request.level, slot, GI_WORLD_SDF_PAGE_UNKNOWN);
         }
         if (patchBatch !== null) this.pendingTableResets.unshift(...patchBatch);
         this.backlog.unshift(...batch);
@@ -756,32 +999,56 @@ export class GiWorldSdf {
     });
   }
 
-  /** Pending World SDF tile compose backlog count. */
-  get pendingBacklog(): number {
-    return this.backlog.length;
+  private unqueuedColdStartTiles(): number {
+    if (this.stopped || this.currentInstanceOverflow || this.directory === null) {
+      return 0;
+    }
+    if (this.diagnosticResetPending) {
+      return TOTAL_TABLE_SLOTS;
+    }
+    return (
+      (this.previousOrigin[0] === null ? GI_WORLD_SDF_TABLE_SLOTS : 0) +
+      (this.previousOrigin[1] === null ? GI_WORLD_SDF_TABLE_SLOTS : 0) +
+      (this.previousOrigin[2] === null ? GI_WORLD_SDF_FAR_TABLE_SLOTS : 0)
+    );
   }
 
-  /** True once pipeline, asset directory, and initial center-out SDF pages are live. */
+  /** Pending World SDF tile compose backlog count (including cold-start tiles awaiting next `compose()` scroll-in). */
+  get pendingBacklog(): number {
+    return this.backlog.length + this.unqueuedColdStartTiles();
+  }
+
+  /** True once pipeline, asset directory, and live center-out SDF pages are resident (and not in overflow or reset). */
   get ready(): boolean {
-    return !this.stopped && this.pipeline !== null && this.directory !== null && this.tilesComposed > 0;
+    return (
+      !this.stopped &&
+      !this.currentInstanceOverflow &&
+      !this.diagnosticResetPending &&
+      this.pipeline !== null &&
+      this.directory !== null &&
+      this.previousOrigin[0] !== null &&
+      this.previousOrigin[1] !== null &&
+      this.previousOrigin[2] !== null &&
+      this.tilesComposed > 0
+    );
   }
 
   /** True only while initial cold-start (or full rebuild) SDF composition is still draining;
    * steady-state camera scroll edge bricks do not trigger global temporal history resets. */
   get initialStreaming(): boolean {
-    return this.ready && !this.initialComposeDone && this.backlog.length > 0;
+    return this.ready && !this.initialComposeDone && this.pendingBacklog > 0;
   }
 
   /** O(1) pending compose backlog count (used by GiRenderer without scanning page tables). */
   get backlogLength(): number {
-    return this.backlog.length;
+    return this.pendingBacklog;
   }
 
   /** True whenever World SDF still has compose/directory/table work pending for `generation`. */
   hasPendingWork(generation: GiSceneGeneration): boolean {
     return (
       !this.ready ||
-      this.backlog.length > 0 ||
+      this.pendingBacklog > 0 ||
       this.pendingTableResets.length > 0 ||
       this.directoryPending !== null ||
       this.directoryGeneration !== generation.serial
@@ -795,19 +1062,30 @@ export class GiWorldSdf {
     // effect on the CPU side, independent of whether that value then makes it to the GPU
     // buffer via writeBuffer. Narrows a real-hardware anomaly (GPU readback showing an
     // all-zero table) to either the CPU-side update or the GPU write/readback path.
-    let fineMirrorComposed = 0, coarseMirrorComposed = 0;
-    for (let i = 0; i < this.fineTableLocal.length; i++) if (this.fineTableLocal[i] !== GI_WORLD_SDF_PAGE_UNKNOWN) fineMirrorComposed++;
-    for (let i = 0; i < this.coarseTableLocal.length; i++) if (this.coarseTableLocal[i] !== GI_WORLD_SDF_PAGE_UNKNOWN) coarseMirrorComposed++;
+    let fineMirrorComposed = 0;
+    let coarseMirrorComposed = 0;
+    let farMirrorComposed = 0;
+    for (let i = 0; i < GI_WORLD_SDF_TABLE_SLOTS; i++) {
+      if (this.fineTableLocal[i] !== GI_WORLD_SDF_PAGE_UNKNOWN) fineMirrorComposed++;
+      if (this.coarseTableLocal[i] !== GI_WORLD_SDF_PAGE_UNKNOWN) coarseMirrorComposed++;
+    }
+    for (let i = 0; i < GI_WORLD_SDF_FAR_TABLE_SLOTS; i++) {
+      if (this.coarseTableLocal[GI_WORLD_SDF_TABLE_SLOTS + i] !== GI_WORLD_SDF_PAGE_UNKNOWN) {
+        farMirrorComposed++;
+      }
+    }
     return Object.freeze({
-      backlog: this.backlog.length,
+      backlog: this.pendingBacklog,
       tilesComposed: this.tilesComposed,
       localTilesInvalidated: this.localTilesInvalidated,
+      currentInstanceOverflow: this.currentInstanceOverflow,
       instanceOverflowGenerations: this.instanceOverflowGenerations,
       directoryRows: this.directory?.rows ?? 0,
       mip0FallbackRows: this.directory?.mip0FallbackRows ?? 0,
       compileError: this.compileError,
       fineMirrorComposed,
       coarseMirrorComposed,
+      farMirrorComposed,
     });
   }
 
@@ -816,6 +1094,7 @@ export class GiWorldSdf {
       return;
     }
     this.stopped = true;
+    this.directoryAbort?.abort();
     this.directory?.markRetired?.();
     for (const handle of this.handles) {
       this.accounting?.setRetired(handle, true);

@@ -356,6 +356,7 @@ export class FogView {
 
   resetHistory(): void {
     this.historyValid = false;
+    this.frameIndex = 0;
   }
 
   private ensureVolumeSet(quality: FroxelFogQuality): FroxelTextureSet {

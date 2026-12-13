@@ -11,6 +11,13 @@ import {
 } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 import {
   GI_WORLD_SDF_TABLE_DIM,
+  GI_WORLD_SDF_TABLE_SLOTS,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS,
+  GI_WORLD_SDF_FAR_ATLAS_SLOT_BASE,
+  GI_WORLD_SDF_FAR_TABLE_DIM_XZ,
+  GI_WORLD_SDF_FAR_TABLE_DIM_Y,
+  GI_WORLD_SDF_FAR_VOXEL,
   GI_WORLD_SDF_ATLAS_GRID,
   GI_WORLD_SDF_ATLAS_WIDTH,
   GI_WORLD_SDF_ATLAS_HEIGHT,
@@ -296,6 +303,110 @@ export async function runGiSdfTraceGpu(device) {
   }
   assert.equal(budgetEscape, 0, "step-budget exhaustion must never misclassify as Escape");
   assert.equal(budgetUnknown, budgetRays.length, "step-budget exhaustion must classify as Unknown");
+
+  // Card C C4: Level-2 +-161.0 m Far Sparse World SDF (2.0 m voxel, 14.0 m page span, [256, 256, 160] r8unorm pool)
+  // Verify 40..150 m far mountain occlusion (`x in [106, 114]`) vs open-sky horizontal/vertical escapes.
+  const farTableWords = new Uint32Array(GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_EMPTY);
+  const fineEmptyWords = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_EMPTY);
+  const farAtlasDims = {
+    width: GI_WORLD_SDF_ATLAS_WIDTH,
+    height: GI_WORLD_SDF_ATLAS_HEIGHT,
+    depth: GI_WORLD_SDF_COARSE_PLUS_FAR_ATLAS_DEPTH,
+  };
+  const farAtlasBytes = new Uint8Array(farAtlasDims.width * farAtlasDims.height * farAtlasDims.depth).fill(255);
+  const farVoxel = GI_WORLD_SDF_FAR_VOXEL;
+  const farSpan = farVoxel * TILE_SPAN;
+  const farBand = BAND_VOXELS * farVoxel;
+  const farWallCenter = [110.0, 0.0, 0.0];
+  const farWallHalf = [4.0, 24.0, 24.0];
+  const halfXZ = Math.floor(GI_WORLD_SDF_FAR_TABLE_DIM_XZ / 2);
+  const halfY = Math.floor(GI_WORLD_SDF_FAR_TABLE_DIM_Y / 2);
+  const wrapAxis = (v, d) => ((v % d) + d) % d;
+  for (let pz = -halfXZ; pz <= halfXZ; pz++) {
+    for (let py = -halfY; py <= halfY; py++) {
+      for (let px = -halfXZ; px <= halfXZ; px++) {
+        const farSlot =
+          (wrapAxis(pz, GI_WORLD_SDF_FAR_TABLE_DIM_XZ) * GI_WORLD_SDF_FAR_TABLE_DIM_Y +
+            wrapAxis(py, GI_WORLD_SDF_FAR_TABLE_DIM_Y)) *
+            GI_WORLD_SDF_FAR_TABLE_DIM_XZ +
+          wrapAxis(px, GI_WORLD_SDF_FAR_TABLE_DIM_XZ);
+        const atlasSlot = GI_WORLD_SDF_FAR_ATLAS_SLOT_BASE + farSlot;
+        const pageOrigin = [px * farSpan, py * farSpan, pz * farSpan];
+        const tileVoxels = new Uint8Array(GI_WORLD_SDF_TILE_BRIXELS ** 3);
+        let tileEmpty = true;
+        for (let lz = 0; lz < GI_WORLD_SDF_TILE_BRIXELS; lz++) {
+          for (let ly = 0; ly < GI_WORLD_SDF_TILE_BRIXELS; ly++) {
+            for (let lx = 0; lx < GI_WORLD_SDF_TILE_BRIXELS; lx++) {
+              const rel = [
+                pageOrigin[0] + lx * farVoxel - farWallCenter[0],
+                pageOrigin[1] + ly * farVoxel - farWallCenter[1],
+                pageOrigin[2] + lz * farVoxel - farWallCenter[2],
+              ];
+              const d = boxDistance(rel, farWallHalf);
+              const q = Math.round(Math.min(1, Math.max(0, d / farBand)) * 255);
+              tileVoxels[(lz * GI_WORLD_SDF_TILE_BRIXELS + ly) * GI_WORLD_SDF_TILE_BRIXELS + lx] = q;
+              if (q < 255) tileEmpty = false;
+            }
+          }
+        }
+        farTableWords[GI_WORLD_SDF_TABLE_SLOTS + farSlot] = tileEmpty ? GI_WORLD_SDF_PAGE_EMPTY : atlasSlot;
+        if (!tileEmpty) {
+          const ox = (atlasSlot % GI_WORLD_SDF_ATLAS_GRID) * GI_WORLD_SDF_TILE_BRIXELS;
+          const oy = (Math.floor(atlasSlot / GI_WORLD_SDF_ATLAS_GRID) % GI_WORLD_SDF_ATLAS_GRID) * GI_WORLD_SDF_TILE_BRIXELS;
+          const oz = Math.floor(atlasSlot / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)) * GI_WORLD_SDF_TILE_BRIXELS;
+          for (let lz = 0; lz < GI_WORLD_SDF_TILE_BRIXELS; lz++) {
+            for (let ly = 0; ly < GI_WORLD_SDF_TILE_BRIXELS; ly++) {
+              for (let lx = 0; lx < GI_WORLD_SDF_TILE_BRIXELS; lx++) {
+                const base = (lz * GI_WORLD_SDF_TILE_BRIXELS + ly) * GI_WORLD_SDF_TILE_BRIXELS + lx;
+                const at = ((oz + lz) * farAtlasDims.height + (oy + ly)) * farAtlasDims.width + (ox + lx);
+                farAtlasBytes[at] = Math.min(tileVoxels[base], 254);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  const farCoarseTable = device.createBuffer({ label: "L1+L2 table", size: farTableWords.byteLength, usage });
+  const farCoarseAtlas = device.createTexture({
+    label: "L1+L2 atlas",
+    size: [farAtlasDims.width, farAtlasDims.height, farAtlasDims.depth],
+    format: "r8unorm",
+    dimension: "3d",
+    usage: textureUsage,
+  });
+  device.queue.writeBuffer(fineTable, 0, fineEmptyWords);
+  device.queue.writeBuffer(farCoarseTable, 0, farTableWords);
+  device.queue.writeTexture(
+    { texture: farCoarseAtlas },
+    farAtlasBytes,
+    { bytesPerRow: farAtlasDims.width, rowsPerImage: farAtlasDims.height },
+    { width: farAtlasDims.width, height: farAtlasDims.height, depthOrArrayLayers: farAtlasDims.depth }
+  );
+  // Extended 3-level window format: window[0].w = 1 (fine) | 2 (far) | 4 (coarse) | 8 (3-level) = 15.
+  device.queue.writeBuffer(windowBuffer, 0, new Int32Array([0, 0, 0, 15, 0, 0, 0, 0]));
+  const farRays = [
+    { origin: [0, 0, 0], direction: [1, 0, 0], tMax: 200 },
+    { origin: [0, 0, 0], direction: [-1, 0, 0], tMax: 200 },
+    { origin: [0, 0, 0], direction: [0, 1, 0], tMax: 200 },
+  ];
+  const farOut = await traceBatch(farRays, fineTable, farCoarseTable, fineAtlas, farCoarseAtlas);
+  const farHitKind = farOut.words[0];
+  const farHitT = farOut.floats[1];
+  const farHitNx = farOut.floats[8];
+  const farEscNegX = farOut.words[GI_WORLD_TRACE_HIT_BYTES / 4];
+  const farEscNegXT = farOut.floats[GI_WORLD_TRACE_HIT_BYTES / 4 + 1];
+  const farEscPosY = farOut.words[2 * (GI_WORLD_TRACE_HIT_BYTES / 4)];
+  const farEscPosYT = farOut.floats[2 * (GI_WORLD_TRACE_HIT_BYTES / 4) + 1];
+  assert.equal(farHitKind, GI_WORLD_TRACE_KIND.hit, "L2 far wall at 106 m must hit");
+  assert.ok(Math.abs(farHitT - 106.0) <= 3.0, `L2 far wall hit t=${farHitT} expected ~106.0 m`);
+  assert.ok(farHitNx < -0.9, `L2 far wall hit normal.x=${farHitNx} must face -X`);
+  assert.equal(farEscNegX, GI_WORLD_TRACE_KIND.escape, "open -X L2 ray must Escape at page -11 (-154 m from [0,0,0], +-161 m around page 0 center)");
+  assert.ok(farEscNegXT >= 154.0, `open -X L2 escape t=${farEscNegXT} expected >= 154 m`);
+  assert.equal(farEscPosY, GI_WORLD_TRACE_KIND.escape, "open +Y L2 ray must Escape at +63 m vertical bound");
+  assert.ok(farEscPosYT >= 62.0, `open +Y L2 escape t=${farEscPosYT} expected >= 62 m`);
+  farCoarseTable.destroy();
+  farCoarseAtlas.destroy();
 
   unknownTable.destroy();
   fineTable.destroy(); coarseTable.destroy(); fineAtlas.destroy(); coarseAtlas.destroy();

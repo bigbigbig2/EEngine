@@ -182,7 +182,7 @@ function readCells(s, box) {
     const keys = new Uint32Array(bufs[0]), life = new Uint32Array(bufs[1]);
     const N = keys.length, st = [0, 0, 0, 0];
     let empty = 0, wide = 0;
-    for (let i = 0; i < N; i++) { if (keys[i] === 0) { empty++; continue; } st[(life[i] >> 16) & 3]++; wide += (life[i] >> 19) & 1; }
+    for (let i = 0; i < N; i++) { if (keys[i] < 3) { empty++; continue; } st[(life[i] >> 16) & 3]++; wide += (life[i] >> 19) & 1; }
     const out = { capacity: N, occupancy: +((N - empty) / N).toFixed(4), wide, byState: { new: st[0], pending: st[1], ready: st[2], void: st[3] } };
     // M1: what the owner ran last step, and the decay counters ([12]/[13] queried active cells, [14] tier-1 demand).
     const c = new Uint32Array(bufs[bufs.length - 1]);
@@ -194,7 +194,7 @@ function readCells(s, box) {
     const snorm = (v) => Math.max(-1, ((v << 16) >> 16) / 32767);
     const groups = {};
     for (let i = 0; i < N; i++) {
-      if (keys[i] === 0) continue;
+      if (keys[i] < 3) continue;
       const x = gf[i * 4], y = gf[i * 4 + 1], z = gf[i * 4 + 2];
       if (x < box[0] || y < box[1] || z < box[2] || x > box[3] || y > box[4] || z > box[5]) continue;
       const w = gu[i * 4 + 3];
@@ -343,7 +343,7 @@ export const CHECKS = {
         const f16 = (h) => { const e = (h >> 10) & 31, m = h & 1023; return e === 0 ? m * 2 ** -24 : e === 31 ? NaN : (1 + m / 1024) * 2 ** (e - 15); };
         let n = 0, sum = 0, hist = 0;
         for (let i = 0; i < N; i++) {
-          if (keys[i] === 0 || ((life[i] >> 16) & 3) !== 2) continue;
+          if (keys[i] < 3 || ((life[i] >> 16) & 3) !== 2) continue;
           const w0 = ind[i * iw], w1 = ind[i * iw + 1];
           const v = 0.2126 * f16(w0 & 0xffff) + 0.7152 * f16(w0 >>> 16) + 0.0722 * f16(w1 & 0xffff);
           if (!Number.isFinite(v)) continue;
@@ -532,7 +532,7 @@ export const CHECKS = {
       const L = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
       const out = [];
       for (let i = 0; i < N; i++) {
-        if (keys[i] === 0 || ((life[i] >> 16) & 3) !== 2) continue;
+        if (keys[i] < 3 || ((life[i] >> 16) & 3) !== 2) continue;
         const w = gu[i * 4 + 3];
         let ex = snorm(w & 0xffff), ey = snorm(w >>> 16), nz = 1 - Math.abs(ex) - Math.abs(ey);
         const t = Math.max(-nz, 0); ex += ex >= 0 ? -t : t; ey += ey >= 0 ? -t : t;

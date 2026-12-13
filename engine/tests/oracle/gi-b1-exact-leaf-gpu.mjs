@@ -75,9 +75,9 @@ function batch(generation) {
   return data;
 }
 
-function shader() {
+function shader(bankCount = 4) {
   return /* wgsl */ `
-${giExactLeafWgsl(0, 0)}
+${giExactLeafWgsl(0, 0, false, bankCount)}
 ${giAssetDistanceWgsl(0, 7)}
 @group(0) @binding(5) var<storage, read> requests: array<GiLeafRequest>;
 @group(0) @binding(6) var<storage, read_write> results: array<u32>;
@@ -158,7 +158,7 @@ export async function runGiB1ExactLeafGpu(device) {
     assert.equal(lease.segments.length, 1);
     assert.equal(lease.queryPrimitiveCount, 2);
     assert.equal(cut.clusters.length, 1);
-    const module = device.createShaderModule({ code: shader() });
+    const module = device.createShaderModule({ code: shader(lease.banks.length) });
     const compilation = await module.getCompilationInfo();
     assert.deepEqual(compilation.messages.filter((message) => message.type === "error").map((message) => message.message), []);
     const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } });
@@ -178,10 +178,16 @@ export async function runGiB1ExactLeafGpu(device) {
       device.queue.writeBuffer(pages, pageOffset, decoded);
       pageOffset += decoded.byteLength;
     }
-    const resources = [...lease.banks, lease.segments[0].metadata, requests, results, indexBuffer, pages];
     const group = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
-      entries: resources.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      entries: [
+        ...lease.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
+        { binding: 4, resource: { buffer: lease.segments[0].metadata } },
+        { binding: 5, resource: { buffer: requests } },
+        { binding: 6, resource: { buffer: results } },
+        { binding: 7, resource: { buffer: indexBuffer } },
+        { binding: 8, resource: { buffer: pages } },
+      ],
     });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();

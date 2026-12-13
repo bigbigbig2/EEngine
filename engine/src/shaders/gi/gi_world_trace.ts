@@ -4,11 +4,19 @@ import {
   GI_WORLD_SDF_ATLAS_GRID,
   GI_WORLD_SDF_ATLAS_HEIGHT,
   GI_WORLD_SDF_ATLAS_WIDTH,
+  GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS,
   GI_WORLD_SDF_COARSE_VOXEL,
+  GI_WORLD_SDF_FAR_TABLE_DIM_XZ,
+  GI_WORLD_SDF_FAR_TABLE_DIM_Y,
+  GI_WORLD_SDF_FAR_VOXEL,
   GI_WORLD_SDF_FINE_VOXEL,
   GI_WORLD_SDF_PAGE_EMPTY,
+  GI_WORLD_SDF_PAGE_PARTIAL_BIT,
+  GI_WORLD_SDF_PAGE_PROXY_BIT,
+  GI_WORLD_SDF_PAGE_SLOT_MASK,
   GI_WORLD_SDF_PAGE_UNKNOWN,
   GI_WORLD_SDF_TABLE_DIM,
+  GI_WORLD_SDF_TABLE_SLOTS,
   GI_WORLD_SDF_TILE_BRIXELS,
   GI_WORLD_SDF_TILE_SPAN,
 } from "./gi_world_sdf.js";
@@ -34,15 +42,19 @@ import {
 
 const FINE_VOXEL = GI_WORLD_SDF_FINE_VOXEL;
 const COARSE_VOXEL = GI_WORLD_SDF_COARSE_VOXEL;
+const FAR_VOXEL = GI_WORLD_SDF_FAR_VOXEL;
 const FINE_PAGE_SPAN = FINE_VOXEL * GI_WORLD_SDF_TILE_SPAN;
 const COARSE_PAGE_SPAN = COARSE_VOXEL * GI_WORLD_SDF_TILE_SPAN;
+const FAR_PAGE_SPAN = FAR_VOXEL * GI_WORLD_SDF_TILE_SPAN;
 const FINE_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2) * FINE_PAGE_SPAN;
 const COARSE_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2) * COARSE_PAGE_SPAN;
+const FAR_RADIUS = (GI_WORLD_SDF_FAR_TABLE_DIM_XZ / 2) * FAR_PAGE_SPAN;
 /** Radius around the reference camera that the fine cascade always covers, whatever page the camera sits in
  * (one page short of FINE_RADIUS, 7.35 m). The surface cache's "fine zone" (ray bias, sun-VSM gate) derives from it. */
 export const GI_WORLD_TRACE_FINE_GUARANTEED_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2 - 1) * FINE_PAGE_SPAN;
+export const GI_WORLD_TRACE_FAR_RADIUS = FAR_RADIUS;
 
-export const GI_WORLD_TRACE_S_MAX = 48;
+export const GI_WORLD_TRACE_S_MAX = 112;
 export const GI_WORLD_TRACE_WORKGROUP = 32;
 export const GI_WORLD_TRACE_RAY_BYTES = 32;
 export const GI_WORLD_TRACE_HIT_BYTES = 48;
@@ -60,13 +72,23 @@ const GI_WORLD_TRACE_TILE_SPAN: f32 = ${GI_WORLD_SDF_TILE_SPAN}.0;
 const GI_WORLD_TRACE_BAND_VOXELS: f32 = ${MESH_SDF_BAND_BRIXELS_V1}.0;
 const GI_WORLD_TRACE_FINE_VOXEL: f32 = ${FINE_VOXEL};
 const GI_WORLD_TRACE_COARSE_VOXEL: f32 = ${COARSE_VOXEL};
+const GI_WORLD_TRACE_FAR_VOXEL: f32 = ${FAR_VOXEL};
 const GI_WORLD_TRACE_FINE_SPAN: f32 = GI_WORLD_TRACE_TILE_SPAN * GI_WORLD_TRACE_FINE_VOXEL;
 const GI_WORLD_TRACE_COARSE_SPAN: f32 = GI_WORLD_TRACE_TILE_SPAN * GI_WORLD_TRACE_COARSE_VOXEL;
+const GI_WORLD_TRACE_FAR_SPAN: f32 = GI_WORLD_TRACE_TILE_SPAN * GI_WORLD_TRACE_FAR_VOXEL;
 const GI_WORLD_TRACE_FINE_RADIUS: f32 = ${FINE_RADIUS};
 const GI_WORLD_TRACE_COARSE_RADIUS: f32 = ${COARSE_RADIUS};
+const GI_WORLD_TRACE_FAR_RADIUS: f32 = ${FAR_RADIUS};
+const GI_WORLD_TRACE_FAR_DIM_XZ: i32 = ${GI_WORLD_SDF_FAR_TABLE_DIM_XZ};
+const GI_WORLD_TRACE_FAR_DIM_Y: i32 = ${GI_WORLD_SDF_FAR_TABLE_DIM_Y};
+const GI_WORLD_TRACE_COARSE_SLOTS: u32 = ${GI_WORLD_SDF_TABLE_SLOTS}u;
+const GI_WORLD_TRACE_COARSE_PLUS_FAR_SLOTS: u32 = ${GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u;
 const GI_WORLD_TRACE_PAGE_UNKNOWN: u32 = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
 const GI_WORLD_TRACE_PAGE_EMPTY: u32 = ${GI_WORLD_SDF_PAGE_EMPTY}u;
-const GI_WORLD_ATLAS_INV: vec3f = vec3f(
+const GI_WORLD_TRACE_PAGE_SLOT_MASK: u32 = ${GI_WORLD_SDF_PAGE_SLOT_MASK}u;
+const GI_WORLD_TRACE_PAGE_PROXY_BIT: u32 = ${GI_WORLD_SDF_PAGE_PROXY_BIT}u;
+const GI_WORLD_TRACE_PAGE_PARTIAL_BIT: u32 = ${GI_WORLD_SDF_PAGE_PARTIAL_BIT}u;
+const GI_WORLD_FINE_ATLAS_INV: vec3f = vec3f(
   ${1 / GI_WORLD_SDF_ATLAS_WIDTH},
   ${1 / GI_WORLD_SDF_ATLAS_HEIGHT},
   ${1 / GI_WORLD_SDF_ATLAS_DEPTH}
@@ -90,7 +112,11 @@ struct GiWorldHit {
 @group(0) @binding(1) var<storage, read> gi_world_coarse_table: array<u32>;
 @group(0) @binding(2) var gi_world_fine_atlas: texture_3d<f32>;
 @group(0) @binding(3) var gi_world_coarse_atlas: texture_3d<f32>;
-// Active ring-window page origins: [0] = (fineOrigin.xyz, fineValid), [1] = (coarseOrigin.xyz, coarseValid).
+// Active ring-window page origins:
+// - legacy 2-level mode ((window[0].w & 8) == 0): [0] = (fineOrigin.xyz, fineValid), [1] = (coarseOrigin.xyz, coarseValid)
+// - 3-level L0/L1/L2 mode ((window[0].w & 8) != 0):
+//     window[0].xyz = fineOrigin, window[0].w = (fineValid?1:0) | (farValid?2:0) | (coarseValid?4:0) | 8 | ((farOriginY & 0xffff) << 16)
+//     window[1].xyz = coarseOrigin, window[1].w = (farOriginX & 0xffff) | ((farOriginZ & 0xffff) << 16)
 @group(0) @binding(4) var<uniform> gi_world_window: array<vec4i, 2>;
 @group(0) @binding(7) var gi_world_sdf_sampler: sampler;
 
@@ -107,7 +133,44 @@ fn gi_world_trace_ring_slot(coord: vec3i, dim: i32) -> u32 {
   return u32((w.z * dim + w.y) * dim + w.x);
 }
 
-/** Texel origin of ring slot \`slot\`'s 8x8x8 brick in the 256x256x96 r8unorm 3D atlas. */
+fn gi_world_trace_far_ring_slot(coord: vec3i) -> u32 {
+  let wx = gi_world_trace_wrap(coord.x, GI_WORLD_TRACE_FAR_DIM_XZ);
+  let wy = gi_world_trace_wrap(coord.y, GI_WORLD_TRACE_FAR_DIM_Y);
+  let wz = gi_world_trace_wrap(coord.z, GI_WORLD_TRACE_FAR_DIM_XZ);
+  return u32((wz * GI_WORLD_TRACE_FAR_DIM_Y + wy) * GI_WORLD_TRACE_FAR_DIM_XZ + wx);
+}
+
+fn gi_world_trace_fine_valid() -> bool {
+  let w0 = u32(gi_world_window[0].w);
+  return select(gi_world_window[0].w != 0, (w0 & 1u) != 0u, (w0 & 8u) != 0u);
+}
+
+fn gi_world_trace_coarse_valid() -> bool {
+  let w0 = u32(gi_world_window[0].w);
+  return select(gi_world_window[1].w != 0, (w0 & 4u) != 0u, (w0 & 8u) != 0u);
+}
+
+fn gi_world_trace_has_far() -> bool {
+  let w0 = u32(gi_world_window[0].w);
+  return (w0 & 8u) != 0u &&
+    (w0 & 2u) != 0u &&
+    arrayLength(&gi_world_coarse_table) >= GI_WORLD_TRACE_COARSE_PLUS_FAR_SLOTS;
+}
+
+fn gi_world_trace_far_origin() -> vec3i {
+  let w0 = u32(gi_world_window[0].w);
+  let w1 = u32(gi_world_window[1].w);
+  let fx = i32(w1 << 16u) >> 16;
+  let fy = i32(w0) >> 16;
+  let fz = i32(w1) >> 16;
+  return vec3i(fx, fy, fz);
+}
+
+fn gi_world_trace_coarse_atlas_inv() -> vec3f {
+  return vec3f(1.0) / vec3f(textureDimensions(gi_world_coarse_atlas));
+}
+
+/** Texel origin of ring slot \`slot\`'s 8x8x8 brick in the 256x256xZ r8unorm 3D atlas. */
 fn gi_world_trace_atlas_origin(slot: u32) -> vec3f {
   let perLayer = GI_WORLD_TRACE_ATLAS_GRID * GI_WORLD_TRACE_ATLAS_GRID;
   let layer = slot / perLayer;
@@ -122,31 +185,78 @@ fn gi_world_trace_atlas_origin(slot: u32) -> vec3f {
 /** Single-tap hardware-trilinear in-brick SDF distance (inTile in [0..7] -> uvw in [0.5..7.5],
  * zero cross-brick bleed, matching Brixelizer FfxBrixelizerSampleBrixelDistance). */
 fn gi_world_trace_sample_brick(brickOrigin: vec3f, inTile: vec3f, voxel: f32, fine: bool) -> f32 {
-  let uvw = (brickOrigin + clamp(inTile, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN)) + vec3f(0.5)) * GI_WORLD_ATLAS_INV;
+  let texelPos = brickOrigin + clamp(inTile, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN)) + vec3f(0.5);
   var raw: f32;
   if fine {
-    raw = textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, uvw, 0.0).x;
+    raw = textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, texelPos * GI_WORLD_FINE_ATLAS_INV, 0.0).x;
   } else {
-    raw = textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, uvw, 0.0).x;
+    raw = textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, texelPos * gi_world_trace_coarse_atlas_inv(), 0.0).x;
   }
   return raw * (GI_WORLD_TRACE_BAND_VOXELS * voxel);
 }
 
-/** World-space hardware-trilinear sample at \`worldPos\`.
- * Returns \`-1.0\` on UNKNOWN / out-of-window, \`bandWorld\` on proven-EMPTY bricks. */
-fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
-  let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
-  let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
-  let page = vec3i(floor(worldPos / span));
-  let win = select(gi_world_window[1], gi_world_window[0], fine);
-  let half = GI_WORLD_TRACE_TABLE_DIM / 2;
-  let delta = page - win.xyz;
-  if win.w == 0 || any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
-    return -1.0;
+/** Looks up toroidal page table entry with zero 3D texture reads:
+ * returns:
+ *   - slot (< PAGE_EMPTY): resident occupied brick (with optional PROXY_BIT / PARTIAL_BIT)
+ *   - PAGE_EMPTY (0xfffffffe): proven-empty air brick
+ *   - PAGE_UNKNOWN (0xffffffff): uncomposed / overflow UNKNOWN brick (Anchor A3)
+ *   - 0xfffffffdu: outside active toroidal window (valid window) */
+const GI_WORLD_TRACE_OUT_OF_WINDOW: u32 = 0xfffffffdu;
+
+fn gi_world_trace_lookup_page_level(page: vec3i, level: u32) -> u32 {
+  if level == 0u {
+    if !gi_world_trace_fine_valid() {
+      return GI_WORLD_TRACE_PAGE_UNKNOWN;
+    }
+    let half = GI_WORLD_TRACE_TABLE_DIM / 2;
+    let delta = page - gi_world_window[0].xyz;
+    if any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
+      return GI_WORLD_TRACE_OUT_OF_WINDOW;
+    }
+    return gi_world_fine_table[gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM)];
   }
-  let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
-  let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
-  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN {
+  if level == 1u {
+    if !gi_world_trace_coarse_valid() {
+      return GI_WORLD_TRACE_PAGE_UNKNOWN;
+    }
+    let half = GI_WORLD_TRACE_TABLE_DIM / 2;
+    let delta = page - gi_world_window[1].xyz;
+    if any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
+      return GI_WORLD_TRACE_OUT_OF_WINDOW;
+    }
+    return gi_world_coarse_table[gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM)];
+  }
+  if !gi_world_trace_has_far() {
+    return GI_WORLD_TRACE_OUT_OF_WINDOW;
+  }
+  let halfXZ = GI_WORLD_TRACE_FAR_DIM_XZ / 2;
+  let halfY = GI_WORLD_TRACE_FAR_DIM_Y / 2;
+  let delta = page - gi_world_trace_far_origin();
+  let minBound = vec3i(-halfXZ, -halfY, -halfXZ);
+  let maxBound = vec3i(
+    GI_WORLD_TRACE_FAR_DIM_XZ - 1 - halfXZ,
+    GI_WORLD_TRACE_FAR_DIM_Y - 1 - halfY,
+    GI_WORLD_TRACE_FAR_DIM_XZ - 1 - halfXZ
+  );
+  if any(delta < minBound) || any(delta > maxBound) {
+    return GI_WORLD_TRACE_OUT_OF_WINDOW;
+  }
+  return gi_world_coarse_table[GI_WORLD_TRACE_COARSE_SLOTS + gi_world_trace_far_ring_slot(page)];
+}
+
+fn gi_world_trace_lookup_page(page: vec3i, fine: bool) -> u32 {
+  return gi_world_trace_lookup_page_level(page, select(1u, 0u, fine));
+}
+
+/** World-space hardware-trilinear sample at \`worldPos\` on cascade \`level\` (0=L0, 1=L1, 2=L2).
+ * Returns \`-1.0\` on UNKNOWN / out-of-window, \`bandWorld\` on proven-EMPTY bricks. */
+fn gi_world_trace_sample_level(worldPos: vec3f, level: u32) -> f32 {
+  let fine = level == 0u;
+  let voxel = select(select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine), GI_WORLD_TRACE_FAR_VOXEL, level == 2u);
+  let span = select(select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine), GI_WORLD_TRACE_FAR_SPAN, level == 2u);
+  let page = vec3i(floor(worldPos / span));
+  let entry = gi_world_trace_lookup_page_level(page, level);
+  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN || entry == GI_WORLD_TRACE_OUT_OF_WINDOW {
     return -1.0;
   }
   if entry == GI_WORLD_TRACE_PAGE_EMPTY {
@@ -154,29 +264,11 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
   }
   let pageOrigin = vec3f(page) * span;
   let inTile = (worldPos - pageOrigin) / voxel;
-  return gi_world_trace_sample_brick(gi_world_trace_atlas_origin(entry), inTile, voxel, fine);
+  return gi_world_trace_sample_brick(gi_world_trace_atlas_origin(entry & GI_WORLD_TRACE_PAGE_SLOT_MASK), inTile, voxel, fine);
 }
 
-/** Looks up toroidal page table entry with zero 3D texture reads:
- * returns:
- *   - slot (< PAGE_EMPTY): resident occupied brick
- *   - PAGE_EMPTY (0xfffffffe): proven-empty air brick
- *   - PAGE_UNKNOWN (0xffffffff): uncomposed / overflow UNKNOWN brick (Anchor A3)
- *   - 0xfffffffdu: outside active toroidal window (valid window) */
-const GI_WORLD_TRACE_OUT_OF_WINDOW: u32 = 0xfffffffdu;
-
-fn gi_world_trace_lookup_page(page: vec3i, fine: bool) -> u32 {
-  let win = select(gi_world_window[1], gi_world_window[0], fine);
-  if win.w == 0 {
-    return GI_WORLD_TRACE_PAGE_UNKNOWN;
-  }
-  let half = GI_WORLD_TRACE_TABLE_DIM / 2;
-  let delta = page - win.xyz;
-  if any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
-    return GI_WORLD_TRACE_OUT_OF_WINDOW;
-  }
-  let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
-  return select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
+fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
+  return gi_world_trace_sample_level(worldPos, select(1u, 0u, fine));
 }
 
 /** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit brick \`[pageOrigin, pageOrigin + span]\`. */
@@ -224,10 +316,11 @@ fn gi_world_trace_normal_in_brick(
   let k1 = vec3f(-1.0, -1.0, 1.0);
   let k2 = vec3f(-1.0, 1.0, -1.0);
   let k3 = vec3f(1.0, 1.0, 1.0);
-  let u0 = (base + c + k0 * e) * GI_WORLD_ATLAS_INV;
-  let u1 = (base + c + k1 * e) * GI_WORLD_ATLAS_INV;
-  let u2 = (base + c + k2 * e) * GI_WORLD_ATLAS_INV;
-  let u3 = (base + c + k3 * e) * GI_WORLD_ATLAS_INV;
+  let atlasInv = select(gi_world_trace_coarse_atlas_inv(), GI_WORLD_FINE_ATLAS_INV, fine);
+  let u0 = (base + c + k0 * e) * atlasInv;
+  let u1 = (base + c + k1 * e) * atlasInv;
+  let u2 = (base + c + k2 * e) * atlasInv;
+  let u3 = (base + c + k3 * e) * atlasInv;
   var gradient: vec3f;
   if fine {
     gradient =
@@ -285,8 +378,9 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     select(0.0, 1.0, direction.z >= 0.0)
   );
 
+  let maxLevel = select(1u, 2u, gi_world_trace_has_far());
   var t = 0.0;
-  var fine = true;
+  var level = 0u;
   var steps = 0u;
   loop {
     if steps >= GI_WORLD_TRACE_S_MAX || t >= tMax {
@@ -295,10 +389,13 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
       hit.steps = steps;
       return hit;
     }
-    let radius = select(GI_WORLD_TRACE_COARSE_RADIUS, min(GI_WORLD_TRACE_COARSE_RADIUS, fineMaxT), fine);
+    let fine = level == 0u;
+    let far = level == 2u;
+    let fineLimit = min(GI_WORLD_TRACE_COARSE_RADIUS, fineMaxT);
+    let radius = select(select(GI_WORLD_TRACE_COARSE_RADIUS, fineLimit, fine), GI_WORLD_TRACE_FAR_RADIUS, far);
     if t >= radius {
-      if fine {
-        fine = false;
+      if level < maxLevel {
+        level++;
         continue;
       }
       hit.kind = ${GI_WORLD_TRACE_KIND.escape}u;
@@ -307,13 +404,13 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
       return hit;
     }
     let worldPos = origin + direction * t;
-    let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
-    let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
+    let voxel = select(select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine), GI_WORLD_TRACE_FAR_VOXEL, far);
+    let span = select(select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine), GI_WORLD_TRACE_FAR_SPAN, far);
     var page = vec3i(floor(worldPos / span));
-    let entry = gi_world_trace_lookup_page(page, fine);
+    let entry = gi_world_trace_lookup_page_level(page, level);
 
     if entry == GI_WORLD_TRACE_PAGE_EMPTY {
-      // Zero-texture-read Amanatides-Woo 3D per-brick DDA across L1/L2 page table.
+      // Zero-texture-read Amanatides-Woo 3D per-brick DDA across L0/L1/L2 page table.
       let tLimit = min(tMax, radius);
       let tDelta = vec3f(
         select(1.0e30, abs(span * invDir.x), hasX),
@@ -345,7 +442,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         if tExit >= tLimit || steps >= GI_WORLD_TRACE_S_MAX {
           break;
         }
-        if gi_world_trace_lookup_page(page, fine) != GI_WORLD_TRACE_PAGE_EMPTY {
+        if gi_world_trace_lookup_page_level(page, level) != GI_WORLD_TRACE_PAGE_EMPTY {
           break;
         }
       }
@@ -354,8 +451,8 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
     }
 
     if entry == GI_WORLD_TRACE_OUT_OF_WINDOW {
-      if fine {
-        fine = false;
+      if level < maxLevel {
+        level++;
         continue;
       }
       hit.kind = select(${GI_WORLD_TRACE_KIND.unknown}u, ${GI_WORLD_TRACE_KIND.escape}u, steps > 0u);
@@ -366,8 +463,8 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
 
     if entry == GI_WORLD_TRACE_PAGE_UNKNOWN {
       steps++;
-      if fine {
-        fine = false;
+      if level < maxLevel {
+        level++;
         continue;
       }
       hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
@@ -378,11 +475,13 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
 
     // Occupied brick: Brixelizer-style tight in-brick hardware-trilinear sphere-trace
     // (zero repeated page-table lookups while marching inside the same 8x8x8 brick).
+    let partialBrick = (entry & GI_WORLD_TRACE_PAGE_PARTIAL_BIT) != 0u;
+    let proxyBrick = (entry & GI_WORLD_TRACE_PAGE_PROXY_BIT) != 0u;
     let pageOrigin = vec3f(page) * span;
-    let brickOrigin = gi_world_trace_atlas_origin(entry);
+    let brickOrigin = gi_world_trace_atlas_origin(entry & GI_WORLD_TRACE_PAGE_SLOT_MASK);
     let invVoxel = 1.0 / voxel;
     // Fine (0.10 m): 0.60*voxel (0.06 m) waterproofs 0.10-0.20 m thin slabs against Jensen floor.
-    // Coarse (0.50 m): 0.50*voxel (0.25 m) waterproofs 0.36 m enclosed room slabs against sky tunneling.
+    // Coarse (0.50 m) & Far (2.00 m): 0.50*voxel waterproofs enclosed room/building slabs against sky tunneling.
     let hitEps = select(0.50 * voxel, 0.60 * voxel, fine);
     let grazeMin = select(0.36 * voxel, 0.45 * voxel, fine);
     let brickExitT = min(min(tMax, radius), t + gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span));
@@ -417,7 +516,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
           if all(probeInTile >= vec3f(0.0)) && all(probeInTile <= vec3f(GI_WORLD_TRACE_TILE_SPAN)) {
             dAhead = gi_world_trace_sample_brick(brickOrigin, probeInTile, voxel, fine);
           } else if nearOriginEscape {
-            dAhead = gi_world_trace_sample(p + (direction * invSpeed) * probeWorld, fine);
+            dAhead = gi_world_trace_sample_level(p + (direction * invSpeed) * probeWorld, level);
           }
           let minIncrease = select(0.02 * voxel, max(0.001 * voxel, 0.02 * probeWorld), nearOriginEscape);
           if dAhead > distance + minIncrease {
@@ -433,6 +532,7 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         hit.t = localT;
         hit.steps = steps;
         hit.fine_level = select(0u, 1u, fine);
+        hit.reserved3 = f32(select(0u, 1u, proxyBrick) | select(0u, 2u, partialBrick) | select(0u, 4u, far));
         if computeNormal {
           let raw0 = distance / (GI_WORLD_TRACE_BAND_VOXELS * voxel);
           hit.normal = gi_world_trace_normal_in_brick(brickOrigin, inTile, raw0, localT, voxel, direction, fine);
@@ -451,6 +551,16 @@ fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32
         exitedBrick = true;
         break;
       }
+    }
+    if exitedBrick && partialBrick {
+      if level < maxLevel {
+        level++;
+        continue;
+      }
+      hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
+      hit.t = localT;
+      hit.steps = steps;
+      return hit;
     }
     t = select(localT, max(localT, brickExitT + (1.0e-3 * voxel) * invSpeed), exitedBrick);
   }
@@ -486,7 +596,8 @@ fn gi_world_hit_facing_normal(hit: GiWorldHit, direction: vec3f) -> vec3f {
  * lighting-parity's cache). Projecting along a normal that faces away from the ray pushes the point off
  * the surface instead, hence the facing normal. */
 fn gi_world_hit_surface(hit: GiWorldHit, direction: vec3f) -> vec3f {
-  return hit.position - gi_world_hit_facing_normal(hit, direction) * min(hit.standoff, 0.30);
+  let maxStandoff = select(0.30, 1.25, (u32(hit.reserved3 + 0.5) & 4u) != 0u);
+  return hit.position - gi_world_hit_facing_normal(hit, direction) * min(hit.standoff, maxStandoff);
 }
 
 /** SurfaceCache key point for an SDF hit (R4a): xyz = point on the surface, w = 1 when a cell may be created
@@ -498,6 +609,9 @@ fn gi_world_hit_cache_point(hit: GiWorldHit, direction: vec3f) -> vec4f {
   let n = gi_world_hit_facing_normal(hit, direction);
   if hit.fine_level == 1u {
     return vec4f(hit.position - n * min(hit.standoff, 0.30), 1.0);
+  }
+  if (u32(hit.reserved3 + 0.5) & 4u) != 0u {
+    return vec4f(hit.position - n * min(hit.standoff, 1.25), 2.0);
   }
   var p = hit.position;
   let band = GI_WORLD_TRACE_BAND_VOXELS * GI_WORLD_TRACE_FINE_VOXEL;

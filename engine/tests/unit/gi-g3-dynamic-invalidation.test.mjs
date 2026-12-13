@@ -2,18 +2,49 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   GI_CACHE_INFLUENCE_RADIUS_M,
+  GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
   GI_DIRTY_BOX_KIND_MATERIAL,
+  GI_DIRTY_BOX_KIND_SKY,
   GI_DIRTY_BOX_KIND_TRANSFORM,
-  GI_DIRTY_BOX_LIMIT,
+  GI_DIRTY_EVENT_LOCAL_LIGHT,
+  GI_DIRTY_EVENT_MATERIAL,
+  GI_DIRTY_EVENT_SKY,
+  GI_DIRTY_EVENT_TRANSFORM,
+  GI_DIRTY_PAGE_SPAN_M,
   GI_DYNAMIC_PATCH_THRESHOLD,
   GI_DYNAMIC_WINDOW_SERIALS,
   GiDynamicClassifier,
-  giMergeDirtyBoxes,
+  giDirtyBoxEventMask,
+  giDirtyPageBucket,
   giPackDirtyBoxes,
 } from "../../.test-dist/render/gi/GiDynamicClassifier.js";
 import { GiChangeSources } from "../../.test-dist/render/gi/GiChangeSources.js";
+import { GI_LIGHT_TYPE_POINT, giDiffLightSnapshots } from "../../.test-dist/render/gi/GiLightGrid.js";
+import { giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_DIRTY_DEBT_BIT } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 
-test("G3a GiDynamicClassifier: single rigid move emits 1 local box without dynamic promotion", () => {
+function boxContainsBox(outer, inner, eps = 1e-5) {
+  return (
+    outer.min[0] <= inner.min[0] + eps &&
+    outer.min[1] <= inner.min[1] + eps &&
+    outer.min[2] <= inner.min[2] + eps &&
+    outer.max[0] >= inner.max[0] - eps &&
+    outer.max[1] >= inner.max[1] - eps &&
+    outer.max[2] >= inner.max[2] - eps
+  );
+}
+
+function pointInsideBox(p, box) {
+  return (
+    p[0] >= box.min[0] &&
+    p[0] <= box.max[0] &&
+    p[1] >= box.min[1] &&
+    p[1] <= box.max[1] &&
+    p[2] >= box.min[2] &&
+    p[2] <= box.max[2]
+  );
+}
+
+test("C2 / G3a GiDynamicClassifier: rigid move emits disjoint old and new AABBs without wiping the intermediate corridor", () => {
   const clf = new GiDynamicClassifier();
   const res = clf.observe(10, {
     kind: "ok",
@@ -24,16 +55,23 @@ test("G3a GiDynamicClassifier: single rigid move emits 1 local box without dynam
       physicalSlot: 7,
       kind: "transform",
       oldWorldAabb: [0, 0, 0, 1, 1, 1],
-      newWorldAabb: [2, 0, 0, 3, 1, 1],
+      newWorldAabb: [20, 0, 0, 21, 1, 1],
     }],
   });
   assert.equal(res.requiresFullClear, false);
   assert.equal(res.needsInPlaceRefresh, true);
-  assert.equal(res.dirtyBoxes.length, 1);
+  assert.equal(res.dirtyBoxes.length, 2, "disjoint rigid move must emit separate old and new AABBs");
   assert.deepEqual(res.dirtyBoxes[0].min, [0, 0, 0]);
-  assert.deepEqual(res.dirtyBoxes[0].max, [3, 1, 1]);
-  assert.equal(res.dirtyBoxes[0].kind, GI_DIRTY_BOX_KIND_TRANSFORM);
-  assert.equal(res.dirtyBoxes[0].influenceRadius, GI_CACHE_INFLUENCE_RADIUS_M);
+  assert.deepEqual(res.dirtyBoxes[0].max, [1, 1, 1]);
+  assert.deepEqual(res.dirtyBoxes[1].min, [20, 0, 0]);
+  assert.deepEqual(res.dirtyBoxes[1].max, [21, 1, 1]);
+  for (const b of res.dirtyBoxes) {
+    assert.equal(b.kind, GI_DIRTY_BOX_KIND_TRANSFORM);
+    assert.equal(giDirtyBoxEventMask(b), GI_DIRTY_EVENT_TRANSFORM);
+    assert.equal(b.influenceRadius, GI_CACHE_INFLUENCE_RADIUS_M);
+    // Mid-corridor stationary point [10, 0.5, 0.5] must NOT be deleted!
+    assert.equal(pointInsideBox([10, 0.5, 0.5], b), false);
+  }
   assert.equal(clf.isDynamic(7), false);
   assert.equal(res.dynamicCount, 0);
 });
@@ -58,7 +96,7 @@ test("G3a GiDynamicClassifier: continuous motion promotes at N_dyn, silences chu
     if (s === GI_DYNAMIC_PATCH_THRESHOLD) {
       assert.equal(clf.isDynamic(42), true);
       assert.equal(res.maskDirty, true);
-      assert.equal(res.dirtyBoxes.length, 1, "promotion emits 1 removal box");
+      assert.equal(res.dirtyBoxes.length, 2, "promotion emits separate old and new removal boxes");
     } else if (s > GI_DYNAMIC_PATCH_THRESHOLD) {
       assert.equal(clf.isDynamic(42), true);
       assert.equal(res.maskDirty, false);
@@ -69,13 +107,11 @@ test("G3a GiDynamicClassifier: continuous motion promotes at N_dyn, silences chu
   assert.equal(clf.promotions, 1);
   assert.equal(clf.demotions, 0);
 
-  // Stop moving for W - 1 serials: still dynamic.
   for (let s = 121; s < 120 + GI_DYNAMIC_WINDOW_SERIALS; s++) {
     const res = clf.observe(s, { kind: "ok", fromRevision: 121, toRevision: 121, entries: [] });
     assert.equal(clf.isDynamic(42), true);
     assert.equal(res.dirtyBoxes.length, 0);
   }
-  // At serial 120 + W: demotes back to static and emits 1 restore box.
   const restore = clf.observe(120 + GI_DYNAMIC_WINDOW_SERIALS, { kind: "ok", fromRevision: 121, toRevision: 121, entries: [] });
   assert.equal(clf.isDynamic(42), false);
   assert.equal(restore.maskDirty, true);
@@ -83,7 +119,7 @@ test("G3a GiDynamicClassifier: continuous motion promotes at N_dyn, silences chu
   assert.equal(clf.demotions, 1);
 });
 
-test("G3a GiDynamicClassifier: material patch emits MATERIAL box; structural/overflow forces full clear", () => {
+test("G3a GiDynamicClassifier: material patch emits single MATERIAL box when AABB is unchanged; structural/overflow forces full clear", () => {
   const clf = new GiDynamicClassifier();
   const mat = clf.observe(5, {
     kind: "ok",
@@ -100,6 +136,7 @@ test("G3a GiDynamicClassifier: material patch emits MATERIAL box; structural/ove
   assert.equal(mat.requiresFullClear, false);
   assert.equal(mat.dirtyBoxes.length, 1);
   assert.equal(mat.dirtyBoxes[0].kind, GI_DIRTY_BOX_KIND_MATERIAL);
+  assert.equal(giDirtyBoxEventMask(mat.dirtyBoxes[0]), GI_DIRTY_EVENT_MATERIAL);
 
   const structural = clf.observe(6, {
     kind: "ok",
@@ -113,57 +150,162 @@ test("G3a GiDynamicClassifier: material patch emits MATERIAL box; structural/ove
   assert.equal(overflow.requiresFullClear, true);
 });
 
-test("G3a giMergeDirtyBoxes & giPackDirtyBoxes enforce N_box=64 bound and preserve containment", () => {
-  const raw = [];
-  for (let i = 0; i < 150; i++) {
-    raw.push({
-      min: [i * 0.5, 0, 0],
-      max: [i * 0.5 + 0.4, 1, 1],
-      kind: i % 5 === 0 ? GI_DIRTY_BOX_KIND_MATERIAL : GI_DIRTY_BOX_KIND_TRANSFORM,
-      influenceRadius: GI_CACHE_INFLUENCE_RADIUS_M,
+test("C3 spatial-page dirty bitmask: 48+48, 64+64, and 256+256 (512-box pressure) preserve 100% exact coverage without 64-box truncation or corridor merges", () => {
+  for (const perKind of [48, 64, 256]) {
+    const clf = new GiDynamicClassifier();
+    const cs = new GiChangeSources();
+    const baseState = {
+      sunDirection: [0, 1, 0],
+      sunIrradiance: [1, 1, 1],
+      environmentEpoch: 1,
+      physical: false,
+      lightEpoch: 1,
+      materialIdentity: 1,
+      materialRevision: 1,
+      contentRevision: 1,
+      leaseSerial: 1,
+    };
+    cs.observe(baseState);
+
+    const geomEntries = Array.from({ length: perKind }, (_, i) => ({
+      revision: 2,
+      physicalSlot: i + 1,
+      kind: i % 4 === 0 ? "material" : "transform",
+      oldWorldAabb: [i * 12, 0, 0, i * 12 + 1, 1, 1],
+      newWorldAabb: [i * 12, 0, 0, i * 12 + 1, 1, 1],
+    }));
+    const gStep = clf.observe(2, { kind: "ok", fromRevision: 1, toRevision: 2, entries: geomEntries });
+    assert.equal(gStep.requiresFullClear, false);
+    assert.equal(gStep.dirtyBoxes.length, perKind);
+
+    const prevLights = Array.from({ length: perKind }, (_, i) => ({
+      id: 1000 + i,
+      type: GI_LIGHT_TYPE_POINT,
+      posOrDir: [i * 12, 2, 20],
+      colorIntensity: [5, 5, 5],
+      range: 3,
+      spotDir: [0, -1, 0],
+      coneCos: -1,
+      penumbraCos: -1,
+      radius: 0.1,
+      importance: 5,
+    }));
+    const nextLights = prevLights.map((l) => ({
+      ...l,
+      colorIntensity: [20, 10, 5],
+    }));
+    const lDiff = giDiffLightSnapshots(prevLights, nextLights);
+    assert.equal(lDiff.fullReset, false, `${perKind}+${perKind}: local lights must not trigger full reset`);
+    assert.equal(lDiff.dirtyBoxes.length, perKind);
+
+    const ev = cs.observe({
+      ...baseState,
+      contentRevision: 2,
+      lightEpoch: 2,
+      localGeometryOnly: !gStep.requiresFullClear && gStep.needsInPlaceRefresh,
     });
-  }
-  const { boxes, merges } = giMergeDirtyBoxes(raw, GI_DIRTY_BOX_LIMIT);
-  assert.equal(boxes.length, GI_DIRTY_BOX_LIMIT);
-  assert.equal(merges, 150 - GI_DIRTY_BOX_LIMIT);
-  // Every input box must be contained in at least one merged output box.
-  for (const r of raw) {
-    const covered = boxes.some(
-      (b) =>
-        b.min[0] <= r.min[0] + 1e-6 && b.max[0] >= r.max[0] - 1e-6 &&
-        b.min[1] <= r.min[1] + 1e-6 && b.max[1] >= r.max[1] - 1e-6 &&
-        b.min[2] <= r.min[2] + 1e-6 && b.max[2] >= r.max[2] - 1e-6
+    assert.equal(ev.clear, false, `${perKind}+${perKind}: full table clear must be 0`);
+    assert.equal(cs.counters.clears, 0);
+
+    const skyBox = {
+      min: [-2, 10, -2],
+      max: [2, 14, 2],
+      kind: GI_DIRTY_BOX_KIND_SKY,
+      influenceRadius: 3.5,
+      eventMask: GI_DIRTY_EVENT_SKY,
+    };
+    const combined = [...gStep.dirtyBoxes, ...lDiff.dirtyBoxes, skyBox];
+    assert.equal(combined.length, perKind * 2 + 1);
+    const packed = giPackDirtyBoxes(combined);
+    assert.equal(packed.count, perKind * 2 + 1, "linear compaction must not truncate at 64 boxes");
+    assert.equal(packed.merges, 0, "disjoint boxes <= 1,024 must incur 0 cross-room pairwise merges");
+    assert.equal(
+      packed.unionEventMask,
+      GI_DIRTY_EVENT_TRANSFORM | GI_DIRTY_EVENT_MATERIAL | GI_DIRTY_EVENT_LOCAL_LIGHT | GI_DIRTY_EVENT_SKY
     );
-    assert.equal(covered, true);
+
+    const gpuBoxes = [];
+    for (let i = 0; i < packed.count; i++) {
+      const o = i * 8;
+      gpuBoxes.push({
+        min: [packed.data[o], packed.data[o + 1], packed.data[o + 2]],
+        eventMask: Math.round(packed.data[o + 3]),
+        max: [packed.data[o + 4], packed.data[o + 5], packed.data[o + 6]],
+        influenceRadius: packed.data[o + 7],
+      });
+    }
+
+    for (const rawBox of combined) {
+      const reqMask = giDirtyBoxEventMask(rawBox);
+      const covering = gpuBoxes.find(
+        (gb) =>
+          boxContainsBox(gb, rawBox) &&
+          (gb.eventMask & reqMask) === reqMask &&
+          gb.influenceRadius + 1e-5 >= rawBox.influenceRadius
+      );
+      assert.ok(
+        covering !== undefined,
+        `${perKind}+${perKind}: missing coverage for box kind=${rawBox.kind} [${rawBox.min}]..[${rawBox.max}]`
+      );
+      const cx = Math.floor(((rawBox.min[0] + rawBox.max[0]) * 0.5) / GI_DIRTY_PAGE_SPAN_M);
+      const cy = Math.floor(((rawBox.min[1] + rawBox.max[1]) * 0.5) / GI_DIRTY_PAGE_SPAN_M);
+      const cz = Math.floor(((rawBox.min[2] + rawBox.max[2]) * 0.5) / GI_DIRTY_PAGE_SPAN_M);
+      const bk = giDirtyPageBucket(cx, cy, cz);
+      assert.notEqual(
+        packed.pageBitmask[bk >>> 5] & (1 << (bk & 31)),
+        0,
+        "L1 512 B spatial-page bitmask must mark every dirty page"
+      );
+      assert.equal(
+        packed.bucketMeta[bk] & reqMask,
+        reqMask,
+        "bucketMeta must preserve independent transform/material/light/sky reason bits"
+      );
+    }
+
+    // Verify GPU spatial-page lookup at clean corridor points ([i*12+6, 0.5, 10] and [5000, 500, 5000]):
+    // 0 false invalidations (0 corridor wipe) and O(1) average AABB checks even under 513-box pressure!
+    const cleanProbes = [
+      [5000, 500, 5000],
+      ...Array.from({ length: 16 }, (_, k) => [k * 12 + 6, 0.5, 10]),
+    ];
+    let totalChecks = 0;
+    for (const p of cleanProbes) {
+      const bk = giDirtyPageBucket(
+        Math.floor(p[0] / GI_DIRTY_PAGE_SPAN_M),
+        Math.floor(p[1] / GI_DIRTY_PAGE_SPAN_M),
+        Math.floor(p[2] / GI_DIRTY_PAGE_SPAN_M)
+      );
+      if ((packed.pageBitmask[bk >>> 5] & (1 << (bk & 31))) !== 0) {
+        const meta = packed.bucketMeta[bk];
+        const refLen = meta >>> 8;
+        const refBase = packed.gpuWords[4 + 128 + 4096 + bk];
+        for (let r = 0; r < refLen; r++) {
+          totalChecks++;
+          const gb = gpuBoxes[packed.gpuWords[refBase + r]];
+          const cx = Math.max(gb.min[0], Math.min(p[0], gb.max[0]));
+          const cy = Math.max(gb.min[1], Math.min(p[1], gb.max[1]));
+          const cz = Math.max(gb.min[2], Math.min(p[2], gb.max[2]));
+          const d2 = (p[0] - cx) ** 2 + (p[1] - cy) ** 2 + (p[2] - cz) ** 2;
+          assert.ok(d2 > gb.influenceRadius ** 2, `clean point [${p}] must suffer 0 corridor wipe`);
+        }
+      }
+    }
+    assert.ok(
+      totalChecks / cleanProbes.length <= 12,
+      `average AABB checks per clean point (${totalChecks / cleanProbes.length}) must stay O(1) << ${packed.count}`
+    );
   }
-  const packed = giPackDirtyBoxes(boxes);
-  assert.equal(packed.count, GI_DIRTY_BOX_LIMIT);
-  assert.equal(packed.data.byteLength, GI_DIRTY_BOX_LIMIT * 32);
 });
 
-test("G3a GiChangeSources (anchor A1): localGeometryOnly sets geometryLocal without incrementing clears", () => {
-  const cs = new GiChangeSources();
-  const base = {
-    sunDirection: [0, 1, 0],
-    sunIrradiance: [1, 1, 1],
-    environmentEpoch: 1,
-    physical: false,
-    lightEpoch: 1,
-    materialIdentity: 1,
-    materialRevision: 1,
-    contentRevision: 1,
-    leaseSerial: 1,
-  };
-  assert.equal(cs.observe(base).cold, true);
-  const localEv = cs.observe({ ...base, contentRevision: 2, localGeometryOnly: true });
-  assert.equal(localEv.geometry, true);
-  assert.equal(localEv.geometryLocal, true);
-  assert.equal(localEv.clear, false);
-  assert.equal(cs.counters.clears, 0);
-
-  const fullEv = cs.observe({ ...base, contentRevision: 3, localGeometryOnly: false });
-  assert.equal(fullEv.geometry, true);
-  assert.equal(fullEv.geometryLocal, false);
-  assert.equal(fullEv.clear, true);
-  assert.equal(cs.counters.clears, 1);
+test("C2/C3 dirty-debt & spatial-page bitmask WGSL contract: unscheduled dirty cells retain GI_SURFACE_CACHE_DIRTY_DEBT_BIT and handle all 4 reason bits", () => {
+  assert.equal(GI_SURFACE_CACHE_DIRTY_DEBT_BIT, 1 << 23);
+  const wgsl = giSurfaceCacheOwnerWgsl(true);
+  assert.match(wgsl, /GI_SURFACE_CACHE_DIRTY_DEBT_BIT/);
+  assert.match(wgsl, /gi_surface_cache_counters\[18\]/);
+  assert.match(wgsl, /fn gi_surface_cache_dirty_page_bucket/);
+  assert.match(wgsl, /\(eventMask & 1u\) != 0u/);
+  assert.match(wgsl, /\(eventMask & 2u\) != 0u/);
+  assert.match(wgsl, /\(eventMask & 4u\) != 0u/);
+  assert.match(wgsl, /\(eventMask & 8u\) != 0u/);
 });

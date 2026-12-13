@@ -4959,6 +4959,7 @@ export class Renderer {
       }
       const frameJitter = state.temporal.begin({
         frameIndex: sampleIndex,
+        jitterFrameIndex: Math.max(0, sampleIndex - state.samplePhaseBase),
         output: [state.outputWidth, state.outputHeight],
         internal: [state.width, state.height],
         cameraRevision: state.cameraRevision,
@@ -5904,7 +5905,7 @@ export class Renderer {
         preExposure,
         nativeTaa: state.nativeTaa,
         temporalSeed: state.seed,
-        aoSampleIndex: sampleIndex,
+        aoSampleIndex: Math.max(0, sampleIndex - state.samplePhaseBase),
         radiometry: state.exposure,
         authoredBackground: Object.freeze({
           source: environmentSource,
@@ -5914,7 +5915,7 @@ export class Renderer {
         }),
         displayToneMapping: effectiveToneMapping,
         postProcess: effectivePostProcess,
-        postProcessFrameIndex: this._frame_count,
+        postProcessFrameIndex: Math.max(0, sampleIndex - state.samplePhaseBase),
         postProcessActualFps: this._lastPostProcessFps,
         displayExposure: this.presentationExposure,
         heroContactLights,

@@ -12,6 +12,7 @@ import type { PreExposureContract } from "./RadiometryContract.js";
 
 export interface TemporalFabricFrame {
   readonly frameIndex: number;
+  readonly jitterFrameIndex?: number;
   readonly output: readonly [number, number];
   readonly internal: readonly [number, number];
   readonly cameraRevision: number;
@@ -67,7 +68,7 @@ export class TemporalFabric {
       throw new RangeError("Temporal fabric resolutions must be positive");
     }
     this.jitter.jitter_sequence_size = fsr3JitterPhaseCount(frame.internal[0], frame.output[0]);
-    this.jitter.frame_index = frame.frameIndex;
+    this.jitter.frame_index = frame.jitterFrameIndex ?? frame.frameIndex;
     const revision: TemporalHistoryRevision = {
       outputWidth: frame.output[0],
       outputHeight: frame.output[1],

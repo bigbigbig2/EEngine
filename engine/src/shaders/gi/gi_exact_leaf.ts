@@ -183,11 +183,17 @@ fn gi_leaf_entry(origin: vec3f, direction: vec3f, low: vec3f, high: vec3f, inter
 
 fn gi_exact_leaf(row: u32, asset: u32, generation: u32, origin: vec3f, direction: vec3f,
   interval: vec2f, mirrored: bool, triangleBudget: u32) -> GiLeafHit {
-  return gi_exact_leaf_excluding(row, asset, generation, origin, direction, interval, mirrored, triangleBudget, 0xffffffffu, false);
+  return gi_exact_leaf_continuation(row, asset, generation, origin, direction, interval, mirrored, triangleBudget, 0xffffffffu, false, 0.0, 0u);
 }
 
 fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f, direction: vec3f,
   interval: vec2f, mirrored: bool, triangleBudget: u32, excluded: u32, anyHit: bool) -> GiLeafHit {
+  return gi_exact_leaf_continuation(row, asset, generation, origin, direction, interval, mirrored, triangleBudget, excluded, anyHit, 0.0, 0u);
+}
+
+fn gi_exact_leaf_continuation(row: u32, asset: u32, generation: u32, origin: vec3f, direction: vec3f,
+  interval: vec2f, mirrored: bool, triangleBudget: u32, excluded: u32, anyHit: bool,
+  tFloor: f32, floorMode: u32) -> GiLeafHit {
   var result: GiLeafHit;
   result.status = GI_LEAF_UNKNOWN;
   result.t = interval.x;
@@ -273,7 +279,12 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
     }
     if hit.accepted {
       let candidateSource = gi_leaf_word(gi_leaf_word(at + 18u) + candidate);
-      if candidateSource != excluded && (primitive == 0xffffffffu || hit.t < closest || (hit.t == closest && candidateSource < sourcePrimitive)) {
+      let passesFloor =
+        floorMode == 0u ||
+        (floorMode == 1u && hit.t > tFloor) ||
+        (floorMode == 2u && (hit.t > tFloor || (hit.t == tFloor && candidateSource > excluded)));
+      if candidateSource != excluded && passesFloor &&
+        (primitive == 0xffffffffu || hit.t < closest || (hit.t == closest && candidateSource < sourcePrimitive)) {
         closest = hit.t;
         sourcePrimitive = candidateSource;
         barycentrics = hit.barycentrics;

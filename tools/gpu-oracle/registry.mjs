@@ -98,6 +98,16 @@ const entries = [
     description: "G3c hard gate #4: >512 instance multi-dispatch LBVH (30-bit Morton + 4-pass 8-bit Radix Sort + bottom-up refit) and SDF composition at 600 & 2,048 instances.",
   }),
   Object.freeze({
+    name: "gi-card-c-cache-recovery",
+    file: "engine/tests/oracle/gi-card-c-cache-recovery-gpu.mjs",
+    entry: "runGiCardCCacheRecoveryGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 180000,
+    description: "Card C counterexample GPU oracle: C1 tombstone/claiming/128-bit identity across 4 lookup families, C4 65,536-overlap 17-deep stack + domain zero-dir + 6-layer MASK continuation, C5 MASK SDF + 257th occluder streaming + partial/empty/proxy flags, and C6 127/128/129 routes O(C) scatter + negative unresolved reason codes.",
+  }),
+  Object.freeze({
     name: "gi-g2-prep-oracle",
     file: "engine/tests/oracle/gi-g2-prep-oracle-gpu.mjs",
     entry: "runGiG2PrepOracleGpu",

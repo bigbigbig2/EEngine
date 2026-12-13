@@ -87,7 +87,7 @@ async function makeContinuation(device, output, geometryHits, resolved, rays, re
 @group(0) @binding(0) var<storage, read> hits: array<u32>;
 @group(0) @binding(1) var<storage, read> evaluated: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> resolved: array<vec4f>;
-${giExactLeafWgsl(0, 3)}
+${giExactLeafWgsl(0, 3, false, lease.banks.length)}
 @group(0) @binding(8) var<storage, read> rays: array<GiLeafRequest>;
 ${GI_PROBE_TRANSPORT_WGSL}
 @compute @workgroup_size(32)
@@ -134,7 +134,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     { binding: 0, resource: { buffer: geometryHits } },
     { binding: 1, resource: { buffer: output } },
     { binding: 2, resource: { buffer: resolved } },
-    ...[...lease.banks, lease.segments[0].metadata, requests].map((buffer, index) => ({ binding: index + 3, resource: { buffer } })),
+    ...lease.banks.map((buffer, index) => ({ binding: index + 3, resource: { buffer } })),
+    { binding: 7, resource: { buffer: lease.segments[0].metadata } },
+    { binding: 8, resource: { buffer: requests } },
   ] });
   return { pipeline, inputs };
 }

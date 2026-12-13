@@ -6,10 +6,10 @@ import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
-  giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
-  GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
+  giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
+  GI_SURFACE_CACHE_IDENTITY_WORDS, GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
   GI_SURFACE_CACHE_N_BIRTH_PER_STEP, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
-  GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_SETTLE_STEPS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
+  GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_SHARC_STEADY, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_SETTLE_STEPS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
   GI_SURFACE_CACHE_VSM_BINDINGS,
   GI_SURFACE_CACHE_CONVERGE_STEPS, GI_SURFACE_CACHE_COUNTER_WORDS, GI_SURFACE_CACHE_K_STILL,
   GI_SURFACE_CACHE_LIT_PRIORITY_BIT, GI_SURFACE_CACHE_LOCAL_LIGHT_BIT, GI_SURFACE_CACHE_QUEUE_FIX_BIT,
@@ -17,7 +17,14 @@ import {
   GI_SURFACE_CACHE_SHORT_WINDOW_BIT, GI_SURFACE_CACHE_SUN_EPOCH_BIT, GI_SURFACE_CACHE_CAMERA_STILL_BIT,
   GI_SURFACE_CACHE_VOID_HOLD_BIT, GI_SURFACE_CACHE_VSM_EXACT_BIT,
 } from "../../shaders/gi/gi_surface_cache.js";
-import { GI_DIRTY_BOX_LIMIT, GI_DYNAMIC_MASK_WORDS, giPackDirtyBoxes, type GiDirtyBox } from "./GiDynamicClassifier.js";
+import {
+  GI_DIRTY_COMPACT_BOX_LIMIT,
+  GI_DIRTY_PAGE_BUFFER_BYTES,
+  GI_DYNAMIC_MASK_WORDS,
+  giCompactDirtyBoxesLinear,
+  giPackDirtyBoxes,
+  type GiDirtyBox,
+} from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
@@ -30,6 +37,7 @@ import type { GiWorldSdf } from "./GiWorldSdf.js";
 interface OwnerPipelines {
   readonly resetQueues: GPUComputePipeline;
   readonly decay: GPUComputePipeline;
+  readonly compactQueues: GPUComputePipeline;
   readonly birthRays: GPUComputePipeline;
   readonly birthApply: GPUComputePipeline;
   readonly updateTrace: GPUComputePipeline;
@@ -155,15 +163,16 @@ async function compileOwner(
     bindGroupLayouts: [group0, group1, group2, group3Update] });
   const run = (entryPoint: string, layout: GPUPipelineLayout) => compile.run(() => device.createComputePipelineAsync({
     label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`, priority);
-  const [resetQueues, decay, birthRays, birthApply, updateTrace, apply] = await Promise.all([
+  const [resetQueues, decay, compactQueues, birthRays, birthApply, updateTrace, apply] = await Promise.all([
     run("gi_surface_cache_reset_queues", decayLayout),
     run("gi_surface_cache_decay", decayLayout),
+    run("gi_surface_cache_compact_queues", decayLayout),
     run("gi_surface_cache_birth_rays_pass", birthLayout),
     run("gi_surface_cache_birth_apply", birthLayout),
     run("gi_surface_cache_update_trace", updateLayout),
     run("gi_surface_cache_apply", updateLayout),
   ]);
-  return { resetQueues, decay, birthRays, birthApply, updateTrace, apply };
+  return { resetQueues, decay, compactQueues, birthRays, birthApply, updateTrace, apply };
 }
 
 async function compile(
@@ -223,8 +232,8 @@ function dummyEnvironment(device: GPUDevice): GPUTextureView {
 
 const groups = (n: number) => Math.ceil(n / GI_SURFACE_CACHE_WORKGROUP);
 const RESET_GROUPS = groups(Math.max(GI_SURFACE_CACHE_N_BIRTH, GI_SURFACE_CACHE_U_CELLS_RESPONSE));
-const DECAY_GROUPS = groups(GI_SURFACE_CACHE_CAPACITY);
-const BIRTH_GROUPS = groups(GI_SURFACE_CACHE_N_BIRTH);
+const FULL_TABLE_GROUPS = groups(GI_SURFACE_CACHE_CAPACITY);
+const ACTIVE_BITSET_GROUPS = groups(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS);
 
 /** Sun VSM sampling inputs (identical to `FogVsmInputs`). */
 export interface GiSunVsmInputs {
@@ -290,6 +299,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly emptyLightUniform: GPUBuffer;
   private readonly emptyLightRecords: GPUBuffer;
   private readonly emptyLightGridData: GPUBuffer;
+  private pendingDirtyBoxes: GiDirtyBox[] = [];
   private pendingDirtyBoxCount = 0;
   private readonly birthQueue: GPUBuffer;
   private readonly updateQueue: GPUBuffer;
@@ -339,6 +349,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly lastSun = new Float32Array([0, 1, 0, 0, 0, 0]);
   private staticIdleFrames = 0;
   private teleportBurstSteps = 0;
+  private dirtyBurstSteps = 0;
   private lastSunEpoch = -1;
   private sunEpochBurstSteps = 0;
   private lastCameraX = Number.NaN;
@@ -349,21 +360,25 @@ export class GiSurfaceCache extends GiGpuOwner {
   private lastForwardZ = Number.NaN;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
-    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 56 + 6 * 1024 * 1024, accounting);
+    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 72 + 7 * 1024 * 1024, accounting);
     this.exactTrace = exactTrace;
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
       const storageWrite = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
-      this.keys = this.allocate("keys", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
+      this.keys = this.allocate("keys", (GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS) * 4, storageWrite);
       this.life = this.allocate("life", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
-      this.geometry = this.allocate("geometry", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_GEOMETRY_WORDS * 4, storage);
-      this.material = this.allocate("material", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storage);
-      this.indirect = this.allocate("indirect", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_INDIRECT_WORDS * 4, storage);
+      this.geometry = this.allocate(
+        "geometry",
+        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS) * 4,
+        storageWrite
+      );
+      this.material = this.allocate("material", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storageWrite);
+      this.indirect = this.allocate("indirect", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_INDIRECT_WORDS * 4, storageWrite);
       this.local = this.allocate("local", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_LOCAL_WORDS * 4, storageWrite);
-      this.sun = this.allocate("sun", GI_SURFACE_CACHE_CAPACITY * 4, storage);
+      this.sun = this.allocate("sun", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
       this.worldUniform = this.allocate("world uniform", 48, uniform);
-      this.dirtyBoxesBuffer = this.allocate("dirty boxes", GI_DIRTY_BOX_LIMIT * 32, storageWrite);
+      this.dirtyBoxesBuffer = this.allocate("dirty boxes", GI_DIRTY_PAGE_BUFFER_BYTES, storageWrite);
       this.dynamicMaskBuffer = this.allocate("dynamic mask", GI_DYNAMIC_MASK_WORDS * 4, storageWrite);
       device.queue.writeBuffer(this.dynamicMaskBuffer, 0, new Uint32Array(GI_DYNAMIC_MASK_WORDS));
       this.emptyLightUniform = this.allocate("empty light uniform", 32, uniform);
@@ -372,7 +387,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.emptyLightGridData = this.allocate("empty light grid", 128 * 4, storageWrite);
       this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 4, storage);
-      this.counters = this.allocate("decay counters", GI_SURFACE_CACHE_COUNTER_WORDS * 4, storage | GPUBufferUsage.INDIRECT);
+      this.counters = this.allocate("decay counters", GI_SURFACE_CACHE_COUNTER_WORDS * 4, storageWrite | GPUBufferUsage.INDIRECT);
       this.decayControl = this.allocate("decay control", 16, uniform);
       this.frameControl = this.allocate("frame control", 16, uniform);
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
@@ -437,6 +452,13 @@ export class GiSurfaceCache extends GiGpuOwner {
     accounting?: ResourceAccounting,
     initialPhysical?: boolean
   ): Promise<GiSurfaceCache> {
+    const minStorageBuffers = 13;
+    const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
+    if (maxStorage < minStorageBuffers) {
+      throw new Error(
+        `GI/surface cache requires maxStorageBuffersPerShaderStage >= ${minStorageBuffers} (got ${maxStorage})`
+      );
+    }
     // Launch shader compilation in parallel with GiExactTrace instead of serializing behind it.
     const clampPromise = compileClamp(device);
     const initialVariants: readonly boolean[] =
@@ -559,14 +581,14 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.device.queue.writeBuffer(this.dynamicMaskBuffer, 0, mask.buffer as ArrayBuffer, mask.byteOffset, words * 4);
   }
 
-  /** Queues bounded dirty world AABBs (<= 64) for the next serial's decay pass (G3a/G3b). */
+  /** Queues linearly compacted dirty world AABBs (<= 1,024 with spatial-page bitmask, 0 truncation) for the next decay pass. */
   setDirtyBoxes(boxes: readonly GiDirtyBox[]): void {
     if (this.stopped || boxes.length === 0) return;
-    const packed = giPackDirtyBoxes(boxes);
-    if (packed.count === 0) return;
-    this.device.queue.writeBuffer(this.dirtyBoxesBuffer, 0, packed.data.buffer as ArrayBuffer, packed.data.byteOffset, packed.count * 32);
-    this.pendingDirtyBoxCount = packed.count;
-    this.localBoxInvalidations += packed.count;
+    const combined = this.pendingDirtyBoxes.length > 0 ? [...this.pendingDirtyBoxes, ...boxes] : [...boxes];
+    const compacted = giCompactDirtyBoxesLinear(combined, GI_DIRTY_COMPACT_BOX_LIMIT).boxes;
+    this.pendingDirtyBoxes = compacted;
+    this.pendingDirtyBoxCount = compacted.length;
+    this.localBoxInvalidations += compacted.length;
   }
 
   /** Read-only cell storage and counters for validation oracles and World stats labs
@@ -584,21 +606,39 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthQueue: this.birthQueue, birthHits: this.birthHits, birthMaterials: this.birthMaterials };
   }
 
-  /** Clears the key array (design §3.2 "失效": material/geometry revision change ->
-   * "清空整个缓存（clearBuffer 清键数组）"). Life/geometry/material words are left as-is;
-   * every lookup already treats key == 0 as empty regardless of stale life/material content,
-   * and the next CAS insert overwrites them unconditionally. */
+  /** Clears the entire surface cache deterministically (design §3.2 "失效", Card C C1/C7):
+   * zeroes keys, life, geometry (+ Plane-1 identity), material, indirect, local, sun, and decay
+   * counters, and resets cursor / camera / epoch phase so same-pose revisit starts from bit-identical state. */
   invalidateFull(command: GPUCommandContext): void {
     this.observe(command);
     command.clearBuffer(this.keys, 0, this.keys.size);
+    command.clearBuffer(this.life, 0, this.life.size);
+    command.clearBuffer(this.geometry, 0, this.geometry.size);
+    command.clearBuffer(this.material, 0, this.material.size);
+    command.clearBuffer(this.indirect, 0, this.indirect.size);
+    command.clearBuffer(this.local, 0, this.local.size);
+    command.clearBuffer(this.sun, 0, this.sun.size);
+    command.clearBuffer(this.counters, 0, this.counters.size);
+    this.pendingDirtyBoxes = [];
+    this.pendingDirtyBoxCount = 0;
     this.tilesCleared++;
+    this.cursor = 0;
+    this.steps = 0;
     this.stepsSinceClear = 0;
     this.stationarySteps = 0;
     // M1 R2: a cleared cache restarts convergence, so the still-camera short window applies again.
     this.cameraStillSteps = 0;
     this.staticIdleFrames = 0;
+    this.teleportBurstSteps = 0;
+    this.dirtyBurstSteps = 0;
     this.lastSunEpoch = -1;
     this.sunEpochBurstSteps = 0;
+    this.lastCameraX = Number.NaN;
+    this.lastCameraY = Number.NaN;
+    this.lastCameraZ = Number.NaN;
+    this.lastForwardX = Number.NaN;
+    this.lastForwardY = Number.NaN;
+    this.lastForwardZ = Number.NaN;
   }
 
   /** Capture-only (diagnostics, 2026-12-11): ask GiRenderer to run invalidateFull at its normal full-clear point
@@ -624,7 +664,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.setPipeline(this.clampPipeline);
     pass.setBindGroup(0, this.emptyGroup);
     pass.setBindGroup(1, this.cacheGroup1);
-    pass.dispatchWorkgroups(DECAY_GROUPS);
+    pass.dispatchWorkgroups(FULL_TABLE_GROUPS);
     pass.end();
     this.environmentClamps++;
     this.stationarySteps = 0;
@@ -639,7 +679,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.setPipeline(this.resetLocalPipeline);
     pass.setBindGroup(0, this.emptyGroup);
     pass.setBindGroup(1, this.cacheGroup1);
-    pass.dispatchWorkgroups(DECAY_GROUPS);
+    pass.dispatchWorkgroups(FULL_TABLE_GROUPS);
     pass.end();
     this.localLightResets++;
     this.stationarySteps = 0;
@@ -680,6 +720,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       // then drops to every 4th frame. revert.gi-cache-rate restores the old 64-step settle.
       this.stationarySteps < (captureAmortizationOff("revert.gi-cache-rate") ? 64 : GI_SURFACE_CACHE_SETTLE_STEPS) ||
       this.teleportBurstSteps > 0 ||
+      this.dirtyBurstSteps > 0 ||
       this.pendingDirtyBoxCount > 0 ||
       lightingResponse !== 0 ||
       worldDynamic
@@ -748,28 +789,30 @@ export class GiSurfaceCache extends GiGpuOwner {
     wf[10] = input.referenceCamera[2];
     this.worldUniformU32[11] = input.sunEpoch >>> 0;
     this.device.queue.writeBuffer(this.worldUniform, 0, this.worldUniformBuf);
-    const dirtyCount = this.pendingDirtyBoxCount;
-    this.pendingDirtyBoxCount = 0;
+    let dirtyCount = 0;
+    if (this.pendingDirtyBoxes.length > 0) {
+      const packed = giPackDirtyBoxes(this.pendingDirtyBoxes);
+      dirtyCount = packed.count;
+      if (dirtyCount > 0) {
+        this.device.queue.writeBuffer(
+          this.dirtyBoxesBuffer,
+          0,
+          packed.gpuWords.buffer as ArrayBuffer,
+          packed.gpuWords.byteOffset,
+          packed.uploadBytes
+        );
+        this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 16);
+      }
+      this.pendingDirtyBoxes = [];
+      this.pendingDirtyBoxCount = 0;
+    } else if (this.dirtyBurstSteps > 0) {
+      this.dirtyBurstSteps--;
+    }
     const respCode = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
-    // Wave 3: hard-cap totalSubSteps = 1 always; expand 1-pass update budget to 8,192 on stage-1
-    // lighting response, keep 4,096 during cold-start / stage-2 settle, and throttle to 2,048 in steady state.
-    // M1 (2026-12-10): stationary steps use the full 8,192 budget (static hall +0.16 ms/frame while settling;
-    // the update pass early-outs on empty queue slots). Moving steps keep 2,048 / 4,096: the full budget there
-    // cost +0.5–0.8 ms/frame on the lighting-parity camera route.
-    // M1 R5: the still-camera budget no longer waits for the SDF streaming backlog (revert.gi-cache-still = old gate).
     const stillSteps = captureAmortizationOff("revert.gi-cache-still") ? this.stationarySteps : this.cameraStillSteps;
+    const settledStillSteps = Math.min(stillSteps, this.stationarySteps);
     const cameraStill = stillSteps >= 8;
     const stationaryFull = !captureAmortizationOff("revert.gi-cache-rate") && cameraStill;
-    const updateBudget =
-      respCode === 1 || stationaryFull
-        ? GI_SURFACE_CACHE_U_CELLS_RESPONSE
-        : respCode === 2 || this.stepsSinceClear < 64 || this.teleportBurstSteps > 0
-          ? GI_SURFACE_CACHE_U_CELLS
-          : GI_SURFACE_CACHE_U_CELLS_STEADY;
-    const updateGroups = groups(updateBudget);
-    // M1 R1 / R2: K stratified bounce rays and (for the first CONVERGE_STEPS still steps) a short E_ind window, on
-    // still non-response steps only. Moving / lighting-response steps keep 1 ray and their windows, so motion cost
-    // and response behaviour do not move. R3 lit priority and R6 screen-matched local light apply to every step.
     const queueFix = !captureAmortizationOff("revert.gi-cache-queue");
     const sunEpochU32 = input.sunEpoch >>> 0;
     if (this.lastSunEpoch !== sunEpochU32 || respCode !== 0) {
@@ -778,28 +821,41 @@ export class GiSurfaceCache extends GiGpuOwner {
     } else if (this.sunEpochBurstSteps > 0) {
       this.sunEpochBurstSteps--;
     }
+    const sharcSteady =
+      queueFix &&
+      respCode === 0 &&
+      settledStillSteps >= GI_SURFACE_CACHE_RAMP_END_STEPS &&
+      this.dirtyBurstSteps === 0 &&
+      this.sunEpochBurstSteps === 0;
+    const updateBudget =
+      respCode === 1 || (stationaryFull && !sharcSteady)
+        ? GI_SURFACE_CACHE_U_CELLS_RESPONSE
+        : sharcSteady
+          ? GI_SURFACE_CACHE_U_CELLS_SHARC_STEADY
+          : respCode === 2 || this.stepsSinceClear < 64 || this.teleportBurstSteps > 0
+            ? GI_SURFACE_CACHE_U_CELLS
+            : GI_SURFACE_CACHE_U_CELLS_STEADY;
     const multiRay = !captureAmortizationOff("revert.gi-cache-multiray");
-    const multiRayStep = multiRay && respCode === 0 && cameraStill;
+    const multiRayStep = multiRay && respCode === 0 && cameraStill && (!sharcSteady || this.dirtyBurstSteps > 0);
     const raysPerUpdate = multiRayStep ? GI_SURFACE_CACHE_K_STILL : 1;
     const windowEnabled = multiRayStep && !captureAmortizationOff("revert.gi-cache-window");
-    const shortWindow = windowEnabled && !queueFix && stillSteps < GI_SURFACE_CACHE_CONVERGE_STEPS;
-    // M1 queue/window convergence (2026-12-11): hold 8 rays during the initial 92 still steps (while World SDF/BLAS
-    // pages finish streaming and 1st..3rd-hop cells populate at 4/8 = 0.5 step weight), then ramp linearly 8 -> 20
-    // over still steps 92..140 (sample-value-independent, unbiased) and lock steady bounce birth to 1st-hop spawners.
+    const shortWindow = windowEnabled && !queueFix && settledStillSteps < GI_SURFACE_CACHE_CONVERGE_STEPS;
+    // Hold 8 rays while World SDF is still draining and for the first 92 settled still steps thereafter,
+    // then ramp linearly 8 -> 20 over settled still steps 92..140 (sample-value-independent, unbiased).
     let windowCap = 0;
     const steadyWindowCap = queueFix ? 20 : 32;
-    if (windowEnabled && queueFix && stillSteps < GI_SURFACE_CACHE_RAMP_END_STEPS) {
-      windowCap = stillSteps < GI_SURFACE_CACHE_RAMP_START_STEPS
+    if (windowEnabled && queueFix && settledStillSteps < GI_SURFACE_CACHE_RAMP_END_STEPS) {
+      windowCap = settledStillSteps < GI_SURFACE_CACHE_RAMP_START_STEPS
         ? GI_SURFACE_CACHE_SHORT_WINDOW
-        : Math.min(steadyWindowCap, GI_SURFACE_CACHE_SHORT_WINDOW + Math.floor((stillSteps - GI_SURFACE_CACHE_RAMP_START_STEPS) / 4));
+        : Math.min(steadyWindowCap, GI_SURFACE_CACHE_SHORT_WINDOW + Math.floor((settledStillSteps - GI_SURFACE_CACHE_RAMP_START_STEPS) / 4));
     }
     // M1 (2026-12-10 measurement): the adaptive budget (active / 8) cut still steps from 8,192 to ~4,650 cells on
     // lighting-parity floor (37k queried active cells); removed. Still steps use the fixed 8,192 budget.
     const budgetWord = (updateBudget |
       (captureAmortizationOff("revert.gi-cache-lit-priority") ? 0 : GI_SURFACE_CACHE_LIT_PRIORITY_BIT) |
       (queueFix ? GI_SURFACE_CACHE_QUEUE_FIX_BIT : 0) |
-      (queueFix && stillSteps >= 64 ? GI_SURFACE_CACHE_CAMERA_STILL_BIT : 0) |
-      (queueFix && stillSteps >= 160 ? GI_SURFACE_CACHE_VOID_HOLD_BIT : 0) |
+      (queueFix && settledStillSteps >= 64 ? GI_SURFACE_CACHE_CAMERA_STILL_BIT : 0) |
+      (queueFix && settledStillSteps >= 160 ? GI_SURFACE_CACHE_VOID_HOLD_BIT : 0) |
       (this.sunEpochBurstSteps > 0 ? GI_SURFACE_CACHE_SUN_EPOCH_BIT : 0)) >>> 0;
     // The first R2 (variance-guided shortening) was removed: an all-dark 4-ray set has zero variance and tripped the
     // test far more often than a set with a bright hit, biasing E_ind low (floor -15 % at 1,200 frames).
@@ -841,7 +897,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (cameraTeleported) {
       this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 12);
     }
-    if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
+    if (cameraMoved || respCode !== 0) {
       this.stationarySteps = 0;
       this.cameraStillSteps = 0;
       this.staticIdleFrames = 0;
@@ -854,6 +910,11 @@ export class GiSurfaceCache extends GiGpuOwner {
         this.lastForwardZ = input.referenceForward[2];
       }
     } else {
+      // Card C USGRF: local dirty boxes (local lights / doors / materials) keep global stationarySteps /
+      // cameraStillSteps intact while resetting staticIdleFrames so local invalidations converge immediately.
+      if (dirtyCount > 0) {
+        this.staticIdleFrames = 0;
+      }
       this.cameraStillSteps++;
       if (sdfBacklog === 0) this.stationarySteps++;
     }
@@ -861,21 +922,20 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (
       this.stepsSinceClear < 24 ||
       captureAmortizationOff("gi.surface-cache-birth") ||
-      (queueFix && stationaryFull)
+      (queueFix && stationaryFull && !sharcSteady)
     ) {
-      // M1 queue/birth convergence: while the camera is stationary, drain requested births at full 2,048/step
-      // capacity so ~100k cold-start / bounce-discovered cells finish birthing by frame ~80–95 instead of trickling
-      // at 512/step across 240+ frames. Once the birth queue drains, GiExactTrace and GiSceneMaterials indirect-
-      // dispatch 0 workgroups (counters[4] / counters[8] == 0), so steady-state cost is unchanged; moving steps
-      // keep 512/step.
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
     } else {
-      // R4a (2026-12-10): uniform 512/step budget for moving / teleporting steps.
       if (this.teleportBurstSteps > 0) this.teleportBurstSteps--;
       birthBudget = GI_SURFACE_CACHE_N_BIRTH_PER_STEP;
     }
 
-    const windowSize = respCode === 1 ? GI_SURFACE_CACHE_CAPACITY : GI_SURFACE_CACHE_UPDATE_WINDOW;
+    const windowSize =
+      respCode === 1
+        ? GI_SURFACE_CACHE_CAPACITY
+        : queueFix && (sharcSteady || !cameraStill)
+          ? 0
+          : GI_SURFACE_CACHE_UPDATE_WINDOW;
     this.decayControlScratch[0] = this.cursor;
     this.decayControlScratch[1] = windowSize;
     this.decayControlScratch[2] = ((dirtyCount & 0xffff) | (((birthBudget + 1) & 0xffff) << 16)) >>> 0;
@@ -941,7 +1001,8 @@ export class GiSurfaceCache extends GiGpuOwner {
       ],
     });
 
-    // Coalesce resetQueues -> decay -> (birth or direct updateTrace -> apply) into 1 GI/World pass scope.
+    // Pass 1 (Scope 326): resetQueues -> 128-WG active-bitset decay -> 1-WG in-place queue compaction + indirect args.
+    // Ended strictly BEFORE any dispatchWorkgroupsIndirect(this.counters, ...) to satisfy WebGPU sync-scope validation.
     let pass = sharedPass ?? command.beginComputePass({ label: "GI/World" }, 326);
     pass.setPipeline(pipelines.resetQueues);
     pass.setBindGroup(0, this.emptyGroup);
@@ -951,15 +1012,22 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.dispatchWorkgroups(RESET_GROUPS);
 
     pass.setPipeline(pipelines.decay);
-    pass.dispatchWorkgroups(DECAY_GROUPS);
+    pass.dispatchWorkgroups(ACTIVE_BITSET_GROUPS);
+
+    pass.setPipeline(pipelines.compactQueues);
+    pass.dispatchWorkgroups(1);
+    pass.end();
 
     if (birthBudget > 0) {
       const birthCount = Math.min(birthBudget, GI_SURFACE_CACHE_N_BIRTH);
-      const birthGroups = groups(birthCount);
-      pass.setPipeline(pipelines.birthRays);
-      pass.setBindGroup(3, this.g3Birth);
-      pass.dispatchWorkgroups(birthGroups);
-      pass.end();
+      const birthPass = command.beginComputePass({ label: "GI/World birth" }, 326);
+      birthPass.setPipeline(pipelines.birthRays);
+      birthPass.setBindGroup(0, this.emptyGroup);
+      birthPass.setBindGroup(1, this.cacheGroup1);
+      birthPass.setBindGroup(2, this.emptyGroup);
+      birthPass.setBindGroup(3, this.g3Birth);
+      birthPass.dispatchWorkgroupsIndirect(this.counters, 80);
+      birthPass.end();
 
       this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, birthCount,
         undefined, "exact", this.counters, 16, 32);
@@ -971,14 +1039,16 @@ export class GiSurfaceCache extends GiGpuOwner {
         input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, birthCount,
           undefined, this.counters, 16);
       }
+    }
 
-      pass = command.beginComputePass({ label: "GI/World update" }, 326);
+    pass = command.beginComputePass({ label: "GI/World update" }, 326);
+    if (birthBudget > 0) {
       pass.setPipeline(pipelines.birthApply);
       pass.setBindGroup(0, this.emptyGroup);
       pass.setBindGroup(1, this.cacheGroup1);
       pass.setBindGroup(2, this.emptyGroup);
       pass.setBindGroup(3, this.g3Birth);
-      pass.dispatchWorkgroups(birthGroups);
+      pass.dispatchWorkgroupsIndirect(this.counters, 80);
     }
 
     pass.setPipeline(update.updateTrace);
@@ -986,10 +1056,10 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.setBindGroup(1, this.cacheGroup1);
     pass.setBindGroup(2, envGroup);
     pass.setBindGroup(3, g3Update);
-    pass.dispatchWorkgroups(updateGroups);
+    pass.dispatchWorkgroupsIndirect(this.counters, 96);
 
     pass.setPipeline(update.apply);
-    pass.dispatchWorkgroups(updateGroups);
+    pass.dispatchWorkgroupsIndirect(this.counters, 96);
     pass.end();
 
     void generation;

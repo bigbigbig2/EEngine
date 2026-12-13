@@ -91,6 +91,9 @@ async function main() {
       return s.settled;
     };
     await setT2(session, t2, true);
+    // Prewarm T2 async quality-GI / full-SSSR compute pipelines before Visit 1's deterministic reset
+    // so Visit 1 does not run mid-flight pipeline switches that shift its settle frame count & RNG phase vs Visit 2/3.
+    await adapter.step(session, 60, 0);
     if (!(await visit(args.view))) {
       // The reference never reached a steady state at frozen time: T2 is not qualified on this build (INVALID).
       r.settle = { status: "INVALID", reasons: [`T2 did not settle at ${args.view}`], settles };
