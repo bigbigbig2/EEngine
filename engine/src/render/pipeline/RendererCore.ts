@@ -465,7 +465,7 @@ export class Renderer {
             (localLightDemand.localShadowCasters &&
               localLightDemand.localLightCount > RESTIR_DI_DIRECT_MAX_LIGHTS) ||
             localLightDemand.localLightCount > RESTIR_DI_MODE_A_MAX_LIGHTS
-          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}`
+          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}`
           : localLightDemand.localLightCount <= RESTIR_DI_DIRECT_MAX_LIGHTS
             ? `direct-${Number(localLightDemand.localShadowCasters)}`
             : "modeA";
@@ -782,11 +782,13 @@ export class Renderer {
     readonly localLightCount: number;
     readonly localShadowCasters: boolean;
     readonly hasShadowedRectAreaLights: boolean;
+    readonly hasUnshadowedRectAreaLights: boolean;
     readonly hasDirectionalLights: boolean;
   } {
     let localLightCount = 0;
     let localShadowCasters = false;
     let hasShadowedRectAreaLights = false;
+    let hasUnshadowedRectAreaLights = false;
     let hasDirectionalLights = false;
     for (const light of scene.lights.elements) {
       if ((light as DirectionalLight).isDirectionalLight) {
@@ -803,12 +805,22 @@ export class Renderer {
         if (!isRect && localShadowsAllowed && light.casts_shadow) {
           localShadowCasters = true;
         }
-        if (isRect && light.casts_shadow) {
-          hasShadowedRectAreaLights = true;
+        if (isRect) {
+          if (light.casts_shadow) {
+            hasShadowedRectAreaLights = true;
+          } else {
+            hasUnshadowedRectAreaLights = true;
+          }
         }
       }
     }
-    return { localLightCount, localShadowCasters, hasShadowedRectAreaLights, hasDirectionalLights };
+    return {
+      localLightCount,
+      localShadowCasters,
+      hasShadowedRectAreaLights,
+      hasUnshadowedRectAreaLights,
+      hasDirectionalLights
+    };
   }
 
   pipelinePreparationEvidence() {

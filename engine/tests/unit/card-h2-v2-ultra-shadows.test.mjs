@@ -29,7 +29,9 @@ import {
   evaluateSplitLobeRatioCpu,
   heitzGgxVndfSampleCpu,
   megaLightsV2Cwbvh8TraceWgsl,
-  megaLightsV2PrepAndDirectWgsl,
+  megaLightsV2DetDirectWgsl,
+  megaLightsV2ShadeLitStochWgsl,
+  megaLightsV2StochRayGenWgsl,
   megaLightsV2TemporalAndReblurLiteWgsl
 } from "../../.test-dist/shaders/lighting/megalights_v2.js";
 import {
@@ -82,7 +84,7 @@ test("Card H2 Pillar 1: BendSSS deleted, Scope 334 retired, SIGMA-Pyramid poster
     "bend_sss.ts must be deleted"
   );
   assert.equal(NATIVE_SCOPE_CATALOG.find((s) => s.id === 334), undefined, "Scope 334 (BendSSS) must be retired");
-  for (const id of [362, 378, 379, 380, 381, 382]) {
+  for (const id of [362, 378, 379, 380, 381, 382, 383]) {
     assert.ok(NATIVE_SCOPE_CATALOG.some((s) => s.id === id), `Card H2 Scope ${id} must be registered`);
   }
 
@@ -224,20 +226,28 @@ test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 16 B/px history,
   assert.equal(blocked.spec, 0, "Pillar-occluded specular ray must yield 0.0 specular highlight leak");
   assert.ok(Math.abs(blocked.diff - 0.6) < 1e-6);
 
-  // 3-kernel lean WGSL checks: PrepAndDirect (128-CDF + 2x VNDF + analytic MRP, 0 CWBVH),
-  // Cwbvh8Trace (WG32 100% active half-pixels, in-place vis_rgb), TemporalAndReBlurLite (independent lobe holes).
+  // Ray-First / Shade-Only-Lit lean MegaLightsV2 WGSL checks:
+  // DetDirect (0 B LDS, 0 LTC when !hasDetRect), StochRayGen (half-res 128-CDF + 2x VNDF + analytic MRP, 0 LTC/CWBVH),
+  // Cwbvh8Trace (half-res lean inline CWBVH-8, <= 64 VGPR Turing full occupancy), ShadeLitStoch (occluded early-out),
+  // TemporalAndReBlurLite (independent lobe holes + Halton jitter drift cancellation).
   assert.equal(MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL, 16);
-  const prepWgsl = megaLightsV2PrepAndDirectWgsl(true);
+  const detWgsl = megaLightsV2DetDirectWgsl(true, false);
+  const rayGenWgsl = megaLightsV2StochRayGenWgsl();
   const traceWgsl = megaLightsV2Cwbvh8TraceWgsl(false);
+  const shadeLitWgsl = megaLightsV2ShadeLitStochWgsl();
   const reblurWgsl = megaLightsV2TemporalAndReblurLiteWgsl(false);
-  assert.match(prepWgsl, /wg_stoch_cdf: array<f32, 128>/);
-  assert.match(prepWgsl, /ml_sample_ggx_vndf_dir/);
-  assert.match(prepWgsl, /ml_rect_analytic_mrp/);
-  assert.doesNotMatch(prepWgsl, /sh_trace_shadow_ray/);
-  assert.match(prepWgsl, /openpbr_coat_tir_ratio/);
+  assert.doesNotMatch(detWgsl, /ltc_eval_rect_world|var<workgroup>|sh_trace_shadow_ray/);
+  assert.match(detWgsl, /openpbr_coat_tir_ratio/);
+  assert.match(rayGenWgsl, /wg_stoch_cdf: array<f32, 128>/);
+  assert.match(rayGenWgsl, /ml_sample_ggx_vndf_dir/);
+  assert.match(rayGenWgsl, /ml_rect_analytic_mrp/);
+  assert.doesNotMatch(rayGenWgsl, /ltc_eval_rect_world|sh_trace_shadow_ray/);
   assert.match(traceWgsl, /@compute @workgroup_size\(8, 8\)/);
   assert.match(traceWgsl, /sh_trace_shadow_ray/);
   assert.doesNotMatch(traceWgsl, /ltc_sample_ggx|vsm_sample_local_shadow/);
+  assert.match(shadeLitWgsl, /if \(req\.x == 0u/);
+  assert.match(shadeLitWgsl, /ml_eval_rect_analytic/);
+  assert.match(shadeLitWgsl, /openpbr_coat_tir_ratio/);
   assert.match(reblurWgsl, /ML_HOLE_SENTINEL/);
   assert.match(reblurWgsl, /jitter_delta_px/);
   assert.match(reblurWgsl, /prev_d_ok/);

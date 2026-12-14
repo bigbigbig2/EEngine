@@ -784,4 +784,5 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 380, owner: "OpaqueDeferredLightingPass", name: "MegaLights/Cwbvh8Trace", domain: "gpu", role: "production" },
   { id: 381, owner: "SharedShadowVolumePass", name: "SharedShadowVolume/froxel", domain: "gpu", role: "production" },
   { id: 382, owner: "OpaqueDeferredLightingPass", name: "MegaLights/PrepAndDirect", domain: "gpu", role: "production" },
+  { id: 383, owner: "OpaqueDeferredLightingPass", name: "MegaLights/ShadeLitStoch", domain: "gpu", role: "production" },
 ];

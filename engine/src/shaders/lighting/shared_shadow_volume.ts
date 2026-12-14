@@ -261,7 +261,7 @@ ${vsmSamplingWgsl(false, "point")}
 
   const cloudBlock = clouds ? cloudBindingsWgsl(0, 8, true) : "";
 
-  const cwbvhBlock = cwbvh ? giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true) : "";
+  const cwbvhBlock = cwbvh ? giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false) : "";
 
   return /* wgsl */ `
 ${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
@@ -360,7 +360,7 @@ fn main(
   ${
     cwbvh
       ? `if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.cwbvhActive}u) != 0u && linear_depth <= shv_params.ranges.y) {
-    let cwbvh_res = sh_trace_shadow_ray(world_pos, sun_dir, 0.02, 48.0, sun_dir, 0.0, ${rayMask}, lid);
+    let cwbvh_res = sh_trace_shadow_ray(world_pos, sun_dir, 0.02, 48.0, ${rayMask}, lid);
     let handoff = smoothstep(39.0, 45.0, linear_depth);
     // Inside [0, 39 m] short-range CWBVH-8 delivers exact opaque + Beer-Lambert RGB tinted glass shadows
     // (colored volumetric light shafts!), then smoothly blends into VSM 2.0 over [39 m, 45 m].

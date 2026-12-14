@@ -2269,6 +2269,7 @@ function compileSceneGraph(
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
           hasActiveLocalContactShadows: false,
           hasShadowedRectAreaLights: frame.view.environment.lights.hasShadowedRectAreaLights,
+          hasUnshadowedRectAreaLights: frame.view.environment.lights.hasUnshadowedRectAreaLights,
           admittedLocalLightCount: frame.view.environment.lights.activeLocalLightIds.length,
           lightRevision: frame.lightingLightRevision,
           lightTopologyRevision: frame.lightingTopologyRevision,

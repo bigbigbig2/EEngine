@@ -36,6 +36,8 @@ export const GI_CWBVH8_LEAF_WORDS = 4;
 export const GI_CWBVH8_TRIANGLE_BYTES = 36;
 export const GI_CWBVH8_LDS_STACK_DEPTH = 16;
 export const GI_CWBVH8_SHADOW_LDS_STACK_DEPTH = 8;
+/** Inline shadow traversal stack depth (`6 * 64 * 4 = 1.5 KiB` + `0.5 KiB` TLAS ctx = `2.00 KiB` total LDS -> 16 blocks/SM + 32 KiB L1 on Turing). */
+export const GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH = 6;
 export const GI_CWBVH8_SORT_BINS = 64;
 export const GI_CWBVH8_META_INTERNAL_BIT = 0x20;
 export const GI_CWBVH8_META_LEAF_BIT = 0x80;
@@ -1967,12 +1969,20 @@ export function giCwbvh8ShadowInlineWgsl(
   transmissive: boolean,
   wgSize = 32,
   groupIndex = 1,
-  includeInstanceRecord = true
+  includeInstanceRecord = true,
+  wantHitDist = true,
+  hasBackBias = true
 ): string {
-  const ctxSlots = transmissive ? 10 : 7;
-  const invSlotX = transmissive ? 7 : 4;
-  const invSlotY = transmissive ? 8 : 5;
-  const invSlotZ = transmissive ? 9 : 6;
+  // Turing-optimal 2.00 KiB LDS layout for opaque (`6 * 64 * 4 = 1536 B` stack + `2 * 64 * 4 = 512 B` TLAS ctx):
+  //   0: tlasNode (bits 0..19) | topSteps (bits 20..31)
+  //   1: tlasBitstack
+  //   2..4 (transmissive only): glassEnterT, glassExitT, gCos
+  // Keeping `localInvDir` & `instPacked` in registers avoids per-node LDS loads AND halves LDS from 4 KiB -> 2 KiB,
+  // doubling Turing SM block occupancy while preserving the full 32 KiB L1 cache for CWBVH-8 node/tri gathers!
+  const ctxSlots = transmissive ? 5 : 2;
+  const glassEnterSlot = 2;
+  const glassExitSlot = 3;
+  const glassCosSlot = 4;
   const fresnelHelper = transmissive
     ? /* wgsl */ `
 fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
@@ -1988,18 +1998,18 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
     : "";
   const glassInit = transmissive
     ? /* wgsl */ `
-                wg_shi_ctx[4u * ${wgSize}u + lid] = bitcast<u32>(-1.0);
-                wg_shi_ctx[5u * ${wgSize}u + lid] = bitcast<u32>(-1.0);
-                wg_shi_ctx[6u * ${wgSize}u + lid] = pack2x16float(vec2f(1.0, 1.0));`
+                wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid] = bitcast<u32>(-1.0);
+                wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid] = bitcast<u32>(-1.0);
+                wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid] = pack2x16float(vec2f(1.0, 1.0));`
     : "";
   const glassHitTrack = transmissive
     ? /* wgsl */ `
         let nLocal = normalize(cross(e1, e2));
         let cosInc = abs(dot(nLocal, normalize(localDir)));
-        bestHitDist = min(bestHitDist, h.x);
-        var glassEnterT = bitcast<f32>(wg_shi_ctx[4u * ${wgSize}u + lid]);
-        var glassExitT = bitcast<f32>(wg_shi_ctx[5u * ${wgSize}u + lid]);
-        var gCos = unpack2x16float(wg_shi_ctx[6u * ${wgSize}u + lid]);
+        ${wantHitDist ? "bestHitDist = min(bestHitDist, h.x);" : ""}
+        var glassEnterT = bitcast<f32>(wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid]);
+        var glassExitT = bitcast<f32>(wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid]);
+        var gCos = unpack2x16float(wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid]);
         if (glassEnterT < 0.0 || h.x < glassEnterT) {
           if (glassEnterT >= 0.0 && (glassExitT < 0.0 || glassEnterT > glassExitT)) {
             glassExitT = glassEnterT;
@@ -2011,19 +2021,18 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
           glassExitT = h.x;
           gCos.y = cosInc;
         }
-        wg_shi_ctx[4u * ${wgSize}u + lid] = bitcast<u32>(glassEnterT);
-        wg_shi_ctx[5u * ${wgSize}u + lid] = bitcast<u32>(glassExitT);
-        wg_shi_ctx[6u * ${wgSize}u + lid] = pack2x16float(gCos);`
+        wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid] = bitcast<u32>(glassEnterT);
+        wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid] = bitcast<u32>(glassExitT);
+        wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid] = pack2x16float(gCos);`
     : "";
   const glassExitBlock = transmissive
     ? /* wgsl */ `
-      let instPacked = wg_shi_ctx[3u * ${wgSize}u + lid];
       let ordinal = instPacked & 0x0fffffffu;
       let instClassMask = instPacked >> 28u;
-      let glassEnterT = bitcast<f32>(wg_shi_ctx[4u * ${wgSize}u + lid]);
+      let glassEnterT = bitcast<f32>(wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid]);
       if (instClassMask == ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u && glassEnterT >= 0.0) {
-        let glassExitT = bitcast<f32>(wg_shi_ctx[5u * ${wgSize}u + lid]);
-        let gCos = unpack2x16float(wg_shi_ctx[6u * ${wgSize}u + lid]);
+        let glassExitT = bitcast<f32>(wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid]);
+        let gCos = unpack2x16float(wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid]);
         let matSlot = shi_instances[ordinal].material_handle;
         var optSigmaIor = vec4f(0.0, 0.0, 0.0, 1.5);
         var minSlab = 0.01;
@@ -2037,7 +2046,7 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
         let beer = exp(-max(optSigmaIor.rgb, vec3f(0.0)) * slabDist);
         transmittance *= beer * (tF0 * tF1);
         if (max(transmittance.r, max(transmittance.g, transmittance.b)) <= 1.0e-4) {
-          return vec4f(0.0, 0.0, 0.0, bestHitDist);
+          return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "bestHitDist" : "0.0"});
         }
       }`
     : "";
@@ -2067,7 +2076,7 @@ struct GiCwbvh8ShadowOptics {
 
 ${swOmmEvalTriN3ForBufferWgsl("shi_omm_words", "shi_omm_eval_n3")}
 
-var<workgroup> wg_shi_stack: array<u32, ${wgSize * GI_CWBVH8_SHADOW_LDS_STACK_DEPTH}>;
+var<workgroup> wg_shi_stack: array<u32, ${wgSize * GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}>;
 var<workgroup> wg_shi_ctx: array<u32, ${wgSize * ctxSlots}>;
 ${fresnelHelper}
 fn shi_box_span_inv(originInv: vec3f, invDir: vec3f, low: vec3f, high: vec3f, interval: vec2f) -> vec2f {
@@ -2089,7 +2098,8 @@ fn shi_top_span_inv(originInv: vec3f, invDir: vec3f, interval: vec2f, index: u32
 }
 
 fn shi_tlas_ascend(lid: u32) -> bool {
-  var tlasNode = wg_shi_ctx[lid];
+  let packed0 = wg_shi_ctx[lid];
+  var tlasNode = packed0 & 0x000fffffu;
   var tlasBitstack = wg_shi_ctx[${wgSize}u + lid];
   if (tlasBitstack == 0u) {
     return false;
@@ -2097,7 +2107,7 @@ fn shi_tlas_ascend(lid: u32) -> bool {
   let tz = countTrailingZeros(tlasBitstack);
   tlasNode = (tlasNode >> tz) ^ 1u;
   tlasBitstack = (tlasBitstack >> tz) ^ 1u;
-  wg_shi_ctx[lid] = tlasNode;
+  wg_shi_ctx[lid] = (packed0 & 0xfff00000u) | (tlasNode & 0x000fffffu);
   wg_shi_ctx[${wgSize}u + lid] = tlasBitstack;
   return true;
 }
@@ -2138,9 +2148,7 @@ fn sh_trace_shadow_ray(
   rayOrigin: vec3f,
   rayDir: vec3f,
   tMinIn: f32,
-  tMaxIn: f32,
-  normalG: vec3f,
-  backBiasM: f32,
+  tMaxIn: f32,${hasBackBias ? "\n  normalG: vec3f,\n  backBiasM: f32," : ""}
   rayMask: u32,
   lid: u32
 ) -> vec4f {
@@ -2149,7 +2157,7 @@ fn sh_trace_shadow_ray(
   if (!gi_cwbvh8_finite(tMax) || tMax <= tMin || all(rayDir == vec3f(0.0)) || shi_limits.w == 0u) {
     return vec4f(1.0, 1.0, 1.0, 65000.0);
   }
-  let origin = rayOrigin + select(vec3f(0.0), -normalG * backBiasM, dot(rayDir, normalG) < 0.0);
+  let origin = ${hasBackBias ? "rayOrigin + select(vec3f(0.0), -normalG * backBiasM, dot(rayDir, normalG) < 0.0)" : "rayOrigin"};
   let safeWorldDir = select(
     rayDir,
     select(vec3f(1.0e-18), vec3f(-1.0e-18), rayDir < vec3f(0.0)),
@@ -2164,13 +2172,14 @@ fn sh_trace_shadow_ray(
 
   wg_shi_ctx[lid] = 1u;
   wg_shi_ctx[${wgSize}u + lid] = 0u;
-  wg_shi_ctx[2u * ${wgSize}u + lid] = 0u;
 
   ${transmissive ? "var transmittance = vec3f(1.0);" : "var transmittance = 1.0;"}
-  var bestHitDist = 65000.0;
+  ${wantHitDist ? "var bestHitDist = 65000.0;" : ""}
   var inBlas = false;
+  var instPacked = 0u;
   var localOrigin = vec3f(0.0);
   var localDir = vec3f(0.0);
+  var localInvDir = vec3f(1.0);
   var bBounds = vec2f(0.0);
   var nodeGroup = 0u;
   var triGroup = 0u;
@@ -2181,13 +2190,15 @@ fn sh_trace_shadow_ray(
   while (runLoop) {
     if (!inBlas) {
       let topLimit = select(128u, 512u, shi_limits.w > 512u);
-      let topSteps = wg_shi_ctx[2u * ${wgSize}u + lid];
+      let packed0 = wg_shi_ctx[lid];
+      let tlasNode = packed0 & 0x000fffffu;
+      let topSteps = packed0 >> 20u;
       if (topSteps >= topLimit) {
         break;
       }
-      wg_shi_ctx[2u * ${wgSize}u + lid] = topSteps + 1u;
+      let nextStepsMask = (topSteps + 1u) << 20u;
+      wg_shi_ctx[lid] = nextStepsMask | tlasNode;
 
-      let tlasNode = wg_shi_ctx[lid];
       var descend = false;
       if (shi_top[tlasNode].occupied != 0u) {
         if (tlasNode >= shi_limits.w) {
@@ -2218,16 +2229,13 @@ fn sh_trace_shadow_ray(
                 localOrigin.z = dot(r2.xyz, origin) + r2.w;
                 localDir.z = dot(r2.xyz, rayDir);
                 bBounds = worldBox;
-                wg_shi_ctx[3u * ${wgSize}u + lid] = (ordinal & 0x0fffffffu) | (instClassMask << 28u);${glassInit}
+                instPacked = (ordinal & 0x0fffffffu) | (instClassMask << 28u);${glassInit}
                 let safeDir = select(
                   localDir,
                   select(vec3f(1.0e-18), vec3f(-1.0e-18), localDir < vec3f(0.0)),
                   abs(localDir) < vec3f(1.0e-18)
                 );
-                let cachedInvDir = vec3f(1.0) / safeDir;
-                wg_shi_ctx[${invSlotX}u * ${wgSize}u + lid] = bitcast<u32>(cachedInvDir.x);
-                wg_shi_ctx[${invSlotY}u * ${wgSize}u + lid] = bitcast<u32>(cachedInvDir.y);
-                wg_shi_ctx[${invSlotZ}u * ${wgSize}u + lid] = bitcast<u32>(cachedInvDir.z);
+                localInvDir = vec3f(1.0) / safeDir;
                 nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
                 triGroup = 0u;
                 sp = 0u;
@@ -2246,11 +2254,11 @@ fn sh_trace_shadow_ray(
           let hr = rs.x <= rs.y;
           if (hl && hr) {
             wg_shi_ctx[${wgSize}u + lid] = (wg_shi_ctx[${wgSize}u + lid] << 1u) | 1u;
-            wg_shi_ctx[lid] = select(ri, li, ls.x <= rs.x);
+            wg_shi_ctx[lid] = nextStepsMask | (select(ri, li, ls.x <= rs.x) & 0x000fffffu);
             descend = true;
           } else if (hl || hr) {
             wg_shi_ctx[${wgSize}u + lid] = wg_shi_ctx[${wgSize}u + lid] << 1u;
-            wg_shi_ctx[lid] = select(ri, li, hl);
+            wg_shi_ctx[lid] = nextStepsMask | (select(ri, li, hl) & 0x000fffffu);
             descend = true;
           }
         }
@@ -2267,14 +2275,13 @@ fn sh_trace_shadow_ray(
       let leaf = shi_cwbvh8_leaves[shLeafBase + lb];
       if ((leaf.triCount & 0x80000000u) != 0u) {
         let subRoot = leaf.triCount & 0x00ffffffu;
-        if (nodeGroup >= 0x01000000u && sp < ${GI_CWBVH8_SHADOW_LDS_STACK_DEPTH}u) {
+        if (nodeGroup >= 0x01000000u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
           wg_shi_stack[sp * ${wgSize}u + lid] = nodeGroup;
           sp++;
         }
         nodeGroup = subRoot | (1u << 24u);
         continue;
       }
-      let instPacked = wg_shi_ctx[3u * ${wgSize}u + lid];
       let ordinal = instPacked & 0x0fffffffu;
       let instClassMask = instPacked >> 28u;
 
@@ -2288,7 +2295,7 @@ fn sh_trace_shadow_ray(
           continue;
         }
         if (instClassMask == ${GI_CWBVH8_MASK_OPAQUE}u) {
-          return vec4f(0.0, 0.0, 0.0, min(bestHitDist, h.x));
+          return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "min(bestHitDist, h.x)" : "0.0"});
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
           let origTriIdx = shi_cwbvh8_tri_orig[triIdx] >> 7u;
@@ -2305,13 +2312,13 @@ fn sh_trace_shadow_ray(
             continue;
           }
           if (ommState == 1u) {
-            return vec4f(0.0, 0.0, 0.0, min(bestHitDist, h.x));
+            return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "min(bestHitDist, h.x)" : "0.0"});
           }
           // Unknown OMM sub-triangle conservatively attenuates by 50% transmittance without VT stall.
-          bestHitDist = min(bestHitDist, h.x);
+          ${wantHitDist ? "bestHitDist = min(bestHitDist, h.x);" : ""}
           transmittance *= 0.5;
           if (${transmissive ? "max(transmittance.r, max(transmittance.g, transmittance.b)) <= 0.05" : "transmittance <= 0.05"}) {
-            return vec4f(0.0, 0.0, 0.0, bestHitDist);
+            return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "bestHitDist" : "0.0"});
           }
           continue;
         }${glassHitTrack}
@@ -2328,7 +2335,7 @@ fn sh_trace_shadow_ray(
       let nMask = nodeGroup >> 24u;
       let nb = countTrailingZeros(nMask);
       let remN = nMask & ~(1u << nb);
-      if (remN != 0u && sp < ${GI_CWBVH8_SHADOW_LDS_STACK_DEPTH}u) {
+      if (remN != 0u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
         wg_shi_stack[sp * ${wgSize}u + lid] = baseN | (remN << 24u);
         sp++;
       }
@@ -2338,18 +2345,13 @@ fn sh_trace_shadow_ray(
       var adjO: vec3f;
       var adjStep: vec3f;
       {
-        let invDir = vec3f(
-          bitcast<f32>(wg_shi_ctx[${invSlotX}u * ${wgSize}u + lid]),
-          bitcast<f32>(wg_shi_ctx[${invSlotY}u * ${wgSize}u + lid]),
-          bitcast<f32>(wg_shi_ctx[${invSlotZ}u * ${wgSize}u + lid])
-        );
         let p_e = shi_cwbvh8_nodes[curNode].p_e_imask;
-        adjO = (bitcast<vec3f>(p_e.xyz) - localOrigin) * invDir;
+        adjO = (bitcast<vec3f>(p_e.xyz) - localOrigin) * localInvDir;
         adjStep = vec3f(
           bitcast<f32>((p_e.w & 0xffu) << 23u),
           bitcast<f32>(((p_e.w >> 8u) & 0xffu) << 23u),
           bitcast<f32>(((p_e.w >> 16u) & 0xffu) << 23u)
-        ) * invDir;
+        ) * localInvDir;
       }
 
       // Pack hitIntMask (0..7) | hitLeafMask (8..15) | bestBit (16..23) into 1 VGPR.
@@ -2357,10 +2359,9 @@ fn sh_trace_shadow_ray(
       // and sequential X -> Y -> Z slab reduction so <= 2 q-words stay live simultaneously.
       var hitPacked = 0u;
       var bestT = 3.0e38;
-      let bm = shi_cwbvh8_nodes[curNode].base_meta;
 
       for (var half = 0u; half < 2u; half++) {
-        let mw = select(bm.w, bm.z, half == 0u);
+        let mw = select(shi_cwbvh8_nodes[curNode].base_meta.w, shi_cwbvh8_nodes[curNode].base_meta.z, half == 0u);
         if (mw == 0u) {
           continue;
         }
@@ -2416,15 +2417,17 @@ fn sh_trace_shadow_ray(
       let hitIntMask = hitPacked & 0xffu;
       let bestBit = (hitPacked >> 16u) & 0xffu;
       if (hitLeafMask != 0u) {
-        triGroup = (bm.y & 0x00ffffffu) | (hitLeafMask << 24u);
+        let leafBase = shi_cwbvh8_nodes[curNode].base_meta.y & 0x00ffffffu;
+        triGroup = leafBase | (hitLeafMask << 24u);
       }
       if (hitIntMask != 0u) {
+        let childBase = shi_cwbvh8_nodes[curNode].base_meta.x & 0x00ffffffu;
         let rem = hitIntMask & ~(1u << bestBit);
-        if (rem != 0u && sp < ${GI_CWBVH8_SHADOW_LDS_STACK_DEPTH}u) {
-          wg_shi_stack[sp * ${wgSize}u + lid] = (bm.x & 0x00ffffffu) | (rem << 24u);
+        if (rem != 0u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+          wg_shi_stack[sp * ${wgSize}u + lid] = childBase | (rem << 24u);
           sp++;
         }
-        nodeGroup = (bm.x & 0x00ffffffu) | (1u << (24u + bestBit));
+        nodeGroup = childBase | (1u << (24u + bestBit));
       }
     } else if (sp > 0u) {
       sp--;
@@ -2435,7 +2438,11 @@ fn sh_trace_shadow_ray(
     }
   }
 
-  return ${transmissive ? "vec4f(transmittance, bestHitDist)" : "vec4f(transmittance, transmittance, transmittance, bestHitDist)"};
+  return ${
+    transmissive
+      ? `vec4f(transmittance, ${wantHitDist ? "bestHitDist" : "65000.0"})`
+      : `vec4f(transmittance, transmittance, transmittance, ${wantHitDist ? "bestHitDist" : "65000.0"})`
+  };
 }
 `;
 }

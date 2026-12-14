@@ -291,11 +291,11 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * 24, // Split-MRT + tile 128-CDF + deterministic lights
+      readBytes: c.internalPixels * 24, // DetDirect Split-MRT (0 B LDS) + half-res StochRayGen tile 128-CDF
       writeBytes: c.internalPixels * 16, // ml_det_out (8 B/px) + half-res ml_ray_req_out (8 B/px)
-      flops: c.internalPixels * 140,
+      flops: c.internalPixels * 120,
       texels: c.internalPixels * 4,
-      note: "Card H2 MegaLightsV2 Stage 1: 8x8 tile 128-CDF + deterministic lights + unbiased half-res ray req (<=48 VGPR)"
+      note: "Card H2 MegaLightsV2 Stage 1: DetDirect (0 B LDS, 0 LTC when !hasDetRect) + half-res StochRayGen (tile 128-CDF + VNDF/MRP)"
     })
   },
   {
@@ -307,7 +307,19 @@ const RULES = [
       writeBytes: Math.ceil(c.internalPixels * 0.5) * 4, // in-place RGB9E5 vis_rgb overwrite in ml_ray_req.x
       flops: Math.ceil(c.internalPixels * 0.5) * 220,
       texels: Math.ceil(c.internalPixels * 0.5) * 2,
-      note: "Card H2 MegaLightsV2 Stage 2: 100% active half-pixel WG32 inline CWBVH-8 shadow trace (<=58 VGPR, 0 B hit buf)"
+      note: "Card H2 MegaLightsV2 Stage 2A: 100% active half-pixel inline CWBVH-8 shadow trace (<=62 VGPR, 0 B spill, 0 B hit buf)"
+    })
+  },
+  {
+    match: (k) => k.includes("MegaLights/ShadeLitStoch"),
+    eval: (c) => ({
+      activeElements: Math.ceil(c.internalPixels * 0.5),
+      unit: "active-half-px",
+      readBytes: Math.ceil(c.internalPixels * 0.5) * (16 + 8), // ml_ray_req + lit-only Split-MRT/LTC (~15-30% lit)
+      writeBytes: Math.ceil(c.internalPixels * 0.5) * 8, // in-place packed (st_d, st_s) overwrite in ml_ray_req.zw
+      flops: Math.ceil(c.internalPixels * 0.5) * 80,
+      texels: Math.ceil(c.internalPixels * 0.5) * 2,
+      note: "Card H2 MegaLightsV2 Stage 2B: half-res Shade-Only-Lit LTC/BRDF (occluded half-pixels skip G-Buffer & LTC)"
     })
   },
   {

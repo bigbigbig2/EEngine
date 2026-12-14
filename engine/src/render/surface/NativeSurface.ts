@@ -187,6 +187,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalShadows?: boolean;
   readonly hasActiveLocalContactShadows?: boolean;
   readonly hasShadowedRectAreaLights?: boolean;
+  readonly hasUnshadowedRectAreaLights?: boolean;
   readonly admittedLocalLightCount?: number;
   readonly lightRevision?: number;
   readonly lightTopologyRevision?: number;
@@ -2698,6 +2699,7 @@ export class NativeSurface {
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
+        hasUnshadowedRectAreaLights: resolve?.hasUnshadowedRectAreaLights,
         admittedLocalLightCount: resolve?.admittedLocalLightCount,
         lightRevision: resolve?.lightRevision,
         lightTopologyRevision: resolve?.lightTopologyRevision,

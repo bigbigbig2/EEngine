@@ -766,6 +766,7 @@ export class GPULightCollection {
   private lastTopologySignature = "";
   private activeAmbientFillCount = 0;
   private activeShadowedRectAreaCount = 0;
+  private activeUnshadowedRectAreaCount = 0;
   private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
     return this.lightingRevision;
@@ -785,6 +786,9 @@ export class GPULightCollection {
   }
   get hasShadowedRectAreaLights(): boolean {
     return this.activeShadowedRectAreaCount > 0;
+  }
+  get hasUnshadowedRectAreaLights(): boolean {
+    return this.activeUnshadowedRectAreaCount > 0;
   }
   private previousPointCount = 0;
   private previousSpotCount = 0;
@@ -878,6 +882,7 @@ export class GPULightCollection {
     const previousTopologySignature = this.lastTopologySignature;
     const previousAmbientFillCount = this.activeAmbientFillCount;
     const previousShadowedRectAreaCount = this.activeShadowedRectAreaCount;
+    const previousUnshadowedRectAreaCount = this.activeUnshadowedRectAreaCount;
     const previousSourceVersion = this.lastSourceVersion;
     const previousCounts = [
       this.previousPointCount,
@@ -895,6 +900,7 @@ export class GPULightCollection {
         this.lastTopologySignature = previousTopologySignature;
         this.activeAmbientFillCount = previousAmbientFillCount;
         this.activeShadowedRectAreaCount = previousShadowedRectAreaCount;
+        this.activeUnshadowedRectAreaCount = previousUnshadowedRectAreaCount;
         this.lastSourceVersion = previousSourceVersion;
         [
           this.previousPointCount,
@@ -1005,6 +1011,7 @@ export class GPULightCollection {
     this.activeLocalIds = nextActiveIds;
     this.activeAmbientFillCount = ambientFillEntries.length;
     this.activeShadowedRectAreaCount = shadowedRectAreaCount;
+    this.activeUnshadowedRectAreaCount = activeRectAreaIds.length - shadowedRectAreaCount;
     packAmbientFillUniform(ambientFillEntries, this.ambientFillWords);
     this.device.queue.writeBuffer(this.ambientFillBuffer, 0, this.ambientFillWords);
 

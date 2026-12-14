@@ -165,17 +165,26 @@ async function collectCoreShaders() {
     deferredMod.opaqueDeferredRestirModeACoarseWgsl({ ...baseProfile, restirMode: "modeA" })
   );
   const megaV2Mod = await importEngineModule("shaders/lighting/megalights_v2.js");
-  await safeAdd("megalights_v2_prep_and_direct_nolocal", "lighting", () =>
-    megaV2Mod.megaLightsV2PrepAndDirectWgsl(false)
+  await safeAdd("megalights_v2_det_direct_nolocal", "lighting", () =>
+    megaV2Mod.megaLightsV2DetDirectWgsl(false, false)
   );
-  await safeAdd("megalights_v2_prep_and_direct", "lighting", () =>
-    megaV2Mod.megaLightsV2PrepAndDirectWgsl(true)
+  await safeAdd("megalights_v2_det_direct", "lighting", () =>
+    megaV2Mod.megaLightsV2DetDirectWgsl(true, false)
+  );
+  await safeAdd("megalights_v2_det_direct_rect", "lighting", () =>
+    megaV2Mod.megaLightsV2DetDirectWgsl(true, true)
+  );
+  await safeAdd("megalights_v2_stoch_ray_gen", "lighting", () =>
+    megaV2Mod.megaLightsV2StochRayGenWgsl()
   );
   await safeAdd("megalights_v2_cwbvh8_trace_opaque", "lighting", () =>
     megaV2Mod.megaLightsV2Cwbvh8TraceWgsl(false)
   );
   await safeAdd("megalights_v2_cwbvh8_trace_transmissive", "lighting", () =>
     megaV2Mod.megaLightsV2Cwbvh8TraceWgsl(true)
+  );
+  await safeAdd("megalights_v2_shade_lit_stoch", "lighting", () =>
+    megaV2Mod.megaLightsV2ShadeLitStochWgsl()
   );
   await safeAdd("megalights_v2_temporal_reblur_lite", "lighting", () =>
     megaV2Mod.megaLightsV2TemporalAndReblurLiteWgsl(false)

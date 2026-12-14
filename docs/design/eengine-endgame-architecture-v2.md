@@ -144,7 +144,9 @@ verifies:
     - engine/src/render/lighting/SunShadowPass.ts#SunShadowPass
     - engine/src/render/lighting/SharedShadowVolumePass.ts#SharedShadowVolumePass
     - engine/src/shaders/lighting/sun_shadow_v2.ts#sunShadowClassifyAndPreMarchWgsl
-    - engine/src/shaders/lighting/megalights_v2.ts#megaLightsV2PrepAndDirectWgsl
+    - engine/src/shaders/lighting/megalights_v2.ts#megaLightsV2DetDirectWgsl
+    - engine/src/shaders/lighting/megalights_v2.ts#megaLightsV2StochRayGenWgsl
+    - engine/src/shaders/lighting/megalights_v2.ts#megaLightsV2ShadeLitStochWgsl
     - engine/src/shaders/vsm/vsm_sampling.ts#vsm_sample_jimenez_fourteen
     - engine/src/shaders/vsm/vsm_geometry.ts#prepare_source
     - engine/src/shaders/vsm/vsm_local_sampling.ts#vsm_sample_local_shadow_mode
