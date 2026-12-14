@@ -111,7 +111,7 @@
       ],
       "truth": "self-settle",
       "need": "T1-sequence",
-      "owner": "F",
+      "owner": "I",
       "status": "UNCOVERED",
       "gap": "moving-camera T1 sequence (dynamic-t1.mjs supports fixed camera only; camera trajectories owed by I); shadow case already judged against T0 sun visibility"
     },
@@ -172,22 +172,22 @@
       "need": "T0",
       "owner": "F",
       "status": "PASS",
-      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F1 + lightning-w6): SHaRC 2.0 80 B/cell symmetric 2-frame variance hysteresis + active queried dirty-debt drain + O(1) zero-light E_loc clear: offF0DropFrac=78.00% (offF0DirEloc=0), offF2=82.89%, offF4=87.61%; onF0RiseFrac=+18.87%, SHaRC 1st-hop E_loc sharcOnF0=56.36%, sharcOnF2=83.51%, sharcOnF4=99.34%; orbitMinBlock=0.33802 (0 black squares), clears0=clearsAfter=0; lightning-w6 f0 0.0090->0.3535, ghostDeltaF3/F15=0."
+      "evidence": "Card F final (RTX 2060 SUPER, card-f-dynamic-m3b F1 + lightning-w6): SHaRC 2.0 80 B/cell symmetric 2-frame variance hysteresis + event-driven stepBurstLocal/stepBurstBounceTrace/Commit (0 B extra VRAM, 0 ms steady/orbit) + 3-frame probeStepFlush: OFF SHaRC E_loc 100% on f0, Screen GI offF0=84.81%, offF1=94.93% (95.24% run1, T_95%=1f), offF2=98.95% (T_99%=2f), offF4=99.25%; ON SHaRC E_loc 100% on f0, SHaRC E_ind allIndF2=98.20% / onIndF2=93.71..95.60% (T_95%<=2f, allDebt 75782->0 by f4), Screen GI onF0=74.18..79.43% -> onF1=87.60..93.09% -> onF2=92.26..95.36% -> onF30=98.34..99.52%; orbitMinBlock=0.43074 (0 black squares), clears0=clearsAfter=0; lightning-w6 f0 0.0090->0.3535, ghostDeltaF3/F15=0."
     },
     {
       "event": "moving-light",
       "uses": [
         {
           "case": "pg-seed-gi-lab",
-          "pose": "m-fast-pan",
-          "note": "alcoveLightOrbit only as background dynamics"
+          "pose": "t1-alcove",
+          "tool": "tools/diagnostics/dynamic-t1.mjs"
         }
       ],
-      "truth": "T0",
+      "truth": "T1-sequence",
       "need": "T1-sequence",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "fixed-camera single-light Cycles T1 sequence pending (T0 local VSM + orbiting light verified in Card F: card-f-dynamic-m3b F1/F2 PASS, local-vsm 8-light dynamic 0.6451 ms <= 1.40 ms, 4-in-1 alcoveLightOrbit 0 clears/0 NaN)"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, .local/validation/card-f-moving-light-t1.json): fixed-camera moving point light (t1-alcove, alcoveLightOrbit) 5 consecutive 60 FPS frames + pre/rec0/rec30 vs per-frame Cycles 128 spp; geometry + pointLights SHA-256 identityAligned PASS, oneFrameOffsetCaught 4/4 PASS (alignedRelErrMotionRoi 0.29894..0.29954 < shifted 0.30271..0.30344 across 1.19M-1.23M ROI px), lightMovedEveryFrame PASS, parkedFramesShareReference PASS, videoJod=8.138, staticSampleJodMean=8.886, temporalPenaltyJod=0.748, flipMean=0.3770 (max 0.3798); T0 local-vsm 8-light dynamic 0.6451 ms <= 1.40 ms."
     },
     {
       "event": "moving-point-light-pages",
@@ -247,7 +247,7 @@
       "need": "T0",
       "owner": "F",
       "status": "PASS",
-      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F5 + gi-sdf-trace): Plane-2 2-stage non-nested OBB filter -> mip0 Mesh SDF refinement (8-corner analytic trilinear gradient) at 0-frame exact transform; closed shutter t=1.91 (flags=8), open shutter ESCAPE (0 f0 ghost), static 4 cm thin wall t=1.98 (flags=16), revert.gi-local-obb-sdf-f5 misses all three; GiSurfaceCache <=15 storage buffers, 0 B spill."
+      "evidence": "Card F final (RTX 2060 SUPER, card-f-dynamic-m3b F5 + gi-sdf-trace + gi-g3a-local-invalidation): GpuScene same-frame changesSince/effectiveContentRevision + recentTransformMask frame-0 admission + SoA Plane-2 OBB/mip0 (<9.5 cm thin, 8-step single mip0 candidate, Plane-1-first trace); closed shutter t=1.91 (flags=8), open shutter ESCAPE (0 f0 ghost), static 4 cm thin wall t=1.98 (flags=16), frame-0 stationary rigid first-move t=1.4999 (flags=8) & second-move ESCAPE (0 ghost, 0 PAGE_UNKNOWN), revert misses shutter; gi-g3a-local-invalidation PASS (0 clears); shader-isa-audit 57/57 0 B spill (84/129/112 VGPR)."
     },
     {
       "event": "dark-pillar-white-edge",
@@ -262,7 +262,7 @@
       "need": "T0",
       "owner": "F",
       "status": "PASS",
-      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F6): half-res GI closest-foreground 2x2 quad representative (88 VGPR, 0 added) + zero-matrix 3D point-to-plane bilateral upsample honoring NATIVE_GI_UNRESOLVED_SKY; 59.45x contrast silhouette edgeToInnerRatio=1.009 (edgeLeakFracOfBg=0.00016) strictly beats revert 1.015 (0.00026)."
+      "evidence": "Card F final (RTX 2060 SUPER, card-f-dynamic-m3b F6 + real pg-seed-gi-lab/pillars 1080p pre_taa_hdr): half-res GI closest-foreground 2x2 quad representative (88 VGPR, 0 B spill) + Cauchy-Schwarz fast-path 3D point-to-plane bilateral upsample honoring NATIVE_GI_UNRESOLVED_SKY; 60.69x contrast wide pillar edgeToInnerRatio=1.005 (edgeLeakFracOfBg=0.00008), 1-px odd-column thin dark bar x=199 prod 0.00013 (0.002x) vs revert 0.13031 (2.102x white halo); real pg-seed-gi-lab/pillars 18.74x contrast edge1ToInner=1.0853, edge1LeakFrac=0.00480 (0.48% leak, 0 halo)."
     },
     {
       "event": "sun-weather-step",
@@ -286,7 +286,7 @@
       "need": "T1-sequence",
       "owner": "A3",
       "status": "PASS",
-      "evidence": "plan V2 §2.8 + Card F rerun (RTX 2060 SUPER, .local/validation/card-f-dynamic-t1.json): 5 consecutive 60 FPS frames + pre/rec0/rec30, per-frame Cycles 128 spp, geometry identity bound through scene.bin, one-frame offset caught 4/4 (alignedRelErrMotionRoi < shiftedRelErrMotionRoi), rec0=0.24721 == pre=0.24726 (0 recovery ghost), videoJod=6.621, staticSampleJodMean=7.984."
+      "evidence": "plan V2 §2.8 + Card F final rerun (RTX 2060 SUPER, .local/validation/card-f-dynamic-t1-final.json): 5 consecutive 60 FPS frames + pre/rec0/rec30, per-frame Cycles 128 spp, geometry + lights SHA-256 identity bound through scene.bin+scene.json, one-frame offset caught 4/4, rec0=0.24718 vs pre=0.24979 (0 recovery ghost), frame-0 Plane-2 + Sun VSM lifted videoJod 6.621->6.840 (+0.219), staticSampleJodMean 7.984->8.111 (+0.127), temporalPenaltyJod 1.363->1.271 (-0.092)."
     },
     {
       "event": "mirrored-object-move",
@@ -340,7 +340,7 @@
       ],
       "truth": "self-settle",
       "need": "T1-sequence",
-      "owner": "F",
+      "owner": "I",
       "status": "UNCOVERED",
       "gap": "4-in-1 live capture verified in Card F (.local/validation/card-f-4in1-gi-lab.json: shutterAuto+movingBox+alcoveLightOrbit+dynamicCloudsLightning across 5 views, 0 GPU errors/0 clears/0 NaN/0 black blocks); moving-camera T1 Cycles sequence owed by I/TSR-b and J re-check"
     }

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Dynamic T1 sample (refactoring plan V2 §2.5 "动态 T1", A3 / Q8): fixed camera, ONE rigid body moving, against
-// per-frame Cycles references of the same exported world state.
-//   node tools/diagnostics/dynamic-t1.mjs [--pose t1-cornell] [--motion-frames 5] [--samples 128] [--out file.json]
-// Trajectory fixed before the run: pre (box parked) -> enable movingBox -> first change frame + consecutive 60 FPS
+// Dynamic T1 sample (refactoring plan V2 §2.5 "动态 T1", A3 / Q8, Card F moving-light): fixed camera, ONE dynamic
+// subject moving (`--event rigid-body` movingBox or `--event moving-light` alcoveLightOrbit), against per-frame
+// Cycles references of the same exported world state.
+//   node tools/diagnostics/dynamic-t1.mjs [--event rigid-body|moving-light] [--pose t1-cornell|t1-alcove] [--motion-frames 5] [--samples 128] [--out file.json]
+// Trajectory fixed before the run: pre (subject parked) -> enable dynamics -> first change frame + consecutive 60 FPS
 // frames -> disable -> recovery frame and +30 frames. Every capture records the production linear HDR, the
-// camera and the SHA-256 of the exported geometry; Cycles renders run after the browser closes (host RAM).
-// Identity: each Cycles directory's scene.bin must hash to the geometry of the engine frame it is paired with.
+// camera and the SHA-256 of the exported geometry + lights; Cycles renders run after the browser closes (host RAM).
+// Identity: each Cycles directory's scene.bin + scene.json lights must hash to the world state of the paired frame.
 // Negative control: pairing every motion frame with the NEXT frame's reference (one-frame offset) must be caught
 // by the identity check, and the motion-ROI error of the shifted pairing is reported next to the aligned one.
 // The consecutive motion frames go through the real video scorer (video-metrics.py: ColorVideoVDP video mode).
@@ -25,21 +26,38 @@ const CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const OFF = { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
 const W709 = [0.2126, 0.7152, 0.0722];
+const EVENTS = Object.freeze({
+  "rigid-body": { defaultPose: "t1-cornell", dynamics: { ...OFF, movingBox: true }, movedCheck: "bodyMovedEveryFrame" },
+  "moving-light": { defaultPose: "t1-alcove", dynamics: { ...OFF, alcoveLightOrbit: true }, movedCheck: "lightMovedEveryFrame" }
+});
 const args = (() => {
-  const o = { pose: "t1-cornell", motionFrames: 5, samples: 128, out: null };
+  const o = { event: "rigid-body", pose: null, motionFrames: 5, samples: 128, out: null };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i++) {
-    if (a[i] === "--pose") o.pose = a[++i];
+    if (a[i] === "--event") o.event = a[++i];
+    else if (a[i] === "--pose") o.pose = a[++i];
     else if (a[i] === "--motion-frames") o.motionFrames = Math.max(4, Number(a[++i]));
     else if (a[i] === "--samples") o.samples = Number(a[++i]);
     else if (a[i] === "--out") o.out = a[++i];
     else throw new Error(`unknown option ${a[i]}`);
   }
+  const ev = EVENTS[o.event];
+  if (!ev) throw new Error(`unknown event ${o.event} (expected: ${Object.keys(EVENTS).join(", ")})`);
+  o.pose ??= ev.defaultPose;
   return o;
 })();
 
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const bytesOf = (g) => (Buffer.isBuffer(g) ? g : Buffer.from(g.buffer ?? g, g.byteOffset ?? 0, g.byteLength ?? undefined));
+const lightsOf = (desc) => ({
+  pointLights: desc?.pointLights ?? [],
+  spotLights: desc?.spotLights ?? [],
+  rectLights: desc?.rectLights ?? [],
+  directionalLights: desc?.directionalLights ?? [],
+  sun: desc?.sun ?? null
+});
+const lightHashOf = (desc) => sha(Buffer.from(JSON.stringify(lightsOf(desc))));
+const stateHashOf = (geomBytes, desc) => sha(Buffer.concat([geomBytes, Buffer.from(JSON.stringify(lightsOf(desc)))]));
 const lum = (v, i) => W709[0] * v[i * 3] + W709[1] * v[i * 3 + 1] + W709[2] * v[i * 3 + 2];
 
 /** Relative mean absolute luminance error of e vs c over pixels in mask (or all finite pixels). */
@@ -60,12 +78,13 @@ async function main() {
   const pose = caseDef.poses.find((p) => p.id === args.pose);
   if (!pose) throw new Error(`unknown pose ${args.pose}`);
   const t0 = Date.now();
-  const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `dynamic-t1-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`);
+  const eventDef = EVENTS[args.event];
+  const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `dynamic-t1-${args.event}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`);
   const framesDir = join(outRoot, "frames");
   mkdirSync(framesDir, { recursive: true });
   const caps = [];
   let display, width, height, camera;
-  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "a3-dynamic-t1", waitMs: 120_000 });
+  const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: `a3-dynamic-t1-${args.event}`, waitMs: 120_000 });
   let session;
   let stepped = 0;
   try {
@@ -85,12 +104,16 @@ async function main() {
       const ch = await captureChannels(session, ["linear_hdr", "depth_linear"], { float32: false });
       const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
       width = ch.linear_hdr.width; height = ch.linear_hdr.height; camera = ch.depth_linear.meta.camera;
-      const geomHash = sha(bytesOf(exported.geom));
-      caps.push({ label, phase, stepped, engine: pick(ch.linear_hdr, [0, 1, 2]), exported, camera, geomHash });
-      log("captured", { label, phase, stepped, geomHash: geomHash.slice(0, 12) });
+      const geomBytes = bytesOf(exported.geom);
+      const geomHash = sha(geomBytes);
+      const lightHash = lightHashOf(exported.desc);
+      const stateHash = stateHashOf(geomBytes, exported.desc);
+      const pointLightPositions = (exported.desc.pointLights ?? []).map((p) => p.position.map((v) => +v.toFixed(4)));
+      caps.push({ label, phase, stepped, engine: pick(ch.linear_hdr, [0, 1, 2]), exported, camera, geomHash, lightHash, stateHash, pointLightPositions });
+      log("captured", { event: args.event, label, phase, stepped, geomHash: geomHash.slice(0, 12), lightHash: lightHash.slice(0, 12), ...(args.event === "moving-light" ? { pointLightPositions } : {}) });
     };
     await grab("pre", "before");
-    await adapter.setDynamics(session, { ...OFF, movingBox: true });
+    await adapter.setDynamics(session, eventDef.dynamics);
     const w = await adapter.waitForFrames(session);
     stepped += w.stepped ?? 0;
     for (let k = 0; k < args.motionFrames; k++) {
@@ -123,33 +146,63 @@ async function main() {
     for (let i = 0; i < m.length; i++) { const a = lum(c.cycles, i), b = lum(pre.cycles, i); if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 0.05 * Math.max(b, 1e-3)) m[i] = 1; }
     return m;
   };
-  const identity = (eng, ref) => sha(readFileSync(join(ref.t1.dir, "scene.bin"))) === eng.geomHash;
+  const refStateHashCache = new Map();
+  const refStateHash = (ref) => {
+    const dir = ref.t1.dir;
+    if (!refStateHashCache.has(dir)) {
+      const refGeom = readFileSync(join(dir, "scene.bin"));
+      const refScene = JSON.parse(readFileSync(join(dir, "scene.json"), "utf8"));
+      refStateHashCache.set(dir, { geomHash: sha(refGeom), lightHash: lightHashOf(refScene), stateHash: stateHashOf(refGeom, refScene) });
+    }
+    return refStateHashCache.get(dir);
+  };
+  const identity = (eng, ref) => {
+    const r = refStateHash(ref);
+    return r.geomHash === eng.geomHash && r.lightHash === eng.lightHash && r.stateHash === eng.stateHash;
+  };
   const rows = valid.map((c) => {
     const roi = roiOf(c);
     const roiPx = roi ? roi.reduce((a, b) => a + b, 0) : 0;
-    return { label: c.label, phase: c.phase, identity: identity(c, c), cycles: { cached: c.t1.cached, dir: c.t1.dir }, relErrFrame: relErr(c.engine, c.cycles), relErrMotionRoi: roiPx ? relErr(c.engine, c.cycles, roi) : null, motionRoiPx: roiPx };
+    return {
+      label: c.label,
+      phase: c.phase,
+      identity: identity(c, c),
+      ...(args.event === "moving-light" ? { pointLightPositions: c.pointLightPositions } : {}),
+      cycles: { cached: c.t1.cached, dir: c.t1.dir },
+      relErrFrame: relErr(c.engine, c.cycles),
+      relErrMotionRoi: roiPx ? relErr(c.engine, c.cycles, roi) : null,
+      motionRoiPx: roiPx
+    };
   });
   const motion = valid.filter((c) => c.phase === "first-change" || c.phase === "motion");
   const shifted = motion.slice(0, -1).map((c, k) => {
     const next = motion[k + 1], roi = roiOf(next);
     return { engine: c.label, reference: next.label, identity: identity(c, next), relErrMotionRoi: roi ? relErr(c.engine, next.cycles, roi) : null, alignedRelErrMotionRoi: rows.find((r) => r.label === c.label)?.relErrMotionRoi ?? null };
   });
-  const moved = new Set(motion.map((c) => c.geomHash)).size === motion.length;
+  const moved = args.event === "moving-light"
+    ? new Set(motion.map((c) => c.lightHash)).size === motion.length
+    : new Set(motion.map((c) => c.geomHash)).size === motion.length;
   const checks = {
     complete: valid.length === caps.length ? "PASS" : "INVALID",
     identityAligned: rows.every((r) => r.identity) ? "PASS" : "INVALID",
     oneFrameOffsetCaught: shifted.length && shifted.every((s) => !s.identity) ? "PASS" : "FAIL",
-    bodyMovedEveryFrame: moved ? "PASS" : "INVALID",
-    parkedFramesShareReference: caps.filter((c) => c.phase !== "first-change" && c.phase !== "motion").every((c) => c.geomHash === pre.geomHash) ? "PASS" : "INFO"
+    [eventDef.movedCheck]: moved ? "PASS" : "INVALID",
+    parkedFramesShareReference: caps.filter((c) => c.phase !== "first-change" && c.phase !== "motion").every((c) => c.stateHash === pre.stateHash) ? "PASS" : "INFO"
   };
 
-  // Real video scorer on the consecutive motion frames (engine vs Cycles as the reference).
+  // Real video scorer on the consecutive motion frames (engine vs Cycles as the reference), plus pre/rec0 visual anchors.
   motion.forEach((c, f) => {
     const tag = String(f).padStart(3, "0");
     writeFileSync(join(framesDir, `f${tag}_engine.png`), encodePng(width, height, display.apply(c.engine, width, height)));
     writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(width, height, display.apply(c.cycles, width, height)));
   });
-  writeFileSync(join(outRoot, "video-summary.json"), JSON.stringify({ protocol: "eengine-video-parity-v1", caseId: CASE, reference: "T1 Cycles per frame", frames: motion.length, fps: 60, renderScale: 1.0, outputResolution: [width, height], internalResolution: [width, height] }, null, 2));
+  for (const anchor of ["pre", "rec0", "rec30"]) {
+    const c = valid.find((x) => x.label === anchor);
+    if (!c) continue;
+    writeFileSync(join(framesDir, `${anchor}_engine.png`), encodePng(width, height, display.apply(c.engine, width, height)));
+    writeFileSync(join(framesDir, `${anchor}_ref.png`), encodePng(width, height, display.apply(c.cycles, width, height)));
+  }
+  writeFileSync(join(outRoot, "video-summary.json"), JSON.stringify({ protocol: "eengine-video-parity-v1", caseId: CASE, event: args.event, reference: "T1 Cycles per frame", frames: motion.length, fps: 60, renderScale: 1.0, outputResolution: [width, height], internalResolution: [width, height] }, null, 2));
   let video = null;
   try {
     const py = JSON.parse(readFileSync(resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json"), "utf8")).pythonAudit;
@@ -162,8 +215,8 @@ async function main() {
   checks.videoScored = video.status;
 
   const status = combine(Object.values(checks).filter((s) => s !== "INFO"));
-  const summary = { protocol: "eengine-a3-dynamic-t1-v1", case: CASE, pose: args.pose, samples: args.samples, fps: 60, resolution: [width, height], wallMs: Date.now() - t0, status, checks, rows, shifted, video, out: outRoot, note: "engine-vs-Cycles errors are the measured engine gap (reported, not gated by A); the reference noise floor is the static two-seed result" };
-  const out = args.out ? resolve(args.out) : join(resolve(REPO_ROOT, ".local/validation"), `a3-dynamic-t1-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}.json`);
+  const summary = { protocol: "eengine-a3-dynamic-t1-v1", case: CASE, event: args.event, pose: args.pose, samples: args.samples, fps: 60, resolution: [width, height], wallMs: Date.now() - t0, status, checks, rows, shifted, video, out: outRoot, note: "engine-vs-Cycles errors are the measured engine gap (reported, not gated by A); the reference noise floor is the static two-seed result" };
+  const out = args.out ? resolve(args.out) : join(resolve(REPO_ROOT, ".local/validation"), `a3-dynamic-t1-${args.event}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}.json`);
   mkdirSync(resolve(out, ".."), { recursive: true });
   writeFileSync(out, JSON.stringify(summary, null, 2));
   log("done", { status, checks, video, wallMs: summary.wallMs, out });

@@ -196,6 +196,18 @@ async function collectCoreShaders() {
     () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
     "gi_surface_cache_apply"
   );
+  await safeAdd(
+    "gi_surface_cache_step_burst_local",
+    "gi",
+    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
+    "gi_surface_cache_step_burst_local"
+  );
+  await safeAdd(
+    "gi_surface_cache_step_burst_bounce_trace",
+    "gi",
+    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
+    "gi_surface_cache_step_burst_bounce_trace"
+  );
   await safeAdd("gi_scene_query", "gi", () => giQuery.giSceneQueryWgsl(false, false, 4));
   await safeAdd("gi_screen_probe_place", "gi", () => giProbe.giScreenProbePlaceWgsl());
   await safeAdd("gi_screen_probe_screen_trace", "gi", () => giProbe.giScreenProbeScreenTraceWgsl(false, 4));
@@ -450,6 +462,36 @@ function extractComputeEntryPoints(wgsl) {
   return matches.map((m) => m[1]);
 }
 
+/**
+ * Strip all `@compute` entry points except `targetEntry` so Naga emits a single-entry SPIR-V
+ * module; AMD RGA `vk-spv-offline` otherwise ignores `--cs-entry` and compiles entry #0 (e.g.,
+ * `gi_surface_cache_clear` at 636 B / 11 VGPR instead of `gi_surface_cache_update_trace`).
+ */
+function isolateComputeEntryPoint(wgsl, targetEntry) {
+  let code = wgsl;
+  for (let round = 0; round < 64; round++) {
+    const re = /@compute\b[\s\S]*?\bfn\s+([A-Za-z0-9_]+)\s*\(/g;
+    let m;
+    let removed = false;
+    while ((m = re.exec(code)) !== null) {
+      const name = m[1];
+      if (name === targetEntry) continue;
+      const openParen = code.indexOf("(", m.index);
+      const closeParen = findMatchingDelim(code, openParen, "(", ")");
+      if (closeParen < 0) continue;
+      const openBrace = code.indexOf("{", closeParen);
+      if (openBrace < 0) continue;
+      const closeBrace = findMatchingDelim(code, openBrace, "{", "}");
+      if (closeBrace < 0) continue;
+      code = code.slice(0, m.index) + code.slice(closeBrace + 1);
+      removed = true;
+      break;
+    }
+    if (!removed) break;
+  }
+  return code;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   fs.mkdirSync(opts.outDir, { recursive: true });
@@ -479,11 +521,18 @@ async function main() {
         continue;
       }
 
-      // 1. Parse & validate WGSL -> SPIR-V via naga-wasm
+      // 1. Parse & validate WGSL -> SPIR-V via naga-wasm (isolate target compute entry point!)
       let spvBytes;
       const wgslLines = item.wgsl.split(/\r?\n/).length;
       const portabilityNotes = [];
-      const prepWgsl = preprocessWgslForNaga(item.wgsl, portabilityNotes);
+      const entryPoints = extractComputeEntryPoints(item.wgsl);
+      const entry =
+        item.entry ||
+        entryPoints.find((e) => e !== "gi_world_trace_batch") ||
+        entryPoints[entryPoints.length - 1] ||
+        "main";
+      const isolatedWgsl = entryPoints.length > 1 ? isolateComputeEntryPoint(item.wgsl, entry) : item.wgsl;
+      const prepWgsl = preprocessWgslForNaga(isolatedWgsl, portabilityNotes);
       try {
         const mod = naga.parseWgsl(prepWgsl);
         const info = naga.validate(mod);
@@ -504,13 +553,6 @@ async function main() {
       const csvBase = path.join(tmpDir, `${item.name}.csv`);
       const isaBase = path.join(tmpDir, `${item.name}.isa`);
       fs.writeFileSync(spvPath, spvBytes);
-
-      const entryPoints = extractComputeEntryPoints(item.wgsl);
-      const entry =
-        item.entry ||
-        entryPoints.find((e) => e !== "gi_world_trace_batch") ||
-        entryPoints[entryPoints.length - 1] ||
-        "main";
 
       // 2. Run AMD RGA offline compiler for target ASIC (default gfx1100 RDNA3)
       const rgaArgs = [
