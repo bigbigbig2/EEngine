@@ -186,9 +186,9 @@ describe("M3 Channel B Ground-Cover ABI & Math", () => {
       physicalSun: true,
       hasLights: true,
       windEnabled: true,
-      bendSss: true
+      sunShadowMask: true
     });
-    assert.ok(shadeWgsl.includes("cs_ground_cover_shade") && shadeWgsl.includes("bend_sss_tex"));
+    assert.ok(shadeWgsl.includes("cs_ground_cover_shade") && shadeWgsl.includes("sun_shadow_mask"));
   });
 
   it("enforces authored 3D mesh-prototype ABI, disjoint vis sentinel, and mesh WGSL shaders", () => {
@@ -251,9 +251,9 @@ describe("M3 Channel B Ground-Cover ABI & Math", () => {
       physicalSun: true,
       hasLights: true,
       windEnabled: true,
-      bendSss: true
+      sunShadowMask: true
     });
-    assert.ok(shadeTemporal.includes("textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 1u, 0u, 1u))"));
+    assert.ok(shadeTemporal.includes("textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 0u, 0u, 0u))"));
     assert.ok(!shadeTemporal.includes("vec4u(GC_IDENTITY_SENTINEL, inst_idx"));
     assert.ok(shadeTemporal.includes("if ((packed & 0x7ffffu) == GC_VIS_MESH_PIXEL)"));
     assert.ok(shadeTemporal.includes("let delta_wind = (mw_prev - mw_curr)"));
@@ -263,12 +263,12 @@ describe("M3 Channel B Ground-Cover ABI & Math", () => {
       physicalSun: true,
       hasLights: true,
       windEnabled: true,
-      bendSss: true
+      sunShadowMask: true
     });
     assert.ok(
       meshShade.includes("vs_ground_cover_mesh_shade") &&
       meshShade.includes("fs_ground_cover_mesh_shade") &&
-      meshShade.includes("bend_sss_tex") &&
+      meshShade.includes("sun_shadow_mask") &&
       meshShade.includes("foliage_wind_sample_2d")
     );
   });

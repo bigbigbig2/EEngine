@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  BEND_SSS_MAX_LOCAL_LIGHTS,
-  createDefaultBendContactShadowSettings,
-  selectHeroContactShadowLights
-} from "../../.test-dist/render/lighting/BendScreenSpaceShadowsPass.js";
+  createDefaultContactShadowSettings
+} from "../../.test-dist/render/lighting/SunShadowPass.js";
 import {
   LOCAL_EXPOSURE_GRID_X,
   LOCAL_EXPOSURE_GRID_Y,
@@ -24,30 +22,10 @@ globalThis.GPUBufferUsage ??= { STORAGE: 0x80, UNIFORM: 0x40, COPY_DST: 0x08 };
 const { nativeLocalLighting } = await import("../../.test-dist/shaders/native/native_local_lighting.js");
 const { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } = await import("../../.test-dist/shaders/native/native_surface.js");
 
-test("selectHeroContactShadowLights deterministically ranks up to 4 foreground Hero Local Lights", () => {
-  const defaults = createDefaultBendContactShadowSettings();
-  assert.equal(defaults.maxLocalLights, BEND_SSS_MAX_LOCAL_LIGHTS);
-  assert.equal(defaults.localMaxDistance, 18);
-
-  const candidates = [
-    { tuple: 0, position: [0, 2, 12], intensity: 20, distance: 20, castsShadow: true },
-    { tuple: 1, position: [0, 2, 2], intensity: 15, distance: 15, castsShadow: true },
-    { tuple: 2, position: [0, 2, 3], intensity: 30, distance: 15, castsShadow: false },
-    { tuple: 3, position: [0, 2, 50], intensity: 200, distance: 10, castsShadow: true }, // out of range
-    { tuple: (1 << 24) | 0, position: [0, 2, 2.5], intensity: 22, distance: 14, castsShadow: true },
-    { tuple: 4, position: [0, 2, 4], intensity: 18, distance: 16, castsShadow: true }
-  ];
-  const selected = selectHeroContactShadowLights(candidates, [0, 2, 0], 4, 18);
-  assert.equal(selected.length, 4);
-  // Nearest shadow-casting lights rank first; distant light (z=50) is culled
-  assert.equal(selected[0].tuple, 1);
-  assert.equal(selected[1].tuple, (1 << 24) | 0);
-  assert.ok(selected.every((item) => item.tuple !== 3));
-  assert.deepEqual(
-    selected.map((s) => s.channel),
-    [0, 1, 2, 3]
-  );
-  assert.equal(selectHeroContactShadowLights(candidates, [0, 2, 0], 0, 18).length, 0);
+test("SunShadowPass (Card H2) retires BendScreenSpaceShadowsPass while keeping ContactShadowSettings defaults", () => {
+  const defaults = createDefaultContactShadowSettings();
+  assert.equal(defaults.enabled, "auto");
+  assert.ok(defaults.surfaceThickness > 0 && defaults.surfaceThickness < 0.1);
 });
 
 test("FinalPixelAbi packs 80 B lighting_ranges with 4 hero contact shadow tuples", () => {

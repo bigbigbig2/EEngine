@@ -10,6 +10,12 @@ verifies:
     - engine/src/render/surface/NativeExecutionTiles.ts
     - engine/src/shaders/native/native_surface.ts
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
+    - engine/src/render/lighting/SunShadowPass.ts
+    - engine/src/render/lighting/SharedShadowVolumePass.ts
+    - engine/src/shaders/lighting/sun_shadow_v2.ts
+    - engine/src/shaders/lighting/megalights_v2.ts
+    - engine/src/shaders/lighting/shared_shadow_volume.ts
+    - engine/src/shaders/vsm/vsm_cull_aux.ts
     - engine/src/shaders/ao/inline_vbao.ts
     - engine/src/shaders/gi/gi_cwbvh8.ts
     - engine/src/render/reflections/SssrRuntime.ts
@@ -34,9 +40,9 @@ verifies:
 
 | 阶段 / Owner | 核心源码入口 | 当前实现事实 |
 | :--- | :--- | :--- |
-| **G-Buffer** | `NativeSurface.ts`、`native_packet_visibility.ts`、`native_execution_bins.ts` | 2B 硬件路径和剩余 winner 的 Compute 求值共享 Split MRT。基础 RT0/1/2 共 16 B/px，扩展 RT3 开启时整图另分配 16 B/px。uniform tile 保留 8×8 局部性，mixed tile 再压实。 |
-| **太阳** | VSM（`render/vsm/*`）、`OpaqueDeferredLightingPass` 的 `sun shadow mask` | VSM 页采样（PCF / PCSS）+ 云影，在 DeferredResolve 中计算。 |
-| **局部光** | `LocalLightWorkGenerator.ts`、`OpaqueDeferredLightingPass.ts`、`restir_di.ts` | 工作生成的 DIRECT/SPARSE 与着色选路分开。正常时域输入下，按 `activeLocalLightIds.length` 选路，≤8 直算，9–16 有活动局部阴影走 B、否则 A，>16 走 B。矩形光 LTC、局部 VSM、Bend 与额外 ambient fill 各自核账。 |
+| **G-Buffer** | `NativeSurface.ts`、`native_packet_visibility.ts`、`native_execution_bins.ts` | Card G 落地 `Hybrid 2B-Uber` + `8×8` 双位图 `POPC` 稀疏闭包池（退役全屏 `RT3`），基础 `RT0..RT2` 共 16 B/px；uniform tile 保留 8×8 局部性，mixed tile 再压实。 |
+| **太阳** | VSM 2.0（`render/vsm/*` + `vsm_cull_aux.ts`）、`SunShadowPass.ts`、`sun_shadow_v2.ts` | Card H2 落地 `VSM_BORDER = 0` `4096²` 无边距单池（退役静态双池与 `BendScreenSpaceShadowsPass`）+ `N=3 SW-OMM` 稀疏不透明微图 + `vsm_cull_aux` 8×8 PageHZB/膨胀 `ReceiverMask`；3 阶段混合太阳阴影（`0–25 cm` `groundCoverDepth` 1-FMA Reverse-Z 预步进 + `Merged-CWBVH-8` 双界面有色玻璃透射 + 去 Halton 抖动漂移时域与后验方差椭圆 `SIGMA-Pyramid`）输出 `rgba8unorm` `sun_shadow_mask`，并按需向雾供 `64×36×32` `SharedShadowVolumePass`（雾关 `0 Pass / 0 B`）。 |
+| **局部光** | `LocalLightWorkGenerator.ts`、`OpaqueDeferredLightingPass.ts`、`megalights_v2.ts`、`LocalVsmDirector.ts` | 工作生成的 DIRECT/SPARSE 与着色选路分开。Card H2 彻底退役 `32 B/px` ReSTIR Mode B 与 `158°` 假针孔 `RectAreaLight`：有阴影 `RectAreaLight`、`>2` 阴影局部光或 `>16` 溢出光走无偏三核 `MegaLightsV2`（确定性分瓣奇偶 + 最多 2 次纯 ALU Heitz `VNDF` + 解析 `MRP` + OpenPBR 1.1 清漆直接光 + `16 B/px` RGB9E5 历史 + `ReBLUR-lite`）；`3..16` 无阴影局部光走 0-B Mode A VRS；`<=2` 点/聚光走直算/Local VSM。 |
 | **AO** | `shaders/ao/inline_vbao.ts`、`OpaqueDeferredLightingPass.ts`、`GlobalIlluminationSettings.ts` | Card H/M5 退役 `ContactAoPass` 与 `XeGtao*`：开启时执行 1 个超薄半分辨率 `32-bit VBAO` Compute Pass（`16-tap + HZB < 0.35 m`、`2×2` Checkerboard 帧间抖动、双瓣 `Bitmask-GGX`），Pass 2B 复用 GI 6×6 LDS 双边权重与条件区间比 `W_micro(ρ)`；关闭态严格 `0 Pass / 0 B`。 |
 | **GI** | `GiSceneLease.ts`、`GiWorldSdf.ts`、`GiSurfaceCache.ts`、`GiScreenProbes.ts`、`GiSceneMaterials.ts`、`GiDynamicClassifier.ts` | 三级稀疏 World SDF（`0.1 / 0.5 / 2.0 m`，L2 远场覆盖 `±161 m XZ / ±63 m Y`）+ 每页 4 B 覆盖原因标志；`2¹⁸` 个 `72 B/cell`（`18.00 MiB` + `32 KiB` 活跃位图）墓碑安全开放寻址 `SHaRC 2.0` 表面缓存（128-WG 活跃位图 `decay` + 间接派发 + `SH-L2` 屏幕探针就地回灌）；空间页脏位图与 `4C` 计数-扫描-散射命中材质队列；每 16 px 一探针，`performance/quality` 各 8/32 射线、4×4/8×8 八面体。 |
 | **反射** | `SssrRuntime.ts`、`sssr_intersect.ts`、`GlobalIlluminationSettings.ts` | 屏幕 Hi-Z、上一提交雾前辐亮度、GI 方向探针与有界世界查询（L2 远场扩至 `144/512 m`）。GI 实际激活时 `giEffectiveSssrSettings` 默认收窄上限到 `0.35`；V2 `H/M7` 将重构为 `HybridReflectionsRuntime`（`64-Bin` 解耦与 `r < 0.25` 精确三角补查）。 |
@@ -67,4 +73,4 @@ verifies:
 ## 已知缺口与待处理项
 
 - **单帧热点与冷编译耦合**：Bistro `NativeSurface` 受遗留 `!usesVt` 门控与 `24` 类上限溢出影响约 `4.51–6.42 ms`，冷启动 50 材质 PSO 编译窗 `28–47.6 s`（详见 [PSO 分账](../performance/pso.md) 与 [终局架构 V2 §3.1 / §8.2](../design/eengine-endgame-architecture-v2.md)）。现已按 V2 排入 **D**（已闭合：清零同步 PSO + 单 `GPUShaderModule` WGSL `override` 特化 + 通用 2-PSO `1/8 VT Feedback`）与 **G**（解除 `!usesVt` 落地 `Hybrid 2B-Uber` + `MicroVisAttrInterpolate` + `8×8` 变长闭包池退役全屏 `RT3`）。
-- **阴影与多光源/透明终局闭环（校准版 `V2-H2-Ultra`）**：现役 VSM 仍为 `72×72` 含边距双池（`4/8 GiB` 连同 `48 B/px` ReSTIR Mode B 占 `179.12 / 615.42 MiB`）、松林 `needle-backlight` VSM 耗 `8.454 ms`、太阳默认非接触硬化/PCSS `<= 6` 纹素、双面 `RectAreaLight` 无阴影/单面 `158°` 针孔近似、`> 8` 阴影局部光触发 `15–17 ms` ReSTIR Mode B 断崖且跳过 `Transparent` 几何。已排入 **G.5（稀疏 `N=3 SW-OMM`）→ H/M5（`Merged-CWBVH-8` 双模阴影入口）→ H2（校准版 `V2-H2-Ultra`：`VSM 2.0` `4096²` 无边距单池 + `SMRT` 膨胀 `8×4 ReceiverMask` + `0–25 cm groundCoverDepth` 预步进 + 后验方差椭圆 `SIGMA-Pyramid` + Heitz `VNDF` 分瓣多光解调 + `64×36×32` 共享体素阴影体）→ I/M6（体积雾消费阴影体与通用弯曲玻璃焦散）**，详见 [终局架构 V2 §6.4](../design/eengine-endgame-architecture-v2.md#64-vsm-20-底层光栅混合半影光追阴影与自适应-megalightsh2-阴影终局设计) 与 [重构计划 V2 §5 H2](../design/eengine-endgame-refactoring-plan-v2.md#h2--v2-h2-ultra-阴影终局vsm-20-单池--25cm-深度预步进椭圆-sigma--heitz-vndf-分瓣多光)。
+- **阴影与多光源/透明终局闭环（Card H2 已闭合）**：`V2-H2-Ultra` 四大支柱（`VSM 2.0` `4096²` 无边距单池 + `N=3 SW-OMM`、`SunShadowPass` 3 阶段混合光追太阳阴影 + 椭圆 `SIGMA-Pyramid`、无偏三核 `MegaLightsV2`、`SharedShadowVolumePass` 共享体素阴影体）已合入并完成 RTX 2060 SUPER 全栈验收，详见[主链性能账本](../performance/main-chain.md#5-card-h2-v2-h2-ultra-阴影终局实测账rtx-2060-super-8-gib解锁-19201935-mhz-boost2026-12-14)。下游 **I/M6** 接管体积雾消费 `SharedShadowVolume` 与通用弯曲玻璃焦散。

@@ -423,8 +423,8 @@ test("M8 VSM page-caster Roofline budget & Tier-0/Tier-1 fairness eliminate 248-
     RangeError
   );
 
-  // 3. VsmGeometryRaster scratch capacity stays pinned to configured dirtyPageBudget (0 buffer recreation / 0 shader recompile)
-  assert.equal(resolveVsmEffectivePageBudget(3136, VSM_DEFAULT_SETTINGS.dirtyPageBudget, false), 64);
+  // 3. VsmGeometryRaster scratch capacity stays pinned to configured dirtyPageBudget (VSM 2.0 = 48)
+  assert.equal(resolveVsmEffectivePageBudget(3136, VSM_DEFAULT_SETTINGS.dirtyPageBudget, false), 48);
   assert.equal(
     resolveVsmEffectivePageBudget(3136, VSM_DEFAULT_SETTINGS.dirtyPageBudget, true),
     VSM_WPO_SEPARATED_DIRTY_BUDGET
@@ -480,7 +480,7 @@ test("M8 VSM page-caster Roofline budget & Tier-0/Tier-1 fairness eliminate 248-
   );
   const budgetWord = packedForest[11];
   assert.equal(budgetWord & 0xffff, 8, "Static dirty budget throttles to 8 on 60k forest");
-  assert.equal(budgetWord >>> 16, 256, "Dynamic-only WPO budget stays 256 in high16");
+  assert.equal(budgetWord >>> 16, 48, "Dynamic-only WPO budget stays 48 (VSM 2.0 DeferredInvalidationBudget) in high16");
 
   // 5. Work-conserving Tier-0 Coarse / Tier-1 Uncommitted Fine split
   assert.ok(VSM_ALLOCATE_PAGES_WGSL.includes("let static_budget = base_static_budget;"));

@@ -164,17 +164,53 @@ async function collectCoreShaders() {
   await safeAdd("deferred_restir_modeA_coarse", "lighting", () =>
     deferredMod.opaqueDeferredRestirModeACoarseWgsl({ ...baseProfile, restirMode: "modeA" })
   );
-  await safeAdd("deferred_restir_modeB_initial", "lighting", () =>
-    deferredMod.opaqueDeferredRestirModeBInitialWgsl()
+  const megaV2Mod = await importEngineModule("shaders/lighting/megalights_v2.js");
+  await safeAdd("megalights_v2_prep_and_direct_nolocal", "lighting", () =>
+    megaV2Mod.megaLightsV2PrepAndDirectWgsl(false)
   );
-  await safeAdd("deferred_restir_modeB_spatial", "lighting", () =>
-    deferredMod.opaqueDeferredRestirModeBSpatialWgsl({ ...baseProfile, restirMode: "modeB" })
+  await safeAdd("megalights_v2_prep_and_direct", "lighting", () =>
+    megaV2Mod.megaLightsV2PrepAndDirectWgsl(true)
+  );
+  await safeAdd("megalights_v2_cwbvh8_trace_opaque", "lighting", () =>
+    megaV2Mod.megaLightsV2Cwbvh8TraceWgsl(false)
+  );
+  await safeAdd("megalights_v2_cwbvh8_trace_transmissive", "lighting", () =>
+    megaV2Mod.megaLightsV2Cwbvh8TraceWgsl(true)
+  );
+  await safeAdd("megalights_v2_temporal_reblur_lite", "lighting", () =>
+    megaV2Mod.megaLightsV2TemporalAndReblurLiteWgsl(false)
   );
   await safeAdd("deferred_megalights_denoise", "lighting", () =>
     deferredMod.opaqueDeferredMegaLightsDenoiseWgsl()
   );
-  await safeAdd("deferred_sun_shadow_vsm_bendsss", "shadows", () =>
-    deferredMod.opaqueDeferredSunShadowWgsl("stable-pcf", true)
+  const sunV2Mod = await importEngineModule("shaders/lighting/sun_shadow_v2.js");
+  await safeAdd("sun_shadow_v2_classify_premarch", "shadows", () =>
+    sunV2Mod.sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, "smrt", true)
+  );
+  await safeAdd("sun_shadow_v2_cwbvh8_active_tiles_opaque", "shadows", () =>
+    sunV2Mod.sunShadowCwbvh8ActiveTilesWgsl(false, true)
+  );
+  await safeAdd("sun_shadow_v2_cwbvh8_active_tiles_transmissive", "shadows", () =>
+    sunV2Mod.sunShadowCwbvh8ActiveTilesWgsl(true, true)
+  );
+  await safeAdd("sun_shadow_v2_temporal_accum", "shadows", () =>
+    sunV2Mod.sunShadowTemporalAccumWgsl(false)
+  );
+  await safeAdd("sun_shadow_v2_dilate_pyr0", "shadows", () =>
+    sunV2Mod.SUN_SHADOW_DILATE_AND_PYR0_WGSL
+  );
+  await safeAdd("sun_shadow_v2_pyr_down", "shadows", () =>
+    sunV2Mod.SUN_SHADOW_PYR_DOWN_WGSL
+  );
+  await safeAdd("sun_shadow_v2_sigma_resolve", "shadows", () =>
+    sunV2Mod.sunShadowSigmaResolveWgsl(false, true)
+  );
+  const shvMod = await importEngineModule("shaders/lighting/shared_shadow_volume.js");
+  await safeAdd("shared_shadow_volume_opaque", "shadows", () =>
+    shvMod.sharedShadowVolumeWgsl({ vsm: true, clouds: true, cwbvh: true, transmissive: false })
+  );
+  await safeAdd("shared_shadow_volume_transmissive", "shadows", () =>
+    shvMod.sharedShadowVolumeWgsl({ vsm: true, clouds: true, cwbvh: true, transmissive: true })
   );
   await safeAdd("deferred_half_res_gi", "gi", () =>
     deferredMod.opaqueDeferredHalfResGiWgsl(nativeSurfaceMod.NATIVE_GI_DIFFUSE_WGSL, false)
@@ -262,17 +298,19 @@ async function collectCoreShaders() {
   await safeAdd("gi_screen_probe_sh_spatial", "gi", () => giProbe.giScreenProbeShSpatialWgsl(1));
   await safeAdd("gi_edge_stabilize", "gi", () => giProbe.giEdgeStabilizeWgsl());
 
-  // 6. VSM Shadows & BendSSS
+  // 6. VSM 2.0 Shadows & Cull Aux (Card H2; BendSSS retired & deleted)
   const vsmDemand = await importEngineModule("shaders/vsm/vsm_receiver_demand.js");
   const vsmLocalDemand = await importEngineModule("shaders/vsm/vsm_local_demand.js");
   const vsmAlloc = await importEngineModule("shaders/vsm/vsm_allocate_pages.js");
   const vsmAdmit = await importEngineModule("shaders/vsm/vsm_admission.js");
-  const bendMod = await importEngineModule("shaders/foliage/bend_sss.js");
+  const vsmCullAux = await importEngineModule("shaders/vsm/vsm_cull_aux.js");
   await safeAdd("vsm_receiver_demand", "shadows", () => vsmDemand.VSM_RECEIVER_DEMAND_WGSL);
   await safeAdd("vsm_local_demand", "shadows", () => vsmLocalDemand.VSM_LOCAL_DEMAND_WGSL);
   await safeAdd("vsm_allocate_pages", "shadows", () => vsmAlloc.VSM_ALLOCATE_PAGES_WGSL);
   await safeAdd("vsm_admission", "shadows", () => vsmAdmit.VSM_ADMISSION_WGSL);
-  await safeAdd("bend_sss_compute", "shadows", () => bendMod.bendSssComputeWgsl("r8unorm"));
+  await safeAdd("vsm_cull_aux_reduce_hpb", "shadows", () => vsmCullAux.VSM_CULL_AUX_BUILD_WGSL, "reduce_hpb_mips");
+  await safeAdd("vsm_cull_aux_dilate_smrt", "shadows", () => vsmCullAux.VSM_CULL_AUX_BUILD_WGSL, "dilate_smrt_receiver_mask");
+  await safeAdd("vsm_cull_aux_page_hzb", "shadows", () => vsmCullAux.VSM_PAGE_HZB_BUILD_WGSL, "build_page_hzb");
 
   return shaders;
 }

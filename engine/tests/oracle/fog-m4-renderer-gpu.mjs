@@ -261,10 +261,15 @@ export async function runFogM4RendererGpu() {
     await draw(3);
     await capture("fog-sssr-fsr");
     const state = [...renderer.viewStates.values()].find((s) => s.fog.evidence.bytes > 0);
-    const original = state.transparency.encode;
+    const originalOit = state.transparency.encode;
+    const originalSep = state.transparency.encodeSeparateTranslucency;
     const before = renderer.frame_count;
     state.transparency.encode = function (command, frame) {
-      original.call(this, command, frame);
+      originalOit.call(this, command, frame);
+      throw new Error("M4 intentional abort");
+    };
+    state.transparency.encodeSeparateTranslucency = function (command, frame) {
+      originalSep.call(this, command, frame);
       throw new Error("M4 intentional abort");
     };
     let aborted;
@@ -273,9 +278,13 @@ export async function runFogM4RendererGpu() {
     } catch (error) {
       aborted = error;
     } finally {
-      state.transparency.encode = original;
+      state.transparency.encode = originalOit;
+      state.transparency.encodeSeparateTranslucency = originalSep;
     }
-    assert.ok(aborted && /M4 intentional abort/.test(aborted.message), "actual production encoding aborted");
+    assert.ok(
+      aborted && /M4 intentional abort/.test(aborted.message),
+      `actual production encoding aborted (aborted=${aborted?.message ?? "none"} defer=${renderer._lastFrameDeferral} frames=${before}->${renderer.frame_count})`
+    );
     assert.equal(renderer.frame_count, before);
     await draw(2);
     assert.ok(state.fog.evidence.roles <= 3);

@@ -1,16 +1,13 @@
 /**
- * Real-GPU Oracle for Card 3 (PP2):
- *  - L3 Multi-Light Contact Shadows (BendSSS: Directional Sun + Top 4 Hero Local Lights, smooth distance fade)
+ * Real-GPU Oracle for Card 3 (PP2) — Post-Process L3 (Card H2 retired BendScreenSpaceShadowsPass
+ * in favor of SunShadowPass 0-25 cm groundCoverDepth pre-march; contact shadows are gated by
+ * `card-h2-v2-ultra-shadows`):
  *  - L3 UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity (400:1 doorway lift/compress, zero haloing, zero copy Present fusion)
  *  - A5 0 Pass / 0 B idle & 1920x1080 real GPUQuerySet("timestamp") performance gates.
  */
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
-import {
-  BEND_SSS_MAX_LOCAL_LIGHTS,
-  BendScreenSpaceShadowsPass
-} from "../../.test-dist/render/lighting/BendScreenSpaceShadowsPass.js";
 import {
   LOCAL_EXPOSURE_LOG_MIN,
   LOCAL_EXPOSURE_LOG_SPAN,
@@ -281,7 +278,6 @@ export async function runPostProcessL3GpuOracle() {
   });
 
   const graphics = new GraphicsContext(device);
-  const bendSss = new BendScreenSpaceShadowsPass(device);
   const localExposure = new LocalExposurePass(device);
   const present = new SurfacePresentPass(device, "rgba8unorm", "sdr");
   await Promise.all([localExposure.preparePipelines(), present.preparePipelines(false, false)]);
@@ -294,75 +290,6 @@ export async function runPostProcessL3GpuOracle() {
 
   const gates = {};
   const metrics = {};
-
-  // --- Gate 1: Multi-Light BendSSS (4 Hero Local Lights from 4 cardinal directions + distance fade) ---
-  {
-    const W = 256;
-    const H = 256;
-    const near = 0.1;
-    const vp = makeReverseZPerspective(Math.PI / 3, W / H, near);
-    const depthTex = device.createTexture({
-      size: [W, H],
-      format: "depth32float",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-    });
-    // Backdrop at 5.0 m (z_rz = 0.1/5.0 = 0.02), small tabletop cup occluder at 4.85 m (z_rz = 0.02062)
-    renderSyntheticDepth(device, depthTex, W, H, 0.02, 0.02062, 128, 128, 6, 6);
-
-    const halfW = Math.ceil(W / 2);
-    const halfH = Math.ceil(H / 2);
-    const localMaskArray = device.createTexture({
-      size: [halfW, halfH, BEND_SSS_MAX_LOCAL_LIGHTS],
-      dimension: "2d",
-      format: bendSss.outputFormat,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
-    });
-
-    // 4 Hero Local Lights around the central occluder in front of camera (z = -4.2)
-    const heroLights = [
-      { channel: 0, tuple: 0, position: [-2.0, 0.0, -4.2], maxDistance: 15 }, // left -> casts shadow right (+X)
-      { channel: 1, tuple: 1, position: [2.0, 0.0, -4.2], maxDistance: 15 },  // right -> casts shadow left (-X)
-      { channel: 2, tuple: 2, position: [0.0, 2.0, -4.2], maxDistance: 15 },  // top -> casts shadow down (+Y screen)
-      { channel: 3, tuple: 3, position: [0.0, -2.0, -4.2], maxDistance: 15 }  // bottom -> casts shadow up (-Y screen)
-    ];
-
-    const enc = device.createCommandEncoder();
-    bendSss.encodeLocalLights(enc, {
-      width: W,
-      height: H,
-      viewProjection: vp,
-      cameraNear: near,
-      lights: heroLights,
-      depthTexture: depthTex,
-      outputArrayTexture: localMaskArray,
-      settings: {
-        surfaceThickness: 0.008,
-        bilinearThreshold: 0.06,
-        shadowContrast: 4.0
-      }
-    });
-    device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
-
-    const probes = [
-      { layer: 0, shadow: [71, 64], lit: [56, 64] },
-      { layer: 1, shadow: [57, 64], lit: [72, 64] },
-      { layer: 2, shadow: [64, 71], lit: [64, 56] },
-      { layer: 3, shadow: [64, 57], lit: [64, 72] }
-    ];
-    const layerResults = [];
-    for (const p of probes) {
-      const data = await readbackLayerScalar(device, localMaskArray, bendSss.outputFormat, p.layer, halfW, halfH);
-      const sVal = data[p.shadow[1] * halfW + p.shadow[0]];
-      const lVal = data[p.lit[1] * halfW + p.lit[0]];
-      layerResults.push({ layer: p.layer, shadow: Number(sVal.toFixed(3)), lit: Number(lVal.toFixed(3)) });
-    }
-    metrics.localBendSssLayers = layerResults;
-    gates.multiLightBendSss = layerResults.every((r) => r.shadow < 0.35 && r.lit > 0.9);
-
-    depthTex.destroy();
-    localMaskArray.destroy();
-  }
 
   // --- Gate 2: UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity (400:1 doorway contrast, zero halo) ---
   {
@@ -500,56 +427,10 @@ export async function runPostProcessL3GpuOracle() {
     gates.a5ZeroCostIdle = leRes === null && metrics.localExposureIdlePasses === 0;
   }
 
-  // --- Gate 4: 1920x1080 Real GPU Timestamp Budgets ---
+  // --- Gate 4: 1920x1080 Real GPU Timestamp Budget (Local Exposure) ---
   {
     const W = 1920;
     const H = 1080;
-    const near = 0.1;
-    const vp = makeReverseZPerspective(Math.PI / 3, W / H, near);
-    const depthTex = device.createTexture({
-      size: [W, H],
-      format: "depth32float",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-    });
-    renderSyntheticDepth(device, depthTex, W, H, 0.02, 0.021, 960, 540, 80, 80);
-
-    const sunMask = device.createTexture({
-      size: [W, H],
-      format: bendSss.outputFormat,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    const localArray = device.createTexture({
-      size: [Math.ceil(W / 2), Math.ceil(H / 2), BEND_SSS_MAX_LOCAL_LIGHTS],
-      dimension: "2d",
-      format: bendSss.outputFormat,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    const heroLights = [
-      { channel: 0, tuple: 0, position: [-3.0, 2.0, -4.5], maxDistance: 18 },
-      { channel: 1, tuple: 1, position: [3.0, 2.0, -4.5], maxDistance: 18 },
-      { channel: 2, tuple: 2, position: [0.0, 3.5, -5.0], maxDistance: 18 },
-      { channel: 3, tuple: 3, position: [1.5, 1.5, -3.5], maxDistance: 18 }
-    ];
-
-    const bendSssSunPlus4Ms = await measureWorkloadGpuMs(graphics, (cmd) => {
-      bendSss.encode(cmd.gpu_encoder, {
-        width: W,
-        height: H,
-        viewProjection: vp,
-        sunDirectionToLight: [0.4, 0.85, 0.34],
-        depthTexture: depthTex,
-        outputTexture: sunMask
-      });
-      bendSss.encodeLocalLights(cmd.gpu_encoder, {
-        width: W,
-        height: H,
-        viewProjection: vp,
-        cameraNear: near,
-        lights: heroLights,
-        depthTexture: depthTex,
-        outputArrayTexture: localArray
-      });
-    });
 
     const hdrTex = device.createTexture({
       size: [W, H],
@@ -604,22 +485,15 @@ export async function runPostProcessL3GpuOracle() {
       cmd.encodeCompiledGraph(compiledLe);
     });
 
-    metrics.bendSssSunPlus4Local1080pMs = Number(bendSssSunPlus4Ms.toFixed(4));
     metrics.localExposure1080pMs = Number(localExposure1080pMs.toFixed(4));
     gates.perf1080pBudgets =
-      bendSssSunPlus4Ms > 0 &&
-      bendSssSunPlus4Ms <= 0.55 &&
       localExposure1080pMs > 0 &&
       localExposure1080pMs <= 0.22;
 
-    depthTex.destroy();
-    sunMask.destroy();
-    localArray.destroy();
     hdrTex.destroy();
     keepSinkBuf.destroy();
   }
 
-  bendSss.destroy();
   localExposure.destroy();
   present.destroy();
   unitExposure.destroy();

@@ -161,7 +161,8 @@ test("Card D1: GpuVramGovernor enforces 4 GiB soft pre-eviction watermark (~3.35
 test("Card D3: zero synchronous pipeline creations in main-loop renderer passes, 2-PSO VT feedback & override specialization", async () => {
   const mainLoopFiles = [
     "src/render/lighting/OpaqueDeferredLightingPass.ts",
-    "src/render/lighting/BendScreenSpaceShadowsPass.ts",
+    "src/render/lighting/SunShadowPass.ts",
+    "src/render/lighting/SharedShadowVolumePass.ts",
     "src/render/foliage/GlobalWindField.ts",
     "src/render/foliage/GroundCoverPass.ts",
     "src/render/foliage/OctahedralImpostorPass.ts",

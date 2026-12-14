@@ -94,5 +94,18 @@ verifies:
 | 8-seed Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 7.9920` / 均 `FLIP 0.2524` | 均 **`JOD 8.0578 (+0.0658)`** / 均 **`FLIP 0.2233 (-0.0291)`** | **6/6 全线净胜**（感知误差净降 **11.5%**）；`terms-check PASS (<=0.035%)`、`pg-t3-white-furnace PASS` |
 | 全量 RGA ISA 审计 & 关闭态 `zero-tax` | 63/63 `0 B spill` | **70/70 `0 B spill / 0 error`** · **`zero-tax 4/4 (0 Pass / 0 B)`** | `vbao_half_res 68 VGPR PASS`、`ao` 关闭含 `"VBAO"` owner 严格归零 |
 
-未做：`V2-W4B`（材质生态扩展、FogView 局部阴影、GPU 蒙皮）未开卡；1650 Ti 跨卡 ABBA 归 V2 **J**。
+## 5. Card H2 `V2-H2-Ultra` 阴影终局实测账（RTX 2060 SUPER `8 GiB`，解锁 `1920–1935 MHz` Boost，2026-12-14）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`，`1920–1935 MHz` 正常 Boost，未锁频）、1920×1080、严格串行单 GPU；彻底退役 `VsmResources` 静态双池（`0 B`）、`BendScreenSpaceShadowsPass`（Scope 334）、`32 B/px` ReSTIR Mode B 蓄水池与 `LocalVsmDirector` 158° 假针孔 `RectAreaLight`。原始收据：`.local/diagnostics/roofline-audit-20261214-{183610,183714,183807}/`、`.local/diagnostics/roofline-zero-tax-20261214-183918/`、`.local/diagnostics/compare-20261214-183106/`、`.local/validation/a2-terms-20261214T184144.json`。
+
+| 维度 / 机位 | Card H/M5 终态（`804d8980`） | **Card H2 终态（`1920–1935 MHz` Boost）** | 备注与 Roofline / ADD 成本核验 |
+| --- | ---: | ---: | --- |
+| `pg-lighting-parity / hall,floor,atrium @ 1.0×` (`cmdP50 / unionP50`) | `13.52 / 13.28` · `13.81 / 13.59` · `13.91 / 13.67` ms | **`18.29 / 18.02` · `18.34 / 18.10` · `18.83 / 18.54` ms** | `30 passes`、`cov = 1.00`、`storm = 0`；**ADD 拆账（vs 旧无阴影面光+旧 VSM）**：`SunShadow` 合计 `1.386 ms`（`+1.20 ms`：`classify 0.233 ms η=39.8%` + `CWBVH-8 0.629 ms η=27.2%` + `SIGMA 0.525 ms η=24.7%`）；`MegaLightsV2` 合计 `5.379 ms`（`+3.81 ms`：`PrepAndDirect 2.769 ms η=6.7%` + `Cwbvh8Trace 1.878 ms η=9.9%` + `ReBLUR-lite 0.732 ms η=30.4%`），首次为 `Corridor light box` 提供真实光追面光阴影 |
+| `pg-lighting-parity / hall,floor,atrium @ 0.67× TSR` (`cmdP50 / unionP50`) | `8.55 / 8.33` · `8.59 / 8.39` · `8.79 / 8.50` ms | **`10.78 / 10.54` · `10.74 / 10.51` · `11.15 / 10.94` ms** | `32 passes`、`cov = 1.00`、`storm = 0`；`SunShadow` 合计 `0.704 ms`（`η = 36.6% / 22.9% / 22.9%`）、`MegaLightsV2` 合计 `2.431 ms`（`ReBLUR-lite 0.334 ms η=29.9%`） |
+| `1.0×` 300 帧连续甩头运动长尾（`--motion`） | `hall P99/P50 = 1.140 / Max/P50 = 1.147` | **`hall P50 20.01 / P99 21.70 / Max 22.90 ms` (`1.084× / 1.145×`)**<br>`floor P50 20.32 / P99 22.28 / Max 22.49 ms` (`1.097× / 1.107×`) | 双机位 **`tailStatus = PASS`**、`historyStormCount = 0`、甩头长尾比优于 Card H/M5 |
+| 8-seed Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 8.0578` / 均 `FLIP 0.2233` | 均 **`JOD 8.1007 (+0.0429)`** / 均 **`FLIP 0.2203 (-0.0030)`** | **6/6 JOD 全线净胜**（首次突破 `8.10`：`shafts +0.097 / hall +0.047 / corridor +0.043 FLIP -0.0088 / glass FLIP -0.0094 / floor +0.025 / atrium +0.022`） |
+| 物理闭环、松针 `SW-OMM` 与关闭态 `zero-tax` | `terms-check PASS` · `zero-tax 4/4` | **`terms-check 3/3 PASS (<= 0.035%)`** · **`pg-t3-white-furnace PASS`** · **`zero-tax 4/4 (0 Pass / 0 B)`** | `swOmmSkipRate = 94.14%`、`glassRgRatio = 3.69`、`mlMultiZeroBiasRatio = 0.962`、`mlTwoActiveRatio = 2.0`、`SharedShadowVolume` 雾关严格 `0 Pass / 0 B` |
+| H2 专项核 RGA ISA（`gfx1100`） | `0 B spill` | **19/19 核 `0 B spill / 0 error`** | `sun_shadow_v2_classify_premarch 52 VGPR`、`sigma_resolve 34 VGPR`、`dilate_pyr0 27 VGPR`、`temporal_accum 24 VGPR`、`megalights_v2_temporal_reblur_lite 54 VGPR` |
+
+未做：`V2-W4B`（材质生态扩展、GPU 蒙皮）未开卡；`MegaLights/PrepAndDirect (η=6.7%)` 与 `Cwbvh8Trace (η=9.9%)` 进一步 Roofline 压优与 1650 Ti 跨卡 ABBA 归后续专项与 **J**。
 

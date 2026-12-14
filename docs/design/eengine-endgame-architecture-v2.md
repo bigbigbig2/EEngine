@@ -74,7 +74,12 @@ verifies:
     - engine/src/render/vsm/VsmSettings.ts
     - engine/src/render/vsm/LocalVsmDirector.ts
     - engine/src/render/ShadowMeshletBounds.ts
-    - engine/src/render/lighting/BendScreenSpaceShadowsPass.ts
+    - engine/src/render/lighting/SunShadowPass.ts
+    - engine/src/render/lighting/SharedShadowVolumePass.ts
+    - engine/src/shaders/lighting/sun_shadow_v2.ts
+    - engine/src/shaders/lighting/megalights_v2.ts
+    - engine/src/shaders/lighting/shared_shadow_volume.ts
+    - engine/src/shaders/vsm/vsm_cull_aux.ts
     - engine/src/shaders/vsm/vsm_foliage_wpo.ts
     - engine/src/shaders/vsm/vsm_sampling.ts
     - engine/src/shaders/vsm/vsm_local_sampling.ts
@@ -133,9 +138,13 @@ verifies:
     - engine/src/shaders/shadow_meshlet_bounds.ts#SHADOW_MESHLET_BOUNDS_WGSL
     - engine/src/gpu/FinalPixelAbi.ts#NATIVE_TEMPORAL_GROUND_COVER_SENTINEL
     - engine/src/gpu/GpuVsmProjectionAbi.ts#VSM_BORDER
-    - engine/src/render/vsm/VsmResources.ts#ensureStaticAtlas
+    - engine/src/render/vsm/VsmResources.ts#VsmResources
     - engine/src/render/vsm/VsmSettings.ts#VSM_DEFAULT_SETTINGS
-    - engine/src/render/vsm/LocalVsmDirector.ts#isRectAreaLight
+    - engine/src/render/vsm/LocalVsmDirector.ts#LocalVsmDirector
+    - engine/src/render/lighting/SunShadowPass.ts#SunShadowPass
+    - engine/src/render/lighting/SharedShadowVolumePass.ts#SharedShadowVolumePass
+    - engine/src/shaders/lighting/sun_shadow_v2.ts#sunShadowClassifyAndPreMarchWgsl
+    - engine/src/shaders/lighting/megalights_v2.ts#megaLightsV2PrepAndDirectWgsl
     - engine/src/shaders/vsm/vsm_sampling.ts#vsm_sample_jimenez_fourteen
     - engine/src/shaders/vsm/vsm_geometry.ts#prepare_source
     - engine/src/shaders/vsm/vsm_local_sampling.ts#vsm_sample_local_shadow_mode

@@ -248,52 +248,97 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("Opaque deferred/sun shadow mask") || k.includes("Opaque directional/position-only resolve"),
+    match: (k) => k.includes("SunShadow/classify & pre-march") || k.includes("Opaque deferred/sun shadow mask") || k.includes("Opaque directional/position-only resolve"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * (4 + 4 + 4), // depth + geo/shading normal + VSM page/texel footprint
-      writeBytes: c.internalPixels * 1, // r8unorm sun shadow mask
-      flops: c.internalPixels * 72,
-      texels: c.internalPixels * 5,
-      note: "VSM clipmap lookup + PCF / Bend contact shadow mask"
+      readBytes: c.internalPixels * (4 + 8 + 4), // contact/scene depth + RT2 + VSM page/texel footprint
+      writeBytes: c.internalPixels * 4, // packed raw vis + penumbra + active-tile append
+      flops: c.internalPixels * 88,
+      texels: c.internalPixels * 6,
+      note: "Card H2 SunShadow Stage 1: classify + near-field pre-march + VSM 2.0 far handoff"
     })
   },
   {
-    match: (k) => k.includes("Opaque deferred/ReSTIR DI initial"),
+    match: (k) => k.includes("SunShadow/CWBVH-8 active tiles"),
+    eval: (c) => {
+      const activePx = Math.round(c.internalPixels * 0.25); // sparse active edge/near-field tiles only
+      return {
+        activeElements: activePx,
+        unit: "active-px",
+        readBytes: activePx * (16 + 128), // active tile coords + depth/RT2 + inline CWBVH-8 traversal nodes/tris
+        writeBytes: activePx * 4, // packed raw vis + penumbra
+        flops: activePx * 320,
+        texels: activePx * 2,
+        note: "Card H2 SunShadow Stage 2: indirect WG 32 inline Merged-CWBVH-8 active-tile shadow trace"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("SunShadow/SIGMA-Pyramid"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * (20 + 16), // Split-MRT G-Buffer + depth + prev temporal reservoir (16 B)
-      writeBytes: c.internalPixels * 16, // initial/temporal DI reservoir (16 B)
-      flops: c.internalPixels * 240,
+      readBytes: c.internalPixels * 16, // temporal history + dilated meta + 3-level mip pyramid
+      writeBytes: c.internalPixels * 12, // history write + rgba8unorm sun shadow mask
+      flops: c.internalPixels * 140,
       texels: c.internalPixels * 4,
-      note: "ReSTIR DI stratified candidate generation + temporal reuse"
+      note: "Card H2 SunShadow Stage 3: fused temporal accum + 16x16 LDS dilate + 3-level elliptical SIGMA-Pyramid resolve (10.625 B/px)"
     })
   },
   {
-    match: (k) => k.includes("Opaque deferred/ReSTIR DI spatial"),
+    match: (k) => k.includes("MegaLights/PrepAndDirect"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * (20 + 32), // G-Buffer + current & spatial neighbor reservoirs + VSM shadow
-      writeBytes: c.internalPixels * (16 + 16), // spatial reservoir (16 B) + demodulated diffuse/specular (2x8 B)
-      flops: c.internalPixels * 280,
-      texels: c.internalPixels * 6,
-      note: "ReSTIR DI spatial Jacobian reuse + dual-lobe demodulated shading"
+      readBytes: c.internalPixels * 24, // Split-MRT + tile 128-CDF + deterministic lights
+      writeBytes: c.internalPixels * 16, // ml_det_out (8 B/px) + half-res ml_ray_req_out (8 B/px)
+      flops: c.internalPixels * 140,
+      texels: c.internalPixels * 4,
+      note: "Card H2 MegaLightsV2 Stage 1: 8x8 tile 128-CDF + deterministic lights + unbiased half-res ray req (<=48 VGPR)"
     })
   },
   {
-    match: (k) => k.includes("Opaque deferred/ReSTIR DI ReBLUR-lite"),
+    match: (k) => k.includes("MegaLights/Cwbvh8Trace") || k.includes("MegaLights/VNDF split-lobe"),
+    eval: (c) => ({
+      activeElements: Math.ceil(c.internalPixels * 0.5),
+      unit: "active-half-px",
+      readBytes: Math.ceil(c.internalPixels * 0.5) * (16 + 12 + 48), // ml_ray_req + depth/rt2 + inline CWBVH-8
+      writeBytes: Math.ceil(c.internalPixels * 0.5) * 4, // in-place RGB9E5 vis_rgb overwrite in ml_ray_req.x
+      flops: Math.ceil(c.internalPixels * 0.5) * 220,
+      texels: Math.ceil(c.internalPixels * 0.5) * 2,
+      note: "Card H2 MegaLightsV2 Stage 2: 100% active half-pixel WG32 inline CWBVH-8 shadow trace (<=58 VGPR, 0 B hit buf)"
+    })
+  },
+  {
+    match: (k) =>
+      k.includes("MegaLights/TemporalAndReBlurLite") ||
+      k.includes("MegaLights/ReBLUR-lite") ||
+      k.includes("Opaque deferred/ReSTIR DI ReBLUR-lite"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * 28, // demodulated diffuse/specular + history + depth/normal
-      writeBytes: c.internalPixels * 16, // denoised demodulated diffuse/specular
-      flops: c.internalPixels * 160,
+      readBytes: c.internalPixels * 32, // prev RGB9E5 + ml_ray_req + ml_det + RT0/1/2/depth (10x10 LDS halo)
+      writeBytes: c.internalPixels * 16, // curr RGB9E5 history (8 B/px) + rgba16float local_direct_out (8 B/px)
+      flops: c.internalPixels * 150,
       texels: c.internalPixels * 6,
-      note: "ReSTIR DI ReBLUR-lite variance-guided spatial-temporal denoise"
+      note: "Card H2 MegaLightsV2 Stage 3: fused deterministic split-lobe temporal + 10x10 LDS 3x3 ReBLUR-lite (<=38 VGPR, 2.0 KiB LDS)"
     })
+  },
+  {
+    match: (k) => k.includes("SharedShadowVolume/froxel"),
+    eval: (c) => {
+      const froxels = 64 * 36 * 32;
+      return {
+        activeElements: froxels,
+        unit: "froxel",
+        readBytes: froxels * (8 + 32), // prev 64x36x32 rgba16float + 0.5 ray/froxel CWBVH-8/VSM/Cloud BSM
+        writeBytes: froxels * 8, // curr 64x36x32 rgba16float
+        flops: froxels * 180,
+        texels: froxels * 3,
+        note: "Card H2 Pillar 4: shared 64x36x32 rgba16float shadow volume (1.125 MiB, 0.5 ray/froxel)"
+      };
+    }
   },
   {
     match: (k) => k.includes("Opaque deferred/GI half-res resolve"),

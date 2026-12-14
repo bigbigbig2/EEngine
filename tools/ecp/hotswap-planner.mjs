@@ -64,11 +64,11 @@ export const HOTSWAP_BOUNDARIES = Object.freeze([
     label: "RenderDebugViewPass"
   },
   {
-    id: "bend-sss",
+    id: "sun-shadow",
     tier: 2,
-    relPath: "engine/src/render/lighting/BendScreenSpaceShadowsPass.ts",
-    exportName: "BendScreenSpaceShadowsPass",
-    label: "BendScreenSpaceShadowsPass"
+    relPath: "engine/src/render/lighting/SunShadowPass.ts",
+    exportName: "SunShadowPass",
+    label: "SunShadowPass"
   },
 
   // Tier 2 — Per-View independent effect passes (ViewRenderState)

@@ -308,7 +308,7 @@ export async function runVsmFoliageStaticDynamicGpu() {
     const settledA = await settleVsm(16);
     const statusA = settledA.status;
     assert.equal(statusA.dirtyCount, 0, `Phase A cold backlog did not settle to 0 dirty pages: ${JSON.stringify(statusA)}`);
-    assert.ok(statusA.staticAtlasBytes > 0, `Expected staticAtlasDepth lazily allocated, got ${statusA.staticAtlasBytes}`);
+    assert.equal(statusA.staticAtlasBytes, 0, `VSM 2.0 single pool retires second _staticAtlasDepth, got ${statusA.staticAtlasBytes}`);
     const frameT0 = await readTextureRgba8(renderer.device, target, W, H);
     images.push({ name: "m4-vsm-wind-t0", png: await encodePngBase64(frameT0, W, H) });
 
@@ -327,8 +327,8 @@ export async function runVsmFoliageStaticDynamicGpu() {
       phaseBStatuses.push(st);
       assert.equal(st.failure, 0, `Phase B sweep-1 step ${step} failure: ${st.failure}`);
       assert.ok(
-        st.staticDirtyPages <= 64,
-        `Phase B sweep-1 step ${step} exceeded static dirty budget: ${JSON.stringify(st)}`
+        st.staticDirtyPages <= 48,
+        `Phase B sweep-1 step ${step} exceeded VSM 2.0 static dirty budget (48): ${JSON.stringify(st)}`
       );
       assert.ok(
         st.dynamicOnlyPages > 0 && st.dynamicTriangles > 0,

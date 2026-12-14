@@ -69,9 +69,12 @@ test("Ruler-v2 Roofline: ReSTIR DI, Cloud/CloudIBL, FogView, VSM, GI/rough specu
   const gpu = GPU_PROFILES["gtx-1650-ti"];
   const ctx = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 0.67 });
   const mustModel = [
-    ["OpaqueDeferredLightingPass", "Opaque deferred/ReSTIR DI initial & temporal"],
-    ["OpaqueDeferredLightingPass", "Opaque deferred/ReSTIR DI spatial & shade"],
-    ["OpaqueDeferredLightingPass", "Opaque deferred/ReSTIR DI ReBLUR-lite denoise"],
+    ["SunShadowPass", "SunShadow/classify & pre-march"],
+    ["SunShadowPass", "SunShadow/CWBVH-8 active tiles"],
+    ["SunShadowPass", "SunShadow/SIGMA-Pyramid"],
+    ["OpaqueDeferredLightingPass", "MegaLights/VNDF split-lobe"],
+    ["OpaqueDeferredLightingPass", "MegaLights/ReBLUR-lite"],
+    ["SharedShadowVolumePass", "SharedShadowVolume/froxel"],
     ["GI", "GI/rough specular"],
     ["GI", "GI/LBVH build & refit"],
     ["Cloud", "Cloud/solar BSM"],
@@ -102,8 +105,12 @@ test("Ruler-v2 Roofline: ReSTIR DI, Cloud/CloudIBL, FogView, VSM, GI/rough specu
   const envResolve = computeScopeRoofline({ owner: "EnvironmentResolvePass", name: "EnvironmentResolvePass/addToGraph/compute-1", p50Ms: 0.2 }, gpu, ctx);
   assert.equal(envClear.readMiB, 0, "Scope 264 loadOp:clear pass performs zero reads and must not inherit EnvironmentResolvePass floor");
   assert.ok(envClear.tFloorMs < envResolve.tFloorMs * 0.5, "empty input clear floor is < 50% of full EnvironmentResolvePass floor");
-  const bend = computeScopeRoofline({ owner: "BendScreenSpaceShadowsPass", name: "Foliage/bend screen-space shadows", p50Ms: 0.15 }, gpu, ctx);
-  assert.equal(bend.modeled, true);
+  const sunStage1 = computeScopeRoofline({ owner: "SunShadowPass", name: "SunShadow/classify & pre-march", p50Ms: 0.12 }, gpu, ctx);
+  assert.equal(sunStage1.modeled, true);
+  const megaV2 = computeScopeRoofline({ owner: "OpaqueDeferredLightingPass", name: "MegaLights/VNDF split-lobe", p50Ms: 0.25 }, gpu, ctx);
+  assert.equal(megaV2.modeled, true);
+  const shv = computeScopeRoofline({ owner: "SharedShadowVolumePass", name: "SharedShadowVolume/froxel", p50Ms: 0.05 }, gpu, ctx);
+  assert.equal(shv.modeled, true);
 
   // Anti-exemption check: an unmodeled 5.0 ms hotspot fails when minModeledTimeCoverage = 0.85 is enforced.
   const capture = {

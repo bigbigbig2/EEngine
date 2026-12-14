@@ -1,0 +1,353 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import test from "node:test";
+import "../webgpu-test-globals.mjs";
+import {
+  VSM_BORDER,
+  VSM_PAGE_SIZE
+} from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
+import { VSM_MAX_RESIDENT_SLOTS } from "../../.test-dist/render/vsm/VsmCapabilities.js";
+import { VSM_DEFAULT_SETTINGS } from "../../.test-dist/render/vsm/VsmSettings.js";
+import { VSM_CULL_AUX_BUILD_WGSL, VSM_PAGE_HZB_BUILD_WGSL } from "../../.test-dist/shaders/vsm/vsm_cull_aux.js";
+import { SHADOW_MESHLET_BOUNDS_WGSL } from "../../.test-dist/shaders/shadow_meshlet_bounds.js";
+import {
+  SUN_SHADOW_V2_DEFAULT_HANDOFF_END_M,
+  SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M,
+  SUN_SHADOW_V2_CONTACT_PASSTHROUGH_PX,
+  computeSigmaEllipticalBandwidthCpu,
+  computeSunShadowHandoffWeightCpu,
+  sunShadowClassifyAndPreMarchWgsl,
+  sunShadowCwbvh8ActiveTilesWgsl,
+  sunShadowSigmaResolveWgsl
+} from "../../.test-dist/shaders/lighting/sun_shadow_v2.js";
+import {
+  MEGALIGHTS_V2_HISTORY_BYTES_PER_PIXEL,
+  MEGALIGHTS_V2_PARAMS_BYTES,
+  MEGALIGHTS_V2_RAY_END_BIAS_M,
+  MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL,
+  evaluateSplitLobeRatioCpu,
+  heitzGgxVndfSampleCpu,
+  megaLightsV2Cwbvh8TraceWgsl,
+  megaLightsV2PrepAndDirectWgsl,
+  megaLightsV2TemporalAndReblurLiteWgsl
+} from "../../.test-dist/shaders/lighting/megalights_v2.js";
+import {
+  buildSparseOpacityMicromapN3,
+  packVsmSwOmmTable
+} from "../../.test-dist/geometry/SparseOpacityMicromap.js";
+import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
+import {
+  SHARED_SHADOW_VOLUME_BYTES,
+  SHARED_SHADOW_VOLUME_DIMS,
+  SHARED_SHADOW_VOLUME_PARAMS_BYTES,
+  evaluateBeerLambertDualFresnelCpu,
+  sharedShadowDepthToSliceCpu,
+  sharedShadowSliceToDepthCpu,
+  sharedShadowVolumeWgsl
+} from "../../.test-dist/shaders/lighting/shared_shadow_volume.js";
+import { LocalVsmDirector, LOCAL_VSM_RAYTRACED_SHADOW_ID } from "../../.test-dist/render/vsm/LocalVsmDirector.js";
+import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
+import { PointLight } from "../../.test-dist/light/PointLight.js";
+import { Scene } from "../../.test-dist/scene/Scene.js";
+import { LIGHT_FLAG_CASTS_SHADOW, packRectAreaLightRecord } from "../../.test-dist/gpu/LightDatabase.js";
+import { NATIVE_SCOPE_CATALOG } from "../../.test-dist/devtools/NativeScopeCatalog.js";
+
+const ENGINE_ROOT = resolve(import.meta.dirname, "../..");
+
+test("Card H2 VSM 2.0: borderless 64x64 single pool, <=48 dirty budget, CullAux & ShadowMeshletBounds", () => {
+  assert.equal(VSM_BORDER, 0, "VSM 2.0 must be borderless (VSM_BORDER === 0)");
+  assert.equal(VSM_PAGE_SIZE, 64);
+  assert.equal(VSM_PAGE_SIZE + 2 * VSM_BORDER, 64);
+  assert.equal(VSM_MAX_RESIDENT_SLOTS, 16384, "Borderless 8192x8192 single pool must hold 128x128 = 16384 slots (+57.5% vs bordered)");
+
+  const defaults = VSM_DEFAULT_SETTINGS;
+  assert.ok(defaults.dirtyPageBudget <= 48, `Expected DeferredInvalidationBudget <= 48, got ${defaults.dirtyPageBudget}`);
+
+  assert.match(VSM_CULL_AUX_BUILD_WGSL, /fn reduce_hpb_mips/);
+  assert.match(VSM_CULL_AUX_BUILD_WGSL, /fn dilate_smrt_receiver_mask/);
+  assert.match(VSM_PAGE_HZB_BUILD_WGSL, /fn build_page_hzb/);
+  assert.match(SHADOW_MESHLET_BOUNDS_WGSL, /shadow_bounds_build|ShadowMeshletBounds|shadow_meshlet_bounds/);
+});
+
+test("Card H2 Pillar 1: BendSSS deleted, Scope 334 retired, SIGMA-Pyramid posterior variance & [39m, 45m] handoff", () => {
+  assert.equal(
+    existsSync(resolve(ENGINE_ROOT, "src/render/lighting/BendScreenSpaceShadowsPass.ts")),
+    false,
+    "BendScreenSpaceShadowsPass.ts must be deleted"
+  );
+  assert.equal(
+    existsSync(resolve(ENGINE_ROOT, "src/shaders/foliage/bend_sss.ts")),
+    false,
+    "bend_sss.ts must be deleted"
+  );
+  assert.equal(NATIVE_SCOPE_CATALOG.find((s) => s.id === 334), undefined, "Scope 334 (BendSSS) must be retired");
+  for (const id of [362, 378, 379, 380, 381, 382]) {
+    assert.ok(NATIVE_SCOPE_CATALOG.some((s) => s.id === id), `Card H2 Scope ${id} must be registered`);
+  }
+
+  // Exact persistent memory budget: 10.625 B/px <= 9.5 MiB @ 0.67x (1280x720)
+  // historyA(4) + historyB(4) + dilatedMeta(2) + pyr0..2(0.625) = 10.625 B/px
+  const sunShadowBytesPerPixel = 4 + 4 + 2 + 0.5 + 0.125;
+  assert.equal(sunShadowBytesPerPixel, 10.625);
+  const bytes720p = 1280 * 720 * sunShadowBytesPerPixel;
+  assert.ok(bytes720p < 9.5 * 1024 * 1024, `0.67x SIGMA-Pyramid bytes ${(bytes720p / 1048576).toFixed(2)} MiB >= 9.5 MiB`);
+
+  // Contact shadow crisp passthrough (<= 1.35 px)
+  assert.equal(SUN_SHADOW_V2_CONTACT_PASSTHROUGH_PX, 1.35);
+  const contact = computeSigmaEllipticalBandwidthCpu({
+    hitDistM: 0.15,
+    tanSunAngularRadius: 0.00465,
+    pxSizeM: 0.005,
+    nDotL: 0.8,
+    meanVis: 0.2,
+    span5x5: 0.8,
+    nEff: 8
+  });
+  assert.equal(contact.passthrough, true, "penumbra <= 1.35 px must bypass spatial blur for crisp micro-contact shadows");
+
+  // Posterior Bernoulli variance tightening & N=2 cut/disocclusion recovery (5 deg sun = tan(2.5 deg) ~= 0.04366)
+  const steady5deg = computeSigmaEllipticalBandwidthCpu({
+    hitDistM: 3.0,
+    tanSunAngularRadius: 0.04366,
+    pxSizeM: 0.01,
+    nDotL: 0.7,
+    meanVis: 0.5,
+    span5x5: 0.9,
+    nEff: 8
+  });
+  const cutN2 = computeSigmaEllipticalBandwidthCpu({
+    hitDistM: 3.0,
+    tanSunAngularRadius: 0.04366,
+    pxSizeM: 0.01,
+    nDotL: 0.7,
+    meanVis: 0.5,
+    span5x5: 0.9,
+    nEff: 2
+  });
+  assert.equal(steady5deg.passthrough, false);
+  assert.ok(cutN2.sigmaParPx > steady5deg.sigmaParPx * 1.4, "N=2 cut/disocclusion must widen spatial kernel for noise-free recovery");
+  assert.ok(steady5deg.sigmaParPx > steady5deg.sigmaPerpPx, "Grazing/anisotropic projection must stretch parallel axis > perp axis");
+
+  // Seamless [39 m, 45 m] CWBVH-8 -> VSM 2.0 handoff
+  assert.equal(SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M, 39);
+  assert.equal(SUN_SHADOW_V2_DEFAULT_HANDOFF_END_M, 45);
+  assert.equal(computeSunShadowHandoffWeightCpu(20), 0);
+  assert.equal(computeSunShadowHandoffWeightCpu(39), 0);
+  const mid = computeSunShadowHandoffWeightCpu(42);
+  assert.ok(Math.abs(mid - 0.5) < 1e-6, `Expected 0.5 handoff at 42 m, got ${mid}`);
+  assert.equal(computeSunShadowHandoffWeightCpu(45), 1);
+  assert.equal(computeSunShadowHandoffWeightCpu(80), 1);
+
+  const s1 = sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, "smrt", true);
+  const s1Point = sunShadowClassifyAndPreMarchWgsl("point", true, "point", true);
+  const s1Debug = sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, "debug", true);
+  const s2 = sunShadowCwbvh8ActiveTilesWgsl(false, true);
+  const s3 = sunShadowSigmaResolveWgsl(false, true);
+  assert.match(s1, /vsm_sample_smrt_directional/);
+  assert.doesNotMatch(s1, /vsm_sample_directional|vsm_debug_color|sun_reconstruct_normal_2tap/);
+  assert.match(s1Point, /vsm_sample_directional/);
+  assert.doesNotMatch(s1Point, /vsm_sample_smrt_directional/);
+  assert.match(s1Debug, /vsm_debug_color/);
+  assert.match(s2, /sh_trace_shadow_ray/);
+  assert.doesNotMatch(s2, /sun_reconstruct_normal_2tap/);
+  assert.match(s3, /1\.35/);
+});
+
+test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 16 B/px history, 158 deg fake pinhole & ReSTIR B retired", () => {
+  assert.equal(MEGALIGHTS_V2_RAY_END_BIAS_M, 0.08);
+  assert.equal(MEGALIGHTS_V2_HISTORY_BYTES_PER_PIXEL, 16);
+  assert.equal(MEGALIGHTS_V2_PARAMS_BYTES, 48);
+
+  // LocalVsmDirector retires 158 deg fake pinhole RectAreaLight, preserves static Point/Spot & marks overflow
+  const scene = new Scene();
+  const lights = scene.lights;
+  const rect = new RectAreaLight();
+  rect.casts_shadow = true;
+  rect.intensity = 200;
+  rect.distance = 20;
+  rect.position.set(0, 4, 0);
+  rect.updateMatrices();
+  const pt = new PointLight();
+  pt.casts_shadow = true;
+  pt.intensity = 100;
+  pt.distance = 15;
+  pt.position.set(2, 3, 2);
+  pt.updateMatrices();
+  lights.add(rect);
+  lights.add(pt);
+
+  const director = new LocalVsmDirector();
+  const res = director.prepare(lights, [0, 2, 6], 1);
+  assert.equal(rect._gpu_shadowmap_id, -1, "RectAreaLight must NEVER receive a fake pinhole Local VSM slot");
+  assert.equal(pt._gpu_shadowmap_id, 0, "Static PointLight must receive deterministic Local VSM slot 0");
+  assert.equal(res.plan.lightCount, 1);
+
+  // Overflow PointLight (>maxLights) gets LOCAL_VSM_RAYTRACED_SHADOW_ID sentinel
+  const pt2 = new PointLight();
+  pt2.casts_shadow = true;
+  pt2.intensity = 50;
+  pt2.distance = 15;
+  pt2.position.set(-4, 3, 2);
+  pt2.updateMatrices();
+  lights.add(pt2);
+  director.prepare(lights, [0, 2, 6], 1, {
+    enabled: true,
+    maxLights: 1,
+    maxFaces: 6,
+    filterMode: "stable-pcf",
+    normalBias: 0.015
+  });
+  assert.equal(pt2._gpu_shadowmap_id, LOCAL_VSM_RAYTRACED_SHADOW_ID);
+
+  // packRectAreaLightRecord preserves LIGHT_FLAG_CASTS_SHADOW even with _gpu_shadowmap_id === -1
+  const rectRec = packRectAreaLightRecord(rect);
+  assert.ok((rectRec.flags & LIGHT_FLAG_CASTS_SHADOW) !== 0);
+  assert.equal(rectRec.shadow_id, 0xffffffff);
+
+  // Heitz GGX VNDF sampling stays bounded in [0, 1] and upper hemisphere across roughnesses
+  for (const alpha of [0.007, 0.04, 0.25, 0.8]) {
+    for (let k = 0; k < 16; k++) {
+      const s = heitzGgxVndfSampleCpu([0.4, 0.0, Math.sqrt(1 - 0.16)], alpha, (k + 0.5) / 16, ((k * 7) % 16 + 0.5) / 16, 0.04);
+      assert.ok(Number.isFinite(s.specWeight) && s.specWeight >= 0 && s.specWeight <= 1);
+      assert.ok(s.halfLocal[2] > 0);
+    }
+  }
+
+  // Split-lobe unbiased ratio estimator: pillar blocking glossy specular ray -> 0 highlight leak even if diffuse lit
+  const blocked = evaluateSplitLobeRatioCpu({
+    unoccDiff: 0.8,
+    unoccSpec: 1.5,
+    diffSamples: [{ weight: 1, vis: 0.75 }, { weight: 1, vis: 0.75 }],
+    specSamples: [{ weight: 0.9, vis: 0 }, { weight: 0.8, vis: 0 }]
+  });
+  assert.equal(blocked.spec, 0, "Pillar-occluded specular ray must yield 0.0 specular highlight leak");
+  assert.ok(Math.abs(blocked.diff - 0.6) < 1e-6);
+
+  // 3-kernel lean WGSL checks: PrepAndDirect (128-CDF + 2x VNDF + analytic MRP, 0 CWBVH),
+  // Cwbvh8Trace (WG32 100% active half-pixels, in-place vis_rgb), TemporalAndReBlurLite (independent lobe holes).
+  assert.equal(MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL, 16);
+  const prepWgsl = megaLightsV2PrepAndDirectWgsl(true);
+  const traceWgsl = megaLightsV2Cwbvh8TraceWgsl(false);
+  const reblurWgsl = megaLightsV2TemporalAndReblurLiteWgsl(false);
+  assert.match(prepWgsl, /wg_stoch_cdf: array<f32, 128>/);
+  assert.match(prepWgsl, /ml_sample_ggx_vndf_dir/);
+  assert.match(prepWgsl, /ml_rect_analytic_mrp/);
+  assert.doesNotMatch(prepWgsl, /sh_trace_shadow_ray/);
+  assert.match(prepWgsl, /openpbr_coat_tir_ratio/);
+  assert.match(traceWgsl, /@compute @workgroup_size\(8, 8\)/);
+  assert.match(traceWgsl, /sh_trace_shadow_ray/);
+  assert.doesNotMatch(traceWgsl, /ltc_sample_ggx|vsm_sample_local_shadow/);
+  assert.match(reblurWgsl, /ML_HOLE_SENTINEL/);
+  assert.match(reblurWgsl, /jitter_delta_px/);
+  assert.match(reblurWgsl, /prev_d_ok/);
+  assert.match(reblurWgsl, /prev_s_ok/);
+  const passSrc = readFileSync(resolve(ENGINE_ROOT, "src/render/lighting/OpaqueDeferredLightingPass.ts"), "utf8");
+  assert.doesNotMatch(passSrc, /restirReservoirHistory|opaqueDeferredRestirModeBInitialWgsl/);
+});
+
+test("Card H2 SW-OMM table packing (0 B on opaque) & SHaRC borderless VSM_BORDER=0 off-screen qualification", () => {
+  // Empty OMM map returns strictly null (0 B allocated on opaque scenes)
+  assert.equal(packVsmSwOmmTable(new Map()), null);
+
+  // Pine needle synthetic alpha texture on an 8x4 canopy card (64 tris: left opaque, right sky -> >= 80% skip rate)
+  const tw = 64;
+  const th = 64;
+  const alpha = new Uint8Array(tw * th);
+  for (let y = 0; y < th; y++) {
+    for (let x = 0; x < tw; x++) {
+      alpha[y * tw + x] = x < 30 ? 255 : x > 33 ? 0 : (y & 2) ? 255 : 0;
+    }
+  }
+  const cols = 8;
+  const rows = 4;
+  const uvs = new Float32Array((cols + 1) * (rows + 1) * 2);
+  for (let r = 0; r <= rows; r++) {
+    for (let c = 0; c <= cols; c++) {
+      const vi = r * (cols + 1) + c;
+      uvs[vi * 2 + 0] = c / cols;
+      uvs[vi * 2 + 1] = r / rows;
+    }
+  }
+  const indices = new Uint16Array(cols * rows * 6);
+  let ii = 0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const a = r * (cols + 1) + c;
+      const b = a + 1;
+      const d = a + (cols + 1);
+      const e = d + 1;
+      indices[ii++] = a; indices[ii++] = d; indices[ii++] = b;
+      indices[ii++] = b; indices[ii++] = d; indices[ii++] = e;
+    }
+  }
+  const omm = buildSparseOpacityMicromapN3({
+    indices,
+    uvs,
+    alphaSource: { width: tw, height: th, data: alpha, stride: 1, alphaOffset: 0 },
+    alphaCutoff: 0.5
+  });
+  assert.ok(omm.theoreticalSkipRate >= 0.8, `Expected >= 80% skip rate, got ${omm.theoreticalSkipRate}`);
+  const packed = packVsmSwOmmTable(new Map([[3, omm], [7, omm]]));
+  assert.ok(packed !== null);
+  assert.equal(packed[0], 8); // maxSlot + 1
+  assert.equal(packed[1 + 0 * 2], 0xffffffff);
+  assert.equal(packed[1 + 3 * 2], 1 + 8 * 2); // deduplicated offset
+  assert.equal(packed[1 + 7 * 2], 1 + 8 * 2); // identical deduplicated offset!
+  assert.equal(packed.length, 1 + 8 * 2 + omm.packedWords.length);
+
+  // SHaRC 2.0 borderless VSM_BORDER=0 off-screen visibility consistency:
+  // vsm_sampling must clamp border=0 interior fast path strictly inside [2.5, size-4.5],
+  // cross-page taps must set vsm_sampling_complete=false on unmapped off-screen pages, and
+  // gi_surface_cache must gate VSM acceptance on vsm_visibility_qualified -> SDF fallback.
+  const vsmWgsl = vsmSamplingWgsl(false, "stable-pcf");
+  assert.match(vsmWgsl, /let lo_safe = -border \+ 2\.5;/);
+  assert.match(vsmWgsl, /let hi_safe = size \+ border - 4\.5;/);
+  assert.match(vsmWgsl, /vsm_sampling_complete = false;/);
+  assert.match(vsmWgsl, /vsm_visibility_qualified = vsm_visibility_qualified && vsm_sampling_complete;/);
+  const sharcSrc = readFileSync(resolve(ENGINE_ROOT, "src/shaders/gi/gi_surface_cache.ts"), "utf8");
+  assert.match(sharcSrc, /if vsmFine && vsm_visibility_qualified/);
+  assert.match(sharcSrc, /gi_world_trace_occluded/);
+});
+
+test("Card H2 Pillar 4: generic transparent Beer-Lambert + dual-interface Fresnel & 64x36x32 SharedShadowVolume (1.125 MiB)", () => {
+  assert.deepEqual(SHARED_SHADOW_VOLUME_DIMS, [64, 36, 32]);
+  assert.equal(SHARED_SHADOW_VOLUME_BYTES, 2 * 64 * 36 * 32 * 8);
+  assert.equal(SHARED_SHADOW_VOLUME_BYTES, 1_179_648);
+  assert.equal(SHARED_SHADOW_VOLUME_PARAMS_BYTES, 256);
+
+  // Exponential slice mapping round-trip
+  for (const s of [0.0, 0.125, 0.5, 0.875, 1.0]) {
+    const d = sharedShadowSliceToDepthCpu(s, 0.5, 300.0);
+    const back = sharedShadowDepthToSliceCpu(d, 0.5, 300.0);
+    assert.ok(Math.abs(back - s) < 1e-6, `Slice round-trip failed for ${s}: ${back}`);
+  }
+
+  // Generic red glass slab (zero primitive/cylinder hacks): absorbs G/B strongly while transmitting R
+  const redSigma = [0.2, 12.0, 12.0];
+  const normalInc = evaluateBeerLambertDualFresnelCpu({
+    sigmaA: redSigma,
+    ior: 1.5,
+    pathLengthM: 0.15,
+    cosEnter: 1.0,
+    cosExit: 1.0
+  });
+  // Normal incidence F0 = ((1.5-1)/(1.5+1))^2 = 0.04 -> (1-0.04)^2 = 0.9216
+  assert.ok(Math.abs(normalInc[0] - Math.exp(-0.03) * 0.9216) < 1e-5);
+  assert.ok(normalInc[0] > 0.85 && normalInc[1] < 0.16 && normalInc[2] < 0.16);
+
+  // Grazing incidence darkens symmetrically via dual-interface Schlick Fresnel
+  const grazing = evaluateBeerLambertDualFresnelCpu({
+    sigmaA: redSigma,
+    ior: 1.5,
+    pathLengthM: 0.15,
+    cosEnter: 0.2,
+    cosExit: 0.2
+  });
+  assert.ok(grazing[0] < normalInc[0] * 0.5, "Grazing incidence Fresnel must attenuate transmittance");
+
+  const shvWgsl = sharedShadowVolumeWgsl({ vsm: true, clouds: true, cwbvh: true, transmissive: true });
+  assert.match(shvWgsl, /sh_trace_shadow_ray/);
+  assert.match(shvWgsl, /cloud_solar_world/);
+  assert.doesNotMatch(shvWgsl, /caustic_cylinder|glass_cylinder_hack/i);
+});

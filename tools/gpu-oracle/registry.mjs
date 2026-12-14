@@ -1804,6 +1804,17 @@ entry: "runPineMaterialGpu",
       "Regression gate (2026-12-10 parity baseline P1-4): with the directional VSM active, the selection-only VSM transparent receiver demand must not leave Separate Translucency forward packets unrouted (alpha glass visible)."
   }),
   Object.freeze({
+    name: "card-h2-v2-ultra-shadows",
+    file: "engine/tests/oracle/card-h2-v2-ultra-shadows-gpu.mjs",
+    entry: "runCardH2V2UltraShadowsGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 240000,
+    description:
+      "Card H2 (V2-H2-Ultra Shadow Endgame) hard gate: VSM 2.0 single pool, hybrid sun shadow + SIGMA-Pyramid (BendSSS retired), Heitz GGX VNDF split-lobe MegaLightsV2 (ReSTIR Mode B & 158 deg pinhole retired), generic transparent Beer-Lambert RGB tinted shadows, and 64x36x32 SharedShadowVolume (1.125 MiB / 0 B off)."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

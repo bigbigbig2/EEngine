@@ -24,6 +24,9 @@ import {
   HZB_WORKGROUP_SIZE
 } from "../../.test-dist/shaders/hzb_reduce.js";
 import {
+  sunShadowClassifyAndPreMarchWgsl
+} from "../../.test-dist/shaders/lighting/sun_shadow_v2.js";
+import {
   INLINE_VBAO_HALF_TEX_FORMAT,
   INLINE_VBAO_LDS_DEPTH_BYTES,
   INLINE_VBAO_MAX_THICKNESS_M,
@@ -105,9 +108,9 @@ test("W1.2: Pass 2B stays <= 16 WebGPU Core sampled textures even with all featu
   assert.doesNotMatch(wgsl, /var ambient_occlusion\b/);
   assert.match(wgsl, /var vbao_half_in: texture_2d<u32>;/);
   assert.match(wgsl, /var<workgroup> wg_vbao_half: array<vec2u, 36>;/);
-  const sunShadowWgsl = opaqueDeferredSunShadowWgsl("stable-pcf", true);
-  assert.match(sunShadowWgsl, /vsm_sample_directional\(/);
-  assert.match(sunShadowWgsl, /bend_sss_mask/);
+  const sunShadowWgsl = sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, false);
+  assert.match(sunShadowWgsl, /vsm_sample_directional\(|vsm_sample_smrt_directional\(/);
+  assert.match(sunShadowWgsl, /sun_pack_raw/);
 });
 
 test("W1.3 (migrated Card H/M5): Ultra-lean half-res 32-bit VBAO + Bitmask-GGX replaces ContactAoPass with 1 KiB LDS halo & 0 B when off", () => {
