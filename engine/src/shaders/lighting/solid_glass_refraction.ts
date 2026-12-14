@@ -220,6 +220,7 @@ export function solidGlassRefractionWgsl(
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,
   optMeta: vec4u,
+  surfaceMeta: vec4u,
 }
 @group(1) @binding(8) var<storage, read> shi_optics: array<GiCwbvh8ShadowOptics>;
 `;

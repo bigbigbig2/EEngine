@@ -1714,8 +1714,21 @@ export class GpuNativeMaterialScene {
         sliceAt = performance.now();
       }
       const source = routedSources[index]!;
+      const matObj = this.materialSources[index]!.material;
+      const surfaceSummary = Object.freeze({
+        albedo: [
+          Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8)),
+          Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8)),
+          Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8))
+        ] as const,
+        emissive: [
+          Math.max(0, Number.isFinite(matObj.emissive_factor.r) ? matObj.emissive_factor.r : 0),
+          Math.max(0, Number.isFinite(matObj.emissive_factor.g) ? matObj.emissive_factor.g : 0),
+          Math.max(0, Number.isFinite(matObj.emissive_factor.b) ? matObj.emissive_factor.b : 0)
+        ] as const
+      });
       if (this.materialProfiles[index]!.transparent) {
-        const mat = this.materialSources[index]!.material;
+        const mat = matObj;
         const medium = materialOpticalMedium(mat);
         const transmission = Math.min(Math.max(mat.transmission_factor, 0), 1);
         const isRefractive = transmission > 0;
@@ -1743,6 +1756,7 @@ export class GpuNativeMaterialScene {
           complete.push({
             ...source,
             shadowOptics,
+            surfaceSummary,
             skipBootstrapTransparent: true
           });
           continue;
@@ -1755,6 +1769,7 @@ export class GpuNativeMaterialScene {
           complete.push({
             ...source,
             shadowOptics,
+            surfaceSummary,
             forward: {
               order: "separate",
               refractive: true,
@@ -1774,6 +1789,7 @@ export class GpuNativeMaterialScene {
           complete.push({
             ...source,
             shadowOptics,
+            surfaceSummary,
             forward: {
               order: "oit",
               descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
@@ -1811,6 +1827,7 @@ export class GpuNativeMaterialScene {
           complete.push({
             ...source,
             shadowOptics,
+            surfaceSummary,
             forward: {
               order: "separate",
               descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
@@ -1925,6 +1942,7 @@ export class GpuNativeMaterialScene {
       complete.push({
         ...source,
         ...descriptor,
+        surfaceSummary,
         ...(matOmm !== undefined ? { opacityMicromap: matOmm } : {})
       });
     }

@@ -21,24 +21,34 @@ import {
 } from "../../shaders/deferred_surface_read.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import {
-  reflClassifyWgsl,
-  reflMirrorSdfTraceWgsl,
-  reflPrepareIndirectWgsl,
-  reflTraceHizWgsl
+  reflBinScatterWgsl,
+  reflClassifyBinHistWgsl,
+  reflPrefix64Wgsl,
+  reflPrepareWorldArgsWgsl,
+  reflShadeScreenWgsl,
+  reflShadeWorldWgsl,
+  reflTraceHizGeomWgsl,
+  reflTraceWorldCwbvh8Wgsl,
+  reflTraceWorldSdfWgsl
 } from "../../shaders/sssr/sssr_intersect.js";
 import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr/sssr_temporal.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
+import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import type { GiSurfaceCache } from "../gi/GiSurfaceCache.js";
 import type { GiWorldSdf } from "../gi/GiWorldSdf.js";
 import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
+  REFL_CWBVH_ARGS_OFFSET,
+  REFL_HIT_RECORD_BYTES,
+  REFL_SCATTER_ARGS_OFFSET,
+  REFL_SDF_ARGS_OFFSET,
+  REFL_WORLD_SHADE_ARGS_OFFSET,
   resolveSssrMemorySettings,
   SSSR_COUNT_BYTES,
   SSSR_INDIRECT_ARGS_BYTES,
-  SSSR_MIRROR_ITEM_BYTES,
   SSSR_NOISE_BYTES,
   SSSR_SPARSE_DENOISE_ARGS_OFFSET,
   SSSR_TRACE_RAYS_ARGS_OFFSET,
@@ -57,7 +67,7 @@ import {
   type ScreenSpaceReflectionsSettings
 } from "./ScreenSpaceReflectionsSettings.js";
 
-export interface SssrCamera {
+export interface HybridReflectionsCamera {
   readonly projection: ArrayLike<number>;
   readonly inverseProjection: ArrayLike<number>;
   readonly view: ArrayLike<number>;
@@ -66,10 +76,13 @@ export interface SssrCamera {
   readonly viewProjection: ArrayLike<number>;
 }
 
-/** Output handles consumed inline by Pass 2B (`OpaqueDeferredLightingPass`) — zero full-res copy. */
-export interface SssrResolvedProduct {
+/** Output handles consumed inline by Pass 2B (`OpaqueDeferredLightingPass`) and `NativeTaaRuntime` (`R9/R4`). */
+export interface HybridReflectionsResolvedProduct {
   readonly radiance: GPUTexture;
+  readonly virtualMotion: GPUTexture;
+  readonly statistics: GPUTexture;
   readonly workSurface: GPUBuffer;
+  readonly secondaryBase: GPUBuffer;
   readonly workWidth: number;
   readonly workHeight: number;
   readonly rate: 1 | 2 | 4;
@@ -79,10 +92,7 @@ export interface SssrResolvedProduct {
   readonly frameTag?: number;
 }
 
-/** Borrowed products remain live through the ordinary scene submission fence.
- * Reads Split Unified MRT (`RT1/RT2/RT3`) + Depth + `UnifiedDepthPyramid` + shared `PrevLitHistory`
- * + optional GI `octFiltered` / World SDF mirror fallback directly. */
-export interface SssrFrameInput {
+export interface HybridReflectionsFrameInput {
   readonly allowCoat: boolean;
   readonly width: number;
   readonly height: number;
@@ -103,6 +113,7 @@ export interface SssrFrameInput {
     readonly worldFallback?: {
       readonly worldSdf: GiWorldSdf;
       readonly surfaceCache: GiSurfaceCache;
+      readonly shadowQuery?: GiSceneQuery | null;
       readonly physical: PhysicalEnvironmentView | null;
       readonly authoredEnvironment: GPUTextureView | null;
     } | null;
@@ -115,30 +126,44 @@ export interface SssrFrameInput {
   readonly sourceInstances?: GPUBuffer;
   readonly currentExposure: GPUBuffer;
   readonly previousExposure: GPUBuffer;
-  readonly camera: SssrCamera;
+  readonly camera: HybridReflectionsCamera;
   readonly settings: ScreenSpaceReflectionsSettings;
   readonly reset?: boolean;
-  /** A real debug consumer supplies a transient `4 * workPixels` storage buffer. */
   readonly diagnostic?: {
     readonly mode: SssrDiagnosticMode;
     readonly buffer: GPUBuffer;
   };
-  /** FrameGraph-owned work-sized raw or denoised signal snapshot. */
   readonly capture?: {
     readonly mode: SssrSignalCaptureMode;
     readonly texture: GPUTexture;
   };
 }
 
+export type SssrCamera = HybridReflectionsCamera;
+export type SssrResolvedProduct = HybridReflectionsResolvedProduct;
+export type SssrFrameInput = HybridReflectionsFrameInput;
+
 type OpticalProfile = "none" | "air" | "cloud";
 type Stage =
   | "classify"
-  | "trace"
-  | "traceAir"
-  | "traceAirFog"
-  | "prepareIndirect"
-  | "mirrorSdf"
-  | "mirrorSdfPhysical"
+  | "prefix64"
+  | "scatter"
+  | "traceHiz"
+  | "prepareWorldArgs"
+  | "traceCwbvh8"
+  | "traceSdf"
+  | "shadeScreenNone"
+  | "shadeScreenAir"
+  | "shadeScreenAirFog"
+  | "shadeScreenNoneCache"
+  | "shadeScreenAirCache"
+  | "shadeScreenAirFogCache"
+  | "shadeWorldNone"
+  | "shadeWorldAir"
+  | "shadeWorldAirFog"
+  | "shadeWorldNoneCache"
+  | "shadeWorldAirCache"
+  | "shadeWorldAirFogCache"
   | "denoise";
 
 interface Workset {
@@ -152,17 +177,18 @@ interface Workset {
   readonly radiance: readonly [GPUTexture, GPUTexture];
   readonly statistics: readonly [GPUTexture, GPUTexture];
   readonly raw: GPUTexture;
-  readonly rayLength: GPUTexture;
-  readonly mirrorQueue: GPUBuffer;
+  readonly virtualMotion: GPUTexture;
+  readonly denoiseAux: GPUBuffer;
+  readonly rayQueueBuf: GPUBuffer;
+  readonly secondaryBase: GPUBuffer;
   readonly activeTiles: GPUBuffer;
-  readonly traceQueue: GPUBuffer;
   readonly counts: GPUBuffer;
   readonly args: GPUBuffer;
   unsubmittedUploads: boolean;
 }
 
 interface PendingFrame {
-  readonly input: SssrFrameInput;
+  readonly input: HybridReflectionsFrameInput;
   readonly set: Workset;
   readonly write: 0 | 1;
   readonly historyValid: boolean;
@@ -176,35 +202,67 @@ interface PendingFrame {
   command?: GPUCommandContext;
 }
 
-interface SssrPrograms {
+interface HybridReflectionsPrograms {
   readonly classifyG0Layout: GPUBindGroupLayout;
-  readonly traceG0Layout: GPUBindGroupLayout;
   readonly classifyG1Layout: GPUBindGroupLayout;
-  readonly traceG1Layout: GPUBindGroupLayout;
-  readonly traceG2Layouts: Map<OpticalProfile, GPUBindGroupLayout>;
-  readonly prepareIndirectLayout: GPUBindGroupLayout;
+  readonly prefixG0Layout: GPUBindGroupLayout;
+  readonly scatterG0Layout: GPUBindGroupLayout;
+  readonly traceHizG0Layout: GPUBindGroupLayout;
+  readonly traceHizG1Layout: GPUBindGroupLayout;
+  readonly prepareWorldG0Layout: GPUBindGroupLayout;
+  readonly cwbvhG0Layout: GPUBindGroupLayout;
+  readonly cwbvhG1Layout: GPUBindGroupLayout;
+  readonly sdfG0Layout: GPUBindGroupLayout;
+  readonly sdfG1Layout: GPUBindGroupLayout;
+  readonly shadeG0Layout: GPUBindGroupLayout;
+  readonly shadeG1CacheLayout: GPUBindGroupLayout;
+  readonly shadeG2Layouts: Readonly<Record<OpticalProfile, GPUBindGroupLayout>>;
+  readonly shadeG3Layout: GPUBindGroupLayout;
   readonly denoiseG0Layout: GPUBindGroupLayout;
   readonly denoiseG1Layout: GPUBindGroupLayout;
+  readonly emptyLayout: GPUBindGroupLayout;
   readonly pipelines: Partial<Record<Stage, GPUComputePipeline>>;
   readonly preparation: Map<Stage, Promise<GPUComputePipeline>>;
 }
 
-const programsByDevice = new WeakMap<GPUDevice, SssrPrograms>();
+const programsByDevice = new WeakMap<GPUDevice, HybridReflectionsPrograms>();
 
-function traceStageFor(profile: OpticalProfile): Stage {
-  return profile === "cloud" ? "traceAirFog" : profile === "air" ? "traceAir" : "trace";
+function shadeScreenStageFor(profile: OpticalProfile, hasSurfaceCache: boolean): Stage {
+  if (hasSurfaceCache) {
+    return profile === "cloud"
+      ? "shadeScreenAirFogCache"
+      : profile === "air"
+        ? "shadeScreenAirCache"
+        : "shadeScreenNoneCache";
+  }
+  return profile === "cloud" ? "shadeScreenAirFog" : profile === "air" ? "shadeScreenAir" : "shadeScreenNone";
+}
+
+function shadeWorldStageFor(profile: OpticalProfile, hasSurfaceCache: boolean): Stage {
+  if (hasSurfaceCache) {
+    return profile === "cloud"
+      ? "shadeWorldAirFogCache"
+      : profile === "air"
+        ? "shadeWorldAirCache"
+        : "shadeWorldNoneCache";
+  }
+  return profile === "cloud" ? "shadeWorldAirFog" : profile === "air" ? "shadeWorldAir" : "shadeWorldNone";
 }
 
 /**
- * Wave 3 / M4 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes).
- * Reads Split Unified MRT (`RT1/RT2/RT3`) + `UnifiedDepthPyramid` + shared `PrevLitHistory`,
- * uses 1-tap Hillaire Aerial + 1-tap Froxel Fog LUTs, inline GI `octFiltered` directional probe radiance,
- * and a 1x1 work-pixel HW-trilinear `r8unorm` 3D World-SDF fallback queue across the entire active SSSR
- * roughness range (`r < sssrMaxRoughness = 0.35`, prioritizing on-screen `PrevLitHistory` reprojection before
- * cone-footprint-filtered SurfaceCache lookup), feeding Pass 2B inline 4-tap bilateral upsample (Option A).
+ * Card H/M7 `HybridReflectionsRuntime` (4 Decoupled GPU Scopes: `ClassifyBinSort` [388] -> `TraceGeometry` [184] ->
+ * `ShadeHits` [389] -> `Denoise` [185]):
+ *   - 64-Bin direction-roughness-depth ray sorting (`256 B` LDS single-pass histogram + scan + scatter).
+ *   - Pure geometry traversal (`TraceHizGeom` + `Merged-CWBVH-8` exact triangle trace for `r < 0.25` +
+ *     `L0/L1/L2 World SDF` for `0.25 <= r < 0.55`; zero `want_hiz_glint`, zero pre-miss `octFiltered`).
+ *   - Split-Regime Dual-Lobe Clearcoat routing (`r_b' >= 0.22` broad base via decoupled `octFiltered + Bitmask-GGX`,
+ *     `r_c < 0.22 && r_b' < 0.22` via sparse secondary tile pool).
+ *   - Dupuy 2023 Spherical-Cap Bounded GGX VNDF, HPG 2026 compatibility-guided denoise, footprint-driven
+ *     history window `N_max(alpha, d_eff, v_virt)`, closed-form 3D Fermat paraxial curvature-velocity Jacobian (`R9`),
+ *     variance reactivity (`R4`), off-axis `(T_RH, S_RH)` fog media, and `sky_frac` split (`term_env_spec` vs `term_gi_spec`).
  */
-export class SssrRuntime {
-  private readonly groups = new GpuBindGroupCache(128);
+export class HybridReflectionsRuntime {
+  private readonly groups = new GpuBindGroupCache(160);
   private readonly views = new WeakMap<GPUTexture, GPUTextureView>();
   private readonly memory: Required<SssrMemorySettings>;
   private readonly noiseTables: GPUBuffer;
@@ -218,7 +276,8 @@ export class SssrRuntime {
   private readonly dummyAuthoredEnv: GPUTexture;
   private readonly dummyAuthoredEnvView: GPUTextureView;
   private readonly linearSampler: GPUSampler;
-  private readonly programs: SssrPrograms;
+  private readonly emptyBindGroup: GPUBindGroup;
+  private readonly programs: HybridReflectionsPrograms;
   private readonly initializationFence: Promise<void>;
   private readonly opticalPreparation = new Map<string, Promise<void>>();
   private readonly scratch = new ArrayBuffer(SSSR_UNIFORM_BYTES);
@@ -256,7 +315,7 @@ export class SssrRuntime {
     private readonly device: GPUDevice,
     tables: ArrayBuffer,
     memory: SssrMemorySettings,
-    programs: SssrPrograms,
+    programs: HybridReflectionsPrograms,
     private readonly accounting?: ResourceAccounting
   ) {
     this.programs = programs;
@@ -267,6 +326,11 @@ export class SssrRuntime {
       magFilter: "linear",
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge"
+    });
+    this.emptyBindGroup = device.createBindGroup({
+      label: "Refl/empty bind group",
+      layout: programs.emptyLayout,
+      entries: []
     });
     void device.lost.then(() => {
       this.lost = true;
@@ -331,11 +395,11 @@ export class SssrRuntime {
     this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
   }
 
-  private static getOrCreatePrograms(device: GPUDevice): SssrPrograms {
+  private static getOrCreatePrograms(device: GPUDevice): HybridReflectionsPrograms {
     let programs = programsByDevice.get(device);
     if (!programs) {
       const classifyG0Layout = device.createBindGroupLayout({
-        label: "Refl/classify g0 MRT+closure+depth",
+        label: "Refl/classify g0 MRT+closure+depth+noise",
         entries: [
           uniform(0),
           sampled(1, "unfilterable-float"),
@@ -347,97 +411,168 @@ export class SssrRuntime {
           storage(7, false)
         ]
       });
-      const traceG0Layout = device.createBindGroupLayout({
-        label: "Refl/trace g0 MRT+depth",
-        entries: [
-          uniform(0),
-          sampled(2, "uint"),
-          sampled(4, "depth"),
-          sampled(5, "unfilterable-float"),
-          storage(7, false)
-        ]
-      });
       const classifyG1Layout = device.createBindGroupLayout({
-        label: "Refl/classify g1 work+queue",
+        label: "Refl/classify g1 work+hist+clear",
         entries: [
           storage(0, true),
           storage(1, true),
           storage(2, true),
           storage(3, true),
           output(4, "rgba16float"),
-          output(5, "r16float"),
+          output(5, "rgba16float"),
           output(6, "rgba16float"),
-          output(7, "rgba16float"),
-          storage(8, true)
+          output(7, "rgba8unorm"),
+          storage(8, true),
+          storage(9, true)
         ]
       });
-      const traceG1Layout = device.createBindGroupLayout({
-        label: "Refl/trace g1 work+io",
+      const prefixG0Layout = device.createBindGroupLayout({
+        label: "Refl/prefix64 g0",
+        entries: [uniform(0), storage(1, true), storage(2, true)]
+      });
+      const scatterG0Layout = device.createBindGroupLayout({
+        label: "Refl/scatter g0",
+        entries: [
+          uniform(0),
+          storage(1, false),
+          uniform(2),
+          storage(3, false),
+          storage(4, true),
+          storage(5, true)
+        ]
+      });
+      const traceHizG0Layout = device.createBindGroupLayout({
+        label: "Refl/traceHiz g0 depth+mrt",
+        entries: [
+          uniform(0),
+          sampled(1, "unfilterable-float"),
+          sampled(2, "uint"),
+          sampled(3, "depth"),
+          sampled(4, "unfilterable-float")
+        ]
+      });
+      const traceHizG1Layout = device.createBindGroupLayout({
+        label: "Refl/traceHiz g1 queues",
         entries: [
           storage(0, false),
           storage(1, false),
           storage(2, true),
           storage(3, true),
-          storage(4, false),
-          sampled(5, "float"),
-          sampled(6, "unfilterable-float"),
-          output(7, "rgba16float"),
-          output(8, "r16float"),
-          uniform(9),
-          storage(10, true)
+          uniform(4)
         ]
       });
-      const traceG2Layouts = new Map<OpticalProfile, GPUBindGroupLayout>([
-        [
-          "none",
-          device.createBindGroupLayout({
-            label: "Refl/trace g2 none",
-            entries: [
-              sampled(0, "float"),
-              storage(1, false),
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-              sampled(9, "float")
-            ]
-          })
-        ],
-        [
-          "air",
-          device.createBindGroupLayout({
-            label: "Refl/trace g2 air",
-            entries: [
-              sampled(0, "float"),
-              storage(1, false),
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-              uniform(3),
-              sampled(4, "float", "2d"),
-              sampled(5, "float", "3d"),
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-              sampled(9, "float")
-            ]
-          })
-        ],
-        [
-          "cloud",
-          device.createBindGroupLayout({
-            label: "Refl/trace g2 air+fog",
-            entries: [
-              sampled(0, "float"),
-              storage(1, false),
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-              uniform(3),
-              sampled(4, "float", "2d"),
-              sampled(5, "float", "3d"),
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-              uniform(7),
-              sampled(8, "float", "3d"),
-              sampled(9, "float")
-            ]
-          })
-        ]
-      ]);
-      const prepareIndirectLayout = device.createBindGroupLayout({
-        label: "Refl/prepareIndirect g0",
+      const prepareWorldG0Layout = device.createBindGroupLayout({
+        label: "Refl/prepareWorldArgs g0",
         entries: [uniform(0), storage(1, false), storage(2, true)]
+      });
+      const cwbvhG0Layout = device.createBindGroupLayout({
+        label: "Refl/traceCwbvh8 g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          storage(3, true),
+          storage(4, true),
+          sampled(5, "uint")
+        ]
+      });
+      const cwbvhG1Layout = device.createBindGroupLayout({
+        label: "Refl/traceCwbvh8 g1 inline shadow group",
+        entries: [
+          storage(0, false),
+          storage(1, false),
+          storage(2, false),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          storage(6, false),
+          storage(7, false),
+          storage(8, false),
+          uniform(9),
+          storage(10, false)
+        ]
+      });
+      const sdfG0Layout = device.createBindGroupLayout({
+        label: "Refl/traceSdf g0 world sdf",
+        entries: [
+          storage(0, false),
+          storage(1, false),
+          sampled(2, "float", "3d"),
+          sampled(3, "float", "3d"),
+          uniform(4),
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          storage(8, false)
+        ]
+      });
+      const sdfG1Layout = device.createBindGroupLayout({
+        label: "Refl/traceSdf g1 queues",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          storage(3, false),
+          storage(4, true),
+          sampled(5, "uint")
+        ]
+      });
+      const shadeG0Layout = device.createBindGroupLayout({
+        label: "Refl/shade g0",
+        entries: [
+          uniform(0),
+          sampled(1, "uint"),
+          sampled(2, "depth"),
+          sampled(3, "uint"),
+          storage(4, false),
+          storage(5, false),
+          storage(6, false),
+          uniform(7),
+          sampled(8, "float"),
+          sampled(9, "unfilterable-float"),
+          { binding: 10, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          sampled(11, "unfilterable-float")
+        ]
+      });
+      const shadeG1CacheLayout = device.createBindGroupLayout({
+        label: "Refl/shade g1 surface cache",
+        entries: [
+          storage(0, true),
+          storage(1, true),
+          storage(2, true),
+          storage(3, true),
+          storage(4, true),
+          storage(5, true),
+          uniform(6),
+          storage(7, true)
+        ]
+      });
+      const shadeG2BaseEntries: GPUBindGroupLayoutEntry[] = [
+        sampled(0, "float"),
+        storage(1, false),
+        sampled(2, "float"),
+        sampled(8, "float")
+      ];
+      const shadeG2AirEntries: GPUBindGroupLayoutEntry[] = [
+        ...shadeG2BaseEntries,
+        uniform(3),
+        sampled(4, "float"),
+        sampled(5, "float"),
+        sampled(6, "float", "3d"),
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+      ];
+      const shadeG2CloudEntries: GPUBindGroupLayoutEntry[] = [
+        ...shadeG2AirEntries,
+        uniform(9),
+        sampled(10, "float", "3d"),
+        sampled(11, "float")
+      ];
+      const shadeG2Layouts: Readonly<Record<OpticalProfile, GPUBindGroupLayout>> = {
+        none: device.createBindGroupLayout({ label: "Refl/shade g2 none", entries: shadeG2BaseEntries }),
+        air: device.createBindGroupLayout({ label: "Refl/shade g2 air", entries: shadeG2AirEntries }),
+        cloud: device.createBindGroupLayout({ label: "Refl/shade g2 cloud", entries: shadeG2CloudEntries })
+      };
+      const shadeG3Layout = device.createBindGroupLayout({
+        label: "Refl/shade g3 outputs",
+        entries: [output(0, "rgba16float"), storage(1, true), storage(2, true), storage(3, true)]
       });
       const denoiseG0Layout = device.createBindGroupLayout({
         label: "Refl/denoise g0",
@@ -447,7 +582,8 @@ export class SssrRuntime {
           storage(2, false),
           storage(3, false),
           sampled(4, "uint"),
-          sampled(5, "uint")
+          sampled(5, "uint"),
+          storage(6, false)
         ]
       });
       const denoiseG1Layout = device.createBindGroupLayout({
@@ -457,27 +593,42 @@ export class SssrRuntime {
           sampled(1, "unfilterable-float"),
           sampled(2, "unfilterable-float"),
           storage(3, false),
-          sampled(4, "unfilterable-float"),
-          sampled(5, "uint"),
-          output(6, "rgba16float"),
+          sampled(4, "uint"),
+          output(5, "rgba16float"),
+          output(6, "rgba8unorm"),
           output(7, "rgba16float"),
           storage(8, true),
           storage(9, false),
           uniform(10),
           uniform(11),
           storage(12, false),
-          storage(13, false)
+          storage(13, false),
+          storage(14, true)
         ]
+      });
+      const emptyLayout = device.createBindGroupLayout({
+        label: "Refl/empty group layout",
+        entries: []
       });
       programs = {
         classifyG0Layout,
-        traceG0Layout,
         classifyG1Layout,
-        traceG1Layout,
-        traceG2Layouts,
-        prepareIndirectLayout,
+        prefixG0Layout,
+        scatterG0Layout,
+        traceHizG0Layout,
+        traceHizG1Layout,
+        prepareWorldG0Layout,
+        cwbvhG0Layout,
+        cwbvhG1Layout,
+        sdfG0Layout,
+        sdfG1Layout,
+        shadeG0Layout,
+        shadeG1CacheLayout,
+        shadeG2Layouts,
+        shadeG3Layout,
         denoiseG0Layout,
         denoiseG1Layout,
+        emptyLayout,
         pipelines: {},
         preparation: new Map()
       };
@@ -491,14 +642,11 @@ export class SssrRuntime {
     memory: SssrMemorySettings = {},
     accounting?: ResourceAccounting,
     opticalProfile: OpticalProfile = "none"
-  ): Promise<SssrRuntime> {
+  ): Promise<HybridReflectionsRuntime> {
     planSssrCapacity(1, 1, device.limits, memory);
-    if (!device.features.has("texture-formats-tier1")) {
-      throw new Error("Unified Reflections require texture-formats-tier1 for r16float storage textures");
-    }
     const tables = await loadSssrNoiseTables();
-    const programs = SssrRuntime.getOrCreatePrograms(device);
-    const runtime = new SssrRuntime(device, tables, memory, programs, accounting);
+    const programs = HybridReflectionsRuntime.getOrCreatePrograms(device);
+    const runtime = new HybridReflectionsRuntime(device, tables, memory, programs, accounting);
     try {
       await Promise.all([
         runtime.prepareOpticalProfile(opticalProfile),
@@ -519,58 +667,80 @@ export class SssrRuntime {
     let pending = this.programs.preparation.get(stage);
     if (!pending) {
       let code: string;
-      let layout: GPUPipelineLayout | "auto";
+      let layout: GPUPipelineLayout | "auto" = "auto";
       switch (stage) {
         case "classify":
-          code = reflClassifyWgsl(false);
+          code = reflClassifyBinHistWgsl();
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.classifyG0Layout, this.programs.classifyG1Layout]
           });
           break;
-        case "trace":
-          code = reflTraceHizWgsl(false, false, false);
+        case "prefix64":
+          code = reflPrefix64Wgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.prefixG0Layout]
+          });
+          break;
+        case "scatter":
+          code = reflBinScatterWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.scatterG0Layout]
+          });
+          break;
+        case "traceHiz":
+          code = reflTraceHizGeomWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.traceHizG0Layout, this.programs.traceHizG1Layout]
+          });
+          break;
+        case "prepareWorldArgs":
+          code = reflPrepareWorldArgsWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.prepareWorldG0Layout]
+          });
+          break;
+        case "traceCwbvh8":
+          code = reflTraceWorldCwbvh8Wgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.cwbvhG0Layout, this.programs.cwbvhG1Layout]
+          });
+          break;
+        case "traceSdf":
+          code = reflTraceWorldSdfWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.sdfG0Layout, this.programs.sdfG1Layout]
+          });
+          break;
+        case "shadeScreenNone":
+        case "shadeScreenAir":
+        case "shadeScreenAirFog":
+        case "shadeScreenNoneCache":
+        case "shadeScreenAirCache":
+        case "shadeScreenAirFogCache":
+        case "shadeWorldNone":
+        case "shadeWorldAir":
+        case "shadeWorldAirFog":
+        case "shadeWorldNoneCache":
+        case "shadeWorldAirCache":
+        case "shadeWorldAirFogCache": {
+          const isWorld = stage.startsWith("shadeWorld");
+          const hasCache = stage.endsWith("Cache");
+          const hasFog = stage.includes("AirFog");
+          const hasAir = hasFog || stage.includes("Air");
+          const profile: OpticalProfile = hasFog ? "cloud" : hasAir ? "air" : "none";
+          code = isWorld
+            ? reflShadeWorldWgsl(hasAir, hasFog, hasCache)
+            : reflShadeScreenWgsl(hasAir, hasFog, hasCache);
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [
-              this.programs.traceG0Layout,
-              this.programs.traceG1Layout,
-              this.programs.traceG2Layouts.get("none")!
+              this.programs.shadeG0Layout,
+              hasCache ? this.programs.shadeG1CacheLayout : this.programs.emptyLayout,
+              this.programs.shadeG2Layouts[profile],
+              this.programs.shadeG3Layout
             ]
           });
           break;
-        case "traceAir":
-          code = reflTraceHizWgsl(true, false, false);
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [
-              this.programs.traceG0Layout,
-              this.programs.traceG1Layout,
-              this.programs.traceG2Layouts.get("air")!
-            ]
-          });
-          break;
-        case "traceAirFog":
-          code = reflTraceHizWgsl(true, true, false);
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [
-              this.programs.traceG0Layout,
-              this.programs.traceG1Layout,
-              this.programs.traceG2Layouts.get("cloud")!
-            ]
-          });
-          break;
-        case "prepareIndirect":
-          code = reflPrepareIndirectWgsl();
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.prepareIndirectLayout]
-          });
-          break;
-        case "mirrorSdf":
-          code = reflMirrorSdfTraceWgsl(false, false);
-          layout = "auto";
-          break;
-        case "mirrorSdfPhysical":
-          code = reflMirrorSdfTraceWgsl(true, false);
-          layout = "auto";
-          break;
+        }
         case "denoise":
           code = SSSR_TEMPORAL_WGSL;
           layout = this.device.createPipelineLayout({
@@ -582,14 +752,14 @@ export class SssrRuntime {
         .run(
           () =>
             this.device.createComputePipelineAsync({
-              label: `Refl/${stage}`,
+              label: `HybridRefl/${stage}`,
               layout,
               compute: {
-                module: this.device.createShaderModule({ label: `Refl/${stage}`, code }),
+                module: this.device.createShaderModule({ label: `HybridRefl/${stage}`, code }),
                 entryPoint: "main"
               }
             }),
-          `Refl/${stage}`
+          `HybridRefl/${stage}`
         )
         .then((pipeline) => {
           this.programs.pipelines[stage] = pipeline;
@@ -611,11 +781,24 @@ export class SssrRuntime {
     if (!pending) {
       const stages: Stage[] = [
         "classify",
-        traceStageFor(profile),
-        "prepareIndirect",
-        "denoise",
-        profile === "none" ? "mirrorSdf" : "mirrorSdfPhysical"
+        "prefix64",
+        "scatter",
+        "traceHiz",
+        "prepareWorldArgs",
+        shadeScreenStageFor(profile, false),
+        shadeWorldStageFor(profile, false),
+        "denoise"
       ];
+      if (this.device.limits.maxStorageBuffersPerShaderStage >= 14) {
+        stages.push(
+          "traceCwbvh8",
+          "traceSdf",
+          shadeScreenStageFor(profile, true),
+          shadeWorldStageFor(profile, true)
+        );
+      } else if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
+        stages.push("traceSdf");
+      }
       pending = Promise.all(stages.map((stage) => this.compileStage(stage))).then(() => undefined);
       this.opticalPreparation.set(profile, pending);
       void pending.catch(() => {
@@ -627,7 +810,6 @@ export class SssrRuntime {
     return pending;
   }
 
-  /** False means only fence-retired work prevents admission. */
   canAdmit(
     width: number,
     height: number,
@@ -658,19 +840,19 @@ export class SssrRuntime {
     const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
     const required = SSSR_NOISE_BYTES + (active?.charge ?? 0) + (replacement ? charge : 0) + debugBytes;
     if (required > this.memory.ownerMaxBytes) {
-      throw new RangeError("Unified Reflections owner cannot hold the complete active/candidate extent");
+      throw new RangeError("Hybrid Reflections owner cannot hold the complete active/candidate extent");
     }
     return required + this.retiredBytes <= this.memory.ownerMaxBytes;
   }
 
-  prepare(input: SssrFrameInput): boolean {
+  prepare(input: HybridReflectionsFrameInput): boolean {
     this.assertLive();
     if (this.pending) {
-      throw new Error("Unified Reflections already has a prepared frame");
+      throw new Error("Hybrid Reflections already has a prepared frame");
     }
     const settings = resolveScreenSpaceReflectionsSettings(input.settings, {});
     if (!settings.enabled || settings.strength === 0) {
-      throw new Error("Inactive Unified Reflections must not prepare full-screen work");
+      throw new Error("Inactive Hybrid Reflections must not prepare full-screen work");
     }
     const capacity = planSssrCapacity(
       input.width,
@@ -697,7 +879,7 @@ export class SssrRuntime {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
       const withoutRetired = SSSR_NOISE_BYTES + (this.active?.charge ?? 0) + charge + debugBytes;
       if (withoutRetired > this.memory.ownerMaxBytes) {
-        throw new RangeError("Unified Reflections owner cannot hold active and candidate worksets");
+        throw new RangeError("Hybrid Reflections owner cannot hold active and candidate worksets");
       }
       if (withoutRetired + this.retiredBytes > this.memory.ownerMaxBytes) {
         return false;
@@ -705,7 +887,7 @@ export class SssrRuntime {
       set = this.allocate(capacity);
     } else if (this.reservedBytes + debugBytes > this.memory.ownerMaxBytes) {
       if (this.reservedBytes - this.retiredBytes + debugBytes > this.memory.ownerMaxBytes) {
-        throw new RangeError("Unified Reflections diagnostic consumer exceeds owner memory ceiling");
+        throw new RangeError("Hybrid Reflections diagnostic consumer exceeds owner memory ceiling");
       }
       return false;
     }
@@ -735,7 +917,7 @@ export class SssrRuntime {
     return true;
   }
 
-  private validateInputs(input: SssrFrameInput, capacity: SssrCapacity): void {
+  private validateInputs(input: HybridReflectionsFrameInput, capacity: SssrCapacity): void {
     const fullTextures: readonly (readonly [GPUTexture, GPUTextureFormat])[] = [
       [input.gbufRt1, OPAQUE_DEFERRED_RT1_FORMAT],
       [input.gbufRt2, OPAQUE_DEFERRED_RT2_FORMAT],
@@ -838,27 +1020,47 @@ export class SssrRuntime {
     }
   }
 
-  private mirrorFallbackPipelineFor(input: SssrFrameInput): GPUComputePipeline | null {
+  private worldTraceCapabilities(input: HybridReflectionsFrameInput): {
+    readonly sdfPipe: GPUComputePipeline | null;
+    readonly cwbvhPipe: GPUComputePipeline | null;
+    readonly hasSurfaceCache: boolean;
+  } {
     const wf = input.gi?.worldFallback;
-    if (!wf || this.device.limits.maxStorageBuffersPerShaderStage < 12) {
-      return null;
+    if (!wf) {
+      return { sdfPipe: null, cwbvhPipe: null, hasSurfaceCache: false };
     }
-    const stage: Stage = wf.physical !== null ? "mirrorSdfPhysical" : "mirrorSdf";
-    const pipe = this.programs.pipelines[stage];
-    if (!pipe) {
-      void this.compileStage(stage);
-      return null;
+    let sdfPipe: GPUComputePipeline | null = null;
+    if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
+      sdfPipe = this.programs.pipelines.traceSdf ?? null;
+      if (!sdfPipe) {
+        void this.compileStage("traceSdf");
+      }
     }
-    return pipe;
+    let cwbvhPipe: GPUComputePipeline | null = null;
+    if (
+      wf.shadowQuery &&
+      wf.shadowQuery.shadowInlineReady &&
+      this.device.limits.maxStorageBuffersPerShaderStage >= 14
+    ) {
+      cwbvhPipe = this.programs.pipelines.traceCwbvh8 ?? null;
+      if (!cwbvhPipe) {
+        void this.compileStage("traceCwbvh8");
+      }
+    }
+    const hasSurfaceCache = this.device.limits.maxStorageBuffersPerShaderStage >= 14;
+    return { sdfPipe, cwbvhPipe, hasSurfaceCache };
   }
 
   private packFrame(pending: PendingFrame): void {
     const { input, set, historyValid, maxAlpha, strength } = pending;
     const uints = this.scratchU32;
     const floats = this.scratchF32;
-    const mirrorPipe = this.mirrorFallbackPipelineFor(input);
+    const worldCaps = this.worldTraceCapabilities(input);
     const hasGi = input.gi !== null && input.gi !== undefined;
     const hasFog = Boolean(input.atmosphere && input.fog?.enabled);
+    const worldFlags =
+      (worldCaps.sdfPipe !== null ? 1 : 0) |
+      (worldCaps.cwbvhPipe !== null && pending.command !== undefined ? 2 : 0);
     const diagCode = input.diagnostic
       ? input.diagnostic.mode === "hit-confidence"
         ? 1
@@ -888,30 +1090,26 @@ export class SssrRuntime {
       [this.submittedPhase, Number(input.prevLit.valid), Number(historyValid), diagCode],
       8
     );
-    // 12: capacity (tiles_x, max_groups_axis, hiz_max_steps = 28 full / 48 low, mirror_queue_cap)
+    // 12: capacity (tiles_x, max_groups_axis, hiz_max_steps = 28 full / 48 low, ray_queue_cap)
     uints.set(
       [
         set.capacity.tilesX,
         this.device.limits.maxComputeWorkgroupsPerDimension,
         set.capacity.rate === 1 ? 28 : 48,
-        set.capacity.mirrorQueueCapacity
+        set.capacity.rayQueueCapacity
       ],
       12
     );
-    // 16: physical (meters_per_world, allow_coat, gi_active, has_mirror_fallback)
+    // 16: physical (meters_per_world, allow_coat, gi_active, world_trace_flags)
     floats.set(
       [
         input.settings.metersPerWorldUnit,
         input.allowCoat ? 1 : 0,
         hasGi ? 1 : 0,
-        mirrorPipe !== null ? 1 : 0
+        worldFlags
       ],
       16
     );
-    // 20: work (work_w, work_h, scale, flags: bit0=has_fog | bit1=checkerboard)
-    // Compare unjittered view matrices: settled static AND gentle smooth motion (< 0.30 m/frame,
-    // < ~3.1 deg/frame) use 50% temporal checkerboard reconstructed via sssr_temporal virtual-hit
-    // parallax reprojection + LDS neighbor fill; fast whips and cuts drop immediately to 100% trace.
     let cameraStatic = historyValid;
     let gentleMotion = false;
     if (historyValid) {
@@ -986,7 +1184,8 @@ export class SssrRuntime {
       input.camera.inverseViewProjection,
       historyValid ? this.previousViewProjection : input.camera.viewProjection,
       historyValid ? this.previousInverseProjection : input.camera.inverseProjection,
-      input.prevLit.valid ? input.prevLit.viewProjection : input.camera.viewProjection
+      input.prevLit.valid ? input.prevLit.viewProjection : input.camera.viewProjection,
+      input.camera.viewProjection
     ];
     for (let m = 0; m < matrices.length; m++) {
       floats.set(matrices[m]!, 24 + m * 16);
@@ -1000,7 +1199,7 @@ export class SssrRuntime {
     const buffers: GPUBuffer[] = [];
     const texture = (name: string, format: GPUTextureFormat): GPUTexture => {
       const resource = this.device.createTexture({
-        label: `Refl/${name}`,
+        label: `HybridRefl/${name}`,
         size: [capacity.workWidth, capacity.workHeight],
         format,
         usage:
@@ -1024,7 +1223,7 @@ export class SssrRuntime {
       return resource;
     };
     const buffer = (name: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-      const resource = this.device.createBuffer({ label: `Refl/${name}`, size, usage });
+      const resource = this.device.createBuffer({ label: `HybridRefl/${name}`, size, usage });
       buffers.push(resource);
       this.track(resource, "buffer", size);
       return resource;
@@ -1035,8 +1234,8 @@ export class SssrRuntime {
         texture("history/radiance1", "rgba16float")
       ];
       const statistics: readonly [GPUTexture, GPUTexture] = [
-        texture("history/statistics0", "rgba16float"),
-        texture("history/statistics1", "rgba16float")
+        texture("history/statistics0", "rgba8unorm"),
+        texture("history/statistics1", "rgba8unorm")
       ];
       const surfaces: readonly [GPUBuffer, GPUBuffer] = [
         buffer(
@@ -1056,29 +1255,41 @@ export class SssrRuntime {
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
       const raw = texture("raw", "rgba16float");
-      const rayLength = texture("ray length", "r16float");
-      const mirrorQueue = buffer(
-        "mirror miss queue",
-        capacity.mirrorQueueCapacity * SSSR_MIRROR_ITEM_BYTES,
+      const virtualMotion = texture("virtual motion R9/R4", "rgba16float");
+      const denoiseAux = buffer(
+        "denoise aux (kappa+dist+inst+sky)",
+        Math.max(1, capacity.workPixels) * 8,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      );
+      const rayQueueBuf = buffer(
+        "64-bin ray + 8B hit + world miss queue",
+        capacity.rayQueueCapacity * (4 + REFL_HIT_RECORD_BYTES + 4),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
+      const secondaryBase = buffer(
+        "sparse dual-sharp base pool + sky_frac",
+        capacity.secondaryLayout.totalBytes,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      );
+      const secHeader = new Uint32Array([
+        capacity.workWidth,
+        capacity.workHeight,
+        capacity.tilesX,
+        capacity.secondaryLayout.maxSecondaryTiles
+      ]);
+      this.device.queue.writeBuffer(secondaryBase, 0, secHeader);
       const activeTiles = buffer(
         "active tile list",
         Math.max(1, capacity.tiles) * 4,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const traceQueue = buffer(
-        "compacted trace ray queue",
-        Math.max(1, capacity.workPixels) * 4,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-      );
       const counts = buffer(
-        "active tile and mirror counters",
+        "64-bin counters & cursors",
         SSSR_COUNT_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       const args = buffer(
-        "indirect mirror and sparse denoise args",
+        "indirect dispatch args",
         SSSR_INDIRECT_ARGS_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
       );
@@ -1094,7 +1305,7 @@ export class SssrRuntime {
       }
       return {
         capacity,
-        unsubmittedUploads: false,
+        unsubmittedUploads: true,
         charge: capacity.ownedBytes - SSSR_NOISE_BYTES,
         gpuBytes,
         textures,
@@ -1104,10 +1315,11 @@ export class SssrRuntime {
         surfaces,
         uniform,
         raw,
-        rayLength,
-        mirrorQueue,
+        virtualMotion,
+        denoiseAux,
+        rayQueueBuf,
+        secondaryBase,
         activeTiles,
-        traceQueue,
         counts,
         args
       };
@@ -1122,10 +1334,12 @@ export class SssrRuntime {
   attach(command: GPUCommandContext): void {
     const pending = this.requirePending();
     if (pending.attached || command.closed) {
-      throw new Error("Unified Reflections command attachment must be unique and open");
+      throw new Error("Hybrid Reflections command attachment must be unique and open");
     }
     pending.attached = true;
     pending.command = command;
+    // Update physical.w world_trace_flags now that command is attached for CWBVH-8 TLAS!
+    this.packFrame(pending);
     command.onFinished.addOne(() => {
       if (this.pending === pending) {
         this.commit(command.gpuDone);
@@ -1138,11 +1352,11 @@ export class SssrRuntime {
     });
   }
 
-  encode(encoder: GPUCommandEncoder): SssrResolvedProduct {
+  encode(encoder: GPUCommandEncoder): HybridReflectionsResolvedProduct {
     this.assertLive();
     const pending = this.requirePending();
     if (pending.encoded) {
-      throw new Error("Unified Reflections frame was already encoded");
+      throw new Error("Hybrid Reflections frame was already encoded");
     }
     const { input, set, write, maxAlpha, strength } = pending;
     if (input.diagnostic) {
@@ -1154,9 +1368,6 @@ export class SssrRuntime {
       size: input.diagnostic ? set.capacity.workPixels * 4 : 4
     };
     encoder.clearBuffer(set.counts);
-    // Clear the target workSurface buffer after invalidate() (both ping-pong slots) and once per
-    // 4095-frame tag epoch (frameTag 1 & 2 cover both ping-pong buffers) so stale 12-bit tags
-    // can never collide across pose revisits or epoch wraps while costing 0 B on steady frames.
     if (
       this.clearSurfacesPending[write] ||
       ((pending.frameTag === 1 || pending.frameTag === 2) && this.submittedPhase >= 2)
@@ -1170,15 +1381,42 @@ export class SssrRuntime {
         : input.atmosphere
           ? "air"
           : "none";
-    const traceStage = traceStageFor(opticalProfile);
-    const classifyPipe = this.programs.pipelines.classify;
-    const tracePipe = this.programs.pipelines[traceStage];
-    const preparePipe = this.programs.pipelines.prepareIndirect;
-    const denoisePipe = this.programs.pipelines.denoise;
-    if (!classifyPipe || !tracePipe || !preparePipe || !denoisePipe) {
-      throw new Error(`Unified Reflections pipeline ${traceStage} was not prepared`);
+    const worldCaps = this.worldTraceCapabilities(input);
+    const wf = input.gi?.worldFallback ?? null;
+    const useSurfaceCache =
+      wf !== null &&
+      worldCaps.hasSurfaceCache &&
+      this.programs.pipelines[shadeScreenStageFor(opticalProfile, true)] !== undefined &&
+      this.programs.pipelines[shadeWorldStageFor(opticalProfile, true)] !== undefined;
+    const shadeScreenStage = shadeScreenStageFor(opticalProfile, useSurfaceCache);
+    const shadeWorldStage = shadeWorldStageFor(opticalProfile, useSurfaceCache);
+    if (wf !== null && worldCaps.hasSurfaceCache && !useSurfaceCache) {
+      void this.compileStage(shadeScreenStageFor(opticalProfile, true));
+      void this.compileStage(shadeWorldStageFor(opticalProfile, true));
     }
 
+    const classifyPipe = this.programs.pipelines.classify;
+    const prefixPipe = this.programs.pipelines.prefix64;
+    const scatterPipe = this.programs.pipelines.scatter;
+    const traceHizPipe = this.programs.pipelines.traceHiz;
+    const prepareWorldPipe = this.programs.pipelines.prepareWorldArgs;
+    const shadeScreenPipe = this.programs.pipelines[shadeScreenStage];
+    const shadeWorldPipe = this.programs.pipelines[shadeWorldStage];
+    const denoisePipe = this.programs.pipelines.denoise;
+    if (
+      !classifyPipe ||
+      !prefixPipe ||
+      !scatterPipe ||
+      !traceHizPipe ||
+      !prepareWorldPipe ||
+      !shadeScreenPipe ||
+      !shadeWorldPipe ||
+      !denoisePipe
+    ) {
+      throw new Error(`Hybrid Reflections pipeline ${shadeScreenStage}/${shadeWorldStage} was not prepared`);
+    }
+
+    // ── Pass Scope 1 (Scope 388): Refl/ClassifyBinSort (Classify+Curvature -> Prefix64 -> 64-Bin Scatter) ──
     const classifyG0 = this.groups.create(this.device, {
       layout: this.programs.classifyG0Layout,
       entries: [
@@ -1189,17 +1427,7 @@ export class SssrRuntime {
         { binding: 4, resource: this.view(input.depth) },
         { binding: 5, resource: this.view(input.nearestDepth) },
         { binding: 6, resource: this.view(input.identity) },
-        { binding: 7, resource: { buffer: input.currentExposure, size: 4 } }
-      ]
-    });
-    const traceG0 = this.groups.create(this.device, {
-      layout: this.programs.traceG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.uniform } },
-        { binding: 2, resource: this.view(input.gbufRt2) },
-        { binding: 4, resource: this.view(input.depth) },
-        { binding: 5, resource: this.view(input.nearestDepth) },
-        { binding: 7, resource: { buffer: input.currentExposure, size: 4 } }
+        { binding: 7, resource: { buffer: this.noiseTables } }
       ]
     });
     const classifyG1 = this.groups.create(this.device, {
@@ -1207,172 +1435,253 @@ export class SssrRuntime {
       entries: [
         { binding: 0, resource: { buffer: set.surfaces[write] } },
         { binding: 1, resource: { buffer: set.activeTiles } },
-        { binding: 2, resource: { buffer: set.traceQueue } },
+        { binding: 2, resource: { buffer: set.denoiseAux } },
         { binding: 3, resource: { buffer: set.counts } },
         { binding: 4, resource: this.view(set.raw) },
-        { binding: 5, resource: this.view(set.rayLength) },
+        { binding: 5, resource: this.view(set.virtualMotion) },
         { binding: 6, resource: this.view(set.radiance[write]) },
         { binding: 7, resource: this.view(set.statistics[write]) },
-        { binding: 8, resource: debug }
+        { binding: 8, resource: { buffer: set.secondaryBase } },
+        { binding: 9, resource: debug }
       ]
     });
-    const traceG1 = this.groups.create(this.device, {
-      layout: this.programs.traceG1Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.surfaces[write] } },
-        { binding: 1, resource: { buffer: set.traceQueue } },
-        { binding: 2, resource: { buffer: set.mirrorQueue } },
-        { binding: 3, resource: { buffer: set.counts } },
-        { binding: 4, resource: { buffer: this.noiseTables } },
-        { binding: 5, resource: input.prevLit.hdrView },
-        { binding: 6, resource: input.prevLit.depthView },
-        { binding: 7, resource: this.view(set.raw) },
-        { binding: 8, resource: this.view(set.rayLength) },
-        { binding: 9, resource: { buffer: set.args } },
-        { binding: 10, resource: debug }
-      ]
-    });
-    const envSpecView =
-      input.environmentSpecular ??
-      input.atmosphere?.ibl?.views.specular ??
-      this.dummyGiOctView;
-    const traceG2Entries: GPUBindGroupEntry[] = [
-      {
-        binding: 0,
-        resource: input.gi ? this.view(input.gi.octFiltered) : this.dummyGiOctView
-      },
-      {
-        binding: 1,
-        resource: { buffer: input.gi ? input.gi.probeGeometry : this.dummyGiProbeGeom }
-      },
-      { binding: 2, resource: this.linearSampler },
-      { binding: 9, resource: envSpecView }
-    ];
-    if (opticalProfile !== "none" && input.atmosphere) {
-      traceG2Entries.push(
-        { binding: 3, resource: { buffer: input.atmosphere.parameters } },
-        { binding: 4, resource: input.atmosphere.luts.views.transmittance },
-        { binding: 5, resource: input.atmosphere.atmosphereView!.aerialPerspective },
-        { binding: 6, resource: input.atmosphere.luts.sampler }
-      );
-      if (opticalProfile === "cloud" && input.fog) {
-        traceG2Entries.push(
-          { binding: 7, resource: { buffer: input.fog.parametersBuffer } },
-          { binding: 8, resource: input.fog.integratedView }
-        );
-      }
-    }
-    const traceG2 = this.groups.create(this.device, {
-      layout: this.programs.traceG2Layouts.get(opticalProfile)!,
-      entries: traceG2Entries
-    });
-    const prepareG0 = this.groups.create(this.device, {
-      layout: this.programs.prepareIndirectLayout,
+    const prefixG0 = this.groups.create(this.device, {
+      layout: this.programs.prefixG0Layout,
       entries: [
         { binding: 0, resource: { buffer: set.uniform } },
         { binding: 1, resource: { buffer: set.counts } },
         { binding: 2, resource: { buffer: set.args } }
       ]
     });
+    const scatterG0 = this.groups.create(this.device, {
+      layout: this.programs.scatterG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: { buffer: set.activeTiles } },
+        { binding: 2, resource: { buffer: set.args } },
+        { binding: 3, resource: { buffer: set.denoiseAux } },
+        { binding: 4, resource: { buffer: set.counts } },
+        { binding: 5, resource: { buffer: set.rayQueueBuf } }
+      ]
+    });
 
-    // Pass Scope 1 (`Refl/Trace`): Classify+Compact -> Prepare -> 100%-Active-Warp Indirect HiZ -> Mirror SDF Queue
-    // Distinct Scope per stage (plan V2 §2.3): Trace 184, Denoise 185, so P1 never sums both under one model.
-    const tracePass = beginNativeComputePass(encoder, 184, { label: "Refl/Trace" });
-    tracePass.setPipeline(classifyPipe);
-    tracePass.setBindGroup(0, classifyG0);
-    tracePass.setBindGroup(1, classifyG1);
-    tracePass.dispatchWorkgroups(set.capacity.tilesX, set.capacity.tilesY);
+    const classifyPass = beginNativeComputePass(encoder, 388, { label: "Refl/ClassifyBinSort" });
+    classifyPass.setPipeline(classifyPipe);
+    classifyPass.setBindGroup(0, classifyG0);
+    classifyPass.setBindGroup(1, classifyG1);
+    classifyPass.dispatchWorkgroups(set.capacity.tilesX, set.capacity.tilesY);
 
-    tracePass.setPipeline(preparePipe);
-    tracePass.setBindGroup(0, prepareG0);
-    tracePass.dispatchWorkgroups(1, 1, 1);
+    classifyPass.setPipeline(prefixPipe);
+    classifyPass.setBindGroup(0, prefixG0);
+    classifyPass.dispatchWorkgroups(1, 1, 1);
 
-    tracePass.setPipeline(tracePipe);
-    tracePass.setBindGroup(0, traceG0);
-    tracePass.setBindGroup(1, traceG1);
-    tracePass.setBindGroup(2, traceG2);
+    classifyPass.setPipeline(scatterPipe);
+    classifyPass.setBindGroup(0, scatterG0);
+    classifyPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
+    classifyPass.end();
+
+    // ── Pass Scope 2 (Scope 184): Refl/TraceGeometry (Pure Hi-Z -> CWBVH-8 Sharp -> World SDF Mid-Rough) ──
+    const cwbvhPipe =
+      wf !== null && pending.command !== undefined ? worldCaps.cwbvhPipe : null;
+    const cwbvhG1 =
+      cwbvhPipe !== null && wf?.shadowQuery && pending.command !== undefined
+        ? wf.shadowQuery.encodeInlineShadowGroup(pending.command, this.programs.cwbvhG1Layout)
+        : null;
+    const sdfPipe = wf !== null ? worldCaps.sdfPipe : null;
+
+    const traceHizG0 = this.groups.create(this.device, {
+      layout: this.programs.traceHizG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: this.view(input.gbufRt1) },
+        { binding: 2, resource: this.view(input.gbufRt2) },
+        { binding: 3, resource: this.view(input.depth) },
+        { binding: 4, resource: this.view(input.nearestDepth) }
+      ]
+    });
+    const traceHizG1 = this.groups.create(this.device, {
+      layout: this.programs.traceHizG1Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.surfaces[write] } },
+        { binding: 1, resource: { buffer: set.denoiseAux } },
+        { binding: 2, resource: { buffer: set.rayQueueBuf } },
+        { binding: 3, resource: { buffer: set.counts } },
+        { binding: 4, resource: { buffer: set.args } }
+      ]
+    });
+
+    const tracePass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceGeometry" });
+    tracePass.setPipeline(traceHizPipe);
+    tracePass.setBindGroup(0, traceHizG0);
+    tracePass.setBindGroup(1, traceHizG1);
     tracePass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
 
-    const mirrorPipe = this.mirrorFallbackPipelineFor(input);
-    const wf = input.gi?.worldFallback;
-    if (mirrorPipe && wf) {
-      tracePass.setPipeline(preparePipe);
-      tracePass.setBindGroup(0, prepareG0);
+    if ((cwbvhPipe !== null && cwbvhG1 !== null) || sdfPipe !== null) {
+      const prepWorldG0 = this.groups.create(this.device, {
+        layout: this.programs.prepareWorldG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.counts } },
+          { binding: 2, resource: { buffer: set.args } }
+        ]
+      });
+      tracePass.setPipeline(prepareWorldPipe);
+      tracePass.setBindGroup(0, prepWorldG0);
       tracePass.dispatchWorkgroups(1, 1, 1);
-      const traceRes = wf.worldSdf.tracingResources;
-      const cacheRes = wf.surfaceCache.lookupResources;
-      const mirrorG0 = this.groups.create(this.device, {
-        layout: mirrorPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: traceRes.fineTable } },
-          { binding: 1, resource: { buffer: traceRes.coarseTable } },
-          { binding: 2, resource: traceRes.fineAtlasView },
-          { binding: 3, resource: traceRes.coarseAtlasView },
-          { binding: 4, resource: { buffer: traceRes.window } },
-          { binding: 7, resource: traceRes.linearSampler },
-          { binding: 8, resource: { buffer: traceRes.sdfBlob } }
-        ]
-      });
-      const mirrorG1 = this.groups.create(this.device, {
-        layout: mirrorPipe.getBindGroupLayout(1),
-        entries: [
-          cacheRes.keys,
-          cacheRes.life,
-          cacheRes.geometry,
-          cacheRes.material,
-          cacheRes.indirect,
-          cacheRes.sun,
-          cacheRes.worldUniform,
-          cacheRes.local
-        ].map((buffer, binding) => ({ binding, resource: { buffer } }))
-      });
-      const mirrorSkyField =
-        wf.physical !== null && wf.physical.ibl !== null && wf.physical.ibl.hasDynamicSkyContent
-          ? wf.physical.ibl.views.skyCloudField
-          : this.dummyAuthoredEnvView;
-      const mirrorG2 =
-        wf.physical !== null
-          ? this.groups.create(this.device, {
-              layout: mirrorPipe.getBindGroupLayout(2),
-              entries: [
-                { binding: 2, resource: mirrorSkyField },
-                { binding: 3, resource: { buffer: wf.physical.parameters } },
-                { binding: 4, resource: wf.physical.luts.views.transmittance },
-                {
-                  binding: 5,
-                  resource: wf.physical.atmosphereView?.skyView ?? wf.physical.luts.views.worldSkyView
-                },
-                { binding: 7, resource: wf.physical.luts.sampler }
-              ]
-            })
-          : this.groups.create(this.device, {
-              layout: mirrorPipe.getBindGroupLayout(2),
-              entries: [
-                { binding: 2, resource: wf.authoredEnvironment ?? this.dummyAuthoredEnvView }
-              ]
-            });
-      const mirrorG3 = this.groups.create(this.device, {
-        layout: mirrorPipe.getBindGroupLayout(3),
-        entries: [
-          { binding: 0, resource: { buffer: set.mirrorQueue } },
-          { binding: 1, resource: { buffer: set.args } },
-          { binding: 2, resource: { buffer: input.currentExposure, size: 4 } },
-          { binding: 3, resource: { buffer: set.uniform } },
-          { binding: 4, resource: this.view(set.raw) },
-          { binding: 5, resource: this.view(set.rayLength) },
-          { binding: 6, resource: input.prevLit.hdrView },
-          { binding: 7, resource: input.prevLit.depthView },
-          { binding: 8, resource: this.linearSampler }
-        ]
-      });
-      tracePass.setPipeline(mirrorPipe);
-      tracePass.setBindGroup(0, mirrorG0);
-      tracePass.setBindGroup(1, mirrorG1);
-      tracePass.setBindGroup(2, mirrorG2);
-      tracePass.setBindGroup(3, mirrorG3);
-      tracePass.dispatchWorkgroupsIndirect(set.args, 0);
+
+      if (cwbvhPipe !== null && cwbvhG1 !== null) {
+        const cwbvhG0 = this.groups.create(this.device, {
+          layout: this.programs.cwbvhG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.args } },
+            { binding: 2, resource: { buffer: set.surfaces[write] } },
+            { binding: 3, resource: { buffer: set.denoiseAux } },
+            { binding: 4, resource: { buffer: set.rayQueueBuf } },
+            { binding: 5, resource: this.view(input.gbufRt2) }
+          ]
+        });
+        tracePass.setPipeline(cwbvhPipe);
+        tracePass.setBindGroup(0, cwbvhG0);
+        tracePass.setBindGroup(1, cwbvhG1);
+        tracePass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+      }
+
+      if (sdfPipe !== null && wf !== null) {
+        const traceRes = wf.worldSdf.tracingResources;
+        const sdfG0 = this.groups.create(this.device, {
+          layout: this.programs.sdfG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: traceRes.fineTable } },
+            { binding: 1, resource: { buffer: traceRes.coarseTable } },
+            { binding: 2, resource: traceRes.fineAtlasView },
+            { binding: 3, resource: traceRes.coarseAtlasView },
+            { binding: 4, resource: { buffer: traceRes.window } },
+            { binding: 7, resource: traceRes.linearSampler },
+            { binding: 8, resource: { buffer: traceRes.sdfBlob } }
+          ]
+        });
+        const sdfG1 = this.groups.create(this.device, {
+          layout: this.programs.sdfG1Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.args } },
+            { binding: 2, resource: { buffer: set.surfaces[write] } },
+            { binding: 3, resource: { buffer: set.denoiseAux } },
+            { binding: 4, resource: { buffer: set.rayQueueBuf } },
+            { binding: 5, resource: this.view(input.gbufRt2) }
+          ]
+        });
+        tracePass.setPipeline(sdfPipe);
+        tracePass.setBindGroup(0, sdfG0);
+        tracePass.setBindGroup(1, sdfG1);
+        tracePass.dispatchWorkgroupsIndirect(set.args, REFL_SDF_ARGS_OFFSET);
+      }
     }
     tracePass.end();
+
+    // ── Pass Scope 3 (Scope 389): Refl/ShadeHits (3A Lean ShadeScreen + 3B Compacted ShadeWorld) ──
+    const shadeG0 = this.groups.create(this.device, {
+      layout: this.programs.shadeG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: this.view(input.gbufRt2) },
+        { binding: 2, resource: this.view(input.depth) },
+        { binding: 3, resource: this.view(input.identity) },
+        { binding: 4, resource: { buffer: input.currentExposure, size: 4 } },
+        { binding: 5, resource: { buffer: set.surfaces[write] } },
+        { binding: 6, resource: { buffer: set.rayQueueBuf } },
+        { binding: 7, resource: { buffer: set.args } },
+        { binding: 8, resource: input.prevLit.hdrView },
+        { binding: 9, resource: input.prevLit.depthView },
+        { binding: 10, resource: this.linearSampler },
+        { binding: 11, resource: this.view(input.gbufRt1) }
+      ]
+    });
+    const shadeG1 =
+      useSurfaceCache && wf !== null
+        ? this.groups.create(this.device, {
+            layout: this.programs.shadeG1CacheLayout,
+            entries: [
+              wf.surfaceCache.lookupResources.keys,
+              wf.surfaceCache.lookupResources.life,
+              wf.surfaceCache.lookupResources.geometry,
+              wf.surfaceCache.lookupResources.material,
+              wf.surfaceCache.lookupResources.indirect,
+              wf.surfaceCache.lookupResources.sun,
+              wf.surfaceCache.lookupResources.worldUniform,
+              wf.surfaceCache.lookupResources.local
+            ].map((buffer, binding) => ({ binding, resource: { buffer } }))
+          })
+        : this.groups.create(this.device, {
+            layout: this.programs.emptyLayout,
+            entries: []
+          });
+    const envSpecView =
+      input.environmentSpecular ??
+      input.atmosphere?.ibl?.views.specular ??
+      this.dummyGiOctView;
+    const envMapView =
+      opticalProfile !== "none" && input.atmosphere
+        ? input.atmosphere.ibl && input.atmosphere.ibl.hasDynamicSkyContent
+          ? input.atmosphere.ibl.views.skyCloudField
+          : this.dummyAuthoredEnvView
+        : wf?.authoredEnvironment ?? this.dummyAuthoredEnvView;
+    const shadeG2Entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: input.gi ? this.view(input.gi.octFiltered) : this.dummyGiOctView },
+      { binding: 1, resource: { buffer: input.gi ? input.gi.probeGeometry : this.dummyGiProbeGeom } },
+      { binding: 2, resource: envMapView },
+      { binding: 8, resource: envSpecView }
+    ];
+    if (opticalProfile !== "none" && input.atmosphere) {
+      shadeG2Entries.push(
+        { binding: 3, resource: { buffer: input.atmosphere.parameters } },
+        { binding: 4, resource: input.atmosphere.luts.views.transmittance },
+        {
+          binding: 5,
+          resource: input.atmosphere.atmosphereView?.skyView ?? input.atmosphere.luts.views.worldSkyView
+        },
+        { binding: 6, resource: input.atmosphere.atmosphereView!.aerialPerspective },
+        { binding: 7, resource: input.atmosphere.luts.sampler }
+      );
+      if (opticalProfile === "cloud" && input.fog) {
+        shadeG2Entries.push(
+          { binding: 9, resource: { buffer: input.fog.parametersBuffer } },
+          { binding: 10, resource: input.fog.scatterView },
+          { binding: 11, resource: input.atmosphere.luts.views.irradiance }
+        );
+      }
+    }
+    const shadeG2 = this.groups.create(this.device, {
+      layout: this.programs.shadeG2Layouts[opticalProfile],
+      entries: shadeG2Entries
+    });
+    const shadeG3 = this.groups.create(this.device, {
+      layout: this.programs.shadeG3Layout,
+      entries: [
+        { binding: 0, resource: this.view(set.raw) },
+        { binding: 1, resource: { buffer: set.denoiseAux } },
+        { binding: 2, resource: { buffer: set.secondaryBase } },
+        { binding: 3, resource: debug }
+      ]
+    });
+
+    const shadePass = beginNativeComputePass(encoder, 389, { label: "Refl/ShadeHits" });
+    shadePass.setPipeline(shadeScreenPipe);
+    shadePass.setBindGroup(0, shadeG0);
+    shadePass.setBindGroup(1, shadeG1);
+    shadePass.setBindGroup(2, shadeG2);
+    shadePass.setBindGroup(3, shadeG3);
+    shadePass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+    if ((cwbvhPipe !== null && cwbvhG1 !== null) || sdfPipe !== null) {
+      shadePass.setPipeline(shadeWorldPipe);
+      shadePass.setBindGroup(0, shadeG0);
+      shadePass.setBindGroup(1, shadeG1);
+      shadePass.setBindGroup(2, shadeG2);
+      shadePass.setBindGroup(3, shadeG3);
+      shadePass.dispatchWorkgroupsIndirect(set.args, REFL_WORLD_SHADE_ARGS_OFFSET);
+    }
+    shadePass.end();
 
     if (input.capture?.mode === "raw") {
       encoder.copyTextureToTexture({ texture: set.raw }, { texture: input.capture.texture }, [
@@ -1381,7 +1690,7 @@ export class SssrRuntime {
       ]);
     }
 
-    // Pass Scope 2 (`Refl/Denoise`): Sparse 10x10 LDS Pre-Temporal Bilateral + FFX Dual-Motion Temporal
+    // ── Pass Scope 4 (Scope 185): Refl/Denoise (HPG 2026 Compat + 3D Fermat R9 + Footprint N_max + R4) ──
     const denoiseG0 = this.groups.create(this.device, {
       layout: this.programs.denoiseG0Layout,
       entries: [
@@ -1390,7 +1699,8 @@ export class SssrRuntime {
         { binding: 2, resource: { buffer: input.previousExposure, size: 4 } },
         { binding: 3, resource: { buffer: set.surfaces[write] } },
         { binding: 4, resource: this.view(input.identity) },
-        { binding: 5, resource: this.view(input.previousIdentity) }
+        { binding: 5, resource: this.view(input.previousIdentity) },
+        { binding: 6, resource: { buffer: set.denoiseAux } }
       ]
     });
     const denoiseG1 = this.groups.create(this.device, {
@@ -1400,10 +1710,10 @@ export class SssrRuntime {
         { binding: 1, resource: this.view(set.radiance[this.readIndex]) },
         { binding: 2, resource: this.view(set.statistics[this.readIndex]) },
         { binding: 3, resource: { buffer: set.surfaces[this.readIndex] } },
-        { binding: 4, resource: this.view(set.rayLength) },
-        { binding: 5, resource: this.view(input.seed) },
-        { binding: 6, resource: this.view(set.radiance[write]) },
-        { binding: 7, resource: this.view(set.statistics[write]) },
+        { binding: 4, resource: this.view(input.seed) },
+        { binding: 5, resource: this.view(set.radiance[write]) },
+        { binding: 6, resource: this.view(set.statistics[write]) },
+        { binding: 7, resource: this.view(set.virtualMotion) },
         { binding: 8, resource: debug },
         { binding: 9, resource: { buffer: set.activeTiles } },
         { binding: 10, resource: { buffer: set.args } },
@@ -1415,7 +1725,8 @@ export class SssrRuntime {
           }
         },
         { binding: 12, resource: { buffer: input.instanceRevs ?? this.dummyInstanceRevs } },
-        { binding: 13, resource: { buffer: input.sourceInstances ?? this.dummySourceInstances } }
+        { binding: 13, resource: { buffer: input.sourceInstances ?? this.dummySourceInstances } },
+        { binding: 14, resource: { buffer: set.secondaryBase } }
       ]
     });
     const denoisePass = beginNativeComputePass(encoder, 185, { label: "Refl/Denoise" });
@@ -1436,7 +1747,10 @@ export class SssrRuntime {
     pending.encoded = true;
     return {
       radiance: set.radiance[write],
+      virtualMotion: set.virtualMotion,
+      statistics: set.statistics[write],
       workSurface: set.surfaces[write],
+      secondaryBase: set.secondaryBase,
       workWidth: set.capacity.workWidth,
       workHeight: set.capacity.workHeight,
       rate: set.capacity.rate,
@@ -1458,14 +1772,13 @@ export class SssrRuntime {
     return view;
   }
 
-  /** Called only after the caller submits the complete ordinary frame. */
   commit(fence: Promise<void>): void {
     const pending = this.requirePending();
     if (pending.command && !pending.command.closed) {
-      throw new Error("Unified Reflections publication requires the submitted frame");
+      throw new Error("Hybrid Reflections publication requires the submitted frame");
     }
     if (!pending.encoded) {
-      throw new Error("Unified Reflections cannot publish incomplete products");
+      throw new Error("Hybrid Reflections cannot publish incomplete products");
     }
     if (pending.set !== this.active) {
       this.retire(this.active, this.lastFence);
@@ -1496,7 +1809,7 @@ export class SssrRuntime {
       return;
     }
     if (this.pending.command && !this.pending.command.closed) {
-      this.pending.command.abort(new Error("Unified Reflections transaction aborted"));
+      this.pending.command.abort(new Error("Hybrid Reflections transaction aborted"));
       return;
     }
     if (this.pending.set !== this.active) {
@@ -1508,7 +1821,7 @@ export class SssrRuntime {
   invalidate(): void {
     this.assertLive();
     if (this.pending) {
-      throw new Error("Unified Reflections invalidation requires a frame boundary");
+      throw new Error("Hybrid Reflections invalidation requires a frame boundary");
     }
     this.invalid = true;
     this.clearSurfacesPending = [true, true];
@@ -1522,7 +1835,7 @@ export class SssrRuntime {
   releaseHistory(): void {
     this.assertLive();
     if (this.pending) {
-      throw new Error("Unified Reflections release requires a frame boundary");
+      throw new Error("Hybrid Reflections release requires a frame boundary");
     }
     this.retire(this.active, this.lastFence);
     this.active = null;
@@ -1555,7 +1868,9 @@ export class SssrRuntime {
     if (fence) {
       for (const resource of [...set.textures, ...set.buffers]) {
         const handle = this.handles.get(resource);
-        if (handle) this.accounting!.setRetired(handle, true);
+        if (handle) {
+          this.accounting!.setRetired(handle, true);
+        }
       }
       this.retiredBytes += set.charge;
       this.retiredGpuBytes += set.gpuBytes;
@@ -1567,10 +1882,11 @@ export class SssrRuntime {
 
   get frame(): {
     readonly radiance: GPUTexture;
+    readonly virtualMotion: GPUTexture;
     readonly statistics: GPUTexture;
     readonly workSurface: GPUBuffer;
+    readonly secondaryBase: GPUBuffer;
     readonly depth: GPUTexture;
-    readonly rayLength: GPUTexture;
     readonly counts: GPUBuffer;
     readonly args: GPUBuffer;
     readonly historyValid: boolean;
@@ -1578,7 +1894,7 @@ export class SssrRuntime {
     readonly uniform: GPUBuffer;
     readonly currentExposure: GPUBuffer;
     readonly capturedSignal: GPUTexture | undefined;
-    readonly resolved: SssrResolvedProduct;
+    readonly resolved: HybridReflectionsResolvedProduct;
   } {
     const pending = this.requirePending();
     const { set, write, maxAlpha, strength, input } = pending;
@@ -1586,10 +1902,11 @@ export class SssrRuntime {
     const workSurface = set.surfaces[write];
     return {
       radiance,
+      virtualMotion: set.virtualMotion,
       statistics: set.statistics[write],
       workSurface,
+      secondaryBase: set.secondaryBase,
       depth: input.nearestDepth,
-      rayLength: set.rayLength,
       counts: set.counts,
       args: set.args,
       historyValid: pending.historyValid,
@@ -1599,7 +1916,10 @@ export class SssrRuntime {
       capturedSignal: input.capture?.texture,
       resolved: {
         radiance,
+        virtualMotion: set.virtualMotion,
+        statistics: set.statistics[write],
         workSurface,
+        secondaryBase: set.secondaryBase,
         workWidth: set.capacity.workWidth,
         workHeight: set.capacity.workHeight,
         rate: set.capacity.rate,
@@ -1611,13 +1931,13 @@ export class SssrRuntime {
     };
   }
 
-  /** Cold diagnostic access to the latest committed SSSR resolved radiance product. */
+  /** Cold diagnostic access to the latest committed HybridReflections resolved radiance & R9/R4 virtual motion. */
   get lastProducts(): Readonly<{
     radiance: GPUTexture;
-    /** Trace output (before denoise) of the last encoded frame; single-buffered, cold diagnostics only. */
     raw: GPUTexture;
+    virtualMotion: GPUTexture;
     statistics: GPUTexture;
-    rayLength: GPUTexture;
+    secondaryBase: GPUBuffer;
     width: number;
     height: number;
     maxAlpha: number;
@@ -1629,8 +1949,9 @@ export class SssrRuntime {
     return {
       radiance: this.active.radiance[this.readIndex]!,
       raw: this.active.raw,
+      virtualMotion: this.active.virtualMotion,
       statistics: this.active.statistics[this.readIndex]!,
-      rayLength: this.active.rayLength,
+      secondaryBase: this.active.secondaryBase,
       width: this.active.capacity.workWidth,
       height: this.active.capacity.workHeight,
       maxAlpha: this.lastMaxAlpha,
@@ -1685,7 +2006,7 @@ export class SssrRuntime {
 
   private assertLive(): void {
     if (this.destroyed || this.lost) {
-      throw new Error("Unified Reflections owner is destroyed or its device was lost");
+      throw new Error("Hybrid Reflections owner is destroyed or its device was lost");
     }
   }
 
@@ -1694,7 +2015,7 @@ export class SssrRuntime {
       this.handles.set(
         resource,
         this.accounting.created(
-          { owner: "SSSR", category: "history", kind, bytes, label: resource.label },
+          { owner: "HybridReflectionsRuntime", category: "history", kind, bytes, label: resource.label },
           resource
         )
       );
@@ -1712,7 +2033,7 @@ export class SssrRuntime {
 
   private requirePending(): PendingFrame {
     if (!this.pending) {
-      throw new Error("Unified Reflections requires a prepared frame transaction");
+      throw new Error("Hybrid Reflections requires a prepared frame transaction");
     }
     return this.pending;
   }

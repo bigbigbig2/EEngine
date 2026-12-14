@@ -483,11 +483,12 @@ export class GiSceneQuery extends GiGpuOwner {
         GI_CWBVH8_SHADOW_OPTICS_BYTES,
         storage
       );
-      const defaultOpticsWords = new Uint32Array(8);
+      const defaultOpticsWords = new Uint32Array(12);
       const defaultOpticsF32 = new Float32Array(defaultOpticsWords.buffer);
       defaultOpticsF32[3] = 1.5;
       defaultOpticsF32[4] = 0.01;
       defaultOpticsWords[5] = 0xffffffff;
+      defaultOpticsWords[8] = 0xffcccccc;
       device.queue.writeBuffer(this.emptyShadowOptics, 0, defaultOpticsWords);
 
       this.leafCount = leafCount;

@@ -238,12 +238,13 @@ export class SolidGlassRefractionPass {
         size: GI_CWBVH8_SHADOW_OPTICS_BYTES,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
-      const defaultWords = new Uint32Array(8);
+      const defaultWords = new Uint32Array(12);
       const defaultF32 = new Float32Array(defaultWords.buffer);
       defaultF32[3] = 1.5;
       defaultF32[4] = 0.02;
       defaultWords[5] = 0xffffffff;
       defaultF32[7] = 1.0;
+      defaultWords[8] = 0xffcccccc;
       this.device.queue.writeBuffer(this.neutralOpticsBuf, 0, defaultWords);
       this.track(
         this.neutralOpticsBuf,

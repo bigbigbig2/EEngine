@@ -120,20 +120,20 @@ test("Wave 3 Unified Reflections capacity: single-lobe 74 B/workPx, zero receive
   assert.equal(SSSR_WORK_SURFACE_BYTES, 16);
   assert.equal(SSSR_MIRROR_ITEM_BYTES, 32);
   assert.equal(SSSR_MIRROR_QUEUE_MAX, 4096);
-  assert.equal(SSSR_UNIFORM_BYTES, 608);
+  assert.equal(SSSR_UNIFORM_BYTES, 672);
 
   const p = planSssrCapacity(1920, 1080, limits);
   assert.equal(p.lobeCount, 1);
   assert.equal(p.receiverBytes, 0);
   assert.equal(p.depthBytes, 0);
-  assert.equal(p.mirrorQueueCapacity, Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, Math.floor(p.tiles * 10.5)), 85680));
-  assert.equal(p.rayBytes, p.mirrorQueueCapacity * SSSR_MIRROR_ITEM_BYTES);
   assert.equal(p.workWidth, 960);
   assert.equal(p.workHeight, 540);
   assert.equal(p.tiles, 8160);
   assert.equal(p.mipCount, 7);
-  // Half-res 1080p single-lobe owned footprint is ~37.6 MiB (down from ~115 MiB pre-Wave 3).
-  assert.ok(p.ownedBytes < 42 * 1024 * 1024, `ownedBytes ${p.ownedBytes} must be < 42 MiB @1080p`);
+  assert.equal(p.rayQueueCapacity, p.workPixels + p.secondaryLayout.maxSecondaryTiles * 64);
+  assert.equal(p.rayBytes, p.rayQueueCapacity * 16);
+  // Card H/M7 HybridReflectionsRuntime 1080p half-res footprint (incl. 64-bin queues, R9 virtual motion, sparse dual-sharp pool) < 52 MiB.
+  assert.ok(p.ownedBytes < 52 * 1024 * 1024, `ownedBytes ${p.ownedBytes} must be < 52 MiB @1080p`);
 
   const full = planSssrCapacity(1920, 1080, limits, {}, false, 1, false, "full-rate");
   assert.equal(full.workPixels, p.workPixels * 4);

@@ -444,15 +444,15 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   },
   {
     id: 184,
-    owner: "SssrRuntime",
-    name: "SssrRuntime/Refl/Trace",
+    owner: "HybridReflectionsRuntime",
+    name: "HybridReflectionsRuntime/Refl/TraceGeometry",
     domain: "gpu",
     role: "production",
   },
   {
     id: 185,
-    owner: "SssrRuntime",
-    name: "SssrRuntime/Refl/Denoise",
+    owner: "HybridReflectionsRuntime",
+    name: "HybridReflectionsRuntime/Refl/Denoise",
     domain: "gpu",
     role: "production",
   },
@@ -789,4 +789,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 385, owner: "RefractiveCausticsPass", name: "Caustics/BilateralResolve", domain: "gpu", role: "production" },
   { id: 386, owner: "SolidGlassRefractionPass", name: "Transparency/SolidGlassRefract", domain: "gpu", role: "production" },
   { id: 387, owner: "Transparency", name: "Transparency/RefractiveFrontGbuf", domain: "gpu", role: "production" },
+  { id: 388, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ClassifyBinSort", domain: "gpu", role: "production" },
+  { id: 389, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ShadeHits", domain: "gpu", role: "production" },
 ];

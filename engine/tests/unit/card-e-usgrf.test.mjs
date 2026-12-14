@@ -42,7 +42,7 @@ import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGrap
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { giResolveHitMaterialBindings } from "../../.test-dist/render/gi/GiHitMaterial.js";
-import { reflTraceHizWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflShadeHitsWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 
 test("Card E Pillar 1: 3-cascade BSM [2048, 14000, 65000], CloudLightGrid 64x64x16, and 0-frame SkyCloudField + lightning splat", () => {
   assert.equal(CLOUD_PARAMETERS_BYTES, 320);
@@ -109,7 +109,7 @@ test("Card E Pillar 2: octFiltered L_local / V_oct_sky decoupling, live pre_expo
   assert.ok(pass2bTerms.includes("lighting_terms_ext"));
   assert.ok(pass2bTerms.includes("t_sun_diff") && pass2bTerms.includes("t_env_diff") && pass2bTerms.includes("t_gi_spec"));
 
-  const sssr = reflTraceHizWgsl(true, true, true, true);
+  const sssr = reflShadeHitsWgsl(true, true, true);
   assert.ok(sssr.includes("env_specular_atlas") && sssr.includes("gi_oct.a"));
 });
 

@@ -1,5 +1,5 @@
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
-import { SssrRuntime } from "../../.test-dist/render/reflections/SssrRuntime.js";
+import { HybridReflectionsRuntime } from "../../.test-dist/render/reflections/HybridReflectionsRuntime.js";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
@@ -76,11 +76,11 @@ export async function runSssrProductionGpuOracle(options = {}) {
     return origSurfaceResolve.call(this, encoder, resolve);
   };
 
-  // Track reflection pass labels on SssrRuntime.encode.
+  // Track reflection pass labels on HybridReflectionsRuntime.encode.
   let lastReflPasses = [];
   let lastHistoryValid = false;
-  const origEncode = SssrRuntime.prototype.encode;
-  SssrRuntime.prototype.encode = function (encoder) {
+  const origEncode = HybridReflectionsRuntime.prototype.encode;
+  HybridReflectionsRuntime.prototype.encode = function (encoder) {
     lastHistoryValid = this.frame.historyValid;
     const labels = [];
     const origBegin = encoder.beginComputePass.bind(encoder);
@@ -209,8 +209,12 @@ export async function runSssrProductionGpuOracle(options = {}) {
       "retired corrected-opaque / reflection-surface pass must not exist"
     );
     check(
-      lastReflPasses.length === 2 && lastReflPasses[0] === "Refl/Trace" && lastReflPasses[1] === "Refl/Denoise",
-      `expected 2 reflection pass scopes (Refl/Trace, Refl/Denoise), got: ${lastReflPasses.join(", ")}`
+      lastReflPasses.length === 4 &&
+        lastReflPasses[0] === "Refl/ClassifyBinSort" &&
+        lastReflPasses[1] === "Refl/TraceGeometry" &&
+        lastReflPasses[2] === "Refl/ShadeHits" &&
+        lastReflPasses[3] === "Refl/Denoise",
+      `expected 4 decoupled HybridReflections pass scopes, got: ${lastReflPasses.join(", ")}`
     );
     check(lastHistoryValid === true, "settled reflection frames must use temporal history");
     const reflOn = await readFloorRoiLum();
@@ -314,7 +318,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
     check(errors.length === 0, `WebGPU validation errors: ${errors.join("; ")}`);
     return { passed: true, shortMode, checks: results.length, results };
   } finally {
-    SssrRuntime.prototype.encode = origEncode;
+    HybridReflectionsRuntime.prototype.encode = origEncode;
     NativeSurface.prototype.encode = origSurfaceEncode;
     NativeSurface.prototype.encodeDeferredResolve = origSurfaceResolve;
     try { await renderer.releaseScene(scene); } catch {}

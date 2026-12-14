@@ -57,7 +57,7 @@ export const GI_CWBVH8_SHADOW_UNKNOWN = 8;
 export const GI_CWBVH8_SHADOW_RAY_BYTES = 64;
 export const GI_CWBVH8_SHADOW_HIT_BYTES = 32;
 /** Per-material optics record for shadow tint: `[sigma_a.r, sigma_a.g, sigma_a.b, ior]` + `[minThickness, ommWordOffset, ommTriBase, 0]`. */
-export const GI_CWBVH8_SHADOW_OPTICS_BYTES = 32;
+export const GI_CWBVH8_SHADOW_OPTICS_BYTES = 48;
 
 const GI_CWBVH8_STRUCTS_WGSL = /* wgsl */ `
 struct GiCwbvh8Node {
@@ -1561,8 +1561,9 @@ struct GiCwbvh8ShadowHit {
 }
 
 struct GiCwbvh8ShadowOptics {
-  sigmaAIor: vec4f, // rgb = Beer absorption sigma_a (1/m), w = refractive index IOR
-  optMeta: vec4u,   // x = bitcast<u32>(minSlabThicknessM), y = ommWordOffset (0xffffffffu = none), z = ommTriBase, w = 0
+  sigmaAIor: vec4f,   // rgb = Beer absorption sigma_a (1/m), w = refractive index IOR
+  optMeta: vec4u,     // x = bitcast<u32>(minSlabThicknessM), y = ommWordOffset (0xffffffffu = none), z = ommTriBase, w = bitcast<u32>(transmission)
+  surfaceMeta: vec4u, // x = pack4x8unorm(vec4f(albedo, 1.0)), y = pack_rgb9e5(emissive), z = 0u, w = 0u
 }
 
 @group(0) @binding(0) var<storage, read> sh_cwbvh8_nodes: array<GiCwbvh8Node>;
@@ -2060,6 +2061,7 @@ ${GI_CWBVH8_BOX_HELPERS_WGSL}
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,
   optMeta: vec4u,
+  surfaceMeta: vec4u,
 }
 
 @group(${groupIndex}) @binding(0) var<storage, read> shi_cwbvh8_nodes: array<GiCwbvh8Node>;
@@ -2470,6 +2472,7 @@ ${GI_CWBVH8_STRUCTS_WGSL}
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,
   optMeta: vec4u,
+  surfaceMeta: vec4u,
 }
 
 struct GiCwbvh8RefractHit {

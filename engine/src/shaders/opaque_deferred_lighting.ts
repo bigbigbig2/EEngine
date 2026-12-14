@@ -41,6 +41,7 @@ import {
 import { vsmLocalSamplingWgsl } from "./vsm/vsm_local_sampling.js";
 import { XE_GTAO_DIRECTIONAL_WGSL } from "../render/ao/XeGtaoDirectionalAbi.js";
 import {
+  REFL_SECONDARY_POOL_WGSL,
   SSSR_ROUGHNESS_ROUTING_WGSL,
   SSSR_WORK_SURFACE_WGSL
 } from "../render/reflections/SssrAbi.js";
@@ -121,6 +122,8 @@ export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING = 14;
 export const OPAQUE_DEFERRED_VBAO_PYRAMID_BINDING = 15;
 export const OPAQUE_DEFERRED_VBAO_HALF_BINDING = 15;
 export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
+/** Card H/M7 sparse dual-sharp clearcoat base pool + packed sky_frac binding inside Group 0 (only when reflections != off). */
+export const OPAQUE_DEFERRED_REFL_SECONDARY_BINDING = 17;
 /** Capture-only half-res GI EnvDirect diffuse/specular split textures inside Group 1 of the env-gi pass (Card E). */
 export const OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING = 27;
 export const OPAQUE_DEFERRED_HALF_GI_ENV_SPEC_BINDING = 28;
@@ -3917,9 +3920,11 @@ ${
 }
 ${SSSR_ROUGHNESS_ROUTING_WGSL}
 ${SSSR_WORK_SURFACE_WGSL.replace(DEFERRED_OCT_CODEC_WGSL, "")}
+${REFL_SECONDARY_POOL_WGSL}
 @group(0) @binding(5) var refl_resolved: texture_2d<f32>;
 @group(0) @binding(6) var<uniform> deferred_refl: DeferredReflectionParams;
 @group(0) @binding(11) var<storage, read> refl_work_surface: array<SssrWorkSurface>;
+@group(0) @binding(${OPAQUE_DEFERRED_REFL_SECONDARY_BINDING}) var<storage, read> refl_secondary_base: array<u32>;
 
 // 6x6 half-res SSSR tile LDS (36 x (16 + 8) = 864 B): cuts 8x8 workgroup global reads by 7.1x when rate == 2!
 var<workgroup> wg_refl_ws: array<SssrWorkSurface, 36>;
@@ -4077,46 +4082,6 @@ fn deferred_sample_reflection(
     return accum / wsum;
   }
   return vec4f(0.0);
-}
-
-fn deferred_sample_coat_base_lds(
-  local_xy: vec2u,
-  reverse_z: f32,
-  target_normal: vec3f,
-  base_roughness: f32,
-  coat_gather: vec4f
-) -> vec4f {
-  if (max(deferred_refl.layout_info.y, 1u) != 2u) {
-    return coat_gather;
-  }
-  let refl_tag = (deferred_refl.layout_info.x >> 16u) & 0xfffu;
-  let center = clamp(vec2i((local_xy + vec2u(1u)) >> vec2u(1u)), vec2i(1), vec2i(4));
-  var wide_acc = vec4f(0.0);
-  var wide_w = 0.0;
-  for (var dy = -1; dy <= 1; dy++) {
-    for (var dx = -1; dx <= 1; dx++) {
-      let slot = u32(center.y + dy) * 6u + u32(center.x + dx);
-      let ws = wg_refl_ws[slot];
-      if (!sssr_work_eligible_tagged(ws, refl_tag) || sssr_work_lobe(ws) != 1u || !(ws.z > 0.0)) {
-        continue;
-      }
-      let n_dot = dot(sssr_work_normal(ws), target_normal);
-      let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
-      let plane_up_on = (settings.source_payload.x & 128u) == 0u;
-      let max_rel = select(select(0.18, 0.44, n_dot > 0.95), 0.16, plane_up_on);
-      if (n_dot < 0.60 || rel_z > max_rel) {
-        continue;
-      }
-      let k_sp = select(select(0.35, 0.65, dx == 0 || dy == 0), 1.0, dx == 0 && dy == 0);
-      let w = k_sp * (n_dot * n_dot) / (1.0 + rel_z * 8.0);
-      wide_acc += vec4f(wg_refl_rad[slot]) * w;
-      wide_w += w;
-    }
-  }
-  if (wide_w > 1.0e-5) {
-    return mix(coat_gather, wide_acc / wide_w, smoothstep(0.14, 0.48, base_roughness));
-  }
-  return coat_gather;
 }`
     : ""
 }
@@ -5116,20 +5081,25 @@ fn main(
         refl_conf_w = eff_conf;
         active_refl_r = select(mat_roughness, af_coat_r, select_coat);
         let keep = 1.0 - eff_conf;
+        let refl_work_coord = pixel / max(deferred_refl.layout_info.y, 1u);${T("\n        let refl_sky_f = refl_secondary_read_sky_frac(&refl_secondary_base, refl_work_coord);")}
         if (select_coat) {
-          coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);${T("\n          t_coat_rad_env *= keep;")}
-          if (HAS_COAT_SSSR && (settings.source_payload.x & 64u) == 0u && lighting_mode != 7u && mat_roughness < 0.72) {
-            let coalign = saturate((dot(normal, af_coat_n) - 0.82) * (1.0 / 0.14));
-            let base_coat_w = (1.0 - smoothstep(0.36, 0.72, mat_roughness)) * refl_strength * coalign;
-            if (base_coat_w > 1.0e-3) {
-              let base_gather = deferred_sample_coat_base_lds(local_id.xy, reverse_z, normal, mat_roughness, gather);
-              let base_refl_709 = max(eengine_linear_rec2020_to_rec709(base_gather.rgb) * inv_exp, vec3f(0.0));
-              let base_keep = 1.0 - saturate(base_gather.a) * base_coat_w;
-              radiance = radiance * base_keep + base_refl_709 * base_coat_w;${T("\n              t_rad_env *= base_keep;")}
+          coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);${T("\n          t_coat_rad_env = t_coat_rad_env * keep + refl_709 * (refl_sky_f * route_w);")}
+          // Card H/M7 Split-Regime Dual-Lobe Clearcoat:
+          // - Regime 1 (r_b' >= 0.22): base lobe keeps its noise-free decoupled Pillar 2 octFiltered + Bitmask-GGX SO
+          //   (deletes legacy 3x3 coat-blur highlight stealing that caused +780% energy & 46.5% chroma errors).
+          // - Regime 2 (r_c < 0.22 && r_b' < 0.22): O(1) sparse tile pool lookup for independent sharp base trace.
+          if (HAS_COAT_SSSR && lighting_mode != 7u && mat_roughness < 0.22) {
+            let sec_base = refl_secondary_read_base(&refl_secondary_base, refl_work_coord);
+            if (sec_base.a > 1.0e-3) {
+              let base_route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;
+              let base_refl_709 = max(eengine_linear_rec2020_to_rec709(sec_base.rgb) * inv_exp, vec3f(0.0));
+              let base_eff_conf = saturate(sec_base.a) * base_route_w;
+              let base_keep = 1.0 - base_eff_conf;
+              radiance = radiance * base_keep + base_refl_709 * base_route_w;${T("\n              t_rad_env *= base_keep;")}
             }
           }
         } else {
-          radiance = radiance * keep + refl_709 * route_w;${T("\n          t_rad_env *= keep;")}
+          radiance = radiance * keep + refl_709 * route_w;${T("\n          t_rad_env = t_rad_env * keep + refl_709 * (refl_sky_f * route_w);")}
         }
       }
     }`

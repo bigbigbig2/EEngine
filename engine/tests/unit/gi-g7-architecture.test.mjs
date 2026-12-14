@@ -13,9 +13,14 @@ import {
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
 import {
-  reflMirrorSdfTraceWgsl,
-  reflPrepareIndirectWgsl,
-  reflTraceHizWgsl,
+  reflBinScatterWgsl,
+  reflClassifyBinHistWgsl,
+  reflPrefix64Wgsl,
+  reflPrepareWorldArgsWgsl,
+  reflShadeHitsWgsl,
+  reflTraceHizGeomWgsl,
+  reflTraceWorldCwbvh8Wgsl,
+  reflTraceWorldSdfWgsl,
 } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 
@@ -52,9 +57,14 @@ test("Wave 3 WebGPU core static audit: <= 16 storage buffers, <= 4 storage textu
     ["octTemporal4", giScreenProbeOctTemporalWgsl(4)],
     ["octSpatialSh4", giScreenProbeOctSpatialShWgsl(4)],
     ["edgeStabilize", giEdgeStabilizeWgsl()],
-    ["reflTraceAirFog", reflTraceHizWgsl(true, true, false)],
-    ["reflPrepareIndirect", reflPrepareIndirectWgsl()],
-    ["reflMirrorSdfPhys", reflMirrorSdfTraceWgsl(true, false)],
+    ["reflClassifyBinHist", reflClassifyBinHistWgsl()],
+    ["reflPrefix64", reflPrefix64Wgsl()],
+    ["reflBinScatter", reflBinScatterWgsl()],
+    ["reflTraceHizGeom", reflTraceHizGeomWgsl()],
+    ["reflPrepareWorldArgs", reflPrepareWorldArgsWgsl()],
+    ["reflTraceWorldCwbvh8", reflTraceWorldCwbvh8Wgsl()],
+    ["reflTraceWorldSdf", reflTraceWorldSdfWgsl()],
+    ["reflShadeHitsAirFogCache", reflShadeHitsWgsl(true, true, true)],
     ["reflDenoise", SSSR_TEMPORAL_WGSL],
   ];
   for (const [name, code] of shaders) {

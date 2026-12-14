@@ -91,8 +91,8 @@ test("VSM receiver plane gradient clamps grazing slopes to [-8, 8] while preserv
 
 test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/UNKNOWN, and relaxed crease fallback", () => {
   const reflSrc = readFileSync(new URL("../../src/shaders/sssr/sssr_intersect.ts", import.meta.url), "utf8");
-  assert.match(reflSrc, /fn refl_sample_gi_oct\(/, "Unified Reflections must sample GI octFiltered inline for rough misses");
-  assert.match(reflSrc, /mirror_queue_out\[m_slot\]/, "Mirror misses (r < 0.15) must emit 4x2 subtile SDF queue");
+  assert.match(reflSrc, /fn refl_sample_gi_oct\(/, "HybridReflections must sample GI octFiltered as fallback for unresolved misses");
+  assert.match(reflSrc, /refl_world_miss_offset\(/, "HybridReflections must enqueue unresolved misses to tiered CWBVH-8 / World SDF world trace");
 
   const wsSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_sdf.ts", import.meta.url), "utf8");
   const wtSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts", import.meta.url), "utf8");

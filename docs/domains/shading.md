@@ -18,7 +18,7 @@ verifies:
     - engine/src/shaders/vsm/vsm_cull_aux.ts
     - engine/src/shaders/ao/inline_vbao.ts
     - engine/src/shaders/gi/gi_cwbvh8.ts
-    - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/render/reflections/HybridReflectionsRuntime.ts
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
     - engine/src/render/environment/FogView.ts

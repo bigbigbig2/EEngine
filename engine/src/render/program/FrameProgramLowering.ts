@@ -1940,6 +1940,7 @@ function compileSceneGraph(
         bind("sssr-frame", (bindings) => ({ bindings })),
         (data, resources, context) => {
           const frame = data.bindings;
+          syncShadowOptics(frame);
           const owner = frame.reflections!;
           const mrt = owners.surface.preparedDeferredMrt!;
           const texture = (id: ResourceId): GPUTexture => {
@@ -1986,6 +1987,7 @@ function compileSceneGraph(
                       worldFallback: frame.gi.owner.reflectionWorldFallback
                         ? {
                             ...frame.gi.owner.reflectionWorldFallback,
+                            shadowQuery: frame.gi.owner.activeShadowQuery,
                             physical: frame.gi.input.physical,
                             authoredEnvironment: frame.gi.input.authoredEnvironment
                           }

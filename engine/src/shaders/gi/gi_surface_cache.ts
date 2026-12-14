@@ -1418,70 +1418,154 @@ fn gi_world_radiance_lod_smooth(
   let fu = lu * lu * (3.0 - 2.0 * lu);
   let fv = lv * lv * (3.0 - 2.0 * lv);
 
-  var acc = vec3f(0.0);
+  var accDirect = vec3f(0.0);
+  var accAlb = vec3f(0.0);
   var wSum = 0.0;
-  for (var dv = 0; dv <= 1; dv++) {
-    for (var du = 0; du <= 1; du++) {
-      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
-      if bw <= 1e-4 {
-        continue;
-      }
-      var cornerAcc = vec3f(0.0);
-      var cornerW = 0.0;
-      for (var ns = 0u; ns < nsCount; ns++) {
-        let cn = select(select(n0, nAlt, ns == 1u), n0 + i32(ns) - 1, coarseHit);
-        let c = gi_surface_cache_compose_cell(nAxis, cn, u0 + du, v0 + dv);
-        let slot = gi_surface_cache_find_ready_touch_cell(c, axis, lod);
-        if slot >= 0 {
-          let geom = gi_surface_cache_read_geometry(u32(slot));
-          let planeD = abs(dot(geom.position - p, n));
-          if dot(geom.normal, n) >= 0.75 && planeD <= planeTol {
-            let nw = max(1.0 - planeD / (planeTol + 0.02 * s), 0.05);
-            cornerAcc += gi_surface_cache_eval_slot_directional(u32(slot), geom.normal, viewDir, coneRoughness) * nw;
-            cornerW += nw;
+  var indSum = vec3f(0.0);
+  var indW = 0.0;
+  // Single flat corner loop (instead of nested dv/du) prevents 4x-16x compiler unroll bloat
+  // while remaining mathematically identical to C1 Hermite 2x2 tangent-plane interpolation.
+  // Separate high-frequency (emission, direct sun, local, sunSpec, albedo) from low-frequency
+  // pre-albedo incident E_ind so sharp LOD-0 mirrors stay razor-sharp on edges/textures while
+  // averaging coplanar multi-bounce E_ind across 8 cells (~120 rays, zero GI world cache mutation).
+  for (var corner = 0u; corner < 4u; corner++) {
+    let du = i32(corner & 1u);
+    let dv = i32(corner >> 1u);
+    let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+    if bw <= 1e-4 {
+      continue;
+    }
+    var cornerDirect = vec3f(0.0);
+    var cornerAlb = vec3f(0.0);
+    var cornerW = 0.0;
+    var cornerWarm = 0.0;
+    for (var ns = 0u; ns < nsCount; ns++) {
+      let cn = select(select(n0, nAlt, ns == 1u), n0 + i32(ns) - 1, coarseHit);
+      let c = gi_surface_cache_compose_cell(nAxis, cn, u0 + du, v0 + dv);
+      let slot = gi_surface_cache_find_ready_touch_cell(c, axis, lod);
+      if slot >= 0 {
+        let geom = gi_surface_cache_read_geometry(u32(slot));
+        let planeD = abs(dot(geom.position - p, n));
+        if dot(geom.normal, n) >= 0.75 && planeD <= planeTol {
+          let uSlot = u32(slot);
+          let mat = gi_surface_cache_read_material(uSlot);
+          let ind = gi_surface_cache_read_indirect(uSlot);
+          let loc = gi_surface_cache_read_local(uSlot);
+          let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]);
+          let ndotl = max(dot(geom.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
+          let albOverPi = gi_surface_cache_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
+          let dirLo = max(
+            mat.emission + albOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
+              gi_surface_cache_eval_slot_sun_spec(uSlot, geom.normal, viewDir, coneRoughness),
+            vec3f(0.0)
+          );
+          let coldZero = ind.w < 0.5 && max(dirLo.x, max(dirLo.y, dirLo.z)) < 1.0e-5;
+          let nw = max(1.0 - planeD / (planeTol + 0.02 * s), 0.05) * select(1.0, 0.005, coldZero);
+          cornerDirect += dirLo * nw;
+          cornerAlb += albOverPi * nw;
+          cornerW += nw;
+          cornerWarm = max(cornerWarm, select(1.0, 0.005, coldZero));
+          if ind.w >= 0.5 {
+            let iw = max(1.0 - planeD / (planeTol + 0.02 * s), 0.1);
+            indSum += max(ind.xyz, vec3f(0.0)) * iw;
+            indW += iw;
           }
         }
       }
-      if cornerW <= 1e-5 {
-        // Corner straddled an LOD shell (e.g. 6.0 m / 12.0 m): check adjacent +-1 LOD at the corner world point.
-        let pCorner = gi_surface_cache_compose_pos(
-          nAxis,
-          pN,
-          (f32(u0 + du) + 0.5) * s,
-          (f32(v0 + dv) + 0.5) * s
-        );
-        var altSlot = -1;
-        if lod < 4u {
-          altSlot = gi_surface_cache_find_ready_at_lod(pCorner, axis, lod + 1u);
-        }
-        if altSlot < 0 && lod > 0u {
-          altSlot = gi_surface_cache_find_ready_at_lod(pCorner, axis, lod - 1u);
-        }
-        if altSlot >= 0 {
-          let altS = GI_SURFACE_CACHE_S0 * exp2(f32(select(max(lod, 1u) - 1u, min(lod + 1u, 4u), lod < 4u)));
-          let geom = gi_surface_cache_read_geometry(u32(altSlot));
-          let altTol = max(0.50 * max(s, altS), select(0.0, 0.58, coarseHit));
-          if dot(geom.normal, n) >= 0.75 && abs(dot(geom.position - p, n)) <= altTol {
-            cornerAcc = gi_surface_cache_eval_slot_directional(u32(altSlot), geom.normal, viewDir, coneRoughness);
-            cornerW = 1.0;
+    }
+    if cornerW <= 1e-5 {
+      // Corner straddled an LOD shell (e.g. 6.0 m / 12.0 m): check adjacent +-1 LOD at the corner world point.
+      let pCorner = gi_surface_cache_compose_pos(
+        nAxis,
+        pN,
+        (f32(u0 + du) + 0.5) * s,
+        (f32(v0 + dv) + 0.5) * s
+      );
+      var altSlot = -1;
+      var altLod = lod;
+      if lod < 4u {
+        altLod = lod + 1u;
+        altSlot = gi_surface_cache_find_ready_at_lod(pCorner, axis, altLod);
+      }
+      if altSlot < 0 && lod > 0u {
+        altLod = lod - 1u;
+        altSlot = gi_surface_cache_find_ready_at_lod(pCorner, axis, altLod);
+      }
+      if altSlot >= 0 {
+        let altS = GI_SURFACE_CACHE_S0 * exp2(f32(altLod));
+        let geom = gi_surface_cache_read_geometry(u32(altSlot));
+        let altTol = max(0.50 * max(s, altS), select(0.0, 0.58, coarseHit));
+        if dot(geom.normal, n) >= 0.75 && abs(dot(geom.position - p, n)) <= altTol {
+          let uAlt = u32(altSlot);
+          let mat = gi_surface_cache_read_material(uAlt);
+          let ind = gi_surface_cache_read_indirect(uAlt);
+          let loc = gi_surface_cache_read_local(uAlt);
+          let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uAlt]);
+          let ndotl = max(dot(geom.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
+          let albOverPi = gi_surface_cache_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
+          let dirLo = max(
+            mat.emission + albOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
+              gi_surface_cache_eval_slot_sun_spec(uAlt, geom.normal, viewDir, coneRoughness),
+            vec3f(0.0)
+          );
+          let coldZero = ind.w < 0.5 && max(dirLo.x, max(dirLo.y, dirLo.z)) < 1.0e-5;
+          cornerDirect = dirLo;
+          cornerAlb = albOverPi;
+          cornerW = 1.0;
+          cornerWarm = select(1.0, 0.005, coldZero);
+          if ind.w >= 0.5 {
+            indSum += max(ind.xyz, vec3f(0.0));
+            indW += 1.0;
           }
         }
       }
-      if cornerW > 1e-5 {
-        acc += (cornerAcc / cornerW) * bw;
-        wSum += bw;
-      }
+    }
+    if cornerW > 1e-5 {
+      let effBw = bw * cornerWarm;
+      accDirect += (cornerDirect / cornerW) * effBw;
+      accAlb += (cornerAlb / cornerW) * effBw;
+      wSum += effBw;
     }
   }
   if wSum > 1e-4 {
-    return vec4f(acc / wSum, wSum);
+    // Sharp LOD-0 mirror reflection hits (r < 0.14; rougher surfaces already get 5x5 LDS filtering):
+    // expand pre-albedo E_ind averaging across 4 outer cardinal coplanar cells (+-2 = 0.625 m span,
+    // 8 independent cells total = ~120 rays) via read-only single-slice lookups (strict dot(n)>=0.92,
+    // planeD<=0.25*s), eliminating 4-ray MC checkerboard variance on chrome spheres at < 0.04 ms.
+    if lod == 0u && !coarseHit && coneRoughness < 0.14 {
+      let strictPlane = 0.25 * s;
+      let uc = i32(floor(select(posCell.x, posCell.y, nAxis == 0u)));
+      let vc = i32(floor(select(posCell.z, posCell.y, nAxis == 2u)));
+      for (var r = 0u; r < 4u; r++) {
+        let du = select(0, select(-2, 2, r == 0u), r < 2u);
+        let dv = select(select(-2, 2, r == 2u), 0, r < 2u);
+        let rSlot = gi_surface_cache_find_ready_readonly_cell(
+          gi_surface_cache_compose_cell(nAxis, n0, uc + du, vc + dv),
+          axis,
+          0u
+        );
+        if rSlot >= 0 {
+          let rInd = gi_surface_cache_read_indirect(u32(rSlot));
+          if rInd.w >= 0.5 {
+            let rGeom = gi_surface_cache_read_geometry(u32(rSlot));
+            if dot(rGeom.normal, n) >= 0.92 && abs(dot(rGeom.position - p, n)) <= strictPlane {
+              indSum += max(rInd.xyz, vec3f(0.0)) * 0.85;
+              indW += 0.85;
+            }
+          }
+        }
+      }
+    }
+    let indAvg = select(vec3f(0.0), indSum / indW, indW > 1e-4);
+    let totalLo = max(accDirect / wSum + (accAlb / wSum) * indAvg, vec3f(0.0));
+    return vec4f(totalLo, wSum);
   }
   return vec4f(0.0);
 }
 
 /** M4 (§7.3 A, 2026-12-11): Hit-distance & GGX-cone-footprint-aware continuous trilinear directional SurfaceCache lookup.
  * Computes a continuous float LOD lodF = log2(max(distance / D0, cone_radius / (0.85 * S0))) and C1-blends across
- * adjacent clipmap shells (eliminating 6 m / 12 m / coneBias contour steps while probing at most 2 LODs). */
+ * adjacent clipmap shells via a single loop-hosted call site (eliminating 4x compiler inline ISA bloat). */
 fn gi_world_radiance_cone_ex(
   p: vec3f,
   n: vec3f,
@@ -1500,20 +1584,39 @@ fn gi_world_radiance_cone_ex(
   let lodT = smoothstep(0.12, 0.88, fract(lodF));
   let axis = gi_surface_cache_axis(n);
 
-  var sample = gi_world_radiance_lod_smooth(p, n, viewDir, coneRoughness, axis, lod0, coarseHit);
-  if lod0 < 4u && (lodT > 1.0e-3 || sample.w < 0.35) {
-    let hiSample = gi_world_radiance_lod_smooth(p, n, viewDir, coneRoughness, axis, lod0 + 1u, coarseHit);
-    if sample.w > 1.0e-4 && hiSample.w > 1.0e-4 {
-      let wBlend = clamp((lodT * hiSample.w) / max((1.0 - lodT) * sample.w + lodT * hiSample.w, 1.0e-5), 0.0, 1.0);
-      sample = vec4f(mix(sample.xyz, hiSample.xyz, wBlend), max(sample.w, hiSample.w));
-    } else if hiSample.w > sample.w {
-      sample = hiSample;
+  var sample = vec4f(0.0);
+  // Single textual call site to gi_world_radiance_lod_smooth cuts compiled ISA size ~4x (fits L1 I-Cache)
+  // while executing the exact same primary (lod0), trilinear (lod0+1), and baseLod/coarse fallback sequence.
+  for (var qPass = 0u; qPass < 3u; qPass++) {
+    var qLod = lod0;
+    var qCoarse = coarseHit;
+    if qPass == 1u {
+      if !(lod0 < 4u && (lodT > 1.0e-3 || sample.w < 0.35)) {
+        continue;
+      }
+      qLod = lod0 + 1u;
+    } else if qPass == 2u {
+      if sample.w < 0.35 && lod0 != baseLod {
+        qLod = baseLod;
+      } else if sample.w <= 1.0e-4 && coarseHit && baseLod < 4u {
+        qLod = baseLod + 1u;
+        qCoarse = true;
+      } else {
+        break;
+      }
     }
-  }
-  if sample.w < 0.35 && lod0 != baseLod {
-    let fineSample = gi_world_radiance_lod_smooth(p, n, viewDir, coneRoughness, axis, baseLod, coarseHit);
-    if fineSample.w > sample.w {
-      sample = fineSample;
+    let res = gi_world_radiance_lod_smooth(p, n, viewDir, coneRoughness, axis, qLod, qCoarse);
+    if qPass == 0u {
+      sample = res;
+    } else if qPass == 1u {
+      if sample.w > 1.0e-4 && res.w > 1.0e-4 {
+        let wBlend = clamp((lodT * res.w) / max((1.0 - lodT) * sample.w + lodT * res.w, 1.0e-5), 0.0, 1.0);
+        sample = vec4f(mix(sample.xyz, res.xyz, wBlend), max(sample.w, res.w));
+      } else if res.w > sample.w {
+        sample = res;
+      }
+    } else if res.w > sample.w {
+      sample = res;
     }
   }
   if sample.w >= 0.85 || (create == 0u && sample.w >= 0.35) {
@@ -1522,12 +1625,6 @@ fn gi_world_radiance_cone_ex(
   let center = gi_world_radiance_ex(p, n, create);
   if sample.w > 1e-4 {
     return GiWorldRadianceResult(sample.xyz, true);
-  }
-  if coarseHit && baseLod < 4u {
-    let coarseSample = gi_world_radiance_lod_smooth(p, n, viewDir, coneRoughness, axis, baseLod + 1u, true);
-    if coarseSample.w > 1e-4 {
-      return GiWorldRadianceResult(coarseSample.xyz, true);
-    }
   }
   var centerSlot = gi_surface_cache_find_ready_at_lod(p, axis, baseLod);
   if centerSlot < 0 && baseLod < 4u {
@@ -1546,11 +1643,43 @@ fn gi_world_radiance_cone_ex(
   return center;
 }
 
+/** Fast 1-cell read-only sun visibility lookup (0 atomicOr contention, 0 2x2 bilinear expansion)
+ * for on-screen Hi-Z reflection hits that already have exact 1-px G-buffer (normal, f0, roughness). */
+fn gi_surface_cache_sample_sun_visibility_readonly(p: vec3f, axis: u32) -> f32 {
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(floor(clamp(log2(ratio), 0.0, 4.0)));
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let nAxis = min(axis >> 1u, 2u);
+  let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
+  let n0 = i32(floor(posN));
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let baseCell = vec3i(floor(posCell));
+  var slot = gi_surface_cache_find_ready_readonly_cell(baseCell, axis, lod);
+  if slot < 0 {
+    let altCell = select(
+      select(vec3i(baseCell.x, baseCell.y, nAlt), vec3i(baseCell.x, nAlt, baseCell.z), nAxis == 1u),
+      vec3i(nAlt, baseCell.y, baseCell.z),
+      nAxis == 0u
+    );
+    slot = gi_surface_cache_find_ready_readonly_cell(altCell, axis, lod);
+  }
+  if slot < 0 && lod < 4u {
+    slot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod + 1u);
+  }
+  if slot < 0 && lod > 0u {
+    slot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod - 1u);
+  }
+  if slot >= 0 {
+    return gi_surface_cache_unpack_sun(gi_surface_cache_sun[u32(slot)]).x;
+  }
+  return 0.0;
+}
+
 /** M4 (§7.3 A, 2026-12-11): View-dependent secondary sun-glint excess (L_sun_spec(hit -> reflector) -
- * L_sun_spec(hit -> camera)) for on-screen HiZ & PrevLitHistory reflection hits. PrevLitHistory was shaded
- * for the main camera view vector where sun specular is often zero (e.g. floor viewed along +Z while sunDir.z < 0),
- * dropping 100% of secondary sun glints reflected into spheres and glossy floors. Single-pass C1 Hermite 2x2
- * lookup with zero buffer reads when sunIrradiance == 0 (exact 1.0 * L0 white-furnace invariance). */
+ * L_sun_spec(hit -> camera)) for off-screen world hits reprojected to PrevLitHistory. Pure read-only
+ * single-cell lookup ({n0, nAlt} + lod +-1 fallback, zero 2x2 unroll bloat, zero atomicOr contention). */
 fn gi_world_sun_spec_delta_at_axis(
   p: vec3f,
   reflViewDir: vec3f,
@@ -1583,76 +1712,34 @@ fn gi_world_sun_spec_delta_at_axis(
   let lod = u32(floor(clamp(log2(ratio), 0.0, 4.0)));
   let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
   let posCell = p / s;
-  let pN = select(select(p.z, p.y, nAxis == 1u), p.x, nAxis == 0u);
   let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
   let n0 = i32(floor(posN));
-  let fnFrac = posN - f32(n0);
-  let nAlt = n0 + select(1, -1, fnFrac < 0.5);
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let baseCell = vec3i(floor(posCell));
   let planeTol = select(max(0.48 * s, 0.16), max(0.48 * s, 0.58), coarseHit);
-  let nsCount = select(2u, 5u, coarseHit);
 
-  let uF = select(posCell.x, posCell.y, nAxis == 0u) - 0.5;
-  let vF = select(posCell.z, posCell.y, nAxis == 2u) - 0.5;
-  let u0 = i32(floor(uF));
-  let v0 = i32(floor(vF));
-  let lu = uF - f32(u0);
-  let lv = vF - f32(v0);
-  let fu = lu * lu * (3.0 - 2.0 * lu);
-  let fv = lv * lv * (3.0 - 2.0 * lv);
-
-  var acc = vec3f(0.0);
-  var wSum = 0.0;
-  for (var dv = 0; dv <= 1; dv++) {
-    for (var du = 0; du <= 1; du++) {
-      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
-      if bw <= 1e-4 {
-        continue;
-      }
-      var cornerAcc = vec3f(0.0);
-      var cornerW = 0.0;
-      for (var ns = 0u; ns < nsCount; ns++) {
-        let cn = select(select(n0, nAlt, ns == 1u), n0 + i32(ns) - 2, coarseHit);
-        let c = gi_surface_cache_compose_cell(nAxis, cn, u0 + du, v0 + dv);
-        let slot = gi_surface_cache_find_ready_touch_cell(c, axis, lod);
-        if slot >= 0 {
-          let geom = gi_surface_cache_read_geometry(u32(slot));
-          let planeD = abs(dot(geom.position - p, geom.normal));
-          if dot(geom.normal, axisN) >= 0.45 && planeD <= planeTol {
-            let nw = max(1.0 - planeD / (planeTol + 0.02 * s), 0.05);
-            let sRefl = gi_surface_cache_eval_slot_sun_spec(u32(slot), geom.normal, reflViewDir, coneRoughness);
-            let sCam = gi_surface_cache_eval_slot_sun_spec(u32(slot), geom.normal, camViewDir, 0.04);
-            cornerAcc += max(sRefl - sCam, vec3f(0.0)) * nw;
-            cornerW += nw;
-          }
-        }
-      }
-      if cornerW <= 1e-5 {
-        let pCorner = gi_surface_cache_compose_pos(nAxis, pN, (f32(u0 + du) + 0.5) * s, (f32(v0 + dv) + 0.5) * s);
-        var altSlot = -1;
-        if lod < 4u {
-          altSlot = gi_surface_cache_find_ready_at_lod(pCorner, axis, lod + 1u);
-        }
-        if altSlot < 0 && lod > 0u {
-          altSlot = gi_surface_cache_find_ready_at_lod(pCorner, axis, lod - 1u);
-        }
-        if altSlot >= 0 {
-          let geom = gi_surface_cache_read_geometry(u32(altSlot));
-          if dot(geom.normal, axisN) >= 0.45 && abs(dot(geom.position - p, geom.normal)) <= max(planeTol, 0.50 * s * 2.0) {
-            let sRefl = gi_surface_cache_eval_slot_sun_spec(u32(altSlot), geom.normal, reflViewDir, coneRoughness);
-            let sCam = gi_surface_cache_eval_slot_sun_spec(u32(altSlot), geom.normal, camViewDir, 0.04);
-            cornerAcc = max(sRefl - sCam, vec3f(0.0));
-            cornerW = 1.0;
-          }
-        }
-      }
-      if cornerW > 1e-5 {
-        acc += (cornerAcc / cornerW) * bw;
-        wSum += bw;
-      }
-    }
+  var slot = gi_surface_cache_find_ready_readonly_cell(baseCell, axis, lod);
+  if slot < 0 {
+    let altCell = select(
+      select(vec3i(baseCell.x, baseCell.y, nAlt), vec3i(baseCell.x, nAlt, baseCell.z), nAxis == 1u),
+      vec3i(nAlt, baseCell.y, baseCell.z),
+      nAxis == 0u
+    );
+    slot = gi_surface_cache_find_ready_readonly_cell(altCell, axis, lod);
   }
-  if wSum > 1e-4 {
-    return acc / wSum;
+  if slot < 0 && lod < 4u {
+    slot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod + 1u);
+  }
+  if slot < 0 && lod > 0u {
+    slot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod - 1u);
+  }
+  if slot >= 0 {
+    let geom = gi_surface_cache_read_geometry(u32(slot));
+    if dot(geom.normal, axisN) >= 0.45 && abs(dot(geom.position - p, geom.normal)) <= max(planeTol, 0.50 * s * 2.0) {
+      let sRefl = gi_surface_cache_eval_slot_sun_spec(u32(slot), geom.normal, reflViewDir, coneRoughness);
+      let sCam = gi_surface_cache_eval_slot_sun_spec(u32(slot), geom.normal, camViewDir, 0.04);
+      return max(sRefl - sCam, vec3f(0.0));
+    }
   }
   return vec3f(0.0);
 }
@@ -2284,11 +2371,16 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
       let queueFix = (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_QUEUE_FIX) != 0u;
       let dirtyDrainActive = dirtyCount > 0u || atomicLoad(&gi_surface_cache_counters[11]) > 0u;
       let recent = nextLife >= GI_SURFACE_CACHE_LIFE - 16u;
-      // Avoid reading indirect[] on cells that already qualify via direct, or during active dirty-debt drain
-      // where already-clean cells with w < 8 must not starve un-updated DIRTY_DEBT_BIT cells out of Tier 1.
+      // Read indirect.w once for READY cells that are recent or direct so Tier 1 prioritizes cold
+      // 0-bounce cells (indW < 4.0) ahead of already-warm cells (indW >= 4.0) when Tier 1 is saturated
+      // (strictly sample-count-based, radiance-blind & symmetric; never competes with isPending in Tier 0).
+      var indW = 8.0;
       var needsWarmup = false;
-      if recent && nextState == GI_SURFACE_CACHE_STATE_READY && !(queueFix && direct) && !(dirtyDrainActive && !owesDirtyUpdate) {
-        needsWarmup = gi_surface_cache_read_indirect(i).w < select(6.0, 8.0, queueFix);
+      if nextState == GI_SURFACE_CACHE_STATE_READY && (recent || direct) && !(dirtyDrainActive && !owesDirtyUpdate) {
+        indW = gi_surface_cache_read_indirect(i).w;
+        if recent && !(queueFix && direct) {
+          needsWarmup = indW < select(6.0, 8.0, queueFix);
+        }
       }
       // 3-tier priority partitioning over update_queue[0..updateBudget) using counters[1..3].
       // Guard every global atomicAdd with an atomicLoad < cap check so saturated queues do not
@@ -2320,10 +2412,13 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
           }
         }
       } else if tier1Eligible {
-        // Under queueFix, tier 1 holds only 1st-hop screen-direct cells (~3k < t1Cap) and never throttles shaded
-        // ceiling / wall cells (whose Lo is 100 % E_ind; sunlit cells already get 90 %+ of their Lo from static V_sun).
+        // Under queueFix, when Tier 1 is saturated, let cold cells (indW < 4.0) take 100% of Tier-1
+        // slots while already-warm cells (indW >= 4.0) yield 3/4 of attempts (radiance-blind & symmetric),
+        // eliminating persistent 0-bounce black checkerboard holes on off-screen ceilings and walls.
         var takeT1 = true;
-        if !queueFix &&
+        if queueFix && debtBit == 0u && indW >= 4.0 && atomicLoad(&gi_surface_cache_counters[14]) > t1Cap {
+          takeT1 = ((i + (gi_surface_cache_decay_control.cursor >> 12u)) & 3u) == 0u;
+        } else if !queueFix &&
             debtBit == 0u &&
             (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_LIT_PRIORITY) != 0u &&
             atomicLoad(&gi_surface_cache_counters[14]) > t1Cap && !gi_surface_cache_cell_lit(i) {
@@ -3265,8 +3360,8 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
   let state = (lifeWord >> 16u) & 3u;
   if state == GI_SURFACE_CACHE_STATE_PENDING {
-    // First successful update: ready, and queried so next serial's decay reselects it with
-    // priority (design's "刚就绪的 cell" tier; simplification 2, file header).
+    // First successful update: promote to READY immediately (avoiding PENDING bootstrap cascade
+    // in indirect-only rooms); queried 0-bounce cells retain Tier-0 priority via zeroBounceCold.
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_READY, true);
   }
 }

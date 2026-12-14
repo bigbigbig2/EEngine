@@ -13,14 +13,19 @@ import {
   XE_GTAO_PREP_BYTES,
   packXeGtaoPreparation
 } from "../../.test-dist/render/ao/XeGtaoPreparationAbi.js";
-import { xeGtaoMainWgsl } from "../../.test-dist/shaders/xegtao/xegtao_main.js";
+import { vbaoHalfResComputeWgsl } from "../../.test-dist/shaders/ao/inline_vbao.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { giScreenProbeOctSpatialShWgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
-import { reflMirrorSdfTraceWgsl, reflTraceHizWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import {
+  reflShadeHitsWgsl,
+  reflTraceHizGeomWgsl,
+  reflTraceWorldCwbvh8Wgsl,
+  reflTraceWorldSdfWgsl
+} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 
 const GI_DIFFUSE_BINDINGS_STUB = /* wgsl */ `
 @group(1) @binding(17) var native_gi_sh0: texture_2d<u32>;
@@ -90,9 +95,9 @@ test("Modular Lumen Step 1A: GI Short-Range AO narrows near radius and restores 
   assert.ok(Math.abs(outCtrl[2] - 48) < 1e-6, "farFadeStart in world units = 24 / 0.5 = 48");
   assert.ok(Math.abs(outCtrl[3] - 62) < 1e-6, "farFadeEnd in world units = 31 / 0.5 = 62");
 
-  const wgsl = xeGtaoMainWgsl("fast");
-  assert.match(wgsl, /if \(xe\.output_control\.y > effect_radius\)/);
-  assert.match(wgsl, /smoothstep\(xe\.output_control\.z, xe\.output_control\.w, view_z\)/);
+  const wgsl = vbaoHalfResComputeWgsl();
+  assert.match(wgsl, /out_vbao_half/);
+  assert.match(wgsl, /countOneBits/);
 });
 
 test("Modular Lumen Step 1B: GI caps active SSSR maxRoughness to avoid redundant rough tracing", () => {
@@ -137,23 +142,30 @@ test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebG
     assert.ok(storageTexs <= 4, `octSpatialSh(${octSize}) storage textures ${storageTexs} > 4`);
   }
 
-  // Wave 3 Unified Reflections Trace consumes GI octFiltered inline for rough misses (r >= 0.15)
-  // and dispatches Mirror SDF Trace (r < 0.15) within WebGPU Core limits.
-  const reflTrace = reflTraceHizWgsl(true, true, false);
-  assert.match(reflTrace, /fn refl_sample_gi_oct\(/);
-  assert.match(reflTrace, /atmosphere_aerial_lookup_offset\(/);
-  assert.match(reflTrace, /fog_sample_froxel\(/);
-  assert.ok((reflTrace.match(/var<storage\b/g) ?? []).length <= 8, "reflTrace storage buffers <= 8");
-  assert.ok((reflTrace.match(/texture_storage_/g) ?? []).length <= 4, "reflTrace storage textures <= 4");
+  // Card H/M7 Decoupled HybridReflectionsRuntime: pure geometry trace (HiZ + CWBVH-8 + World SDF)
+  // separated from coherent ShadeHits (PrevLit + SHaRC 2.0 + USGRF Sky + off-axis fog + octFiltered fallback).
+  const reflTraceHiz = reflTraceHizGeomWgsl();
+  assert.ok(!reflTraceHiz.includes("refl_sample_gi_oct"), "Refl/TraceHizGeom must NOT sample octFiltered before world miss");
+  assert.ok((reflTraceHiz.match(/var<storage\b/g) ?? []).length <= 8, "reflTraceHiz storage buffers <= 8");
+  assert.ok((reflTraceHiz.match(/texture_storage_/g) ?? []).length <= 4, "reflTraceHiz storage textures <= 4");
 
-  const mirrorPhys = reflMirrorSdfTraceWgsl(true, false);
-  assert.match(mirrorPhys, /gi_world_trace\(/);
-  assert.match(mirrorPhys, /gi_world_radiance\(/);
-  assert.match(mirrorPhys, /gi_world_radiance_cone_ex\(/);
-  assert.match(mirrorPhys, /var prev_lit_hdr: texture_2d<f32>;/);
-  assert.match(mirrorPhys, /let combined_exp = hiz_premul_exp \+ rad709/);
-  assert.ok((mirrorPhys.match(/var<storage\b/g) ?? []).length <= 16, "mirrorSdf storage buffers <= 16");
-  assert.ok((mirrorPhys.match(/texture_storage_/g) ?? []).length <= 4, "mirrorSdf storage textures <= 4");
+  const reflCwbvh = reflTraceWorldCwbvh8Wgsl();
+  assert.match(reflCwbvh, /rfr_trace_closest_hit\(/);
+  assert.ok((reflCwbvh.match(/var<storage\b/g) ?? []).length <= 16, "reflTraceWorldCwbvh8 storage buffers <= 16");
+
+  const reflSdf = reflTraceWorldSdfWgsl();
+  assert.match(reflSdf, /gi_world_trace_sdf_only\(/);
+  assert.ok(!reflSdf.includes("gi_world_radiance_cone_ex"), "Refl/TraceWorldSdf must NOT inline SurfaceCache shading");
+  assert.ok((reflSdf.match(/var<storage\b/g) ?? []).length <= 8, "reflTraceWorldSdf storage buffers <= 8");
+
+  const shadeHits = reflShadeHitsWgsl(true, true, true);
+  assert.match(shadeHits, /fn refl_sample_gi_oct\(/);
+  assert.match(shadeHits, /atmosphere_aerial_lookup_offset\(/);
+  assert.match(shadeHits, /fog_evaluate_off_axis_segment\(/);
+  assert.match(shadeHits, /gi_world_radiance_cone_ex\(/);
+  assert.match(shadeHits, /var prev_lit_hdr: texture_2d<f32>;/);
+  assert.ok((shadeHits.match(/var<storage\b/g) ?? []).length <= 16, "reflShadeHits storage buffers <= 16");
+  assert.ok((shadeHits.match(/texture_storage_/g) ?? []).length <= 4, "reflShadeHits storage textures <= 4");
 
   // Deferred Pass 2B composites refl_resolved inline (Option A) with <= 16 sampled textures, <= 8 storage buffers.
   const envGi = opaqueDeferredEnvGiWgsl(

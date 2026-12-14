@@ -28,7 +28,7 @@ import { NativeTaaRuntime } from "./temporal/NativeTaaRuntime.js";
 import { GpuRadiometryPass } from "./temporal/GpuRadiometryPass.js";
 import { NativeSurface } from "./surface/NativeSurface.js";
 import { PrevLitHistory } from "./PrevLitHistory.js";
-import type { SssrRuntime } from "./reflections/SssrRuntime.js";
+import type { HybridReflectionsRuntime } from "./reflections/HybridReflectionsRuntime.js";
 import type { View } from "./View.js";
 
 let nextStateIdentity = 1;
@@ -59,7 +59,7 @@ export class ViewRenderState {
   readonly solidGlassRefraction: SolidGlassRefractionPass;
   readonly refractiveCaustics: RefractiveCausticsPass;
   readonly prevLit: PrevLitHistory;
-  reflection: SssrRuntime | null = null;
+  reflection: HybridReflectionsRuntime | null = null;
   reflectionReady: Promise<void> | null = null;
   reflectionInitialization = 0;
   reflectionRetirement: Promise<void> | null = null;

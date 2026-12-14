@@ -7,7 +7,7 @@ import {
 } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
+import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";

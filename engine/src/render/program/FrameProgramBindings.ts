@@ -2,7 +2,7 @@ import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { GiRendererFrame } from "../gi/GiRenderer.js";
 import type { PrevLitHistory } from "../PrevLitHistory.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
-import type { SssrRuntime } from "../reflections/SssrRuntime.js";
+import type { HybridReflectionsRuntime } from "../reflections/HybridReflectionsRuntime.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import type { GPUTextureContext } from "../../gpu/GPUTextureContext.js";
@@ -50,7 +50,7 @@ export type SceneFrameBindings = Readonly<{
   /** Full user XeGTAO radius (metres) restored beyond GI far handoff when Short-Range AO is active. */
   ambientOcclusionFarRadiusMeters?: number;
   screenSpaceReflections: Readonly<ScreenSpaceReflectionsSettings>;
-  reflections: SssrRuntime | null;
+  reflections: HybridReflectionsRuntime | null;
   reflectionReset: boolean;
   reflectionDebugLobe: 0 | 1;
   nativeTaa: NativeTaaRuntime;

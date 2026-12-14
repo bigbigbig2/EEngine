@@ -445,17 +445,17 @@ async function runPartACwbvh8AndPartBShadow(device) {
     const optF32 = new Float32Array(opticsRaw);
     const optU32 = new Uint32Array(opticsRaw);
     // Slot 1: opaque (no OMM)
-    optU32[1 * 8 + 5] = 0xffffffff;
+    optU32[1 * 12 + 5] = 0xffffffff;
     // Slot 2: alpha-OMM (ommWordOffset = 0, ommTriBase = 0)
-    optU32[2 * 8 + 5] = 0;
-    optU32[2 * 8 + 6] = 0;
+    optU32[2 * 12 + 5] = 0;
+    optU32[2 * 12 + 6] = 0;
     // Slot 3: colored glass (sigma_a, ior=1.5, minSlab=0.01 m)
-    optF32[3 * 8 + 0] = sigmaA[0];
-    optF32[3 * 8 + 1] = sigmaA[1];
-    optF32[3 * 8 + 2] = sigmaA[2];
-    optF32[3 * 8 + 3] = glassIor;
-    optF32[3 * 8 + 4] = 0.01;
-    optU32[3 * 8 + 5] = 0xffffffff;
+    optF32[3 * 12 + 0] = sigmaA[0];
+    optF32[3 * 12 + 1] = sigmaA[1];
+    optF32[3 * 12 + 2] = sigmaA[2];
+    optF32[3 * 12 + 3] = glassIor;
+    optF32[3 * 12 + 4] = 0.01;
+    optU32[3 * 12 + 5] = 0xffffffff;
     const opticsBuf = mkBuf("shadow optics", opticsRaw.byteLength, storage, opticsRaw);
 
     // 6 analytical test rays + 64 OMM grid rays = 70 shadow rays.
@@ -991,7 +991,7 @@ async function runPartDMultiLevelThroughput(device) {
     const hitBuf = mkBuf("bench hits", BENCH_RAYS * GI_SCENE_HIT_BYTES, GPUBufferUsage.STORAGE);
     const shHitBuf = mkBuf("bench sh hits", BENCH_RAYS * GI_CWBVH8_SHADOW_HIT_BYTES, GPUBufferUsage.STORAGE);
     const dummyOmm = mkBuf("bench omm", 16, storage, new Uint32Array(4));
-    const dummyOpt = mkBuf("bench opt", GI_CWBVH8_SHADOW_OPTICS_BYTES, storage, new Uint32Array(8));
+    const dummyOpt = mkBuf("bench opt", GI_CWBVH8_SHADOW_OPTICS_BYTES, storage, new Uint32Array(12));
 
     // Warmup + build TLAS/CWBVH-8 (sustained ~80 ms GPU load ramps P0 clock from idle base to normal Boost)
     {

@@ -150,13 +150,17 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
   assert.deepEqual(dup, []);
   const byId = Object.fromEntries(NATIVE_SCOPE_CATALOG.map((s) => [s.id, s.name]));
-  assert.equal(byId[184], "SssrRuntime/Refl/Trace");
-  assert.equal(byId[185], "SssrRuntime/Refl/Denoise");
+  assert.equal(byId[184], "HybridReflectionsRuntime/Refl/TraceGeometry");
+  assert.equal(byId[185], "HybridReflectionsRuntime/Refl/Denoise");
+  assert.equal(byId[388], "HybridReflectionsRuntime/Refl/ClassifyBinSort");
+  assert.equal(byId[389], "HybridReflectionsRuntime/Refl/ShadeHits");
   assert.equal(byId[241], "GI/screen probes fused");
   assert.equal(byId[260], "Cloud/temporal resolve", "was a duplicate of retired 290 Cloud/reconstruction");
-  const sssr = readFileSync(resolve(ROOT, "engine/src/render/reflections/SssrRuntime.ts"), "utf8");
-  assert.match(sssr, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/Trace" \}\)/);
-  assert.match(sssr, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
+  const refl = readFileSync(resolve(ROOT, "engine/src/render/reflections/HybridReflectionsRuntime.ts"), "utf8");
+  assert.match(refl, /beginNativeComputePass\(encoder, 388, \{ label: "Refl\/ClassifyBinSort" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/TraceGeometry" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 389, \{ label: "Refl\/ShadeHits" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
 });
 
 const leg = (p50, samples) => ({ hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } }, gpuProductionUnionMs: { p50 }, frameSamplesMs: samples, allScopes: [] });

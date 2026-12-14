@@ -27,7 +27,7 @@ verifies:
     - engine/src/render/passes/EnvironmentResolvePass.ts
     - engine/src/shaders/ao/inline_vbao.ts
     - engine/src/shaders/gi/gi_cwbvh8.ts
-    - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/render/reflections/HybridReflectionsRuntime.ts
     - engine/src/gpu/FinalPixelAbi.ts
     - engine/src/render/RenderTargets.ts
     - engine/src/render/TemporalJitterController.ts
@@ -113,7 +113,7 @@ verifies:
     - engine/src/render/environment/PhysicalSkyIblResources.ts#PhysicalSkyIblResources
     - engine/src/render/environment/FogView.ts#FogView
     - engine/src/shaders/ao/inline_vbao.ts#vbaoHalfResComputeWgsl
-    - engine/src/render/reflections/SssrRuntime.ts#SssrRuntime
+    - engine/src/render/reflections/HybridReflectionsRuntime.ts#HybridReflectionsRuntime
     - engine/src/render/RenderTargets.ts#setDepthHistoryEnabled
     - engine/src/gpu/FinalPixelAbi.ts#temporal_reproject_pixel
     - engine/src/render/temporal/NativeTaaRuntime.ts#NATIVE_TSR_PREPARE_WGSL

@@ -17,7 +17,7 @@ import {
   type GlobalIlluminationSettings
 } from "../gi/GlobalIlluminationSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "../temporal/ExposureSettings.js";
-import { SssrRuntime } from "../reflections/SssrRuntime.js";
+import { HybridReflectionsRuntime } from "../reflections/HybridReflectionsRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
 import {
   activeGeometryBankCount,
@@ -419,7 +419,7 @@ export class Renderer {
     // the identity of every streamed material directory. VSM retains its
     // actual publication dependency because it prepares caster classes here.
     const revision = fullUpgrade ? native.fullUpgradeRevision ?? native.revision : native.revision;
-    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}`).join(",")}`;
+    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}/${profile.reflections}`).join(",")}`;
     const cloudsSnapshot = scene.physical_environment.weather.snapshot();
     const cloudsEnabled = !bootstrap && cloudsSnapshot.enabled;
     const fogEnabled = !bootstrap && scene.volumetrics.enabled;
@@ -3288,7 +3288,7 @@ export class Renderer {
     const initialization = ++state.reflectionInitialization;
     const device = this.device;
     const physical = this._initializationConfig?.enablePhysicalEnvironment !== false;
-    state.reflectionReady = SssrRuntime.create(
+    state.reflectionReady = HybridReflectionsRuntime.create(
       device,
       this._initializationConfig?.screenSpaceReflectionsMemory,
       this._graphics.resource_accounting,

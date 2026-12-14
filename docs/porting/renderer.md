@@ -9,7 +9,7 @@ verifies:
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/render/vsm/VsmGeometryRaster.ts
     - engine/src/gpu/VirtualTextureResidency.ts
-    - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/render/reflections/HybridReflectionsRuntime.ts
     - engine/src/render/PrevLitHistory.ts
     - engine/src/render/HierarchicalZBuffer.ts
     - engine/src/shaders/hzb_reduce.ts

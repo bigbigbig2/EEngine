@@ -11,7 +11,7 @@ import {
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import type { SssrRuntime } from "./SssrRuntime.js";
+import type { HybridReflectionsRuntime } from "./HybridReflectionsRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 
 type DebugPipeline = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
@@ -176,12 +176,12 @@ ${SSSR_COLOR_WGSL}`;
           }
           break;
         case "samples":
-          body = `let samples = textureLoad(signal, coordinate, 0).y;
+          body = `let samples = textureLoad(signal, coordinate, 0).y * 64.0;
   let t = clamp((samples - 1.0) / 31.0, 0.0, 1.0);
   let rgb = select(vec3f(0.0), vec3f(1.0 - t, min(2.0 * t, 1.0), max(2.0 * t - 1.0, 0.0)), samples > 0.0);`;
           break;
         case "variance":
-          body = "let rgb = vec3f(sqrt(clamp(textureLoad(signal, coordinate, 0).x, 0.0, 1.0)));";
+          body = "let rgb = vec3f(clamp(textureLoad(signal, coordinate, 0).x, 0.0, 1.0));";
           break;
         case "normal":
         case "roughness":
@@ -222,7 +222,7 @@ ${declarations}
     output: unknown,
     view: string,
     _lobe: 0 | 1,
-    runtime: SssrRuntime | null,
+    runtime: HybridReflectionsRuntime | null,
     diagnostic?: GPUBuffer
   ): void {
     const index = sssrDebugPipeline(view, runtime !== null);

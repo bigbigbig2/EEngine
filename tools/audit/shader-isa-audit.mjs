@@ -233,13 +233,20 @@ async function collectCoreShaders() {
     deferredMod.opaqueDeferredEnvGiWgsl({ ...baseProfile, ambientOcclusion: "off" }, "", true)
   );
 
-  // 3. SSSR Reflections
+  // 3. Card H/M7 HybridReflectionsRuntime (Decoupled 64-Bin Classify/Sort + Pure Geometry Trace + Coherent Shade + R9 Denoise)
   const sssrInt = await importEngineModule("shaders/sssr/sssr_intersect.js");
   const sssrTmp = await importEngineModule("shaders/sssr/sssr_temporal.js");
-  await safeAdd("sssr_classify", "reflections", () => sssrInt.reflClassifyWgsl(false));
-  await safeAdd("sssr_trace_hiz", "reflections", () => sssrInt.reflTraceHizWgsl());
-  await safeAdd("sssr_mirror_sdf_trace", "reflections", () => sssrInt.reflMirrorSdfTraceWgsl());
-  await safeAdd("sssr_temporal", "reflections", () => sssrTmp.SSSR_TEMPORAL_WGSL);
+  await safeAdd("refl_classify_bin_hist", "reflections", () => sssrInt.reflClassifyBinHistWgsl());
+  await safeAdd("refl_prefix_64", "reflections", () => sssrInt.reflPrefix64Wgsl());
+  await safeAdd("refl_bin_scatter", "reflections", () => sssrInt.reflBinScatterWgsl());
+  await safeAdd("refl_trace_hiz_geom", "reflections", () => sssrInt.reflTraceHizGeomWgsl());
+  await safeAdd("refl_trace_world_cwbvh8", "reflections", () => sssrInt.reflTraceWorldCwbvh8Wgsl());
+  await safeAdd("refl_trace_world_sdf", "reflections", () => sssrInt.reflTraceWorldSdfWgsl());
+  await safeAdd("refl_shade_screen", "reflections", () => sssrInt.reflShadeScreenWgsl(true, true, true));
+  await safeAdd("refl_shade_screen_air", "reflections", () => sssrInt.reflShadeScreenWgsl(true, false, true));
+  await safeAdd("refl_shade_world", "reflections", () => sssrInt.reflShadeWorldWgsl(true, true, true));
+  await safeAdd("refl_shade_world_air", "reflections", () => sssrInt.reflShadeWorldWgsl(true, false, true));
+  await safeAdd("refl_denoise", "reflections", () => sssrTmp.SSSR_TEMPORAL_WGSL);
 
   // 4. Temporal TAA / TSR & Seed & Radiometry
   const taaMod = await importEngineModule("render/temporal/NativeTaaRuntime.js");

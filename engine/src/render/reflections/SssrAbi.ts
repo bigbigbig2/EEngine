@@ -11,35 +11,142 @@ export function isSssrProfile(profile: SssrProfile | undefined): boolean {
   return profile === "base" || profile === "base-coat";
 }
 
-/** Uniform frame buffer: 6 vec4 headers (96 B) + 8 mat4x4f (512 B) = 608 B. */
-export const SSSR_UNIFORM_BYTES = 608;
-/** Wave 3 compact 16 B work surface (down from 24 B, -7.91 MiB @ 1080p):
- *  pixel (u32), z (f32), packed_normal (u32 oct16), packed_meta (u32: f16 alpha | lobe | motion_valid | eligible). */
+/** Uniform frame buffer: 6 vec4 headers (96 B) + 9 mat4x4f (576 B) = 672 B (adds view_projection for off-axis fog). */
+export const SSSR_UNIFORM_BYTES = 672;
+/** Compact 16 B work surface shared with Pass 2B:
+ *  pixel (u32), z (f32), packed_normal (u32 oct16), packed_meta (u32: f16 alpha | lobe | motion_valid | eligible | traced | tag). */
 export const SSSR_WORK_SURFACE_BYTES = 16;
-/** World-SDF fallback queue item (active SSSR roughness range r < sssrMaxRoughness = 0.35):
- * origin(12) + packedTile(4) + dir(12) + maskAlpha(4) = 32 B. */
+/** Compact 8 B decoupled geometry hit record (`vec2u`) written by `Refl/TraceGeometry` and consumed by `Refl/ShadeHits`. */
+export const REFL_HIT_RECORD_BYTES = 8;
+/** Number of direction-roughness-depth ray-coherence bins (`16` octant × `2` depth × `2` roughness). */
+export const REFL_BIN_COUNT = 64;
+/** Hit kind tags packed in `ReflHitRecord.w1[0..2]`. */
+export const REFL_HIT_KIND = Object.freeze({
+  missOct: 0,
+  screenHiz: 1,
+  cwbvh8Tri: 2,
+  worldSdf: 3,
+  skyEscape: 4
+} as const);
+/** Legacy mirror item size constant preserved for unit contract helpers. */
 export const SSSR_MIRROR_ITEM_BYTES = 32;
 export const SSSR_MIRROR_QUEUE_MAX = 4096;
 
-/** Dynamic mirror-miss queue capacity (covers full 1x1 smooth/glossy mirror surfaces and 1/2 checkerboard
- * glossy surfaces @ 1080p with zero workgroup-boundary truncation within the <42 MiB owned working-set ceiling). */
+/** Dynamic world-miss queue capacity (covers full work-pixel count with zero truncation). */
 export function sssrMirrorQueueCapacity(tiles: number): number {
   return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, Math.floor(tiles * 10.5)), 85680);
 }
-export const SSSR_COUNT_BYTES = 16;
+/** Counters + 64-bin histogram/offsets/cursors:
+ *  [0]=activeTiles, [1]=cwbvhMissCount, [2]=sdfMissCount, [3]=secTileCount,
+ *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64] -> 208 u32 = 832 B. */
+export const SSSR_COUNT_BYTES = 832;
 export const SSSR_TRACE_ARGS_BYTES = 16;
-export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 16;
-export const SSSR_TRACE_RAYS_ARGS_OFFSET = 32;
-export const SSSR_INDIRECT_ARGS_BYTES = 48;
+/** Indirect dispatch offsets inside `ReflIndirectWork` (96 B = 6 × vec4u):
+ *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args. */
+export const REFL_CWBVH_ARGS_OFFSET = 0;
+export const REFL_SDF_ARGS_OFFSET = 16;
+export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 32;
+export const SSSR_TRACE_RAYS_ARGS_OFFSET = 48;
+export const REFL_SCATTER_ARGS_OFFSET = 64;
+export const REFL_WORLD_SHADE_ARGS_OFFSET = 80;
+export const SSSR_INDIRECT_ARGS_BYTES = 96;
 export const SSSR_MAX_DEPTH_MIPS = 7;
 export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
 struct SssrIndirectWork {
-  mirror_args: vec4u,
+  cwbvh_args: vec4u,
+  sdf_args: vec4u,
   denoise_args: vec4u,
   trace_args: vec4u,
+  scatter_args: vec4u,
+  world_shade_args: vec4u,
+}
+`;
+
+export interface HybridReflectionsSecondaryLayout {
+  readonly maxSecondaryTiles: number;
+  readonly mapOffsetWords: number;
+  readonly poolOffsetWords: number;
+  readonly skyOffsetWords: number;
+  readonly totalBytes: number;
+}
+
+/** Computes exact packed layout of `refl_secondary_base: array<u32>`:
+ *  - `[0..3]`: header `(work_w, work_h, tiles_x, max_sec_tiles)`
+ *  - `[4..4+tiles-1]`: `secondary_tile_map[tile_idx]` (`0xffffffffu` when absent, else `0..maxSecTiles-1`)
+ *  - `[poolOffsetWords .. skyOffsetWords-1]`: sparse dual-sharp base radiance pool (`64 px/tile × 2 u32/px` f16x4)
+ *  - `[skyOffsetWords .. end]`: 4-px packed `u8` `sky_frac` per work pixel (`term_env_spec` vs `term_gi_spec` split). */
+export function planHybridReflectionsSecondaryLayout(
+  tiles: number,
+  workWidth: number,
+  workHeight: number
+): HybridReflectionsSecondaryLayout {
+  const safeTiles = Math.max(1, tiles);
+  const maxSecondaryTiles = Math.min(Math.max(32, Math.ceil(safeTiles / 12)), safeTiles);
+  const mapOffsetWords = 4;
+  const poolOffsetWords = mapOffsetWords + safeTiles;
+  const skyOffsetWords = poolOffsetWords + maxSecondaryTiles * 128;
+  const skyRowWords = Math.max(1, Math.ceil(Math.max(1, workWidth) / 4));
+  const skyWords = Math.max(1, skyRowWords * Math.max(1, workHeight));
+  const totalBytes = (skyOffsetWords + skyWords) * 4;
+  return Object.freeze({
+    maxSecondaryTiles,
+    mapOffsetWords,
+    poolOffsetWords,
+    skyOffsetWords,
+    totalBytes
+  });
+}
+
+export const REFL_SECONDARY_POOL_WGSL = /* wgsl */ `
+fn refl_secondary_read_base(
+  buf: ptr<storage, array<u32>, read>,
+  work_coord: vec2u
+) -> vec4f {
+  let work_w = (*buf)[0];
+  let work_h = (*buf)[1];
+  let tiles_x = (*buf)[2];
+  let max_sec = (*buf)[3];
+  if (work_w == 0u || work_h == 0u || max_sec == 0u) {
+    return vec4f(0.0);
+  }
+  let c = min(work_coord, vec2u(work_w - 1u, work_h - 1u));
+  let tile_xy = c >> vec2u(3u);
+  let tile_idx = tile_xy.y * tiles_x + tile_xy.x;
+  let tiles_y = (work_h + 7u) >> 3u;
+  let tiles_total = tiles_x * tiles_y;
+  let slot = (*buf)[4u + tile_idx];
+  if (slot >= max_sec) {
+    return vec4f(0.0);
+  }
+  let local_idx = (c.y & 7u) * 8u + (c.x & 7u);
+  let base_word = 4u + tiles_total + slot * 128u + local_idx * 2u;
+  let rg = unpack2x16float((*buf)[base_word]);
+  let ba = unpack2x16float((*buf)[base_word + 1u]);
+  return vec4f(rg.x, rg.y, ba.x, ba.y);
+}
+
+fn refl_secondary_read_sky_frac(
+  buf: ptr<storage, array<u32>, read>,
+  work_coord: vec2u
+) -> f32 {
+  let work_w = (*buf)[0];
+  let work_h = (*buf)[1];
+  let tiles_x = (*buf)[2];
+  let max_sec = (*buf)[3];
+  if (work_w == 0u || work_h == 0u) {
+    return 0.0;
+  }
+  let c = min(work_coord, vec2u(work_w - 1u, work_h - 1u));
+  let tiles_y = (work_h + 7u) >> 3u;
+  let tiles_total = max(tiles_x * tiles_y, 1u);
+  let sky_offset = 4u + tiles_total + max_sec * 128u;
+  let sky_row_words = (work_w + 3u) >> 2u;
+  let packed = (*buf)[sky_offset + c.y * sky_row_words + (c.x >> 2u)];
+  let shift = (c.x & 3u) * 8u;
+  return f32((packed >> shift) & 0xffu) * (1.0 / 255.0);
 }
 `;
 
@@ -154,6 +261,8 @@ export interface SssrCapacity {
   readonly tilesY: number;
   readonly tiles: number;
   readonly mirrorQueueCapacity: number;
+  readonly rayQueueCapacity: number;
+  readonly secondaryLayout: HybridReflectionsSecondaryLayout;
   readonly mipCount: number;
   readonly depthBytes: number;
   readonly receiverBytes: number;
@@ -161,6 +270,13 @@ export interface SssrCapacity {
   readonly activeBytes: number;
   readonly ownedBytes: number;
 }
+
+export type HybridReflectionsProfile = SssrProfile;
+export type HybridReflectionsLobeCount = SssrLobeCount;
+export type HybridReflectionsDiagnosticMode = SssrDiagnosticMode;
+export type HybridReflectionsSignalCaptureMode = SssrSignalCaptureMode;
+export type HybridReflectionsMemorySettings = SssrMemorySettings;
+export type HybridReflectionsCapacity = SssrCapacity;
 
 export function planSssrCapacity(
   width: number,
@@ -202,13 +318,18 @@ export function planSssrCapacity(
   const tilesX = Math.ceil(workWidth / 8);
   const tilesY = Math.ceil(workHeight / 8);
   const tiles = tilesX * tilesY;
-  const mirrorQueueCapacity = sssrMirrorQueueCapacity(tiles);
-  const mirrorQueueBytes = mirrorQueueCapacity * SSSR_MIRROR_ITEM_BYTES;
+  const secondaryLayout = planHybridReflectionsSecondaryLayout(tiles, workWidth, workHeight);
+  const rayQueueCapacity = Math.max(1, workPixels + secondaryLayout.maxSecondaryTiles * 64);
+  const mirrorQueueCapacity = rayQueueCapacity;
+  const rayQueueBytes = rayQueueCapacity * (4 + REFL_HIT_RECORD_BYTES + 4);
   if (
     !Number.isSafeInteger(pixels) ||
     pixels > 0xffffffff ||
-    Math.max(workPixels * SSSR_WORK_SURFACE_BYTES, mirrorQueueBytes) >
-      Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
+    Math.max(
+      workPixels * SSSR_WORK_SURFACE_BYTES,
+      rayQueueCapacity * REFL_HIT_RECORD_BYTES,
+      secondaryLayout.totalBytes
+    ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
   ) {
     throw new RangeError("SSSR work surface exceeds storage binding capacity");
   }
@@ -216,7 +337,7 @@ export function planSssrCapacity(
   if (
     Math.ceil(width / 8) > groupLimit ||
     Math.ceil(height / 8) > groupLimit ||
-    Math.ceil(workPixels / 64) > groupLimit * groupLimit ||
+    Math.ceil(rayQueueCapacity / 64) > groupLimit * groupLimit ||
     groupLimit < 16
   ) {
     throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
@@ -225,7 +346,7 @@ export function planSssrCapacity(
     limits.maxStorageTexturesPerShaderStage < 4 ||
     limits.maxStorageBuffersPerShaderStage < 8 ||
     limits.maxSampledTexturesPerShaderStage < 12 ||
-    limits.maxComputeWorkgroupStorageSize < 2560 ||
+    limits.maxComputeWorkgroupStorageSize < 3584 ||
     limits.maxComputeInvocationsPerWorkgroup < 64 ||
     limits.maxComputeWorkgroupSizeX < 64 ||
     limits.maxComputeWorkgroupSizeY < 8 ||
@@ -233,19 +354,24 @@ export function planSssrCapacity(
     limits.maxTextureDimension2D < 128
   ) {
     throw new RangeError(
-      "Unified Reflections require four storage textures, eight storage buffers, twelve sampled textures and 2560 B shared memory"
+      "Unified Reflections require four storage textures, eight storage buffers, twelve sampled textures and 3584 B shared memory"
     );
   }
   const mipCount = Math.min(SSSR_MAX_DEPTH_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
-  // Wave 3 + V2-W3 single-lobe half-res footprint:
-  //   - 2 x history_radiance (rgba16float 8 B) + 2 x history_statistics (rgba16float 8 B) = 32 B/workPx
-  //   - raw (rgba16float 8 B) + ray_length (r16float 2 B) = 10 B/workPx
-  //   - 2 x work_surface (16 B) + compacted trace_queue (4 B) = 36 B/workPx
-  //   Total: 78 B/workPx (~39.8 MiB @ 1080p half-res < 42 MiB ceiling).
+  // Card H/M7 HybridReflectionsRuntime decoupled 64-bin + R9/R4 + sparse dual-sharp clearcoat footprint:
+  //   - 2 x history_radiance (rgba16float 8 B) = 16 B/workPx
+  //   - 2 x history_statistics (rgba8unorm 4 B: sqrt(var), count/64, m1, sky_frac) = 8 B/workPx
+  //   - 2 x work_surface (16 B) = 32 B/workPx
+  //   - raw (rgba16float 8 B) + virtual_motion R9/R4 (rgba16float 8 B) = 16 B/workPx
+  //   - ray_sort_aux (4 B: bin/hit_t + f16 kappa) + hit_inst_sky (4 B: 24b inst + 8b sky) = 8 B/workPx
+  //   - sorted_rays (4 B) + hit_records (8 B) + world_miss_queue (4 B) = 16 B * rayQueueCapacity
+  //   - secondary dual-sharp base pool + packed sky_frac (`secondaryLayout.totalBytes`)
+  //   Total: ~49.8 MiB @ 1.0x 1080p half-res / ~22.4 MiB @ 0.67x half-res (strictly 0 B when off).
   const ownedBytes =
-    78 * workPixels +
-    4 * tiles +
-    mirrorQueueBytes +
+    80 * workPixels +
+    rayQueueBytes +
+    secondaryLayout.totalBytes +
+    Math.max(1, tiles) * 4 +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
     SSSR_COUNT_BYTES +
@@ -268,11 +394,16 @@ export function planSssrCapacity(
     tilesY,
     tiles,
     mirrorQueueCapacity,
+    rayQueueCapacity,
+    secondaryLayout,
     mipCount,
     depthBytes: 0,
     receiverBytes: 0,
-    rayBytes: mirrorQueueBytes,
+    rayBytes: rayQueueBytes,
     activeBytes,
     ownedBytes
   });
 }
+
+export const planHybridReflectionsCapacity = planSssrCapacity;
+export const resolveHybridReflectionsMemorySettings = resolveSssrMemorySettings;

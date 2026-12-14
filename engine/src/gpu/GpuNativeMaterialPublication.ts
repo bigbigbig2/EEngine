@@ -50,6 +50,11 @@ export interface NativeMaterialPublicationSource {
   }>;
   /** Card H2 SW-OMM: optional sparse-indexed N=3 opacity micromap for alpha-masked foliage (`0 B` when absent). */
   readonly opacityMicromap?: SparseOpacityMicromapN3;
+  /** Card H/M7: lightweight linear surface albedo & HDR emissive summary for off-screen dynamic CWBVH-8 hits. */
+  readonly surfaceSummary?: Readonly<{
+    readonly albedo: readonly [number, number, number];
+    readonly emissive: readonly [number, number, number];
+  }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
   /** Scene-owned monotonic nonzero value revision, when available. */
@@ -819,8 +824,9 @@ export class GpuNativeMaterialPublication {
 
       const hasTransparentOptics = sources.some((s) => s.shadowOptics !== undefined);
       this.hasTransparentShadowOptics = hasTransparentOptics;
-      if (hasTransparentOptics || this.hasOmmWords) {
-        const opticsBytes = Math.max(32, directoryCount * 32);
+      const hasSurfaceSummary = sources.some((s) => s.surfaceSummary !== undefined);
+      if (hasTransparentOptics || this.hasOmmWords || hasSurfaceSummary) {
+        const opticsBytes = Math.max(48, directoryCount * 48);
         this.shadowOpticsBuffer = device.createBuffer({
           label: "Native/shadow optics & SW-OMM meta (GiCwbvh8ShadowOptics)",
           size: opticsBytes,
@@ -830,17 +836,49 @@ export class GpuNativeMaterialPublication {
         buffers.push(this.shadowOpticsBuffer);
         const optF32 = new Float32Array(this.shadowOpticsBuffer.getMappedRange());
         const optU32 = new Uint32Array(optF32.buffer);
+        const packUnorm8x4 = (r: number, g: number, b: number, a: number): number => {
+          const cr = Math.round(Math.min(Math.max(Number.isFinite(r) ? r : 0, 0), 1) * 255) & 0xff;
+          const cg = Math.round(Math.min(Math.max(Number.isFinite(g) ? g : 0, 0), 1) * 255) & 0xff;
+          const cb = Math.round(Math.min(Math.max(Number.isFinite(b) ? b : 0, 0), 1) * 255) & 0xff;
+          const ca = Math.round(Math.min(Math.max(Number.isFinite(a) ? a : 1, 0), 1) * 255) & 0xff;
+          return (cr | (cg << 8) | (cb << 16) | (ca << 24)) >>> 0;
+        };
+        const packRgb9e5 = (rIn: number, gIn: number, bIn: number): number => {
+          const r = Number.isFinite(rIn) && rIn > 0 ? Math.min(rIn, 65408) : 0;
+          const g = Number.isFinite(gIn) && gIn > 0 ? Math.min(gIn, 65408) : 0;
+          const b = Number.isFinite(bIn) && bIn > 0 ? Math.min(bIn, 65408) : 0;
+          const maxC = Math.max(r, g, b);
+          if (!(maxC > 1e-7)) {
+            return 0;
+          }
+          let expShared = Math.max(-16, Math.floor(Math.log2(maxC))) + 16;
+          let denom = Math.pow(2, expShared - 24);
+          let maxM = Math.floor(maxC / denom + 0.5);
+          if (maxM === 512) {
+            expShared += 1;
+            denom *= 2;
+          }
+          const e = Math.min(Math.max(expShared, 0), 31);
+          const rm = Math.min(511, Math.floor(r / denom + 0.5));
+          const gm = Math.min(511, Math.floor(g / denom + 0.5));
+          const bm = Math.min(511, Math.floor(b / denom + 0.5));
+          return ((rm & 0x1ff) | ((gm & 0x1ff) << 9) | ((bm & 0x1ff) << 18) | ((e & 0x1f) << 27)) >>> 0;
+        };
         // Default neutral optics (sigma_a = 0, ior = 1.5, minSlab = 0.01 m, ommWordOffset = 0xffffffff = none).
         for (let slot = 0; slot < directoryCount; slot++) {
-          const base = slot * 8;
+          const base = slot * 12;
           optF32[base + 3] = 1.5;
           optF32[base + 4] = 0.01;
           optU32[base + 5] = 0xffffffff;
           optU32[base + 6] = 0;
           optU32[base + 7] = 0;
+          optU32[base + 8] = 0xffcccccc;
+          optU32[base + 9] = 0;
+          optU32[base + 10] = 0;
+          optU32[base + 11] = 0;
         }
         for (const source of sources) {
-          const base = source.materialSlot * 8;
+          const base = source.materialSlot * 12;
           const opt = source.shadowOptics;
           if (opt) {
             optF32[base + 0] = Math.max(0, Number.isFinite(opt.sigmaA[0]) ? opt.sigmaA[0] : 0);
@@ -857,6 +895,11 @@ export class GpuNativeMaterialPublication {
               optU32[base + 5] = offset >>> 0;
               optU32[base + 6] = 0;
             }
+          }
+          const surf = source.surfaceSummary;
+          if (surf) {
+            optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], 1);
+            optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
           }
         }
         this.shadowOpticsBuffer.unmap();

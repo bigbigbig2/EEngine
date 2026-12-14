@@ -15,7 +15,7 @@ import {
 } from "../../gpu/ResourceAccounting.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
-import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
+import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { SSSR_WORK_SURFACE_BYTES } from "../reflections/SssrAbi.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
@@ -30,6 +30,7 @@ import {
   OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES,
   OPAQUE_DEFERRED_LOCAL_TERMS_BINDING,
+  OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
   OPAQUE_DEFERRED_VBAO_HALF_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
@@ -2355,7 +2356,14 @@ export class OpaqueDeferredLightingPass {
       texture(2, "depth"),
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
-      ...(reflections ? [texture(5, "unfilterable-float"), uniform(6), read(11)] : []),
+      ...(reflections
+        ? [
+            texture(5, "unfilterable-float"),
+            uniform(6),
+            read(11),
+            read(OPAQUE_DEFERRED_REFL_SECONDARY_BINDING)
+          ]
+        : []),
       texture(7, "unfilterable-float"),
       texture(8, "unfilterable-float"),
       texture(9, "uint"),
@@ -3419,6 +3427,10 @@ export class OpaqueDeferredLightingPass {
             buffer: refl.workSurface,
             size: refl.workWidth * refl.workHeight * SSSR_WORK_SURFACE_BYTES
           }
+        },
+        {
+          binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
+          resource: { buffer: refl.secondaryBase }
         }
       );
     }

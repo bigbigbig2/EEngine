@@ -98,6 +98,8 @@ function sunDirectionFromAngles(elevationDeg: number, azimuthDeg: number): [numb
   return [Math.sin(azim) * cosE, Math.sin(elev), Math.cos(azim) * cosE];
 }
 
+let specularRibbonSweep = false;
+
 function readDynamicState(): GiLabDynamicState {
   return {
     shutterOpen: Number(ui.value("shutter-open")),
@@ -107,7 +109,8 @@ function readDynamicState(): GiLabDynamicState {
     alcoveLightOrbit: ui.flag("alcove-light-orbit"),
     alcoveLightColor: (ui.value("alcove-light-color") as GiLabLightColor) || "warm",
     alcoveLightIntensity: Number(ui.value("alcove-light-intensity")),
-    emissivePanel: ui.flag("emissive-panel")
+    emissivePanel: ui.flag("emissive-panel"),
+    specularRibbonSweep
   };
 }
 
@@ -460,11 +463,17 @@ Object.assign(window, {
       ui.set("shutter-open", String(open));
       updateDynamic(simSeconds, readDynamicState());
     },
-    /** Diagnostics: toggle the animated scene content (skylight shutter, orbiting box/light) deterministically. */
-    setDynamics: (patch: { shutterAuto?: boolean; movingBox?: boolean; alcoveLightOrbit?: boolean }) => {
+    /** Diagnostics: toggle the animated scene content (skylight shutter, orbiting box/light, specular ribbon) deterministically. */
+    setDynamics: (patch: {
+      shutterAuto?: boolean;
+      movingBox?: boolean;
+      alcoveLightOrbit?: boolean;
+      specularRibbonSweep?: boolean;
+    }) => {
       if (patch.shutterAuto !== undefined) ui.set("shutter-auto", patch.shutterAuto);
       if (patch.movingBox !== undefined) ui.set("moving-box", patch.movingBox);
       if (patch.alcoveLightOrbit !== undefined) ui.set("alcove-light-orbit", patch.alcoveLightOrbit);
+      if (patch.specularRibbonSweep !== undefined) specularRibbonSweep = patch.specularRibbonSweep;
       updateDynamic(simSeconds, readDynamicState());
     },
     views: GI_LAB_VIEWS,

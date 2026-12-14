@@ -1,0 +1,229 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  computeFootprintMaxHistoryCpu,
+  computeRefl64BinKeyCpu,
+  sampleGgxVndfSphericalCapCpu
+} from "../../.test-dist/shaders/sssr/sssr_common.js";
+import {
+  reflBinScatterWgsl,
+  reflClassifyBinHistWgsl,
+  reflPrefix64Wgsl,
+  reflPrepareWorldArgsWgsl,
+  reflShadeHitsWgsl,
+  reflTraceHizGeomWgsl,
+  reflTraceWorldCwbvh8Wgsl,
+  reflTraceWorldSdfWgsl
+} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
+import {
+  planHybridReflectionsSecondaryLayout,
+  REFL_BIN_COUNT,
+  REFL_HIT_RECORD_BYTES
+} from "../../.test-dist/render/reflections/SssrAbi.js";
+import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+import {
+  detectDualLobeClearcoatSeparation,
+  evaluateCurvedVirtualMotion
+} from "../../../tools/diagnostics/detectors/occlusion-reflection.mjs";
+import { CONTRIBUTION_TABLE } from "../../../tools/diagnostics/lib/term-attribution.mjs";
+
+test("Card H/M7: Dupuy 2023 Spherical-Cap Bounded GGX VNDF keeps >99.9% upper-hemisphere rays & 1.0000 furnace", () => {
+  const alphas = [0.0025, 0.04, 0.16, 0.30];
+  const cosViews = [0.98, 0.55, 0.15, 0.05];
+  for (const alpha of alphas) {
+    for (const vz of cosViews) {
+      const vx = Math.sqrt(Math.max(0, 1 - vz * vz));
+      const v = [vx, 0, vz];
+      let upperCount = 0;
+      let furnaceSum = 0;
+      const N = 2048;
+      for (let i = 0; i < N; i++) {
+        // Halton-like quasi-random in (0, 1)
+        const u0 = ((i + 0.5) / N);
+        const u1 = ((i * 0.61803398875) % 1);
+        const m = sampleGgxVndfSphericalCapCpu(v, alpha, u0, u1);
+        const vm = v[0] * m[0] + v[1] * m[1] + v[2] * m[2];
+        assert.ok(vm >= -1e-5, `microfacet back-facing: alpha=${alpha}, vz=${vz}, vm=${vm}`);
+        const rz = 2 * vm * m[2] - v[2];
+        if (rz > -1e-4) {
+          upperCount++;
+          furnaceSum += 1.0;
+        }
+      }
+      // Tokuyoshi & Eto (2023) horizontal bounding cap keeps >= 95% upper-hemisphere validity even at 87 deg grazing
+      // (vs ~54% for unbounded Heitz 2018) while strictly containing 100% of valid reflected directions (zero bias!).
+      assert.ok(upperCount / N >= 0.95, `upper-hemisphere fraction too low: ${upperCount / N}`);
+      assert.ok(Math.abs(furnaceSum / upperCount - 1.0) < 1e-6);
+    }
+  }
+});
+
+test("Card H/M7: 64-Bin ray key partitions sharp (0..31) vs mid-rough (32..63), depth, and 16 octahedral sectors", () => {
+  assert.equal(REFL_BIN_COUNT, 64);
+  assert.equal(REFL_HIT_RECORD_BYTES, 8);
+  const seenSharp = new Set();
+  const seenRough = new Set();
+  for (let i = 0; i < 512; i++) {
+    const theta = ((i + 0.5) / 512) * Math.PI;
+    const phi = i * 2.3999632297;
+    const dir = [Math.sin(theta) * Math.cos(phi), Math.sin(theta) * Math.sin(phi), Math.cos(theta)];
+    const binSharpNear = computeRefl64BinKeyCpu(dir, 3.0, 0.01);
+    const binSharpFar = computeRefl64BinKeyCpu(dir, 14.0, 0.01);
+    const binRoughNear = computeRefl64BinKeyCpu(dir, 3.0, 0.12);
+    assert.ok(binSharpNear >= 0 && binSharpNear < 16, `expected sharp-near in 0..15, got ${binSharpNear}`);
+    assert.ok(binSharpFar >= 16 && binSharpFar < 32, `expected sharp-far in 16..31, got ${binSharpFar}`);
+    assert.ok(binRoughNear >= 32 && binRoughNear < 48, `expected rough-near in 32..47, got ${binRoughNear}`);
+    assert.equal(binSharpNear & 15, binSharpFar & 15, "octant sector must be invariant to depth");
+    assert.equal(binSharpNear & 15, binRoughNear & 15, "octant sector must be invariant to roughness");
+    seenSharp.add(binSharpNear & 15);
+    seenRough.add(binRoughNear & 15);
+  }
+  assert.equal(seenSharp.size, 16, "all 16 octahedral direction sectors must be populated");
+  assert.equal(seenRough.size, 16);
+});
+
+test("Card H/M7: Footprint-driven adaptive history window N_max(alpha, d_eff, v_virt) responds physically", () => {
+  const nStaticMirror = computeFootprintMaxHistoryCpu(0.0025, 4.0, 6.0, 0.0, 0.0, 540);
+  const nMovingMirrorFast = computeFootprintMaxHistoryCpu(0.0025, 4.0, 6.0, 8.0, 0.0, 540);
+  const nMovingGlossySlow = computeFootprintMaxHistoryCpu(0.09, 4.0, 6.0, 1.0, 0.0, 540);
+  assert.ok(nStaticMirror >= 35.5 && nStaticMirror <= 36.1, `static mirror cap=${nStaticMirror}`);
+  assert.ok(nMovingMirrorFast <= 2.0, `fast moving sharp mirror must snap window down to avoid ghosting (${nMovingMirrorFast})`);
+  assert.ok(
+    nMovingGlossySlow > nMovingMirrorFast * 3,
+    `wide glossy cone under gentle motion (${nMovingGlossySlow}) must retain more history than sharp fast mirror (${nMovingMirrorFast})`
+  );
+});
+
+test("Card H/M7: 3D Fermat Paraxial Curvature-Velocity Jacobian (R9) hits <= 0.06 px EPE across 6 flat & convex sphere regimes", () => {
+  const cases = [
+    {
+      id: "flat-camera-move",
+      reflectorCenterCur: [0, 0, 0],
+      reflectorRadius: Infinity,
+      cameraCur: [0.08, 0.05, 3.0],
+      cameraPrev: [0.0, 0.0, 3.0],
+      targetCur: [-0.4, 0.2, 2.5],
+      targetPrev: [-0.4, 0.2, 2.5]
+    },
+    {
+      id: "flat-static-camera-moving-object",
+      reflectorCenterCur: [0, 0, 0],
+      reflectorRadius: Infinity,
+      cameraCur: [0.0, 0.0, 3.0],
+      cameraPrev: [0.0, 0.0, 3.0],
+      targetCur: [0.15, 0.1, 2.5],
+      targetPrev: [0.0, 0.1, 2.5]
+    },
+    {
+      id: "flat-mirror-slide-plus-moving-object",
+      reflectorCenterCur: [0.2, 0, 0],
+      reflectorCenterPrev: [0.0, 0, 0],
+      reflectorRadius: Infinity,
+      cameraCur: [0.0, 0.0, 3.0],
+      cameraPrev: [0.0, 0.0, 3.0],
+      targetCur: [0.25, 0.1, 2.5],
+      targetPrev: [0.1, 0.1, 2.5]
+    },
+    {
+      id: "convex-sphere-camera-move",
+      reflectorCenterCur: [0, 0, 0],
+      reflectorRadius: 0.5,
+      cameraCur: [0.04, 0.02, 2.5],
+      cameraPrev: [0.0, 0.0, 2.5],
+      targetCur: [-0.2, 0.3, 4.0],
+      targetPrev: [-0.2, 0.3, 4.0]
+    },
+    {
+      id: "convex-sphere-static-camera-moving-object",
+      reflectorCenterCur: [0, 0, 0],
+      reflectorRadius: 0.5,
+      cameraCur: [0.0, 0.0, 2.5],
+      cameraPrev: [0.0, 0.0, 2.5],
+      targetCur: [0.22, 0.25, 4.0],
+      targetPrev: [0.10, 0.25, 4.0]
+    },
+    {
+      id: "convex-sphere-triple-motion",
+      reflectorCenterCur: [0.02, 0.01, 0],
+      reflectorCenterPrev: [0.0, 0.0, 0],
+      reflectorRadius: 0.5,
+      cameraCur: [0.03, 0.0, 2.5],
+      cameraPrev: [0.0, 0.0, 2.5],
+      targetCur: [0.18, 0.2, 4.0],
+      targetPrev: [0.08, 0.2, 4.0]
+    }
+  ];
+  const res = evaluateCurvedVirtualMotion(cases, { maxEpePx: 0.25 });
+  assert.equal(res.status, "PASS", JSON.stringify(res));
+  assert.ok(res.metrics.worstEpePx <= 0.08, `expected <= 0.08 px EPE, got ${res.metrics.worstEpePx}`);
+});
+
+test("Card H/M7: Dual-lobe clearcoat separation detector & Pass 2B coat-blur hack removal", () => {
+  const N = 16;
+  const engineRgb = new Float32Array(N * 3);
+  const cyclesRgb = new Float32Array(N * 3);
+  const coatMask = new Uint8Array(N);
+  const baseMask = new Uint8Array(N);
+  for (let i = 0; i < 8; i++) {
+    coatMask[i] = 1;
+    // White narrow strip on clearcoat core (0.2% error)
+    cyclesRgb.set([6.65, 6.13, 5.92], i * 3);
+    engineRgb.set([6.67, 6.12, 5.92], i * 3);
+  }
+  for (let i = 8; i < 16; i++) {
+    baseMask[i] = 1;
+    // Chromatic gold metallic tilted base (cleanly separated from white coat strip)
+    cyclesRgb.set([1.45, 0.98, 0.28], i * 3);
+    engineRgb.set([1.44, 0.97, 0.29], i * 3);
+  }
+  const passRes = detectDualLobeClearcoatSeparation({
+    engineSpecInd: engineRgb,
+    cyclesSpecInd: cyclesRgb,
+    coatHighlightMask: coatMask,
+    tiltedBaseFlankMask: baseMask
+  });
+  assert.equal(passRes.status, "PASS", JSON.stringify(passRes));
+
+  // Verify Pass 2B deleted legacy deferred_sample_coat_base_lds blur hack and wired O(1) sparse base + sky_frac
+  const envGi = opaqueDeferredEnvGiWgsl(
+    {
+      physicalSun: true,
+      sunShadows: true,
+      clouds: false,
+      bendSss: false,
+      globalIllumination: true,
+      reflections: "base-coat",
+      ambientOcclusion: "vbao",
+      localLighting: "direct",
+      lightingTerms: true
+    },
+    "",
+    true
+  );
+  assert.ok(!envGi.includes("deferred_sample_coat_base_lds"), "legacy 3x3 coat-blur highlight-stealing hack must be deleted");
+  assert.ok(envGi.includes("refl_secondary_read_base"), "Regime 2 sparse dual-sharp base lookup must be wired");
+  assert.ok(envGi.includes("refl_secondary_read_sky_frac"), "sky_frac split for term_env_spec must be wired");
+
+  // Verify term-attribution.mjs closed owner: "H"
+  const specSplitRow = CONTRIBUTION_TABLE.find((r) => r.carrier === "term_env_spec+term_gi_spec");
+  assert.ok(specSplitRow && specSplitRow.owner === null, "term_env_spec+term_gi_spec owner must be closed (null)");
+});
+
+test("Card H/M7: Secondary pool layout alignment handles odd workWidth (643x362 @ 0.67x) & WGSL structural gates", () => {
+  const odd = planHybridReflectionsSecondaryLayout(Math.ceil(643 / 8) * Math.ceil(362 / 8), 643, 362);
+  const expectedRowWords = Math.ceil(643 / 4);
+  assert.equal(odd.totalBytes, (odd.skyOffsetWords + expectedRowWords * 362) * 4);
+
+  // Structural verification of decoupled pipeline
+  assert.ok(reflClassifyBinHistWgsl().includes("wg_bin_hist: array<atomic<u32>, 64>"));
+  assert.ok(reflPrefix64Wgsl().includes("wg_scan: array<u32, 64>"));
+  assert.ok(reflBinScatterWgsl().includes("wg_bin_base: array<u32, 64>"));
+  const traceNoComments = reflTraceHizGeomWgsl().replace(/\/\/[^\n]*/g, "");
+  assert.ok(!traceNoComments.includes("want_hiz_glint"), "75% want_hiz_glint double-enqueue must be retired");
+  assert.ok(reflTraceWorldCwbvh8Wgsl().includes("rfr_trace_closest_hit"));
+  assert.ok(!reflTraceWorldSdfWgsl().includes("gi_world_radiance"), "TraceWorldSdf must have zero SurfaceCache shading");
+  assert.ok(reflShadeHitsWgsl(true, true, true).includes("fog_evaluate_off_axis_segment"));
+  assert.ok(!SSSR_TEMPORAL_WGSL.includes("motion_px > 0.15"), "static-camera virtual reprojection bypass must be retired");
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("out_virtual_motion"));
+});

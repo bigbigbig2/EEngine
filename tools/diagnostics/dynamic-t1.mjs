@@ -24,11 +24,12 @@ import { combine, exitCodeFor } from "./verdict.mjs";
 
 const CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
-const OFF = { shutterAuto: false, movingBox: false, alcoveLightOrbit: false };
+const OFF = { shutterAuto: false, movingBox: false, alcoveLightOrbit: false, specularRibbonSweep: false };
 const W709 = [0.2126, 0.7152, 0.0722];
 const EVENTS = Object.freeze({
   "rigid-body": { defaultPose: "t1-cornell", dynamics: { ...OFF, movingBox: true }, movedCheck: "bodyMovedEveryFrame" },
-  "moving-light": { defaultPose: "t1-alcove", dynamics: { ...OFF, alcoveLightOrbit: true }, movedCheck: "lightMovedEveryFrame" }
+  "moving-light": { defaultPose: "t1-alcove", dynamics: { ...OFF, alcoveLightOrbit: true }, movedCheck: "lightMovedEveryFrame" },
+  "mirrored-object": { defaultPose: "t1-specular-floor", dynamics: { ...OFF, specularRibbonSweep: true }, movedCheck: "bodyMovedEveryFrame" }
 });
 const args = (() => {
   const o = { event: "rigid-body", pose: null, motionFrames: 5, samples: 128, out: null };

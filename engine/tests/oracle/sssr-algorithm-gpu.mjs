@@ -1,4 +1,4 @@
-import { SssrRuntime } from "../../.test-dist/render/reflections/SssrRuntime.js";
+import { HybridReflectionsRuntime } from "../../.test-dist/render/reflections/HybridReflectionsRuntime.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings
@@ -105,7 +105,7 @@ function packUnorm8x4(r, g, b, a) {
 export async function runSssrAlgorithmGpuOracle(device) {
   const errors = [];
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
-  const runtime = await SssrRuntime.create(device);
+  const runtime = await HybridReflectionsRuntime.create(device);
   const resources = [];
   const results = [];
 
@@ -151,10 +151,17 @@ export async function runSssrAlgorithmGpuOracle(device) {
       staging.unmap();
       const view = new DataView(copy);
       const half = tex.format.endsWith("16float");
+      const unorm8 = tex.format === "rgba8unorm";
       const out = [];
       for (let y = 0; y < tex.height; y++) {
-        for (let x = 0; x < tex.width * bpp; x += half ? 2 : 4) {
-          out.push(half ? decodeFloat16(view.getUint16(y * pitch + x, true)) : view.getFloat32(y * pitch + x, true));
+        if (unorm8) {
+          for (let x = 0; x < tex.width * 4; x++) {
+            out.push(view.getUint8(y * pitch + x) / 255);
+          }
+        } else {
+          for (let x = 0; x < tex.width * bpp; x += half ? 2 : 4) {
+            out.push(half ? decodeFloat16(view.getUint16(y * pitch + x, true)) : view.getFloat32(y * pitch + x, true));
+          }
         }
       }
       return out;
@@ -446,23 +453,29 @@ export async function runSssrAlgorithmGpuOracle(device) {
       const getSurfaces = await readBuffer(encoder, resolved.workSurface, frame.capacity.workPixels * SSSR_WORK_SURFACE_BYTES);
       const getRadiances = readTexture(encoder, resolved.radiance);
       const getStats = readTexture(encoder, frame.statistics);
-      const getRayLen = readTexture(encoder, frame.rayLength);
+      const getVmotion = readTexture(encoder, frame.virtualMotion);
       device.queue.submit([encoder.finish()]);
       const done = device.queue.onSubmittedWorkDone();
       runtime.commit(done);
       await done;
 
-      check(passLabels.length === 2, `expected strictly 2 compute passes, got ${passLabels.length}: ${passLabels.join(", ")}`);
-      check(passLabels[0] === "Refl/Trace" && passLabels[1] === "Refl/Denoise", `unexpected pass labels: ${passLabels.join(", ")}`);
+      check(passLabels.length === 4, `expected strictly 4 decoupled compute passes, got ${passLabels.length}: ${passLabels.join(", ")}`);
+      check(
+        passLabels[0] === "Refl/ClassifyBinSort" &&
+          passLabels[1] === "Refl/TraceGeometry" &&
+          passLabels[2] === "Refl/ShadeHits" &&
+          passLabels[3] === "Refl/Denoise",
+        `unexpected pass labels: ${passLabels.join(", ")}`
+      );
 
       const counts = new Uint32Array(await getCounts());
       const args = new Uint32Array(await getArgs());
       const surfU32 = new Uint32Array(await getSurfaces());
       const rad = await getRadiances();
       const stats = await getStats();
-      const rayLen = await getRayLen();
+      const vmotion = await getVmotion();
 
-      check(counts[0] > 0 && args[7] === counts[0], `expected active tiles > 0, counts=${counts[0]}, args=${args[7]}`);
+      check(counts[0] > 0 && args[11] === counts[0], `expected active tiles > 0, counts=${counts[0]}, args[11]=${args[11]}`);
       let baseEligible = 0;
       let coatSelected = 0;
       let skippedRough = 0;
@@ -483,14 +496,15 @@ export async function runSssrAlgorithmGpuOracle(device) {
           const r = rad[idx * 4];
           const a = rad[idx * 4 + 3];
           check(Number.isFinite(r) && Number.isFinite(a), "non-finite reflection radiance");
-          if (wy >= 16 && r > 1.0 && a > 0.5 && rayLen[idx] > 0) brightHits++;
+          check(Number.isFinite(vmotion[idx * 4 + 2]), "non-finite R9 virtualMotion dominance");
+          if (wy >= 16 && r > 1.0 && a > 0.5) brightHits++;
           if (r > maxR) maxR = r;
         }
       }
       check(skippedRough === 16 * 32, `rough top half must be skipped (${skippedRough})`);
       check(baseEligible > 100 && coatSelected > 100, `expected both base (${baseEligible}) and coat-priority (${coatSelected}) work pixels`);
       check(brightHits > 0 && maxR > 1.5, `expected HiZ screen hit on bright upper target (brightHits=${brightHits}, maxR=${maxR})`);
-      results.push({ test: "mrt-single-lobe-hiz-hit", passLabels, activeTiles: counts[0], mirrorMisses: counts[1], baseEligible, coatSelected, brightHits, maxR: +maxR.toFixed(3), statCount: +stats[(20 * 32 + 10) * 4 + 1].toFixed(2) });
+      results.push({ test: "mrt-single-lobe-hiz-hit", passLabels, activeTiles: counts[0], mirrorMisses: counts[1], baseEligible, coatSelected, brightHits, maxR: +maxR.toFixed(3), statCount: +(stats[(20 * 32 + 10) * 4 + 1] * 64).toFixed(2) });
 
       // 2. Warm temporal accumulation + exposure ratio scaling (1 -> 4)
       const warmFixture = buildSceneFixture({
@@ -524,7 +538,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
       for (let i = 16 * 32; i < 32 * 32; i++) {
         check(Number.isFinite(rad2[i * 4]), "non-finite warm radiance");
         if (rad2[i * 4] > maxR2) maxR2 = rad2[i * 4];
-        if (stat2[i * 4 + 1] > maxSampleCount) maxSampleCount = stat2[i * 4 + 1];
+        if (stat2[i * 4 + 1] * 64 > maxSampleCount) maxSampleCount = stat2[i * 4 + 1] * 64;
       }
       check(maxSampleCount > 1.5, `temporal accumulation sample count did not grow (${maxSampleCount})`);
       check(maxR2 > maxR * 2.5, `exposure 4x scaling did not propagate (${maxR} -> ${maxR2})`);

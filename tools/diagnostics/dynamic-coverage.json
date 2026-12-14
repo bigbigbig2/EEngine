@@ -290,12 +290,18 @@
     },
     {
       "event": "mirrored-object-move",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "t1-specular-floor",
+          "tool": "tools/diagnostics/dynamic-t1.mjs"
+        }
+      ],
+      "truth": "T1-sequence",
       "need": "T1-sequence",
       "owner": "H",
-      "status": "UNCOVERED",
-      "gap": "fixed camera, reflected object moves"
+      "status": "PASS",
+      "evidence": "Card H/M7 (RTX 2060 SUPER, .local/validation/card-h-m7-mirrored-object-t1.json): fixed-camera moving overhead specular ribbon (t1-specular-floor, specularRibbonSweep) 5 consecutive 60 FPS frames + pre/rec0/rec30 vs per-frame Cycles 128 spp; complete PASS, geometry+lights SHA-256 identityAligned PASS, oneFrameOffsetCaught PASS, bodyMovedEveryFrame PASS, parkedFramesShareReference PASS, videoScored PASS (videoJod=3.952, staticSampleJodMean=6.392, flipMean=0.3213); off-screen dynamic CWBVH-8 hits carry exact R6G6B6E5 HDR emissive / R6G6B6 albedo via 48 B GiCwbvh8ShadowOptics.surfaceMeta (0 B extra reflection VRAM) and card-h-m7-hybrid-reflections R9 static-camera moving-object virtual motion PASS (maxVirtMotionPx=8.083, maxDom=0.938, leftPeakR=7.77 -> leftDisoccludedR=0.065, rightArrivedR=7.756)."
     },
     {
       "event": "wpo",

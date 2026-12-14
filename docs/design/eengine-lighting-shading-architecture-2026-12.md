@@ -39,7 +39,7 @@ verifies:
     - engine/src/shaders/vsm/vsm_local_allocate.ts
     - engine/src/shaders/vsm/vsm_allocate_pages.ts
     - engine/src/render/temporal/NativeTaaRuntime.ts
-    - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/render/reflections/HybridReflectionsRuntime.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
     - tools/diagnostics/component-ledger.mjs
     - tools/diagnostics/component-ledger.py

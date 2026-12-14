@@ -1826,6 +1826,17 @@ entry: "runPineMaterialGpu",
       "Card I/M6 hard gate: W2 LightShafts retirement (0 B under Froxel), W3 sealed indoor Froxel GI/SDF coupling (0 outdoor sky leak + wall-blocked local light), arbitrary-triangle-mesh SolidGlass dual-interface refraction + Beer-Lambert (0 B off), arbitrary-triangle-mesh refractive caustics (0 B off), and capture-only term_media/term_transmission."
   }),
   Object.freeze({
+    name: "card-h-m7-hybrid-reflections",
+    file: "engine/tests/oracle/card-h-m7-hybrid-reflections-gpu.mjs",
+    entry: "runCardHM7HybridReflectionsGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 240000,
+    description:
+      "Card H/M7 hard gate: 4-scope decoupled HybridReflectionsRuntime (64-Bin ClassifyBinSort -> TraceGeometry HiZ/CWBVH-8/SDF -> ShadeHits -> Denoise), Split-Regime Dual-Lobe Clearcoat (broad base octFiltered + sparse dual-sharp secondary base), static-camera moving reflected object R9 virtual motion & zero ghosting, convex chrome sphere off-screen CWBVH-8 reflection, and 0 Pass / 0 B off-state."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

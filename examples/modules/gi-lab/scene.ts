@@ -60,6 +60,7 @@ export interface GiLabDynamicState {
   alcoveLightColor: GiLabLightColor;
   alcoveLightIntensity: number;
   emissivePanel: boolean;
+  specularRibbonSweep?: boolean;
 }
 
 function makeMaterial(
@@ -419,6 +420,13 @@ export function createGiLabScene() {
       if (state.emissivePanel) emissivePanelMat.emissive_factor.set(4.5, 2.2, 0.6, 1);
       else emissivePanelMat.emissive_factor.set(0, 0, 0, 1);
     }
+
+    // 5) Moving overhead emissive ribbon in Zone D Specular Wing (Card H/M7 mirrored-object-move T1):
+    // Sweeps above the r=0.05 mirror floor lane AND convex chrome spheres when enabled; stays at
+    // its exact authored [-8.5, 4.34, -0.8] position when false (zero static pose mutation).
+    const ribbonZ = state.specularRibbonSweep ? -0.8 + Math.sin(seconds * 3.5) * 2.2 : -0.8;
+    specStrip.position.set(-8.5, 4.34, ribbonZ);
+    specStrip.updateMatrices();
   }
 
   return {

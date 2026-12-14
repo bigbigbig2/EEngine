@@ -123,3 +123,21 @@ verifies:
 
 未做：`V2-W4B`（材质生态扩展、GPU 蒙皮）未开卡；1650 Ti 跨卡实测留待第二设备在 **J** 补齐。
 
+## 7. Card H/M7 `HybridReflectionsRuntime`（64-Bin 解耦追踪/着色 + `R9` 曲率速度虚像 + SHaRC 冷启动/LOD-0 消噪）实测账（RTX 2060 SUPER `8 GiB`，解锁 `1920–1935 MHz` Boost，2026-12-14）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`，`1920 MHz` 正常 Boost，未锁频）、1920×1080、严格串行单 GPU；退役旧 `SssrRuntime`（2-Pass 巨核），一次切换为 4-Scope 解耦 `HybridReflectionsRuntime`（Scope `388 ClassifyBinSort` 64-Bin `(rough, depth, 16-octant)` + `2×2` LDS 曲率 $\kappa$ + 双瓣清漆 Regime 1/2 分治 → Scope `184 TraceGeometry` `Hi-Z` / 紧缩 `Merged-CWBVH-8` (`r < 0.25`) / `World SDF` (`0.25 <= r < 0.55`) → Scope `389 ShadeHits` 互斥分派 `ShadeScreen` (`70 VGPR / 43.5 KB`) + 紧缩 `ShadeWorld` (`0` 空转屏幕线程，`48 B GiCwbvh8ShadowOptics.surfaceMeta` 屏外动态自发光/漫射着色，`r < 0.14` 尖锐镜面 4-tap 只读共面 `E_ind` 环消噪）→ Scope `185 Denoise` 12×12 LDS 兼容引导时空降噪 + `R9` Fermat-Jacobian 虚像运动 `v_virt, w_dom` 与 `R4` 反应度输出，关态严格 `0 Pass / 0 B`）；同步修复 `GiSurfaceCache` Tier-1 样本计数冷启动让路（无偏向、不占 Tier 0，将 `hall` 天花零反弹单元由 `44.3% → 2.4%`）。原始收据：`.local/diagnostics/roofline-audit-20261214-{231458,231558,231652}/`、`.local/diagnostics/roofline-zero-tax-20261214-231800/`、`.local/diagnostics/compare-20261214-232558/`、`.local/diagnostics/pg-t3-white-furnace-20261214-232024/`、`.local/validation/a2-terms-20261214T232017.json`、`.local/validation/card-h-m7-mirrored-object-t1.json`。
+
+| 维度 / 机位 | Card I/M6 终态（`d32c6f00`） | **Card H/M7 终态（`1920 MHz` Boost）** | 备注与物理/Roofline 核验 |
+| --- | ---: | ---: | --- |
+| `pg-lighting-parity / hall,floor,atrium @ 1.0×` (`cmdP50`) | `16.89 · 17.16 · 17.22 ms` | **`16.58 · 16.80 · 16.63 ms`** | **三机位全线净胜 `-0.31 / -0.36 / -0.59 ms`**；`ShadeHits` `0.727 / 0.915 / 0.692 ms`（较合核前快 `1.6×–2.8×`），`cov = 1.00 / storm = 0` |
+| `pg-lighting-parity / hall,floor,atrium @ 0.67× TSR` (`cmdP50`) | `10.15 · 10.17 · 10.53 ms` | **`10.49 · 10.56 · 10.59 ms`** | `Refl` 全 4 作用域 `1.19–1.53 ms`，`cov = 1.00 / storm = 0` |
+| `1.0×` 运动长尾（`--motion`）& 关闭态 `zero-tax` | `hall 16.95 / P99 17.74 ms PASS` · `4/4` | **`hall 16.57 / P99 17.74 ms · floor 16.78 / P99 17.74 ms PASS`** · **`zero-tax 4/4 (0 Pass / 0 B)`** | `sssr` 关态严格 `0 Pass / 0 B`，双机位连续运动零尖峰 |
+| `terms-check` 多域闭环 & `pg-t3-white-furnace` | `3/3 PASS (<= 0.0346%) · pendingRows = 0` | **`3/3 PASS (<= 0.0339%) · pendingRows = 0`** · **`White Furnace PASS`** | `badPixels = 0`，4/4 负控触发 |
+| `HybridReflections` + `CWBVH-8` + `SHaRC` 实卡 GPU Oracle | — | **6/6 GPU Oracle 全 PASS** | `card-h-m7-hybrid-reflections` 4/4（`R9 maxVirtMotionPx = 8.083, maxDom = 0.938`，`leftPeakR 7.77 → 0.065`，Regime 1/2 双瓣清漆，凸面镀铬球 `CWBVH-8` 精确命中，关态零残留）、`sssr-algorithm` 4/4、`sssr-production` 7/7、`gi-surface-cache` 8/9（`sealedCheck = 9.0e-6`）、`card-h-m5-cwbvh8-vbao`（`302.3 / 290.5 kRays/ms`） |
+| `mirrored-object-move` 固定相机动态 T1 序列 | `UNCOVERED` | **`PASS`（6/6 项全绿）** | `t1-specular-floor` 移动顶部发光带 5 连续 60 FPS 帧 + `pre/rec0/rec30` vs Cycles 128 spp，`videoJod = 3.952 / staticJod = 6.392 / flip = 0.3213`，`dynamic-coverage.json` 翻绿 |
+| 8-seed OpenPBR 1.1 Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 8.0988` / 均 `FLIP 0.2224` | 均 **`JOD 8.2702 (+0.1714)`** / 均 **`FLIP 0.1362 (-38.8%!)`** | 6/6 机位 JOD 与 FLIP 全线跃升：`hall 7.940 (0.1296)`、`floor 8.134 (0.1363)`、`shafts 8.544 (0.1276)`、`corridor 8.311 (0.1335)`、`atrium 8.199 (0.1776)`、`glass 8.493 (0.1125 / <0.1 51.9%)`；目视镀铬球棋盘格黑块与移动高光条全消除 |
+| 全量修改核 RGA ISA（`gfx1100`） | — | **30/30 核 `0 B spill / 0 error`** | `refl_shade_screen 70 VGPR`、`refl_denoise 95 VGPR`、`refl_shade_world 122 VGPR / 0 B spill`、`gi_surface_cache_* 0 B spill`、`solid_glass 108 VGPR` |
+
+未做：`V2-W4B`（材质生态扩展、GPU 蒙皮）未开卡；1650 Ti 跨卡实测留待第二设备在 **J** 补齐；`R9/R4/R5` 接入 `NativeTaaRuntime` 与 60 FPS 连续样条视频/`G-SR1` 归下一串行卡 **I/TSR-b**。
+
+

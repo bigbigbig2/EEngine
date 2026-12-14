@@ -37,16 +37,16 @@ test("rule poses exist in their cases", () => {
 });
 
 test("selection: specific owners pick pose subsets, frame-core picks whole cases", () => {
-  const refl = selectCases(["engine/src/render/reflections/SssrRuntime.ts"], map);
+  const refl = selectCases(["engine/src/render/reflections/HybridReflectionsRuntime.ts"], map);
   assert.deepEqual(caseIds(refl), ["pg-seed-gi-lab"]);
   assert.ok(refl.cases[0].poses.includes("t1-specular"));
-  const mixed = selectCases(["engine/src/render/reflections/SssrRuntime.ts", "engine/src/render/pipeline/RendererCore.ts"], map);
+  const mixed = selectCases(["engine/src/render/reflections/HybridReflectionsRuntime.ts", "engine/src/render/pipeline/RendererCore.ts"], map);
   assert.equal(mixed.cases.find((c) => c.id === "pg-seed-gi-lab").poses, null, "a whole-case rule widens the subset");
   assert.deepEqual(caseIds(selectCases(["engine/src/render/vsm/VsmSettings.ts"], map)), ["pg-l3-sun-shadow-edge", "pg-seed-gi-lab"]);
 });
 
 test("negative control: an SSSR shader selects the same reflection poses as its runtime, not the generic shader fallback", () => {
-  const rt = selectCases(["engine/src/render/reflections/SssrRuntime.ts"], map);
+  const rt = selectCases(["engine/src/render/reflections/HybridReflectionsRuntime.ts"], map);
   const sh = selectCases(["engine/src/shaders/sssr/sssr_temporal.ts"], map);
   assert.deepEqual(sh.cases, rt.cases);
   assert.deepEqual(rulesFor("engine/src/shaders/sssr/sssr_temporal.ts", map).map((r) => r.id), ["reflections"]);
