@@ -113,7 +113,7 @@
       "need": "T1-sequence",
       "owner": "F",
       "status": "UNCOVERED",
-      "gap": "T1 sequence; shadow case already judged against T0 sun visibility"
+      "gap": "moving-camera T1 sequence (dynamic-t1.mjs supports fixed camera only; camera trajectories owed by I); shadow case already judged against T0 sun visibility"
     },
     {
       "event": "camera-static-pan-velocity",
@@ -161,12 +161,18 @@
     },
     {
       "event": "light-toggle",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "alcove",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "first-frame response vs T0/T1; B supplies the light set"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F1 + lightning-w6): SHaRC 2.0 80 B/cell symmetric 2-frame variance hysteresis + active queried dirty-debt drain + O(1) zero-light E_loc clear: offF0DropFrac=78.00% (offF0DirEloc=0), offF2=82.89%, offF4=87.61%; onF0RiseFrac=+18.87%, SHaRC 1st-hop E_loc sharcOnF0=56.36%, sharcOnF2=83.51%, sharcOnF4=99.34%; orbitMinBlock=0.33802 (0 black squares), clears0=clearsAfter=0; lightning-w6 f0 0.0090->0.3535, ghostDeltaF3/F15=0."
     },
     {
       "event": "moving-light",
@@ -177,56 +183,86 @@
           "note": "alcoveLightOrbit only as background dynamics"
         }
       ],
-      "truth": "none",
+      "truth": "T0",
       "need": "T1-sequence",
       "owner": "F",
       "status": "UNCOVERED",
-      "gap": "fixed camera, single light T1"
+      "gap": "fixed-camera single-light Cycles T1 sequence pending (T0 local VSM + orbiting light verified in Card F: card-f-dynamic-m3b F1/F2 PASS, local-vsm 8-light dynamic 0.6451 ms <= 1.40 ms, 4-in-1 alcoveLightOrbit 0 clears/0 NaN)"
     },
     {
       "event": "moving-point-light-pages",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "alcove",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "receiver track over page edges and corners"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F2 + local-vsm + vsm-local-invalidation): full 8-neighbor corner dilation + mip+1/mip3 smooth fallback + 1.25-texel Nyquist PCF floor; totalUmbraSamples=1607, umbraMean=0, worstUmbraLeak=0; local-vsm 8-light 1080p dynamicRebuildMs=0.6451 ms (<=1.40 ms), steadyMedianMs=0.2151 ms, cachedDirtyPages=0, idleAllocatedBytes=0."
     },
     {
       "event": "cube-face-offset",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "alcove",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "face/page footprint of offset world points"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F3 + local-vsm): adjacent-face border page pre-marking + cross-face re-selection + biased_world re-projection & page descriptor re-resolution across 90-deg cube seams; seamVisCount=6708, seamMean=0.9968 vs clearMean=0.9975 (seamDiff=0.0007), local-vsm seamDiffPct=0.0004%."
     },
     {
       "event": "low-poly-terminator",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "cornell",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "geometric vs shading normal on fixed geometry"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F4): removed backlit ndl<=0.005 return 1.0 white speckle bug and applied Estevez & Chiang 2019 smooth geometric horizon attenuation + curvature chord lift using geom_normal & shading_normal; backlitSphereCount=323, maxBacklitSphereVis=0.00000."
     },
     {
       "event": "dynamic-large-and-thin",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "shutter",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "mip0 OBB / World SDF / exact cluster at the same pose"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F5 + gi-sdf-trace): Plane-2 2-stage non-nested OBB filter -> mip0 Mesh SDF refinement (8-corner analytic trilinear gradient) at 0-frame exact transform; closed shutter t=1.91 (flags=8), open shutter ESCAPE (0 f0 ghost), static 4 cm thin wall t=1.98 (flags=16), revert.gi-local-obb-sdf-f5 misses all three; GiSurfaceCache <=15 storage buffers, 0 B spill."
     },
     {
       "event": "dark-pillar-white-edge",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "pillars",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "1–2 px foreground/background band"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F6): half-res GI closest-foreground 2x2 quad representative (88 VGPR, 0 added) + zero-matrix 3D point-to-plane bilateral upsample honoring NATIVE_GI_UNRESOLVED_SKY; 59.45x contrast silhouette edgeToInnerRatio=1.009 (edgeLeakFracOfBg=0.00016) strictly beats revert 1.015 (0.00026)."
     },
     {
       "event": "sun-weather-step",
@@ -250,7 +286,7 @@
       "need": "T1-sequence",
       "owner": "A3",
       "status": "PASS",
-      "evidence": "plan V2 §2.8: 5 consecutive 60 FPS frames + pre/recovery, per-frame Cycles 128 spp, geometry identity bound through scene.bin, one-frame offset caught 4/4, video JOD 7.08 (engine gap, owner F)"
+      "evidence": "plan V2 §2.8 + Card F rerun (RTX 2060 SUPER, .local/validation/card-f-dynamic-t1.json): 5 consecutive 60 FPS frames + pre/rec0/rec30, per-frame Cycles 128 spp, geometry identity bound through scene.bin, one-frame offset caught 4/4 (alignedRelErrMotionRoi < shiftedRelErrMotionRoi), rec0=0.24721 == pre=0.24726 (0 recovery ghost), videoJod=6.621, staticSampleJodMean=7.984."
     },
     {
       "event": "mirrored-object-move",
@@ -272,12 +308,18 @@
     },
     {
       "event": "thin-object-motion",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "thinwall",
+          "tool": "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs"
+        }
+      ],
+      "truth": "T0",
       "need": "T0",
       "owner": "F",
-      "status": "UNCOVERED",
-      "gap": "objects below 10 cm"
+      "status": "PASS",
+      "evidence": "Card F (RTX 2060 SUPER, card-f-dynamic-m3b F5): Plane-2 dynamic OBB + mip0 Mesh SDF 0-frame tracking of moving 4 cm (<10 cm) thin rod t=0.58->1.38 (flags=8), 0 static VOID pollution; revert.gi-local-obb-sdf-f5 misses thin rod."
     },
     {
       "event": "streaming",
@@ -300,7 +342,7 @@
       "need": "T1-sequence",
       "owner": "F",
       "status": "UNCOVERED",
-      "gap": "T1 sequence, first-frame response, worst segment; J re-checks"
+      "gap": "4-in-1 live capture verified in Card F (.local/validation/card-f-4in1-gi-lab.json: shutterAuto+movingBox+alcoveLightOrbit+dynamicCloudsLightning across 5 views, 0 GPU errors/0 clears/0 NaN/0 black blocks); moving-camera T1 Cycles sequence owed by I/TSR-b and J re-check"
     }
   ],
   "scenes": {

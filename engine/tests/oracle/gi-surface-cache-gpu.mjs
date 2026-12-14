@@ -271,6 +271,7 @@ export async function runGiSurfaceCacheGpu() {
         { binding: 3, resource: sdfRes.coarseAtlas.createView() },
         { binding: 4, resource: { buffer: sdfRes.window } },
         { binding: 7, resource: sdfRes.linearSampler },
+        { binding: 8, resource: { buffer: sdfRes.sdfBlob } },
       ],
     });
     const g1 = device.createBindGroup({

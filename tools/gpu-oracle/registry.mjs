@@ -108,6 +108,16 @@ const entries = [
     description: "Card C counterexample GPU oracle: C1 tombstone/claiming/128-bit identity across 4 lookup families, C4 65,536-overlap 17-deep stack + domain zero-dir + 6-layer MASK continuation, C5 MASK SDF + 257th occluder streaming + partial/empty/proxy flags, and C6 127/128/129 routes O(C) scatter + negative unresolved reason codes.",
   }),
   Object.freeze({
+    name: "card-f-dynamic-m3b",
+    file: "engine/tests/oracle/card-f-dynamic-m3b-gpu.mjs",
+    entry: "runCardFDynamicM3bGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 360000,
+    description: "Card F real-GPU T0/A-B oracle: F1 SHaRC 2.0 dual-window light-toggle & orbit, F2-F4 moving PointLight Local VSM pages/seams/low-poly terminator, F5 dynamic shutter & <10cm thin OBB/mip0 0-frame trace, and F6 dark-pillar 1-2px silhouette upsample.",
+  }),
+  Object.freeze({
     name: "gi-g2-prep-oracle",
     file: "engine/tests/oracle/gi-g2-prep-oracle-gpu.mjs",
     entry: "runGiG2PrepOracleGpu",

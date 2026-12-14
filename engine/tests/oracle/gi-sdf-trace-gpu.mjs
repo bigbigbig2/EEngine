@@ -166,6 +166,7 @@ export async function runGiSdfTraceGpu(device) {
     const hitBuffer = device.createBuffer({ label: "hits", size: hitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const readback = device.createBuffer({ label: "hits readback", size: hitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
 
+    const dummySdfBlob = device.createBuffer({ label: "dummy sdf blob", size: 16, usage: GPUBufferUsage.STORAGE });
     const module = device.createShaderModule({ label: "gi world trace", code: GI_WORLD_TRACE_BATCH_WGSL });
     const pipeline = await device.createComputePipelineAsync({ label: "gi world trace batch", layout: "auto",
       compute: { module, entryPoint: "gi_world_trace_batch" } });
@@ -178,6 +179,7 @@ export async function runGiSdfTraceGpu(device) {
       { binding: 5, resource: { buffer: rayBuffer } },
       { binding: 6, resource: { buffer: hitBuffer } },
       { binding: 7, resource: linearSampler },
+      { binding: 8, resource: { buffer: dummySdfBlob } },
     ] });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
@@ -193,7 +195,7 @@ export async function runGiSdfTraceGpu(device) {
     const words = new Uint32Array(mapped).slice();
     const floats = new Float32Array(words.buffer);
     readback.unmap();
-    rayBuffer.destroy(); hitBuffer.destroy(); readback.destroy();
+    rayBuffer.destroy(); hitBuffer.destroy(); readback.destroy(); dummySdfBlob.destroy();
     return { words, floats };
   };
 

@@ -587,6 +587,7 @@ export async function runGiG2PrepOracleGpu() {
             { binding: 3, resource: sdf.coarseAtlas.createView() },
             { binding: 4, resource: { buffer: sdf.window } },
             { binding: 7, resource: sdf.linearSampler },
+            { binding: 8, resource: { buffer: sdf.sdfBlob } },
           ],
         }));
         pass.setBindGroup(1, device.createBindGroup({

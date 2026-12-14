@@ -200,6 +200,7 @@ test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, 
         coarseAtlasView: {},
         window: dummyBuf,
         linearSampler: {},
+        sdfBlob: dummyBuf,
       },
     },
     surfaceCache: {

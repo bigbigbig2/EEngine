@@ -304,6 +304,7 @@ export async function runGiWorldStatsGpu() {
         { binding: 5, resource: { buffer: rb } },
         { binding: 6, resource: { buffer: hitBuf } },
         { binding: 7, resource: sdfRes.linearSampler },
+        { binding: 8, resource: { buffer: sdfRes.sdfBlob } },
       ],
     });
     const querySet = timestampAvailable ? device.createQuerySet({ type: "timestamp", count: 4 }) : null;

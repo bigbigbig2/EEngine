@@ -56,13 +56,13 @@ async function collectCoreShaders() {
   const shaders = [];
   const add = (name, category, wgsl, entryPoint = null) => {
     if (typeof wgsl === "string" && wgsl.includes("@compute")) {
-      shaders.push({ name, category, wgsl, entryPoint });
+      shaders.push({ name, category, wgsl, entry: entryPoint });
     }
   };
-  const safeAdd = async (name, category, fn) => {
+  const safeAdd = async (name, category, fn, entryPoint = null) => {
     try {
       const code = await fn();
-      add(name, category, code);
+      add(name, category, code, entryPoint);
     } catch (err) {
       shaders.push({ name, category, wgsl: null, extractError: String(err?.message || err) });
     }
@@ -176,8 +176,26 @@ async function collectCoreShaders() {
   const giSurf = await importEngineModule("shaders/gi/gi_surface_cache.js");
   const giQuery = await importEngineModule("shaders/gi/gi_scene_query.js");
   await safeAdd("gi_world_sdf_compose", "gi", () => giSdf.giWorldSdfComposeWgsl());
+  await safeAdd(
+    "gi_world_sdf_local_instances",
+    "gi",
+    () => giSdf.giWorldSdfLocalInstancesWgsl(),
+    "gi_world_sdf_build_local_instances"
+  );
   await safeAdd("gi_world_sdf_table_patch", "gi", () => giSdf.giWorldSdfTablePatchWgsl());
   await safeAdd("gi_surface_cache_owner", "gi", () => giSurf.giSurfaceCacheOwnerWgsl(true));
+  await safeAdd(
+    "gi_surface_cache_update_trace",
+    "gi",
+    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
+    "gi_surface_cache_update_trace"
+  );
+  await safeAdd(
+    "gi_surface_cache_apply",
+    "gi",
+    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
+    "gi_surface_cache_apply"
+  );
   await safeAdd("gi_scene_query", "gi", () => giQuery.giSceneQueryWgsl(false, false, 4));
   await safeAdd("gi_screen_probe_place", "gi", () => giProbe.giScreenProbePlaceWgsl());
   await safeAdd("gi_screen_probe_screen_trace", "gi", () => giProbe.giScreenProbeScreenTraceWgsl(false, 4));
@@ -189,10 +207,12 @@ async function collectCoreShaders() {
 
   // 6. VSM Shadows & BendSSS
   const vsmDemand = await importEngineModule("shaders/vsm/vsm_receiver_demand.js");
+  const vsmLocalDemand = await importEngineModule("shaders/vsm/vsm_local_demand.js");
   const vsmAlloc = await importEngineModule("shaders/vsm/vsm_allocate_pages.js");
   const vsmAdmit = await importEngineModule("shaders/vsm/vsm_admission.js");
   const bendMod = await importEngineModule("shaders/foliage/bend_sss.js");
   await safeAdd("vsm_receiver_demand", "shadows", () => vsmDemand.VSM_RECEIVER_DEMAND_WGSL);
+  await safeAdd("vsm_local_demand", "shadows", () => vsmLocalDemand.VSM_LOCAL_DEMAND_WGSL);
   await safeAdd("vsm_allocate_pages", "shadows", () => vsmAlloc.VSM_ALLOCATE_PAGES_WGSL);
   await safeAdd("vsm_admission", "shadows", () => vsmAdmit.VSM_ADMISSION_WGSL);
   await safeAdd("bend_sss_compute", "shadows", () => bendMod.bendSssComputeWgsl("r8unorm"));

@@ -886,8 +886,7 @@ async function checkC5MaskSdfAnd257CandidatesGpu(device) {
         entries: [
           { binding: 0, resource: { buffer: reqBuf } },
           { binding: 1, resource: { buffer: directory.directory } },
-          { binding: 2, resource: { buffer: directory.index } },
-          { binding: 3, resource: { buffer: directory.pages } },
+          { binding: 2, resource: { buffer: directory.blob } },
           { binding: 4, resource: { buffer: cands.top } },
           { binding: 5, resource: { buffer: cands.limits } },
           { binding: 6, resource: { buffer: cands.instances } },
@@ -950,6 +949,7 @@ async function checkC5MaskSdfAnd257CandidatesGpu(device) {
         { binding: 5, resource: { buffer: traceRays } },
         { binding: 6, resource: { buffer: traceHits } },
         { binding: 7, resource: sampler },
+        { binding: 8, resource: { buffer: directory.blob } },
       ],
     }));
     tp.dispatchWorkgroups(1);

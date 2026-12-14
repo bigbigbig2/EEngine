@@ -104,3 +104,29 @@ B0/B1 体积辐照场以及更早的屏幕 probe + 稠密 SDF 链（方案 S、W
     - **归因结论**：`EnvDirect` 与 Cycles 误差 `< 0.35%` 整帧占比，确认零天光-反弹正负抵消；剩余间接漫射与镜面欠账精准隔离在 `diffMultiBounce`（归 **F** 双窗重置 + **H/M5** `Merged-CWBVH-8` / `VBAO` 多跳比）与 `specMultiBounce`（归 **H/M7** `HybridReflectionsRuntime`）。
   - **显式挂账**：① 真 GPU 封闭腔体多跳白炉（`detectClosedCavityFurnace`）挂账 **V3 中期验收**必过门禁；② 上述 `GI/HalfResGi` `+0.39 ms` ADD 成本与窄亮条 `r=0.18..0.45` 光泽 RelRMSE 挂账 **H/M5 + H/M7** 统一重构清偿；③ GTX 1650 Ti 交叉收据归 **J**。
   - GPU Oracle：`gi-screen-probe`、`gi-surface-cache` 全绿（0 GPU 错）；点名单测 16 文件 **97/97** 全绿。
+
+## 5. V2 Card F 实机闭合账（2026-12-14，RTX 2060 SUPER 8 GiB，`renderScale = 1.0`）
+
+- **交付范围**：
+  - **F1（`SHaRC 2.0` 双窗 1 帧重置与确定性脏债排空）**：`GiSurfaceCache` 单格扩展至 **`80 B/cell`（`20.00 MiB`，较 Card C `72 B/cell` 增 `+2.00 MiB`）**，落实对称方差归一化 2 帧同号滞回双窗（`M_fast >= 4`、`3.0 σ`、`history <= 0.2`）、零灯态 $O(1)$ 解析清零 `E_loc = 0`、基于活跃查询脏债 `counters[19]/counters[11]` 的 Tier-0/Tier-1 优先排空（排空期间抑制干净单元 `needsWarmup` 抢占，消除 30+ 帧饥饿）、16 帧离散阶跃探针响应与 12 帧步进爆发（平滑公转不重置全局 `stationarySteps`）。
+  - **F2–F4（Local VSM 动态漏页、跨 cube 面接缝与低模终结线）**：英雄动灯 `2×2` 需求步幅 + `mip+1` 回退、全动帧 8 邻角扩张 + `mip 3` 兜底与 `1.25`-texel Nyquist PCF 下限；邻面边界预标页 + 跨 90° 面重选、`biased_world` 重投影与页描述符重查；删除 `ndl <= 0.005 -> return 1.0` 背面白点 Bug 并以 `geom_normal` + `shading_normal` 落实 Estevez & Chiang 2019 几何地平线衰减与曲率弦抬升。
+  - **F5（动态大物与 `< 10 cm` 薄件 0 帧近场追踪）**：Plane-2 每实例两阶段非嵌套 OBB 过滤 → `<= 2` 候选 `mip0` Mesh SDF 精化（砖内 8 角解析三线性梯度替代 4× 探针，解决三层嵌套导致 DXC 7–9 s 编译墙问题），按 0 帧精确姿态覆盖动态刚体与 `< 14 cm` 静/动薄件（`GiSurfaceCache <= 15 <= 16` storage 绑定，避免 `UNKNOWN` 丢射与静态 `VOID` 污染）；同步修复 `tools/diagnostics/browser/adapters.mjs:waitWorldSdfQuiet` 等待 `worldReady && screens > 0 && tilesComposed > 0`、`OpaqueDeferredLightingPass.prepare()` 预热 `localShadows: false` 变体。
+  - **F6（暗柱 1–2 px 白边）**：半分辨率 GI `2×2` 最近前景代表（`88 VGPR` 零增压）+ 零矩阵 3D 点到面双边上采样（4-tap + `6×6` LDS 回退，尊重 `NATIVE_GI_UNRESOLVED_SKY = 0.002`）。
+- **逐 Pass Roofline、ISA 与零税实机核算（RTX 2060 SUPER `1920 MHz`，`pg-lighting-parity / hall @ 1.0×`，`.local/diagnostics/roofline-audit-20261214-023938/` 对 Card E `roofline-audit-20261213-184922/`）**：
+  - `modeledTimeCoverage = 1.00`（`0` 未建模 Scope），`historyStormCount = 0`，`noUnattributedBarrierBloat = true`（`1.51%`），`zero-tax`（`.local/diagnostics/roofline-zero-tax-20261214-023842/`）`ao / sssr / gi / bloom` 全部 `0 Pass / 0 B`。
+  - **整帧净降**：`productionUnionP50Ms` 由 Card E `15.2112 ms` 降至 **`14.4515 ms`（净省 `-0.76 ms`）**，`commandP50Ms` 由 `15.4459 → 14.6657 ms`（`-0.78 ms`），`modeledAggregateEtaPct` 由 `9.2% → 10.7%`。
+  - **关键分项对账**：
+    - `GI/world cache update`：`0.7250 → 0.6755 ms`（`-0.050 ms`，`80 B/cell` 双窗下反略快）；
+    - `Opaque deferred/GI half-res resolve`：`0.5164 → 0.5245 ms`（`+0.008 ms`，最近前景代表近零增耗）；
+    - `SssrRuntime/Refl/Trace`：`4.5138 → 2.1056 ms`（`-2.408 ms`）；
+    - **显式 ADD 成本**：`GI/screen probes fused` `2.5556 → 2.8390 ms`（`+0.283 ms`，Plane-2 F5 静态薄件近场检查，排入 **H/M5** `Merged-CWBVH-8` 统一清偿）；`Opaque deferred/local lights & VSM` `1.2616 → 1.5812 ms`（`+0.320 ms`，F3/F4 跨面重查与终结线，排入 **H2**）；`Opaque deferred/GI & environment` `0.8617 → 1.0565 ms`（`+0.195 ms`，F6 3D 点到面双边上采样）。
+  - **`shader-isa-audit.mjs`**：全量 **55/55 `0 B spill`**（`deferred_half_res_gi 88 VGPR`、`vsm_local_demand 48 VGPR`），最终两阶段 `gi_world_trace.ts` 重写后 `--filter trace` 复检 **5/5 `0 B spill`**（`gi_screen_probe_world_trace 102 VGPR`、`sssr_mirror_sdf_trace 121 VGPR`）。
+- **T0 真机 GPU Oracle（11/11 全绿，0 GPU 错误）**：
+  - `card-f-dynamic-m3b`（`33.1 s`）：F1（9/9，`offF0 = 78.00%`、`sharcOnF2 = 83.51%`、`sharcOnF4 = 99.34%`、`orbitMinBlock = 0.33802`、`0` 黑块/`0` 清表）、F234（6/6，`worstUmbraLeak = 0`、`seamDiff = 0.0007`、`maxBacklitSphereVis = 0`）、F5（8/8，闭快门 `t=1.91`/开快门 `ESCAPE`/静态 `4 cm` 薄墙 `t=1.98`/动 `4 cm` 细杆 `t=0.58→1.38`，`revert.gi-local-obb-sdf-f5` 三项全漏）、F6（4/4，`59.45×` 暗柱 `1.009 < 1.015`，`0.00016 < 0.00026`）。
+  - `local-vsm`（`shadowDarkeningPct = 95.15%`、`seamDiffPct = 0.0004%`、`steadyMedianMs1080p = 0.2151 ms <= 0.35 ms`、**8 灯全动 `dynamicRebuildMs1080p = 0.6451 ms <= 1.40 ms`**、`cachedDirtyPages = 0`、`idleAllocatedBytes = 0`）；`vsm-local-invalidation`（4580 断言）、`gi-sdf-trace`（14/14 100%）、`gi-surface-cache`（8/9 ROI）、`gi-g3a-local-invalidation`、`gi-g3b-local-lights`、`gi-card-c-cache-recovery`、`gi-screen-probe`、`lightning-w6`（`f0 0.0090→0.3535`、`ghostDeltaF3/F15 = 0`、`boltMedianMs = 0.0094 ms`）、`sssr-production`（7/7）全绿。
+- **动态实机、T2 与 8-Seed Cycles 零退化收据**：
+  - `dynamic-t1.mjs`（`pg-seed-gi-lab / t1-cornell`，5 动帧 60 FPS × 128 spp Cycles，`.local/validation/card-f-dynamic-t1.json`）：**6/6 检查 `PASS`**，`videoJod = 6.621`、`staticSampleJodMean = 7.984`、`flip.mean = 0.3798`，**`rec0 = 0.24721 == pre = 0.24726`（零恢复残影）**，4/4 动帧 `alignedRelErrMotionRoi < shiftedRelErrMotionRoi`。
+  - 4-in-1 `pg-seed-gi-lab` 实机组合（`.local/validation/card-f-4in1-gi-lab.json`，`shutterAuto + movingBox + alcoveLightOrbit + dynamicCloudsLightning`）：`cornell / alcove / pillars / thinwall / shutter` 5 视角 + 闪电脉冲 **`0` GPU 错/`0` 清表/`0` NaN/`0` 负值/`0` 黑块**。
+  - `t2-check.mjs`（`.local/validation/card-f-t2-check.json`）：**`PASS`**，`splitHalfRelMad = 0.827%`、**`resetABA = 0.732%`**（优于 Card C `0.94%`）、**`resetAA = 0.795%`**（优于 Card C `0.87%`）、`taaHistoryResets = 0`、`staleFrame = PASS`。
+  - **缓存 8-Seed Cycles 6 机位复核**（`.local/diagnostics/compare-20261214-024123/` 对 Card E `compare-20261213-195233/`，`--require-judge --seed-count 8 --no-glass`）：**零退化略升**——6 机位均 JOD **`7.986 → 8.000`（`+0.014`）**、均 FLIP **`0.2522 → 0.2526`（`+0.0003`，种子噪声内）**，其中 `hall` JOD `7.674 → 7.710 (+0.036)` / FLIP `0.2575 → 0.2465 (-0.0110)`、`atrium` JOD `7.933 → 7.960 (+0.027)`、`glass` `8.270 → 8.283 (+0.013)`、`floor` `7.691 → 7.698`、`corridor` `8.045 → 8.051`、`shafts` `8.302 → 8.300`。
+- **点名单测与非本卡说明**：13 个点名单测 **84/84** + `check-quick.mjs` **5/5** 全绿；`dynamic-coverage.json` 7 项 F 名下 T0 事件全翻 `PASS`。补充记账：`restir-di-parity` Case 1 经 `OpaqueDeferredLightingPass.prepare()` 修复后已 `PASS`，Case 2（清漆环氧地板 `0.850% > 0.5%` 60 帧抖动，未执行任何 Card F 着色器，属 Card D `NativeTSR` 线性无偏 + Card E OpenPBR 1.1 清漆既有项）透明挂账至 **H2 / I/TSR-b**。

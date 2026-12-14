@@ -394,6 +394,7 @@ export async function runGiSdfTraceSponzaGpu() {
       { binding: 5, resource: { buffer: traceRayBuffer } },
       { binding: 6, resource: { buffer: traceHitBuffer } },
       { binding: 7, resource: tracing.linearSampler },
+      { binding: 8, resource: { buffer: tracing.sdfBlob } },
     ] });
     {
       const encoder = device.createCommandEncoder();
