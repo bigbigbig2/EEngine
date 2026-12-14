@@ -121,6 +121,36 @@ export const GI_WORLD_SDF_PAGE_REASON_MIP2_PROXY = 1 << 7;
  * ring slot, then 3 reserved words (padding only; never read). */
 export const GI_WORLD_SDF_REQUEST_WORDS = 8;
 
+/**
+ * Card F5 Plane-2 local dynamic + near-field `< 10 cm` thin-geometry instance table appended
+ * after Plane 1 of `fineTable` (0 extra storage buffer bindings; +16 KiB total):
+ *   Header (4 u32 at GI_WORLD_LOCAL_INST_HEADER_BASE):
+ *     [0] = totalCount (0..128), [1] = dynamicCount, [2] = thinCount, [3] = reserved
+ *   Record (32 u32 = 128 B each, up to 128 records at GI_WORLD_LOCAL_INST_DATA_BASE):
+ *     [0..2]  = worldMin.xyz (f32), [3]  = flags (bit0=dynamic, bit1=thin, bit2=hasMip0)
+ *     [4..6]  = worldMax.xyz (f32), [7]  = minScale (f32)
+ *     [8..19] = worldToObject 3x4 row-major affine matrix (12 f32)
+ *     [20..22] = localBoundsMin.xyz (f32), [23] = mip0IndexWord (0xffffffff if none)
+ *     [24..26] = localBoundsMax.xyz (f32), [27] = mip0PageWord (0xffffffff if none)
+ *     [28..30] = reserved, [31] = instanceSlot (u32)
+ */
+export const GI_WORLD_LOCAL_INST_HEADER_BASE = 2 * GI_WORLD_SDF_TABLE_SLOTS;
+export const GI_WORLD_LOCAL_INST_HEADER_WORDS = 4;
+export const GI_WORLD_LOCAL_INST_DATA_BASE =
+  GI_WORLD_LOCAL_INST_HEADER_BASE + GI_WORLD_LOCAL_INST_HEADER_WORDS;
+export const GI_WORLD_LOCAL_INST_WORDS = 32;
+export const GI_WORLD_LOCAL_INST_MAX = 128;
+/** Thin static instances cap at 96 so >= 32 slots remain guaranteed for dynamic occluders. */
+export const GI_WORLD_LOCAL_INST_THIN_SOFT_CAP = 96;
+export const GI_WORLD_FINE_TABLE_TOTAL_WORDS =
+  GI_WORLD_LOCAL_INST_DATA_BASE + GI_WORLD_LOCAL_INST_MAX * GI_WORLD_LOCAL_INST_WORDS;
+export const GI_WORLD_LOCAL_FLAG_DYNAMIC = 1;
+export const GI_WORLD_LOCAL_FLAG_THIN = 2;
+export const GI_WORLD_LOCAL_FLAG_HAS_MIP0 = 4;
+/** World-space min-axis thickness threshold for near-field thin-geometry OBB/mip0 capture (< 14 cm catches all < 10 cm parts cleanly). */
+export const GI_WORLD_LOCAL_THIN_AXIS_MAX_M = 0.14;
+export const GI_WORLD_LOCAL_THIN_NEAR_RADIUS_M = 14.0;
+
 export const GI_WORLD_SDF_ASSET_DIRECTORY_WGSL = /* wgsl */ `
 struct GiWorldSdfAssetRow {
   key: vec4u,
@@ -180,8 +210,7 @@ struct GiWorldSdfRequest {
   pad2: u32,
 }
 @group(0) @binding(0) var<storage, read> gi_world_sdf_requests: array<GiWorldSdfRequest>;
-@group(0) @binding(2) var<storage, read> gi_world_sdf_index: array<u32>;
-@group(0) @binding(3) var<storage, read> gi_world_sdf_pages: array<u32>;
+@group(0) @binding(2) var<storage, read> gi_world_sdf_blob: array<u32>;
 
 struct GiWorldSdfTopNode {
   low: vec3f,
@@ -230,9 +259,12 @@ fn gi_world_sdf_minimum_scale(matrix: array<f32, 12>) -> f32 {
 fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32,
   transform: GeometryQueryInstance, minScale: f32, obbWorldDist: f32) -> f32 {
   let word = indexBase;
-  let center = bitcast<vec3f>(vec3u(gi_world_sdf_index[word], gi_world_sdf_index[word + 1u], gi_world_sdf_index[word + 2u]));
-  let h = bitcast<f32>(gi_world_sdf_index[word + 3u]);
-  let dimensions = vec3u(gi_world_sdf_index[word + 4u], gi_world_sdf_index[word + 5u], gi_world_sdf_index[word + 6u]);
+  if word + 8u > arrayLength(&gi_world_sdf_blob) {
+    return -1.0;
+  }
+  let center = bitcast<vec3f>(vec3u(gi_world_sdf_blob[word], gi_world_sdf_blob[word + 1u], gi_world_sdf_blob[word + 2u]));
+  let h = bitcast<f32>(gi_world_sdf_blob[word + 3u]);
+  let dimensions = vec3u(gi_world_sdf_blob[word + 4u], gi_world_sdf_blob[word + 5u], gi_world_sdf_blob[word + 6u]);
   let coordinate = (local - center) / h;
   let grid = floor(coordinate / ${MESH_SDF_BRICK_SPAN_V1}.0);
   if any(grid < vec3f(0.0)) || any(grid >= vec3f(dimensions)) {
@@ -241,21 +273,21 @@ fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32
   let brick = vec3u(grid);
   let key = (brick.z * dimensions.y + brick.y) * dimensions.x + brick.x;
   var begin = 0u;
-  var end = gi_world_sdf_index[word + 7u];
+  var end = gi_world_sdf_blob[word + 7u];
   while begin < end {
     let middle = (begin + end) >> 1u;
-    if gi_world_sdf_index[word + 8u + 2u * middle] < key {
+    if gi_world_sdf_blob[word + 8u + 2u * middle] < key {
       begin = middle + 1u;
     } else {
       end = middle;
     }
   }
-  if !(begin < gi_world_sdf_index[word + 7u] && gi_world_sdf_index[word + 8u + 2u * begin] == key) {
+  if !(begin < gi_world_sdf_blob[word + 7u] && gi_world_sdf_blob[word + 8u + 2u * begin] == key) {
     return -1.0;
   }
   let side = ${MESH_SDF_BRICK_BRIXELS_V1}u;
-  let baseByte = gi_world_sdf_index[word + 9u + 2u * begin];
-  if pageBase + ((baseByte + side * side * side - 1u) >> 2u) >= arrayLength(&gi_world_sdf_pages) {
+  let baseByte = gi_world_sdf_blob[word + 9u + 2u * begin];
+  if pageBase + ((baseByte + side * side * side - 1u) >> 2u) >= arrayLength(&gi_world_sdf_blob) {
     return -1.0;
   }
   // In-brick trilinear interpolation: brick has 8 brixels/axis spanning 7 intervals, so
@@ -269,7 +301,7 @@ fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32
       for (var dx = 0u; dx < 2u; dx++) {
         let p = c0 + vec3u(dx, dy, dz);
         let byte = baseByte + (p.z * side + p.y) * side + p.x;
-        let q = (gi_world_sdf_pages[pageBase + (byte >> 2u)] >> ((byte & 3u) * 8u)) & 255u;
+        let q = (gi_world_sdf_blob[pageBase + (byte >> 2u)] >> ((byte & 3u) * 8u)) & 255u;
         corners[(dz << 2u) | (dy << 1u) | dx] = f32(q);
       }
     }
@@ -465,7 +497,7 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
                          abs(dot(c1col, c2col)) <= 1.0e-3 * ml1 * ml2;
         var tryMip0 = fine;
         if !fine && row.mip0.x != 0xffffffffu {
-          let mip0HWorld = bitcast<f32>(gi_world_sdf_index[row.mip0.x + 3u]) * minScale;
+          let mip0HWorld = bitcast<f32>(gi_world_sdf_blob[row.mip0.x + 3u]) * minScale;
           tryMip0 = mip0HWorld >= voxelSize * 0.45;
         }
         let missingRep = row.mip0.x == 0xffffffffu && row.mip2.x == 0xffffffffu && row.key.w != 0u;
@@ -716,6 +748,168 @@ fn gi_world_sdf_table_patch(@builtin(global_invocation_id) id: vec3u) {
       gi_world_sdf_coarse_table[${GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS}u + slot] = ${GI_WORLD_SDF_PAGE_STATUS_UNRESOLVED}u;
     }
   }
+}
+`;
+}
+
+/**
+ * Card F5 GPU builder for Plane 2 of `fineTable`: collects all active dynamic rigid instances
+ * (0-frame exact current transform) and near-field `< 10 cm` thin static instances with their
+ * `mip0` Mesh SDF directory offsets so `gi_world_trace` intersects them directly in object space.
+ */
+export function giWorldSdfLocalInstancesWgsl(): string {
+  return /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${GEOMETRY_QUERY_INSTANCE_WGSL}
+${GI_WORLD_SDF_ASSET_DIRECTORY_WGSL}
+
+struct GiWorldLocalBuildParams {
+  cameraPosRadius: vec4f, // xyz = referenceCamera, w = maxThinRadiusM
+  counts: vec4u,          // x = instanceCount, y = maxLocalInstances, z = thinSoftCap, w = flags
+}
+
+@group(0) @binding(0) var<uniform> gi_local_params: GiWorldLocalBuildParams;
+@group(0) @binding(2) var<storage, read> gi_local_instances: array<EEngineInstanceRecord>;
+@group(0) @binding(3) var<storage, read> gi_local_transforms: array<GeometryQueryInstance>;
+@group(0) @binding(4) var<storage, read> gi_local_dynamic_mask: array<u32>;
+@group(0) @binding(5) var<storage, read_write> gi_local_fine_table: array<atomic<u32>>;
+
+@compute @workgroup_size(1)
+fn gi_world_sdf_clear_local_instances() {
+  if arrayLength(&gi_local_fine_table) < ${GI_WORLD_LOCAL_INST_DATA_BASE}u {
+    return;
+  }
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 1}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 2}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 3}u], 0u);
+}
+
+@compute @workgroup_size(64)
+fn gi_world_sdf_build_local_instances(@builtin(global_invocation_id) id: vec3u) {
+  let slot = id.x;
+  let instCount = min(
+    gi_local_params.counts.x,
+    min(arrayLength(&gi_local_instances), arrayLength(&gi_local_transforms))
+  );
+  if slot >= instCount || arrayLength(&gi_local_fine_table) < ${GI_WORLD_FINE_TABLE_TOTAL_WORDS}u {
+    return;
+  }
+  let inst = gi_local_instances[slot];
+  if (inst.flags & ${GPU_INSTANCE_FLAGS.Active}u) == 0u ||
+     (inst.flags & ${GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != 0u {
+    return;
+  }
+  let transform = gi_local_transforms[slot];
+  if (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
+    return;
+  }
+  let lMin = inst.bounds_min.xyz;
+  let lMax = inst.bounds_max.xyz;
+  if any(lMax < lMin) || any(abs(lMin) >= vec3f(1e12)) || any(abs(lMax) >= vec3f(1e12)) {
+    return;
+  }
+
+  let c0 = vec3f(transform.objectToWorld[0], transform.objectToWorld[1], transform.objectToWorld[2]);
+  let c1 = vec3f(transform.objectToWorld[4], transform.objectToWorld[5], transform.objectToWorld[6]);
+  let c2 = vec3f(transform.objectToWorld[8], transform.objectToWorld[9], transform.objectToWorld[10]);
+  let l0 = length(c0);
+  let l1 = length(c1);
+  let l2 = length(c2);
+  let minScale = min(l0, min(l1, l2));
+  if !(minScale > 1e-6) {
+    return;
+  }
+
+  let lExt = max(lMax - lMin, vec3f(0.0));
+  let wExtX = l0 * lExt.x;
+  let wExtY = l1 * lExt.y;
+  let wExtZ = l2 * lExt.z;
+  let minAxis = min(wExtX, min(wExtY, wExtZ));
+  let maxAxis = max(wExtX, max(wExtY, wExtZ));
+
+  let lCenter = (lMin + lMax) * 0.5;
+  let lHalf = lExt * 0.5;
+  let o2w = transform.objectToWorld;
+  let wCenter = c0 * lCenter.x + c1 * lCenter.y + c2 * lCenter.z + vec3f(o2w[3], o2w[7], o2w[11]);
+  let wHalf = abs(c0) * lHalf.x + abs(c1) * lHalf.y + abs(c2) * lHalf.z + vec3f(0.005);
+  let wMin = wCenter - wHalf;
+  let wMax = wCenter + wHalf;
+
+  let dynWord = slot >> 5u;
+  let isDynamic =
+    inst.dynamic_revision != 0u ||
+    (dynWord < arrayLength(&gi_local_dynamic_mask) &&
+      (gi_local_dynamic_mask[dynWord] & (1u << (slot & 31u))) != 0u);
+
+  let cam = gi_local_params.cameraPosRadius.xyz;
+  let maxThinDist = gi_local_params.cameraPosRadius.w;
+  let closestToCam = clamp(cam, wMin, wMax);
+  let camDelta = closestToCam - cam;
+  let isNearThin =
+    !isDynamic &&
+    minAxis < ${GI_WORLD_LOCAL_THIN_AXIS_MAX_M} &&
+    maxAxis >= 0.02 &&
+    dot(camDelta, camDelta) <= maxThinDist * maxThinDist;
+
+  if !isDynamic && !isNearThin {
+    return;
+  }
+
+  let generation = eengine_instance_geometry_generation(inst);
+  let row = gi_world_sdf_asset(vec3u(inst.product_table_slot, generation, inst.geometry_record_index));
+  let hasMip0 = row.mip0.x != 0xffffffffu && row.mip0.y != 0xffffffffu;
+  // For thin static props without cooked mip0 SDF bricks, only admit ultra-thin sheets/rods (< 6 cm)
+  // whose OBB accurately represents the geometry without solidifying hollow frames.
+  if isNearThin && !hasMip0 && minAxis >= 0.06 {
+    return;
+  }
+
+  let maxCap = min(gi_local_params.counts.y, ${GI_WORLD_LOCAL_INST_MAX}u);
+  let thinCap = min(gi_local_params.counts.z, maxCap);
+  if !isDynamic && atomicLoad(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE}u]) >= thinCap {
+    return;
+  }
+  let outIdx = atomicAdd(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE}u], 1u);
+  if outIdx >= maxCap {
+    atomicMin(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE}u], maxCap);
+    return;
+  }
+  if isDynamic {
+    atomicAdd(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 1}u], 1u);
+  } else {
+    atomicAdd(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 2}u], 1u);
+  }
+
+  let recFlags =
+    select(0u, ${GI_WORLD_LOCAL_FLAG_DYNAMIC}u, isDynamic) |
+    select(0u, ${GI_WORLD_LOCAL_FLAG_THIN}u, isNearThin) |
+    select(0u, ${GI_WORLD_LOCAL_FLAG_HAS_MIP0}u, hasMip0);
+
+  let base = ${GI_WORLD_LOCAL_INST_DATA_BASE}u + outIdx * ${GI_WORLD_LOCAL_INST_WORDS}u;
+  atomicStore(&gi_local_fine_table[base + 0u], bitcast<u32>(wMin.x));
+  atomicStore(&gi_local_fine_table[base + 1u], bitcast<u32>(wMin.y));
+  atomicStore(&gi_local_fine_table[base + 2u], bitcast<u32>(wMin.z));
+  atomicStore(&gi_local_fine_table[base + 3u], recFlags);
+  atomicStore(&gi_local_fine_table[base + 4u], bitcast<u32>(wMax.x));
+  atomicStore(&gi_local_fine_table[base + 5u], bitcast<u32>(wMax.y));
+  atomicStore(&gi_local_fine_table[base + 6u], bitcast<u32>(wMax.z));
+  atomicStore(&gi_local_fine_table[base + 7u], bitcast<u32>(minScale));
+  for (var m = 0u; m < 12u; m++) {
+    atomicStore(&gi_local_fine_table[base + 8u + m], bitcast<u32>(transform.worldToObject[m]));
+  }
+  atomicStore(&gi_local_fine_table[base + 20u], bitcast<u32>(lMin.x));
+  atomicStore(&gi_local_fine_table[base + 21u], bitcast<u32>(lMin.y));
+  atomicStore(&gi_local_fine_table[base + 22u], bitcast<u32>(lMin.z));
+  atomicStore(&gi_local_fine_table[base + 23u], select(0xffffffffu, row.mip0.x, hasMip0));
+  atomicStore(&gi_local_fine_table[base + 24u], bitcast<u32>(lMax.x));
+  atomicStore(&gi_local_fine_table[base + 25u], bitcast<u32>(lMax.y));
+  atomicStore(&gi_local_fine_table[base + 26u], bitcast<u32>(lMax.z));
+  atomicStore(&gi_local_fine_table[base + 27u], select(0xffffffffu, row.mip0.y, hasMip0));
+  atomicStore(&gi_local_fine_table[base + 28u], bitcast<u32>(wCenter.x));
+  atomicStore(&gi_local_fine_table[base + 29u], bitcast<u32>(wCenter.y));
+  atomicStore(&gi_local_fine_table[base + 30u], bitcast<u32>(wCenter.z));
+  atomicStore(&gi_local_fine_table[base + 31u], slot);
 }
 `;
 }

@@ -129,6 +129,73 @@ export const OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES = OPAQUE_DEFERRED_LIGHTING_TER
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_WORDS = 9;
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES = OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_WORDS * 4;
 
+/**
+ * Pure CPU mirror of Card F6 3D point-to-plane bilateral upsample weight used by
+ * `deferred_upsample_half_gi` and `deferred_sample_reflection`.
+ * Grazing flat surfaces (`dPlane ~ 0`, large `relZ`) retain weight near `1.0`, while
+ * foreground dark pillars in front of bright parallel background walls (`dPlane >> planeTol`)
+ * are hard-rejected (`weight = 0`, `accepted = false`).
+ */
+export function evaluateHalfGiPlaneBilateralWeight(input: {
+  readonly viewDepth: number;
+  readonly tapDepth: number;
+  readonly dp: readonly [number, number, number];
+  readonly geomNormal: readonly [number, number, number];
+  readonly shadingNormal: readonly [number, number, number];
+  readonly tapNormal: readonly [number, number, number];
+  readonly maxRelZ?: number;
+}): {
+  readonly accepted: boolean;
+  readonly dPlane: number;
+  readonly planeTol: number;
+  readonly planeHard: number;
+  readonly relZ: number;
+  readonly depthWeight: number;
+  readonly weight: number;
+} {
+  const vz = Math.max(input.viewDepth, 0.05);
+  const relZ = Math.abs(input.tapDepth - input.viewDepth) / vz;
+  const maxRelZ = input.maxRelZ ?? 0.3;
+  const dotG =
+    input.dp[0] * input.geomNormal[0] +
+    input.dp[1] * input.geomNormal[1] +
+    input.dp[2] * input.geomNormal[2];
+  const dotH =
+    input.dp[0] * input.tapNormal[0] +
+    input.dp[1] * input.tapNormal[1] +
+    input.dp[2] * input.tapNormal[2];
+  const dPlane = Math.max(Math.abs(dotG), Math.abs(dotH));
+  const planeTol = Math.max(0.04, input.viewDepth * 0.018);
+  const planeHard = planeTol * 2.5;
+  const nd = Math.max(
+    0,
+    Math.min(
+      1,
+      input.shadingNormal[0] * input.tapNormal[0] +
+        input.shadingNormal[1] * input.tapNormal[1] +
+        input.shadingNormal[2] * input.tapNormal[2]
+    )
+  );
+  if (dPlane > planeHard || relZ > maxRelZ) {
+    return { accepted: false, dPlane, planeTol, planeHard, relZ, depthWeight: 0, weight: 0 };
+  }
+  const pd = dPlane / planeTol;
+  const t = Math.max(0, Math.min(1, (dPlane - planeHard * 0.72) / (planeHard * 0.28)));
+  const edgeFade = 1 - t * t * (3 - 2 * t);
+  const depthWeight = (1 / (1 + pd * pd * 4)) * edgeFade;
+  const nd2 = nd * nd;
+  const nw = nd2 * nd2;
+  return {
+    accepted: true,
+    dPlane,
+    planeTol,
+    planeHard,
+    relZ,
+    depthWeight,
+    weight: depthWeight * nw,
+  };
+}
+
 const DEFERRED_SETTINGS_AND_VIEW_WGSL = /* wgsl */ `
 struct NativeSurfaceSettings {
   source: vec4u,
@@ -1073,7 +1140,7 @@ fn main(
       ? `let geom_n_cs = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
   for (var si = 0u; si < shade_count; si++) {
     let idx = select(s1_idx, s0_idx, si == 0u);
-    let sh = restir_eval_local_shadow_for_light(wg_lights[idx].light_info.x, idx, position, geom_n_cs, vec2f(pixel) + vec2f(0.5), false);
+    let sh = restir_eval_local_shadow_for_light(wg_lights[idx].light_info.x, idx, position, geom_n_cs, mapped_normal, vec2f(pixel) + vec2f(0.5), false);
     if (si == 0u) { s0_sh = sh; } else { s1_sh = sh; }
   }`
       : ""
@@ -1564,7 +1631,7 @@ fn main(
   var sh_v = vec4f(1.0);
   for (var si = 0u; si < shade_count; si++) {
     let idx = (slots_idx03 >> (si * 8u)) & 0xffu;
-    let sh = restir_eval_local_shadow_for_light(wg_lights[idx].light_info.x, idx, position, geom_n_cs, pixel_center, false);
+    let sh = restir_eval_local_shadow_for_light(wg_lights[idx].light_info.x, idx, position, geom_n_cs, mapped_normal, pixel_center, false);
     if (si == 0u) {
       sh_v.x = sh;
     } else if (si == 1u) {
@@ -2657,7 +2724,7 @@ fn main(
         : ""
     }
     if (sh > 0.0) {
-      sh = min(sh, restir_eval_local_shadow_for_light(cur_tuple, cur_wg, position, geom_normal, pixel_center, true));
+      sh = min(sh, restir_eval_local_shadow_for_light(cur_tuple, cur_wg, position, geom_normal, mapped_normal, pixel_center, true));
     }
     if (si == 0u) {
       sh_v.x = sh;
@@ -3076,12 +3143,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var sun_shadow = 1.0;
   if ((direct_enabled || vsm_constants.identity.z == 1u) && receives_shadow && (vsm_debug_mode || vsm_constants.depth_range.w != 0.0)) {
     let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+    let shading_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
     let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, geometry_normal);
     let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
     var incident: GpuPrimitiveTypeTable;
     incident.direction = normalize(native_physical_sun.sun_direction_world);
     incident.color = vec3f(1.0);
-    sun_shadow = vsm_sample_directional(position, sun_face, incident, pixel);
+    let sun_ndl_g = dot(sun_face, incident.direction);
+    let sun_cos_gs = clamp(dot(sun_face, shading_normal), 0.0, 1.0);
+    let sun_sin_gs = sqrt(max(1.0 - sun_cos_gs * sun_cos_gs, 0.0));
+    let sun_back_tol = clamp(sun_sin_gs * 0.55, 0.0, 0.12);
+    if (!vsm_debug_mode && sun_ndl_g <= -sun_back_tol) {
+      sun_shadow = 0.0;
+    } else {
+      let sun_term_gap = max(dot(shading_normal, incident.direction) - sun_ndl_g, 0.0);
+      let sun_bias_n_raw = mix(sun_face, shading_normal, saturate(sun_term_gap * 2.5) * 0.5);
+      let sun_bias_n = select(sun_face, normalize(sun_bias_n_raw), dot(sun_bias_n_raw, sun_bias_n_raw) > 1e-6);
+      sun_shadow = vsm_sample_directional(position, sun_bias_n, incident, pixel);
+      if (!vsm_debug_mode && sun_ndl_g < 0.06) {
+        sun_shadow *= smoothstep(-sun_back_tol, max(sun_back_tol * 0.5, 0.03), sun_ndl_g);
+      }
+    }
   }
   ${bendSss ? `if (!vsm_debug_mode && receives_shadow) { sun_shadow = min(sun_shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r); }` : ""}
   if (vsm_debug_mode) {
@@ -3687,6 +3769,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let base = id.xy * 2u;
+  let plane_up_on = (settings.source_payload.x & 128u) == 0u;
   var rep_pixel = min(base, dims - vec2u(1u));
   var rep_z = 0.0;
   var rep_rt2 = vec2u(0u);
@@ -3704,7 +3787,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
         let cand_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
         let cand_geo = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-        if (!found) {
+        if (!found || (plane_up_on && rz > rep_z * 1.04)) {
+          // Card F6: on depth-discontinuity 2x2 quads (foreground dark pillar over bright courtyard),
+          // select the closest foreground pixel (largest Reverse-Z) so thin foreground silhouettes
+          // always have an adjacent same-depth half-res tap instead of falling back to Sky IBL.
           rep_pixel = cand;
           rep_z = rz;
           rep_rt2 = rt2;
@@ -3996,9 +4082,13 @@ var<workgroup> wg_refl_rad: array<${H4}, 36>;
 
 fn deferred_sample_reflection(
   pixel: vec2u,
+  dims: vec2u,
   local_xy: vec2u,
   reverse_z: f32,
+  view_depth: f32,
+  view_dir: vec3f,
   target_normal: vec3f,
+  geom_normal: vec3f,
   target_lobe: u32,
   target_alpha: f32
 ) -> vec4f {
@@ -4011,6 +4101,25 @@ fn deferred_sample_reflection(
   if (rate_u == 2u) {
     let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
     let frac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
+    let plane_up_on = (settings.source_payload.x & 128u) == 0u;
+    let wg_half_origin = vec2i((pixel - local_xy) >> vec2u(1u)) - vec2i(1);
+    let r_hi = vec2i(work_dims) - vec2i(1);
+    let vm = settings.view_matrix;
+    let vp = settings.view_projection;
+    let cam_r = vec3f(vm[0].x, vm[1].x, vm[2].x);
+    let cam_u = vec3f(vm[0].y, vm[1].y, vm[2].y);
+    let cam_b = vec3f(vm[0].z, vm[1].z, vm[2].z);
+    let p00_raw = dot(vec3f(vp[0].x, vp[1].x, vp[2].x), cam_r);
+    let p11_raw = dot(vec3f(vp[0].y, vp[1].y, vp[2].y), cam_u);
+    let p22 = dot(vec3f(vp[0].z, vp[1].z, vp[2].z), cam_b);
+    let dims_f = max(vec2f(dims), vec2f(1.0));
+    let d_ray_dx = cam_r * (2.0 / (select(1.0, p00_raw, abs(p00_raw) > 1.0e-4) * dims_f.x));
+    let d_ray_dy = -cam_u * (2.0 / (select(1.0, p11_raw, abs(p11_raw) > 1.0e-4) * dims_f.y));
+    let inv_vz = 1.0 / max(dot(view_dir, cam_b), 0.1);
+    let p23_z = view_depth * (reverse_z + p22);
+    let pixel_f = vec2f(pixel) + vec2f(0.5);
+    let plane_tol = max(0.04, view_depth * 0.018);
+    let plane_hard = plane_tol * 2.5;
     var accum = vec4f(0.0);
     var wsum = 0.0;
     var fb_val = vec4f(0.0);
@@ -4024,10 +4133,22 @@ fn deferred_sample_reflection(
         continue;
       }
       let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
-      let n_dot = dot(sssr_work_normal(ws), target_normal);
+      let ws_n = sssr_work_normal(ws);
+      let n_dot = dot(ws_n, target_normal);
       let single_spec_up = (settings.source_payload.x & 64u) == 0u;
+      var d_plane = 0.0;
+      if (plane_up_on) {
+        let tap_hc = clamp(wg_half_origin + lbase + vec2i(i32(tx), i32(ty)), vec2i(0), r_hi);
+        let dpx = (vec2f(tap_hc) * 2.0 + vec2f(1.0)) - pixel_f;
+        let hz = p23_z / max(ws.z + p22, 1.0e-6);
+        let dp = view_dir * ((view_depth - hz) * inv_vz) + (d_ray_dx * dpx.x + d_ray_dy * dpx.y) * hz;
+        d_plane = max(abs(dot(dp, geom_normal)), abs(dot(dp, ws_n)));
+        if (d_plane > plane_hard || rel_z > 0.30) {
+          continue;
+        }
+      }
       let fb_min_ndot = select(0.75, 0.30, single_spec_up);
-      let fb_max_rel = select(0.28, 0.44, single_spec_up && n_dot > 0.95);
+      let fb_max_rel = select(select(0.28, 0.44, single_spec_up && n_dot > 0.95), 0.30, plane_up_on);
       if (n_dot >= fb_min_ndot && rel_z < fb_rel && rel_z < fb_max_rel) {
         fb_rel = rel_z;
         fb_val = vec4f(wg_refl_rad[slot]);
@@ -4036,24 +4157,34 @@ fn deferred_sample_reflection(
       if (n_dot < min_ndot) {
         continue;
       }
-      let max_rel_z = select(0.08, select(0.15, 0.42, n_dot > 0.95), single_spec_up);
+      let max_rel_z = select(select(0.08, select(0.15, 0.42, n_dot > 0.95), single_spec_up), 0.30, plane_up_on);
       if (rel_z > max_rel_z) {
         continue;
       }
       let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
       let nd2 = n_dot * n_dot;
       let nd4 = nd2 * nd2;
-      let rz_s = rel_z * select(25.0, select(16.0, 3.5, n_dot > 0.95), single_spec_up);
-      let w_edge = select(1.0, smoothstep(0.52, 0.74, n_dot) * (1.0 - smoothstep(max_rel_z * 0.72, max_rel_z, rel_z)), single_spec_up);
+      var w_depth: f32;
+      var w_edge: f32;
+      if (plane_up_on) {
+        let pd = d_plane / plane_tol;
+        w_depth = 1.0 / (1.0 + pd * pd * 4.0);
+        w_edge = select(1.0, smoothstep(0.52, 0.74, n_dot), single_spec_up) *
+          (1.0 - smoothstep(plane_hard * 0.72, plane_hard, d_plane));
+      } else {
+        let rz_s = rel_z * select(25.0, select(16.0, 3.5, n_dot > 0.95), single_spec_up);
+        w_depth = 1.0 / (1.0 + rz_s * rz_s);
+        w_edge = select(1.0, smoothstep(0.52, 0.74, n_dot) * (1.0 - smoothstep(max_rel_z * 0.72, max_rel_z, rel_z)), single_spec_up);
+      }
       let w_rough = select(1.0, 1.0 / (1.0 + abs(sssr_work_alpha(ws) - target_alpha) * 16.0), single_spec_up);
-      let w = sw_t * w_edge * w_rough * (1.0 / (1.0 + rz_s * rz_s)) * (nd4 * nd4);
+      let w = sw_t * w_edge * w_rough * w_depth * (nd4 * nd4);
       accum += vec4f(wg_refl_rad[slot]) * w;
       wsum += w;
     }
     if (wsum > 1.0e-5) {
       return accum / wsum;
     }
-    if (fb_rel < 0.44) {
+    if (fb_rel < select(0.44, 0.30, plane_up_on)) {
       return fb_val;
     }
     return vec4f(0.0);
@@ -4118,7 +4249,8 @@ fn deferred_sample_coat_base_lds(
       }
       let n_dot = dot(sssr_work_normal(ws), target_normal);
       let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
-      let max_rel = select(0.18, 0.44, n_dot > 0.95);
+      let plane_up_on = (settings.source_payload.x & 128u) == 0u;
+      let max_rel = select(select(0.18, 0.44, n_dot > 0.95), 0.16, plane_up_on);
       if (n_dot < 0.60 || rel_z > max_rel) {
         continue;
       }
@@ -4180,9 +4312,13 @@ struct HalfGiSample {
 }
 
 fn deferred_upsample_half_gi(
+  pixel: vec2u,
+  dims: vec2u,
   local_xy: vec2u,
   view_depth: f32,
-  geometry_normal: vec3f
+  view_dir: vec3f,
+  shading_normal: vec3f,
+  geom_normal: vec3f
 ) -> HalfGiSample {
   var out: HalfGiSample;
   if ((settings.source_payload.x & 2u) == 0u) {
@@ -4195,6 +4331,25 @@ fn deferred_upsample_half_gi(
   }
   let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
   let hfrac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
+  let plane_up_on = (settings.source_payload.x & 128u) == 0u;
+  let wg_half_origin = vec2i((pixel - local_xy) >> vec2u(1u)) - vec2i(1);
+  let half_hi = vec2i((dims + vec2u(1u)) >> vec2u(1u)) - vec2i(1);
+  let pixel_f = vec2f(pixel) + vec2f(0.5);
+  // Card F6: uniform pinhole ray derivatives live in SGPRs and reuse already-live view_dir
+  // (-view_dir / dot(view_dir, cam_b) === (pos - cam) / view_depth) with zero matrix multiplies.
+  let vm = settings.view_matrix;
+  let vp = settings.view_projection;
+  let cam_r = vec3f(vm[0].x, vm[1].x, vm[2].x);
+  let cam_u = vec3f(vm[0].y, vm[1].y, vm[2].y);
+  let cam_b = vec3f(vm[0].z, vm[1].z, vm[2].z);
+  let p00_raw = dot(vec3f(vp[0].x, vp[1].x, vp[2].x), cam_r);
+  let p11_raw = dot(vec3f(vp[0].y, vp[1].y, vp[2].y), cam_u);
+  let dims_f = max(vec2f(dims), vec2f(1.0));
+  let d_ray_dx = cam_r * (2.0 / (select(1.0, p00_raw, abs(p00_raw) > 1.0e-4) * dims_f.x));
+  let d_ray_dy = -cam_u * (2.0 / (select(1.0, p11_raw, abs(p11_raw) > 1.0e-4) * dims_f.y));
+  let inv_vz = 1.0 / max(dot(view_dir, cam_b), 0.1);
+  let plane_tol = max(0.04, view_depth * 0.018);
+  let plane_hard = plane_tol * 2.5;
   var acc_diff = vec4f(0.0);
   var acc_spec = vec4f(0.0);
   var acc_cr = vec2f(0.0);${T(`
@@ -4218,28 +4373,50 @@ fn deferred_upsample_half_gi(
     let rel_z = abs(hz - view_depth) * inv_z;
     let m4 = unpack4x8unorm(h_meta.x);
     let hn = deferred_oct_decode(m4.xy * 2.0 - vec2f(1.0));
-    let nd = saturate(dot(geometry_normal, hn));
+    let nd = saturate(dot(shading_normal, hn));
     let single_spec_gi = (settings.source_payload.x & 64u) == 0u;
-    let tier3_rel = select(0.30, 0.45, single_spec_gi && nd > 0.95);
+    let nd2 = nd * nd;
+    let nw = nd2 * nd2;
+    let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
+    var dw: f32;
     var tier = 0u;
-    if (rel_z < tier3_rel && nd > 0.35) {
-      tier = 3u;
-    } else if (rel_z < 0.15 && nd > 0.10) {
-      tier = 2u;
-    } else if (rel_z < 0.05) {
-      tier = 1u;
+    var metric = rel_z;
+    if (plane_up_on) {
+      let tap_hc = clamp(wg_half_origin + lbase + vec2i(i32(tx), i32(ty)), vec2i(0), half_hi);
+      let dpx = (vec2f(tap_hc) * 2.0 + vec2f(1.0)) - pixel_f;
+      let dp = view_dir * ((view_depth - hz) * inv_vz) + (d_ray_dx * dpx.x + d_ray_dy * dpx.y) * hz;
+      let d_plane = max(abs(dot(dp, geom_normal)), abs(dot(dp, hn)));
+      if (d_plane > plane_hard || rel_z > 0.30) {
+        continue;
+      }
+      if (d_plane <= plane_tol * 1.5 && nd > 0.35) {
+        tier = 3u;
+      } else if (nd > 0.10) {
+        tier = 2u;
+      } else {
+        tier = 1u;
+      }
+      metric = d_plane;
+      let pd = d_plane / plane_tol;
+      dw = (1.0 / (1.0 + pd * pd * 4.0)) * (1.0 - smoothstep(plane_hard * 0.72, plane_hard, d_plane));
+    } else {
+      let tier3_rel = select(0.30, 0.45, single_spec_gi && nd > 0.95);
+      if (rel_z < tier3_rel && nd > 0.35) {
+        tier = 3u;
+      } else if (rel_z < 0.15 && nd > 0.10) {
+        tier = 2u;
+      } else if (rel_z < 0.05) {
+        tier = 1u;
+      }
+      let rz18 = rel_z * select(18.0, 5.0, single_spec_gi && nd > 0.95);
+      dw = 1.0 / (1.0 + rz18 * rz18);
     }
-    if (tier > best_tier || (tier == best_tier && tier > 0u && rel_z < best_rel)) {
+    if (tier > best_tier || (tier == best_tier && tier > 0u && metric < best_rel)) {
       best_tier = tier;
-      best_rel = rel_z;
+      best_rel = metric;
       best_slot = slot;
       best_cr = m4.zw;
     }
-    let nd2 = nd * nd;
-    let nw = nd2 * nd2;
-    let rz18 = rel_z * select(18.0, 5.0, single_spec_gi && nd > 0.95);
-    let dw = 1.0 / (1.0 + rz18 * rz18);
-    let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
     let w = bw * dw * nw;
     if (w > 1.0e-4) {
       acc_diff += vec4f(wg_gi_diff[slot]) * w;
@@ -4267,9 +4444,9 @@ fn deferred_upsample_half_gi(
     out.env_spec = wg_gi_env_spec[best_slot];`)}
     return out;
   }
-  // M2 C3 (2026-12-11): when single-source diffInd is active ((source_payload.x & 16u) == 0u), scan the
-  // already-loaded 6x6 half-res workgroup LDS tile (zero extra global reads) so sub-quad 1-px thin silhouettes
-  // resolve to the closest same-surface probe instead of falling back to Sky IBL mixing.
+  // M2 C3 + Card F6: when single-source diffInd is active ((source_payload.x & 16u) == 0u), scan the
+  // already-loaded 6x6 half-res workgroup LDS tile (zero extra global reads) using the same 3D plane-distance
+  // guard so 1-px dark foreground pillars never pull bright background courtyard taps from 6x6 LDS.
   if ((settings.source_payload.x & 16u) == 0u) {
     var lds_best_score = 1.0e9;
     var lds_slot = 0u;
@@ -4280,13 +4457,30 @@ fn deferred_upsample_half_gi(
       if (sm.y == 0u || f32(wg_gi_diff[s].a) <= 0.0) {
         continue;
       }
-      let s_rel = abs(bitcast<f32>(sm.y) - view_depth) * inv_z;
-      if (s_rel > 0.65) {
-        continue;
-      }
+      let s_hz = bitcast<f32>(sm.y);
+      let s_rel = abs(s_hz - view_depth) * inv_z;
       let sm4 = unpack4x8unorm(sm.x);
-      let s_nd = saturate(dot(geometry_normal, deferred_oct_decode(sm4.xy * 2.0 - vec2f(1.0))));
-      let score = s_rel + (1.0 - s_nd) * 0.35;
+      let s_hn = deferred_oct_decode(sm4.xy * 2.0 - vec2f(1.0));
+      let s_nd = saturate(dot(shading_normal, s_hn));
+      var score: f32;
+      if (plane_up_on) {
+        if (s_rel > 0.35 || s_nd < 0.25) {
+          continue;
+        }
+        let s_hc = clamp(wg_half_origin + vec2i(i32(s % 6u), i32(s / 6u)), vec2i(0), half_hi);
+        let s_dpx = (vec2f(s_hc) * 2.0 + vec2f(1.0)) - pixel_f;
+        let s_dp = view_dir * ((view_depth - s_hz) * inv_vz) + (d_ray_dx * s_dpx.x + d_ray_dy * s_dpx.y) * s_hz;
+        let s_d_plane = max(abs(dot(s_dp, geom_normal)), abs(dot(s_dp, s_hn)));
+        if (s_d_plane > plane_hard * 1.5) {
+          continue;
+        }
+        score = s_d_plane / plane_tol + (1.0 - s_nd) * 1.2 + s_rel * 0.5;
+      } else {
+        if (s_rel > 0.65) {
+          continue;
+        }
+        score = s_rel + (1.0 - s_nd) * 0.35;
+      }
       if (score < lds_best_score) {
         lds_best_score = score;
         lds_slot = s;
@@ -4638,26 +4832,33 @@ fn main(
 
     ${
       gi
-        ? `let half_gi = deferred_upsample_half_gi(local_id.xy, view_depth, normal);
+        ? `let geom_n_p2 = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
+    let half_gi = deferred_upsample_half_gi(pixel, dims, local_id.xy, view_depth, direction, normal, geom_n_p2);
     let gi_valid = f32(half_gi.diff_valid.a);
     let gi_sky = f32(half_gi.spec_sky.a);
     let gi_active = (settings.source_payload.x & 2u) != 0u;
     let single_ao = (settings.source_payload.x & 8u) == 0u;
     let single_diff = (settings.source_payload.x & 16u) == 0u;
+    let plane_up_on_p2 = (settings.source_payload.x & 128u) == 0u;
     let raw_far_fade = smoothstep(34.0, 40.0, view_depth);
     let indoor_proven = gi_valid > 0.5 && gi_sky < 0.55;
     let gi_far_fade = select(raw_far_fade, raw_far_fade * smoothstep(0.35, 0.60, gi_sky), indoor_proven);
     let gi_fade_u = settings.source_payload.x >> 16u;
     let gi_fade = select(f32(gi_fade_u) * (1.0 / 65535.0), 1.0, gi_fade_u == 0u);
-    // M2 C3 (2026-12-11): active GI is the single diffInd owner (Sky IBL is only GI's ray-miss radiance;
-    // no 34..40 m diffuse far-fade or gi_sky IBL fallback mix). Revert bit 4 restores the old blend.
+    // M2 C3 (2026-12-11) + Card F6: active GI is the single diffInd owner. If a 1-px silhouette pixel
+    // remains unresolved after 4-tap + 6x6 LDS plane-distance upsampling, honor NATIVE_GI_UNRESOLVED_SKY
+    // (gi_sky = 0.002) instead of injecting 100% unoccluded Sky IBL (1.0) as a white 1-px halo.
     let gi_weight = select(
       gi_valid * (1.0 - gi_far_fade) * gi_fade,
       select(0.0, 1.0, gi_active && gi_valid > 1.0e-4),
       single_diff
     );
     let gi_far_sky = select(1.0, gi_sky, indoor_proven);
-    let gi_fallback_sky = select(mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade), 1.0, single_diff);
+    let gi_fallback_sky = select(
+      mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade),
+      select(1.0, gi_sky, gi_active && plane_up_on_p2),
+      single_diff
+    );
     let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * inv_half_gi_scale;
     gi_reactive_val = NATIVE_GI_REACTIVE * half_gi.conf_reactive.y;
     ${
@@ -4923,7 +5124,8 @@ fn main(
       if (select_coat || select_base) {
         let target_n = select(normal, af_coat_n, select_coat);
         let target_a = select(base_alpha, coat_alpha, select_coat);
-        let gather = deferred_sample_reflection(pixel, local_id.xy, reverse_z, target_n, select(0u, 1u, select_coat), target_a);
+        let geom_n_p3 = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
+        let gather = deferred_sample_reflection(pixel, dims, local_id.xy, reverse_z, view_depth, direction, target_n, geom_n_p3, select(0u, 1u, select_coat), target_a);
         let route_w = sssr_roughness_weight(target_a, max_alpha) * refl_strength;
         let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
         let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));

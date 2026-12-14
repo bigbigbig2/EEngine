@@ -23,6 +23,11 @@ export class GeometryQueryInstanceSnapshot {
   get currentContentRevision(): number {
     return this.publishedRevision ?? this.contentRevision;
   }
+
+  /** Compacted-ordinal -> GpuScene physical-slot mapping (length === this.count) for remapping physical-slot masks. */
+  get physicalSlots(): Uint32Array {
+    return this.domain.physicalSlots;
+  }
   private destroyed = false;
   private references = 1;
   retain(): this {

@@ -25,10 +25,12 @@ export const GI_WORLD_SDF_NO_INDEX = 0xffffffff;
 
 export interface GiWorldSdfAssetDirectory {
   /** Sorted rows, `GI_WORLD_SDF_ASSET_ENTRY_WORDS` u32 each: key.xyz (product, generation,
-   * reference), pad, mip0 (indexWords, pageWords), mip2 (indexWords, pageWords). */
+   * reference), status, mip0 (indexWords, pageWords), mip2 (indexWords, pageWords).
+   * Both `indexWords` and `pageWords` are word offsets into the unified `blob` buffer. */
   readonly directory: GPUBuffer;
-  readonly index: GPUBuffer;
-  readonly pages: GPUBuffer;
+  /** Unified contiguous `[indexWords... | pageWords...]` u32 buffer shared by World SDF compose
+   * and Card F5 per-instance `mip0` OBB tracing (keeps total stage storage buffers <= 15 <= 16). */
+  readonly blob: GPUBuffer;
   readonly rows: number;
   readonly mip0FallbackRows: number;
   readonly bytes: number;
@@ -120,12 +122,10 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
     const volume = dimensions[0]! * dimensions[1]! * dimensions[2]!;
     const addedIndexBytes = 32 + count * 8;
     const addedBrickBytes = count * MESH_SDF_BRICK_BYTES_V1;
-    const remaining = maximumBytes - indexBytes - brickBytes;
+    const remaining = Math.min(maximumBytes, bindingLimit) - indexBytes - brickBytes;
     if (
       volume > 0xffffffff ||
-      addedIndexBytes + addedBrickBytes > remaining ||
-      indexBytes + addedIndexBytes > bindingLimit ||
-      brickBytes + addedBrickBytes > bindingLimit
+      addedIndexBytes + addedBrickBytes > remaining
     ) {
       return null;
     }
@@ -263,8 +263,11 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
       pageTasks.push({ source, page, copies: pageMap.get(page)! });
     }
   }
+  const indexWordsTotal = indexBytes / 4;
   const resolveRef = (ref: CompactedMip | null): readonly [number, number] =>
-    ref === null ? [GI_WORLD_SDF_NO_INDEX, GI_WORLD_SDF_NO_INDEX] : [ref.indexWord, ref.pageWord];
+    ref === null
+      ? [GI_WORLD_SDF_NO_INDEX, GI_WORLD_SDF_NO_INDEX]
+      : [ref.indexWord, indexWordsTotal + ref.pageWord];
   const rows = staged.map((entry) => {
     const asset = entry.source.section.assets[entry.local];
     const excluded =
@@ -301,14 +304,12 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   }
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
   const directory = device.createBuffer({ label: "GI world SDF asset directory", size: Math.max(16, directoryWords.byteLength), usage });
-  const index = device.createBuffer({ label: "GI world SDF asset index", size: Math.max(16, indexBytes), usage });
-  const pages = device.createBuffer({ label: "GI world SDF asset pages", size: Math.max(16, brickBytes), usage });
+  const blob = device.createBuffer({ label: "GI world SDF asset blob", size: Math.max(16, indexBytes + brickBytes), usage });
   const handles: ResourceHandle[] = [];
   if (accounting !== undefined) {
     handles.push(
       accounting.created({ kind: "buffer", category: "resident", owner: "GI/world SDF", label: directory.label, bytes: directory.size }, directory),
-      accounting.created({ kind: "buffer", category: "resident", owner: "GI/world SDF", label: index.label, bytes: index.size }, index),
-      accounting.created({ kind: "buffer", category: "resident", owner: "GI/world SDF", label: pages.label, bytes: pages.size }, pages),
+      accounting.created({ kind: "buffer", category: "resident", owner: "GI/world SDF", label: blob.label, bytes: blob.size }, blob),
     );
   }
   let destroyed = false;
@@ -316,8 +317,7 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
     if (destroyed) return;
     destroyed = true;
     directory.destroy();
-    index.destroy();
-    pages.destroy();
+    blob.destroy();
     for (const handle of handles) accounting?.destroyed(handle);
     handles.length = 0;
   };
@@ -330,7 +330,7 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
         mergedIndex.set(values, wordOffset);
         wordOffset += values.length;
       }
-      device.queue.writeBuffer(index, 0, mergedIndex);
+      device.queue.writeBuffer(blob, 0, mergedIndex);
     }
     const maxConcurrency = Math.min(16, Math.max(1, pageTasks.length));
     let nextTask = 0;
@@ -349,8 +349,8 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
         }
         for (const copy of task.copies) {
           device.queue.writeBuffer(
-            pages,
-            copy.dstByteOffset,
+            blob,
+            indexBytes + copy.dstByteOffset,
             payload.slice(copy.srcByteOffset, copy.srcByteOffset + copy.byteLength)
           );
         }
@@ -367,11 +367,10 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
     };
     return {
       directory,
-      index,
-      pages,
+      blob,
       rows: rows.length,
       mip0FallbackRows,
-      bytes: directory.size + index.size + pages.size,
+      bytes: directory.size + blob.size,
       markRetired,
       destroy: release
     };

@@ -1246,6 +1246,8 @@ export class NativeSurface {
           (Number(captureAmortizationOff("revert.comp-dielectric-energy")) << 5) |
           // bit 6: M4 C2 2026-12-11 revert of single convex specInd & dominant-GGX SH-L1 specular.
           (Number(captureAmortizationOff("revert.comp-single-spec")) << 6) |
+          // bit 7: Card F6 revert of half-res GI & reflection 3D point-to-plane bilateral upsample + foreground quad rep.
+          (Number(captureAmortizationOff("revert.half-gi-plane-upsample-f6")) << 7) |
           giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;

@@ -450,52 +450,30 @@ export class OpaqueDeferredLightingPass {
     }
     if (profile.localLights) {
       const knownCount = demand?.localLightCount;
+      const noContact = profile.localContactShadows ? { ...profile, localContactShadows: false } : profile;
       if (knownCount === undefined) {
         jobs.push(this.prepareLocal(profile, PipelineCompilationPriority.Material));
+        if (profile.localContactShadows) {
+          jobs.push(this.prepareLocal(noContact, PipelineCompilationPriority.Material));
+        }
         jobs.push(
           this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material),
           this.prepareRestirModeACoarse(
-            { ...profile, localShadows: false },
+            { ...noContact, localShadows: false },
             PipelineCompilationPriority.Material
           ),
           this.prepareRestirModeACoarseCoat(
-            { ...profile, localShadows: false },
+            { ...noContact, localShadows: false },
             PipelineCompilationPriority.Material
           ),
           this.prepareRestirModeA(
-            { ...profile, localShadows: false },
+            { ...noContact, localShadows: false },
             PipelineCompilationPriority.Material
           ),
           this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
         );
-        if (profile.localShadows) {
+        if (profile.localContactShadows) {
           jobs.push(
-            this.prepareLocal({ ...profile, localShadows: false }, PipelineCompilationPriority.Material),
-            this.prepareRestirModeBInitial(PipelineCompilationPriority.Material),
-            this.prepareRestirModeBSpatial(profile, PipelineCompilationPriority.Material)
-          );
-        }
-      } else if (knownCount > 0) {
-        const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
-        if (knownCount <= RESTIR_DI_DIRECT_MAX_LIGHTS) {
-          jobs.push(
-            this.prepareLocal(
-              { ...profile, localShadows: hasLocalShadows },
-              PipelineCompilationPriority.Material
-            )
-          );
-        } else if (hasLocalShadows || knownCount > RESTIR_DI_MODE_A_MAX_LIGHTS) {
-          jobs.push(
-            this.prepareRestirModeBInitial(PipelineCompilationPriority.Material),
-            this.prepareRestirModeBSpatial(
-              { ...profile, localShadows: hasLocalShadows },
-              PipelineCompilationPriority.Material
-            ),
-            this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
-          );
-        } else {
-          jobs.push(
-            this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material),
             this.prepareRestirModeACoarse(
               { ...profile, localShadows: false },
               PipelineCompilationPriority.Material
@@ -507,9 +485,100 @@ export class OpaqueDeferredLightingPass {
             this.prepareRestirModeA(
               { ...profile, localShadows: false },
               PipelineCompilationPriority.Material
+            )
+          );
+        }
+        if (profile.localShadows) {
+          jobs.push(
+            this.prepareLocal({ ...noContact, localShadows: false }, PipelineCompilationPriority.Material),
+            this.prepareRestirModeBInitial(PipelineCompilationPriority.Material),
+            this.prepareRestirModeBSpatial(noContact, PipelineCompilationPriority.Material)
+          );
+          if (profile.localContactShadows) {
+            jobs.push(
+              this.prepareLocal({ ...profile, localShadows: false }, PipelineCompilationPriority.Material),
+              this.prepareRestirModeBSpatial(profile, PipelineCompilationPriority.Material)
+            );
+          }
+        }
+      } else if (knownCount > 0) {
+        const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
+        if (knownCount <= RESTIR_DI_DIRECT_MAX_LIGHTS) {
+          // Runtime clears localContactShadows whenever heroContactLights is empty (0 contact casters or
+          // non-shadowed lights) and clears localShadows when Local VSM is toggled off; prewarm those
+          // variants during prepare() so Frame 1 never drops local direct lighting to a 0-black miss.
+          jobs.push(
+            this.prepareLocal(
+              { ...noContact, localShadows: hasLocalShadows },
+              PipelineCompilationPriority.Material
+            )
+          );
+          if (hasLocalShadows && profile.localContactShadows) {
+            jobs.push(
+              this.prepareLocal(
+                { ...profile, localShadows: true },
+                PipelineCompilationPriority.Material
+              )
+            );
+          }
+          if (hasLocalShadows) {
+            jobs.push(
+              this.prepareLocal(
+                { ...noContact, localShadows: false },
+                PipelineCompilationPriority.Material
+              )
+            );
+          }
+        } else if (hasLocalShadows || knownCount > RESTIR_DI_MODE_A_MAX_LIGHTS) {
+          jobs.push(
+            this.prepareRestirModeBInitial(PipelineCompilationPriority.Material),
+            this.prepareRestirModeBSpatial(
+              { ...noContact, localShadows: hasLocalShadows },
+              PipelineCompilationPriority.Material
             ),
             this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
           );
+          if (hasLocalShadows && profile.localContactShadows) {
+            jobs.push(
+              this.prepareRestirModeBSpatial(
+                { ...profile, localShadows: true },
+                PipelineCompilationPriority.Material
+              )
+            );
+          }
+        } else {
+          jobs.push(
+            this.prepareRestirModeAVrsClassify(PipelineCompilationPriority.Material),
+            this.prepareRestirModeACoarse(
+              { ...noContact, localShadows: false },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareRestirModeACoarseCoat(
+              { ...noContact, localShadows: false },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareRestirModeA(
+              { ...noContact, localShadows: false },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareMegaLightsDenoise(PipelineCompilationPriority.Material)
+          );
+          if (profile.localContactShadows) {
+            jobs.push(
+              this.prepareRestirModeACoarse(
+                { ...profile, localShadows: false },
+                PipelineCompilationPriority.Material
+              ),
+              this.prepareRestirModeACoarseCoat(
+                { ...profile, localShadows: false },
+                PipelineCompilationPriority.Material
+              ),
+              this.prepareRestirModeA(
+                { ...profile, localShadows: false },
+                PipelineCompilationPriority.Material
+              )
+            );
+          }
         }
       }
     }

@@ -70,6 +70,7 @@ export class GiWorldTrace {
         { binding: 5, resource: { buffer: rays, size: count * GI_WORLD_TRACE_RAY_BYTES } },
         { binding: 6, resource: { buffer: hits, size: count * GI_WORLD_TRACE_HIT_BYTES } },
         { binding: 7, resource: resources.linearSampler },
+        { binding: 8, resource: { buffer: resources.sdfBlob } },
       ],
     });
     const pass = beginNativeComputePass(command, 358, { label: "GI world trace batch" });

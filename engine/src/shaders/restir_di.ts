@@ -1484,7 +1484,7 @@ export function restirShadeHelpersWgsl(
 ): string {
   const localShadowEval = localShadows
     ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
-    shadow = min(shadow, vsm_sample_local_shadow_mode(light_shadow_id, light_pos, world_pos, geom_normal, pixel, single_tap));
+    shadow = min(shadow, vsm_sample_local_shadow_mode(light_shadow_id, light_pos, world_pos, geom_normal, shading_normal, pixel, single_tap));
   }`
     : "";
   const localContactEval = localContactShadows
@@ -1671,6 +1671,7 @@ fn restir_eval_local_shadow_for_light(
   wg_idx: u32,
   world_pos: vec3f,
   geom_normal: vec3f,
+  shading_normal: vec3f,
   pixel: vec2f,
   single_tap: bool
 ) -> f32 {

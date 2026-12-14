@@ -834,7 +834,7 @@ export class SssrRuntime {
 
   private mirrorFallbackPipelineFor(input: SssrFrameInput): GPUComputePipeline | null {
     const wf = input.gi?.worldFallback;
-    if (!wf || this.device.limits.maxStorageBuffersPerShaderStage < 11) {
+    if (!wf || this.device.limits.maxStorageBuffersPerShaderStage < 12) {
       return null;
     }
     const stage: Stage = wf.physical !== null ? "mirrorSdfPhysical" : "mirrorSdf";
@@ -1293,7 +1293,8 @@ export class SssrRuntime {
           { binding: 2, resource: traceRes.fineAtlasView },
           { binding: 3, resource: traceRes.coarseAtlasView },
           { binding: 4, resource: { buffer: traceRes.window } },
-          { binding: 7, resource: traceRes.linearSampler }
+          { binding: 7, resource: traceRes.linearSampler },
+          { binding: 8, resource: { buffer: traceRes.sdfBlob } }
         ]
       });
       const mirrorG1 = this.groups.create(this.device, {

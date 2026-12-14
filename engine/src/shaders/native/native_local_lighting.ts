@@ -38,10 +38,10 @@ export function nativeLocalLighting(
       ? deferredPacked
         ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
       let geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, world_pos, geom_n_vsm, vec2f(pixel_u) + vec2f(0.5)));
+      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, world_pos, geom_n_vsm, mapped_normal, vec2f(pixel_u) + vec2f(0.5)));
     }`
         : `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
-      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, pixel));
+      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, geometry.shading_normal, pixel));
     }`
       : "";
   const localContactEval =

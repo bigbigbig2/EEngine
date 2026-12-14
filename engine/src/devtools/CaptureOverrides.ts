@@ -54,7 +54,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.refl-hit-lighting",
   "revert.comp-single-spec",
   // Card E H31: legacy noise-dependent clamps (8/24 soft-knee, 24.0 ray lum clamp, Pass 4 brightest-tap rejection)
-  "revert.gi-h31-bias"
+  "revert.gi-h31-bias",
+  // Card F: SHaRC 2.0 fast/slow dual-window reset, Local VSM dynamic pages/seams/terminator, OBB/mip0 SDF, plane upsample
+  "revert.gi-sharc-dual-window",
+  "revert.local-vsm-dynamic-f2",
+  "revert.local-vsm-terminator-f4",
+  "revert.gi-local-obb-sdf-f5",
+  "revert.half-gi-plane-upsample-f6"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

@@ -1210,29 +1210,42 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
   // inside L1/L2 reach OUT_OF_WINDOW and return ESCAPE instead of stopping early as CLEAR_TO_END.
   let hit = gi_world_trace_cone(item.point, item.vector, 512.0, GI_WORLD_TRACE_FINE_RADIUS);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-    // R4a: create the SurfaceCache cell on the projected surface point only; the stand-off point is a
-    // read-only retry (creating there and at -0.06 / -0.20 m made cells off the surface that were born VOID).
+    // R4a + Card F5: create the SurfaceCache cell on projected static surfaces only.
+    // Dynamic rigid OBB/mip0 hits (bit 3 = 8u) are rejected as VOID by static birth_apply, so skip
+    // cell creation and always commit a valid finite occluder sample (never UNKNOWN) so closed
+    // dynamic shutters drive V_oct_sky -> 0 on frame 0 instead of leaking sky.
     let hitN = gi_world_hit_facing_normal(hit, item.vector);
-    let cacheP = gi_world_hit_cache_point(hit, item.vector);
-    var rad = gi_world_radiance_ex(cacheP.xyz, hitN, u32(cacheP.w + 0.5));
-    if !rad.ready {
-      rad = gi_world_radiance_lookup(hit.position, hitN);
-    }
-    // M1 2026-12-11 (H27): a hit whose own cell is not ready (new / pending / void) used to drop the ray, and Pass 3B
-    // renormalised the probe over the remaining directions, i.e. filled it with the other directions' mean, biased
-    // bright in concave corners whose near (dark) hits are the unready ones. Read the coplanar 2x2 ready neighbours
-    // of the hit surface instead. prevDims.w bit 128 (revert.gi-hit-neighbor) = old drop.
-    if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
-      rad = gi_world_radiance_bilinear_lookup(cacheP.xyz, hitN);
-    }
-    if rad.ready {
+    let isDynamicHit = (u32(hit.reserved3) & 8u) != 0u;
+    if isDynamicHit {
+      let rad = gi_world_radiance_bilinear_lookup(hit.position, hitN);
+      let sampleLo = select(vec3f(0.0), rad.Lo, rad.ready);
       gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
-        rad.Lo,
+        sampleLo,
         min(max(hit.t, 0.0), GI_OCT_DIST_MAX_HIT),
         curScale
       );
     } else {
-      gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
+      let cacheP = gi_world_hit_cache_point(hit, item.vector);
+      var rad = gi_world_radiance_ex(cacheP.xyz, hitN, u32(cacheP.w + 0.5));
+      if !rad.ready {
+        rad = gi_world_radiance_lookup(hit.position, hitN);
+      }
+      // M1 2026-12-11 (H27): a hit whose own cell is not ready (new / pending / void) used to drop the ray, and Pass 3B
+      // renormalised the probe over the remaining directions, i.e. filled it with the other directions' mean, biased
+      // bright in concave corners whose near (dark) hits are the unready ones. Read the coplanar 2x2 ready neighbours
+      // of the hit surface instead. prevDims.w bit 128 (revert.gi-hit-neighbor) = old drop.
+      if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+        rad = gi_world_radiance_bilinear_lookup(cacheP.xyz, hitN);
+      }
+      if rad.ready {
+        gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
+          rad.Lo,
+          min(max(hit.t, 0.0), GI_OCT_DIST_MAX_HIT),
+          curScale
+        );
+      } else {
+        gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
+      }
     }
   } else if hit.kind == ${GI_WORLD_TRACE_KIND.escape}u {
     // USGRF Pillar 2: record pure sky-escape visibility marker; zero sky radiance enters local bounce.

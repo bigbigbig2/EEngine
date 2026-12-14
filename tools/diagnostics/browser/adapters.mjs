@@ -175,19 +175,31 @@ function makeHookAdapter(id, hook, defaultPage) {
  */
 export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 30, maxFrames = 1500, stepBatch = 10 } = {}) {
   let quiet = 0, waited = 0;
-  while (quiet < consecutiveFrames && waited < maxFrames) {
-    const backlog = await session.page.evaluate(() => {
+  const deadline = Date.now() + 90_000;
+  while (quiet < consecutiveFrames && waited < maxFrames && Date.now() < deadline) {
+    const status = await session.page.evaluate(() => {
       const b = globalThis.__EENGINE_ECP__;
-      const state = b?.renderer?.globalIlluminationOracleWorldState?.(b.scene);
-      if (!state || !state.worldSdf) return null;
-      return state.worldSdf.pendingBacklog ?? 0;
+      const r = b?.renderer;
+      if (!r?.globalIlluminationSettings?.enabled) return { enabled: false };
+      const ev = r.globalIlluminationEvidence?.(b.scene);
+      const state = r.globalIlluminationOracleWorldState?.(b.scene);
+      return {
+        enabled: true,
+        worldReady: Boolean(ev?.worldReady) && (ev?.screens ?? 0) > 0,
+        tilesComposed: state?.worldSdf?.tilesComposed ?? 0,
+        backlog: state?.worldSdf?.pendingBacklog ?? 1,
+      };
     });
-    if (backlog === null) return { waitedFrames: waited, backlogQuiet: true, hasGiWorld: false };
-    if (backlog === 0) {
+    if (!status.enabled) return { waitedFrames: waited, backlogQuiet: true, hasGiWorld: false };
+    if (status.worldReady && status.tilesComposed > 0 && status.backlog === 0) {
       quiet += stepBatch;
       if (quiet >= consecutiveFrames) break;
     } else {
       quiet = 0;
+      if (!status.worldReady) {
+        // Yield briefly so background async WebGPU pipeline compilation finishes before burning frame budget.
+        await new Promise((r) => setTimeout(r, 40));
+      }
     }
     await adapter.step(session, stepBatch, 0);
     waited += stepBatch;

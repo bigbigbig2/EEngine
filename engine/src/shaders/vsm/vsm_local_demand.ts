@@ -88,10 +88,17 @@ fn main(
 
   let dims = constants.viewport_and_lights.xy;
   let frame_phase = constants.atlas_and_frame.w;
-  // Quarter-res (4x4 stride) with 16-phase temporal sub-pixel coverage:
-  // at 1080p this is 480x270 (129k threads) while hitting every 64x64 shadow page ~256x/frame.
-  let sub = vec2u(frame_phase & 3u, (frame_phase >> 2u) & 3u);
-  let pixel = gid.xy * 4u + sub;
+  let ctrl_flags = constants.partition_and_flags.w;
+  // Card F2: on dynamic light/caster frames (ctrl_flags bit 5), drop stride from 4x4 to 2x2
+  // (half-res 4-phase) so moving lights with 0 cross-frame page cache never miss fine pages.
+  let use_half = (ctrl_flags & 32u) != 0u;
+  let stride = select(4u, 2u, use_half);
+  let sub = select(
+    vec2u(frame_phase & 3u, (frame_phase >> 2u) & 3u),
+    vec2u(frame_phase & 1u, (frame_phase >> 1u) & 1u),
+    use_half
+  );
+  let pixel = gid.xy * stride + sub;
 
   var has_surface = false;
   var world_pos = vec3f(0.0);
@@ -213,32 +220,96 @@ fn main(
       let page_xy = min(vec2u(uv * axis_f), max_p);
       mark_entry_fast(local_vsm_entry_index(face_idx, mip, page_xy));
 
-      let ctrl_flags = constants.partition_and_flags.w;
       let any_dynamic_frame = (ctrl_flags & 8u) == 0u && (ctrl_flags & 22u) != 0u;
       let light_moved = any_dynamic_frame && (header_moved || (ctrl_flags & 6u) != 0u);
+      let revert_f2 = (ctrl_flags & 64u) != 0u;
+      let border_texels = select(6.5, 4.5, revert_f2);
+      let margin_uv = border_texels / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
       if (light_moved) {
-        // When a local light moves/rotates (header.info.w bit 16) or a shadow caster moves
-        // (constants.partition_and_flags.w bits 1..2), dilate across the 4.5-texel PCF/bias page border
-        // and seed mip 3 (4x4 priority-0 coarse fallback) so dynamic shadow edges never drop border pages.
-        let margin_uv = 4.5 / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
+        // Card F2: when a local light or caster moves, dilate across ALL 8 page neighbors (including
+        // the 4 diagonal corners) over the 6.5-texel PCF+bias margin, and seed mip+1 + mip 3 so
+        // dynamic shadow edges never drop corner pages or fall through to an 8x-16x coarse bias cliff.
         let lo_xy = min(vec2u(max(uv - vec2f(margin_uv), vec2f(0.0)) * axis_f), max_p);
         let hi_xy = min(vec2u(min(uv + vec2f(margin_uv), vec2f(0.999999)) * axis_f), max_p);
-        if (lo_xy.x != page_xy.x) {
-          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(lo_xy.x, page_xy.y)));
-        }
-        if (hi_xy.x != page_xy.x) {
-          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(hi_xy.x, page_xy.y)));
-        }
-        if (lo_xy.y != page_xy.y) {
-          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, lo_xy.y)));
-        }
-        if (hi_xy.y != page_xy.y) {
-          mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, hi_xy.y)));
+        if (revert_f2) {
+          if (lo_xy.x != page_xy.x) {
+            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(lo_xy.x, page_xy.y)));
+          }
+          if (hi_xy.x != page_xy.x) {
+            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(hi_xy.x, page_xy.y)));
+          }
+          if (lo_xy.y != page_xy.y) {
+            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, lo_xy.y)));
+          }
+          if (hi_xy.y != page_xy.y) {
+            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, hi_xy.y)));
+          }
+        } else {
+          for (var py = lo_xy.y; py <= hi_xy.y; py++) {
+            for (var px = lo_xy.x; px <= hi_xy.x; px++) {
+              if (px != page_xy.x || py != page_xy.y) {
+                mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(px, py)));
+              }
+            }
+          }
+          if (use_half && mip + 1u < 3u) {
+            let next_mip = mip + 1u;
+            let nm_axis = local_vsm_mip_axis(next_mip);
+            let nm_xy = min(vec2u(uv * f32(nm_axis)), vec2u(nm_axis - 1u));
+            mark_entry_fast(local_vsm_entry_index(face_idx, next_mip, nm_xy));
+          }
         }
         if (mip < 3u) {
           let m3_axis = local_vsm_mip_axis(3u);
           let m3_xy = min(vec2u(uv * f32(m3_axis)), vec2u(m3_axis - 1u));
           mark_entry_fast(local_vsm_entry_index(face_idx, 3u, m3_xy));
+        }
+      }
+      // Card F3: when a point-light receiver sits within the bias/filter margin of a 90-degree cube-face
+      // seam, pre-mark the crossed adjacent cube face's border page so biased_world cross-face re-selection
+      // always hits a resident fine page (0 seam clamp / 0 kink).
+      if (!revert_f2 && face_count == 6u) {
+        let near_seam =
+          uv.x < margin_uv || uv.x > 1.0 - margin_uv || uv.y < margin_uv || uv.y > 1.0 - margin_uv;
+        if (near_seam) {
+          let abs_r = abs(to_receiver);
+          let max_axis = max(abs_r.x, max(abs_r.y, abs_r.z));
+          let seam_band = max_axis * max(margin_uv * 2.5, 0.04);
+          let dom_x = abs_r.x >= abs_r.y && abs_r.x >= abs_r.z;
+          let dom_y = !dom_x && abs_r.y >= abs_r.z;
+          let dom_z = !dom_x && !dom_y;
+          for (var ax = 0u; ax < 3u; ax++) {
+            let is_dom = (ax == 0u && dom_x) || (ax == 1u && dom_y) || (ax == 2u && dom_z);
+            if (is_dom) {
+              continue;
+            }
+            let comp = select(select(to_receiver.z, to_receiver.y, ax == 1u), to_receiver.x, ax == 0u);
+            if (max_axis - abs(comp) <= seam_band) {
+              let push = select(-1.0, 1.0, comp >= 0.0) * (seam_band * 2.0 + 1e-3);
+              let nudged = to_receiver + vec3f(
+                select(0.0, push, ax == 0u),
+                select(0.0, push, ax == 1u),
+                select(0.0, push, ax == 2u)
+              );
+              let adj_offset = local_vsm_select_cube_face(nudged);
+              let adj_face = first_face + adj_offset;
+              if (adj_face != face_idx && adj_face < constants.viewport_and_lights.w) {
+                let adj_proj = face_projections[adj_face];
+                let adj_clip = adj_proj.light_view_proj * vec4f(world_pos, 1.0);
+                if (adj_clip.w > 1e-4) {
+                  let adj_ndc = adj_clip.xyz / adj_clip.w;
+                  let adj_uv = clamp(vec2f(adj_ndc.x * 0.5 + 0.5, 0.5 - adj_ndc.y * 0.5), vec2f(0.0), vec2f(0.999999));
+                  let adj_pxy = min(vec2u(adj_uv * axis_f), max_p);
+                  mark_entry_fast(local_vsm_entry_index(adj_face, mip, adj_pxy));
+                  if (mip < 3u) {
+                    let m3_ax = local_vsm_mip_axis(3u);
+                    let m3_pxy = min(vec2u(adj_uv * f32(m3_ax)), vec2u(m3_ax - 1u));
+                    mark_entry_fast(local_vsm_entry_index(adj_face, 3u, m3_pxy));
+                  }
+                }
+              }
+            }
+          }
         }
       }
       if (mip < LOCAL_VSM_MIP_COUNT - 1u && (light_moved || (lane & 7u) == 0u)) {

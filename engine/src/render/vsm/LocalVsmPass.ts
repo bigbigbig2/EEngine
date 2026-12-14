@@ -521,12 +521,29 @@ export class LocalVsmPass {
     this.constantsU32[28] = vsmResources.capabilities.atlasDimension >>> 0;
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     this.constantsU32[30] = dirtyBudget >>> 0;
+    const revertDynamicF2 = captureAmortizationOff("revert.local-vsm-dynamic-f2");
+    let movedLightCount = 0;
+    for (let i = 0; i < plan.lightCount; i++) {
+      if ((plan.headerWords[i * LOCAL_VSM_LIGHT_HEADER_WORDS + 3]! & 0x10000) !== 0) {
+        movedLightCount++;
+      }
+    }
+    // Card F2 Roofline bound: enable 2x2 half-res demand + mip+1 smooth fallback for hero dynamic
+    // lights (<= 2 moving lights, or caster-only damage with <= 4 total lights); when 3+ local lights
+    // move simultaneously (e.g. 8-light 1080p full-dynamic rebuild), keep quarter-res stride=4 + full
+    // 8-neighbor corner dilation + F3 cube-seam pre-marking + mip 3 fallback to stay within the 1.40 ms budget.
+    const useHalfResDemand =
+      !revertDynamicF2 &&
+      ((movedLightCount > 0 && movedLightCount <= 2) ||
+        (checkCasterDamage && movedLightCount === 0 && plan.lightCount <= 4));
     const ctrlLow =
       (needInitSnapshots ? 1 : 0) |
       (checkCasterDamage ? 2 : 0) |
       (forceGlobalSceneInvalidate ? 4 : 0) |
       (revertDynamic ? 8 : 0) |
-      (plan.anyTransformChanged ? 16 : 0);
+      (plan.anyTransformChanged ? 16 : 0) |
+      (useHalfResDemand ? 32 : 0) |
+      (revertDynamicF2 ? 64 : 0);
     this.constantsU32[31] = ((highWaterCount << 8) | ctrlLow) >>> 0;
 
     const constantsBuf = this.resources.getBuffer("constants");
@@ -617,8 +634,9 @@ export class LocalVsmPass {
         { binding: 4, resource: { buffer: requestedBitsBuf } },
       ],
     });
-    const qW = Math.ceil(inputs.width / 4);
-    const qH = Math.ceil(inputs.height / 4);
+    const demandStride = useHalfResDemand ? 2 : 4;
+    const qW = Math.ceil(inputs.width / demandStride);
+    const qH = Math.ceil(inputs.height / demandStride);
 
     const allocPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
       label: "LocalVSM/demand_and_allocate",

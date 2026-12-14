@@ -1015,21 +1015,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let m4_refl = (frame.work.w & 8u) == 0u;
   if (!m4_refl) {
     let item_alpha = unpack2x16float(item.mask_alpha >> 16u).x;
-    let mirror_fine_max = select(3.0, GI_WORLD_TRACE_FINE_RADIUS, item_alpha < 0.01);
     let mirror_t_max = select(144.0, 512.0, gi_world_trace_has_far());
-    let hit = gi_world_trace_cone(item.origin, item.direction, mirror_t_max, mirror_fine_max);
+    let hit = gi_world_trace_cone_coarse(item.origin, item.direction, mirror_t_max);
     var rad709 = vec3f(0.0);
     var dist = -1.0;
     var valid = false;
     if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
       let hit_n = gi_world_hit_facing_normal(hit, item.direction);
-      let cache_p = gi_world_hit_cache_point(hit, item.direction);
+      let is_dynamic_hit = (u32(hit.reserved3) & 8u) != 0u;
+      let cache_p = select(gi_world_hit_cache_point(hit, item.direction), vec4f(hit.position, 0.0), is_dynamic_hit);
       var sc = gi_world_radiance_bilinear_ex(cache_p.xyz, hit_n, u32(cache_p.w + 0.5));
-      if (!sc.ready) {
+      if (!sc.ready && !is_dynamic_hit) {
         sc = gi_world_radiance_bilinear_lookup(hit.position, hit_n);
       }
-      if (sc.ready) {
-        rad709 = max(sc.Lo, vec3f(0.0));
+      if (sc.ready || is_dynamic_hit) {
+        rad709 = select(vec3f(0.0), max(sc.Lo, vec3f(0.0)), sc.ready);
         dist = min(max(hit.t, 0.0), 65000.0);
         valid = true;
       }
@@ -1105,19 +1105,36 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   // short inside L2 air as CLEAR_TO_END/UNKNOWN instead of returning ESCAPE.
   let trace_t_max = select(144.0, 512.0, gi_world_trace_has_far());
   let cont_t_cap = select(42.0, GI_WORLD_TRACE_FAR_RADIUS, gi_world_trace_has_far());
-  var hit = gi_world_trace_cone(item.origin, world_dir, trace_t_max, mirror_fine_max);
-  if (
-    hit.kind == ${GI_WORLD_TRACE_KIND.unknown}u &&
-    hit.steps >= GI_WORLD_TRACE_S_MAX &&
-    hit.t > 2.0 &&
-    hit.t < cont_t_cap
-  ) {
-    // Escaping window/atrium ray spent most of its 48-step budget inside fine interior bricks; run a coarse-only
-    // continuation (fineMaxT = 0.0 -> 3.5 m / 14.0 m empty-brick DDA) to either confirm sky escape or hit far outer walls.
-    let base_t = hit.t;
-    var cont = gi_world_trace_cone(item.origin + world_dir * base_t, world_dir, trace_t_max - base_t, 0.0);
-    cont.t += base_t;
-    hit = cont;
+  // Single inlined call site for local OBB/mip0 + single 2-pass loop for SDF + coarse continuation
+  // cuts SPIR-V size & PSO cold compile time by >2.5x while preserving identical continuation semantics.
+  let local_hit = gi_world_trace_local_instances(item.origin, world_dir, trace_t_max, 1.0, true);
+  let has_local_hit = local_hit.kind == ${GI_WORLD_TRACE_KIND.hit}u;
+  var hit: GiWorldHit;
+  var trace_origin = item.origin;
+  var trace_max_t = select(trace_t_max, local_hit.t, has_local_hit);
+  var trace_fine_max = mirror_fine_max;
+  var base_t = 0.0;
+  for (var trace_pass = 0u; trace_pass < 2u; trace_pass++) {
+    hit = gi_world_trace_sdf_only(trace_origin, world_dir, trace_max_t, trace_fine_max, true);
+    hit.t += base_t;
+    if (
+      trace_pass == 0u &&
+      !has_local_hit &&
+      hit.kind == ${GI_WORLD_TRACE_KIND.unknown}u &&
+      hit.steps >= GI_WORLD_TRACE_S_MAX &&
+      hit.t > 2.0 &&
+      hit.t < cont_t_cap
+    ) {
+      base_t = hit.t;
+      trace_origin = item.origin + world_dir * base_t;
+      trace_max_t = trace_t_max - base_t;
+      trace_fine_max = 0.0;
+      continue;
+    }
+    break;
+  }
+  if (has_local_hit && (hit.kind != ${GI_WORLD_TRACE_KIND.hit}u || local_hit.t <= hit.t)) {
+    hit = local_hit;
   }
   var rad709 = vec3f(0.0);
   var store_dist = -1.0;
@@ -1214,17 +1231,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
     }
 
+    let is_dynamic_hit = (u32(hit.reserved3) & 8u) != 0u;
     var cache_rad709 = vec3f(0.0);
     var cache_ready = false;
     if (screen_w < 0.999) {
-      let cache_p = gi_world_hit_cache_point(hit, world_dir);
-      var sc = gi_world_radiance_cone_ex(cache_p.xyz, hit_n, -world_dir, item_r, cone_radius, u32(cache_p.w + 0.5));
-      if (!sc.ready) {
-        sc = gi_world_radiance_cone_ex(hit.position, hit_n, -world_dir, item_r, cone_radius, 0u);
-      }
-      if (sc.ready) {
-        cache_rad709 = max(sc.Lo, vec3f(0.0));
-        cache_ready = true;
+      // Single inlined call site to gi_world_radiance_cone_ex (1..2 attempts): dynamic hits query
+      // read-only (create = 0u) at hit.position; static hits try projected cache_p then hit.position.
+      let cache_p = select(gi_world_hit_cache_point(hit, world_dir), vec4f(hit.position, 0.0), is_dynamic_hit);
+      let max_attempts = select(2u, 1u, is_dynamic_hit);
+      for (var attempt = 0u; attempt < max_attempts; attempt++) {
+        let q_pos = select(hit.position, cache_p.xyz, attempt == 0u);
+        let q_create = select(0u, u32(cache_p.w + 0.5), attempt == 0u);
+        let sc = gi_world_radiance_cone_ex(q_pos, hit_n, -world_dir, item_r, cone_radius, q_create);
+        if (sc.ready) {
+          cache_rad709 = max(sc.Lo, vec3f(0.0));
+          cache_ready = true;
+          break;
+        }
       }
     }
 
@@ -1239,6 +1262,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       valid = true;
     } else if (cache_ready) {
       rad709 = cache_rad709;
+      store_dist = -(hit_dist + 2.0);
+      valid = true;
+    } else if (is_dynamic_hit) {
+      // Dynamic shutter / occluder hit off-screen: commit finite shadowed occluder instead of leaking sky.
+      rad709 = vec3f(0.0);
       store_dist = -(hit_dist + 2.0);
       valid = true;
     }

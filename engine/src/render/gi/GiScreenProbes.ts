@@ -1301,6 +1301,7 @@ export class GiScreenProbes {
         { binding: 3, resource: traceRes.coarseAtlasView },
         { binding: 4, resource: { buffer: traceRes.window } },
         { binding: 7, resource: traceRes.linearSampler },
+        { binding: 8, resource: { buffer: traceRes.sdfBlob } },
       ],
     });
     const worldTraceG1 = this.bindGroups.create(this.device, {

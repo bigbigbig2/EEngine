@@ -9,16 +9,43 @@ import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
 
 export const NATIVE_LOCAL_VSM_SAMPLER_BINDING = 31;
 
+/**
+ * Pure CPU exact mirror of Card F4 local VSM shadow terminator & geometric horizon attenuation
+ * (Estevez & Chiang 2019 smooth horizon + curvature chord lift; zero effect on flat geometry where N_g == N_s).
+ */
+export function localVsmTerminatorTerms(
+  ndlGeom: number,
+  ndlShading: number,
+  dotGeomShading: number
+): { readonly occluded: boolean; readonly horizonVis: number; readonly termLiftScale: number; readonly blendToShading: number } {
+  const cosGs = Math.min(1, Math.max(0, dotGeomShading));
+  const sinGs = Math.sqrt(Math.max(1 - cosGs * cosGs, 0));
+  const maxBackTol = Math.min(0.12, Math.max(0, sinGs * 0.55));
+  if (ndlGeom <= -maxBackTol) {
+    return { occluded: true, horizonVis: 0, termLiftScale: 0, blendToShading: 0 };
+  }
+  const edgeHi = Math.max(maxBackTol * 0.5, 0.03);
+  let horizonVis = 1.0;
+  if (ndlGeom < 0.06) {
+    const t = Math.min(1, Math.max(0, (ndlGeom - -maxBackTol) / Math.max(edgeHi - -maxBackTol, 1e-6)));
+    horizonVis = t * t * (3 - 2 * t);
+  }
+  const termGap = Math.max(ndlShading - ndlGeom, 0);
+  const blendToShading = Math.min(1, Math.max(0, termGap * 2.5)) * 0.5;
+  const termLiftScale = Math.min(1.25, Math.max(0, termGap * 1.6));
+  return { occluded: false, horizonVis, termLiftScale, blendToShading };
+}
+
 export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
   const multiTapBody = singleTapOnly
     ? `  let v = LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
   let off = vec2f(rot_cs.x * v.x - rot_cs.y * v.y, rot_cs.y * v.x + rot_cs.x * v.y);
-  return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth);`
+  return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth) * horizon_vis;`
     : `  if (single_tap) {
     // V2-W3 MegaLights coherent 1-tap HW 2x2 bilinear compare with IGN Vogel jitter (denoised by ReBLUR-lite).
     let v = LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
     let off = vec2f(rot_cs.x * v.x - rot_cs.y * v.y, rot_cs.y * v.x + rot_cs.x * v.y);
-    return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth);
+    return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth) * horizon_vis;
   }
 
   var filter_radius_texels = 1.85;
@@ -56,11 +83,14 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
       }
     }
     if (blocker_count < 0.5) {
-      return 1.0;
+      return horizon_vis;
     }
     let avg_blocker = blocker_sum / blocker_count;
     let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
-    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
+    // Card F2: 1.25-texel Nyquist anti-aliasing floor prevents hard texel stair-stepping on small moving point lights
+    // once TAA static_lock unlocks, while leaving larger physical penumbrae untouched.
+    let min_pcss_texels = select(1.25, 0.75, revert_f2);
+    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), min_pcss_texels, 3.5);
     if (revert_pcss_umbra) {
       if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
         return 0.0;
@@ -82,7 +112,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     let uv = clamp(center_texel + off, slot_min, slot_max) * atlas_inv_size;
     visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
   }
-  return visibility * 0.25;`;
+  return visibility * 0.25 * horizon_vis;`;
   return /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
 @group(1) @binding(${NATIVE_LOCAL_VSM_SAMPLER_BINDING}) var vsm_local_compare_sampler: sampler_comparison;
@@ -198,7 +228,8 @@ fn vsm_sample_local_shadow_mode(
   shadow_id: u32,
   light_pos: vec3f,
   world_pos: vec3f,
-  world_normal: vec3f,
+  geom_normal: vec3f,
+  shading_normal: vec3f,
   pixel_xy: vec2f,
   single_tap: bool
 ) -> f32 {
@@ -214,9 +245,36 @@ fn vsm_sample_local_shadow_mode(
     return 1.0;
   }
   let l_dir = -to_receiver / dist;
-  let ndl = dot(world_normal, l_dir);
-  if (ndl <= 0.005) {
-    return 1.0;
+  let local_flags = (lighting_ranges.local_shadow_desc.w >> 16u) & 0xffffu;
+  let revert_normal_bias = (local_flags & 1u) != 0u;
+  let revert_f2 = (local_flags & 4u) != 0u;
+  let revert_terminator = (local_flags & 8u) != 0u;
+
+  let ndl_g = dot(geom_normal, l_dir);
+  let ndl_s = dot(shading_normal, l_dir);
+  var horizon_vis = 1.0;
+  var bias_normal = geom_normal;
+  var term_lift_scale = 0.0;
+  if (revert_terminator) {
+    if (ndl_g <= 0.005) {
+      return 1.0;
+    }
+  } else {
+    // Card F4: geometric horizon & curvature terminator guard (Estevez & Chiang 2019).
+    // Never return 1.0 on geometric backfaces (kills backlit white speckles); on flat geometry
+    // (sin_gs == 0) max_back_tol == 0 and term_lift_scale == 0 (bit-exact flat contact shadows).
+    let cos_gs = clamp(dot(geom_normal, shading_normal), 0.0, 1.0);
+    let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
+    let max_back_tol = clamp(sin_gs * 0.55, 0.0, 0.12);
+    if (ndl_g <= -max_back_tol) {
+      return 0.0;
+    }
+    horizon_vis = select(smoothstep(-max_back_tol, max(max_back_tol * 0.5, 0.03), ndl_g), 1.0, ndl_g >= 0.06);
+    let term_gap = max(ndl_s - ndl_g, 0.0);
+    let bn_raw = mix(geom_normal, shading_normal, saturate(term_gap * 2.5) * 0.5);
+    let bn_len2 = dot(bn_raw, bn_raw);
+    bias_normal = select(geom_normal, bn_raw * inverseSqrt(bn_len2), bn_len2 > 1e-6);
+    term_lift_scale = clamp(term_gap * 1.6, 0.0, 1.25);
   }
 
   let h0 = local_vsm_read_header(shadow_id);
@@ -225,23 +283,23 @@ fn vsm_sample_local_shadow_mode(
   let filter_mode = h0.info.z;
   let bias_scale = h0.params.w;
   if (face_count == 0u || first_face >= face_total || dist >= h0.params.y) {
-    return 1.0;
+    return horizon_vis;
   }
 
   let face_offset = select(0u, local_vsm_select_cube_face(to_receiver), face_count == 6u);
   let face_idx = first_face + face_offset;
   if (face_idx >= face_total) {
-    return 1.0;
+    return horizon_vis;
   }
 
   // Project un-biased position to pick the finest resident mip (0..4) with smooth coarse fallback.
   let base_clip = local_vsm_project(face_idx, world_pos);
   if (base_clip.w <= 1e-4) {
-    return 1.0;
+    return horizon_vis;
   }
   let base_ndc = base_clip.xyz / base_clip.w;
   if (abs(base_ndc.x) > 1.0 || abs(base_ndc.y) > 1.0 || base_ndc.z <= 0.0 || base_ndc.z >= 1.0) {
-    return 1.0;
+    return horizon_vis;
   }
   let base_uv = vec2f(base_ndc.x * 0.5 + 0.5, 0.5 - base_ndc.y * 0.5);
 
@@ -260,11 +318,11 @@ fn vsm_sample_local_shadow_mode(
       break;
     }
     if (status == LOCAL_VSM_DESC_EMPTY) {
-      return 1.0;
+      return horizon_vis;
     }
   }
   if (resolved_desc == 0u) {
-    return 1.0;
+    return horizon_vis;
   }
 
   // Adaptive world-space Normal Offset Bias proportional to the resolved virtual texel size.
@@ -273,31 +331,74 @@ fn vsm_sample_local_shadow_mode(
   //   already provides delta_z_ray = delta_n / cos(theta) depth clearance relative to the tangent
   //   receiver plane (n . dx = 0). Requiring delta_n / cos(theta) >= R_tap * world_texel * tan(theta)
   //   cancels 1 / cos(theta) on both sides, yielding delta_n ~ world_texel * sin(theta) (slope_scale).
-  //   Multiplying by tan(theta) double-divided by cos(theta) (5.46 * world_texel at ndl = 0.285),
-  //   pushing Hall north wall low 5..9 cm south into the hall and widening the east doorway lit wedge.
-  let local_flags = (lighting_ranges.local_shadow_desc.w >> 16u) & 0xffffu;
-  let revert_normal_bias = (local_flags & 1u) != 0u;
   let focal_scale = local_vsm_focal_scale(face_idx);
-  let axis_f = f32(local_vsm_mip_axis(resolved_mip));
+  var axis_f = f32(local_vsm_mip_axis(resolved_mip));
   let face_texels = axis_f * f32(LOCAL_VSM_PAGE_SIZE);
-  let world_texel = (2.0 * base_clip.w / focal_scale) / face_texels;
+  var world_texel = (2.0 * base_clip.w / focal_scale) / face_texels;
+  let ndl = clamp(ndl_g, 0.0, 1.0);
   let slope_scale = sqrt(max(1.0 - ndl * ndl, 0.0));
   let slope_tan = clamp(slope_scale / max(ndl, 0.22), 0.0, 3.2);
   let bias_world = select(
-    world_texel * bias_scale * (0.35 + 0.85 * slope_scale),
+    world_texel * bias_scale * (0.35 + 0.85 * slope_scale + term_lift_scale),
     world_texel * bias_scale * (0.6 + 0.95 * slope_tan),
     revert_normal_bias
   );
   let ray_bias = select(world_texel * 0.35, world_texel * 0.5, revert_normal_bias);
-  let biased_world = world_pos + world_normal * bias_world + l_dir * ray_bias;
+  let biased_world = world_pos + bias_normal * bias_world + l_dir * ray_bias;
 
-  let clip = local_vsm_project(face_idx, biased_world);
+  // Card F3: re-select cubemap face, re-project biased_world, and re-resolve virtual page descriptor
+  // whenever normal/ray bias pushes the sample point across a 90-degree face seam or virtual page edge.
+  var sample_face_idx = face_idx;
+  if (!revert_f2 && face_count == 6u) {
+    let biased_face_offset = local_vsm_select_cube_face(biased_world - light_pos);
+    let cand_face = first_face + biased_face_offset;
+    if (cand_face < face_total) {
+      sample_face_idx = cand_face;
+    }
+  }
+  let clip = local_vsm_project(sample_face_idx, biased_world);
   if (clip.w <= 1e-4) {
-    return 1.0;
+    return horizon_vis;
   }
   let ndc = clip.xyz / clip.w;
   let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let ref_depth = clamp(ndc.z + 1.5e-5, 0.0, 1.0);
+
+  if (!revert_f2) {
+    let uv_clamped = clamp(uv, vec2f(0.0), vec2f(0.999999));
+    let axis_u = u32(axis_f);
+    let biased_page = min(vec2u(uv_clamped * axis_f), vec2u(axis_u - 1u));
+    if (sample_face_idx != face_idx || any(biased_page != resolved_page)) {
+      var re_desc = 0u;
+      var re_mip = 0u;
+      var re_page = vec2u(0u);
+      for (var m = 0u; m < LOCAL_VSM_MIP_COUNT; m++) {
+        let ax = local_vsm_mip_axis(m);
+        let pxy = min(vec2u(uv_clamped * f32(ax)), vec2u(ax - 1u));
+        let d = local_vsm_read_descriptor(sample_face_idx, m, pxy);
+        let status = (d >> 24u) & 0xfu;
+        if (status == LOCAL_VSM_DESC_VALID) {
+          re_desc = d;
+          re_mip = m;
+          re_page = pxy;
+          break;
+        }
+        if (status == LOCAL_VSM_DESC_EMPTY) {
+          return horizon_vis;
+        }
+      }
+      if (re_desc != 0u) {
+        resolved_desc = re_desc;
+        resolved_mip = re_mip;
+        resolved_page = re_page;
+        axis_f = f32(local_vsm_mip_axis(re_mip));
+        let re_focal = local_vsm_focal_scale(sample_face_idx);
+        world_texel = (2.0 * clip.w / re_focal) / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
+      } else if (sample_face_idx != face_idx) {
+        return horizon_vis;
+      }
+    }
+  }
 
   let slot_x = f32(resolved_desc & 0x3ffu);
   let slot_y = f32((resolved_desc >> 10u) & 0x3ffu);
@@ -313,7 +414,7 @@ fn vsm_sample_local_shadow_mode(
   let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
 
   if (filter_mode == 0u) {
-    return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, atlas_inv_size, ref_depth);
+    return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, atlas_inv_size, ref_depth) * horizon_vis;
   }
 
   let phase = (lighting_ranges.local_shadow_desc.w >> 8u) & 0xffu;
@@ -327,10 +428,11 @@ fn vsm_sample_local_shadow(
   shadow_id: u32,
   light_pos: vec3f,
   world_pos: vec3f,
-  world_normal: vec3f,
+  geom_normal: vec3f,
+  shading_normal: vec3f,
   pixel_xy: vec2f
 ) -> f32 {
-  return vsm_sample_local_shadow_mode(shadow_id, light_pos, world_pos, world_normal, pixel_xy, false);
+  return vsm_sample_local_shadow_mode(shadow_id, light_pos, world_pos, geom_normal, shading_normal, pixel_xy, false);
 }
 `;
 }

@@ -371,7 +371,7 @@ function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
 export function giDiffLightSnapshots(
   previous: readonly GiLightCpuRecord[],
   next: readonly GiLightCpuRecord[]
-): { readonly fullReset: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
+): { readonly fullReset: boolean; readonly hadStep: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
   const prevById = new Map<number, GiLightCpuRecord>();
   for (const l of previous) {
     prevById.set(l.id, l);
@@ -383,16 +383,29 @@ export function giDiffLightSnapshots(
 
   const raw: GiDirtyBox[] = [];
   let fullReset = false;
+  let hadStep = false;
 
   for (const l of next) {
     const old = prevById.get(l.id);
     if (old !== undefined && sameLightRecord(old, l)) {
       continue;
     }
+    if (old === undefined) {
+      hadStep = true;
+    } else {
+      const oldLum = lum709(old.colorIntensity[0], old.colorIntensity[1], old.colorIntensity[2]);
+      const newLum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
+      const maxLum = Math.max(oldLum, newLum, 1e-4);
+      const maxRange = Math.max(old.range, l.range, 1e-4);
+      if (Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
+        hadStep = true;
+      }
+    }
     const bNew = lightAabb(l);
     const bOld = old !== undefined ? lightAabb(old) : null;
     if (bNew === null || (old !== undefined && bOld === null)) {
       fullReset = true;
+      hadStep = true;
       break;
     }
     raw.push(bNew);
@@ -413,6 +426,7 @@ export function giDiffLightSnapshots(
       if (nextById.has(old.id)) {
         continue;
       }
+      hadStep = true;
       const bOld = lightAabb(old);
       if (bOld === null) {
         fullReset = true;
@@ -422,10 +436,10 @@ export function giDiffLightSnapshots(
     }
   }
   if (fullReset) {
-    return { fullReset: true, dirtyBoxes: [] };
+    return { fullReset: true, hadStep: true, dirtyBoxes: [] };
   }
   const { boxes } = giCompactDirtyBoxesLinear(raw, GI_DIRTY_COMPACT_BOX_LIMIT);
-  return { fullReset: false, dirtyBoxes: boxes };
+  return { fullReset: false, hadStep, dirtyBoxes: boxes };
 }
 
 /** Extracts CPU light records from `GPULightCollection.source.elements`. */
@@ -698,9 +712,9 @@ export class GiLightGrid {
   sync(
     lights: GPULightCollection | undefined,
     referenceCamera: readonly [number, number, number]
-  ): { readonly changed: boolean; readonly fullReset: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
+  ): { readonly changed: boolean; readonly fullReset: boolean; readonly hadStep: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
     if (this.destroyed) {
-      return { changed: false, fullReset: false, dirtyBoxes: [] };
+      return { changed: false, fullReset: false, hadStep: false, dirtyBoxes: [] };
     }
     const rev = lights?.publicationRevision ?? 0;
     const origin = giWorldSdfPageCoord(referenceCamera, 1);
@@ -713,14 +727,14 @@ export class GiLightGrid {
     const revChanged = rev !== this.lastRevision || overrideRevision !== this.lastOverrideRevision;
 
     if (!revChanged && !originChanged) {
-      return { changed: false, fullReset: false, dirtyBoxes: [] };
+      return { changed: false, fullReset: false, hadStep: false, dirtyBoxes: [] };
     }
 
     const nextSnapshot = revChanged ? giExtractLightRecords(lights) : this.lastSnapshot;
     const diff =
       revChanged && this.lastRevision !== -1
         ? giDiffLightSnapshots(this.lastSnapshot, nextSnapshot)
-        : { fullReset: false, dirtyBoxes: [] as readonly GiDirtyBox[] };
+        : { fullReset: false, hadStep: false, dirtyBoxes: [] as readonly GiDirtyBox[] };
 
     const prevLightCount = this.lightCount;
     const prevTailWords = this.tailPoolWords;
@@ -831,7 +845,7 @@ export class GiLightGrid {
     this.lastOverrideRevision = overrideRevision;
     this.lastOrigin = origin;
     this.lastSnapshot = nextSnapshot;
-    return { changed: revChanged, fullReset: diff.fullReset, dirtyBoxes: diff.dirtyBoxes };
+    return { changed: revChanged, fullReset: diff.fullReset, hadStep: diff.hadStep, dirtyBoxes: diff.dirtyBoxes };
   }
 
   destroy(): void {

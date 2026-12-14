@@ -5871,7 +5871,9 @@ export class Renderer {
                 temporalPhase: temporalPolicy !== "bypass" ? frameIndex % VSM_FILTER_NOISE_PHASES : 0,
                 flags:
                   (Number(captureAmortizationOff("revert.direct-local-vsm-normal-bias")) << 0) |
-                  (Number(captureAmortizationOff("revert.direct-local-pcss-umbra")) << 1)
+                  (Number(captureAmortizationOff("revert.direct-local-pcss-umbra")) << 1) |
+                  (Number(captureAmortizationOff("revert.local-vsm-dynamic-f2")) << 2) |
+                  (Number(captureAmortizationOff("revert.local-vsm-terminator-f4")) << 3)
               }
             : undefined;
         finalPixelLighting = state.lighting.prepare(
