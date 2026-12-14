@@ -343,6 +343,17 @@ export {
   type SharedShadowVolumeCloudInputs,
 } from "./render/lighting/SharedShadowVolumePass.js";
 export {
+  SolidGlassRefractionPass,
+  type SolidGlassRefractionEncodeInput,
+  type SolidGlassFogInputs,
+  type SolidGlassSharedShadowInputs,
+} from "./render/lighting/SolidGlassRefractionPass.js";
+export {
+  RefractiveCausticsPass,
+  type RefractiveCausticsEncodeInput,
+  type RefractiveCasterWorldBounds,
+} from "./render/lighting/RefractiveCausticsPass.js";
+export {
   LOCAL_EXPOSURE_GRID_X,
   LOCAL_EXPOSURE_GRID_Y,
   LOCAL_EXPOSURE_GRID_Z,

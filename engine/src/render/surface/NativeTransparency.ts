@@ -21,6 +21,8 @@ import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
+import { LINEAR_REC2020_TO_REC709_WGSL } from "../../shaders/working_color.js";
+import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
 import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
 import {
@@ -80,6 +82,22 @@ export interface NativeSeparateCompositeFrame {
   readonly jitterUv: readonly [number, number];
 }
 
+export interface NativeRefractiveFrontGbufFrame {
+  readonly geometry: NativeSurfaceGeometry;
+  readonly publication: GpuNativeMaterialPublication;
+  readonly capacity: number;
+  readonly execution: ViewGeometryExecution;
+  readonly camera: GPUBuffer;
+  readonly preExposure: GPUBuffer;
+  readonly frameIndex: number;
+  readonly lightingDiagnostic: number;
+  readonly worldToUnit: number;
+  readonly opaqueDepth: GPUTexture;
+  readonly glassGbuf: GPUTexture;
+  readonly glassDepth: GPUTexture;
+  readonly virtualFeedback?: GPUBuffer;
+}
+
 interface Allocation {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
@@ -121,6 +139,9 @@ export class NativeTransparency {
   private compositeReady: Promise<void> | null = null;
   private compositeParamsBuffer: GPUBuffer | null = null;
   private readonly compositeParamsData = new Float32Array(4);
+  private separateTermsPipeline: GPUComputePipeline | null = null;
+  private separateTermsLayout: GPUBindGroupLayout | null = null;
+  private separateTermsReady: Promise<void> | null = null;
   constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     const prepareLayout = graphics.device.createBindGroupLayout({
@@ -333,7 +354,7 @@ export class NativeTransparency {
     }
     if (
       frame.publication.transparentRoutes.some(
-        (route) => route.order === "oit" && route.program.virtualTextures
+        (route) => route.order === "oit" && !route.refractive && route.program.virtualTextures
       ) &&
       !frame.virtualFeedback
     ) {
@@ -457,7 +478,7 @@ export class NativeTransparency {
             : { view: createNativeTextureView(frame.depth), depthReadOnly: true }
         });
         for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-          if (route.order !== "oit") {
+          if (route.order !== "oit" || route.refractive) {
             continue;
           }
           const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
@@ -580,7 +601,7 @@ export class NativeTransparency {
     }
     if (
       frame.publication.transparentRoutes.some(
-        (route) => route.order === "separate" && route.program.virtualTextures
+        (route) => route.order === "separate" && !route.refractive && route.program.virtualTextures
       ) &&
       !frame.virtualFeedback
     ) {
@@ -653,7 +674,7 @@ export class NativeTransparency {
         }
       });
       for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-        if (route.order !== "separate") {
+        if (route.order !== "separate" || route.refractive) {
           continue;
         }
         if (first) {
@@ -813,6 +834,250 @@ export class NativeTransparency {
     pass.end();
   }
 
+  /**
+   * Capture-only RGB transmission delta writer for Separate Translucency (`0 B` and 0 passes when unarmed).
+   * Writes `delta = (sep.rgb + (sep.a - 1) * opaque.rgb) / preExposure` (Rec.2020 -> Rec.709) into
+   * the shared `term_transmission` buffer on covered Separate Translucency pixels.
+   */
+  encodeSeparateTranslucencyTermsCapture(
+    command: GPUCommandContext,
+    frame: {
+      readonly opaqueHdr: GPUTexture;
+      readonly separateHdr: GPUTexture;
+      readonly preExposure: GPUBuffer;
+      readonly transmissionTermsBuffer: GPUBuffer;
+      readonly width: number;
+      readonly height: number;
+    }
+  ): void {
+    if (this.stopped || command.closed || !lightingTermsCaptureArmed()) {
+      return;
+    }
+    const device = this.graphics.device;
+    if (this.separateTermsPipeline === null || this.separateTermsLayout === null) {
+      if (this.separateTermsReady === null) {
+        const layout = device.createBindGroupLayout({
+          label: "Transparency/separate terms capture layout",
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+          ]
+        });
+        this.separateTermsLayout = layout;
+        const mod = device.createShaderModule({
+          label: "Transparency/separate terms capture wgsl",
+          code: /* wgsl */ `
+${LINEAR_REC2020_TO_REC709_WGSL}
+@group(0) @binding(0) var opaque_hdr: texture_2d<f32>;
+@group(0) @binding(1) var separate_hdr: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> pre_exp_buf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> trans_terms: array<vec2u>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sep_dims = textureDimensions(separate_hdr);
+  if (any(id.xy >= sep_dims)) {
+    return;
+  }
+  let px = vec2i(id.xy);
+  let sep = textureLoad(separate_hdr, px, 0);
+  if (sep.a >= 0.999 && sep.r + sep.g + sep.b <= 1.0e-6) {
+    return;
+  }
+  let op_dims = textureDimensions(opaque_hdr);
+  let op_px = clamp(
+    vec2i((vec2f(id.xy) + vec2f(0.5)) / vec2f(sep_dims) * vec2f(op_dims)),
+    vec2i(0),
+    max(vec2i(op_dims) - vec2i(1), vec2i(0))
+  );
+  let opaque = textureLoad(opaque_hdr, op_px, 0);
+  let pre_exp = max(pre_exp_buf[0], 1.0e-20);
+  let delta_2020 = sep.rgb + (sep.a - 1.0) * opaque.rgb;
+  let delta_709 = clamp(
+    eengine_linear_rec2020_to_rec709(delta_2020) / pre_exp,
+    vec3f(-65504.0),
+    vec3f(65504.0)
+  );
+  let idx = id.y * sep_dims.x + id.x;
+  if (idx < arrayLength(&trans_terms)) {
+    trans_terms[idx] = vec2u(pack2x16float(delta_709.rg), pack2x16float(vec2f(delta_709.b, 1.0)));
+  }
+}
+`
+        });
+        this.separateTermsReady = PipelineCompilationQueue.forDevice(device)
+          .run(
+            () =>
+              device.createComputePipelineAsync({
+                label: "Transparency/separate terms capture",
+                layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+                compute: { module: mod, entryPoint: "main" }
+              }),
+            "Transparency/separate terms capture",
+            PipelineCompilationPriority.Material
+          )
+          .then((pipeline) => {
+            this.separateTermsPipeline = pipeline;
+          })
+          .catch(() => {
+            this.separateTermsReady = null;
+          });
+      }
+      return;
+    }
+    const pass = command.gpu_encoder.beginComputePass({ label: "Transparency/separate terms capture" });
+    pass.setPipeline(this.separateTermsPipeline);
+    pass.setBindGroup(
+      0,
+      this.groups.create(device, {
+        layout: this.separateTermsLayout,
+        entries: [
+          { binding: 0, resource: createNativeTextureView(frame.opaqueHdr) },
+          { binding: 1, resource: createNativeTextureView(frame.separateHdr) },
+          { binding: 2, resource: { buffer: frame.preExposure } },
+          { binding: 3, resource: { buffer: frame.transmissionTermsBuffer } }
+        ]
+      })
+    );
+    pass.dispatchWorkgroups(Math.ceil(frame.width / 8), Math.ceil(frame.height / 8));
+    pass.end();
+  }
+
+  /**
+   * Card I/M6 Refractive Front G-Buffer (`Transparency/RefractiveFrontGbuf`, Scope 387):
+   * rasterizes front-facing refractive solid meshes (`route.refractive === true`, `transmission_factor > 0`)
+   * into transient `rgba32uint` (`N_sh`, `N_geom`, `sqrt(baseColor/roughness)`, `matSlot | (instOrd << 16)`)
+   * + Reverse-Z `depth32float`, strictly rejecting fragments behind opaque `opaqueDepth`.
+   */
+  encodeRefractiveFrontGbuf(
+    command: GPUCommandContext,
+    frame: NativeRefractiveFrontGbufFrame
+  ): void {
+    if (this.stopped || command.closed || !frame.publication.hasRefractiveTransmission) {
+      return;
+    }
+    const device = this.graphics.device;
+    if (
+      frame.glassGbuf.format !== "rgba32uint" ||
+      frame.glassDepth.format !== "depth32float" ||
+      frame.opaqueDepth.format !== "depth32float" ||
+      frame.glassGbuf.width !== frame.opaqueDepth.width ||
+      frame.glassGbuf.height !== frame.opaqueDepth.height ||
+      frame.glassDepth.width !== frame.opaqueDepth.width ||
+      frame.glassDepth.height !== frame.opaqueDepth.height
+    ) {
+      throw new RangeError(
+        "Refractive front G-Buffer requires matched rgba32uint target, glass depth32float, and opaque depth32float"
+      );
+    }
+    if (
+      frame.publication.transparentRoutes.some(
+        (route) => route.refractive && route.program.virtualTextures
+      ) &&
+      !frame.virtualFeedback
+    ) {
+      throw new Error("Refractive front G-Buffer requires the shared frame VT feedback writer");
+    }
+    const state = this.ensureAllocation(frame.geometry, frame.publication);
+    const encoder = command.gpu_encoder;
+    command.onFinished.addOne(() => {
+      this.lastFence = command.gpuDone;
+    });
+    command.writeBuffer(
+      state.separateParameters,
+      0,
+      new Float32Array([1, frame.worldToUnit, frame.frameIndex, frame.lightingDiagnostic]).buffer,
+      0,
+      16
+    );
+    encoder.copyBufferToBuffer(frame.preExposure, 0, state.separateParameters, 0, 4);
+    encoder.copyBufferToBuffer(frame.camera, 384, state.separateView, 0, 64);
+    encoder.copyBufferToBuffer(frame.camera, 128, state.separateView, 64, 64);
+    encoder.copyBufferToBuffer(frame.camera, 240, state.separateView, 128, 12);
+
+    let indirectDraws = 0;
+    frame.execution.encodePackets(command, (first) => {
+      const pass = beginNativeRenderPass(command, 387, {
+        label: "Transparency/RefractiveFrontGbuf",
+        colorAttachments: [
+          {
+            view: createNativeTextureView(frame.glassGbuf),
+            loadOp: first ? "clear" : "load",
+            storeOp: "store",
+            clearValue: [0, 0, 0, 0]
+          }
+        ],
+        depthStencilAttachment: {
+          view: createNativeTextureView(frame.glassDepth),
+          depthLoadOp: first ? "clear" : "load",
+          depthStoreOp: "store",
+          depthClearValue: 0
+        }
+      });
+      for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
+        if (!route.refractive) {
+          continue;
+        }
+        const compiled = frame.publication.forwardPipeline(bin);
+        const descriptor = route.descriptor;
+        pass.setBindGroup(
+          1,
+          this.groups.create(device, { layout: compiled.layouts[1]!, entries: [] })
+        );
+        const needsFeedback = descriptor.groups[2]!.some((entry) => entry.binding === 1);
+        pass.setBindGroup(
+          2,
+          this.groups.create(device, {
+            layout: compiled.layouts[2]!,
+            entries: [
+              { binding: 0, resource: { buffer: frame.publication.data } },
+              { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
+              { binding: 4, resource: { buffer: state.inputs[bin]! } },
+              ...(needsFeedback
+                ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
+                : [])
+            ]
+          })
+        );
+        const phaseMaterialEntries = descriptor.groups[3]!.length > 0 ? route.materialEntries : [];
+        pass.setBindGroup(
+          3,
+          this.groups.create(device, { layout: compiled.layouts[3]!, entries: phaseMaterialEntries })
+        );
+        const needsRouteUniform = descriptor.groups[0]!.some((entry) => entry.binding === 5);
+        const needsBinControl = descriptor.groups[0]!.some((entry) => entry.binding === 6);
+        const geometry = frame.geometry;
+        for (let partition = 0; partition < 2; partition++) {
+          const packetBin = bin * 2 + partition;
+          const entries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: { buffer: frame.execution.hwClusters } },
+            { binding: 2, resource: { buffer: geometry.residentClusters } },
+            { binding: 3, resource: { buffer: geometry.instances } },
+            { binding: 4, resource: { buffer: state.separateView } },
+            ...(needsRouteUniform ? [{ binding: 5, resource: { buffer: state.routes[packetBin]! } }] : []),
+            ...(needsBinControl ? [{ binding: 6, resource: { buffer: frame.execution.binControl } }] : []),
+            ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
+            { binding: 13, resource: createNativeTextureView(frame.opaqueDepth) },
+            { binding: 14, resource: { buffer: state.separateParameters } }
+          ];
+          pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
+          pass.setPipeline(compiled.pipelines[partition & 1]!);
+          const indirectOffset =
+            (VIEW_GEOMETRY_BIN_HEADER_WORDS +
+              packetBin * VIEW_GEOMETRY_BIN_WORDS +
+              VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET) *
+            4;
+          pass.drawIndirect(frame.execution.binControl, indirectOffset);
+          indirectDraws++;
+        }
+      }
+      pass.end();
+    });
+    recordNativeFact(encoder, "transparency.refractiveIndirectDraws", indirectDraws);
+  }
+
   private allocate(
     geometry: NativeSurfaceGeometry,
     publication: GpuNativeMaterialPublication
@@ -960,5 +1225,8 @@ export class NativeTransparency {
     this.compositePipeline = null;
     this.compositeLayout = null;
     this.compositeReady = null;
+    this.separateTermsPipeline = null;
+    this.separateTermsLayout = null;
+    this.separateTermsReady = null;
   }
 }

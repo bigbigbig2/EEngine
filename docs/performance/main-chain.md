@@ -107,5 +107,19 @@ verifies:
 | 物理闭环、松针 `SW-OMM` 与关闭态 `zero-tax` | `terms-check 3/3 PASS` · `zero-tax 4/4` | **`terms-check 3/3 PASS (<= 0.0345%)`** · **`pg-t3-white-furnace PASS`** · **`zero-tax 4/4 (0 Pass / 0 B)`** | `swOmmSkipRate = 94.14%`、`glassRgRatio = 3.69`、`mlMultiZeroBiasRatio = 0.958`、`mlTwoActiveRatio = 2.000`、`SharedShadowVolume` 雾关严格 `0 Pass / 0 B` |
 | H2 专项核 RGA ISA（`gfx1100`） | 19/19 核 `0 B spill` | **全核 `0 B spill / 0 error`** | `megalights_v2_stoch_ray_gen 63 VGPR / 1.5 KiB LDS PASS`、`det_direct_nolocal 68 VGPR / 0 B LDS PASS`、`shade_lit_stoch 72 VGPR / 0 B LDS PASS`、`cwbvh8_trace_opaque 2.00 KiB LDS (Turing 16 blk/SM + 32 KiB L1)`、`temporal_reblur_lite 54 VGPR PASS` |
 
+## 6. Card I/M6 参与介质 GI/SDF 耦合、实体玻璃折射/通用焦散与多域真值账实测账（RTX 2060 SUPER `8 GiB`，解锁 `1920–1935 MHz` Boost，2026-12-14）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`，`1920–1935 MHz` 正常 Boost，未锁频）、1920×1080、严格串行单 GPU；Froxel 活跃时强制退役屏幕空间 `LightShaftsPass`（`0 Pass / 0 B`），`FogView` 接入纯只读（`0` 原子）`L1/L2 World SDF` $V_{\text{sky}}$ / 墙体点光遮挡 + `SHaRC 2.0` + 0 帧 `SkyCloudField SH-L2` Funk-Hecke HG 卷积，新增面向任意三角网格的 `SolidGlassRefractionPass`（Scope 386/387）与 `RefractiveCausticsPass`（Scope 384/385，无折射材质严格 `0 Pass / 0 B`），补齐 `term_media` 与 `term_transmission` 多域捕获写入器（`pendingRows: 2 → 0`）。原始收据：`.local/diagnostics/roofline-audit-20261214-{201531,201643,201736}/`、`.local/diagnostics/roofline-zero-tax-20261214-201824/`、`.local/diagnostics/compare-20261214-201908/`、`.local/diagnostics/pg-t3-white-furnace-20261214-201516/`、`.local/validation/a2-terms-20261214T201512.json`、`.local/validation/volume-vdb-parity-20261214T201204.json`。
+
+| 维度 / 机位 | Card H2 终态（`7232b5a0`） | **Card I/M6 终态（`1920–1935 MHz` Boost）** | 备注与物理/Roofline 核验 |
+| --- | ---: | ---: | --- |
+| `pg-lighting-parity / hall,floor,atrium @ 1.0×` (`cmdP50`) | `16.75 · 17.22 · 17.20 ms` | **`16.89 · 17.16 · 17.22 ms`** | 均 `17.09 vs 17.06 ms`（零退化）；非折射场景严格 `30` Pass、`0` 未建模、`storm = 0` |
+| `pg-lighting-parity / hall,floor,atrium @ 0.67× TSR` (`cmdP50`) | `10.12 · 10.14 · 10.40 ms` | **`10.15 · 10.17 · 10.53 ms`** | `storm = 0`、零新增 Pass 税 |
+| `1.0×` 运动长尾（`--motion`）& 关闭态 `zero-tax` | `hall 16.77 ms PASS` · `4/4` | **`hall 16.95 / P99 17.74 ms PASS`** · **`zero-tax 4/4 (0 Pass / 0 B)`** | 连续运动零尖峰，四项关闭态全归零 |
+| `terms-check` 多域真值闭环 & `pg-t3-white-furnace` | `3/3 PASS · pendingRows = 2` | **`3/3 PASS (<= 0.0346%) · pendingRows = 0`** · **`White Furnace PASS`** | `term_media` 与 `term_transmission` 实卡捕获全通且关态严格 `0 B` |
+| `card-i-m6-media-glass` 实卡 5 项门禁 & `W-T1` OpenVDB Cycles | — | **5/5 GPU 门禁 PASS · OpenVDB Cycles `W-T1` PASS** | `LightShafts = 0 B`、密封暗室室外雾泄漏 `0.00060`、穿墙点光被挡 `0.00008`、绿釉玻璃双界面折射/焦散峰值 `12.91`（`17×` 汇聚）移除归 `0 B`；Blender 5.3.1 OpenVDB `bounces 64 vs 128` 截断差 `6.42e-8`、透射误差 `0.00561`、银边比 `18.27×` |
+| 8-seed Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 8.1047` / 均 `FLIP 0.2220` | 均 **`JOD 8.0988`** / 均 **`FLIP 0.2224`** | `hall 7.765 / floor 7.815 / shafts 8.471 / corridor 8.152 / atrium 8.055 / glass 8.335`，0 invalid，目视 `shafts/glass/hall` 干净 |
+| Card `I/M6` 新增/改动核 RGA ISA（`gfx1100`） | — | **4/4 核 `0 B spill / 0 error`** | `volumetric_fog_gi_coupled 97 VGPR / 0 B LDS`、`solid_glass_refraction 108 VGPR / 2 KiB LDS`、`refractive_caustics 90 VGPR / 2 KiB LDS` |
+
 未做：`V2-W4B`（材质生态扩展、GPU 蒙皮）未开卡；1650 Ti 跨卡实测留待第二设备在 **J** 补齐。
 

@@ -423,7 +423,10 @@ export class Renderer {
     const cloudsSnapshot = scene.physical_environment.weather.snapshot();
     const cloudsEnabled = !bootstrap && cloudsSnapshot.enabled;
     const fogEnabled = !bootstrap && scene.volumetrics.enabled;
-    const lightShaftsEnabled = !bootstrap && world.physical !== null && scene.volumetrics.lightShaftsEnabled;
+    const froxelFogActive = fogEnabled && scene.volumetrics.heightFog.froxelEnabled;
+    // Card I/M6 W2: Hard-cull duplicate screen-space LightShaftsPass (0 Pass / 0 B) whenever Froxel Fog is active.
+    const lightShaftsEnabled =
+      !bootstrap && world.physical !== null && scene.volumetrics.lightShaftsEnabled && !froxelFogActive;
     const precipFlags = this.scenePrecipitationFlags(scene);
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
@@ -456,7 +459,9 @@ export class Renderer {
     const hasOit = !bootstrap && publication.hasOitRoutes && runtime.oitInstanceCount > 0;
     const hasSeparateTranslucency =
       !bootstrap && publication.hasSeparateTranslucencyRoutes && runtime.separateTranslucencyCount > 0;
-    const hasTransparency = hasOit || hasSeparateTranslucency;
+    const hasRefractiveTransmission =
+      !bootstrap && publication.hasRefractiveTransmission && runtime.refractiveInstanceCount > 0;
+    const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
     const localLightDemand = this.sceneLocalLightDemand(scene, localShadowsReady);
     const localLightModeBucket =
       localLightDemand.localLightCount === 0
@@ -480,7 +485,7 @@ export class Renderer {
       runtime.hasImpostors &&
       this._graphics.impostorAtlas.hasLayers &&
       scene.impostorSwitchPixels > 0;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasRefractiveTransmission}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -615,6 +620,18 @@ export class Renderer {
       } else if (hasSeparateTranslucency) {
         jobs.push(state.transparency.prepareSeparatePipelines());
       }
+      if (hasRefractiveTransmission) {
+        const withFog = world.physical !== null && fogEnabled;
+        jobs.push(
+          state.solidGlassRefraction.prepare({ withCwbvh: false, withFog })
+        );
+        if (globalIllumination) {
+          jobs.push(
+            state.solidGlassRefraction.prepare({ withCwbvh: true, withFog }),
+            state.refractiveCaustics.prepare()
+          );
+        }
+      }
       if (world.physical && cloudsEnabled) {
         jobs.push(
           world.physical.clouds.prepare(),
@@ -629,7 +646,8 @@ export class Renderer {
           state.fog.prepare({
             shadows: shadow && scene.volumetrics.heightFog.shadows,
             localLights: scene.volumetrics.heightFog.localLighting && localLightRecords,
-            sharedShadowVolume: wantSharedShadowVolume && shadow && scene.volumetrics.heightFog.shadows
+            sharedShadowVolume: wantSharedShadowVolume && shadow && scene.volumetrics.heightFog.shadows,
+            giCoupling: globalIllumination
           })
         );
       }
@@ -1335,7 +1353,7 @@ export class Renderer {
           })
         );
       }
-      if (scene.volumetrics.lightShaftsEnabled) {
+      if (scene.volumetrics.lightShaftsEnabled && !(scene.volumetrics.enabled && scene.volumetrics.heightFog.froxelEnabled)) {
         jobs.push(this._defaultViewState.lightShafts.preparePipelines());
       }
     }
@@ -2428,6 +2446,12 @@ export class Renderer {
         jitterDelta: state.nativeTaa.submittedJitterDeltaUv()
       },
       sssr: state.reflection?.lastProducts ?? null,
+      multiDomainTerms: this._environmentResolve.lastMultiDomainTerms,
+      cardIAllocations: {
+        lightShaftsBytes: state.lightShafts.allocatedBytes,
+        solidGlassBytes: state.solidGlassRefraction.allocatedBytes,
+        refractiveCausticsBytes: state.refractiveCaustics.allocatedBytes
+      },
       exposureBuffer: state.exposure.lastExposureBuffer,
       aoSettings: this.ambientOcclusionSettings,
       giActive: this._globalIlluminationSettings.enabled,
@@ -5056,7 +5080,10 @@ export class Renderer {
       command.diagnostics?.add(RendererMetric.PublishedGeometryPages, publishedGeometryPages);
       const cloudsEnabled = !bootstrapShading && scene.physical_environment.weather.snapshot().enabled;
       const fogEnabled = !bootstrapShading && scene.volumetrics.enabled;
-      const lightShaftsEnabled = !bootstrapShading && world.physical !== null && scene.volumetrics.lightShaftsEnabled;
+      const froxelFogActive = fogEnabled && scene.volumetrics.heightFog.froxelEnabled;
+      // Card I/M6 W2: Hard-cull duplicate screen-space LightShaftsPass (0 Pass / 0 B) whenever Froxel Fog is active.
+      const lightShaftsEnabled =
+        !bootstrapShading && world.physical !== null && scene.volumetrics.lightShaftsEnabled && !froxelFogActive;
       const precipFlags = this.scenePrecipitationFlags(scene);
       const precipitationOcclusionEnabled = !bootstrapShading && precipFlags.occlusionEnabled;
       const precipitationEnabled = !bootstrapShading && precipFlags.precipitationEnabled;
@@ -5672,7 +5699,11 @@ export class Renderer {
         !bootstrapShading &&
         (runtime.nativeMaterials?.hasSeparateTranslucency ?? false) &&
         runtime.separateTranslucencyCount > 0;
-      const hasTransparency = hasOit || hasSeparateTranslucency;
+      const hasRefractiveTransmission =
+        !bootstrapShading &&
+        (runtime.nativeMaterials?.hasRefractiveTransmission ?? false) &&
+        runtime.refractiveInstanceCount > 0;
+      const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
       const hasClouds = cloudsEnabled;
       const inlineTemporalClassify = frameUsesInlineTemporalClassification({
         internalWidth: width,
@@ -5683,6 +5714,7 @@ export class Renderer {
         hasTransparency,
         hasOit,
         hasSeparateTranslucency,
+        hasRefractiveTransmission,
         clouds: hasClouds,
         debugView: this._render_debug_view
       });
@@ -6072,6 +6104,47 @@ export class Renderer {
         fog: fogFrame,
         fogOwner: state.fog,
         sharedShadowVolumeOwner: state.sharedShadowVolume,
+        solidGlassRefractionOwner: state.solidGlassRefraction,
+        refractiveCausticsOwner: state.refractiveCaustics,
+        refractiveCasterBounds: (() => {
+          if (!hasRefractiveTransmission) {
+            return null;
+          }
+          let minX = Infinity;
+          let minY = Infinity;
+          let minZ = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          let maxZ = -Infinity;
+          let found = false;
+          for (const mesh of scene.instances.instances) {
+            if (!mesh.castShadow) {
+              continue;
+            }
+            const mat = mesh.material as { transmission_factor?: number } | undefined;
+            if (!mat || !(Number(mat.transmission_factor) > 0)) {
+              continue;
+            }
+            const bb = mesh.bounding_box;
+            if (
+              bb.length >= 6 &&
+              Number.isFinite(bb[0]!) &&
+              Number.isFinite(bb[3]!) &&
+              bb[0]! <= bb[3]! &&
+              bb[1]! <= bb[4]! &&
+              bb[2]! <= bb[5]!
+            ) {
+              if (bb[0]! < minX) minX = bb[0]!;
+              if (bb[1]! < minY) minY = bb[1]!;
+              if (bb[2]! < minZ) minZ = bb[2]!;
+              if (bb[3]! > maxX) maxX = bb[3]!;
+              if (bb[4]! > maxY) maxY = bb[4]!;
+              if (bb[5]! > maxZ) maxZ = bb[5]!;
+              found = true;
+            }
+          }
+          return found ? { min: [minX, minY, minZ] as const, max: [maxX, maxY, maxZ] as const } : null;
+        })(),
         lightShaftsOwner: state.lightShafts,
         lightShaftsSettings: scene.volumetrics.lightShafts,
         precipitationOcclusion: precipitationOcclusionFrame,
@@ -6134,6 +6207,7 @@ export class Renderer {
         hasTransparency,
         hasOit,
         hasSeparateTranslucency,
+        hasRefractiveTransmission,
         hasImpostors:
           runtime.hasImpostors &&
           this._graphics.impostorAtlas.hasLayers &&
@@ -6164,6 +6238,13 @@ export class Renderer {
             Boolean(fogFrame?.froxelEnabled && fogFrame.snapshot.height.shadows);
           if (!wantShv) {
             state.sharedShadowVolume.releaseResources();
+          }
+          if (!lightShaftsEnabled) {
+            state.lightShafts.releaseTextures();
+          }
+          if (!hasRefractiveTransmission) {
+            state.solidGlassRefraction.releaseResources();
+            state.refractiveCaustics.releaseResources();
           }
           return active;
         })(),

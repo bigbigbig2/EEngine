@@ -321,6 +321,35 @@ async function collectCoreShaders() {
   await safeAdd("vsm_cull_aux_dilate_smrt", "shadows", () => vsmCullAux.VSM_CULL_AUX_BUILD_WGSL, "dilate_smrt_receiver_mask");
   await safeAdd("vsm_cull_aux_page_hzb", "shadows", () => vsmCullAux.VSM_PAGE_HZB_BUILD_WGSL, "build_page_hzb");
 
+  // 7. Card I/M6 Volumetric Media GI Coupling, Solid Glass Refraction & Refractive Caustics
+  const volFog = await importEngineModule("shaders/atmosphere/volumetric_fog.js");
+  const solidGlass = await importEngineModule("shaders/lighting/solid_glass_refraction.js");
+  const caustics = await importEngineModule("shaders/lighting/refractive_caustics.js");
+  await safeAdd(
+    "volumetric_fog_gi_coupled",
+    "atmosphere",
+    () => volFog.volumetricFogInjectScatterWgsl(false, true, true, true),
+    "main"
+  );
+  await safeAdd(
+    "solid_glass_refraction",
+    "transparency",
+    () => solidGlass.solidGlassRefractionWgsl(true, true, false),
+    "main"
+  );
+  await safeAdd(
+    "refractive_caustics_splat",
+    "transparency",
+    () => caustics.refractiveCausticsSplatWgsl(),
+    "main"
+  );
+  await safeAdd(
+    "refractive_caustics_resolve",
+    "transparency",
+    () => caustics.REFRACTIVE_CAUSTICS_RESOLVE_WGSL,
+    "main"
+  );
+
   return shaders;
 }
 

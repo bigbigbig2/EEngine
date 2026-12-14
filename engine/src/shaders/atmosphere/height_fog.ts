@@ -629,4 +629,131 @@ fn fog_evaluate_unified(
     lut_sampler
   );
 }
+
+/**
+ * Card I/M6 Off-Axis Media Segment \`(T_RH, S_RH)\` for secondary reflection / refraction rays \`R -> H\`.
+ * NEVER fakes camera-prefix UV from hit point \`H\`; integrates world-space \`R -> H\` directly:
+ * - For sub-steps whose world midpoint lies inside the active 3D Froxel scatter volume, samples the
+ *   world-space \`(in_scattering, extinction)\` 3D volume directly along the off-axis segment.
+ * - For sub-steps outside the frustum (or when Froxel is off), seamlessly evaluates closed-form
+ *   dual-layer analytic height fog over the exact world interval \`[t0, t1]\`.
+ * Strictly satisfies segment composition \`T_AC = T_AB * T_BC\`, \`S_AC = S_AB + T_AB * S_BC\` and
+ * remains invariant under pure camera translation for fixed world points \`R, H\`.
+ */
+fn fog_evaluate_off_axis_segment(
+  origin_r: vec3f,
+  hit_h: vec3f,
+  view_proj: mat4x4f,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  scatter_tex: texture_3d<f32>,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  if (!fog_is_enabled(fog)) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let delta = hit_h - origin_r;
+  let dist = length(delta);
+  if (dist <= 1e-4) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let dir = delta / dist;
+  let froxel_on = fog_is_froxel_enabled(fog);
+  let near_m = max(fog.camera_world_and_near.w, 0.05);
+  let far_m = max(fog.grid_dims_and_far.w, near_m + 1.0);
+  let cam_pos = fog.camera_world_and_near.xyz;
+  let cam_fwd = fog.camera_forward_and_start.xyz;
+  let steps = 4u;
+  let step_len = dist / f32(steps);
+  var total_s = vec3f(0.0);
+  var total_t = vec3f(1.0);
+  for (var i = 0u; i < steps; i++) {
+    let t0 = f32(i) * step_len;
+    let t1 = t0 + step_len;
+    let p_mid = origin_r + dir * (t0 + 0.5 * step_len);
+    var seg_s = vec3f(0.0);
+    var seg_t = vec3f(1.0);
+    var used_froxel = false;
+    if (froxel_on) {
+      let clip = view_proj * vec4f(p_mid, 1.0);
+      if (clip.w > 1e-4) {
+        let ndc = clip.xy / clip.w;
+        let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let lin_z = dot(p_mid - cam_pos, cam_fwd);
+        if (all(uv >= vec2f(0.02)) && all(uv <= vec2f(0.98)) && lin_z >= near_m && lin_z <= far_m) {
+          let w_slice = fog_froxel_depth_to_slice(lin_z, near_m, far_m);
+          let sc = textureSampleLevel(scatter_tex, lut_sampler, vec3f(uv, w_slice), 0.0);
+          if (sc.a >= 0.0) {
+            let j = max(sc.rgb, vec3f(0.0));
+            let sigma_t = max(sc.a, 0.0);
+            let tau = sigma_t * step_len;
+            let tr = exp(-min(tau, 40.0));
+            seg_t = vec3f(tr);
+            // Exact sigma_t -> 0 limit: j * (1 - exp(-sigma_t * d)) / sigma_t -> j * d.
+            let integ = select(step_len * (1.0 - 0.5 * tau), (1.0 - tr) / sigma_t, tau > 1e-4);
+            seg_s = j * integ;
+            used_froxel = true;
+          }
+        }
+      }
+    }
+    if (!used_froxel) {
+      let an = fog_eval_analytic_height_raw(
+        origin_r,
+        dir,
+        t0,
+        t1,
+        1.0,
+        vec3f(-1.0),
+        fog,
+        env,
+        trans_lut,
+        sky_irr_lut,
+        lut_sampler
+      );
+      seg_s = an.inscattering;
+      seg_t = an.transmittance;
+    }
+    total_s += total_t * seg_s;
+    total_t *= seg_t;
+  }
+  return fog_apply_max_opacity(FogOpticalResult(total_s, total_t), fog);
+}
 `;
+
+export interface OffAxisMediaSegmentResult {
+  readonly transmittance: readonly [number, number, number];
+  readonly inscattering: readonly [number, number, number];
+}
+
+/**
+ * Pure CPU exact mirror of Card I/M6 off-axis media segment composition:
+ * \`T_AC = T_AB * T_BC\`, \`S_AC = S_AB + T_AB * S_BC\`, uniform-segment \`S = j * (1 - T) / sigma_t\`
+ * (with smooth \`j * d\` limit as \`sigma_t -> 0\`). Used by unit tests to prove segment identity
+ * and camera-translation invariance.
+ */
+export function evaluateOffAxisMediaSegmentCpu(
+  segments: readonly {
+    readonly lengthM: number;
+    readonly sigmaT: readonly [number, number, number];
+    readonly inscatter: readonly [number, number, number];
+  }[]
+): OffAxisMediaSegmentResult {
+  const totalT: [number, number, number] = [1, 1, 1];
+  const totalS: [number, number, number] = [0, 0, 0];
+  for (const seg of segments) {
+    const d = Math.max(seg.lengthM, 0);
+    for (let c = 0; c < 3; c++) {
+      const st = Math.max(seg.sigmaT[c]!, 0);
+      const j = Math.max(seg.inscatter[c]!, 0);
+      const tau = st * d;
+      const tr = Math.exp(-Math.min(tau, 40));
+      const integ = tau > 1e-4 ? (1 - tr) / st : d * (1 - 0.5 * tau + (tau * tau) / 6);
+      totalS[c]! += totalT[c]! * j * integ;
+      totalT[c]! *= tr;
+    }
+  }
+  return { transmittance: totalT, inscattering: totalS };
+}

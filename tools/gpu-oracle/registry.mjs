@@ -1815,6 +1815,17 @@ entry: "runPineMaterialGpu",
       "Card H2 (V2-H2-Ultra Shadow Endgame) hard gate: VSM 2.0 single pool, hybrid sun shadow + SIGMA-Pyramid (BendSSS retired), Heitz GGX VNDF split-lobe MegaLightsV2 (ReSTIR Mode B & 158 deg pinhole retired), generic transparent Beer-Lambert RGB tinted shadows, and 64x36x32 SharedShadowVolume (1.125 MiB / 0 B off)."
   }),
   Object.freeze({
+    name: "card-i-m6-media-glass",
+    file: "engine/tests/oracle/card-i-m6-media-glass-gpu.mjs",
+    entry: "runCardIM6MediaGlassGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 240000,
+    description:
+      "Card I/M6 hard gate: W2 LightShafts retirement (0 B under Froxel), W3 sealed indoor Froxel GI/SDF coupling (0 outdoor sky leak + wall-blocked local light), arbitrary-triangle-mesh SolidGlass dual-interface refraction + Beer-Lambert (0 B off), arbitrary-triangle-mesh refractive caustics (0 B off), and capture-only term_media/term_transmission."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

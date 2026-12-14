@@ -121,6 +121,8 @@ export type FrameProgramRequest = FrameProgramBase &
         hasOit?: boolean;
         /** True when at least one BLEND instance uses Post-TSR Separate Translucency (`transparency_order === "separate"`). */
         hasSeparateTranslucency?: boolean;
+        /** True when at least one instance uses Card I/M6 Solid Glass Dual-Interface Refraction (`transmission_factor > 0`). */
+        hasRefractiveTransmission?: boolean;
         /** True when distant macro-tree Octahedral Impostors are active for this scene. */
         hasImpostors?: boolean;
         /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
@@ -789,7 +791,9 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   const debugView = request.debugView ?? RenderDebugViewValue.None;
   const hasOit = frameHasOit(request);
   const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
-  const hasTransparency = !!request.hasTransparency || hasOit || hasSeparateTranslucency;
+  const hasRefractiveTransmission = frameHasRefractiveTransmission(request);
+  const hasTransparency =
+    !!request.hasTransparency || hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
   if (request.bootstrapShading && (request.environmentSource !== "physical" || hasTransparency ||
       request.globalIllumination !== undefined || request.clouds || request.fog ||
       request.precipitationOcclusion || request.precipitation || request.lightningBolt ||
@@ -805,6 +809,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     hasTransparency,
     hasOit,
     hasSeparateTranslucency,
+    hasRefractiveTransmission,
     activeSets: Object.freeze(activeSets),
     textureBankMask: request.textureBankMask ?? 0xffff,
     reflectionProfile,
@@ -839,7 +844,7 @@ function structuralKey(request: FrameProgramRequest): string {
     `|${request.virtualGeometry ? 1 : 0}|${request.virtualBankCount}|${request.virtualTextureBanks ?? 0}` +
     `|${request.previousHzb ? 1 : 0}|${request.currentHzbLateRecheck ? 1 : 0}|${setsKey}|${request.textureBankMask ?? 0xffff}` +
     `|${request.hasLit ? 1 : 0}|${request.bootstrapShading === true ? 1 : 0}|${(request.hasOpaqueLit ?? request.hasLit) ? 1 : 0}` +
-    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}` +
+    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}|${frameHasRefractiveTransmission(request) ? 1 : 0}` +
     `|${request.hasImpostors ? 1 : 0}|${request.hasGroundCover ? 1 : 0}|${request.hasSunShadow ? 1 : 0}` +
     `|${request.globalIllumination ?? "off"}|${request.reflectionProfile ?? "off"}|${request.reflectionResolution ?? "low-rate"}` +
     `|${request.reflectionProfile === "base" && request.reflectionDebugLobe === 1 ? 1 : 0}` +
@@ -1080,15 +1085,22 @@ export function frameHasOit(request: {
   hasTransparency?: boolean;
   hasOit?: boolean;
   hasSeparateTranslucency?: boolean;
+  hasRefractiveTransmission?: boolean;
 }): boolean {
   if (request.hasOit !== undefined) return request.hasOit;
-  return !!request.hasTransparency && !request.hasSeparateTranslucency;
+  return !!request.hasTransparency && !request.hasSeparateTranslucency && !request.hasRefractiveTransmission;
 }
 
 export function frameHasSeparateTranslucency(request: {
   hasSeparateTranslucency?: boolean;
 }): boolean {
   return request.hasSeparateTranslucency === true;
+}
+
+export function frameHasRefractiveTransmission(request: {
+  hasRefractiveTransmission?: boolean;
+}): boolean {
+  return request.hasRefractiveTransmission === true;
 }
 
 /** True when Native TAA / Native TSR consumes Seed/response/identity inline without a separate mask pass. */
@@ -1101,6 +1113,7 @@ export function frameUsesInlineTemporalClassification(request: {
   hasTransparency?: boolean;
   hasOit?: boolean;
   hasSeparateTranslucency?: boolean;
+  hasRefractiveTransmission?: boolean;
   clouds?: boolean;
   debugView?: RenderDebugView;
 }): boolean {

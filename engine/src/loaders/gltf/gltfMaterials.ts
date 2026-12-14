@@ -161,9 +161,6 @@ export function parseGltfMaterial(e: GltfMaterial, textures: Texture[]): Standar
       if (typeof tr.transmissionFactor === "number") {
         n.transmission_factor = saturate(tr.transmissionFactor);
       }
-      if (n.transmission_factor > 0) {
-        throw new Error(`glTF material '${e.name ?? "<unnamed>"}' requires a transmission provider`);
-      }
     }
 
     const vol = c.KHR_materials_volume;

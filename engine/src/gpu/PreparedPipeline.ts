@@ -54,6 +54,10 @@ export class PreparedComputePipeline {
     return this.pipeline;
   }
 
+  get isPrepared(): boolean {
+    return this.pipeline !== null;
+  }
+
   get label(): string {
     return this.descriptor.label ?? "";
   }

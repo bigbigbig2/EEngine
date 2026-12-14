@@ -280,7 +280,7 @@ export class GpuNativeMaterialScene {
         unlit: material.is_unlit,
         masked: material.transparency_mode === TransparencyMode.AlphaTested,
         transparent: materialCoverageMode(material) === "transparent",
-        transparencyOrder: material.transparency_order,
+        transparencyOrder: material.transmission_factor > 0 ? "separate" : material.transparency_order,
         emissive: material.texture_emissive !== undefined,
         wind: isMaterialWindAnimated(material)
       })
@@ -597,6 +597,10 @@ export class GpuNativeMaterialScene {
 
   get hasSeparateTranslucency(): boolean {
     return (this.prepared ?? this.candidate ?? this.active)?.publication.hasSeparateTranslucencyRoutes ?? false;
+  }
+
+  get hasRefractiveTransmission(): boolean {
+    return (this.prepared ?? this.candidate ?? this.active)?.publication.hasRefractiveTransmission ?? false;
   }
 
   get hasOpaqueLit(): boolean {
@@ -1713,22 +1717,27 @@ export class GpuNativeMaterialScene {
       if (this.materialProfiles[index]!.transparent) {
         const mat = this.materialSources[index]!.material;
         const medium = materialOpticalMedium(mat);
+        const transmission = Math.min(Math.max(mat.transmission_factor, 0), 1);
+        const isRefractive = transmission > 0;
         const hasVolumeAtten = Number.isFinite(medium.attenuationDistance) && medium.attenuationDistance > 0;
-        const thinThickness = Math.max(medium.thicknessFactor, 0.02);
+        const thinThickness = Math.max(medium.thicknessFactor, isRefractive ? 0.01 : 0.02);
         const sigmaA: readonly [number, number, number] = hasVolumeAtten
           ? medium.absorptionSigmaA
-          : computeBeerLambertSigmaA(
-              [
-                Math.max(0.02, Math.min(1, mat.diffuse_color.r)),
-                Math.max(0.02, Math.min(1, mat.diffuse_color.g)),
-                Math.max(0.02, Math.min(1, mat.diffuse_color.b))
-              ],
-              Math.max(thinThickness, 0.04)
-            );
+          : isRefractive
+            ? [0, 0, 0]
+            : computeBeerLambertSigmaA(
+                [
+                  Math.max(0.02, Math.min(1, mat.diffuse_color.r)),
+                  Math.max(0.02, Math.min(1, mat.diffuse_color.g)),
+                  Math.max(0.02, Math.min(1, mat.diffuse_color.b))
+                ],
+                Math.max(thinThickness, 0.04)
+              );
         const shadowOptics = Object.freeze({
           sigmaA,
           ior: medium.ior,
-          minSlabThicknessM: thinThickness
+          minSlabThicknessM: thinThickness,
+          transmission
         });
         if (bootstrap) {
           complete.push({
@@ -1742,7 +1751,26 @@ export class GpuNativeMaterialScene {
           "indirect-first-instance" as GPUFeatureName
         );
         const order = this.materialProfiles[index]!.transparencyOrder;
-        if (order === "oit") {
+        if (isRefractive) {
+          complete.push({
+            ...source,
+            shadowOptics,
+            forward: {
+              order: "separate",
+              refractive: true,
+              descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
+                indirectFirstInstance,
+                unlit: true,
+                physical: false,
+                vsmFilter: this.vsmFilter,
+                layers: "refractive",
+                bankCount: this.geometryBankCount
+              }),
+              materialEntries: bindings[index]!.entries,
+              unlit: true
+            }
+          });
+        } else if (order === "oit") {
           complete.push({
             ...source,
             shadowOptics,

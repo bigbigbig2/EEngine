@@ -124,19 +124,18 @@ test("zero coat preserves live texture dependencies and nonzero transmission req
   assert.equal(evaluateCompiledAppearance(changed.appearance, context).coatWeight[0], 0.25);
   assert.deepEqual(changed.appearance.samples, canonical.appearance.samples);
   material.transmission_factor = 0.5;
-  assert.throws(() => compileCanonicalMaterial(material), /transmission provider/);
-  assert.throws(
-    () =>
-      parseGltfMaterial(
-        {
-          extensions: {
-            KHR_materials_transmission: { transmissionFactor: 0.5 }
-          }
-        },
-        []
-      ),
-    /transmission provider/
+  const transmissive = compileCanonicalMaterial(material);
+  assert.equal(transmissive.transmission, 0.5);
+  assert.equal(transmissive.coverage, "transparent");
+  const gltfTrans = parseGltfMaterial(
+    {
+      extensions: {
+        KHR_materials_transmission: { transmissionFactor: 0.5 }
+      }
+    },
+    []
   );
+  assert.equal(gltfTrans.transmission_factor, 0.5);
 });
 
 test("constant Image5 specular roles publish without residency while native values and edits remain exact", async () => {

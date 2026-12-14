@@ -66,6 +66,7 @@ export interface CanonicalMaterial {
   readonly featureMask: number;
   readonly samples: readonly CanonicalTextureSample[];
   readonly ior: number;
+  readonly transmission: number;
   readonly optical: MaterialOpticalMedium;
   readonly specularFactor: number;
   readonly specularColor: readonly [number, number, number];
@@ -94,10 +95,20 @@ const coverageAddresses = ["clamp-to-edge", "repeat", "mirror-repeat"] as const;
  * factor; vertex color is RGB. Constant alpha-one BLEND is exactly opaque.
  * This is a semantic reduction, not a threshold or a transparency substitute. */
 export function materialCoverageMode(material: StandardMaterial): "opaque" | "masked" | "transparent" {
-  if (material.transparency_mode === TransparencyMode.AlphaTested) return "masked";
-  if (material.transparency_mode !== TransparencyMode.Transparent) return "opaque";
-  return material.appearance_definition === undefined && material.texture_albedo === undefined &&
-    material.diffuse_color.a === 1 ? "opaque" : "transparent";
+  if (material.transparency_mode === TransparencyMode.AlphaTested) {
+    return "masked";
+  }
+  if (material.transmission_factor > 0) {
+    return "transparent";
+  }
+  if (material.transparency_mode !== TransparencyMode.Transparent) {
+    return "opaque";
+  }
+  return material.appearance_definition === undefined &&
+    material.texture_albedo === undefined &&
+    material.diffuse_color.a === 1
+    ? "opaque"
+    : "transparent";
 }
 const TEXTURE_INPUTS = [
   ["texture_albedo", "base_color"],
@@ -246,9 +257,6 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
   const ior = bounded(material.ior_factor, "ior", 1, Number.MAX_VALUE);
   const optical = materialOpticalMedium(material);
   const transmission = bounded(material.transmission_factor, "transmission factor", 0, 1);
-  if (transmission > 0) {
-    throw new Error(`Material '${material.name}' needs the independent transmission provider`);
-  }
   const specularFactor = bounded(material.specular_factor, "specular factor", 0, 1);
   const specularColor: [number, number, number] = [
     bounded(material.specular_color_factor.r, "specular red", 0, 1),
@@ -492,6 +500,7 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     appearance,
     appearanceResolution,
     ior,
+    transmission,
     optical,
     specularFactor,
     specularColor: Object.freeze(specularColor),

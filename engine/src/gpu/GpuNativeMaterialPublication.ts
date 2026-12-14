@@ -31,6 +31,8 @@ export interface NativeMaterialPublicationSource {
   readonly descriptor?: AppearanceProgramDescriptor;
   readonly forward?: Readonly<{
     order?: TransparencyOrder;
+    /** Card I/M6: true when `transmission_factor > 0` (mutually exclusive solid refractive glass domain). */
+    refractive?: boolean;
     descriptor: AppearanceRenderDescriptor;
     insertion?: AppearanceRenderDescriptor;
     temporal?: AppearanceRenderDescriptor;
@@ -39,11 +41,12 @@ export interface NativeMaterialPublicationSource {
   }>;
   /** True only for transparent material slots deferred during a fast opaque bootstrap frame. */
   readonly skipBootstrapTransparent?: boolean;
-  /** Card H2 Pillar 4: generic transparent Beer-Lambert + Fresnel optical parameters (0 B when opaque). */
+  /** Card H2 Pillar 4 / Card I/M6: generic transparent Beer-Lambert + Fresnel + transmission optical parameters (0 B when opaque). */
   readonly shadowOptics?: Readonly<{
     readonly sigmaA: readonly [number, number, number];
     readonly ior: number;
     readonly minSlabThicknessM: number;
+    readonly transmission?: number;
   }>;
   /** Card H2 SW-OMM: optional sparse-indexed N=3 opacity micromap for alpha-masked foliage (`0 B` when absent). */
   readonly opacityMicromap?: SparseOpacityMicromapN3;
@@ -143,6 +146,7 @@ export const NATIVE_MRT_MAX_CLASSES = 64;
 export interface NativeTransparentRoute {
   readonly program: NativeMaterialProgram;
   readonly order: TransparencyOrder;
+  readonly refractive: boolean;
   readonly descriptor: AppearanceRenderDescriptor;
   readonly materialEntries: readonly GPUBindGroupEntry[];
   readonly unlit: boolean;
@@ -191,6 +195,8 @@ export class GpuNativeMaterialPublication {
   readonly transparentRoutes: readonly NativeTransparentRoute[];
   readonly hasOitRoutes: boolean;
   readonly hasSeparateTranslucencyRoutes: boolean;
+  /** Card I/M6: true iff any published route has `transmission_factor > 0` (0 Pass / 0 B when false). */
+  readonly hasRefractiveTransmission: boolean;
   readonly transparentDirectory: GPUBuffer;
   readonly rasterConstants: GPUBuffer;
   readonly rasterDirectory: GPUBuffer;
@@ -568,9 +574,11 @@ export class GpuNativeMaterialPublication {
         if (source.forward) {
           const forward = source.forward;
           const order: TransparencyOrder = forward.order ?? "oit";
+          const refractive = forward.refractive === true;
           let route = transparentRoutes.findIndex(
             (candidate) =>
               candidate.order === order &&
+              candidate.refractive === refractive &&
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
               JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
               JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
@@ -595,6 +603,7 @@ export class GpuNativeMaterialPublication {
               Object.freeze({
                 program: source.program,
                 order,
+                refractive,
                 descriptor: structuredClone(forward.descriptor),
                 ...(forward.insertion ? { insertion: structuredClone(forward.insertion) } : {}),
                 ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
@@ -661,8 +670,13 @@ export class GpuNativeMaterialPublication {
       this.rasterClasses = Object.freeze(rasterClasses);
       this.mrtClasses = Object.freeze(mrtClasses);
       this.transparentRoutes = Object.freeze(transparentRoutes);
-      this.hasOitRoutes = transparentRoutes.some((route) => route.order === "oit");
-      this.hasSeparateTranslucencyRoutes = transparentRoutes.some((route) => route.order === "separate");
+      this.hasOitRoutes = transparentRoutes.some((route) => route.order === "oit" && !route.refractive);
+      this.hasSeparateTranslucencyRoutes = transparentRoutes.some(
+        (route) => route.order === "separate" && !route.refractive
+      );
+      this.hasRefractiveTransmission =
+        transparentRoutes.some((route) => route.refractive) ||
+        sources.some((s) => (s.shadowOptics?.transmission ?? 0) > 0);
       this.rasterConstants = device.createBuffer({
         label: "Visibility/coverage constants",
         size: rasterConstantBytes,
@@ -834,6 +848,7 @@ export class GpuNativeMaterialPublication {
             optF32[base + 2] = Math.max(0, Number.isFinite(opt.sigmaA[2]) ? opt.sigmaA[2] : 0);
             optF32[base + 3] = Math.max(1.0, Number.isFinite(opt.ior) ? opt.ior : 1.5);
             optF32[base + 4] = Math.max(0.001, Number.isFinite(opt.minSlabThicknessM) ? opt.minSlabThicknessM : 0.01);
+            optF32[base + 7] = Math.min(Math.max(Number.isFinite(opt.transmission) ? opt.transmission! : 0, 0), 1);
           }
           const omm = source.opacityMicromap;
           if (omm !== undefined) {

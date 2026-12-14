@@ -434,7 +434,7 @@ export function nativeTransparencyDescriptor(
     unlit: boolean;
     physical: boolean;
     vsmFilter: VsmFilterMode;
-    layers: "insert" | "shade" | "temporal" | "separate";
+    layers: "insert" | "shade" | "temporal" | "separate" | "refractive";
     clouds?: boolean;
     fog?: boolean;
     sharedShadowVolume?: boolean;
@@ -443,13 +443,18 @@ export function nativeTransparencyDescriptor(
   }
 ): AppearanceRenderDescriptor {
   const isSeparate = profile.layers === "separate";
+  const isRefractive = profile.layers === "refractive";
   const isShadingPhase = profile.layers === "shade" || isSeparate;
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
-  // Project insert and temporal phases to alpha only so non-alpha VT/PBR textures,
-  // normals, tangents and feedback atomics are eliminated while keeping the exact constant ABI.
+  // Project insert and temporal phases to alpha only; refractive front G-Buffer keeps baseColor, roughness, normalTS.
   const projectedProgram = isAlphaOnlyPhase
     ? projectNativeMaterial(program, program.outputs.alpha ? ["alpha"] : [])
-    : program;
+    : isRefractive
+      ? projectNativeMaterial(
+          program,
+          ["baseColor", "roughness", "normalTS", "alpha"].filter((k) => program.outputs[k] !== undefined)
+        )
+      : program;
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
   const evalBody = evalStart >= 0 ? projectedProgram.source.slice(evalStart) : projectedProgram.source;
   const phaseUsesSamples =
@@ -575,7 +580,8 @@ export function nativeTransparencyDescriptor(
     feedback: phaseNeedsFeedback,
     voidOutput: profile.layers === "insert",
     needsWorldPosition: profile.layers !== "insert",
-    needsTangent: isShadingPhase && !profile.unlit && hasMappedNormal,
+    needsNormal: isRefractive,
+    needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal) || (isRefractive && Boolean(effectiveProgram.outputs.normalTS)),
     lightingLayout: [
       ...layout,
       ...ambientFillBindings,
@@ -591,7 +597,7 @@ export function nativeTransparencyDescriptor(
             { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
             { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
           ]
-        : isSeparate
+        : isSeparate || isRefractive
           ? []
           : [
               {
@@ -646,12 +652,25 @@ ${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
 ${
-  profile.layers === "temporal" || isSeparate
+  profile.layers === "temporal" || isSeparate || isRefractive
     ? ""
     : NATIVE_LAYERED_OIT_WGSL +
       (profile.layers === "insert"
         ? "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;"
         : "@group(0) @binding(15) var<storage, read> oit_layers: array<u32>;")
+}
+${
+  isRefractive
+    ? `fn refr_oct_encode(n_in: vec3f) -> vec2f {
+  let l1 = abs(n_in.x) + abs(n_in.y) + abs(n_in.z);
+  var p = n_in.xy / max(l1, 1.0e-20);
+  if (n_in.z < 0.0) {
+    let s = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+    p = (vec2f(1.0) - abs(p.yx)) * s;
+  }
+  return clamp(p, vec2f(-1.0), vec2f(1.0));
+}`
+    : ""
 }
 ${
   isShadingPhase
@@ -669,7 +688,7 @@ ${
 @group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
     : ""
 }
-${profile.layers === "temporal" || isSeparate ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
+${isRefractive ? "alias NativeOitOutput = vec4u;" : profile.layers === "temporal" || isSeparate ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
@@ -697,7 +716,30 @@ ${profile.layers === "temporal" || isSeparate ? "alias NativeOitOutput = vec4f;"
   let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
   if (alpha == 0.0) { discard; }
 ${
-  profile.layers === "temporal"
+  isRefractive
+    ? `
+  let base_col = ${
+    effectiveProgram.outputs.baseColor
+      ? `vec3f(values[${effectiveProgram.outputs.baseColor[0]}u], values[${effectiveProgram.outputs.baseColor[1]}u], values[${effectiveProgram.outputs.baseColor[2]}u])`
+      : "vec3f(1.0)"
+  };
+  let rough = clamp(${scalar("roughness", "0.05")}, 0.002, 1.0);
+  ${
+    effectiveProgram.outputs.normalTS
+      ? `let basis_r = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);
+  let n_ts = vec3f(values[${effectiveProgram.outputs.normalTS[0]}u], values[${effectiveProgram.outputs.normalTS[1]}u], values[${effectiveProgram.outputs.normalTS[2]}u]);
+  let n_sh_raw = basis_r * n_ts;
+  let n_sh = select(normal, normalize(n_sh_raw), dot(n_sh_raw, n_sh_raw) > 1e-10);`
+      : "let n_sh = normal;"
+  }
+  return vec4u(
+    pack2x16snorm(refr_oct_encode(n_sh)),
+    pack2x16snorm(refr_oct_encode(geometric)),
+    pack4x8unorm(vec4f(sqrt(clamp(base_col, vec3f(0.0), vec3f(1.0))), sqrt(rough))),
+    (fragment.material & 0xffffu) | ((fragment.identity.x & 0xffffu) << 16u)
+  );
+`
+    : profile.layers === "temporal"
     ? `
   let hot_inst = frame_instances[fragment.identity.x];
   var previous_world = fragment.world_position;
@@ -861,7 +903,7 @@ ${shared.material}
   });
   return {
     source:
-      (profile.layers === "temporal" || isSeparate
+      (profile.layers === "temporal" || isSeparate || isRefractive
         ? shader.source.replace("-> NativeOitOutput {", "-> @location(0) NativeOitOutput {")
         : shader.source) +
       `
@@ -870,15 +912,21 @@ struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
     groups: shader.groups,
     vertexEntryPoint: shader.vertexEntryPoint,
     fragmentEntryPoint: shader.fragmentEntryPoint,
-    depthWrite: profile.layers === "temporal",
-    ...(isSeparate ? { cullModes: ["back", "front"] as const } : {}),
+    depthWrite: profile.layers === "temporal" || isRefractive,
+    ...(isSeparate
+      ? { cullModes: ["back", "front"] as const }
+      : isRefractive
+        ? { cullModes: ["back", "back"] as const }
+        : {}),
     targets:
-      profile.layers === "temporal"
-        ? [{ format: "rgba32float" }]
-        : profile.layers === "insert"
-          ? []
-          : isSeparate
-            ? NATIVE_SEPARATE_TRANSLUCENCY_TARGETS
-            : NATIVE_LAYERED_OIT_TARGETS
+      isRefractive
+        ? [{ format: "rgba32uint" }]
+        : profile.layers === "temporal"
+          ? [{ format: "rgba32float" }]
+          : profile.layers === "insert"
+            ? []
+            : isSeparate
+              ? NATIVE_SEPARATE_TRANSLUCENCY_TARGETS
+              : NATIVE_LAYERED_OIT_TARGETS
   };
 }

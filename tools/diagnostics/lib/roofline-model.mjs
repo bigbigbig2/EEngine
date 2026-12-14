@@ -311,6 +311,57 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("Caustics/RefractivePhotonSplat"),
+    eval: () => ({
+      activeElements: 128 * 128,
+      unit: "photons",
+      readBytes: 128 * 128 * 160, // Merged-CWBVH-8 entry + dual-interface exit/TIR + receiver trace + depth test
+      writeBytes: 128 * 128 * 48, // 2x2 bilinear fixed-point atomicAdd into half-res accum
+      flops: 128 * 128 * 420,
+      texels: 128 * 128,
+      note: "Card I/M6 arbitrary-triangle-mesh 128x128 refractive caustic photon splat (0 Pass / 0 B when no refractive casters)"
+    })
+  },
+  {
+    match: (k) => k.includes("Caustics/BilateralResolve"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (8 + 4 + 4 + 12), // hdr_in + scene_depth + rt0 + 3x3 half-res accum
+      writeBytes: c.internalPixels * 8, // hdr_out rgba16float
+      flops: c.internalPixels * 96,
+      texels: c.internalPixels * 4,
+      note: "Card I/M6 3x3 depth-bilateral refractive caustic resolve onto opaque HDR"
+    })
+  },
+  {
+    match: (k) => k.includes("Transparency/RefractiveFrontGbuf"),
+    eval: (c) => {
+      const px = Math.round(c.internalPixels * 0.12);
+      return {
+        activeElements: px,
+        unit: "refractive-px",
+        readBytes: px * 16,
+        writeBytes: px * 20, // rgba32uint (16 B) + depth32float (4 B)
+        flops: px * 64,
+        texels: px * 2,
+        note: "Card I/M6 solid glass front-face refractive G-Buffer raster (0 Pass / 0 B when no transmission_factor > 0)"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("Transparency/SolidGlassRefract"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (8 + 4 + 4) + Math.round(c.internalPixels * 0.12) * 192, // pass-through + glass dual-interface CWBVH-8 + screen march + off-axis fog
+      writeBytes: c.internalPixels * 8, // output_hdr rgba16float
+      flops: c.internalPixels * 24 + Math.round(c.internalPixels * 0.12) * 380,
+      texels: c.internalPixels * 3 + Math.round(c.internalPixels * 0.12) * 8,
+      note: "Card I/M6 dual-interface solid glass refraction (Snell + TIR + Beer-Lambert + off-axis Froxel media)"
+    })
+  },
+  {
     match: (k) => k.includes("MegaLights/ShadeLitStoch"),
     eval: (c) => ({
       activeElements: Math.ceil(c.internalPixels * 0.5),

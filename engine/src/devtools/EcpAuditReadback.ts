@@ -66,7 +66,9 @@ export type EcpAovChannel =
   | "term_env_diff"
   | "term_gi_diff"
   | "term_env_spec"
-  | "term_gi_spec";
+  | "term_gi_spec"
+  | "term_media"
+  | "term_transmission";
 
 /**
  * Lighting-term channels -> first f16 of their rgb triplet in the 30-half (15 u32 word, 60 B/px) record
@@ -134,7 +136,9 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "term_env_diff",
   "term_gi_diff",
   "term_env_spec",
-  "term_gi_spec"
+  "term_gi_spec",
+  "term_media",
+  "term_transmission"
 ]);
 
 /**
@@ -206,7 +210,29 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_env_diff: TERM("term_env_diff", "RGB 0-frame environment direct (SkyCloudField / IBL) portion of term_diff_ind; sub-term: term_env_diff + term_gi_diff == term_diff_ind"),
   term_gi_diff: TERM("term_gi_diff", "RGB finite-distance MultiBounce GI portion of term_diff_ind; sub-term: term_env_diff + term_gi_diff == term_diff_ind"),
   term_env_spec: TERM("term_env_spec", "RGB 0-frame environment direct (SkyCloudIBL / IBL) portion of term_spec_ind; sub-term: term_env_spec + term_gi_spec == term_spec_ind"),
-  term_gi_spec: TERM("term_gi_spec", "RGB finite-distance MultiBounce GI + SSSR reflection portion of term_spec_ind; sub-term: term_env_spec + term_gi_spec == term_spec_ind")
+  term_gi_spec: TERM("term_gi_spec", "RGB finite-distance MultiBounce GI + SSSR reflection portion of term_spec_ind; sub-term: term_env_spec + term_gi_spec == term_spec_ind"),
+  term_media: D({
+    channel: "term_media",
+    owner: "environment-resolve",
+    producer: "EnvironmentResolvePass capture-only participating media delta (Froxel/height fog + aerial perspective + clouds)",
+    components: "rgb = participating media delta (post_media - pre_media), a = 1 on opaque pixels (0 on sky)",
+    units: "linear Rec.709, pre-exposure removed (f16 storage)",
+    invalid: "unavailable unless visual.set_lighting_terms is armed and EnvironmentResolvePass ran on the last frame",
+    resolution: "internal",
+    alteredWorkload: true,
+    note: "Card I/M6 multi-domain capture-only writer (0 B / byte-identical production WGSL when unarmed)"
+  }),
+  term_transmission: D({
+    channel: "term_transmission",
+    owner: "transparency",
+    producer: "Capture-only RGB transmission/transparency delta across OIT, SeparateTranslucency, and SolidGlassRefraction",
+    components: "rgb = transmission delta (post_trans - pre_trans), a = 1 on covered transparent/refractive pixels (0 otherwise)",
+    units: "linear Rec.709, pre-exposure removed (f16 storage)",
+    invalid: "unavailable unless visual.set_lighting_terms is armed and EnvironmentResolvePass ran on the last frame",
+    resolution: "internal",
+    alteredWorkload: true,
+    note: "Card I/M6 multi-domain capture-only writer (0 B / byte-identical production WGSL when unarmed)"
+  })
 });
 
 export interface EcpChannelStats {
@@ -967,6 +993,79 @@ export class EcpAuditReadback {
     };
   }
 
+  private async extractMultiDomainTerm(
+    device: GPUDevice,
+    terms: Readonly<{
+      mediaBuffer: GPUBuffer;
+      transmissionBuffer: GPUBuffer;
+      width: number;
+      height: number;
+      frame: number;
+    }> | null | undefined,
+    ch: "term_media" | "term_transmission",
+    preExposure: number,
+    includeBinary: boolean,
+    forceFloat32: boolean
+  ): Promise<EcpAovChannelResult> {
+    if (!terms) {
+      return {
+        channel: ch,
+        available: false,
+        reason: "multi-domain lighting terms not armed (visual.set_lighting_terms) or EnvironmentResolvePass did not run"
+      };
+    }
+    const { width: w, height: h } = terms;
+    const srcBuf = ch === "term_media" ? terms.mediaBuffer : terms.transmissionBuffer;
+    const n = w * h;
+    const out = new Float32Array(n * 4);
+    const totalBytes = n * 8;
+    const read = device.createBuffer({
+      label: `ECP2/${ch}-read`,
+      size: totalBytes,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+    });
+    try {
+      const encoder = device.createCommandEncoder({ label: `ECP2/${ch}-copy` });
+      encoder.copyBufferToBuffer(srcBuf, 0, read, 0, totalBytes);
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ, 0, totalBytes);
+      try {
+        const words = new Uint32Array(read.getMappedRange(0, totalBytes));
+        for (let p = 0; p < n; p++) {
+          const w0 = words[p * 2]!;
+          const w1 = words[p * 2 + 1]!;
+          const o = p * 4;
+          out[o] = float16BitsToFloat32(w0 & 0xffff);
+          out[o + 1] = float16BitsToFloat32(w0 >>> 16);
+          out[o + 2] = float16BitsToFloat32(w1 & 0xffff);
+          out[o + 3] = float16BitsToFloat32(w1 >>> 16);
+        }
+      } finally {
+        read.unmap();
+      }
+    } finally {
+      read.destroy();
+    }
+    const dtype = forceFloat32 ? "float32" : "float16";
+    return {
+      channel: ch,
+      available: true,
+      width: w,
+      height: h,
+      components: 4,
+      dtype,
+      colorSpace: "linear-rec709-cdm2",
+      preExposure: roundNum(preExposure, 6),
+      stats: computeFloat4Stats(out, 3),
+      ...(includeBinary
+        ? {
+            dataBase64:
+              dtype === "float32" ? bytesToBase64(new Uint8Array(out.buffer)) : encodeFloat32AsFloat16Base64(out)
+          }
+        : {})
+    };
+  }
+
   /**
    * Re-evaluates the last frame's sun-shadow pass as a visibility decomposition (see
    * opaqueDeferredSunShadowProbeWgsl). Reads only resources the production pass bound; writes one storage
@@ -1690,6 +1789,9 @@ export class EcpAuditReadback {
       case "term_env_spec":
       case "term_gi_spec":
         return this.extractLightingTerm(device, halfGi.lightingTerms, ch, preExposure, includeBinary, forceFloat32);
+      case "term_media":
+      case "term_transmission":
+        return this.extractMultiDomainTerm(device, audit.multiDomainTerms, ch, preExposure, includeBinary, forceFloat32);
       case "linear_hdr":
         return runHdrLike(
           audit.taaHdr ?? surface.hdr,

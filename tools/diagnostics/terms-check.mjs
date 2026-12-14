@@ -7,7 +7,7 @@ import { daemonRpc } from "../ecp/client.mjs";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession } from "./browser/session.mjs";
-import { CLOSURE_TERMS, LOCAL_SUB_TERMS, USGRF_SUB_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
+import { CLOSURE_TERMS, LOCAL_SUB_TERMS, MULTI_DOMAIN_TERMS, USGRF_SUB_TERMS, judgeClosure, missingEvidence } from "./lib/term-attribution.mjs";
 import { withBudget } from "./lib/l1-budget.mjs";
 import {
   DEFAULT_COLD_AUDIT_EVERY,
@@ -25,7 +25,7 @@ import { combine, exitCodeFor } from "./verdict.mjs";
 
 export const TERMS_CASE = "pg-seed-gi-lab";
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
-const CHANNELS = [...CLOSURE_TERMS, "term_total", ...LOCAL_SUB_TERMS, ...USGRF_SUB_TERMS];
+const CHANNELS = [...CLOSURE_TERMS, "term_total", ...LOCAL_SUB_TERMS, ...USGRF_SUB_TERMS, ...MULTI_DOMAIN_TERMS];
 
 export function parseTermsArgs(argv) {
   const o = { views: ["cornell", "specular", "alcove"], out: null, settle: 120, viewTimeoutMs: 90_000, warm: false, auditEvery: DEFAULT_COLD_AUDIT_EVERY, ledger: null };
@@ -94,6 +94,23 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
       }
       const planes = Object.fromEntries(CHANNELS.map((k) => [k, ch[k].data]));
       pending[view] = judgeClosure(planes, n);
+      let multiDomainNonFinite = 0;
+      for (const mk of MULTI_DOMAIN_TERMS) {
+        const arr = planes[mk];
+        if (!arr) {
+          multiDomainNonFinite++;
+          continue;
+        }
+        for (let idx = 0; idx < n * 4; idx++) {
+          if (!Number.isFinite(arr[idx])) {
+            multiDomainNonFinite++;
+          }
+        }
+      }
+      if (multiDomainNonFinite > 0) {
+        pending[view].status = combine([pending[view].status, "INVALID"]);
+        (pending[view].reasons ??= []).push(`multi-domain terms had ${multiDomainNonFinite} non-finite values`);
+      }
       const swapTotal = Float32Array.from(planes.term_total);
       for (let p = 0; p < n; p++) { const r = swapTotal[p * 4]; swapTotal[p * 4] = swapTotal[p * 4 + 2]; swapTotal[p * 4 + 2] = r; }
       const dupDiff = Float32Array.from(planes.term_diff_ind);

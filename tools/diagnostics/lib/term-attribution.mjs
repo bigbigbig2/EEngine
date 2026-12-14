@@ -20,6 +20,7 @@
 const W709 = [0.2126, 0.7152, 0.0722];
 export const CLOSURE_TERMS = Object.freeze(["term_emit", "term_sun", "term_local", "term_diff_ind", "term_spec_ind"]);
 export const LOCAL_SUB_TERMS = Object.freeze(["term_local_diff", "term_local_spec", "term_ambient_fill"]);
+export const MULTI_DOMAIN_TERMS = Object.freeze(["term_media", "term_transmission"]);
 export const USGRF_SUB_TERMS = Object.freeze([
   "term_sun_diff",
   "term_sun_spec",
@@ -43,8 +44,8 @@ export const CONTRIBUTION_TABLE = Object.freeze([
   { path: "indirect diffuse: environment direct vs multi-bounce", carrier: "term_env_diff+term_gi_diff", form: "rgb", owner: null, note: "Card E USGRF Pillar 2 RGB split (0-frame SkyCloudField EnvDirect vs finite-distance MultiBounce); term_env_diff + term_gi_diff == term_diff_ind" },
   { path: "indirect specular (reflections / GI specular / sky IBL, base + coat)", carrier: "term_spec_ind", form: "rgb", owner: null },
   { path: "indirect specular: environment direct vs multi-bounce", carrier: "term_env_spec+term_gi_spec", form: "rgb", owner: "H", note: "Card E USGRF Pillar 2 RGB split for GI/rough specular & IBL (term_env_spec + term_gi_spec == term_spec_ind); smooth SSSR sky hits remain folded in term_gi_spec until Card H" },
-  { path: "transmission direct / indirect", carrier: null, form: "none", owner: "I", gap: "not in the deferred term buffer (transparency resolves after)" },
-  { path: "participating media", carrier: null, form: "none", owner: "I", gap: "fog / volumetrics composite after the term buffer" }
+  { path: "transmission direct / indirect", carrier: "term_transmission", form: "rgb", owner: null, note: "Card I/M6 capture-only RGB writer across OIT, SeparateTranslucency, and SolidGlassRefraction (linear Rec.709, pre-exposure removed)" },
+  { path: "participating media", carrier: "term_media", form: "rgb", owner: null, note: "Card I/M6 capture-only RGB writer in EnvironmentResolvePass covering Froxel/height fog, aerial perspective, and clouds (linear Rec.709, pre-exposure removed)" }
 ]);
 
 export const PIXEL_REL_TOL = 0.004;

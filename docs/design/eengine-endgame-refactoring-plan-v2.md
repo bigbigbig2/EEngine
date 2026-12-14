@@ -536,7 +536,7 @@ flowchart LR
 
 ### I · Froxel `(LocalGI, V_sky, 64×36×32 ShadowGrid)` 体积介质耦合（退役 `LightShaftsPass`）、实体折射/通用焦散与 `TSR-b` 最终重建
 
-1. **`I / M6` 体积介质分段闭合与实体玻璃折射/通用焦散**：
+1. **`I / M6` 体积介质分段闭合与实体玻璃折射/通用焦散（已闭合，RTX 2060 SUPER `1920–1935 MHz` 实卡收据见 `main-chain.md §6`）**：
    - **退役重复光束（`W2`）与根治室内雾漏光（`W3`）**：当 `FogView` 活跃时硬性裁剪并退役屏幕空间 `LightShaftsPass`（`0 Pass / 0 B`）；在 `shaders/atmosphere/volumetric_fog.ts` 注入 `SHaRC 2.0` 局部多跳辐照度 + `L1/L2 World SDF` 顶向天空可见度 $V_{\text{sky}}(\mathbf{x})$ × `SkyCloudField SH-L2` + 3 级 `16 m` 云 BSM + **`H2` `V2-H2-Ultra`（`VSM 2.0` 单池 + Selected-Light Local VSM + `64×36×32` 共享有色阴影体）**，消除室内 `+28,560%..+47,177%` 晴空泛白雾并原生还原面光/动灯体积遮挡与有色玻璃光束；为反射与折射实现 `R → H` 离轴介质段 `(T_RH, S_RH)`。
    - **同密度场 OpenVDB Cycles 体积对标（`W-T1`）**：将引擎当帧三维云/雾密度网格无损导出为 OpenVDB 送入 Blender Cycles（HG+Draine 双散射 Mix Shader、断言 null scattering、`volume bounces = 64` 并以 `128` 检验零截断），验证体积透射与银边内散射物理一致性。
    - **实体玻璃折射、独立按需通用焦散与多域核账**：接通 `CanonicalMaterial.ts` 与 `NativeTransparency.ts` 的正反面 Snell 折射、TIR、Beer-Lambert 体积吸收、`Merged-CWBVH-8` 双面出射与 `64×36×32` 共享阴影采样，并在存在弯曲折射玻璃投射体时按需启用**面向任意三角网格的通用折射焦散通道**（无折射投射体时 `0 Pass / 0 B`，绝不以圆柱原语特判替代）；在雾前（`:2542`）、OIT（`:2649`）、环境后（`:2794`）、TSR 输出（`taa.output`）与独立透明后（`:2949`）逐域核账，透明关闭时专属资源 `0 Pass / 0 B`。

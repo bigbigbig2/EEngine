@@ -91,6 +91,9 @@ export type SceneFrameBindings = Readonly<{
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
   sharedShadowVolumeOwner?: import("../lighting/SharedShadowVolumePass.js").SharedShadowVolumePass;
+  solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
+  refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
+  refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
   lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
   lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
   precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;
@@ -150,6 +153,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if (
     (request.hasOit && !bindings.runtime.nativeMaterials?.hasOit) ||
     (request.hasSeparateTranslucency && !bindings.runtime.nativeMaterials?.hasSeparateTranslucency) ||
+    (request.hasRefractiveTransmission && !bindings.runtime.nativeMaterials?.hasRefractiveTransmission) ||
     (!!request.hasTransparency && !(bindings.runtime.nativeMaterials?.hasTransparency ?? false))
   ) {
     throw new Error("Frame Program transparency publication changed");

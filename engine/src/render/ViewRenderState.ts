@@ -9,6 +9,8 @@ import { NativeTransparency } from "./surface/NativeTransparency.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
 import { SharedShadowVolumePass } from "./lighting/SharedShadowVolumePass.js";
+import { SolidGlassRefractionPass } from "./lighting/SolidGlassRefractionPass.js";
+import { RefractiveCausticsPass } from "./lighting/RefractiveCausticsPass.js";
 import { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import {
@@ -54,6 +56,8 @@ export class ViewRenderState {
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   readonly sharedShadowVolume: SharedShadowVolumePass;
+  readonly solidGlassRefraction: SolidGlassRefractionPass;
+  readonly refractiveCaustics: RefractiveCausticsPass;
   readonly prevLit: PrevLitHistory;
   reflection: SssrRuntime | null = null;
   reflectionReady: Promise<void> | null = null;
@@ -127,6 +131,8 @@ export class ViewRenderState {
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
     this.sharedShadowVolume = new SharedShadowVolumePass(device, graphics.resource_accounting);
+    this.solidGlassRefraction = new SolidGlassRefractionPass(device, graphics.resource_accounting);
+    this.refractiveCaustics = new RefractiveCausticsPass(device, graphics.resource_accounting);
     this.prevLit = new PrevLitHistory(device, graphics.resource_accounting);
     this.targets.initializeDepth(graphics.textures, 1, 1);
   }
@@ -194,6 +200,8 @@ export class ViewRenderState {
     this.lighting.destroy();
     this.localLights.destroy();
     this.sharedShadowVolume.destroy();
+    this.solidGlassRefraction.destroy();
+    this.refractiveCaustics.destroy();
     this.prevLit.destroy();
     this.reflection?.destroy();
     this.targets.destroy();

@@ -55,6 +55,7 @@ export interface NativePacketForwardFragment {
   readonly feedback: boolean;
   readonly voidOutput?: boolean;
   readonly needsWorldPosition?: boolean;
+  readonly needsNormal?: boolean;
   readonly needsTangent?: boolean;
 }
 export interface NativePacketRasterCapabilities {
@@ -114,6 +115,7 @@ export function nativePacketVisibilityShader(
   );
   const needsNormal =
     !!forward?.lit ||
+    !!forward?.needsNormal ||
     ["normal", "worldNormal", "viewNormal", "tangent", "worldTangent", "viewDirection"].some((name) =>
       dependencies.has(name)
     );

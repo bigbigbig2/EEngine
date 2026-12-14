@@ -173,6 +173,8 @@ export interface GpuRenderWorldRuntime {
   readonly oitInstanceCount: number;
   /** Number of resident BLEND instances routed to Post-TSR Separate Translucency (`transparency_order === "separate"`). */
   readonly separateTranslucencyCount: number;
+  /** Number of resident instances routed to Card I/M6 Solid Glass Dual-Interface Refraction (`transmission_factor > 0`). */
+  readonly refractiveInstanceCount: number;
   /** True when at least one published instance maps to a baked Octahedral Impostor layer. */
   readonly hasImpostors: boolean;
   /** Incremental possible-bin truth; it never contains per-view visible counts. */
@@ -212,6 +214,7 @@ interface PackedSceneClassificationState {
   transparentInstanceCount: number;
   oitInstanceCount: number;
   separateTranslucencyCount: number;
+  refractiveInstanceCount: number;
   opaqueLitReceiverCount: number;
   opaqueUnlitReceiverCount: number;
   transparentLitReceiverCount: number;
@@ -600,6 +603,9 @@ export class GpuRenderWorld {
       get separateTranslucencyCount() {
         return classification.separateTranslucencyCount;
       },
+      get refractiveInstanceCount() {
+        return classification.refractiveInstanceCount;
+      },
       hasImpostors: (source.impostorLayers?.size ?? 0) > 0,
       get activeShadingSummary() {
         return requireShadingPublication(classification).summary;
@@ -771,6 +777,10 @@ export class GpuRenderWorld {
 
   separateTranslucencyCount(scene: Scene): number {
     return this.byScene.get(scene)?.separateTranslucencyCount ?? 0;
+  }
+
+  refractiveInstanceCount(scene: Scene): number {
+    return this.byScene.get(scene)?.refractiveInstanceCount ?? 0;
   }
 
   /**
@@ -979,6 +989,7 @@ function createPackedSceneClassificationState(
     transparentInstanceCount: 0,
     oitInstanceCount: 0,
     separateTranslucencyCount: 0,
+    refractiveInstanceCount: 0,
     opaqueLitReceiverCount: 0,
     opaqueUnlitReceiverCount: 0,
     transparentLitReceiverCount: 0,
@@ -1288,6 +1299,7 @@ function applyClassificationPatch(
   const previousTransparentInstanceCount = state.transparentInstanceCount;
   const previousOitInstanceCount = state.oitInstanceCount;
   const previousSeparateTranslucencyCount = state.separateTranslucencyCount;
+  const previousRefractiveInstanceCount = state.refractiveInstanceCount;
   const previousOpaqueLitReceiverCount = state.opaqueLitReceiverCount;
   const previousOpaqueUnlitReceiverCount = state.opaqueUnlitReceiverCount;
   const previousTransparentLitReceiverCount = state.transparentLitReceiverCount;
@@ -1346,6 +1358,7 @@ function applyClassificationPatch(
     state.transparentInstanceCount = previousTransparentInstanceCount;
     state.oitInstanceCount = previousOitInstanceCount;
     state.separateTranslucencyCount = previousSeparateTranslucencyCount;
+    state.refractiveInstanceCount = previousRefractiveInstanceCount;
     state.opaqueLitReceiverCount = previousOpaqueLitReceiverCount;
     state.opaqueUnlitReceiverCount = previousOpaqueUnlitReceiverCount;
     state.transparentLitReceiverCount = previousTransparentLitReceiverCount;
@@ -1445,7 +1458,12 @@ function addClassificationContribution(
       state.transparentInstanceCount,
       "Transparent instance count",
     );
-    if (material.transparency_order === "oit") {
+    if (material.transmission_factor > 0) {
+      state.refractiveInstanceCount = incrementU32(
+        state.refractiveInstanceCount,
+        "Refractive transmission instance count",
+      );
+    } else if (material.transparency_order === "oit") {
       state.oitInstanceCount = incrementU32(state.oitInstanceCount, "OIT instance count");
     } else {
       state.separateTranslucencyCount = incrementU32(
@@ -1495,7 +1513,12 @@ function removeClassificationContribution(
       state.transparentInstanceCount,
       "Transparent instance count",
     );
-    if (material.transparency_order === "oit") {
+    if (material.transmission_factor > 0) {
+      state.refractiveInstanceCount = decrementU32(
+        state.refractiveInstanceCount,
+        "Refractive transmission instance count",
+      );
+    } else if (material.transparency_order === "oit") {
       state.oitInstanceCount = decrementU32(state.oitInstanceCount, "OIT instance count");
     } else {
       state.separateTranslucencyCount = decrementU32(

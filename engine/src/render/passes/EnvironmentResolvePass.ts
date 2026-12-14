@@ -14,6 +14,7 @@ import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { atmosphereCelestialWgsl } from "../../shaders/atmosphere/celestial.js";
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../../shaders/fog.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
+import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native/native_transparency.js";
@@ -27,7 +28,8 @@ export function environmentResolveWgsl(
   clouds = false,
   fog = false,
   lightShafts = false,
-  diagnostic = false
+  diagnostic = false,
+  lightingTerms = false
 ): string {
   const useFog = physical && fog;
   let source = /* wgsl */ `
@@ -233,6 +235,14 @@ ${
 @group(0) @binding(14) var opaque_mask: texture_2d<f32>;
 @group(0) @binding(15) var final_mask: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(16) var final_transparency: texture_storage_2d<r8unorm, write>;
+`
+    : ""
+}
+${
+  lightingTerms
+    ? `
+@group(0) @binding(39) var<storage, read_write> media_terms: array<vec2u>;
+@group(0) @binding(40) var<storage, read_write> trans_terms: array<vec2u>;
 `
     : ""
 }
@@ -651,6 +661,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       : ""
   }
   ${
+    lightingTerms
+      ? `let pre_oit_result = result;
+  {
+    let term_idx = id.y * size.x + id.x;
+    if (z > 1e-6) {
+      let media_709 = clamp(
+        eengine_linear_rec2020_to_rec709(pre_oit_result - color.rgb) / max(exposure, 1.0e-20),
+        vec3f(-65504.0),
+        vec3f(65504.0)
+      );
+      media_terms[term_idx] = vec2u(pack2x16float(media_709.rg), pack2x16float(vec2f(media_709.b, 1.0)));
+    } else {
+      media_terms[term_idx] = vec2u(0u, 0u);
+    }
+  }`
+      : ""
+  }
+  ${
     oit
       ? `
   // Load r32float reveal first; skip 40 B/px (accum + near + layers) reads on opaque pixels (reveal >= 1.0).
@@ -680,6 +708,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       result += coverage * contribution / weight_sum;
     }
   }
+  ${
+    lightingTerms
+      ? `{
+    let term_idx = id.y * size.x + id.x;
+    if (reveal < 1.0) {
+      let trans_709 = clamp(
+        eengine_linear_rec2020_to_rec709(result - pre_oit_result) / max(exposure, 1.0e-20),
+        vec3f(-65504.0),
+        vec3f(65504.0)
+      );
+      trans_terms[term_idx] = vec2u(pack2x16float(trans_709.rg), pack2x16float(vec2f(trans_709.b, 1.0)));
+    } else {
+      trans_terms[term_idx] = vec2u(0u, 0u);
+    }
+  }`
+      : ""
+  }
 
   ${
     masks
@@ -692,7 +737,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       : ""
   }
   `
-      : ""
+      : lightingTerms
+        ? `trans_terms[id.y * size.x + id.x] = vec2u(0u, 0u);`
+        : ""
   }
   ${
     clouds && masks && !oit
@@ -876,6 +923,73 @@ export class EnvironmentResolvePass {
   private readonly black: GPUTexture;
   private readonly blackView: GPUTextureView;
   private readonly sampler: GPUSampler;
+  private mediaTermsBuffer: GPUBuffer | null = null;
+  private transmissionTermsBuffer: GPUBuffer | null = null;
+  private multiDomainTermsInfo: { width: number; height: number; frame: number } | null = null;
+  private multiDomainTermsFrame = 0;
+
+  get lastMultiDomainTerms(): Readonly<{
+    mediaBuffer: GPUBuffer;
+    transmissionBuffer: GPUBuffer;
+    width: number;
+    height: number;
+    frame: number;
+  }> | null {
+    if (
+      this.mediaTermsBuffer === null ||
+      this.transmissionTermsBuffer === null ||
+      this.multiDomainTermsInfo === null
+    ) {
+      return null;
+    }
+    return {
+      mediaBuffer: this.mediaTermsBuffer,
+      transmissionBuffer: this.transmissionTermsBuffer,
+      ...this.multiDomainTermsInfo
+    };
+  }
+
+  get liveTransmissionTermsBuffer(): GPUBuffer | null {
+    return lightingTermsCaptureArmed() ? this.transmissionTermsBuffer : null;
+  }
+
+  private ensureMultiDomainTermsBuffers(
+    width: number,
+    height: number
+  ): { readonly media: GPUBuffer; readonly transmission: GPUBuffer } | null {
+    if (!lightingTermsCaptureArmed()) {
+      if (this.mediaTermsBuffer !== null || this.transmissionTermsBuffer !== null) {
+        this.mediaTermsBuffer?.destroy();
+        this.transmissionTermsBuffer?.destroy();
+        this.mediaTermsBuffer = null;
+        this.transmissionTermsBuffer = null;
+        this.multiDomainTermsInfo = null;
+        this.groups.clear();
+      }
+      return null;
+    }
+    const bytes = Math.max(8, width * height * 8);
+    if (this.mediaTermsBuffer === null || this.mediaTermsBuffer.size !== bytes) {
+      this.mediaTermsBuffer?.destroy();
+      this.mediaTermsBuffer = this.device.createBuffer({
+        label: `Environment/term_media ${width}x${height}`,
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      this.groups.clear();
+    }
+    if (this.transmissionTermsBuffer === null || this.transmissionTermsBuffer.size !== bytes) {
+      this.transmissionTermsBuffer?.destroy();
+      this.transmissionTermsBuffer = this.device.createBuffer({
+        label: `Environment/term_transmission ${width}x${height}`,
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      this.groups.clear();
+    }
+    this.multiDomainTermsInfo = { width, height, frame: ++this.multiDomainTermsFrame };
+    return { media: this.mediaTermsBuffer, transmission: this.transmissionTermsBuffer };
+  }
 
   constructor(
     private readonly device: GPUDevice,
@@ -903,10 +1017,11 @@ export class EnvironmentResolvePass {
     clouds = false,
     fog = false,
     lightShafts = false,
-    diagnostic = false
+    diagnostic = false,
+    lightingTerms = false
   ): PreparedComputePipeline {
     const useFog = physical && fog;
-    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${lightShafts}/${diagnostic}`;
+    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${lightShafts}/${diagnostic}/${lightingTerms}`;
     let pipeline = this.pipelines.get(key);
     if (pipeline) {
       return pipeline;
@@ -978,13 +1093,16 @@ export class EnvironmentResolvePass {
     if (diagnostic) {
       entries.push(buffer(33, "storage"));
     }
+    if (lightingTerms) {
+      entries.push(buffer(39, "storage"), buffer(40, "storage"));
+    }
     const layout = this.device.createBindGroupLayout({ entries });
     pipeline = new PreparedComputePipeline(this.device, {
       label: `Environment/Resolve ${key}`,
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: this.device.createShaderModule({
-          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, lightShafts, diagnostic)
+          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, lightShafts, diagnostic, lightingTerms)
         }),
         entryPoint: "main"
       }
@@ -1172,6 +1290,11 @@ export class EnvironmentResolvePass {
         pass.setBindGroup(0, group);
         pass.draw(3);
         pass.end();
+        const termsBuffers = this.ensureMultiDomainTermsBuffers(data.width, data.height);
+        if (termsBuffers !== null) {
+          command.gpu_encoder.clearBuffer(termsBuffers.media, 0, termsBuffers.media.size);
+          command.gpu_encoder.clearBuffer(termsBuffers.transmission, 0, termsBuffers.transmission.size);
+        }
       });
       for (const resource of [
         input.depth,
@@ -1274,7 +1397,34 @@ export class EnvironmentResolvePass {
       if (diagnosticBuffer) {
         entries.push({ binding: 33, resource: { buffer: diagnosticBuffer } });
       }
-      const gpu = (diagnosticBuffer ? diagnosticPipeline! : pipeline).requirePrepared();
+      const termsBuffers = this.ensureMultiDomainTermsBuffers(data.width, data.height);
+      let activePipeline = diagnosticBuffer ? diagnosticPipeline! : pipeline;
+      if (termsBuffers !== null && !diagnosticBuffer) {
+        const termsPipe = this.pipeline(
+          physical,
+          !!data.oit,
+          !!data.temporal,
+          !!data.clouds,
+          hasFog,
+          hasLightShafts,
+          false,
+          true
+        );
+        if (termsPipe.isPrepared) {
+          activePipeline = termsPipe;
+          entries.push(
+            { binding: 39, resource: { buffer: termsBuffers.media } },
+            { binding: 40, resource: { buffer: termsBuffers.transmission } }
+          );
+        } else {
+          void termsPipe.prepare().catch((err) => {
+            console.error("[EnvironmentResolvePass] lightingTerms pipeline prepare failed:", err);
+          });
+          command.gpu_encoder.clearBuffer(termsBuffers.media, 0, termsBuffers.media.size);
+          command.gpu_encoder.clearBuffer(termsBuffers.transmission, 0, termsBuffers.transmission.size);
+        }
+      }
+      const gpu = activePipeline.requirePrepared();
       const group = this.groups.create(this.device, {
         label: "Environment/Resolve",
         layout: gpu.getBindGroupLayout(0),
@@ -1343,6 +1493,11 @@ export class EnvironmentResolvePass {
 
   destroy(): void {
     this.groups.clear();
+    this.mediaTermsBuffer?.destroy();
+    this.mediaTermsBuffer = null;
+    this.transmissionTermsBuffer?.destroy();
+    this.transmissionTermsBuffer = null;
+    this.multiDomainTermsInfo = null;
     this.accounting?.destroyedPhysical(this.black);
     this.black.destroy();
   }

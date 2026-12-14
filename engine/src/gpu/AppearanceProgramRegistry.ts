@@ -331,7 +331,7 @@ export class AppearanceProgramRegistry {
         target.format === "rgba32float"
     );
     const bytesPerSample = value.targets.reduce((total, target) => {
-      if (target.format === "rgba32float") return total + 16;
+      if (target.format === "rgba32float" || target.format === "rgba32uint") return total + 16;
       if (target.format === "rgba16float" || target.format === "rg32float") return total + 8;
       return total + 4;
     }, 0);

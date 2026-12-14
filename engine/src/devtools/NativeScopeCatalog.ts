@@ -785,4 +785,8 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 381, owner: "SharedShadowVolumePass", name: "SharedShadowVolume/froxel", domain: "gpu", role: "production" },
   { id: 382, owner: "OpaqueDeferredLightingPass", name: "MegaLights/PrepAndDirect", domain: "gpu", role: "production" },
   { id: 383, owner: "OpaqueDeferredLightingPass", name: "MegaLights/ShadeLitStoch", domain: "gpu", role: "production" },
+  { id: 384, owner: "RefractiveCausticsPass", name: "Caustics/RefractivePhotonSplat", domain: "gpu", role: "production" },
+  { id: 385, owner: "RefractiveCausticsPass", name: "Caustics/BilateralResolve", domain: "gpu", role: "production" },
+  { id: 386, owner: "SolidGlassRefractionPass", name: "Transparency/SolidGlassRefract", domain: "gpu", role: "production" },
+  { id: 387, owner: "Transparency", name: "Transparency/RefractiveFrontGbuf", domain: "gpu", role: "production" },
 ];
