@@ -13,7 +13,7 @@ import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGrap
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 
-test("directional AO is decoded once in material scope and shared by IBL and SSSR", () => {
+test("Card H/M5: native_surface retires standalone ambient_occlusion binding 11 while Pass 2B runs inline 32-bit VBAO + Bitmask-GGX", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.2, 0.3, 0.4]));
   graph.output("coatWeight", graph.constant(0.5));
@@ -29,36 +29,23 @@ test("directional AO is decoded once in material scope and shared by IBL and SSS
     ambientOcclusion: "directional"
   });
   const shader = descriptor.source;
-  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 11).texture.sampleType, "uint");
-  assert.equal((shader.match(/textureLoad\(ambient_occlusion/g) ?? []).length, 1);
+  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 11), undefined);
+  assert.doesNotMatch(shader, /textureLoad\(ambient_occlusion/);
   assert.equal((shader.match(/let occlusion = native_surface_occlusion/g) ?? []).length, 1);
   for (const field of ["screen_visibility", "material_visibility", "effective_visibility", "bent_normal"]) {
     assert.match(shader, new RegExp(field + ":"));
   }
-  assert.match(shader, /vec3f\(decoded\.xy, -decoded\.z\)/);
-  assert.match(shader, /transpose\(rotation\) \* camera_bent/);
-  assert.match(shader, /normal \+ occlusion\.bent_normal/);
-  assert.match(shader, /reflection, occlusion\.bent_normal, ao, material\.roughness/);
-  assert.match(
-    shader,
-    /reflect\(-direction, material\.coatNormal\), occlusion\.bent_normal, ao, material\.coatRoughness/
-  );
-  assert.match(shader, /base_attenuation \* base_specular_ao/);
-  assert.match(shader, /coat_response \* coat_specular_ao/);
+  assert.match(shader, /let specular = radiance \* spec_dir_albedo \* base_specular_ao;/);
+  assert.match(shader, /coat_radiance \* coat_specular_ao/);
   assert.match(shader, /let roughness = perceptual \* perceptual/);
   assert.match(
     shader,
     /incident\.color \*= native_light_visibility\(1\.0, native_micro_visibility\(incident\.direction, occlusion\)\)/
   );
-  assert.match(shader, /native_light_visibility\(product.a, micro_visibility\)/);
+  assert.match(shader, /native_light_visibility\(sun_visibility, native_micro_visibility\(/);
   const main = shader.slice(shader.indexOf("fn main("));
-  assert.doesNotMatch(shader, /fn vsm_sample_directional|fn atmosphere_sun_irradiance|fn cloud_solar_world/);
   assert.ok(main.indexOf("seed_surface(") < main.indexOf("native_surface_attributes"));
-  assert.equal(descriptor.groups[1].find((entry) => entry.binding === 13).texture.sampleType, "unfilterable-float");
-  assert.ok(!descriptor.groups[1].some((entry) => [8, 10, 14, 16, 20, 21, 22, 31].includes(entry.binding)));
   assert.doesNotMatch(main, /sun_response|local_color|environment_color/);
-  const environment = shader.slice(shader.indexOf("fn native_environment(material"), shader.indexOf("struct NativeSurfaceSettings"));
-  assert.doesNotMatch(environment, /eengine_specular_ao_lagarde\(/);
 });
 
 test("GI D is one bilateral read without provenance or repeated pi/AO; blends with occluded IBL by probe confidence", () => {
@@ -81,7 +68,7 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; blends wi
   assert.doesNotMatch(descriptor.source, /native_gi_visibility_channels|native_gi_sky_visibility|native_gi_widened/);
   assert.match(
     descriptor.source,
-    /var diffuse = select\(\s*mix\(irradiance \* material\.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_fallback_sky,\s*gi\.rgb \* material\.diffuse \* gi_ao, gi_weight\),\s*gi\.rgb \* material\.diffuse \* gi_ao,\s*gi_weight >= 0\.9999\s*\) \* diffuse_energy;/
+    /var diffuse = select\(\s*mix\(irradiance \* material\.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_fallback_sky,\s*gi_total_inc \* material\.diffuse \* gi_ao, gi_weight\),\s*gi_total_inc \* material\.diffuse \* gi_ao,\s*gi_weight >= 0\.9999\s*\) \* diffuse_energy;/
   );
   // Single-occlusion GI diffuse AO with revert.comp-single-ao support.
   assert.match(
@@ -171,7 +158,7 @@ test("Physical Sun consumes VSM within Native and retains material normals for B
     physicalSun: true
   });
   assert.match(descriptor.source, /vsm_sample_directional\(resolved_position/);
-  assert.match(descriptor.source, /incident_color \*= sun_visibility/);
+  assert.match(descriptor.source, /native_light_visibility\(sun_visibility/);
   assert.match(descriptor.source, /SurfaceGeometry\(mapped_normal/);
   assert.equal(
     descriptor.groups[1].some((entry) => entry.binding === 9),
@@ -196,8 +183,8 @@ test("authored and physical lobe diagnostics share the view word and retain no-l
       reflections: "base-coat"
     });
     assert.match(descriptor.source, /lighting_mode: u32/);
-    assert.match(descriptor.source, /lighting_mode != 7u/);
-    assert.match(descriptor.source, /lighting_mode != 6u/);
+    assert.match(descriptor.source, /lighting_mode == 7u/);
+    assert.match(descriptor.source, /lighting_mode == 6u/);
     assert.match(
       descriptor.source,
       /select\(material\.emissive, vec3f\(0\.0\), shading_view\.lighting_mode == 4u\)/

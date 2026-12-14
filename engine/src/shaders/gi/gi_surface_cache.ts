@@ -1037,6 +1037,22 @@ fn gi_surface_cache_find_ready_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
 /** create: 0 = read-only, 1 = create on a miss, 2 = create with a wide birth query (coarse-SDF hit).
  * queryMask: GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT for screen consumers, QUERIED_BIT only for
  * internal cache-to-cache bounce rays. */
+/**
+ * Card H/M5 V3 closed-cavity energy-conserving hemispherical bounce albedo:
+ * Integrates (1 - F_d)*albedo + F_spec over the cosine-weighted hemisphere using
+ * 2 * int_0^1 (1 - mu)^5 mu dmu = 1/21.
+ * - White dielectric (albedo=1, f0=0.04): 1*(1 - fdBar) + fdBar == 1.000 identically (zero gain).
+ * - White metal      (albedo=0, f0=1.00): 0 + 1.000 == 1.000 identically (fixes 100% metallic drop).
+ */
+fn gi_surface_cache_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3f {
+  let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
+  let meanSchlick = gloss * (1.0 / 21.0);
+  let diffF0 = min(material.f0, vec3f(0.04));
+  let fdBar = diffF0 + (vec3f(1.0) - diffF0) * meanSchlick;
+  let fBar = material.f0 + (vec3f(1.0) - material.f0) * meanSchlick;
+  return min(material.albedo * (vec3f(1.0) - fdBar) + fBar, vec3f(1.0));
+}
+
 fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> GiWorldRadianceResult {
   var result: GiWorldRadianceResult;
   var located: GiSurfaceCacheSlot;
@@ -1093,7 +1109,8 @@ fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> Gi
   let localIrr = gi_surface_cache_read_local(slot);
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-  result.Lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
+  let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
+  result.Lo = material.emission + (bounceAlbedo / GI_SURFACE_CACHE_PI) *
     (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
   result.ready = true;
   return result;
@@ -1208,7 +1225,8 @@ fn gi_world_radiance_bilinear_ex(p: vec3f, n: vec3f, create: u32) -> GiWorldRadi
       let localIrr = gi_surface_cache_read_local(u32(slot));
       let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[u32(slot)]);
       let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-      let lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
+      let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
+      let lo = material.emission + (bounceAlbedo / GI_SURFACE_CACHE_PI) *
         (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
       acc += max(lo, vec3f(0.0)) * bw;
       wSum += bw;
@@ -1261,7 +1279,8 @@ fn gi_surface_cache_eval_slot_radiance(slot: u32, normal: vec3f) -> vec3f {
   let localIrr = gi_surface_cache_read_local(slot);
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-  let lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
+  let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
+  let lo = material.emission + (bounceAlbedo / GI_SURFACE_CACHE_PI) *
     (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
   return max(lo, vec3f(0.0));
 }
@@ -2996,7 +3015,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
     }
   }` : ""}
-  if ndotl > 0.0 && albedoLuminance > 0.0 && cellDist <= GI_SURFACE_CACHE_FINE_ZONE {
+  if ndotl > 0.0 && surfaceActive && cellDist <= GI_SURFACE_CACHE_FINE_ZONE {
     diag |= ${1 << 12}u;
     if sunFromVsm { diag |= ${1 << 13}u; }
   }

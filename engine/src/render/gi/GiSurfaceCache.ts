@@ -1186,7 +1186,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthPass.end();
 
       this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, birthCount,
-        undefined, "exact", this.counters, 16, 32);
+        undefined, "exact", this.counters, 16, 80);
       command.clearBuffer(this.birthMaterials, 0, birthCount * GI_SCENE_MATERIAL_BYTES);
       if (input.materials.virtual && input.feedback !== undefined) {
         input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, birthCount,

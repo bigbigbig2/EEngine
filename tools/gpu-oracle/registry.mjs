@@ -875,20 +875,15 @@ entry: "runPineMaterialGpu",
     description: "Looped PCF/bilinear and PCSS against an independent scalar patterned-atlas sampler."
   }),
   Object.freeze({
-    name: "xegtao-temporal",
-    file: "engine/tests/oracle/xegtao-temporal-gpu.mjs",
-    entry: "runXeGtaoTemporalGpu",
-    requiredFeatures: ["texture-formats-tier1"],
-    description: "Low-rate AO history geometry/identity/motion rejection, qualified reprojection and reset."
-  }),
-  Object.freeze({
-    name: "xegtao-sampling",
-    file: "engine/tests/oracle/xegtao-sampling-gpu.mjs",
-    entry: "runXeGtaoSamplingGpu",
-    requiredFeatures: ["texture-formats-tier1"],
-    timeoutMs: 60000,
+    name: "card-h-m5-cwbvh8-vbao",
+    file: "engine/tests/oracle/card-h-m5-cwbvh8-vbao-gpu.mjs",
+    entry: "runCardHM5Cwbvh8VbaoGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1", "timestamp-query"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 180000,
     description:
-      "XeGTAO V3 four fixed profiles, weighted mips, rate Main and independent fixed filter/resolve fixtures."
+      "Card H/M5 GPU oracle: Merged-CWBVH-8 kRays/ms coherent/incoherent throughput, H2 dual-mode SW-OMM + Fresnel/Beer glass shadow entry, and inline 32-bit VBAO thin-blocker + zero-overlap W_micro + Bitmask-GGX."
   }),
   Object.freeze({
     name: "offline-material-alpha",

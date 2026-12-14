@@ -451,7 +451,8 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     let at = clamp(base + vec2i(dx, dy), vec2i(0), size - vec2i(1));
     let bw = max(select(1.0 - fx, fx, dx != 0) * select(1.0 - fy, fy, dy != 0), 0.01);
     // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
-    let weight = bw * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
+    let probe_meta = textureLoad(native_gi_meta, at, 0);
+    let weight = bw * native_gi_geometry_weight(probe_meta, view_depth, guide_normal, has_normal);
     if weight < 1e-5 {
       continue;
     }
@@ -462,9 +463,14 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     }
     let raw0 = textureLoad(native_gi_sh0, at, 0);
     let wh = ${H}(weight);
-    sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
-    sh_g += ${H4}(vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w))) * wh;
-    sh_b += ${H4}(vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y))) * wh;
+    let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+    let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+    let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+    // Card H/M5 V3 hemispherical-window dipole transport (flat wall: dn == 0; curved sphere: 1.000).
+    let dn = select(vec3f(0.0), guide_normal - native_gi_oct_decode(probe_meta.xy), has_normal);
+    sh_r += ${H4}(vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn)) * wh;
+    sh_g += ${H4}(vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn)) * wh;
+    sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn)) * wh;
     let react_flags = unpack2x16float(raw1.w);
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
@@ -1203,10 +1209,7 @@ export function nativeSurfaceBindingGroups(
           ]),
       ...(localContactShadows
         ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-        : []),
-      ...((profile.ambientOcclusion ?? "off") === "off"
-        ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")])
+        : [])
     );
     if (profile.finalPixel && profile.globalIllumination) {
       lighting.push(texture(17, "uint"), texture(18, "uint"), texture(19, "unfilterable-float"));
@@ -1557,10 +1560,7 @@ ${directionalProduct ? `@group(1) @binding(13) var opaque_directional: texture_2
 @group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(7) var environment_dfg: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
-${(profile.ambientOcclusion ?? "off") === "off" ? "" : `@group(1) @binding(11) var ambient_occlusion: texture_2d<${profile.ambientOcclusion === "directional" ? "u32" : "f32"}>;`}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
-${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL : ""}
-${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? NATIVE_GI_DIFFUSE_WGSL : forwardGi ? NATIVE_GI_FORWARD_WGSL : ""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
@@ -1568,28 +1568,9 @@ ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${localContactShadows ? `@group(1) @binding(${NATIVE_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
-  ${
-    (profile.ambientOcclusion ?? "off") === "off"
-      ? `return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);`
-      : profile.ambientOcclusion !== "directional"
-        ? `let ao_dims = textureDimensions(ambient_occlusion, 0);
-  let scaled = vec2i((vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(settings.dimensions.xy), vec2f(1.0))));
-  let at = clamp(scaled, vec2i(0), vec2i(ao_dims) - vec2i(1));
-  let visibility = textureLoad(ambient_occlusion, at, 0).x;
-  return NativeSurfaceOcclusion(visibility, material_visibility, min(visibility, material_visibility), normal, normal);`
-        : `let ao_dims = textureDimensions(ambient_occlusion, 0);
-  let scaled = vec2i((vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(settings.dimensions.xy), vec2f(1.0))));
-  let at = clamp(scaled, vec2i(0), vec2i(ao_dims) - vec2i(1));
-  let decoded = xe_decode_directional(textureLoad(ambient_occlusion, at, 0).x);
-  var bent_normal = normal;
-  if (decoded.w < 1.0) {
-    let camera_bent = vec3f(decoded.xy, -decoded.z);
-    let rotation = mat3x3f(settings.view_matrix[0].xyz, settings.view_matrix[1].xyz, settings.view_matrix[2].xyz);
-    bent_normal = native_safe_normal(transpose(rotation) * camera_bent, normal);
-  }
-  return NativeSurfaceOcclusion(decoded.w, material_visibility, min(decoded.w, material_visibility), bent_normal, normal);`
-  }
-
+  // Card H/M5: ContactAoPass retired (0 standalone AO texture); opaque deferred Pass 2B runs inline
+  // 32-bit VBAO + Bitmask-GGX. Non-deferred/forward fallback bins use material-baked occlusion only.
+  return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);
 }
 fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal: vec3f, direction: vec3f, pixel: vec2u, view_depth: f32, occlusion: NativeSurfaceOcclusion) -> vec3f {
   let lighting_mode = shading_view.lighting_mode;
@@ -1623,7 +1604,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let diffuse_energy = environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg, diff_f0));
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
-  let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
+  let base_specular_ao = eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness);
   ${
     hasCoat
       ? `var base_attenuation = 1.0;
@@ -1650,7 +1631,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
           : "select(mix(native_gi_specular(coat_env, gi_probe, coat_refl, saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade), native_gi_specular_c2(coat_env, gi_probe, material.coatNormal, coat_refl, material.coatRoughness), single_spec)"
         : "coat_env"
     } * coat_fresnel;
-    coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
+    coat_specular_ao = eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness);
   }`
       : `let base_attenuation = 1.0;
   let coat_radiance = vec3f(0.0);

@@ -55,8 +55,8 @@ import type { BloomPass } from "../passes/BloomPass.js";
 import type { LocalLightWorkGenerator } from "../lighting/LocalLightWorkGenerator.js";
 import type { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
-import type { ContactAoPass } from "../ao/ContactAoPass.js";
 import { xeGtaoNoiseIndex } from "../ao/XeGtaoNoise.js";
+import type { InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
 import { NATIVE_FORWARD_GI_BINDINGS } from "../../shaders/native/native_surface.js";
 import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
 import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
@@ -97,7 +97,6 @@ export type FrameProgramOwners = Readonly<{
   debug: RenderDebugViewPass;
   environmentResolve: EnvironmentResolvePass;
   localLightWork: LocalLightWorkGenerator;
-  contactAo: ContactAoPass;
   vsmDepthBounds: VsmDepthBoundsPass;
   vsmReceiverDemand: VsmReceiverDemandPass;
   vsmAllocatePages: VsmAllocatePagesPass;
@@ -1358,7 +1357,6 @@ function compileSceneGraph(
   let reflectionDiagnostic = -1;
   let reflectionState = -1;
   let nativeHdr = -1;
-  let directionalAo: ResourceId | undefined;
   let giField: ResourceId | undefined;
   let giVisibility: ResourceId | undefined;
   let giMeta: ResourceId | undefined;
@@ -1411,9 +1409,6 @@ function compileSceneGraph(
                     : frame.environment!.ibl!.sampler
               }
             ]),
-        ...(directionalAo === undefined || options?.includeAo === false
-          ? []
-          : [{ binding: 11, resource: resolveTextureView(resources.get(directionalAo)) }]),
         ...owners.surface.neutralLightingEntries.map((entry) => {
           if (entry.binding === 8 && vsmSamplingConstants !== null) {
             return { binding: 8, resource: { buffer: resources.get(vsmSamplingConstants) as GPUBuffer } };
@@ -1523,6 +1518,25 @@ function compileSceneGraph(
         entries.push(owners.surface.neutralCanopyVolumeEntry);
       }
     }
+    const makeVbaoParams = (): InlineVbaoParamsInput | undefined =>
+      request.aoProfile === "off"
+        ? undefined
+        : {
+            width: request.internalWidth,
+            height: request.internalHeight,
+            projection: frame.view.gpu_camera_state.projectionMatrix,
+            viewMatrix: frame.camera.viewMatrix,
+            radiusMeters: frame.ambientOcclusion.radiusMeters,
+            metersPerWorldUnit: frame.ambientOcclusion.metersPerWorldUnit,
+            strength: frame.ambientOcclusion.strength,
+            finalValuePower: frame.ambientOcclusion.finalValuePower,
+            noiseIndex: xeGtaoNoiseIndex(
+              frame.aoSampleIndex,
+              temporalAoConsumer,
+              frame.ambientOcclusion.mode
+            ),
+            giActive: request.globalIllumination !== undefined
+          };
     const surfaceFrame: NativeSurfaceFrame = {
       diagnostic: {
         mode: nativeSurfaceDebugMode(request.debugView),
@@ -1554,6 +1568,7 @@ function compileSceneGraph(
       camera: frame.view.gpu_camera_state.buffer,
       output: texture(nativeHdr),
       depthPyramid: includeLateLighting && builtHzb !== undefined ? texture(builtHzb) : undefined,
+      vbaoParams: includeLateLighting ? makeVbaoParams() : undefined,
       bendSssMask: includeLateLighting && bendSssMask !== undefined ? texture(bendSssMask) : undefined,
       hasActiveSunShadows: vsmSamplingConstants !== null && vsmAtlasDepth !== null,
       visibility: texture(result.frame.visibilityKey),
@@ -1660,43 +1675,10 @@ function compileSceneGraph(
     deferredGbufToken = gbufferNode.write(deferredGbufToken!);
   }
 
-  // Single-Pass Half-Res Horizon Contact AO (replaces 6-pass XeGTAO & 80 B/px AO history).
-  if (request.aoProfile !== "off") {
-    if (!plan.stages.includes("contact-ao") || !plan.products.includes("indirect-visibility")) {
-      throw new Error("Frame Program omitted the requested ContactAO producer");
-    }
-    if (builtHzb === undefined) {
-      throw new Error("ContactAO requires the shared UnifiedDepthPyramid (hzb)");
-    }
-    const mode = request.aoProfile ?? "fast";
-    const contactAo = graph.withStage("contact-ao", "ContactAO", () =>
-      owners.contactAo.addToGraph(graph, {
-        width: result.frame.domain.width,
-        height: result.frame.domain.height,
-        mode,
-        depth: result.frame.depth,
-        depthPyramid: builtHzb,
-        deferredGbuf: deferredGbufToken,
-        frame: bind("contact-ao-frame", (bindings) => ({
-          projection: bindings.view.gpu_camera_state.projectionMatrix,
-          viewMatrix: bindings.camera.viewMatrix,
-          radiusMeters: bindings.ambientOcclusion.radiusMeters,
-          farRadiusMeters: bindings.ambientOcclusionFarRadiusMeters,
-          metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
-          strength: bindings.ambientOcclusion.strength,
-          finalValuePower: bindings.ambientOcclusion.finalValuePower,
-          noiseIndex: xeGtaoNoiseIndex(
-            bindings.aoSampleIndex,
-            temporalAoConsumer,
-            bindings.ambientOcclusion.mode
-          ),
-          frameIndex: bindings.frameIndex,
-          deferredGbuf: owners.surface.preparedDeferredGbuf
-        }))
-      })
-    );
-    assertTextureProduct(plan, graph, "indirect-visibility", contactAo.texture);
-    directionalAo = contactAo.texture;
+  // Card H/M5: ContactAoPass is retired (0 standalone AO pass, 0 B AO texture);
+  // 32-bit Visibility Bitmask AO + Bitmask-GGX runs inline inside Pass 2B using builtHzb.
+  if (request.aoProfile !== "off" && builtHzb === undefined) {
+    throw new Error("Inline 32-bit VBAO requires the shared UnifiedDepthPyramid (hzb)");
   }
 
   // Real-Time GI consumes the shared UnifiedDepthPyramid (`builtHzb`, `.y = maxReverseZ`).
@@ -2212,7 +2194,26 @@ function compileSceneGraph(
           giEnvDiffuse:
             frame.gi?.active && giEnvDiffuse !== undefined ? texture(giEnvDiffuse) : undefined,
           giEnvVisibility:
-            frame.gi?.active && giEnvVisibility !== undefined ? texture(giEnvVisibility) : undefined
+            frame.gi?.active && giEnvVisibility !== undefined ? texture(giEnvVisibility) : undefined,
+          vbaoParams:
+            request.aoProfile === "off"
+              ? undefined
+              : {
+                  width: request.internalWidth,
+                  height: request.internalHeight,
+                  projection: frame.view.gpu_camera_state.projectionMatrix,
+                  viewMatrix: frame.camera.viewMatrix,
+                  radiusMeters: frame.ambientOcclusion.radiusMeters,
+                  metersPerWorldUnit: frame.ambientOcclusion.metersPerWorldUnit,
+                  strength: frame.ambientOcclusion.strength,
+                  finalValuePower: frame.ambientOcclusion.finalValuePower,
+                  noiseIndex: xeGtaoNoiseIndex(
+                    frame.aoSampleIndex,
+                    temporalAoConsumer,
+                    frame.ambientOcclusion.mode
+                  ),
+                  giActive: request.globalIllumination !== undefined
+                }
         });
         if (
           frameTemporalPolicy(request) === "bypass" &&
@@ -2240,7 +2241,6 @@ function compileSceneGraph(
       surfaceEnvironment?.diffuse,
       surfaceEnvironment?.specular,
       surfaceEnvironment?.dfg,
-      directionalAo,
       bendSssMask,
       localBendSssMask,
       vsmSamplingConstants,
@@ -2322,7 +2322,6 @@ function compileSceneGraph(
       surfaceEnvironment?.diffuse,
       surfaceEnvironment?.specular,
       surfaceEnvironment?.dfg,
-      directionalAo,
       bendSssMask,
       localBendSssMask,
       vsmSamplingConstants,
@@ -2932,13 +2931,8 @@ function compileSceneGraph(
           visibilityKey: result.frame.visibilityKey,
           packedVisibility: null,
           depth: sceneDepth,
-          ambientOcclusion: directionalAo ?? null,
-          aoConsumer:
-            request.aoProfile === "off"
-              ? "off"
-              : AO_PROFILES[request.aoProfile ?? "fast"].directional
-                ? "directional"
-                : "scalar",
+          ambientOcclusion: null,
+          aoConsumer: "off",
           velocity: null,
           gPbr: null,
           gNormal: null,
@@ -3398,13 +3392,8 @@ function compileSceneGraph(
               nativeSurface: nativeHdr,
               packedVisibility: result.debugResolve,
               depth: sceneDepth,
-              ambientOcclusion: directionalAo ?? null,
-              aoConsumer:
-                request.aoProfile === "off"
-                  ? "off"
-                  : AO_PROFILES[request.aoProfile ?? "fast"].directional
-                    ? "directional"
-                    : "scalar",
+              ambientOcclusion: null,
+              aoConsumer: "off",
               velocity: seed,
               identity,
               seedView,

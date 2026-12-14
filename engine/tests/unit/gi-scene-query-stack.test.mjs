@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { giSceneQueryWgsl, GI_SCENE_INSTANCE_LIMIT } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GI_SCENE_INSTANCE_LIMIT, GI_SCENE_QUERY_WORKGROUP } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import {
+  GI_CWBVH8_LDS_STACK_DEPTH,
+  GI_CWBVH8_NODE_BYTES,
+  GI_CWBVH8_TRIANGLE_BYTES,
+  GI_CWBVH8_WORKGROUP,
+  giCwbvh8TraceWgsl,
+} from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import { giExactLeafWgsl } from "../../.test-dist/shaders/gi/gi_exact_leaf.js";
 import {
   GI_MASK_CONTINUATION_WGSL,
@@ -31,36 +38,36 @@ function cpuQueryDomainExit(origin, direction, domainLow, domainHigh) {
   return span[0] <= 0 && span[1] >= 0 ? Math.max(span[1], 0) : 0;
 }
 
-/** Exact CPU reference mirror of `gi_query_top` stack traversal over a complete binary BVH of `N` overlapping leaves. */
-function simulateTopLevelBvhStack(leafCount, stackCap, stepBudget = 128) {
-  let peakStack = 1;
-  let unresolvedReason = 0; // 0 = resolved, 2 = GI_QUERY_BUDGET -> GI_LEAF_UNKNOWN
-  const stack = [{ node: 1, near: 0 }];
+/** Exact CPU reference mirror of `gi_query_top` pure-register uint2 complete-binary-heap trail bit-stack. */
+function simulateTopLevelTrailBitstack(leafCount, stepBudget = 128) {
+  let tlasNode = 1;
+  let tlasBitstack = 0;
   let steps = 0;
   let leavesVisited = 0;
-  while (stack.length > 0) {
-    const entry = stack.pop();
-    if (steps === stepBudget) {
+  let unresolvedReason = 0;
+  while (true) {
+    if (steps >= stepBudget) {
       unresolvedReason = 2;
       break;
     }
     steps++;
-    if (entry.node >= leafCount) {
+    let descend = false;
+    if (tlasNode >= leafCount) {
       leavesVisited++;
-      continue;
+    } else {
+      // Both left and right overlapping children hit -> push bit 1 and descend left.
+      tlasBitstack = ((tlasBitstack << 1) | 1) >>> 0;
+      tlasNode = tlasNode * 2;
+      descend = true;
     }
-    // Dual-child intersection (65,536 overlapping AABBs): both far and close children intersect!
-    const children = [entry.node * 2, entry.node * 2 + 1];
-    for (const child of children) {
-      if (stack.length < stackCap) {
-        stack.push({ node: child, near: 0 });
-        if (stack.length > peakStack) peakStack = stack.length;
-      } else {
-        unresolvedReason = 2;
-      }
+    if (!descend) {
+      if (tlasBitstack === 0) break;
+      const tz = Math.clz32(tlasBitstack & -tlasBitstack) ^ 31;
+      tlasNode = (tlasNode >>> tz) ^ 1;
+      tlasBitstack = ((tlasBitstack >>> tz) ^ 1) >>> 0;
     }
   }
-  return { peakStack, unresolvedReason, leavesVisited, steps };
+  return { unresolvedReason, leavesVisited, steps };
 }
 
 /** Exact CPU reference mirror of multi-layer MASK continuation with lexicographic `(t, ordinal, sourcePrimitive)` advancement. */
@@ -105,27 +112,28 @@ function simulateMultiLayerMaskTrace(layers, maxContinuations = GI_MAX_MASK_CONT
   return { status: "UNKNOWN", hit: null };
 }
 
-test("C4 counterexample 1: 65,536 overlapping AABBs require 17 top-level BVH stack entries; stack=20 succeeds and exhaustion marks UNKNOWN (never miss)", () => {
+test("C4 + H/M5 counterexample 1: pure-register uint2 TLAS bit-stack visits all 65,536 overlapping AABBs with 0 LDS and exhaustion marks UNKNOWN", () => {
   assert.equal(GI_SCENE_INSTANCE_LIMIT, 65536);
-  // With old stack capacity 16, depth-15 dual-child intersection overflowed on the 17th entry!
-  const oldStack16 = simulateTopLevelBvhStack(65536, 16, 200000);
-  assert.equal(oldStack16.unresolvedReason, 2, "16-entry stack overflows on 65,536 overlapping AABBs");
+  assert.equal(GI_SCENE_QUERY_WORKGROUP, 64);
+  assert.equal(GI_CWBVH8_WORKGROUP, 64);
+  assert.equal(GI_CWBVH8_NODE_BYTES, 80);
+  assert.equal(GI_CWBVH8_TRIANGLE_BYTES, 36);
+  assert.equal(GI_CWBVH8_LDS_STACK_DEPTH, 16);
 
-  // With GI_TOP_STACK_CAPACITY = 20, peak stack depth is exactly 17 and 0 stack overflows occur!
-  const stack20Full = simulateTopLevelBvhStack(65536, 20, 200000);
-  assert.equal(stack20Full.peakStack, 17);
-  assert.equal(stack20Full.unresolvedReason, 0);
-  assert.equal(stack20Full.leavesVisited, 65536);
+  // Pure-register uint2 trail bit-stack traverses all 65,536 overlapping leaves with 0 stack overflows and 0 B LDS!
+  const full = simulateTopLevelTrailBitstack(65536, 200000);
+  assert.equal(full.unresolvedReason, 0);
+  assert.equal(full.leavesVisited, 65536);
 
-  // Under production 128-step budget on 65,536 overlapping boxes, budget exhaustion marks GI_QUERY_BUDGET (UNKNOWN=2), never miss!
-  const stack20Budgeted = simulateTopLevelBvhStack(65536, 20, 128);
-  assert.equal(stack20Budgeted.unresolvedReason, 2);
+  // Under production 512-step budget on 65,536 overlapping boxes, budget exhaustion marks GI_QUERY_BUDGET (UNKNOWN=2), never miss!
+  const budgeted = simulateTopLevelTrailBitstack(65536, 512);
+  assert.equal(budgeted.unresolvedReason, 2);
 
-  const wgsl = giSceneQueryWgsl(false, false, 4, 32);
-  assert.match(wgsl, /const GI_TOP_STACK_CAPACITY: u32 = 20u;/);
-  assert.match(wgsl, /if count < GI_TOP_STACK_CAPACITY/);
-  assert.match(wgsl, /gi_query_unresolved\(far\.x, GI_QUERY_BUDGET\)/);
-  assert.match(wgsl, /gi_query_unresolved\(close\.x, GI_QUERY_BUDGET\)/);
+  const wgsl = giCwbvh8TraceWgsl(true, 4, false);
+  assert.match(wgsl, /@compute @workgroup_size\(64\)/);
+  assert.match(wgsl, /var<workgroup> wg_blas_stack: array<u32, 1024>;/);
+  assert.match(wgsl, /tlasBitstack = \(tlasBitstack >> tz\) \^ 1u;/);
+  assert.match(wgsl, /gi_record_unres\(.*GI_QUERY_BUDGET\)/);
 });
 
 test("C4 counterexample 2: gi_query_domain_exit handles 1 and 2 zero direction components on low/high domain boundaries without false t=0 exit", () => {

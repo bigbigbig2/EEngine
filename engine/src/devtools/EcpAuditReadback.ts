@@ -15,8 +15,10 @@ import {
   temporalMotionHelperWgsl
 } from "../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
-import { contactAoOutputExtent } from "../shaders/ao/contact_ao.js";
+import {
+  inlineVbaoDiagnosticWgsl,
+  packInlineVbaoParams
+} from "../shaders/ao/inline_vbao.js";
 import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
 import { opaqueDeferredSunShadowProbeWgsl } from "../shaders/opaque_deferred_lighting.js";
@@ -1278,36 +1280,90 @@ export class EcpAuditReadback {
     return [srcWidth, srcHeight];
   }
 
+  private vbaoDiagPipeline: GPUComputePipeline | null = null;
+  private vbaoDiagDevice: GPUDevice | null = null;
+
   private async captureOneShotAoTexture(
-    renderer: Renderer
+    renderer: Renderer,
+    camera: PerspectiveCamera
   ): Promise<{ texture: GPUTexture; directional: boolean } | null> {
     const audit = renderer.inspectAuditProducts();
-    if (!audit || !audit.aoPass || !audit.aoSettings.enabled || audit.aoSettings.strength <= 0) {
+    if (!audit || !audit.aoSettings.enabled || audit.aoSettings.strength <= 0) {
       return null;
     }
-    const mode = audit.aoSettings.mode;
-    const profile = AO_PROFILES[mode];
-    const [aoW, aoH] = contactAoOutputExtent(audit.internalWidth, audit.internalHeight, mode);
-    const dst = renderer.device.createTexture({
-      label: "ECP2/one-shot-ao",
-      size: [aoW, aoH],
-      format: profile.format,
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
-    });
-    audit.aoPass.armDiagnosticCapture(dst);
-    const startFrame = renderer.frame_count;
-    const deadline = performance.now() + 5000;
-    while (renderer.frame_count <= startFrame && performance.now() < deadline) {
-      if (renderer.deviceLost) {
-        audit.aoPass.clearDiagnosticCapture();
-        dst.destroy();
-        throw new Error("Device lost during AO one-shot capture");
-      }
-      await nextAnimationFrame();
+    const device = renderer.device;
+    const pipes = this.ensurePipelines(device);
+    if (this.vbaoDiagPipeline === null || this.vbaoDiagDevice !== device) {
+      this.vbaoDiagPipeline = device.createComputePipeline({
+        label: "ECP2/cold-inline-vbao-diagnostic",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: inlineVbaoDiagnosticWgsl() }),
+          entryPoint: "inline_vbao_diagnostic"
+        }
+      });
+      this.vbaoDiagDevice = device;
     }
-    await renderer.device.queue.onSubmittedWorkDone();
-    audit.aoPass.clearDiagnosticCapture();
-    return { texture: dst, directional: profile.directional };
+    const w = audit.surface.width;
+    const h = audit.surface.height;
+    const dst = device.createTexture({
+      label: "ECP2/one-shot-vbao",
+      size: [w, h],
+      format: "rgba16float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    const uboBytes = 128; // mat4x4f (64) + 3*vec4f (48) + vec4u (16)
+    const ubo = device.createBuffer({
+      label: "ECP2/one-shot-vbao-ubo",
+      size: uboBytes,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    camera.update();
+    const proj = audit.jitteredProjectionMatrix ?? camera.projectionMatrix;
+    const packed = packInlineVbaoParams({
+      width: w,
+      height: h,
+      projection: proj,
+      radiusMeters: audit.aoSettings.radiusMeters,
+      metersPerWorldUnit: audit.aoSettings.metersPerWorldUnit,
+      strength: audit.aoSettings.strength,
+      finalValuePower: audit.aoSettings.finalValuePower,
+      noiseIndex: audit.frameIndex & 63,
+      giActive: audit.giActive
+    });
+    const raw = new ArrayBuffer(uboBytes);
+    const f32 = new Float32Array(raw);
+    const u32 = new Uint32Array(raw);
+    for (let i = 0; i < 16; i++) f32[i] = Number(camera.viewMatrix[i] ?? 0);
+    f32.set(packed, 16);
+    u32[28] = w;
+    u32[29] = h;
+    u32[30] = audit.surface.deferredGbuf !== null ? 1 : 0;
+    f32[31] = 0.25;
+    device.queue.writeBuffer(ubo, 0, raw);
+
+    const pyrTex = audit.surface.depthPyramid ?? pipes.dummyFloatTex;
+    const rt2Tex = audit.surface.deferredGbuf?.rt2 ?? pipes.dummyUintTex;
+    const bg = device.createBindGroup({
+      layout: this.vbaoDiagPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: audit.surface.depth.createView() },
+        { binding: 1, resource: pyrTex.createView() },
+        { binding: 2, resource: rt2Tex.createView() },
+        { binding: 3, resource: { buffer: ubo } },
+        { binding: 4, resource: dst.createView() }
+      ]
+    });
+    const encoder = device.createCommandEncoder({ label: "ECP2/one-shot-vbao" });
+    const pass = encoder.beginComputePass({ label: "ECP2/one-shot-vbao" });
+    pass.setPipeline(this.vbaoDiagPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    ubo.destroy();
+    return { texture: dst, directional: false };
   }
 
   private async runComputeReadback(
@@ -1380,7 +1436,8 @@ export class EcpAuditReadback {
     // If AO is requested, capture one fresh frame first so AO & all other channels stay frame-aligned.
     let aoShot: { texture: GPUTexture; directional: boolean } | null = null;
     if (requested.includes("ao")) {
-      aoShot = await this.captureOneShotAoTexture(renderer);
+      await device.queue.onSubmittedWorkDone();
+      aoShot = await this.captureOneShotAoTexture(renderer, camera);
     } else {
       await device.queue.onSubmittedWorkDone();
     }

@@ -454,7 +454,9 @@ export async function runT3ClosedCavityFurnaceGpu() {
     const prodStages = [...(renderer._lastFrameGraph?.program?.stages ?? [])];
     assert.ok(prodStages.includes("global-illumination"), `GI stage missing: ${prodStages.join(",")}`);
     assert.ok(prodStages.includes("sssr"), `SSSR stage missing: ${prodStages.join(",")}`);
-    assert.ok(prodStages.includes("contact-ao"), `AO stage missing: ${prodStages.join(",")}`);
+    // Card H/M5: ContactAoPass retired (0 standalone contact-ao stage; 32-bit VBAO runs inline in Pass 2B).
+    assert.ok(!prodStages.includes("contact-ao"), `Retired contact-ao stage must be absent: ${prodStages.join(",")}`);
+    assert.ok(renderer.ambientOcclusionSettings.enabled, "Inline 32-bit VBAO must be enabled");
 
     const hdrProd = await readHdrRec709(device, latestHdrTex);
     const production = evaluateMode(hdrProd, masks, spheres);

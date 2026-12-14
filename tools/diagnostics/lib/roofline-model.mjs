@@ -54,6 +54,7 @@ export const GPU_PROFILES = Object.freeze({
     bandwidthGBps: 192.0, // 192.0 * 10^9 B/s -> 1080p rgba16float (16.5888 MB) single-trip = 0.0864 ms
     fp32Tflops: 3.072,
     fp16Tflops: 6.144,
+    xuGopsPs: 384.0, // Turing TU117: 16 SMs x 16 pipe_xu ops/cyc (1/4 FP32 instruction rate)
     texGtexelsPs: 96.0
   }),
   "rtx-2060-super": Object.freeze({
@@ -64,6 +65,7 @@ export const GPU_PROFILES = Object.freeze({
     bandwidthGBps: 448.0, // 448.0 * 10^9 B/s -> 1080p rgba16float (16.5888 MB) single-trip = 0.03703 ms
     fp32Tflops: 7.181,
     fp16Tflops: 14.362,
+    xuGopsPs: 897.6, // Turing TU106: 34 SMs x 16 pipe_xu ops/cyc (1/4 FP32 instruction rate)
     texGtexelsPs: 224.0
   })
 });
@@ -78,6 +80,7 @@ export function resolveGpuProfile(hint = null) {
       bandwidthGBps: hint.bandwidthGBps,
       fp32Tflops: hint.fp32Tflops ?? 4.0,
       fp16Tflops: hint.fp16Tflops ?? (hint.fp32Tflops ?? 4.0) * 2,
+      xuGopsPs: hint.xuGopsPs ?? (hint.fp32Tflops ?? 4.0) * 125.0,
       texGtexelsPs: hint.texGtexelsPs ?? 120.0
     };
   }
@@ -317,15 +320,28 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("Opaque deferred/VBAO half-res"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.internalPixels * 4 + c.quarterPixels * 12, // 16x16 full-res depth tile preload + half-res RT1/RT2 + outer HZB taps
+      writeBytes: c.quarterPixels * 8, // rg32uint (vis, so_base, so_coat, surf_oct4, bent_oct8, f16_z)
+      flops: c.quarterPixels * 260, // unrolled 16-tap rational-horizon bitmask + HZB < 0.35 m + dual-lobe Bitmask-GGX
+      xuOps: c.quarterPixels * 72, // TU106 pipe_xu (rcp/sin/cos/F2I/POPC) physical floor after 0-inverseSqrt refactor
+      texels: c.quarterPixels * 14,
+      note: "Ultra-lean half-res 32-bit VBAO + HZB < 0.35 m + Bitmask-GGX (pipe_xu + DRAM modeled)"
+    })
+  },
+  {
     match: (k) => k.includes("Opaque deferred/GI & environment"),
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * 22 + c.quarterPixels * 16, // Split-MRT G-Buffer + depth + shadow + AO + half-res GI/SSSR
+      readBytes: c.internalPixels * 24 + c.quarterPixels * 24, // Split-MRT G-Buffer + depth + shadow + half-res GI/SSSR/VBAO LDS tiles
       writeBytes: c.internalPixels * 8, // lit HDR rgba16float
-      flops: c.internalPixels * 180,
-      texels: c.internalPixels * 6,
-      note: "Full-screen deferred BSDF sun + GI + SSSR/IBL composition"
+      flops: c.internalPixels * 256, // BSDF sun + GI + zero-barrier 6x6 LDS VBAO upsample + SSSR/IBL
+      texels: c.internalPixels * 12,
+      note: "Full-screen deferred BSDF sun + GI + 6x6 LDS VBAO upsample + SSSR/IBL composition"
     })
   },
   {
@@ -1114,11 +1130,14 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
   const dramBytes = w.readBytes + w.writeBytes;
   const tBwMs = (dramBytes / (gpuProfile.bandwidthGBps * 1e9)) * 1e3;
   const tAluMs = ((w.flops ?? 0) / (gpuProfile.fp32Tflops * 1e12)) * 1e3;
+  const tXuMs = ((w.xuOps ?? 0) / ((gpuProfile.xuGopsPs ?? gpuProfile.fp32Tflops * 125.0) * 1e9)) * 1e3;
   const tTexMs = ((w.texels ?? 0) / ((gpuProfile.texGtexelsPs ?? 96) * 1e9)) * 1e3;
-  const tFloorMs = Math.max(tBwMs, tAluMs, tTexMs);
+  const tFloorMs = Math.max(tBwMs, tAluMs, tXuMs, tTexMs);
 
   let bottleneck = "Bandwidth-bound";
-  if (tAluMs >= tBwMs && tAluMs >= tTexMs) {
+  if (tXuMs >= tBwMs && tXuMs >= tAluMs && tXuMs >= tTexMs && tXuMs > 0) {
+    bottleneck = "XU/SFU-bound";
+  } else if (tAluMs >= tBwMs && tAluMs >= tTexMs) {
     bottleneck = "Compute/SFU-bound";
   } else if (tTexMs >= tBwMs && tTexMs >= tAluMs) {
     bottleneck = "Texture-bound";
@@ -1147,6 +1166,7 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
     gflops: round((w.flops ?? 0) / 1e9, 4),
     tBwMs: round(tBwMs, 4),
     tAluMs: round(tAluMs, 4),
+    tXuMs: round(tXuMs, 4),
     tTexMs: round(tTexMs, 4),
     tFloorMs: round(tFloorMs, 4),
     p50Ms: round(p50Ms, 4),
@@ -1354,8 +1374,8 @@ const REFLECTION_OWNER_SPEC = Object.freeze({
 
 export const FEATURE_OWNERS = Object.freeze({
   ao: {
-    passPatterns: [/xegtao/i, /contactao/i, /\bao\b/i],
-    memoryOwners: ["ContactAO", "ContactAoPass", "XeGtaoPreparationPass", "XeGtaoMainPass", "XeGtaoFilterPass", "XeGtaoTemporal"]
+    passPatterns: [/xegtao/i, /contactao/i, /vbao/i, /\bao\b/i],
+    memoryOwners: ["VBAO", "ContactAO", "ContactAoPass", "XeGtaoPreparationPass", "XeGtaoMainPass", "XeGtaoFilterPass", "XeGtaoTemporal"]
   },
   sssr: REFLECTION_OWNER_SPEC,
   reflections: REFLECTION_OWNER_SPEC,

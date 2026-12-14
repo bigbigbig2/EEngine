@@ -89,7 +89,7 @@ test("GI is the single indirect-diffuse producer after VSM, unified HZB, and G-B
   assert.equal(program.facts.some((fact) => /residual|gi-source|surfel/.test(fact.product)), false);
 });
 
-test("unified rg32float HZB pyramid has one producer shared by GI, SSSR, and ContactAO", () => {
+test("unified rg32float HZB pyramid has one producer shared by GI, SSSR, and inline VBAO in surface", () => {
   const program = buildFrameProgram({
     ...scene,
     previousHzb: false,
@@ -101,7 +101,7 @@ test("unified rg32float HZB pyramid has one producer shared by GI, SSSR, and Con
   const hzb = program.facts.filter((fact) => fact.product === "hzb");
   assert.equal(hzb.length, 1);
   assert.equal(hzb[0].format, "rg32float");
-  assert.deepEqual([...hzb[0].consumers].sort(), ["contact-ao", "global-illumination", "sssr", "surface"]);
+  assert.deepEqual([...hzb[0].consumers].sort(), ["global-illumination", "sssr", "surface"]);
   assert.equal(program.stages.filter((stage) => stage === "hzb").length, 1);
   const off = buildFrameProgram({ ...scene, previousHzb: false, currentHzbLateRecheck: false });
   assert.equal(off.products.includes("hzb"), false);
@@ -204,16 +204,15 @@ test("local-light occupancy depends on raw winner/depth and cannot force Geometr
   assert.ok(program.bindingRoles.includes("local-light-work"));
 });
 
-test("lit ContactAO runs after surface-gbuffer and before surface while off and unlit omit it", () => {
-  const high = buildFrameProgram({ ...scene, aoProfile: "directional" });
-  const off = buildFrameProgram({ ...scene, aoProfile: "off" });
-  assert.ok(high.stages.includes("contact-ao"));
-  assert.ok(high.products.includes("indirect-visibility"));
-  assert.deepEqual(high.facts.find((fact) => fact.product === "indirect-visibility").consumers, ["surface"]);
-  assert.ok(high.stages.indexOf("surface-gbuffer") < high.stages.indexOf("contact-ao"));
-  assert.ok(high.stages.indexOf("contact-ao") < high.stages.indexOf("surface"));
+test("Card H/M5 inline 32-bit VBAO runs inside surface with 0 standalone contact-ao stage while demanding shared HZB", () => {
+  const high = buildFrameProgram({ ...scene, previousHzb: false, currentHzbLateRecheck: false, aoProfile: "directional" });
+  const off = buildFrameProgram({ ...scene, previousHzb: false, currentHzbLateRecheck: false, aoProfile: "off" });
+  assert.ok(!high.stages.includes("contact-ao"));
+  assert.ok(!high.products.includes("indirect-visibility"));
+  assert.ok(high.products.includes("hzb"));
+  assert.ok(high.facts.find((fact) => fact.product === "hzb").consumers.includes("surface"));
   assert.ok(!off.stages.includes("contact-ao"));
-  assert.ok(!off.products.includes("indirect-visibility"));
+  assert.ok(!off.products.includes("hzb"));
   assert.notEqual(high.key, off.key);
   assert.throws(
     () => buildFrameProgram({ ...scene, hasLit: false, aoProfile: "directional" }),
@@ -223,21 +222,19 @@ test("lit ContactAO runs after surface-gbuffer and before surface while off and 
   assert.ok(!unlit.stages.includes("contact-ao"));
 });
 
-test("manual AO profiles select strict half-res output formats and structural identities", () => {
+test("manual AO profiles select distinct structural identities and reject adaptive", () => {
   const fast = buildFrameProgram({ ...scene, aoProfile: "fast" });
   const reference = buildFrameProgram({ ...scene, aoProfile: "reference" });
   assert.notEqual(fast.key, reference.key);
-  assert.equal(fast.facts.find((fact) => fact.product === "indirect-visibility").format, "rg16float");
-  assert.deepEqual(fast.facts.find((fact) => fact.product === "indirect-visibility").extent, [320, 180]);
-  assert.equal(reference.facts.find((fact) => fact.product === "indirect-visibility").format, "rg32uint");
+  assert.ok(!fast.stages.includes("contact-ao"));
+  assert.ok(!reference.stages.includes("contact-ao"));
   assert.throws(() => buildFrameProgram({ ...scene, aoProfile: "adaptive" }), /manual fixed profile/);
 });
 
-test("AO debug declares its actual scalar consumer and disabled debug stays neutral", () => {
+test("AO debug keeps debug-view stage without standalone indirect-visibility product", () => {
   const enabled = buildFrameProgram({ ...scene, aoProfile: "directional", debugView: "ambient-occlusion" });
-  assert.ok(
-    enabled.facts.find((fact) => fact.product === "indirect-visibility").consumers.includes("debug-view"),
-  );
+  assert.ok(enabled.stages.includes("debug-view"));
+  assert.ok(!enabled.products.includes("indirect-visibility"));
   const disabled = buildFrameProgram({ ...scene, aoProfile: "off", debugView: "ambient-occlusion" });
   assert.ok(disabled.stages.includes("debug-view"));
   assert.ok(!disabled.products.includes("indirect-visibility"));

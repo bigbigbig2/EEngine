@@ -70,36 +70,8 @@ export const HOTSWAP_BOUNDARIES = Object.freeze([
     exportName: "BendScreenSpaceShadowsPass",
     label: "BendScreenSpaceShadowsPass"
   },
-  {
-    id: "xegtao-prep",
-    tier: 2,
-    relPath: "engine/src/render/ao/XeGtaoPreparationPass.ts",
-    exportName: "XeGtaoPreparationPass",
-    label: "XeGtaoPreparationPass"
-  },
-  {
-    id: "xegtao-main",
-    tier: 2,
-    relPath: "engine/src/render/ao/XeGtaoMainPass.ts",
-    exportName: "XeGtaoMainPass",
-    label: "XeGtaoMainPass"
-  },
-  {
-    id: "xegtao-filter",
-    tier: 2,
-    relPath: "engine/src/render/ao/XeGtaoFilterPass.ts",
-    exportName: "XeGtaoFilterPass",
-    label: "XeGtaoFilterPass"
-  },
 
   // Tier 2 — Per-View independent effect passes (ViewRenderState)
-  {
-    id: "xegtao-temporal",
-    tier: 2,
-    relPath: "engine/src/render/ao/XeGtaoTemporal.ts",
-    exportName: "XeGtaoTemporal",
-    label: "XeGtaoTemporal"
-  },
   {
     id: "fog",
     tier: 2,

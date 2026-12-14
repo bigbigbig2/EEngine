@@ -77,7 +77,6 @@ import {
   VSM_WPO_FADE_RATIO,
   type VsmFoliageWpoFrame
 } from "../../shaders/vsm/vsm_foliage_wpo.js";
-import { ContactAoPass } from "../ao/ContactAoPass.js";
 import { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 import { NativeExecutionBins, planNativeExecutionBins } from "../surface/NativeExecutionBins.js";
 import { prepareAuthoredEnvironmentPipelines } from "../../gpu/GpuAuthoredEnvironment.js";
@@ -577,9 +576,6 @@ export class Renderer {
           )
         );
       }
-      if (aoEnabled) {
-        jobs.push(this._contactAo.preparePipelines(ao.mode));
-      }
       if (policy !== "bypass") {
         jobs.push(state.nativeTaa.preparePipelines(policy === "upscale"));
       }
@@ -842,7 +838,6 @@ export class Renderer {
   private _views!: ViewManager;
   private _visibilityFeature!: VisibilityFeature;
   private _visibilityCounter!: VisibilityCounterPass;
-  private _contactAo!: ContactAoPass;
   private _environmentResolve!: EnvironmentResolvePass;
   private _impostorPass!: OctahedralImpostorPass;
   private _groundCoverPass!: GroundCoverPass;
@@ -1276,9 +1271,6 @@ export class Renderer {
       jobs.push(this._graphics.globalWind.preparePipelines(PipelineCompilationPriority.Background));
     }
     const ao = this._ambientOcclusionSettings;
-    if (ao.enabled && ao.strength > 0) {
-      jobs.push(this._contactAo.preparePipelines(ao.mode));
-    }
     if (
       this._screenSpaceReflectionsSettings.enabled ||
       this._globalIlluminationSettings.enabled ||
@@ -2128,9 +2120,6 @@ export class Renderer {
     }
     this._ambientOcclusionSettings = next;
     this._ambientOcclusionKey = ambientOcclusionContentKey(next);
-    if (!next.enabled) {
-      this._contactAo?.release(this._defaultViewState?.lastFence ?? Promise.resolve());
-    }
   }
   /** Immutable tuning snapshot. Invalid values throw before changing live state. */
   get vsmSettings(): Readonly<VsmSettings> {
@@ -2403,8 +2392,8 @@ export class Renderer {
       },
       sssr: state.reflection?.lastProducts ?? null,
       exposureBuffer: state.exposure.lastExposureBuffer,
-      aoPass: this._contactAo ?? null,
       aoSettings: this.ambientOcclusionSettings,
+      giActive: this._globalIlluminationSettings.enabled,
       internalWidth: state.width,
       internalHeight: state.height,
       outputWidth: state.outputWidth,
@@ -2727,26 +2716,6 @@ export class Renderer {
             }
             const old = this._bendSssPass;
             this._bendSssPass = next;
-            retireLater([old]);
-            results.push({
-              id: req.id,
-              ok: true,
-              rolledBack: false,
-              durationMs: Math.round((performance.now() - t0) * 100) / 100
-            });
-            break;
-          }
-          case "contact-ao": {
-            const Ctor = resolveExport<typeof ContactAoPass>(req, "ContactAoPass");
-            const next = new Ctor(this.device);
-            try {
-              await runValidated(() => next.preparePipelines(this._ambientOcclusionSettings.mode));
-            } catch (error) {
-              next.destroy();
-              throw error;
-            }
-            const old = this._contactAo;
-            this._contactAo = next;
             retireLater([old]);
             results.push({
               id: req.id,
@@ -3689,7 +3658,6 @@ export class Renderer {
         // The SDR configure in resize is the fallback on unsupported devices.
       }
     }
-    this._contactAo = new ContactAoPass(device, this._graphics.resource_accounting);
     this._present = new SurfacePresentPass(
       device,
       this._format,
@@ -3913,7 +3881,6 @@ export class Renderer {
       bloom: this._bloom,
       localExposure: this._localExposure,
       debug: this._renderDebugViewPass,
-      contactAo: this._contactAo,
       present: this.presentFor(state.format),
       environmentResolve: this._environmentResolve,
       localLightWork: state.localLights,
@@ -6397,9 +6364,6 @@ export class Renderer {
         if (giFrame === null && !reflectionEnabled && !bootstrapShading) {
           state.prevLit.release(command.gpuDone);
         }
-        if (!effectiveAmbientOcclusion.enabled && !bootstrapShading) {
-          this._contactAo.release(command.gpuDone);
-        }
         if (!effectiveBloomEnabled && !bootstrapShading) {
           this._bloom.release(command.gpuDone);
         }
@@ -6839,7 +6803,6 @@ export class Renderer {
     this.presents.clear();
     this.configuredTargets = new WeakSet();
     this._visibilityFeature?.destroy();
-    this._contactAo?.destroy();
     this._environmentResolve?.destroy();
     this._impostorPass?.destroy();
     this._groundCoverPass?.destroy();

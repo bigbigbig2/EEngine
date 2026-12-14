@@ -24,12 +24,14 @@ import {
   HZB_WORKGROUP_SIZE
 } from "../../.test-dist/shaders/hzb_reduce.js";
 import {
-  CONTACT_AO_TILE_INTERIOR,
-  CONTACT_AO_UNIFORM_BYTES,
-  CONTACT_AO_WG_SIZE,
-  contactAoOutputExtent,
-  contactAoWgsl
-} from "../../.test-dist/shaders/ao/contact_ao.js";
+  INLINE_VBAO_HALF_TEX_FORMAT,
+  INLINE_VBAO_LDS_DEPTH_BYTES,
+  INLINE_VBAO_MAX_THICKNESS_M,
+  INLINE_VBAO_MICRO_RADIUS_M,
+  INLINE_VBAO_PARAMS_BYTES,
+  inlineVbaoDiagnosticWgsl,
+  vbaoHalfResComputeWgsl
+} from "../../.test-dist/shaders/ao/inline_vbao.js";
 import { AO_PROFILES } from "../../.test-dist/render/ao/AmbientOcclusionSettings.js";
 import {
   NATIVE_TAA_WGSL,
@@ -99,31 +101,34 @@ test("W1.2: Pass 2B stays <= 16 WebGPU Core sampled textures even with all featu
   assert.doesNotMatch(wgsl, /vsm_sample_directional\(/);
   assert.match(wgsl, /sun_shadow_mask/);
   assert.match(wgsl, /cloud_sun_transmittance|cloud_parameters/);
-  // W2.4: Directional ContactAO packs depth into rg32uint, removing depth_pyramid from Pass 2B!
-  assert.doesNotMatch(wgsl, /var depth_pyramid\b/);
+  // Card H/M5 Option 3B: ContactAoPass retired -> ultra-lean half-res VBAO + Pass 2B 6x6 LDS upsample!
+  assert.doesNotMatch(wgsl, /var ambient_occlusion\b/);
+  assert.match(wgsl, /var vbao_half_in: texture_2d<u32>;/);
+  assert.match(wgsl, /var<workgroup> wg_vbao_half: array<vec2u, 36>;/);
   const sunShadowWgsl = opaqueDeferredSunShadowWgsl("stable-pcf", true);
   assert.match(sunShadowWgsl, /vsm_sample_directional\(/);
   assert.match(sunShadowWgsl, /bend_sss_mask/);
 });
 
-test("W1.3: ContactAoPass uses half-res ceil extent, Core r16float/r32uint outputs, and full 16x16 clamped LDS bilateral", () => {
-  assert.equal(CONTACT_AO_WG_SIZE, 16);
-  assert.equal(CONTACT_AO_TILE_INTERIOR, 16);
-  assert.equal(CONTACT_AO_UNIFORM_BYTES, 160);
-  assert.deepEqual(contactAoOutputExtent(1920, 1080, "fast"), [960, 540]);
-  assert.deepEqual(contactAoOutputExtent(1285, 723, "fast"), [642, 361]);
-  assert.deepEqual(contactAoOutputExtent(1285, 723, "reference"), [1285, 723]);
+test("W1.3 (migrated Card H/M5): Ultra-lean half-res 32-bit VBAO + Bitmask-GGX replaces ContactAoPass with 1 KiB LDS halo & 0 B when off", () => {
+  assert.equal(INLINE_VBAO_PARAMS_BYTES, 48);
+  assert.equal(INLINE_VBAO_LDS_DEPTH_BYTES, 1024);
+  assert.equal(INLINE_VBAO_MICRO_RADIUS_M, 0.35);
+  assert.equal(INLINE_VBAO_MAX_THICKNESS_M, 0.08);
+  assert.equal(INLINE_VBAO_HALF_TEX_FORMAT, "rg32uint");
   assert.equal(AO_PROFILES.fast.format, "rg16float");
-  assert.equal(AO_PROFILES.performance.format, "rg16float");
   assert.equal(AO_PROFILES.directional.format, "rg32uint");
 
-  const scalarWgsl = contactAoWgsl("fast");
-  const dirWgsl = contactAoWgsl("directional");
-  assert.match(scalarWgsl, /texture_storage_2d<rg16float, write>/);
-  assert.match(scalarWgsl, /deferred_read_mapped_normal\(/);
-  assert.match(scalarWgsl, /var<workgroup> wg_ao_z/);
-  assert.match(dirWgsl, /texture_storage_2d<rg32uint, write>/);
-  assert.match(dirWgsl, /var<workgroup> wg_ao_bent/);
+  const halfWgsl = vbaoHalfResComputeWgsl();
+  assert.match(halfWgsl, /var<workgroup> wg_vbao_depth: array<f32, 256>;/);
+  assert.match(halfWgsl, /var vbao_depth_pyramid: texture_2d<f32>;/);
+  assert.match(halfWgsl, /vbao_bitmask_ggx_slice/);
+  assert.match(halfWgsl, /vbao_conditional_range_split_ratio/);
+
+  const diagWgsl = inlineVbaoDiagnosticWgsl();
+  assert.match(diagWgsl, /var<workgroup> wg_vbao_depth: array<f32, 256>;/);
+  assert.match(diagWgsl, /vbao_bitmask_ggx_slice/);
+  assert.match(diagWgsl, /vbao_conditional_range_split_ratio/);
 });
 
 test("W1.4: NativeTaaRuntime unifies 1.00x 1-pass TAA and 0.50x..0.99x 3-pass Native TSR v2", () => {

@@ -42,7 +42,6 @@ export type FrameProduct =
   | "shadow-geometry-work"
   | "hzb"
   | "local-light-work"
-  | "indirect-visibility"
   | "shadow-demand"
   | "shadow-allocation"
   | "shadow-sampling";
@@ -56,7 +55,6 @@ export type FrameProgramStage =
   | "vsm"
   | "clouds"
   | "surface-gbuffer"
-  | "contact-ao"
   | "global-illumination"
   | "surface"
   | "temporal-classification"
@@ -416,15 +414,6 @@ const PRODUCT_SPEC: Readonly<
     invalid: "zero lights",
     version: "frame",
   },
-  "indirect-visibility": {
-    producer: "contact-ao",
-    domain: "internal-half",
-    format: "rg16float",
-    value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
-    coverage: "visible opaque surface",
-    invalid: "visibility one",
-    version: "frame",
-  },
   "shadow-sampling": {
     producer: "vsm",
     domain: "gpu-work",
@@ -599,10 +588,6 @@ const INPUT_CONTRACTS: Readonly<
   },
   "ao-preview-radiance": {
     depth: { domain: "internal-full", value: "reverse depth" },
-    "indirect-visibility": {
-      domain: "internal-half",
-      value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
-    },
   },
   "debug-color": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
@@ -614,10 +599,6 @@ const INPUT_CONTRACTS: Readonly<
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    "indirect-visibility": {
-      domain: "internal-half",
-      value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
-    },
   },
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
   "adapted-exposure": {
@@ -685,17 +666,8 @@ const INPUT_CONTRACTS: Readonly<
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
-    "indirect-visibility": {
-      domain: "internal-half",
-      value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
-    },
     hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
-    depth: { domain: "internal-full", value: "reverse depth" },
-  },
-  "indirect-visibility": {
-    "deferred-gbuf": { domain: "internal-full", value: "compact dual-layer deferred G-Buffer" },
-    hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "shadow-sampling": {
@@ -929,7 +901,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
     case "bloom-hdr":
       return ["reconstructed-color"];
     case "ao-preview-radiance":
-      return ["depth", ...(request.aoProfile !== "off" ? ["indirect-visibility" as const] : [])];
+      return ["depth"];
     case "debug-color":
       if (nativeSurfaceDebugMode(request.debugView) !== 0) return ["surface-radiance", "depth"];
       if (request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal) {
@@ -939,9 +911,6 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "visibility",
         "depth",
         "meshlet-work",
-        ...(request.debugView === RenderDebugViewValue.AmbientOcclusion && request.aoProfile !== "off"
-          ? ["indirect-visibility" as const]
-          : []),
         ...(frameUsesDeferredGBuffer(request) &&
         isSssrProfile(request.reflectionProfile) &&
         request.debugView?.startsWith("screen-space-reflection-")
@@ -1051,12 +1020,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
           request.shadowProfile === "vsm-directional-bounded")
           ? ["shadow-sampling" as const]
           : []),
-        ...(request.aoProfile !== "off" ? ["indirect-visibility" as const, "hzb" as const] : []),
+        ...(request.aoProfile !== "off" ? ["hzb" as const] : []),
       ];
-    }
-    case "indirect-visibility": {
-      const usesDeferred = frameUsesDeferredGBuffer(request);
-      return ["depth", "hzb", ...(usesDeferred ? ["deferred-gbuf" as const] : [])];
     }
     case "shadow-demand":
       return [];
@@ -1154,14 +1119,6 @@ function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest
   if (product === "indirect-diffuse" && request.globalIllumination === "quality") {
     return { ...spec, domain: "internal-full" as const };
   }
-  if (product === "indirect-visibility") {
-    const mode = request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast");
-    return {
-      ...spec,
-      domain: AO_PROFILES[mode].rate === 1 ? ("internal-full" as const) : ("internal-half" as const),
-      format: AO_PROFILES[mode].format,
-    };
-  }
   if (product !== "reconstructed-color") {
     return spec;
   }
@@ -1210,9 +1167,9 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     visiting.add(product);
     for (const dependency of dependencies(product, request)) {
       const declared = INPUT_CONTRACTS[product][dependency];
-      // D and indirect-visibility extents follow their profile; bilateral consumers accept both.
+      // D extent follows its profile; bilateral consumers accept both.
       const expected =
-        declared !== undefined && (dependency === "indirect-diffuse" || dependency === "indirect-visibility")
+        declared !== undefined && dependency === "indirect-diffuse"
           ? { ...declared, domain: productSpec(dependency, request).domain }
           : declared;
       const actual = productSpec(dependency, request);
@@ -1271,7 +1228,6 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       : []),
     ...(request.clouds ? ["clouds" as const] : []),
     ...(usesDeferred ? ["surface-gbuffer" as const] : []),
-    ...(request.aoProfile !== "off" ? ["contact-ao" as const] : []),
     ...(request.globalIllumination !== undefined ? ["global-illumination" as const] : []),
     ...(usesDeferred && isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     "surface",

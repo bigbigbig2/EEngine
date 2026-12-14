@@ -779,4 +779,5 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 374, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/ReSTIR DI ReBLUR-lite denoise", domain: "gpu", role: "production" },
   { id: 375, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR block shading", domain: "gpu", role: "production" },
   { id: 376, owner: "ViewGeometryExecution", name: "Geometry/2B TileClosurePreAlloc", domain: "gpu", role: "production" },
+  { id: 377, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/VBAO half-res", domain: "gpu", role: "production" },
 ];

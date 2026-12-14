@@ -180,11 +180,13 @@ async function collectCoreShaders() {
     deferredMod.opaqueDeferredHalfResGiWgsl(nativeSurfaceMod.NATIVE_GI_DIFFUSE_WGSL, false)
   );
 
-  // 2. Contact AO
-  const aoMod = await importEngineModule("shaders/ao/contact_ao.js");
-  await safeAdd("contact_ao_fast", "ao", () => aoMod.contactAoWgsl("fast"));
-  await safeAdd("contact_ao_directional", "ao", () => aoMod.contactAoWgsl("directional"));
-  await safeAdd("contact_ao_reference", "ao", () => aoMod.contactAoWgsl("reference"));
+  // 2. 32-bit VBAO half-res compute + diagnostic + Pass 2B AO-off (Card H/M5 Option 3B)
+  const vbaoMod = await importEngineModule("shaders/ao/inline_vbao.js");
+  await safeAdd("vbao_half_res", "ao", () => vbaoMod.vbaoHalfResComputeWgsl());
+  await safeAdd("inline_vbao_diagnostic", "ao", () => vbaoMod.inlineVbaoDiagnosticWgsl());
+  await safeAdd("deferred_env_gi_no_ao", "lighting", () =>
+    deferredMod.opaqueDeferredEnvGiWgsl({ ...baseProfile, ambientOcclusion: "off" }, "", true)
+  );
 
   // 3. SSSR Reflections
   const sssrInt = await importEngineModule("shaders/sssr/sssr_intersect.js");
@@ -243,7 +245,15 @@ async function collectCoreShaders() {
     () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
     "gi_surface_cache_step_burst_bounce_trace"
   );
-  await safeAdd("gi_scene_query", "gi", () => giQuery.giSceneQueryWgsl(false, false, 4));
+  const giCwbvh8 = await importEngineModule("shaders/gi/gi_cwbvh8.js");
+  await safeAdd("gi_cwbvh8_trace_cached", "gi", () => giCwbvh8.giCwbvh8TraceWgsl(true, 1, false), "gi_cwbvh8_trace");
+  await safeAdd("gi_cwbvh8_trace_cached_sorted", "gi", () => giCwbvh8.giCwbvh8TraceWgsl(true, 1, true), "gi_cwbvh8_trace");
+  await safeAdd("gi_cwbvh8_trace_uncached", "gi", () => giCwbvh8.giCwbvh8TraceWgsl(false, 4, false), "gi_cwbvh8_trace");
+  await safeAdd("gi_cwbvh8_resolve_attributes", "gi", () => giCwbvh8.giCwbvh8ResolveAttributesWgsl(4), "gi_cwbvh8_resolve_attributes");
+  await safeAdd("gi_cwbvh8_shadow_opaque_omm", "gi", () => giCwbvh8.GI_CWBVH8_SHADOW_OPAQUE_OMM_WGSL, "gi_cwbvh8_shadow_trace");
+  await safeAdd("gi_cwbvh8_shadow_trace", "gi", () => giCwbvh8.GI_CWBVH8_SHADOW_TRACE_WGSL, "gi_cwbvh8_shadow_trace");
+  await safeAdd("gi_cwbvh8_refit_quantize", "gi", () => giCwbvh8.GI_CWBVH8_REFIT_QUANTIZE_WGSL, "gi_cwbvh8_refit_quantize");
+  await safeAdd("gi_cwbvh8_sort_hist", "gi", () => giCwbvh8.GI_CWBVH8_SORT_RAYS_WGSL, "gi_cwbvh8_sort_hist");
   await safeAdd("gi_screen_probe_place", "gi", () => giProbe.giScreenProbePlaceWgsl());
   await safeAdd("gi_screen_probe_screen_trace", "gi", () => giProbe.giScreenProbeScreenTraceWgsl(false, 4));
   await safeAdd("gi_screen_probe_world_trace", "gi", () => giProbe.giScreenProbeWorldTraceWgsl(true));

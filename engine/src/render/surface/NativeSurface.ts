@@ -24,6 +24,7 @@ import {
   microVisAttrInterpolateShader
 } from "../../shaders/native/micro_vis_attr.js";
 import { NATIVE_EXECUTION_BIN_WORDS } from "../../shaders/native/native_execution_bins.js";
+import type { InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
 import {
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
   NATIVE_SURFACE_SETTINGS_BYTES
@@ -120,8 +121,10 @@ export interface NativeSurfaceFrame {
   readonly output?: GPUTexture;
   readonly visibility: GPUTexture;
   readonly depth: GPUTexture;
-  /** Shared UnifiedDepthPyramid (`rg32float`) for half-res ContactAO bilateral upsample in Pass 2B. */
+  /** Shared UnifiedDepthPyramid (`rg32float`) for inline 32-bit VBAO in Pass 2B. */
   readonly depthPyramid?: GPUTexture;
+  /** Card H/M5 inline 32-bit VBAO parameters consumed by Pass 2B (0 B when AO is off). */
+  readonly vbaoParams?: InlineVbaoParamsInput;
   /** Optional sun BendSSS screen-space shadow mask consumed in Pass 2B. */
   readonly bendSssMask?: GPUTexture;
   /** True when directional VSM sun shadows are active for this frame. */
@@ -195,6 +198,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly giProbeGeometry?: GPUBuffer;
   readonly giEnvDiffuse?: GPUTexture;
   readonly giEnvVisibility?: GPUTexture;
+  readonly vbaoParams?: InlineVbaoParamsInput;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -309,6 +313,7 @@ export class NativeSurface {
   private currentHasAmbientFill = false;
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
+  private currentVbaoParams: InlineVbaoParamsInput | undefined;
   private currentBendSssMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
@@ -1190,6 +1195,7 @@ export class NativeSurface {
     hdr: GPUTexture;
     visibility: GPUTexture;
     depth: GPUTexture;
+    depthPyramid: GPUTexture | null;
     width: number;
     height: number;
     deferredGbuf: Readonly<{
@@ -1216,6 +1222,7 @@ export class NativeSurface {
       hdr: current.hdr,
       visibility: current.visibility,
       depth: current.depth,
+      depthPyramid: this.currentDepthPyramid ?? null,
       width: current.width,
       height: current.height,
       deferredGbuf: current.deferredGbuf
@@ -1520,6 +1527,7 @@ export class NativeSurface {
       this.currentHasDeferredTranslucency = frame.hasDeferredTranslucency ?? true;
       this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
+      this.currentVbaoParams = frame.vbaoParams;
       this.currentBendSssMask = frame.bendSssMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
       this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
@@ -2646,6 +2654,9 @@ export class NativeSurface {
       } else {
         lightingEntries = state.deferredLightingEntries;
       }
+      if (resolve?.depthPyramid !== undefined) {
+        this.currentDepthPyramid = resolve.depthPyramid;
+      }
       this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
         width: state.width,
@@ -2682,7 +2693,8 @@ export class NativeSurface {
         giOctFiltered: resolve?.giOctFiltered,
         giProbeGeometry: resolve?.giProbeGeometry,
         giEnvDiffuse: resolve?.giEnvDiffuse,
-        giEnvVisibility: resolve?.giEnvVisibility
+        giEnvVisibility: resolve?.giEnvVisibility,
+        vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams
       });
     }
     this.encoded = true;

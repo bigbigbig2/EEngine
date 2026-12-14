@@ -28,6 +28,7 @@ import {
   OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES,
   OPAQUE_DEFERRED_LOCAL_TERMS_BINDING,
+  OPAQUE_DEFERRED_VBAO_HALF_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
@@ -39,6 +40,13 @@ import {
   opaqueDeferredRestirModeBSpatialWgsl,
   opaqueDeferredSunShadowWgsl
 } from "../../shaders/opaque_deferred_lighting.js";
+import {
+  INLINE_VBAO_HALF_TEX_FORMAT,
+  INLINE_VBAO_HALF_UNIFORM_BYTES,
+  packVbaoHalfUniforms,
+  vbaoHalfResComputeWgsl,
+  type InlineVbaoParamsInput
+} from "../../shaders/ao/inline_vbao.js";
 import {
   RESTIR_DI_DIRECT_MAX_LIGHTS,
   RESTIR_DI_MODE_A_MAX_LIGHTS,
@@ -97,8 +105,7 @@ const VRS_META_INIT = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
 function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
     Number(profile.localShadows),
-    Number(profile.localContactShadows),
-    profile.ambientOcclusion
+    Number(profile.localContactShadows)
   ].join("/");
 }
 
@@ -132,7 +139,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(clouds),
     Number(bendSss),
     Number(profile.globalIllumination),
-    profile.ambientOcclusion,
+    profile.ambientOcclusion === "off" ? "off" : "vbao",
     profile.reflections,
     Number(hasCoat),
     Number(hasTranslucency),
@@ -192,6 +199,12 @@ export class OpaqueDeferredLightingPass {
   private readonly paramsData = new ArrayBuffer(32);
   private readonly paramsFloats = new Float32Array(this.paramsData, 0, 4);
   private readonly paramsUints = new Uint32Array(this.paramsData, 16, 4);
+  private vbaoHalfPipeline: LocalPipelineEntry | null = null;
+  private vbaoHalfTexture: GPUTexture | null = null;
+  private vbaoHalfView: GPUTextureView | null = null;
+  private vbaoHalfSize: readonly [number, number] = [0, 0];
+  private vbaoHalfUniformBuffer: GPUBuffer | null = null;
+  private readonly vbaoHalfUniformData = new ArrayBuffer(INLINE_VBAO_HALF_UNIFORM_BYTES);
   private restirParamsBuffer: GPUBuffer | null = null;
   private readonly restirParamsData = new ArrayBuffer(RESTIR_DI_PARAMS_BYTES);
   private readonly restirParamsFloats = new Float32Array(this.restirParamsData, 0, 4);
@@ -430,6 +443,9 @@ export class OpaqueDeferredLightingPass {
       jobs.push(
         this.prepareEnv({ ...profile, ambientFill: false }, PipelineCompilationPriority.Material)
       );
+    }
+    if (profile.ambientOcclusion !== "off") {
+      jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material));
     }
     if (profile.globalIllumination) {
       jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
@@ -903,10 +919,6 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
-    const aoEntry: GPUBindGroupLayoutEntry[] =
-      profile.ambientOcclusion === "off"
-        ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
     const g0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
       texture(1, "unfilterable-float"),
@@ -936,7 +948,6 @@ export class OpaqueDeferredLightingPass {
         visibility: COMPUTE,
         sampler: { type: "filtering" }
       },
-      ...aoEntry,
       ...(profile.localContactShadows
         ? [
             {
@@ -1024,10 +1035,6 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
-    const aoEntry: GPUBindGroupLayoutEntry[] =
-      profile.ambientOcclusion === "off"
-        ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
     const g0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
       texture(1, "unfilterable-float"),
@@ -1069,7 +1076,6 @@ export class OpaqueDeferredLightingPass {
             }
           ]
         : []),
-      ...aoEntry,
       ...(profile.localContactShadows
         ? [
             {
@@ -1938,11 +1944,6 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
-    const aoEntry: GPUBindGroupLayoutEntry[] =
-      profile.ambientOcclusion === "off"
-        ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
-
     const localTerms = profile.lightingTerms === true && profile.debugView !== true;
     const localG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
@@ -1983,7 +1984,6 @@ export class OpaqueDeferredLightingPass {
             }
           ]
         : []),
-      ...aoEntry,
       ...(profile.localContactShadows
         ? [
             {
@@ -2029,9 +2029,6 @@ export class OpaqueDeferredLightingPass {
       texture: { sampleType }
     });
     const hasAo = profile.ambientOcclusion !== "off";
-    const aoEntry: GPUBindGroupLayoutEntry[] = !hasAo
-      ? []
-      : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
     const sunShadows = profile.physicalSun && profile.sunShadows === true;
     const clouds = profile.physicalSun && profile.clouds === true;
     const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
@@ -2054,6 +2051,9 @@ export class OpaqueDeferredLightingPass {
             texture(OPAQUE_DEFERRED_LOCAL_TERMS_BINDING, "uint"),
             rw(OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING)
           ]
+        : []),
+      ...(hasAo
+        ? [texture(OPAQUE_DEFERRED_VBAO_HALF_BINDING, "uint")]
         : [])
     ];
     const envTerms = profile.lightingTerms === true && profile.debugView !== true;
@@ -2062,7 +2062,6 @@ export class OpaqueDeferredLightingPass {
       texture(5, "float"),
       texture(6, "float"),
       texture(7, "float"),
-      ...aoEntry,
       ...(profile.physicalSun
         ? [
             uniform(12),
@@ -2410,6 +2409,7 @@ export class OpaqueDeferredLightingPass {
       readonly giProbeGeometry?: GPUBuffer;
       readonly giEnvDiffuse?: GPUTexture;
       readonly giEnvVisibility?: GPUTexture;
+      readonly vbaoParams?: InlineVbaoParamsInput;
     }
   ): void {
     const groupsX = Math.ceil(frame.width / 8);
@@ -2460,9 +2460,6 @@ export class OpaqueDeferredLightingPass {
       const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
       if (localProfile.localShadows && !useModeA) {
         localG1Wanted.add(10);
-      }
-      if (localProfile.ambientOcclusion !== "off") {
-        localG1Wanted.add(11);
       }
       if (localProfile.localContactShadows) {
         localG1Wanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
@@ -2906,10 +2903,16 @@ export class OpaqueDeferredLightingPass {
     }
     const compiledEnv = this.getReadyEnvOrKickAsync(envProfile);
     if (compiledEnv === null) {
+      if (envProfile.ambientOcclusion === "off") {
+        this.destroyVbaoHalfResources();
+      }
       return;
     }
     const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;
     const hasAo = envProfile.ambientOcclusion !== "off";
+    if (!hasAo) {
+      this.destroyVbaoHalfResources();
+    }
     const envG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },
@@ -2974,6 +2977,58 @@ export class OpaqueDeferredLightingPass {
       this.halfGiEnvBuffer !== null
     ) {
       this.destroyLightingTerms();
+    }
+    if (hasAo) {
+      const vbaoRes = this.ensureVbaoHalfResources(frame.width, frame.height);
+      const compiledVbaoHalf = this.getReadyVbaoHalfOrKickAsync();
+      if (compiledVbaoHalf !== null) {
+        const vbaoInput: InlineVbaoParamsInput = frame.vbaoParams ?? {
+          width: frame.width,
+          height: frame.height,
+          projection: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.1, 0],
+          radiusMeters: 0.35,
+          metersPerWorldUnit: 1,
+          strength: 0,
+          finalValuePower: 1,
+          noiseIndex: (frame.frameIndex ?? 0) & 63,
+          giActive: envProfile.globalIllumination
+        };
+        const packedBuf = packVbaoHalfUniforms(
+          vbaoInput,
+          vbaoRes.halfWidth,
+          vbaoRes.halfHeight,
+          frame.width,
+          frame.height,
+          this.vbaoHalfUniformData
+        );
+        this.device.queue.writeBuffer(vbaoRes.uniformBuffer, 0, packedBuf, 0, INLINE_VBAO_HALF_UNIFORM_BYTES);
+        const vbaoPyramidView =
+          frame.depthPyramid !== undefined
+            ? createNativeTextureView(frame.depthPyramid)
+            : this.ensureDummyDepthPyramidView();
+        const vbaoBg = this.bindGroups.create(this.device, {
+          layout: compiledVbaoHalf.layouts[0]!,
+          entries: [
+            { binding: 0, resource: depthView },
+            { binding: 1, resource: vbaoPyramidView },
+            { binding: 2, resource: frame.deferredGbuf.rt1View },
+            { binding: 3, resource: frame.deferredGbuf.rt2View },
+            { binding: 4, resource: { buffer: vbaoRes.uniformBuffer } },
+            { binding: 5, resource: vbaoRes.view }
+          ]
+        });
+        const vbaoPass = beginNativeComputePass(encoder, 377, {
+          label: "Opaque deferred/VBAO half-res"
+        });
+        vbaoPass.setPipeline(compiledVbaoHalf.pipeline!);
+        vbaoPass.setBindGroup(0, vbaoBg);
+        vbaoPass.dispatchWorkgroups(
+          Math.ceil(vbaoRes.halfWidth / 8),
+          Math.ceil(vbaoRes.halfHeight / 8)
+        );
+        vbaoPass.end();
+      }
+      envG0Entries.push({ binding: OPAQUE_DEFERRED_VBAO_HALF_BINDING, resource: vbaoRes.view });
     }
     if (reflections) {
       const refl = frame.reflectionResolved!;
@@ -3078,9 +3133,6 @@ export class OpaqueDeferredLightingPass {
     }
 
     const envG1Wanted = new Set<number>([4, 5, 6, 7, 15]);
-    if (hasAo) {
-      envG1Wanted.add(11);
-    }
     if (envProfile.physicalSun) {
       envG1Wanted.add(12);
       if (clouds) {
@@ -3189,6 +3241,7 @@ export class OpaqueDeferredLightingPass {
     this.sunShadowMaskSize = [0, 0];
     this.releaseTracked(this.paramsBuffer, true);
     this.paramsBuffer = null;
+    this.destroyVbaoHalfResources(true);
     this.releaseTracked(this.neutralLocalDirectTexture, true);
     this.neutralLocalDirectTexture = null;
     this.neutralLocalDirectView = null;
@@ -3221,6 +3274,131 @@ export class OpaqueDeferredLightingPass {
     this.neutralLocalTermsView = null;
     this.destroyHalfGiEnvTargets(immediate);
     if (hadTextures) {
+      this.bindGroups.clear();
+    }
+  }
+
+  private prepareVbaoHalf(priority = PipelineCompilationPriority.Normal): Promise<void> {
+    if (this.vbaoHalfPipeline !== null) {
+      return this.vbaoHalfPipeline.ready;
+    }
+    const layout0 = this.device.createBindGroupLayout({
+      label: "Opaque deferred/VBAO half-res g0",
+      entries: [
+        { binding: 0, visibility: COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 1, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 2, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
+        {
+          binding: 5,
+          visibility: COMPUTE,
+          storageTexture: { format: INLINE_VBAO_HALF_TEX_FORMAT, access: "write-only" }
+        }
+      ]
+    });
+    const entry: LocalPipelineEntry = {
+      layouts: [layout0],
+      ready: Promise.resolve()
+    };
+    const ready = this.compileComputePipeline(
+      "Opaque deferred/VBAO half-res",
+      entry.layouts,
+      vbaoHalfResComputeWgsl(),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.vbaoHalfPipeline === entry) {
+          this.vbaoHalfPipeline = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.vbaoHalfPipeline = entry;
+    return ready;
+  }
+
+  private getReadyVbaoHalfOrKickAsync(): LocalPipelineEntry | null {
+    if (this.vbaoHalfPipeline !== null && this.vbaoHalfPipeline.pipeline !== undefined) {
+      return this.vbaoHalfPipeline;
+    }
+    void this.prepareVbaoHalf(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
+  }
+
+  private ensureVbaoHalfResources(
+    width: number,
+    height: number
+  ): {
+    readonly view: GPUTextureView;
+    readonly uniformBuffer: GPUBuffer;
+    readonly halfWidth: number;
+    readonly halfHeight: number;
+  } {
+    const halfWidth = Math.max(1, (width + 1) >> 1);
+    const halfHeight = Math.max(1, (height + 1) >> 1);
+    if (this.vbaoHalfUniformBuffer === null) {
+      this.vbaoHalfUniformBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/VBAO half-res uniforms",
+          size: INLINE_VBAO_HALF_UNIFORM_BYTES,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        }),
+        INLINE_VBAO_HALF_UNIFORM_BYTES,
+        "Opaque deferred/VBAO half-res uniforms",
+        "VBAO",
+        "work-cache"
+      );
+    }
+    if (
+      this.vbaoHalfTexture === null ||
+      this.vbaoHalfView === null ||
+      this.vbaoHalfSize[0] !== halfWidth ||
+      this.vbaoHalfSize[1] !== halfHeight
+    ) {
+      this.releaseTracked(this.vbaoHalfTexture);
+      this.vbaoHalfTexture = this.trackTexture(
+        this.device.createTexture({
+          label: "Opaque deferred/VBAO half-res",
+          size: [halfWidth, halfHeight],
+          format: INLINE_VBAO_HALF_TEX_FORMAT,
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        }),
+        halfWidth,
+        halfHeight,
+        INLINE_VBAO_HALF_TEX_FORMAT,
+        "Opaque deferred/VBAO half-res",
+        "VBAO",
+        "work-cache"
+      );
+      this.vbaoHalfView = createNativeTextureView(this.vbaoHalfTexture);
+      this.vbaoHalfSize = [halfWidth, halfHeight];
+      this.bindGroups.clear();
+    }
+    return {
+      view: this.vbaoHalfView,
+      uniformBuffer: this.vbaoHalfUniformBuffer,
+      halfWidth,
+      halfHeight
+    };
+  }
+
+  private destroyVbaoHalfResources(immediate = false): void {
+    const hadAny = this.vbaoHalfTexture !== null || this.vbaoHalfUniformBuffer !== null;
+    if (this.vbaoHalfTexture !== null) {
+      this.releaseTracked(this.vbaoHalfTexture, immediate);
+      this.vbaoHalfTexture = null;
+      this.vbaoHalfView = null;
+      this.vbaoHalfSize = [0, 0];
+    }
+    if (this.vbaoHalfUniformBuffer !== null) {
+      this.releaseTracked(this.vbaoHalfUniformBuffer, immediate);
+      this.vbaoHalfUniformBuffer = null;
+    }
+    if (hadAny) {
       this.bindGroups.clear();
     }
   }

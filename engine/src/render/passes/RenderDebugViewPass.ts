@@ -21,8 +21,6 @@ import {
 } from "../../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import type { PackedVisibilityDebugSource } from "./PackedVisibilityPass.js";
-import type { XeGtaoPreparedFields } from "../ao/XeGtaoPreparationPass.js";
-import type { XeGtaoMainProducts } from "../ao/XeGtaoMainPass.js";
 import {
   DEPTH_DEBUG_WGSL,
   ambientOcclusionDebugWgsl,
@@ -51,11 +49,6 @@ export type RenderDebugViewResources = {
   depth: ResourceId;
   ambientOcclusion: ResourceId | null;
   aoConsumer?: AmbientOcclusionConsumer;
-  aoIntermediates?: {
-    prepared: XeGtaoPreparedFields;
-    main: XeGtaoMainProducts;
-    visibility: { spatial: ResourceId; temporal: ResourceId };
-  };
   velocity: ResourceId | null;
   identity?: ResourceId | null;
   seedView?: ResourceId | null;
@@ -554,23 +547,7 @@ function inputResourceIds(
   }
   const diagnostic = aoDiagnosticModes.find((entry) => entry.view === view);
   if (diagnostic) {
-    const products = resources.aoIntermediates;
-    if (!products) {
-      throw new Error(`RenderDebugViewPass '${view}' requires enabled XeGTAO`);
-    }
-    const source =
-      view === RenderDebugViewValue.AoSpatial
-        ? products.visibility.spatial
-        : view === RenderDebugViewValue.AoTemporal
-          ? products.visibility.temporal
-          : diagnostic.mode === "raw"
-            ? products.main.rawAo
-            : diagnostic.mode === "edges"
-              ? products.main.guide
-              : diagnostic.mode === "normal"
-                ? products.main.guide
-                : products.prepared.viewDepth;
-    return [source, resources.depth];
+    throw new Error(`RenderDebugViewPass '${view}' retired in Card H/M5 (inline 32-bit VBAO)`);
   }
   switch (view) {
     case RenderDebugViewValue.VisibilityKey:
