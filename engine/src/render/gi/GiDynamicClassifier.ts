@@ -4,6 +4,9 @@ import type { GpuSceneChangeEntry, GpuSceneChangesResult } from "../../gpu/GpuSc
 export const GI_DYNAMIC_WINDOW_SERIALS = 60;
 /** Transform-patch count within `GI_DYNAMIC_WINDOW_SERIALS` that promotes an instance to dynamic. */
 export const GI_DYNAMIC_PATCH_THRESHOLD = 4;
+/** Card F5: frames a first-moved static rigid body stays admitted to Plane-2 local OBB/SDF on frame 0
+ * before either promoting to `dynamic` (>= 4 patches) or settling back into static SDF bricks. */
+export const GI_RECENT_TRANSFORM_TTL_SERIALS = 16;
 /** Legacy dirty-box merge cap constant retained for compatibility; active pipeline uses spatial-page bitmask + linear compaction. */
 export const GI_DIRTY_BOX_LIMIT = 64;
 /** Spatial page edge length in meters for O(1) dirty-page bitmask lookup (matches 3.5 m L1 SDF brick / GiLightGrid page). */
@@ -71,14 +74,21 @@ export interface GiDynamicStepResult {
   readonly requiresFullClear: boolean;
   /** True when at least one non-structural patch occurred (needs in-place transform/top-level refresh). */
   readonly needsInPlaceRefresh: boolean;
-  /** Bounded dirty world AABBs (<= GI_DIRTY_BOX_LIMIT) for SDF & surface-cache local invalidation. */
+  /** Bounded dirty world AABBs (<= GI_DIRTY_BOX_LIMIT) for surface-cache local invalidation. */
   readonly dirtyBoxes: readonly GiDirtyBox[];
+  /** Card F5: static World SDF dirty AABBs (excludes Plane-2-admitted newBox air so moving bodies
+   * never mark clean destination air PAGE_UNKNOWN while living in Plane-2). */
+  readonly sdfDirtyBoxes: readonly GiDirtyBox[];
   /** Number of box merges performed this serial when raw dirty boxes exceeded GI_DIRTY_BOX_LIMIT. */
   readonly mergedCount: number;
   /** True when the GPU dynamic bitset changed this serial and must be re-uploaded. */
   readonly maskDirty: boolean;
+  /** Card F5: true when the frame-0 recent-transform Plane-2 admission mask changed this serial. */
+  readonly recentMaskDirty: boolean;
   /** Current number of instances classified as dynamic. */
   readonly dynamicCount: number;
+  /** Card F5: current number of recently transformed instances admitted to Plane-2 on frame 0. */
+  readonly recentTransformCount: number;
 }
 
 export type GiWorldAabb6 = readonly [number, number, number, number, number, number];
@@ -614,6 +624,8 @@ interface SlotTracker {
   lastPatchSerial: number;
   /** Whether currently classified as dynamic (excluded from World SDF & surface cache). */
   dynamic: boolean;
+  /** Card F5: whether currently admitted to Plane-2 via a recent frame-0 transform patch. */
+  recent: boolean;
   /** Last known world AABB (used when restoring dynamic -> static). */
   lastAabb: GiWorldAabb6 | null;
 }
@@ -628,7 +640,9 @@ interface SlotTracker {
 export class GiDynamicClassifier {
   private readonly trackers = new Map<number, SlotTracker>();
   private readonly mask = new Uint32Array(new ArrayBuffer(GI_DYNAMIC_MASK_WORDS * 4));
+  private readonly recentMask = new Uint32Array(new ArrayBuffer(GI_DYNAMIC_MASK_WORDS * 4));
   private dynamicTotal = 0;
+  private recentTotal = 0;
   private totalMerges = 0;
   private totalPromotions = 0;
   private totalDemotions = 0;
@@ -637,15 +651,24 @@ export class GiDynamicClassifier {
     private readonly windowSerials = GI_DYNAMIC_WINDOW_SERIALS,
     private readonly patchThreshold = GI_DYNAMIC_PATCH_THRESHOLD,
     private readonly maxBoxes = GI_DIRTY_COMPACT_BOX_LIMIT,
-    private readonly influenceRadius = GI_CACHE_INFLUENCE_RADIUS_M
+    private readonly influenceRadius = GI_CACHE_INFLUENCE_RADIUS_M,
+    private readonly recentTtlSerials = GI_RECENT_TRANSFORM_TTL_SERIALS
   ) {}
 
   get dynamicMask(): Uint32Array {
     return this.mask;
   }
 
+  get recentTransformMask(): Uint32Array {
+    return this.recentMask;
+  }
+
   get dynamicCount(): number {
     return this.dynamicTotal;
+  }
+
+  get recentTransformCount(): number {
+    return this.recentTotal;
   }
 
   get dirtyBoxMerges(): number {
@@ -665,6 +688,11 @@ export class GiDynamicClassifier {
     return ((this.mask[slot >>> 5]! >>> (slot & 31)) & 1) !== 0;
   }
 
+  isRecentlyTransformed(slot: number): boolean {
+    if (slot < 0 || slot >= GI_DYNAMIC_MASK_INSTANCES) return false;
+    return ((this.recentMask[slot >>> 5]! >>> (slot & 31)) & 1) !== 0;
+  }
+
   private setBit(slot: number, value: boolean): void {
     if (slot < 0 || slot >= GI_DYNAMIC_MASK_INSTANCES) return;
     const word = slot >>> 5;
@@ -682,10 +710,32 @@ export class GiDynamicClassifier {
     }
   }
 
+  private setRecentBit(slot: number, value: boolean): boolean {
+    if (slot < 0 || slot >= GI_DYNAMIC_MASK_INSTANCES) return false;
+    const word = slot >>> 5;
+    const bit = 1 << (slot & 31);
+    if (value) {
+      if ((this.recentMask[word]! & bit) === 0) {
+        this.recentMask[word] = (this.recentMask[word]! | bit) >>> 0;
+        this.recentTotal++;
+        return true;
+      }
+    } else {
+      if ((this.recentMask[word]! & bit) !== 0) {
+        this.recentMask[word] = (this.recentMask[word]! & ~bit) >>> 0;
+        this.recentTotal = Math.max(0, this.recentTotal - 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
   reset(): void {
     this.trackers.clear();
     this.mask.fill(0);
+    this.recentMask.fill(0);
     this.dynamicTotal = 0;
+    this.recentTotal = 0;
   }
 
   /**
@@ -699,16 +749,21 @@ export class GiDynamicClassifier {
         requiresFullClear: true,
         needsInPlaceRefresh: false,
         dirtyBoxes: [],
+        sdfDirtyBoxes: [],
         mergedCount: 0,
         maskDirty: true,
+        recentMaskDirty: true,
         dynamicCount: 0,
+        recentTransformCount: 0,
       };
     }
 
     let requiresFullClear = false;
     let needsInPlaceRefresh = false;
     let maskDirty = false;
+    let recentMaskDirty = false;
     const rawBoxes: GiDirtyBox[] = [];
+    const rawSdfBoxes: GiDirtyBox[] = [];
 
     // Aggregate per-slot changes in this serial so multiple entries for one slot collapse cleanly.
     const perSlot = new Map<
@@ -747,9 +802,12 @@ export class GiDynamicClassifier {
         requiresFullClear: true,
         needsInPlaceRefresh: false,
         dirtyBoxes: [],
+        sdfDirtyBoxes: [],
         mergedCount: 0,
         maskDirty: true,
+        recentMaskDirty: true,
         dynamicCount: 0,
+        recentTransformCount: 0,
       };
     }
 
@@ -758,7 +816,7 @@ export class GiDynamicClassifier {
     for (const [slot, agg] of perSlot) {
       let tracker = this.trackers.get(slot);
       if (tracker === undefined) {
-        tracker = { patchSerials: [], lastPatchSerial: -Infinity, dynamic: false, lastAabb: null };
+        tracker = { patchSerials: [], lastPatchSerial: -Infinity, dynamic: false, recent: false, lastAabb: null };
         this.trackers.set(slot, tracker);
       }
       if (agg.newBox !== null) {
@@ -766,6 +824,16 @@ export class GiDynamicClassifier {
       }
 
       if (agg.transform) {
+        // Card F5: immediately admit any transformed rigid body into Plane-2 on Frame 0 (before the
+        // 4-patch dynamic promotion threshold) so a stationary door/shutter/box moving for the first
+        // time has 0-frame SDF occlusion without waiting for static clipmap brick re-rasterization.
+        const wasRecent = tracker.recent;
+        if (!wasRecent) {
+          tracker.recent = true;
+          if (this.setRecentBit(slot, true)) {
+            recentMaskDirty = true;
+          }
+        }
         // Prune timestamps outside sliding window [serial - W, serial].
         let keep = 0;
         for (let i = 0; i < tracker.patchSerials.length; i++) {
@@ -787,15 +855,26 @@ export class GiDynamicClassifier {
           maskDirty = true;
           // Emit separate old and new removal boxes so the dynamic instance leaves SDF & cache without wiping interior air.
           pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+          if (!wasRecent && agg.oldBox !== null) {
+            pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, null, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+          }
         } else if (!wasDynamic) {
           // Static rigid body moved once (below dynamic threshold): emit separate old & new local invalidation boxes.
+          // Static World SDF only needs oldBox erased on the 1st move (newBox is already clean air while the
+          // body lives in Plane-2; subsequent moves within recentTtlSerials avoid any static SDF brick churn).
           pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+          if (!wasRecent && agg.oldBox !== null) {
+            pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, null, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+          }
         }
         // Already-dynamic instance moving again: emit NO dirty box (zero cache churn!).
       }
 
       if (agg.visibility && !tracker.dynamic) {
         pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+        if (!tracker.recent) {
+          pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+        }
       }
 
       if (agg.material && !tracker.dynamic) {
@@ -803,38 +882,65 @@ export class GiDynamicClassifier {
       }
     }
 
-    // Demote dynamic instances that have been stationary for >= W consecutive serials.
+    // Demote dynamic instances stationary for >= W serials, and settle one-shot frame-0 moved
+    // instances back into static SDF bricks after recentTtlSerials silent frames.
     for (const [slot, tracker] of this.trackers) {
       if (tracker.dynamic && serial - tracker.lastPatchSerial >= this.windowSerials) {
         tracker.dynamic = false;
+        tracker.recent = false;
         tracker.patchSerials.length = 0;
         this.setBit(slot, false);
+        if (this.setRecentBit(slot, false)) {
+          recentMaskDirty = true;
+        }
         this.totalDemotions++;
         maskDirty = true;
         if (tracker.lastAabb !== null) {
           const b = tracker.lastAabb;
-          rawBoxes.push({
+          const restoreBox: GiDirtyBox = {
             min: [b[0], b[1], b[2]],
             max: [b[3], b[4], b[5]],
             kind: GI_DIRTY_BOX_KIND_TRANSFORM,
             influenceRadius: this.influenceRadius,
-          });
+          };
+          rawBoxes.push(restoreBox);
+          rawSdfBoxes.push(restoreBox);
         }
-      } else if (!tracker.dynamic && serial - tracker.lastPatchSerial > this.windowSerials * 2) {
+      } else if (!tracker.dynamic && tracker.recent && serial - tracker.lastPatchSerial >= this.recentTtlSerials) {
+        tracker.recent = false;
+        if (this.setRecentBit(slot, false)) {
+          recentMaskDirty = true;
+        }
+        if (tracker.lastAabb !== null) {
+          const b = tracker.lastAabb;
+          const restoreBox: GiDirtyBox = {
+            min: [b[0], b[1], b[2]],
+            max: [b[3], b[4], b[5]],
+            kind: GI_DIRTY_BOX_KIND_TRANSFORM,
+            influenceRadius: this.influenceRadius,
+          };
+          rawBoxes.push(restoreBox);
+          rawSdfBoxes.push(restoreBox);
+        }
+      } else if (!tracker.dynamic && !tracker.recent && serial - tracker.lastPatchSerial > this.windowSerials * 2) {
         // Reclaim idle tracker map entry.
         this.trackers.delete(slot);
       }
     }
 
     const { boxes, merges } = giCompactDirtyBoxesLinear(rawBoxes, this.maxBoxes);
+    const sdfCompacted = giCompactDirtyBoxesLinear(rawSdfBoxes, this.maxBoxes);
     this.totalMerges += merges;
     return {
       requiresFullClear: false,
       needsInPlaceRefresh,
       dirtyBoxes: boxes,
+      sdfDirtyBoxes: sdfCompacted.boxes,
       mergedCount: merges,
       maskDirty,
+      recentMaskDirty,
       dynamicCount: this.dynamicTotal,
+      recentTransformCount: this.recentTotal,
     };
   }
 }

@@ -5495,6 +5495,7 @@ export class Renderer {
         : null;
       const vsmSourceRevision = streaming?.contentRevision ?? 0;
       const bindings = this._graphics.render_world.bindings();
+      const effectiveInstanceRevision = this._graphics.gpu_scene.effectiveContentRevision(command);
       const windSnapshot = scene.wind.snapshot();
       const hasWindMaterials = runtime.nativeMaterials?.hasWindAnimated === true;
       const wpoDisableDistance = this._vsmSettings.wpoDisableDistance;
@@ -5532,7 +5533,7 @@ export class Renderer {
           scene: runtime.instanceHandle,
           sceneRevision: runtime.shadingPublication.revision,
           casterRevision: world.casterRevision,
-          instanceRevision: bindings.scene.contentRevision,
+          instanceRevision: effectiveInstanceRevision,
           coverageChanged: coverageChanged || materialPublication.viewDependentCoverage,
           sourceRevision: vsmSourceRevision,
           sunDirection: vsmSunDirection,
@@ -5967,7 +5968,7 @@ export class Renderer {
             porosityDefault: weatherSnap.surfaceTuning.porosityDefault,
             sparkleIntensity: weatherSnap.surfaceTuning.sparkleIntensity,
             sceneRevision: runtime.shadingPublication.revision,
-            instanceRevision: bindings.scene.contentRevision,
+            instanceRevision: effectiveInstanceRevision,
             streamingRevision: job.streamingRuntime?.contentRevision ?? 0,
             runtime,
             sceneBindings: bindings.scene,
@@ -6064,7 +6065,7 @@ export class Renderer {
         frameIndex,
         cameraRevision: state.cameraRevision,
         sceneRevision: runtime.shadingPublication.revision,
-        instanceRevision: bindings.scene.contentRevision,
+        instanceRevision: effectiveInstanceRevision,
         job,
         camera,
         view,

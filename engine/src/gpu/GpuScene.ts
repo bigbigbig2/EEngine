@@ -419,9 +419,19 @@ export class GpuScene {
     }
   }
 
-  /** Read-only bounded change log over `(revision, contentRevision]` (GI G3a, anchor A5). */
-  changesSince(revision: number): GpuSceneChangesResult {
-    const toRevision = this.contentRevision;
+  /** Read-only bounded change log over `(revision, contentRevision]` (GI G3a, anchor A5).
+   * When `command` matches the active in-flight patch mutation, includes that command's staged
+   * changes at `contentRevision + 1` so same-frame consumers (e.g. GI Plane-2 frame-0 admission)
+   * observe rigid transforms with 0-frame latency instead of waiting until after queue submit. */
+  changesSince(
+    revision: number,
+    command?: GPUCommandContext | GpuSceneCommand
+  ): GpuSceneChangesResult {
+    const includePending =
+      command !== undefined &&
+      command === this.pendingMutationCommand &&
+      this.pendingChangeEntries !== null;
+    const toRevision = this.contentRevision + (includePending ? 1 : 0);
     if (revision >= toRevision) {
       return { kind: "ok", fromRevision: revision, toRevision, entries: [] };
     }
@@ -435,7 +445,29 @@ export class GpuScene {
         entries.push(e);
       }
     }
+    if (includePending && this.pendingChangeEntries !== null) {
+      for (let i = 0; i < this.pendingChangeEntries.length; i++) {
+        const e = this.pendingChangeEntries[i]!;
+        if (e.revision > revision) {
+          entries.push(e);
+        }
+      }
+    }
     return { kind: "ok", fromRevision: revision, toRevision, entries };
+  }
+  /** Committed `contentRevision`, plus `+1` when `command` owns an in-place
+   * `"patch"` mutation whose new transforms are already written into `this.buffer`
+   * on `command` (so same-frame VSM invalidation & receiver demand react on frame 0
+   * instead of waiting until after `queue.submit()`, while `bindings().contentRevision`
+   * preserves its post-submit commit contract). */
+  effectiveContentRevision(command?: GPUCommandContext | GpuSceneCommand): number {
+    this.assertAlive();
+    const inPlacePatchForCommand =
+      this.pendingMutation === "patch" &&
+      this.pendingReplacement === null &&
+      command !== undefined &&
+      command === this.pendingMutationCommand;
+    return this.contentRevision + (inPlacePatchForCommand ? 1 : 0);
   }
   private destroyed = false;
   private poisoned = false;
@@ -443,6 +475,7 @@ export class GpuScene {
   private readonly ownedBuffers = new Set<GPUBuffer>();
   private pendingMutation: GpuSceneEvidence["pendingMutation"] = null;
   private pendingMutationCommand: GPUCommandContext | GpuSceneCommand | null = null;
+  private pendingChangeEntries: readonly GpuSceneChangeEntry[] | null = null;
   private pendingReleaseEntry: InstanceSetEntry | null = null;
   private mutationSerial = 0;
   private pendingReplacement: BufferReplacement | null = null;
@@ -1626,6 +1659,29 @@ export class GpuScene {
         density
       });
       const upload = { calls: uploadCalls, sourceBytes, uploadedBytes };
+      const pendingRev = this.contentRevision + 1;
+      const logEntries: GpuSceneChangeEntry[] = [];
+      const prevOffsetByLocal = new Map<number, number>();
+      for (let i = 0; i < dirtyIndices.length; i++) {
+        prevOffsetByLocal.set(dirtyIndices[i]!, i * GPU_INSTANCE_RECORD_STRIDE);
+      }
+      const emitKind = (indices: Uint32Array | undefined, orders: ArrayLike<number>, kind: GpuSceneChangeKind) => {
+        if (indices === undefined || orders.length === 0) return;
+        for (let k = 0; k < orders.length; k++) {
+          const order = orders[k]!;
+          const localIndex = indices[order]!;
+          const physicalSlot = entry.physicalSlots[localIndex]!;
+          const prevOff = prevOffsetByLocal.get(localIndex);
+          const oldWorldAabb = prevOff !== undefined ? recordWorldAabb(previousRecords, prevOff) : null;
+          const newWorldAabb = recordWorldAabb(entry.bytes, localIndex * GPU_INSTANCE_RECORD_STRIDE);
+          logEntries.push({ revision: pendingRev, physicalSlot, kind, oldWorldAabb, newWorldAabb });
+        }
+      };
+      emitKind(batch.staticInstances?.indices, staticOrders, "transform");
+      emitKind(batch.transforms?.indices, transformOrders, "transform");
+      emitKind(batch.materials?.indices, materialOrders, "material");
+      emitKind(batch.visibility?.indices, visibilityOrders, "visibility");
+      this.pendingChangeEntries = logEntries;
       command.observeSubmission({
         submitted: (fence) => {
           void fence.catch(() => {
@@ -1653,30 +1709,10 @@ export class GpuScene {
           this.lastPatch = result;
           this.commitUpload(upload);
           this.contentRevision++;
-          const nextRev = this.contentRevision;
-          const logEntries: GpuSceneChangeEntry[] = [];
-          const prevOffsetByLocal = new Map<number, number>();
-          for (let i = 0; i < dirtyIndices.length; i++) {
-            prevOffsetByLocal.set(dirtyIndices[i]!, i * GPU_INSTANCE_RECORD_STRIDE);
-          }
-          const emitKind = (indices: Uint32Array | undefined, orders: ArrayLike<number>, kind: GpuSceneChangeKind) => {
-            if (indices === undefined || orders.length === 0) return;
-            for (let k = 0; k < orders.length; k++) {
-              const order = orders[k]!;
-              const localIndex = indices[order]!;
-              const physicalSlot = entry.physicalSlots[localIndex]!;
-              const prevOff = prevOffsetByLocal.get(localIndex);
-              const oldWorldAabb = prevOff !== undefined ? recordWorldAabb(previousRecords, prevOff) : null;
-              const newWorldAabb = recordWorldAabb(entry.bytes, localIndex * GPU_INSTANCE_RECORD_STRIDE);
-              logEntries.push({ revision: nextRev, physicalSlot, kind, oldWorldAabb, newWorldAabb });
-            }
-          };
-          emitKind(batch.staticInstances?.indices, staticOrders, "transform");
-          emitKind(batch.transforms?.indices, transformOrders, "transform");
-          emitKind(batch.materials?.indices, materialOrders, "material");
-          emitKind(batch.visibility?.indices, visibilityOrders, "visibility");
           this.recordChanges(logEntries);
+          this.pendingChangeEntries = null;
           this.pendingMutation = null;
+          this.pendingMutationCommand = null;
         },
         aborted: () => {
           if (entry.state !== "pending-patch") return;
@@ -1688,9 +1724,12 @@ export class GpuScene {
           }
           entry.state = "resident";
           this.abortedMutationCount++;
+          this.pendingChangeEntries = null;
           this.pendingMutation = null;
+          this.pendingMutationCommand = null;
         },
         failed: () => {
+          this.pendingChangeEntries = null;
           this.poisoned = true;
         }
       });
@@ -1703,7 +1742,9 @@ export class GpuScene {
         entry.lastTransformFrame[transformIndices![order]!] = previousFrames[cursor]!;
       }
       entry.state = "resident";
+      this.pendingChangeEntries = null;
       this.pendingMutation = null;
+      this.pendingMutationCommand = null;
       throw error;
     }
   }
@@ -2260,6 +2301,7 @@ export class GpuScene {
     }
     this.pendingMutation = null;
     this.pendingMutationCommand = null;
+    this.pendingChangeEntries = null;
     this.destroyed = true;
     this.physical.destroy();
     for (const buffer of this.ownedBuffers) {

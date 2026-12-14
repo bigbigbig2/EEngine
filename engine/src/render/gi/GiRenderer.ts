@@ -169,6 +169,7 @@ export class GiRenderer {
   } | null = null;
   private responseUntil = -1;
   private probeResponseUntil = -1;
+  private probeStepFlushFrames = 0;
   private responseFrame = -1;
   private diagnosticSerialOffset: number | null = null;
   private diagnosticResetSerialPending = false;
@@ -636,15 +637,16 @@ export class GiRenderer {
       // G3a: read GpuScene's bounded CPU change log before lease.frame so non-structural
       // patches refresh in-place without regenerating leases or clearing the entire cache.
       const gpuScene = this.graphics.gpu_scene;
-      const sceneRevNow = gpuScene.queryBindingsReadable(command)
+      const readable = gpuScene.queryBindingsReadable(command);
+      const sceneRevNow = readable
         ? gpuScene.queryBindings(command).contentRevision
         : this.lastSceneRevision;
       const g3aChanges =
-        this.lastSceneRevision >= 0 && sceneRevNow > this.lastSceneRevision
-          ? gpuScene.changesSince(this.lastSceneRevision)
+        this.lastSceneRevision >= 0 && readable
+          ? gpuScene.changesSince(this.lastSceneRevision, command)
           : { kind: "ok" as const, fromRevision: sceneRevNow, toRevision: sceneRevNow, entries: [] };
       const g3aStep = this.dynamicClassifier.observe(frame.serial, g3aChanges);
-      this.lastSceneRevision = sceneRevNow;
+      this.lastSceneRevision = Math.max(sceneRevNow, g3aChanges.toRevision);
 
       lease.frame(command, frame.serial, {
         world: input.runtime.instanceHandle,
@@ -661,6 +663,9 @@ export class GiRenderer {
       if (generation !== null) {
         lease.observe(command);
         generation.transforms.encode(command);
+        const effectiveContentRevision = generation.source.isCurrent(command)
+          ? Math.max(generation.source.currentContentRevision, g3aChanges.toRevision)
+          : generation.source.currentContentRevision;
         const events = this.changeSources.observe({
           sunDirection: input.sunDirection,
           sunIrradiance: input.sunIrradiance,
@@ -669,7 +674,7 @@ export class GiRenderer {
           lightEpoch: input.lightEpoch,
           materialIdentity: this.materialsIdentity,
           materialRevision: this.materialsContentRevision,
-          contentRevision: generation.source.currentContentRevision,
+          contentRevision: effectiveContentRevision,
           leaseSerial: generation.serial,
           localGeometryOnly: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh
         });
@@ -680,20 +685,24 @@ export class GiRenderer {
         const surfaceCache = this.surfaceCache;
         const materials = this.materialsOwner;
 
-        if (g3aStep.maskDirty || this.packedMaskGeneration !== generation.serial) {
-          // Remap GpuScene physical-slot dynamicMask into compacted sourceSnapshot ordinal space
-          // (GpuScene reserves slot 0 and allocates arbitrary physical slots, whereas GiWorldSdf /
+        if (g3aStep.maskDirty || g3aStep.recentMaskDirty || this.packedMaskGeneration !== generation.serial) {
+          // Remap GpuScene physical-slot dynamicMask | recentTransformMask into compacted sourceSnapshot ordinal
+          // space (GpuScene reserves slot 0 and allocates arbitrary physical slots, whereas GiWorldSdf /
           // GiSurfaceCache index dynamicMask by compacted lease ordinal 0..source.count-1).
+          // Card F5: ORing recentTransformMask gives stationary rigid bodies immediate frame-0 Plane-2 admission
+          // on their very first transform patch without altering GiDynamicClassifier's 4-patch promotion contract.
           const packed = this.packedDynamicMask;
           packed.fill(0);
-          if (this.dynamicClassifier.dynamicCount > 0) {
-            const physMask = this.dynamicClassifier.dynamicMask;
+          if (this.dynamicClassifier.dynamicCount > 0 || this.dynamicClassifier.recentTransformCount > 0) {
+            const physDyn = this.dynamicClassifier.dynamicMask;
+            const physRecent = this.dynamicClassifier.recentTransformMask;
             const physSlots = generation.source.physicalSlots;
             const limit = Math.min(physSlots.length, GI_DYNAMIC_MASK_WORDS * 32);
             for (let ord = 0; ord < limit; ord++) {
               const ps = physSlots[ord]!;
               const pw = ps >>> 5;
-              if (pw < physMask.length && (physMask[pw]! & (1 << (ps & 31))) !== 0) {
+              const bit = 1 << (ps & 31);
+              if (pw < physDyn.length && (((physDyn[pw]! | physRecent[pw]!) & bit) !== 0)) {
                 packed[ord >>> 5]! |= 1 << (ord & 31);
               }
             }
@@ -702,8 +711,8 @@ export class GiRenderer {
           surfaceCache?.setDynamicMask(packed);
           this.packedMaskGeneration = generation.serial;
         }
-        if (!events.clear && g3aStep.dirtyBoxes.length > 0) {
-          worldSdf?.invalidateBoxes(g3aStep.dirtyBoxes);
+        if (!events.clear && g3aStep.sdfDirtyBoxes.length > 0) {
+          worldSdf?.invalidateBoxes(g3aStep.sdfDirtyBoxes);
         }
 
         const lightSync = this.lightGrid?.sync(input.lights, refCam) ?? {
@@ -717,14 +726,15 @@ export class GiRenderer {
           flushStepProbeHistoryForScreen = !captureAmortizationOff("revert.gi-sharc-dual-window");
         } else if (lightSync.hadStep || g3aStep.dirtyBoxes.length > 0) {
           // Discrete local-light toggle/power step or static shutter/box transform step:
-          // 16-frame screen-probe response (8 frames full-rate stage 1 covering all 64 oct cells at 8 spp,
-          // followed by 8 frames stage 2 refinement over settled 2nd-bounce radiance) without touching
-          // steady-state world cache stationarySteps on smooth orbits.
-          this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 16);
+          // 12-frame screen-probe response: f0 runs stage 1 (resetHistory + prevLit off so stale frame -1
+          // prevLit never bleeds in), f1..f11 run stage 2 (prevLit re-enabled now that f0 rendered exact
+          // post-toggle direct light, with fast temporal blend) without resetting stationarySteps on orbits.
+          this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 12);
           if (lightSync.hadStep && !captureAmortizationOff("revert.gi-sharc-dual-window")) {
-            // Card F1: flush stale pre-toggle octahedral probe history on the exact discrete step frame f0 so
-            // Pass 3B 3x3 parallax reuse integrates 9x8 fresh post-toggle rays immediately (0 black squares,
-            // 0 steady-state/smooth-orbit impact).
+            // Card F1: flush stale pre-toggle octahedral probe history across discrete step burst frames f0..f2
+            // (matching GiSurfaceCache's 3-frame stepBurstBounce waves) so f2 integrates directly against
+            // 98%-converged multi-bounce SHaRC without baking f0/f1 partial bounces into octHistory/prevLit.
+            this.probeStepFlushFrames = Math.max(this.probeStepFlushFrames, 3);
             flushStepProbeHistoryForScreen = true;
           }
         }
@@ -761,6 +771,7 @@ export class GiRenderer {
             : 0;
           const hasDynamicInstances =
             this.dynamicClassifier.dynamicCount > 0 ||
+            this.dynamicClassifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
           const worldDynamic =
@@ -772,6 +783,7 @@ export class GiRenderer {
             lightSync.changed ||
             hasDynamicInstances ||
             g3aStep.maskDirty ||
+            g3aStep.recentMaskDirty ||
             worldSdf.hasPendingWork(generation) ||
             this.oracleEncodeHook !== null;
           if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic, view?.forward)) {
@@ -814,6 +826,7 @@ export class GiRenderer {
         } else {
           const hasDynamicInstances =
             this.dynamicClassifier.dynamicCount > 0 ||
+            this.dynamicClassifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
           worldSdf?.compose(command, generation, input.products, refCam, view?.forward, undefined, hasDynamicInstances);
@@ -848,7 +861,7 @@ export class GiRenderer {
     ) {
       const probeStepResp: 0 | 1 | 2 =
         input.frameIndex < this.probeResponseUntil
-          ? (this.probeResponseUntil - input.frameIndex > 8 ? 1 : 2)
+          ? (this.probeResponseUntil - input.frameIndex >= 12 ? 1 : 2)
           : 0;
       const worldStepResp: 0 | 1 | 2 =
         input.frameIndex < this.responseUntil
@@ -860,13 +873,17 @@ export class GiRenderer {
           : frame.lightingResponse === 2 || worldStepResp === 2 || probeStepResp === 2
             ? 2
             : 0;
+      const stepFlushNow = flushStepProbeHistoryForScreen || this.probeStepFlushFrames > 0;
+      if (this.probeStepFlushFrames > 0) {
+        this.probeStepFlushFrames--;
+      }
       this.screenProbes.encode(command, {
         view: input.view,
         width: input.width,
         height: input.height,
         profile: this.settings.profile,
         frameIndex: frame.sampleFrameIndex,
-        resetHistory: frame.resetHistory || flushStepProbeHistoryForScreen,
+        resetHistory: frame.resetHistory || stepFlushNow,
         lightingResponse: effectiveProbeResponse,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
         cameraPosition: [input.view.camera.camera.worldMatrix[12]!, input.view.camera.camera.worldMatrix[13]!, input.view.camera.camera.worldMatrix[14]!],
@@ -940,6 +957,7 @@ export class GiRenderer {
     this.diagnosticResetSerialPending = true;
     this.responseUntil = -1;
     this.probeResponseUntil = -1;
+    this.probeStepFlushFrames = 0;
     this.responseFrame = -1;
     this.lightingReference = null;
   }

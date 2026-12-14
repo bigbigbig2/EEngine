@@ -46,6 +46,7 @@ function createMockGpu() {
       activeHandles++;
       return { desc, resource, alive: true };
     },
+    setState() {},
     destroyed(handle) {
       if (handle.alive) {
         handle.alive = false;

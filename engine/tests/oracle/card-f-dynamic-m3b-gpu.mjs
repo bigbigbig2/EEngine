@@ -436,10 +436,11 @@ async function runSubtestF1(kernels) {
     for (let i = 0; i < 110; i++) await stepFrame(scene, camera);
 
     // Lightweight read-only SHaRC 2.0 1st-hop direct E_loc probe (verifies SurfaceCache own module recovery separately
-    // from 8-spp ScreenProbe temporal convergence, per AGENTS.md Rule 5).
-    const readDirectElocMean = async () => {
+    // from 8-spp ScreenProbe temporal convergence, per AGENTS.md Rule 5). When `fixedSlots` is supplied, measures the
+    // exact same steady-ON cell set so changing 50% checkerboard -> 100% full-rate direct counts cannot shift the mean.
+    const readDirectElocMean = async (fixedSlots = null) => {
       const sc = renderer.worldStates?.get(scene)?.gi?.surfaceCache;
-      if (!sc) return 0;
+      if (!sc) return { mean: 0, fixedEloc: 0, fixedInd: 0, fixedSlots: [] };
       const lr = sc.lookupResources;
       const cap = 262144;
       const readU32 = async (buf, bytes) => {
@@ -456,30 +457,95 @@ async function runSubtestF1(kernels) {
         st.destroy();
         return out;
       };
-      const [keys, life, local] = await Promise.all([
+      const [keys, life, local, indirect] = await Promise.all([
         readU32(lr.keys, cap * 4),
         readU32(lr.life, cap * 4),
         readU32(lr.local, cap * 8),
+        readU32(lr.indirect, cap * 16),
       ]);
       let sum = 0;
       let cnt = 0;
+      let nonZero = 0;
+      let debt = 0;
+      let qCnt = 0;
+      let qDebt = 0;
+      let qIndSum = 0;
+      let allReady = 0;
+      let allDebt = 0;
+      let allElocSum = 0;
+      let allIndSum = 0;
+      const capturedSlots = fixedSlots === null ? [] : null;
       for (let i = 0; i < cap; i++) {
         if (keys[i] < 3) continue;
         const lw = life[i];
         if (((lw >>> 16) & 3) !== 2) continue;
-        if ((lw & ((1 << 21) | (1 << 22))) === 0) continue;
         const r = decodeFloat16(local[i * 2] & 0xffff);
         const g = decodeFloat16((local[i * 2] >>> 16) & 0xffff);
         const b = decodeFloat16(local[i * 2 + 1] & 0xffff);
-        sum += lum709(r, g, b);
+        const l = lum709(r, g, b);
+        const ir = decodeFloat16(indirect[i * 4] & 0xffff);
+        const ig = decodeFloat16((indirect[i * 4] >>> 16) & 0xffff);
+        const ib = decodeFloat16(indirect[i * 4 + 1] & 0xffff);
+        const il = lum709(ir, ig, ib);
+        allReady++;
+        allElocSum += l;
+        allIndSum += il;
+        if ((lw & (1 << 23)) !== 0) allDebt++;
+        if ((lw & (1 << 18)) !== 0) {
+          qCnt++;
+          qIndSum += il;
+          if ((lw & (1 << 23)) !== 0) qDebt++;
+        }
+        if ((lw & ((1 << 21) | (1 << 22))) === 0) continue;
+        sum += l;
         cnt++;
+        if (capturedSlots !== null) capturedSlots.push(i);
+        if (l > 1e-4) nonZero++;
+        if ((lw & (1 << 23)) !== 0) debt++;
       }
-      return cnt > 0 ? sum / cnt : 0;
+      const evalSlots = fixedSlots ?? capturedSlots ?? [];
+      let fixedElocSum = 0;
+      let fixedIndSum = 0;
+      let fixedCnt = 0;
+      for (let k = 0; k < evalSlots.length; k++) {
+        const i = evalSlots[k];
+        if (keys[i] < 3) continue;
+        if (((life[i] >>> 16) & 3) !== 2) continue;
+        const r = decodeFloat16(local[i * 2] & 0xffff);
+        const g = decodeFloat16((local[i * 2] >>> 16) & 0xffff);
+        const b = decodeFloat16(local[i * 2 + 1] & 0xffff);
+        const ir = decodeFloat16(indirect[i * 4] & 0xffff);
+        const ig = decodeFloat16((indirect[i * 4] >>> 16) & 0xffff);
+        const ib = decodeFloat16(indirect[i * 4 + 1] & 0xffff);
+        fixedElocSum += lum709(r, g, b);
+        fixedIndSum += lum709(ir, ig, ib);
+        fixedCnt++;
+      }
+      return {
+        mean: cnt > 0 ? sum / cnt : 0,
+        fixedEloc: fixedCnt > 0 ? fixedElocSum / fixedCnt : 0,
+        fixedInd: fixedCnt > 0 ? fixedIndSum / fixedCnt : 0,
+        fixedCnt,
+        fixedSlots: capturedSlots,
+        qCnt,
+        qDebt,
+        qInd: qCnt > 0 ? qIndSum / qCnt : 0,
+        allEloc: allReady > 0 ? allElocSum / allReady : 0,
+        allInd: allReady > 0 ? allIndSum / allReady : 0,
+        cnt,
+        nonZero,
+        debt,
+        allReady,
+        allDebt,
+      };
     };
 
     const imgOn = await stepAndCaptureHdr(scene, camera);
-    const onDirEloc = await readDirectElocMean();
+    const onDirProbe = await readDirectElocMean(null);
+    const fixedDirectSlots = onDirProbe.fixedSlots;
+    const onDirEloc = onDirProbe.fixedEloc;
     const onStats = roiStats(imgOn, 0.3, 0.3, 0.7, 0.7);
+    const onFloor = roiStats(imgOn, 0.2, 0.80, 0.8, 0.98).mean;
     const giEvOn = renderer.globalIlluminationEvidence(scene);
     const clears0 = giEvOn.changeCounters.clears;
 
@@ -487,6 +553,7 @@ async function runSubtestF1(kernels) {
     point.intensity = 0.0;
     point.notifyChanged();
     const offCurve = [];
+    let offF0Probe = null;
     let offF0DirEloc = -1;
     let minBlockOff = Infinity;
     for (let f = 0; f <= 30; f++) {
@@ -496,7 +563,10 @@ async function runSubtestF1(kernels) {
         const st = roiStats(img, 0.3, 0.3, 0.7, 0.7);
         offCurve.push({ f, mean: +st.mean.toFixed(5), minBlock: +st.minBlock.toFixed(5) });
         minBlockOff = Math.min(minBlockOff, st.minBlock);
-        if (f === 0) offF0DirEloc = await readDirectElocMean();
+        if (f === 0) {
+          offF0Probe = await readDirectElocMean(fixedDirectSlots);
+          offF0DirEloc = offF0Probe.fixedEloc;
+        }
       } else {
         await stepFrame(scene, camera);
       }
@@ -512,6 +582,9 @@ async function runSubtestF1(kernels) {
     point.intensity = 90.0;
     point.notifyChanged();
     const onCurve = [];
+    let onF0Probe = null;
+    let onF2Probe = null;
+    let onF4Probe = null;
     let onF0DirEloc = 0;
     let onF2DirEloc = 0;
     let onF4DirEloc = 0;
@@ -520,23 +593,31 @@ async function runSubtestF1(kernels) {
         const img = await stepAndCaptureHdr(scene, camera);
         assert.equal(img.nonFinite, 0, `F1 on f${f} non-finite pixels`);
         const st = roiStats(img, 0.3, 0.3, 0.7, 0.7);
-        onCurve.push({ f, mean: +st.mean.toFixed(5), minBlock: +st.minBlock.toFixed(5) });
-        if (f === 0) onF0DirEloc = await readDirectElocMean();
-        if (f === 2) onF2DirEloc = await readDirectElocMean();
-        if (f === 4) onF4DirEloc = await readDirectElocMean();
+        const fl = roiStats(img, 0.2, 0.80, 0.8, 0.98).mean;
+        onCurve.push({ f, mean: +st.mean.toFixed(5), minBlock: +st.minBlock.toFixed(5), floor: +fl.toFixed(5) });
+        if (f === 0) { onF0Probe = await readDirectElocMean(fixedDirectSlots); onF0DirEloc = onF0Probe.fixedEloc; }
+        if (f === 2) { onF2Probe = await readDirectElocMean(fixedDirectSlots); onF2DirEloc = onF2Probe.fixedEloc; }
+        if (f === 4) { onF4Probe = await readDirectElocMean(fixedDirectSlots); onF4DirEloc = onF4Probe.fixedEloc; }
       } else {
         await stepFrame(scene, camera);
       }
     }
     const giEvOn2 = renderer.globalIlluminationEvidence(scene);
     const onSteady2 = onCurve[onCurve.length - 1].mean;
-    const onJump = Math.max(onSteady2 - offSteady, 1e-6);
-    const onF0RiseFrac = (onCurve[0].mean - offSteady) / onJump;
-    const onF2RiseFrac = (onCurve[2].mean - offSteady) / onJump;
-    const onF4RiseFrac = (onCurve[4].mean - offSteady) / onJump;
+    // Strict ground-truth denominator: compare Event B against true settled ON radiance (`onStats.mean`),
+    // never inflating progress by normalizing against an unconverged `onCurve[30]`!
+    const trueJump = Math.max(onStats.mean - offSteady, 1e-6);
+    const onF0RiseFrac = (onCurve[0].mean - offSteady) / trueJump;
+    const onF1RiseFrac = (onCurve[1].mean - offSteady) / trueJump;
+    const onF2RiseFrac = (onCurve[2].mean - offSteady) / trueJump;
+    const onF4RiseFrac = (onCurve[4].mean - offSteady) / trueJump;
+    const onF30RiseFrac = (onSteady2 - offSteady) / trueJump;
+    const offF1DropFrac = (onStats.mean - offCurve[1].mean) / offJump;
     const sharcOnF0Frac = onDirEloc > 1e-5 ? onF0DirEloc / onDirEloc : 0;
     const sharcOnF2Frac = onDirEloc > 1e-5 ? onF2DirEloc / onDirEloc : 0;
     const sharcOnF4Frac = onDirEloc > 1e-5 ? onF4DirEloc / onDirEloc : 0;
+    const sharcOnIndF2Frac = onDirProbe.fixedInd > 1e-5 ? (onF2Probe?.fixedInd ?? 0) / onDirProbe.fixedInd : 0;
+    const sharcAllIndF2Frac = onDirProbe.allInd > 1e-5 ? (onF2Probe?.allInd ?? 0) / onDirProbe.allInd : 0;
 
     // Event C: Smooth local-light orbit (15 frames) -> 0 full clears, 0 black blocks
     let orbitMinBlock = Infinity;
@@ -556,11 +637,15 @@ async function runSubtestF1(kernels) {
 
     const checks = {
       indirectOnStrictlyBrighterThanOff: onStats.mean > offSteady * 4.0 && onStats.mean > 0.01,
-      offF0SameSignDrop: offF0DropFrac > 0.5 && offF0DirEloc === 0,
-      offFastRecoveryByF4: offF4DropFrac > 0.75,
-      onF0SameSignRise: onF0RiseFrac > 0.1 && sharcOnF0Frac > 0.45,
-      sharcOnFastRecoveryByF2: sharcOnF2Frac > 0.75 && sharcOnF4Frac > 0.9,
-      screenOnFastMonotonicRecoveryByF4: onF2RiseFrac > onF0RiseFrac && onF4RiseFrac > 0.4,
+      offF0SameSignDrop: offF0DropFrac > 0.75 && offF0DirEloc === 0,
+      offNearCompleteByF2: offF2DropFrac >= 0.90,
+      onF0SameSignRise: onF0RiseFrac > 0.35 && sharcOnF0Frac >= 0.85,
+      sharcOnNearCompleteByF2:
+        sharcOnF2Frac >= 0.95 &&
+        sharcOnF4Frac >= 0.95 &&
+        sharcAllIndF2Frac >= 0.95 &&
+        sharcOnIndF2Frac >= 0.93,
+      screenOnFastRecoveryByF2: onF2RiseFrac >= 0.80 && onF30RiseFrac >= 0.90,
       zeroBlackSquares: minBlockOff >= 0 && orbitMinBlock > 0.002,
       zeroFullClears: clearsAfter === clears0,
       zeroGpuErrors: errors.length === 0,
@@ -570,18 +655,32 @@ async function runSubtestF1(kernels) {
       checks,
       metrics: {
         onMean: +onStats.mean.toFixed(5),
+        onFloor: +onFloor.toFixed(5),
         offSteady: +offSteady.toFixed(5),
+        onSteady2: +onSteady2.toFixed(5),
         offF0DropFrac: +offF0DropFrac.toFixed(4),
+        offF1DropFrac: +offF1DropFrac.toFixed(4),
         offF2DropFrac: +offF2DropFrac.toFixed(4),
         offF4DropFrac: +offF4DropFrac.toFixed(4),
         onF0RiseFrac: +onF0RiseFrac.toFixed(4),
+        onF1RiseFrac: +onF1RiseFrac.toFixed(4),
         onF2RiseFrac: +onF2RiseFrac.toFixed(4),
         onF4RiseFrac: +onF4RiseFrac.toFixed(4),
+        onF30RiseFrac: +onF30RiseFrac.toFixed(4),
         onDirEloc: +onDirEloc.toFixed(4),
         offF0DirEloc: +offF0DirEloc.toFixed(4),
         sharcOnF0Frac: +sharcOnF0Frac.toFixed(4),
         sharcOnF2Frac: +sharcOnF2Frac.toFixed(4),
         sharcOnF4Frac: +sharcOnF4Frac.toFixed(4),
+        sharcOnIndF2Frac: +sharcOnIndF2Frac.toFixed(4),
+        sharcAllIndF2Frac: +sharcAllIndF2Frac.toFixed(4),
+        probes: {
+          onDirProbe: { ...onDirProbe, fixedSlots: undefined },
+          offF0Probe,
+          onF0Probe,
+          onF2Probe,
+          onF4Probe,
+        },
         orbitMinBlock: +orbitMinBlock.toFixed(5),
         clears0,
         clearsAfter,
@@ -845,6 +944,9 @@ async function runSubtestF5(kernels) {
     // Moving 4 cm (< 10 cm!) thin rod at z = 1.5 (x in [-1.02, -0.98], z in [1.48, 1.52])
     const thinRod = boxMesh(geometry, grey, [-1.02, 0.0, 1.48], [-0.98, 2.0, 1.52]);
     scene.add(thinRod);
+    // Card F5 frame-0 stationary rigid body (1.0 x 1.5 x 1.0 m thick — NOT thin, NEVER moved during warmup!)
+    const frame0Rigid = boxMesh(geometry, grey, [6.0, 0.5, -2.5], [7.0, 2.0, -1.5]);
+    scene.add(frame0Rigid);
 
     const camera = new PerspectiveCamera();
     camera.aspect = WIDTH / HEIGHT;
@@ -943,23 +1045,30 @@ async function runSubtestF5(kernels) {
       });
     };
 
-    // Frame A (0th frame after snapping shutter CLOSED at x = 0 and moving rod to x = -0.60)
+    // Frame A (0th frame after snapping shutter CLOSED at x = 0, moving rod to x = -0.60,
+    // and moving previously stationary 1 m thick `frame0Rigid` for the VERY FIRST TIME onto z = -2.0!)
     shutter.position.set(0.0, 3.0, 0.0);
     shutter.updateMatrices();
     thinRod.position.set(-0.6, 1.0, 1.5);
     thinRod.updateMatrices();
+    frame0Rigid.position.set(0.0, 1.25, -2.0);
+    frame0Rigid.updateMatrices();
     const probeRays = [
       { name: "shutter", origin: [0.0, 1.0, 0.0], dir: [0, 1, 0], tMax: 200.0 },      // exact T0 = 1.91 m
       { name: "thinStatic4cm", origin: [0.0, 1.2, 0.0], dir: [1, 0, 0], tMax: 10.0 },  // exact T0 = 1.98 m
       { name: "thinRodMoving", origin: [0.0, 1.0, 1.5], dir: [-1, 0, 0], tMax: 10.0 }, // exact T0 = 0.58 m
+      { name: "frame0Rigid", origin: [0.0, 1.25, 0.0], dir: [0, 0, -1], tMax: 200.0 }, // exact T0 = 1.50 m
     ];
     const closedOut = await traceRaysNow(probeRays);
 
-    // Frame B (exact 0th frame after snapping shutter OPEN to x = -4.2 and rod to x = -1.40)
+    // Frame B (exact 0th frame after snapping shutter OPEN to x = -4.2, rod to x = -1.40,
+    // and snapping `frame0Rigid` back to x = 6.5 — still only 2 patches < GI_DYNAMIC_PATCH_THRESHOLD = 4!)
     shutter.position.set(-4.2, 3.0, 0.0);
     shutter.updateMatrices();
     thinRod.position.set(-1.4, 1.0, 1.5);
     thinRod.updateMatrices();
+    frame0Rigid.position.set(6.5, 1.25, -2.0);
+    frame0Rigid.updateMatrices();
     const openOut = await traceRaysNow(probeRays);
 
     // Negative control: snap shutter CLOSED, arm revert.gi-local-obb-sdf-f5, verify promoted dynamic shutter misses!
@@ -987,6 +1096,11 @@ async function runSubtestF5(kernels) {
         openOut[2].kind === GI_WORLD_TRACE_KIND.hit &&
         Math.abs(openOut[2].t - 1.38) < 0.06 &&
         (openOut[2].flags & 8) !== 0,
+      frame0StationaryRigidFirstMoveHitPlane2:
+        closedOut[3].kind === GI_WORLD_TRACE_KIND.hit &&
+        Math.abs(closedOut[3].t - 1.50) < 0.06 &&
+        (closedOut[3].flags & 8) !== 0,
+      frame0StationaryRigidSecondMoveZeroGhost: openOut[3].kind === GI_WORLD_TRACE_KIND.escape,
       revertNegativeControlMissesDynamicShutter: revertOut[0].kind !== GI_WORLD_TRACE_KIND.hit,
       zeroGpuErrors: errors.length === 0,
     };
@@ -1033,6 +1147,10 @@ async function runSubtestF6(kernels) {
     scene.add(boxMesh(geometry, matte([0.08, 0.08, 0.08]), [-6, 3.2, -3.8], [6, 3.5, 5.0]));
     // Dark foreground pillar at z in [-3.0, -2.6], x in [-0.36, 0.36] (front normal +Z, parallel to courtyard wall!)
     scene.add(boxMesh(geometry, darkPillar, [-0.36, 0.0, -3.0], [0.36, 3.2, -2.6]));
+    // Card F6 1-px odd-column thin dark foreground bar (z in [-2.61, -2.60], x in [-0.946, -0.933] -> column x=199 ODD,
+    // straddling 2x2 quad [198,199] whose top-left x=198 is bright sunlit courtyard!). Exercises BOTH closest-foreground
+    // 2x2 representative selection AND NATIVE_GI_UNRESOLVED_SKY vs revert's top-left tap + Sky IBL white halo.
+    scene.add(boxMesh(geometry, darkPillar, [-0.946, 0.0, -2.61], [-0.933, 3.2, -2.60]));
 
     const camera = new PerspectiveCamera();
     camera.aspect = WIDTH / HEIGHT;
@@ -1084,6 +1202,25 @@ async function runSubtestF6(kernels) {
           bgCnt++;
         }
       }
+      const thinCols = [];
+      for (let x = 0; x < WIDTH; x++) {
+        const ray = cameraPixelRay(camera, x, midY, WIDTH, HEIGHT);
+        if (rayAabbIntersect(ray.origin, ray.dir, 20, [-0.946, 0.0, -2.61], [-0.933, 3.2, -2.60])) {
+          thinCols.push(x);
+        }
+      }
+      assert.ok(thinCols.length >= 1 && thinCols.length <= 2, `thin bar must span 1-2 px, got ${thinCols.length} (${thinCols.join(",")})`);
+      let thinSum = 0, thinCnt = 0, thinMax = 0;
+      for (let y = Math.floor(HEIGHT * 0.32); y < Math.floor(HEIGHT * 0.68); y++) {
+        for (const x of thinCols) {
+          const i = (y * WIDTH + x) * 3;
+          const l = lum709(img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]);
+          thinSum += l;
+          thinMax = Math.max(thinMax, l);
+          thinCnt++;
+        }
+      }
+      const thinMean = thinSum / Math.max(thinCnt, 1);
       const innerMean = innerSum / Math.max(innerCnt, 1);
       const edgeMean = edgeSum / Math.max(edgeCnt, 1);
       const bgMean = bgSum / Math.max(bgCnt, 1);
@@ -1091,13 +1228,18 @@ async function runSubtestF6(kernels) {
         pillarSpanPx: pillarCols.length,
         leftX,
         rightX,
+        thinCols,
         innerMean: +innerMean.toFixed(5),
         edgeMean: +edgeMean.toFixed(5),
         edgeMax: +edgeMax.toFixed(5),
+        thinMean: +thinMean.toFixed(5),
+        thinMax: +thinMax.toFixed(5),
         bgMean: +bgMean.toFixed(5),
         contrastRatio: +(bgMean / Math.max(innerMean, 1e-5)).toFixed(2),
         edgeToInnerRatio: +(edgeMean / Math.max(innerMean, 1e-5)).toFixed(3),
         edgeLeakFracOfBg: +((edgeMean - innerMean) / Math.max(bgMean - innerMean, 1e-5)).toFixed(5),
+        thinToInnerRatio: +(thinMean / Math.max(innerMean, 1e-5)).toFixed(3),
+        thinLeakFracOfBg: +((thinMean - innerMean) / Math.max(bgMean - innerMean, 1e-5)).toFixed(5),
       };
     };
 
@@ -1115,9 +1257,10 @@ async function runSubtestF6(kernels) {
     const checks = {
       highContrastSetup: prod.contrastRatio > 15,
       edgeBleedStrictlyControlled: prod.edgeToInnerRatio <= 1.35 && prod.edgeLeakFracOfBg < 0.004,
-      prodBeatsOrMatchesRevert:
-        prod.edgeToInnerRatio <= rev.edgeToInnerRatio + 0.005 &&
-        prod.edgeLeakFracOfBg <= rev.edgeLeakFracOfBg + 5e-5,
+      thinOddBarZeroHalo: prod.thinToInnerRatio <= 1.35 && prod.thinLeakFracOfBg < 0.004,
+      prodStrictlyBeatsRevertOnOddSilhouette:
+        prod.thinToInnerRatio < rev.thinToInnerRatio - 0.15 &&
+        prod.thinLeakFracOfBg < rev.thinLeakFracOfBg * 0.5,
       zeroGpuErrors: errors.length === 0,
     };
     return {

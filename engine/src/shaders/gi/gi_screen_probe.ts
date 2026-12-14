@@ -1781,7 +1781,7 @@ fn gi_screen_probe_oct_temporal(
       );
       let cellHits = 1.0 + wg_out_hist[pSlot] / cellPeriod;
       let steadyAlpha = clamp(1.0 / cellHits, minAlpha, 1.0);
-      let respAlpha = select(0.80, 0.45, lightingResponseStage >= 2u);
+      let respAlpha = select(0.85, 0.70, lightingResponseStage >= 2u);
       let alpha = select(steadyAlpha, respAlpha, lightingResponse);
       var blendedNew = newRad;
       // Static-frame spike cap: biased (a sunlit patch is legitimately >> 5x a shadowed one). Off since M1
@@ -3145,7 +3145,7 @@ fn gi_edge_stabilize(
             prev_b *= s;
           }
         }
-        let responseCap = select(1.5, 4.0, lightingResponseStage >= 2u);
+        let responseCap = select(1.0, 2.0, lightingResponseStage >= 2u);
         let effPrevHist = select(prevHist, min(prevHist, responseCap), lightingResponse);
         let histCap = select(maxHist, 2.0, usedWorldFallback && lightingResponse);
         outHist = min(effPrevHist + 1.0, histCap);

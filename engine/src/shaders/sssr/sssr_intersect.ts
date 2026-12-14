@@ -1105,13 +1105,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   // short inside L2 air as CLEAR_TO_END/UNKNOWN instead of returning ESCAPE.
   let trace_t_max = select(144.0, 512.0, gi_world_trace_has_far());
   let cont_t_cap = select(42.0, GI_WORLD_TRACE_FAR_RADIUS, gi_world_trace_has_far());
-  // Single inlined call site for local OBB/mip0 + single 2-pass loop for SDF + coarse continuation
-  // cuts SPIR-V size & PSO cold compile time by >2.5x while preserving identical continuation semantics.
-  let local_hit = gi_world_trace_local_instances(item.origin, world_dir, trace_t_max, 1.0, true);
-  let has_local_hit = local_hit.kind == ${GI_WORLD_TRACE_KIND.hit}u;
+  // Trace static Plane-1 World SDF first so Plane-2 clamps to hit.t (eliminates occluded OBB/mip0
+  // work behind walls AND removes 12 live local_hit VGPRs across the 2-pass SDF march loop).
   var hit: GiWorldHit;
   var trace_origin = item.origin;
-  var trace_max_t = select(trace_t_max, local_hit.t, has_local_hit);
+  var trace_max_t = trace_t_max;
   var trace_fine_max = mirror_fine_max;
   var base_t = 0.0;
   for (var trace_pass = 0u; trace_pass < 2u; trace_pass++) {
@@ -1119,7 +1117,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     hit.t += base_t;
     if (
       trace_pass == 0u &&
-      !has_local_hit &&
       hit.kind == ${GI_WORLD_TRACE_KIND.unknown}u &&
       hit.steps >= GI_WORLD_TRACE_S_MAX &&
       hit.t > 2.0 &&
@@ -1133,7 +1130,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     break;
   }
-  if (has_local_hit && (hit.kind != ${GI_WORLD_TRACE_KIND.hit}u || local_hit.t <= hit.t)) {
+  let local_t_max = select(trace_t_max, hit.t, hit.kind == ${GI_WORLD_TRACE_KIND.hit}u);
+  let local_hit = gi_world_trace_local_instances(item.origin, world_dir, local_t_max, 1.0, true);
+  if (local_hit.kind == ${GI_WORLD_TRACE_KIND.hit}u && (hit.kind != ${GI_WORLD_TRACE_KIND.hit}u || local_hit.t <= hit.t)) {
     hit = local_hit;
   }
   var rad709 = vec3f(0.0);

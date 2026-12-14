@@ -124,32 +124,40 @@ export const GI_WORLD_SDF_REQUEST_WORDS = 8;
 /**
  * Card F5 Plane-2 local dynamic + near-field `< 10 cm` thin-geometry instance table appended
  * after Plane 1 of `fineTable` (0 extra storage buffer bindings; +16 KiB total):
- *   Header (4 u32 at GI_WORLD_LOCAL_INST_HEADER_BASE):
+ *   Header (12 u32 at GI_WORLD_LOCAL_INST_HEADER_BASE):
  *     [0] = totalCount (0..128), [1] = dynamicCount, [2] = thinCount, [3] = reserved
- *   Record (32 u32 = 128 B each, up to 128 records at GI_WORLD_LOCAL_INST_DATA_BASE):
- *     [0..2]  = worldMin.xyz (f32), [3]  = flags (bit0=dynamic, bit1=thin, bit2=hasMip0)
- *     [4..6]  = worldMax.xyz (f32), [7]  = minScale (f32)
- *     [8..19] = worldToObject 3x4 row-major affine matrix (12 f32)
- *     [20..22] = localBoundsMin.xyz (f32), [23] = mip0IndexWord (0xffffffff if none)
- *     [24..26] = localBoundsMax.xyz (f32), [27] = mip0PageWord (0xffffffff if none)
- *     [28..30] = reserved, [31] = instanceSlot (u32)
+ *     [4..6] = global union AABB min.xyz (order-preserving u32 float encoding for 0-loop ray early-out)
+ *     [7..9] = global union AABB max.xyz (order-preserving u32 float encoding)
+ *     [10..11] = reserved
+ *   SoA Plane-2A Hot AABB Table (8 u32 = 32 B each, up to 128 records at GI_WORLD_LOCAL_INST_DATA_BASE):
+ *     [0..2] = worldMin.xyz (f32), [3] = flags (bit0=dynamic, bit1=thin, bit2=hasMip0)
+ *     [4..6] = worldMax.xyz (f32), [7] = minScale (f32)
+ *   SoA Plane-2B Cold OBB/Mip0 Payload (24 u32 = 96 B each, at GI_WORLD_LOCAL_INST_PAYLOAD_BASE):
+ *     [0..11]  = worldToObject 3x4 row-major affine matrix (12 f32)
+ *     [12..14] = localBoundsMin.xyz (f32), [15] = mip0IndexWord (0xffffffff if none)
+ *     [16..18] = localBoundsMax.xyz (f32), [19] = mip0PageWord (0xffffffff if none)
+ *     [20..22] = worldCenter.xyz (f32), [23] = instanceSlot (u32)
  */
 export const GI_WORLD_LOCAL_INST_HEADER_BASE = 2 * GI_WORLD_SDF_TABLE_SLOTS;
-export const GI_WORLD_LOCAL_INST_HEADER_WORDS = 4;
+export const GI_WORLD_LOCAL_INST_HEADER_WORDS = 12;
 export const GI_WORLD_LOCAL_INST_DATA_BASE =
   GI_WORLD_LOCAL_INST_HEADER_BASE + GI_WORLD_LOCAL_INST_HEADER_WORDS;
-export const GI_WORLD_LOCAL_INST_WORDS = 32;
+export const GI_WORLD_LOCAL_INST_AABB_WORDS = 8;
+export const GI_WORLD_LOCAL_INST_PAYLOAD_WORDS = 24;
+export const GI_WORLD_LOCAL_INST_WORDS = GI_WORLD_LOCAL_INST_AABB_WORDS + GI_WORLD_LOCAL_INST_PAYLOAD_WORDS; // 32
 export const GI_WORLD_LOCAL_INST_MAX = 128;
-/** Thin static instances cap at 96 so >= 32 slots remain guaranteed for dynamic occluders. */
-export const GI_WORLD_LOCAL_INST_THIN_SOFT_CAP = 96;
+export const GI_WORLD_LOCAL_INST_PAYLOAD_BASE =
+  GI_WORLD_LOCAL_INST_DATA_BASE + GI_WORLD_LOCAL_INST_MAX * GI_WORLD_LOCAL_INST_AABB_WORDS;
+/** Thin static instances cap at 16 so >= 112 slots remain guaranteed for dynamic occluders and static rooms stay Roofline-tight. */
+export const GI_WORLD_LOCAL_INST_THIN_SOFT_CAP = 16;
 export const GI_WORLD_FINE_TABLE_TOTAL_WORDS =
   GI_WORLD_LOCAL_INST_DATA_BASE + GI_WORLD_LOCAL_INST_MAX * GI_WORLD_LOCAL_INST_WORDS;
 export const GI_WORLD_LOCAL_FLAG_DYNAMIC = 1;
 export const GI_WORLD_LOCAL_FLAG_THIN = 2;
 export const GI_WORLD_LOCAL_FLAG_HAS_MIP0 = 4;
-/** World-space min-axis thickness threshold for near-field thin-geometry OBB/mip0 capture (< 14 cm catches all < 10 cm parts cleanly). */
-export const GI_WORLD_LOCAL_THIN_AXIS_MAX_M = 0.14;
-export const GI_WORLD_LOCAL_THIN_NEAR_RADIUS_M = 14.0;
+/** World-space min-axis thickness threshold for sub-voxel thin geometry (< 9.5 cm slips through L0 10 cm SDF voxels). */
+export const GI_WORLD_LOCAL_THIN_AXIS_MAX_M = 0.095;
+export const GI_WORLD_LOCAL_THIN_NEAR_RADIUS_M = 8.0;
 
 export const GI_WORLD_SDF_ASSET_DIRECTORY_WGSL = /* wgsl */ `
 struct GiWorldSdfAssetRow {
@@ -774,6 +782,12 @@ struct GiWorldLocalBuildParams {
 @group(0) @binding(4) var<storage, read> gi_local_dynamic_mask: array<u32>;
 @group(0) @binding(5) var<storage, read_write> gi_local_fine_table: array<atomic<u32>>;
 
+fn gi_local_float_to_ordered_u32(v: f32) -> u32 {
+  let b = bitcast<u32>(v);
+  let mask = select(0x80000000u, 0xffffffffu, (b & 0x80000000u) != 0u);
+  return b ^ mask;
+}
+
 @compute @workgroup_size(1)
 fn gi_world_sdf_clear_local_instances() {
   if arrayLength(&gi_local_fine_table) < ${GI_WORLD_LOCAL_INST_DATA_BASE}u {
@@ -783,6 +797,15 @@ fn gi_world_sdf_clear_local_instances() {
   atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 1}u], 0u);
   atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 2}u], 0u);
   atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 3}u], 0u);
+  // Global union AABB initialized to [+inf, -inf] in order-preserving u32 space for 0-loop ray early-out.
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 4}u], 0xffffffffu);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 5}u], 0xffffffffu);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 6}u], 0xffffffffu);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 7}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 8}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 9}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 10}u], 0u);
+  atomicStore(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 11}u], 0u);
 }
 
 @compute @workgroup_size(64)
@@ -849,7 +872,7 @@ fn gi_world_sdf_build_local_instances(@builtin(global_invocation_id) id: vec3u) 
   let isNearThin =
     !isDynamic &&
     minAxis < ${GI_WORLD_LOCAL_THIN_AXIS_MAX_M} &&
-    maxAxis >= 0.02 &&
+    maxAxis >= 0.15 &&
     dot(camDelta, camDelta) <= maxThinDist * maxThinDist;
 
   if !isDynamic && !isNearThin {
@@ -859,11 +882,6 @@ fn gi_world_sdf_build_local_instances(@builtin(global_invocation_id) id: vec3u) 
   let generation = eengine_instance_geometry_generation(inst);
   let row = gi_world_sdf_asset(vec3u(inst.product_table_slot, generation, inst.geometry_record_index));
   let hasMip0 = row.mip0.x != 0xffffffffu && row.mip0.y != 0xffffffffu;
-  // For thin static props without cooked mip0 SDF bricks, only admit ultra-thin sheets/rods (< 6 cm)
-  // whose OBB accurately represents the geometry without solidifying hollow frames.
-  if isNearThin && !hasMip0 && minAxis >= 0.06 {
-    return;
-  }
 
   let maxCap = min(gi_local_params.counts.y, ${GI_WORLD_LOCAL_INST_MAX}u);
   let thinCap = min(gi_local_params.counts.z, maxCap);
@@ -880,36 +898,47 @@ fn gi_world_sdf_build_local_instances(@builtin(global_invocation_id) id: vec3u) 
   } else {
     atomicAdd(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 2}u], 1u);
   }
+  atomicMin(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 4}u], gi_local_float_to_ordered_u32(wMin.x));
+  atomicMin(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 5}u], gi_local_float_to_ordered_u32(wMin.y));
+  atomicMin(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 6}u], gi_local_float_to_ordered_u32(wMin.z));
+  atomicMax(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 7}u], gi_local_float_to_ordered_u32(wMax.x));
+  atomicMax(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 8}u], gi_local_float_to_ordered_u32(wMax.y));
+  atomicMax(&gi_local_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 9}u], gi_local_float_to_ordered_u32(wMax.z));
 
+  // For < 6 cm ultra-thin static sheets/walls/rods, exact OBB intersection is already sub-voxel accurate
+  // and avoids 16-step mip0 warp stalls on flat floor mats / table legs; reserve mip0 refinement for
+  // dynamic occluders and 6-8 cm potentially hollow static frames.
+  let useMip0 = hasMip0 && (isDynamic || minAxis >= 0.06);
   let recFlags =
     select(0u, ${GI_WORLD_LOCAL_FLAG_DYNAMIC}u, isDynamic) |
     select(0u, ${GI_WORLD_LOCAL_FLAG_THIN}u, isNearThin) |
-    select(0u, ${GI_WORLD_LOCAL_FLAG_HAS_MIP0}u, hasMip0);
+    select(0u, ${GI_WORLD_LOCAL_FLAG_HAS_MIP0}u, useMip0);
 
-  let base = ${GI_WORLD_LOCAL_INST_DATA_BASE}u + outIdx * ${GI_WORLD_LOCAL_INST_WORDS}u;
-  atomicStore(&gi_local_fine_table[base + 0u], bitcast<u32>(wMin.x));
-  atomicStore(&gi_local_fine_table[base + 1u], bitcast<u32>(wMin.y));
-  atomicStore(&gi_local_fine_table[base + 2u], bitcast<u32>(wMin.z));
-  atomicStore(&gi_local_fine_table[base + 3u], recFlags);
-  atomicStore(&gi_local_fine_table[base + 4u], bitcast<u32>(wMax.x));
-  atomicStore(&gi_local_fine_table[base + 5u], bitcast<u32>(wMax.y));
-  atomicStore(&gi_local_fine_table[base + 6u], bitcast<u32>(wMax.z));
-  atomicStore(&gi_local_fine_table[base + 7u], bitcast<u32>(minScale));
+  let aabbBase = ${GI_WORLD_LOCAL_INST_DATA_BASE}u + outIdx * ${GI_WORLD_LOCAL_INST_AABB_WORDS}u;
+  atomicStore(&gi_local_fine_table[aabbBase + 0u], bitcast<u32>(wMin.x));
+  atomicStore(&gi_local_fine_table[aabbBase + 1u], bitcast<u32>(wMin.y));
+  atomicStore(&gi_local_fine_table[aabbBase + 2u], bitcast<u32>(wMin.z));
+  atomicStore(&gi_local_fine_table[aabbBase + 3u], recFlags);
+  atomicStore(&gi_local_fine_table[aabbBase + 4u], bitcast<u32>(wMax.x));
+  atomicStore(&gi_local_fine_table[aabbBase + 5u], bitcast<u32>(wMax.y));
+  atomicStore(&gi_local_fine_table[aabbBase + 6u], bitcast<u32>(wMax.z));
+  atomicStore(&gi_local_fine_table[aabbBase + 7u], bitcast<u32>(minScale));
+  let payBase = ${GI_WORLD_LOCAL_INST_PAYLOAD_BASE}u + outIdx * ${GI_WORLD_LOCAL_INST_PAYLOAD_WORDS}u;
   for (var m = 0u; m < 12u; m++) {
-    atomicStore(&gi_local_fine_table[base + 8u + m], bitcast<u32>(transform.worldToObject[m]));
+    atomicStore(&gi_local_fine_table[payBase + m], bitcast<u32>(transform.worldToObject[m]));
   }
-  atomicStore(&gi_local_fine_table[base + 20u], bitcast<u32>(lMin.x));
-  atomicStore(&gi_local_fine_table[base + 21u], bitcast<u32>(lMin.y));
-  atomicStore(&gi_local_fine_table[base + 22u], bitcast<u32>(lMin.z));
-  atomicStore(&gi_local_fine_table[base + 23u], select(0xffffffffu, row.mip0.x, hasMip0));
-  atomicStore(&gi_local_fine_table[base + 24u], bitcast<u32>(lMax.x));
-  atomicStore(&gi_local_fine_table[base + 25u], bitcast<u32>(lMax.y));
-  atomicStore(&gi_local_fine_table[base + 26u], bitcast<u32>(lMax.z));
-  atomicStore(&gi_local_fine_table[base + 27u], select(0xffffffffu, row.mip0.y, hasMip0));
-  atomicStore(&gi_local_fine_table[base + 28u], bitcast<u32>(wCenter.x));
-  atomicStore(&gi_local_fine_table[base + 29u], bitcast<u32>(wCenter.y));
-  atomicStore(&gi_local_fine_table[base + 30u], bitcast<u32>(wCenter.z));
-  atomicStore(&gi_local_fine_table[base + 31u], slot);
+  atomicStore(&gi_local_fine_table[payBase + 12u], bitcast<u32>(lMin.x));
+  atomicStore(&gi_local_fine_table[payBase + 13u], bitcast<u32>(lMin.y));
+  atomicStore(&gi_local_fine_table[payBase + 14u], bitcast<u32>(lMin.z));
+  atomicStore(&gi_local_fine_table[payBase + 15u], select(0xffffffffu, row.mip0.x, hasMip0));
+  atomicStore(&gi_local_fine_table[payBase + 16u], bitcast<u32>(lMax.x));
+  atomicStore(&gi_local_fine_table[payBase + 17u], bitcast<u32>(lMax.y));
+  atomicStore(&gi_local_fine_table[payBase + 18u], bitcast<u32>(lMax.z));
+  atomicStore(&gi_local_fine_table[payBase + 19u], select(0xffffffffu, row.mip0.y, hasMip0));
+  atomicStore(&gi_local_fine_table[payBase + 20u], bitcast<u32>(wCenter.x));
+  atomicStore(&gi_local_fine_table[payBase + 21u], bitcast<u32>(wCenter.y));
+  atomicStore(&gi_local_fine_table[payBase + 22u], bitcast<u32>(wCenter.z));
+  atomicStore(&gi_local_fine_table[payBase + 23u], slot);
 }
 `;
 }

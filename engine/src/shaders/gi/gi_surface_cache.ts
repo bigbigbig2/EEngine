@@ -103,6 +103,8 @@ export const GI_SURFACE_CACHE_VOID_HOLD_BIT = 1 << 21;
 export const GI_SURFACE_CACHE_DYNAMIC_SCENE_BIT = 1 << 22;
 /** Budget control word bit 23 (Card F1): zero active local lights in scene — dirty resetLocal clears E_loc to exact 0.0 in O(1) on frame 0. */
 export const GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT = 1 << 23;
+/** Budget control word bit 24 (Card F1): clear DIRTY_DEBT_BIT during step_burst_bounce_commit on final burst frame. */
+export const GI_SURFACE_CACHE_STEP_CLEAR_DEBT_BIT = 1 << 24;
 /** Ray control word (frame_control.pad2): bits[0:8) bounce rays per update (0 = 1), bit 8 convergence short window
  * (R2), bit 9 screen-matched local light (R6), bit 10 far snapped VSM, bit 11 SHaRC 2.0 dual-window reset (Card F),
  * bits[16:24) explicit window cap (0 = N_MAX). */
@@ -1116,6 +1118,33 @@ fn gi_world_radiance_lookup(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   return gi_world_radiance_ex(p, n, 0u);
 }
 
+/** Pure read-only lookup with zero atomic writes to life/keys and zero access to indirect w2..w3.
+ * Used by event-driven step-burst bounce tracing so w0..w1 reads are 100% race-free against w2..w3 staging. */
+fn gi_world_radiance_readonly(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
+  var result: GiWorldRadianceResult;
+  result.Lo = vec3f(0.0);
+  result.ready = false;
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let baseLod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let baseAxis = gi_surface_cache_axis(n);
+  var readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, baseAxis, baseLod);
+  if readySlot < 0 && baseLod < 4u {
+    readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, baseAxis, baseLod + 1u);
+  }
+  if readySlot < 0 && baseLod > 0u {
+    readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, baseAxis, baseLod - 1u);
+  }
+  if readySlot < 0 {
+    return result;
+  }
+  let slot = u32(readySlot);
+  let geometry = gi_surface_cache_read_geometry(slot);
+  result.Lo = gi_surface_cache_eval_slot_radiance(slot, geometry.normal);
+  result.ready = true;
+  return result;
+}
+
 fn gi_surface_cache_compose_cell(nAxis: u32, cn: i32, cu: i32, cv: i32) -> vec3i {
   if nAxis == 0u {
     return vec3i(cn, cu, cv);
@@ -1931,6 +1960,7 @@ const GI_SURFACE_CACHE_CAMERA_STILL: u32 = ${GI_SURFACE_CACHE_CAMERA_STILL_BIT}u
 const GI_SURFACE_CACHE_VOID_HOLD: u32 = ${GI_SURFACE_CACHE_VOID_HOLD_BIT}u;
 const GI_SURFACE_CACHE_DYNAMIC_SCENE: u32 = ${GI_SURFACE_CACHE_DYNAMIC_SCENE_BIT}u;
 const GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS: u32 = ${GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT}u;
+const GI_SURFACE_CACHE_STEP_CLEAR_DEBT: u32 = ${GI_SURFACE_CACHE_STEP_CLEAR_DEBT_BIT}u;
 const GI_SURFACE_CACHE_SHORT_WINDOW_ON: u32 = ${GI_SURFACE_CACHE_SHORT_WINDOW_BIT}u;
 const GI_SURFACE_CACHE_SHORT_WINDOW: f32 = ${GI_SURFACE_CACHE_SHORT_WINDOW}.0;
 const GI_SURFACE_CACHE_LOCAL_LIGHT: u32 = ${GI_SURFACE_CACHE_LOCAL_LIGHT_BIT}u;
@@ -1977,18 +2007,18 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
     let prevQueriedDirtyDebt = atomicLoad(&gi_surface_cache_counters[19]);
     let dirtyDrainActive = hasDirtyBoxes || prevQueriedDirtyDebt > 0u;
     let prevT1Demand = atomicLoad(&gi_surface_cache_counters[2]) + atomicLoad(&gi_surface_cache_counters[15]);
-    // Card F: during active dirty-debt drain (f0 + frames while queried dirty cells remain), keep Tier-0
-    // sized for 1st-hop screen-visible dirty cells ([25%, 37.5%] of budget) and allocate almost all
-    // remaining slots to Tier-1 so 100% of active queried dirty cells drain in ~2 frames without stranding
-    // budget in Tier-2 unqueried background cells.
-    let t0MaxCap = select(updateBudget / 4u, (updateBudget * 7u) / 16u, dirtyDrainActive || prevDirtyDebt > 0u);
+    // Card F: during active dirty-debt drain (f0 + frames while dirty cells remain), keep Tier-0
+    // compact (25% of budget = 2,048, overflowing seamlessly into Tier-1) and grant almost all
+    // remaining slots to Tier-1 so 0 slots are ever stranded in Tier-0 when prevLit hid screen-space
+    // dirty cells behind !direct / !queried during steady state.
+    let t0MaxCap = select(updateBudget / 4u, updateBudget / 2u, dirtyDrainActive || prevDirtyDebt > 0u);
     let burstT0Cap = select(
       clamp(
         max(prevBirthQueued + prevT0Overflow + 256u, updateBudget / 4u),
         updateBudget / 4u,
-        (updateBudget * 3u) / 8u
+        updateBudget / 2u
       ),
-      (updateBudget * 7u) / 16u,
+      updateBudget / 4u,
       hasDirtyBoxes
     );
     let dynT0Cap = select(
@@ -2003,7 +2033,11 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
     // so unused tier-1 slots are never stranded as SENTINELs and flow directly to 2nd-hop tier-2 bounce cells.
     let remCap = updateBudget - finalT0Cap;
     let steadyT1Cap = clamp(prevT1Demand + 128u, min(remCap, updateBudget / 8u), (remCap * 3u) / 4u);
-    let dynT1Cap = select(steadyT1Cap, max(remCap - min(remCap, 256u), steadyT1Cap), dirtyDrainActive);
+    // When queried dirty debt is active, reserve almost all remaining budget for Tier-1 queried cells
+    // (leaving 256 for Tier-2); once queried dirty debt finishes (prevQueriedDirtyDebt == 0 && prevDirtyDebt > 0),
+    // split remaining budget with Tier-2 so background unqueried dirty cells also drain rapidly.
+    let t2Reserve = select(min(remCap, 256u), remCap / 2u, !dirtyDrainActive && prevDirtyDebt > 0u);
+    let dynT1Cap = select(steadyT1Cap, max(remCap - t2Reserve, steadyT1Cap), dirtyDrainActive || prevDirtyDebt > 0u);
     atomicStore(&gi_surface_cache_counters[17], select(remCap - (updateBudget / 8u), dynT1Cap, queueFix));
     atomicStore(&gi_surface_cache_counters[13], atomicLoad(&gi_surface_cache_counters[12]));
     atomicStore(&gi_surface_cache_counters[14], prevT1Demand);
@@ -2244,7 +2278,10 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
       let t1Cap = atomicLoad(&gi_surface_cache_counters[17]);
       let t2Cap = updateBudget - t0Cap - t1Cap;
       let wasDirect = (old & GI_SURFACE_CACHE_WAS_DIRECT_BIT) != 0u;
-      let tier1Eligible = select(queried, direct || needsWarmup, queueFix) || (owesDirtyUpdate && queried);
+      // Card F1: keep Tier-1 strictly for active queried/direct cells (never let 70k unqueried
+      // background cells starve ~4k direct + ~12k queried bounce cells!).
+      let tier1Eligible = select(queried, direct || needsWarmup, queueFix) ||
+        (owesDirtyUpdate && (queried || direct || wasDirect));
       // Card F: deterministic Tier-0 priority exclusively for 1st-hop screen-visible dirty cells
       // (direct || wasDirect, ~2k-3k cells) so 100% of screen-probe hit surfaces update on frame 0
       // without being drowned out by 15k+ 2nd-hop bounce-queried cells (which drain in Tier 1).
@@ -2755,6 +2792,147 @@ fn gi_eval_local_light_irradiance(
   return result;
 }
 
+struct GiLocalCellEval {
+  valid: bool,
+  irradiance: vec3f,
+  diag: u32,
+}
+
+/** Shared unbiased RIS local-light evaluator for both regular 'update_trace' and event-driven 'step_burst_local'. */
+fn gi_surface_cache_eval_local_light_cell(
+  position: vec3f,
+  normal: vec3f,
+  origin: vec3f,
+  rayBias: f32,
+  seed: u32,
+  surfaceActive: bool,
+  screenMatchedLocal: bool
+) -> GiLocalCellEval {
+  var out: GiLocalCellEval;
+  out.valid = false;
+  out.irradiance = vec3f(0.0);
+  out.diag = 0u;
+  let totalLights = gi_light_grid_uniform.counts.x;
+  if totalLights > 0u && surfaceActive {
+    let dim = gi_light_grid_uniform.counts.w;
+    let slots = dim * dim * dim;
+    let kLight = gi_light_grid_uniform.counts.z;
+    let globalCount = gi_light_grid_uniform.counts.y;
+    let globalTailCount = u32(max(gi_light_grid_uniform.origin.w, 0));
+    let tailMetaBase = 64u + slots * (1u + kLight);
+    let tailPoolBase = tailMetaBase + slots * 2u;
+    let halfDim = i32(dim / 2u);
+    let cCoord = vec3i(floor(position / 3.5));
+    let deltaC = cCoord - gi_light_grid_uniform.origin.xyz;
+    var pageCount = 0u;
+    var pageSlot = 0u;
+    var pageTailOffset = 0u;
+    var pageTailCount = 0u;
+    if all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim)) {
+      let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
+      let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
+      let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
+      pageSlot = (wz * dim + wy) * dim + wx;
+      pageCount = gi_light_grid_data[64u + pageSlot];
+      pageTailOffset = gi_light_grid_data[tailMetaBase + pageSlot * 2u];
+      pageTailCount = gi_light_grid_data[tailMetaBase + pageSlot * 2u + 1u];
+    }
+    let topTotal = pageCount + globalCount;
+    let tailTotal = pageTailCount + globalTailCount;
+    if (topTotal + tailTotal) > 0u {
+      let tailDraws = select(0u, select(4u, 1u, topTotal > 0u), tailTotal > 0u);
+      let topDraws = select(0u, min(topTotal, 4u - tailDraws), topTotal > 0u);
+      let draws = topDraws + tailDraws;
+      var wSum = 0.0;
+      var chosenIrr = vec3f(0.0);
+      var chosenDir = vec3f(0.0, 1.0, 0.0);
+      var chosenDist = 0.0;
+      var chosenW = 0.0;
+      var chosenEnd = 0.0;
+      var rng = seed ^ 0x517cc1b7u;
+      for (var m = 0u; m < draws; m++) {
+        rng = gi_surface_cache_mix32(rng + m * 1013u);
+        var lightIdx = 0u;
+        var tierScale = 0.0;
+        if m < topDraws {
+          let pick = select(rng % topTotal, m, topTotal <= topDraws);
+          if pick < pageCount {
+            lightIdx = gi_light_grid_data[64u + slots + pageSlot * kLight + pick];
+          } else {
+            lightIdx = gi_light_grid_data[pick - pageCount];
+          }
+          tierScale = f32(topTotal) / f32(topDraws);
+        } else {
+          let tIdx = m - topDraws;
+          let pick = select(rng % tailTotal, tIdx, tailTotal <= tailDraws);
+          if pick < pageTailCount {
+            lightIdx = gi_light_grid_data[tailPoolBase + pageTailOffset + pick];
+          } else {
+            lightIdx = gi_light_grid_data[tailPoolBase + (pick - pageTailCount)];
+          }
+          tierScale = f32(tailTotal) / f32(tailDraws);
+        }
+        let rec = gi_light_records[lightIdx];
+        let lightXi = vec2f(
+          f32(gi_surface_cache_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
+          f32(gi_surface_cache_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
+        );
+        let evalRes = gi_eval_local_light_irradiance(rec, position, normal, lightXi, screenMatchedLocal);
+        let targetPdf = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
+        let weight = targetPdf * tierScale;
+        wSum += weight;
+        let u = f32(gi_surface_cache_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
+        if weight > 0.0 && u * wSum < weight {
+          chosenIrr = evalRes.irradiance;
+          chosenDir = evalRes.direction;
+          chosenDist = evalRes.distance;
+          chosenW = targetPdf;
+          chosenEnd = evalRes.endBias;
+        }
+      }
+      if wSum > 0.0 && chosenW > 0.0 {
+        // M1 R6: stop short of the emitter as well as off the receiver (same bias at both ends, at least the emitter
+        // radius): an SDF surface within the hit threshold of a ceiling / wall-mounted light used to occlude it.
+        let lightEnd = select(0.0, max(chosenEnd, rayBias), screenMatchedLocal);
+        let tMax = max(chosenDist - rayBias - lightEnd, 0.02);
+        let lHit = gi_world_trace_occluded(origin, chosenDir, tMax);
+        out.diag |= ${1 << 16}u;
+        if length(origin + chosenDir * tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
+          out.diag |= ${1 << 19}u;
+        }
+        if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
+          out.diag |= ${1 << 17}u;
+          if lHit.t > tMax - 0.5 { out.diag |= ${1 << 18}u; }
+        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
+          out.diag |= ${1 << 20}u;
+        }
+        // Only ESCAPE (1u) or explicit CLEAR_TO_END (3u) proves an unobstructed shadow ray; UNKNOWN (2u)
+        // from PAGE_UNKNOWN, PAGE_PARTIAL_BIT, or S_max exhaustion must never leak local light through walls.
+        let lightClear = lHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || lHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u;
+        if lightClear {
+          out.valid = true;
+          out.irradiance = chosenIrr * (wSum / max(chosenW, 1e-7));
+        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
+          out.valid = true;
+          out.irradiance = vec3f(0.0);
+        }
+      } else {
+        out.valid = true;
+        out.irradiance = vec3f(0.0);
+      }
+    } else {
+      out.valid = true;
+      out.irradiance = vec3f(0.0);
+    }
+  } else if surfaceActive {
+    // Card F1: when the last local light turns off (totalLights == 0u), explicitly commit
+    // zero local irradiance so dirty cells flush stale E_loc instead of glowing indefinitely.
+    out.valid = true;
+    out.irradiance = vec3f(0.0);
+  }
+  return out;
+}
+
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
@@ -2914,124 +3092,19 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     atomicOr(&gi_surface_cache_life[cellIndex], GI_SURFACE_CACHE_QUERIED_BIT);
   }
   let screenMatchedLocal = (rayControl & GI_SURFACE_CACHE_LOCAL_LIGHT) != 0u;
-
-  let totalLights = gi_light_grid_uniform.counts.x;
-  if totalLights > 0u && surfaceActive {
-    let dim = gi_light_grid_uniform.counts.w;
-    let slots = dim * dim * dim;
-    let kLight = gi_light_grid_uniform.counts.z;
-    let globalCount = gi_light_grid_uniform.counts.y;
-    let globalTailCount = u32(max(gi_light_grid_uniform.origin.w, 0));
-    let tailMetaBase = 64u + slots * (1u + kLight);
-    let tailPoolBase = tailMetaBase + slots * 2u;
-    let halfDim = i32(dim / 2u);
-    let cCoord = vec3i(floor(geometry.position / 3.5));
-    let deltaC = cCoord - gi_light_grid_uniform.origin.xyz;
-    var pageCount = 0u;
-    var pageSlot = 0u;
-    var pageTailOffset = 0u;
-    var pageTailCount = 0u;
-    if all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim)) {
-      let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
-      let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
-      let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
-      pageSlot = (wz * dim + wy) * dim + wx;
-      pageCount = gi_light_grid_data[64u + pageSlot];
-      pageTailOffset = gi_light_grid_data[tailMetaBase + pageSlot * 2u];
-      pageTailCount = gi_light_grid_data[tailMetaBase + pageSlot * 2u + 1u];
-    }
-    let topTotal = pageCount + globalCount;
-    let tailTotal = pageTailCount + globalTailCount;
-    if (topTotal + tailTotal) > 0u {
-      let tailDraws = select(0u, select(4u, 1u, topTotal > 0u), tailTotal > 0u);
-      let topDraws = select(0u, min(topTotal, 4u - tailDraws), topTotal > 0u);
-      let draws = topDraws + tailDraws;
-      var wSum = 0.0;
-      var chosenIrr = vec3f(0.0);
-      var chosenDir = vec3f(0.0, 1.0, 0.0);
-      var chosenDist = 0.0;
-      var chosenW = 0.0;
-      var chosenEnd = 0.0;
-      var rng = seed ^ 0x517cc1b7u;
-      for (var m = 0u; m < draws; m++) {
-        rng = gi_surface_cache_mix32(rng + m * 1013u);
-        var lightIdx = 0u;
-        var tierScale = 0.0;
-        if m < topDraws {
-          let pick = select(rng % topTotal, m, topTotal <= topDraws);
-          if pick < pageCount {
-            lightIdx = gi_light_grid_data[64u + slots + pageSlot * kLight + pick];
-          } else {
-            lightIdx = gi_light_grid_data[pick - pageCount];
-          }
-          tierScale = f32(topTotal) / f32(topDraws);
-        } else {
-          let tIdx = m - topDraws;
-          let pick = select(rng % tailTotal, tIdx, tailTotal <= tailDraws);
-          if pick < pageTailCount {
-            lightIdx = gi_light_grid_data[tailPoolBase + pageTailOffset + pick];
-          } else {
-            lightIdx = gi_light_grid_data[tailPoolBase + (pick - pageTailCount)];
-          }
-          tierScale = f32(tailTotal) / f32(tailDraws);
-        }
-        let rec = gi_light_records[lightIdx];
-        let lightXi = vec2f(
-          f32(gi_surface_cache_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
-          f32(gi_surface_cache_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
-        );
-        let evalRes = gi_eval_local_light_irradiance(rec, geometry.position, geometry.normal, lightXi, screenMatchedLocal);
-        let targetPdf = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
-        let weight = targetPdf * tierScale;
-        wSum += weight;
-        let u = f32(gi_surface_cache_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
-        if weight > 0.0 && u * wSum < weight {
-          chosenIrr = evalRes.irradiance;
-          chosenDir = evalRes.direction;
-          chosenDist = evalRes.distance;
-          chosenW = targetPdf;
-          chosenEnd = evalRes.endBias;
-        }
-      }
-      if wSum > 0.0 && chosenW > 0.0 {
-        // M1 R6: stop short of the emitter as well as off the receiver (same bias at both ends, at least the emitter
-        // radius): an SDF surface within the hit threshold of a ceiling / wall-mounted light used to occlude it.
-        let lightEnd = select(0.0, max(chosenEnd, rayBias), screenMatchedLocal);
-        let tMax = max(chosenDist - rayBias - lightEnd, 0.02);
-        let lHit = gi_world_trace_occluded(origin, chosenDir, tMax);
-        diag |= ${1 << 16}u;
-        if length(origin + chosenDir * tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
-          diag |= ${1 << 19}u;
-        }
-        if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-          diag |= ${1 << 17}u;
-          if lHit.t > tMax - 0.5 { diag |= ${1 << 18}u; }
-        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
-          diag |= ${1 << 20}u;
-        }
-        // Only ESCAPE (1u) or explicit CLEAR_TO_END (3u) proves an unobstructed shadow ray; UNKNOWN (2u)
-        // from PAGE_UNKNOWN, PAGE_PARTIAL_BIT, or S_max exhaustion must never leak local light through walls.
-        let lightClear = lHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || lHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u;
-        if lightClear {
-          flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-          localIrradiance = chosenIrr * (wSum / max(chosenW, 1e-7));
-        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-          flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-          localIrradiance = vec3f(0.0);
-        }
-      } else {
-        flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-        localIrradiance = vec3f(0.0);
-      }
-    } else {
-      flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-      localIrradiance = vec3f(0.0);
-    }
-  } else if surfaceActive {
-    // Card F1: when the last local light turns off (totalLights == 0u), explicitly commit
-    // zero local irradiance so dirty cells flush stale E_loc instead of glowing indefinitely.
+  let localEval = gi_surface_cache_eval_local_light_cell(
+    geometry.position,
+    geometry.normal,
+    origin,
+    rayBias,
+    seed,
+    surfaceActive,
+    screenMatchedLocal
+  );
+  diag |= localEval.diag;
+  if localEval.valid {
     flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-    localIrradiance = vec3f(0.0);
+    localIrradiance = localEval.irradiance;
   }
 
   // Flags travel as an exact small integer (bits[0:8) flags, bits[8:12) valid bounce rays), not a bitcast denormal.
@@ -3087,7 +3160,10 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     // Card C USGRF: GI_SURFACE_CACHE_BOUNCE_VALID is only set when validRays == kRays (complete unbiased tuple).
     let kTotal = f32(clamp(gi_surface_cache_frame_control.pad2 & 0xffu, 1u, 8u));
     let kValid = clamp(validRays, 1.0, kTotal);
-    var history = min(indirect.w, max(maxCount - kValid, 0.0));
+    // Keep wave-0 / wave-1 dirty-clamped cells (indirect.w <= 0.25) completely free of pre-toggle bias
+    // once refreshed with kValid fresh bounce rays (readers still saw prior indirect.xyz before refresh).
+    let clampedDirty = indirect.w <= GI_SURFACE_CACHE_DUAL_RESET_COUNT + 0.05;
+    var history = select(min(indirect.w, max(maxCount - kValid, 0.0)), 0.0, clampedDirty);
     let sample = GI_SURFACE_CACHE_PI * bounceRadiance;
     let dualEnabled = (gi_surface_cache_frame_control.pad2 & GI_SURFACE_CACHE_DUAL_WINDOW_ON) != 0u;
     if dualEnabled {
@@ -3173,6 +3249,162 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     // First successful update: ready, and queried so next serial's decay reselects it with
     // priority (design's "刚就绪的 cell" tier; simplification 2, file header).
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_READY, true);
+  }
+}
+
+/** Card F1 event-driven step-burst local-light refresh (512 WGs = 8 slots/thread over the 32 KiB active bitset).
+ * Dispatched ONLY on frame 0 of a discrete light step when active local lights remain (0 steady-state / orbit cost,
+ * 0 B extra VRAM). Refreshes E_loc across 100% of resetLocal-clamped READY cells (local.w < 0.5) before bounce
+ * propagation runs so every bounce ray across the entire room immediately sees exact post-toggle E_loc. */
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_step_burst_local(@builtin(global_invocation_id) id: vec3u) {
+  let tid = id.x;
+  if tid >= GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u { return; }
+  let wordIdx = tid >> 2u;
+  let byteIdx = tid & 3u;
+  var mask = 0xffu;
+  if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
+    mask = (atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY + wordIdx]) >> (byteIdx * 8u)) & 0xffu;
+  }
+  if mask == 0u { return; }
+  let rayControl = gi_surface_cache_frame_control.pad2;
+  let screenMatchedLocal = (rayControl & GI_SURFACE_CACHE_LOCAL_LIGHT) != 0u;
+  let frameSeed = (gi_surface_cache_frame_control.frameIndex + 31337u) * 6271u;
+  while mask != 0u {
+    let bit = countTrailingZeros(mask);
+    mask &= ~(1u << bit);
+    let cellIndex = (wordIdx << 5u) | (byteIdx << 3u) | bit;
+    let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
+    if !gi_surface_cache_key_is_live(cellKey) { continue; }
+    let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
+    if ((lifeWord >> 16u) & 3u) != GI_SURFACE_CACHE_STATE_READY { continue; }
+    let localPrev = gi_surface_cache_read_local(cellIndex);
+    if localPrev.w >= 0.5 { continue; }
+    let geometry = gi_surface_cache_read_geometry(cellIndex);
+    let material = gi_surface_cache_read_material(cellIndex);
+    let albedoLum = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
+    let surfaceActive = albedoLum > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.01;
+    if !surfaceActive {
+      gi_surface_cache_write_local(cellIndex, vec3f(0.0), 1.0);
+      continue;
+    }
+    let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
+    let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.22, cellDist > GI_SURFACE_CACHE_FINE_ZONE);
+    let origin = geometry.position + geometry.normal * rayBias;
+    let evalRes = gi_surface_cache_eval_local_light_cell(
+      geometry.position,
+      geometry.normal,
+      origin,
+      rayBias,
+      cellKey * 9781u + frameSeed,
+      true,
+      screenMatchedLocal
+    );
+    if evalRes.valid {
+      gi_surface_cache_write_local(cellIndex, evalRes.irradiance, 1.0);
+    }
+  }
+}
+
+/** Card F1 event-driven race-free full-room multi-bounce wave (phase 1: trace).
+ * Dispatched ONLY on frames f0..f2 of a discrete light step (0 steady-state / orbit cost, 0 B extra VRAM).
+ * Reads ONLY indirect words w0..w1 (+ local/sun) via pure read-only lookups and stages unbiased 2-ray
+ * cosine-hemisphere E_ind into indirect words w2..w3 with sentinel w3.y = 100.0 (> max hystState 2.0). */
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_step_burst_bounce_trace(@builtin(global_invocation_id) id: vec3u) {
+  let tid = id.x;
+  if tid >= GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u { return; }
+  let wordIdx = tid >> 2u;
+  let byteIdx = tid & 3u;
+  var mask = 0xffu;
+  if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
+    mask = (atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY + wordIdx]) >> (byteIdx * 8u)) & 0xffu;
+  }
+  if mask == 0u { return; }
+  let seqBase = gi_surface_cache_frame_control.frameIndex * 2u + 17777u;
+  while mask != 0u {
+    let bit = countTrailingZeros(mask);
+    mask &= ~(1u << bit);
+    let cellIndex = (wordIdx << 5u) | (byteIdx << 3u) | bit;
+    let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
+    if !gi_surface_cache_key_is_live(cellKey) { continue; }
+    let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
+    if ((lifeWord >> 16u) & 3u) != GI_SURFACE_CACHE_STATE_READY { continue; }
+    let indPrev = gi_surface_cache_read_indirect(cellIndex);
+    if (lifeWord & GI_SURFACE_CACHE_DIRTY_DEBT_BIT) == 0u && indPrev.w > 4.5 { continue; }
+    let geometry = gi_surface_cache_read_geometry(cellIndex);
+    let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
+    let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.22, cellDist > GI_SURFACE_CACHE_FINE_ZONE);
+    let origin = geometry.position + geometry.normal * rayBias;
+    let cellBase = gi_surface_cache_hash2((cellKey * 2654435761u) ^ 0x9e3779b9u);
+    var bounceSum = vec3f(0.0);
+    var validRays = 0u;
+    for (var k = 0u; k < 2u; k++) {
+      let rawSeq = (seqBase + k) & 0x3fffffu;
+      let xi0 = fract(cellBase + f32(rawSeq) * vec2f(0.7548776662, 0.5698402910));
+      let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, xi0);
+      let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
+      if bounceHit.kind == 0u {
+        let bounceN = gi_world_hit_facing_normal(bounceHit, bounceDirection);
+        let isDynamicHit = (u32(bounceHit.reserved3) & 8u) != 0u;
+        if isDynamicHit {
+          let dynRad = gi_world_radiance_readonly(bounceHit.position, bounceN);
+          validRays++;
+          bounceSum += select(vec3f(0.0), dynRad.Lo, dynRad.ready);
+        } else {
+          let bounceP = gi_world_hit_cache_point(bounceHit, bounceDirection);
+          var radiance = gi_world_radiance_readonly(bounceP.xyz, bounceN);
+          if !radiance.ready {
+            radiance = gi_world_radiance_readonly(bounceHit.position, bounceN);
+          }
+          if radiance.ready {
+            validRays++;
+            bounceSum += radiance.Lo;
+          }
+        }
+      } else if bounceHit.kind == 1u {
+        validRays++;
+        bounceSum += gi_environment(origin, bounceDirection);
+      }
+    }
+    if validRays == 2u {
+      let sampleIrr = clamp(bounceSum * (0.5 * GI_SURFACE_CACHE_PI), vec3f(0.0), vec3f(65000.0));
+      let base = cellIndex * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
+      gi_surface_cache_indirect[base + 2u] = pack2x16float(sampleIrr.xy);
+      gi_surface_cache_indirect[base + 3u] = pack2x16float(vec2f(sampleIrr.z, 100.0));
+    }
+  }
+}
+
+/** Card F1 event-driven race-free full-room multi-bounce wave (phase 2: commit).
+ * Commits w2..w3 staged irradiance (sentinel w3.y > 50.0) into w0..w1, resets dual-window stats,
+ * and clears DIRTY_DEBT_BIT on the final burst frame. */
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_step_burst_bounce_commit(@builtin(global_invocation_id) id: vec3u) {
+  let tid = id.x;
+  if tid >= GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u { return; }
+  let wordIdx = tid >> 2u;
+  let byteIdx = tid & 3u;
+  var mask = 0xffu;
+  if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
+    mask = (atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY + wordIdx]) >> (byteIdx * 8u)) & 0xffu;
+  }
+  if mask == 0u { return; }
+  let clearDebt = (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_STEP_CLEAR_DEBT) != 0u;
+  while mask != 0u {
+    let bit = countTrailingZeros(mask);
+    mask &= ~(1u << bit);
+    let cellIndex = (wordIdx << 5u) | (byteIdx << 3u) | bit;
+    let base = cellIndex * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
+    let zf = unpack2x16float(gi_surface_cache_indirect[base + 3u]);
+    if zf.y > 50.0 {
+      let xy = unpack2x16float(gi_surface_cache_indirect[base + 2u]);
+      gi_surface_cache_write_indirect(cellIndex, vec3f(xy, zf.x), 2.0);
+      gi_surface_cache_reset_indirect_stats(cellIndex);
+      if clearDebt {
+        atomicAnd(&gi_surface_cache_life[cellIndex], ~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
+      }
+    }
   }
 }
 `;

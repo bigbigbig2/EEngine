@@ -33,6 +33,11 @@ import {
   giWorldSdfLocalInstancesWgsl,
 } from "../../.test-dist/shaders/gi/gi_world_sdf.js";
 import {
+  GI_DYNAMIC_PATCH_THRESHOLD,
+  GI_RECENT_TRANSFORM_TTL_SERIALS,
+  GiDynamicClassifier,
+} from "../../.test-dist/render/gi/GiDynamicClassifier.js";
+import {
   GI_WORLD_HIT_FLAGS,
   GI_WORLD_TRACE_WGSL,
   giWorldTraceLocalObbCpu,
@@ -255,7 +260,7 @@ test("Card F2/F3/F4: Local VSM demand 2x2 dynamic stride + 8-neighbor/cube-seam 
 
 test("Card F5: Plane-2 local OBB/mip0 table layout and T0 analytic ray intersection on dynamic shutter and < 10 cm thin wall", () => {
   assert.equal(GI_WORLD_LOCAL_INST_HEADER_BASE, GI_WORLD_SDF_TABLE_SLOTS * 2);
-  assert.equal(GI_WORLD_LOCAL_INST_DATA_BASE, GI_WORLD_LOCAL_INST_HEADER_BASE + 4);
+  assert.equal(GI_WORLD_LOCAL_INST_DATA_BASE, GI_WORLD_LOCAL_INST_HEADER_BASE + 12);
   assert.equal(GI_WORLD_LOCAL_INST_WORDS, 32);
   assert.equal(GI_WORLD_LOCAL_INST_MAX, 128);
   assert.equal(
@@ -264,14 +269,14 @@ test("Card F5: Plane-2 local OBB/mip0 table layout and T0 analytic ray intersect
   );
 
   // WGSL contract checks: unified single sdfBlob binding (keeps GiSurfaceCache <= 15 storage buffers),
-  // local instance builder admits dynamic + < 14 cm thin static, trace integrates local OBB + mip0 brick trace.
+  // local instance builder admits dynamic + < 10.5 cm thin static + global union AABB, trace integrates local OBB + mip0 brick trace.
   const composeWgsl = giWorldSdfComposeWgsl();
   assert.match(composeWgsl, /@binding\(2\) var<storage, read> gi_world_sdf_blob: array<u32>;/);
   const buildWgsl = giWorldSdfLocalInstancesWgsl();
   assert.match(buildWgsl, /fn gi_world_sdf_clear_local_instances/);
   assert.match(buildWgsl, /fn gi_world_sdf_build_local_instances/);
   assert.match(buildWgsl, /let isNearThin =/);
-  assert.match(buildWgsl, /minAxis < 0\.14/);
+  assert.match(buildWgsl, /minAxis < 0\.095/);
   assert.match(GI_WORLD_TRACE_WGSL, /@group\(0\) @binding\(8\) var<storage, read> gi_world_sdf_blob: array<u32>;/);
   assert.match(GI_WORLD_TRACE_WGSL, /fn gi_world_trace_local_instances/);
   assert.equal(GI_WORLD_HIT_FLAGS.dynamic, 8);
@@ -384,4 +389,47 @@ test("Card F6: 3D point-to-plane bilateral upsample rejects dark-pillar vs brigh
   assert.match(envGiWgsl, /if \(d_plane > plane_hard \|\| rel_z > 0\.30\)/, "4-tap upsample must hard-reject plane discontinuities");
   assert.match(envGiWgsl, /if \(s_d_plane > plane_hard \* 1\.5\)/, "6x6 LDS fallback must enforce 3D plane distance guard");
   assert.match(envGiWgsl, /select\(1\.0, gi_sky, gi_active && plane_up_on_p2\)/, "unresolved 1-px silhouette must honor NATIVE_GI_UNRESOLVED_SKY");
+});
+
+test("Card F5 frame-0 admission: stationary rigid body enters recentTransformMask on patch #1 and restores cleanly after TTL", () => {
+  const clf = new GiDynamicClassifier();
+  const s1 = clf.observe(10, {
+    kind: "ok",
+    fromRevision: 1,
+    toRevision: 2,
+    entries: [{
+      revision: 2,
+      physicalSlot: 19,
+      kind: "transform",
+      oldWorldAabb: [0, 0, 0, 1, 1, 1],
+      newWorldAabb: [3, 0, 0, 4, 1, 1],
+    }],
+  });
+  // Patch #1: immediately admitted to Plane-2 via recentTransformMask while preserving GI_DYNAMIC_PATCH_THRESHOLD=4 contract.
+  assert.equal(clf.isDynamic(19), false);
+  assert.equal(s1.dynamicCount, 0);
+  assert.equal(clf.isRecentlyTransformed(19), true);
+  assert.equal(s1.recentMaskDirty, true);
+  assert.equal(s1.recentTransformCount, 1);
+
+  // Stays in recentTransformMask for GI_RECENT_TRANSFORM_TTL_SERIALS - 1 silent serials.
+  for (let serial = 11; serial < 10 + GI_RECENT_TRANSFORM_TTL_SERIALS; serial++) {
+    const idle = clf.observe(serial, { kind: "ok", fromRevision: 2, toRevision: 2, entries: [] });
+    assert.equal(clf.isRecentlyTransformed(19), true);
+    assert.equal(idle.recentMaskDirty, false);
+    assert.equal(idle.dirtyBoxes.length, 0);
+  }
+
+  // At TTL expiry: clears recentTransformMask and emits 1 restore box so static SDF bakes it back.
+  const settled = clf.observe(10 + GI_RECENT_TRANSFORM_TTL_SERIALS, {
+    kind: "ok",
+    fromRevision: 2,
+    toRevision: 2,
+    entries: [],
+  });
+  assert.equal(clf.isRecentlyTransformed(19), false);
+  assert.equal(settled.recentMaskDirty, true);
+  assert.equal(settled.recentTransformCount, 0);
+  assert.equal(settled.dirtyBoxes.length, 1);
+  assert.ok(GI_DYNAMIC_PATCH_THRESHOLD === 4);
 });

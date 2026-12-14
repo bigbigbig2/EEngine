@@ -17,6 +17,7 @@ import {
   GI_SURFACE_CACHE_SHORT_WINDOW_BIT, GI_SURFACE_CACHE_SUN_EPOCH_BIT, GI_SURFACE_CACHE_CAMERA_STILL_BIT,
   GI_SURFACE_CACHE_VOID_HOLD_BIT, GI_SURFACE_CACHE_VSM_EXACT_BIT, GI_SURFACE_CACHE_DUAL_WINDOW_BIT,
   GI_SURFACE_CACHE_DYNAMIC_SCENE_BIT,
+  GI_SURFACE_CACHE_STEP_CLEAR_DEBT_BIT,
   GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT,
 } from "../../shaders/gi/gi_surface_cache.js";
 import {
@@ -50,6 +51,9 @@ interface OwnerPipelines {
   readonly birthApply: GPUComputePipeline;
   readonly updateTrace: GPUComputePipeline;
   readonly apply: GPUComputePipeline;
+  readonly stepBurstLocal: GPUComputePipeline;
+  readonly stepBurstBounceTrace: GPUComputePipeline;
+  readonly stepBurstBounceCommit: GPUComputePipeline;
 }
 const ownerPipelines = new WeakMap<GPUDevice, Map<string, Promise<OwnerPipelines>>>();
 /** update_trace of the sun-VSM variant binds one more storage buffer (14 -> 15 per stage with Card F5 sdfBlob). */
@@ -229,7 +233,18 @@ async function compileOwner(
     bindGroupLayouts: [group0, group1, group2, group3Update] });
   const run = (entryPoint: string, layout: GPUPipelineLayout) => compile.run(() => device.createComputePipelineAsync({
     label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`, priority);
-  const [resetQueues, decay, compactQueues, birthRays, birthApply, updateTrace, apply] = await Promise.all([
+  const [
+    resetQueues,
+    decay,
+    compactQueues,
+    birthRays,
+    birthApply,
+    updateTrace,
+    apply,
+    stepBurstLocal,
+    stepBurstBounceTrace,
+    stepBurstBounceCommit,
+  ] = await Promise.all([
     run("gi_surface_cache_reset_queues", decayLayout),
     run("gi_surface_cache_decay", decayLayout),
     run("gi_surface_cache_compact_queues", decayLayout),
@@ -237,8 +252,22 @@ async function compileOwner(
     run("gi_surface_cache_birth_apply", birthApplyLayout),
     run("gi_surface_cache_update_trace", updateLayout),
     run("gi_surface_cache_apply", updateLayout),
+    run("gi_surface_cache_step_burst_local", updateLayout),
+    run("gi_surface_cache_step_burst_bounce_trace", updateLayout),
+    run("gi_surface_cache_step_burst_bounce_commit", updateLayout),
   ]);
-  return { resetQueues, decay, compactQueues, birthRays, birthApply, updateTrace, apply };
+  return {
+    resetQueues,
+    decay,
+    compactQueues,
+    birthRays,
+    birthApply,
+    updateTrace,
+    apply,
+    stepBurstLocal,
+    stepBurstBounceTrace,
+    stepBurstBounceCommit,
+  };
 }
 
 async function compile(
@@ -300,6 +329,7 @@ const groups = (n: number) => Math.ceil(n / GI_SURFACE_CACHE_WORKGROUP);
 const RESET_GROUPS = groups(Math.max(GI_SURFACE_CACHE_N_BIRTH, GI_SURFACE_CACHE_U_CELLS_RESPONSE));
 const FULL_TABLE_GROUPS = groups(GI_SURFACE_CACHE_CAPACITY);
 const ACTIVE_BITSET_GROUPS = groups(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS);
+const STEP_BURST_GROUPS = groups(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4);
 
 /** Sun VSM sampling inputs (identical to `FogVsmInputs`). */
 export interface GiSunVsmInputs {
@@ -712,6 +742,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.staticIdleFrames = 0;
     this.teleportBurstSteps = 0;
     this.dirtyBurstSteps = 0;
+    this.stepBurstSteps = 0;
     this.lastSunEpoch = -1;
     this.sunEpochBurstSteps = 0;
     this.lastCameraX = Number.NaN;
@@ -738,9 +769,10 @@ export class GiSurfaceCache extends GiGpuOwner {
 
   /** Card F1: arm a short sample-value-independent step-indexed convergence burst on discrete light toggles. */
   notifyDiscreteStep(): void {
-    // 12 frames = 4 frames @ windowCap=4 (f0..f3: active dirty drain + 2nd-bounce flush)
-    // + 8 frames @ windowCap=8 (f4..f11: 3rd-bounce settle) before returning to steady window.
-    this.stepBurstSteps = Math.max(this.stepBurstSteps, 12);
+    // 14 frames total: f0 refreshes 100% of resetLocal cells + runs full-room multi-bounce wave,
+    // f1..f2 run full-room multi-bounce waves (0 steady-state/orbit cost, 0 B extra VRAM) so
+    // SHaRC + ScreenGI reach T_95% <= 2 frames, then f3..f13 refine smoothly back to steady window.
+    this.stepBurstSteps = Math.max(this.stepBurstSteps, 14);
     this.staticIdleFrames = 0;
   }
 
@@ -918,8 +950,12 @@ export class GiSurfaceCache extends GiGpuOwner {
     } else if (this.sunEpochBurstSteps > 0) {
       this.sunEpochBurstSteps--;
     }
+    const stepBurstRemaining = this.stepBurstSteps;
     const activeStepBurst =
-      this.stepBurstSteps > 0 && !captureAmortizationOff("revert.gi-sharc-dual-window");
+      stepBurstRemaining > 0 && !captureAmortizationOff("revert.gi-sharc-dual-window");
+    const runStepBurstLocal = activeStepBurst && stepBurstRemaining === 14; // f0 only
+    const runStepBurstBounce = activeStepBurst && stepBurstRemaining >= 12; // f0, f1, f2 only
+    const stepBurstClearDebt = activeStepBurst && stepBurstRemaining === 12; // clear DIRTY_DEBT on f2
     if (this.stepBurstSteps > 0) {
       this.stepBurstSteps--;
     }
@@ -942,18 +978,18 @@ export class GiSurfaceCache extends GiGpuOwner {
             : GI_SURFACE_CACHE_U_CELLS_STEADY;
     const multiRay = !captureAmortizationOff("revert.gi-cache-multiray");
     const multiRayStep =
-      multiRay && respCode === 0 && cameraStill && (!sharcSteady || this.dirtyBurstSteps > 0 || activeStepBurst);
+      multiRay && (runStepBurstBounce || (respCode === 0 && cameraStill && (!sharcSteady || this.dirtyBurstSteps > 0 || activeStepBurst)));
     const raysPerUpdate = multiRayStep ? GI_SURFACE_CACHE_K_STILL : 1;
     const windowEnabled = multiRayStep && !captureAmortizationOff("revert.gi-cache-window");
     const shortWindow = windowEnabled && !queueFix && settledStillSteps < GI_SURFACE_CACHE_CONVERGE_STEPS;
     // Hold 8 rays while World SDF is still draining and for the first 92 settled still steps thereafter,
     // then ramp linearly 8 -> 20 over settled still steps 92..140 (sample-value-independent, unbiased).
-    // Card F1: on a discrete local-light toggle (stepBurstSteps=12), cap the window to 4 (f0..f3) -> 8 (f4..f11)
-    // so 2nd/3rd-bounce E_ind flushes post-toggle E_loc cleanly without resetting global stationarySteps on orbits.
+    // Card F1: on a discrete local-light toggle (stepBurstSteps=14), cap the window to 4 (f0..f1, alpha=1.0
+    // against wave-2/4 multi-bounce) -> 8 (f2..f13) without resetting stationarySteps on smooth orbits.
     let windowCap = 0;
     const steadyWindowCap = queueFix ? 20 : 32;
     if (activeStepBurst) {
-      windowCap = this.stepBurstSteps >= 8 ? GI_SURFACE_CACHE_K_STILL : GI_SURFACE_CACHE_SHORT_WINDOW;
+      windowCap = stepBurstRemaining >= 13 ? GI_SURFACE_CACHE_K_STILL : GI_SURFACE_CACHE_SHORT_WINDOW;
     } else if (windowEnabled && queueFix && settledStillSteps < GI_SURFACE_CACHE_RAMP_END_STEPS) {
       windowCap = settledStillSteps < GI_SURFACE_CACHE_RAMP_START_STEPS
         ? GI_SURFACE_CACHE_SHORT_WINDOW
@@ -972,7 +1008,8 @@ export class GiSurfaceCache extends GiGpuOwner {
       (queueFix && settledStillSteps >= 160 ? GI_SURFACE_CACHE_VOID_HOLD_BIT : 0) |
       (this.sunEpochBurstSteps > 0 ? GI_SURFACE_CACHE_SUN_EPOCH_BIT : 0) |
       (dynamicSceneActive ? GI_SURFACE_CACHE_DYNAMIC_SCENE_BIT : 0) |
-      (zeroLocalLights ? GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT : 0)) >>> 0;
+      (zeroLocalLights ? GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT : 0) |
+      (stepBurstClearDebt ? GI_SURFACE_CACHE_STEP_CLEAR_DEBT_BIT : 0)) >>> 0;
     // The first R2 (variance-guided shortening) was removed: an all-dark 4-ray set has zero variance and tripped the
     // test far more often than a set with a bright hit, biasing E_ind low (floor -15 % at 1,200 frames).
     // Card F SHaRC 2.0 replaces it with a strictly symmetric variance-normalized 2-frame same-sign hysteresis test.
@@ -1182,11 +1219,24 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.dispatchWorkgroupsIndirect(this.counters, 80);
     }
 
-    pass.setPipeline(update.updateTrace);
     pass.setBindGroup(0, worldTraceGroup);
     pass.setBindGroup(1, this.cacheGroup1);
     pass.setBindGroup(2, envGroup);
     pass.setBindGroup(3, g3Update);
+    // Card F1 event-driven full-room refresh on discrete light steps ONLY (0 steady-state/orbit cost, 0 B extra VRAM):
+    // f0: refresh 100% of resetLocal cells before bounce rays, then f0..f2 run race-free double-buffered 2-ray bounce
+    // waves over all dirty/clamped cells before normal 8k updateTrace+apply propagates the next bounce on priority cells.
+    if (runStepBurstLocal && !zeroLocalLights) {
+      pass.setPipeline(update.stepBurstLocal);
+      pass.dispatchWorkgroups(STEP_BURST_GROUPS);
+    }
+    if (runStepBurstBounce) {
+      pass.setPipeline(update.stepBurstBounceTrace);
+      pass.dispatchWorkgroups(STEP_BURST_GROUPS);
+      pass.setPipeline(update.stepBurstBounceCommit);
+      pass.dispatchWorkgroups(STEP_BURST_GROUPS);
+    }
+    pass.setPipeline(update.updateTrace);
     pass.dispatchWorkgroupsIndirect(this.counters, 96);
 
     pass.setPipeline(update.apply);

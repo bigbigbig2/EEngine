@@ -3,9 +3,12 @@ import {
   GI_WORLD_LOCAL_FLAG_DYNAMIC,
   GI_WORLD_LOCAL_FLAG_HAS_MIP0,
   GI_WORLD_LOCAL_FLAG_THIN,
+  GI_WORLD_LOCAL_INST_AABB_WORDS,
   GI_WORLD_LOCAL_INST_DATA_BASE,
   GI_WORLD_LOCAL_INST_HEADER_BASE,
   GI_WORLD_LOCAL_INST_MAX,
+  GI_WORLD_LOCAL_INST_PAYLOAD_BASE,
+  GI_WORLD_LOCAL_INST_PAYLOAD_WORDS,
   GI_WORLD_LOCAL_INST_WORDS,
   GI_WORLD_SDF_ATLAS_DEPTH,
   GI_WORLD_SDF_ATLAS_GRID,
@@ -546,10 +549,15 @@ fn gi_world_trace_asset_mip0_sample(local: vec3f, indexBase: u32, pageBase: u32,
   return vec4f(dist, gx, gy, gz);
 }
 
-/** Card F5: 2-stage non-nested OBB filter -> mip0 Mesh SDF refinement for 0-frame dynamic occluders
- * (shutter / moving box) and near-field < 10 cm thin static geometry.
- * Separating the OBB scan from the mip0 march eliminates the triple-nested CFG (for/for/while) that
- * otherwise inflates DXC/Tint compile time by ~10x and VGPR pressure across GI/SSSR trace callers. */
+fn gi_world_ordered_u32_to_float(u: u32) -> f32 {
+  let mask = select(0x80000000u, 0xffffffffu, (u & 0x80000000u) == 0u);
+  return bitcast<f32>(u ^ mask);
+}
+
+/** Card F5: 2-stage non-nested OBB filter -> single-candidate mip0 Mesh SDF refinement for 0-frame
+ * dynamic occluders (shutter / moving box) and near-field < 10 cm thin static geometry.
+ * Global union AABB early-out + single nearest mip0 candidate + deferred normal matrix reload keep
+ * Plane-2 Roofline-tight and prevent DXC 2x loop unroll ISA/VGPR inflation across GI/SSSR callers. */
 fn gi_world_trace_local_instances(
   origin: vec3f,
   direction: vec3f,
@@ -572,36 +580,72 @@ fn gi_world_trace_local_instances(
     select(0.0, 1.0 / direction.y, hasY),
     select(0.0, 1.0 / direction.z, hasZ)
   );
+  // Global union AABB early-out (0 loop iterations for rays missing all Plane-2 instances).
+  let uMin = vec3f(
+    gi_world_ordered_u32_to_float(gi_world_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 4}u]),
+    gi_world_ordered_u32_to_float(gi_world_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 5}u]),
+    gi_world_ordered_u32_to_float(gi_world_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 6}u])
+  );
+  let uMax = vec3f(
+    gi_world_ordered_u32_to_float(gi_world_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 7}u]),
+    gi_world_ordered_u32_to_float(gi_world_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 8}u]),
+    gi_world_ordered_u32_to_float(gi_world_fine_table[${GI_WORLD_LOCAL_INST_HEADER_BASE + 9}u])
+  );
+  var uEnter = 0.0;
+  var uExit = tMax;
+  if hasX {
+    let tx0 = (uMin.x - origin.x) * invDirW.x;
+    let tx1 = (uMax.x - origin.x) * invDirW.x;
+    uEnter = max(uEnter, min(tx0, tx1));
+    uExit = min(uExit, max(tx0, tx1));
+  } else if origin.x < uMin.x || origin.x > uMax.x {
+    return best;
+  }
+  if hasY {
+    let ty0 = (uMin.y - origin.y) * invDirW.y;
+    let ty1 = (uMax.y - origin.y) * invDirW.y;
+    uEnter = max(uEnter, min(ty0, ty1));
+    uExit = min(uExit, max(ty0, ty1));
+  } else if origin.y < uMin.y || origin.y > uMax.y {
+    return best;
+  }
+  if hasZ {
+    let tz0 = (uMin.z - origin.z) * invDirW.z;
+    let tz1 = (uMax.z - origin.z) * invDirW.z;
+    uEnter = max(uEnter, min(tz0, tz1));
+    uExit = min(uExit, max(tz0, tz1));
+  } else if origin.z < uMin.z || origin.z > uMax.z {
+    return best;
+  }
+  if uEnter > uExit {
+    return best;
+  }
+
   var tBest = tMax;
   var bestNObj = vec3f(0.0, 1.0, 0.0);
-  var bestR0 = vec3f(1.0, 0.0, 0.0);
-  var bestR1 = vec3f(0.0, 1.0, 0.0);
-  var bestR2 = vec3f(0.0, 0.0, 1.0);
+  var bestPayBase = 0xffffffffu;
 
-  // Stage 1 (flat loop, zero blob reads): resolve exact OBB hits and record up to 2 nearest mip0 OBB candidates.
-  var cand0Base = 0xffffffffu;
-  var cand0Enter = 1.0e30;
-  var cand0Exit = 0.0;
-  var cand0FaceN = vec3f(0.0, 1.0, 0.0);
-  var cand1Base = 0xffffffffu;
-  var cand1Enter = 1.0e30;
-  var cand1Exit = 0.0;
-  var cand1FaceN = vec3f(0.0, 1.0, 0.0);
+  // Stage 1 (SoA 32 B AABB scan -> cold 96 B OBB payload only on AABB hit; 4x denser L1 cache lines):
+  var candIdx = 0xffffffffu;
+  var candEnter = 1.0e30;
+  var candExit = 0.0;
+  var candFaceN = vec3f(0.0, 1.0, 0.0);
 
   for (var idx = 0u; idx < localCount; idx++) {
-    let base = ${GI_WORLD_LOCAL_INST_DATA_BASE}u + idx * ${GI_WORLD_LOCAL_INST_WORDS}u;
-    if base + ${GI_WORLD_LOCAL_INST_WORDS}u > arrayLength(&gi_world_fine_table) {
+    let aabbBase = ${GI_WORLD_LOCAL_INST_DATA_BASE}u + idx * ${GI_WORLD_LOCAL_INST_AABB_WORDS}u;
+    let payBase = ${GI_WORLD_LOCAL_INST_PAYLOAD_BASE}u + idx * ${GI_WORLD_LOCAL_INST_PAYLOAD_WORDS}u;
+    if payBase + ${GI_WORLD_LOCAL_INST_PAYLOAD_WORDS}u > arrayLength(&gi_world_fine_table) {
       break;
     }
     let wMin = vec3f(
-      bitcast<f32>(gi_world_fine_table[base + 0u]),
-      bitcast<f32>(gi_world_fine_table[base + 1u]),
-      bitcast<f32>(gi_world_fine_table[base + 2u])
+      bitcast<f32>(gi_world_fine_table[aabbBase + 0u]),
+      bitcast<f32>(gi_world_fine_table[aabbBase + 1u]),
+      bitcast<f32>(gi_world_fine_table[aabbBase + 2u])
     );
     let wMax = vec3f(
-      bitcast<f32>(gi_world_fine_table[base + 4u]),
-      bitcast<f32>(gi_world_fine_table[base + 5u]),
-      bitcast<f32>(gi_world_fine_table[base + 6u])
+      bitcast<f32>(gi_world_fine_table[aabbBase + 4u]),
+      bitcast<f32>(gi_world_fine_table[aabbBase + 5u]),
+      bitcast<f32>(gi_world_fine_table[aabbBase + 6u])
     );
     var wEnter = 0.0;
     var wExit = tBest;
@@ -634,35 +678,35 @@ fn gi_world_trace_local_instances(
     }
 
     let r0 = vec4f(
-      bitcast<f32>(gi_world_fine_table[base + 8u]),
-      bitcast<f32>(gi_world_fine_table[base + 9u]),
-      bitcast<f32>(gi_world_fine_table[base + 10u]),
-      bitcast<f32>(gi_world_fine_table[base + 11u])
+      bitcast<f32>(gi_world_fine_table[payBase + 0u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 1u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 2u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 3u])
     );
     let r1 = vec4f(
-      bitcast<f32>(gi_world_fine_table[base + 12u]),
-      bitcast<f32>(gi_world_fine_table[base + 13u]),
-      bitcast<f32>(gi_world_fine_table[base + 14u]),
-      bitcast<f32>(gi_world_fine_table[base + 15u])
+      bitcast<f32>(gi_world_fine_table[payBase + 4u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 5u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 6u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 7u])
     );
     let r2 = vec4f(
-      bitcast<f32>(gi_world_fine_table[base + 16u]),
-      bitcast<f32>(gi_world_fine_table[base + 17u]),
-      bitcast<f32>(gi_world_fine_table[base + 18u]),
-      bitcast<f32>(gi_world_fine_table[base + 19u])
+      bitcast<f32>(gi_world_fine_table[payBase + 8u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 9u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 10u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 11u])
     );
     let oLoc = r0.xyz * origin.x + r1.xyz * origin.y + r2.xyz * origin.z + vec3f(r0.w, r1.w, r2.w);
     let dLoc = r0.xyz * direction.x + r1.xyz * direction.y + r2.xyz * direction.z;
 
     let lMin = vec3f(
-      bitcast<f32>(gi_world_fine_table[base + 20u]),
-      bitcast<f32>(gi_world_fine_table[base + 21u]),
-      bitcast<f32>(gi_world_fine_table[base + 22u])
+      bitcast<f32>(gi_world_fine_table[payBase + 12u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 13u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 14u])
     ) - vec3f(1.0e-4);
     let lMax = vec3f(
-      bitcast<f32>(gi_world_fine_table[base + 24u]),
-      bitcast<f32>(gi_world_fine_table[base + 25u]),
-      bitcast<f32>(gi_world_fine_table[base + 26u])
+      bitcast<f32>(gi_world_fine_table[payBase + 16u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 17u]),
+      bitcast<f32>(gi_world_fine_table[payBase + 18u])
     ) + vec3f(1.0e-4);
 
     var tEnter = 0.0;
@@ -711,28 +755,19 @@ fn gi_world_trace_local_instances(
       continue;
     }
 
-    let recFlags = gi_world_fine_table[base + 3u];
-    let mip0Index = gi_world_fine_table[base + 23u];
-    let mip0Page = gi_world_fine_table[base + 27u];
+    let recFlags = gi_world_fine_table[aabbBase + 3u];
+    let mip0Index = gi_world_fine_table[payBase + 15u];
+    let mip0Page = gi_world_fine_table[payBase + 19u];
     let hasMip0 = (recFlags & ${GI_WORLD_LOCAL_FLAG_HAS_MIP0}u) != 0u &&
       mip0Index != 0xffffffffu && mip0Page != 0xffffffffu &&
       mip0Index + 8u <= arrayLength(&gi_world_sdf_blob);
 
     if hasMip0 {
-      if tEnter < cand0Enter {
-        cand1Base = cand0Base;
-        cand1Enter = cand0Enter;
-        cand1Exit = cand0Exit;
-        cand1FaceN = cand0FaceN;
-        cand0Base = base;
-        cand0Enter = tEnter;
-        cand0Exit = tExit;
-        cand0FaceN = obbFaceN;
-      } else if tEnter < cand1Enter {
-        cand1Base = base;
-        cand1Enter = tEnter;
-        cand1Exit = tExit;
-        cand1FaceN = obbFaceN;
+      if tEnter < candEnter {
+        candIdx = idx;
+        candEnter = tEnter;
+        candExit = tExit;
+        candFaceN = obbFaceN;
       }
     } else if tEnter > 1.0e-3 * invSpeed && tEnter < tBest {
       let isDynamic = (recFlags & ${GI_WORLD_LOCAL_FLAG_DYNAMIC}u) != 0u;
@@ -744,56 +779,49 @@ fn gi_world_trace_local_instances(
       best.position = origin + direction * tEnter;
       best.standoff = 0.0;
       best.reserved3 = f32(select(${GI_WORLD_HIT_FLAGS.localThin}u, ${GI_WORLD_HIT_FLAGS.dynamic}u, isDynamic));
-      bestR0 = r0.xyz;
-      bestR1 = r1.xyz;
-      bestR2 = r2.xyz;
+      bestPayBase = payBase;
       bestNObj = obbFaceN;
     }
   }
 
-  // Stage 2 (non-nested mip0 refinement over at most 2 nearest intersected OBBs):
-  // Single flat step budget (16 steps/candidate) with zero outer instance loop nesting.
-  if cand0Base != 0xffffffffu && cand0Enter < tBest {
-    for (var ci = 0u; ci < 2u; ci++) {
-      let base = select(cand1Base, cand0Base, ci == 0u);
-      let tEnter = select(cand1Enter, cand0Enter, ci == 0u);
-      let tExit = min(select(cand1Exit, cand0Exit, ci == 0u), tBest);
-      if base == 0xffffffffu || tEnter >= tBest || tEnter > tExit {
-        continue;
-      }
-      let recFlags = gi_world_fine_table[base + 3u];
-      let minScale = bitcast<f32>(gi_world_fine_table[base + 7u]);
+  // Stage 2 (single nearest mip0 candidate, zero outer loop -> eliminates DXC 2x unroll ISA bloat):
+  if candIdx != 0xffffffffu && candEnter < tBest {
+    let tExit = min(candExit, tBest);
+    if candEnter <= tExit {
+      let candAabbBase = ${GI_WORLD_LOCAL_INST_DATA_BASE}u + candIdx * ${GI_WORLD_LOCAL_INST_AABB_WORDS}u;
+      let candPayBase = ${GI_WORLD_LOCAL_INST_PAYLOAD_BASE}u + candIdx * ${GI_WORLD_LOCAL_INST_PAYLOAD_WORDS}u;
+      let recFlags = gi_world_fine_table[candAabbBase + 3u];
+      let minScale = bitcast<f32>(gi_world_fine_table[candAabbBase + 7u]);
       let r0 = vec4f(
-        bitcast<f32>(gi_world_fine_table[base + 8u]),
-        bitcast<f32>(gi_world_fine_table[base + 9u]),
-        bitcast<f32>(gi_world_fine_table[base + 10u]),
-        bitcast<f32>(gi_world_fine_table[base + 11u])
+        bitcast<f32>(gi_world_fine_table[candPayBase + 0u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 1u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 2u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 3u])
       );
       let r1 = vec4f(
-        bitcast<f32>(gi_world_fine_table[base + 12u]),
-        bitcast<f32>(gi_world_fine_table[base + 13u]),
-        bitcast<f32>(gi_world_fine_table[base + 14u]),
-        bitcast<f32>(gi_world_fine_table[base + 15u])
+        bitcast<f32>(gi_world_fine_table[candPayBase + 4u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 5u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 6u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 7u])
       );
       let r2 = vec4f(
-        bitcast<f32>(gi_world_fine_table[base + 16u]),
-        bitcast<f32>(gi_world_fine_table[base + 17u]),
-        bitcast<f32>(gi_world_fine_table[base + 18u]),
-        bitcast<f32>(gi_world_fine_table[base + 19u])
+        bitcast<f32>(gi_world_fine_table[candPayBase + 8u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 9u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 10u]),
+        bitcast<f32>(gi_world_fine_table[candPayBase + 11u])
       );
       let oLoc = r0.xyz * origin.x + r1.xyz * origin.y + r2.xyz * origin.z + vec3f(r0.w, r1.w, r2.w);
       let dLoc = r0.xyz * direction.x + r1.xyz * direction.y + r2.xyz * direction.z;
-      let mip0Index = gi_world_fine_table[base + 23u];
-      let mip0Page = gi_world_fine_table[base + 27u];
+      let mip0Index = gi_world_fine_table[candPayBase + 15u];
+      let mip0Page = gi_world_fine_table[candPayBase + 19u];
       let hObj = bitcast<f32>(gi_world_sdf_blob[mip0Index + 3u]);
       let dLocLen = max(length(dLoc), 1.0e-6);
       let localHitEpsObj = clamp(0.42 * hObj, 0.002 / max(minScale, 1e-4), 0.035 / max(minScale, 1e-4));
       let minStepObj = max(0.35 * hObj, 0.003 / max(minScale, 1e-4));
-      let obbFaceN = select(cand1FaceN, cand0FaceN, ci == 0u);
       let isDynamic = (recFlags & ${GI_WORLD_LOCAL_FLAG_DYNAMIC}u) != 0u;
       let hitFlagBits = f32(select(${GI_WORLD_HIT_FLAGS.localThin}u, ${GI_WORLD_HIT_FLAGS.dynamic}u, isDynamic));
-      var tCur = select(tEnter, max(tEnter, (0.65 * localHitEpsObj) / dLocLen), tEnter <= 1.0e-4);
-      for (var s = 0u; s < 16u; s++) {
+      var tCur = select(candEnter, max(candEnter, (0.65 * localHitEpsObj) / dLocLen), candEnter <= 1.0e-4);
+      for (var s = 0u; s < 8u; s++) {
         if tCur > tExit || tCur >= tBest {
           break;
         }
@@ -813,19 +841,32 @@ fn gi_world_trace_local_instances(
           best.position = origin + direction * tCur;
           best.standoff = max(dObj * minScale, 0.0);
           best.reserved3 = hitFlagBits;
-          bestR0 = r0.xyz;
-          bestR1 = r1.xyz;
-          bestR2 = r2.xyz;
+          bestPayBase = candPayBase;
           let gObj = sample.yzw;
-          bestNObj = select(obbFaceN, gObj, dot(gObj, gObj) > 1.0e-8);
+          bestNObj = select(candFaceN, gObj, dot(gObj, gObj) > 1.0e-8);
           break;
         }
         tCur += max(0.95 * dObj, 0.25 * localHitEpsObj) / dLocLen;
       }
     }
   }
-  if computeNormal && best.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-    let nW = vec3f(dot(bestR0, bestNObj), dot(bestR1, bestNObj), dot(bestR2, bestNObj));
+  if computeNormal && best.kind == ${GI_WORLD_TRACE_KIND.hit}u && bestPayBase != 0xffffffffu {
+    let br0 = vec3f(
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 0u]),
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 1u]),
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 2u])
+    );
+    let br1 = vec3f(
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 4u]),
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 5u]),
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 6u])
+    );
+    let br2 = vec3f(
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 8u]),
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 9u]),
+      bitcast<f32>(gi_world_fine_table[bestPayBase + 10u])
+    );
+    let nW = vec3f(dot(br0, bestNObj), dot(br1, bestNObj), dot(br2, bestNObj));
     let nLen = length(nW);
     best.normal = select(-direction * invSpeed, nW / nLen, nLen > 1.0e-8);
   }
@@ -1073,10 +1114,12 @@ fn gi_world_trace_impl(
     return bad;
   }
   let invSpeed = 1.0 / speed;
-  let localHit = gi_world_trace_local_instances(origin, direction, tMax, invSpeed, computeNormal);
-  let hasLocalHit = localHit.kind == ${GI_WORLD_TRACE_KIND.hit}u;
-  let sdfHit = gi_world_trace_sdf_only(origin, direction, select(tMax, localHit.t, hasLocalHit), fineMaxT, computeNormal);
-  if hasLocalHit && (sdfHit.kind != ${GI_WORLD_TRACE_KIND.hit}u || localHit.t <= sdfHit.t) {
+  // Trace static Plane-1 World SDF first so Plane-2 clamps its tMax to the nearest static wall
+  // (eliminates occluded OBB/mip0 work behind walls AND frees 12 live localHit VGPRs during SDF march).
+  let sdfHit = gi_world_trace_sdf_only(origin, direction, tMax, fineMaxT, computeNormal);
+  let localTMax = select(tMax, sdfHit.t, sdfHit.kind == ${GI_WORLD_TRACE_KIND.hit}u);
+  let localHit = gi_world_trace_local_instances(origin, direction, localTMax, invSpeed, computeNormal);
+  if localHit.kind == ${GI_WORLD_TRACE_KIND.hit}u && (sdfHit.kind != ${GI_WORLD_TRACE_KIND.hit}u || localHit.t <= sdfHit.t) {
     return localHit;
   }
   return sdfHit;
