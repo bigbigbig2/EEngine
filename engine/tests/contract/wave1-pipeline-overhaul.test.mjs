@@ -2,15 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import {
+  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW,
   OPAQUE_DEFERRED_FRAME_TAG_MASK,
   OPAQUE_DEFERRED_FRAME_TAG_SHIFT,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
-  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
   OPAQUE_DEFERRED_RT0_FORMAT,
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_FORMAT,
   DEFERRED_SURFACE_READ_NORMAL_WGSL
 } from "../../.test-dist/shaders/deferred_surface_read.js";
 import {
@@ -63,9 +62,8 @@ test("W1.2 + W2.4: Split Unified MRT reserves non-overlapping ReceivesShadow bit
   assert.equal(OPAQUE_DEFERRED_RT0_FORMAT, "rgba8unorm");
   assert.equal(OPAQUE_DEFERRED_RT1_FORMAT, "rgba8unorm");
   assert.equal(OPAQUE_DEFERRED_RT2_FORMAT, "rg32uint");
-  assert.equal(OPAQUE_DEFERRED_RT3_FORMAT, "rgba32uint");
+  assert.equal(OPAQUE_DEFERRED_CLOSURE_POOL_BINDING, 10);
   assert.equal(OPAQUE_DEFERRED_FAST_STRIDE_BYTES, 16);
-  assert.equal(OPAQUE_DEFERRED_EXT_STRIDE_BYTES, 16);
   assert.equal(OPAQUE_DEFERRED_FRAME_TAG_SHIFT, 25);
   assert.equal(OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW, 0x01000000);
   assert.equal(OPAQUE_DEFERRED_FRAME_TAG_MASK, 0x7f);

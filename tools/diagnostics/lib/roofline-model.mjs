@@ -488,6 +488,18 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("Geometry/2B TileClosurePreAlloc"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * 8, // rg32uint visibility + L1-cached instance/raster directory
+      writeBytes: Math.round((c.internalPixels / 64) * 32 * c.extClosureFraction), // 32 B/tile dual-bitmap POPC headers for active extended tiles
+      flops: c.internalPixels * 16,
+      texels: 0,
+      note: "8x8 tile dual-bitmap POPC pre-allocation for lock-free 16 B Extended-Sparse HW MRT"
+    })
+  },
+  {
     match: (k) => k.includes("NativeExecutionBins/") || k.includes("NativeRasterWorkPartitions/") || k.includes("NativeTemporalSeed/"),
     eval: (c) => ({
       activeElements: c.internalPixels,

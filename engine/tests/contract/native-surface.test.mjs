@@ -62,6 +62,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
     createBindGroupLayout: (descriptor) => descriptor,
     createPipelineLayout: (descriptor) => descriptor,
     createBindGroup: (descriptor) => descriptor,
+    createSampler: (descriptor) => descriptor,
     createComputePipelineAsync: async (descriptor) => descriptor,
     createRenderPipelineAsync: async (descriptor) => descriptor,
     createBuffer({ size, usage }) {

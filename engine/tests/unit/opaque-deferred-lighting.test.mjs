@@ -13,7 +13,7 @@ import {
   nativeSurfaceDescriptor,
 } from "../../.test-dist/shaders/native/native_surface.js";
 import {
-  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
+  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES,
   OPAQUE_DEFERRED_RT0_BINDING,
@@ -22,8 +22,6 @@ import {
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_BINDING,
   OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_BINDING,
-  OPAQUE_DEFERRED_RT3_FORMAT,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
@@ -37,15 +35,14 @@ function simpleLitProgram() {
   return lowerNativeMaterial(compileAppearanceGraph(graph.build()));
 }
 
-test("Split Unified MRT ABI: 16 B/px fast path + 16 B/px lazy extended RT3 + 8 B/px FP16 local direct", () => {
+test("Split Unified MRT ABI: 16 B/px core RT0..RT2 + 8x8 Sparse Closure Pool + 8 B/px FP16 local direct", () => {
   assert.equal(OPAQUE_DEFERRED_FAST_STRIDE_BYTES, 16);
-  assert.equal(OPAQUE_DEFERRED_EXT_STRIDE_BYTES, 16);
-  assert.equal(OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES, 32);
+  assert.equal(OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES, 16);
   assert.equal(OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES, 8);
   assert.equal(OPAQUE_DEFERRED_RT0_FORMAT, "rgba8unorm");
   assert.equal(OPAQUE_DEFERRED_RT1_FORMAT, "rgba8unorm");
   assert.equal(OPAQUE_DEFERRED_RT2_FORMAT, "rg32uint");
-  assert.equal(OPAQUE_DEFERRED_RT3_FORMAT, "rgba32uint");
+  assert.equal(OPAQUE_DEFERRED_CLOSURE_POOL_BINDING, 10);
 });
 
 test("Pass 1: slim Split MRT material bin removes all lighting/GI/IBL/SSSR/HDR bloat", () => {
@@ -75,17 +72,20 @@ test("Pass 1: slim Split MRT material bin removes all lighting/GI/IBL/SSSR/HDR b
     [OPAQUE_DEFERRED_RT0_BINDING, OPAQUE_DEFERRED_RT0_FORMAT],
     [OPAQUE_DEFERRED_RT1_BINDING, OPAQUE_DEFERRED_RT1_FORMAT],
     [OPAQUE_DEFERRED_RT2_BINDING, OPAQUE_DEFERRED_RT2_FORMAT],
-    [OPAQUE_DEFERRED_RT3_BINDING, OPAQUE_DEFERRED_RT3_FORMAT],
   ]) {
     assert.ok(
       g0.some((e) => e.binding === binding && e.storageTexture?.format === format),
       `Pass 1 Group 0 must bind Split MRT binding ${binding} (${format})`
     );
   }
+  assert.ok(
+    g0.some((e) => e.binding === OPAQUE_DEFERRED_CLOSURE_POOL_BINDING && e.buffer?.type === "storage"),
+    "Pass 1 Group 0 must bind Sparse Tile Closure Pool storage buffer at binding 10"
+  );
   assert.ok(!g0.some((e) => e.binding === 7), "Pass 1 must not bind HDR storage texture");
   assert.ok(!g0.some((e) => e.binding === 15), "Pass 1 must not bind retired SSSR receivers");
   const g0StorageTexCount = g0.filter((e) => e.storageTexture !== undefined).length;
-  assert.equal(g0StorageTexCount, 4, "Pass 1 uses exactly 4 storage textures (<= WebGPU Core limit)");
+  assert.equal(g0StorageTexCount, 3, "Pass 1 uses strictly 3 storage textures (RT0..RT2, full-screen RT3 retired)");
 
   assert.deepEqual(
     g1.map((e) => e.binding).sort((a, b) => a - b),

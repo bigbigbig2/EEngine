@@ -78,6 +78,6 @@ verifies:
 | 首个完整材质完成时间 | 28.0 s | **24.68 s** | **-11.9%** |
 | 首次提交 → 首个完整材质：`rAF > 50 ms` / p95 / max | — / — / 116 ms | **4 次 / 14.1 ms / 104.1 ms** | `syncPipelineCreations = 0` |
 
-**诚实差距与下一步归属（Card G）：** 尽管材质管线总数（`-62%`）、WGSL 体积（`-50.3%`）与编译总和（`-42.2%`）显著下降且主线程同步编译已彻底清零，但总编译窗口 `20.15 s`（及 `firstFullMaterialCompletedAtMs = 24.68 s`）距离终局 `<= 4.0 s` 仍有明显差距。相关性分析显示瓶颈未转移：编译耗时与展开后内联体积（`inlinedBytes r = 0.88`，对数斜率 `1.74`）、内联纹理采样数（`r = 0.86`）及 `virtual_texture`（`r = 0.86`）强相关，原因在于现役 `GpuNativeMaterialScene.ts` 仍对 19 个 `!usesVt` / 变体材质各自生成完整计算着色器核。该瓶颈按 [重构计划 V2](../design/eengine-endgame-refactoring-plan-v2.md) 正式挂账至 **Card G**（解除 `!usesVt` 封锁落地零 `switch` `Uber-VT-Pure` + 拆出 `MicroVisAttrInterpolate` 微三角前端），届时再行 Fresh-Profile 复测验证 `<= 4.0 s`。
+**诚实差距与 Card G 落地状态：** 尽管 Card D 使材质管线总数（`-62%`）、WGSL 体积（`-50.3%`）与编译总和（`-42.2%`）显著下降且主线程同步编译已彻底清零，但总编译窗口 `20.15 s` 仍受限于 19 个 `!usesVt` 独立材质核。**Card G 已解除 `GpuNativeMaterialScene.ts` 的 `!usesVt` 封锁**，落地零 `switch` `Uber-VT-Pure` 单一 `Fast HW MRT` 归并（`card-g-surface-closure-vt` 实证 `60` 个纯 VT 材质 100% 归并）与仅针对 VT 微三角核启用的 `MicroVisAttrInterpolate` 前端解耦（避免非 VT 场景 20 次空 `ExecuteIndirect` 税）。完整 Bistro 场景随 V5 资产重烘后的 Fresh-Profile 冷起 `<= 4.0 s` 复测登记归 **J**。
 
 

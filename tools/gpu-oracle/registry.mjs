@@ -118,6 +118,22 @@ const entries = [
     description: "Card F real-GPU T0/A-B oracle: F1 SHaRC 2.0 dual-window light-toggle & orbit, F2-F4 moving PointLight Local VSM pages/seams/low-poly terminator, F5 dynamic shutter & <10cm thin OBB/mip0 0-frame trace, and F6 dark-pillar 1-2px silhouette upsample.",
   }),
   Object.freeze({
+    name: "card-g-surface-closure-vt",
+    file: "engine/tests/oracle/card-g-surface-closure-vt-gpu.mjs",
+    entry: "runCardGSurfaceClosureVtGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["timestamp-query", "texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "tools/diagnostics/detectors/"
+    ],
+    timeoutMs: 240000,
+    description: "Card G real-GPU oracle: G.1 Uber-VT-Pure zero-switch merge, G.3 8x8 Dual-Bitmap POPC Sparse Closure Pool & zero-RT3 weather audit, G.4a coplanar winner Early-Z guard, G.5 Sparse N=3 SW-OMM GPU bit-exact parity, and G.6b FusedMicroNtcGuidedBc7Bc5CS 24-page single-kernel GPU transcode + hardware BC7/BC5 decode FLIP/PSNR & <= 2 MiB ring."
+  }),
+  Object.freeze({
     name: "t3-closed-cavity-furnace",
     file: "engine/tests/oracle/t3-closed-cavity-furnace-gpu.mjs",
     entry: "runT3ClosedCavityFurnaceGpu",

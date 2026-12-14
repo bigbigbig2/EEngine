@@ -162,7 +162,9 @@ function createNativeSurfaceTimestampInterceptor(device, maxPairs = 64) {
   let nextSlot = 0;
   const origCreate = device.createCommandEncoder.bind(device);
   const isTargetPass = (label) =>
-    typeof label === "string" && label.startsWith("NativeSurface/native winner shading");
+    typeof label === "string" &&
+    (label.startsWith("NativeSurface/native winner shading") ||
+      label.startsWith("NativeSurface/MicroVisAttr + native winner shading"));
 
   device.createCommandEncoder = (desc) => {
     const enc = origCreate(desc);
@@ -388,7 +390,7 @@ export async function runSurfaceWeatherW7GpuOracle() {
   renderer.render_debug_view = RenderDebugView.Roughness;
   // Wait for D3 async debugView PSO compilation to settle before capturing dry diagnostic baselines.
   await pumpFrames(renderer, view, scene, 2, 1 / 60);
-  await new Promise((r) => setTimeout(r, 250));
+  await getViewState(renderer, view)?.surface?.waitForPendingDeferredPipelines?.();
   await pumpFrames(renderer, view, scene, 3, 1 / 60);
   const dryRoughFrame = await readTargetRgba8(device, targetTex);
 
@@ -447,7 +449,12 @@ export async function runSurfaceWeatherW7GpuOracle() {
     indoorWetAlbedoDiff < 0.005,
     `Indoor floor leaked wetness albedo delta=${indoorWetAlbedoDiff} (dryIn=${dryInAlb.luma.toFixed(4)}, wetIn=${wetInAlb.luma.toFixed(4)}, dryOut=${dryOutAlb.luma.toFixed(4)}, wetOut=${wetOutAlb.luma.toFixed(4)}, redraws=${state?.precipitationOcclusion?.redrawCount ?? -1}, bytes=${state?.precipitationOcclusion?.allocatedBytes ?? -1})`
   );
-  assert.ok(exemptWetAlbedoDiff < 0.005, `Exempt weatherResponse=false slab leaked wetness delta=${exemptWetAlbedoDiff}`);
+  const dryExAlb = samplePatch(dryAlbedoFrame, probeExempt.px, probeExempt.py, 10);
+  const wetExAlb = samplePatch(wetAlbedoFrame, probeExempt.px, probeExempt.py, 10);
+  assert.ok(
+    exemptWetAlbedoDiff < 0.005,
+    `Exempt weatherResponse=false slab leaked wetness delta=${exemptWetAlbedoDiff} (dryEx=${dryExAlb.luma.toFixed(4)}, wetEx=${wetExAlb.luma.toFixed(4)}, dryIn=${dryInAlb.luma.toFixed(4)}, wetIn=${wetInAlb.luma.toFixed(4)}, dryOut=${dryOutAlb.luma.toFixed(4)}, wetOut=${wetOutAlb.luma.toFixed(4)})`
+  );
 
   // 1B: Roughness drop outdoors (0.88 -> < 0.16), unchanged indoors & on exempt slab
   const dryOutRough = samplePatch(dryRoughFrame, probeOutdoorPuddle.px, probeOutdoorPuddle.py, 12).r;
@@ -740,23 +747,29 @@ export async function runSurfaceWeatherW7GpuOracle() {
   }
 
   // =========================================================================
-  // 5. V2-W1 RT1 SNOW GLINT [0,1] & RT3.y WET FOLIAGE SUBSURFACE_POWER ROUNDTRIP
+  // 5. CARD G.3 ZERO-RT3 WEATHER & SPARSE CLOSURE POOL SLAB 1/2 CODEC PARITY
   // =========================================================================
   {
-    const { DEFERRED_OCT_CODEC_WGSL, DEFERRED_UNPACK_WGSL } = await import(
+    const { DEFERRED_CODEC_WGSL, DEFERRED_UNPACK_WGSL } = await import(
       "../../.test-dist/shaders/deferred_surface_read.js"
     );
+    const { SPARSE_CLOSURE_POOL_CODEC_WGSL } = await import(
+      "../../.test-dist/gpu/SparseTileClosurePoolAbi.js"
+    );
+    const poolAudit = state?.surface?.deferredClosurePoolAuditInfo;
+    assert.equal(poolAudit?.fullScreenRt3Bytes, 0, "Card G.3: fullScreenRt3Bytes must be strictly 0");
     const checkMod = device.createShaderModule({
       code: /* wgsl */ `
-${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_CODEC_WGSL}
 @group(0) @binding(0) var<storage, read_write> out_check: array<f32>;
 @compute @workgroup_size(1) fn main() {
-  // Pack wet foliage: has_coat && has_translucency with coat normal & subsurfacePower = 24.0
+  // Pack wet foliage Slab 1 coat normal (oct8x2) & Slab 2 subsurfacePower = 24.0
   let cn = normalize(vec3f(0.18, 0.94, -0.29));
-  let sub_power_norm = clamp((24.0 - 0.5) / 63.5, 0.0, 1.0);
-  let rt3_y = deferred_pack_oct12_subpower(cn, sub_power_norm);
-  let unpacked_cn = deferred_unpack_oct12_normal(rt3_y);
-  let unpacked_sp = deferred_unpack_oct12_subpower(rt3_y);
+  let coat_oct = deferred_pack_oct8(cn);
+  let unpacked_cn = deferred_unpack_oct8(coat_oct);
+  let sub_pow_u8 = u32(round(clamp((24.0 - 0.5) * (1.0 / 63.5), 0.0, 1.0) * 255.0)) & 255u;
+  let unpacked_sp = 0.5 + f32(sub_pow_u8) * (63.5 / 255.0);
   out_check[0] = dot(cn, unpacked_cn);
   out_check[1] = unpacked_sp;
 }
@@ -793,13 +806,17 @@ ${DEFERRED_OCT_CODEC_WGSL}
     readBuf.unmap();
     outBuf.destroy();
     readBuf.destroy();
-    assert.ok(vals[0] > 0.999, `V2-W1 RT3.y oct12 coat normal dot=${vals[0]} too low`);
+    assert.ok(vals[0] > 0.998, `Card G.3 Slab 1 oct8x2 coat normal dot=${vals[0]} too low`);
     assert.ok(
       Math.abs(vals[1] - 24.0) < 0.5,
-      `V2-W1 RT3.y wet foliage subsurfacePower roundtrip mismatch: got ${vals[1]} vs 24.0`
+      `Card G.3 Slab 2 wet foliage subsurfacePower roundtrip mismatch: got ${vals[1]} vs 24.0`
     );
-    assert.ok(DEFERRED_UNPACK_WGSL.includes("deferred_unpack_oct12_subpower"));
-    report.v2w1Rt3WetFoliageParity = { coatNormalDot: vals[0], subsurfacePower: vals[1] };
+    assert.ok(DEFERRED_UNPACK_WGSL.includes("closure_pool_load_slab1"));
+    report.cardG3SparseClosurePoolParity = {
+      fullScreenRt3Bytes: poolAudit.fullScreenRt3Bytes,
+      coatNormalDot: round4(vals[0]),
+      subsurfacePower: round4(vals[1])
+    };
   }
 
   // =========================================================================

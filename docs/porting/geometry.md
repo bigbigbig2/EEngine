@@ -7,6 +7,8 @@ verifies:
     - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
     - engine/tools/publish-web-geometry-cooker.mjs
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
+    - engine/src/geometry/ProvokingMeshlet8Bit.ts
+    - engine/src/geometry/SparseOpacityMicromap.ts
 ---
 # Geometry
 
@@ -77,16 +79,16 @@ S6 changes only production ownership and entry topology; it does not replace or 
 
 ## GEO-MESHOPT · meshoptimizer Cooker
 
-- Local owner/source: `engine/src/assets/GeometryAssetPackage.ts`、`engine/src/geometry/GeometryCooker.ts` 与 `meshoptimizer@1.0.0`。
+- Local owner/source: `engine/src/assets/GeometryAssetPackage.ts`、`engine/src/geometry/GeometryCooker.ts`、`engine/src/geometry/ProvokingMeshlet8Bit.ts` 与 `meshoptimizer@1.0.0`。
 - Upstream: <https://github.com/zeux/meshoptimizer>
 - Revision: tag `v1.0`, commit `73583c335e541c139821d0de2bf5f12960a04941`；npm integrity `sha512-xsmHsLUFiImOMBwFUqXLqYniaA5rJPZYhgJvyuBsk3cfMWJi8S3BPLkvU2KvYciAV3dwrON20GiiwQJ9eTO/uA==`。
-- Upstream source: `meshopt_clusterizer.js`、`meshopt_clusterizer.d.ts`、`meshopt_clusterizer.test.js`。
+- Upstream source: `meshopt_clusterizer.js`、`meshopt_clusterizer.d.ts`、`meshopt_clusterizer.test.js`、`src/indexgenerator.cpp::meshopt_generateProvokingIndexBuffer`（MIT，Card G.4d）。
 - License: MIT；包内 `LICENSE.md` 和源码 notice 必须保留。
-- Adoption: direct dependency。
-- Retained invariants: triangle-list 输入、Meshlet vertex/triangle limits、local/global index、winding、sphere/cone bounds；material/alpha/double-sided 不跨 Meshlet。
-- engine/WebGPU differences: Cooker 只提取精确 range 并写 Runtime Package V2，不序列化 WASM heap/上游 struct；默认 `static-pbr-compact-v2` 的 position/normal/tangent/UV/color pack 与共享 WGSL decode 是 EEngine 独立 ABI，meshoptimizer 仍只负责 meshlet/simplification；position quantization error 被扩入 meshlet/cluster bounds。超过 512 triangles 的 hierarchy node 使用保守 sphere 并关闭 cone。
+- Adoption: direct dependency + traceable local port（`ProvokingMeshlet8Bit.ts` 忠实移植循环保向三轮换首顶点分配与 `0..127` `local_primitive` 8-bit 槽编码）。
+- Retained invariants: triangle-list 输入、Meshlet vertex/triangle limits、local/global index、winding、sphere/cone bounds；material/alpha/double-sided 不跨 Meshlet；首顶点槽位 `<= 256` 100% 精确无损还原 `local_primitive` 且保持原始三角形绕序与零非标 WebGPU 扩展依赖。
+- engine/WebGPU differences: Cooker 只提取精确 range 并写 Runtime Package V2，不序列化 WASM heap/上游 struct；默认 `static-pbr-compact-v2` 的 position/normal/tangent/UV/color pack 与共享 WGSL decode 是 EEngine 独立 ABI，meshoptimizer 仍只负责 meshlet/simplification；position quantization error 被扩入 meshlet/cluster bounds。超过 512 triangles 的 hierarchy node 使用保守 sphere 并关闭 cone。Card G.4d 将 `(hw_idx << 8u) | slot8` 经 `@interpolate(flat, first)` 恢复 `local_primitive`（省 60%+ VS 调用，见 `engine/tests/unit/card-g-surface-closure-vt.test.mjs`）。
 - Fallback/lifecycle: 非有限 bounds 回退到保守 AABB sphere；版本、integrity 或 license 改变必须更新 recipe identity。
-- Local validation: package reopen/determinism、compact/fallback byte comparison、position/normal/UV 数值 oracle、conservative bounds、真实 Chrome Visibility/Shadow/Material consumer 和上游 clusterizer regression。
+- Local validation: package reopen/determinism、compact/fallback byte comparison、position/normal/UV 数值 oracle、conservative bounds、真实 Chrome Visibility/Shadow/Material consumer、上游 clusterizer regression 与 `verifyProvokingMeshlet8Bit`（`card-g-surface-closure-vt.test.mjs`）。
 
 ## GEO-HIERARCHY · Bevy Meshlet hierarchy/SSE
 

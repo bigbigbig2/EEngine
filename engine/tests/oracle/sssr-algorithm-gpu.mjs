@@ -9,13 +9,21 @@ import {
   SSSR_WORK_SURFACE_BYTES
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 import {
+  CLOSURE_PIXEL_FLAG_COAT,
+  CLOSURE_TILE_FLAG_COAT,
+  planSparseTileClosurePool,
+  SPARSE_CLOSURE_POOL_META_WORDS,
+  SPARSE_CLOSURE_SLAB_WORDS,
+  SPARSE_CLOSURE_TILE_HEADER_WORDS,
+  sparseClosurePoolMetaWords
+} from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
+import {
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_VALID,
   OPAQUE_DEFERRED_FRAME_TAG_MASK,
   OPAQUE_DEFERRED_FRAME_TAG_SHIFT,
   OPAQUE_DEFERRED_RT1_FORMAT,
-  OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_FORMAT
+  OPAQUE_DEFERRED_RT2_FORMAT
 } from "../../.test-dist/shaders/deferred_surface_read.js";
 import {
   NATIVE_TEMPORAL_IDENTITY_FORMAT,
@@ -207,37 +215,72 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const pixels = width * height;
     const rt1Data = new Uint8Array(pixels * 4);
     const rt2Data = new Uint32Array(pixels * 2);
-    const rt3Data = new Uint32Array(pixels * 4);
+    const poolPlan = planSparseTileClosurePool(width, height, true, false);
+    const poolWords = new Uint32Array(poolPlan.totalBytes / 4);
+    poolWords.set(sparseClosurePoolMetaWords(poolPlan), 0);
+    let slab1Cursor = 0;
     const depthF32 = new Float32Array(pixels);
     const idData = new Uint32Array(pixels);
     const prevIdData = new Uint32Array(pixels);
     const seedData = new Uint32Array(pixels * 2);
 
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const i = y * width + x;
-        const r = roughnessFn(x, y);
-        const n = normalFn(x, y);
-        const coat = coatFn ? coatFn(x, y) : null;
-        rt1Data.set([128, 128, 128, Math.max(0, Math.min(255, Math.round(r * 255)))], i * 4);
-        rt2Data.set([packOct16Snorm(n[0], n[1], n[2]), packRt2Flags(frameIndex, n, { coat: !!coat })], i * 2);
-        if (coat) {
-          const cn = coat.normal ?? n;
-          rt3Data.set([0, packOct16Snorm(cn[0], cn[1], cn[2]), 0, packUnorm8x4(coat.factor, coat.roughness, 0, 0)], i * 4);
+    for (let ty = 0; ty < poolPlan.tilesY; ty++) {
+      for (let tx = 0; tx < poolPlan.tilesX; tx++) {
+        let m1Lo = 0;
+        let m1Hi = 0;
+        const tileSlabs = [];
+        for (let ly = 0; ly < 8; ly++) {
+          const y = ty * 8 + ly;
+          if (y >= height) continue;
+          for (let lx = 0; lx < 8; lx++) {
+            const x = tx * 8 + lx;
+            if (x >= width) continue;
+            const i = y * width + x;
+            const r = roughnessFn(x, y);
+            const n = normalFn(x, y);
+            const coat = coatFn ? coatFn(x, y) : null;
+            rt1Data.set([128, 128, 128, Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, r)) * 255)))], i * 4);
+            rt2Data.set([packOct16Snorm(n[0], n[1], n[2]), packRt2Flags(frameIndex, n, { coat: !!coat })], i * 2);
+            if (coat) {
+              const bit = (ly << 3) | lx;
+              if (bit < 32) m1Lo = (m1Lo | (1 << bit)) >>> 0;
+              else m1Hi = (m1Hi | (1 << (bit - 32))) >>> 0;
+              const cn = coat.normal ?? n;
+              const w1 = packUnorm8x4(coat.factor, Math.sqrt(Math.max(0, coat.roughness)), 1, 1 / 3);
+              const w2 = ((packOct8(cn[0], cn[1], cn[2]) & 0xffff) | (CLOSURE_PIXEL_FLAG_COAT << 24)) >>> 0;
+              tileSlabs.push([0, w1, w2, 0xffff]);
+            }
+            depthF32[i] = depthFn(x, y);
+            idData[i] = idFn(x, y);
+            prevIdData[i] = (prevIdFn ?? idFn)(x, y);
+            const linearDepth = 4 * (1 - depthF32[i]);
+            const packedSeed = packTemporalSeedCpu(0, 0, linearDepth);
+            seedData[i * 2] = packedSeed[0];
+            seedData[i * 2 + 1] = packedSeed[1];
+          }
         }
-        depthF32[i] = depthFn(x, y);
-        idData[i] = idFn(x, y);
-        prevIdData[i] = (prevIdFn ?? idFn)(x, y);
-        const linearDepth = 4 * (1 - depthF32[i]);
-        const packedSeed = packTemporalSeedCpu(0, 0, linearDepth);
-        seedData[i * 2] = packedSeed[0];
-        seedData[i * 2 + 1] = packedSeed[1];
+        if (tileSlabs.length > 0 && slab1Cursor + tileSlabs.length <= poolPlan.slab1Cap) {
+          const tileIdx = ty * poolPlan.tilesX + tx;
+          const h = SPARSE_CLOSURE_POOL_META_WORDS + tileIdx * SPARSE_CLOSURE_TILE_HEADER_WORDS;
+          poolWords[h] = m1Lo >>> 0;
+          poolWords[h + 1] = m1Hi >>> 0;
+          poolWords[h + 2] = slab1Cursor >>> 0;
+          poolWords[h + 3] = CLOSURE_TILE_FLAG_COAT;
+          for (const s of tileSlabs) {
+            const wAt = poolPlan.slab1WordBase + slab1Cursor * SPARSE_CLOSURE_SLAB_WORDS;
+            poolWords[wAt] = s[0];
+            poolWords[wAt + 1] = s[1];
+            poolWords[wAt + 2] = s[2];
+            poolWords[wAt + 3] = s[3];
+            slab1Cursor++;
+          }
+        }
       }
     }
 
     const gbufRt1 = makeTexture("oracle/rt1", width, height, OPAQUE_DEFERRED_RT1_FORMAT);
     const gbufRt2 = makeTexture("oracle/rt2", width, height, OPAQUE_DEFERRED_RT2_FORMAT);
-    const gbufRt3 = makeTexture("oracle/rt3", width, height, OPAQUE_DEFERRED_RT3_FORMAT);
+    const gbufClosurePool = makeBuffer("oracle/closure-pool", poolPlan.totalBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, poolWords);
     const depth = makeTexture("oracle/depth", width, height, "depth32float", 1, GPUTextureUsage.RENDER_ATTACHMENT);
     const depthUpload = makeTexture("oracle/depth-src", width, height, "r32float");
     const identity = makeTexture("oracle/id", width, height, NATIVE_TEMPORAL_IDENTITY_FORMAT);
@@ -246,7 +289,6 @@ export async function runSssrAlgorithmGpuOracle(device) {
 
     device.queue.writeTexture({ texture: gbufRt1 }, rt1Data, { bytesPerRow: width * 4 }, [width, height]);
     device.queue.writeTexture({ texture: gbufRt2 }, rt2Data, { bytesPerRow: width * 8 }, [width, height]);
-    device.queue.writeTexture({ texture: gbufRt3 }, rt3Data, { bytesPerRow: width * 16 }, [width, height]);
     device.queue.writeTexture({ texture: depthUpload }, depthF32, { bytesPerRow: width * 4 }, [width, height]);
     device.queue.writeTexture({ texture: identity }, idData, { bytesPerRow: width * 4 }, [width, height]);
     device.queue.writeTexture({ texture: previousIdentity }, prevIdData, { bytesPerRow: width * 4 }, [width, height]);
@@ -340,7 +382,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
       height,
       gbufRt1,
       gbufRt2,
-      gbufRt3,
+      gbufClosurePool,
       gbufFrameIndex: frameIndex,
       depth,
       nearestDepth,

@@ -62,6 +62,22 @@ verifies:
 | `sw_raster_64` `wg_dirty_mask` / ContactAO 6×6 LDS / TAA `pack4x8unorm` | `+0.225` / `+0.036–0.090` / `+0.065–0.240 ms` | — |
 | Spec A `128w`、Pass 2A 循环 `energyCompensation`、内联深层 BVH | `+0.21` / `+0.785` / `+0.51 ms` | — |
 | `512 MiB` VT 池 | 4 GB 设备换页 | — |
+| 非 VT 大三角扩展材质强踢 `8-chunk MicroVisAttr + Ext-Via-Vis`（Card G 方案 2 否决） | RTX 2060S `hall @ 1.0×` `NativeSurface/compute-3 = 1.0023 ms`（`+0.96 ms`，整帧 `14.42 ms`） | Nsight + RGA 实证非寄存器溢出（`69 VGPR / 0 B spill`）：20 次空 `(0,0,0)` `ExecuteIndirect` 触发 Dawn D3D12 校验+排空占 `0.4408 ms`，50.6 万清漆大三角脱离固定功能插值器并多一次 `64 B/px` DRAM 往返占 `0.5967 ms`；改走 `TileClosurePreAlloc (0.0868 ms / η=43.0%) + 16 B Extended-Sparse HW MRT (0.3294 ms / η=33.8%)` 并仅对 VT 核启用 `MicroVisAttr` 后，`compute-3` 降至 `0.0445 ms`（`-22.5×`） |
 
-未做：`V2-W4B`（材质生态扩展、FogView 局部阴影、GPU 蒙皮）未开卡。
+## 3. Card G 主表面、稀疏闭包池与单核 VT 超压缩实测账（RTX 2060 SUPER `8 GiB`，2026-12-14）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`）、1920×1080、严格串行单 GPU；彻底退役全屏 `31.64 MiB RT3` 与 `40 B Scope 365`，全路径着色附件 `RT0..RT2 = 16 B <= 32 B` Core WebGPU。原始收据：`.local/diagnostics/roofline-audit-20261214-{094202,094248,094332}/`、`.local/diagnostics/compare-20261214-094523/`、`.local/validation/audit-shader-isa-card-g/shader-isa-report.json`。
+
+| 维度 / 机位 | V3 冻结基线（`27f40099`） | Card G 终态（方案 2 收口） | 备注与 Roofline 效率 |
+| --- | ---: | ---: | --- |
+| `pg-lighting-parity / hall @ 1.0×` (`cmdP50 / unionP50`) | `12.9317 / — ms` | **`13.1534 / 12.9010 ms`** | `30 passes`、`cov = 1.00`、`storm = 0`；较方案 2 前 `14.42 ms` 降 **`-1.27 ms`** |
+| `pg-lighting-parity / floor @ 1.0×` (`cmdP50 / unionP50`) | `13.3155 / — ms` | **`13.4943 / 13.2688 ms`** | `TileClosurePreAlloc = 0.0868 ms (η = 43.0%)`、`2B Fast+ExtSparse HW MRT = 0.3254 ms (η = 34.3%)` |
+| `pg-lighting-parity / hall,floor @ 0.67× TSR` | `8.1198 / 8.2134 ms` | **`8.5012 / 8.5422 ms`** | `32 passes`、`cov = 1.00`、`storm = 0`；`2B HW MRT = 0.1597 / 0.1577 ms (η = 31.3%–31.7%)` |
+| `1.0×` 300 帧连续甩头运动长尾（`--motion`） | `P50 14.09 / P99 15.70 ms`（`1.114×`） | **`P50 14.62 / P99 16.53 / Max 17.16 ms`** | **`tailStatus = PASS`**（`P99/P50 = 1.130 <= 1.85`、`Max/P50 = 1.173 <= 2.5`、`spikeExcess = 2.536 ms`） |
+| `pg-lighting-parity @ 1.0×` 唯一物理显存（`Live / Peak`） | `503.86 / 505.70 MiB`（`NativeSurface 79.13 MiB`） | **`486.27 / 488.11 MiB`**（`NativeSurface 61.54 MiB`） | 净省 **`-17.59 MiB`**（非扩展场景全省 `31.64 MiB RT3`、`0 B` 闭包池） |
+| 8-seed Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 7.9865` / 均 `FLIP 0.2512` | 均 **`JOD 7.9920`** / 均 **`FLIP 0.2524`** | 零退化（`+0.005 JOD`）；`terms-check PASS (<= 0.0347%)`、`pg-t3-white-furnace 13/13 PASS` |
+| `G.6b` 单核 `TV-MicroNTC + u16 Guided-BC7`（24 物理页） | 旧 `TryMode137CS 3.04 ms` / `72 MiB` 暂存 | **`0.5404 ms`** / **`2 MiB`** 环形暂存 | **`5.6×`** 提速、`p0PsnrDb = 42.57 dB`、`normalAngle = 0.3894°`、`FLIP = 0.0193`（`<0.10 = 99.98%`） |
+| 全量 RGA ISA 审计 & 关闭态 `zero-tax` | 57/57 `0 B spill` · 7/7 `0 Pass / 0 B` | **63/63 `0 B spill`** · **7/7 `0 Pass / 0 B`** | 新增 `TileClosurePreAlloc (14 VGPR)`、`CompactMixed (19 VGPR)` 等 6 核全部 `0 B spill` |
+
+未做：`V2-W4B`（材质生态扩展、FogView 局部阴影、GPU 蒙皮）未开卡；1650 Ti 跨卡 ABBA 归 V2 **J**。
 

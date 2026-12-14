@@ -88,6 +88,41 @@ async function collectCoreShaders() {
   await safeAdd("l1_vt_finalize", "vt", () => vtMod.VIRTUAL_TEXTURE_FINALIZE_WGSL);
   await safeAdd("l1_vt_hw_feedback_fold", "vt", () => vtMod.VIRTUAL_TEXTURE_HW_FEEDBACK_FOLD_WGSL);
 
+  // 0b. Card G Compute Kernels: MicroVisAttrInterpolate, SparseClosurePool Compact, FusedMicroNtcGuidedBc7Bc5CS
+  const microVisMod = await importEngineModule("shaders/native/micro_vis_attr.js");
+  const closurePoolMod = await importEngineModule("gpu/SparseTileClosurePoolAbi.js");
+  const ntcBcMod = await importEngineModule("shaders/gpu_bc_encoder/fused_micro_ntc_guided_bc.js");
+  await safeAdd(
+    "card_g_micro_vis_attr_interpolate",
+    "surface",
+    () => microVisMod.microVisAttrInterpolateShader({ bankCount: 4, wind: false }).source
+  );
+  await safeAdd(
+    "card_g_micro_vis_attr_interpolate_wind",
+    "surface",
+    () => microVisMod.microVisAttrInterpolateShader({ bankCount: 4, wind: true }).source
+  );
+  await safeAdd(
+    "card_g_tile_closure_compact_mixed",
+    "surface",
+    () => closurePoolMod.TILE_CLOSURE_COMPACT_MIXED_WGSL
+  );
+  await safeAdd(
+    "card_g_tile_closure_pre_alloc",
+    "surface",
+    () => closurePoolMod.TILE_CLOSURE_PRE_ALLOC_WGSL
+  );
+  await safeAdd(
+    "card_g_fused_micro_ntc_guided_bc_f16",
+    "vt",
+    () => ntcBcMod.fusedMicroNtcGuidedBcWgsl(true)
+  );
+  await safeAdd(
+    "card_g_fused_micro_ntc_guided_bc_f32",
+    "vt",
+    () => ntcBcMod.fusedMicroNtcGuidedBcWgsl(false)
+  );
+
   // 1. Deferred Lighting & ReSTIR DI / MegaLights (hottest full-screen lighting shaders!)
   const deferredMod = await importEngineModule("shaders/opaque_deferred_lighting.js");
   const nativeSurfaceMod = await importEngineModule("shaders/native/native_surface.js");
