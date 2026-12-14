@@ -1,6 +1,10 @@
 import { validateAlphaHash } from "./AlphaHash.js";
 import { TransparencyMode } from "./enums.js";
-import type { StandardMaterial } from "./StandardMaterial.js";
+import {
+  materialOpticalMedium,
+  type MaterialOpticalMedium,
+  type StandardMaterial
+} from "./StandardMaterial.js";
 import type { Texture } from "../texture/Texture.js";
 import { TextureFilterType } from "../texture/TextureFilterType.js";
 import { compileAppearanceGraph } from "./AppearanceGraphCompiler.js";
@@ -62,6 +66,7 @@ export interface CanonicalMaterial {
   readonly featureMask: number;
   readonly samples: readonly CanonicalTextureSample[];
   readonly ior: number;
+  readonly optical: MaterialOpticalMedium;
   readonly specularFactor: number;
   readonly specularColor: readonly [number, number, number];
   readonly coatFactor: number;
@@ -117,6 +122,11 @@ function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] 
     material.transparency_order,
     material.ior_factor,
     material.transmission_factor,
+    material.attenuation_color.r,
+    material.attenuation_color.g,
+    material.attenuation_color.b,
+    material.attenuation_distance,
+    material.thickness_factor,
     material.specular_factor,
     material.specular_color_factor.r,
     material.specular_color_factor.g,
@@ -234,6 +244,7 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     return value;
   };
   const ior = bounded(material.ior_factor, "ior", 1, Number.MAX_VALUE);
+  const optical = materialOpticalMedium(material);
   const transmission = bounded(material.transmission_factor, "transmission factor", 0, 1);
   if (transmission > 0) {
     throw new Error(`Material '${material.name}' needs the independent transmission provider`);
@@ -481,6 +492,7 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     appearance,
     appearanceResolution,
     ior,
+    optical,
     specularFactor,
     specularColor: Object.freeze(specularColor),
     coatFactor,

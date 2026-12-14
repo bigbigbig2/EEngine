@@ -68,6 +68,10 @@ export interface NativeExecutionBinsOptions {
   /** V5 prototype: classify writes only pixels not assigned to a native bin. */
   readonly finalPixel?: boolean;
   readonly window?: readonly [number, number];
+  /** Card G.2: force compact mode even with 1 bin so MicroVisAttrInterpolate runs at 100% occupancy. */
+  readonly forceCompact?: boolean;
+  /** Card G.2: bounded transient MicroVisAttr capacity (in pixels) for chunked indirect dispatch. */
+  readonly microAttrChunkCapacity?: number;
 }
 
 export interface NativeExecutionBinsInputs {
@@ -91,6 +95,9 @@ export interface NativeExecutionBinsPlan {
   readonly maxGroups: number;
   readonly tiles: readonly [number, number];
   readonly dispatches: number;
+  readonly microChunkCapacity: number;
+  readonly microChunkCount: number;
+  readonly microChunkTableOffset: number;
 }
 
 function uint(value: number, name: string, nonzero = false): void {
@@ -163,7 +170,8 @@ export function planNativeExecutionBins(
   const windows = windowsX * Math.ceil(Math.ceil(options.height / 8) / windowTiles[1]);
   const bankCapacity = windowTiles[0] * windowTiles[1];
   const partition = { windows, windowsX, bankCapacity, windowTiles };
-  if (bins <= 1) {
+  const useCompact = bins > 1 || (bins === 1 && options.forceCompact === true);
+  if (!useCompact) {
     nativeExecutionDispatch(Math.ceil(pixels / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
     return Object.freeze({
       mode: bins === 0 ? "empty" : "dense",
@@ -175,6 +183,9 @@ export function planNativeExecutionBins(
       maxGroups,
       tiles,
       dispatches: 0,
+      microChunkCapacity: 0,
+      microChunkCount: 0,
+      microChunkTableOffset: 0,
     });
   }
   if (
@@ -189,7 +200,15 @@ export function planNativeExecutionBins(
   }
   const metadataWords = bins * NATIVE_EXECUTION_BIN_WORDS;
   const binMapWords = tileCapacity * NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE;
-  const queueWords = metadataWords + pixels + binMapWords;
+  const microChunkCapacity =
+    options.microAttrChunkCapacity !== undefined && options.microAttrChunkCapacity > 0
+      ? options.microAttrChunkCapacity
+      : 0;
+  const microChunkCount = microChunkCapacity > 0 ? Math.ceil(pixels / microChunkCapacity) : 0;
+  const microChunkTableOffset = metadataWords + pixels + binMapWords;
+  const microChunkTableWords =
+    microChunkCount > 0 ? microChunkCount * 4 + microChunkCount * bins * 8 : 0;
+  const queueWords = microChunkTableOffset + microChunkTableWords;
   uint(queueWords, "Queue word count", true);
   const words = 4 + bins * 4;
   nativeExecutionDispatch(Math.ceil(pixels / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
@@ -207,6 +226,9 @@ export function planNativeExecutionBins(
     maxGroups,
     tiles,
     dispatches: 3,
+    microChunkCapacity,
+    microChunkCount,
+    microChunkTableOffset,
   });
 }
 
@@ -314,7 +336,7 @@ export class NativeExecutionBins {
       const binMapOffset = metadataWords + this.plan.pixels;
       const settings = this.buffer(
         "finalize settings",
-        32,
+        48,
         GPUBufferUsage.UNIFORM,
         new Uint32Array([
           this.bins.length,
@@ -324,6 +346,10 @@ export class NativeExecutionBins {
           this.plan.tileCapacity,
           Math.ceil(this.width / 8),
           binMapOffset,
+          this.plan.microChunkCapacity,
+          this.plan.microChunkCount,
+          this.plan.microChunkTableOffset,
+          0,
           0,
         ]),
       );
@@ -607,6 +633,38 @@ export class NativeExecutionBins {
       throw new RangeError("Native execution bin has no indirect queue record");
     }
     return (window * this.bins.length + bin) * NATIVE_EXECUTION_BIN_STRIDE + 8;
+  }
+
+  microChunkIndirectOffset(chunk: number): number {
+    if (
+      this.plan.mode !== "compact" ||
+      this.plan.microChunkCount <= 0 ||
+      !Number.isSafeInteger(chunk) ||
+      chunk < 0 ||
+      chunk >= this.plan.microChunkCount
+    ) {
+      throw new RangeError("Native execution chunk has no indirect record");
+    }
+    return (this.plan.microChunkTableOffset + chunk * 4) * 4;
+  }
+
+  microBinChunkIndirectOffset(chunk: number, bin: number): number {
+    uint(bin, "Execution bin");
+    if (
+      this.plan.mode !== "compact" ||
+      this.plan.microChunkCount <= 0 ||
+      bin >= this.bins.length ||
+      !Number.isSafeInteger(chunk) ||
+      chunk < 0 ||
+      chunk >= this.plan.microChunkCount
+    ) {
+      throw new RangeError("Native execution (chunk, bin) has no indirect record");
+    }
+    return (
+      this.plan.microChunkTableOffset +
+      this.plan.microChunkCount * 4 +
+      (chunk * this.bins.length + bin) * 8
+    ) * 4;
   }
 
   /** No implicit fence or submit. Owner must await its actual last-use fence. */

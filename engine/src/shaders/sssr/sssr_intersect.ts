@@ -1,8 +1,8 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
+import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
-  OPAQUE_DEFERRED_FLAG_COAT,
-  OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
+  OPAQUE_DEFERRED_FLAG_COAT
 } from "../deferred_surface_read.js";
 import {
   SSSR_INDIRECT_LAYOUT_WGSL,
@@ -27,11 +27,12 @@ export function reflClassifyWgsl(requireTier1Directive = false): string {
   return /* wgsl */ `${tier1}
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(2) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(3) var gbuf_rt3: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(4) var final_depth: texture_depth_2d;
 @group(0) @binding(5) var depth_hierarchy: texture_2d<f32>;
 @group(0) @binding(6) var work_identity: texture_2d<u32>;
@@ -96,15 +97,14 @@ fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
     return c;
   }
   let motion_valid = (rt2.y & 8u) != 0u;
-  if (has_coat_flag && all(pixel < textureDimensions(gbuf_rt3))) {
-    let rt3 = textureLoad(gbuf_rt3, vec2i(pixel), 0);
-    let ext_w = unpack4x8unorm(rt3.w);
-    if (ext_w.x > 0.02) {
-      let coat_r = deferred_decode_roughness(ext_w.y);
+  if (has_coat_flag && closure_pool_active()) {
+    let s1 = closure_pool_load_slab1(pixel);
+    if (closure_slab1_coat_weight(s1) > 0.02) {
+      let coat_r = closure_slab1_coat_roughness(s1);
       let coat_alpha = coat_r * coat_r;
       if (coat_alpha < max_alpha) {
-        let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
-        c.normal = deferred_unpack_coat_normal(rt3.y, has_trans);
+        let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+        c.normal = closure_slab1_coat_normal(s1, base_n);
         c.alpha = coat_alpha;
         c.lobe = 1u;
         c.motion_valid = motion_valid;

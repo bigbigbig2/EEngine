@@ -18,6 +18,8 @@ export interface NativeExecutionTileFrame {
   readonly generation: number;
   readonly generationSource?: GPUBuffer;
   readonly microDispatch?: NativeMicroDispatchArgs;
+  readonly forceCompact?: boolean;
+  readonly microAttrChunkCapacity?: number;
 }
 
 interface TileAllocation {
@@ -26,6 +28,8 @@ interface TileAllocation {
   readonly publication: GpuNativeMaterialPublication;
   readonly width: number;
   readonly height: number;
+  readonly forceCompact: boolean;
+  readonly microAttrChunkCapacity: number;
   settings?: GPUBuffer;
   references: number;
 }
@@ -87,7 +91,9 @@ export class NativeExecutionTiles {
     return allocation &&
       allocation.width === frame.width &&
       allocation.height === frame.height &&
-      allocation.publication === frame.publication
+      allocation.publication === frame.publication &&
+      allocation.forceCompact === (frame.forceCompact === true) &&
+      allocation.microAttrChunkCapacity === (frame.microAttrChunkCapacity ?? 0)
       ? allocation
       : null;
   }
@@ -102,7 +108,9 @@ export class NativeExecutionTiles {
           width: frame.width,
           height: frame.height,
           bins: frame.publication.bins,
-          finalPixel: this.finalPixel
+          finalPixel: this.finalPixel,
+          forceCompact: frame.forceCompact,
+          microAttrChunkCapacity: frame.microAttrChunkCapacity
         });
         await bins.ready;
       }
@@ -127,7 +135,9 @@ export class NativeExecutionTiles {
           width: frame.width,
           height: frame.height,
           bins: frame.publication.bins,
-          finalPixel: this.finalPixel
+          finalPixel: this.finalPixel,
+          forceCompact: frame.forceCompact,
+          microAttrChunkCapacity: frame.microAttrChunkCapacity
         });
       allocation = {
         bins,
@@ -135,6 +145,8 @@ export class NativeExecutionTiles {
         width: frame.width,
         height: frame.height,
         publication: frame.publication,
+        forceCompact: frame.forceCompact === true,
+        microAttrChunkCapacity: frame.microAttrChunkCapacity ?? 0,
         references: 0
       };
     }

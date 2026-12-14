@@ -61,9 +61,12 @@ export interface NativeMaterialPublicationSource {
     wind?: boolean;
     unlit?: boolean;
   }>;
-  /** Scheme 2B HW Large-Tri MRT descriptor (omitted for unlit / hashed / transparent / bootstrap). */
+  /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2`, `16 B <= 32 B` Core WebGPU;
+   * `extended-sparse` writes Slab 1/2 lock-free into the 8x8 Sparse Tile Closure Pool with `RT3 = 0 B`). */
   readonly mrt?: Readonly<{
-    tier: "fast" | "extended";
+    tier: "fast" | "extended-sparse";
+    hasSlab2?: boolean;
+    tileFlagsHint?: number;
     surfaceWeather: boolean;
     foliageOptics: boolean;
     physicalSun: boolean;
@@ -101,7 +104,7 @@ export interface NativeRasterClass {
 
 export interface NativeMrtClass {
   readonly sides: number;
-  readonly tier: "fast" | "extended";
+  readonly tier: "fast" | "extended-sparse";
   readonly masked: boolean;
   readonly wind: boolean;
   readonly rasterClass: number;
@@ -118,9 +121,15 @@ export const NATIVE_RASTER_FLAG_MASK = 1;
 export const NATIVE_RASTER_FLAG_HASHED = 2;
 export const NATIVE_RASTER_FLAG_UNLIT = 4;
 export const NATIVE_RASTER_FLAG_WIND = 8;
+/** Set when this material routes large triangles to Scheme 2B Extended-Sparse HW MRT (Slab 1). */
+export const NATIVE_RASTER_FLAG_EXT_SLAB1 = 16;
+/** Set when this Extended-Sparse HW MRT material also authors Slab 2 (translucency). */
+export const NATIVE_RASTER_FLAG_EXT_SLAB2 = 32;
+/** 4-bit closure tile-flags hint (`EMISSIVE=1, COAT=2, TRANSLUCENCY=4, CANOPY=8`) in bits [6..9]. */
+export const NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT = 6;
 export const NATIVE_MRT_CLASS_SHIFT = 16;
 export const NATIVE_MRT_CLASS_NONE = 0xffff;
-export const NATIVE_MRT_MAX_CLASSES = 24;
+export const NATIVE_MRT_MAX_CLASSES = 64;
 
 export interface NativeTransparentRoute {
   readonly program: NativeMaterialProgram;
@@ -461,11 +470,16 @@ export class GpuNativeMaterialPublication {
           }
         }
       }
+      const isExtSparseMrt = mrtClass !== NATIVE_MRT_CLASS_NONE && mrt?.tier === "extended-sparse";
+      const extTFlags = isExtSparseMrt ? ((mrt.tileFlagsHint ?? 1) & 15) : 0;
       const rasterFlags =
         ((source.raster?.alphaMask ? NATIVE_RASTER_FLAG_MASK : 0) |
           (alphaHash ? NATIVE_RASTER_FLAG_HASHED : 0) |
           (source.raster?.unlit ? NATIVE_RASTER_FLAG_UNLIT : 0) |
           (wind ? NATIVE_RASTER_FLAG_WIND : 0) |
+          (isExtSparseMrt ? NATIVE_RASTER_FLAG_EXT_SLAB1 : 0) |
+          (isExtSparseMrt && mrt.hasSlab2 ? NATIVE_RASTER_FLAG_EXT_SLAB2 : 0) |
+          (extTFlags << NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT) |
           ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
         0;
       rasterEntries.push([rasterBase, rasterClass, rasterFlags, 1]);

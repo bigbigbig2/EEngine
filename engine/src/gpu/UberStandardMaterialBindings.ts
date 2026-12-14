@@ -272,6 +272,25 @@ export function uberStandardUsesVirtualTextures(
   return false;
 }
 
+/** True when any active non-constant shading slot of this material requires a non-VT resident bank.
+ * Card G.1: materials with `usesVt && !hasResidentShadingSample` form the zero-switch `Uber-VT-Pure`
+ * profile (0 resident shading banks, 0 dynamic bank switches, 1 shared Fast HW MRT Render PSO). */
+export function uberStandardHasResidentShadingSample(
+  samples: readonly CanonicalTextureSample[],
+  tier: UberStandardTier,
+  publications: ReadonlyMap<Texture, TextureSurfacePublication>,
+): boolean {
+  const roles = tier === "extended" ? EXTENDED_ROLES : FAST_ROLES;
+  for (const sample of samples) {
+    if (!roles.includes(sample.role)) continue;
+    if (resolveConstantSampleValue(sample, [1, 1, 1, 1]) !== null) continue;
+    if (publications.get(sample.texture)?.virtual === undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function wrapFromBits(bits: number): GPUAddressMode {
   return WRAP_MODES[bits] ?? "repeat";
 }
@@ -1259,7 +1278,7 @@ export function createUberStandardMaterialBindings(
       vtFeedbackSlots.push({
         uvInput: "uv0",
         uvSetSlot: slotBase,
-        uvCount: sceneProfile.uvCount,
+        uvCount,
         transformSlot: slotBase + 4,
         metadataSlot: slotBase + 10,
         samplerSlot: slotBase + 3,

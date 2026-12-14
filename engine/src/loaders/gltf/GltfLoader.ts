@@ -165,6 +165,11 @@ export interface GltfMaterial {
     KHR_materials_emissive_strength?: { emissiveStrength?: number };
     KHR_materials_ior?: { ior?: number };
     KHR_materials_transmission?: { transmissionFactor?: number };
+    KHR_materials_volume?: {
+      thicknessFactor?: number;
+      attenuationDistance?: number;
+      attenuationColor?: number[];
+    };
     KHR_materials_pbrSpecularGlossiness?: {
       diffuseFactor?: number[];
       specularFactor?: number[];

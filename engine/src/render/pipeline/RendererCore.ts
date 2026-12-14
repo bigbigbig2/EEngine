@@ -412,7 +412,10 @@ export class Renderer {
       runtime.instanceCount > 0 &&
       this._screenSpaceReflectionsSettings.enabled &&
       this._screenSpaceReflectionsSettings.strength > 0;
-    const compact = publication.bins.length > 1;
+    const hasMicroVis = publication.bins.some(
+      (bin) => publication.descriptor(bin.programIndex).microVisAttr === true
+    );
+    const compact = publication.bins.length > 1 || hasMicroVis;
     const globalIllumination = !bootstrap && native.hasOpaqueLit && this._globalIlluminationSettings.enabled;
     const lightRecords = !bootstrap && lit && scene.lights.elements.length > 0;
     const localLightRecords = !bootstrap && lit && this.sceneHasDirectLights(scene);
@@ -471,7 +474,7 @@ export class Renderer {
     const localLightDemand = this.sceneLocalLightDemand(scene, localShadowsReady);
     const localLightModeBucket =
       localLightDemand.localLightCount === 0
-        ? "none"
+        ? (localLightDemand.hasDirectionalLights ? "dir" : "none")
         : localLightDemand.localLightCount <= RESTIR_DI_DIRECT_MAX_LIGHTS
           ? `direct-${Number(localLightDemand.localShadowCasters)}`
           : localLightDemand.localShadowCasters || localLightDemand.localLightCount > RESTIR_DI_MODE_A_MAX_LIGHTS
@@ -761,10 +764,18 @@ export class Renderer {
   private sceneLocalLightDemand(
     scene: Scene,
     localShadowsAllowed: boolean
-  ): { readonly localLightCount: number; readonly localShadowCasters: boolean } {
+  ): {
+    readonly localLightCount: number;
+    readonly localShadowCasters: boolean;
+    readonly hasDirectionalLights: boolean;
+  } {
     let localLightCount = 0;
     let localShadowCasters = false;
+    let hasDirectionalLights = false;
     for (const light of scene.lights.elements) {
+      if ((light as DirectionalLight).isDirectionalLight) {
+        hasDirectionalLights = true;
+      }
       const isLocal =
         Boolean((light as import("../../light/PointLight.js").PointLight).isPointLight) ||
         Boolean((light as import("../../light/SpotLight.js").SpotLight).isSpotLight) ||
@@ -776,7 +787,7 @@ export class Renderer {
         }
       }
     }
-    return { localLightCount, localShadowCasters };
+    return { localLightCount, localShadowCasters, hasDirectionalLights };
   }
 
   pipelinePreparationEvidence() {

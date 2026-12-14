@@ -15,7 +15,9 @@ import {
 } from "../virtual_texture.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import { type SssrProfile } from "../../render/reflections/SssrAbi.js";
-import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
+import { MICRO_VIS_ATTR_READ_WGSL } from "./micro_vis_attr.js";
 import {
   selectAppearanceProductProgram,
   type CompiledAppearanceGraph
@@ -38,15 +40,18 @@ import { NATIVE_LTC_LUT_BINDING, NATIVE_LTC_LUT_SAMPLER_BINDING } from "../ltc_g
 import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../vsm/vsm_local_sampling.js";
 import { LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import {
+  OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
+  SPARSE_CLOSURE_POOL_WRITE_WGSL
+} from "../../gpu/SparseTileClosurePoolAbi.js";
+import {
+  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_PACK_WGSL,
   OPAQUE_DEFERRED_RT0_BINDING,
   OPAQUE_DEFERRED_RT0_FORMAT,
   OPAQUE_DEFERRED_RT1_BINDING,
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_BINDING,
-  OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_BINDING,
-  OPAQUE_DEFERRED_RT3_FORMAT
+  OPAQUE_DEFERRED_RT2_FORMAT
 } from "../opaque_deferred_lighting.js";
 import {
   FINAL_PIXEL_DIRECTORY_WGSL,
@@ -194,12 +199,43 @@ export interface NativeSurfaceShaderProfile {
   readonly foliageOptics?: boolean;
   /** Resident geometry byte-pool bank count (1 unified pool on Desktop, 4 on Mobile fallback). */
   readonly bankCount?: number;
+  /** Card G.2: decouple V5 vertex decompression & barycentric interpolation into MicroVisAttrInterpolate. */
+  readonly microVisAttr?: boolean;
+}
+
+export function canUseMicroVisAttr(
+  program: NativeMaterialProgram,
+  profile: NativeSurfaceShaderProfile
+): boolean {
+  if (!isDeferredLightingProfile(profile) || !profile.compact) {
+    return false;
+  }
+  // MicroVisAttr carries center position/normal/tangent/geom/viewDir/viewPos/viewNormal/cameraPos +
+  // uv0(center+dx/dy) + uv1(center+dx/dy) + vertexColor(center).
+  // Reject only rare custom graphs requiring uv2 or neighbor derivatives on non-UV inputs.
+  for (let i = 0; i < program.inputs.length; i++) {
+    const input = program.inputs[i]!;
+    const pts = program.inputPointCounts[i] ?? 1;
+    if (pts === 0 || input.domain === "dynamic" || input.domain === "nonlocal") {
+      continue;
+    }
+    if (input.name === "uv2") {
+      return false;
+    }
+    if (pts === 3 && input.name !== "uv0" && input.name !== "uv1") {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function nativeSurfaceNeedsColdInstances(profile: NativeSurfaceShaderProfile): boolean {
   const costSlice = profile.costSlice ?? "G";
   const streamed = !["A", "B0", "B", "C"].includes(costSlice);
   const foliageOptics = profile.foliageOptics !== false && !profile.unlit && !profile.bootstrap;
+  if (profile.microVisAttr && isDeferredLightingProfile(profile)) {
+    return Boolean(foliageOptics);
+  }
   return Boolean(profile.wind || foliageOptics || !streamed);
 }
 
@@ -919,9 +955,10 @@ export function nativeSurfaceDescriptor(
     throw new Error("Bootstrap Surface cannot publish the diagnostic shader profile");
   }
   const source = nativeSurfaceWgsl(program, profile);
+  const usesMicroVisAttr = profile.microVisAttr === true && isDeferredLightingProfile(profile) && profile.compact;
   const completion = /struct GeometryCompletion \{([^}]+)\}/.exec(source);
   const streamed = source.includes("struct NativeGeometrySetup");
-  if (!completion && !streamed) {
+  if (!completion && !streamed && !usesMicroVisAttr) {
     throw new Error("Native Surface requires its generated GeometryCompletion layout");
   }
   const cornerFields = completion ? [...completion[1]!.matchAll(/: GeometryCorners,/g)].length : 0;
@@ -943,17 +980,21 @@ export function nativeSurfaceDescriptor(
     : undefined;
   return {
     ...(deferredProfile ? { deferredLighting: deferredProfile } : {}),
+    ...(usesMicroVisAttr ? { microVisAttr: true } : {}),
     source,
     entryPoint: "main",
     workgroupSize: 64,
-    workgroupStorageBytes:
-      32 +
-      32 +
-      32 +
-      (streamed ? NATIVE_SURFACE_SETUP_BYTES + 32 : GPU_INSTANCE_RECORD_STRIDE + 80 + cornerFields * 48) +
-      (profile.compact ? 0 : 512 + 16),
+    workgroupStorageBytes: usesMicroVisAttr
+      ? 64
+      : 32 +
+        32 +
+        32 +
+        (deferred ? 64 : 0) +
+        (streamed ? NATIVE_SURFACE_SETUP_BYTES + 32 : GPU_INSTANCE_RECORD_STRIDE + 80 + cornerFields * 48) +
+        (profile.compact ? 0 : 512 + 16),
     groups: nativeSurfaceBindingGroups(materialLayout, {
       ...profile,
+      microVisAttr: usesMicroVisAttr,
       virtualTextures: !!program.virtualTextures
     })
   };
@@ -966,12 +1007,62 @@ export function nativeSurfaceBindingGroups(
 ): readonly (readonly GPUBindGroupLayoutEntry[])[] {
   const fusedSun = true;
   const deferred = isDeferredLightingProfile(profile);
+  const usesMicroVisAttr = profile.microVisAttr === true && deferred && profile.compact;
   const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const localContactShadows =
     !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   if (profile.finalPixel && !profile.reactive) {
     throw new RangeError("Final Pixel requires all three Temporal outputs");
+  }
+  if (usesMicroVisAttr) {
+    const surfaceWeather = profile.surfaceWeather !== false;
+    const foliageOptics = profile.foliageOptics !== false;
+    const microGeometry: GPUBindGroupLayoutEntry[] = [
+      uniform(0),
+      read(1),
+      ...(foliageOptics ? [read(4)] : []),
+      {
+        binding: OPAQUE_DEFERRED_RT0_BINDING,
+        visibility: COMPUTE,
+        storageTexture: { format: OPAQUE_DEFERRED_RT0_FORMAT, access: "write-only" as const }
+      },
+      {
+        binding: OPAQUE_DEFERRED_RT1_BINDING,
+        visibility: COMPUTE,
+        storageTexture: { format: OPAQUE_DEFERRED_RT1_FORMAT, access: "write-only" as const }
+      },
+      {
+        binding: OPAQUE_DEFERRED_RT2_BINDING,
+        visibility: COMPUTE,
+        storageTexture: { format: OPAQUE_DEFERRED_RT2_FORMAT, access: "write-only" as const }
+      },
+      {
+        binding: OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
+        visibility: COMPUTE,
+        buffer: { type: "storage" as const }
+      },
+      {
+        binding: OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
+        visibility: COMPUTE,
+        buffer: { type: "storage" as const }
+      },
+      ...(foliageOptics ? [read(16)] : [])
+    ];
+    const microLighting: GPUBindGroupLayoutEntry[] = [
+      uniform(4),
+      ...(profile.physicalSun ? nativeSurfacePhysicalSunLayoutEntries() : []),
+      ...(surfaceWeather ? nativeSurfaceWeatherLayoutEntries() : []),
+      ...(foliageOptics ? nativeCanopyVolumeLayoutEntries() : [])
+    ];
+    const microMaterial: GPUBindGroupLayoutEntry[] = [
+      read(0),
+      ...(profile.virtualTextures ? [{ binding: 1, visibility: COMPUTE, buffer: { type: "storage" as const } }] : []),
+      read(2),
+      uniform(3),
+      uniform(4)
+    ];
+    return [microGeometry, microLighting, microMaterial, materialLayout];
   }
   const geometry: GPUBindGroupLayoutEntry[] = [
     uniform(0),
@@ -997,9 +1088,14 @@ export function nativeSurfaceBindingGroups(
             storageTexture: { format: OPAQUE_DEFERRED_RT2_FORMAT, access: "write-only" as const }
           },
           {
-            binding: OPAQUE_DEFERRED_RT3_BINDING,
+            binding: OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
             visibility: COMPUTE,
-            storageTexture: { format: OPAQUE_DEFERRED_RT3_FORMAT, access: "write-only" as const }
+            buffer: { type: "storage" as const }
+          },
+          {
+            binding: OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
+            visibility: COMPUTE,
+            buffer: { type: "storage" as const }
           }
         ]
       : [
@@ -1278,7 +1374,12 @@ ${solar}
     const hasBaseNormal = program.outputs.normalTS !== undefined;
     const surfaceWeather = profile.surfaceWeather !== false;
     const foliageOptics = profile.foliageOptics !== false;
-    const specAaVarExpr = !["A", "B0", "B", "C"].includes(costSlice) ? "attributes.center.input_5.w" : "0.0";
+    const usesMicroVisAttr = profile.microVisAttr === true && profile.compact;
+    const specAaVarExpr = usesMicroVisAttr
+      ? "attr.spec_aa_var"
+      : !["A", "B0", "B", "C"].includes(costSlice)
+        ? "attributes.center.input_5.w"
+        : "0.0";
     const deferredLighting = /* wgsl */ `
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${
@@ -1394,7 +1495,12 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
     -resolved.world_plane.xyz,
     (resolved.flags & 16u) != 0u && dot(resolved.world_plane.xyz, settings.camera_position_exposure.xyz - position) < 0.0
   );
-  deferred_surface_write(pixel, material, mapped_normal, geom_n, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
+  let deferred_packed = deferred_surface_write(pixel, material, mapped_normal, geom_n, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
+  cl_has1 = deferred_packed.has_slab1;
+  cl_has2 = deferred_packed.has_slab2;
+  cl_tflags = deferred_packed.tile_flags;
+  cl_s1 = deferred_packed.slab1;
+  cl_s2 = deferred_packed.slab2;
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -1889,6 +1995,194 @@ export function nativeSurfaceWgsl(
     needs |= (1 << 5) | (1 << 7);
   }
   const deferred = isDeferredLightingProfile(profile);
+  const usesMicroVisAttr = profile.microVisAttr === true && deferred && profile.compact;
+  if (usesMicroVisAttr) {
+    const foliageOptics = profile.foliageOptics !== false;
+    const { lighting: microLighting, material: microMaterial } = nativeSurfaceShadingWgsl(program, profile);
+    const fastSurfaceVt = !profile.diagnostic;
+    const evaluatorSource = program.virtualTextures
+      ? program.source.replace(
+          VIRTUAL_TEXTURE_SAMPLE_WGSL,
+          virtualTextureSampleWgsl(false, fastSurfaceVt, false)
+        )
+      : program.source;
+    const microInputs: string[] = [];
+    program.inputs.forEach((input, index) => {
+      const pts = program.inputPointCounts[index] ?? 1;
+      if (pts === 0) {
+        return;
+      }
+      if (input.domain === "dynamic" || input.domain === "nonlocal") {
+        const expr = inputExpressions[index]!;
+        microInputs.push(`  inputs.center[${index}u] = ${expr};`);
+        if (pts === 3) {
+          microInputs.push(`  inputs.x[${index}u] = ${expr};`);
+          microInputs.push(`  inputs.y[${index}u] = ${expr};`);
+        }
+        return;
+      }
+      const kind = inputKinds[index];
+      switch (kind) {
+        case 1:
+          microInputs.push(`  inputs.center[${index}u] = vec4f(attr.uv0, 0.0, 0.0);`);
+          if (pts === 3) {
+            microInputs.push(`  inputs.x[${index}u] = vec4f(attr.uv0 + attr.uv0_dx, 0.0, 0.0);`);
+            microInputs.push(`  inputs.y[${index}u] = vec4f(attr.uv0 + attr.uv0_dy, 0.0, 0.0);`);
+          }
+          break;
+        case 2:
+          microInputs.push(`  inputs.center[${index}u] = vec4f(attr.uv1, 0.0, 0.0);`);
+          if (pts === 3) {
+            microInputs.push(`  inputs.x[${index}u] = vec4f(attr.uv1 + attr.uv1_dx, 0.0, 0.0);`);
+            microInputs.push(`  inputs.y[${index}u] = vec4f(attr.uv1 + attr.uv1_dy, 0.0, 0.0);`);
+          }
+          break;
+        case 4:
+          microInputs.push(`  inputs.center[${index}u] = attr.vertex_color;`);
+          break;
+        case 5:
+        case 11:
+          microInputs.push(`  inputs.center[${index}u] = vec4f(attr.normal, attr.spec_aa_var);`);
+          break;
+        case 6:
+        case 12:
+          microInputs.push(`  inputs.center[${index}u] = attr.tangent;`);
+          break;
+        case 7:
+        case 10:
+          microInputs.push(`  inputs.center[${index}u] = vec4f(attr.world_pos, 1.0);`);
+          break;
+        case 8:
+          microInputs.push(
+            `  inputs.center[${index}u] = vec4f(native_safe_normal(settings.camera_position_exposure.xyz - attr.world_pos, attr.normal), 0.0);`
+          );
+          break;
+        case 9:
+          microInputs.push(`  inputs.center[${index}u] = vec4f(settings.camera_position_exposure.xyz, 1.0);`);
+          break;
+        case 13:
+          microInputs.push(`  inputs.center[${index}u] = settings.view_matrix * vec4f(attr.world_pos, 1.0);`);
+          break;
+        case 14:
+          microInputs.push(
+            `  inputs.center[${index}u] = vec4f((settings.view_matrix * vec4f(attr.normal, 0.0)).xyz, attr.spec_aa_var);`
+          );
+          break;
+        default:
+          throw new Error(`MicroVisAttr does not support Native Surface geometry kind ${kind}`);
+      }
+    });
+    const microSource = /* wgsl */ `
+// Card G.2: Decoupled MicroVisAttr Material Shading Kernel (0 V5 geometry frontend, 0 LDS).
+${foliageOptics ? `${GPU_INSTANCE_RECORD_WGSL}\n${GPU_FRAME_INSTANCE_WGSL}` : ""}
+${MICRO_VIS_ATTR_READ_WGSL}
+fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
+  let length2 = dot(value, value);
+  if (length2 > 1e-20) { return value * inverseSqrt(length2); }
+  return fallback;
+}
+struct MicroResolvedProxy {
+  world_plane: vec4f,
+  flags: u32,
+}
+struct MicroWorkProxy {
+  instance_slot: u32,
+}
+${microLighting}
+${SPARSE_CLOSURE_POOL_WRITE_WGSL}
+${FINAL_PIXEL_DIRECTORY_WGSL}
+struct NativeSurfaceSettings {
+  source: vec4u,
+  source_payload: vec4u,
+  dimensions: vec4u,
+  camera_position_exposure: vec4f,
+  view_matrix: mat4x4f,
+  background: vec4f,
+  inverse_view_projection: mat4x4f,
+  view_projection: mat4x4f,
+}
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var<storage, read> micro_vis_attrs: array<MicroVisAttrRecord>;
+${foliageOptics ? "@group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;" : ""}
+@group(0) @binding(${OPAQUE_DEFERRED_RT0_BINDING}) var deferred_rt0: texture_storage_2d<${OPAQUE_DEFERRED_RT0_FORMAT}, write>;
+@group(0) @binding(${OPAQUE_DEFERRED_RT1_BINDING}) var deferred_rt1: texture_storage_2d<${OPAQUE_DEFERRED_RT1_FORMAT}, write>;
+@group(0) @binding(${OPAQUE_DEFERRED_RT2_BINDING}) var deferred_rt2: texture_storage_2d<${OPAQUE_DEFERRED_RT2_FORMAT}, write>;
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+${foliageOptics ? "@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
+@group(2) @binding(0) var<storage, read> native_publication: array<u32>;
+@group(2) @binding(2) var<storage, read> native_tiles: array<u32>;
+@group(2) @binding(3) var<uniform> route: vec4u;
+@group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
+${nativePublicationCachedConstantAccessors("native_publication")}
+${program.virtualTextures ? VIRTUAL_TEXTURE_TILE_FEEDBACK_WGSL : ""}
+${evaluatorSource}
+
+var<workgroup> wg_cl_uniform_tile: u32;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(num_workgroups) groups: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let rec = route.z;
+  let ov_count = native_tiles[rec + 3u];
+  let queue_start = native_tiles[rec + 4u];
+  let attr_offset = native_tiles[rec + 5u];
+  let wg_base = (group.y * groups.x + group.x) * 64u;
+  let work_index = wg_base + lane;
+  let in_work = work_index < ov_count;
+  let packed_xy = select(0x4000u, native_tiles[queue_start + work_index], in_work);
+  let lane_empty = (packed_xy & 0x4000u) != 0u;
+  let pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
+  if (lane == 0u) {
+    wg_cl_uniform_tile = select(0u, 1u, (packed_xy & 0x8000u) != 0u && (wg_base + 64u) <= ov_count);
+  }
+  let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
+  var cl_has1 = false;
+  var cl_has2 = false;
+  var cl_tflags = 0u;
+  var cl_s1 = vec4u(0u);
+  var cl_s2 = vec4u(0u);
+
+  if (in_work && !lane_empty) {
+    let attr = micro_vis_attr_decode(micro_vis_attrs[attr_offset + work_index]);
+    if (attr.valid && attr.material_slot < native_material_count()) {
+      let entry = native_material_entry(attr.material_slot);
+      if (entry.execution_bin == route.x && entry.program_index != 0xffffffffu) {
+        native_init_constant_offset();
+        let raster_flags = u32(native_material_constant(entry.constant_base, ${program.constants.length + 1}u));
+        let resolved = MicroResolvedProxy(vec4f(attr.geometric, 0.0), attr.flags);
+        let work = MicroWorkProxy(attr.instance_slot);
+        let deferred_cov_code = select(select(0u, 2u, (raster_flags & 1u) != 0u), 1u, (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u);
+        let deferred_motion_ok = attr.motion_valid && entry.value_revision != 0u;
+        let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | ((deferred_cov_code & 3u) << 1u);
+${
+  program.virtualTextures
+    ? `        native_vt_pixel = pixel;
+        native_vt_frame = settings.dimensions.z;
+        native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;
+        native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;
+        ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}`
+    : ""
+}
+${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "        eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));" : ""}
+        var inputs: NativeMaterialInputs;
+${microInputs.join("\n")}
+        let values = native_material_evaluate(entry.constant_base, inputs);
+        let position = attr.world_pos;
+        let normal = attr.normal;
+        ${needShadingTangent ? "let tangent = attr.tangent;\n        let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);" : ""}
+${microMaterial}
+      }
+    }
+  }
+  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2);
+}
+`;
+    return nativeSurfaceVtProbeWgsl(microSource, profile.vtProbe);
+  }
   // Unlit and bootstrap shading return before the GI helpers are emitted
   // (nativeSurfaceShadingWgsl); they receive no GI, so no GI reactivity either.
   const gi = !deferred && !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
@@ -1929,9 +2223,10 @@ export function nativeSurfaceWgsl(
   let record = (route.x + route.z) * 8u;
   let pixel_count = native_tiles[record + 1u];
   let work_index = (group.y * groups.x + group.x) * 64u + lane;
-  let lane_active = work_index < pixel_count;
-  let packed_xy = select(0u, native_tiles[native_tiles[record] + work_index], lane_active);
-  let pixel = vec2u(packed_xy & 0x7fffu, (packed_xy >> 16u) & 0x7fffu);
+  let in_work = work_index < pixel_count;
+  let packed_xy = select(0x4000u, native_tiles[native_tiles[record] + work_index], in_work);
+  let lane_active = in_work && (packed_xy & 0x4000u) == 0u;
+  let pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
 
   if (lane == 0u) {
     wg_tile_broadcast = 0u;
@@ -2101,6 +2396,7 @@ ${profile.wind ? foliageWindConsumerWgsl(2, 5, 6, 7) : ""}
 ${streamed ? nativeSurfaceSetupWgsl({ wind: !!profile.wind, viewProjectionExpr: "settings.view_projection", bankCount }) : surfaceGeometryCompletionWgsl(needs, false, bankCount)}
 ${(NATIVE_RESOLVED_POSITION_WGSL + NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL).replaceAll("resolved: GeometryResolved", `resolved: ${streamed ? "NativeGeometrySetup" : "GeometryCompletion"}`)}
 ${lighting}
+${deferred ? SPARSE_CLOSURE_POOL_WRITE_WGSL : ""}
 ${deferred ? "" : NATIVE_DIFFUSE_AO_WGSL}
 ${deferred ? "" : LINEAR_REC709_TO_REC2020_WGSL}
 ${profile.finalPixel ? FINAL_PIXEL_DIRECTORY_WGSL : NATIVE_MATERIAL_DIRECTORY_WGSL}
@@ -2124,7 +2420,8 @@ ${
     ? `@group(0) @binding(${OPAQUE_DEFERRED_RT0_BINDING}) var deferred_rt0: texture_storage_2d<${OPAQUE_DEFERRED_RT0_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT1_BINDING}) var deferred_rt1: texture_storage_2d<${OPAQUE_DEFERRED_RT1_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT2_BINDING}) var deferred_rt2: texture_storage_2d<${OPAQUE_DEFERRED_RT2_FORMAT}, write>;
-@group(0) @binding(${OPAQUE_DEFERRED_RT3_BINDING}) var deferred_rt3: texture_storage_2d<${OPAQUE_DEFERRED_RT3_FORMAT}, write>;`
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;`
     : "@group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;"
 }
 
@@ -2150,6 +2447,7 @@ ${
     : ""
 }
 var<workgroup> wg_tile_broadcast: u32;
+${deferred ? "var<workgroup> wg_cl_uniform_tile: u32;" : ""}
 var<workgroup> wg_representative_key: vec2u;
 var<workgroup> wg_group_mixed: atomic<u32>;
 var<workgroup> wg_cache_work: array<EEngineResolvedGeometryWork, 1>;
@@ -2226,7 +2524,58 @@ ${pixelSelection}
     ${streamed ? "wg_cache_setup = winner.setup;\n    wg_cache_cluster = surface_cluster;" : "wg_cache_instance_source[0] = winner.instance_source;\n    wg_cache_corners[0] = winner.corners;"}
   }
   workgroupBarrier();
-  if (!lane_active) { return; }
+${
+  deferred
+    ? `  if (lane == 0u) {
+    wg_cl_uniform_tile = ${profile.compact ? "select(0u, 1u, (packed_xy & 0x8000u) != 0u && ((group.y * groups.x + group.x) * 64u + 64u) <= pixel_count)" : "0u"};
+  }
+  let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
+  var cl_has1 = false;
+  var cl_has2 = false;
+  var cl_tflags = 0u;
+  var cl_s1 = vec4u(0u);
+  var cl_s2 = vec4u(0u);
+  let effective_key = select(lane_key, wg_representative_key, tile_broadcast);
+  if (lane_active && !view_geometry_key_is_mrt(effective_key)) {
+    let cache_hit = cache_slot == 0u;
+    var work = winner.work;
+    var entry = winner.entry;
+    ${streamed ? "var setup = winner.setup;" : "var corners = winner.corners;\n    var instance_source = winner.instance_source;"}
+    var lane_ready = false;
+    if (cache_hit) {
+      work = wg_cache_work[0];
+      if (work.instance_slot != 0xffffffffu) {
+        entry = wg_cache_entry[0];
+        ${streamed ? "setup = wg_cache_setup;\n        surface_cluster = wg_cache_cluster;\n        surface_cluster_slot = work.descriptor_slot;" : "corners = wg_cache_corners[0];\n        instance_source = wg_cache_instance_source[0];"}
+        lane_ready = true;
+      }
+    } else if (winner.valid) {
+      lane_ready = true;
+    }
+    if (lane_ready) {
+      native_init_constant_offset();
+      ${streamed ? "let resolved = setup;" : "let resolved = corners;"}
+      ${rasterFlags}
+      let interpolation = winner_interpolate(resolved.coefficients, vec2f(pixel) + vec2f(0.5), vec2f(settings.dimensions.xy));
+      if ((interpolation.flags & WINNER_VALUE_VALID) != 0u) {
+        let resolved_position = native_resolved_position_weighted(resolved, pixel, interpolation.weights);
+        var deferred_seed_meta = 0u;
+        {
+          ${deferredSeedBlock}
+        }
+${
+  program.virtualTextures
+    ? `        native_vt_pixel = pixel;
+        native_vt_frame = settings.dimensions.z;
+        ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n        native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n        native_vt_miss_active = native_vt_feedback_active;"}
+        ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}\n`
+    : ""
+}${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "        eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));\n" : ""}${evaluation}
+      }
+    }
+  }
+  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2);`
+    : `  if (!lane_active) { return; }
   let effective_key = select(lane_key, wg_representative_key, tile_broadcast);
   if (view_geometry_key_is_mrt(effective_key)) { return; }
   let cache_hit = cache_slot == 0u;
@@ -2236,48 +2585,38 @@ ${pixelSelection}
   if (cache_hit) {
     work = wg_cache_work[0];
     if (work.instance_slot == 0xffffffffu) {
-      ${!deferred && profile.finalPixel ? "seed_response_unassigned(pixel, all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY));" : ""}
+      ${profile.finalPixel ? "seed_response_unassigned(pixel, all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY));" : ""}
       ${denseUnassignedHdr}
       return;
     }
     entry = wg_cache_entry[0];
     ${streamed ? "setup = wg_cache_setup;\n    surface_cluster = wg_cache_cluster;\n    surface_cluster_slot = work.descriptor_slot;" : "corners = wg_cache_corners[0];\n    instance_source = wg_cache_instance_source[0];"}
   } else if (!winner.valid) {
-    ${!deferred && profile.finalPixel ? "seed_response_unassigned(pixel, all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY));" : ""}
+    ${profile.finalPixel ? "seed_response_unassigned(pixel, all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY));" : ""}
     ${denseUnassignedHdr}
     return;
   }
   native_init_constant_offset();
-  ${
-    streamed
-      ? "let resolved = setup;"
-      : "let resolved = corners;"
-  }
+  ${streamed ? "let resolved = setup;" : "let resolved = corners;"}
 ${
   fusedSun
     ? `${rasterFlags}
   var sun_visibility = 1.0;
   let interpolation = winner_interpolate(resolved.coefficients, vec2f(pixel) + vec2f(0.5), vec2f(settings.dimensions.xy));
   if ((interpolation.flags & WINNER_VALUE_VALID) == 0u) {
-    ${!deferred && profile.finalPixel ? "seed_response_unassigned(pixel, false);" : ""}
+    ${profile.finalPixel ? "seed_response_unassigned(pixel, false);" : ""}
     ${denseUnassignedHdr}
     return;
   }
   let resolved_position = native_resolved_position_weighted(resolved, pixel, interpolation.weights);
   ${
-    deferred
-      ? `var deferred_seed_meta = 0u;
-  {
-    ${deferredSeedBlock}
-  }`
-      : streamed && profile.finalPixel && !gi
-        ? `{
+    streamed && profile.finalPixel && !gi
+      ? `{
     ${seedSurfaceBlock}
   }`
-        : ""
+      : ""
   }
   ${
-    !deferred &&
     profile.physicalSun &&
     !profile.unlit &&
     !profile.bootstrap &&
@@ -2294,7 +2633,7 @@ ${
       : ""
   }
   ${
-    !deferred && profile.finalPixel && !profile.unlit
+    profile.finalPixel && !profile.unlit
       ? `final_pixel_receiver = pixel;
   `
       : ""
@@ -2312,10 +2651,7 @@ ${
 }
 ${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "  eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));\n" : ""}
 ${evaluation}
-${
-  deferred
-    ? ""
-    : /* wgsl */ `  // P is the positive GPU exposure published by radiometry. An artistic lower
+  // P is the positive GPU exposure published by radiometry. An artistic lower
   // floor here would disagree with Sky/Aerial and HDR metering above L=1800.
   let contribution = clamp(
     eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w,

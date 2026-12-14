@@ -51,6 +51,12 @@ export interface MaterialProduct {
     readonly bindings: number;
     readonly alphaCutoff: number;
     readonly alphaHash?: import("../material/AlphaHash.js").AlphaHashProfile;
+    /** Card G.5: optional general optical medium metadata (omitted when default clear/zero absorption). */
+    readonly optical?: Readonly<{
+      readonly attenuationColor: readonly [number, number, number];
+      readonly attenuationDistance: number | null;
+      readonly thicknessFactor: number;
+    }>;
   }[];
 }
 
@@ -212,7 +218,27 @@ export function compileMaterialProduct(
         alphaHash: { scale: material.alpha_hash_scale, domain: [...material.alpha_hash_domain] as [number, number, number, number],
           ...(material.alpha_hash_max_lod < 32 ? { maxLod: material.alpha_hash_max_lod } : {}) }
       } : {}),
-      alphaCutoff: material.alpha_cutoff
+      alphaCutoff: material.alpha_cutoff,
+      ...(material.thickness_factor > 0 ||
+      (Number.isFinite(material.attenuation_distance) && material.attenuation_distance > 0) ||
+      material.attenuation_color.r !== 1 ||
+      material.attenuation_color.g !== 1 ||
+      material.attenuation_color.b !== 1
+        ? {
+            optical: {
+              attenuationColor: [
+                material.attenuation_color.r,
+                material.attenuation_color.g,
+                material.attenuation_color.b
+              ] as const,
+              attenuationDistance:
+                Number.isFinite(material.attenuation_distance) && material.attenuation_distance > 0
+                  ? material.attenuation_distance
+                  : null,
+              thicknessFactor: Math.max(0, material.thickness_factor)
+            }
+          }
+        : {})
     };
   });
   return {
@@ -265,6 +291,18 @@ export function instantiateMaterialProduct(
       material.alpha_hash_scale = instance.alphaHash.scale;
       material.alpha_hash_max_lod = instance.alphaHash.maxLod ?? 32;
       material.alpha_hash_domain = [...instance.alphaHash.domain];
+    }
+    if (instance.optical) {
+      material.attenuation_color.setRGB(
+        instance.optical.attenuationColor[0] ?? 1,
+        instance.optical.attenuationColor[1] ?? 1,
+        instance.optical.attenuationColor[2] ?? 1
+      );
+      material.attenuation_distance =
+        instance.optical.attenuationDistance !== null && instance.optical.attenuationDistance > 0
+          ? instance.optical.attenuationDistance
+          : Infinity;
+      material.thickness_factor = Math.max(0, instance.optical.thicknessFactor ?? 0);
     }
     const nodes: AppearanceNode[] = definition.nodes.map((node, index) => {
       if (node.kind === "parameter") return { ...node, value: values[index]!.map(bitsFloat) };

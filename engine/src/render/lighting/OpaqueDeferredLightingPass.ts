@@ -62,6 +62,8 @@ export interface OpaqueDeferredPrepareDemand {
   readonly localLightCount?: number;
   /** Whether any active local light currently casts shadows; omitted follows profile.localShadows. */
   readonly localShadowCasters?: boolean;
+  /** Whether any authored DirectionalLight is active (evaluated by Pass 2A Direct when localLightCount === 0). */
+  readonly hasDirectionalLights?: boolean;
 }
 
 /** Last encoded sun-shadow pass inputs, exposed through `lastAuditProducts` for devtools probes only. */
@@ -324,6 +326,20 @@ export class OpaqueDeferredLightingPass {
     }
   }
 
+  /** Cold helper for deterministic tests/captures: awaits any in-flight lazy Pass 2B / Pass 2A PSO compilation. */
+  async waitForPendingPipelines(): Promise<void> {
+    const jobs: Promise<void>[] = [];
+    for (const entry of this.envPipelines.values()) {
+      if (entry.pipeline === undefined) jobs.push(entry.ready);
+    }
+    for (const entry of this.localPipelines.values()) {
+      if (entry.pipeline === undefined) jobs.push(entry.ready);
+    }
+    if (jobs.length > 0) {
+      await Promise.allSettled(jobs);
+    }
+  }
+
   /** Live ReSTIR Mode B reservoir memory in bytes (0 B in Direct and Mode A). */
   get restirReservoirBytes(): number {
     if (this.restirReservoirHistory === null || this.restirReservoirIntermediate === null) {
@@ -580,6 +596,13 @@ export class OpaqueDeferredLightingPass {
             );
           }
         }
+      } else if (demand?.hasDirectionalLights) {
+        jobs.push(
+          this.prepareLocal(
+            { ...noContact, localShadows: false },
+            PipelineCompilationPriority.Material
+          )
+        );
       }
     }
     return Promise.all(jobs).then(() => undefined);
@@ -841,7 +864,7 @@ export class OpaqueDeferredLightingPass {
       rw(5),
       rw(6),
       { binding: 7, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
-      texture(8, "uint")
+      read(8)
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       read(0),
@@ -891,7 +914,7 @@ export class OpaqueDeferredLightingPass {
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       texture(4, "unfilterable-float"),
       texture(5, "uint"),
-      texture(6, "uint"),
+      read(6),
       read(7),
       read(8),
       { binding: 9, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
@@ -1012,7 +1035,7 @@ export class OpaqueDeferredLightingPass {
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       texture(4, "unfilterable-float"),
       texture(5, "uint"),
-      texture(6, "uint"),
+      read(6),
       texture(7, "uint"),
       { binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } },
       uniform(9),
@@ -1928,7 +1951,7 @@ export class OpaqueDeferredLightingPass {
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       texture(4, "unfilterable-float"),
       texture(5, "uint"),
-      texture(6, "uint"),
+      read(6),
       ...(localTerms
         ? [{ binding: 7, visibility: COMPUTE, storageTexture: { format: "rgba32uint" as const, access: "write-only" as const } }]
         : [])
@@ -2024,7 +2047,7 @@ export class OpaqueDeferredLightingPass {
       texture(7, "unfilterable-float"),
       texture(8, "unfilterable-float"),
       texture(9, "uint"),
-      texture(10, "uint"),
+      read(10),
       ...(profile.lightingTerms === true && profile.debugView !== true
         ? [
             rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING),
@@ -2355,7 +2378,7 @@ export class OpaqueDeferredLightingPass {
         readonly rt0View: GPUTextureView;
         readonly rt1View: GPUTextureView;
         readonly rt2View: GPUTextureView;
-        readonly rt3View: GPUTextureView;
+        readonly closurePoolBuffer: GPUBuffer;
       };
       readonly deferredLocalDirect?: GPUTexture;
       readonly depth: GPUTexture;
@@ -2530,7 +2553,7 @@ export class OpaqueDeferredLightingPass {
             { binding: 3, resource: megaDiffView },
             { binding: 4, resource: frame.deferredGbuf.rt1View },
             { binding: 5, resource: frame.deferredGbuf.rt2View },
-            { binding: 6, resource: frame.deferredGbuf.rt3View },
+            { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
             { binding: 7, resource: intermediateView },
             { binding: 8, resource: historyView },
             { binding: 9, resource: { buffer: paramsBuf } },
@@ -2626,7 +2649,7 @@ export class OpaqueDeferredLightingPass {
             { binding: 5, resource: { buffer: quadBuffer } },
             { binding: 6, resource: { buffer: metaBuffer } },
             { binding: 7, resource: megaSpecView },
-            { binding: 8, resource: frame.deferredGbuf.rt3View }
+            { binding: 8, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } }
           ]
         });
         const classifyG1Wanted = new Set<number>([0, 1, 3, 4]);
@@ -2642,7 +2665,7 @@ export class OpaqueDeferredLightingPass {
           { binding: 3, resource: megaDiffView },
           { binding: 4, resource: frame.deferredGbuf.rt1View },
           { binding: 5, resource: frame.deferredGbuf.rt2View },
-          { binding: 6, resource: frame.deferredGbuf.rt3View },
+          { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
           { binding: 7, resource: { buffer: quadBuffer } },
           { binding: 8, resource: { buffer: metaBuffer } },
           { binding: 9, resource: megaSpecView }
@@ -2744,7 +2767,7 @@ export class OpaqueDeferredLightingPass {
             { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) },
             { binding: 4, resource: frame.deferredGbuf.rt1View },
             { binding: 5, resource: frame.deferredGbuf.rt2View },
-            { binding: 6, resource: frame.deferredGbuf.rt3View },
+            { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
             ...(localTermsView !== null ? [{ binding: 7, resource: localTermsView }] : [])
           ]
         });
@@ -2901,7 +2924,7 @@ export class OpaqueDeferredLightingPass {
       },
       { binding: 8, resource: frame.deferredGbuf.rt1View },
       { binding: 9, resource: frame.deferredGbuf.rt2View },
-      { binding: 10, resource: frame.deferredGbuf.rt3View }
+      { binding: 10, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } }
     ];
     if (lightingTerms) {
       if (this.lightingTermsBuffer === null || this.lightingTermsBuffer.size !== termsBytes) {

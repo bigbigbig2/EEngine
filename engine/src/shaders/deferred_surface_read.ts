@@ -1,16 +1,31 @@
+import {
+  CLOSURE_PIXEL_FLAG_CANOPY,
+  CLOSURE_PIXEL_FLAG_COAT,
+  CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL,
+  CLOSURE_PIXEL_FLAG_EMISSIVE,
+  CLOSURE_PIXEL_FLAG_SLAB2,
+  CLOSURE_PIXEL_FLAG_TRANSLUCENCY,
+  CLOSURE_TILE_FLAG_CANOPY,
+  CLOSURE_TILE_FLAG_COAT,
+  CLOSURE_TILE_FLAG_EMISSIVE,
+  CLOSURE_TILE_FLAG_SLAB2,
+  CLOSURE_TILE_FLAG_TRANSLUCENCY,
+  SPARSE_CLOSURE_POOL_CODEC_WGSL,
+  SPARSE_CLOSURE_POOL_READ_WGSL
+} from "../gpu/SparseTileClosurePoolAbi.js";
+
 /**
- * Shared Split Unified MRT G-Buffer codec and reader for EEngine's G-Buffer-First deferred pipeline.
+ * Shared Split Unified MRT G-Buffer (`16 B/px` core `RT0..RT2`) + Card G.3 `8x8` Dual-Bitmap `POPC`
+ * Variable-Slab (`0 / 16 / 32 B/px`) OpenPBR 1.1 Sparse Closure Pool codec and reader.
  *
- * Wave 2 Split Unified MRT layout (`16 B/px` Fast Path, `+16 B/px` lazy Extended Path):
+ * Full-screen `RT3` (`31.64 MiB` @ 1080p) and `Scope 365 Extended HW MRT` (`40 B > 32 B` WebGPU Core)
+ * are RETIRED. Main HW MRT is strictly `RT0 (4 B) + RT1 (4 B) + RT2 (8 B) = 16 B/px`
+ * (`renderTargetPixelByteCost = 24 B <= 32 B` Core WebGPU spec):
  *   - `RT0` (`rgba8unorm`, 4 B/px): `vec4f(sqrt(diffuse.rgb), occlusion)` (hardware UNORM8)
- *   - `RT1` (`rgba8unorm`, 4 B/px): `vec4f(sqrt(F0.rgb), roughness)` (hardware UNORM8)
+ *   - `RT1` (`rgba8unorm`, 4 B/px): `vec4f(sqrt(F0.rgb), sqrt(roughness))` (floorless quadratic UNORM8)
  *   - `RT2` (`rg32uint`,   8 B/px): `vec2u(pack2x16snorm(oct16(mapped_normal)), flags)`
- *   - `RT3` (`rgba32uint`, 16 B/px, LAZY): `vec4u(emissive_rgb9e5, coatN_or_sss, trans_rgba8, ext_w)`
- *     allocated ONLY when a scene has extended materials (emissive / coat / translucency / canopy)
- *     and written/read ONLY on the ~5-15% of pixels where `(flags & OPAQUE_DEFERRED_EXT_MASK) != 0u`.
- *
- * Both Compute Pass 1 (micro-tri VisBuffer) and Hardware Raster MRT Pass 1 (Scheme 2B large-tri)
- * share `deferred_pack_mrt(...)` and target the exact same `RT0/RT1/RT2[/RT3]` attachments.
+ *   - `closure_pool` (`storage array<u32>`, 0 B when zero extended materials):
+ *       `32 B/tile` dual-bitmap POPC headers + variable `16 B Slab 1` + on-demand `16 B Slab 2`.
  *
  * `RT2.y` (`flags`) bit allocation (32 bits, zero overlap):
  *   - bit  0      : OPAQUE_DEFERRED_FLAG_VALID (`0x00000001`)
@@ -24,23 +39,20 @@
  *   - bits 25..31 : 7-bit `frame_tag` (`(frame_index & 0x7fu) << 25u`, epoch clear every 128 frames on 8 B/px RT2 only)
  */
 
-/** Fast-path Split Unified MRT footprint: RT0 (4 B) + RT1 (4 B) + RT2 (8 B) = 16 B/px. */
+/** Fast-path Split Unified MRT footprint: RT0 (4 B) + RT1 (4 B) + RT2 (8 B) = 16 B/px (`renderTargetPixelByteCost = 24 B <= 32 B`). */
 export const OPAQUE_DEFERRED_FAST_STRIDE_BYTES = 16;
-/** Lazy extended attachment footprint: RT3 (rgba32uint) = 16 B/px. */
-export const OPAQUE_DEFERRED_EXT_STRIDE_BYTES = 16;
-/** Maximum Split Unified MRT footprint (Fast + Extended): 32 B/px. */
-export const OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES = 32;
+export const OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES = 16;
 
 export const OPAQUE_DEFERRED_RT0_FORMAT = "rgba8unorm" as const;
 export const OPAQUE_DEFERRED_RT1_FORMAT = "rgba8unorm" as const;
 export const OPAQUE_DEFERRED_RT2_FORMAT = "rg32uint" as const;
-export const OPAQUE_DEFERRED_RT3_FORMAT = "rgba32uint" as const;
 
-/** Group 0 non-colliding storage texture bindings in Compute Pass 1 `native_surface.ts`. */
+/** Group 0 non-colliding bindings in Compute Pass 1 `native_surface.ts`. */
 export const OPAQUE_DEFERRED_RT0_BINDING = 3;
 export const OPAQUE_DEFERRED_RT1_BINDING = 6;
 export const OPAQUE_DEFERRED_RT2_BINDING = 9;
-export const OPAQUE_DEFERRED_RT3_BINDING = 10;
+/** Single-buffer Sparse Tile Closure Pool storage binding (replaces retired full-screen RT3 1:1). */
+export const OPAQUE_DEFERRED_CLOSURE_POOL_BINDING = 10;
 
 export const OPAQUE_DEFERRED_FLAG_VALID = 1;
 export const OPAQUE_DEFERRED_FLAG_TRANSLUCENT = 2;
@@ -52,14 +64,14 @@ export const OPAQUE_DEFERRED_FRAME_TAG_SHIFT = 25;
 export const OPAQUE_DEFERRED_FRAME_TAG_MASK = 0x7f;
 export const OPAQUE_DEFERRED_VALID_TAG_MASK = 0xfe000001;
 
-/** RT3 extended payload presence bitmask (only ~5-15% of pixels touch RT3). */
+/** Sparse closure presence bitmask (only ~5-15% of pixels touch closure_pool). */
 export const OPAQUE_DEFERRED_EXT_MASK =
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT |
   OPAQUE_DEFERRED_FLAG_COAT |
   OPAQUE_DEFERRED_FLAG_EMISSIVE |
   OPAQUE_DEFERRED_FLAG_CANOPY;
 
-/** RT3 mask required by Pass 2A (omits EMISSIVE which is only consumed by Pass 2B). */
+/** Sparse closure mask required by Pass 2A (omits EMISSIVE which is only consumed by Pass 2B). */
 export const OPAQUE_DEFERRED_LOCAL_EXT_MASK =
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT |
   OPAQUE_DEFERRED_FLAG_COAT |
@@ -86,7 +98,7 @@ fn deferred_oct_decode(e: vec2f) -> vec3f {
   return select(vec3f(0.0, 0.0, 1.0), n * inverseSqrt(max(len2, 1.0e-20)), len2 > 1.0e-20);
 }
 
-// Signed 8-bit x 2 octahedral packing for geometry_normal (exact 0 on axis-aligned faces, ~0.4 deg step).
+// Signed 8-bit x 2 octahedral packing for geometry_normal & distinct coat normals (exact 0 on axis-aligned faces, ~0.4 deg step).
 fn deferred_pack_oct8(n: vec3f) -> u32 {
   let e = clamp(deferred_oct_encode(n), vec2f(-1.0), vec2f(1.0));
   let q = vec2u(vec2i(round(e * 127.0)) + vec2i(127));
@@ -96,30 +108,6 @@ fn deferred_pack_oct8(n: vec3f) -> u32 {
 fn deferred_unpack_oct8(packed16: u32) -> vec3f {
   let e = (vec2f(f32(packed16 & 255u), f32((packed16 >> 8u) & 255u)) - vec2f(127.0)) * (1.0 / 127.0);
   return deferred_oct_decode(e);
-}
-
-// 24-bit signed oct12 (0.02 deg step) + 8-bit subsurfacePower for dual coat+translucent pixels (e.g. rain-wet foliage).
-fn deferred_pack_oct12_subpower(n: vec3f, sub_power_norm: f32) -> u32 {
-  let e = clamp(deferred_oct_encode(n), vec2f(-1.0), vec2f(1.0));
-  let q = vec2u(vec2i(round(e * 2047.0)) + vec2i(2047));
-  let sp = u32(round(clamp(sub_power_norm, 0.0, 1.0) * 255.0));
-  return (q.x & 4095u) | ((q.y & 4095u) << 12u) | ((sp & 255u) << 24u);
-}
-
-fn deferred_unpack_oct12_normal(packed: u32) -> vec3f {
-  let e = (vec2f(f32(packed & 4095u), f32((packed >> 12u) & 4095u)) - vec2f(2047.0)) * (1.0 / 2047.0);
-  return deferred_oct_decode(e);
-}
-
-fn deferred_unpack_oct12_subpower(packed: u32) -> f32 {
-  return 0.5 + f32((packed >> 24u) & 255u) * (63.5 / 255.0);
-}
-
-fn deferred_unpack_coat_normal(rt3_y: u32, has_translucent: bool) -> vec3f {
-  if (has_translucent) {
-    return deferred_unpack_oct12_normal(rt3_y);
-  }
-  return deferred_oct_decode(unpack2x16snorm(rt3_y));
 }
 
 fn deferred_expected_valid_flags(frame_index: u32) -> u32 {
@@ -143,7 +131,7 @@ fn deferred_decode_roughness(enc: f32) -> f32 {
 `;
 
 export const DEFERRED_RGB9E5_CODEC_WGSL = /* wgsl */ `
-// IEEE / DXGI shared-exponent RGB9E5 HDR codec ([0, 65408] in 1 u32 = 4 B/px) for sparse RT3 emissive.
+// IEEE / DXGI shared-exponent RGB9E5 HDR codec ([0, 65408] in 1 u32 = 4 B/px) for sparse Slab 1 emissive.
 fn deferred_pack_rgb9e5(rgb_in: vec3f) -> u32 {
   let rgb = clamp(rgb_in, vec3f(0.0), vec3f(65408.0));
   let max_c = max(rgb.x, max(rgb.y, rgb.z));
@@ -176,18 +164,22 @@ fn deferred_unpack_rgb9e5(packed: u32) -> vec3f {
 export const DEFERRED_CODEC_WGSL = `${DEFERRED_OCT_CODEC_WGSL}\n${DEFERRED_RGB9E5_CODEC_WGSL}`;
 
 /**
- * Shared pure packer returning Split Unified MRT payloads (`RT0/RT1/RT2/RT3`) for BOTH
- * Compute Pass 1 (micro-tri VisBuffer) and HW Raster MRT Pass 1 (Scheme 2B large-tri).
+ * Shared pure packer returning Split Unified MRT (`RT0..RT2`) + optional variable-slab OpenPBR 1.1
+ * closure records (`Slab 1` + on-demand `Slab 2`) for Pass 1 (`NativeSurface`) and `Fast HW MRT`.
  */
 export const DEFERRED_PACK_MRT_WGSL = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_CODEC_WGSL}
 
 struct DeferredPackedMrt {
   rt0: vec4f,
   rt1: vec4f,
   rt2: vec2u,
-  rt3: vec4u,
-  has_ext: bool,
+  has_slab1: bool,
+  has_slab2: bool,
+  tile_flags: u32,
+  slab1: vec4u,
+  slab2: vec4u,
 }
 
 fn deferred_pack_mrt(
@@ -221,34 +213,55 @@ fn deferred_pack_mrt(
   let rt0 = vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0));
   let rt1 = vec4f(f0_enc, deferred_encode_roughness(material.roughness));
   let rt2 = vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags);
-  let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u;
-  var rt3 = vec4u(0u);
-  if (has_ext) {
-    let packed_emissive = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
-    let sub_thick = clamp(material.subsurfaceThickness, 0.0, 1.0);
-    let sub_power_norm = clamp((material.subsurfacePower - 0.5) * (1.0 / 63.5), 0.0, 1.0);
-    let ext_y = select(
-      pack4x8unorm(vec4f(sub_thick, sub_power_norm, clamp(canopy_atten, 0.0, 1.0), 0.0)),
-      select(
-        pack2x16snorm(deferred_oct_encode(material.coatNormal)),
-        deferred_pack_oct12_subpower(material.coatNormal, sub_power_norm),
-        has_translucency
-      ),
-      has_coat
-    );
-    let ext_z = pack4x8unorm(vec4f(
-      clamp(material.translucency, vec3f(0.0), vec3f(1.0)),
-      clamp(material.translucencyWeight, 0.0, 1.0)
-    ));
-    let ext_w = pack4x8unorm(vec4f(
+
+  let has_slab2 = has_translucency;
+  let has_slab1 = has_emissive || has_coat || has_canopy || has_slab2;
+  var tile_flags = 0u;
+  var slab1 = vec4u(0u);
+  var slab2 = vec4u(0u);
+
+  if (has_slab1) {
+    if (has_emissive) { tile_flags |= ${CLOSURE_TILE_FLAG_EMISSIVE}u; }
+    if (has_coat) { tile_flags |= ${CLOSURE_TILE_FLAG_COAT}u; }
+    if (has_translucency) { tile_flags |= ${CLOSURE_TILE_FLAG_TRANSLUCENCY}u; }
+    if (has_canopy) { tile_flags |= ${CLOSURE_TILE_FLAG_CANOPY}u; }
+    if (has_slab2) { tile_flags |= ${CLOSURE_TILE_FLAG_SLAB2}u; }
+
+    var pflags = 0u;
+    if (has_emissive) { pflags |= ${CLOSURE_PIXEL_FLAG_EMISSIVE}u; }
+    if (has_coat) { pflags |= ${CLOSURE_PIXEL_FLAG_COAT}u; }
+    if (has_translucency) { pflags |= ${CLOSURE_PIXEL_FLAG_TRANSLUCENCY}u; }
+    if (has_canopy) { pflags |= ${CLOSURE_PIXEL_FLAG_CANOPY}u; }
+    if (has_slab2) { pflags |= ${CLOSURE_PIXEL_FLAG_SLAB2}u; }
+    let coat_same_n = !has_coat || dot(material.coatNormal, mapped_normal) > 0.9999;
+    if (coat_same_n) { pflags |= ${CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL}u; }
+
+    let w0 = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
+    // OpenPBR 1.1 Slab 1: w1 = (coat_weight, coat_rough_enc, coat_darkening=1.0, coat_eta_norm=1.5->0.333)
+    let w1 = pack4x8unorm(vec4f(
       clamp(material.coatFactor, 0.0, 1.0),
       deferred_encode_roughness(material.coatRoughness),
-      clamp(canopy_atten, 0.0, 1.0),
-      sub_thick
+      1.0,
+      (1.5 - 1.0) / 1.5
     ));
-    rt3 = vec4u(packed_emissive, ext_y, ext_z, ext_w);
+    let coat_oct = select(deferred_pack_oct8(material.coatNormal), 0u, coat_same_n);
+    let w2 = (coat_oct & 0xffffu) | ((pflags & 255u) << 24u);
+    let canopy_u8 = u32(round(clamp(canopy_atten, 0.0, 1.0) * 255.0)) & 255u;
+    let w3 = closure_pack_rgb565(vec3f(1.0)) | (canopy_u8 << 16u);
+    slab1 = vec4u(w0, w1, w2, w3);
+
+    if (has_slab2) {
+      let sub_thick_u8 = u32(round(clamp(material.subsurfaceThickness, 0.0, 1.0) * 255.0)) & 255u;
+      let sub_pow_u8 = u32(round(clamp((material.subsurfacePower - 0.5) * (1.0 / 63.5), 0.0, 1.0) * 255.0)) & 255u;
+      slab2 = vec4u(
+        pack4x8unorm(vec4f(1.0, 1.0, 1.0, 0.0)),
+        0u,
+        closure_pack_rgb565(vec3f(1.0)) | (sub_thick_u8 << 16u) | (sub_pow_u8 << 24u),
+        pack4x8unorm(vec4f(clamp(material.translucency, vec3f(0.0), vec3f(1.0)), clamp(material.translucencyWeight, 0.0, 1.0)))
+      );
+    }
   }
-  return DeferredPackedMrt(rt0, rt1, rt2, rt3, has_ext);
+  return DeferredPackedMrt(rt0, rt1, rt2, has_slab1, has_slab2, tile_flags, slab1, slab2);
 }
 
 struct DeferredPackedFastMrt {
@@ -285,7 +298,7 @@ fn deferred_pack_mrt_fast(
 }
 `;
 
-/** Lightweight Split MRT RT2 normal reader for ContactAO / GI (reads ONLY 8 B/px `RT2`, never RT0/RT1/RT3). */
+/** Lightweight Split MRT RT2 normal reader for ContactAO / GI (reads ONLY 8 B/px `RT2`). */
 export const DEFERRED_SURFACE_READ_NORMAL_WGSL = /* wgsl */ `
 ${DEFERRED_OCT_CODEC_WGSL}
 
@@ -321,7 +334,8 @@ fn deferred_reconstruct_position(pixel: vec2u, dims: vec2u, reverse_z: f32, inv_
 `;
 
 export const DEFERRED_LOCAL_UNPACK_WGSL = /* wgsl */ `
-${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 
 struct DeferredLocalSurfaceUnpacked {
@@ -331,7 +345,7 @@ struct DeferredLocalSurfaceUnpacked {
   canopy_atten: f32,
 }
 
-fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfaceUnpacked {
+fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSlab1Load) -> DeferredLocalSurfaceUnpacked {
   var out: DeferredLocalSurfaceUnpacked;
   let diff_occ = textureLoad(deferred_rt0, vec2i(pixel), 0);
   let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
@@ -356,30 +370,22 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
   mat.coatNormal = mapped;
 
   var canopy_atten = 1.0;
-  if ((flags & ${OPAQUE_DEFERRED_LOCAL_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
-    let g1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-    let ext_w = unpack4x8unorm(g1.w);
+  if (s1.valid) {
     if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
-      canopy_atten = ext_w.z;
+      canopy_atten = closure_slab1_canopy_atten(s1);
     }
-    let has_coat = (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
-    let has_translucent = (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
-    if (has_coat) {
-      mat.coatFactor = ext_w.x;
-      mat.coatRoughness = deferred_decode_roughness(ext_w.y);
-      mat.coatNormal = deferred_unpack_coat_normal(g1.y, has_translucent);
+    if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+      mat.coatFactor = closure_slab1_coat_weight(s1);
+      mat.coatRoughness = closure_slab1_coat_roughness(s1);
+      mat.coatNormal = closure_slab1_coat_normal(s1, mapped);
     }
-    if (has_translucent) {
-      let trans = unpack4x8unorm(g1.z);
-      mat.translucency = trans.rgb;
-      mat.translucencyWeight = trans.a;
-      if (!has_coat) {
-        let sub_p = unpack4x8unorm(g1.y);
-        mat.subsurfaceThickness = sub_p.x;
-        mat.subsurfacePower = 0.5 + sub_p.y * 63.5;
-      } else {
-        mat.subsurfaceThickness = ext_w.w;
-        mat.subsurfacePower = deferred_unpack_oct12_subpower(g1.y);
+    if ((flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u) {
+      let s2 = closure_pool_load_slab2(s1);
+      if (s2.valid) {
+        mat.translucency = closure_slab2_translucency_color(s2);
+        mat.translucencyWeight = closure_slab2_translucency_weight(s2);
+        mat.subsurfaceThickness = closure_slab2_subsurface_thickness(s2);
+        mat.subsurfacePower = closure_slab2_subsurface_power(s2);
       }
     }
   }
@@ -389,6 +395,14 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
   out.geometry_normal = geom;
   out.canopy_atten = canopy_atten;
   return out;
+}
+
+fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfaceUnpacked {
+  var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if ((rt2.y & ${OPAQUE_DEFERRED_LOCAL_EXT_MASK}u) != 0u && closure_pool_active()) {
+    s1 = closure_pool_load_slab1(pixel);
+  }
+  return deferred_surface_unpack_local_with_s1(pixel, rt2, s1);
 }
 
 fn deferred_unpack_local_fast(pixel: vec2u, mapped_normal: vec3f) -> StandardMaterial {
@@ -413,19 +427,29 @@ fn deferred_unpack_local_fast(pixel: vec2u, mapped_normal: vec3f) -> StandardMat
   );
 }
 
+fn deferred_read_coat_normal_from_s1(s1: ClosureSlab1Load, flags: u32, fallback: vec3f) -> vec3f {
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && s1.valid && closure_slab1_coat_weight(s1) > 0.0) {
+    return closure_slab1_coat_normal(s1, fallback);
+  }
+  return fallback;
+}
+
 fn deferred_read_coat_normal(pixel: vec2u, flags: u32, fallback: vec3f) -> vec3f {
-  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
-    let g1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-    if (unpack4x8unorm(g1.w).x > 0.0) {
-      return deferred_unpack_coat_normal(g1.y, (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u);
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && closure_pool_active()) {
+    let s1 = closure_pool_load_slab1(pixel);
+    if (s1.valid && closure_slab1_coat_weight(s1) > 0.0) {
+      return closure_slab1_coat_normal(s1, fallback);
     }
   }
   return fallback;
 }
 
 fn deferred_read_canopy_atten(pixel: vec2u, flags: u32) -> f32 {
-  if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
-    return unpack4x8unorm(textureLoad(deferred_rt3, vec2i(pixel), 0).w).z;
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u && closure_pool_active()) {
+    let s1 = closure_pool_load_slab1(pixel);
+    if (s1.valid) {
+      return closure_slab1_canopy_atten(s1);
+    }
   }
   return 1.0;
 }
@@ -433,6 +457,7 @@ fn deferred_read_canopy_atten(pixel: vec2u, flags: u32) -> f32 {
 
 export const DEFERRED_UNPACK_WGSL = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 
 struct DeferredSurfaceUnpacked {
@@ -473,33 +498,28 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   var base_radiance = vec3f(0.0);
   var canopy_atten = 1.0;
 
-  if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
-    let g1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-    let ext_w = unpack4x8unorm(g1.w);
-    if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {
-      base_radiance = deferred_unpack_rgb9e5(g1.x);
-    }
-    if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
-      canopy_atten = ext_w.z;
-    }
-    let has_coat = (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
-    let has_translucent = (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
-    if (has_coat) {
-      mat.coatFactor = ext_w.x;
-      mat.coatRoughness = deferred_decode_roughness(ext_w.y);
-      mat.coatNormal = deferred_unpack_coat_normal(g1.y, has_translucent);
-    }
-    if (has_translucent) {
-      let trans = unpack4x8unorm(g1.z);
-      mat.translucency = trans.rgb;
-      mat.translucencyWeight = trans.a;
-      if (!has_coat) {
-        let sub_p = unpack4x8unorm(g1.y);
-        mat.subsurfaceThickness = sub_p.x;
-        mat.subsurfacePower = 0.5 + sub_p.y * 63.5;
-      } else {
-        mat.subsurfaceThickness = ext_w.w;
-        mat.subsurfacePower = deferred_unpack_oct12_subpower(g1.y);
+  if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && closure_pool_active()) {
+    let s1 = closure_pool_load_slab1(pixel);
+    if (s1.valid) {
+      if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {
+        base_radiance = closure_slab1_emissive(s1);
+      }
+      if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
+        canopy_atten = closure_slab1_canopy_atten(s1);
+      }
+      if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+        mat.coatFactor = closure_slab1_coat_weight(s1);
+        mat.coatRoughness = closure_slab1_coat_roughness(s1);
+        mat.coatNormal = closure_slab1_coat_normal(s1, mapped);
+      }
+      if ((flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u) {
+        let s2 = closure_pool_load_slab2(s1);
+        if (s2.valid) {
+          mat.translucency = closure_slab2_translucency_color(s2);
+          mat.translucencyWeight = closure_slab2_translucency_weight(s2);
+          mat.subsurfaceThickness = closure_slab2_subsurface_thickness(s2);
+          mat.subsurfacePower = closure_slab2_subsurface_power(s2);
+        }
       }
     }
   }

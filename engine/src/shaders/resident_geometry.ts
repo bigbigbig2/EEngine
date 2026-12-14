@@ -36,6 +36,25 @@ fn resident_triangle(cluster: HotRasterCluster, primitive: u32) -> vec3u {
   return vec3u(w & 255u, (w >> 8u) & 255u, (w >> 16u) & 255u);
 }
 
+/** Card G.4d: reads packed 8-bit secondary slots (s1, s2) for primitive (s0 === primitive). */
+fn resident_provoking_secondary(cluster: HotRasterCluster, primitive: u32) -> vec2u {
+  let tri_count = hot_raster_triangle_count(cluster);
+  let w = resident_bank_word(hot_raster_bank(cluster), cluster.tri_word + tri_count + (primitive >> 1u));
+  let half = (w >> ((primitive & 1u) * 16u)) & 0xffffu;
+  return vec2u(half & 255u, (half >> 8u) & 255u);
+}
+
+/** Card G.4d: maps an 8-bit provoking slot (0..255) back to original local vertex (0..127). */
+fn resident_provoking_vertex(cluster: HotRasterCluster, slot8: u32) -> u32 {
+  if (!hot_raster_has_provoking_8bit(cluster)) {
+    return slot8 & 127u;
+  }
+  let tri_count = hot_raster_triangle_count(cluster);
+  let reorder_base = cluster.tri_word + tri_count + ((tri_count + 1u) >> 1u);
+  let w = resident_bank_word(hot_raster_bank(cluster), reorder_base + (slot8 >> 2u));
+  return (w >> ((slot8 & 3u) * 8u)) & 255u;
+}
+
 fn resident_normal(cluster: HotRasterCluster, vertex: u32) -> vec3f {
   let stride = hot_raster_aos_stride_words(cluster);
   if (stride == 0u) {

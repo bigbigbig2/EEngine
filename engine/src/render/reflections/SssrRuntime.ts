@@ -14,10 +14,10 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
+import { SPARSE_CLOSURE_POOL_META_BYTES } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
   OPAQUE_DEFERRED_RT1_FORMAT,
-  OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_FORMAT
+  OPAQUE_DEFERRED_RT2_FORMAT
 } from "../../shaders/deferred_surface_read.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import {
@@ -88,7 +88,7 @@ export interface SssrFrameInput {
   readonly height: number;
   readonly gbufRt1: GPUTexture;
   readonly gbufRt2: GPUTexture;
-  readonly gbufRt3: GPUTexture;
+  readonly gbufClosurePool: GPUBuffer;
   readonly gbufFrameIndex: number;
   readonly depth: GPUTexture;
   /** Shared FrameProgram `nearest-depth` (`rg32float`, logical mips 1..6, half extent). */
@@ -177,6 +177,7 @@ interface PendingFrame {
 }
 
 interface SssrPrograms {
+  readonly classifyG0Layout: GPUBindGroupLayout;
   readonly traceG0Layout: GPUBindGroupLayout;
   readonly classifyG1Layout: GPUBindGroupLayout;
   readonly traceG1Layout: GPUBindGroupLayout;
@@ -333,16 +334,26 @@ export class SssrRuntime {
   private static getOrCreatePrograms(device: GPUDevice): SssrPrograms {
     let programs = programsByDevice.get(device);
     if (!programs) {
-      const traceG0Layout = device.createBindGroupLayout({
-        label: "Refl/trace g0 MRT+depth",
+      const classifyG0Layout = device.createBindGroupLayout({
+        label: "Refl/classify g0 MRT+closure+depth",
         entries: [
           uniform(0),
           sampled(1, "unfilterable-float"),
           sampled(2, "uint"),
-          sampled(3, "uint"),
+          storage(3, false),
           sampled(4, "depth"),
           sampled(5, "unfilterable-float"),
           sampled(6, "uint"),
+          storage(7, false)
+        ]
+      });
+      const traceG0Layout = device.createBindGroupLayout({
+        label: "Refl/trace g0 MRT+depth",
+        entries: [
+          uniform(0),
+          sampled(2, "uint"),
+          sampled(4, "depth"),
+          sampled(5, "unfilterable-float"),
           storage(7, false)
         ]
       });
@@ -459,6 +470,7 @@ export class SssrRuntime {
         ]
       });
       programs = {
+        classifyG0Layout,
         traceG0Layout,
         classifyG1Layout,
         traceG1Layout,
@@ -512,7 +524,7 @@ export class SssrRuntime {
         case "classify":
           code = reflClassifyWgsl(false);
           layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.traceG0Layout, this.programs.classifyG1Layout]
+            bindGroupLayouts: [this.programs.classifyG0Layout, this.programs.classifyG1Layout]
           });
           break;
         case "trace":
@@ -744,16 +756,10 @@ export class SssrRuntime {
       }
     }
     if (
-      input.gbufRt3.format !== OPAQUE_DEFERRED_RT3_FORMAT ||
-      input.gbufRt3.depthOrArrayLayers !== 1 ||
-      input.gbufRt3.sampleCount !== 1 ||
-      (input.gbufRt3.usage & GPUTextureUsage.TEXTURE_BINDING) === 0 ||
-      !(
-        (input.gbufRt3.width === input.width && input.gbufRt3.height === input.height) ||
-        (input.gbufRt3.width === 1 && input.gbufRt3.height === 1)
-      )
+      (input.gbufClosurePool.usage & GPUBufferUsage.STORAGE) === 0 ||
+      input.gbufClosurePool.size < SPARSE_CLOSURE_POOL_META_BYTES
     ) {
-      throw new RangeError("Refl input RT3 does not match viewport or 1x1 dummy contract");
+      throw new RangeError("Refl input sparse closure pool does not match storage buffer contract");
     }
     if (
       input.seed.format !== NATIVE_TEMPORAL_SEED_FORMAT ||
@@ -1173,16 +1179,26 @@ export class SssrRuntime {
       throw new Error(`Unified Reflections pipeline ${traceStage} was not prepared`);
     }
 
-    const traceG0 = this.groups.create(this.device, {
-      layout: this.programs.traceG0Layout,
+    const classifyG0 = this.groups.create(this.device, {
+      layout: this.programs.classifyG0Layout,
       entries: [
         { binding: 0, resource: { buffer: set.uniform } },
         { binding: 1, resource: this.view(input.gbufRt1) },
         { binding: 2, resource: this.view(input.gbufRt2) },
-        { binding: 3, resource: this.view(input.gbufRt3) },
+        { binding: 3, resource: { buffer: input.gbufClosurePool } },
         { binding: 4, resource: this.view(input.depth) },
         { binding: 5, resource: this.view(input.nearestDepth) },
         { binding: 6, resource: this.view(input.identity) },
+        { binding: 7, resource: { buffer: input.currentExposure, size: 4 } }
+      ]
+    });
+    const traceG0 = this.groups.create(this.device, {
+      layout: this.programs.traceG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 2, resource: this.view(input.gbufRt2) },
+        { binding: 4, resource: this.view(input.depth) },
+        { binding: 5, resource: this.view(input.nearestDepth) },
         { binding: 7, resource: { buffer: input.currentExposure, size: 4 } }
       ]
     });
@@ -1263,7 +1279,7 @@ export class SssrRuntime {
     // Distinct Scope per stage (plan V2 §2.3): Trace 184, Denoise 185, so P1 never sums both under one model.
     const tracePass = beginNativeComputePass(encoder, 184, { label: "Refl/Trace" });
     tracePass.setPipeline(classifyPipe);
-    tracePass.setBindGroup(0, traceG0);
+    tracePass.setBindGroup(0, classifyG0);
     tracePass.setBindGroup(1, classifyG1);
     tracePass.dispatchWorkgroups(set.capacity.tilesX, set.capacity.tilesY);
 

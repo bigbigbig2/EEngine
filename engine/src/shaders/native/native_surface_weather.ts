@@ -497,6 +497,8 @@ fn native_apply_surface_weather(
       // Ice dielectric IOR = 1.31 -> F0 = 0.0180 (powdery snow multi-scatter micro-lobe ~0.020..0.024)
       (*material).specularF0 = mix((*material).specularF0, vec3f(0.020, 0.021, 0.024), snow_mask);
       (*material).coatFactor = (*material).coatFactor * (1.0 - snow_mask);
+      // Card G.5: Snow-capped canopy boughs suppress backlit leaf translucency 1:1 with foliage_weather.ts impostors.
+      (*material).translucencyWeight = (*material).translucencyWeight * (1.0 - snow_mask * 0.85);
 
       // Intrinsic world-space micro-crystal facets (ZERO sun_dir / view_dir in G-buffer; real GGX flashes sunlit crystals!)
       let sparkle_cfg = clamp(surface_weather.puddle_and_snow_tuning.w, 0.0, 1.0);

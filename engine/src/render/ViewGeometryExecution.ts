@@ -16,6 +16,13 @@ import {
   NATIVE_SURFACE_WEATHER_UNIFORM_BINDING
 } from "../shaders/native/native_surface_weather.js";
 import { NATIVE_CANOPY_VOLUME_BINDING } from "../shaders/foliage/foliage_optics.js";
+import {
+  NATIVE_MRT_CLOSURE_CTRL_BINDING,
+  NATIVE_MRT_CLOSURE_POOL_BINDING,
+  SPARSE_CLOSURE_CTRL_META_WORDS,
+  SPARSE_CLOSURE_POOL_META_BYTES,
+  TILE_CLOSURE_PRE_ALLOC_WGSL
+} from "../gpu/SparseTileClosurePoolAbi.js";
 import { nativeExecutionDispatch } from "./surface/NativeExecutionBins.js";
 import type { DeferredGbufSet } from "./surface/NativeSurface.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
@@ -108,6 +115,7 @@ interface PipelinePack {
   readonly swRasterLayout: GPUBindGroupLayout;
   readonly swPrepareVis32Layout?: GPUBindGroupLayout;
   readonly swVis32Layout?: GPUBindGroupLayout;
+  readonly closurePreAllocLayout: GPUBindGroupLayout;
   readonly swMergeLayout: GPUBindGroupLayout;
   readonly swMergeDescriptor: {
     readonly layout: { readonly bindGroupLayouts: readonly { readonly entries: readonly GPUBindGroupLayoutEntry[] }[] };
@@ -150,6 +158,7 @@ interface PipelinePack {
   readonly swPrepareVis32?: PreparedComputePipeline;
   readonly swVis32?: PreparedComputePipeline;
   readonly swOverflow32?: PreparedComputePipeline;
+  readonly closurePreAlloc: PreparedComputePipeline;
   readonly ready: Promise<void>;
 }
 const packs = new WeakMap<GPUDevice, Map<string, PipelinePack>>();
@@ -265,6 +274,14 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
   const swMerge: GPUBindGroupLayoutEntry[] = specA
     ? [uniform(0, 96, 3), read(1, 2), read(2, 2), read(3, 2)]
     : [uniform(0, 96, 3), read(1, 2), read(2, 2)];
+  const closurePreAlloc: GPUBindGroupLayoutEntry[] = [
+    uniform(0, 16),
+    { binding: 1, visibility: 4, texture: { sampleType: "uint", viewDimension: "2d" } },
+    read(2),
+    read(3),
+    write(4),
+    write(5)
+  ];
   return {
     cullGroups,
     cullPrepare,
@@ -280,7 +297,8 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     swRaster,
     swPrepareVis32,
     swVis32,
-    swMerge
+    swMerge,
+    closurePreAlloc
   };
 }
 
@@ -355,6 +373,7 @@ function pipelinePack(
     ? undefined
     : device.createBindGroupLayout({ entries: entries.swPrepareVis32 });
   const swVis32Layout = specA ? undefined : device.createBindGroupLayout({ entries: entries.swVis32 });
+  const closurePreAllocLayout = device.createBindGroupLayout({ entries: entries.closurePreAlloc });
   const swMergeLayout = graphics.pipeline_layouts
     ? graphics.pipeline_layouts.obtainBindGroupLayout({ entries: entries.swMerge })
     : device.createBindGroupLayout({ entries: entries.swMerge });
@@ -398,6 +417,10 @@ function pipelinePack(
   const swRasterModule = device.createShaderModule({
     code: specA ? swRasterSpecAWgsl(banks) : swRasterSpecBWgsl(banks, capabilities),
     label: specA ? "Geometry/SW micro-tri raster Spec A (64-bit)" : "Geometry/SW micro-tri raster Spec B (32-bit 2-pass)"
+  });
+  const closurePreAllocModule = device.createShaderModule({
+    code: TILE_CLOSURE_PRE_ALLOC_WGSL,
+    label: "Geometry/2B TileClosurePreAlloc"
   });
   const swMergeCode = swRasterMergeWgsl(specA, capabilities.fragmentDepth);
   const swMergeDescriptor = {
@@ -542,6 +565,12 @@ function pipelinePack(
   const swOverflow32 = specA
     ? undefined
     : compute("Geometry/sw_raster_vis_overflow_32", swRasterModule, "sw_raster_vis_overflow_32", [swRasterLayout]);
+  const closurePreAlloc = compute(
+    "Geometry/2B TileClosurePreAlloc",
+    closurePreAllocModule,
+    "pre_alloc_extended_tiles",
+    [closurePreAllocLayout]
+  );
 
   const ready = Promise.all([
     cullGroups.prepare(),
@@ -570,6 +599,7 @@ function pipelinePack(
     ...(swPrepareVis32 ? [swPrepareVis32.prepare()] : []),
     ...(swVis32 ? [swVis32.prepare()] : []),
     ...(swOverflow32 ? [swOverflow32.prepare()] : []),
+    closurePreAlloc.prepare(),
     ...(graphics.render_pipelines ? [graphics.render_pipelines.prepare(swMergeDescriptor)] : []),
     prepareGeometryDemandSnapshot(device)
   ]).then(() => undefined);
@@ -590,6 +620,7 @@ function pipelinePack(
     swRasterLayout,
     swPrepareVis32Layout,
     swVis32Layout,
+    closurePreAllocLayout,
     swMergeLayout,
     swMergeDescriptor,
     cullGroups,
@@ -618,6 +649,7 @@ function pipelinePack(
     swPrepareVis32,
     swVis32,
     swOverflow32,
+    closurePreAlloc,
     ready
   };
   profiles.set(key, result);
@@ -632,7 +664,8 @@ interface Route {
 interface MrtRoute {
   readonly pipeline: GPURenderPipeline;
   readonly bin: number;
-  readonly group0: GPUBindGroup;
+  readonly group0Layout: GPUBindGroupLayout;
+  readonly group0BaseEntries: readonly GPUBindGroupEntry[];
   readonly group3: GPUBindGroup;
   readonly group1Layout: GPUBindGroupLayout;
   readonly group1StaticEntries: readonly GPUBindGroupEntry[];
@@ -640,6 +673,7 @@ interface MrtRoute {
   readonly needsPhysicalSun: boolean;
   readonly needsSurfaceWeather: boolean;
   readonly needsFoliageOptics: boolean;
+  readonly needsClosurePool: boolean;
   readonly group2: GPUBindGroup;
 }
 interface WindVelocityRoute {
@@ -664,6 +698,7 @@ export interface ViewGeometryScheme2BOptions {
   readonly mrt: DeferredGbufSet;
   readonly clearRt2: boolean;
   readonly onRt2Cleared?: () => void;
+  readonly onClosureCleared?: () => void;
   readonly vtFeedbackTarget?: ViewGeometryVtFeedbackTarget;
   readonly surfaceWeatherUniform?: GPUBuffer;
   readonly precipitationOcclusionPacked?: GPUBuffer;
@@ -809,10 +844,10 @@ export class ViewGeometryExecution {
     return this.#dispatchArguments;
   }
   get hasScheme2BMrtRoutes(): boolean {
-    return this.#fastMrtRoutes.length > 0 || this.#extMrtRoutes.length > 0;
+    return this.#fastMrtRoutes.length > 0;
   }
   get mrtClassCount(): number {
-    return this.#fastMrtRoutes.length + this.#extMrtRoutes.length;
+    return this.#fastMrtRoutes.length;
   }
   get fastMrtRouteCount(): number {
     return this.#fastMrtRoutes.length;
@@ -821,7 +856,7 @@ export class ViewGeometryExecution {
     return this.#skipRecoveryThisFrame;
   }
   get extMrtRouteCount(): number {
-    return this.#extMrtRoutes.length;
+    return 0;
   }
   get hasVtFeedbackRoutes(): boolean {
     return this.#vtFeedbackRoutes.length > 0;
@@ -930,19 +965,20 @@ export class ViewGeometryExecution {
   readonly #depthIdRoutes: readonly Route[];
   readonly #depthIdBundles: readonly GPURenderBundle[] | null;
   readonly #fastMrtRoutes: readonly MrtRoute[];
-  readonly #extMrtRoutes: readonly MrtRoute[];
+  readonly #hasExtendedSparseMrtRoutes: boolean;
+  readonly #rasterDirectory: GPUBuffer;
+  readonly #closurePreAllocSettings: GPUBuffer;
+  readonly #closurePreAllocWords = new Uint32Array(4);
+  #closurePreAllocTilesX = 0;
+  #closurePreAllocTilesY = 0;
   #fastMrtBundleCache?: {
+    readonly visibility: GPUTextureView;
     readonly sun: GPUBuffer | null | undefined;
     readonly weather: GPUBuffer;
     readonly occlusion: GPUBuffer;
     readonly canopy: GPUBuffer;
-    readonly bundles: readonly GPURenderBundle[];
-  };
-  #extMrtBundleCache?: {
-    readonly sun: GPUBuffer | null | undefined;
-    readonly weather: GPUBuffer;
-    readonly occlusion: GPUBuffer;
-    readonly canopy: GPUBuffer;
+    readonly closurePool: GPUBuffer;
+    readonly closureCtrl: GPUBuffer;
     readonly bundles: readonly GPURenderBundle[];
   };
   readonly #vtFeedbackRoutes: readonly Route[];
@@ -1033,6 +1069,7 @@ export class ViewGeometryExecution {
     this.#pack.swPrepareVis32?.requirePrepared();
     this.#pack.swVis32?.requirePrepared();
     this.#pack.swOverflow32?.requirePrepared();
+    this.#pack.closurePreAlloc.requirePrepared();
     const publication = runtime.nativeMaterials.publication;
     this.#visBinCount =
       (role === "transparent"
@@ -1340,7 +1377,6 @@ export class ViewGeometryExecution {
               depthIdRoutes: [],
               depthIdBundles: null,
               fastMrtRoutes: [],
-              extMrtRoutes: [],
               vtFeedbackRoutes: [],
               vtFeedbackBundles: null,
               windVelocityRoutes: [],
@@ -1351,7 +1387,13 @@ export class ViewGeometryExecution {
       this.#depthIdRoutes = builtRoutes.depthIdRoutes;
       this.#depthIdBundles = builtRoutes.depthIdBundles;
       this.#fastMrtRoutes = builtRoutes.fastMrtRoutes;
-      this.#extMrtRoutes = builtRoutes.extMrtRoutes;
+      this.#hasExtendedSparseMrtRoutes = builtRoutes.fastMrtRoutes.some((r) => r.needsClosurePool);
+      this.#rasterDirectory = publication.rasterDirectory;
+      this.#closurePreAllocSettings = this.allocate(
+        "Geometry/2B TileClosurePreAlloc settings",
+        16,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
       this.#vtFeedbackRoutes = builtRoutes.vtFeedbackRoutes;
       this.#vtFeedbackBundles = builtRoutes.vtFeedbackBundles;
       this.#windVelocityRoutes = builtRoutes.windVelocityRoutes;
@@ -1916,7 +1958,6 @@ export class ViewGeometryExecution {
     depthIdRoutes: readonly Route[];
     depthIdBundles: readonly GPURenderBundle[] | null;
     fastMrtRoutes: readonly MrtRoute[];
-    extMrtRoutes: readonly MrtRoute[];
     vtFeedbackRoutes: readonly Route[];
     vtFeedbackBundles: readonly GPURenderBundle[] | null;
     windVelocityRoutes: readonly WindVelocityRoute[];
@@ -1926,7 +1967,6 @@ export class ViewGeometryExecution {
       routes: Route[] = [],
       depthIdRoutes: Route[] = [],
       fastMrtRoutes: MrtRoute[] = [],
-      extMrtRoutes: MrtRoute[] = [],
       vtFeedbackOpaqueRoutes: Route[] = [],
       vtFeedbackMaskedRoutes: Route[] = [],
       windVelocityRoutes: WindVelocityRoute[] = [];
@@ -1951,7 +1991,6 @@ export class ViewGeometryExecution {
         depthIdRoutes,
         depthIdBundles: null,
         fastMrtRoutes,
-        extMrtRoutes,
         vtFeedbackRoutes: [],
         vtFeedbackBundles: null,
         windVelocityRoutes,
@@ -2227,8 +2266,9 @@ export class ViewGeometryExecution {
       const needsPhysicalSun = mrtClass.surfaceWeather && mrtClass.physicalSun;
       const needsSurfaceWeather = mrtClass.surfaceWeather;
       const needsFoliageOptics = mrtClass.foliageOptics;
+      const needsClosurePool = mrtClass.tier === "extended-sparse";
       const group1Static =
-        !needsPhysicalSun && !needsSurfaceWeather && !needsFoliageOptics
+        !needsPhysicalSun && !needsSurfaceWeather && !needsFoliageOptics && !needsClosurePool
           ? device.createBindGroup({ layout: mrtLayouts[1]!, entries: group1StaticEntries })
           : undefined;
       const group2 = device.createBindGroup({
@@ -2239,7 +2279,6 @@ export class ViewGeometryExecution {
         ]
       });
       const group3 = device.createBindGroup({ layout: mrtLayouts[3]!, entries: mrtClass.materialEntries });
-      const sharedMrtGroup0 = device.createBindGroup({ layout: mrtLayouts[0]!, entries: indexedGroup0Entries });
       const sharedWindMrtGroup0 =
         mrtClass.wind && windMrtGroup0Layout
           ? device.createBindGroup({ layout: windMrtGroup0Layout, entries: indexedGroup0Entries })
@@ -2261,14 +2300,14 @@ export class ViewGeometryExecution {
           groups: [depthGroup0, ...depthMeta.common],
           bin
         });
-        const mrtGroup0 = sharedMrtGroup0;
         const mrtPipeline = this.graphics.render_pipelines.requirePrepared(
-          nativePacketMrtPipelineDescriptor(mrtShader, cullMode, mrtClass.tier)
+          nativePacketMrtPipelineDescriptor(mrtShader, cullMode)
         );
         const mrtRoute: MrtRoute = {
           pipeline: mrtPipeline,
           bin,
-          group0: mrtGroup0,
+          group0Layout: mrtLayouts[0]!,
+          group0BaseEntries: indexedGroup0Entries,
           group3,
           group1Layout: mrtLayouts[1]!,
           group1StaticEntries,
@@ -2276,13 +2315,10 @@ export class ViewGeometryExecution {
           needsPhysicalSun,
           needsSurfaceWeather,
           needsFoliageOptics,
+          needsClosurePool,
           group2
         };
-        if (mrtClass.tier === "extended") {
-          extMrtRoutes.push(mrtRoute);
-        } else {
-          fastMrtRoutes.push(mrtRoute);
-        }
+        fastMrtRoutes.push(mrtRoute);
         if (hasVtFeedback && universalVtFbShader && universalVtFbGroups) {
           const vtFbPipeline = mrtClass.masked
             ? (universalVtFbMaskedPipeline ??= this.graphics.render_pipelines.requirePrepared(
@@ -2375,7 +2411,6 @@ export class ViewGeometryExecution {
       depthIdRoutes,
       depthIdBundles,
       fastMrtRoutes,
-      extMrtRoutes,
       vtFeedbackRoutes,
       vtFeedbackBundles,
       windVelocityRoutes,
@@ -2680,6 +2715,20 @@ export class ViewGeometryExecution {
       this.#routeScheme2bWords[2] = tilesY;
       this.#routeScheme2bWords[3] = enable2b ? this.#hwIndexTriCapacity : 0;
       device.queue.writeBuffer(this.#routeSettings, 96, this.#routeScheme2bWords);
+      if (this.#hasExtendedSparseMrtRoutes) {
+        const preTilesX = Math.ceil(vpW / 8);
+        const preTilesY = Math.ceil(vpH / 8);
+        this.#closurePreAllocTilesX = preTilesX;
+        this.#closurePreAllocTilesY = preTilesY;
+        this.#closurePreAllocWords[0] = vpW;
+        this.#closurePreAllocWords[1] = vpH;
+        this.#closurePreAllocWords[2] = preTilesX;
+        this.#closurePreAllocWords[3] = preTilesY;
+        device.queue.writeBuffer(this.#closurePreAllocSettings, 0, this.#closurePreAllocWords);
+      } else {
+        this.#closurePreAllocTilesX = 0;
+        this.#closurePreAllocTilesY = 0;
+      }
       // Recovery route settings: disable SW raster on small recovery batches to skip a 2nd 16 MiB SW clear + fullscreen merge.
       this.#routeHeadWords[6] = 0;
       this.#routeHeadWords[7] = routeFlags & ~2;
@@ -3015,13 +3064,30 @@ export class ViewGeometryExecution {
           resource: { buffer: opts.canopyVolumeBuffer ?? opts.neutralCanopyVolume }
         });
       }
+      if (route.needsClosurePool) {
+        entries.push(
+          {
+            binding: NATIVE_MRT_CLOSURE_POOL_BINDING,
+            resource: { buffer: opts.mrt.closurePoolBuffer }
+          },
+          {
+            binding: NATIVE_MRT_CLOSURE_CTRL_BINDING,
+            resource: { buffer: opts.mrt.closureCtrlBuffer }
+          }
+        );
+      }
       return this.#mrtBindGroups.create(this.graphics.device, { layout: route.group1Layout, entries });
     };
-    const encodeMrtList = (
+    const resolveMrtGroup0 = (route: MrtRoute, vis: GPUTextureView): GPUBindGroup =>
+      this.#mrtBindGroups.create(this.graphics.device, {
+        layout: route.group0Layout,
+        entries: [...route.group0BaseEntries, { binding: 1, resource: vis }]
+      });
+    const encodeFastMrtList = (
       pass: GPURenderPassEncoder,
-      tier: "fast" | "extended",
       list: readonly MrtRoute[],
-      opts: ViewGeometryScheme2BOptions
+      opts: ViewGeometryScheme2BOptions,
+      vis: GPUTextureView
     ): void => {
       const device = this.graphics.device;
       if (typeof device.createRenderBundleEncoder === "function" && this.#hwIndices && list.length > 0) {
@@ -3029,34 +3095,34 @@ export class ViewGeometryExecution {
         const weather = opts.surfaceWeatherUniform ?? opts.neutralSurfaceWeatherUniform;
         const occlusion = opts.precipitationOcclusionPacked ?? opts.neutralSurfaceWeatherOcclusion;
         const canopy = opts.canopyVolumeBuffer ?? opts.neutralCanopyVolume;
-        const cached = tier === "fast" ? this.#fastMrtBundleCache : this.#extMrtBundleCache;
+        const closurePool = opts.mrt.closurePoolBuffer;
+        const closureCtrl = opts.mrt.closureCtrlBuffer;
+        const cached = this.#fastMrtBundleCache;
         let bundles =
           cached &&
+          cached.visibility === vis &&
           cached.sun === sun &&
           cached.weather === weather &&
           cached.occlusion === occlusion &&
-          cached.canopy === canopy
+          cached.canopy === canopy &&
+          cached.closurePool === closurePool &&
+          cached.closureCtrl === closureCtrl
             ? cached.bundles
             : undefined;
         if (!bundles) {
-          const colorFormats: GPUTextureFormat[] =
-            tier === "extended"
-              ? ["rgba8unorm", "rgba8unorm", "rg32uint", "rgba32uint"]
-              : ["rgba8unorm", "rgba8unorm", "rg32uint"];
+          const colorFormats: GPUTextureFormat[] = ["rgba8unorm", "rgba8unorm", "rg32uint"];
           const bundle = device.createRenderBundleEncoder({
-            label:
-              tier === "extended"
-                ? "Geometry/Scheme 2B Extended HW MRT bundle"
-                : "Geometry/Scheme 2B Fast HW MRT bundle",
+            label: "Geometry/Scheme 2B Fast HW MRT bundle",
             colorFormats,
             depthStencilFormat: "depth32float",
             depthReadOnly: true
           });
           bundle.setIndexBuffer(this.#hwIndices, "uint32");
           for (const route of list) {
+            const group0 = resolveMrtGroup0(route, vis);
             const group1 = resolveMrtGroup1(route, opts);
             bundle.setPipeline(route.pipeline);
-            bundle.setBindGroup(0, route.group0);
+            bundle.setBindGroup(0, group0);
             bundle.setBindGroup(1, group1);
             bundle.setBindGroup(2, route.group2);
             bundle.setBindGroup(3, route.group3);
@@ -3067,12 +3133,16 @@ export class ViewGeometryExecution {
             );
           }
           bundles = Object.freeze([bundle.finish()]);
-          const entry = { sun, weather, occlusion, canopy, bundles };
-          if (tier === "fast") {
-            this.#fastMrtBundleCache = entry;
-          } else {
-            this.#extMrtBundleCache = entry;
-          }
+          this.#fastMrtBundleCache = {
+            visibility: vis,
+            sun,
+            weather,
+            occlusion,
+            canopy,
+            closurePool,
+            closureCtrl,
+            bundles
+          };
         }
         pass.executeBundles(bundles);
         return;
@@ -3081,9 +3151,10 @@ export class ViewGeometryExecution {
         pass.setIndexBuffer(this.#hwIndices, "uint32");
       }
       for (const route of list) {
+        const group0 = resolveMrtGroup0(route, vis);
         const group1 = resolveMrtGroup1(route, opts);
         pass.setPipeline(route.pipeline);
-        pass.setBindGroup(0, route.group0);
+        pass.setBindGroup(0, group0);
         pass.setBindGroup(1, group1);
         pass.setBindGroup(2, route.group2);
         pass.setBindGroup(3, route.group3);
@@ -3140,7 +3211,48 @@ export class ViewGeometryExecution {
         }
 
         if (scheme2bActive) {
-          // Step 2a: Fast HW Large-Tri MRT (RT0/RT1/RT2, depth ==, 0 UAV true Early-Z, non-indexed drawIndirect(384)).
+          // Step 1b: 8x8 Dual-Bitmap POPC Pre-Allocation for Scheme 2B Extended-Sparse HW MRT (0 Pass when no extended MRT routes).
+          if (
+            !recovery &&
+            this.#hasExtendedSparseMrtRoutes &&
+            scheme2b.mrt.closurePool !== null &&
+            scheme2b.mrt.closureCtrl !== null &&
+            this.#closurePreAllocTilesX > 0 &&
+            this.#closurePreAllocTilesY > 0
+          ) {
+            encoder.clearBuffer(scheme2b.mrt.closureCtrl, 0, 16);
+            encoder.clearBuffer(
+              scheme2b.mrt.closureCtrl,
+              SPARSE_CLOSURE_CTRL_META_WORDS * 4,
+              scheme2b.mrt.closurePoolPlan.ctrlHeadClearBytes
+            );
+            encoder.clearBuffer(
+              scheme2b.mrt.closurePool,
+              SPARSE_CLOSURE_POOL_META_BYTES,
+              scheme2b.mrt.closurePoolPlan.headerClearBytes
+            );
+            scheme2b.onClosureCleared?.();
+            const preAllocGroup = this.#mrtBindGroups.create(this.graphics.device, {
+              layout: this.#pack.closurePreAllocLayout,
+              entries: [
+                { binding: 0, resource: { buffer: this.#closurePreAllocSettings } },
+                { binding: 1, resource: visibility },
+                { binding: 2, resource: { buffer: this.instances } },
+                { binding: 3, resource: { buffer: this.#rasterDirectory } },
+                { binding: 4, resource: { buffer: scheme2b.mrt.closurePoolBuffer } },
+                { binding: 5, resource: { buffer: scheme2b.mrt.closureCtrlBuffer } }
+              ]
+            });
+            const preAllocPass = beginNativeComputePass(encoder, 376, {
+              label: "Geometry/2B TileClosurePreAlloc"
+            });
+            preAllocPass.setPipeline(this.#pack.closurePreAlloc.requirePrepared());
+            preAllocPass.setBindGroup(0, preAllocGroup);
+            preAllocPass.dispatchWorkgroups(this.#closurePreAllocTilesX, this.#closurePreAllocTilesY, 1);
+            preAllocPass.end();
+          }
+          // Step 2a: Fast + Extended-Sparse HW Large-Tri MRT (strictly 16 B RT0..RT2 <= 32 B Core WebGPU, RT3 = 0 B,
+          // depth ==, 0 overdraw Early-Z; Extended-Sparse writes lock-free POPC Slab 1/2 into SparseTileClosurePool).
           if (this.#fastMrtRoutes.length > 0) {
             const clearRt2Now = rt2NeedsClear;
             const fastPass = beginNativeRenderPass(encoder, 364, {
@@ -3157,38 +3269,15 @@ export class ViewGeometryExecution {
               ],
               depthStencilAttachment: { view: depth, depthReadOnly: true }
             });
-            encodeMrtList(fastPass, "fast", this.#fastMrtRoutes, scheme2b);
+            encodeFastMrtList(fastPass, this.#fastMrtRoutes, scheme2b, visibility);
             fastPass.end();
             if (clearRt2Now) {
               rt2NeedsClear = false;
               scheme2b.onRt2Cleared?.();
             }
           }
-          // Step 2b: Extended HW Large-Tri MRT (RT0..RT3, depth ==).
-          if (this.#extMrtRoutes.length > 0) {
-            const clearRt2Now = rt2NeedsClear;
-            const extPass = beginNativeRenderPass(encoder, 365, {
-              label: "Geometry/Scheme 2B Extended HW MRT",
-              colorAttachments: [
-                { view: scheme2b.mrt.rt0View, loadOp: "load", storeOp: "store" },
-                { view: scheme2b.mrt.rt1View, loadOp: "load", storeOp: "store" },
-                {
-                  view: scheme2b.mrt.rt2View,
-                  loadOp: clearRt2Now ? "clear" : "load",
-                  storeOp: "store",
-                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
-                },
-                { view: scheme2b.mrt.rt3View, loadOp: "load", storeOp: "store" }
-              ],
-              depthStencilAttachment: { view: depth, depthReadOnly: true }
-            });
-            encodeMrtList(extPass, "extended", this.#extMrtRoutes, scheme2b);
-            extPass.end();
-            if (clearRt2Now) {
-              rt2NeedsClear = false;
-              scheme2b.onRt2Cleared?.();
-            }
-          }
+          // Step 2b (Scope 365 Extended HW MRT) is RETIRED by Card G.3: authored extended materials
+          // flow via Ext-Via-Vis -> MicroVisAttrInterpolate -> NativeSurface -> 8x8 Sparse Closure Pool.
           // Step 2c: 1/8-Resolution UAV-Free Hardware VT Feedback (0 Group 3 textures, 0 fragment UAVs).
           // Skip redundant 2nd feedback RenderPass during HZB recovery; recovered objects receive feedback on next frame's Phase 1.
           if (!recovery && scheme2b.vtFeedbackTarget && this.#vtFeedbackRoutes.length > 0) {

@@ -53,6 +53,7 @@ export function parseGltfMaterial(e: GltfMaterial, textures: Texture[]): Standar
         "KHR_materials_specular",
         "KHR_materials_clearcoat",
         "KHR_materials_transmission",
+        "KHR_materials_volume",
       ].includes(extension)
     ) {
       throw new Error(`glTF material '${e.name ?? "<unnamed>"}' uses unsupported ${extension}`);
@@ -162,6 +163,23 @@ export function parseGltfMaterial(e: GltfMaterial, textures: Texture[]): Standar
       }
       if (n.transmission_factor > 0) {
         throw new Error(`glTF material '${e.name ?? "<unnamed>"}' requires a transmission provider`);
+      }
+    }
+
+    const vol = c.KHR_materials_volume;
+    if (vol !== undefined) {
+      if (typeof vol.thicknessFactor === "number" && Number.isFinite(vol.thicknessFactor) && vol.thicknessFactor >= 0) {
+        n.thickness_factor = vol.thicknessFactor;
+      }
+      if (typeof vol.attenuationDistance === "number" && Number.isFinite(vol.attenuationDistance) && vol.attenuationDistance > 0) {
+        n.attenuation_distance = vol.attenuationDistance;
+      }
+      if (Array.isArray(vol.attenuationColor)) {
+        n.attenuation_color.setRGB(
+          saturate(vol.attenuationColor[0] ?? 1),
+          saturate(vol.attenuationColor[1] ?? 1),
+          saturate(vol.attenuationColor[2] ?? 1)
+        );
       }
     }
 

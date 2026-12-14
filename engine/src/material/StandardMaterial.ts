@@ -72,6 +72,12 @@ export class StandardMaterial extends Material {
   metallic_factor = 0;
   transmission_factor = 0;
   ior_factor = 1.5;
+  /** glTF KHR_materials_volume / Card G.5 general optical Beer-Lambert absorption color (linear RGB in [0, 1]). */
+  attenuation_color = new Color(1, 1, 1);
+  /** Distance in meters at which white light reaches `attenuation_color` (`Infinity` or `<= 0` => zero absorption). */
+  attenuation_distance = Infinity;
+  /** Non-negative volume thickness hint in meters (glTF KHR_materials_volume; 0 = thin-walled). */
+  thickness_factor = 0;
   /** glTF KHR_materials_specular, kept independent of metallic/roughness. */
   specular_factor = 1;
   specular_color_factor = new Color(1, 1, 1);
@@ -247,6 +253,10 @@ export class StandardMaterial extends Material {
       hashFloat(this.roughness_factor),
       hashFloat(this.metallic_factor),
       hashFloat(this.transmission_factor),
+      this.attenuation_color.hash(),
+      hashFloat(Number.isFinite(this.attenuation_distance) ? this.attenuation_distance : -1),
+      hashFloat(this.thickness_factor),
+      this.weather_response ? 1 : 0,
       this.emissive_factor.hash(),
       this.translucency_color.hash(),
       hashFloat(this.translucency_weight),
@@ -331,6 +341,9 @@ export class StandardMaterial extends Material {
       this.metallic_factor === other.metallic_factor &&
       this.transmission_factor === other.transmission_factor &&
       this.ior_factor === other.ior_factor &&
+      this.attenuation_color.equals(other.attenuation_color) &&
+      this.attenuation_distance === other.attenuation_distance &&
+      this.thickness_factor === other.thickness_factor &&
       this.specular_factor === other.specular_factor &&
       this.specular_color_factor.equals(other.specular_color_factor) &&
       this.clearcoat_factor === other.clearcoat_factor &&
@@ -378,6 +391,61 @@ export class StandardMaterial extends Material {
       this.ambient_factors.equals(other.ambient_factors)
     );
   }
+}
+
+export interface MaterialOpticalMedium {
+  readonly ior: number;
+  /** Derived Beer-Lambert absorption coefficient `sigma_a = -ln(max(c, 1e-4)) / d` in `1/m`. */
+  readonly absorptionSigmaA: readonly [number, number, number];
+  readonly attenuationColor: readonly [number, number, number];
+  readonly attenuationDistance: number;
+  readonly thicknessFactor: number;
+}
+
+/**
+ * Computes physical Beer-Lambert absorption coefficient `sigma_a` (`m^-1`) from glTF `KHR_materials_volume`
+ * `(attenuationColor, attenuationDistance)`. Zero primitive-radius hardcoding.
+ */
+export function computeBeerLambertSigmaA(
+  attenuationColor: readonly [number, number, number],
+  attenuationDistance: number
+): readonly [number, number, number] {
+  if (!Number.isFinite(attenuationDistance) || attenuationDistance <= 0) {
+    return Object.freeze([0, 0, 0]);
+  }
+  const invD = 1 / Math.max(attenuationDistance, 1e-4);
+  const channel = (c: number): number => {
+    const clamped = Math.max(1e-4, Math.min(1, Number.isFinite(c) ? c : 1));
+    return Math.max(0, -Math.log(clamped) * invD);
+  };
+  return Object.freeze([
+    channel(attenuationColor[0]),
+    channel(attenuationColor[1]),
+    channel(attenuationColor[2])
+  ]);
+}
+
+/** Extracts general optical `(ior, sigma_a)` medium parameters for software/RT transmission & colored shadows. */
+export function materialOpticalMedium(
+  material: Pick<StandardMaterial, "ior_factor" | "attenuation_color" | "attenuation_distance" | "thickness_factor">
+): MaterialOpticalMedium {
+  const ior = Number.isFinite(material.ior_factor) && material.ior_factor >= 1 ? material.ior_factor : 1.5;
+  const attenuationColor: readonly [number, number, number] = Object.freeze([
+    Math.max(0, Math.min(1, material.attenuation_color.r)),
+    Math.max(0, Math.min(1, material.attenuation_color.g)),
+    Math.max(0, Math.min(1, material.attenuation_color.b))
+  ]);
+  const attenuationDistance =
+    material.attenuation_distance > 0 ? material.attenuation_distance : Infinity;
+  const thicknessFactor =
+    Number.isFinite(material.thickness_factor) && material.thickness_factor > 0 ? material.thickness_factor : 0;
+  return Object.freeze({
+    ior,
+    absorptionSigmaA: computeBeerLambertSigmaA(attenuationColor, attenuationDistance),
+    attenuationColor,
+    attenuationDistance,
+    thicknessFactor
+  });
 }
 
 export function isMaterialWindAnimated(

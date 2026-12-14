@@ -15,6 +15,12 @@ import {
 } from "./GeometryControlIndex.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import {
+  generateProvokingMeshlet8Bit,
+  provokingMeshletExtraWords,
+  writeProvokingMeshletTables,
+  type ProvokingMeshlet8Bit
+} from "../../geometry/ProvokingMeshlet8Bit.js";
+import {
   COLD_CLUSTER_META_WORDS,
   HOT_CULL_CLUSTER_WORDS,
   HOT_RASTER_CLUSTER_WORDS,
@@ -94,7 +100,11 @@ export function geometryPageRepackedBoundBytes(
       const vertices = counts >>> 16;
       const triangles = counts & 65535;
       groupVertices += vertices;
-      groupStdRepacked += vertices * (8 + stdAttrStrideBytes) + triangles * 4;
+      const provokingBoundBytes =
+        triangles > 0 && vertices > 0 && triangles <= 128 && vertices <= 128
+          ? provokingMeshletExtraWords(triangles, Math.min(255, triangles + vertices)) * 4
+          : 0;
+      groupStdRepacked += vertices * (8 + stdAttrStrideBytes) + triangles * 4 + provokingBoundBytes;
       groupMinRaw +=
         vertices * format.streamBytesPerVertex +
         (format.tangentSignEncoding === 1 ? Math.ceil(vertices / 8) : 0) +
@@ -171,6 +181,7 @@ export async function prepareResidentClusterPage(
   // Pass 1: Compute exact repacked AoS buffer byte length across all groups in this page.
   const repackedGroupOffsets = new Uint32Array(groups);
   const repackedGroupBytes = new Uint32Array(groups);
+  const provokingByCluster: Array<ProvokingMeshlet8Bit | undefined> = [];
   let totalRepackedBytes = 0;
   for (let localGroup = 0; localGroup < groups; localGroup++) {
     const group = first + localGroup;
@@ -190,7 +201,23 @@ export async function prepareResidentClusterPage(
       const posBytes = cluster.vertexCount * (wide ? 12 : 8);
       const attrBytes = cluster.vertexCount * attrStrideBytes;
       const triBytes = cluster.triangleCount * 4;
-      groupCursor += posBytes + attrBytes + triBytes;
+      const srcTriBase = offset + cluster.triangleByteOffset;
+      let provoking: ProvokingMeshlet8Bit | undefined;
+      if (
+        cluster.vertexCount >= 1 &&
+        cluster.vertexCount <= 128 &&
+        cluster.triangleCount >= 1 &&
+        cluster.triangleCount <= 128 &&
+        srcTriBase + cluster.triangleCount * 3 <= bytes.byteLength
+      ) {
+        const triSlice = new Uint8Array(bytes, srcTriBase, cluster.triangleCount * 3);
+        provoking = generateProvokingMeshlet8Bit(triSlice, cluster.triangleCount, cluster.vertexCount);
+      }
+      provokingByCluster.push(provoking);
+      const provokingBytes = provoking
+        ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
+        : 0;
+      groupCursor += posBytes + attrBytes + triBytes + provokingBytes;
     }
     const alignedGroupBytes = Math.ceil(groupCursor / 16) * 16;
     repackedGroupBytes[localGroup] = alignedGroupBytes;
@@ -241,6 +268,10 @@ export async function prepareResidentClusterPage(
       const srcVertexBase = srcGroupOffset + cluster.vertexByteOffset;
       const srcTriangleBase = srcGroupOffset + cluster.triangleByteOffset;
 
+      const provoking = provokingByCluster[cursor];
+      const provokingBytes = provoking
+        ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
+        : 0;
       const posRel = relCursor;
       const posAbs = dstGroupOffset + posRel;
       const posBytes = n * (wide ? 12 : 8);
@@ -250,7 +281,7 @@ export async function prepareResidentClusterPage(
       const triRel = attrRel + attrBytes;
       const triAbs = dstGroupOffset + triRel;
       const triBytes = tCount * 4;
-      relCursor = triRel + triBytes;
+      relCursor = triRel + triBytes + provokingBytes;
 
       // Patch repacked V5 meshlet header so GiSceneQuery/gi_exact_leaf reads the aligned AoS streams.
       repackedView.setUint32(dstGroupOffset + mHeaderRel + GEOMETRY_V5_MESHLET_LAYOUT.vertexByteOffset, posRel, true);
@@ -322,16 +353,21 @@ export async function prepareResidentClusterPage(
         }
       }
 
-      // Repack 3 B/tri -> aligned 4 B/tri (v0 | v1<<8 | v2<<16).
+      // Repack 3 B/tri -> aligned 4 B/tri (v0 | v1<<8 | v2<<16) using CCW-rotated provoking vertices when available,
+      // followed directly by packed 8-bit secondary slots + slot8->orig_v reorder table (Card G.4d).
       const original =
         srcTriangleBase + tCount * 3 <= bytes.byteLength
           ? new Uint8Array(bytes, srcTriangleBase, tCount * 3)
           : undefined;
+      const triSource = provoking ? provoking.rotatedTriangles : original;
       for (let t = 0; t < tCount; t++) {
-        const i0 = original ? original[t * 3]! : 0;
-        const i1 = original ? original[t * 3 + 1]! : 0;
-        const i2 = original ? original[t * 3 + 2]! : 0;
+        const i0 = triSource ? triSource[t * 3]! : 0;
+        const i1 = triSource ? triSource[t * 3 + 1]! : 0;
+        const i2 = triSource ? triSource[t * 3 + 2]! : 0;
         repackedView.setUint32(triAbs + t * 4, (i0 | (i1 << 8) | (i2 << 16)) >>> 0, true);
+      }
+      if (provoking) {
+        writeProvokingMeshletTables(repackedView, triAbs + triBytes, provoking);
       }
 
       // Stream 1: HotRasterCluster (32 B = 8 words; payload word offset & bank patched on upload).
@@ -339,7 +375,15 @@ export async function prepareResidentClusterPage(
       rasterRows[rAt] = posAbs >>> 2;
       rasterRows[rAt + 1] = attrAbs >>> 2;
       rasterRows[rAt + 2] = triAbs >>> 2;
-      rasterRows[rAt + 3] = packHotRasterCountsFormatFlags(n, tCount, format.attributeMask, strideCode, 0, wide);
+      rasterRows[rAt + 3] = packHotRasterCountsFormatFlags(
+        n,
+        tCount,
+        format.attributeMask,
+        strideCode,
+        0,
+        wide,
+        provoking !== undefined
+      );
       for (let axis = 0; axis < 3; axis++) {
         rasterView.setInt32((rAt + 4 + axis) * 4, cluster.positionOrigin[axis]!, true);
       }

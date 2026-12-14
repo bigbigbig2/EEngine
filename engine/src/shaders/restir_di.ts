@@ -1826,9 +1826,9 @@ fn restir_shade_preshadowed_split(
         ${
           leanCoarse
             ? ""
-            : `if (has_coat_ctx && all(pixel < textureDimensions(deferred_rt3))) {
+            : `if (has_coat_ctx && closure_pool_active()) {
           let rt0_c = textureLoad(deferred_rt0, vec2i(pixel), 0).rgb;
-          let rt3_cw = unpack4x8unorm(textureLoad(deferred_rt3, vec2i(pixel), 0).w).x;
+          let rt3_cw = closure_slab1_coat_weight(closure_pool_load_slab1(pixel));
           add_diff *= openpbr_coat_tir_ratio(rt0_c * rt0_c, rt3_cw);
         }`
         }

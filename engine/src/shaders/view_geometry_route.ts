@@ -113,25 +113,25 @@ fn route_write_dispatch_2d(offset: u32, groups: u32, max_dim: u32) {
   dispatch_arguments[offset + 3u] = 0u;
 }
 
-// Result: x = 0 (culled/error), 1 (SW micro-tri), 2 (HW bin); y = hw_bin (when x == 2).
-fn classify_cluster_ref(cluster_ref: ViewClusterRef, counts_word: u32) -> vec2u {
+// Result: x = 0 (culled/error), 1 (SW micro-tri), 2 (HW bin); y = hw_bin (when x == 2); z = fallback vis_bin for MRT overflow spill.
+fn classify_cluster_ref(cluster_ref: ViewClusterRef, counts_word: u32) -> vec3u {
   let slot = cluster_ref.instance_slot;
   let inst = instances[slot];
   let mat_handle = hot_instance_material(inst);
   if (inst.generation != settings.capacity.w || mat_handle >= arrayLength(&materials)) {
     atomicOr(&bin_control[0u], 1u);
-    return vec2u(0u, 0xffffffffu);
+    return vec3u(0u, 0xffffffffu, 0xffffffffu);
   }
   let material = materials[mat_handle];
   if (material.valid == 0u) {
     atomicOr(&bin_control[0u], 1u);
-    return vec2u(0u, 0xffffffffu);
+    return vec3u(0u, 0xffffffffu, 0xffffffffu);
   }
   let vertices = counts_word & 255u;
   let triangles = (counts_word >> 8u) & 255u;
   if (vertices < 1u || vertices > 128u || triangles < 1u || triangles > 128u) {
     atomicOr(&bin_control[0u], 4u);
-    return vec2u(0u, 0xffffffffu);
+    return vec3u(0u, 0xffffffffu, 0xffffffffu);
   }
   let double_sided = select(0u, 1u, (inst.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u);
   let enable_2b = (settings.viewport.w & 1u) != 0u;
@@ -194,13 +194,13 @@ fn classify_cluster_ref(cluster_ref: ViewClusterRef, counts_word: u32) -> vec2u 
     }
     if (all_in_front) {
       if (all_behind_far || max_px.x < 0.0 || min_px.x > vp_w || max_px.y < 0.0 || min_px.y > vp_h) {
-        return vec2u(0u, 0xffffffffu);
+        return vec3u(0u, 0xffffffffu, 0xffffffffu);
       }
       // Conservative pixel-center subpixel AABB cull (0.0001 px rounding margin).
       let px_min = ceil(min_px - vec2f(0.5001));
       let px_max = floor(max_px - vec2f(0.4999));
       if (px_min.x > px_max.x || px_min.y > px_max.y) {
-        return vec2u(0u, 0xffffffffu);
+        return vec3u(0u, 0xffffffffu, 0xffffffffu);
       }
       let span = max_px - min_px;
       if (
@@ -208,7 +208,7 @@ fn classify_cluster_ref(cluster_ref: ViewClusterRef, counts_word: u32) -> vec2u 
         max(span.x, span.y) <= ${swMaxExtentPx.toFixed(1)} &&
         span.x * span.y <= ${swMaxAreaPx2.toFixed(1)}
       ) {
-        return vec2u(1u, 0xffffffffu);
+        return vec3u(1u, 0xffffffffu, 0xffffffffu);
       }
     }
   }
@@ -216,27 +216,27 @@ fn classify_cluster_ref(cluster_ref: ViewClusterRef, counts_word: u32) -> vec2u 
   // HW Large / Masked / Hashed / Wind / Near / Transparent bin routing.
   if (enable_2b) {
     let vis_bins = settings.scheme2b.x;
+    let vis_bin = material.raster_class * 2u + double_sided;
     let mrt_class = material.flags >> ${NATIVE_MRT_CLASS_SHIFT}u;
     if (mrt_class != ${NATIVE_MRT_CLASS_NONE}u && !is_hashed && !is_unlit) {
       let mrt_bin = vis_bins + mrt_class * 2u + double_sided;
       if (mrt_bin < settings.capacity.y) {
-        return vec2u(2u, mrt_bin);
+        return vec3u(2u, mrt_bin, select(0xffffffffu, vis_bin, vis_bin < vis_bins));
       }
     }
-    let vis_bin = material.raster_class * 2u + double_sided;
     if (vis_bin < vis_bins) {
-      return vec2u(2u, vis_bin);
+      return vec3u(2u, vis_bin, vis_bin);
     }
     atomicOr(&bin_control[0u], 1u);
-    return vec2u(0u, 0xffffffffu);
+    return vec3u(0u, 0xffffffffu, 0xffffffffu);
   }
 
   let bin = material.raster_class * 2u + double_sided;
   if (bin >= settings.capacity.y) {
     atomicOr(&bin_control[0u], 1u);
-    return vec2u(0u, 0xffffffffu);
+    return vec3u(0u, 0xffffffffu, 0xffffffffu);
   }
-  return vec2u(2u, bin);
+  return vec3u(2u, bin, bin);
 }
 
 @compute @workgroup_size(64)
@@ -292,6 +292,7 @@ fn route_and_bin_clusters(
   var cluster_ref = ViewClusterRef(0u, 0u);
   var route_kind = 0u;
   var hw_bin = 0xffffffffu;
+  var fallback_vis_bin = 0xffffffffu;
   var tri_count = 0u;
   if (live) {
     cluster_ref = source.refs[index];
@@ -300,6 +301,57 @@ fn route_and_bin_clusters(
     let classified = classify_cluster_ref(cluster_ref, counts_word);
     route_kind = classified.x;
     hw_bin = classified.y;
+    fallback_vis_bin = classified.z;
+  }
+
+  // Card G.4b: Zero-drop atomic hwIndices triangle budget gate.
+  // Reserve raw tri_count against idx_tri_cap at cluster routing time using bin_control[13u].
+  // Any overflowing MRT cluster spills cleanly into its exact vis_bin (< vis_bins, non-indexed
+  // VisBuffer + NativeSurface), abolishing proportional floor(raw_t * scale) truncation (0 dropped tris).
+  let enable_2b = (settings.viewport.w & 1u) != 0u;
+  let vis_bins = settings.scheme2b.x;
+  let idx_tri_cap = select(0u, settings.scheme2b.w, enable_2b);
+  let is_mrt_req = enable_2b && idx_tri_cap != 0u && route_kind == 2u && hw_bin >= vis_bins && hw_bin != 0xffffffffu;
+  var spilled_tris = 0u;
+  ${
+    caps.subgroups
+      ? /* wgsl */ `let mrt_req_tris = select(0u, tri_count, is_mrt_req);
+  let sg_mrt_tris = subgroupAdd(mrt_req_tris);
+  let sg_mrt_excl = subgroupExclusiveAdd(mrt_req_tris);
+  var sg_mrt_base = idx_tri_cap;
+  if (subgroupElect() && sg_mrt_tris != 0u) {
+    if (atomicLoad(&bin_control[13u]) < idx_tri_cap) {
+      sg_mrt_base = atomicAdd(&bin_control[13u], sg_mrt_tris);
+    }
+  }
+  let lane_mrt_base = subgroupBroadcastFirst(sg_mrt_base) + sg_mrt_excl;
+  if (is_mrt_req && lane_mrt_base + tri_count > idx_tri_cap) {
+    if (fallback_vis_bin < vis_bins) {
+      hw_bin = fallback_vis_bin;
+      spilled_tris = tri_count;
+    }
+  }
+  let sg_spilled = subgroupAdd(spilled_tris);
+  if (subgroupElect() && sg_spilled != 0u) {
+    atomicAdd(&bin_control[14u], sg_spilled);
+  }`
+      : /* wgsl */ `if (is_mrt_req) {
+    var lane_mrt_base = idx_tri_cap;
+    if (atomicLoad(&bin_control[13u]) < idx_tri_cap) {
+      lane_mrt_base = atomicAdd(&bin_control[13u], tri_count);
+    }
+    if (lane_mrt_base + tri_count > idx_tri_cap) {
+      if (fallback_vis_bin < vis_bins) {
+        hw_bin = fallback_vis_bin;
+        spilled_tris = tri_count;
+      }
+    }
+  }
+  if (spilled_tris != 0u) {
+    atomicAdd(&bin_control[14u], spilled_tris);
+  }`
+  }
+  if (live) {
     hw_bin_tags[index] = hw_bin;
   }
 
@@ -454,12 +506,11 @@ fn prefix_and_finalize_queues(
     workgroupBarrier();
   }
 
-  // Pass 2 over bins (only when indexed HW MRT culling is active): allocate proportional non-overlapping
-  // triangle slices inside hwIndices and initialize DrawIndexedIndirectArgs(0, 1, firstIndex, 0, 0).
+  // Pass 2 over bins (only when indexed HW MRT culling is active): allocate exact unscaled
+  // non-overlapping triangle slices inside hwIndices (Card G.4b guarantees total_mrt_raw <= idx_tri_cap
+  // by spilling excess clusters to vis_bins in route_and_bin_clusters -> 0 dropped visible triangles).
   let total_mrt_raw = workgroupUniformLoad(&wg_total_mrt_tris);
   if (idx_tri_cap != 0u) {
-    let over_budget = total_mrt_raw > idx_tri_cap && total_mrt_raw != 0u;
-    let scale = select(1.0, f32(idx_tri_cap) / f32(max(total_mrt_raw, 1u)), over_budget);
     for (var chunk = 0u; chunk < chunks; chunk++) {
       let bin = chunk * 64u + lane;
       let in_range = bin < total_bins;
@@ -468,16 +519,11 @@ fn prefix_and_finalize_queues(
       if (in_range && bin >= vis_bins) {
         raw_t = atomicLoad(&bin_control[at + 3u]);
       }
-      let scaled_t = select(
-        raw_t,
-        min(raw_t, max(select(0u, 1u, raw_t != 0u), u32(floor(f32(raw_t) * scale)))),
-        over_budget
-      );
-      ${prefixScan64ExclusiveWgsl(caps, "tri_pfx", "scaled_t", "slice_excl", "slice_total")}
+      ${prefixScan64ExclusiveWgsl(caps, "tri_pfx", "raw_t", "slice_excl", "slice_total")}
       let tri_base = wg_running_mrt_tris + slice_excl;
       if (in_range && bin >= vis_bins) {
         let clamped_base = min(tri_base, idx_tri_cap);
-        let clamped_slice = min(scaled_t, idx_tri_cap - clamped_base);
+        let clamped_slice = min(raw_t, idx_tri_cap - clamped_base);
         // DrawIndexedIndirectArgs: indexCount=0 (incremented by cull_hw_mrt_triangles), instanceCount=1, firstIndex, baseVertex=0, firstInstance=0
         atomicStore(&bin_control[at + ${VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET}u], 0u);
         atomicStore(&bin_control[at + ${VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET + 1}u], select(0u, 1u, clamped_slice != 0u));
@@ -827,20 +873,38 @@ fn cull_hw_mrt_triangles(
   }
   let lane_cnt = select(0u, 1u, survive0) + select(0u, 1u, survive1);
   ${compactEmit}
-  let hi = hw_idx << 7u;
+  // Card G.4d: 8-bit provoking slot encoding (hw_idx << 8u) | slot8 where s0 === local_primitive (0..127).
+  // Mirrored instances swap (s1, s2) while keeping provoking vertex s0 first -> exact @interpolate(flat, first)!
+  let hi = hw_idx << 8u;
+  let has_prov = hot_raster_has_provoking_8bit(cluster);
   var dst = dst_base;
   if (survive0 && dst < slice_tris) {
     let idx_base = first_index + dst * 3u;
-    hw_indices[idx_base] = hi | tri0.x;
-    hw_indices[idx_base + 1u] = hi | tri0.y;
-    hw_indices[idx_base + 2u] = hi | tri0.z;
+    if (has_prov) {
+      let sec0 = resident_provoking_secondary(cluster, lane);
+      hw_indices[idx_base] = hi | lane;
+      hw_indices[idx_base + 1u] = hi | select(sec0.x, sec0.y, mirrored);
+      hw_indices[idx_base + 2u] = hi | select(sec0.y, sec0.x, mirrored);
+    } else {
+      hw_indices[idx_base] = hi | tri0.x;
+      hw_indices[idx_base + 1u] = hi | tri0.y;
+      hw_indices[idx_base + 2u] = hi | tri0.z;
+    }
     dst += 1u;
   }
   if (survive1 && dst < slice_tris) {
     let idx_base = first_index + dst * 3u;
-    hw_indices[idx_base] = hi | tri1.x;
-    hw_indices[idx_base + 1u] = hi | tri1.y;
-    hw_indices[idx_base + 2u] = hi | tri1.z;
+    let t1 = lane + 64u;
+    if (has_prov) {
+      let sec1 = resident_provoking_secondary(cluster, t1);
+      hw_indices[idx_base] = hi | t1;
+      hw_indices[idx_base + 1u] = hi | select(sec1.x, sec1.y, mirrored);
+      hw_indices[idx_base + 2u] = hi | select(sec1.y, sec1.x, mirrored);
+    } else {
+      hw_indices[idx_base] = hi | tri1.x;
+      hw_indices[idx_base + 1u] = hi | tri1.y;
+      hw_indices[idx_base + 2u] = hi | tri1.z;
+    }
   }
 }
 

@@ -36,7 +36,7 @@ export const HOT_RASTER_CLUSTER_OFFSETS = Object.freeze({
   posWord: 0,
   attrWord: 1,
   triWord: 2,
-  countsFormatFlags: 3, // v_cnt:8 | t_cnt:8 | attr_mask:6 | aos_stride:2 | bank:2 | wide_pos:1
+  countsFormatFlags: 3, // v_cnt:8 | t_cnt:8 | attr_mask:6 | aos_stride:2 | bank:2 | wide_pos:1 | provoking_8bit:1
   positionOrigin: 4,    // 3 x i32 (words 4, 5, 6)
   posScale: 7           // f32 = exp2(positionStepLog2)
 });
@@ -61,7 +61,8 @@ export function packHotRasterCountsFormatFlags(
   attrMask: number,
   aosStrideCode: number,
   bankIndex: number,
-  widePosition: boolean
+  widePosition: boolean,
+  hasProvoking8Bit = false
 ): number {
   return (
     (vertexCount & 0xff) |
@@ -69,7 +70,8 @@ export function packHotRasterCountsFormatFlags(
     ((attrMask & 0x3f) << 16) |
     ((aosStrideCode & 0x3) << 22) |
     ((bankIndex & 0x3) << 24) |
-    (widePosition ? 1 << 26 : 0)
+    (widePosition ? 1 << 26 : 0) |
+    (hasProvoking8Bit ? 1 << 27 : 0)
   ) >>> 0;
 }
 
@@ -151,6 +153,7 @@ fn hot_raster_aos_stride_words(c: HotRasterCluster) -> u32 {
 }
 fn hot_raster_bank(c: HotRasterCluster) -> u32 { return (c.counts_format_flags >> 24u) & 0x3u; }
 fn hot_raster_wide_position(c: HotRasterCluster) -> bool { return (c.counts_format_flags & (1u << 26u)) != 0u; }
+fn hot_raster_has_provoking_8bit(c: HotRasterCluster) -> bool { return (c.counts_format_flags & (1u << 27u)) != 0u; }
 
 fn cold_cluster_product(m: ColdClusterMeta) -> u32 { return m.product_material & 0xffffu; }
 fn cold_cluster_material(m: ColdClusterMeta) -> u32 { return m.product_material >> 16u; }

@@ -90,7 +90,7 @@ export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryCon
 //   [0]=status, [1]=sw_count, [2]=hw_count, [3]=total_clusters (0 on error),
 //   [4]=vis_hw_count, [5]=sw_dropped, [6]=hw_dropped, [7]=mrt_hw_count,
 //   [8..11]=SW Merge DrawIndirectArgs (vertexCount=0|3, instanceCount=1, 0, 0),
-//   [12]=total_tris, [13]=mrt_raw_tris, [14]=reserved, [15]=empty_flag.
+//   [12]=total_tris, [13]=mrt_raw_tris, [14]=mrt_spilled_tris (zero-drop overflow to vis_bins), [15]=empty_flag.
 // Per-bin records at word 16 + bin * VIEW_GEOMETRY_BIN_WORDS (12 words = 48 B/bin):
 //   [+0]=count, [+1]=first_cluster, [+2]=write_cursor, [+3]=raw_tris,
 //   [+4..+8]=DrawIndirectArgs(384, count, 0, firstInstance) for VisBuffer/Transparency bins OR

@@ -45,14 +45,15 @@ import {
   SSSR_WORK_SURFACE_WGSL
 } from "../render/reflections/SssrAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
+import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
 import {
   DEFERRED_CODEC_WGSL,
   DEFERRED_LOCAL_UNPACK_WGSL,
   DEFERRED_OCT_CODEC_WGSL,
   DEFERRED_PACK_MRT_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
+  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_EXT_MASK,
-  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_FLAG_CANOPY,
   OPAQUE_DEFERRED_FLAG_COAT,
@@ -66,8 +67,6 @@ import {
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_BINDING,
   OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_BINDING,
-  OPAQUE_DEFERRED_RT3_FORMAT,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
@@ -87,8 +86,8 @@ import {
 } from "./working_color.js";
 
 export {
+  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_EXT_MASK,
-  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_FLAG_CANOPY,
   OPAQUE_DEFERRED_FLAG_COAT,
@@ -102,8 +101,6 @@ export {
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_BINDING,
   OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_BINDING,
-  OPAQUE_DEFERRED_RT3_FORMAT,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 };
 
@@ -224,7 +221,8 @@ fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
 }
 `;
 
-/** Emitted into Pass 1 (NativeSurface deferred material bins) to write Split Unified MRT (RT0/RT1/RT2[/RT3]). */
+/** Emitted into Pass 1 (NativeSurface deferred material bins) to write Split Unified MRT (`RT0..RT2`)
+ * and return optional Sparse Tile Closure Pool slabs (`Slab 1 / Slab 2`) for uniform workgroup emit. */
 export const OPAQUE_DEFERRED_PACK_WGSL = /* wgsl */ `
 ${DEFERRED_PACK_MRT_WGSL}
 
@@ -237,7 +235,7 @@ fn deferred_surface_write(
   canopy_atten: f32,
   seed_meta: u32,
   receives_shadow: bool
-) {
+) -> DeferredPackedMrt {
   let packed = deferred_pack_mrt(
     material,
     mapped_normal,
@@ -251,9 +249,7 @@ fn deferred_surface_write(
   textureStore(deferred_rt0, vec2i(pixel), packed.rt0);
   textureStore(deferred_rt1, vec2i(pixel), packed.rt1);
   textureStore(deferred_rt2, vec2i(pixel), vec4u(packed.rt2, 0u, 0u));
-  if (packed.has_ext && all(pixel < textureDimensions(deferred_rt3))) {
-    textureStore(deferred_rt3, vec2i(pixel), packed.rt3);
-  }
+  return packed;
 }
 `;
 
@@ -508,14 +504,14 @@ ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${DEFERRED_LOCAL_UNPACK_WGSL}
 
-// Group 0: Split Unified MRT G-Buffer (RT0/RT1/RT2/RT3), depth, and 8 B/px FP16 local-direct output
+// Group 0: Split Unified MRT G-Buffer (RT0..RT2 + Sparse Closure Pool), depth, and 8 B/px FP16 local-direct output
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}
 
 // Group 1: Local lighting, Local VSM, and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -696,6 +692,7 @@ export function opaqueDeferredRestirModeAVrsClassifyWgsl(useSubgroups = false): 
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 ${LIGHT_DATABASE_READ_WGSL}
 ${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
@@ -705,7 +702,7 @@ ${DEFERRED_CODEC_WGSL}
 @group(0) @binding(5) var<storage, read_write> vrs_quads: array<u32>;
 @group(0) @binding(6) var<storage, read_write> vrs_meta: array<atomic<u32>>;
 @group(0) @binding(7) var mega_spec_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(8) var deferred_rt3: texture_2d<u32>;
+@group(0) @binding(8) var<storage, read> deferred_closure_pool: array<vec4u>;
 
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 ${LOCAL_LIGHT_TYPES_WGSL}
@@ -860,7 +857,7 @@ fn main(
         r_min >= 0.18 &&
         (r_max - r_min) <= 0.26 &&
         dz_max <= z0 * 0.075 &&
-        all((base + vec2u(1u)) < textureDimensions(deferred_rt3))
+        closure_pool_active()
       ) {
         // Planar smooth clearcoat (e.g. sealed epoxy floor reflecting wide overhead bay lights):
         // verify geometric normal, shading normal, coat roughness >= 0.06, and smooth coat normal before 2x2 VRS.
@@ -870,27 +867,29 @@ fn main(
         let gnd3 = dot(gn0, deferred_unpack_oct8((rt2_q[3].y >> 8u) & 0xffffu));
         if (min(gnd1, min(gnd2, gnd3)) >= 0.985) {
           let n0 = deferred_oct_decode(unpack2x16snorm(rt2_q[0].x));
-          let nd1 = dot(n0, deferred_oct_decode(unpack2x16snorm(rt2_q[1].x)));
-          let nd2 = dot(n0, deferred_oct_decode(unpack2x16snorm(rt2_q[2].x)));
-          let nd3 = dot(n0, deferred_oct_decode(unpack2x16snorm(rt2_q[3].x)));
-          if (min(nd1, min(nd2, nd3)) >= 0.92) {
-            let rt3_0 = textureLoad(deferred_rt3, vec2i(base), 0);
-            let rt3_1 = textureLoad(deferred_rt3, vec2i(base + vec2u(1u, 0u)), 0);
-            let rt3_2 = textureLoad(deferred_rt3, vec2i(base + vec2u(0u, 1u)), 0);
-            let rt3_3 = textureLoad(deferred_rt3, vec2i(base + vec2u(1u, 1u)), 0);
-            let cr0 = deferred_decode_roughness(unpack4x8unorm(rt3_0.w).y);
-            let cr1 = deferred_decode_roughness(unpack4x8unorm(rt3_1.w).y);
-            let cr2 = deferred_decode_roughness(unpack4x8unorm(rt3_2.w).y);
-            let cr3 = deferred_decode_roughness(unpack4x8unorm(rt3_3.w).y);
-            let cr_min = min(min(cr0, cr1), min(cr2, cr3));
-            let cr_max = max(max(cr0, cr1), max(cr2, cr3));
-            if (cr_min >= 0.06 && (cr_max - cr_min) <= 0.16) {
-              let cn0 = deferred_unpack_coat_normal(rt3_0.y, false);
-              let cnd1 = dot(cn0, deferred_unpack_coat_normal(rt3_1.y, false));
-              let cnd2 = dot(cn0, deferred_unpack_coat_normal(rt3_2.y, false));
-              let cnd3 = dot(cn0, deferred_unpack_coat_normal(rt3_3.y, false));
-              if (min(cnd1, min(cnd2, cnd3)) >= 0.92) {
-                kind = 3u;
+          let n1 = deferred_oct_decode(unpack2x16snorm(rt2_q[1].x));
+          let n2 = deferred_oct_decode(unpack2x16snorm(rt2_q[2].x));
+          let n3 = deferred_oct_decode(unpack2x16snorm(rt2_q[3].x));
+          if (min(dot(n0, n1), min(dot(n0, n2), dot(n0, n3))) >= 0.92) {
+            let s1_0 = closure_pool_load_slab1(base);
+            let s1_1 = closure_pool_load_slab1(base + vec2u(1u, 0u));
+            let s1_2 = closure_pool_load_slab1(base + vec2u(0u, 1u));
+            let s1_3 = closure_pool_load_slab1(base + vec2u(1u, 1u));
+            if (s1_0.valid && s1_1.valid && s1_2.valid && s1_3.valid) {
+              let cr0 = closure_slab1_coat_roughness(s1_0);
+              let cr1 = closure_slab1_coat_roughness(s1_1);
+              let cr2 = closure_slab1_coat_roughness(s1_2);
+              let cr3 = closure_slab1_coat_roughness(s1_3);
+              let cr_min = min(min(cr0, cr1), min(cr2, cr3));
+              let cr_max = max(max(cr0, cr1), max(cr2, cr3));
+              if (cr_min >= 0.06 && (cr_max - cr_min) <= 0.16) {
+                let cn0 = closure_slab1_coat_normal(s1_0, n0);
+                let cnd1 = dot(cn0, closure_slab1_coat_normal(s1_1, n1));
+                let cnd2 = dot(cn0, closure_slab1_coat_normal(s1_2, n2));
+                let cnd3 = dot(cn0, closure_slab1_coat_normal(s1_3, n3));
+                if (min(cnd1, min(cnd2, cnd3)) >= 0.92) {
+                  kind = 3u;
+                }
               }
             }
           }
@@ -996,7 +995,7 @@ ${restirShadeHelpersWgsl(false, profile.localContactShadows, true, 16, true)}
 @group(0) @binding(3) var mega_diff_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(7) var<storage, read> vrs_quads: array<u32>;
 @group(0) @binding(8) var<storage, read> vrs_meta: array<u32>;
 @group(0) @binding(9) var mega_spec_out: texture_storage_2d<rgba16float, write>;
@@ -1269,7 +1268,7 @@ ${restirShadeHelpersWgsl(false, profile.localContactShadows, true, 16)}
 @group(0) @binding(3) var mega_diff_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(7) var<storage, read> vrs_quads: array<u32>;
 @group(0) @binding(8) var<storage, read> vrs_meta: array<u32>;
 @group(0) @binding(9) var mega_spec_out: texture_storage_2d<rgba16float, write>;
@@ -1349,14 +1348,12 @@ fn main(
     var coat_factor_p1 = 0.0;
     var coat_rough_p1 = 1.0;
     var coat_normal_p1 = mapped_normal;
-    let has_trans_p1 = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
-    if (has_coat && all(pixel < textureDimensions(deferred_rt3))) {
-      let rt3_p1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-      let ext_w = unpack4x8unorm(rt3_p1.w);
-      coat_factor_p1 = ext_w.x;
+    if (has_coat && closure_pool_active()) {
+      let s1_p1 = closure_pool_load_slab1(pixel);
+      coat_factor_p1 = closure_slab1_coat_weight(s1_p1);
       if (coat_factor_p1 > 0.0) {
-        coat_rough_p1 = deferred_decode_roughness(ext_w.y);
-        coat_normal_p1 = deferred_unpack_coat_normal(rt3_p1.y, has_trans_p1);
+        coat_rough_p1 = closure_slab1_coat_roughness(s1_p1);
+        coat_normal_p1 = closure_slab1_coat_normal(s1_p1, mapped_normal);
       }
     }
 
@@ -2143,7 +2140,7 @@ ${restirShadeHelpersWgsl(profile.localShadows, profile.localContactShadows, fals
 @group(0) @binding(3) var mega_diff_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(7) var in_reservoir: texture_2d<u32>;
 @group(0) @binding(8) var out_history_reservoir: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(9) var<uniform> restir_params: RestirDiParams;
@@ -2517,18 +2514,16 @@ fn main(
   var has_chosen = false;
 
   {
-    let has_trans_m = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     let roughness = deferred_decode_roughness(textureLoad(deferred_rt1, vec2i(pixel), 0).a);
     let glossy_w_base = restir_glossy_weight(roughness);
     var coat_rough = 1.0;
     var coat_normal = mapped_normal;
     var glossy_w_coat = 0.0;
-    if (has_coat && all(pixel < textureDimensions(deferred_rt3))) {
-      let rt3 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-      let ext_w = unpack4x8unorm(rt3.w);
-      if (ext_w.x > 0.0) {
-        coat_rough = deferred_decode_roughness(ext_w.y);
-        coat_normal = deferred_unpack_coat_normal(rt3.y, has_trans_m);
+    if (has_coat && closure_pool_active()) {
+      let s1_m = closure_pool_load_slab1(pixel);
+      if (closure_slab1_coat_weight(s1_m) > 0.0) {
+        coat_rough = closure_slab1_coat_roughness(s1_m);
+        coat_normal = closure_slab1_coat_normal(s1_m, mapped_normal);
         glossy_w_coat = restir_glossy_weight(coat_rough);
       }
     }
@@ -3142,6 +3137,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
   var sun_shadow = 1.0;
   if ((direct_enabled || vsm_constants.identity.z == 1u) && receives_shadow && (vsm_debug_mode || vsm_constants.depth_range.w != 0.0)) {
+    let is_translucent = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
     let shading_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
     let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, geometry_normal);
@@ -3153,14 +3149,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let sun_cos_gs = clamp(dot(sun_face, shading_normal), 0.0, 1.0);
     let sun_sin_gs = sqrt(max(1.0 - sun_cos_gs * sun_cos_gs, 0.0));
     let sun_back_tol = clamp(sun_sin_gs * 0.55, 0.0, 0.12);
-    if (!vsm_debug_mode && sun_ndl_g <= -sun_back_tol) {
+    if (!vsm_debug_mode && !is_translucent && sun_ndl_g <= -sun_back_tol) {
       sun_shadow = 0.0;
+    } else if (is_translucent && sun_ndl_g < 0.0) {
+      // Backlit translucent foliage: bias VSM lookup toward the sun-facing back of the thin leaf
+      // so the leaf never self-shadows while opaque blockers behind it still cast full shadow (0 cave glow).
+      sun_shadow = vsm_sample_directional(position, -sun_face, incident, pixel);
     } else {
       let sun_term_gap = max(dot(shading_normal, incident.direction) - sun_ndl_g, 0.0);
       let sun_bias_n_raw = mix(sun_face, shading_normal, saturate(sun_term_gap * 2.5) * 0.5);
       let sun_bias_n = select(sun_face, normalize(sun_bias_n_raw), dot(sun_bias_n_raw, sun_bias_n_raw) > 1e-6);
       sun_shadow = vsm_sample_directional(position, sun_bias_n, incident, pixel);
-      if (!vsm_debug_mode && sun_ndl_g < 0.06) {
+      if (!vsm_debug_mode && !is_translucent && sun_ndl_g < 0.06) {
         sun_shadow *= smoothstep(-sun_back_tol, max(sun_back_tol * 0.5, 0.03), sun_ndl_g);
       }
     }
@@ -3975,6 +3975,7 @@ ${NATIVE_DIFFUSE_AO_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${reflections ? LINEAR_REC2020_TO_REC709_WGSL : ""}
 ${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${allowAmbientFill ? AMBIENT_FILL_WGSL : ""}
 
@@ -4278,7 +4279,7 @@ fn deferred_sample_coat_base_lds(
 @group(0) @binding(7) var local_direct_in: texture_2d<f32>;
 @group(0) @binding(8) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(10) var deferred_rt3: texture_2d<u32>;
+@group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
 
 // Group 1: Environment IBL, 1-tap Sun Shadow Mask (or BendSSS), ContactAO, and GI SH-L1 (zero VSM/Oct VGPRs)
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -4619,7 +4620,7 @@ fn main(
   let mat_occ = diff_occ.a;
   let mat_roughness = deferred_decode_roughness(f0_r.a);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3));
+  let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && closure_pool_active();
   let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && has_ext;
   let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;
   let lighting_mode = shading_view.lighting_mode;
@@ -4655,8 +4656,12 @@ fn main(
   var t_gi_spec = vec3f(0.0);
   var t_rad_env = vec3f(0.0);
   var t_coat_rad_env = vec3f(0.0);`)}
-  if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && has_ext) {
-    direct = deferred_unpack_rgb9e5(textureLoad(deferred_rt3, vec2i(pixel), 0).x);${T(" t_emit = direct;")}
+  var env_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if (has_ext) {
+    env_s1 = closure_pool_load_slab1(pixel);
+  }
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && env_s1.valid) {
+    direct = closure_slab1_emissive(env_s1);${T(" t_emit = direct;")}
   }
   if (lighting_mode == 0u || lighting_mode == 4u) {
     if (all(textureDimensions(local_direct_in) == dims)) {
@@ -4732,47 +4737,46 @@ fn main(
       var sub_thick = 0.35;
       var sub_tint = vec3f(0.0);
       var canopy_sun = 1.0;
-      if (has_ext) {
-        let rt3_s = textureLoad(deferred_rt3, vec2i(pixel), 0);
-        if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
-          canopy_sun = unpack4x8unorm(rt3_s.w).z;
-        }
-        if (HAS_COAT && has_coat) {
-          let ext_w = unpack4x8unorm(rt3_s.w);
-          let cf = ext_w.x;
-          coat_factor_sun = cf;
-          let cr = deferred_decode_roughness(ext_w.y);
-          let cn = deferred_unpack_coat_normal(rt3_s.y, has_translucent);
-          let coat_no_h = saturate(dot(cn, h));
-          coat_no_l = saturate(dot(cn, sun_dir));
-          // Energy-conserving variance convolution with 0.53° physical sun half-angle (0.002325 rad) prevents r=0.002 Inf/NaN.
-          let coat_a_raw = cr * cr;
-          let coat_a = sqrt(coat_a_raw * coat_a_raw + 5.405625e-6);
-          let coat_a2 = coat_a * coat_a;
-          let om = 1.0 - vo_h;
-          let om2 = om * om;
-          let c_fres = (0.04 + 0.96 * (om2 * om2 * om)) * cf;
-          let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
-          coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
-          base_atten_sun = 1.0 - c_fres;
-        }
-        if (HAS_TRANSLUCENCY && has_translucent) {
-          let trans = unpack4x8unorm(rt3_s.z);
-          sub_tint = trans.rgb * trans.a;
-          has_sub = trans.a > 0.0 && any(sub_tint > vec3f(0.0));
-          if (has_sub) {
-            var sub_pow = 12.0;
-            if (!has_coat) {
-              let sub_p = unpack4x8unorm(rt3_s.y);
-              sub_thick = saturate(sub_p.x);
-              sub_pow = max(0.5 + sub_p.y * 63.5, 0.5);
-            } else {
-              sub_thick = saturate(unpack4x8unorm(rt3_s.w).w);
-              sub_pow = max(deferred_unpack_oct12_subpower(rt3_s.y), 0.5);
+      if (env_s1.valid) {
+        let s1_s = env_s1;
+        if (s1_s.valid) {
+          if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
+            canopy_sun = closure_slab1_canopy_atten(s1_s);
+          }
+          if (HAS_COAT && has_coat) {
+            let cf = closure_slab1_coat_weight(s1_s);
+            coat_factor_sun = cf;
+            if (cf > 0.0) {
+              let cr = closure_slab1_coat_roughness(s1_s);
+              let cn = closure_slab1_coat_normal(s1_s, normal);
+              let coat_no_h = saturate(dot(cn, h));
+              coat_no_l = saturate(dot(cn, sun_dir));
+              // Energy-conserving variance convolution with 0.53° physical sun half-angle (0.002325 rad) prevents r=0.002 Inf/NaN.
+              let coat_a_raw = cr * cr;
+              let coat_a = sqrt(coat_a_raw * coat_a_raw + 5.405625e-6);
+              let coat_a2 = coat_a * coat_a;
+              let om = 1.0 - vo_h;
+              let om2 = om * om;
+              let c_fres = (0.04 + 0.96 * (om2 * om2 * om)) * cf;
+              let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
+              coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
+              base_atten_sun = 1.0 - c_fres;
             }
-            let fwd = exp2(saturate(dot(direction, -sun_dir)) * sub_pow - sub_pow);
-            let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
-            sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
+          }
+          if (HAS_TRANSLUCENCY && has_translucent) {
+            let s2_s = closure_pool_load_slab2(s1_s);
+            if (s2_s.valid) {
+              let tw = closure_slab2_translucency_weight(s2_s);
+              sub_tint = closure_slab2_translucency_color(s2_s) * tw;
+              has_sub = tw > 0.0 && any(sub_tint > vec3f(0.0));
+              if (has_sub) {
+                sub_thick = saturate(closure_slab2_subsurface_thickness(s2_s));
+                let sub_pow = max(closure_slab2_subsurface_power(s2_s), 0.5);
+                let fwd = exp2(saturate(dot(direction, -sun_dir)) * sub_pow - sub_pow);
+                let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
+                sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
+              }
+            }
           }
         }
       }
@@ -5012,13 +5016,12 @@ fn main(
     let diff_energy_p2 = environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg_p2, diff_f0));
     diffuse *= diff_energy_p2;${T("\n    diffuse_env *= diff_energy_p2;")}
 
-    if ((HAS_COAT || HAS_TRANSLUCENCY) && (has_coat || has_translucent)) {
-      let rt3_p2 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-      if (HAS_COAT && has_coat) {
-        let ext_w = unpack4x8unorm(rt3_p2.w);
-        let coat_factor = ext_w.x;
-        let coat_roughness = deferred_decode_roughness(ext_w.y);
-        let coat_normal = deferred_unpack_coat_normal(rt3_p2.y, has_translucent);
+    if ((HAS_COAT || HAS_TRANSLUCENCY) && (has_coat || has_translucent) && env_s1.valid) {
+      let s1_p2 = env_s1;
+      if (HAS_COAT && has_coat && s1_p2.valid) {
+        let coat_factor = closure_slab1_coat_weight(s1_p2);
+        let coat_roughness = closure_slab1_coat_roughness(s1_p2);
+        let coat_normal = closure_slab1_coat_normal(s1_p2, normal);
         let coat_n_dot_v = dot(coat_normal, direction);
         let coat_fresnel = environment_clearcoat_dfg_fresnel(
           environment_dfg,
@@ -5077,10 +5080,12 @@ fn main(
         coat_rad_packed = deferred_pack_rgb9e5(coat_env_only);${T("\n        t_coat_rad_env = coat_env_only;")}`
         }
       }
-      if (HAS_TRANSLUCENCY && has_translucent) {
-        let trans = unpack4x8unorm(rt3_p2.z);
-        if (trans.a > 0.0) {
-          let sub_thick = select(unpack4x8unorm(rt3_p2.w).w, unpack4x8unorm(rt3_p2.y).x, !has_coat);
+      if (HAS_TRANSLUCENCY && has_translucent && s1_p2.valid) {
+        let s2_p2 = closure_pool_load_slab2(s1_p2);
+        let trans_w = closure_slab2_translucency_weight(s2_p2);
+        if (trans_w > 0.0) {
+          let trans_rgb = closure_slab2_translucency_color(s2_p2);
+          let sub_thick = closure_slab2_subsurface_thickness(s2_p2);
           ${
             gi
               ? `var back_env = vec3f(0.0);
@@ -5102,7 +5107,7 @@ fn main(
           let back_roughness = saturate(mat_roughness + saturate(sub_thick) * 0.5);
           let view_dependent = sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness);
           let sss_attenuation = (1.0 - saturate(sub_thick)) * (0.5 * RECIPROCAL_PI);
-          diffuse += trans.rgb * trans.a * (back_irradiance + view_dependent) * sss_attenuation * mat_occ;${T("\n          diffuse_env += trans.rgb * trans.a * (back_irradiance_env + view_dependent) * sss_attenuation * mat_occ;")}
+          diffuse += trans_rgb * trans_w * (back_irradiance + view_dependent) * sss_attenuation * mat_occ;${T("\n          diffuse_env += trans_rgb * trans_w * (back_irradiance_env + view_dependent) * sss_attenuation * mat_occ;")}
         }
       }
     }
@@ -5129,12 +5134,13 @@ fn main(
     var af_coat_n = normal;
     var af_coat_r = 0.04;
     var p3_coat_factor = 0.0;
-    if (HAS_COAT && has_coat) {
-      let rt3_p3 = textureLoad(deferred_rt3, vec2i(pixel), 0);
-      let cw_p3 = unpack4x8unorm(rt3_p3.w).xy;
-      p3_coat_factor = cw_p3.x;
-      af_coat_r = deferred_decode_roughness(cw_p3.y);
-      af_coat_n = deferred_unpack_coat_normal(rt3_p3.y, has_translucent);
+    if (HAS_COAT && has_coat && env_s1.valid) {
+      let s1_p3 = env_s1;
+      if (s1_p3.valid) {
+        p3_coat_factor = closure_slab1_coat_weight(s1_p3);
+        af_coat_r = closure_slab1_coat_roughness(s1_p3);
+        af_coat_n = closure_slab1_coat_normal(s1_p3, normal);
+      }
     }
     ${
       reflections

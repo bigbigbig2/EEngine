@@ -30,6 +30,11 @@ import { PRIMARY_SURFACE_MOTION_WGSL } from "../primary_surface_motion.js";
 import { LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import { DEFERRED_PACK_MRT_WGSL } from "../deferred_surface_read.js";
 import {
+  NATIVE_MRT_CLOSURE_CTRL_BINDING,
+  NATIVE_MRT_CLOSURE_POOL_BINDING,
+  SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL
+} from "../../gpu/SparseTileClosurePoolAbi.js";
+import {
   NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
   NATIVE_SURFACE_WEATHER_UNIFORM_BINDING,
   nativeSurfaceWeatherWgsl
@@ -83,8 +88,8 @@ export function nativePacketVisibilityShader(
   const windEnabled = wind && vertexSpace === "instance" && forward === undefined;
   const needsColdInstances = windEnabled || hashed;
   const indexedMrt = outputMode === "depth-id" && (capabilities.indexedMrt ?? false);
-  const needsPrimitive = !forward && !indexedMrt;
-  const usePrimitiveIndex = needsPrimitive && (capabilities.primitiveIndex ?? false);
+  const needsPrimitive = !forward;
+  const usePrimitiveIndex = needsPrimitive && !indexedMrt && (capabilities.primitiveIndex ?? false);
   const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
   const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false) && !forward;
   if (program === null && materialLayout.length !== 0) {
@@ -260,10 +265,12 @@ fn native_visibility_vertex(
   var output: NativeVisibilityVertex;
   ${
     indexedMrt
-      ? `let cluster_idx = vertex_index >> 7u;
-  let local_vertex = vertex_index & 127u;
+      ? `let cluster_idx = vertex_index >> 8u;
+  let slot8 = vertex_index & 255u;
   let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let local_vertex = resident_provoking_vertex(raster_cluster, slot8);
+  let tri_idx = select(0u, slot8, hot_raster_has_provoking_8bit(raster_cluster));
   let instance = frame_instances[cluster_ref.instance_slot];`
       : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
   let cluster_ref = hw_clusters[cluster_idx];
@@ -413,7 +420,7 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${usePrimitiveInde
     forward
       ? forward.body
       : indexedMrt
-        ? `let vis_key = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, 0u);
+        ? `let vis_key = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, fragment.primitive);
   return NativeVisibilityOutput(
     vec2u(vis_key.x, vis_key.y | VIEW_GEOMETRY_KEY_MRT_BIT),
     fragment.identity.x + 1u
@@ -525,10 +532,11 @@ fn native_visibility_vertex(
   var output: NativeWindVelocityVertex;
   ${
     indexedMrt
-      ? `let cluster_idx = vertex_index >> 7u;
-  let local_vertex = vertex_index & 127u;
+      ? `let cluster_idx = vertex_index >> 8u;
+  let slot8 = vertex_index & 255u;
   let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let local_vertex = resident_provoking_vertex(raster_cluster, slot8);
   let instance = frame_instances[cluster_ref.instance_slot];`
       : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
   let cluster_ref = hw_clusters[cluster_idx];
@@ -664,11 +672,11 @@ fn native_visibility_fragment(fragment: NativeWindVelocityVertex) -> @location(0
 }
 
 /**
- * Scheme 2B Hardware Large-Tri MRT G-Buffer shader (`depthCompare: "equal"`, `depthWriteEnabled: false`,
+ * Scheme 2B Fast Hardware Large-Tri MRT G-Buffer shader (`depthCompare: "equal"`, `depthWriteEnabled: false`,
  * `@invariant @builtin(position)` matching Step 1a Depth+ID Prepass bit-for-bit).
- * Shares `deferred_pack_mrt(...)` with Micro-Tri Compute Pass 1 for exact RT0/RT1/RT2[/RT3] parity,
- * uses free hardware `dpdx/dpdy` for Specular AA & implicit tangents, and stays 100% UAV-free for
- * true D3D12/Vulkan/Metal hardware Early-Z.
+ * Strictly emits `RT0 (4 B) + RT1 (4 B) + RT2 (8 B) = 16 B/px` (`renderTargetPixelByteCost = 24 B <= 32 B` Core WebGPU).
+ * Authored extended materials (emissive / coat / translucency) route via `Ext-Via-Vis -> NativeSurface` into the
+ * `8x8` Dual-Bitmap POPC Sparse Closure Pool; `Scope 365 Extended HW MRT` and full-screen `RT3` are retired.
  */
 export function nativePacketMrtShader(
   mrtClass: NativeMrtClass,
@@ -678,8 +686,8 @@ export function nativePacketMrtShader(
   const indexedMrt = capabilities.indexedMrt ?? false;
   const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
   const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false);
-  const { program, tier, masked, wind, surfaceWeather, foliageOptics, physicalSun } = mrtClass;
-  const isExtended = tier === "extended";
+  const { program, masked, wind, surfaceWeather, foliageOptics, physicalSun, tier } = mrtClass;
+  const isExtendedSparse = tier === "extended-sparse";
   const usesVt = !!program.virtualTextures;
   const needsColdInstances = wind || foliageOptics;
   const dependencies = new Set(
@@ -688,7 +696,7 @@ export function nativePacketMrtShader(
       .map((input) => input.name)
   );
   const hasBaseNormal = program.outputs.normalTS !== undefined;
-  const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
+  const hasCoatNormal = isExtendedSparse && program.outputs.coatNormalTS !== undefined;
   const needsTangent =
     hasBaseNormal || hasCoatNormal || dependencies.has("tangent") || dependencies.has("worldTangent");
   const fields: string[] = [];
@@ -801,6 +809,7 @@ fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   return fallback;
 }
 @group(0) @binding(0) var<storage, read> hw_clusters: array<ViewClusterRef>;
+@group(0) @binding(1) var native_visibility_tex: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
 @group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<uniform> view: NativeMrtView;
@@ -815,6 +824,13 @@ ${
 }
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
+${
+  isExtendedSparse
+    ? `@group(1) @binding(${NATIVE_MRT_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+@group(1) @binding(${NATIVE_MRT_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
+${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}`
+    : ""
+}
 @group(2) @binding(0) var<storage, read> native_constants: array<u32>;
 ${usesVt ? `var<private> native_vt_feedback_active: bool = false;
 var<private> native_vt_miss_active: bool = false;
@@ -833,6 +849,7 @@ fn surface_source_vertex_color(vertex: u32) -> vec4f { return resident_color(ras
 struct NativeMrtVertex {
   @invariant @builtin(position) position: vec4f,
   @location(0) @interpolate(flat, first) identity: vec2u,
+  @location(1) @interpolate(flat, first) primitive: u32,
   @location(2) @interpolate(flat, first) material: u32,
   ${fields.join("\n  ")}
 }
@@ -840,7 +857,6 @@ struct NativeMrtOutput {
   @location(0) rt0: vec4f,
   @location(1) rt1: vec4f,
   @location(2) rt2: vec2u,
-  ${isExtended ? "@location(3) rt3: vec4u," : ""}
 }
 @vertex
 fn native_visibility_vertex(
@@ -849,10 +865,12 @@ fn native_visibility_vertex(
   var output: NativeMrtVertex;
   ${
     indexedMrt
-      ? `let cluster_idx = vertex_index >> 7u;
-  let local_vertex = vertex_index & 127u;
+      ? `let cluster_idx = vertex_index >> 8u;
+  let slot8 = vertex_index & 255u;
   let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let local_vertex = resident_provoking_vertex(raster_cluster, slot8);
+  let tri_idx = select(0u, slot8, hot_raster_has_provoking_8bit(raster_cluster));
   let instance = frame_instances[cluster_ref.instance_slot];`
       : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
   let cluster_ref = hw_clusters[cluster_idx];
@@ -899,6 +917,7 @@ fn native_visibility_vertex(
   output.world_position = vec4f(world_pos_xyz, 1.0);`
   }
   output.identity = vec2u(cluster_ref.instance_slot, cluster_ref.descriptor_slot);
+  output.primitive = tri_idx;
   output.material = hot_instance_material(instance);
   ${needsTangent ? "let transform = hot_instance_object_to_world(instance);" : ""}
   ${vertexInputs.join("\n  ")}
@@ -954,6 +973,13 @@ fn native_visibility_fragment(
   }
   var inputs: NativeMaterialInputs;
   ${inputAssignments}
+  // Card G.4a: Coplanar winner Early-Z identity guard (depthReadOnly: true, 0 UAV, post-dpdx/dpdy).
+  // All hardware derivatives ran in uniform control flow above; textureSampleGrad/Level below stay uniform-safe.
+  let winner_vis = textureLoad(native_visibility_tex, vec2i(pixel), 0);
+  let expected_vis = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, fragment.primitive);
+  if (winner_vis.x != expected_vis.x || winner_vis.y != (expected_vis.y | VIEW_GEOMETRY_KEY_MRT_BIT)) {
+    discard;
+  }
   let values = native_material_evaluate(entry.constant_base, inputs);
   // Step 1a Depth+ID already alpha-tested masked pixels; depthCompare=="equal" preserves hardware Early-Z with zero discard.
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
@@ -962,23 +988,16 @@ fn native_visibility_fragment(
   let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.002, 1.0);
   let raw_roughness_aa = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.002, 1.0);
   let eff_occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
-  let coat_factor_init = ${isExtended ? `clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
-  let base_coat_roughness = ${isExtended ? `clamp(${scalar("coatRoughness", "1.0")}, 0.002, 1.0)` : "1.0"};
-  let eff_coat_roughness = ${isExtended ? "clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.002, 1.0)" : "1.0"};
-  // OpenPBR / Cycles Principled v2 dual-interface clearcoat (0 ALU when !isExtended via constant-folded coat_factor_init == 0).
   let ior = max(${scalar("ior", "1.5")}, 1.0);
-  let eta_s = mix(ior, ior * (1.0 / 1.5), coat_factor_init);
-  let f0 = (eta_s - 1.0) / (eta_s + 1.0);
+  let f0 = (ior - 1.0) / (ior + 1.0);
   let eff_specular_f0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
-  let rb2_hw = raw_roughness_aa * raw_roughness_aa;
-  let rc2_hw = eff_coat_roughness * eff_coat_roughness;
-  let eff_roughness = ${isExtended ? "select(raw_roughness_aa, clamp(sqrt(sqrt(rb2_hw * rb2_hw + 2.0 * coat_factor_init * rc2_hw * rc2_hw)), 0.002, 1.0), coat_factor_init > 0.0)" : "raw_roughness_aa"};
+  let eff_roughness = raw_roughness_aa;
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   let receives_shadow = (fragment.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
   let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
   let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | (${masked ? "4u" : "0u"});
   ${
-    !isExtended && !surfaceWeather && !foliageOptics
+    !isExtendedSparse && !surfaceWeather && !foliageOptics
       ? `let packed = deferred_pack_mrt_fast(
     base_diffuse,
     eff_specular_f0,
@@ -993,19 +1012,42 @@ fn native_visibility_fragment(
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `var material: StandardMaterial;
   material.diffuse = base_diffuse;
-  material.roughness = eff_roughness;
   material.occlusion = eff_occlusion;
-  material.specularF0 = eff_specular_f0;
   material.specularF90 = 1.0;
   material.energyCompensation = vec3f(1.0);
-  material.emissive = ${isExtended ? vector("emissive", "vec3f(0.0)") : "vec3f(0.0)"};
-  material.translucency = ${isExtended ? vector("translucencyColor", "vec3f(0.0)") : "vec3f(0.0)"};
-  material.translucencyWeight = ${isExtended ? `clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
-  material.subsurfacePower = ${isExtended ? `clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0)` : "12.0"};
-  material.subsurfaceThickness = ${isExtended ? `clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0)` : "0.35"};
-  material.coatFactor = coat_factor_init;
-  material.coatRoughness = eff_coat_roughness;
-  material.coatNormal = ${isExtended && hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
+  ${
+    isExtendedSparse
+      ? `material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
+  let base_coat_roughness = clamp(${scalar("coatRoughness", "0.0")}, 0.002, 1.0);
+  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.002, 1.0);
+  // OpenPBR 1.1 / Cycles Principled v2 dual-interface clearcoat (bit-identical to native_surface.ts):
+  let eta_s = mix(ior, ior * (1.0 / 1.5), material.coatFactor);
+  let f0_coat = (eta_s - 1.0) / (eta_s + 1.0);
+  material.specularF0 = mix(vec3f(f0_coat * f0_coat), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let rb2_p1 = raw_roughness_aa * raw_roughness_aa;
+  let rc2_p1 = material.coatRoughness * material.coatRoughness;
+  material.roughness = select(
+    raw_roughness_aa,
+    clamp(sqrt(sqrt(rb2_p1 * rb2_p1 + 2.0 * material.coatFactor * rc2_p1 * rc2_p1)), 0.002, 1.0),
+    material.coatFactor > 0.0
+  );
+  material.emissive = ${vector("emissive", "vec3f(0.0)")};
+  material.translucency = ${vector("translucencyColor", "vec3f(0.0)")};
+  material.translucencyWeight = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0);
+  material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
+  material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
+  material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};`
+      : `material.roughness = eff_roughness;
+  material.specularF0 = eff_specular_f0;
+  material.emissive = vec3f(0.0);
+  material.translucency = vec3f(0.0);
+  material.translucencyWeight = 0.0;
+  material.subsurfacePower = 12.0;
+  material.subsurfaceThickness = 0.35;
+  material.coatFactor = 0.0;
+  material.coatRoughness = 1.0;
+  material.coatNormal = normal;`
+  }
   let position = fragment.world_position.xyz;
   ${
     foliageOptics
@@ -1054,7 +1096,7 @@ fn native_visibility_fragment(
       : ""
   }
   ${
-    isExtended
+    isExtendedSparse
       ? `${
           foliageOptics
             ? `var canopy_atten = 1.0;
@@ -1063,8 +1105,7 @@ fn native_visibility_fragment(
   }`
             : "let canopy_atten = 1.0;"
         }
-  let lighting_mode = view.mrt_params.z;
-  let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), lighting_mode == 0u || lighting_mode == 8u);
+  let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), view.mrt_params.z == 0u || view.mrt_params.z == 8u);
   let packed = deferred_pack_mrt(
     material,
     mapped_normal,
@@ -1075,7 +1116,8 @@ fn native_visibility_fragment(
     receives_shadow,
     view.mrt_params.y
   );
-  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2, packed.rt3);`
+  closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
+  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `let packed = deferred_pack_mrt_fast(
     material.diffuse,
     material.specularF0,
@@ -1104,6 +1146,7 @@ fn native_visibility_fragment(
   });
   const group0: GPUBindGroupLayoutEntry[] = [
     read(0, 1),
+    { binding: 1, visibility: 2, texture: { sampleType: "uint", viewDimension: "2d" } },
     read(2, 1),
     read(3, foliageOptics ? 3 : 1),
     uniform(4, 3, 176),
@@ -1121,7 +1164,13 @@ fn native_visibility_fragment(
           { binding: NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING, visibility: 2, buffer: { type: "read-only-storage" as const } }
         ]
       : []),
-    ...(foliageOptics ? [read(25, 2)] : [])
+    ...(foliageOptics ? [read(25, 2)] : []),
+    ...(isExtendedSparse
+      ? [
+          { binding: NATIVE_MRT_CLOSURE_POOL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
+          { binding: NATIVE_MRT_CLOSURE_CTRL_BINDING, visibility: 2, buffer: { type: "storage" as const } }
+        ]
+      : [])
   ];
   const group2: GPUBindGroupLayoutEntry[] = [
     read(0, 2),
@@ -1210,7 +1259,9 @@ ${uvSelectBlock}
       let coord = ${coordExpr};
       let aniso = ${slot.linear && slot.maxAniso > 1 ? `clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, ${slot.maxAniso.toFixed(1)})` : "1.0"};
       let lambda = clamp(log2(max(coord.pmax / aniso, 1e-12)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
-      let level = u32(floor(lambda));
+      let level_lo = u32(floor(lambda));
+      let level_jitter = vt_fb_dual_mip_jitter(vec2u(fragment.position.xy), view.dims_and_frame.z, ${i}u);
+      let level = min(vt_meta.levels - 1u, level_lo + select(0u, 1u, fract(lambda) > level_jitter));
       let page = vt_fb_page_at(vt_meta, level, coord.uv);
       let encoded = (page & 0x00ffffffu) | ((level & 15u) << 24u) | select(0u, 0x10000000u, level >= vt_meta.tail) | imp_bit;
       out_ids = vt_fb_insert(out_ids, encoded);
@@ -1255,6 +1306,12 @@ struct VtFbCoord {
   uv: vec2f,
   pmax: f32,
   pmin: f32,
+}
+// Card G.4c: Spatiotemporal R2/IGN dual-mip stochastic jitter in [0, 1) so 1/8 HW VT Feedback requests
+// both floor(lambda) and floor(lambda) + 1 trilinear partners across HW/SW seams (<= 2% missing partners).
+fn vt_fb_dual_mip_jitter(pixel: vec2u, frame: u32, salt: u32) -> f32 {
+  let p = vec2f(pixel) + vec2f(f32((frame * 17u + salt * 31u) & 255u), f32((frame * 29u + salt * 13u) & 255u));
+  return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
 }
 fn vt_fb_meta(material: u32, metadata: u32, packed: u32) -> VtFbMeta {
   return VtFbMeta(
@@ -1383,10 +1440,11 @@ fn native_visibility_vertex(
   var output: NativeVtFeedbackVertex;
   ${
     indexedMrt
-      ? `let cluster_idx = vertex_index >> 7u;
-  let local_vertex = vertex_index & 127u;
+      ? `let cluster_idx = vertex_index >> 8u;
+  let slot8 = vertex_index & 255u;
   let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let local_vertex = resident_provoking_vertex(raster_cluster, slot8);
   let instance = frame_instances[cluster_ref.instance_slot];`
       : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
   let cluster_ref = hw_clusters[cluster_idx];
@@ -1541,6 +1599,12 @@ struct VtFbCoord {
   pmax: f32,
   pmin: f32,
 }
+// Card G.4c: Spatiotemporal R2/IGN dual-mip stochastic jitter in [0, 1) so 1/8 HW VT Feedback requests
+// both floor(lambda) and floor(lambda) + 1 trilinear partners across HW/SW seams (<= 2% missing partners).
+fn vt_fb_dual_mip_jitter(pixel: vec2u, frame: u32, salt: u32) -> f32 {
+  let p = vec2f(pixel) + vec2f(f32((frame * 17u + salt * 31u) & 255u), f32((frame * 29u + salt * 13u) & 255u));
+  return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
 fn vt_fb_meta(material: u32, metadata: u32, packed: u32) -> VtFbMeta {
   return VtFbMeta(
     max(1u, u32(native_material_constant(material, metadata))),
@@ -1670,10 +1734,11 @@ fn native_visibility_vertex(
   var output: NativeVtFeedbackVertex;
   ${
     indexedMrt
-      ? `let cluster_idx = vertex_index >> 7u;
-  let local_vertex = vertex_index & 127u;
+      ? `let cluster_idx = vertex_index >> 8u;
+  let slot8 = vertex_index & 255u;
   let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let local_vertex = resident_provoking_vertex(raster_cluster, slot8);
   let instance = frame_instances[cluster_ref.instance_slot];`
       : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
   let cluster_ref = hw_clusters[cluster_idx];
@@ -1788,7 +1853,9 @@ fn native_visibility_fragment(fragment: NativeVtFeedbackVertex) -> @location(0) 
     }
     let aniso = select(1.0, clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, f32(max_aniso_u)), max_aniso_u > 1u);
     let lambda = clamp(log2(max(coord.pmax / aniso, 1e-12)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
-    let level = u32(floor(lambda));
+    let level_lo = u32(floor(lambda));
+    let level_jitter = vt_fb_dual_mip_jitter(vec2u(fragment.position.xy), view.dims_and_frame.z, i);
+    let level = min(vt_meta.levels - 1u, level_lo + select(0u, 1u, fract(lambda) > level_jitter));
     let page = vt_fb_page_at(vt_meta, level, coord.uv);
     let encoded = (page & 0x00ffffffu) | ((level & 15u) << 24u) | select(0u, 0x10000000u, level >= vt_meta.tail) | imp_bit;
     out_ids = vt_fb_insert(out_ids, encoded);

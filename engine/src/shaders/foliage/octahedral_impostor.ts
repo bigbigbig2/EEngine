@@ -1693,15 +1693,17 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
           }
         }
       }
+      // Card G.5: Mutually exclusive VSM vs octahedral canopy self-shadowing (min, never vsm * self)
+      // eliminates double shadow extinction when the same tree transitions across near 3D VSM and far impostors.
       if (ao < 0.999) {
         // Exact 1:1 parity with native_surface_lighting.ts: backlit translucent foliage uses abs(N.L)
         // for micro-aperture so sunlit reverse-facing leaves transmit SSS instead of crushing to 12%.
         let micro_aperture = inverseSqrt(1.0000001 - ao);
         let ndl_micro = select(saturate(dot(shade_normal, sun_dir)), abs(dot(shade_normal, sun_dir)), is_foliage);
         let micro_vis = clamp((ndl_micro + 0.1) * micro_aperture, 0.0, 1.0);
-        sun_vis = min(sun_vis, micro_vis) * sun_self_shadow;
+        sun_vis = min(sun_vis, min(micro_vis, sun_self_shadow));
       } else {
-        sun_vis *= sun_self_shadow;
+        sun_vis = min(sun_vis, sun_self_shadow);
       }
       // Exact 1:1 parity with 3D native_surface.ts: evaluate direct BRDF/SSS with geometric shadow
       // visibility ONLY, then carve deep sunlit-vs-shaded interior crown contrast via canopy_ao.

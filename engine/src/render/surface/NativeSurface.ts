@@ -17,6 +17,13 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
+import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
+import {
+  MICRO_VIS_ATTR_RECORD_BYTES,
+  microVisAttrChunkCapacityForExtent,
+  microVisAttrInterpolateShader
+} from "../../shaders/native/micro_vis_attr.js";
+import { NATIVE_EXECUTION_BIN_WORDS } from "../../shaders/native/native_execution_bins.js";
 import {
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
   NATIVE_SURFACE_SETTINGS_BYTES
@@ -36,7 +43,18 @@ import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecu
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
 import { OpaqueDeferredLightingPass, type SunShadowProbeInputs } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
-  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
+  OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
+  planSparseTileClosurePool,
+  SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET,
+  SPARSE_CLOSURE_CTRL_META_WORDS,
+  SPARSE_CLOSURE_POOL_META_BYTES,
+  sparseClosureCtrlInitWords,
+  sparseClosurePoolMetaWords,
+  TILE_CLOSURE_COMPACT_MIXED_WGSL,
+  type SparseTileClosurePoolPlan
+} from "../../gpu/SparseTileClosurePoolAbi.js";
+import {
+  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES,
   OPAQUE_DEFERRED_RT0_BINDING,
@@ -44,9 +62,7 @@ import {
   OPAQUE_DEFERRED_RT1_BINDING,
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_BINDING,
-  OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_BINDING,
-  OPAQUE_DEFERRED_RT3_FORMAT
+  OPAQUE_DEFERRED_RT2_FORMAT
 } from "../../shaders/opaque_deferred_lighting.js";
 import {
   createLtcGgxLutData,
@@ -132,8 +148,10 @@ export interface NativeSurfaceFrame {
     readonly viewBuffer: GPUBuffer;
   };
   /** Global dual-frame wind field bindings consumed only by wind-animated bins. */
-  /** When false, skip allocating the 16 B/px RT3 extended attachment (bind 1x1 dummy). Defaults to true. */
+  /** When false, skip allocating the Sparse Tile Closure Pool (bind 64 B zero dummy; 0 B pool). Defaults to true. */
   readonly hasDeferredExtended?: boolean;
+  /** When false, skip allocating Slab 2 inside the Sparse Closure Pool (0 B Slab 2 when no translucency/fuzz/aniso). */
+  readonly hasDeferredSlab2?: boolean;
   /** When false, specialize Pass 2B without clearcoat BRDF/IBL/reflection VGPRs. Defaults to true. */
   readonly hasDeferredCoat?: boolean;
   /** When false, specialize Pass 2B without subsurface/translucency BRDF/IBL VGPRs. Defaults to true. */
@@ -192,19 +210,30 @@ interface RouteState {
   readonly groups: readonly GPUBindGroup[];
   readonly constants: GPUBuffer;
   readonly inputs: GPUBuffer;
+  readonly microVisAttr: boolean;
+  readonly chunkGroups?: GPUBindGroup[];
+  readonly chunkFeedback?: ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>;
   readonly feedback?: { readonly layout: GPUBindGroupLayout; readonly entries: readonly GPUBindGroupEntry[] };
+}
+
+interface MicroVisAttrState {
+  readonly pipeline: GPUComputePipeline;
+  readonly chunkGroups: readonly GPUBindGroup[];
+  readonly chunkCount: number;
 }
 
 export interface DeferredGbufSet {
   readonly rt0: GPUTexture;
   readonly rt1: GPUTexture;
   readonly rt2: GPUTexture;
-  readonly rt3: GPUTexture | null;
-  readonly rt3Texture: GPUTexture;
+  readonly closurePool: GPUBuffer | null;
+  readonly closurePoolBuffer: GPUBuffer;
+  readonly closureCtrl: GPUBuffer | null;
+  readonly closureCtrlBuffer: GPUBuffer;
+  readonly closurePoolPlan: SparseTileClosurePoolPlan;
   readonly rt0View: GPUTextureView;
   readonly rt1View: GPUTextureView;
   readonly rt2View: GPUTextureView;
-  readonly rt3View: GPUTextureView;
 }
 
 interface ExtentState {
@@ -214,6 +243,7 @@ interface ExtentState {
   readonly deferredProfile?: OpaqueDeferredLightingDescriptorProfile;
   readonly deferredGbuf?: DeferredGbufSet;
   readonly deferredLocalDirect?: GPUTexture;
+  readonly microVisAttr?: MicroVisAttrState;
   readonly deferredLightingEntries: readonly GPUBindGroupEntry[];
   readonly allocation: ExtentAllocation;
   readonly width: number;
@@ -232,7 +262,7 @@ interface ExtentState {
   readonly identity: readonly unknown[];
   readonly background: GPUTexture | undefined;
   readonly reactive: GPUTexture | undefined;
-  /** When false, skip allocating the 16 B/px RT3 extended attachment (bind 1x1 dummy). Defaults to true. */
+  /** When false, skip allocating the Sparse Tile Closure Pool (bind 64 B zero dummy). Defaults to true. */
   readonly hasDeferredExtended?: boolean;
   readonly wind?: GlobalWindBindings;
 }
@@ -242,6 +272,10 @@ interface ExtentState {
 interface ExtentAllocation {
   readonly deferredGbuf?: DeferredGbufSet;
   readonly deferredLocalDirect?: GPUTexture;
+  readonly microVisAttrBuffer?: GPUBuffer;
+  readonly microChunkUniforms?: GPUBuffer;
+  readonly microRouteConstants?: GPUBuffer;
+  readonly microChunkCapacity: number;
   readonly width: number;
   readonly height: number;
   readonly publication: GpuNativeMaterialPublication;
@@ -286,13 +320,29 @@ export class NativeSurface {
     readonly width: number;
     readonly height: number;
     readonly hasExtended: boolean;
+    readonly hasSlab2: boolean;
     readonly gbuf: DeferredGbufSet;
     lastFrameIndex: number;
   } | null = null;
   private retiredDeferredGbufBytes = 0;
   private scheme2bClearedFrameIndex = -1;
-  private dummyDeferredRt3: GPUTexture | null = null;
-  private dummyDeferredRt3View: GPUTextureView | null = null;
+  private scheme2bClosureClearedFrameIndex = -1;
+  private dummyClosurePool: GPUBuffer | null = null;
+  private dummyClosureCtrl: GPUBuffer | null = null;
+  private closureCompactIndirect: GPUBuffer | null = null;
+  private closureCompactPipeline: { readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout } | null =
+    null;
+  private closureCompactPromise:
+    | Promise<{ readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout }>
+    | null = null;
+  private readonly microVisPipelines = new Map<
+    string,
+    { readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout }
+  >();
+  private readonly microVisPipelinePromises = new Map<
+    string,
+    Promise<{ readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout }>
+  >();
   get ready(): Promise<void> {
     return this.tiles.ready;
   }
@@ -321,7 +371,51 @@ export class NativeSurface {
     void this.neutralCanopyVolumeEntry;
     return this.neutralCanopyVolumeBuffer!;
   }
-  private allocateDeferredGbufSet(width: number, height: number, hasExtended: boolean): DeferredGbufSet {
+  /** Cold helper for deterministic tests/captures: awaits any in-flight lazy deferred Pass 2B/2A PSO compilation. */
+  async waitForPendingDeferredPipelines(): Promise<void> {
+    await this.deferredLighting.waitForPendingPipelines();
+  }
+  /** Card G.3: Read-only audit summary of the Sparse Tile Closure Pool (`fullScreenRt3Bytes` is strictly 0). */
+  get deferredClosurePoolAuditInfo(): Readonly<{
+    readonly fullScreenRt3Bytes: 0;
+    readonly enabled: boolean;
+    readonly poolAllocatedBytes: number;
+    readonly headerBytes: number;
+    readonly slab1Cap: number;
+    readonly slab2Cap: number;
+    readonly closurePool: GPUBuffer | null;
+    readonly plan: SparseTileClosurePoolPlan | null;
+  }> {
+    const gbuf = this.ownedDeferredGbuf?.gbuf ?? this.state?.deferredGbuf ?? this.preparedState?.deferredGbuf ?? null;
+    if (gbuf === null) {
+      return {
+        fullScreenRt3Bytes: 0,
+        enabled: false,
+        poolAllocatedBytes: 0,
+        headerBytes: 0,
+        slab1Cap: 0,
+        slab2Cap: 0,
+        closurePool: null,
+        plan: null
+      };
+    }
+    return {
+      fullScreenRt3Bytes: 0,
+      enabled: gbuf.closurePoolPlan.enabled,
+      poolAllocatedBytes: gbuf.closurePoolPlan.totalBytes,
+      headerBytes: gbuf.closurePoolPlan.headerBytes,
+      slab1Cap: gbuf.closurePoolPlan.slab1Cap,
+      slab2Cap: gbuf.closurePoolPlan.slab2Cap,
+      closurePool: gbuf.closurePool,
+      plan: gbuf.closurePoolPlan
+    };
+  }
+  private allocateDeferredGbufSet(
+    width: number,
+    height: number,
+    hasExtended: boolean,
+    hasSlab2: boolean
+  ): DeferredGbufSet {
     const mrtUsage =
       GPUTextureUsage.STORAGE_BINDING |
       GPUTextureUsage.TEXTURE_BINDING |
@@ -345,47 +439,64 @@ export class NativeSurface {
       format: OPAQUE_DEFERRED_RT2_FORMAT,
       usage: mrtUsage
     });
-    const rt3 = hasExtended
-      ? this.device.createTexture({
-          label: "NativeSurface/SplitMRT RT3 extended",
-          size: [width, height],
-          format: OPAQUE_DEFERRED_RT3_FORMAT,
-          usage: mrtUsage
-        })
-      : null;
+    const plan = planSparseTileClosurePool(width, height, hasExtended, hasSlab2);
+    let closurePool: GPUBuffer | null = null;
+    let closureCtrl: GPUBuffer | null = null;
+    if (plan.enabled) {
+      closurePool = this.device.createBuffer({
+        label: "NativeSurface/SparseTileClosurePool",
+        size: plan.totalBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true
+      });
+      const mapped = new Uint32Array(closurePool.getMappedRange(0, SPARSE_CLOSURE_POOL_META_BYTES));
+      mapped.set(sparseClosurePoolMetaWords(plan));
+      closurePool.unmap();
+      this.track(closurePool, "buffer", plan.totalBytes);
+
+      closureCtrl = this.device.createBuffer({
+        label: "NativeSurface/SparseTileClosureCtrl",
+        size: plan.ctrlBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true
+      });
+      const ctrlMapped = new Uint32Array(closureCtrl.getMappedRange(0, SPARSE_CLOSURE_CTRL_META_WORDS * 4));
+      ctrlMapped.set(sparseClosureCtrlInitWords(plan));
+      closureCtrl.unmap();
+      this.track(closureCtrl, "buffer", plan.ctrlBytes);
+    }
     this.track(rt0, "texture", width * height * 4);
     this.track(rt1, "texture", width * height * 4);
     this.track(rt2, "texture", width * height * 8);
-    if (rt3 !== null) {
-      this.track(rt3, "texture", width * height * OPAQUE_DEFERRED_EXT_STRIDE_BYTES);
-    }
-    const rt3View = rt3 !== null ? createNativeTextureView(rt3) : this.obtainDummyDeferredRt3View();
+    const closurePoolBuffer = closurePool ?? this.obtainDummyClosurePoolBuffer();
+    const closureCtrlBuffer = closureCtrl ?? this.obtainDummyClosureCtrlBuffer();
     return {
       rt0,
       rt1,
       rt2,
-      rt3,
-      rt3Texture: rt3 ?? this.dummyDeferredRt3!,
+      closurePool,
+      closurePoolBuffer,
+      closureCtrl,
+      closureCtrlBuffer,
+      closurePoolPlan: plan,
       rt0View: createNativeTextureView(rt0),
       rt1View: createNativeTextureView(rt1),
-      rt2View: createNativeTextureView(rt2),
-      rt3View
+      rt2View: createNativeTextureView(rt2)
     };
   }
   private releaseDeferredGbufSet(gbuf: DeferredGbufSet): void {
     this.releaseResource(gbuf.rt0);
     this.releaseResource(gbuf.rt1);
     this.releaseResource(gbuf.rt2);
-    if (gbuf.rt3 !== null) {
-      this.releaseResource(gbuf.rt3);
+    if (gbuf.closurePool !== null) {
+      this.releaseResource(gbuf.closurePool);
+    }
+    if (gbuf.closureCtrl !== null) {
+      this.releaseResource(gbuf.closureCtrl);
     }
   }
-  private deferredGbufBytes(width: number, height: number, hasExtended: boolean): number {
-    return (
-      width *
-      height *
-      (OPAQUE_DEFERRED_FAST_STRIDE_BYTES + (hasExtended ? OPAQUE_DEFERRED_EXT_STRIDE_BYTES : 0))
-    );
+  private deferredGbufBytes(width: number, height: number, plan: SparseTileClosurePoolPlan): number {
+    return width * height * OPAQUE_DEFERRED_FAST_STRIDE_BYTES + plan.totalBytes + plan.ctrlBytes;
   }
   private retireOwnedDeferredGbuf(): void {
     if (this.ownedDeferredGbuf === null) {
@@ -393,14 +504,17 @@ export class NativeSurface {
     }
     const stale = this.ownedDeferredGbuf;
     this.ownedDeferredGbuf = null;
-    const bytes = this.deferredGbufBytes(stale.width, stale.height, stale.hasExtended);
+    const bytes = this.deferredGbufBytes(stale.width, stale.height, stale.gbuf.closurePoolPlan);
     this.retiredDeferredGbufBytes += bytes;
-    const textures =
-      stale.gbuf.rt3 !== null
-        ? [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2, stale.gbuf.rt3]
-        : [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2];
-    for (const tex of textures) {
-      const handle = this.accountingHandles.get(tex);
+    const resources: (GPUTexture | GPUBuffer)[] = [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2];
+    if (stale.gbuf.closurePool !== null) {
+      resources.push(stale.gbuf.closurePool);
+    }
+    if (stale.gbuf.closureCtrl !== null) {
+      resources.push(stale.gbuf.closureCtrl);
+    }
+    for (const res of resources) {
+      const handle = this.accountingHandles.get(res);
       if (handle) {
         this.graphics?.resource_accounting.setRetired(handle, true);
       }
@@ -412,32 +526,36 @@ export class NativeSurface {
     void this.lastCompletion.then(releaseStale, releaseStale);
   }
   /**
-   * Ensure the single persistent Split Unified MRT target set matches `(width, height, hasExtended)`.
+   * Ensure the single persistent Split Unified MRT target set matches `(width, height, hasExtended, hasSlab2)`.
    * Decoupled from `ExtentAllocation` so mid-frame publication/route rebuilds NEVER orphan the
    * GBuffer that Visibility/Scheme 2B already rasterized into on the same frame.
    */
   private ensureOwnedDeferredGbuf(
     width: number,
     height: number,
-    hasExtended: boolean
+    hasExtended: boolean,
+    hasSlab2 = true
   ): {
     readonly width: number;
     readonly height: number;
     readonly hasExtended: boolean;
+    readonly hasSlab2: boolean;
     readonly gbuf: DeferredGbufSet;
     lastFrameIndex: number;
   } {
+    const effSlab2 = hasExtended && hasSlab2;
     if (
       this.ownedDeferredGbuf !== null &&
       this.ownedDeferredGbuf.width === width &&
       this.ownedDeferredGbuf.height === height &&
-      this.ownedDeferredGbuf.hasExtended === hasExtended
+      this.ownedDeferredGbuf.hasExtended === hasExtended &&
+      this.ownedDeferredGbuf.hasSlab2 === effSlab2
     ) {
       return this.ownedDeferredGbuf;
     }
     this.retireOwnedDeferredGbuf();
-    const gbuf = this.allocateDeferredGbufSet(width, height, hasExtended);
-    this.ownedDeferredGbuf = { width, height, hasExtended, gbuf, lastFrameIndex: -1 };
+    const gbuf = this.allocateDeferredGbufSet(width, height, hasExtended, effSlab2);
+    this.ownedDeferredGbuf = { width, height, hasExtended, hasSlab2: effSlab2, gbuf, lastFrameIndex: -1 };
     return this.ownedDeferredGbuf;
   }
   /** Pre-acquire the Split Unified MRT target set before Visibility/Scheme 2B runs; shared directly with `createState`. */
@@ -445,12 +563,13 @@ export class NativeSurface {
     width: number,
     height: number,
     hasExtended: boolean,
-    frameIndex: number
+    frameIndex: number,
+    hasSlab2 = true
   ): { readonly mrt: DeferredGbufSet; readonly needsRt2Clear: boolean } {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot acquire Split MRT after teardown");
     }
-    const slot = this.ensureOwnedDeferredGbuf(width, height, hasExtended);
+    const slot = this.ensureOwnedDeferredGbuf(width, height, hasExtended, hasSlab2);
     const last = slot.lastFrameIndex;
     const needsRt2Clear = last < 0 || frameIndex <= last || (frameIndex >>> 7) !== (last >>> 7);
     return { mrt: slot.gbuf, needsRt2Clear };
@@ -458,20 +577,84 @@ export class NativeSurface {
   markDeferredRt2ClearedByScheme2B(frameIndex: number): void {
     this.scheme2bClearedFrameIndex = frameIndex;
   }
-  private obtainDummyDeferredRt3View(): GPUTextureView {
-    if (this.dummyDeferredRt3View === null) {
-      this.dummyDeferredRt3 = this.device.createTexture({
-        label: "NativeSurface/dummy deferred RT3",
-        size: [1, 1],
-        format: OPAQUE_DEFERRED_RT3_FORMAT,
-        usage:
-          GPUTextureUsage.STORAGE_BINDING |
-          GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.RENDER_ATTACHMENT
+  markDeferredClosureClearedByScheme2B(frameIndex: number): void {
+    this.scheme2bClosureClearedFrameIndex = frameIndex;
+  }
+  private obtainClosureCompactIndirectBuffer(): GPUBuffer {
+    if (this.closureCompactIndirect === null) {
+      this.closureCompactIndirect = this.device.createBuffer({
+        label: "NativeSurface/TileClosureCompactMixed indirect",
+        size: 16,
+        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       });
-      this.dummyDeferredRt3View = createNativeTextureView(this.dummyDeferredRt3);
     }
-    return this.dummyDeferredRt3View;
+    return this.closureCompactIndirect;
+  }
+  private obtainDummyClosurePoolBuffer(): GPUBuffer {
+    if (this.dummyClosurePool === null) {
+      // Zero-initialized 64 B dummy (`tiles_x == 0u`): guarantees 0 B extended closure allocation when absent.
+      this.dummyClosurePool = this.device.createBuffer({
+        label: "NativeSurface/dummy SparseTileClosurePool",
+        size: SPARSE_CLOSURE_POOL_META_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+    }
+    return this.dummyClosurePool;
+  }
+  private obtainDummyClosureCtrlBuffer(): GPUBuffer {
+    if (this.dummyClosureCtrl === null) {
+      this.dummyClosureCtrl = this.device.createBuffer({
+        label: "NativeSurface/dummy SparseTileClosureCtrl",
+        size: SPARSE_CLOSURE_CTRL_META_WORDS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+    }
+    return this.dummyClosureCtrl;
+  }
+  private prepareClosureCompactPipeline(): Promise<{
+    readonly pipeline: GPUComputePipeline;
+    readonly layout: GPUBindGroupLayout;
+  }> {
+    if (this.closureCompactPipeline !== null) {
+      return Promise.resolve(this.closureCompactPipeline);
+    }
+    if (this.closureCompactPromise !== null) {
+      return this.closureCompactPromise;
+    }
+    const layoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: "NativeSurface/TileClosureCompactMixed layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    };
+    const promise = (async () => {
+      if (this.graphics !== undefined) {
+        const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
+        const pipeline = await this.graphics.compute_pipelines.prepare({
+          layout: { bindGroupLayouts: [layoutDesc] },
+          compute: { module: { code: TILE_CLOSURE_COMPACT_MIXED_WGSL }, entryPoint: "compact_mixed_tiles" }
+        });
+        this.closureCompactPipeline = { pipeline, layout };
+        return this.closureCompactPipeline;
+      }
+      const layout = this.device.createBindGroupLayout(layoutDesc);
+      const module = this.device.createShaderModule({
+        label: "NativeSurface/TileClosureCompactMixed",
+        code: TILE_CLOSURE_COMPACT_MIXED_WGSL
+      });
+      const pipeline = await this.device.createComputePipelineAsync({
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        compute: { module, entryPoint: "compact_mixed_tiles" }
+      });
+      this.closureCompactPipeline = { pipeline, layout };
+      return this.closureCompactPipeline;
+    })();
+    this.closureCompactPromise = promise;
+    void promise.catch(() => {
+      this.closureCompactPromise = null;
+    });
+    return promise;
   }
   async preparePipelines(
     background: boolean,
@@ -480,14 +663,95 @@ export class NativeSurface {
     sunShadows = true,
     deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
-    const jobs: Promise<unknown>[] = [];
+    const jobs: Promise<unknown>[] = [this.prepareClosureCompactPipeline()];
     if (background) {
       jobs.push(this.ready);
+    }
+    const defaultBanks = activeGeometryBankCount(this.device);
+    jobs.push(this.prepareMicroVisAttrPipeline(defaultBanks, false));
+    if (5 + defaultBanks <= Number(this.device.limits.maxStorageBuffersPerShaderStage)) {
+      jobs.push(this.prepareMicroVisAttrPipeline(defaultBanks, true));
     }
     if (publication) {
       jobs.push(this.prepareDeferredPipelines(publication, bendSss, sunShadows, deferredDemand));
     }
     await Promise.all(jobs);
+  }
+
+  private prepareMicroVisAttrPipeline(
+    bankCount: number,
+    wind: boolean
+  ): Promise<{ readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout }> {
+    const key = `${bankCount}:${wind ? 1 : 0}`;
+    const existing = this.microVisPipelines.get(key);
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+    const inflight = this.microVisPipelinePromises.get(key);
+    if (inflight) {
+      return inflight;
+    }
+    const shader = microVisAttrInterpolateShader({ bankCount, wind });
+    const layoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: `NativeSurface/MicroVisAttrInterpolate layout (${key})`,
+      entries: [...shader.group0Layout]
+    };
+    const promise = (async () => {
+      if (this.graphics !== undefined) {
+        const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
+        const pipeline = await this.graphics.compute_pipelines.prepare({
+          layout: { bindGroupLayouts: [layoutDesc] },
+          compute: { module: { code: shader.source }, entryPoint: shader.entryPoint }
+        });
+        const entry = { pipeline, layout };
+        this.microVisPipelines.set(key, entry);
+        return entry;
+      }
+      const layout = this.device.createBindGroupLayout(layoutDesc);
+      const module = this.device.createShaderModule({
+        label: `NativeSurface/MicroVisAttrInterpolate (${key})`,
+        code: shader.source
+      });
+      const pipeline = await this.device.createComputePipelineAsync({
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        compute: { module, entryPoint: shader.entryPoint }
+      });
+      const entry = { pipeline, layout };
+      this.microVisPipelines.set(key, entry);
+      return entry;
+    })();
+    this.microVisPipelinePromises.set(key, promise);
+    void promise.catch(() => {
+      this.microVisPipelinePromises.delete(key);
+    });
+    return promise;
+  }
+
+  private requireMicroVisAttrPipeline(
+    bankCount: number,
+    wind: boolean
+  ): { readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout } {
+    const key = `${bankCount}:${wind ? 1 : 0}`;
+    const cached = this.microVisPipelines.get(key);
+    if (cached) {
+      return cached;
+    }
+    if (this.graphics !== undefined) {
+      const shader = microVisAttrInterpolateShader({ bankCount, wind });
+      const layoutDesc: GPUBindGroupLayoutDescriptor = {
+        label: `NativeSurface/MicroVisAttrInterpolate layout (${key})`,
+        entries: [...shader.group0Layout]
+      };
+      const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
+      const pipeline = this.graphics.compute_pipelines.requirePrepared({
+        layout: { bindGroupLayouts: [layoutDesc] },
+        compute: { module: { code: shader.source }, entryPoint: shader.entryPoint }
+      });
+      const entry = { pipeline, layout };
+      this.microVisPipelines.set(key, entry);
+      return entry;
+    }
+    throw new Error(`NativeSurface/MicroVisAttrInterpolate (${key}) must be prepared asynchronously before prepareFrameNow`);
   }
   private async prepareDeferredPipelines(
     publication: GpuNativeMaterialPublication,
@@ -932,7 +1196,7 @@ export class NativeSurface {
       rt0: GPUTexture;
       rt1: GPUTexture;
       rt2: GPUTexture;
-      rt3: GPUTexture | null;
+      closurePool: GPUBuffer | null;
     }> | null;
     deferredLocalDirect: GPUTexture | null;
     deferredLightingAudit: Readonly<{
@@ -959,7 +1223,7 @@ export class NativeSurface {
             rt0: current.deferredGbuf.rt0,
             rt1: current.deferredGbuf.rt1,
             rt2: current.deferredGbuf.rt2,
-            rt3: current.deferredGbuf.rt3
+            closurePool: current.deferredGbuf.closurePool
           }
         : null,
       deferredLocalDirect: current.deferredLocalDirect ?? null,
@@ -1002,7 +1266,7 @@ export class NativeSurface {
       total += this.deferredGbufBytes(
         this.ownedDeferredGbuf.width,
         this.ownedDeferredGbuf.height,
-        this.ownedDeferredGbuf.hasExtended
+        this.ownedDeferredGbuf.gbuf.closurePoolPlan
       );
     }
     total += this.retiredDeferredGbufBytes;
@@ -1095,6 +1359,21 @@ export class NativeSurface {
     try {
       await this.ready;
       await frame.publication.ready;
+      const hasMicroVis = frame.routes.some(
+        (route) => frame.publication.descriptor(route.programIndex).microVisAttr === true
+      );
+      if (hasMicroVis) {
+        const sceneHasWind = frame.publication.rasterClasses.some((rc) => rc.wind === true);
+        const hasWind =
+          sceneHasWind &&
+          (frame.wind ?? this.graphics?.globalWind.bindings) !== undefined &&
+          frame.geometry.sourceInstances !== undefined &&
+          5 + frame.geometry.banks.length <= Number(this.device.limits.maxStorageBuffersPerShaderStage);
+        await this.prepareMicroVisAttrPipeline(frame.geometry.banks.length, hasWind);
+      }
+      if (frame.hasDeferredExtended !== false) {
+        await this.prepareClosureCompactPipeline();
+      }
       await this.prepareDeferredPipelines(frame.publication, frame.bendSssMask !== undefined, frame.hasActiveSunShadows ?? true);
       await this.tiles.prepare(this.executionFrame(frame));
       if (this.destroyed || epoch !== this.prepareEpoch) {
@@ -1111,6 +1390,12 @@ export class NativeSurface {
   }
 
   private executionFrame(frame: NativeSurfaceFrame): NativeExecutionTileFrame {
+    const hasMicroVis = frame.routes.some(
+      (route) => frame.publication.descriptor(route.programIndex).microVisAttr === true
+    );
+    const microAttrChunkCapacity = hasMicroVis
+      ? microVisAttrChunkCapacityForExtent(frame.width, frame.height)
+      : 0;
     return {
       width: frame.width,
       height: frame.height,
@@ -1120,7 +1405,9 @@ export class NativeSurface {
       instances: frame.geometry.instances,
       generation: frame.generation,
       generationSource: frame.generationSource,
-      microDispatch: frame.microDispatch
+      microDispatch: frame.microDispatch,
+      forceCompact: hasMicroVis,
+      microAttrChunkCapacity
     };
   }
 
@@ -1163,6 +1450,7 @@ export class NativeSurface {
         frame.camera,
         frame.generationSource,
         frame.hasDeferredExtended !== false,
+        frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true,
         ...Object.values(frame.geometry).flat(),
         ...resourceIdentity(frame.lightingEntries),
         ...frame.routes.flatMap((route) => [
@@ -1196,7 +1484,18 @@ export class NativeSurface {
       }
       const state = candidate ?? this.state!;
       for (const route of state.routes) {
-        if (route.feedback) {
+        if (route.chunkFeedback && route.chunkGroups) {
+          if (!frame.virtualFeedback) {
+            throw new Error("VT Surface requires a live feedback binding");
+          }
+          for (let c = 0; c < route.chunkFeedback.length; c++) {
+            const fb = route.chunkFeedback[c]!;
+            route.chunkGroups[c] = this.bindGroups.create(this.device, {
+              layout: fb.layout,
+              entries: [...fb.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }]
+            });
+          }
+        } else if (route.feedback) {
           if (!frame.virtualFeedback) {
             throw new Error("VT Surface requires a live feedback binding");
           }
@@ -1273,7 +1572,9 @@ export class NativeSurface {
       this.currentFrameIndex = frame.frameIndex;
       this.device.queue.writeBuffer(state.shadingView, 0, this.shadingViewWords);
       state.routes.forEach((route, index) => {
-        this.device.queue.writeBuffer(route.constants, 4, this.routeZeroOffset);
+        if (!route.microVisAttr) {
+          this.device.queue.writeBuffer(route.constants, 4, this.routeZeroOffset);
+        }
         const values = frame.routes[index]!.frameInputs;
         this.device.queue.writeBuffer(route.inputs, 0, values);
       });
@@ -1423,7 +1724,10 @@ export class NativeSurface {
 
   /** Verify the compiled physical profile before allocating an extent candidate. */
   private validateProfiles(frame: NativeSurfaceFrame): void {
-    const compact = frame.publication.bins.length > 1;
+    const anyMicroVis = frame.routes.some(
+      (route) => frame.publication.descriptor(route.programIndex).microVisAttr === true
+    );
+    const compact = frame.publication.bins.length > 1 || anyMicroVis;
     const settingsBytes = NATIVE_SURFACE_SETTINGS_BYTES;
     if (
       settingsBytes > this.device.limits.maxUniformBufferBindingSize ||
@@ -1441,32 +1745,47 @@ export class NativeSurface {
         throw new Error("NativeSurface requires its complete four-group native shader profile");
       }
       const isDeferred = descriptor.deferredLighting !== undefined;
+      const isMicroVis = descriptor.microVisAttr === true;
       const geometry = descriptor.groups[0]!;
       const lighting = descriptor.groups[1]!;
       const material = descriptor.groups[2]!;
       const bankBindings = Array.from({ length: frame.geometry.banks.length }, (_, i) => 11 + i);
       const usesColdInstances = geometry.some((entry) => entry.binding === 16);
+      const usesFrameInstances = geometry.some((entry) => entry.binding === 4);
       if (usesColdInstances && frame.geometry.sourceInstances === undefined) {
         throw new Error("NativeSurface route requiring cold source instances must provide sourceInstances");
       }
-      const geometryBindings = [
-        0,
-        1,
-        2,
-        4,
-        5,
-        ...(isDeferred
-          ? [
-              OPAQUE_DEFERRED_RT0_BINDING,
-              OPAQUE_DEFERRED_RT1_BINDING,
-              OPAQUE_DEFERRED_RT2_BINDING,
-              OPAQUE_DEFERRED_RT3_BINDING
-            ]
-          : [7]),
-        ...(this.reactive && !isDeferred ? [8] : []),
-        ...bankBindings,
-        ...(usesColdInstances ? [16] : [])
-      ];
+      const geometryBindings = isMicroVis
+        ? [
+            0,
+            1,
+            OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
+            ...(usesFrameInstances ? [4] : []),
+            OPAQUE_DEFERRED_RT0_BINDING,
+            OPAQUE_DEFERRED_RT1_BINDING,
+            OPAQUE_DEFERRED_RT2_BINDING,
+            OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
+            ...(usesColdInstances ? [16] : [])
+          ]
+        : [
+            0,
+            1,
+            2,
+            ...(isDeferred ? [OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING] : []),
+            4,
+            5,
+            ...(isDeferred
+              ? [
+                  OPAQUE_DEFERRED_RT0_BINDING,
+                  OPAQUE_DEFERRED_RT1_BINDING,
+                  OPAQUE_DEFERRED_RT2_BINDING,
+                  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING
+                ]
+              : [7]),
+            ...(this.reactive && !isDeferred ? [8] : []),
+            ...bankBindings,
+            ...(usesColdInstances ? [16] : [])
+          ];
       const usesVt = frame.publication.entries.some(
         (entry) => entry.programIndex === route.programIndex && entry.program.virtualTextures
       );
@@ -1494,9 +1813,17 @@ export class NativeSurface {
       if (lighting.every((entry) => entry.binding === 2 || entry.binding === 9) !== route.unlit) {
         throw new Error("NativeSurface Unlit route must match the compiled lighting profile");
       }
+      const geoReadStorageBindings = isMicroVis
+        ? [1, ...(usesFrameInstances ? [4] : []), ...(usesColdInstances ? [16] : [])]
+        : [1, 2, 4, ...bankBindings, ...(usesColdInstances ? [16] : [])];
       for (const [group, bindings, type] of [
         [geometry, [0], "uniform"],
-        [geometry, [1, 2, 4, ...bankBindings, ...(usesColdInstances ? [16] : [])], "read-only-storage"],
+        [geometry, geoReadStorageBindings, "read-only-storage"],
+        [
+          geometry,
+          isDeferred ? [OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING, OPAQUE_DEFERRED_CLOSURE_POOL_BINDING] : [],
+          "storage"
+        ],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
         [material, [3, 4, ...(usesWind ? [5] : [])], "uniform"]
@@ -1518,7 +1845,7 @@ export class NativeSurface {
         throw new Error("Wind-animated NativeSurface route requires GlobalWindField bindings");
       }
       if (
-        geometry.find((entry) => entry.binding === 5)?.texture?.sampleType !== "uint" ||
+        (!isMicroVis && geometry.find((entry) => entry.binding === 5)?.texture?.sampleType !== "uint") ||
         (!isDeferred && geometry.find((entry) => entry.binding === 7)?.storageTexture?.format !== "rgba16float") ||
         (isDeferred &&
           (geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_RT0_BINDING)?.storageTexture?.format !==
@@ -1526,9 +1853,7 @@ export class NativeSurface {
             geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_RT1_BINDING)?.storageTexture?.format !==
               OPAQUE_DEFERRED_RT1_FORMAT ||
             geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_RT2_BINDING)?.storageTexture?.format !==
-              OPAQUE_DEFERRED_RT2_FORMAT ||
-            geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_RT3_BINDING)?.storageTexture?.format !==
-              OPAQUE_DEFERRED_RT3_FORMAT)) ||
+              OPAQUE_DEFERRED_RT2_FORMAT)) ||
         (this.reactive &&
           !isDeferred &&
           geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm")
@@ -1660,7 +1985,12 @@ export class NativeSurface {
       .find((profile) => profile !== undefined);
     const needDeferred = deferredProfile !== undefined;
     const needDeferredExt = needDeferred && frame.hasDeferredExtended !== false;
+    const needDeferredSlab2 = needDeferredExt && (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true);
     const needLocalDirect = deferredProfile?.localLights === true;
+    const needMicroVis = frame.routes.some(
+      (route) => frame.publication.descriptor(route.programIndex).microVisAttr === true
+    );
+    const needMicroCap = needMicroVis ? microVisAttrChunkCapacityForExtent(frame.width, frame.height) : 0;
     if (
       allocation !== undefined &&
       allocation.width === frame.width &&
@@ -1669,10 +1999,12 @@ export class NativeSurface {
       allocation.bins.plan.windowTiles[1] === Math.ceil(frame.height / 8) &&
       allocation.publication === frame.publication &&
       allocation.borrowedOutput === (frame.output !== undefined) &&
+      allocation.microChunkCapacity === needMicroCap &&
       (needDeferred
         ? allocation.deferredGbuf !== undefined &&
           allocation.deferredGbuf === this.ownedDeferredGbuf?.gbuf &&
-          (allocation.deferredGbuf.rt3 !== null) === needDeferredExt
+          (allocation.deferredGbuf.closurePool !== null) === needDeferredExt &&
+          (allocation.deferredGbuf.closurePoolPlan.slab2Cap > 0) === needDeferredSlab2
         : allocation.deferredGbuf === undefined) &&
       (allocation.deferredLocalDirect !== undefined) === needLocalDirect
     ) {
@@ -1714,7 +2046,8 @@ export class NativeSurface {
         .find((profile) => profile !== undefined);
       if (deferredProfile !== undefined) {
         const needExt = frame.hasDeferredExtended !== false;
-        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt).gbuf;
+        const needSlab2 = needExt && (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true);
+        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2).gbuf;
       }
       deferredLocalDirect = previous?.deferredLocalDirect;
       if (deferredProfile?.localLights && deferredLocalDirect === undefined) {
@@ -1744,20 +2077,109 @@ export class NativeSurface {
       if (previous === null && hdr !== frame.output) {
         this.track(hdr, "texture", frame.width * frame.height * 8);
       }
+      const hasMicroVis = frame.routes.some(
+        (route) => frame.publication.descriptor(route.programIndex).microVisAttr === true
+      );
+      const microChunkCap = hasMicroVis ? bins.plan.microChunkCapacity : 0;
+      const microChunkCount = hasMicroVis ? bins.plan.microChunkCount : 0;
+      let microVisAttrBuffer = previous?.microVisAttrBuffer;
+      let microChunkUniforms = previous?.microChunkUniforms;
+      let microRouteConstants = previous?.microRouteConstants;
+      if (hasMicroVis && microChunkCap > 0 && microChunkCount > 0 && bins.queue !== null) {
+        if (microVisAttrBuffer === undefined) {
+          const microBytes = microChunkCap * MICRO_VIS_ATTR_RECORD_BYTES;
+          microVisAttrBuffer = this.device.createBuffer({
+            label: "NativeSurface/MicroVisAttr transient records",
+            size: microBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          });
+          resources.push(microVisAttrBuffer);
+          this.track(microVisAttrBuffer, "buffer", microBytes);
+        }
+        const metadataWords = frame.publication.bins.length * NATIVE_EXECUTION_BIN_WORDS;
+        const chunkTableOffset = bins.plan.microChunkTableOffset;
+        if (microChunkUniforms === undefined) {
+          const chunkWords = new Uint32Array(microChunkCount * 64);
+          for (let c = 0; c < microChunkCount; c++) {
+            chunkWords.set([c, c * microChunkCap, metadataWords, chunkTableOffset], c * 64);
+          }
+          microChunkUniforms = buffer(microChunkCount * 256, chunkWords);
+        }
+        if (microRouteConstants === undefined) {
+          const binCount = frame.routes.length;
+          const rcWords = new Uint32Array(Math.max(1, microChunkCount * binCount) * 64);
+          for (let c = 0; c < microChunkCount; c++) {
+            for (let b = 0; b < binCount; b++) {
+              const recOffset = chunkTableOffset + microChunkCount * 4 + (c * binCount + b) * 8;
+              rcWords.set([b, c, recOffset, binCount], (c * binCount + b) * 64);
+            }
+          }
+          microRouteConstants = buffer(Math.max(1, microChunkCount * binCount) * 256, rcWords);
+        }
+      }
+      const visibilityView = createNativeTextureView(frame.visibility);
+      let microVisAttrState: MicroVisAttrState | undefined;
+      if (
+        hasMicroVis &&
+        microVisAttrBuffer !== undefined &&
+        microChunkUniforms !== undefined &&
+        bins.queue !== null &&
+        microChunkCount > 0
+      ) {
+        const wind = frame.wind ?? this.graphics?.globalWind.bindings;
+        const sceneHasWind = frame.publication.rasterClasses.some((rc) => rc.wind === true);
+        const useWind =
+          sceneHasWind &&
+          wind !== undefined &&
+          frame.geometry.sourceInstances !== undefined &&
+          5 + frame.geometry.banks.length <= Number(this.device.limits.maxStorageBuffersPerShaderStage);
+        const microPipe = this.requireMicroVisAttrPipeline(frame.geometry.banks.length, useWind);
+        const baseMicroEntries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: { buffer: settings } },
+          { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
+          { binding: 3, resource: { buffer: bins.queue } },
+          { binding: 4, resource: { buffer: frame.geometry.instances } },
+          { binding: 5, resource: visibilityView },
+          { binding: 6, resource: { buffer: microVisAttrBuffer } },
+          ...frame.geometry.banks.map((bank, i) => ({ binding: 11 + i, resource: { buffer: bank } })),
+          ...(useWind
+            ? [
+                { binding: 16, resource: { buffer: frame.geometry.sourceInstances! } },
+                { binding: 17, resource: { buffer: wind!.uniformBuffer } },
+                { binding: 18, resource: wind!.textureView },
+                { binding: 19, resource: wind!.sampler }
+              ]
+            : [])
+        ];
+        const chunkGroups: GPUBindGroup[] = [];
+        for (let c = 0; c < microChunkCount; c++) {
+          chunkGroups.push(
+            this.bindGroups.create(this.device, {
+              layout: microPipe.layout,
+              entries: [
+                ...baseMicroEntries,
+                { binding: 7, resource: { buffer: microChunkUniforms, offset: c * 256, size: 16 } }
+              ]
+            })
+          );
+        }
+        microVisAttrState = { pipeline: microPipe.pipeline, chunkGroups, chunkCount: microChunkCount };
+      }
       const geometryEntries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: settings } },
         { binding: 1, resource: { buffer: frame.geometry.completion } },
         { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
         { binding: 4, resource: { buffer: frame.geometry.instances } },
-        { binding: 5, resource: createNativeTextureView(frame.visibility) },
+        { binding: 5, resource: visibilityView },
         { binding: 7, resource: createNativeTextureView(hdr) }
       ];
       if (deferredGbuf !== undefined) {
         geometryEntries.push(
+          { binding: OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING, resource: { buffer: deferredGbuf.closureCtrlBuffer } },
           { binding: OPAQUE_DEFERRED_RT0_BINDING, resource: deferredGbuf.rt0View },
           { binding: OPAQUE_DEFERRED_RT1_BINDING, resource: deferredGbuf.rt1View },
           { binding: OPAQUE_DEFERRED_RT2_BINDING, resource: deferredGbuf.rt2View },
-          { binding: OPAQUE_DEFERRED_RT3_BINDING, resource: deferredGbuf.rt3View }
+          { binding: OPAQUE_DEFERRED_CLOSURE_POOL_BINDING, resource: { buffer: deferredGbuf.closurePoolBuffer } }
         );
       }
       if (frame.reactive !== undefined) {
@@ -1769,6 +2191,26 @@ export class NativeSurface {
       if (frame.geometry.sourceInstances !== undefined) {
         geometryEntries.push({ binding: 16, resource: { buffer: frame.geometry.sourceInstances } });
       }
+      const microGeometryEntries: GPUBindGroupEntry[] =
+        microVisAttrBuffer !== undefined
+          ? [
+              { binding: 0, resource: { buffer: settings } },
+              { binding: 1, resource: { buffer: microVisAttrBuffer } },
+              { binding: 4, resource: { buffer: frame.geometry.instances } },
+              ...(deferredGbuf !== undefined
+                ? [
+                    { binding: OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING, resource: { buffer: deferredGbuf.closureCtrlBuffer } },
+                    { binding: OPAQUE_DEFERRED_RT0_BINDING, resource: deferredGbuf.rt0View },
+                    { binding: OPAQUE_DEFERRED_RT1_BINDING, resource: deferredGbuf.rt1View },
+                    { binding: OPAQUE_DEFERRED_RT2_BINDING, resource: deferredGbuf.rt2View },
+                    { binding: OPAQUE_DEFERRED_CLOSURE_POOL_BINDING, resource: { buffer: deferredGbuf.closurePoolBuffer } }
+                  ]
+                : []),
+              ...(frame.geometry.sourceInstances !== undefined
+                ? [{ binding: 16, resource: { buffer: frame.geometry.sourceInstances } }]
+                : [])
+            ]
+          : [];
       const lightingEntries = [
         ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
         { binding: 4, resource: { buffer: shadingView } }
@@ -1777,6 +2219,12 @@ export class NativeSurface {
       frame.routes.forEach((route, bin) => {
         const pipeline = frame.publication.pipeline(route.programIndex);
         const descriptor = frame.publication.descriptor(route.programIndex);
+        const isMicroVis = descriptor.microVisAttr === true;
+        if (isMicroVis && (microRouteConstants === undefined || microChunkCount <= 0 || bins.queue === null)) {
+          throw new Error(
+            "NativeSurface microVisAttr route requires compact NativeExecutionBins with non-zero microAttrChunkCapacity"
+          );
+        }
         const constants =
           previous?.routeBuffers[bin]!.constants ?? buffer(16, new Uint32Array([bin, 0, 0, 0]));
         const program = frame.publication.entries.find(
@@ -1808,10 +2256,11 @@ export class NativeSurface {
             { binding: 7, resource: wind.sampler }
           );
         }
+        const geoSource = isMicroVis ? microGeometryEntries : geometryEntries;
         const groups = [
           this.bindGroups.create(this.device, {
             layout: pipeline.layouts[0]!,
-            entries: geometryEntries.filter((entry) => descriptor.groups[0]!.some((expected) => expected.binding === entry.binding))
+            entries: geoSource.filter((entry) => descriptor.groups[0]!.some((expected) => expected.binding === entry.binding))
           }),
           this.bindGroups.create(this.device, {
             layout: pipeline.layouts[1]!,
@@ -1825,12 +2274,44 @@ export class NativeSurface {
             entries: route.materialEntries
           })
         ];
+        let chunkGroups: GPUBindGroup[] | undefined;
+        let chunkFeedback:
+          | ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>
+          | undefined;
+        if (isMicroVis) {
+          const binCount = frame.routes.length;
+          chunkGroups = [];
+          const fbList: Array<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>> = [];
+          for (let c = 0; c < microChunkCount; c++) {
+            const cEntries = entries.map((e) =>
+              e.binding === 3
+                ? {
+                    binding: 3,
+                    resource: { buffer: microRouteConstants!, offset: (c * binCount + bin) * 256, size: 16 }
+                  }
+                : e
+            );
+            chunkGroups.push(this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries: cEntries }));
+            if (program.virtualTextures) {
+              fbList.push({
+                layout: pipeline.layouts[2]!,
+                entries: cEntries.filter((e) => e.binding !== 1)
+              });
+            }
+          }
+          if (program.virtualTextures) {
+            chunkFeedback = fbList;
+          }
+        }
         routes.push({
           pipeline: pipeline.pipeline,
           groups,
           constants,
           inputs,
-          ...(program.virtualTextures
+          microVisAttr: isMicroVis,
+          ...(chunkGroups ? { chunkGroups } : {}),
+          ...(chunkFeedback ? { chunkFeedback } : {}),
+          ...(program.virtualTextures && !isMicroVis
             ? {
                 feedback: {
                   layout: pipeline.layouts[2]!,
@@ -1843,6 +2324,10 @@ export class NativeSurface {
       allocation ??= {
         deferredGbuf,
         deferredLocalDirect,
+        microVisAttrBuffer,
+        microChunkUniforms,
+        microRouteConstants,
+        microChunkCapacity: microChunkCap,
         width: frame.width,
         height: frame.height,
         publication: frame.publication,
@@ -1863,6 +2348,7 @@ export class NativeSurface {
         deferredProfile,
         deferredGbuf,
         deferredLocalDirect,
+        microVisAttr: microVisAttrState,
         deferredLightingEntries: lightingEntries,
         allocation,
         width: frame.width,
@@ -1933,6 +2419,25 @@ export class NativeSurface {
       if (gbufSlot !== null && gbufSlot.gbuf === state.deferredGbuf) {
         gbufSlot.lastFrameIndex = cur;
       }
+      if (
+        state.deferredGbuf.closurePool !== null &&
+        state.deferredGbuf.closureCtrl !== null &&
+        this.scheme2bClosureClearedFrameIndex !== cur
+      ) {
+        // Card G.3: Zero atomic cursors [0..3], per-tile mixed heads in ctrl, and 32 B/tile dual-bitmap headers in pool
+        // (skipped when Scheme 2B TileClosurePreAlloc already cleared and populated Phase 1 POPC headers for this frame).
+        encoder.clearBuffer(state.deferredGbuf.closureCtrl, 0, 16);
+        encoder.clearBuffer(
+          state.deferredGbuf.closureCtrl,
+          SPARSE_CLOSURE_CTRL_META_WORDS * 4,
+          state.deferredGbuf.closurePoolPlan.ctrlHeadClearBytes
+        );
+        encoder.clearBuffer(
+          state.deferredGbuf.closurePool,
+          SPARSE_CLOSURE_POOL_META_BYTES,
+          state.deferredGbuf.closurePoolPlan.headerClearBytes
+        );
+      }
     }
     encoder.copyBufferToBuffer(state.preExposure, 0, state.settings, 60, 4);
     encoder.copyBufferToBuffer(
@@ -1993,7 +2498,50 @@ export class NativeSurface {
     }
     const perBin = this.graphics?.diagnosticExperiment.nativeSurfaceBinTiming === true && state.routes.length > 1;
     let pass: GPUComputePassEncoder | null = null;
+    if (state.microVisAttr !== undefined && state.bins.queue !== null) {
+      const micro = state.microVisAttr;
+      // Card G.2 Roofline: fuse all chunk interpolate + shade dispatches into ONE single compute pass
+      // (WebGPU guarantees storage buffer synchronization between consecutive dispatches within a pass),
+      // eliminating 15 redundant beginComputePass/end + query drains (~0.34 ms saved on empty chunks!).
+      if (!perBin) {
+        pass = beginNativeComputePass(encoder, 193, {
+          label: "NativeSurface/MicroVisAttr + native winner shading"
+        });
+      }
+      for (let c = 0; c < micro.chunkCount; c++) {
+        if (perBin) {
+          pass?.end();
+          pass = beginNativeComputePass(encoder, 193, {
+            label: `NativeSurface/MicroVisAttrInterpolate${micro.chunkCount > 1 ? ` chunk ${c}` : ""}`
+          });
+        }
+        pass!.setPipeline(micro.pipeline);
+        pass!.setBindGroup(0, micro.chunkGroups[c]!);
+        pass!.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microChunkIndirectOffset(c));
+        if (perBin) {
+          pass!.end();
+          pass = null;
+        }
+
+        for (const [bin, route] of state.routes.entries()) {
+          if (!route.microVisAttr || !route.chunkGroups) continue;
+          if (pass === null || perBin) {
+            pass?.end();
+            pass = beginNativeComputePass(encoder, 193, {
+              label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}`
+            });
+          }
+          pass.setPipeline(route.pipeline);
+          pass.setBindGroup(0, route.groups[0]!);
+          pass.setBindGroup(1, route.groups[1]!);
+          pass.setBindGroup(2, route.chunkGroups[c]!);
+          pass.setBindGroup(3, route.groups[3]!);
+          pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microBinChunkIndirectOffset(c, bin));
+        }
+      }
+    }
     for (const [bin, route] of state.routes.entries()) {
+      if (route.microVisAttr) continue;
       if (pass === null || perBin) {
         pass?.end();
         pass = beginNativeComputePass(encoder, 193, { label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}` });
@@ -2011,7 +2559,47 @@ export class NativeSurface {
         pass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
       }
     }
-    (pass ?? beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" })).end();
+    if (pass !== null) {
+      pass.end();
+    } else if (state.microVisAttr === undefined) {
+      beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" }).end();
+    }
+    // Card G.3: Indirectly compact rare multi-bin mixed 8x8 tiles into POPC Slab 1/2 order (`0.000 ms` when 0 mixed tiles).
+    if (
+      state.deferredGbuf !== undefined &&
+      state.deferredGbuf.closurePool !== null &&
+      state.deferredGbuf.closureCtrl !== null
+    ) {
+      const compact = this.closureCompactPipeline;
+      if (compact !== null) {
+        const indirectBuf = this.obtainClosureCompactIndirectBuffer();
+        encoder.copyBufferToBuffer(
+          state.deferredGbuf.closureCtrl,
+          SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET,
+          indirectBuf,
+          0,
+          12
+        );
+        const compactBg = this.bindGroups.create(this.device, {
+          layout: compact.layout,
+          entries: [
+            { binding: 0, resource: { buffer: state.deferredGbuf.closurePool } },
+            { binding: 1, resource: { buffer: state.deferredGbuf.closureCtrl } }
+          ]
+        });
+        const compactPass = beginNativeComputePass(encoder, 193, {
+          label: "NativeSurface/TileClosureCompactMixed"
+        });
+        compactPass.setPipeline(compact.pipeline);
+        compactPass.setBindGroup(0, compactBg);
+        compactPass.dispatchWorkgroupsIndirect(indirectBuf, 0);
+        compactPass.end();
+      } else {
+        void this.prepareClosureCompactPipeline().catch(() => undefined);
+      }
+      // Mirror live atomic cursors [0..3] into closurePool meta words [10..13] for single-buffer audit/readback.
+      encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 0, state.deferredGbuf.closurePool, 40, 16);
+    }
     this.gbufferEncoded = true;
     if (state.deferredProfile === undefined) {
       this.encoded = true;
@@ -2085,8 +2673,8 @@ export class NativeSurface {
         preExposureBuffer: state.preExposure,
         temporalSeedView: resolve?.temporalSeedView,
         temporalIdentity: resolve?.temporalIdentity,
-        hasCoat: state.deferredGbuf.rt3 !== null && this.currentHasDeferredCoat,
-        hasTranslucency: state.deferredGbuf.rt3 !== null && this.currentHasDeferredTranslucency,
+        hasCoat: state.deferredGbuf.closurePool !== null && this.currentHasDeferredCoat,
+        hasTranslucency: state.deferredGbuf.closurePool !== null && this.currentHasDeferredTranslucency,
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved,
@@ -2300,6 +2888,8 @@ export class NativeSurface {
 
   destroy(): void {
     this.bindGroups.clear();
+    this.microVisPipelines.clear();
+    this.microVisPipelinePromises.clear();
     this.tiles.destroy();
     this.deferredLighting.destroy();
     for (const state of this.roleStates.splice(0)) {
@@ -2349,11 +2939,20 @@ export class NativeSurface {
       }
       this.ltcGgxLutHardwareBindEntries = null;
       this.localVsmCompareEntry = null;
-      if (this.dummyDeferredRt3 !== null) {
-        this.dummyDeferredRt3.destroy();
-        this.dummyDeferredRt3 = null;
+      if (this.dummyClosurePool !== null) {
+        this.dummyClosurePool.destroy();
+        this.dummyClosurePool = null;
       }
-      this.dummyDeferredRt3View = null;
+      if (this.dummyClosureCtrl !== null) {
+        this.dummyClosureCtrl.destroy();
+        this.dummyClosureCtrl = null;
+      }
+      if (this.closureCompactIndirect !== null) {
+        this.closureCompactIndirect.destroy();
+        this.closureCompactIndirect = null;
+      }
+      this.closureCompactPipeline = null;
+      this.closureCompactPromise = null;
       if (this.ownedDeferredGbuf !== null) {
         this.releaseDeferredGbufSet(this.ownedDeferredGbuf.gbuf);
         this.ownedDeferredGbuf = null;

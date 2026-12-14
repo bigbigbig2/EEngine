@@ -9,6 +9,7 @@ import {
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING
 } from "../../gpu/FinalPixelAbi.js";
 import { VIEW_GEOMETRY_DISPATCH_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
+import { microVisAttrChunkCapacityForExtent } from "../../shaders/native/micro_vis_attr.js";
 import {
   LOCAL_EXPOSURE_LOG_MIN,
   LOCAL_EXPOSURE_LOG_SPAN,
@@ -375,13 +376,14 @@ function compileSceneGraph(
             const frame = nativeFrame.bindings;
             if (!scheme2bEnabledFor(frame)) return undefined;
             const material = frame.runtime.nativeMaterials!;
-            const hasExt =
-              material.hasDeferredExtended || frame.view.impostorAtlas.canopyVolumeBuffer !== null;
+            const hasExt = material.hasDeferredExtended;
+            const hasSlab2 = material.hasDeferredSlab2;
             const acquired = owners.surface.acquireDeferredMrt(
               request.internalWidth,
               request.internalHeight,
               hasExt,
-              frame.frameIndex
+              frame.frameIndex,
+              hasSlab2
             );
             const [neutralWeatherUniform, neutralWeatherOcc] =
               owners.surface.neutralSurfaceWeatherGpuBuffers;
@@ -392,6 +394,9 @@ function compileSceneGraph(
               clearRt2: !recovery && acquired.needsRt2Clear,
               onRt2Cleared: !recovery
                 ? () => owners.surface.markDeferredRt2ClearedByScheme2B(frame.frameIndex)
+                : undefined,
+              onClosureCleared: !recovery
+                ? () => owners.surface.markDeferredClosureClearedByScheme2B(frame.frameIndex)
                 : undefined,
               vtFeedbackTarget: shouldRunHwVtFeedbackFor(frame) ? vtFeedbackTarget : undefined,
               surfaceWeatherUniform:
@@ -511,10 +516,17 @@ function compileSceneGraph(
   const prepareExecutionTiles = (data: { bindings: SceneFrameBindings }, resources: { get(id: ResourceId): unknown }) => {
     const frame = data.bindings;
     const scheme2bActive = scheme2bEnabledFor(frame);
+    const nativeMaterials = frame.runtime.nativeMaterials!;
+    const hasMicroVis = nativeMaterials.routes.some(
+      (route) => nativeMaterials.publication.descriptor(route.programIndex).microVisAttr === true
+    );
+    const microAttrChunkCapacity = hasMicroVis
+      ? microVisAttrChunkCapacityForExtent(request.internalWidth, request.internalHeight)
+      : 0;
     owners.surface.tiles.prepareNow({
       width: request.internalWidth,
       height: request.internalHeight,
-      publication: frame.runtime.nativeMaterials!.publication,
+      publication: nativeMaterials.publication,
       visibility: tileTexture(resources.get(result.frame.visibilityKey)),
       completion: frame.job.prepared.execution.refs,
       instances: frame.job.prepared.execution.instances,
@@ -526,7 +538,9 @@ function compileSceneGraph(
             tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
             denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
           }
-        : undefined
+        : undefined,
+      forceCompact: hasMicroVis,
+      microAttrChunkCapacity
     });
   };
   const executionTilesImported = graph.import_resource(
@@ -1557,8 +1571,8 @@ function compileSceneGraph(
         frame.view.environment.lights.directionalLights.count > 0,
       hasActiveLocalShadows: Boolean(frame.localVsm?.active),
       hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
-      hasDeferredExtended:
-        material.hasDeferredExtended || frame.view.impostorAtlas.canopyVolumeBuffer !== null,
+      hasDeferredExtended: material.hasDeferredExtended,
+      hasDeferredSlab2: material.hasDeferredSlab2,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
       hasAmbientFill: frame.view.environment.lights.hasAmbientFill,
@@ -1864,7 +1878,7 @@ function compileSceneGraph(
               height: frame.view.height,
               gbufRt1: mrt.rt1,
               gbufRt2: mrt.rt2,
-              gbufRt3: mrt.rt3Texture,
+              gbufClosurePool: mrt.closurePoolBuffer,
               gbufFrameIndex: frame.frameIndex,
               depth: texture(result.frame.depth),
               nearestDepth: texture(builtHzb!),

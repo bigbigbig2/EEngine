@@ -8,8 +8,7 @@ import {
 import {
   OPAQUE_DEFERRED_RT0_FORMAT,
   OPAQUE_DEFERRED_RT1_FORMAT,
-  OPAQUE_DEFERRED_RT2_FORMAT,
-  OPAQUE_DEFERRED_RT3_FORMAT
+  OPAQUE_DEFERRED_RT2_FORMAT
 } from "../shaders/deferred_surface_read.js";
 import {
   nativePacketMrtShader,
@@ -85,8 +84,7 @@ export function nativePacketDepthIdPipelineDescriptor(
 
 export function nativePacketMrtPipelineDescriptor(
   shader: NativePacketVisibilityShader,
-  cullMode: GPUCullMode,
-  tier: "fast" | "extended"
+  cullMode: GPUCullMode
 ) {
   const module = { code: shader.source };
   return {
@@ -95,19 +93,12 @@ export function nativePacketMrtPipelineDescriptor(
     fragment: {
       module,
       entryPoint: shader.fragmentEntryPoint,
-      targets:
-        tier === "extended"
-          ? [
-              { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
-              { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
-              { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat },
-              { format: OPAQUE_DEFERRED_RT3_FORMAT as GPUTextureFormat }
-            ]
-          : [
-              { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
-              { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
-              { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat }
-            ]
+      // Strictly 3 MRT targets (`RT0..RT2`, renderTargetPixelByteCost = 24 B <= 32 B WebGPU Core).
+      targets: [
+        { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
+        { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
+        { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat }
+      ]
     },
     primitive: {
       topology: "triangle-list" as GPUPrimitiveTopology,
@@ -209,7 +200,7 @@ export async function prepareNativePacketPipelines(
       if ((mrtClass.sides & (1 << side)) === 0) continue;
       jobs.push(
         graphics.render_pipelines.prepare(
-          nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back", mrtClass.tier)
+          nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back")
         )
       );
     }

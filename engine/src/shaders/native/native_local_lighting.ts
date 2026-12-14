@@ -12,7 +12,8 @@ import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_b
 import { ltcGgxWgsl } from "../ltc_ggx.js";
 import {
   OPAQUE_DEFERRED_FLAG_COAT,
-  OPAQUE_DEFERRED_FLAG_TRANSLUCENT
+  OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
+  OPAQUE_DEFERRED_LOCAL_EXT_MASK
 } from "../deferred_surface_read.js";
 import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
@@ -75,6 +76,7 @@ fn native_local_accumulate(
   dims: vec2u,
   reverse_z: f32,
   rt2: vec2u,
+  local_s1: ClosureSlab1Load,
   world_pos: vec3f,
   mapped_normal: vec3f,
   view_dir: vec3f,
@@ -107,7 +109,7 @@ fn native_local_accumulate(
       if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u) {
         return;
       }
-      let cn_chk = deferred_read_coat_normal(pixel_u, rt2.y, mapped_normal);
+      let cn_chk = deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal);
       let max_z_coat =
         dot(-to_point, cn_chk) +
         abs(dot(source.right_half, cn_chk)) +
@@ -151,7 +153,7 @@ fn native_local_accumulate(
     if (!can_light) {
       let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
       let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
-      can_light = has_trans || (has_coat && dot(deferred_read_coat_normal(pixel_u, rt2.y, mapped_normal), inc_check.direction) > 0.0);
+      can_light = has_trans || (has_coat && dot(deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal), inc_check.direction) > 0.0);
     }
     if (!can_light) {
       return;
@@ -175,7 +177,7 @@ fn native_local_accumulate(
   // StandardMaterial and RectAreaLight payloads never overlap in registers.
   if (kind == 2u) {
     if (!ltc_ctx_ready(*ltc_ctx)) {
-      let mat_ltc = deferred_surface_unpack_local(pixel_u, rt2).material;
+      let mat_ltc = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1).material;
       *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), mat_ltc);
     }
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
@@ -222,7 +224,7 @@ fn native_local_accumulate(
       }
       var ln = mapped_normal;
       if (lobe == 2u && !ltc_ctx_same_coat_normal(ctx)) {
-        ln = deferred_read_coat_normal(pixel_u, rt2.y, mapped_normal);
+        ln = deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal);
       }
       let inv_m = select(
         select(ltc_ctx_coat_inv_m(ctx), ltc_ctx_inv_m(ctx), lobe == 1u),
@@ -258,7 +260,7 @@ fn native_local_accumulate(
       incident = get_spot_light_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos);
     }
     incident.color *= native_light_visibility(shadow, deferred_micro_visibility_packed(incident.direction, occ_val, mapped_normal));
-    let surf_ps = deferred_surface_unpack_local(pixel_u, rt2);
+    let surf_ps = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1);
     let geom_ps = SurfaceGeometry(mapped_normal, surf_ps.geometry_normal, world_pos, view_dir);
     re_direct_physical(incident, geom_ps, surf_ps.material, reflected);
   }
@@ -277,12 +279,16 @@ fn shade_standard_material_direct(
   var reflected: ReflectedLight;
   var occ_ready = false;
   var occ_packed = vec2u(0u);
+  var local_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if ((rt2.y & ${OPAQUE_DEFERRED_LOCAL_EXT_MASK}u) != 0u && closure_pool_active()) {
+    local_s1 = closure_pool_load_slab1(pixel_u);
+  }
   var directional_mask = directional_lights_iteration_mask(&node);
   if (directional_mask != 0u) {
     let mat_occ = textureLoad(deferred_rt0, vec2i(pixel_u), 0).a;
     occ_packed = deferred_surface_occlusion_packed(pixel_u, dims, reverse_z, mapped_normal, mat_occ);
     occ_ready = true;
-    let surf_d = deferred_surface_unpack_local(pixel_u, rt2);
+    let surf_d = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1);
     let geom_d = SurfaceGeometry(mapped_normal, surf_d.geometry_normal, world_pos, view_dir);
     while directional_mask != 0u {
       let slot = countTrailingZeros(directional_mask);
@@ -313,7 +319,7 @@ fn shade_standard_material_direct(
       }
     }
     if (!dup) {
-      native_local_accumulate(tuple, pixel_u, dims, reverse_z, rt2, world_pos, mapped_normal, view_dir, &occ_ready, &occ_packed, &ltc_ctx, &reflected);
+      native_local_accumulate(tuple, pixel_u, dims, reverse_z, rt2, local_s1, world_pos, mapped_normal, view_dir, &occ_ready, &occ_packed, &ltc_ctx, &reflected);
     }
   }
   return reflected.diffuse + reflected.specular;

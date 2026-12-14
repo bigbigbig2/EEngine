@@ -17,6 +17,7 @@ import {
 import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
 import { contactAoOutputExtent } from "../shaders/ao/contact_ao.js";
+import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
 import { opaqueDeferredSunShadowProbeWgsl } from "../shaders/opaque_deferred_lighting.js";
 import { LINEAR_REC2020_TO_REC709_WGSL } from "../shaders/working_color.js";
@@ -282,6 +283,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
 const AOV_GBUF_WGSL = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${LINEAR_REC2020_TO_REC709_WGSL}
 
 struct Params {
@@ -298,7 +300,7 @@ struct Params {
 @group(0) @binding(0) var rt0_tex: texture_2d<f32>;
 @group(0) @binding(1) var rt1_tex: texture_2d<f32>;
 @group(0) @binding(2) var rt2_tex: texture_2d<u32>;
-@group(0) @binding(3) var rt3_tex: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(4) var gi_diff_tex: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read_write> out_f32: array<vec4f>;
@@ -339,11 +341,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     out_val = vec4f(roughness * valid, metallic * valid, f0_max * valid, mat_occ * valid);
   } else if (params.mode == 4u) {
     let has_emissive = (rt2.y & 64u) != 0u;
-    if (has_emissive) {
-      let rt3_dims = vec2i(textureDimensions(rt3_tex));
-      let sc3 = clamp(sc, vec2i(0), max(rt3_dims - vec2i(1), vec2i(0)));
-      let rt3 = textureLoad(rt3_tex, sc3, 0);
-      out_val = vec4f(deferred_unpack_rgb9e5(rt3.x), 1.0);
+    if (has_emissive && closure_pool_active()) {
+      out_val = vec4f(closure_slab1_emissive(closure_pool_load_slab1(vec2u(sc))), 1.0);
     } else {
       out_val = vec4f(0.0, 0.0, 0.0, 0.0);
     }
@@ -521,6 +520,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
 const PIXEL_PROBE_FULL_WGSL = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${LINEAR_REC2020_TO_REC709_WGSL}
 
 struct ProbeParams {
@@ -541,7 +541,7 @@ struct ProbeParams {
 @group(0) @binding(4) var rt0_tex: texture_2d<f32>;
 @group(0) @binding(5) var rt1_tex: texture_2d<f32>;
 @group(0) @binding(6) var rt2_tex: texture_2d<u32>;
-@group(0) @binding(7) var rt3_tex: texture_2d<u32>;
+@group(0) @binding(7) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(8) var local_direct_tex: texture_2d<f32>;
 @group(0) @binding(9) var gi_diff_tex: texture_2d<f32>;
 @group(0) @binding(10) var gi_spec_tex: texture_2d<f32>;
@@ -622,9 +622,9 @@ fn main() {
 
   // 29..31: emissive
   var em = vec3f(0.0);
-  if ((params.flags & 2u) != 0u && (rt2.y & 64u) != 0u) {
-    let rt3 = textureLoad(rt3_tex, scaled_coord(u, v, vec2i(textureDimensions(rt3_tex))), 0);
-    em = deferred_unpack_rgb9e5(rt3.x);
+  if ((params.flags & 2u) != 0u && (rt2.y & 64u) != 0u && closure_pool_active()) {
+    let sc2 = scaled_coord(u, v, vec2i(textureDimensions(rt2_tex)));
+    em = closure_slab1_emissive(closure_pool_load_slab1(vec2u(sc2)));
   }
   out_words[29] = bitcast<u32>(em.x);
   out_words[30] = bitcast<u32>(em.y);
@@ -1116,7 +1116,7 @@ export class EcpAuditReadback {
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
@@ -1182,7 +1182,7 @@ export class EcpAuditReadback {
         { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
@@ -1579,7 +1579,7 @@ export class EcpAuditReadback {
             { binding: 0, resource: gbuf.rt0.createView() },
             { binding: 1, resource: gbuf.rt1.createView() },
             { binding: 2, resource: gbuf.rt2.createView() },
-            { binding: 3, resource: (gbuf.rt3 ?? pipes.dummyUintTex).createView() },
+            { binding: 3, resource: { buffer: gbuf.closurePool ?? pipes.dummyStorageBuf } },
             { binding: 4, resource: (halfGi.halfGiDiff ?? pipes.dummyFloatTex).createView() },
             { binding: 5, resource: { buffer: paramBuf } },
             { binding: 6, resource: { buffer: outBuf } },
@@ -2005,7 +2005,7 @@ export class EcpAuditReadback {
 
     const flags =
       (gbuf ? 1 : 0) |
-      (gbuf?.rt3 ? 2 : 0) |
+      (gbuf?.closurePool ? 2 : 0) |
       (surface.deferredLocalDirect ? 4 : 0) |
       (halfGi.halfGiDiff ? 8 : 0) |
       (audit.sssr ? 16 : 0) |
@@ -2043,7 +2043,7 @@ export class EcpAuditReadback {
           { binding: 4, resource: (gbuf?.rt0 ?? pipes.dummyFloatTex).createView() },
           { binding: 5, resource: (gbuf?.rt1 ?? pipes.dummyFloatTex).createView() },
           { binding: 6, resource: (gbuf?.rt2 ?? pipes.dummyUintTex).createView() },
-          { binding: 7, resource: (gbuf?.rt3 ?? pipes.dummyUintTex).createView() },
+          { binding: 7, resource: { buffer: gbuf?.closurePool ?? pipes.dummyStorageBuf } },
           { binding: 8, resource: (surface.deferredLocalDirect ?? pipes.dummyFloatTex).createView() },
           { binding: 9, resource: (halfGi.halfGiDiff ?? pipes.dummyFloatTex).createView() },
           { binding: 10, resource: (halfGi.halfGiSpec ?? pipes.dummyFloatTex).createView() },

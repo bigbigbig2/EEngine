@@ -23,6 +23,7 @@ import {
   nativeMaterialParameters
 } from "../shaders/native/native_material.js";
 import {
+  canUseMicroVisAttr,
   nativeSurfaceMaterialGraph,
   nativeSurfaceBindingGroups,
   nativeSurfacePublicationDescriptors,
@@ -51,6 +52,7 @@ import {
   hasPaddedResidentBcSample,
   isUberStandardMaterial,
   uberStandardCoverageRequiredBanks,
+  uberStandardHasResidentShadingSample,
   uberStandardMaterialTier,
   uberStandardMaterialUvCount,
   uberStandardRequiredBanks,
@@ -605,11 +607,9 @@ export class GpuNativeMaterialScene {
     return this.materialProfiles.some((profile) => profile.wind);
   }
 
-  /** True when any opaque lit material may write Split MRT RT3 (emissive / coat / translucency). */
+  /** True when any opaque lit material authors extended closure terms (emissive / coat / translucency).
+   * Weather and non-translucent foliage never trigger extended closure allocation (`weatherAllocatedClosureSlabs === 0`). */
   get hasDeferredExtended(): boolean {
-    if ((this.prepared ?? this.candidate ?? this.active)?.publication.mrtClasses.some((m) => m.tier === "extended")) {
-      return true;
-    }
     for (let i = 0; i < this.materialSources.length; i++) {
       const profile = this.materialProfiles[i]!;
       if (profile.unlit || profile.transparent) continue;
@@ -636,6 +636,11 @@ export class GpuNativeMaterialScene {
       }
     }
     return false;
+  }
+
+  /** True when any opaque lit material requires Slab 2 (`translucency / fuzz / anisotropy / F82`). */
+  get hasDeferredSlab2(): boolean {
+    return this.hasDeferredTranslucency;
   }
 
   /** True when any opaque lit material may write clearcoat to RT3. */
@@ -904,10 +909,10 @@ export class GpuNativeMaterialScene {
                   (mat.translucency_weight > 0.01 ||
                     mat.appearance_inputs.get("translucencyWeight") !== undefined)
               )));
-        const shaderProfile: NativeSurfaceShaderProfile = {
+        const baseShaderProfile: NativeSurfaceShaderProfile = {
           diagnostic: this.surfaceDiagnostic,
           bootstrap,
-          compact: previous.publication.bins.length > 1,
+          compact: true,
           clouds: this.clouds && !diagnosticTrim,
           reflections: this.reflections,
           unlit: profileMeta.unlit,
@@ -929,6 +934,24 @@ export class GpuNativeMaterialScene {
           ...(this.graphics.diagnosticExperiment.nativeVtProbe
             ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }
             : {})
+        };
+        const windFitsMicroVis =
+          !profileMeta.wind ||
+          5 + this.geometryBankCount <= Number(this.graphics.device.limits.maxStorageBuffersPerShaderStage);
+        // Card G.2 Roofline: decouple V5 vertex decompression into chunked MicroVisAttrInterpolate
+        // specifically for VT material kernels (which carry the 84.6 KB software page-table lookup);
+        // non-VT resident compute kernels avoid the 64 B/px DRAM round-trip and empty-chunk indirect tax
+        // (including zero +0.55 ms empty-chunk jump when toggling surfaceWeather on non-VT scenes).
+        const benefitsFromMicroVis = Boolean(src.program.virtualTextures);
+        const microVisAttr =
+          deferredLighting &&
+          benefitsFromMicroVis &&
+          windFitsMicroVis &&
+          canUseMicroVisAttr(src.program, baseShaderProfile);
+        const shaderProfile: NativeSurfaceShaderProfile = {
+          ...baseShaderProfile,
+          compact: microVisAttr || previous.publication.bins.length > 1,
+          microVisAttr
         };
         const dedupKey = `${src.program.key}|${JSON.stringify([binding.layoutEntries, shaderProfile])}`;
         if (seenKeys.has(dedupKey)) {
@@ -1205,34 +1228,63 @@ export class GpuNativeMaterialScene {
       const tier: UberStandardTier = baseEligible
         ? uberStandardMaterialTier(source.material, foliageOpticsFor(sourceIndex))
         : "fast";
-      // V2-W1 hardware break-even gate: multi-VT / high-bank Uber-PBR pays a +0.30~0.55 ms
-      // no-Bindless dynamic-switch & VGPR tax on Turing. Keep Uber-PBR strictly for lean
-      // resident-only materials; VT / high-bank materials use zero-branch specialized MRT
-      // until W4A MaterialDepth unified VisBuffer replaces both.
+      // Card G.1: Split Uber into two dedicated zero-switch scene profiles:
+      //  1) `uberVtPureProfile`: pure-VT standard materials (0 resident shading banks, 0 dynamic
+      //     bank switches -> merges 50..160+ VT materials into 1 Fast HW MRT Render PSO).
+      //  2) `uberResidentProfile`: lean resident-only standard materials (`!usesVt`, <= 4 core banks).
       const usesVt =
         baseEligible && uberStandardUsesVirtualTextures(samples, tier, this.texturePublications);
-      const eligible =
-        baseEligible && !usesVt && !hasPaddedResidentBcSample(samples, this.texturePublications);
-      return { eligible, samples, tier, masked: mp.masked, bindingSet: set, textureRefs: source.textureRefs };
+      const hasResShading =
+        baseEligible && uberStandardHasResidentShadingSample(samples, tier, this.texturePublications);
+      const paddedBc = baseEligible && hasPaddedResidentBcSample(samples, this.texturePublications);
+      const coverageGraph = baseEligible && mp.masked ? nativeMaterialCoverageProgram(source.graph) : undefined;
+      const baseSample = baseEligible ? samples.find((s) => s.role === "base") : undefined;
+      const readsBaseAlpha = Boolean(
+        coverageGraph &&
+          baseSample &&
+          coverageGraph.samples.some((s) => s.binding.texture === baseSample.texture && (s.readMask & 8) !== 0)
+      );
+      const basePub = baseSample ? this.texturePublications.get(baseSample.texture) : undefined;
+      const vtCoverageReady = !mp.masked || !readsBaseAlpha || !basePub?.virtual || basePub.coverage !== undefined;
+      const vtPureEligible = baseEligible && usesVt && !hasResShading && !paddedBc && vtCoverageReady;
+      const residentEligible = baseEligible && !usesVt && !paddedBc;
+      return {
+        vtPureEligible,
+        residentEligible,
+        coverageGraph,
+        readsBaseAlpha,
+        samples,
+        tier,
+        masked: mp.masked,
+        bindingSet: set,
+        textureRefs: source.textureRefs
+      };
     });
-    const uberSceneProfile = buildUberStandardSceneProfile(
-      uberCandidates.filter((c) => c.eligible),
+    const uberResidentProfile = buildUberStandardSceneProfile(
+      uberCandidates.filter((c) => c.residentEligible),
+      this.mipRanges,
+      this.texturePublications,
+      (descriptor) => this.graphics.samplers.obtain(descriptor)
+    );
+    const uberVtPureProfile = buildUberStandardSceneProfile(
+      uberCandidates.filter((c) => c.vtPureEligible),
       this.mipRanges,
       this.texturePublications,
       (descriptor) => this.graphics.samplers.obtain(descriptor)
     );
     const uberMaxCoreBanks = Math.max(
       0,
-      uberSceneProfile.roleSegments.get("base")?.size ?? 0,
-      uberSceneProfile.roleSegments.get("normal")?.size ?? 0,
-      uberSceneProfile.roleSegments.get("orm")?.size ?? 0
+      uberResidentProfile.roleSegments.get("base")?.size ?? 0,
+      uberResidentProfile.roleSegments.get("normal")?.size ?? 0,
+      uberResidentProfile.roleSegments.get("orm")?.size ?? 0
     );
     const uberResidentProfileFast =
-      uberMaxCoreBanks <= 4 && uberSceneProfile.residentSamplers.length <= 3;
-    const uberVtTextureCount =
-      uberSceneProfile.vtTable && uberSceneProfile.vtAtlases.length > 0
-        ? 1 + uberSceneProfile.vtAtlases.length
+      uberMaxCoreBanks <= 4 && uberResidentProfile.residentSamplers.length <= 3;
+    const uberVtPureTextureCount =
+      uberVtPureProfile.vtTable && uberVtPureProfile.vtAtlases.length > 0
+        ? 1 + uberVtPureProfile.vtAtlases.length
         : 0;
+    const uberVtPureFast = uberVtPureTextureCount > 0;
     const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
       if (!set) throw new Error("Native material texture set is not resident");
@@ -1278,47 +1330,43 @@ export class GpuNativeMaterialScene {
       const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
       const maxSamplers = Number(this.graphics.device.limits.maxSamplersPerShaderStage);
       const candidate = uberCandidates[sourceIndex]!;
-      const usesVt =
-        candidate.eligible &&
-        uberVtTextureCount > 0 &&
-        uberStandardUsesVirtualTextures(candidate.samples, candidate.tier, this.texturePublications);
-      const vtTexForThis = usesVt ? uberVtTextureCount : 0;
+      const isVtPure = candidate.vtPureEligible && uberVtPureFast;
+      const isResidentUber = !isVtPure && candidate.residentEligible && uberResidentProfileFast;
+      const activeProfile = isVtPure ? uberVtPureProfile : uberResidentProfile;
+      const vtTexForThis = isVtPure ? uberVtPureTextureCount : 0;
       const samplerCountForThis =
-        uberSceneProfile.residentSamplers.length +
-        (vtTexForThis > 0 ? (uberSceneProfile.vtHasNearest ? 2 : 1) : 0);
+        activeProfile.residentSamplers.length +
+        (vtTexForThis > 0 ? (activeProfile.vtHasNearest ? 2 : 1) : 0);
       const uberLimit = Math.min(16, maxSampled - providers - vtTexForThis);
-      const coverageGraph = candidate.masked ? nativeMaterialCoverageProgram(source.graph) : undefined;
-      const baseSample = candidate.eligible ? candidate.samples.find((s) => s.role === "base") : undefined;
-      const readsBaseAlpha = Boolean(
-        coverageGraph &&
-          baseSample &&
-          coverageGraph.samples.some((s) => s.binding.texture === baseSample.texture && (s.readMask & 8) !== 0)
-      );
-      const uberBanks = candidate.eligible
-        ? uberStandardRequiredBanks(
-            candidate.samples,
-            candidate.tier,
-            candidate.masked,
-            set,
-            source.textureRefs,
-            this.texturePublications
-          )
-        : [];
+      const coverageGraph = candidate.masked
+        ? (candidate.coverageGraph ?? nativeMaterialCoverageProgram(source.graph))
+        : undefined;
+      const uberBanks =
+        isVtPure || isResidentUber
+          ? uberStandardRequiredBanks(
+              candidate.samples,
+              candidate.tier,
+              candidate.masked,
+              set,
+              source.textureRefs,
+              this.texturePublications
+            )
+          : [];
       const useUber =
-        candidate.eligible &&
-        uberResidentProfileFast &&
+        (isVtPure || isResidentUber) &&
         uberLimit >= uberBanks.length &&
         providerSamplers + samplerCountForThis <= maxSamplers &&
-        (!candidate.masked || uberSceneProfile.coverageSamplers.length <= maxSamplers);
+        (!candidate.masked || activeProfile.coverageSamplers.length <= maxSamplers);
       return {
         set,
         graph,
         coverageGraph,
-        readsBaseAlpha,
+        readsBaseAlpha: candidate.readsBaseAlpha,
         requiredBanks,
         uberBanks,
         useUber,
-        uberUsesVt: usesVt,
+        uberUsesVt: useUber && isVtPure,
+        uberSceneProfile: activeProfile,
         uberTier: candidate.tier,
         uberSamples: candidate.samples,
         limit: useUber
@@ -1391,7 +1439,7 @@ export class GpuNativeMaterialScene {
               samples: entry.uberSamples,
               readsBaseAlpha: entry.readsBaseAlpha,
               usesVt: entry.uberUsesVt,
-              sceneProfile: uberSceneProfile
+              sceneProfile: entry.uberSceneProfile
             }
           : undefined
       );
@@ -1482,25 +1530,49 @@ export class GpuNativeMaterialScene {
         (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
         !this.graphics.diagnosticExperiment.nativeVtProbe &&
         !source.graph.productReads?.some((read) => read.field.constant === undefined);
-      const isExtendedMrt =
+      // Card G.3 + Roofline: Retire full-screen RT3 (31.64 MiB) and non-Core Scope 365 (40 B > 32 B).
+      // Large-triangle authored extended materials stay in hardware rasterization (`extended-sparse`,
+      // strictly 16 B RT0..RT2 <= 32 B Core WebGPU) writing lock-free into the 8x8 Sparse Tile Closure Pool
+      // whenever the adapter supports fragment storage buffers; otherwise fall back automatically to Ext-Via-Vis.
+      const hasEmissive =
         mp.emissive ||
         mat.texture_emissive !== undefined ||
         mat.emissive_factor.r > 1e-6 ||
         mat.emissive_factor.g > 1e-6 ||
         mat.emissive_factor.b > 1e-6 ||
+        (mat.appearance_definition !== undefined && source.graph.outputs.emissive !== undefined);
+      const hasCoat =
         mat.clearcoat_factor > 0 ||
         mat.texture_clearcoat !== undefined ||
+        (mat.appearance_definition !== undefined && source.graph.outputs.coatWeight !== undefined);
+      const hasTrans =
         mat.translucency_weight > 0 ||
-        foliageOptics ||
-        (mat.appearance_definition !== undefined &&
-          (source.graph.outputs.emissive !== undefined ||
-            source.graph.outputs.coatWeight !== undefined ||
-            source.graph.outputs.translucencyWeight !== undefined));
-      // WebGPU spec renderTargetPixelByteCost: rgba8unorm=8, rg32uint=8, rgba32uint=16.
-      // Fast MRT = 24 B (always <= 32 B Core); Extended MRT = 40 B (requires >= 40 B negotiated).
-      const supportsExtendedMrt =
-        Number(this.graphics.device.limits.maxColorAttachmentBytesPerSample ?? 32) >= 40;
-      const emitMrt = isDeferredMrtCandidate && (!isExtendedMrt || supportsExtendedMrt);
+        (mat.appearance_definition !== undefined && source.graph.outputs.translucencyWeight !== undefined);
+      const isExtendedMrt = hasEmissive || hasCoat || hasTrans;
+      const limitsWithFrag = this.graphics.device.limits as GPUSupportedLimits & {
+        readonly maxStorageBuffersInFragmentStage?: number;
+      };
+      const maxFragStorage = Math.min(
+        Number(limitsWithFrag.maxStorageBuffersPerShaderStage),
+        Number(limitsWithFrag.maxStorageBuffersInFragmentStage ?? limitsWithFrag.maxStorageBuffersPerShaderStage)
+      );
+      const matGroup3StorageCount = bound.layoutEntries.filter(
+        (entry) => entry.buffer?.type === "read-only-storage" || entry.buffer?.type === "storage"
+      ).length;
+      const extFragStorageNeeded =
+        1 + // group2 native_publication
+        2 + // group1 deferred_closure_pool + deferred_closure_ctrl
+        (this.surfaceWeather ? 1 : 0) +
+        (foliageOptics ? 3 : 0) +
+        matGroup3StorageCount;
+      const emitFastMrt = isDeferredMrtCandidate && !isExtendedMrt;
+      const emitExtendedSparseMrt =
+        isDeferredMrtCandidate && isExtendedMrt && extFragStorageNeeded <= maxFragStorage;
+      const extTileFlagsHint =
+        (hasEmissive ? 1 : 0) |
+        (hasCoat ? 2 : 0) |
+        (hasTrans ? 4 : 0) |
+        (foliageOptics ? 8 : 0);
       sources.push({
         materialSlot: source.materialSlot,
         sides: mp.sides,
@@ -1527,10 +1599,13 @@ export class GpuNativeMaterialScene {
           wind: mp.wind,
           unlit: mp.unlit
         },
-        ...(emitMrt
+        ...(emitFastMrt || emitExtendedSparseMrt
           ? {
               mrt: {
-                tier: isExtendedMrt ? ("extended" as const) : ("fast" as const),
+                tier: emitExtendedSparseMrt ? ("extended-sparse" as const) : ("fast" as const),
+                ...(emitExtendedSparseMrt
+                  ? { hasSlab2: hasTrans, tileFlagsHint: extTileFlagsHint }
+                  : {}),
                 surfaceWeather: this.surfaceWeather,
                 foliageOptics,
                 physicalSun: this.physicalSun,
@@ -1722,10 +1797,10 @@ export class GpuNativeMaterialScene {
         !diagnosticTrim &&
         (deferredLighting ||
           11 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage);
-      const profile: NativeSurfaceShaderProfile = {
+      const baseProfile: NativeSurfaceShaderProfile = {
         diagnostic: this.surfaceDiagnostic,
         bootstrap,
-        compact: binKeys.size > 1,
+        compact: true,
         clouds: !bootstrap && this.clouds && !diagnosticTrim,
         reflections,
         unlit: this.materialProfiles[index]!.unlit,
@@ -1748,6 +1823,24 @@ export class GpuNativeMaterialScene {
         ...(this.graphics.diagnosticExperiment.nativeVtProbe
           ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }
           : {})
+      };
+      const windFitsMicroVis =
+        !this.materialProfiles[index]!.wind ||
+        5 + this.geometryBankCount <= Number(this.graphics.device.limits.maxStorageBuffersPerShaderStage);
+      // Card G.2 Roofline: decouple V5 vertex decompression into chunked MicroVisAttrInterpolate
+      // specifically for VT material kernels (which carry the 84.6 KB software page-table lookup);
+      // non-VT resident compute kernels avoid the 64 B/px DRAM round-trip and empty-chunk indirect tax
+      // (including zero +0.55 ms empty-chunk jump when toggling surfaceWeather on non-VT scenes).
+      const benefitsFromMicroVis = Boolean(source.program.virtualTextures);
+      const microVisAttr =
+        deferredLighting &&
+        benefitsFromMicroVis &&
+        windFitsMicroVis &&
+        canUseMicroVisAttr(source.program, baseProfile);
+      const profile: NativeSurfaceShaderProfile = {
+        ...baseProfile,
+        compact: microVisAttr || binKeys.size > 1,
+        microVisAttr
       };
       let variants = descriptors.get(source.program.key);
       if (!variants) {
@@ -1852,7 +1945,7 @@ export class GpuNativeMaterialScene {
       source.material.alpha_method === "hashed" ? source.material.alpha_hash_max_lod : undefined,
       this.materialProfiles[index]!.transparent,
       this.materialProfiles[index]!.unlit,
-      ...(source.graph.samples.length || this.products || uber ? [set.id, set.generation] : []),
+      ...(source.graph.samples.length || this.products || (uber && uber.samples.length > 0) ? [set.id, set.generation] : []),
       this.products,
       ...(source.graph.samples.length ? set.textureBanks : []),
       ...(physicalProfile?.banks.flatMap((bank) => [bank.segment, bank.view]) ?? []),

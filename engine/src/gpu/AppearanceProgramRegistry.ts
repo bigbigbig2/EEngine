@@ -31,6 +31,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
 export interface AppearanceProgramDescriptor {
   readonly deferredLighting?: OpaqueDeferredLightingDescriptorProfile;
+  /** Card G.2: route consumes pre-interpolated 64 B MicroVisAttr records instead of inlining V5 vertex frontend. */
+  readonly microVisAttr?: boolean;
   readonly source: string;
   readonly entryPoint: string;
   readonly workgroupSize: number;
@@ -602,6 +604,7 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
   return Object.freeze({
     source: value.source,
     ...(value.deferredLighting ? { deferredLighting: Object.freeze({ ...value.deferredLighting }) } : {}),
+    ...(value.microVisAttr ? { microVisAttr: true } : {}),
     entryPoint: value.entryPoint,
     workgroupSize: value.workgroupSize,
     ...(value.workgroupStorageBytes === undefined
