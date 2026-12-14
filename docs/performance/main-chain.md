@@ -63,6 +63,7 @@ verifies:
 | Spec A `128w`、Pass 2A 循环 `energyCompensation`、内联深层 BVH | `+0.21` / `+0.785` / `+0.51 ms` | — |
 | `512 MiB` VT 池 | 4 GB 设备换页 | — |
 | 非 VT 大三角扩展材质强踢 `8-chunk MicroVisAttr + Ext-Via-Vis`（Card G 方案 2 否决） | RTX 2060S `hall @ 1.0×` `NativeSurface/compute-3 = 1.0023 ms`（`+0.96 ms`，整帧 `14.42 ms`） | Nsight + RGA 实证非寄存器溢出（`69 VGPR / 0 B spill`）：20 次空 `(0,0,0)` `ExecuteIndirect` 触发 Dawn D3D12 校验+排空占 `0.4408 ms`，50.6 万清漆大三角脱离固定功能插值器并多一次 `64 B/px` DRAM 往返占 `0.5967 ms`；改走 `TileClosurePreAlloc (0.0868 ms / η=43.0%) + 16 B Extended-Sparse HW MRT (0.3294 ms / η=33.8%)` 并仅对 VT 核启用 `MicroVisAttr` 后，`compute-3` 降至 `0.0445 ms`（`-22.5×`） |
+| 全屏 1080p 16-tap VBAO 硬塞 97 VGPR Pass 2B / 外置二次循环 `vbao_resolve_from_gi_hint`（Card H/M5 否决） | Pass 2B `+0.91–2.09 ms`（全屏内联）；`+0.0794 → +0.1333 ms @ 1470 MHz`（外置二次循环） | Nsight 实证全屏 1080p 16-tap 使 TU106 `pipe_xu` 达 `65.4%` 饱和且压垮 97 VGPR Pass 2B；改定超薄半分辨率独立 Pass（0 `inverseSqrt` + `2×2` Checkerboard，`0.2233 ms @ 1935 MHz`, `η = 18.8%`）+ Pass 2B 单循环复用 GI 6×6 LDS 权重（`+0.0575 ms`），合计 `0.2808 ms`（较旧 ContactAO 快 `41.5%`、较 XeGTAO 快 `5.0×`） |
 
 ## 3. Card G 主表面、稀疏闭包池与单核 VT 超压缩实测账（RTX 2060 SUPER `8 GiB`，2026-12-14）
 
@@ -78,6 +79,20 @@ verifies:
 | 8-seed Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 7.9865` / 均 `FLIP 0.2512` | 均 **`JOD 7.9920`** / 均 **`FLIP 0.2524`** | 零退化（`+0.005 JOD`）；`terms-check PASS (<= 0.0347%)`、`pg-t3-white-furnace 13/13 PASS` |
 | `G.6b` 单核 `TV-MicroNTC + u16 Guided-BC7`（24 物理页） | 旧 `TryMode137CS 3.04 ms` / `72 MiB` 暂存 | **`0.5404 ms`** / **`2 MiB`** 环形暂存 | **`5.6×`** 提速、`p0PsnrDb = 42.57 dB`、`normalAngle = 0.3894°`、`FLIP = 0.0193`（`<0.10 = 99.98%`） |
 | 全量 RGA ISA 审计 & 关闭态 `zero-tax` | 57/57 `0 B spill` · 7/7 `0 Pass / 0 B` | **63/63 `0 B spill`** · **7/7 `0 Pass / 0 B`** | 新增 `TileClosurePreAlloc (14 VGPR)`、`CompactMixed (19 VGPR)` 等 6 核全部 `0 B spill` |
+
+## 4. Card H/M5 `Merged-CWBVH-8` 与半分辨率 `32-bit VBAO` 实测账（RTX 2060 SUPER `8 GiB`，解锁 `1935 MHz` Boost，2026-12-14）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`、`897.6 Gops/s` `pipe_xu`，已通过 NvPerf 解除锁频恢复 `1935 MHz` 正常 Boost）、1920×1080、严格串行单 GPU；彻底退役 `ContactAoPass` 与 7 个 `XeGtao*` 死 Pass。原始收据：`.local/diagnostics/roofline-abba-20261214-144042/`、`.local/diagnostics/roofline-audit-20261214-{144226,144322,144410}/`、`.local/diagnostics/roofline-zero-tax-20261214-140831/`、`.local/diagnostics/compare-20261214-141143/`。
+
+| 维度 / 机位 | Card G 终态（`f4869570`） | **Card H/M5 终态（`1935 MHz` Boost）** | 备注与 Roofline 效率 |
+| --- | ---: | ---: | --- |
+| AO 子系统总耗时（`hall @ 1.0×` ABBA `ao=false→true`） | `ContactAoPass 0.48 ms`（旧 XeGTAO `1.396 ms`） | **`0.2808 ms`**（半屏 `VBAO 0.2233` + Pass 2B `+0.0575 ms`） | 较 ContactAO **-41.5%**、较 XeGTAO **5.0×**；`livePassCount 30 → 29`；`VBAO η = 18.8%` |
+| `pg-lighting-parity / hall,floor,atrium @ 1.0×` (`cmdP50 / unionP50`) | `13.15 / 12.90` · `13.49 / 13.27` · `—` ms | **`13.52 / 13.28` · `13.81 / 13.59` · `13.91 / 13.67` ms** | `29 passes`、`cov = 1.00`、`storm = 0`；`VBAO = 0.216–0.227 ms (η = 18.3–19.3%)`、`Pass 2B = 0.970–1.159 ms (η = 15.2–18.1%)` |
+| `pg-lighting-parity / hall,floor,atrium @ 0.67× TSR` (`cmdP50 / unionP50`) | `8.50` · `8.54` · `—` ms | **`8.55 / 8.33` · `8.59 / 8.39` · `8.79 / 8.50` ms** | `31 passes`（`-1 Pass`）、`cov = 1.00`、`storm = 0`；`VBAO = 0.104–0.119 ms (η = 15.8–18.0%)` |
+| `1.0×` 300 帧连续甩头运动长尾（`--motion`） | `hall P50 14.62 / P99 16.53 / Max 17.16 ms`（`1.173×`） | **`hall P50 14.69 / P99 16.75 / Max 16.85 ms`**（`floor P50 15.45 / P99 17.20 / Max 18.32 ms`） | 双机位 **`tailStatus = PASS`**（`hall P99/P50 = 1.140 / Max/P50 = 1.147` 优于 Card G） |
+| `Merged-CWBVH-8`（262k 射线 / 64 实例 / 73,728 三角，`1935 MHz`） | `WG=1` 遗留 | **`shadowOpaque 747.9` / `coherent 341.9` / `incoherent 142.7 kRays/ms`** | 真实 GPU 时间戳；双界面玻璃透射误差 `0.00000`、`SW-OMM 32/32/0` |
+| 8-seed Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 7.9920` / 均 `FLIP 0.2524` | 均 **`JOD 8.0578 (+0.0658)`** / 均 **`FLIP 0.2233 (-0.0291)`** | **6/6 全线净胜**（感知误差净降 **11.5%**）；`terms-check PASS (<=0.035%)`、`pg-t3-white-furnace PASS` |
+| 全量 RGA ISA 审计 & 关闭态 `zero-tax` | 63/63 `0 B spill` | **70/70 `0 B spill / 0 error`** · **`zero-tax 4/4 (0 Pass / 0 B)`** | `vbao_half_res 68 VGPR PASS`、`ao` 关闭含 `"VBAO"` owner 严格归零 |
 
 未做：`V2-W4B`（材质生态扩展、FogView 局部阴影、GPU 蒙皮）未开卡；1650 Ti 跨卡 ABBA 归 V2 **J**。
 

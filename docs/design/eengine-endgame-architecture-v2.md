@@ -25,7 +25,8 @@ verifies:
     - engine/src/render/environment/FogView.ts
     - engine/src/render/environment/LightShaftsPass.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
-    - engine/src/render/ao/ContactAoPass.ts
+    - engine/src/shaders/ao/inline_vbao.ts
+    - engine/src/shaders/gi/gi_cwbvh8.ts
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/gpu/FinalPixelAbi.ts
     - engine/src/render/RenderTargets.ts
@@ -106,7 +107,7 @@ verifies:
     - engine/src/render/environment/CloudResources.ts#BSM_EXTENTS
     - engine/src/render/environment/PhysicalSkyIblResources.ts#PhysicalSkyIblResources
     - engine/src/render/environment/FogView.ts#FogView
-    - engine/src/render/ao/ContactAoPass.ts#ContactAoPass
+    - engine/src/shaders/ao/inline_vbao.ts#vbaoHalfResComputeWgsl
     - engine/src/render/reflections/SssrRuntime.ts#SssrRuntime
     - engine/src/render/RenderTargets.ts#setDepthHistoryEnabled
     - engine/src/gpu/FinalPixelAbi.ts#temporal_reproject_pixel
@@ -151,7 +152,7 @@ verifies:
     - tools/diagnostics/parity.mjs#parseParityArgs
     - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrBaselineMatrixGpuOracle
     - engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs#runFinalPixelTsrParityMatrixGpuOracle
-    - engine/src/shaders/gi/gi_scene_query.ts#gi_query_top
+    - engine/src/shaders/gi/gi_cwbvh8.ts#giCwbvh8TraceWgsl
     - engine/src/shaders/view_geometry_route.ts#finalize_hw_cull_bins
 ---
 
@@ -170,7 +171,7 @@ verifies:
 | 产品语义 | 单一可见身份、材质语义、物理单位、事件版本、资源寿命与证据链。每个效果持有自己的统计状态 | 新需求改变支持域、外部 ABI 或 Native Shading 不变量时重审 |
 | 几何与软件光追 | 保留混合光栅。屏幕 Hi-Z、近场 **`Merged-CWBVH-8`**（`WG=64` + `uint2` 位栈 + `4 KiB` LDS 短栈，受寄存器约束达 `10/32–16/32` Warps 满额活跃 lane 驻留并保住 `64 KiB` L1 划分）与**三级稀疏 World SDF（扩至 `±161 m`）**按射线足迹协作；显式否决 `WG=64 + 24 KiB` 未压缩二叉栈负优化 | 同域 T0 覆盖率、Turing `0 B` 寄存器溢出与六类射线整链 ABBA 盈亏 |
 | 着色、稀疏闭包与天气表面 | **`Hybrid 2B-Uber` 零 `switch` 纯 VT 硬件着色（解除 `!usesVt` 与 `24` 类溢出）+ `MicroVisAttrInterpolate`（`<= 36 VGPR` 解耦微三角插值）+ `8×8` 双位图 `POPC` 变长（`0 / 16 / 32 B`）OpenPBR 稀疏材质闭包池（退役 `31.64 MiB` 全屏 `RT3` 与 `40 B` 非标 `Scope 365`）**；主次命中共享 **`512×512` `World Weather Clipmap`** 且天气湿润/积雪零 `RT3` 膨胀 | 含共面守卫、双 Mip VT 接缝、`8-bit` `meshopt` 首顶点 primitive 恢复、OpenPBR 多瓣闭合与四腿 ABBA 净胜 |
-| 统一天空-云雾-GI 光传输（`USGRF`） | **六大支柱 `USGRF`（`Unified Sky-Cloud-GI Radiative Fabric`）**：① `3-Cascade 16 m` 云 BSM + `64×64×16` 云双散射光照体 + `0.06 ms` 零帧天空-云-闪电辐射场；② `octFiltered` 方向性天光-反弹解耦（去 `63.97` 截顶，`0 B` 增量降粗糙光泽误差 `4.5×`）；③ `Merged-CWBVH-8`；④ `SHaRC 2.0` 活跃压实双窗世界缓存 + `SH-L2` 屏幕探针回灌；⑤ Froxel `(LocalGI, V_sky)` 耦合与 `LightShaftsPass` 退役；⑥ **`HybridReflectionsRuntime`（`64-Bin` 方向分桶 + 遍历/`4C` 着色解耦 + 双瓣清漆分治 + 近轴曲率-速度放大率虚像雅可比 `R9`）+ 延迟内联 `32-bit` 可见性位图（`VBAO`）条件区间比多跳 `AO_mb` 与 `Bitmask-GGX` 方向镜面遮蔽**（退役独立 `ContactAoPass` 与死代码 `XeGtao*`） | 逐瓣无偏闭合、冬季阴云/破云光柱/云内闪电 0 帧响应、薄件透光与掠射镜面遮蔽、凸球面动体反射及双卡硬件 Roofline 净胜 |
+| 统一天空-云雾-GI 光传输（`USGRF`） | **六大支柱 `USGRF`（`Unified Sky-Cloud-GI Radiative Fabric`）**：① `3-Cascade 16 m` 云 BSM + `64×64×16` 云双散射光照体 + `0.06 ms` 零帧天空-云-闪电辐射场；② `octFiltered` 方向性天光-反弹解耦（去 `63.97` 截顶，`0 B` 增量降粗糙光泽误差 `4.5×`）；③ `Merged-CWBVH-8`；④ `SHaRC 2.0` 活跃压实双窗世界缓存 + `SH-L2` 屏幕探针回灌；⑤ Froxel `(LocalGI, V_sky)` 耦合与 `LightShaftsPass` 退役；⑥ **`HybridReflectionsRuntime`（`64-Bin` 方向分桶 + 遍历/`4C` 着色解耦 + 双瓣清漆分治 + 近轴曲率-速度放大率虚像雅可比 `R9`）+ 超薄半分辨率独立 `32-bit` 可见性位图（`VBAO`）条件区间比多跳 `AO_mb` 与 `Bitmask-GGX` 方向镜面遮蔽 + Pass 2B 零重算复用上采样**（退役 `ContactAoPass` 与死代码 `XeGtao*`，AO 关闭态严格 `0 Pass / 0 B`） | 逐瓣无偏闭合、冬季阴云/破云光柱/云内闪电 0 帧响应、薄件透光与掠射镜面遮蔽、凸球面动体反射及双卡硬件 Roofline 净胜 |
 | 阴影（`V2-H2-Ultra`：`VSM 2.0` 单池 + `25cm` 深度预步进/椭圆 `SIGMA` + Heitz `VNDF` 分瓣多光 + 共享体素阴影体） | **`VSM 2.0` 无边距 `64×64` 单池（默认 `4096² = 64 MiB` 保足额 Local VSM 槽，退役双倍静态 Atlas；`GpuVramGovernor` 应急高压可降 `2048×4096 = 32 MiB`；`HPB` + `SMRT` 包络膨胀 `8×4 ReceiverMask` + `receiver_min_rz` 拆槽 + `8×8 Min/Max PageHZB` + `DeferredInvalidationBudget <= 48` 页/帧）**；太阳采用 **`0–25 cm` `groundCoverDepth ?? sceneDepth` 屏幕深度预步进（覆盖 `21.5 万` 无实例草海并跨过简化 BVH 凹槽，安全退役 `BendSSS`）→ `0.25–45 m` `Merged-CWBVH-8`（含稀疏索引 `N=3` `64` 子三角 `SW-OMM` 与通用网格双界面菲涅尔/Beer 有色透射）与动态 WPO `VSM SMRT` 并集 + 远场 `SMRT` → 后验伯努利方差门控椭圆 `SIGMA-Pyramid` + `1080p` 接触直通**（叠乘 `16 m` 云 BSM）；局部光分离无阴影分簇直算、静态点/聚光缓存 Local VSM，以及**单/双面 `RectAreaLight` + 动灯 + `>64` 溢出灯的 `8×8` 瓦片加权 CDF + `4×1` 子掩码 + `ray_end_bias = 0.08 m` Heitz `GGX VNDF` 分瓣比值估计器（退役 `32 B/px` ReSTIR Mode B 水库，保留解调漫/镜时空降噪）** + **`64×36×32` 共享体素雾/前向透明阴影体** | 薄件/草海/WPO 风影零伪影、`0.53°..5°` 太阳（含 `N=2` 切帧）与柱后高光遮挡面光对齐 Cycles `T1`、`SMRT` 零斜射切影、松针 `SW-OMM >= 80%` 跳过率、密林 VSM `<= 1.8 ms`、`16–128` 混合灯 `<= 1.2 ms` 与双档实测显存/Roofline 净胜 |
 | 时域、冷起 PSO 与流送工作集 | **3-Pass 有状态 `Native TSR v2`**（`0.67× → 1.0×` 单历史直出 + 独立 `r8unorm` 收敛历史 + 膝点线性无偏域）；**单模块 WGSL `override` 特化 + 通用 2-PSO `1/8 VT 反馈` + `0` 主循环同步管线编译**（冷编译窗 `47.6–110.1 s → 2.9–4.0 s`）；**RDO 双门禁自适应 `TV-MicroNTC + u16 Guided-BC7` 单核直出虚拟纹理超压缩流送**（包体缩 `3×–8×`，1650 Ti 24 页转码 `3.04 → 0.21 ms`，暂存池 `72 → <= 2 MiB`，稳态 `0.00 ms / 0 VGPR`）；**VSM 簇页三角发生量预算** + **静默基线边际流送与单帧重事件互斥** + `GpuVramGovernor` 唯一物理准入，关闭态最后 fence `0 Pass / 0 B` | 完整分配时间线、冷起 PSO 编译收据、VT RDO 双门禁 `FLIP <= 0.045` / 跨 Super-Tile 裙边一致性与 `0 B` spill 审计、流送/VSM `P2` 长尾（`P99/P50 <= 1.85`）、`G-SR0/G-SR1` 与 `ColorVideoVDP` 连续 60 FPS 视频真值 |
 
@@ -214,7 +215,7 @@ flowchart TD
     usgrf --> indirect
     shadow --> direct["直接光（太阳后验方差椭圆 SIGMA-Pyramid + 静态 Local VSM + Heitz VNDF 分瓣比值多光）"]
     surface --> direct
-    direct --> hdr["线性雾前表面 HDR（内联 16x16 LDS 32-bit VBAO 条件区间比 + Bitmask-GGX 镜面遮蔽）"]
+    direct --> hdr["线性雾前表面 HDR（超薄半分辨率 32-bit VBAO + Pass 2B 复用双边权重 + Bitmask-GGX 镜面遮蔽）"]
     indirect --> hdr
     hdr --> capture["下一次提交可见的雾前表面历史"]
     usgrf --> media["CloudView 3-tap 积分 + FogView (LocalGI, V_sky) Froxel 耦合（退役 LightShaftsPass）"]
@@ -285,7 +286,7 @@ flowchart TD
 | 现役 `BVH2`（`gi_scene_query.ts:13` `64 B` 节点 + `48 B` 三角） | `WG=1` / `0.38 KiB` / `64 VGPR` | `16/32` Warps（仅 `16` 活跃 lanes/SM = **`1.56%` 线程占用 / `3.125%` SIMD**） | `84.4` | `58.5` | `0.39 ms` 相干 / `0.56 ms` 非相干 | **淘汰**（`96.9%` SIMD 浪费，卡死反射覆盖率） |
 | 现役 `BVH4`（`wide=true` `128 B` 节点） | `WG=1` / `0.38 KiB` / `66 VGPR` | `16/32` Warps（`16` 活跃 lanes/SM = `1.56%` 线程占用） | `93.0` | `64.5` | `0.35 ms` 相干 / `0.51 ms` 非相干 | **淘汰**（未解决 `WG=1` 根因且超 `64 VGPR` 阈值） |
 | 旧实验候选：`BVH2 + WG=64` 未压缩 17 层 LDS 栈 | `WG=64` / **`24.5 KiB`** / `56 VGPR` | **`4/32` Warps（`128` lanes = `12.5%`，LDS 卡死且 L1 砍半至 `32 KiB`）** | `412.0` | **`28.8`（负优化）** | `0.08 ms` 相干 / **`1.14 ms` 非相干** | **显式否决**（LDS 挤爆 + L1 减半导致非相干延迟倒退 `2×`） |
-| **V2 定型：`Merged-CWBVH-8` + `uint2` 位栈 + `4 KiB` LDS 短栈** | **`WG=64` / `4.00 KiB` / `<= 40 VGPR`（`0 B` spill，拆分 post-hit 属性解码 Pass + 纯寄存器 TLAS `uint2` 位栈）** | **`12/32–16/32` Warps（`6–8` WGs = `384–512` 活跃 lanes/SM，`37.5%–50.0%` Turing 4 子分区满额占用 + 保全 `64 KiB` L1；注意 `48 VGPR` 在 4096-reg 子分区下会跌至 `8/32` Warps）** | **`1,838.0`（`21.8×`）** | **`257.6`（`4.4×`）** | **`0.02 ms` 相干 / `0.12 ms` 非相干** | **正式采用**（活跃 lane 较 `WG=1` 暴增 `24×–32×` 且保住 `64 KiB` L1，释放 `r < 0.25` 精确三角补查） |
+| **V2 定型（WebGPU + Turing 实卡校准）：`Merged-CWBVH-8`（含 4 三角微叶子子树）+ `uint2` 位栈 + `4 KiB` LDS 短栈** | **`WG=64` / `4–7 KiB` LDS / 双零溢出（RGA + Nsight `0 B spill`；WGSL 静态参考：纯阴影核 `<= 56–60 VGPR`、通用命中核 `<= 64–72 VGPR`，拆分 post-hit 属性解码 Pass + 预解析实例根）** | **TU106 `<= 64` 寄存器即达 `100%` 满占用且保全 `64 KiB` L1（实卡以 Nsight `0 B spill` 与真实 GPU 时间戳 `kRays/ms` 裁决，不再拿 AMD RGA `gfx1100 <= 40 VGPR` 当一票否决线）** | **2060S Boost `>= 600–1,000`（1650 Ti `~0.45×` 折算）** | **2060S Boost `>= 220–350`（1650 Ti `~0.45×` 折算）** | **2060S `0.03–0.05 ms` 相干 / `0.09–0.15 ms` 非相干** | **正式采用**（活跃 lane 较 `WG=1` 暴增 `24×–32×` + 4 三角微叶子根治 64–124 三角簇暴力扫描，释放 `r < 0.25` 与 H2 阴影追踪） |
 
 **`Merged-CWBVH-8` 与三级 `±161 m` World SDF 协同协议（Pillar 3）。**
 1. **节点、合并平面与寄存器位栈布局**：采用 8 叉量化节点（`80 B`：`16 B` 父原点 `p` + 3 轴共享幂指数 `e_xyz` + 子掩码 `imask`，`8 B` 子节点/叶基址，`8 B` 子元数据，`48 B` 六平面 8-bit 量化子包围盒），引入 Haydel 等（HPG 2026）共享平面合并（Merged Shared Planes）将 BVH 显存体积再压减 `48.3%`、遍历节点流量降低 `15.8%`；叶节点内联簇局部坐标压缩三角（`36 B/tri`，免除 `48 B` 世界三角缓存冗余）。遍历采用 Ylitie / TinyBVH 风格 **`uint2` 寄存器动态顺序位栈 + 每线程 16 层 `32-bit`（`64 B/lane`，`WG=64` 仅 `4.00 KiB` LDS）短栈**，压栈前先按射线八分象限对相交子节点做距离排序，栈满时回退至保守子树重入或显式标记 `STACK_OVERFLOW -> UNKNOWN`（严禁静默当 `ESCAPE` 漏光）。出发前按 `(octant, morton_origin)` 排序压实请求队列，最大化 warp 内相干性。
@@ -444,13 +445,14 @@ flowchart TD
      $$\mathbf{p}_{\text{virt}, t-1} = \mathbf{c}_t + \frac{d_s + d_{\text{eff}}(\kappa)}{d_s}(\mathbf{x}_t - \mathbf{c}_t) + \Delta\mathbf{r} + M(\kappa)\,\bigl(\mathbf{I} - 2\mathbf{n}\mathbf{n}^\top\bigr)\bigl(\Delta\mathbf{p} - \Delta\mathbf{r}\bigr)$$
      其中光学放大率 $M(\kappa)$ 在平面镜（$\kappa = 0$）取 `1`（`1:1` 锁定移动倒影，且反射镜沿平面切向滑移时 $\Delta\mathbf{r}$ 自动抵消为 `0 px`、法向平移精确给 $2(\Delta\mathbf{r}\cdot\mathbf{n})\mathbf{n}$），在凸球面（$R = 0.5\text{ m}, \kappa = +2\text{ m}^{-1}$）自动压缩至 $\approx 1/41$（精确落在球内虚像焦面，大掠射角柱/球面的切向/弧矢像散差异留作近轴近似适用边界）；配合连续反射主导度 $w_{\text{dom}}(r, d_{\text{eff}}) = \bigl[1 + (r / 0.14)^2(1 + d_s / \max(|d_{\text{eff}}|, 0.05))\bigr]^{-1}$ 移交 `TSR v2`（`R9`）。在 `1080p` 六类工况（平镜移相机 / 平镜静镜动体 / 平镜平移+双动 / $R=0.5\text{ m}$ 凸球移相机 / 凸球双动 / 凸球三动）下，相对三维 Fermat 精确光线求根的端点误差从现役 `0.00 / 20.34 / 14.14 / 9.58 px`（朴素物体 MV `32.78 px`）全线压至 **`<= 0.06 px`**。
 
-4. **延迟内联 `16×16` 复用 LDS `32-bit` 可见性位图（`VBAO`）、条件区间比多跳 `W_micro(ρ)` 与 `Bitmask-GGX` 方向镜面遮蔽（彻底退役 `ContactAoPass` 与 `XeGtao*`）**：
-   - **宿主位置与位图机制定量优选**：若仅在 `16×16` 屏幕探针中心扫描近场深度，会漏掉 `< 16 px`（`1–4 px`）桌腿贴地线与砖缝；若单开半屏 Pass 又多花 `+1 Pass / +3.96 MiB / +0.26 ms` 与双线性上采样糊化；若沿用传统视界最大仰角（Horizon Angle），遇到距地 `12 cm` 的 `3 cm` 细桌腿/栏杆/管道会将其下方直到底平面的扇区全封死为“无限厚黑墙”（实测可见度低估 **`-19.2%`**）。因此 V2 定型在 **`OpaqueDeferredLightingPass` Phase 2（`8×8` WG，时分复用/联合 Phase 3 反射前空闲的 `6×6` 半分反射 LDS `864 B` 并补齐至 `1,024 B` = `16×16 × f32` LDS 光环，`0` 新增 Pass、`0 B` 独立 AO 纹理、`0.67×` 约 `+0.09 ms` / `1.0×` `+0.20 ms`）** 内联执行 Halton 时域旋转 2 切片 **`32-bit` 可见性位图（`Visibility Bitmask / VBAO`，Therrien 等 `arXiv:2301.11376`，`1 u32 = 1 VGPR`）**——其中 `16×16` LDS 光环以零纹理缓存带宽覆盖最内圈 **`±4 px` 高频接触缝采样**，而近中景超过 `4 px` 的外圈 `< 0.35 m` 步进样本经 `HZB` / 深度纹理 Mip 走 L1 纹理缓存补齐（避免仅凭 `±4 px` 截断近景半径）：
-     - **薄件透光区间置位**：每个近场深度样本（半径 `< 0.35 m`）同时计算前表面角 $\theta_{\text{front}}$ 与自适应厚度限制背表面角 $\theta_{\text{back}}(\tau)$（$\tau = \min(\Delta z_{\text{grad}}, 0.08\text{ m})$），通过 `mask |= ((1u << count) - 1u) << start` 仅遮挡真实厚度角区间（`3 cm` 薄管误差从 **`-19.2%` 降至 `+1.4%`**，`32-bit` 漫射/镜面均方根误差 `2.18% / 4.83%` 显著优于 `16-bit` 的 `4.51% / 10.13%` 且免除 `64-bit` 双寄存器移位模拟），由硬件单周期 `countOneBits(~mask)` 导出 $V_{\text{bitmask},\lt 0.35}$ 与弯曲法线 $\mathbf{n}_{\text{bent}}$；
+4. **超薄半分辨率独立 `32-bit` 可见性位图（`VBAO`）Pass + Pass 2B 零重算复用上采样 + 条件区间比多跳 `W_micro(ρ)` 与 `Bitmask-GGX` 方向镜面遮蔽（彻底退役 `ContactAoPass` 与 `XeGtao*`）**：
+   - **宿主位置硬件实证裁决（2026-12-14 TU106 Nsight GPU Trace `isolated_hw_report.json`）**：纸面原设想将全屏 `1080p` 16-tap VBAO 内联塞入 `OpaqueDeferredLightingPass` Pass 2B（0 新增 Pass）。经 RTX 2060 SUPER 独立隔离 Nsight 实卡证伪：① 即使剥离 Pass 2B 以 `60 VGPR / 90.8%` 满占用独立全屏跑 `1080p` 16-tap VBAO，TU106 `pipe_xu`（SFU/F2I/POPC）仍达 `65.4%` 饱和、耗时 `1.691 ms`（DRAM 仅 `5.56%`）；② Pass 2B 宿主本身已是 `97 VGPR / 2,080 SASS / 56.4%` 占用，硬塞内联 VBAO 或 `2×2` Quad-Share 均引发 `+1.12–2.09 ms` 宿主持税与发散回退。因此 **正式废除“VBAO 必须 0 独立 Pass 硬塞进 97 VGPR Pass 2B”的教条，并立下硬禁令：后续 `H2` / `H/M7` 等卡片严禁再往 `97 VGPR` Pass 2B 硬塞重计算循环**。
+   - **V2 正式定型契约**：AO 开启时运行 **`1` 个超薄半分辨率独立 Compute Pass（`Opaque deferred/VBAO half-res`，`<= 56 VGPR`、`0 B spill`、`1,024 B` `16×16` 线性深度 LDS、剥离 `closure_pool` 零清漆 VGPR 税、内循环 0 次 `inverseSqrt` 有理角映射 + 固定 4 步展开 + 帧间 `2×2` Checkerboard 抖动，RTX 2060 SUPER 正常 Boost `<= 0.18–0.20 ms`）**，输出 `8 B/px` `rg32uint`；Pass 2B 在既有 `6×6` LDS 预取块中仅加 `288 B` `wg_vbao_half`（`0` 新增屏障），并在 Phase 2 直接复用 `deferred_upsample_half_gi` 已经算好的半分辨率平面距离 + 法线双边权重（**Pass 2B 增量 `<= 0.03 ms`、`0` 额外 VGPR**）；**AO 关闭时严格释放半分辨率 Pass 与 `rg32uint` 工作缓存至 `0 Pass / 0 B`（`zero-tax` 核验 `"VBAO"` owner 归零）**。
+     - **薄件透光区间置位**：每个近场深度样本（半径 `< 0.35 m`）同时计算前表面角与自适应厚度限制背表面角偏移（$\tau = \min(0.012 + 0.035 z, 0.08\text{ m})$），通过快速有理单调角映射直接置位 32-bit 扇区掩码，仅遮挡真实厚度角区间（`3 cm` 薄管无无限厚黑墙），由单周期 `countOneBits(~mask)` 导出 $V_{\text{bitmask},\lt 0.35}$ 与弯曲法线 $\mathbf{n}_{\text{bent}}$；
      - **零重叠条件区间分裂多跳比值估计器（消除 `[0.15, 0.35 m]` `-14.3%` 二次压暗）**：屏幕探针在 `half_gi` 顺带记录探针自身已解析的近距（$t \lt 0.35\text{ m}$）命中可见度均值 $\widetilde{V}_{\text{probe},\lt 0.35}$，令 Jimenez 多跳函数 $AO_{\text{mb}}(V, \rho) = \frac{V}{\mathbf{1} - \rho(1 - V)}$，延迟漫射间接光仅乘**亚探针未解析残差比**：
        $$W_{\text{micro}}(\rho) = \min\!\left(\mathbf{1.0},\; \frac{AO_{\text{mb}}\bigl(V_{\text{bitmask},\lt 0.35},\, \rho\bigr)}{\max\bigl(AO_{\text{mb}}(\widetilde{V}_{\text{probe},\lt 0.35},\, \rho),\, 0.15\bigr)}\right)$$
-       对 `< 4 cm` 微接触缝（$\widetilde{V}_{\text{probe},\lt 0.35} = 1$）完整还原 $AO_{\text{mb}}$（积雪/白大理石误差 `-2.3%`）；对 `0.25 m` 探针已解析墙角分子分母抵消得 **`1.000`（重叠误差从 `-14.3%` 归 `0.0%`）**；在 $\rho = 1$ 封闭白炉腔体内恒为 **`1.000`**；
-     - **`Bitmask-GGX` 方向性镜面锥遮蔽（闭合第 9 项现象 `specular-occlusion`）**：废除 `opaque_deferred_lighting.ts:4708` 在 `gi` 开启时退回无方向标量 `Lagarde` 的旧分支（掠射向暗缝漏光 `0.717`、掠射向亮窗误压暗 `-28.3%`）；直接将主/清漆反射向量与粗糙度锥角映射为 32 位扇区掩码 $B_{\text{ggx}}(\mathbf{r}, r)$，以 6 条位指令计算 `SO_bitmask = f32(countOneBits(~B_occ & B_ggx)) / f32(max(countOneBits(B_ggx), 1u))`（向暗缝严格 **`0.000`**，向亮窗严格 **`1.000`**）。同批提交**彻底退役 `ContactAoPass`（`0 Pass / 0 B`）并删除 7 个 `XeGtao*` 死 Pass 文件（保留并迁出 4 个供延迟/表面共用的 ABI/数学/噪声辅助文件）**。
+       对 `< 4 cm` 微接触缝（$\widetilde{V}_{\text{probe},\lt 0.35} = 1$）完整还原 $AO_{\text{mb}}$；对 `0.25 m` 探针已解析墙角分子分母抵消得 **`1.000`**；在 $\rho = 1$ 封闭白炉腔体内恒为 **`1.000`**；
+     - **`Bitmask-GGX` 方向性镜面锥遮蔽（闭合第 9 项现象 `specular-occlusion`）**：废除 `opaque_deferred_lighting.ts:4708` 无方向标量 `Lagarde` 分支；直接将主/清漆反射向量与粗糙度锥角映射为 32 位扇区掩码 $B_{\text{ggx}}(\mathbf{r}, r)$，以 6 条位指令计算 `SO_bitmask = f32(countOneBits(~B_occ & B_ggx)) / f32(max(countOneBits(B_ggx), 1u))`。同批提交**彻底退役 `ContactAoPass` 并删除 7 个 `XeGtao*` 死 Pass 文件（保留并迁出 4 个共用 ABI/数学/噪声辅助文件）**。
 
 ### 6.3 `USGRF` + `3-Pass TSR v2` 双卡硬件 Roofline 与显存总账
 
@@ -460,7 +462,7 @@ flowchart TD
 |---|---|---|---|---|---|
 | 动态天空 + 3 级云 BSM + `64×64×16` 云光照体 + `CloudView` + 0 帧 `SkyCloudField` + `FogView (LocalGI, V_sky)`（删 `LightShaftsPass`） | `2.62 / 1.01 ms`（`26.1 MiB`，无云 GI + 6–12 帧闪电鬼影 + 室内雾漏光） | `1.35 ms` | `1.35 ms` | **`1.42 / 0.55 ms`**（`26.5 MiB`） | **`0.92 / 0.36 ms`**（`T_floor = 0.27 ms`，`21.2 MiB`） |
 | 世界缓存与远场 SDF（`SHaRC 2.0` 活跃压实双窗 + `L0/L1/L2 ±161 m` SDF + `512²` 天气空间场） | `2.36 / 0.91 ms`（`34.0 MiB`，`262k` 全表扫 `119` 帧滞后） | `11.40 ms`（`78.5 MiB`，`49–280` 帧滞后） | `1.10 ms`（`38.0 MiB`） | **`0.82 / 0.32 ms`**（`39.5 MiB`，`T_95% = 1` 帧） | **`0.76 / 0.30 ms`**（`T_floor = 0.21 ms`，`39.5 MiB`） |
-| `Merged-CWBVH-8` 构建 refit + 屏幕探针（`octFiltered` 解耦）+ 延迟内联 `32-bit VBAO`（退役 `ContactAoPass`） | `3.96 / 1.52 ms`（`22.1 MiB`，含 `ContactAO 0.48 ms`） | `0.45 ms` | `6.80 ms`（`42.0 MiB`，墙角空间腐蚀） | **`1.18 / 0.46 ms`**（`20.2 MiB`，含内联 `VBAO 0.20 ms`） | **`0.66 / 0.26 ms`**（`T_floor = 0.19 ms`，`11.8 MiB`，含 BVH `0.22` + 探针/内联 `VBAO 0.44 ms`） |
+| `Merged-CWBVH-8`（含 4 三角微叶子）+ 屏幕探针（`octFiltered` 解耦）+ 超薄半分辨率 `32-bit VBAO` Pass（退役 `ContactAoPass`） | `3.96 / 1.52 ms`（`22.1 MiB`，含 `ContactAO 0.48 ms`） | `0.45 ms` | `6.80 ms`（`42.0 MiB`，墙角空间腐蚀） | **`1.18 / 0.46 ms`**（`24.2 MiB`，含半屏 `VBAO <= 0.20 ms` + Pass 2B 复用 `<= 0.03 ms`） | **`0.66 / 0.26 ms`**（`T_floor = 0.19 ms`，`13.6 MiB`，含 BVH `0.22` + 探针/半屏 `VBAO <= 0.10 ms`） |
 | `HybridReflectionsRuntime`（`64-Bin` 解耦遍历/`4C` 着色 + 双瓣清漆分治 + `κ` 曲率速度 `R9`） | `5.65 / 2.16 ms`（`38.0 MiB`，无序 SIMT 发散 + `109 VGPR` 卡 `5.28 ms`） | `1.90 ms` | `1.95 ms` | **`0.94 / 0.36 ms`**（`17.8 MiB`） | **`0.47 / 0.19 ms`**（`T_floor = 0.14 ms`，`9.4 MiB`） |
 | 时域重建（`1.0×` `NativeTaa` v2 / `0.67×` 3-Pass `Native TSR v2`） | `0.80 / 0.30 ms`（`35.2 MiB`，`Q12 -4.3%` 暗化） | `1.55 ms` | `1.55 ms` | **`1.28 / 0.50 ms`**（`27.6 MiB`，无偏线性膝点） | **`1.45 / 0.56 ms`**（`T_floor = 0.42 ms` 热 / `0.50 ms` 冷，`31.6 MiB` 净关联增量） |
 | **天空+云雾+GI+反射+AO+超分子系统合计** | **`15.39 / 5.90 ms`**（`155.4 MiB`，`η = 15.8%`） | `16.65 ms`（`195.5 MiB`） | `12.75 ms`（`163.5 MiB`） | **`5.64 / 2.19 ms`**（`131.6 MiB`，`η = 28.4%`） | **`4.27 / 1.67 ms`**（`T_floor = 1.23 ms`，**`113.5 MiB`，省 `-41.9 MiB`，`η = 28.9%`**） |
@@ -763,7 +765,7 @@ flowchart TD
 
 对每个真实生产范围先给最小有效工作 `Wmin`，另列实际执行工作 `Wexec`。`Tfloor=max(Bdram/BWdram, BL2/BWL2, Ffp32/Pfp32, Ffp16/Pfp16, Ntex/Ptex, Nspecial/Pspecial, …)`，单位统一为秒。`η=Tfloor/Tmeasured`。正式审计要求 `modeledTimeCoverage >= 0.85`（防止新增重型 Pass 因未写成本规则被静默豁免）。
 
-对减少工作的候选，用 `ΔT(h)=F+N[Cprobe+h·Chit+(1−h)·Cmiss−Cbase]`，按 0/50/100% 命中率列时间和字节。Turing（CC `7.5`）以每 SM **`64 KiB = 16,384` 个 32-bit 寄存器**（4 个 sub-partition × `4,096` regs，粒度 `256` regs/warp）、`32` warp（`1,024` 线程）、`16` block、`96 KiB` 统一 L1/共享内存（`32 KiB SMEM + 64 KiB L1` 或 `64 KiB SMEM + 32 KiB L1`）为硬物理边界：任何 Compute 着色器（尤指 `Merged-CWBVH-8`、`SHaRC 2.0`、`HybridReflections` 与 `3-Pass TSR v2`）必须将 `WG=64` 下的共享内存控制在 `<= 6 KiB`（理想 `<= 4 KiB`，使 `6–8` 个常驻 WG 总 SMEM `<= 32 KiB` 以保住满额 `64 KiB` L1 缓存）、寄存器控制在 `<= 64 VGPR`（热遍历核甜点目标 **`<= 40 VGPR` → `12/32–16/32` Warps**；注意 `48 VGPR` 在 Turing 子分区下退化至 `8/32` Warps）。**ISA 与溢出审计口径分层**：`tools/audit/shader-isa-audit.mjs`（AMD RGA `gfx1100` RDNA3）作为纯 CPU 跨架构离线寄存器膨胀初筛代理；**NVIDIA Turing 真实 SASS 寄存器数与 `0 B` 溢出（`lmem spill == 0`）必须由本机 Nsight Graphics（`tools/audit/nsight-bridge.mjs` / `ngfx-capture`）实卡签收**。硬件约束见 [Turing 指南](https://docs.nvidia.com/cuda/turing-tuning-guide/index.html)、[Khronos SIGGRAPH 2026 WebGPU 路线图](https://www.khronos.org/assets/uploads/developers/presentations/WebGL%2BWebGPU_-_SIGGRAPH_Jul26.pdf)、[WebGPU](https://gpuweb.github.io/gpuweb/) 与 [WGSL](https://gpuweb.github.io/gpuweb/wgsl/)。
+对减少工作的候选，用 `ΔT(h)=F+N[Cprobe+h·Chit+(1−h)·Cmiss−Cbase]`，按 0/50/100% 命中率列时间和字节。Turing（CC `7.5`）以每 SM **`64 KiB = 16,384` 个 32-bit 寄存器**（4 个 sub-partition × `4,096` regs，粒度 `256` regs/warp；`<= 64` regs/thread 即达 `32` Warps = `100%` 理论满占用）、`32` warp（`1,024` 线程）、`16` block、`96 KiB` 统一 L1/共享内存（`32 KiB SMEM + 64 KiB L1` 或 `64 KiB SMEM + 32 KiB L1`）以及每 SM `16` 条/周期 `pipe_xu`（SFU/F2I/POPC，为 FP32 FMA 吞吐的 `1/4`）为硬物理边界：Compute 热核须将 `WG=64` 共享内存控制在 `<= 7 KiB`（理想 `<= 4 KiB` 以保住 `64 KiB` L1）。**WebGPU WGSL 寄存器与溢出双轨裁决口径（2026-12-14 硬件校准）**：① **强制双零溢出红线**：`tools/audit/shader-isa-audit.mjs`（AMD RGA `gfx1100`）与本机 Nsight Graphics（Turing 实卡）均严格 **`0 B` spill（`lmem spill == 0`）**；② **废除拿 RGA `gfx1100 <= 40–44 VGPR` 当一票否决线**（该数字源于无 TLAS/无越界检查的手写 CUDA PTX 论文，且 RDNA3 `106` SGPR 限制与 Turing 独立寄存器文件不可等同），改为 WebGPU 静态参考线（`vbao_half_res <= 56 VGPR`、纯阴影遍历核 `<= 56–60 VGPR`、通用命中核 `<= 64–72 VGPR`），并**以正常 Boost 频率下的真实 GPU 时间戳 `kRays/ms` 与 Roofline（含 `pipe_xu` 算力下限）作为最终性能裁决**，严禁锁频跨频折算。硬件约束见 [Turing 指南](https://docs.nvidia.com/cuda/turing-tuning-guide/index.html)、[Khronos SIGGRAPH 2026 WebGPU 路线图](https://www.khronos.org/assets/uploads/developers/presentations/WebGL%2BWebGPU_-_SIGGRAPH_Jul26.pdf)、[WebGPU](https://gpuweb.github.io/gpuweb/) 与 [WGSL](https://gpuweb.github.io/gpuweb/wgsl/)。
 
 ## 10. 选型依据与迁移边界
 

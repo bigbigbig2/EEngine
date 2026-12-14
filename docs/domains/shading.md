@@ -10,7 +10,8 @@ verifies:
     - engine/src/render/surface/NativeExecutionTiles.ts
     - engine/src/shaders/native/native_surface.ts
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
-    - engine/src/render/ao/ContactAoPass.ts
+    - engine/src/shaders/ao/inline_vbao.ts
+    - engine/src/shaders/gi/gi_cwbvh8.ts
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
@@ -36,7 +37,7 @@ verifies:
 | **G-Buffer** | `NativeSurface.ts`、`native_packet_visibility.ts`、`native_execution_bins.ts` | 2B 硬件路径和剩余 winner 的 Compute 求值共享 Split MRT。基础 RT0/1/2 共 16 B/px，扩展 RT3 开启时整图另分配 16 B/px。uniform tile 保留 8×8 局部性，mixed tile 再压实。 |
 | **太阳** | VSM（`render/vsm/*`）、`OpaqueDeferredLightingPass` 的 `sun shadow mask` | VSM 页采样（PCF / PCSS）+ 云影，在 DeferredResolve 中计算。 |
 | **局部光** | `LocalLightWorkGenerator.ts`、`OpaqueDeferredLightingPass.ts`、`restir_di.ts` | 工作生成的 DIRECT/SPARSE 与着色选路分开。正常时域输入下，按 `activeLocalLightIds.length` 选路，≤8 直算，9–16 有活动局部阴影走 B、否则 A，>16 走 B。矩形光 LTC、局部 VSM、Bend 与额外 ambient fill 各自核账。 |
-| **AO** | `render/ao/`、`GlobalIlluminationSettings.ts` | GI 实际生效时应用短程耦合。设置默认 `shortRangeAoRadiusMeters=0.35`、`contactOcclusion=0`，另记录场景覆盖和诊断回退。 |
+| **AO** | `shaders/ao/inline_vbao.ts`、`OpaqueDeferredLightingPass.ts`、`GlobalIlluminationSettings.ts` | Card H/M5 退役 `ContactAoPass` 与 `XeGtao*`：开启时执行 1 个超薄半分辨率 `32-bit VBAO` Compute Pass（`16-tap + HZB < 0.35 m`、`2×2` Checkerboard 帧间抖动、双瓣 `Bitmask-GGX`），Pass 2B 复用 GI 6×6 LDS 双边权重与条件区间比 `W_micro(ρ)`；关闭态严格 `0 Pass / 0 B`。 |
 | **GI** | `GiSceneLease.ts`、`GiWorldSdf.ts`、`GiSurfaceCache.ts`、`GiScreenProbes.ts`、`GiSceneMaterials.ts`、`GiDynamicClassifier.ts` | 三级稀疏 World SDF（`0.1 / 0.5 / 2.0 m`，L2 远场覆盖 `±161 m XZ / ±63 m Y`）+ 每页 4 B 覆盖原因标志；`2¹⁸` 个 `72 B/cell`（`18.00 MiB` + `32 KiB` 活跃位图）墓碑安全开放寻址 `SHaRC 2.0` 表面缓存（128-WG 活跃位图 `decay` + 间接派发 + `SH-L2` 屏幕探针就地回灌）；空间页脏位图与 `4C` 计数-扫描-散射命中材质队列；每 16 px 一探针，`performance/quality` 各 8/32 射线、4×4/8×8 八面体。 |
 | **反射** | `SssrRuntime.ts`、`sssr_intersect.ts`、`GlobalIlluminationSettings.ts` | 屏幕 Hi-Z、上一提交雾前辐亮度、GI 方向探针与有界世界查询（L2 远场扩至 `144/512 m`）。GI 实际激活时 `giEffectiveSssrSettings` 默认收窄上限到 `0.35`；V2 `H/M7` 将重构为 `HybridReflectionsRuntime`（`64-Bin` 解耦与 `r < 0.25` 精确三角补查）。 |
 | **光照合成** | `OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts` | `NativeSurface/DeferredResolve` 按有效 GI、IBL、反射来源与置信度合成。Capture 可写五主项。Mode A/B 的局部漫射、环境与多跳等测量限制见[验证入口](../VALIDATION.md)。 |

@@ -44,7 +44,9 @@ EEngine 的工程度量同时受以下两条不可妥协的全局硬约束支配
 
 对单个 GPU Scope / Pass，先由源码与活跃工作集推算算法最小必需资源消耗，再除以目标 GPU 的物理峰值吞吐，得到该 Pass 的**理论物理下限 $T_{\text{floor}}$** 与 **Roofline 硬件极限效率 $\eta$**：
 
-$$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac{W_{\text{alu}}}{FLOPS_{\text{peak}}},\; \frac{W_{\text{tex}}}{TEX_{\text{peak}}}\right), \qquad \eta = \frac{T_{\text{floor}}}{T_{\text{measured}}} \in (0, 100\%]$$
+$$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac{W_{\text{alu}}}{FLOPS_{\text{peak}}},\; \frac{W_{\text{xu}}}{XU_{\text{peak}}},\; \frac{W_{\text{tex}}}{TEX_{\text{peak}}}\right), \qquad \eta = \frac{T_{\text{floor}}}{T_{\text{measured}}} \in (0, 100\%]$$
+
+> 其中 $W_{\text{xu}} / XU_{\text{peak}}$ 为 Turing `pipe_xu`（SFU / `MUFU` / `F2I` / `I2F` / `POPC`）特殊指令管线物理下限（每 SM 16 ops/周期，为 FP32 FMA 指令吞吐的 `1/4`），防止纯计算/超越函数受限 Pass 仅按 DRAM 字节被误判成虚低 $\eta$。
 
 每个登记入账的重点 Pass 必须说清以下 **6 项物理指标**：
 
@@ -61,10 +63,10 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 核算 $T_{\text{floor}}$ 与 $\eta$ 时，统一使用实测显卡的真实物理规格作为分母（新增测试设备须先在此登记硬件峰值与 Capability Fingerprint）：
 
-| 硬件角色与型号 | 架构 / 计算单元 | 理论 FP32 / FP16 峰值算力 | 显存规格与理论峰值带宽 $BW_{\text{peak}}$ | 1080p（2.07M px）单趟 `rgba16float`（8 B/px，16.59 MB）纯带宽物理下限 |
+| 硬件角色与型号 | 架构 / 计算单元 | 理论 FP32 / FP16 / **`pipe_xu`** 峰值算力 | 显存规格与理论峰值带宽 $BW_{\text{peak}}$ | 1080p（2.07M px）单趟 `rgba16float`（8 B/px，16.59 MB）纯带宽物理下限 |
 | :--- | :--- | ---: | ---: | ---: |
-| **开发基准卡**：NVIDIA GTX 1650 Ti Mobile | Turing TU117 · 16 SMs（1024 Cores） | `~3.07 TFLOPS` / `~6.14 TFLOPS` | 4 GB GDDR6（128-bit）· **`192.0 GB/s`** | 单读或单写 **`0.0864 ms`** · 读+写一趟 **`0.1728 ms`** |
-| **桌面对照卡**：NVIDIA RTX 2060 SUPER | Turing TU106 · 34 SMs（2176 Cores） | `~7.18 TFLOPS` / `~14.36 TFLOPS` | 8 GB GDDR6（256-bit）· **`448.0 GB/s`** | 单读或单写 **`0.0370 ms`** · 读+写一趟 **`0.0741 ms`** |
+| **开发基准卡**：NVIDIA GTX 1650 Ti Mobile | Turing TU117 · 16 SMs（1024 Cores） | `~3.07 TFLOPS` / `~6.14 TFLOPS` / **`384 Gops/s`** | 4 GB GDDR6（128-bit）· **`192.0 GB/s`** | 单读或单写 **`0.0864 ms`** · 读+写一趟 **`0.1728 ms`** |
+| **桌面对照卡**：NVIDIA RTX 2060 SUPER | Turing TU106 · 34 SMs（2176 Cores） | `~7.18 TFLOPS` / `~14.36 TFLOPS` / **`898 Gops/s`** | 8 GB GDDR6（256-bit）· **`448.0 GB/s`** | 单读或单写 **`0.0370 ms`** · 读+写一趟 **`0.0741 ms`** |
 
 > 注：硬件实测可持续有效带宽通常约为理论峰值的 `75%–85%`。当某全屏带宽型 Pass 的实测耗时为上述纯字节物理下限的数倍以上时，必须定位出多出来的字节往返、Cache 抖动、未压缩格式或低效分支，不得以“整帧够快”略过。
 
@@ -76,7 +78,7 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{peak}}},\; \frac
 
 | 账目维度 | 核心度量指标与物理边界 | 权威采集工具与门禁口径 |
 | :--- | :--- | :--- |
-| **P1 · 稳态逐 Pass Roofline 账** | `GPU Production Union / Span`（P50 / P95）、逐 Scope 真 GPU 时间戳、DRAM 读写字节、$T_{\text{floor}}$ 与极限效率 $\eta$、整帧活跃 Pass 数与 Dispatch/Draw 数 | `node tools/diagnostics/roofline-ledger.mjs audit`、`node tools/diagnostics/quick/run.mjs timing`；优化归因必须走同条件串行四腿 **`A1 → B1 → B2 → A2` ABBA**（`roofline-ledger.mjs abba`，热漂移 `aDriftPct, bDriftPct <= 5%`），无 `timestamp-query` 时严禁拿 CPU 时间冒充 |
+| **P1 · 稳态逐 Pass Roofline 账** | `GPU Production Union / Span`（P50 / P95）、逐 Scope 真 GPU 时间戳、DRAM 读写字节、`pipe_xu` 算力下限、$T_{\text{floor}}$ 与极限效率 $\eta$、整帧活跃 Pass 数与 Dispatch/Draw 数 | `node tools/diagnostics/roofline-ledger.mjs audit`、`node tools/diagnostics/quick/run.mjs timing`；优化归因必须走同条件串行四腿 **`A1 → B1 → B2 → A2` ABBA**（`roofline-ledger.mjs abba`，热漂移 `aDriftPct, bDriftPct <= 5%`），无 `timestamp-query` 时严禁拿 CPU 时间冒充；**硬护栏（2026-12-14）：正式 Roofline / ABBA / 吞吐跑分前必须用 `nvidia-smi` 核验显卡已解除 Nsight 锁频恢复正常 Boost（或在同锁频下重测对照基线），严禁跨频比例折算对比** |
 | **P2 · 动态与流送长尾尖刺账** | 高速甩镜（`fast-whip`）、动态光源/动态遮挡体连续运动、虚拟几何（VG）批量页发布、VSM 脏页失效窗口下的 **P95 / P99 / Max 单帧 GPU 耗时** 与主线程 `hostAttemptWallMs` | `roofline-ledger.mjs audit --motion`、`quick/run.mjs motion`、`diag` 运动轨迹与 VSM 失效压力测试；严禁稳态达标但流送发布或阴影失效单帧飙至数十乃至数百毫秒 |
 | **P3 · 冷启动、PSO 编译与收敛账** | 首帧 GPU 完成时间、材质 PSO 编译窗口与展开后 WGSL 体积、VT 目标 Mip 收敛与 VG `view-settled` 耗时、Range IO / Worker / GPU BCn 转码吞吐率 | `validation/labs/pso-compile-attribution/`、`run.mjs` `cold-start` 位姿；持续剥离材质无关内联代码与串行 IO/分批锁，逼近磁盘/网络与驱动并行编译上限 |
 | **P4 · 显存工作集与零残留寿命账** | 常驻池与 FrameGraph 瞬态峰值（Transient Attachment 复用率）、4 GB / 8 GB 物理工作集水位、**特性关闭态严格 `0 Pass / 0 B`（Anchor A5）**、长时漫游浸泡零未释放增长 | `node tools/diagnostics/roofline-ledger.mjs zero-tax`、`ResourceAccounting`、`ecp memory`、`run.mjs` `vram-soak` 位姿与生命周期 Oracle |

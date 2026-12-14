@@ -10,7 +10,7 @@ verifies:
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
-    - engine/src/render/ao/ContactAoPass.ts
+    - engine/src/shaders/ao/inline_vbao.ts
     - engine/src/render/environment/FogView.ts
     - engine/src/material/AppearanceGraphCompiler.ts
     - engine/src/shaders/opaque_deferred_lighting.ts

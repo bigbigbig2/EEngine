@@ -1,15 +1,7 @@
 ---
 id: eengine-xegtao-v3-fixed-rate-2026-11
-state: current
-verifies:
-  files:
-    - engine/src/render/ao/AmbientOcclusionSettings.ts
-    - engine/src/shaders/xegtao/xegtao_main.ts
-    - engine/src/shaders/xegtao/xegtao_filter.ts
-    - engine/src/shaders/xegtao/xegtao_temporal.ts
-    - engine/src/render/ViewRenderState.ts
-    - engine/src/render/program/FrameProgram.ts
-    - engine/src/shaders/native/native_surface.ts
+state: history
+retired: Card H/M5 2026-12-14（XeGTAO 与 ContactAoPass 已退役，由 engine/src/shaders/ao/inline_vbao.ts 半分辨率 32-bit VBAO 替代）
 ---
 # XeGTAO V3.1：固定工作率的空间估计与独立 AO 重建
 
