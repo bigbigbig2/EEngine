@@ -1,5 +1,26 @@
-export { DIRECTXTEX_BC7_WGSL } from "./directxtex_bc7.js";
-export { BETSY_BC4_WGSL, BETSY_BC5_WGSL } from "./betsy_bc4_bc5.js";
+export {
+  DIRECTXTEX_BC7_TABLES_WGSL,
+  DIRECTXTEX_BC7_PACK_HELPERS_WGSL,
+  DIRECTXTEX_BC7_WGSL
+} from "./directxtex_bc7.js";
+export {
+  BETSY_BC4_PACK_HELPERS_WGSL,
+  BETSY_BC4_WGSL,
+  BETSY_BC5_WGSL
+} from "./betsy_bc4_bc5.js";
+export {
+  MICRO_NTC_INPUT_DIM,
+  MICRO_NTC_HIDDEN_DIM,
+  MICRO_NTC_OUTPUT_DIM,
+  MICRO_NTC_MLP_PARAM_COUNT,
+  MICRO_NTC_MLP_VEC4_U32_COUNT,
+  MICRO_NTC_MLP_BYTES,
+  MICRO_NTC_PARAMS_BYTES,
+  MICRO_NTC_SHARED_BYTES,
+  packMicroNtcBc7GuidanceU16,
+  unpackMicroNtcBc7GuidanceU16,
+  fusedMicroNtcGuidedBcWgsl
+} from "./fused_micro_ntc_guided_bc.js";
 export {
   GPU_IMAGE_RESTORE_WGSL,
   GPU_IMAGE_MIPS_WGSL,

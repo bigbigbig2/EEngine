@@ -206,7 +206,11 @@ export class TextureResidency {
   ) {
     this.safeVirtualSettings =
       typeof virtualSettings === "object" && virtualSettings !== null ? virtualSettings : undefined;
-    this.vtSettings = virtualTextureSettings(this.safeVirtualSettings, graphics.device.limits);
+    this.vtSettings = virtualTextureSettings(
+      this.safeVirtualSettings,
+      graphics.device.limits,
+      graphics.vram_governor?.budgetBytes
+    );
     this.onPublicationChanged.subscribe(() => this.advanceResidencySerial());
     if (!graphics.device.features.has("texture-compression-bc")) {
       throw new Error("PC TextureResidency requires texture-compression-bc");

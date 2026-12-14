@@ -9,7 +9,8 @@
  * - Uniform-control-flow workgroupBarrier() + clamped sub-rect source coords + row-strided output
  */
 
-export const DIRECTXTEX_BC7_WGSL = /* wgsl */ `
+/** Shared MIT DirectXTex BC7 partition tables, index LUTs, and EndpointPair struct. */
+export const DIRECTXTEX_BC7_TABLES_WGSL = /* wgsl */ `
 const MAX_UINT: u32 = 0xffffffffu;
 const MIN_UINT: u32 = 0u;
 const THREAD_GROUP_SIZE: u32 = 64u;
@@ -189,40 +190,12 @@ struct EndpointPair {
   lo: vec4<u32>,
   hi: vec4<u32>,
 };
+`;
 
-struct BufferShared {
-  pixel: vec4<u32>,
-  error: u32,
-  mode: u32,
-  part_id: u32,
-  index_selector: u32,
-  rotation: u32,
-  endPoint_low: vec4<u32>,
-  endPoint_high: vec4<u32>,
-  endPoint_low_quantized: vec4<u32>,
-  endPoint_high_quantized: vec4<u32>,
-};
-
-@group(0) @binding(0) var g_Input: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read> g_InBuff: array<vec4<u32>>;
-@group(0) @binding(2) var<storage, read_write> g_OutBuff: array<vec4<u32>>;
-@group(0) @binding(3) var<uniform> params: Bc7Params;
-
-var<workgroup> shared_temp: array<BufferShared, 64>;
-
-fn load_block_pixel(base_x: u32, base_y: u32, thread_in_block: u32) -> vec4<u32> {
-  let max_x = params.src_offset_x + params.width - 1u;
-  let max_y = params.src_offset_y + params.height - 1u;
-  let px = min(params.src_offset_x + base_x + (thread_in_block & 3u), max_x);
-  let py = min(params.src_offset_y + base_y + (thread_in_block >> 2u), max_y);
-  let raw = textureLoad(g_Input, vec2<i32>(i32(px), i32(py)), 0);
-  var p = vec4<u32>(clamp(round(raw * 255.0), vec4<f32>(0.0), vec4<f32>(255.0)));
-  if (params.alpha_weight == 0.0) {
-    p.a = 255u;
-  }
-  return p;
-}
-
+/** Shared MIT DirectXTex BC7 rotation, endpoint quantization, block_package0..7, and step_index helpers.
+ * Consumes caller-declared `var<workgroup> shared_temp` containing `endPoint_low_quantized`,
+ * `endPoint_high_quantized`, `error` (color index), and `mode` (alpha index). */
+export const DIRECTXTEX_BC7_PACK_HELPERS_WGSL = /* wgsl */ `
 fn apply_rotation(v: vec4<u32>, rotation: u32) -> vec4<u32> {
   if (rotation == 1u) {
     return vec4<u32>(v.a, v.g, v.b, v.r);
@@ -234,11 +207,6 @@ fn apply_rotation(v: vec4<u32>, rotation: u32) -> vec4<u32> {
     return vec4<u32>(v.r, v.g, v.a, v.b);
   }
   return v;
-}
-
-fn compute_error(diff: vec4<u32>) -> u32 {
-  let rgb_err = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b;
-  return u32(f32(rgb_err) + params.alpha_weight * f32(diff.a * diff.a));
 }
 
 fn quantize_u4(color: vec4<u32>, prec: u32) -> vec4<u32> {
@@ -611,6 +579,50 @@ fn step_index(prec: u32, dot_val: i32, span_norm_sqr: i32) -> u32 {
   }
   return aStep[prec][63u];
 }
+`;
+
+export const DIRECTXTEX_BC7_WGSL = /* wgsl */ `
+${DIRECTXTEX_BC7_TABLES_WGSL}
+
+struct BufferShared {
+  pixel: vec4<u32>,
+  error: u32,
+  mode: u32,
+  part_id: u32,
+  index_selector: u32,
+  rotation: u32,
+  endPoint_low: vec4<u32>,
+  endPoint_high: vec4<u32>,
+  endPoint_low_quantized: vec4<u32>,
+  endPoint_high_quantized: vec4<u32>,
+};
+
+@group(0) @binding(0) var g_Input: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> g_InBuff: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> g_OutBuff: array<vec4<u32>>;
+@group(0) @binding(3) var<uniform> params: Bc7Params;
+
+var<workgroup> shared_temp: array<BufferShared, 64>;
+
+fn load_block_pixel(base_x: u32, base_y: u32, thread_in_block: u32) -> vec4<u32> {
+  let max_x = params.src_offset_x + params.width - 1u;
+  let max_y = params.src_offset_y + params.height - 1u;
+  let px = min(params.src_offset_x + base_x + (thread_in_block & 3u), max_x);
+  let py = min(params.src_offset_y + base_y + (thread_in_block >> 2u), max_y);
+  let raw = textureLoad(g_Input, vec2<i32>(i32(px), i32(py)), 0);
+  var p = vec4<u32>(clamp(round(raw * 255.0), vec4<f32>(0.0), vec4<f32>(255.0)));
+  if (params.alpha_weight == 0.0) {
+    p.a = 255u;
+  }
+  return p;
+}
+
+fn compute_error(diff: vec4<u32>) -> u32 {
+  let rgb_err = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b;
+  return u32(f32(rgb_err) + params.alpha_weight * f32(diff.a * diff.a));
+}
+
+${DIRECTXTEX_BC7_PACK_HELPERS_WGSL}
 
 // Pass 1: Evaluate modes 4, 5, 6 (1 subset per block). 4 blocks along X per 64-thread workgroup.
 // Dispatch: (ceil(num_block_x / 4), num_block_y, 1).

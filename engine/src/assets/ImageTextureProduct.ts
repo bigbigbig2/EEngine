@@ -26,7 +26,7 @@ export interface ImageTextureItem {
   readonly y: number;
   readonly width: number;
   readonly height: number;
-  readonly kind: "image" | "exact" | "bc-page";
+  readonly kind: "image" | "exact" | "bc-page" | "ntc-guided-bc";
   readonly codec: "avif" | "png" | "raw" | "zstd";
   readonly bytes: number;
   readonly decodedBytes: number;
@@ -281,6 +281,30 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
         if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
           throw new Error("Raw BC page byte count mismatch");
         }
+      } else if (item.kind === "ntc-guided-bc") {
+        // Card G.6b: RDO dual-gate TV-MicroNTC + u16 Guided-BC7 tile payload (never allowed on exact-r).
+        if (
+          !["raw", "zstd"].includes(item.codec) ||
+          item.width < 4 ||
+          item.height < 4 ||
+          item.mip > tailFirst ||
+          item.decodedBytes < 3760 ||
+          item.decodedBytes > IMAGE_TEXTURE_LIMITS.imageBytes
+        ) {
+          throw new Error("Virtual MicroNTC guided-BC item encoded/decoded domain mismatch");
+        }
+        if (item.mip < tailFirst) {
+          checkedImageInteger(item.x, 0, width - 1);
+          checkedImageInteger(item.y, 0, height - 1);
+          if (item.x % 128 || item.y % 128) {
+            throw new Error("Virtual MicroNTC guided-BC page must align to the 128-texel spatial grid");
+          }
+        } else if (item.x !== 0 || item.y !== 0) {
+          throw new Error("Virtual MicroNTC guided-BC tail page origin must be zero");
+        }
+        if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
+          throw new Error("Raw MicroNTC guided-BC page byte count mismatch");
+        }
       } else {
         if (
           item.kind !== "image" ||
@@ -371,11 +395,16 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
         }
         if (planeItemKind === null) {
           planeItemKind = item.kind;
-        } else if (item.kind !== planeItemKind) {
-          throw new Error("Virtual plane must not mix bc-page and super-tile image items");
+        } else if (
+          item.kind !== planeItemKind &&
+          !((item.kind === "bc-page" && planeItemKind === "ntc-guided-bc") ||
+            (item.kind === "ntc-guided-bc" && planeItemKind === "bc-page"))
+        ) {
+          throw new Error("Virtual plane must not mix bc-page/ntc-guided-bc and super-tile image items");
         }
       }
-      const cellStride = plane.target === "r8" || planeItemKind === "bc-page" ? 128 : 512;
+      const cellStride =
+        plane.target === "r8" || planeItemKind === "bc-page" || planeItemKind === "ntc-guided-bc" ? 128 : 512;
       for (let mip = 0; mip < directory.mipCount; mip++) {
         const items = domains.get(`${planeIndex}/${mip}`) ?? [];
         if (mip > tailFirst) {
@@ -453,7 +482,7 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
 const OEIM_MAGIC = 0x4d49454f;
 const OEIM_HEADER_BYTES = 16;
 const OEIM_ITEM_BYTES = 52;
-const KIND_NAMES = ["image", "exact", "bc-page"] as const;
+const KIND_NAMES = ["image", "exact", "bc-page", "ntc-guided-bc"] as const;
 const CODEC_NAMES = ["avif", "png", "raw", "zstd"] as const;
 
 function hexToBytes32(hex: string): Uint8Array {

@@ -48,7 +48,66 @@ interface SharedTableGroup {
   readonly count: number;
   readonly members: (Source | null)[];
   readonly pagesByOffset: (Page | null)[][];
+  /** True when all 3 planes belong to a material-exclusive 8-channel `ntc-guided-bc` asset (grouped LRU/admission). */
+  readonly groupedNtc: boolean;
   liveCount: number;
+}
+
+export interface VtTranscodeFrameBudget {
+  readonly maxSuperTiles: number;
+  readonly maxSuperTilePixels: number;
+  readonly maxPages: number;
+  readonly quietFrame: boolean;
+}
+
+/**
+ * Card G.6a: Quiet-frame EMA marginal VT transcode budget scheduler.
+ * Abolishes the legacy binary cliff (64-page cold-start spike vs 2-page-per-3-frame steady stall):
+ * - Always guarantees `>= 2` pages/frame forward progress (never stalls 67% of frames).
+ * - Scales smoothly up to `8` pages/frame on quiet legacy AVIF frames (or `24` pages/frame on
+ *   single-kernel `ntc-guided-bc`) while bounding cold bootstrap spikes (no 64-page 10 ms cliff).
+ * - Driven strictly by relative EMA headroom (`lastFrameMs <= 1.20 * emaFrameMs`), with zero fixed FPS ceiling.
+ */
+export function computeVtTranscodeFrameBudget(params: {
+  readonly maxRemainingPages: number;
+  readonly pendingDemand: number;
+  readonly residentCount: number;
+  readonly lastFrameMs: number;
+  readonly emaFrameMs: number;
+  readonly singleKernelNtc: boolean;
+  readonly amortizationOff: boolean;
+}): VtTranscodeFrameBudget {
+  const remaining = Math.max(0, Math.floor(params.maxRemainingPages));
+  if (remaining === 0 || params.pendingDemand <= 0) {
+    return { maxSuperTiles: 0, maxSuperTilePixels: 0, maxPages: 0, quietFrame: true };
+  }
+  const ema = Math.max(0.25, Number.isFinite(params.emaFrameMs) ? params.emaFrameMs : 8);
+  const last = Number.isFinite(params.lastFrameMs) && params.lastFrameMs > 0 ? params.lastFrameMs : ema;
+  const quietFrame = last <= ema * 1.2;
+  if (params.singleKernelNtc) {
+    // Single-kernel FusedMicroNtcGuidedBc7Bc5CS (~0.008..0.017 ms/page): 24 new pages converge in <= 2..4 frames.
+    const targetPages = params.amortizationOff ? 24 : quietFrame ? 12 : 6;
+    const maxPages = Math.min(remaining, Math.max(3, targetPages));
+    return {
+      maxSuperTiles: Math.ceil(maxPages / 3),
+      maxSuperTilePixels: maxPages * VT_TILE_SIZE * VT_TILE_SIZE,
+      maxPages,
+      quietFrame,
+    };
+  }
+  if (params.amortizationOff) {
+    // Bounded evaluation burst (16 pages / 4 super-tiles vs legacy 64-page 12 ms spike).
+    const maxPages = Math.min(remaining, 16);
+    return { maxSuperTiles: 4, maxSuperTilePixels: 1_200_000, maxPages, quietFrame };
+  }
+  const coldRamp = params.residentCount < 128;
+  // Quiet frames complete up to one full 512x512 Super-Tile (16 pages, avoiding split-bitmap re-uploads)
+  // without the legacy 64-page cold spike; busy frames guarantee >= 4 pages/frame progress (no 3-frame stall).
+  const basePages = quietFrame ? 16 : 4;
+  const maxPages = Math.min(remaining, Math.max(2, basePages));
+  const maxSuperTiles = quietFrame ? (coldRamp ? 2 : 1) : 1;
+  const maxSuperTilePixels = quietFrame ? (coldRamp ? 600_000 : 300_000) : 262_144;
+  return { maxSuperTiles, maxSuperTilePixels, maxPages, quietFrame };
 }
 interface Source {
   readonly source: ImageTextureSource;
@@ -314,15 +373,30 @@ export class VirtualTextureResidency {
   private readonly diagnosticDeviceEpoch: number;
   private mappingCandidate: { command: GPUCommandContext; generation: number } | null = null;
   private transcoder: ImageTextureTranscoder | null = null;
+  private emaFrameMs = 8;
+  private lastFrameDurationMs = 8;
+  private lastTranscodeTimestampMs = 0;
   private readonly linearPoolDemandHint = new Map<GPUTextureFormat, number>();
   private readonly poolDemandHint = new Map<GPUTextureFormat, { sources: number; totalPages: number }>();
+
+  /** Optional host-reported frame time sample feeding Card G.6a quiet-frame EMA marginal VT scheduling. */
+  recordFrameDurationMs(durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    const clamped = Math.min(250, Math.max(0.25, durationMs));
+    this.lastFrameDurationMs = clamped;
+    this.emaFrameMs = this.emaFrameMs * 0.9 + clamped * 0.1;
+  }
 
   constructor(
     private readonly graphics: GraphicsContext,
     settings?: Partial<VirtualTextureSettings>,
   ) {
     this.diagnosticDeviceEpoch = graphics.instrumentation.runtime.deviceEpoch;
-    this.settings = virtualTextureSettings(settings, graphics.device.limits);
+    this.settings = virtualTextureSettings(
+      settings,
+      graphics.device.limits,
+      graphics.vram_governor?.budgetBytes,
+    );
     const device = graphics.device;
     if (
       !device.features.has("texture-compression-bc") ||
@@ -489,12 +563,17 @@ export class VirtualTextureResidency {
     const allocation = this.allocator.allocate(tableCount);
     if (allocation.offset === INVALID_MESHLET_ALLOCATION)
       throw new RangeError("VT virtual page capacity exhausted");
+    const isGroupedNtc =
+      shared &&
+      sources.length === 3 &&
+      sources.every((s) => s.directory.items.some((it) => it.kind === "ntc-guided-bc"));
     const group: SharedTableGroup | null = shared
       ? {
           allocation,
           count: tableCount,
           members: new Array(sources.length).fill(null),
           pagesByOffset: Array.from({ length: tableCount }, () => new Array(sources.length).fill(null)),
+          groupedNtc: isGroupedNtc,
           liveCount: sources.length,
         }
       : null;
@@ -1171,14 +1250,28 @@ export class VirtualTextureResidency {
       bytes += layout.stagingBytes;
     }
     if (decodedOrder.length > 0 && this.transcoder) {
-      // Cold-start bootstrap uses full 12 Super-Tiles / 64 tiles per frame for fast AVIF convergence;
-      // steady-state runtime amortizes GPU BC7 transcode to 1 Super-Tile / 2 tiles every 3rd frame
-      // (40 tiles/s sustained) so 67% of moving frames pay 0.00 ms BC7 transcode without stalling streaming.
-      const inBootstrap = this.lastFrame < 90 || this.resident.size < 128 || captureAmortizationOff("vt.bc7-transcode-rate");
-      const allowSteadyTranscode = inBootstrap || this.lastFrame % 3 === 0;
-      const maxDecodedSuperTiles = !allowSteadyTranscode ? 0 : inBootstrap ? 12 : 1;
-      const maxDecodedSuperTilePixels = inBootstrap ? 3_600_000 : 262_144;
-      const maxDecodedPages = !allowSteadyTranscode ? 0 : Math.min(maxPages - selected.length, inBootstrap ? 64 : 2);
+      // Card G.6a: Quiet-frame EMA marginal scheduling replaces the legacy 64-page bootstrap spike
+      // and 2-page-per-3-frame steady stall (never drops to 0 pages/frame, zero fixed FPS ceiling).
+      const nowMs = performance.now();
+      if (this.lastTranscodeTimestampMs > 0) {
+        const dt = nowMs - this.lastTranscodeTimestampMs;
+        if (dt > 0.25 && dt < 250) {
+          this.recordFrameDurationMs(dt);
+        }
+      }
+      this.lastTranscodeTimestampMs = nowMs;
+      const budget = computeVtTranscodeFrameBudget({
+        maxRemainingPages: maxPages - selected.length,
+        pendingDemand: decodedOrder.length,
+        residentCount: this.resident.size,
+        lastFrameMs: this.lastFrameDurationMs,
+        emaFrameMs: this.emaFrameMs,
+        singleKernelNtc: false,
+        amortizationOff: captureAmortizationOff("vt.bc7-transcode-rate"),
+      });
+      const maxDecodedSuperTiles = budget.maxSuperTiles;
+      const maxDecodedSuperTilePixels = budget.maxSuperTilePixels;
+      const maxDecodedPages = budget.maxPages;
       let decodedTilesRecorded = 0;
       let superTilesRecorded = 0;
       let superTilePixelsRecorded = 0;

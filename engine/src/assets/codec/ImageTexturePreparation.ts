@@ -165,7 +165,7 @@ export function closeImageTextureResult(result: ImageTextureResult): void {
 }
 
 export function imageTaskPeak(item: ImageTextureItem): number {
-  if (item.kind === "bc-page" || item.kind === "exact") {
+  if (item.kind === "bc-page" || item.kind === "exact" || item.kind === "ntc-guided-bc") {
     return item.bytes * 2 + item.decodedBytes * 2;
   }
   // Encoded fetch + Blob ownership, decoder/backing + VideoFrame/Bitmap overlap + ready.
@@ -230,13 +230,15 @@ export async function prepareImageTextureTask(task: ImageTextureTask): Promise<I
     }
     const ioMs = performance.now() - started;
     const busy = performance.now();
-    if (item.kind === "exact" || item.kind === "bc-page") {
+    if (item.kind === "exact" || item.kind === "bc-page" || item.kind === "ntc-guided-bc") {
       const decoded = item.codec === "zstd" ? await decodeGeometryZstd(encoded, item.decodedBytes) : encoded;
       if (decoded.length !== item.decodedBytes) {
         throw new Error(
           item.kind === "bc-page"
             ? "BC page decoded length mismatch"
-            : "Exact plane decoded length mismatch"
+            : item.kind === "ntc-guided-bc"
+              ? "MicroNTC guided-BC page decoded length mismatch"
+              : "Exact plane decoded length mismatch"
         );
       }
       const bytes =

@@ -8,22 +8,8 @@
  * Dispatch: (1, ceil(blocksX / 4), ceil(blocksY / 4)).
  */
 
-const BETSY_BC4_BC5_COMMON = /* wgsl */ `
-struct Bc45Params {
-  src_offset_x: u32,
-  src_offset_y: u32,
-  width: u32,
-  height: u32,
-  blocks_x: u32,
-  blocks_y: u32,
-  dst_row_stride_u32: u32,
-  channel_index: u32,
-};
-
-@group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> dst_blocks: array<u32>;
-@group(0) @binding(2) var<uniform> params: Bc45Params;
-
+/** Shared MIT Godot Betsy / Fabian Giesen BC4 optimal 3-bit index & endpoint packer (atomic-free). */
+export const BETSY_BC4_PACK_HELPERS_WGSL = /* wgsl */ `
 fn betsy_pack_bc4_indices(
   src_pixel: vec4<f32>,
   min_val: f32,
@@ -81,6 +67,25 @@ fn betsy_pack_endpoints_unorm8(max_val: f32, min_val: f32) -> u32 {
   let lo = u32(clamp(round(min_val), 0.0, 255.0));
   return (hi & 255u) | ((lo & 255u) << 8u);
 }
+`;
+
+const BETSY_BC4_BC5_COMMON = /* wgsl */ `
+struct Bc45Params {
+  src_offset_x: u32,
+  src_offset_y: u32,
+  width: u32,
+  height: u32,
+  blocks_x: u32,
+  blocks_y: u32,
+  dst_row_stride_u32: u32,
+  channel_index: u32,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> dst_blocks: array<u32>;
+@group(0) @binding(2) var<uniform> params: Bc45Params;
+
+${BETSY_BC4_PACK_HELPERS_WGSL}
 `;
 
 export const BETSY_BC4_WGSL = /* wgsl */ `

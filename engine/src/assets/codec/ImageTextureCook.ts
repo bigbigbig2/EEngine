@@ -91,7 +91,7 @@ export interface ImageTextureCookSink {
     target: ImageTexturePlane["target"]
   ): Promise<{ codec: "raw" | "zstd"; bytes: Uint8Array }>;
   /** Persist content-addressed immutable bytes before the directory can be published. */
-  put(hash: string, bytes: Uint8Array, kind: "image" | "exact" | "bc-page"): Promise<string>;
+  put(hash: string, bytes: Uint8Array, kind: "image" | "exact" | "bc-page" | "ntc-guided-bc"): Promise<string>;
 }
 
 /** Cold-only canonical producer. The caller applies source ICC/orientation first; this function

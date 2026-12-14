@@ -16,8 +16,12 @@ import {
   DIRECTXTEX_BC7_WGSL,
   GPU_IMAGE_MIPS_FRAGMENT_WGSL,
   GPU_IMAGE_MIPS_WGSL,
-  GPU_IMAGE_RESTORE_WGSL
+  GPU_IMAGE_RESTORE_WGSL,
+  MICRO_NTC_MLP_BYTES,
+  MICRO_NTC_PARAMS_BYTES,
+  fusedMicroNtcGuidedBcWgsl
 } from "../shaders/gpu_bc_encoder/index.js";
+import type { MicroNtcTilePayload } from "../assets/codec/MicroNtcGuidedBc.js";
 
 import { PreparedComputePipeline, PreparedRenderPipeline } from "./PreparedPipeline.js";
 
@@ -54,6 +58,40 @@ export interface ImageEncodeRegion {
   readonly width: number;
   readonly height: number;
   readonly destination: ImageEncodeDestination;
+}
+
+export interface MicroNtcTileEncodeRequest {
+  readonly payload: MicroNtcTilePayload;
+  /** Physical atlas destination for Plane 0 (BC7 sRGB BaseColor). */
+  readonly destPlane0: ImageEncodeDestination;
+  /** Physical atlas destination for Plane 1 (BC5 Linear Normal XY). */
+  readonly destPlane1: ImageEncodeDestination;
+  /** Physical atlas destination for Plane 2 (BC7 Linear ORM). */
+  readonly destPlane2: ImageEncodeDestination;
+}
+
+/** Card G.6b: Bounded <= 2 MiB reusable ring buffer for single-kernel FusedMicroNtcGuidedBc7Bc5CS. */
+export const MICRO_NTC_RING_PARAMS_SLOTS = 16;
+export const MICRO_NTC_RING_PARAMS_STRIDE = 256;
+export const MICRO_NTC_RING_MLP_STRIDE = 3840; // 256-aligned >= 3,728 B
+export const MICRO_NTC_RING_INPUT_BYTES = 1024 * 1024; // 1.00 MiB
+export const MICRO_NTC_RING_OUTPUT_BYTES = 960 * 1024; // 960 KiB
+export const MICRO_NTC_RING_TOTAL_BYTES =
+  MICRO_NTC_RING_PARAMS_SLOTS * MICRO_NTC_RING_PARAMS_STRIDE +
+  MICRO_NTC_RING_PARAMS_SLOTS * MICRO_NTC_RING_MLP_STRIDE +
+  MICRO_NTC_RING_INPUT_BYTES +
+  MICRO_NTC_RING_OUTPUT_BYTES; // 2,048 KiB = 2.00 MiB exact <= 2 MiB cap
+
+interface MicroNtcRingState {
+  readonly pipeline: PreparedComputePipeline;
+  readonly layout: GPUBindGroupLayout;
+  readonly paramsBuffer: GPUBuffer;
+  readonly mlpBuffer: GPUBuffer;
+  readonly inputBuffer: GPUBuffer;
+  readonly outputBuffer: GPUBuffer;
+  readonly useF16: boolean;
+  prepared: boolean;
+  busy: boolean;
 }
 
 interface Level {
@@ -142,6 +180,8 @@ export class ImageTextureTranscoder {
   #mipDispatches = 0;
   #encodeDispatches = 0;
   #needsDrain = 0;
+  #microNtcRing: MicroNtcRingState | null = null;
+  #microNtcDispatches = 0;
 
   private constructor(
     device: GPUDevice,
@@ -1331,8 +1371,334 @@ export class ImageTextureTranscoder {
       records: this.#records,
       mipDispatches: this.#mipDispatches,
       encodeDispatches: this.#encodeDispatches,
-      needsDrain: this.#needsDrain
+      needsDrain: this.#needsDrain,
+      microNtcRingBytes: this.#microNtcRing ? MICRO_NTC_RING_TOTAL_BYTES : 0,
+      microNtcDispatches: this.#microNtcDispatches,
+      microNtcUseF16: this.#microNtcRing?.useF16 ?? false
     };
+  }
+
+  /**
+   * Card G.6b: Lazily prepares the single-kernel `FusedMicroNtcGuidedBc7Bc5CS` pipeline
+   * (`f16` when device supports `shader-f16`, else `f32`) and its `<= 2 MiB` ring buffer.
+   * Zero bytes allocated when uncalled.
+   */
+  async prepareMicroNtcGuidedBc(): Promise<void> {
+    if (this.#disposed) {
+      throw new Error("Image transcoder is disposed/device lost");
+    }
+    const ring = this.#ensureMicroNtcRing();
+    await ring.pipeline.prepare();
+    if (this.#disposed) {
+      throw new Error("MicroNTC pipeline preparation outlived its device/owner");
+    }
+    ring.prepared = true;
+  }
+
+  #ensureMicroNtcRing(): MicroNtcRingState {
+    if (this.#microNtcRing !== null) {
+      return this.#microNtcRing;
+    }
+    const useF16 = this.#device.features.has("shader-f16");
+    const layout = this.#device.createBindGroupLayout({
+      label: "FusedMicroNtcGuidedBc7Bc5CS layout",
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: MICRO_NTC_PARAMS_BYTES }
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: MICRO_NTC_MLP_BYTES }
+        },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const pipelineLayout = this.#device.createPipelineLayout({
+      label: "FusedMicroNtcGuidedBc7Bc5CS pipeline layout",
+      bindGroupLayouts: [layout]
+    });
+    const module = this.#device.createShaderModule({
+      label: `FusedMicroNtcGuidedBc7Bc5CS (${useF16 ? "f16" : "f32"})`,
+      code: fusedMicroNtcGuidedBcWgsl(useF16)
+    });
+    const pipeline = new PreparedComputePipeline(this.#device, {
+      label: `FusedMicroNtcGuidedBc7Bc5CS (${useF16 ? "f16" : "f32"})`,
+      layout: pipelineLayout,
+      compute: { module, entryPoint: "FusedMicroNtcGuidedBc7Bc5CS" }
+    });
+    const paramsBuffer = this.#device.createBuffer({
+      label: "ImageTranscoder/MicroNTC params ring",
+      size: MICRO_NTC_RING_PARAMS_SLOTS * MICRO_NTC_RING_PARAMS_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    const mlpBuffer = this.#device.createBuffer({
+      label: "ImageTranscoder/MicroNTC MLP uniform ring",
+      size: MICRO_NTC_RING_PARAMS_SLOTS * MICRO_NTC_RING_MLP_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    const inputBuffer = this.#device.createBuffer({
+      label: "ImageTranscoder/MicroNTC latent+guidance ring (1 MiB)",
+      size: MICRO_NTC_RING_INPUT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    const outputBuffer = this.#device.createBuffer({
+      label: "ImageTranscoder/MicroNTC BC7+BC5+BC7 output ring (960 KiB)",
+      size: MICRO_NTC_RING_OUTPUT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    this.#microNtcRing = {
+      pipeline,
+      layout,
+      paramsBuffer,
+      mlpBuffer,
+      inputBuffer,
+      outputBuffer,
+      useF16,
+      prepared: false,
+      busy: false
+    };
+    return this.#microNtcRing;
+  }
+
+  /**
+   * Card G.6b: Single-kernel fused transcode of 1..8 3-plane 8-channel `ntc-guided-bc` tiles
+   * (`<= 24` physical BC7/BC5/BC7 pages) directly into caller-owned physical atlas textures using
+   * the bounded `<= 2 MiB` ring buffer (0 intermediate RGBA8 textures, 1 compute pass + copies).
+   */
+  recordMicroNtcGuidedBc(
+    command: ImageRecordCommand,
+    requests: readonly MicroNtcTileEncodeRequest[]
+  ): "recorded" | "needs-drain" {
+    if (this.#disposed) {
+      throw new Error("Image transcoder is disposed/device lost");
+    }
+    if (requests.length === 0) {
+      return "recorded";
+    }
+    const ring = this.#ensureMicroNtcRing();
+    if (!ring.prepared || ring.busy) {
+      this.#needsDrain++;
+      return "needs-drain";
+    }
+    if (requests.length > MICRO_NTC_RING_PARAMS_SLOTS) {
+      throw new RangeError(`MicroNTC batch exceeds ring slot capacity (${MICRO_NTC_RING_PARAMS_SLOTS})`);
+    }
+    let inWordCursor = 0;
+    let outVec4Cursor = 0;
+    const plan: Array<{
+      readonly req: MicroNtcTileEncodeRequest;
+      readonly slot: number;
+      readonly blocksX: number;
+      readonly blocksY: number;
+      readonly rowStrideBytes: number;
+      readonly rowStrideVec4: number;
+      readonly p0ByteOff: number;
+      readonly p1ByteOff: number;
+      readonly p2ByteOff: number;
+      readonly ghiOff: number;
+      readonly l0Off: number;
+      readonly l1Off: number;
+      readonly g0Off: number;
+      readonly g2Off: number;
+    }> = [];
+
+    for (let s = 0; s < requests.length; s++) {
+      const req = requests[s]!;
+      const p = req.payload;
+      const blocksX = Math.ceil(p.width / 4);
+      const blocksY = Math.ceil(p.height / 4);
+      const rowStrideBytes = Math.ceil((blocksX * 16) / 256) * 256;
+      const rowStrideVec4 = rowStrideBytes / 16;
+      const planeVec4 = rowStrideVec4 * blocksY;
+      const needInputWords =
+        p.ghiWords.length + p.l0Words.length + p.l1Words.length + p.guideP0Words.length + p.guideP2Words.length;
+      if (
+        (inWordCursor + needInputWords) * 4 > MICRO_NTC_RING_INPUT_BYTES ||
+        (outVec4Cursor + planeVec4 * 3) * 16 > MICRO_NTC_RING_OUTPUT_BYTES
+      ) {
+        this.#needsDrain++;
+        return "needs-drain";
+      }
+      const ghiOff = inWordCursor;
+      inWordCursor += p.ghiWords.length;
+      const l0Off = inWordCursor;
+      inWordCursor += p.l0Words.length;
+      const l1Off = inWordCursor;
+      inWordCursor += p.l1Words.length;
+      const g0Off = inWordCursor;
+      inWordCursor += p.guideP0Words.length;
+      const g2Off = inWordCursor;
+      inWordCursor += p.guideP2Words.length;
+
+      const p0Vec4 = outVec4Cursor;
+      const p1Vec4 = p0Vec4 + planeVec4;
+      const p2Vec4 = p1Vec4 + planeVec4;
+      outVec4Cursor += planeVec4 * 3;
+      plan.push({
+        req,
+        slot: s,
+        blocksX,
+        blocksY,
+        rowStrideBytes,
+        rowStrideVec4,
+        p0ByteOff: p0Vec4 * 16,
+        p1ByteOff: p1Vec4 * 16,
+        p2ByteOff: p2Vec4 * 16,
+        ghiOff,
+        l0Off,
+        l1Off,
+        g0Off,
+        g2Off
+      });
+    }
+
+    ring.busy = true;
+    const release = () => {
+      ring.busy = false;
+      if (this.#disposed && this.#microNtcRing === ring) {
+        ring.paramsBuffer.destroy();
+        ring.mlpBuffer.destroy();
+        ring.inputBuffer.destroy();
+        ring.outputBuffer.destroy();
+        this.#microNtcRing = null;
+      }
+    };
+    command.observeSubmission({
+      submitted: (done) => {
+        void done.then(release, release);
+      },
+      aborted: release,
+      failed: release
+    });
+
+    const paramsScratch = new Uint32Array(16);
+    for (const entry of plan) {
+      const p = entry.req.payload;
+      paramsScratch.set([
+        p.width >>> 0,
+        p.height >>> 0,
+        entry.blocksX >>> 0,
+        entry.blocksY >>> 0,
+        entry.ghiOff >>> 0,
+        entry.l0Off >>> 0,
+        entry.l1Off >>> 0,
+        ((p.l0Width & 0xffff) | ((p.l0Height & 0xffff) << 16)) >>> 0,
+        ((p.l1Width & 0xffff) | ((p.l1Height & 0xffff) << 16)) >>> 0,
+        entry.g0Off >>> 0,
+        entry.g2Off >>> 0,
+        (entry.p0ByteOff >>> 4) >>> 0,
+        (entry.p1ByteOff >>> 4) >>> 0,
+        (entry.p2ByteOff >>> 4) >>> 0,
+        entry.rowStrideVec4 >>> 0,
+        ((p.p0HasAlpha ? 1 : 0) | (p.enablePbitRefit ? 2 : 0)) >>> 0
+      ]);
+      this.#device.queue.writeBuffer(
+        ring.paramsBuffer,
+        entry.slot * MICRO_NTC_RING_PARAMS_STRIDE,
+        paramsScratch
+      );
+      this.#device.queue.writeBuffer(
+        ring.mlpBuffer,
+        entry.slot * MICRO_NTC_RING_MLP_STRIDE,
+        p.mlpWords.buffer,
+        p.mlpWords.byteOffset,
+        p.mlpWords.byteLength
+      );
+      this.#device.queue.writeBuffer(
+        ring.inputBuffer,
+        entry.ghiOff * 4,
+        p.ghiWords.buffer,
+        p.ghiWords.byteOffset,
+        p.ghiWords.byteLength
+      );
+      this.#device.queue.writeBuffer(
+        ring.inputBuffer,
+        entry.l0Off * 4,
+        p.l0Words.buffer,
+        p.l0Words.byteOffset,
+        p.l0Words.byteLength
+      );
+      this.#device.queue.writeBuffer(
+        ring.inputBuffer,
+        entry.l1Off * 4,
+        p.l1Words.buffer,
+        p.l1Words.byteOffset,
+        p.l1Words.byteLength
+      );
+      this.#device.queue.writeBuffer(
+        ring.inputBuffer,
+        entry.g0Off * 4,
+        p.guideP0Words.buffer,
+        p.guideP0Words.byteOffset,
+        p.guideP0Words.byteLength
+      );
+      this.#device.queue.writeBuffer(
+        ring.inputBuffer,
+        entry.g2Off * 4,
+        p.guideP2Words.buffer,
+        p.guideP2Words.byteOffset,
+        p.guideP2Words.byteLength
+      );
+    }
+
+    const bindGroup = this.#device.createBindGroup({
+      label: "FusedMicroNtcGuidedBc7Bc5CS bindGroup",
+      layout: ring.layout,
+      entries: [
+        { binding: 0, resource: { buffer: ring.paramsBuffer, offset: 0, size: MICRO_NTC_PARAMS_BYTES } },
+        { binding: 1, resource: { buffer: ring.mlpBuffer, offset: 0, size: MICRO_NTC_MLP_BYTES } },
+        { binding: 2, resource: { buffer: ring.inputBuffer } },
+        { binding: 3, resource: { buffer: ring.outputBuffer } }
+      ]
+    });
+
+    const pass = beginNativeComputePass(command.gpu_encoder, 248, {
+      label: "ImageTranscoder/FusedMicroNtcGuidedBc7Bc5CS"
+    });
+    pass.setPipeline(ring.pipeline.requirePrepared());
+    for (const entry of plan) {
+      pass.setBindGroup(0, bindGroup, [
+        entry.slot * MICRO_NTC_RING_PARAMS_STRIDE,
+        entry.slot * MICRO_NTC_RING_MLP_STRIDE
+      ]);
+      pass.dispatchWorkgroups(Math.ceil(entry.blocksX / 4), entry.blocksY, 1);
+      this.#microNtcDispatches++;
+    }
+    pass.end();
+
+    for (const entry of plan) {
+      const p = entry.req.payload;
+      const copyW = entry.blocksX * 4;
+      const copyH = entry.blocksY * 4;
+      const copies: readonly [number, ImageEncodeDestination][] = [
+        [entry.p0ByteOff, entry.req.destPlane0],
+        [entry.p1ByteOff, entry.req.destPlane1],
+        [entry.p2ByteOff, entry.req.destPlane2]
+      ];
+      for (const [byteOff, dest] of copies) {
+        command.gpu_encoder.copyBufferToTexture(
+          {
+            buffer: ring.outputBuffer,
+            offset: byteOff,
+            bytesPerRow: entry.rowStrideBytes,
+            rowsPerImage: entry.blocksY
+          },
+          {
+            texture: dest.texture,
+            mipLevel: dest.mip,
+            origin: [dest.x, dest.y, dest.layer]
+          },
+          [copyW, copyH, 1]
+        );
+      }
+      void p;
+    }
+    this.#records += plan.length;
+    return "recorded";
   }
 
   dispose(): void {
@@ -1341,6 +1707,13 @@ export class ImageTextureTranscoder {
       if (!slot.busy) {
         this.#retire(slot);
       }
+    }
+    if (this.#microNtcRing !== null && !this.#microNtcRing.busy) {
+      this.#microNtcRing.paramsBuffer.destroy();
+      this.#microNtcRing.mlpBuffer.destroy();
+      this.#microNtcRing.inputBuffer.destroy();
+      this.#microNtcRing.outputBuffer.destroy();
+      this.#microNtcRing = null;
     }
   }
 }
