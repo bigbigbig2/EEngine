@@ -8,8 +8,11 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
+import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 import {
+  computeBeerLambertSigmaA,
   isMaterialWindAnimated,
+  materialOpticalMedium,
   type StandardMaterial,
   type TransparencyOrder
 } from "../material/StandardMaterial.js";
@@ -78,6 +81,7 @@ export interface NativeSceneMaterialSource {
   readonly textureBindingSetId: number;
   readonly graph: CompiledAppearanceGraph;
   readonly textureRefs: ReadonlyMap<Texture, number>;
+  readonly opacityMicromap?: SparseOpacityMicromapN3;
 }
 
 interface Snapshot {
@@ -1707,9 +1711,29 @@ export class GpuNativeMaterialScene {
       }
       const source = routedSources[index]!;
       if (this.materialProfiles[index]!.transparent) {
+        const mat = this.materialSources[index]!.material;
+        const medium = materialOpticalMedium(mat);
+        const hasVolumeAtten = Number.isFinite(medium.attenuationDistance) && medium.attenuationDistance > 0;
+        const thinThickness = Math.max(medium.thicknessFactor, 0.02);
+        const sigmaA: readonly [number, number, number] = hasVolumeAtten
+          ? medium.absorptionSigmaA
+          : computeBeerLambertSigmaA(
+              [
+                Math.max(0.02, Math.min(1, mat.diffuse_color.r)),
+                Math.max(0.02, Math.min(1, mat.diffuse_color.g)),
+                Math.max(0.02, Math.min(1, mat.diffuse_color.b))
+              ],
+              Math.max(thinThickness, 0.04)
+            );
+        const shadowOptics = Object.freeze({
+          sigmaA,
+          ior: medium.ior,
+          minSlabThicknessM: thinThickness
+        });
         if (bootstrap) {
           complete.push({
             ...source,
+            shadowOptics,
             skipBootstrapTransparent: true
           });
           continue;
@@ -1721,6 +1745,7 @@ export class GpuNativeMaterialScene {
         if (order === "oit") {
           complete.push({
             ...source,
+            shadowOptics,
             forward: {
               order: "oit",
               descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
@@ -1731,6 +1756,7 @@ export class GpuNativeMaterialScene {
                 layers: "shade",
                 clouds: this.clouds,
                 fog: this.fog,
+                sharedShadowVolume: this.physicalSun,
                 bankCount: this.geometryBankCount
               }),
               insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
@@ -1756,6 +1782,7 @@ export class GpuNativeMaterialScene {
         } else {
           complete.push({
             ...source,
+            shadowOptics,
             forward: {
               order: "separate",
               descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
@@ -1766,6 +1793,7 @@ export class GpuNativeMaterialScene {
                 layers: "separate",
                 clouds: this.clouds,
                 fog: this.fog,
+                sharedShadowVolume: this.physicalSun,
                 bankCount: this.geometryBankCount
               }),
               materialEntries: bindings[index]!.entries,
@@ -1863,9 +1891,13 @@ export class GpuNativeMaterialScene {
         );
       }
       variants.set(key, descriptor);
+      const matOmm = this.materialProfiles[index]!.masked
+        ? (this.materialSources[index]!.opacityMicromap ?? this.materialSources[index]!.material.opacity_micromap)
+        : undefined;
       complete.push({
         ...source,
-        ...descriptor
+        ...descriptor,
+        ...(matOmm !== undefined ? { opacityMicromap: matOmm } : {})
       });
     }
     this.descriptors = descriptors;

@@ -5,6 +5,7 @@ import {
 } from "../assets/SourceGeometry.js";
 import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
 import type { OctahedralImpostorHandle } from "../render/foliage/OctahedralImpostorAtlas.js";
+import type { SparseOpacityMicromapN3 } from "./SparseOpacityMicromap.js";
 
 let nextGeometryId = 0;
 
@@ -17,6 +18,8 @@ export class Geometry {
   name = "";
   /** Optional baked distant octahedral impostor shared by all meshes using this prototype. */
   impostor: OctahedralImpostorHandle | undefined;
+  /** Optional Card G.5 / H2 sparse-indexed N=3 SW-OMM for AlphaTested foliage shadow fast paths (`0 B` on opaque). */
+  opacityMicromap: SparseOpacityMicromapN3 | undefined;
   readonly #source: SourceGeometry;
   readonly #bounds: { readonly box: ReadonlyNumericView; readonly sphere: ReadonlyNumericView };
 

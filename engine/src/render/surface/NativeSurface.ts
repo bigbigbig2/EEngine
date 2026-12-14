@@ -11,6 +11,8 @@ import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -125,8 +127,8 @@ export interface NativeSurfaceFrame {
   readonly depthPyramid?: GPUTexture;
   /** Card H/M5 inline 32-bit VBAO parameters consumed by Pass 2B (0 B when AO is off). */
   readonly vbaoParams?: InlineVbaoParamsInput;
-  /** Optional sun BendSSS screen-space shadow mask consumed in Pass 2B. */
-  readonly bendSssMask?: GPUTexture;
+  /** Optional Card H2 SunShadowPass RGB transmittance mask (`rgba8unorm`) consumed in Pass 2B. */
+  readonly sunShadowMask?: GPUTexture;
   /** True when directional VSM sun shadows are active for this frame. */
   readonly hasActiveSunShadows?: boolean;
   /** Optional provider-owned pre-exposed HDR initialization image. Default is black. */
@@ -179,11 +181,12 @@ export interface NativeSurfaceFrame {
 export interface NativeSurfaceDeferredResolveInput {
   readonly lightingEntries?: readonly GPUBindGroupEntry[];
   readonly depthPyramid?: GPUTexture;
-  readonly bendSssMask?: GPUTexture;
+  readonly sunShadowMask?: GPUTexture;
   readonly hasActiveSunShadows?: boolean;
   readonly hasActiveLocalLightWork?: boolean;
   readonly hasActiveLocalShadows?: boolean;
   readonly hasActiveLocalContactShadows?: boolean;
+  readonly hasShadowedRectAreaLights?: boolean;
   readonly admittedLocalLightCount?: number;
   readonly lightRevision?: number;
   readonly lightTopologyRevision?: number;
@@ -192,6 +195,10 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly preExposure?: number;
   readonly temporalSeedView?: GPUBuffer;
   readonly temporalIdentity?: GPUTexture;
+  readonly temporalJitter?: readonly [number, number];
+  readonly previousDepth?: GPUTexture;
+  readonly shadowQuery?: GiSceneQuery | null;
+  readonly command?: GPUCommandContext;
   readonly reflectionResolved?: SssrResolvedProduct;
   readonly hasActiveGlobalIllumination?: boolean;
   readonly giOctFiltered?: GPUTexture;
@@ -314,7 +321,7 @@ export class NativeSurface {
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentVbaoParams: InlineVbaoParamsInput | undefined;
-  private currentBendSssMask: GPUTexture | undefined;
+  private currentSunShadowMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
   private currentHasActiveLocalContactShadows = true;
@@ -357,6 +364,10 @@ export class NativeSurface {
 
   get restirReservoirBytes(): number {
     return this.deferredLighting.restirReservoirBytes;
+  }
+
+  get megaLightsV2HistoryBytes(): number {
+    return this.deferredLighting.megaLightsV2HistoryBytes;
   }
   /** Split Unified MRT `RT2` (`rg32uint`, 8 B/px: mapped normal + flags/geom_oct8/frame_tag) for ContactAO & GI. */
   get preparedDeferredGbuf(): GPUTexture | undefined {
@@ -664,7 +675,6 @@ export class NativeSurface {
   async preparePipelines(
     background: boolean,
     publication?: GpuNativeMaterialPublication,
-    bendSss = false,
     sunShadows = true,
     deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
@@ -678,7 +688,7 @@ export class NativeSurface {
       jobs.push(this.prepareMicroVisAttrPipeline(defaultBanks, true));
     }
     if (publication) {
-      jobs.push(this.prepareDeferredPipelines(publication, bendSss, sunShadows, deferredDemand));
+      jobs.push(this.prepareDeferredPipelines(publication, sunShadows, deferredDemand));
     }
     await Promise.all(jobs);
   }
@@ -760,7 +770,6 @@ export class NativeSurface {
   }
   private async prepareDeferredPipelines(
     publication: GpuNativeMaterialPublication,
-    bendSss = false,
     sunShadows = true,
     deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
@@ -770,14 +779,30 @@ export class NativeSurface {
         this.deferredLighting.prepare(
           {
             ...profile,
-            sunShadows: profile.physicalSun && sunShadows,
-            bendSss: profile.physicalSun && bendSss
+            sunShadows: profile.physicalSun && sunShadows
           },
           deferredDemand
         )
       );
     }
     await Promise.all(jobs);
+  }
+
+  /** Read-only active surface uniform/G-Buffer handles consumed by Card H2 `SunShadowPass`. */
+  get activeSunShadowSurfaceInputs(): Readonly<{
+    settings: GPUBuffer;
+    shadingView: GPUBuffer;
+    rt2View: GPUTextureView | null;
+  }> | null {
+    const state = this.preparedState ?? this.state;
+    if (state === null) {
+      return null;
+    }
+    return {
+      settings: state.settings,
+      shadingView: state.shadingView,
+      rt2View: state.deferredGbuf?.rt2View ?? null
+    };
   }
 
   /**
@@ -787,14 +812,12 @@ export class NativeSurface {
    */
   async hotSwapLightingPasses(overrides: {
     readonly DeferredCtor?: typeof OpaqueDeferredLightingPass;
-    readonly bendSss?: boolean;
   }): Promise<{ readonly deferred: boolean }> {
     if (this.destroyed) {
       throw new Error("NativeSurface is destroyed");
     }
     const activeState = this.state ?? this.preparedState;
     const publication = activeState?.publication ?? null;
-    const bendSss = overrides.bendSss === true;
 
     let nextDeferred: OpaqueDeferredLightingPass | null = null;
 
@@ -806,17 +829,16 @@ export class NativeSurface {
         nextDeferred = new overrides.DeferredCtor(this.device, this.graphics?.resource_accounting);
         if (publication && publication.deferredLightingProfiles.length > 0) {
           for (const profile of publication.deferredLightingProfiles) {
-            jobs.push(nextDeferred.prepare({ ...profile, bendSss: profile.physicalSun && bendSss }));
+            jobs.push(nextDeferred.prepare(profile));
           }
         } else if (activeState?.deferredProfile) {
-          jobs.push(nextDeferred.prepare({ ...activeState.deferredProfile, bendSss: activeState.deferredProfile.physicalSun && bendSss }));
+          jobs.push(nextDeferred.prepare(activeState.deferredProfile));
         } else {
           jobs.push(
             nextDeferred.prepare({
               physicalSun: true,
               sunShadows: false,
               clouds: false,
-              bendSss,
               globalIllumination: false,
               localLights: true,
               localShadows: false,
@@ -1381,7 +1403,7 @@ export class NativeSurface {
       if (frame.hasDeferredExtended !== false) {
         await this.prepareClosureCompactPipeline();
       }
-      await this.prepareDeferredPipelines(frame.publication, frame.bendSssMask !== undefined, frame.hasActiveSunShadows ?? true);
+      await this.prepareDeferredPipelines(frame.publication, frame.hasActiveSunShadows ?? true);
       await this.tiles.prepare(this.executionFrame(frame));
       if (this.destroyed || epoch !== this.prepareEpoch) {
         throw new Error("NativeSurface prepare was superseded");
@@ -1528,7 +1550,7 @@ export class NativeSurface {
       this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentVbaoParams = frame.vbaoParams;
-      this.currentBendSssMask = frame.bendSssMask;
+      this.currentSunShadowMask = frame.sunShadowMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
       this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
       this.currentHasActiveLocalContactShadows = frame.hasActiveLocalContactShadows ?? true;
@@ -2666,7 +2688,7 @@ export class NativeSurface {
         deferredLocalDirect: state.deferredLocalDirect,
         depth: state.depth,
         depthPyramid: resolve?.depthPyramid ?? this.currentDepthPyramid,
-        bendSssMask: resolve?.bendSssMask ?? this.currentBendSssMask,
+        sunShadowMask: resolve?.sunShadowMask ?? this.currentSunShadowMask,
         hdr: state.hdr,
         reactive: state.reactive,
         lightingEntries,
@@ -2675,6 +2697,7 @@ export class NativeSurface {
         hasActiveLocalShadows: resolve?.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows,
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
+        hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
         admittedLocalLightCount: resolve?.admittedLocalLightCount,
         lightRevision: resolve?.lightRevision,
         lightTopologyRevision: resolve?.lightTopologyRevision,
@@ -2684,6 +2707,10 @@ export class NativeSurface {
         preExposureBuffer: state.preExposure,
         temporalSeedView: resolve?.temporalSeedView,
         temporalIdentity: resolve?.temporalIdentity,
+        temporalJitter: resolve?.temporalJitter,
+        previousDepth: resolve?.previousDepth,
+        shadowQuery: resolve?.shadowQuery,
+        command: resolve?.command,
         hasCoat: state.deferredGbuf.closurePool !== null && this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.closurePool !== null && this.currentHasDeferredTranslucency,
         hasAmbientFill: this.currentHasAmbientFill,

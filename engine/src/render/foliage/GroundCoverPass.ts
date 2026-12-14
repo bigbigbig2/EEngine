@@ -85,7 +85,7 @@ export interface GroundCoverShadeInputs {
   readonly physicalSun: boolean;
   readonly vsmFilter: VsmFilterMode | null;
   readonly wind?: GlobalWindBindings;
-  readonly bendSssTexture?: GPUTexture;
+  readonly sunShadowMaskTexture?: GPUTexture;
   readonly surfaceWeather?: boolean;
   readonly temporal?: {
     readonly seedTarget: GPUTexture;
@@ -247,7 +247,7 @@ export class GroundCoverPass {
     readonly physicalSun: boolean;
     readonly hasLights: boolean;
     readonly windEnabled: boolean;
-    readonly bendSss: boolean;
+    readonly sunShadowMask: boolean;
     readonly surfaceWeather: boolean;
     readonly hasMeshLayers?: boolean;
   }): Promise<void> {
@@ -260,7 +260,7 @@ export class GroundCoverPass {
       options.physicalSun,
       options.hasLights,
       options.windEnabled,
-      options.bendSss,
+      options.sunShadowMask,
       options.surfaceWeather
     );
     const jobs: Promise<void>[] = [];
@@ -274,7 +274,7 @@ export class GroundCoverPass {
         options.physicalSun,
         options.hasLights,
         options.windEnabled,
-        options.bendSss,
+        options.sunShadowMask,
         options.surfaceWeather
       );
       if (meshPre.ready) jobs.push(meshPre.ready);
@@ -704,10 +704,10 @@ export class GroundCoverPass {
     physicalSun: boolean,
     hasLights: boolean,
     windEnabled: boolean,
-    bendSss: boolean,
+    sunShadowMask: boolean,
     surfaceWeather: boolean
   ): ShadeVariant {
-    const key = `${vsmFilter ?? "none"}/${temporal}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}/${surfaceWeather}`;
+    const key = `${vsmFilter ?? "none"}/${temporal}/${physicalSun}/${hasLights}/${windEnabled}/${sunShadowMask}/${surfaceWeather}`;
     const existing = this.shadeVariants.get(key);
     if (existing) return existing;
 
@@ -721,7 +721,7 @@ export class GroundCoverPass {
       { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } }
     ];
-    if (bendSss) {
+    if (sunShadowMask) {
       g0Entries.push({
         binding: 8,
         visibility: GPUShaderStage.COMPUTE,
@@ -806,7 +806,7 @@ export class GroundCoverPass {
       physicalSun,
       hasLights,
       windEnabled,
-      bendSss,
+      sunShadowMask,
       surfaceWeather
     });
     const mod = this.device.createShaderModule({
@@ -1150,10 +1150,10 @@ export class GroundCoverPass {
     physicalSun: boolean,
     hasLights: boolean,
     windEnabled: boolean,
-    bendSss: boolean,
+    sunShadowMask: boolean,
     surfaceWeather: boolean
   ): MeshShadeVariant {
-    const key = `${vsmFilter ?? "none"}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}/${surfaceWeather}`;
+    const key = `${vsmFilter ?? "none"}/${physicalSun}/${hasLights}/${windEnabled}/${sunShadowMask}/${surfaceWeather}`;
     const existing = this.meshShadeVariants.get(key);
     if (existing) return existing;
 
@@ -1165,7 +1165,7 @@ export class GroundCoverPass {
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
     ];
-    if (bendSss) {
+    if (sunShadowMask) {
       g0Entries.push({
         binding: 6,
         visibility: GPUShaderStage.FRAGMENT,
@@ -1246,7 +1246,7 @@ export class GroundCoverPass {
         physicalSun,
         hasLights,
         windEnabled,
-        bendSss,
+        sunShadowMask,
         surfaceWeather
       })
     });
@@ -1750,19 +1750,19 @@ export class GroundCoverPass {
     const useVsm = inputs.vsmFilter !== null && inputs.physicalSun;
     const temporal = inputs.temporal !== undefined;
     const windEnabled = inputs.wind !== undefined;
-    const bendSss = inputs.bendSssTexture !== undefined;
+    const sunShadowMask = inputs.sunShadowMaskTexture !== undefined;
     const surfaceWeather =
       inputs.surfaceWeather === true &&
       inputs.lightingEntries.some((e) => e.binding === FOLIAGE_WEATHER_UNIFORM_BINDING);
 
     if (this.lastActiveBladeCount > 0 || (temporal && this.lastActiveMeshEntries.length > 0)) {
       const variant = this.getOrCreateShadeVariant(
-        useVsm ? inputs.vsmFilter : null,
+        useVsm && !sunShadowMask ? inputs.vsmFilter : null,
         temporal,
         inputs.physicalSun,
         inputs.hasLights,
         windEnabled,
-        bendSss,
+        sunShadowMask,
         surfaceWeather
       );
       if (variant.pipeline !== undefined) {
@@ -1777,8 +1777,8 @@ export class GroundCoverPass {
         { binding: 6, resource: { buffer: this.flatGroundUbo! } },
         { binding: 7, resource: inputs.depthTarget.createView({ aspect: "depth-only" }) }
       ];
-      if (bendSss && inputs.bendSssTexture) {
-        g0Entries.push({ binding: 8, resource: inputs.bendSssTexture.createView() });
+      if (sunShadowMask && inputs.sunShadowMaskTexture) {
+        g0Entries.push({ binding: 8, resource: inputs.sunShadowMaskTexture.createView() });
       }
       const g0 = this.device.createBindGroup({
         label: "GroundCover/shadeG0-bg",
@@ -1844,11 +1844,11 @@ export class GroundCoverPass {
 
     if (this.lastActiveMeshEntries.length > 0 && this.meshInstanceBuffer && this.meshIndirectBuffer) {
       const meshVariant = this.getOrCreateMeshShadeVariant(
-        useVsm ? inputs.vsmFilter : null,
+        useVsm && !sunShadowMask ? inputs.vsmFilter : null,
         inputs.physicalSun,
         inputs.hasLights,
         windEnabled,
-        bendSss,
+        sunShadowMask,
         surfaceWeather
       );
       if (meshVariant.pipeline === undefined) {
@@ -1862,8 +1862,8 @@ export class GroundCoverPass {
         { binding: 4, resource: this.linearSampler! },
         { binding: 5, resource: { buffer: this.flatGroundUbo! } }
       ];
-      if (bendSss && inputs.bendSssTexture) {
-        mg0Entries.push({ binding: 6, resource: inputs.bendSssTexture.createView() });
+      if (sunShadowMask && inputs.sunShadowMaskTexture) {
+        mg0Entries.push({ binding: 6, resource: inputs.sunShadowMaskTexture.createView() });
       }
       const mg0 = this.device.createBindGroup({
         label: "GroundCover/meshShadeG0-bg",

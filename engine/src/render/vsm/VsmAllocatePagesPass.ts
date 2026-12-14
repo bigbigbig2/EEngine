@@ -1,13 +1,19 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { VSM_MAX_CLIP_LEVELS, VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import {
+  VSM_DEFERRED_INVALIDATION_BUDGET,
+  VSM_HPB_WORDS_PER_CLIP,
+  VSM_MAX_CLIP_LEVELS,
+  VSM_RESIDENCY_CONSTANT_BYTES
+} from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { VSM_ALLOCATE_PAGES_WGSL } from "../../shaders/vsm/vsm_allocate_pages.js";
+import { VSM_CULL_AUX_BUILD_WGSL } from "../../shaders/vsm/vsm_cull_aux.js";
 import { VSM_DEMAND_SCAN_WGSL } from "../../shaders/vsm/vsm_demand_scan.js";
 import { VSM_ADMISSION_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import type { VsmAllocationFrame } from "./VsmResidency.js";
@@ -44,7 +50,11 @@ type Stage =
   | "prefix_misses"
   | "scatter_misses"
   | "allocate"
-  | "publish_dirty";
+  | "publish_dirty"
+  | "clear_hpb_and_header"
+  | "scatter_hpb_dirty"
+  | "reduce_hpb_mips"
+  | "dilate_smrt_receiver_mask";
 const STAGES: readonly Stage[] = [
   "histogram",
   "cutoff",
@@ -56,18 +66,27 @@ const STAGES: readonly Stage[] = [
   "prefix_misses",
   "scatter_misses",
   "allocate",
-  "publish_dirty"
+  "publish_dirty",
+  "clear_hpb_and_header",
+  "scatter_hpb_dirty",
+  "reduce_hpb_mips",
+  "dilate_smrt_receiver_mask"
 ];
+const CULL_AUX_CONSTANT_BYTES = (12 + VSM_MAX_CLIP_LEVELS * 4) * 4;
 
 /** Shared scan/residency constants ABI: three vec4u followed by sixteen clip vec4f. */
 export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayBuffer {
   const profile = input.resources.capabilities;
-  const sunSlots = input.resources.activeSunSlots;
+  const separated = Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic);
+  const activeSunSlots = input.resources.activeSunSlots;
+  const sunStaticSlots = typeof input.resources.sunStaticSlots === "function"
+    ? input.resources.sunStaticSlots(separated)
+    : activeSunSlots;
   const data = new ArrayBuffer(VSM_RESIDENCY_CONSTANT_BYTES);
   const revertDirtyPriority = captureAmortizationOff("revert.vsm-requested-dirty-priority")
     ? 0x80000000
     : 0;
-  const configuredBudget = input.frame.settings?.dirtyPageBudget ?? 64;
+  const configuredBudget = input.frame.settings?.dirtyPageBudget ?? VSM_DEFERRED_INVALIDATION_BUDGET;
   const adaptiveStaticBudget = resolveVsmCasterComplexityPageBudget(
     configuredBudget,
     input.frame.activeCasterCount ?? 0,
@@ -76,7 +95,7 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
   new Uint32Array(data).set([
     input.generation,
     profile.demandCapacity,
-    sunSlots,
+    sunStaticSlots,
     (profile.clipLevels | revertDirtyPriority) >>> 0,
     profile.virtualPagesPerAxis,
     profile.atlasPagesPerAxis,
@@ -86,9 +105,9 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     input.frame.namespace,
     profile.coarseReservedSlots,
     packVsmDirtyPageBudgets(
-      sunSlots,
+      sunStaticSlots,
       adaptiveStaticBudget,
-      Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic)
+      separated
     )
   ]);
   const floats = new Float32Array(data);
@@ -101,9 +120,43 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     input.frame.settings?.adaptiveDirtyPageBudget ?? true
   );
   new Uint32Array(data).set(
-    [maxTriIncidences >>> 0, VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE >>> 0, 0, 0],
+    [
+      maxTriIncidences >>> 0,
+      VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE >>> 0,
+      separated ? activeSunSlots >>> 0 : sunStaticSlots >>> 0,
+      0
+    ],
     budgetWordOffset
   );
+  return data;
+}
+
+function packVsmCullAuxConstants(input: VsmAllocatePagesInputs): ArrayBuffer {
+  const profile = input.resources.capabilities;
+  const layout = profile.cullAuxLayout;
+  const data = new ArrayBuffer(CULL_AUX_CONSTANT_BYTES);
+  const u32 = new Uint32Array(data);
+  const f32 = new Float32Array(data);
+  // Conservative SMRT search-envelope dilation in 8x4 sub-cells: rx=2 (16 texels), ry=1 (16 texels).
+  // Covers >= 16-texel SMRT oblique canopy ray envelope across page borders with 0 px clipping.
+  const smrtDilatePacked = (2 | (1 << 8)) >>> 0;
+  u32.set([
+    profile.clipLevels,
+    profile.virtualPagesPerAxis,
+    profile.virtualEntryCount,
+    profile.residentSlots,
+    layout.hpbOffsetWords,
+    layout.dilatedMaskOffsetWords,
+    layout.dilatedDepthOffsetWords,
+    layout.pageHzbOffsetWords,
+    input.generation >>> 0,
+    profile.atlasPagesPerAxis,
+    smrtDilatePacked,
+    0
+  ]);
+  for (let level = 0; level < profile.clipLevels; level++) {
+    f32.set(input.frame.clipOriginExtent[level]!, 12 + level * 4);
+  }
   return data;
 }
 
@@ -115,6 +168,7 @@ export class VsmAllocatePagesPass {
   }
 
   private readonly constants: GPUBuffer;
+  private readonly cullAuxConstants: GPUBuffer;
   private readonly pipelines = new Map<Stage, PreparedComputePipeline>();
   private readonly bindings = new WeakMap<VsmResources, Map<string, GPUBindGroup>>();
 
@@ -128,6 +182,12 @@ export class VsmAllocatePagesPass {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.accounting?.trackBuffer(this.constants, "VsmAllocatePagesPass", "resident");
+    this.cullAuxConstants = device.createBuffer({
+      label: "VSM/cull aux constants",
+      size: CULL_AUX_CONSTANT_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    this.accounting?.trackBuffer(this.cullAuxConstants, "VsmAllocatePagesPass", "resident");
     const scan = device.createShaderModule({
       label: "VSM/unique request prefix",
       code: VSM_DEMAND_SCAN_WGSL
@@ -140,18 +200,31 @@ export class VsmAllocatePagesPass {
       label: "VSM/screen-benefit admission",
       code: VSM_ADMISSION_WGSL
     });
+    const cullAux = device.createShaderModule({
+      label: "VSM/cull aux HPB and SMRT dilation",
+      code: VSM_CULL_AUX_BUILD_WGSL
+    });
     for (const entryPoint of STAGES) {
       const admissionStage = ["histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"].includes(
         entryPoint
       );
       const scanStage = ["prefix_misses", "scatter_misses"].includes(entryPoint);
+      const cullAuxStage = [
+        "clear_hpb_and_header",
+        "scatter_hpb_dirty",
+        "reduce_hpb_mips",
+        "dilate_smrt_receiver_mask"
+      ].includes(entryPoint);
       this.pipelines.set(
         entryPoint,
         new PreparedComputePipeline(device, {
           label: `VSM/${entryPoint}`,
           // Entry-specific layouts retain the portable eight-storage-buffer limit.
           layout: "auto",
-          compute: { module: admissionStage ? admission : scanStage ? scan : residency, entryPoint }
+          compute: {
+            module: cullAuxStage ? cullAux : admissionStage ? admission : scanStage ? scan : residency,
+            entryPoint
+          }
         })
       );
     }
@@ -168,7 +241,14 @@ export class VsmAllocatePagesPass {
     if (prior !== undefined) {
       return prior;
     }
-    const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: this.constants } }];
+    const isCullAuxStage =
+      stage === "clear_hpb_and_header" ||
+      stage === "scatter_hpb_dirty" ||
+      stage === "reduce_hpb_mips" ||
+      stage === "dilate_smrt_receiver_mask";
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: isCullAuxStage ? this.cullAuxConstants : this.constants } }
+    ];
     const bind = (binding: number, key: VsmBufferKey) => {
       const buffer = resources.getBuffer(key);
       if (buffer === null) {
@@ -176,7 +256,21 @@ export class VsmAllocatePagesPass {
       }
       entries.push({ binding, resource: { buffer } });
     };
-    if (["histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"].includes(stage)) {
+    if (isCullAuxStage) {
+      if (stage === "clear_hpb_and_header") {
+        bind(1, "allocation");
+        bind(3, "depthRange");
+        bind(4, "vsmCullAux");
+      } else if (stage === "scatter_hpb_dirty") {
+        bind(1, "allocation");
+        bind(4, "vsmCullAux");
+      } else if (stage === "reduce_hpb_mips") {
+        bind(4, "vsmCullAux");
+      } else {
+        bind(2, "receiverMinimumDepth");
+        bind(4, "vsmCullAux");
+      }
+    } else if (["histogram", "cutoff", "count_admitted", "prefix_admitted", "admit"].includes(stage)) {
       bind(4, "admissionStatistics");
       if (stage !== "cutoff") {
         bind(8, "demandWords");
@@ -270,7 +364,10 @@ export class VsmAllocatePagesPass {
       "descriptorMutations",
       "allocation",
       "overflowCounters",
-      "rasterStatus"
+      "rasterStatus",
+      "receiverMinimumDepth",
+      "depthRange",
+      "vsmCullAux"
     ];
     const handles = new Map<VsmBufferKey, ResourceId>();
     for (const key of keys) {
@@ -292,6 +389,13 @@ export class VsmAllocatePagesPass {
           packVsmResidencyConstants(data),
           0,
           VSM_RESIDENCY_CONSTANT_BYTES
+        );
+        command.writeBuffer(
+          this.cullAuxConstants,
+          0,
+          packVsmCullAuxConstants(data),
+          0,
+          CULL_AUX_CONSTANT_BYTES
         );
         const reuseAdmission = owner.reusesDemand(command);
         if (!reuseAdmission) command.clearBuffer(owner.getBuffer("admissionStatistics")!);
@@ -324,6 +428,13 @@ export class VsmAllocatePagesPass {
         encode("scatter_misses", 1, VSM_RESIDENCY_INDIRECT.requests);
         encode("allocate", 1, VSM_RESIDENCY_INDIRECT.misses);
         encode("publish_dirty");
+        // Card H2 (VSM 2.0): build 6-level 2-bit HPB + cross-page SMRT-dilated 8x4 ReceiverMask inside pass 198.
+        const cap = owner.capabilities;
+        const hpbWords = cap.clipLevels * VSM_HPB_WORDS_PER_CLIP;
+        encode("clear_hpb_and_header", Math.max(1, Math.ceil(hpbWords / 64)));
+        encode("scatter_hpb_dirty", 1, VSM_RESIDENCY_INDIRECT.dirtyCommit);
+        encode("reduce_hpb_mips", Math.max(1, cap.clipLevels));
+        encode("dilate_smrt_receiver_mask", Math.max(1, Math.ceil(cap.virtualEntryCount / 64)));
         pass.end();
       }
     );
@@ -331,7 +442,7 @@ export class VsmAllocatePagesPass {
     produce.read(input.priority);
     const published = new Map<VsmBufferKey, ResourceId>();
     for (const [key, handle] of handles) {
-      if (key === "rasterStatus") {
+      if (key === "rasterStatus" || key === "receiverMinimumDepth" || key === "depthRange") {
         produce.read(handle);
       } else {
         published.set(key, produce.write(handle));
@@ -354,5 +465,7 @@ export class VsmAllocatePagesPass {
   destroy(): void {
     this.accounting?.destroyedPhysical(this.constants);
     this.constants.destroy();
+    this.accounting?.destroyedPhysical(this.cullAuxConstants);
+    this.cullAuxConstants.destroy();
   }
 }

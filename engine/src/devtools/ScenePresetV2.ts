@@ -25,7 +25,7 @@ import type { AmbientOcclusionSettings } from "../render/ao/AmbientOcclusionSett
 import type { ScreenSpaceReflectionsSettings } from "../render/reflections/ScreenSpaceReflectionsSettings.js";
 import type { GlobalIlluminationSettings } from "../render/gi/GlobalIlluminationSettings.js";
 import type { ExposureSettings } from "../render/temporal/ExposureSettings.js";
-import type { BendContactShadowSettings } from "../render/lighting/BendScreenSpaceShadowsPass.js";
+import type { ContactShadowSettings } from "../render/lighting/SunShadowPass.js";
 import type { Mesh } from "../scene/Mesh.js";
 
 export type Vec3Tuple = readonly [number, number, number];
@@ -128,7 +128,7 @@ export interface ScenePresetV2 {
     readonly ao?: Partial<AmbientOcclusionSettings>;
     readonly sssr?: Partial<ScreenSpaceReflectionsSettings>;
     readonly gi?: Partial<GlobalIlluminationSettings>;
-    readonly contactShadows?: Partial<BendContactShadowSettings>;
+    readonly contactShadows?: Partial<ContactShadowSettings>;
     readonly lights?: readonly LightPresetV2[];
   };
   readonly exposure?: Partial<ExposureSettings>;

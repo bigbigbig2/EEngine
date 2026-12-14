@@ -1061,6 +1061,63 @@ export class GiSceneQuery extends GiGpuOwner {
     this.shadowPipelines ??= await compileShadowPipelines(this.device);
   }
 
+  /** Returns whether the compact 36 B/tri CWBVH-8 triangle cache is ready for inline shadow rays. */
+  get shadowInlineReady(): boolean {
+    return this.triangleCache !== null && this.triangleOrig !== null;
+  }
+
+  private shadowOmmWords: GPUBuffer | null = null;
+  private shadowOpticsBuffer: GPUBuffer | null = null;
+  private shadowHasTransparentCasters = false;
+
+  /** Registers optional scene-level sparse N=3 SW-OMM words & transparent optics for inline shadow queries. */
+  setShadowResources(options: {
+    readonly ommWords?: GPUBuffer | null;
+    readonly optics?: GPUBuffer | null;
+    readonly hasTransparentCasters?: boolean;
+  }): void {
+    this.shadowOmmWords = options.ommWords ?? null;
+    this.shadowOpticsBuffer = options.optics ?? null;
+    this.shadowHasTransparentCasters = options.hasTransparentCasters === true;
+  }
+
+  get hasTransparentShadowCasters(): boolean {
+    return this.shadowHasTransparentCasters;
+  }
+
+  /**
+   * Ensures TLAS is up to date and creates the shared 11-binding `@group(1)` inline CWBVH-8 shadow
+   * bind group consumed by Card H2 (`SunShadowPass`, `MegaLights`, `SharedShadowVolume`).
+   */
+  encodeInlineShadowGroup(
+    command: GPUCommandContext,
+    layout: GPUBindGroupLayout,
+    override?: { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer }
+  ): GPUBindGroup | null {
+    if (this.triangleCache === null || this.triangleOrig === null) {
+      return null;
+    }
+    this.observe(command);
+    this.ensureTopLevelBuilt(command);
+    return this.device.createBindGroup({
+      label: "GI Merged-CWBVH-8 inline shadow group",
+      layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.cwbvh8Nodes } },
+        { binding: 1, resource: { buffer: this.cwbvh8Leaves } },
+        { binding: 2, resource: { buffer: this.triangleCache } },
+        { binding: 3, resource: { buffer: this.instanceCwbvh } },
+        { binding: 4, resource: { buffer: this.source.sourceSnapshot } },
+        { binding: 5, resource: { buffer: this.source.records } },
+        { binding: 6, resource: { buffer: this.top } },
+        { binding: 7, resource: { buffer: override?.ommWords ?? this.shadowOmmWords ?? this.empty } },
+        { binding: 8, resource: { buffer: override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics } },
+        { binding: 9, resource: { buffer: this.limits } },
+        { binding: 10, resource: { buffer: this.triangleOrig } }
+      ]
+    });
+  }
+
   encodeShadow(
     command: GPUCommandContext,
     rays: GPUBuffer,

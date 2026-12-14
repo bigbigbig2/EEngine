@@ -1,22 +1,23 @@
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import { VSM_DEFERRED_INVALIDATION_BUDGET } from "../../gpu/GpuVsmProjectionAbi.js";
 
 /**
  * Single-source CPU + WGSL contract for VSM foliage WPO Disable Distance and
- * static/dynamic page caching separation.
+ * single-pool paired static/dynamic page caching separation (VSM 2.0 / Card H2).
  *
  * Local invalidation structure informed by Sunset-Flock/Timberdoodle
  * (Apache-2.0, commit 4ab9446c07ccaa97a03e6f719275fe98d362be25:
  * invalidate_pages.hlsl, allocate_pages.hlsl, cull_and_draw_directional_pages.hlsl),
- * extended for WebGPU Native with dual-layer static/dynamic page caching and
- * UE 5.3+ style WPO Disable Distance cutoff.
+ * extended for WebGPU Native with single-pool paired composite_slot caching,
+ * DeferredInvalidationBudget <= 48 pages/frame, and UE 5.3+ style WPO Disable Distance cutoff.
  */
 
 export const VSM_WPO_DEFAULT_DISABLE_DISTANCE = 35;
 export const VSM_WPO_MAX_DISABLE_DISTANCE = 512;
 export const VSM_WPO_FADE_RATIO = 0.2;
 export const VSM_WPO_ORIGIN_DEADZONE_METERS = 1.0;
-/** Dynamic-only pages skip 100% of static geometry; allow up to 256/frame so near swaying shadows stay crisp in fine mips. */
-export const VSM_WPO_SEPARATED_DIRTY_BUDGET = 256;
+/** Card H2 (VSM 2.0): DeferredInvalidationBudget soft cap (48 pages/frame) bounds single-frame P99/Max tail. */
+export const VSM_WPO_SEPARATED_DIRTY_BUDGET = VSM_DEFERRED_INVALIDATION_BUDGET;
 /** Physical Roofline page-caster work ceiling (64 pages x 4,096 casters = 262,144 units) keeping single-frame VSM bursts bounded on 15k..2M+ forests. */
 export const VSM_MAX_PAGE_CASTER_WORK_UNITS = 262_144;
 export const VSM_MIN_ADAPTIVE_DIRTY_PAGE_BUDGET = 8;

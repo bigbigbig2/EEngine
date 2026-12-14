@@ -935,7 +935,7 @@ export function groundCoverShadeWgsl(options: {
   readonly physicalSun: boolean;
   readonly hasLights: boolean;
   readonly windEnabled: boolean;
-  readonly bendSss: boolean;
+  readonly sunShadowMask: boolean;
   readonly surfaceWeather?: boolean;
 }): string {
   const useVsm = options.vsmFilter !== null;
@@ -943,7 +943,7 @@ export function groundCoverShadeWgsl(options: {
   const useSun = options.physicalSun;
   const useLights = options.hasLights;
   const useWind = options.windEnabled;
-  const useBend = options.bendSss;
+  const useSunMask = options.sunShadowMask;
   const useWeather = options.surfaceWeather === true;
 
   const lightingCore = useLights
@@ -977,7 +977,7 @@ ${useWind ? foliageWindConsumerWgsl(3, 0, 1, 2) : ""}
 @group(0) @binding(5) var surface_albedo_sampler: sampler;
 @group(0) @binding(6) var<uniform> flat_ground_b: vec4f;
 @group(0) @binding(7) var gc_depth: texture_depth_2d;
-${useBend ? `@group(0) @binding(8) var bend_sss_tex: texture_2d<f32>;` : ""}
+${useSunMask ? `@group(0) @binding(8) var sun_shadow_mask: texture_2d<f32>;` : ""}
 
 // Group 1: Shared Physical Lighting / VSM / IBL (<= 2 storage buffers -> total <= 4 <= 8)
 ${useLights ? `@group(1) @binding(0) var<storage, read> node: array<u32>;` : ""}
@@ -1152,7 +1152,14 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   var roughness = select(mix(spec_aa_r, 0.88, 0.55), spec_aa_r, is_front);
   var spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
-  let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
+  ${
+    useSunMask
+      ? `let gc_shadow_sample = textureLoad(sun_shadow_mask, pixel_i, 0);
+  let sun_shadow_rgb = select(gc_shadow_sample.rgb, vec3f(1.0), gc_shadow_sample.a > 0.5);
+  let sun_shadow_vis = max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b));`
+      : `let sun_shadow_rgb = vec3f(1.0);
+  let sun_shadow_vis = 1.0;`
+  }
 
   // Blades thin naturally toward tips -> stronger backlit Filament SSS glow near upper blade
   let tip_thin = mix(0.35, 1.0, t);
@@ -1219,8 +1226,9 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
       let dinc = get_directional_light_info(dsource);
       let response = prepare_direct_physical(dinc.direction, geom, mat);
       if (direct_physical_can_contribute(response)) {
-        let vis = select(1.0, bend_shadow, first_dir);
-        apply_direct_physical_visible(dinc.color, vis, response, &reflected);
+        let vis = select(1.0, sun_shadow_vis, first_dir);
+        let dir_col = select(dinc.color, dinc.color * select(vec3f(1.0), sun_shadow_rgb / max(sun_shadow_vis, 1.0e-4), sun_shadow_vis > 1.0e-4), first_dir);
+        apply_direct_physical_visible(dir_col, vis, response, &reflected);
       }
       first_dir = false;
     }
@@ -1233,22 +1241,22 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
     let sun_dir = normalize(native_physical_sun.sun_direction_world);
     let response = prepare_direct_physical(sun_dir, geom, mat);
     if (direct_physical_can_contribute(response)) {
-      let sun_irr = atmosphere_sun_irradiance(p_world, native_physical_sun, solar_transmittance, solar_sampler);
-      var sun_vis = bend_shadow;
+      var sun_irr = atmosphere_sun_irradiance(p_world, native_physical_sun, solar_transmittance, solar_sampler);
+      var sun_vis = sun_shadow_vis;
       ${
-        useVsm
-          ? `if (bend_shadow > 0.01) {
+        useSunMask
+          ? `sun_irr *= select(vec3f(1.0), sun_shadow_rgb / max(sun_shadow_vis, 1.0e-4), sun_shadow_vis > 1.0e-4);`
+          : useVsm
+            ? `{
         var inc: GpuPrimitiveTypeTable;
         inc.direction = sun_dir;
         inc.color = vec3f(1.0);
         inc.radius = 0.0;
         inc.distance = 0.0;
-        // Ground-aligned bias prevents thin vertical blades from self-acne against terrain VSM pages
         let shadow_pos = p_world + ev_curr.ground_normal * 0.04;
-        let vsm_vis = vsm_sample_directional(shadow_pos, ev_curr.ground_normal, inc, id.xy);
-        sun_vis = min(vsm_vis, bend_shadow);
+        sun_vis = vsm_sample_directional(shadow_pos, ev_curr.ground_normal, inc, id.xy);
       }`
-          : ""
+            : ""
       }
       apply_direct_physical_visible(sun_irr, sun_vis, response, &reflected);
     }
@@ -1449,14 +1457,14 @@ export function groundCoverMeshShadeWgsl(options: {
   readonly physicalSun: boolean;
   readonly hasLights: boolean;
   readonly windEnabled: boolean;
-  readonly bendSss: boolean;
+  readonly sunShadowMask: boolean;
   readonly surfaceWeather?: boolean;
 }): string {
   const useVsm = options.vsmFilter !== null;
   const useSun = options.physicalSun;
   const useLights = options.hasLights;
   const useWind = options.windEnabled;
-  const useBend = options.bendSss;
+  const useSunMask = options.sunShadowMask;
   const useWeather = options.surfaceWeather === true;
 
   const lightingCore = useLights
@@ -1488,7 +1496,7 @@ ${useWind ? foliageWindConsumerWgsl(3, 0, 1, 2) : ""}
 @group(0) @binding(3) var surface_albedo_tex: texture_2d<f32>;
 @group(0) @binding(4) var surface_albedo_sampler: sampler;
 @group(0) @binding(5) var<uniform> flat_ground_b: vec4f;
-${useBend ? `@group(0) @binding(6) var bend_sss_tex: texture_2d<f32>;` : ""}
+${useSunMask ? `@group(0) @binding(6) var sun_shadow_mask: texture_2d<f32>;` : ""}
 
 // Group 1: Shared Physical Lighting / VSM / IBL (identical binding slots to blade shade)
 ${useLights ? `@group(1) @binding(0) var<storage, read> node: array<u32>;` : ""}
@@ -1653,7 +1661,14 @@ fn fs_ground_cover_mesh_shade(
 
   let pixel_i = vec2i(in.clip_pos.xy);
   let pixel_u = vec2u(in.clip_pos.xy);
-  let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
+  ${
+    useSunMask
+      ? `let gc_shadow_sample = textureLoad(sun_shadow_mask, pixel_i, 0);
+  let sun_shadow_rgb = select(gc_shadow_sample.rgb, vec3f(1.0), gc_shadow_sample.a > 0.5);
+  let sun_shadow_vis = max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b));`
+      : `let sun_shadow_rgb = vec3f(1.0);
+  let sun_shadow_vis = 1.0;`
+  }
 
   var trans_weight = saturate(layer.subsurface_color_weight.w * mix(0.45, 1.0, y_norm));
   ${
@@ -1718,8 +1733,9 @@ fn fs_ground_cover_mesh_shade(
       let dinc = get_directional_light_info(dsource);
       let response = prepare_direct_physical(dinc.direction, geom, mat);
       if (direct_physical_can_contribute(response)) {
-        let vis = select(1.0, bend_shadow, first_dir);
-        apply_direct_physical_visible(dinc.color, vis, response, &reflected);
+        let vis = select(1.0, sun_shadow_vis, first_dir);
+        let dir_col = select(dinc.color, dinc.color * select(vec3f(1.0), sun_shadow_rgb / max(sun_shadow_vis, 1.0e-4), sun_shadow_vis > 1.0e-4), first_dir);
+        apply_direct_physical_visible(dir_col, vis, response, &reflected);
       }
       first_dir = false;
     }
@@ -1732,21 +1748,22 @@ fn fs_ground_cover_mesh_shade(
     let sun_dir = normalize(native_physical_sun.sun_direction_world);
     let response = prepare_direct_physical(sun_dir, geom, mat);
     if (direct_physical_can_contribute(response)) {
-      let sun_irr = atmosphere_sun_irradiance(p_world, native_physical_sun, solar_transmittance, solar_sampler);
-      var sun_vis = bend_shadow;
+      var sun_irr = atmosphere_sun_irradiance(p_world, native_physical_sun, solar_transmittance, solar_sampler);
+      var sun_vis = sun_shadow_vis;
       ${
-        useVsm
-          ? `if (bend_shadow > 0.01) {
+        useSunMask
+          ? `sun_irr *= select(vec3f(1.0), sun_shadow_rgb / max(sun_shadow_vis, 1.0e-4), sun_shadow_vis > 1.0e-4);`
+          : useVsm
+            ? `{
         var inc: GpuPrimitiveTypeTable;
         inc.direction = sun_dir;
         inc.color = vec3f(1.0);
         inc.radius = 0.0;
         inc.distance = 0.0;
         let shadow_pos = p_world + ground_n * 0.04;
-        let vsm_vis = vsm_sample_directional(shadow_pos, ground_n, inc, pixel_u);
-        sun_vis = min(vsm_vis, bend_shadow);
+        sun_vis = vsm_sample_directional(shadow_pos, ground_n, inc, pixel_u);
       }`
-          : ""
+            : ""
       }
       apply_direct_physical_visible(sun_irr, sun_vis, response, &reflected);
     }

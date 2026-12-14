@@ -9,7 +9,15 @@ import {
   vsmEntriesPerClipLevel,
   vsmScanBytes
 } from "./VsmPageState.js";
-import { VSM_BORDER, VSM_MAX_CLIP_LEVELS, VSM_PAGE_SIZE, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import {
+  computeVsmCullAuxLayout,
+  VSM_BORDER,
+  VSM_DYNAMIC_COMPOSITE_POOL_SLOTS,
+  VSM_MAX_CLIP_LEVELS,
+  VSM_PAGE_SIZE,
+  VSM_PROJECTION_CONSTANT_BYTES,
+  type VsmCullAuxLayout
+} from "../../gpu/GpuVsmProjectionAbi.js";
 import { localVsmSlotQuota } from "../../gpu/GpuLocalVsmAbi.js";
 
 export { VSM_BORDER, VSM_PAGE_SIZE } from "../../gpu/GpuVsmProjectionAbi.js";
@@ -25,9 +33,13 @@ export interface VsmCapabilities {
   readonly pageSize: number;
   readonly border: number;
   readonly atlasDimension: number;
+  readonly atlasWidth: number;
+  readonly atlasHeight: number;
   readonly atlasPagesPerAxis: number;
+  readonly atlasPagesY: number;
   readonly residentSlots: number;
   readonly localReservedSlots: number;
+  readonly dynamicCompositeReservedSlots: number;
   readonly sunSlotsWhenLocalActive: number;
   readonly demandCapacity: number;
   readonly pageTableBytes: number;
@@ -40,6 +52,7 @@ export interface VsmCapabilities {
   readonly slotCandidatesBytes: number;
   readonly coarseReservedSlots: number;
   readonly allocationBytes: number;
+  readonly cullAuxLayout: VsmCullAuxLayout;
   readonly limits: Readonly<{
     maxTextureDimension2D: number;
     maxStorageBufferBindingSize: number;
@@ -55,8 +68,9 @@ export interface VsmCapabilities {
 
 export const VSM_VIRTUAL_PAGES_PER_AXIS = 64;
 export interface VsmResourceBudget {
-  /** Maximum atlas allocation, in MiB. 256 explicitly opts into the 8192 atlas. */
-  readonly atlasMiB?: 16 | 64 | 256;
+  /** Maximum atlas allocation, in MiB. 64 (4096^2) is the default borderless single pool;
+   * 32 (4096x2048) is the 4 GiB GpuVramGovernor emergency mode; 256 explicitly opts into 8192^2. */
+  readonly atlasMiB?: 16 | 32 | 64 | 256;
   /** Nine converted clips match the old nominal far extent; default ten also
    * covers its forward-offset/snapping fringe. Larger ranges are explicit. */
   readonly clipLevels?: number;
@@ -85,12 +99,19 @@ function makeCapabilities(
   profile: VsmProfile,
   reason: string,
   clipLevels: number,
-  atlasDimension: number
+  atlasWidth: number,
+  atlasHeight = atlasWidth
 ): VsmCapabilities {
-  const atlasPagesPerAxis = Math.floor(atlasDimension / (VSM_PAGE_SIZE + VSM_BORDER * 2));
-  const residentSlots = atlasPagesPerAxis * atlasPagesPerAxis;
+  const pitch = VSM_PAGE_SIZE + VSM_BORDER * 2;
+  const atlasPagesPerAxis = Math.floor(atlasWidth / pitch);
+  const atlasPagesY = Math.floor(atlasHeight / pitch);
+  const residentSlots = atlasPagesPerAxis * atlasPagesY;
   const localReservedSlots = localVsmSlotQuota(residentSlots);
   const sunSlotsWhenLocalActive = Math.max(0, residentSlots - localReservedSlots);
+  const dynamicCompositeReservedSlots =
+    sunSlotsWhenLocalActive >= VSM_DYNAMIC_COMPOSITE_POOL_SLOTS * 2
+      ? VSM_DYNAMIC_COMPOSITE_POOL_SLOTS
+      : Math.floor(sunSlotsWhenLocalActive / 8);
   const virtualEntryCount = clipLevels * vsmEntriesPerClipLevel(VSM_VIRTUAL_PAGES_PER_AXIS);
   const pageTableBytes = virtualEntryCount * VSM_PAGE_ENTRY_WORDS * 4;
   const metaTableBytes = Math.max(256, residentSlots * 32);
@@ -105,6 +126,7 @@ function makeCapabilities(
   const slotCandidatesBytes = Math.max(256, residentSlots * 8 + 16);
   const coarseReservedSlots = clipLevels * (VSM_VIRTUAL_PAGES_PER_AXIS / 32 + 1) ** 2;
   const allocationBytes = Math.max(256, residentSlots * VSM_PAGE_WORK_WORDS * 4 + VSM_PAGE_WORK_HEADER_BYTES);
+  const cullAuxLayout = computeVsmCullAuxLayout(clipLevels, virtualEntryCount, residentSlots);
   return Object.freeze({
     profile,
     reason,
@@ -113,10 +135,14 @@ function makeCapabilities(
     virtualEntryCount,
     pageSize: VSM_PAGE_SIZE,
     border: VSM_BORDER,
-    atlasDimension,
+    atlasDimension: atlasWidth,
+    atlasWidth,
+    atlasHeight,
     atlasPagesPerAxis,
+    atlasPagesY,
     residentSlots,
     localReservedSlots,
+    dynamicCompositeReservedSlots,
     sunSlotsWhenLocalActive,
     demandCapacity,
     pageTableBytes,
@@ -129,6 +155,7 @@ function makeCapabilities(
     slotCandidatesBytes,
     coarseReservedSlots,
     allocationBytes,
+    cullAuxLayout,
     limits: limitsOf(device)
   });
 }
@@ -137,11 +164,16 @@ function fitsBuffer(bytes: number, limits: VsmCapabilities["limits"]): boolean {
   return bytes <= limits.maxStorageBufferBindingSize && bytes <= limits.maxBufferSize;
 }
 
-function profileFits(device: GPUDevice, atlasDimension: number, clipLevels: number): boolean {
+function profileFits(
+  device: GPUDevice,
+  atlasWidth: number,
+  clipLevels: number,
+  atlasHeight = atlasWidth
+): boolean {
   const limits = limitsOf(device);
   if (
     !Object.values(limits).every((value) => Number.isFinite(value) && value > 0) ||
-    limits.maxTextureDimension2D < atlasDimension ||
+    limits.maxTextureDimension2D < Math.max(atlasWidth, atlasHeight) ||
     limits.maxUniformBufferBindingSize < VSM_PROJECTION_CONSTANT_BYTES ||
     // The single production source-preparation closure supports Product's four
     // banks, shared vertices, native classification, bounds and selected pages.
@@ -150,14 +182,16 @@ function profileFits(device: GPUDevice, atlasDimension: number, clipLevels: numb
     limits.maxComputeWorkgroupSizeX < 128 ||
     limits.maxComputeInvocationsPerWorkgroup < 128 ||
     limits.maxComputeWorkgroupStorageSize < 1024
-  )
+  ) {
     return false;
+  }
   const candidate = makeCapabilities(
     device,
     "vsm-directional-bounded",
     "preflight",
     clipLevels,
-    atlasDimension
+    atlasWidth,
+    atlasHeight
   );
   if (
     candidate.residentSlots <= candidate.coarseReservedSlots ||
@@ -175,7 +209,8 @@ function profileFits(device: GPUDevice, atlasDimension: number, clipLevels: numb
     candidate.demandScanBytes,
     candidate.demandWordsBytes,
     candidate.demandCapacity * 16,
-    candidate.slotCandidatesBytes
+    candidate.slotCandidatesBytes,
+    candidate.cullAuxLayout.totalBytes
   ].every((bytes) => fitsBuffer(bytes, limits));
 }
 
@@ -186,7 +221,7 @@ export function negotiateVsmCapabilities(device: GPUDevice, budget: VsmResourceB
   if (!Number.isInteger(clipLevels) || clipLevels < 10 || clipLevels > VSM_MAX_CLIP_LEVELS) {
     throw new RangeError("VSM resource clip levels must be an integer in [10, 16]");
   }
-  if (![16, 64, 256].includes(atlasMiB)) {
+  if (![16, 32, 64, 256].includes(atlasMiB)) {
     throw new RangeError("Invalid VSM atlas budget");
   }
   if (atlasMiB === 256 && profileFits(device, LARGE_ATLAS, clipLevels)) {
@@ -205,6 +240,16 @@ export function negotiateVsmCapabilities(device: GPUDevice, budget: VsmResourceB
       "device limits satisfy directional high profile",
       clipLevels,
       HIGH_ATLAS
+    );
+  }
+  if (atlasMiB === 32 && profileFits(device, HIGH_ATLAS, clipLevels, BOUNDED_ATLAS)) {
+    return makeCapabilities(
+      device,
+      "vsm-directional-bounded",
+      "explicit 32 MiB 4096x2048 emergency single-pool budget",
+      clipLevels,
+      HIGH_ATLAS,
+      BOUNDED_ATLAS
     );
   }
   if (profileFits(device, BOUNDED_ATLAS, clipLevels)) {

@@ -495,3 +495,58 @@ export function evaluateSparseOmmN3Cpu(
   const word = packedWords[blockWordBase + (subIdx >>> 4)]!;
   return ((word >>> ((subIdx & 15) << 1)) & 3) as SwOmmSubState;
 }
+
+/**
+ * Packs per-physical-instance-slot `SparseOpacityMicromapN3` mappings into the exact `sw_omm_buf`
+ * storage layout consumed by `VsmGeometryRaster` (`vsm_geometry.ts`):
+ *   `[mapCount, (baseWord, triBase) * mapCount, ...deduplicated packedWords]`.
+ * Returns `null` (`0 B` allocated) when no instance carries a non-empty SW-OMM.
+ */
+export function packVsmSwOmmTable(
+  slotOmms: ReadonlyMap<number, SparseOpacityMicromapN3>
+): Uint32Array<ArrayBuffer> | null {
+  if (slotOmms.size === 0) {
+    return null;
+  }
+  let maxSlot = -1;
+  const uniqueOmms: SparseOpacityMicromapN3[] = [];
+  const ommWordOffsets = new Map<Uint32Array, number>();
+  let payloadWords = 0;
+  for (const [slot, omm] of slotOmms.entries()) {
+    if (omm.packedWords.length < SW_OMM_HEADER_WORDS || omm.triangleCount <= 0) {
+      continue;
+    }
+    if (slot > maxSlot) {
+      maxSlot = slot;
+    }
+    if (!ommWordOffsets.has(omm.packedWords)) {
+      ommWordOffsets.set(omm.packedWords, payloadWords);
+      uniqueOmms.push(omm);
+      payloadWords += omm.packedWords.length;
+    }
+  }
+  if (maxSlot < 0 || payloadWords === 0) {
+    return null;
+  }
+  const mapCount = maxSlot + 1;
+  const headerWords = 1 + mapCount * 2;
+  const out = new Uint32Array(headerWords + payloadWords);
+  out[0] = mapCount >>> 0;
+  for (let s = 0; s < mapCount; s++) {
+    out[1 + s * 2] = 0xffffffff;
+    out[2 + s * 2] = 0;
+  }
+  for (const [slot, omm] of slotOmms.entries()) {
+    const relOffset = ommWordOffsets.get(omm.packedWords);
+    if (relOffset !== undefined) {
+      out[1 + slot * 2] = (headerWords + relOffset) >>> 0;
+      out[2 + slot * 2] = 0;
+    }
+  }
+  let cursor = headerWords;
+  for (const omm of uniqueOmms) {
+    out.set(omm.packedWords, cursor);
+    cursor += omm.packedWords.length;
+  }
+  return out;
+}

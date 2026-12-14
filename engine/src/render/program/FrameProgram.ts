@@ -125,10 +125,8 @@ export type FrameProgramRequest = FrameProgramBase &
         hasImpostors?: boolean;
         /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
         hasGroundCover?: boolean;
-        /** True when Bend Studio wavefront screen-space contact shadows are active for directional sun. */
-        hasBendSss?: boolean;
-        /** True when Bend Studio wavefront screen-space contact shadows are active for 1..4 Hero Local Lights. */
-        hasLocalBendSss?: boolean;
+        /** True when Card H2 SunShadowPass (0-25 cm groundCoverDepth + CWBVH-8/VSM 2.0 + SIGMA-Pyramid) is active. */
+        hasSunShadow?: boolean;
         /** Scheme S GI profile; absent means no `indirect-diffuse` producer. */
         globalIllumination?: GlobalIlluminationProfile;
         reflectionProfile?: SssrProfile;
@@ -842,7 +840,7 @@ function structuralKey(request: FrameProgramRequest): string {
     `|${request.previousHzb ? 1 : 0}|${request.currentHzbLateRecheck ? 1 : 0}|${setsKey}|${request.textureBankMask ?? 0xffff}` +
     `|${request.hasLit ? 1 : 0}|${request.bootstrapShading === true ? 1 : 0}|${(request.hasOpaqueLit ?? request.hasLit) ? 1 : 0}` +
     `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}` +
-    `|${request.hasImpostors ? 1 : 0}|${request.hasGroundCover ? 1 : 0}|${request.hasBendSss ? 1 : 0}|${request.hasLocalBendSss ? 1 : 0}` +
+    `|${request.hasImpostors ? 1 : 0}|${request.hasGroundCover ? 1 : 0}|${request.hasSunShadow ? 1 : 0}` +
     `|${request.globalIllumination ?? "off"}|${request.reflectionProfile ?? "off"}|${request.reflectionResolution ?? "low-rate"}` +
     `|${request.reflectionProfile === "base" && request.reflectionDebugLobe === 1 ? 1 : 0}` +
     `|${request.aoProfile ?? "off"}|${request.shadowProfile ?? "off"}|${request.localShadows ? 1 : 0}` +

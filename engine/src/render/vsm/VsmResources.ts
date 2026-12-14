@@ -29,7 +29,8 @@ export type VsmBufferKey =
   | "contentVersion"
   | "depthRange"
   | "samplingDescriptors"
-  | "descriptorMutations";
+  | "descriptorMutations"
+  | "vsmCullAux";
 let nextContentNamespace = 1;
 
 /** GPU-resident diagnostic locations. Consumers must not map them to steer work. */
@@ -77,8 +78,6 @@ export class VsmResources {
   readonly profile: VsmCapabilities["profile"];
   readonly atlasDepth: GPUTexture | null;
   readonly atlasDepthView: GPUTextureView | null;
-  private _staticAtlasDepth: GPUTexture | null = null;
-  private _staticAtlasDepthView: GPUTextureView | null = null;
   private _localShadowActive = false;
   private _partitionEpoch = 0;
   private readonly buffers = new Map<VsmBufferKey, GPUBuffer>();
@@ -121,6 +120,19 @@ export class VsmResources {
     return { base, count };
   }
 
+  /**
+   * Static Sun VSM slot count when separated single-pool dynamic composite pairing is active.
+   * Pure static scenes use the full `activeSunSlots` without reserving composite slots.
+   */
+  sunStaticSlots(separatedMode: boolean): number {
+    const total = this.activeSunSlots;
+    if (!separatedMode) {
+      return total;
+    }
+    const reserved = Math.min(this.capabilities.dynamicCompositeReservedSlots, Math.floor(total / 4));
+    return Math.max(this.capabilities.coarseReservedSlots + 1, total - reserved);
+  }
+
   noteSpatialUpdate(command: object): void { this.spatialUpdates.add(command); }
   spatialUpdated(command: object): boolean { return this.spatialUpdates.has(command); }
 
@@ -152,8 +164,8 @@ export class VsmResources {
     this.atlasDepth = device.createTexture({
       label: `VSM/${capabilities.profile}/depth-atlas`,
       size: {
-        width: capabilities.atlasDimension,
-        height: capabilities.atlasDimension,
+        width: capabilities.atlasWidth,
+        height: capabilities.atlasHeight,
         depthOrArrayLayers: 1
       },
       dimension: "2d",
@@ -162,7 +174,7 @@ export class VsmResources {
     });
     this.accounting?.trackTexture(
       this.atlasDepth,
-      capabilities.atlasDimension * capabilities.atlasDimension * 4,
+      capabilities.atlasWidth * capabilities.atlasHeight * 4,
       "VsmResources",
       "atlas"
     );
@@ -179,8 +191,17 @@ export class VsmResources {
     );
     this.createBuffer("receiverSeeds", capabilities.requestedPagesBytes,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-    this.createBuffer("receiverMinimumDepth", capabilities.virtualEntryCount * 4,
-      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    // Card H2 (VSM 2.0): 3 disjoint planes in one storage binding (no pcss_blur vs depth conflict):
+    //   Plane 0 [0, N):   receiver PCSS blur radius (bitcast<u32>(blur))
+    //   Plane 1 [N, 2N):  receiver deepest light.z (vsm_ordered_depth(light.z) -> receiver_min_rz)
+    //   Plane 2 [2N, 3N): raw 8x4 sub-page receiver occupancy bitmask
+    this.createBuffer("receiverMinimumDepth", capabilities.virtualEntryCount * 12,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+    this.createBuffer(
+      "vsmCullAux",
+      capabilities.cullAuxLayout.totalBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    );
     this.createBuffer("spatialCoverage", 16 + capabilities.requestedPagesBytes * 2,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.createBuffer(
@@ -287,41 +308,8 @@ export class VsmResources {
     return new VsmResources(device, capabilities, accounting);
   }
 
-  get staticAtlasDepth(): GPUTexture | null {
-    return this._staticAtlasDepth;
-  }
-
-  get staticAtlasDepthView(): GPUTextureView | null {
-    return this._staticAtlasDepthView;
-  }
-
-  /** Lazily allocate the static-layer backing depth atlas only when dynamic
-   * WPO casters activate separate static/dynamic VSM caching (0 B on static scenes). */
-  ensureStaticAtlas(): { readonly texture: GPUTexture; readonly view: GPUTextureView } {
-    if (this.destroyed || this.profile === "shadow-disabled" || !this.atlasDepth) {
-      throw new Error("VSM static depth atlas is unavailable for this profile");
-    }
-    if (!this._staticAtlasDepth || !this._staticAtlasDepthView) {
-      this._staticAtlasDepth = this.device.createTexture({
-        label: `VSM/${this.capabilities.profile}/static-depth-atlas`,
-        size: {
-          width: this.capabilities.atlasDimension,
-          height: this.capabilities.atlasDimension,
-          depthOrArrayLayers: 1
-        },
-        dimension: "2d",
-        format: "depth32float",
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-      });
-      this.accounting?.trackTexture(
-        this._staticAtlasDepth,
-        this.capabilities.atlasDimension * this.capabilities.atlasDimension * 4,
-        "VsmResources",
-        "atlas"
-      );
-      this._staticAtlasDepthView = this._staticAtlasDepth.createView({ dimension: "2d", aspect: "all" });
-    }
-    return { texture: this._staticAtlasDepth, view: this._staticAtlasDepthView };
+  get vsmCullAux(): GPUBuffer | null {
+    return this.getBuffer("vsmCullAux");
   }
 
   get depthRange(): GPUBuffer | null {
@@ -421,9 +409,7 @@ export class VsmResources {
         dynamicTrianglesByteOffset: 68
       }),
       atlasPixels: this.atlasDepth.width * this.atlasDepth.height,
-      staticAtlasBytes: this._staticAtlasDepth
-        ? this._staticAtlasDepth.width * this._staticAtlasDepth.height * 4
-        : 0,
+      staticAtlasBytes: 0,
       samplingFallback: null,
       overflowMask: null,
       admission: Object.freeze({
@@ -477,10 +463,6 @@ export class VsmResources {
     this.destroyed = true;
     this.accounting?.destroyedPhysical(this.atlasDepth);
     this.atlasDepth?.destroy();
-    this.accounting?.destroyedPhysical(this._staticAtlasDepth);
-    this._staticAtlasDepth?.destroy();
-    this._staticAtlasDepth = null;
-    this._staticAtlasDepthView = null;
     for (const buffer of this.buffers.values()) {
       this.accounting?.destroyedPhysical(buffer);
       buffer.destroy();

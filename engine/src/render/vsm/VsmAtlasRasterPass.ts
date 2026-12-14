@@ -25,9 +25,9 @@ import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   VSM_ATLAS_PAGE_CLEAR_WGSL,
   VSM_ATLAS_STATIC_PAGE_CLEAR_WGSL,
-  VSM_ATLAS_RESTORE_STATIC_WGSL,
-  VSM_ATLAS_RESTORE_STATIC_SW_WGSL
+  VSM_SEED_DYNAMIC_SW_FROM_STATIC_WGSL
 } from "../../shaders/vsm/vsm_atlas_raster.js";
+import { VSM_PAGE_HZB_BUILD_WGSL } from "../../shaders/vsm/vsm_cull_aux.js";
 import {
   resolveVsmEffectivePageBudget,
   VSM_WPO_INACTIVE_FRAME,
@@ -95,8 +95,8 @@ function packConstants(input: VsmAtlasRasterInputs): ArrayBuffer {
   const mode = resolveRasterMode(wpo);
   const baseBins = (input.publication.runtime.nativeMaterials?.publication.rasterClasses.length ?? 1) * 2;
   const sunSlots = input.resources.activeSunSlots;
-  uints.set([c.virtualPagesPerAxis, c.pageSize, c.border, c.atlasDimension], VSM_DIMENSIONS_WORD);
-  uints.set([input.generation >>> 0, 0, 0, sunSlots >>> 0], VSM_CONTROL_WORD);
+  uints.set([c.virtualPagesPerAxis, c.pageSize, c.border, c.atlasWidth], VSM_DIMENSIONS_WORD);
+  uints.set([input.generation >>> 0, 0, c.atlasHeight >>> 0, sunSlots >>> 0], VSM_CONTROL_WORD);
   floats.set(
     wpo.enabled ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance] : [0, 0, 0, 0],
     VSM_CASTER_BOUNDS_BYTE_OFFSET / 4
@@ -114,10 +114,8 @@ export class VsmAtlasRasterPass {
     await Promise.all([
       this.clearPipeline.prepare(),
       this.staticClearPipeline.prepare(),
-      this.restoreStaticAlwaysPipeline.prepare(),
-      this.restoreStaticGreaterPipeline.prepare(),
-      this.restoreStaticSwAlwaysPipeline.prepare(),
-      this.restoreStaticSwGreaterPipeline.prepare(),
+      this.seedDynamicSwPipeline.prepare(),
+      this.pageHzbPipeline.prepare(),
       this.commitPipeline.prepare(),
       this.contentPipeline.prepare(),
       this.samplingPublication.preparePipelines()
@@ -126,21 +124,22 @@ export class VsmAtlasRasterPass {
 
   private readonly samplingPublication: VsmSamplingPublicationPass;
   private nativePass: VsmGeometryRaster | null = null;
+  private swOmmBuffer: GPUBuffer | null = null;
+  private swOmmSource: Uint32Array<ArrayBuffer> | null = null;
   private readonly constants: GPUBuffer;
   private readonly commitConstants: GPUBuffer;
-  private readonly restoreSwParams: GPUBuffer;
-  private lastRestoreSwStride = -1;
-  private lastRestoreSwCapacity = -1;
+  private readonly seedSwParams: GPUBuffer;
+  private readonly pageHzbConstants: GPUBuffer;
+  private lastSeedSwStride = -1;
+  private lastSeedSwCapacity = -1;
   private readonly clearLayout: GPUBindGroupLayoutDescriptor;
-  private readonly restoreStaticLayout: GPUBindGroupLayoutDescriptor;
-  private readonly restoreStaticSwLayout: GPUBindGroupLayoutDescriptor;
+  private readonly seedDynamicSwLayout: GPUBindGroupLayoutDescriptor;
+  private readonly pageHzbLayout: GPUBindGroupLayoutDescriptor;
   private readonly commitLayout: GPUBindGroupLayoutDescriptor;
   private readonly clearPipeline: PreparedRenderPipeline;
   private readonly staticClearPipeline: PreparedRenderPipeline;
-  private readonly restoreStaticAlwaysPipeline: PreparedRenderPipeline;
-  private readonly restoreStaticGreaterPipeline: PreparedRenderPipeline;
-  private readonly restoreStaticSwAlwaysPipeline: PreparedRenderPipeline;
-  private readonly restoreStaticSwGreaterPipeline: PreparedRenderPipeline;
+  private readonly seedDynamicSwPipeline: PreparedComputePipeline;
+  private readonly pageHzbPipeline: PreparedComputePipeline;
   private readonly commitPipeline: PreparedComputePipeline;
   private readonly contentPipeline: PreparedComputePipeline;
   private readonly contentLayout: GPUBindGroupLayoutDescriptor;
@@ -159,52 +158,39 @@ export class VsmAtlasRasterPass {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     graphics.resource_accounting.trackBuffer(this.commitConstants, "VsmAtlasRasterPass", "resident");
-    this.restoreSwParams = device.createBuffer({
-      label: "VSM/restore static sw params",
+    this.seedSwParams = device.createBuffer({
+      label: "VSM/seed dynamic sw params",
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
-    graphics.resource_accounting.trackBuffer(this.restoreSwParams, "VsmAtlasRasterPass", "resident");
+    graphics.resource_accounting.trackBuffer(this.seedSwParams, "VsmAtlasRasterPass", "resident");
+    this.pageHzbConstants = device.createBuffer({
+      label: "VSM/page HZB constants",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    graphics.resource_accounting.trackBuffer(this.pageHzbConstants, "VsmAtlasRasterPass", "resident");
     this.clearLayout = {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }
       ]
     };
-    this.restoreStaticLayout = {
+    this.seedDynamicSwLayout = {
       entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: "depth", viewDimension: "2d" }
-        }
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth", viewDimension: "2d" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
       ]
     };
-    this.restoreStaticSwLayout = {
+    this.pageHzbLayout = {
       entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: "uniform" }
-        },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: "depth", viewDimension: "2d" }
-        },
-        {
-          binding: 3,
-          visibility: GPUShaderStage.FRAGMENT,
-          buffer: { type: "read-only-storage" }
-        },
-        {
-          binding: 4,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: "uniform" }
-        }
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth", viewDimension: "2d" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     };
     const clearGroupLayout = device.createBindGroupLayout(this.clearLayout);
@@ -233,51 +219,31 @@ export class VsmAtlasRasterPass {
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
     });
-    const restoreLayout = device.createPipelineLayout({
-      bindGroupLayouts: [device.createBindGroupLayout(this.restoreStaticLayout)]
+    this.seedDynamicSwPipeline = new PreparedComputePipeline(device, {
+      label: "VSM/single-pool merge static into dynamic sw",
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [device.createBindGroupLayout(this.seedDynamicSwLayout)]
+      }),
+      compute: {
+        module: device.createShaderModule({
+          label: "VSM/single-pool merge static into dynamic sw",
+          code: VSM_SEED_DYNAMIC_SW_FROM_STATIC_WGSL
+        }),
+        entryPoint: "seed_dynamic_sw"
+      }
     });
-    const restoreModule = device.createShaderModule({
-      label: "VSM/restore-static-depth",
-      code: VSM_ATLAS_RESTORE_STATIC_WGSL
-    });
-    this.restoreStaticAlwaysPipeline = new PreparedRenderPipeline(device, {
-      label: "VSM/restore-static-depth/always",
-      layout: restoreLayout,
-      vertex: { module: restoreModule, entryPoint: "restore_page" },
-      fragment: { module: restoreModule, entryPoint: "restore_depth", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
-    });
-    this.restoreStaticGreaterPipeline = new PreparedRenderPipeline(device, {
-      label: "VSM/restore-static-depth/greater",
-      layout: restoreLayout,
-      vertex: { module: restoreModule, entryPoint: "restore_page" },
-      fragment: { module: restoreModule, entryPoint: "restore_depth", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
-    });
-    const restoreSwLayout = device.createPipelineLayout({
-      bindGroupLayouts: [device.createBindGroupLayout(this.restoreStaticSwLayout)]
-    });
-    const restoreSwModule = device.createShaderModule({
-      label: "VSM/restore-static-depth-sw",
-      code: VSM_ATLAS_RESTORE_STATIC_SW_WGSL
-    });
-    this.restoreStaticSwAlwaysPipeline = new PreparedRenderPipeline(device, {
-      label: "VSM/restore-static-depth-sw/always",
-      layout: restoreSwLayout,
-      vertex: { module: restoreSwModule, entryPoint: "restore_page" },
-      fragment: { module: restoreSwModule, entryPoint: "restore_depth", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
-    });
-    this.restoreStaticSwGreaterPipeline = new PreparedRenderPipeline(device, {
-      label: "VSM/restore-static-depth-sw/greater",
-      layout: restoreSwLayout,
-      vertex: { module: restoreSwModule, entryPoint: "restore_page" },
-      fragment: { module: restoreSwModule, entryPoint: "restore_depth", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
+    this.pageHzbPipeline = new PreparedComputePipeline(device, {
+      label: "VSM/build 8x8 conservative page HZB",
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [device.createBindGroupLayout(this.pageHzbLayout)]
+      }),
+      compute: {
+        module: device.createShaderModule({
+          label: "VSM/build 8x8 conservative page HZB",
+          code: VSM_PAGE_HZB_BUILD_WGSL
+        }),
+        entryPoint: "build_page_hzb"
+      }
     });
     this.commitLayout = {
       entries: [
@@ -380,6 +346,26 @@ export class VsmAtlasRasterPass {
         (data.frame.settings ?? VSM_DEFAULT_SETTINGS).dirtyPageBudget,
         mode === "separated"
       );
+      const nextOmmTable = runtime.swOmmTable ?? null;
+      if (nextOmmTable !== this.swOmmSource) {
+        if (this.swOmmBuffer !== null) {
+          const oldBuf = this.swOmmBuffer;
+          this.graphics.resource_accounting.destroyedPhysical(oldBuf);
+          command.destroyAfterGpuDone(oldBuf);
+          this.swOmmBuffer = null;
+        }
+        this.swOmmSource = nextOmmTable;
+        if (nextOmmTable !== null && nextOmmTable.byteLength >= 16) {
+          const buf = this.graphics.device.createBuffer({
+            label: "VSM/SW-OMM N=3 instance table",
+            size: nextOmmTable.byteLength,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          });
+          this.graphics.resource_accounting.trackBuffer(buf, "VsmAtlasRasterPass", "resident");
+          command.writeBuffer(buf, 0, nextOmmTable.buffer, nextOmmTable.byteOffset, nextOmmTable.byteLength);
+          this.swOmmBuffer = buf;
+        }
+      }
       let native = this.nativePass;
       const previous = native;
       if (
@@ -395,7 +381,8 @@ export class VsmAtlasRasterPass {
           native.input.geometry.banks.some((bank, index) => bank !== geometry.banks[index]) ||
           native.input.allocation !== resolved.get(data.allocation) ||
           native.input.pageCapacity !== pageCapacity ||
-          (native.input.mode ?? "unified") !== mode)
+          (native.input.mode ?? "unified") !== mode ||
+          (native.input.swOmmBuffer ?? null) !== this.swOmmBuffer)
       ) {
         native = null;
       }
@@ -412,7 +399,8 @@ export class VsmAtlasRasterPass {
             workCapacity: data.workCapacity,
             pageCapacity,
             maxBytes: (data.resources.capabilities.atlasDimension === 8192 ? 64 : 48) * 1024 * 1024,
-            mode
+            mode,
+            ...(this.swOmmBuffer !== null ? { swOmmBuffer: this.swOmmBuffer } : {})
           },
           previous ?? undefined
         );
@@ -422,53 +410,53 @@ export class VsmAtlasRasterPass {
         }
       }
       const allocationBuffer = resolved.get(data.allocation) as GPUBuffer;
+      const atlasView = resolveTextureView(resolved.get(atlas));
       const clearGroup = this.graphics.bind_groups.obtain({
         layout: this.clearLayout,
         entries: [{ buffer: this.constants }, { buffer: allocationBuffer }]
       });
-      const staticAtlas = mode === "separated" ? data.resources.ensureStaticAtlas() : null;
-      const useRestoreSw = staticAtlas !== null && native.swPlan.enabled;
+      const useSeedSw = mode === "separated" && native.swPlan.enabled;
       if (
-        useRestoreSw &&
-        (this.lastRestoreSwStride !== native.swPlan.layerStrideWords ||
-          this.lastRestoreSwCapacity !== native.swPlan.swPageCapacity)
+        useSeedSw &&
+        (this.lastSeedSwStride !== native.swPlan.layerStrideWords ||
+          this.lastSeedSwCapacity !== native.swPlan.swPageCapacity)
       ) {
-        this.lastRestoreSwStride = native.swPlan.layerStrideWords;
-        this.lastRestoreSwCapacity = native.swPlan.swPageCapacity;
+        this.lastSeedSwStride = native.swPlan.layerStrideWords;
+        this.lastSeedSwCapacity = native.swPlan.swPageCapacity;
         command.writeBuffer(
-          this.restoreSwParams,
+          this.seedSwParams,
           0,
-          new Uint32Array([native.swPlan.layerStrideWords, native.swPlan.swPageCapacity, 0, 0]).buffer,
+          new Uint32Array([
+            native.swPlan.layerStrideWords,
+            native.swPlan.swPageCapacity,
+            native.swPlan.pageTexels,
+            native.swPlan.pitch
+          ]).buffer,
           0,
           16
         );
       }
-      const restoreGroup = staticAtlas
-        ? useRestoreSw
-          ? this.graphics.bind_groups.obtain({
-              layout: this.restoreStaticSwLayout,
-              entries: [
-                { buffer: this.constants },
-                { buffer: allocationBuffer },
-                staticAtlas.view,
-                { buffer: native.swDepth },
-                { buffer: this.restoreSwParams }
-              ]
-            })
-          : this.graphics.bind_groups.obtain({
-              layout: this.restoreStaticLayout,
-              entries: [{ buffer: this.constants }, { buffer: allocationBuffer }, staticAtlas.view]
-            })
+      const seedGroup = useSeedSw
+        ? this.graphics.bind_groups.obtain({
+            layout: this.seedDynamicSwLayout,
+            entries: [
+              { buffer: this.constants },
+              { buffer: allocationBuffer },
+              atlasView,
+              { buffer: native.swDepth },
+              { buffer: this.seedSwParams }
+            ]
+          })
         : null;
       const separatedHooks =
-        staticAtlas && restoreGroup
+        mode === "separated"
           ? {
               beginStaticRaster: () =>
                 beginNativeRenderPass(command, 336, {
                   label: "VSM/static-layer page-confined raster",
                   colorAttachments: [],
                   depthStencilAttachment: {
-                    view: staticAtlas.view,
+                    view: atlasView,
                     depthLoadOp: "load",
                     depthStoreOp: "store"
                   }
@@ -478,34 +466,39 @@ export class VsmAtlasRasterPass {
                 pass.setBindGroup(0, clearGroup);
                 pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
               },
-              restoreStaticAlways: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => {
-                pass.setPipeline(
-                  (useRestoreSw
-                    ? this.restoreStaticSwAlwaysPipeline
-                    : this.restoreStaticAlwaysPipeline
-                  ).requirePrepared()
+              mergeStaticIntoDynamicSw: (cmd: GPUCommandContext) => {
+                if (!seedGroup) {
+                  return;
+                }
+                const swPitch = native!.swPlan.pitch;
+                const seedPass = beginNativeComputePass(cmd, 206, {
+                  label: "VSM/single-pool merge static into dynamic sw"
+                });
+                seedPass.setPipeline(this.seedDynamicSwPipeline.requirePrepared());
+                seedPass.setBindGroup(0, seedGroup);
+                seedPass.dispatchWorkgroups(
+                  Math.ceil(swPitch / 8),
+                  Math.ceil(swPitch / 8),
+                  Math.min(pageCapacity, native!.swPlan.swPageCapacity)
                 );
-                pass.setBindGroup(0, restoreGroup);
-                pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
-              },
-              restoreStaticGreater: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => {
-                pass.setPipeline(
-                  (useRestoreSw
-                    ? this.restoreStaticSwGreaterPipeline
-                    : this.restoreStaticGreaterPipeline
-                  ).requirePrepared()
-                );
-                pass.setBindGroup(0, restoreGroup);
-                pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
+                seedPass.end();
               }
             }
           : undefined;
+      const cullAuxBuffer = data.resources.vsmCullAux;
       execution.selectBatches(command, (first) => {
         data.publication.shadow.bounds.encode(
           command,
           data.frame.lightView,
           allocationBuffer,
-          wpo
+          wpo,
+          cullAuxBuffer
+            ? {
+                buffer: cullAuxBuffer,
+                clipOriginExtent: data.frame.clipOriginExtent,
+                pagesPerAxis: data.resources.capabilities.virtualPagesPerAxis
+              }
+            : undefined
         );
         native!.encode(
           command,
@@ -613,10 +606,48 @@ export class VsmAtlasRasterPass {
           { buffer: resolved.get(committedMutations) as GPUBuffer }
         ]
       });
+      const cullAux = data.resources.vsmCullAux;
+      let hzbGroup: GPUBindGroup | null = null;
+      let maxDirtyDispatch = 0;
+      if (cullAux) {
+        const cap = data.resources.capabilities;
+        command.writeBuffer(
+          this.pageHzbConstants,
+          0,
+          new Uint32Array([
+            data.generation >>> 0,
+            cap.atlasPagesPerAxis >>> 0,
+            cap.cullAuxLayout.pageHzbOffsetWords >>> 0,
+            cap.residentSlots >>> 0
+          ]).buffer,
+          0,
+          16
+        );
+        hzbGroup = this.graphics.bind_groups.obtain({
+          layout: this.pageHzbLayout,
+          entries: [
+            { buffer: this.pageHzbConstants },
+            { buffer: resolved.get(data.allocation) as GPUBuffer },
+            resolveTextureView(resolved.get(rasteredAtlas)),
+            { buffer: cullAux }
+          ]
+        });
+        maxDirtyDispatch = resolveVsmEffectivePageBudget(
+          cap.residentSlots,
+          (data.frame.settings ?? VSM_DEFAULT_SETTINGS).dirtyPageBudget,
+          separate
+        );
+      }
       const pass = beginNativeComputePass(command, 200, { label: "VSM/content commit" });
       pass.setPipeline(this.commitPipeline.requirePrepared());
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroupsIndirect(data.resources.demandIndirect!, VSM_RESIDENCY_INDIRECT.dirtyCommit);
+      // Card H2 (VSM 2.0): incrementally refresh 8x8 conservative Min/Max PageHZB for newly committed slots.
+      if (hzbGroup !== null) {
+        pass.setPipeline(this.pageHzbPipeline.requirePrepared());
+        pass.setBindGroup(0, hzbGroup);
+        pass.dispatchWorkgroups(Math.max(1, maxDirtyDispatch), separate ? 2 : 1, 1);
+      }
       pass.end();
       // Publication amplification denominator inputs, read after the residency
       // pass wrote this frame's selection: word 0 is the dirty candidate count,
@@ -686,7 +717,13 @@ export class VsmAtlasRasterPass {
     this.samplingPublication.destroy();
     this.nativePass?.destroy();
     this.nativePass = null;
-    for (const buffer of [this.constants, this.commitConstants, this.restoreSwParams]) {
+    if (this.swOmmBuffer !== null) {
+      this.graphics.resource_accounting.destroyedPhysical(this.swOmmBuffer);
+      this.swOmmBuffer.destroy();
+      this.swOmmBuffer = null;
+      this.swOmmSource = null;
+    }
+    for (const buffer of [this.constants, this.commitConstants, this.seedSwParams, this.pageHzbConstants]) {
       this.graphics.resource_accounting.destroyedPhysical(buffer);
       buffer.destroy();
     }

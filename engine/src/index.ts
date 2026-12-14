@@ -331,13 +331,17 @@ export {
   type CoverageMipLevel,
 } from "./render/foliage/GroundCover.js";
 export {
-  BEND_SSS_MAX_LOCAL_LIGHTS,
-  createDefaultBendContactShadowSettings,
-  selectHeroContactShadowLights,
-  type BendContactShadowSettings,
-  type HeroContactShadowLightCandidate,
-  type SelectedHeroContactLight,
-} from "./render/lighting/BendScreenSpaceShadowsPass.js";
+  SunShadowPass,
+  createDefaultContactShadowSettings,
+  type ContactShadowSettings,
+  type SunShadowEncodeInputs,
+} from "./render/lighting/SunShadowPass.js";
+export {
+  SharedShadowVolumePass,
+  type SharedShadowVolumeEncodeInput,
+  type SharedShadowVolumeVsmInputs,
+  type SharedShadowVolumeCloudInputs,
+} from "./render/lighting/SharedShadowVolumePass.js";
 export {
   LOCAL_EXPOSURE_GRID_X,
   LOCAL_EXPOSURE_GRID_Y,

@@ -86,12 +86,7 @@ import { localLightPublication, type LocalLightWorkFrame } from "../lighting/Loc
 import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
-import {
-  BendScreenSpaceShadowsPass,
-  selectHeroContactShadowLights,
-  type HeroContactShadowLightCandidate,
-  type SelectedHeroContactLight
-} from "../lighting/BendScreenSpaceShadowsPass.js";
+import { SunShadowPass } from "../lighting/SunShadowPass.js";
 import { LocalExposurePass } from "../post/LocalExposurePass.js";
 import { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
 import { MotionBlurPass } from "../post/MotionBlurPass.js";
@@ -446,26 +441,18 @@ export class Renderer {
       : this._vsmSettings.separateStaticDynamicCache
         ? "separated"
         : "unified-wind";
-    const hasBendSss = (() => {
-      if (!native.hasLit || bootstrap || !this._shadowVisibilityEnabled) return false;
+    const hasSunShadow = (() => {
+      if (!native.hasLit || bootstrap || world.physical === null) return false;
+      if (shadow) return true;
+      if (!this._shadowVisibilityEnabled) return false;
       const gcActive =
         scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
       const cs = scene.contactShadows;
       const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
       if (!wanted) return false;
-      if (world.physical !== null) {
-        const pe = scene.physical_environment;
-        return pe.solarEnabled && pe.sunDirectionWorld[1]! > -0.15;
-      }
-      return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
+      const pe = scene.physical_environment;
+      return pe.solarEnabled && pe.sunDirectionWorld[1]! > -0.15;
     })();
-    const prepareBendSss =
-      hasBendSss ||
-      (!bootstrap &&
-        native.hasLit &&
-        scene.contactShadows.enabled === true &&
-        scene.contactShadows.maxLocalLights > 0 &&
-        localLightRecords);
     const hasOit = !bootstrap && publication.hasOitRoutes && runtime.oitInstanceCount > 0;
     const hasSeparateTranslucency =
       !bootstrap && publication.hasSeparateTranslucencyRoutes && runtime.separateTranslucencyCount > 0;
@@ -474,10 +461,13 @@ export class Renderer {
     const localLightModeBucket =
       localLightDemand.localLightCount === 0
         ? (localLightDemand.hasDirectionalLights ? "dir" : "none")
-        : localLightDemand.localLightCount <= RESTIR_DI_DIRECT_MAX_LIGHTS
-          ? `direct-${Number(localLightDemand.localShadowCasters)}`
-          : localLightDemand.localShadowCasters || localLightDemand.localLightCount > RESTIR_DI_MODE_A_MAX_LIGHTS
-            ? `modeB-${Number(localLightDemand.localShadowCasters)}`
+        : localLightDemand.hasShadowedRectAreaLights ||
+            (localLightDemand.localShadowCasters &&
+              localLightDemand.localLightCount > RESTIR_DI_DIRECT_MAX_LIGHTS) ||
+            localLightDemand.localLightCount > RESTIR_DI_MODE_A_MAX_LIGHTS
+          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}`
+          : localLightDemand.localLightCount <= RESTIR_DI_DIRECT_MAX_LIGHTS
+            ? `direct-${Number(localLightDemand.localShadowCasters)}`
             : "modeA";
     const hasGroundCover =
       !bootstrap &&
@@ -490,7 +480,7 @@ export class Renderer {
       runtime.hasImpostors &&
       this._graphics.impostorAtlas.hasLayers &&
       scene.impostorSwitchPixels > 0;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasBendSss}/${prepareBendSss}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -531,15 +521,21 @@ export class Renderer {
         state.surface.preparePipelines(
           publication.bins.length === 0,
           publication,
-          hasBendSss,
-          shadow,
+          hasSunShadow,
           localLightDemand
         ),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
       );
-      if (prepareBendSss) {
-        jobs.push(this._bendSssPass.preparePipelines());
+      if (hasSunShadow) {
+        jobs.push(
+          this._sunShadowPass.preparePipelines(
+            this._vsmSettings.filterMode,
+            shadow,
+            PipelineCompilationPriority.Normal,
+            publication.hasTransparentShadowOptics
+          )
+        );
       }
       if (windActive || native.hasWindAnimated || hasGroundCover) {
         jobs.push(this._graphics.globalWind.preparePipelines());
@@ -626,13 +622,35 @@ export class Renderer {
           state.clouds.prepare(this.weatherDiagnosticsEnabled())
         );
       }
+      const wantSharedShadowVolume =
+        world.physical !== null && fogEnabled && scene.volumetrics.heightFog.shadows;
       if (world.physical && fogEnabled) {
         jobs.push(
           state.fog.prepare({
             shadows: shadow && scene.volumetrics.heightFog.shadows,
-            localLights: scene.volumetrics.heightFog.localLighting && localLightRecords
+            localLights: scene.volumetrics.heightFog.localLighting && localLightRecords,
+            sharedShadowVolume: wantSharedShadowVolume && shadow && scene.volumetrics.heightFog.shadows
           })
         );
+      }
+      if (wantSharedShadowVolume) {
+        jobs.push(
+          state.sharedShadowVolume.prepare({
+            vsm: shadow,
+            clouds: cloudsEnabled,
+            cwbvh: false
+          })
+        );
+        if (globalIllumination) {
+          jobs.push(
+            state.sharedShadowVolume.prepare({
+              vsm: shadow,
+              clouds: cloudsEnabled,
+              cwbvh: true,
+              transmissive: publication.hasTransparentShadowOptics
+            })
+          );
+        }
       }
       if (lightShaftsEnabled) {
         jobs.push(state.lightShafts.preparePipelines());
@@ -647,12 +665,12 @@ export class Renderer {
         const gcPhysicalSun = world.physical !== null && scene.physical_environment.source === "physical";
         jobs.push(
           this._groundCoverPass.preparePipelines({
-            vsmFilter: gcPhysicalSun && shadow ? "point" : null,
+            vsmFilter: gcPhysicalSun && shadow && !hasSunShadow ? "point" : null,
             temporal: true,
             physicalSun: gcPhysicalSun,
             hasLights: lit,
             windEnabled: true,
-            bendSss: hasBendSss,
+            sunShadowMask: hasSunShadow,
             surfaceWeather: precipOcclusionEnabled,
             hasMeshLayers: hasGroundCoverMesh
           })
@@ -763,27 +781,34 @@ export class Renderer {
   ): {
     readonly localLightCount: number;
     readonly localShadowCasters: boolean;
+    readonly hasShadowedRectAreaLights: boolean;
     readonly hasDirectionalLights: boolean;
   } {
     let localLightCount = 0;
     let localShadowCasters = false;
+    let hasShadowedRectAreaLights = false;
     let hasDirectionalLights = false;
     for (const light of scene.lights.elements) {
       if ((light as DirectionalLight).isDirectionalLight) {
         hasDirectionalLights = true;
       }
+      const isRect = Boolean((light as import("../../light/RectAreaLight.js").RectAreaLight).isRectAreaLight);
       const isLocal =
         Boolean((light as import("../../light/PointLight.js").PointLight).isPointLight) ||
         Boolean((light as import("../../light/SpotLight.js").SpotLight).isSpotLight) ||
-        Boolean((light as import("../../light/RectAreaLight.js").RectAreaLight).isRectAreaLight);
+        isRect;
       if (isLocal) {
         localLightCount++;
-        if (localShadowsAllowed && light.casts_shadow) {
+        // Card H2 Pillar 2: Local VSM serves static Point/Spot only; RectAreaLights route to MegaLightsV2 CWBVH-8.
+        if (!isRect && localShadowsAllowed && light.casts_shadow) {
           localShadowCasters = true;
+        }
+        if (isRect && light.casts_shadow) {
+          hasShadowedRectAreaLights = true;
         }
       }
     }
-    return { localLightCount, localShadowCasters, hasDirectionalLights };
+    return { localLightCount, localShadowCasters, hasShadowedRectAreaLights, hasDirectionalLights };
   }
 
   pipelinePreparationEvidence() {
@@ -841,7 +866,7 @@ export class Renderer {
   private _environmentResolve!: EnvironmentResolvePass;
   private _impostorPass!: OctahedralImpostorPass;
   private _groundCoverPass!: GroundCoverPass;
-  private _bendSssPass!: BendScreenSpaceShadowsPass;
+  private _sunShadowPass!: SunShadowPass;
   private _authoredBackgroundExposure = 1;
   private _authoredBackgroundBlur = 0;
   private presentationExposure = 1;
@@ -1264,8 +1289,8 @@ export class Renderer {
         })
       );
     }
-    if (scene.contactShadows.enabled === true) {
-      jobs.push(this._bendSssPass.preparePipelines(PipelineCompilationPriority.Background));
+    if (physical && this._shadowVisibilityEnabled) {
+      jobs.push(this._sunShadowPass.preparePipelines(this._vsmSettings.filterMode, true, PipelineCompilationPriority.Background));
     }
     if (isWindSnapshotActive(scene.wind.snapshot())) {
       jobs.push(this._graphics.globalWind.preparePipelines(PipelineCompilationPriority.Background));
@@ -2705,17 +2730,17 @@ export class Renderer {
             });
             break;
           }
-          case "bend-sss": {
-            const Ctor = resolveExport<typeof BendScreenSpaceShadowsPass>(req, "BendScreenSpaceShadowsPass");
+          case "sun-shadow": {
+            const Ctor = resolveExport<typeof SunShadowPass>(req, "SunShadowPass");
             const next = new Ctor(this.device, this._graphics.resource_accounting);
             try {
-              await runValidated(() => next.preparePipelines());
+              await runValidated(() => next.preparePipelines(this._vsmSettings.filterMode, true));
             } catch (error) {
               next.destroy();
               throw error;
             }
-            const old = this._bendSssPass;
-            this._bendSssPass = next;
+            const old = this._sunShadowPass;
+            this._sunShadowPass = next;
             retireLater([old]);
             results.push({
               id: req.id,
@@ -2862,14 +2887,10 @@ export class Renderer {
     if (lightingPassIds.length > 0) {
       const t0 = performance.now();
       try {
-        const bendSssActive = [...this.worldStates.keys()].some(
-          (worldScene) => worldScene.contactShadows.enabled === true
-        );
         let swappedViews = 0;
         for (const state of viewStates) {
           await state.surface.hotSwapLightingPasses({
-            DeferredCtor: deferredCtor,
-            bendSss: bendSssActive
+            DeferredCtor: deferredCtor
           });
           swappedViews++;
         }
@@ -3668,7 +3689,7 @@ export class Renderer {
     this._environmentResolve = new EnvironmentResolvePass(device, this._graphics.resource_accounting);
     this._impostorPass = new OctahedralImpostorPass(device, this._graphics.resource_accounting);
     this._groundCoverPass = new GroundCoverPass(device, this._graphics.resource_accounting);
-    this._bendSssPass = new BendScreenSpaceShadowsPass(device, this._graphics.resource_accounting);
+    this._sunShadowPass = new SunShadowPass(device, this._graphics.resource_accounting);
     this._defaultViewState = new ViewRenderState(
       this._graphics,
       config,
@@ -3872,7 +3893,7 @@ export class Renderer {
       surface: state.surface,
       impostors: this._impostorPass,
       groundCover: this._groundCoverPass,
-      bendSss: this._bendSssPass,
+      sunShadow: this._sunShadowPass,
       transparency: state.transparency,
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
@@ -5752,76 +5773,12 @@ export class Renderer {
       };
       let finalPixelLighting:
         import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
-      let heroContactLights: readonly SelectedHeroContactLight[] = [];
-      let localContactTuples: readonly [number, number, number, number] = [
+      const localContactTuples: readonly [number, number, number, number] = [
         FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
         FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
         FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
         FINAL_PIXEL_CONTACT_SHADOW_UNUSED
       ];
-      if (!bootstrapShading && hasLit) {
-        const cs = scene.contactShadows;
-        const gcActive =
-          scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
-        const localContactWanted =
-          (cs.enabled === true || (cs.enabled === "auto" && gcActive)) && cs.maxLocalLights > 0;
-        if (localContactWanted) {
-          const candidates: HeroContactShadowLightCandidate[] = [];
-          let pointSlot = 0;
-          let spotSlot = 0;
-          let rectSlot = 0;
-          for (const light of scene.lights.elements) {
-            const asPoint = light as import("../../light/PointLight.js").PointLight;
-            const asSpot = light as import("../../light/SpotLight.js").SpotLight;
-            const asRect = light as import("../../light/RectAreaLight.js").RectAreaLight;
-            if (asPoint.isPointLight) {
-              const slot = pointSlot++;
-              if (light.intensity > 0) {
-                candidates.push({
-                  tuple: slot >>> 0,
-                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
-                  intensity: light.intensity,
-                  distance: asPoint.distance,
-                  castsShadow: Boolean(light.casts_shadow)
-                });
-              }
-            } else if (asSpot.isSpotLight) {
-              const slot = spotSlot++;
-              if (light.intensity > 0) {
-                candidates.push({
-                  tuple: ((1 << 24) | slot) >>> 0,
-                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
-                  intensity: light.intensity,
-                  distance: asSpot.distance,
-                  castsShadow: Boolean(light.casts_shadow)
-                });
-              }
-            } else if (asRect.isRectAreaLight) {
-              // Exclude large soft RectAreaLights from pinpoint screen-space BendSSS contact shadows:
-              // marching a single ray to the rect center creates hard charred shadow bands across
-              // nearby geometry instead of physically soft area-light penumbrae.
-              rectSlot++;
-            }
-          }
-          heroContactLights = selectHeroContactShadowLights(
-            candidates,
-            [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
-            cs.maxLocalLights,
-            cs.localMaxDistance
-          );
-          if (heroContactLights.length > 0) {
-            localContactTuples = [
-              heroContactLights[0]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
-              heroContactLights[1]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
-              heroContactLights[2]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
-              heroContactLights[3]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED
-            ];
-          }
-        }
-      }
-      if (heroContactLights.length === 0) {
-        this._bendSssPass.releaseLocalResources();
-      }
       if (!bootstrapShading && (hasLit || scene.volumetrics.enabled)) {
         const publication = localLightPublication(environment.lights);
         // Use direct list for <= 2 lights, or when unshadowed ReSTIR Mode A (<= 16 lights,
@@ -6068,7 +6025,6 @@ export class Renderer {
         postProcessFrameIndex: Math.max(0, sampleIndex - state.samplePhaseBase),
         postProcessActualFps: this._lastPostProcessFps,
         displayExposure: this.presentationExposure,
-        heroContactLights,
         lightingEnvironmentRevision:
           environmentSource === "authored"
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
@@ -6103,6 +6059,7 @@ export class Renderer {
         environment: frameEnvironment,
         fog: fogFrame,
         fogOwner: state.fog,
+        sharedShadowVolumeOwner: state.sharedShadowVolume,
         lightShaftsOwner: state.lightShafts,
         lightShaftsSettings: scene.volumetrics.lightShafts,
         precipitationOcclusion: precipitationOcclusionFrame,
@@ -6174,20 +6131,30 @@ export class Renderer {
           scene.groundCoverSurface !== null &&
           scene.groundCoverLayers.some((l) => l.enabled) &&
           !bootstrapShading,
-        hasBendSss: (() => {
-          if (!hasLit || bootstrapShading || !this._shadowVisibilityEnabled) return false;
-          const gcActive =
-            scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
-          const cs = scene.contactShadows;
-          const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
-          if (!wanted) return false;
-          if (world.physical !== null) {
+        hasSunShadow: (() => {
+          const active = (() => {
+            if (!hasLit || bootstrapShading || world.physical === null) return false;
+            if (vsmEnabled) return true;
+            if (!this._shadowVisibilityEnabled) return false;
+            const gcActive =
+              scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
+            const cs = scene.contactShadows;
+            const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
+            if (!wanted) return false;
             const pe = scene.physical_environment;
             return pe.solarEnabled && pe.sunDirectionWorld[1] > -0.15;
+          })();
+          if (!active) {
+            this._sunShadowPass.releaseResources();
           }
-          return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
+          const wantShv =
+            world.physical !== null &&
+            Boolean(fogFrame?.froxelEnabled && fogFrame.snapshot.height.shadows);
+          if (!wantShv) {
+            state.sharedShadowVolume.releaseResources();
+          }
+          return active;
         })(),
-        hasLocalBendSss: heroContactLights.length > 0,
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
         reflectionProfile,
         reflectionResolution: reflectionSettings.reflectionResolution,
@@ -6806,7 +6773,7 @@ export class Renderer {
     this._environmentResolve?.destroy();
     this._impostorPass?.destroy();
     this._groundCoverPass?.destroy();
-    this._bendSssPass?.destroy();
+    this._sunShadowPass?.destroy();
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
     this._localExposure?.destroy();

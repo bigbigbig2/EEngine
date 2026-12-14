@@ -513,10 +513,8 @@ export class VsmReceiverDemandPass {
       if (reusable) {
         return;
       }
-      if (effectiveVsmFilterMode(input.frame.settings ?? VSM_DEFAULT_SETTINGS) === "soft-pcss") {
-        command.clearBuffer(resources.get(minimumDepth) as GPUBuffer);
-      }
       if (!input.accumulate && !unchanged) {
+        command.clearBuffer(resources.get(minimumDepth) as GPUBuffer);
         const activeBuffer = resources.get(activeWords) as GPUBuffer;
         const reset = beginNativeComputePass(command, 209, { label: "VSM/reset previous demand" });
         const pipeline = this.resetPipeline.requirePrepared();
@@ -643,6 +641,7 @@ export class VsmReceiverDemandPass {
               { binding: 4, resource: { buffer: demandBuffer } },
               { binding: 8, resource: { buffer: priorityBuffer } },
               { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
+              { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
               { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } },
               { binding: 34, resource: { buffer: resources.get(input.media.parameters) as GPUBuffer } },
               { binding: 35, resource: { buffer: resources.get(input.media.volumes) as GPUBuffer } }

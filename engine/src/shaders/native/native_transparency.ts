@@ -1,4 +1,9 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
+import {
+  NATIVE_SHARED_SHADOW_PARAMS_BINDING,
+  NATIVE_SHARED_SHADOW_VOLUME_BINDING,
+  SHARED_SHADOW_VOLUME_CONSUMER_WGSL
+} from "../lighting/shared_shadow_volume.js";
 import { projectNativeMaterial, type NativeMaterialProgram } from "./native_material.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
@@ -432,6 +437,7 @@ export function nativeTransparencyDescriptor(
     layers: "insert" | "shade" | "temporal" | "separate";
     clouds?: boolean;
     fog?: boolean;
+    sharedShadowVolume?: boolean;
     indirectFirstInstance?: boolean;
     bankCount?: number;
   }
@@ -538,6 +544,21 @@ export function nativeTransparencyDescriptor(
           { binding: 25, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d" as const } }
         ]
       : [];
+  const sharedShadowBindings: GPUBindGroupLayoutEntry[] =
+    isShadingPhase && profile.physical && !profile.unlit && profile.sharedShadowVolume
+      ? [
+          {
+            binding: NATIVE_SHARED_SHADOW_VOLUME_BINDING,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: "float" as const, viewDimension: "3d" as const }
+          },
+          {
+            binding: NATIVE_SHARED_SHADOW_PARAMS_BINDING,
+            visibility: GPUShaderStage.FRAGMENT,
+            buffer: { type: "uniform" as const }
+          }
+        ]
+      : [];
   const scalar = (name: string, fallback: string): string =>
     effectiveProgram.outputs[name] ? `values[${effectiveProgram.outputs[name]![0]}u]` : fallback;
   const bankCount = profile.bankCount ?? 4;
@@ -559,7 +580,8 @@ export function nativeTransparencyDescriptor(
       ...layout,
       ...ambientFillBindings,
       ...physicalBindings,
-      ...fogBindings
+      ...fogBindings,
+      ...sharedShadowBindings
     ],
     geometryLayout: [
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
@@ -603,6 +625,13 @@ ${
 @group(1) @binding(23) var<uniform> fog_params: FogParameters;
 @group(1) @binding(24) var fog_integrated: texture_3d<f32>;
 @group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;`
+    : ""
+}
+${
+  profile.physical && !profile.unlit && profile.sharedShadowVolume && isShadingPhase
+    ? `${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
+@group(1) @binding(${NATIVE_SHARED_SHADOW_VOLUME_BINDING}) var shared_shadow_volume: texture_3d<f32>;
+@group(1) @binding(${NATIVE_SHARED_SHADOW_PARAMS_BINDING}) var<uniform> shared_shadow_params: SharedShadowVolumeParams;`
     : ""
 }
 ${isShadingPhase ? NATIVE_DIFFUSE_AO_WGSL : ""}
@@ -709,11 +738,26 @@ ${
   var sun_visibility = 1.0;
   ${
     profile.physical
-      ? `if (native_physical_sun.solar_disabled == 0u && vsm_constants.depth_range.w != 0.0 && (fragment.flags & 4u) != 0u) {
-    var incident: GpuPrimitiveTypeTable;
-    incident.direction = normalize(native_physical_sun.sun_direction_world);
-    incident.color = vec3f(1.0);
-    sun_visibility = vsm_sample_directional(position, geometric, incident, pixel);
+      ? `if (native_physical_sun.solar_disabled == 0u && (fragment.flags & 4u) != 0u) {
+    ${
+      profile.sharedShadowVolume
+        ? `if (shared_shadow_volume_is_active(shared_shadow_params)) {
+      let shv_lin_depth = max(-(view.view_matrix * vec4f(position, 1.0)).z, 0.0);
+      let shv_sample = shared_shadow_volume_sample_world(position, shv_lin_depth, shared_shadow_params, shared_shadow_volume, air_sampler);
+      sun_visibility = clamp(dot(shv_sample.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    } else if (vsm_constants.depth_range.w != 0.0) {
+      var incident: GpuPrimitiveTypeTable;
+      incident.direction = normalize(native_physical_sun.sun_direction_world);
+      incident.color = vec3f(1.0);
+      sun_visibility = vsm_sample_directional(position, geometric, incident, pixel);
+    }`
+        : `if (vsm_constants.depth_range.w != 0.0) {
+      var incident: GpuPrimitiveTypeTable;
+      incident.direction = normalize(native_physical_sun.sun_direction_world);
+      incident.color = vec3f(1.0);
+      sun_visibility = vsm_sample_directional(position, geometric, incident, pixel);
+    }`
+    }
   }`
       : ""
   }

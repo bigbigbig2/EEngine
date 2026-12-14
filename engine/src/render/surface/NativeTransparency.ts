@@ -23,6 +23,11 @@ import {
 } from "../../gpu/PipelineCompilationQueue.js";
 import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
 import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
+import {
+  NATIVE_SHARED_SHADOW_PARAMS_BINDING,
+  NATIVE_SHARED_SHADOW_VOLUME_BINDING,
+  SHARED_SHADOW_VOLUME_PARAMS_BYTES
+} from "../../shaders/lighting/shared_shadow_volume.js";
 
 export interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
@@ -108,6 +113,9 @@ export class NativeTransparency {
   private readonly clearLayers: PreparedComputePipeline;
   private neutralAmbientFillBuffer: GPUBuffer | null = null;
   private neutralAmbientFillEntry: GPUBindGroupEntry | null = null;
+  private neutralSharedShadowTex: GPUTexture | null = null;
+  private neutralSharedShadowParams: GPUBuffer | null = null;
+  private neutralSharedShadowEntries: readonly GPUBindGroupEntry[] | null = null;
   private compositeLayout: GPUBindGroupLayout | null = null;
   private compositePipeline: GPURenderPipeline | null = null;
   private compositeReady: Promise<void> | null = null;
@@ -235,6 +243,35 @@ export class NativeTransparency {
       resource: { buffer: this.neutralAmbientFillBuffer }
     };
     return this.neutralAmbientFillEntry;
+  }
+
+  private ensureNeutralSharedShadowEntries(): readonly GPUBindGroupEntry[] {
+    if (this.neutralSharedShadowEntries !== null) {
+      return this.neutralSharedShadowEntries;
+    }
+    this.neutralSharedShadowTex = this.graphics.device.createTexture({
+      label: "Transparency/neutral SharedShadowVolume 1x1x1",
+      size: [1, 1, 1],
+      dimension: "3d",
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.neutralSharedShadowParams = this.graphics.device.createBuffer({
+      label: "Transparency/neutral SharedShadowVolume params",
+      size: SHARED_SHADOW_VOLUME_PARAMS_BYTES,
+      usage: GPUBufferUsage.UNIFORM
+    });
+    this.neutralSharedShadowEntries = [
+      {
+        binding: NATIVE_SHARED_SHADOW_VOLUME_BINDING,
+        resource: this.neutralSharedShadowTex.createView({ dimension: "3d" })
+      },
+      {
+        binding: NATIVE_SHARED_SHADOW_PARAMS_BINDING,
+        resource: { buffer: this.neutralSharedShadowParams }
+      }
+    ];
+    return this.neutralSharedShadowEntries;
   }
 
   private ensureAllocation(
@@ -429,10 +466,14 @@ export class NativeTransparency {
           const hasAmbientFill = frame.lightingEntries.some(
             (entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING
           );
+          const hasSharedShadow = frame.lightingEntries.some(
+            (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
+          );
           const lightingEntries = [
             ...frame.lightingEntries,
             { binding: 4, resource: { buffer: state.shadingView } },
-            ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()])
+            ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()]),
+            ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
           ];
           const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : route.descriptor;
           const lighting = descriptor.groups[1]!.map((layout) => {
@@ -583,10 +624,14 @@ export class NativeTransparency {
     const hasAmbientFill = frame.lightingEntries.some(
       (entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING
     );
+    const hasSharedShadow = frame.lightingEntries.some(
+      (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
+    );
     const lightingEntries = [
       ...frame.lightingEntries,
       { binding: 4, resource: { buffer: state.separateShadingView } },
-      ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()])
+      ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()]),
+      ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
     ];
 
     let indirectDraws = 0;
@@ -905,6 +950,11 @@ export class NativeTransparency {
     this.neutralAmbientFillBuffer?.destroy();
     this.neutralAmbientFillBuffer = null;
     this.neutralAmbientFillEntry = null;
+    this.neutralSharedShadowTex?.destroy();
+    this.neutralSharedShadowTex = null;
+    this.neutralSharedShadowParams?.destroy();
+    this.neutralSharedShadowParams = null;
+    this.neutralSharedShadowEntries = null;
     this.compositeParamsBuffer?.destroy();
     this.compositeParamsBuffer = null;
     this.compositePipeline = null;

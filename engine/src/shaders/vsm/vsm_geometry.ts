@@ -14,6 +14,11 @@ import { VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
 import { foliageWindConsumerWgsl } from "../foliage/foliage_wind.js";
 import { VSM_WPO_WEIGHT_WGSL } from "./vsm_foliage_wpo.js";
+import { swOmmEvalTriN3ForBufferWgsl } from "../foliage/sw_omm.js";
+import {
+  SW_OMM_CHUNK_HEADER_WORDS,
+  SW_OMM_HEADER_WORDS
+} from "../../geometry/SparseOpacityMicromap.js";
 import {
   prefixScan256Vec2InclusiveWgsl,
   prefixScan256Vec2LdsWgsl,
@@ -148,13 +153,25 @@ fn vsm_triangle_page(a: vec2f, b: vec2f, c: vec2f, rect: vec4f) -> bool {
   }
   return true;
 }
-fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
-  let origin = vec2u(page.atlas_origin & 0xffffu, page.atlas_origin >> 16u);
+fn vsm_atlas_position_slot(light: vec3f, page: VsmPageWork, use_composite: bool) -> vec4f {
+  let pitch = constants.dimensions.y + constants.dimensions.z * 2u;
+  let slots_per_axis = max(1u, constants.dimensions.w / pitch);
+  let comp_p1 = page.flags >> 16u;
+  var origin = vec2u(page.atlas_origin & 0xffffu, page.atlas_origin >> 16u);
+  if (use_composite && comp_p1 != 0u) {
+    let comp_slot = comp_p1 - 1u;
+    origin = vec2u(comp_slot % slots_per_axis, comp_slot / slots_per_axis) * pitch + vec2u(constants.dimensions.z);
+  }
   let uv = light.xy / page.cell - vec2f(page.world);
   let texel = vec2f(origin) + uv * f32(constants.dimensions.y);
-  return vec4f(texel.x / f32(constants.dimensions.w) * 2.0 - 1.0,
-    1.0 - texel.y / f32(constants.dimensions.w) * 2.0,
+  let extent_x = f32(constants.dimensions.w);
+  let extent_y = f32(select(constants.dimensions.w, constants.control.z, constants.control.z != 0u));
+  return vec4f(texel.x / extent_x * 2.0 - 1.0,
+    1.0 - texel.y / extent_y * 2.0,
     (constants.depth_range.y - light.z) * constants.depth_range.z, 1.0);
+}
+fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
+  return vsm_atlas_position_slot(light, page, false);
 }
 `;
 
@@ -193,7 +210,8 @@ fn vsm_valid_source_bounds(slot: u32) -> bool {
     atomicOr(&status.failure, 128u);
     return false;
   }
-  return true;
+  // Card H2 (VSM 2.0): valid == 2u (cleanly culled by vsm_cull_aux) or 3u (transparent tint caster) skip without failure.
+  return bounds.elements[slot].valid == 1u;
 }
 ${residentSurfaceReaderWgsl(bankCount)}
 var<workgroup> counts: vec2u;
@@ -386,9 +404,22 @@ ${windEnabled ? foliageWindConsumerWgsl(1, 2, 3, 4) : ""}
 @group(1) @binding(1) var<storage, read_write> draws: array<vec4u>;
 @group(1) @binding(5) var<storage, read_write> sw_depth: array<atomic<u32>>;
 ${windEnabled ? "@group(1) @binding(6) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
+@group(1) @binding(7) var<storage, read> sw_omm_buf: array<u32>;
 @group(0) @binding(9) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(10) var<storage, read> source_heap: array<u32>;
 ${residentGeometryBanks(0, 11, bankCount)}
+${swOmmEvalTriN3ForBufferWgsl("sw_omm_buf", "vsm_sw_omm_eval_n3")}
+fn vsm_sw_omm_tri_state(base_word: u32, tri_idx: u32) -> u32 {
+  let tri_count = sw_omm_buf[base_word];
+  if (tri_idx >= tri_count) {
+    return SW_OMM_TRI_UNKNOWN;
+  }
+  let chunk_base = base_word + ${SW_OMM_HEADER_WORDS}u + (tri_idx >> 5u) * ${SW_OMM_CHUNK_HEADER_WORDS}u;
+  let bit = tri_idx & 31u;
+  let lo_mask = sw_omm_buf[chunk_base + 1u];
+  let hi_mask = sw_omm_buf[chunk_base + 2u];
+  return ((lo_mask >> bit) & 1u) | (((hi_mask >> bit) & 1u) << 1u);
+}
 ${vsmResidentPullWgsl(windEnabled)}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 var<workgroup> wg_lx: array<f32, 256>;
@@ -430,7 +461,9 @@ fn vsm_sw_raster_triangle(
   page_index: u32,
   page: VsmPageWork,
   double_sided: bool,
-  is_dynamic_layer: bool
+  is_dynamic_layer: bool,
+  omm_base_word: u32,
+  omm_tri_idx: u32
 ) -> bool {
   if (page_index >= settings.source.x || (page.flags & 16u) != 0u) {
     return false;
@@ -461,6 +494,7 @@ fn vsm_sw_raster_triangle(
     return true;
   }
   var det_fb = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+  var swapped_12 = false;
   if (det_fb >= 0.0) {
     if (!double_sided || det_fb == 0.0) {
       return true;
@@ -472,6 +506,7 @@ fn vsm_sw_raster_triangle(
     z1 = z2;
     z2 = tmp_z;
     det_fb = -det_fb;
+    swapped_12 = true;
   }
   let q0 = vec2i(round(p0 * 256.0));
   let q1 = vec2i(round(p1 * 256.0));
@@ -499,8 +534,6 @@ fn vsm_sw_raster_triangle(
   if (abs(det_fb) < 1e-6) {
     return false;
   }
-  // Canonical CW in Y-down framebuffer (det_fb < 0): left edge goes down (dy > 0),
-  // top horizontal edge goes left (dy == 0 && dx < 0).
   let bias0 = select(-1, 0, d0.y > 0 || (d0.y == 0 && d0.x < 0));
   let bias1 = select(-1, 0, d1.y > 0 || (d1.y == 0 && d1.x < 0));
   let bias2 = select(-1, 0, d2.y > 0 || (d2.y == 0 && d2.x < 0));
@@ -511,6 +544,7 @@ fn vsm_sw_raster_triangle(
   let step_x = vec3i(d0.y * 256, d1.y * 256, d2.y * 256);
   let step_y = vec3i(-d0.x * 256, -d1.x * 256, -d2.x * 256);
   let inv_det = 1.0 / det_fb;
+  let inv_area2 = 1.0 / f32(area2);
   let u1 = p1 - p0;
   let u2 = p2 - p0;
   let dz1 = z1 - z0;
@@ -520,6 +554,8 @@ fn vsm_sw_raster_triangle(
   var row_z = z0 + dz_dx * (f32(min_x) + 0.5 - p0.x) + dz_dy * (f32(min_y) + 0.5 - p0.y);
   let layer_base = select(0u, settings.source.w, is_dynamic_layer);
   let page_base = layer_base + page_index * settings.source.y;
+  let use_omm = omm_base_word != 0xffffffffu;
+  var any_unknown = false;
   for (var y = min_y; y <= max_y; y++) {
     var e0 = row_e0;
     var e1 = row_e1;
@@ -529,10 +565,26 @@ fn vsm_sw_raster_triangle(
     for (var x = min_x; x <= max_x; x++) {
       if ((e0 | e1 | e2) >= 0) {
         if (z > 0.0 && z <= 1.0) {
-          let z_bits = bitcast<u32>(z);
-          let addr = row_offset + u32(x);
-          if (z_bits > atomicLoad(&sw_depth[addr])) {
-            atomicMax(&sw_depth[addr], z_bits);
+          var write_texel = true;
+          if (use_omm) {
+            let bu_raw = clamp(f32(e1) * inv_area2, 0.0, 1.0);
+            let bv_raw = clamp(f32(e2) * inv_area2, 0.0, 1.0);
+            let bu = select(bu_raw, bv_raw, swapped_12);
+            let bv = select(bv_raw, bu_raw, swapped_12);
+            let sub_state = vsm_sw_omm_eval_n3(omm_base_word, omm_tri_idx, bu, bv);
+            if (sub_state == SW_OMM_STATE_TRANSPARENT) {
+              write_texel = false;
+            } else if (sub_state != SW_OMM_STATE_OPAQUE) {
+              write_texel = false;
+              any_unknown = true;
+            }
+          }
+          if (write_texel) {
+            let z_bits = bitcast<u32>(z);
+            let addr = row_offset + u32(x);
+            if (z_bits > atomicLoad(&sw_depth[addr])) {
+              atomicMax(&sw_depth[addr], z_bits);
+            }
           }
         }
       }
@@ -546,7 +598,7 @@ fn vsm_sw_raster_triangle(
     row_e2 += step_y.z;
     row_z += dz_dy;
   }
-  return true;
+  return !any_unknown;
 }
 
 @compute @workgroup_size(1)
@@ -705,8 +757,30 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   let is_opaque = (header.attributes & ${VSM_ATTRIBUTE_OPAQUE_SW_BIT}u) != 0u;
   let double_sided = (bin & 1u) != 0u;
   let opaque_single_sided = is_opaque && !double_sided;
-  let can_sw = is_opaque && settings.source.x > 0u;
-  if (triangle < count.y) {
+  var tri_omm_base = 0xffffffffu;
+  var tri_omm_idx = triangle;
+  var tri_omm_discard = false;
+  var tri_omm_solid = false;
+  if (!is_opaque && arrayLength(&sw_omm_buf) >= 4u) {
+    let map_count = sw_omm_buf[0];
+    if (header.instance_slot < map_count) {
+      let base_w = sw_omm_buf[1u + header.instance_slot * 2u];
+      let tri_base = sw_omm_buf[2u + header.instance_slot * 2u];
+      if (base_w != 0xffffffffu && base_w < arrayLength(&sw_omm_buf)) {
+        tri_omm_idx = tri_base + triangle;
+        let t_state = vsm_sw_omm_tri_state(base_w, tri_omm_idx);
+        if (t_state == SW_OMM_TRI_TRANSPARENT) {
+          tri_omm_discard = true;
+        } else if (t_state == SW_OMM_TRI_OPAQUE) {
+          tri_omm_solid = true;
+        } else if (t_state == SW_OMM_TRI_MIXED) {
+          tri_omm_base = base_w;
+        }
+      }
+    }
+  }
+  let can_sw = (is_opaque || tri_omm_solid || tri_omm_base != 0xffffffffu) && settings.source.x > 0u;
+  if (triangle < count.y && !tri_omm_discard) {
     var ids = resident_triangle(cluster, triangle);
     if (wg_mirror != 0u) {
       ids = ids.xzy;
@@ -728,7 +802,7 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
             let page_work = allocation.records[page];
             if (vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(page_work))) {
               var handled_sw = false;
-              // V2-W3: Force coarse fallback pages (VSM_PAGE_COARSE = 16u) onto HW ROP to eliminate SW atomic spikes.
+              // V2-W3 + Card H2 SW-OMM: solid opaque or N=3 SW-OMM resolved subtris execute in 24.8 atomicMax SW raster.
               if (can_sw && (page_work.flags & 16u) == 0u) {
                 handled_sw = vsm_sw_raster_triangle(
                   a.xy,
@@ -738,7 +812,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
                   page,
                   page_work,
                   double_sided,
-                  is_dynamic_layer
+                  is_dynamic_layer,
+                  select(tri_omm_base, 0xffffffffu, is_opaque || tri_omm_solid),
+                  tri_omm_idx
                 );
               }
               if (handled_sw) {

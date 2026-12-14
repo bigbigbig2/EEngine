@@ -51,6 +51,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   entry.reserved_0++;
   entry.deferred_caster_depth = 0u;
+  if ((constants.atlas_axis & 0x10000u) == 0u) {
+    entry.fallback_mip = entry.fallback_mip & 0xffffu;
+  }
   entry.flags = (entry.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
   slot_meta.flags = (slot_meta.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
   slot_meta.reserved_0 = entry.reserved_0;

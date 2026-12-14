@@ -97,14 +97,25 @@ export function vsmGeometryProfile(
     },
     { entries: [storage(0, "storage")] }
   ];
+  // Lean Group 0 for emit_triangles (omits unused bindings 2 & 8 so adding sw_omm_buf stays at 14 <= 15 storage bindings).
+  const emitGroup0Layout = {
+    entries: [
+      uniform(0, 64),
+      uniform(1, VSM_PROJECTION_CONSTANT_BYTES),
+      ...[4, 9, 10, ...streamBankBindings].map((binding) => storage(binding, "read-only-storage")),
+      ...[3, 5, 6, 7].map((binding) => storage(binding, "storage"))
+    ]
+  };
   const swStorageEntry = storage(5, "storage");
+  const swOmmEntry = storage(7, "read-only-storage");
   const emitGroup1Entries = streamWind
     ? [
         ...foliageWindConsumerLayoutEntries(2, 3, 4, GPUShaderStage.COMPUTE),
         swStorageEntry,
-        storage(6, "read-only-storage")
+        storage(6, "read-only-storage"),
+        swOmmEntry
       ]
-    : [swStorageEntry];
+    : [swStorageEntry, swOmmEntry];
   const clearSwGroup1Entries = [swStorageEntry];
   const sourceCode = vsmSourcePrepareWgsl(attributes, pageWords, bankCount);
   const streamCode = vsmTriangleStreamWgsl(
@@ -122,7 +133,7 @@ export function vsmGeometryProfile(
         entryPoint === "prepare_source"
           ? sourceLayouts
           : [
-              streamLayouts[0]!,
+              entryPoint === "emit_triangles" ? emitGroup0Layout : streamLayouts[0]!,
               entryPoint === "emit_triangles"
                 ? { entries: emitGroup1Entries }
                 : entryPoint === "clear_sw_depth"
@@ -279,9 +290,12 @@ export class VsmGeometryRaster {
   private readonly swFlushGreaterPipeline: GPURenderPipeline | null;
   private readonly swFlushAlwaysGroup: GPUBindGroup | null;
   private readonly swFlushGreaterGroup: GPUBindGroup | null;
+  private readonly swFlushDynAlwaysGroup: GPUBindGroup | null;
+  private readonly swFlushDynGreaterGroup: GPUBindGroup | null;
   private readonly swClearGroup: GPUBindGroup;
   private readonly sourceGroups: readonly GPUBindGroup[];
   private readonly streamGroups: readonly GPUBindGroup[];
+  private readonly emitStreamGroups: readonly GPUBindGroup[];
   private readonly sourceAttributes: GPUBindGroup;
   private readonly dispatchGroup: GPUBindGroup;
   private readonly binGroup: GPUBindGroup;
@@ -309,6 +323,7 @@ export class VsmGeometryRaster {
       pageCapacity: number;
       maxBytes: number;
       mode?: VsmGeometryRasterMode;
+      swOmmBuffer?: GPUBuffer;
     }>,
     reuse?: VsmGeometryRaster
   ) {
@@ -343,7 +358,7 @@ export class VsmGeometryRaster {
             : 0),
         0
       );
-    const swFlushParamsBytes = alignment * 2;
+    const swFlushParamsBytes = alignment * 4;
     const swMaxBudget = Math.floor(
       Math.max(0, input.maxBytes - baseFixedBytes - swFlushParamsBytes - 8192) * 0.5
     );
@@ -547,6 +562,8 @@ export class VsmGeometryRaster {
         entries([[5, this.swDepth]])
       );
       const windBindings = mode === "unified" ? null : graphics.globalWind.bindings;
+      const swOmmBuf =
+        input.swOmmBuffer ?? buffer("sw omm empty", 16, GPUBufferUsage.STORAGE, new Uint32Array([0, 0, 0, 0]));
       this.passiveGroup = makeGroup(
         this.compute.get("emit_triangles")!.getBindGroupLayout(1),
         windBindings
@@ -555,15 +572,21 @@ export class VsmGeometryRaster {
               { binding: 3, resource: windBindings.textureView },
               { binding: 4, resource: windBindings.sampler },
               { binding: 5, resource: { buffer: this.swDepth } },
-              { binding: 6, resource: { buffer: input.geometry.sourceInstances! } }
+              { binding: 6, resource: { buffer: input.geometry.sourceInstances! } },
+              { binding: 7, resource: { buffer: swOmmBuf } }
             ]
-          : [{ binding: 5, resource: { buffer: this.swDepth } }]
+          : [
+              { binding: 5, resource: { buffer: this.swDepth } },
+              { binding: 7, resource: { buffer: swOmmBuf } }
+            ]
       );
       if (swPlan.enabled) {
         const skipDynamicOnly = mode === "separated" ? 1 : 0;
-        const flushParamWords = new Uint32Array((swFlushParamsBytes) / 4);
+        const flushParamWords = new Uint32Array(swFlushParamsBytes / 4);
         flushParamWords.set([0, swPlan.swPageCapacity, skipDynamicOnly, 0], 0);
         flushParamWords.set([0, swPlan.swPageCapacity, skipDynamicOnly, 1], alignment / 4);
+        flushParamWords.set([swPlan.layerStrideWords, swPlan.swPageCapacity, 0, 0], (alignment * 2) / 4);
+        flushParamWords.set([swPlan.layerStrideWords, swPlan.swPageCapacity, 0, 1], (alignment * 3) / 4);
         const flushParamsBuffer = buffer(
           "sw flush parameters",
           flushParamWords.byteLength,
@@ -586,11 +609,31 @@ export class VsmGeometryRaster {
           { binding: 2, resource: { buffer: this.swDepth } },
           { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment, size: 16 } }
         ]);
+        this.swFlushDynAlwaysGroup =
+          mode === "separated"
+            ? makeGroup(alwaysPipeline.getBindGroupLayout(0), [
+                { binding: 0, resource: { buffer: input.constants } },
+                { binding: 1, resource: { buffer: input.allocation } },
+                { binding: 2, resource: { buffer: this.swDepth } },
+                { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment * 2, size: 16 } }
+              ])
+            : null;
+        this.swFlushDynGreaterGroup =
+          mode === "separated"
+            ? makeGroup(greaterPipeline.getBindGroupLayout(0), [
+                { binding: 0, resource: { buffer: input.constants } },
+                { binding: 1, resource: { buffer: input.allocation } },
+                { binding: 2, resource: { buffer: this.swDepth } },
+                { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment * 3, size: 16 } }
+              ])
+            : null;
       } else {
         this.swFlushAlwaysPipeline = null;
         this.swFlushGreaterPipeline = null;
         this.swFlushAlwaysGroup = null;
         this.swFlushGreaterGroup = null;
+        this.swFlushDynAlwaysGroup = null;
+        this.swFlushDynGreaterGroup = null;
       }
       this.sourceGroups = Array.from({ length: this.plan.chunkCount }, (_, chunk) =>
         makeGroup(sourcePipeline.getBindGroupLayout(0), [
@@ -619,6 +662,23 @@ export class VsmGeometryRaster {
             [6, records],
             [7, states],
             [8, indices],
+            [9, input.geometry.instances],
+            [10, input.geometry.residentClusters],
+            ...input.geometry.banks.map((bank, index) => [11 + index, bank] as const)
+          ])
+        ])
+      );
+      const emitPipeline = this.compute.get("emit_triangles")!;
+      this.emitStreamGroups = Array.from({ length: this.plan.chunkCount }, (_, chunk) =>
+        makeGroup(emitPipeline.getBindGroupLayout(0), [
+          { binding: 0, resource: { buffer: chunks, offset: chunk * alignment, size: 64 } },
+          ...entries([
+            [1, input.constants],
+            [3, prepared],
+            [4, input.allocation],
+            [5, input.status],
+            [6, records],
+            [7, states],
             [9, input.geometry.instances],
             [10, input.geometry.residentClusters],
             ...input.geometry.banks.map((bank, index) => [11 + index, bank] as const)
@@ -719,9 +779,15 @@ export class VsmGeometryRaster {
     }
   }
 
-  private encodeSwFlush(pass: GPURenderPassEncoder, always: boolean): void {
+  private encodeSwFlush(pass: GPURenderPassEncoder, always: boolean, dynamicComposite = false): void {
     const pipeline = always ? this.swFlushAlwaysPipeline : this.swFlushGreaterPipeline;
-    const group = always ? this.swFlushAlwaysGroup : this.swFlushGreaterGroup;
+    const group = dynamicComposite
+      ? always
+        ? this.swFlushDynAlwaysGroup
+        : this.swFlushDynGreaterGroup
+      : always
+        ? this.swFlushAlwaysGroup
+        : this.swFlushGreaterGroup;
     if (!pipeline || !group) {
       return;
     }
@@ -739,8 +805,7 @@ export class VsmGeometryRaster {
     separated?: Readonly<{
       beginStaticRaster: () => GPURenderPassEncoder;
       clearStatic: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
-      restoreStaticAlways: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
-      restoreStaticGreater: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
+      mergeStaticIntoDynamicSw: (command: GPUCommandContext) => void;
     }>,
     replaceClearWithSwFlush = false
   ): void {
@@ -761,7 +826,11 @@ export class VsmGeometryRaster {
       pass.setPipeline(this.compute.get(entry)!);
       pass.setBindGroup(
         0,
-        entry === "prepare_source" ? this.sourceGroups[chunk]! : this.streamGroups[chunk]!
+        entry === "prepare_source"
+          ? this.sourceGroups[chunk]!
+          : entry === "emit_triangles"
+            ? this.emitStreamGroups[chunk]!
+            : this.streamGroups[chunk]!
       );
       pass.setBindGroup(
         1,
@@ -798,17 +867,20 @@ export class VsmGeometryRaster {
       if (this.mode === "separated" && separated) {
         const staticPass = separated.beginStaticRaster();
         if (this.swPlan.enabled) {
-          this.encodeSwFlush(staticPass, firstBatch && chunk === 0);
+          this.encodeSwFlush(staticPass, firstBatch && chunk === 0, false);
         } else if (firstBatch && chunk === 0) {
           separated.clearStatic(staticPass, this.indirect);
         }
         staticPass.executeBundles(this.staticRasterBundles![chunk]!);
         staticPass.end();
+        // Single-pool VSM 2.0: read cached static slots from atlasDepth, merge dynamic SW depth,
+        // then flush & rasterize dynamic WPO bundles into paired composite_slots in the SAME atlasDepth.
+        if (this.swPlan.enabled) {
+          separated.mergeStaticIntoDynamicSw(command);
+        }
         const composedPass = beginRaster();
-        if (firstBatch && chunk === 0) {
-          separated.restoreStaticAlways(composedPass, this.indirect);
-        } else {
-          separated.restoreStaticGreater(composedPass, this.indirect);
+        if (this.swPlan.enabled) {
+          this.encodeSwFlush(composedPass, firstBatch && chunk === 0, true);
         }
         composedPass.executeBundles(this.dynamicRasterBundles![chunk]!);
         composedPass.end();

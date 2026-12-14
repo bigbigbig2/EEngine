@@ -198,7 +198,7 @@ export function evaluateHalfGiPlaneBilateralWeight(input: {
   };
 }
 
-const DEFERRED_SETTINGS_AND_VIEW_WGSL = /* wgsl */ `
+export const DEFERRED_SETTINGS_AND_VIEW_WGSL = /* wgsl */ `
 struct NativeSurfaceSettings {
   source: vec4u,
   source_payload: vec4u,
@@ -3763,7 +3763,6 @@ export function opaqueDeferredEnvGiWgsl(
   const hasDebugView = profile.debugView === true;
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
-  const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
   const hasAo = profile.ambientOcclusion !== "off";
   const H = useF16 ? "f16" : "f32";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
@@ -4135,9 +4134,7 @@ ${deferredEnvOcclusionFunctionWgsl(profile.ambientOcclusion, gi)}
 ${
   sunShadows
     ? `@group(1) @binding(${DEFERRED_SUN_BEND_SSS_BINDING}) var sun_shadow_mask: texture_2d<f32>;`
-    : bendSss
-      ? `@group(1) @binding(${DEFERRED_SUN_BEND_SSS_BINDING}) var bend_sss_mask: texture_2d<f32>;`
-      : ""
+    : ""
 }
 @group(1) @binding(15) var environment_sampler: sampler;
 ${allowAmbientFill ? `@group(1) @binding(${NATIVE_AMBIENT_FILL_BINDING}) var<uniform> ambient_fill: AmbientFillUniform;` : ""}
@@ -4629,7 +4626,7 @@ fn main(
       (native_physical_sun.sun_direction_world.y > -0.15);
     let moon_active = (native_physical_sun.moon_intensity > 0.0) &&
       (native_physical_sun.moon_direction_world.y > -0.15);
-    var sun_shadow = 1.0;
+    var sun_shadow_rgb = vec3f(1.0);
     var run_sun = direct_enabled && (sun_active || moon_active);
     ${
       sunShadows
@@ -4639,13 +4636,9 @@ fn main(
       vsm_debug_rgb = shadow_sample.rgb;
       run_sun = false;
     } else {
-      sun_shadow = shadow_sample.r;
+      sun_shadow_rgb = shadow_sample.rgb;
     }`
-        : bendSss
-          ? `if (run_sun && (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-      sun_shadow = min(sun_shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r);
-    }`
-          : ""
+        : ""
     }
     if (run_sun) {
       let sun_dir = normalize(native_physical_sun.sun_direction_world);
@@ -4717,11 +4710,13 @@ fn main(
         let scr_micro = deferred_micro_aperture(dot(select(normal, vbao_unpack_oct8(sun_vp.y & 0xffffu), sun_vp_ok), sun_dir), select(1.0, unpack4x8unorm(sun_vp.x).x, sun_vp_ok));`
             : `let scr_micro = deferred_micro_aperture(no_l_raw, 1.0);`
         }
-        let vis = min(saturate(sun_shadow), min(mat_micro, scr_micro));
+        let vis_rgb = min(clamp(sun_shadow_rgb, vec3f(0.0), vec3f(1.0)), vec3f(min(mat_micro, scr_micro)));
+        let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));
         let receives_shadow = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
-        if (!(${sunShadows || bendSss ? "receives_shadow && vis == 0.0" : "false"})) {
+        if (!(${sunShadows ? "receives_shadow && vis == 0.0" : "false"})) {
           var incident = atmosphere_sun_irradiance_uniform(position, native_physical_sun);
           ${clouds ? "incident *= cloud_solar_world(position);" : ""}
+          incident *= select(vec3f(1.0), vis_rgb / max(vis, 1.0e-4), vis > 1.0e-4);
           let base_a_raw = mat_roughness * mat_roughness;
           let base_a = sqrt(base_a_raw * base_a_raw + 5.405625e-6);
           let sun_dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, mat_roughness);

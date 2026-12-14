@@ -975,7 +975,6 @@ export function nativeSurfaceDescriptor(
         sunShadows: !!profile.physicalSun,
         vsmFilter: profile.vsmFilter ?? ("stable-pcf" as const),
         clouds: !!profile.clouds,
-        bendSss: false,
         globalIllumination: !!profile.globalIllumination,
         localLights: profile.localLights !== false,
         localShadows: !!profile.localShadows && profile.localLights !== false,

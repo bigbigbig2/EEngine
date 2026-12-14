@@ -8,6 +8,7 @@ import { CloudView } from "./environment/CloudView.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
+import { SharedShadowVolumePass } from "./lighting/SharedShadowVolumePass.js";
 import { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import {
@@ -52,6 +53,7 @@ export class ViewRenderState {
   readonly lightningBolt: LightningBoltPass;
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
+  readonly sharedShadowVolume: SharedShadowVolumePass;
   readonly prevLit: PrevLitHistory;
   reflection: SssrRuntime | null = null;
   reflectionReady: Promise<void> | null = null;
@@ -124,6 +126,7 @@ export class ViewRenderState {
     this.lightningBolt = new LightningBoltPass(device, graphics.resource_accounting);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
+    this.sharedShadowVolume = new SharedShadowVolumePass(device, graphics.resource_accounting);
     this.prevLit = new PrevLitHistory(device, graphics.resource_accounting);
     this.targets.initializeDepth(graphics.textures, 1, 1);
   }
@@ -136,6 +139,7 @@ export class ViewRenderState {
     this.seed.invalidate();
     this.reflection?.invalidate();
     this.fog.resetHistory();
+    this.sharedShadowVolume.invalidate();
     this.precipitationOcclusion.invalidate();
     this.precipitation.invalidate();
     this.lightningBolt.invalidate();
@@ -189,6 +193,7 @@ export class ViewRenderState {
     this.exposure.destroy();
     this.lighting.destroy();
     this.localLights.destroy();
+    this.sharedShadowVolume.destroy();
     this.prevLit.destroy();
     this.reflection?.destroy();
     this.targets.destroy();

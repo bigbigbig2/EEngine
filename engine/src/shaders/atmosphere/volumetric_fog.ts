@@ -23,6 +23,7 @@ import {
 } from "../../gpu/LightDatabase.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { cloudBindingsWgsl } from "../clouds.js";
+import { SHARED_SHADOW_VOLUME_CONSUMER_WGSL } from "../lighting/shared_shadow_volume.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "./runtime.js";
 import { FOG_CORE_TYPES_WGSL, FOG_TYPES_AND_SAMPLING_WGSL } from "./height_fog.js";
 import { GLOBAL_WIND_TYPES_WGSL } from "./wind.js";
@@ -146,29 +147,37 @@ fn fog_point_has_media(
  */
 export function volumetricFogInjectScatterWgsl(
   withShadows: boolean,
-  withLocalLights: boolean
+  withLocalLights: boolean,
+  withSharedShadowVolume = false
 ): string {
   const lightDbRead = withLocalLights
     ? `${LIGHT_DATABASE_READ_CHUNK.compile().text}
 ${LOCAL_LIGHT_TYPES_WGSL}`
     : "";
 
-  const vsmBlock = withShadows
-    ? `${
-        withLocalLights
-          ? ""
-          : `struct GpuPrimitiveTypeTable {
+  const vsmBlock =
+    withShadows && !withSharedShadowVolume
+      ? `${
+          withLocalLights
+            ? ""
+            : `struct GpuPrimitiveTypeTable {
   direction: vec3f,
   color: vec3f,
   radius: f32,
   distance: f32,
 }
 `
-      }${vsmSamplingWgsl(false, "point")}
+        }${vsmSamplingWgsl(false, "point")}
 @group(1) @binding(0) var<uniform> vsm_constants: VsmSamplingConstants;
 @group(1) @binding(1) var<storage, read> vsm_sampling_descriptors: array<VsmSamplingDescriptor>;
 @group(1) @binding(2) var vsm_atlas_depth: texture_depth_2d;
 @group(1) @binding(3) var vsm_atlas_sampler: sampler;`
+      : "";
+
+  const sharedShadowBlock = withSharedShadowVolume
+    ? `${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
+@group(1) @binding(8) var shared_shadow_volume: texture_3d<f32>;
+@group(1) @binding(9) var<uniform> shared_shadow_params: SharedShadowVolumeParams;`
     : "";
 
   const localLightBindings = withLocalLights
@@ -272,6 +281,7 @@ ${FOG_LOCAL_VOLUME_WGSL}
 ${cloudBindingsWgsl(0, 11, true)}
 ${lightDbRead}
 ${vsmBlock}
+${sharedShadowBlock}
 
 @group(0) @binding(0) var<uniform> fog: FogParameters;
 @group(0) @binding(1) var<uniform> environment: PhysicalEnvironmentParameters;
@@ -493,31 +503,47 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && environment.solar_disabled == 0u) {
       let sun_irr = atmosphere_sun_direct_irradiance(sample_world, environment, trans_lut, linear_sampler);
       if (any(sun_irr > vec3f(1e-7))) {
-        var sun_vis = 1.0;
+        var sun_vis_rgb = vec3f(1.0);
         ${
-          withShadows
-            ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
+          withSharedShadowVolume
+            ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u && shared_shadow_volume_is_active(shared_shadow_params)) {
+          // Card H2 Pillar 4: single hardware trilinear tap into 64x36x32 SharedShadowVolume
+          // (combines short-range CWBVH-8 RGB tinted glass shadows + VSM 2.0 + 16 m Cloud BSM).
+          let sv_uv = select(center_uv, jittered_uv, reproject_amount > 0.001);
+          let sv_depth = select(fog_froxel_slice_to_depth(center_slice, near_m, far_m), jittered_depth, reproject_amount > 0.001);
+          let raw_sv = shared_shadow_volume_sample_uvw(sv_uv, sv_depth, shared_shadow_params, shared_shadow_volume, linear_sampler).rgb;
+          let vsm_ms_floor = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable;
+          sun_vis_rgb = mix(vec3f(vsm_ms_floor), vec3f(1.0), clamp(raw_sv, vec3f(0.0), vec3f(1.0)));
+        } else if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+          let raw_cloud_vis = cloud_solar_world(sample_world);
+          let cloud_ms_floor = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable;
+          sun_vis_rgb *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
+        }`
+            : `${
+                withShadows
+                  ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
           var incident: GpuPrimitiveTypeTable;
           incident.direction = sun_dir;
           incident.color = vec3f(1.0);
           let raw_vsm = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
           // Crisp colonnade god rays in light mist; softly diffused by multi-scattering in 0.4 km soup fog.
           let vsm_ms_floor = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable;
-          sun_vis = mix(vsm_ms_floor, 1.0, raw_vsm);
+          sun_vis_rgb = vec3f(mix(vsm_ms_floor, 1.0, raw_vsm));
         }`
-            : ""
-        }
+                  : ""
+              }
         if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
           let raw_cloud_vis = cloud_solar_world(sample_world);
           // Clear/morning mist preserves dramatic cloud-gap god rays (floor ~0.18); dense 0.4 km fog
           // raises the multi-scattering floor to 0.78 (matching far analytic fog 0.72), eliminating
           // razor-sharp dark-navy diagonal shadow walls slicing across thick soup fog.
           let cloud_ms_floor = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable;
-          sun_vis *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
+          sun_vis_rgb *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
+        }`
         }
         let cos_theta = dot(view_dir, sun_dir);
         let inscatter_tint = fog.inscatter_color_and_max_opacity.rgb;
-        if (sun_vis > 1e-5) {
+        if (any(sun_vis_rgb > vec3f(1e-5))) {
           var eff_g_sun = effective_g;
           var eff_exp_sun = fog.inscatter_exp_and_filter.x;
           var self_atten = 1.0;
@@ -527,22 +553,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             self_atten = mix(0.22, 1.0, sun_self_t);
           }
           let phase = fog_solar_phase(cos_theta, eff_g_sun, eff_exp_sun, false);
-          in_scattering += scattering * sun_irr * inscatter_tint * (sun_vis * phase * self_atten);
+          in_scattering += scattering * sun_irr * inscatter_tint * sun_vis_rgb * (phase * self_atten);
         }
         // Energy-conserving 2nd-octave isotropic multiple scattering + sunlit ground bounce in dense fog:
         // matches Analytic Height Fog so thick 0.4 km fog stays luminous and seamless across the Froxel boundary.
         if (ms_enable > 0.0 && thick_fog > 1e-4) {
-          let ms_shadow = mix(0.55, 1.0, sun_vis);
+          let ms_shadow = mix(vec3f(0.55), vec3f(1.0), sun_vis_rgb);
           let ms_phase = mix(FOG_INV_4PI, fog_hg_phase(0.28, cos_theta), 0.35);
           let ms_energy = thick_fog * 0.58 * ms_enable;
           in_scattering +=
-            scattering * sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * (ms_phase * ms_shadow * ms_energy);
+            scattering * sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * ms_shadow * (ms_phase * ms_energy);
         }
         if (ms_enable > 0.0) {
           let ground_bounce =
             sun_irr *
             environment.ground_albedo *
-            (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * mix(0.45, 1.0, sun_vis) * ms_enable);
+            mix(vec3f(0.45), vec3f(1.0), sun_vis_rgb) *
+            (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * ms_enable);
           in_scattering += scattering * ground_bounce;
         }
       }

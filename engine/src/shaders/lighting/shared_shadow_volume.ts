@@ -1,0 +1,385 @@
+/**
+ * Card H2 (V2-H2-Ultra Pillar 4): Shared `64x36x32` Froxel / Forward-Transparency Shadow Volume.
+ *
+ * Unifies direct volumetric & forward-transparent sun visibility into ONE compact double-buffered
+ * `rgba16float` 3D grid (`2 x 64 x 36 x 32 x 8 B = 1,179,648 B = 1.125 MiB`), strictly `0 Pass / 0 B`
+ * when neither shadowed Froxel Fog nor forward Transparency is active.
+ *
+ * Each froxel combines:
+ *   - Short-range inline `Merged-CWBVH-8` (`sh_trace_shadow_ray`, `[0, 39 m]` smooth handoff to `[45 m]`)
+ *     including generic arbitrary-mesh dual-interface Fresnel + Beer-Lambert RGB tint for stained/colored glass
+ *     (zero primitive/cylinder caustic hacks!).
+ *   - `VSM 2.0` borderless single-pool directional shadow (`vsm_sample_directional`).
+ *   - `16 m` Cloud BSM (`cloud_solar_world`) when volumetric clouds are active.
+ *
+ * Evaluated at `0.5 ray/froxel/frame` via 3D spatiotemporal checkerboard (`((x ^ y ^ z ^ frame) & 1) == 0`)
+ * with previous-frame frustum reprojection (`alpha = 0.25` active / reuse history on inactive).
+ * Consumed with ONE hardware trilinear lookup by BOTH `FogView/InjectAndScatter` (colored volumetric light
+ * beams!) and `NativeTransparency` (ready for Card I/M6).
+ */
+import {
+  GI_CWBVH8_MASK_ALPHA_OMM,
+  GI_CWBVH8_MASK_OPAQUE,
+  GI_CWBVH8_MASK_TRANSPARENT_TINT,
+  giCwbvh8ShadowInlineWgsl
+} from "../gi/gi_cwbvh8.js";
+import { cloudBindingsWgsl } from "../clouds.js";
+import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
+
+export const SHARED_SHADOW_VOLUME_DIMS = Object.freeze([64, 36, 32] as const);
+export const SHARED_SHADOW_VOLUME_FORMAT = "rgba16float" as const;
+/** Double-buffered `64 x 36 x 32` `rgba16float` (8 B/froxel x 2) = 1,179,648 B (1.125 MiB). */
+export const SHARED_SHADOW_VOLUME_BYTES =
+  2 *
+  SHARED_SHADOW_VOLUME_DIMS[0] *
+  SHARED_SHADOW_VOLUME_DIMS[1] *
+  SHARED_SHADOW_VOLUME_DIMS[2] *
+  8;
+export const SHARED_SHADOW_VOLUME_PARAMS_BYTES = 256;
+
+export const NATIVE_SHARED_SHADOW_VOLUME_BINDING = 13;
+export const NATIVE_SHARED_SHADOW_PARAMS_BINDING = 28;
+
+export const SHARED_SHADOW_VOLUME_FLAGS = Object.freeze({
+  active: 1 << 0,
+  historyValid: 1 << 1,
+  vsmActive: 1 << 2,
+  cloudsActive: 1 << 3,
+  cwbvhActive: 1 << 4,
+  transmissive: 1 << 5
+} as const);
+
+export interface SharedShadowVolumeParamsInput {
+  readonly inverseViewProjection: ArrayLike<number>;
+  readonly prevViewProjection: ArrayLike<number>;
+  readonly currViewProjection: ArrayLike<number>;
+  readonly cameraPosition: readonly [number, number, number];
+  readonly sunDirectionToLight: readonly [number, number, number];
+  readonly nearDistance: number;
+  readonly farDistance: number;
+  readonly frameIndex: number;
+  readonly active: boolean;
+  readonly historyValid: boolean;
+  readonly vsmActive: boolean;
+  readonly cloudsActive: boolean;
+  readonly cwbvhActive: boolean;
+  readonly transmissive: boolean;
+  readonly cwbvhMaxDist?: number;
+  readonly temporalAlpha?: number;
+}
+
+/**
+ * Exponential froxel slice-to-depth mapping (matches `FogView` `fog_slice_to_depth` exactly so
+ * near-field 0.5..45 m gets high Z precision while reaching 300 m for far god rays).
+ */
+export function sharedShadowSliceToDepthCpu(sliceNorm: number, near: number, far: number): number {
+  const n = Math.max(near, 0.05);
+  const f = Math.max(far, n + 1.0);
+  const s = Math.max(0, Math.min(1, sliceNorm));
+  return n * Math.pow(f / n, s);
+}
+
+/** Inverse exponential depth-to-slice mapping `[0, 1]`. */
+export function sharedShadowDepthToSliceCpu(linearDepth: number, near: number, far: number): number {
+  const n = Math.max(near, 0.05);
+  const f = Math.max(far, n + 1.0);
+  const d = Math.max(n, Math.min(f, linearDepth));
+  return Math.log(d / n) / Math.max(Math.log(f / n), 1e-6);
+}
+
+/**
+ * Pure CPU exact mirror of generic arbitrary-mesh dual-interface Schlick Fresnel + Beer-Lambert RGB
+ * transmittance (`gi_cwbvh8.ts:sh_inline_fresnel_t` + `exp(-sigma_a * slabDist)`). Zero primitive hacks.
+ */
+export function evaluateBeerLambertDualFresnelCpu(input: {
+  readonly sigmaA: readonly [number, number, number];
+  readonly ior: number;
+  readonly pathLengthM: number;
+  readonly cosEnter: number;
+  readonly cosExit?: number;
+}): readonly [number, number, number] {
+  const fresnelT = (cosT: number, ior: number): number => {
+    const eta = Math.max(ior, 1.0);
+    const r0 = (eta - 1.0) / (eta + 1.0);
+    const f0 = r0 * r0;
+    const om = Math.max(0, Math.min(1, 1 - Math.max(0, Math.min(1, cosT))));
+    const f = f0 + (1 - f0) * om * om * om * om * om;
+    return Math.max(0, Math.min(1, 1 - f));
+  };
+  const d = Math.max(0.001, input.pathLengthM);
+  const tF0 = fresnelT(input.cosEnter, input.ior);
+  const tF1 = fresnelT(input.cosExit ?? input.cosEnter, input.ior);
+  const fProd = tF0 * tF1;
+  return [
+    Math.exp(-Math.max(0, input.sigmaA[0]) * d) * fProd,
+    Math.exp(-Math.max(0, input.sigmaA[1]) * d) * fProd,
+    Math.exp(-Math.max(0, input.sigmaA[2]) * d) * fProd
+  ];
+}
+
+export function packSharedShadowVolumeParams(
+  input: SharedShadowVolumeParamsInput,
+  target = new ArrayBuffer(SHARED_SHADOW_VOLUME_PARAMS_BYTES)
+): ArrayBuffer {
+  const f32 = new Float32Array(target);
+  const u32 = new Uint32Array(target);
+  for (let i = 0; i < 16; i++) {
+    f32[i] = Number(input.inverseViewProjection[i] ?? 0);
+    f32[16 + i] = Number(input.prevViewProjection[i] ?? 0);
+    f32[32 + i] = Number(input.currViewProjection[i] ?? 0);
+  }
+  const near = Math.max(0.1, input.nearDistance);
+  const far = Math.max(near + 1.0, input.farDistance);
+  const invLogRatio = 1.0 / Math.max(Math.log(far / near), 1e-6);
+  // vec4f camera_near (offset 48)
+  f32[48] = input.cameraPosition[0];
+  f32[49] = input.cameraPosition[1];
+  f32[50] = input.cameraPosition[2];
+  f32[51] = near;
+  // vec4f sun_dir_far (offset 52)
+  const slen = Math.hypot(
+    input.sunDirectionToLight[0],
+    input.sunDirectionToLight[1],
+    input.sunDirectionToLight[2]
+  ) || 1;
+  f32[52] = input.sunDirectionToLight[0] / slen;
+  f32[53] = input.sunDirectionToLight[1] / slen;
+  f32[54] = input.sunDirectionToLight[2] / slen;
+  f32[55] = far;
+  // vec4f ranges (offset 56): inv_log_ratio, cwbvh_max_dist, temporal_alpha, 0
+  f32[56] = invLogRatio;
+  f32[57] = Math.max(4.0, input.cwbvhMaxDist ?? 45.0);
+  f32[58] = Math.max(0.05, Math.min(1.0, input.temporalAlpha ?? 0.25));
+  f32[59] = 0;
+
+  let flags = 0;
+  if (input.active) {
+    flags |= SHARED_SHADOW_VOLUME_FLAGS.active;
+  }
+  if (input.historyValid) {
+    flags |= SHARED_SHADOW_VOLUME_FLAGS.historyValid;
+  }
+  if (input.vsmActive) {
+    flags |= SHARED_SHADOW_VOLUME_FLAGS.vsmActive;
+  }
+  if (input.cloudsActive) {
+    flags |= SHARED_SHADOW_VOLUME_FLAGS.cloudsActive;
+  }
+  if (input.cwbvhActive) {
+    flags |= SHARED_SHADOW_VOLUME_FLAGS.cwbvhActive;
+  }
+  if (input.transmissive) {
+    flags |= SHARED_SHADOW_VOLUME_FLAGS.transmissive;
+  }
+
+  // vec4u dims_flags (offset 60): w, h, d, flags_and_frame
+  u32[60] = SHARED_SHADOW_VOLUME_DIMS[0];
+  u32[61] = SHARED_SHADOW_VOLUME_DIMS[1];
+  u32[62] = SHARED_SHADOW_VOLUME_DIMS[2];
+  u32[63] = ((flags & 0xff) | ((input.frameIndex & 0x00ffffff) << 8)) >>> 0;
+  return target;
+}
+
+/** Shared WGSL consumer helper used by BOTH `FogView/InjectAndScatter` and `NativeTransparency`. */
+export const SHARED_SHADOW_VOLUME_CONSUMER_WGSL = /* wgsl */ `
+struct SharedShadowVolumeParams {
+  inv_view_proj: mat4x4f,
+  prev_view_proj: mat4x4f,
+  curr_view_proj: mat4x4f,
+  camera_near: vec4f,
+  sun_dir_far: vec4f,
+  ranges: vec4f,
+  dims_flags: vec4u,
+}
+
+fn shared_shadow_volume_is_active(p: SharedShadowVolumeParams) -> bool {
+  return (p.dims_flags.w & ${SHARED_SHADOW_VOLUME_FLAGS.active}u) != 0u;
+}
+
+fn shared_shadow_volume_depth_to_slice(linear_depth: f32, p: SharedShadowVolumeParams) -> f32 {
+  let near_d = max(p.camera_near.w, 0.05);
+  let far_d = max(p.sun_dir_far.w, near_d + 1.0);
+  let d = clamp(linear_depth, near_d, far_d);
+  return clamp(log(d / near_d) * p.ranges.x, 0.0, 1.0);
+}
+
+fn shared_shadow_volume_sample_uvw(
+  screen_uv: vec2f,
+  linear_depth: f32,
+  p: SharedShadowVolumeParams,
+  vol: texture_3d<f32>,
+  lin_sampler: sampler
+) -> vec4f {
+  let w_coord = shared_shadow_volume_depth_to_slice(linear_depth, p);
+  let uvw = vec3f(clamp(screen_uv, vec2f(0.0), vec2f(1.0)), w_coord);
+  return textureSampleLevel(vol, lin_sampler, uvw, 0.0);
+}
+
+fn shared_shadow_volume_sample_world(
+  world_pos: vec3f,
+  linear_depth: f32,
+  p: SharedShadowVolumeParams,
+  vol: texture_3d<f32>,
+  lin_sampler: sampler
+) -> vec4f {
+  let clip = p.curr_view_proj * vec4f(world_pos, 1.0);
+  if (clip.w <= 1.0e-5) {
+    return vec4f(1.0);
+  }
+  let ndc = clip.xy / clip.w;
+  let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  return shared_shadow_volume_sample_uvw(uv, linear_depth, p, vol, lin_sampler);
+}
+`;
+
+export function sharedShadowVolumeWgsl(options: {
+  readonly vsm: boolean;
+  readonly clouds: boolean;
+  readonly cwbvh: boolean;
+  readonly transmissive: boolean;
+}): string {
+  const { vsm, clouds, cwbvh, transmissive } = options;
+  const rayMask = transmissive
+    ? `${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM | GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
+    : `${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u`;
+
+  const vsmBlock = vsm
+    ? /* wgsl */ `
+struct GpuPrimitiveTypeTable {
+  direction: vec3f,
+  color: vec3f,
+  radius: f32,
+  distance: f32,
+}
+${vsmSamplingWgsl(false, "point")}
+@group(0) @binding(4) var<uniform> vsm_constants: VsmSamplingConstants;
+@group(0) @binding(5) var<storage, read> vsm_sampling_descriptors: array<VsmSamplingDescriptor>;
+@group(0) @binding(6) var vsm_atlas_depth: texture_depth_2d;
+@group(0) @binding(7) var vsm_atlas_sampler: sampler;
+`
+    : "";
+
+  const cloudBlock = clouds ? cloudBindingsWgsl(0, 8, true) : "";
+
+  const cwbvhBlock = cwbvh ? giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true) : "";
+
+  return /* wgsl */ `
+${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
+${vsmBlock}
+${cloudBlock}
+${cwbvhBlock}
+
+@group(0) @binding(0) var<uniform> shv_params: SharedShadowVolumeParams;
+@group(0) @binding(1) var prev_shadow_volume: texture_3d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(3) var curr_shadow_volume: texture_storage_3d<rgba16float, write>;
+
+fn shv_slice_to_depth(slice_norm: f32) -> f32 {
+  let near_d = max(shv_params.camera_near.w, 0.05);
+  let far_d = max(shv_params.sun_dir_far.w, near_d + 1.0);
+  return near_d * pow(far_d / near_d, clamp(slice_norm, 0.0, 1.0));
+}
+
+fn shv_world_from_uv_depth(uv: vec2f, linear_depth: f32) -> vec3f {
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let far_h = shv_params.inv_view_proj * vec4f(ndc, 0.0, 1.0);
+  let far_w = far_h.xyz / max(abs(far_h.w), 1.0e-6) * select(1.0, -1.0, far_h.w < 0.0);
+  let cam = shv_params.camera_near.xyz;
+  let ray = normalize(far_w - cam);
+  // Align linear Z depth along camera forward axis (unit ray scaled by linear_depth / cos_angle).
+  let near_h = shv_params.inv_view_proj * vec4f(0.0, 0.0, 0.0, 1.0);
+  let near_w = near_h.xyz / max(abs(near_h.w), 1.0e-6) * select(1.0, -1.0, near_h.w < 0.0);
+  let cam_fwd = normalize(near_w - cam);
+  let cos_a = max(dot(ray, cam_fwd), 0.15);
+  return cam + ray * (linear_depth / cos_a);
+}
+
+fn shv_hash3(c: vec3u, frame: u32) -> f32 {
+  var x = (c.x * 73856093u) ^ (c.y * 19349663u) ^ (c.z * 83492791u) ^ (frame * 2654435761u);
+  x = (x ^ (x >> 16u)) * 0x45d9f3bu;
+  x = (x ^ (x >> 16u)) * 0x45d9f3bu;
+  return f32((x ^ (x >> 16u)) & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let dims = shv_params.dims_flags.xyz;
+  if (any(id >= dims)) {
+    return;
+  }
+  let packed = shv_params.dims_flags.w;
+  let flags = packed & 0xffu;
+  let frame = packed >> 8u;
+  let sun_dir = shv_params.sun_dir_far.xyz;
+
+  // 0.5 ray/froxel 3D spatiotemporal checkerboard.
+  let active_ray = (((id.x ^ id.y ^ id.z ^ frame) & 1u) == 0u);
+  let jitter = select(0.5, 0.25 + 0.5 * shv_hash3(id, frame), active_ray);
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / max(vec2f(dims.xy), vec2f(1.0));
+  let slice_norm = (f32(id.z) + jitter) / max(f32(dims.z), 1.0);
+  let linear_depth = shv_slice_to_depth(slice_norm);
+  let world_pos = shv_world_from_uv_depth(uv, linear_depth);
+
+  // Reproject into previous frame's 64x36x32 shadow volume.
+  var prev_val = vec4f(1.0);
+  var prev_valid = false;
+  if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.historyValid}u) != 0u) {
+    let prev_clip = shv_params.prev_view_proj * vec4f(world_pos, 1.0);
+    if (prev_clip.w > 1.0e-4) {
+      let prev_ndc = prev_clip.xy / prev_clip.w;
+      let prev_uv = vec2f(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+      let prev_slice = shared_shadow_volume_depth_to_slice(prev_clip.w, shv_params);
+      if (all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0)) && prev_slice >= 0.0 && prev_slice <= 1.0) {
+        prev_val = textureSampleLevel(prev_shadow_volume, linear_sampler, vec3f(prev_uv, prev_slice), 0.0);
+        prev_valid = true;
+      }
+    }
+  }
+
+  // Inactive checkerboard froxel with valid temporal history -> 0 rays traced!
+  if (!active_ray && prev_valid) {
+    textureStore(curr_shadow_volume, vec3i(id), prev_val);
+    return;
+  }
+
+  var vis_rgb = vec3f(1.0);
+  ${
+    vsm
+      ? `if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.vsmActive}u) != 0u && vsm_constants.depth_range.w != 0.0) {
+    var inc: GpuPrimitiveTypeTable;
+    inc.direction = sun_dir;
+    inc.color = vec3f(1.0);
+    let vsm_vis = vsm_sample_directional(world_pos, sun_dir, inc, vec2f(id.xy));
+    vis_rgb = vec3f(vsm_vis);
+  }`
+      : ""
+  }
+  ${
+    cwbvh
+      ? `if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.cwbvhActive}u) != 0u && linear_depth <= shv_params.ranges.y) {
+    let cwbvh_res = sh_trace_shadow_ray(world_pos, sun_dir, 0.02, 48.0, sun_dir, 0.0, ${rayMask}, lid);
+    let handoff = smoothstep(39.0, 45.0, linear_depth);
+    // Inside [0, 39 m] short-range CWBVH-8 delivers exact opaque + Beer-Lambert RGB tinted glass shadows
+    // (colored volumetric light shafts!), then smoothly blends into VSM 2.0 over [39 m, 45 m].
+    vis_rgb = mix(cwbvh_res.xyz, vis_rgb, handoff);
+  }`
+      : ""
+  }
+  ${
+    clouds
+      ? `if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.cloudsActive}u) != 0u) {
+    vis_rgb *= cloud_solar_world(world_pos);
+  }`
+      : ""
+  }
+
+  let curr_val = vec4f(clamp(vis_rgb, vec3f(0.0), vec3f(1.0)), 1.0);
+  let alpha = select(1.0, shv_params.ranges.z, prev_valid);
+  let blended = mix(prev_val, curr_val, alpha);
+  textureStore(curr_shadow_volume, vec3i(id), blended);
+}
+`;
+}

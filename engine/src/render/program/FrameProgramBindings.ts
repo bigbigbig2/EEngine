@@ -70,7 +70,6 @@ export type SceneFrameBindings = Readonly<{
   postProcessFrameIndex?: number;
   postProcessActualFps?: number;
   displayExposure?: number;
-  heroContactLights?: readonly import("../lighting/BendScreenSpaceShadowsPass.js").SelectedHeroContactLight[];
   lightingEnvironmentRevision: number;
   /** GPU light collection publication revision; independent from sky/IBL revision. */
   lightingLightRevision: number;
@@ -91,6 +90,7 @@ export type SceneFrameBindings = Readonly<{
   environment: PhysicalEnvironmentView | null;
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
+  sharedShadowVolumeOwner?: import("../lighting/SharedShadowVolumePass.js").SharedShadowVolumePass;
   lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
   lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
   precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;

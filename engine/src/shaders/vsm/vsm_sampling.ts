@@ -65,7 +65,11 @@ fn vsm_sampling_index(level: u32, mip: u32, world: vec2i, pages: u32) -> u32 {
 }
 `;
 
-export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode): string {
+export function vsmSamplingWgsl(
+  finalPixel = false,
+  filterMode?: VsmFilterMode,
+  smrtOnly = false
+): string {
   // Omitted only by standalone diagnostic callers that exercise all profiles.
   const point = "return vsm_sample_point(query, light_xy, reference, plane_gradient);";
   const stable = "return vsm_sample_castano_thirteen(query, light_xy, reference, plane_gradient, transition);";
@@ -109,6 +113,173 @@ export function vsmSamplingWgsl(finalPixel = false, filterMode?: VsmFilterMode):
   ${stable}`;
   const count = finalPixel ? "final_pixel_vsm_descriptor_count()" : "arrayLength(&vsm_sampling_descriptors)";
   const descriptor = finalPixel ? "final_pixel_vsm_descriptor(index)" : "vsm_sampling_descriptors[index]";
+  if (smrtOnly) {
+    return /* wgsl */ `
+${VSM_SAMPLING_TYPES_WGSL}
+${VSM_FILTER_SUPPORT_WGSL}
+
+struct VsmPageQuery {
+  slot_x: u32,
+  slot_y: u32,
+  mip: u32,
+  level: u32,
+  status: u32,
+  target_status: u32,
+  spatial_flags: u32,
+};
+
+fn vsm_clip_level(distance: f32) -> u32 {
+  return vsm_select_clip(distance, vsm_constants.clip_origin_extent[0].z,
+    vsm_constants.selector.w, vsm_constants.control.x, vsm_constants.dimensions.x);
+}
+
+fn vsm_lookup(level: u32, light_xy: vec2f, mip: u32) -> VsmPageQuery {
+  let pages = max(1u, vsm_constants.dimensions.x);
+  let clip = vsm_constants.clip_origin_extent[level];
+  let world = vsm_world_page(light_xy, clip, mip, pages);
+  if (!vsm_world_in_window(world, clip, mip, pages)) {
+    return VsmPageQuery(0u, 0u, 0u, level, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE, 0u);
+  }
+  let index = vsm_sampling_index(level, mip, world, pages);
+  if (index >= ${count}) {
+    return VsmPageQuery(0u, 0u, 0u, level, VSM_QUERY_MISSING, VSM_QUERY_MISSING, 0u);
+  }
+  let descriptor = ${descriptor};
+  let empty = (descriptor.reserved & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u;
+  let status = select(descriptor.status, VSM_QUERY_EMPTY, empty);
+  return VsmPageQuery(descriptor.slot_x, descriptor.slot_y, mip, level, status, status, descriptor.reserved);
+}
+
+fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
+  let direct = vsm_lookup(query.level, light_xy, query.mip);
+  if ((direct.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) { return direct; }
+  if (direct.status == VSM_QUERY_FINE || direct.status == VSM_QUERY_COARSE) { return direct; }
+  for (var level = query.level; level < vsm_constants.control.x; level++) {
+    let coarse = vsm_lookup(level, light_xy, 5u);
+    if (coarse.status == VSM_QUERY_COARSE) { return coarse; }
+  }
+  return direct;
+}
+
+fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
+  let selected = vsm_clip_level(distance);
+  if (selected == VSM_INVALID_SLOT) {
+    return VsmPageQuery(0u, 0u, 0u, 0u, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE, 0u);
+  }
+  let fine = vsm_lookup(selected, light_xy, 0u);
+  if (fine.status == VSM_QUERY_FINE || fine.status == VSM_QUERY_EMPTY) {
+    return fine;
+  }
+  for (var level = selected + 1u; level < min(VSM_CLIP_LEVELS, vsm_constants.control.x); level++) {
+    var adjacent = vsm_lookup(level, light_xy, 0u);
+    if (adjacent.status == VSM_QUERY_FINE) {
+      adjacent.target_status = fine.status;
+      return adjacent;
+    }
+  }
+  for (var level = selected; level < min(${VSM_MAX_CLIP_LEVELS}u, vsm_constants.control.x); level++) {
+    var coarse = vsm_lookup(level, light_xy, 5u);
+    if (coarse.status == VSM_QUERY_COARSE) {
+      coarse.target_status = fine.status;
+      return coarse;
+    }
+  }
+  return fine;
+}
+
+fn vsm_page_local_uv(light_xy: vec2f, level: u32, mip: u32) -> vec2f {
+  let axis = max(1u, vsm_constants.dimensions.x >> mip);
+  let page_world = vsm_constants.clip_origin_extent[level].z / f32(axis);
+  return fract(light_xy / page_world);
+}
+
+fn vsm_receiver_plane_gradient(normal_ws: vec3f, depth_per_texel: f32) -> vec2f {
+  let light_normal = (vsm_constants.light_view * vec4f(normal_ws, 0.0)).xyz;
+  if (!(abs(light_normal.z) >= 1e-4)) {
+    return vec2f(0.0);
+  }
+  let slope = clamp(light_normal.xy / light_normal.z, vec2f(-8.0), vec2f(8.0));
+  return slope * depth_per_texel;
+}
+
+// Lean Card H2 VSM 2.0 6-step Shadow Map Ray Tracing (SMRT) — zero Castano/Jimenez/PCSS/debug bloat!
+fn vsm_sample_smrt_directional(
+  position_ws: vec3f,
+  normal_ws: vec3f,
+  sun_dir: vec3f,
+  disk_xy: vec2f,
+  tan_sun_half_angle: f32,
+  step_jitter: f32
+) -> vec2f {
+  if (vsm_constants.depth_range.w == 0.0) {
+    return vec2f(1.0, 1.0e4);
+  }
+  let light = (vsm_constants.light_view * vec4f(position_ws, 1.0)).xyz;
+  let cam_dist = length(position_ws - vsm_constants.selector.xyz);
+  let query = vsm_query_directional(light.xy, cam_dist);
+  if (query.status == VSM_QUERY_EMPTY || (query.status != VSM_QUERY_FINE && query.status != VSM_QUERY_COARSE)) {
+    return vec2f(1.0, 1.0e4);
+  }
+  let q_level = query.level;
+  let q_mip = query.mip;
+  let size = vsm_constants.dimensions.y;
+  let border = vsm_constants.dimensions.z;
+  let stride = size + 2u * border;
+  let size_f = f32(size);
+  let border_f = f32(border);
+  let receiver = vsm_page_local_uv(light.xy, q_level, q_mip) * size_f;
+  let base = vec2i(vec2u(query.slot_x * stride + border, query.slot_y * stride + border));
+  let extent = vsm_constants.clip_origin_extent[q_level].z;
+  let texel_size = (extent / f32(vsm_constants.dimensions.x * size)) * exp2(f32(q_mip));
+  let inv_range = vsm_constants.depth_range.z;
+  let depth_per_texel = texel_size * inv_range;
+  let plane_gradient = vsm_receiver_plane_gradient(normal_ws, depth_per_texel);
+  let receiver_cosine = clamp(dot(normal_ws, sun_dir), 1e-3, 1.0);
+  let angular_bias = vsm_constants.filter_params.x * (1.0 - receiver_cosine);
+  let reference_depth = (vsm_constants.depth_range.y - light.z) * inv_range;
+  let base_ref = reference_depth + (vsm_constants.filter_params.y + angular_bias) * depth_per_texel;
+
+  let max_ray_z_m = max(min(light.z - vsm_constants.depth_range.x, 36.0), texel_size * 4.0);
+  let max_lateral_m = min(max_ray_z_m * max(tan_sun_half_angle, 0.004625), texel_size * 16.0);
+  let ray_dir_xy_texels = (disk_xy * max_lateral_m) / max(texel_size, 1e-5);
+  let ray_dz_norm = max_ray_z_m * inv_range;
+  let thickness_norm = max(texel_size * 2.5, 0.08) * inv_range;
+  let light_xy = light.xy;
+
+  var hit_dist_m = 1.0e4;
+  var hit = false;
+  for (var s = 0u; s < 6u; s++) {
+    let frac = (f32(s) + clamp(step_jitter, 0.05, 0.95)) * (1.0 / 6.0);
+    let step_xy = ray_dir_xy_texels * frac;
+    let tap_texel = receiver + step_xy;
+    var stored = 0.0;
+    if (tap_texel.x >= -border_f && tap_texel.x < size_f + border_f &&
+        tap_texel.y >= -border_f && tap_texel.y < size_f + border_f) {
+      stored = textureLoad(vsm_atlas_depth, base + vec2i(floor(tap_texel)), 0);
+    } else {
+      let tap_light = light_xy + step_xy * texel_size;
+      let cross_q = vsm_lookup(q_level, tap_light, q_mip);
+      if ((cross_q.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) != ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u &&
+          (cross_q.status == VSM_QUERY_FINE || cross_q.status == VSM_QUERY_COARSE)) {
+        let t_uv = vsm_page_local_uv(tap_light, q_level, q_mip) * size_f;
+        let t_base = vec2i(vec2u(cross_q.slot_x * stride + border, cross_q.slot_y * stride + border));
+        let t_coord = vec2i(clamp(floor(t_uv), vec2f(-border_f), vec2f(size_f + border_f - 1.0)));
+        stored = textureLoad(vsm_atlas_depth, t_base + t_coord, 0);
+      }
+    }
+    if (stored > 0.0) {
+      let ray_z = base_ref + ray_dz_norm * frac + dot(step_xy, plane_gradient) * (1.0 - frac);
+      if (stored > ray_z && (s == 5u || stored <= ray_z + thickness_norm + ray_dz_norm * 0.25)) {
+        hit_dist_m = max((stored - reference_depth) / max(inv_range, 1e-7), 0.02);
+        hit = true;
+        break;
+      }
+    }
+  }
+  return vec2f(select(1.0, 0.0, hit), hit_dist_m);
+}
+`;
+  }
   return /* wgsl */ `
 ${VSM_SAMPLING_TYPES_WGSL}
 ${VSM_FILTER_SUPPORT_WGSL}
@@ -392,12 +563,32 @@ fn vsm_inpage_bilinear_tap(
 fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
   reference: f32, plane_gradient: vec2f, transition: bool) -> f32 {
   let receiver = vsm_filter_context.receiver;
+  let size = f32(vsm_constants.dimensions.y);
+  let border = f32(vsm_constants.dimensions.z);
   var base_uv = floor(receiver + vec2f(0.5));
   let s = receiver.x + 0.5 - base_uv.x;
   let t = receiver.y + 0.5 - base_uv.y;
   base_uv -= vec2f(0.5);
 
-  ${finalPixel ? "" : "if (vsm_constants.dimensions.z >= 4u) {"}
+  let uw0 = 4.0 - 3.0 * s;
+  let uw1 = 7.0;
+  let uw2 = 1.0 + 3.0 * s;
+  let u0 = (3.0 - 2.0 * s) / uw0 - 2.0;
+  let u1 = (3.0 + s) / uw1;
+  let u2 = s / uw2 + 2.0;
+  let vw0 = 4.0 - 3.0 * t;
+  let vw1 = 7.0;
+  let vw2 = 1.0 + 3.0 * t;
+  let v0 = (3.0 - 2.0 * t) / vw0 - 2.0;
+  let v1 = (3.0 + t) / vw1;
+  let v2 = t / vw2 + 2.0;
+
+  // Card H2 (VSM 2.0 border = 0): interior pixels stay on zero-lookup vsm_inpage_bilinear_tap;
+  // page-border pixels transparently cross into neighbor virtual pages via vsm_bilinear_tap.
+  let lo_safe = -border + 2.5;
+  let hi_safe = size + border - 4.5;
+  let in_page_fast = border >= 4.0 || (all(base_uv >= vec2f(lo_safe)) && all(base_uv <= vec2f(hi_safe)));
+  if (in_page_fast) {
     let inv_atlas = 1.0 / vec2f(textureDimensions(vsm_atlas_depth));
     ${
       finalPixel
@@ -418,19 +609,6 @@ fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
     }`
         : ""
     }
-    let uw0 = 4.0 - 3.0 * s;
-    let uw1 = 7.0;
-    let uw2 = 1.0 + 3.0 * s;
-    let u0 = (3.0 - 2.0 * s) / uw0 - 2.0;
-    let u1 = (3.0 + s) / uw1;
-    let u2 = s / uw2 + 2.0;
-    let vw0 = 4.0 - 3.0 * t;
-    let vw1 = 7.0;
-    let vw2 = 1.0 + 3.0 * t;
-    let v0 = (3.0 - 2.0 * t) / vw0 - 2.0;
-    let v1 = (3.0 + t) / vw1;
-    let v2 = t / vw2 + 2.0;
-
     let c11 = vsm_inpage_bilinear_tap(base_uv + vec2f(u1, v1), receiver, reference, plane_gradient, inv_atlas);
     let c00 = vsm_inpage_bilinear_tap(base_uv + vec2f(u0, v0), receiver, reference, plane_gradient, inv_atlas);
     let c20 = vsm_inpage_bilinear_tap(base_uv + vec2f(u2, v0), receiver, reference, plane_gradient, inv_atlas);
@@ -455,28 +633,8 @@ fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
       uw0 * vw1 * c01 + uw1 * vw1 * c11 + uw2 * vw1 * c21 +
       uw0 * vw2 * c02 + uw1 * vw2 * c12 + uw2 * vw2 * c22;
     return sum_fast * (1.0 / 144.0);
-  ${
-    finalPixel
-      ? ""
-      : `}
+  }
 
-  let uw0 = 4.0 - 3.0 * s;
-  let uw1 = 7.0;
-  let uw2 = 1.0 + 3.0 * s;
-
-  let u0 = (3.0 - 2.0 * s) / uw0 - 2.0;
-  let u1 = (3.0 + s) / uw1;
-  let u2 = s / uw2 + 2.0;
-
-  let vw0 = 4.0 - 3.0 * t;
-  let vw1 = 7.0;
-  let vw2 = 1.0 + 3.0 * t;
-
-  let v0 = (3.0 - 2.0 * t) / vw0 - 2.0;
-  let v1 = (3.0 + t) / vw1;
-  let v2 = t / vw2 + 2.0;
-
-  // Standalone test fallback for border < 4 (production VSM_BORDER is fixed at 4).
   var sum = 0.0;
   for (var tap = 0u; tap < 9u; tap++) {
     let x = tap % 3u;
@@ -488,9 +646,7 @@ fn vsm_sample_castano_thirteen(query: VsmPageQuery, light_xy: vec2f,
     sum += uwx * vwy * vsm_bilinear_tap(query, light_xy,
       base_uv + vec2f(ux, vy), receiver, reference, plane_gradient);
   }
-
-  return sum * (1.0 / 144.0);`
-  }
+  return sum * (1.0 / 144.0);
 }
 
 fn vsm_search_for_blockers(query: VsmPageQuery, light_xy: vec2f,
@@ -671,6 +827,73 @@ fn vsm_sample_directional(position_ws: vec3f, normal_ws: vec3f,
     endpoint_query = adjacent_query;
   }
   return current;
+}
+
+${
+  filterMode === "point"
+    ? ""
+    : `// Card H2 (VSM 2.0): 6-step Shadow Map Ray Tracing (SMRT) along a jittered sun-disk ray in light space.
+// Returns vec2f(visibility [0 or 1], blocker_dist_m [meters; +1e4 when lit]) in unified metric units
+// matching Merged-CWBVH-8 so near/far [39m, 45m] handoff and SIGMA-Pyramid operate seamlessly.
+fn vsm_sample_smrt_directional(
+  position_ws: vec3f,
+  normal_ws: vec3f,
+  sun_dir: vec3f,
+  disk_xy: vec2f,
+  tan_sun_half_angle: f32,
+  step_jitter: f32
+) -> vec2f {
+  if (vsm_constants.depth_range.w == 0.0) {
+    return vec2f(1.0, 1.0e4);
+  }
+  let light = (vsm_constants.light_view * vec4f(position_ws, 1.0)).xyz;
+  let cam_dist = length(position_ws - vsm_constants.selector.xyz);
+  let query = vsm_query_directional(light.xy, cam_dist);
+  if (query.status == VSM_QUERY_EMPTY) {
+    return vec2f(1.0, 1.0e4);
+  }
+  if (query.status != VSM_QUERY_FINE && query.status != VSM_QUERY_COARSE) {
+    return vec2f(1.0, 1.0e4);
+  }
+  vsm_prepare_filter_context(query, light.xy);
+  let extent = vsm_constants.clip_origin_extent[query.level].z;
+  let texel_size = (extent / f32(vsm_constants.dimensions.x * vsm_constants.dimensions.y)) *
+    exp2(f32(query.mip));
+  let inv_range = vsm_constants.depth_range.z;
+  let depth_per_texel = texel_size * inv_range;
+  let plane_gradient = vsm_receiver_plane_gradient(normal_ws, depth_per_texel);
+  let receiver_cosine = clamp(dot(normal_ws, sun_dir), 1e-3, 1.0);
+  let angular_bias = vsm_constants.filter_params.x * (1.0 - receiver_cosine);
+  let reference_depth = (vsm_constants.depth_range.y - light.z) * inv_range;
+  let base_ref = reference_depth + (vsm_constants.filter_params.y + angular_bias) * depth_per_texel;
+
+  // Compute maximum lateral search ray span in world space bounded by 16 shadow texels (matching SMRT dilation).
+  let max_ray_z_m = max(min((light.z - vsm_constants.depth_range.x), 36.0), texel_size * 4.0);
+  let max_lateral_m = min(max_ray_z_m * max(tan_sun_half_angle, 0.004625), texel_size * 16.0);
+  let ray_dir_xy_texels = (disk_xy * max_lateral_m) / max(texel_size, 1e-5);
+  let ray_dz_norm = max_ray_z_m * inv_range;
+  let thickness_norm = max(texel_size * 2.5, 0.08) * inv_range;
+
+  var hit_dist_m = 1.0e4;
+  var hit = false;
+  for (var s = 0u; s < 6u; s++) {
+    let frac = (f32(s) + clamp(step_jitter, 0.05, 0.95)) * (1.0 / 6.0);
+    let step_xy_texels = ray_dir_xy_texels * frac;
+    let stored = vsm_sample_depth_offset(query, light.xy, step_xy_texels);
+    if (stored > 0.0) {
+      let ray_z = base_ref + ray_dz_norm * frac + dot(step_xy_texels, plane_gradient) * (1.0 - frac);
+      // Reverse-Z: stored > ray_z means occluder is closer to sun than ray sample point.
+      // Accept thin occluder when within [ray_z, ray_z + thickness] or on the final step (thick blocker).
+      let gap_norm = stored - reference_depth;
+      if (stored > ray_z && (s == 5u || stored <= ray_z + thickness_norm + ray_dz_norm * 0.25)) {
+        hit_dist_m = max(gap_norm / max(inv_range, 1e-7), 0.02);
+        hit = true;
+        break;
+      }
+    }
+  }
+  return vec2f(select(1.0, 0.0, hit), hit_dist_m);
+}`
 }
 
 fn vsm_debug_color(position_ws: vec3f, receives_shadow: bool, visibility: f32) -> vec3f {

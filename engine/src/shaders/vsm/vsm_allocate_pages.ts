@@ -14,7 +14,7 @@ struct Constants {
   dimensions: vec4u, // pages, atlas axis, entries, submitted frame serial
   identity: vec4u, // projection epoch, namespace, coarse reserved slots, dirty page budget
   clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
-  budget: vec4u, // max_triangle_incidences (0=unbounded), default_slot_tris, 0, 0
+  budget: vec4u, // max_triangle_incidences (0=unbounded), default_slot_tris, active_sun_slots (for single-pool composite pairing), 0
 };
 struct Request {
   virtual_page: u32,
@@ -222,7 +222,16 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
   if ((old_meta.flags & 9u) == 9u && old_meta.virtual_page < constants.dimensions.z) {
     let old_entry = pages[old_meta.virtual_page];
     if (old_entry.slot_y * constants.dimensions.y + old_entry.slot_x == slot) {
+      let old_comp_p1 = old_entry.fallback_mip >> 16u;
+      if (old_comp_p1 != 0u) {
+        let old_comp = old_comp_p1 - 1u;
+        if (old_comp >= constants.control.z && old_comp < constants.budget.z &&
+            metas[old_comp].virtual_page == old_meta.virtual_page) {
+          metas[old_comp].flags = 0u;
+        }
+      }
       pages[old_meta.virtual_page].flags = 0u;
+      pages[old_meta.virtual_page].fallback_mip = 5u;
       pages[old_meta.virtual_page].deferred_caster_depth = 0u;
       vsm_mark_descriptor(old_meta.virtual_page);
       atomicAdd(&telemetry[1], 1u);
@@ -488,41 +497,103 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   // admitting >= 1 page for forward progress. Zero CPU readback, zero extra passes.
   workgroupBarrier();
   let max_tris = constants.budget.x;
-  if (lane == 0u && max_tris > 0u && total_selected > 1u) {
-    let default_tris = max(1u, constants.budget.y);
-    var static_avg = default_tris;
-    if (raster_status.static_dirty_pages > 0u && raster_status.static_triangles > 0u) {
-      static_avg = clamp(raster_status.static_triangles / raster_status.static_dirty_pages, 512u, max_tris);
-    } else if (raster_status.dirty_count > 0u && (raster_status.incidences > 0u || raster_status.incidence_high > 0u)) {
-      let approx_total = select(raster_status.incidences, 0xffffffffu, raster_status.incidence_high > 0u);
-      static_avg = clamp(approx_total / raster_status.dirty_count, 512u, max_tris);
-    }
-    var dynamic_avg = max(256u, static_avg / 4u);
-    if (raster_status.dynamic_only_pages > 0u && raster_status.dynamic_triangles > 0u) {
-      dynamic_avg = clamp(raster_status.dynamic_triangles / raster_status.dynamic_only_pages, 256u, max_tris);
-    }
-    var accum_tris = 0u;
-    var kept = 0u;
-    for (var i = 0u; i < total_selected; i++) {
-      let rec = allocation.records[i];
-      let is_dyn_only = (rec.flags & 64u) != 0u && (rec.flags & 32u) == 0u;
-      let is_coarse = (rec.flags & 16u) != 0u;
-      let page_tris = select(select(static_avg, static_avg * 2u, is_coarse), dynamic_avg, is_dyn_only);
-      if (i > 0u && accum_tris + page_tris > max_tris) {
-        break;
+  if (lane == 0u && total_selected > 0u) {
+    var kept = total_selected;
+    if (max_tris > 0u && total_selected > 1u) {
+      let default_tris = max(1u, constants.budget.y);
+      var static_avg = default_tris;
+      if (raster_status.static_dirty_pages > 0u && raster_status.static_triangles > 0u) {
+        static_avg = clamp(raster_status.static_triangles / raster_status.static_dirty_pages, 512u, max_tris);
+      } else if (raster_status.dirty_count > 0u && (raster_status.incidences > 0u || raster_status.incidence_high > 0u)) {
+        let approx_total = select(raster_status.incidences, 0xffffffffu, raster_status.incidence_high > 0u);
+        static_avg = clamp(approx_total / raster_status.dirty_count, 512u, max_tris);
       }
-      accum_tris += page_tris;
-      kept = i + 1u;
-    }
-    if (kept < total_selected) {
-      for (var j = kept; j < total_selected; j++) {
-        let drop = allocation.records[j];
-        pages[drop.virtual_page].flags = pages[drop.virtual_page].flags & ~4u;
-        metas[drop.slot].flags = metas[drop.slot].flags & ~4u;
+      var dynamic_avg = max(256u, static_avg / 4u);
+      if (raster_status.dynamic_only_pages > 0u && raster_status.dynamic_triangles > 0u) {
+        dynamic_avg = clamp(raster_status.dynamic_triangles / raster_status.dynamic_only_pages, 256u, max_tris);
       }
-      allocation.written = kept;
-      indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4}] = (kept + 63u) / 64u;
-      atomicStore(&telemetry[7], total_dirty - kept);
+      var accum_tris = 0u;
+      kept = 0u;
+      for (var i = 0u; i < total_selected; i++) {
+        let rec = allocation.records[i];
+        let is_dyn_only = (rec.flags & 32u) != 0u;
+        let is_coarse = (rec.flags & 16u) != 0u;
+        let page_tris = select(select(static_avg, static_avg * 2u, is_coarse), dynamic_avg, is_dyn_only);
+        if (i > 0u && accum_tris + page_tris > max_tris) {
+          break;
+        }
+        accum_tris += page_tris;
+        kept = i + 1u;
+      }
+      if (kept < total_selected) {
+        for (var j = kept; j < total_selected; j++) {
+          let drop = allocation.records[j];
+          pages[drop.virtual_page].flags = pages[drop.virtual_page].flags & ~4u;
+          metas[drop.slot].flags = metas[drop.slot].flags & ~4u;
+        }
+        allocation.written = kept;
+        indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4}] = (kept + 63u) / 64u;
+        atomicStore(&telemetry[7], total_dirty - kept);
+      }
+    }
+
+    // Card H2 (VSM 2.0): On-demand paired composite_slot allocation inside the single physical pool
+    // when separated static/dynamic WPO caching is active (0 extra atlas texture, 1 slot for static pages).
+    let comp_base = constants.control.z;
+    let comp_end = constants.budget.z;
+    if (comp_end > comp_base) {
+      for (var i = 0u; i < kept; i++) {
+        let rec = allocation.records[i];
+        let vp = rec.virtual_page;
+        let existing_p1 = pages[vp].fallback_mip >> 16u;
+        var comp_slot = VSM_INVALID_SLOT;
+        if (existing_p1 != 0u) {
+          let cand = existing_p1 - 1u;
+          if (cand >= comp_base && cand < comp_end &&
+              metas[cand].virtual_page == vp &&
+              metas[cand].generation == constants.control.x &&
+              (metas[cand].flags & 9u) == 9u) {
+            comp_slot = cand;
+          }
+        }
+        if (comp_slot == VSM_INVALID_SLOT) {
+          var best_slot = comp_base;
+          var best_age = 0xffffffffu;
+          for (var cs = comp_base; cs < comp_end; cs++) {
+            let cm = metas[cs];
+            if ((cm.flags & 9u) != 9u || cm.generation != constants.control.x) {
+              best_slot = cs;
+              break;
+            }
+            if (cm.last_visited < best_age) {
+              best_age = cm.last_visited;
+              best_slot = cs;
+            }
+          }
+          let prev_meta = metas[best_slot];
+          if ((prev_meta.flags & 9u) == 9u && prev_meta.virtual_page < constants.dimensions.z &&
+              prev_meta.virtual_page != vp) {
+            let prev_vp = prev_meta.virtual_page;
+            if ((pages[prev_vp].fallback_mip >> 16u) == best_slot + 1u) {
+              pages[prev_vp].fallback_mip = pages[prev_vp].fallback_mip & 0xffffu;
+              vsm_mark_descriptor(prev_vp);
+            }
+          }
+          comp_slot = best_slot;
+        }
+        metas[comp_slot] = VsmMetaEntry(
+          vp,
+          pages[vp].mip,
+          constants.dimensions.w,
+          9u | 128u,
+          constants.control.x,
+          comp_slot,
+          0u,
+          0u
+        );
+        pages[vp].fallback_mip = (pages[vp].fallback_mip & 0xffffu) | ((comp_slot + 1u) << 16u);
+        allocation.records[i].flags = (rec.flags & 0xffffu) | ((comp_slot + 1u) << 16u);
+      }
     }
   }
 }

@@ -7,6 +7,7 @@ import { hashFloat, hashMix, hashOptional } from "../core/hashMix.js";
 import { Material } from "./Material.js";
 import { LinearModifier } from "./LinearModifier.js";
 import type { Texture } from "../texture/Texture.js";
+import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 import type { AppearanceMaterialDefinition } from "./AppearanceMaterialDefinition.js";
 import { AppearanceRuntimeInputs } from "./AppearanceRuntimeInputs.js";
 import { ChangeSignal } from "../core/Signal.js";
@@ -40,6 +41,8 @@ export class StandardMaterial extends Material {
    * Publication rebuilds cached sampling bindings; no per-frame allocation. */
   alpha_hash_max_lod = 32;
   alpha_hash_domain: [number, number, number, number] = [0, 0, 0, 1];
+  /** Optional baked Card G.5 / H2 sparse-indexed N=3 SW-OMM for AlphaTested foliage (`0 B` when undefined). */
+  opacity_micromap: SparseOpacityMicromapN3 | undefined = undefined;
   base_color_uv_set = 0;
   base_color_uv_offset: [number, number] = [0, 0];
   base_color_uv_scale: [number, number] = [1, 1];

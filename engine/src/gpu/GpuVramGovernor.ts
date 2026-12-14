@@ -45,6 +45,8 @@ export interface GpuVramGovernorTargets {
   };
   /** 回调用于按需回收冷几何页，返回本帧进入 retiring 的页数。 */
   readonly evictColdGeometryPages?: (maxBytes: number, frameIndex: number) => number;
+  /** Card H2 (VSM 2.0): 4 GiB 应急高压回调，允许将单池从 4096² (64 MiB) 降档至 4096×2048 (32 MiB)。 */
+  readonly setVsmAtlasPressure?: (high: boolean) => void;
 }
 
 export interface GpuVramGovernorEvidence {
@@ -127,6 +129,7 @@ export class GpuVramGovernor {
       this.activePressure = false;
       targets.virtualTextures?.setMemoryPressure(false);
       targets.frameCoordinator?.setTransientOverlapBudget(this.normalTransientOverlapBytes);
+      targets.setVsmAtlasPressure?.(false);
       this.lastActionFrame = frameIndex;
       this.lastTickActions = Object.freeze(["release-pressure"]);
       return false;
@@ -184,6 +187,12 @@ export class GpuVramGovernor {
     if (targets.frameCoordinator) {
       targets.frameCoordinator.setTransientOverlapBudget(this.pressureTransientOverlapBytes);
       actions.push("tighten-transient-budget");
+    }
+
+    // 6. Card H2 (VSM 2.0): 极高压应急态通知 VSM 单池允许降档至 4096x2048 (32 MiB)
+    if (targets.setVsmAtlasPressure && this.accounting.totalBytes > this.softWatermarkBytes) {
+      targets.setVsmAtlasPressure(true);
+      actions.push("vsm-atlas-pressure-32mib");
     }
 
     this.lastActionFrame = frameIndex;

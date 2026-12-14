@@ -106,11 +106,23 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
   // Hardware 2x2 bilinear-PCF rotated Vogel taps (4 taps = 16-sample effective bilinear PCF
   // executed in dedicated TMU compare units, 2x smoother than 8-tap nearest-point textureLoad).
   var visibility = 0.0;
+  let axis_u_tap = u32(axis_f);
   for (var t = 0u; t < 4u; t++) {
     let vt = LOCAL_VSM_VOGEL_8[t * 2u + select(0u, 1u, filter_mode == 2u)] * filter_radius_texels;
     let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
-    let uv = clamp(center_texel + off, slot_min, slot_max) * atlas_inv_size;
-    visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
+    visibility += local_vsm_sample_tap_cross_page(
+      sample_face_idx,
+      resolved_mip,
+      axis_u_tap,
+      resolved_page,
+      page_uv,
+      off,
+      origin,
+      slot_min,
+      slot_max,
+      atlas_inv_size,
+      ref_depth
+    );
   }
   return visibility * 0.25 * horizon_vis;`;
   return /* wgsl */ `
@@ -193,6 +205,56 @@ fn local_vsm_read_descriptor(face: u32, mip: u32, page_xy: vec2u) -> u32 {
 fn local_vsm_ign(pixel: vec2f, phase: u32) -> f32 {
   let jitter = pixel + vec2f(f32(phase) * 5.588238, f32(phase) * 3.178392);
   return fract(52.9829189 * fract(dot(jitter, vec2f(0.06711056, 0.00583715))));
+}
+
+// Card H2 (VSM 2.0 border = 0): resolves cross-page neighbor taps on the same face cleanly
+// while staying 1-tap fast inside the 64x64 slot interior.
+fn local_vsm_sample_tap_cross_page(
+  face_idx: u32,
+  resolved_mip: u32,
+  axis_u: u32,
+  resolved_page: vec2u,
+  page_uv: vec2f,
+  offset_texels: vec2f,
+  origin: vec2f,
+  slot_min: vec2f,
+  slot_max: vec2f,
+  atlas_inv_size: vec2f,
+  ref_depth: f32
+) -> f32 {
+  let target_local = page_uv * f32(LOCAL_VSM_PAGE_SIZE) + offset_texels;
+  let border_f = f32(LOCAL_VSM_BORDER);
+  let page_f = f32(LOCAL_VSM_PAGE_SIZE);
+  if (all(target_local >= vec2f(-border_f + 0.5)) && all(target_local <= vec2f(page_f + border_f - 0.5))) {
+    let uv = clamp(origin + target_local, slot_min, slot_max) * atlas_inv_size;
+    return textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
+  }
+  let full_texel = vec2f(resolved_page) * page_f + target_local;
+  let max_texel = f32(axis_u) * page_f - 0.5;
+  let clamped_full = clamp(full_texel, vec2f(0.5), vec2f(max_texel));
+  let nbr_page = min(vec2u(clamped_full / page_f), vec2u(axis_u - 1u));
+  if (all(nbr_page == resolved_page)) {
+    let uv = clamp(origin + target_local, slot_min, slot_max) * atlas_inv_size;
+    return textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
+  }
+  let nd = local_vsm_read_descriptor(face_idx, resolved_mip, nbr_page);
+  let ns = (nd >> 24u) & 0xfu;
+  if (ns == LOCAL_VSM_DESC_EMPTY) {
+    return 1.0;
+  }
+  if (ns == LOCAL_VSM_DESC_VALID) {
+    let nsx = f32(nd & 0x3ffu);
+    let nsy = f32((nd >> 10u) & 0x3ffu);
+    let stride = f32(LOCAL_VSM_SLOT_STRIDE);
+    let n_origin = vec2f(nsx * stride + border_f, nsy * stride + border_f);
+    let n_min = vec2f(nsx * stride + 0.5, nsy * stride + 0.5);
+    let n_max = vec2f((nsx + 1.0) * stride - 0.5, (nsy + 1.0) * stride - 0.5);
+    let n_local = clamped_full - vec2f(nbr_page) * page_f;
+    let n_uv = clamp(n_origin + n_local, n_min, n_max) * atlas_inv_size;
+    return textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, n_uv, ref_depth);
+  }
+  let uv = clamp(origin + target_local, slot_min, slot_max) * atlas_inv_size;
+  return textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
 }
 
 fn local_vsm_sample_depth_bilinear(

@@ -734,7 +734,10 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
   rectColorScratch[1] = rectColorScratch[1]! * invPiArea;
   rectColorScratch[2] = rectColorScratch[2]! * invPiArea;
 
-  const castsShadow = hasShadow(light);
+  const hasVsm = hasShadow(light);
+  // Card H2 Pillar 2: RectAreaLight shadows bypass Local VSM (158 deg fake pinhole retired) and
+  // route directly to Heitz GGX VNDF split-lobe MegaLightsV2 + inline Merged-CWBVH-8.
+  const castsShadow = light.casts_shadow;
   const flags = lightFlags(castsShadow) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0);
   return {
     position: rectPositionScratch,
@@ -745,7 +748,7 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
     distance: light.distance,
     flags,
     near_clip_distance: light.near_clip_distance,
-    shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
+    shadow_id: hasVsm ? light._gpu_shadowmap_id : 0xffffffff,
   };
 }
 
@@ -762,6 +765,7 @@ export class GPULightCollection {
   private topologyRevision = 0;
   private lastTopologySignature = "";
   private activeAmbientFillCount = 0;
+  private activeShadowedRectAreaCount = 0;
   private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
     return this.lightingRevision;
@@ -778,6 +782,9 @@ export class GPULightCollection {
   }
   get hasAmbientFill(): boolean {
     return this.activeAmbientFillCount > 0;
+  }
+  get hasShadowedRectAreaLights(): boolean {
+    return this.activeShadowedRectAreaCount > 0;
   }
   private previousPointCount = 0;
   private previousSpotCount = 0;
@@ -870,6 +877,7 @@ export class GPULightCollection {
     const previousTopologyRevision = this.topologyRevision;
     const previousTopologySignature = this.lastTopologySignature;
     const previousAmbientFillCount = this.activeAmbientFillCount;
+    const previousShadowedRectAreaCount = this.activeShadowedRectAreaCount;
     const previousSourceVersion = this.lastSourceVersion;
     const previousCounts = [
       this.previousPointCount,
@@ -886,6 +894,7 @@ export class GPULightCollection {
         this.topologyRevision = previousTopologyRevision;
         this.lastTopologySignature = previousTopologySignature;
         this.activeAmbientFillCount = previousAmbientFillCount;
+        this.activeShadowedRectAreaCount = previousShadowedRectAreaCount;
         this.lastSourceVersion = previousSourceVersion;
         [
           this.previousPointCount,
@@ -910,6 +919,7 @@ export class GPULightCollection {
     const activePointIds: number[] = [];
     const activeSpotIds: number[] = [];
     const activeRectAreaIds: number[] = [];
+    let shadowedRectAreaCount = 0;
     const ambientFillEntries: AmbientFillLightSpec[] = [];
 
     let requestedDirectionalCount = 0;
@@ -971,6 +981,9 @@ export class GPULightCollection {
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
           activeRectAreaIds.push(localLightId(slot, 2));
+          if ((record.flags & LIGHT_FLAG_CASTS_SHADOW) !== 0) {
+            shadowedRectAreaCount++;
+          }
         }
       }
     }
@@ -991,6 +1004,7 @@ export class GPULightCollection {
     }
     this.activeLocalIds = nextActiveIds;
     this.activeAmbientFillCount = ambientFillEntries.length;
+    this.activeShadowedRectAreaCount = shadowedRectAreaCount;
     packAmbientFillUniform(ambientFillEntries, this.ambientFillWords);
     this.device.queue.writeBuffer(this.ambientFillBuffer, 0, this.ambientFillWords);
 

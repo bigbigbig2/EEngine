@@ -50,6 +50,11 @@ export interface FogVsmInputs {
   readonly sampler: GPUSampler;
 }
 
+export interface FogSharedShadowVolumeInputs {
+  readonly view: GPUTextureView;
+  readonly params: GPUBuffer;
+}
+
 export interface FogFrame {
   readonly enabled: boolean;
   readonly froxelEnabled: boolean;
@@ -236,8 +241,13 @@ export class FogView {
     };
   }
 
-  private getInjectPipeline(withShadows: boolean, withLocalLights: boolean): PreparedComputePipeline {
-    const key = `${withShadows}/${withLocalLights}`;
+  private getInjectPipeline(
+    withShadows: boolean,
+    withLocalLights: boolean,
+    withSharedShadowVolume = false
+  ): PreparedComputePipeline {
+    const useVsm = withShadows && !withSharedShadowVolume;
+    const key = `${useVsm}/${withLocalLights}/${withSharedShadowVolume}`;
     let pipeline = this.injectPipelines.get(key);
     if (pipeline === undefined) {
       const group0Layout = this.device.createBindGroupLayout({
@@ -269,9 +279,9 @@ export class FogView {
         ],
       });
       const bindGroupLayouts: GPUBindGroupLayout[] = [group0Layout];
-      if (withShadows || withLocalLights) {
+      if (useVsm || withLocalLights || withSharedShadowVolume) {
         const group1Entries: GPUBindGroupLayoutEntry[] = [];
-        if (withShadows) {
+        if (useVsm) {
           group1Entries.push(
             { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
             { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
@@ -287,6 +297,12 @@ export class FogView {
             { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
           );
         }
+        if (withSharedShadowVolume) {
+          group1Entries.push(
+            { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+            { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
+          );
+        }
         bindGroupLayouts.push(
           this.device.createBindGroupLayout({
             label: `FogView/InjectGroup1 ${key}`,
@@ -299,7 +315,7 @@ export class FogView {
         layout: this.device.createPipelineLayout({ bindGroupLayouts }),
         compute: {
           module: this.device.createShaderModule({
-            code: volumetricFogInjectScatterWgsl(withShadows, withLocalLights),
+            code: volumetricFogInjectScatterWgsl(useVsm, withLocalLights, withSharedShadowVolume),
           }),
           entryPoint: "main",
         },
@@ -323,34 +339,37 @@ export class FogView {
     return this.integratePipeline;
   }
 
-  async prepare(options?: { shadows?: boolean; localLights?: boolean }): Promise<void> {
+  async prepare(options?: {
+    shadows?: boolean;
+    localLights?: boolean;
+    sharedShadowVolume?: boolean;
+  }): Promise<void> {
     if (this.destroyed) {
       return;
     }
-    // When caller specifies the active (shadows, localLights) combination, compile only that
-    // permutation + Integrate to avoid compiling 3 unused volumetric ray-march shaders at startup.
-    // Omit options (legacy oracles/tests) to prepare all 4 combinations. Runtime transitions
-    // also lazily prepare missing combinations asynchronously inside encode().
-    const combos: readonly (readonly [boolean, boolean, string])[] =
+    const combos: readonly (readonly [boolean, boolean, boolean, string])[] =
       options !== undefined
         ? [
             [
-              Boolean(options.shadows),
+              Boolean(options.shadows) && !options.sharedShadowVolume,
               Boolean(options.localLights),
-              `${options.shadows ? 1 : 0}/${options.localLights ? 1 : 0}`,
+              Boolean(options.sharedShadowVolume),
+              `${Boolean(options.shadows) && !options.sharedShadowVolume ? 1 : 0}/${options.localLights ? 1 : 0}/${options.sharedShadowVolume ? 1 : 0}`,
             ],
           ]
         : [
-            [false, false, "0/0"],
-            [false, true, "0/1"],
-            [true, false, "1/0"],
-            [true, true, "1/1"],
+            [false, false, false, "0/0/0"],
+            [false, true, false, "0/1/0"],
+            [true, false, false, "1/0/0"],
+            [true, true, false, "1/1/0"],
+            [false, false, true, "0/0/1"],
+            [false, true, true, "0/1/1"],
           ];
     await Promise.all([
-      ...combos.map(([s, l]) => this.getInjectPipeline(s, l).prepare()),
+      ...combos.map(([s, l, sv]) => this.getInjectPipeline(s, l, sv).prepare()),
       this.getIntegratePipeline().prepare(),
     ]);
-    for (const [, , key] of combos) {
+    for (const [, , , key] of combos) {
       this.preparedInjectKeys.add(key);
     }
     this.integratePrepared = true;
@@ -622,24 +641,26 @@ export class FogView {
     environment: PhysicalEnvironmentView,
     localLightWork: LocalLightWorkFrame | null = null,
     vsm?: FogVsmInputs,
-    hzb: GPUTexture | null = null
+    hzb: GPUTexture | null = null,
+    sharedShadowVolume?: FogSharedShadowVolumeInputs
   ): void {
     if (this.destroyed || !frame.enabled || !frame.froxelEnabled || this.volumeSet === null) {
       return;
     }
 
-    const withShadows = Boolean(frame.snapshot.height.shadows && vsm !== undefined);
+    const withSharedShadowVolume = Boolean(frame.snapshot.height.shadows && sharedShadowVolume !== undefined);
+    const withShadows = Boolean(frame.snapshot.height.shadows && !withSharedShadowVolume && vsm !== undefined);
     const withLocalLights = Boolean(
       frame.snapshot.height.localLighting &&
         frame.localLightCount > 0 &&
         localLightWork !== null
     );
 
-    const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}`;
+    const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}/${withSharedShadowVolume ? 1 : 0}`;
     if (!this.preparedInjectKeys.has(key) || !this.integratePrepared) {
       if (!this.pendingInjectKeys.has(key)) {
         this.pendingInjectKeys.add(key);
-        void this.prepare({ shadows: withShadows, localLights: withLocalLights })
+        void this.prepare({ shadows: withShadows, localLights: withLocalLights, sharedShadowVolume: withSharedShadowVolume })
           .catch(() => undefined)
           .finally(() => {
             this.pendingInjectKeys.delete(key);
@@ -647,7 +668,7 @@ export class FogView {
       }
       return;
     }
-    const injectPipe = this.getInjectPipeline(withShadows, withLocalLights).requirePrepared();
+    const injectPipe = this.getInjectPipeline(withShadows, withLocalLights, withSharedShadowVolume).requirePrepared();
     const integratePipe = this.getIntegratePipeline().requirePrepared();
 
     const set = this.volumeSet;
@@ -686,7 +707,7 @@ export class FogView {
     injectPass.setPipeline(injectPipe);
     injectPass.setBindGroup(0, group0);
 
-    if (withShadows || withLocalLights) {
+    if (withShadows || withLocalLights || withSharedShadowVolume) {
       const group1Entries: GPUBindGroupEntry[] = [];
       if (withShadows && vsm !== undefined) {
         group1Entries.push(
@@ -709,6 +730,12 @@ export class FogView {
           { binding: 5, resource: { buffer: localLightWork.data } },
           { binding: 6, resource: { buffer: localLightWork.parameters } },
           { binding: 7, resource: localLightWork.lookupBinding }
+        );
+      }
+      if (withSharedShadowVolume && sharedShadowVolume !== undefined) {
+        group1Entries.push(
+          { binding: 8, resource: sharedShadowVolume.view },
+          { binding: 9, resource: { buffer: sharedShadowVolume.params } }
         );
       }
       const group1 = this.bindGroups.create(this.device, {

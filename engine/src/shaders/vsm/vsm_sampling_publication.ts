@@ -43,8 +43,15 @@ fn vsm_publish_descriptor(index: u32) {
     let index = vsm_world_page_entry_index(level, mip, world, pages);
     if (index < arrayLength(&page_table)) {
       let entry = page_table[index];
-      result.slot_x = entry.slot_x;
-      result.slot_y = entry.slot_y;
+      let comp_p1 = entry.fallback_mip >> 16u;
+      if (comp_p1 != 0u && constants.dimensions.w > 0u) {
+        let comp_slot = comp_p1 - 1u;
+        result.slot_x = comp_slot % constants.dimensions.w;
+        result.slot_y = comp_slot / constants.dimensions.w;
+      } else {
+        result.slot_x = entry.slot_x;
+        result.slot_y = entry.slot_y;
+      }
       result.status = select(VSM_QUERY_FINE, VSM_QUERY_COARSE, mip == 5u);
       if ((entry.flags & VSM_PAGE_ALLOCATED) == 0u) {
         result.status = VSM_QUERY_MISSING;

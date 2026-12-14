@@ -36,7 +36,6 @@ export interface ImpostorVsmShadowInputs {
   readonly separatedStaticDynamic: boolean;
   readonly atlasDimension: number;
   readonly targetAtlasView: GPUTextureView;
-  readonly staticAtlasView?: GPUTextureView;
 }
 
 export interface ImpostorPrepareIndirectInputs {
@@ -480,9 +479,6 @@ export class OctahedralImpostorPass {
       rp.end();
     };
 
-    if (inputs.staticAtlasView !== undefined) {
-      renderInto(inputs.staticAtlasView, "VSM/impostor static-cache shadows");
-    }
     renderInto(inputs.targetAtlasView, "VSM/impostor shadows");
   }
 

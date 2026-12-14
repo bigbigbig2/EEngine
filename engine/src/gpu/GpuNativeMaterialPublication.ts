@@ -1,5 +1,6 @@
 import { validateAlphaHash, type AlphaHashProfile } from "../material/AlphaHash.js";
 import type { TransparencyOrder } from "../material/StandardMaterial.js";
+import { SW_OMM_HEADER_WORDS, type SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { NativeMaterialProgram } from "../shaders/native/native_material.js";
 import { nativeMaterialParameters } from "../shaders/native/native_material.js";
@@ -38,6 +39,14 @@ export interface NativeMaterialPublicationSource {
   }>;
   /** True only for transparent material slots deferred during a fast opaque bootstrap frame. */
   readonly skipBootstrapTransparent?: boolean;
+  /** Card H2 Pillar 4: generic transparent Beer-Lambert + Fresnel optical parameters (0 B when opaque). */
+  readonly shadowOptics?: Readonly<{
+    readonly sigmaA: readonly [number, number, number];
+    readonly ior: number;
+    readonly minSlabThicknessM: number;
+  }>;
+  /** Card H2 SW-OMM: optional sparse-indexed N=3 opacity micromap for alpha-masked foliage (`0 B` when absent). */
+  readonly opacityMicromap?: SparseOpacityMicromapN3;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
   /** Scene-owned monotonic nonzero value revision, when available. */
@@ -187,6 +196,12 @@ export class GpuNativeMaterialPublication {
   readonly rasterDirectory: GPUBuffer;
   readonly vtFeedbackTable: GPUBuffer;
   readonly hasVtFeedback: boolean;
+  /** Card H2 Pillar 4 / SW-OMM: per-material-slot `GiCwbvh8ShadowOptics` (32 B/slot) when transparent or OMM casters exist, else null (0 B). */
+  readonly shadowOpticsBuffer: GPUBuffer | null;
+  readonly hasTransparentShadowOptics: boolean;
+  /** Card H2 SW-OMM: packed `u32` N=3 opacity micromap payload words for `GiSceneQuery` CWBVH-8 (null / 0 B when absent). */
+  readonly ommWordsBuffer: GPUBuffer | null;
+  readonly hasOmmWords: boolean;
   readonly materialSlotCount: number;
   readonly ready: Promise<void>;
   private readonly physicalBytes: number;
@@ -753,6 +768,86 @@ export class GpuNativeMaterialPublication {
         vtMapped.set(vtSlotWords, vtSlotTableOffset);
       }
       this.vtFeedbackTable.unmap();
+      // Card H2 Pillar 4 + SW-OMM: pack deduplicated N=3 SW-OMM words (0 B when absent) and
+      // populate per-material GiCwbvh8ShadowOptics (32 B/slot) ONLY when transparent or OMM casters exist.
+      const uniqueOmms: SparseOpacityMicromapN3[] = [];
+      const ommWordOffsets = new Map<Uint32Array, number>();
+      let totalOmmWords = 0;
+      for (const source of sources) {
+        const omm = source.opacityMicromap;
+        if (omm !== undefined && omm.packedWords.length >= SW_OMM_HEADER_WORDS && omm.triangleCount > 0) {
+          if (!ommWordOffsets.has(omm.packedWords)) {
+            ommWordOffsets.set(omm.packedWords, totalOmmWords);
+            uniqueOmms.push(omm);
+            totalOmmWords += omm.packedWords.length;
+          }
+        }
+      }
+      this.hasOmmWords = totalOmmWords > 0;
+      if (this.hasOmmWords) {
+        this.ommWordsBuffer = device.createBuffer({
+          label: "Native/SW-OMM N=3 words (GiSceneQuery)",
+          size: Math.max(16, totalOmmWords * 4),
+          usage: GPUBufferUsage.STORAGE,
+          mappedAtCreation: true
+        });
+        buffers.push(this.ommWordsBuffer);
+        const mappedOmm = new Uint32Array(this.ommWordsBuffer.getMappedRange());
+        let cursor = 0;
+        for (const omm of uniqueOmms) {
+          mappedOmm.set(omm.packedWords, cursor);
+          cursor += omm.packedWords.length;
+        }
+        this.ommWordsBuffer.unmap();
+      } else {
+        this.ommWordsBuffer = null;
+      }
+
+      const hasTransparentOptics = sources.some((s) => s.shadowOptics !== undefined);
+      this.hasTransparentShadowOptics = hasTransparentOptics;
+      if (hasTransparentOptics || this.hasOmmWords) {
+        const opticsBytes = Math.max(32, directoryCount * 32);
+        this.shadowOpticsBuffer = device.createBuffer({
+          label: "Native/shadow optics & SW-OMM meta (GiCwbvh8ShadowOptics)",
+          size: opticsBytes,
+          usage: GPUBufferUsage.STORAGE,
+          mappedAtCreation: true
+        });
+        buffers.push(this.shadowOpticsBuffer);
+        const optF32 = new Float32Array(this.shadowOpticsBuffer.getMappedRange());
+        const optU32 = new Uint32Array(optF32.buffer);
+        // Default neutral optics (sigma_a = 0, ior = 1.5, minSlab = 0.01 m, ommWordOffset = 0xffffffff = none).
+        for (let slot = 0; slot < directoryCount; slot++) {
+          const base = slot * 8;
+          optF32[base + 3] = 1.5;
+          optF32[base + 4] = 0.01;
+          optU32[base + 5] = 0xffffffff;
+          optU32[base + 6] = 0;
+          optU32[base + 7] = 0;
+        }
+        for (const source of sources) {
+          const base = source.materialSlot * 8;
+          const opt = source.shadowOptics;
+          if (opt) {
+            optF32[base + 0] = Math.max(0, Number.isFinite(opt.sigmaA[0]) ? opt.sigmaA[0] : 0);
+            optF32[base + 1] = Math.max(0, Number.isFinite(opt.sigmaA[1]) ? opt.sigmaA[1] : 0);
+            optF32[base + 2] = Math.max(0, Number.isFinite(opt.sigmaA[2]) ? opt.sigmaA[2] : 0);
+            optF32[base + 3] = Math.max(1.0, Number.isFinite(opt.ior) ? opt.ior : 1.5);
+            optF32[base + 4] = Math.max(0.001, Number.isFinite(opt.minSlabThicknessM) ? opt.minSlabThicknessM : 0.01);
+          }
+          const omm = source.opacityMicromap;
+          if (omm !== undefined) {
+            const offset = ommWordOffsets.get(omm.packedWords);
+            if (offset !== undefined) {
+              optU32[base + 5] = offset >>> 0;
+              optU32[base + 6] = 0;
+            }
+          }
+        }
+        this.shadowOpticsBuffer.unmap();
+      } else {
+        this.shadowOpticsBuffer = null;
+      }
       for (const buffer of buffers) {
         const handle = accounting?.created(
           {
@@ -933,6 +1028,8 @@ export class GpuNativeMaterialPublication {
     this.rasterConstants.destroy();
     this.rasterDirectory.destroy();
     this.vtFeedbackTable.destroy();
+    this.shadowOpticsBuffer?.destroy();
+    this.ommWordsBuffer?.destroy();
     if (this.transparentDirectory !== this.rasterDirectory) {
       this.transparentDirectory.destroy();
     }

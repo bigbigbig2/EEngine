@@ -1,4 +1,5 @@
 import { VSM_FILTER_MODES, type VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
+import { VSM_DEFERRED_INVALIDATION_BUDGET } from "../../gpu/GpuVsmProjectionAbi.js";
 import {
   VSM_WPO_DEFAULT_DISABLE_DISTANCE,
   VSM_WPO_MAX_DISABLE_DISTANCE
@@ -71,7 +72,7 @@ export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   clipTransitionRatio: 0.16,
   debugView: "none",
   shadowLodErrorTexels: 1,
-  dirtyPageBudget: 64,
+  dirtyPageBudget: VSM_DEFERRED_INVALIDATION_BUDGET,
   wpoDisableDistance: VSM_WPO_DEFAULT_DISABLE_DISTANCE,
   separateStaticDynamicCache: true,
   alphaTestedShadowMaxDistance: 0,

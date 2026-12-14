@@ -24,9 +24,9 @@ import {
   type GroundCoverSurface
 } from "../render/foliage/GroundCover.js";
 import {
-  createDefaultBendContactShadowSettings,
-  type BendContactShadowSettings
-} from "../render/lighting/BendScreenSpaceShadowsPass.js";
+  createDefaultContactShadowSettings,
+  type ContactShadowSettings
+} from "../render/lighting/SunShadowPass.js";
 import { WeatherController } from "../render/environment/WeatherController.js";
 import { PostProcessState } from "../render/post/PostProcessSettings.js";
 
@@ -1336,7 +1336,7 @@ export class Scene {
     this._minInstancePixels = value;
   }
   /** Bend Studio wavefront screen-space contact shadow configuration. */
-  readonly contactShadows: BendContactShadowSettings = createDefaultBendContactShadowSettings();
+  readonly contactShadows: ContactShadowSettings = createDefaultContactShadowSettings();
   private _groundCoverSurface: GroundCoverSurface | null = null;
   private readonly _groundCoverLayers: GroundCoverLayer[] = [];
   private _groundCoverMaxInstances = DEFAULT_GROUND_COVER_MAX_INSTANCES;

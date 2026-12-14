@@ -5,7 +5,6 @@
  */
 import type { Light } from "../../light/Light.js";
 import type { PointLight } from "../../light/PointLight.js";
-import type { RectAreaLight } from "../../light/RectAreaLight.js";
 import type { SpotLight } from "../../light/SpotLight.js";
 import type { SceneLights } from "../../scene/Scene.js";
 import {
@@ -75,10 +74,6 @@ function isSpotLight(light: Light): light is SpotLight {
   return (light as SpotLight).isSpotLight === true;
 }
 
-function isRectAreaLight(light: Light): light is RectAreaLight {
-  return (light as RectAreaLight).isRectAreaLight === true;
-}
-
 function hasPositiveRadiance(light: Light): boolean {
   return (
     Number.isFinite(light.intensity) &&
@@ -87,12 +82,12 @@ function hasPositiveRadiance(light: Light): boolean {
   );
 }
 
-function effectiveFarDistance(light: PointLight | SpotLight | RectAreaLight): number {
+function effectiveFarDistance(light: PointLight | SpotLight): number {
   const raw = light.distance;
   if (!Number.isFinite(raw) || raw <= 0) {
     return 0;
   }
-  // SpotLight/RectAreaLight default distance is ~3.4e38; cap shadow far plane to a sane physical range
+  // SpotLight default distance is ~3.4e38; cap shadow far plane to a sane physical range
   // so Reverse-Z depth precision stays high while preserving explicit scene ranges.
   return Math.min(raw, 250.0);
 }
@@ -115,6 +110,10 @@ function sphereIntersectsFrustum(
   }
   return true;
 }
+
+/** Sentinel `_gpu_shadowmap_id` assigned to overflow shadowed Point/Spot lights (>64 Local VSM quota)
+ * so LightDatabase preserves `LIGHT_FLAG_CASTS_SHADOW` and MegaLightsV2 routes them to CWBVH-8. */
+export const LOCAL_VSM_RAYTRACED_SHADOW_ID = 0x7fffffff;
 
 /**
  * Maintains stable face-slot assignments for shadow-casting local lights so static lights
@@ -152,7 +151,7 @@ export class LocalVsmDirector {
     const maxFaces = Math.min(LOCAL_VSM_MAX_FACES, Math.max(0, settings.maxFaces ?? LOCAL_VSM_MAX_FACES));
 
     interface Candidate {
-      light: PointLight | SpotLight | RectAreaLight;
+      light: PointLight | SpotLight;
       type: "point" | "spot";
       faceCount: number;
       pos: readonly [number, number, number];
@@ -182,8 +181,9 @@ export class LocalVsmDirector {
         }
         const point = isPointLight(light);
         const spot = !point && isSpotLight(light);
-        const rect = !point && !spot && isRectAreaLight(light) && !light.twoSided;
-        if (!point && !spot && !rect) {
+        // Card H2 Pillar 2: retire 158 deg fake pinhole RectAreaLight Local VSM branch.
+        // Single/double-sided RectAreaLights route natively to Heitz GGX VNDF split-lobe MegaLights.
+        if (!point && !spot) {
           continue;
         }
         const far = effectiveFarDistance(light);
@@ -205,12 +205,10 @@ export class LocalVsmDirector {
         // 25% incumbent hysteresis prevents shadow face-slot thrashing while roaming past dense streetlights.
         const hysteresis = incumbentLights.has(light) ? 1.25 : 1.0;
         const score = ((lum * Math.min(far, 40.0)) / dist2) * hysteresis;
-        const fwd = spot || rect ? light.forward : null;
+        const fwd = spot ? light.forward : null;
         const near = Math.max(0.05, Math.min(far * 0.25, light.near_clip_distance > 0 ? light.near_clip_distance : 0.08));
-        const shadowAngle = spot ? light.angle : rect ? Math.min(Math.PI * 0.45, 1.38) : Math.PI * 0.5;
-        const shadowRadius = rect
-          ? Math.max(light.radius, 0.22 * Math.min(light.width, light.height))
-          : Math.max(0.02, light.radius);
+        const shadowAngle = spot ? light.angle : Math.PI * 0.5;
+        const shadowRadius = Math.max(0.02, light.radius);
         candidates.push({
           light,
           type: point ? "point" : "spot",
@@ -390,12 +388,21 @@ export class LocalVsmDirector {
     }
 
     // Update `_gpu_shadowmap_id` on every local light deterministically before GPULightCollection.build().
+    // RectAreaLights always receive -1 (routed to Heitz GGX VNDF split-lobe MegaLights).
+    // Overflow shadowed Point/Spot lights receive LOCAL_VSM_RAYTRACED_SHADOW_ID when Local VSM is active
+    // so LightDatabase retains LIGHT_FLAG_CASTS_SHADOW and MegaLightsV2 traces them via CWBVH-8.
     for (const light of lights.elements) {
-      if (!isPointLight(light) && !isSpotLight(light) && !isRectAreaLight(light)) {
-        continue;
-      }
       const entry = admitted.get(light);
-      const nextId = entry ? entry.lightIndex : -1;
+      let nextId = entry ? entry.lightIndex : -1;
+      if (
+        !entry &&
+        settings.enabled &&
+        light.casts_shadow &&
+        hasPositiveRadiance(light) &&
+        (isPointLight(light) || isSpotLight(light))
+      ) {
+        nextId = LOCAL_VSM_RAYTRACED_SHADOW_ID;
+      }
       if (light._gpu_shadowmap_id !== nextId) {
         light._gpu_shadowmap_id = nextId;
         shadowIdsChanged = true;

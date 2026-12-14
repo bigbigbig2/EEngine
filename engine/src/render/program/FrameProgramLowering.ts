@@ -2,12 +2,12 @@ import type { NativeTransparency } from "../surface/NativeTransparency.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
-import type { BendScreenSpaceShadowsPass } from "../lighting/BendScreenSpaceShadowsPass.js";
-import { BEND_SSS_MAX_LOCAL_LIGHTS } from "../lighting/BendScreenSpaceShadowsPass.js";
+import type { SunShadowPass } from "../lighting/SunShadowPass.js";
 import {
-  NATIVE_AMBIENT_FILL_BINDING,
-  NATIVE_LOCAL_CONTACT_SHADOW_BINDING
-} from "../../gpu/FinalPixelAbi.js";
+  NATIVE_SHARED_SHADOW_PARAMS_BINDING,
+  NATIVE_SHARED_SHADOW_VOLUME_BINDING
+} from "../../shaders/lighting/shared_shadow_volume.js";
+import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
 import { VIEW_GEOMETRY_DISPATCH_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import { microVisAttrChunkCapacityForExtent } from "../../shaders/native/micro_vis_attr.js";
 import {
@@ -86,7 +86,7 @@ export type FrameProgramOwners = Readonly<{
   surface: NativeSurface;
   impostors?: OctahedralImpostorPass;
   groundCover?: GroundCoverPass;
-  bendSss?: BendScreenSpaceShadowsPass;
+  sunShadow?: SunShadowPass;
   transparency: NativeTransparency;
   radiometry: GpuRadiometryPass;
   depthOfField?: DiaphragmDofPass;
@@ -1106,6 +1106,94 @@ function compileSceneGraph(
   if (clusters && finalLighting !== undefined) {
     finalLighting = clusters.lookup;
   }
+  const syncShadowOptics = (f: SceneFrameBindings): void => {
+    const query = f.gi?.owner.activeShadowQuery ?? null;
+    const pub = f.runtime.nativeMaterials?.publication;
+    if (query !== null && pub !== undefined) {
+      query.setShadowResources({
+        ommWords: pub.ommWordsBuffer,
+        optics: pub.shadowOpticsBuffer,
+        hasTransparentCasters: pub.hasTransparentShadowOptics
+      });
+    }
+  };
+
+  // Card H2 Pillar 4: Shared 64x36x32 Froxel / Forward-Transparency Shadow Volume (1.125 MiB, 0 Pass / 0 B when Froxel Fog off).
+  const wantSharedShadowVolume =
+    request.physicalEnvironment && request.fog && fogParamsResource !== undefined;
+  let sharedShadowVolumeToken: ResourceId | undefined;
+  if (wantSharedShadowVolume) {
+    const shvNode = graph.add(
+      "SharedShadowVolume/froxel",
+      bind("shared-shadow-volume-frame", (bindings) => ({ bindings })),
+      (data, resources, context) => {
+        const f = data.bindings;
+        const shvOwner = f.sharedShadowVolumeOwner;
+        if (!shvOwner || !f.environment) {
+          return;
+        }
+        const fogActive = Boolean(f.fog?.enabled && f.fog.froxelEnabled && f.fog.snapshot.height.shadows);
+        if (!fogActive) {
+          shvOwner.releaseResources();
+          return;
+        }
+        syncShadowOptics(f);
+        const command = context.encoder as GPUCommandContext;
+        const pe = f.view.environment.scene.physical_environment;
+        const sunDir = pe.sunDirectionWorld;
+        const camWorld: readonly [number, number, number] = [
+          f.camera.worldMatrix[12]!,
+          f.camera.worldMatrix[13]!,
+          f.camera.worldMatrix[14]!
+        ];
+        const nearDist = f.fog?.froxelNear ?? Math.max(0.25, f.camera.near);
+        const farDist = f.fog?.froxelMaxDistance ?? Math.min(300.0, f.camera.far);
+        shvOwner.encode({
+          command,
+          inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
+          currViewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
+          cameraPosition: camWorld,
+          sunDirectionToLight: [sunDir[0]!, sunDir[1]!, sunDir[2]!],
+          nearDistance: nearDist,
+          farDistance: farDist,
+          frameIndex: f.aoSampleIndex,
+          resetHistory: f.restirReset === true,
+          vsm:
+            vsmAtlasDepth !== null && vsmSamplingConstants !== null && f.finalPixelLighting !== null
+              ? {
+                  constants: resources.get(vsmSamplingConstants) as GPUBuffer,
+                  descriptors: {
+                    buffer: resources.get(finalLighting!) as GPUBuffer,
+                    offset: f.finalPixelLighting.plan.descriptorOffset,
+                    size: f.finalPixelLighting.plan.descriptorBytes
+                  },
+                  atlas: resolveTextureView(resources.get(vsmAtlasDepth)),
+                  sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!
+                    .resource as GPUSampler
+                }
+              : null,
+          clouds: f.environment.clouds
+            ? {
+                parameters: f.environment.clouds.parameters,
+                bsm: f.environment.clouds.bsm
+              }
+            : null,
+          shadowQuery: f.gi?.owner.activeShadowQuery ?? null
+        });
+      }
+    );
+    shvNode.read(cameraBuffer);
+    if (finalLighting !== undefined) shvNode.read(finalLighting);
+    if (vsmAtlasDepth !== null) shvNode.read(vsmAtlasDepth);
+    if (vsmSamplingConstants !== null) shvNode.read(vsmSamplingConstants);
+    if (cloudProducts?.parameters !== undefined) shvNode.read(cloudProducts.parameters);
+    sharedShadowVolumeToken = shvNode.create("SharedShadowVolume/ready token", {
+      kind: "transient_buffer",
+      size: 4,
+      usage: GPUBufferUsage.STORAGE
+    });
+  }
+
   let lightShaftsResource: ResourceId | undefined;
   if (request.fog && request.physicalEnvironment && fogParamsResource !== undefined && fogIntegratedResource !== undefined) {
     const fogNode = graph.add(
@@ -1121,6 +1209,8 @@ function compileSceneGraph(
           builtHzb !== undefined
             ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
             : null;
+        const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
+        const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
         f.fogOwner.encode(
           command,
           f.fog,
@@ -1139,10 +1229,14 @@ function compileSceneGraph(
                   .resource as GPUSampler
               }
             : undefined,
-          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null
+          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null,
+          shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : undefined
         );
       }
     );
+    if (sharedShadowVolumeToken !== undefined) {
+      fogNode.read(sharedShadowVolumeToken);
+    }
     if (builtHzb !== undefined) {
       fogNode.read(builtHzb);
     }
@@ -1366,8 +1460,7 @@ function compileSceneGraph(
   let giEnvVisibility: ResourceId | undefined;
   let groundCoverVis: ResourceId | undefined;
   let groundCoverDepth: ResourceId | undefined;
-  let bendSssMask: ResourceId | undefined;
-  let localBendSssMask: ResourceId | undefined;
+  let sunShadowMask: ResourceId | undefined;
   const nativeLightingEntries = (
     frame: SceneFrameBindings,
     resources: { get(id: ResourceId): unknown },
@@ -1468,18 +1561,7 @@ function compileSceneGraph(
         entries.push(owners.surface.neutralCanopyVolumeEntry);
       }
     }
-    if (localBendSssMask !== undefined) {
-      entries.push({
-        binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
-        resource: texture(localBendSssMask).createView({
-          dimension: "2d-array",
-          baseArrayLayer: 0,
-          arrayLayerCount: BEND_SSS_MAX_LOCAL_LIGHTS
-        })
-      });
-    } else {
-      entries.push(owners.surface.neutralLocalContactShadowEntry);
-    }
+    entries.push(owners.surface.neutralLocalContactShadowEntry);
     if (frame.ambientFillUniform !== undefined) {
       entries.push({
         binding: NATIVE_AMBIENT_FILL_BINDING,
@@ -1569,8 +1651,8 @@ function compileSceneGraph(
       output: texture(nativeHdr),
       depthPyramid: includeLateLighting && builtHzb !== undefined ? texture(builtHzb) : undefined,
       vbaoParams: includeLateLighting ? makeVbaoParams() : undefined,
-      bendSssMask: includeLateLighting && bendSssMask !== undefined ? texture(bendSssMask) : undefined,
-      hasActiveSunShadows: vsmSamplingConstants !== null && vsmAtlasDepth !== null,
+      sunShadowMask: includeLateLighting && sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,
+      hasActiveSunShadows: sunShadowMask !== undefined,
       visibility: texture(result.frame.visibilityKey),
       depth: frame.depth.gpu_texture,
       reactive: texture(reactive),
@@ -1585,7 +1667,7 @@ function compileSceneGraph(
         frame.view.environment.lights.activeLocalLightIds.length > 0 ||
         frame.view.environment.lights.directionalLights.count > 0,
       hasActiveLocalShadows: Boolean(frame.localVsm?.active),
-      hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
+      hasActiveLocalContactShadows: false,
       hasDeferredExtended: material.hasDeferredExtended,
       hasDeferredSlab2: material.hasDeferredSlab2,
       hasDeferredCoat: material.hasDeferredCoat,
@@ -2047,18 +2129,39 @@ function compileSceneGraph(
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
     });
   }
-  if (request.hasBendSss && owners.bendSss !== undefined) {
-    const bendOwner = owners.bendSss;
-    const bendInputDepth = groundCoverDepth ?? result.frame.depth;
-    const bendNode = graph.withStage("surface", "BendScreenSpaceShadows", () =>
-      graph.add("Foliage/bend screen-space shadows", nativeFrame, (data, resources, context) => {
+  if (usesDeferred && request.hasSunShadow && owners.sunShadow !== undefined) {
+    const sunOwner = owners.sunShadow;
+    // Card H2 Guardrail #2: explicitly read groundCoverDepth ?? result.frame.depth so 215k uninstanced
+    // grass blades receive 0-25 cm contact + 0.25-45 m CWBVH-8/VSM shadows after retiring BendSSS.
+    const sunInputDepth = groundCoverDepth ?? result.frame.depth;
+    const sunNode = graph.withStage("surface", "SunShadow", () =>
+      graph.add("SunShadow/V2-H2-Ultra hybrid", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const command = context.encoder as GPUCommandContext;
         const scene = frame.view.environment.scene;
+        const surfaceInputs = owners.surface.activeSunShadowSurfaceInputs;
+        if (surfaceInputs === null) {
+          return;
+        }
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
+        const vsmActive = vsmSamplingConstants !== null && vsmAtlasDepth !== null;
+        const lightingEntries: GPUBindGroupEntry[] = [
+          { binding: 4, resource: { buffer: surfaceInputs.shadingView } },
+          ...nativeSurfacePhysicalSunEntries({ parameters: frame.environment!.parameters })
+        ];
+        if (vsmActive) {
+          const sampler16 = owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!;
+          lightingEntries.push(
+            { binding: 2, resource: { buffer: resources.get(clusters!.lookup) as GPUBuffer } },
+            { binding: 8, resource: { buffer: resources.get(vsmSamplingConstants!) as GPUBuffer } },
+            { binding: 9, resource: { buffer: resources.get(lightingRanges!) as GPUBuffer } },
+            { binding: 10, resource: resolveTextureView(resources.get(vsmAtlasDepth!)) },
+            sampler16
+          );
+        }
         let sunDir: [number, number, number] = [0.39036, 0.89225, 0.22306];
         if (frame.environment !== null) {
           const s = scene.physical_environment.sunDirectionWorld;
@@ -2075,83 +2178,71 @@ function compileSceneGraph(
             }
           }
         }
+        const vsmSettings = frame.vsmFrame?.settings;
+        const vsmFilter = vsmSettings?.filterMode ?? "stable-pcf";
+        const vsmDebugActive = vsmActive && (vsmSettings?.debugView ?? "none") !== "none";
+        const lightSize = vsmSettings?.lightSize ?? 1.0;
+        const tanSunAngularRadius = Math.max(0.0005, lightSize * 0.00465);
+        const p5 = frame.view.gpu_camera_state.projectionMatrix[5] ?? 1.732;
+        const tanHalfFovY = Math.abs(p5) > 1e-4 ? 1.0 / Math.abs(p5) : 0.577;
+        const pxSizePerMeter = (2.0 * tanHalfFovY) / Math.max(1, request.internalHeight);
         const cs = scene.contactShadows;
-        bendOwner.encode(command.gpu_encoder, {
+        const contactEnabled = cs.enabled !== false;
+        const contactThicknessM = cs.surfaceThickness > 0.004 ? cs.surfaceThickness : 0.035;
+        syncShadowOptics(frame);
+        sunOwner.encode(command, {
           width: request.internalWidth,
           height: request.internalHeight,
-          viewProjection: frame.view.camera.viewProjectionMatrix,
+          settings: surfaceInputs.settings,
+          lightingEntries,
+          contactDepthTexture: texture(sunInputDepth),
+          previousDepthTexture: frame.previousDepth?.gpu_texture ?? null,
+          deferredRt2View: surfaceInputs.rt2View,
+          outputTexture: texture(sunShadowMask!),
+          vsmActive,
+          vsmFilter,
+          vsmDebugActive,
+          vsmCullAux: frame.vsm?.vsmCullAux ?? null,
           sunDirectionToLight: sunDir,
-          depthTexture: texture(bendInputDepth),
-          outputTexture: texture(bendSssMask!),
-          settings: {
-            surfaceThickness: cs.surfaceThickness,
-            bilinearThreshold: cs.bilinearThreshold,
-            shadowContrast: cs.shadowContrast,
-            ignoreEdgePixels: cs.ignoreEdgePixels,
-            useEarlyOut: cs.useEarlyOut,
-            debugMode: cs.debugMode
-          }
+          tanSunAngularRadius,
+          pxSizePerMeter,
+          frameIndex: frame.aoSampleIndex,
+          temporalSeedView: resources.get(seedView) as GPUBuffer,
+          temporalReset: frame.restirReset === true,
+          temporalJitter: frame.frameJitter ?? [0, 0],
+          contactEnabled,
+          contactThicknessM,
+          wpoActive: Boolean(frame.vsmWpo?.enabled),
+          wpoDisableDistanceM: frame.vsmWpo?.disableDistance ?? 0,
+          shadowQuery: frame.gi?.owner.activeShadowQuery ?? null
         });
       })
     );
-    bendNode.read(bendInputDepth);
-    bendNode.read(cameraBuffer);
-    bendSssMask = bendNode.create("Foliage/bend screen-space shadows", {
+    for (const id of [
+      sunInputDepth,
+      deferredGbufToken,
+      cameraBuffer,
+      seedView,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      clusters?.lookup,
+      finalLighting,
+      lightingRanges,
+      physicalEnvironmentSun,
+      giField
+    ]) {
+      if (id !== undefined && id !== null) {
+        sunNode.read(id);
+      }
+    }
+    sunShadowMask = sunNode.create("SunShadow/V2-H2-Ultra mask", {
       kind: "transient_texture",
       width: request.internalWidth,
       height: request.internalHeight,
-      format: bendOwner.outputFormat,
+      format: "rgba8unorm",
       domain: "internal-full",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
-    });
-  }
-  if (request.hasLocalBendSss && owners.bendSss !== undefined) {
-    const bendOwner = owners.bendSss;
-    const bendInputDepth = groundCoverDepth ?? result.frame.depth;
-    const localBendNode = graph.withStage("surface", "BendScreenSpaceShadows", () =>
-      graph.add("Lighting/bend local contact shadows", nativeFrame, (data, resources, context) => {
-        const frame = data.bindings;
-        const heroLights = frame.heroContactLights ?? [];
-        if (heroLights.length === 0) {
-          return;
-        }
-        const command = context.encoder as GPUCommandContext;
-        const scene = frame.view.environment.scene;
-        const cs = scene.contactShadows;
-        const texture = (id: ResourceId): GPUTexture => {
-          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-          return value.gpu_texture ?? value;
-        };
-        bendOwner.encodeLocalLights(command.gpu_encoder, {
-          width: request.internalWidth,
-          height: request.internalHeight,
-          viewProjection: frame.view.camera.viewProjectionMatrix,
-          cameraNear: frame.camera.near,
-          lights: heroLights,
-          depthTexture: texture(bendInputDepth),
-          outputArrayTexture: texture(localBendSssMask!),
-          settings: {
-            surfaceThickness: cs.surfaceThickness,
-            bilinearThreshold: cs.bilinearThreshold,
-            shadowContrast: cs.shadowContrast,
-            ignoreEdgePixels: cs.ignoreEdgePixels,
-            useEarlyOut: cs.useEarlyOut,
-            debugMode: cs.debugMode
-          }
-        });
-      })
-    );
-    localBendNode.read(bendInputDepth);
-    localBendNode.read(cameraBuffer);
-    localBendSssMask = localBendNode.create("Lighting/bend local contact shadow array", {
-      kind: "transient_texture",
-      dimension: "2d",
-      width: Math.max(1, Math.ceil(request.internalWidth / 2)),
-      height: Math.max(1, Math.ceil(request.internalHeight / 2)),
-      depthOrArrayLayers: BEND_SSS_MAX_LOCAL_LIGHTS,
-      format: bendOwner.outputFormat,
-      domain: "internal-half",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
   }
 
@@ -2165,17 +2256,19 @@ function compileSceneGraph(
         };
         const entries = nativeLightingEntries(frame, resources, { includeAo: true });
         appendLateResolveLightingEntries(frame, resources, entries, false);
+        syncShadowOptics(frame);
         const command = context.encoder as GPUCommandContext;
         owners.surface.encodeDeferredResolve(command.gpu_encoder, {
           lightingEntries: entries,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
-          bendSssMask: bendSssMask !== undefined ? texture(bendSssMask) : undefined,
-          hasActiveSunShadows: vsmSamplingConstants !== null && vsmAtlasDepth !== null,
+          sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,
+          hasActiveSunShadows: sunShadowMask !== undefined,
           hasActiveLocalLightWork:
             frame.view.environment.lights.activeLocalLightIds.length > 0 ||
             frame.view.environment.lights.directionalLights.count > 0,
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
-          hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
+          hasActiveLocalContactShadows: false,
+          hasShadowedRectAreaLights: frame.view.environment.lights.hasShadowedRectAreaLights,
           admittedLocalLightCount: frame.view.environment.lights.activeLocalLightIds.length,
           lightRevision: frame.lightingLightRevision,
           lightTopologyRevision: frame.lightingTopologyRevision,
@@ -2183,6 +2276,10 @@ function compileSceneGraph(
           frameIndex: frame.aoSampleIndex,
           temporalSeedView: resources.get(seedView) as GPUBuffer,
           temporalIdentity: texture(identity),
+          temporalJitter: frame.frameJitter ?? [0, 0],
+          previousDepth: frame.previousDepth?.gpu_texture,
+          shadowQuery: frame.gi?.owner.activeShadowQuery ?? null,
+          command,
           reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,
           hasActiveGlobalIllumination: Boolean(frame.gi?.active),
           giOctFiltered:
@@ -2241,11 +2338,11 @@ function compileSceneGraph(
       surfaceEnvironment?.diffuse,
       surfaceEnvironment?.specular,
       surfaceEnvironment?.dfg,
-      bendSssMask,
-      localBendSssMask,
+      sunShadowMask,
       vsmSamplingConstants,
       vsmAtlasDepth,
       vsmContentVersion,
+      clusters?.lookup,
       finalLighting,
       lightingRanges,
       giField,
@@ -2322,11 +2419,11 @@ function compileSceneGraph(
       surfaceEnvironment?.diffuse,
       surfaceEnvironment?.specular,
       surfaceEnvironment?.dfg,
-      bendSssMask,
-      localBendSssMask,
+      sunShadowMask,
       vsmSamplingConstants,
       vsmAtlasDepth,
       vsmContentVersion,
+      clusters?.lookup,
       finalLighting,
       lightingRanges,
       giField,
@@ -2375,7 +2472,7 @@ function compileSceneGraph(
     const gcOwner = owners.groundCover;
     const gcVisId = groundCoverVis;
     const gcDepthId = groundCoverDepth;
-    const gcBendId = bendSssMask;
+    const gcSunShadowId = sunShadowMask;
     const gcShadeNode = graph.withStage("surface", "GroundCoverShade", () =>
       graph.add("Foliage/ground cover deferred shade", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
@@ -2409,7 +2506,7 @@ function compileSceneGraph(
           vsmFilter,
           surfaceWeather: hasSurfaceWeather,
           wind: frame.view.globalWind.bindings,
-          bendSssTexture: gcBendId !== undefined ? texture(gcBendId) : undefined,
+          sunShadowMaskTexture: gcSunShadowId !== undefined ? texture(gcSunShadowId) : undefined,
           temporal: {
             seedTarget: texture(seed),
             responseTarget: texture(reactive),
@@ -2435,7 +2532,7 @@ function compileSceneGraph(
       identity,
       gcVisId,
       gcDepthId,
-      gcBendId,
+      gcSunShadowId,
       windField,
       gpuPreviousExposure,
       lightRecords,
@@ -2710,6 +2807,14 @@ function compileSceneGraph(
           { binding: 25, resource: frame.environment.luts.views.irradiance }
         );
       }
+      const shvView = frame.sharedShadowVolumeOwner?.currentView ?? null;
+      const shvParams = frame.sharedShadowVolumeOwner?.paramsBuffer ?? null;
+      if (shvView !== null && shvParams !== null) {
+        entries.push(
+          { binding: NATIVE_SHARED_SHADOW_VOLUME_BINDING, resource: shvView },
+          { binding: NATIVE_SHARED_SHADOW_PARAMS_BINDING, resource: { buffer: shvParams } }
+        );
+      }
     }
     return entries;
   };
@@ -2815,7 +2920,8 @@ function compileSceneGraph(
       ...vtResources,
       ...transparentGeometryResourcesAfterShadow,
       ...(fogParamsResource === undefined ? [] : [fogParamsResource]),
-      ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource])
+      ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource]),
+      ...(sharedShadowVolumeToken === undefined ? [] : [sharedShadowVolumeToken])
     ]) {
       if (id !== undefined && id !== null) {
         transparent.read(id);
@@ -3144,7 +3250,8 @@ function compileSceneGraph(
       ...vtResources,
       ...transparentGeometryResourcesAfterShadow,
       ...(fogParamsResource === undefined ? [] : [fogParamsResource]),
-      ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource])
+      ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource]),
+      ...(sharedShadowVolumeToken === undefined ? [] : [sharedShadowVolumeToken])
     ]) {
       if (id !== undefined && id !== null) {
         separateNode.read(id);

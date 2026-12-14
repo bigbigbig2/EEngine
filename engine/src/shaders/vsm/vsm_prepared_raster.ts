@@ -310,7 +310,8 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32, @builtin(instanc
   let point = select(fan + corner, 0u, corner == 0u);
   let bary = polygon.vertices[point];
   let light = a * (1.0 - bary.x - bary.y) + b * bary.x + c * bary.y;`}
-  output.position = vsm_atlas_position(light, page);
+  let use_composite = constants.wpo_params.z != 0.0 && route.x >= u32(constants.wpo_params.w);
+  output.position = vsm_atlas_position_slot(light, page, use_composite);
   ${program === null ? "" : fastInterpolated ? fastVertexEmit : "output.record = vec3u(record.meshlet, record.triangle, record.page);"}
   return output;
 }
@@ -385,11 +386,13 @@ fn native_visibility_fragment(fragment: Fragment) {
   let record = VsmTrianglePage(fragment.record.x, fragment.record.y, fragment.record.z);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
   let page = allocation.records[record.page];
-  let a = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.x), page);
-  let b = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.y), page);
-  let c = vsm_atlas_position(vsm_light_vertex(record.meshlet, ids.z), page);
-  let extent = f32(constants.dimensions.w);
-  let p = vec2f(fragment.position.x / extent * 2.0 - 1.0, 1.0 - fragment.position.y / extent * 2.0);
+  let use_composite = constants.wpo_params.z != 0.0 && route.x >= u32(constants.wpo_params.w);
+  let a = vsm_atlas_position_slot(vsm_light_vertex(record.meshlet, ids.x), page, use_composite);
+  let b = vsm_atlas_position_slot(vsm_light_vertex(record.meshlet, ids.y), page, use_composite);
+  let c = vsm_atlas_position_slot(vsm_light_vertex(record.meshlet, ids.z), page, use_composite);
+  let extent_x = f32(constants.dimensions.w);
+  let extent_y = f32(select(constants.dimensions.w, constants.control.z, constants.control.z != 0u));
+  let p = vec2f(fragment.position.x / extent_x * 2.0 - 1.0, 1.0 - fragment.position.y / extent_y * 2.0);
   let ab = b.xy - a.xy;
   let ac = c.xy - a.xy;
   let ap = p - a.xy;

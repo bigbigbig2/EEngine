@@ -554,7 +554,6 @@ fn ltc_eval_rect_world(
   var all_upper = cz >= n_span;
   if (!is_diffuse) {
     let t1 = ltc_build_view_tangent(normal, view_dir);
-    let t2 = cross(normal, t1);
     let cx = dot(d_center, t1);
     let rx = dot(right_half, t1);
     let ux = dot(up_half, t1);
@@ -565,21 +564,33 @@ fn ltc_eval_rect_world(
     if (qcz + z_span <= 0.0) {
       return 0.0;
     }
-    qc = vec3f(inv_m.x * cx + inv_m.y * cz, dot(d_center, t2), qcz);
-    qr = vec3f(inv_m.x * rx + inv_m.y * rz, dot(right_half, t2), qrz);
-    qu = vec3f(inv_m.x * ux + inv_m.y * uz, dot(up_half, t2), quz);
+    let qcx = inv_m.x * cx + inv_m.y * cz;
+    let qrx = inv_m.x * rx + inv_m.y * rz;
+    let qux = inv_m.x * ux + inv_m.y * uz;
+    let t2 = cross(normal, t1);
+    qc = vec3f(qcx, dot(d_center, t2), qcz);
+    qr = vec3f(qrx, dot(right_half, t2), qrz);
+    qu = vec3f(qux, dot(up_half, t2), quz);
     vz_axis = vec3f(0.0, 0.0, 1.0);
     all_upper = qcz >= z_span;
   }
-  let u0 = ltc_unit(qc - qr - qu);
-  let u1 = ltc_unit(qc + qr - qu);
-  let u2 = ltc_unit(qc + qr + qu);
-  let u3 = ltc_unit(qc - qr + qu);
-  let vsum =
-    ltc_integrate_edge_vec(u0, u1) +
-    ltc_integrate_edge_vec(u1, u2) +
-    ltc_integrate_edge_vec(u2, u3) +
-    ltc_integrate_edge_vec(u3, u0);
+  // 4-edge loop uses 1 inlined ltc_integrate_edge_vec instance instead of 4 copies and never holds
+  // all 4 unit vertices live simultaneously (-12 VGPR across DeferredLocalDirect & MegaLightsV2!).
+  let u_first = ltc_unit(qc - qr - qu);
+  var u_prev = u_first;
+  var vsum = vec3f(0.0);
+  for (var e = 0u; e < 4u; e++) {
+    var u_next = u_first;
+    if (e == 0u) {
+      u_next = ltc_unit(qc + qr - qu);
+    } else if (e == 1u) {
+      u_next = ltc_unit(qc + qr + qu);
+    } else if (e == 2u) {
+      u_next = ltc_unit(qc - qr + qu);
+    }
+    vsum += ltc_integrate_edge_vec(u_prev, u_next);
+    u_prev = u_next;
+  }
   let vz = dot(vsum, vz_axis);
   if (all_upper) {
     return clamp(select(vz, -vz, behind), 0.0, 1.0);

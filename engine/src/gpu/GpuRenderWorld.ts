@@ -46,6 +46,7 @@ import type {
 import type { ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 import type { GeometryProductGpuBindingsV1 } from "./VirtualGeometryResidency.js";
 import { residentSamplingProfile } from "./PhysicalSamplingProfile.js";
+import { packVsmSwOmmTable, type SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 import { GpuNativeMaterialScene, type NativeSceneMaterialSource } from "./GpuNativeMaterialScene.js";
 import { activeGeometryBankCount } from "./GeometryProductBytePool.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
@@ -187,6 +188,8 @@ export interface GpuRenderWorldRuntime {
   readonly counterSink: GPUBuffer;
   /** Active Product bindings consumed by the unified visibility path. */
   readonly virtualGeometry: GeometryProductGpuBindingsV1 | null;
+  /** Card H2 SW-OMM: packed per-physical-instance-slot N=3 table for `VsmGeometryRaster` (`null` / `0 B` when absent). */
+  readonly swOmmTable: Uint32Array<ArrayBuffer> | null;
 }
 
 interface PendingPatch {
@@ -437,6 +440,7 @@ export class GpuRenderWorld {
     };
     let instanceHandle: InstanceSetHandle | undefined;
     let activeSlots: GPUBuffer | undefined;
+    let swOmmTable: Uint32Array<ArrayBuffer> | null = null;
     let counterSink: GPUBuffer | undefined;
     let bindings: GeometryProductGpuBindingsV1 | undefined;
     const prepareInstances = () => {
@@ -465,7 +469,17 @@ export class GpuRenderWorld {
       }
       if (previousWorld === undefined) {
         instanceHandle = this.graphics.gpu_scene.instantiate(boundSource, command);
-        activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
+        const dom = this.graphics.gpu_scene.domain(instanceHandle);
+        activeSlots = dom.activeSlots;
+        const slotOmms = new Map<number, SparseOpacityMicromapN3>();
+        for (let i = 0; i < source.count; i++) {
+          const mat = source.materials[source.materialIndices[i]!]!;
+          const omm = source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
+          if (omm !== undefined && omm.packedWords.length > 0) {
+            slotOmms.set(dom.physicalSlots[i]!, omm);
+          }
+        }
+        swOmmTable = packVsmSwOmmTable(slotOmms);
         counterSink = this.createCounterSink({
           label: "GpuRenderWorld/disabled-counter-sink",
           size: GPU_COUNTER_BYTE_SIZE,
@@ -481,7 +495,17 @@ export class GpuRenderWorld {
           publicationFrame,
           command,
         );
-        activeSlots = this.graphics.gpu_scene.domain(instanceHandle).activeSlots;
+        const dom = this.graphics.gpu_scene.domain(instanceHandle);
+        activeSlots = dom.activeSlots;
+        const slotOmms = new Map<number, SparseOpacityMicromapN3>();
+        for (let i = 0; i < source.count; i++) {
+          const mat = source.materials[source.materialIndices[i]!]!;
+          const omm = source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
+          if (omm !== undefined && omm.packedWords.length > 0) {
+            slotOmms.set(dom.physicalSlots[i]!, omm);
+          }
+        }
+        swOmmTable = packVsmSwOmmTable(slotOmms);
         if (!reuseAppearance) {
           this.graphics.material_store.release(previousWorld.runtime.materialPublication, command);
           this.graphics.texture_residency.release(previousWorld.runtime.materials, command);
@@ -494,6 +518,17 @@ export class GpuRenderWorld {
     command.onBeforeFinish.addOne(prepareInstances);
     const handle = Object.freeze({}) as GpuRenderWorldHandle;
     let uploaded = false;
+    const meshOmmByMat = new Map<StandardMaterial, SparseOpacityMicromapN3>();
+    if (source.meshes !== undefined) {
+      for (let i = 0; i < source.meshes.length; i++) {
+        const mesh = source.meshes[i]!;
+        const omm = mesh.geometry?.opacityMicromap;
+        const mat = source.materials[source.materialIndices[i]!];
+        if (omm !== undefined && omm.packedWords.length > 0 && mat !== undefined && !meshOmmByMat.has(mat)) {
+          meshOmmByMat.set(mat, omm);
+        }
+      }
+    }
     const appearance: NativePreparation = {
       bindingSets: reuseAppearance
         ? previousAppearance!.bindingSets
@@ -505,15 +540,17 @@ export class GpuRenderWorld {
       sources: reuseAppearance
         ? previousAppearance!.sources
         : Object.freeze(
-            (associationPlan?.sources ?? []).map((association, index) =>
-              Object.freeze({
+            (associationPlan?.sources ?? []).map((association, index) => {
+              const omm = association.material.opacity_micromap ?? meshOmmByMat.get(association.material);
+              return Object.freeze({
                 materialSlot: materialStage!.associationSlots[index]!,
                 material: association.material,
                 textureBindingSetId: association.textureBindingSetId,
                 graph: materialStage!.appearancePrograms[index]!,
                 textureRefs: textureStage!.materialTextureRoutingRefs.get(association.material)!,
-              }),
-            ),
+                ...(omm !== undefined ? { opacityMicromap: omm } : {}),
+              });
+            }),
           ),
       mipRanges: textureStage?.textureMipRanges ?? previousAppearance!.mipRanges,
       texturePublications: textureStage?.surfacePublications ?? previousAppearance!.texturePublications,
@@ -582,6 +619,9 @@ export class GpuRenderWorld {
       get virtualGeometry() {
         if (!bindings) throw new Error("World candidate geometry is not ready");
         return bindings;
+      },
+      get swOmmTable() {
+        return swOmmTable;
       },
     });
     this.publicationSources.set(runtime, source);

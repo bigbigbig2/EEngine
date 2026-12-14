@@ -1041,6 +1041,12 @@ export class GiRenderer {
     });
   }
 
+  /** Exposes the active `Merged-CWBVH-8` scene query to Card H2 shadow consumers (`SunShadowPass`, `MegaLights`, `SharedShadowVolume`). */
+  get activeShadowQuery(): import("./GiSceneQuery.js").GiSceneQuery | null {
+    const q = this.lease?.generation?.query ?? null;
+    return q !== null && q.shadowInlineReady ? q : null;
+  }
+
   /** Resolves once View and world resources are released after `fence`. */
   async releaseWorld(fence: Promise<void>): Promise<void> {
     this.retire(fence);

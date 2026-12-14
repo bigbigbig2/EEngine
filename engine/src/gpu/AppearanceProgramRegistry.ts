@@ -9,7 +9,6 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly sunShadows?: boolean;
   readonly vsmFilter?: "point" | "stable-pcf" | "soft-pcss";
   readonly clouds?: boolean;
-  readonly bendSss?: boolean;
   readonly globalIllumination: boolean;
   readonly localLights: boolean;
   readonly localShadows: boolean;
