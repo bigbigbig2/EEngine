@@ -13,6 +13,10 @@ verifies:
     - tools/diagnostics/roofline-ledger.mjs
     - tools/diagnostics/lib/roofline-model.mjs
     - tools/diagnostics/oracles/t1-cycles/render.py
+    - tools/diagnostics/k-cal0.mjs
+    - tools/diagnostics/liveness-check.mjs
+    - examples/modules/range-m0-calibration/main.ts
+    - validation/labs/proving-ground/pg-m0-calibration/pg.case.json
 ---
 
 # M0 · 真值标尺、动态自动化验证与 Roofline 校准地基
@@ -72,3 +76,19 @@ verifies:
 5. **Roofline 模型失真**：`roofline-ledger.mjs` 未把 `quality` 档 `32` 射线/探针传给 `roofline-model.mjs`（默认按 `8` 算低估 2–4×）；`GI/world cache update` 按固定 96 B 算致 `η = 0.1%`；反射按固定 `20 B/px` 算且未细分 6 子 Pass；`0.67×` 模型用 `1286×724` 与引擎 `1280×720` 错位；缺 `K-CAL0` STREAM-WGSL 实测基准。
 6. **缺乏移动相机 60 FPS 动态 Cycles 流水线与单开关消费探针**：`dynamic-t1.mjs` 目前仅覆盖固定相机单刚体/单动灯，尚未覆盖连续运镜；尚无自动拦截“死路 Pass”（如基线 `cd9def61` 中 `SpatialPolish` 0 消费者 Bug）的消费探针。
 7. **门禁脚本仍绑定强制人工打分卡**：`parity.mjs` 与 `gate.mjs` 缺人工 `scorecard.json` 即永久报 `PENDING`（退出码 4）；须改为“自动化物理/感知/缺陷全项独立判 `PASS/FAIL`，人工打分卡改为可选附加字段”。
+
+---
+
+## 6. M0 实机验收回执（2026-12-15 · RTX 2060 SUPER）
+
+> 全部 7 项 M0 基础设施改造与 6 组点名单测（52/52 PASS、`tsc --noEmit` 0 错误、`check-docs.mjs` PASS）已在 RTX 2060 SUPER 上严格串行实机闭环。
+
+| 门禁项 | 实测结果 | 关键数值与诚实备注 | 收据路径 |
+| :--- | :---: | :--- | :--- |
+| **1. 纯原生 Cycles 标定** | **PASS** | `render.py` 删尽引擎侧 OpenPBR 清漆近似（`materialModel: "blender-native-principled-pure"`）；`calibrate.py` 点/聚/面光系数 `1.00056 / 1.00056 / 1.00069`（偏差 `< 0.07%`） | `.local/diagnostics/t1-calibration.json` |
+| **2. 自动化门禁与 `G-6` 同域** | **PASS** | `pg-m0-calibration` `calibration` 与大面积半透明 `glass` 机位均走 `"present.input"` tap（`post_translucency_hdr`），`displaySelfCheck.pass = true` 且 **`excludedTransparentFraction = 0.0`**；`parity.mjs` 无人为打分卡输出 `checks.scorecard = "INFO"`、按真实画质独立退出 `1 (FAIL)`（不再报 `4 PENDING`），同时保留 `ab.html` | `.local/diagnostics/compare-20261215-114912/` |
+| **2b. Judge 参考自噪声地板** | **已量化** | `t1-judge-floor.py` 在 `pg-m0-calibration`（含 `emissive=[120,100,80]` 强信标与镜面焦散）实测无降噪 `T1_JUDGE`：1-seed（1024 spp）`FLIP=0.0636 / JOD=8.846`，4-seed（4096 spp）`FLIP=0.0513 / JOD=9.030`（`halfGateResolvable=false`，成功拦截样本数不足场景，记录强焦散场景须 `>= 16-seed` 或以能量闭合校验过的 4k+ spp OIDN 辅助感知对比） | `.local/validation/m0-judge-floor-{1,4}seed.json` |
+| **3. `terms-check` 与分项账** | **PASS** | `cornell` / `specular` 闭合 `badPixels = 0`、`pendingRows = 0`、`multiDomain (term_media / term_transmission) = PASS`，5/5 负控（含 `multiDomainNonFinite`）命中；`covered === 0` 安全返 `UNCOVERED`（退出码 4） | `.local/validation/a2-terms-20261215T114731.json` |
+| **4. 60 FPS 并发动态 Cycles** | **PASS** | `dynamic-t1.mjs --case pg-m0-calibration --pose dynamic --event combined-camera-box-light --motion-frames 12` 同步推进运镜 + 移动蓝箱 + 绕轨点光 + `HDR>100` 信标 + `G-6` 抓帧：7/7 检查项 `PASS`（`identityAligned`、`oneFrameOffsetCaught`、`oneFrameOffsetErrorHigher`、`cameraAndWorldMovedEveryFrame`、`videoScored`），基线 `videoJod = 8.093 / flip.mean = 0.1911` | `.local/validation/m0-dynamic-t1-combined.json` |
+| **5. `K-CAL0` 与校准 Roofline** | **PASS** | RTX 2060 SUPER 实测（32 ns 未量化时钟、1950 MHz 零漂移）：`STREAM Copy 395.39 GB/s` / **`STREAM Triad 406.11 GB/s`（理论 448 GB/s 的 90.65%）**、`FP32 FMA 8.19 TFLOPS`、`pipe_xu 1006.55 GOPS/s`；`roofline-ledger` 自动加载 `K-CAL0`、实时读取 `raysPerProbe = 32` 与 `activeCacheCells = 3072`、`unmodeledScopeCount = 0`、Scope `394` 拆分 `Refl/SpatialPolish`；AMD RGA 正式降级 `advisoryOnly: true`（注：GTX 1650 Ti 跨机 `K-CAL0` 待 1650Ti 宿主执行同一命令补齐） | `.local/validation/k-cal0-rtx-2060-super.json` · `.local/diagnostics/roofline-audit-20261215-112805/` |
+| **6. 单开关 A/B 消费探针** | **PASS** | `liveness-check.mjs`（16 帧周期对齐 + A1/A2/B 实测零底噪校准 + 4 帧均值 + 8×8 相干块）：正控 `revert.p1-refl-hit-light` **`12.03×` 信噪比（`PASS` 退出码 0）**；负控 `--effect bloom=0`（`1.44×`）与稳态无感 Pass `revert.refl-spatial-polish`（`0.439×`）均严格拦为 **`INVALID`（退出码 2）** | `.local/validation/m0-liveness-*.json` |

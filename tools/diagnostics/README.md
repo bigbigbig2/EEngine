@@ -7,7 +7,9 @@
 | **Cycles 观感对标** | 同场景、同相机、同显示变换下，引擎画面离 Cycles 有多远（感知分数 + 现象打分 + 目视） | `node tools/diagnostics/parity.mjs` |
 | **光照分项与材质** | 五主项记账、部分漫射与镜面拆分、材质分层和 Cycles 侧额外子项，覆盖限制见 §4 | `node tools/diagnostics/component-ledger.mjs` |
 | **动态视频与 Native TSR** | 生产与 T2 回放的 ColorVideoVDP 视频 JOD、运动重投影闪烁和动态清晰度；Cycles 锚帧另计 | `node tools/diagnostics/video-parity.mjs`（§5） |
-| **硬件 Roofline & ABBA 自动门禁** | 逐 Scope 物理带宽/算力理论下限 $T_{\text{floor}}$、极限效率 $\eta$、P2 动态长尾尖刺、P4 关闭态 `0 Pass / 0 B`、四腿 `A1→B1→B2→A2` ABBA 归因 | `node tools/diagnostics/roofline-ledger.mjs`（§7） |
+| **硬件 Roofline & ABBA 自动门禁** | `K-CAL0` 实测 GPU 带宽/算力天花板（`k-cal0.mjs`）+ 逐 Scope 物理下限 $T_{\text{floor}}$、极限效率 $\eta$、P2 动态长尾、P4 关闭态 `0 Pass / 0 B`、四腿 ABBA | `node tools/diagnostics/k-cal0.mjs` · `node tools/diagnostics/roofline-ledger.mjs`（§7） |
+| **单开关 A/B 消费探针（反死路 Pass）** | 16 帧周期对齐 + A1/A2/B 实测零底噪校准 + 8×8 相干块检测，拦死写入无人消费的幽灵 Pass（返回 `INVALID` 退出码 2） | `node tools/diagnostics/liveness-check.mjs` |
+| **60 FPS 并发动态 Cycles 序列** | 移动相机 + 移动刚体 + 绕轨点光并发 60 FPS 逐帧纯原生 Cycles 真值（`--event combined-camera-box-light`）+ `G-6` 抓帧 + 1 帧偏移负控 | `node tools/diagnostics/dynamic-t1.mjs` |
 | **参与介质 / 体积光雾解析真值** | 非网格效果（体积雾、丁达尔光束、大气单次散射、湿滑表面 PBR 映射）的双精度 T0 解析/数值真值与 Cycles 3D 密度场导出 | `tools/diagnostics/oracles/t0-analytic-volume.mjs`（§6） |
 | **快检（V1）** | 单机位按假设选择分项、收敛、缓存或计时，按根规则限制范围 | `node tools/diagnostics/quick/run.mjs <check>`（§4.2） |
 | **A3 参考与成本** | T1 双种子噪声（`parity.mjs --seed N` 后用 `t1-seed-noise.mjs`）、T2 资格（`t2-check.mjs`）、固定相机单刚体动态 T1（`dynamic-t1.mjs`）、动态覆盖矩阵（`dynamic-coverage.json`）。`roofline-ledger.mjs` 的 ABBA 默认每次采 32 帧并连采（`--captures`），`netWin` 必须有同机相同两臂标定 | 见计划 V2 §2.8 |
@@ -109,7 +111,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 - 先看自检：`summary.json` 的 `skyCheck.medianEngineOverCycles`（天空单位，≈ 1）、`metrics.json` 的 `displaySelfCheck.pass`、`export-warnings.json`。任一异常时分数不可信。
 - `ab.html`（用浏览器打开）：空格 A/B 互换，`1–6` 切换 B 图，双击或 Alt 拖动分割线，滚轮放大、拖动平移；下方是指标表与可编辑的现象打分卡（存浏览器本地，「导出打分卡 JSON」后作为 `--scorecard` 输入）。
 - 线性 / 显示亮度比是全画面平均，只作参考，偏亮偏暗会互相抵消。
-- **引擎图取自屏幕**：ECP `linear_hdr` 是 TAA 输出，早于 Post-TSR Separate Translucency（以及降水、景深、运动模糊），所以引擎面板 `engine.png` 直接用画布截图；`engine_linear.png` 是 `linear_hdr` 经 CPU 显示变换的结果，只用于显示变换自检。自检会排除 alpha 混合网格覆盖的像素（`transparent_mask.png`）。线性亮度比仍来自 `linear_hdr`，不含透明层。
+- **透明后统一显像域（`G-6`）**：M0 新增 `"present.input"` capture tap（`post_translucency_hdr`），在 `SurfacePresentPass` 入口录制后透明、前色调映射的精确线性 HDR，使静态 `parity`、`dynamic-t1` 与 `liveness-check` 在包含 alpha 混合透明玻璃的完整画面上做 100% 全像素显像自检（`excludedTransparentFraction = 0.0`）；仅当 tap 不可用时回退旧 `linear_hdr` + `transparent_mask.png`。
 
 ---
 

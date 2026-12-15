@@ -1,0 +1,13 @@
+{
+  "version": "parity-2",
+  "note": "M0 calibration proving ground thresholds (docs/modules/M0-truth-and-roofline.md). Automated Cycles parity gates independently without blocking on optional human scorecards.",
+  "parity": {
+    "jodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
+    "flipBelow01Min": 0.9,
+    "displaySelfCheckMaxDiff": 2,
+    "minSeedCount": 8,
+    "scorecardAllPass": false
+  }
+}

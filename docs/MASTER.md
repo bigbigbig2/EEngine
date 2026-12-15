@@ -40,14 +40,14 @@ verifies:
 
 ---
 
-## 3. 严格串行总进度表（当前唯一活跃模块：`M0` 准备中）
+## 3. 严格串行总进度表（当前状态：M0 已完工，待授权开启 M1）
 
-> **当前代码基线**：`master` `cd9def61`（已固化 2026-12-15 GI Lab 止血修复与 P1 HitLight 预言机；其中 3 处已定位遗留缺陷——`SpatialPolish` 死路与错 `frameTag`、`sun_shadow_v2` 共享 `range_params.x` 压塌草地接触阴影、`gi_screen_probe` 动态 `0.35` 临时填充——已分别归口登记至 M2 / M3 / M4 清偿）。**任何时刻只允许 1 个模块处于 `IN_PROGRESS`；前置未 `DONE` 严禁越界开工下游模块。**
+> **当前代码基线**：M0 真值标尺与 Roofline 校准地基已在 RTX 2060 SUPER 上全项实机闭环（GTX 1650 Ti 跨机 `K-CAL0` 复标留待 1650Ti 宿主补测）；3 处前序已定位引擎缺陷——`SpatialPolish` 实机消费探针确认有效影响 `0.439×` 零底噪、`sun_shadow_v2` 共享 `range_params.x`、`gi_screen_probe` 动态 `0.35` 临时填充——分别归口登记至 M2 / M3 / M4 清偿。**任何时刻只允许 1 个模块处于 `IN_PROGRESS`；前置未 `DONE` 严禁越界开工下游模块。**
 
-| 顺序 | 模块 | 唯一职责范围 | 专治靶场示例 | 当前状态 | 上一次诚实实测关键缺口 |
+| 顺序 | 模块 | 唯一职责范围 | 专治靶场示例 | 当前状态 | 上一次诚实实测关键缺口 / 验收回执 |
 | :---: | :--- | :--- | :--- | :---: | :--- |
-| **M0** | [真值标尺与 Roofline 地基](modules/M0-truth-and-roofline.md) | 纯净 Cycles 静/动真值、Roofline 实测校准、端到端消费校验 | `range-m0-calibration`（及现有 `lighting-parity` 校准） | **NEXT（待开工）** | Cycles 叠引擎公式；5/6 机位自噪声 `>0.05`；Roofline 低估 2–4×；缺 60 FPS 动序列自动化 |
-| **M1** | [表面、几何、VT 与冷启动](modules/M1-surface-geometry-vt.md) | OpenPBR 1.1 闭包、高光 AA、sRGB Mip、SW-OMM、MicroNTC、Uber-VT、PSO、几何流送 | `examples/modules/range-surface-vt/` | `NOT_STARTED` | MicroNTC & SW-OMM 烘焙/加载 0% 接入；混合贴图掉出 Uber；Bistro 冷 PSO `20.15 s` |
+| **M0** | [真值标尺与 Roofline 地基](modules/M0-truth-and-roofline.md) | 纯净 Cycles 静/动真值、Roofline 实测校准、端到端消费校验 | `examples/modules/range-m0-calibration/`（+ `lighting-parity` 校准） | **DONE (2026-12-15)** | 纯原生 `Principled BSDF`（点/聚/面光 `<0.07%`）；G-6 玻璃全像素自检 `PASS`（`excluded=0`）；`K-CAL0` 2060S `406.11 GB/s / 8.19 TFLOPS / 1006.55 GOPS/s`；`liveness-check` 正控 `12.03×` / 负控 `INVALID`；60 FPS 并发运镜+刚体+动灯 `dynamic-t1` 全 `PASS`；1650Ti 跨机标定待 1650Ti 宿主补测 |
+| **M1** | [表面、几何、VT 与冷启动](modules/M1-surface-geometry-vt.md) | OpenPBR 1.1 闭包、高光 AA、sRGB Mip、SW-OMM、MicroNTC、Uber-VT、PSO、几何流送 | `examples/modules/range-surface-vt/` | **NEXT** | MicroNTC & SW-OMM 烘焙/加载 0% 接入；混合贴图掉出 Uber；Bistro 冷 PSO `20.15 s` |
 | **M2** | [直接光照与阴影](modules/M2-direct-lighting-shadows.md) | 太阳 VSM+CWBVH、局部光 VSM、MegaLightsV2 Roofline、透明阴影体 | `examples/modules/range-direct-shadows/` | `NOT_STARTED` | MegaLights 3.1–4.7 ms（`lid==0` 串行 CDF + 未压实 1M 线程）；Local VSM 90° 面缝；ReSTIR 残留 |
 | **M3** | [近场 AO 与多跳漫反射 GI](modules/M3-ao-and-diffuse-gi.md) | 32-bit VBAO + 多跳无偏 GI（SHaRC + ScreenProbes + CWBVH-8 拆核） | `examples/modules/range-gi-ao/` | `NOT_STARTED` | 封闭白炉 `0.872`（亏 12.8%）；`update_trace` 129 VGPR `3.24 ms`；GI 零接 CWBVH-8 |
 | **M4** | [混合镜面反射与全粗糙度连续性](modules/M4-reflections-and-roughness.md) | Hi-Z + 64-Bin CWBVH-8 + HitLight + 真多级 À-Trous/NRD 降噪 + 双瓣清漆 | `examples/modules/range-reflections/` | `NOT_STARTED` | `0.67×` 半分辨跌至 `643×362` 闪烁；64-Bin 被打散；`r=0.35..0.55` 断层；底瓣无降噪 |

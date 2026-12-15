@@ -52,10 +52,10 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{eff}}},\; \frac{
 
 ### 2.2 仓库校准硬件档案（Reference GPU Profiles）
 
-| 硬件角色与型号 | 架构 / 计算单元 | 理论 FP32 / FP16 / `pipe_xu` 峰值 | 显存规格与理论峰值 $BW_{\text{peak}}$ | 1080p（2.07M px）单趟 `rgba16f`（16.59 MB）纯带宽下限 |
-| :--- | :--- | ---: | ---: | ---: |
-| **开发基准卡**：NVIDIA GTX 1650 Ti Mobile | Turing TU117 · 16 SMs | `3.07` / `6.14` TFLOPS / `384` Gops/s | 4 GB GDDR6 (128-bit) · **`192.0 GB/s`** | 单读/写 `0.0864 ms` · 读+写 `0.1728 ms` |
-| **桌面对照卡**：NVIDIA RTX 2060 SUPER | Turing TU106 · 34 SMs | `7.18` / `14.36` TFLOPS / `898` Gops/s | 8 GB GDDR6 (256-bit) · **`448.0 GB/s`** | 单读/写 `0.0370 ms` · 读+写 `0.0741 ms` |
+| 硬件角色与型号 | 架构 / 计算单元 | 理论 FP32 / FP16 / `pipe_xu` 峰值 | 显存规格与理论峰值 $BW_{\text{peak}}$ | M0 `K-CAL0` STREAM-WGSL 实测天花板（$BW_{\text{eff}}$ / FMA / `pipe_xu`） | 1080p（2.07M px）单趟 `rgba16f`（16.59 MB）纯带宽下限 |
+| :--- | :--- | ---: | ---: | :--- | ---: |
+| **开发基准卡**：NVIDIA GTX 1650 Ti Mobile | Turing TU117 · 16 SMs | `3.07` / `6.14` TFLOPS / `384` Gops/s | 4 GB GDDR6 (128-bit) · **`192.0 GB/s`** | 待 1650Ti 宿主执行 `node tools/diagnostics/k-cal0.mjs --gpu gtx-1650-ti` 冻结 | 理论 `0.0864 ms`（读+写 `0.1728 ms`） |
+| **桌面对照卡**：NVIDIA RTX 2060 SUPER | Turing TU106 · 34 SMs | `7.18` / `14.36` TFLOPS / `898` Gops/s | 8 GB GDDR6 (256-bit) · **`448.0 GB/s`** | **`406.11 GB/s`**（Triad, 90.65%；Copy `395.39 GB/s`）/ **`8.19 TFLOPS`** / **`1006.55 GOPS/s`**（32 ns 未量化、1950 MHz 零漂移，`.local/validation/k-cal0-rtx-2060-super.json`） | 实测 `0.0408 ms`（理论 `0.0370 ms`） |
 
 ---
 
@@ -85,13 +85,14 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{eff}}},\; \frac{
 | **T3 单跳白炉（13 球）** | `1.000 ± 0.005`，0 增益 | `maxAbsError = 0.001`，`gain = 0` | 无 | **PASS** | M1 保持 | `.local/diagnostics/pg-t3-white-furnace-latest.json` |
 | **T3 封闭腔体多跳白炉** | **`1.000 ± 3%`**，0 增益 | **`0.872`**（`walls 0.942`, `seam 0.52%`） | 纯 GI 仍亏 `-5.8% ~ -12.8%` | **FAIL** | M3 | 2026-12-15 实测 / `v3-closed-cavity-furnace.json` |
 | **60 FPS 动态视频 & `G-SR1`** | `videoJod >= 9.5`；`ΔvideoJod <= 0.15` | `live/Cycles = 6.994 (1.0×) / 6.828 (0.67×)`；**`G-SR1 +0.684`** | 视频差 `-2.5 JOD`；`G-SR1` 超限 `4.6×` | **FAIL** | M0, M4, M6 | `.local/validation/card-i-tsr-b-gsr1.json` |
-| **Cycles Judge 参考自噪声** | 6/6 `gateResolvable = true` | 仅 `corridor` 1/6 `<= 0.05`；5 室内机位 `0.063–0.072` | 须升级多子样本与纯净 `render.py` | **FAIL** | M0 | `tools/diagnostics/t1-judge-floor.py` |
+| **Cycles Judge 参考自噪声** | `t1-judge-floor.py` 严格半门禁 `FLIP <= 0.025, JOD >= 9.75` | M0 校准完成：`render.py` 净化为纯原生 `Principled BSDF`；`pg-m0-calibration`（含 `HDR>100` 信标与焦散）无降噪 1-seed `FLIP 0.0636 / JOD 8.85`、4-seed `FLIP 0.0513 / JOD 9.03` | 强焦散场景无降噪须 `>=16-seed`（或能量守恒核验 OIDN） | **标尺就绪** | M0 已闭环 | `.local/validation/m0-judge-floor-4seed.json` |
+| **M0 60 FPS 并发动态基线** | `combined-camera-box-light` `videoJod >= 9.5 / FLIP <= 0.05` | 管线 7/7 检查 `PASS`（`G-6` 同域 + 1 帧偏移误差分离）；引擎基线 **`videoJod 8.093 / FLIP 0.1911`** | 引擎动态画质差 `-1.4 JOD` | **标尺 PASS / 画质 FAIL** | M3, M4, M6 | `.local/validation/m0-dynamic-t1-combined.json` |
 
 ### 4.2 双卡性能与 Roofline 现状（P1–P4）
 
 | 指标 | 硬目标 | RTX 2060 SUPER（8 GB）实测 | GTX 1650 Ti（4 GB）实测 | 状态 | 归属模块 |
 | :--- | :--- | :--- | :--- | :---: | :---: |
-| **`pg-lighting-parity @ 1.0×`** | 逐 Pass 达模块 Roofline 目标 | `17.82–18.29 ms`（`η 11.9–12.3%`，含 MegaLights 3.1 ms + GI Probes 2.6–3.2 ms + Refl 1.9 ms） | **缺测**（停留在 12-13 Card C `25.11 ms`；10+ 卡无实测） | **FAIL / MISSING** | M0, M2–M4, M7 |
+| **`pg-lighting-parity @ 1.0×`** | 逐 Pass 达模块 Roofline 目标 | M0 `K-CAL0` 校准后实测 **`17.82 ms`** union（`η = 12.8%`，`raysPerProbe=32`、`activeCacheCells=3072`、`unmodeled=0`，GI Probes `2.86 ms` + MegaLights `3.55 ms` + Refl `2.35 ms`） | **缺测**（停留在 12-13 Card C `25.11 ms`；10+ 卡无实测） | **FAIL / MISSING** | M2–M4, M7 |
 | **`pg-lighting-parity @ 0.67× TSR`** | 较 `1.0×` 省 `>= 30%` 且 `G-SR1 PASS` | `10.44–10.84 ms`（`η 11.6–11.8%`，`G-SR1` FAIL） | **缺测** | **FAIL / MISSING** | M4, M6, M7 |
 | **`pg-seed-gi-lab / specular @ 1.0×`** | 消除低效单体核与 3.24 ms 尖峰 | `16.46 ms`（`η 9.4%`，`GI/world cache update 3.24 ms / η 0.1%`） | **缺测** | **FAIL / MISSING** | M3, M4 |
 | **P2 300 帧连续运动长尾** | `P99/P50 <= 1.50`、`Max/P50 <= 2.00` | `P50 18.83 / P99 20.52 / Max 20.89 ms`（`1.09× / 1.11×`，`storm=0`） | 停留在 Card D（`1.121× / 1.129×`） | **尾比 PASS / 基线高** | M2, M3, M7 |

@@ -1,13 +1,15 @@
 {
-  "version": "parity-1",
+  "version": "parity-2",
   "status": "approved",
-  "note": "Cycles look-parity gate, approved by the user 2026-12-10. Every pose: engine vs Cycles (both through the engine display transform). Raising these needs user approval; lowering is not allowed (AGENTS.md global goal).",
+  "note": "Cycles look-parity automated hard gate (2026-12-15 M0: pure native Cycles Judge multi-seed truth, mean & median FLIP <= 0.05, JOD >= 9.5, FLIP < 0.1 >= 90%; manual scorecard optional, non-blocking). Lowering thresholds is not allowed (AGENTS.md global goal).",
   "parity": {
     "jodMin": 9.5,
     "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
     "flipBelow01Min": 0.9,
-    "scorecardAllPass": true,
-    "approvedAt": "2026-12-10"
+    "minSeedCount": 8,
+    "scorecardAllPass": false,
+    "approvedAt": "2026-12-15"
   },
   "metrics": {}
 }

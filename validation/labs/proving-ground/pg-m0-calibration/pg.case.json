@@ -1,0 +1,64 @@
+{
+  "id": "pg-m0-calibration",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M0 calibration proving ground: pure native Blender Cycles truth, G-6 post-translucency HDR display self-check (alpha glass), White Furnace 13-sphere rack, and 60 FPS concurrent moving camera + moving rigid body + moving light + HDR >100 beacon.",
+  "adapter": "m0-calibration",
+  "page": "/modules/range-m0-calibration/index.html",
+  "query": {
+    "exposure": "fixed"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 160,
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "calibration",
+      "glass",
+      "dynamic"
+    ],
+    "sky": true,
+    "lighting": "physical",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 1024,
+    "glass": [
+      "M0 alpha glass"
+    ]
+  },
+  "poses": [
+    {
+      "id": "calibration",
+      "view": "calibration",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "glass",
+      "view": "glass",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "dynamic",
+      "view": "dynamic",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "furnace",
+      "view": "furnace",
+      "lighting": "furnace",
+      "settleFrames": 120
+    }
+  ]
+}

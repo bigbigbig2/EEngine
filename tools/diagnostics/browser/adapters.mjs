@@ -7,6 +7,7 @@ function makeHookAdapter(id, hook, defaultPage) {
   const call = (session, fn, arg) => session.page.evaluate(fn, { hook, ...arg });
   return {
     id,
+    hookName: hook,
     url(caseDef) {
       const q = new URLSearchParams({ ecp: "1", paused: "1", devtools: "0", ...(caseDef.query ?? {}) });
       return `${caseDef.page ?? defaultPage}?${q}`;
@@ -248,4 +249,10 @@ export const giLabAdapter = makeHookAdapter("gi-lab", "giLab", "/modules/gi-lab/
 export const provingGroundAdapter = makeHookAdapter("proving-ground", "provingGround", "/modules/proving-ground/sun-shadow/index.html");
 
 export const lightingParityAdapter = makeHookAdapter("lighting-parity", "parityLab", "/modules/lighting-parity/index.html");
-export const ADAPTERS = { "gi-lab": giLabAdapter, "proving-ground": provingGroundAdapter, "lighting-parity": lightingParityAdapter };
+export const m0CalibrationAdapter = makeHookAdapter("m0-calibration", "m0CalibrationLab", "/modules/range-m0-calibration/index.html");
+export const ADAPTERS = {
+  "gi-lab": giLabAdapter,
+  "proving-ground": provingGroundAdapter,
+  "lighting-parity": lightingParityAdapter,
+  "m0-calibration": m0CalibrationAdapter
+};
