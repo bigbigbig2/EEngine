@@ -1,6 +1,6 @@
 ---
 id: workstreams/gi-lab-full-test-log
-state: current
+state: history
 verifies:
   files:
     - docs/workstreams/gi-lab-full-test.md

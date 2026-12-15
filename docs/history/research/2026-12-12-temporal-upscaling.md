@@ -1,6 +1,6 @@
 ---
 id: research/2026-12-12-temporal-upscaling
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/temporal/NativeTaaRuntime.ts

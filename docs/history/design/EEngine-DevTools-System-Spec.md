@@ -1,6 +1,6 @@
 ---
 id: eengine-devtools-system-spec
-state: current
+state: history
 verifies:
   files:
     - engine/src/devtools/index.ts

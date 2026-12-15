@@ -1,6 +1,6 @@
 ---
 id: workstreams/geometry-lod-coverage
-state: current
+state: history
 verifies:
   files:
     - engine/tools/cook-offline-scene.mjs

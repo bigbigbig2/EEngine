@@ -54,7 +54,7 @@ WebGPU 规范规定的 **Core 保证默认下限** 较为保守，但桌面独�
 | `maxStorageTexturesPerShaderStage` | `4` | `8` 以上 | 按需协商至 `<= 8`；不假设超过 adapter 上限 |
 | `maxStorageBuffersPerShaderStage` | `8` | `10`–`16`+ | 桌面管线按需协商（如 `10`–`16`），尽量收紧以减少绑定税 |
 | `maxSampledTexturesPerShaderStage` | `16` | `32`–`64`+ | 材质 `texture_2d_array` Bank 默认控制在 `<= 16`（保最大兼容），必要时按 `adapter.limits` 扩展 |
-| `maxColorAttachmentBytesPerSample` | `32 B` | `64 B`+ | WebGPU 规范中 `rgba8unorm` 计为 **`8 B`**（非 4 B）、`rg32uint = 8 B`、`rgba32uint = 16 B`：**Fast Opaque MRT (`RT0+RT1+RT2`) = `24 B <= 32 B Core`** 吃满硬件 DCC；Extended MRT (`+RT3`) = `40 B` 按需协商至 `min(64, adapter)`（缺失时回退至 Compute） |
+| `maxColorAttachmentBytesPerSample` | `32 B` | `64 B`+ | WebGPU 规范中 `rgba8unorm` 计为 **`8 B`**（非 4 B）、`rg32uint = 8 B`、`rgba32uint = 16 B`：**Fast Opaque MRT (`RT0+RT1+RT2`) = `24 B <= 32 B Core`** 吃满硬件 DCC；原 40 B 全屏 Extended MRT (`+RT3`) 已永久退役，由 `8×8` 稀疏闭包池替代 |
 
 WebGPU 规范保证 core adapter 至少支持 BC，或同时支持 ETC2 与 ASTC；Cooker 必须生成有声明的 variant，Asset Store 再按实际启用能力选择。各现役管线按自身实际 Kernel 声明 `requiredFeatures` 与 `requiredLimits`。
 

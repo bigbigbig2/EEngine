@@ -1,6 +1,6 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
-本页描述当前脚本实际提供的证据。开工看[计划 V2 §1](../../docs/design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)，最终画质与成本要求见[统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
+本页描述当前脚本实际提供的证据。开工看 [MASTER.md](../../docs/MASTER.md) 与 [M0 真值标尺](../../docs/modules/M0-truth-and-roofline.md)，最终画质与成本要求见 [统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
 
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 | **A2 采集 L1** | 速度对解析投影（`velocity-check.mjs`）、写域捕获与 tap 负控（`capture-check.mjs`）、分项 RGB 闭合与缺证表（`terms-check.mjs`）、Capture 关闭态 WGSL 与分配对照（`wgsl-identity.mjs`）。各约 30–60 秒，单浏览器、整机 GPU 锁 | 见计划 V2 §2.7。`pre_taa_hdr` 需先 `visual.set_capture_taps {taps:["taa.input"]}`，否则明确不可用；`velocity` 为当前减上一帧、未抖动，w 为路径码 |
 | 缺陷诊断（gi-lab） | T0–T3、检测器与归因。`--render-scale` 改内部尺寸，实际超分走 Native TSR | `node tools/diagnostics/run.mjs <case-id>`、`npm run diag:*` |
 
-[终局架构 V2](../../docs/design/eengine-endgame-architecture-v2.md) · [验证入口](../../docs/VALIDATION.md) · [gi-lab 场景记录](../../docs/workstreams/gi-lab-full-test.md) · [2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)
+[MASTER.md](../../docs/MASTER.md) · [M0 真值标尺](../../docs/modules/M0-truth-and-roofline.md) · [验证入口](../../docs/VALIDATION.md) · [2026-12-10 Cycles 观感对标基线](../../docs/reports/2026-12-10-cycles-parity-baseline/README.md)
 
 ---
 
@@ -31,7 +31,7 @@ node tools/diagnostics/parity.mjs --metrics-only .local/diagnostics/compare-<时
 node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场景（见 §1.4）
 ```
 
-退出码按[判定状态合同](../../docs/design/eengine-endgame-refactoring-plan-v2.md#a-的三段提交与资格矩阵)（`verdict.mjs`）：`0` PASS，`1` FAIL，`2` INVALID，`3` 运行错误，`4` UNCOVERED / PENDING（缺工具链宿主或打分卡）。`--check` 调用 `preflight({fix:false})`，其余模式缺少 `engine/.test-dist` 或光源标定时会自动补做。首次生成 `ab.html` 后还需人工填写、导出并以 `--metrics-only` 加 `--scorecard` 复判。判定集合取 `--poses`，否则取 `compare-renderers.mjs` 记在 `summary.json` 的 `requested`；出错位姿由 `compare-metrics.py` 记入 `metrics.json` 的 `invalid`，缺失、重复或意外位姿都不能被丢弃。打分卡必须覆盖 `lib/phenomena.mjs` 的 14 键（与 `PHENOMENA` 一致），「不适用」须写原因，全「不适用」、缺键、错键或未填为 INVALID，缺卡为 PENDING。现行脚本比较舍入后的数值，边界结果待 A3 补原始精度。
+退出码按 `verdict.mjs` 合同：`0` PASS，`1` FAIL，`2` INVALID，`3` 运行错误，`4` UNCOVERED / PENDING（缺工具链宿主或未完成前置校准）。`--check` 调用 `preflight({fix:false})`，其余模式缺少 `engine/.test-dist` 或光源标定时会自动补做。`ab.html` 交互对比页与可选人工打分卡保留供随时检视；按 2026-12-15 确立的自动化通关铁律（见 [MASTER.md](../../docs/MASTER.md) 与 [M0](../../docs/modules/M0-truth-and-roofline.md)），M0 将解除缺人工打分卡阻塞退出码，改由自动化 Cycles 静/动指标、物理分项、Roofline 与单开关消费探针独立判定。判定集合取 `--poses`，否则取 `compare-renderers.mjs` 记在 `summary.json` 的 `requested`；出错位姿由 `compare-metrics.py` 记入 `metrics.json` 的 `invalid`，缺失、重复或意外位姿都不能被丢弃。
 
 流程（`parity.mjs` 串起三个脚本）：
 
@@ -47,20 +47,19 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 
 | 项 | 门槛 | 说明 |
 | --- | --- | --- |
-| 每个机位 JOD（ColorVideoVDP，`standard_fhd`） | **≥ 9.5** | 10 = 与 Cycles 无可见差别 |
-| FLIP 均值（LDR，显示后图像） | **≤ 0.05** | |
+| 每个机位 JOD（ColorVideoVDP，`standard_fhd`） | **≥ 9.5** | 10 = 与 Cycles 无可见差别（静态与 60 FPS 动态均适用） |
+| FLIP 均值与中位数（LDR，显示后图像） | **≤ 0.05** | 两者同时达标 |
 | FLIP < 0.1 的像素占比 | **≥ 90%** | |
-| 现象打分卡 | **14 项全部「到位」**（「不适用」除外） | 打分卡由用户在 `ab.html` 里判定并导出 |
-| 显示变换自检 | 通过 | 不通过时分数无效 |
-| 用户目视确认 | 必须 | |
+| 显示变换自检 & 单开关消费自检 | 通过 | 不通过时分数无效 |
+| 交互 A/B 页与现象打分卡 | 可选保留 | `ab.html` 与靶场交互页完整保留供用户随时检视，不作为阻塞通关的前置人工签认门禁 |
 
 门槛写在 `validation/labs/proving-ground/pg-lighting-parity/thresholds.json` 的 `parity` 段。**只许提高，不许降低**（[AGENTS.md](../../AGENTS.md)「全局目标」）；修改需用户确认。
 
 ### 1.3 参考图本身的误差
 
-迭代档主图上限 128 spp，启用 OIDN。`--reference` 使用 `T1_JUDGE`，主图 1024 spp、太阳 64 spp、焦散开、Filter Glossy 0，关闭降噪和自适应采样。`--metrics-only` 复用原采集档位。提交判定前核对 `summary.json` 的请求及 `cycles.options`、缓存 `meta.json` 的实际设置和 `gate.json`。参考身份和门槛依据见[设计 C7](../../docs/design/eengine-endgame-architecture-v2.md)。
+迭代档主图上限 128 spp，启用 OIDN。`--reference` 使用 `T1_JUDGE`，主图 1024 spp、太阳 64 spp、焦散开、Filter Glossy 0，关闭降噪和自适应采样。`--metrics-only` 复用原采集档位。提交判定前核对 `summary.json` 的请求及 `cycles.options`、缓存 `meta.json` 的实际设置和 `gate.json`。纯净 Cycles 校准与多子样本自噪声升级归 [M0 真值标尺](../../docs/modules/M0-truth-and-roofline.md)。
 
-**R0b 操作顺序。** 下列为独立命令。实机串行，先检查首帧和退出，再按[计划 R0b](../../docs/design/eengine-endgame-refactoring-plan-v2.md#r0b-接手与退出)安排重渲。`--ready-only` 只走浏览器至所选机位产生有效帧，清理会话并释放锁后输出 `ready-only`。页面未就绪时保留最后阶段及控制台信息，先定位失败。
+**多子样本参考噪声与反弹截断检验操作顺序。** 下列为独立命令。实机串行，先检查首帧和退出再安排重渲。`--ready-only` 只走浏览器至所选机位产生有效帧，清理会话并释放锁后输出 `ready-only`。页面未就绪时保留最后阶段及控制台信息，先定位失败。
 
 ```text
 node tools/diagnostics/compare-renderers.mjs --case pg-lighting-parity --poses hall --ready-only
@@ -129,7 +128,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 | 引擎编译产物 | `npm --prefix engine run build:test`（显示变换调用编译后的 `DisplayColorGrading`；缺失时 `parity.mjs` 自动补） |
 | 光源标定 | 每台机器 / Blender 版本一次：`blender -b --factory-startup --python tools/diagnostics/oracles/t1-cycles/calibrate.py -- --out .local/diagnostics/t1-calibration.json`（缺失时自动补） |
 
-新会话从[计划 V2 的当前状态](../../docs/design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)恢复进度，按需查对应报告和 `.local/diagnostics/` 的原始数据。
+新会话从 [MASTER.md](../../docs/MASTER.md) 恢复当前唯一活跃模块进度，按需查对应报告和 `.local/diagnostics/` 的原始数据。
 
 ## 3. 已知坑
 
@@ -145,7 +144,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 
 ## 4. 光照分项对账与快检（光照架构 M0，2026-12-10）
 
-分层与使用规则见[光照与着色架构评审](../../docs/design/eengine-lighting-shading-architecture-2026-12.md) §8.1：模块内迭代只用快检（V1），模块闭合跑一次相关机位对账（V2），全量对账只在大考（V3）。
+分层与使用规则见 [AGENTS.md](../../AGENTS.md)「诊断与修复的工作方式」与 [VALIDATION.md](../../docs/VALIDATION.md)：模块内迭代只用快检（L1），模块闭合跑专属靶场自动化静+动真值与 Roofline（L2），全量实景与双卡终审归 M7（L3）。
 
 ### 4.1 分项对账 `component-ledger.mjs`
 

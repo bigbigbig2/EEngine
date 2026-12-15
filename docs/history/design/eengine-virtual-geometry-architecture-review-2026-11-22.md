@@ -1,6 +1,6 @@
 ---
 id: eengine-virtual-geometry-architecture-review-2026-11-22
-state: current
+state: history
 verifies:
   files:
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp

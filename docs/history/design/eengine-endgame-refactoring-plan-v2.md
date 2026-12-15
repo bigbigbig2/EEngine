@@ -1,6 +1,6 @@
 ---
 id: design/eengine-endgame-refactoring-plan-v2
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-endgame-architecture-v2.md

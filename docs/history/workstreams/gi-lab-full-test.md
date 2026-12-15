@@ -1,6 +1,6 @@
 ---
 id: workstreams/gi-lab-full-test
-state: current
+state: history
 verifies:
   files:
     - AGENTS.md

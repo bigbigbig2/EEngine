@@ -121,7 +121,7 @@ verifies:
 
 ## 6. 全局光照
 
-随包许可：`engine/src/shaders/gi/gi_watertight-LICENSE.txt`（pmndrs/bvh 与 pmndrs/gi 的 MIT 声明）。`engine/src/shaders/gi/gi_voxel-LICENSE.txt` 对应的 Solstice 屏幕端代码（`gi_screen`）已在 B1 删除，许可文件随 G2 的退役清理一并删除。现行路线见 [GI 设计](../design/eengine-gi-surface-cache-2026-11.md#8-来源)。
+随包许可：`engine/src/shaders/gi/gi_watertight-LICENSE.txt`（pmndrs/bvh 与 pmndrs/gi 的 MIT 声明）。现行 GI 架构与缺口见 [M3 模块书](../modules/M3-ao-and-diffuse-gi.md)（早期原设计已归档至 [GI 表面缓存设计](../history/design/eengine-gi-surface-cache-2026-11.md)）。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 采用状态与边界 |
 | :--- | :--- | :--- | :--- |

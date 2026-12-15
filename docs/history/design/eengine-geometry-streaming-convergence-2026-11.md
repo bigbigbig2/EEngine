@@ -1,6 +1,6 @@
 ---
 id: eengine-geometry-streaming-convergence-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/ViewGeometryExecution.ts

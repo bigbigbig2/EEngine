@@ -1,6 +1,6 @@
 ---
 id: research/readme
-state: current
+state: history
 verifies:
   files:
     - AGENTS.md

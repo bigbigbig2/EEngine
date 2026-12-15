@@ -1,6 +1,6 @@
 ---
 id: research/2026-12-12-weather-and-environment
-state: current
+state: history
 verifies:
   files:
     - engine/src/shaders/clouds.ts

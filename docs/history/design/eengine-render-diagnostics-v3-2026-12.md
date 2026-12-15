@@ -1,6 +1,6 @@
 ---
 id: design/eengine-render-diagnostics-v3-2026-12
-state: current
+state: history
 verifies:
   files:
     - tools/audit/run-audit.mjs

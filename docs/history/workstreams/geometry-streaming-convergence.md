@@ -1,6 +1,6 @@
 ---
 id: workstreams/geometry-streaming-convergence
-state: current
+state: history
 verifies:
   files:
     - docs/design/eengine-geometry-streaming-convergence-2026-11.md

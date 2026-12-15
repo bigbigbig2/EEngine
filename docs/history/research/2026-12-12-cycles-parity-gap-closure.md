@@ -1,6 +1,6 @@
 ---
 id: research/2026-12-12-cycles-parity-gap-closure
-state: current
+state: history
 verifies:
   files:
     - AGENTS.md

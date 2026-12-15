@@ -1,6 +1,6 @@
 ---
 id: eengine-architecture-review-2026-11-21
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/pipeline/RendererCore.ts

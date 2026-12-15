@@ -1,6 +1,6 @@
 # Lighting Parity · Cycles 观感对标
 
-全程序化（含纹理）的室内光照对标场景，用来和 Blender Cycles 做同场景、同相机、同显示变换的 A/B 对比。场景中每种材质与灯光都能被 T1 导出器一比一映射到 Cycles（见 [工作线 P1 卡](../../../docs/workstreams/gi-lab-full-test.md)）。
+全程序化（含纹理）的室内光照对标场景，用来和 Blender Cycles 做同场景、同相机、同显示变换的 A/B 对比。场景中每种材质与灯光都能被 T1 导出器一比一映射到 Cycles（见 [MASTER.md](../../../docs/MASTER.md) 与 [M0 真值标尺](../../../docs/modules/M0-truth-and-roofline.md)）。
 
 ## 区域
 

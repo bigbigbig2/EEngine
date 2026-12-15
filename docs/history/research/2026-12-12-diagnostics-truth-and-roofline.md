@@ -1,6 +1,6 @@
 ---
 id: research/2026-12-12-diagnostics-truth-and-roofline
-state: current
+state: history
 verifies:
   files:
     - AGENTS.md

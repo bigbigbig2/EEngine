@@ -31,7 +31,7 @@ verifies:
 
 ## 终局对标的证据边界
 
-全引擎重构从[终局架构 V2](design/eengine-endgame-architecture-v2.md)进入。[C7](design/eengine-endgame-architecture-v2.md#91-第一项可实施设计测量闭环)定义可比较的产品，[计划 §1](design/eengine-endgame-refactoring-plan-v2.md#1-当前状态与执行顺序)维护当前阶段和前置，[统一账本](performance/README.md)定义目标。执行 J 时要同时提交独立参考、真实生产帧、性能和目视证据。脚本退出码仅对实际读取和检查的字段有效。
+全引擎按 [MASTER.md](MASTER.md) 与 [模块设计书](modules/README.md) 严格串行推进（`M0 → M7`）。[M0 真值标尺](modules/M0-truth-and-roofline.md)定义独立纯净 Cycles 静/动参考、透明后同域抓帧与 Roofline 校准，[统一账本](performance/README.md)定义全局目标与诚实现状。每个模块按自动化 Cycles（静 + 动）+ Roofline + 零已知缺陷 + 单开关消费自检独立判定通关，脚本退出码仅对实际读取和检查的字段有效。
 
 | 要回答的问题 | 对照 | 当前限制 |
 |---|---|---|
@@ -54,7 +54,7 @@ verifies:
 | 格式和风格 | `npm run format:check -- <path>`、`npm run style -- <path>` | `--verify-wgsl` 是只读修饰项；只有显式 `--write` 会格式化文件 |
 | 渲染缺陷与归因 | `npm run diag:plan` 查当前映射；`node tools/diagnostics/run.mjs <case-id> --poses a,b` 选定向位姿；`diag:smoke`、`diag:layer`、`diag:full` 见 [source-map](../tools/diagnostics/source-map.json) | `layer` 对全仓变更取规则并集：引擎源码选用例，诊断工具选点名单测并要求 metrics-only 复算，用例目录选该用例，文档走 `check-docs`；无规则覆盖的文件和空选择记 UNCOVERED（退出码 4）。`full` 目前配置白炉、运行时、阴影边界和 gi-lab 四个用例。静态 parity、component ledger、视频和 Roofline 各有独立入口。全量只在明确下令后运行 |
 | 对照页启动与首帧 | `node tools/diagnostics/compare-renderers.mjs --case pg-lighting-parity --poses hall --ready-only` | 实机独占，使用原页面与渲染路径。仅检查加载、首帧和清理，跳过 Blender。失败时先查阶段与控制台错误 |
-| 静态 Cycles | `node tools/diagnostics/parity.mjs --poses hall,floor --reference --seed 0`，独立种子另跑，再按[工具说明](../tools/diagnostics/README.md)比较 | `--check` 会查询 CUDA，`--metrics-only` 可能使用 CUDA。复算沿用原参考身份。缺人工卡保留待判，核对[阈值](../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)、请求与实际结果 |
+| 静态 Cycles | `node tools/diagnostics/parity.mjs --poses hall,floor --reference --seed 0`，多子样本按[工具说明](../tools/diagnostics/README.md)合并与检验 | `--check` 会查询 CUDA，`--metrics-only` 可能使用 CUDA。复算沿用原参考身份。核对[阈值](../validation/labs/proving-ground/pg-lighting-parity/thresholds.json)、请求与实际结果；人工打分卡为可选附加记录（M0 解除其阻塞退出码） |
 | 光照分项与材质 | `node tools/diagnostics/component-ledger.mjs --poses hall,floor`；`--engine-only` 仅引擎侧；`node tools/diagnostics/quick/run.mjs terms` 快检 | 五主项的内部闭合与 Cycles 逐项差距分列。子项中六项引擎侧为空，多灯漫射通道缺失会污染高光归属。默认快速重置与参考质量都需独立核验 |
 | Native TAA / TSR 动态对照 | `node tools/diagnostics/video-parity.mjs --case pg-seed-gi-lab --render-scale 0.67 --dynamics all` | `FHWC` 按视频时钟评价 live/T2。`--cycles-every N` 仅增加锚帧 FLIP。`linear_hdr` 早于独立透明和部分后处理 |
 | Roofline、长尾、关闭态与 ABBA | `node tools/diagnostics/roofline-ledger.mjs <audit\|zero-tax\|abba\|offline>` | 无 `timestamp-query` 的计时不可用。检查 GPU 型号、模型覆盖、逐帧等待与 Top 20 截断。现有 ABBA 回归容差不能证明优化净胜，详见[统一账本](performance/README.md) |
@@ -70,7 +70,7 @@ verifies:
 
 ## 闭合与发布资格
 
-- **模块闭合**：按当前模块卡的画质、成本和回归集做一次集中验收，尽量共享场景加载；阈值、真正缺证和停问条件由工作线拥有。历史观测数字不是默认验收标准。
+- **模块闭合**：按对应[模块设计书](modules/README.md)的自动化画质、Roofline 和回归硬门禁做一次集中验收，尽量共享场景加载；阈值、真正缺证和停问条件由 [MASTER.md](MASTER.md) 与该模块书拥有。历史观测数字或相对提升不是通过标准。
 - **场景与效果**：用对应 Case 或 lab，绑定到实际资产与工作线。[GI 画面与闭合工具](../validation/labs/gi-visual/README.md)只用于 GI，不是全引擎默认流程。
 - **跨场景或发布资格**：按需使用 `validation/labs/architecture-reconstruction/run.mjs` 做同条件串行 ABBA。`npm run test:bundle` 构建并检查下游 Worker、模块、WASM 静态闭包；`npm --prefix engine run test:distribution` 验证实际分发包消费。单模块通过不自动获得整机、全场景或发布资格。
 - **宿主**：`node validation/labs/host/host.mjs start|status|stop` 可复用支持该宿主的 lab 的 Vite/Chrome；它仍新开页面。`EENGINE_LAB_HOST=off|require` 选冷启动或要求宿主。不要同时跑宿主和冷启动 GPU 用例。

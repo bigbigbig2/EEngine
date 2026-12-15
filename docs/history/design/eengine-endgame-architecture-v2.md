@@ -1,6 +1,6 @@
 ---
 id: design/eengine-endgame-architecture-v2
-state: current
+state: history
 verifies:
   files:
     - docs/PRODUCT.md

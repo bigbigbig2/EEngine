@@ -1,3 +1,7 @@
+---
+state: history
+---
+
 基于对 `D:\code\EEngine-worktrees\m8-roofline-tail` 全库 **30+ 核心源码文件、离线 C++ 资产编译器与 Python/JS 诊断门禁的逐行静态取证**，以及对 **OpenPBR 1.1（`arXiv:2512.23696`）、AMD Capsaicin GI-1.1/1.2、Embark Kajiya、Bevy 0.20 Solari、Timberdoodle、TinyBVH CWBVH、Split Radiance Cascades（`arXiv:2607.20384`）、UE 5.5 MegaLights、UE5 Nanite 与 NVIDIA NRD/SHARC** 的源码与方程级交叉核对，以下交付面向 EEngine 双终局硬指标的完整架构重审与重构提案。
 
 ## 第一部分：全景现状与终局差距矩阵（Gap Matrix）

@@ -1,3 +1,7 @@
+---
+state: history
+---
+
 # EEngine 终局架构重审与前沿研究提案
 
 ## 证据边界

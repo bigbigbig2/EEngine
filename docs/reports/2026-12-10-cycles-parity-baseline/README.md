@@ -17,7 +17,7 @@ verifies:
 
 # 引擎 vs Cycles 观感对标 · 基线报告（2026-12-10）
 
-[工作线 P1 卡](../../workstreams/gi-lab-full-test.md#p1-cycles-观感对标) · [日志](../../workstreams/gi-lab-full-test-log.md) · [lighting-parity 示例](../../../examples/modules/lighting-parity/README.md) · [交互 A/B 页](ab.html) · [指标原始数据](metrics.json) · [初判打分卡](scorecard.json)
+[工作线 P1 卡（历史）](../../history/workstreams/gi-lab-full-test.md#p1-cycles-观感对标) · [日志（历史）](../../history/workstreams/gi-lab-full-test-log.md) · [lighting-parity 示例](../../../examples/modules/lighting-parity/README.md) · [交互 A/B 页](ab.html) · [指标原始数据](metrics.json) · [初判打分卡](scorecard.json)
 
 > 这是一份**日期快照**：数字对应提交 `dd0b4714` + 未提交的 P1 工具改动，GTX 1650 Ti 4 GB / Chrome 无头 / Blender 5.3.0 / 1920×1080。后续复测写新报告，不改本文数字。原始逐像素数据在 `.local/diagnostics/compare-20261209-181157/`（不入库）。
 
@@ -119,7 +119,7 @@ verifies:
 
 | # | 现象 | 影响机位 | 怀疑 owner | 依据 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| P1-1（分量对账细化） | 间接漫反射：主厅四机位 0.66–0.80，几乎全是太阳照亮表面的多次反弹；局部光驱动的 corridor / glass 1.04–1.08 | — | GI 对太阳反弹的能量 | 见[光照与着色架构梳理](../../design/eengine-lighting-shading-architecture-2026-12.md) 附录 A | 2026-12-10 |
+| P1-1（分量对账细化） | 间接漫反射：主厅四机位 0.66–0.80，几乎全是太阳照亮表面的多次反弹；局部光驱动的 corridor / glass 1.04–1.08 | — | GI 对太阳反弹的能量 | 见[光照与着色架构梳理（历史）](../../history/design/eengine-lighting-shading-architecture-2026-12.md) 附录 A | 2026-12-10 |
 | P1-1 | 间接漫反射能量不足、暖色色溢缺失 | hall、shafts、atrium、floor | `gi/diffuse`（多次弹射、SH-L1 方向带宽、Surface Cache 能量） | 显示亮度 0.71–0.91×；与 gi-lab S4（总亮度 0.86–0.90×、色溢 0.51×）一致 | 待分量对账 |
 | P1-2 | 镜面反射马赛克 / 斑块噪声 | hall、floor、glass | `reflections/specular`（Mirror SDF → Surface Cache 0.25 m 格子、无空间滤波、alpha = 1 覆盖） | 与 gi-lab S2 同形态，统一显示后仍在 | 已定位到代码段 |
 | P1-3 | 地面 / 金属球环境倒影大面积缺失 | floor、hall | `reflections/specular` 屏幕外与粗糙回退能量 | Cycles 中倒影清晰，引擎几乎为零 | 待分量对账 |

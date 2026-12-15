@@ -1,6 +1,6 @@
 ---
 id: eengine-sssr-v4-fixed-rate-2026-11
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts

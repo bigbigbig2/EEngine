@@ -1,6 +1,6 @@
 ---
 id: design/eengine-lighting-shading-architecture-2026-12
-state: current
+state: history
 status: 保留已批准的光照模块目标与原合成合同，当前执行范围见终局重构计划 V2
 verifies:
   files:

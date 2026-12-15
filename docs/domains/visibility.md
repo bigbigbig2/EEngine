@@ -20,7 +20,9 @@ verifies:
     - engine/src/render/vsm/VsmInvalidationPass.ts
     - engine/src/shaders/vsm/vsm_allocate_pages.ts
     - engine/src/shaders/vsm/vsm_caster_invalidation.ts
+    - engine/src/shaders/vsm/vsm_cull_aux.ts
     - engine/src/shaders/vsm/vsm_geometry.ts
+    - engine/src/shaders/vsm/vsm_foliage_wpo.ts
 ---
 
 # Visibility & VSM
@@ -29,11 +31,14 @@ verifies:
 
 | Owner | 核心源码入口 | 当前职责与直接消费者 |
 | :--- | :--- | :--- |
-| **ResidentClusterHeap** | `ResidentClusterHeap.ts`、`ResidentClusterAbi.ts` | Wave 2 三流分离常驻 80 B Cluster 描述符（`HotRasterCluster 32B` + `HotCullCluster 32B` + `ColdClusterMeta 16B`，0 顶点别名拓扑半堆），包含 V5 量化位置原点、步长与保守法线锥。 |
-| **ViewGeometryExecution（Hybrid SW+HW）** | `ViewGeometryExecution.ts`、`ResidentClusterAbi.ts`、`view_geometry_selection.ts`、`view_geometry_route.ts`、`view_geometry_sw_raster.ts`、`native_packet_visibility.ts` | 两级遍历和 HZB 重查后按簇分流。默认 `SW_CLUSTER_MAX_EXTENT_PX = 16`，普通 SW 路径排除 MASK、hashed 和风动簇。Spec A/B 输出合并，2B HW MRT 用裁剪索引，VisBuffer/透明使用非索引绘制。`rg32uint` 的 indexed MRT 标记路径将 primitive 置 0，属性由后续硬件插值恢复。 |
-| **HierarchicalZBuffer（V6 M3）** | `HierarchicalZBuffer.ts`、`hzb_reduce.ts`、`FrameProgramLowering.ts` | `rg16float` 保守深度金字塔。late recheck 路径先构建 HZB 供恢复，再按恢复工作条件更新最终 HZB；不能按图节点数推断实际 GPU 工作。 |
-| **VSM 阴影管线（V6 M4）** | `VsmDepthBoundsPass` → `VsmReceiverDemandPass` → `VsmAllocatePagesPass` → `VsmAtlasRasterPass` (`VsmGeometryRaster`) → `VsmInvalidationPass` | 管理 `depth32float` Atlas、局部物理槽拓扑失效、单 View `point/stable-PCF` 安全深度延迟，以及由 `publish_dirty` 统一发布的 32B 选中页投影记录（供 broad phase/SAT/双裁剪路径共享）。 |
+| **ResidentClusterHeap** | `ResidentClusterHeap.ts`、`ResidentClusterAbi.ts` | 三流分离常驻 80 B Cluster 描述符（`HotRasterCluster 32B` + `HotCullCluster 32B` + `ColdClusterMeta 16B`），包含 V5 量化位置原点、步长与保守法线锥。 |
+| **ViewGeometryExecution（Hybrid SW+HW）** | `ViewGeometryExecution.ts`、`view_geometry_selection.ts`、`view_geometry_route.ts`、`view_geometry_sw_raster.ts`、`native_packet_visibility.ts` | 两级遍历和 HZB 重查后按簇分流（`SW_CLUSTER_MAX_EXTENT_PX = 16`，SW 路径排除 MASK、hashed 与风动簇）。具备共面 Early-Z 身份守卫与 `hwIndices` 溢出零丢面回退；支持 `primitive-index` 或 provoking vertex 身份映射。 |
+| **HierarchicalZBuffer** | `HierarchicalZBuffer.ts`、`hzb_reduce.ts`、`FrameProgramLowering.ts` | `rg16float` 保守深度金字塔。late recheck 路径先构建 HZB 供恢复，再按恢复工作条件更新最终 HZB。 |
+| **VSM 2.0 阴影管线** | `VsmDepthBoundsPass` → `VsmReceiverDemandPass` → `VsmAllocatePagesPass` → `VsmAtlasRasterPass` (`VsmGeometryRaster`) → `VsmInvalidationPass`、`vsm_cull_aux.ts` | `VSM_BORDER = 0` `4096²` 无边距单池（静态双池已退役）、`6` 级 HPB 与 `8×8` Min/Max PageHZB、`48` 页延迟失效预算、`vsm_foliage_wpo.ts` 簇页三角发生量预算（原 `<= 4096` 旁路已删除）与 `SW-OMM` GPU 消费入口。 |
 
-## 已知缺口与待处理项
+## 当前源码真实缺口
 
-- **VG 发布与 VSM 长尾**：`vsm_caster_invalidation.ts` 的 `maximum_slope` 现为 64；`vsm_foliage_wpo.ts:33` 仍有 `activeCasterCount <= 4096` 旁路导致建筑场景批量流送时 VSM 单帧长尾尖刺，且 `GeometryPageStreamingRuntime.ts:50` 仍使用 `18.33 ms` 固定常数。V2 [重构计划 D](../design/eengine-endgame-refactoring-plan-v2.md) 排入删除 `<= 4096` 旁路改为簇页三角发生量预算与静默帧 EMA 边际流送控制器。
+- **`SW-OMM` 离线烘焙与加载 0% 接入**：VSM/CWBVH GPU 端已能消费 `opacityMicromap`，但离线 Cooker 与资产加载器尚不生成该数据（归 [M1](../modules/M1-surface-geometry-vt.md)）。
+- **Specular AA 粗糙度方差映射 bug**：`native_packet_visibility.ts` 误将法线方差直接叠加至线性 `α` 而非 `α²`（归 [M1](../modules/M1-surface-geometry-vt.md)）。
+- **Local VSM 90° 立方体面缝**：`vsm_local_sampling.ts:246, 291` 在 `BORDER = 0` 下跨页查找仍钳制在单面内，跨面未分配页返回 `horizon_vis` 漏光（归 [M2](../modules/M2-direct-lighting-shadows.md)）。
+- **高密森林光视角裁剪与远景 MASK 覆盖**：光视角缺实例级裁剪；`GeometryCooker.cpp:837` 缺远景 MASK 覆盖率保持误差项（归 [M1](../modules/M1-surface-geometry-vt.md) 与 [M7](../modules/M7-full-stack-dual-gpu.md)）。

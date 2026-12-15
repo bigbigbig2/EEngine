@@ -2,7 +2,7 @@
 
 ## SSSR：边界已闭合的模块
 
-设计写法参考 [SSSR V4 固定工作域](../../../../docs/design/eengine-sssr-v4-fixed-rate-2026-11.md)，这里不复制档位、阈值或性能数字，现役行为看源码。
+设计写法参考历史文档 [SSSR V4 固定工作域](../../../../docs/history/design/eengine-sssr-v4-fixed-rate-2026-11.md)，这里不复制档位、阈值或性能数字，现役行为看源码与 [M4 模块书](../../../../docs/modules/M4-reflections-and-roughness.md)。
 
 - **为什么**：全率接收表面的材质响应与环境贡献不能因为降低追踪率而丢掉。把昂贵查询放到有界工作域，把精确表面归属留给最终合成。
 - **闭环**：Native 产出全率 receiver、身份和可扣除的环境基底 → SSSR 定义有界工作域，生成实际射线、更新其私有历史 → 全率合成只替换匹配的那份环境贡献，而不是再把反射叠上去。无可信匹配时保留原 HDR（旧独立合成 shader `engine/src/shaders/sssr/sssr_composite.ts` 已在波次 3 合并进 Pass 2B 内联合成）；中间产品不得成为全局通用 GBuffer。

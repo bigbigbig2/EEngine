@@ -1,6 +1,6 @@
 ---
 id: design/eengine-gi-surface-cache-2026-11
-state: current
+state: history
 verifies:
   files:
     - docs/PRODUCT.md

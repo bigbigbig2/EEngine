@@ -18,13 +18,13 @@ verifies:
 
 # 体积云实测
 
-度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)；大气、云雾与表面天气的现役缺口与 Roofline 目标归 [M5 模块书](../modules/M5-atmosphere-media-glass-weather.md)。注：下表中的早期 `预算红线` 仅为 2026-12-02 历史阶段记录，**全局已废除固定毫秒预算口径，统一改按硬件 Roofline 效率 $\eta$ 考核**。
 
 ## 3.1 W3-R 忠实移植体积云真 GPU Timestamp 实测（2026-12-02，NVIDIA Turing RTX 2060 级，Chrome 158 Headless，1920×1080，`GPUQuerySet("timestamp")`）
 
 数据来自 `node tools/gpu-oracle.mjs volumetric-clouds-w3 --json`（完整 JSON 落盘 `.local/validation/dynamic-sky-weather/w3-r/volumetric-clouds-w3.json`）。覆盖 WickedEngine 4 噪声烘焙 + 2-Cascade 3 通道 BSM + 4 阶能量守恒多散射（主阶 HG-Draine）+ 近表 1 步细节自阴影 + Reverse-Z HZB 单次早退 + Takram 5-tap Catmull-Rom / 3×3 方差 `clipAABB` 时域解析 + WickedEngine 高斯双边上采样。
 
-| 项目 / 质量档位 | 视图网格（Raymarch 渲染网格） | Raymarch 真 GPU | Temporal Resolve 真 GPU | 云总真 GPU | 预算红线 | View 显存 | 总显存（含 World 12.35 MiB） |
+| 项目 / 质量档位 | 视图网格（Raymarch 渲染网格） | Raymarch 真 GPU | Temporal Resolve 真 GPU | 云总真 GPU | 早期阶段参考（历史） | View 显存 | 总显存（含 World 12.35 MiB） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`performance`（1/4 2×2）** | `480×270`（`240×135`） | `0.2172 ms` | `0.0410 ms` | **`0.2582 ms`** | `≤ 1.0 ms` | `5.45 MiB` | **`17.80 MiB`** |
 | **`balanced`（默认 1/2 2×2）** | `960×540`（`480×270`） | `0.5431 ms` | `0.1147 ms` | **`0.6578 ms`** | `≤ 1.8 ms` | `18.80 MiB` | **`31.15 MiB`** |
@@ -51,7 +51,7 @@ verifies:
 | `FogView/Integrate`（含 5-tap XY 去噪） | `0.0676 ms` |
 | `LightShafts/Occlusion`（480×270 云透射遮罩） | `0.0266 ms` |
 | `LightShafts/RadialBlur`（48-tap IGN 径向步进） | `0.0531 ms` |
-| **Phase 1 联合总真 GPU 耗时（中位）** | **`1.0292 ms`（预算红线 `≤ 3.0 ms`）** |
+| **Phase 1 联合总真 GPU 耗时（中位）** | **`1.0292 ms`（早期阶段参考 `≤ 3.0 ms`，现以 Roofline 考核）** |
 
 - 同步验证 `Scene.weather` 稳态 `opticalRevision` 增量 = **`0`**（0 次无谓 4-LUT 重建）、`disableWeatherEffects()` 显存严格归零（`0 B`），以及 `sky-weather-showcase` 1080p 真实 `GpuRadiometryPass` 24h 自动曝光全 5 态 **137–144 FPS**。
 
@@ -59,7 +59,7 @@ verifies:
 
 数据来自串行真 GPU Oracle：`precipitation-w5`（`.local/validation/dynamic-sky-weather/w5/precipitation-w5.json`）、`surface-weather-w7`（`.local/validation/dynamic-sky-weather/w7/surface-weather-w7.json`）与 `lightning-w6`（`.local/validation/dynamic-sky-weather/w6/lightning-w6.json`）。所有模块均在关闭/静默时按 Anchor A5 严格归零（`0 Pass / 0 B`）。
 
-| 模块 / Pass（1920×1080 `balanced`） | 稳态 / 静默真 GPU | 激活真 GPU（中位数） | 预算红线 | 激活显存 | 静默 / 关闭显存（A5） |
+| 模块 / Pass（1920×1080 `balanced`） | 稳态 / 静默真 GPU | 激活真 GPU（中位数） | 早期阶段参考（历史） | 激活显存 | 静默 / 关闭显存（A5） |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **W5-R · `PrecipitationOcclusionMap`**（`512² depth32float` + `512 KiB u16` 打包） | **`0.0000 ms`**（0 Pass） | **`0.0218 ms`**（移动 > 8 m 增量重绘） | `≤ 0.25 ms` | `1.50 MiB` | **`0 B`** |
 | **W5-R · `PrecipitationPass`**（Post-FSR3 `1.0x` 纯 3 层 3D 32k 宽片 AA 玻璃丝雨丝/散景雪花 `±31.5 m` + 2048 持久溅射 + BSM 阴影 + GPU 烘焙图集，已移除 2D 圆柱幕帘） | `0.0000 ms`（0 Pass） | **`0.0636 ms`**（烘焙一次性 `0 ms` 稳态） | `≤ 0.55 ms` | `1.45 MiB`（含 `256 KiB` 光学图集 + `72 KiB` 溅射池） | **`0 B`** |

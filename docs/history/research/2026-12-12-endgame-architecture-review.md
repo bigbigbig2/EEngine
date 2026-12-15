@@ -1,6 +1,6 @@
 ---
 id: research/2026-12-12-endgame-architecture-review
-state: current
+state: history
 verifies:
   files:
     - AGENTS.md

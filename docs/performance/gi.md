@@ -9,7 +9,7 @@ verifies:
 
 # GI 实测
 
-度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。本页只记录现行路线（[屏幕 probe + 世界表面缓存 + 稀疏 SDF](../design/eengine-gi-surface-cache-2026-11.md)）的实测。原始数据放在 `.local/validation/gi/<卡>/`。
+度量规约与 Roofline 核算口径见 [统一性能与画质度量账本](README.md)。本页记录历史阶段 GI / AO / CWBVH-8 实测与实机否决台账；现役架构与待清偿缺口以 [M3 模块书](../modules/M3-ao-and-diffuse-gi.md) 为准（原路线设计已归档至 [GI 表面缓存设计](../history/design/eengine-gi-surface-cache-2026-11.md)）。原始数据放在 `.local/validation/gi/<卡>/`。
 
 B0/B1 体积辐照场以及更早的屏幕 probe + 稠密 SDF 链（方案 S、W6–W8、P1–P2、c5–c6）的全部实测，已归档到[旧 GI 实测](../history/implementation/eengine-gi-performance-legacy-2026-11.md)，只用于追溯和单价参照，不作为新路线的基线。新设计 §2.2 和 §4.2 引用的旧数字：
 
@@ -135,11 +135,4 @@ B0/B1 体积辐照场以及更早的屏幕 probe + 稠密 SDF 链（方案 S、W
 - **画质、白炉与全栈回归**：
   - 8-seed Cycles 6 机位（`.local/diagnostics/compare-20261214-141143/`）**6/6 机位较 Card G 全线净胜**：均值 **`JOD 7.9920 → 8.0578 (+0.0658)`**、均值 **`FLIP 0.2524 → 0.2233 (-0.0291, -11.5%)`**；
   - `t3-closed-cavity-furnace`：`allSpheres 0.8302 → 0.9074`（`dielectric 0.9132 / metal 0.9017 / walls 0.9580 / maxEnergyGainRel = 0.0000`）；
-  - `terms-check` 3/3 `PASS`（`<= 0.035%`）、`pg-t3-white-furnace PASS`、6/6 GPU Oracle 零回归、70/70 RGA ISA `0 B spill / 0 error`。
-  - **全量 ISA 审计**（修补多入口 SPIR-V 隔离后 `.local/validation/audit-shader-isa/shader-isa-report.json`）：**57/57 `0 B spill / 0 errors`**；Plane-1 优先 + SoA + 单候选 mip0 + `< 6 cm` 精 OBB 使 `gi_screen_probe_world_trace` 降 **`102 → 84 VGPR`**、`gi_surface_cache_update_trace` 降 **`148 → 129 VGPR`**、`gi_surface_cache_step_burst_bounce_trace` 降 **`130 → 112 VGPR`**、`deferred_local_direct = 84 VGPR`、`deferred_env_gi_full_f32 = 88 VGPR`、`deferred_half_res_gi = 88 VGPR`。
-  - **同会话配对 ABBA**（生产 vs 全 5 项 Card F `revert.*` 开关，`.local/diagnostics/roofline-abba-20261214-051223/`，基线标定 `.local/validation/abba-null-rtx-2060-super.json` `0.27257 ms`）：**`regression = PASS`**（`deltaMs = +0.232 ms / +1.87%`、`netWin: unresolved (inside calibrated null band)`、`aDriftPct = 0.66%`、`bDriftPct = 0.09%`，较收口前初版 `+1.305 ms` 收回 `> 82%`；核心三项单 Pass 增耗压缩至：`Opaque deferred/local lights & VSM +0.045 ms`（收回 `94.4%`）、`Opaque deferred/GI & environment +0.028 ms`（收回 `85.8%`）、`GI/screen probes fused +0.116 ms`、`SssrRuntime/Refl/Trace +0.102 ms`、`GI/world cache update +0.015 ms`、`Opaque deferred/GI half-res resolve -0.003 ms`）。
-  - **稳态 Roofline 审计**（`.local/diagnostics/roofline-audit-20261214-051011/`）：`hall` 锁频 `1935→1935 MHz` 整帧 `P50 = 12.93 ms / P95 = 13.63 ms / Union P50 = 12.72 ms`、`modeledTimeCoverage = 1.00`、`historyStormCount = 0`（初版 `3.28–5.08 ms` P95 尖刺全面回落至 `1.21–3.30 ms`）；`zero-tax` 4/4（`.local/diagnostics/roofline-zero-tax-20261214-050938/`）严格 `0 Pass / 0 B`。
-- **无退化与 8-Seed Cycles 6 机位全盘收据**：
-  - `t2-check.mjs`（`.local/validation/card-f-t2-check-final.json`）：**`PASS`**（`halves = 0.837%`、`resetABA = 0.781%`、`resetAA = 0.882%`、`taaHistoryResets = 0`、`committedFrames = 422 / 422`）。
-  - 完整 6 机位 × 8-Seed OpenPBR 1.1 Cycles 对照（`.local/diagnostics/compare-20261214-051329/` 对 Card E `195233/`，100% 命中 48 组缓存）：**6 机位聚合指标全线优于 Card E**——均 JOD **`7.986 → 7.987`**、均 FLIP **`0.2522 → 0.2512`**、中位 FLIP **`0.2492 → 0.2453`**、`<0.1` **`11.4% → 11.5%`**、hdrFLIP **`0.5099 → 0.5069`**（其中 `hall` FLIP **`0.2575 → 0.2337`** `-0.0238`、`floor` JOD **`7.691 → 7.727`** `+0.036`）。
-  - 11/11 真机 GPU Oracle 全绿（`card-f-dynamic-m3b`、`local-vsm`、`vsm-local-invalidation`、`gi-sdf-trace`、`gi-surface-cache`、`gi-g3a-local-invalidation`、`gi-g3b-local-lights`、`gi-card-c-cache-recovery`、`gi-screen-probe`、`lightning-w6`、`sssr-production`）。非本卡既有项：`restir-di-parity` Case 2 清漆地板 `0.850%` 60 帧抖动归 **H2 / I/TSR-b**。
+  - `terms-check` 3/3 `PASS`（`<= 0.035%`）、`pg-t3-white-furnace PASS`、6/6 GPU Oracle 零回归。注：历史上曾在此处附加 AMD RGA `gfx1100` `0 B spill` 统计，自 2026-12-15 起已正式废除 RGA 充当 NVIDIA Turing 溢出证明（见 [M0](../modules/M0-truth-and-roofline.md)）。
