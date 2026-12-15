@@ -285,9 +285,22 @@ th{background:#1b1f28;color:#b8c0d4}.ok{color:#66d386;font-weight:600}.bad{color
 ${body}</body></html>`;
 }
 
+function loadKCal0ForGpu(gpuId) {
+  const p = resolve(REPO_ROOT, ".local/validation", `k-cal0-${gpuId}.json`);
+  if (!existsSync(p)) return { path: null, data: null };
+  try {
+    const data = JSON.parse(readFileSync(p, "utf8"));
+    return { path: p, data: data?.status === "PASS" ? data : null };
+  } catch {
+    return { path: p, data: null };
+  }
+}
+
 async function main() {
   const args = parseRooflineArgs(process.argv.slice(2));
-  const gpu = resolveGpuProfile(defaultGpuHint(args.gpu));
+  const baseGpu = resolveGpuProfile(defaultGpuHint(args.gpu));
+  const kCal0 = loadKCal0ForGpu(baseGpu.id);
+  const gpu = resolveGpuProfile(baseGpu, { kCal0: kCal0.data });
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `roofline-${args.mode}-${stamp()}`);
   mkdirSync(outRoot, { recursive: true });
 
@@ -378,15 +391,34 @@ async function main() {
         await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
         await adapter.step(session, args.settle);
         const frameGraphBeforeSteady = await session.ecp("arch", "audit_framegraph", {});
-        const liveEffects = await session.ecp("perf", "set_effects", {}).catch(() => null);
-        const giIsQuality = liveEffects?.giProfile === "quality";
-        const viewportOptions = liveEffects
-          ? {
-              raysPerProbe: giIsQuality ? 32 : 8,
-              // Static settled poses engage temporal probe checkerboard after settle frames.
-              probeCheckerboard: args.settle >= 4
-            }
-          : {};
+        const liveGiStats = await session.page
+          .evaluate(() => {
+            const bridge = globalThis.__EENGINE_ECP__;
+            const renderer = bridge?.renderer;
+            const ev = renderer?.globalIlluminationEvidence?.(bridge.scene);
+            const sc = ev?.surfaceCache ?? null;
+            const budget = typeof sc?.budgetWord === "number" ? (sc.budgetWord & 0xffff) : null;
+            const rays = typeof sc?.raysPerUpdate === "number" ? sc.raysPerUpdate : null;
+            const giProfile = renderer?.globalIlluminationSettings?.profile ?? null;
+            return {
+              giProfile,
+              activeCacheCells: budget && budget > 0 ? budget : null,
+              cacheRaysPerUpdate: rays && rays > 0 ? rays : null
+            };
+          })
+          .catch(() => null);
+        const giProfile = liveGiStats?.giProfile ?? null;
+        const giIsQuality = giProfile === "quality";
+        const viewportOptions = {
+          ...(giProfile
+            ? {
+                raysPerProbe: giIsQuality ? 32 : 8,
+                // Static settled poses engage temporal probe checkerboard after settle frames.
+                probeCheckerboard: args.settle >= 4
+              }
+            : {}),
+          ...(liveGiStats?.activeCacheCells ? { activeCacheCells: liveGiStats.activeCacheCells } : {})
+        };
         const capture = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
         const frameGraph = await session.ecp("arch", "audit_framegraph", {});
         const roofline = evaluateSteadyRoofline({
@@ -426,7 +458,7 @@ async function main() {
       }
       const statuses = poses.flatMap((p) => [p.roofline.status, ...(p.tail ? [p.tail.status] : [])]);
       const status = combine(statuses);
-      report = { protocol: "eengine-roofline-ledger-v1", mode: "audit", status, gpu, host, receipt, poses };
+      report = { protocol: "eengine-roofline-ledger-v1", mode: "audit", status, gpu, kCal0Source: kCal0.path, host, receipt, poses };
     } else if (args.mode === "zero-tax") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
       await adapter.setPose(session, pose);

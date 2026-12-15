@@ -294,11 +294,15 @@ def score_directory(root):
         ca_fhwc = np.stack(cyc_a_list, axis=0)
         cb_fhwc = np.stack(cyc_b_list, axis=0)
         sn_vj = video_jod(ca_fhwc, cb_fhwc, fps)
-        sn_flips = [flip_frame(ca_fhwc[i], cb_fhwc[i])[0]["flipMean"] for i in range(n_frames)]
+        sn_flips = [flip_frame(ca_fhwc[i], cb_fhwc[i])[0] for i in range(n_frames)]
+        sn_flip_mean = round(float(np.mean([x["flipMean"] for x in sn_flips])), 4)
+        sn_flip_median = round(float(np.mean([x["flipMedian"] for x in sn_flips])), 4)
         cycles_self_noise = {
             "videoJod": sn_vj,
-            "flipMean": round(float(np.mean(sn_flips)), 4),
+            "flipMean": sn_flip_mean,
+            "flipMedian": sn_flip_median,
             "passes9_7": bool(sn_vj["videoJod"] >= 9.7),
+            "passesM0Floor": bool(sn_vj["videoJod"] >= 9.75 and sn_flip_mean <= 0.025),
         }
 
     flips = [r["flipMean"] for r in frame_rows]

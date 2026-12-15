@@ -31,6 +31,7 @@ def parse_args():
     p.add_argument("--t1", required=True, help="T1 render directory (scene.json, scene.bin, meta.json)")
     p.add_argument("--stage", default="local", choices=["local"])
     p.add_argument("--samples", type=int, default=64)
+    p.add_argument("--judge", action="store_true")
     p.add_argument("--calibration", default="")
     p.add_argument("--cpu", action="store_true")
     return p.parse_args(argv)
@@ -53,7 +54,7 @@ def main():
     device = t1.setup_device(scene, args.cpu)
     width, height = desc["camera"]["width"], desc["camera"]["height"]
     glass = tuple(main_meta.get("glassMaterials", []))
-    t1.configure(scene, width, height, args.samples, 0, False, False, bool(glass))
+    t1.configure(scene, width, height, args.samples, 0, False, False, bool(glass), judge=args.judge)
     imgs = t1.load_textures(desc, src)
     infos = t1.build_meshes(desc, geom, main_meta.get("contactAoDistance", 1.0), imgs, glass)
     bg = t1.set_world_from_desc(scene, desc, src)
@@ -75,6 +76,7 @@ def main():
         "device": device,
         "width": width, "height": height,
         "samples": args.samples,
+        "judge": bool(args.judge),
         "localLights": len(local),
         "lightScale": scales,
         "renderSeconds": round(seconds, 2),

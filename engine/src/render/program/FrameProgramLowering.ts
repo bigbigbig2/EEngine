@@ -3870,6 +3870,7 @@ function compileSceneGraph(
             // 1:1 native disables Present RCAS by default (saves 4 full-res HDR taps & avoids oversharpening).
             rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.55) : null,
             frameIndex: bindings.postProcessFrameIndex ?? 0,
+            captureFrameIndex: bindings.presentCaptureFrameIndex ?? bindings.frameIndex,
             localExposure: post?.localExposure,
             localExposureLogMin: LOCAL_EXPOSURE_LOG_MIN,
             localExposureLogSpan: LOCAL_EXPOSURE_LOG_SPAN

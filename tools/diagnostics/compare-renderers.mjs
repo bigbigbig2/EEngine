@@ -312,9 +312,16 @@ async function renderPose(c, args, t1Options, compare) {
     height,
     exposure: +exposure.toFixed(4),
     display: view.info,
+    hdrChannel: c.hdrChannel ?? "linear_hdr",
     convergence: c.convergence ?? null,
     isolation: c.isolation ?? null,
-    engine: { ...lumStats(engineHdr, cycles, valid, n), note: "linear ratio from ECP linear_hdr (pre Separate Translucency)" },
+    engine: {
+      ...lumStats(engineHdr, cycles, valid, n),
+      note:
+        c.hdrChannel === "post_translucency_hdr"
+          ? "linear ratio from G-6 post_translucency_hdr (present.input, post Separate Translucency)"
+          : "linear ratio from ECP linear_hdr (pre Separate Translucency)"
+    },
     transparentPixels: tmask.covered,
     eevee: { ...lumStats(eevee, cycles, valid, n), engineName: eeveeMeta.engine, probe: eeveeMeta.probe, renderSeconds: eeveeMeta.renderSeconds, wallMs: eeveeMs },
     cycles: {
@@ -330,12 +337,39 @@ async function renderPose(c, args, t1Options, compare) {
   };
   const glass = args.noGlass ? [] : args.glass.length ? args.glass : compare.glass ?? [];
   if (glass.length) {
-    const g = renderT1({ repoRoot: REPO_ROOT, desc: exported.desc, geom: exported.geom, textures: exported.textures, environmentMap, camera, width, height, options: { ...t1Options, glassMaterials: glass } });
-    if (g.status === "VALID") {
-      writeFileSync(join(dir, "cycles_glass.png"), encodePng(width, height, view.apply(loadT1(g.dir).main.combined, width, height)));
-      entry.cyclesGlass = { dir: g.dir, cached: g.cached };
+    const glassRuns = [];
+    let glassFail = null;
+    for (let k = 0; k < seedCount; k++) {
+      const g = renderT1({
+        repoRoot: REPO_ROOT,
+        desc: exported.desc,
+        geom: exported.geom,
+        textures: exported.textures,
+        environmentMap,
+        camera,
+        width,
+        height,
+        options: { ...t1Options, seed: (t1Options.seed ?? 0) + k, glassMaterials: glass, ...(k > 0 ? { skipSunRender: true } : {}) }
+      });
+      if (g.status !== "VALID") {
+        glassFail = g;
+        break;
+      }
+      glassRuns.push(g);
+    }
+    if (!glassFail && glassRuns.length === seedCount) {
+      const glassCombined =
+        seedCount === 1
+          ? loadT1(glassRuns[0].dir).main.combined
+          : combineT1SeedEnsemble(glassRuns, { planes: ["main.combined"] }).main.combined;
+      writeFileSync(join(dir, "cycles_glass.png"), encodePng(width, height, view.apply(glassCombined, width, height)));
+      entry.cyclesGlass = {
+        dir: glassRuns[0].dir,
+        cached: glassRuns.every((r) => r.cached),
+        seedCount
+      };
     } else {
-      entry.cyclesGlass = { status: g.status, reason: g.reason };
+      entry.cyclesGlass = { status: glassFail?.status ?? "INVALID", reason: glassFail?.reason ?? "glass render failed" };
     }
   }
   return entry;
@@ -501,13 +535,27 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       await adapter.step(session, earlySteps);
       const earlyCh = await captureChannels(session, ["linear_hdr", "depth_linear"], { float32: false });
       const earlyLum = surfaceMeanLum(pick(earlyCh.linear_hdr, [0, 1, 2]), pick(earlyCh.depth_linear, [0]));
+      // Arm M0 G-6 `present.input` tap right before the final settle step so `post_translucency_hdr`
+      // captures the exact pre-tonemap linear HDR input to SurfacePresentPass (post-SeparateTranslucency).
+      let g6Armed = false;
+      try {
+        await session.ecp("visual", "set_capture_taps", { taps: ["present.input"] });
+        g6Armed = true;
+      } catch {
+        g6Armed = false;
+      }
       await adapter.step(session, settle - earlySteps);
-      const ch = await captureChannels(session, ["linear_hdr", "depth_linear"]);
+      const ch = await captureChannels(session, g6Armed ? ["post_translucency_hdr", "linear_hdr", "depth_linear"] : ["linear_hdr", "depth_linear"]);
+      if (g6Armed) {
+        await session.ecp("visual", "clear_capture_taps", {}).catch(() => {});
+      }
+      const useG6 = Boolean(ch.post_translucency_hdr?.available);
+      const hdrChannel = useG6 ? "post_translucency_hdr" : "linear_hdr";
       const { width, height } = ch.depth_linear;
       const camera = ch.depth_linear.meta.camera;
-      const engineHdr = pick(ch.linear_hdr, [0, 1, 2]);
+      const engineHdr = pick(useG6 ? ch.post_translucency_hdr : ch.linear_hdr, [0, 1, 2]);
       const depth = pick(ch.depth_linear, [0]);
-      const lateLum = surfaceMeanLum(engineHdr, depth);
+      const lateLum = surfaceMeanLum(pick(ch.linear_hdr, [0, 1, 2]), depth);
       const drift = earlyLum > 1e-6 ? +(lateLum / earlyLum).toFixed(4) : 1;
       const convergence = {
         settleFrames: settle,
@@ -546,7 +594,7 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       }
       writeFileSync(join(dir, "export-warnings.json"), JSON.stringify(warnings, null, 2));
       const isolation = { mode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", giCacheCleared: !!reset.giCacheCleared, vsmInvalidated: !!reset.vsmInvalidated, sdfQuiet };
-      captured.push({ id, dir, width, height, camera, engineHdr, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
+      captured.push({ id, dir, width, height, camera, engineHdr, hdrChannel, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
       log("captured", { id, drift, converged: convergence.converged, settleFrames: settle });
     }
     return captured;

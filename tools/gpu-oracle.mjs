@@ -362,7 +362,12 @@ try {
     executablePath: chromeExecutable,
     headless,
     transport: options.transport,
-    extraArgs: ["--enable-features=Vulkan,UseSkiaRenderer", "--enable-unsafe-webgpu"],
+    extraArgs: [
+      "--enable-features=Vulkan,UseSkiaRenderer",
+      "--enable-unsafe-webgpu",
+      "--enable-webgpu-developer-features",
+      "--force-high-performance-gpu"
+    ],
     onAttempt: (attempt) => chromeLaunchAttempts.push(attempt)
   });
   chromeLaunchMs = Date.now() - launchStartedAt;

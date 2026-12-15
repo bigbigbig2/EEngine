@@ -471,6 +471,7 @@ function runCpuAudits(outDir) {
   fs.writeFileSync(mcpOut, JSON.stringify(buildMcpServersConfig(), null, 2) + "\n", "utf8");
   const nsight = verifyNsightMcpReady();
   return {
+    shaderIsaAdvisory: { advisoryOnly: true, ...JSON.parse(fs.readFileSync(path.join(isaDir, "shader-isa-report.json"), "utf8")) },
     shaderIsa: JSON.parse(fs.readFileSync(path.join(isaDir, "shader-isa-report.json"), "utf8")),
     archAudit: JSON.parse(fs.readFileSync(path.join(archDir, "arch-audit-report.json"), "utf8")),
     nsightMcp: nsight,

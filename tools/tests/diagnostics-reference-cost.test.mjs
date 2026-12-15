@@ -172,6 +172,7 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   assert.equal(byId[391], "HybridReflectionsRuntime/Refl/TraceSdf");
   assert.equal(byId[392], "HybridReflectionsRuntime/Refl/ShadeWorld");
   assert.equal(byId[393], "HybridReflectionsRuntime/Refl/HitLight");
+  assert.equal(byId[394], "HybridReflectionsRuntime/Refl/SpatialPolish");
   assert.equal(byId[241], "GI/screen probes fused");
   assert.equal(byId[260], "Cloud/temporal resolve", "was a duplicate of retired 290 Cloud/reconstruction");
   const refl = readFileSync(resolve(ROOT, "engine/src/render/reflections/HybridReflectionsRuntime.ts"), "utf8");
@@ -182,6 +183,7 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   assert.match(refl, /beginNativeComputePass\(encoder, 389, \{ label: "Refl\/ShadeScreen" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 392, \{ label: "Refl\/ShadeWorld" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 394, \{ label: "Refl\/SpatialPolish" \}\)/);
 });
 
 const leg = (p50, samples) => ({ hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } }, gpuProductionUnionMs: { p50 }, frameSamplesMs: samples, allScopes: [] });

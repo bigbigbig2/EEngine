@@ -70,9 +70,10 @@ export const GPU_PROFILES = Object.freeze({
   })
 });
 
-export function resolveGpuProfile(hint = null) {
+export function resolveGpuProfile(hint = null, { kCal0 = null } = {}) {
+  let base;
   if (hint && typeof hint === "object" && typeof hint.bandwidthGBps === "number") {
-    return {
+    base = {
       id: hint.id ?? "custom",
       name: hint.name ?? "Custom GPU",
       arch: hint.arch ?? "Custom",
@@ -83,18 +84,34 @@ export function resolveGpuProfile(hint = null) {
       xuGopsPs: hint.xuGopsPs ?? (hint.fp32Tflops ?? 4.0) * 125.0,
       texGtexelsPs: hint.texGtexelsPs ?? 120.0
     };
+  } else {
+    const s = String(hint ?? "").toLowerCase();
+    if (s.includes("2060")) {
+      base = GPU_PROFILES["rtx-2060-super"];
+    } else if (s.includes("1650") || !s) {
+      base = GPU_PROFILES["gtx-1650-ti"];
+    } else if (GPU_PROFILES[s]) {
+      base = GPU_PROFILES[s];
+    } else {
+      base = GPU_PROFILES["gtx-1650-ti"];
+    }
   }
-  const s = String(hint ?? "").toLowerCase();
-  if (s.includes("2060")) {
-    return GPU_PROFILES["rtx-2060-super"];
+  const cal = kCal0 ?? (hint && typeof hint === "object" ? hint.kCal0 ?? null : null);
+  if (cal && cal.status === "PASS" && typeof cal.effectiveBandwidthGBps === "number" && cal.effectiveBandwidthGBps > 0) {
+    return {
+      ...base,
+      calibrated: true,
+      theoreticalBandwidthGBps: base.bandwidthGBps,
+      effectiveBandwidthGBps: cal.effectiveBandwidthGBps,
+      bandwidthCeilingRatio: +(cal.effectiveBandwidthGBps / base.bandwidthGBps).toFixed(4),
+      effectiveFp32Tflops:
+        typeof cal.effectiveFp32Tflops === "number" && cal.effectiveFp32Tflops > 0 ? cal.effectiveFp32Tflops : base.fp32Tflops,
+      effectiveXuGopsPs:
+        typeof cal.effectiveXuGopsPs === "number" && cal.effectiveXuGopsPs > 0 ? cal.effectiveXuGopsPs : base.xuGopsPs,
+      kCal0VerifiedAt: cal.verifiedAt ?? null
+    };
   }
-  if (s.includes("1650") || !s) {
-    return GPU_PROFILES["gtx-1650-ti"];
-  }
-  if (GPU_PROFILES[s]) {
-    return GPU_PROFILES[s];
-  }
-  return GPU_PROFILES["gtx-1650-ti"];
+  return base;
 }
 
 /**
@@ -664,6 +681,18 @@ const RULES = [
       flops: c.quarterPixels * 140,
       texels: c.quarterPixels * 5,
       note: "Hybrid reflections temporal-spatial reuse & variance clamp"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/SpatialPolish"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 20, // resolved radiance + workSurface + workCoords
+      writeBytes: c.quarterPixels * 8, // polished rgba16float output
+      flops: c.quarterPixels * 96,
+      texels: c.quarterPixels * 5,
+      note: "Hybrid reflections post-temporal spatial polish (Scope 394, isolated from Refl/Denoise)"
     })
   },
   {
@@ -1326,6 +1355,23 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("GI/world cache update"),
+    eval: (c) => {
+      // M0 calibrated workload: each updated SHaRC cell performs sun shadow (VSM 16-tap / SDF march),
+      // up to 4 multi-bounce SDF rays + SHaRC hash lookup + 4-draw RIS local-light shadow rays.
+      const cells = Math.max(1, c.activeCacheCells);
+      return {
+        activeElements: cells,
+        unit: "updated-sharc-cells",
+        readBytes: cells * 512, // 80 B cell + SDF page/bricks + VSM/local light records + neighbor hash probes
+        writeBytes: cells * 80, // updated 80 B SHaRC cell writeback
+        flops: cells * 3200,
+        texels: cells * 64, // 16-tap VSM + multi-bounce 3D SDF trilinear steps
+        note: "SHaRC 2.0 multi-bounce world cache update (sun VSM/SDF + 4-bounce SDF + RIS local lights)"
+      };
+    }
+  },
+  {
     match: (k) => k.includes("GI/world ") || k.includes("GI/World"),
     eval: (c) => ({
       activeElements: c.activeCacheCells,
@@ -1334,7 +1380,7 @@ const RULES = [
       writeBytes: c.activeCacheCells * 32,
       flops: c.activeCacheCells * 640,
       texels: c.activeCacheCells * 12,
-      note: "World SDF maintenance + SurfaceCache multi-bounce update"
+      note: "World SDF maintenance + SurfaceCache birth/decay/hash housekeeping"
     })
   }
 ];
@@ -1377,9 +1423,10 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
 
   const w = rule.eval(viewportCtx);
   const dramBytes = w.readBytes + w.writeBytes;
-  const bwDenom = gpuProfile.bandwidthGBps * 1e9;
-  const aluDenom = gpuProfile.fp32Tflops * 1e12;
-  const xuDenom = (gpuProfile.xuGopsPs ?? gpuProfile.fp32Tflops * 125.0) * 1e9;
+  // M0 K-CAL0: use empirical STREAM-WGSL effective bandwidth when calibrated, else theoretical peak.
+  const bwDenom = (gpuProfile.effectiveBandwidthGBps ?? gpuProfile.bandwidthGBps) * 1e9;
+  const aluDenom = (gpuProfile.effectiveFp32Tflops ?? gpuProfile.fp32Tflops) * 1e12;
+  const xuDenom = (gpuProfile.effectiveXuGopsPs ?? gpuProfile.xuGopsPs ?? gpuProfile.fp32Tflops * 125.0) * 1e9;
   const texDenom = (gpuProfile.texGtexelsPs ?? 96) * 1e9;
   const tBwMs = (dramBytes / bwDenom) * 1e3;
   const tAluMs = ((w.flops ?? 0) / aluDenom) * 1e3;
@@ -1484,7 +1531,7 @@ export function evaluateSteadyRoofline({
     return { status: "INVALID", reason: "Capture contains no valid GPU production frame timings." };
   }
 
-  const profile = resolveGpuProfile(gpuProfile);
+  const profile = resolveGpuProfile(gpuProfile, { kCal0: thresholds.kCal0 ?? null });
   const ctx = buildViewportContext({
     outputWidth: viewport[0],
     outputHeight: viewport[1],

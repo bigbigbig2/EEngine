@@ -74,12 +74,9 @@ test("negative controls: cancelling errors, equal-luminance colour swap, iso-lum
   assert.equal(round.status, "PASS", JSON.stringify(round));
 });
 
-test("table: Card B + Card E promote sun/local/env/gi split rows to real RGB writers; only Card I transmission rows remain PENDING", () => {
+test("table: all C3 lighting + multi-domain rows (sun/local/env/gi/transmission/media) are real RGB writers", () => {
   const miss = missingEvidence();
-  assert.equal(miss.filter((m) => m.owner === "B").length, 0, "Card B closed all 3 local/ambient-fill rows");
-  assert.equal(miss.filter((m) => m.owner === "E").length, 0, "Card E closed all 6 sun/env/gi RGB split rows");
-  assert.equal(miss.length, 2, "Only Card I transmission + participating media remain pending");
-  for (const m of miss) { assert.equal(m.status, "PENDING"); assert.equal(m.owner, "I", m.path); assert.ok(m.gap, m.path); }
+  assert.equal(miss.length, 0, "all C3 contribution rows including transmission and participating media have real RGB writers");
   for (const ch of [
     "term_local_diff",
     "term_local_spec",
@@ -90,6 +87,8 @@ test("table: Card B + Card E promote sun/local/env/gi split rows to real RGB wri
     "term_gi_diff",
     "term_env_spec",
     "term_gi_spec",
+    "term_transmission",
+    "term_media",
   ]) {
     assert.ok(
       CONTRIBUTION_TABLE.some((r) => typeof r.carrier === "string" && r.carrier.includes(ch) && r.form === "rgb"),

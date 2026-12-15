@@ -246,7 +246,7 @@ def hdr_stats(d, shape):
     }
 
 
-def pose_metrics(d):
+def pose_metrics(d, pose_summary=None):
     eng, cyc, eev = (load_rgb(os.path.join(d, f"{k}.png")) for k in ("engine", "cycles", "eevee"))
     if eng is None or cyc is None:
         return None
@@ -257,15 +257,18 @@ def pose_metrics(d):
         lin = eng
     if shot is not None and lin is not None and shot.shape == lin.shape:
         # Self-check of the CPU engine display transform (used for Cycles / EEVEE) against the real on-screen
-        # pixels. Alpha-blended pixels are excluded: ECP linear_hdr precedes Post-TSR Separate Translucency.
+        # pixels. Under M0 G-6 (`hdrChannel == "post_translucency_hdr"`), `engine_linear.png` already includes
+        # Post-TSR Separate Translucency so ALL pixels (including transparent glass) are checked with 0% exclusion!
         keep = np.ones(shot.shape[:2], dtype=bool)
-        mk = load_rgb(os.path.join(d, "transparent_mask.png"))
+        is_post_trans = isinstance(pose_summary, dict) and pose_summary.get("hdrChannel") == "post_translucency_hdr"
+        mk = None if is_post_trans else load_rgb(os.path.join(d, "transparent_mask.png"))
         if mk is not None:
             keep = cv2.dilate((mk[..., 0] > 127).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
         diff = np.abs(shot.astype(np.int16) - lin.astype(np.int16)).max(axis=2)
         m, err, _ = flip_ldr(shot, lin)
         dk, ek = diff[keep], err[keep]
         out["displaySelfCheck"] = {
+            "hdrChannel": pose_summary.get("hdrChannel", "linear_hdr") if isinstance(pose_summary, dict) else "linear_hdr",
             "meanAbsDiff255": round(float(dk.mean()), 3),
             "p99AbsDiff255": float(np.percentile(dk, 99)),
             "flip": round(float(ek.mean()), 4),
@@ -379,7 +382,10 @@ def collect_poses(summary, root, metrics_fn, labels):
         if "error" in entry:
             invalid.append({"id": pid, "reason": f"render failed: {entry['error']}"})
             continue
-        m = metrics_fn(os.path.join(root, pid))
+        try:
+            m = metrics_fn(os.path.join(root, pid), entry)
+        except TypeError:
+            m = metrics_fn(os.path.join(root, pid))
         if m is None:
             invalid.append({"id": pid, "reason": "engine.png or cycles.png missing or unreadable"})
             continue

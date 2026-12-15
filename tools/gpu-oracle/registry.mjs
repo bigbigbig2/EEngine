@@ -1837,6 +1837,17 @@ entry: "runPineMaterialGpu",
       "Card H/M7 hard gate: 4-scope decoupled HybridReflectionsRuntime (64-Bin ClassifyBinSort -> TraceGeometry HiZ/CWBVH-8/SDF -> ShadeHits -> Denoise), Split-Regime Dual-Lobe Clearcoat (broad base octFiltered + sparse dual-sharp secondary base), static-camera moving reflected object R9 virtual motion & zero ghosting, convex chrome sphere off-screen CWBVH-8 reflection, and 0 Pass / 0 B off-state."
   }),
   Object.freeze({
+    name: "k-cal0-stream",
+    file: "engine/tests/oracle/k-cal0-stream-gpu.mjs",
+    entry: "runKCal0StreamGpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxBufferSize: 134_217_728, maxStorageBufferBindingSize: 134_217_728 },
+    allowPrefixes: [],
+    timeoutMs: 120000,
+    description:
+      "M0 K-CAL0 empirical hardware Roofline calibration: STREAM Copy (128 MiB) & Triad (144 MiB) sustained WebGPU DRAM bandwidth, FP32 FMA throughput, and SFU/pipe_xu throughput with unquantized timestamp verification."
+  }),
+  Object.freeze({
     name: "p1-refl-hit-light",
     file: "engine/tests/oracle/p1-refl-hit-light-gpu.mjs",
     entry: "runP1ReflHitLightGpuOracle",

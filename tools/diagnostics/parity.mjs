@@ -27,6 +27,7 @@ export function parseParityArgs(argv) {
     poses: null,
     reference: false,
     requireJudge: false,
+    requireScorecard: false,
     scorecard: null,
     metricsOnly: null,
     check: false,
@@ -47,6 +48,8 @@ export function parseParityArgs(argv) {
     } else if (a === "--require-judge") {
       o.requireJudge = true;
       o.reference = true;
+    } else if (a === "--require-scorecard") {
+      o.requireScorecard = true;
     } else if (a === "--scorecard") {
       o.scorecard = resolve(argv[++i]);
     } else if (a === "--metrics-only") {
@@ -228,8 +231,9 @@ function judgeReferenceState(pose, enforceJudge, minSeedCount = 8) {
  * `expected` is the requested pose set; without it the `requested` list recorded by compare-renderers is used,
  * and without either the whole verdict is INVALID (the remainder of a run cannot define its own scope).
  */
-export function gate(metrics, parity, scorecard, { expected = null, requireJudge = false, minSeedCount = null } = {}) {
+export function gate(metrics, parity, scorecard, { expected = null, requireJudge = false, requireScorecard = false, minSeedCount = null } = {}) {
   const enforceJudge = requireJudge || parity.requireJudgeReference === true;
+  const enforceScorecard = requireScorecard || parity.scorecardAllPass === true;
   const requiredJudgeSeeds =
     typeof minSeedCount === "number" && Number.isSafeInteger(minSeedCount) && minSeedCount >= 1
       ? minSeedCount
@@ -239,13 +243,16 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
   const rows = [];
   for (const p of metrics.poses ?? []) {
     const e = p.metrics?.engine ?? {};
-    const card = judgeScorecard(scorecard?.[p.id] ?? null);
+    const poseCard = scorecard?.[p.id] ?? null;
+    const card = judgeScorecard(poseCard);
     const checks = {
       jod: metricState(e.jod, (v) => v >= parity.jodMin),
       flipMean: metricState(e.flipMean, (v) => v <= parity.flipMeanMax),
       flipBelow01: metricState(e.pixelsBelow0_1, (v) => v >= parity.flipBelow01Min),
       displaySelfCheck: p.metrics?.displaySelfCheck?.pass === true ? "PASS" : "INVALID",
-      scorecard: parity.scorecardAllPass ? card.status : "INFO"
+      // Automated hard gate (M0): when scorecardAllPass is false and no manual scorecard is supplied,
+      // scorecard is INFO (never blocks on PENDING). If a scorecard IS explicitly supplied, it is validated & graded.
+      scorecard: enforceScorecard || poseCard !== null ? card.status : "INFO"
     };
     if (parity.flipMedianMax !== undefined || e.flipMedian !== undefined) {
       const medianCap = parity.flipMedianMax ?? parity.flipMeanMax;
@@ -329,7 +336,7 @@ async function main() {
       cmpArgs.push("--seed", String(args.seed));
     }
     const effectiveSeedCount =
-      args.seedCount !== null ? args.seedCount : args.requireJudge ? (parity.minSeedCount ?? 8) : null;
+      args.seedCount !== null ? args.seedCount : args.reference || args.requireJudge ? (parity.minSeedCount ?? 8) : null;
     if (effectiveSeedCount !== null) {
       cmpArgs.push("--seed-count", String(effectiveSeedCount));
     }
@@ -376,6 +383,7 @@ async function main() {
   const g = gate(metrics, parity, scorecard, {
     expected: args.poses ? args.poses.split(",").filter(Boolean) : null,
     requireJudge: args.requireJudge,
+    requireScorecard: args.requireScorecard,
     minSeedCount: args.seedCount
   });
   writeFileSync(join(dir, "gate.json"), JSON.stringify(g, null, 2));

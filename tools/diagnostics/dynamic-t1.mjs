@@ -19,53 +19,63 @@ import { ADAPTERS, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
 import { encodePng } from "./lib/png.mjs";
-import { combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { T1_JUDGE, combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { evaluateCameraTrajectory } from "./video-parity.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const OFF = { shutterAuto: false, movingBox: false, alcoveLightOrbit: false, specularRibbonSweep: false };
 const W709 = [0.2126, 0.7152, 0.0722];
-const EVENTS = Object.freeze({
+export const EVENTS = Object.freeze({
   "rigid-body": { kind: "scene", defaultPose: "t1-cornell", dynamics: { ...OFF, movingBox: true }, movedCheck: "bodyMovedEveryFrame" },
   "moving-light": { kind: "scene", defaultPose: "t1-alcove", dynamics: { ...OFF, alcoveLightOrbit: true }, movedCheck: "lightMovedEveryFrame" },
   "mirrored-object": { kind: "scene", defaultPose: "t1-specular-floor", dynamics: { ...OFF, specularRibbonSweep: true }, movedCheck: "bodyMovedEveryFrame" },
   "camera-sweep": { kind: "camera-spline", defaultPoses: ["t1-cornell", "t1-specular-floor"], dynamics: OFF, movedCheck: "cameraMovedEveryFrame" },
   "camera-fast-pan": { kind: "camera-spline", defaultPoses: ["t1-cornell", "t1-alcove"], dynamics: OFF, movedCheck: "cameraMovedEveryFrame" },
   "camera-orbit": { kind: "camera-orbit", defaultPose: "t1-cornell", dynamics: OFF, movedCheck: "cameraMovedEveryFrame" },
-  "camera-whip": { kind: "camera-spline", defaultPoses: ["t1-cornell", "t1-specular-floor", "t1-alcove"], dynamics: OFF, movedCheck: "cameraMovedEveryFrame" }
+  "camera-whip": { kind: "camera-spline", defaultPoses: ["t1-cornell", "t1-specular-floor", "t1-alcove"], dynamics: OFF, movedCheck: "cameraMovedEveryFrame" },
+  // M0 concurrent 60 FPS dynamic sequence: smooth orbiting camera + moving rigid body + orbiting local light simultaneously.
+  "combined-camera-box-light": {
+    kind: "camera-orbit-and-scene",
+    defaultPose: "t1-cornell",
+    dynamics: { ...OFF, movingBox: true, alcoveLightOrbit: true },
+    movedCheck: "cameraAndWorldMovedEveryFrame"
+  }
 });
-const args = (() => {
+
+export function parseDynamicT1Args(argv) {
   const o = {
     caseId: "pg-seed-gi-lab",
     event: "rigid-body",
     pose: null,
     poses: null,
     motionFrames: 5,
-    samples: 128,
+    samples: null,
+    reference: false,
     seedCount: 1,
     renderScale: 1.0,
     out: null
   };
-  const a = process.argv.slice(2);
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] === "--case") o.caseId = a[++i];
-    else if (a[i] === "--event") o.event = a[++i];
-    else if (a[i] === "--pose") o.pose = a[++i];
-    else if (a[i] === "--poses") o.poses = a[++i].split(",").filter(Boolean);
-    else if (a[i] === "--motion-frames") o.motionFrames = Math.max(4, Number(a[++i]));
-    else if (a[i] === "--samples") o.samples = Number(a[++i]);
-    else if (a[i] === "--seed-count") o.seedCount = Math.max(1, Math.min(8, Number(a[++i])));
-    else if (a[i] === "--render-scale") o.renderScale = Number(a[++i]);
-    else if (a[i] === "--out") o.out = a[++i];
-    else throw new Error(`unknown option ${a[i]}`);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--case") o.caseId = argv[++i];
+    else if (argv[i] === "--event") o.event = argv[++i];
+    else if (argv[i] === "--pose") o.pose = argv[++i];
+    else if (argv[i] === "--poses") o.poses = argv[++i].split(",").filter(Boolean);
+    else if (argv[i] === "--motion-frames") o.motionFrames = Math.max(4, Number(argv[++i]));
+    else if (argv[i] === "--samples") o.samples = Number(argv[++i]);
+    else if (argv[i] === "--reference" || argv[i] === "--judge") o.reference = true;
+    else if (argv[i] === "--seed-count") o.seedCount = Math.max(1, Math.min(32, Number(argv[++i])));
+    else if (argv[i] === "--render-scale") o.renderScale = Number(argv[++i]);
+    else if (argv[i] === "--out") o.out = argv[++i];
+    else throw new Error(`unknown option ${argv[i]}`);
   }
   const ev = EVENTS[o.event];
   if (!ev) throw new Error(`unknown event ${o.event} (expected: ${Object.keys(EVENTS).join(", ")})`);
+  o.samples ??= o.reference ? T1_JUDGE.samples : 128;
   o.pose ??= ev.defaultPose ?? ev.defaultPoses?.[0] ?? "t1-cornell";
   o.poses ??= ev.defaultPoses ?? null;
   return o;
-})();
+}
 
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const bytesOf = (g) => (Buffer.isBuffer(g) ? g : Buffer.from(g.buffer ?? g, g.byteOffset ?? 0, g.byteLength ?? undefined));
@@ -104,22 +114,28 @@ export function relErr(e, c, mask = null) {
 }
 
 async function main() {
+  const args = parseDynamicT1Args(process.argv.slice(2));
   const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
   const adapter = ADAPTERS[caseDef.adapter];
-  const pose = caseDef.poses.find((p) => p.id === args.pose);
+  const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
   if (!pose) throw new Error(`unknown pose ${args.pose}`);
   const t0 = Date.now();
   const eventDef = EVENTS[args.event];
-  const isCameraEvent = eventDef.kind === "camera-spline" || eventDef.kind === "camera-orbit";
+  const isCameraEvent =
+    eventDef.kind === "camera-spline" ||
+    eventDef.kind === "camera-orbit" ||
+    eventDef.kind === "camera-orbit-and-scene";
+  const isCombinedEvent = eventDef.kind === "camera-orbit-and-scene";
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `dynamic-t1-${args.event}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`);
   const framesDir = join(outRoot, "frames");
   mkdirSync(framesDir, { recursive: true });
   const caps = [];
   let display, width, height, camera;
+  let hdrChannelUsed = "linear_hdr";
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: `a3-dynamic-t1-${args.event}`, waitMs: 120_000 });
   let session;
   let stepped = 0;
-  const hookName = caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab";
+  const hookName = adapter.hookName ?? (caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab");
   try {
     session = await openSession({ viewport: caseDef.viewport });
     await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
@@ -137,14 +153,14 @@ async function main() {
     let splineKeyframes = null;
     if (eventDef.kind === "camera-spline") {
       splineKeyframes = [];
-      for (const pid of args.poses ?? [args.pose]) {
+      for (const pid of args.poses ?? [pose.id]) {
         const pd = caseDef.poses.find((x) => x.id === pid);
         if (!pd) throw new Error(`unknown spline pose ${pid}`);
         const resolved = await adapter.setPose(session, pd);
         splineKeyframes.push({ id: pid, position: resolved.position, target: resolved.target });
       }
       await adapter.setPose(session, splineKeyframes[0]);
-    } else if (eventDef.kind === "camera-orbit") {
+    } else if (eventDef.kind === "camera-orbit" || eventDef.kind === "camera-orbit-and-scene") {
       const baseCam = await adapter.setPose(session, pose);
       const cx = baseCam.target[0], cy = baseCam.target[1], cz = baseCam.target[2];
       const dx = baseCam.position[0] - cx, dy = baseCam.position[1] - cy, dz = baseCam.position[2] - cz;
@@ -158,22 +174,39 @@ async function main() {
     } else {
       await adapter.setPose(session, pose);
     }
+    // Arm M0 G-6 `present.input` tap so dynamic frames are captured in the unified post-translucency display domain.
+    let g6Armed = false;
+    try {
+      await session.ecp("visual", "set_capture_taps", { taps: ["present.input"] });
+      g6Armed = true;
+    } catch {
+      g6Armed = false;
+    }
     await adapter.step(session, pose.settleFrames ?? 160, 1 / 60);
     await session.page.evaluate(() => { const r = globalThis.__EENGINE_ECP__?.renderer; if (r?.autoExposureEnabled) r.setAutoExposure?.(false, r.fixedExposure > 0 ? r.fixedExposure : 1); });
     display = await engineDisplayTransform(REPO_ROOT, await captureDisplayState(session));
     let cachedSkyBake = null;
     const grab = async (label, phase) => {
-      const ch = await captureChannels(session, ["linear_hdr", "depth_linear"], { float32: false });
+      const ch = await captureChannels(
+        session,
+        g6Armed ? ["post_translucency_hdr", "linear_hdr", "depth_linear"] : ["linear_hdr", "depth_linear"],
+        { float32: false }
+      );
+      const useG6 = Boolean(ch.post_translucency_hdr?.available);
+      hdrChannelUsed = useG6 ? "post_translucency_hdr" : "linear_hdr";
+      const hdrRec = useG6 ? ch.post_translucency_hdr : ch.linear_hdr;
       const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
       let environmentMap = null;
       if (exported.desc.environment?.source === "physical" || caseDef.compare?.sky) {
-        if (!cachedSkyBake) {
+        const sunSig = JSON.stringify(exported.desc.sun ?? null);
+        if (!cachedSkyBake || cachedSkyBake.sunSig !== sunSig) {
           const s = await session.ecp("visual", "bake_sky_equirect", {
             width: caseDef.compare?.skyWidth ?? 1024,
             height: caseDef.compare?.skyHeight ?? 512
           });
           const b = Buffer.from(s.rgbBase64, "base64");
           cachedSkyBake = {
+            sunSig,
             source: s.source,
             groundSunIrradiance: s.groundSunIrradiance ? [...s.groundSunIrradiance] : null,
             map: { width: s.width, height: s.height, data: new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4).slice() }
@@ -184,18 +217,36 @@ async function main() {
           exported.desc.sun.irradiance = [...cachedSkyBake.groundSunIrradiance];
         }
       }
-      width = ch.linear_hdr.width; height = ch.linear_hdr.height; camera = ch.depth_linear.meta.camera;
+      width = hdrRec.width; height = hdrRec.height; camera = ch.depth_linear.meta.camera;
       const geomBytes = bytesOf(exported.geom);
       const geomHash = sha(geomBytes);
       const lightHash = lightHashOf(exported.desc);
       const camHash = cameraSigOf(camera);
-      const stateHash = stateHashOf(geomBytes, exported.desc, isCameraEvent ? camHash : "");
+      // M0: always bind geom + lights + camera into stateHash regardless of event kind.
+      const stateHash = stateHashOf(geomBytes, exported.desc, camHash);
       const pointLightPositions = (exported.desc.pointLights ?? []).map((p) => p.position.map((v) => +v.toFixed(4)));
-      caps.push({ label, phase, stepped, engine: pick(ch.linear_hdr, [0, 1, 2]), exported, environmentMap, camera, geomHash, lightHash, camHash, stateHash, pointLightPositions });
-      log("captured", { event: args.event, label, phase, stepped, geomHash: geomHash.slice(0, 12), lightHash: lightHash.slice(0, 12), camHash: camHash.slice(0, 12), ...(args.event === "moving-light" ? { pointLightPositions } : {}) });
+      caps.push({ label, phase, stepped, engine: pick(hdrRec, [0, 1, 2]), exported, environmentMap, camera, geomHash, lightHash, camHash, stateHash, pointLightPositions });
+      log("captured", { event: args.event, label, phase, stepped, hdrChannel: hdrChannelUsed, geomHash: geomHash.slice(0, 12), lightHash: lightHash.slice(0, 12), camHash: camHash.slice(0, 12), ...(args.event === "moving-light" || isCombinedEvent ? { pointLightPositions } : {}) });
     };
     await grab("pre", "before");
-    if (isCameraEvent) {
+    if (isCombinedEvent) {
+      await adapter.setDynamics(session, eventDef.dynamics);
+      const totalEval = args.motionFrames + 1;
+      for (let k = 0; k < args.motionFrames; k++) {
+        const cam = evaluateCameraTrajectory(splineKeyframes, k + 1, totalEval);
+        await session.page.evaluate(({ hook, pos, tgt }) => {
+          globalThis[hook].setCamera(pos, tgt, false);
+        }, { hook: hookName, pos: cam.position, tgt: cam.target });
+        await adapter.step(session, 1, 1 / 60);
+        stepped++;
+        await grab(`m${k}`, k === 0 ? "first-change" : "motion");
+      }
+      await adapter.setDynamics(session, OFF);
+      await adapter.step(session, 1, 1 / 60); stepped++;
+      await grab("rec0", "recovery");
+      await adapter.step(session, 30, 1 / 60); stepped += 30;
+      await grab("rec30", "recovered");
+    } else if (isCameraEvent) {
       // Continuous 60 FPS spline trajectory: move smoothly across motionFrames without camera cuts.
       const totalEval = args.motionFrames + 1;
       for (let k = 0; k < args.motionFrames; k++) {
@@ -227,12 +278,16 @@ async function main() {
       await adapter.step(session, 30, 1 / 60); stepped += 30;
       await grab("rec30", "recovered");
     }
+    if (g6Armed) {
+      await session.ecp("visual", "clear_capture_taps", {}).catch(() => {});
+    }
   } finally {
     await session?.close().catch(() => {});
     lock.release();
   }
 
   // Cycles phase (no browser; Blender factory startup guarantees instant shutter use_motion_blur=False).
+  const baseCyclesOpts = args.reference ? { ...T1_JUDGE, samples: args.samples } : { samples: args.samples };
   for (const c of caps) {
     if (args.seedCount >= 2) {
       const seedRuns = [];
@@ -247,7 +302,7 @@ async function main() {
           camera: c.camera,
           width,
           height,
-          options: { samples: args.samples, seed: s, skipSunRender: s > 0 }
+          options: { ...baseCyclesOpts, seed: s, skipSunRender: s > 0 }
         });
         if (r.status !== "VALID") { fail = r; break; }
         seedRuns.push(r);
@@ -265,20 +320,24 @@ async function main() {
           c.t1 = { status: "INVALID", reason: ens.reason };
         }
       }
-      log("cycles", { label: c.label, status: c.t1.status, seedCount: args.seedCount, cached: c.t1.cached ?? null, reason: c.t1.reason ?? null });
+      log("cycles", { label: c.label, status: c.t1.status, tier: args.reference ? "judge" : "iterate", seedCount: args.seedCount, cached: c.t1.cached ?? null, reason: c.t1.reason ?? null });
     } else {
-      const r = renderT1({ repoRoot: REPO_ROOT, desc: c.exported.desc, geom: c.exported.geom, textures: c.exported.textures, environmentMap: c.environmentMap ?? null, camera: c.camera, width, height, options: { samples: args.samples } });
+      const r = renderT1({ repoRoot: REPO_ROOT, desc: c.exported.desc, geom: c.exported.geom, textures: c.exported.textures, environmentMap: c.environmentMap ?? null, camera: c.camera, width, height, options: baseCyclesOpts });
       c.t1 = r;
       if (r.status === "VALID") c.cycles = loadT1(r.dir).main.combined;
-      log("cycles", { label: c.label, status: r.status, cached: r.cached ?? null, wallMs: r.wallMs ?? null, reason: r.reason ?? null });
+      log("cycles", { label: c.label, status: r.status, tier: args.reference ? "judge" : "iterate", cached: r.cached ?? null, wallMs: r.wallMs ?? null, reason: r.reason ?? null });
     }
   }
   const valid = caps.filter((c) => c.cycles);
   const pre = caps.find((c) => c.label === "pre");
-  const roiOf = (c) => {
-    if (!pre?.cycles) return null;
-    const m = new Uint8Array(c.cycles.length / 3);
-    for (let i = 0; i < m.length; i++) { const a = lum(c.cycles, i), b = lum(pre.cycles, i); if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 0.05 * Math.max(b, 1e-3)) m[i] = 1; }
+  const roiPair = (cur, baseline) => {
+    if (!baseline?.cycles || !cur?.cycles) return null;
+    const m = new Uint8Array(cur.cycles.length / 3);
+    for (let i = 0; i < m.length; i++) {
+      const a = lum(cur.cycles, i);
+      const b = lum(baseline.cycles, i);
+      if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 0.05 * Math.max(b, 1e-3)) m[i] = 1;
+    }
     return m;
   };
   const refStateHashCache = new Map();
@@ -288,23 +347,24 @@ async function main() {
       const refGeom = readFileSync(join(dir, "scene.bin"));
       const refScene = JSON.parse(readFileSync(join(dir, "scene.json"), "utf8"));
       const camHash = cameraSigOf(refScene.camera);
-      refStateHashCache.set(dir, { geomHash: sha(refGeom), lightHash: lightHashOf(refScene), camHash, stateHash: stateHashOf(refGeom, refScene, isCameraEvent ? camHash : "") });
+      refStateHashCache.set(dir, { geomHash: sha(refGeom), lightHash: lightHashOf(refScene), camHash, stateHash: stateHashOf(refGeom, refScene, camHash) });
     }
     return refStateHashCache.get(dir);
   };
   const identity = (eng, ref) => {
     const r = refStateHash(ref);
-    return r.geomHash === eng.geomHash && r.lightHash === eng.lightHash && (!isCameraEvent || r.camHash === eng.camHash) && r.stateHash === eng.stateHash;
+    return r.geomHash === eng.geomHash && r.lightHash === eng.lightHash && r.camHash === eng.camHash && r.stateHash === eng.stateHash;
   };
-  const rows = valid.map((c) => {
-    const roi = roiOf(c);
+  const rows = valid.map((c, idx) => {
+    const baseline = isCameraEvent && idx > 0 ? valid[idx - 1] : pre;
+    const roi = roiPair(c, baseline);
     const roiPx = roi ? roi.reduce((a, b) => a + b, 0) : 0;
     return {
       label: c.label,
       phase: c.phase,
       identity: identity(c, c),
-      ...(args.event === "moving-light" ? { pointLightPositions: c.pointLightPositions } : {}),
-      cycles: { cached: c.t1.cached, dir: c.t1.dir, ...(args.seedCount >= 2 ? { seedCount: args.seedCount } : {}) },
+      ...(args.event === "moving-light" || isCombinedEvent ? { pointLightPositions: c.pointLightPositions } : {}),
+      cycles: { cached: c.t1.cached, dir: c.t1.dir, tier: args.reference ? "judge" : "iterate", ...(args.seedCount >= 2 ? { seedCount: args.seedCount } : {}) },
       relErrFrame: relErr(c.engine, c.cycles),
       relErrMotionRoi: roiPx ? relErr(c.engine, c.cycles, roi) : null,
       motionRoiPx: roiPx
@@ -312,18 +372,40 @@ async function main() {
   });
   const motion = valid.filter((c) => c.phase === "first-change" || c.phase === "motion");
   const shifted = motion.slice(0, -1).map((c, k) => {
-    const next = motion[k + 1], roi = roiOf(next);
-    return { engine: c.label, reference: next.label, identity: identity(c, next), relErrMotionRoi: roi ? relErr(c.engine, next.cycles, roi) : null, alignedRelErrMotionRoi: rows.find((r) => r.label === c.label)?.relErrMotionRoi ?? null };
+    const next = motion[k + 1];
+    const roi = roiPair(next, c);
+    const alignedErr = roi ? relErr(c.engine, c.cycles, roi) : rows.find((r) => r.label === c.label)?.relErrMotionRoi ?? null;
+    const shiftedErr = roi ? relErr(c.engine, next.cycles, roi) : null;
+    return {
+      engine: c.label,
+      reference: next.label,
+      identity: identity(c, next),
+      relErrMotionRoi: shiftedErr,
+      alignedRelErrMotionRoi: alignedErr,
+      shiftedStrictlyWorse:
+        typeof shiftedErr === "number" && typeof alignedErr === "number" ? shiftedErr > alignedErr : null
+    };
   });
-  const moved = isCameraEvent
-    ? new Set(motion.map((c) => c.camHash)).size === motion.length
-    : args.event === "moving-light"
-      ? new Set(motion.map((c) => c.lightHash)).size === motion.length
-      : new Set(motion.map((c) => c.geomHash)).size === motion.length;
+  const moved = isCombinedEvent
+    ? new Set(motion.map((c) => c.camHash)).size === motion.length &&
+      (new Set(motion.map((c) => c.geomHash)).size === motion.length ||
+        new Set(motion.map((c) => c.lightHash)).size === motion.length)
+    : isCameraEvent
+      ? new Set(motion.map((c) => c.camHash)).size === motion.length
+      : args.event === "moving-light"
+        ? new Set(motion.map((c) => c.lightHash)).size === motion.length
+        : new Set(motion.map((c) => c.geomHash)).size === motion.length;
+  const comparableShifts = shifted.filter((s) => s.shiftedStrictlyWorse !== null);
   const checks = {
     complete: valid.length === caps.length ? "PASS" : "INVALID",
     identityAligned: rows.every((r) => r.identity) ? "PASS" : "INVALID",
     oneFrameOffsetCaught: shifted.length && shifted.every((s) => !s.identity) ? "PASS" : "FAIL",
+    oneFrameOffsetErrorHigher:
+      comparableShifts.length > 0 && comparableShifts.every((s) => s.shiftedStrictlyWorse)
+        ? "PASS"
+        : comparableShifts.length === 0
+          ? "UNCOVERED"
+          : "FAIL",
     [eventDef.movedCheck]: moved ? "PASS" : "INVALID",
     parkedFramesShareReference: isCameraEvent
       ? "INFO"
@@ -391,11 +473,13 @@ async function main() {
 
   const status = combine(Object.values(checks).filter((s) => s !== "INFO"));
   const summary = {
-    protocol: "eengine-a3-dynamic-t1-v1",
+    protocol: "eengine-a3-dynamic-t1-v2",
     case: args.caseId,
     event: args.event,
-    pose: args.pose,
+    pose: pose.id,
     ...(args.poses ? { poses: args.poses } : {}),
+    hdrChannel: hdrChannelUsed,
+    tier: args.reference ? "judge" : "iterate",
     samples: args.samples,
     seedCount: args.seedCount,
     renderScale: args.renderScale,
@@ -410,7 +494,7 @@ async function main() {
     shifted,
     video,
     out: outRoot,
-    note: "engine-vs-Cycles errors are the measured engine gap (reported, not gated by A); multi-seed halfA-vs-halfB videoJod verifies reference self-noise >= 9.7"
+    note: "M0 dynamic T1: supports concurrent camera + rigid-body + dynamic-light 60 FPS sequences, G-6 post-translucency HDR, Judge tier, and strict 1-frame offset error-separation gating"
   };
   const out = args.out ? resolve(args.out) : join(resolve(REPO_ROOT, ".local/validation"), `a3-dynamic-t1-${args.event}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}.json`);
   mkdirSync(resolve(out, ".."), { recursive: true });
@@ -419,4 +503,6 @@ async function main() {
   process.exitCode = exitCodeFor(status);
 }
 
-main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 3; });
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  main().catch((e) => { console.error(e?.stack ?? e); process.exitCode = 3; });
+}

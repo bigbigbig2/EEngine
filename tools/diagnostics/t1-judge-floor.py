@@ -77,6 +77,8 @@ def main():
     ap.add_argument("b")
     ap.add_argument("--out", default="")
     ap.add_argument("--thresholds", default="")
+    ap.add_argument("--max-floor-flip", type=float, default=0.025)
+    ap.add_argument("--min-floor-jod", type=float, default=9.75)
     args = ap.parse_args()
     cm.VIEW = cm.vg.require()
     th = dict(cm.DEFAULT_PARITY_THRESHOLDS)
@@ -116,10 +118,16 @@ def main():
                 "flipMedian": pair["flipMedian"] < med_cap,
                 "flipBelow01": pair["flipBelow01"] > th["flipBelow01Min"],
             }
+            half_gate = {
+                "jod": bool(jod_ok and pair["jod"] >= args.min_floor_jod),
+                "flipMean": pair["flipMean"] <= args.max_floor_flip,
+                "flipMedian": pair["flipMedian"] <= args.max_floor_flip,
+            }
             poses[pid] = {
                 "status": "PASS",
                 "seeds": [sa[0], sb[0]] if len(sa) == 1 and len(sb) == 1 else [sa, sb],
                 "tier": ia.get("tier"),
+                "materialModel": ia.get("materialModel", "legacy"),
                 "samples": ia.get("samples"),
                 "effectiveSamples": int(ia.get("samples", 0)) * int(ia.get("seedCount", 1)),
                 "seedPair": pair,
@@ -127,6 +135,8 @@ def main():
                 "engineVsSeedB": vs_b,
                 "resolvable": resolvable,
                 "gateResolvable": all(resolvable.values()),
+                "halfGateFloor": {"maxFloorFlip": args.max_floor_flip, "minFloorJod": args.min_floor_jod, "checks": half_gate},
+                "halfGateResolvable": all(half_gate.values()),
             }
             statuses.append("PASS")
         except Exception as e:  # identity problems are INVALID, never a silent pass

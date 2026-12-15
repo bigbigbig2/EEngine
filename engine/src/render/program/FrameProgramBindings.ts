@@ -68,6 +68,8 @@ export type SceneFrameBindings = Readonly<{
   displayToneMapping?: import("../post/PostProcessSettings.js").ToneMappingMode;
   postProcess?: Readonly<import("../post/PostProcessSettings.js").PostProcessSettings>;
   postProcessFrameIndex?: number;
+  /** View sample index (`state.frameCount` prior to commit) for G-6 `present.input` capture tap staleness check. */
+  presentCaptureFrameIndex?: number;
   postProcessActualFps?: number;
   displayExposure?: number;
   lightingEnvironmentRevision: number;

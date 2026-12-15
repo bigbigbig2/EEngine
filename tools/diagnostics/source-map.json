@@ -223,6 +223,7 @@
             "tools/tests/diagnostics-evidence-set.test.mjs",
             "tools/tests/diagnostics-gate.test.mjs",
             "tools/tests/diagnostics-local-stats.test.mjs",
+            "tools/tests/diagnostics-m0-calibration.test.mjs",
             "tools/tests/diagnostics-physical.test.mjs",
             "tools/tests/diagnostics-reference-cost.test.mjs",
             "tools/tests/diagnostics-roofline.test.mjs",

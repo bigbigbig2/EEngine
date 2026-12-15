@@ -159,7 +159,10 @@ def engine_terms(d, h, w):
     """Per-pixel engine terms and optional sub-terms written by component-ledger.mjs."""
     e = lambda k: f32(os.path.join(d, f"engine.{k}.f32"), (h, w, 3))
     terms = {t: e(t) for t in TERMS}
-    terms["trans"] = np.zeros((h, w, 3), np.float32)
+    trans_p = os.path.join(d, "engine.trans.f32")
+    terms["trans"] = f32(trans_p, (h, w, 3)) if os.path.exists(trans_p) else np.zeros((h, w, 3), np.float32)
+    media_p = os.path.join(d, "engine.media.f32")
+    terms["media"] = f32(media_p, (h, w, 3)) if os.path.exists(media_p) else np.zeros((h, w, 3), np.float32)
     terms["total"] = e("all")
     attributed = np.fromfile(os.path.join(d, "engine.attributed.u8"), dtype=np.uint8).reshape(h, w) > 0
 
@@ -179,10 +182,14 @@ def engine_terms(d, h, w):
         sub["sunDiffuseLum"] = sd_lum
         sub["sunSpecularLum"] = np.maximum(0.0, sun_lum - sd_lum)
     loc_diff_p = os.path.join(d, "engine.localDiff.f32")
+    loc_spec_p = os.path.join(d, "engine.localSpec.f32")
     if os.path.exists(loc_diff_p):
         ld = f32(loc_diff_p, (h, w, 3))
         sub["localDiffuse"] = ld
-        sub["localSpecular"] = np.maximum(0.0, terms["local"] - ld)
+        if os.path.exists(loc_spec_p):
+            sub["localSpecular"] = f32(loc_spec_p, (h, w, 3))
+        else:
+            sub["localSpecular"] = np.maximum(0.0, terms["local"] - ld)
     for key, fname in (
         ("diffEnvDirect", "engine.envDiff.f32"),
         ("diffMultiBounce", "engine.giDiff.f32"),
@@ -417,11 +424,18 @@ def analyse(pose_dir):
             "pixelShare": float(rim_px) / max(int((base_opaque & attributed).sum()), 1),
             "terms": rim_terms,
         }
+    # M0: Separate non-tautological Cycles direct-pass residual check from combined pass closure
+    # (`resD/resG = mainD/G - sunD/G - locD/G` cancels sun/local in total sum; report negative residual share explicitly).
+    res_d_neg = float(np.mean(lum(np.minimum(CX["diffEnvDirect"], 0.0))[valid])) if valid.any() else 0.0
+    res_g_neg = float(np.mean(lum(np.minimum(CX["specEnvDirect"], 0.0))[valid])) if valid.any() else 0.0
     closure = {
         "engine": sum(mean(E[t]) for t in TERMS) / max(mean(E["total"]), 1e-9),
-        # Include transmission (`transDir*transCol + transInd*transCol`) so physical glass closes to 1.000 in M6.
+        "engineMediaMean": mean(E["media"]),
+        "engineTransMean": mean(E["trans"]),
+        # Include transmission (`transDir*transCol + transInd*transCol`) so physical glass closes to 1.000.
         "cycles": (sum(mean(C[t]) for t in TERMS) + mean(C["trans"])) / max(ct, 1e-9),
         "cyclesOpaque5Term": sum(mean(C[t]) for t in TERMS) / max(ct, 1e-9),
+        "cyclesDirectNegResidualShare": float(abs(res_d_neg + res_g_neg) / max(ct, 1e-9)),
     }
     cyclesSplit = {k: (mean(v) / ct if ct > 0 else 0.0) for k, v in CX.items()}
     subTerms = compute_subterms(E, ES, CX, valid, ct)

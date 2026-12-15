@@ -33,6 +33,7 @@ export type EcpAovChannel =
   | "linear_hdr"
   | "pre_taa_hdr"
   | "post_taa_hdr"
+  | "post_translucency_hdr"
   | "pre_taa_hdr_legacy"
   | "albedo"
   | "normal"
@@ -103,6 +104,7 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "linear_hdr",
   "pre_taa_hdr",
   "post_taa_hdr",
+  "post_translucency_hdr",
   "pre_taa_hdr_legacy",
   "albedo",
   "normal",
@@ -176,6 +178,7 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
   pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.input: in-pass copy of the NativeTaa / Native TSR colour input (the real reconstruction input, jittered, after environment / OIT)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.input and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "internal", alteredWorkload: true, note: "plan V2 §2.2 step 3 (A2): replaces the post-frame read of a recycled frame-graph transient (kept as pre_taa_hdr_legacy for the negative control). Armed tap = one copyTextureToTexture per frame, no shader change" }),
   post_taa_hdr: D({ channel: "post_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.output: in-pass copy of the NativeTaa / Native TSR reconstructed linear HDR output before SeparateTranslucency, Bloom, tone-mapping, and SurfacePresentPass RCAS", components: "rgb, a=lock confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.output and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "output", alteredWorkload: true, note: "TSR-a1 (a0): isolates pure temporal reconstruction output from downstream SeparateTranslucency, Bloom, and Present RCAS. Armed tap = one copyTextureToTexture per frame, zero shader change" }),
+  post_translucency_hdr: D({ channel: "post_translucency_hdr", owner: "present", producer: "CaptureTaps present.input: in-pass copy of the exact linear HDR input to SurfacePresentPass (post-TAA/TSR, post-SeparateTranslucency, post-Precipitation/Lightning/DoF/MotionBlur, pre-tonemap/UI)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed present.input and a frame committed since; stale when the tap frame != committed view frame - 1", resolution: "output", alteredWorkload: true, note: "M0 G-6 unified display-domain HDR tap: matches on-screen display across both opaque and transparent surfaces (zero transparent-mask exclusion needed). Armed tap = one copyTextureToTexture per frame, zero shader change" }),
   pre_taa_hdr_legacy: D({ channel: "pre_taa_hdr_legacy", owner: "temporal", producer: "NativeTaa lastInputTex read after submit (frame-graph transient, recycled)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "content is whatever reused the slot; negative control only, never evidence", resolution: "internal", alteredWorkload: false }),
   albedo: D({ channel: "albedo", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709 reflectance", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   normal: D({ channel: "normal", owner: "native-surface", producer: GBUF, components: "xyz shading normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
@@ -1838,6 +1841,39 @@ export class EcpAuditReadback {
           probe: {
             source: "capture-tap taa.output",
             taaFrame: record.ownerFrame,
+            commitSerial: record.commitSerial,
+            sourceLabel: record.sourceLabel,
+            grid: [record.width, record.height],
+            tap: captureTapState()
+          }
+        };
+      }
+      case "post_translucency_hdr": {
+        const { record, reason } = captureTapRecord("present.input");
+        if (!record) {
+          return { channel: ch, available: false, reason: reason ?? "present.input tap unavailable" };
+        }
+        const expectedOwnerFrame = audit.frameIndex - 1;
+        if (record.ownerFrame !== expectedOwnerFrame) {
+          return {
+            channel: ch,
+            available: false,
+            reason: `stale present.input tap: tap frame ${record.ownerFrame}, committed view sample ${expectedOwnerFrame}`
+          };
+        }
+        const r = await runHdrLike(
+          record.texture,
+          0,
+          "linear-rec709-cdm2",
+          3,
+          false,
+          "present.input tap texture missing"
+        );
+        return {
+          ...r,
+          probe: {
+            source: "capture-tap present.input",
+            ownerFrame: record.ownerFrame,
             commitSerial: record.commitSerial,
             sourceLabel: record.sourceLabel,
             grid: [record.width, record.height],

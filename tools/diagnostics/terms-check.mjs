@@ -100,6 +100,52 @@ export function validateCapturedTermChannels(ch, channels = CHANNELS) {
   return { ok: true, verdict: null };
 }
 
+/**
+ * M0 multi-domain finiteness & cross-domain conservation audit (term_media & term_transmission).
+ * Returns `{ status, nonFiniteValues, mediaMaxAbs, transmissionMaxAbs, reasons }`.
+ */
+export function auditMultiDomainTerms(planes, pixelCount) {
+  let nonFiniteValues = 0;
+  let mediaMaxAbs = 0;
+  let transmissionMaxAbs = 0;
+  let negativeValues = 0;
+  for (const mk of MULTI_DOMAIN_TERMS) {
+    const arr = planes[mk];
+    if (!arr || arr.length < pixelCount * 4) {
+      return {
+        status: "UNCOVERED",
+        nonFiniteValues: 0,
+        negativeValues: 0,
+        mediaMaxAbs: 0,
+        transmissionMaxAbs: 0,
+        reasons: [`multi-domain channel ${mk} missing or truncated`]
+      };
+    }
+    for (let p = 0; p < pixelCount; p++) {
+      const base = p * 4;
+      for (let c = 0; c < 3; c++) {
+        const v = arr[base + c];
+        if (!Number.isFinite(v)) {
+          nonFiniteValues++;
+        } else {
+          if (v < -1e-4) negativeValues++;
+          const av = Math.abs(v);
+          if (mk === "term_media" && av > mediaMaxAbs) mediaMaxAbs = av;
+          if (mk === "term_transmission" && av > transmissionMaxAbs) transmissionMaxAbs = av;
+        }
+      }
+      if (!Number.isFinite(arr[base + 3])) {
+        nonFiniteValues++;
+      }
+    }
+  }
+  const reasons = [];
+  if (nonFiniteValues > 0) reasons.push(`multi-domain terms had ${nonFiniteValues} non-finite values`);
+  if (negativeValues > 0) reasons.push(`multi-domain terms had ${negativeValues} negative RGB values (< -1e-4)`);
+  const status = nonFiniteValues > 0 || negativeValues > 0 ? "INVALID" : "PASS";
+  return { status, nonFiniteValues, negativeValues, mediaMaxAbs: +mediaMaxAbs.toFixed(6), transmissionMaxAbs: +transmissionMaxAbs.toFixed(6), reasons };
+}
+
 export async function runTermsOnPreparedSession(session, args, caseDef, { quiet = false } = {}) {
   const adapter = ADAPTERS[caseDef.adapter];
   const emit = quiet ? () => {} : log;
@@ -133,22 +179,18 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
       const n = ch.term_total.width * ch.term_total.height;
       const planes = Object.fromEntries(CHANNELS.map((k) => [k, ch[k].data]));
       pending[view] = judgeClosure(planes, n);
-      let multiDomainNonFinite = 0;
-      for (const mk of MULTI_DOMAIN_TERMS) {
-        const arr = planes[mk];
-        if (!arr) {
-          multiDomainNonFinite++;
-          continue;
-        }
-        for (let idx = 0; idx < n * 4; idx++) {
-          if (!Number.isFinite(arr[idx])) {
-            multiDomainNonFinite++;
-          }
-        }
+      const multiDomain = auditMultiDomainTerms(planes, n);
+      pending[view].multiDomain = multiDomain;
+      if (multiDomain.status !== "PASS") {
+        pending[view].status = combine([pending[view].status, multiDomain.status]);
+        (pending[view].reasons ??= []).push(...multiDomain.reasons);
       }
-      if (multiDomainNonFinite > 0) {
-        pending[view].status = combine([pending[view].status, "INVALID"]);
-        (pending[view].reasons ??= []).push(`multi-domain terms had ${multiDomainNonFinite} non-finite values`);
+      // M0 fix: when 0 deferred pixels are covered (`UNCOVERED`), return UNCOVERED (exit 4) cleanly
+      // instead of falling through into out-of-bounds NaN injection and downgrading to INVALID (exit 2).
+      if ((pending[view].covered ?? 0) === 0) {
+        judgeMs += Date.now() - tj;
+        emit("view", { view, ...pending[view] });
+        return;
       }
       const swapTotal = Float32Array.from(planes.term_total);
       for (let p = 0; p < n; p++) { const r = swapTotal[p * 4]; swapTotal[p * 4] = swapTotal[p * 4 + 2]; swapTotal[p * 4 + 2] = r; }
@@ -156,18 +198,29 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
       for (let p = 0; p < n * 4; p++) if (p % 4 !== 3) dupDiff[p] *= 2;
       let nanIdx = 0;
       while (nanIdx < n && !(planes.term_total[nanIdx * 4 + 3] > 0.5)) nanIdx++;
-      const savedSun = planes.term_sun[nanIdx * 4];
-      planes.term_sun[nanIdx * 4] = NaN;
-      let nonFiniteStatus;
+      let nonFiniteStatus = "UNCOVERED";
+      if (nanIdx < n) {
+        const savedSun = planes.term_sun[nanIdx * 4];
+        planes.term_sun[nanIdx * 4] = NaN;
+        try {
+          nonFiniteStatus = judgeClosure(planes, n).status;
+        } finally {
+          planes.term_sun[nanIdx * 4] = savedSun;
+        }
+      }
+      const savedMedia0 = planes.term_media[0];
+      planes.term_media[0] = NaN;
+      let mediaNonFiniteStatus;
       try {
-        nonFiniteStatus = judgeClosure(planes, n).status;
+        mediaNonFiniteStatus = auditMultiDomainTerms(planes, n).status;
       } finally {
-        planes.term_sun[nanIdx * 4] = savedSun;
+        planes.term_media[0] = savedMedia0;
       }
       const controls = {
         swapRB: judgeClosure({ ...planes, term_total: swapTotal }, n).status,
         envTwice: judgeClosure({ ...planes, term_diff_ind: dupDiff }, n).status,
-        nonFinite: nonFiniteStatus
+        nonFinite: nonFiniteStatus,
+        multiDomainNonFinite: mediaNonFiniteStatus
       };
       let localControlOk = true;
       if ((pending[view].localSplitPixels ?? 0) > 0) {
@@ -180,7 +233,12 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
         controls.swapLocalIsoLuma = judgeClosure({ ...planes, term_local_diff: swapLocalDiff }, n).status;
         localControlOk = controls.swapLocalIsoLuma === "FAIL";
       }
-      const fired = controls.swapRB === "FAIL" && controls.envTwice === "FAIL" && controls.nonFinite === "INVALID" && localControlOk;
+      const fired =
+        controls.swapRB === "FAIL" &&
+        controls.envTwice === "FAIL" &&
+        controls.nonFinite === "INVALID" &&
+        controls.multiDomainNonFinite === "INVALID" &&
+        localControlOk;
       pending[view].controls = controls;
       if (!fired) {
         pending[view].status = combine([pending[view].status, "INVALID"]);

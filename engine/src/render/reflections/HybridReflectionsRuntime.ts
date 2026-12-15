@@ -2175,7 +2175,7 @@ export class HybridReflectionsRuntime {
       );
     }
 
-    // ── Pass Scope 4B (Scope 185): Refl/SpatialPolish (0 B VRAM: reads radiance[write], writes dead set.raw) ──
+    // ── Pass Scope 4B (Scope 394): Refl/SpatialPolish (0 B VRAM: reads radiance[write], writes dead set.raw) ──
     const spatialPolishPipe = this.programs.pipelines.spatialPolish;
     let outRadiance = set.radiance[write];
     if (spatialPolishPipe && !captureAmortizationOff("revert.refl-spatial-polish")) {
@@ -2190,7 +2190,7 @@ export class HybridReflectionsRuntime {
           { binding: 5, resource: this.view(set.raw) }
         ]
       });
-      const polishPass = beginNativeComputePass(encoder, 185, { label: "Refl/SpatialPolish" });
+      const polishPass = beginNativeComputePass(encoder, 394, { label: "Refl/SpatialPolish" });
       polishPass.setPipeline(spatialPolishPipe);
       polishPass.setBindGroup(0, polishG0);
       polishPass.dispatchWorkgroupsIndirect(set.args, SSSR_SPARSE_DENOISE_ARGS_OFFSET);

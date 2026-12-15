@@ -1,13 +1,11 @@
 #!/usr/bin/env node
 /**
- * EEngine Layer 4 Offline WGSL -> Naga-WASM (SPIR-V) -> AMD RGA (gfx1100 RDNA3) ISA & Register Spill Audit.
+ * EEngine Offline WGSL -> Naga-WASM (SPIR-V) -> AMD RGA (gfx1100 RDNA3) Advisory Compilation & Static Reference.
  *
- * Compiles all core EEngine production compute shaders offline in seconds without requiring
- * AMD hardware, producing exact VGPR, SGPR, LDS, Scratch Memory (Register Spill), ISA size,
- * and ALU/TEX/VMEM instruction ratios.
- *
- * Hard Gate: ANY shader with SCRATCH_MEM > 0 || VGPR_SPILLS > 0 || SGPR_SPILLS > 0 is flagged FAIL.
- * Warning:   USED_VGPRs > 96 or USED_LDS_BYTES > 32768 (low wave occupancy).
+ * M0 REVOCATION NOTICE (2026-12-15): AMD RGA (gfx1100 RDNA3) is formally REVOKED as a proof or hard gate for
+ * NVIDIA Turing register spill (0 B lmem spill). Output is strictly ADVISORY ONLY (`advisoryOnly: true`).
+ * True NVIDIA occupancy, VGPR pressure, and memory spill MUST be verified via real GPU timestamps,
+ * calibrated Roofline (`roofline-ledger.mjs` + `K-CAL0`), and `tools/audit/nsight-bridge.mjs`.
  */
 import "../../engine/tests/webgpu-test-globals.mjs";
 import fs from "node:fs";
@@ -794,9 +792,12 @@ async function main() {
   });
 
   const summary = {
+    advisoryOnly: true,
+    nonAuthoritativeForNvidia: true,
+    nvidiaGateRevokedAt: "2026-12-15",
     asic: opts.asic,
     isaProxyNotice:
-      "Cross-ISA offline register-pressure proxy (AMD RGA RDNA3). True NVIDIA Turing SASS VGPR / lmem spill == 0 must be verified on hardware via tools/audit/nsight-bridge.mjs (Nsight Graphics).",
+      "ADVISORY ONLY — AMD RGA (gfx1100 RDNA3) is formally revoked as NVIDIA Turing zero-spill proof (M0). Use hardware timestamps, calibrated K-CAL0 Roofline, and Nsight Graphics (tools/audit/nsight-bridge.mjs) for NVIDIA verification.",
     nagaVersion: naga.nagaVersion,
     rgaVersion: manifest.shaderIsa.rgaVersion,
     totalAudited: results.length,

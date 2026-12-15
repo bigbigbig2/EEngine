@@ -1,3 +1,4 @@
+import { captureTapArmed, recordCaptureTap } from "../../devtools/CaptureTaps.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -349,6 +350,8 @@ export interface SurfacePresentDynamicState {
   readonly toneMapping?: ToneMappingMode;
   readonly rcasSharpness?: number | null;
   readonly frameIndex?: number;
+  /** Committed view sample index for G-6 `present.input` capture tap validation. */
+  readonly captureFrameIndex?: number;
   readonly localExposure?: Readonly<LocalExposureSettings>;
   readonly localExposureLogMin?: number;
   readonly localExposureLogSpan?: number;
@@ -837,6 +840,12 @@ export class SurfacePresentPass {
           entries.map((entry) => entry.resource),
           () => this.device.createBindGroup({ layout, entries })
         );
+        if (!debug && captureTapArmed("present.input")) {
+          const presentInputRes = resources.get(input) as (GPUTexture & { gpu_texture?: GPUTexture }) | undefined;
+          const presentInputTex = presentInputRes?.gpu_texture ?? presentInputRes ?? null;
+          const tapFrame = dynamic?.captureFrameIndex ?? postOptions?.captureFrameIndex ?? frameIndex;
+          recordCaptureTap(command, "present.input", presentInputTex, tapFrame);
+        }
         const pass = beginNativeRenderPass(command, 190, {
           label: debug ? "Surface/present debug color" : "Surface/present radiance",
           colorAttachments: [

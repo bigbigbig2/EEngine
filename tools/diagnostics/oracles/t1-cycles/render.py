@@ -183,52 +183,6 @@ class Graph:
                 self.link(v, n.inputs[idx])
         return n.outputs[1]
 
-    def openpbr_coat_tir_color(self, base_rgb, coat_weight):
-        """OpenPBR 1.1 dielectric-slab TIR diffuse darkening (coat IOR = 1.5 -> K0 = 0.59635).
-        Matches EEngine lighting_brdf.ts::openpbr_coat_tir_ratio bit-for-bit:
-        full_tir = (1 - K0) / max(1 - clamp(albedo, 0, 1) * K0, 1e-4);
-        result = base_rgb * mix(1, full_tir, clamp(coat_weight, 0, 1)).
-        Exact identity at albedo = 1.0 (White Furnace) and coat_weight = 0.0."""
-        k0 = 0.59635
-        clamped = self.vop("MAXIMUM", self.vop("MINIMUM", base_rgb, 1.0), 0.0)
-        denom = self.vop("MAXIMUM", self.vop("SUBTRACT", 1.0, self.vop("MULTIPLY", clamped, k0)), 1e-4)
-        full_tir = self.vop("DIVIDE", 1.0 - k0, denom)
-        ratio = self.vmix(coat_weight, 1.0, full_tir)
-        return self.vop("MULTIPLY", base_rgb, ratio)
-
-    def smix(self, fac, a, b):
-        """Scalar lerp(a, b, clamp(fac, 0, 1)) matching WGSL mix(a, b, saturate(fac))."""
-        if isinstance(fac, (int, float)) and isinstance(a, (int, float)) and isinstance(b, (int, float)):
-            t = max(0.0, min(1.0, float(fac)))
-            return float(a) * (1.0 - t) + float(b) * t
-        n = self.node("ShaderNodeMix", data_type="FLOAT", clamp_factor=True)
-        if isinstance(fac, (int, float)):
-            n.inputs[0].default_value = float(fac)
-        else:
-            self.link(fac, n.inputs[0])
-        for idx, v in ((2, a), (3, b)):
-            if isinstance(v, (int, float)):
-                n.inputs[idx].default_value = float(v)
-            else:
-                self.link(v, n.inputs[idx])
-        return n.outputs[0]
-
-    def openpbr_coat_base_roughness(self, rb, rc, coat_weight):
-        """OpenPBR 1.1 coat-induced base roughness broadening: min(1, (rb^4 + 2 * wc * rc^4)^0.25)."""
-        if isinstance(rb, (int, float)) and isinstance(rc, (int, float)) and isinstance(coat_weight, (int, float)):
-            wc = max(0.0, min(1.0, float(coat_weight)))
-            rb_c = max(0.0, float(rb))
-            rc_c = max(0.0, float(rc))
-            return min(1.0, (rb_c ** 4 + 2.0 * wc * (rc_c ** 4)) ** 0.25)
-        wc = self.math("MINIMUM", self.math("MAXIMUM", coat_weight, 0.0), 1.0)
-        rb_c = self.math("MAXIMUM", rb, 0.0)
-        rc_c = self.math("MAXIMUM", rc, 0.0)
-        rb4 = self.math("POWER", rb_c, 4.0)
-        rc4 = self.math("POWER", rc_c, 4.0)
-        sum4 = self.math("MAXIMUM", self.math("ADD", rb4, self.math("MULTIPLY", self.math("MULTIPLY", wc, 2.0), rc4)), 1e-12)
-        broad = self.math("POWER", sum4, 0.25)
-        return self.math("MINIMUM", broad, 1.0)
-
     def sample(self, imgs, slot):
         """Image Texture with the KHR transform. Returns (color socket, alpha socket) or None."""
         if not slot or slot.get("texture") not in imgs:
@@ -303,8 +257,8 @@ def make_material(m, imgs, contact_ao_distance, glass):
         info.update(emission=True, emission_socket=em.inputs["Strength"])
         return mat, info
 
-    # Pre-resolve shared inputs so OpenPBR 1.1 clearcoat TIR darkening can darken ONLY the dielectric
-    # diffuse lobe while preserving metallic F0 reflectance identically on partial metals (e.g. car paint).
+    # Pure native Blender Principled BSDF (M0 independence contract: zero engine-side approximations
+    # or custom clearcoat/IOR/roughness hacks stacked on top of Cycles Principled BSDF).
     orm = g.sample(imgs, maps.get("orm"))
     rough_val = g.math("MULTIPLY", g.channel(orm[0], 1), m["roughness"]) if orm else float(m["roughness"])
     metal_factor = float(m["metallic"])
@@ -404,6 +358,16 @@ def make_material(m, imgs, contact_ao_distance, glass):
                 g.link(cc_nrm, node.inputs["Coat Normal"])
         if glass:
             set_input(node, ["Transmission Weight", "Transmission"], 1.0)
+        elif float(m.get("transmission", 0.0)) > 0.0:
+            set_input(node, ["Transmission Weight", "Transmission"], float(m["transmission"]))
+        if float(m.get("sheenWeight", 0.0)) > 0.0:
+            set_input(node, ["Sheen Weight"], float(m["sheenWeight"]))
+            set_input(node, ["Sheen Roughness"], float(m.get("sheenRoughness", 0.5)))
+            st = m.get("sheenTint", [1, 1, 1])
+            set_input(node, ["Sheen Tint"], (float(st[0]), float(st[1]), float(st[2]), 1.0))
+        if float(m.get("anisotropy", 0.0)) > 0.0:
+            set_input(node, ["Anisotropic"], float(m["anisotropy"]))
+            set_input(node, ["Anisotropic Rotation"], float(m.get("anisotropyRotation", 0.0)))
         if isinstance(alpha_val, float):
             node.inputs["Alpha"].default_value = alpha_val
         else:
@@ -411,47 +375,10 @@ def make_material(m, imgs, contact_ao_distance, glass):
         return node
 
     orig_base = color if color is not None else factor
-    # Apply complete OpenPBR 1.1 dual-interface clearcoat physics (matches EEngine Card E):
-    # 1) Relative dielectric base IOR under coat: eta_s = mix(ior, ior / 1.5, coat_weight) (eliminates +96% double Fresnel).
-    # 2) Coat-induced base roughness broadening: r_b' = min(1, (r_b^4 + 2 * wc * r_c^4)^0.25).
-    # 3) Dielectric-slab TIR diffuse darkening Delta(rho_d, K0 = 0.59635) isolated strictly to dielectric diffuse.
-    pure_metal = (orm is None) and (metal_factor >= 1.0 - 1e-6)
-    pure_dielectric = metal_factor <= 1e-6
-    if cc > 0 and not glass:
-        coated_rough = g.openpbr_coat_base_roughness(rough_val, cc_rough_val, cc_weight_val)
-        coated_ior = g.smix(cc_weight_val, ior_val, ior_val / 1.5)
-        if pure_metal:
-            bsdf = wire_principled(orig_base, 1.0, None, rough_override=coated_rough, ior_override=ior_val)
-            info["bsdf"] = bsdf
-            info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
-            surface_out = bsdf.outputs["BSDF"]
-        else:
-            tir_base = g.openpbr_coat_tir_color(orig_base, cc_weight_val)
-            if pure_dielectric:
-                bsdf = wire_principled(tir_base, 0.0, None, rough_override=coated_rough, ior_override=coated_ior)
-                info["bsdf"] = bsdf
-                info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
-                surface_out = bsdf.outputs["BSDF"]
-            else:
-                em_val_node = g.node("ShaderNodeValue")
-                em_val_node.outputs[0].default_value = 1.0 if has_emission else 0.0
-                diel_bsdf = wire_principled(tir_base, 0.0, em_val_node.outputs[0], rough_override=coated_rough, ior_override=coated_ior)
-                metal_bsdf = wire_principled(orig_base, 1.0, em_val_node.outputs[0], rough_override=coated_rough, ior_override=ior_val)
-                mix_sh = g.node("ShaderNodeMixShader")
-                if isinstance(metal_val, float):
-                    mix_sh.inputs["Fac"].default_value = metal_val
-                else:
-                    g.link(metal_val, mix_sh.inputs["Fac"])
-                g.link(diel_bsdf.outputs["BSDF"], mix_sh.inputs[1])
-                g.link(metal_bsdf.outputs["BSDF"], mix_sh.inputs[2])
-                info["bsdf"] = diel_bsdf
-                info.update(emission=has_emission, emission_socket=em_val_node.outputs[0])
-                surface_out = mix_sh.outputs["Shader"]
-    else:
-        bsdf = wire_principled(orig_base, metal_val, None)
-        info["bsdf"] = bsdf
-        info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
-        surface_out = bsdf.outputs["BSDF"]
+    bsdf = wire_principled(orig_base, metal_val, None)
+    info["bsdf"] = bsdf
+    info.update(emission=has_emission, emission_socket=bsdf.inputs["Emission Strength"])
+    surface_out = bsdf.outputs["BSDF"]
 
     if hasattr(mat, "surface_render_method"):
         mat.surface_render_method = "BLENDED" if mode == 2 else "DITHERED"
@@ -900,6 +827,7 @@ def main():
 
     meta = {
         "protocol": "eengine-t1-cycles-v2",
+        "materialModel": "blender-native-principled-pure",
         "blenderVersion": bpy.app.version_string,
         "device": device,
         "width": width, "height": height,

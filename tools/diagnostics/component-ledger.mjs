@@ -28,7 +28,8 @@ import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
-import { blenderExe, exportSceneForCycles, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, exportSceneForCycles, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { exitCodeFor } from "./verdict.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
@@ -67,6 +68,11 @@ export function parseArgs(argv) {
     frames: 1,
     isolation: "fast-reset", // "fast-reset" | "cold-poses" | "shared-page"
     engineOnly: false,
+    reference: false,
+    samples: null,
+    localSamples: null,
+    seed: 0,
+    seedCount: 1,
     override: [],
     keepRaw: false,
     query: ""
@@ -80,10 +86,18 @@ export function parseArgs(argv) {
     else if (argv[i] === "--cold-poses") o.isolation = "cold-poses";
     else if (argv[i] === "--shared-page") o.isolation = "shared-page";
     else if (argv[i] === "--engine-only") o.engineOnly = true;
+    else if (argv[i] === "--reference") o.reference = true;
+    else if (argv[i] === "--samples") o.samples = Number(argv[++i]);
+    else if (argv[i] === "--local-samples") o.localSamples = Number(argv[++i]);
+    else if (argv[i] === "--seed") o.seed = Number(argv[++i]);
+    else if (argv[i] === "--seed-count") o.seedCount = Number(argv[++i]);
     else if (argv[i] === "--override") o.override = argv[++i].split(",");
     else if (argv[i] === "--keep-raw") o.keepRaw = true;
     else if (argv[i] === "--query") o.query = argv[++i];
     else throw new Error(`unknown option ${argv[i]}`);
+  }
+  if (!Number.isSafeInteger(o.seedCount) || o.seedCount < 1 || o.seedCount > 32) {
+    throw new Error("--seed-count needs an integer in [1, 32]");
   }
   if (!(o.poseSettle > DRIFT_GAP)) throw new Error(`--pose-settle must exceed ${DRIFT_GAP}`);
   return o;
@@ -178,11 +192,26 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   let attributed = null, base = null;
   for (let f = 0; f < args.frames; f++) {
     if (f > 0) await adapter.step(session, 1);
-    // Split readback into 3 bounded batches so base64 payloads never stall the CDP pipe at 1080p.
+    // Split readback into bounded batches so base64 payloads never stall the CDP pipe at 1080p.
+    // M0: capture real independent RGB writers `term_local_spec`, `term_ambient_fill`, `term_media`, `term_transmission`.
     const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch)];
     const ch = await captureChannels(session, names, { float32: false });
-    Object.assign(ch, await captureChannels(session, ["term_sun_diff", "term_sun_spec", "term_local_diff", "sssr_raw"], { float32: false }));
-    Object.assign(ch, await captureChannels(session, ["term_env_diff", "term_gi_diff", "term_env_spec", "term_gi_spec"], { float32: false }));
+    Object.assign(
+      ch,
+      await captureChannels(
+        session,
+        ["term_sun_diff", "term_sun_spec", "term_local_diff", "term_local_spec", "term_ambient_fill", "sssr_raw"],
+        { float32: false }
+      )
+    );
+    Object.assign(
+      ch,
+      await captureChannels(
+        session,
+        ["term_env_diff", "term_gi_diff", "term_env_spec", "term_gi_spec", "term_media", "term_transmission"],
+        { float32: false }
+      )
+    );
     if (f === 0) {
       Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "gi_sky_vis", "albedo", "roughness_metallic", "ao"], { float32: false }));
       names.push("depth_linear", "albedo");
@@ -232,6 +261,10 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     addRgb("display", ch.linear_hdr);
     for (const [key, name] of TERMS) addRgb(key, ch[name]);
     addRgb("localDiff", ch.term_local_diff);
+    addRgb("localSpec", ch.term_local_spec);
+    addRgb("ambientFill", ch.term_ambient_fill);
+    addRgb("media", ch.term_media);
+    addRgb("trans", ch.term_transmission);
     addRgb("sssrRaw", ch.sssr_raw);
     addRgb("sunDiff", ch.term_sun_diff);
     addRgb("sunSpec", ch.term_sun_spec);
@@ -256,7 +289,10 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   const sunDiff = sums.sunDiff ? meanLum(sums.sunDiff, 3, attributed) : (scalarSums.sunDiffLum ? meanLum(scalarSums.sunDiffLum, 1, attributed) : null);
   const sunSpec = sums.sunSpec ? meanLum(sums.sunSpec, 3, attributed) : (sunDiff !== null ? Math.max(0, terms.sun - sunDiff) : null);
   const localDiff = sums.localDiff ? meanLum(sums.localDiff, 3, attributed) : null;
-  const localSpec = localDiff !== null ? Math.max(0, terms.local - localDiff) : null;
+  const localSpec = sums.localSpec ? meanLum(sums.localSpec, 3, attributed) : (localDiff !== null ? Math.max(0, terms.local - localDiff) : null);
+  const ambientFill = sums.ambientFill ? meanLum(sums.ambientFill, 3, attributed) : null;
+  const media = sums.media ? meanLum(sums.media, 3, attributed) : null;
+  const trans = sums.trans ? meanLum(sums.trans, 3, attributed) : null;
   const envDiff = sums.envDiff ? meanLum(sums.envDiff, 3, attributed) : null;
   const giDiff = sums.giDiff ? meanLum(sums.giDiff, 3, attributed) : null;
   const envSpec = sums.envSpec ? meanLum(sums.envSpec, 3, attributed) : null;
@@ -376,20 +412,93 @@ async function main() {
       log("done", { out: outRoot, engineOnly: true, ...(args.keepRaw ? { raw: "kept" } : { rawPruned: pruneRaw(outRoot) }) });
       return;
     }
+    const t1BaseOpts = {
+      ...(args.reference ? T1_JUDGE : T1_DEFAULTS),
+      ...(args.samples !== null ? { samples: args.samples } : {}),
+      seed: args.seed
+    };
+    const localSamples = args.localSamples ?? (args.reference ? 256 : 64);
+    let failedPoses = 0;
     for (const c of captured) {
-      const t1Run = renderT1({ repoRoot: REPO_ROOT, desc: c.exported.desc, geom: c.exported.geom, textures: c.exported.textures, environmentMap: c.environmentMap, camera: c.camera, width: c.width, height: c.height, options: {} });
-      if (t1Run.status !== "VALID") { log("pose-failed", { id: c.id, reason: t1Run.reason }); continue; }
-      if (!existsSync(join(t1Run.dir, "components", "local.meta.json"))) {
-        const calibration = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");
-        const r = spawnSync(blenderExe(REPO_ROOT), [
-          "-b", "--factory-startup", "--python-exit-code", "1",
-          "--python", resolve(REPO_ROOT, "tools/diagnostics/oracles/t1-cycles/render_components.py"), "--",
-          "--t1", t1Run.dir, ...(existsSync(calibration) ? ["--calibration", calibration] : [])
-        ], { encoding: "utf8", timeout: 15 * 60_000, maxBuffer: 64 * 1024 * 1024 });
-        if (r.status !== 0) { log("pose-failed", { id: c.id, reason: `local stage: ${(r.stdout + r.stderr).split(/\r?\n/).slice(-8).join(" | ")}` }); continue; }
+      const runs = [];
+      let failReason = null;
+      for (let k = 0; k < args.seedCount; k++) {
+        const t1Run = renderT1({
+          repoRoot: REPO_ROOT,
+          desc: c.exported.desc,
+          geom: c.exported.geom,
+          textures: c.exported.textures,
+          environmentMap: c.environmentMap,
+          camera: c.camera,
+          width: c.width,
+          height: c.height,
+          options: { ...t1BaseOpts, seed: args.seed + k, ...(k > 0 ? { skipSunRender: true } : {}) }
+        });
+        if (t1Run.status !== "VALID") {
+          failReason = t1Run.reason;
+          break;
+        }
+        runs.push(t1Run);
       }
-      writeFileSync(join(c.dir, "pose.json"), JSON.stringify({ id: c.id, width: c.width, height: c.height, t1: t1Run.dir, t1Cached: t1Run.cached }, null, 2));
-      log("cycles", { id: c.id, cached: t1Run.cached, dir: t1Run.dir });
+      if (failReason || runs.length !== args.seedCount) {
+        failedPoses++;
+        log("pose-failed", { id: c.id, reason: failReason ?? "missing T1 run" });
+        continue;
+      }
+      const primaryRun = runs[0];
+      const localMetaPath = join(primaryRun.dir, "components", "local.meta.json");
+      let needLocal = !existsSync(localMetaPath);
+      if (!needLocal) {
+        try {
+          const lm = JSON.parse(readFileSync(localMetaPath, "utf8"));
+          if ((lm.samples ?? 0) < localSamples || Boolean(lm.judge) !== Boolean(args.reference)) {
+            needLocal = true;
+          }
+        } catch {
+          needLocal = true;
+        }
+      }
+      if (needLocal) {
+        const calibration = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");
+        const r = spawnSync(
+          blenderExe(REPO_ROOT),
+          [
+            "-b", "--factory-startup", "--python-exit-code", "1",
+            "--python", resolve(REPO_ROOT, "tools/diagnostics/oracles/t1-cycles/render_components.py"), "--",
+            "--t1", primaryRun.dir,
+            "--samples", String(localSamples),
+            ...(args.reference ? ["--judge"] : []),
+            ...(existsSync(calibration) ? ["--calibration", calibration] : [])
+          ],
+          { encoding: "utf8", timeout: 15 * 60_000, maxBuffer: 64 * 1024 * 1024 }
+        );
+        if (r.status !== 0) {
+          failedPoses++;
+          log("pose-failed", { id: c.id, reason: `local stage: ${(r.stdout + r.stderr).split(/\r?\n/).slice(-8).join(" | ")}` });
+          continue;
+        }
+      }
+      const ensembleInfo = args.seedCount > 1 ? { dirs: runs.map((x) => x.dir), seeds: runs.map((x) => x.seed), seedCount: args.seedCount } : null;
+      writeFileSync(
+        join(c.dir, "pose.json"),
+        JSON.stringify(
+          {
+            id: c.id,
+            width: c.width,
+            height: c.height,
+            t1: primaryRun.dir,
+            t1Cached: runs.every((x) => x.cached),
+            tier: args.reference ? "judge" : "iterate",
+            ...(ensembleInfo ? { t1Ensemble: ensembleInfo } : {})
+          },
+          null,
+          2
+        )
+      );
+      log("cycles", { id: c.id, cached: runs.every((x) => x.cached), tier: args.reference ? "judge" : "iterate", seedCount: args.seedCount, dir: primaryRun.dir });
+    }
+    if (failedPoses > 0) {
+      process.exitCode = exitCodeFor("INVALID");
     }
   } finally {
     lock.release();

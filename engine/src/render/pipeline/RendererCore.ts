@@ -4,6 +4,7 @@ import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { abortCaptureTaps, commitCaptureTaps } from "../../devtools/CaptureTaps.js";
 import {
   notifyAgentBridgeFrame,
   shouldAutoAttachAgentBridge
@@ -5024,6 +5025,7 @@ export class Renderer {
       }
       activeHzb?.invalidate("explicit");
       state.nativeTaa.abort();
+      abortCaptureTaps(["present.input"]);
       state.seed.abort();
       state.surface.abort();
       if (localLightWork !== null) {
@@ -6076,6 +6078,7 @@ export class Renderer {
         displayToneMapping: effectiveToneMapping,
         postProcess: effectivePostProcess,
         postProcessFrameIndex: Math.max(0, sampleIndex - state.samplePhaseBase),
+        presentCaptureFrameIndex: sampleIndex,
         postProcessActualFps: this._lastPostProcessFps,
         displayExposure: this.presentationExposure,
         lightingEnvironmentRevision:
@@ -6420,6 +6423,7 @@ export class Renderer {
           state.nativeTaa.releaseHistory();
         }
         state.temporalPolicy = temporalPolicy;
+        commitCaptureTaps(["present.input"]);
         state.surface.commit(command.gpuDone);
         if (!runtime.nativeMaterials!.hasTransparency || runtime.transparentInstanceCount === 0) {
           state.transparency.releaseFrameResources(command.gpuDone);

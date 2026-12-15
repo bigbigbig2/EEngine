@@ -11,6 +11,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { REPO_ROOT } from "./browser/session.mjs";
+import { combineT1SeedEnsemble } from "./oracles/t1-cycles/index.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
 
 export function seedNoise(a, b) {
@@ -37,14 +38,14 @@ export function seedNoise(a, b) {
   return { validPixels: valid, relMad, lumRatio: leftLum > 0 ? +(rightLum / leftLum).toFixed(5) : null };
 }
 
-function referenceIdentity(cycles) {
-  const dir = resolve(cycles.dir);
+function singleIdentity(dirPath, expectedSeed = null) {
+  const dir = resolve(dirPath);
   const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
   const { camera } = JSON.parse(readFileSync(join(dir, "scene.json"), "utf8"));
   if (!camera?.viewMatrix || !camera.projectionMatrix || camera.width !== meta.width || camera.height !== meta.height) {
     throw new Error("missing camera or mismatched image dimensions");
   }
-  if (!Number.isSafeInteger(meta.seed) || meta.seed < 0 || (cycles.options?.seed ?? meta.seed) !== meta.seed) {
+  if (!Number.isSafeInteger(meta.seed) || meta.seed < 0 || (expectedSeed !== null && expectedSeed !== meta.seed)) {
     throw new Error("missing or inconsistent seed");
   }
   if (meta.settings && meta.settings.seed !== meta.seed) throw new Error("Blender seed readback mismatch");
@@ -53,7 +54,36 @@ function referenceIdentity(cycles) {
   return { dir, seed, plane: planes.main.combined, outputs, identity: { sceneHash: basename(dirname(dir)), camera, config } };
 }
 
-function readCombined({ dir, plane, outputs, identity }) {
+function referenceIdentity(cycles) {
+  const ens = cycles?.seedEnsemble;
+  if (ens && Array.isArray(ens.dirs) && ens.dirs.length >= 2) {
+    const members = ens.dirs.map((d, idx) => singleIdentity(d, Array.isArray(ens.seeds) ? ens.seeds[idx] ?? null : null));
+    const base = members[0].identity;
+    for (let i = 1; i < members.length; i++) {
+      if (!isDeepStrictEqual(members[i].identity, base)) {
+        throw new Error("ensemble member identity differs beyond seed");
+      }
+    }
+    return {
+      isEnsemble: true,
+      dirs: members.map((m) => m.dir),
+      seeds: members.map((m) => m.seed),
+      identity: { ...base, seedCount: members.length }
+    };
+  }
+  const single = singleIdentity(cycles.dir, cycles.options?.seed ?? null);
+  return { isEnsemble: false, ...single, dirs: [single.dir], seeds: [single.seed], identity: { ...single.identity, seedCount: 1 } };
+}
+
+function readCombined(ref) {
+  if (ref.isEnsemble) {
+    const ens = combineT1SeedEnsemble(ref.dirs, { planes: ["main.combined"], hash: true });
+    if (ens.status !== "VALID" || !ens.main?.combined) {
+      throw new Error(`invalid ensemble combined plane: ${ens.reason ?? "missing"}`);
+    }
+    return ens.main.combined;
+  }
+  const { dir, plane, outputs, identity } = ref;
   const record = outputs?.[plane.file];
   const { width, height } = identity.camera;
   const bytes = readFileSync(join(dir, plane.file));
@@ -68,13 +98,27 @@ export function compareSeedPair(first, second) {
   try {
     const left = referenceIdentity(first);
     const right = referenceIdentity(second);
-    if (left.dir === right.dir || left.seed === right.seed) throw new Error("not independent: same seed or cache");
+    const leftDirs = new Set(left.dirs);
+    const leftSeeds = new Set(left.seeds);
+    if (right.dirs.some((d) => leftDirs.has(d)) || right.seeds.some((s) => leftSeeds.has(s))) {
+      throw new Error("not independent: same seed or cache");
+    }
     if (!isDeepStrictEqual(left.identity, right.identity)) throw new Error("scene, camera or reference settings differ beyond seed");
     const result = seedNoise(readCombined(left), readCombined(right));
     if (!result.validPixels) throw new Error("empty finite pixel intersection");
     const meta = left.identity.config;
-    return { status: "PASS", seeds: [left.seed, right.seed], samples: meta.samples, denoise: meta.denoise,
-      blender: meta.blenderVersion, tier: meta.tier ?? "legacy", ...result, dirs: [left.dir, right.dir] };
+    return {
+      status: "PASS",
+      seeds: left.isEnsemble || right.isEnsemble ? [left.seeds, right.seeds] : [left.seeds[0], right.seeds[0]],
+      seedCount: left.identity.seedCount,
+      samples: meta.samples,
+      effectiveSamples: meta.samples * left.identity.seedCount,
+      denoise: meta.denoise,
+      blender: meta.blenderVersion,
+      tier: meta.tier ?? "legacy",
+      ...result,
+      dirs: left.isEnsemble || right.isEnsemble ? [left.dirs, right.dirs] : [left.dirs[0], right.dirs[0]]
+    };
   } catch (error) {
     return { status: "INVALID", reason: error.message };
   }
