@@ -3398,6 +3398,7 @@ function compileSceneGraph(
           reactiveMask: inlineTemporalClassify ? null : (finalTemporal?.output ?? temporalMask!),
           transparencyMask: finalTemporal?.transparency ?? null,
           transparentReceiver: oit?.receiver,
+          reflectionState: reflectionsActive && reflectionState >= 0 ? reflectionState : undefined,
           preExposure: reconstructionExposure,
           priorExposure: reconstructionPriorExposure,
           width: result.frame.domain.width,
@@ -3486,10 +3487,11 @@ function compileSceneGraph(
             opaqueHdr,
             separateHdr: targetTex,
             outputHdr: texture(postTranslucencyHdrId),
-            jitterUv: [
-              jitter[0] / Math.max(1, request.internalWidth),
-              jitter[1] / Math.max(1, request.internalHeight)
-            ]
+            jitterPx: jitter,
+            preExposure: resources.get(reconstructionExposure) as GPUBuffer,
+            priorExposure: resources.get(reconstructionPriorExposure) as GPUBuffer,
+            unjitteredViewProj: frame.unjitteredViewProj,
+            resetHistory: temporalPolicy === "bypass" || frame.restirReset === true
           });
           const liveTransTerms = owners.environmentResolve.liveTransmissionTermsBuffer;
           if (lightingTermsCaptureArmed() && liveTransTerms !== null) {
@@ -3543,6 +3545,8 @@ function compileSceneGraph(
       result.frame.frameGeometry,
       vertexPayload,
       gpuPreviousExposure,
+      reconstructionExposure,
+      reconstructionPriorExposure,
       lightRecords,
       clusters?.parameters,
       clusters?.lookup,

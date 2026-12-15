@@ -152,12 +152,23 @@
     },
     {
       "event": "resolution-switch",
-      "uses": [],
-      "truth": "none",
+      "uses": [
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "cornell",
+          "tool": "tools/diagnostics/video-parity.mjs"
+        },
+        {
+          "case": "pg-seed-gi-lab",
+          "pose": "specular",
+          "tool": "tools/diagnostics/video-parity.mjs"
+        }
+      ],
+      "truth": "T2",
       "need": "T2",
       "owner": "I",
-      "status": "UNCOVERED",
-      "gap": "no case"
+      "status": "PASS",
+      "evidence": "Card I/TSR-b (RTX 2060 SUPER, .local/diagnostics/video-res-switch): 12f 60 FPS continuous spline (cornell->specular, dynamics=all, domain=taa-output) switching renderScale 1.0 -> 0.67 -> 1.0 mid-sequence against 32-spp T2 Native 1.0x reference; 0 GPU errors/0 stale frames, videoJod=7.596, staticSampleJodMean=7.925, flipMean=0.1673, sharpnessMedian=0.9815 (p10=0.9642)."
     },
     {
       "event": "light-toggle",

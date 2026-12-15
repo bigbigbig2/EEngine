@@ -42,6 +42,8 @@ export interface NativeTaaFrameInput {
   readonly hasTransparencyMask?: boolean;
   /** Explicit previous-depth availability for R10 disocclusion (defaults to `true` when omitted for legacy callers). */
   readonly hasPreviousDepth?: boolean;
+  /** True when HybridReflectionsRuntime publishes half-res R9/R4 virtual motion + reactivity. */
+  readonly hasReflectionVirtualMotion?: boolean;
   readonly historyReadIndex?: 0 | 1;
 }
 
@@ -60,6 +62,8 @@ export interface NativeTaaGraphInput {
   readonly reactiveMask?: ResourceId | null;
   readonly transparencyMask?: ResourceId | null;
   readonly transparentReceiver?: ResourceId;
+  /** Optional HybridReflectionsRuntime FrameGraph state dependency providing R9/R4 virtualMotion after Refl executes (0 B when off). */
+  readonly reflectionState?: ResourceId;
   readonly preExposure: ResourceId;
   readonly priorExposure: ResourceId;
   readonly width: number;
@@ -131,7 +135,7 @@ struct NativeTaaUniforms {
   frame_ring_slot: u32,         // frameIndex % 8u for 8-frame f16 block memory ring
   has_previous_depth: u32,      // 1u when valid previousDepth is bound
   previous_jitter_offset: vec2f, // previous frame raster pixel jitter offset for raw luma matching
-  pad0: u32,
+  has_reflection_vmotion: u32,   // 1u when HybridReflectionsRuntime R9/R4 virtual motion texture is bound
   pad1: u32,
 }
 
@@ -421,6 +425,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(15) var<storage, read> instance_revs: array<vec4u>;
 @group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(17) var previous_depth: texture_depth_2d;
+@group(0) @binding(18) var reflection_virtual_motion: texture_2d<f32>;
 
 ${temporalMotionHelperWgsl({
   view: "seed_view",
@@ -609,7 +614,8 @@ fn main(
       foliage_bernoulli = clamp(4.0 * coverage * (1.0 - coverage), 0.0, 1.0);
     }
 
-    let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
+    let unjittered_motion_geom = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
+    var unjittered_motion = unjittered_motion_geom;
     let center_unjittered_motion = select(vec2f(0.0), center_motion - params.jitter_delta_uv, center_motion_valid);
     motion_speed_px = length(unjittered_motion * vec2f(params.resolution));
     var id_disocclusion = 0.0;
@@ -701,8 +707,25 @@ fn main(
         }
       }
     }
+    // Card I/TSR-b: Wire HybridReflectionsRuntime R9 curved virtual motion + R4 variance reactivity (0 B when off).
+    if (params.has_reflection_vmotion != 0u && center_depth > 1e-6 && !oit_overlay) {
+      let vm = textureSampleLevel(reflection_virtual_motion, linear_clamp, uv, 0.0);
+      let vm_w_dom = clamp(vm.z, 0.0, 1.0);
+      let vm_r4 = clamp(vm.w, 0.0, 1.0);
+      reactive = max(reactive, vm_r4 * 0.65);
+      if (vm_w_dom > 0.30) {
+        let v_virt_unjit = vm.xy - params.jitter_delta_uv;
+        let v_diff_px = length((v_virt_unjit - unjittered_motion) * vec2f(params.resolution));
+        let virt_blend = smoothstep(0.30, 0.72, vm_w_dom) * smoothstep(0.25, 1.0, v_diff_px);
+        let cand_uv = uv - v_virt_unjit;
+        if (virt_blend > 0.0 && inside_unit_uv(cand_uv)) {
+          unjittered_motion = mix(unjittered_motion, v_virt_unjit, virt_blend);
+          motion_speed_px = length(unjittered_motion * vec2f(params.resolution));
+        }
+      }
+    }
     history_uv = uv - unjittered_motion;
-    let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.resolution));
+    let motion_div_px = length((unjittered_motion_geom - center_unjittered_motion) * vec2f(params.resolution));
     let motion_divergence = smoothstep(4.0, 24.0, motion_div_px) * 0.45;
     raw_react = max(reactive, transparency);
     disocclusion = clamp(max(id_disocclusion, motion_divergence), 0.0, 1.0);
@@ -844,6 +867,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(18) var next_luma_history_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(19) var curr_raw_luma_out: texture_storage_2d<r16float, write>;
 @group(0) @binding(20) var prev_convergence: texture_2d<f32>;
+@group(0) @binding(21) var reflection_virtual_motion: texture_2d<f32>;
 
 ${temporalMotionHelperWgsl({
   view: "seed_view",
@@ -1125,8 +1149,9 @@ fn main(
   let raw_unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
   let raw_speed_px = length(raw_unjittered_motion * vec2f(params.output_resolution));
   // Snap sub-0.005 px f16 temporal_seed quantization residuals to exact 0.0 so static pixels hit 1-tap history.
-  let unjittered_motion = select(raw_unjittered_motion, vec2f(0.0), raw_speed_px < 5e-3);
-  let motion_speed_px = select(raw_speed_px, 0.0, raw_speed_px < 5e-3);
+  let geom_unjittered_motion = select(raw_unjittered_motion, vec2f(0.0), raw_speed_px < 5e-3);
+  var unjittered_motion = geom_unjittered_motion;
+  var motion_speed_px = select(raw_speed_px, 0.0, raw_speed_px < 5e-3);
   var disocclusion = 0.0;
 
   if (params.inline_classify != 0u) {
@@ -1222,10 +1247,28 @@ fn main(
     }
   }
 
+  // Card I/TSR-b: Wire HybridReflectionsRuntime R9 curved virtual motion + R4 variance reactivity (0 B when off).
+  if (params.has_reflection_vmotion != 0u && center_depth > 1e-6 && !oit_overlay) {
+    let vm = textureSampleLevel(reflection_virtual_motion, linear_clamp, uv, 0.0);
+    let vm_w_dom = clamp(vm.z, 0.0, 1.0);
+    let vm_r4 = clamp(vm.w, 0.0, 1.0);
+    reactive = max(reactive, vm_r4 * 0.65);
+    if (vm_w_dom > 0.30) {
+      let v_virt_unjit = vm.xy - params.jitter_delta_uv;
+      let v_diff_px = length((v_virt_unjit - unjittered_motion) * vec2f(params.output_resolution));
+      let virt_blend = smoothstep(0.30, 0.72, vm_w_dom) * smoothstep(0.25, 1.0, v_diff_px);
+      let cand_uv = uv - v_virt_unjit;
+      if (virt_blend > 0.0 && inside_unit_uv(cand_uv)) {
+        unjittered_motion = mix(unjittered_motion, v_virt_unjit, virt_blend);
+        motion_speed_px = length(unjittered_motion * vec2f(params.output_resolution));
+      }
+    }
+  }
+
   // Keep disocclusion strictly geometric; fold hard_invalid (slot reuse / invalid motion) into
   // total_disocc in jittered mask space (exact Fsr3PrepareReactivityPass.ts:196 contract) instead of
   // sentinel velocity in unjittered dilated_velocity (which caused border bleed on static replacement edges).
-  let motion_div_px = length((unjittered_motion - center_unjittered_motion) * vec2f(params.output_resolution));
+  let motion_div_px = length((geom_unjittered_motion - center_unjittered_motion) * vec2f(params.output_resolution));
   let motion_divergence = smoothstep(4.0, 16.0, motion_div_px);
   let total_disocc = select(clamp(disocclusion, 0.0, 1.0), 1.0, hard_invalid);
   let sky_sun_reactive = select(0.0, smoothstep(8.0, 40.0, center_luma) * 0.85, center_depth <= 1e-6);
@@ -2035,7 +2078,8 @@ export class NativeTaaRuntime {
           },
           { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
           { binding: 16, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 17, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } }
+          { binding: 17, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+          { binding: 18, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } }
         ]
       });
     this.pipeline =
@@ -2104,7 +2148,8 @@ export class NativeTaaRuntime {
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "r16float", access: "write-only" }
           },
-          { binding: 20, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } }
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 21, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } }
         ]
       });
     this.tsrPreparePipeline =
@@ -2568,7 +2613,7 @@ export class NativeTaaRuntime {
     this.uniformU32[27] = historyValid && (frame.hasPreviousDepth ?? true) ? 1 : 0;
     this.uniformF32[28] = previousJitter[0];
     this.uniformF32[29] = previousJitter[1];
-    this.uniformU32[30] = 0;
+    this.uniformU32[30] = frame.hasReflectionVirtualMotion ? 1 : 0;
     this.uniformU32[31] = 0;
 
     command.writeBuffer(this.uniforms, 0, this.uniformScratch, 0, NATIVE_TAA_UNIFORM_BYTES);
@@ -2709,6 +2754,21 @@ export class NativeTaaRuntime {
     const hasTransparency =
       input.transparencyMask !== undefined && input.transparencyMask !== null;
     const hasPreviousDepth = input.previousDepth !== undefined && input.previousDepth !== null;
+    const hasReflectionState = input.reflectionState !== undefined;
+    const resolveReflectionVirtualMotionView = (
+      resources: { get(id: ResourceId): unknown },
+      runtime: NativeTaaRuntime
+    ): GPUTextureView => {
+      if (!hasReflectionState) {
+        return runtime.dummyFloatView;
+      }
+      const owner = resources.get(input.reflectionState!) as {
+        readonly frame?: { readonly resolved?: { readonly virtualMotion?: GPUTexture } };
+        readonly lastProducts?: { readonly virtualMotion?: GPUTexture } | null;
+      } | null;
+      const tex = owner?.lastProducts?.virtualMotion ?? owner?.frame?.resolved?.virtualMotion ?? null;
+      return tex !== null ? resolveTextureView(tex) : runtime.dummyFloatView;
+    };
 
     let identityId = input.identity;
     let previousIdentityId = input.previousIdentity;
@@ -2843,7 +2903,8 @@ export class NativeTaaRuntime {
                       : runtime.dummySourceInstancesBuffer
                 }
               },
-              { binding: 17, resource: prevDepthView }
+              { binding: 17, resource: prevDepthView },
+              { binding: 18, resource: resolveReflectionVirtualMotionView(resources, runtime) }
             ]
           });
           const compute = beginNativeComputePass(command, 304, {
@@ -2912,6 +2973,9 @@ export class NativeTaaRuntime {
       }
       if (hasTransparency) {
         pass.read(input.transparencyMask!);
+      }
+      if (hasReflectionState) {
+        pass.read(input.reflectionState!);
       }
       writtenHistory = pass.write(currentHistory);
       return writtenHistory;
@@ -3058,7 +3122,8 @@ export class NativeTaaRuntime {
             { binding: 17, resource: resolveTextureView(resources.get(tsrMetaId)) },
             { binding: 18, resource: resolveTextureView(resources.get(writtenLumaHistory)) },
             { binding: 19, resource: resolveTextureView(resources.get(writtenRawLuma)) },
-            { binding: 20, resource: resolveTextureView(resources.get(prevConvergence)) }
+            { binding: 20, resource: resolveTextureView(resources.get(prevConvergence)) },
+            { binding: 21, resource: resolveReflectionVirtualMotionView(resources, runtime) }
           ]
         });
         const compute = beginNativeComputePass(command, 360, {
@@ -3118,6 +3183,9 @@ export class NativeTaaRuntime {
     }
     if (hasTransparency) {
       preparePass.read(input.transparencyMask!);
+    }
+    if (hasReflectionState) {
+      preparePass.read(input.reflectionState!);
     }
     dilatedVelocityId = preparePass.create("Temporal/NativeTSR dilated velocity", {
       kind: "transient_texture",

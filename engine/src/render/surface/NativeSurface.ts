@@ -343,6 +343,17 @@ export class NativeSurface {
   private dummyClosurePool: GPUBuffer | null = null;
   private dummyClosureCtrl: GPUBuffer | null = null;
   private closureCompactIndirect: GPUBuffer | null = null;
+  private closureWatermarkReadback: GPUBuffer | null = null;
+  private closureWatermarkState: "idle" | "copied" | "mapping" = "idle";
+  private closureWatermarkTarget: {
+    readonly width: number;
+    readonly height: number;
+    readonly slab1Cap: number;
+    readonly slab2Cap: number;
+    readonly hasSlab2: boolean;
+  } | null = null;
+  private closureSlab1MinRatio = 0;
+  private closureSlab2MinRatio = 0;
   private closureCompactPipeline: { readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout } | null =
     null;
   private closureCompactPromise:
@@ -456,7 +467,14 @@ export class NativeSurface {
       format: OPAQUE_DEFERRED_RT2_FORMAT,
       usage: mrtUsage
     });
-    const plan = planSparseTileClosurePool(width, height, hasExtended, hasSlab2);
+    const plan = planSparseTileClosurePool(
+      width,
+      height,
+      hasExtended,
+      hasSlab2,
+      this.closureSlab1MinRatio,
+      this.closureSlab2MinRatio
+    );
     let closurePool: GPUBuffer | null = null;
     let closureCtrl: GPUBuffer | null = null;
     if (plan.enabled) {
@@ -561,16 +579,28 @@ export class NativeSurface {
     lastFrameIndex: number;
   } {
     const effSlab2 = hasExtended && hasSlab2;
+    const pixels = width * height;
+    const minSlab1 = hasExtended ? Math.min(pixels, Math.max(16384, Math.ceil(pixels * this.closureSlab1MinRatio))) : 0;
+    const minSlab2 = effSlab2 ? Math.min(pixels, Math.max(16384, Math.ceil(pixels * this.closureSlab2MinRatio))) : 0;
     if (
       this.ownedDeferredGbuf !== null &&
       this.ownedDeferredGbuf.width === width &&
       this.ownedDeferredGbuf.height === height &&
       this.ownedDeferredGbuf.hasExtended === hasExtended &&
-      this.ownedDeferredGbuf.hasSlab2 === effSlab2
+      this.ownedDeferredGbuf.hasSlab2 === effSlab2 &&
+      this.ownedDeferredGbuf.gbuf.closurePoolPlan.slab1Cap >= minSlab1 &&
+      this.ownedDeferredGbuf.gbuf.closurePoolPlan.slab2Cap >= minSlab2
     ) {
       return this.ownedDeferredGbuf;
     }
+    const dimChanged =
+      this.ownedDeferredGbuf !== null &&
+      (this.ownedDeferredGbuf.width !== width || this.ownedDeferredGbuf.height !== height);
     this.retireOwnedDeferredGbuf();
+    if (dimChanged || !hasExtended) {
+      this.closureSlab1MinRatio = 0;
+      this.closureSlab2MinRatio = 0;
+    }
     const gbuf = this.allocateDeferredGbufSet(width, height, hasExtended, effSlab2);
     this.ownedDeferredGbuf = { width, height, hasExtended, hasSlab2: effSlab2, gbuf, lastFrameIndex: -1 };
     return this.ownedDeferredGbuf;
@@ -2630,6 +2660,28 @@ export class NativeSurface {
       }
       // Mirror live atomic cursors [0..3] into closurePool meta words [10..13] for single-buffer audit/readback.
       encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 0, state.deferredGbuf.closurePool, 40, 16);
+      const cPlan = state.deferredGbuf.closurePoolPlan;
+      const cPixels = state.deferredGbuf.rt0.width * state.deferredGbuf.rt0.height;
+      const canOverflow =
+        cPlan.slab1Cap < cPixels || (cPlan.slab2Cap > 0 && cPlan.slab2Cap < cPixels);
+      if (canOverflow && this.closureWatermarkState === "idle") {
+        if (this.closureWatermarkReadback === null) {
+          this.closureWatermarkReadback = this.device.createBuffer({
+            label: "NativeSurface/ClosureWatermarkReadback",
+            size: 16,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+          });
+        }
+        encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 0, this.closureWatermarkReadback, 0, 16);
+        this.closureWatermarkState = "copied";
+        this.closureWatermarkTarget = {
+          width: state.deferredGbuf.rt0.width,
+          height: state.deferredGbuf.rt0.height,
+          slab1Cap: cPlan.slab1Cap,
+          slab2Cap: cPlan.slab2Cap,
+          hasSlab2: cPlan.slab2Cap > 0
+        };
+      }
     }
     this.gbufferEncoded = true;
     if (state.deferredProfile === undefined) {
@@ -2805,6 +2857,45 @@ export class NativeSurface {
       this.retire(previous);
     }
     this.lastCompletion = completion;
+    if (this.closureWatermarkState === "copied" && this.closureWatermarkReadback !== null) {
+      const rb = this.closureWatermarkReadback;
+      const target = this.closureWatermarkTarget;
+      this.closureWatermarkState = "mapping";
+      void completion
+        .then(() => {
+          if (this.destroyed || this.closureWatermarkReadback !== rb) {
+            return;
+          }
+          return rb.mapAsync(GPUMapMode.READ).then(() => {
+            try {
+              if (!this.destroyed && target !== null && rb.mapState === "mapped") {
+                const words = new Uint32Array(rb.getMappedRange(0, 16));
+                const s1 = words[0] ?? 0;
+                const s2 = words[1] ?? 0;
+                const px = Math.max(1, target.width * target.height);
+                if (s1 > target.slab1Cap) {
+                  this.closureSlab1MinRatio = Math.min(1.0, Math.ceil((s1 / px) * 1.15 * 16) / 16);
+                }
+                if (target.hasSlab2 && s2 > target.slab2Cap) {
+                  this.closureSlab2MinRatio = Math.min(1.0, Math.ceil((s2 / px) * 1.15 * 16) / 16);
+                }
+              }
+            } finally {
+              if (rb.mapState === "mapped") {
+                rb.unmap();
+              }
+              if (this.closureWatermarkReadback === rb) {
+                this.closureWatermarkState = "idle";
+              }
+            }
+          });
+        })
+        .catch(() => {
+          if (this.closureWatermarkReadback === rb) {
+            this.closureWatermarkState = "idle";
+          }
+        });
+    }
     this.preparedState = null;
     this.prepared = false;
     this.encoded = false;
@@ -2836,6 +2927,10 @@ export class NativeSurface {
     this.prepared = false;
     this.encoded = false;
     this.gbufferEncoded = false;
+    if (this.closureWatermarkState === "copied") {
+      this.closureWatermarkState = "idle";
+      this.closureWatermarkTarget = null;
+    }
   }
 
   invalidate(): void {
@@ -2855,6 +2950,14 @@ export class NativeSurface {
     this.deferredLighting.releaseFrameResources();
     this.tiles.releaseFrameResources();
     this.retireOwnedDeferredGbuf();
+    if (this.closureWatermarkReadback !== null) {
+      this.closureWatermarkReadback.destroy();
+      this.closureWatermarkReadback = null;
+      this.closureWatermarkState = "idle";
+      this.closureWatermarkTarget = null;
+    }
+    this.closureSlab1MinRatio = 0;
+    this.closureSlab2MinRatio = 0;
     this.scheme2bClearedFrameIndex = -1;
     this.currentMicroDispatch = undefined;
     for (const state of this.roleStates.splice(0)) {
@@ -2997,6 +3100,12 @@ export class NativeSurface {
       if (this.ownedDeferredGbuf !== null) {
         this.releaseDeferredGbufSet(this.ownedDeferredGbuf.gbuf);
         this.ownedDeferredGbuf = null;
+      }
+      if (this.closureWatermarkReadback !== null) {
+        this.closureWatermarkReadback.destroy();
+        this.closureWatermarkReadback = null;
+        this.closureWatermarkState = "idle";
+        this.closureWatermarkTarget = null;
       }
       this.scheme2bClearedFrameIndex = -1;
       this.currentMicroDispatch = undefined;

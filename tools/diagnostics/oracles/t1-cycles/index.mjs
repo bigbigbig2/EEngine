@@ -789,14 +789,22 @@ export function combineT1SeedEnsemble(runs, { blender = null, hash = true, plane
   // Split-half linear RGB relative MAD (`firstHalf` vs `secondHalf`) quantifies residual Monte Carlo self-noise.
   const combLen = outGroups.main.combined?.length ?? 0;
   const splitHalfRelMad = [0, 0, 0];
+  let halfAF32 = null;
+  let halfBF32 = null;
   if (half >= 1 && halfA && halfB && combLen > 0) {
     const invHalf = 1 / half;
+    halfAF32 = new Float32Array(combLen);
+    halfBF32 = new Float32Array(combLen);
+    for (let i = 0; i < combLen; i++) {
+      halfAF32[i] = halfA[i] * invHalf;
+      halfBF32[i] = halfB[i] * invHalf;
+    }
     for (let c = 0; c < 3; c++) {
       let absDiff = 0;
       let meanSum = 0;
       for (let idx = c; idx < combLen; idx += 3) {
-        const a = halfA[idx] * invHalf;
-        const b = halfB[idx] * invHalf;
+        const a = halfAF32[idx];
+        const b = halfBF32[idx];
         absDiff += Math.abs(a - b);
         meanSum += 0.5 * (a + b);
       }
@@ -813,6 +821,7 @@ export function combineT1SeedEnsemble(runs, { blender = null, hash = true, plane
     samplesPerSeed: perSeedSamples,
     effectiveSamples: perSeedSamples * k,
     splitHalfRelMad,
+    ...(halfAF32 && halfBF32 ? { halfA: halfAF32, halfB: halfBF32 } : {}),
     meta: { ...metas[0], seeds, seedCount: k, effectiveSamples: perSeedSamples * k },
     main: outGroups.main,
     sun: outGroups.sun

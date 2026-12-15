@@ -256,6 +256,13 @@ async function collectCoreShaders() {
   await safeAdd("native_tsr_prepare", "temporal", () => taaMod.NATIVE_TSR_PREPARE_WGSL);
   await safeAdd("native_tsr_block_shading", "temporal", () => taaMod.NATIVE_TSR_BLOCK_SHADING_WGSL);
   await safeAdd("native_tsr_accumulate", "temporal", () => taaMod.NATIVE_TSR_ACCUMULATE_WGSL);
+  const transparencyMod = await importEngineModule("shaders/native/native_transparency.js");
+  await safeAdd(
+    "separate_translucency_composite_r5",
+    "transparency",
+    () => transparencyMod.SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL,
+    "cs_main"
+  );
   await safeAdd("temporal_seed_classify", "temporal", () => seedMod.NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL);
   await safeAdd("radiometry_histogram_reduce", "temporal", () => radMod.GPU_RADIOMETRY_WGSL);
 

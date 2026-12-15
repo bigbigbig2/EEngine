@@ -19,7 +19,7 @@ import { detectMotionShimmer, detectSharpness, disocclusionBand, referenceExposu
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { resamplePlane } from "./lib/resample.mjs";
-import { exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { accumulate, setT2, settleT2, t2Set } from "./oracles/t2-reference.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
@@ -37,6 +37,12 @@ export function parseVideoArgs(argv) {
     domain: "display", // "display" (linear_hdr) | "taa-output" (CaptureTaps taa.output -> post_taa_hdr)
     warmFrames: 240,
     cyclesEvery: 0,
+    cyclesSamples: 128,
+    cyclesSeedCount: 1,
+    cyclesJudge: false,
+    renderScaleSwitch: false,
+    lighting: null,
+    outDir: null,
     metricsOnly: null
   };
   for (let i = 0; i < argv.length; i++) {
@@ -47,6 +53,7 @@ export function parseVideoArgs(argv) {
     else if (a === "--fps") o.fps = Math.max(1, Number(argv[++i]));
     else if (a === "--render-scale") o.renderScale = Number(argv[++i]);
     else if (a === "--dynamics") o.dynamics = argv[++i];
+    else if (a === "--lighting") o.lighting = argv[++i];
     else if (a === "--t2-samples") o.t2Samples = Math.max(4, Number(argv[++i]));
     else if (a === "--domain") {
       const dom = argv[++i];
@@ -55,6 +62,11 @@ export function parseVideoArgs(argv) {
     }
     else if (a === "--warm-frames") o.warmFrames = Math.max(16, Number(argv[++i]));
     else if (a === "--cycles-every") o.cyclesEvery = Math.max(0, Number(argv[++i]));
+    else if (a === "--cycles-samples") o.cyclesSamples = Math.max(16, Number(argv[++i]));
+    else if (a === "--cycles-seed-count") o.cyclesSeedCount = Math.max(1, Math.min(8, Number(argv[++i])));
+    else if (a === "--cycles-judge") o.cyclesJudge = true;
+    else if (a === "--render-scale-switch") o.renderScaleSwitch = true;
+    else if (a === "--out") o.outDir = resolve(argv[++i]);
     else if (a === "--metrics-only") o.metricsOnly = resolve(argv[++i]);
     else throw new Error(`unknown option ${a}`);
   }
@@ -118,12 +130,13 @@ function fallbackTonemapRgba(hdr, width, height, exposure) {
   return out;
 }
 
-async function setupDeterministicStart(session, adapter, caseDef, dynamicsPatch) {
+async function setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, lightingOverride = null) {
   await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
   await adapter.ready(session);
   await adapter.configure(session, caseDef);
   await adapter.step(session, 2, 0);
-  if (caseDef.lighting) await adapter.setLighting(session, caseDef.lighting);
+  const lighting = lightingOverride ?? caseDef.lighting;
+  if (lighting) await adapter.setLighting(session, lighting);
   await adapter.setDynamics(session, dynamicsPatch);
   const w = await adapter.waitForFrames(session);
   if (!w.ready) throw new Error("renderer produced no frame after scene setup");
@@ -197,19 +210,20 @@ async function main() {
     return p;
   });
 
-  const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `video-${stamp()}`);
+  const outRoot = args.outDir ?? resolve(REPO_ROOT, ".local/diagnostics", `video-${stamp()}`);
   const framesDir = join(outRoot, "frames");
   mkdirSync(framesDir, { recursive: true });
 
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "diagnostics-video-parity", waitMs: 120_000 });
   let session;
   const cyclesQueue = [];
+  let cachedSkyBake = null;
   let summary;
   try {
     session = await openSession({ viewport: caseDef.viewport ?? [1920, 1080] });
 
     // Resolve world-space camera keyframes once on the live scene.
-    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch);
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, args.lighting);
     const keyframes = [];
     for (const p of poseDefs) {
       const resolved = await adapter.setPose(session, p);
@@ -217,7 +231,7 @@ async function main() {
     }
 
     // ---- Pass 1: Production continuous real-time sequence at requested renderScale (e.g. 0.67x FSR3 or 1.0x TAA) ----
-    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch);
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, args.lighting);
     const cam0 = evaluateCameraTrajectory(keyframes, 0, args.frames);
     await adapter.setPose(session, cam0);
     await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
@@ -235,7 +249,18 @@ async function main() {
     log("pass1-live", { out: outRoot, frames: args.frames, fps: args.fps, renderScale: args.renderScale, domain: args.domain, dynamics: dynamicsPatch });
     const liveSeq = [];
     let outW = 0, outH = 0, internalW = 0, internalH = 0;
+    const scaleTimeline = [];
     for (let f = 0; f < args.frames; f++) {
+      if (args.renderScaleSwitch) {
+        const third = Math.max(1, Math.floor(args.frames / 3));
+        const targetScale = f < third ? 1.0 : f < third * 2 ? 0.67 : 1.0;
+        const prevScale = scaleTimeline.length ? scaleTimeline[scaleTimeline.length - 1] : args.renderScale;
+        if (Math.abs(targetScale - prevScale) > 1e-4) {
+          await session.ecp("perf", "set_effects", { renderScale: targetScale, temporal: true });
+          await waitPreparedAtFrozenTime(session, adapter);
+        }
+        scaleTimeline.push(targetScale);
+      }
       const cam = evaluateCameraTrajectory(keyframes, f, args.frames);
       await session.page.evaluate(({ hook, pos, tgt, cut }) => {
         globalThis[hook].setCamera(pos, tgt, cut);
@@ -265,7 +290,7 @@ async function main() {
     const liveShimmer = detectMotionShimmer({ width: outW, height: outH, frames: liveSeq });
 
     // ---- Pass 2: Deterministic replay at Native 1.0x + T2 zero-amortization + frozen-time (dt=0) SSAA per frame ----
-    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch);
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, args.lighting);
     await session.ecp("perf", "set_effects", { renderScale: 1.0, temporal: true });
     await setT2(session, t2, true);
     await adapter.setPose(session, cam0);
@@ -306,7 +331,26 @@ async function main() {
       if (args.cyclesEvery > 0 && f % args.cyclesEvery === 0) {
         const ch = await captureChannels(session, ["depth_linear"], { float32: false });
         const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
-        cyclesQueue.push({ frame: f, tag, camera: ch.depth_linear.meta.camera, exported });
+        let environmentMap = null;
+        if (exported.desc.environment?.source === "physical" || caseDef.compare?.sky) {
+          if (!cachedSkyBake) {
+            const s = await session.ecp("visual", "bake_sky_equirect", {
+              width: caseDef.compare?.skyWidth ?? 1024,
+              height: caseDef.compare?.skyHeight ?? 512
+            });
+            const b = Buffer.from(s.rgbBase64, "base64");
+            cachedSkyBake = {
+              source: s.source,
+              groundSunIrradiance: s.groundSunIrradiance ? [...s.groundSunIrradiance] : null,
+              map: { width: s.width, height: s.height, data: new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4).slice() }
+            };
+          }
+          environmentMap = cachedSkyBake.map;
+          if (cachedSkyBake.source === "physical" && exported.desc.sun?.enabled && cachedSkyBake.groundSunIrradiance) {
+            exported.desc.sun.irradiance = [...cachedSkyBake.groundSunIrradiance];
+          }
+        }
+        cyclesQueue.push({ frame: f, tag, camera: ch.depth_linear.meta.camera, exported, environmentMap });
       }
     }
     await setT2(session, t2, false);
@@ -315,25 +359,75 @@ async function main() {
     await session.close().catch(() => {});
     session = null;
 
-    // Optional Phase 3: Render T1 Cycles anchor keyframes after browser closes (host RAM safety).
+    // Optional Phase 3: Render T1 Cycles instant-shutter (factory use_motion_blur=False) keyframes / full 60 FPS
+    // sequence after browser closes (host RAM safety). Supports multi-seed linear ensemble for self-noise >= 9.7 JOD.
     const cyclesAnchors = [];
     for (const item of cyclesQueue) {
-      const r = renderT1({
-        repoRoot: REPO_ROOT,
-        desc: item.exported.desc,
-        geom: item.exported.geom,
-        textures: item.exported.textures,
-        camera: item.camera,
-        width: outW,
-        height: outH,
-        options: {}
-      });
-      if (r.status === "VALID") {
-        const cycHdr = loadT1(r.dir).main.combined;
-        writeFileSync(join(framesDir, `f${item.tag}_cycles.png`), encodePng(outW, outH, display.apply(cycHdr, outW, outH)));
-        cyclesAnchors.push({ frame: item.frame, tag: item.tag, cached: r.cached, dir: r.dir });
+      const baseOpts = {
+        samples: args.cyclesSamples,
+        ...(args.cyclesJudge ? { judge: true, denoise: false, caustics: true, filterGlossy: 0 } : {})
+      };
+      if (args.cyclesSeedCount >= 2) {
+        const seedRuns = [];
+        let failed = null;
+        for (let s = 0; s < args.cyclesSeedCount; s++) {
+          const r = renderT1({
+            repoRoot: REPO_ROOT,
+            desc: item.exported.desc,
+            geom: item.exported.geom,
+            textures: item.exported.textures,
+            environmentMap: item.environmentMap ?? null,
+            camera: item.camera,
+            width: outW,
+            height: outH,
+            options: { ...baseOpts, seed: s, skipSunRender: s > 0 }
+          });
+          if (r.status !== "VALID") {
+            failed = r.reason;
+            break;
+          }
+          seedRuns.push(r);
+        }
+        if (failed) {
+          cyclesAnchors.push({ frame: item.frame, tag: item.tag, error: failed });
+        } else {
+          const ens = combineT1SeedEnsemble(seedRuns, { hash: false, planes: ["main.combined"] });
+          if (ens.status !== "VALID") {
+            cyclesAnchors.push({ frame: item.frame, tag: item.tag, error: ens.reason });
+          } else {
+            writeFileSync(join(framesDir, `f${item.tag}_cycles.png`), encodePng(outW, outH, display.apply(ens.main.combined, outW, outH)));
+            if (ens.halfA && ens.halfB) {
+              writeFileSync(join(framesDir, `f${item.tag}_cyclesA.png`), encodePng(outW, outH, display.apply(ens.halfA, outW, outH)));
+              writeFileSync(join(framesDir, `f${item.tag}_cyclesB.png`), encodePng(outW, outH, display.apply(ens.halfB, outW, outH)));
+            }
+            cyclesAnchors.push({
+              frame: item.frame,
+              tag: item.tag,
+              seedCount: args.cyclesSeedCount,
+              cachedSeeds: seedRuns.filter((x) => x.cached).length,
+              dirs: seedRuns.map((x) => x.dir)
+            });
+          }
+        }
       } else {
-        cyclesAnchors.push({ frame: item.frame, tag: item.tag, error: r.reason });
+        const r = renderT1({
+          repoRoot: REPO_ROOT,
+          desc: item.exported.desc,
+          geom: item.exported.geom,
+          textures: item.exported.textures,
+          environmentMap: item.environmentMap ?? null,
+          camera: item.camera,
+          width: outW,
+          height: outH,
+          options: baseOpts
+        });
+        if (r.status === "VALID") {
+          const cycHdr = loadT1(r.dir).main.combined;
+          writeFileSync(join(framesDir, `f${item.tag}_cycles.png`), encodePng(outW, outH, display.apply(cycHdr, outW, outH)));
+          cyclesAnchors.push({ frame: item.frame, tag: item.tag, cached: r.cached, dir: r.dir });
+        } else {
+          cyclesAnchors.push({ frame: item.frame, tag: item.tag, error: r.reason });
+        }
       }
     }
 
@@ -345,7 +439,12 @@ async function main() {
       fps: args.fps,
       frames: args.frames,
       renderScale: args.renderScale,
+      ...(args.renderScaleSwitch ? { renderScaleSwitch: true, scaleTimeline } : {}),
       domain: args.domain,
+      instantShutter: true,
+      useMotionBlur: false,
+      cyclesSamples: args.cyclesEvery > 0 ? args.cyclesSamples : 0,
+      cyclesSeedCount: args.cyclesEvery > 0 ? args.cyclesSeedCount : 0,
       outputResolution: [outW, outH],
       internalResolution: [internalW, internalH],
       t2Samples: args.t2Samples,

@@ -78,8 +78,15 @@ export interface NativeSeparateCompositeFrame {
   readonly opaqueHdr: GPUTexture;
   readonly separateHdr: GPUTexture;
   readonly outputHdr: GPUTexture;
-  /** Jitter offset in internal-resolution UV units: [jitterX / internalWidth, jitterY / internalHeight]. */
-  readonly jitterUv: readonly [number, number];
+  /** Jitter offset in internal-resolution pixel units: [jitterX, jitterY]. */
+  readonly jitterPx: readonly [number, number];
+  /** Pre-exposure and prior-exposure storage buffers for exposure-invariant R5 temporal stabilization. */
+  readonly preExposure: GPUBuffer;
+  readonly priorExposure: GPUBuffer;
+  /** Optional unjittered view-projection matrix used to ramp R5 alpha -> 1.0 under camera motion (0 parallax ghosting). */
+  readonly unjitteredViewProj?: Float32Array;
+  /** True on cut, bypass, or temporal invalidation. */
+  readonly resetHistory?: boolean;
 }
 
 export interface NativeRefractiveFrontGbufFrame {
@@ -135,10 +142,18 @@ export class NativeTransparency {
   private neutralSharedShadowParams: GPUBuffer | null = null;
   private neutralSharedShadowEntries: readonly GPUBindGroupEntry[] | null = null;
   private compositeLayout: GPUBindGroupLayout | null = null;
-  private compositePipeline: GPURenderPipeline | null = null;
+  private compositePipeline: GPUComputePipeline | null = null;
   private compositeReady: Promise<void> | null = null;
   private compositeParamsBuffer: GPUBuffer | null = null;
-  private readonly compositeParamsData = new Float32Array(4);
+  private readonly compositeParamsScratch = new ArrayBuffer(48);
+  private readonly compositeParamsU32 = new Uint32Array(this.compositeParamsScratch);
+  private readonly compositeParamsF32 = new Float32Array(this.compositeParamsScratch);
+  private separateHistory: readonly [GPUTexture, GPUTexture] | null = null;
+  private separateHistoryHandles: readonly ResourceHandle[] = [];
+  private separateHistorySize: readonly [number, number] = [0, 0];
+  private separateHistoryIndex: 0 | 1 = 0;
+  private separateHistoryValid = false;
+  private separatePrevViewProj: Float32Array | null = null;
   private separateTermsPipeline: GPUComputePipeline | null = null;
   private separateTermsLayout: GPUBindGroupLayout | null = null;
   private separateTermsReady: Promise<void> | null = null;
@@ -220,10 +235,22 @@ export class NativeTransparency {
     const layout = device.createBindGroupLayout({
       label: "Transparency/separate composite layout",
       entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 16 } }
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 48 } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { format: "rgba16float", access: "write-only" }
+        },
+        {
+          binding: 7,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { format: "rgba16float", access: "write-only" }
+        }
       ]
     });
     this.compositeLayout = layout;
@@ -234,12 +261,10 @@ export class NativeTransparency {
     this.compositeReady = PipelineCompilationQueue.forDevice(device)
       .run(
         () =>
-          device.createRenderPipelineAsync({
+          device.createComputePipelineAsync({
             label: "Transparency/separate composite",
             layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-            vertex: { module, entryPoint: "vs_main" },
-            fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
-            primitive: { topology: "triangle-list" }
+            compute: { module, entryPoint: "cs_main" }
           }),
         "Transparency/separate composite",
         PipelineCompilationPriority.Material
@@ -763,9 +788,74 @@ export class NativeTransparency {
     );
   }
 
+  private ensureSeparateHistory(width: number, height: number): readonly [GPUTexture, GPUTexture] {
+    if (
+      this.separateHistory !== null &&
+      this.separateHistorySize[0] === width &&
+      this.separateHistorySize[1] === height
+    ) {
+      return this.separateHistory;
+    }
+    this.releaseSeparateHistory(this.lastFence);
+    const device = this.graphics.device;
+    const bytes = width * height * 8;
+    const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
+    const tex0 = device.createTexture({
+      label: "Transparency/separate R5 history 0",
+      size: [width, height],
+      format: "rgba16float",
+      usage
+    });
+    const tex1 = device.createTexture({
+      label: "Transparency/separate R5 history 1",
+      size: [width, height],
+      format: "rgba16float",
+      usage
+    });
+    this.separateHistory = [tex0, tex1];
+    this.separateHistoryHandles = [
+      this.graphics.resource_accounting.trackTexture(tex0, bytes, "NativeTransparency/R5History", "history"),
+      this.graphics.resource_accounting.trackTexture(tex1, bytes, "NativeTransparency/R5History", "history")
+    ];
+    this.separateHistorySize = [width, height];
+    this.separateHistoryIndex = 0;
+    this.separateHistoryValid = false;
+    this.separatePrevViewProj = null;
+    this.groups.clear();
+    return this.separateHistory;
+  }
+
+  /** Releases R5 Separate Translucency temporal history immediately to 0 B when unused. */
+  releaseSeparateHistory(completion?: Promise<void>): void {
+    if (this.separateHistory === null) {
+      this.separateHistoryValid = false;
+      this.separatePrevViewProj = null;
+      return;
+    }
+    const stale = this.separateHistory;
+    const handles = this.separateHistoryHandles;
+    this.separateHistory = null;
+    this.separateHistoryHandles = [];
+    this.separateHistorySize = [0, 0];
+    this.separateHistoryIndex = 0;
+    this.separateHistoryValid = false;
+    this.separatePrevViewProj = null;
+    this.groups.clear();
+    const dispose = (): void => {
+      stale[0].destroy();
+      stale[1].destroy();
+      handles.forEach((h) => this.graphics.resource_accounting.destroyed(h));
+    };
+    if (completion) {
+      void completion.then(dispose, dispose);
+    } else {
+      dispose();
+    }
+  }
+
   /**
-   * Wave 5.3 Sub-pass 2 (`renderScale < 1.0`, Scope 370): fullscreen jitter-compensated composite
-   * of internal-res Separate Translucency over immutable Post-TSR `opaqueHdr` into transient `outputHdr`.
+   * Card I/TSR-b (`R5`, Scope 370): Subpixel jitter-compensated 9-tap deringed Lanczos2 upsample +
+   * linear premultiplied `(L, T)` temporal stabilization over immutable Post-TSR `opaqueHdr` into `outputHdr`.
    */
   encodeSeparateComposite(
     command: GPUCommandContext,
@@ -791,31 +881,65 @@ export class NativeTransparency {
       }
       return;
     }
+    command.onFinished.addOne(() => {
+      this.lastFence = command.gpuDone;
+    });
+    const outW = frame.outputHdr.width;
+    const outH = frame.outputHdr.height;
+    const inW = frame.separateHdr.width;
+    const inH = frame.separateHdr.height;
+    const historyPair = this.ensureSeparateHistory(outW, outH);
+    const readIdx = this.separateHistoryIndex;
+    const writeIdx: 0 | 1 = readIdx === 0 ? 1 : 0;
+
+    // Ramp R5 temporal alpha -> 1.0 under camera motion for zero foreground-glass parallax ghosting;
+    // static / subtle camera keeps alpha = 0.25 with 3x3 box clamp for jitter-free subpixel supersampling.
+    let cameraMotionFactor = 0;
+    if (frame.resetHistory) {
+      this.separateHistoryValid = false;
+      cameraMotionFactor = 1;
+    } else if (frame.unjitteredViewProj !== undefined) {
+      if (this.separatePrevViewProj !== null) {
+        let maxDiff = 0;
+        for (let i = 0; i < 16; i++) {
+          const d = Math.abs(frame.unjitteredViewProj[i]! - this.separatePrevViewProj[i]!);
+          if (d > maxDiff) {
+            maxDiff = d;
+          }
+        }
+        cameraMotionFactor = Math.min(1, Math.max(0, (maxDiff - 1e-4) / 8e-4));
+      } else {
+        this.separatePrevViewProj = new Float32Array(16);
+      }
+      this.separatePrevViewProj.set(frame.unjitteredViewProj);
+    }
+    const alphaBlend = this.separateHistoryValid ? 0.25 + 0.75 * cameraMotionFactor : 1.0;
+
     const layout = this.compositeLayout;
     const pipeline = this.compositePipeline;
     if (this.compositeParamsBuffer === null) {
       this.compositeParamsBuffer = device.createBuffer({
         label: "Transparency/separate composite params",
-        size: 16,
+        size: 48,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
     }
-    this.compositeParamsData[0] = frame.jitterUv[0];
-    this.compositeParamsData[1] = frame.jitterUv[1];
-    this.compositeParamsData[2] = 0;
-    this.compositeParamsData[3] = 0;
-    command.writeBuffer(this.compositeParamsBuffer, 0, this.compositeParamsData.buffer, 0, 16);
+    this.compositeParamsU32[0] = outW >>> 0;
+    this.compositeParamsU32[1] = outH >>> 0;
+    this.compositeParamsU32[2] = inW >>> 0;
+    this.compositeParamsU32[3] = inH >>> 0;
+    this.compositeParamsF32[4] = frame.jitterPx[0];
+    this.compositeParamsF32[5] = frame.jitterPx[1];
+    this.compositeParamsF32[6] = inW / Math.max(1, outW);
+    this.compositeParamsF32[7] = inH / Math.max(1, outH);
+    this.compositeParamsF32[8] = alphaBlend;
+    this.compositeParamsU32[9] = this.separateHistoryValid ? 1 : 0;
+    this.compositeParamsU32[10] = 0;
+    this.compositeParamsU32[11] = 0;
+    command.writeBuffer(this.compositeParamsBuffer, 0, this.compositeParamsScratch, 0, 48);
 
-    const pass = beginNativeRenderPass(command, 370, {
-      label: "Transparency/separate composite",
-      colorAttachments: [
-        {
-          view: createNativeTextureView(frame.outputHdr),
-          loadOp: "clear",
-          storeOp: "store",
-          clearValue: [0, 0, 0, 1]
-        }
-      ]
+    const pass = beginNativeComputePass(command, 370, {
+      label: "Transparency/separate composite"
     });
     pass.setPipeline(pipeline);
     pass.setBindGroup(
@@ -825,13 +949,19 @@ export class NativeTransparency {
         entries: [
           { binding: 0, resource: createNativeTextureView(frame.opaqueHdr) },
           { binding: 1, resource: createNativeTextureView(frame.separateHdr) },
-          { binding: 2, resource: this.airSampler },
-          { binding: 3, resource: { buffer: this.compositeParamsBuffer } }
+          { binding: 2, resource: createNativeTextureView(historyPair[readIdx]) },
+          { binding: 3, resource: { buffer: this.compositeParamsBuffer } },
+          { binding: 4, resource: { buffer: frame.preExposure } },
+          { binding: 5, resource: { buffer: frame.priorExposure } },
+          { binding: 6, resource: createNativeTextureView(frame.outputHdr) },
+          { binding: 7, resource: createNativeTextureView(historyPair[writeIdx]) }
         ]
       })
     );
-    pass.draw(3);
+    pass.dispatchWorkgroups(Math.ceil(outW / 8), Math.ceil(outH / 8));
     pass.end();
+    this.separateHistoryIndex = writeIdx;
+    this.separateHistoryValid = true;
   }
 
   /**
@@ -1189,6 +1319,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   releaseFrameResources(completion: Promise<void>): void {
+    this.releaseSeparateHistory(completion);
     const state = this.state;
     if (!state) {
       return;
@@ -1220,6 +1351,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     this.neutralSharedShadowParams?.destroy();
     this.neutralSharedShadowParams = null;
     this.neutralSharedShadowEntries = null;
+    this.releaseSeparateHistory();
     this.compositeParamsBuffer?.destroy();
     this.compositeParamsBuffer = null;
     this.compositePipeline = null;

@@ -843,6 +843,10 @@ ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHA
 ${restirClusterListHelpersWgsl()}
 ${restirAuthoredDirectionalsWgsl()}
 
+// Bank-conflict-free per-lane phat scratch (16 lights x 64 lanes = 4 KiB LDS, 0 barriers):
+// enables exact single-U blue-noise Inverse-CDF sampling with 0 inter-step correlation and 0 frame-global bias.
+var<workgroup> wg_phat: array<f32, 1024>;
+
 @compute @workgroup_size(64)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
@@ -907,30 +911,36 @@ fn main(
     var top_d_ev = 0.0;
     var res_d_idx = 0xffu;
     var res_d_ev = 0.0;
-    var res_d_wsum = 0.0;
-    // Blue-noise IGN sequence across 2x2 quads eliminates coarse white-noise stipple for ReBLUR-lite.
-    let f_off_c = shading_view.frame_index & 63u;
-    let ign0_c = fract(52.9829189 * fract(0.06711056 * f32(qx + f_off_c * 17u) + 0.00583715 * f32(qy + f_off_c * 31u)));
-    let frame_seed_c = shading_view.frame_index * 668265263u + 1442695041u;
+    var total_w = 0.0;
     for (var i = 0u; i < wg_admitted; i++) {
       let phat = restir_wg_phat(i, position, mapped_normal, settings.camera_position_exposure.xyz, false);
+      wg_phat[i * 64u + lid] = phat;
       if (phat > 0.0) {
-        let u_step = restir_ign_step_fast(ign0_c, i, frame_seed_c);
+        total_w += phat;
         if (phat > top_d_ev) {
-          if (top_d_idx != 0xffu) {
-            res_d_wsum += top_d_ev;
-            if (res_d_idx == 0xffu || u_step * res_d_wsum < top_d_ev) {
-              res_d_idx = top_d_idx;
-              res_d_ev = top_d_ev;
-            }
-          }
           top_d_idx = i;
           top_d_ev = phat;
-        } else {
-          res_d_wsum += phat;
-          if (res_d_idx == 0xffu || u_step * res_d_wsum < phat) {
-            res_d_idx = i;
-            res_d_ev = phat;
+        }
+      }
+    }
+    let res_d_wsum = max(total_w - top_d_ev, 0.0);
+    if (res_d_wsum > 0.0) {
+      // Exact single-U Inverse-CDF with spatial Jimenez IGN + exact 24-bit Weyl golden-ratio temporal rotation.
+      let phi_t = f32((shading_view.frame_index * 2654435769u) >> 8u) * (1.0 / 16777216.0);
+      let ign_c = fract(fract(52.9829189 * fract(0.06711056 * f32(qx) + 0.00583715 * f32(qy))) + phi_t);
+      let cdf_target = ign_c * res_d_wsum;
+      var cdf = 0.0;
+      for (var i = 0u; i < wg_admitted; i++) {
+        if (i == top_d_idx) {
+          continue;
+        }
+        let w = wg_phat[i * 64u + lid];
+        if (w > 0.0) {
+          res_d_idx = i;
+          res_d_ev = w;
+          cdf += w;
+          if (cdf >= cdf_target) {
+            break;
           }
         }
       }
@@ -1117,6 +1127,10 @@ ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHA
 ${restirClusterListHelpersWgsl()}
 ${restirAuthoredDirectionalsWgsl()}
 
+// Bank-conflict-free per-lane phat scratch (16 lights x 64 lanes = 4 KiB LDS, 0 barriers):
+// enables exact single-U blue-noise Inverse-CDF sampling with 0 inter-step correlation and 0 frame-global bias.
+var<workgroup> wg_phat: array<f32, 1024>;
+
 @compute @workgroup_size(64)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
@@ -1217,17 +1231,13 @@ fn main(
       var top_d_ev = 0.0;
       var diff_idx = 0xffu;
       var diff_phat = 0.0;
-      var w_sum_d = 0.0;
+      var total_w_d = 0.0;
       var top0_idx = 0xffu;
       var top0_score = 0.0;
       var top1_idx = 0xffu;
       var top1_score = 0.0;
       var top2_idx = 0xffu;
       var top2_score = 0.0;
-
-      let f_off = shading_view.frame_index & 63u;
-      let ign0 = fract(52.9829189 * fract(0.06711056 * f32(pixel.x + f_off * 17u) + 0.00583715 * f32(pixel.y + f_off * 31u)));
-      let frame_seed = shading_view.frame_index * 668265263u + 1442695041u;
 
       for (var i = 0u; i < wg_admitted; i++) {
         let ev = restir_wg_eval_mode_a(
@@ -1244,24 +1254,12 @@ fn main(
           distinct_refl_n,
           top2_score
         );
+        wg_phat[i * 64u + lid] = ev.x;
         if (ev.x > 0.0) {
-          let u_step = restir_ign_step_fast(ign0, i, frame_seed);
+          total_w_d += ev.x;
           if (ev.x > top_d_ev) {
-            if (top_d_idx != 0xffu) {
-              w_sum_d += top_d_ev;
-              if (diff_idx == 0xffu || u_step * w_sum_d < top_d_ev) {
-                diff_idx = top_d_idx;
-                diff_phat = top_d_ev;
-              }
-            }
             top_d_idx = i;
             top_d_ev = ev.x;
-          } else {
-            w_sum_d += ev.x;
-            if (diff_idx == 0xffu || u_step * w_sum_d < ev.x) {
-              diff_idx = i;
-              diff_phat = ev.x;
-            }
           }
         }
         if (need_top2 && ev.y > 0.0) {
@@ -1280,6 +1278,30 @@ fn main(
           } else if (ev.y > top2_score) {
             top2_score = ev.y;
             top2_idx = i;
+          }
+        }
+      }
+
+      let w_sum_d = max(total_w_d - top_d_ev, 0.0);
+      if (w_sum_d > 0.0) {
+        // Exact single-U Inverse-CDF with spatial Jimenez IGN + exact 24-bit Weyl golden-ratio temporal rotation:
+        // P(pick k) == w_k / w_sum_d on EVERY frame with 0 inter-step correlation and 0 frame-global flicker.
+        let phi_t = f32((shading_view.frame_index * 2654435769u) >> 8u) * (1.0 / 16777216.0);
+        let ign_u = fract(fract(52.9829189 * fract(0.06711056 * f32(pixel.x) + 0.00583715 * f32(pixel.y))) + phi_t);
+        let cdf_target = ign_u * w_sum_d;
+        var cdf = 0.0;
+        for (var i = 0u; i < wg_admitted; i++) {
+          if (i == top_d_idx) {
+            continue;
+          }
+          let w = wg_phat[i * 64u + lid];
+          if (w > 0.0) {
+            diff_idx = i;
+            diff_phat = w;
+            cdf += w;
+            if (cdf >= cdf_target) {
+              break;
+            }
           }
         }
       }
@@ -5045,8 +5067,6 @@ fn main(
 
   // Phase 3: Unified single-site Option A inline 4-tap joint-bilateral reflection composite + HDR store.
   var env = vec3f(0.0);
-  var refl_conf_w = 0.0;
-  var active_refl_r = mat_roughness;
   if (eval_env) {
     var af_coat_n = normal;
     var af_coat_r = 0.04;
@@ -5078,8 +5098,6 @@ fn main(
         let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
         let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
         let eff_conf = saturate(gather.a) * route_w;
-        refl_conf_w = eff_conf;
-        active_refl_r = select(mat_roughness, af_coat_r, select_coat);
         let keep = 1.0 - eff_conf;
         let refl_work_coord = pixel / max(deferred_refl.layout_info.y, 1u);${T("\n        let refl_sky_f = refl_secondary_read_sky_frac(&refl_secondary_base, refl_work_coord);")}
         if (select_coat) {
@@ -5201,20 +5219,12 @@ ${T(`      let t_pre_fill = direct;
   }
 
   let color = direct + env;
-  // Write temporal_response AFTER Phase 3 SSSR so glossy surfaces & mirror reflections emit
-  // physical specular-parallax reactivity to TAA/TSR (eliminating glossy floor motion smears while
-  // TAA/TSR quiet_static keeps static reflections 100% locked).
+  // Write temporal_response: GI reactivity only (Card I/TSR-b closes R4 by retiring the blind static
+  // 0.45 glossy/SSSR reactive floor; variance- & virtual-motion-driven reflection reactivity flows
+  // directly from HybridReflectionsRuntime.virtualMotion.w into NativeTaaRuntime).
   {
     let seed_meta = (packed_temp_meta >> 8u) & 7u;
-    var final_reactive = f32(packed_temp_meta & 0xffu) * (1.0 / 255.0);
-    if (refl_conf_w > 0.05 && active_refl_r < 0.25) {
-      let env_luma = dot(max(env, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-      let tot_luma = dot(max(color, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-      let spec_share = saturate(env_luma / max(tot_luma, 1.0e-4));
-      let gloss_w = (1.0 - smoothstep(0.04, 0.25, active_refl_r)) * smoothstep(0.20, 0.65, spec_share);
-      let sssr_react = clamp(gloss_w * refl_conf_w * 0.45, 0.0, 0.45);
-      final_reactive = max(final_reactive, sssr_react);
-    }
+    let final_reactive = f32(packed_temp_meta & 0xffu) * (1.0 / 255.0);
     let motion_valid = (seed_meta & 1u) != 0u;
     let cov_code = (seed_meta >> 1u) & 3u;
     let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);

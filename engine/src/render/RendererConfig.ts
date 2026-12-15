@@ -49,9 +49,9 @@ export interface RenderQualityPreset {
 }
 
 /**
- * V2-W4A Scheme D4/E quality presets.
+ * V2-W4A Scheme D4/E quality presets (Card I/TSR-b decouples `balanced` geometry LOD from `renderScale`).
  * - `quality`: native `1.00×` full-rate rendering with crisp LOD (`sse = 1.0`, `peripheryBoost = 0.0`).
- * - `balanced`: AAA `0.67×` TSR upscaled default (`1280×720 → 1920×1080`, `sse = 1.5`, `peripheryBoost = 0.35`).
+ * - `balanced`: AAA `0.67×` Native TSR v2 default (`1286×724 → 1920×1080`, full `sse = 1.0`, `peripheryBoost = 0.0`).
  * - `performance`: `0.58×` TSR high-FPS tier (`sse = 2.0`, `peripheryBoost = 0.60`).
  */
 export const RENDER_QUALITY_PRESETS: Readonly<Record<RenderQuality, RenderQualityPreset>> = Object.freeze({
@@ -66,9 +66,9 @@ export const RENDER_QUALITY_PRESETS: Readonly<Record<RenderQuality, RenderQualit
   balanced: Object.freeze({
     quality: "balanced",
     renderScale: 0.67,
-    sseThreshold: 1.5,
-    motionSseScale: 2,
-    peripherySseBoost: 0.35,
+    sseThreshold: 1,
+    motionSseScale: 1.5,
+    peripherySseBoost: 0,
     enableTsr: true
   }),
   performance: Object.freeze({

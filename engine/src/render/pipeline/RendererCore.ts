@@ -5704,6 +5704,9 @@ export class Renderer {
         (runtime.nativeMaterials?.hasRefractiveTransmission ?? false) &&
         runtime.refractiveInstanceCount > 0;
       const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
+      if (!hasSeparateTranslucency) {
+        state.transparency.releaseSeparateHistory(command.gpuDone);
+      }
       const hasClouds = cloudsEnabled;
       const inlineTemporalClassify = frameUsesInlineTemporalClassification({
         internalWidth: width,
@@ -5741,6 +5744,12 @@ export class Renderer {
           hasTransparentReceiver: hasOit,
           hasTransparencyMask: hasOit || hasClouds,
           hasPreviousDepth: state.targets.hasDepthHistory,
+          hasReflectionVirtualMotion:
+            reflectionEnabled &&
+            state.reflection !== null &&
+            isSssrProfile(reflectionProfile) &&
+            !bootstrapShading &&
+            runtime.nativeMaterials!.hasOpaqueLit,
           historyReadIndex: state.seed.frame.historyReadIndex
         });
       }

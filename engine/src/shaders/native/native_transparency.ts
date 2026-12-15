@@ -101,46 +101,139 @@ export const NATIVE_SEPARATE_TRANSLUCENCY_TARGETS: readonly GPUColorTargetState[
 ];
 
 /**
- * Wave 5.3 Sub-pass 2 (`renderScale < 1.0`, Scope 370): fullscreen jitter-compensated composite
- * reading immutable `reconstructedRadiance` (never mutates TAA history!) and internal-res
- * `separate_translucency (L_premul, T)` into fresh transient `postTranslucencyHdr`.
+ * Card I/TSR-b (`R5`, Scope 370): Subpixel jitter-compensated 9-tap deringed Lanczos2 upsample +
+ * linear premultiplied `(L, T)` temporal stabilization over immutable Post-TSR `opaque_hdr` into
+ * fresh transient `output_hdr` (`rgba16float`, 100% WebGPU Core: 3 read textures <= 16, 2 storage writes <= 4).
+ *
+ * Fast-path bypass: uncovered opaque pixels (`a >= 0.999 && rgb <= 1e-6` in 5-tap cross and history)
+ * immediately copy `opaque_hdr` with zero Lanczos2 work. Static/slow cameras accumulate across the Halton
+ * cycle (`alpha = 0.25`, tightly clamped to current 3x3 `[min9, max9]`); moving cameras ramp `alpha -> 1.0`
+ * for zero foreground-glass parallax ghosting while keeping sharp deringed Lanczos2 reconstruction.
  */
 export const SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL = /* wgsl */ `
 struct SeparateCompositeParams {
-  // xy: jitter_uv_internal = jitter_px / internal_dims, zw: reserved
-  jitter_uv: vec4f,
+  output_dims: vec2u,
+  internal_dims: vec2u,
+  jitter_px: vec2f,
+  downscale: vec2f,
+  alpha_blend: f32,
+  history_valid: u32,
+  pad0: u32,
+  pad1: u32,
 }
 
 @group(0) @binding(0) var opaque_hdr: texture_2d<f32>;
 @group(0) @binding(1) var separate_hdr: texture_2d<f32>;
-@group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(2) var prev_separate_history: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> params: SeparateCompositeParams;
+@group(0) @binding(4) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(5) var<storage, read> prior_exposure: array<f32>;
+@group(0) @binding(6) var output_hdr: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var next_separate_history: texture_storage_2d<rgba16float, write>;
 
-struct VsOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
+fn sep_lanczos2_sq(x2: f32) -> f32 {
+  let d = min(x2, 4.0);
+  let a = (2.0 / 5.0) * d - 1.0;
+  let b = (1.0 / 4.0) * d - 1.0;
+  return ((25.0 / 16.0) * a * a - (25.0 / 16.0 - 1.0)) * (b * b);
 }
 
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  var out: VsOut;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
+fn sep_is_empty(s: vec4f) -> bool {
+  return s.a >= 0.999 && (s.r + s.g + s.b) <= 1.0e-6;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4f {
-  let pixel = vec2i(in.pos.xy);
-  let opaque = textureLoad(opaque_hdr, pixel, 0);
-  let sep_uv = clamp(in.uv + params.jitter_uv.xy, vec2f(0.0), vec2f(1.0));
-  let sep = textureSampleLevel(separate_hdr, linear_sampler, sep_uv, 0.0);
-  if (sep.a >= 0.999 && sep.r + sep.g + sep.b <= 1.0e-6) {
-    return opaque;
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+  if (any(gid.xy >= params.output_dims)) {
+    return;
   }
-  return vec4f(clamp(sep.rgb + sep.a * opaque.rgb, vec3f(0.0), vec3f(65504.0)), opaque.a);
+  let pixel = vec2i(gid.xy);
+  let opaque = textureLoad(opaque_hdr, pixel, 0);
+  let in_dims = vec2i(params.internal_dims);
+  let max_in = max(in_dims - vec2i(1), vec2i(0));
+
+  let src_pos = (vec2f(gid.xy) + vec2f(0.5)) * params.downscale + params.jitter_px;
+  let center_in = clamp(vec2i(floor(src_pos)), vec2i(0), max_in);
+
+  let c0 = textureLoad(separate_hdr, center_in, 0);
+  let cL = textureLoad(separate_hdr, clamp(center_in + vec2i(-1, 0), vec2i(0), max_in), 0);
+  let cR = textureLoad(separate_hdr, clamp(center_in + vec2i(1, 0), vec2i(0), max_in), 0);
+  let cU = textureLoad(separate_hdr, clamp(center_in + vec2i(0, -1), vec2i(0), max_in), 0);
+  let cD = textureLoad(separate_hdr, clamp(center_in + vec2i(0, 1), vec2i(0), max_in), 0);
+  let prev_h = select(
+    vec4f(0.0, 0.0, 0.0, 1.0),
+    textureLoad(prev_separate_history, pixel, 0),
+    params.history_valid != 0u
+  );
+  if (
+    sep_is_empty(c0) &&
+    sep_is_empty(cL) &&
+    sep_is_empty(cR) &&
+    sep_is_empty(cU) &&
+    sep_is_empty(cD) &&
+    sep_is_empty(prev_h)
+  ) {
+    textureStore(next_separate_history, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
+    textureStore(output_hdr, pixel, opaque);
+    return;
+  }
+
+  // Exact jitter-compensated 3x3 Lanczos2 reconstruction with 2x2 center deringing clamp.
+  let base_pos = vec2f(center_in) + vec2f(0.5);
+  let frac = src_pos - base_pos;
+  let step_x = select(-1, 1, frac.x >= 0.0);
+  let step_y = select(-1, 1, frac.y >= 0.0);
+
+  var acc = vec4f(0.0);
+  var wsum = 0.0;
+  var min2 = vec4f(65504.0);
+  var max2 = vec4f(0.0);
+  var min9 = vec4f(65504.0);
+  var max9 = vec4f(0.0);
+
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let coord = clamp(center_in + vec2i(dx, dy), vec2i(0), max_in);
+      let s = clamp(textureLoad(separate_hdr, coord, 0), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));
+      min9 = min(min9, s);
+      max9 = max(max9, s);
+      if ((dx == 0 || dx == step_x) && (dy == 0 || dy == step_y)) {
+        min2 = min(min2, s);
+        max2 = max(max2, s);
+      }
+      let off = vec2f(f32(dx), f32(dy)) - frac;
+      let w = sep_lanczos2_sq(dot(off, off));
+      acc += s * w;
+      wsum += w;
+    }
+  }
+  var sep_curr = clamp(c0, vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));
+  if (wsum > 1.0e-5) {
+    sep_curr = clamp(acc / wsum, min2, max2);
+  }
+
+  var sep_final = sep_curr;
+  if (params.history_valid != 0u && params.alpha_blend < 0.999) {
+    let cur_e = pre_exposure[0];
+    let pri_e = prior_exposure[0];
+    let exp_ok = cur_e > 0.0 && pri_e > 0.0 && cur_e < 1.0e6 && pri_e < 1.0e6;
+    let delta_exp = select(1.0, clamp(cur_e / pri_e, 1.0e-4, 1.0e4), exp_ok);
+    let prev_scaled = vec4f(
+      clamp(prev_h.rgb * delta_exp, vec3f(0.0), vec3f(65504.0)),
+      clamp(prev_h.a, 0.0, 1.0)
+    );
+    let prev_clamped = clamp(prev_scaled, min9, max9);
+    sep_final = mix(prev_clamped, sep_curr, clamp(params.alpha_blend, 0.05, 1.0));
+  }
+  sep_final = vec4f(clamp(sep_final.rgb, vec3f(0.0), vec3f(65504.0)), clamp(sep_final.a, 0.0, 1.0));
+  textureStore(next_separate_history, pixel, sep_final);
+
+  if (sep_is_empty(sep_final)) {
+    textureStore(output_hdr, pixel, opaque);
+    return;
+  }
+  let composed = clamp(sep_final.rgb + sep_final.a * opaque.rgb, vec3f(0.0), vec3f(65504.0));
+  textureStore(output_hdr, pixel, vec4f(composed, opaque.a));
 }
 `;
 

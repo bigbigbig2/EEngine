@@ -101,7 +101,9 @@ export function planSparseTileClosurePool(
   width: number,
   height: number,
   hasExtended: boolean,
-  hasSlab2 = true
+  hasSlab2 = true,
+  slab1RatioOverride?: number,
+  slab2RatioOverride?: number
 ): SparseTileClosurePoolPlan {
   const tilesX = Math.ceil(width / 8);
   const tilesY = Math.ceil(height / 8);
@@ -132,14 +134,17 @@ export function planSparseTileClosurePool(
   const headersWordBase = SPARSE_CLOSURE_POOL_META_WORDS;
   const headerWords = tileCount * SPARSE_CLOSURE_TILE_HEADER_WORDS;
   const slab1WordBase = headersWordBase + headerWords;
-  // Bounded variable-slab capacity: 65% on small/close-up viewports (<= 300k px) to prevent
-  // close-up single-leaf/car-hood overflow; 37.5% at 1080p+ (<= 13.8 MiB Slab 1 only = -56% vs 31.64 MiB RT3;
-  // strictly 0 B when zero authored extended materials exist).
-  const slabRatio = pixels <= 300_000 ? 0.65 : 0.375;
-  const slab1Cap = Math.min(pixels, Math.max(16384, Math.ceil(pixels * slabRatio)));
+  // Bounded variable-slab capacity: 100% on small/close-up viewports (<= 300k px, <= 4.5 MiB) to guarantee
+  // zero non-deterministic tile drops; 37.5% initial compact pool at 1080p+ (<= 13.8 MiB Slab 1 only = -56%
+  // vs 31.64 MiB RT3) with async next-frame watermark growth up to 100% when full-screen clearcoat/emissive exceeds cap;
+  // strictly 0 B when zero authored extended materials exist.
+  const defaultRatio = pixels <= 300_000 ? 1.0 : 0.375;
+  const s1Ratio = Math.min(1.0, Math.max(defaultRatio, slab1RatioOverride ?? defaultRatio));
+  const s2Ratio = Math.min(1.0, Math.max(defaultRatio, slab2RatioOverride ?? defaultRatio));
+  const slab1Cap = Math.min(pixels, Math.max(16384, Math.ceil(pixels * s1Ratio)));
   const slab2WordBase = slab1WordBase + slab1Cap * SPARSE_CLOSURE_SLAB_WORDS;
   // Allocate Slab 2 ONLY when Slab 2 materials (translucency/fuzz/aniso/F82) exist (0 B when absent!).
-  const slab2Cap = hasSlab2 ? Math.min(pixels, Math.max(16384, Math.ceil(pixels * slabRatio))) : 0;
+  const slab2Cap = hasSlab2 ? Math.min(pixels, Math.max(16384, Math.ceil(pixels * s2Ratio))) : 0;
   const mixedNodesWordBase = slab2WordBase + slab2Cap * SPARSE_CLOSURE_SLAB_WORDS;
   // With single-bin partial 8x8 tiles staying tile-aligned, mixed staging only serves true multi-bin tiles (<1%).
   const mixedRatio = pixels <= 300_000 ? 0.03125 : 0.01;

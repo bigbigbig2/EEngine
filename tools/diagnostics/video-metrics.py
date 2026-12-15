@@ -217,7 +217,7 @@ def score_directory(root):
     fps = float(summary.get("fps", 60))
     sharp_tl = {int(x["frame"]): x for x in summary.get("sharpnessTimeline", [])}
 
-    eng_list, ref_list, frame_rows = [], [], []
+    eng_list, ref_list, cyc_list, cyc_a_list, cyc_b_list, frame_rows = [], [], [], [], [], []
     has_cycles = False
     for f in range(n_frames):
         tag = f"{f:03d}"
@@ -231,11 +231,20 @@ def score_directory(root):
         write_jpg(os.path.join(frames_dir, f"f{tag}_flip.jpg"), heat)
         cyc = load_rgb(os.path.join(frames_dir, f"f{tag}_cycles.png"))
         cyc_flip = None
+        t2_cyc_flip = None
         if cyc is not None:
             has_cycles = True
+            cyc_list.append(cyc)
             write_jpg(os.path.join(frames_dir, f"f{tag}_cycles.jpg"), cyc)
             cfl, _ = flip_frame(cyc, eng)
             cyc_flip = cfl["flipMean"]
+            tcfl, _ = flip_frame(cyc, ref)
+            t2_cyc_flip = tcfl["flipMean"]
+        cyc_a = load_rgb(os.path.join(frames_dir, f"f{tag}_cyclesA.png"))
+        cyc_b = load_rgb(os.path.join(frames_dir, f"f{tag}_cyclesB.png"))
+        if cyc_a is not None and cyc_b is not None:
+            cyc_a_list.append(cyc_a)
+            cyc_b_list.append(cyc_b)
 
         sr = sharp_tl.get(f, {}).get("sharpRatioMedian")
         if sr is None:
@@ -249,12 +258,48 @@ def score_directory(root):
                 "sharpRatio": sr,
                 "maxVelocityPx": sharp_tl.get(f, {}).get("maxVelocityPx", 0),
                 **({"cyclesFlipMean": cyc_flip} if cyc_flip is not None else {}),
+                **({"t2VsCyclesFlipMean": t2_cyc_flip} if t2_cyc_flip is not None else {}),
             }
         )
 
     ref_fhwc = np.stack(ref_list, axis=0)
     eng_fhwc = np.stack(eng_list, axis=0)
     vj = video_jod(ref_fhwc, eng_fhwc, fps)
+
+    t2_vs_cycles = None
+    live_vs_cycles = None
+    if len(cyc_list) == n_frames and n_frames > 0:
+        cyc_fhwc = np.stack(cyc_list, axis=0)
+        t2_c_flips = [r["t2VsCyclesFlipMean"] for r in frame_rows if "t2VsCyclesFlipMean" in r]
+        live_c_flips = [r["cyclesFlipMean"] for r in frame_rows if "cyclesFlipMean" in r]
+        t2_vs_cycles = {
+            "videoJod": video_jod(cyc_fhwc, ref_fhwc, fps),
+            "flip": {
+                "mean": round(float(np.mean(t2_c_flips)), 4),
+                "p95": round(float(np.percentile(t2_c_flips, 95)), 4),
+                "max": round(float(np.max(t2_c_flips)), 4),
+            },
+        }
+        live_vs_cycles = {
+            "videoJod": video_jod(cyc_fhwc, eng_fhwc, fps),
+            "flip": {
+                "mean": round(float(np.mean(live_c_flips)), 4),
+                "p95": round(float(np.percentile(live_c_flips, 95)), 4),
+                "max": round(float(np.max(live_c_flips)), 4),
+            },
+        }
+
+    cycles_self_noise = None
+    if len(cyc_a_list) == n_frames and len(cyc_b_list) == n_frames and n_frames > 0:
+        ca_fhwc = np.stack(cyc_a_list, axis=0)
+        cb_fhwc = np.stack(cyc_b_list, axis=0)
+        sn_vj = video_jod(ca_fhwc, cb_fhwc, fps)
+        sn_flips = [flip_frame(ca_fhwc[i], cb_fhwc[i])[0]["flipMean"] for i in range(n_frames)]
+        cycles_self_noise = {
+            "videoJod": sn_vj,
+            "flipMean": round(float(np.mean(sn_flips)), 4),
+            "passes9_7": bool(sn_vj["videoJod"] >= 9.7),
+        }
 
     flips = [r["flipMean"] for r in frame_rows]
     sharps = [r["sharpRatio"] for r in frame_rows]
@@ -264,6 +309,9 @@ def score_directory(root):
         "caseId": summary.get("caseId"),
         "fps": fps,
         "renderScale": summary.get("renderScale", 1.0),
+        "domain": summary.get("domain"),
+        "instantShutter": summary.get("instantShutter", True),
+        "useMotionBlur": summary.get("useMotionBlur", False),
         "outputResolution": summary.get("outputResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
         "internalResolution": summary.get("internalResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
         "dynamics": summary.get("dynamics"),
@@ -282,6 +330,9 @@ def score_directory(root):
         },
         "motionShimmer": summary.get("motionShimmer"),
         "hasCyclesAnchors": has_cycles,
+        **({"t2VsCycles": t2_vs_cycles} if t2_vs_cycles is not None else {}),
+        **({"liveVsCycles": live_vs_cycles} if live_vs_cycles is not None else {}),
+        **({"cyclesSelfNoise": cycles_self_noise} if cycles_self_noise is not None else {}),
         "frames": frame_rows,
     }
     with open(os.path.join(root, "video-metrics.json"), "w", encoding="utf-8") as f:
@@ -289,7 +340,20 @@ def score_directory(root):
     html = VIDEO_PAGE.replace("__DATA__", json.dumps(out, ensure_ascii=False))
     with open(os.path.join(root, "video-ab.html"), "w", encoding="utf-8") as f:
         f.write(html)
-    print(json.dumps({"stage": "video-metrics", "videoJod": vj, "flip": out["flip"], "sharpness": out["sharpness"]}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "stage": "video-metrics",
+                "videoJod": vj,
+                "flip": out["flip"],
+                "sharpness": out["sharpness"],
+                **({"t2VsCycles": t2_vs_cycles} if t2_vs_cycles is not None else {}),
+                **({"liveVsCycles": live_vs_cycles} if live_vs_cycles is not None else {}),
+                **({"cyclesSelfNoise": cycles_self_noise} if cycles_self_noise is not None else {}),
+            },
+            ensure_ascii=False,
+        )
+    )
     return out
 
 

@@ -271,7 +271,7 @@ export async function runRestirDiParityGpu() {
     renderer.fsr3_enabled = false;
 
     // -------------------------------------------------------------------------
-    // Case 3: 64-light Mode B O(1) scaling + 16 B/px reservoir + Local VSM visibility feedback
+    // Case 3: 64-light MegaLightsV2 O(1) scaling + 16 B/px RGB9E5 history (0 B retired Mode B reservoirs) + Local VSM
     // -------------------------------------------------------------------------
     const scene3 = new Scene();
     scene3.physical_environment.setSource("none");
@@ -285,14 +285,21 @@ export async function runRestirDiParityGpu() {
     const view3 = renderer.createView({ scene: scene3, camera, target, fixedExposure: 1, temporal: true });
     await renderer.prepare(scene3);
     await drawN(view3, 16);
-    const modeBBytes = [...renderer.viewStates.values()].find((v) => v.surface.restirReservoirBytes > 0)?.surface.restirReservoirBytes ?? 0;
+    const retiredReservoirBytes = [...renderer.viewStates.values()].reduce(
+      (sum, v) => sum + v.surface.restirReservoirBytes,
+      0
+    );
+    assert.equal(retiredReservoirBytes, 0, `Retired Mode B reservoirs must remain 0 B, got ${retiredReservoirBytes}`);
+    const megaV2Bytes =
+      [...renderer.viewStates.values()].find((v) => v.surface.megaLightsV2HistoryBytes > 0)?.surface
+        .megaLightsV2HistoryBytes ?? 0;
     assert.equal(
-      modeBBytes,
-      W * H * 16 * 2,
-      `Mode B must allocate exactly 2 x 16 B/px reservoirs (${W * H * 32}), got ${modeBBytes}`
+      megaV2Bytes,
+      W * H * 16,
+      `MegaLightsV2 64-light must allocate exactly 16 B/px RGB9E5 history (${W * H * 16}), got ${megaV2Bytes}`
     );
     const modeBRoi = await readRoiStats(renderer.device, target, 80, 72, 176, 136);
-    assert.ok(modeBRoi.luma > 0.02 && Number.isFinite(modeBRoi.luma), `Mode B 64-light luma invalid: ${modeBRoi.luma}`);
+    assert.ok(modeBRoi.luma > 0.02 && Number.isFinite(modeBRoi.luma), `MegaLightsV2 64-light luma invalid: ${modeBRoi.luma}`);
 
     // Enable Local VSM on 4 shadow-casting SpotLights with an occluder box -> Mode B visibility feedback!
     const scene4 = new Scene();
@@ -433,7 +440,8 @@ export async function runRestirDiParityGpu() {
       exactLuma: Number(exactLuma.toFixed(5)),
       modeAReservoirBytes,
       epoxyMaxFlickerPct: Number((maxFlicker * 100).toFixed(4)),
-      modeB64ReservoirBytes: modeBBytes,
+      modeB64ReservoirBytes: retiredReservoirBytes,
+      megaV2HistoryBytes: megaV2Bytes,
       modeB64Luma: Number(modeBRoi.luma.toFixed(5)),
       overflow65ErrPct: {
         slot10Width2: Number((errSlot10 * 100).toFixed(3)),

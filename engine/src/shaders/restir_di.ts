@@ -570,11 +570,6 @@ fn restir_ign_step(pixel: vec2u, step_index: u32, frame_index: u32) -> f32 {
   return fract(ign + outer_phase);
 }
 
-fn restir_ign_step_fast(ign0: f32, step_index: u32, frame_seed: u32) -> f32 {
-  let h = restir_pcg((step_index * 374761393u) ^ frame_seed);
-  return fract(ign0 + f32(h >> 8u) * (1.0 / 16777216.0));
-}
-
 fn restir_id_tag10(instance_id: u32) -> u32 {
   return select(0u, 1u + ((instance_id - 1u) % 1023u), instance_id != 0u);
 }

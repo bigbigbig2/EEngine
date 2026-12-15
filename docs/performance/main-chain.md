@@ -138,6 +138,18 @@ verifies:
 | 8-seed OpenPBR 1.1 Cycles 6 机位观感（`displaySelfCheck 6/6 PASS`） | 均 `JOD 8.0988` / 均 `FLIP 0.2224` | 均 **`JOD 8.2702 (+0.1714)`** / 均 **`FLIP 0.1362 (-38.8%!)`** | 6/6 机位 JOD 与 FLIP 全线跃升：`hall 7.940 (0.1296)`、`floor 8.134 (0.1363)`、`shafts 8.544 (0.1276)`、`corridor 8.311 (0.1335)`、`atrium 8.199 (0.1776)`、`glass 8.493 (0.1125 / <0.1 51.9%)`；目视镀铬球棋盘格黑块与移动高光条全消除 |
 | 全量修改核 RGA ISA（`gfx1100`） | — | **30/30 核 `0 B spill / 0 error`** | `refl_shade_screen 70 VGPR`、`refl_denoise 95 VGPR`、`refl_shade_world 122 VGPR / 0 B spill`、`gi_surface_cache_* 0 B spill`、`solid_glass 108 VGPR` |
 
-未做：`V2-W4B`（材质生态扩展、GPU 蒙皮）未开卡；1650 Ti 跨卡实测留待第二设备在 **J** 补齐；`R9/R4/R5` 接入 `NativeTaaRuntime` 与 60 FPS 连续样条视频/`G-SR1` 归下一串行卡 **I/TSR-b**。
+未做：`V2-W4B`（材质生态扩展、GPU 蒙皮）未开卡；1650 Ti 跨卡实测留待第二设备在 **J** 补齐；`H/M7` 人工目视审查发现的屏外体素块/半分辨清漆锯齿/半粗糙椒盐噪点与反射耗时由专项返工卡 **H/M7-R** 根治。
+
+## 8. Card I/TSR-b（`R9/R4` 反射虚像接入 + `R5` 独立透明超分稳定 + Mode A `restir-di-parity` 根因修复 + 60 FPS Cycles 视频与 `G-SR1` 首轮标定，2026-12-15）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`，`1920–1935 MHz` 解锁 Boost）、1920×1080、严格串行单 GPU。原始收据：`.local/diagnostics/video-gsr1-1x/`、`.local/diagnostics/video-gsr1-067x/`、`.local/diagnostics/video-res-switch/`、`.local/diagnostics/roofline-audit-20261215-{010133,010257}/`、`.local/validation/card-i-tsr-b-gsr1.json`。
+
+| 维度 / 项目 | 改动前 / 门禁 | **Card I/TSR-b 实测结果** | 备注与诚实归因 |
+| --- | ---: | ---: | --- |
+| `restir-di-parity`（5/5 GPU Oracle） | Case 2 `2.706%` FAIL | **5/5 PASS（`epoxyMaxFlickerPct = 0.0376% <= 0.5%`）** | 根因定位并修复 2 个真引擎 Bug：① 删 `restir_ign_step_fast` 跨步相关采样，改用无冲突 `4 KiB` LDS 单 `U` 逆 CDF + 24-bit Weyl 黄金角旋转；② `SparseTileClosurePool` 小分辨（`<=300k px`）改 `1.0` 且高分辨异步水位自动扩容防静默丢瓦片；`modeAReservoirBytes = modeB64ReservoirBytes = 0`，`megaV2HistoryBytes = 786,432 B` |
+| `NativeTaaRuntime` `R9/R4` 与 `R5` 独立透明 | 静态 `0.45` 盲反应度 / 1-tap 双线性透明 | **`R9/R4` 接入 + `@compute 8×8` `R5` 9-tap 去振铃 Lanczos2 + 曝光补偿时域稳定** | 4/4 TSR 核 `0 B spill (max 82 VGPR)`、`separate_translucency_composite_r5 82 VGPR / 0 B spill`；`separate-translucency` (`0.67× == 1.0×`, `vacatedDiff = 0`)、`card-h-m7-hybrid-reflections` 4/4、`card-i-m6-media-glass` 5/5 全部 PASS，关态严格 `0 B` |
+| `pg-lighting-parity` `1.0×` vs `0.67×` Roofline（`hall/floor/atrium`） | `>= 30.0%` 净省 | **`16.839 ms → 10.608 ms`（净省 `37.0%` PASS）** | `1.0×` `16.579 / 16.937 / 17.001 ms`（较 H/M7 零退化）、`0.67×` `10.441 / 10.542 / 10.841 ms`；`cov = 1.00 / storm = 0`、`R5` `0.144 ms` |
+| 60 FPS 连续样条视频 `G-SR1`（`cornell → specular` 12f + 2-seed 128 spp 瞬时快门 Cycles） | `ΔvideoJod <= 0.15` / `selfNoise >= 9.7` | `cyclesSelfNoise = 9.800 JOD` **PASS**；`resolution-switch (1.0→0.67→1.0)` `7.596 JOD` **PASS**；`ΔstaticJod = 0.046`、`sharpness 0.9905 vs 0.9850`；**`ΔvideoJod = +0.684 JOD` FAIL（挂账 `H/M7-R` 复测）** | `1.0× live/T2 = 8.322 JOD (temporalPenalty = -0.265)` vs `0.67× = 7.638 JOD (temporalPenalty = +0.373)`；差值几乎全部来自 `0.67×` 下 `H/M7` 半分辨反射（`1/9` 像素密度）在光泽地板上的时域闪烁；待 **Card H/M7-R** 切至全内部分辨率 + 多级 Specular Denoiser 后复测 `G-SR1`，GTX 1650 Ti 实测留待第二设备 |
+
 
 

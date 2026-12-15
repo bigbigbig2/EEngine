@@ -47,9 +47,10 @@ test("V2-W4A RenderQuality presets preserve 1.00x default and honor explicit ren
 
   const balancedPreset = resolveRenderQualityPreset("balanced");
   assert.deepEqual(balancedPreset, RENDER_QUALITY_PRESETS.balanced);
-  assert.equal(balancedPreset.sseThreshold, 1.5);
-  assert.equal(balancedPreset.motionSseScale, 2);
-  assert.equal(balancedPreset.peripherySseBoost, 0.35);
+  // Card I/TSR-b: `balanced` geometry LOD is decoupled from `renderScale: 0.67` (matches `quality`).
+  assert.equal(balancedPreset.sseThreshold, 1);
+  assert.equal(balancedPreset.motionSseScale, 1.5);
+  assert.equal(balancedPreset.peripherySseBoost, 0);
   assert.equal(balancedPreset.enableTsr, true);
 
   assert.throws(() => validateRendererConfig({ quality: "ultra" }), RangeError);

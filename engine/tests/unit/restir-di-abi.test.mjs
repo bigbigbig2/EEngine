@@ -205,7 +205,8 @@ test("ReSTIR DI Mode A and Mode B WGSL kernels retain ABI sentinel, visibility f
   assert.match(modeA, /restir_glossy_weight\(/);
   assert.match(modeA, /restir_wg_eval_mode_a\(/);
   assert.match(modeA, /var<workgroup> wg_lights: array<RestirCachedLight, 16>;/);
-  assert.match(modeA, /restir_ign_step_fast\(/);
+  assert.match(modeA, /var<workgroup> wg_phat: array<f32, 1024>;/);
+  assert.doesNotMatch(modeA, /restir_ign_step_fast\(/);
   assert.equal((modeA.match(/restir_shade_preshadowed_split\(/g) ?? []).length, 2, "single call site + def");
 
   const modeBInit = opaqueDeferredRestirModeBInitialWgsl();
