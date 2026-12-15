@@ -72,11 +72,23 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
 
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
+    let axis_u_blk = u32(axis_f);
     for (var b = 0u; b < 4u; b++) {
       let vb = LOCAL_VSM_VOGEL_8[b * 2u] * search_texels;
       let off = vec2f(rot_cs.x * vb.x - rot_cs.y * vb.y, rot_cs.y * vb.x + rot_cs.x * vb.y);
-      let sample_c = vec2i(clamp(center_texel + off, slot_min, slot_max));
-      let d_map = textureLoad(vsm_atlas_depth, sample_c, 0);
+      // Cross-page blocker lookup (LOCAL_VSM_BORDER == 0): prevents blocker taps near page seams from
+      // clamping inside a lit page and returning blocker_count == 0 -> horizon_vis (floating yellow blob leak!).
+      let d_map = local_vsm_load_depth_cross_page(
+        sample_face_idx,
+        resolved_mip,
+        axis_u_blk,
+        resolved_page,
+        page_uv,
+        off,
+        origin,
+        slot_min,
+        slot_max
+      );
       if (d_map > ref_depth) {
         blocker_sum += local_vsm_linearize_depth(d_map, near_p, far_p);
         blocker_count += 1.0;
@@ -255,6 +267,48 @@ fn local_vsm_sample_tap_cross_page(
   }
   let uv = clamp(origin + target_local, slot_min, slot_max) * atlas_inv_size;
   return textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
+}
+
+fn local_vsm_load_depth_cross_page(
+  face_idx: u32,
+  resolved_mip: u32,
+  axis_u: u32,
+  resolved_page: vec2u,
+  page_uv: vec2f,
+  offset_texels: vec2f,
+  origin: vec2f,
+  slot_min: vec2f,
+  slot_max: vec2f
+) -> f32 {
+  let target_local = page_uv * f32(LOCAL_VSM_PAGE_SIZE) + offset_texels;
+  let border_f = f32(LOCAL_VSM_BORDER);
+  let page_f = f32(LOCAL_VSM_PAGE_SIZE);
+  if (all(target_local >= vec2f(-border_f + 0.5)) && all(target_local <= vec2f(page_f + border_f - 0.5))) {
+    return textureLoad(vsm_atlas_depth, vec2i(clamp(origin + target_local, slot_min, slot_max)), 0);
+  }
+  let full_texel = vec2f(resolved_page) * page_f + target_local;
+  let max_texel = f32(axis_u) * page_f - 0.5;
+  let clamped_full = clamp(full_texel, vec2f(0.5), vec2f(max_texel));
+  let nbr_page = min(vec2u(clamped_full / page_f), vec2u(axis_u - 1u));
+  if (all(nbr_page == resolved_page)) {
+    return textureLoad(vsm_atlas_depth, vec2i(clamp(origin + target_local, slot_min, slot_max)), 0);
+  }
+  let nd = local_vsm_read_descriptor(face_idx, resolved_mip, nbr_page);
+  let ns = (nd >> 24u) & 0xfu;
+  if (ns == LOCAL_VSM_DESC_EMPTY) {
+    return 0.0;
+  }
+  if (ns == LOCAL_VSM_DESC_VALID) {
+    let nsx = f32(nd & 0x3ffu);
+    let nsy = f32((nd >> 10u) & 0x3ffu);
+    let stride = f32(LOCAL_VSM_SLOT_STRIDE);
+    let n_origin = vec2f(nsx * stride + border_f, nsy * stride + border_f);
+    let n_min = vec2f(nsx * stride + 0.5, nsy * stride + 0.5);
+    let n_max = vec2f((nsx + 1.0) * stride - 0.5, (nsy + 1.0) * stride - 0.5);
+    let n_local = clamped_full - vec2f(nbr_page) * page_f;
+    return textureLoad(vsm_atlas_depth, vec2i(clamp(n_origin + n_local, n_min, n_max)), 0);
+  }
+  return textureLoad(vsm_atlas_depth, vec2i(clamp(origin + target_local, slot_min, slot_max)), 0);
 }
 
 fn local_vsm_sample_depth_bilinear(
@@ -447,17 +501,21 @@ fn vsm_sample_local_shadow_mode(
       } else if (s0 == LOCAL_VSM_DESC_EMPTY) {
         return horizon_vis;
       } else if (resolved_mip < LOCAL_VSM_MIP_COUNT - 1u) {
-        let coarse_mip = LOCAL_VSM_MIP_COUNT - 1u;
-        let axc = local_vsm_mip_axis(coarse_mip);
-        let cpage = min(vec2u(uv_clamped * f32(axc)), vec2u(axc - 1u));
-        let dc = local_vsm_read_descriptor(sample_face_idx, coarse_mip, cpage);
-        let sc = (dc >> 24u) & 0xfu;
-        if (sc == LOCAL_VSM_DESC_VALID) {
-          re_desc = dc;
-          re_mip = coarse_mip;
-          re_page = cpage;
-        } else if (sc == LOCAL_VSM_DESC_EMPTY) {
-          return horizon_vis;
+        // Walk progressively coarser mips (resolved_mip+1 .. mip 4) instead of jumping straight to mip 4
+        // (prevents 11 cm mip-4 texel bias from leaking orbiting point light past thin doorframes/boxes).
+        for (var cm = resolved_mip + 1u; cm < LOCAL_VSM_MIP_COUNT; cm++) {
+          let axc = local_vsm_mip_axis(cm);
+          let cpage = min(vec2u(uv_clamped * f32(axc)), vec2u(axc - 1u));
+          let dc = local_vsm_read_descriptor(sample_face_idx, cm, cpage);
+          let sc = (dc >> 24u) & 0xfu;
+          if (sc == LOCAL_VSM_DESC_VALID) {
+            re_desc = dc;
+            re_mip = cm;
+            re_page = cpage;
+            break;
+          } else if (sc == LOCAL_VSM_DESC_EMPTY) {
+            return horizon_vis;
+          }
         }
       }
       if (re_desc != 0u) {

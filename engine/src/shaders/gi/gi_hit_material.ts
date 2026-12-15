@@ -53,6 +53,7 @@ struct GiHitMaterial {
   emission: vec3f,
   tangentNormal: vec3f,
   packedSpec: f32,
+  packedCoat: f32,
 }
 
 fn gi_hit_interpolate(first: array<vec4f, ${count}>, second: array<vec4f, ${count}>,
@@ -105,13 +106,10 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
     clamp(sqrt(sqrt(rb2 * rb2 + 2.0 * coat * rc2 * rc2)), 0.002, 1.0),
     coat > 0.0
   );
-  let f0Coat = 0.04 * coat;
-  let f0Eff = clamp(f0Base * (1.0 - f0Coat) + vec3f(f0Coat), vec3f(0.0), vec3f(1.0));
-  let basePeak = max(f0Base.r, max(f0Base.g, f0Base.b)) * (1.0 - f0Coat);
-  let coatSpecShare = select(0.0, clamp(f0Coat / max(f0Coat + basePeak, 1.0e-4), 0.0, 1.0), coat > 0.0);
-  let rEff = clamp(mix(roughness, coatR, coatSpecShare), 0.002, 1.0);
-  // Floorless sqrt encoding matching deferred RT1 codec (unlocks F0 < 0.04 e.g. water 0.0204 & roughness 0.002).
-  let specWord = pack4x8unorm(vec4f(sqrt(f0Eff), sqrt(rEff)));
+  // Floorless sqrt encoding matching deferred RT1 codec: preserves un-smeared OpenPBR base lobe (f0Base, r_b')
+  // and packs independent clearcoat (coatFactor, sqrt(coatRoughness)) into emission.w (0 B extra VRAM).
+  let specWord = pack4x8unorm(vec4f(sqrt(f0Base), sqrt(roughness)));
+  let coatWord = select(0u, pack4x8unorm(vec4f(coat, sqrt(coatR), 0.0, 0.0)), coat > 0.0);
   let baseDiff = color * (1.0 - metallic);
   let k0 = 0.59635;
   let tirRatio = select(
@@ -122,7 +120,7 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let emission = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
-  return GiHitMaterial(baseDiff * tirRatio, emission, normal, bitcast<f32>(specWord));
+  return GiHitMaterial(baseDiff * tirRatio, emission, normal, bitcast<f32>(specWord), bitcast<f32>(coatWord));
 }`}
 `;
 }

@@ -318,16 +318,19 @@ fn vbao_accumulate_horizon(
     return occ_mask;
   }
   let vf = dot(delta, proj_n);
-  // 1.15 deg grazing floor self-occlusion guard (sin^2(1.15 deg) ~ 0.0004).
-  if (vf <= 0.0 || vf * vf <= 0.0004 * dist2) {
+  // 3.6 deg faceted-mesh grazing self-occlusion guard (sin^2(3.6 deg) ~ 0.004):
+  // prevents rows=20 curved spheres/cylinders (4.5 deg half-chord) from self-occluding their poles
+  // into black speckles while preserving all real >= 4 deg contact crevices.
+  if (vf <= 0.0 || vf * vf <= 0.004 * dist2) {
     return occ_mask;
   }
   let uf = dot(delta, t_slice);
   let inv_l1 = 1.0 / max(abs(uf) + vf, 1.0e-6);
   let rf = uf * inv_l1;
   let sin_f = rf * (1.80 - 0.80 * abs(rf));
-  // Single angular-thickness shift toward the horizon (thin bars leave open bits below; solid walls reach +-1).
-  let tau_sin = min(tau_m * inv_l1 * 1.45, 1.0);
+  // Single angular-thickness shift toward the horizon, capped below 1.0 so a single close grazing chord
+  // cannot saturate all 16 horizon bits on one side and crush glossy metal specular occlusion to zero.
+  let tau_sin = min(tau_m * inv_l1, 0.85);
   let sgn = select(-1.0, 1.0, uf >= 0.0);
   let sin_b = clamp(sin_f + sgn * tau_sin, -1.0, 1.0);
   let atten = clamp(1.0 - dist2 * inv_radius2, 0.0, 1.0);
@@ -369,8 +372,11 @@ fn vbao_eval_16tap_hzb(
 
   var norm_v = (${paramsIdent}.view_matrix * vec4f(world_normal, 0.0)).xyz;
   norm_v = norm_v * inverseSqrt(max(dot(norm_v, norm_v), 1.0e-12));
-  if (dot(norm_v, view_v) < -0.25) {
-    norm_v = norm_v - view_v * (dot(norm_v, view_v) + 0.25);
+  // Clamp back-facing / grazing shading normals slightly toward view_v (dot >= 0.02) so proj_n never
+  // flips backward onto -view_v on curved silhouettes and sphere poles (prevents black specular caps).
+  let nv_v = dot(norm_v, view_v);
+  if (nv_v < 0.02) {
+    norm_v = norm_v + view_v * (0.02 - nv_v);
     norm_v = norm_v * inverseSqrt(max(dot(norm_v, norm_v), 1.0e-12));
   }
   let refl_v = reflect(-view_v, norm_v);
@@ -458,10 +464,13 @@ fn vbao_eval_16tap_hzb(
           if (mip == 0i) {
             lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
           } else {
+            // vbao_depth_pyramid is builtHzb: mip 0 is half-res (dims >> 1), .g stores nearest maxReverseZ.
+            // Indexing pyramid_mip = mip - 1 eliminates 2x OOB reads on the right/bottom halves of the screen.
+            let pyramid_mip = min(mip - 1i, max_mip);
             let u_mip = u32(mip);
-            let mdims = max(dims_i >> vec2u(u_mip), vec2i(1));
+            let mdims = max(vec2i(textureDimensions(vbao_depth_pyramid, pyramid_mip)), vec2i(1));
             let mp = clamp(p >> vec2u(u_mip), vec2i(0), mdims - vec2i(1));
-            lz = vbao_linear_depth(textureLoad(vbao_depth_pyramid, mp, mip).r);
+            lz = vbao_linear_depth(textureLoad(vbao_depth_pyramid, mp, pyramid_mip).g);
             s_ndc = (vec2f(mp) + vec2f(0.5)) * f32(1u << u_mip) * ndc_per_px + ndc_add;
           }
           if (lz > 1.0e-4) {
@@ -489,7 +498,7 @@ fn vbao_eval_16tap_hzb(
     let sin_r = ru * inv_r;
     let cos_r = rv * inv_r;
     let so_s = vbao_bitmask_ggx_slice(occ_mask, sin_r, cos_r, sin_beta_base, cos_beta_base);
-    let sw = r_len2 + 0.02;
+    let sw = (r_len2 + 0.02) * proj_n_len;
     so_base_sum += so_s * sw;
     so_base_w += sw;
 

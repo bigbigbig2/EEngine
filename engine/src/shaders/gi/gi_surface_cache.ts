@@ -1768,13 +1768,20 @@ fn gi_surface_cache_find_ready_readonly_at_lod(p: vec3f, axis: u32, lod: u32) ->
   return gi_surface_cache_find_ready_readonly_cell(cell, axis, lod);
 }
 
-/** Read-only 2x2 tangent-plane bilinear interpolation of converged indirect irradiance
- * (E_ind, excluding direct E_loc which NativeSurface shades directly) at an explicit LOD. */
-fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, axis: u32, lod: u32) -> vec4f {
+/** Read-only 2x2 tangent-plane bilinear interpolation of indirect irradiance
+ * (E_ind, excluding direct E_loc which NativeSurface shades directly) at an explicit LOD.
+ * Straddle-safe across integer cell planes ({n0, nAlt}) with thin-wall normal/plane guard,
+ * and accepts dirty-clamped warm cells (ind.w > 0.05) so smooth/dynamic invalidations never
+ * drop thin grazing faces into unresolved black holes. */
+fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, n: vec3f, axis: u32, lod: u32) -> vec4f {
   let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
   let posCell = p / s;
   let baseCell = vec3i(floor(posCell));
   let nAxis = axis >> 1u;
+  let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
+  let n0 = i32(floor(posN));
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let planeTol = 0.65 * s;
   var uAxis = 0u;
   var vAxis = 2u;
   if nAxis == 0u {
@@ -1798,25 +1805,52 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, axis: u32, lod: u3
   var wSum = 0.0;
   for (var dv = 0; dv <= 1; dv++) {
     for (var du = 0; du <= 1; du++) {
-      var c = baseCell;
-      c[uAxis] = u0 + du;
-      c[vAxis] = v0 + dv;
-      let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
-      if slot < 0 {
+      var bestInd = vec4f(0.0);
+      var bestPlaneD = planeTol;
+      for (var ns = 0u; ns < 2u; ns++) {
+        var c = baseCell;
+        c[nAxis] = select(n0, nAlt, ns == 1u);
+        c[uAxis] = u0 + du;
+        c[vAxis] = v0 + dv;
+        let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
+        if slot < 0 {
+          continue;
+        }
+        let uSlot = u32(slot);
+        let g = gi_surface_cache_read_geometry(uSlot);
+        if dot(g.normal, n) < 0.5 {
+          continue;
+        }
+        let planeD = abs(dot(g.position - p, n));
+        if planeD > bestPlaneD {
+          continue;
+        }
+        let ind = gi_surface_cache_read_indirect(uSlot);
+        if ind.w <= 0.05 {
+          continue;
+        }
+        bestInd = ind;
+        bestPlaneD = planeD;
+        if ns == 0u && ind.w >= 1.0 && planeD <= 0.35 * s {
+          break;
+        }
+      }
+      if bestInd.w <= 0.05 {
         continue;
       }
-      let ind = gi_surface_cache_read_indirect(u32(slot));
-      if ind.w < 1.0 {
-        continue;
-      }
-      // Attenuate 1-2 ray newly-birthed SurfaceCache voxels so single-ray sky/dark outliers
-      // cannot stamp 150-250 px cyan/black blobs on disoccluded walls.
-      let convW = saturate((ind.w - 1.0) * (1.0 / 5.0));
-      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1) * max(convW, 0.05);
+      // Dirty-clamped cells (ind.w == GI_SURFACE_CACHE_DUAL_RESET_COUNT = 0.2) retain valid warm
+      // prior E_ind.xyz; keep their coverage weight >= 0.45 so gi_world_irradiance never drops to
+      // ready = false during continuous light/object motion while still down-weighting 1-ray newborns.
+      let convW = select(
+        max(saturate(bestInd.w * 0.25), 0.35),
+        0.55,
+        bestInd.w < 0.95
+      );
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1) * convW;
       if bw <= 1e-4 {
         continue;
       }
-      acc += max(ind.xyz, vec3f(0.0)) * bw;
+      acc += max(bestInd.xyz, vec3f(0.0)) * bw;
       wSum += bw;
     }
   }
@@ -1838,15 +1872,15 @@ fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let axis = gi_surface_cache_axis(n);
-  var sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod);
+  var sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, n, axis, lod);
   if sampled.w < 0.25 && lod < 4u {
-    let coarse = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod + 1u);
+    let coarse = gi_surface_cache_sample_indirect_readonly_at_lod(p, n, axis, lod + 1u);
     if coarse.w > sampled.w {
       sampled = coarse;
     }
   }
   if sampled.w < 0.25 && lod > 0u {
-    let fine = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod - 1u);
+    let fine = gi_surface_cache_sample_indirect_readonly_at_lod(p, n, axis, lod - 1u);
     if fine.w > sampled.w {
       sampled = fine;
     }
@@ -1863,16 +1897,16 @@ fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
 /**
  * Plane-checked, integer-slice straddle-safe single-LOD indirect radiance (D = E_ind / PI) for exact
  * CWBVH-8 Hit Lighting:
- *   - Core 2x2 C1-Hermite bilinear coplanar cells weighted by sample convergence so newborn 1-ray cells
- *     never stamp noise dots;
- *   - On LOD 0 (s = 0.125 m), expands pre-albedo E_ind across 8 Gaussian-weighted outer coplanar cells
- *     (0.625 m span, ~12 independent cells = ~200-400 bounce rays, strict dot >= 0.88 && planeD <= 0.35*s)
- *     so ceilings/walls lit by small sunlit patches are silky-smooth while high-frequency albedo/emission/direct
- *     remain 100% pixel-exact from CWBVH-8 + GiSceneMaterials;
- *   - Relaxed bevel fallback on the SAME signed axis prevents black 90-deg SDF corner creases without
- *     thin-wall leakage;
- *   - Zero steady-state atomics (life >= 240), lazy keep-alive touch when life < 240, and miss-only birth
- *     (sampled.w < 0.25) so off-screen walls reflected only in mirrors warm up immediately and never evict.
+ *   - When expandRing is true (primary LOD 0..2), evaluates a single-loop 4x4 separable C1 quartic
+ *     coplanar kernel w1(du)*w1(dv) with w1(t) = max(1 - t^2/4, 0)^2 over (u0-1..u0+2, v0-1..v0+2).
+ *     Because w1(+-2) = 0 and w1'(+-2) = 0, cells enter and leave the 4x4 stencil with exact C1
+ *     continuity (zero visible SHaRC cell grid boundaries) while averaging up to 16 independent cells
+ *     (~300-500 bounce rays) under strict coplanar guards (dot >= 0.88, d <= 0.35 * s) so 90-deg
+ *     wall corners and thin doorway jambs never bleed.
+ *   - Fallback passes (expandRing == false) keep the lean 2x2 C1-Hermite bilinear stencil on the same
+ *     single textual lookup call site (minimal ISA & VGPR footprint).
+ *   - Straddle-safe {n0, nAlt} checks n0 first and short-circuits when converged (ind.w >= 4.0),
+ *     eliminating integer-plane mottling without doubling steady-state hash reads.
  */
 fn gi_world_indirect_radiance_at_lod_checked(
   p: vec3f,
@@ -1891,9 +1925,20 @@ fn gi_world_indirect_radiance_at_lod_checked(
   let n0 = i32(floor(posN));
   let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
   let planeTol = planeFrac * s;
+  let ringDot = max(minDot, 0.88);
+  let ringTol = min(planeTol, 0.35 * s);
 
-  let uF = select(posCell.x, posCell.y, nAxis == 0u) - 0.5;
-  let vF = select(posCell.z, posCell.y, nAxis == 2u) - 0.5;
+  let px = select(posCell.x, posCell.y, nAxis == 0u);
+  let py = select(posCell.z, posCell.y, nAxis == 2u);
+  // On LOD 0 (s = 0.125 m), sample the 4x4 C1 quartic kernel on a continuous 2-cell (0.25 m) macro grid
+  // so E_ind averages across a full 1.0 m coplanar disk (~320-640 bounce rays) with exact C1 continuity
+  // (w1(+-2) = 0, w1'(+-2) = 0 -> zero cell grid boundaries) and the exact same 16-tap cost.
+  let strideI = select(1, 2, expandRing && lod == 0u);
+  let strideF = f32(strideI);
+  let pxG = px / strideF;
+  let pyG = py / strideF;
+  let uF = pxG - 0.5;
+  let vF = pyG - 0.5;
   let u0 = i32(floor(uF));
   let v0 = i32(floor(vF));
   let lu = uF - f32(u0);
@@ -1904,97 +1949,90 @@ fn gi_world_indirect_radiance_at_lod_checked(
   var acc = vec3f(0.0);
   var wSum = 0.0;
   var coreW = 0.0;
-  var keptAlive = false;
-  for (var corner = 0u; corner < 4u; corner++) {
-    let du = i32(corner & 1u);
-    let dv = i32(corner >> 1u);
-    let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
-    if bw <= 1.0e-4 {
-      continue;
-    }
-    var cornerHit = false;
-    for (var ns = 0u; ns < 2u; ns++) {
-      let cn = select(n0, nAlt, ns == 1u);
-      let cand = gi_surface_cache_find_ready_readonly_cell(
-        gi_surface_cache_compose_cell(nAxis, cn, u0 + du, v0 + dv),
-        axis,
-        lod
-      );
-      if cand >= 0 {
-        let uSlot = u32(cand);
-        let geom = gi_surface_cache_read_geometry(uSlot);
-        let d = abs(dot(geom.position - p, n));
-        if dot(geom.normal, n) >= minDot && d <= planeTol {
-          if allowKeepAlive && !keptAlive {
-            let lifeWord = atomicLoad(&gi_surface_cache_life[uSlot]);
-            if (lifeWord & 0xffffu) < 240u {
-              atomicOr(&gi_surface_cache_life[uSlot], GI_SURFACE_CACHE_QUERIED_BIT);
-            }
-            keptAlive = true;
-          }
-          let ind = gi_surface_cache_read_indirect(uSlot);
-          if ind.w >= 0.5 {
-            // Weight mature converged cells (~12+ rays) 33:1 over 1-ray newborn straddle cells so exact
-            // integer-boundary walls (x = -6.0, y = 5.0, z = -5.0) never mottle when one slice is fresher.
-            let convW = max(saturate(ind.w * 0.08), 0.03);
-            let nw = bw * convW * max(1.0 - d / (planeTol + 0.02 * s), 0.1);
-            acc += max(ind.xyz, vec3f(0.0)) * nw;
-            wSum += nw;
-            cornerHit = true;
-          }
-        }
+  let lo = select(0, -1, expandRing);
+  let hi = select(1, 2, expandRing);
+  for (var oy = lo; oy <= hi; oy++) {
+    let gv = v0 + oy;
+    let dv = (f32(gv) + 0.5) - pyG;
+    let tv = max(1.0 - dv * dv * 0.25, 0.0);
+    let wv = tv * tv;
+    let inCoreY = oy >= 0 && oy <= 1;
+    let by = select(1.0 - fv, fv, oy == 1);
+    let cv = gv * strideI;
+    for (var ox = lo; ox <= hi; ox++) {
+      let gu = u0 + ox;
+      let isCore = inCoreY && ox >= 0 && ox <= 1;
+      var bw: f32;
+      if (expandRing) {
+        let du = (f32(gu) + 0.5) - pxG;
+        let tu = max(1.0 - du * du * 0.25, 0.0);
+        bw = (tu * tu) * wv;
+      } else {
+        bw = select(1.0 - fu, fu, ox == 1) * by;
       }
-    }
-    if cornerHit {
-      coreW += bw;
-    }
-  }
-  if expandRing && wSum > 1.0e-4 {
-    let px = uF + 0.5;
-    let py = vF + 0.5;
-    let uc = i32(floor(px));
-    let vc = i32(floor(py));
-    let ringTol = 0.35 * s;
-    // 4 cardinal coplanar taps with straddle-safe {n0, nAlt} fallback (skips nAlt when n0 already has a
-    // converged cell), averaging 8 independent cells (~160-240 bounce rays) with zero integer-plane mottling.
-    for (var r = 0u; r < 4u; r++) {
-      let rdx = select(0, select(-2, 2, r == 1u), r < 2u);
-      let rdy = select(select(-2, 2, r == 3u), 0, r < 2u);
-      let cu = uc + rdx;
-      let cv = vc + rdy;
+      if (bw <= 1.0e-4) {
+        continue;
+      }
+      let cu = gu * strideI;
+      let cellMinDot = select(ringDot, minDot, isCore);
+      let cellPlaneTol = select(ringTol, planeTol, isCore);
       var bestInd = vec4f(0.0);
-      for (var ns = 0u; ns < 2u; ns++) {
-        let cn = select(n0, nAlt, ns == 1u);
-        let rSlot = gi_surface_cache_find_ready_readonly_cell(
-          gi_surface_cache_compose_cell(nAxis, cn, cu, cv),
+      var bestPlaneD = cellPlaneTol;
+      let maxProbe = select(2u, 4u, strideI == 2);
+      for (var ns = 0u; ns < maxProbe; ns++) {
+        if (ns >= 2u && bestInd.w >= 0.5) {
+          break;
+        }
+        let cn = select(n0, nAlt, (ns & 1u) == 1u);
+        let altShift = select(0, 1, ns >= 2u);
+        let cand = gi_surface_cache_find_ready_readonly_cell(
+          gi_surface_cache_compose_cell(nAxis, cn, cu + altShift, cv + altShift),
           axis,
           lod
         );
-        if rSlot >= 0 {
-          let rGeom = gi_surface_cache_read_geometry(u32(rSlot));
-          if dot(rGeom.normal, n) >= 0.88 && abs(dot(rGeom.position - p, n)) <= ringTol {
-            let rInd = gi_surface_cache_read_indirect(u32(rSlot));
-            if rInd.w > bestInd.w {
-              bestInd = rInd;
+        if (cand >= 0) {
+          let uSlot = u32(cand);
+          let geom = gi_surface_cache_read_geometry(uSlot);
+          let d = abs(dot(geom.position - p, n));
+          if (dot(geom.normal, n) >= cellMinDot && d <= cellPlaneTol) {
+            let ind = gi_surface_cache_read_indirect(uSlot);
+            if (isCore && allowKeepAlive) {
+              // Keep live with QUERIED_BIT; only escalate cold cells (ind.w < 4) to DIRECT_BIT so
+              // off-screen walls never flood Tier-1 with thousands of already-warm cells.
+              let lifeWord = atomicLoad(&gi_surface_cache_life[uSlot]);
+              let wantBits = select(
+                GI_SURFACE_CACHE_QUERIED_BIT,
+                GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT,
+                ind.w < 4.0
+              );
+              if ((lifeWord & wantBits) != wantBits) {
+                atomicOr(&gi_surface_cache_life[uSlot], wantBits);
+              }
             }
-            if bestInd.w >= 6.0 {
-              break;
+            if (ind.w >= 0.5 && ind.w > bestInd.w) {
+              bestInd = ind;
+              bestPlaneD = d;
+              if (bestInd.w >= 12.0) {
+                break;
+              }
             }
           }
         }
       }
-      if bestInd.w >= 0.5 {
-        let dx = (f32(cu) + 0.5) - px;
-        let dy = (f32(cv) + 0.5) - py;
-        let gw = exp(-(dx * dx + dy * dy) * 0.18);
+      if (bestInd.w >= 0.5) {
+        // Weight mature converged cells (~12+ rays) 33:1 over 1-ray newborn straddle cells so exact
+        // integer-boundary walls (x = -6.0, y = 5.0, z = -5.0) never mottle when one slice is fresher.
         let convW = max(saturate(bestInd.w * 0.08), 0.03);
-        let rw = gw * convW;
-        acc += max(bestInd.xyz, vec3f(0.0)) * rw;
-        wSum += rw;
+        let nw = bw * convW * max(1.0 - bestPlaneD / (cellPlaneTol + 0.02 * s), 0.1);
+        acc += max(bestInd.xyz, vec3f(0.0)) * nw;
+        wSum += nw;
+        if (isCore) {
+          coreW += select(1.0 - fu, fu, ox == 1) * by;
+        }
       }
     }
   }
-  if wSum > 1.0e-4 {
+  if (wSum > 1.0e-4) {
     return vec4f(acc / wSum, clamp(coreW, 0.0, 1.0));
   }
   return vec4f(0.0);
@@ -2017,25 +2055,25 @@ fn gi_world_indirect_radiance_readonly(p: vec3f, n: vec3f, allowRing: bool, allo
     var qPlane = 0.48;
     var qRing = false;
     var qKeep = false;
-    if qPass == 0u {
-      qRing = allowRing && lod == 0u;
+    if (qPass == 0u) {
+      qRing = allowRing && lod <= 2u;
       qKeep = allowBirth;
-    } else if qPass == 1u {
-      if sampled.w >= 0.25 || lod >= 4u {
+    } else if (qPass == 1u) {
+      if (sampled.w >= 0.25 || lod >= 4u) {
         continue;
       }
       qLod = lod + 1u;
       qDot = 0.72;
       qPlane = 0.55;
-    } else if qPass == 2u {
-      if sampled.w >= 0.25 || lod == 0u {
+    } else if (qPass == 2u) {
+      if (sampled.w >= 0.25 || lod == 0u) {
         continue;
       }
       qLod = lod - 1u;
       qDot = 0.72;
       qPlane = 0.55;
     } else {
-      if sampled.w >= 0.15 {
+      if (sampled.w >= 0.15) {
         break;
       }
       // Same-axis beveled corner fallback: SDF rounds 90-deg room corners by ~0.08 m; same signed axis
@@ -2044,7 +2082,7 @@ fn gi_world_indirect_radiance_readonly(p: vec3f, n: vec3f, allowRing: bool, allo
       qPlane = 0.90;
     }
     let res = gi_world_indirect_radiance_at_lod_checked(p, n, axis, qLod, qDot, qPlane, qRing, qKeep);
-    if res.w > sampled.w {
+    if (res.w > sampled.w) {
       sampled = res;
     }
   }
@@ -2401,6 +2439,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
     let bitWord = gi_surface_cache_dirty_boxes[4u + (bk >> 5u)];
     if (bitWord & (1u << (bk & 31u))) != 0u {
       var clampIndirect = false;
+      var softClampIndirect = false;
       var resetLocal = false;
       var deleteCell = false;
       let bkMeta = gi_surface_cache_dirty_boxes[132u + bk];
@@ -2437,6 +2476,11 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
             clampIndirect = true;
             dirtyTouched = true;
           }
+          if (eventMask & 64u) != 0u {
+            resetLocal = true;
+            softClampIndirect = true;
+            dirtyTouched = true;
+          }
           if (eventMask & 8u) != 0u {
             clampIndirect = true;
             dirtyTouched = true;
@@ -2468,13 +2512,20 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
         gi_surface_cache_write_local(i, select(locPrev.xyz, vec3f(0.0), zeroLocalLights), 0.0);
       }
       if clampIndirect {
-        // Card F: deterministic dirty-page count clamp to <= 0.5 (retaining prior E_ind.xyz as start)
+        // Card F: deterministic dirty-page count clamp to <= 0.2 (retaining prior E_ind.xyz as start)
         // so frame-0 bounce update immediately reaches 67%..89% (T_95% <= 2 frames) with 0 black flashes.
         let ind = gi_surface_cache_read_indirect(i);
         if ind.w > GI_SURFACE_CACHE_DUAL_RESET_COUNT {
           gi_surface_cache_write_indirect(i, ind.xyz, GI_SURFACE_CACHE_DUAL_RESET_COUNT);
         }
         gi_surface_cache_reset_indirect_stats(i);
+      } else if softClampIndirect {
+        // Smooth continuous local-light orbit: cap indirect history softly to 4.0 so E_ind tracks
+        // orbiting light smoothly (T_90% ~ 3-5 frames) without resetting the whole building to 1-spp noise.
+        let ind = gi_surface_cache_read_indirect(i);
+        if ind.w > 4.0 {
+          gi_surface_cache_write_indirect(i, ind.xyz, 4.0);
+        }
       }
     }
   }
@@ -2879,6 +2930,25 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
       var cellEmission = clamp(max(material.emission.rgb, vec3f(0.0)), vec3f(0.0), vec3f(65000.0));
       var cellAlbedo = material.diffuse.rgb;
       var cellSpecWord = bitcast<u32>(material.normal.w);
+      let cellCoatWord = bitcast<u32>(material.emission.w);
+      if (cellCoatWord != 0u) {
+        // Fold independent OpenPBR clearcoat (packed in emission.w) into the single-word SHaRC specular lobe
+        // so GI Surface Cache cells keep identical energy & roughness while HitLight consumes both lobes cleanly.
+        let coat4 = unpack4x8unorm(cellCoatWord);
+        let coatW = coat4.x;
+        let coatR = max(0.002, coat4.y * coat4.y);
+        if (coatW > 0.0) {
+          let base4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(cellSpecWord), cellSpecWord != 0u);
+          let f0BaseC = base4.rgb * base4.rgb;
+          let rBaseC = max(0.002, base4.a * base4.a);
+          let f0CoatC = 0.04 * coatW;
+          let f0EffC = clamp(f0BaseC * (1.0 - f0CoatC) + vec3f(f0CoatC), vec3f(0.0), vec3f(1.0));
+          let basePeakC = max(f0BaseC.r, max(f0BaseC.g, f0BaseC.b)) * (1.0 - f0CoatC);
+          let coatShareC = clamp(f0CoatC / max(f0CoatC + basePeakC, 1.0e-4), 0.0, 1.0);
+          let rEffC = clamp(mix(rBaseC, coatR, coatShareC), 0.002, 1.0);
+          cellSpecWord = pack4x8unorm(vec4f(sqrt(f0EffC), sqrt(rEffC)));
+        }
+      }
       if (
         gi_surface_weather.params.x > 1.0e-4 ||
         gi_surface_weather.params.y > 1.0e-4 ||
@@ -2909,10 +2979,10 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         // Never seed LOD 0 (0.125 m) fine thin-wall cells from coarser 0.25 m LOD 1 cells,
         // which straddle 0.22 m walls and bleed exterior sunlit E_ind into dark interior rooms.
         if lod >= 1u && lod < 4u {
-          seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod + 1u);
+          seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, geometry.normal, axis, lod + 1u);
         }
         if seedInd.w < 0.25 && lod > 0u {
-          seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod - 1u);
+          seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, geometry.normal, axis, lod - 1u);
         }
         if seedInd.w >= 0.25 {
           gi_surface_cache_write_indirect(cellIndex, seedInd.xyz, 2.0);
@@ -3410,6 +3480,63 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   gi_surface_cache_staging[i * 2u + 1u] = vec4f(localIrradiance, sunFraction);
 }
 
+/**
+ * Symmetric geometry-only 4-neighbor coplanar diffusion for converged steady-state SHaRC indirect irradiance.
+ * Purely linear & luminance-independent (0 bias, exact White-Furnace identity, strict dot >= 0.96 & planeD <= 0.15*s
+ * corner guard); bypassed during light-step resets & fresh births so 0-frame dynamic responsiveness stays untouched.
+ * Cuts steady-state per-cell Monte Carlo variance ~8-10x on off-screen walls/ceilings lit by small sunlit patches.
+ */
+fn gi_surface_cache_diffuse_coplanar_indirect(cellIndex: u32, curIndirect: vec3f) -> vec3f {
+  let idBase = (GI_SURFACE_CACHE_CAPACITY + cellIndex) * ${GI_SURFACE_CACHE_IDENTITY_WORDS}u;
+  if idBase + 3u >= arrayLength(&gi_surface_cache_geometry) {
+    return curIndirect;
+  }
+  let cell = vec3i(
+    bitcast<i32>(gi_surface_cache_geometry[idBase]),
+    bitcast<i32>(gi_surface_cache_geometry[idBase + 1u]),
+    bitcast<i32>(gi_surface_cache_geometry[idBase + 2u])
+  );
+  let idMeta = gi_surface_cache_geometry[idBase + 3u];
+  let axis = idMeta & 7u;
+  let lod = (idMeta >> 3u) & 7u;
+  let nAxis = axis >> 1u;
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let geom = gi_surface_cache_read_geometry(cellIndex);
+  let planeTol = 0.15 * s;
+
+  let step = select(1, 2, lod == 0u && (gi_surface_cache_frame_control.frameIndex & 1u) != 0u);
+  var nbrSum = vec3f(0.0);
+  var nbrCount = 0.0;
+  for (var dir = 0u; dir < 4u; dir++) {
+    let du = select(0, select(-step, step, dir == 1u), dir < 2u);
+    let dv = select(select(-step, step, dir == 3u), 0, dir < 2u);
+    var offset: vec3i;
+    if nAxis == 0u {
+      offset = vec3i(0, du, dv);
+    } else if nAxis == 1u {
+      offset = vec3i(du, 0, dv);
+    } else {
+      offset = vec3i(du, dv, 0);
+    }
+    let cand = gi_surface_cache_find_ready_readonly_cell(cell + offset, axis, lod);
+    if cand >= 0 {
+      let uSlot = u32(cand);
+      let nGeom = gi_surface_cache_read_geometry(uSlot);
+      if dot(nGeom.normal, geom.normal) >= 0.96 && abs(dot(nGeom.position - geom.position, geom.normal)) <= planeTol {
+        let nInd = gi_surface_cache_read_indirect(uSlot);
+        if nInd.w >= 4.0 {
+          nbrSum += max(nInd.xyz, vec3f(0.0));
+          nbrCount += 1.0;
+        }
+      }
+    }
+  }
+  if nbrCount >= 1.0 {
+    return mix(curIndirect, nbrSum / nbrCount, 0.25);
+  }
+  return curIndirect;
+}
+
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
@@ -3499,8 +3626,11 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
         }
       }
       let alpha = kValid / max(history + kValid, 1.0);
-      let newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
+      var newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
       let newCount = min(history + kValid, maxCount);
+      if !resetTriggered && !clampedDirty && newCount >= 4.0 {
+        newIndirect = gi_surface_cache_diffuse_coplanar_indirect(cellIndex, newIndirect);
+      }
       gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
 
       let diff = lSample - lSlow;
@@ -3525,8 +3655,12 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       gi_surface_cache_write_indirect_stats(cellIndex, lFastNew, mFastNew, sigmaNew, hystNew);
     } else {
       let alpha = kValid / max(history + kValid, 1.0);
-      let newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
-      gi_surface_cache_write_indirect(cellIndex, newIndirect, min(history + kValid, maxCount));
+      var newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
+      let newCount = min(history + kValid, maxCount);
+      if !clampedDirty && newCount >= 4.0 {
+        newIndirect = gi_surface_cache_diffuse_coplanar_indirect(cellIndex, newIndirect);
+      }
+      gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
     }
   }
 

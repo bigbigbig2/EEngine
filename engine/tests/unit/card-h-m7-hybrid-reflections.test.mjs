@@ -305,7 +305,7 @@ test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clea
   // P0-1e: Zero fake 0.12 / 0.35 ambient light in dynamic reflections, OMM alpha check in closest-hit, and proven sky escape only.
   assert.ok(!shadeWorld.includes("vec3f(0.12)"), "0.12 fake dark-room ambient must be deleted");
   assert.ok(!shadeWorld.includes("* 0.35"), "0.35 unoccluded environment bypass must be deleted");
-  assert.ok(shadeWorld.includes("gi_world_irradiance(hit_world, hit_n)"), "dynamic non-emissive hits must query visibility-aware SHaRC irradiance");
+  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, true, !is_dyn)"), "dynamic non-emissive hits must query visibility-aware readonly SHaRC indirect radiance");
   assert.ok(traceHiz.includes("!has_cwbvh8 && !has_sdf"), "projective sky shortcut must never bypass 3D world tracers");
   assert.ok(traceCwbvh.includes("} else if (hit.escaped) {"), "CWBVH-8 must only emit REFL_HIT_SKY on proven non-truncated TLAS escape");
   assert.ok(cwbvhInline.includes("shi_omm_eval_n3("), "rfr_trace_closest_hit must evaluate OMM coverage on AlphaTested instances");
@@ -334,7 +334,7 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
   assert.ok(directEval.includes("refl_hl_eval_local_light("), "DirectEval must run unbiased RIS over GiLightGrid");
   assert.ok(directShadow.includes("sh_trace_shadow_ray("), "DirectShadow must trace CWBVH-8 sun and local shadow rays");
   assert.ok(directShadowTrans.includes("GI_CWBVH8_MASK_TRANSPARENT_TINT") || directShadowTrans.includes("| 4u"));
-  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, chosen_r < 0.14, !is_dyn)"), "ShadeWorld exact path must use plane-checked Gaussian-ring SHaRC indirect radiance");
+  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, true, !is_dyn)"), "ShadeWorld exact path must use plane-checked C1 quartic SHaRC indirect radiance across all HitLight hits");
   assert.ok(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_readonly("));
 
   // Analytical White-Furnace identity check for ShadeWorld exact indirect term:

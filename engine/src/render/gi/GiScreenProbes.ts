@@ -290,6 +290,7 @@ interface ScreenProbeViewResources {
   probeShSpatial4G0: GPUBindGroup | null;
   probeShSpatial8G0: GPUBindGroup | null;
   probeEnvShSpatialG0: GPUBindGroup | null;
+  probeEnvShSpatial2G0: GPUBindGroup | null;
   ping: 0 | 1;
   hasHistory: boolean;
   hasPrevCamPose: boolean;
@@ -826,6 +827,7 @@ export class GiScreenProbes {
       probeShSpatial4G0: null,
       probeShSpatial8G0: null,
       probeEnvShSpatialG0: null,
+      probeEnvShSpatial2G0: null,
       ping: 0,
       hasHistory: false,
       hasPrevCamPose: false,
@@ -947,6 +949,9 @@ export class GiScreenProbes {
         { binding: 6, resource: state.probeShTmp1View },
       ],
     });
+    // Zero-VRAM 2-pass (s1 -> s2) coplanar spatial filter on 0-frame EnvDirect SH-L1:
+    // executes right after probeShSpatial8 when probeShTmp0/1 are dead, expanding effective support from
+    // 3x3 to 7x7 coplanar probes (eliminates 16-48 px skylight boiling circles with 0 temporal ghost & 0 B VRAM).
     state.probeEnvShSpatialG0 = device.createBindGroup({
       label: "GI/screen probe env sh spatial s1 g0",
       layout: pipes.probeEnvShSpatial.getBindGroupLayout(0),
@@ -954,6 +959,19 @@ export class GiScreenProbes {
         { binding: 0, resource: { buffer: state.paramsUniform } },
         { binding: 1, resource: { buffer: state.probeGeometry } },
         { binding: 2, resource: { buffer: state.probeEnvSh } },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.probeShTmp0View },
+        { binding: 6, resource: state.probeShTmp1View },
+      ],
+    });
+    state.probeEnvShSpatial2G0 = device.createBindGroup({
+      label: "GI/screen probe env sh spatial s2 g0",
+      layout: pipes.probeShSpatial3.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: state.probeShTmp0View },
+        { binding: 3, resource: state.probeShTmp1View },
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.outEnvSh0View },
         { binding: 6, resource: state.outEnvSh1View },
@@ -1487,14 +1505,9 @@ export class GiScreenProbes {
     pass.setBindGroup(2, octSpatialShG2);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
-    // 8-11. Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (s1, s2 all probes; s4, s8 history-gated disocclusion only)
+    // 8-11. Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (s1, s2, s4 steady-coplanar, s8 disocclusion)
     pass.setPipeline(pipes.probeShSpatial2);
     pass.setBindGroup(0, state.probeShSpatial2G0!);
-    pass.dispatchWorkgroups(gx, gy);
-
-    // 8B. 1-Pass Spatial-Only Coplanar 3x3 on 0-Frame EnvDirect SH-L1 (zero temporal EMA -> 0.000 lightning ghost)
-    pass.setPipeline(pipes.probeEnvShSpatial);
-    pass.setBindGroup(0, state.probeEnvShSpatialG0!);
     pass.dispatchWorkgroups(gx, gy);
 
     pass.setPipeline(pipes.probeShSpatial3);
@@ -1507,6 +1520,16 @@ export class GiScreenProbes {
 
     pass.setPipeline(pipes.probeShSpatial8);
     pass.setBindGroup(0, state.probeShSpatial8G0!);
+    pass.dispatchWorkgroups(gx, gy);
+
+    // 11B. 2-Pass Spatial-Only Coplanar Filter (s1 -> s2) on 0-Frame EnvDirect SH-L1 reusing dead probeShTmp0/1
+    // (0 B extra VRAM, 0 temporal EMA -> 0.000 lightning/cloud ghost, 7x7 coplanar probe support).
+    pass.setPipeline(pipes.probeEnvShSpatial);
+    pass.setBindGroup(0, state.probeEnvShSpatialG0!);
+    pass.dispatchWorkgroups(gx, gy);
+
+    pass.setPipeline(pipes.probeShSpatial3);
+    pass.setBindGroup(0, state.probeEnvShSpatial2G0!);
     pass.dispatchWorkgroups(gx, gy);
 
     // 10. 1-Pass 16x16 (14x14 interior, 10.2 KiB LDS) Edge Stabilizer -> Anchor A6 ping-pong output

@@ -553,6 +553,9 @@ fn main(
     let center_has_rev = center_reproj.has_rev;
     let center_curr_rev = center_reproj.curr_rev.xyz;
     var dilated_motion = center_motion;
+    var dilated_uv_ref = uv;
+    var dilated_id_ref = curr_id;
+    var dilated_expected_depth = center_reproj.expected_depth;
     var motion_valid = center_motion_valid;
     let need_dilated_depth = any(nearest_offset != vec2i(0)) &&
       abs(nearest_depth - center_depth) > max(center_depth, 1e-6) * 0.01;
@@ -572,12 +575,19 @@ fn main(
         let cand_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
         if (inside_unit_uv(dilated_uv - cand_motion)) {
           dilated_motion = cand_motion;
+          dilated_uv_ref = dilated_uv;
+          dilated_id_ref = dilated_id;
+          let dilated_static_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
+          dilated_expected_depth = select(nearest_depth, dilated_static_reproj.expected_depth, dilated_static_reproj.valid);
           motion_valid = true;
         }
       } else {
         let dilated_reproj = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id);
         if (dilated_reproj.valid) {
           dilated_motion = dilated_reproj.motion;
+          dilated_uv_ref = dilated_uv;
+          dilated_id_ref = dilated_id;
+          dilated_expected_depth = dilated_reproj.expected_depth;
           motion_valid = true;
         }
       }
@@ -632,26 +642,29 @@ fn main(
         }
       }
       if (motion_valid && params.history_valid != 0u) {
-        let id_prev_uv = uv - center_motion;
+        // Parity with TSR Pass 1: evaluate disocclusion on the exact surface whose velocity drives history warp
+        // (dilated_uv_ref / dilated_motion / dilated_id_ref) and enable check_static_solid_wake on static pixels
+        // behind moving silhouettes so slow-moving boxes (2-4 px/frame) do not tear or smear along their top rim.
+        let id_prev_uv = dilated_uv_ref - dilated_motion;
         if (!inside_unit_uv(id_prev_uv)) {
           hard_invalid = true;
         } else {
-          // Physical depth disocclusion catches same-instance (curr_id == prev_id) self-occlusion wakes (R10).
+          // Physical depth disocclusion catches same-instance (curr_id == prev_id) & moving-box wakes (R10).
           let depth_disocc = compute_depth_disocclusion(
-            uv,
-            center_motion,
-            center_reproj.expected_depth,
-            false
+            dilated_uv_ref,
+            dilated_motion,
+            dilated_expected_depth,
+            !need_dilated_depth && motion_speed_px < 0.25
           );
           id_disocclusion = max(id_disocclusion, depth_disocc);
           let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
           let id_round = vec2i(round(id_coord));
-          var any_instance_match = textureLoad(previous_identity, clamp_pixel(id_round), 0).x == curr_id;
+          var any_instance_match = textureLoad(previous_identity, clamp_pixel(id_round), 0).x == dilated_id_ref;
           if (!any_instance_match) {
             let id_base = vec2i(floor(id_coord));
             for (var tap = 0u; tap < 4u; tap++) {
               let tap_coord = clamp_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-              if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+              if (textureLoad(previous_identity, tap_coord, 0).x == dilated_id_ref) {
                 any_instance_match = true;
                 break;
               }
@@ -661,7 +674,7 @@ fn main(
             for (var ry = -1; ry <= 1; ry++) {
               for (var rx = -1; rx <= 1; rx++) {
                 let tap_coord = clamp_pixel(id_round + vec2i(rx, ry));
-                if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
+                if (textureLoad(previous_identity, tap_coord, 0).x == dilated_id_ref) {
                   any_instance_match = true;
                   break;
                 }
@@ -673,20 +686,20 @@ fn main(
           }
           if (any_instance_match) {
             let curr_full = select(
-              temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
+              temporal_identity_expand(dilated_id_ref, seed_view.rev_control.x, seed_view.rev_control.z),
               vec4u(curr_id, center_curr_rev.x, center_curr_rev.y, center_curr_rev.z),
-              center_has_rev
+              center_has_rev && dilated_id_ref == curr_id
             );
-            let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
+            let prev_full = temporal_identity_expand(dilated_id_ref, seed_view.rev_control.y, seed_view.rev_control.z);
             if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
               hard_invalid = true;
             }
           } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.25) {
             let same_cross =
-              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id) +
-              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(1, 0)), 0).x == curr_id) +
-              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, -1)), 0).x == curr_id) +
-              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, 1)), 0).x == curr_id);
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(-1, 0)), 0).x == dilated_id_ref) +
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(1, 0)), 0).x == dilated_id_ref) +
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, -1)), 0).x == dilated_id_ref) +
+              u32(textureLoad(current_identity, clamp_pixel(pixel + vec2i(0, 1)), 0).x == dilated_id_ref);
             if (same_cross == 4u && motion_speed_px > 4.0) {
               hard_invalid = true;
             } else if (same_cross >= 2u) {
@@ -726,7 +739,7 @@ fn main(
     }
     history_uv = uv - unjittered_motion;
     let motion_div_px = length((unjittered_motion_geom - center_unjittered_motion) * vec2f(params.resolution));
-    let motion_divergence = smoothstep(4.0, 24.0, motion_div_px) * 0.45;
+    let motion_divergence = smoothstep(0.75, 4.0, motion_div_px) * 0.85;
     raw_react = max(reactive, transparency);
     disocclusion = clamp(max(id_disocclusion, motion_divergence), 0.0, 1.0);
   }

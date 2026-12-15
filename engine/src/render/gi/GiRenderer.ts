@@ -169,6 +169,7 @@ export class GiRenderer {
   } | null = null;
   private responseUntil = -1;
   private probeResponseUntil = -1;
+  private probeStepStage1Frame = -1;
   private probeStepFlushFrames = 0;
   private responseFrame = -1;
   private diagnosticSerialOffset: number | null = null;
@@ -725,17 +726,19 @@ export class GiRenderer {
           this.responseUntil = Math.max(this.responseUntil, input.frameIndex + LIGHTING_RESPONSE_FRAMES);
           flushStepProbeHistoryForScreen = !captureAmortizationOff("revert.gi-sharc-dual-window");
         } else if (lightSync.hadStep || g3aStep.dirtyBoxes.length > 0) {
-          // Discrete local-light toggle/power step or static shutter/box transform step:
-          // 12-frame screen-probe response: f0 runs stage 1 (resetHistory + prevLit off so stale frame -1
-          // prevLit never bleeds in), f1..f11 run stage 2 (prevLit re-enabled now that f0 rendered exact
-          // post-toggle direct light, with fast temporal blend) without resetting stationarySteps on orbits.
+          // Discrete local-light toggle/power step gets a 1-frame stage-1 snap + 11-frame stage-2 settle.
+          // Continuous rigid-body dirtyBoxes use stage-2 settle ONLY so moving meshes never lock the whole
+          // screen permanently in stage-1 (which kills hasPrev fallback and crushes GI history to 1 frame).
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 12);
-          if (lightSync.hadStep && !captureAmortizationOff("revert.gi-sharc-dual-window")) {
-            // Card F1: flush stale pre-toggle octahedral probe history across discrete step burst frames f0..f2
-            // (matching GiSurfaceCache's 3-frame stepBurstBounce waves) so f2 integrates directly against
-            // 98%-converged multi-bounce SHaRC without baking f0/f1 partial bounces into octHistory/prevLit.
-            this.probeStepFlushFrames = Math.max(this.probeStepFlushFrames, 3);
-            flushStepProbeHistoryForScreen = true;
+          if (lightSync.hadStep) {
+            this.probeStepStage1Frame = input.frameIndex;
+            if (!captureAmortizationOff("revert.gi-sharc-dual-window")) {
+              // Card F1: flush stale pre-toggle octahedral probe history across discrete step burst frames f0..f2
+              // (matching GiSurfaceCache's 3-frame stepBurstBounce waves) so f2 integrates directly against
+              // 98%-converged multi-bounce SHaRC without baking f0/f1 partial bounces into octHistory/prevLit.
+              this.probeStepFlushFrames = Math.max(this.probeStepFlushFrames, 3);
+              flushStepProbeHistoryForScreen = true;
+            }
           }
         }
 
@@ -860,9 +863,11 @@ export class GiRenderer {
       resources.nearest !== undefined
     ) {
       const probeStepResp: 0 | 1 | 2 =
-        input.frameIndex < this.probeResponseUntil
-          ? (this.probeResponseUntil - input.frameIndex >= 12 ? 1 : 2)
-          : 0;
+        input.frameIndex === this.probeStepStage1Frame
+          ? 1
+          : input.frameIndex < this.probeResponseUntil
+            ? 2
+            : 0;
       const worldStepResp: 0 | 1 | 2 =
         input.frameIndex < this.responseUntil
           ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
@@ -982,6 +987,7 @@ export class GiRenderer {
     this.diagnosticResetSerialPending = true;
     this.responseUntil = -1;
     this.probeResponseUntil = -1;
+    this.probeStepStage1Frame = -1;
     this.probeStepFlushFrames = 0;
     this.responseFrame = -1;
     this.lightingReference = null;

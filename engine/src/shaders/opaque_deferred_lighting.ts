@@ -3339,12 +3339,11 @@ fn half_gi_sample_oct_cone(
   }
   let oct_size_f = f32(oct_dims.x / probe_dims.x);
   let inv_oct_dims = vec2f(1.0) / vec2f(oct_dims);
-  let cone_spread = clamp((roughness * roughness - 0.04) * 2.2, 0.0, min(1.35, oct_size_f * 0.22));
+  let cone_spread = clamp((roughness * roughness - 0.04) * 2.4, 0.0, min(1.65, oct_size_f * 0.30));
   let p_grid = (vec2f(full_pixel) - vec2f(8.0)) * (1.0 / 16.0);
   let p0 = vec2i(floor(p_grid));
-  let pf_lin = clamp(p_grid - vec2f(p0), vec2f(0.0), vec2f(1.0));
-  // C1 Hermite interpolation across the 16 px screen-probe grid removes piecewise-linear derivative kinks (S2).
-  let pf = pf_lin * pf_lin * (vec2f(3.0) - 2.0 * pf_lin);
+  // Smooth bilinear weights (avoid cubic Hermite 3t^2-2t^3 flat shelves that stamp 16x16 square blocks on r=0.50).
+  let pf = clamp(p_grid - vec2f(p0), vec2f(0.0), vec2f(1.0));
   let max_probe = vec2i(probe_dims) - vec2i(1);
   let plane_tol = max(0.18, view_depth * 0.04);
 
@@ -3362,7 +3361,9 @@ fn half_gi_sample_oct_cone(
       let n_dot = dot(p_n, surface_normal);
       let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
       let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
-      let rel_lim = select(0.16, 0.38, n_dot >= 0.92 && plane_d <= 0.14);
+      // Smooth grazing depth-tolerance ramp (no hard cliff at plane_d == 0.14 that snaps bilinear to nearest probe).
+      let coplanar_t = smoothstep(0.80, 0.96, n_dot) * (1.0 - smoothstep(0.08, 0.24, plane_d));
+      let rel_lim = mix(0.18, 0.42, coplanar_t);
       if n_dot < 0.52 || rel_d > rel_lim || plane_d > plane_tol {
         continue;
       }
@@ -3739,7 +3740,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (single_spec_half && rep_r < 0.86) {
       let oct_spec = half_gi_sample_oct_cone(rep_pixel, position, view_depth, smooth_normal, spec_dir, rep_r, inv_half_gi_scale);
       if (oct_spec.a >= 0.0) {
-        let oct_w = 1.0 - smoothstep(0.62, 0.86, rep_r);
+        let p_dims_oct = max((settings.dimensions.xy + vec2u(15u)) / 16u, vec2u(1u));
+        let is_4x4_oct = (textureDimensions(gi_oct_filtered, 0).x / p_dims_oct.x) <= 4u;
+        // 4x4 performance oct cells span ~40 deg per texel; blend smoothly into temporally stabilized
+        // SH specular over r = 0.32..0.64 instead of projecting 100% raw 4x4 blocks onto r = 0.50 floors/spheres.
+        let oct_w = select(
+          1.0 - smoothstep(0.62, 0.86, rep_r),
+          (1.0 - smoothstep(0.32, 0.64, rep_r)) * 0.65,
+          is_4x4_oct
+        );
         var oct_sky_rad = vec3f(0.0);
         if (oct_spec.a > 1.0e-4) {
           oct_sky_rad = sample_native_environment_atlas(environment_specular, environment_sampler, spec_dir, rep_r) * saturate(oct_spec.a);
@@ -4209,7 +4218,7 @@ fn deferred_upsample_half_gi(
     let ty = t >> 1u;
     let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));
     let h_meta = wg_gi_meta[slot];
-    if (h_meta.y == 0u) {
+    if (h_meta.y == 0u || f32(wg_gi_diff[slot].a) <= 0.0) {
       continue;
     }
     let h_zv = unpack2x16float(h_meta.y);

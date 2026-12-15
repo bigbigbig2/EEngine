@@ -158,7 +158,7 @@ fn refl_64_bin_key(world_dir: vec3f, view_depth: f32, alpha: f32) -> u32 {
   let q = vec2u(clamp(floor(oct * 4.0), vec2f(0.0), vec2f(3.0)));
   let oct_bin = (q.y << 2u) | q.x; // 0..15
   let depth_bin = select(0u, 1u, view_depth >= 8.0);
-  let rough_bin = select(0u, 1u, alpha >= 0.0625);
+  let rough_bin = select(0u, 1u, alpha >= 0.0729);
   return (rough_bin << 5u) | (depth_bin << 4u) | oct_bin;
 }
 `;

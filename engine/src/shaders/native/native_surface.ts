@@ -573,16 +573,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       }
       let raw0 = textureLoad(native_gi_sh0, at, 0);
       let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
-      let dc_lum = dot(dc, vec3f(0.2126, 0.7152, 0.0722));
-      let lum_den = dc_lum + 0.0005;
-      let inv_lum = 1.0 / (lum_den * lum_den);
       let react_flags = unpack2x16float(raw1.w);
       if is_rim {
         // Emergency sub-tile doorway lintel / box-bevel / pillar rim healer strictly on
-        // the exact same object depth (rel <= 20%) so thin side faces never drop to black/Sky-IBL.
-        let rw = ring_w * smoothstep(0.20, 0.0, rel) * inv_lum;
-        if rw > 1e-9 {
-          rim_dc += dc * (0.85 * rw);
+        // the exact same object depth (rel <= 20%, unbiased geometric weight).
+        let rw = ring_w * smoothstep(0.20, 0.0, rel) * max(sky_conf.y, 0.05);
+        if rw > 1e-7 {
+          rim_dc += dc * rw;
           rim_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * rw;
           rim_w += rw;
         }
@@ -591,24 +588,22 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       if is_crease {
         let t_nd = saturate((raw_nd - 0.20) * (1.0 / 0.80));
         let nd_w = t_nd * t_nd;
-        let cw = ring_w * smoothstep(0.24, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
-        if cw > 1e-9 {
+        let cw = ring_w * smoothstep(0.24, 0.01, rel) * exp(-rel * 12.0) * nd_w * max(sky_conf.y, 0.05);
+        if cw > 1e-7 {
           if !fb_is_crease {
             fb_dc = vec3f(0.0);
             fb_vis = vec4f(0.0);
             fb_w = 0.0;
             fb_is_crease = true;
           }
-          fb_dc += dc * (0.85 * cw);
+          fb_dc += dc * cw;
           fb_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
           fb_w += cw;
         }
       } else {
-        // Thin-feature silhouette ambient healer (curbs, railings, wires bordering open sky):
-        // bounded to rel <= 0.65 & same-facing normals + sky-border gate below so far background
-        // behind a foreground silhouette can never contaminate foreground GI.
-        let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd)) * inv_lum;
-        if sw > 1e-9 {
+        // Thin-feature silhouette ambient healer (curbs, railings, wires bordering open sky).
+        let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd)) * max(sky_conf.y, 0.05);
+        if sw > 1e-7 {
           fb_dc += dc * sw;
           fb_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
           fb_w += sw;
@@ -625,12 +620,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       vis *= inv_rf;
       has_fb = true;
     }
-    if fb_is_crease && fb_w > 1e-9 {
+    let fb_l1 = select(vec3f(0.0), guide_normal * 0.5, has_normal);
+    if fb_is_crease && fb_w > 1e-7 {
       let inv_c = 1.0 / fb_w;
       let dc = fb_dc * inv_c;
-      let cr = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
-      let cg = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
-      let cb = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
+      let cr = ${H4}(vec4f(dc.r, dc.r * fb_l1));
+      let cg = ${H4}(vec4f(dc.g, dc.g * fb_l1));
+      let cb = ${H4}(vec4f(dc.b, dc.b * fb_l1));
       let cvis = fb_vis * inv_c;
       if !has_fb {
         sh_r = cr;
@@ -646,22 +642,20 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         sh_b = mix(cb, sh_b, ring_cover);
         vis = mix(cvis, vis, ring_cover_f);
       }
-    } else if !has_fb && !has_c0 && rim_w > 1e-9 {
+    } else if !has_fb && !has_c0 && rim_w > 1e-7 {
       let inv_rm = 1.0 / rim_w;
       let dc = rim_dc * inv_rm;
-      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
-      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
-      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
+      sh_r = ${H4}(vec4f(dc.r, dc.r * fb_l1));
+      sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
+      sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
       vis = rim_vis * inv_rm;
       has_fb = true;
-    } else if !has_fb && !has_c0 && !fb_is_crease && fb_w > 1e-9 {
-      // Narrow indoor pillar / sub-tile background slit where no 16px probe landed inside rel <= 20%:
-      // inv_lum^2 weighting in fb_dc selects the darkest same-facing nearby probe (never bleeding bright walls).
+    } else if !has_fb && !has_c0 && !fb_is_crease && fb_w > 1e-7 {
       let inv_s = 1.0 / fb_w;
       let dc = fb_dc * inv_s;
-      sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
-      sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
-      sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
+      sh_r = ${H4}(vec4f(dc.r, dc.r * fb_l1));
+      sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
+      sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
       vis = select(vec4f(fb_vis.x * 0.5, fb_vis.y, fb_vis.z, fb_vis.w), fb_vis, sky_empty_cnt >= 2u) * inv_s;
       has_fb = true;
     }

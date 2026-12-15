@@ -333,7 +333,7 @@ async function start(): Promise<void> {
   if (vsmEnabled) {
     renderer.setVsmSettings({
       ...VSM_DEMO_PRESET,
-      depthBiasTexels: 2.5,
+      depthBiasTexels: 1.2,
       angularBiasTexels: 0.35,
       dirtyPageBudget: 256
     });

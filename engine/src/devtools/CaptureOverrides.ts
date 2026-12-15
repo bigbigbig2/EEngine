@@ -52,6 +52,8 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.taa-shadow-shift-unlock",
   // M4 reflection hit lighting (§7.3 A) & composition layer C2 (2026-12-11: single convex specInd, no diffuse-as-spec)
   "revert.refl-hit-lighting",
+  /** Disable sparse-tile post-temporal glossy reflection spatial polish pass (`Refl/SpatialPolish`). */
+  "revert.refl-spatial-polish",
   "revert.comp-single-spec",
   // Card E H31: legacy noise-dependent clamps (8/24 soft-knee, 24.0 ray lum clamp, Pass 4 brightest-tap rejection)
   "revert.gi-h31-bias",
@@ -60,7 +62,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.local-vsm-dynamic-f2",
   "revert.local-vsm-terminator-f4",
   "revert.gi-local-obb-sdf-f5",
-  "revert.half-gi-plane-upsample-f6"
+  "revert.half-gi-plane-upsample-f6",
+  // V2 P1 reflection Hit Lighting A/B & single-contribution fixed-ray ablation switches
+  "revert.p1-refl-hit-light",
+  "revert.p1-hl-emissive",
+  "revert.p1-hl-sun",
+  "revert.p1-hl-local",
+  "revert.p1-hl-indirect"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

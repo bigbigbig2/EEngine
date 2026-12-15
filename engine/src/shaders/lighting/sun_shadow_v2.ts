@@ -48,7 +48,9 @@ import { vsmCullAuxReadWgsl } from "../vsm/vsm_cull_aux.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 
 export const SUN_SHADOW_V2_PARAMS_BYTES = 80;
-export const SUN_SHADOW_V2_DEFAULT_CWBVH_START_M = 0.25;
+// 1.5 cm CWBVH-8 ray start (ray_origin already biases along sun_face by max(0.012, cam_dist * 0.0012)):
+// closes the [1.5 cm, 25 cm] unguarded corner sun light-leak gap under wall/pillar bases with 0 extra rays.
+export const SUN_SHADOW_V2_DEFAULT_CWBVH_START_M = 0.015;
 export const SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M = 39.0;
 export const SUN_SHADOW_V2_DEFAULT_HANDOFF_END_M = 45.0;
 export const SUN_SHADOW_V2_CONTACT_PASSTHROUGH_PX = 1.35;
@@ -444,13 +446,14 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
           let depth_scale = max(vsm_constants.depth_range.z, 1.0e-6);
           let margin_rz = max(0.04 * depth_scale, 2.0e-4);
           let thin_guard_rz = 0.15 * depth_scale;
-          // L1-cached neighbor-block cone check: only reject short-circuit when the sun-disk cone
-          // actually crosses into a disagreeing block or leaves the page (0 penumbra clip, ~2.5x fewer tiles!).
+          // L1-cached neighbor-block cone check: widen lit-side margin by sun-disk cone so moving shutter
+          // penumbras never short-circuit onto coarse 8x8 PageHZB blocks (eliminates jagged moving sun edges).
           if (mm.y + margin_rz < recv_rz && (flags & SUN_FLAG_TRANSPARENT) == 0u) {
-            let x0 = select(i32(bx), i32(bx) - 1, local_f.x < 0.08);
-            let x1 = select(i32(bx), i32(bx) + 1, local_f.x > 0.92);
-            let y0 = select(i32(by), i32(by) - 1, local_f.y < 0.08);
-            let y1 = select(i32(by), i32(by) + 1, local_f.y > 0.92);
+            let lit_m = clamp((8.0 * sun_params.sun_dir_tan.w) / max(page_w * 0.125, 1.0e-5) + 0.08, 0.08, 0.49);
+            let x0 = select(i32(bx), i32(bx) - 1, local_f.x < lit_m);
+            let x1 = select(i32(bx), i32(bx) + 1, local_f.x > 1.0 - lit_m);
+            let y0 = select(i32(by), i32(by) - 1, local_f.y < lit_m);
+            let y1 = select(i32(by), i32(by) + 1, local_f.y > 1.0 - lit_m);
             if (x0 >= 0 && x1 <= 7 && y0 >= 0 && y1 <= 7) {
               var all_lit = true;
               for (var ny = y0; ny <= y1; ny++) {
@@ -1032,7 +1035,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   if (reproj_ok) {
     let diff = abs(raw_vis - prev_data.x);
-    let max_n = select(${SUN_SHADOW_V2_MAX_NEFF}, 3.0, diff > 0.65 && prev_data.z > 4.0);
+    let max_n = select(${SUN_SHADOW_V2_MAX_NEFF}, 1.5, diff > 0.55 && prev_data.z > 2.0);
     n_eff = min(prev_data.z + 1.0, max_n);
     alpha = 1.0 / max(n_eff, 1.0);
     mean_vis = mix(prev_data.x, raw_vis, alpha);
@@ -1040,6 +1043,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       hit_dist = mix(prev_data.y, raw_dist, max(alpha, 0.25));
     } else if (raw_dist < SUN_NO_HIT_DIST * 0.5) {
       hit_dist = raw_dist;
+    } else if (raw_vis > 0.95 && prev_data.x < 0.25) {
+      // Moving shutter edge just uncovered this pixel: drop stale blocker distance immediately.
+      hit_dist = SUN_NO_HIT_DIST;
     } else {
       hit_dist = prev_data.y;
     }
@@ -1391,11 +1397,62 @@ fn sigma_unpack_pyr(p: vec2u) -> vec4f {
   return vec4f(lo.x, lo.y, hi.x, hi.y);
 }
 
+fn sigma_sample_pyr_bilinear(
+  level: u32,
+  full_uv: vec2f,
+  pdims: vec2u,
+  ref_z: f32,
+  z_tol: f32
+) -> vec3f {
+  // Depth-aware 2x2 bilinear fetch on SIGMA pyramid levels 1..3 eliminates 4x4/8x8 staircase jaggies
+  // on moving penumbra edges without bleeding across foreground/background depth discontinuities.
+  let fcoord = full_uv * vec2f(pdims) - vec2f(0.5);
+  let p0 = vec2i(floor(fcoord));
+  let f = clamp(fcoord - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  let pmax = vec2i(pdims) - vec2i(1);
+  var v_acc = 0.0;
+  var z_acc = 0.0;
+  var w_acc = 0.0;
+  for (var dy = 0; dy <= 1; dy++) {
+    let wy = select(1.0 - f.y, f.y, dy == 1);
+    for (var dx = 0; dx <= 1; dx++) {
+      let wx = select(1.0 - f.x, f.x, dx == 1);
+      let spx = clamp(p0 + vec2i(dx, dy), vec2i(0), pmax);
+      let idx = u32(spx.y) * pdims.x + u32(spx.x);
+      var raw_p: vec2u;
+      if (level == 1u) {
+        raw_p = pyr0[idx];
+      } else if (level == 2u) {
+        raw_p = pyr1[idx];
+      } else {
+        raw_p = pyr2[idx];
+      }
+      let s = sigma_unpack_pyr(raw_p);
+      if (s.w <= 0.0 || s.z <= 0.0) {
+        continue;
+      }
+      let dz = abs(s.z - ref_z) / max(z_tol, 1.0e-4);
+      let wz = exp(-dz * dz * 1.5);
+      let w = wx * wy * s.w * wz;
+      if (w > 1.0e-5) {
+        v_acc += s.x * w;
+        z_acc += s.z * w;
+        w_acc += w;
+      }
+    }
+  }
+  if (w_acc <= 1.0e-5) {
+    return vec3f(1.0, 0.0, 0.0);
+  }
+  return vec3f(v_acc / w_acc, z_acc / w_acc, 1.0);
+}
+
 fn sigma_sample_level(
   level: u32,
   full_uv: vec2f,
   dims: vec2u,
-  cam_pos: vec3f
+  ref_z: f32,
+  z_tol: f32
 ) -> vec3f {
   if (level == 0u) {
     let spx = clamp(vec2i(floor(full_uv * vec2f(dims))), vec2i(0), vec2i(dims) - vec2i(1));
@@ -1409,20 +1466,14 @@ fn sigma_sample_level(
   }
   let p0dims = (dims + vec2u(1u)) >> vec2u(1u);
   if (level == 1u) {
-    let spx = clamp(vec2i(floor(full_uv * vec2f(p0dims))), vec2i(0), vec2i(p0dims) - vec2i(1));
-    let s = sigma_unpack_pyr(pyr0[u32(spx.y) * p0dims.x + u32(spx.x)]);
-    return vec3f(s.x, s.z, s.w);
+    return sigma_sample_pyr_bilinear(1u, full_uv, p0dims, ref_z, z_tol);
   }
   let p1dims = (p0dims + vec2u(1u)) >> vec2u(1u);
   if (level == 2u) {
-    let spx = clamp(vec2i(floor(full_uv * vec2f(p1dims))), vec2i(0), vec2i(p1dims) - vec2i(1));
-    let s = sigma_unpack_pyr(pyr1[u32(spx.y) * p1dims.x + u32(spx.x)]);
-    return vec3f(s.x, s.z, s.w);
+    return sigma_sample_pyr_bilinear(2u, full_uv, p1dims, ref_z, z_tol);
   }
   let p2dims = (p1dims + vec2u(1u)) >> vec2u(1u);
-  let spx = clamp(vec2i(floor(full_uv * vec2f(p2dims))), vec2i(0), vec2i(p2dims) - vec2i(1));
-  let s = sigma_unpack_pyr(pyr2[u32(spx.y) * p2dims.x + u32(spx.x)]);
-  return vec3f(s.x, s.z, s.w);
+  return sigma_sample_pyr_bilinear(3u, full_uv, p2dims, ref_z, z_tol);
 }
 
 @compute @workgroup_size(8, 8)
@@ -1525,7 +1576,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (any(suv < vec2f(0.0)) || any(suv >= vec2f(1.0))) {
       continue;
     }
-    let tap = sigma_sample_level(mip_lo, suv, dims, cam_pos);
+    let tap = sigma_sample_level(mip_lo, suv, dims, lin_z, z_tol);
     if (tap.z <= 0.0 || tap.y <= 0.0) {
       continue;
     }

@@ -266,15 +266,17 @@ fn main(
       var conf_max = select(0.0, confidence, has_own_sample);
 
       // CWBVH-8 exact triangle hits store +hit_t (razor-sharp mirror for r < 0.09); coarse SDF hits store -(hit_t + 2.0).
-      // Glossy CWBVH-8 hits (r >= 0.09, alpha >= 0.0081) have a real GGX VNDF cone footprint: reuse the already-loaded
-      // 12x12 LDS 5x5 compatibility-guided kernel (0 extra texture loads, 100% energy-conserving) to remove stochastic
-      // salt-and-pepper noise on satin metals while keeping mirrors (r < 0.09) completely unblurred.
+      // Glossy surfaces (r >= 0.09, alpha >= 0.0081) have a real GGX VNDF cone footprint: run the 12x12 LDS 5x5
+      // compatibility-guided kernel on BOTH traced and checkerboard-untraced pixels (0 extra texture loads,
+      // 100% energy-conserving) so untraced pixels never copy raw 4-neighbor '+' firefly crosses!
       let is_voxel_hit = has_own_sample && raw_ray_dist <= -2.0;
       let abs_ray_dist = select(raw_ray_dist, -raw_ray_dist - 2.0, is_voxel_hit);
-      let glossy_cwbvh = has_own_sample && !is_voxel_hit && curr_alpha >= 0.0081 && abs_ray_dist > 0.0;
+      let is_glossy = curr_alpha >= 0.0081;
+      let glossy_cwbvh = is_glossy && (!has_own_sample || (!is_voxel_hit && abs_ray_dist > 0.0));
       let use_wide_lds = is_voxel_hit || glossy_cwbvh;
       let wide_strength = select(smoothstep(0.0081, 0.025, curr_alpha), 1.0, is_voxel_hit);
-      let vox_cone_m = select(0.0, max(abs_ray_dist, 0.25) * max(curr_r, 0.02), use_wide_lds);
+      let eff_cone_dist = select(max(abs_ray_dist, 0.25), 2.5, !has_own_sample);
+      let vox_cone_m = select(0.0, eff_cone_dist * max(curr_r, 0.02), use_wide_lds);
       let ring2_scale = smoothstep(0.06, 0.26, vox_cone_m) * wide_strength;
       let is_mirror_smooth = curr_alpha < 0.0049;
       let mirror_fast = has_own_sample && is_mirror_smooth && !is_voxel_hit;
@@ -282,6 +284,10 @@ fn main(
       var vox_acc_rgb = vec3f(0.0);
       var vox_acc_conf = 0.0;
       var vox_acc_w = 0.0;
+      var vox_count = 0.0;
+      var vox_max_luma = -1.0;
+      var vox_max_rgb = vec3f(0.0);
+      var vox_max_w = 0.0;
 
       for (var y = 0u; y < 3u; y++) {
         for (var x = 0u; x < 3u; x++) {
@@ -324,6 +330,13 @@ fn main(
                 vox_acc_rgb += nbr_val.rgb * vw;
                 vox_acc_conf += nbr_conf * vw;
                 vox_acc_w += vw;
+                vox_count += 1.0;
+                let nl = sssr_luma(nbr_val.rgb, exp_cur);
+                if (nl > vox_max_luma) {
+                  vox_max_luma = nl;
+                  vox_max_rgb = nbr_val.rgb;
+                  vox_max_w = vw;
+                }
               }
               if (!has_own_sample) {
                 if (bw > best_nbr_w) {
@@ -375,8 +388,28 @@ fn main(
               vox_acc_rgb += nbr_val.rgb * vw;
               vox_acc_conf += saturate(nbr_val.a) * vw;
               vox_acc_w += vw;
+              vox_count += 1.0;
+              let nl = sssr_luma(nbr_val.rgb, exp_cur);
+              if (nl > vox_max_luma) {
+                vox_max_luma = nl;
+                vox_max_rgb = nbr_val.rgb;
+                vox_max_w = vw;
+              }
             }
           }
+        }
+      }
+
+      // Single-sample outlier guard inside the 5x5 wide LDS gather (White-Furnace exact = 1.000:
+      // never triggers when neighbors agree or on multi-pixel area lights, only trims an isolated
+      // > 6x single-ray GGX firefly before it stamps a bright '+' or 5x5 patch across neighbors).
+      if (use_wide_lds && vox_count >= 5.0 && vox_max_w > 0.0 && vox_acc_w > vox_max_w + 1e-4) {
+        let other_avg = (vox_acc_rgb - vox_max_rgb * vox_max_w) / (vox_acc_w - vox_max_w);
+        let other_luma = sssr_luma(other_avg, exp_cur);
+        let ff_cap = max(other_luma * 6.0, 0.25);
+        if (vox_max_luma > ff_cap) {
+          let trimmed = vox_max_rgb * (ff_cap / max(vox_max_luma, 1e-10));
+          vox_acc_rgb += (trimmed - vox_max_rgb) * vox_max_w;
         }
       }
 
@@ -390,7 +423,10 @@ fn main(
           hit_ordinal = nbr_aux.y & 0xffffffu;
           cur_sky_frac = f32(nbr_aux.y >> 24u) * (1.0 / 255.0);
         }
-        if (ortho_w > 1e-5) {
+        if (use_wide_lds && vox_acc_w > 1e-4) {
+          cur_rgb = vox_acc_rgb / vox_acc_w;
+          confidence = vox_acc_conf / vox_acc_w;
+        } else if (ortho_w > 1e-5) {
           cur_rgb = ortho_rgb / ortho_w;
           confidence = ortho_conf / ortho_w;
         } else if (nbr_filt_w > 1e-5) {
@@ -398,14 +434,14 @@ fn main(
           confidence = nbr_filt_conf / nbr_filt_w;
         }
       } else {
-        let rough_clamp = smoothstep(0.0049, 0.04, curr_alpha);
+        let rough_clamp = smoothstep(0.0020, 0.032, curr_alpha);
         if (rough_clamp > 0.0 && other_total >= 2.0) {
           let nbr_mean = other_mean / other_total;
           let nbr_dev = sqrt(max(other_second / other_total - nbr_mean * nbr_mean, vec3f(0.0)));
           let cur_luma = sssr_luma(cur_rgb, exp_cur);
           let nbr_luma = sssr_luma(nbr_mean, exp_cur);
           let nbr_dev_luma = sssr_luma(nbr_dev, exp_cur);
-          let firefly_cap = max(nbr_luma + 12.0 * nbr_dev_luma, nbr_luma * 32.0) + max(nbr_luma * 8.0, 0.35);
+          let firefly_cap = max(nbr_luma + 8.0 * nbr_dev_luma, nbr_luma * 8.0) + 0.25;
           if (cur_luma > firefly_cap) {
             cur_rgb *= mix(1.0, firefly_cap / max(cur_luma, 1e-10), rough_clamp);
           }
@@ -525,7 +561,7 @@ fn main(
         if (accepted) {
           // Stage 3: Footprint-driven adaptive history window N_max(alpha, d_eff, v_virt) (arch V2 §6.2.3).
           let rough_t = smoothstep(0.0225, 0.16, curr_alpha);
-          let n_cap = mix(36.0, 18.0, rough_t);
+          let n_cap = mix(40.0, 32.0, rough_t);
           let cone_rad_m = abs(d_eff) * max(curr_r, 0.02);
           let sigma_px = clamp((cone_rad_m / max(d_s + max(d_eff, 0.0), 0.1)) * f32(frame.work.y) * 0.5, 0.5, 24.0);
           let motion_t = smoothstep(0.05, 0.25, v_eff_px);
@@ -540,16 +576,20 @@ fn main(
 
           // Tight variance clip under ANY surface or reflected-object motion; gentle widening ONLY on
           // truly static glossy surfaces without sudden energy shift (zero 36-frame disocclusion ghost!).
+          // Use the 5x5-stabilized cur_rgb for rel_shift on glossy pixels so a single 1-spp outlier in the
+          // 3x3 raw halo cannot collapse glossy_static to 0 and yank converged history up into a firefly.
           let static_all = (1.0 - smoothstep(0.15, 0.8, v_eff_px)) * select(1.0, 0.0, target_moved);
-          let mean_luma = sssr_luma(mean, exp_cur);
+          let shift_ref = select(mean, cur_rgb, use_wide_lds);
+          let mean_luma = sssr_luma(shift_ref, exp_cur);
           let sel_luma = sssr_luma(selected.color, exp_cur);
           let rel_shift = abs(sel_luma - mean_luma) / max(max(sel_luma, mean_luma), 0.02);
           let no_disocc_jump = 1.0 - smoothstep(0.35, 0.75, rel_shift);
           let glossy_static = static_all * no_disocc_jump * smoothstep(0.0064, 0.09, curr_alpha);
           let sigma_mult = mix(1.5, 2.5, rough_t) + 0.8 * static_all * no_disocc_jump + 6.0 * glossy_static;
           let hist_headroom = abs(selected.color) * (0.45 * glossy_static);
-          let extent = sigma_mult * deviation + abs(mean) * 0.02 + hist_headroom + vec3f(0.0001 * exp_cur);
-          let clipped = select(selected.color, clamp(selected.color, mean - extent, mean + extent), total > 0.0);
+          let clip_center = select(mean, cur_rgb, use_wide_lds);
+          let extent = sigma_mult * deviation + abs(clip_center) * 0.02 + hist_headroom + vec3f(0.0001 * exp_cur);
+          let clipped = select(selected.color, clamp(selected.color, clip_center - extent, clip_center + extent), total > 0.0);
 
           let c_lo = min(conf_min, confidence);
           let c_hi = max(conf_max, confidence);
@@ -657,5 +697,122 @@ fn main(
       }
     }
   }
+}
+`;
+
+/**
+ * Scope 185B (`HybridReflectionsRuntime/Refl/SpatialPolish`):
+ * Zero-VRAM post-temporal sparse-tile 5x5 stride-2 geometry-aware spatial polish pass.
+ *   - Reads `set.radiance[write]` (untouched temporal history) + `set.surfaces[write]` + `set.activeTiles`
+ *   - Writes polished radiance straight into dead `set.raw` (`rgba16float`, 0 B extra VRAM, 0 temporal feedback blur)
+ *   - Sharp mirrors (`alpha < 0.0081`, `r < 0.09`): exact 1:1 verbatim passthrough (zero edge softening)
+ *   - Glossy / satin (`0.09 <= r <= 0.35`): 100% energy-conserving linear bilateral Gaussian kernel scaled by GGX
+ *     cone footprint (`stride = 1` for `0.09 <= r < 0.18`, `stride = 2` for `r >= 0.18`), strictly preserving
+ *     White-Furnace identity (= 1.000000) while removing residual 1-spp glossy sparkle/fireflies.
+ */
+export const REFL_SPATIAL_POLISH_WGSL = /* wgsl */ `
+${SSSR_FRAME_WGSL}
+${SSSR_MATH_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(1) var<storage, read> work_surface: array<SssrWorkSurface>;
+@group(0) @binding(2) var<storage, read> active_tiles: array<u32>;
+@group(0) @binding(3) var<uniform> work_args: SssrIndirectWork;
+@group(0) @binding(4) var radiance_in: texture_2d<f32>;
+@group(0) @binding(5) var radiance_out: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(num_workgroups) groups: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u
+) {
+  let tile_index = group.y * groups.x + group.x;
+  if (tile_index >= work_args.denoise_args.w) {
+    return;
+  }
+  let packed_tile = active_tiles[tile_index];
+  let work_xy = vec2u((packed_tile & 0xffffu) * 8u, (packed_tile >> 16u) * 8u) + local_id.xy;
+  if (any(work_xy >= frame.work.xy)) {
+    return;
+  }
+
+  let pixel = vec2i(work_xy);
+  let idx = sssr_work_index(work_xy);
+  let surf = work_surface[idx];
+  let curr_tag = frame.capacity.z & 0xfffu;
+  if (!sssr_work_eligible_tagged(surf, curr_tag) || !(surf.z > 0.0)) {
+    textureStore(radiance_out, pixel, vec4f(0.0));
+    return;
+  }
+
+  let center = textureLoad(radiance_in, pixel, 0);
+  let curr_alpha = sssr_work_alpha(surf);
+  // Razor-sharp mirror bypass (r < 0.09): 0 blur, 1 texture load.
+  if (curr_alpha < 0.0081) {
+    textureStore(radiance_out, pixel, center);
+    return;
+  }
+
+  let curr_n = sssr_work_normal(surf);
+  let curr_lobe = sssr_work_lobe(surf);
+  let curr_z = surf.z;
+  let inv_z = 1.0 / max(curr_z, 1.0e-6);
+  let blend_w = smoothstep(0.0081, 0.0324, curr_alpha);
+  let stride = select(1, 2, curr_alpha >= 0.0324);
+  let work_max = vec2i(frame.work.xy) - vec2i(1);
+
+  // Separable 5-tap Gaussian weights [0.0625, 0.25, 0.375, 0.25, 0.0625] -> center = 0.140625.
+  var acc = center * 0.140625;
+  var wsum = 0.140625;
+
+  for (var oy = -2; oy <= 2; oy++) {
+    let wy = select(select(0.375, 0.25, abs(oy) == 1), 0.0625, abs(oy) == 2);
+    let ny = pixel.y + oy * stride;
+    if (ny < 0 || ny > work_max.y) {
+      continue;
+    }
+    for (var ox = -2; ox <= 2; ox++) {
+      if (ox == 0 && oy == 0) {
+        continue;
+      }
+      let nx = pixel.x + ox * stride;
+      if (nx < 0 || nx > work_max.x) {
+        continue;
+      }
+      let n_xy = vec2u(u32(nx), u32(ny));
+      let ns = work_surface[sssr_work_index(n_xy)];
+      if (!sssr_work_eligible_tagged(ns, curr_tag) || sssr_work_lobe(ns) != curr_lobe || !(ns.z > 0.0)) {
+        continue;
+      }
+      let rel_z = abs(ns.z - curr_z) * inv_z;
+      if (rel_z > 0.15) {
+        continue;
+      }
+      let n_dot = dot(sssr_work_normal(ns), curr_n);
+      if (n_dot < 0.72) {
+        continue;
+      }
+      let a_diff = abs(sssr_work_alpha(ns) - curr_alpha);
+      if (a_diff > 0.10) {
+        continue;
+      }
+      let wx = select(select(0.375, 0.25, abs(ox) == 1), 0.0625, abs(ox) == 2);
+      let nd2 = n_dot * n_dot;
+      let nd4 = nd2 * nd2;
+      let nd8 = nd4 * nd4;
+      let geom_w = (nd8 * nd8) * exp(-rel_z * 28.0) / (1.0 + a_diff * 24.0);
+      let w = wx * wy * geom_w;
+      if (w > 1.0e-5) {
+        acc += textureLoad(radiance_in, vec2i(nx, ny), 0) * w;
+        wsum += w;
+      }
+    }
+  }
+
+  let filtered = acc / max(wsum, 1.0e-6);
+  let out_val = mix(center, filtered, blend_w);
+  textureStore(radiance_out, pixel, vec4f(clamp(out_val.rgb, vec3f(0.0), vec3f(65504.0)), saturate(out_val.a)));
 }
 `;

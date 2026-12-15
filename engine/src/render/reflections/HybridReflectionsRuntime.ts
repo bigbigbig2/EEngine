@@ -37,7 +37,7 @@ import {
   reflTraceWorldCwbvh8Wgsl,
   reflTraceWorldSdfWgsl
 } from "../../shaders/sssr/sssr_intersect.js";
-import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr/sssr_temporal.js";
+import { REFL_SPATIAL_POLISH_WGSL, SSSR_TEMPORAL_WGSL } from "../../shaders/sssr/sssr_temporal.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiLightGrid } from "../gi/GiLightGrid.js";
@@ -189,7 +189,8 @@ type Stage =
   | "shadeWorldNoneCache"
   | "shadeWorldAirCache"
   | "shadeWorldAirFogCache"
-  | "denoise";
+  | "denoise"
+  | "spatialPolish";
 
 interface HitLightScratch {
   readonly hitCap: number;
@@ -258,6 +259,7 @@ interface HybridReflectionsPrograms {
   readonly shadeG3Layout: GPUBindGroupLayout;
   readonly denoiseG0Layout: GPUBindGroupLayout;
   readonly denoiseG1Layout: GPUBindGroupLayout;
+  readonly spatialPolishG0Layout: GPUBindGroupLayout;
   readonly emptyLayout: GPUBindGroupLayout;
   readonly pipelines: Partial<Record<Stage, GPUComputePipeline>>;
   readonly preparation: Map<Stage, Promise<GPUComputePipeline>>;
@@ -748,6 +750,17 @@ export class HybridReflectionsRuntime {
           storage(14, true)
         ]
       });
+      const spatialPolishG0Layout = device.createBindGroupLayout({
+        label: "Refl/spatialPolish g0",
+        entries: [
+          uniform(0),
+          storage(1, false),
+          storage(2, false),
+          uniform(3),
+          sampled(4, "unfilterable-float"),
+          output(5, "rgba16float")
+        ]
+      });
       const emptyLayout = device.createBindGroupLayout({
         label: "Refl/empty group layout",
         entries: []
@@ -775,6 +788,7 @@ export class HybridReflectionsRuntime {
         shadeG3Layout,
         denoiseG0Layout,
         denoiseG1Layout,
+        spatialPolishG0Layout,
         emptyLayout,
         pipelines: {},
         preparation: new Map()
@@ -921,6 +935,12 @@ export class HybridReflectionsRuntime {
             bindGroupLayouts: [this.programs.denoiseG0Layout, this.programs.denoiseG1Layout]
           });
           break;
+        case "spatialPolish":
+          code = REFL_SPATIAL_POLISH_WGSL;
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.spatialPolishG0Layout]
+          });
+          break;
       }
       pending = PipelineCompilationQueue.forDevice(this.device)
         .run(
@@ -961,7 +981,8 @@ export class HybridReflectionsRuntime {
         "prepareWorldArgs",
         shadeScreenStageFor(profile, false),
         shadeWorldStageFor(profile, false),
-        "denoise"
+        "denoise",
+        "spatialPolish"
       ];
       if (this.device.limits.maxStorageBuffersPerShaderStage >= 15) {
         stages.push(
@@ -1337,11 +1358,19 @@ export class HybridReflectionsRuntime {
       !captureAmortizationOff("sssr.checkerboard");
     const forceClearIneligible = Boolean(input.capture || input.diagnostic);
     const revertReflHitLighting = captureAmortizationOff("revert.refl-hit-lighting");
+    const disableHlEmissive = captureAmortizationOff("revert.p1-hl-emissive");
+    const disableHlSun = captureAmortizationOff("revert.p1-hl-sun");
+    const disableHlLocal = captureAmortizationOff("revert.p1-hl-local");
+    const disableHlIndirect = captureAmortizationOff("revert.p1-hl-indirect");
     const packedWorkFlags =
       ((hasFog ? 1 : 0) |
         (useCheckerboard ? 2 : 0) |
         (forceClearIneligible ? 4 : 0) |
         (revertReflHitLighting ? 8 : 0) |
+        (disableHlEmissive ? 16 : 0) |
+        (disableHlSun ? 32 : 0) |
+        (disableHlLocal ? 64 : 0) |
+        (disableHlIndirect ? 128 : 0) |
         ((pending.frameTag & 0xfff) << 8) |
         ((pending.prevFrameTag & 0xfff) << 20)) >>>
       0;
@@ -1802,7 +1831,9 @@ export class HybridReflectionsRuntime {
       wf?.materials?.virtual && pending.command
         ? wf.acquireVtQueryFeedback?.(pending.command)
         : undefined;
+    const revertP1HitLight = captureAmortizationOff("revert.p1-refl-hit-light");
     const canRunHitLight =
+      !revertP1HitLight &&
       resolveAttrsPipe !== null &&
       directEvalPipe !== null &&
       directShadowPipe !== null &&
@@ -2144,9 +2175,32 @@ export class HybridReflectionsRuntime {
       );
     }
 
+    // ── Pass Scope 4B (Scope 185): Refl/SpatialPolish (0 B VRAM: reads radiance[write], writes dead set.raw) ──
+    const spatialPolishPipe = this.programs.pipelines.spatialPolish;
+    let outRadiance = set.radiance[write];
+    if (spatialPolishPipe && !captureAmortizationOff("revert.refl-spatial-polish")) {
+      const polishG0 = this.groups.create(this.device, {
+        layout: this.programs.spatialPolishG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.surfaces[write] } },
+          { binding: 2, resource: { buffer: set.activeTiles } },
+          { binding: 3, resource: { buffer: set.args } },
+          { binding: 4, resource: this.view(set.radiance[write]) },
+          { binding: 5, resource: this.view(set.raw) }
+        ]
+      });
+      const polishPass = beginNativeComputePass(encoder, 185, { label: "Refl/SpatialPolish" });
+      polishPass.setPipeline(spatialPolishPipe);
+      polishPass.setBindGroup(0, polishG0);
+      polishPass.dispatchWorkgroupsIndirect(set.args, SSSR_SPARSE_DENOISE_ARGS_OFFSET);
+      polishPass.end();
+      outRadiance = set.raw;
+    }
+
     pending.encoded = true;
     return {
-      radiance: set.radiance[write],
+      radiance: outRadiance,
       virtualMotion: set.virtualMotion,
       statistics: set.statistics[write],
       workSurface: set.surfaces[write],

@@ -1837,6 +1837,17 @@ entry: "runPineMaterialGpu",
       "Card H/M7 hard gate: 4-scope decoupled HybridReflectionsRuntime (64-Bin ClassifyBinSort -> TraceGeometry HiZ/CWBVH-8/SDF -> ShadeHits -> Denoise), Split-Regime Dual-Lobe Clearcoat (broad base octFiltered + sparse dual-sharp secondary base), static-camera moving reflected object R9 virtual motion & zero ghosting, convex chrome sphere off-screen CWBVH-8 reflection, and 0 Pass / 0 B off-state."
   }),
   Object.freeze({
+    name: "p1-refl-hit-light",
+    file: "engine/tests/oracle/p1-refl-hit-light-gpu.mjs",
+    entry: "runP1ReflHitLightGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 240000,
+    description:
+      "V2 P1 Reflection Hit Lighting hard gate: (1) deterministic 52-ray analytical grid zero-wrong-primitive across textured checkerboard, Morton-subdivided rotated/scaled sphere, negatively-scaled box & dynamic moving box; (2) primary vs secondary linear HDR lobe parity across matte diffuse, glossy gold metal, dual-lobe OpenPBR clearcoat, unclamped HDR emissive & CWBVH-8 sun shadow; (3) sealed lightless dark-room dynamic hit strictly 0.0 radiance; (4) 3-bar window-frame 1D contour contrast & zero SHaRC cell-grid ripple."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

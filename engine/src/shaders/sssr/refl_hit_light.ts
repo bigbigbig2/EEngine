@@ -20,15 +20,16 @@ import { GI_SCENE_MATERIAL_WGSL, GI_SCENE_MATERIAL_WORKGROUP } from "../gi/gi_sc
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { residentGeometryBanks } from "../resident_geometry.js";
-import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
+import { REFL_OCT8_CODEC_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
 
 /**
  * Final compact 32 B (`2 x vec4u`) per-hit exact CWBVH-8 Hit Lighting record consumed by `Refl/ShadeWorld`:
  *   - `mat0`: `pack4x8unorm(sqrt(albedo.rgb), 1.0)` (`0u` = invalid/fallback)
  *   - `mat1`: `deferred_pack_rgb9e5(emission.rgb)` (unclamped linear HDR `[0, 65408]`)
  *   - `mat2`: `pack2x16snorm(deferred_oct_encode(mapped_normal))` (16-bit x 2 exact normal)
- *   - `mat3`: `pack4x8unorm(sqrt(f0Eff.rgb), sqrt(rEff))` (matches deferred RT1 codec)
+ *   - `mat3`: `pack4x8unorm(sqrt(f0Base.rgb), sqrt(rBaseBroadened))` (pure OpenPBR base lobe, matches deferred RT1)
  *   - `direct9e5`: `deferred_pack_rgb9e5(sunShadowed + localShadowed)` (pixel-exact CWBVH-8 shadowed direct light)
+ *   - `coat`: `pack4x8unorm(coatFactor, sqrt(coatRoughness), 0.0, 0.0)` (independent OpenPBR clearcoat lobe, 0 B extra VRAM)
  */
 export const REFL_CWBVH_SHADED_WGSL = /* wgsl */ `
 struct ReflCwbvhShaded {
@@ -37,7 +38,7 @@ struct ReflCwbvhShaded {
   mat2: u32,
   mat3: u32,
   direct9e5: u32,
-  pad0: u32,
+  coat: u32,
   pad1: u32,
   pad2: u32,
 }
@@ -220,8 +221,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let p0 = frame_vertex_position_v5(vertex, meshlet, format, corners.x);
   let first = refl_attr_affine(transform.objectToWorld, frame_vertex_position_v5(vertex, meshlet, format, corners.y) - p0, 0.0);
   let second = refl_attr_affine(transform.objectToWorld, frame_vertex_position_v5(vertex, meshlet, format, corners.z) - p0, 0.0);
-  // Cone footprint radius from reflected GGX roughness (sharp mirrors stay razor-sharp on texture mip 0).
-  let radius = clamp(hit_t * max(chosen_r, 0.002), 0.0001, 0.25);
+  // Physical cone radius at hit_t from camera pixel angle combined in quadrature with GGX lobe half-angle
+  // (alpha = r^2, NOT linear r: for r = 0.04 chrome, alpha = 0.0016 vs r = 0.04 was a 25x / +4.6 mip over-blur).
+  let pixel_angle = abs(frame.inv_projection[1][1]) * (2.0 / max(f32(frame.dimensions.y), 1.0));
+  let ggx_half_angle = 0.5 * chosen_r * chosen_r;
+  let cone_angle = sqrt(pixel_angle * pixel_angle + ggx_half_angle * ggx_half_angle);
+  let radius = clamp(hit_t * cone_angle, 0.0001, 0.25);
   let footprint = gi_hit_footprint(first, second, world_dir, radius);
 
   let rawCross = cross(first, second);
@@ -313,6 +318,7 @@ export function reflCwbvhDirectEvalWgsl(): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
+${REFL_OCT8_CODEC_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
 ${REFL_HIT_QUEUE_HELPERS_WGSL}
@@ -346,6 +352,7 @@ struct ReflLocalEval {
   direction: vec3f,
   distance: f32,
   endBias: f32,
+  angularRadius: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -376,54 +383,79 @@ fn refl_hl_mix32(input: u32) -> u32 {
   return x;
 }
 
+/**
+ * OpenPBR 1.1 dual-lobe direct BRDF matching primary prepare_direct_physical_sphere + apply_direct_physical
+ * in lighting_brdf.ts (diffuse (1 - F(V.H)) + Karis spherical-light GGX + Fdez-Agüera multi-scatter +
+ * independent clearcoat GGX/Kelemen lobe + (1 - F_coat) base attenuation).
+ * albedo from gi_hit_material already incorporates openpbr_coat_tir_ratio(baseDiff, coatFactor).
+ */
 fn refl_hl_eval_brdf_radiance(
   irradiance: vec3f,
   normal: vec3f,
   viewDir: vec3f,
   lightDir: vec3f,
+  angularRadius: f32,
   albedo: vec3f,
   f0: vec3f,
   roughness: f32,
-  fdEnv: vec3f
+  coatFactor: f32,
+  coatRoughness: f32
 ) -> vec3f {
   let ndotl = max(dot(normal, lightDir), 0.0);
-  if (!(ndotl > 1.0e-4)) {
+  if (!(ndotl > 1.0e-5)) {
     return vec3f(0.0);
   }
   let ndotv = clamp(dot(normal, viewDir), 0.001, 1.0);
-  let diffBrdf = albedo * ((1.0 - fdEnv) * (1.0 / REFL_HL_PI));
-  var specBrdf = vec3f(0.0);
   let hRaw = lightDir + viewDir;
   let hLen2 = dot(hRaw, hRaw);
-  if (hLen2 > 1.0e-8) {
-    let h = hRaw * inverseSqrt(hLen2);
-    let noH = clamp(dot(normal, h), 0.0, 1.0);
-    let voH = clamp(dot(viewDir, h), 0.0, 1.0);
-    // Slight 0.025 floor prevents single-sample specular fireflies on near-delta point/sun reflections
-    // while keeping chrome/mirror highlights razor-sharp.
-    let rEff = clamp(roughness, 0.025, 1.0);
-    let a = rEff * rEff;
-    let a2 = a * a;
-    let denom = noH * noH * (a2 - 1.0) + 1.0;
-    let dTerm = a2 / max(REFL_HL_PI * denom * denom, 1.0e-7);
-    let lv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
-    let ll = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
-    let vTerm = 0.5 / max(lv + ll, 1.0e-4);
-    let vhOm = 1.0 - voH;
-    let vhOm2 = vhOm * vhOm;
-    let fTerm = f0 + (vec3f(1.0) - f0) * (vhOm2 * vhOm2 * vhOm);
-    // Fdez-Agüera (JCGT 2019) multi-scattering GGX energy compensation matching primary BRDF.
-    let msP = clamp(rEff, 0.002, 1.0);
-    let msP2 = msP * msP;
-    let msE = clamp(
-      1.0 - msP2 * (0.39976 + 0.24150 * ndotv + 0.09411 * msP + 1.26988 * ndotv * msP - 0.82848 * ndotv * ndotv - 0.46991 * msP2),
-      0.28,
-      1.0
-    );
-    let msComp = vec3f(1.0) + f0 * (1.0 / msE - 1.0);
-    specBrdf = min((dTerm * vTerm) * fTerm * msComp, vec3f(256.0));
+  if (!(hLen2 > 1.0e-8)) {
+    return vec3f(0.0);
   }
-  return max(irradiance * (diffBrdf + specBrdf), vec3f(0.0));
+  let h = hRaw * inverseSqrt(hLen2);
+  let noH = clamp(dot(normal, h), 0.0, 1.0);
+  let voH = clamp(dot(viewDir, h), 0.0, 1.0);
+  let vhOm = 1.0 - voH;
+  let vhOm2 = vhOm * vhOm;
+  let vhPow5 = vhOm2 * vhOm2 * vhOm;
+
+  let baseAlpha = max(roughness * roughness, 1.0e-4);
+  let radClamped = clamp(angularRadius, 0.0, 0.95);
+  let specAlpha = select(baseAlpha, clamp(baseAlpha + 0.5 * radClamped, 1.0e-4, 1.0), radClamped > 0.0);
+  let alphaRatio = select(1.0, baseAlpha / specAlpha, radClamped > 0.0);
+  let specNorm = alphaRatio * alphaRatio;
+  let a2 = specAlpha * specAlpha;
+  let denom = noH * noH * (a2 - 1.0) + 1.0;
+  let dTerm = a2 / max(REFL_HL_PI * denom * denom, 1.0e-10);
+  let lv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+  let ll = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+  let vTerm = 0.5 / max(lv + ll, 1.0e-5);
+  let directFresnel = f0 + (vec3f(1.0) - f0) * vhPow5;
+  let msP = clamp(roughness, 0.002, 1.0);
+  let msP2 = msP * msP;
+  let msE = clamp(
+    1.0 - msP2 * (0.39976 + 0.24150 * ndotv + 0.09411 * msP + 1.26988 * ndotv * msP - 0.82848 * ndotv * ndotv - 0.46991 * msP2),
+    0.28,
+    1.0
+  );
+  let msComp = vec3f(1.0) + f0 * (1.0 / msE - 1.0);
+  let specBrdf = directFresnel * (dTerm * vTerm) * msComp * specNorm;
+  let diffBrdf = albedo * clamp(vec3f(1.0) - directFresnel, vec3f(0.0), vec3f(1.0)) * (1.0 / REFL_HL_PI);
+
+  var baseAtten = 1.0;
+  var coatBrdf = 0.0;
+  if (coatFactor > 0.0) {
+    let baseCoatAlpha = max(coatRoughness * coatRoughness, 1.0e-4);
+    let coatAlpha = select(baseCoatAlpha, clamp(baseCoatAlpha + 0.5 * radClamped, 1.0e-4, 1.0), radClamped > 0.0);
+    let coatRatio = select(1.0, baseCoatAlpha / coatAlpha, radClamped > 0.0);
+    let coatFresnel = (0.04 + 0.96 * vhPow5) * coatFactor;
+    let ca2 = coatAlpha * coatAlpha;
+    let cDenom = noH * noH * (ca2 - 1.0) + 1.0;
+    let coatD = ca2 / max(REFL_HL_PI * cDenom * cDenom, 1.0e-10);
+    coatBrdf = coatD * (0.25 / max(voH * voH, 0.0000039)) * coatFresnel * (coatRatio * coatRatio);
+    baseAtten = 1.0 - coatFresnel;
+  }
+  let outRad = irradiance * ((diffBrdf + specBrdf) * baseAtten + vec3f(coatBrdf));
+  return select(vec3f(0.0), clamp(outRad, vec3f(0.0), vec3f(65000.0)), all(abs(outRad) <= vec3f(3.4e38)));
 }
 
 fn refl_hl_eval_local_light(
@@ -437,6 +469,7 @@ fn refl_hl_eval_local_light(
   result.direction = vec3f(0.0, 1.0, 0.0);
   result.distance = 0.0;
   result.endBias = 0.0;
+  result.angularRadius = 0.0;
   let ltype = u32(rec.posOrDirType.w + 0.5);
   if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
@@ -530,6 +563,7 @@ fn refl_hl_eval_local_light(
   result.direction = toLight;
   result.distance = dist;
   result.endBias = max(radius, 0.04);
+  result.angularRadius = clamp(radius / max(dist, 1.0e-4), 0.0, 0.95);
   return result;
 }
 
@@ -567,6 +601,7 @@ fn main(
   let mn = select(vec3f(0.0, 1.0, 0.0), mat_in.normal.xyz * inverseSqrt(n_len2), n_len2 > 1.0e-18);
   let mat2 = pack2x16snorm(clamp(deferred_oct_encode(mn), vec2f(-1.0), vec2f(1.0)));
   let mat3 = bitcast<u32>(mat_in.normal.w);
+  let coatWord = bitcast<u32>(mat_in.emission.w);
   refl_cwbvh_geo_mat[miss_idx] = vec4u(mat0, mat1, mat2, mat3);
 
   let ray_idx = ray_queue_buf[refl_world_miss_offset(miss_idx)];
@@ -605,7 +640,9 @@ fn main(
   }
 
   let hit_off = refl_hit_word_offset(ray_idx);
-  let hit_dist = unpack2x16float(ray_queue_buf[hit_off] & 0xffffu).x;
+  let hit_w0 = ray_queue_buf[hit_off];
+  let hit_dist = unpack2x16float(hit_w0 & 0xffffu).x;
+  let geom_n = refl_unpack_oct8(hit_w0 >> 16u);
   let bias = clamp(0.012 + abs(view_origin.z) * 0.0025, 0.012, 0.08);
   let hit_world = world_origin + surf_n * bias + world_dir * hit_dist;
   let viewDir = -world_dir;
@@ -617,21 +654,30 @@ fn main(
   let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(mat3), mat3 != 0u);
   let f0 = spec4.rgb * spec4.rgb;
   let r_hit = max(0.002, spec4.a * spec4.a);
+  let coat4 = select(vec4f(0.0), unpack4x8unorm(coatWord), coatWord != 0u);
+  let coatFactor = coat4.x;
+  let coatR = max(0.002, coat4.y * coat4.y);
 
-  let ndotv = clamp(dot(hit_n, viewDir), 0.001, 1.0);
-  let om = 1.0 - ndotv;
-  let om2 = om * om;
-  let gSchlick = (1.0 - r_hit) * (1.0 - r_hit) * (om2 * om2 * om);
-  let diffF0 = min(f0, vec3f(0.04));
-  let fdEnv = diffF0 + (vec3f(1.0) - diffF0) * gSchlick;
-
-  // 1) Pixel-exact unshadowed Direct Sun BRDF (diffuse + multi-scattering GGX specular).
+  // 1) Pixel-exact unshadowed Direct Sun BRDF (matching primary OpenPBR dual-lobe + physical 0.533 deg sun disk).
+  let disableSun = (frame.work.w & 32u) != 0u;
+  let disableLocal = (frame.work.w & 64u) != 0u;
   var sunLo = vec3f(0.0);
   let sunIrr = gi_world.sunIrradiance.xyz;
   let sunDir = gi_world.sunDirection.xyz;
   let sunNdotl = max(dot(hit_n, sunDir), 0.0);
-  if (sunNdotl > 1.0e-4 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
-    sunLo = refl_hl_eval_brdf_radiance(sunIrr * sunNdotl, hit_n, viewDir, sunDir, albedo, f0, r_hit, fdEnv);
+  if (!disableSun && sunNdotl > 1.0e-4 && dot(geom_n, sunDir) > -0.05 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
+    sunLo = refl_hl_eval_brdf_radiance(
+      sunIrr * sunNdotl,
+      hit_n,
+      viewDir,
+      sunDir,
+      0.00465,
+      albedo,
+      f0,
+      r_hit,
+      coatFactor,
+      coatR
+    );
   }
 
   // 2) Pixel-exact 4-draw unbiased RIS Direct Local Light BRDF over GiLightGrid.
@@ -640,11 +686,14 @@ fn main(
   var localTMax = 0.0;
   let shadowBias = clamp(0.015 + hit_dist * 0.0015, 0.015, 0.08);
   let totalLights = gi_light_grid_uniform.counts.x;
-  let surfaceActive = dot(albedo, vec3f(0.2126, 0.7152, 0.0722)) > 1.0e-5 || max(f0.r, max(f0.g, f0.b)) > 0.005;
+  let surfaceActive =
+    dot(albedo, vec3f(0.2126, 0.7152, 0.0722)) > 1.0e-5 ||
+    max(f0.r, max(f0.g, f0.b)) > 0.005 ||
+    coatFactor > 0.005;
   var baseRng = refl_hl_mix32(
     (chosen_pixel.x * 1664525u) ^ (chosen_pixel.y * 1013904223u) ^ (frame.state.x * 2654435761u) ^ select(0u, 0x9e3779b9u, is_secondary)
   );
-  if (totalLights > 0u && surfaceActive && arrayLength(&gi_light_records) > 0u && arrayLength(&gi_light_grid_data) >= 64u) {
+  if (!disableLocal && totalLights > 0u && surfaceActive && arrayLength(&gi_light_records) > 0u && arrayLength(&gi_light_grid_data) >= 64u) {
     let dim = gi_light_grid_uniform.counts.w;
     let slots = dim * dim * dim;
     let kLight = gi_light_grid_uniform.counts.z;
@@ -712,10 +761,21 @@ fn main(
           f32(refl_hl_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
         );
         let evalRes = refl_hl_eval_local_light(rec, hit_world, hit_n, lightXi);
-        if (evalRes.distance <= 0.0) {
+        if (evalRes.distance <= 0.0 || dot(geom_n, evalRes.direction) <= -0.05) {
           continue;
         }
-        let loCand = refl_hl_eval_brdf_radiance(evalRes.irradiance, hit_n, viewDir, evalRes.direction, albedo, f0, r_hit, fdEnv);
+        let loCand = refl_hl_eval_brdf_radiance(
+          evalRes.irradiance,
+          hit_n,
+          viewDir,
+          evalRes.direction,
+          evalRes.angularRadius,
+          albedo,
+          f0,
+          r_hit,
+          coatFactor,
+          coatR
+        );
         let targetPdf = dot(loCand, vec3f(0.2126, 0.7152, 0.0722));
         let weight = targetPdf * tierScale;
         wSum += weight;
@@ -745,10 +805,12 @@ fn main(
     localTMax > 0.0 && max(localLo.x, max(localLo.y, localLo.z)) > 1.0e-5
   );
 
-  let shadowOrigin = hit_world + hit_n * shadowBias;
+  // Offset shadow origin along the triangle's true geometric normal (never normal-mapped mn) to prevent
+  // self-shadowing acne on steep relief normal maps (e.g. beveled brick mortar).
+  let shadowOrigin = hit_world + geom_n * shadowBias;
   refl_direct_req[miss_idx] = ReflCwbvhDirectReq(
     vec4f(shadowOrigin, localTMax),
-    vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, 1u)
+    vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, coatWord)
   );
 }
 `;
@@ -834,7 +896,7 @@ fn main(
   }
 
   refl_direct_buf[out_base] = mat;
-  refl_direct_buf[out_base + 1u] = vec4u(deferred_pack_rgb9e5(totalDirect), 0u, 0u, 0u);
+  refl_direct_buf[out_base + 1u] = vec4u(deferred_pack_rgb9e5(totalDirect), w1.w, 0u, 0u);
 }
 `;
 }

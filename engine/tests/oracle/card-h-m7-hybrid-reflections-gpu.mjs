@@ -266,7 +266,9 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
       lastReflPasses[0] === "Refl/ClassifyBinSort" &&
         lastReflPasses[1] === "Refl/TraceHiz" &&
         lastReflPasses.includes("Refl/ShadeScreen") &&
-        lastReflPasses[lastReflPasses.length - 1] === "Refl/Denoise",
+        lastReflPasses.includes("Refl/Denoise") &&
+        (lastReflPasses[lastReflPasses.length - 1] === "Refl/Denoise" ||
+          lastReflPasses[lastReflPasses.length - 1] === "Refl/SpatialPolish"),
       `expected decoupled HybridReflections scopes, got: ${lastReflPasses.join(", ")}`
     );
     const hdrSettledLeft = await readRgba16f(device, latestHdrTex);

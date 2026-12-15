@@ -40,6 +40,14 @@ export const GI_DIRTY_EVENT_LOCAL_LIGHT = 1 << 2;
 export const GI_DIRTY_EVENT_SKY = 1 << 3;
 export const GI_DIRTY_PAGE_HALO_BIT = 1 << 4;
 export const GI_DIRTY_PAGE_SCAN_ALL_BIT = 1 << 5;
+/** Smooth continuous local-light motion (e.g. orbiting point light): resets E_loc without hard-wiping E_ind to 0.2. */
+export const GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH = 1 << 6;
+const GI_DIRTY_EVENT_BOX_BITS =
+  GI_DIRTY_EVENT_TRANSFORM |
+  GI_DIRTY_EVENT_MATERIAL |
+  GI_DIRTY_EVENT_LOCAL_LIGHT |
+  GI_DIRTY_EVENT_SKY |
+  GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH;
 
 export type GiDirtyBoxKind =
   | typeof GI_DIRTY_BOX_KIND_TRANSFORM
@@ -58,7 +66,7 @@ export interface GiDirtyBox {
 
 export function giDirtyBoxEventMask(box: GiDirtyBox): number {
   if (box.eventMask !== undefined && box.eventMask > 0) {
-    return box.eventMask & 15;
+    return box.eventMask & GI_DIRTY_EVENT_BOX_BITS;
   }
   return box.kind === GI_DIRTY_BOX_KIND_TRANSFORM
     ? GI_DIRTY_EVENT_TRANSFORM
@@ -284,7 +292,9 @@ export function giDirtyPageBucket(px: number, py: number, pz: number): number {
 function kindFromEventMask(eventMask: number): GiDirtyBoxKind {
   if ((eventMask & GI_DIRTY_EVENT_TRANSFORM) !== 0) return GI_DIRTY_BOX_KIND_TRANSFORM;
   if ((eventMask & GI_DIRTY_EVENT_MATERIAL) !== 0) return GI_DIRTY_BOX_KIND_MATERIAL;
-  if ((eventMask & GI_DIRTY_EVENT_LOCAL_LIGHT) !== 0) return GI_DIRTY_BOX_KIND_LOCAL_LIGHT;
+  if ((eventMask & (GI_DIRTY_EVENT_LOCAL_LIGHT | GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH)) !== 0) {
+    return GI_DIRTY_BOX_KIND_LOCAL_LIGHT;
+  }
   return GI_DIRTY_BOX_KIND_SKY;
 }
 

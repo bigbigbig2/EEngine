@@ -498,11 +498,20 @@ export class LocalVsmPass {
       coneEnabled: false,
     });
 
+    const revertDynamicF2 = captureAmortizationOff("revert.local-vsm-dynamic-f2");
+    let movedLightCount = 0;
+    for (let i = 0; i < plan.lightCount; i++) {
+      if ((plan.headerWords[i * LOCAL_VSM_LIGHT_HEADER_WORDS + 3]! & 0x10000) !== 0) {
+        movedLightCount++;
+      }
+    }
     // Upload per-frame uniforms, light headers, and face projections.
-    const dirtyBudget = Math.min(
-      localSlotCount,
-      Math.max(1, inputs.dirtyPageBudget ?? Math.min(localSlotCount, 256))
-    );
+    // Hero moving local lights (<= 2 moving lights, e.g. orbiting 6-face omnidirectional point light)
+    // need >= 384 dirty pages/frame so fine mip 0..2 pages stay resident instead of spilling to coarse mip 4.
+    const baseBudget = inputs.dirtyPageBudget ?? Math.min(localSlotCount, 256);
+    const heroMovingBudget =
+      !revertDynamicF2 && movedLightCount > 0 && movedLightCount <= 2 ? Math.max(baseBudget, 384) : baseBudget;
+    const dirtyBudget = Math.min(localSlotCount, Math.max(1, heroMovingBudget));
     for (let i = 0; i < 16; i++) {
       this.constantsF32[i] = inputs.inverseViewProjection[i]!;
     }
@@ -521,13 +530,6 @@ export class LocalVsmPass {
     this.constantsU32[28] = vsmResources.capabilities.atlasDimension >>> 0;
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     this.constantsU32[30] = dirtyBudget >>> 0;
-    const revertDynamicF2 = captureAmortizationOff("revert.local-vsm-dynamic-f2");
-    let movedLightCount = 0;
-    for (let i = 0; i < plan.lightCount; i++) {
-      if ((plan.headerWords[i * LOCAL_VSM_LIGHT_HEADER_WORDS + 3]! & 0x10000) !== 0) {
-        movedLightCount++;
-      }
-    }
     // Card F2 Roofline bound: enable 2x2 half-res demand + mip+1 smooth fallback for hero dynamic
     // lights (<= 2 moving lights, or caster-only damage with <= 4 total lights); when 3+ local lights
     // move simultaneously (e.g. 8-light 1080p full-dynamic rebuild), keep quarter-res stride=4 + full

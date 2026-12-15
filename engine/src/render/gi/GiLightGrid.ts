@@ -9,6 +9,8 @@ import {
   GI_CACHE_INFLUENCE_RADIUS_M,
   GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
   GI_DIRTY_COMPACT_BOX_LIMIT,
+  GI_DIRTY_EVENT_LOCAL_LIGHT,
+  GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH,
   giCompactDirtyBoxesLinear,
   type GiDirtyBox,
 } from "./GiDynamicClassifier.js";
@@ -324,7 +326,7 @@ export function giTwoTierRisSampleCpu(
   return wSum > 0 && chosenW > 0 ? chosenIrr * (wSum / Math.max(chosenW, 1e-7)) : 0;
 }
 
-function lightAabb(l: GiLightCpuRecord): GiDirtyBox | null {
+function lightAabb(l: GiLightCpuRecord, smoothMotion = false): GiDirtyBox | null {
   if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) {
     return null;
   }
@@ -333,7 +335,8 @@ function lightAabb(l: GiLightCpuRecord): GiDirtyBox | null {
     min: [l.posOrDir[0] - r, l.posOrDir[1] - r, l.posOrDir[2] - r],
     max: [l.posOrDir[0] + r, l.posOrDir[1] + r, l.posOrDir[2] + r],
     kind: GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
-    influenceRadius: GI_CACHE_INFLUENCE_RADIUS_M,
+    influenceRadius: smoothMotion ? 0 : GI_CACHE_INFLUENCE_RADIUS_M,
+    eventMask: smoothMotion ? GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH : GI_DIRTY_EVENT_LOCAL_LIGHT,
   };
 }
 
@@ -390,8 +393,10 @@ export function giDiffLightSnapshots(
     if (old !== undefined && sameLightRecord(old, l)) {
       continue;
     }
+    let lightHadStep = false;
     if (old === undefined) {
       hadStep = true;
+      lightHadStep = true;
     } else {
       const oldLum = lum709(old.colorIntensity[0], old.colorIntensity[1], old.colorIntensity[2]);
       const newLum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
@@ -399,10 +404,12 @@ export function giDiffLightSnapshots(
       const maxRange = Math.max(old.range, l.range, 1e-4);
       if (Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
         hadStep = true;
+        lightHadStep = true;
       }
     }
-    const bNew = lightAabb(l);
-    const bOld = old !== undefined ? lightAabb(old) : null;
+    const smoothMotion = !lightHadStep;
+    const bNew = lightAabb(l, smoothMotion);
+    const bOld = old !== undefined ? lightAabb(old, smoothMotion) : null;
     if (bNew === null || (old !== undefined && bOld === null)) {
       fullReset = true;
       hadStep = true;

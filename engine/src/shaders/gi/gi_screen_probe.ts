@@ -737,20 +737,25 @@ var<workgroup> wg_prev_tap: array<vec2i, 40>;
 var<workgroup> wg_bin_counts: array<atomic<u32>, 64>;
 
 fn gi_probe_blue_noise(probeCoord: vec2u, rayIdx: u32, frame: u32) -> vec2f {
+  // Roberts R2 2D low-discrepancy temporal stratification over fixed spatial blue-noise seeds:
+  // keeps neighboring probes spatially decorrelated (blue noise) while stratifying each 40 deg oct cell
+  // maximally across consecutive frames (zero scrolling spatial correlation wave).
+  let tIdx = (frame * 17u + rayIdx) & 4095u;
+  let r2 = fract(vec2f(f32(tIdx) * 0.7548776662, f32(tIdx) * 0.5698402910));
   if gi_probe_params.flags.z != 0u {
-    let p = (probeCoord + vec2u(frame * 13u, frame * 7u)) & vec2u(127u);
-    let idx = (p.y * 128u + p.x) * 4u + (rayIdx & 3u);
-    let sobolBase = (rayIdx & 7u) * 2u;
-    let a = f32((gi_noise_tables[sobolBase] ^ gi_noise_tables[65536u + (idx & 65535u)]) & 255u);
-    let b = f32((gi_noise_tables[sobolBase + 1u] ^ gi_noise_tables[65537u + (idx & 65535u)]) & 255u);
-    return (vec2f(a, b) + vec2f(0.5)) * (1.0 / 256.0);
+    let p = probeCoord & vec2u(127u);
+    let idx = (p.x + p.y * 128u) * 8u + ((rayIdx & 3u) * 2u);
+    let a = (f32(gi_noise_tables[0] ^ gi_noise_tables[65536u + (idx & 65535u)]) + 0.5) * (1.0 / 256.0);
+    let b = (f32(gi_noise_tables[1] ^ gi_noise_tables[65537u + (idx & 65535u)]) + 0.5) * (1.0 / 256.0);
+    return fract(vec2f(a, b) + r2);
   }
   let h = gi_probe_mix32(
     (probeCoord.x * 747796405u) ^
     (probeCoord.y * 2891336453u) ^
-    (rayIdx * 1664525u + frame * 1013904223u)
+    (rayIdx * 1664525u)
   );
-  return vec2f(f32(h & 0xffffu) * (1.0 / 65536.0), f32(h >> 16u) * (1.0 / 65536.0));
+  let base = vec2f(f32(h & 0xffffu) * (1.0 / 65536.0), f32(h >> 16u) * (1.0 / 65536.0));
+  return fract(base + r2);
 }
 
 // 64 threads = 2 full 32-lane warps, evenly divisible by 8 (8 probes), 16 (4 probes), and 32 (2 probes).
@@ -1242,7 +1247,18 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     let isDynamicHit = (u32(hit.reserved3) & 8u) != 0u;
     if isDynamicHit {
       let rad = gi_world_radiance_bilinear_lookup(hit.position, hitN);
-      let sampleLo = select(vec3f(0.0), rad.Lo, rad.ready);
+      var sampleLo = vec3f(0.0);
+      if rad.ready {
+        sampleLo = rad.Lo;
+      } else {
+        // Dynamic rigid bodies lack static SurfaceCache cells: approximate their diffuse bounce from
+        // local ambient irradiance so moving boxes do not stamp pitch-black occluder smears on nearby floors
+        // (closed overhead shutters still see dim interior bounce and drive V_oct_sky -> 0 cleanly).
+        let amb = gi_world_irradiance(hit.position, hitN);
+        if amb.ready {
+          sampleLo = max(amb.diffuse, vec3f(0.0)) * 0.35;
+        }
+      }
       gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
         sampleLo,
         min(max(hit.t, 0.0), GI_OCT_DIST_MAX_HIT),
@@ -1669,8 +1685,9 @@ fn gi_screen_probe_oct_temporal(
         let effPrev = select(wg_prev_hist[pSlot], min(wg_prev_hist[pSlot], responseCap), lightingResponse);
         wg_out_hist[pSlot] = min(select(0.0, effPrev, hasPrev) + 1.0, maxHistory);
         wg_out_stale[pSlot] = 0.0;
-      } else if hasPrev && lightingResponseStage != 1u {
-        let rem = wg_prev_hist[pSlot] * 0.75 - 1.0;
+      } else if hasPrev {
+        let decayRate = select(0.75, 0.50, lightingResponseStage == 1u);
+        let rem = wg_prev_hist[pSlot] * decayRate - select(1.0, 0.25, lightingResponseStage == 1u);
         if rem >= 1.0 {
           wg_out_hist[pSlot] = rem;
           wg_out_stale[pSlot] = 1.0;
@@ -1809,7 +1826,7 @@ fn gi_screen_probe_oct_temporal(
       let fastProbeSettle = (gi_probe_params.prevDims.w & 16u) != 0u;
       let staticAlpha = select(
         clamp(cellPeriod / 80.0, 0.03, 0.08),
-        clamp(cellPeriod / 24.0, 0.09, 0.18),
+        ${is4x4 ? "clamp(cellPeriod / 48.0, 0.045, 0.10)" : "clamp(cellPeriod / 24.0, 0.09, 0.18)"},
         fastProbeSettle
       );
       let minAlpha = select(
@@ -1819,7 +1836,9 @@ fn gi_screen_probe_oct_temporal(
       );
       let cellHits = 1.0 + wg_out_hist[pSlot] / cellPeriod;
       let steadyAlpha = clamp(1.0 / cellHits, minAlpha, 1.0);
-      let respAlpha = select(0.85, 0.70, lightingResponseStage >= 2u);
+      // Discrete lighting steps (stage 1) snap immediately (0.85); continuous dynamic-mesh / smooth-orbit
+      // frames (stage 2) settle briskly (~3 frames at 0.35) without resetting the whole room into 1-spp boiling.
+      let respAlpha = select(0.85, 0.35, lightingResponseStage >= 2u);
       let alpha = select(steadyAlpha, respAlpha, lightingResponse);
       var blendedNew = newRad;
       // Static-frame spike cap: biased (a sunlit patch is legitimately >> 5x a shadowed one). Off since M1
@@ -2180,9 +2199,10 @@ fn gi_screen_probe_oct_spatial_sh(
             continue;
           }
           let cosAng = dot(fromCenter / fcLen, dCenter);
-          // When filling an untraced Frame-1 empty cell (!cValid), relax the parallax cone from
-          // 0.80 to 0.45 so complementary checkerboard neighbors fill 100% of the hemisphere cleanly.
-          let minCos = select(0.80, 0.45, !cValid);
+          // When filling an untraced Frame-1 empty cell (!cValid), relax the parallax cone to 0.45.
+          // For 4x4 performance oct cells (~40 deg wide), use 0.68 (~47 deg) so coplanar 3x3 peers share
+          // cleanly instead of rejecting valid neighbor cells and leaving low-frequency wall clouds.
+          let minCos = select(${octSize === 4 ? "0.68" : "0.80"}, 0.45, !cValid);
           if cosAng < minCos {
             continue;
           }
@@ -2515,7 +2535,12 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
   let cAge = select(0.0, cRh.y * maxHistory, cHasOwn);
   ${
     isWideDisocc
-      ? `// Wide disocclusion scale (step ${stepI}): strict pass-through once probe age reaches ${gateAgeF} frames.
+      ? stepI === 4
+        ? `// Step-4 coplanar probe-space smooth (strict midpoint barriers m=1..3 prevent any corner/thin-wall bleed):
+  // full strength on freshly disoccluded walls (cAge < ${gateAgeF}), gentle 0.35 steady-state floor removes
+  // 80-160 px mottled wall clouds in 4-spp performance mode while remaining 100% White-Furnace exact (= 1.000).
+  let disoccGate = select(1.0, max(saturate((${gateAgeF}.0 - cAge) * (1.0 / ${Math.max(1, gateAgeF - 1)}.0)), 0.35), cHasOwn);`
+        : `// Wide disocclusion scale (step ${stepI}): strict pass-through once probe age reaches ${gateAgeF} frames.
   if cHasOwn && cAge >= ${gateAgeF}.0 {
     textureStore(gi_out_sh0, center, cRaw0);
     textureStore(gi_out_sh1, center, cRaw1);
@@ -2940,6 +2965,11 @@ fn gi_edge_stabilize(
       var relConf = 0.0;
       var relW = 0.0;
 
+      var rimDc = vec3f(0.0);
+      var rimSky = 0.0;
+      var rimConf = 0.0;
+      var rimW = 0.0;
+
       for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
           let at = pCenter + vec2i(dx, dy);
@@ -3002,23 +3032,28 @@ fn gi_edge_stabilize(
           let deltaP = pWorldPos - worldPos;
           let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
 
-          // Co-depth relief gather strictly rejects 90-degree perpendicular faces (nDot <= 0.35)
-          // and attenuates across tangent-plane offsets so sunlit box sides never bleed onto shadowed fronts.
-          if relD < 0.14 && nDot > 0.35 {
+          // Co-depth relief gather (unbiased geometry-only weight, no quadratic inv-luminance dark bias)
+          // and emergency same-object-depth perpendicular rim fallback for <16 px lintels/bevels/slits.
+          if relD < 0.14 {
             let pDc = max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0));
-            let pLumLin = dot(pDc, vec3f(0.2126, 0.7152, 0.0722)) * invCurScale;
-            let lumDen = pLumLin + 0.0005;
-            let invLumW = 1.0 / (lumDen * lumDen);
             let wRelD = smoothstep(0.14, 0.01, relD) * exp(-relD * 12.0);
-            let tRelN = saturate((nDot - 0.35) * (1.0 / 0.65));
-            let wRelN = tRelN * tRelN;
-            let wRelPlane = exp(-planeDist / max(maxPlane * 2.5, 0.12));
-            let rw = wRelSpat * wRelD * wRelN * wRelPlane * max(skyConf.y, 0.05) * invLumW;
-            // Card H/M5 V3 unbiased relief gather (removed arbitrary 0.85 darkening multiplier).
-            relDc += pDc * rw;
-            relSky += skyConf.x * (0.5 * rw);
-            relConf += skyConf.y * rw;
-            relW += rw;
+            if nDot > 0.35 {
+              let tRelN = saturate((nDot - 0.35) * (1.0 / 0.65));
+              let wRelN = tRelN * tRelN;
+              let wRelPlane = exp(-planeDist / max(maxPlane * 2.5, 0.12));
+              let rw = wRelSpat * wRelD * wRelN * wRelPlane * max(skyConf.y, 0.05);
+              relDc += pDc * rw;
+              relSky += skyConf.x * (0.5 * rw);
+              relConf += skyConf.y * rw;
+              relW += rw;
+            } else if nDot > -0.25 && planeDist <= max(0.35, viewDepth * 0.06) {
+              let wRimPlane = exp(-planeDist / max(maxPlane * 4.0, 0.20));
+              let rmw = wRelSpat * wRelD * wRimPlane * max(skyConf.y, 0.05);
+              rimDc += pDc * rmw;
+              rimSky += skyConf.x * (0.35 * rmw);
+              rimConf += skyConf.y * rmw;
+              rimW += rmw;
+            }
           }
 
           let dTile = absDeltaPx * (1.0 / (tileF * 1.32));
@@ -3118,6 +3153,18 @@ fn gi_edge_stabilize(
           curConf = 0.45 * worldIrr.coverage;
           hasCur = true;
           usedWorldFallback = true;
+        } else if rimW > 1e-6 {
+          // Stage 2B last-resort co-depth perpendicular rim healer for <16 px lintels, bevels, and slits
+          // when neither coplanar probes nor SurfaceCache have coverage (prevents 0.002 pure-black blocks).
+          let invRm = 1.0 / rimW;
+          let dc = rimDc * invRm;
+          let rimL1 = select(0.5 * geoN, vec3f(0.0), (gi_px_params.prevGrid.w & 1u) != 0u);
+          cur_r = vec4f(dc.r, dc.r * rimL1);
+          cur_g = vec4f(dc.g, dc.g * rimL1);
+          cur_b = vec4f(dc.b, dc.b * rimL1);
+          curSky = rimSky * invRm;
+          curConf = clamp((rimConf * invRm) * 0.45, 0.20, 0.45);
+          hasCur = true;
         }
       }
 
@@ -3230,9 +3277,10 @@ fn gi_edge_stabilize(
       } else if hasCur {
         outHist = 1.0;
         reactivity = max(select(0.0, 0.45, lightingResponse), 0.40);
-      } else if hasPrev && lightingResponseStage != 1u {
-        let rem = prevHist * 0.75 - 1.0;
-        if rem >= 1.0 {
+      } else if hasPrev {
+        let decayRate = select(0.75, 0.50, lightingResponseStage == 1u);
+        let rem = prevHist * decayRate - select(1.0, 0.25, lightingResponseStage == 1u);
+        if rem >= 0.5 {
           out_r = prev_r;
           out_g = prev_g;
           out_b = prev_b;
@@ -3333,6 +3381,37 @@ fn gi_edge_stabilize(
         accSky += nSc.x * w;
         accConf += nSc.y * w;
         accW += w;
+      }
+    }
+    if accW <= 1e-5 && !cValid {
+      // Last-resort same-depth LDS neighbor copy for unresolved thin perpendicular rims.
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          if dx == 0 && dy == 0 { continue; }
+          let nx = i32(localId.x) + dx;
+          let ny = i32(localId.y) + dy;
+          if nx < 0 || nx > 15 || ny < 0 || ny > 15 { continue; }
+          let nIdx = u32(ny * 16 + nx);
+          let nm = wg_meta[nIdx];
+          let nDepth = bitcast<f32>(nm.y);
+          if nDepth <= 0.0 { continue; }
+          let relD = abs(nDepth - outViewDepth) * invDepth;
+          if relD >= 0.045 { continue; }
+          let nN = gi_probe_oct_decode(unpack2x16snorm(nm.x));
+          if dot(nN, cN) < -0.15 { continue; }
+          let nr1 = wg_sh1[nIdx];
+          let nSc = unpack2x16float(nr1.z);
+          if nSc.y <= 1e-4 { continue; }
+          let nr0 = wg_sh0[nIdx];
+          let w = select(0.35, 0.65, dx == 0 || dy == 0) * smoothstep(0.045, 0.005, relD) * max(nSc.y, 0.1);
+          let nDc = max(vec3f(unpack2x16float(nr0.x).x, unpack2x16float(nr0.z).x, unpack2x16float(nr1.x).x), vec3f(0.0));
+          acc_r += vec4f(nDc.r, nDc.r * (0.5 * cN)) * w;
+          acc_g += vec4f(nDc.g, nDc.g * (0.5 * cN)) * w;
+          acc_b += vec4f(nDc.b, nDc.b * (0.5 * cN)) * w;
+          accSky += nSc.x * (0.35 * w);
+          accConf += nSc.y * w;
+          accW += w;
+        }
       }
     }
     if accW > 1e-5 {
