@@ -246,6 +246,26 @@ export function evaluateSplitLobeRatioCpu(input: {
   return { diff, spec, total: diff + spec };
 }
 
+/**
+ * Pure CPU exact mirror of MegaLightsV2 spatio-temporal RectAreaLight 4-strip stratification index (`0..3`).
+ * Decouples strip progression from both half-res checkerboard (`px_x = (hx << 1) | ((hy ^ frame) & 1)`)
+ * and glossy lobe parity (`spec_parity = ((frame >> 1) & 1) == 0`), guaranteeing every full-res pixel
+ * visits all 4 strips uniformly (25% each) across 4 diffuse visits while every 2x2 half-res neighborhood
+ * samples all 4 strips simultaneously in any single frame.
+ */
+export function megaLightsRectStripIndexCpu(
+  pixelX: number,
+  pixelY: number,
+  frameIndex: number,
+  isGlossy: boolean
+): number {
+  const px = pixelX >>> 0;
+  const py = pixelY >>> 0;
+  const f = frameIndex >>> 0;
+  const diffVisit = isGlossy ? (f >>> 2) : (f >>> 1);
+  return (((px >>> 1) + ((py << 1) >>> 0) + diffVisit) & 3) >>> 0;
+}
+
 const MEGALIGHTS_V2_SHARED_PARAMS_WGSL = /* wgsl */ `
 const ML_HOLE_SENTINEL: u32 = 0xffffffffu;
 const ML_MAX_PACK_RAD: f32 = 32768.0;
@@ -1151,7 +1171,8 @@ fn main(
           }
         }
       } else {
-        let strip = f32((pixel.x + pixel.y * 2u + frame_idx) & 3u);
+        let diff_visit = select(frame_idx >> 1u, frame_idx >> 2u, is_glossy);
+        let strip = f32(((pixel.x >> 1u) + pixel.y * 2u + diff_visit) & 3u);
         let su = ((strip + u3.x) * 0.25) * 2.0 - 1.0;
         let sv = u3.y * 2.0 - 1.0;
         let right_long = dot(src.right_half, src.right_half) >= dot(src.up_half, src.up_half);

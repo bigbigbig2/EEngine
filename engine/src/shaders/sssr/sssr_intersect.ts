@@ -46,12 +46,20 @@ fn refl_world_miss_offset(slot: u32) -> u32 {
   return frame.capacity.w * 3u + slot;
 }
 
-fn refl_secondary_jitter_2d(work_xy: vec2u, phase: u32) -> vec2f {
-  var h = work_xy.x * 374761393u + work_xy.y * 668265263u + phase * 2246822519u;
-  h = (h ^ (h >> 13u)) * 1274126177u;
-  h = h ^ (h >> 16u);
-  let h2 = h * 1664525u + 1013904223u;
-  return vec2f(f32(h & 0xffffu) + 0.5, f32(h2 & 0xffffu) + 0.5) * (1.0 / 65536.0);
+fn refl_secondary_pool_word(
+  work_xy: vec2u,
+  tiles_x: u32,
+  work_h: u32,
+  max_sec: u32,
+  slot: u32
+) -> u32 {
+  if (work_h == 0u || max_sec == 0u || slot >= max_sec) {
+    return 0u;
+  }
+  let tiles_y = (work_h + 7u) >> 3u;
+  let tiles_total = tiles_x * tiles_y;
+  let local_idx = (work_xy.y & 7u) * 8u + (work_xy.x & 7u);
+  return 4u + tiles_total + slot * 128u + local_idx * 2u;
 }
 `;
 
@@ -96,6 +104,8 @@ ${SPARSE_CLOSURE_POOL_READ_WGSL}
 
 var<workgroup> wg_tile_active: atomic<u32>;
 var<workgroup> wg_tile_dual_sharp: atomic<u32>;
+var<workgroup> wg_sec_slot: u32;
+var<workgroup> wg_clear_vmotion: u32;
 var<workgroup> wg_bin_hist: array<atomic<u32>, 64>; // 256 B LDS single-pass 64-bin histogram
 var<workgroup> wg_pos_v: array<vec4f, 64>;          // 1,024 B LDS: xyz = world_pos, w = valid (0/1)
 var<workgroup> wg_norm_z: array<vec4f, 64>;         // 1,024 B LDS: xyz = normal, w = view_depth
@@ -159,31 +169,27 @@ fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
   if (has_coat_flag && closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
     let coat_w = closure_slab1_coat_weight(s1);
+    // RT1.a already stores OpenPBR coat-broadened base roughness r_b' = (r_b^4 + 2 * coat_w * r_c^4)^(1/4)
+    // written once in NativeSurface / PacketVisibility (zero duplicate broadening).
     base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(pixel), 0).a);
     base_alpha = base_r * base_r;
     if (coat_w > 0.02) {
       let coat_r = closure_slab1_coat_roughness(s1);
       let coat_alpha = coat_r * coat_r;
-      // OpenPBR coat-broadened base roughness: r_b' = (r_b^4 + 2 * coat_w * r_c^4)^(1/4)
-      let rb4 = base_alpha * base_alpha;
-      let rc4 = coat_alpha * coat_alpha;
-      let rb_prime = sqrt(sqrt(rb4 + 2.0 * coat_w * rc4));
-      let base_alpha_p = rb_prime * rb_prime;
       if (coat_alpha < max_alpha) {
         c.normal = closure_slab1_coat_normal(s1, base_n);
         c.base_normal = base_n;
         c.alpha = coat_alpha;
-        c.base_alpha_prime = base_alpha_p;
+        c.base_alpha_prime = base_alpha;
         c.lobe = 1u;
         c.motion_valid = motion_valid;
         c.eligible = true;
         c.z = z;
         // Split-Regime Dual-Lobe Clearcoat: only dual-sharp (r_c < 0.22 && r_b' < 0.22)
         // claims a sparse tile secondary trace slot; broad base (r_b' >= 0.22) reads decoupled octFiltered!
-        c.dual_sharp = (coat_r < 0.22) && (rb_prime < 0.22) && (base_alpha_p < max_alpha);
+        c.dual_sharp = (coat_r < 0.22) && (base_r < 0.22) && (base_alpha < max_alpha);
         return c;
       }
-      base_alpha = base_alpha_p;
     }
   }
   if (base_alpha < max_alpha) {
@@ -211,6 +217,8 @@ fn main(
   if (lane == 0u) {
     atomicStore(&wg_tile_active, 0u);
     atomicStore(&wg_tile_dual_sharp, 0u);
+    wg_sec_slot = 0xffffffffu;
+    wg_clear_vmotion = 0u;
   }
   workgroupBarrier();
 
@@ -318,22 +326,52 @@ fn main(
   // Compute 2x2 intra-quad signed principal curvature kappa = (dn . dp) / |dp|^2 in LDS (0 extra texture loads)
   // and evaluate Dupuy 2023 Spherical-Cap VNDF + 64-Bin direction-roughness-depth key.
   let tile_idx = group.y * frame.capacity.x + group.x;
+  let tiles_x = secondary_base[2];
+  let tiles_y = (secondary_base[1] + 7u) >> 3u;
+  let tiles_total = tiles_x * tiles_y;
+  let max_sec = secondary_base[3];
   if (lane == 0u) {
-    let tiles_x = secondary_base[2];
-    let tiles_y = (secondary_base[1] + 7u) >> 3u;
-    let tiles_total = tiles_x * tiles_y;
+    let tile_active = atomicLoad(&wg_tile_active) != 0u;
     if (tile_idx < tiles_total) {
-      var sec_slot = 0xffffffffu;
-      if (atomicLoad(&wg_tile_dual_sharp) != 0u) {
-        let claimed = atomicAdd(&counts[3], 1u);
-        if (claimed < secondary_base[3]) {
-          sec_slot = claimed;
+      let prev_slot = secondary_base[4u + tile_idx];
+      if (tile_active) {
+        // Active tiles without a claimed secondary slot store 0x7fffffffu (>= max_sec for all readers,
+        // distinct from inactive sentinel 0xffffffffu so active->inactive transitions clear virtual_motion once).
+        var sec_slot = 0x7fffffffu;
+        if (atomicLoad(&wg_tile_dual_sharp) != 0u) {
+          let claimed = atomicAdd(&counts[3], 1u);
+          if (claimed < max_sec) {
+            sec_slot = claimed;
+          }
         }
+        secondary_base[4u + tile_idx] = sec_slot;
+        wg_sec_slot = sec_slot;
+        wg_clear_vmotion = 0u;
+      } else {
+        let was_active = prev_slot != 0xffffffffu;
+        if (was_active) {
+          secondary_base[4u + tile_idx] = 0xffffffffu;
+        }
+        wg_sec_slot = 0xffffffffu;
+        wg_clear_vmotion = select(0u, 1u, was_active);
       }
-      secondary_base[4u + tile_idx] = sec_slot;
+    } else {
+      wg_sec_slot = 0xffffffffu;
+      wg_clear_vmotion = 0u;
     }
   }
   workgroupBarrier();
+
+  let tile_sec_slot = wg_sec_slot;
+  if (in_bounds && !chosen.eligible && !force_clear) {
+    if (wg_clear_vmotion != 0u) {
+      textureStore(virtual_motion_clear, vec2i(work_xy), vec4f(0.0));
+    } else if (tile_sec_slot != 0xffffffffu) {
+      // Active mixed tile: explicitly clear ineligible aux so previous frame's f16 store_dist
+      // bits [6]/[7] can never trigger ghost ray scatter in BinScatter.
+      refl_denoise_aux[work_idx] = vec2u(0u, 0u);
+    }
+  }
 
   if (in_bounds && chosen.eligible) {
     var kappa_sum = 0.0;
@@ -371,16 +409,18 @@ fn main(
       atomicAdd(&wg_bin_hist[bin], 1u);
 
       var sec_flag = 0u;
-      if (chosen.dual_sharp) {
-        let sec_slot = secondary_base[4u + tile_idx];
-        if (sec_slot < secondary_base[3]) {
-          let base_vn = sssr_normalize((frame.view * vec4f(chosen.base_normal, 0.0)).xyz);
-          let base_rv = sssr_reflection(sssr_normalize(view_origin), base_vn, chosen.base_alpha_prime, vec2f(rnd.y, rnd.x));
-          let base_wd = sssr_normalize((frame.inv_view * vec4f(base_rv, 0.0)).xyz);
-          let sec_bin = refl_64_bin_key(base_wd, view_depth, chosen.base_alpha_prime);
-          atomicAdd(&wg_bin_hist[sec_bin], 1u);
-          sec_flag = 0x80u | ((sec_bin & 0x3fu) << 8u);
-        }
+      if (chosen.dual_sharp && tile_sec_slot < max_sec) {
+        let base_vn = sssr_normalize((frame.view * vec4f(chosen.base_normal, 0.0)).xyz);
+        let base_rv = sssr_reflection(sssr_normalize(view_origin), base_vn, chosen.base_alpha_prime, vec2f(rnd.y, rnd.x));
+        let base_wd = sssr_normalize((frame.inv_view * vec4f(base_rv, 0.0)).xyz);
+        let sec_bin = refl_64_bin_key(base_wd, view_depth, chosen.base_alpha_prime);
+        atomicAdd(&wg_bin_hist[sec_bin], 1u);
+        sec_flag = 0x80u | ((sec_bin & 0x3fu) << 8u);
+        // Publish single canonical oct-encoded secondary ray direction in base_word (conf = 0 in base_word + 1u)
+        // so TraceHiz, TraceWorldCwbvh8, TraceWorldSdf, ShadeScreen, and ShadeWorld all consume identical world_dir!
+        let base_word = 4u + tiles_total + tile_sec_slot * 128u + lane * 2u;
+        secondary_base[base_word] = pack2x16snorm(deferred_oct_encode(base_wd));
+        secondary_base[base_word + 1u] = 0u;
       }
       let packed_dir = pack2x16snorm(deferred_oct_encode(world_dir));
       // aux.x: [0..5]=primary bin, [6]=traced, [7]=has_secondary, [8..13]=secondary bin, [16..31]=f16 kappa
@@ -394,15 +434,10 @@ fn main(
   }
 
   // Zero-init non-dual-sharp pixels inside claimed sparse secondary clearcoat tiles so Pass 2B sees conf = 0.
-  if (in_bounds && atomicLoad(&wg_tile_dual_sharp) != 0u && !(chosen.dual_sharp && traced)) {
-    let sec_slot = secondary_base[4u + tile_idx];
-    if (sec_slot < secondary_base[3]) {
-      let tiles_x = secondary_base[2];
-      let tiles_y = (secondary_base[1] + 7u) >> 3u;
-      let base_word = 4u + tiles_x * tiles_y + sec_slot * 128u + lane * 2u;
-      secondary_base[base_word] = 0u;
-      secondary_base[base_word + 1u] = 0u;
-    }
+  if (in_bounds && tile_sec_slot < max_sec && !(chosen.dual_sharp && traced)) {
+    let base_word = 4u + tiles_total + tile_sec_slot * 128u + lane * 2u;
+    secondary_base[base_word] = 0u;
+    secondary_base[base_word + 1u] = 0u;
   }
 
   workgroupBarrier();
@@ -594,6 +629,7 @@ ${REFL_QUEUE_LAYOUT_WGSL}
 @group(1) @binding(2) var<storage, read_write> ray_queue_buf: array<u32>;
 @group(1) @binding(3) var<storage, read_write> counts: array<atomic<u32>>;
 @group(1) @binding(4) var<uniform> work_args: SssrIndirectWork;
+@group(1) @binding(5) var<storage, read> secondary_base: array<u32>;
 
 struct SssrHit {
   position: vec3f,
@@ -747,15 +783,21 @@ fn main(
     let packed_dir = refl_denoise_aux[work_idx].y;
     world_dir = deferred_oct_decode(unpack2x16snorm(packed_dir));
   } else {
-    let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
-    let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
     let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(chosen_pixel), 0).a);
     chosen_alpha = base_r * base_r;
-    let base_vn = sssr_normalize((frame.view * vec4f(base_n, 0.0)).xyz);
     let work_xy = vec2u(work_idx % frame.work.x, work_idx / frame.work.x);
-    let rnd = refl_secondary_jitter_2d(work_xy, frame.state.x);
-    let rv = sssr_reflection(sssr_normalize(view_origin), base_vn, chosen_alpha, rnd);
-    world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    let tiles_x = secondary_base[2];
+    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
+    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    if (sec_word != 0u) {
+      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+    } else {
+      let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
+      let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+      let base_vn = sssr_normalize((frame.view * vec4f(base_n, 0.0)).xyz);
+      let rv = reflect(sssr_normalize(view_origin), base_vn);
+      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    }
   }
   let reflected_view = sssr_normalize((frame.view * vec4f(world_dir, 0.0)).xyz);
 
@@ -785,11 +827,12 @@ fn main(
     return;
   }
 
-  // Outcome B: projective frustum-convexity sky check (1-px window/skylight precision, 0 world trace!)
+  // Outcome B: projective frustum-convexity sky check ONLY when no 3D world tracer is leased;
+  // when CWBVH-8 or World SDF is active, off-screen ceilings/balconies above camera-visible windows must be 3D-traced!
   let world_flags = u32(frame.physical.w + 0.5);
   let has_sdf = (world_flags & 1u) != 0u;
   let has_cwbvh8 = (world_flags & 2u) != 0u;
-  if (confidence <= 0.0 && hit.endpoint_valid != 0u && distance >= 32.0 && world_dir.y > 0.01) {
+  if (!has_cwbvh8 && !has_sdf && confidence <= 0.0 && hit.endpoint_valid != 0u && distance >= 32.0 && world_dir.y > 0.01) {
     let far_uv = hit.position.xy;
     if (all(far_uv > vec2f(0.01)) && all(far_uv < vec2f(0.99))) {
       let far_px = sssr_clamp(vec2i(far_uv * vec2f(frame.dimensions.xy)));
@@ -894,6 +937,7 @@ ${giCwbvh8RefractTraceInlineWgsl(64, 1, true)}
 @group(0) @binding(3) var<storage, read_write> refl_denoise_aux: array<vec2u>;
 @group(0) @binding(4) var<storage, read_write> ray_queue_buf: array<u32>;
 @group(0) @binding(5) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> secondary_base: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(
@@ -924,10 +968,18 @@ fn main(
   } else {
     let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
     surf_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-    let view_dir = sssr_normalize(-view_origin);
-    let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
-    let rv = reflect(-view_dir, view_n);
-    world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    let work_xy = vec2u(work_idx % frame.work.x, work_idx / frame.work.x);
+    let tiles_x = secondary_base[2];
+    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
+    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    if (sec_word != 0u) {
+      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+    } else {
+      let view_dir = sssr_normalize(-view_origin);
+      let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
+      let rv = reflect(-view_dir, view_n);
+      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    }
   }
 
   let bias = clamp(0.012 + abs(view_origin.z) * 0.0025, 0.012, 0.08);
@@ -996,8 +1048,8 @@ fn main(
     ray_queue_buf[out_off] = hit_t_f16 | (oct8_n << 16u);
     ray_queue_buf[out_off + 1u] =
       REFL_HIT_CWBVH8 | (is_dyn << 3u) | (flag_bit4 << 4u) | (payload_u8 << 5u) | (ord19 << 13u);
-  } else {
-    // Escaped full scene TLAS -> true sky ray (stays owned by ShadeWorld via REFL_WORLD_QUEUED_BIT)!
+  } else if (hit.escaped) {
+    // Proven full-TLAS sky escape ONLY (truncated/unbuilt queries preserve unresolved prev_w1 fallback!).
     ray_queue_buf[out_off] = pack2x16snorm(deferred_oct_encode(world_dir));
     ray_queue_buf[out_off + 1u] = REFL_HIT_SKY | REFL_WORLD_QUEUED_BIT | (hiz_conf_u8 << 5u);
   }
@@ -1026,6 +1078,7 @@ ${REFL_QUEUE_LAYOUT_WGSL}
 @group(1) @binding(3) var<storage, read> refl_denoise_aux: array<vec2u>;
 @group(1) @binding(4) var<storage, read_write> ray_queue_buf: array<u32>;
 @group(1) @binding(5) var gbuf_rt2: texture_2d<u32>;
+@group(1) @binding(6) var<storage, read> secondary_base: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(
@@ -1059,10 +1112,18 @@ fn main(
   } else {
     let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
     surf_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-    let view_dir = sssr_normalize(-view_origin);
-    let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
-    let rv = reflect(-view_dir, view_n);
-    world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    let work_xy = vec2u(work_idx % frame.work.x, work_idx / frame.work.x);
+    let tiles_x = secondary_base[2];
+    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
+    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    if (sec_word != 0u) {
+      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+    } else {
+      let view_dir = sssr_normalize(-view_origin);
+      let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
+      let rv = reflect(-view_dir, view_n);
+      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    }
   }
 
   let mirror_bias = clamp(0.085 + abs(view_origin.z) * 0.008, 0.095, 0.16);
@@ -1558,10 +1619,17 @@ fn main(
     chosen_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
     let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(chosen_pixel), 0).a);
     chosen_alpha = base_r * base_r;
-    let view_dir = sssr_normalize(-view_origin);
-    let view_n = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
-    let rv = reflect(-view_dir, view_n);
-    world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    let tiles_x = secondary_base[2];
+    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
+    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    if (sec_word != 0u) {
+      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+    } else {
+      let view_dir = sssr_normalize(-view_origin);
+      let view_n = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
+      let rv = reflect(-view_dir, view_n);
+      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    }
   }
   let chosen_r = sqrt(max(chosen_alpha, 0.0));
 
@@ -1725,10 +1793,17 @@ fn main(
     chosen_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
     let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(chosen_pixel), 0).a);
     chosen_alpha = base_r * base_r;
-    let view_dir = sssr_normalize(-view_origin);
-    let view_n = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
-    let rv = reflect(-view_dir, view_n);
-    world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    let tiles_x = secondary_base[2];
+    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
+    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    if (sec_word != 0u) {
+      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+    } else {
+      let view_dir = sssr_normalize(-view_origin);
+      let view_n = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
+      let rv = reflect(-view_dir, view_n);
+      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    }
   }
   let chosen_r = sqrt(max(chosen_alpha, 0.0));
 
@@ -1845,7 +1920,8 @@ fn main(
       }
       var dyn_rad = dyn_color;
       if (!dyn_is_emissive) {
-        var direct_irr = vec3f(0.0);
+        var direct_diff = vec3f(0.0);
+        var ind_diff = vec3f(0.0);
         ${
           hasSurfaceCache
             ? `{
@@ -1853,17 +1929,16 @@ fn main(
           let ndotl = max(dot(hit_n, gi_surface_cache_world.sunDirection.xyz), 0.0);
           if (ndotl > 0.01 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
             let sv = gi_surface_cache_sample_sun_visibility_readonly(hit_world, gi_surface_cache_axis(hit_n));
-            direct_irr = sunIrr * (ndotl * sv);
+            direct_diff = sunIrr * (ndotl * sv * (1.0 / 3.14159265));
+          }
+          let ind_q = gi_world_irradiance(hit_world, hit_n);
+          if (ind_q.ready) {
+            ind_diff = max(ind_q.diffuse, vec3f(0.0));
           }
         }`
             : ""
         }
-        let amb_env = select(
-          vec3f(0.12),
-          max(gi_environment(hit_world, hit_n), vec3f(0.0)) * 0.35,
-          textureDimensions(environment_map, 0).x > 1u || ${air ? "true" : "false"}
-        );
-        dyn_rad = (dyn_color * (1.0 / 3.14159265)) * (direct_irr + amb_env);
+        dyn_rad = dyn_color * (direct_diff + ind_diff);
       }
       rad709 = select(dyn_rad, mix(dyn_rad, screen_rad, screen_w), screen_w > 0.0);
       conf = 1.0;

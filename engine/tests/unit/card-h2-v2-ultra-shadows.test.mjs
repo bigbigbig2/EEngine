@@ -28,6 +28,7 @@ import {
   MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL,
   evaluateSplitLobeRatioCpu,
   heitzGgxVndfSampleCpu,
+  megaLightsRectStripIndexCpu,
   megaLightsV2Cwbvh8TraceWgsl,
   megaLightsV2DetDirectWgsl,
   megaLightsV2ShadeLitStochWgsl,
@@ -254,6 +255,47 @@ test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 16 B/px history,
   assert.match(reblurWgsl, /prev_s_ok/);
   const passSrc = readFileSync(resolve(ENGINE_ROOT, "src/render/lighting/OpaqueDeferredLightingPass.ts"), "utf8");
   assert.doesNotMatch(passSrc, /restirReservoirHistory|opaqueDeferredRestirModeBInitialWgsl/);
+
+  // Step 1 (P0-1f): RectAreaLight 4-strip & checkerboard/lobe-parity phase unlock proof.
+  // Across a 16-frame cycle (8 checkerboard visits per pixel; 8 diffuse visits when !isGlossy, 4 diffuse visits when isGlossy),
+  // EVERY full-res pixel (px, py) MUST visit all 4 strips {0, 1, 2, 3} with exact 25% uniformity, AND every 2x2 active
+  // half-res block in any single frame MUST cover all 4 strips {0, 1, 2, 3}!
+  for (const isGlossy of [false, true]) {
+    const expectedCountPerStrip = isGlossy ? 1 : 2;
+    for (let py = 0; py < 8; py++) {
+      for (let px = 0; px < 8; px++) {
+        const counts = [0, 0, 0, 0];
+        for (let f = 0; f < 16; f++) {
+          const checkerActive = ((py ^ f) & 1) === (px & 1);
+          const specParity = ((f >>> 1) & 1) === 0;
+          const diffVisited = checkerActive && (!isGlossy || !specParity);
+          if (diffVisited) {
+            const s = megaLightsRectStripIndexCpu(px, py, f, isGlossy);
+            assert.ok(s >= 0 && s < 4);
+            counts[s]++;
+          }
+        }
+        assert.deepEqual(
+          counts,
+          [expectedCountPerStrip, expectedCountPerStrip, expectedCountPerStrip, expectedCountPerStrip],
+          `pixel (${px}, ${py}) isGlossy=${isGlossy} failed uniform 4-strip coverage: ${JSON.stringify(counts)}`
+        );
+      }
+    }
+    // Spatial 2x2 half-res neighborhood stratification in every single frame
+    for (let f = 0; f < 8; f++) {
+      const spatialSet = new Set();
+      for (let hy = 0; hy < 2; hy++) {
+        for (let hx = 0; hx < 2; hx++) {
+          const px = (hx << 1) | ((hy ^ f) & 1);
+          spatialSet.add(megaLightsRectStripIndexCpu(px, hy, f, isGlossy));
+        }
+      }
+      assert.equal(spatialSet.size, 4, `frame ${f} isGlossy=${isGlossy} 2x2 half-res block missed strips`);
+    }
+  }
+  assert.match(rayGenWgsl, /let diff_visit = select\(frame_idx >> 1u, frame_idx >> 2u, is_glossy\);/);
+  assert.doesNotMatch(rayGenWgsl, /\(pixel\.x \+ pixel\.y \* 2u \+ frame_idx\) & 3u/);
 });
 
 test("Card H2 SW-OMM table packing (0 B on opaque) & SHaRC borderless VSM_BORDER=0 off-screen qualification", () => {

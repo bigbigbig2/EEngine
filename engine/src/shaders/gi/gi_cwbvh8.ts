@@ -2477,9 +2477,12 @@ struct GiCwbvh8ShadowOptics {
 
 struct GiCwbvh8RefractHit {
   hit: bool,
+  escaped: bool,
   hitT: f32,
   ordinal: u32,
   matSlot: u32,
+  origTriIdx: u32,
+  baryUV: vec2f,
   worldNormal: vec3f,
 }
 
@@ -2494,6 +2497,8 @@ struct GiCwbvh8RefractHit {
 @group(${groupIndex}) @binding(8) var<storage, read> shi_optics: array<GiCwbvh8ShadowOptics>;
 @group(${groupIndex}) @binding(9) var<uniform> shi_limits: vec4u;
 @group(${groupIndex}) @binding(10) var<storage, read> shi_cwbvh8_tri_orig: array<u32>;
+
+${swOmmEvalTriN3ForBufferWgsl("shi_omm_words", "shi_omm_eval_n3")}
 
 var<workgroup> wg_rfr_stack: array<u32, ${wgSize * GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}>;
 var<workgroup> wg_rfr_ctx: array<u32, ${wgSize * 2}>;
@@ -2524,28 +2529,28 @@ fn rfr_tlas_ascend(lid: u32) -> bool {
   return true;
 }
 
-fn rfr_intersect_tri(v0: vec3f, e1: vec3f, e2: vec3f, ro: vec3f, rd: vec3f, tMin: f32, tMax: f32) -> f32 {
+fn rfr_intersect_tri(v0: vec3f, e1: vec3f, e2: vec3f, ro: vec3f, rd: vec3f, tMin: f32, tMax: f32) -> vec3f {
   let pvec = cross(rd, e2);
   let det = dot(e1, pvec);
   if (abs(det) <= 1.0e-12) {
-    return -1.0;
+    return vec3f(-1.0, 0.0, 0.0);
   }
   let invDet = 1.0 / det;
   let tvec = ro - v0;
   let u = dot(tvec, pvec) * invDet;
   if (u < -1.0e-5 || u > 1.0 + 1.0e-5) {
-    return -1.0;
+    return vec3f(-1.0, 0.0, 0.0);
   }
   let qvec = cross(tvec, e1);
   let v = dot(rd, qvec) * invDet;
   if (v < -1.0e-5 || u + v > 1.0 + 1.0e-5) {
-    return -1.0;
+    return vec3f(-1.0, 0.0, 0.0);
   }
   let t = dot(e2, qvec) * invDet;
   if (t < tMin || t > tMax) {
-    return -1.0;
+    return vec3f(-1.0, 0.0, 0.0);
   }
-  return t;
+  return vec3f(t, clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0));
 }
 
 /**
@@ -2566,9 +2571,12 @@ fn rfr_trace_closest_hit(
 ) -> GiCwbvh8RefractHit {
   var result: GiCwbvh8RefractHit;
   result.hit = false;
+  result.escaped = false;
   result.hitT = tMaxIn;
   result.ordinal = 0xffffffffu;
   result.matSlot = 0u;
+  result.origTriIdx = 0u;
+  result.baryUV = vec2f(0.0);
   result.worldNormal = vec3f(0.0, 1.0, 0.0);
 
   let tMin = max(tMinIn, 1.0e-4);
@@ -2588,6 +2596,8 @@ fn rfr_trace_closest_hit(
   var inBlas = false;
   var curOrdinal = 0u;
   var curMatSlot = 0u;
+  var curIsAlpha = false;
+  var truncated = false;
   var localOrigin = vec3f(0.0);
   var localDir = vec3f(0.0);
   var localInvDir = vec3f(1.0);
@@ -2616,12 +2626,17 @@ fn rfr_trace_closest_hit(
     localInvDir = vec3f(1.0) / safeDir;
     curOrdinal = filterOrdinal;
     curMatSlot = shi_instances[filterOrdinal].material_handle;
+    curIsAlpha = (shi_instances[filterOrdinal].flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
     bBounds = vec2f(tMin, bestT);
     nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
     inBlas = true;
   } else {
+    if (shi_top[1].occupied == 0u) {
+      return result;
+    }
     let rootSpan = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[1].low, shi_top[1].high, vec2f(tMin, bestT));
-    if (shi_top[1].occupied == 0u || rootSpan.x > rootSpan.y) {
+    if (rootSpan.x > rootSpan.y) {
+      result.escaped = true;
       return result;
     }
     wg_rfr_ctx[lid] = 1u;
@@ -2635,6 +2650,7 @@ fn rfr_trace_closest_hit(
       let tlasNode = packed0 & 0x000fffffu;
       let topSteps = packed0 >> 20u;
       if (topSteps >= topLimit) {
+        truncated = true;
         break;
       }
       let nextStepsMask = (topSteps + 1u) << 20u;
@@ -2670,6 +2686,7 @@ fn rfr_trace_closest_hit(
                 localInvDir = vec3f(1.0) / safeDir;
                 curOrdinal = ordinal;
                 curMatSlot = matSlot;
+                curIsAlpha = isAlpha;
                 bBounds = worldBox;
                 nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
                 triGroup = 0u;
@@ -2710,9 +2727,13 @@ fn rfr_trace_closest_hit(
       let leaf = shi_cwbvh8_leaves[shLeafBase + lb];
       if ((leaf.triCount & 0x80000000u) != 0u) {
         let subRoot = leaf.triCount & 0x00ffffffu;
-        if (nodeGroup >= 0x01000000u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
-          wg_rfr_stack[sp * ${wgSize}u + lid] = nodeGroup;
-          sp++;
+        if (nodeGroup >= 0x01000000u) {
+          if (sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+            wg_rfr_stack[sp * ${wgSize}u + lid] = nodeGroup;
+            sp++;
+          } else {
+            truncated = true;
+          }
         }
         nodeGroup = subRoot | (1u << 24u);
         continue;
@@ -2722,19 +2743,36 @@ fn rfr_trace_closest_hit(
         let v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
         let e1 = vec3f(shi_cwbvh8_tris[triIdx].v1x, shi_cwbvh8_tris[triIdx].v1y, shi_cwbvh8_tris[triIdx].v1z) - v0;
         let e2 = vec3f(shi_cwbvh8_tris[triIdx].v2x, shi_cwbvh8_tris[triIdx].v2y, shi_cwbvh8_tris[triIdx].v2z) - v0;
-        let tHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));
-        if (tHit > 0.0 && tHit < bestT) {
-          bestT = tHit;
+        let triHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));
+        if (triHit.x > 0.0 && triHit.x < bestT) {
+          let origTri = shi_cwbvh8_tri_orig[triIdx] >> 7u;
+          if (curIsAlpha) {
+            var ommState = 1u;
+            if (curMatSlot < arrayLength(&shi_optics)) {
+              let ommBase = shi_optics[curMatSlot].optMeta.y;
+              let ommTriBase = shi_optics[curMatSlot].optMeta.z;
+              if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
+                ommState = shi_omm_eval_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
+              }
+            }
+            if (ommState == 0u) {
+              continue;
+            }
+          }
+          bestT = triHit.x;
           bBounds.y = min(bBounds.y, bestT);
           bestLocalN = cross(e1, e2);
           result.hit = true;
-          result.hitT = tHit;
+          result.hitT = triHit.x;
           result.ordinal = curOrdinal;
           result.matSlot = curMatSlot;
+          result.origTriIdx = origTri;
+          result.baryUV = triHit.yz;
         }
       }
     } else if (nodeGroup >= 0x01000000u) {
       if (blasSteps >= shi_limits.y) {
+        truncated = true;
         nodeGroup = 0u;
         sp = 0u;
         continue;
@@ -2744,9 +2782,13 @@ fn rfr_trace_closest_hit(
       let nMask = nodeGroup >> 24u;
       let nb = countTrailingZeros(nMask);
       let remN = nMask & ~(1u << nb);
-      if (remN != 0u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
-        wg_rfr_stack[sp * ${wgSize}u + lid] = baseN | (remN << 24u);
-        sp++;
+      if (remN != 0u) {
+        if (sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+          wg_rfr_stack[sp * ${wgSize}u + lid] = baseN | (remN << 24u);
+          sp++;
+        } else {
+          truncated = true;
+        }
       }
       let curNode = baseN + nb;
       nodeGroup = 0u;
@@ -2820,9 +2862,13 @@ fn rfr_trace_closest_hit(
       if (hitIntMask != 0u) {
         let childBase = shi_cwbvh8_nodes[curNode].base_meta.x & 0x00ffffffu;
         let rem = hitIntMask & ~(1u << bestBit);
-        if (rem != 0u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
-          wg_rfr_stack[sp * ${wgSize}u + lid] = childBase | (rem << 24u);
-          sp++;
+        if (rem != 0u) {
+          if (sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+            wg_rfr_stack[sp * ${wgSize}u + lid] = childBase | (rem << 24u);
+            sp++;
+          } else {
+            truncated = true;
+          }
         }
         nodeGroup = childBase | (1u << (24u + bestBit));
       }
@@ -2838,6 +2884,7 @@ fn rfr_trace_closest_hit(
     }
   }
 
+  result.escaped = !result.hit && !truncated;
   if (result.hit) {
     // Transform local face normal to world space via (worldToObject_3x3)^T!
     let ord = result.ordinal;

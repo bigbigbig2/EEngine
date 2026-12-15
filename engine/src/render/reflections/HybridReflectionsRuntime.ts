@@ -458,7 +458,8 @@ export class HybridReflectionsRuntime {
           storage(1, false),
           storage(2, true),
           storage(3, true),
-          uniform(4)
+          uniform(4),
+          storage(5, false)
         ]
       });
       const prepareWorldG0Layout = device.createBindGroupLayout({
@@ -473,7 +474,8 @@ export class HybridReflectionsRuntime {
           storage(2, false),
           storage(3, true),
           storage(4, true),
-          sampled(5, "uint")
+          sampled(5, "uint"),
+          storage(6, false)
         ]
       });
       const cwbvhG1Layout = device.createBindGroupLayout({
@@ -512,7 +514,8 @@ export class HybridReflectionsRuntime {
           storage(2, false),
           storage(3, false),
           storage(4, true),
-          sampled(5, "uint")
+          sampled(5, "uint"),
+          storage(6, false)
         ]
       });
       const shadeG0Layout = device.createBindGroupLayout({
@@ -1506,7 +1509,8 @@ export class HybridReflectionsRuntime {
         { binding: 1, resource: { buffer: set.denoiseAux } },
         { binding: 2, resource: { buffer: set.rayQueueBuf } },
         { binding: 3, resource: { buffer: set.counts } },
-        { binding: 4, resource: { buffer: set.args } }
+        { binding: 4, resource: { buffer: set.args } },
+        { binding: 5, resource: { buffer: set.secondaryBase } }
       ]
     });
 
@@ -1538,7 +1542,8 @@ export class HybridReflectionsRuntime {
             { binding: 2, resource: { buffer: set.surfaces[write] } },
             { binding: 3, resource: { buffer: set.denoiseAux } },
             { binding: 4, resource: { buffer: set.rayQueueBuf } },
-            { binding: 5, resource: this.view(input.gbufRt2) }
+            { binding: 5, resource: this.view(input.gbufRt2) },
+            { binding: 6, resource: { buffer: set.secondaryBase } }
           ]
         });
         tracePass.setPipeline(cwbvhPipe);
@@ -1569,7 +1574,8 @@ export class HybridReflectionsRuntime {
             { binding: 2, resource: { buffer: set.surfaces[write] } },
             { binding: 3, resource: { buffer: set.denoiseAux } },
             { binding: 4, resource: { buffer: set.rayQueueBuf } },
-            { binding: 5, resource: this.view(input.gbufRt2) }
+            { binding: 5, resource: this.view(input.gbufRt2) },
+            { binding: 6, resource: { buffer: set.secondaryBase } }
           ]
         });
         tracePass.setPipeline(sdfPipe);

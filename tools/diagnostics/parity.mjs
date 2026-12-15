@@ -183,7 +183,7 @@ export function judgeScorecard(card) {
 
 const metricState = (v, ok) => (typeof v === "number" && Number.isFinite(v) ? (ok(v) ? "PASS" : "FAIL") : "INVALID");
 
-function judgeReferenceState(pose, enforceJudge) {
+function judgeReferenceState(pose, enforceJudge, minSeedCount = 8) {
   if (!enforceJudge) {
     return null;
   }
@@ -201,6 +201,25 @@ function judgeReferenceState(pose, enforceJudge) {
   ) {
     return "INVALID";
   }
+  if (minSeedCount > 1) {
+    const ens = pose.cycles?.seedEnsemble;
+    const seeds = Array.isArray(ens?.seeds) ? ens.seeds : [];
+    const uniqueSeeds = new Set(seeds.filter((s) => Number.isSafeInteger(s)));
+    const dirsOk = !Array.isArray(ens?.dirs) || new Set(ens.dirs).size >= minSeedCount;
+    const effSamplesOk =
+      typeof ens?.effectiveSamples === "number" &&
+      Number.isFinite(ens.effectiveSamples) &&
+      ens.effectiveSamples >= minSeedCount * 1024;
+    if (
+      !ens ||
+      !(typeof ens.seedCount === "number" && ens.seedCount >= minSeedCount) ||
+      uniqueSeeds.size < minSeedCount ||
+      !dirsOk ||
+      !effSamplesOk
+    ) {
+      return "INVALID";
+    }
+  }
   return "PASS";
 }
 
@@ -209,8 +228,14 @@ function judgeReferenceState(pose, enforceJudge) {
  * `expected` is the requested pose set; without it the `requested` list recorded by compare-renderers is used,
  * and without either the whole verdict is INVALID (the remainder of a run cannot define its own scope).
  */
-export function gate(metrics, parity, scorecard, { expected = null, requireJudge = false } = {}) {
+export function gate(metrics, parity, scorecard, { expected = null, requireJudge = false, minSeedCount = null } = {}) {
   const enforceJudge = requireJudge || parity.requireJudgeReference === true;
+  const requiredJudgeSeeds =
+    typeof minSeedCount === "number" && Number.isSafeInteger(minSeedCount) && minSeedCount >= 1
+      ? minSeedCount
+      : typeof parity.minSeedCount === "number" && Number.isSafeInteger(parity.minSeedCount) && parity.minSeedCount >= 1
+        ? parity.minSeedCount
+        : 8;
   const rows = [];
   for (const p of metrics.poses ?? []) {
     const e = p.metrics?.engine ?? {};
@@ -232,7 +257,7 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
     if (parity.hdrFlipMeanMax !== undefined) {
       checks.hdrFlipMean = metricState(e.hdr?.hdrFlipMean, (v) => v <= parity.hdrFlipMeanMax);
     }
-    const refState = judgeReferenceState(p, enforceJudge);
+    const refState = judgeReferenceState(p, enforceJudge, requiredJudgeSeeds);
     if (refState !== null) {
       checks.referenceTier = refState;
     }
@@ -303,8 +328,10 @@ async function main() {
     if (args.seed !== null) {
       cmpArgs.push("--seed", String(args.seed));
     }
-    if (args.seedCount !== null) {
-      cmpArgs.push("--seed-count", String(args.seedCount));
+    const effectiveSeedCount =
+      args.seedCount !== null ? args.seedCount : args.requireJudge ? (parity.minSeedCount ?? 8) : null;
+    if (effectiveSeedCount !== null) {
+      cmpArgs.push("--seed-count", String(effectiveSeedCount));
     }
     if (args.noGlass) {
       cmpArgs.push("--no-glass");
@@ -348,7 +375,8 @@ async function main() {
   }
   const g = gate(metrics, parity, scorecard, {
     expected: args.poses ? args.poses.split(",").filter(Boolean) : null,
-    requireJudge: args.requireJudge
+    requireJudge: args.requireJudge,
+    minSeedCount: args.seedCount
   });
   writeFileSync(join(dir, "gate.json"), JSON.stringify(g, null, 2));
   for (const r of g.poses) {

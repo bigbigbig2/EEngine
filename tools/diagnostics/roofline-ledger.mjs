@@ -378,6 +378,15 @@ async function main() {
         await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
         await adapter.step(session, args.settle);
         const frameGraphBeforeSteady = await session.ecp("arch", "audit_framegraph", {});
+        const liveEffects = await session.ecp("perf", "set_effects", {}).catch(() => null);
+        const giIsQuality = liveEffects?.giProfile === "quality";
+        const viewportOptions = liveEffects
+          ? {
+              raysPerProbe: giIsQuality ? 32 : 8,
+              // Static settled poses engage temporal probe checkerboard after settle frames.
+              probeCheckerboard: args.settle >= 4
+            }
+          : {};
         const capture = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
         const frameGraph = await session.ecp("arch", "audit_framegraph", {});
         const roofline = evaluateSteadyRoofline({
@@ -387,6 +396,7 @@ async function main() {
           gpuProfile: gpu,
           viewport,
           renderScale: args.renderScale,
+          viewportOptions,
           thresholds: {
             minScopeEta: args.minScopeEta,
             maxLivePasses: args.maxLivePasses,

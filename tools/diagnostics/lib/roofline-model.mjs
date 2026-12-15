@@ -103,6 +103,18 @@ export function resolveGpuProfile(hint = null) {
  * Notice: estimates represent the algorithmic *minimum necessary* cold DRAM/L2-miss traffic & arithmetic so `eta`
  * (`T_floor / T_measured`) genuinely measures proximity to the hardware ceiling (never inflated to hide waste).
  */
+export function alignScaledDimension(outputDim, scale) {
+  if (scale >= 1) {
+    return Math.max(1, Math.floor(outputDim * scale));
+  }
+  const raw = Math.max(1, Math.floor(outputDim * scale));
+  if (outputDim < 16) {
+    return raw;
+  }
+  const aligned = Math.max(16, Math.round((outputDim * scale) / 16) * 16);
+  return Math.min(outputDim, aligned);
+}
+
 export function buildViewportContext({
   outputWidth = 1920,
   outputHeight = 1080,
@@ -129,8 +141,8 @@ export function buildViewportContext({
   extClosureFraction = 0.12,
   windClusterFraction = 0.08
 } = {}) {
-  const internalWidth = Math.max(1, Math.round(outputWidth * renderScale));
-  const internalHeight = Math.max(1, Math.round(outputHeight * renderScale));
+  const internalWidth = alignScaledDimension(outputWidth, renderScale);
+  const internalHeight = alignScaledDimension(outputHeight, renderScale);
   const outputPixels = outputWidth * outputHeight;
   const internalPixels = internalWidth * internalHeight;
   const quarterPixels = Math.ceil(internalWidth / 2) * Math.ceil(internalHeight / 2); // 1/2 x 1/2 = 1/4 area
@@ -139,6 +151,9 @@ export function buildViewportContext({
   const probeGridHeight = Math.ceil(internalHeight / probeTile);
   const probeCount = probeGridWidth * probeGridHeight;
   const tracedProbes = probeCheckerboard ? Math.ceil(probeGridWidth / 2) * probeGridHeight : probeCount;
+  const probeOctCells = raysPerProbe >= 32 ? 64 : 16; // 8x8 in quality (32 spp), 4x4 in performance (8 spp)
+  const pixelDenoiseDiv = raysPerProbe >= 32 ? 2 : 4; // half-res in quality, quarter-res in performance
+  const pixelDenoiseCount = Math.ceil(internalWidth / pixelDenoiseDiv) * Math.ceil(internalHeight / pixelDenoiseDiv);
   return {
     outputWidth,
     outputHeight,
@@ -153,6 +168,8 @@ export function buildViewportContext({
     probeCount,
     tracedProbes,
     raysPerProbe,
+    probeOctCells,
+    pixelDenoiseCount,
     probeWorldMissFraction,
     contactAoHalfRes,
     cloudQuarterResFraction,
@@ -168,19 +185,21 @@ export function buildViewportContext({
   };
 }
 
-// Stages inside the fused screen-probe Scope besides march and world resolve (GiScreenProbes.ts dispatch order).
+// Serialized dispatches inside Scope 241 (`GiScreenProbes.ts` "GI/ScreenProbes" exact 13-dispatch order).
 const FUSED_SCREEN_STAGES = Object.freeze([
   "GI/screen probe placement",
+  "GI/screen march",
+  "GI/screen miss sort",
+  "GI/screen world resolve",
   "GI/screen hit resolve",
-  "GI/screen project",
-  "GI/screen cache store",
-  "GI/screen filter near",
-  "GI/screen filter far",
-  "GI/screen reconstruct",
-  "GI/screen temporal",
-  "GI/screen denoise near",
-  "GI/screen denoise far",
-  "GI/screen probe reproject"
+  "GI/screen oct temporal",
+  "GI/screen oct spatial & SH",
+  "GI/screen probe SH spatial s1",
+  "GI/screen probe env SH spatial",
+  "GI/screen probe SH spatial s2",
+  "GI/screen probe SH spatial s4",
+  "GI/screen probe SH spatial s8",
+  "GI/screen edge stabilize"
 ]);
 
 const RULES = [
@@ -1143,32 +1162,94 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("GI/screen project"),
+    match: (k) => k.includes("GI/screen miss sort"),
+    eval: (c) => {
+      const misses = Math.max(1, Math.round(c.tracedProbes * c.raysPerProbe * c.probeWorldMissFraction));
+      return {
+        activeElements: misses,
+        unit: "miss-rays",
+        readBytes: misses * 8,
+        writeBytes: misses * 8,
+        flops: misses * 24,
+        texels: 0,
+        note: "64-bin prefix sum + octahedral world-miss scatter"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("GI/screen oct temporal"),
+    eval: (c) => {
+      const octCells = c.probeOctCells ?? 64;
+      return {
+        activeElements: c.probeCount * octCells,
+        unit: "probe-texels",
+        readBytes: c.probeCount * octCells * 16 + c.probeCount * 32,
+        writeBytes: c.probeCount * octCells * 8,
+        flops: c.probeCount * octCells * 72,
+        texels: c.probeCount * octCells * 2,
+        note: "Screen-probe octahedral directional temporal update"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("GI/screen oct spatial") || k.includes("GI/screen project"),
+    eval: (c) => {
+      const octCells = c.probeOctCells ?? 64;
+      return {
+        activeElements: c.probeCount * octCells,
+        unit: "probe-texels",
+        readBytes: c.probeCount * octCells * 8 * 9 + c.probeCount * 32,
+        writeBytes: c.probeCount * (octCells * 8 + 64), // octFiltered + SH_local + SH_env + world-cache feedback
+        flops: c.probeCount * octCells * 160,
+        texels: c.probeCount * octCells * 9,
+        note: "Screen-probe 3x3 octahedral parallax reuse + SH projection + world-cache feedback"
+      };
+    }
+  },
+  {
+    match: (k) => k.includes("GI/screen probe SH spatial") || k.includes("GI/screen probe env SH spatial"),
     eval: (c) => ({
       activeElements: c.probeCount,
       unit: "probes",
-      readBytes: c.probeCount * 64 * 8, // 8x8 octahedral filtered probe radiance
-      writeBytes: c.probeCount * 48, // SH-L1/L2 irradiance coefficients + sky visibility
-      flops: c.probeCount * 64 * 36,
-      texels: c.probeCount * 64,
-      note: "Screen-probe 8x8 octahedral -> SH irradiance projection"
+      readBytes: c.probeCount * 64 * 5, // coplanar probe SH-L1 neighborhood
+      writeBytes: c.probeCount * 48,
+      flops: c.probeCount * 144,
+      texels: 0,
+      note: "Coplanar probe-space SH-L1 spatial à-trous pass"
     })
   },
   {
-    // One Scope (241) around the 13 screen-probe dispatches (GiScreenProbes.ts "GI/ScreenProbes"). The floor is
-    // the SUM of the stage floors measured against the single span; it never borrows one stage's model.
+    match: (k) => k.includes("GI/screen edge stabilize"),
+    eval: (c) => {
+      const px = c.pixelDenoiseCount ?? c.quarterPixels;
+      return {
+        activeElements: px,
+        unit: "gi-px",
+        readBytes: px * (16 + 16 + 8) + c.probeCount * 96, // depth/normal + prev GI history + probe SH-L1
+        writeBytes: px * 16, // decoupled local + sky half/quarter-res GI output
+        flops: px * 160,
+        texels: px * 4,
+        note: "16x16 LDS edge-preserving probe SH reconstruction & temporal stabilizer"
+      };
+    }
+  },
+  {
+    // One Scope (241) around the 13 serialized screen-probe dispatches (GiScreenProbes.ts "GI/ScreenProbes").
+    // Stage-wise serial lower bound: T_stages = sum_i max(tBw_i, tAlu_i, tXu_i, tTex_i).
     match: (k) => k.includes("GI/screen probes fused"),
     eval: (c) => {
-      const parts = ["GI/screen march", "GI/screen world resolve", ...FUSED_SCREEN_STAGES].map((name) => RULES.find((r) => r.match(name)).eval(c));
-      const sum = (f) => parts.reduce((s, p) => s + p[f], 0);
+      const parts = FUSED_SCREEN_STAGES.map((name) => RULES.find((r) => r.match(name)).eval(c));
+      const sum = (f) => parts.reduce((s, p) => s + (p[f] ?? 0), 0);
       return {
         activeElements: c.tracedProbes * c.raysPerProbe,
         unit: "probe-rays (fused)",
         readBytes: sum("readBytes"),
         writeBytes: sum("writeBytes"),
         flops: sum("flops"),
+        xuOps: sum("xuOps"),
         texels: sum("texels"),
-        note: `fused screen-probe span: sum of ${parts.length} stage floors (march + world resolve + ${FUSED_SCREEN_STAGES.length} filter/projection stages)`
+        serialParts: parts,
+        note: `fused screen-probe span: serial sum of ${parts.length} stage floors (T_stages = sum_i max_r T_i,r)`
       };
     }
   },
@@ -1236,11 +1317,24 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
 
   const w = rule.eval(viewportCtx);
   const dramBytes = w.readBytes + w.writeBytes;
-  const tBwMs = (dramBytes / (gpuProfile.bandwidthGBps * 1e9)) * 1e3;
-  const tAluMs = ((w.flops ?? 0) / (gpuProfile.fp32Tflops * 1e12)) * 1e3;
-  const tXuMs = ((w.xuOps ?? 0) / ((gpuProfile.xuGopsPs ?? gpuProfile.fp32Tflops * 125.0) * 1e9)) * 1e3;
-  const tTexMs = ((w.texels ?? 0) / ((gpuProfile.texGtexelsPs ?? 96) * 1e9)) * 1e3;
-  const tFloorMs = Math.max(tBwMs, tAluMs, tXuMs, tTexMs);
+  const bwDenom = gpuProfile.bandwidthGBps * 1e9;
+  const aluDenom = gpuProfile.fp32Tflops * 1e12;
+  const xuDenom = (gpuProfile.xuGopsPs ?? gpuProfile.fp32Tflops * 125.0) * 1e9;
+  const texDenom = (gpuProfile.texGtexelsPs ?? 96) * 1e9;
+  const tBwMs = (dramBytes / bwDenom) * 1e3;
+  const tAluMs = ((w.flops ?? 0) / aluDenom) * 1e3;
+  const tXuMs = ((w.xuOps ?? 0) / xuDenom) * 1e3;
+  const tTexMs = ((w.texels ?? 0) / texDenom) * 1e3;
+  const tFloorMs =
+    Array.isArray(w.serialParts) && w.serialParts.length > 0
+      ? w.serialParts.reduce((acc, part) => {
+          const pBw = (((part.readBytes ?? 0) + (part.writeBytes ?? 0)) / bwDenom) * 1e3;
+          const pAlu = ((part.flops ?? 0) / aluDenom) * 1e3;
+          const pXu = ((part.xuOps ?? 0) / xuDenom) * 1e3;
+          const pTex = ((part.texels ?? 0) / texDenom) * 1e3;
+          return acc + Math.max(pBw, pAlu, pXu, pTex);
+        }, 0)
+      : Math.max(tBwMs, tAluMs, tXuMs, tTexMs);
 
   let bottleneck = "Bandwidth-bound";
   if (tXuMs >= tBwMs && tXuMs >= tAluMs && tXuMs >= tTexMs && tXuMs > 0) {

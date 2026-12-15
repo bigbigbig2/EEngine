@@ -2824,6 +2824,7 @@ export class EngineAgentBridge {
       sssr: renderer.screenSpaceReflectionsSettings.enabled,
       reflectionResolution: renderer.screenSpaceReflectionsSettings.reflectionResolution,
       gi: renderer.globalIlluminationSettings.enabled,
+      giProfile: renderer.globalIlluminationSettings.profile,
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
       clouds: this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false,

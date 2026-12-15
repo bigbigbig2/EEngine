@@ -59,6 +59,17 @@ test("computeScopeRoofline: internal-res scopes scale with FSR3 renderScale whil
   const defFsr3 = computeScopeRoofline({ owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", p50Ms: 0.8 }, gpu, ctxFsr3);
   const ratio = defFsr3.tFloorMs / defNative.tFloorMs;
   assert.ok(Math.abs(ratio - 0.67 * 0.67) < 0.02, `internal floor ratio ${ratio} should track renderScale^2`);
+  // RendererCore.ts:3193 exact 16-pixel alignment at 1920x1080 @ 0.67 -> 1280x720 (not 1286x724)
+  assert.equal(ctxFsr3.internalWidth, 1280);
+  assert.equal(ctxFsr3.internalHeight, 720);
+
+  // GI/screen probes fused: quality (32 spp, checkerboard) > performance (8 spp), and serial stage floor >= max-of-sums
+  const ctxGiQuality = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0, raysPerProbe: 32, probeCheckerboard: true });
+  const giPerf = computeScopeRoofline({ owner: "GI", name: "GI/screen probes fused", p50Ms: 2.0 }, gpu, ctxNative);
+  const giQual = computeScopeRoofline({ owner: "GI", name: "GI/screen probes fused", p50Ms: 2.0 }, gpu, ctxGiQuality);
+  assert.ok(giQual.tFloorMs > giPerf.tFloorMs * 1.3, `quality 32-spp GI floor (${giQual.tFloorMs}) must exceed 8-spp default (${giPerf.tFloorMs})`);
+  const maxOfSums = Math.max(giQual.tBwMs, giQual.tAluMs, giQual.tXuMs, giQual.tTexMs);
+  assert.ok(giQual.tFloorMs + 1e-4 >= maxOfSums, `serial stage sum (${giQual.tFloorMs}) must be >= max of sums (${maxOfSums})`);
 });
 
 test("P1 evaluateSteadyRoofline: rejects missing timestamp-query; passes healthy frame; flags low-eta debt & dead resources", () => {

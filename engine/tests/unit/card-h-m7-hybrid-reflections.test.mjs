@@ -11,10 +11,13 @@ import {
   reflPrefix64Wgsl,
   reflPrepareWorldArgsWgsl,
   reflShadeHitsWgsl,
+  reflShadeScreenWgsl,
+  reflShadeWorldWgsl,
   reflTraceHizGeomWgsl,
   reflTraceWorldCwbvh8Wgsl,
   reflTraceWorldSdfWgsl
 } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { giCwbvh8RefractTraceInlineWgsl } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 import {
   planHybridReflectionsSecondaryLayout,
@@ -226,4 +229,80 @@ test("Card H/M7: Secondary pool layout alignment handles odd workWidth (643x362 
   assert.ok(reflShadeHitsWgsl(true, true, true).includes("fog_evaluate_off_axis_segment"));
   assert.ok(!SSSR_TEMPORAL_WGSL.includes("motion_px > 0.15"), "static-camera virtual reprojection bypass must be retired");
   assert.ok(SSSR_TEMPORAL_WGSL.includes("out_virtual_motion"));
+});
+
+test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clear, single coat broadening, unified secondary dir & dark-room/OMM/sky invariants", () => {
+  const classify = reflClassifyBinHistWgsl();
+  const traceHiz = reflTraceHizGeomWgsl();
+  const traceCwbvh = reflTraceWorldCwbvh8Wgsl();
+  const traceSdf = reflTraceWorldSdfWgsl();
+  const shadeScreen = reflShadeScreenWgsl(false, false, true);
+  const shadeWorld = reflShadeWorldWgsl(true, false, true);
+  const cwbvhInline = giCwbvh8RefractTraceInlineWgsl(64, 1, true);
+
+  // P0-1a: 8x8 mixed tile 2-frame eligibility flip analytical proof.
+  // Frame N-1 writes f16 store_dist = 1.1875 -> 0x3cc0 (bits [6]=0x40 and [7]=0x80 BOTH SET!).
+  // On Frame N, 32 lanes stay eligible (bin 5, primary only) and 32 lanes become ineligible (!force_clear).
+  // Active mixed tile clears refl_denoise_aux[work_idx] = vec2u(0u, 0u) on ineligible lanes -> Histogram === Scatter === 32!
+  const f16Dist1_1875 = 0x3cc0;
+  assert.ok((f16Dist1_1875 & 0x40) !== 0 && (f16Dist1_1875 & 0x80) !== 0, "counterexample f16 distance sets both primary & secondary scatter flags");
+  const auxX = new Uint32Array(64).fill(f16Dist1_1875);
+  const hist = new Uint32Array(64);
+  const tileActive = true;
+  for (let lane = 0; lane < 64; lane++) {
+    const eligible = lane < 32;
+    if (eligible) {
+      const bin = 5;
+      hist[bin]++;
+      auxX[lane] = (bin & 0x3f) | 0x40;
+    } else if (tileActive) {
+      auxX[lane] = 0;
+    }
+  }
+  const scatterHist = new Uint32Array(64);
+  let totalScattered = 0;
+  for (let lane = 0; lane < 64; lane++) {
+    const a = auxX[lane];
+    if ((a & 0x40) !== 0) {
+      scatterHist[a & 0x3f]++;
+      totalScattered++;
+    }
+    if ((a & 0x80) !== 0) {
+      scatterHist[(a >>> 8) & 0x3f]++;
+      totalScattered++;
+    }
+  }
+  assert.equal(totalScattered, 32, "zero ghost rays scattered from previous frame f16 store_dist");
+  assert.deepEqual([...scatterHist], [...hist], "Histogram and BinScatter counts must match 1:1 across all 64 bins");
+  assert.ok(classify.includes("refl_denoise_aux[work_idx] = vec2u(0u, 0u);"));
+
+  // P0-1b: Full 8x8 tile transition from active (0x7fffffffu or 0..max_sec-1) to inactive (0xffffffffu) clears virtual_motion_clear once.
+  assert.ok(classify.includes("var<workgroup> wg_clear_vmotion: u32;"));
+  assert.ok(classify.includes("var sec_slot = 0x7fffffffu;"));
+  assert.ok(classify.includes("let was_active = prev_slot != 0xffffffffu;"));
+
+  // P0-1c: Workgroup-synchronized wg_sec_slot + single canonical secondary ray direction across all 5 stages (0 re-sampling).
+  assert.ok(classify.includes("var<workgroup> wg_sec_slot: u32;"));
+  assert.ok(classify.includes("secondary_base[base_word] = pack2x16snorm(deferred_oct_encode(base_wd));"));
+  for (const [name, src] of [
+    ["TraceHiz", traceHiz],
+    ["TraceWorldCwbvh8", traceCwbvh],
+    ["TraceWorldSdf", traceSdf],
+    ["ShadeScreen", shadeScreen],
+    ["ShadeWorld", shadeWorld]
+  ]) {
+    assert.ok(src.includes("refl_secondary_pool_word("), `${name} must read unified canonical secondary ray direction`);
+    assert.ok(!src.includes("refl_secondary_jitter_2d"), `${name} must not re-sample a divergent secondary ray jitter`);
+  }
+
+  // P0-1d: Zero duplicate coat-broadened base roughness evaluation on G-Buffer RT1.a.
+  assert.ok(!classify.includes("sqrt(sqrt(rb4 + 2.0 * coat_w * rc4))"), "Classify must not double-broaden RT1.a base roughness");
+
+  // P0-1e: Zero fake 0.12 / 0.35 ambient light in dynamic reflections, OMM alpha check in closest-hit, and proven sky escape only.
+  assert.ok(!shadeWorld.includes("vec3f(0.12)"), "0.12 fake dark-room ambient must be deleted");
+  assert.ok(!shadeWorld.includes("* 0.35"), "0.35 unoccluded environment bypass must be deleted");
+  assert.ok(shadeWorld.includes("gi_world_irradiance(hit_world, hit_n)"), "dynamic non-emissive hits must query visibility-aware SHaRC irradiance");
+  assert.ok(traceHiz.includes("!has_cwbvh8 && !has_sdf"), "projective sky shortcut must never bypass 3D world tracers");
+  assert.ok(traceCwbvh.includes("} else if (hit.escaped) {"), "CWBVH-8 must only emit REFL_HIT_SKY on proven non-truncated TLAS escape");
+  assert.ok(cwbvhInline.includes("shi_omm_eval_n3("), "rfr_trace_closest_hit must evaluate OMM coverage on AlphaTested instances");
 });

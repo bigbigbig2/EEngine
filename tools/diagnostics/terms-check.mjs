@@ -51,6 +51,55 @@ export function canonicalTermsArgs(args) {
   };
 }
 
+/**
+ * Pure validation helper for captured lighting-term channels:
+ * - Safely handles uncaptured trailing channels after early break (`!ch[k]?.available` -> `UNCOVERED`, zero TypeError).
+ * - Rejects missing, non-integer, or cross-batch mismatched `meta.frameCount` as `INVALID`.
+ */
+export function validateCapturedTermChannels(ch, channels = CHANNELS) {
+  const unavailable = channels.filter((k) => !ch[k]?.available);
+  if (unavailable.length) {
+    return {
+      ok: false,
+      verdict: {
+        status: "UNCOVERED",
+        reasons: unavailable.map(
+          (k) => `${k}: ${ch[k]?.reason ?? "not captured (stopped after earlier unavailable channel)"}`
+        )
+      }
+    };
+  }
+  const sizes = new Set(channels.map((k) => `${ch[k].width}x${ch[k].height}`));
+  if (sizes.size !== 1) {
+    return {
+      ok: false,
+      verdict: { status: "INVALID", reasons: [`term grids differ: ${[...sizes].join(" ")}`] }
+    };
+  }
+  const frameCounts = channels.map((k) => ch[k].meta?.frameCount);
+  const missingFrameMeta = channels.filter((_, idx) => !Number.isSafeInteger(frameCounts[idx]) || frameCounts[idx] < 0);
+  if (missingFrameMeta.length) {
+    return {
+      ok: false,
+      verdict: {
+        status: "INVALID",
+        reasons: [`term capture missing valid integer meta.frameCount on: ${missingFrameMeta.join(", ")}`]
+      }
+    };
+  }
+  const frames = new Set(frameCounts);
+  if (frames.size !== 1) {
+    return {
+      ok: false,
+      verdict: {
+        status: "INVALID",
+        reasons: [`term capture frames differ across batches: ${[...frames].join(" ")}`]
+      }
+    };
+  }
+  return { ok: true, verdict: null };
+}
+
 export async function runTermsOnPreparedSession(session, args, caseDef, { quiet = false } = {}) {
   const adapter = ADAPTERS[caseDef.adapter];
   const emit = quiet ? () => {} : log;
@@ -72,26 +121,16 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
         ch[k] = single[k];
         if (!ch[k]?.available) break;
       }
-      const unavailable = CHANNELS.filter((k) => !ch[k].available);
-      if (unavailable.length) {
-        pending[view] = { status: "UNCOVERED", reasons: unavailable.map((k) => `${k}: ${ch[k].reason}`) };
+      const check = validateCapturedTermChannels(ch, CHANNELS);
+      if (!check.ok) {
+        pending[view] = check.verdict;
         judgeMs += Date.now() - tj;
-        emit("view", { view, ...pending[view] });
+        if (check.verdict.status === "UNCOVERED") {
+          emit("view", { view, ...pending[view] });
+        }
         return;
       }
       const n = ch.term_total.width * ch.term_total.height;
-      const sizes = new Set(CHANNELS.map((k) => `${ch[k].width}x${ch[k].height}`));
-      if (sizes.size !== 1) {
-        pending[view] = { status: "INVALID", reasons: [`term grids differ: ${[...sizes].join(" ")}`] };
-        judgeMs += Date.now() - tj;
-        return;
-      }
-      const frames = new Set(CHANNELS.map((k) => ch[k].meta?.frameCount));
-      if (frames.size !== 1) {
-        pending[view] = { status: "INVALID", reasons: [`term capture frames differ across batches: ${[...frames].join(" ")}`] };
-        judgeMs += Date.now() - tj;
-        return;
-      }
       const planes = Object.fromEntries(CHANNELS.map((k) => [k, ch[k].data]));
       pending[view] = judgeClosure(planes, n);
       let multiDomainNonFinite = 0;

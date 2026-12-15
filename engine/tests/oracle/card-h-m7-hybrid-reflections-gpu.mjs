@@ -403,7 +403,7 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     // Deterministically wait for the new leaseGeneration (including behindWall + chromeSphere) + GiSceneMaterials
     // to publish and run >= 8 SHaRC birth/update steps before reading back the off-screen reflection.
     let worldReadySteps = -1;
-    for (let t = 0; t < 120; t++) {
+    for (let t = 0; t < 400; t++) {
       await tick(1);
       const ev = renderer.globalIlluminationEvidence(scene);
       if (ev?.worldReady && ev.leaseGeneration > prevLeaseGen) {

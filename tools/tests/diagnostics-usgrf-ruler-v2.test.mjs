@@ -229,16 +229,28 @@ test("Ruler-v2 T1 multi-seed ensemble: unbiased linear average scales variance b
   }
 });
 
-test("Ruler-v2 parity gate: enforces flipMedian, --require-judge (blocks 128 spp + OIDN), worstRoiMeanMax and hdrFlipMeanMax", () => {
+test("Ruler-v2 parity gate: enforces flipMedian, --require-judge (8-seed ensemble + blocks 128 spp + OIDN), worstRoiMeanMax and hdrFlipMeanMax", async () => {
+  const { validateCapturedTermChannels } = await import("../diagnostics/terms-check.mjs");
   const fullCard = () => Object.fromEntries(PHENOMENA_KEYS.map((k) => [k, { s: "到位" }]));
   const cards = { hall: fullCard() };
   const baseParity = { jodMin: 9.5, flipMeanMax: 0.05, flipMedianMax: 0.05, flipBelow01Min: 0.9, scorecardAllPass: true };
+  const validEnsemble = {
+    seedCount: 8,
+    seeds: [0, 1, 2, 3, 4, 5, 6, 7],
+    dirs: ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"],
+    samplesPerSeed: 1024,
+    effectiveSamples: 8192
+  };
   const makePose = (
     engineOver = {},
-    cyclesOptions = { judge: true, denoise: false, caustics: true, filterGlossy: 0, samples: 1024, sunSamples: 64 }
+    cyclesOptions = { judge: true, denoise: false, caustics: true, filterGlossy: 0, samples: 1024, sunSamples: 64 },
+    seedEnsemble = validEnsemble
   ) => ({
     id: "hall",
-    cycles: { options: cyclesOptions },
+    cycles: {
+      options: cyclesOptions,
+      ...(seedEnsemble !== null ? { seedEnsemble } : {})
+    },
     metrics: {
       displaySelfCheck: { pass: true },
       engine: {
@@ -254,6 +266,38 @@ test("Ruler-v2 parity gate: enforces flipMedian, --require-judge (blocks 128 spp
   });
 
   assert.equal(gate({ requested: ["hall"], poses: [makePose()] }, baseParity, cards, { requireJudge: true }).status, "PASS");
+
+  // Single-seed (missing seedEnsemble) or <8 unique seeds MUST be rejected as INVALID under --require-judge!
+  assert.equal(
+    gate({ requested: ["hall"], poses: [makePose({}, undefined, null)] }, baseParity, cards, { requireJudge: true }).status,
+    "INVALID"
+  );
+  assert.equal(
+    gate(
+      {
+        requested: ["hall"],
+        poses: [makePose({}, undefined, { ...validEnsemble, seeds: [0, 1, 2, 3, 4, 5, 6, 6] })]
+      },
+      baseParity,
+      cards,
+      { requireJudge: true }
+    ).status,
+    "INVALID"
+  );
+
+  // terms-check.mjs: early-break uncaptured trailing channels must return UNCOVERED cleanly (no TypeError),
+  // and missing meta.frameCount across all channels must return INVALID (not silently Set.size === 1).
+  const partialTerms = { term_sun: { available: false, reason: "debug plane disabled" } };
+  const uncoveredCheck = validateCapturedTermChannels(partialTerms, ["term_sun", "term_local", "term_total"]);
+  assert.equal(uncoveredCheck.ok, false);
+  assert.equal(uncoveredCheck.verdict.status, "UNCOVERED");
+  const missingFrameMeta = {
+    term_sun: { available: true, width: 4, height: 4, meta: {} },
+    term_total: { available: true, width: 4, height: 4, meta: {} }
+  };
+  const missingFrameCheck = validateCapturedTermChannels(missingFrameMeta, ["term_sun", "term_total"]);
+  assert.equal(missingFrameCheck.ok, false);
+  assert.equal(missingFrameCheck.verdict.status, "INVALID");
 
   // flipMedian > 0.05 independently fails even if flipMean <= 0.05
   assert.equal(gate({ requested: ["hall"], poses: [makePose({ flipMedian: 0.058 })] }, baseParity, cards).status, "FAIL");
