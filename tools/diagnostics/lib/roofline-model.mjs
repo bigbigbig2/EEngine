@@ -559,27 +559,87 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceHiz"),
+    eval: (c) => ({
+      activeElements: c.quarterPixels,
+      unit: "quarter-px",
+      readBytes: c.quarterPixels * 16,
+      writeBytes: c.quarterPixels * 8,
+      flops: c.quarterPixels * 160,
+      texels: c.quarterPixels * 10,
+      note: "Hybrid reflections Hi-Z screen-space traversal"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceCwbvh8"),
+    eval: (c) => ({
+      activeElements: Math.round(c.quarterPixels * 0.25),
+      unit: "offscreen-sharp-ray",
+      readBytes: Math.round(c.quarterPixels * 0.25 * 48),
+      writeBytes: Math.round(c.quarterPixels * 0.25 * 16),
+      flops: Math.round(c.quarterPixels * 0.25 * 480),
+      texels: 0,
+      note: "Hybrid reflections off-screen Merged-CWBVH-8 closest-hit triangle traversal"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/HitLight"),
+    eval: (c) => ({
+      activeElements: Math.round(c.quarterPixels * 0.25),
+      unit: "offscreen-sharp-hit",
+      readBytes: Math.round(c.quarterPixels * 0.25 * 96),
+      writeBytes: Math.round(c.quarterPixels * 0.25 * 48),
+      flops: Math.round(c.quarterPixels * 0.25 * 360),
+      texels: Math.round(c.quarterPixels * 0.25 * 6),
+      note: "Hybrid reflections exact CWBVH-8 V5 attribute decode, Native Material eval & shadowed direct sun/local light"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceSdf"),
+    eval: (c) => ({
+      activeElements: Math.round(c.quarterPixels * 0.25),
+      unit: "offscreen-rough-ray",
+      readBytes: Math.round(c.quarterPixels * 0.25 * 32),
+      writeBytes: Math.round(c.quarterPixels * 0.25 * 8),
+      flops: Math.round(c.quarterPixels * 0.25 * 240),
+      texels: Math.round(c.quarterPixels * 0.25 * 16),
+      note: "Hybrid reflections off-screen L0/L1/L2 World SDF traversal"
+    })
+  },
+  {
     match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceGeometry"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
-      readBytes: c.quarterPixels * 20, // sorted ray queue + HZB + Merged-CWBVH-8 / L0-L1 SDF nodes
-      writeBytes: c.quarterPixels * 8, // compact hit record / 4C material route queue
+      readBytes: c.quarterPixels * 20,
+      writeBytes: c.quarterPixels * 8,
       flops: c.quarterPixels * 240,
       texels: c.quarterPixels * 10,
       note: "Hybrid reflections <=40-VGPR direction-sorted Hi-Z & Merged-CWBVH-8 pure geometry traversal"
     })
   },
   {
-    match: (k) => k.includes("HybridReflectionsRuntime/Refl/ShadeHits"),
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/ShadeScreen"),
     eval: (c) => ({
       activeElements: c.quarterPixels,
       unit: "quarter-px",
-      readBytes: c.quarterPixels * 18, // 4C compacted hits + PrevLitHistory + GiHitMaterial + WorldWeatherClipmap + SkyCloudIBL
-      writeBytes: c.quarterPixels * 10, // raw specular radiance + R9 paraxial curvature-velocity virtual motion
-      flops: c.quarterPixels * 160,
-      texels: c.quarterPixels * 8,
-      note: "Hybrid reflections 4C material-compacted hit shading & R9 paraxial curvature-velocity virtual motion"
+      readBytes: c.quarterPixels * 14,
+      writeBytes: c.quarterPixels * 8,
+      flops: c.quarterPixels * 96,
+      texels: c.quarterPixels * 4,
+      note: "Hybrid reflections on-screen Hi-Z & sky shading"
+    })
+  },
+  {
+    match: (k) => k.includes("HybridReflectionsRuntime/Refl/ShadeWorld") || k.includes("HybridReflectionsRuntime/Refl/ShadeHits"),
+    eval: (c) => ({
+      activeElements: Math.round(c.quarterPixels * 0.4),
+      unit: "offscreen-hit",
+      readBytes: Math.round(c.quarterPixels * 0.4 * 24),
+      writeBytes: Math.round(c.quarterPixels * 0.4 * 12),
+      flops: Math.round(c.quarterPixels * 0.4 * 200),
+      texels: Math.round(c.quarterPixels * 0.4 * 6),
+      note: "Hybrid reflections compacted off-screen world-hit shading"
     })
   },
   {

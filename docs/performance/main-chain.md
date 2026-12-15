@@ -151,5 +151,16 @@ verifies:
 | `pg-lighting-parity` `1.0×` vs `0.67×` Roofline（`hall/floor/atrium`） | `>= 30.0%` 净省 | **`16.839 ms → 10.608 ms`（净省 `37.0%` PASS）** | `1.0×` `16.579 / 16.937 / 17.001 ms`（较 H/M7 零退化）、`0.67×` `10.441 / 10.542 / 10.841 ms`；`cov = 1.00 / storm = 0`、`R5` `0.144 ms` |
 | 60 FPS 连续样条视频 `G-SR1`（`cornell → specular` 12f + 2-seed 128 spp 瞬时快门 Cycles） | `ΔvideoJod <= 0.15` / `selfNoise >= 9.7` | `cyclesSelfNoise = 9.800 JOD` **PASS**；`resolution-switch (1.0→0.67→1.0)` `7.596 JOD` **PASS**；`ΔstaticJod = 0.046`、`sharpness 0.9905 vs 0.9850`；**`ΔvideoJod = +0.684 JOD` FAIL（挂账 `H/M7-R` 复测）** | `1.0× live/T2 = 8.322 JOD (temporalPenalty = -0.265)` vs `0.67× = 7.638 JOD (temporalPenalty = +0.373)`；差值几乎全部来自 `0.67×` 下 `H/M7` 半分辨反射（`1/9` 像素密度）在光泽地板上的时域闪烁；待 **Card H/M7-R** 切至全内部分辨率 + 多级 Specular Denoiser 后复测 `G-SR1`，GTX 1650 Ti 实测留待第二设备 |
 
+## 9. V2 修复模块 1（CWBVH-8 精确 Hit Lighting + TSR `R9` 镜面能量权重 + GI SHaRC 无压榨 HDR 自发光，2026-12-15）
+
+条件：RTX 2060 SUPER（`448.0 GB/s`，`1920 MHz` 稳频零降频）、1920×1080、严格串行单 GPU。原始收据：`.local/diagnostics/roofline-audit-20261215-{060736,055036}/`、`.local/diagnostics/roofline-zero-tax-20261215-055127/`、`.local/diagnostics/compare-20261215-{055249,060908}/`、`.local/diagnostics/pg-t3-white-furnace-20261215-054915/`、`.local/validation/audit-shader-isa-{refl,gisc,direct,sw}/shader-isa-report.json`。
+
+| 维度 / 项目 | 改动前基线（`010133 / 232558`） | **模块 1 实测结果（`1920 MHz`）** | 备注与诚实归因（ADD 成本与遗留项） |
+| --- | ---: | ---: | --- |
+| 屏外锐利反射架构（Scope `393 Refl/HitLight`） | `stack=6` 截断 + `ShadeWorld` 20–32 原子探针 SHaRC 体素块 | **单 chunk（`98,304` 上限，`0` 空 chunk）`stack=12 (3.50 KiB LDS)` + V5 属性解码 + 复用 `GiSceneMaterials`（`0` 新材质 PSO）+ 确定性太阳与 4-draw RIS 局部光 CWBVH-8 阴影 + `{n0, nAlt}` 共面 `E_ind` 滤波** | 镀铬球 1:1 目视确认屏外体素块、墙顶黑缝、背面黑墙与红墙萤火虫全部根除；`refl_cwbvh_*` / `refl_shade_world` / `gi_surface_cache_*` 全核 **`0 error / 0 B spill`**（`direct_shadow 84 VGPR / 2 KiB LDS`、`shade_world 130 VGPR`） |
+| `pg-lighting-parity / hall,floor,atrium @ 1.0×` (`cmdP50`) | `16.579 · 16.937 · 17.001 ms` | **`17.821 · 18.227 · 18.290 ms`**（`30 passes`, `cov = 1.00`） | 诚实 ADD 成本 **`+1.24 / +1.29 / +1.29 ms`**：`Refl/HitLight 0.653 / 0.716 / 0.605 ms`（其中 V5+原生材质 `0.19–0.27 ms`，太阳+走廊 `distance=200` 局部光阴影射线 `0.40–0.46 ms`）+ `ShadeWorld 0.547 / 0.632 / 0.539 ms`；整帧主要带宽/算力欠账仍在待修的 **模块 2**（`GI/screen probes 2.85–3.17 ms` + `MegaLightsV2 ~3.9 ms`） |
+| `1.0×` 300 帧运动长尾 & 关闭态 `zero-tax` | `hall PASS` · `4/4` | **`hall P99/P50 = 1.090 / Max/P50 = 1.110 PASS`** · **`sssr & gi 0 Pass / 0 B PASS`** | `spikeExcess = 2.068 ms`，`sssr` 关态释放全部 `HitLight` 暂存零残留 |
+| 8-seed OpenPBR Cycles 观感（`displaySelfCheck PASS`, `0 invalid`） | `hall 7.940` / `atrium 8.199`（6 机位均 `8.2702 / FLIP 0.1362`） | **最终复拍 `hall 8.040 (+0.100)` / `atrium 8.277 (+0.078)`**（6 机位全扫均 `8.2953 / FLIP 0.1350`，`floor <0.1: 34.3% → 44.1%`） | 同步修复 TSR `R9` `w_dom` 乘以 Fresnel 镜面能量占比（亮色光滑绝缘体 `<10%`，金属镜面保留 `~100%`）与 `gi_surface_cache` 删除 `1.5→3.5` 自发光压榨（保留线性 HDR 至 `65000`） |
+| 实卡 GPU Oracle 与物理不变量 | — | **`card-h-m7-hybrid-reflections 4/4`、`sssr-algorithm 4/4`、`sssr-production 7/7`、`pg-t3-white-furnace` 全 PASS** | 已知未决项（非本模块回归）：`t3-closed-cavity-furnace` 纯 GI（关 SSSR/AO）`meanRatio = 0.903` 留待模块 2 修 GI 暗偏；`gi-surface-cache` `emissive-panel/lit-floor` 去除假压榨后由 `0.1377` 露真实 SDF 面积微胀至 `0.1385`（超 `1.15×` 阈值 `0.39%`） |
 
 

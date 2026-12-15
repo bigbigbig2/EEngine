@@ -908,8 +908,15 @@ export class GiRenderer {
     }
   }
 
-  /** Read-only World SDF + Surface Cache handles for unified reflections mirror (`r < 0.30`) fallback. */
-  get reflectionWorldFallback(): { readonly worldSdf: GiWorldSdf; readonly surfaceCache: GiSurfaceCache } | null {
+  /** Read-only World SDF, Surface Cache, Native hit materials, and local light grid handles for Hybrid Reflections Hit Lighting. */
+  get reflectionWorldFallback(): {
+    readonly worldSdf: GiWorldSdf;
+    readonly surfaceCache: GiSurfaceCache;
+    readonly materials: GiSceneMaterials | null;
+    readonly lightGrid: GiLightGrid["resources"] | null;
+    readonly lightCount: number;
+    readonly acquireVtQueryFeedback: (command: GPUCommandContext) => GPUBuffer | undefined;
+  } | null {
     if (
       this.stopped ||
       this.worldSdf === null ||
@@ -919,7 +926,25 @@ export class GiRenderer {
     ) {
       return null;
     }
-    return { worldSdf: this.worldSdf, surfaceCache: this.surfaceCache };
+    const materials = this.materialsOwner;
+    const virtualTextures = this.graphics.texture_residency.virtualTextures;
+    return {
+      worldSdf: this.worldSdf,
+      surfaceCache: this.surfaceCache,
+      materials,
+      lightGrid: this.lightGrid?.resources ?? null,
+      lightCount: this.lightGrid?.lightCount ?? 0,
+      acquireVtQueryFeedback: (command: GPUCommandContext): GPUBuffer | undefined => {
+        if (materials === null || !materials.virtual || virtualTextures === null) {
+          return undefined;
+        }
+        try {
+          return virtualTextures.beginQueryFeedback(command);
+        } catch {
+          return undefined;
+        }
+      }
+    };
   }
 
   /** Test-only oracle hook setter (no production code path calls this). */
@@ -1097,5 +1122,5 @@ export class GiRenderer {
   }
 }
 
-const MATERIAL_ENTRIES = 16384;
+const MATERIAL_ENTRIES = 98304;
 const MATERIAL_BYTES = 10 * 1024 * 1024;

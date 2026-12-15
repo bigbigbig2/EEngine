@@ -41,15 +41,21 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
  *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64] -> 208 u32 = 832 B. */
 export const SSSR_COUNT_BYTES = 832;
 export const SSSR_TRACE_ARGS_BYTES = 16;
-/** Indirect dispatch offsets inside `ReflIndirectWork` (96 B = 6 × vec4u):
- *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args. */
+/** Indirect dispatch offsets inside `ReflIndirectWork` (112 B = 7 × vec4u):
+ *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args,
+ *  96: hitlight_args (`@workgroup_size(32)` for single-chunk exact CWBVH-8 Hit Lighting). */
 export const REFL_CWBVH_ARGS_OFFSET = 0;
 export const REFL_SDF_ARGS_OFFSET = 16;
 export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 32;
 export const SSSR_TRACE_RAYS_ARGS_OFFSET = 48;
 export const REFL_SCATTER_ARGS_OFFSET = 64;
 export const REFL_WORLD_SHADE_ARGS_OFFSET = 80;
-export const SSSR_INDIRECT_ARGS_BYTES = 96;
+export const REFL_HITLIGHT_ARGS_OFFSET = 96;
+export const SSSR_INDIRECT_ARGS_BYTES = 112;
+/** Exact CWBVH-8 Hit Lighting single-chunk cap ABI (reuses GiSceneMaterials with 0 extra material PSOs and 0 empty chunk loops). */
+export const REFL_HIT_LIGHT_MAX_HITS = 98304;
+export const REFL_CWBVH_GEO_MAT_BYTES = 16;
+export const REFL_CWBVH_SHADED_BYTES = 32;
 export const SSSR_MAX_DEPTH_MIPS = 7;
 export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
@@ -62,6 +68,7 @@ struct SssrIndirectWork {
   trace_args: vec4u,
   scatter_args: vec4u,
   world_shade_args: vec4u,
+  hitlight_args: vec4u,
 }
 `;
 

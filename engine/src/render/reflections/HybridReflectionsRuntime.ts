@@ -16,13 +16,19 @@ import {
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import { SPARSE_CLOSURE_POOL_META_BYTES } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
+  OPAQUE_DEFERRED_RT0_FORMAT,
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_FORMAT
 } from "../../shaders/deferred_surface_read.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
+import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
+import { GI_SCENE_HIT_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import {
   reflBinScatterWgsl,
   reflClassifyBinHistWgsl,
+  reflCwbvhDirectEvalWgsl,
+  reflCwbvhDirectShadowWgsl,
+  reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
   reflPrepareWorldArgsWgsl,
   reflShadeScreenWgsl,
@@ -34,6 +40,8 @@ import {
 import { SSSR_TEMPORAL_WGSL } from "../../shaders/sssr/sssr_temporal.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
+import type { GiLightGrid } from "../gi/GiLightGrid.js";
+import type { GiSceneMaterials } from "../gi/GiSceneMaterials.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import type { GiSurfaceCache } from "../gi/GiSurfaceCache.js";
 import type { GiWorldSdf } from "../gi/GiWorldSdf.js";
@@ -42,6 +50,10 @@ import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
   REFL_CWBVH_ARGS_OFFSET,
+  REFL_CWBVH_GEO_MAT_BYTES,
+  REFL_CWBVH_SHADED_BYTES,
+  REFL_HIT_LIGHT_MAX_HITS,
+  REFL_HITLIGHT_ARGS_OFFSET,
   REFL_HIT_RECORD_BYTES,
   REFL_SCATTER_ARGS_OFFSET,
   REFL_SDF_ARGS_OFFSET,
@@ -96,6 +108,8 @@ export interface HybridReflectionsFrameInput {
   readonly allowCoat: boolean;
   readonly width: number;
   readonly height: number;
+  /** Optional Split-MRT RT0 (`rgba8unorm`, diffuse albedo) used for R9 specular-energy dominance weighting. */
+  readonly gbufRt0?: GPUTexture;
   readonly gbufRt1: GPUTexture;
   readonly gbufRt2: GPUTexture;
   readonly gbufClosurePool: GPUBuffer;
@@ -113,6 +127,10 @@ export interface HybridReflectionsFrameInput {
     readonly worldFallback?: {
       readonly worldSdf: GiWorldSdf;
       readonly surfaceCache: GiSurfaceCache;
+      readonly materials?: GiSceneMaterials | null;
+      readonly lightGrid?: GiLightGrid["resources"] | null;
+      readonly lightCount?: number;
+      readonly acquireVtQueryFeedback?: (command: GPUCommandContext) => GPUBuffer | undefined;
       readonly shadowQuery?: GiSceneQuery | null;
       readonly physical: PhysicalEnvironmentView | null;
       readonly authoredEnvironment: GPUTextureView | null;
@@ -152,6 +170,13 @@ type Stage =
   | "prepareWorldArgs"
   | "traceCwbvh8"
   | "traceSdf"
+  | "resolveAttrs1"
+  | "resolveAttrs2"
+  | "resolveAttrs3"
+  | "resolveAttrs4"
+  | "directEval"
+  | "directShadowOpaque"
+  | "directShadowTrans"
   | "shadeScreenNone"
   | "shadeScreenAir"
   | "shadeScreenAirFog"
@@ -166,10 +191,17 @@ type Stage =
   | "shadeWorldAirFogCache"
   | "denoise";
 
+interface HitLightScratch {
+  readonly hitCap: number;
+  readonly cwbvhGeoMat: GPUBuffer;
+  readonly hitScratch: GPUBuffer;
+  readonly hitMats: GPUBuffer;
+}
+
 interface Workset {
   readonly capacity: SssrCapacity;
   readonly charge: number;
-  readonly gpuBytes: number;
+  gpuBytes: number;
   readonly textures: GPUTexture[];
   readonly buffers: GPUBuffer[];
   readonly uniform: GPUBuffer;
@@ -184,6 +216,7 @@ interface Workset {
   readonly activeTiles: GPUBuffer;
   readonly counts: GPUBuffer;
   readonly args: GPUBuffer;
+  hitLight: HitLightScratch | null;
   unsubmittedUploads: boolean;
 }
 
@@ -212,6 +245,11 @@ interface HybridReflectionsPrograms {
   readonly prepareWorldG0Layout: GPUBindGroupLayout;
   readonly cwbvhG0Layout: GPUBindGroupLayout;
   readonly cwbvhG1Layout: GPUBindGroupLayout;
+  readonly resolveAttrsG0Layout: GPUBindGroupLayout;
+  readonly resolveAttrsG1Layouts: Readonly<Record<1 | 2 | 3 | 4, GPUBindGroupLayout>>;
+  readonly directEvalG0Layout: GPUBindGroupLayout;
+  readonly directEvalG1Layout: GPUBindGroupLayout;
+  readonly directShadowG0Layout: GPUBindGroupLayout;
   readonly sdfG0Layout: GPUBindGroupLayout;
   readonly sdfG1Layout: GPUBindGroupLayout;
   readonly shadeG0Layout: GPUBindGroupLayout;
@@ -275,6 +313,12 @@ export class HybridReflectionsRuntime {
   private readonly dummyGiProbeGeom: GPUBuffer;
   private readonly dummyAuthoredEnv: GPUTexture;
   private readonly dummyAuthoredEnvView: GPUTextureView;
+  private readonly dummyRt0: GPUTexture;
+  private readonly dummyCwbvhGeoMat: GPUBuffer;
+  private readonly dummyCwbvhShaded: GPUBuffer;
+  private readonly dummyLightGridUniform: GPUBuffer;
+  private readonly dummyLightRecords: GPUBuffer;
+  private readonly dummyLightGridData: GPUBuffer;
   private readonly linearSampler: GPUSampler;
   private readonly emptyBindGroup: GPUBindGroup;
   private readonly programs: HybridReflectionsPrograms;
@@ -393,6 +437,43 @@ export class HybridReflectionsRuntime {
     });
     this.track(this.dummyAuthoredEnv, "texture", 8);
     this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
+    this.dummyRt0 = device.createTexture({
+      label: "Refl/dummy RT0",
+      size: [1, 1],
+      format: OPAQUE_DEFERRED_RT0_FORMAT,
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.track(this.dummyRt0, "texture", 4);
+    this.dummyCwbvhGeoMat = device.createBuffer({
+      label: "Refl/dummy cwbvh geo mat",
+      size: REFL_CWBVH_GEO_MAT_BYTES,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.track(this.dummyCwbvhGeoMat, "buffer", REFL_CWBVH_GEO_MAT_BYTES);
+    this.dummyCwbvhShaded = device.createBuffer({
+      label: "Refl/dummy cwbvh shaded",
+      size: REFL_CWBVH_SHADED_BYTES,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.track(this.dummyCwbvhShaded, "buffer", REFL_CWBVH_SHADED_BYTES);
+    this.dummyLightGridUniform = device.createBuffer({
+      label: "Refl/dummy light grid uniform",
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM
+    });
+    this.track(this.dummyLightGridUniform, "buffer", 32);
+    this.dummyLightRecords = device.createBuffer({
+      label: "Refl/dummy light records",
+      size: 64,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.track(this.dummyLightRecords, "buffer", 64);
+    this.dummyLightGridData = device.createBuffer({
+      label: "Refl/dummy light grid data",
+      size: 256,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.track(this.dummyLightGridData, "buffer", 256);
   }
 
   private static getOrCreatePrograms(device: GPUDevice): HybridReflectionsPrograms {
@@ -475,8 +556,63 @@ export class HybridReflectionsRuntime {
           storage(3, true),
           storage(4, true),
           sampled(5, "uint"),
-          storage(6, false)
+          storage(6, false),
+          storage(7, true)
         ]
+      });
+      const resolveAttrsG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight resolveAttrs g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          storage(6, false),
+          storage(7, true),
+          sampled(8, "unfilterable-float"),
+          sampled(9, "uint")
+        ]
+      });
+      const makeResolveG1 = (bankCount: 1 | 2 | 3 | 4): GPUBindGroupLayout =>
+        device.createBindGroupLayout({
+          label: `Refl/hitLight resolveAttrs g1 (${bankCount}b)`,
+          entries: [
+            ...Array.from({ length: bankCount }, (_, b) => storage(b, false)),
+            storage(4, false),
+            storage(5, false),
+            storage(6, false)
+          ]
+        });
+      const resolveAttrsG1Layouts: Readonly<Record<1 | 2 | 3 | 4, GPUBindGroupLayout>> = {
+        1: makeResolveG1(1),
+        2: makeResolveG1(2),
+        3: makeResolveG1(3),
+        4: makeResolveG1(4)
+      };
+      const directEvalG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight directEval g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          storage(6, false),
+          storage(7, true),
+          storage(8, true),
+          sampled(9, "uint")
+        ]
+      });
+      const directEvalG1Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight directEval g1",
+        entries: [uniform(0), uniform(1), storage(2, false), storage(3, false)]
+      });
+      const directShadowG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight directShadow g0",
+        entries: [uniform(0), uniform(1), storage(2, false), storage(3, true)]
       });
       const cwbvhG1Layout = device.createBindGroupLayout({
         label: "Refl/traceCwbvh8 g1 inline shadow group",
@@ -532,7 +668,8 @@ export class HybridReflectionsRuntime {
           sampled(8, "float"),
           sampled(9, "unfilterable-float"),
           { binding: 10, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-          sampled(11, "unfilterable-float")
+          sampled(11, "unfilterable-float"),
+          storage(12, false)
         ]
       });
       const shadeG1CacheLayout = device.createBindGroupLayout({
@@ -586,7 +723,9 @@ export class HybridReflectionsRuntime {
           storage(3, false),
           sampled(4, "uint"),
           sampled(5, "uint"),
-          storage(6, false)
+          storage(6, false),
+          sampled(7, "unfilterable-float"),
+          sampled(8, "unfilterable-float")
         ]
       });
       const denoiseG1Layout = device.createBindGroupLayout({
@@ -623,6 +762,11 @@ export class HybridReflectionsRuntime {
         prepareWorldG0Layout,
         cwbvhG0Layout,
         cwbvhG1Layout,
+        resolveAttrsG0Layout,
+        resolveAttrsG1Layouts,
+        directEvalG0Layout,
+        directEvalG1Layout,
+        directShadowG0Layout,
         sdfG0Layout,
         sdfG1Layout,
         shadeG0Layout,
@@ -714,6 +858,33 @@ export class HybridReflectionsRuntime {
             bindGroupLayouts: [this.programs.sdfG0Layout, this.programs.sdfG1Layout]
           });
           break;
+        case "resolveAttrs1":
+        case "resolveAttrs2":
+        case "resolveAttrs3":
+        case "resolveAttrs4": {
+          const bankCount = Number(stage.slice(-1)) as 1 | 2 | 3 | 4;
+          code = reflCwbvhResolveAttrsWgsl(bankCount);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [
+              this.programs.resolveAttrsG0Layout,
+              this.programs.resolveAttrsG1Layouts[bankCount]
+            ]
+          });
+          break;
+        }
+        case "directEval":
+          code = reflCwbvhDirectEvalWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.directEvalG0Layout, this.programs.directEvalG1Layout]
+          });
+          break;
+        case "directShadowOpaque":
+        case "directShadowTrans":
+          code = reflCwbvhDirectShadowWgsl(stage === "directShadowTrans");
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.directShadowG0Layout, this.programs.cwbvhG1Layout]
+          });
+          break;
         case "shadeScreenNone":
         case "shadeScreenAir":
         case "shadeScreenAirFog":
@@ -792,10 +963,13 @@ export class HybridReflectionsRuntime {
         shadeWorldStageFor(profile, false),
         "denoise"
       ];
-      if (this.device.limits.maxStorageBuffersPerShaderStage >= 14) {
+      if (this.device.limits.maxStorageBuffersPerShaderStage >= 15) {
         stages.push(
           "traceCwbvh8",
           "traceSdf",
+          "resolveAttrs1",
+          "directEval",
+          "directShadowOpaque",
           shadeScreenStageFor(profile, true),
           shadeWorldStageFor(profile, true)
         );
@@ -922,6 +1096,7 @@ export class HybridReflectionsRuntime {
 
   private validateInputs(input: HybridReflectionsFrameInput, capacity: SssrCapacity): void {
     const fullTextures: readonly (readonly [GPUTexture, GPUTextureFormat])[] = [
+      ...(input.gbufRt0 ? ([[input.gbufRt0, OPAQUE_DEFERRED_RT0_FORMAT]] as const) : []),
       [input.gbufRt1, OPAQUE_DEFERRED_RT1_FORMAT],
       [input.gbufRt2, OPAQUE_DEFERRED_RT2_FORMAT],
       [input.depth, "depth32float"],
@@ -1043,14 +1218,14 @@ export class HybridReflectionsRuntime {
     if (
       wf.shadowQuery &&
       wf.shadowQuery.shadowInlineReady &&
-      this.device.limits.maxStorageBuffersPerShaderStage >= 14
+      this.device.limits.maxStorageBuffersPerShaderStage >= 15
     ) {
       cwbvhPipe = this.programs.pipelines.traceCwbvh8 ?? null;
       if (!cwbvhPipe) {
         void this.compileStage("traceCwbvh8");
       }
     }
-    const hasSurfaceCache = this.device.limits.maxStorageBuffersPerShaderStage >= 14;
+    const hasSurfaceCache = this.device.limits.maxStorageBuffersPerShaderStage >= 15;
     return { sdfPipe, cwbvhPipe, hasSurfaceCache };
   }
 
@@ -1324,13 +1499,65 @@ export class HybridReflectionsRuntime {
         secondaryBase,
         activeTiles,
         counts,
-        args
+        args,
+        hitLight: null
       };
     } catch (error) {
       for (const resource of [...textures, ...buffers]) {
         this.releaseResource(resource);
       }
       throw error;
+    }
+  }
+
+  private ensureHitLightScratch(set: Workset, materialCapacity: number): HitLightScratch | null {
+    if (set.hitLight !== null) {
+      if (set.hitLight.hitCap <= materialCapacity) {
+        return set.hitLight;
+      }
+      return null;
+    }
+    const hitCap = Math.min(set.capacity.rayQueueCapacity, REFL_HIT_LIGHT_MAX_HITS, materialCapacity);
+    if (hitCap < 1) {
+      return null;
+    }
+    const maxBinding = Math.min(
+      this.device.limits.maxBufferSize,
+      this.device.limits.maxStorageBufferBindingSize
+    );
+    const geoMatBytes = hitCap * REFL_CWBVH_GEO_MAT_BYTES;
+    const hitScratchBytes = Math.max(hitCap * GI_SCENE_HIT_BYTES, hitCap * REFL_CWBVH_SHADED_BYTES);
+    const hitMatsBytes = hitCap * GI_SCENE_MATERIAL_BYTES;
+    if (Math.max(geoMatBytes, hitScratchBytes, hitMatsBytes) > maxBinding) {
+      return null;
+    }
+    const created: GPUBuffer[] = [];
+    try {
+      const alloc = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+        const buf = this.device.createBuffer({ label: `Refl/HitLight ${label}`, size, usage });
+        this.track(buf, "buffer", size);
+        created.push(buf);
+        return buf;
+      };
+      const cwbvhGeoMat = alloc("cwbvh geo/mat 16B", geoMatBytes, GPUBufferUsage.STORAGE);
+      const hitScratch = alloc("GiSceneHit + Shaded 32B", hitScratchBytes, GPUBufferUsage.STORAGE);
+      const hitMats = alloc("GiSceneMaterial 48B", hitMatsBytes, GPUBufferUsage.STORAGE);
+      for (const buf of created) {
+        set.buffers.push(buf);
+        set.gpuBytes += buf.size;
+      }
+      set.hitLight = {
+        hitCap,
+        cwbvhGeoMat,
+        hitScratch,
+        hitMats
+      };
+      return set.hitLight;
+    } catch {
+      for (const buf of created) {
+        this.releaseResource(buf);
+      }
+      return null;
     }
   }
 
@@ -1514,11 +1741,11 @@ export class HybridReflectionsRuntime {
       ]
     });
 
-    const tracePass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceGeometry" });
-    tracePass.setPipeline(traceHizPipe);
-    tracePass.setBindGroup(0, traceHizG0);
-    tracePass.setBindGroup(1, traceHizG1);
-    tracePass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+    const traceHizPass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceHiz" });
+    traceHizPass.setPipeline(traceHizPipe);
+    traceHizPass.setBindGroup(0, traceHizG0);
+    traceHizPass.setBindGroup(1, traceHizG1);
+    traceHizPass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
 
     if ((cwbvhPipe !== null && cwbvhG1 !== null) || sdfPipe !== null) {
       const prepWorldG0 = this.groups.create(this.device, {
@@ -1529,62 +1756,217 @@ export class HybridReflectionsRuntime {
           { binding: 2, resource: { buffer: set.args } }
         ]
       });
-      tracePass.setPipeline(prepareWorldPipe);
-      tracePass.setBindGroup(0, prepWorldG0);
-      tracePass.dispatchWorkgroups(1, 1, 1);
+      traceHizPass.setPipeline(prepareWorldPipe);
+      traceHizPass.setBindGroup(0, prepWorldG0);
+      traceHizPass.dispatchWorkgroups(1, 1, 1);
+    }
+    traceHizPass.end();
 
-      if (cwbvhPipe !== null && cwbvhG1 !== null) {
-        const cwbvhG0 = this.groups.create(this.device, {
-          layout: this.programs.cwbvhG0Layout,
-          entries: [
-            { binding: 0, resource: { buffer: set.uniform } },
-            { binding: 1, resource: { buffer: set.args } },
-            { binding: 2, resource: { buffer: set.surfaces[write] } },
-            { binding: 3, resource: { buffer: set.denoiseAux } },
-            { binding: 4, resource: { buffer: set.rayQueueBuf } },
-            { binding: 5, resource: this.view(input.gbufRt2) },
-            { binding: 6, resource: { buffer: set.secondaryBase } }
-          ]
-        });
-        tracePass.setPipeline(cwbvhPipe);
-        tracePass.setBindGroup(0, cwbvhG0);
-        tracePass.setBindGroup(1, cwbvhG1);
-        tracePass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+    const geoAttrs = wf?.shadowQuery?.geometryAttributeResources ?? null;
+    const bankCount =
+      geoAttrs !== null && geoAttrs.bankCount >= 1 && geoAttrs.bankCount <= 4
+        ? (geoAttrs.bankCount as 1 | 2 | 3 | 4)
+        : null;
+    const resolveAttrsStage: Stage | null = bankCount !== null ? (`resolveAttrs${bankCount}` as Stage) : null;
+    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
+      ? "directShadowTrans"
+      : "directShadowOpaque";
+    let resolveAttrsPipe: GPUComputePipeline | null = null;
+    let directEvalPipe: GPUComputePipeline | null = null;
+    let directShadowPipe: GPUComputePipeline | null = null;
+    if (
+      cwbvhPipe !== null &&
+      cwbvhG1 !== null &&
+      wf !== null &&
+      wf.materials !== null &&
+      wf.materials !== undefined &&
+      geoAttrs !== null &&
+      resolveAttrsStage !== null &&
+      pending.command !== undefined &&
+      this.device.limits.maxStorageBuffersPerShaderStage >= 15
+    ) {
+      resolveAttrsPipe = this.programs.pipelines[resolveAttrsStage] ?? null;
+      directEvalPipe = this.programs.pipelines.directEval ?? null;
+      directShadowPipe = this.programs.pipelines[shadowStage] ?? null;
+      if (!resolveAttrsPipe) {
+        void this.compileStage(resolveAttrsStage);
       }
-
-      if (sdfPipe !== null && wf !== null) {
-        const traceRes = wf.worldSdf.tracingResources;
-        const sdfG0 = this.groups.create(this.device, {
-          layout: this.programs.sdfG0Layout,
-          entries: [
-            { binding: 0, resource: { buffer: traceRes.fineTable } },
-            { binding: 1, resource: { buffer: traceRes.coarseTable } },
-            { binding: 2, resource: traceRes.fineAtlasView },
-            { binding: 3, resource: traceRes.coarseAtlasView },
-            { binding: 4, resource: { buffer: traceRes.window } },
-            { binding: 7, resource: traceRes.linearSampler },
-            { binding: 8, resource: { buffer: traceRes.sdfBlob } }
-          ]
-        });
-        const sdfG1 = this.groups.create(this.device, {
-          layout: this.programs.sdfG1Layout,
-          entries: [
-            { binding: 0, resource: { buffer: set.uniform } },
-            { binding: 1, resource: { buffer: set.args } },
-            { binding: 2, resource: { buffer: set.surfaces[write] } },
-            { binding: 3, resource: { buffer: set.denoiseAux } },
-            { binding: 4, resource: { buffer: set.rayQueueBuf } },
-            { binding: 5, resource: this.view(input.gbufRt2) },
-            { binding: 6, resource: { buffer: set.secondaryBase } }
-          ]
-        });
-        tracePass.setPipeline(sdfPipe);
-        tracePass.setBindGroup(0, sdfG0);
-        tracePass.setBindGroup(1, sdfG1);
-        tracePass.dispatchWorkgroupsIndirect(set.args, REFL_SDF_ARGS_OFFSET);
+      if (!directEvalPipe) {
+        void this.compileStage("directEval");
+      }
+      if (!directShadowPipe) {
+        void this.compileStage(shadowStage);
       }
     }
-    tracePass.end();
+    const vtFeedback =
+      wf?.materials?.virtual && pending.command
+        ? wf.acquireVtQueryFeedback?.(pending.command)
+        : undefined;
+    const canRunHitLight =
+      resolveAttrsPipe !== null &&
+      directEvalPipe !== null &&
+      directShadowPipe !== null &&
+      wf !== null &&
+      wf.materials !== null &&
+      wf.materials !== undefined &&
+      geoAttrs !== null &&
+      bankCount !== null &&
+      pending.command !== undefined &&
+      (!wf.materials.virtual || vtFeedback !== undefined);
+    const hlScratch = canRunHitLight
+      ? this.ensureHitLightScratch(set, wf!.materials!.hitCapacity)
+      : null;
+
+    if (cwbvhPipe !== null && cwbvhG1 !== null) {
+      const cwbvhG0 = this.groups.create(this.device, {
+        layout: this.programs.cwbvhG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: { buffer: set.surfaces[write] } },
+          { binding: 3, resource: { buffer: set.denoiseAux } },
+          { binding: 4, resource: { buffer: set.rayQueueBuf } },
+          { binding: 5, resource: this.view(input.gbufRt2) },
+          { binding: 6, resource: { buffer: set.secondaryBase } },
+          { binding: 7, resource: { buffer: hlScratch ? hlScratch.cwbvhGeoMat : this.dummyCwbvhGeoMat } }
+        ]
+      });
+      const cwbvhPass = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
+      cwbvhPass.setPipeline(cwbvhPipe);
+      cwbvhPass.setBindGroup(0, cwbvhG0);
+      cwbvhPass.setBindGroup(1, cwbvhG1);
+      cwbvhPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+      cwbvhPass.end();
+    }
+
+    // ── Pass Scope 393: Refl/HitLight (Single-Chunk V5 Attr Decode -> GiSceneMaterials -> Fused Pack+DirectEval+Shadow) ──
+    if (hlScratch !== null && canRunHitLight) {
+      const resolveG1Entries: GPUBindGroupEntry[] = [
+        ...geoAttrs!.banks.slice(0, bankCount!).map((buffer, binding) => ({ binding, resource: { buffer } })),
+        { binding: 4, resource: { buffer: geoAttrs!.directories } },
+        { binding: 5, resource: { buffer: geoAttrs!.transforms } },
+        { binding: 6, resource: { buffer: geoAttrs!.sourceSnapshot } }
+      ];
+      const resolveG1 = this.groups.create(this.device, {
+        layout: this.programs.resolveAttrsG1Layouts[bankCount!],
+        entries: resolveG1Entries
+      });
+      const resolveG0 = this.groups.create(this.device, {
+        layout: this.programs.resolveAttrsG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: { buffer: set.surfaces[write] } },
+          { binding: 3, resource: { buffer: set.denoiseAux } },
+          { binding: 4, resource: { buffer: set.rayQueueBuf } },
+          { binding: 5, resource: { buffer: set.secondaryBase } },
+          { binding: 6, resource: { buffer: hlScratch.cwbvhGeoMat } },
+          { binding: 7, resource: { buffer: hlScratch.hitScratch, size: hlScratch.hitCap * GI_SCENE_HIT_BYTES } },
+          { binding: 8, resource: this.view(input.gbufRt1) },
+          { binding: 9, resource: this.view(input.gbufRt2) }
+        ]
+      });
+      const resolvePass = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
+      resolvePass.setPipeline(resolveAttrsPipe!);
+      resolvePass.setBindGroup(0, resolveG0);
+      resolvePass.setBindGroup(1, resolveG1);
+      resolvePass.dispatchWorkgroupsIndirect(set.args, REFL_HITLIGHT_ARGS_OFFSET);
+      resolvePass.end();
+
+      wf!.materials!.encode(
+        pending.command!,
+        hlScratch.hitScratch,
+        hlScratch.hitMats,
+        false,
+        vtFeedback,
+        hlScratch.hitCap,
+        undefined,
+        set.args,
+        REFL_HITLIGHT_ARGS_OFFSET,
+        393,
+        "Refl/HitLight"
+      );
+
+      const directBufSize = hlScratch.hitCap * REFL_CWBVH_SHADED_BYTES;
+      const lightGrid = wf!.lightGrid ?? null;
+      const directEvalG0 = this.groups.create(this.device, {
+        layout: this.programs.directEvalG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: { buffer: set.surfaces[write] } },
+          { binding: 3, resource: { buffer: set.denoiseAux } },
+          { binding: 4, resource: { buffer: set.rayQueueBuf } },
+          { binding: 5, resource: { buffer: set.secondaryBase } },
+          { binding: 6, resource: { buffer: hlScratch.hitMats } },
+          { binding: 7, resource: { buffer: hlScratch.cwbvhGeoMat } },
+          { binding: 8, resource: { buffer: hlScratch.hitScratch, size: directBufSize } },
+          { binding: 9, resource: this.view(input.gbufRt2) }
+        ]
+      });
+      const directEvalG1 = this.groups.create(this.device, {
+        layout: this.programs.directEvalG1Layout,
+        entries: [
+          { binding: 0, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 1, resource: { buffer: lightGrid ? lightGrid.uniform : this.dummyLightGridUniform } },
+          { binding: 2, resource: { buffer: lightGrid ? lightGrid.records : this.dummyLightRecords } },
+          { binding: 3, resource: { buffer: lightGrid ? lightGrid.gridData : this.dummyLightGridData } }
+        ]
+      });
+      const directShadowG0 = this.groups.create(this.device, {
+        layout: this.programs.directShadowG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.args } },
+          { binding: 1, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 2, resource: { buffer: hlScratch.cwbvhGeoMat } },
+          { binding: 3, resource: { buffer: hlScratch.hitScratch, size: directBufSize } }
+        ]
+      });
+      const directPass = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
+      directPass.setPipeline(directEvalPipe!);
+      directPass.setBindGroup(0, directEvalG0);
+      directPass.setBindGroup(1, directEvalG1);
+      directPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+      directPass.setPipeline(directShadowPipe!);
+      directPass.setBindGroup(0, directShadowG0);
+      directPass.setBindGroup(1, cwbvhG1!);
+      directPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+      directPass.end();
+    }
+
+    if (sdfPipe !== null && wf !== null) {
+      const traceRes = wf.worldSdf.tracingResources;
+      const sdfG0 = this.groups.create(this.device, {
+        layout: this.programs.sdfG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: traceRes.fineTable } },
+          { binding: 1, resource: { buffer: traceRes.coarseTable } },
+          { binding: 2, resource: traceRes.fineAtlasView },
+          { binding: 3, resource: traceRes.coarseAtlasView },
+          { binding: 4, resource: { buffer: traceRes.window } },
+          { binding: 7, resource: traceRes.linearSampler },
+          { binding: 8, resource: { buffer: traceRes.sdfBlob } }
+        ]
+      });
+      const sdfG1 = this.groups.create(this.device, {
+        layout: this.programs.sdfG1Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: { buffer: set.surfaces[write] } },
+          { binding: 3, resource: { buffer: set.denoiseAux } },
+          { binding: 4, resource: { buffer: set.rayQueueBuf } },
+          { binding: 5, resource: this.view(input.gbufRt2) },
+          { binding: 6, resource: { buffer: set.secondaryBase } }
+        ]
+      });
+      const sdfPass = beginNativeComputePass(encoder, 391, { label: "Refl/TraceSdf" });
+      sdfPass.setPipeline(sdfPipe);
+      sdfPass.setBindGroup(0, sdfG0);
+      sdfPass.setBindGroup(1, sdfG1);
+      sdfPass.dispatchWorkgroupsIndirect(set.args, REFL_SDF_ARGS_OFFSET);
+      sdfPass.end();
+    }
 
     // ── Pass Scope 3 (Scope 389): Refl/ShadeHits (3A Lean ShadeScreen + 3B Compacted ShadeWorld) ──
     const shadeG0 = this.groups.create(this.device, {
@@ -1601,7 +1983,14 @@ export class HybridReflectionsRuntime {
         { binding: 8, resource: input.prevLit.hdrView },
         { binding: 9, resource: input.prevLit.depthView },
         { binding: 10, resource: this.linearSampler },
-        { binding: 11, resource: this.view(input.gbufRt1) }
+        { binding: 11, resource: this.view(input.gbufRt1) },
+        {
+          binding: 12,
+          resource:
+            hlScratch !== null
+              ? { buffer: hlScratch.hitScratch, size: hlScratch.hitCap * REFL_CWBVH_SHADED_BYTES }
+              : { buffer: this.dummyCwbvhShaded }
+        }
       ]
     });
     const shadeG1 =
@@ -1672,22 +2061,25 @@ export class HybridReflectionsRuntime {
       ]
     });
 
-    const shadePass = beginNativeComputePass(encoder, 389, { label: "Refl/ShadeHits" });
-    shadePass.setPipeline(shadeScreenPipe);
-    shadePass.setBindGroup(0, shadeG0);
-    shadePass.setBindGroup(1, shadeG1);
-    shadePass.setBindGroup(2, shadeG2);
-    shadePass.setBindGroup(3, shadeG3);
-    shadePass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+    const shadeScreenPass = beginNativeComputePass(encoder, 389, { label: "Refl/ShadeScreen" });
+    shadeScreenPass.setPipeline(shadeScreenPipe);
+    shadeScreenPass.setBindGroup(0, shadeG0);
+    shadeScreenPass.setBindGroup(1, shadeG1);
+    shadeScreenPass.setBindGroup(2, shadeG2);
+    shadeScreenPass.setBindGroup(3, shadeG3);
+    shadeScreenPass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+    shadeScreenPass.end();
+
     if ((cwbvhPipe !== null && cwbvhG1 !== null) || sdfPipe !== null) {
-      shadePass.setPipeline(shadeWorldPipe);
-      shadePass.setBindGroup(0, shadeG0);
-      shadePass.setBindGroup(1, shadeG1);
-      shadePass.setBindGroup(2, shadeG2);
-      shadePass.setBindGroup(3, shadeG3);
-      shadePass.dispatchWorkgroupsIndirect(set.args, REFL_WORLD_SHADE_ARGS_OFFSET);
+      const shadeWorldPass = beginNativeComputePass(encoder, 392, { label: "Refl/ShadeWorld" });
+      shadeWorldPass.setPipeline(shadeWorldPipe);
+      shadeWorldPass.setBindGroup(0, shadeG0);
+      shadeWorldPass.setBindGroup(1, shadeG1);
+      shadeWorldPass.setBindGroup(2, shadeG2);
+      shadeWorldPass.setBindGroup(3, shadeG3);
+      shadeWorldPass.dispatchWorkgroupsIndirect(set.args, REFL_WORLD_SHADE_ARGS_OFFSET);
+      shadeWorldPass.end();
     }
-    shadePass.end();
 
     if (input.capture?.mode === "raw") {
       encoder.copyTextureToTexture({ texture: set.raw }, { texture: input.capture.texture }, [
@@ -1706,7 +2098,9 @@ export class HybridReflectionsRuntime {
         { binding: 3, resource: { buffer: set.surfaces[write] } },
         { binding: 4, resource: this.view(input.identity) },
         { binding: 5, resource: this.view(input.previousIdentity) },
-        { binding: 6, resource: { buffer: set.denoiseAux } }
+        { binding: 6, resource: { buffer: set.denoiseAux } },
+        { binding: 7, resource: this.view(input.gbufRt0 ?? this.dummyRt0) },
+        { binding: 8, resource: this.view(input.gbufRt1) }
       ]
     });
     const denoiseG1 = this.groups.create(this.device, {
@@ -2003,6 +2397,12 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummyGiOct);
       this.releaseResource(this.dummyGiProbeGeom);
       this.releaseResource(this.dummyAuthoredEnv);
+      this.releaseResource(this.dummyRt0);
+      this.releaseResource(this.dummyCwbvhGeoMat);
+      this.releaseResource(this.dummyCwbvhShaded);
+      this.releaseResource(this.dummyLightGridUniform);
+      this.releaseResource(this.dummyLightRecords);
+      this.releaseResource(this.dummyLightGridData);
       this.globalsAlive = false;
     };
     void (this.lastFence ?? this.initializationFence).then(releaseGlobals, releaseGlobals);

@@ -209,12 +209,11 @@ export async function runSssrProductionGpuOracle(options = {}) {
       "retired corrected-opaque / reflection-surface pass must not exist"
     );
     check(
-      lastReflPasses.length === 4 &&
-        lastReflPasses[0] === "Refl/ClassifyBinSort" &&
-        lastReflPasses[1] === "Refl/TraceGeometry" &&
-        lastReflPasses[2] === "Refl/ShadeHits" &&
-        lastReflPasses[3] === "Refl/Denoise",
-      `expected 4 decoupled HybridReflections pass scopes, got: ${lastReflPasses.join(", ")}`
+      lastReflPasses[0] === "Refl/ClassifyBinSort" &&
+        lastReflPasses[1] === "Refl/TraceHiz" &&
+        lastReflPasses.includes("Refl/ShadeScreen") &&
+        lastReflPasses[lastReflPasses.length - 1] === "Refl/Denoise",
+      `expected decoupled HybridReflections pass scopes, got: ${lastReflPasses.join(", ")}`
     );
     check(lastHistoryValid === true, "settled reflection frames must use temporal history");
     const reflOn = await readFloorRoiLum();

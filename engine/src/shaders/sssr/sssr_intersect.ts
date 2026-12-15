@@ -3,6 +3,7 @@ import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAb
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import {
   REFL_HIT_KIND,
+  REFL_HIT_LIGHT_MAX_HITS,
   SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../render/reflections/SssrAbi.js";
 import {
@@ -12,6 +13,12 @@ import {
   SSSR_MATH_WGSL,
   SSSR_VNDF_WGSL
 } from "./sssr_common.js";
+import {
+  REFL_CWBVH_SHADED_WGSL,
+  reflCwbvhDirectEvalWgsl,
+  reflCwbvhDirectShadowWgsl,
+  reflCwbvhResolveAttrsWgsl
+} from "./refl_hit_light.js";
 import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "../gi/gi_world_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../gi/gi_surface_cache.js";
 import { giWorldEnvironmentWgsl } from "../gi/gi_world_environment.js";
@@ -21,7 +28,13 @@ import {
   giCwbvh8RefractTraceInlineWgsl
 } from "../gi/gi_cwbvh8.js";
 
-export { SSSR_VNDF_WGSL };
+export {
+  SSSR_VNDF_WGSL,
+  REFL_CWBVH_SHADED_WGSL,
+  reflCwbvhResolveAttrsWgsl,
+  reflCwbvhDirectEvalWgsl,
+  reflCwbvhDirectShadowWgsl
+};
 
 /**
  * Shared ray-queue layout helper inside unified `ray_queue_buf: array<u32>`:
@@ -911,6 +924,11 @@ fn main() {
   let wx = min(w_groups, max_x);
   let wy = select(0u, (w_groups + max(wx, 1u) - 1u) / max(wx, 1u), w_groups != 0u);
   args.world_shade_args = vec4u(wx, wy, select(0u, 1u, w_groups != 0u), world_cnt);
+
+  // Single-chunk exact CWBVH-8 Hit Lighting indirect args (@workgroup_size(32), up to 98,304 hits, 0 empty chunks).
+  let hl_total = min(cwbvh_cnt, ${REFL_HIT_LIGHT_MAX_HITS}u);
+  let hl_g = (hl_total + 31u) / 32u;
+  args.hitlight_args = vec4u(hl_g, select(0u, 1u, hl_g != 0u), select(0u, 1u, hl_g != 0u), hl_total);
 }
 `;
 }
@@ -929,7 +947,7 @@ ${SSSR_VNDF_WGSL}
 ${REFL_OCT8_CODEC_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_QUEUE_LAYOUT_WGSL}
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true)}
+${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12)}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
@@ -938,6 +956,7 @@ ${giCwbvh8RefractTraceInlineWgsl(64, 1, true)}
 @group(0) @binding(4) var<storage, read_write> ray_queue_buf: array<u32>;
 @group(0) @binding(5) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> secondary_base: array<u32>;
+@group(0) @binding(7) var<storage, read_write> refl_cwbvh_geo: array<vec4u>;
 
 @compute @workgroup_size(64)
 fn main(
@@ -1045,13 +1064,29 @@ fn main(
         }
       }
     }
+    if (miss_idx < arrayLength(&refl_cwbvh_geo)) {
+      let packedBary = pack2x16unorm(clamp(hit.baryUV, vec2f(0.0), vec2f(1.0)));
+      refl_cwbvh_geo[miss_idx] = vec4u(
+        hit.dirBase,
+        (hit.leafRow << 7u) | (hit.localPrim & 127u),
+        packedBary,
+        (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u)
+      );
+    }
     ray_queue_buf[out_off] = hit_t_f16 | (oct8_n << 16u);
     ray_queue_buf[out_off + 1u] =
       REFL_HIT_CWBVH8 | (is_dyn << 3u) | (flag_bit4 << 4u) | (payload_u8 << 5u) | (ord19 << 13u);
   } else if (hit.escaped) {
+    if (miss_idx < arrayLength(&refl_cwbvh_geo)) {
+      refl_cwbvh_geo[miss_idx] = vec4u(0u);
+    }
     // Proven full-TLAS sky escape ONLY (truncated/unbuilt queries preserve unresolved prev_w1 fallback!).
     ray_queue_buf[out_off] = pack2x16snorm(deferred_oct_encode(world_dir));
     ray_queue_buf[out_off + 1u] = REFL_HIT_SKY | REFL_WORLD_QUEUED_BIT | (hiz_conf_u8 << 5u);
+  } else {
+    if (miss_idx < arrayLength(&refl_cwbvh_geo)) {
+      refl_cwbvh_geo[miss_idx] = vec4u(0u);
+    }
   }
 }
 `;
@@ -1192,6 +1227,7 @@ ${SSSR_MATH_WGSL}
 ${REFL_OCT8_CODEC_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_QUEUE_LAYOUT_WGSL}
+${REFL_CWBVH_SHADED_WGSL}
 ${hasSurfaceCache ? GI_SURFACE_CACHE_LOOKUP_WGSL : ""}
 ${giWorldEnvironmentWgsl(air)}
 ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
@@ -1213,6 +1249,7 @@ struct ReflGiProbeGeom {
 @group(0) @binding(9) var prev_lit_depth: texture_2d<f32>;
 @group(0) @binding(10) var linear_sampler: sampler;
 @group(0) @binding(11) var gbuf_rt1: texture_2d<f32>;
+@group(0) @binding(12) var<storage, read> refl_cwbvh_shaded: array<ReflCwbvhShaded>;
 
 @group(2) @binding(0) var gi_oct_filtered: texture_2d<f32>;
 @group(2) @binding(1) var<storage, read> gi_probe_geom: array<ReflGiProbeGeom>;
@@ -1842,118 +1879,167 @@ fn main(
       hit_kind == REFL_HIT_CWBVH8
     );
     let hit_world = hit_origin + world_dir * hit_dist;
-    let cone_r = max(hit_dist, 0.05) * chosen_r;
-    let to_cam = cam_world - hit_world;
-    let to_cam_len = length(to_cam);
-    var screen_rad = vec3f(0.0);
-    var screen_w = 0.0;
-    if (frame.state.y != 0u && to_cam_len > 1.0e-4 && dot(hit_n, to_cam / to_cam_len) > 0.04) {
-      let push_steps = select(2u, 1u, hit_kind == REFL_HIT_CWBVH8 || is_fine);
-      for (var ps = 0u; ps < push_steps; ps++) {
-        let cand_p = hit_world - hit_n * (f32(ps) * 0.18);
-        let prev_s = refl_sample_prev_lit(cand_p, cone_r, hit_kind == REFL_HIT_CWBVH8 || is_fine);
-        if (prev_s.a > screen_w) {
-          screen_w = prev_s.a;
-          screen_rad = prev_s.rgb;
-          ${
-            hasSurfaceCache
-              ? `screen_rad += gi_world_sun_spec_delta_at_axis(
-            cand_p,
-            -world_dir,
-            to_cam / to_cam_len,
-            chosen_r,
-            gi_surface_cache_axis(hit_n),
-            !is_fine && hit_kind == REFL_HIT_SDF
-          );`
-              : ""
-          }
-          if (screen_w >= 0.85) {
-            break;
-          }
+    // Exact CWBVH-8 Hit Lighting path (P1): consumes pixel-exact Native Material (textured albedo,
+    // unclamped HDR emissive, 16-bit mapped normal, OpenPBR F0/roughness) + CWBVH-8 shadowed direct sun/local
+    // light from Scope 393 (Refl/HitLight) + lean read-only single-LOD SHaRC indirect radiance D = E_ind / PI.
+    // Bypasses the 20-32 atomic-probe multi-LOD SHaRC storm, voxel albedo blocks, and R3G3B2 dynamic hack.
+    var used_exact_hit = false;
+    if (hit_kind == REFL_HIT_CWBVH8 && w_idx < cwbvh_cnt && w_idx < arrayLength(&refl_cwbvh_shaded)) {
+      let exact = refl_cwbvh_shaded[w_idx];
+      if (exact.mat0 != 0u) {
+        used_exact_hit = true;
+        let e_rt0 = unpack4x8unorm(exact.mat0);
+        let e_albedo = e_rt0.rgb * e_rt0.rgb;
+        let e_emission = deferred_unpack_rgb9e5(exact.mat1);
+        var e_normal = deferred_oct_decode(unpack2x16snorm(exact.mat2));
+        let e_view_dir = -world_dir;
+        if (dot(e_normal, e_view_dir) < 0.0) {
+          e_normal = -e_normal;
         }
-      }
-    }
-    var cache_rad = vec3f(0.0);
-    var cache_ready = false;
-    let dyn_cwbvh = is_dyn && hit_kind == REFL_HIT_CWBVH8;
-    ${
-      hasSurfaceCache
-        ? `if (screen_w < 0.999 && !dyn_cwbvh) {
-      let q_create = select(select(2u, 1u, is_fine || hit_kind == REFL_HIT_CWBVH8), 0u, is_dyn);
-      let sc = gi_world_radiance_cone_ex(hit_world, hit_n, -world_dir, chosen_r, cone_r, q_create);
-      if (sc.ready) {
-        cache_rad = max(sc.Lo, vec3f(0.0));
-        cache_ready = true;
-      }
-    }`
-        : ""
-    }
-    if (dyn_cwbvh) {
-      let dyn_is_emissive = (w1 & 16u) != 0u;
-      let dyn_hi8 = (w1 >> 5u) & 0xffu;
-      var dyn_color = vec3f(0.0);
-      if (!is_secondary) {
-        let p24 = aux_lo | (dyn_hi8 << 16u);
-        let r6 = f32(p24 & 0x3fu);
-        let g6 = f32((p24 >> 6u) & 0x3fu);
-        let b6 = f32((p24 >> 12u) & 0x3fu);
-        if (dyn_is_emissive) {
-          let e5 = (p24 >> 18u) & 0x1fu;
-          dyn_color = vec3f(r6, g6, b6) * exp2(f32(e5) - 21.0);
-        } else {
-          dyn_color = vec3f(r6, g6, b6) * (1.0 / 63.0);
-        }
-      } else if (dyn_is_emissive) {
-        let e5 = ((dyn_hi8 >> 5u) & 7u) + 14u;
-        let sc2 = exp2(f32(e5) - 17.0);
-        dyn_color = vec3f(
-          f32((dyn_hi8 >> 3u) & 3u),
-          f32((dyn_hi8 >> 1u) & 3u),
-          f32((dyn_hi8 & 1u) * 2u)
-        ) * sc2;
-      } else {
-        dyn_color = vec3f(
-          f32(dyn_hi8 & 7u) * (1.0 / 7.0),
-          f32((dyn_hi8 >> 3u) & 7u) * (1.0 / 7.0),
-          f32((dyn_hi8 >> 6u) & 3u) * (1.0 / 3.0)
-        );
-      }
-      var dyn_rad = dyn_color;
-      if (!dyn_is_emissive) {
-        var direct_diff = vec3f(0.0);
-        var ind_diff = vec3f(0.0);
+        let e_spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(exact.mat3), exact.mat3 != 0u);
+        let e_f0 = e_spec4.rgb * e_spec4.rgb;
+        let e_r = max(0.002, e_spec4.a * e_spec4.a);
+        let e_direct = deferred_unpack_rgb9e5(exact.direct9e5);
+
+        let e_ndotv = clamp(dot(e_normal, e_view_dir), 0.001, 1.0);
+        let e_om = 1.0 - e_ndotv;
+        let e_om2 = e_om * e_om;
+        let e_g_schlick = (1.0 - e_r) * (1.0 - e_r) * (e_om2 * e_om2 * e_om);
+        let e_diff_f0 = min(e_f0, vec3f(0.04));
+        let e_fd_env = e_diff_f0 + (vec3f(1.0) - e_diff_f0) * e_g_schlick;
+        let e_f_env = e_f0 + (vec3f(1.0) - e_f0) * e_g_schlick;
+
+        var e_ind_d = vec3f(0.0);
         ${
           hasSurfaceCache
             ? `{
-          let sunIrr = gi_surface_cache_world.sunIrradiance.xyz;
-          let ndotl = max(dot(hit_n, gi_surface_cache_world.sunDirection.xyz), 0.0);
-          if (ndotl > 0.01 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
-            let sv = gi_surface_cache_sample_sun_visibility_readonly(hit_world, gi_surface_cache_axis(hit_n));
-            direct_diff = sunIrr * (ndotl * sv * (1.0 / 3.14159265));
-          }
-          let ind_q = gi_world_irradiance(hit_world, hit_n);
+          let ind_q = gi_world_indirect_radiance_readonly(hit_world, e_normal, chosen_r < 0.14, !is_dyn);
           if (ind_q.ready) {
-            ind_diff = max(ind_q.diffuse, vec3f(0.0));
+            e_ind_d = max(ind_q.diffuse, vec3f(0.0));
           }
         }`
             : ""
         }
-        dyn_rad = dyn_color * (direct_diff + ind_diff);
+        // White-Furnace identity: ind_q.diffuse is D = E_ind / PI; (albedo*(1 - fd_env) + f_env)*D == L0 for all m, r, ndotv.
+        let e_ind_lo = (e_albedo * (vec3f(1.0) - e_fd_env) + e_f_env) * e_ind_d;
+        rad709 = max(e_emission + e_direct + e_ind_lo, vec3f(0.0));
+        conf = 1.0;
       }
-      rad709 = select(dyn_rad, mix(dyn_rad, screen_rad, screen_w), screen_w > 0.0);
-      conf = 1.0;
-    } else if (cache_ready && screen_w > 0.0) {
-      rad709 = mix(cache_rad, screen_rad, screen_w);
-      conf = 1.0;
-    } else if (screen_w > 0.0) {
-      rad709 = screen_rad;
-      conf = 1.0;
-    } else if (cache_ready) {
-      rad709 = cache_rad;
-      conf = 1.0;
-    } else if (is_dyn) {
-      rad709 = vec3f(0.0);
-      conf = 1.0;
+    }
+    if (!used_exact_hit) {
+      let cone_r = max(hit_dist, 0.05) * chosen_r;
+      let to_cam = cam_world - hit_world;
+      let to_cam_len = length(to_cam);
+      var screen_rad = vec3f(0.0);
+      var screen_w = 0.0;
+      if (frame.state.y != 0u && to_cam_len > 1.0e-4 && dot(hit_n, to_cam / to_cam_len) > 0.04) {
+        let push_steps = select(2u, 1u, hit_kind == REFL_HIT_CWBVH8 || is_fine);
+        for (var ps = 0u; ps < push_steps; ps++) {
+          let cand_p = hit_world - hit_n * (f32(ps) * 0.18);
+          let prev_s = refl_sample_prev_lit(cand_p, cone_r, hit_kind == REFL_HIT_CWBVH8 || is_fine);
+          if (prev_s.a > screen_w) {
+            screen_w = prev_s.a;
+            screen_rad = prev_s.rgb;
+            ${
+              hasSurfaceCache
+                ? `screen_rad += gi_world_sun_spec_delta_at_axis(
+              cand_p,
+              -world_dir,
+              to_cam / to_cam_len,
+              chosen_r,
+              gi_surface_cache_axis(hit_n),
+              !is_fine && hit_kind == REFL_HIT_SDF
+            );`
+                : ""
+            }
+            if (screen_w >= 0.85) {
+              break;
+            }
+          }
+        }
+      }
+      var cache_rad = vec3f(0.0);
+      var cache_ready = false;
+      let dyn_cwbvh = is_dyn && hit_kind == REFL_HIT_CWBVH8;
+      ${
+        hasSurfaceCache
+          ? `if (screen_w < 0.999 && !dyn_cwbvh) {
+        let q_create = select(select(2u, 1u, is_fine || hit_kind == REFL_HIT_CWBVH8), 0u, is_dyn);
+        let sc = gi_world_radiance_cone_ex(hit_world, hit_n, -world_dir, chosen_r, cone_r, q_create);
+        if (sc.ready) {
+          cache_rad = max(sc.Lo, vec3f(0.0));
+          cache_ready = true;
+        }
+      }`
+          : ""
+      }
+      if (dyn_cwbvh) {
+        let dyn_is_emissive = (w1 & 16u) != 0u;
+        let dyn_hi8 = (w1 >> 5u) & 0xffu;
+        var dyn_color = vec3f(0.0);
+        if (!is_secondary) {
+          let p24 = aux_lo | (dyn_hi8 << 16u);
+          let r6 = f32(p24 & 0x3fu);
+          let g6 = f32((p24 >> 6u) & 0x3fu);
+          let b6 = f32((p24 >> 12u) & 0x3fu);
+          if (dyn_is_emissive) {
+            let e5 = (p24 >> 18u) & 0x1fu;
+            dyn_color = vec3f(r6, g6, b6) * exp2(f32(e5) - 21.0);
+          } else {
+            dyn_color = vec3f(r6, g6, b6) * (1.0 / 63.0);
+          }
+        } else if (dyn_is_emissive) {
+          let e5 = ((dyn_hi8 >> 5u) & 7u) + 14u;
+          let sc2 = exp2(f32(e5) - 17.0);
+          dyn_color = vec3f(
+            f32((dyn_hi8 >> 3u) & 3u),
+            f32((dyn_hi8 >> 1u) & 3u),
+            f32((dyn_hi8 & 1u) * 2u)
+          ) * sc2;
+        } else {
+          dyn_color = vec3f(
+            f32(dyn_hi8 & 7u) * (1.0 / 7.0),
+            f32((dyn_hi8 >> 3u) & 7u) * (1.0 / 7.0),
+            f32((dyn_hi8 >> 6u) & 3u) * (1.0 / 3.0)
+          );
+        }
+        var dyn_rad = dyn_color;
+        if (!dyn_is_emissive) {
+          var direct_diff = vec3f(0.0);
+          var ind_diff = vec3f(0.0);
+          ${
+            hasSurfaceCache
+              ? `{
+            let sunIrr = gi_surface_cache_world.sunIrradiance.xyz;
+            let ndotl = max(dot(hit_n, gi_surface_cache_world.sunDirection.xyz), 0.0);
+            if (ndotl > 0.01 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
+              let sv = gi_surface_cache_sample_sun_visibility_readonly(hit_world, gi_surface_cache_axis(hit_n));
+              direct_diff = sunIrr * (ndotl * sv * (1.0 / 3.14159265));
+            }
+            let ind_q = gi_world_irradiance(hit_world, hit_n);
+            if (ind_q.ready) {
+              ind_diff = max(ind_q.diffuse, vec3f(0.0));
+            }
+          }`
+              : ""
+          }
+          dyn_rad = dyn_color * (direct_diff + ind_diff);
+        }
+        rad709 = select(dyn_rad, mix(dyn_rad, screen_rad, screen_w), screen_w > 0.0);
+        conf = 1.0;
+      } else if (cache_ready && screen_w > 0.0) {
+        rad709 = mix(cache_rad, screen_rad, screen_w);
+        conf = 1.0;
+      } else if (screen_w > 0.0) {
+        rad709 = screen_rad;
+        conf = 1.0;
+      } else if (cache_ready) {
+        rad709 = cache_rad;
+        conf = 1.0;
+      } else if (is_dyn) {
+        rad709 = vec3f(0.0);
+        conf = 1.0;
+      }
     }
     if (conf > 0.0) {
       let hit_clip = frame.view_projection * vec4f(hit_world, 1.0);

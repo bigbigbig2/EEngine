@@ -263,12 +263,11 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     // ── Gate 1: 4-Scope Decoupled HybridReflectionsRuntime + Static-Camera Moving Reflected Object (R9) ──
     await tick(10);
     check(
-      lastReflPasses.length === 4 &&
-        lastReflPasses[0] === "Refl/ClassifyBinSort" &&
-        lastReflPasses[1] === "Refl/TraceGeometry" &&
-        lastReflPasses[2] === "Refl/ShadeHits" &&
-        lastReflPasses[3] === "Refl/Denoise",
-      `expected 4 decoupled scopes, got: ${lastReflPasses.join(", ")}`
+      lastReflPasses[0] === "Refl/ClassifyBinSort" &&
+        lastReflPasses[1] === "Refl/TraceHiz" &&
+        lastReflPasses.includes("Refl/ShadeScreen") &&
+        lastReflPasses[lastReflPasses.length - 1] === "Refl/Denoise",
+      `expected decoupled HybridReflections scopes, got: ${lastReflPasses.join(", ")}`
     );
     const hdrSettledLeft = await readRgba16f(device, latestHdrTex);
     const leftPeak = roiMeanRgb709(hdrSettledLeft, 0.22, 0.42, 0.68, 0.90);
@@ -479,8 +478,15 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
           `counts=[${cntInfo}], aux=[${auxInfo}], sc=[${scDiag}], meta=${JSON.stringify({ ...lastReflMeta, countsBuf: undefined, auxBuf: undefined })})`
       );
     }
+    check(
+      lastReflPasses.includes("Refl/TraceCwbvh8") &&
+        lastReflPasses.includes("Refl/HitLight") &&
+        lastReflPasses.includes("Refl/ShadeWorld"),
+      `expected active world CWBVH-8 + HitLight + ShadeWorld scopes once GI worldReady, got: ${lastReflPasses.join(", ")}`
+    );
     results.push({
       gate: "convex-chrome-sphere-offscreen-cwbvh8",
+      passes: lastReflPasses,
       sphereCenterRgb: sphereCenter.map((v) => +v.toFixed(3))
     });
 

@@ -445,7 +445,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   {
     id: 184,
     owner: "HybridReflectionsRuntime",
-    name: "HybridReflectionsRuntime/Refl/TraceGeometry",
+    name: "HybridReflectionsRuntime/Refl/TraceHiz",
     domain: "gpu",
     role: "production",
   },
@@ -790,5 +790,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 386, owner: "SolidGlassRefractionPass", name: "Transparency/SolidGlassRefract", domain: "gpu", role: "production" },
   { id: 387, owner: "Transparency", name: "Transparency/RefractiveFrontGbuf", domain: "gpu", role: "production" },
   { id: 388, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ClassifyBinSort", domain: "gpu", role: "production" },
-  { id: 389, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ShadeHits", domain: "gpu", role: "production" },
+  { id: 389, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ShadeScreen", domain: "gpu", role: "production" },
+  { id: 390, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/TraceCwbvh8", domain: "gpu", role: "production" },
+  { id: 391, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/TraceSdf", domain: "gpu", role: "production" },
+  { id: 392, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ShadeWorld", domain: "gpu", role: "production" },
+  { id: 393, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/HitLight", domain: "gpu", role: "production" },
 ];

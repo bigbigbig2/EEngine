@@ -241,6 +241,10 @@ async function collectCoreShaders() {
   await safeAdd("refl_bin_scatter", "reflections", () => sssrInt.reflBinScatterWgsl());
   await safeAdd("refl_trace_hiz_geom", "reflections", () => sssrInt.reflTraceHizGeomWgsl());
   await safeAdd("refl_trace_world_cwbvh8", "reflections", () => sssrInt.reflTraceWorldCwbvh8Wgsl());
+  await safeAdd("refl_cwbvh_resolve_attrs", "reflections", () => sssrInt.reflCwbvhResolveAttrsWgsl(1));
+  await safeAdd("refl_cwbvh_direct_eval", "reflections", () => sssrInt.reflCwbvhDirectEvalWgsl());
+  await safeAdd("refl_cwbvh_direct_shadow", "reflections", () => sssrInt.reflCwbvhDirectShadowWgsl(false));
+  await safeAdd("refl_cwbvh_direct_shadow_trans", "reflections", () => sssrInt.reflCwbvhDirectShadowWgsl(true));
   await safeAdd("refl_trace_world_sdf", "reflections", () => sssrInt.reflTraceWorldSdfWgsl());
   await safeAdd("refl_shade_screen", "reflections", () => sssrInt.reflShadeScreenWgsl(true, true, true));
   await safeAdd("refl_shade_screen_air", "reflections", () => sssrInt.reflShadeScreenWgsl(true, false, true));

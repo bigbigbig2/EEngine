@@ -1357,24 +1357,12 @@ fn gi_surface_cache_eval_slot_directional(
   let fdEnv = diffF0 + (vec3f(1.0) - diffF0) * gSchlick;
   let fEnv = material.f0 + (vec3f(1.0) - material.f0) * gSchlick;
 
-  // Invert sub-voxel diffuse-firefly emissive compression (knee 1.5 -> asymptote 3.5) for direct specular
-  // reflections only (capped at 18.0 excess so area signs like [6,6,6] recover 100% while diffInd is untouched).
-  var reflEmission = material.emission;
-  let emLum = dot(reflEmission, vec3f(0.2126, 0.7152, 0.0722));
-  let emPeak = max(reflEmission.r, max(reflEmission.g, reflEmission.b));
-  let emEnergy = max(emLum, emPeak * 0.65);
-  if emEnergy > 1.501 {
-    let d = min(emEnergy - 1.5, 1.80);
-    let restored = 1.5 + (2.0 * d) / max(2.0 - d, 0.20);
-    reflEmission *= restored / emEnergy;
-  }
-
   let sunIrr = gi_surface_cache_world.sunIrradiance.xyz * (sun.x * ndotl);
   let loDiff = (material.albedo * ((1.0 - fdEnv) / GI_SURFACE_CACHE_PI)) * (sunIrr + localIrr.xyz + indirect.xyz);
   let locSpecScale = (1.0 + 0.85 * gloss * smoothstep(0.08, 0.55, ndotv)) * (1.0 / GI_SURFACE_CACHE_PI);
   let loIndSpec = fEnv * (indirect.xyz * (1.0 / GI_SURFACE_CACHE_PI) + localIrr.xyz * locSpecScale);
   let sunSpec = gi_surface_cache_eval_slot_sun_spec(slot, normal, viewDir, coneRoughness);
-  return max(reflEmission + loDiff + loIndSpec + sunSpec, vec3f(0.0));
+  return max(material.emission + loDiff + loIndSpec + sunSpec, vec3f(0.0));
 }
 
 /** M4 (§7.3 A, 2026-12-11): C1 Hermite-smoothed tangent-plane 2x2 directional SurfaceCache sample at lod with:
@@ -1864,6 +1852,209 @@ fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
     }
   }
   if sampled.w < 0.25 {
+    return result;
+  }
+  result.diffuse = sampled.xyz * (1.0 / GI_SURFACE_CACHE_PI);
+  result.coverage = sampled.w;
+  result.ready = true;
+  return result;
+}
+
+/**
+ * Plane-checked, integer-slice straddle-safe single-LOD indirect radiance (D = E_ind / PI) for exact
+ * CWBVH-8 Hit Lighting:
+ *   - Core 2x2 C1-Hermite bilinear coplanar cells weighted by sample convergence so newborn 1-ray cells
+ *     never stamp noise dots;
+ *   - On LOD 0 (s = 0.125 m), expands pre-albedo E_ind across 8 Gaussian-weighted outer coplanar cells
+ *     (0.625 m span, ~12 independent cells = ~200-400 bounce rays, strict dot >= 0.88 && planeD <= 0.35*s)
+ *     so ceilings/walls lit by small sunlit patches are silky-smooth while high-frequency albedo/emission/direct
+ *     remain 100% pixel-exact from CWBVH-8 + GiSceneMaterials;
+ *   - Relaxed bevel fallback on the SAME signed axis prevents black 90-deg SDF corner creases without
+ *     thin-wall leakage;
+ *   - Zero steady-state atomics (life >= 240), lazy keep-alive touch when life < 240, and miss-only birth
+ *     (sampled.w < 0.25) so off-screen walls reflected only in mirrors warm up immediately and never evict.
+ */
+fn gi_world_indirect_radiance_at_lod_checked(
+  p: vec3f,
+  n: vec3f,
+  axis: u32,
+  lod: u32,
+  minDot: f32,
+  planeFrac: f32,
+  expandRing: bool,
+  allowKeepAlive: bool
+) -> vec4f {
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let nAxis = axis >> 1u;
+  let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
+  let n0 = i32(floor(posN));
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let planeTol = planeFrac * s;
+
+  let uF = select(posCell.x, posCell.y, nAxis == 0u) - 0.5;
+  let vF = select(posCell.z, posCell.y, nAxis == 2u) - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let lu = uF - f32(u0);
+  let lv = vF - f32(v0);
+  let fu = lu * lu * (3.0 - 2.0 * lu);
+  let fv = lv * lv * (3.0 - 2.0 * lv);
+
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  var coreW = 0.0;
+  var keptAlive = false;
+  for (var corner = 0u; corner < 4u; corner++) {
+    let du = i32(corner & 1u);
+    let dv = i32(corner >> 1u);
+    let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+    if bw <= 1.0e-4 {
+      continue;
+    }
+    var cornerHit = false;
+    for (var ns = 0u; ns < 2u; ns++) {
+      let cn = select(n0, nAlt, ns == 1u);
+      let cand = gi_surface_cache_find_ready_readonly_cell(
+        gi_surface_cache_compose_cell(nAxis, cn, u0 + du, v0 + dv),
+        axis,
+        lod
+      );
+      if cand >= 0 {
+        let uSlot = u32(cand);
+        let geom = gi_surface_cache_read_geometry(uSlot);
+        let d = abs(dot(geom.position - p, n));
+        if dot(geom.normal, n) >= minDot && d <= planeTol {
+          if allowKeepAlive && !keptAlive {
+            let lifeWord = atomicLoad(&gi_surface_cache_life[uSlot]);
+            if (lifeWord & 0xffffu) < 240u {
+              atomicOr(&gi_surface_cache_life[uSlot], GI_SURFACE_CACHE_QUERIED_BIT);
+            }
+            keptAlive = true;
+          }
+          let ind = gi_surface_cache_read_indirect(uSlot);
+          if ind.w >= 0.5 {
+            // Weight mature converged cells (~12+ rays) 33:1 over 1-ray newborn straddle cells so exact
+            // integer-boundary walls (x = -6.0, y = 5.0, z = -5.0) never mottle when one slice is fresher.
+            let convW = max(saturate(ind.w * 0.08), 0.03);
+            let nw = bw * convW * max(1.0 - d / (planeTol + 0.02 * s), 0.1);
+            acc += max(ind.xyz, vec3f(0.0)) * nw;
+            wSum += nw;
+            cornerHit = true;
+          }
+        }
+      }
+    }
+    if cornerHit {
+      coreW += bw;
+    }
+  }
+  if expandRing && wSum > 1.0e-4 {
+    let px = uF + 0.5;
+    let py = vF + 0.5;
+    let uc = i32(floor(px));
+    let vc = i32(floor(py));
+    let ringTol = 0.35 * s;
+    // 4 cardinal coplanar taps with straddle-safe {n0, nAlt} fallback (skips nAlt when n0 already has a
+    // converged cell), averaging 8 independent cells (~160-240 bounce rays) with zero integer-plane mottling.
+    for (var r = 0u; r < 4u; r++) {
+      let rdx = select(0, select(-2, 2, r == 1u), r < 2u);
+      let rdy = select(select(-2, 2, r == 3u), 0, r < 2u);
+      let cu = uc + rdx;
+      let cv = vc + rdy;
+      var bestInd = vec4f(0.0);
+      for (var ns = 0u; ns < 2u; ns++) {
+        let cn = select(n0, nAlt, ns == 1u);
+        let rSlot = gi_surface_cache_find_ready_readonly_cell(
+          gi_surface_cache_compose_cell(nAxis, cn, cu, cv),
+          axis,
+          lod
+        );
+        if rSlot >= 0 {
+          let rGeom = gi_surface_cache_read_geometry(u32(rSlot));
+          if dot(rGeom.normal, n) >= 0.88 && abs(dot(rGeom.position - p, n)) <= ringTol {
+            let rInd = gi_surface_cache_read_indirect(u32(rSlot));
+            if rInd.w > bestInd.w {
+              bestInd = rInd;
+            }
+            if bestInd.w >= 6.0 {
+              break;
+            }
+          }
+        }
+      }
+      if bestInd.w >= 0.5 {
+        let dx = (f32(cu) + 0.5) - px;
+        let dy = (f32(cv) + 0.5) - py;
+        let gw = exp(-(dx * dx + dy * dy) * 0.18);
+        let convW = max(saturate(bestInd.w * 0.08), 0.03);
+        let rw = gw * convW;
+        acc += max(bestInd.xyz, vec3f(0.0)) * rw;
+        wSum += rw;
+      }
+    }
+  }
+  if wSum > 1.0e-4 {
+    return vec4f(acc / wSum, clamp(coreW, 0.0, 1.0));
+  }
+  return vec4f(0.0);
+}
+
+fn gi_world_indirect_radiance_readonly(p: vec3f, n: vec3f, allowRing: bool, allowBirth: bool) -> GiWorldIrradianceResult {
+  var result: GiWorldIrradianceResult;
+  result.diffuse = vec3f(0.0);
+  result.coverage = 0.0;
+  result.ready = false;
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  var sampled = vec4f(0.0);
+  // Single textual call site cuts compiled ISA 4x (fits L1 I-Cache & prevents VGPR inflation).
+  for (var qPass = 0u; qPass < 4u; qPass++) {
+    var qLod = lod;
+    var qDot = 0.75;
+    var qPlane = 0.48;
+    var qRing = false;
+    var qKeep = false;
+    if qPass == 0u {
+      qRing = allowRing && lod == 0u;
+      qKeep = allowBirth;
+    } else if qPass == 1u {
+      if sampled.w >= 0.25 || lod >= 4u {
+        continue;
+      }
+      qLod = lod + 1u;
+      qDot = 0.72;
+      qPlane = 0.55;
+    } else if qPass == 2u {
+      if sampled.w >= 0.25 || lod == 0u {
+        continue;
+      }
+      qLod = lod - 1u;
+      qDot = 0.72;
+      qPlane = 0.55;
+    } else {
+      if sampled.w >= 0.15 {
+        break;
+      }
+      // Same-axis beveled corner fallback: SDF rounds 90-deg room corners by ~0.08 m; same signed axis
+      // prevents thin-wall bleed while eliminating black corner creases.
+      qDot = 0.45;
+      qPlane = 0.90;
+    }
+    let res = gi_world_indirect_radiance_at_lod_checked(p, n, axis, qLod, qDot, qPlane, qRing, qKeep);
+    if res.w > sampled.w {
+      sampled = res;
+    }
+  }
+  if allowBirth && sampled.w < 0.05 {
+    let loc = gi_surface_cache_lookup_or_create(p, n, false);
+    if loc.found {
+      atomicOr(&gi_surface_cache_life[loc.slot], GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT);
+    }
+  }
+  if sampled.w < 1.0e-4 {
     return result;
   }
   result.diffuse = sampled.xyz * (1.0 / GI_SURFACE_CACHE_PI);
@@ -2682,17 +2873,10 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
           atomicOr(&gi_surface_cache_life[cellIndex], GI_SURFACE_CACHE_EXACT_BIT);
         }
       }
-      // UE5 Lumen sub-voxel emissive energy clamp using max(lum, peak*0.65) so pure blue/green/red
-      // 2 cm fairy bulbs cannot bypass Rec.709 luminance weighting and turn 25 cm voxels into neon lamps.
-      var cellEmission = max(material.emission.rgb, vec3f(0.0));
-      let emLum = dot(cellEmission, vec3f(0.2126, 0.7152, 0.0722));
-      let emPeak = max(cellEmission.r, max(cellEmission.g, cellEmission.b));
-      let emEnergy = max(emLum, emPeak * 0.65);
-      if emEnergy > 1.5 {
-        let excess = emEnergy - 1.5;
-        let compressed = 1.5 + 2.0 * (excess / (excess + 2.0));
-        cellEmission *= compressed / emEnergy;
-      }
+      // Preserve true linear HDR emission (bounded only to safe f16 range <= 65000) so area light boxes
+      // and emissive panels (radiance 4..24+) contribute unbiased multi-bounce diffuse GI instead of being
+      // crushed to an artificial 3.5 asymptote.
+      var cellEmission = clamp(max(material.emission.rgb, vec3f(0.0)), vec3f(0.0), vec3f(65000.0));
       var cellAlbedo = material.diffuse.rgb;
       var cellSpecWord = bitcast<u32>(material.normal.w);
       if (

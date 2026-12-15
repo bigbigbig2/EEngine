@@ -38,6 +38,8 @@ ${TEMPORAL_SEED_CODEC_WGSL}
 @group(0) @binding(4) var work_identity: texture_2d<u32>;
 @group(0) @binding(5) var previous_identity: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> refl_denoise_aux: array<vec2u>;
+@group(0) @binding(7) var gbuf_rt0: texture_2d<f32>;
+@group(0) @binding(8) var gbuf_rt1: texture_2d<f32>;
 
 @group(1) @binding(0) var raw: texture_2d<f32>;
 @group(1) @binding(1) var history_signal: texture_2d<f32>;
@@ -574,9 +576,32 @@ fn main(
         reason = 1u;
       }
 
-      // Stage 4: R9 Continuous Reflection Dominance w_dom(r, d_eff) & R4 Variance Reactivity for TSR v2.
+      // Stage 4: R9 Continuous Energy-Dominant Reflection Weight w_dom(r, d_eff, F(N.V), albedo) & R4 Reactivity.
+      // Smooth bright dielectrics (F0=0.04, diffuse albedo=0.5 -> ~92% diffuse) must NOT hijack TSR's composite
+      // motion vector with virtual velocity; chrome/metals (diffuse=0 -> 100% specular) and grazing dark glass
+      // keep full R9 virtual-image tracking.
+      let rt0_dim = vec2i(textureDimensions(gbuf_rt0, 0));
+      let rt1_dim = vec2i(textureDimensions(gbuf_rt1, 0));
+      let rt0_px = clamp(full_pixel, vec2i(0), max(rt0_dim - vec2i(1), vec2i(0)));
+      let rt1_px = clamp(full_pixel, vec2i(0), max(rt1_dim - vec2i(1), vec2i(0)));
+      let rt0_s = textureLoad(gbuf_rt0, rt0_px, 0).rgb;
+      let rt1_s = textureLoad(gbuf_rt1, rt1_px, 0).rgb;
+      let surf_albedo = rt0_s * rt0_s;
+      let surf_f0 = rt1_s * rt1_s;
+      let luma_diff = dot(surf_albedo, vec3f(0.2126, 0.7152, 0.0722));
+      let nv_dom = clamp(dot(curr_normal, view_dir_w), 0.0, 1.0);
+      let om_dom = 1.0 - nv_dom;
+      let om_dom2 = om_dom * om_dom;
+      let schlick_dom = om_dom2 * om_dom2 * om_dom;
+      let f_base_dom = surf_f0 + (vec3f(1.0) - surf_f0) * schlick_dom;
+      let f_coat_dom = vec3f(0.04) + vec3f(0.96) * schlick_dom;
+      let f_eff_dom = select(f_base_dom, f_coat_dom + (vec3f(1.0) - f_coat_dom) * f_base_dom, curr_lobe == 1u);
+      let spec_refl = dot(f_eff_dom, vec3f(0.2126, 0.7152, 0.0722));
+      let diff_refl = luma_diff * max(1.0 - spec_refl, 0.0);
+      let spec_energy_share = spec_refl / max(spec_refl + diff_refl, 1.0e-4);
       let r_ratio = curr_r / 0.14;
-      let w_dom = confidence / (1.0 + (r_ratio * r_ratio) * (1.0 + d_s / max(abs(d_eff), 0.05)));
+      let geom_dom = confidence / (1.0 + (r_ratio * r_ratio) * (1.0 + d_s / max(abs(d_eff), 0.05)));
+      let w_dom = geom_dom * spec_energy_share;
       let r4_reactive = clamp(
         sqrt(out_variance) * 2.0 + smoothstep(0.5, 4.0, v_virt_px) * w_dom * 0.65,
         0.0,

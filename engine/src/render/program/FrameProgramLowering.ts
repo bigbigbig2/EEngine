@@ -1966,6 +1966,7 @@ function compileSceneGraph(
               allowCoat: request.reflectionProfile === "base-coat",
               width: frame.view.width,
               height: frame.view.height,
+              gbufRt0: mrt.rt0,
               gbufRt1: mrt.rt1,
               gbufRt2: mrt.rt2,
               gbufClosurePool: mrt.closurePoolBuffer,

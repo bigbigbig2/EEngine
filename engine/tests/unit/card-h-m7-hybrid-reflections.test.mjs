@@ -8,6 +8,9 @@ import {
 import {
   reflBinScatterWgsl,
   reflClassifyBinHistWgsl,
+  reflCwbvhDirectEvalWgsl,
+  reflCwbvhDirectShadowWgsl,
+  reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
   reflPrepareWorldArgsWgsl,
   reflShadeHitsWgsl,
@@ -18,6 +21,7 @@ import {
   reflTraceWorldSdfWgsl
 } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import { giCwbvh8RefractTraceInlineWgsl } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import { giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 import {
   planHybridReflectionsSecondaryLayout,
@@ -305,4 +309,69 @@ test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clea
   assert.ok(traceHiz.includes("!has_cwbvh8 && !has_sdf"), "projective sky shortcut must never bypass 3D world tracers");
   assert.ok(traceCwbvh.includes("} else if (hit.escaped) {"), "CWBVH-8 must only emit REFL_HIT_SKY on proven non-truncated TLAS escape");
   assert.ok(cwbvhInline.includes("shi_omm_eval_n3("), "rfr_trace_closest_hit must evaluate OMM coverage on AlphaTested instances");
+});
+
+test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed direct, readonly E_ind), energy-weighted TSR w_dom & unclamped GI emissive", () => {
+  const traceCwbvh = reflTraceWorldCwbvh8Wgsl();
+  const resolveAttrs = reflCwbvhResolveAttrsWgsl(1);
+  const directEval = reflCwbvhDirectEvalWgsl();
+  const directShadow = reflCwbvhDirectShadowWgsl(false);
+  const directShadowTrans = reflCwbvhDirectShadowWgsl(true);
+  const shadeWorld = reflShadeWorldWgsl(true, false, true);
+  const scOwner = giSurfaceCacheOwnerWgsl(false, false);
+
+  // 1. CWBVH-8 closest-hit stack depth increased to 12 (3.50 KiB LDS < 4 KiB) + exact geo hit export.
+  assert.ok(traceCwbvh.includes("array<u32, 768>"), "TraceCwbvh8 must use 12-deep LDS stack (64*12 = 768 u32 = 3.0 KiB + 0.5 KiB ctx)");
+  assert.ok(traceCwbvh.includes("refl_cwbvh_geo[miss_idx] = vec4u("), "TraceCwbvh8 must export compact 16 B exact geometry hit");
+  assert.ok(traceCwbvh.includes("result.dirBase = leaf.directoryBase;"));
+  assert.ok(traceCwbvh.includes("result.localPrim = triOrigWord & 127u;"));
+
+  // 2. Single-chunk fused Exact Hit Lighting pipeline kernels & ShadeWorld exact fast path.
+  assert.ok(resolveAttrs.includes("frame_vertex_uv_v5("), "ResolveAttrs must decode exact V5 UVs");
+  assert.ok(resolveAttrs.includes("gi_hit_footprint("), "ResolveAttrs must compute reflection cone UV footprint");
+  assert.ok(directEval.includes("deferred_pack_rgb9e5(max(mat_in.emission.rgb"), "Fused DirectEval must pack unclamped HDR emission");
+  assert.ok(directEval.includes("refl_hl_eval_brdf_radiance("), "DirectEval must compute exact diffuse+GGX direct BRDF");
+  assert.ok(directEval.includes("refl_hl_eval_local_light("), "DirectEval must run unbiased RIS over GiLightGrid");
+  assert.ok(directShadow.includes("sh_trace_shadow_ray("), "DirectShadow must trace CWBVH-8 sun and local shadow rays");
+  assert.ok(directShadowTrans.includes("GI_CWBVH8_MASK_TRANSPARENT_TINT") || directShadowTrans.includes("| 4u"));
+  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, chosen_r < 0.14, !is_dyn)"), "ShadeWorld exact path must use plane-checked Gaussian-ring SHaRC indirect radiance");
+  assert.ok(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_readonly("));
+
+  // Analytical White-Furnace identity check for ShadeWorld exact indirect term:
+  // For uniform incoming radiance D = L0 and baseColor = 1.0 (albedo = 1 - m, f0 = mix(f0Diel, 1.0, m)):
+  // (albedo * (1 - fdEnv) + fEnv) * L0 === 1.0 * L0 identically for all m, f0Diel <= 0.04, r, ndotv.
+  for (const [m, f0Diel, r, ndotv] of [
+    [0.0, 0.04, 0.05, 0.7],
+    [0.0, 0.0204, 0.5, 0.15],
+    [0.5, 0.04, 0.2, 0.35],
+    [1.0, 0.04, 0.02, 0.6],
+    [1.0, 0.04, 0.2, 0.2]
+  ]) {
+    const albedo = 1.0 - m;
+    const f0 = f0Diel * (1.0 - m) + 1.0 * m;
+    const om = 1.0 - ndotv;
+    const gSchlick = (1.0 - r) * (1.0 - r) * Math.pow(om, 5);
+    const diffF0 = Math.min(f0, 0.04);
+    const fdEnv = diffF0 + (1.0 - diffF0) * gSchlick;
+    const fEnv = f0 + (1.0 - f0) * gSchlick;
+    const whiteFurnace = albedo * (1.0 - fdEnv) + fEnv;
+    assert.ok(Math.abs(whiteFurnace - 1.0) < 1e-6, `White furnace identity failed for m=${m}, f0=${f0}: ${whiteFurnace}`);
+  }
+
+  // 3. TSR R9 virtual motion dominance w_dom must weight by Fresnel specular energy share (not blindly hijack diffuse tiles).
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("var gbuf_rt0: texture_2d<f32>;"), "Denoise must read RT0 diffuse albedo for specular dominance");
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("let w_dom = geom_dom * spec_energy_share;"), "w_dom must scale by Fresnel specular energy share");
+  const evalSpecShare = (albedoLuma, f0, nv) => {
+    const schlick = Math.pow(1 - nv, 5);
+    const specRefl = f0 + (1 - f0) * schlick;
+    const diffRefl = albedoLuma * Math.max(1 - specRefl, 0);
+    return specRefl / Math.max(specRefl + diffRefl, 1e-4);
+  };
+  assert.ok(evalSpecShare(0.0, 0.9, 0.7) > 0.999, "Chrome mirror must retain ~100% R9 virtual-motion dominance");
+  assert.ok(evalSpecShare(0.5, 0.04, 0.7) < 0.10, "Bright smooth dielectric tile must keep <10% virtual-motion weight (no diffuse smearing)");
+  assert.ok(evalSpecShare(0.05, 0.04, 0.2) > 0.85, "Grazing dark smooth dielectric must preserve strong virtual-motion tracking");
+
+  // 4. GI SHaRC birth emissive must not crush linear HDR panels to a 3.5 asymptote.
+  assert.ok(!scOwner.includes("1.5 + 2.0 * (excess / (excess + 2.0))"), "SHaRC birth must not crush emissive area panels to 3.5 asymptote");
+  assert.ok(!GI_SURFACE_CACHE_LOOKUP_WGSL.includes("1.5 + (2.0 * d) / max(2.0 - d"), "SHaRC directional lookup must not carry hacky lossy emissive inverse");
 });

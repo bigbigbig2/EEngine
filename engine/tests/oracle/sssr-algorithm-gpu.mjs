@@ -459,11 +459,11 @@ export async function runSssrAlgorithmGpuOracle(device) {
       runtime.commit(done);
       await done;
 
-      check(passLabels.length === 4, `expected strictly 4 decoupled compute passes, got ${passLabels.length}: ${passLabels.join(", ")}`);
+      check(passLabels.length === 4, `expected strictly 4 base compute passes without world fallback, got ${passLabels.length}: ${passLabels.join(", ")}`);
       check(
         passLabels[0] === "Refl/ClassifyBinSort" &&
-          passLabels[1] === "Refl/TraceGeometry" &&
-          passLabels[2] === "Refl/ShadeHits" &&
+          passLabels[1] === "Refl/TraceHiz" &&
+          passLabels[2] === "Refl/ShadeScreen" &&
           passLabels[3] === "Refl/Denoise",
         `unexpected pass labels: ${passLabels.join(", ")}`
       );

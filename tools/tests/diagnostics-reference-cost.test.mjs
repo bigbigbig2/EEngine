@@ -132,7 +132,21 @@ test("cost models: SSSR Trace and Denoise get different floors; the fused screen
   assert.notEqual(trace.gflops, denoise.gflops);
   assert.ok(trace.tAluMs > denoise.tAluMs, "trace (360 flop/px) costs more ALU than denoise (140)");
   const fused = floor("GI/screen probes fused");
-  const parts = ["GI/screen march", "GI/screen world resolve", "GI/screen probe placement", "GI/screen hit resolve", "GI/screen project", "GI/screen cache store", "GI/screen filter near", "GI/screen filter far", "GI/screen reconstruct", "GI/screen temporal", "GI/screen denoise near", "GI/screen denoise far", "GI/screen probe reproject"].map(floor);
+  const parts = [
+    "GI/screen probe placement",
+    "GI/screen march",
+    "GI/screen miss sort",
+    "GI/screen world resolve",
+    "GI/screen hit resolve",
+    "GI/screen oct temporal",
+    "GI/screen oct spatial & SH",
+    "GI/screen probe SH spatial s1",
+    "GI/screen probe env SH spatial",
+    "GI/screen probe SH spatial s2",
+    "GI/screen probe SH spatial s4",
+    "GI/screen probe SH spatial s8",
+    "GI/screen edge stabilize"
+  ].map(floor);
   assert.equal(parts.length, 13);
   assert.ok(fused.modeled && parts.every((p) => p.modeled));
   const sumMiB = parts.reduce((a, s) => a + s.dramMiB, 0);
@@ -150,16 +164,23 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
   assert.deepEqual(dup, []);
   const byId = Object.fromEntries(NATIVE_SCOPE_CATALOG.map((s) => [s.id, s.name]));
-  assert.equal(byId[184], "HybridReflectionsRuntime/Refl/TraceGeometry");
+  assert.equal(byId[184], "HybridReflectionsRuntime/Refl/TraceHiz");
   assert.equal(byId[185], "HybridReflectionsRuntime/Refl/Denoise");
   assert.equal(byId[388], "HybridReflectionsRuntime/Refl/ClassifyBinSort");
-  assert.equal(byId[389], "HybridReflectionsRuntime/Refl/ShadeHits");
+  assert.equal(byId[389], "HybridReflectionsRuntime/Refl/ShadeScreen");
+  assert.equal(byId[390], "HybridReflectionsRuntime/Refl/TraceCwbvh8");
+  assert.equal(byId[391], "HybridReflectionsRuntime/Refl/TraceSdf");
+  assert.equal(byId[392], "HybridReflectionsRuntime/Refl/ShadeWorld");
+  assert.equal(byId[393], "HybridReflectionsRuntime/Refl/HitLight");
   assert.equal(byId[241], "GI/screen probes fused");
   assert.equal(byId[260], "Cloud/temporal resolve", "was a duplicate of retired 290 Cloud/reconstruction");
   const refl = readFileSync(resolve(ROOT, "engine/src/render/reflections/HybridReflectionsRuntime.ts"), "utf8");
   assert.match(refl, /beginNativeComputePass\(encoder, 388, \{ label: "Refl\/ClassifyBinSort" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/TraceGeometry" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 389, \{ label: "Refl\/ShadeHits" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/TraceHiz" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 390, \{ label: "Refl\/TraceCwbvh8" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 393, \{ label: "Refl\/HitLight" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 389, \{ label: "Refl\/ShadeScreen" \}\)/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 392, \{ label: "Refl\/ShadeWorld" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
 });
 

@@ -53,6 +53,7 @@ export class GiSceneMaterials extends GiGpuOwner {
   readonly routeCounts: readonly [number, number];
   readonly unresolvedSlots: ReadonlyMap<number, GiUnresolvedMaterialSlot>;
   get hasCoverage(): boolean { return this.passes[1].length !== 0; }
+  get hitCapacity(): number { return this.capacity; }
 
   private constructor(
     device: GPUDevice,
@@ -294,7 +295,7 @@ export class GiSceneMaterials extends GiGpuOwner {
 
   encode(command: GPUCommandContext, hits: GPUBuffer, output: GPUBuffer, coverage: boolean, feedback?: GPUBuffer,
     count = hits.size / GI_SCENE_HIT_BYTES, timestampWrites?: GPUComputePassTimestampWrites,
-    indirectDispatch?: GPUBuffer, indirectOffset = 0): void {
+    indirectDispatch?: GPUBuffer, indirectOffset = 0, scopeId = 324, labelPrefix = "GI"): void {
     this.observe(command);
     const phase = Number(coverage) as 0 | 1;
     if (count === 0) {
@@ -320,10 +321,10 @@ export class GiSceneMaterials extends GiGpuOwner {
     });
     const classify =
       timestampWrites === undefined
-        ? command.beginComputePass({ label: "GI classify hit routes" }, 324)
+        ? command.beginComputePass({ label: `${labelPrefix} classify hit routes` }, scopeId)
         : this.passes[phase].length === 0
-          ? command.gpu_encoder.beginComputePass({ label: "GI classify hit routes", timestampWrites })
-          : command.gpu_encoder.beginComputePass({ label: "GI classify hit routes" });
+          ? command.gpu_encoder.beginComputePass({ label: `${labelPrefix} classify hit routes`, timestampWrites })
+          : command.gpu_encoder.beginComputePass({ label: `${labelPrefix} classify hit routes` });
     classify.setPipeline(this.classify);
     classify.setBindGroup(0, classifyGroup);
     if (indirectDispatch !== undefined) {
@@ -357,8 +358,8 @@ export class GiSceneMaterials extends GiGpuOwner {
     classify.end();
 
     const evaluate = timestampWrites === undefined
-      ? command.beginComputePass({ label: "GI native hit evaluation" }, 324)
-      : command.gpu_encoder.beginComputePass({ label: "GI native hit evaluation", timestampWrites });
+      ? command.beginComputePass({ label: `${labelPrefix} native hit evaluation` }, scopeId)
+      : command.gpu_encoder.beginComputePass({ label: `${labelPrefix} native hit evaluation`, timestampWrites });
     for (const [index, route] of this.passes[phase].entries()) {
       evaluate.setPipeline(route.pipeline);
       evaluate.setBindGroup(0, this.device.createBindGroup({ layout: route.pipeline.getBindGroupLayout(0), entries:

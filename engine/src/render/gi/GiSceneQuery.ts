@@ -1067,6 +1067,27 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.triangleCache !== null && this.triangleOrig !== null;
   }
 
+  /** Exposes resident V5 geometry banks, cluster directories, transforms, and source instances for post-hit attribute decode. */
+  get geometryAttributeResources(): {
+    readonly banks: readonly GPUBuffer[];
+    readonly bankCount: number;
+    readonly directories: GPUBuffer;
+    readonly transforms: GPUBuffer;
+    readonly sourceSnapshot: GPUBuffer;
+  } | null {
+    const firstLease = this.leases[0];
+    if (firstLease === undefined || firstLease.banks.length === 0) {
+      return null;
+    }
+    return {
+      banks: firstLease.banks,
+      bankCount: firstLease.banks.length,
+      directories: this.directories,
+      transforms: this.source.records,
+      sourceSnapshot: this.source.sourceSnapshot
+    };
+  }
+
   private shadowOmmWords: GPUBuffer | null = null;
   private shadowOpticsBuffer: GPUBuffer | null = null;
   private shadowHasTransparentCasters = false;
