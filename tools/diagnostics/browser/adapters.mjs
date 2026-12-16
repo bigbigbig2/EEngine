@@ -250,9 +250,11 @@ export const provingGroundAdapter = makeHookAdapter("proving-ground", "provingGr
 
 export const lightingParityAdapter = makeHookAdapter("lighting-parity", "parityLab", "/modules/lighting-parity/index.html");
 export const m0CalibrationAdapter = makeHookAdapter("m0-calibration", "m0CalibrationLab", "/modules/range-m0-calibration/index.html");
+export const surfaceVtAdapter = makeHookAdapter("range-surface-vt", "surfaceVtLab", "/modules/range-surface-vt/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
   "proving-ground": provingGroundAdapter,
   "lighting-parity": lightingParityAdapter,
-  "m0-calibration": m0CalibrationAdapter
+  "m0-calibration": m0CalibrationAdapter,
+  "range-surface-vt": surfaceVtAdapter
 };

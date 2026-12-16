@@ -66,12 +66,27 @@ scope.onmessage = (event: MessageEvent<Message>) => {
   }
 };
 
+const MAX_PENDING_OPFS_WRITE_BYTES = 32 * 1024 * 1024;
+const textEncoder = new TextEncoder();
+
 async function fetchOrCached(message: ReadMessage | StageMessage, signal: AbortSignal): Promise<ArrayBuffer> {
+  if (signal.aborted) {
+    throw new DOMException("Range read cancelled", "AbortError");
+  }
   const start = BigInt(message.start);
   const cached = cache?.accepts(message.url) ? await cache.get(message.url, start, message.bytes) : undefined;
+  if (signal.aborted) {
+    throw new DOMException("Range read cancelled", "AbortError");
+  }
   const buffer = cached ?? (await fetchRange(message.url, message.init, start, message.bytes, signal));
-  if (!cached && cache?.accepts(message.url)) {
-    await cache.put(message.url, start, new Uint8Array(buffer));
+  if (signal.aborted) {
+    throw new DOMException("Range read cancelled", "AbortError");
+  }
+  if (!cached && cache?.accepts(message.url) && cache.canEnqueueWrite(buffer.byteLength)) {
+    // Copy before returning so read()'s postMessage([buffer]) transfer never detaches the
+    // background OPFS write payload, and keep OPFS persistence completely off the fetch critical path.
+    const cacheCopy = new Uint8Array(buffer.slice(0));
+    void cache.put(message.url, start, cacheCopy);
   }
   return buffer;
 }
@@ -197,7 +212,10 @@ class RangeCache {
   readonly #match: string | undefined;
   readonly #directory: Promise<FileSystemDirectoryHandle>;
   readonly #index = new Map<string, { bytes: number; used: number }>();
+  readonly #inFlightWrites = new Set<string>();
   #bytes = 0;
+  #pendingWriteBytes = 0;
+  #isLoaded = false;
   #loaded: Promise<void>;
   #stats = { hits: 0, hitBytes: 0, writes: 0, bytes: 0, evictions: 0, errors: 0 };
   #reportTimer: ReturnType<typeof setTimeout> | undefined;
@@ -209,19 +227,38 @@ class RangeCache {
       .getDirectory()
       .then((root) => root.getDirectoryHandle("eengine-range-cache-v1", { create: true }))
       .then((root) => root.getDirectoryHandle(`w${index}`, { create: true }));
-    this.#loaded = this.#load().catch(() => {
-      this.#stats.errors++;
-    });
+    this.#loaded = this.#load()
+      .catch(() => {
+        this.#stats.errors++;
+      })
+      .finally(() => {
+        this.#isLoaded = true;
+      });
   }
 
   accepts(url: string): boolean {
     return this.#match === undefined || url.includes(this.#match);
   }
 
+  canEnqueueWrite(byteLength: number): boolean {
+    return (
+      this.#budget > 0 &&
+      byteLength > 0 &&
+      byteLength <= this.#budget &&
+      this.#pendingWriteBytes + byteLength <= MAX_PENDING_OPFS_WRITE_BYTES
+    );
+  }
+
   async get(url: string, start: bigint, bytes: number): Promise<ArrayBuffer | undefined> {
+    // Non-blocking cold path: never stall initial HTTP range fetches behind full OPFS directory scan.
+    if (!this.#isLoaded) {
+      return undefined;
+    }
     const key = `${url}|${start}|${bytes}`;
     const name = cacheName(key, bytes);
-    await this.#loaded;
+    if (this.#inFlightWrites.has(name)) {
+      return undefined;
+    }
     const entry = this.#index.get(name);
     if (!entry) {
       return undefined;
@@ -230,7 +267,7 @@ class RangeCache {
       const directory = await this.#directory;
       const file = await (await directory.getFileHandle(name)).getFile();
       const all = new Uint8Array(await file.arrayBuffer());
-      const keyBytes = new TextEncoder().encode(key);
+      const keyBytes = textEncoder.encode(key);
       const header = 4 + keyBytes.length;
       const view = new DataView(all.buffer);
       if (
@@ -257,33 +294,48 @@ class RangeCache {
     }
     const key = `${url}|${start}|${payload.length}`;
     const name = cacheName(key, payload.length);
-    await this.#loaded;
-    if (this.#index.has(name)) {
+    if (this.#inFlightWrites.has(name)) {
       return;
     }
+    this.#inFlightWrites.add(name);
+    this.#pendingWriteBytes += payload.byteLength;
     try {
+      await this.#loaded;
+      if (this.#index.has(name)) {
+        return;
+      }
       const directory = await this.#directory;
       const handle = await directory.getFileHandle(name, { create: true });
-      const access = await handle.createSyncAccessHandle();
+      const keyBytes = textEncoder.encode(key);
+      const header = new Uint8Array(4 + keyBytes.length);
+      new DataView(header.buffer).setUint32(0, keyBytes.length, true);
+      header.set(keyBytes, 4);
       try {
-        const keyBytes = new TextEncoder().encode(key);
-        const header = new Uint8Array(4 + keyBytes.length);
-        new DataView(header.buffer).setUint32(0, keyBytes.length, true);
-        header.set(keyBytes, 4);
-        access.truncate(0);
-        access.write(header, { at: 0 });
-        access.write(payload, { at: header.length });
-        access.flush();
-      } finally {
-        access.close();
+        const access = await handle.createSyncAccessHandle();
+        try {
+          access.truncate(0);
+          access.write(header, { at: 0 });
+          access.write(payload, { at: header.length });
+          access.flush();
+        } finally {
+          access.close();
+        }
+      } catch (writeError) {
+        // Remove any partially written file so subsequent reads never observe truncated OPFS state.
+        await directory.removeEntry(name).catch(() => {});
+        throw writeError;
       }
-      const total = 4 + new TextEncoder().encode(key).length + payload.length;
+      const total = header.length + payload.length;
       this.#index.set(name, { bytes: total, used: performance.now() });
       this.#bytes += total;
       this.#stats.writes++;
       await this.#evict(directory);
     } catch {
       this.#stats.errors++;
+    } finally {
+      this.#inFlightWrites.delete(name);
+      this.#pendingWriteBytes = Math.max(0, this.#pendingWriteBytes - payload.byteLength);
+      this.reportSoon();
     }
   }
 

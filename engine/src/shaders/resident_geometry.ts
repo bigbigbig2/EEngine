@@ -36,6 +36,22 @@ fn resident_triangle(cluster: HotRasterCluster, primitive: u32) -> vec3u {
   return vec3u(w & 255u, (w >> 8u) & 255u, (w >> 16u) & 255u);
 }
 
+/** M1: recovers original pre-provoking vertex order (a, b, c) via 2-bit rotation packed in bits 24..25 (0 B extra). */
+fn resident_triangle_unrotated(cluster: HotRasterCluster, primitive: u32) -> vec3u {
+  let w = resident_bank_word(hot_raster_bank(cluster), cluster.tri_word + primitive);
+  let i0 = w & 255u;
+  let i1 = (w >> 8u) & 255u;
+  let i2 = (w >> 16u) & 255u;
+  let rot = (w >> 24u) & 3u;
+  if (rot == 1u) {
+    return vec3u(i2, i0, i1);
+  }
+  if (rot == 2u) {
+    return vec3u(i1, i2, i0);
+  }
+  return vec3u(i0, i1, i2);
+}
+
 /** Card G.4d: reads packed 8-bit secondary slots (s1, s2) for primitive (s0 === primitive). */
 fn resident_provoking_secondary(cluster: HotRasterCluster, primitive: u32) -> vec2u {
   let tri_count = hot_raster_triangle_count(cluster);

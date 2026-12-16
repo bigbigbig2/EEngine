@@ -161,7 +161,8 @@ test("Card E Pillar 4: W5 0%-drift snow, water IOR=1.333, 0.002 quadratic roughn
   assert.match(LIGHTING_BRDF_MATH_WGSL, /fn openpbr_coat_tir_ratio\(/);
   assert.match(ENVIRONMENT_BRDF_WGSL, /fn environment_coat_tir_ratio\(/);
 
-  // 5. Secondary GiHitMaterial extracts ior / specularWeight / specularColor and uses OpenPBR relative IOR
+  // 5. Secondary GiHitMaterial extracts ior / specularWeight / specularColor / coatIor matching primary NativeSurface
+  //    (Cycles Principled v2 closure.h:364 & glTF KHR_materials_clearcoat preserve base dielectric IOR under clearcoat).
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.5, 0.2, 0.1]));
   graph.output("roughness", graph.constant(0.1));
@@ -170,7 +171,8 @@ test("Card E Pillar 4: W5 0%-drift snow, water IOR=1.333, 0.002 quadratic roughn
   graph.output("coatRoughness", graph.constant(0.05));
   const compiled = compileAppearanceGraph(graph.build());
   const hitWgsl = giHitMaterialWgsl(lowerNativeMaterial(compiled), false);
-  assert.ok(hitWgsl.includes("let etaS = mix(ior, ior * (1.0 / 1.5), coat);"));
-  assert.ok(hitWgsl.includes("pack4x8unorm(vec4f(sqrt(f0Eff), sqrt(rEff)))"));
+  assert.ok(hitWgsl.includes("let f0Diel = (ior - 1.0) / (ior + 1.0);"));
+  assert.ok(hitWgsl.includes("pack4x8unorm(vec4f(sqrt(f0Base), sqrt(roughness)))"));
+  assert.ok(hitWgsl.includes("clamp((coatIor - 1.0) * (1.0 / 1.5), 0.0, 1.0)"));
   assert.equal(typeof giResolveHitMaterialBindings, "function");
 });

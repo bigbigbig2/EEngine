@@ -84,8 +84,13 @@ function hasPositiveRadiance(light: Light): boolean {
 
 function effectiveFarDistance(light: PointLight | SpotLight): number {
   const raw = light.distance;
-  if (!Number.isFinite(raw) || raw <= 0) {
+  if (!Number.isFinite(raw) || raw < 0) {
     return 0;
+  }
+  // glTF 2.0 / LightDatabase convention: distance === 0 means physically unbounded inverse-square range.
+  // Derive a bounded Reverse-Z shadow far plane from intensity (irradiance < 0.002 W/m^2, capped at 250 m).
+  if (raw === 0) {
+    return Math.min(250.0, Math.max(24.0, Math.sqrt(Math.max(light.intensity, 1.0) / 0.002)));
   }
   // SpotLight default distance is ~3.4e38; cap shadow far plane to a sane physical range
   // so Reverse-Z depth precision stays high while preserving explicit scene ranges.

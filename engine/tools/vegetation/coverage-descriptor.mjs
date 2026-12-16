@@ -31,6 +31,7 @@ export {
   decodeTexel,
   sampleBilinear,
   encodeEcov,
+  decodeEcov,
   evaluateCoverage
 } from "../../.test-dist/material/AlphaCoverage.js";
 import { encodeEcov, evaluateCoverage } from "../../.test-dist/material/AlphaCoverage.js";

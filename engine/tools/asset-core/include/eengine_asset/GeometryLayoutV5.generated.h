@@ -42,4 +42,5 @@ inline constexpr unsigned meshletFlags_blend = 4u;
 inline constexpr unsigned meshletFlags_twoSided = 8u;
 inline constexpr unsigned meshletFlags_castsShadow = 16u;
 inline constexpr unsigned meshletFlags_widePosition = 32u;
+inline constexpr unsigned meshletFlags_provoking8Bit = 64u;
 }

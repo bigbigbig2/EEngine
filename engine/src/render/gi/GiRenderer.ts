@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { packInstanceSwOmmTable, type SparseOpacityMicromapN3 } from "../../geometry/SparseOpacityMicromap.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
@@ -1072,10 +1073,79 @@ export class GiRenderer {
     });
   }
 
+  private ordinalOmmBuffer: GPUBuffer | null = null;
+  private ordinalOmmSource: ReadonlyMap<number, SparseOpacityMicromapN3> | null = null;
+  private ordinalOmmSerial = -1;
+
   /** Exposes the active `Merged-CWBVH-8` scene query to Card H2 shadow consumers (`SunShadowPass`, `MegaLights`, `SharedShadowVolume`). */
   get activeShadowQuery(): import("./GiSceneQuery.js").GiSceneQuery | null {
     const q = this.lease?.generation?.query ?? null;
     return q !== null && q.shadowInlineReady ? q : null;
+  }
+
+  /**
+   * Synchronizes per-instance N=3 SW-OMM & transparent shadow optics onto the active `GiSceneQuery`.
+   * Remaps `GpuScene` physical instance slots (`swOmmBySlot`) into compacted `GiSceneLease` ordinal
+   * space (`0..source.count - 1`) so multi-scene / multi-asset MASK material sharing never collides.
+   */
+  syncShadowResources(options: {
+    readonly swOmmBySlot?: ReadonlyMap<number, SparseOpacityMicromapN3> | null;
+    readonly fallbackOmmWords?: GPUBuffer | null;
+    readonly optics?: GPUBuffer | null;
+    readonly hasTransparentCasters?: boolean;
+  }): void {
+    const generation = this.lease?.generation ?? null;
+    const query = generation?.query ?? null;
+    if (query === null || !query.shadowInlineReady) {
+      return;
+    }
+    const swOmmBySlot = options.swOmmBySlot ?? null;
+    if (swOmmBySlot !== null && swOmmBySlot.size > 0) {
+      if (this.ordinalOmmSource !== swOmmBySlot || this.ordinalOmmSerial !== generation!.serial) {
+        const prev = this.ordinalOmmBuffer;
+        this.ordinalOmmBuffer = null;
+        this.ordinalOmmSource = swOmmBySlot;
+        this.ordinalOmmSerial = generation!.serial;
+        if (prev !== null) {
+          this.retireAfterNextSubmit(() => {
+            prev.destroy();
+          });
+        }
+        const ordinalOmms = new Map<number, SparseOpacityMicromapN3>();
+        const physSlots = generation!.source.physicalSlots;
+        for (let ord = 0; ord < physSlots.length; ord++) {
+          const omm = swOmmBySlot.get(physSlots[ord]!);
+          if (omm !== undefined && omm.packedWords.length > 0) {
+            ordinalOmms.set(ord, omm);
+          }
+        }
+        const packed = packInstanceSwOmmTable(ordinalOmms);
+        if (packed !== null) {
+          const buf = this.graphics.device.createBuffer({
+            label: "GiRenderer/SW-OMM N=3 ordinal table",
+            size: Math.max(16, packed.byteLength),
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            mappedAtCreation: true,
+          });
+          new Uint32Array(buf.getMappedRange()).set(packed);
+          buf.unmap();
+          this.ordinalOmmBuffer = buf;
+        }
+      }
+    } else if (this.ordinalOmmBuffer !== null) {
+      const prev = this.ordinalOmmBuffer;
+      this.ordinalOmmBuffer = null;
+      this.ordinalOmmSource = null;
+      this.ordinalOmmSerial = -1;
+      this.retireAfterNextSubmit(() => {
+        prev.destroy();
+      });
+    }
+    query.setShadowResources({
+      ommWords: this.ordinalOmmBuffer ?? options.fallbackOmmWords ?? null,
+      optics: options.optics ?? null,
+      hasTransparentCasters: options.hasTransparentCasters === true,
+    });
   }
 
   /** Resolves once View and world resources are released after `fence`. */
@@ -1091,7 +1161,8 @@ export class GiRenderer {
     for (const view of [...this.views.keys()]) this.retireView(view);
     const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
       surfaceCache = this.surfaceCache,
-      screenProbes = this.screenProbes, lightGrid = this.lightGrid;
+      screenProbes = this.screenProbes, lightGrid = this.lightGrid,
+      ordinalOmm = this.ordinalOmmBuffer;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
@@ -1099,6 +1170,9 @@ export class GiRenderer {
     this.surfaceCache = null;
     this.screenProbes = null;
     this.lightGrid = null;
+    this.ordinalOmmBuffer = null;
+    this.ordinalOmmSource = null;
+    this.ordinalOmmSerial = -1;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -1117,6 +1191,7 @@ export class GiRenderer {
       await worldSdf?.retire();
       await surfaceCache?.retire();
       lightGrid?.destroy();
+      ordinalOmm?.destroy();
       this.neutralSh0.destroy();
       this.neutralSh1.destroy();
       this.neutralMeta.destroy();

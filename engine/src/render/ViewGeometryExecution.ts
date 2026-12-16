@@ -23,6 +23,7 @@ import {
   SPARSE_CLOSURE_POOL_META_BYTES,
   TILE_CLOSURE_PRE_ALLOC_WGSL
 } from "../gpu/SparseTileClosurePoolAbi.js";
+import { captureAmortizationOff } from "../devtools/CaptureOverrides.js";
 import { nativeExecutionDispatch } from "./surface/NativeExecutionBins.js";
 import type { DeferredGbufSet } from "./surface/NativeSurface.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
@@ -997,6 +998,7 @@ export class ViewGeometryExecution {
   readonly #swParamWords = new Uint32Array(8);
   readonly #rasterViewportWord = new Uint32Array(1);
   readonly #rasterPayloadWords = new Uint32Array(4);
+  readonly #rasterPayloadFloats = new Float32Array(this.#rasterPayloadWords.buffer);
   readonly #mrtParamWords = new Uint32Array(4);
   readonly #mrtParamFloats = new Float32Array(this.#mrtParamWords.buffer);
   readonly #vtFeedbackParamWords = new Uint32Array(8);
@@ -2664,7 +2666,7 @@ export class ViewGeometryExecution {
     this.#cullWords[7] = slotCapacity;
     this.#cullFloats[8] = windPad;
     this.#cullFloats[9] =
-      !patchMode && !shadowMode && this.role === "opaque" && frame.hierarchyView.kind === "perspective"
+      (!patchMode && !shadowMode && this.role === "opaque" && frame.hierarchyView.kind === "perspective") || shadowMode
         ? Math.max(0, frame.minInstancePixels ?? 0)
         : 0;
     this.#cullFloats[10] = impostorActive ? frame.impostorSwitchPixels! : 0;
@@ -2759,7 +2761,7 @@ export class ViewGeometryExecution {
       encoder.copyBufferToBuffer(this.camera, 240, this.#rasterView, 128, 12);
       this.#rasterViewportWord[0] = packedViewport;
       device.queue.writeBuffer(this.#rasterView, 140, this.#rasterViewportWord);
-      this.#rasterPayloadWords[0] = 0;
+      this.#rasterPayloadFloats[0] = frame.scheme2b?.mipBias ?? 0;
       this.#rasterPayloadWords[1] = 0;
       this.#rasterPayloadWords[2] = frame.coverageFrameIndex ?? 0;
       this.#rasterPayloadWords[3] = Number(frame.coverageTemporal ?? false);
@@ -2767,7 +2769,12 @@ export class ViewGeometryExecution {
       this.#mrtParamFloats[0] = frame.scheme2b?.mipBias ?? 0;
       this.#mrtParamWords[1] = (frame.scheme2b?.frameIndex ?? 0) >>> 0;
       this.#mrtParamWords[2] = (frame.scheme2b?.lightingMode ?? 0) >>> 0;
-      this.#mrtParamWords[3] = frame.scheme2b?.temporalActive ? 1 : 0;
+      this.#mrtParamWords[3] =
+        (Number(!!frame.scheme2b?.temporalActive) |
+          (Number(captureAmortizationOff("revert.m1-openpbr-closure")) << 2) |
+          (Number(captureAmortizationOff("revert.m1-spec-aa")) << 3) |
+          (Number(captureAmortizationOff("revert.m1-khr-specular")) << 4)) >>>
+        0;
       device.queue.writeBuffer(this.#rasterView, 160, this.#mrtParamWords);
       if (this.#vtFeedbackRoutes.length > 0) {
         const fbW = Math.max(1, Math.ceil(vpW / 8));

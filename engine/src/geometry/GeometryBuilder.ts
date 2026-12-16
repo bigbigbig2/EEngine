@@ -483,7 +483,9 @@ export class GeometryBuilder {
       v *= w;
       A *= w;
       b *= w;
-      const x = tangentHandedness(nx, ny, nz, v, A, b, l, h, g);
+      // glTF 2.0 sec 3.9.3 / MikkTSpace: WebGPU/glTF textures are top-down (+v down) while OpenGL normal maps
+      // encode +Y up, so bitangent aligns with -dP/dv (matching authored MikkTSpace tangents and Blender Cycles).
+      const x = tangentHandedness(nx, ny, nz, v, A, b, -l, -h, -g);
       const y = vi << 2;
       tanOut[y] = v;
       tanOut[y + 1] = A;

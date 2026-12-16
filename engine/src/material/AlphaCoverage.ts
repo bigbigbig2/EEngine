@@ -208,6 +208,55 @@ export function encodeEcov(input: {
   return bytes;
 }
 
+export function decodeEcov(bytes: Uint8Array): {
+  readonly width: number;
+  readonly height: number;
+  readonly uvSet: number;
+  readonly wrapU: number;
+  readonly wrapV: number;
+  readonly cutoff: number;
+  readonly affine: AlphaCoverageAffine;
+  readonly texels: Uint8Array;
+} {
+  if (bytes.byteLength < ECOV_HEADER_BYTES) {
+    throw new RangeError("ECOV buffer shorter than header");
+  }
+  for (let i = 0; i < 8; ++i) {
+    if (bytes[i] !== ECOV_MAGIC.charCodeAt(i)) {
+      throw new Error("Invalid ECOV magic header");
+    }
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(8, true);
+  const height = view.getUint32(12, true);
+  const uvSet = view.getUint32(16, true);
+  const wrapU = view.getUint32(20, true);
+  const wrapV = view.getUint32(24, true);
+  const cutoff = view.getFloat32(28, true);
+  const affine: AlphaCoverageAffine = [
+    view.getFloat32(32, true),
+    view.getFloat32(36, true),
+    view.getFloat32(40, true),
+    view.getFloat32(44, true),
+    view.getFloat32(48, true),
+    view.getFloat32(52, true)
+  ];
+  const expected = width * height;
+  if (bytes.byteLength < ECOV_HEADER_BYTES + expected) {
+    throw new RangeError("ECOV buffer truncated");
+  }
+  return {
+    width,
+    height,
+    uvSet,
+    wrapU,
+    wrapV,
+    cutoff,
+    affine,
+    texels: bytes.subarray(ECOV_HEADER_BYTES, ECOV_HEADER_BYTES + expected)
+  };
+}
+
 /** Evaluates one material's coverage program into a u8 image. */
 export function evaluateCoverage({
   coverage,

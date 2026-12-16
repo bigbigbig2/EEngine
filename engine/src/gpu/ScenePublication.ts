@@ -29,6 +29,7 @@ import { GpuModelResidency } from "./GpuModelResidency.js";
 import type { Texture } from "../texture/Texture.js";
 import { publishGeometrySceneDelta, type GeometryRowEdit } from "./GeometrySceneDelta.js";
 import { WorldModelDirectory } from "./WorldModelDirectory.js";
+import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 import type {
   SceneAdmissionEvidence,
   SceneStreamingEvidence,
@@ -71,6 +72,7 @@ interface Primitive {
   readonly boundsSphere?: readonly [number, number, number, number];
   readonly impostorLayer?: number;
   readonly impostorBoundsSphere?: readonly [number, number, number, number];
+  readonly opacityMicromap?: SparseOpacityMicromapN3;
 }
 interface SourceCursor {
   generation: number;
@@ -467,7 +469,11 @@ export class ScenePublication {
           return false;
         }
         const impostorLayer = (node.impostor ?? node.geometry.impostor)?.layerIndex;
-        if (old.primitives[0]!.impostorLayer !== impostorLayer) {
+        const opacityMicromap = node.geometry.opacityMicromap;
+        if (
+          old.primitives[0]!.impostorLayer !== impostorLayer ||
+          old.primitives[0]!.opacityMicromap !== opacityMicromap
+        ) {
           return false;
         }
         next = {
@@ -482,12 +488,14 @@ export class ScenePublication {
                 (node.receiveShadow ? 4 : 0) |
                 (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
               ...(impostorLayer !== undefined ? { impostorLayer } : {}),
+              ...(opacityMicromap !== undefined ? { opacityMicromap } : {}),
             },
           ],
         };
       } else {
         const primitives: Primitive[] = [];
-        node.forEachPrimitive((geometry, material, transform, _nodeId, id, flags) =>
+        node.forEachPrimitive((geometry, material, transform, _nodeId, id, flags) => {
+          const defPrim = node.definition.primitives[id]!;
           primitives.push({
             id,
             geometry,
@@ -495,9 +503,11 @@ export class ScenePublication {
             transform: transform.slice(),
             flags,
             content: node._primitiveRenderContent(id, material),
-            boundsSphere: node.definition.primitives[id]!.boundsSphere,
-          }),
-        );
+            boundsSphere: defPrim.boundsSphere,
+            ...(defPrim.impostorLayer !== undefined ? { impostorLayer: defPrim.impostorLayer } : {}),
+            ...(defPrim.opacityMicromap !== undefined ? { opacityMicromap: defPrim.opacityMicromap } : {}),
+          });
+        });
         if (
           primitives.length !== old.primitives.length ||
           primitives.some(
@@ -910,6 +920,7 @@ export class ScenePublication {
               content: primitiveContent,
               boundsSphere: defPrim.boundsSphere,
               ...(impostorLayer !== undefined ? { impostorLayer } : {}),
+              ...(defPrim.opacityMicromap !== undefined ? { opacityMicromap: defPrim.opacityMicromap } : {}),
             });
           });
           nodes.set(node, { key, content, primitives });
@@ -946,6 +957,9 @@ export class ScenePublication {
                   (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
                 boundsSphere: [...node.geometry.bounds.sphere] as [number, number, number, number],
                 ...(impostorLayer !== undefined ? { impostorLayer } : {}),
+                ...(node.geometry.opacityMicromap !== undefined
+                  ? { opacityMicromap: node.geometry.opacityMicromap }
+                  : {}),
               },
             ],
           });
@@ -1028,6 +1042,7 @@ export class ScenePublication {
           ...(primitive.impostorBoundsSphere !== undefined
             ? { impostorBoundsSphere: primitive.impostorBoundsSphere }
             : {}),
+          ...(primitive.opacityMicromap !== undefined ? { opacityMicromap: primitive.opacityMicromap } : {}),
           transform: mat4Multiply(
             new Float32Array(16),
             root,
@@ -1806,12 +1821,20 @@ export class ScenePublication {
       }
     }
     let impostorLayers: Map<number, number> | undefined;
+    let instanceOmms: Array<SparseOpacityMicromapN3 | undefined> | undefined;
     for (let i = 0; i < count; i++) {
       const row = rows[i]!;
       const layer = row.primitive.impostorLayer;
       if (layer !== undefined && row.part !== undefined) {
         impostorLayers ??= new Map<number, number>();
         impostorLayers.set(geometryIndices[i]!, layer);
+      }
+      const omm =
+        row.primitive.opacityMicromap ??
+        row.part?.appearance.opacityMicromaps?.[row.localAsset];
+      if (omm !== undefined && omm.packedWords.length > 0) {
+        instanceOmms ??= new Array(count);
+        instanceOmms[i] = omm;
       }
     }
     const source: VirtualGeometrySceneSource = {
@@ -1841,6 +1864,7 @@ export class ScenePublication {
       boundsMin,
       boundsMax,
       ...(impostorLayers !== undefined ? { impostorLayers } : {}),
+      ...(instanceOmms !== undefined ? { instanceOmms } : {}),
     };
     if (previousSource)
       publishGeometrySceneDelta(source, {

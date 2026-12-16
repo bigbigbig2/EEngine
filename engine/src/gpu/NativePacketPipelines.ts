@@ -93,6 +93,7 @@ export function nativePacketMrtPipelineDescriptor(
     fragment: {
       module,
       entryPoint: shader.fragmentEntryPoint,
+      ...(shader.fragmentConstants ? { constants: { ...shader.fragmentConstants } } : {}),
       // Strictly 3 MRT targets (`RT0..RT2`, renderTargetPixelByteCost = 24 B <= 32 B WebGPU Core).
       targets: [
         { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },

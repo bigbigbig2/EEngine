@@ -638,6 +638,9 @@ export class TextureResidency {
         if (tailFirst >= dir.mipCount || dir.mipCount - tailFirst > IMAGE_TAIL_ORIGINS.length) continue;
         const p0Items = dir.items.filter((it) => it.plane === 0);
         if (p0Items.length === 0) continue;
+        // Never promote `ntc-guided-bc` tiles into <=1K resident arrays: MNTC payloads decode exclusively
+        // through VirtualTextureResidency's single-kernel FusedMicroNtcGuidedBc7Bc5CS path.
+        if (p0Items.some((it) => it.kind === "ntc-guided-bc")) continue;
         const zeroDecode = p0Items.every((it) => it.kind === "bc-page");
         if (!zeroDecode && !allowLegacySmall) continue;
         try {
@@ -1076,8 +1079,18 @@ export class TextureResidency {
           vt.setPoolDemandHint(poolDemand);
         }
         const grouped = new Set<ImageTextureSource>();
+        const semanticOrder = (src: ImageTextureSource): number => {
+          const sem = src.directory.planes[0]?.semantic;
+          if (sem === "color-rgb" || sem === "color-rgba") return 0;
+          if (sem === "normal-xy" || sem === "data-rg") return 1;
+          if (sem === "data-rgb" || sem === "data-rgba") return 2;
+          return 3;
+        };
+        const isMicroNtcSource = (src: ImageTextureSource): boolean =>
+          src.directory.items.some((it) => it.plane === 0 && it.kind === "ntc-guided-bc");
         for (const textures of leaves.values()) {
-          const buckets = new Map<string, ImageTextureSource[]>();
+          const ntcBuckets = new Map<string, ImageTextureSource[]>();
+          const stdBuckets = new Map<string, ImageTextureSource[]>();
           const seenInMat = new Set<ImageTextureSource>();
           for (const tex of textures) {
             const src = tex.image_source;
@@ -1090,11 +1103,28 @@ export class TextureResidency {
               continue;
             }
             const key = `${dir.width}x${dir.height}/${dir.mipCount}/${imageTailFirst(dir.width, dir.height)}`;
-            const list = buckets.get(key) ?? [];
+            const targetBuckets = isMicroNtcSource(src) ? ntcBuckets : stdBuckets;
+            const list = targetBuckets.get(key) ?? [];
             list.push(src);
-            buckets.set(key, list);
+            targetBuckets.set(key, list);
           }
-          for (const list of buckets.values()) {
+          // Stage 3-plane PBR `ntc-guided-bc` triples in canonical [Plane0=color, Plane1=normal-xy, Plane2=data-rgb]
+          // order first so VirtualTextureResidency.stageGroup creates a groupedNtc SharedTableGroup.
+          for (const list of ntcBuckets.values()) {
+            const p0 = list.find((s) => semanticOrder(s) === 0);
+            const p1 = list.find((s) => semanticOrder(s) === 1);
+            const p2 = list.find((s) => semanticOrder(s) === 2);
+            if (p0 && p1 && p2) {
+              const triple = [p0, p1, p2];
+              const routes = vt.stageGroup(triple, command);
+              for (const [src, routeMap] of routes) {
+                stagedVirtualRoutes.set(src, routeMap);
+                grouped.add(src);
+              }
+            }
+          }
+          for (const list of stdBuckets.values()) {
+            list.sort((a, b) => semanticOrder(a) - semanticOrder(b));
             for (let i = 0; i + 1 < list.length; i += 3) {
               const chunk = list.slice(i, Math.min(i + 3, list.length));
               if (chunk.length < 2) break;

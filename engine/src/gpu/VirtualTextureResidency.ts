@@ -7,8 +7,10 @@ import {
   imageGpuFormat,
   type ImageEncodeRegion,
   type ImageRecordCommand,
-  type ImageTextureTranscoder
+  type ImageTextureTranscoder,
+  type MicroNtcTileEncodeRequest
 } from "./ImageTextureTranscoder.js";
+import { unpackMicroNtcTilePayload } from "../assets/codec/MicroNtcGuidedBc.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
@@ -50,6 +52,8 @@ interface SharedTableGroup {
   readonly pagesByOffset: (Page | null)[][];
   /** True when all 3 planes belong to a material-exclusive 8-channel `ntc-guided-bc` asset (grouped LRU/admission). */
   readonly groupedNtc: boolean;
+  /** Tail offsets already transcoded by the first bootstrapped member of a groupedNtc triple. */
+  readonly bootstrappedOffsets: Set<number>;
   liveCount: number;
 }
 
@@ -373,6 +377,9 @@ export class VirtualTextureResidency {
   private readonly diagnosticDeviceEpoch: number;
   private mappingCandidate: { command: GPUCommandContext; generation: number } | null = null;
   private transcoder: ImageTextureTranscoder | null = null;
+  private microNtcBatches = 0;
+  private microNtcTiles = 0;
+  private microNtcPages = 0;
   private emaFrameMs = 8;
   private lastFrameDurationMs = 8;
   private lastTranscodeTimestampMs = 0;
@@ -563,9 +570,15 @@ export class VirtualTextureResidency {
     const allocation = this.allocator.allocate(tableCount);
     if (allocation.offset === INVALID_MESHLET_ALLOCATION)
       throw new RangeError("VT virtual page capacity exhausted");
+    const s0Sem = sources[0]?.directory.planes[0]?.semantic;
+    const s1Sem = sources[1]?.directory.planes[0]?.semantic;
+    const s2Sem = sources[2]?.directory.planes[0]?.semantic;
     const isGroupedNtc =
       shared &&
       sources.length === 3 &&
+      (s0Sem === "color-rgb" || s0Sem === "color-rgba") &&
+      (s1Sem === "normal-xy" || s1Sem === "data-rg") &&
+      (s2Sem === "data-rgb" || s2Sem === "data-rgba") &&
       sources.every((s) => s.directory.items.some((it) => it.kind === "ntc-guided-bc"));
     const group: SharedTableGroup | null = shared
       ? {
@@ -574,6 +587,7 @@ export class VirtualTextureResidency {
           members: new Array(sources.length).fill(null),
           pagesByOffset: Array.from({ length: tableCount }, () => new Array(sources.length).fill(null)),
           groupedNtc: isGroupedNtc,
+          bootstrappedOffsets: new Set<number>(),
           liveCount: sources.length,
         }
       : null;
@@ -860,23 +874,35 @@ export class VirtualTextureResidency {
     if (record.bootstrap) return record.bootstrap;
     record.bootstrap = (async () => {
       await this.ready;
-      const needsTranscoder = source.directory.planes.some(
+      const needsImageTranscoder = source.directory.planes.some(
         (plane, planeIndex) =>
           plane.mode === "virtual" &&
           plane.target !== "r8" &&
           !imagePlaneConstant(plane) &&
           source.directory.items.some((item) => item.plane === planeIndex && item.kind === "image"),
       );
-      if (needsTranscoder) {
+      const needsMicroNtcTranscoder = source.directory.planes.some(
+        (plane, planeIndex) =>
+          plane.mode === "virtual" &&
+          plane.target !== "r8" &&
+          !imagePlaneConstant(plane) &&
+          source.directory.items.some((item) => item.plane === planeIndex && item.kind === "ntc-guided-bc"),
+      );
+      if (needsImageTranscoder || needsMicroNtcTranscoder) {
         this.transcoder ??= await this.graphics.prepareImageTranscoder();
-        await this.transcoder.prepare(
-          source.directory.planes.filter(
-            (plane, planeIndex) =>
-              plane.mode === "virtual" &&
-              !imagePlaneConstant(plane) &&
-              source.directory.items.some((item) => item.plane === planeIndex && item.kind === "image"),
-          ),
-        );
+        if (needsImageTranscoder) {
+          await this.transcoder.prepare(
+            source.directory.planes.filter(
+              (plane, planeIndex) =>
+                plane.mode === "virtual" &&
+                !imagePlaneConstant(plane) &&
+                source.directory.items.some((item) => item.plane === planeIndex && item.kind === "image"),
+            ),
+          );
+        }
+        if (needsMicroNtcTranscoder) {
+          await this.transcoder.prepareMicroNtcGuidedBc();
+        }
       }
       const abort = new AbortController();
       publication.onAborted.addOne(() => abort.abort());
@@ -953,6 +979,56 @@ export class VirtualTextureResidency {
               }
             }
             this.countPageUpload(page, VT_TILE_SIZE * VT_TILE_SIZE * 4);
+          } else if (lease.item.kind === "ntc-guided-bc") {
+            const grp = page.group;
+            if (!grp?.groupedNtc) {
+              throw new Error("MicroNTC virtual tail page requires a 3-plane groupedNtc SharedTableGroup");
+            }
+            if (!grp.bootstrappedOffsets.has(page.localOffset)) {
+              const peers = grp.pagesByOffset[page.localOffset];
+              const p0 = peers?.[0];
+              const p1 = peers?.[1];
+              const p2 = peers?.[2];
+              if (!p0?.reserved || !p1?.reserved || !p2?.reserved) {
+                throw new Error("Grouped MicroNTC tail peers are missing reserved physical slots");
+              }
+              grp.bootstrappedOffsets.add(page.localOffset);
+              publication.onAborted.addOne(() => {
+                grp.bootstrappedOffsets.delete(page.localOffset);
+              });
+              const payload = unpackMicroNtcTilePayload(new Uint8Array(lease.result.bytes));
+              const d0 = this.destination(p0, p0.reserved.slot);
+              const d1 = this.destination(p1, p1.reserved.slot);
+              const d2 = this.destination(p2, p2.reserved.slot);
+              const req: MicroNtcTileEncodeRequest = {
+                payload,
+                destPlane0: { texture: d0.texture, mip: 0, layer: d0.layer, x: d0.x, y: d0.y },
+                destPlane1: { texture: d1.texture, mip: 0, layer: d1.layer, x: d1.x, y: d1.y },
+                destPlane2: { texture: d2.texture, mip: 0, layer: d2.layer, x: d2.x, y: d2.y },
+              };
+              if (batch) {
+                await batch((hidden) => {
+                  combined.throwIfAborted();
+                  if (!record.live || publication.closed || this.stopped) {
+                    throw new Error("VT bootstrap was cancelled before MicroNTC recording");
+                  }
+                  return this.transcoder!.recordMicroNtcGuidedBc(hidden, [req]);
+                });
+              } else {
+                const status = this.transcoder!.recordMicroNtcGuidedBc(publication, [req]);
+                if (status === "needs-drain") {
+                  grp.bootstrappedOffsets.delete(page.localOffset);
+                  throw new RangeError("VT bootstrap MicroNTC tail transcode exceeded GPU ring budget");
+                }
+              }
+              this.microNtcBatches++;
+              this.microNtcTiles++;
+              this.microNtcPages += 3;
+              const perPlaneBytes = Math.round(lease.result.bytes.byteLength / 3);
+              this.countPageUpload(p0, perPlaneBytes);
+              this.countPageUpload(p1, perPlaneBytes);
+              this.countPageUpload(p2, perPlaneBytes);
+            }
           } else {
             const layout = this.pageStagingLayout(page, lease);
             if (lease.result.bytes.byteLength !== layout.rowBytes * layout.blockRows) {
@@ -1194,6 +1270,13 @@ export class VirtualTextureResidency {
     const exactSelected: AtlasUpload[] = [];
     const decodedOrder: ImageBitmap[] = [];
     const decodedGroups = new Map<ImageBitmap, Array<{ page: Page; lease: ImageTextureLease }>>();
+    const ntcTriples: Array<{
+      readonly p0: Page;
+      readonly p1: Page;
+      readonly p2: Page;
+      readonly lease: ImageTextureLease;
+    }> = [];
+    const seenNtcOffsets = new Set<string>();
     for (const page of readySorted) {
       if (!page.source.live || (!this.admitted.has(page) && (this.limited || page.pool.free.length === 0))) {
         this.discard(page);
@@ -1212,6 +1295,28 @@ export class VirtualTextureResidency {
           decodedOrder.push(lease.result.image);
         }
         group.push({ page, lease });
+        continue;
+      }
+      if (lease.item.kind === "ntc-guided-bc") {
+        const grp = page.group;
+        if (!grp?.groupedNtc) {
+          this.discard(page);
+          continue;
+        }
+        const tripleKey = `${grp.allocation.offset}:${page.localOffset}`;
+        if (seenNtcOffsets.has(tripleKey)) {
+          continue;
+        }
+        const peers = grp.pagesByOffset[page.localOffset];
+        const p0 = peers?.[0];
+        const p1 = peers?.[1];
+        const p2 = peers?.[2];
+        if (!p0?.source.live || !p1?.source.live || !p2?.source.live) {
+          this.discard(page);
+          continue;
+        }
+        seenNtcOffsets.add(tripleKey);
+        ntcTriples.push({ p0, p1, p2, lease });
         continue;
       }
       const layout = this.pageStagingLayout(page, lease);
@@ -1249,7 +1354,7 @@ export class VirtualTextureResidency {
       selected.push({ page, slot, generation: 0, victim, lease, exact });
       bytes += layout.stagingBytes;
     }
-    if (decodedOrder.length > 0 && this.transcoder) {
+    if ((ntcTriples.length > 0 || decodedOrder.length > 0) && this.transcoder) {
       // Card G.6a: Quiet-frame EMA marginal scheduling replaces the legacy 64-page bootstrap spike
       // and 2-page-per-3-frame steady stall (never drops to 0 pages/frame, zero fixed FPS ceiling).
       const nowMs = performance.now();
@@ -1260,13 +1365,121 @@ export class VirtualTextureResidency {
         }
       }
       this.lastTranscodeTimestampMs = nowMs;
+      if (ntcTriples.length > 0) {
+        const ntcBudget = computeVtTranscodeFrameBudget({
+          maxRemainingPages: maxPages - selected.length,
+          pendingDemand: ntcTriples.length * 3,
+          residentCount: this.resident.size,
+          lastFrameMs: this.lastFrameDurationMs,
+          emaFrameMs: this.emaFrameMs,
+          singleKernelNtc: true,
+          amortizationOff: captureAmortizationOff("vt.bc7-transcode-rate"),
+        });
+        // Bounded <= 2 MiB MicroNTC ring supports up to 8 triples = 24 physical BC7/BC5/BC7 tiles per dispatch.
+        const maxTriples = Math.min(8, Math.floor(ntcBudget.maxPages / 3));
+        const ntcRequests: MicroNtcTileEncodeRequest[] = [];
+        const ntcPendingUploads: Upload[] = [];
+        const ntcDecodedBytes: number[] = [];
+        const releaseReserved = (reserved: Array<{ page: Page; slot: number; victim?: Page }>) => {
+          for (const r of reserved) {
+            if (r.victim) {
+              coldCandidates(r.page.pool).push(r.victim);
+            } else {
+              r.page.pool.free.push(r.slot);
+            }
+          }
+        };
+        for (const triple of ntcTriples) {
+          if (ntcRequests.length >= maxTriples) break;
+          const peers: readonly [Page, Page, Page] = [triple.p0, triple.p1, triple.p2];
+          if (peers.some((p) => !p.source.live || p.slot !== VT_MISSING)) {
+            continue;
+          }
+          // Atomically reserve 3 physical slots across [BC7 sRGB, BC5 Linear, BC7 Linear]; rollback all if any pool lacks space.
+          const reserved: Array<{ page: Page; slot: number; victim?: Page }> = [];
+          let ok = true;
+          for (const peer of peers) {
+            let slot = peer.pool.free.pop();
+            let victim: Page | undefined;
+            if (slot === undefined) {
+              victim = coldCandidates(peer.pool).pop();
+              if (!victim) {
+                this.limited = true;
+                ok = false;
+                break;
+              }
+              slot = victim.slot;
+            }
+            reserved.push({ page: peer, slot, victim });
+          }
+          if (!ok) {
+            releaseReserved(reserved);
+            continue;
+          }
+          if (triple.lease.result.representation === "decoded-image") {
+            releaseReserved(reserved);
+            continue;
+          }
+          let payload;
+          try {
+            payload = unpackMicroNtcTilePayload(new Uint8Array(triple.lease.result.bytes));
+          } catch (error) {
+            releaseReserved(reserved);
+            for (const peer of peers) this.discard(peer);
+            this.fail(error);
+            continue;
+          }
+          const d0 = this.destination(peers[0], reserved[0]!.slot);
+          const d1 = this.destination(peers[1], reserved[1]!.slot);
+          const d2 = this.destination(peers[2], reserved[2]!.slot);
+          ntcRequests.push({
+            payload,
+            destPlane0: { texture: d0.texture, mip: 0, layer: d0.layer, x: d0.x, y: d0.y },
+            destPlane1: { texture: d1.texture, mip: 0, layer: d1.layer, x: d1.x, y: d1.y },
+            destPlane2: { texture: d2.texture, mip: 0, layer: d2.layer, x: d2.x, y: d2.y },
+          });
+          const perPlaneBytes = Math.round(triple.lease.result.bytes.byteLength / 3);
+          for (const r of reserved) {
+            ntcPendingUploads.push({
+              page: r.page,
+              slot: r.slot,
+              generation: 0,
+              victim: r.victim,
+              lease: r.page.ready?.[0] ?? triple.lease,
+            });
+            ntcDecodedBytes.push(perPlaneBytes);
+          }
+        }
+        if (ntcRequests.length > 0) {
+          const status = this.transcoder.recordMicroNtcGuidedBc(command, ntcRequests);
+          if (status === "needs-drain") {
+            for (const upload of ntcPendingUploads) {
+              if (upload.victim) {
+                coldCandidates(upload.page.pool).push(upload.victim);
+              } else {
+                upload.page.pool.free.push(upload.slot);
+              }
+            }
+          } else {
+            this.microNtcBatches++;
+            this.microNtcTiles += ntcRequests.length;
+            this.microNtcPages += ntcPendingUploads.length;
+            for (let i = 0; i < ntcPendingUploads.length; i++) {
+              const upload = ntcPendingUploads[i]!;
+              this.countPageUpload(upload.page, ntcDecodedBytes[i]!);
+              selected.push(upload);
+            }
+          }
+        }
+      }
+      if (decodedOrder.length > 0) {
       const budget = computeVtTranscodeFrameBudget({
         maxRemainingPages: maxPages - selected.length,
         pendingDemand: decodedOrder.length,
         residentCount: this.resident.size,
         lastFrameMs: this.lastFrameDurationMs,
         emaFrameMs: this.emaFrameMs,
-        singleKernelNtc: false,
+        singleKernelNtc: this.hasMicroNtcSources(),
         amortizationOff: captureAmortizationOff("vt.bc7-transcode-rate"),
       });
       const maxDecodedSuperTiles = budget.maxSuperTiles;
@@ -1346,6 +1559,7 @@ export class VirtualTextureResidency {
         decodedTilesRecorded += groupUploads.length;
         superTilesRecorded++;
         superTilePixelsRecorded += nextPixels;
+      }
       }
     }
     if (selected.length !== 0) {
@@ -2069,16 +2283,40 @@ export class VirtualTextureResidency {
         }
       }
     }
-    for (let index = 0; index < pending.length;) {
-      const page = pending[index]!;
+    // Coalesce 3-plane `groupedNtc` demand before slot accounting & IO dispatch:
+    // all 3 peers share ONE `ntc-guided-bc` CAS payload, so we check backing across all 3 pools
+    // atomically and dispatch only the leader (`channel 0`), which fans the lease out to peers 1 & 2.
+    const seenGroupedNtc = new Set<string>();
+    const admittedPending: Page[] = [];
+    for (const page of pending) {
+      if (this.isGroupedNtcPage(page)) {
+        const key = `${page.group!.allocation.offset}:${page.localOffset}`;
+        if (seenGroupedNtc.has(key)) continue;
+        seenGroupedNtc.add(key);
+        const peers = page.group!.pagesByOffset[page.localOffset]!;
+        const p0 = peers[0], p1 = peers[1], p2 = peers[2];
+        if (!p0 || !p1 || !p2 || !p0.source.live || !p1.source.live || !p2.source.live) continue;
+        if (p0.slot !== VT_MISSING || p1.slot !== VT_MISSING || p2.slot !== VT_MISSING) continue;
+        if (p0.pending || p1.pending || p2.pending || p0.ready || p1.ready || p2.ready) continue;
+        // Decrement tentatively across all 3 pools (handling distinct or shared pools cleanly).
+        const s0 = available.get(p0.pool)!;
+        const s1 = available.get(p1.pool)! - (p1.pool === p0.pool ? 1 : 0);
+        const s2 = available.get(p2.pool)! - (p2.pool === p0.pool ? 1 : 0) - (p2.pool === p1.pool ? 1 : 0);
+        if (s0 <= 0 || s1 <= 0 || s2 <= 0) continue;
+        available.set(p0.pool, available.get(p0.pool)! - 1);
+        available.set(p1.pool, available.get(p1.pool)! - 1);
+        available.set(p2.pool, available.get(p2.pool)! - 1);
+        admittedPending.push(p0);
+        continue;
+      }
       const slots = available.get(page.pool)!;
-      if (slots <= 0) {
-        pending.splice(index, 1);
-      } else {
+      if (slots > 0) {
         available.set(page.pool, slots - 1);
-        index++;
+        admittedPending.push(page);
       }
     }
+    pending.length = 0;
+    for (const page of admittedPending) pending.push(page);
     // Form physical batches FIRST. Sorting individual pages by importance
     // fragments ranges and can delay the very central pages it tries to help.
     // Central coverage chooses among these existing bounded IO opportunities.
@@ -2132,14 +2370,22 @@ export class VirtualTextureResidency {
     const candidates = [...this.predicted]
       .filter(
         (page) =>
-          page.source.live && page.refs === 0 && page.slot === VT_MISSING && !page.pending && !page.ready,
+          page.source.live &&
+          page.refs === 0 &&
+          page.slot === VT_MISSING &&
+          !page.pending &&
+          !page.ready &&
+          (!this.isGroupedNtcPage(page) || page.channel === 0),
       )
       .sort((a, b) => this.importance(b) - this.importance(a) || b.level - a.level || a.id - b.id);
     const first = candidates[0];
     if (!first) return;
-    let slots = first.pool.free.length;
+    const freeSlots = new Map<Pool, number>();
+    for (const pool of this.pools.values()) freeSlots.set(pool, pool.free.length);
     for (const batch of this.batches)
-      for (const page of batch.pages) if (page.pending === batch && page.pool === first.pool) slots--;
+      for (const page of batch.pages)
+        if (page.pending === batch) freeSlots.set(page.pool, (freeSlots.get(page.pool) ?? 0) - 1);
+    const slots = freeSlots.get(first.pool) ?? 0;
     // Only free backing is eligible. No speculation-driven eviction or growth.
     if (slots <= 0) return;
     let bytes = 0;
@@ -2149,6 +2395,30 @@ export class VirtualTextureResidency {
       if (page.source !== first.source || page.level !== first.level || page.pool !== first.pool) continue;
       if (pages.length >= maxPages) break;
       if (bytes + page.plan.encodedBytes > this.prefetchByteTokens) continue;
+      if (this.isGroupedNtcPage(page)) {
+        const peers = page.group!.pagesByOffset[page.localOffset]!;
+        const p0 = peers[0], p1 = peers[1], p2 = peers[2];
+        if (!p0 || !p1 || !p2 || !p0.source.live || !p1.source.live || !p2.source.live) continue;
+        if (p0.slot !== VT_MISSING || p1.slot !== VT_MISSING || p2.slot !== VT_MISSING) continue;
+        if (p0.pending || p1.pending || p2.pending || p0.ready || p1.ready || p2.ready) continue;
+        const s0 = freeSlots.get(p0.pool) ?? 0;
+        const s1 = (freeSlots.get(p1.pool) ?? 0) - (p1.pool === p0.pool ? 1 : 0);
+        const s2 = (freeSlots.get(p2.pool) ?? 0) - (p2.pool === p0.pool ? 1 : 0) - (p2.pool === p1.pool ? 1 : 0);
+        if (s0 <= 0 || s1 <= 0 || s2 <= 0) continue;
+        freeSlots.set(p0.pool, (freeSlots.get(p0.pool) ?? 0) - 1);
+        freeSlots.set(p1.pool, (freeSlots.get(p1.pool) ?? 0) - 1);
+        freeSlots.set(p2.pool, (freeSlots.get(p2.pool) ?? 0) - 1);
+        bytes += page.plan.encodedBytes;
+        pages.push(p0);
+        for (const peer of [p0, p1, p2]) {
+          this.predicted.delete(peer);
+          this.prefetched.add(peer);
+          this.admitted.add(peer);
+        }
+        continue;
+      }
+      if ((freeSlots.get(page.pool) ?? 0) <= 0) continue;
+      freeSlots.set(page.pool, (freeSlots.get(page.pool) ?? 0) - 1);
       bytes += page.plan.encodedBytes;
       pages.push(page);
       this.predicted.delete(page);
@@ -2168,8 +2438,17 @@ export class VirtualTextureResidency {
 
   private dispatchPages(pages: Page[], speculative: boolean): void {
     const bySource = new Map<Source, Map<number, Page[]>>();
+    const allBatchPages: Page[] = [];
     let totalItemIds = 0;
     for (const page of pages) {
+      // For coalesced `groupedNtc` leaders, read the single shared MNTC item once via channel 0
+      // and deliver retained leases to all 3 live peers [p0, p1, p2].
+      const deliveryPages: Page[] = this.isGroupedNtcPage(page)
+        ? (page.group!.pagesByOffset[page.localOffset]!.filter(
+            (p): p is Page => p !== null && p.source.live && p.slot === VT_MISSING && !p.pending && !p.ready,
+          ))
+        : [page];
+      if (deliveryPages.length === 0) continue;
       let byOwner = bySource.get(page.source);
       if (!byOwner) {
         byOwner = new Map();
@@ -2182,18 +2461,22 @@ export class VirtualTextureResidency {
         byOwner.set(ownerId, list);
         totalItemIds++;
       }
-      list.push(page);
+      for (const dp of deliveryPages) {
+        list.push(dp);
+        allBatchPages.push(dp);
+      }
     }
+    if (allBatchPages.length === 0) return;
     const batch: Batch = {
       view: this.view,
       controller: new AbortController(),
-      pages,
+      pages: allBatchPages,
       receiving: totalItemIds,
-      remaining: pages.length,
+      remaining: allBatchPages.length,
       speculative,
     };
     this.batches.add(batch);
-    for (const page of pages) {
+    for (const page of allBatchPages) {
       page.pending = batch;
     }
     const failed = (page: Page, error: unknown): void => {
@@ -2259,14 +2542,36 @@ export class VirtualTextureResidency {
         });
     }
   }
+  private isGroupedNtcPage(page: Page): boolean {
+    if (!page.group?.groupedNtc) return false;
+    const ownerId = page.plan.owners[0];
+    if (ownerId === undefined) return false;
+    return page.source.source.directory.items[ownerId]?.kind === "ntc-guided-bc";
+  }
+  private hasMicroNtcSources(): boolean {
+    for (const src of this.sources.values()) {
+      if (src.live && src.group?.groupedNtc) return true;
+    }
+    return false;
+  }
   private canEvict(page: Page): boolean {
     const cooldown = this.limited ? 12 : 24;
-    return (
-      !page.pinned &&
-      !this.admitted.has(page) &&
-      page.lastUsed < this.observedFrame - cooldown &&
-      this.observedView === this.view
-    );
+    if (this.observedView !== this.view) return false;
+    const singleCold = (p: Page): boolean =>
+      !p.pinned && !this.admitted.has(p) && p.lastUsed < this.observedFrame - cooldown;
+    if (!singleCold(page)) return false;
+    // Synchronized 3-plane LRU eviction for groupedNtc triples: never evict one plane while a sibling is warm/admitted.
+    if (page.group?.groupedNtc) {
+      const peers = page.group.pagesByOffset[page.localOffset];
+      if (peers) {
+        for (const peer of peers) {
+          if (peer && peer.source.live && !singleCold(peer)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
   }
   private discard(page: Page): void {
     if (page.slot === VT_MISSING && page.refs === 0 && this.prefetched.delete(page)) this.prefetchUnused++;
@@ -2961,6 +3266,12 @@ export class VirtualTextureResidency {
       },
       demand: this.lastDemand,
       receiptBytes: this.receiptBytes,
+      microNtc: {
+        batches: this.microNtcBatches,
+        tiles: this.microNtcTiles,
+        pages: this.microNtcPages,
+        singleKernelActive: this.hasMicroNtcSources(),
+      },
       provider: this.sources.values().next().value?.source.evidence() ?? null,
       feedback: this.feedback.evidence(),
       queryFeedback: this.queryFeedback?.evidence() ?? null,

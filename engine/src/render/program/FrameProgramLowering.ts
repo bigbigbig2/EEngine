@@ -340,17 +340,15 @@ function compileSceneGraph(
     return active;
   };
   const resolveTsrMipBias = (frame: SceneFrameBindings): number => {
-    if (request.internalWidth >= request.outputWidth) {
-      return 0;
-    }
-    const baseBias = Math.log2(request.internalWidth / request.outputWidth);
+    const baseBias =
+      request.internalWidth >= request.outputWidth ? 0 : Math.log2(request.internalWidth / request.outputWidth);
     if (frameTemporalPolicy(request) === "bypass") {
       return baseBias;
     }
     const phaseCount = fsr3JitterPhaseCount(request.internalWidth, request.outputWidth);
     const converged = Math.min(1, Math.max(0, frame.nativeTaa.preparedFrameIndex / Math.max(1, phaseCount)));
-    // Convergence-gated -1.0 super-sampling MIP bias (reaches log2(0.67) - 1.0 = -1.58 once 1 Halton cycle settles).
-    return baseBias - converged;
+    // Match TSR temporal supersampling texel density without over-sharpening 1-px normal/mortar edges.
+    return baseBias - 0.75 * converged;
   };
   const makeScheme2BContext = (
     currentDeferredGbuf: ResourceId | undefined,
@@ -1000,6 +998,7 @@ function compileSceneGraph(
             projectionMatrix: f.camera.projectionMatrix,
             streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
             demandFrameIndex: f.job.demandFrameIndex,
+            sseThreshold: f.job.sseThreshold,
             lightingDirectory: f.finalPixelLighting
               ? { buffer: f.finalPixelLighting.buffer, plan: f.finalPixelLighting.plan }
               : undefined
@@ -1113,11 +1112,12 @@ function compileSceneGraph(
     finalLighting = clusters.lookup;
   }
   const syncShadowOptics = (f: SceneFrameBindings): void => {
-    const query = f.gi?.owner.activeShadowQuery ?? null;
+    const gi = f.gi?.owner ?? null;
     const pub = f.runtime.nativeMaterials?.publication;
-    if (query !== null && pub !== undefined) {
-      query.setShadowResources({
-        ommWords: pub.ommWordsBuffer,
+    if (gi !== null && pub !== undefined) {
+      gi.syncShadowResources({
+        swOmmBySlot: f.runtime.swOmmBySlot,
+        fallbackOmmWords: pub.ommWordsBuffer,
         optics: pub.shadowOpticsBuffer,
         hasTransparentCasters: pub.hasTransparentShadowOptics
       });

@@ -31,6 +31,7 @@ export class SceneRefinement {
   private key = "";
   private quality = "";
   private minimumFrame = 0;
+  private minimumGeometryFrame = 0;
   private candidateFrame = -1;
   private terminal = false;
   private readonly listeners = new Set<() => void>();
@@ -54,6 +55,7 @@ export class SceneRefinement {
       this.key = key;
       this.state.epoch++;
       this.minimumFrame = frame;
+      this.minimumGeometryFrame = Math.max(this.minimumGeometryFrame, frame);
       this.candidateFrame = -1;
       this.state.phase = this.state.firstCompletedAtMs === null ? "bootstrap-ready" : "refining";
       this.state.settledAtMs = null;
@@ -64,6 +66,7 @@ export class SceneRefinement {
     if (quality !== this.quality) {
       this.quality = quality;
       this.minimumFrame = frame;
+      this.minimumGeometryFrame = Math.max(this.minimumGeometryFrame, frame);
       this.candidateFrame = -1;
       this.state.geometryTarget = false;
       this.state.vsmValid = false;
@@ -72,6 +75,29 @@ export class SceneRefinement {
         this.state.settledAtMs = null;
         this.notify();
       }
+    }
+  }
+
+  /**
+   * Record progressive geometry page publication without resetting epoch, wiping
+   * `minimumFrame`, or discarding earlier in-flight feedback observations.
+   * Ensures settlement waits for feedback at or after the last published geometry batch.
+   */
+  noteGeometryPublication(frame: number): void {
+    if (this.terminal) {
+      return;
+    }
+    if (frame > this.minimumGeometryFrame) {
+      this.minimumGeometryFrame = frame;
+    }
+    if (this.candidateFrame < frame) {
+      this.candidateFrame = -1;
+    }
+    if (this.state.phase === "view-settled") {
+      this.state.phase = "refining";
+      this.state.settledAtMs = null;
+      this.state.geometryTarget = false;
+      this.notify();
     }
   }
 
@@ -100,14 +126,15 @@ export class SceneRefinement {
     }
     this.state.completedFrame = sample.frame;
     this.state.texturesFull = sample.texturesFull;
+    const geoFloor = Math.max(this.minimumFrame, this.minimumGeometryFrame);
     const feedback =
       (sample.textureFrame === undefined || sample.textureFrame >= this.minimumFrame) &&
       sample.mainComplete &&
-      sample.mainFrame >= this.minimumFrame &&
-      (!sample.shadowRequired || (sample.shadowComplete && sample.shadowFrame >= this.minimumFrame));
+      sample.mainFrame >= geoFloor &&
+      (!sample.shadowRequired || (sample.shadowComplete && sample.shadowFrame >= geoFloor));
     this.state.geometryTarget =
       feedback && !sample.limited && sample.pendingGeometry === 0 && sample.stagedGeometry === 0;
-    this.state.vsmValid = !sample.shadowRequired || (sample.vsmFrame >= this.minimumFrame && sample.vsmValid);
+    this.state.vsmValid = !sample.shadowRequired || (sample.vsmFrame >= geoFloor && sample.vsmValid);
     if (sample.error) {
       this.state.phase = "failed";
       this.state.error = sample.error;

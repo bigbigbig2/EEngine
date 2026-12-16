@@ -38,34 +38,38 @@ export class FrameCoordinator {
     command?: GPUCommandContext;
     prepare?: () => GPUCommandContext | undefined;
     current: () => boolean;
+    mutatesScene: boolean;
     resolve(): void;
     reject(error: unknown): void;
     detach?(): void;
   }[] = [];
+  private deferredSceneMutationCount = 0;
   /** A prepared transaction joins the next normal frame after its readers.
    * This method encodes/submits nothing and never waits on frame visibility. */
   enqueueTransaction(
     command: GPUCommandContext,
     current: () => boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    mutatesScene = true
   ): Promise<void> {
     if (this.destroyed || command.closed || command.device !== this.graphics.device)
       return Promise.reject(new Error("Frame transaction belongs to an unavailable device owner"));
     if (this.pendingTransactions.length >= 8)
       return Promise.reject(new RangeError("Prepared frame transaction capacity exceeded"));
-    return this.enqueue({ command, current }, signal);
+    return this.enqueue({ command, current, mutatesScene }, signal);
   }
   enqueueDeferredTransaction(
     prepare: () => GPUCommandContext | undefined,
     current: () => boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    mutatesScene = false
   ): Promise<void> {
     if (this.destroyed || this.pendingTransactions.length >= 8)
       return Promise.reject(new Error("Frame transaction admission unavailable"));
-    return this.enqueue({ prepare, current }, signal);
+    return this.enqueue({ prepare, current, mutatesScene }, signal);
   }
   private enqueue(
-    input: Pick<(typeof this.pendingTransactions)[number], "command" | "prepare" | "current">,
+    input: Pick<(typeof this.pendingTransactions)[number], "command" | "prepare" | "current" | "mutatesScene">,
     signal?: AbortSignal
   ): Promise<void> {
     if (signal?.aborted) {
@@ -78,6 +82,9 @@ export class FrameCoordinator {
         const index = this.pendingTransactions.indexOf(transaction);
         if (index < 0) return; // Submitted transactions retire through their fence.
         this.pendingTransactions.splice(index, 1);
+        if (!this.pendingTransactions.some((entry) => entry.mutatesScene)) {
+          this.deferredSceneMutationCount = 0;
+        }
         transaction.detach?.();
         if (transaction.command && !transaction.command.closed) transaction.command.abort(signal!.reason);
         reject(signal!.reason);
@@ -91,6 +98,17 @@ export class FrameCoordinator {
   }
   get hasPendingTransactions(): boolean {
     return this.pendingTransactions.length > 0;
+  }
+  /** True after a scene-mutating trailer deferred for a frame that already patched GpuScene.
+   * Renderer holds same-frame field patches for one tick so continuous motion never starves publication. */
+  get hasDeferredSceneTransaction(): boolean {
+    return this.deferredSceneMutationCount > 0;
+  }
+  private hasPendingSceneMutation(): boolean {
+    return (
+      (this.graphics.gpu_scene_if_created?.hasPendingMutation ?? false) ||
+      (this.graphics.assets_if_created?.hasPendingMutation ?? false)
+    );
   }
   private readonly slots: (FrameEncoding | null)[] = [null, null, null];
   private profile: FrameAdmissionProfile = "latency";
@@ -201,6 +219,7 @@ export class FrameCoordinator {
     if (submitLabel.length === 0) {
       throw new Error("render-frame submit label must not be empty");
     }
+    this.deferredSceneMutationCount = 0;
     this.admissionDeferred = false;
     const slotIndex = this.slots.findIndex((slot) => slot === null);
     if (slotIndex < 0) throw new Error("Bounded frame context capacity is exhausted");
@@ -226,8 +245,17 @@ export class FrameCoordinator {
     this.assertActive(frame);
     const transactions = this.pendingTransactions.splice(0);
     const admitted: typeof transactions = [];
+    const deferred: typeof transactions = [];
     try {
       for (const transaction of transactions) {
+        if (transaction.mutatesScene && this.hasPendingSceneMutation()) {
+          // GpuScene / GpuAssetStore allow one uncommitted mutation per submission.
+          // A frame carrying a motion/field patch (or an earlier admitted trailer) must
+          // submit and commit its pending mutation before a reconcile/release trailer
+          // encodes against the committed records.
+          deferred.push(transaction);
+          continue;
+        }
         transaction.detach?.();
         try {
           if (!transaction.current()) throw new Error("Prepared frame transaction became stale");
@@ -242,13 +270,19 @@ export class FrameCoordinator {
           transaction.reject(error);
         }
       }
+      if (deferred.length > 0) {
+        this.pendingTransactions.unshift(...deferred);
+        this.deferredSceneMutationCount++;
+      } else if (admitted.some((transaction) => transaction.mutatesScene)) {
+        this.deferredSceneMutationCount = 0;
+      }
       frame.command.finish(
         admitted.flatMap((transaction) => (transaction.command ? [transaction.command] : []))
       );
       for (const transaction of admitted) transaction.resolve();
       this.retainSubmittedFrame(frame);
     } catch (cause) {
-      for (const transaction of transactions) {
+      for (const transaction of admitted) {
         if (transaction.command && !transaction.command.closed) transaction.command.abort(cause);
         transaction.reject(cause);
       }
@@ -268,6 +302,17 @@ export class FrameCoordinator {
       throw cause;
     } finally {
       this.active = null;
+    }
+    if (deferred.length > 0 && !this.destroyed && this.pendingTransactions.length > 0) {
+      if (this.canBeginFrame) {
+        queueMicrotask(() => {
+          if (!this.destroyed && this.pendingTransactions.length > 0 && this.canBeginFrame) {
+            this.onFrameAvailable.send0();
+          }
+        });
+      } else {
+        this.admissionDeferred = true;
+      }
     }
     return {
       frameIndex: frame.frameIndex,
@@ -292,7 +337,8 @@ export class FrameCoordinator {
         // An intervening RAF or teardown cancels this coalesced notification.
         queueMicrotask(() => {
           if (this.admissionDeferred && this.canBeginFrame) {
-            this.admissionDeferred = false;
+            this.deferredSceneMutationCount = 0;
+    this.admissionDeferred = false;
             this.onFrameAvailable.send0();
           }
         });
@@ -326,6 +372,7 @@ export class FrameCoordinator {
       if (transaction.command && !transaction.command.closed) transaction.command.abort(error);
       transaction.reject(error);
     }
+    this.deferredSceneMutationCount = 0;
     this.admissionDeferred = false;
     this.onFrameAvailable.removeAll();
     this.inFlight.clear();

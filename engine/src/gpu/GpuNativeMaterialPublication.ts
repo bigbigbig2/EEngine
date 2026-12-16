@@ -142,7 +142,7 @@ export const NATIVE_RASTER_FLAG_WIND = 8;
 export const NATIVE_RASTER_FLAG_EXT_SLAB1 = 16;
 /** Set when this Extended-Sparse HW MRT material also authors Slab 2 (translucency). */
 export const NATIVE_RASTER_FLAG_EXT_SLAB2 = 32;
-/** 4-bit closure tile-flags hint (`EMISSIVE=1, COAT=2, TRANSLUCENCY=4, CANOPY=8`) in bits [6..9]. */
+/** 5-bit closure tile-flags hint (`EMISSIVE=1, COAT=2, TRANSLUCENCY=4, CANOPY=8, EON/THIN_FILM=16`) in bits [6..10]. */
 export const NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT = 6;
 export const NATIVE_MRT_CLASS_SHIFT = 16;
 export const NATIVE_MRT_CLASS_NONE = 0xffff;
@@ -497,7 +497,7 @@ export class GpuNativeMaterialPublication {
         }
       }
       const isExtSparseMrt = mrtClass !== NATIVE_MRT_CLASS_NONE && mrt?.tier === "extended-sparse";
-      const extTFlags = isExtSparseMrt ? ((mrt.tileFlagsHint ?? 1) & 15) : 0;
+      const extTFlags = isExtSparseMrt ? ((mrt.tileFlagsHint ?? 1) & 31) : 0;
       const rasterFlags =
         ((source.raster?.alphaMask ? NATIVE_RASTER_FLAG_MASK : 0) |
           (alphaHash ? NATIVE_RASTER_FLAG_HASHED : 0) |

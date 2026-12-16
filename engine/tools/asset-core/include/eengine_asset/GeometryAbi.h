@@ -309,7 +309,8 @@ inline constexpr std::uint32_t GeometryVertexPayloadBytesV5(
  * low | high << 16; the decoded value is unchanged, so neighbours never crack.
  */
 inline constexpr std::uint16_t kMeshletV5WidePosition = layout_v5::meshletFlags_widePosition;
-inline constexpr std::uint32_t kMeshletV5KnownFlags = 0x3fu;
+inline constexpr std::uint16_t kMeshletV5Provoking8Bit = layout_v5::meshletFlags_provoking8Bit;
+inline constexpr std::uint32_t kMeshletV5KnownFlags = 0x7fu;
 
 /** Byte offset of the wide high-word stream inside a meshlet's vertex payload. */
 inline constexpr std::uint32_t GeometryPositionHighOffsetV5(std::uint32_t count, const VertexFormatRecordV5& format) {

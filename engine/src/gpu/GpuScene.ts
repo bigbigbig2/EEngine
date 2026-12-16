@@ -2274,6 +2274,10 @@ export class GpuScene {
     });
   }
 
+  get hasPendingMutation(): boolean {
+    return this.pendingMutation !== null;
+  }
+
   /** Internal once-per-frame profiler seam; values are deltas since the prior sample. */
   profilePatchByteDeltas(): Readonly<{
     staticPatchBytes: number;

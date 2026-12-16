@@ -16,7 +16,8 @@ import { join } from "node:path";
 import { contentHash } from "./asset-compiler-store.mjs";
 import { readOfflineSourceImage } from "./offline-source-image.mjs";
 import { decodeOfflineImageBase } from "./offline-image-canonical.mjs";
-import { evaluateCoverage, encodeEcov } from "./vegetation/coverage-descriptor.mjs";
+import { evaluateCoverage, encodeEcov, decodeEcov } from "./vegetation/coverage-descriptor.mjs";
+import { buildSparseOpacityMicromapN3 } from "../.test-dist/geometry/SparseOpacityMicromap.js";
 import { compileCanonicalMaterial } from "../.test-dist/material/CanonicalMaterial.js";
 import { selectAppearanceProductProgram } from "../.test-dist/material/AppearanceGraphCompiler.js";
 import { gltfTextureSourceIndex } from "../.test-dist/loaders/gltf/GltfTextureSource.js";
@@ -156,4 +157,46 @@ export async function stageDomainMaskCoverage(coverages, domain, store, work) {
   const path = join(work, `coverage-${coverage.id}.ecov`);
   await writeFile(path, await store.readBlob(coverage.id, coverage.bytes));
   return path;
+}
+
+const WRAP_TO_ADDRESS = ["repeat", "clamp-to-edge", "mirror-repeat"];
+
+/**
+ * M1 offline N=3 SW-OMM baker from a domain's indices, UVs, and cooked `.ecov` coverage blob.
+ * Returns raw little-endian `Uint8Array` bytes for `eengine-geometry-release-v1` `opacityMicromaps`, or `null`.
+ */
+export function bakeOfflineMaskOmmN3({ indices, uvs, ecovBytes }) {
+  if (!indices || indices.length < 3 || !uvs || !ecovBytes || ecovBytes.byteLength < 56) {
+    return null;
+  }
+  const cov = decodeEcov(ecovBytes);
+  const [a, b, tx, c, d, ty] = cov.affine;
+  const isIdentity = a === 1 && b === 0 && tx === 0 && c === 0 && d === 1 && ty === 0;
+  let transformedUvs = uvs;
+  if (!isIdentity) {
+    transformedUvs = new Float32Array(uvs.length);
+    for (let i = 0; i < uvs.length; i += 2) {
+      const u = uvs[i];
+      const v = uvs[i + 1];
+      transformedUvs[i] = a * u + b * v + tx;
+      transformedUvs[i + 1] = c * u + d * v + ty;
+    }
+  }
+  const omm = buildSparseOpacityMicromapN3({
+    indices,
+    uvs: transformedUvs,
+    alphaSource: {
+      width: cov.width,
+      height: cov.height,
+      data: cov.texels,
+      stride: 1,
+      alphaOffset: 0,
+      addressU: WRAP_TO_ADDRESS[cov.wrapU] ?? "repeat",
+      addressV: WRAP_TO_ADDRESS[cov.wrapV] ?? "repeat"
+    },
+    alphaCutoff: cov.cutoff ?? 0.5,
+    isAlphaTested: true
+  });
+  if (omm.packedWords.length === 0) return null;
+  return new Uint8Array(omm.packedWords.buffer, omm.packedWords.byteOffset, omm.packedWords.byteLength).slice();
 }

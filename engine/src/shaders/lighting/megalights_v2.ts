@@ -35,7 +35,10 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_WGSL
 } from "../../gpu/FinalPixelAbi.js";
 import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
-import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
+import {
+  CLOSURE_PIXEL_FLAG_SLAB2,
+  SPARSE_CLOSURE_POOL_READ_WGSL
+} from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_DATABASE_READ_CHUNK,
@@ -49,6 +52,7 @@ import {
   DEFERRED_CODEC_WGSL,
   DEFERRED_OCT_CODEC_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
+  OPAQUE_DEFERRED_FLAG_CANOPY,
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW
 } from "../deferred_surface_read.js";
@@ -459,9 +463,42 @@ fn ml_eval_brdf_direct(
   let voh = saturate(dot(view_dir, h));
   let base_alpha = max(roughness * roughness, 1.0e-4);
   let radius_clamped = clamp(angular_radius, 0.0, 0.95);
-  let spec_alpha = select(base_alpha, clamp(base_alpha + 0.5 * radius_clamped, 1.0e-4, 1.0), radius_clamped > 0.0);
-  let alpha_ratio = select(1.0, base_alpha / spec_alpha, radius_clamped > 0.0);
-  let spec_norm = alpha_ratio * alpha_ratio;
+  // Exact regime-matched sphere-light GGX convolution (half-vector disk radius rho_h = 0.5 * theta_r):
+  // - Rough-dominant (rho_h <= 0.35 * alpha): exact variance convolution alpha_eff = sqrt(alpha^2 + 0.0625 * theta_r^2)
+  //   with zero MRP shift (exact peak & total energy = 1.0, matches Cycles on glossy metals without flat-top or -32% peak loss).
+  // - Disk-dominant (rho_h >= 1.15 * alpha): Karis MRP shift with exact closed-form quadrature normalization
+  //   alpha^2 / (alpha^2 + rho_h^2), preserving compact hard-edged light disks on smooth r=0.05..0.14 closures with zero Lorentzian halo.
+  var h_spec = h;
+  var noh_spec = noh;
+  var voh_spec = voh;
+  var l_spec = inc_dir;
+  var spec_alpha = base_alpha;
+  var mrp_norm_spec = 1.0;
+  if (radius_clamped > 1.0e-4) {
+    let rho_h = 0.5 * radius_clamped;
+    let mrp_t = smoothstep(0.35 * base_alpha, 1.15 * base_alpha, rho_h);
+    if (mrp_t > 1.0e-4) {
+      let sin_r = sin(radius_clamped * mrp_t);
+      let r_vec = reflect(-view_dir, normal);
+      let c2r = max(dot(inc_dir, r_vec), 0.0) * r_vec - inc_dir;
+      let c2r_len = length(c2r);
+      let l_cand = inc_dir + c2r * clamp(sin_r / max(c2r_len, 1.0e-6), 0.0, 1.0);
+      let l_len2 = dot(l_cand, l_cand);
+      if (l_len2 > 1.0e-12) {
+        l_spec = l_cand * inverseSqrt(l_len2);
+        let hs_raw = l_spec + view_dir;
+        let hs_len2 = dot(hs_raw, hs_raw);
+        if (hs_len2 > 1.0e-12) {
+          h_spec = hs_raw * inverseSqrt(hs_len2);
+          noh_spec = saturate(dot(normal, h_spec));
+          voh_spec = saturate(dot(view_dir, h_spec));
+        }
+      }
+      let a2 = base_alpha * base_alpha;
+      mrp_norm_spec = a2 / max(a2 + mrp_t * rho_h * rho_h, 1.0e-8);
+    }
+    spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
+  }
   let ms_p = clamp(roughness, 0.002, 1.0);
   let ms_p2 = ms_p * ms_p;
   let ms_e = clamp(
@@ -470,34 +507,119 @@ fn ml_eval_brdf_direct(
     1.0
   );
   let ms_comp = vec3f(1.0) + mat_f0 * (1.0 / ms_e - 1.0);
+  let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
+  var eon_rough = 0.0;
+  var f82_tint = vec3f(1.0);
+  var tf_weight = 0.0;
+  var tf_nm = 0.0;
+  var tf_ior = 1.3;
+  var aniso_str = 0.0;
+  var aniso_tan = vec3f(0.0);
+  var fuzz_weight = 0.0;
+  var fuzz_rough = 0.5;
+  var fuzz_color = vec3f(1.0);
+  var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if (closure_pool_active()) {
+    s1 = closure_pool_load_slab1(pixel);
+    if (s1.valid && !revert_m1_openpbr) {
+      eon_rough = closure_slab1_eon_roughness(s1);
+      tf_nm = closure_slab1_thin_film_nm(s1);
+      let s2 = closure_pool_load_slab2(s1);
+      tf_weight = closure_slab2_thin_film_weight(s1, s2);
+      tf_ior = closure_slab2_thin_film_ior(s1, s2);
+      if (s2.valid) {
+        f82_tint = closure_slab2_f82_tint(s2);
+        aniso_str = closure_slab2_anisotropy_strength(s2);
+        aniso_tan = closure_slab2_aniso_tangent(s2, vec3f(0.0));
+        fuzz_weight = closure_slab2_fuzz_weight(s2);
+        fuzz_rough = clamp(closure_slab2_fuzz_roughness(s2), 0.01, 1.0);
+        fuzz_color = closure_slab2_fuzz_color(s2);
+      }
+    }
+  }
   let om = 1.0 - voh;
   let om2 = om * om;
   let om5 = om2 * om2 * om;
-  let f = mat_f0 + (vec3f(1.0) - mat_f0) * om5;
-  let spec_brdf = f * V_GGX_SmithCorrelated(spec_alpha, nol, nov) * D_GGX(spec_alpha * spec_alpha, noh * noh) * ms_comp * spec_norm;
-  var diff_term = mat_diff * clamp(vec3f(1.0) - f, vec3f(0.0), vec3f(1.0));
+  var f = F_OpenPBR_Direct(mat_f0, f82_tint, 1.0, voh_spec, revert_m1_openpbr);
+  if (tf_weight > 0.0 && tf_nm > 0.5) {
+    f = F_ThinFilm_Airy(voh_spec, tf_ior, tf_nm, f, mat_f0, tf_weight);
+  }
+  var dv_spec = 0.0;
+  if (aniso_str > 1.0e-3) {
+    let t_ml = openpbr_orthonormal_tangent(normal, aniso_tan);
+    let b_ml = cross(normal, t_ml);
+    let aa_ml = openpbr_aniso_alphas(spec_alpha, aniso_str);
+    dv_spec = V_GGX_SmithCorrelated_Aniso(
+      aa_ml.x, aa_ml.y, dot(t_ml, view_dir), dot(b_ml, view_dir), dot(t_ml, l_spec), dot(b_ml, l_spec), nov, nol
+    ) * D_GGX_Aniso(aa_ml.x, aa_ml.y, noh_spec, dot(t_ml, h_spec), dot(b_ml, h_spec)) * mrp_norm_spec;
+  } else {
+    dv_spec = V_GGX_SmithCorrelated(spec_alpha, nol, nov) * D_GGX(spec_alpha * spec_alpha, noh_spec * noh_spec) * mrp_norm_spec;
+  }
+  let spec_brdf = f * dv_spec * ms_comp;
+  let eon_diff = openpbr_eon_diffuse_brdf_pi(mat_diff, eon_rough, nol, nov, dot(inc_dir, view_dir));
+  let has_tf_ml = tf_weight > 0.0 && tf_nm > 0.5;
+  var diff_term = eon_diff * openpbr_dielectric_diffuse_trans(mat_f0, f, nov, roughness, has_tf_ml, revert_m1_openpbr);
   var base_atten = vec3f(1.0);
   var coat_rad = vec3f(0.0);
-  if (has_coat_flag && closure_pool_active()) {
-    let s1 = closure_pool_load_slab1(pixel);
+  if (has_coat_flag && s1.valid) {
     let cw = closure_slab1_coat_weight(s1);
     if (cw > 0.0) {
       let cn = closure_slab1_coat_normal(s1, normal);
       let c_nol = saturate(dot(cn, inc_dir));
       let c_noh = saturate(dot(cn, h));
       let cr = closure_slab1_coat_roughness(s1);
+      let c_ior = select(closure_slab1_coat_ior(s1), 1.5, revert_m1_openpbr);
+      let c_dark = select(closure_slab1_coat_darkening(s1), 1.0, revert_m1_openpbr);
+      let c_tint = select(closure_slab1_coat_tint(s1), vec3f(1.0), revert_m1_openpbr);
       let base_ca = max(cr * cr, 1.0e-4);
-      let ca = select(base_ca, clamp(base_ca + 0.5 * radius_clamped, 1.0e-4, 1.0), radius_clamped > 0.0);
-      let cratio = select(1.0, base_ca / ca, radius_clamped > 0.0);
-      let coat_f = (0.04 + 0.96 * om5) * cw;
-      let coat_brdf = D_GGX(ca * ca, c_noh * c_noh) * (0.25 / max(voh * voh, 0.0000039)) * coat_f * (cratio * cratio);
+      var c_noh_eval = c_noh;
+      var c_voh_eval = voh;
+      var coat_ca = base_ca;
+      var mrp_norm_coat = 1.0;
+      if (radius_clamped > 1.0e-4) {
+        let rho_hc = 0.5 * radius_clamped;
+        let mrp_tc = smoothstep(0.35 * base_ca, 1.15 * base_ca, rho_hc);
+        if (mrp_tc > 1.0e-4) {
+          let sin_rc = sin(radius_clamped * mrp_tc);
+          let r_coat = reflect(-view_dir, cn);
+          let c2r_c = max(dot(inc_dir, r_coat), 0.0) * r_coat - inc_dir;
+          let c2r_c_len = length(c2r_c);
+          let lc_cand = inc_dir + c2r_c * clamp(sin_rc / max(c2r_c_len, 1.0e-6), 0.0, 1.0);
+          let lc_len2 = dot(lc_cand, lc_cand);
+          if (lc_len2 > 1.0e-12) {
+            let hc_raw = lc_cand * inverseSqrt(lc_len2) + view_dir;
+            let hc_len2 = dot(hc_raw, hc_raw);
+            if (hc_len2 > 1.0e-12) {
+              let hc = hc_raw * inverseSqrt(hc_len2);
+              c_noh_eval = saturate(dot(cn, hc));
+              c_voh_eval = saturate(dot(view_dir, hc));
+            }
+          }
+          let ca2 = base_ca * base_ca;
+          mrp_norm_coat = ca2 / max(ca2 + mrp_tc * rho_hc * rho_hc, 1.0e-8);
+        }
+        coat_ca = clamp(sqrt(base_ca * base_ca + (1.0 - mrp_tc) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
+      }
+      let coat_f = select(F_Dielectric_Exact(c_ior, c_voh_eval), openpbr_coat_f0(c_ior) + (1.0 - openpbr_coat_f0(c_ior)) * om5, revert_m1_openpbr) * cw;
+      let coat_brdf = D_GGX(coat_ca * coat_ca, c_noh_eval * c_noh_eval) * mrp_norm_coat * (0.25 / max(c_voh_eval * c_voh_eval, 0.0000039)) * coat_f;
       coat_rad = inc_col * (c_nol * coat_brdf);
-      base_atten = (1.0 - coat_f) * mix(vec3f(1.0), closure_slab1_coat_tint(s1), cw);
-      diff_term *= openpbr_coat_tir_ratio(mat_diff, cw);
+      let c_nov = saturate(dot(cn, view_dir));
+      let coat_base_f = select(F_Dielectric_Exact(c_ior, mix(max(c_nov, 0.001), 0.5, cr * cr)) * cw, coat_f, revert_m1_openpbr);
+      base_atten = vec3f(1.0 - coat_base_f) * mix(vec3f(1.0), c_tint, cw);
+      diff_term *= openpbr_coat_tir_ratio_ex(mat_diff, cw, c_ior, c_dark);
     }
   }
+  var fuzz_rad = vec3f(0.0);
+  if (fuzz_weight > 1.0e-4) {
+    let e_fuzz = openpbr_fuzz_directional_albedo(nov, fuzz_rough);
+    let fuzz_max_c = max(fuzz_color.r, max(fuzz_color.g, fuzz_color.b));
+    let fuzz_atten = clamp(1.0 - fuzz_weight * fuzz_max_c * e_fuzz, 0.0, 1.0);
+    base_atten *= fuzz_atten;
+    coat_rad *= fuzz_atten;
+    fuzz_rad = inc_col * (nol * fuzz_weight * e_fuzz * openpbr_fuzz_brdf(inc_dir, view_dir, normal, nov, fuzz_rough)) * fuzz_color;
+  }
   let rad = inc_col * nol;
-  *diff_acc += rad * diff_term * (RECIPROCAL_PI * base_atten);
+  *diff_acc += rad * diff_term * (RECIPROCAL_PI * base_atten) + fuzz_rad;
   *spec_acc += rad * spec_brdf * base_atten + coat_rad;
 }
 `;
@@ -591,23 +713,49 @@ fn ml_eval_rect_analytic(
   }
 
   let light_col = src.color * range_window;
+  let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
   var base_scale = vec3f(1.0);
   var coat_rad = vec3f(0.0);
-  if (has_coat_flag && closure_pool_active()) {
+  var coat_tir_r = vec3f(1.0);
+  var fuzz_rad_r = vec3f(0.0);
+  if (closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
-    let cw = closure_slab1_coat_weight(s1);
-    if (cw > 0.0) {
-      let cn = closure_slab1_coat_normal(s1, normal);
-      let c_ltc = ltc_sample_ggx(closure_slab1_coat_roughness(s1), clamp(dot(cn, view_dir), 0.001, 1.0));
-      let coat_f = (0.04 * c_ltc.norm.x + c_ltc.norm.y) * cw;
-      base_scale = (1.0 - saturate(coat_f)) * mix(vec3f(1.0), closure_slab1_coat_tint(s1), cw);
-      if (has_coat) {
-        coat_rad = light_col * (coat_f * f_coat);
+    if (s1.valid) {
+      if (has_coat_flag) {
+        let cw = closure_slab1_coat_weight(s1);
+        if (cw > 0.0) {
+          let cn = closure_slab1_coat_normal(s1, normal);
+          let c_ior = select(closure_slab1_coat_ior(s1), 1.5, revert_m1_openpbr);
+          let c_dark = select(closure_slab1_coat_darkening(s1), 1.0, revert_m1_openpbr);
+          let c_tint = select(closure_slab1_coat_tint(s1), vec3f(1.0), revert_m1_openpbr);
+          let c_ltc = ltc_sample_ggx(closure_slab1_coat_roughness(s1), clamp(dot(cn, view_dir), 0.001, 1.0));
+          let c_f0 = openpbr_coat_f0(c_ior);
+          let coat_f = (c_f0 * c_ltc.norm.x + c_ltc.norm.y) * cw;
+          base_scale = vec3f(1.0 - saturate(coat_f)) * mix(vec3f(1.0), c_tint, cw);
+          coat_tir_r = openpbr_coat_tir_ratio_ex(mat_diff, cw, c_ior, c_dark);
+          if (has_coat) {
+            coat_rad = light_col * (coat_f * f_coat);
+          }
+        }
+      }
+      if (!revert_m1_openpbr && (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
+        let s2 = closure_pool_load_slab2(s1);
+        let fw = closure_slab2_fuzz_weight(s2);
+        if (fw > 1.0e-4) {
+          let fr = clamp(closure_slab2_fuzz_roughness(s2), 0.01, 1.0);
+          let fc = closure_slab2_fuzz_color(s2);
+          let e_fz = openpbr_fuzz_directional_albedo(saturate(dot(normal, view_dir)), fr);
+          let fz_max_c = max(fc.r, max(fc.g, fc.b));
+          let fz_att = clamp(1.0 - fw * fz_max_c * e_fz, 0.0, 1.0);
+          base_scale *= fz_att;
+          coat_rad *= fz_att;
+          fuzz_rad_r = light_col * fc * (fw * e_fz * f_diff);
+        }
       }
     }
   }
   if (f_diff > 0.0) {
-    *diff_acc += light_col * mat_diff * (f_diff * base_scale);
+    *diff_acc += light_col * mat_diff * coat_tir_r * (f_diff * base_scale) + fuzz_rad_r;
   }
   if (f_spec > 0.0 || any(coat_rad > vec3f(0.0))) {
     let ltc_e = max(ltc_norm.x + ltc_norm.y, 1.0e-4);
@@ -797,7 +945,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   var canopy_atten = 1.0;
-  if (has_coat_flag && closure_pool_active()) {
+  if ((rt2_y & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u && closure_pool_active()) {
     canopy_atten = closure_slab1_canopy_atten(closure_pool_load_slab1(pixel));
   }
   let det_scale = canopy_atten * max(settings.camera_position_exposure.w, 1.0e-6);
@@ -1420,7 +1568,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   var canopy_atten = 1.0;
-  if (has_coat_flag && closure_pool_active()) {
+  if ((rt2_px.y & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u && closure_pool_active()) {
     canopy_atten = closure_slab1_canopy_atten(closure_pool_load_slab1(pixel));
   }
   let st_scale = canopy_atten * max(settings.camera_position_exposure.w, 1.0e-6) * st_inv_pdf;

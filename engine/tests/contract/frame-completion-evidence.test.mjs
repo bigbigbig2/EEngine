@@ -228,3 +228,92 @@ test("three bounded contexts honor profile changes, abort and rejected completio
   await Promise.resolve();
   assert.equal(coordinator.canBeginFrame, false);
 });
+
+test("scene-mutating trailer defers cleanly when frame holds a pending GpuScene patch mutation", async () => {
+  let pendingMutation = false;
+  let trailerEncoded = 0;
+  let wakes = 0;
+  const gpuDevice = {};
+  const pending = [];
+  const coordinator = new FrameCoordinator(
+    {
+      device: gpuDevice,
+      buffer_allocator_main: { evidence: () => ({ cachedBytes: 0, activeBytes: 0, pendingBytes: 0 }) },
+      gpu_scene_if_created: {
+        get hasPendingMutation() {
+          return pendingMutation;
+        }
+      }
+    },
+    (_, label) => {
+      let resolve;
+      const gpuDone = new Promise((yes) => {
+        resolve = yes;
+      });
+      const command = {
+        label,
+        device: gpuDevice,
+        gpuDone,
+        closed: false,
+        submittedAtMs: null,
+        finish(trailers = []) {
+          this.submittedAtMs = performance.now();
+          this.closed = true;
+          for (const trailer of trailers) trailer.closed = true;
+          pendingMutation = false;
+        },
+        abort() {
+          this.closed = true;
+          pendingMutation = false;
+        }
+      };
+      pending.push({ resolve });
+      return command;
+    }
+  );
+  coordinator.onFrameAvailable.add(() => {
+    wakes++;
+  });
+  const trailerCommand = {
+    device: gpuDevice,
+    closed: false,
+    onBeforeFinish: {
+      send1Checked() {
+        if (pendingMutation) throw new Error("GpuScene already has a pending patch mutation");
+        pendingMutation = true;
+        trailerEncoded++;
+      }
+    },
+    abort() {
+      this.closed = true;
+    }
+  };
+  const receipt = coordinator.enqueueTransaction(trailerCommand, () => true);
+  let resolved = false;
+  void receipt.then(() => {
+    resolved = true;
+  });
+
+  // Frame 0 holds a pending GpuScene patch mutation; trailer must defer rather than throw.
+  const frame0 = coordinator.beginFrame(0, "frame-with-patch");
+  pendingMutation = true;
+  wakes = 0;
+  coordinator.submitFrame(frame0);
+  assert.equal(trailerEncoded, 0);
+  assert.equal(resolved, false);
+  assert.equal(coordinator.hasDeferredSceneTransaction, true);
+  assert.equal(coordinator.evidence().pendingTransactions, 1);
+  await Promise.resolve();
+  assert.equal(wakes, 1, "deferred trailer schedules a host wakeup when another frame slot is open");
+
+  // Frame 1 has no pending patch; trailer encodes and commits cleanly.
+  const frame1 = coordinator.beginFrame(1, "frame-clean");
+  coordinator.submitFrame(frame1);
+  await receipt;
+  assert.equal(trailerEncoded, 1);
+  assert.equal(resolved, true);
+  assert.equal(coordinator.hasDeferredSceneTransaction, false);
+  assert.equal(coordinator.evidence().pendingTransactions, 0);
+  coordinator.destroy();
+  for (const item of pending) item.resolve();
+});

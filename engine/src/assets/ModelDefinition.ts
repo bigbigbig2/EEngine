@@ -3,6 +3,7 @@ import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
 import { Transform3D } from "../core/math/Transform3D.js";
 import { mat4Identity, mat4Multiply } from "../core/math/Mat4.js";
 import type { GlbCookMaterialDomain, GlbCookTextureInfo } from "../loaders/gltf/streaming/GlbSceneCatalog.js";
+import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 
 export interface ModelNodeInput {
   readonly id: number;
@@ -53,6 +54,8 @@ export interface ModelPrimitiveInput {
   readonly impostorForce?: boolean;
   /** Diagnostic/comparison override: retains 16^3 canopy volume AO while never switching away from 3D geometry. */
   readonly impostorDisableSwitch?: boolean;
+  /** Optional offline/runtime-baked N=3 SW-OMM for MASK foliage/cutout primitives. */
+  readonly opacityMicromap?: SparseOpacityMicromapN3;
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {

@@ -433,26 +433,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     layout: boostPipe.getBindGroupLayout(0),
     entries: [{ binding: 0, resource: { buffer: boostSink } }]
   });
-  for (let rep = 0; rep < 4; rep++) {
-    const boostEnc = device.createCommandEncoder({ label: `card-g6b-p0-boost-${rep}` });
+  const submitP0KeepAlive = (dispatches) => {
+    const boostEnc = device.createCommandEncoder({ label: "card-g6b-p0-boost" });
     const boostPass = boostEnc.beginComputePass();
     boostPass.setPipeline(boostPipe);
     boostPass.setBindGroup(0, boostBg);
-    for (let k = 0; k < 64; k++) {
+    for (let k = 0; k < dispatches; k++) {
       boostPass.dispatchWorkgroups(2048, 1, 1);
     }
     boostPass.end();
     device.queue.submit([boostEnc.finish()]);
-  }
-  await device.queue.onSubmittedWorkDone();
-  boostSink.destroy();
+  };
 
-  // Warm up pipeline caches + measure median of 7 back-to-back 24-page batches (single deferred mapAsync).
+  // Warm up pipeline caches + ramp NVIDIA WDDM cleanly to P0 boost clock (no idle queue drain before timed pass).
   await runBatch(-1);
   await runBatch(-1);
+  for (let rep = 0; rep < 6; rep++) {
+    submitP0KeepAlive(64);
+  }
   for (let s = 0; s < NUM_TIMED; s++) {
+    submitP0KeepAlive(80);
     await runBatch(s);
   }
+  boostSink.destroy();
   const timedSamples = [];
   if (hasTs) {
     const rEnc = device.createCommandEncoder({ label: "card-g6b-resolve-ts" });
@@ -574,9 +577,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   return {
     useF16: evAfter.microNtcUseF16,
+    useSubgroups: evAfter.microNtcUseSubgroups,
     ringBytes: evAfter.microNtcRingBytes,
     pagesPerBatch: tileCount * 3,
     batch24PagesMs: batch24PagesMs === null ? null : round4(batch24PagesMs),
+    batch24SamplesMs: timedSamples.map(round4),
     p0PsnrDb: round4(q.p0PsnrDb),
     normalAngleDeg: round4(q.normalAngleDeg),
     flipMean: round4(q.flipMean),

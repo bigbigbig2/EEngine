@@ -63,6 +63,8 @@ export interface AppearanceRenderDescriptor {
   readonly depthWrite?: boolean;
   /** Optional [partition0, partition1] cull modes (defaults to ["back", "none"] for OIT; ["back", "front"] for Separate). */
   readonly cullModes?: readonly [GPUCullMode, GPUCullMode];
+  /** Optional WGSL pipeline-overridable constants shared across vertex and fragment stages. */
+  readonly constants?: Readonly<Record<string, GPUPipelineConstantValue>>;
 }
 export interface AppearanceRenderLease {
   readonly key: string;
@@ -254,7 +256,11 @@ export class AppearanceProgramRegistry {
           if (this.failure) {
             throw this.failure;
           }
-          const module = this.device.createShaderModule({ code: snapshot.source });
+          let module = this.shaderModules.get(snapshot.source);
+          if (module === undefined) {
+            module = this.device.createShaderModule({ label: "Appearance/render", code: snapshot.source });
+            this.shaderModules.set(snapshot.source, module);
+          }
           const info = await module.getCompilationInfo();
           const errors = info.messages.filter((message) => message.type === "error");
           if (errors.length) {
@@ -271,13 +277,19 @@ export class AppearanceProgramRegistry {
           const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
           const pipelines: GPURenderPipeline[] = [];
           const cullModes = snapshot.cullModes ?? (["back", "none"] as const);
+          const stageConstants = snapshot.constants ? { constants: { ...snapshot.constants } } : {};
           for (const cullMode of cullModes) {
             pipelines.push(
               await this.device.createRenderPipelineAsync({
                 label: "Native transparency",
                 layout,
-                vertex: { module, entryPoint: snapshot.vertexEntryPoint },
-                fragment: { module, entryPoint: snapshot.fragmentEntryPoint, targets: snapshot.targets },
+                vertex: { module, entryPoint: snapshot.vertexEntryPoint, ...stageConstants },
+                fragment: {
+                  module,
+                  entryPoint: snapshot.fragmentEntryPoint,
+                  targets: snapshot.targets,
+                  ...stageConstants
+                },
                 primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
                 depthStencil: {
                   format: "depth32float",
@@ -600,6 +612,14 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
         )
     )
   );
+  const canonicalConstants =
+    value.constants === undefined
+      ? undefined
+      : Object.freeze(
+          Object.fromEntries(
+            Object.entries(value.constants).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          )
+        );
   return Object.freeze({
     source: value.source,
     ...(value.deferredLighting ? { deferredLighting: Object.freeze({ ...value.deferredLighting }) } : {}),
@@ -609,6 +629,7 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
     ...(value.workgroupStorageBytes === undefined
       ? {}
       : { workgroupStorageBytes: value.workgroupStorageBytes }),
+    ...(canonicalConstants !== undefined ? { constants: canonicalConstants } : {}),
     groups: Object.freeze(groups)
   });
 }

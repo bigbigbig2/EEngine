@@ -219,11 +219,28 @@ ${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(4
         if ((instance.flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u) {
           shadow_foliage_culled = true;
         }
+        let ws = hierarchy_transform_sphere(instance.bounds_sphere, transform);
+        let ws_finite =
+          ws.radius > 0.0 &&
+          all(ws.center == ws.center) &&
+          ws.radius == ws.radius &&
+          all(abs(ws.center) < vec3f(1e19));
         let max_at_dist = shadow_alpha_tested_max_dist();
-        if (!shadow_foliage_culled && max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
-          let ws = hierarchy_transform_sphere(instance.bounds_sphere, transform);
+        if (!shadow_foliage_culled && ws_finite && max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
           let cam_dist = length(ws.center - shadow_tiles.wpo_origin_dist.xyz) - ws.radius;
           if (cam_dist > max_at_dist) {
+            shadow_foliage_culled = true;
+          }
+        }
+        // Light-view instance-level dirty-tile & sub-texel shadow caster culling:
+        // reject instances whose tight world sphere misses all dirty shadow pages or projects
+        // strictly smaller than cull.wind.y texels in the finest dirty VSM page it intersects.
+        if (!shadow_foliage_culled && ws_finite) {
+          let padded_ws = EEngineWorldSphere(ws.center, ws.radius + wind_pad);
+          let shadow_texel = hierarchy_shadow_texel_layer(padded_ws, static_only);
+          if (shadow_texel >= 3.402823466e38) {
+            shadow_foliage_culled = true;
+          } else if (cull.wind.y > 0.0 && (padded_ws.radius * 2.0) < shadow_texel * cull.wind.y) {
             shadow_foliage_culled = true;
           }
         }

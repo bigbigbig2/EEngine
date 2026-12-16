@@ -88,14 +88,18 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let specColor = max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
   let coat = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   let coatR = clamp(${scalar("coatRoughness", "0.08")}, 0.002, 1.0);
-  // OpenPBR / Cycles Principled v2 dual-interface unification with primary NativeSurface:
-  // 1) Relative base dielectric IOR eta_s = mix(ior, ior / 1.5, coat) (eliminates +96% double Fresnel).
+  let coatIor = clamp(${scalar("coatIor", "1.5")}, 1.0, 2.5);
+  let coatDark = clamp(${scalar("coatDarkening", "1.0")}, 0.0, 1.0);
+  let coatTint = clamp(${vector("coatTint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0));
+  // OpenPBR 1.1 / Cycles Principled v2 dual-interface unification with primary NativeSurface:
+  // 1) Preserve base dielectric IOR under clearcoat (glTF KHR_materials_clearcoat & Cycles Principled v2 closure.h:364).
   // 2) Coat-induced base roughness broadening r_b' = (r_b^4 + 2 * coat * r_c^4)^(1/4).
-  // 3) Clearcoat TIR diffuse darkening Delta(rho_d, K0 = 0.59635), exact 1.0 at rho_d = 1 (White Furnace).
-  let etaS = mix(ior, ior * (1.0 / 1.5), coat);
-  let f0Diel = (etaS - 1.0) / (etaS + 1.0);
+  // 3) Clearcoat TIR diffuse darkening Delta(rho_d, K0(coatIor)) * coatTint transmission.
+  let f0Diel = (ior - 1.0) / (ior + 1.0);
+  // M1 glTF KHR_materials_specular / OpenPBR 1.1: specular weight & color modulate dielectric F0 only (never metallic conductors).
+  let dielectricF0 = min(vec3f(f0Diel * f0Diel) * specColor, vec3f(1.0)) * specWeight;
   let f0Base = clamp(
-    mix(vec3f(f0Diel * f0Diel), min(color, vec3f(1.0)), metallic) * specWeight * specColor,
+    mix(dielectricF0, min(color, vec3f(1.0)), metallic),
     vec3f(0.0),
     vec3f(1.0)
   );
@@ -107,20 +111,27 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
     coat > 0.0
   );
   // Floorless sqrt encoding matching deferred RT1 codec: preserves un-smeared OpenPBR base lobe (f0Base, r_b')
-  // and packs independent clearcoat (coatFactor, sqrt(coatRoughness)) into emission.w (0 B extra VRAM).
+  // and packs independent clearcoat (coatFactor, sqrt(coatRoughness), normalized coatIor) into emission.w (0 B extra VRAM).
   let specWord = pack4x8unorm(vec4f(sqrt(f0Base), sqrt(roughness)));
-  let coatWord = select(0u, pack4x8unorm(vec4f(coat, sqrt(coatR), 0.0, 0.0)), coat > 0.0);
-  let baseDiff = color * (1.0 - metallic);
-  let k0 = 0.59635;
-  let tirRatio = select(
-    vec3f(1.0),
-    mix(vec3f(1.0), vec3f(1.0 - k0) / max(vec3f(1.0) - min(baseDiff, vec3f(1.0)) * k0, vec3f(1.0e-4)), coat),
+  let coatWord = select(
+    0u,
+    pack4x8unorm(vec4f(coat, sqrt(coatR), clamp((coatIor - 1.0) * (1.0 / 1.5), 0.0, 1.0), 0.0)),
     coat > 0.0
   );
+  let baseDiff = color * (1.0 - metallic);
+  let coatEAvg = (coatIor - 1.0) / (4.08567 + 1.00071 * coatIor);
+  let k0 = clamp(1.0 - (1.0 - coatEAvg) / (coatIor * coatIor), 0.0, 0.99);
+  let coatEff = clamp(coat * coatDark, 0.0, 1.0);
+  let tirRatio = select(
+    vec3f(1.0),
+    mix(vec3f(1.0), vec3f(1.0 - k0) / max(vec3f(1.0) - min(baseDiff, vec3f(1.0)) * k0, vec3f(1.0e-4)), coatEff),
+    coatEff > 0.0
+  );
+  let coatTrans = select(vec3f(1.0), mix(vec3f(1.0), coatTint, coat), coat > 0.0);
   let emission = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
-  return GiHitMaterial(baseDiff * tirRatio, emission, normal, bitcast<f32>(specWord), bitcast<f32>(coatWord));
+  return GiHitMaterial(baseDiff * tirRatio * coatTrans, emission, normal, bitcast<f32>(specWord), bitcast<f32>(coatWord));
 }`}
 `;
 }

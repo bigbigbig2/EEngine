@@ -122,7 +122,7 @@ const entries = [
     file: "engine/tests/oracle/card-g-surface-closure-vt-gpu.mjs",
     entry: "runCardGSurfaceClosureVtGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["timestamp-query", "texture-compression-bc", "texture-formats-tier1"],
+    requiredFeatures: ["timestamp-query", "texture-compression-bc", "texture-formats-tier1", "shader-f16", "subgroups"],
     allowPrefixes: [
       ".local/extreme-web-asset/",
       "engine/src/render/assets/",

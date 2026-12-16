@@ -30,7 +30,11 @@ import {
 } from "../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../gpu/GpuLocalLightWorkAbi.js";
 import { AMBIENT_FILL_WGSL } from "./ambient_fill.js";
-import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "./lighting_brdf.js";
+import {
+  LIGHTING_BRDF_MATH_WGSL,
+  LIGHTING_BRDF_TYPES_WGSL,
+  OPENPBR_CLOSURE_MATH_WGSL
+} from "./lighting_brdf.js";
 import { ltcGgxWgsl } from "./ltc_ggx.js";
 import {
   RESTIR_DI_CORE_WGSL,
@@ -47,7 +51,11 @@ import {
 } from "../render/reflections/SssrAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { INLINE_VBAO_MATH_WGSL, inlineVbaoPass2BWgsl } from "./ao/inline_vbao.js";
-import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
+import {
+  CLOSURE_PIXEL_FLAG_SLAB2,
+  CLOSURE_PIXEL_FLAG_THIN_FILM,
+  SPARSE_CLOSURE_POOL_READ_WGSL
+} from "../gpu/SparseTileClosurePoolAbi.js";
 import {
   DEFERRED_CODEC_WGSL,
   DEFERRED_LOCAL_UNPACK_WGSL,
@@ -245,6 +253,7 @@ fn deferred_surface_write(
   receives_shadow: bool
 ) -> DeferredPackedMrt {
   let packed = deferred_pack_mrt(
+    pixel,
     material,
     mapped_normal,
     geometry_normal,
@@ -3847,6 +3856,7 @@ fn deferred_finite_vec3(v: vec3f) -> bool {
   return all(v == v) && all(abs(v) <= vec3f(3.402823e38));
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
+${OPENPBR_CLOSURE_MATH_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${NATIVE_DIFFUSE_AO_WGSL}
@@ -4373,6 +4383,13 @@ fn deferred_upsample_half_gi(
     var lds_found = false;
     var lds_cr = vec2f(0.0);
     var lds_near_vis = 1.0;
+    // Narrow 1-3 px bevels / chamfers (e.g. tile side edges whose normal is orthogonal to front-face probes)
+    // share the exact same 3D object depth as their adjacent valid half-res tap; preserve same-object GI
+    // (strictly gated by s_rel <= 0.06 & 3D proximity <= 0.18 m so Card F6 foreground pillars never pull
+    // distant bright background courtyards) instead of stamping pitch-black NATIVE_GI_UNRESOLVED_SKY.
+    let bevel_max_dist2 = max(0.18, 0.025 * view_depth) * max(0.18, 0.025 * view_depth);
+    var lds_bevel_dist2 = bevel_max_dist2;
+    var lds_bevel_slot = 0xffffffffu;
     for (var s = 0u; s < 36u; s++) {
       let sm = wg_gi_meta[s];
       if (sm.y == 0u || f32(wg_gi_diff[s].a) <= 0.0) {
@@ -4386,12 +4403,22 @@ fn deferred_upsample_half_gi(
       let s_nd = saturate(dot(shading_normal, s_hn));
       var score: f32;
       if (plane_up_on) {
-        if (s_rel > 0.35 || s_nd < 0.25) {
+        if (s_rel > 0.35) {
           continue;
         }
         let s_hc = clamp(wg_half_origin + vec2i(i32(s % 6u), i32(s / 6u)), vec2i(0), half_hi);
         let s_dpx = (vec2f(s_hc) * 2.0 + vec2f(1.0)) - pixel_f;
         let s_dp = view_dir * ((view_depth - s_hz) * inv_vz) + (d_ray_dx * s_dpx.x + d_ray_dy * s_dpx.y) * s_hz;
+        if (s_rel <= 0.06) {
+          let s_dist2 = dot(s_dp, s_dp);
+          if (s_dist2 < lds_bevel_dist2) {
+            lds_bevel_dist2 = s_dist2;
+            lds_bevel_slot = s;
+          }
+        }
+        if (s_nd < 0.25) {
+          continue;
+        }
         let s_d_plane = max(abs(dot(s_dp, geom_normal)), abs(dot(s_dp, s_hn)));
         if (s_d_plane > plane_hard * 1.5) {
           continue;
@@ -4410,6 +4437,13 @@ fn deferred_upsample_half_gi(
         lds_near_vis = saturate(s_zv.y);
         lds_found = true;
       }
+    }
+    if (!lds_found && lds_bevel_slot < 36u) {
+      lds_found = true;
+      lds_slot = lds_bevel_slot;
+      let bm = wg_gi_meta[lds_bevel_slot];
+      lds_cr = unpack4x8unorm(bm.x).zw;
+      lds_near_vis = saturate(unpack2x16float(bm.y).y);
     }
     if (lds_found) {
       out.diff_valid = wg_gi_diff[lds_slot];
@@ -4543,15 +4577,16 @@ fn main(
   let mat_occ = diff_occ.a;
   let mat_roughness = deferred_decode_roughness(f0_r.a);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && closure_pool_active();
+  let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
+  let pool_active = closure_pool_active();
+  var env_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if (pool_active) {
+    env_s1 = closure_pool_load_slab1(pixel);
+  }
+  let has_ext = env_s1.valid;
   let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && has_ext;
   let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;
   let lighting_mode = shading_view.lighting_mode;
-
-  var env_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-  if (has_ext) {
-    env_s1 = closure_pool_load_slab1(pixel);
-  }
   ${
     hasAo
       ? `var vbao_packed0 = 0x00ffffffu;
@@ -4607,7 +4642,7 @@ fn main(
   ${
     profile.physicalSun
       ? `var vsm_debug_active = false;
-  var vsm_debug_rgb = vec3f(0.0);`
+  var vsm_debug_rgb = vec3f(0.0);${gi ? "\n  var sunlit_vis = 0.0;" : ""}`
       : ""
   }
   {
@@ -4644,10 +4679,21 @@ fn main(
       let h = normalize(sun_dir + direction);
       let vo_h = saturate(dot(direction, h));
       let no_h = saturate(dot(normal, h));
-      var base_atten_sun = 1.0;
+      var base_atten_sun = vec3f(1.0);
       var coat_factor_sun = 0.0;
+      var coat_ior_sun = 1.5;
+      var coat_dark_sun = 1.0;
       var coat_no_l = 0.0;
       var coat_brdf = 0.0;
+      var coat_fuzz_atten_sun = 1.0;
+      var fuzz_brdf_sun = vec3f(0.0);
+      var eon_rough_sun = 0.0;
+      var f82_tint_sun = vec3f(1.0);
+      var tf_weight_sun = 0.0;
+      var tf_nm_sun = 0.0;
+      var tf_ior_sun = 1.3;
+      var aniso_str_sun = 0.0;
+      var aniso_tan_sun = vec3f(0.0);
       var has_sub = false;
       var sub_val = 0.0;
       var sub_thick = 0.35;
@@ -4655,66 +4701,96 @@ fn main(
       var canopy_sun = 1.0;
       if (env_s1.valid) {
         let s1_s = env_s1;
-        if (s1_s.valid) {
-          if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
-            canopy_sun = closure_slab1_canopy_atten(s1_s);
+        if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
+          canopy_sun = closure_slab1_canopy_atten(s1_s);
+        }
+        if (!revert_m1_openpbr) {
+          eon_rough_sun = closure_slab1_eon_roughness(s1_s);
+          tf_nm_sun = closure_slab1_thin_film_nm(s1_s);
+        }
+        if (HAS_COAT && has_coat) {
+          let cf = closure_slab1_coat_weight(s1_s);
+          coat_factor_sun = cf;
+          if (cf > 0.0) {
+            let cr = closure_slab1_coat_roughness(s1_s);
+            let cn = closure_slab1_coat_normal(s1_s, normal);
+            coat_ior_sun = select(closure_slab1_coat_ior(s1_s), 1.5, revert_m1_openpbr);
+            coat_dark_sun = select(closure_slab1_coat_darkening(s1_s), 1.0, revert_m1_openpbr);
+            let coat_tint_s = select(closure_slab1_coat_tint(s1_s), vec3f(1.0), revert_m1_openpbr);
+            let coat_no_h = saturate(dot(cn, h));
+            coat_no_l = saturate(dot(cn, sun_dir));
+            // Exact 1D half-vector variance of uniform 0.53 deg solar disk (theta_r = 0.00465 rad):
+            // (1/4) * (theta_r / 2)^2 = (theta_r / 4)^2 = 1.35140625e-6; prevents r=0.002 Inf/NaN and matches Cycles.
+            let coat_a_raw = cr * cr;
+            let coat_a = sqrt(coat_a_raw * coat_a_raw + 1.35140625e-6);
+            let coat_a2 = coat_a * coat_a;
+            let om = 1.0 - vo_h;
+            let om2 = om * om;
+            let c_f0 = openpbr_coat_f0(coat_ior_sun);
+            let c_fres = select(F_Dielectric_Exact(coat_ior_sun, vo_h), c_f0 + (1.0 - c_f0) * (om2 * om2 * om), revert_m1_openpbr) * cf;
+            let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
+            coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
+            // OpenPBR 1.1 / Cycles Principled v2 outgoing coat transmission: base layer beneath clearcoat is
+            // attenuated by 1 - coat_weight * E_coat(NoV, cr) along the view exit angle (not half-vector VoH).
+            let coat_no_v = saturate(dot(cn, direction));
+            let coat_base_f = select(F_Dielectric_Exact(coat_ior_sun, mix(max(coat_no_v, 0.001), 0.5, cr * cr)) * cf, c_fres, revert_m1_openpbr);
+            base_atten_sun = vec3f(1.0 - coat_base_f) * mix(vec3f(1.0), coat_tint_s, cf);
           }
-          if (HAS_COAT && has_coat) {
-            let cf = closure_slab1_coat_weight(s1_s);
-            coat_factor_sun = cf;
-            if (cf > 0.0) {
-              let cr = closure_slab1_coat_roughness(s1_s);
-              let cn = closure_slab1_coat_normal(s1_s, normal);
-              let coat_no_h = saturate(dot(cn, h));
-              coat_no_l = saturate(dot(cn, sun_dir));
-              // Energy-conserving variance convolution with 0.53° physical sun half-angle (0.002325 rad) prevents r=0.002 Inf/NaN.
-              let coat_a_raw = cr * cr;
-              let coat_a = sqrt(coat_a_raw * coat_a_raw + 5.405625e-6);
-              let coat_a2 = coat_a * coat_a;
-              let om = 1.0 - vo_h;
-              let om2 = om * om;
-              let c_fres = (0.04 + 0.96 * (om2 * om2 * om)) * cf;
-              let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
-              coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
-              base_atten_sun = 1.0 - c_fres;
+        }
+        let s2_s = closure_pool_load_slab2(s1_s);
+        if (!revert_m1_openpbr) {
+          tf_weight_sun = closure_slab2_thin_film_weight(s1_s, s2_s);
+          tf_ior_sun = closure_slab2_thin_film_ior(s1_s, s2_s);
+          if (s2_s.valid) {
+            f82_tint_sun = closure_slab2_f82_tint(s2_s);
+            aniso_str_sun = closure_slab2_anisotropy_strength(s2_s);
+            aniso_tan_sun = closure_slab2_aniso_tangent(s2_s, vec3f(0.0));
+            let fw_s = closure_slab2_fuzz_weight(s2_s);
+            if (fw_s > 1.0e-4) {
+              let fr_s = clamp(closure_slab2_fuzz_roughness(s2_s), 0.01, 1.0);
+              let fc_s = closure_slab2_fuzz_color(s2_s);
+              let e_fuzz_s = openpbr_fuzz_directional_albedo(no_v, fr_s);
+              let fuzz_max_s = max(fc_s.r, max(fc_s.g, fc_s.b));
+              coat_fuzz_atten_sun = clamp(1.0 - fw_s * fuzz_max_s * e_fuzz_s, 0.0, 1.0);
+              base_atten_sun *= coat_fuzz_atten_sun;
+              fuzz_brdf_sun = fc_s * (fw_s * e_fuzz_s * openpbr_fuzz_brdf(sun_dir, direction, normal, no_v, fr_s));
             }
           }
-          if (HAS_TRANSLUCENCY && has_translucent) {
-            let s2_s = closure_pool_load_slab2(s1_s);
-            if (s2_s.valid) {
-              let tw = closure_slab2_translucency_weight(s2_s);
-              sub_tint = closure_slab2_translucency_color(s2_s) * tw;
-              has_sub = tw > 0.0 && any(sub_tint > vec3f(0.0));
-              if (has_sub) {
-                sub_thick = saturate(closure_slab2_subsurface_thickness(s2_s));
-                let sub_pow = max(closure_slab2_subsurface_power(s2_s), 0.5);
-                let fwd = exp2(saturate(dot(direction, -sun_dir)) * sub_pow - sub_pow);
-                let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
-                sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
-              }
-            }
+        }
+        if (HAS_TRANSLUCENCY && has_translucent && s2_s.valid) {
+          let tw = closure_slab2_translucency_weight(s2_s);
+          sub_tint = closure_slab2_translucency_color(s2_s) * tw;
+          has_sub = tw > 0.0 && any(sub_tint > vec3f(0.0));
+          if (has_sub) {
+            sub_thick = saturate(closure_slab2_subsurface_thickness(s2_s));
+            let sub_pow = max(closure_slab2_subsurface_power(s2_s), 0.5);
+            let fwd = exp2(saturate(dot(direction, -sun_dir)) * sub_pow - sub_pow);
+            let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
+            sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
           }
         }
       }
       if (no_l != 0.0 || (has_sub && sub_val != 0.0) || (has_coat && coat_no_l != 0.0 && coat_brdf != 0.0)) {
         let mat_micro = deferred_micro_aperture(no_l_raw, mat_occ);
         ${
-          hasAo
+          hasAo && !sunShadows
             ? `let sun_vp = wg_vbao_half[((local_id.y >> 1u) + 1u) * 6u + ((local_id.x >> 1u) + 1u)];
         let sun_vp_z = unpack2x16float(sun_vp.y).y;
         let sun_vp_ok = sun_vp_z > 1.0e-4 && abs(sun_vp_z - view_depth) <= max(0.08, 0.06 * view_depth);
         let scr_micro = deferred_micro_aperture(dot(select(normal, vbao_unpack_oct8(sun_vp.y & 0xffffu), sun_vp_ok), sun_dir), select(1.0, unpack4x8unorm(sun_vp.x).x, sun_vp_ok));`
-            : `let scr_micro = deferred_micro_aperture(no_l_raw, 1.0);`
+            : `let scr_micro = 1.0;`
         }
+        // When ray-traced CWBVH-8 + screen-depth contact sunShadows is active, do not double-shadow
+        // sunlit rims with 1.0 m-radius half-res VBAO scr_micro; preserve baked material micro-cavity mat_micro.
         let vis_rgb = min(clamp(sun_shadow_rgb, vec3f(0.0), vec3f(1.0)), vec3f(min(mat_micro, scr_micro)));
-        let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));
+        let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));${gi ? "\n        if (no_l > 0.01) { sunlit_vis = vis; }" : ""}
         let receives_shadow = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
         if (!(${sunShadows ? "receives_shadow && vis == 0.0" : "false"})) {
           var incident = atmosphere_sun_irradiance_uniform(position, native_physical_sun);
           ${clouds ? "incident *= cloud_solar_world(position);" : ""}
           incident *= select(vec3f(1.0), vis_rgb / max(vis, 1.0e-4), vis > 1.0e-4);
           let base_a_raw = mat_roughness * mat_roughness;
-          let base_a = sqrt(base_a_raw * base_a_raw + 5.405625e-6);
+          let base_a = sqrt(base_a_raw * base_a_raw + 1.35140625e-6);
           let sun_dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, mat_roughness);
           cached_dfg_u = pack2x16float(sun_dfg);
           has_cached_dfg = true;
@@ -4722,13 +4798,44 @@ fn main(
           let f0_sun = unpack4x8unorm(rt1_packed).rgb;
           let mat_diffuse_s = d_sun * d_sun;
           let mat_f0_s = f0_sun * f0_sun;
-          let spec_b = deferred_brdf_ggx(no_l, no_v, no_h, vo_h, mat_f0_s, base_a) *
-            environment_dfg_energy_compensation(sun_dfg, mat_f0_s);
-          let sun_om = 1.0 - saturate(vo_h);
-          let sun_om2 = sun_om * sun_om;
-          let sun_f = mat_f0_s + (vec3f(1.0) - mat_f0_s) * (sun_om2 * sun_om2 * sun_om);
-          let sun_coat_tir = environment_coat_tir_ratio(mat_diffuse_s, coat_factor_sun);
-          let diff_brdf = mat_diffuse_s * sun_coat_tir * clamp(vec3f(1.0) - sun_f, vec3f(0.0), vec3f(1.0)) * RECIPROCAL_PI;
+          var sun_f = F_OpenPBR_Direct(mat_f0_s, f82_tint_sun, 1.0, vo_h, revert_m1_openpbr);
+          if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5) {
+            sun_f = F_ThinFilm_Airy(vo_h, tf_ior_sun, tf_nm_sun, sun_f, mat_f0_s, tf_weight_sun);
+          }
+          var dv_sun = 0.0;
+          if (aniso_str_sun > 1.0e-3) {
+            let t_s = openpbr_orthonormal_tangent(normal, aniso_tan_sun);
+            let b_s = cross(normal, t_s);
+            let aa_s = openpbr_aniso_alphas(base_a, aniso_str_sun);
+            dv_sun = V_GGX_SmithCorrelated_Aniso(
+              aa_s.x, aa_s.y, dot(t_s, direction), dot(b_s, direction), dot(t_s, sun_dir), dot(b_s, sun_dir), no_v, no_l
+            ) * D_GGX_Aniso(aa_s.x, aa_s.y, no_h, dot(t_s, h), dot(b_s, h));
+          } else {
+            let alpha2_s = base_a * base_a;
+            let denom_s = no_h * no_h * (alpha2_s - 1.0) + 1.0;
+            let d_ggx_s = alpha2_s / (PI * denom_s * denom_s);
+            let lv_s = no_l * sqrt(fma(no_v * no_v, 1.0 - alpha2_s, alpha2_s));
+            let ll_s = no_v * sqrt(fma(no_l * no_l, 1.0 - alpha2_s, alpha2_s));
+            dv_sun = (0.5 / max(lv_s + ll_s, EPSILON)) * d_ggx_s;
+          }
+          let spec_b = sun_f * dv_sun * environment_dfg_energy_compensation(sun_dfg, mat_f0_s);
+          let sun_coat_tir = environment_coat_tir_ratio_ex(mat_diffuse_s, coat_factor_sun, coat_ior_sun, coat_dark_sun);
+          let eon_diff_s = openpbr_eon_diffuse_brdf_pi(mat_diffuse_s, eon_rough_sun, no_l, no_v, dot(sun_dir, direction));
+          // OpenPBR 1.1 / Cycles Principled v2 rough-dielectric diffuse transmittance using the already-sampled
+          // height-correlated Smith GGX sun_dfg LUT (0 extra texture reads, matches Phase 2 IBL & Cycles main.glossCol
+          // to <0.0015 across grazing rough dielectrics; partial metals cap dielectric F0 at 0.04).
+          let f0_max_s = max(mat_f0_s.r, max(mat_f0_s.g, mat_f0_s.b));
+          let diff_f0_s = mix(mat_f0_s, min(mat_f0_s, vec3f(0.04)), smoothstep(0.08, 0.12, f0_max_s));
+          var sun_diff_spec_e = environment_dfg_multi_scatter(sun_dfg, diff_f0_s);
+          if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5 && f0_max_s <= 0.12) {
+            sun_diff_spec_e = F_ThinFilm_Airy(no_v, tf_ior_sun, tf_nm_sun, sun_diff_spec_e, diff_f0_s, tf_weight_sun);
+          }
+          let sun_diff_trans = select(
+            environment_ibl_diffuse_energy(sun_diff_spec_e),
+            clamp(vec3f(1.0) - sun_f, vec3f(0.0), vec3f(1.0)),
+            revert_m1_openpbr
+          );
+          let diff_brdf = eon_diff_s * sun_coat_tir * sun_diff_trans * RECIPROCAL_PI;
           var diff_term = diff_brdf * (no_l * vis);
           var transmitted = vec3f(0.0);
           if (has_sub && vis > 0.0) {
@@ -4737,14 +4844,14 @@ fn main(
             diff_term = mix(scattered, diff_brdf, v2 * v2) * (no_l * vis);
             transmitted = incident * scattered * mix(vis, 1.0, 0.15 * (1.0 - sub_thick)) * base_atten_sun;
           }
+          let fuzz_sun_rad = incident * (no_l * vis) * fuzz_brdf_sun;
+          let coat_sun_rad = select(vec3f(0.0), incident * (coat_no_l * vis * coat_fuzz_atten_sun) * coat_brdf, has_coat);
           let contrib = (incident * diff_term + incident * (no_l * vis) * spec_b) * base_atten_sun +
-            transmitted +
-            select(vec3f(0.0), incident * (coat_no_l * vis) * coat_brdf, has_coat);
+            transmitted + fuzz_sun_rad + coat_sun_rad;
           if (deferred_finite_vec3(contrib)) {
             direct += contrib * canopy_sun;
-            let sun_spec_contrib = (incident * (no_l * vis) * spec_b * base_atten_sun +
-              select(vec3f(0.0), incident * (coat_no_l * vis) * coat_brdf, has_coat)) * canopy_sun;
-            view_spec += sun_spec_contrib;${T(" t_sun += contrib * canopy_sun; t_sun_diff += (incident * diff_term * base_atten_sun + transmitted) * canopy_sun; t_sun_spec += sun_spec_contrib;")}
+            let sun_spec_contrib = (incident * (no_l * vis) * spec_b * base_atten_sun + coat_sun_rad) * canopy_sun;
+            view_spec += sun_spec_contrib;${T(" t_sun += contrib * canopy_sun; t_sun_diff += (incident * diff_term * base_atten_sun + transmitted + fuzz_sun_rad) * canopy_sun; t_sun_spec += sun_spec_contrib;")}
           }
         }
       }
@@ -4757,9 +4864,12 @@ fn main(
   // Fold diffuse * base_attenuation into direct BEFORE Phase 3 reflections and pack coat_rad_baseline into rgb9e5.
   var radiance = vec3f(0.0);
   var coat_rad_packed = 0u;
-  var base_attenuation = 1.0;
+  var base_attenuation = vec3f(1.0);
   var coat_fresnel_val = 0.0;
   var coat_specular_ao = 1.0;
+  var fuzz_atten_p3 = 1.0;
+  var aniso_s_p3 = 0.0;
+  var aniso_t_p3 = vec3f(0.0);
   var gi_reactive_val = 0.0;
   ${
     hasDebugView
@@ -4780,7 +4890,15 @@ fn main(
     let mat_f0 = f0_p2 * f0_p2;
     var diffuse = vec3f(0.0);${T("\n    var diffuse_env = vec3f(0.0);")}
     let n_dot_v = saturate(dot(normal, direction));
-    let reflection = reflect(-direction, normal);
+    var reflection = reflect(-direction, normal);
+    if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
+      let s2_aniso = closure_pool_load_slab2(env_s1);
+      let aniso_s = closure_slab2_anisotropy_strength(s2_aniso);
+      if (aniso_s > 1.0e-3) {
+        aniso_s_p3 = aniso_s;
+        aniso_t_p3 = openpbr_orthonormal_tangent(normal, closure_slab2_aniso_tangent(s2_aniso, vec3f(0.0)));
+      }
+    }
     let inv_half_gi_scale = 1.0 / clamp(settings.camera_position_exposure.w, 1.0e-4, 1.0e4);
 
     ${
@@ -4827,9 +4945,17 @@ fn main(
       single_diff
     );
     let gi_far_sky = select(1.0, gi_sky, indoor_proven);
+    // Unresolved sub-probe gaps (e.g. distant sunlit ground seen through <16 px foreground slits) lack a
+    // depth-matching screen probe (gi_valid == 0, gi_sky == 0.002). Directly sunlit upward faces have
+    // unobstructed line of sight to the open sky (sunlit_vis == 0 in all rooms & shadows -> 0% indoor leak).
+    let unresolved_gap_sky = ${
+      profile.physicalSun
+        ? "select(gi_sky, max(gi_sky, sunlit_vis * smoothstep(0.05, 0.65, normal.y) * 0.95), gi_valid <= 1.0e-4 && sunlit_vis > 0.05)"
+        : "gi_sky"
+    };
     let gi_fallback_sky = select(
       mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade),
-      select(1.0, gi_sky, gi_active && plane_up_on_p2),
+      select(1.0, unresolved_gap_sky, gi_active && plane_up_on_p2),
       single_diff
     );
     let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * inv_half_gi_scale;
@@ -4899,13 +5025,54 @@ fn main(
       let gi_has_spec = gi_active && gi_valid > 1.0e-4;
       if (gi_has_spec) {
         radiance = vec3f(half_gi.spec_sky.rgb) * inv_half_gi_scale;${T("\n        t_rad_env = min(vec3f(half_gi.env_spec.rgb) * inv_half_gi_scale, radiance);")}
+        if (aniso_s_p3 > 1.0e-3) {
+          // 5-tap Cauchy-quantile anisotropic GGX IBL streak along major rough tangent T at minor roughness sqrt(alpha_y):
+          // replaces distorted 1-tap bent_n retro-reflection while fusing sky taps (r.y >= 0) with GI bounce (r.y < 0).
+          let aa_aniso = openpbr_aniso_alphas(mat_roughness * mat_roughness, aniso_s_p3);
+          let sigma_t = sqrt(max(aa_aniso.x * aa_aniso.x - aa_aniso.y * aa_aniso.y, 0.0));
+          let r_minor = clamp(sqrt(aa_aniso.y), 0.02, 1.0);
+          let offsets = array<f32, 5>(-1.3763819, -0.5095254, 0.0, 0.5095254, 1.3763819);
+          var aniso_acc = vec3f(0.0);
+          var aniso_w = 0.0;
+          let ground_ref = radiance;
+          let aniso_sky_vis = smoothstep(0.0, 0.25, saturate(gi_sky));
+          for (var tap = 0u; tap < 5u; tap = tap + 1u) {
+            let hk = normalize(normal + aniso_t_p3 * (sigma_t * offsets[tap]));
+            let rk = reflect(-direction, hk);
+            let wk = clamp(dot(rk, normal), 0.05, 1.0);
+            let sky_tap = sample_native_environment_atlas(environment_specular, environment_sampler, rk, r_minor);
+            let sky_m = smoothstep(-0.04, 0.04, rk.y) * aniso_sky_vis;
+            aniso_acc += mix(ground_ref, sky_tap, sky_m) * wk;
+            aniso_w += wk;
+          }
+          let env_aniso_rad = aniso_acc / max(aniso_w, 1.0e-4);
+          let aniso_blend = clamp(aniso_s_p3 * 0.92, 0.0, 0.95);
+          radiance = mix(radiance, env_aniso_rad, aniso_blend);${T("\n          t_rad_env = mix(t_rad_env, env_aniso_rad, aniso_blend);")}
+        }
         if (gi_fade < 0.9999) {
           let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
           radiance = mix(env_rad, radiance, gi_fade);${T("\n          t_rad_env = mix(env_rad, t_rad_env, gi_fade);")}
         }
       } else {
-        let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
-        radiance = env_rad * select(1.0, gi_spec_vis, gi_active);${T("\n        t_rad_env = radiance;")}
+        if (aniso_s_p3 > 1.0e-3) {
+          let aa_aniso = openpbr_aniso_alphas(mat_roughness * mat_roughness, aniso_s_p3);
+          let sigma_t = sqrt(max(aa_aniso.x * aa_aniso.x - aa_aniso.y * aa_aniso.y, 0.0));
+          let r_minor = clamp(sqrt(aa_aniso.y), 0.02, 1.0);
+          let offsets = array<f32, 5>(-1.3763819, -0.5095254, 0.0, 0.5095254, 1.3763819);
+          var aniso_acc = vec3f(0.0);
+          var aniso_w = 0.0;
+          for (var tap = 0u; tap < 5u; tap = tap + 1u) {
+            let hk = normalize(normal + aniso_t_p3 * (sigma_t * offsets[tap]));
+            let rk = reflect(-direction, hk);
+            let wk = clamp(dot(rk, normal), 0.05, 1.0);
+            aniso_acc += sample_native_environment_atlas(environment_specular, environment_sampler, rk, r_minor) * wk;
+            aniso_w += wk;
+          }
+          radiance = (aniso_acc / max(aniso_w, 1.0e-4)) * select(1.0, gi_spec_vis, gi_active);${T("\n          t_rad_env = radiance;")}
+        } else {
+          let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+          radiance = env_rad * select(1.0, gi_spec_vis, gi_active);${T("\n          t_rad_env = radiance;")}
+        }
       }
     } else {
       let base_spec_occ = select(
@@ -4946,7 +5113,24 @@ fn main(
     let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
     let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
     diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao;
-    radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);${T(`
+    if (aniso_s_p3 > 1.0e-3) {
+      let aa_aniso = openpbr_aniso_alphas(mat_roughness * mat_roughness, aniso_s_p3);
+      let sigma_t = sqrt(max(aa_aniso.x * aa_aniso.x - aa_aniso.y * aa_aniso.y, 0.0));
+      let r_minor = clamp(sqrt(aa_aniso.y), 0.02, 1.0);
+      let offsets = array<f32, 5>(-1.3763819, -0.5095254, 0.0, 0.5095254, 1.3763819);
+      var aniso_acc = vec3f(0.0);
+      var aniso_w = 0.0;
+      for (var tap = 0u; tap < 5u; tap = tap + 1u) {
+        let hk = normalize(normal + aniso_t_p3 * (sigma_t * offsets[tap]));
+        let rk = reflect(-direction, hk);
+        let wk = clamp(dot(rk, normal), 0.05, 1.0);
+        aniso_acc += sample_native_environment_atlas(environment_specular, environment_sampler, rk, r_minor) * wk;
+        aniso_w += wk;
+      }
+      radiance = aniso_acc / max(aniso_w, 1.0e-4);
+    } else {
+      radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+    }${T(`
     diffuse_env = diffuse;
     t_rad_env = radiance;`)}`
     }
@@ -4961,7 +5145,25 @@ fn main(
     // attenuate the dielectric diffuse sub-layer only by its overlying dielectric interface F0 (<= 0.04),
     // matching Cycles Principled BSDF without double-subtracting metallic reflectance (revert bit 5 = old mat_f0).
     let diff_f0 = select(min(mat_f0, vec3f(0.04)), mat_f0, (settings.source_payload.x & 32u) != 0u);
-    let diff_energy_p2 = environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg_p2, diff_f0));
+    var diff_spec_e_p2 = environment_dfg_multi_scatter(dfg_p2, diff_f0);
+    if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) != 0u) {
+      let tf_nm_p2 = closure_slab1_thin_film_nm(env_s1);
+      if (tf_nm_p2 > 0.5) {
+        let s2_tf_p2 = closure_pool_load_slab2(env_s1);
+        let tf_w_p2 = closure_slab2_thin_film_weight(env_s1, s2_tf_p2);
+        let tf_ior_p2 = closure_slab2_thin_film_ior(env_s1, s2_tf_p2);
+        if (tf_w_p2 > 0.0) {
+          diff_spec_e_p2 = F_ThinFilm_Airy(n_dot_v, tf_ior_p2, tf_nm_p2, diff_spec_e_p2, diff_f0, tf_w_p2);
+        }
+      }
+    }
+    var diff_energy_p2 = environment_ibl_diffuse_energy(diff_spec_e_p2);
+    if (!revert_m1_openpbr && env_s1.valid) {
+      let eon_r_p2 = closure_slab1_eon_roughness(env_s1);
+      if (eon_r_p2 > 1.0e-4) {
+        diff_energy_p2 *= environment_eon_diffuse_ratio(mat_diffuse, n_dot_v, eon_r_p2);
+      }
+    }
     diffuse *= diff_energy_p2;${T("\n    diffuse_env *= diff_energy_p2;")}
 
     if ((HAS_COAT || HAS_TRANSLUCENCY) && (has_coat || has_translucent) && env_s1.valid) {
@@ -4970,17 +5172,21 @@ fn main(
         let coat_factor = closure_slab1_coat_weight(s1_p2);
         let coat_roughness = closure_slab1_coat_roughness(s1_p2);
         let coat_normal = closure_slab1_coat_normal(s1_p2, normal);
+        let coat_ior_p2 = select(closure_slab1_coat_ior(s1_p2), 1.5, revert_m1_openpbr);
+        let coat_dark_p2 = select(closure_slab1_coat_darkening(s1_p2), 1.0, revert_m1_openpbr);
+        let coat_tint_p2 = select(closure_slab1_coat_tint(s1_p2), vec3f(1.0), revert_m1_openpbr);
         let coat_n_dot_v = dot(coat_normal, direction);
-        let coat_fresnel = environment_clearcoat_dfg_fresnel(
+        let coat_fresnel = environment_clearcoat_dfg_fresnel_ior(
           environment_dfg,
           environment_sampler,
           coat_n_dot_v,
           coat_roughness,
-          coat_factor
+          coat_factor,
+          coat_ior_p2
         );
-        let coat_tir_p2 = environment_coat_tir_ratio(mat_diffuse, coat_factor);
+        let coat_tir_p2 = environment_coat_tir_ratio_ex(mat_diffuse, coat_factor, coat_ior_p2, coat_dark_p2);
         diffuse *= coat_tir_p2;${T("\n        diffuse_env *= coat_tir_p2;")}
-        base_attenuation = 1.0 - coat_fresnel;
+        base_attenuation = vec3f(1.0 - coat_fresnel) * mix(vec3f(1.0), coat_tint_p2, coat_factor);
         coat_fresnel_val = coat_fresnel;
         let coat_refl = reflect(-direction, coat_normal);
         ${
@@ -5059,13 +5265,32 @@ fn main(
         }
       }
     }
+    var fuzz_ibl_p2 = vec3f(0.0);
+    if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
+      let s2_fz = closure_pool_load_slab2(env_s1);
+      let fw_p2 = closure_slab2_fuzz_weight(s2_fz);
+      if (fw_p2 > 1.0e-4) {
+        let fr_p2 = clamp(closure_slab2_fuzz_roughness(s2_fz), 0.01, 1.0);
+        let fc_p2 = closure_slab2_fuzz_color(s2_fz);
+        let e_fz_p2 = openpbr_fuzz_directional_albedo(n_dot_v, fr_p2);
+        let fz_max_p2 = max(fc_p2.r, max(fc_p2.g, fc_p2.b));
+        fuzz_atten_p3 = clamp(1.0 - fw_p2 * fz_max_p2 * e_fz_p2, 0.0, 1.0);
+        // Zeltner et al. (SIGGRAPH 2022) / OpenPBR 1.1 microfiber sheen hemispherical IBL:
+        // preserves exact 1.000 White Furnace while attenuating base by reduce_max(weight * color * R).
+        // When GI is active, use zero-overlap range-split AO (matching base diffuse) instead of raw ao
+        // so VBAO never double-occludes screen-probe floor bounce on lower hemispheres of fuzz spheres.
+        let fuzz_irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
+        let fuzz_env_rad = ${gi ? "mix(fuzz_irr_env * gi_fallback_sky * native_diffuse_multi_bounce(ao, fc_p2), gi_diffuse_rgb * select(native_diffuse_multi_bounce(mat_occ, fc_p2), min(native_diffuse_multi_bounce(mat_occ, fc_p2), vbao_conditional_range_split_ratio(ao_screen, half_gi.probe_near_vis, fc_p2)), single_ao), gi_weight)" : "fuzz_irr_env * native_diffuse_multi_bounce(ao, fc_p2)"};
+        fuzz_ibl_p2 = fc_p2 * (fw_p2 * e_fz_p2) * fuzz_env_rad;
+      }
+    }
     if (lighting_mode == 2u) {
-      direct = diffuse * base_attenuation;${T(` t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_sun_diff = vec3f(0.0); t_sun_spec = vec3f(0.0); t_local = vec3f(0.0); t_local_diff = vec3f(0.0); t_local_spec = vec3f(0.0); t_ambient_fill = vec3f(0.0); t_diff = direct;
-      t_env_diff = clamp(diffuse_env * base_attenuation, vec3f(0.0), max(t_diff, vec3f(0.0)));
+      direct = diffuse * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2;${T(` t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_sun_diff = vec3f(0.0); t_sun_spec = vec3f(0.0); t_local = vec3f(0.0); t_local_diff = vec3f(0.0); t_local_spec = vec3f(0.0); t_ambient_fill = vec3f(0.0); t_diff = direct;
+      t_env_diff = clamp(diffuse_env * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2, vec3f(0.0), max(t_diff, vec3f(0.0)));
       t_gi_diff = max(t_diff - t_env_diff, vec3f(0.0));`)}
     } else if (lighting_mode != 3u && lighting_mode != 6u && lighting_mode != 7u) {
-      direct += diffuse * base_attenuation;${T(` t_diff = diffuse * base_attenuation;
-      t_env_diff = clamp(diffuse_env * base_attenuation, vec3f(0.0), max(t_diff, vec3f(0.0)));
+      direct += diffuse * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2;${T(` t_diff = diffuse * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2;
+      t_env_diff = clamp(diffuse_env * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2, vec3f(0.0), max(t_diff, vec3f(0.0)));
       t_gi_diff = max(t_diff - t_env_diff, vec3f(0.0));`)}
     }
   }
@@ -5088,6 +5313,8 @@ fn main(
         af_coat_n = closure_slab1_coat_normal(s1_p3, normal);
       }
     }
+    var sssr_base_conf = 0.0;
+    var sssr_coat_conf = 0.0;
     ${
       reflections
         ? `if (lighting_mode != 2u && deferred_refl.settings.y > 0.0) {
@@ -5110,6 +5337,7 @@ fn main(
         let keep = 1.0 - eff_conf;
         let refl_work_coord = pixel / max(deferred_refl.layout_info.y, 1u);${T("\n        let refl_sky_f = refl_secondary_read_sky_frac(&refl_secondary_base, refl_work_coord);")}
         if (select_coat) {
+          sssr_coat_conf = eff_conf;
           coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);${T("\n          t_coat_rad_env = t_coat_rad_env * keep + refl_709 * (refl_sky_f * route_w);")}
           // Card H/M7 Split-Regime Dual-Lobe Clearcoat:
           // - Regime 1 (r_b' >= 0.22): base lobe keeps its noise-free decoupled Pillar 2 octFiltered + Bitmask-GGX SO
@@ -5122,10 +5350,12 @@ fn main(
               let base_refl_709 = max(eengine_linear_rec2020_to_rec709(sec_base.rgb) * inv_exp, vec3f(0.0));
               let base_eff_conf = saturate(sec_base.a) * base_route_w;
               let base_keep = 1.0 - base_eff_conf;
+              sssr_base_conf = base_eff_conf;
               radiance = radiance * base_keep + base_refl_709 * base_route_w;${T("\n              t_rad_env *= base_keep;")}
             }
           }
         } else {
+          sssr_base_conf = eff_conf;
           radiance = radiance * keep + refl_709 * route_w;${T("\n          t_rad_env = t_rad_env * keep + refl_709 * (refl_sky_f * route_w);")}
         }
       }
@@ -5138,34 +5368,53 @@ fn main(
     if (!has_cached_dfg) {
       dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v_p3, mat_roughness);
     }
-    // Card H/M5 Bitmask-GGX directional specular cone occlusion (replaces isotropic Lagarde fallback):
-    // reflects true directional horizon clearance (open window -> ~1.0, wall crevice -> occluded) and
-    // applies material baked occlusion via min() at most once.
+    // Card H/M5 Bitmask-GGX directional specular cone occlusion: attenuates untraced far-field IBL only
+    // (1 - sssr_conf), never double-occluding SSSR-traced near-field geometry hits (Hi-Z + CWBVH-8 already
+    // resolve nearby occluders as real radiance), while preserving material baked occlusion via min().
     ${
       hasAo
         ? `let vbao_so = unpack4x8unorm(vbao_packed0);
-    let base_specular_ao = min(vbao_so.y, eengine_specular_ao_lagarde(dot(normal, direction), mat_occ, mat_roughness));
+    let base_vbao_so = mix(vbao_so.y, 1.0, sssr_base_conf);
+    let base_specular_ao = min(base_vbao_so, eengine_specular_ao_lagarde(dot(normal, direction), mat_occ, mat_roughness));
     if (HAS_COAT && has_coat) {
-      coat_specular_ao = min(vbao_so.z, eengine_specular_ao_lagarde(dot(af_coat_n, direction), mat_occ, af_coat_r));
+      let coat_vbao_so = mix(vbao_so.z, 1.0, sssr_coat_conf);
+      coat_specular_ao = min(coat_vbao_so, eengine_specular_ao_lagarde(dot(af_coat_n, direction), mat_occ, af_coat_r));
     }`
         : `let base_specular_ao = eengine_specular_ao_lagarde(dot(normal, direction), mat_occ, mat_roughness);
     if (HAS_COAT && has_coat) {
       coat_specular_ao = eengine_specular_ao_lagarde(dot(af_coat_n, direction), mat_occ, af_coat_r);
     }`
     }
-    let f0_p3 = unpack4x8unorm(rt1_packed).rgb;
-    let spec_weight_p3 = environment_dfg_multi_scatter(dfg, f0_p3 * f0_p3);
+    let f0_p3_lin = unpack4x8unorm(rt1_packed).rgb;
+    let mat_f0_p3 = f0_p3_lin * f0_p3_lin;
+    var f82_p3 = vec3f(1.0);
+    var tf_w_p3 = 0.0;
+    var tf_nm_p3 = 0.0;
+    var tf_ior_p3 = 1.3;
+    if (!revert_m1_openpbr && env_s1.valid) {
+      tf_nm_p3 = closure_slab1_thin_film_nm(env_s1);
+      let s2_p3 = closure_pool_load_slab2(env_s1);
+      tf_w_p3 = closure_slab2_thin_film_weight(env_s1, s2_p3);
+      tf_ior_p3 = closure_slab2_thin_film_ior(env_s1, s2_p3);
+      if (s2_p3.valid) {
+        f82_p3 = closure_slab2_f82_tint(s2_p3);
+      }
+    }
+    var spec_weight_p3 = environment_dfg_f82_multi_scatter(dfg, mat_f0_p3, f82_p3, n_dot_v_p3, mat_roughness);
+    if (tf_w_p3 > 0.0 && tf_nm_p3 > 0.5) {
+      spec_weight_p3 = F_ThinFilm_Airy(n_dot_v_p3, tf_ior_p3, tf_nm_p3, spec_weight_p3, mat_f0_p3, tf_w_p3);
+    }
     let specular = radiance * spec_weight_p3 * base_specular_ao;
     if (lighting_mode == 2u) {
       env = vec3f(0.0);
     } else if (lighting_mode == 3u) {
-      env = specular * base_attenuation + coat_radiance * coat_specular_ao;
+      env = (specular * base_attenuation + coat_radiance * coat_specular_ao) * fuzz_atten_p3;
     } else if (lighting_mode == 6u) {
-      env = specular * base_attenuation;
+      env = specular * base_attenuation * fuzz_atten_p3;
     } else if (lighting_mode == 7u) {
-      env = coat_radiance * coat_specular_ao;
+      env = coat_radiance * coat_specular_ao * fuzz_atten_p3;
     } else {
-      env = specular * base_attenuation + coat_radiance * coat_specular_ao;
+      env = (specular * base_attenuation + coat_radiance * coat_specular_ao) * fuzz_atten_p3;
     }${T(`
     {
       let spec_env_base = t_rad_env * spec_weight_p3 * base_specular_ao;
@@ -5174,11 +5423,11 @@ fn main(
       if (lighting_mode == 2u) {
         raw_env_spec = vec3f(0.0);
       } else if (lighting_mode == 6u) {
-        raw_env_spec = spec_env_base * base_attenuation;
+        raw_env_spec = spec_env_base * base_attenuation * fuzz_atten_p3;
       } else if (lighting_mode == 7u) {
-        raw_env_spec = spec_env_coat;
+        raw_env_spec = spec_env_coat * fuzz_atten_p3;
       } else {
-        raw_env_spec = spec_env_base * base_attenuation + spec_env_coat;
+        raw_env_spec = (spec_env_base * base_attenuation + spec_env_coat) * fuzz_atten_p3;
       }
       t_env_spec = clamp(raw_env_spec, vec3f(0.0), max(env, vec3f(0.0)));
       t_gi_spec = max(env - t_env_spec, vec3f(0.0));

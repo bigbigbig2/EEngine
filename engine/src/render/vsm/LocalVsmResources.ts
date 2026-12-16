@@ -74,7 +74,7 @@ export class LocalVsmResources {
   }
 
   /** Lazily allocate persistent Local VSM buffers for the negotiated local slot quota. */
-  ensureAllocated(localSlotCount: number): void {
+  ensureAllocated(localSlotCount: number, retireOld?: (buffer: GPUBuffer) => void): void {
     if (this.destroyed) {
       throw new Error("LocalVsmResources is destroyed");
     }
@@ -84,7 +84,7 @@ export class LocalVsmResources {
     if (this.buffers.size > 0 && this.allocatedSlots === localSlotCount) {
       return;
     }
-    this.releaseBuffers();
+    this.releaseBuffers(retireOld);
     this.allocatedSlots = localSlotCount;
 
     const requestedWords = Math.ceil(LOCAL_VSM_TOTAL_VIRTUAL_ENTRIES / 32);
@@ -225,13 +225,17 @@ export class LocalVsmResources {
   }
 
   /** Release all Local VSM buffers back to 0 B when local shadows become inactive (A5). */
-  releaseBuffers(): void {
+  releaseBuffers(retireOld?: (buffer: GPUBuffer) => void): void {
     for (const handle of this.handles.values()) {
       this.accounting?.destroyed(handle);
     }
     this.handles.clear();
     for (const buffer of this.buffers.values()) {
-      buffer.destroy();
+      if (retireOld) {
+        retireOld(buffer);
+      } else {
+        buffer.destroy();
+      }
     }
     this.buffers.clear();
     this.allocatedSlots = 0;

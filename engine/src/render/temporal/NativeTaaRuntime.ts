@@ -212,6 +212,16 @@ fn lanczos2_approx(offset: f32) -> f32 {
   return lanczos2_approx_sq(offset * offset);
 }
 
+// 1.5-px Blackman-Harris sub-pixel reconstruction kernel over [-0.5, 0.5] Halton jitter.
+// Analytical 2D mean over [-0.5, 0.5]^2 is 0.2824 -> dividing by 0.2824 preserves E[sample_w] == 1.0.
+fn taa_bh15(offset_px: f32) -> f32 {
+  let u = 6.28318530718 * (clamp(offset_px, -0.75, 0.75) * (1.0 / 1.5) + 0.5);
+  let c1 = cos(u);
+  let c2 = 2.0 * c1 * c1 - 1.0;
+  let c3 = (4.0 * c1 * c1 - 3.0) * c1;
+  return max(0.35875 - 0.48829 * c1 + 0.14128 * c2 - 0.01168 * c3, 0.0);
+}
+
 // Google Filament taa.mat (41f996de, Apache-2.0) YCoCg ray-box clipping
 fn clip_ycocg_to_box(box_min: vec3f, box_max: vec3f, current_color: vec3f, history_color: vec3f) -> vec3f {
   if (all(history_color >= box_min) && all(history_color <= box_max)) {
@@ -795,7 +805,11 @@ fn main(
     filtered_ycocg = clamp(filtered_accum / filter_weight_sum, box9_min, box9_max);
   }
   let vel_pan_1x = smoothstep(0.6, 10.0, motion_speed_px);
-  filtered_ycocg = mix(filtered_ycocg, center_ycocg, 0.65 * vel_pan_1x);
+  // At 1.0x once temporal supersampling converges (Karis SIGGRAPH 2014), accumulate the raw jittered
+  // center sample directly instead of double-blurring every frame through the 3x3 spatial Lanczos2 kernel
+  // (keep 3x3 Lanczos2 on frame 0 and freshly disoccluded pixels for alias-free reset).
+  let converged_1x = select(0.0, smoothstep(2.0, 8.0, prev_samples) * (1.0 - disocclusion), has_history);
+  filtered_ycocg = mix(filtered_ycocg, center_ycocg, max(0.65 * vel_pan_1x, converged_1x));
   let mean9 = moment1 * (1.0 / 9.0);
   let sigma9 = sqrt(abs(moment2 * (1.0 / 9.0) - mean9 * mean9));
 
@@ -835,7 +849,10 @@ fn main(
   let max_accum_1x = mix(moving_cap_1x, 64.0, (1.0 - smoothstep(0.5, 4.0, motion_speed_px)) * (1.0 - activity));
   let effective_prev = min(prev_samples * (1.0 - 0.85 * max(disocclusion, lighting_shift)), max_accum_1x);
   let curr_samples = clamp(effective_prev + 1.0, 1.0, 64.0);
-  var alpha = clamp(1.0 / curr_samples, 0.0, 1.0);
+  let bh_w = (taa_bh15(params.jitter_offset.x) * taa_bh15(params.jitter_offset.y)) * (1.0 / 0.2824);
+  let static_bh = converged_1x * (1.0 - smoothstep(0.5, 4.0, motion_speed_px)) * (1.0 - activity);
+  let sample_w = mix(1.0, bh_w, static_bh);
+  var alpha = clamp(sample_w / curr_samples, 0.0, 1.0);
   alpha = max(alpha, max(raw_react * 0.45, max(disocclusion * 0.85, lighting_shift * 0.45)));
 
   let k = params.knee_k;

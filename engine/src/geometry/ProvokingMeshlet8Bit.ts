@@ -19,6 +19,8 @@
 export interface ProvokingMeshlet8Bit {
   /** Cyclically rotated original vertex indices (`3 * triangleCount` bytes, CCW preserved). */
   readonly rotatedTriangles: Uint8Array;
+  /** Per-triangle cyclic rotation code (`0`: (a,b,c), `1`: (b,c,a), `2`: (c,a,b)) for SW-OMM barycentric un-rotation. */
+  readonly rotations: Uint8Array;
   /** Packed secondary 8-bit slots per triangle: `s1 | (s2 << 8)` (`s0 === triangleIndex`). */
   readonly provokingSecondary: Uint16Array;
   /** Map from 8-bit provoking slot (`0 .. totalSlots - 1`) to original local vertex (`0 .. 127`). */
@@ -65,6 +67,7 @@ export function generateProvokingMeshlet8Bit(
   const sharedSlot = new Int16Array(vertexCount).fill(-1);
   const reorderScratch = new Uint8Array(256);
   const rotatedTriangles = new Uint8Array(triangleCount * 3);
+  const rotations = new Uint8Array(triangleCount);
   const provokingSecondary = new Uint16Array(triangleCount);
   let clonedProvokingCount = 0;
 
@@ -121,6 +124,7 @@ export function generateProvokingMeshlet8Bit(
     rotatedTriangles[t * 3] = p0;
     rotatedTriangles[t * 3 + 1] = p1;
     rotatedTriangles[t * 3 + 2] = p2;
+    rotations[t] = bestRot >= 0 ? bestRot : 0;
     reorderScratch[t] = p0;
     if (sharedSlot[p0]! < 0) {
       sharedSlot[p0] = t;
@@ -155,6 +159,7 @@ export function generateProvokingMeshlet8Bit(
 
   return Object.freeze({
     rotatedTriangles,
+    rotations,
     provokingSecondary,
     reorderTable: reorderScratch.slice(0, nextSlot),
     triangleCount,
@@ -168,6 +173,70 @@ export function generateProvokingMeshlet8Bit(
  *  `ceil(triCount / 2)` words for packed `(s1, s2)` pairs + `ceil(totalSlots / 4)` words for `reorderTable`. */
 export function provokingMeshletExtraWords(triangleCount: number, totalSlots: number): number {
   return ((triangleCount + 1) >>> 1) + ((totalSlots + 3) >>> 2);
+}
+
+/** Byte length of the offline-baked V5 triangle+provoking blob starting at `meshlet.triangleByteOffset`. */
+export function offlineProvokingBlobBytes(triangleCount: number, totalSlots: number): number {
+  const rotTriBytes = ((triangleCount * 3 + 3) >>> 2) * 4;
+  const headerBytes = 4;
+  const secAndReorderBytes = provokingMeshletExtraWords(triangleCount, totalSlots) * 4;
+  const rotCodeBytes = ((triangleCount + 15) >>> 4) * 4;
+  return rotTriBytes + headerBytes + secAndReorderBytes + rotCodeBytes;
+}
+
+export interface OfflineProvokingMeshletSlice {
+  readonly triangleCount: number;
+  readonly vertexCount: number;
+  readonly totalSlots: number;
+  readonly clonedProvokingCount: number;
+  readonly rotTriByteOffset: number;
+  readonly tablesByteOffset: number;
+  readonly tablesByteLength: number;
+  readonly rotCodesByteOffset: number;
+}
+
+/**
+ * Zero-allocation descriptor of an offline-baked V5 `kMeshletV5Provoking8Bit` meshlet slice
+ * produced by `GeometryCooker.cpp`. Eliminates 100% of runtime CPU `generateProvokingMeshlet8Bit` work.
+ */
+export function inspectOfflineProvokingMeshlet8Bit(
+  view: DataView,
+  triangleByteOffset: number,
+  triangleCount: number,
+  vertexCount: number,
+  limitByteOffset: number
+): OfflineProvokingMeshletSlice | undefined {
+  if (triangleCount < 1 || triangleCount > 128 || vertexCount < 1 || vertexCount > 128) {
+    return undefined;
+  }
+  const rotTriBytes = ((triangleCount * 3 + 3) >>> 2) * 4;
+  const headerOffset = triangleByteOffset + rotTriBytes;
+  if (headerOffset + 4 > limitByteOffset) {
+    return undefined;
+  }
+  const headerWord = view.getUint32(headerOffset, true);
+  const totalSlots = headerWord & 0xffff;
+  const clonedProvokingCount = headerWord >>> 16;
+  if (totalSlots < triangleCount || totalSlots > 256) {
+    return undefined;
+  }
+  const tablesByteOffset = headerOffset + 4;
+  const tablesByteLength = provokingMeshletExtraWords(triangleCount, totalSlots) * 4;
+  const rotCodesByteOffset = tablesByteOffset + tablesByteLength;
+  const rotCodeBytes = ((triangleCount + 15) >>> 4) * 4;
+  if (rotCodesByteOffset + rotCodeBytes > limitByteOffset) {
+    return undefined;
+  }
+  return {
+    triangleCount,
+    vertexCount,
+    totalSlots,
+    clonedProvokingCount,
+    rotTriByteOffset: triangleByteOffset,
+    tablesByteOffset,
+    tablesByteLength,
+    rotCodesByteOffset
+  };
 }
 
 /** Writes the provoking secondary table and reorder table directly into a little-endian DataView. */

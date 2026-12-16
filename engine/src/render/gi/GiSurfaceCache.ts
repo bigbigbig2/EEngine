@@ -1252,7 +1252,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (this.stopped) return;
     this.stopped = true;
     this.bindGroups.clear();
-    if (this.pendingJobs.size > 0) await Promise.all([...this.pendingJobs]).catch(() => undefined);
+    // Destroy all VRAM resources immediately; in-flight background `createComputePipelineAsync`
+    // jobs in `pendingJobs` check `this.stopped` and discard safely without touching buffers.
     await this.exactTrace.retire();
     this.destroy();
   }

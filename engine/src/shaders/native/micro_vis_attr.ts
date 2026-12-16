@@ -420,7 +420,9 @@ fn micro_vis_attr_interpolate(
     let inv_len = inverseSqrt(max(dot(wn_raw, wn_raw), 1.0e-12));
     let dn_dx = (wg_u_wn0 * dx.x + wg_u_wn1 * dx.y + wg_u_wn2 * dx.z) * inv_len;
     let dn_dy = (wg_u_wn0 * dy.x + wg_u_wn1 * dy.y + wg_u_wn2 * dy.z) * inv_len;
-    let spec_aa_var = min(0.18, 0.25 * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy)));
+    let geom_ex_x = max(length(dn_dx) - 0.025, 0.0);
+    let geom_ex_y = max(length(dn_dy) - 0.025, 0.0);
+    let spec_aa_var = min(0.18, 0.08333333 * (geom_ex_x * geom_ex_x + geom_ex_y * geom_ex_y));
     let spec_aa_u8 = u32(round(clamp(spec_aa_var * (1.0 / 0.18), 0.0, 1.0) * 255.0));
     let geom_dec = micro_vis_oct_decode(wg_u_geom_oct);
     let unflipped_n = micro_safe_normal(wn_raw, geom_dec);
@@ -437,7 +439,8 @@ fn micro_vis_attr_interpolate(
     if (has_authored_t) {
       raw_t = wg_u_t0 * w.x + wg_u_t1 * w.y + wg_u_t2 * w.z;
     } else if (dot(wg_u_t0.xyz, wg_u_t0.xyz) > 0.0) {
-      let tw = select(-1.0, 1.0, wg_u_t0.w * dot(unflipped_n, geom_dec) >= 0.0);
+      // glTF 2.0 sec 3.9.3 / MikkTSpace: align bitangent with -dP/dv (det * dot(N, geom) <= 0 -> +1).
+      let tw = select(-1.0, 1.0, wg_u_t0.w * dot(unflipped_n, geom_dec) <= 0.0);
       raw_t = vec4f(wg_u_t0.xyz, tw);
     }
     let fallback = micro_safe_normal(
@@ -586,7 +589,9 @@ fn micro_vis_attr_interpolate(
     let inv_len = inverseSqrt(max(dot(wn_raw, wn_raw), 1.0e-12));
     let dn_dx = (nmat * (n0 * dx_xy.x + n1 * dx_xy.y + n2 * dxz)) * inv_len;
     let dn_dy = (nmat * (n0 * dy_xy.x + n1 * dy_xy.y + n2 * dyz)) * inv_len;
-    let spec_aa_var = min(0.18, 0.25 * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy)));
+    let geom_ex_x = max(length(dn_dx) - 0.025, 0.0);
+    let geom_ex_y = max(length(dn_dy) - 0.025, 0.0);
+    let spec_aa_var = min(0.18, 0.08333333 * (geom_ex_x * geom_ex_x + geom_ex_y * geom_ex_y));
     let spec_aa_u8 = u32(round(clamp(spec_aa_var * (1.0 / 0.18), 0.0, 1.0) * 255.0));
     let unflipped_n = micro_safe_normal(wn_raw, micro_vis_oct_decode(geom_oct));
     unflipped_oct = micro_vis_oct_encode(unflipped_n);
@@ -658,7 +663,8 @@ fn micro_vis_attr_interpolate(
         let e2 = wp2 - wp0;
         let sgn = select(-1.0, 1.0, det >= 0.0);
         let imp_t = (e1 * duv2.y - e2 * duv1.y) * sgn;
-        let tw = select(-1.0, 1.0, det * dot(unflipped_n, micro_vis_oct_decode(geom_oct)) >= 0.0);
+        // glTF 2.0 sec 3.9.3 / MikkTSpace: align bitangent with -dP/dv (det * dot(N, geom) <= 0 -> +1).
+        let tw = select(-1.0, 1.0, det * dot(unflipped_n, micro_vis_oct_decode(geom_oct)) <= 0.0);
         raw_t = vec4f(imp_t, tw);
       }
     }

@@ -355,6 +355,10 @@ export function isUberStandardMaterial(
 /** True when a StandardMaterial activates any extended PBR slot/parameter beyond
  * Fast (base/normal/orm/occlusion/ior/specular factors). Decoupled from surfaceWeather
  * so 90% of opaque materials keep the lean 4-slot Uber shader even when weather is active. */
+function hasNonWhiteColor(color: { readonly r: number; readonly g: number; readonly b: number }): boolean {
+  return Math.abs(color.r - 1) > 1e-4 || Math.abs(color.g - 1) > 1e-4 || Math.abs(color.b - 1) > 1e-4;
+}
+
 export function uberStandardMaterialTier(
   material: StandardMaterial,
   foliageOptics: boolean,
@@ -370,6 +374,11 @@ export function uberStandardMaterialTier(
     material.texture_clearcoat_roughness !== undefined ||
     material.texture_clearcoat_normal !== undefined ||
     material.translucency_weight > 0 ||
+    material.diffuse_roughness_factor > 1e-4 ||
+    material.thin_film_weight > 1e-4 ||
+    material.fuzz_weight > 1e-4 ||
+    material.anisotropy_strength > 1e-4 ||
+    (material.metallic_factor > 1e-4 && hasNonWhiteColor(material.f82_tint)) ||
     material.texture_specular !== undefined ||
     material.texture_specular_color !== undefined
   ) {
@@ -524,7 +533,9 @@ export function buildUberStandardSceneProfile(
         }
       }
       if (entry.masked && sample.role === "base") {
-        const alphaInfo = samplerInfoFromSample(sample, mipRange, pub, 1);
+        // M1 MASK coverage parity: oblique crossed foliage cards require the same 8x anisotropic
+        // filtering as color maps so grazing needles do not collapse 2-3 mips coarser into thick bars.
+        const alphaInfo = samplerInfoFromSample(sample, mipRange, pub, 8);
         if (!coverageSamplersByKey.has(alphaInfo.key)) {
           coverageSamplersByKey.set(alphaInfo.key, {
             key: alphaInfo.key,
@@ -1055,6 +1066,26 @@ export function createUberStandardMaterialBindings(
       0,
       1,
     );
+    // OpenPBR 1.1 extended closure parameters (constants indices 26..44)
+    addParam("diffuse roughness", boundedF32(material.diffuse_roughness_factor, "diffuse roughness", mName), 0, 1);
+    addParam("f82 tint 0", boundedF32(material.f82_tint.r, "f82 tint 0", mName), 0, 1);
+    addParam("f82 tint 1", boundedF32(material.f82_tint.g, "f82 tint 1", mName), 0, 1);
+    addParam("f82 tint 2", boundedF32(material.f82_tint.b, "f82 tint 2", mName), 0, 1);
+    addParam("coat tint 0", boundedF32(material.coat_tint.r, "coat tint 0", mName), 0, 1);
+    addParam("coat tint 1", boundedF32(material.coat_tint.g, "coat tint 1", mName), 0, 1);
+    addParam("coat tint 2", boundedF32(material.coat_tint.b, "coat tint 2", mName), 0, 1);
+    addParam("coat IOR", boundedF32(material.coat_ior_factor, "coat IOR", mName, 1, 2.5), 1, 2.5);
+    addParam("coat darkening", boundedF32(material.coat_darkening_factor, "coat darkening", mName), 0, 1);
+    addParam("thin film weight", boundedF32(material.thin_film_weight, "thin film weight", mName), 0, 1);
+    addParam("thin film thickness nm", boundedF32(material.thin_film_thickness_nm, "thin film thickness nm", mName, 0, 1200), 0, 1200);
+    addParam("thin film IOR", boundedF32(material.thin_film_ior, "thin film IOR", mName, 1, 2.5), 1, 2.5);
+    addParam("fuzz weight", boundedF32(material.fuzz_weight, "fuzz weight", mName), 0, 1);
+    addParam("fuzz roughness", boundedF32(material.fuzz_roughness, "fuzz roughness", mName), 0, 1);
+    addParam("fuzz color 0", boundedF32(material.fuzz_color.r, "fuzz color 0", mName), 0, 1);
+    addParam("fuzz color 1", boundedF32(material.fuzz_color.g, "fuzz color 1", mName), 0, 1);
+    addParam("fuzz color 2", boundedF32(material.fuzz_color.b, "fuzz color 2", mName), 0, 1);
+    addParam("anisotropy strength", boundedF32(material.anisotropy_strength, "anisotropy strength", mName), 0, 1);
+    addParam("anisotropy rotation", finiteF32(material.anisotropy_rotation, "anisotropy rotation", mName));
   }
 
   const paramConstantCount = constants.length;
@@ -1094,7 +1125,8 @@ export function createUberStandardMaterialBindings(
   let aoOverrideConst = false;
   let normalConst = false;
   let coatNormalConst = false;
-  const uvCount = uberStandardMaterialUvCount(samples, tier);
+  // Unify UV set count across the scene Uber profile so uv0-only and uv1 materials share ONE Uber PSO.
+  const uvCount = Math.max(sceneProfile.uvCount, uberStandardMaterialUvCount(samples, tier)) as 1 | 2 | 3;
   const dedupOccWithOrm = sampleMatchesOrm(sampleByRole.get("occlusion"), sampleByRole.get("orm"));
 
   for (let roleIdx = 0; roleIdx < roles.length; roleIdx++) {
@@ -1241,7 +1273,7 @@ export function createUberStandardMaterialBindings(
       hasExactAlpha = true;
       alphaRefLow = alphaRef & 0xffff;
       alphaRefHigh = alphaRef >>> 16;
-      const alphaInfo = samplerInfoFromSample(sample, mipRange, pub, 1);
+      const alphaInfo = samplerInfoFromSample(sample, mipRange, pub, 8);
       alphaSamplerIdx = residentSamplerIndexByKey.get(alphaInfo.key) ?? 0;
     }
 
@@ -1528,69 +1560,207 @@ ${postLines.join("\n")}
   }
 
   let anyChannelRemapHelper = false;
-  const fastRoleConfigs: readonly [MaterialTextureRole, string, boolean, boolean, boolean, boolean][] = [
-    ["base", "uber_r0", true, false, true, false],
-    ["normal", "uber_r1", false, true, false, true],
-    ["orm", "uber_r2", false, false, false, true],
-    ["occlusion", "uber_r3", false, false, false, false],
-  ];
-  const fastRoleUsesVt: boolean[] = [];
-  for (let i = 0; i < fastRoleConfigs.length; i++) {
-    const [role, prefix, allowPremul, allowNormalXy, isLeader, isFollower] = fastRoleConfigs[i]!;
-    const rSamps = samplersForIndices(sceneProfile.roleResidentSamplers.get(role));
-    const rBanks = banksForSegments(sceneProfile.roleSegments.get(role), rSamps.length > 0);
-    const rAtlases = atlasesForIndices(sceneProfile.roleVtAtlases.get(role));
-    const allowRemap = sceneProfile.roleHasChannelRemap.has(role);
-    const emitted = emitRoleSamplerHelper(
-      prefix,
-      i,
-      rBanks,
-      rSamps,
-      rAtlases,
-      allowPremul,
-      allowNormalXy,
-      allowRemap,
-      isLeader,
-      isFollower,
-      i === 0 && emitExactAlpha,
-    );
-    if (emitted && allowRemap) anyChannelRemapHelper = true;
-    fastRoleHasSampler.push(emitted);
-    fastRoleUsesVt.push(emitted && hasVt && rAtlases.length > 0);
-  }
-
   let extHasSampler = false;
   let extUsesVt = false;
-  if (tier === "extended") {
-    const extSegs = new Set<number>();
-    const extSampSet = new Set<number>();
-    const extAtlasSet = new Set<number>();
-    let extAllowRemap = false;
-    for (let i = 4; i < EXTENDED_ROLES.length; i++) {
-      const role = EXTENDED_ROLES[i]!;
-      for (const seg of sceneProfile.roleSegments.get(role) ?? []) extSegs.add(seg);
-      for (const s of sceneProfile.roleResidentSamplers.get(role) ?? []) extSampSet.add(s);
-      for (const a of sceneProfile.roleVtAtlases.get(role) ?? []) extAtlasSet.add(a);
-      if (sceneProfile.roleHasChannelRemap.has(role)) extAllowRemap = true;
+  let useSingleVtLoop = false;
+  const fastRoleUsesVt: boolean[] = [];
+
+  if (hasVt) {
+    // M1 Single-Call-Site Uber-VT: unify all active PBR slots behind ONE `while (rem_mask != 0u)`
+    // loop and ONE `native_vt_resolve_pair` call site (eliminates 5-10x DXC VT IR expansion and cuts
+    // single-PSO cold compile time quadratically while preserving exact NativeVtGroupLookup sharing).
+    const allSegs = new Set<number>();
+    const allSampSet = new Set<number>();
+    const allAtlasSet = new Set<number>();
+    for (const role of roles) {
+      for (const seg of sceneProfile.roleSegments.get(role) ?? []) allSegs.add(seg);
+      for (const s of sceneProfile.roleResidentSamplers.get(role) ?? []) allSampSet.add(s);
+      for (const a of sceneProfile.roleVtAtlases.get(role) ?? []) allAtlasSet.add(a);
+      if (sceneProfile.roleHasChannelRemap.has(role)) anyChannelRemapHelper = true;
     }
-    const extSamps = samplersForIndices([...extSampSet].sort((a, b) => a - b));
-    const extBanks = banksForSegments(extSegs, extSamps.length > 0);
-    const extAtlases = atlasesForIndices([...extAtlasSet].sort((a, b) => a - b));
-    extHasSampler = emitRoleSamplerHelper(
-      "uber_rext",
-      4,
-      extBanks,
-      extSamps,
-      extAtlases,
-      true,
-      true,
-      extAllowRemap,
-      false,
-      false,
-      false,
+    const allSamps = samplersForIndices([...allSampSet].sort((a, b) => a - b));
+    const allBanks = banksForSegments(allSegs, allSamps.length > 0);
+    const allAtlases = atlasesForIndices([...allAtlasSet].sort((a, b) => a - b));
+    const canResAny = allBanks.length > 0 && allSamps.length > 0;
+    const canVtAny = allAtlases.length > 0;
+    if (canVtAny) {
+      useSingleVtLoop = true;
+      if (canResAny) {
+        roleHelperDecls.push(
+          emitUberResidentSampleWgsl(
+            "uber_all_res",
+            "uber_sample_all_res",
+            allBanks,
+            allSamps,
+            sceneProfile.hasPartialMip,
+          ),
+        );
+      }
+      const fetchBody =
+        allAtlases.length === 1
+          ? !sceneProfile.vtHasNearest
+            ? `return native_vt_physical(${allAtlases[0]!.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true);`
+            : `if (linear) { return native_vt_physical(${allAtlases[0]!.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true); }\n  return native_vt_physical(${allAtlases[0]!.varName}, ${vtNearestSamplerVar}, hit, dx, dy, false);`
+          : `switch (atlas_idx) {\n${allAtlases
+              .map((a) =>
+                !sceneProfile.vtHasNearest
+                  ? `    case ${a.index}u: { return native_vt_physical(${a.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true); }`
+                  : `    case ${a.index}u: {\n      if (linear) { return native_vt_physical(${a.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true); }\n      return native_vt_physical(${a.varName}, ${vtNearestSamplerVar}, hit, dx, dy, false);\n    }`,
+              )
+              .join("\n")}\n    default: { return vec4f(1.0); }\n  }`;
+      const resBranch = `let reference = u32(native_material_constant(material_base, slot_base + 1u)) |
+      (u32(native_material_constant(material_base, slot_base + 2u)) << 16u);
+    if (reference == EENGINE_TEXTURE_REF_INVALID) {
+      return vec4f(
+        native_material_constant(material_base, slot_base + 14u),
+        native_material_constant(material_base, slot_base + 15u),
+        native_material_constant(material_base, slot_base + 16u),
+        native_material_constant(material_base, slot_base + 17u)
+      );
+    }
+    let xform = uber_transform_uv(material_base, slot_base, flags, uv_c, uv_dx, uv_dy);
+    let raw = uber_sample_all_res(reference, (flags >> 7u) & 15u, sampler_class, xform[0], xform[1], xform[2]);
+    value = eengine_texture_ref_apply_routing(reference, raw);`;
+      const vtBranch = `let share_bits = u32(native_material_constant(material_base, slot_base + 1u));
+    let is_leader = slot_idx == 0u;
+    let shared_follower = (slot_idx == 1u || slot_idx == 2u) && (share_bits & 1u) != 0u;
+    var coord: NativeVtCoord;
+    if (shared_follower) {
+      coord = *vt_leader_coord;
+    } else {
+      coord = native_vt_transform_coord(material_base, slot_base + 4u, slot_base + 10u, slot_base + 3u, slot_base + 1u, uv_c, uv_dx, uv_dy);
+      if (is_leader) {
+        *vt_leader_coord = coord;
+      }
+    }
+    let use_group = is_leader || shared_follower;
+    let vt_linear = (flags & 8192u) != 0u;
+    let atlas_idx = (flags >> 4u) & 7u;
+    let pair = native_vt_resolve_pair(${vtTableVar}, material_base, slot_base + 10u, vt_linear, 8.0, coord, use_group, vt_grp);
+    value = uber_sample_vt_fetch(atlas_idx, vt_linear, pair.a, coord.dx, coord.dy);
+    if (pair.two_levels) {
+      value = mix(value, uber_sample_vt_fetch(atlas_idx, true, pair.b, coord.dx, coord.dy), pair.blend);
+    }`;
+      const sampleBody = canResAny
+        ? `  if (mode == 1u) {\n    ${resBranch}\n  } else {\n    ${vtBranch}\n  }`
+        : `  ${vtBranch}`;
+      const postLines: string[] = [];
+      postLines.push(`  if ((flags & 2048u) != 0u) {
+    let nxy = value.rg * 2.0 - 1.0;
+    value = vec4f(value.rg, 0.5 + 0.5 * sqrt(max(0.0, 1.0 - dot(nxy, nxy))), 1.0);
+  }`);
+      if (anyChannelRemapHelper) {
+        postLines.push(`  if ((flags & 2097152u) != 0u) {
+    value = uber_remap_channels(value, material_base, slot_base);
+  }`);
+      }
+      if (emitExactAlpha) {
+        postLines.push(`  if (slot_idx == 0u && (flags & 16384u) != 0u) {
+    let alpha_ref = u32(native_material_constant(material_base, slot_base + 18u)) |
+      (u32(native_material_constant(material_base, slot_base + 19u)) << 16u);
+    if (alpha_ref != EENGINE_TEXTURE_REF_INVALID) {
+      let axform = uber_transform_uv(material_base, slot_base, flags, uv_c, uv_dx, uv_dy);
+      value.a = uber_sample_exact_alpha(alpha_ref, (flags >> 17u) & 15u, sampler_class, axform[0], axform[1], axform[2]).r;
+    }
+  }`);
+      }
+      postLines.push(`  if ((flags & 4096u) != 0u) {
+    if (value.a > 0.0) { value = vec4f(value.rgb / value.a, value.a); } else { value = vec4f(0.0); }
+  }`);
+      roleHelperDecls.push(/* wgsl */ `
+fn uber_sample_vt_fetch(atlas_idx: u32, linear: bool, hit: NativeVtLookup, dx: vec2f, dy: vec2f) -> vec4f {
+  ${fetchBody}
+}
+fn uber_sample_vt_slot(
+  slot_idx: u32,
+  material_base: u32,
+  slot_base: u32,
+  inputs: NativeMaterialInputs,
+  vt_leader_coord: ptr<function, NativeVtCoord>,
+  vt_grp: ptr<function, NativeVtGroupLookup>
+) -> vec4f {
+  let flags = u32(native_material_constant(material_base, slot_base));
+  let mode = flags & 3u;
+  if (mode == 0u) {
+    return vec4f(
+      native_material_constant(material_base, slot_base + 14u),
+      native_material_constant(material_base, slot_base + 15u),
+      native_material_constant(material_base, slot_base + 16u),
+      native_material_constant(material_base, slot_base + 17u)
     );
-    if (extHasSampler && extAllowRemap) anyChannelRemapHelper = true;
-    extUsesVt = extHasSampler && hasVt && extAtlases.length > 0;
+  }
+${uvSelectExpr}
+  let sampler_class = u32(native_material_constant(material_base, slot_base + 3u));
+  var value: vec4f;
+${sampleBody}
+${postLines.join("\n")}
+  return value;
+}`);
+    }
+  }
+
+  if (!useSingleVtLoop) {
+    const fastRoleConfigs: readonly [MaterialTextureRole, string, boolean, boolean, boolean, boolean][] = [
+      ["base", "uber_r0", true, false, true, false],
+      ["normal", "uber_r1", false, true, false, true],
+      ["orm", "uber_r2", false, false, false, true],
+      ["occlusion", "uber_r3", false, false, false, false],
+    ];
+    for (let i = 0; i < fastRoleConfigs.length; i++) {
+      const [role, prefix, allowPremul, allowNormalXy, isLeader, isFollower] = fastRoleConfigs[i]!;
+      const rSamps = samplersForIndices(sceneProfile.roleResidentSamplers.get(role));
+      const rBanks = banksForSegments(sceneProfile.roleSegments.get(role), rSamps.length > 0);
+      const rAtlases = atlasesForIndices(sceneProfile.roleVtAtlases.get(role));
+      const allowRemap = sceneProfile.roleHasChannelRemap.has(role);
+      const emitted = emitRoleSamplerHelper(
+        prefix,
+        i,
+        rBanks,
+        rSamps,
+        rAtlases,
+        allowPremul,
+        allowNormalXy,
+        allowRemap,
+        isLeader,
+        isFollower,
+        i === 0 && emitExactAlpha,
+      );
+      if (emitted && allowRemap) anyChannelRemapHelper = true;
+      fastRoleHasSampler.push(emitted);
+      fastRoleUsesVt.push(emitted && hasVt && rAtlases.length > 0);
+    }
+
+    if (tier === "extended") {
+      const extSegs = new Set<number>();
+      const extSampSet = new Set<number>();
+      const extAtlasSet = new Set<number>();
+      let extAllowRemap = false;
+      for (let i = 4; i < EXTENDED_ROLES.length; i++) {
+        const role = EXTENDED_ROLES[i]!;
+        for (const seg of sceneProfile.roleSegments.get(role) ?? []) extSegs.add(seg);
+        for (const s of sceneProfile.roleResidentSamplers.get(role) ?? []) extSampSet.add(s);
+        for (const a of sceneProfile.roleVtAtlases.get(role) ?? []) extAtlasSet.add(a);
+        if (sceneProfile.roleHasChannelRemap.has(role)) extAllowRemap = true;
+      }
+      const extSamps = samplersForIndices([...extSampSet].sort((a, b) => a - b));
+      const extBanks = banksForSegments(extSegs, extSamps.length > 0);
+      const extAtlases = atlasesForIndices([...extAtlasSet].sort((a, b) => a - b));
+      extHasSampler = emitRoleSamplerHelper(
+        "uber_rext",
+        4,
+        extBanks,
+        extSamps,
+        extAtlases,
+        true,
+        true,
+        extAllowRemap,
+        false,
+        false,
+        false,
+      );
+      if (extHasSampler && extAllowRemap) anyChannelRemapHelper = true;
+      extUsesVt = extHasSampler && hasVt && extAtlases.length > 0;
+    }
   }
 
   const channelRemapHelper = anyChannelRemapHelper
@@ -1640,7 +1810,7 @@ fn uber_transform_uv(material_base: u32, slot_base: u32, flags: u32, c: vec2f, d
 ${channelRemapHelper}${roleHelperDecls.join("\n")}`;
 
   const slotOffset = (idx: number) => paramConstantCount + idx * UBER_SLOT_STRIDE;
-  const outputWidth = tier === "extended" ? 29 : 15;
+  const outputWidth = tier === "extended" ? 48 : 15;
   const outputs: Record<string, readonly number[]> =
     tier === "extended"
       ? Object.freeze({
@@ -1661,6 +1831,19 @@ ${channelRemapHelper}${roleHelperDecls.join("\n")}`;
           translucencyWeight: Object.freeze([26]),
           subsurfacePower: Object.freeze([27]),
           subsurfaceThickness: Object.freeze([28]),
+          diffuseRoughness: Object.freeze([29]),
+          f82Tint: Object.freeze([30, 31, 32]),
+          coatTint: Object.freeze([33, 34, 35]),
+          coatIor: Object.freeze([36]),
+          coatDarkening: Object.freeze([37]),
+          thinFilmWeight: Object.freeze([38]),
+          thinFilmThicknessNm: Object.freeze([39]),
+          thinFilmIor: Object.freeze([40]),
+          fuzzWeight: Object.freeze([41]),
+          fuzzRoughness: Object.freeze([42]),
+          fuzzColor: Object.freeze([43, 44, 45]),
+          anisotropyStrength: Object.freeze([46]),
+          anisotropyRotation: Object.freeze([47]),
         })
       : Object.freeze({
           baseColor: Object.freeze([0, 1, 2]),
@@ -1674,7 +1857,7 @@ ${channelRemapHelper}${roleHelperDecls.join("\n")}`;
           specularColor: Object.freeze([12, 13, 14]),
         });
 
-  const anyVtHelper = fastRoleUsesVt.some(Boolean) || extUsesVt;
+  const anyVtHelper = useSingleVtLoop || fastRoleUsesVt.some(Boolean) || extUsesVt;
   const evalBody = /* wgsl */ `
 fn native_material_evaluate(material_base: u32, inputs: NativeMaterialInputs) -> array<f32, ${outputWidth}> {
   let global_flags = u32(native_material_constant(material_base, ${globalFlagsSlot}u));
@@ -1764,7 +1947,44 @@ ${
 }
   }
 ${anyVtHelper ? `  var vt_leader_coord: NativeVtCoord;\n  var vt_grp: NativeVtGroupLookup;` : ""}
-  // Parallel straight-line core PBR slots with role-narrowed banks/atlases (0-switch single-bank roles,
+${
+  useSingleVtLoop
+    ? `  // Single-call-site unified VT + mixed-resident slot loop (1 native_vt_resolve_pair site total).
+  var rem_mask = slot_mask;
+  while (rem_mask != 0u) {
+    let idx = countTrailingZeros(rem_mask);
+    rem_mask &= rem_mask - 1u;
+    let sampled = uber_sample_vt_slot(idx, material_base, ${paramConstantCount}u + idx * ${UBER_SLOT_STRIDE}u, inputs, &vt_leader_coord, &vt_grp);
+    switch (idx) {
+      case 0u: { base_tex = sampled; }
+      case 1u: {
+        let n_signed = sampled.rgb * 2.0 - 1.0;
+        let n_scale = native_material_constant(material_base, 7u);
+        normal_ts = vec3f(n_signed.xy * n_scale, n_signed.z);
+      }
+      case 2u: { orm_tex = sampled; }
+      case 3u: {
+        ao_sample = sampled.r;
+        ao_override = true;
+      }${
+        tier === "extended"
+          ? `
+      case 4u: { emis_tex = sampled.rgb; }
+      case 5u: { coat_w_tex = sampled.r; }
+      case 6u: { coat_r_tex = sampled.g; }
+      case 7u: {
+        let cn_signed = sampled.rgb * 2.0 - 1.0;
+        let cn_scale = native_material_constant(material_base, 19u);
+        coat_normal_ts = vec3f(cn_signed.xy * cn_scale, cn_signed.z);
+      }
+      case 8u: { spec_w_tex = sampled.a; }
+      case 9u: { spec_c_tex = sampled.rgb; }`
+          : ""
+      }
+      default: {}
+    }
+  }`
+    : `  // Parallel straight-line core PBR slots with role-narrowed banks/atlases (0-switch single-bank roles,
   // full hardware TEX latency hiding across base + normal + orm).
 ${
   fastRoleHasSampler[0]
@@ -1820,6 +2040,7 @@ ${
     }
   }`
     : ""
+}`
 }
   // Exact-R coverage alpha is now sampled inline inside uber_r0_eval before premul un-multiply.
   let base_factor = vec3f(
@@ -1858,7 +2079,7 @@ ${
   let trans_weight_out = native_material_constant(material_base, 23u);
   let sub_power_out = native_material_constant(material_base, 24u);
   let sub_thick_out = native_material_constant(material_base, 25u);
-  return array<f32, 29>(
+  return array<f32, 48>(
     base_rgb.r, base_rgb.g, base_rgb.b, alpha_out,
     metallic_out, roughness_out, occlusion_out,
     normal_ts.x, normal_ts.y, normal_ts.z,
@@ -1867,7 +2088,15 @@ ${
     coat_weight_out, coat_rough_out,
     coat_normal_ts.x, coat_normal_ts.y, coat_normal_ts.z,
     trans_col_out.r, trans_col_out.g, trans_col_out.b,
-    trans_weight_out, sub_power_out, sub_thick_out
+    trans_weight_out, sub_power_out, sub_thick_out,
+    native_material_constant(material_base, 26u),
+    native_material_constant(material_base, 27u), native_material_constant(material_base, 28u), native_material_constant(material_base, 29u),
+    native_material_constant(material_base, 30u), native_material_constant(material_base, 31u), native_material_constant(material_base, 32u),
+    native_material_constant(material_base, 33u), native_material_constant(material_base, 34u),
+    native_material_constant(material_base, 35u), native_material_constant(material_base, 36u), native_material_constant(material_base, 37u),
+    native_material_constant(material_base, 38u), native_material_constant(material_base, 39u),
+    native_material_constant(material_base, 40u), native_material_constant(material_base, 41u), native_material_constant(material_base, 42u),
+    native_material_constant(material_base, 43u), native_material_constant(material_base, 44u)
   );`
     : `  let spec_weight_out = native_material_constant(material_base, 9u);
   let spec_col_out = vec3f(
@@ -2027,7 +2256,7 @@ export function createUberStandardCoverageBindings(
       throw new RangeError("MASK coverage cannot substitute BC alpha for its exact R8 plane");
     }
     const mipRange = source.textureMipRanges.get(texture);
-    const info = samplerInfoFromSample(baseSample, mipRange, pub, 1);
+    const info = samplerInfoFromSample(baseSample, mipRange, pub, 8);
     const samplerIdx = samplerIndexByKey.get(info.key) ?? 0;
     const metadata = texture.image_source?.directory;
     logicalW = metadata?.width ?? 1;

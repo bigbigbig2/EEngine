@@ -2206,12 +2206,16 @@ export class EngineAgentBridge {
         if (!physical) throw new Error("bake_sky_equirect needs a scene with the physical environment");
         const camera = this.requireCamera();
         const m = camera.worldMatrix;
+        const skyViewOverride = (
+          renderer as unknown as { _defaultViewState?: { atmosphereView?: { skyView?: GPUTextureView } } }
+        )._defaultViewState?.atmosphereView?.skyView;
         const bake = await bakeSkyEquirect(
           renderer.device!,
           physical,
           [m[12]!, m[13]!, m[14]!],
           typeof args.width === "number" ? args.width : 1024,
-          typeof args.height === "number" ? args.height : 512
+          typeof args.height === "number" ? args.height : 512,
+          skyViewOverride
         );
         // The physical sun is stored top-of-atmosphere; direct lighting and GI use the ground-level value.
         const snap = scene.physical_environment.snapshot();

@@ -299,6 +299,12 @@ export async function verifyAssetRelease(
           if (!Array.isArray(value.meshSdf)) throw new Error("Invalid Geometry release mesh SDF pages");
           for (const page of value.meshSdf) requireBlob(page, "mesh-sdf");
         }
+        if (value.opacityMicromaps !== undefined) {
+          if (!Array.isArray(value.opacityMicromaps)) throw new Error("Invalid Geometry release SW-OMM list");
+          for (const omm of value.opacityMicromaps) {
+            if (omm !== null) requireBlob(omm, "sw-omm-n3");
+          }
+        }
       } else if (row.kind === "material") {
         if (value.schema !== "eengine-material-product-v1")
           throw new Error("Invalid Material Product schema");

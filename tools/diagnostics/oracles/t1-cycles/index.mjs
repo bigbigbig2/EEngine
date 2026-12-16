@@ -61,8 +61,9 @@ export function t1Quality(o) {
     fg: o.filterGlossy ?? 0,
     jd: !!o.judge,
     lb: o.lobeBounces ?? null,
-    // Keep default (skipSunRender falsy) byte-identical to existing R0b caches while isolating skip-sun ensemble seeds.
-    ...(o.skipSunRender ? { noSun: true } : {})
+    // Keep default (skipSunRender / directIbl falsy) byte-identical to existing R0b caches while isolating new modes.
+    ...(o.skipSunRender ? { noSun: true } : {}),
+    ...(o.directIbl ? { directIbl: true } : {})
   };
 }
 
@@ -212,6 +213,19 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
       clearcoat: mat.clearcoat_factor ?? 0,
       clearcoatRoughness: mat.clearcoat_roughness_factor ?? 0,
       clearcoatNormalScale: mat.clearcoat_normal_scale ?? 1,
+      coatTint: col(mat.coat_tint ?? [1, 1, 1]),
+      coatIor: mat.coat_ior_factor ?? 1.5,
+      coatDarkening: mat.coat_darkening_factor ?? 1,
+      diffuseRoughness: mat.diffuse_roughness_factor ?? 0,
+      f82Tint: col(mat.f82_tint ?? [1, 1, 1]),
+      thinFilmWeight: mat.thin_film_weight ?? 0,
+      thinFilmThicknessNm: mat.thin_film_thickness_nm ?? 0,
+      thinFilmIor: mat.thin_film_ior ?? 1.3,
+      sheenWeight: mat.fuzz_weight ?? 0,
+      sheenRoughness: mat.fuzz_roughness ?? 0.5,
+      sheenTint: col(mat.fuzz_color ?? [1, 1, 1]),
+      anisotropy: mat.anisotropy_strength ?? 0,
+      anisotropyRotation: mat.anisotropy_rotation ?? 0,
       translucencyWeight: mat.translucency_weight ?? 0,
       hasAppearanceGraph: mat.appearance_definition !== undefined,
       maps: {
@@ -289,8 +303,13 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
       const P = new Float32Array(tri * 9);
       const N = new Float32Array(tri * 9);
       const UV = uvA ? new Float32Array(tri * 6) : null;
+      const flipWinding = det < 0;
       for (let t = 0; t < idx.length; t++) {
-        const v = idx[t] * cc;
+        // Negative-determinant mirrored transforms invert triangle winding; swap corners 1 <-> 2
+        // matching EEngine (`hot_instance_mirrored`) so Cycles geometric normal agrees with shading normal.
+        const cInTri = t % 3;
+        const srcT = flipWinding && cInTri !== 0 ? t - cInTri + (3 - cInTri) : t;
+        const v = idx[srcT] * cc;
         const x = p[v];
         const y = p[v + 1];
         const z = p[v + 2];
@@ -301,7 +320,7 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
         let ny = 0;
         let nz = 0;
         if (nor) {
-          const w = idx[t] * nor.componentCount;
+          const w = idx[srcT] * nor.componentCount;
           const ox = nor.data[w];
           const oy = nor.data[w + 1];
           const oz = nor.data[w + 2];
@@ -314,7 +333,7 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
         N[t * 3 + 1] = ny / l;
         N[t * 3 + 2] = nz / l;
         if (UV) {
-          const w = idx[t] * uvA.componentCount;
+          const w = idx[srcT] * uvA.componentCount;
           UV[t * 2] = uvA.data[w];
           UV[t * 2 + 1] = uvA.data[w + 1];
         }
@@ -584,6 +603,9 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
   }
   if (o.skipSunRender) {
     args.push("--skip-sun");
+  }
+  if (o.directIbl) {
+    args.push("--direct-ibl");
   }
   if (calibration) {
     args.push("--calibration", calibrationPath);

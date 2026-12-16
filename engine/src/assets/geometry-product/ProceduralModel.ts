@@ -52,6 +52,7 @@ export function proceduralModelKey(geometry: Geometry, material: StandardMateria
     geometry.id,
     material.transparency_mode,
     material.draw_side,
+    material.anisotropy_strength > 1e-4,
     roles.map((role, i) => (textures[i] ? [material[`${role}_uv_set`], material[`${role}_uv_scale`]] : null))
   ]);
 }

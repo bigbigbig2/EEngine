@@ -1608,6 +1608,19 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.coatNormal = shade_normal;
   mat.coatRoughness = 0.04;
   mat.coatFactor = 0.0;
+  mat.diffuseRoughness = 0.0;
+  mat.f82Tint = vec3f(1.0);
+  mat.coatTint = vec3f(1.0);
+  mat.coatIor = 1.5;
+  mat.coatDarkening = 1.0;
+  mat.thinFilmWeight = 0.0;
+  mat.thinFilmThicknessNm = 0.0;
+  mat.thinFilmIor = 1.3;
+  mat.fuzzWeight = 0.0;
+  mat.fuzzRoughness = 0.5;
+  mat.fuzzColor = vec3f(1.0);
+  mat.anisotropyStrength = 0.0;
+  mat.anisoTangent = vec3f(0.0);
 
   var geom: SurfaceGeometry;
   geom.position = p_world;

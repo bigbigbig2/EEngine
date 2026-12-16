@@ -148,7 +148,7 @@ export class ResidentClusterHeap {
 
         const mAt = cluster * COLD_CLUSTER_META_WORDS;
         cold[mAt] = allocation.generation >>> 0;
-        cold[mAt + 2] = 0;
+        // Preserve cold[mAt + 2] (asset-relative LOD0 triangle offset for multi-cluster VSM SW-OMM).
         cold[mAt + 3] = ((cold[mAt + 3]! & 0xffff0000) | prodLow) >>> 0;
       }
       this.device.queue.writeBuffer(this.buffer, allocation.first * HOT_RASTER_CLUSTER_BYTES, raster);

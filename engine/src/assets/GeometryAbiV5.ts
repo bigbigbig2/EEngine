@@ -194,9 +194,9 @@ export function geometryVertexPayloadBytesV5(count: number, format: VertexFormat
   return Math.ceil(bytes / 4) * 4;
 }
 
-/** Meshlet flags (V4 bits 0–4 unchanged; bit 5 = wide position offsets, M1-5). */
+/** Meshlet flags (V4 bits 0–4 unchanged; bit 5 = wide position offsets, M1-5; bit 6 = offline ProvokingMeshlet8Bit). */
 export const GEOMETRY_V5_MESHLET_FLAGS = L.meshletFlags;
-export const GEOMETRY_V5_MESHLET_KNOWN_FLAGS = 0x3f;
+export const GEOMETRY_V5_MESHLET_KNOWN_FLAGS = 0x7f;
 
 /** Byte offset of the wide high-word stream (u16 hx, hy, hz per vertex) inside a meshlet's vertices. */
 export function geometryPositionHighOffsetV5(count: number, format: VertexFormatRecordV5): number {

@@ -23,7 +23,7 @@ export class WorldRenderState {
   lastFence: Promise<void> = Promise.resolve();
 
   constructor(
-    readonly vsm: VsmResources | null,
+    public vsm: VsmResources | null,
     readonly depthBounds: VsmDepthBoundsPass | null,
     readonly physical: PhysicalEnvironmentRuntime | null
   ) {}

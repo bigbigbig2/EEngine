@@ -56,7 +56,17 @@ fn gi_leaf_bank_u32(bank: u32, byte: u32) -> u32 {
 
 fn gi_leaf_tri_indices(bank: u32, triBaseWord: u32, primitive: u32) -> vec3u {
   let w = resident_bank_word(bank, triBaseWord + primitive);
-  return vec3u(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu);
+  let i0 = w & 0xffu;
+  let i1 = (w >> 8u) & 0xffu;
+  let i2 = (w >> 16u) & 0xffu;
+  let rot = (w >> 24u) & 3u;
+  if (rot == 1u) {
+    return vec3u(i2, i0, i1);
+  }
+  if (rot == 2u) {
+    return vec3u(i1, i2, i0);
+  }
+  return vec3u(i0, i1, i2);
 }
 
 fn gi_leaf_position_v5(

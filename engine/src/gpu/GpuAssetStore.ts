@@ -690,6 +690,10 @@ export class GpuAssetStore {
     });
   }
 
+  get hasPendingMutation(): boolean {
+    return this.pendingMutation !== null;
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     if (this.pendingMutation !== null) {

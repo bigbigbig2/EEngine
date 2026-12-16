@@ -7,8 +7,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeExactMask } from "../exact-mask-transport.mjs";
 import { createImagePayloadWriter } from "../image-payloads.mjs";
-import { deflateSync } from "node:zlib";
-import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
+import { deflateSync, zstdCompressSync } from "node:zlib";
+import { cookImageTexture, cookPbrMaterialMicroNtc } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
 import { avifSpeedForProfile, bcPageAnchors, bcPageProfile, nativeAvifArguments, qualityAnchors } from "./native-profiles.mjs";
 import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "../asset-compiler-store.mjs";
@@ -198,12 +198,14 @@ export async function nativeCook(
   const virtual = request.mode === "virtual" || request.exactMode === "virtual";
   const requestedVirtualCodec =
     execution.virtualCodec ?? process.env.EENGINE_VIRTUAL_CODEC ?? "auto";
-  if (!["auto", "bc-page", "avif"].includes(requestedVirtualCodec)) {
+  if (!["auto", "bc-page", "avif", "ntc-guided-bc"].includes(requestedVirtualCodec)) {
     throw new RangeError(`Unsupported virtual codec: ${requestedVirtualCodec}`);
   }
+  // Single-plane `nativeCook` honors Guardrail 2: non-3-plane single textures route cleanly to `bc-page`.
   const useBcPage =
     request.mode === "virtual" &&
     (requestedVirtualCodec === "bc-page" ||
+      requestedVirtualCodec === "ntc-guided-bc" ||
       (requestedVirtualCodec === "auto" && (await hasBcEncoderBinary())));
   const normalized = {
     ...request,
@@ -442,4 +444,54 @@ export function encodePng({ width, height, rgba }) {
     chunk("IDAT", deflateSync(rows, { level: 1 })),
     chunk("IEND", Buffer.alloc(0))
   ]);
+}
+
+/**
+ * Offline 3-plane PBR `TV-MicroNTC + Guided-BC7` release cooker with automatic RDO dual-gate
+ * fallback to `bc-page` (shares one CAS MNTC payload across all 3 aligned directories).
+ */
+export async function nativeCookPbrMaterialMicroNtc(request, output, execution = {}) {
+  await mkdir(output, { recursive: true });
+  const payloadWriter = await createImagePayloadWriter(output);
+  try {
+    const toolHash =
+      request.toolHash ??
+      hash(Buffer.from(JSON.stringify({ codec: "ntc-guided-bc-v1", quality: request.quality ?? "high" })));
+    const result = await cookPbrMaterialMicroNtc(
+      {
+        cookProfile: execution.cookProfile ?? (execution.profile === "dev" ? "dev" : "release"),
+        materialExclusive: request.materialExclusive ?? true,
+        hasExactCoveragePlane: request.hasExactCoveragePlane ?? false,
+        hasHdrEmissive: request.hasHdrEmissive ?? false,
+        quality: request.quality ?? "high",
+        toolHash,
+        addressU: request.addressU,
+        addressV: request.addressV,
+        baseColor: request.baseColor,
+        normal: request.normal,
+        orm: request.orm,
+        baseColorSemantic: request.baseColorSemantic,
+        normalSemantic: request.normalSemantic,
+        ormSemantic: request.ormSemantic,
+        trainingSteps: request.trainingSteps
+      },
+      {
+        compressZstd(raw) {
+          return new Uint8Array(zstdCompressSync(raw));
+        },
+        async put(id, bytes) {
+          await payloadWriter.put(id, bytes);
+          return id;
+        },
+        async encodeAvif(input) {
+          return new Uint8Array(encodePng(input));
+        },
+        imageCodec: "png"
+      }
+    );
+    await payloadWriter.flush();
+    return result;
+  } finally {
+    await payloadWriter.close();
+  }
 }

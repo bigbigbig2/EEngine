@@ -47,7 +47,7 @@ ${windEnabled ? VSM_WPO_WEIGHT_WGSL : ""}
 fn vsm_triangle_ids(meshlet: u32, triangle: u32) -> vec3u {
   let header = prepared[meshlet];
   let cluster = hot_raster_cluster_read(&source_heap, header.descriptor_slot);
-  var ids = resident_triangle(cluster, triangle);
+  var ids = resident_triangle_unrotated(cluster, triangle);
   // Light view has +Z = travel = -sunDir (right x up = +Z), so sun-facing CCW
   // triangles already have area < 0 in light XY and flip to CCW in NDC under
   // vsm_atlas_position's Y inversion. Only negative-determinant mirrors flip.
@@ -767,7 +767,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       let base_w = sw_omm_buf[1u + header.instance_slot * 2u];
       let tri_base = sw_omm_buf[2u + header.instance_slot * 2u];
       if (base_w != 0xffffffffu && base_w < arrayLength(&sw_omm_buf)) {
-        tri_omm_idx = tri_base + triangle;
+        // M1: include per-cluster asset triangle offset (ColdClusterMeta.reserved) so multi-cluster meshes never collide on 0..127.
+        let cold_meta = cold_cluster_meta_read(&source_heap, header.descriptor_slot);
+        tri_omm_idx = tri_base + cold_meta.reserved + triangle;
         let t_state = vsm_sw_omm_tri_state(base_w, tri_omm_idx);
         if (t_state == SW_OMM_TRI_TRANSPARENT) {
           tri_omm_discard = true;
@@ -781,7 +783,7 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   }
   let can_sw = (is_opaque || tri_omm_solid || tri_omm_base != 0xffffffffu) && settings.source.x > 0u;
   if (triangle < count.y && !tri_omm_discard) {
-    var ids = resident_triangle(cluster, triangle);
+    var ids = resident_triangle_unrotated(cluster, triangle);
     if (wg_mirror != 0u) {
       ids = ids.xzy;
     }

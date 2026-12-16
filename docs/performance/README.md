@@ -82,7 +82,8 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{eff}}},\; \frac{
 | **8-seed Cycles JOD**（`lighting-parity` 6 机位） | 逐机位 **`>= 9.50`** | 均 **`8.295`**（`8.039 .. 8.530`，0/6 达标） | `-0.97 ~ -1.46 JOD` | **FAIL** | M0, M3, M4, M7 | `.local/diagnostics/compare-20261215-055249/metrics.json` |
 | **LDR FLIP 均值 / 中位数**（6 机位） | 逐机位 **`<= 0.050`** | 均 **`0.1350`** / 中位 **`0.1097`**（0/6 达标） | 超限 `1.4× ~ 3.5×` | **FAIL** | M3, M4, M5, M7 | 同上 |
 | **FLIP `< 0.1` 像素占比**（6 机位） | 逐机位 **`>= 90.0%`** | 均 **`44.6%`**（`23.0% .. 59.4%`） | `-30.6 ~ -67.0 pp` | **FAIL** | M3, M4, M7 | 同上 |
-| **T3 单跳白炉（13 球）** | `1.000 ± 0.005`，0 增益 | `maxAbsError = 0.001`，`gain = 0` | 无 | **PASS** | M1 保持 | `.local/diagnostics/pg-t3-white-furnace-latest.json` |
+| **T3 单跳白炉（16 球 OpenPBR 1.1）** | `1.000 ± 0.005`，0 增益 | **`0.9994–0.9999`**（`maxAbsError = 0.0006`，`gain = 0`） | 无 | **PASS** | M1 已闭环 | `.local/validation/m1-live-gpu-probe.json` |
+| **M1 Direct+IBL 8-seed Cycles（3 机位）** | 逐机位 `JOD >= 9.50` / `FLIP <= 0.05` / `<0.1 >= 90%` | `openpbr 9.561 / 0.0357`、`micro-mips 9.810 / 0.0364`、`vt-uber 9.741 / 0.0424`（`<0.1` `93.8–97.9%`） | 无（纯直接光+IBL 表面域） | **PASS** | M1 已闭环 | `.local/diagnostics/compare-20261216-030219/ab.html` |
 | **T3 封闭腔体多跳白炉** | **`1.000 ± 3%`**，0 增益 | **`0.872`**（`walls 0.942`, `seam 0.52%`） | 纯 GI 仍亏 `-5.8% ~ -12.8%` | **FAIL** | M3 | 2026-12-15 实测 / `v3-closed-cavity-furnace.json` |
 | **60 FPS 动态视频 & `G-SR1`** | `videoJod >= 9.5`；`ΔvideoJod <= 0.15` | `live/Cycles = 6.994 (1.0×) / 6.828 (0.67×)`；**`G-SR1 +0.684`** | 视频差 `-2.5 JOD`；`G-SR1` 超限 `4.6×` | **FAIL** | M0, M4, M6 | `.local/validation/card-i-tsr-b-gsr1.json` |
 | **Cycles Judge 参考自噪声** | `t1-judge-floor.py` 严格半门禁 `FLIP <= 0.025, JOD >= 9.75` | M0 校准完成：`render.py` 净化为纯原生 `Principled BSDF`；`pg-m0-calibration`（含 `HDR>100` 信标与焦散）无降噪 1-seed `FLIP 0.0636 / JOD 8.85`、4-seed `FLIP 0.0513 / JOD 9.03` | 强焦散场景无降噪须 `>=16-seed`（或能量守恒核验 OIDN） | **标尺就绪** | M0 已闭环 | `.local/validation/m0-judge-floor-4seed.json` |
@@ -96,8 +97,10 @@ $$T_{\text{floor}} = \max\left(\frac{B_{\text{dram}}}{BW_{\text{eff}}},\; \frac{
 | **`pg-lighting-parity @ 0.67× TSR`** | 较 `1.0×` 省 `>= 30%` 且 `G-SR1 PASS` | `10.44–10.84 ms`（`η 11.6–11.8%`，`G-SR1` FAIL） | **缺测** | **FAIL / MISSING** | M4, M6, M7 |
 | **`pg-seed-gi-lab / specular @ 1.0×`** | 消除低效单体核与 3.24 ms 尖峰 | `16.46 ms`（`η 9.4%`，`GI/world cache update 3.24 ms / η 0.1%`） | **缺测** | **FAIL / MISSING** | M3, M4 |
 | **P2 300 帧连续运动长尾** | `P99/P50 <= 1.50`、`Max/P50 <= 2.00` | `P50 18.83 / P99 20.52 / Max 20.89 ms`（`1.09× / 1.11×`，`storm=0`） | 停留在 Card D（`1.121× / 1.129×`） | **尾比 PASS / 基线高** | M2, M3, M7 |
-| **P3 Bistro Fresh-Profile 冷 PSO** | 编译窗 **`<= 4.0 s`**（2060S） | **`20.15 s`**（Card D；Card G 后从未复测） | **缺测** | **FAIL / 缺复测** | M1, M7 |
-| **P4 关闭态 `zero-tax` & 全栈 VRAM** | 全项 `0 Pass / 0 B`；1650Ti `<= 3.5 GiB` | `zero-tax` 全绿；VRAM 总账停留在 Card G `486.27 MiB`（滞后 5 卡） | Card D 后无全栈 VRAM 实测与 10 min 浸泡 | **半通过 / 滞后** | M1, M7 |
+| **M1 `NativeSurface` Roofline（`pg-range-surface-vt @ 1.0×`）** | `<= 1.2 ms`、`η >= 35%`；P2 尾比达标 | `openpbr` **`0.5617 ms` (`η=44.0%`)** / `vt-uber` **`0.5305 ms` (`η=46.8%`)**；P2 `1.32–1.33× / 1.39–1.98×`（M2 局部光 `1.276 ms` 留待 M2） | **缺测**（待 1650Ti 宿主补测） | **2060S PASS** | M1 已闭环 |
+| **M1 MicroNTC 24 页 GPU 转码** | `<= 0.15 ms`（2060S）/ `<= 0.25 ms`（1650Ti） | **`0.1356 ms`**（`useF16+subgroups`, `2 MiB`, `42.64 dB`, FLIP `0.0192`） | **缺测** | **2060S PASS** | M1 已闭环 |
+| **P3 Bistro Fresh-Profile 冷 PSO** | 编译窗 **`<= 4.0 s`**（2060S） | **`1.359 s`**（4 pipelines, `failed=0`, `errors=0`, 较 `20.15 s` 提速 **14.8×**） | **缺测** | **2060S PASS** | M1 已闭环 |
+| **P4 关闭态 `zero-tax` & 全栈 VRAM** | 全项 `0 Pass / 0 B`；1650Ti `<= 3.5 GiB` | `zero-tax` 4/4（`ao/sssr/gi/bloom`）严格 **`0 Pass / 0 B`**（修复 GI retire 43 MiB 阻塞）；全栈 VRAM 待 M7 复测 | Card D 后无全栈 VRAM 实测与 10 min 浸泡 | **zero-tax PASS** | M1 / M7 |
 
 ---
 

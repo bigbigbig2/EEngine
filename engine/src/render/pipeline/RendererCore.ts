@@ -1445,7 +1445,15 @@ export class Renderer {
         // programs are still preparing instead of serializing them at the
         // first-frame readiness gate.
         const previous = this._graphics.render_world.runtime(owner.scene);
+        // M1 Cold-Start Optimization: when all scene materials are standard Uber materials
+        // (no bespoke custom AppearanceGraph definitions), the full deferred Uber PSO family
+        // collapses to <= 4 compact pipelines that compile faster directly in 1 wave than
+        // compiling a throwaway forward-lit bootstrap wave + waiting for first submit + Wave 2.
+        const hasCustomAppearanceGraphs = candidate.source.materials.some(
+          (material) => material.appearance_definition !== undefined
+        );
         const bootstrapFirstFrame =
+          hasCustomAppearanceGraphs &&
           frameOwned &&
           admission !== undefined &&
           !previous &&
@@ -1911,6 +1919,8 @@ export class Renderer {
    * frame-time source is wired into streaming pressure today; do not present an
    * always-zero value as live GPU pressure. */
   private _vsm: VsmResources | null = null;
+  private _vsmBaseBudget: VsmResourceBudget | undefined = undefined;
+  private _vsmAtlasPressure = false;
   private _vsmDepthBounds!: VsmDepthBoundsPass;
   private _vsmReceiverDemand!: VsmReceiverDemandPass;
   private _vsmAllocatePages!: VsmAllocatePagesPass;
@@ -1935,7 +1945,8 @@ export class Renderer {
   private _vtHasPrevVp = false;
   private _hotSwapEpoch = 0;
   protected deviceEpoch = 1;
-  packed_visibility_sse_threshold = 4;
+  // Default 1.0 px sub-pixel VG SSE matches quality/balanced presets and LOD0 CWBVH-8 / LocalVsm shadow geometry.
+  packed_visibility_sse_threshold = 1;
   /**
    * Multiplier on packed_visibility_sse_threshold while the camera moves
    * (review 10.17 P3): fewer clusters to traverse, emit and raster, and fewer
@@ -3444,7 +3455,7 @@ export class Renderer {
         }
       };
       try {
-        if (frameOwned) await this._frameCoordinator.enqueueDeferredTransaction(encode, current);
+        if (frameOwned) await this._frameCoordinator.enqueueDeferredTransaction(encode, current, undefined, true);
         else encode().finish();
         fence = Promise.all([command!.gpuDone, this.releaseWorldGi(scene, command!.gpuDone)]).then(() => undefined);
       } catch (error) {
@@ -3667,6 +3678,8 @@ export class Renderer {
     // earlier would dereference an undefined device owner.
     // Directional VSM has one consumer: the Physical Sun in Native Surface.
     if (config.enableVsm !== false && config.enablePhysicalEnvironment !== false) {
+      this._vsmBaseBudget = options.vsmResourceBudget;
+      this._vsmAtlasPressure = false;
       const vsmCapabilities = negotiateVsmCapabilities(device, options.vsmResourceBudget);
       if (vsmCapabilities.profile !== "shadow-disabled") {
         if (this._destroyed || this._deviceLost || this.device !== device) {
@@ -4153,6 +4166,60 @@ export class Renderer {
       this.worldStates.set(scene, world);
     }
     return world;
+  }
+
+  /**
+   * Edge-triggered VSM single-pool emergency downgrade (64 MiB 4096^2 <-> 32 MiB 4096x2048)
+   * driven by GpuVramGovernor under 4 GiB VRAM pressure. Deferred GPU retirement guarantees
+   * zero validation errors on in-flight frames while bumping VsmGeneration to refresh shadows.
+   */
+  private applyVsmAtlasPressure(high: boolean, command: GPUCommandContext): void {
+    if (this._vsmAtlasPressure === high) {
+      return;
+    }
+    this._vsmAtlasPressure = high;
+    if (!this._vsm || this._vsm.profile === "shadow-disabled" || this._destroyed || this._deviceLost) {
+      return;
+    }
+    const baseMiB = this._vsmBaseBudget?.atlasMiB ?? 64;
+    if (baseMiB <= 32) {
+      return;
+    }
+    const targetBudget: VsmResourceBudget = {
+      ...this._vsmBaseBudget,
+      atlasMiB: high ? 32 : baseMiB
+    };
+    const nextCaps = negotiateVsmCapabilities(this.device, targetBudget);
+    if (
+      nextCaps.profile === "shadow-disabled" ||
+      (nextCaps.atlasWidth === this._vsm.capabilities.atlasWidth &&
+        nextCaps.atlasHeight === this._vsm.capabilities.atlasHeight)
+    ) {
+      return;
+    }
+    const accounting = this._graphics.resource_accounting;
+    let templateReplaced = false;
+    for (const world of this.worldStates.values()) {
+      if (!world.vsm || world.vsm.profile === "shadow-disabled") {
+        continue;
+      }
+      const oldVsm = world.vsm;
+      const nextVsm = VsmResources.create(this.device, nextCaps, accounting);
+      nextVsm.setLocalShadowActive(oldVsm.localShadowActive);
+      world.vsm = nextVsm;
+      if (oldVsm === this._vsm) {
+        this._vsm = nextVsm;
+        templateReplaced = true;
+      }
+      world.generation.invalidate();
+      world.vsmInitialConverged = false;
+      command.destroyAfterGpuDone(oldVsm);
+    }
+    if (!templateReplaced) {
+      const oldTemplate = this._vsm;
+      this._vsm = VsmResources.create(this.device, nextCaps, accounting);
+      command.destroyAfterGpuDone(oldTemplate);
+    }
   }
 
   private presentFor(format: GPUTextureFormat): SurfacePresentPass {
@@ -5065,7 +5132,8 @@ export class Renderer {
                 });
                 return retired;
               }
-            : undefined
+            : undefined,
+          setVsmAtlasPressure: (high) => this.applyVsmAtlasPressure(high, command)
         });
         batch.devicePrepared.add(this.device);
       }
@@ -5200,10 +5268,11 @@ export class Renderer {
       const { activeSets, textureBankMask } = this.obtainShadingFacts(runtime);
       const hasLit = runtime.nativeMaterials!.hasLit;
       const prePatchCasterRevision = world.casterRevision;
-      const patchResult = firstWorldView
-        ? (this._publications.get(scene)?.encodeFields(this._graphics.render_world, command) ??
-          this._graphics.render_world.encodePendingPatch(scene, command))
-        : null;
+      const patchResult =
+        firstWorldView && !this._frameCoordinator.hasDeferredSceneTransaction
+          ? (this._publications.get(scene)?.encodeFields(this._graphics.render_world, command) ??
+            this._graphics.render_world.encodePendingPatch(scene, command))
+          : null;
       if (firstWorldView) {
         batch.motion.set(scene, world.motionRevision + Number((patchResult?.transformCount ?? 0) > 0));
       }
@@ -5474,12 +5543,15 @@ export class Renderer {
         const env = scene.physical_environment;
         const sunDir = env.sunDirectionWorld;
         const vs = this._vsmSettings;
-        refKey += `${scene.changeRevision}|${scene.lights.version}|${env.source}|${env.opticalRevision}|${env.celestialRevision}|${env.solarEnabled ? 1 : 0}|${sunDir[0]},${sunDir[1]},${sunDir[2]}|${runtime.shadingPublication.revision}|${world.generation.currentGeneration}|${vs.filterMode},${vs.dirtyPageBudget},${vs.depthBiasTexels},${vs.angularBiasTexels},${vs.filterRadiusTexels},${vs.lightSize},${vs.clipExtentScale},${vs.clipSelectionBias},${vs.clipTransitionRatio},${vs.shadowLodErrorTexels},${vs.debugView}|${vsmEnabled ? 1 : 0}|${width}x${height}`;
+        refKey += `${scene.changeRevision}|${scene.lights.version}|${env.source}|${env.opticalRevision}|${env.celestialRevision}|${env.solarEnabled ? 1 : 0}|${sunDir[0]},${sunDir[1]},${sunDir[2]}|${runtime.shadingPublication.revision}|${world.generation.currentProjectionEpoch}|${vs.filterMode},${vs.dirtyPageBudget},${vs.depthBiasTexels},${vs.angularBiasTexels},${vs.filterRadiusTexels},${vs.lightSize},${vs.clipExtentScale},${vs.clipSelectionBias},${vs.clipTransitionRatio},${vs.shadowLodErrorTexels},${vs.debugView}|${vsmEnabled ? 1 : 0}|${width}x${height}`;
         refinement.begin(
           refKey,
-          `${streaming.contentRevision}/${this._graphics.texture_residency.publicationRevision}/${materialPublication.revision}`,
+          `${this._graphics.texture_residency.publicationRevision}/${materialPublication.revision}`,
           frameIndex
         );
+        if (publishedGeometryPages > 0) {
+          refinement.noteGeometryPublication(frameIndex);
+        }
         streaming.observeConvergence(refinement.evidence().phase !== "view-settled", scene);
       }
       const origin: [number, number, number] = [0, 0, 0];
@@ -6297,7 +6369,7 @@ export class Renderer {
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
       const visibilityDiagnostics = command.diagnostics?.visibilityDiagnostics ?? false;
-      const graphKey = `view:${descriptor.id}/${state.identity}|${program.key}|ae:${state.exposure.autoExposure ? 1 : 0}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}|hs:${this._hotSwapEpoch}`;
+      const graphKey = `view:${descriptor.id}/${state.identity}|${program.key}|vsm:${world.vsm?.namespace ?? 0}|ae:${state.exposure.autoExposure ? 1 : 0}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}|hs:${this._hotSwapEpoch}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {

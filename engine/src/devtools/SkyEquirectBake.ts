@@ -39,14 +39,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let u = (f32(id.x) + 0.5) / f32(w);
-  let v = 1.0 - (f32(id.y) + 0.5) / f32(h);
+  let v_center = 1.0 - (f32(id.y) + 0.5) / f32(h);
   let phi = (0.5 - u) * 6.283185307179586;
-  let theta = (v - 0.5) * 3.141592653589793;
-  let bd = vec3f(cos(theta) * cos(phi), cos(theta) * sin(phi), sin(theta));
-  let dir = normalize(vec3f(bd.x, bd.z, -bd.y));
+  let theta_center = (v_center - 0.5) * 3.141592653589793;
   let planet = atmosphere_world_to_planet_radius(args.camera.xyz, atmosphere.world_to_unit, atmosphere.bottom_radius);
-  let radiance = atmosphere_sky_radiance_lut(planet, dir, atmosphere, transmittance, sky_view, atmosphere_sampler) *
-    atmosphere.sky_luminance_scale;
+  var radiance = vec3f(0.0);
+  // 4x vertical sub-texel box filter near the Earth horizon (|theta| < 0.015 rad) prevents a single
+  // point sample from snapping an equirect row straddling the horizon to 100% sky or 100% ground.
+  if (abs(theta_center) < 0.015) {
+    let inv_h = 1.0 / f32(h);
+    for (var s = 0u; s < 4u; s++) {
+      let v = 1.0 - (f32(id.y) + (f32(s) + 0.5) * 0.25) * inv_h;
+      let theta = (v - 0.5) * 3.141592653589793;
+      let bd = vec3f(cos(theta) * cos(phi), cos(theta) * sin(phi), sin(theta));
+      let dir = normalize(vec3f(bd.x, bd.z, -bd.y));
+      radiance += atmosphere_sky_radiance_lut(planet, dir, atmosphere, transmittance, sky_view, atmosphere_sampler) * 0.25;
+    }
+    radiance *= atmosphere.sky_luminance_scale;
+  } else {
+    let bd = vec3f(cos(theta_center) * cos(phi), cos(theta_center) * sin(phi), sin(theta_center));
+    let dir = normalize(vec3f(bd.x, bd.z, -bd.y));
+    radiance = atmosphere_sky_radiance_lut(planet, dir, atmosphere, transmittance, sky_view, atmosphere_sampler) *
+      atmosphere.sky_luminance_scale;
+  }
   out_rgba[id.y * w + id.x] = vec4f(max(radiance, vec3f(0.0)), 1.0);
 }
 `;
@@ -68,7 +83,8 @@ export async function bakeSkyEquirect(
   physical: PhysicalEnvironmentRuntime,
   cameraPosition: readonly [number, number, number],
   width = 1024,
-  height = 512
+  height = 512,
+  skyViewOverride?: GPUTextureView
 ): Promise<SkyEquirectBake> {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 8 || height < 4 || width > 8192 || height > 4096) {
     throw new RangeError(`sky bake size ${width}x${height} out of range`);
@@ -97,7 +113,7 @@ export async function bakeSkyEquirect(
       entries: [
         { binding: 0, resource: { buffer: physical.parameters } },
         { binding: 1, resource: physical.luts.views.transmittance },
-        { binding: 2, resource: physical.luts.views.worldSkyView },
+        { binding: 2, resource: skyViewOverride ?? physical.luts.views.worldSkyView },
         { binding: 3, resource: physical.luts.sampler },
         { binding: 4, resource: { buffer: argsBuffer } },
         { binding: 5, resource: { buffer: out } }

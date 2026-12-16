@@ -643,7 +643,7 @@ fn main(
   let hit_w0 = ray_queue_buf[hit_off];
   let hit_dist = unpack2x16float(hit_w0 & 0xffffu).x;
   let geom_n = refl_unpack_oct8(hit_w0 >> 16u);
-  let bias = clamp(0.012 + abs(view_origin.z) * 0.0025, 0.012, 0.08);
+  let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
   let hit_world = world_origin + surf_n * bias + world_dir * hit_dist;
   let viewDir = -world_dir;
 
@@ -657,6 +657,12 @@ fn main(
   let coat4 = select(vec4f(0.0), unpack4x8unorm(coatWord), coatWord != 0u);
   let coatFactor = coat4.x;
   let coatR = max(0.002, coat4.y * coat4.y);
+  // Kaplanyan & Dachsbacher (SIGGRAPH 2013) path-space roughness regularization:
+  // convolves secondary direct specular roughness in quadrature with primary GGX ray cone (0.15 * r_prim^2),
+  // preserving compact glossy highlights (Copper r=0.22 -> Gold r=0.14 => 0.164) while taming grazing singularities.
+  let primary_r = select(min(sqrt(max(sssr_work_alpha(surf), 0.0)), 0.16), sqrt(max(sssr_work_alpha(surf), 0.0)), !is_secondary);
+  let r_hit_reg = clamp(sqrt(r_hit * r_hit + 0.15 * primary_r * primary_r), 0.002, 1.0);
+  let coat_r_reg = clamp(sqrt(coatR * coatR + 0.15 * primary_r * primary_r), 0.002, 1.0);
 
   // 1) Pixel-exact unshadowed Direct Sun BRDF (matching primary OpenPBR dual-lobe + physical 0.533 deg sun disk).
   let disableSun = (frame.work.w & 32u) != 0u;
@@ -674,9 +680,9 @@ fn main(
       0.00465,
       albedo,
       f0,
-      r_hit,
+      r_hit_reg,
       coatFactor,
-      coatR
+      coat_r_reg
     );
   }
 
@@ -772,9 +778,9 @@ fn main(
           evalRes.angularRadius,
           albedo,
           f0,
-          r_hit,
+          r_hit_reg,
           coatFactor,
-          coatR
+          coat_r_reg
         );
         let targetPdf = dot(loCand, vec3f(0.2126, 0.7152, 0.0722));
         let weight = targetPdf * tierScale;

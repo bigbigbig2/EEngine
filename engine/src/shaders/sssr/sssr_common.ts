@@ -116,22 +116,63 @@ fn sssr_luma(radiance: vec3f, exposure: f32) -> f32 {
 // - Zero orthonormal tangent-basis `(t1, t2)` overhead (~40% fewer ALU ops/VGPRs).
 // - Exact unbiased 1.0000 white-furnace energy conservation across r in [0.002, 0.55].
 export const SSSR_VNDF_WGSL = /* wgsl */ `
-fn sssr_sample_ggx_vndf(view: vec3f, alpha: f32, random: vec2f) -> vec3f {
-  let a = clamp(alpha, 4.0e-4, 1.0);
+fn sssr_sample_ggx_vndf_aniso(view: vec3f, ax: f32, ay: f32, random: vec2f) -> vec3f {
+  let axc = clamp(ax, 4.0e-4, 1.0);
+  let ayc = clamp(ay, 4.0e-4, 1.0);
   let vz = max(view.z, 1.0e-4);
-  let wi = normalize(vec3f(a * view.xy, vz));
+  let wi = normalize(vec3f(axc * view.x, ayc * view.y, vz));
   let phi = 6.283185307179586 * random.y;
-  // Bounded spherical cap factor k (Dupuy & Benyoub 2023 / Eto & Tokuyoshi 2023):
-  // maps u.x in [0, 1] strictly onto microfacets whose reflected rays lie in the upper hemisphere.
+  // Eto & Tokuyoshi (SIGGRAPH Asia 2023) anisotropic bounded spherical cap with a_min = min(ax, ay):
+  // strictly preserves 100% of upper-hemisphere microfacets (0 clipped valid rays, White-Furnace = 1.0000).
+  let a_min = min(axc, ayc);
   let s = 1.0 + length(view.xy);
   let s2 = s * s;
-  let a2 = a * a;
+  let a2 = a_min * a_min;
   let k = (1.0 - a2) * s2 / max(s2 + a2 * vz * vz, 1.0e-6);
   let z = fma(1.0 - random.x, 1.0 + k * wi.z, -k * wi.z);
   let sin_theta = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
   let c = vec3f(sin_theta * cos(phi), sin_theta * sin(phi), z);
   let wm_std = c + wi;
-  return normalize(vec3f(a * wm_std.xy, max(wm_std.z, 1.0e-5)));
+  return normalize(vec3f(axc * wm_std.x, ayc * wm_std.y, max(wm_std.z, 1.0e-5)));
+}
+
+fn sssr_sample_ggx_vndf(view: vec3f, alpha: f32, random: vec2f) -> vec3f {
+  return sssr_sample_ggx_vndf_aniso(view, alpha, alpha, random);
+}
+
+fn sssr_reflection_aniso(
+  view: vec3f,
+  normal: vec3f,
+  tangent_in: vec3f,
+  alpha: f32,
+  aniso: f32,
+  random: vec2f
+) -> vec3f {
+  let t_ortho = tangent_in - normal * dot(normal, tangent_in);
+  let t_len2 = dot(t_ortho, t_ortho);
+  var tangent: vec3f;
+  var bitangent: vec3f;
+  if (t_len2 > 1.0e-8) {
+    tangent = t_ortho * inverseSqrt(t_len2);
+    bitangent = cross(normal, tangent);
+  } else {
+    let s = select(-1.0, 1.0, normal.z >= 0.0);
+    let a = -1.0 / (s + normal.z);
+    let b = normal.x * normal.y * a;
+    tangent = vec3f(1.0 + s * normal.x * normal.x * a, s * b, -s * normal.x);
+    bitangent = vec3f(b, s + normal.y * normal.y * a, -normal.y);
+  }
+  let aspect = sqrt(max(1.0 - 0.9 * clamp(aniso, 0.0, 1.0), 0.05));
+  let ax = clamp(alpha / aspect, 4.0e-4, 1.0);
+  let ay = clamp(alpha * aspect, 4.0e-4, 1.0);
+  let v_in = -view;
+  let local_view = vec3f(dot(tangent, v_in), dot(bitangent, v_in), max(dot(normal, v_in), 1.0e-4));
+  let micro_normal = sssr_sample_ggx_vndf_aniso(local_view, ax, ay, random);
+  var reflected = reflect(-local_view, micro_normal);
+  if (reflected.z < 1.0e-4) {
+    reflected = normalize(vec3f(reflected.xy, abs(reflected.z) + 1.0e-3));
+  }
+  return normalize(tangent * reflected.x + bitangent * reflected.y + normal * reflected.z);
 }
 
 fn sssr_reflection(view: vec3f, normal: vec3f, alpha: f32, random: vec2f) -> vec3f {

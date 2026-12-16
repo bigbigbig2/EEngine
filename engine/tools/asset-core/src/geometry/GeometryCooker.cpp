@@ -280,6 +280,13 @@ void WriteU16(std::vector<std::uint8_t>& bytes, std::uint32_t offset, std::uint1
     bytes[offset] = std::uint8_t(value); bytes[offset + 1u] = std::uint8_t(value >> 8u);
 }
 
+void WriteU32(std::vector<std::uint8_t>& bytes, std::uint32_t offset, std::uint32_t value) {
+    bytes[offset] = std::uint8_t(value);
+    bytes[offset + 1u] = std::uint8_t(value >> 8u);
+    bytes[offset + 2u] = std::uint8_t(value >> 16u);
+    bytes[offset + 3u] = std::uint8_t(value >> 24u);
+}
+
 VertexFormatRecordV4 MakeVertexFormat(std::uint16_t mask) {
     return GeometryVertexFormatV4(mask, (mask & kAttributeTangent) ? 2u : 0u);
 }
@@ -498,6 +505,114 @@ void PackVertexV5(std::vector<std::uint8_t>& bytes, std::uint32_t base, std::uin
     }
 }
 
+// M1 Offline ProvokingMeshlet8Bit (exact bit-for-bit match to engine/src/geometry/ProvokingMeshlet8Bit.ts):
+// Bakes CCW-rotated triangles + 8-bit secondary slots + slot8->orig_v reorder table + 2-bit rotation codes
+// directly into V5 group payloads so runtime ResidentClusterPage preparation runs with 0.000 ms provoking CPU.
+struct OfflineProvokingMeshlet8Bit {
+    std::vector<std::uint8_t> rotatedTriangles;
+    std::vector<std::uint8_t> rotations;
+    std::vector<std::uint16_t> provokingSecondary;
+    std::vector<std::uint8_t> reorderTable;
+    std::uint16_t totalSlots = 0u;
+    std::uint16_t clonedProvokingCount = 0u;
+    bool valid = false;
+
+    std::uint32_t payloadBytes() const {
+        const std::uint32_t triCount = std::uint32_t(provokingSecondary.size());
+        const std::uint32_t rotTriBytes = AlignUp(triCount * 3u, 4u);
+        const std::uint32_t secWords = (triCount + 1u) >> 1u;
+        const std::uint32_t reorderWords = (std::uint32_t(totalSlots) + 3u) >> 2u;
+        const std::uint32_t rotWords = (triCount + 15u) >> 4u;
+        return rotTriBytes + 4u + (secWords + reorderWords + rotWords) * 4u;
+    }
+};
+
+OfflineProvokingMeshlet8Bit BuildOfflineProvokingMeshlet8Bit(
+    const std::vector<std::uint8_t>& triangles, std::uint32_t triCount, std::uint32_t vertCount) {
+    OfflineProvokingMeshlet8Bit out{};
+    if (triCount < 1u || triCount > 128u || vertCount < 1u || vertCount > 128u || triangles.size() < triCount * 3u) {
+        return out;
+    }
+    std::array<std::int32_t, 128> valence{};
+    for (std::uint32_t t = 0u; t < triCount; ++t) {
+        const std::uint8_t a = triangles[t * 3u];
+        const std::uint8_t b = triangles[t * 3u + 1u];
+        const std::uint8_t c = triangles[t * 3u + 2u];
+        if (a >= vertCount || b >= vertCount || c >= vertCount) return out;
+        valence[a] += 1;
+        valence[b] += 1;
+        valence[c] += 1;
+    }
+    std::array<std::uint8_t, 128> usedAsProvoking{};
+    std::array<std::int16_t, 128> sharedSlot{};
+    sharedSlot.fill(-1);
+    std::array<std::uint8_t, 256> reorderScratch{};
+    out.rotatedTriangles.resize(triCount * 3u);
+    out.rotations.resize(triCount);
+    out.provokingSecondary.resize(triCount);
+    std::uint16_t cloned = 0u;
+
+    for (std::uint32_t t = 0u; t < triCount; ++t) {
+        const std::uint8_t a = triangles[t * 3u];
+        const std::uint8_t b = triangles[t * 3u + 1u];
+        const std::uint8_t c = triangles[t * 3u + 2u];
+        int bestRot = -1;
+        std::int32_t bestVal = 0x7fffffff;
+        if (!usedAsProvoking[a] && valence[a] < bestVal) { bestVal = valence[a]; bestRot = 0; }
+        if (!usedAsProvoking[b] && valence[b] < bestVal) { bestVal = valence[b]; bestRot = 1; }
+        if (!usedAsProvoking[c] && valence[c] < bestVal) { bestVal = valence[c]; bestRot = 2; }
+        valence[a] -= 1;
+        valence[b] -= 1;
+        valence[c] -= 1;
+
+        std::uint8_t p0 = a, p1 = b, p2 = c;
+        if (bestRot == 0) {
+            usedAsProvoking[p0] = 1u;
+        } else if (bestRot == 1) {
+            p0 = b; p1 = c; p2 = a;
+            usedAsProvoking[p0] = 1u;
+        } else if (bestRot == 2) {
+            p0 = c; p1 = a; p2 = b;
+            usedAsProvoking[p0] = 1u;
+        } else {
+            cloned += 1u;
+        }
+        out.rotatedTriangles[t * 3u] = p0;
+        out.rotatedTriangles[t * 3u + 1u] = p1;
+        out.rotatedTriangles[t * 3u + 2u] = p2;
+        out.rotations[t] = std::uint8_t(bestRot >= 0 ? bestRot : 0);
+        reorderScratch[t] = p0;
+        if (sharedSlot[p0] < 0) sharedSlot[p0] = std::int16_t(t);
+    }
+
+    std::uint32_t nextSlot = triCount;
+    for (std::uint32_t t = 0u; t < triCount; ++t) {
+        const std::uint8_t v1 = out.rotatedTriangles[t * 3u + 1u];
+        const std::uint8_t v2 = out.rotatedTriangles[t * 3u + 2u];
+        std::int16_t s1 = sharedSlot[v1];
+        if (s1 < 0) {
+            if (nextSlot >= 256u) return OfflineProvokingMeshlet8Bit{};
+            s1 = std::int16_t(nextSlot++);
+            reorderScratch[std::uint32_t(s1)] = v1;
+            sharedSlot[v1] = s1;
+        }
+        std::int16_t s2 = sharedSlot[v2];
+        if (s2 < 0) {
+            if (nextSlot >= 256u) return OfflineProvokingMeshlet8Bit{};
+            s2 = std::int16_t(nextSlot++);
+            reorderScratch[std::uint32_t(s2)] = v2;
+            sharedSlot[v2] = s2;
+        }
+        out.provokingSecondary[t] = std::uint16_t((std::uint32_t(s1) & 0xffu) | ((std::uint32_t(s2) & 0xffu) << 8u));
+    }
+
+    out.totalSlots = std::uint16_t(nextSlot);
+    out.clonedProvokingCount = cloned;
+    out.reorderTable.assign(reorderScratch.begin(), reorderScratch.begin() + nextSlot);
+    out.valid = true;
+    return out;
+}
+
 SerializedGroupV4 SerializeGroupV5(
     const MaterialDomain& source, const Group& group, const std::vector<Meshlet>& meshlets,
     const std::vector<QuantizedMeshletV5>& quantized, const std::vector<std::uint32_t>& oldToSerialized,
@@ -505,13 +620,27 @@ SerializedGroupV4 SerializeGroupV5(
     const std::uint32_t meshletCount = std::uint32_t(group.meshletIds.size());
     const std::uint32_t headersEnd = 64u + meshletCount * layout_v5::meshletHeaderBytes;
     const std::uint32_t triangleStart = AlignUp(headersEnd, 16u);
-    std::uint32_t triangleCursor = triangleStart;
-    for (std::uint32_t id : group.meshletIds) triangleCursor += AlignUp(std::uint32_t(meshlets[id].triangles.size()), 4u);
-    const std::uint32_t vertexStart = AlignUp(triangleCursor, 16u);
-    std::uint32_t vertexCursor = vertexStart;
-    for (std::uint32_t id : group.meshletIds)
-        vertexCursor += GeometryMeshletVertexBytesV5(std::uint32_t(meshlets[id].vertices.size()), format, quantized[id].wide);
-    const std::uint32_t payloadBytes = AlignUp(vertexCursor, 16u);
+    std::vector<OfflineProvokingMeshlet8Bit> provokingList(meshletCount);
+    std::uint32_t rawTriBytesTotal = 0u;
+    std::uint32_t provTriBytesTotal = 0u;
+    std::uint32_t vertexBytesTotal = 0u;
+    for (std::uint32_t i = 0u; i < meshletCount; ++i) {
+        const std::uint32_t id = group.meshletIds[i];
+        const Meshlet& m = meshlets[id];
+        const std::uint32_t tCnt = std::uint32_t(m.triangles.size() / 3u);
+        const std::uint32_t vCnt = std::uint32_t(m.vertices.size());
+        rawTriBytesTotal += AlignUp(std::uint32_t(m.triangles.size()), 4u);
+        provokingList[i] = BuildOfflineProvokingMeshlet8Bit(m.triangles, tCnt, vCnt);
+        provTriBytesTotal += provokingList[i].valid
+            ? provokingList[i].payloadBytes()
+            : AlignUp(std::uint32_t(m.triangles.size()), 4u);
+        vertexBytesTotal += GeometryMeshletVertexBytesV5(vCnt, format, quantized[id].wide);
+    }
+    const std::uint32_t provPayloadBytes = AlignUp(AlignUp(triangleStart + provTriBytesTotal, 16u) + vertexBytesTotal, 16u);
+    const bool embedOfflineProvoking = provPayloadBytes <= kGeometryPageBytesV4;
+    const std::uint32_t triangleCursorEnd = triangleStart + (embedOfflineProvoking ? provTriBytesTotal : rawTriBytesTotal);
+    const std::uint32_t vertexStart = AlignUp(triangleCursorEnd, 16u);
+    const std::uint32_t payloadBytes = AlignUp(vertexStart + vertexBytesTotal, 16u);
     if (payloadBytes > kGeometryPageBytesV4) throw std::runtime_error("group payload exceeds one 256 KiB page");
     SerializedGroupV4 output;
     output.bytes.resize(payloadBytes, 0u);
@@ -531,11 +660,14 @@ SerializedGroupV4 SerializeGroupV5(
     header.meshletHeaderOffset = 64u; header.triangleDataOffset = triangleStart;
     header.vertexDataOffset = vertexStart; header.payloadBytes = payloadBytes;
     EncodeRecordV4(output.bytes.data(), header);
-    triangleCursor = triangleStart; vertexCursor = vertexStart;
+    std::uint32_t triangleCursor = triangleStart;
+    std::uint32_t vertexCursor = vertexStart;
     for (std::uint32_t i = 0; i < meshletCount; ++i) {
         const auto id = group.meshletIds[i];
         const Meshlet& meshlet = meshlets[id];
         const auto& q = quantized[id];
+        const auto& prov = provokingList[i];
+        const bool useProv = embedOfflineProvoking && prov.valid;
         MeshletHeaderV5 meshletHeader{};
         meshletHeader.vertexCount = std::uint8_t(meshlet.vertices.size());
         meshletHeader.triangleCount = std::uint8_t(meshlet.triangles.size() / 3u);
@@ -543,13 +675,53 @@ SerializedGroupV4 SerializeGroupV5(
         meshletHeader.triangleByteOffset = triangleCursor;
         meshletHeader.refineGroupId = meshlet.refineGroupId == kInvalidId ? kInvalidId : oldToSerialized[meshlet.refineGroupId];
         meshletHeader.materialId = source.materialId;
-        meshletHeader.flags = std::uint16_t(source.meshletFlags | (q.wide ? kMeshletV5WidePosition : 0u));
+        meshletHeader.flags = std::uint16_t(
+            source.meshletFlags | (q.wide ? kMeshletV5WidePosition : 0u) | (useProv ? kMeshletV5Provoking8Bit : 0u));
         std::copy(meshlet.bboxMin, meshlet.bboxMin + 3, meshletHeader.bboxMin);
         std::copy(meshlet.bboxMax, meshlet.bboxMax + 3, meshletHeader.bboxMax);
         for (std::uint32_t axis = 0u; axis < 3u; ++axis) meshletHeader.positionOrigin[axis] = std::int32_t(q.origin[axis]);
         EncodeRecordV5(output.bytes.data() + 64u + i * layout_v5::meshletHeaderBytes, meshletHeader);
-        std::copy(meshlet.triangles.begin(), meshlet.triangles.end(), output.bytes.begin() + triangleCursor);
-        triangleCursor += AlignUp(std::uint32_t(meshlet.triangles.size()), 4u);
+        if (useProv) {
+            const std::uint32_t tCnt = meshletHeader.triangleCount;
+            std::copy(prov.rotatedTriangles.begin(), prov.rotatedTriangles.end(), output.bytes.begin() + triangleCursor);
+            std::uint32_t pCur = triangleCursor + AlignUp(tCnt * 3u, 4u);
+            const std::uint32_t pHdr = std::uint32_t(prov.totalSlots) | (std::uint32_t(prov.clonedProvokingCount) << 16u);
+            WriteU32(output.bytes, pCur, pHdr);
+            pCur += 4u;
+            const std::uint32_t secWords = (tCnt + 1u) >> 1u;
+            for (std::uint32_t w = 0u; w < secWords; ++w) {
+                const std::uint32_t t0 = w * 2u;
+                const std::uint32_t t1 = t0 + 1u;
+                const std::uint32_t lo = prov.provokingSecondary[t0];
+                const std::uint32_t hi = t1 < tCnt ? prov.provokingSecondary[t1] : 0u;
+                WriteU32(output.bytes, pCur, lo | (hi << 16u));
+                pCur += 4u;
+            }
+            const std::uint32_t reorderWords = (std::uint32_t(prov.totalSlots) + 3u) >> 2u;
+            for (std::uint32_t w = 0u; w < reorderWords; ++w) {
+                const std::uint32_t idx = w * 4u;
+                const std::uint32_t b0 = idx < prov.reorderTable.size() ? prov.reorderTable[idx] : 0u;
+                const std::uint32_t b1 = idx + 1u < prov.reorderTable.size() ? prov.reorderTable[idx + 1u] : 0u;
+                const std::uint32_t b2 = idx + 2u < prov.reorderTable.size() ? prov.reorderTable[idx + 2u] : 0u;
+                const std::uint32_t b3 = idx + 3u < prov.reorderTable.size() ? prov.reorderTable[idx + 3u] : 0u;
+                WriteU32(output.bytes, pCur, b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+                pCur += 4u;
+            }
+            const std::uint32_t rotWords = (tCnt + 15u) >> 4u;
+            for (std::uint32_t w = 0u; w < rotWords; ++w) {
+                std::uint32_t word = 0u;
+                for (std::uint32_t k = 0u; k < 16u; ++k) {
+                    const std::uint32_t t = w * 16u + k;
+                    if (t < tCnt) word |= (std::uint32_t(prov.rotations[t] & 3u) << (k * 2u));
+                }
+                WriteU32(output.bytes, pCur, word);
+                pCur += 4u;
+            }
+            triangleCursor = pCur;
+        } else {
+            std::copy(meshlet.triangles.begin(), meshlet.triangles.end(), output.bytes.begin() + triangleCursor);
+            triangleCursor += AlignUp(std::uint32_t(meshlet.triangles.size()), 4u);
+        }
         if (meshlet.stablePrimitiveIds.size() != meshletHeader.triangleCount)
             throw std::runtime_error("Serialized meshlet lacks triangle identity");
         output.stablePrimitiveIds.insert(output.stablePrimitiveIds.end(),
@@ -697,7 +869,30 @@ std::vector<unsigned char> SourceLocks(const MaterialDomain& source, CookEvidenc
 struct DilationTransition {
     double displacementSquared = 0.0; // coarse vertex vs its fine snapshot
     double coverage = 0.0;            // certified fine->coarse bound (certified profile only)
+    double fineArea = 0.0;            // sum of fine triangle areas (m^2)
+    double coarseArea = 0.0;          // sum of coarse triangle areas (m^2)
 };
+
+double MeshletTriangleAreaSum(const Meshlet& meshlet) {
+    double area = 0.0;
+    const std::size_t triCount = meshlet.triangles.size() / 3u;
+    for (std::size_t t = 0u; t < triCount; ++t) {
+        const auto& p0 = meshlet.positions[meshlet.triangles[t * 3u + 0u]];
+        const auto& p1 = meshlet.positions[meshlet.triangles[t * 3u + 1u]];
+        const auto& p2 = meshlet.positions[meshlet.triangles[t * 3u + 2u]];
+        const double ux = double(p1[0]) - double(p0[0]);
+        const double uy = double(p1[1]) - double(p0[1]);
+        const double uz = double(p1[2]) - double(p0[2]);
+        const double vx = double(p2[0]) - double(p0[0]);
+        const double vy = double(p2[1]) - double(p0[1]);
+        const double vz = double(p2[2]) - double(p0[2]);
+        const double cx = uy * vz - uz * vy;
+        const double cy = uz * vx - ux * vz;
+        const double cz = ux * vy - uy * vx;
+        area += 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz);
+    }
+    return area;
+}
 
 DilationTransition MeasureDilationTransition(const Group& group, const std::vector<Meshlet>& meshlets,
     const std::vector<std::uint32_t>& coarse, bool certified) {
@@ -709,6 +904,7 @@ DilationTransition MeasureDilationTransition(const Group& group, const std::vect
     std::vector<IndexedPosition> finePositions;
     for (const auto meshletId : group.meshletIds) {
         const auto& meshlet = meshlets[meshletId];
+        result.fineArea += MeshletTriangleAreaSum(meshlet);
         for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
             finePositions.push_back({meshlet.vertices[local], meshlet.positions[local]});
         }
@@ -718,6 +914,7 @@ DilationTransition MeasureDilationTransition(const Group& group, const std::vect
     });
     for (const auto meshletId : coarse) {
         const auto& meshlet = meshlets[meshletId];
+        result.coarseArea += MeshletTriangleAreaSum(meshlet);
         for (std::size_t local = 0u; local < meshlet.vertices.size(); ++local) {
             const auto vertex = meshlet.vertices[local];
             const auto first = std::lower_bound(finePositions.begin(), finePositions.end(), vertex,
@@ -785,7 +982,10 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
     ClodOutput output{source, {}, {}, {}, {}};
     const bool twoSided = (source.meshletFlags & kMeshletTwoSided) != 0u;
     const bool cutout = (source.meshletFlags & (kMeshletMask | kMeshletBlend)) != 0u;
-    const bool dilate = twoSided && (recipe.borderDilation == kBorderDilationTwoSidedV1 || cutout);
+    // G2: ALL cutout (kMeshletMask / kMeshletBlend) domains — both single-sided and two-sided —
+    // require border dilation + projected coverage-area preservation so distant foliage cards
+    // maintain 0.95-1.05x energy instead of collapsing under quadric simplification.
+    const bool dilate = cutout || (twoSided && recipe.borderDilation == kBorderDilationTwoSidedV1);
     if (dilate) {
         output.positions.reserve(source.vertices.size());
         for (const auto& v : source.vertices) output.positions.push_back({v.position[0], v.position[1], v.position[2]});
@@ -890,12 +1090,16 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
         std::vector<double> corrections(groups.size(), 0.0);
         std::vector<double> coverageErrors(groups.size(), 0.0);
         std::vector<double> propagated(groups.size(), 0.0);
+        std::vector<double> areaRetentionMin(groups.size(), 1.0);
+        std::vector<double> areaRetentionMax(groups.size(), 1.0);
         for (std::size_t id = 0u; id < groups.size(); ++id) {
             auto& group = groups[id];
             if (group.parentError == FLT_MAX) continue;
             double previousCorrection = 0.0;
             double previousCoverageError = 0.0;
             double previousError = 0.0;
+            double inheritedMinRetention = 1.0;
+            double inheritedMaxRetention = 1.0;
             for (const auto meshletId : group.meshletIds) {
                 const auto fine = meshlets[meshletId].refineGroupId;
                 if (fine != kInvalidId) {
@@ -903,16 +1107,40 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
                     previousCorrection = std::max(previousCorrection, corrections[fine]);
                     previousCoverageError = std::max(previousCoverageError, coverageErrors[fine]);
                     previousError = std::max(previousError, propagated[fine]);
+                    inheritedMinRetention = std::min(inheritedMinRetention, areaRetentionMin[fine]);
+                    inheritedMaxRetention = std::max(inheritedMaxRetention, areaRetentionMax[fine]);
                 }
+            }
+            // G2 MASK coverage preservation: track cumulative projected surface-area retention
+            // along the fine-first DAG. Whenever cumulative retention leaves [0.97, 1.05] (strictly
+            // inside the 0.95-1.05x energy gate), convert excess fractional area deficit/surplus
+            // to equivalent linear world-meter error sqrt(excessFraction * fineArea) so runtime SSE
+            // holds the finer LOD until the missing/excess coverage projects below 1 px^2.
+            double coverageAreaError = 0.0;
+            if (cutout && transitions[id].fineArea > 1e-12) {
+                const double stepRatio = transitions[id].coarseArea / transitions[id].fineArea;
+                const double cumMin = inheritedMinRetention * std::min(1.0, stepRatio);
+                const double cumMax = inheritedMaxRetention * std::max(1.0, stepRatio);
+                areaRetentionMin[id] = cumMin;
+                areaRetentionMax[id] = cumMax;
+                const double underExcess = std::max(0.0, 0.97 - cumMin);
+                const double overExcess = std::max(0.0, cumMax - 1.05);
+                coverageAreaError = std::sqrt(std::max(underExcess, overExcess) * transitions[id].fineArea);
             }
             const double displacement = std::sqrt(transitions[id].displacementSquared);
             double error = 0.0;
             if (certified) {
                 corrections[id] = std::max(previousCorrection + displacement, std::sqrt(dilationSquared[id]));
                 coverageErrors[id] = previousCoverageError + transitions[id].coverage;
-                error = std::max(double(group.parentError) + corrections[id], coverageErrors[id]);
+                error = std::max({double(group.parentError) + corrections[id], coverageErrors[id], coverageAreaError});
             } else {
-                error = std::max({double(group.parentError), previousError, displacement, std::sqrt(dilationSquared[id])});
+                error = std::max({
+                    double(group.parentError),
+                    previousError,
+                    displacement,
+                    std::sqrt(dilationSquared[id]),
+                    coverageAreaError
+                });
             }
             propagated[id] = error;
             group.parentError = std::nextafter(float(error), kInfinity);

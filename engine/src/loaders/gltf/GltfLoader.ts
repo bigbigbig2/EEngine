@@ -190,6 +190,20 @@ export interface GltfMaterial {
       clearcoatRoughnessTexture?: GltfTextureInfo;
       clearcoatNormalTexture?: GltfTextureInfo & { scale?: number };
     };
+    KHR_materials_iridescence?: {
+      iridescenceFactor?: number;
+      iridescenceIor?: number;
+      iridescenceThicknessMinimum?: number;
+      iridescenceThicknessMaximum?: number;
+    };
+    KHR_materials_sheen?: {
+      sheenColorFactor?: number[];
+      sheenRoughnessFactor?: number;
+    };
+    KHR_materials_anisotropy?: {
+      anisotropyStrength?: number;
+      anisotropyRotation?: number;
+    };
     [key: string]: unknown;
   };
 }
@@ -413,6 +427,9 @@ const SUPPORTED_REQUIRED_EXTENSIONS = new Set([
   "KHR_materials_ior",
   "KHR_materials_clearcoat",
   "KHR_materials_specular",
+  "KHR_materials_iridescence",
+  "KHR_materials_sheen",
+  "KHR_materials_anisotropy",
   "KHR_texture_transform",
 ]);
 

@@ -248,8 +248,10 @@ fn vsm_sample_smrt_directional(
 
   var hit_dist_m = 1.0e4;
   var hit = false;
+  var prev_frac = 0.0;
   for (var s = 0u; s < 6u; s++) {
-    let frac = (f32(s) + clamp(step_jitter, 0.05, 0.95)) * (1.0 / 6.0);
+    let u = (f32(s) + clamp(step_jitter, 0.05, 0.95)) * (1.0 / 6.0);
+    let frac = u * u;
     let step_xy = ray_dir_xy_texels * frac;
     let tap_texel = receiver + step_xy;
     var stored = 0.0;
@@ -268,13 +270,18 @@ fn vsm_sample_smrt_directional(
       }
     }
     if (stored > 0.0) {
-      let ray_z = base_ref + ray_dz_norm * frac + dot(step_xy, plane_gradient) * (1.0 - frac);
-      if (stored > ray_z && (s == 5u || stored <= ray_z + thickness_norm + ray_dz_norm * 0.25)) {
+      let slope_z = dot(step_xy, plane_gradient) * (1.0 - frac);
+      let prev_z = base_ref + ray_dz_norm * prev_frac + slope_z;
+      let ray_z = base_ref + ray_dz_norm * frac + slope_z;
+      let step_tol = thickness_norm + (ray_z - prev_z) * 0.5;
+      // Heightfield interval crossing [prev_z, ray_z]: catches low blockers (< 6 m) instead of jumping over them at s=0.
+      if (stored > prev_z && (s == 5u || stored <= ray_z + step_tol)) {
         hit_dist_m = max((stored - reference_depth) / max(inv_range, 1e-7), 0.02);
         hit = true;
         break;
       }
     }
+    prev_frac = frac;
   }
   return vec2f(select(1.0, 0.0, hit), hit_dist_m);
 }
@@ -876,21 +883,26 @@ fn vsm_sample_smrt_directional(
 
   var hit_dist_m = 1.0e4;
   var hit = false;
+  var prev_frac = 0.0;
   for (var s = 0u; s < 6u; s++) {
-    let frac = (f32(s) + clamp(step_jitter, 0.05, 0.95)) * (1.0 / 6.0);
+    let u = (f32(s) + clamp(step_jitter, 0.05, 0.95)) * (1.0 / 6.0);
+    let frac = u * u;
     let step_xy_texels = ray_dir_xy_texels * frac;
     let stored = vsm_sample_depth_offset(query, light.xy, step_xy_texels);
     if (stored > 0.0) {
-      let ray_z = base_ref + ray_dz_norm * frac + dot(step_xy_texels, plane_gradient) * (1.0 - frac);
-      // Reverse-Z: stored > ray_z means occluder is closer to sun than ray sample point.
-      // Accept thin occluder when within [ray_z, ray_z + thickness] or on the final step (thick blocker).
+      let slope_z = dot(step_xy_texels, plane_gradient) * (1.0 - frac);
+      let prev_z = base_ref + ray_dz_norm * prev_frac + slope_z;
+      let ray_z = base_ref + ray_dz_norm * frac + slope_z;
+      let step_tol = thickness_norm + (ray_z - prev_z) * 0.5;
+      // Reverse-Z heightfield interval crossing [prev_z, ray_z]: catches low blockers (< 6 m) instead of skipping at s=0.
       let gap_norm = stored - reference_depth;
-      if (stored > ray_z && (s == 5u || stored <= ray_z + thickness_norm + ray_dz_norm * 0.25)) {
+      if (stored > prev_z && (s == 5u || stored <= ray_z + step_tol)) {
         hit_dist_m = max(gap_norm / max(inv_range, 1e-7), 0.02);
         hit = true;
         break;
       }
     }
+    prev_frac = frac;
   }
   return vec2f(select(1.0, 0.0, hit), hit_dist_m);
 }`

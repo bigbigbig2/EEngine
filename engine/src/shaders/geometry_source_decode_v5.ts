@@ -202,7 +202,9 @@ fn frame_implicit_tangent_from_edges_v5(
   let det = duv1.x * duv2.y - duv1.y * duv2.x;
   let det_sign = select(-1.0, 1.0, det >= 0.0);
   let raw_t = (edge1 * duv2.y - edge2 * duv1.y) * det_sign;
-  let raw_b = (edge2 * duv1.x - edge1 * duv2.x) * det_sign;
+  // glTF 2.0 sec 3.9.3 / MikkTSpace: textures are top-down (+v down) while OpenGL normal maps encode +Y up,
+  // so bitangent aligns with -dP/dv (matching authored MikkTSpace tangents and Blender Cycles).
+  let raw_b = (edge1 * duv2.x - edge2 * duv1.x) * det_sign;
   let t_proj = raw_t - normal * dot(normal, raw_t);
   let t_len2 = dot(t_proj, t_proj);
   let ref_axis = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(normal.z) > 0.99);

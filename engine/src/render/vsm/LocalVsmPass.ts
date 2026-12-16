@@ -107,6 +107,8 @@ export interface LocalVsmEncodeInputs {
   readonly streamingContentRevision?: number;
   readonly dirtyPageBudget?: number;
   readonly demandFrameIndex?: number;
+  /** Main-view VG SSE threshold so LocalVSM never rasterizes a finer LOD than NativeSurface. */
+  readonly sseThreshold?: number;
   readonly lightingDirectory?: Readonly<{
     buffer: GPUBuffer;
     plan: FinalPixelLightingDirectoryPlan;
@@ -115,7 +117,10 @@ export interface LocalVsmEncodeInputs {
 
 function localUnionHierarchyView(
   min: readonly [number, number, number],
-  max: readonly [number, number, number]
+  max: readonly [number, number, number],
+  cameraPosition: readonly [number, number, number],
+  viewportHeight: number,
+  tanHalfFovY: number
 ): GeometryHierarchyView {
   const pad = 1.0;
   const minX = min[0] - pad;
@@ -124,14 +129,19 @@ function localUnionHierarchyView(
   const maxX = max[0] + pad;
   const maxY = max[1] + pad;
   const maxZ = max[2] + pad;
-  const cx = 0.5 * (minX + maxX);
-  const cy = 0.5 * (minY + maxY);
-  const cz = 0.5 * (minZ + maxZ);
+  // Camera-perspective SSE LOD with union-AABB frustum planes:
+  // vsm_local_demand.ts selects Local VSM page mip from camera world-pixel size (2 * dist * tanHalfFovY / height).
+  // An orthographic union-AABB view scales error by (maxY - minY) / 1024 (e.g. 302 m / 1024 = 29.5 cm/px for an
+  // unbounded glTF point light with distance === 0), collapsing nearby VG shadow casters to coarse root polyhedra.
+  // Camera-perspective SSE refines nearby shadow casters to 1-px silhouette fidelity while keeping distant casters
+  // coarse, and the 6 union-AABB planes retain off-screen casters whose shadows fall into the camera frustum.
+  const fovY = Math.min(Math.PI - 0.05, Math.max(0.05, 2.0 * Math.atan(Math.max(0.05, tanHalfFovY))));
   return {
-    kind: "orthographic",
-    cameraPosition: [cx, cy, cz],
-    viewportHeight: 1024,
-    verticalWorldSize: Math.max(1.0, maxY - minY),
+    kind: "perspective",
+    cameraPosition,
+    verticalFovRadians: fovY,
+    viewportHeight: Math.max(1, viewportHeight),
+    nearPlane: 0.1,
     frustumPlanes: [
       [1, 0, 0, -minX],
       [-1, 0, 0, maxX],
@@ -177,6 +187,7 @@ export class LocalVsmPass {
   private casterSnapshotsValid = false;
   private casterSnapshotEpoch = -1;
   private committedCasterVersion = -1;
+  private committedStreamingContentRevision = -1;
   private generation = 0;
   private destroyed = false;
 
@@ -442,11 +453,12 @@ export class LocalVsmPass {
     this.ensurePipelines();
     const { base: localSlotBase, count: localSlotCount } = vsmResources.localSlotRange;
     const wasAllocated = this.resources.isAllocated && this.resources.slotCount === localSlotCount;
-    this.resources.ensureAllocated(localSlotCount);
+    this.resources.ensureAllocated(localSlotCount, (old) => command.destroyAfterGpuDone(old));
     if (!wasAllocated) {
       this.casterSnapshotsValid = false;
       this.casterSnapshotEpoch = -1;
       this.committedCasterVersion = -1;
+      this.committedStreamingContentRevision = -1;
     }
     const highWaterCount = Math.min(0xffffff, Math.max(0, inputs.scene.highWaterCount >>> 0));
     const snapshotRegrew = this.resources.ensureCasterCapacity(highWaterCount, (old) =>
@@ -454,12 +466,17 @@ export class LocalVsmPass {
     );
     const revertDynamic = captureAmortizationOff("revert.vsm-local-dynamic-invalidation");
     const epochChanged = this.casterSnapshotEpoch !== inputs.scene.resourceEpoch;
+    const currentStreamingRev = inputs.streamingContentRevision ?? 0;
+    const streamingChanged =
+      this.committedStreamingContentRevision !== -1 &&
+      currentStreamingRev !== this.committedStreamingContentRevision;
     const needInitSnapshots = !revertDynamic && (!this.casterSnapshotsValid || epochChanged || snapshotRegrew);
     const forceGlobalSceneInvalidate =
-      !revertDynamic &&
-      this.casterSnapshotsValid &&
-      (epochChanged || snapshotRegrew) &&
-      plan.staticSceneVersion !== this.committedCasterVersion;
+      streamingChanged ||
+      (!revertDynamic &&
+        this.casterSnapshotsValid &&
+        (epochChanged || snapshotRegrew) &&
+        plan.staticSceneVersion !== this.committedCasterVersion);
     const checkCasterDamage =
       !revertDynamic &&
       !needInitSnapshots &&
@@ -485,10 +502,16 @@ export class LocalVsmPass {
     const sharedGen = inputs.mainExecution.currentGeneration;
     const gen = sharedGen >= 1 && sharedGen < 0xffffffff ? sharedGen : ++this.generation;
     localExecution.begin(command, {
-      hierarchyView: localUnionHierarchyView(plan.unionBoundsMin, plan.unionBoundsMax),
+      hierarchyView: localUnionHierarchyView(
+        plan.unionBoundsMin,
+        plan.unionBoundsMax,
+        inputs.cameraPosition,
+        inputs.height,
+        inputs.tanHalfFovY
+      ),
       shadowTiles: undefined,
-      viewportWidth: 2048,
-      sse: 2.0,
+      viewportWidth: Math.max(1, inputs.width),
+      sse: Math.max(1.0, inputs.sseThreshold ?? 1.0),
       generation: gen,
       feedbackFrame: inputs.demandFrameIndex ?? gen,
       previousHzb: null,
@@ -527,7 +550,10 @@ export class LocalVsmPass {
     this.constantsU32[25] = localSlotBase >>> 0;
     this.constantsU32[26] = localSlotCount >>> 0;
     this.constantsU32[27] = plan.frameSerial >>> 0;
-    this.constantsU32[28] = vsmResources.capabilities.atlasDimension >>> 0;
+    this.constantsU32[28] =
+      ((vsmResources.capabilities.atlasWidth & 0xffff) |
+        ((vsmResources.capabilities.atlasHeight & 0xffff) << 16)) >>>
+      0;
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     this.constantsU32[30] = dirtyBudget >>> 0;
     // Card F2 Roofline bound: enable 2x2 half-res demand + mip+1 smooth fallback for hero dynamic
@@ -1033,6 +1059,7 @@ export class LocalVsmPass {
       } else if (revertDynamic) {
         this.casterSnapshotsValid = false;
       }
+      this.committedStreamingContentRevision = streamingContentRevision;
       if (!viewMatrixCopy || !projMatrixCopy || !atlasDepth) {
         this.committedStatic = null;
         return;

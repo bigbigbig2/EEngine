@@ -217,7 +217,9 @@ export function nativeSurfaceAttributeWgsl(
     let inv_n_len = inverseSqrt(max(dot(world_n_raw, world_n_raw), 1.0e-12));
     let world_dn_dx = (normals * obj_dn_dx) * inv_n_len;
     let world_dn_dy = (normals * obj_dn_dy) * inv_n_len;
-    let spec_aa_var = min(0.18, 0.25 * (dot(world_dn_dx, world_dn_dx) + dot(world_dn_dy, world_dn_dy)));
+    let geom_ex_x = max(length(world_dn_dx) - 0.025, 0.0);
+    let geom_ex_y = max(length(world_dn_dy) - 0.025, 0.0);
+    let spec_aa_var = min(0.18, 0.08333333 * (geom_ex_x * geom_ex_x + geom_ex_y * geom_ex_y));
     center_normal = vec4f(world_n_raw, spec_aa_var);`);
         } else {
           body.push(`    ${only.name}_normal = vec4f(world_n_raw, 0.0);`);
@@ -318,9 +320,10 @@ export function nativeSurfaceAttributeWgsl(
       let imp_e2 = setup.position.p2.xyz - setup.position.p0.xyz;
       let imp_t = select(vec3f(0.0), (imp_e1 * imp_duv2.y - imp_e2 * imp_duv1.y) * imp_sign, imp_valid);`);
       for (const point of tangentPoints) {
-        // geometric == normalize(cross(imp_e1, imp_e2)), so dot(unflipped, geometric) preserves exact handedness sign.
+        // geometric == normalize(cross(imp_e1, imp_e2)), so imp_det * dot(unflipped, geometric) has the sign of
+        // dot(cross(N, T), +dP/dv); glTF 2.0 sec 3.9.3 / MikkTSpace aligns bitangent with -dP/dv (<= 0.0 -> +1).
         body.push(
-          `      raw_tangent_${point.name} = vec4f(imp_t, select(1.0, select(-1.0, 1.0, imp_det * dot(unflipped_${point.name}, geometric) >= 0.0), imp_valid));`
+          `      raw_tangent_${point.name} = vec4f(imp_t, select(1.0, select(-1.0, 1.0, imp_det * dot(unflipped_${point.name}, geometric) <= 0.0), imp_valid));`
         );
       }
       body.push("    }");

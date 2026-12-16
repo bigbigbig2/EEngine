@@ -635,11 +635,11 @@ fn native_vt_sample_data_coord(
   var level_b = 0u;
   var blend = 0.0;
   var two_levels = false;
+  // Data maps (normals / ORM) must use exact continuous trilinear filtering rather than per-pixel IGN
+  // stochastic mip dithering: dithering adjacent pixels across mip k and k+1 injects cross-mip jumps into
+  // dpdx(mapped_normal - normal), inflating Specular AA variance and introducing non-linear shading bias.
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
-  } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
-    level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
     blend = fract(lambda);
@@ -722,19 +722,8 @@ fn native_vt_sample_data_group(
   grp: ptr<function, NativeVtGroupLookup>,
 ) -> vec4f {
   let vt_meta = native_vt_meta(material, metadata);
-  if (
-    settings.source.w != 0u &&
-    linear &&
-    (*grp).generation != 0u &&
-    (*grp).base0 == vt_meta.base0 &&
-    (*grp).cached_pmax == coord.pmax &&
-    (*grp).cached_pmin == coord.pmin &&
-    (*grp).cached_aniso == max_aniso &&
-    all((*grp).cached_uv == coord.uv)
-  ) {
-    let a = native_vt_extract_channel(*grp, vt_meta.channel);
-    return native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, true);
-  }
+  // Data maps (normals / ORM) always evaluate continuous trilinear filtering (never reusing a stochastically
+  // dithered single-mip color leader lookup) so dpdx(mapped_normal - normal) stays free of cross-mip jumps.
   let anisotropy = select(
     1.0,
     clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
@@ -747,9 +736,6 @@ fn native_vt_sample_data_group(
   var two_levels = false;
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
-  } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
-    level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
     blend = fract(lambda);

@@ -49,6 +49,7 @@ export const GEOMETRY_LAYOUT_V5 = {
     "blend": 4,
     "twoSided": 8,
     "castsShadow": 16,
-    "widePosition": 32
+    "widePosition": 32,
+    "provoking8Bit": 64
   }
 } as const;

@@ -501,7 +501,18 @@ export class GeometryPageStreamingRuntimeV1 {
     this.#residencies.set(generation, residency);
     this.#dirtyResidencies.add(residency);
     const work = residency.workChanged.subscribe(() => this.#dirtyResidencies.add(residency));
-    const content = residency.contentChanged.subscribe(() => this.contentChanged());
+    let lastResidencyContentRev =
+      typeof residency.contentRevision === "number" ? residency.contentRevision : undefined;
+    const content = residency.contentChanged.subscribe(() => {
+      const currentRev = typeof residency.contentRevision === "number" ? residency.contentRevision : undefined;
+      // Avoid double-bumping contentRevision (and double-invalidating VSM) when #commitPublication
+      // commits a candidate whose nextRevision was already announced during encodePublication.
+      if (currentRev !== undefined && currentRev === lastResidencyContentRev) {
+        return;
+      }
+      lastResidencyContentRev = currentRev;
+      this.contentChanged();
+    });
     this.#workSubscriptions.set(generation, () => {
       work();
       content();
@@ -1000,6 +1011,14 @@ export class GeometryPageStreamingRuntimeV1 {
     let shadowCost = false;
     for (const context of this.#contexts.values()) shadowCost ||= context.shadow;
     const applyShadowDamageCap = shadowCost && !stationaryBacklogBurst;
+    // During camera motion, avoid starving decoded forest pages when a backlog accumulates in RAM:
+    // enforce a Roofline-derived minimum effective scale (>= 0.35 -> >= 22.4 damage units / 700K tris,
+    // fitting < 0.5 ms of VSM depth rasterization) and lift proportionally under large staged backlogs.
+    const backlogLift =
+      moving && this.#scheduler.stagedCount > batchPages * 2
+        ? Math.min(1, 0.35 + (this.#scheduler.stagedCount - batchPages * 2) / Math.max(1, batchPages * 4))
+        : 0.35;
+    const effectiveCostScale = Math.max(this.#costScale, backlogLift);
     const batches = opportunity
       ? this.#scheduler.selectPublicationCandidates(batchPages, {
           nowMs,
@@ -1007,8 +1026,8 @@ export class GeometryPageStreamingRuntimeV1 {
           maxPayloadBytes: batchPayloadBytes,
           maxMetadataBytes: this.#publicationMetadataBytes,
           maxMetadataRegions: this.#publicationMetadataRegions,
-          maxDamageUnits: applyShadowDamageCap ? Math.max(1, 64 * this.#costScale) : undefined,
-          maxTriangleWork: applyShadowDamageCap ? Math.max(1, 2_000_000 * this.#costScale) : undefined,
+          maxDamageUnits: applyShadowDamageCap ? Math.max(1, 64 * effectiveCostScale) : undefined,
+          maxTriangleWork: applyShadowDamageCap ? Math.max(1, 2_000_000 * effectiveCostScale) : undefined,
           hint: (generation, pageId) => {
             const residency = this.#residencies.get(generation);
             if (!residency) throw new Error("Geometry publication source disappeared");
@@ -1475,9 +1494,10 @@ export class GeometryPageStreamingRuntimeV1 {
           words[10]! / (selected * 4096 * 128),
           this.#trianglePageIncidences / (selected * 4096 * 128),
         );
-        const target = Math.max(0.125, 1 / Math.sqrt(load));
-        // Fast decrease, slow recovery. Missing samples retain the CPU model.
-        context.costScale += (target - context.costScale) * (target < context.costScale ? 0.5 : 0.1);
+        // Symmetric EMA (0.25 down / 0.25 up) with 0.35 Roofline floor prevents a single transient
+        // shadow spike during camera motion from pinning costScale at 0.125 and starving forest streaming.
+        const target = Math.max(0.35, 1 / Math.sqrt(load));
+        context.costScale += (target - context.costScale) * 0.25;
       } finally {
         ring.release(result.slotIndex);
       }

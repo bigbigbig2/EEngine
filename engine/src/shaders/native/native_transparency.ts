@@ -580,7 +580,11 @@ export function nativeTransparencyDescriptor(
     reflections: "off" as const,
     costSlice: "G" as const
   };
-  const hasMappedNormal = Boolean(effectiveProgram.outputs.normalTS || effectiveProgram.outputs.coatNormalTS);
+  const hasMappedNormal = Boolean(
+    effectiveProgram.outputs.normalTS ||
+      effectiveProgram.outputs.coatNormalTS ||
+      effectiveProgram.outputs.anisotropyStrength
+  );
   // Explicit forward specialization reuses eager Sun and complete material math,
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
   const rawShared = isShadingPhase

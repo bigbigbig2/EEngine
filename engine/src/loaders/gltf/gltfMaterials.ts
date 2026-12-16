@@ -52,6 +52,9 @@ export function parseGltfMaterial(e: GltfMaterial, textures: Texture[]): Standar
         "KHR_materials_ior",
         "KHR_materials_specular",
         "KHR_materials_clearcoat",
+        "KHR_materials_iridescence",
+        "KHR_materials_sheen",
+        "KHR_materials_anisotropy",
         "KHR_materials_transmission",
         "KHR_materials_volume",
       ].includes(extension)
@@ -222,6 +225,34 @@ export function parseGltfMaterial(e: GltfMaterial, textures: Texture[]): Standar
           n[`texture_${role}`] = tex;
         }
       }
+    }
+
+    const irid = c.KHR_materials_iridescence;
+    if (irid !== undefined) {
+      n.thin_film_weight = saturate(irid.iridescenceFactor ?? 0);
+      n.thin_film_ior = Number.isFinite(irid.iridescenceIor) ? Math.min(2.5, Math.max(1.0, irid.iridescenceIor!)) : 1.3;
+      const maxThick = Number.isFinite(irid.iridescenceThicknessMaximum) ? irid.iridescenceThicknessMaximum! : 400;
+      n.thin_film_thickness_nm = Math.min(1200, Math.max(0, maxThick));
+    }
+
+    const sheen = c.KHR_materials_sheen;
+    if (sheen !== undefined) {
+      const rgb = sheen.sheenColorFactor ?? [0, 0, 0];
+      const sr = saturate(rgb[0] ?? 0);
+      const sg = saturate(rgb[1] ?? 0);
+      const sb = saturate(rgb[2] ?? 0);
+      const maxC = Math.max(sr, sg, sb);
+      if (maxC > 1e-6) {
+        n.fuzz_weight = maxC;
+        n.fuzz_color.setRGB(sr / maxC, sg / maxC, sb / maxC);
+      }
+      n.fuzz_roughness = saturate(sheen.sheenRoughnessFactor ?? 0);
+    }
+
+    const aniso = c.KHR_materials_anisotropy;
+    if (aniso !== undefined) {
+      n.anisotropy_strength = saturate(aniso.anisotropyStrength ?? 0);
+      n.anisotropy_rotation = Number.isFinite(aniso.anisotropyRotation) ? aniso.anisotropyRotation! : 0;
     }
   }
 

@@ -580,7 +580,10 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         let rw = ring_w * smoothstep(0.20, 0.0, rel) * max(sky_conf.y, 0.05);
         if rw > 1e-7 {
           rim_dc += dc * rw;
-          rim_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * rw;
+          // Preserve same-object neighbor sky visibility without arbitrary 0.5x double-halving
+          // (indoor probes already have sky_conf.x == 0 -> 0% indoor leak; outdoor vertical bevels
+          // inherit their tile's ~0.5 hemispherical sky visibility cleanly).
+          rim_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * rw;
           rim_w += rw;
         }
         continue;
@@ -1368,6 +1371,8 @@ ${solar}
   if (isDeferredLightingProfile(profile)) {
     const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
     const hasBaseNormal = program.outputs.normalTS !== undefined;
+    const hasAnisotropy = program.outputs.anisotropyStrength !== undefined;
+    const hasBasis = hasBaseNormal || hasCoatNormal || hasAnisotropy;
     const surfaceWeather = profile.surfaceWeather !== false;
     const foliageOptics = profile.foliageOptics !== false;
     const usesMicroVisAttr = profile.microVisAttr === true && profile.compact;
@@ -1398,22 +1403,52 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
     const deferredMaterial = /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
-  let spec_aa_var = ${specAaVarExpr};
+  ${
+    hasBaseNormal
+      ? `let raw_normal_ts = ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")};
+  let normal_ts_valid = ${scalar("normalTSValidity", "1.0")} > 0.5;
+  var mapped_normal = select(normal, native_safe_normal(basis * raw_normal_ts, normal), normal_ts_valid);
+  let raw_nt_len = clamp(length(raw_normal_ts), 0.1, 1.0);
+  let toksvig_var = select(0.0, 0.25 * max(0.0, (1.0 - raw_nt_len) / raw_nt_len - 0.001), normal_ts_valid);
+  let spec_aa_var = min(0.18, ${specAaVarExpr} + toksvig_var);`
+      : `var mapped_normal = normal;
+  let spec_aa_var = ${specAaVarExpr};`
+  }
+  let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
+  let revert_m1_spec_aa = (settings.source_payload.x & 512u) != 0u;
+  let revert_m1_khr_spec = (settings.source_payload.x & 1024u) != 0u;
   var material: StandardMaterial;
   material.diffuse = base * (1.0 - metallic);
   let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.002, 1.0);
-  let raw_roughness_aa = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.002, 1.0);
+  // M1 Kaplanyan/Toksvig Specular AA: add normal slope variance in alpha^2 = r^4 space, not linear alpha.
+  let base_alpha = base_roughness * base_roughness;
+  let raw_roughness_aa = select(
+    clamp(sqrt(sqrt(base_alpha * base_alpha + spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(base_alpha + spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
   material.occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   let base_coat_roughness = clamp(${scalar("coatRoughness", "1.0")}, 0.002, 1.0);
-  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.002, 1.0);
-  // OpenPBR / Cycles Principled v2 dual-interface clearcoat:
-  // 1) Base relative IOR eta_s = mix(ior, ior / 1.5, coatFactor) eliminates +96% double-Fresnel on IOR=1.5 dielectrics.
-  // 2) Coat-induced base roughness broadening r_b' = min(1, (r_b^4 + 2 * coatFactor * r_c^4)^(1/4)).
+  let coat_alpha = base_coat_roughness * base_coat_roughness;
+  material.coatRoughness = select(
+    clamp(sqrt(sqrt(coat_alpha * coat_alpha + spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(coat_alpha + spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
+  // OpenPBR 1.1 / Cycles Principled v2 dual-interface clearcoat + dielectric-only KHR_materials_specular:
+  // glTF KHR_materials_clearcoat & Cycles Principled v2 (closure.h:364): keep base dielectric IOR under clearcoat.
   let ior = max(${scalar("ior", "1.5")}, 1.0);
-  let eta_s = mix(ior, ior * (1.0 / 1.5), material.coatFactor);
-  let f0 = (eta_s - 1.0) / (eta_s + 1.0);
-  material.specularF0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let coat_ior = select(clamp(${scalar("coatIor", "1.5")}, 1.0, 2.5), 1.5, revert_m1_openpbr);
+  let f0 = (ior - 1.0) / (ior + 1.0);
+  let spec_weight = clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0);
+  let spec_color = max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let dielectric_f0 = min(vec3f(f0 * f0) * spec_color, vec3f(1.0)) * spec_weight;
+  material.specularF0 = select(
+    mix(dielectric_f0, min(base, vec3f(1.0)), metallic),
+    mix(vec3f(f0 * f0), base, metallic) * spec_color * spec_weight,
+    revert_m1_khr_spec
+  );
   let rb2_p1 = raw_roughness_aa * raw_roughness_aa;
   let rc2_p1 = material.coatRoughness * material.coatRoughness;
   material.roughness = select(
@@ -1429,7 +1464,28 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
   material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
-  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  material.diffuseRoughness = select(clamp(${scalar("diffuseRoughness", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.f82Tint = select(clamp(${vector("f82Tint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.coatTint = select(clamp(${vector("coatTint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.coatIor = coat_ior;
+  material.coatDarkening = select(clamp(${scalar("coatDarkening", "1.0")}, 0.0, 1.0), 1.0, revert_m1_openpbr);
+  material.thinFilmWeight = select(clamp(${scalar("thinFilmWeight", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.thinFilmThicknessNm = select(clamp(${scalar("thinFilmThicknessNm", "0.0")}, 0.0, 1200.0), 0.0, revert_m1_openpbr);
+  material.thinFilmIor = select(clamp(${scalar("thinFilmIor", "1.3")}, 1.0, 2.5), 1.3, revert_m1_openpbr);
+  material.fuzzWeight = select(clamp(${scalar("fuzzWeight", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.fuzzRoughness = select(clamp(${scalar("fuzzRoughness", "0.5")}, 0.0, 1.0), 0.5, revert_m1_openpbr);
+  material.fuzzColor = select(clamp(${vector("fuzzColor", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.anisotropyStrength = select(clamp(${scalar("anisotropyStrength", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  ${
+    hasBasis
+      ? `let aniso_t0 = native_safe_normal(basis[0] - mapped_normal * dot(mapped_normal, basis[0]), basis[0]);
+  let aniso_rot_rad = ${scalar("anisotropyRotation", "0.0")} * 6.28318530718;
+  material.anisoTangent = native_safe_normal(
+    aniso_t0 * cos(aniso_rot_rad) + cross(mapped_normal, aniso_t0) * sin(aniso_rot_rad),
+    aniso_t0
+  );`
+      : `material.anisoTangent = vec3f(0.0);`
+  }
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -1511,6 +1567,8 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   const hasCoat = program.outputs.coatWeight !== undefined;
   const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
   const hasBaseNormal = program.outputs.normalTS !== undefined;
+  const hasAnisotropyFwd = program.outputs.anisotropyStrength !== undefined;
+  const hasBasisFwd = hasBaseNormal || hasCoatNormal || hasAnisotropyFwd;
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
@@ -1581,7 +1639,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
   ${giEnv ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~40.25 m)\n  // back to unobstructed Sky IBL x AO, while keeping <= 34 m indoor rooms 100% protected.\n  let gi_far_fade = smoothstep(34.0, 40.0, view_depth);" : ""}
-  let reflection = reflect(-direction, normal);
+  let reflection = environment_aniso_reflection(normal, direction, material.anisoTangent, material.roughness, material.anisotropyStrength);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   ${giEnv && !forwardGi ? "let single_spec = (settings.source_payload.x & 64u) == 0u && (settings.source_payload.x & 2u) != 0u;" : ""}
   let radiance = ${
@@ -1591,28 +1649,39 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
         : "select(mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade), native_gi_specular_c2(environment_radiance, gi_probe, normal, reflection, material.roughness), single_spec)"
       : "environment_radiance"
   };
-  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
-  let spec_dir_albedo = environment_dfg_multi_scatter(dfg, material.specularF0);
+  let env_nov = saturate(dot(normal, direction));
+  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, env_nov, material.roughness);
+  var spec_dir_albedo = environment_dfg_f82_multi_scatter(dfg, material.specularF0, material.f82Tint, env_nov, material.roughness);
+  if (material.thinFilmWeight > 0.0 && material.thinFilmThicknessNm > 0.5) {
+    spec_dir_albedo = F_ThinFilm_Airy(env_nov, material.thinFilmIor, material.thinFilmThicknessNm, spec_dir_albedo, material.specularF0, material.thinFilmWeight);
+  }
   let diff_f0 = ${profile.forward ? "min(material.specularF0, vec3f(0.04))" : "select(min(material.specularF0, vec3f(0.04)), material.specularF0, (settings.source_payload.x & 32u) != 0u)"};
-  let diffuse_energy = environment_ibl_diffuse_energy(environment_dfg_multi_scatter(dfg, diff_f0));
+  var diff_spec_e = environment_dfg_multi_scatter(dfg, diff_f0);
+  if (material.thinFilmWeight > 0.0 && material.thinFilmThicknessNm > 0.5) {
+    diff_spec_e = F_ThinFilm_Airy(env_nov, material.thinFilmIor, material.thinFilmThicknessNm, diff_spec_e, diff_f0, material.thinFilmWeight);
+  }
+  let diffuse_energy = environment_ibl_diffuse_energy(diff_spec_e) *
+    environment_eon_diffuse_ratio(material.diffuse, env_nov, material.diffuseRoughness);
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
   let base_specular_ao = eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness);
   ${
     hasCoat
-      ? `var base_attenuation = 1.0;
+      ? `var base_attenuation = vec3f(1.0);
   var coat_radiance = vec3f(0.0);
   var coat_response = 0.0;
   var coat_specular_ao = 1.0;
   if material.coatFactor > 0.0 {
-    let coat_fresnel = environment_clearcoat_dfg_fresnel(
+    let coat_fresnel = environment_clearcoat_dfg_fresnel_ior(
       environment_dfg,
       environment_sampler,
       dot(material.coatNormal, direction),
       material.coatRoughness,
-      material.coatFactor
+      material.coatFactor,
+      material.coatIor
     );
-    base_attenuation = 1.0 - coat_fresnel;
+    let coat_trans = mix(vec3f(1.0), clamp(material.coatTint, vec3f(0.0), vec3f(1.0)), clamp(material.coatFactor, 0.0, 1.0));
+    base_attenuation = vec3f(1.0 - coat_fresnel) * coat_trans;
     coat_response = coat_fresnel;
     let coat_refl = reflect(-direction, material.coatNormal);
     let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler,
@@ -1626,7 +1695,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     } * coat_fresnel;
     coat_specular_ao = eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness);
   }`
-      : `let base_attenuation = 1.0;
+      : `let base_attenuation = vec3f(1.0);
   let coat_radiance = vec3f(0.0);
   let coat_response = 0.0;
   let coat_specular_ao = 1.0;`
@@ -1661,7 +1730,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   ) * diffuse_energy;`
       : "var diffuse = irradiance * material.diffuse * diffuse_energy * RECIPROCAL_PI * diffuse_ao;"
   }
-  ${hasCoat ? "if (material.coatFactor > 0.0) { diffuse *= environment_coat_tir_ratio(material.diffuse, material.coatFactor); }" : ""}
+  ${hasCoat ? "if (material.coatFactor > 0.0) { diffuse *= environment_coat_tir_ratio_ex(material.diffuse, material.coatFactor, material.coatIor, material.coatDarkening); }" : ""}
   if (material.translucencyWeight > 0.0) {
     // Filament surface_light_indirect.fs::evaluateSubsurfaceIBL (commit 41f996de8f, Apache-2.0):
     // combine view-independent back irradiance with view-dependent reverse-view prefiltered radiance.
@@ -1679,24 +1748,36 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       (back_irradiance + view_dependent) * sss_attenuation * occlusion.material_visibility;
   }
   let specular = radiance * spec_dir_albedo * base_specular_ao;
+  var fuzz_ibl = vec3f(0.0);
+  var fuzz_atten = 1.0;
+  if (material.fuzzWeight > 1.0e-4) {
+    let fw = clamp(material.fuzzWeight, 0.0, 1.0);
+    let fr = clamp(material.fuzzRoughness, 0.01, 1.0);
+    let fc = clamp(material.fuzzColor, vec3f(0.0), vec3f(1.0));
+    let e_fuzz = openpbr_fuzz_directional_albedo(env_nov, fr);
+    let fuzz_max = max(fc.r, max(fc.g, fc.b));
+    fuzz_atten = clamp(1.0 - fw * fuzz_max * e_fuzz, 0.0, 1.0);
+    let fuzz_env = ${giEnv ? "mix(irradiance * RECIPROCAL_PI, gi.rgb, gi.a * (1.0 - gi_far_fade))" : "irradiance * RECIPROCAL_PI"};
+    fuzz_ibl = fc * (fw * e_fuzz) * fuzz_env * ao;
+  }
   ${
     gi && profile.diagnostic
       ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, gi_ao, pixel, saturate(dot(normal, direction)), select(gi_far_fade, 0.0, single_diff));"
       : ""
   }
   if (lighting_mode == 2u) {
-    return diffuse * base_attenuation;
+    return diffuse * base_attenuation * fuzz_atten + fuzz_ibl;
   }
   if (lighting_mode == 3u) {
-    return specular * base_attenuation + coat_radiance * coat_specular_ao;
+    return (specular * base_attenuation + coat_radiance * coat_specular_ao) * fuzz_atten;
   }
   if (lighting_mode == 6u) {
-    return specular * base_attenuation;
+    return specular * base_attenuation * fuzz_atten;
   }
   if (lighting_mode == 7u) {
-    return coat_radiance * coat_specular_ao;
+    return coat_radiance * coat_specular_ao * fuzz_atten;
   }
-  return (diffuse + specular) * base_attenuation + coat_radiance * coat_specular_ao;
+  return ((diffuse + specular) * base_attenuation + coat_radiance * coat_specular_ao) * fuzz_atten + fuzz_ibl;
 }
 `;
   const sunLighting = directionalProduct
@@ -1750,19 +1831,51 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     : /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
-  let spec_aa_var = ${specAaVarExpr};
+  ${
+    hasBaseNormal
+      ? `let raw_normal_ts = ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")};
+  let normal_ts_valid = ${scalar("normalTSValidity", "1.0")} > 0.5;
+  var mapped_normal = select(normal, native_safe_normal(basis * raw_normal_ts, normal), normal_ts_valid);
+  let raw_nt_len = clamp(length(raw_normal_ts), 0.1, 1.0);
+  let toksvig_var = select(0.0, 0.25 * max(0.0, (1.0 - raw_nt_len) / raw_nt_len - 0.001), normal_ts_valid);
+  let spec_aa_var = min(0.18, ${specAaVarExpr} + toksvig_var);`
+      : `var mapped_normal = normal;
+  let spec_aa_var = ${specAaVarExpr};`
+  }
+  let revert_m1_openpbr = ${profile.forward ? "false" : "(settings.source_payload.x & 256u) != 0u"};
+  let revert_m1_spec_aa = ${profile.forward ? "false" : "(settings.source_payload.x & 512u) != 0u"};
+  let revert_m1_khr_spec = ${profile.forward ? "false" : "(settings.source_payload.x & 1024u) != 0u"};
   var material: StandardMaterial;
   material.diffuse = base * (1.0 - metallic);
   let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.002, 1.0);
-  let raw_roughness_aa = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.002, 1.0);
+  // M1 Kaplanyan/Toksvig Specular AA: add normal slope variance in alpha^2 = r^4 space, not linear alpha.
+  let base_alpha = base_roughness * base_roughness;
+  let raw_roughness_aa = select(
+    clamp(sqrt(sqrt(base_alpha * base_alpha + spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(base_alpha + spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
   material.occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   let base_coat_roughness = clamp(${scalar("coatRoughness", "1.0")}, 0.002, 1.0);
-  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.002, 1.0);
+  let coat_alpha = base_coat_roughness * base_coat_roughness;
+  material.coatRoughness = select(
+    clamp(sqrt(sqrt(coat_alpha * coat_alpha + spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(coat_alpha + spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
+  // glTF KHR_materials_clearcoat & Cycles Principled v2 (closure.h:364): keep base dielectric IOR under clearcoat.
   let ior = max(${scalar("ior", "1.5")}, 1.0);
-  let eta_s = mix(ior, ior * (1.0 / 1.5), material.coatFactor);
-  let f0 = (eta_s - 1.0) / (eta_s + 1.0);
-  material.specularF0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let coat_ior = select(clamp(${scalar("coatIor", "1.5")}, 1.0, 2.5), 1.5, revert_m1_openpbr);
+  let f0 = (ior - 1.0) / (ior + 1.0);
+  let spec_weight = clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0);
+  let spec_color = max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let dielectric_f0 = min(vec3f(f0 * f0) * spec_color, vec3f(1.0)) * spec_weight;
+  material.specularF0 = select(
+    mix(dielectric_f0, min(base, vec3f(1.0)), metallic),
+    mix(vec3f(f0 * f0), base, metallic) * spec_color * spec_weight,
+    revert_m1_khr_spec
+  );
   let rb2_fwd = raw_roughness_aa * raw_roughness_aa;
   let rc2_fwd = material.coatRoughness * material.coatRoughness;
   material.roughness = select(
@@ -1779,7 +1892,28 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
   material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
-  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  material.diffuseRoughness = select(clamp(${scalar("diffuseRoughness", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.f82Tint = select(clamp(${vector("f82Tint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.coatTint = select(clamp(${vector("coatTint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.coatIor = coat_ior;
+  material.coatDarkening = select(clamp(${scalar("coatDarkening", "1.0")}, 0.0, 1.0), 1.0, revert_m1_openpbr);
+  material.thinFilmWeight = select(clamp(${scalar("thinFilmWeight", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.thinFilmThicknessNm = select(clamp(${scalar("thinFilmThicknessNm", "0.0")}, 0.0, 1200.0), 0.0, revert_m1_openpbr);
+  material.thinFilmIor = select(clamp(${scalar("thinFilmIor", "1.3")}, 1.0, 2.5), 1.3, revert_m1_openpbr);
+  material.fuzzWeight = select(clamp(${scalar("fuzzWeight", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.fuzzRoughness = select(clamp(${scalar("fuzzRoughness", "0.5")}, 0.0, 1.0), 0.5, revert_m1_openpbr);
+  material.fuzzColor = select(clamp(${vector("fuzzColor", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.anisotropyStrength = select(clamp(${scalar("anisotropyStrength", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  ${
+    hasBasisFwd
+      ? `let aniso_t0 = native_safe_normal(basis[0] - mapped_normal * dot(mapped_normal, basis[0]), basis[0]);
+  let aniso_rot_rad = ${scalar("anisotropyRotation", "0.0")} * 6.28318530718;
+  material.anisoTangent = native_safe_normal(
+    aniso_t0 * cos(aniso_rot_rad) + cross(mapped_normal, aniso_t0) * sin(aniso_rot_rad),
+    aniso_t0
+  );`
+      : `material.anisoTangent = vec3f(0.0);`
+  }
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -1877,7 +2011,10 @@ export function nativeSurfaceWgsl(
     throw new RangeError("Native cost slice must be A through G, B0 or K (Resolve query keys)");
   }
   const needShadingTangent =
-    !profile.unlit && (program.outputs.normalTS !== undefined || program.outputs.coatNormalTS !== undefined);
+    !profile.unlit &&
+    (program.outputs.normalTS !== undefined ||
+      program.outputs.coatNormalTS !== undefined ||
+      program.outputs.anisotropyStrength !== undefined);
   let needs = profile.unlit
     ? profile.finalPixel
       ? 1 << 7

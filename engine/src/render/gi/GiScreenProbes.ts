@@ -1167,12 +1167,14 @@ export class GiScreenProbes {
     // bit 16: bounded 25–38 real-frame octahedral temporal time constant; revert.gi-probe-lag.
     // bit 128: coplanar 2x2 ready-neighbour lookup on unready hit cell; revert.gi-hit-neighbor.
     // bit 256: Card E H31 legacy noise-dependent clamps (8/24 soft-knee, 24.0 ray lum cap, Pass 4 outlier clip); revert.gi-h31-bias.
+    // bit 512: disable directional Sun -> Glossy/Metallic -> Diffuse GI bounce (revert.gi-probe-sun-spec).
     u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
       (captureAmortizationOff("revert.gi-screen-diffuse") ? 0 : 4) |
       (captureAmortizationOff("revert.gi-probe-clamps") ? 8 : 0) |
       (fastProbeSettle ? 16 : 0) |
       (captureAmortizationOff("revert.gi-hit-neighbor") ? 128 : 0) |
-      (captureAmortizationOff("revert.gi-h31-bias") ? 256 : 0);
+      (captureAmortizationOff("revert.gi-h31-bias") ? 256 : 0) |
+      (captureAmortizationOff("revert.gi-probe-sun-spec") ? 512 : 0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1380,6 +1382,7 @@ export class GiScreenProbes {
         { binding: 3, resource: { buffer: state.paramsUniform } },
         { binding: 4, resource: prevLitHdrView },
         { binding: 5, resource: prevLitDepthView },
+        { binding: 6, resource: { buffer: state.probeGeometry } },
       ],
     });
     const screenResolveG1 = this.bindGroups.create(this.device, {
@@ -1600,10 +1603,9 @@ export class GiScreenProbes {
   async retire(fence: Promise<void> = Promise.resolve()): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.pendingJobs.size > 0) {
-      await Promise.all([...this.pendingJobs]).catch(() => undefined);
-    }
     await fence.catch(() => undefined);
+    // Destroy all VRAM resources immediately after the GPU fence; any in-flight background
+    // `createComputePipelineAsync` jobs in `pendingJobs` check `this.stopped` and discard safely.
     for (const state of this.views.values()) {
       this.destroyViewResources(state);
     }

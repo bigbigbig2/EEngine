@@ -1608,6 +1608,12 @@ export class NativeSurface {
           (Number(captureAmortizationOff("revert.comp-single-spec")) << 6) |
           // bit 7: Card F6 revert of half-res GI & reflection 3D point-to-plane bilateral upsample + foreground quad rep.
           (Number(captureAmortizationOff("revert.half-gi-plane-upsample-f6")) << 7) |
+          // bit 8: M1 revert of OpenPBR 1.1 full closure pool (EON / F82-Tint / Thin-Film / coat_tint+ior+darkening / Fuzz / Aniso).
+          (Number(captureAmortizationOff("revert.m1-openpbr-closure")) << 8) |
+          // bit 9: M1 revert of Kaplanyan/Toksvig alpha^2 = r^4 Specular AA (restores legacy sqrt(r^2 + var)).
+          (Number(captureAmortizationOff("revert.m1-spec-aa")) << 9) |
+          // bit 10: M1 revert of dielectric-only KHR_materials_specular (restores legacy metallic multiplication).
+          (Number(captureAmortizationOff("revert.m1-khr-specular")) << 10) |
           giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;

@@ -46,7 +46,10 @@ import type {
 import type { ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 import type { GeometryProductGpuBindingsV1 } from "./VirtualGeometryResidency.js";
 import { residentSamplingProfile } from "./PhysicalSamplingProfile.js";
-import { packVsmSwOmmTable, type SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
+import {
+  packVsmSwOmmTable,
+  type SparseOpacityMicromapN3
+} from "../geometry/SparseOpacityMicromap.js";
 import { GpuNativeMaterialScene, type NativeSceneMaterialSource } from "./GpuNativeMaterialScene.js";
 import { activeGeometryBankCount } from "./GeometryProductBytePool.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
@@ -104,6 +107,8 @@ export interface VirtualGeometrySceneSource {
   readonly debugIds?: Uint32Array;
   /** Optional geometry_record_index -> OctahedralImpostorAtlas layer mapping. */
   readonly impostorLayers?: ReadonlyMap<number, number>;
+  /** Optional per-instance N=3 SW-OMM table for VirtualGeometry InstanceSet primitives. */
+  readonly instanceOmms?: readonly (SparseOpacityMicromapN3 | undefined)[];
 }
 
 export interface PackedSceneMaterialPatch {
@@ -192,6 +197,8 @@ export interface GpuRenderWorldRuntime {
   readonly virtualGeometry: GeometryProductGpuBindingsV1 | null;
   /** Card H2 SW-OMM: packed per-physical-instance-slot N=3 table for `VsmGeometryRaster` (`null` / `0 B` when absent). */
   readonly swOmmTable: Uint32Array<ArrayBuffer> | null;
+  /** Per-physical-instance-slot N=3 SW-OMM map remapped by GiRenderer to compacted CWBVH-8 ordinals (`null` when absent). */
+  readonly swOmmBySlot: ReadonlyMap<number, SparseOpacityMicromapN3> | null;
 }
 
 interface PendingPatch {
@@ -444,6 +451,7 @@ export class GpuRenderWorld {
     let instanceHandle: InstanceSetHandle | undefined;
     let activeSlots: GPUBuffer | undefined;
     let swOmmTable: Uint32Array<ArrayBuffer> | null = null;
+    let swOmmBySlot: ReadonlyMap<number, SparseOpacityMicromapN3> | null = null;
     let counterSink: GPUBuffer | undefined;
     let bindings: GeometryProductGpuBindingsV1 | undefined;
     const prepareInstances = () => {
@@ -477,12 +485,13 @@ export class GpuRenderWorld {
         const slotOmms = new Map<number, SparseOpacityMicromapN3>();
         for (let i = 0; i < source.count; i++) {
           const mat = source.materials[source.materialIndices[i]!]!;
-          const omm = source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
+          const omm = source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
           if (omm !== undefined && omm.packedWords.length > 0) {
             slotOmms.set(dom.physicalSlots[i]!, omm);
           }
         }
         swOmmTable = packVsmSwOmmTable(slotOmms);
+        swOmmBySlot = slotOmms.size > 0 ? slotOmms : null;
         counterSink = this.createCounterSink({
           label: "GpuRenderWorld/disabled-counter-sink",
           size: GPU_COUNTER_BYTE_SIZE,
@@ -503,12 +512,13 @@ export class GpuRenderWorld {
         const slotOmms = new Map<number, SparseOpacityMicromapN3>();
         for (let i = 0; i < source.count; i++) {
           const mat = source.materials[source.materialIndices[i]!]!;
-          const omm = source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
+          const omm = source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
           if (omm !== undefined && omm.packedWords.length > 0) {
             slotOmms.set(dom.physicalSlots[i]!, omm);
           }
         }
         swOmmTable = packVsmSwOmmTable(slotOmms);
+        swOmmBySlot = slotOmms.size > 0 ? slotOmms : null;
         if (!reuseAppearance) {
           this.graphics.material_store.release(previousWorld.runtime.materialPublication, command);
           this.graphics.texture_residency.release(previousWorld.runtime.materials, command);
@@ -628,6 +638,9 @@ export class GpuRenderWorld {
       },
       get swOmmTable() {
         return swOmmTable;
+      },
+      get swOmmBySlot() {
+        return swOmmBySlot;
       },
     });
     this.publicationSources.set(runtime, source);

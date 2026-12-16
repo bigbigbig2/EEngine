@@ -1053,6 +1053,20 @@ fn gi_surface_cache_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3
   return min(material.albedo * (vec3f(1.0) - fdBar) + fBar, vec3f(1.0));
 }
 
+/** Directional-light (sun/local) diffuse-hemisphere bounce albedo: prevents smooth conductors
+ * (r << 1, e.g. mirror/metallic ramps) from scattering collimated direct sunlight isotropically
+ * as if they were Lambertian diffusers, while preserving full energy on rough metals (r -> 1)
+ * and exact 1.000 white-furnace indirect bounce via gi_surface_cache_bounce_albedo. */
+fn gi_surface_cache_direct_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3f {
+  let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
+  let meanSchlick = gloss * (1.0 / 21.0);
+  let diffF0 = min(material.f0, vec3f(0.04));
+  let fdBar = diffF0 + (vec3f(1.0) - diffF0) * meanSchlick;
+  let fBar = material.f0 + (vec3f(1.0) - material.f0) * meanSchlick;
+  let r2 = material.roughness * material.roughness;
+  return min(material.albedo * (vec3f(1.0) - fdBar) + fBar * (r2 * r2), vec3f(1.0));
+}
+
 fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> GiWorldRadianceResult {
   var result: GiWorldRadianceResult;
   var located: GiSurfaceCacheSlot;
@@ -1085,6 +1099,32 @@ fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> Gi
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let baseLod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let baseAxis = gi_surface_cache_axis(n);
+  if readySlot < 0 {
+    // Axis-aligned faces lying on an exact integer cell plane (e.g. x = -3.75 = -15 * 0.25) can quantize
+    // into the interior VOID slice; probe the coplanar opposite normal slice nAlt with strict plane/normal gates.
+    let sAlt = GI_SURFACE_CACHE_S0 * exp2(f32(baseLod));
+    let nAxisAlt = min(baseAxis >> 1u, 2u);
+    let posCellAlt = p / sAlt;
+    let posNAlt = select(select(posCellAlt.z, posCellAlt.y, nAxisAlt == 1u), posCellAlt.x, nAxisAlt == 0u);
+    let n0Alt = i32(floor(posNAlt));
+    let nAlt = n0Alt + select(1, -1, (posNAlt - f32(n0Alt)) < 0.5);
+    let baseCellAlt = vec3i(floor(posCellAlt));
+    let altCell = select(
+      select(vec3i(baseCellAlt.x, baseCellAlt.y, nAlt), vec3i(baseCellAlt.x, nAlt, baseCellAlt.z), nAxisAlt == 1u),
+      vec3i(nAlt, baseCellAlt.y, baseCellAlt.z),
+      nAxisAlt == 0u
+    );
+    let altSlot = gi_surface_cache_find_ready_readonly_cell(altCell, baseAxis, baseLod);
+    if altSlot >= 0 {
+      let altGeom = gi_surface_cache_read_geometry(u32(altSlot));
+      let nLenAlt = dot(n, n);
+      let nNormAlt = select(altGeom.normal, n * inverseSqrt(nLenAlt), nLenAlt > 0.5);
+      if dot(altGeom.normal, nNormAlt) >= 0.5 && abs(dot(altGeom.position - p, altGeom.normal)) <= min(0.55 * sAlt, 0.16) {
+        readySlot = altSlot;
+        atomicOr(&gi_surface_cache_life[u32(altSlot)], queryMask);
+      }
+    }
+  }
   if readySlot < 0 && !isVoid {
     // Camera moved across an LOD boundary: allow +-1 adjacent LOD fallback only (never +2 coarser
     // 0.50 m cells, which straddle 0.22 m thin walls and bleed exterior sunlight into dark rooms).
@@ -1110,8 +1150,10 @@ fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> Gi
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
   let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-  result.Lo = material.emission + (bounceAlbedo / GI_SURFACE_CACHE_PI) *
-    (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
+  let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+  result.Lo = material.emission +
+    (directBounceAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
+    (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
   result.ready = true;
   return result;
 }
@@ -1226,8 +1268,10 @@ fn gi_world_radiance_bilinear_ex(p: vec3f, n: vec3f, create: u32) -> GiWorldRadi
       let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[u32(slot)]);
       let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
       let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-      let lo = material.emission + (bounceAlbedo / GI_SURFACE_CACHE_PI) *
-        (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
+      let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+      let lo = material.emission +
+        (directBounceAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
+        (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
       acc += max(lo, vec3f(0.0)) * bw;
       wSum += bw;
     }
@@ -1244,6 +1288,263 @@ fn gi_world_radiance_bilinear(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
 
 fn gi_world_radiance_bilinear_lookup(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   return gi_world_radiance_bilinear_ex(p, n, 0u);
+}
+
+/** Directional GI screen-probe SurfaceCache radiance lookup (Sun -> Glossy/Metallic -> Diffuse transport):
+ * separates diffuse solar bounce (albedo * (1 - fdBar) / pi, zero double-counting) from prefiltered GGX
+ * directional sun specular (gi_surface_cache_eval_slot_sun_spec) evaluated along the exact hit->probe viewDir
+ * and smooth curved surface normal n, while preserving exact 1.000 white-furnace indirect bounce. */
+fn gi_world_radiance_probe_ex(
+  p: vec3f,
+  n: vec3f,
+  viewDir: vec3f,
+  coneRoughness: f32,
+  create: u32
+) -> GiWorldRadianceResult {
+  var result: GiWorldRadianceResult;
+  let queryMask = GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT;
+  var located: GiSurfaceCacheSlot;
+  if create != 0u {
+    located = gi_surface_cache_lookup_or_create(p, n, create == 2u);
+  } else {
+    located = gi_surface_cache_lookup_existing(p, n);
+  }
+  var readySlot: i32 = -1;
+  var isVoid = false;
+  if located.found && located.created {
+    atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_DIRECT_BIT);
+  } else if located.found {
+    let lifeWord = atomicLoad(&gi_surface_cache_life[located.slot]);
+    let state = (lifeWord >> 16u) & 3u;
+    if state == GI_SURFACE_CACHE_STATE_READY {
+      atomicOr(&gi_surface_cache_life[located.slot], queryMask);
+      readySlot = i32(located.slot);
+    } else if state == GI_SURFACE_CACHE_STATE_PENDING || state == GI_SURFACE_CACHE_STATE_NEW {
+      atomicOr(&gi_surface_cache_life[located.slot], queryMask);
+    } else if state == GI_SURFACE_CACHE_STATE_VOID {
+      atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
+      isVoid = true;
+    }
+  }
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let baseLod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let baseAxis = gi_surface_cache_axis(n);
+  if readySlot < 0 {
+    // Axis-aligned faces lying on an exact integer cell plane (e.g. x = -3.75 = -15 * 0.25) can quantize
+    // into the interior VOID slice; probe the coplanar opposite normal slice nAlt with strict plane/normal gates.
+    let sAlt = GI_SURFACE_CACHE_S0 * exp2(f32(baseLod));
+    let nAxisAlt = min(baseAxis >> 1u, 2u);
+    let posCellAlt = p / sAlt;
+    let posNAlt = select(select(posCellAlt.z, posCellAlt.y, nAxisAlt == 1u), posCellAlt.x, nAxisAlt == 0u);
+    let n0Alt = i32(floor(posNAlt));
+    let nAlt = n0Alt + select(1, -1, (posNAlt - f32(n0Alt)) < 0.5);
+    let baseCellAlt = vec3i(floor(posCellAlt));
+    let altCell = select(
+      select(vec3i(baseCellAlt.x, baseCellAlt.y, nAlt), vec3i(baseCellAlt.x, nAlt, baseCellAlt.z), nAxisAlt == 1u),
+      vec3i(nAlt, baseCellAlt.y, baseCellAlt.z),
+      nAxisAlt == 0u
+    );
+    let altSlot = gi_surface_cache_find_ready_readonly_cell(altCell, baseAxis, baseLod);
+    if altSlot >= 0 {
+      let altGeom = gi_surface_cache_read_geometry(u32(altSlot));
+      let nLenAlt = dot(n, n);
+      let nNormAlt = select(altGeom.normal, n * inverseSqrt(nLenAlt), nLenAlt > 0.5);
+      if dot(altGeom.normal, nNormAlt) >= 0.5 && abs(dot(altGeom.position - p, altGeom.normal)) <= min(0.55 * sAlt, 0.16) {
+        readySlot = altSlot;
+        atomicOr(&gi_surface_cache_life[u32(altSlot)], queryMask);
+      }
+    }
+  }
+  if readySlot < 0 && !isVoid {
+    if baseLod < 4u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
+    }
+    if readySlot < 0 && baseLod > 0u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
+    }
+    if readySlot >= 0 {
+      atomicOr(&gi_surface_cache_life[u32(readySlot)], GI_SURFACE_CACHE_DIRECT_BIT);
+    }
+  }
+  if readySlot < 0 {
+    result.ready = false;
+    return result;
+  }
+  let slot = u32(readySlot);
+  let material = gi_surface_cache_read_material(slot);
+  let geometry = gi_surface_cache_read_geometry(slot);
+  let indirect = gi_surface_cache_read_indirect(slot);
+  let localIrr = gi_surface_cache_read_local(slot);
+  let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
+  let nLen2 = dot(n, n);
+  let nNorm = select(geometry.normal, n * inverseSqrt(nLen2), nLen2 > 0.5);
+  let evalN = select(geometry.normal, nNorm, dot(nNorm, geometry.normal) > 0.35);
+  let ndotl = max(dot(evalN, gi_surface_cache_world.sunDirection.xyz), 0.0);
+  let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
+  let diffF0 = min(material.f0, vec3f(0.04));
+  let fdBar = diffF0 + (vec3f(1.0) - diffF0) * (gloss * (1.0 / 21.0));
+  let diffDirectAlbedo = min(material.albedo * (vec3f(1.0) - fdBar), vec3f(1.0));
+  let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
+  let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+  let sunSpec = gi_surface_cache_eval_slot_sun_spec(slot, evalN, viewDir, coneRoughness);
+  result.Lo = max(
+    material.emission +
+      (diffDirectAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+      sunSpec +
+      (directBounceAlbedo / GI_SURFACE_CACHE_PI) * localIrr.xyz +
+      (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz,
+    vec3f(0.0)
+  );
+  result.ready = true;
+  return result;
+}
+
+fn gi_world_radiance_probe_bilinear_lookup(
+  p: vec3f,
+  n: vec3f,
+  viewDir: vec3f,
+  coneRoughness: f32
+) -> GiWorldRadianceResult {
+  let center = gi_world_radiance_probe_ex(p, n, viewDir, coneRoughness, 0u);
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let baseCell = vec3i(floor(posCell));
+  let nAxis = axis >> 1u;
+  let baseN = select(select(baseCell.z, baseCell.y, nAxis == 1u), baseCell.x, nAxis == 0u);
+  let uF = select(posCell.x, posCell.y, nAxis == 0u) - 0.5;
+  let vF = select(posCell.z, posCell.y, nAxis == 2u) - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let fu = uF - f32(u0);
+  let fv = vF - f32(v0);
+  let nLen2 = dot(n, n);
+  let nNorm = select(n, n * inverseSqrt(nLen2), nLen2 > 0.5);
+
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  for (var dv = 0; dv <= 1; dv++) {
+    for (var du = 0; du <= 1; du++) {
+      let c = gi_surface_cache_compose_cell(nAxis, baseN, u0 + du, v0 + dv);
+      let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
+      if slot < 0 {
+        continue;
+      }
+      let geometry = gi_surface_cache_read_geometry(u32(slot));
+      if dot(geometry.normal, nNorm) < 0.75 || abs(dot(geometry.position - p, nNorm)) > 0.40 * s {
+        continue;
+      }
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+      if bw <= 1e-4 {
+        continue;
+      }
+      let uSlot = u32(slot);
+      let material = gi_surface_cache_read_material(uSlot);
+      let indirect = gi_surface_cache_read_indirect(uSlot);
+      let localIrr = gi_surface_cache_read_local(uSlot);
+      let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]);
+      let evalN = select(geometry.normal, nNorm, nLen2 > 0.5 && dot(nNorm, geometry.normal) > 0.35);
+      let ndotl = max(dot(evalN, gi_surface_cache_world.sunDirection.xyz), 0.0);
+      let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
+      let diffF0 = min(material.f0, vec3f(0.04));
+      let fdBar = diffF0 + (vec3f(1.0) - diffF0) * (gloss * (1.0 / 21.0));
+      let diffDirectAlbedo = min(material.albedo * (vec3f(1.0) - fdBar), vec3f(1.0));
+      let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
+      let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+      let sunSpec = gi_surface_cache_eval_slot_sun_spec(uSlot, evalN, viewDir, coneRoughness);
+      let lo = material.emission +
+        (diffDirectAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+        sunSpec +
+        (directBounceAlbedo / GI_SURFACE_CACHE_PI) * localIrr.xyz +
+        (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
+      acc += max(lo, vec3f(0.0)) * bw;
+      wSum += bw;
+    }
+  }
+  if wSum > 1e-4 {
+    return GiWorldRadianceResult(acc / wSum, true);
+  }
+  return center;
+}
+
+/** Directional sun specular lookup for GI screen-probe PrevLitHistory hits
+ * (where sample.rgb * viewIndependent already stripped camera specular and kept only diffuse + emission).
+ * Early-outs in ~6 scalar ops for shadowed, back-facing, or off-lobe hits; births a SurfaceCache cell
+ * only on sunlit specular-aligned hits so glossy dielectrics & clearcoats carry true directional bounce. */
+fn gi_world_sun_spec_readonly(
+  p: vec3f,
+  n: vec3f,
+  viewDir: vec3f,
+  coneRoughness: f32
+) -> vec3f {
+  let sunIrr = gi_surface_cache_world.sunIrradiance.xyz;
+  if !(max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
+    return vec3f(0.0);
+  }
+  let nLen2 = dot(n, n);
+  if !(nLen2 > 0.5) {
+    return vec3f(0.0);
+  }
+  let hitN = n * inverseSqrt(nLen2);
+  if dot(hitN, viewDir) <= 1.0e-3 {
+    return vec3f(0.0);
+  }
+  let sunDir = gi_surface_cache_world.sunDirection.xyz;
+  if dot(hitN, sunDir) <= 0.01 {
+    return vec3f(0.0);
+  }
+  let hCheck = sunDir + viewDir;
+  let hCheckLen2 = dot(hCheck, hCheck);
+  if !(hCheckLen2 > 1.0e-8) || dot(hitN, hCheck * inverseSqrt(hCheckLen2)) < 0.18 {
+    return vec3f(0.0);
+  }
+  let axis = gi_surface_cache_axis(hitN);
+  let nAxis = min(axis >> 1u, 2u);
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(floor(clamp(log2(ratio), 0.0, 4.0)));
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
+  let n0 = i32(floor(posN));
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let baseCell = vec3i(floor(posCell));
+  var slot = gi_surface_cache_find_ready_readonly_cell(baseCell, axis, lod);
+  if slot < 0 {
+    let altCell = select(
+      select(vec3i(baseCell.x, baseCell.y, nAlt), vec3i(baseCell.x, nAlt, baseCell.z), nAxis == 1u),
+      vec3i(nAlt, baseCell.y, baseCell.z),
+      nAxis == 0u
+    );
+    slot = gi_surface_cache_find_ready_readonly_cell(altCell, axis, lod);
+  }
+  if slot < 0 && lod < 4u {
+    slot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod + 1u);
+  }
+  if slot < 0 && lod > 0u {
+    slot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod - 1u);
+  }
+  if slot >= 0 {
+    let uSlot = u32(slot);
+    let lifeWord = atomicLoad(&gi_surface_cache_life[uSlot]);
+    if (lifeWord & GI_SURFACE_CACHE_QUERIED_BIT) == 0u {
+      atomicOr(&gi_surface_cache_life[uSlot], GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT);
+    }
+    let geom = gi_surface_cache_read_geometry(uSlot);
+    if dot(geom.normal, hitN) >= 0.35 && abs(dot(geom.position - p, geom.normal)) <= max(0.55 * s, 0.16) {
+      return gi_surface_cache_eval_slot_sun_spec(uSlot, hitN, viewDir, coneRoughness);
+    }
+  } else {
+    let born = gi_surface_cache_lookup_or_create(p, hitN, false);
+    if born.found && born.created {
+      atomicOr(&gi_surface_cache_life[born.slot], GI_SURFACE_CACHE_DIRECT_BIT);
+    }
+  }
+  return vec3f(0.0);
 }
 
 /** Looks up a READY cell by integer coordinates and touches QUERIED_BIT only when not yet set this frame
@@ -1280,8 +1581,10 @@ fn gi_surface_cache_eval_slot_radiance(slot: u32, normal: vec3f) -> vec3f {
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
   let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-  let lo = material.emission + (bounceAlbedo / GI_SURFACE_CACHE_PI) *
-    (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
+  let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+  let lo = material.emission +
+    (directBounceAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
+    (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
   return max(lo, vec3f(0.0));
 }
 
@@ -1291,11 +1594,26 @@ fn gi_surface_cache_eval_slot_sun_spec(
   viewDir: vec3f,
   coneRoughness: f32
 ) -> vec3f {
-  let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let sunDir = gi_surface_cache_world.sunDirection.xyz;
   let ndotl = max(dot(normal, sunDir), 0.0);
-  if !(sun.x > 1.0e-3 && ndotl > 1.0e-3) {
+  if !(ndotl > 1.0e-3) {
     return vec3f(0.0);
+  }
+  var sunVis = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]).x;
+  if !(sunVis > 1.0e-3) {
+    // On curved small meshes (e.g. 0.44 m spheres at LOD1 s=0.25 m), a lower/side cell's single stored
+    // birth normal may lie past the sun terminator (dot <= 0 -> sunVis = 0) even where the exact hit
+    // normal is sunlit. Fall back strictly to the same voxel's sun-facing axis cells (0% indoor leak).
+    let cellGeom = gi_surface_cache_read_geometry(slot);
+    if dot(cellGeom.normal, sunDir) <= 0.05 {
+      sunVis = max(
+        gi_surface_cache_sample_sun_visibility_readonly(cellGeom.position, gi_surface_cache_axis(sunDir)),
+        gi_surface_cache_sample_sun_visibility_readonly(cellGeom.position, 2u)
+      );
+    }
+    if !(sunVis > 1.0e-3) {
+      return vec3f(0.0);
+    }
   }
   let hRaw = sunDir + viewDir;
   let hLen2 = dot(hRaw, hRaw);
@@ -1303,7 +1621,11 @@ fn gi_surface_cache_eval_slot_sun_spec(
     return vec3f(0.0);
   }
   let material = gi_surface_cache_read_material(slot);
-  let ndotv = clamp(dot(normal, viewDir), 0.001, 1.0);
+  let ndotv_raw = dot(normal, viewDir);
+  if !(ndotv_raw > 1.0e-3) {
+    return vec3f(0.0);
+  }
+  let ndotv = clamp(ndotv_raw, 0.001, 1.0);
   let h = hRaw * inverseSqrt(hLen2);
   let noH = clamp(dot(normal, h), 0.0, 1.0);
   let voH = clamp(dot(viewDir, h), 0.0, 1.0);
@@ -1329,8 +1651,11 @@ fn gi_surface_cache_eval_slot_sun_spec(
     1.0
   );
   let msComp = vec3f(1.0) + material.f0 * (1.0 / msE - 1.0);
-  let sunIrr = gi_surface_cache_world.sunIrradiance.xyz * (sun.x * ndotl);
-  return min(sunIrr * (dTerm * vTerm) * fSun * msComp, vec3f(28.0));
+  let sunIrr = gi_surface_cache_world.sunIrradiance.xyz * (sunVis * ndotl);
+  // GI probe cones (coneRoughness >= 0.15) are physically bounded and need a 512.0 ceiling
+  // so smooth metallic/clearcoat sun bounces (r = 0.06..0.28) conserve full caustic energy; SSSR keeps 28.0.
+  let sunSpecCap = select(28.0, 512.0, coneRoughness >= 0.15);
+  return min(sunIrr * (dTerm * vTerm) * fSun * msComp, vec3f(sunSpecCap));
 }
 
 fn gi_surface_cache_eval_slot_directional(
@@ -1442,8 +1767,9 @@ fn gi_world_radiance_lod_smooth(
           let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]);
           let ndotl = max(dot(geom.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
           let albOverPi = gi_surface_cache_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
+          let dirAlbOverPi = gi_surface_cache_direct_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
           let dirLo = max(
-            mat.emission + albOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
+            mat.emission + dirAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
               gi_surface_cache_eval_slot_sun_spec(uSlot, geom.normal, viewDir, coneRoughness),
             vec3f(0.0)
           );
@@ -1491,8 +1817,9 @@ fn gi_world_radiance_lod_smooth(
           let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uAlt]);
           let ndotl = max(dot(geom.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
           let albOverPi = gi_surface_cache_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
+          let dirAlbOverPi = gi_surface_cache_direct_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
           let dirLo = max(
-            mat.emission + albOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
+            mat.emission + dirAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
               gi_surface_cache_eval_slot_sun_spec(uAlt, geom.normal, viewDir, coneRoughness),
             vec3f(0.0)
           );
@@ -2937,14 +3264,20 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         let coat4 = unpack4x8unorm(cellCoatWord);
         let coatW = coat4.x;
         let coatR = max(0.002, coat4.y * coat4.y);
+        let coatIorC = select(1.5, 1.0 + coat4.z * 1.5, coat4.z > 0.0);
         if (coatW > 0.0) {
           let base4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(cellSpecWord), cellSpecWord != 0u);
           let f0BaseC = base4.rgb * base4.rgb;
           let rBaseC = max(0.002, base4.a * base4.a);
-          let f0CoatC = 0.04 * coatW;
+          let coatEta = (coatIorC - 1.0) / (coatIorC + 1.0);
+          let f0CoatC = coatEta * coatEta * coatW;
           let f0EffC = clamp(f0BaseC * (1.0 - f0CoatC) + vec3f(f0CoatC), vec3f(0.0), vec3f(1.0));
           let basePeakC = max(f0BaseC.r, max(f0BaseC.g, f0BaseC.b)) * (1.0 - f0CoatC);
-          let coatShareC = clamp(f0CoatC / max(f0CoatC + basePeakC, 1.0e-4), 0.0, 1.0);
+          // Weight effective roughness by directional lobe concentration (f0 / r^2) so crisp clearcoat
+          // over a rough dielectric preserves focused sun caustics while coated metals retain base roughness.
+          let wCoatPeak = f0CoatC / max(coatR * coatR, 0.01);
+          let wBasePeak = basePeakC / max(rBaseC * rBaseC, 0.01);
+          let coatShareC = clamp(wCoatPeak / max(wCoatPeak + wBasePeak, 1.0e-4), 0.0, 1.0);
           let rEffC = clamp(mix(rBaseC, coatR, coatShareC), 0.002, 1.0);
           cellSpecWord = pack4x8unorm(vec4f(sqrt(f0EffC), sqrt(rEffC)));
         }

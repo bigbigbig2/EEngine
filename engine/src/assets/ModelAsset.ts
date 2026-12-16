@@ -8,10 +8,13 @@ import type {
 } from "./geometry-product/GeometryProductV1.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
 import type { VirtualGeometryGeometryProfile } from "../gpu/GpuRenderWorld.js";
+import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 
 export interface ModelProductAppearance {
   readonly materials: readonly StandardMaterial[];
   readonly profiles: readonly VirtualGeometryGeometryProfile[];
+  /** Optional per-asset offline-baked N=3 SW-OMM tables indexed by geometry asset ordinal. */
+  readonly opacityMicromaps?: readonly (SparseOpacityMicromapN3 | undefined)[];
 }
 import type { WebGeometryPageSpillStoreV1 } from "./geometry-product/WebGeometryPageSpillStoreV1.js";
 import type { GlbCookMaterialDomain } from "../loaders/gltf/streaming/GlbSceneCatalog.js";

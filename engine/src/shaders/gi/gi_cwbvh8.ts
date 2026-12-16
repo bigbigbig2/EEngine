@@ -1819,13 +1819,23 @@ fn gi_cwbvh8_shadow_trace(
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
           var ommState = 1u;
-          let matSlot = sh_instances[ordinal].material_handle;
-          if (matSlot < arrayLength(&sh_optics)) {
-            let ommBase = sh_optics[matSlot].optMeta.y;
-            let ommTriBase = sh_optics[matSlot].optMeta.z;
-            if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&sh_omm_words)) {
-              ommState = sh_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
+          var ommBase = 0xffffffffu;
+          var ommTriBase = 0u;
+          // M1: prefer per-instance OMM table (magic "OMM3") when present so multi-asset MASK material sharing never collides.
+          if (arrayLength(&sh_omm_words) >= 4u && sh_omm_words[0u] == 0x4f4d4d33u) {
+            if (ordinal < sh_omm_words[1u]) {
+              ommBase = sh_omm_words[2u + ordinal * 2u];
+              ommTriBase = sh_omm_words[3u + ordinal * 2u];
             }
+          } else {
+            let matSlot = sh_instances[ordinal].material_handle;
+            if (matSlot < arrayLength(&sh_optics)) {
+              ommBase = sh_optics[matSlot].optMeta.y;
+              ommTriBase = sh_optics[matSlot].optMeta.z;
+            }
+          }
+          if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&sh_omm_words)) {
+            ommState = sh_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
           }
           if (ommState == 0u) {
             continue;
@@ -2302,13 +2312,22 @@ fn sh_trace_shadow_ray(
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
           let origTriIdx = shi_cwbvh8_tri_orig[triIdx] >> 7u;
           var ommState = 1u;
-          let matSlot = shi_instances[ordinal].material_handle;
-          if (matSlot < arrayLength(&shi_optics)) {
-            let ommBase = shi_optics[matSlot].optMeta.y;
-            let ommTriBase = shi_optics[matSlot].optMeta.z;
-            if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
-              ommState = shi_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
+          var ommBase = 0xffffffffu;
+          var ommTriBase = 0u;
+          if (arrayLength(&shi_omm_words) >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {
+            if (ordinal < shi_omm_words[1u]) {
+              ommBase = shi_omm_words[2u + ordinal * 2u];
+              ommTriBase = shi_omm_words[3u + ordinal * 2u];
             }
+          } else {
+            let matSlot = shi_instances[ordinal].material_handle;
+            if (matSlot < arrayLength(&shi_optics)) {
+              ommBase = shi_optics[matSlot].optMeta.y;
+              ommTriBase = shi_optics[matSlot].optMeta.z;
+            }
+          }
+          if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
+            ommState = shi_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
           }
           if (ommState == 0u) {
             continue;
@@ -2756,12 +2775,19 @@ fn rfr_trace_closest_hit(
           let origTri = triOrigWord >> 7u;
           if (curIsAlpha) {
             var ommState = 1u;
-            if (curMatSlot < arrayLength(&shi_optics)) {
-              let ommBase = shi_optics[curMatSlot].optMeta.y;
-              let ommTriBase = shi_optics[curMatSlot].optMeta.z;
-              if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
-                ommState = shi_omm_eval_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
+            var ommBase = 0xffffffffu;
+            var ommTriBase = 0u;
+            if (arrayLength(&shi_omm_words) >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {
+              if (curOrdinal < shi_omm_words[1u]) {
+                ommBase = shi_omm_words[2u + curOrdinal * 2u];
+                ommTriBase = shi_omm_words[3u + curOrdinal * 2u];
               }
+            } else if (curMatSlot < arrayLength(&shi_optics)) {
+              ommBase = shi_optics[curMatSlot].optMeta.y;
+              ommTriBase = shi_optics[curMatSlot].optMeta.z;
+            }
+            if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
+              ommState = shi_omm_eval_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
             }
             if (ommState == 0u) {
               continue;

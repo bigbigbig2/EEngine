@@ -8,6 +8,10 @@ import { StandardMaterial } from "../material/StandardMaterial.js";
 import { TransparencyMode } from "../material/enums.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import {
+  buildSparseOpacityMicromapN3,
+  type SparseOpacityMicromapN3
+} from "../geometry/SparseOpacityMicromap.js";
+import {
   createSourceGeometry,
   type SourceGeometry,
   type SourceNumericArray
@@ -94,6 +98,51 @@ export interface PackedGltfSource {
   readonly boundsMax: Float32Array;
   readonly flags: Uint32Array;
   readonly debugIds: Uint32Array;
+  /** Optional per-instance N=3 SW-OMM baked for MASK glTF primitives with CPU RGBA8 baseColor images. */
+  readonly opacityMicromaps?: readonly (SparseOpacityMicromapN3 | undefined)[];
+}
+
+function tryBuildGltfMaskOmm(
+  source: SourceGeometry,
+  material: StandardMaterial
+): SparseOpacityMicromapN3 | undefined {
+  if (material.transparency_mode !== TransparencyMode.AlphaTested) {
+    return undefined;
+  }
+  const tex = material.texture_albedo;
+  const src = tex?.image as
+    | { readonly width?: number; readonly height?: number; readonly data?: Uint8Array | Uint8ClampedArray }
+    | undefined;
+  if (!src || !src.data || !(src.width && src.height) || src.data.byteLength < src.width * src.height * 4) {
+    return undefined;
+  }
+  const uvAttr = source.attributes.get("uv0") ?? source.attributes.get("uv");
+  if (!uvAttr || uvAttr.componentCount < 2) {
+    return undefined;
+  }
+  const uvs =
+    uvAttr.data instanceof Float32Array
+      ? uvAttr.data
+      : Float32Array.from(uvAttr.data as ArrayLike<number>);
+  const data =
+    src.data instanceof Uint8Array
+      ? src.data
+      : new Uint8Array(src.data.buffer, src.data.byteOffset, src.data.byteLength);
+  const omm = buildSparseOpacityMicromapN3({
+    indices: source.indices,
+    uvs,
+    alphaSource: {
+      width: src.width,
+      height: src.height,
+      data,
+      stride: 4,
+      alphaOffset: 3
+    },
+    alphaCutoff: material.alpha_cutoff ?? 0.5,
+    alphaFactor: material.diffuse_color.a,
+    isAlphaTested: true
+  });
+  return omm.packedWords.length > 0 ? omm : undefined;
 }
 
 export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
@@ -116,6 +165,9 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
   const boundsMax: number[] = [];
   const flags: number[] = [];
   const debugIds: number[] = [];
+  const ommCache = new Map<string, SparseOpacityMicromapN3 | undefined>();
+  const instanceOmms: (SparseOpacityMicromapN3 | undefined)[] = [];
+  let hasAnyOmm = false;
 
   type NormalizedMeshPrimitive = Readonly<{
     source: SourceGeometry;
@@ -224,6 +276,18 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
       boundsMax.push(source.bounds.box[3]!, source.bounds.box[4]!, source.bounds.box[5]!);
       flags.push(instanceFlags);
       debugIds.push(debugIds.length + 1);
+      if (material.transparency_mode === TransparencyMode.AlphaTested) {
+        const ommKey = `${geometryIndex}:${materialIndex}`;
+        let omm = ommCache.get(ommKey);
+        if (!ommCache.has(ommKey)) {
+          omm = tryBuildGltfMaskOmm(source, material);
+          ommCache.set(ommKey, omm);
+        }
+        instanceOmms.push(omm);
+        if (omm !== undefined) hasAnyOmm = true;
+      } else {
+        instanceOmms.push(undefined);
+      }
     }
   }
   if (geometryIndices.length === 0) {
@@ -239,7 +303,8 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     boundsMin: Float32Array.from(boundsMin),
     boundsMax: Float32Array.from(boundsMax),
     flags: Uint32Array.from(flags),
-    debugIds: Uint32Array.from(debugIds)
+    debugIds: Uint32Array.from(debugIds),
+    ...(hasAnyOmm ? { opacityMicromaps: Object.freeze(instanceOmms) } : {})
   });
 }
 

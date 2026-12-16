@@ -98,6 +98,32 @@ export class StandardMaterial extends Material {
   clearcoat_factor = 0;
   clearcoat_roughness_factor = 0;
   clearcoat_normal_scale = 1;
+  /** OpenPBR 1.1 clearcoat tint RGB in [0, 1] (default white = untinted). */
+  coat_tint = new Color(1, 1, 1);
+  /** OpenPBR 1.1 clearcoat IOR in [1.0, 2.5] (default 1.5). */
+  coat_ior_factor = 1.5;
+  /** OpenPBR 1.1 clearcoat TIR inter-reflection darkening weight in [0, 1] (default 0.0 matches glTF KHR_materials_clearcoat & Cycles Principled v2; set > 0 for OpenPBR TIR darkening). */
+  coat_darkening_factor = 0.0;
+  /** OpenPBR 1.1 EON rough diffuse roughness in [0, 1] (0 = Lambert, 1 = full Oren-Nayar). */
+  diffuse_roughness_factor = 0;
+  /** OpenPBR 1.1 conductor F82 grazing edge tint in [0, 1] (default white = standard Schlick). */
+  f82_tint = new Color(1, 1, 1);
+  /** OpenPBR 1.1 / KHR_materials_iridescence thin-film interference weight in [0, 1]. */
+  thin_film_weight = 0;
+  /** Thin-film thickness in nanometers [0, 1200]. */
+  thin_film_thickness_nm = 0;
+  /** Thin-film refractive index in [1.0, 2.5] (default 1.3). */
+  thin_film_ior = 1.3;
+  /** OpenPBR 1.1 / KHR_materials_sheen microfiber fuzz weight in [0, 1]. */
+  fuzz_weight = 0;
+  /** OpenPBR 1.1 / KHR_materials_sheen microfiber roughness in [0, 1]. */
+  fuzz_roughness = 0.5;
+  /** OpenPBR 1.1 / KHR_materials_sheen microfiber tint RGB in [0, 1]. */
+  fuzz_color = new Color(1, 1, 1);
+  /** OpenPBR 1.1 / KHR_materials_anisotropy strength in [0, 1]. */
+  anisotropy_strength = 0;
+  /** OpenPBR 1.1 / KHR_materials_anisotropy tangent rotation in radians [0, 2*pi). */
+  anisotropy_rotation = 0;
   texture_clearcoat: Texture | undefined = undefined;
   texture_clearcoat_roughness: Texture | undefined = undefined;
   texture_clearcoat_normal: Texture | undefined = undefined;
@@ -152,6 +178,12 @@ export class StandardMaterial extends Material {
     const resources = new Set([
       "alpha_method",
       "clearcoat_factor",
+      "coat_ior_factor",
+      "coat_darkening_factor",
+      "diffuse_roughness_factor",
+      "thin_film_weight",
+      "fuzz_weight",
+      "anisotropy_strength",
       "appearance_definition",
       "draw_side",
       "draw_mode",
@@ -384,6 +416,19 @@ export class StandardMaterial extends Material {
       this.is_unlit === other.is_unlit &&
       this.weather_response === other.weather_response &&
       this.emissive_factor.equals(other.emissive_factor) &&
+      this.coat_tint.equals(other.coat_tint) &&
+      this.coat_ior_factor === other.coat_ior_factor &&
+      this.coat_darkening_factor === other.coat_darkening_factor &&
+      this.diffuse_roughness_factor === other.diffuse_roughness_factor &&
+      this.f82_tint.equals(other.f82_tint) &&
+      this.thin_film_weight === other.thin_film_weight &&
+      this.thin_film_thickness_nm === other.thin_film_thickness_nm &&
+      this.thin_film_ior === other.thin_film_ior &&
+      this.fuzz_weight === other.fuzz_weight &&
+      this.fuzz_roughness === other.fuzz_roughness &&
+      this.fuzz_color.equals(other.fuzz_color) &&
+      this.anisotropy_strength === other.anisotropy_strength &&
+      this.anisotropy_rotation === other.anisotropy_rotation &&
       this.translucency_color.equals(other.translucency_color) &&
       this.translucency_weight === other.translucency_weight &&
       this.subsurface_power === other.subsurface_power &&

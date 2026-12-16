@@ -22,6 +22,7 @@ import {
 } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { readInstanceProduct } from "../../.test-dist/assets/InstanceProduct.js";
 import { readImageTextureDirectory } from "../../.test-dist/assets/ImageTextureProduct.js";
+import { unpackMicroNtcTilePayload } from "../../.test-dist/assets/codec/MicroNtcGuidedBc.js";
 
 const directory = resolve(process.argv[2] ?? ".local/validation/asset-release-gpu");
 const { root, rows } = await verifyAssetRelease(directory),
@@ -118,11 +119,19 @@ try {
     const product = readImageTextureDirectory(await read(row.id, 8 * 1024 ** 2));
     for (const item of product.items) {
       const encoded = await read(item.sha256, 4 * 1024 ** 2);
-      if (item.kind === "exact" || item.kind === "bc-page") {
+      if (item.kind === "exact" || item.kind === "bc-page" || item.kind === "ntc-guided-bc") {
         const bytes = item.codec === "zstd" ? zstdDecompressSync(encoded) : encoded;
         assert.equal(bytes.length, item.decodedBytes);
-        if (item.kind === "exact") counts.exactBytes += bytes.length;
-        else counts.imageItems++;
+        if (item.kind === "ntc-guided-bc") {
+          const decodedNtc = unpackMicroNtcTilePayload(bytes);
+          assert.equal(decodedNtc.width, item.width);
+          assert.equal(decodedNtc.height, item.height);
+          counts.imageItems++;
+        } else if (item.kind === "exact") {
+          counts.exactBytes += bytes.length;
+        } else {
+          counts.imageItems++;
+        }
       } else counts.imageItems++;
     }
   }

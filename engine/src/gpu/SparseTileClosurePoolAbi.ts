@@ -333,7 +333,17 @@ fn closure_slab1_coat_roughness(s1: ClosureSlab1Load) -> f32 {
 }
 
 fn closure_slab1_coat_darkening(s1: ClosureSlab1Load) -> f32 {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
+    return 1.0;
+  }
   return unpack4x8unorm(s1.slab1.y).z;
+}
+
+fn closure_slab1_coat_ior(s1: ClosureSlab1Load) -> f32 {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
+    return 1.5;
+  }
+  return 1.0 + unpack4x8unorm(s1.slab1.y).w * 1.5;
 }
 
 fn closure_slab1_coat_normal(s1: ClosureSlab1Load, base_mapped_normal: vec3f) -> vec3f {
@@ -344,6 +354,9 @@ fn closure_slab1_coat_normal(s1: ClosureSlab1Load, base_mapped_normal: vec3f) ->
 }
 
 fn closure_slab1_coat_tint(s1: ClosureSlab1Load) -> vec3f {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
+    return vec3f(1.0);
+  }
   return closure_unpack_rgb565(s1.slab1.w & 0xffffu);
 }
 
@@ -361,11 +374,75 @@ fn closure_slab1_eon_roughness(s1: ClosureSlab1Load) -> f32 {
   return f32((s1.slab1.z >> 16u) & 255u) * (1.0 / 255.0);
 }
 
+fn closure_slab1_thin_film_nm(s1: ClosureSlab1Load) -> f32 {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) == 0u) {
+    return 0.0;
+  }
+  return f32((s1.slab1.w >> 24u) & 255u) * (1200.0 / 255.0);
+}
+
 fn closure_slab2_f82_tint(s2: ClosureSlab2Load) -> vec3f {
   if (!s2.valid) {
     return vec3f(1.0);
   }
   return unpack4x8unorm(s2.slab2.x).rgb;
+}
+
+fn closure_slab2_anisotropy_strength(s2: ClosureSlab2Load) -> f32 {
+  if (!s2.valid) {
+    return 0.0;
+  }
+  return unpack4x8unorm(s2.slab2.x).a;
+}
+
+fn closure_slab2_aniso_tangent(s2: ClosureSlab2Load, fallback: vec3f) -> vec3f {
+  if (!s2.valid) {
+    return fallback;
+  }
+  let t = deferred_unpack_oct8(s2.slab2.y & 0xffffu);
+  let len2 = dot(t, t);
+  return select(fallback, t * inverseSqrt(max(len2, 1.0e-12)), len2 > 1.0e-8);
+}
+
+fn closure_slab2_fuzz_weight(s2: ClosureSlab2Load) -> f32 {
+  if (!s2.valid) {
+    return 0.0;
+  }
+  return f32((s2.slab2.y >> 16u) & 255u) * (1.0 / 255.0);
+}
+
+fn closure_slab2_fuzz_roughness(s2: ClosureSlab2Load) -> f32 {
+  if (!s2.valid) {
+    return 0.5;
+  }
+  return f32((s2.slab2.y >> 24u) & 255u) * (1.0 / 255.0);
+}
+
+fn closure_slab2_fuzz_color(s2: ClosureSlab2Load) -> vec3f {
+  if (!s2.valid) {
+    return vec3f(1.0);
+  }
+  return closure_unpack_rgb565(s2.slab2.z & 0xffffu);
+}
+
+fn closure_slab2_thin_film_weight(s1: ClosureSlab1Load, s2: ClosureSlab2Load) -> f32 {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) == 0u) {
+    return 0.0;
+  }
+  if (!s2.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_TRANSLUCENCY}u) != 0u) {
+    return 1.0;
+  }
+  return f32((s2.slab2.z >> 16u) & 255u) * (1.0 / 255.0);
+}
+
+fn closure_slab2_thin_film_ior(s1: ClosureSlab1Load, s2: ClosureSlab2Load) -> f32 {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) == 0u) {
+    return 1.3;
+  }
+  if (!s2.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_TRANSLUCENCY}u) != 0u) {
+    return 1.3;
+  }
+  return 1.0 + f32((s2.slab2.z >> 24u) & 255u) * (1.5 / 255.0);
 }
 
 fn closure_slab2_translucency_color(s2: ClosureSlab2Load) -> vec3f {
@@ -863,7 +940,7 @@ fn pre_alloc_extended_tiles(
               } else {
                 atomicOr(&wg_m1_hi, 1u << (bit - 32u));
               }
-              let tf_hint = max((rflags >> 6u) & 15u, 1u);
+              let tf_hint = max((rflags >> 6u) & 31u, 1u);
               let want_s2 = ((rflags & 32u) != 0u) && s2_cap != 0u;
               atomicOr(&wg_tflags, tf_hint | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, want_s2));
               if (want_s2) {

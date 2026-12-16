@@ -385,6 +385,7 @@ async function main() {
     ...(args.noCaustics ? { caustics: false } : {}),
     ...(args.maxBounces !== undefined ? { maxBounces: args.maxBounces } : {}),
     ...(args.lobeBounces ? { lobeBounces: args.lobeBounces } : {}),
+    ...(compare.directIbl ? { directIbl: true } : {}),
     seed: args.seed
   };
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `compare-${stamp()}`);

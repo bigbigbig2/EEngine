@@ -71,6 +71,15 @@ export function standardAppearanceParameters(material: StandardMaterial): Readon
     material.translucency_color.g,
     material.translucency_color.b,
   ].forEach((v, i) => p.set(`translucency color ${i}`, v));
+  [material.f82_tint.r, material.f82_tint.g, material.f82_tint.b].forEach((v, i) =>
+    p.set(`f82 tint ${i}`, v),
+  );
+  [material.coat_tint.r, material.coat_tint.g, material.coat_tint.b].forEach((v, i) =>
+    p.set(`coat tint ${i}`, v),
+  );
+  [material.fuzz_color.r, material.fuzz_color.g, material.fuzz_color.b].forEach((v, i) =>
+    p.set(`fuzz color ${i}`, v),
+  );
   for (const [name, value] of [
     ["alpha", material.diffuse_color.a],
     ["metallic", material.metallic_factor],
@@ -82,6 +91,16 @@ export function standardAppearanceParameters(material: StandardMaterial): Readon
     ["specular weight", material.specular_factor],
     ["coat weight", material.clearcoat_factor],
     ["coat roughness", material.clearcoat_roughness_factor],
+    ["coat IOR", material.coat_ior_factor],
+    ["coat darkening", material.coat_darkening_factor],
+    ["diffuse roughness", material.diffuse_roughness_factor],
+    ["thin film weight", material.thin_film_weight],
+    ["thin film thickness nm", material.thin_film_thickness_nm],
+    ["thin film IOR", material.thin_film_ior],
+    ["fuzz weight", material.fuzz_weight],
+    ["fuzz roughness", material.fuzz_roughness],
+    ["anisotropy strength", material.anisotropy_strength],
+    ["anisotropy rotation", material.anisotropy_rotation],
     ["translucency weight", material.translucency_weight],
     ["subsurface power", material.subsurface_power],
     ["subsurface thickness", material.subsurface_thickness],

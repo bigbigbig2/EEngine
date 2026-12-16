@@ -4,6 +4,7 @@ import { snapshotAppearanceTexture } from "../material/AppearanceGraph.js";
 import { AppearanceMaterialDefinition } from "../material/AppearanceMaterialDefinition.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import { Texture } from "../texture/Texture.js";
+import { TextureFilterType } from "../texture/TextureFilterType.js";
 import type { TextureImage } from "../texture/TextureImage.js";
 import { ImageTextureSource } from "./ImageTextureSource.js";
 import type { ImageTextureSemantic } from "./ImageTextureProduct.js";
@@ -95,7 +96,8 @@ export async function prepareMaterialTextureProducts(
   const prepare = async (
     texture: Texture,
     semantic: Exclude<ImageTextureSemantic, "exact-r">,
-    exactAlpha: boolean
+    exactAlpha: boolean,
+    coverageCutoff?: number
   ) => {
     assertLive();
     const existing = texture.image_source;
@@ -114,7 +116,11 @@ export async function prepareMaterialTextureProducts(
     if (!image) {
       throw new Error("Material texture has no image source or cold source");
     }
-    const key = JSON.stringify([semantic, exactAlpha, masks.get(texture) ?? 15]);
+    const normalizedCutoff =
+      exactAlpha && coverageCutoff !== undefined && Number.isFinite(coverageCutoff) && coverageCutoff > 0 && coverageCutoff < 1
+        ? Math.fround(coverageCutoff)
+        : undefined;
+    const key = JSON.stringify([semantic, exactAlpha, masks.get(texture) ?? 15, normalizedCutoff ?? null]);
     const known = preparedTextures.get(texture)?.get(key);
     if (known) {
       return known;
@@ -153,6 +159,7 @@ export async function prepareMaterialTextureProducts(
           height: image.height,
           semantic,
           exactAlpha,
+          ...(normalizedCutoff !== undefined ? { coverageCutoff: normalizedCutoff } : {}),
           channelMask: masks.get(texture),
           addressU: "clamp-to-edge",
           addressV: "clamp-to-edge"
@@ -214,10 +221,24 @@ export async function prepareMaterialTextureProducts(
         if (!texture || !live.has(texture)) {
           continue;
         }
-        const semantic = materialTextureSemantic(property);
+        let semantic = materialTextureSemantic(property);
+        if (
+          semantic === "normal-xy" &&
+          !texture.image_source &&
+          texture.mipmapGenerationFilter === TextureFilterType.Linear
+        ) {
+          // Linear (un-renormalized) tangent-normal mip averaging preserves true Toksvig vector length
+          // L = ||avg(n)|| <= 1 in BC7-RGB (same 16 B/block VRAM & bandwidth as BC5-RG), enabling
+          // physically accurate distance Specular AA on high-frequency normal maps.
+          semantic = "moment-xyz";
+        }
 
         const exact = exactAlphaLeaves.has(texture);
-        const result = await prepare(texture, semantic, exact);
+        const cutoff =
+          exact && material.alpha_method === "threshold"
+            ? material.alpha_cutoff / Math.max(material.diffuse_color.a, 1e-4)
+            : undefined;
+        const result = await prepare(texture, semantic, exact, cutoff);
         changes.push(() => {
           material[property] = result;
         });

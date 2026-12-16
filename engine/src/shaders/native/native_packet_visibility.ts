@@ -71,6 +71,7 @@ export interface NativePacketVisibilityShader {
   readonly vertexEntryPoint: "native_visibility_vertex";
   readonly fragmentEntryPoint: "native_visibility_fragment";
   readonly immediateSize?: number;
+  readonly fragmentConstants?: Readonly<Record<string, GPUPipelineConstantValue>>;
 }
 export function nativePacketVisibilityShader(
   program: NativeMaterialProgram | null,
@@ -217,7 +218,7 @@ struct NativeVisibilityView {
   clip_from_world: mat4x4f,
   view_matrix: mat4x4f,
   camera_position: vec4f,
-  // reserved, reserved, committed coverage phase, temporal enabled
+  // x=bitcast<u32>(mipBias), reserved, committed coverage phase, temporal enabled
   payload: vec4u,
 }
 @group(0) @binding(0) var<storage, read> hw_clusters: array<ViewClusterRef>;
@@ -345,6 +346,7 @@ ${
 }
 @fragment
 fn native_visibility_fragment(fragment: NativeVisibilityVertex${usePrimitiveIndex ? ", @builtin(primitive_index) primitive_index: u32" : ""})${forward?.voidOutput ? "" : ` -> ${forward ? "NativeOitOutput" : "NativeVisibilityOutput"}`} {
+  ${program !== null && program.source.includes("eengine_mip_bias_grad_scale") ? "eengine_mip_bias_grad_scale = exp2(bitcast<f32>(view.payload.x));" : ""}
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
   ${
     needsNormal
@@ -699,8 +701,9 @@ export function nativePacketMrtShader(
   );
   const hasBaseNormal = program.outputs.normalTS !== undefined;
   const hasCoatNormal = isExtendedSparse && program.outputs.coatNormalTS !== undefined;
+  const hasAnisotropy = isExtendedSparse && program.outputs.anisotropyStrength !== undefined;
   const needsTangent =
-    hasBaseNormal || hasCoatNormal || dependencies.has("tangent") || dependencies.has("worldTangent");
+    hasBaseNormal || hasCoatNormal || hasAnisotropy || dependencies.has("tangent") || dependencies.has("worldTangent");
   const fields: string[] = [];
   const vertexInputs: string[] = [];
   const expressions: Record<string, string> = {
@@ -786,7 +789,8 @@ export function nativePacketMrtShader(
       )
     : program.source;
   const source = /* wgsl */ `
-${useImmediateRoute ? "requires immediate_address_space;\n" : ""}${GPU_INSTANCE_RECORD_WGSL}
+${useImmediateRoute ? "requires immediate_address_space;\n" : ""}override MRT_IS_MASKED: bool = false;
+${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${FINAL_PIXEL_DIRECTORY_WGSL}
@@ -939,7 +943,7 @@ fn native_visibility_fragment(
   var normal = vec3f(0.0, 0.0, 1.0);
   var geometric = vec3f(0.0, 0.0, 1.0);
   var unflipped_geometric = vec3f(0.0, 0.0, 1.0);
-  var spec_aa_var = 0.0;
+  var geom_spec_aa_var = 0.0;
   ${needsTangent ? "var basis = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));" : ""}
   {
     let pos_dx = dpdx(fragment.world_position.xyz);
@@ -949,9 +953,13 @@ fn native_visibility_fragment(
     let unflipped = native_safe_normal(fragment.normal.xyz, unflipped_geometric);
     let flip = (fragment.flags & 16u) != 0u && !front_facing;
     normal = select(unflipped, -unflipped, flip);
-    let world_dn_dx = dpdx(normal);
-    let world_dn_dy = dpdy(normal);
-    spec_aa_var = min(0.18, 0.25 * (dot(world_dn_dx, world_dn_dx) + dot(world_dn_dy, world_dn_dy)));
+    let geom_dn_dx = dpdx(normal);
+    let geom_dn_dy = dpdy(normal);
+    // Exact uniform pixel-footprint curvature variance (1/12, Kaplanyan & Hill 2016) with 0.025 rad/px smooth-sphere
+    // deadband: 16-phase Halton TAA already integrates smooth curvature (R >= 40 px) without double-filtering r=0.05 clearcoats.
+    let geom_ex_x = max(length(geom_dn_dx) - 0.025, 0.0);
+    let geom_ex_y = max(length(geom_dn_dy) - 0.025, 0.0);
+    geom_spec_aa_var = min(0.18, 0.08333333 * (geom_ex_x * geom_ex_x + geom_ex_y * geom_ex_y));
     ${
       needsTangent
         ? `let uv0_dx = dpdx(fragment.uv0);
@@ -975,32 +983,81 @@ fn native_visibility_fragment(
   }
   var inputs: NativeMaterialInputs;
   ${inputAssignments}
-  // Card G.4a: Coplanar winner Early-Z identity guard (depthReadOnly: true, 0 UAV, post-dpdx/dpdy).
-  // All hardware derivatives ran in uniform control flow above; textureSampleGrad/Level below stay uniform-safe.
+  // Evaluate pure material graph and mapped normal derivatives in uniform control flow BEFORE the coplanar
+  // winner discard so normal-mapped surfaces receive true screen-space Kaplanyan/Toksvig Specular AA.
   let winner_vis = textureLoad(native_visibility_tex, vec2i(pixel), 0);
   let expected_vis = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, fragment.primitive);
-  if (winner_vis.x != expected_vis.x || winner_vis.y != (expected_vis.y | VIEW_GEOMETRY_KEY_MRT_BIT)) {
+  let is_coplanar_winner = winner_vis.x == expected_vis.x && winner_vis.y == (expected_vis.y | VIEW_GEOMETRY_KEY_MRT_BIT);
+  let values = native_material_evaluate(entry.constant_base, inputs);
+  ${
+    hasBaseNormal
+      ? `let raw_normal_ts = ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")};
+  let normal_ts_valid = ${scalar("normalTSValidity", "1.0")} > 0.5;
+  var mapped_normal = select(normal, native_safe_normal(basis * raw_normal_ts, normal), normal_ts_valid);
+  // Orthogonal normal-map perturbation derivative d(mapped_normal - normal): zero on smooth un-normal-mapped
+  // Uber spheres (preserving exact r=0.05 clearcoats & r=0.14 thin-film under 16-phase Halton TAA), while
+  // applying full 1/12 Kaplanyan + Toksvig Specular AA on flat and curved normal-mapped surfaces.
+  let mapped_delta = mapped_normal - normal;
+  let mapped_dn_dx = dpdx(mapped_delta);
+  let mapped_dn_dy = dpdy(mapped_delta);
+  let raw_nt_len = clamp(length(raw_normal_ts), 0.1, 1.0);
+  let toksvig_var = select(0.0, 0.25 * max(0.0, (1.0 - raw_nt_len) / raw_nt_len - 0.001), normal_ts_valid);
+  let screen_spec_aa_var = geom_spec_aa_var + 0.08333333 * (dot(mapped_dn_dx, mapped_dn_dx) + dot(mapped_dn_dy, mapped_dn_dy));
+  let spec_aa_var = min(0.18, screen_spec_aa_var + toksvig_var);`
+      : `var mapped_normal = normal;
+  let spec_aa_var = geom_spec_aa_var;`
+  }
+  ${
+    isExtendedSparse && hasCoatNormal
+      ? `let coat_normal_eval = select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5);
+  let coat_delta = coat_normal_eval - normal;
+  let coat_dn_dx = dpdx(coat_delta);
+  let coat_dn_dy = dpdy(coat_delta);
+  let coat_spec_aa_var = min(0.18, geom_spec_aa_var + 0.08333333 * (dot(coat_dn_dx, coat_dn_dx) + dot(coat_dn_dy, coat_dn_dy)));`
+      : isExtendedSparse
+        ? `let coat_normal_eval = normal;
+  let coat_spec_aa_var = geom_spec_aa_var;`
+        : ""
+  }
+  // Card G.4a: Coplanar winner Early-Z identity guard (depthReadOnly: true, 0 UAV, post-dpdx/dpdy, pre-closure-pool write).
+  if (!is_coplanar_winner) {
     discard;
   }
-  let values = native_material_evaluate(entry.constant_base, inputs);
   // Step 1a Depth+ID already alpha-tested masked pixels; depthCompare=="equal" preserves hardware Early-Z with zero discard.
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
   let base_diffuse = base * (1.0 - metallic);
   let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.002, 1.0);
-  let raw_roughness_aa = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.002, 1.0);
+  let revert_m1_openpbr = (view.mrt_params.w & 4u) != 0u;
+  let revert_m1_spec_aa = (view.mrt_params.w & 8u) != 0u;
+  let revert_m1_khr_spec = (view.mrt_params.w & 16u) != 0u;
+  // M1 Kaplanyan/Toksvig Specular AA: add normal slope variance in alpha^2 = r^4 space, not linear alpha.
+  let base_alpha = base_roughness * base_roughness;
+  let raw_roughness_aa = select(
+    clamp(sqrt(sqrt(base_alpha * base_alpha + spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(base_alpha + spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
   let eff_occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
   let ior = max(${scalar("ior", "1.5")}, 1.0);
   let f0 = (ior - 1.0) / (ior + 1.0);
-  let eff_specular_f0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  // M1 glTF KHR_materials_specular / OpenPBR 1.1: specular weight & color modulate dielectric F0 only (never metallic conductors).
+  let spec_weight = clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0);
+  let spec_color = max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let dielectric_f0 = min(vec3f(f0 * f0) * spec_color, vec3f(1.0)) * spec_weight;
+  let eff_specular_f0 = select(
+    mix(dielectric_f0, min(base, vec3f(1.0)), metallic),
+    mix(vec3f(f0 * f0), base, metallic) * spec_color * spec_weight,
+    revert_m1_khr_spec
+  );
   let eff_roughness = raw_roughness_aa;
-  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   let receives_shadow = (fragment.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
   let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
-  let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | (${masked ? "4u" : "0u"});
+  let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | select(0u, 4u, MRT_IS_MASKED);
   ${
     !isExtendedSparse && !surfaceWeather && !foliageOptics
       ? `let packed = deferred_pack_mrt_fast(
+    pixel,
     base_diffuse,
     eff_specular_f0,
     eff_roughness,
@@ -1021,11 +1078,16 @@ fn native_visibility_fragment(
     isExtendedSparse
       ? `material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   let base_coat_roughness = clamp(${scalar("coatRoughness", "0.0")}, 0.002, 1.0);
-  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.002, 1.0);
-  // OpenPBR 1.1 / Cycles Principled v2 dual-interface clearcoat (bit-identical to native_surface.ts):
-  let eta_s = mix(ior, ior * (1.0 / 1.5), material.coatFactor);
-  let f0_coat = (eta_s - 1.0) / (eta_s + 1.0);
-  material.specularF0 = mix(vec3f(f0_coat * f0_coat), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let coat_alpha = base_coat_roughness * base_coat_roughness;
+  material.coatRoughness = select(
+    clamp(sqrt(sqrt(coat_alpha * coat_alpha + coat_spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(coat_alpha + coat_spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
+  // glTF KHR_materials_clearcoat & Cycles Principled v2 (closure.h:134-147, 364): clearcoat attenuates the
+  // base closure by (1 - F_coat) * coat_tint while preserving the base dielectric IOR (F0 = ((ior-1)/(ior+1))^2).
+  let coat_ior = select(clamp(${scalar("coatIor", "1.5")}, 1.0, 2.5), 1.5, revert_m1_openpbr);
+  material.specularF0 = eff_specular_f0;
   let rb2_p1 = raw_roughness_aa * raw_roughness_aa;
   let rc2_p1 = material.coatRoughness * material.coatRoughness;
   material.roughness = select(
@@ -1038,7 +1100,31 @@ fn native_visibility_fragment(
   material.translucencyWeight = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0);
   material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
   material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
-  material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};`
+  material.coatNormal = coat_normal_eval;
+  material.diffuseRoughness = select(clamp(${scalar("diffuseRoughness", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.f82Tint = select(clamp(${vector("f82Tint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.coatTint = select(clamp(${vector("coatTint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.coatIor = coat_ior;
+  material.coatDarkening = select(clamp(${scalar("coatDarkening", "1.0")}, 0.0, 1.0), 1.0, revert_m1_openpbr);
+  material.thinFilmWeight = select(clamp(${scalar("thinFilmWeight", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.thinFilmThicknessNm = select(clamp(${scalar("thinFilmThicknessNm", "0.0")}, 0.0, 1200.0), 0.0, revert_m1_openpbr);
+  material.thinFilmIor = select(clamp(${scalar("thinFilmIor", "1.3")}, 1.0, 2.5), 1.3, revert_m1_openpbr);
+  material.fuzzWeight = select(clamp(${scalar("fuzzWeight", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  material.fuzzRoughness = select(clamp(${scalar("fuzzRoughness", "0.5")}, 0.0, 1.0), 0.5, revert_m1_openpbr);
+  material.fuzzColor = select(clamp(${vector("fuzzColor", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0)), vec3f(1.0), revert_m1_openpbr);
+  material.anisotropyStrength = select(clamp(${scalar("anisotropyStrength", "0.0")}, 0.0, 1.0), 0.0, revert_m1_openpbr);
+  ${
+    needsTangent
+      ? `// OpenPBR 1.1 / Cycles Principled v2 (closure.h:246): Rodrigues rotation around mapped_normal
+  // independent of UV handedness (T' = T*cos(theta) + cross(N, T)*sin(theta)).
+  let aniso_t0 = native_safe_normal(basis[0] - mapped_normal * dot(mapped_normal, basis[0]), basis[0]);
+  let aniso_rot_rad = ${scalar("anisotropyRotation", "0.0")} * 6.28318530718;
+  material.anisoTangent = native_safe_normal(
+    aniso_t0 * cos(aniso_rot_rad) + cross(mapped_normal, aniso_t0) * sin(aniso_rot_rad),
+    aniso_t0
+  );`
+      : `material.anisoTangent = vec3f(0.0);`
+  }`
       : `material.roughness = eff_roughness;
   material.specularF0 = eff_specular_f0;
   material.emissive = vec3f(0.0);
@@ -1048,7 +1134,20 @@ fn native_visibility_fragment(
   material.subsurfaceThickness = 0.35;
   material.coatFactor = 0.0;
   material.coatRoughness = 1.0;
-  material.coatNormal = normal;`
+  material.coatNormal = normal;
+  material.diffuseRoughness = 0.0;
+  material.f82Tint = vec3f(1.0);
+  material.coatTint = vec3f(1.0);
+  material.coatIor = 1.5;
+  material.coatDarkening = 1.0;
+  material.thinFilmWeight = 0.0;
+  material.thinFilmThicknessNm = 0.0;
+  material.thinFilmIor = 1.3;
+  material.fuzzWeight = 0.0;
+  material.fuzzRoughness = 0.5;
+  material.fuzzColor = vec3f(1.0);
+  material.anisotropyStrength = 0.0;
+  material.anisoTangent = vec3f(0.0);`
   }
   let position = fragment.world_position.xyz;
   ${
@@ -1109,6 +1208,7 @@ fn native_visibility_fragment(
         }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), view.mrt_params.z == 0u || view.mrt_params.z == 8u);
   let packed = deferred_pack_mrt(
+    pixel,
     material,
     mapped_normal,
     geometric,
@@ -1121,6 +1221,7 @@ fn native_visibility_fragment(
   closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `let packed = deferred_pack_mrt_fast(
+    pixel,
     material.diffuse,
     material.specularF0,
     material.roughness,
@@ -1184,7 +1285,8 @@ fn native_visibility_fragment(
     groups: Object.freeze([group0, group1, group2, group3]),
     vertexEntryPoint: "native_visibility_vertex",
     fragmentEntryPoint: "native_visibility_fragment",
-    ...(useImmediateRoute ? { immediateSize: 16 } : {})
+    ...(useImmediateRoute ? { immediateSize: 16 } : {}),
+    fragmentConstants: Object.freeze({ MRT_IS_MASKED: masked ? 1 : 0 })
   });
 }
 

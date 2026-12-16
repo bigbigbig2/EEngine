@@ -231,6 +231,19 @@ export async function compileAssetRelease({
           blobs.push(sdfBlob);
           meshSdf.push(sdfBlob.id);
         }
+        const packMeta = compiled.packs[packIndex];
+        const opacityMicromaps = [];
+        if (Array.isArray(packMeta?.opacityMicromaps)) {
+          for (const entry of packMeta.opacityMicromaps) {
+            if (!entry || !(entry instanceof Uint8Array || ArrayBuffer.isView(entry)) || entry.byteLength < 16) {
+              opacityMicromaps.push(null);
+            } else {
+              opacityMicromaps.push(
+                await put(Buffer.from(entry.buffer, entry.byteOffset, entry.byteLength), "sw-omm-n3", 0)
+              );
+            }
+          }
+        }
         geometry.push(
           await put(
             Buffer.from(
@@ -239,7 +252,8 @@ export async function compileAssetRelease({
                 productId: pack.header.productId,
                 metadata,
                 pages,
-                ...(pack.meshSdf ? { meshSdf } : {})
+                ...(pack.meshSdf ? { meshSdf } : {}),
+                ...(opacityMicromaps.some((id) => id !== null) ? { opacityMicromaps } : {})
               })
             ),
             "geometry-product",

@@ -287,7 +287,10 @@ async function main() {
   }
 
   // Cycles phase (no browser; Blender factory startup guarantees instant shutter use_motion_blur=False).
-  const baseCyclesOpts = args.reference ? { ...T1_JUDGE, samples: args.samples } : { samples: args.samples };
+  const baseCyclesOpts = {
+    ...(args.reference ? { ...T1_JUDGE, samples: args.samples } : { samples: args.samples }),
+    ...(caseDef.compare?.directIbl ? { directIbl: true } : {})
+  };
   for (const c of caps) {
     if (args.seedCount >= 2) {
       const seedRuns = [];

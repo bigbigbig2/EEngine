@@ -51,6 +51,14 @@ export function compileMaterialUsage(
       if (input.name === "uv2") throw new Error("Geometry product has no UV2 representation");
       if (input.name === "vertexColor") mask |= 32;
     }
+    if (material.anisotropy_strength > 1e-4) {
+      // OpenPBR 1.1 / Cycles Principled Anisotropy rotates around the authored UV tangent frame
+      // even on untextured brushed metals; preserve Tangent (bit 4) and UV0 (bit 8) streams.
+      mask |= 4 | 8;
+      if (!mixedNormalDomains && normalUvSet === -1) {
+        normalUvSet = 0;
+      }
+    }
     const normalRoots = Object.fromEntries(
       ["normalTS", "coatNormalTS"]
         .filter((name) => program.outputs[name] !== undefined)

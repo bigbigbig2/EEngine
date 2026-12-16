@@ -233,6 +233,7 @@ interface PendingFrame {
   readonly prevFrameTag: number;
   encoded: boolean;
   attached: boolean;
+  outRadiance?: GPUTexture;
   command?: GPUCommandContext;
 }
 
@@ -2198,6 +2199,7 @@ export class HybridReflectionsRuntime {
       outRadiance = set.raw;
     }
 
+    pending.outRadiance = outRadiance;
     pending.encoded = true;
     return {
       radiance: outRadiance,
@@ -2353,6 +2355,7 @@ export class HybridReflectionsRuntime {
     const pending = this.requirePending();
     const { set, write, maxAlpha, strength, input } = pending;
     const radiance = set.radiance[write];
+    const resolvedRadiance = pending.outRadiance ?? radiance;
     const workSurface = set.surfaces[write];
     return {
       radiance,
@@ -2369,7 +2372,7 @@ export class HybridReflectionsRuntime {
       currentExposure: input.currentExposure,
       capturedSignal: input.capture?.texture,
       resolved: {
-        radiance,
+        radiance: resolvedRadiance,
         virtualMotion: set.virtualMotion,
         statistics: set.statistics[write],
         workSurface,

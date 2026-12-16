@@ -154,6 +154,10 @@ export class ShadowGeometryWork {
       generation,
       feedbackFrame: job.demandFrameIndex ?? generation,
       previousHzb: null,
+      minInstancePixels:
+        job.minInstancePixels !== undefined && job.minInstancePixels > 0
+          ? Math.max(0.5, job.minInstancePixels * 0.5)
+          : 0.25,
       requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
       excludedFlags: GPU_INSTANCE_FLAGS.Transparent,
       demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW

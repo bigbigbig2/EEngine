@@ -1065,12 +1065,12 @@ fn gi_screen_probe_screen_trace(
       rayDir = normalize(basis * localDir);
 
       // G7 Layer 2 two-stage safe ray origin:
-      // 1) Screen HiZ trace uses tight depth-adaptive bias (0.02..0.045 m) so near corbels/doorframes
-      //    never push ray origins out through adjacent stone blocks.
+      // 1) Screen HiZ trace uses tight depth-adaptive bias (0.010..0.030 m; gi_screen_trace already requires
+      //    deltaPx >= 2 px against self-hit) so low 8 cm curbs/metallic ramp rims stay visible to floor probes.
       // 2) On immediate near-field screen miss (lastClearScreenT == 0), SDF handoff uses 0.072 m
       //    normal bias + 0.015 m ray advance (strictly > 0.06 m fine SDF hit threshold to prevent
       //    t=0 self-intersection while 28% tighter than 0.10 m against thin-corner punching).
-      let screenBias = clamp(0.02 + 0.005 * geom.positionDepth.w, 0.02, 0.045);
+      let screenBias = clamp(0.010 + 0.002 * geom.positionDepth.w, 0.010, 0.030);
       let screenOrigin = geom.positionDepth.xyz + n * screenBias;
       let hit = gi_screen_trace(
         screenOrigin,
@@ -1266,16 +1266,29 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
       );
     } else {
       let cacheP = gi_world_hit_cache_point(hit, item.vector);
-      var rad = gi_world_radiance_ex(cacheP.xyz, hitN, u32(cacheP.w + 0.5));
-      if !rad.ready {
-        rad = gi_world_radiance_lookup(hit.position, hitN);
-      }
-      // M1 2026-12-11 (H27): a hit whose own cell is not ready (new / pending / void) used to drop the ray, and Pass 3B
-      // renormalised the probe over the remaining directions, i.e. filled it with the other directions' mean, biased
-      // bright in concave corners whose near (dark) hits are the unready ones. Read the coplanar 2x2 ready neighbours
-      // of the hit surface instead. prevDims.w bit 128 (revert.gi-hit-neighbor) = old drop.
-      if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
-        rad = gi_world_radiance_bilinear_lookup(cacheP.xyz, hitN);
+      let probeSunSpec = (gi_probe_params.prevDims.w & 512u) == 0u;
+      let viewDir = -item.vector;
+      var rad: GiWorldRadianceResult;
+      if probeSunSpec {
+        rad = gi_world_radiance_probe_ex(cacheP.xyz, hitN, viewDir, 0.32, u32(cacheP.w + 0.5));
+        if !rad.ready {
+          rad = gi_world_radiance_probe_ex(hit.position, hitN, viewDir, 0.32, 0u);
+        }
+        if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+          rad = gi_world_radiance_probe_bilinear_lookup(cacheP.xyz, hitN, viewDir, 0.32);
+        }
+      } else {
+        rad = gi_world_radiance_ex(cacheP.xyz, hitN, u32(cacheP.w + 0.5));
+        if !rad.ready {
+          rad = gi_world_radiance_lookup(hit.position, hitN);
+        }
+        // M1 2026-12-11 (H27): a hit whose own cell is not ready (new / pending / void) used to drop the ray, and Pass 3B
+        // renormalised the probe over the remaining directions, i.e. filled it with the other directions' mean, biased
+        // bright in concave corners whose near (dark) hits are the unready ones. Read the coplanar 2x2 ready neighbours
+        // of the hit surface instead. prevDims.w bit 128 (revert.gi-hit-neighbor) = old drop.
+        if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+          rad = gi_world_radiance_bilinear_lookup(cacheP.xyz, hitN);
+        }
       }
       if rad.ready {
         gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
@@ -1310,6 +1323,7 @@ ${SHARED_STRUCTS_WGSL}
 @group(0) @binding(3) var<uniform> gi_probe_params: GiScreenProbeParams;
 @group(0) @binding(4) var gi_prev_lit_hdr: texture_2d<f32>;
 @group(0) @binding(5) var gi_prev_lit_depth: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
 
 fn gi_lumen_soft_knee(rgb_in: vec3f) -> vec3f {
   var rgb = max(rgb_in, vec3f(0.0));
@@ -1337,10 +1351,24 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
   let dist = clamp(bitcast<f32>(item.flags), 0.0, GI_OCT_DIST_MAX_HIT);
   let curScale = gi_probe_scale_cur(gi_probe_params.exposureScale);
   let useH31Bias = (gi_probe_params.prevDims.w & 256u) != 0u;
+  let probeSunSpec = (gi_probe_params.prevDims.w & 512u) == 0u;
+  let safeSpp = max(gi_probe_params.cfg.y, 1u);
+  let probeIdx = item.rayIndex / safeSpp;
+  var viewDir = item.vector;
+  if probeIdx < arrayLength(&gi_probe_geometry) {
+    let toProbe = gi_probe_geometry[probeIdx].positionDepth.xyz - item.point;
+    let toProbeLen2 = dot(toProbe, toProbe);
+    if toProbeLen2 > 1.0e-8 {
+      viewDir = toProbe * inverseSqrt(toProbeLen2);
+    }
+  }
+
+  let frontFacingHit = dot(item.vector, viewDir) > 0.02;
+  let hitQueryN = select(-item.vector, item.vector, frontFacingHit);
 
   var fallbackPrevLit = vec3f(0.0);
   var hasFallbackPrevLit = false;
-  let hasPrevLit = gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u && gi_probe_params.flags.y != 1u;
+  let hasPrevLit = frontFacingHit && gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u && gi_probe_params.flags.y != 1u;
   if hasPrevLit {
     let prevClip = gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0);
     if prevClip.w > 0.05 {
@@ -1386,10 +1414,14 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
             // (viewIndependent < 0.85), route to SHaRC Surface Cache (view-independent hemispherical
             // bounce albedo = 1.000, zero camera sun-glint leak), keeping PrevLit as dynamic fallback.
             if viewIndependent >= 0.85 {
+              var outRad = radiance;
+              if probeSunSpec {
+                outRad += gi_world_sun_spec_readonly(item.point, item.vector, viewDir, 0.32);
+              }
               if dist > 32.0 {
                 gi_surface_cache_inject_far_hit(item.point, item.vector, radiance);
               }
-              gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(radiance, dist, curScale);
+              gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(outRad, dist, curScale);
               return;
             }
             if viewIndependent >= 0.02 {
@@ -1402,14 +1434,28 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  // Fallback path: off-screen in previous frame, disoccluded, specular-bearing, or cold-start -> Surface Cache.
+  // Fallback path: off-screen in previous frame, disoccluded, back-facing thin wall, specular-bearing, or cold-start -> Surface Cache.
   // item.point is the screen hit (on the surface); snap-back retries are read-only (R4a).
-  var rad = gi_world_radiance(item.point, item.vector);
-  if !rad.ready {
-    rad = gi_world_radiance_lookup(item.point - item.vector * 0.06, item.vector);
-  }
-  if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
-    rad = gi_world_radiance_bilinear_lookup(item.point, item.vector);
+  var rad: GiWorldRadianceResult;
+  if probeSunSpec {
+    rad = gi_world_radiance_probe_ex(item.point, hitQueryN, viewDir, 0.32, 1u);
+    if !rad.ready {
+      rad = gi_world_radiance_probe_ex(item.point + hitQueryN * 0.06, hitQueryN, viewDir, 0.32, 0u);
+    }
+    if !rad.ready {
+      rad = gi_world_radiance_probe_ex(item.point - hitQueryN * 0.06, hitQueryN, viewDir, 0.32, 0u);
+    }
+    if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+      rad = gi_world_radiance_probe_bilinear_lookup(item.point, hitQueryN, viewDir, 0.32);
+    }
+  } else {
+    rad = gi_world_radiance(item.point, item.vector);
+    if !rad.ready {
+      rad = gi_world_radiance_lookup(item.point - item.vector * 0.06, item.vector);
+    }
+    if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
+      rad = gi_world_radiance_bilinear_lookup(item.point, item.vector);
+    }
   }
   if rad.ready {
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(rad.Lo, dist, curScale);
@@ -2537,9 +2583,17 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
     isWideDisocc
       ? stepI === 4
         ? `// Step-4 coplanar probe-space smooth (strict midpoint barriers m=1..3 prevent any corner/thin-wall bleed):
-  // full strength on freshly disoccluded walls (cAge < ${gateAgeF}), gentle 0.35 steady-state floor removes
-  // 80-160 px mottled wall clouds in 4-spp performance mode while remaining 100% White-Furnace exact (= 1.000).
-  let disoccGate = select(1.0, max(saturate((${gateAgeF}.0 - cAge) * (1.0 / ${Math.max(1, gateAgeF - 1)}.0)), 0.35), cHasOwn);`
+  // full strength on freshly disoccluded walls (cAge < ${gateAgeF}); retain the 0.35 steady-state floor only
+  // for low-spp performance mode (spp <= 8), while high-spp quality mode (spp >= 16) passes through once
+  // converged so +-64 px blur never smears localized caustics, contact bounce, or wall-shadow boundaries.
+  let isLowSpp = gi_probe_params.cfg.y <= 8u;
+  if !isLowSpp && cHasOwn && cAge >= ${gateAgeF}.0 {
+    textureStore(gi_out_sh0, center, cRaw0);
+    textureStore(gi_out_sh1, center, cRaw1);
+    return;
+  }
+  let steadyFloor = select(0.0, 0.35, isLowSpp);
+  let disoccGate = select(1.0, max(saturate((${gateAgeF}.0 - cAge) * (1.0 / ${Math.max(1, gateAgeF - 1)}.0)), steadyFloor), cHasOwn);`
         : `// Wide disocclusion scale (step ${stepI}): strict pass-through once probe age reaches ${gateAgeF} frames.
   if cHasOwn && cAge >= ${gateAgeF}.0 {
     textureStore(gi_out_sh0, center, cRaw0);
@@ -2621,11 +2675,19 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
         isWideDisocc
           ? `let axisW = 0.85 * disoccGate;
       let diagW = 0.60 * disoccGate;`
-          : `let axisW = mix(0.50, 0.85, disoccBoost);
+          : stepI === 2
+            ? `let isHighSpp = gi_probe_params.cfg.y >= 16u;
+      let axisW = mix(select(0.50, 0.20, isHighSpp), 0.85, disoccBoost);
+      let diagW = mix(select(0.25, 0.08, isHighSpp), 0.60, disoccBoost);`
+            : `let axisW = mix(0.50, 0.85, disoccBoost);
       let diagW = mix(0.25, 0.60, disoccBoost);`
       }
+      // Symmetric geometry-only sky-visibility edge-stopper (w(i,j) == w(j,i), == 1.0 in White Furnace &
+      // uniform flat walls, == 1.0 during disocclusion): prevents open-sky caustic probes from bleeding
+      // across shadow/overhang visibility boundaries into occluded under-wall or under-sphere shadows.
+      let skyVisW = select(1.0, exp(-abs(sc.x - cSc.x) * 2.5), cHasOwn && cAge >= 4.0 && nAge >= 4.0);
       let spatialW = select(diagW, axisW, dx == 0 || dy == 0);
-      let w = spatialW * geoW * max(sc.y, 0.05) * ageW;
+      let w = spatialW * geoW * skyVisW * max(sc.y, 0.05) * ageW;
       let nLum = dot(max(vec3f(nr.x, ng.x, nb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
       if nLum > maxTapLum {
         maxTapLum = nLum;

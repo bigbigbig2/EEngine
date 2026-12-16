@@ -851,7 +851,12 @@ fn main(
   let basis = sun_build_basis(sun_dir);
   let ray_dir = normalize(sun_dir + basis[0] * disk.x + basis[1] * disk.y);
 
-  let ray_origin = position + sun_face * max(0.012, cam_dist * 0.0012);
+  // Slope-scaled normal offset: 1.5 mm at normal incidence (<= 0.45 px contact-shadow shift on floors)
+  // ramping quadratically to 11 mm at grazing sun angles (NoL -> 0) to clear curved smooth-mesh
+  // chord sag against LOD0 CWBVH-8 triangles without shifting upright contact shadows.
+  let grazing_t = 1.0 - max(dot(sun_face, sun_dir), 0.0);
+  let normal_lift = max(0.0015, cam_dist * 0.00025) + max(0.0095, cam_dist * 0.00095) * (grazing_t * grazing_t);
+  let ray_origin = position + sun_face * normal_lift;
   let tr = sh_trace_shadow_ray(
     ray_origin,
     ray_dir,

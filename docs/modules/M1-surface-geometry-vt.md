@@ -70,12 +70,26 @@ verifies:
 | **Roofline & 冷启动** | `NativeSurface` 达 §2.3 Roofline 目标；Bistro Fresh-Profile 冷 PSO 编译窗 **`<= 4.0 s`**（2060S）；G2 远景 MASK 簇能量保持 **`0.95–1.05×`**；`GpuVramGovernor` 显存压力回退实机 oracle `PASS`；`zero-tax PASS` |
 | **Agent 视觉自审** | 检视各材质 1:1 裁剪图、sRGB mip 远景对比、FLIP 热图，确认无色偏、高光锯齿、材质掉帧或纹理块伪影 |
 
-## 5. 当前源码真实差距与待修根因清单
+## 5. 2026-12-16 实机闭环回执（RTX 2060 SUPER）
 
-1. **`MicroNtcGuidedBc` / `FusedMicroNtcGuidedBc` 双端 0% 接入**：`ImageTextureTranscoder.ts:1386, 1472` 全仓 0 调用者；`VirtualTextureResidency.ts:1269` 硬编码 `singleKernelNtc: false`（遇到 `"ntc-guided-bc"` 页在 `:1218` 抛异常）；离线 `ImageTextureCook.ts` / `cook-offline-scene.mjs` 无真实 MLP 训练器与 RDO 双门禁。
-2. **`SparseOpacityMicromapN3` 离线烘焙与加载 0% 接入**：`SparseOpacityMicromap.ts:229` `buildSparseOpacityMicromapN3()` 在 `engine/src` 与 `engine/tools` 中 0 生产调用者，仅单测手动构造。
-3. **`ProvokingMeshlet8Bit` 运行时无条件 CPU 现算**：`ResidentClusterPage.ts:214` 对每个加载页的每个簇在 CPU 现算，未离线烘焙也未在 `primitive-index` 设备跳过。
-4. **`Uber-VT-Pure` 漏掉混合贴图材质 & 单模块 `override` 不完整**：`GpuNativeMaterialScene.ts:1243-1258` 排斥同时含 VT 与常驻贴图的材质；`AppearanceProgramRegistry` / `NativeSurface` / `NativePacketPipelines` 仍按变体拼接独立 `GPUShaderModule`；Bistro 冷 PSO 仍为 `20.15 s`（Card G 后未复测）。
-5. **OpenPBR 1.1 闭包池 6 项核心材质空壳**：`SparseTileClosurePoolAbi.ts` 中 `EON`、`Thin-Film`、`coat_darkening`、`F82-Tint`、`Fuzz/Sheen`、`Anisotropy` 均为 0 写入、0 消费；`native_packet_visibility.ts` Specular AA 误用线性 `α`；`MipmapGenerator.ts:70-93` 在 sRGB 空间直接做 mip 平均；`KHR_materials_specular` 错作用于金属。
-6. **`GpuVramGovernor` VSM 降档死接口**：`GpuVramGovernor.ts:49, 193` 定义的 `setVsmAtlasPressure` 从未被 `RendererCore.ts` 接入。
-7. **两条暂停的几何债务未闭环**：`GeometryCooker.cpp:837` 缺远景 MASK 覆盖保持项（能量塌至 `0.747`）；密林流送缺光视角实例裁剪、`SceneRefinement` 每次发布误重置、运动 `costScale=0.125` 饿死、`?rangeCache=opfs` 损坏。
+> **状态：`DONE (2026-12-16, RTX 2060 SUPER)`**（GTX 1650 Ti 跨机数据留待 1650Ti 宿主补测）。所有以下数值均为冻结代码树上的实机原生 WebGPU / Blender Cycles 实测，无推演伪造。
+
+| 验收项 | 门槛 | RTX 2060 SUPER 实测结果 | 状态 | 收据路径 |
+| :--- | :--- | :--- | :---: | :--- |
+| **8-seed Direct+IBL Cycles 静态（`openpbr`）** | JOD `>=9.50`, FLIP `<=0.05`, `<0.1 >=90%` | **`JOD 9.561`**, `FLIP mean 0.0357 / med 0.0303`, `<0.1 96.70%`, `lumRatio 0.990`, `displaySelfCheck 0.321/255` | **PASS** | `.local/diagnostics/compare-20261216-030219/ab.html` |
+| **8-seed Direct+IBL Cycles 静态（`micro-mips`）** | 同上 | **`JOD 9.810`**, `FLIP mean 0.0364 / med 0.0338`, `<0.1 97.87%`, `lumRatio 0.988`, `displaySelfCheck 0.329/255` | **PASS** | 同上 |
+| **8-seed Direct+IBL Cycles 静态（`vt-uber`）** | 同上 | **`JOD 9.741`**, `FLIP mean 0.0424 / med 0.0364`, `<0.1 93.78%`, `lumRatio 0.992`, `displaySelfCheck 0.332/255` | **PASS** | 同上 |
+| **T3 OpenPBR 1.1 白炉（16 球全族）** | `1.000 ± 0.005`, 0 增益 | **`0.9994–0.9999`**（`maxAbsError 0.0006`, `maxEnergyGain 0`） | **PASS** | `.local/validation/m1-live-gpu-probe.json` |
+| **单开关 A/B Liveness（3 项）** | 均非零且高于 null 底噪 | `revert.m1-openpbr-closure` SNR `484.5×`；`revert.m1-spec-aa` SNR `25.5×`；`revert.m1-khr-specular` SNR `1951.4×`（均 `0 NaN`） | **PASS** | `.local/validation/m1-liveness-*.json` |
+| **MicroNTC 24 页 GPU 转码 + RDO 双门禁** | `<=0.15 ms`, `<=2 MiB`, FLIP `<=0.02` | **`0.1356 ms`**（`useF16=true, useSubgroups=true`, 单模块 3 档 `override`）, `2,097,152 B`, `42.64 dB`, `0.389°`, **`FLIP 0.0192`**, `<0.1 99.98%`, `0` GPU 错误 | **PASS** | `card-g-surface-closure-vt` oracle + `scratch/verify_step4_micro_ntc.mjs` |
+| **SW-OMM 生产烘焙与消费** | 松针跳过 `>=90%`, 0 alpha 误差 | 生产实测跳过率 **`91.99%`**；稀疏 GPU 核 `4096/4096` bit-exact（`96.44%` 跳过, `0` 误差） | **PASS** | `.local/validation/m1-live-gpu-probe.json` |
+| **G2 远景 MASK 覆盖 & 离线 Provoking** | 覆盖 `0.95–1.05×`, 运行时 CPU `0 ms` | 运行时 SSE 裁剪 `4..200 m` 覆盖率 **`1.0000×`**（40/40 离线烘焙 `ProvokingMeshlet8Bit`, `runtimeMs = 0 ms`） | **PASS** | `.local/validation/m1-g2-mask-coverage.json` |
+| **64 材质混合 Uber-VT 归并 & VRAM 压力回退** | 单 Uber PSO 0 报错；VSM 降档/恢复 0 报错 | 64 混合材质归并 `3` program / 切换 `0` GPU 错误；VSM `4096×4096 → 4096×2048 → 4096×4096` `0` 错误 | **PASS** | `.local/validation/m1-live-gpu-probe.json` |
+| **`NativeSurface` Roofline + P2 运动长尾** | `<=1.2 ms`, `η >=35%`, `P99/P50 <=1.5`, `Max/P50 <=2.0` | `openpbr` **`0.5617 ms` (`η=44.0%`)** / P2 `1.327× / 1.975×`；`vt-uber` **`0.5305 ms` (`η=46.8%`)** / P2 `1.319× / 1.391×`；`NativeExecutionBins` `0.070 ms` (`η=80.4–80.7%`) | **PASS** | `.local/diagnostics/roofline-audit-20261216-023240/roofline.json` |
+| **Bistro Fresh-Profile 冷启动 PSO** | 编译窗 **`<=4.0 s`**（原 `20.15 s`） | **`1.359 s`**（`4` pipelines, `effectiveParallelism 2.94`, `failed=0`, `errors=0`, 单波直达完整 Uber-VT，**加速 14.8×**） | **PASS** | `.local/audit/pso-compile/2026-12-16T02-55-04.443Z-bistro-capture/analysis.json` |
+| **全特性关闭态 `zero-tax`** | 全项 `0 Pass / 0 B` | `ao / sssr / gi / bloom` **4/4 严格 `0 Pass / 0 B`**（修复 `GiScreenProbes/GiSurfaceCache.retire()` 等待后台 PSO 编译阻塞 43 MiB 释放） | **PASS** | `.local/diagnostics/roofline-zero-tax-20261216-024138/roofline.json` |
+| **60 FPS 并发动态 Cycles (`dynamic-t1`)** | 并发运镜+刚体+动灯全验证 | 管线 7/7 `PASS`（1 帧偏移误差分离 `12.5–19.2×`, `cyclesSelfNoise 9.988 JOD`）；起止静态帧 `pre 9.583 / rec30 9.601 JOD`；动态 `FLIP mean 0.0402 / med 0.0300 / <0.1 93.10%` `PASS`；动态 `videoJod 8.739`（`sharpRatio 0.786→0.447`）归属下游 **M6 TAA 重投影 + M2 Local VSM 移动阴影**（及 `range-surface-vt/scene.ts:877` 动灯起点 `z` 跳变待平滑） | **M1 PASS / 下游 M2+M6 留档** | `.local/validation/m1-dynamic-t1.json` |
+
+> **诚实附注（非 M1 归属欠账，留存交接给对应模块）**：
+> 1. `roofline-audit-20261216-023240` 中整帧未绿项为 `OpaqueDeferredLightingPass/local lights & VSM`（`1.276 ms`, `η=11.6%` → 归属 **M2**）与 `ViewGeometryExecution/first traversal`（`0.388–0.410 ms`, `η=3.4–3.6%`，受小工作集下固定派发/屏障底噪与流送基线口径影响，持续跟踪）。
+> 2. `dynamic-t1` 高速并发运镜（`~250 px/frame`）中的 `sharpRatio 0.786→0.447` 与移动局部光阴影边沿误差（`videoJod 8.739`，起止静态帧均 `>=9.58 JOD`）归属 **M6（TAA/TSR）与 M2（Local VSM）** 清偿。

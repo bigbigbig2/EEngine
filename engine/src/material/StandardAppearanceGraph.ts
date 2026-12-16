@@ -159,5 +159,74 @@ export function lowerStandardAppearanceGraph(
     scaleField(material.clearcoat_roughness_factor, channel(leaf("coatRoughness"), 1), "coat roughness"),
   );
   g.output("coatNormalTS", mappedNormal("coatNormal", material.clearcoat_normal_scale));
+  // OpenPBR 1.1 extended closure parameters (zero-cost defaults when inactive).
+  g.output(
+    "diffuseRoughness",
+    g.parameter("diffuse roughness", boundedFactor(material.diffuse_roughness_factor, "diffuse roughness"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "f82Tint",
+    g.combine(
+      ...[material.f82_tint.r, material.f82_tint.g, material.f82_tint.b].map((value, index) =>
+        g.parameter(`f82 tint ${index}`, boundedFactor(value, `f82 tint ${index}`), { low: 0, high: 1 }),
+      ),
+    ),
+  );
+  g.output(
+    "coatTint",
+    g.combine(
+      ...[material.coat_tint.r, material.coat_tint.g, material.coat_tint.b].map((value, index) =>
+        g.parameter(`coat tint ${index}`, boundedFactor(value, `coat tint ${index}`), { low: 0, high: 1 }),
+      ),
+    ),
+  );
+  g.output(
+    "coatIor",
+    g.parameter("coat IOR", Math.min(Math.max(finite(material.coat_ior_factor, "coat IOR"), 1.0), 2.5), { low: 1.0, high: 2.5 }),
+  );
+  g.output(
+    "coatDarkening",
+    g.parameter("coat darkening", boundedFactor(material.coat_darkening_factor, "coat darkening"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "thinFilmWeight",
+    g.parameter("thin film weight", boundedFactor(material.thin_film_weight, "thin film weight"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "thinFilmThicknessNm",
+    g.parameter(
+      "thin film thickness nm",
+      Math.min(Math.max(finite(material.thin_film_thickness_nm, "thin film thickness nm"), 0), 1200),
+      { low: 0, high: 1200 },
+    ),
+  );
+  g.output(
+    "thinFilmIor",
+    g.parameter("thin film IOR", Math.min(Math.max(finite(material.thin_film_ior, "thin film IOR"), 1.0), 2.5), { low: 1.0, high: 2.5 }),
+  );
+  g.output(
+    "fuzzWeight",
+    g.parameter("fuzz weight", boundedFactor(material.fuzz_weight, "fuzz weight"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "fuzzRoughness",
+    g.parameter("fuzz roughness", boundedFactor(material.fuzz_roughness, "fuzz roughness"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "fuzzColor",
+    g.combine(
+      ...[material.fuzz_color.r, material.fuzz_color.g, material.fuzz_color.b].map((value, index) =>
+        g.parameter(`fuzz color ${index}`, boundedFactor(value, `fuzz color ${index}`), { low: 0, high: 1 }),
+      ),
+    ),
+  );
+  g.output(
+    "anisotropyStrength",
+    g.parameter("anisotropy strength", boundedFactor(material.anisotropy_strength, "anisotropy strength"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "anisotropyRotation",
+    g.parameter("anisotropy rotation", finite(material.anisotropy_rotation, "anisotropy rotation")),
+  );
   return g.build();
 }

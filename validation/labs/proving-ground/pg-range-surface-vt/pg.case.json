@@ -1,0 +1,77 @@
+{
+  "id": "pg-range-surface-vt",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M1 surface shading, geometry rasterization, virtual texture & cold-start proving ground: OpenPBR 1.1 12-sphere full-closure matrix, Specular AA + linear sRGB mipmap degradation wall, 64-material mixed >1K/<=1K Uber wall, SW-OMM pine-needle MASK foliage up to 180 m, 16-sphere OpenPBR 1.1 White Furnace rack, and 60 FPS dynamic sweep.",
+  "adapter": "range-surface-vt",
+  "page": "/modules/range-surface-vt/index.html",
+  "query": {
+    "exposure": "fixed",
+    "gi": "0",
+    "ssr": "0",
+    "ao": "0"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 160,
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "openpbr",
+      "micro-mips",
+      "vt-uber"
+    ],
+    "sky": true,
+    "directIbl": true,
+    "lighting": "physical",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 4096
+  },
+  "poses": [
+    {
+      "id": "openpbr",
+      "view": "openpbr",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "micro-mips",
+      "view": "micro-mips",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "vt-uber",
+      "view": "vt-uber",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "foliage",
+      "view": "foliage",
+      "lighting": "physical",
+      "settleFrames": 160
+    },
+    {
+      "id": "furnace",
+      "view": "furnace",
+      "lighting": "furnace",
+      "settleFrames": 32
+    },
+    {
+      "id": "dynamic",
+      "view": "dynamic",
+      "lighting": "physical",
+      "settleFrames": 160
+    }
+  ]
+}

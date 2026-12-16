@@ -28,7 +28,7 @@ struct LocalVsmConstants {
   camera_pos_fov: vec4f,
   viewport_and_lights: vec4u,
   atlas_and_frame: vec4u,
-  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags
+  partition_and_flags: vec4u, // atlasWidth | (atlasHeight << 16), staticSceneVersion, dirtyBudget, flags
 }
 
 struct DirtyPagesRead {
@@ -54,12 +54,17 @@ fn clear_vs(
   let slot_x = f32(work.slot_xy & 0xffffu);
   let slot_y = f32(work.slot_xy >> 16u);
   let stride = f32(LOCAL_VSM_SLOT_STRIDE);
-  let inv_dim = 1.0 / max(f32(constants.partition_and_flags.x), 1.0);
+  let packed_dim = constants.partition_and_flags.x;
+  let atlas_w = f32(packed_dim & 0xffffu);
+  let atlas_h_raw = packed_dim >> 16u;
+  let atlas_h = select(atlas_w, f32(atlas_h_raw), atlas_h_raw != 0u);
+  let inv_dim_x = 1.0 / max(atlas_w, 1.0);
+  let inv_dim_y = 1.0 / max(atlas_h, 1.0);
 
-  let x0 = (slot_x * stride) * inv_dim * 2.0 - 1.0;
-  let x1 = ((slot_x + 1.0) * stride) * inv_dim * 2.0 - 1.0;
-  let y0 = 1.0 - (slot_y * stride) * inv_dim * 2.0;
-  let y1 = 1.0 - ((slot_y + 1.0) * stride) * inv_dim * 2.0;
+  let x0 = (slot_x * stride) * inv_dim_x * 2.0 - 1.0;
+  let x1 = ((slot_x + 1.0) * stride) * inv_dim_x * 2.0 - 1.0;
+  let y0 = 1.0 - (slot_y * stride) * inv_dim_y * 2.0;
+  let y1 = 1.0 - ((slot_y + 1.0) * stride) * inv_dim_y * 2.0;
 
   var pos = vec2f(x0, y0);
   switch vid {
@@ -319,10 +324,10 @@ fn fs(in: RasterOut) {
 `;
   const fillOut = clipDistances
     ? /* wgsl */ `
-  let x_min = (slot_x * stride) * inv_dim * 2.0 - 1.0;
-  let x_max = ((slot_x + 1.0) * stride) * inv_dim * 2.0 - 1.0;
-  let y_max = 1.0 - (slot_y * stride) * inv_dim * 2.0;
-  let y_min = 1.0 - ((slot_y + 1.0) * stride) * inv_dim * 2.0;
+  let x_min = (slot_x * stride) * inv_dim_x * 2.0 - 1.0;
+  let x_max = ((slot_x + 1.0) * stride) * inv_dim_x * 2.0 - 1.0;
+  let y_max = 1.0 - (slot_y * stride) * inv_dim_y * 2.0;
+  let y_min = 1.0 - ((slot_y + 1.0) * stride) * inv_dim_y * 2.0;
   out.position = clip_out;
   out.clip_dist = array<f32, 4>(
     clip_out.x - x_min * clip_out.w,
@@ -421,15 +426,20 @@ fn vs(
   let stride = f32(LOCAL_VSM_SLOT_STRIDE);
   let page_size = f32(LOCAL_VSM_PAGE_SIZE);
   let border = f32(LOCAL_VSM_BORDER);
-  let inv_dim = 1.0 / max(f32(constants.partition_and_flags.x), 1.0);
+  let packed_dim = constants.partition_and_flags.x;
+  let atlas_w = f32(packed_dim & 0xffffu);
+  let atlas_h_raw = packed_dim >> 16u;
+  let atlas_h = select(atlas_w, f32(atlas_h_raw), atlas_h_raw != 0u);
+  let inv_dim_x = 1.0 / max(atlas_w, 1.0);
+  let inv_dim_y = 1.0 / max(atlas_h, 1.0);
 
   // Exact homogeneous projective viewport transform onto the physical page slot (preserves perspective depth).
   let origin_x = slot_x * stride + border;
   let origin_y = slot_y * stride + border;
-  let sx = axis * page_size * inv_dim;
-  let sy = axis * page_size * inv_dim;
-  let ox = 2.0 * (origin_x + (0.5 * axis - px) * page_size) * inv_dim - 1.0;
-  let oy = 1.0 - 2.0 * (origin_y + (0.5 * axis - py) * page_size) * inv_dim;
+  let sx = axis * page_size * inv_dim_x;
+  let sy = axis * page_size * inv_dim_y;
+  let ox = 2.0 * (origin_x + (0.5 * axis - px) * page_size) * inv_dim_x - 1.0;
+  let oy = 1.0 - 2.0 * (origin_y + (0.5 * axis - py) * page_size) * inv_dim_y;
   let clip_out = vec4f(sx * clip.x + ox * clip.w, sy * clip.y + oy * clip.w, clip.z, clip.w);
 
 ${fillOut}
@@ -489,10 +499,10 @@ export function vsmLocalMaskedRasterWgsl(
     ? ""
     : `if (in.position.x < in.slot_bounds_px.x || in.position.x >= in.slot_bounds_px.z || in.position.y < in.slot_bounds_px.y || in.position.y >= in.slot_bounds_px.w) { discard; }\n  `;
   const fillClip = clipDistances
-    ? `let x_min = (slot_x * stride) * inv_dim * 2.0 - 1.0;
-  let x_max = ((slot_x + 1.0) * stride) * inv_dim * 2.0 - 1.0;
-  let y_max = 1.0 - (slot_y * stride) * inv_dim * 2.0;
-  let y_min = 1.0 - ((slot_y + 1.0) * stride) * inv_dim * 2.0;
+    ? `let x_min = (slot_x * stride) * inv_dim_x * 2.0 - 1.0;
+  let x_max = ((slot_x + 1.0) * stride) * inv_dim_x * 2.0 - 1.0;
+  let y_max = 1.0 - (slot_y * stride) * inv_dim_y * 2.0;
+  let y_min = 1.0 - ((slot_y + 1.0) * stride) * inv_dim_y * 2.0;
   out.clip_dist = array<f32, 4>(
     clip_out.x - x_min * clip_out.w,
     x_max * clip_out.w - clip_out.x,
@@ -605,14 +615,19 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
   let stride = f32(LOCAL_VSM_SLOT_STRIDE);
   let page_size = f32(LOCAL_VSM_PAGE_SIZE);
   let border = f32(LOCAL_VSM_BORDER);
-  let inv_dim = 1.0 / max(f32(constants.partition_and_flags.x), 1.0);
+  let packed_dim = constants.partition_and_flags.x;
+  let atlas_w = f32(packed_dim & 0xffffu);
+  let atlas_h_raw = packed_dim >> 16u;
+  let atlas_h = select(atlas_w, f32(atlas_h_raw), atlas_h_raw != 0u);
+  let inv_dim_x = 1.0 / max(atlas_w, 1.0);
+  let inv_dim_y = 1.0 / max(atlas_h, 1.0);
 
   let origin_x = slot_x * stride + border;
   let origin_y = slot_y * stride + border;
-  let sx = axis * page_size * inv_dim;
-  let sy = axis * page_size * inv_dim;
-  let ox = 2.0 * (origin_x + (0.5 * axis - px) * page_size) * inv_dim - 1.0;
-  let oy = 1.0 - 2.0 * (origin_y + (0.5 * axis - py) * page_size) * inv_dim;
+  let sx = axis * page_size * inv_dim_x;
+  let sy = axis * page_size * inv_dim_y;
+  let ox = 2.0 * (origin_x + (0.5 * axis - px) * page_size) * inv_dim_x - 1.0;
+  let oy = 1.0 - 2.0 * (origin_y + (0.5 * axis - py) * page_size) * inv_dim_y;
   let clip_out = vec4f(sx * clip.x + ox * clip.w, sy * clip.y + oy * clip.w, clip.z, clip.w);
 
   out.position = clip_out;

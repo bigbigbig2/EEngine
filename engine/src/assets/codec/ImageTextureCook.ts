@@ -19,6 +19,14 @@ import {
   IMAGE_SUPER_TILE_PAGES,
   IMAGE_TAIL_ORIGINS
 } from "../ImageTexturePages.js";
+import {
+  checkMicroNtcEligibility,
+  encodeMicroNtcTileRdo,
+  verifySuperTileSkirtConsistency,
+  type ImageCookProfile,
+  type MicroNtcRdoDecision,
+  type MicroNtcTilePayload
+} from "./MicroNtcGuidedBc.js";
 
 export interface CanonicalImageMip {
   readonly width: number;
@@ -821,6 +829,307 @@ function canonicalize(
     }
   }
   return { width: input.width, height: input.height, rgba };
+}
+
+export interface PbrMaterialMicroNtcCookRequest {
+  readonly cookProfile: ImageCookProfile;
+  readonly materialExclusive: boolean;
+  readonly hasExactCoveragePlane: boolean;
+  readonly hasHdrEmissive: boolean;
+  readonly quality: "high" | "extreme";
+  readonly toolHash: string;
+  readonly addressU?: ImageTexturePlane["addressU"];
+  readonly addressV?: ImageTexturePlane["addressV"];
+  /** Plane 0: sRGB BaseColor (`color-rgb` or `color-rgba`). */
+  readonly baseColor: readonly CanonicalImageMip[];
+  /** Plane 1: Linear Tangent Normal (`normal-xy` or `data-rg`). */
+  readonly normal: readonly CanonicalImageMip[];
+  /** Plane 2: Linear ORM (`data-rgb` or `data-rgba`). */
+  readonly orm: readonly CanonicalImageMip[];
+  readonly baseColorSemantic?: "color-rgb" | "color-rgba";
+  readonly normalSemantic?: "normal-xy" | "data-rg";
+  readonly ormSemantic?: "data-rgb" | "data-rgba";
+  readonly trainingSteps?: number;
+}
+
+export interface PbrMaterialMicroNtcCookSink extends ImageTextureCookSink {
+  /** Zstd compression for MNTC tile payloads (required for RDO dual-gate size accounting). */
+  compressZstd(raw: Uint8Array): Uint8Array;
+  /** Optional reference 3-plane Zstd BC-page byte size per 144x144 page for RDO ratio check. */
+  estimateBcPageZstdBytes?(mip: number, x: number, y: number): number;
+}
+
+/**
+ * Offline RDO dual-gate 3-plane PBR virtual texture cooker (`TV-MicroNTC + Guided-BC7`):
+ * - Enforces all 5 mandatory guardrails (`cook:dev` fast-path -> `bc-page`, `exact-r` bypass,
+ *   material-exclusive 8-ch 3-plane PBR gate, 8 px cross-tile skirt check, RDO dual-gate).
+ * - When RDO passes, writes ONE shared content-addressed `ntc-guided-bc` blob per `(mip, x, y)`
+ *   referenced by all 3 aligned `ImageTextureDirectory` products (`[baseColor, normal, orm]`).
+ * - Whenever eligibility or RDO fails, falls back cleanly & losslessly to `bc-page` via `cookImageTexture`.
+ */
+export async function cookPbrMaterialMicroNtc(
+  request: PbrMaterialMicroNtcCookRequest,
+  sink: PbrMaterialMicroNtcCookSink
+): Promise<{
+  readonly selectedCodec: "ntc-guided-bc" | "bc-page";
+  readonly reason: string;
+  readonly baseColor: { directory: ImageTextureDirectory; bytes: Uint8Array };
+  readonly normal: { directory: ImageTextureDirectory; bytes: Uint8Array };
+  readonly orm: { directory: ImageTextureDirectory; bytes: Uint8Array };
+  readonly tileDecisions: readonly MicroNtcRdoDecision[];
+}> {
+  const s0 = request.baseColorSemantic ?? "color-rgb";
+  const s1 = request.normalSemantic ?? "normal-xy";
+  const s2 = request.ormSemantic ?? "data-rgb";
+  const fallbackToBc = async (reason: string) => {
+    const common = {
+      quality: request.quality,
+      mode: "virtual" as const,
+      mips: "provided" as const,
+      toolHash: request.toolHash,
+      addressU: request.addressU,
+      addressV: request.addressV
+    };
+    const [baseColor, normal, orm] = await Promise.all([
+      cookImageTexture({ ...common, semantic: s0, inputs: request.baseColor }, sink),
+      cookImageTexture({ ...common, semantic: s1, inputs: request.normal }, sink),
+      cookImageTexture({ ...common, semantic: s2, inputs: request.orm }, sink)
+    ]);
+    return { selectedCodec: "bc-page" as const, reason, baseColor, normal, orm, tileDecisions: [] };
+  };
+
+  const eligibility = checkMicroNtcEligibility({
+    cookProfile: request.cookProfile,
+    semantics: [s0, s1, s2],
+    materialExclusive: request.materialExclusive,
+    hasExactCoveragePlane: request.hasExactCoveragePlane,
+    hasHdrEmissive: request.hasHdrEmissive
+  });
+  if (!eligibility.eligible) {
+    return fallbackToBc(eligibility.reason);
+  }
+
+  const base0 = request.baseColor[0];
+  const base1 = request.normal[0];
+  const base2 = request.orm[0];
+  if (
+    !base0 ||
+    !base1 ||
+    !base2 ||
+    base0.width !== base1.width ||
+    base0.height !== base1.height ||
+    base0.width !== base2.width ||
+    base0.height !== base2.height
+  ) {
+    return fallbackToBc("dimension-mismatch -> bc-page");
+  }
+  const mipCount = imageMipCount(base0.width, base0.height);
+  if (
+    request.baseColor.length !== mipCount ||
+    request.normal.length !== mipCount ||
+    request.orm.length !== mipCount
+  ) {
+    return fallbackToBc("incomplete-mip-chain -> bc-page");
+  }
+
+  const c0 = request.baseColor.map((m) => canonicalize(m, s0, 0, false));
+  const c1 = request.normal.map((m) => canonicalize(m, s1, 0, false));
+  const c2 = request.orm.map((m) => canonicalize(m, s2, 0, false));
+  const const0 = exactConstants(c0);
+  const const1 = exactConstants(c1);
+  const const2 = exactConstants(c2);
+  if (
+    const0.every((c) => c !== null) ||
+    const1.every((c) => c !== null) ||
+    const2.every((c) => c !== null)
+  ) {
+    return fallbackToBc("constant-plane -> bc-page");
+  }
+
+  const addressU = request.addressU ?? "clamp-to-edge";
+  const addressV = request.addressV ?? "clamp-to-edge";
+  const tailFirst = imageTailFirst(base0.width, base0.height);
+  const jobs: Array<{ mip: number; x: number; y: number; tail: boolean }> = [];
+  for (let mip = 0; mip < tailFirst; mip++) {
+    const mw = c0[mip]!.width;
+    const mh = c0[mip]!.height;
+    for (let y = 0; y < mh; y += IMAGE_PAGE_INTERIOR) {
+      for (let x = 0; x < mw; x += IMAGE_PAGE_INTERIOR) {
+        jobs.push({ mip, x, y, tail: false });
+      }
+    }
+  }
+  jobs.push({ mip: tailFirst, x: 0, y: 0, tail: true });
+
+  const tilePayloads = new Map<string, MicroNtcTilePayload>();
+  const decisions: MicroNtcRdoDecision[] = [];
+  const sharedItems: Array<{
+    mip: number;
+    x: number;
+    y: number;
+    codec: "raw" | "zstd";
+    bytes: number;
+    decodedBytes: number;
+    sha256: string;
+    storedPayload: Uint8Array;
+  }> = [];
+
+  const nPx = IMAGE_PAGE_SIZE * IMAGE_PAGE_SIZE;
+  const p0Rgb = new Uint8Array(nPx * 3);
+  const p1NormalXy = new Uint8Array(nPx * 2);
+  const p2OrmRgb = new Uint8Array(nPx * 3);
+
+  for (const job of jobs) {
+    const r0 = extractVirtualRegionRgba(
+      c0, job.mip, job.x, job.y, IMAGE_PAGE_SIZE, IMAGE_PAGE_SIZE,
+      job.tail, tailFirst, addressU, addressV, const0
+    );
+    const r1 = extractVirtualRegionRgba(
+      c1, job.mip, job.x, job.y, IMAGE_PAGE_SIZE, IMAGE_PAGE_SIZE,
+      job.tail, tailFirst, addressU, addressV, const1
+    );
+    const r2 = extractVirtualRegionRgba(
+      c2, job.mip, job.x, job.y, IMAGE_PAGE_SIZE, IMAGE_PAGE_SIZE,
+      job.tail, tailFirst, addressU, addressV, const2
+    );
+    for (let i = 0; i < nPx; i++) {
+      p0Rgb[i * 3] = r0[i * 4]!;
+      p0Rgb[i * 3 + 1] = r0[i * 4 + 1]!;
+      p0Rgb[i * 3 + 2] = r0[i * 4 + 2]!;
+      p1NormalXy[i * 2] = r1[i * 4]!;
+      p1NormalXy[i * 2 + 1] = r1[i * 4 + 1]!;
+      p2OrmRgb[i * 3] = r2[i * 4]!;
+      p2OrmRgb[i * 3 + 1] = r2[i * 4 + 1]!;
+      p2OrmRgb[i * 3 + 2] = r2[i * 4 + 2]!;
+    }
+    const bcBaselineBytes = sink.estimateBcPageZstdBytes?.(job.mip, job.x, job.y) ?? 3 * 16500;
+    const encoded = encodeMicroNtcTileRdo({
+      width: IMAGE_PAGE_SIZE,
+      height: IMAGE_PAGE_SIZE,
+      p0Rgb,
+      p1NormalXy,
+      p2OrmRgb,
+      bcZstdBytes: bcBaselineBytes,
+      compressZstd: sink.compressZstd,
+      steps: request.trainingSteps
+    });
+    let decision = encoded.decision;
+    // Guardrail 4: verify 8 px seam consistency against left neighbor at identical mip.
+    if (!job.tail && job.x >= IMAGE_PAGE_INTERIOR) {
+      const leftTile = tilePayloads.get(`${job.mip}:${job.x - IMAGE_PAGE_INTERIOR}:${job.y}`);
+      if (leftTile) {
+        const skirt = verifySuperTileSkirtConsistency(leftTile, encoded.tile);
+        if (!skirt.passed) {
+          decision = {
+            ...decision,
+            selectedKind: "bc-page",
+            reason: `rdo-skirt-fallback: skirtMaxDelta=${skirt.maxDelta.toFixed(4)}`,
+            skirtMaxDelta: skirt.maxDelta
+          };
+        }
+      }
+    }
+    decisions.push(decision);
+    if (decision.selectedKind !== "ntc-guided-bc") {
+      return fallbackToBc(decision.reason);
+    }
+    tilePayloads.set(`${job.mip}:${job.x}:${job.y}`, encoded.tile);
+    const useZstd = encoded.zstdBytes.byteLength < encoded.rawBytes.byteLength;
+    const storedPayload = useZstd ? encoded.zstdBytes : encoded.rawBytes;
+    const sha256 = await imageTextureHash(storedPayload);
+    sharedItems.push({
+      mip: job.mip,
+      x: job.x,
+      y: job.y,
+      codec: useZstd ? "zstd" : "raw",
+      bytes: storedPayload.byteLength,
+      decodedBytes: encoded.rawBytes.byteLength,
+      sha256,
+      storedPayload
+    });
+  }
+
+  for (const item of sharedItems) {
+    await sink.put(item.sha256, item.storedPayload, "ntc-guided-bc");
+  }
+
+  const buildDirectory = async (
+    semantic: ImageTextureSemantic,
+    inputs: readonly CanonicalImageMip[],
+    constants: readonly (number | null)[]
+  ): Promise<{ directory: ImageTextureDirectory; bytes: Uint8Array }> => {
+    const hashes: string[] = [];
+    for (const mip of inputs) hashes.push(await imageTextureHash(mip.rgba));
+    const sourceRevision = await imageTextureHash(
+      new TextEncoder().encode(JSON.stringify({ width: base0.width, height: base0.height, hashes }))
+    );
+    const recipe = await imageTextureHash(
+      new TextEncoder().encode(
+        JSON.stringify({
+          version: 7,
+          codec: "ntc-guided-bc",
+          semantic,
+          quality: request.quality,
+          toolHash: request.toolHash,
+          sourceRevision
+        })
+      )
+    );
+    const directory: ImageTextureDirectory = {
+      schemaVersion: 6,
+      recipe,
+      sourceRevision,
+      width: base0.width,
+      height: base0.height,
+      mipCount,
+      quality: request.quality,
+      channelMask: semantic === "data-rgb" ? 7 : 15,
+      channelMap: [0, 1, 2, 3],
+      logicalSemantic: semantic,
+      planes: [
+        {
+          semantic,
+          target: imageTarget(semantic),
+          mode: "virtual",
+          mips: "provided",
+          addressU,
+          addressV,
+          alphaScales: [],
+          constants
+        }
+      ],
+      items: sharedItems.map((it, idx) => ({
+        id: idx,
+        plane: 0,
+        mip: it.mip,
+        x: it.x,
+        y: it.y,
+        width: IMAGE_PAGE_SIZE,
+        height: IMAGE_PAGE_SIZE,
+        kind: "ntc-guided-bc" as const,
+        codec: it.codec,
+        bytes: it.bytes,
+        decodedBytes: it.decodedBytes,
+        sha256: it.sha256
+      }))
+    };
+    return { directory, bytes: writeImageTextureDirectory(directory) };
+  };
+
+  const [baseColor, normal, orm] = await Promise.all([
+    buildDirectory(s0, c0, const0),
+    buildDirectory(s1, c1, const1),
+    buildDirectory(s2, c2, const2)
+  ]);
+
+  return {
+    selectedCodec: "ntc-guided-bc",
+    reason: "rdo-dual-gate-pass",
+    baseColor,
+    normal,
+    orm,
+    tileDecisions: decisions
+  };
 }
 
 function exactConstants(inputs: readonly CanonicalImageMip[]): (number | null)[] {

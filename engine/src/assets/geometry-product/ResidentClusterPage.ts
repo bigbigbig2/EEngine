@@ -16,8 +16,10 @@ import {
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import {
   generateProvokingMeshlet8Bit,
+  inspectOfflineProvokingMeshlet8Bit,
   provokingMeshletExtraWords,
   writeProvokingMeshletTables,
+  type OfflineProvokingMeshletSlice,
   type ProvokingMeshlet8Bit
 } from "../../geometry/ProvokingMeshlet8Bit.js";
 import {
@@ -45,6 +47,13 @@ function residentSoAPositions(xyz: Float32Array, count: number): Float32Array {
   return soa;
 }
 
+export interface ResidentClusterPageProvokingStats {
+  readonly offlineClusters: number;
+  readonly runtimeClusters: number;
+  readonly skippedClusters: number;
+  readonly runtimeMs: number;
+}
+
 export interface ResidentClusterPage {
   /** Address-independent HotRasterCluster rows (32 B / 8 words each). */
   readonly rasterRows: Uint32Array<ArrayBuffer>;
@@ -59,6 +68,8 @@ export interface ResidentClusterPage {
   /** Repacked byte length inside repackedBytes for each page-local group (for GiSceneQuery). */
   readonly repackedGroupBytes: Uint32Array<ArrayBuffer>;
   readonly groupFirstCluster: Uint32Array<ArrayBuffer>;
+  /** M1 telemetry: offline vs runtime ProvokingMeshlet8Bit counts and CPU time (0 ms for offline V5). */
+  readonly provokingStats: ResidentClusterPageProvokingStats;
 }
 
 /** Deterministic pre-IO tight upper bound on repacked AoS payload bytes for activation-cut reservation. */
@@ -149,7 +160,8 @@ export function residentClusterPageByteBound(
 export async function prepareResidentClusterPage(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
-  bytes: ArrayBuffer
+  bytes: ArrayBuffer,
+  options?: { readonly skipProvoking?: boolean }
 ): Promise<ResidentClusterPage> {
   const control = geometryControlIndex(descriptor);
   const directory = new DataView(
@@ -182,6 +194,12 @@ export async function prepareResidentClusterPage(
   const repackedGroupOffsets = new Uint32Array(groups);
   const repackedGroupBytes = new Uint32Array(groups);
   const provokingByCluster: Array<ProvokingMeshlet8Bit | undefined> = [];
+  const offlineProvokingByCluster: Array<OfflineProvokingMeshletSlice | undefined> = [];
+  const skipProvoking = options?.skipProvoking === true;
+  let offlineClusters = 0;
+  let runtimeClusters = 0;
+  let skippedClusters = 0;
+  let runtimeProvokingMs = 0;
   let totalRepackedBytes = 0;
   for (let localGroup = 0; localGroup < groups; localGroup++) {
     const group = first + localGroup;
@@ -203,20 +221,42 @@ export async function prepareResidentClusterPage(
       const triBytes = cluster.triangleCount * 4;
       const srcTriBase = offset + cluster.triangleByteOffset;
       let provoking: ProvokingMeshlet8Bit | undefined;
-      if (
+      let offlineProvoking: OfflineProvokingMeshletSlice | undefined;
+      if (skipProvoking) {
+        skippedClusters++;
+      } else if (
         cluster.vertexCount >= 1 &&
         cluster.vertexCount <= 128 &&
         cluster.triangleCount >= 1 &&
-        cluster.triangleCount <= 128 &&
-        srcTriBase + cluster.triangleCount * 3 <= bytes.byteLength
+        cluster.triangleCount <= 128
       ) {
-        const triSlice = new Uint8Array(bytes, srcTriBase, cluster.triangleCount * 3);
-        provoking = generateProvokingMeshlet8Bit(triSlice, cluster.triangleCount, cluster.vertexCount);
+        const hasOfflineFlag = (cluster.flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit) !== 0;
+        if (hasOfflineFlag) {
+          offlineProvoking = inspectOfflineProvokingMeshlet8Bit(
+            page,
+            srcTriBase,
+            cluster.triangleCount,
+            cluster.vertexCount,
+            Math.min(bytes.byteLength, offset + header.vertexDataOffset)
+          );
+        }
+        if (offlineProvoking !== undefined) {
+          offlineClusters++;
+        } else if (srcTriBase + cluster.triangleCount * 3 <= bytes.byteLength) {
+          const t0 = performance.now();
+          const triSlice = new Uint8Array(bytes, srcTriBase, cluster.triangleCount * 3);
+          provoking = generateProvokingMeshlet8Bit(triSlice, cluster.triangleCount, cluster.vertexCount);
+          runtimeProvokingMs += performance.now() - t0;
+          runtimeClusters++;
+        }
       }
       provokingByCluster.push(provoking);
-      const provokingBytes = provoking
-        ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
-        : 0;
+      offlineProvokingByCluster.push(offlineProvoking);
+      const provokingBytes = offlineProvoking
+        ? offlineProvoking.tablesByteLength
+        : provoking
+          ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
+          : 0;
       groupCursor += posBytes + attrBytes + triBytes + provokingBytes;
     }
     const alignedGroupBytes = Math.ceil(groupCursor / 16) * 16;
@@ -234,6 +274,31 @@ export async function prepareResidentClusterPage(
   const cullView = new DataView(cullRows.buffer);
   const coldRows = new Uint32Array(count * COLD_CLUSTER_META_WORDS);
   let cursor = 0;
+
+  // Precompute per-cluster triangle prefix within each asset (for multi-cluster VSM SW-OMM indexing in ColdClusterMeta.reserved).
+  const assetTriCursor = new Map<number, number>();
+  const clusterFirstTri = new Uint32Array(count);
+  {
+    let cIdx = 0;
+    for (let localGroup = 0; localGroup < groups; localGroup++) {
+      const group = first + localGroup;
+      const groupAt = control.groups + group * 80;
+      const assetId = control.view.getUint32(groupAt + 4, true);
+      const lodLevel = control.view.getUint32(groupAt + 20, true);
+      const clusterBegin = control.view.getUint32(groupAt + 8, true);
+      const mCount = control.view.getUint32(groupAt + 12, true);
+      for (let local = 0; local < mCount; local++, cIdx++) {
+        const tCnt = control.view.getUint32(control.clusters + (clusterBegin + local) * 16 + 4, true) & 65535;
+        if (lodLevel === 0) {
+          const prev = assetTriCursor.get(assetId) ?? 0;
+          clusterFirstTri[cIdx] = prev;
+          assetTriCursor.set(assetId, prev + tCnt);
+        } else {
+          clusterFirstTri[cIdx] = 0;
+        }
+      }
+    }
+  }
 
   // Pass 2: Repack vertices + indices into aligned AoS streams and populate 3-stream cluster rows.
   for (let localGroup = 0; localGroup < groups; localGroup++) {
@@ -269,9 +334,13 @@ export async function prepareResidentClusterPage(
       const srcTriangleBase = srcGroupOffset + cluster.triangleByteOffset;
 
       const provoking = provokingByCluster[cursor];
-      const provokingBytes = provoking
-        ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
-        : 0;
+      const offlineProvoking = offlineProvokingByCluster[cursor];
+      const hasProvoking = offlineProvoking !== undefined || provoking !== undefined;
+      const provokingBytes = offlineProvoking
+        ? offlineProvoking.tablesByteLength
+        : provoking
+          ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
+          : 0;
       const posRel = relCursor;
       const posAbs = dstGroupOffset + posRel;
       const posBytes = n * (wide ? 12 : 8);
@@ -353,21 +422,43 @@ export async function prepareResidentClusterPage(
         }
       }
 
-      // Repack 3 B/tri -> aligned 4 B/tri (v0 | v1<<8 | v2<<16) using CCW-rotated provoking vertices when available,
-      // followed directly by packed 8-bit secondary slots + slot8->orig_v reorder table (Card G.4d).
+      // Repack 3 B/tri -> aligned 4 B/tri (v0 | v1<<8 | v2<<16 | rot<<24) using CCW-rotated provoking vertices
+      // (zero-CPU memcpy when offline-baked in GeometryCooker.cpp, Card G.4d / M1), followed directly by
+      // packed 8-bit secondary slots + slot8->orig_v reorder table.
       const original =
         srcTriangleBase + tCount * 3 <= bytes.byteLength
           ? new Uint8Array(bytes, srcTriangleBase, tCount * 3)
           : undefined;
-      const triSource = provoking ? provoking.rotatedTriangles : original;
-      for (let t = 0; t < tCount; t++) {
-        const i0 = triSource ? triSource[t * 3]! : 0;
-        const i1 = triSource ? triSource[t * 3 + 1]! : 0;
-        const i2 = triSource ? triSource[t * 3 + 2]! : 0;
-        repackedView.setUint32(triAbs + t * 4, (i0 | (i1 << 8) | (i2 << 16)) >>> 0, true);
-      }
-      if (provoking) {
-        writeProvokingMeshletTables(repackedView, triAbs + triBytes, provoking);
+      if (offlineProvoking !== undefined) {
+        const rotSrc = pageU8;
+        const triOff = offlineProvoking.rotTriByteOffset;
+        const rotOff = offlineProvoking.rotCodesByteOffset;
+        for (let t = 0; t < tCount; t++) {
+          const i0 = rotSrc[triOff + t * 3]!;
+          const i1 = rotSrc[triOff + t * 3 + 1]!;
+          const i2 = rotSrc[triOff + t * 3 + 2]!;
+          const rot = (rotSrc[rotOff + (t >>> 2)]! >>> ((t & 3) * 2)) & 3;
+          repackedView.setUint32(triAbs + t * 4, (i0 | (i1 << 8) | (i2 << 16) | (rot << 24)) >>> 0, true);
+        }
+        repackedU8.set(
+          pageU8.subarray(
+            offlineProvoking.tablesByteOffset,
+            offlineProvoking.tablesByteOffset + offlineProvoking.tablesByteLength
+          ),
+          triAbs + triBytes
+        );
+      } else {
+        const triSource = provoking ? provoking.rotatedTriangles : original;
+        for (let t = 0; t < tCount; t++) {
+          const i0 = triSource ? triSource[t * 3]! : 0;
+          const i1 = triSource ? triSource[t * 3 + 1]! : 0;
+          const i2 = triSource ? triSource[t * 3 + 2]! : 0;
+          const rot = provoking ? (provoking.rotations[t]! & 3) : 0;
+          repackedView.setUint32(triAbs + t * 4, (i0 | (i1 << 8) | (i2 << 16) | (rot << 24)) >>> 0, true);
+        }
+        if (provoking) {
+          writeProvokingMeshletTables(repackedView, triAbs + triBytes, provoking);
+        }
       }
 
       // Stream 1: HotRasterCluster (32 B = 8 words; payload word offset & bank patched on upload).
@@ -382,7 +473,7 @@ export async function prepareResidentClusterPage(
         strideCode,
         0,
         wide,
-        provoking !== undefined
+        hasProvoking
       );
       for (let axis = 0; axis < 3; axis++) {
         rasterView.setInt32((rAt + 4 + axis) * 4, cluster.positionOrigin[axis]!, true);
@@ -407,11 +498,11 @@ export async function prepareResidentClusterPage(
           : 0;
       cullRows[cAt + 7] = cluster.refineGroupId >>> 0;
 
-      // Stream 3: ColdClusterMeta (16 B = 4 words).
+      // Stream 3: ColdClusterMeta (16 B = 4 words). Word 2 stores asset-relative LOD0 triangle start for multi-cluster VSM SW-OMM.
       const mAt = cursor * COLD_CLUSTER_META_WORDS;
       coldRows[mAt] = 0; // generation patched on heap allocate
       coldRows[mAt + 1] = (clusterBegin + local) >>> 0;
-      coldRows[mAt + 2] = 0;
+      coldRows[mAt + 2] = clusterFirstTri[cursor]! >>> 0;
       coldRows[mAt + 3] = ((cluster.materialId & 0xffff) << 16) >>> 0; // low 16 bits product patched on allocate
     }
   }
@@ -423,6 +514,12 @@ export async function prepareResidentClusterPage(
     repackedBytes,
     repackedGroupOffsets,
     repackedGroupBytes,
-    groupFirstCluster
+    groupFirstCluster,
+    provokingStats: Object.freeze({
+      offlineClusters,
+      runtimeClusters,
+      skippedClusters,
+      runtimeMs: runtimeProvokingMs
+    })
   });
 }

@@ -1,5 +1,5 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
-import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
+import { CLOSURE_PIXEL_FLAG_SLAB2, SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import {
   REFL_HIT_KIND,
@@ -138,10 +138,14 @@ struct SssrCandidate {
 fn sssr_blue_noise(pixel: vec2u, phase: u32) -> vec2f {
   let p = pixel & vec2u(127u);
   let index = (p.x + p.y * 128u) * 8u;
-  let rotation = f32(phase & 255u) * 1.61803398875;
+  // 2D Roberts R2 low-discrepancy sequence (plastic constant phi2 = 1.3247179572) shifted by
+  // per-pixel spatial blue noise (Cranley-Patterson rotation). Adding a 1D scalar to both
+  // coordinates locks (u1, u2) onto a 1D diagonal line u2 - u1 = const and starves 2D GGX VNDF.
+  let t = f32(phase & 255u);
+  let shift = vec2f(0.7548776662, 0.5698402910) * t;
   let a = (f32(noise_tables[0] ^ noise_tables[65536u + index]) + 0.5) * (1.0 / 256.0);
   let b = (f32(noise_tables[1] ^ noise_tables[65537u + index]) + 0.5) * (1.0 / 256.0);
-  return fract(vec2f(a, b) + rotation);
+  return fract(vec2f(a, b) + shift);
 }
 
 fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
@@ -303,7 +307,9 @@ fn main(
       }
     }
 
-    let force_full_trace = m4_refl && (chosen.alpha < 0.0144 || !hzb_flat);
+    // Full half-res trace across the entire CWBVH-8 glossy metal band (r < 0.30 -> alpha < 0.09)
+    // eliminates 1/8-res checkerboard holes and double-blur smearing on curved metallic & brushed-aniso reflectors.
+    let force_full_trace = m4_refl && (chosen.alpha < 0.09 || !hzb_flat);
     traced = chosen.eligible && (want_trace_slot || force_full_trace);
     if (chosen.eligible) {
       let uv = sssr_uv(vec2i(chosen_pixel));
@@ -422,7 +428,24 @@ fn main(
     if (traced) {
       let view_normal = sssr_normalize((frame.view * vec4f(chosen.normal, 0.0)).xyz);
       let rnd = sssr_blue_noise(work_xy, frame.state.x);
-      let reflected_view = sssr_reflection(sssr_normalize(view_origin), view_normal, chosen.alpha, rnd);
+      var reflected_view: vec3f;
+      var used_aniso = false;
+      if (chosen.lobe == 0u && closure_pool_active() && deferred_closure_pool[1u].z != 0u) {
+        let s1_a = closure_pool_load_slab1(chosen_pixel);
+        if (s1_a.valid && (s1_a.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
+          let s2_a = closure_pool_load_slab2(s1_a);
+          let aniso_s = closure_slab2_anisotropy_strength(s2_a);
+          if (aniso_s > 1.0e-3) {
+            let t_world = closure_slab2_aniso_tangent(s2_a, vec3f(0.0));
+            let view_t = sssr_normalize((frame.view * vec4f(t_world, 0.0)).xyz);
+            reflected_view = sssr_reflection_aniso(sssr_normalize(view_origin), view_normal, view_t, chosen.alpha, aniso_s, rnd);
+            used_aniso = true;
+          }
+        }
+      }
+      if (!used_aniso) {
+        reflected_view = sssr_reflection(sssr_normalize(view_origin), view_normal, chosen.alpha, rnd);
+      }
       let world_dir = sssr_normalize((frame.inv_view * vec4f(reflected_view, 0.0)).xyz);
       let bin = refl_64_bin_key(world_dir, view_depth, chosen.alpha);
       atomicAdd(&wg_bin_hist[bin], 1u);
@@ -839,8 +862,22 @@ fn main(
   let conf_u8 = u32(round(clamp(confidence, 0.0, 1.0) * 255.0)) & 0xffu;
   let dist_f16 = pack2x16float(vec2f(max(distance, 0.0), 0.0)) & 0xffffu;
 
-  // Outcome A: strong on-screen Hi-Z hit -> direct to Refl/ShadeHits (0 world trace, 0 want_hiz_glint!)
-  if (confidence >= 0.85) {
+  let world_flags = u32(frame.physical.w + 0.5);
+  let has_sdf = (world_flags & 1u) != 0u;
+  let has_cwbvh8 = (world_flags & 2u) != 0u;
+
+  // Outcome A: strong on-screen Hi-Z hit -> direct to Refl/ShadeHits (0 world trace).
+  // Exception: when a glossy reflector (r <= 0.30) hits another glossy metallic conductor (F0 > 0.25, r < 0.45),
+  // prev_lit stores the camera-view specular lobe rather than the reflection-view lobe (missing local/sun
+  // grazing specular inter-reflections); route only those glossy-on-glossy hits to CWBVH-8 exact HitLight.
+  var glossy_metal_relight = false;
+  if (confidence >= 0.85 && has_cwbvh8 && chosen_alpha < 0.09) {
+    let hit_rt1 = textureLoad(gbuf_rt1, vec2i(hit_px), 0);
+    let hit_f0_sqrt = max(hit_rt1.r, max(hit_rt1.g, hit_rt1.b));
+    let hit_r = deferred_decode_roughness(hit_rt1.a);
+    glossy_metal_relight = hit_f0_sqrt > 0.5 && hit_r < 0.45;
+  }
+  if (confidence >= 0.85 && !glossy_metal_relight) {
     ray_queue_buf[out_off] = (hit_px.x & 0xffffu) | ((hit_px.y & 0xffffu) << 16u);
     ray_queue_buf[out_off + 1u] = REFL_HIT_SCREEN | (conf_u8 << 8u) | (dist_f16 << 16u);
     return;
@@ -848,9 +885,6 @@ fn main(
 
   // Outcome B: projective frustum-convexity sky check ONLY when no 3D world tracer is leased;
   // when CWBVH-8 or World SDF is active, off-screen ceilings/balconies above camera-visible windows must be 3D-traced!
-  let world_flags = u32(frame.physical.w + 0.5);
-  let has_sdf = (world_flags & 1u) != 0u;
-  let has_cwbvh8 = (world_flags & 2u) != 0u;
   if (!has_cwbvh8 && !has_sdf && confidence <= 0.0 && hit.endpoint_valid != 0u && distance >= 32.0 && world_dir.y > 0.01) {
     let far_uv = hit.position.xy;
     if (all(far_uv > vec2f(0.01)) && all(far_uv < vec2f(0.99))) {
@@ -868,11 +902,11 @@ fn main(
     }
   }
 
-  // Outcome C: dispatch to tiered world trace (front = CWBVH-8 sharp/satin r <= 0.27, back = World SDF mid-rough),
-  // using 0.0729 so UNORM8-quantized r = 0.25 (alpha = 0.06349) stays on exact CWBVH-8 instead of coarse SDF.
+  // Outcome C: dispatch to tiered world trace (front = CWBVH-8 sharp/satin r <= 0.30, back = World SDF mid-rough),
+  // keeping glossy satin metals (e.g. Copper r = 0.28, alpha = 0.0784) on exact CWBVH-8 instead of coarse SDF.
   let cap = frame.capacity.w;
   var queued_world = false;
-  if (has_cwbvh8 && chosen_alpha < 0.0729) {
+  if (has_cwbvh8 && chosen_alpha < 0.09) {
     let slot = atomicAdd(&counts[1], 1u);
     if (slot < cap) {
       ray_queue_buf[refl_world_miss_offset(slot)] = ray_idx;
@@ -1006,7 +1040,8 @@ fn main(
     }
   }
 
-  let bias = clamp(0.012 + abs(view_origin.z) * 0.0025, 0.012, 0.08);
+  // Exact LOD0 CWBVH-8 triangle origin bias (2 mm + 0.0004*z -> 4.3 mm at 6 m, < 1 px parallax shift vs old 2.7 cm).
+  let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
   let ray_origin = world_origin + surf_n * bias;
   let ray_mask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
   let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, false, lane);
@@ -1834,7 +1869,7 @@ fn main(
     }
     let hit_bias = select(
       clamp(0.085 + abs(view_origin.z) * 0.008, 0.095, 0.16),
-      clamp(0.012 + abs(view_origin.z) * 0.0025, 0.012, 0.08),
+      clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025),
       hit_kind == REFL_HIT_CWBVH8
     );
     let hit_origin = select(
@@ -1882,20 +1917,50 @@ fn main(
         let e_coat_fresnel = (0.04 + 0.96 * e_coat_g) * e_coat_w;
 
         var e_ind_d = vec3f(0.0);
+        var e_sun_vis = 0.0;
         ${
           hasSurfaceCache
             ? `if (!disable_ind) {
           let ind_q = gi_world_indirect_radiance_readonly(hit_world, e_normal, true, !is_dyn);
           if (ind_q.ready) {
             e_ind_d = max(ind_q.diffuse, vec3f(0.0));
+          } else {
+            // Curved small spheres (e.g. 0.44 m back/side faces) may lack a ready cell on e_normal's
+            // axis while their upward (+Y) voxel cell is ready; read-only fallback prevents black blotches.
+            let ind_up = gi_world_indirect_radiance_readonly(hit_world, vec3f(0.0, 1.0, 0.0), true, false);
+            if (ind_up.ready) {
+              e_ind_d = max(ind_up.diffuse, vec3f(0.0));
+            }
+          }
+          if (e_r < 0.65 && max(e_f_env.r, max(e_f_env.g, e_f_env.b)) > 0.12) {
+            // Query surface-axis, upward (+Y = axis 2), and sun-facing axis sun visibility so curved
+            // outdoor spheres still reflect sky along upward e_refl while closed indoor rooms stay 0% leak.
+            e_sun_vis = max(
+              gi_surface_cache_sample_sun_visibility_readonly(hit_world, gi_surface_cache_axis(e_normal)),
+              max(
+                gi_surface_cache_sample_sun_visibility_readonly(hit_world, 2u),
+                gi_surface_cache_sample_sun_visibility_readonly(hit_world, gi_surface_cache_axis(gi_surface_cache_world.sunDirection.xyz))
+              )
+            );
           }
         }`
             : ""
         }
+        // Directional sky specular bounce on sunlit outdoor glossy/metallic CWBVH-8 hits:
+        // gated strictly on e_sun_vis so closed indoor rooms have 0% sky leak, and exact identity in White Furnace.
+        var e_spec_ind = e_ind_d;
+        if (e_sun_vis > 0.01 && textureDimensions(env_specular_atlas, 0).x > 1u) {
+          let e_refl = reflect(-e_view_dir, e_normal);
+          let e_sky_w = e_sun_vis * smoothstep(-0.08, 0.12, e_refl.y) * smoothstep(0.65, 0.15, e_r);
+          if (e_sky_w > 0.005) {
+            let e_env_spec = max(sample_native_environment_atlas(env_specular_atlas, linear_sampler, e_refl, e_r), vec3f(0.0));
+            e_spec_ind = mix(e_ind_d, e_env_spec, e_sky_w);
+          }
+        }
         // White-Furnace identity for dual-lobe OpenPBR:
-        // ((albedo*(1 - fd_env) + f_env) * (1 - coat_fresnel) + coat_fresnel) * D == L0 for all m, r, coat, ndotv.
-        let e_base_ind = e_albedo * (vec3f(1.0) - e_fd_env) + e_f_env;
-        let e_ind_lo = (e_base_ind * (1.0 - e_coat_fresnel) + vec3f(e_coat_fresnel)) * e_ind_d;
+        // ((albedo*(1 - fd_env)*D + f_env*S) * (1 - coat_fresnel) + coat_fresnel*D) == L0 when D == S == L0.
+        let e_base_ind = e_albedo * (vec3f(1.0) - e_fd_env) * e_ind_d + e_f_env * e_spec_ind;
+        let e_ind_lo = e_base_ind * (1.0 - e_coat_fresnel) + vec3f(e_coat_fresnel) * e_ind_d;
         rad709 = max(e_emission + e_direct + e_ind_lo, vec3f(0.0));
         conf = 1.0;
       }

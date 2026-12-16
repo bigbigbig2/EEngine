@@ -58,6 +58,7 @@ def flip_frame(ref_u8, test_u8):
         err = err[..., 0]
     return {
         "flipMean": round(float(mean), 4),
+        "flipMedian": round(float(np.median(err)), 4),
         "flipP95": round(float(np.percentile(err, 95)), 4),
         "pixelsBelow0_1": round(float((err < 0.1).mean()), 4),
     }, (np.asarray(heat, dtype=np.float32).clip(0, 1) * 255).astype(np.uint8)
@@ -323,6 +324,7 @@ def score_directory(root):
         "videoJod": vj,
         "flip": {
             "mean": round(float(np.mean(flips)), 4),
+            "median": round(float(np.mean([r["flipMedian"] for r in frame_rows])), 4),
             "p95": round(float(np.percentile(flips, 95)), 4),
             "max": round(float(np.max(flips)), 4),
             "worstFrame": worst_idx,

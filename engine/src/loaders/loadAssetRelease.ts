@@ -19,6 +19,10 @@ import type { GeometryProductRevisionSourceV1 } from "../assets/geometry-product
 import { meshSdfSourceFromBlobsV1 } from "../assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import type { CookedGeometryRegistration, CookedRangeSpan } from "../assets/codec/CookedAssetProtocol.js";
 import { mat4Identity } from "../core/math/Mat4.js";
+import {
+  decodeSparseOpacityMicromapN3,
+  type SparseOpacityMicromapN3
+} from "../geometry/SparseOpacityMicromap.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
 import type { ReleaseStartupPlan } from "../assets/ReleaseStartup.js";
 
@@ -64,11 +68,14 @@ interface GeometryProduct {
   pages: { geometry: string; query: string }[];
   /** Mesh SDF page blobs in pack order (GI P2-1); absent when the pack has no SDF section. */
   meshSdf?: string[];
+  /** Optional per-asset N=3 SW-OMM binary blobs (M1); null/absent for pure opaque assets (0 B). */
+  opacityMicromaps?: (string | null)[];
 }
 interface PreparedReleaseGeometry {
   readonly product: GeometryProduct;
   readonly profiles: readonly import("../gpu/GpuRenderWorld.js").VirtualGeometryGeometryProfile[];
   readonly pack: GeometryPackDirectory & { readonly descriptor: GeometryProductDescriptorV1 };
+  readonly opacityMicromaps?: readonly (SparseOpacityMicromapN3 | undefined)[];
 }
 interface GeometryMetadataEntry {
   readonly controller: AbortController;
@@ -433,7 +440,8 @@ export class AssetReleaseScene {
           if (
             product.schema !== "eengine-geometry-release-v1" ||
             !Array.isArray(product.pages) ||
-            (product.meshSdf !== undefined && !Array.isArray(product.meshSdf))
+            (product.meshSdf !== undefined && !Array.isArray(product.meshSdf)) ||
+            (product.opacityMicromaps !== undefined && !Array.isArray(product.opacityMicromaps))
           )
             throw new Error("Invalid geometry release product");
           const location = await this.release.location(product.metadata, combined);
@@ -483,7 +491,27 @@ export class AssetReleaseScene {
               })
             )
           );
-          return { product, pack, profiles };
+          let opacityMicromaps: readonly (SparseOpacityMicromapN3 | undefined)[] | undefined;
+          if (product.opacityMicromaps !== undefined && product.opacityMicromaps.length > 0) {
+            const decodedOmms: (SparseOpacityMicromapN3 | undefined)[] = new Array(product.opacityMicromaps.length);
+            for (let oi = 0; oi < product.opacityMicromaps.length; oi++) {
+              const ommId = product.opacityMicromaps[oi];
+              if (typeof ommId !== "string" || ommId.length === 0) continue;
+              const raw = await this.release.read(ommId, 16 * 1024 ** 2, combined);
+              combined.throwIfAborted();
+              if (raw.byteLength >= 16 && (raw.byteLength & 3) === 0) {
+                const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2).slice();
+                const parsed = decodeSparseOpacityMicromapN3(words);
+                if (parsed.packedWords.length > 0) {
+                  decodedOmms[oi] = parsed;
+                }
+              }
+            }
+            if (decodedOmms.some((entry) => entry !== undefined)) {
+              opacityMicromaps = Object.freeze(decodedOmms);
+            }
+          }
+          return { product, pack, profiles, ...(opacityMicromaps !== undefined ? { opacityMicromaps } : {}) };
         } catch (error) {
           if (owned.charge) {
             this.#metadataBytes -= owned.charge;
@@ -619,6 +647,7 @@ export class AssetReleaseScene {
           {
             materials: readonly StandardMaterial[];
             profiles: readonly import("../gpu/GpuRenderWorld.js").VirtualGeometryGeometryProfile[];
+            opacityMicromaps?: readonly (SparseOpacityMicromapN3 | undefined)[];
           }
         >();
         const createTask = (): import("../assets/ModelAsset.js").ModelProductTask => {
@@ -659,7 +688,7 @@ export class AssetReleaseScene {
                 await Promise.allSettled([materialPreparation]);
                 throw error;
               }
-              const [{ product, pack, profiles }, materials] = prepared;
+              const [{ product, pack, profiles, opacityMicromaps }, materials] = prepared;
               combined.throwIfAborted();
               if (
                 model.domains.some((domain) => domain.asset >= pack.assets.length) ||
@@ -801,7 +830,11 @@ export class AssetReleaseScene {
               };
 
               combined.throwIfAborted();
-              appearances.set(descriptor, { materials, profiles });
+              appearances.set(descriptor, {
+                materials,
+                profiles,
+                ...(opacityMicromaps !== undefined ? { opacityMicromaps } : {})
+              });
               yield* pagesProvider.revisions(combined);
             }
           };

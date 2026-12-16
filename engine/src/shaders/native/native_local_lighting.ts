@@ -280,7 +280,7 @@ fn shade_standard_material_direct(
   var occ_ready = false;
   var occ_packed = vec2u(0u);
   var local_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-  if ((rt2.y & ${OPAQUE_DEFERRED_LOCAL_EXT_MASK}u) != 0u && closure_pool_active()) {
+  if (closure_pool_active()) {
     local_s1 = closure_pool_load_slab1(pixel_u);
   }
   var directional_mask = directional_lights_iteration_mask(&node);

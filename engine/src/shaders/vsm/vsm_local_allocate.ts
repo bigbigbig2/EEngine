@@ -305,10 +305,11 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
   var stale = face >= face_count;
   if (!stale) {
     let proj = face_projections[face];
-    if (proj.face_info.z != slot_meta.transform_gen) {
+    let ctrl_inv = constants.partition_and_flags.w;
+    if ((ctrl_inv & 4u) != 0u || proj.face_info.z != slot_meta.transform_gen) {
       stale = true;
     } else if (proj.face_info.w != slot_meta.static_version) {
-      let ctrl = constants.partition_and_flags.w;
+      let ctrl = ctrl_inv;
       let revert_dyn = (ctrl & 8u) != 0u;
       let global_fallback = revert_dyn || (ctrl & 4u) != 0u || atomicLoad(&caster_damages.all_dirty) != 0u;
       if (global_fallback) {

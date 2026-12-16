@@ -16,6 +16,8 @@ export interface ImageTextureImportTask {
   readonly height: number;
   readonly semantic: Exclude<ImageTextureSemantic, "exact-r">;
   readonly exactAlpha: boolean;
+  /** Optional Castano/NVTT coverage-preserving alpha cutoff in (0, 1) for runtime MASK textures. */
+  readonly coverageCutoff?: number;
   readonly channelMask?: number;
   readonly addressU: ImageTexturePlane["addressU"];
   readonly addressV: ImageTexturePlane["addressV"];
@@ -141,7 +143,12 @@ export async function importImageTexture(task: ImageTextureImportTask): Promise<
           await resampleCanonicalMip(inputs.at(-1)!, semantic.startsWith("color-"), semantic === "normal-xy")
         );
       }
-      if (task.exactAlpha) coverage = inputs;
+      if (task.exactAlpha) {
+        coverage =
+          task.coverageCutoff !== undefined && task.coverageCutoff > 0 && task.coverageCutoff < 1
+            ? buildBilinearCoveragePreservingMips(inputs, task.coverageCutoff)
+            : inputs;
+      }
     }
     if (provided && semantic === "normal-xy") {
       for (const input of inputs) {
@@ -303,4 +310,87 @@ function webImageDimensions(bytes: Uint8Array, mime: string): [number, number] {
     }
   }
   throw new Error("Web image container header is malformed or unsupported");
+}
+
+/**
+ * Castano (2010) / NVTT bilinear coverage-preserving alpha mipmap scaling for runtime-imported MASK textures.
+ * Keeps `inputs` (Plane 0 RGB color) untouched while scaling `exact-r` coverage mips (level >= 1) so hardware
+ * bilinear alpha testing at `cutoff` preserves mip-0 coverage at distance (G2 0.95-1.05x) instead of thinning out.
+ */
+function buildBilinearCoveragePreservingMips(
+  mips: readonly CanonicalImageMip[],
+  cutoff: number
+): CanonicalImageMip[] {
+  const base = mips[0];
+  if (!base || mips.length <= 1) {
+    return [...mips];
+  }
+  const threshold = cutoff * 255;
+  const measureBilinearCoverage = (mip: CanonicalImageMip, scale: number): number => {
+    const { width: w, height: h, rgba } = mip;
+    if (w < 1 || h < 1) return 0;
+    const sub = w * h <= 4096 ? 4 : 2;
+    const invSub = 1 / sub;
+    let covered = 0;
+    const total = w * h * sub * sub;
+    for (let y = 0; y < h; y++) {
+      const y1 = Math.min(h - 1, y + 1);
+      const row0 = y * w;
+      const row1 = y1 * w;
+      for (let x = 0; x < w; x++) {
+        const x1 = Math.min(w - 1, x + 1);
+        const a00 = Math.min(255, rgba[(row0 + x) * 4 + 3]! * scale);
+        const a10 = Math.min(255, rgba[(row0 + x1) * 4 + 3]! * scale);
+        const a01 = Math.min(255, rgba[(row1 + x) * 4 + 3]! * scale);
+        const a11 = Math.min(255, rgba[(row1 + x1) * 4 + 3]! * scale);
+        if (a00 < threshold && a10 < threshold && a01 < threshold && a11 < threshold) continue;
+        if (a00 >= threshold && a10 >= threshold && a01 >= threshold && a11 >= threshold) {
+          covered += sub * sub;
+          continue;
+        }
+        for (let sy = 0; sy < sub; sy++) {
+          const fy = (sy + 0.5) * invSub;
+          const iFy = 1 - fy;
+          const l0 = a00 * iFy + a01 * fy;
+          const l1 = a10 * iFy + a11 * fy;
+          for (let sx = 0; sx < sub; sx++) {
+            const fx = (sx + 0.5) * invSub;
+            if (l0 + (l1 - l0) * fx >= threshold) covered++;
+          }
+        }
+      }
+    }
+    return covered / Math.max(1, total);
+  };
+
+  const targetCoverage = measureBilinearCoverage(base, 1.0);
+  if (targetCoverage <= 0.002 || targetCoverage >= 0.998) {
+    return [...mips];
+  }
+
+  const out: CanonicalImageMip[] = [base];
+  for (let level = 1; level < mips.length; level++) {
+    const src = mips[level]!;
+    if (src.width < 2 || src.height < 2) {
+      out.push(src);
+      continue;
+    }
+    let lo = 0.5;
+    let hi = src.width >= 4 && src.height >= 4 ? 4.5 : 2.5;
+    for (let iter = 0; iter < 12; iter++) {
+      const mid = 0.5 * (lo + hi);
+      if (measureBilinearCoverage(src, mid) < targetCoverage) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    const scale = 0.5 * (lo + hi);
+    const dst = new Uint8Array(src.rgba);
+    for (let i = 3; i < dst.length; i += 4) {
+      dst[i] = Math.min(255, Math.round(dst[i]! * scale));
+    }
+    out.push({ width: src.width, height: src.height, rgba: dst });
+  }
+  return out;
 }

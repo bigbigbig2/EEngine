@@ -86,8 +86,14 @@ test("actual cooker query metadata covers every shared meshlet and exact refinem
 test("actual WASM lean Product keeps UV seams and two-sided geometry without continuity payload", async () => {
   // V5 keeps the V4 group header bytes; meshlet headers and vertex blocks are V5.
   const { decodeGroupHeaderV4 } = await import("../../.test-dist/assets/GeometryAbiV4.js");
-  const { GEOMETRY_V5_MESHLET_HEADER_BYTES: MESHLET_BYTES, decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5 } =
-    await import("../../.test-dist/assets/GeometryAbiV5.js");
+  const {
+    GEOMETRY_V5_MESHLET_FLAGS,
+    GEOMETRY_V5_MESHLET_HEADER_BYTES: MESHLET_BYTES,
+    decodeMeshletHeaderV5,
+    decodeMeshletPositionsV5,
+    decodeVertexFormatV5
+  } = await import("../../.test-dist/assets/GeometryAbiV5.js");
+  const { inspectOfflineProvokingMeshlet8Bit } = await import("../../.test-dist/geometry/ProvokingMeshlet8Bit.js");
   const xy = [
       [0, 0],
       [1, 0],
@@ -126,7 +132,18 @@ test("actual WASM lean Product keeps UV seams and two-sided geometry without con
         header = decodeGroupHeaderV4(group);
       for (let m = 0; m < header.meshletCount; m++) {
         const meshlet = decodeMeshletHeaderV5(group, header.meshletHeaderOffset + m * MESHLET_BYTES);
-        const end = Math.ceil((meshlet.triangleByteOffset + meshlet.triangleCount * 3) / 4) * 4;
+        let end = Math.ceil((meshlet.triangleByteOffset + meshlet.triangleCount * 3) / 4) * 4;
+        if ((meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit) !== 0) {
+          const provoking = inspectOfflineProvokingMeshlet8Bit(
+            group,
+            meshlet.triangleByteOffset,
+            meshlet.triangleCount,
+            meshlet.vertexCount,
+            header.vertexDataOffset
+          );
+          assert.ok(provoking !== undefined, "offline provoking8Bit stream must decode cleanly");
+          end = Math.ceil((end + 4 + provoking.tablesByteLength) / 4) * 4;
+        }
         if (m + 1 < header.meshletCount) {
           const next = decodeMeshletHeaderV5(group, header.meshletHeaderOffset + (m + 1) * MESHLET_BYTES);
           assert.equal(next.triangleByteOffset, end);
@@ -251,8 +268,14 @@ function hardSeamBoxesCanonical() {
 test("coarse LOD reduces real geometry while preserving corner attributes", async () => {
   // V5 keeps the V4 group header bytes; meshlet headers and vertex blocks are V5.
   const { decodeGroupHeaderV4 } = await import("../../.test-dist/assets/GeometryAbiV4.js");
-  const { GEOMETRY_V5_MESHLET_HEADER_BYTES: MESHLET_BYTES, decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5 } =
-    await import("../../.test-dist/assets/GeometryAbiV5.js");
+  const {
+    GEOMETRY_V5_MESHLET_FLAGS,
+    GEOMETRY_V5_MESHLET_HEADER_BYTES: MESHLET_BYTES,
+    decodeMeshletHeaderV5,
+    decodeMeshletPositionsV5,
+    decodeVertexFormatV5
+  } = await import("../../.test-dist/assets/GeometryAbiV5.js");
+  const { inspectOfflineProvokingMeshlet8Bit } = await import("../../.test-dist/geometry/ProvokingMeshlet8Bit.js");
   const module = await loadArtifact();
   const fixtures = [
     {
@@ -423,7 +446,7 @@ test("checked-in Web geometry artifact executes the Product ABI", async () => {
   );
   try {
     assert.ok(result.pageCount >= 1);
-    assert.equal(result.copyPage(0).byteLength, 176);
+    assert.equal(result.copyPage(0).byteLength, 192);
     assert.equal(result.descriptorSections().pageRecords.byteLength, result.pageCount * 32);
   } finally {
     result.release();
@@ -520,7 +543,7 @@ test("plan-backed revision re-reads a page after its first buffer was transferre
     let payload;
     for (let attempt = 0; attempt < 3; attempt++) {
       const page = await revision.readPage(0);
-      assert.equal(page.bytes.byteLength, 176, `read ${attempt} must return the full payload`);
+      assert.equal(page.bytes.byteLength, 192, `read ${attempt} must return the full payload`);
       const current = new Uint8Array(page.bytes.slice(0));
       if (payload !== undefined) assert.deepEqual(current, payload, `read ${attempt} must be byte-identical`);
       payload = current;

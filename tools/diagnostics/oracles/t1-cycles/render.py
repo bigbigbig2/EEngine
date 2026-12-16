@@ -72,6 +72,8 @@ def parse_args():
     p.add_argument("--diffuse-bounces", type=int, default=None)
     p.add_argument("--glossy-bounces", type=int, default=None)
     p.add_argument("--transmission-bounces", type=int, default=None)
+    p.add_argument("--direct-ibl", action="store_true",
+                   help="Pure direct-light (with shadows) + unoccluded environment IBL domain (0 mesh-to-mesh indirect bounces).")
     return p.parse_args(argv)
 
 
@@ -323,13 +325,19 @@ def make_material(m, imgs, contact_ao_distance, glass):
             node.inputs["IOR"].default_value = ior_use
         else:
             g.link(ior_use, node.inputs["IOR"])
+        if "Diffuse Roughness" in node.inputs and float(m.get("diffuseRoughness", 0.0)) > 0.0:
+            set_input(node, ["Diffuse Roughness"], float(m["diffuseRoughness"]))
         if "Specular IOR Level" in node.inputs:
             if isinstance(spec_level_val, float):
                 set_input(node, ["Specular IOR Level"], spec_level_val)
             else:
                 g.link(spec_level_val, node.inputs["Specular IOR Level"])
         if "Specular Tint" in node.inputs:
-            if isinstance(spec_tint_val, tuple):
+            f82 = m.get("f82Tint", [1, 1, 1])
+            if metal_factor >= 0.5:
+                # Cycles Principled v2 uses Specular Tint as metallic F82 grazing edge tint (never glTF dielectric specularColor).
+                node.inputs["Specular Tint"].default_value = (float(f82[0]), float(f82[1]), float(f82[2]), 1.0)
+            elif isinstance(spec_tint_val, tuple):
                 node.inputs["Specular Tint"].default_value = spec_tint_val
             else:
                 g.link(spec_tint_val, node.inputs["Specular Tint"])
@@ -353,7 +361,9 @@ def make_material(m, imgs, contact_ao_distance, glass):
                 node.inputs["Coat Roughness"].default_value = cc_rough_val
             else:
                 g.link(cc_rough_val, node.inputs["Coat Roughness"])
-            set_input(node, ["Coat IOR"], 1.5)
+            set_input(node, ["Coat IOR"], float(m.get("coatIor", 1.5)))
+            ct = m.get("coatTint", [1, 1, 1])
+            set_input(node, ["Coat Tint"], (float(ct[0]), float(ct[1]), float(ct[2]), 1.0))
             if cc_nrm is not None and "Coat Normal" in node.inputs:
                 g.link(cc_nrm, node.inputs["Coat Normal"])
         if glass:
@@ -368,6 +378,12 @@ def make_material(m, imgs, contact_ao_distance, glass):
         if float(m.get("anisotropy", 0.0)) > 0.0:
             set_input(node, ["Anisotropic"], float(m["anisotropy"]))
             set_input(node, ["Anisotropic Rotation"], float(m.get("anisotropyRotation", 0.0)))
+            if "Tangent" in node.inputs:
+                tan = g.node("ShaderNodeTangent", direction_type="UV_MAP", uv_map=UV_LAYER)
+                g.link(tan.outputs["Tangent"], node.inputs["Tangent"])
+        if float(m.get("thinFilmWeight", 0.0)) > 0.0 and float(m.get("thinFilmThicknessNm", 0.0)) > 0.5:
+            set_input(node, ["Thin Film Thickness"], float(m["thinFilmThicknessNm"]) * float(m["thinFilmWeight"]))
+            set_input(node, ["Thin Film IOR"], float(m.get("thinFilmIor", 1.3)))
         if isinstance(alpha_val, float):
             node.inputs["Alpha"].default_value = alpha_val
         else:
@@ -391,7 +407,7 @@ def make_material(m, imgs, contact_ao_distance, glass):
     return mat, info
 
 
-def build_meshes(desc, geom, contact_ao_distance, imgs=None, glass_names=()):
+def build_meshes(desc, geom, contact_ao_distance, imgs=None, glass_names=(), direct_ibl=False):
     imgs = imgs or {}
     infos = []
     mats = {}
@@ -425,6 +441,12 @@ def build_meshes(desc, geom, contact_ao_distance, imgs=None, glass_names=()):
         infos.append(info)
         ob = bpy.data.objects.new(m["name"] or "mesh", me)
         ob.visible_shadow = bool(m.get("castShadow", True))
+        if direct_ibl:
+            # Pure direct+IBL surface domain: keep camera hits & direct-light shadows intact,
+            # while letting bounce-1 BSDF rays escape cleanly to the unoccluded World IBL (zero mesh-to-mesh GI/SSSR).
+            ob.visible_diffuse = False
+            ob.visible_glossy = False
+            ob.visible_transmission = False
         bpy.context.collection.objects.link(ob)
     # unique material infos
     seen, uniq = set(), []
@@ -800,11 +822,18 @@ def main():
     denoise = not args.no_denoise
     glass = tuple(x for x in args.glass_materials.split(",") if x)
     lobes = {"diffuse": args.diffuse_bounces, "glossy": args.glossy_bounces, "transmission": args.transmission_bounces}
-    settings = configure(scene, width, height, args.samples, args.max_bounces, denoise, args.caustics, bool(glass),
+    eff_bounces = 1 if args.direct_ibl else args.max_bounces
+    if args.direct_ibl:
+        lobes = {"diffuse": 1, "glossy": 1, "transmission": 1}
+    settings = configure(scene, width, height, args.samples, eff_bounces, denoise, args.caustics, bool(glass),
                          filter_glossy=args.filter_glossy, judge=args.judge, lobes=lobes)
     imgs = load_textures(desc, scene_dir)
-    infos = build_meshes(desc, geom, args.contact_ao_distance, imgs, glass)
+    infos = build_meshes(desc, geom, args.contact_ao_distance, imgs, glass, direct_ibl=args.direct_ibl)
     bg = set_world_from_desc(scene, desc, scene_dir)
+    if args.direct_ibl and scene.world is not None:
+        # Disable World NEE shadow-ray occlusion against meshes so BSDF bounce-1 evaluates exact unoccluded IBL
+        # (self-checked: White Furnace diffuse=1.0000, metal r=0.05=1.0000, while direct lights still cast full shadows).
+        scene.world.cycles.sampling_method = "NONE"
     sun_ob, local = add_lights(desc)
     cam_info = setup_camera(scene, desc["camera"], width, height)
 
@@ -831,7 +860,8 @@ def main():
         "blenderVersion": bpy.app.version_string,
         "device": device,
         "width": width, "height": height,
-        "samples": args.samples, "sunSamples": args.sun_samples, "maxBounces": args.max_bounces, "seed": args.seed,
+        "samples": args.samples, "sunSamples": args.sun_samples, "maxBounces": eff_bounces, "seed": args.seed,
+        "directIbl": bool(args.direct_ibl),
         "denoise": denoise, "caustics": bool(args.caustics), "glassMaterials": list(glass),
         "tier": "judge" if args.judge else "iterate", "filterGlossy": args.filter_glossy,
         "lobeBounces": {k: v for k, v in lobes.items() if v is not None},

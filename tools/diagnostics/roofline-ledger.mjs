@@ -329,7 +329,9 @@ async function main() {
 
   const caseDef = JSON.parse(readFileSync(resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/pg.case.json`), "utf8"));
   const adapter = ADAPTERS[caseDef.adapter];
-  const hook = caseDef.adapter === "lighting-parity" ? "parityLab" : caseDef.adapter === "gi-lab" ? "giLab" : "provingGround";
+  const hook =
+    adapter.hookName ??
+    (caseDef.adapter === "lighting-parity" ? "parityLab" : caseDef.adapter === "gi-lab" ? "giLab" : "provingGround");
   const viewport = caseDef.viewport ?? [1920, 1080];
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: `roofline-${args.mode}`, waitMs: 120_000 });
   let session;
@@ -480,9 +482,10 @@ async function main() {
           if (curFrame === lastFrame) await sleepMs(50);
           lastFrame = curFrame;
         }
-        // Extra drain frames + brief settle so GPU queue fences resolve and retiring resources destroy cleanly.
+        // Extra drain frames + GPU fence + brief settle so retiring async owners (e.g. GI pipelinePending) destroy cleanly.
         await adapter.step(session, 4);
-        await sleepMs(40);
+        await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?.device?.queue?.onSubmittedWorkDone?.()).catch(() => {});
+        await sleepMs(250);
         return await session.ecp("arch", "audit_framegraph", {});
       };
       const initialEffects = await session.ecp("perf", "set_effects", {});
@@ -492,6 +495,7 @@ async function main() {
         if (!wasOn) {
           await session.ecp("perf", "set_effects", { [feat]: true });
           await stepCommitted(2);
+          if (feat === "gi") await waitWorldSdfQuiet(session, adapter, { consecutiveFrames: 4, maxFrames: 180 });
         }
         await session.ecp("perf", "set_effects", { [feat]: false });
         const fg = await stepCommitted(4);

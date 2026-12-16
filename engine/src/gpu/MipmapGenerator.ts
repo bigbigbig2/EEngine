@@ -67,9 +67,19 @@ type ScheduledMipmap = {
   filter: number;
 };
 
-const SRGB_TO_LINEAR_FORMAT: Readonly<Record<string, GPUTextureFormat>> = {
-  "rgba8unorm-srgb": "rgba8unorm",
-  "bgra8unorm-srgb": "bgra8unorm",
+/**
+ * M1 linear-light sRGB mipmap filtering:
+ * Renderable sRGB formats (`rgba8unorm-srgb`, `bgra8unorm-srgb`) are supported natively in WebGPU Core for BOTH
+ * `TEXTURE_BINDING` (hardware IEC 61966-2-1 sRGB->linear EOTF on sample) and `RENDER_ATTACHMENT` (hardware
+ * linear->sRGB OETF on store). Preserving the `-srgb` format avoids nonlinear gamma-space averaging (which
+ * darkens and hue-shifts distant high-contrast textures) AND avoids an unnecessary full-resolution linear copy.
+ */
+const RENDERABLE_SRGB_FORMATS: ReadonlySet<GPUTextureFormat> = new Set([
+  "rgba8unorm-srgb",
+  "bgra8unorm-srgb",
+]);
+
+const NON_RENDERABLE_SRGB_TO_LINEAR_FORMAT: Readonly<Record<string, GPUTextureFormat>> = {
   "bc1-rgba-unorm-srgb": "bc1-rgba-unorm",
   "bc2-rgba-unorm-srgb": "bc2-rgba-unorm",
   "bc3-rgba-unorm-srgb": "bc3-rgba-unorm",
@@ -92,6 +102,16 @@ const SRGB_TO_LINEAR_FORMAT: Readonly<Record<string, GPUTextureFormat>> = {
   "astc-12x10-unorm-srgb": "astc-12x10-unorm",
   "astc-12x12-unorm-srgb": "astc-12x12-unorm",
 };
+
+export function resolveMipmapFilterFormat(
+  sourceFormat: GPUTextureFormat,
+  descriptorFormat: GPUTextureFormat,
+): GPUTextureFormat {
+  if (RENDERABLE_SRGB_FORMATS.has(sourceFormat)) {
+    return sourceFormat;
+  }
+  return NON_RENDERABLE_SRGB_TO_LINEAR_FORMAT[sourceFormat] ?? descriptorFormat;
+}
 
 export class MipmapGenerator {
   private readonly sampler: GPUSampler;
@@ -126,11 +146,11 @@ export class MipmapGenerator {
   ): void {
     this.queue.push({ texture, descriptor, filter });
     if (typeof this.device.createRenderPipelineAsync !== "function") return;
-    const linearFormat = SRGB_TO_LINEAR_FORMAT[texture.format] ?? descriptor.format;
+    const filterFormat = resolveMipmapFilterFormat(texture.format, descriptor.format);
     const config = MIPMAP_FILTER_CONFIGS[filter] ?? MIPMAP_FILTER_CONFIGS[TextureFilterType.Linear]!;
-    void this.graphics.render_pipelines.prepare(this.obtainPipeline(linearFormat, config.base_filter)).catch(() => undefined);
+    void this.graphics.render_pipelines.prepare(this.obtainPipeline(filterFormat, config.base_filter)).catch(() => undefined);
     if (config.filter !== config.base_filter) {
-      void this.graphics.render_pipelines.prepare(this.obtainPipeline(linearFormat, config.filter)).catch(() => undefined);
+      void this.graphics.render_pipelines.prepare(this.obtainPipeline(filterFormat, config.filter)).catch(() => undefined);
     }
   }
 
@@ -155,15 +175,15 @@ export class MipmapGenerator {
     filter: number,
   ): boolean {
     if (source.mipLevelCount <= 1 || typeof this.device.createRenderPipelineAsync !== "function") return true;
-    const linearFormat = SRGB_TO_LINEAR_FORMAT[source.format] ?? descriptor.format;
+    const filterFormat = resolveMipmapFilterFormat(source.format, descriptor.format);
     const config = MIPMAP_FILTER_CONFIGS[filter] ?? MIPMAP_FILTER_CONFIGS[TextureFilterType.Linear]!;
-    const base = this.obtainPipeline(linearFormat, config.base_filter);
+    const base = this.obtainPipeline(filterFormat, config.base_filter);
     if (!this.graphics.render_pipelines.hasPrepared(base)) {
       void this.graphics.render_pipelines.prepare(base).catch(() => undefined);
       return false;
     }
     if (config.filter !== config.base_filter) {
-      const fin = this.obtainPipeline(linearFormat, config.filter);
+      const fin = this.obtainPipeline(filterFormat, config.filter);
       if (!this.graphics.render_pipelines.hasPrepared(fin)) {
         void this.graphics.render_pipelines.prepare(fin).catch(() => undefined);
         return false;
@@ -196,19 +216,19 @@ export class MipmapGenerator {
     const commandEncoder = command?.gpu_encoder ?? this.device.createCommandEncoder({});
     const ownedTextures: GPUTexture[] = [];
     let inputTexture = source;
-    const linearFormat = SRGB_TO_LINEAR_FORMAT[source.format] ?? descriptor.format;
+    const filterFormat = resolveMipmapFilterFormat(source.format, descriptor.format);
 
-    if (SRGB_TO_LINEAR_FORMAT[source.format] !== undefined) {
-      const canUseLinearView =
-        descriptor.viewFormats !== undefined && Array.from(descriptor.viewFormats).includes(linearFormat);
-      if (!canUseLinearView) {
+    if (NON_RENDERABLE_SRGB_TO_LINEAR_FORMAT[source.format] !== undefined) {
+      const canUseView =
+        descriptor.viewFormats !== undefined && Array.from(descriptor.viewFormats).includes(filterFormat);
+      if (!canUseView) {
         const linearTexture = createNativeTexture(this.device, {
           size: {
             width: Math.max(1, width),
             height: Math.max(1, height),
             depthOrArrayLayers: layers,
           },
-          format: linearFormat,
+          format: filterFormat,
           usage:
             GPUTextureUsage.TEXTURE_BINDING |
             GPUTextureUsage.RENDER_ATTACHMENT |
@@ -241,8 +261,8 @@ export class MipmapGenerator {
       throw new Error(`Filter ${textureFilterName(filter)} is not supported!`);
     }
     const onePass = config.filter === config.base_filter;
-    const basePipeline = this.obtainPipeline(linearFormat, config.base_filter);
-    const finalPipeline = onePass ? null : this.obtainPipeline(linearFormat, config.filter);
+    const basePipeline = this.obtainPipeline(filterFormat, config.base_filter);
+    const finalPipeline = onePass ? null : this.obtainPipeline(filterFormat, config.filter);
 
     const dimension = descriptor.dimension ?? "2d";
     if (dimension === "3d" || dimension === "1d") {
@@ -258,7 +278,7 @@ export class MipmapGenerator {
           height: Math.max(1, height >>> 1),
           depthOrArrayLayers: layers,
         },
-        format: linearFormat,
+        format: filterFormat,
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
         mipLevelCount: mipLevelCount - 1,
       });
@@ -274,7 +294,7 @@ export class MipmapGenerator {
           height: Math.max(1, height >>> 1),
           depthOrArrayLayers: layers,
         },
-        format: linearFormat,
+        format: filterFormat,
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
         mipLevelCount: mipLevelCount - 1,
       });
@@ -288,7 +308,7 @@ export class MipmapGenerator {
         dimension: "2d",
         baseArrayLayer: layer,
         arrayLayerCount: 1,
-        format: linearFormat,
+        format: filterFormat,
       });
       let targetMip = filteredTexture === inputTexture ? 1 : 0;
       for (let mipLevel = 1; mipLevel < mipLevelCount; mipLevel++) {
@@ -298,7 +318,7 @@ export class MipmapGenerator {
           dimension: "2d",
           baseArrayLayer: layer,
           arrayLayerCount: 1,
-          format: linearFormat,
+          format: filterFormat,
         });
         this.encodeFilterPass(
           commandEncoder,
@@ -327,7 +347,7 @@ export class MipmapGenerator {
           dimension: "2d",
           baseArrayLayer: layer,
           arrayLayerCount: 1,
-          format: linearFormat,
+          format: filterFormat,
         });
         const destinationView = createNativeTextureView(destinationTexture, {
           baseMipLevel: destinationMip,
@@ -335,7 +355,7 @@ export class MipmapGenerator {
           dimension: "2d",
           baseArrayLayer: layer,
           arrayLayerCount: 1,
-          format: linearFormat,
+          format: filterFormat,
         });
         this.encodeFilterPass(
           commandEncoder,

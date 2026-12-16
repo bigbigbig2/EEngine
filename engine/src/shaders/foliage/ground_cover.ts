@@ -1206,6 +1206,19 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.coatNormal = world_normal;
   mat.coatRoughness = 0.04;
   mat.coatFactor = 0.0;
+  mat.diffuseRoughness = 0.0;
+  mat.f82Tint = vec3f(1.0);
+  mat.coatTint = vec3f(1.0);
+  mat.coatIor = 1.5;
+  mat.coatDarkening = 1.0;
+  mat.thinFilmWeight = 0.0;
+  mat.thinFilmThicknessNm = 0.0;
+  mat.thinFilmIor = 1.3;
+  mat.fuzzWeight = 0.0;
+  mat.fuzzRoughness = 0.5;
+  mat.fuzzColor = vec3f(1.0);
+  mat.anisotropyStrength = 0.0;
+  mat.anisoTangent = vec3f(0.0);
 
   var geom: SurfaceGeometry;
   geom.position = p_world;
@@ -1656,7 +1669,9 @@ fn fs_ground_cover_mesh_shade(
   var ao = mix(layer.tip_color_root_ao.w, 1.0, smoothstep(0.0, 0.50, y_norm));
   let base_r = clamp(layer.base_color_roughness.w, 0.14, 1.0);
   let eff_base_r = select(mix(base_r, 0.84, 0.55), base_r, is_front);
-  var roughness = sqrt(clamp(eff_base_r * eff_base_r + min(spec_aa_var * 0.5, 0.34), 0.0196, 1.0));
+  // M1 Kaplanyan/Toksvig Specular AA: add slope variance in alpha^2 = r^4 space (not linear alpha).
+  let eff_base_a = eff_base_r * eff_base_r;
+  var roughness = sqrt(sqrt(clamp(eff_base_a * eff_base_a + min(spec_aa_var * 0.25, 0.18), 0.00038416, 1.0)));
   var spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
   let pixel_i = vec2i(in.clip_pos.xy);
@@ -1713,6 +1728,19 @@ fn fs_ground_cover_mesh_shade(
   mat.coatNormal = world_normal;
   mat.coatRoughness = 0.04;
   mat.coatFactor = 0.0;
+  mat.diffuseRoughness = 0.0;
+  mat.f82Tint = vec3f(1.0);
+  mat.coatTint = vec3f(1.0);
+  mat.coatIor = 1.5;
+  mat.coatDarkening = 1.0;
+  mat.thinFilmWeight = 0.0;
+  mat.thinFilmThicknessNm = 0.0;
+  mat.thinFilmIor = 1.3;
+  mat.fuzzWeight = 0.0;
+  mat.fuzzRoughness = 0.5;
+  mat.fuzzColor = vec3f(1.0);
+  mat.anisotropyStrength = 0.0;
+  mat.anisoTangent = vec3f(0.0);
 
   var geom: SurfaceGeometry;
   geom.position = p_world;

@@ -40,7 +40,9 @@ export async function captureDisplayState(session) {
       effective: {
         bloom: r.bloom_enabled === true,
         depthOfField: post.depthOfField?.enabled === true,
-        motionBlur: post.motionBlur?.enabled === true
+        motionBlur: post.motionBlur?.enabled === true,
+        isUpscaling: r._defaultViewState?.temporalPolicy === "upscale",
+        temporalBypass: r._defaultViewState?.temporalPolicy === "bypass"
       }
     };
   });
@@ -72,7 +74,13 @@ export async function engineDisplayTransform(repoRoot, state) {
   const N = 32;
   const lut = g.buildSdrDisplayLut(N, options);
   const exposure = state.fixedExposure * (state.displayExposure ?? 1);
-  const rawRcas = cg.rcasAtNative === false ? 0 : (cg.rcasSharpness ?? post.rcasSharpness ?? 0);
+  const ff = post.filmFinish ?? {};
+  // Mirror FrameProgramLowering.ts: rcasSharpness & rcasAtNative live on post.filmFinish (legacy fallback: cg).
+  const rcasAtNative = ff.rcasAtNative ?? cg.rcasAtNative ?? false;
+  const rcasAllowed =
+    state.effective?.temporalBypass !== true &&
+    (state.effective?.isUpscaling === true || rcasAtNative === true);
+  const rawRcas = rcasAllowed ? (ff.rcasSharpness ?? cg.rcasSharpness ?? post.rcasSharpness ?? 0.55) : 0;
   const rcas = rawRcas > 0 && packRcas ? packRcas(rawRcas) : 0;
   const unsupported = unsupportedDisplayEffects(state);
   // An effect the CPU transform does not reproduce would be applied to the engine frame only: the comparison would be

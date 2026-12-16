@@ -19,6 +19,8 @@ export const SW_OMM_BLOCK_BYTES = SW_OMM_BLOCK_WORDS * 4;
 export const SW_OMM_CHUNK_TRIS = 32;
 export const SW_OMM_CHUNK_HEADER_WORDS = 3; // [mixedBase, loMask32, hiMask32] = 12 B / 32 tris
 export const SW_OMM_HEADER_WORDS = 4; // [triangleCount, chunkCount, mixedBlockCount, mixedBlocksWordOffset]
+/** Magic sentinel ("OMM3") for per-instance CWBVH-8 SW-OMM lookup tables (solves multi-asset MASK material sharing). */
+export const SW_OMM_INSTANCE_TABLE_MAGIC = 0x4f4d4d33;
 
 /** Per-triangle 2-bit classification stored in chunk bitplanes `(loMask32, hiMask32)`. */
 export const SW_OMM_TRI_STATE = Object.freeze({
@@ -266,6 +268,59 @@ export function buildSparseOpacityMicromapN3(options: {
     return alphaSource.data[(iy * w + ix) * stride + alphaOff]! / 255;
   };
 
+  // Build exact conservative Min/Max alpha pyramid once per mesh so large UV footprints
+  // (e.g. 256x256..4096x4096 pine-needle foliage cards) resolve Uniform Transparent / Opaque
+  // sub-triangles in O(<=256) cell checks with 0% false skips instead of falling back to Unknown.
+  interface AlphaMinMaxMip {
+    readonly width: number;
+    readonly height: number;
+    readonly scale: number;
+    readonly min: Uint8Array;
+    readonly max: Uint8Array;
+  }
+  const pyramid: AlphaMinMaxMip[] = [];
+  if (w > 0 && h > 0) {
+    const min0 = new Uint8Array(w * h);
+    const max0 = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const a = alphaSource.data[i * stride + alphaOff]!;
+      min0[i] = a;
+      max0[i] = a;
+    }
+    pyramid.push({ width: w, height: h, scale: 1, min: min0, max: max0 });
+    let cur = pyramid[0]!;
+    while (cur.width > 1 || cur.height > 1) {
+      const nw = Math.max(1, Math.ceil(cur.width / 2));
+      const nh = Math.max(1, Math.ceil(cur.height / 2));
+      const nMin = new Uint8Array(nw * nh);
+      const nMax = new Uint8Array(nw * nh);
+      for (let y = 0; y < nh; y++) {
+        const y0 = Math.min(cur.height - 1, y * 2);
+        const y1 = Math.min(cur.height - 1, y * 2 + 1);
+        for (let x = 0; x < nw; x++) {
+          const x0 = Math.min(cur.width - 1, x * 2);
+          const x1 = Math.min(cur.width - 1, x * 2 + 1);
+          const i00 = y0 * cur.width + x0;
+          const i10 = y0 * cur.width + x1;
+          const i01 = y1 * cur.width + x0;
+          const i11 = y1 * cur.width + x1;
+          nMin[y * nw + x] = Math.min(cur.min[i00]!, cur.min[i10]!, cur.min[i01]!, cur.min[i11]!);
+          nMax[y * nw + x] = Math.max(cur.max[i00]!, cur.max[i10]!, cur.max[i01]!, cur.max[i11]!);
+        }
+      }
+      cur = { width: nw, height: nh, scale: cur.scale * 2, min: nMin, max: nMax };
+      pyramid.push(cur);
+    }
+  }
+  const wrapCoord = (c: number, dim: number, mode: "repeat" | "clamp-to-edge" | "mirror-repeat"): number => {
+    if (mode === "clamp-to-edge") return Math.max(0, Math.min(dim - 1, c));
+    if (mode === "mirror-repeat") {
+      const m = ((c % (dim * 2)) + dim * 2) % (dim * 2);
+      return m < dim ? m : dim * 2 - 1 - m;
+    }
+    return ((c % dim) + dim) % dim;
+  };
+
   const chunkCount = Math.ceil(triangleCount / SW_OMM_CHUNK_TRIS);
   const chunkLo = new Uint32Array(chunkCount);
   const chunkHi = new Uint32Array(chunkCount);
@@ -355,8 +410,56 @@ export function buildSparseOpacityMicromapN3(options: {
             totalSamples++;
           }
         }
+      } else if (pyramid.length > 1) {
+        // Hierarchical exact Min/Max pyramid query: choose finest level with <= 256 cells
+        // so high-resolution foliage cards (256..4096 px) resolve 100% conservatively in O(1).
+        let level = 1;
+        while (level < pyramid.length - 1) {
+          const s = pyramid[level]!.scale;
+          const gxSpan = Math.floor(xMax / s) - Math.floor(xMin / s) + 1;
+          const gySpan = Math.floor(yMax / s) - Math.floor(yMin / s) + 1;
+          if (gxSpan * gySpan <= 256) break;
+          level++;
+        }
+        const mip = pyramid[level]!;
+        const s = mip.scale;
+        const gx0 = Math.floor(xMin / s);
+        const gx1 = Math.floor(xMax / s);
+        const gy0 = Math.floor(yMin / s);
+        const gy1 = Math.floor(yMax / s);
+        if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= 512) {
+          const ax = cu0 * w;
+          const ay = cv0 * h;
+          const bx = cu1 * w;
+          const by = cv1 * h;
+          const cx = cu2 * w;
+          const cy = cv2 * h;
+          const triDiag = Math.max(1, Math.hypot(spanX, spanY));
+          // Pad by half cell diagonal so every coarse cell intersecting the sub-triangle is included.
+          const padEps = (s * 0.85 + 0.75) / triDiag;
+          for (let gy = gy0; gy <= gy1; gy++) {
+            const py = (gy + 0.5) * s;
+            const wy = wrapCoord(gy, mip.height, modeV);
+            for (let gx = gx0; gx <= gx1; gx++) {
+              const px = (gx + 0.5) * s;
+              if (!pointInTriangle2D(px, py, ax, ay, bx, by, cx, cy, padEps)) {
+                continue;
+              }
+              const wx = wrapCoord(gx, mip.width, modeU);
+              const idx = wy * mip.width + wx;
+              const cellMin = mip.min[idx]! / 255;
+              const cellMax = mip.max[idx]! / 255;
+              if (cellMin < minA) minA = cellMin;
+              if (cellMax > maxA) maxA = cellMax;
+              if ((cellMin + cellMax) * 0.5 >= effectiveCutoff) opaqueSamples++;
+              totalSamples++;
+            }
+          }
+        } else {
+          minA = 0;
+          maxA = 1;
+        }
       } else {
-        // Ultra-large tiled UV footprint: mark unknown conservatively to preserve <0.1% alpha error.
         minA = 0;
         maxA = 1;
       }
@@ -549,4 +652,130 @@ export function packVsmSwOmmTable(
     cursor += omm.packedWords.length;
   }
   return out;
+}
+
+/**
+ * Packs per-instance `SparseOpacityMicromapN3` table for `Merged-CWBVH-8` (`sh_omm_words`),
+ * keyed by instance `ordinal` (physical slot). Resolves multi-asset sharing of one MASK material
+ * without collisions while deduplicating identical OMM payloads across instances.
+ *
+ * Layout:
+ *   word 0 = SW_OMM_INSTANCE_TABLE_MAGIC (0x4f4d4d33)
+ *   word 1 = mapCount
+ *   word [2 + slot * 2] = baseWord (0xffffffff = none)
+ *   word [3 + slot * 2] = triBase (0)
+ *   word [2 + mapCount * 2 ..] = deduplicated SparseOpacityMicromapN3 packedWords
+ */
+export function packInstanceSwOmmTable(
+  slotOmms: ReadonlyMap<number, SparseOpacityMicromapN3>
+): Uint32Array<ArrayBuffer> | null {
+  const vsmTable = packVsmSwOmmTable(slotOmms);
+  if (vsmTable === null) {
+    return null;
+  }
+  const mapCount = vsmTable[0]!;
+  const out = new Uint32Array(vsmTable.length + 1);
+  out[0] = SW_OMM_INSTANCE_TABLE_MAGIC;
+  out[1] = mapCount;
+  for (let s = 0; s < mapCount; s++) {
+    const base = vsmTable[1 + s * 2]!;
+    out[2 + s * 2] = base === 0xffffffff ? 0xffffffff : (base + 1) >>> 0;
+    out[3 + s * 2] = vsmTable[2 + s * 2]!;
+  }
+  out.set(vsmTable.subarray(1 + mapCount * 2), 2 + mapCount * 2);
+  return out;
+}
+
+/** Reconstructs a `SparseOpacityMicromapN3` record from serialized little-endian GPU `u32` words. */
+export function decodeSparseOpacityMicromapN3(packedWords: Uint32Array): SparseOpacityMicromapN3 {
+  if (packedWords.length < SW_OMM_HEADER_WORDS) {
+    return emptySparseOpacityMicromap();
+  }
+  const triangleCount = packedWords[0]!;
+  const chunkCount = packedWords[1]!;
+  const mixedBlockCount = packedWords[2]!;
+  const mixedBlocksWordOffset = packedWords[3]!;
+  const expectedWords = mixedBlocksWordOffset + mixedBlockCount * SW_OMM_BLOCK_WORDS;
+  if (
+    triangleCount <= 0 ||
+    chunkCount !== Math.ceil(triangleCount / SW_OMM_CHUNK_TRIS) ||
+    mixedBlocksWordOffset !== SW_OMM_HEADER_WORDS + chunkCount * SW_OMM_CHUNK_HEADER_WORDS ||
+    packedWords.length < expectedWords
+  ) {
+    return emptySparseOpacityMicromap();
+  }
+  let transparentTriCount = 0;
+  let opaqueTriCount = 0;
+  let mixedTriCount = 0;
+  let unknownTriCount = 0;
+  let resolvedSubtris = 0;
+  for (let t = 0; t < triangleCount; t++) {
+    const chunkBase = SW_OMM_HEADER_WORDS + (t >>> 5) * SW_OMM_CHUNK_HEADER_WORDS;
+    const bit = t & 31;
+    const lo = packedWords[chunkBase + 1]!;
+    const hi = packedWords[chunkBase + 2]!;
+    const state = ((lo >>> bit) & 1) | (((hi >>> bit) & 1) << 1);
+    if (state === SW_OMM_TRI_STATE.Transparent) {
+      transparentTriCount++;
+      resolvedSubtris += SW_OMM_SUBTRIS_PER_BLOCK;
+    } else if (state === SW_OMM_TRI_STATE.Opaque) {
+      opaqueTriCount++;
+      resolvedSubtris += SW_OMM_SUBTRIS_PER_BLOCK;
+    } else if (state === SW_OMM_TRI_STATE.Mixed) {
+      mixedTriCount++;
+      const mixedBase = packedWords[chunkBase]!;
+      const prefixMask = bit === 0 ? 0 : ((1 << bit) - 1) >>> 0;
+      let m = (hi & ~lo & prefixMask) >>> 0;
+      let rank = 0;
+      while (m !== 0) {
+        m &= m - 1;
+        rank++;
+      }
+      const blockBase = mixedBlocksWordOffset + (mixedBase + rank) * SW_OMM_BLOCK_WORDS;
+      for (let s = 0; s < SW_OMM_SUBTRIS_PER_BLOCK; s++) {
+        const sub = (packedWords[blockBase + (s >>> 4)]! >>> ((s & 15) << 1)) & 3;
+        if (sub === SW_OMM_SUB_STATE.Transparent || sub === SW_OMM_SUB_STATE.Opaque) {
+          resolvedSubtris++;
+        }
+      }
+    } else {
+      unknownTriCount++;
+    }
+  }
+  const exactWords = packedWords.length === expectedWords ? packedWords : packedWords.slice(0, expectedWords);
+  return Object.freeze({
+    triangleCount,
+    chunkCount,
+    mixedBlockCount,
+    packedWords: exactWords,
+    byteLength: exactWords.byteLength,
+    transparentTriCount,
+    opaqueTriCount,
+    mixedTriCount,
+    unknownTriCount,
+    theoreticalSkipRate: resolvedSubtris / Math.max(triangleCount * SW_OMM_SUBTRIS_PER_BLOCK, 1),
+    bytesPerTriangle: exactWords.byteLength / triangleCount
+  });
+}
+
+/**
+ * Convenience runtime/proving-ground helper: bakes `SparseOpacityMicromapN3` directly from a
+ * `Geometry`-like snapshot (`indices` + `uv0`/`uv`) and a MASK alpha source, attaching it if valid.
+ */
+export function buildGeometryOpacityMicromapN3(options: {
+  readonly indices: Uint16Array | Uint32Array | Uint8Array;
+  readonly uvs: Float32Array;
+  readonly alphaSource: AlphaTextureSampleSource;
+  readonly alphaCutoff?: number;
+  readonly alphaFactor?: number;
+  readonly isAlphaTested?: boolean;
+}): SparseOpacityMicromapN3 {
+  return buildSparseOpacityMicromapN3({
+    indices: options.indices,
+    uvs: options.uvs,
+    alphaSource: options.alphaSource,
+    alphaCutoff: options.alphaCutoff ?? 0.5,
+    alphaFactor: options.alphaFactor ?? 1,
+    isAlphaTested: options.isAlphaTested ?? true
+  });
 }
