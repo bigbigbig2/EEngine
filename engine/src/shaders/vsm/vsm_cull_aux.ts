@@ -458,7 +458,7 @@ struct PageHzbConstants {
 @group(0) @binding(0) var<uniform> hzb_constants: PageHzbConstants;
 @group(0) @binding(1) var<storage, read> hzb_allocation: VsmAllocation;
 @group(0) @binding(2) var hzb_atlas_depth: texture_depth_2d;
-@group(0) @binding(3) var<storage, read_write> hzb_aux_out: array<u32>;
+@group(0) @binding(3) var<storage, read_write> hzb_aux_out: array<atomic<u32>>;
 
 @compute @workgroup_size(${VSM_PAGE_HZB_AXIS}, ${VSM_PAGE_HZB_AXIS}, 1)
 fn build_page_hzb(
@@ -504,10 +504,10 @@ fn build_page_hzb(
   }
   let out_idx = hzb_constants.control.z + slot * ${VSM_PAGE_HZB_WORDS_PER_SLOT}u + lid.y * 8u + lid.x;
   if (out_idx < arrayLength(&hzb_aux_out)) {
-    hzb_aux_out[out_idx] = pack2x16unorm(vec2f(clamp(min_rz, 0.0, 1.0), clamp(max_rz, 0.0, 1.0)));
+    atomicStore(&hzb_aux_out[out_idx], pack2x16unorm(vec2f(clamp(min_rz, 0.0, 1.0), clamp(max_rz, 0.0, 1.0))));
   }
-  if (rec_idx == 0u && wg.y == 0u && lid.x == 0u && lid.y == 0u && arrayLength(&hzb_aux_out) > 11u) {
-    hzb_aux_out[11] = hzb_aux_out[11] | 4u;
+  if (lid.x == 0u && lid.y == 0u && arrayLength(&hzb_aux_out) > 11u) {
+    atomicOr(&hzb_aux_out[11], 4u);
   }
 }
 `;

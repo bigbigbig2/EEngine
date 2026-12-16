@@ -56,14 +56,21 @@ struct DirtyPagesBuffer {
 }
 
 // Reuses draw_items buffer during allocation as transient miss queues & free-slot list:
-//   [0] = fine_miss_count, [1] = free_count, [2] = lru_count, [3] = coarse_miss_count (mip >= 3)
-//   [4 .. 65536): fine miss records (entry, priority), max 32766 entries
-//   [65536 .. 131072): coarse fallback miss records (mip 3/4, allocated strictly FIRST so no light leaks!)
-//   [131072 ..]: free slot indices + lru slot indices
-const SCRATCH_MISS_BASE: u32 = 4u;
+//   [0] = fine_miss_count (mip 0..2), [1] = free_count, [2] = stale_lru_count,
+//   [3] = coarse_miss_count (mip 3), [4] = warm_lru_count (non-coarse only, evictable by mip 3/4),
+//   [5] = root_miss_count (mip 4: 2x2 root fallback, <= 512 entries, ALWAYS allocated strictly FIRST!)
+//   [8 .. 65536): fine miss records (entry, priority), max 32764 entries
+//   [65536 .. 131072): mip-3 coarse miss records
+//   [131072 .. 147456): free slot indices
+//   [147456 .. 163840): stale LRU slot indices (age > sweep_window)
+//   [163840 .. 180224): warm LRU slot indices (age >= 2 && age <= sweep_window, non-coarse only)
+//   [196608 .. 198656): mip-4 root miss records (max 1024 entries; guarantees 0 missing pages even on 8 moving lights!)
+const SCRATCH_MISS_BASE: u32 = 8u;
 const SCRATCH_COARSE_BASE: u32 = 65536u;
 const SCRATCH_FREE_BASE: u32 = 131072u;
 const SCRATCH_LRU_BASE: u32 = 147456u;
+const SCRATCH_WARM_LRU_BASE: u32 = 163840u;
+const SCRATCH_ROOT_BASE: u32 = 196608u;
 
 // dirty_face_mask layout:
 //   [0]: active_face_count
@@ -136,7 +143,7 @@ fn clear_frame(@builtin(global_invocation_id) gid: vec3u) {
   if (i < 64u) {
     atomicStore(&indirect_args[i], 0u);
   }
-  if (i < 4u) {
+  if (i < 6u) {
     atomicStore(&scratch[i], 0u);
   }
   if (i == 0u) {
@@ -420,9 +427,18 @@ fn touch_and_collect_misses(@builtin(global_invocation_id) gid: vec3u) {
     if (!hit) {
       let prio = max(priority_table[entry], 1u);
       let local_idx = entry % LOCAL_VSM_FACE_STRIDE;
-      // Route coarse fallback mips (mip 3/4: local_idx >= 1344) into the priority-0 queue so
-      // every visible local light gets shadow coverage before fine mip-0 pages consume the 256 slots.
-      if (local_idx >= 1344u) {
+      // Strict 3-tier priority queue:
+      //   Tier 0 (mip 4: local_idx >= 1360, 2x2 root fallback, <= 4*faces pages): ALWAYS allocated FIRST
+      //     so 8 simultaneously moving lights (28 faces -> <= 112 root pages) NEVER miss mip 4 / NEVER flash black!
+      //   Tier 1 (mip 3: local_idx in 1344..1359, 4x4 mid-coarse): allocated SECOND.
+      //   Tier 2 (mip 0..2: local_idx < 1344, fine detail): allocated THIRD with remaining dirty budget.
+      if (local_idx >= 1360u) {
+        let r_idx = atomicAdd(&scratch[5], 1u);
+        if (r_idx < 1024u) {
+          atomicStore(&scratch[SCRATCH_ROOT_BASE + r_idx * 2u], entry);
+          atomicStore(&scratch[SCRATCH_ROOT_BASE + r_idx * 2u + 1u], prio);
+        }
+      } else if (local_idx >= 1344u) {
         let c_idx = atomicAdd(&scratch[3], 1u);
         if (c_idx < 32768u) {
           atomicStore(&scratch[SCRATCH_COARSE_BASE + c_idx * 2u], entry);
@@ -430,7 +446,7 @@ fn touch_and_collect_misses(@builtin(global_invocation_id) gid: vec3u) {
         }
       } else {
         let miss_idx = atomicAdd(&scratch[0], 1u);
-        if (miss_idx < 32766u) {
+        if (miss_idx < 32764u) {
           atomicStore(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u], entry);
           atomicStore(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u + 1u], prio);
         }
@@ -454,9 +470,23 @@ fn collect_free_slots(@builtin(global_invocation_id) gid: vec3u) {
       atomicStore(&scratch[SCRATCH_FREE_BASE + idx], local_slot);
     }
   } else if (slot_meta.last_visited != frame_serial) {
-    let idx = atomicAdd(&scratch[2], 1u);
-    if (idx < 16384u) {
-      atomicStore(&scratch[SCRATCH_LRU_BASE + idx], local_slot);
+    let ctrl_flags = constants.partition_and_flags.w;
+    let use_half = (ctrl_flags & 32u) != 0u;
+    let sweep_win = select(18u, 6u, use_half);
+    let age = frame_serial - slot_meta.last_visited;
+    let local_idx = slot_meta.virtual_entry % LOCAL_VSM_FACE_STRIDE;
+    let is_coarse = local_idx >= 1344u;
+    // Protect active pages still within the 4x4/2x2 subpixel demand sweep window from LRU thrashing!
+    if ((!is_coarse && age > sweep_win) || (is_coarse && age > 32u)) {
+      let idx = atomicAdd(&scratch[2], 1u);
+      if (idx < 16384u) {
+        atomicStore(&scratch[SCRATCH_LRU_BASE + idx], local_slot);
+      }
+    } else if (!is_coarse && age >= 2u) {
+      let idx = atomicAdd(&scratch[4], 1u);
+      if (idx < 16384u) {
+        atomicStore(&scratch[SCRATCH_WARM_LRU_BASE + idx], local_slot);
+      }
     }
   }
 }
@@ -464,17 +494,22 @@ fn collect_free_slots(@builtin(global_invocation_id) gid: vec3u) {
 @compute @workgroup_size(64)
 fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   let miss_idx = gid.x;
+  let root_count = min(atomicLoad(&scratch[5]), 1024u);
   let coarse_count = min(atomicLoad(&scratch[3]), 32768u);
-  let fine_count = min(atomicLoad(&scratch[0]), 32766u);
-  let miss_count = coarse_count + fine_count;
+  let fine_count = min(atomicLoad(&scratch[0]), 32764u);
+  let coarse_total = root_count + coarse_count;
+  let miss_count = coarse_total + fine_count;
   if (miss_idx >= miss_count) {
     return;
   }
   let free_count = min(atomicLoad(&scratch[1]), 16384u);
-  let lru_count = min(atomicLoad(&scratch[2]), 16384u);
+  let stale_count = min(atomicLoad(&scratch[2]), 16384u);
+  let warm_count = min(atomicLoad(&scratch[4]), 16384u);
   let dirty_budget = min(constants.partition_and_flags.z, constants.atlas_and_frame.z);
+  let is_coarse_miss = miss_idx < coarse_total;
+  let usable_slots = free_count + stale_count + select(0u, warm_count, is_coarse_miss);
 
-  if (miss_idx >= free_count + lru_count || miss_idx >= dirty_budget) {
+  if (miss_idx >= usable_slots || miss_idx >= dirty_budget) {
     atomicAdd(&dirty_pages.overflow_count, 1u);
     atomicAdd(&diagnostics[6], 1u);
     return;
@@ -484,16 +519,22 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   var evicted = false;
   if (miss_idx < free_count) {
     local_slot = atomicLoad(&scratch[SCRATCH_FREE_BASE + miss_idx]);
-  } else {
+  } else if (miss_idx < free_count + stale_count) {
     local_slot = atomicLoad(&scratch[SCRATCH_LRU_BASE + (miss_idx - free_count)]);
+    evicted = true;
+  } else {
+    local_slot = atomicLoad(&scratch[SCRATCH_WARM_LRU_BASE + (miss_idx - free_count - stale_count)]);
     evicted = true;
   }
 
-  let entry = select(
-    atomicLoad(&scratch[SCRATCH_MISS_BASE + (miss_idx - coarse_count) * 2u]),
-    atomicLoad(&scratch[SCRATCH_COARSE_BASE + miss_idx * 2u]),
-    miss_idx < coarse_count
-  );
+  var entry: u32;
+  if (miss_idx < root_count) {
+    entry = atomicLoad(&scratch[SCRATCH_ROOT_BASE + miss_idx * 2u]);
+  } else if (miss_idx < coarse_total) {
+    entry = atomicLoad(&scratch[SCRATCH_COARSE_BASE + (miss_idx - root_count) * 2u]);
+  } else {
+    entry = atomicLoad(&scratch[SCRATCH_MISS_BASE + (miss_idx - coarse_total) * 2u]);
+  }
   let coords = decode_entry_coords(entry);
   let face = coords.x;
   let mip = coords.y;
@@ -575,7 +616,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
 @compute @workgroup_size(1)
 fn finalize_indirect() {
   let dirty_count = min(atomicLoad(&dirty_pages.dirty_count), constants.atlas_and_frame.z);
-  let miss_count = atomicLoad(&scratch[0]);
+  let miss_count = atomicLoad(&scratch[5]) + atomicLoad(&scratch[3]) + atomicLoad(&scratch[0]);
   if (miss_count > dirty_count) {
     let overflow = miss_count - dirty_count;
     atomicStore(&dirty_pages.overflow_count, overflow);

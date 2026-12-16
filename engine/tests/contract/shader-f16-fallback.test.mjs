@@ -11,6 +11,7 @@ import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
+  opaqueDeferredLocalVsmMaskWgsl,
   opaqueDeferredSunShadowWgsl
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 
@@ -48,16 +49,23 @@ test("M4: Pass 2B Env/GI and Pass 2G Half-Res GI emit clean f32 fallback, valid 
   }
 });
 
-test("M4: Pass 2A evaluates 1-tap contact shadow before 14-tap Local VSM, fast-rejects out-of-range lights, and skips zero DRAM writes", () => {
+test("M4: Pass 2A decouples Local VSM mask from OpenPBR BRDF, combines contact shadow before mask read, and skips zero DRAM writes", () => {
   const localCode = opaqueDeferredLocalLightWgsl(ENV_PROFILE);
   const contactIdx = localCode.indexOf("local_contact_shadow_mask, cs_coord");
-  const vsmIdx = localCode.indexOf("shadow = min(shadow, vsm_sample_local_shadow(");
-  assert.ok(contactIdx > 0 && vsmIdx > 0, "both local contact shadow and Local VSM must be present");
-  assert.ok(contactIdx < vsmIdx, "1-tap local contact shadow must run before 14-tap Local VSM");
+  const vsmIdx = localCode.indexOf("local_vsm_vis_mask[");
+  assert.ok(contactIdx > 0 && vsmIdx > 0, "both local contact shadow and precomputed Local VSM mask must be present");
+  assert.ok(contactIdx < vsmIdx, "1-tap local contact shadow must run before Local VSM mask lookup");
+  assert.doesNotMatch(localCode, /vsm_sample_local_shadow\(/);
+  assert.match(localCode, /var<storage, read> lighting_directory/);
   assert.match(localCode, /if\s*\(dist2 >= bound \* bound\)/);
   assert.match(localCode, /1\.0 \/ \(distance_effective \* distance_effective\)/);
   assert.match(localCode, /if\s*\(pre_range\.count == 0u\)/);
   assert.match(localCode, /textureStore\(local_direct_out,/);
+
+  const maskCode = opaqueDeferredLocalVsmMaskWgsl();
+  assert.match(maskCode, /vsm_sample_local_shadow\(/);
+  assert.match(maskCode, /var<storage, read> lighting_directory/);
+  assert.doesNotMatch(maskCode, /re_direct_physical\(/);
 });
 
 test("M4: Pass 2B isolates VSM VGPRs into zero-V5 Sun Shadow Pass and gates Sun VSM at night when sun_active is false", () => {

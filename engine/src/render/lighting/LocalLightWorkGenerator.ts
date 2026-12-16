@@ -658,8 +658,23 @@ export class LocalLightWorkGenerator {
         { binding: 8, resource: depth }
       ]
     });
+    // Fuse consecutive LocalLightWork dispatches into a single compute pass (saves 10+ compute-pass
+    // barriers/timestamp writes per frame while preserving WebGPU per-dispatch storage/indirect sync).
+    let activePass: GPUComputePassEncoder | null = null;
+    const ensurePass = (): GPUComputePassEncoder => {
+      if (activePass === null) {
+        activePass = beginNativeComputePass(encoder, 162, { label: "LocalLightWork/build" });
+      }
+      return activePass;
+    };
+    const endPass = (): void => {
+      if (activePass !== null) {
+        activePass.end();
+        activePass = null;
+      }
+    };
     const dispatch = (entry: string, groups: number, y = 1, indirect = false): void => {
-      const pass = beginNativeComputePass(encoder, 162, { label: `LocalLightWork/${entry}` });
+      const pass = ensurePass();
       pass.setPipeline(this.pipelines.get(entry)!);
       pass.setBindGroup(0, indirect ? state.pairGroup! : group);
       if (indirect) {
@@ -667,16 +682,14 @@ export class LocalLightWorkGenerator {
       } else {
         pass.dispatchWorkgroups(groups, y);
       }
-      pass.end();
     };
     const scan = (start: number, end: number): void => {
       for (let index = start; index < end; index++) {
         const step = state.scans[index]!;
-        const pass = beginNativeComputePass(encoder, 163, { label: `LocalLightWork/${step.stage.entry}` });
+        const pass = ensurePass();
         pass.setPipeline(this.pipelines.get(step.stage.entry)!);
         pass.setBindGroup(0, step.group);
         pass.dispatchWorkgroups(step.stage.groups);
-        pass.end();
       }
     };
     dispatch("bounds", Math.ceil(frame.request.publication.ids.length / 64));
@@ -688,6 +701,7 @@ export class LocalLightWorkGenerator {
       Math.ceil(frame.request.view.height / 32)
     );
     if (inputs?.media) {
+      endPass();
       const pipeline = this.pipelines.get("media_occupancy")!;
       const pass = beginNativeComputePass(encoder, 267, { label: "Fog/local light receiver union" });
       pass.setPipeline(pipeline);
@@ -710,6 +724,7 @@ export class LocalLightWorkGenerator {
       pass.end();
     }
     if (inputs?.transparent) {
+      endPass();
       const receiver = inputs.transparent;
       receiver.execution.selectBatches(command, () => {
         const dispatchBuffer = command.allocateTransientBuffer(
@@ -766,6 +781,7 @@ export class LocalLightWorkGenerator {
     dispatch("scatter_schedule", 1);
     dispatch("scatter", 0, 1, true);
     dispatch("finalize", Math.ceil(state.clusters / 64));
+    endPass();
   }
 
   abort(frame: LocalLightWorkFrame): void {

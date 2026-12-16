@@ -188,7 +188,14 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalContactShadows?: boolean;
   readonly hasShadowedRectAreaLights?: boolean;
   readonly hasUnshadowedRectAreaLights?: boolean;
+  readonly hasPunctualLocalLights?: boolean;
+  readonly activeShadowedRectAreaLightCount?: number;
+  readonly hasDirectionalLights?: boolean;
   readonly admittedLocalLightCount?: number;
+  readonly localLightsOverlapTransparentCasters?: boolean;
+  readonly hasMovingInstances?: boolean;
+  readonly autoExposureEnabled?: boolean;
+  readonly cameraUnjitteredViewProj?: ArrayLike<number>;
   readonly lightRevision?: number;
   readonly lightTopologyRevision?: number;
   readonly restirReset?: boolean;
@@ -2758,7 +2765,14 @@ export class NativeSurface {
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
         hasUnshadowedRectAreaLights: resolve?.hasUnshadowedRectAreaLights,
+        hasPunctualLocalLights: resolve?.hasPunctualLocalLights,
+        activeShadowedRectAreaLightCount: resolve?.activeShadowedRectAreaLightCount,
+        hasDirectionalLights: resolve?.hasDirectionalLights,
         admittedLocalLightCount: resolve?.admittedLocalLightCount,
+        localLightsOverlapTransparentCasters: resolve?.localLightsOverlapTransparentCasters,
+        hasMovingInstances: resolve?.hasMovingInstances,
+        autoExposureEnabled: resolve?.autoExposureEnabled,
+        cameraUnjitteredViewProj: resolve?.cameraUnjitteredViewProj,
         lightRevision: resolve?.lightRevision,
         lightTopologyRevision: resolve?.lightTopologyRevision,
         restirReset: resolve?.restirReset,

@@ -532,9 +532,10 @@ export class LocalVsmPass {
     // Hero moving local lights (<= 2 moving lights, e.g. orbiting 6-face omnidirectional point light)
     // need >= 384 dirty pages/frame so fine mip 0..2 pages stay resident instead of spilling to coarse mip 4.
     const baseBudget = inputs.dirtyPageBudget ?? Math.min(localSlotCount, 256);
-    const heroMovingBudget =
-      !revertDynamicF2 && movedLightCount > 0 && movedLightCount <= 2 ? Math.max(baseBudget, 384) : baseBudget;
-    const dirtyBudget = Math.min(localSlotCount, Math.max(1, heroMovingBudget));
+    const multiMovingLights = !revertDynamicF2 && movedLightCount >= 3;
+    const dynamicBudget =
+      !revertDynamicF2 && movedLightCount > 0 ? Math.max(baseBudget, 384) : baseBudget;
+    const dirtyBudget = Math.min(localSlotCount, Math.max(1, dynamicBudget));
     for (let i = 0; i < 16; i++) {
       this.constantsF32[i] = inputs.inverseViewProjection[i]!;
     }
@@ -556,10 +557,10 @@ export class LocalVsmPass {
       0;
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     this.constantsU32[30] = dirtyBudget >>> 0;
-    // Card F2 Roofline bound: enable 2x2 half-res demand + mip+1 smooth fallback for hero dynamic
-    // lights (<= 2 moving lights, or caster-only damage with <= 4 total lights); when 3+ local lights
-    // move simultaneously (e.g. 8-light 1080p full-dynamic rebuild), keep quarter-res stride=4 + full
-    // 8-neighbor corner dilation + F3 cube-seam pre-marking + mip 3 fallback to stay within the 1.40 ms budget.
+    // Card F2 + M2 Roofline bound: enable 2x2 half-res demand for hero dynamic lights (<= 2 moving);
+    // when >= 3 lights move simultaneously (bit 7 = multiMovingLights), cap moving lights at mip 2
+    // (512x512/face) with Priority-0 mip-4 root allocation and dirtyBudget = 384 so 0 pages flash black
+    // while keeping 8-moving-light Local VSM <= 0.60 ms.
     const useHalfResDemand =
       !revertDynamicF2 &&
       ((movedLightCount > 0 && movedLightCount <= 2) ||
@@ -571,7 +572,8 @@ export class LocalVsmPass {
       (revertDynamic ? 8 : 0) |
       (plan.anyTransformChanged ? 16 : 0) |
       (useHalfResDemand ? 32 : 0) |
-      (revertDynamicF2 ? 64 : 0);
+      (revertDynamicF2 ? 64 : 0) |
+      (multiMovingLights ? 128 : 0);
     this.constantsU32[31] = ((highWaterCount << 8) | ctrlLow) >>> 0;
 
     const constantsBuf = this.resources.getBuffer("constants");

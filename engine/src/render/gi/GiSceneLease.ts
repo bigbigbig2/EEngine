@@ -100,7 +100,8 @@ export class GiSceneLease {
     private readonly device: GPUDevice,
     private readonly scene: GpuScene,
     private readonly accounting: ResourceAccounting | undefined,
-    private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined
+    private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined,
+    private readonly accountingOwner = "GI/query candidate"
   ) {
     const minStorageBuffers = 12;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
@@ -599,7 +600,8 @@ export class GiSceneLease {
           true,
           false,
           // Clipmap-scoped lease: rays exiting the leased domain return Unknown (Anchor A3).
-          domain
+          domain,
+          this.accountingOwner
         );
       } catch (error) {
         transforms.destroy();

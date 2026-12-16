@@ -16,6 +16,12 @@ const FACTS = [
     "Encoded indirect commands including empty buckets",
   ],
   [
+    "transparency.refractiveIndirectDraws",
+    "NativeTransparency",
+    "draw",
+    "Encoded solid-glass refractive indirect commands including empty buckets",
+  ],
+  [
     "transparency.attachmentBytes",
     "NativeTransparency",
     "byte",

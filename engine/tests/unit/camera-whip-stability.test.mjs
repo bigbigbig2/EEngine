@@ -8,10 +8,6 @@ import {
   streamingCameraState
 } from "../../.test-dist/render/pipeline/StreamingCamera.js";
 import {
-  RESTIR_DI_GLOSSY_R_MIN,
-  RESTIR_DI_GLOSSY_R_MAX
-} from "../../.test-dist/shaders/restir_di.js";
-import {
   giScreenProbeScreenTraceWgsl,
   giEdgeStabilizeWgsl
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
@@ -63,9 +59,7 @@ test("StreamingCamera treats fast 45-deg whips as moving without cancelling requ
   assert.equal(streamingCameraState(prev, snapCam, out2), "cut");
 });
 
-test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA against regressions", () => {
-  assert.ok(RESTIR_DI_GLOSSY_R_MIN >= 0.35 && RESTIR_DI_GLOSSY_R_MAX >= 0.5);
-
+test("Whip-motion shader invariants guard GI, SSSR, and NativeTSR/TAA against regressions", () => {
   const traceWgsl = giScreenProbeScreenTraceWgsl(false, 4);
   assert.ok(traceWgsl.includes("wg_top_blocks"));
 

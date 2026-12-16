@@ -93,9 +93,19 @@ export type SceneFrameBindings = Readonly<{
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
   sharedShadowVolumeOwner?: import("../lighting/SharedShadowVolumePass.js").SharedShadowVolumePass;
+  shadowAccel?: import("../lighting/ShadowAccelerationOwner.js").ShadowAccelerationOwner | null;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
+  transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
+  /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
+  localLightsOverlapTransparentCasters?: boolean;
+  /** True when at least one rigid scene instance moved on this frame. */
+  hasMovingInstances?: boolean;
+  /** Conservative upper bound (meters) on distance from camera to any frustum-visible receiver AABB. */
+  maxVisibleReceiverDistM?: number;
+  /** True when GPU auto-exposure is active (pre-exposure buffer can vary frame-to-frame). */
+  autoExposureEnabled?: boolean;
   lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
   lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
   precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;

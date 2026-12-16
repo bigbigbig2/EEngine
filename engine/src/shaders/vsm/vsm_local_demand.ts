@@ -213,24 +213,30 @@ fn main(
       );
       let vsm_texel_world = (2.0 * clip.w / focal_scale) / LOCAL_VSM_VIRTUAL_RESOLUTION;
       let ratio = (world_pixel * 1.5) / max(vsm_texel_world, 1e-6);
-      let mip = min(u32(floor(log2(max(ratio, 1.0)))), LOCAL_VSM_MIP_COUNT - 1u);
+      let any_dynamic_frame = (ctrl_flags & 8u) == 0u && (ctrl_flags & 22u) != 0u;
+      let light_moved = any_dynamic_frame && (header_moved || (ctrl_flags & 6u) != 0u);
+      let multi_moving = (ctrl_flags & 128u) != 0u;
+      let revert_f2 = (ctrl_flags & 64u) != 0u;
+      // Cap multi-light scenes (> 12 faces, e.g. 3..8 point/spot lights competing for 1024 physical slots)
+      // at mip 1 (1024x1024/face = 6 Mpx/point-light) when static, and mip 2 (512x512/face) when >= 3 lights
+      // move simultaneously so 100% of mip 4/3/2 pages fit inside the per-frame dirty budget with 0 black flashes
+      // and <= 0.60 ms GPU time (automatically refining back to mip 1 when lights stop moving!).
+      let static_min_mip = select(0u, 1u, constants.viewport_and_lights.w > 12u);
+      let min_mip = select(static_min_mip, max(static_min_mip, 2u), !revert_f2 && multi_moving && light_moved);
+      let mip = clamp(u32(floor(log2(max(ratio, 1.0)))), min_mip, LOCAL_VSM_MIP_COUNT - 1u);
       let axis = local_vsm_mip_axis(mip);
       let axis_f = f32(axis);
       let max_p = vec2u(axis - 1u);
       let page_xy = min(vec2u(uv * axis_f), max_p);
       mark_entry_fast(local_vsm_entry_index(face_idx, mip, page_xy));
 
-      let any_dynamic_frame = (ctrl_flags & 8u) == 0u && (ctrl_flags & 22u) != 0u;
-      let light_moved = any_dynamic_frame && (header_moved || (ctrl_flags & 6u) != 0u);
-      let revert_f2 = (ctrl_flags & 64u) != 0u;
-      let border_texels = select(6.5, 4.5, revert_f2);
+      let border_texels = select(select(16.5, 8.5, multi_moving && light_moved), 4.5, revert_f2);
       let margin_uv = border_texels / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
-      if (light_moved) {
-        // Card F2: when a local light or caster moves, dilate across ALL 8 page neighbors (including
-        // the 4 diagonal corners) over the 6.5-texel PCF+bias margin, and seed mip+1 + mip 3 so
-        // dynamic shadow edges never drop corner pages or fall through to an 8x-16x coarse bias cliff.
-        let lo_xy = min(vec2u(max(uv - vec2f(margin_uv), vec2f(0.0)) * axis_f), max_p);
-        let hi_xy = min(vec2u(min(uv + vec2f(margin_uv), vec2f(0.999999)) * axis_f), max_p);
+      // Always dilate same-face neighbor pages within the cross-page PCF/PCSS margin (even on
+      // static frames!) so BORDER=0 cross-page taps never hit a coarser mip cliff or missing page.
+      let lo_xy = min(vec2u(max(uv - vec2f(margin_uv), vec2f(0.0)) * axis_f), max_p);
+      let hi_xy = min(vec2u(min(uv + vec2f(margin_uv), vec2f(0.999999)) * axis_f), max_p);
+      if (any(lo_xy != page_xy) || any(hi_xy != page_xy)) {
         if (revert_f2) {
           if (lo_xy.x != page_xy.x) {
             mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(lo_xy.x, page_xy.y)));
@@ -252,12 +258,14 @@ fn main(
               }
             }
           }
-          if (use_half && mip + 1u < 3u) {
-            let next_mip = mip + 1u;
-            let nm_axis = local_vsm_mip_axis(next_mip);
-            let nm_xy = min(vec2u(uv * f32(nm_axis)), vec2u(nm_axis - 1u));
-            mark_entry_fast(local_vsm_entry_index(face_idx, next_mip, nm_xy));
-          }
+        }
+      }
+      if (light_moved) {
+        if (!revert_f2 && use_half && mip + 1u < 3u) {
+          let next_mip = mip + 1u;
+          let nm_axis = local_vsm_mip_axis(next_mip);
+          let nm_xy = min(vec2u(uv * f32(nm_axis)), vec2u(nm_axis - 1u));
+          mark_entry_fast(local_vsm_entry_index(face_idx, next_mip, nm_xy));
         }
         if (mip < 3u) {
           let m3_axis = local_vsm_mip_axis(3u);
@@ -306,13 +314,24 @@ fn main(
                     let m3_pxy = min(vec2u(adj_uv * f32(m3_ax)), vec2u(m3_ax - 1u));
                     mark_entry_fast(local_vsm_entry_index(adj_face, 3u, m3_pxy));
                   }
+                  if (mip < LOCAL_VSM_MIP_COUNT - 1u) {
+                    let m4_ax = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
+                    let m4_pxy = min(vec2u(adj_uv * f32(m4_ax)), vec2u(m4_ax - 1u));
+                    mark_entry_fast(local_vsm_entry_index(adj_face, LOCAL_VSM_MIP_COUNT - 1u, m4_pxy));
+                  }
                 }
               }
             }
           }
+          // Guarantee coarse mip 4 fallback is always resident on the primary face near cube edges.
+          if (mip < LOCAL_VSM_MIP_COUNT - 1u) {
+            let p4_ax = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
+            let p4_xy = min(vec2u(uv * f32(p4_ax)), vec2u(p4_ax - 1u));
+            mark_entry_fast(local_vsm_entry_index(face_idx, LOCAL_VSM_MIP_COUNT - 1u, p4_xy));
+          }
         }
       }
-      if (mip < LOCAL_VSM_MIP_COUNT - 1u && (light_moved || (lane & 7u) == 0u)) {
+      if (mip < LOCAL_VSM_MIP_COUNT - 1u) {
         let coarse_axis = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
         let coarse_xy = min(vec2u(uv * f32(coarse_axis)), vec2u(coarse_axis - 1u));
         mark_entry_fast(local_vsm_entry_index(face_idx, LOCAL_VSM_MIP_COUNT - 1u, coarse_xy));

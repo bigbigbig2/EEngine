@@ -21,6 +21,8 @@ import {
 
 export interface LocalVsmDirectorSettings {
   readonly enabled: boolean;
+  /** Keep LOCAL_VSM_RAYTRACED_SHADOW_ID on shadowed Point/Spot lights even when Local VSM rasterization is bypassed (`enabled: false`, e.g. >16 lights routed to CWBVH-8 MegaLightsV2). */
+  readonly raytracedShadowsEnabled?: boolean;
   readonly filterMode: LocalVsmFilterMode;
   readonly normalBias: number;
   readonly maxLights?: number;
@@ -401,7 +403,7 @@ export class LocalVsmDirector {
       let nextId = entry ? entry.lightIndex : -1;
       if (
         !entry &&
-        settings.enabled &&
+        (settings.enabled || settings.raytracedShadowsEnabled === true) &&
         light.casts_shadow &&
         hasPositiveRadiance(light) &&
         (isPointLight(light) || isSpotLight(light))

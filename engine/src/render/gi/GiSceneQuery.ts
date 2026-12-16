@@ -393,9 +393,10 @@ export class GiSceneQuery extends GiGpuOwner {
     cacheTriangles = true,
     readonly wide = true,
     readonly domain?: GiSceneQueryDomain,
-    precomputedIndex?: GiSceneCwbvh8Index
+    precomputedIndex?: GiSceneCwbvh8Index,
+    accountingOwner = "GI/query candidate"
   ) {
-    super(device, "GI/query candidate", maximumBytes, accounting);
+    super(device, accountingOwner, maximumBytes, accounting);
     this.index = precomputedIndex ?? giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
@@ -626,7 +627,8 @@ export class GiSceneQuery extends GiGpuOwner {
     accounting?: ResourceAccounting,
     cacheTriangles = true,
     wide = true,
-    domain?: GiSceneQueryDomain
+    domain?: GiSceneQueryDomain,
+    accountingOwner = "GI/query candidate"
   ): Promise<GiSceneQuery> {
     const banks = leases[0]?.banks;
     const bankCount = banks?.length ?? 0;
@@ -661,7 +663,8 @@ export class GiSceneQuery extends GiGpuOwner {
       cacheTriangles,
       wide,
       domain,
-      index
+      index,
+      accountingOwner
     );
   }
 
@@ -1105,6 +1108,10 @@ export class GiSceneQuery extends GiGpuOwner {
 
   get hasTransparentShadowCasters(): boolean {
     return this.shadowHasTransparentCasters;
+  }
+
+  get hasAlphaOmmShadowCasters(): boolean {
+    return this.shadowOmmWords !== null;
   }
 
   /**

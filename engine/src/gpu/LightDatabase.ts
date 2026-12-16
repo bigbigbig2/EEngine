@@ -787,8 +787,14 @@ export class GPULightCollection {
   get hasShadowedRectAreaLights(): boolean {
     return this.activeShadowedRectAreaCount > 0;
   }
+  get activeShadowedRectAreaLightCount(): number {
+    return this.activeShadowedRectAreaCount;
+  }
   get hasUnshadowedRectAreaLights(): boolean {
     return this.activeUnshadowedRectAreaCount > 0;
+  }
+  get hasPunctualLocalLights(): boolean {
+    return this.activeLocalIds.length > this.activeShadowedRectAreaCount + this.activeUnshadowedRectAreaCount;
   }
   private previousPointCount = 0;
   private previousSpotCount = 0;

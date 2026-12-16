@@ -13,6 +13,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly localLights: boolean;
   readonly localShadows: boolean;
   readonly localContactShadows: boolean;
+  /** M2 Roofline specialization: when false (punctual-only scenes), strips LTC LUT + rect shader path. */
+  readonly hasRectAreaLights?: boolean;
   readonly ambientOcclusion: "off" | "scalar" | "directional";
   readonly reflections: "off" | "base" | "base-coat";
   readonly hasCoat?: boolean;

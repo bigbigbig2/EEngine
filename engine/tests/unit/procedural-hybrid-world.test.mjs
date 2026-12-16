@@ -17,10 +17,7 @@ import {
 } from "../../.test-dist/procedural/ProceduralGeometrySdk.js";
 import { analyzeGltfForHybridProcedural } from "../../../tools/reverse-procedural/analyze-scene.mjs";
 import { vsmLocalMaskedRasterWgsl } from "../../.test-dist/shaders/vsm/vsm_local_raster.js";
-import {
-  opaqueDeferredRestirModeBInitialWgsl,
-  opaqueDeferredRestirModeBSpatialWgsl
-} from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+import { megaLightsV2StochRayGenWgsl } from "../../.test-dist/shaders/lighting/megalights_v2.js";
 
 function assertOutwardWindingAndFinite(name, part, allowDoubleSided = false) {
   const { positions, normals, uvs, colors, colorChannels, indices } = part;
@@ -300,25 +297,9 @@ test("LocalVSM masked raster WGSL binds NativeMaterialInputs slots and excludes 
   assert.ok(!fragStruct.includes("@builtin(clip_distances)"), "MaskedFragIn must not carry vertex-only clip_distances");
 });
 
-test("ReSTIR DI Mode B WGSL evaluates abi_ok branchlessly and exits uniformly before workgroupBarrier", () => {
-  const initWgsl = opaqueDeferredRestirModeBInitialWgsl();
-  const spatialWgsl = opaqueDeferredRestirModeBSpatialWgsl({
-    localLights: true,
-    localShadows: true,
-    localContactShadows: false,
-    ambientOcclusion: "directional",
-    physicalSun: true,
-    sunShadows: true
-  });
-  for (const [label, code] of [
-    ["ModeBInitial", initWgsl],
-    ["ModeBSpatial", spatialWgsl]
-  ]) {
-    assert.ok(code.includes("let abi_diff ="), `${label}: expected branchless bitwise abi_diff`);
-    assert.ok(code.includes("let abi_ok = abi_diff == 0u;"), `${label}: expected abi_ok = abi_diff == 0u`);
-    const abiExitIdx = code.indexOf("if (!abi_ok");
-    const firstBarrierIdx = code.indexOf("workgroupBarrier()");
-    assert.ok(abiExitIdx > 0 && firstBarrierIdx > 0, `${label}: expected both abi_ok check and workgroupBarrier`);
-    assert.ok(abiExitIdx < firstBarrierIdx, `${label}: uniform !abi_ok early exit must precede workgroupBarrier()`);
-  }
+test("MegaLightsV2 StochRayGen uses parallel workgroup prefix-sum with uniform workgroupUniformLoad guards before barriers", () => {
+  const rayGenWgsl = megaLightsV2StochRayGenWgsl(true);
+  assert.ok(rayGenWgsl.includes("workgroupUniformLoad(&wg_tile_valid_u)"), "expected uniform tile-valid early exit");
+  assert.ok(rayGenWgsl.includes("workgroupUniformLoad(&wg_stoch_cnt_u)"), "expected uniform stoch_n early exit");
+  assert.ok(!rayGenWgsl.includes("if (lid == 0u && atomicLoad(&wg_tile_valid)"), "must not run lid==0 serial CDF loop");
 });

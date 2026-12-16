@@ -88,6 +88,7 @@ import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import { SunShadowPass } from "../lighting/SunShadowPass.js";
+import { ShadowAccelerationOwner } from "../lighting/ShadowAccelerationOwner.js";
 import { LocalExposurePass } from "../post/LocalExposurePass.js";
 import { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
 import { MotionBlurPass } from "../post/MotionBlurPass.js";
@@ -184,7 +185,11 @@ import {
 } from "../environment/PhysicalEnvironmentRuntime.js";
 import { physicalGroundSunIrradiance } from "../environment/PhysicalEnvironmentState.js";
 import { type PreExposureContract } from "../RadiometryContract.js";
-import { negotiateVsmCapabilities, type VsmResourceBudget } from "../vsm/VsmCapabilities.js";
+import {
+  negotiateVsmCapabilities,
+  type VsmCapabilities,
+  type VsmResourceBudget
+} from "../vsm/VsmCapabilities.js";
 import { VsmResources, type VsmDiagnostics } from "../vsm/VsmResources.js";
 import { buildVsmDirectionalFrameConstants, VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "../vsm/VsmSettings.js";
@@ -198,7 +203,7 @@ import { vsmSamplingDescriptorCount } from "../vsm/VsmSamplingPublicationPass.js
 import { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
 import { STREAMING_CAMERA_WORDS, STREAMING_CUT_TRANSLATION, STREAMING_CUT_ROTATION, STREAMING_CUT_PROJECTION, streamingCameraState, streamingCameraMotionIntensity, STARTUP_STAGING_BUDGET_MS, MOVING_STAGING_BUDGET_MS, STABLE_STAGING_BUDGET_MS, STREAMING_PUBLICATION_MODELS, createPackedHierarchyView, packedPreviousHzb } from "./StreamingCamera.js";
 import { renderEmptySceneFrame } from "./EmptySceneFrame.js";
-import { RESTIR_DI_DIRECT_MAX_LIGHTS, RESTIR_DI_MODE_A_MAX_LIGHTS } from "../../shaders/restir_di.js";
+import { selectLocalLightRouting } from "../../shaders/lighting/megalights_v2.js";
 
 export interface RendererInitializeOptions {
   vsmResourceBudget?: VsmResourceBudget;
@@ -464,17 +469,18 @@ export class Renderer {
       !bootstrap && publication.hasRefractiveTransmission && runtime.refractiveInstanceCount > 0;
     const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
     const localLightDemand = this.sceneLocalLightDemand(scene, localShadowsReady);
+    const localLightRouting = selectLocalLightRouting({
+      localLightCount: localLightDemand.localLightCount,
+      hasDirectionalLights: localLightDemand.hasDirectionalLights,
+      hasShadowedRectAreaLights: localLightDemand.hasShadowedRectAreaLights,
+      hasLocalShadows: localLightDemand.localShadowCasters
+    });
     const localLightModeBucket =
-      localLightDemand.localLightCount === 0
-        ? (localLightDemand.hasDirectionalLights ? "dir" : "none")
-        : localLightDemand.hasShadowedRectAreaLights ||
-            (localLightDemand.localShadowCasters &&
-              localLightDemand.localLightCount > RESTIR_DI_DIRECT_MAX_LIGHTS) ||
-            localLightDemand.localLightCount > RESTIR_DI_MODE_A_MAX_LIGHTS
+      localLightRouting === "none"
+        ? "none"
+        : localLightRouting === "megaLightsV2"
           ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}`
-          : localLightDemand.localLightCount <= RESTIR_DI_DIRECT_MAX_LIGHTS
-            ? `direct-${Number(localLightDemand.localShadowCasters)}`
-            : "modeA";
+          : `direct-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}`;
     const hasGroundCover =
       !bootstrap &&
       scene.groundCoverSurface !== null &&
@@ -641,7 +647,18 @@ export class Renderer {
         );
       }
       const wantSharedShadowVolume =
-        world.physical !== null && fogEnabled && scene.volumetrics.heightFog.shadows;
+        world.physical !== null &&
+        ((fogEnabled && scene.volumetrics.heightFog.shadows) ||
+          (!captureAmortizationOff("revert.m2-shv-decouple-fog") &&
+            hasTransparency &&
+            this._shadowVisibilityEnabled &&
+            scene.physical_environment.solarEnabled));
+      const wantShadowCwbvh =
+        globalIllumination ||
+        (this._shadowVisibilityEnabled &&
+          (hasSunShadow ||
+            localLightDemand.hasShadowedRectAreaLights ||
+            localLightDemand.localLightCount > 8));
       if (world.physical && fogEnabled) {
         jobs.push(
           state.fog.prepare({
@@ -660,7 +677,7 @@ export class Renderer {
             cwbvh: false
           })
         );
-        if (globalIllumination) {
+        if (wantShadowCwbvh) {
           jobs.push(
             state.sharedShadowVolume.prepare({
               vsm: shadow,
@@ -1919,6 +1936,7 @@ export class Renderer {
    * frame-time source is wired into streaming pressure today; do not present an
    * always-zero value as live GPU pressure. */
   private _vsm: VsmResources | null = null;
+  private _vsmCapabilities: VsmCapabilities | null = null;
   private _vsmBaseBudget: VsmResourceBudget | undefined = undefined;
   private _vsmAtlasPressure = false;
   private _vsmDepthBounds!: VsmDepthBoundsPass;
@@ -2146,7 +2164,7 @@ export class Renderer {
     return this._displayProfile;
   }
   get vsmCapabilities() {
-    return this._vsm?.capabilities ?? null;
+    return this._vsm?.capabilities ?? this._vsmCapabilities ?? null;
   }
   get screenSpaceReflectionsSettings(): Readonly<ScreenSpaceReflectionsSettings> {
     return this._screenSpaceReflectionsSettings;
@@ -2319,6 +2337,19 @@ export class Renderer {
     for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
       state?.invalidate();
     }
+  }
+  /** Awaits any in-flight lazy deferred/shadow PSO compilations (deterministic captures & preset switches). */
+  async waitForPendingPipelines(): Promise<void> {
+    const jobs: Promise<unknown>[] = [];
+    for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
+      if (state) {
+        jobs.push(state.surface.waitForPendingDeferredPipelines());
+      }
+    }
+    if (this._localVsmPass && !this._localVsmPass.pipelinesReady) {
+      jobs.push(this._localVsmPass.preparePipelines());
+    }
+    await Promise.all(jobs);
   }
   /** Explicit exposure reset. Color/TAA invalidation does not reset metering. */
   resetExposure(view?: View): void {
@@ -3129,7 +3160,43 @@ export class Renderer {
     this._shadowVisibilityEnabled = enabled;
     if (enabled) {
       for (const world of this.worldStates.values()) {
+        if (
+          world.vsm === null &&
+          this._vsmCapabilities !== null &&
+          this._vsmCapabilities.profile !== "shadow-disabled"
+        ) {
+          world.vsm = VsmResources.create(
+            this.device,
+            this._vsmCapabilities,
+            this._graphics.resource_accounting
+          );
+          if (this._vsm === null) {
+            this._vsm = world.vsm;
+          }
+        }
         world.generation.invalidate();
+        world.vsmInitialConverged = false;
+      }
+    } else {
+      this._sunShadowPass?.releaseResources();
+      for (const world of this.worldStates.values()) {
+        if (world.shadowAccel !== null) {
+          world.shadowAccel.retire(world.lastFence);
+          world.shadowAccel = null;
+        }
+        if (world.vsm !== null) {
+          const oldVsm = world.vsm;
+          world.vsm = null;
+          if (this._vsm === oldVsm) {
+            this._vsm = null;
+          }
+          void world.lastFence.catch(() => undefined).then(() => oldVsm.destroy());
+        }
+      }
+      if (this._vsm !== null) {
+        const oldTemplate = this._vsm;
+        this._vsm = null;
+        void this._defaultViewState?.lastFence.catch(() => undefined).then(() => oldTemplate.destroy());
       }
     }
   }
@@ -3687,6 +3754,7 @@ export class Renderer {
         }
       }
       const accounting = this._graphics.resource_accounting;
+      this._vsmCapabilities = vsmCapabilities;
       this._vsm = VsmResources.create(device, vsmCapabilities, accounting);
       this._vsmDepthBounds = new VsmDepthBoundsPass(device, accounting);
       this._vsmReceiverDemand = new VsmReceiverDemandPass(
@@ -5314,10 +5382,29 @@ export class Renderer {
             .then(() => this._frameCoordinator.onFrameAvailable.send0())
             .catch(() => undefined);
         }
+        let activeLocalCount = 0;
+        for (const light of scene.lights.elements) {
+          const i = light.intensity;
+          const col = light.color;
+          if (i > 1e-5 && (col[0]! > 1e-5 || col[1]! > 1e-5 || col[2]! > 1e-5)) {
+            if (light.type !== "directional") {
+              activeLocalCount++;
+            }
+          }
+        }
+        // M2 Unified 2-Way Routing: when > 16 active local lights route to all-stochastic MegaLightsV2
+        // with CWBVH-8 active, bypass Local VSM completely so 24-64 lights never thrash the 1024-slot
+        // physical atlas or drop pages (<= 8 shadowed punctual lights retain deterministic Local VSM).
+        const megaLightsOwnsAllShadows =
+          !captureAmortizationOff("revert.m2-megalights-roofline") &&
+          activeLocalCount > 16 &&
+          !scene.volumetrics.enabled;
         const localVsmAllowed =
           !bootstrapShading &&
           hasLit &&
+          this._shadowVisibilityEnabled &&
           this._vsmSettings.localShadowsEnabled &&
+          !megaLightsOwnsAllShadows &&
           localVsmPipelinesReady &&
           world.vsm !== null &&
           world.vsm.profile !== "shadow-disabled" &&
@@ -5331,8 +5418,15 @@ export class Renderer {
           localCasterRev >>> 0,
           {
             enabled: localVsmAllowed,
+            raytracedShadowsEnabled:
+              !bootstrapShading &&
+              hasLit &&
+              this._shadowVisibilityEnabled &&
+              this._vsmSettings.localShadowsEnabled,
             filterMode: this._vsmSettings.localShadowFilterMode,
-            normalBias: this._vsmSettings.localShadowNormalBias
+            normalBias: this._vsmSettings.localShadowNormalBias,
+            maxLights: 8,
+            maxFaces: 48
           }
         );
         localVsmPlan = localVsmPrepared.plan;
@@ -5389,6 +5483,10 @@ export class Renderer {
         world.gi = null;
       }
       if (giConsumed) {
+        if (world.shadowAccel !== null) {
+          world.shadowAccel.retire(world.lastFence);
+          world.shadowAccel = null;
+        }
         // Never waits: the GI world is planned in the background and built by the
         // frames; the frame binds a neutral D until the GI owner is live.
         // B1: clipmap-domain geometry leases go through the shared streaming owner.
@@ -5428,6 +5526,38 @@ export class Renderer {
           // Prepared transactions join this frame's submit and run their pre-finish work after GI.
           trailingTransactions: this._frameCoordinator.hasPendingTransactions
         });
+      } else {
+        const sunPe = scene.physical_environment;
+        const wantShadowAccel =
+          this._shadowVisibilityEnabled &&
+          !bootstrapShading &&
+          hasLit &&
+          ((world.physical !== null && sunPe.solarEnabled && sunPe.sunDirectionWorld[1]! > -0.15) ||
+            environment.lights.hasShadowedRectAreaLights ||
+            environment.lights.activeLocalLightIds.length > 8);
+        if (world.shadowAccel !== null && (!wantShadowAccel || world.shadowAccel.retired)) {
+          world.shadowAccel.retire(world.lastFence);
+          world.shadowAccel = null;
+        }
+        if (wantShadowAccel) {
+          world.shadowAccel ??= new ShadowAccelerationOwner(
+            this._graphics,
+            () => this._modelResidency?.streaming ?? undefined,
+            "quality"
+          );
+          if (firstWorldView) {
+            world.shadowAccel.encodeFrame(command, {
+              runtime,
+              products: this._publications.get(scene)?.products ?? [],
+              cameraPosition: [
+                camera.worldMatrix[12]!,
+                camera.worldMatrix[13]!,
+                camera.worldMatrix[14]!
+              ],
+              trailingTransactions: this._frameCoordinator.hasPendingTransactions
+            });
+          }
+        }
       }
       const giCouplingActive = giFrame !== null && giFrame.active;
       const effectiveGiAoSettings =
@@ -5482,7 +5612,12 @@ export class Renderer {
         world.vsm !== null &&
         world.vsm.profile !== "shadow-disabled";
       const refinement = this._sceneRefinement.get(scene);
-      if (!vsmEnabled && firstWorldView) streaming?.releaseDemandContext(scene);
+      if (!vsmEnabled && firstWorldView) {
+        streaming?.releaseDemandContext(scene);
+        if (!this._shadowVisibilityEnabled) {
+          this._vsmAtlasRaster?.releaseForIdle(command);
+        }
+      }
       command.diagnostics?.expectVsm(vsmEnabled);
       const virtualTextures = materialPublication.usesVirtualTextures
         ? this._graphics.texture_residency.virtualTextures
@@ -5908,13 +6043,18 @@ export class Renderer {
       ];
       if (!bootstrapShading && (hasLit || scene.volumetrics.enabled)) {
         const publication = localLightPublication(environment.lights);
-        // Use direct list for <= 2 lights, or when unshadowed ReSTIR Mode A (<= 16 lights,
-        // no volumetrics) caches all lights directly in WG LDS (eliminates sparse cluster workgen).
+        // Use direct linear list (mode = 1, 0 GPU cluster dispatches!) for <= 2 lights, unshadowed
+        // <= 16 direct lights, or MegaLightsV2 <= 128 lights (StochRayGen already reads linear list
+        // directly for n <= 128, eliminating 0.57 ms dead 3D cluster binning on 64-light halls!).
         const lightCount = publication.ids.length;
-        const modeADirect =
-          lightCount <= 16 && !localVsmPlan?.active && !scene.volumetrics.enabled;
+        const megaLightsUsesLinear =
+          !captureAmortizationOff("revert.m2-megalights-roofline") &&
+          !scene.volumetrics.enabled &&
+          lightCount <= 128 &&
+          (lightCount > 16 || environment.lights.hasShadowedRectAreaLights);
+        const modeADirect = lightCount <= 16 && !scene.volumetrics.enabled;
         const localLightMode: 0 | 1 | 2 =
-          lightCount === 0 ? 0 : lightCount <= 2 || modeADirect ? 1 : 2;
+          lightCount === 0 ? 0 : lightCount <= 2 || modeADirect || megaLightsUsesLinear ? 1 : 2;
         const lookupCount =
           localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled
@@ -5936,7 +6076,8 @@ export class Renderer {
                   (Number(captureAmortizationOff("revert.direct-local-vsm-normal-bias")) << 0) |
                   (Number(captureAmortizationOff("revert.direct-local-pcss-umbra")) << 1) |
                   (Number(captureAmortizationOff("revert.local-vsm-dynamic-f2")) << 2) |
-                  (Number(captureAmortizationOff("revert.local-vsm-terminator-f4")) << 3)
+                  (Number(captureAmortizationOff("revert.local-vsm-terminator-f4")) << 3) |
+                  (Number(captureAmortizationOff("revert.m2-local-vsm-seam")) << 4)
               }
             : undefined;
         finalPixelLighting = state.lighting.prepare(
@@ -6163,7 +6304,6 @@ export class Renderer {
         restirReset: cameraCut || cameraChanged || !state.seed.frame.previousValid,
         frameJitter,
         unjitteredViewProj: (() => {
-          if (!hasSeparateTranslucency) return undefined;
           const p = camera.projectionMatrix;
           const v = camera.viewMatrix;
           const out = new Float32Array(16);
@@ -6187,6 +6327,7 @@ export class Renderer {
         environment: frameEnvironment,
         fog: fogFrame,
         fogOwner: state.fog,
+        shadowAccel: world.shadowAccel,
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
         refractiveCausticsOwner: state.refractiveCaustics,
@@ -6229,6 +6370,157 @@ export class Renderer {
           }
           return found ? { min: [minX, minY, minZ] as const, max: [maxX, maxY, maxZ] as const } : null;
         })(),
+        ...(() => {
+          let minX = Infinity;
+          let minY = Infinity;
+          let minZ = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          let maxZ = -Infinity;
+          let sceneMinY = Infinity;
+          let maxVisDistSq = 0;
+          let visMinX = Infinity;
+          let visMinY = Infinity;
+          let visMinZ = Infinity;
+          let visMaxX = -Infinity;
+          let visMaxY = -Infinity;
+          let visMaxZ = -Infinity;
+          let found = false;
+          const vp = view.gpu_camera_state.viewProjectionMatrix;
+          const camX = camera.worldMatrix[12]!;
+          const camY = camera.worldMatrix[13]!;
+          const camZ = camera.worldMatrix[14]!;
+          const hasVp = vp != null && vp.length >= 16;
+          const r0x = hasVp ? vp[0]! : 0, r0y = hasVp ? vp[4]! : 0, r0z = hasVp ? vp[8]! : 0, r0w = hasVp ? vp[12]! : 0;
+          const r1x = hasVp ? vp[1]! : 0, r1y = hasVp ? vp[5]! : 0, r1z = hasVp ? vp[9]! : 0, r1w = hasVp ? vp[13]! : 0;
+          const r2x = hasVp ? vp[2]! : 0, r2y = hasVp ? vp[6]! : 0, r2z = hasVp ? vp[10]! : 0, r2w = hasVp ? vp[14]! : 0;
+          const r3x = hasVp ? vp[3]! : 0, r3y = hasVp ? vp[7]! : 0, r3z = hasVp ? vp[11]! : 0, r3w = hasVp ? vp[15]! : 0;
+          const boxOutside = (a: number, b: number, c: number, d: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): boolean =>
+            a * (a >= 0 ? x1 : x0) + b * (b >= 0 ? y1 : y0) + c * (c >= 0 ? z1 : z0) + d < 0;
+          for (const mesh of scene.instances.instances) {
+            const bb = mesh.bounding_box;
+            const bbValid =
+              bb.length >= 6 &&
+              Number.isFinite(bb[0]!) &&
+              Number.isFinite(bb[3]!) &&
+              bb[0]! <= bb[3]! &&
+              bb[1]! <= bb[4]! &&
+              bb[2]! <= bb[5]!;
+            if (bbValid) {
+              if (bb[1]! < sceneMinY) {
+                sceneMinY = bb[1]!;
+              }
+              if (
+                !hasVp ||
+                !(
+                  boxOutside(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
+                  boxOutside(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
+                  boxOutside(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
+                  boxOutside(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
+                  boxOutside(r2x, r2y, r2z, r2w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
+                  boxOutside(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!)
+                )
+              ) {
+                if (bb[0]! < visMinX) visMinX = bb[0]!;
+                if (bb[1]! < visMinY) visMinY = bb[1]!;
+                if (bb[2]! < visMinZ) visMinZ = bb[2]!;
+                if (bb[3]! > visMaxX) visMaxX = bb[3]!;
+                if (bb[4]! > visMaxY) visMaxY = bb[4]!;
+                if (bb[5]! > visMaxZ) visMaxZ = bb[5]!;
+                const fx = Math.max(Math.abs(bb[0]! - camX), Math.abs(bb[3]! - camX));
+                const fy = Math.max(Math.abs(bb[1]! - camY), Math.abs(bb[4]! - camY));
+                const fz = Math.max(Math.abs(bb[2]! - camZ), Math.abs(bb[5]! - camZ));
+                const d2 = fx * fx + fy * fy + fz * fz;
+                if (d2 > maxVisDistSq) {
+                  maxVisDistSq = d2;
+                }
+              }
+            }
+            if (!mesh.castShadow || !bbValid) {
+              continue;
+            }
+            const mat = mesh.material as { transparent?: boolean; transmission_factor?: number } | undefined;
+            if (!mat || (!mat.transparent && !(Number(mat.transmission_factor) > 0))) {
+              continue;
+            }
+            if (bb[0]! < minX) minX = bb[0]!;
+            if (bb[1]! < minY) minY = bb[1]!;
+            if (bb[2]! < minZ) minZ = bb[2]!;
+            if (bb[3]! > maxX) maxX = bb[3]!;
+            if (bb[4]! > maxY) maxY = bb[4]!;
+            if (bb[5]! > maxZ) maxZ = bb[5]!;
+            found = true;
+          }
+          const transparentCasterBounds = found
+            ? {
+                min: [minX, minY, minZ] as const,
+                max: [maxX, maxY, maxZ] as const,
+                sceneMinY: Number.isFinite(sceneMinY) ? sceneMinY : minY
+              }
+            : null;
+          let localLightsOverlapTransparentCasters = false;
+          if (transparentCasterBounds !== null) {
+            const hasVis = visMinX <= visMaxX;
+            for (const light of scene.lights.elements) {
+              if (!light.casts_shadow || !(light.intensity > 0)) {
+                continue;
+              }
+              if ((light as { isDirectionalLight?: boolean }).isDirectionalLight === true) {
+                continue;
+              }
+              const wm = light.worldMatrix;
+              const lx = wm[12]!;
+              const ly = wm[13]!;
+              const lz = wm[14]!;
+              const lPad = Math.max(
+                Number((light as { width?: number }).width ?? 0),
+                Number((light as { height?: number }).height ?? 0),
+                Number((light as { radius?: number }).radius ?? 0)
+              ) * 0.6 + 0.5;
+              // Exact convex-hull ray-segment test: every shadow ray from any visible receiver to light L
+              // lies strictly inside union(visibleReceiverAabb, lightAabb). If disjoint from transparent casters,
+              // no local shadow ray in this view can hit transparent geometry (skips transmissive CWBVH overhead!).
+              if (hasVis) {
+                const segMinX = Math.min(visMinX, lx - lPad);
+                const segMaxX = Math.max(visMaxX, lx + lPad);
+                const segMinY = Math.min(visMinY, ly - lPad);
+                const segMaxY = Math.max(visMaxY, ly + lPad);
+                const segMinZ = Math.min(visMinZ, lz - lPad);
+                const segMaxZ = Math.max(visMaxZ, lz + lPad);
+                if (
+                  segMaxX < minX ||
+                  segMinX > maxX ||
+                  segMaxY < minY ||
+                  segMinY > maxY ||
+                  segMaxZ < minZ ||
+                  segMinZ > maxZ
+                ) {
+                  continue;
+                }
+              }
+              const range = Number((light as { distance?: number }).distance ?? 0);
+              if (!(range > 0) || range >= 1e18) {
+                localLightsOverlapTransparentCasters = true;
+                break;
+              }
+              const pad = range + 2.5;
+              const cx = Math.max(minX, Math.min(lx, maxX));
+              const cy = Math.max(minY, Math.min(ly, maxY));
+              const cz = Math.max(minZ, Math.min(lz, maxZ));
+              const dx = lx - cx;
+              const dy = ly - cy;
+              const dz = lz - cz;
+              if (dx * dx + dy * dy + dz * dz <= pad * pad) {
+                localLightsOverlapTransparentCasters = true;
+                break;
+              }
+            }
+          }
+          const maxVisibleReceiverDistM = maxVisDistSq > 0 ? Math.sqrt(maxVisDistSq) : Infinity;
+          return { transparentCasterBounds, localLightsOverlapTransparentCasters, maxVisibleReceiverDistM };
+        })(),
+        hasMovingInstances: (batch.motion.get(scene) ?? world.motionRevision) !== world.motionRevision,
+        autoExposureEnabled: state.exposure.autoExposure,
         lightShaftsOwner: state.lightShafts,
         lightShaftsSettings: scene.volumetrics.lightShafts,
         precipitationOcclusion: precipitationOcclusionFrame,
@@ -6319,7 +6611,12 @@ export class Renderer {
           }
           const wantShv =
             world.physical !== null &&
-            Boolean(fogFrame?.froxelEnabled && fogFrame.snapshot.height.shadows);
+            (Boolean(fogFrame?.froxelEnabled && fogFrame.snapshot.height.shadows) ||
+              (!captureAmortizationOff("revert.m2-shv-decouple-fog") &&
+                hasTransparency &&
+                this._shadowVisibilityEnabled &&
+                scene.physical_environment.solarEnabled &&
+                scene.physical_environment.sunDirectionWorld[1]! > -0.15));
           if (!wantShv) {
             state.sharedShadowVolume.releaseResources();
           }

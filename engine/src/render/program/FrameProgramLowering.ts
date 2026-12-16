@@ -1047,13 +1047,20 @@ function compileSceneGraph(
         )
       )
     : undefined;
-  const opticalAerial = request.physicalEnvironment
-    ? graph.import_resource(
+  let opticalAerialId: ResourceId | undefined;
+  const ensureOpticalAerial = (): ResourceId | undefined => {
+    if (!request.physicalEnvironment) {
+      return undefined;
+    }
+    if (opticalAerialId === undefined) {
+      opticalAerialId = graph.import_resource(
         "environment-aerial",
         { kind: "imported" },
         bind("environment-aerial", (bindings) => bindings.environment!.atmosphereView!.aerialPerspective)
-      )
-    : undefined;
+      );
+    }
+    return opticalAerialId;
+  };
   const opticalSkyIrradiance =
     request.physicalEnvironment &&
     (request.fog ||
@@ -1111,11 +1118,13 @@ function compileSceneGraph(
   if (clusters && finalLighting !== undefined) {
     finalLighting = clusters.lookup;
   }
+  const resolveShadowQuery = (f: SceneFrameBindings) =>
+    f.gi?.owner.activeShadowQuery ?? f.shadowAccel?.activeShadowQuery ?? null;
   const syncShadowOptics = (f: SceneFrameBindings): void => {
-    const gi = f.gi?.owner ?? null;
+    const owner = f.gi?.owner ?? f.shadowAccel ?? null;
     const pub = f.runtime.nativeMaterials?.publication;
-    if (gi !== null && pub !== undefined) {
-      gi.syncShadowResources({
+    if (owner !== null && pub !== undefined) {
+      owner.syncShadowResources({
         swOmmBySlot: f.runtime.swOmmBySlot,
         fallbackOmmWords: pub.ommWordsBuffer,
         optics: pub.shadowOpticsBuffer,
@@ -1124,9 +1133,12 @@ function compileSceneGraph(
     }
   };
 
-  // Card H2 Pillar 4: Shared 64x36x32 Froxel / Forward-Transparency Shadow Volume (1.125 MiB, 0 Pass / 0 B when Froxel Fog off).
+  // Card H2 Pillar 4 / M2: Shared 64x36x32 Froxel / Forward-Transparency Shadow Volume (1.125 MiB).
+  // Decoupled from fog switch: active whenever shadowed Froxel Fog OR forward transparency/glass needs it;
+  // strictly 0 Pass / 0 B when both are off.
   const wantSharedShadowVolume =
-    request.physicalEnvironment && request.fog && fogParamsResource !== undefined;
+    request.physicalEnvironment &&
+    ((request.fog && fogParamsResource !== undefined) || request.hasTransparency);
   let sharedShadowVolumeToken: ResourceId | undefined;
   if (wantSharedShadowVolume) {
     const shvNode = graph.add(
@@ -1138,14 +1150,21 @@ function compileSceneGraph(
         if (!shvOwner || !f.environment) {
           return;
         }
+        const pe = f.view.environment.scene.physical_environment;
         const fogActive = Boolean(f.fog?.enabled && f.fog.froxelEnabled && f.fog.snapshot.height.shadows);
-        if (!fogActive) {
+        const shadowQuery = resolveShadowQuery(f);
+        const transpActive =
+          !captureAmortizationOff("revert.m2-shv-decouple-fog") &&
+          request.hasTransparency &&
+          pe.solarEnabled &&
+          pe.sunDirectionWorld[1]! > -0.15 &&
+          (vsmAtlasDepth !== null || shadowQuery !== null);
+        if (!fogActive && !transpActive) {
           shvOwner.releaseResources();
           return;
         }
         syncShadowOptics(f);
         const command = context.encoder as GPUCommandContext;
-        const pe = f.view.environment.scene.physical_environment;
         const sunDir = pe.sunDirectionWorld;
         const camWorld: readonly [number, number, number] = [
           f.camera.worldMatrix[12]!,
@@ -1184,7 +1203,7 @@ function compileSceneGraph(
                 bsm: f.environment.clouds.bsm
               }
             : null,
-          shadowQuery: f.gi?.owner.activeShadowQuery ?? null
+          shadowQuery
         });
       }
     );
@@ -1916,9 +1935,9 @@ function compileSceneGraph(
     request.debugView === RenderDebugViewValue.HistoryValidity ||
     request.debugView === RenderDebugViewValue.Reactive;
   const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
-  // Color resolve, Reflections, and demanded debug classification share one exact history import.
+  // Color resolve, SunShadow, Reflections, and demanded debug classification share one exact history import.
   const previousIdentity =
-    temporalPolicy !== "bypass" || temporalDebug || reflectionsActive
+    temporalPolicy !== "bypass" || temporalDebug || reflectionsActive || request.hasSunShadow
       ? graph.import_resource(
           "Temporal/previous identity",
           { kind: "imported", domain: "internal-full" },
@@ -2049,7 +2068,7 @@ function compileSceneGraph(
     for (const optical of [
       physicalEnvironmentSun,
       atmosphereEnvironment,
-      opticalAerial,
+      ensureOpticalAerial(),
       fogParamsResource,
       fogIntegratedResource
     ]) {
@@ -2225,6 +2244,9 @@ function compileSceneGraph(
           lightingEntries,
           contactDepthTexture: texture(sunInputDepth),
           previousDepthTexture: frame.previousDepth?.gpu_texture ?? null,
+          currentIdentityTexture: texture(identity),
+          previousIdentityTexture: previousIdentity !== undefined ? texture(previousIdentity) : null,
+          sourceInstancesBuffer: resources.get(instances) as GPUBuffer,
           deferredRt2View: surfaceInputs.rt2View,
           outputTexture: texture(sunShadowMask!),
           vsmActive,
@@ -2242,12 +2264,21 @@ function compileSceneGraph(
           contactThicknessM,
           wpoActive: Boolean(frame.vsmWpo?.enabled),
           wpoDisableDistanceM: frame.vsmWpo?.disableDistance ?? 0,
-          shadowQuery: frame.gi?.owner.activeShadowQuery ?? null
+          shadowQuery: resolveShadowQuery(frame),
+          transparentCasterBounds: frame.transparentCasterBounds ?? null,
+          viewProjectionMatrix: frame.view.gpu_camera_state.viewProjectionMatrix,
+          unjitteredViewProjMatrix: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
+          maxVisibleReceiverDistM: frame.maxVisibleReceiverDistM,
+          hasGroundCover: groundCoverDepth !== undefined,
+          hasMovingInstances: frame.hasMovingInstances === true
         });
       })
     );
     for (const id of [
       sunInputDepth,
+      identity,
+      previousIdentity,
+      instances,
       deferredGbufToken,
       cameraBuffer,
       seedView,
@@ -2298,7 +2329,15 @@ function compileSceneGraph(
           hasActiveLocalContactShadows: false,
           hasShadowedRectAreaLights: frame.view.environment.lights.hasShadowedRectAreaLights,
           hasUnshadowedRectAreaLights: frame.view.environment.lights.hasUnshadowedRectAreaLights,
+          hasPunctualLocalLights: frame.view.environment.lights.hasPunctualLocalLights,
+          activeShadowedRectAreaLightCount: frame.view.environment.lights.activeShadowedRectAreaLightCount,
+          hasDirectionalLights: frame.view.environment.lights.directionalLights.count > 0,
           admittedLocalLightCount: frame.view.environment.lights.activeLocalLightIds.length,
+          localLightsOverlapTransparentCasters: frame.localLightsOverlapTransparentCasters ?? false,
+          hasMovingInstances: frame.hasMovingInstances === true,
+          autoExposureEnabled: frame.autoExposureEnabled === true,
+          preExposure: frame.autoExposureEnabled === true ? undefined : frame.preExposure.multiplier,
+          cameraUnjitteredViewProj: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
           lightRevision: frame.lightingLightRevision,
           lightTopologyRevision: frame.lightingTopologyRevision,
           restirReset: frame.restirReset,
@@ -2307,7 +2346,7 @@ function compileSceneGraph(
           temporalIdentity: texture(identity),
           temporalJitter: frame.frameJitter ?? [0, 0],
           previousDepth: frame.previousDepth?.gpu_texture,
-          shadowQuery: frame.gi?.owner.activeShadowQuery ?? null,
+          shadowQuery: resolveShadowQuery(frame),
           command,
           reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,
           hasActiveGlobalIllumination: Boolean(frame.gi?.active),
@@ -2798,7 +2837,7 @@ function compileSceneGraph(
         const causticsOwner = f.refractiveCausticsOwner;
         const bounds = f.refractiveCasterBounds;
         const rt0 = owners.surface.lastProducts?.deferredGbuf?.rt0 ?? null;
-        const shadowQuery = f.gi?.owner.activeShadowQuery ?? null;
+        const shadowQuery = resolveShadowQuery(f);
         const pe = f.view.environment.scene.physical_environment;
         const sunActive = pe.solarEnabled && pe.sunDirectionWorld[1]! > 0.01;
         let encoded = false;
@@ -3014,6 +3053,9 @@ function compileSceneGraph(
       ...(temporalPolicy === "bypass" ? [] : [seedView]),
       cameraBuffer,
       sceneDepth,
+      giField,
+      giVisibility,
+      giMeta,
       result.frame.meshletWork.records,
       frameInstancesAfterShadow,
       result.frame.frameGeometry,
@@ -3032,7 +3074,7 @@ function compileSceneGraph(
       vsmContentVersion,
       physicalEnvironmentSun,
       atmosphereEnvironment,
-      opticalAerial,
+      ensureOpticalAerial(),
       opticalSkyIrradiance,
       virtualMetadata,
       ...(virtualBanks ?? []),
@@ -3099,6 +3141,16 @@ function compileSceneGraph(
                 )
               )
             : undefined;
+        const envSkyOnlyInPlace =
+          usesDeferred &&
+          !hasOit &&
+          !finalTemporal &&
+          !cloudProducts &&
+          !request.fog &&
+          lightShaftsResource === undefined &&
+          !request.hasGroundCover &&
+          !request.hasImpostors &&
+          (!request.physicalEnvironment || request.aerialPerspective === false);
         return owners.environmentResolve.addToGraph(graph, {
           scene: reflectedHdr,
           depth: sceneDepth,
@@ -3108,7 +3160,7 @@ function compileSceneGraph(
           environment: physicalEnvironmentSun,
           transmittance: atmosphereEnvironment,
           skyView: opticalSkyView,
-          aerialPerspective: opticalAerial,
+          aerialPerspective: envSkyOnlyInPlace ? undefined : ensureOpticalAerial(),
           fog:
             request.fog &&
             fogParamsResource !== undefined &&
@@ -3129,16 +3181,7 @@ function compileSceneGraph(
             : undefined,
           temporal: finalTemporal,
           settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!),
-          skyOnlyInPlace:
-            usesDeferred &&
-            !hasOit &&
-            !finalTemporal &&
-            !cloudProducts &&
-            !request.fog &&
-            lightShaftsResource === undefined &&
-            !request.hasGroundCover &&
-            !request.hasImpostors &&
-            (!request.physicalEnvironment || request.aerialPerspective === false)
+          skyOnlyInPlace: envSkyOnlyInPlace
         });
       });
   if (hasRefractiveTransmission && !aoTemporalPreview) {
@@ -3229,7 +3272,7 @@ function compileSceneGraph(
             skySpecIbl: f.environment?.ibl?.views.specular ?? null,
             sharedShadow:
               shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : null,
-            shadowQuery: f.gi?.owner.activeShadowQuery ?? null,
+            shadowQuery: resolveShadowQuery(f),
             shadowOpticsBuffer: f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
             fog: fogInputs,
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer
@@ -3561,7 +3604,7 @@ function compileSceneGraph(
       vsmContentVersion,
       physicalEnvironmentSun,
       atmosphereEnvironment,
-      opticalAerial,
+      ensureOpticalAerial(),
       opticalSkyIrradiance,
       virtualMetadata,
       ...(virtualBanks ?? []),

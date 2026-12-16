@@ -26,6 +26,7 @@ import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
+  opaqueDeferredLocalVsmMaskWgsl,
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 
 function simpleLitProgram() {
@@ -135,15 +136,23 @@ test("Pass 2A & 2B: Split MRT LocalLight early-out and Option A inline 4-tap bil
   assert.match(localWgsl, /var local_direct_out: texture_storage_2d<rgba16float, write>;/);
   assert.match(localWgsl, /local_data\.admitted == 0u && directional_lights_iteration_mask\(&node\) == 0u/);
   assert.match(localWgsl, /shade_standard_material_direct\(/);
-  assert.match(localWgsl, /vsm_sample_local_shadow\(/);
+  assert.match(localWgsl, /local_vsm_vis_mask/);
+  assert.doesNotMatch(localWgsl, /vsm_sample_local_shadow\(/);
   assert.match(localWgsl, /local_contact_shadow_mask/);
   assert.doesNotMatch(localWgsl, /native_gi_sample\(/);
   assert.doesNotMatch(localWgsl, /textureStore\(hdr,/);
+
+  const localVsmMaskWgsl = opaqueDeferredLocalVsmMaskWgsl();
+  assert.match(localVsmMaskWgsl, /vsm_sample_local_shadow\(/);
+  assert.match(localVsmMaskWgsl, /var<storage, read> lighting_directory/);
+  assert.match(localVsmMaskWgsl, /local_vsm_vis_mask/);
+  assert.doesNotMatch(localVsmMaskWgsl, /re_direct_physical\(/);
 
   const localNoVsmWgsl = opaqueDeferredLocalLightWgsl({ ...deferredProfile, localShadows: false });
   assert.match(localNoVsmWgsl, /shade_standard_material_direct\(/);
   assert.match(localNoVsmWgsl, /local_contact_shadow_mask/);
   assert.doesNotMatch(localNoVsmWgsl, /vsm_sample_local_shadow\(/);
+  assert.doesNotMatch(localNoVsmWgsl, /local_vsm_vis_mask/);
   assert.doesNotMatch(localNoVsmWgsl, /vsm_atlas_depth/);
 
   const halfGiWgsl = opaqueDeferredHalfResGiWgsl(NATIVE_GI_DIFFUSE_WGSL, false);

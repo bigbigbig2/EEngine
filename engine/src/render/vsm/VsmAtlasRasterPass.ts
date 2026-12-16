@@ -738,4 +738,20 @@ export class VsmAtlasRasterPass {
       command.destroyAfterGpuDone(previous);
     }
   }
+
+  /** Releases transient raster work buffers when shadows are turned off (`0 Pass / 0 B`). */
+  releaseForIdle(command: GPUCommandContext): void {
+    if (this.nativePass !== null) {
+      const previous = this.nativePass;
+      this.nativePass = null;
+      command.destroyAfterGpuDone(previous);
+    }
+    if (this.swOmmBuffer !== null) {
+      const old = this.swOmmBuffer;
+      this.swOmmBuffer = null;
+      this.swOmmSource = null;
+      this.graphics.resource_accounting.destroyedPhysical(old);
+      command.destroyAfterGpuDone(old);
+    }
+  }
 }

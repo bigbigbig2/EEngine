@@ -48,7 +48,7 @@ export class GeometryQueryInstanceSnapshot {
     this.domain = scene.domain(world);
     this.count = this.domain.count;
     this.geometryKeys = scene.queryGeometryKeys(world, mutationCommand);
-    this.contentRevision = this.source.contentRevision;
+    this.contentRevision = scene.effectiveContentRevision(mutationCommand);
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (
       !Number.isSafeInteger(this.count) ||
@@ -138,11 +138,12 @@ export class GeometryQueryInstanceSnapshot {
       return false;
     }
     const current = this.scene.queryBindings(command);
+    const effectiveRev = this.scene.effectiveContentRevision(command);
     const domain = this.scene.domain(this.world);
     return (
       current.instances === this.source.instances &&
       current.identities === this.source.identities &&
-      current.contentRevision === (this.publishedRevision ?? this.contentRevision) &&
+      effectiveRev === (this.publishedRevision ?? this.contentRevision) &&
       domain.activeSlots === this.domain.activeSlots &&
       domain.count === this.count &&
       current.mutationSerial === this.source.mutationSerial
@@ -168,7 +169,7 @@ export class GeometryQueryInstanceSnapshot {
     if (
       current.instances !== this.source.instances ||
       current.identities !== this.source.identities ||
-      current.contentRevision !== this.contentRevision ||
+      this.scene.effectiveContentRevision(this.mutationCommand) !== this.contentRevision ||
       this.scene.domain(this.world).activeSlots !== this.domain.activeSlots ||
       current.mutationSerial !== this.source.mutationSerial
     ) {
@@ -252,15 +253,16 @@ export class GeometryQueryInstanceSnapshot {
   refreshInPlace(command: GPUCommandContext): boolean {
     if (!this.canRefreshInPlace(command)) return false;
     const current = this.scene.queryBindings(command);
+    const effectiveRev = this.scene.effectiveContentRevision(command);
     const prevSource = this.source;
     const prevPublished = this.publishedRevision;
     this.source = current;
-    this.publishedRevision = current.contentRevision;
+    this.publishedRevision = effectiveRev;
     this.encodedCommand = command;
     command.onFinished.addOne(() => {
       this.publishedRevision = this.scene.queryBindingsReadable()
         ? this.scene.queryBindings().contentRevision
-        : current.contentRevision;
+        : effectiveRev;
       this.encodedCommand = null;
     });
     command.observeSubmission({

@@ -318,9 +318,7 @@ fn schedule() {
   indirect[2] = 1u;
 }
 
-fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u, log_scale: f32) -> bool {
-  let lo_z = select(0.0, parameters.depth.x * exp2(f32(cell.z) * log_scale), cell.z > 0u);
-  let hi_z = select(parameters.depth.x * exp2(f32(cell.z + 1u) * log_scale), 3.402823e38, cell.z == 23u);
+fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u, lo_z: f32, hi_z: f32) -> bool {
   let z = -sphere.z;
   if z + sphere.w < lo_z || z - sphere.w > hi_z {
     return false;
@@ -329,18 +327,23 @@ fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u, log_scale
   let hi_pixel = vec2f(min((cell.xy + 1u) * 32u, parameters.grid.xy)) + 1.0;
   let lo = (lo_pixel / vec2f(parameters.grid.xy) * 2.0 - 1.0 - vec2f(parameters.projection.z, -parameters.projection.w)) / parameters.projection.xy;
   let hi = (hi_pixel / vec2f(parameters.grid.xy) * 2.0 - 1.0 - vec2f(parameters.projection.z, -parameters.projection.w)) / parameters.projection.xy;
-  // Four side planes, expanded by the sphere radius. Screen Y is downward.
+  // Four side planes, expanded by the sphere radius (exact squared comparison: 0 sqrt() SFU ops!).
   let p = vec2f(sphere.x, -sphere.y);
-  if p.x - lo.x * z < -sphere.w * sqrt(1.0 + lo.x * lo.x) {
+  let r2 = sphere.w * sphere.w;
+  let d_lx = p.x - lo.x * z;
+  if d_lx < 0.0 && d_lx * d_lx > r2 * (1.0 + lo.x * lo.x) {
     return false;
   }
-  if hi.x * z - p.x < -sphere.w * sqrt(1.0 + hi.x * hi.x) {
+  let d_hx = hi.x * z - p.x;
+  if d_hx < 0.0 && d_hx * d_hx > r2 * (1.0 + hi.x * hi.x) {
     return false;
   }
-  if p.y - lo.y * z < -sphere.w * sqrt(1.0 + lo.y * lo.y) {
+  let d_ly = p.y - lo.y * z;
+  if d_ly < 0.0 && d_ly * d_ly > r2 * (1.0 + lo.y * lo.y) {
     return false;
   }
-  if hi.y * z - p.y < -sphere.w * sqrt(1.0 + hi.y * hi.y) {
+  let d_hy = hi.y * z - p.y;
+  if d_hy < 0.0 && d_hy * d_hy > r2 * (1.0 + hi.y * hi.y) {
     return false;
   }
   // Exact conservative view-space AABB half-space cull for 1-sided RectAreaLights & <90 deg SpotLights.
@@ -367,9 +370,18 @@ var<workgroup> task_lower: vec3u;
 var<workgroup> task_extent: vec3u;
 var<workgroup> task_meta: vec4u; // region_base, regions, tuple, indices_offset
 var<workgroup> task_capacity: u32;
-var<workgroup> task_log_scale: f32;
+var<workgroup> wg_slice_z: array<f32, 25>;
 fn pair_task(group: vec3u, lane: u32, scatter: bool) {
   let task = group.y * settings.indirect_width + group.x;
+  // Parallel precomputation of all 25 cluster Z-slice boundaries (eliminates 2x exp2() per thread!).
+  if lane < 25u {
+    let log_scale = log2(parameters.depth.y / parameters.depth.x) / 23.0;
+    wg_slice_z[lane] = select(
+      select(parameters.depth.x * exp2(f32(lane) * log_scale), 3.402823e38, lane == 24u),
+      0.0,
+      lane == 0u
+    );
+  }
   if lane == 0u {
     let total_tasks = atomicLoad(&output[14]) / 64u;
     if task < total_tasks {
@@ -401,7 +413,6 @@ fn pair_task(group: vec3u, lane: u32, scatter: bool) {
         atomicLoad(&output[12])
       );
       task_capacity = atomicLoad(&output[11]);
-      task_log_scale = log2(parameters.depth.y / parameters.depth.x) / 23.0;
       task_valid = 1u;
     } else {
       task_valid = 0u;
@@ -421,7 +432,7 @@ fn pair_task(group: vec3u, lane: u32, scatter: bool) {
   if (atomicLoad(&scratch[settings.occupancy + tile]) & (1u << cell.z)) == 0u {
     return;
   }
-  if !sphere_intersects_cluster(task_sphere, task_plane, cell, task_log_scale) {
+  if !sphere_intersects_cluster(task_sphere, task_plane, cell, wg_slice_z[cell.z], wg_slice_z[cell.z + 1u]) {
     return;
   }
   let cluster = tile + cell.z * parameters.grid.z * parameters.grid.w;

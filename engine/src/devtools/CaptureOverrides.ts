@@ -74,7 +74,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   // M1 OpenPBR 1.1 closure pool & micro-geometry A/B liveness switches
   "revert.m1-openpbr-closure",
   "revert.m1-spec-aa",
-  "revert.m1-khr-specular"
+  "revert.m1-khr-specular",
+  // M2 direct lighting & shadows A/B liveness & ABBA switches
+  "revert.m2-sun-contact-decouple",
+  "revert.m2-sun-temporal-reproj",
+  "revert.m2-megalights-roofline",
+  "revert.m2-local-vsm-seam",
+  "revert.m2-shv-decouple-fog"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

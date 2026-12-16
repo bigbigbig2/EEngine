@@ -62,6 +62,7 @@ export type PhysicalSkyIblSelection = Readonly<{
 
 type SkySet = {
   key: string;
+  skyLightingKey: string;
   lutViews: readonly GPUTextureView[];
   lutSampler: GPUSampler;
   readonly source: GPUTexture;
@@ -510,6 +511,7 @@ export class PhysicalSkyIblResources {
       (snapshot.weather?.lightningIntensity ?? 0) > 1e-4 ||
       (snapshot.celestial?.lightningSkyFlash ?? 0) > 1e-4;
     const key = `${snapshot.lutGeneration}:${snapshot.opticalRevision ?? 0}:${snapshot.celestialRevision ?? 0}:${snapshot.solarEnabled ? 1 : 0}:${new Uint32Array(probeData.buffer).join(",")}:${clouds?.key ?? "clear"}`;
+    const skyLightingKey = `${snapshot.lutGeneration}:${snapshot.opticalRevision ?? 0}:${snapshot.celestialRevision ?? 0}:${snapshot.solarEnabled ? 1 : 0}:${snapshot.sunDirectionWorld.join(",")}:${(snapshot.sunIrradiance ?? []).join(",")}:${snapshot.skyLuminanceScale}:${snapshot.skyIblScale ?? 1}`;
     const lutViews = [luts.transmittance, luts.worldSkyView, luts.multiScattering];
 
     if (scope !== undefined && clouds === null) {
@@ -522,6 +524,7 @@ export class PhysicalSkyIblResources {
         snapshot,
         cameraPosition,
         key,
+        skyLightingKey,
         scope,
         reset || lightningActive
       );
@@ -546,6 +549,7 @@ export class PhysicalSkyIblResources {
       throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
     }
     const set = this.createSet(key, lutViews, lutSampler);
+    set.skyLightingKey = skyLightingKey;
     set.hasDynamicSky = lightningActive;
     this.pending.push(set);
     this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, cameraPosition, clouds, -1);
@@ -561,6 +565,7 @@ export class PhysicalSkyIblResources {
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
     position: readonly [number, number, number],
     key: string,
+    skyLightingKey: string,
     scope: object,
     reset: boolean
   ): PhysicalSkyIblSelection {
@@ -604,21 +609,26 @@ export class PhysicalSkyIblResources {
       state = { active: null, job: null };
     }
 
+    // Only keep 6-stage progressive slicing for pure camera-anchor shifts (unchanged sun/sky lighting).
+    // When sun direction/irradiance or optical sky changes (e.g. dynamic time-of-day sweep), rebuild
+    // synchronously in 1 frame so sky IBL stays 0-frame coherent with direct sunlight (no stage-0 livelock).
     const activeValid =
       !reset &&
       state.active !== null &&
       !state.active.destroyed &&
+      state.active.skyLightingKey === skyLightingKey &&
       state.active.lutSampler === lutSampler &&
       state.active.lutViews.every((view, index) => view === lutViews[index]);
 
-    // First frame or explicit reset/LUT replacement: build synchronously in 1 frame
-    // so the initial rendered image has 100% physically valid environment IBL.
+    // First frame, explicit reset/LUT replacement, or sun/sky lighting change: build synchronously in 1 frame
+    // so the rendered image has 100% physically valid same-frame environment IBL.
     if (!activeValid) {
       if (this.pending.length >= SKY_CACHE_CAPACITY) {
         throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
       }
       const set = state.job ? state.job.set : this.createSet(key, lutViews, lutSampler);
       set.key = key;
+      set.skyLightingKey = skyLightingKey;
       set.lutViews = lutViews;
       set.lutSampler = lutSampler;
       const created = state.job === null;
@@ -667,6 +677,7 @@ export class PhysicalSkyIblResources {
       const set = job ? job.set : this.createSet(key, lutViews, lutSampler);
       created = job === null;
       set.key = key;
+      set.skyLightingKey = skyLightingKey;
       set.lutViews = lutViews;
       set.lutSampler = lutSampler;
       job = {
@@ -1547,6 +1558,7 @@ export class PhysicalSkyIblResources {
     const pooled = this.pool.pop();
     if (pooled) {
       pooled.key = key;
+      pooled.skyLightingKey = "";
       pooled.lutViews = lutViews;
       pooled.lutSampler = lutSampler;
       pooled.isCloudField = false;
@@ -1638,6 +1650,7 @@ export class PhysicalSkyIblResources {
       this.accounting?.trackBuffer(shBuffer, "PhysicalSkyIblResources", "work-cache");
       const set: SkySet = {
         key,
+        skyLightingKey: "",
         lutViews,
         lutSampler,
         source,

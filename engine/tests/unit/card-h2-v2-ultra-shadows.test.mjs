@@ -31,9 +31,10 @@ import {
   megaLightsRectStripIndexCpu,
   megaLightsV2Cwbvh8TraceWgsl,
   megaLightsV2DetDirectWgsl,
+  megaLightsV2ReblurLiteWgsl,
   megaLightsV2ShadeLitStochWgsl,
   megaLightsV2StochRayGenWgsl,
-  megaLightsV2TemporalAndReblurLiteWgsl
+  megaLightsV2TemporalAccumWgsl
 } from "../../.test-dist/shaders/lighting/megalights_v2.js";
 import {
   buildSparseOpacityMicromapN3,
@@ -236,41 +237,50 @@ test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 16 B/px history,
   const rayGenWgsl = megaLightsV2StochRayGenWgsl();
   const traceWgsl = megaLightsV2Cwbvh8TraceWgsl(false);
   const shadeLitWgsl = megaLightsV2ShadeLitStochWgsl();
-  const reblurWgsl = megaLightsV2TemporalAndReblurLiteWgsl(false);
+  const temporalWgsl = megaLightsV2TemporalAccumWgsl(false);
+  const reblurWgsl = megaLightsV2ReblurLiteWgsl(false);
   assert.doesNotMatch(detWgsl, /ltc_eval_rect_world|var<workgroup>|sh_trace_shadow_ray/);
   assert.match(detWgsl, /openpbr_coat_tir_ratio/);
   assert.match(rayGenWgsl, /wg_stoch_cdf: array<f32, 128>/);
   assert.match(rayGenWgsl, /ml_sample_ggx_vndf_dir/);
   assert.match(rayGenWgsl, /ml_rect_analytic_mrp/);
   assert.doesNotMatch(rayGenWgsl, /ltc_eval_rect_world|sh_trace_shadow_ray/);
-  assert.match(traceWgsl, /@compute @workgroup_size\(8, 8\)/);
+  assert.match(traceWgsl, /@compute @workgroup_size\(32\)/);
+  assert.match(traceWgsl, /ml_sorted_ids/);
+  assert.match(traceWgsl, /ml_lit_ids/);
   assert.match(traceWgsl, /sh_trace_shadow_ray/);
   assert.doesNotMatch(traceWgsl, /ltc_sample_ggx|vsm_sample_local_shadow/);
   assert.match(shadeLitWgsl, /if \(req\.x == 0u/);
   assert.match(shadeLitWgsl, /ml_eval_rect_analytic/);
   assert.match(shadeLitWgsl, /openpbr_coat_tir_ratio/);
+  assert.match(temporalWgsl, /ML_HOLE_SENTINEL/);
+  assert.match(temporalWgsl, /jitter_delta_px/);
+  assert.match(temporalWgsl, /prev_d_ok/);
+  assert.match(temporalWgsl, /prev_s_ok/);
   assert.match(reblurWgsl, /ML_HOLE_SENTINEL/);
-  assert.match(reblurWgsl, /jitter_delta_px/);
-  assert.match(reblurWgsl, /prev_d_ok/);
-  assert.match(reblurWgsl, /prev_s_ok/);
+  assert.match(reblurWgsl, /curr_hist_in/);
   const passSrc = readFileSync(resolve(ENGINE_ROOT, "src/render/lighting/OpaqueDeferredLightingPass.ts"), "utf8");
-  assert.doesNotMatch(passSrc, /restirReservoirHistory|opaqueDeferredRestirModeBInitialWgsl/);
+  assert.doesNotMatch(passSrc, /restirReservoirHistory|opaqueDeferredRestirModeBInitialWgsl|restir_di/);
 
-  // Step 1 (P0-1f): RectAreaLight 4-strip & checkerboard/lobe-parity phase unlock proof.
-  // Across a 16-frame cycle (8 checkerboard visits per pixel; 8 diffuse visits when !isGlossy, 4 diffuse visits when isGlossy),
-  // EVERY full-res pixel (px, py) MUST visit all 4 strips {0, 1, 2, 3} with exact 25% uniformity, AND every 2x2 active
-  // half-res block in any single frame MUST cover all 4 strips {0, 1, 2, 3}!
+  // Step 1 (P0-1f) & M2: RectAreaLight 2x2 quadrant & rotating-quad/lobe-parity phase unlock proof.
+  // Across a 32-frame cycle in UE5 W/2 x H/2 rotating 2x2 quad mode (8 quad visits per pixel;
+  // 8 diffuse visits when !isGlossy, 4 diffuse visits when isGlossy), EVERY full-res pixel (px, py)
+  // MUST visit all 4 quadrants {0, 1, 2, 3} with exact 25% uniformity, AND every 2x2 quad block in
+  // any single frame MUST cover all 4 quadrants {0, 1, 2, 3}!
   for (const isGlossy of [false, true]) {
     const expectedCountPerStrip = isGlossy ? 1 : 2;
     for (let py = 0; py < 8; py++) {
       for (let px = 0; px < 8; px++) {
         const counts = [0, 0, 0, 0];
-        for (let f = 0; f < 16; f++) {
-          const checkerActive = ((py ^ f) & 1) === (px & 1);
-          const specParity = ((f >>> 1) & 1) === 0;
-          const diffVisited = checkerActive && (!isGlossy || !specParity);
+        const qx = px >>> 1;
+        const qy = py >>> 1;
+        for (let f = 0; f < 32; f++) {
+          const quadActive =
+            (px & 1) === ((f ^ qy) & 1) && (py & 1) === (((f >>> 1) ^ qx) & 1);
+          const specParity = (((f >>> 2) ^ qx ^ qy) & 1) === 0;
+          const diffVisited = quadActive && (!isGlossy || !specParity);
           if (diffVisited) {
-            const s = megaLightsRectStripIndexCpu(px, py, f, isGlossy);
+            const s = megaLightsRectStripIndexCpu(px, py, f, isGlossy, true);
             assert.ok(s >= 0 && s < 4);
             counts[s]++;
           }
@@ -278,23 +288,24 @@ test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 16 B/px history,
         assert.deepEqual(
           counts,
           [expectedCountPerStrip, expectedCountPerStrip, expectedCountPerStrip, expectedCountPerStrip],
-          `pixel (${px}, ${py}) isGlossy=${isGlossy} failed uniform 4-strip coverage: ${JSON.stringify(counts)}`
+          `pixel (${px}, ${py}) isGlossy=${isGlossy} failed uniform 4-quadrant coverage: ${JSON.stringify(counts)}`
         );
       }
     }
-    // Spatial 2x2 half-res neighborhood stratification in every single frame
+    // Spatial 2x2 quad neighborhood stratification in every single frame
     for (let f = 0; f < 8; f++) {
       const spatialSet = new Set();
-      for (let hy = 0; hy < 2; hy++) {
-        for (let hx = 0; hx < 2; hx++) {
-          const px = (hx << 1) | ((hy ^ f) & 1);
-          spatialSet.add(megaLightsRectStripIndexCpu(px, hy, f, isGlossy));
+      for (let qy = 0; qy < 2; qy++) {
+        for (let qx = 0; qx < 2; qx++) {
+          const px = (qx << 1) | ((f ^ qy) & 1);
+          const py = (qy << 1) | (((f >>> 1) ^ qx) & 1);
+          spatialSet.add(megaLightsRectStripIndexCpu(px, py, f, isGlossy, true));
         }
       }
-      assert.equal(spatialSet.size, 4, `frame ${f} isGlossy=${isGlossy} 2x2 half-res block missed strips`);
+      assert.equal(spatialSet.size, 4, `frame ${f} isGlossy=${isGlossy} 2x2 quad block missed quadrants`);
     }
   }
-  assert.match(rayGenWgsl, /let diff_visit = select\(frame_idx >> 1u, frame_idx >> 2u, is_glossy\);/);
+  assert.match(rayGenWgsl, /let diff_visit = select\(frame_idx >> 2u, frame_idx >> 3u, is_glossy\);/);
   assert.doesNotMatch(rayGenWgsl, /\(pixel\.x \+ pixel\.y \* 2u \+ frame_idx\) & 3u/);
 });
 
