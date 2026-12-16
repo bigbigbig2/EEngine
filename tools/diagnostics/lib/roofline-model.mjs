@@ -1619,6 +1619,7 @@ export function evaluateSteadyRoofline({
       livePassCount,
       culledPassCount: fgSummary?.culledPassCount ?? null,
       deadOrSingleUseResourceCount: deadResources,
+      deadOrSingleUseResources: frameGraph?.deadOrSingleUseResources ?? [],
       historyStormCount: historyStorms
     },
     checks,
@@ -1695,6 +1696,10 @@ export const FEATURE_OWNERS = Object.freeze({
   bloom: {
     passPatterns: [/bloom/i],
     memoryOwners: ["Bloom", "BloomPass"]
+  },
+  shadows: {
+    passPatterns: [/^SunShadow\//i, /^VSM\//i, /^LocalVSM\//i, /^SharedShadowVolume\//i],
+    memoryOwners: ["VsmResources", "VsmGeometryRaster", "SunShadowPass", "LocalVsmResources", "ShadowAccel", "SharedShadowVolume"]
   },
   clouds: {
     passPatterns: [/^Cloud/i],

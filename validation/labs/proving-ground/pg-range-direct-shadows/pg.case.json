@@ -1,0 +1,94 @@
+{
+  "id": "pg-range-direct-shadows",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M2 direct lighting and shadows proving ground: sun contact shadows (0-25 cm) & thin wall, multi-size single/two-sided RectAreaLights (MegaLightsV2), Local VSM 90-degree cube seam & 8 dynamic point/spot lights, colored glass transmission & fog-off forward transparency SharedShadowVolume, 64 overlapping local lights stress hall, and 60 FPS dynamic sweep.",
+  "adapter": "range-direct-shadows",
+  "page": "/modules/range-direct-shadows/index.html",
+  "query": {
+    "exposure": "fixed",
+    "gi": "0",
+    "ssr": "0",
+    "ao": "0",
+    "fog": "0"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 160,
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "sun-contact",
+      "area-lights",
+      "local-vsm-seam",
+      "stress-64"
+    ],
+    "sky": true,
+    "directIbl": true,
+    "lighting": "sun-only",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 1024
+  },
+  "poses": [
+    {
+      "id": "sun-contact",
+      "view": "sun-contact",
+      "lighting": "sun-only",
+      "settleFrames": 160
+    },
+    {
+      "id": "area-lights",
+      "view": "area-lights",
+      "lighting": "area-lights",
+      "environmentRadiance": [
+        0.0078125,
+        0.0078125,
+        0.0078125
+      ],
+      "settleFrames": 192
+    },
+    {
+      "id": "local-vsm-seam",
+      "view": "local-vsm-seam",
+      "lighting": "local-vsm-8",
+      "environmentRadiance": [
+        0.0078125,
+        0.0078125,
+        0.0078125
+      ],
+      "settleFrames": 160
+    },
+    {
+      "id": "glass-transmission",
+      "view": "glass-transmission",
+      "lighting": "sun-only",
+      "settleFrames": 160
+    },
+    {
+      "id": "stress-64",
+      "view": "stress-64",
+      "lighting": "stress-64",
+      "environmentRadiance": [
+        0.0078125,
+        0.0078125,
+        0.0078125
+      ],
+      "settleFrames": 192
+    },
+    {
+      "id": "dynamic-all",
+      "view": "dynamic-all",
+      "lighting": "dynamic-all",
+      "settleFrames": 160
+    }
+  ]
+}

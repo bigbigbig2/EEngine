@@ -383,12 +383,17 @@ async function main() {
           await loadScene();
           loaded = true;
         }
+        if (pose.lighting) {
+          await adapter.setLighting(session, pose.lighting);
+        }
         const { width, height, camera, summary } = await capturePoseTerms(session, adapter, pose, args, dir);
         log("engine", { ...summary, wallS: Math.round((Date.now() - t0) / 100) / 10 });
         if (args.engineOnly) continue;
-        const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
+        const exported = await exportSceneForCycles(session, {
+          environmentRadiance: pose.environmentRadiance ?? caseDef.t1?.environmentRadiance ?? null
+        });
         let environmentMap = null;
-        if (compare.sky) {
+        if (compare.sky && exported.desc.environment?.source !== "authored") {
           const s = await session.ecp("visual", "bake_sky_equirect", { width: compare.skyWidth ?? 2048, height: compare.skyHeight ?? 1024 });
           const b = Buffer.from(s.rgbBase64, "base64");
           environmentMap = { width: s.width, height: s.height, data: new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4).slice() };
@@ -414,6 +419,7 @@ async function main() {
     }
     const t1BaseOpts = {
       ...(args.reference ? T1_JUDGE : T1_DEFAULTS),
+      ...(compare.directIbl ? { directIbl: true } : {}),
       ...(args.samples !== null ? { samples: args.samples } : {}),
       seed: args.seed
     };

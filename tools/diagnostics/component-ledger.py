@@ -104,12 +104,22 @@ def cycles_terms(t1_dir, h, w):
 
     m = lambda k: plane("main", k)
     s = lambda k: plane("sun", k)
+    sun_planes = meta["planes"].get("sun") or {}
     comp = os.path.join(t1_dir, "components")
     lm = json.load(open(os.path.join(comp, "local.meta.json"), encoding="utf-8"))
-    l = lambda k: plane(None, k, comp, lm["planes"])
+    loc_planes = lm.get("planes") or {}
+    l = lambda k: plane(None, k, comp, loc_planes)
 
-    sunD, sunG = s("diffDir") * s("diffCol"), s("glossDir") * s("glossCol")
-    locD, locG = l("diffDir") * l("diffCol"), l("glossDir") * l("glossCol")
+    if all(k in sun_planes for k in ("diffDir", "diffCol", "glossDir", "glossCol")):
+        sunD, sunG = s("diffDir") * s("diffCol"), s("glossDir") * s("glossCol")
+    else:
+        sunD = np.zeros((h, w, 3), np.float32)
+        sunG = np.zeros((h, w, 3), np.float32)
+    if all(k in loc_planes for k in ("diffDir", "diffCol", "glossDir", "glossCol")):
+        locD, locG = l("diffDir") * l("diffCol"), l("glossDir") * l("glossCol")
+    else:
+        locD = np.zeros((h, w, 3), np.float32)
+        locG = np.zeros((h, w, 3), np.float32)
     mainD, mainG = m("diffDir") * m("diffCol"), m("glossDir") * m("glossCol")
     resD, resG = mainD - sunD - locD, mainG - sunG - locG
 

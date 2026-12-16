@@ -40,6 +40,13 @@ export const EVENTS = Object.freeze({
     defaultPose: "t1-cornell",
     dynamics: { ...OFF, movingBox: true, alcoveLightOrbit: true },
     movedCheck: "cameraAndWorldMovedEveryFrame"
+  },
+  // M2 60 FPS pure direct-lighting & shadow dynamic sequence: sweeping sun + 8 orbiting point/spot + 4 moving rect + fast blockers.
+  "direct-shadows-dynamic": {
+    kind: "scene",
+    defaultPose: "dynamic-all",
+    dynamics: { shutterAuto: true, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: true },
+    movedCheck: "worldMovedEveryFrame"
   }
 });
 
@@ -182,6 +189,14 @@ async function main() {
     } catch {
       g6Armed = false;
     }
+    await adapter.step(session, 2, 0);
+    await session.page.evaluate(async () => {
+      const r = globalThis.__EENGINE_ECP__?.renderer;
+      if (typeof r?.waitForPendingPipelines === "function") {
+        await r.waitForPendingPipelines();
+        r.invalidateTemporalHistory?.();
+      }
+    });
     await adapter.step(session, pose.settleFrames ?? 160, 1 / 60);
     await session.page.evaluate(() => { const r = globalThis.__EENGINE_ECP__?.renderer; if (r?.autoExposureEnabled) r.setAutoExposure?.(false, r.fixedExposure > 0 ? r.fixedExposure : 1); });
     display = await engineDisplayTransform(REPO_ROOT, await captureDisplayState(session));
@@ -195,9 +210,11 @@ async function main() {
       const useG6 = Boolean(ch.post_translucency_hdr?.available);
       hdrChannelUsed = useG6 ? "post_translucency_hdr" : "linear_hdr";
       const hdrRec = useG6 ? ch.post_translucency_hdr : ch.linear_hdr;
-      const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
+      const exported = await exportSceneForCycles(session, {
+        environmentRadiance: pose.environmentRadiance ?? caseDef.t1?.environmentRadiance ?? null
+      });
       let environmentMap = null;
-      if (exported.desc.environment?.source === "physical" || caseDef.compare?.sky) {
+      if (exported.desc.environment?.source !== "authored" && (exported.desc.environment?.source === "physical" || caseDef.compare?.sky)) {
         const sunSig = JSON.stringify(exported.desc.sun ?? null);
         if (!cachedSkyBake || cachedSkyBake.sunSig !== sunSig) {
           const s = await session.ecp("visual", "bake_sky_equirect", {

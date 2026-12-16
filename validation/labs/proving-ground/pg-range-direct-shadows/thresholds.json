@@ -1,0 +1,13 @@
+{
+  "version": "parity-2",
+  "note": "M2 direct lighting & shadows proving ground thresholds (docs/modules/M2-direct-lighting-shadows.md). Pure direct+IBL domain vs native Cycles.",
+  "parity": {
+    "jodMin": 9.6,
+    "flipMeanMax": 0.04,
+    "flipMedianMax": 0.04,
+    "flipBelow01Min": 0.93,
+    "displaySelfCheckMaxDiff": 2,
+    "minSeedCount": 4,
+    "scorecardAllPass": false
+  }
+}

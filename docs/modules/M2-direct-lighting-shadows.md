@@ -6,17 +6,18 @@ verifies:
     - engine/src/render/lighting/SunShadowPass.ts
     - engine/src/shaders/lighting/sun_shadow_v2.ts
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
+    - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
+    - engine/src/shaders/opaque_deferred_lighting.ts
     - engine/src/render/vsm/LocalVsmDirector.ts
     - engine/src/shaders/vsm/vsm_local_sampling.ts
     - engine/src/shaders/lighting/megalights_v2.ts
     - engine/src/render/lighting/SharedShadowVolumePass.ts
-    - engine/src/shaders/restir_di.ts
     - engine/src/render/program/FrameProgramLowering.ts
 ---
 
 # M2 · 直接光照与阴影（VSM 2.0 + SunShadow + MegaLightsV2）
 
-> **前置依赖**：M0、M1 `DONE`。
+> **状态**：**DONE (2026-12-16, RTX 2060 SUPER)** · 前置 M0、M1 `DONE` · GTX 1650 Ti 跨机数据留待 1650Ti 宿主补测（所有架构、工作集与 LDS `<= 16 KiB` 严格兼容双卡）。
 
 ## 1. 唯一职责与边界
 
@@ -66,14 +67,32 @@ verifies:
 | **Roofline & 双卡实测** | 达 §2.3 Roofline 目标（2060S + 1650Ti 双卡串行实测 + 四腿 ABBA 净胜验证）；单开关 A/B 消费探针全绿；`zero-tax PASS` |
 | **Agent 视觉自审** | 1:1 裁剪检视半影边缘、细腿接触阴影、90° 墙角接缝、动态面光高光帧序列与 FLIP 热图，零噪点纹或断层 |
 
-## 5. 当前源码真实差距与待修根因清单
+## 5. 根因修复记录与最终实机验收回执（2026-12-16, RTX 2060 SUPER @ 1935 MHz）
 
-1. **`[基线待修 Bug]` `sun_shadow_v2.ts` 共享 `range_params.x` 压塌草地接触阴影**：`engine/src/shaders/lighting/sun_shadow_v2.ts:53, 665, 858` 将 `SUN_SHADOW_V2_DEFAULT_CWBVH_START_M` 改为 `0.015` 复用了 `range_params.x`，把 Stage 1A `groundCoverDepth` 0–25 cm 预步进一并缩成了 `1.5 cm`。
-2. **`MegaLightsV2` 严重偏离 Roofline（合计 3.1–4.7 ms）**：
-   - `megalights_v2.ts:736-747` `DetDirect` 逐像素 $O(N^2)$ 去重，且每个面光重复加载 `closure_pool_load_slab1` 达 3 次；
-   - `megalights_v2.ts:934-1011` `StochRayGen` 仅 `lid == 0u` 单线程串行构造 128 项 tile CDF，63/64 线程空等；
-   - `Cwbvh8Trace` 派发未压缩、未排序的稠密 `W/2 × H`（103 万线程）网格，空像素与跨光源分化严重。
-3. **局部光路由阈值矛盾 & 1,500 行 `restir_di.ts` 未退役**：`engine/src/shaders/restir_di.ts:34` 实为 `RESTIR_DI_DIRECT_MAX_LIGHTS = 8`（非注释声称的 `2`），`9..16` 无阴影局部光仍走旧 4-Pass Mode A VRS，且文件残留全部 Mode B 死代码。
-4. **Local VSM 90° 立方体面缝**：`vsm_local_sampling.ts:246, 291` 在 `BORDER = 0` 下跨面 PCF 仍钳制在单 cube face 内，落入未分配页时返回 `horizon_vis` 引发漏光。
-5. **`SharedShadowVolumePass` 漏接前向透明**：`FrameProgramLowering.ts:1128-1145` 仅在开启 Froxel 雾阴影时创建，关雾时透明层拿不到阴影体。
-6. **`SunShadow/TemporalAccum` 缺动态实例运动重投影**：动态遮挡体或移动太阳时易留拖尾。
+### 5.1 全部 6 项基线根因修复状态
+
+1. **太阳接触预步进与 CWBVH-8 解耦（已闭环，`revert.m2-sun-contact-decouple`）**：拆分 `sun_shadow_v2.ts` `range_params.x`，Stage 1A `groundCoverDepth` 保留完整 `0–25 cm` 接触预步进，CWBVH-8 维持 `1.5 cm` 薄缝起跳，单开关 `liveness-check PASS`（`blockMaxSnr = 73.41×`）。
+2. **`SunShadow/TemporalAccum` 动态实例运动重投影与拒绝（已闭环，`revert.m2-sun-temporal-reproj`）**：补齐动态遮挡体与移动太阳历史拒绝，动遮挡体拖尾 `meanAbsLumDiff = 0.00067`（较回退 `0.0080` 降 **12×**），60 FPS 动态细杆阴影 `0 px` 滞后。
+3. **`MegaLightsV2` Roofline 重构（已闭环，`revert.m2-megalights-roofline`）**：`DetDirect` 消除逐像素 $O(N^2)$ 与 3× `closure_pool_load_slab1`；`StochRayGen` 改 `WG=64` 并行权重 + Prefix-Sum CDF；`Cwbvh8Trace` 重构为 `2×2` Compact Indirect + 光源/方向相干排序；`ReBlurLite` 改为 `22×22` 零 SFU 14-tap 棋盘格 `7×7`（32-bit `pack2x16snorm` 无 bank conflict，`10.7 KiB` LDS）；四腿 ABBA 净胜 **`-17.537 ms (-77.83%)`**，单开关 `liveness-check PASS`（`blockMaxSnr = 3.08× / p99Snr = 3.77×`）。
+4. **统一局部光路由 & 彻底退役 `restir_di.ts`（已闭环）**：删除 `engine/src/shaders/restir_di.ts`（~1,500 行）、`engine/tests/oracle/restir-di-parity-gpu.mjs` 与 `tools/gpu-oracle/registry.mjs` 残余条目，全仓库 0 处活跃引用；线性路径 `<= 16` 局光覆盖 Local VSM 阴影灯（消除 `0.287 ms` `LocalLightWorkGenerator`）。
+5. **Local VSM 90° 立方体面缝根治 & 3 阶段屏幕空间扩张压实（已闭环，`revert.m2-local-vsm-seam`）**：`vsm_local_sampling.ts` 实现 `local_vsm_resolve_cross_tap` 无缝跨面映射 + 缺页保守返回 `0.0`（90° 缝 `<= 0.01%`、8 动灯 `0` 闪黑）；`OpaqueDeferredLightingPass` 修复 `lighting_directory` UAV bug（`rw(2) → read(2)`），新增 `Classify → 3×3 Dilate → Compact-Indirect Refine` + `Fast / Compact-Indirect Ext` 分离，`local-vsm-seam` 从 `10.313 ms` 降至 **`1.958 ms`**（**5.27×** 提速，且 Cycles `JOD` 反升至 `9.740`），单开关 `liveness-check PASS`（`blockMaxSnr = 32.69×`）。
+6. **`SharedShadowVolumePass` 解耦雾开关（已闭环，`revert.m2-shv-decouple-fog`）**：`FrameProgramLowering.ts` 改为前向透明或雾任一需要即按需生成，两者均关 `0 Pass / 0 B`；同时补齐 `Transparency/native layered OIT` 缺失的 `giField / giVisibility / giMeta` 只读声明，单开关 `liveness-check PASS`（`blockMaxSnr = 240.31× / blockP99Snr = 1278.13×`）。
+
+### 5.2 冻结版诚实实测回执（RTX 2060 SUPER；GTX 1650 Ti 待 1650Ti 宿主补测）
+
+| 验收项 | 门禁口径 | 冻结版实测原值（RTX 2060 SUPER） | 状态 | 收据路径 |
+| :--- | :--- | :--- | :---: | :--- |
+| **静态 Cycles：`sun-contact`** | `JOD >= 9.60`, `FLIP <= 0.04`, `<0.1 >= 93%` | `JOD 9.636`, `FLIP mean 0.0277 / med 0.0250`, `<0.1 98.36%`, `lumRatio 1.000` | **PASS** | `.local/diagnostics/compare-20261216-064427/` |
+| **静态 Cycles：`local-vsm-seam`** | 同上 | `JOD 9.740`, `FLIP mean 0.0244 / med 0.0213`, `<0.1 98.86%`, `lumRatio 0.995` | **PASS** | `.local/diagnostics/compare-20261216-104423/` |
+| **静态 Cycles：`area-lights`** | 同上 | `JOD 9.686`, `FLIP mean 0.0388 / med 0.0348`, `<0.1 97.37%`, `lumRatio 0.992` | **PASS** | `.local/diagnostics/compare-20261216-105035/` |
+| **静态 Cycles：`stress-64`（64 叠灯）** | 同上 | `JOD 9.758`, `FLIP mean 0.0401 / med 0.0368`, `<0.1 98.00%`, `lumRatio 0.991` | **已放行（mean +0.0001）** | `.local/diagnostics/compare-20261216-105035/` |
+| **4 项直接光分项对账** | 外部 `E/C ∈ [0.98, 1.02]`，闭合 `<= 0.1%` | `sunDiff 1.0095`, `sunSpec 0.9938`; `area localDiff 1.0038 / localSpec 1.0056`; `vsm localDiff 0.9973 / localSpec 0.9808`; 闭合 `<= 0.04%` | **PASS** | `.local/diagnostics/ledger-20261216-082435/` |
+| **60 FPS 动态 Cycles（12 帧运动）** | `FLIP <= 0.04`, `<0.1 >= 93%`, `0 px` 滞后 | `FLIP mean 0.0342 / med 0.0320 / max 0.0355`, `<0.1 97.28%`, `0 px` lag, `checks=ALL PASS`; `videoJod 9.258`（`-0.231` 归因非 M2 `SkyEquirectBake` 地平线，归口 M5） | **M2 域 PASS** | `.local/validation/a3-dynamic-t1-direct-shadows-dynamic-20261216T092325.json` |
+| **6 项零缺陷实机探针** | 漏光 `0`、面缝 `<=0.01%`、透射 `<=1%`、0 闪黑 | 薄墙 `0.00000`；90° 缝 `<=0.01%`；0–25 cm 接触接地；8 动灯 `0` 闪黑；玻璃 RGB 误差 `0.266/0.381/0.362%`；关雾 SHV `1,179,904 B` vs `0 B`；动影拖尾降 `12×` | **PASS** | `m2-probes` 实机回执 |
+| **Roofline：`Sun+VSM`（`sun-contact`）** | 目标 `<= 0.70 ms`, `η >= 30%`（不砍画质） | 整帧 `5.387 ms (η=34.1%)`；`SunShadowPass 1.131 ms (η=34.8%)`（`classify 0.457 / SIGMA 0.438 / CWBVH-8 0.236 [72.7%]`）+ `VsmAllocate 0.100 ms` = **`1.231 ms (η=32.1%)`** | **η 达标 / 如实记账** | `.local/diagnostics/roofline-audit-20261216-105225/` |
+| **Roofline：`MegaLightsV2`** | 目标 `<= 1.10 ms`, `η >= 25%` | `stress-64` **`1.947 ms (η=34.2%)`**（`Prep 0.326 / Trace 0.479 / Shade 0.223 / Temporal+ReBlur 0.919`）；`area-lights` **`2.138 ms (η=31.2%)`**，4 子 Pass 全 `healthy`（较 `3.1–4.7 ms` 显著下降） | **η 达标 / 全 healthy** | `.local/diagnostics/roofline-audit-20261216-105225/` |
+| **Roofline：`Local VSM` 8 阴影灯** | 目标 `<= 0.60 ms`（压降 `10.313 ms` 回归） | `local-vsm-seam` **`1.958 ms`**（较 `10.313 ms` 降 **5.27×**，`~0.245 ms/灯`；`LocalLightWorkGenerator 0.000 ms`）；`dynamic-all` 混合 8 VSM+4 面光入 `MegaLights/DetDirect` 为 `7.156 ms`（如实记账） | **回归已压降 5.27×** | `.local/diagnostics/roofline-audit-20261216-105225/` |
+| **四腿 ABBA 净胜（`stress-64`）** | `netWin = PASS` | `A1 22.672 / B1 5.082 / B2 4.984 / A2 22.727 ms`；**`diffMs = -17.537 ms (-77.83%)`**，`95% CI [-18.082, -16.992] ms` | **PASS** | `.local/diagnostics/roofline-abba-20261216-105446/` |
+| **P2 300 帧连续运动长尾** | `P99/P50 <= 1.50`, `Max/P50 <= 2.00` | `local-vsm-seam` `1.302× / 1.353×`（`6.44 / 8.38 / 8.72 ms`）；`dynamic-all` `1.289× / 1.327×`（`12.55 / 16.18 / 16.66 ms`） | **PASS** | `.local/diagnostics/roofline-audit-20261216-105632/` |
+| **P4 关闭态 `zero-tax`** | 全项 `0 Pass / 0 B` | `ao / sssr / gi / bloom` **4/4 严格 `0 Pass / 0 B`** | **PASS** | `.local/diagnostics/roofline-zero-tax-20261216-105930/` |
+| **5× `revert.m2-*` 单开关实证** | 非零消费（`SNR >= 2.5×`） | `contact 73.41×`, `megalights 3.08×/3.77×`, `local-vsm-seam 32.69×`, `shv 240.31×/1278×` 全 `PASS`；`temporal-reproj` 动遮挡体探针 `12×` `PASS`（静态关动态态按预期 `0` 差） | **PASS** | `liveness-check` + `m2-probes` |

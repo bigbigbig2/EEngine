@@ -117,6 +117,7 @@ async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, d
       .finally(() => { done = true; });
 
     const totalDrive = frames + warmup + 8;
+    let deferredStalls = 0;
     for (let i = 0; !done && i < totalDrive + 400; i++) {
       if (driver?.whipFrom) {
         const k = Math.min(1, (i + 1) / Math.max(1, frames + warmup));
@@ -126,8 +127,17 @@ async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, d
         const c = Math.cos(a), sn = Math.sin(a);
         lab.setCamera(f.position, [f.position[0] + dx * c - dz * sn, f.target[1], f.position[2] + dx * sn + dz * c], false);
       }
+      const prevCount = Number(bridge.renderer?.frame_count ?? bridge.renderer?.frameCount ?? -1);
       lab.frames(1, 1 / 60);
       await device.queue.onSubmittedWorkDone();
+      const nextCount = Number(bridge.renderer?.frame_count ?? bridge.renderer?.frameCount ?? -1);
+      // If async PSO compilation caused the frame to defer (0 commands submitted), yield wall time
+      // instead of burning all loop iterations in milliseconds before the pipeline finishes compiling.
+      if (prevCount >= 0 && nextCount === prevCount && deferredStalls < 200) {
+        deferredStalls++;
+        i--;
+        await new Promise((r) => setTimeout(r, 25));
+      }
     }
     await p;
     if (err || !res) throw new Error(err ?? "perf.capture returned null");
@@ -347,20 +357,21 @@ async function main() {
     await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
     // Wait for async pipeline compilation (e.g. 3-Pass Native TSR v2 at renderScale < 1.0) to finish
     // and commit at least 2 real frames before driving the perf capture loop.
-    {
+    const waitCommittedFrames = async (minCommitted = 2, maxWaitMs = 20_000) => {
       const fg0 = await session.ecp("arch", "audit_framegraph", {});
       const baseFrame = Number(fg0?.frameCount ?? 0);
       let lastFrame = baseFrame;
-      const deadline = Date.now() + 20_000;
+      const deadline = Date.now() + maxWaitMs;
       while (Date.now() < deadline) {
         await adapter.step(session, 2);
         const fg = await session.ecp("arch", "audit_framegraph", {});
         const cur = Number(fg?.frameCount ?? 0);
-        if (cur >= baseFrame + 2) break;
+        if (cur >= baseFrame + minCommitted) break;
         if (cur === lastFrame) await new Promise((r) => setTimeout(r, 50));
         lastFrame = cur;
       }
-    }
+    };
+    await waitCommittedFrames(2);
     const capabilities = await session.ecp("session", "capabilities", {}).catch(() => null);
     const adapterInfo = await session.page.evaluate(async () => {
       const a = await navigator.gpu?.requestAdapter?.();
@@ -389,8 +400,14 @@ async function main() {
       for (const id of poseIds) {
         const pose = caseDef.poses.find((p) => p.id === id);
         if (!pose) throw new Error(`Unknown pose '${id}'`);
+        if (pose.lighting) {
+          await adapter.setLighting(session, pose.lighting);
+          await adapter.waitForFrames(session);
+          await waitCommittedFrames(2);
+        }
         const resolved = await adapter.setPose(session, pose);
         await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+        await waitCommittedFrames(2);
         await adapter.step(session, args.settle);
         const frameGraphBeforeSteady = await session.ecp("arch", "audit_framegraph", {});
         const liveGiStats = await session.page
@@ -511,26 +528,21 @@ async function main() {
       report = { protocol: "eengine-roofline-ledger-v1", mode: "zero-tax", status, gpu, host, receipt, zeroTax };
     } else if (args.mode === "abba") {
       const pose = caseDef.poses.find((p) => p.id === args.pose) ?? caseDef.poses[0];
+      if (pose?.lighting) {
+        await adapter.setLighting(session, pose.lighting);
+        await adapter.waitForFrames(session);
+        await waitCommittedFrames(2);
+      }
       const runLeg = async (label, overrides, effects) => {
         if (effects) {
           await session.ecp("perf", "set_effects", effects);
-          const fg0 = await session.ecp("arch", "audit_framegraph", {});
-          const baseFrame = Number(fg0?.frameCount ?? 0);
-          let lastFrame = baseFrame;
-          const deadline = Date.now() + 20_000;
-          while (Date.now() < deadline) {
-            await adapter.step(session, 2);
-            const fg = await session.ecp("arch", "audit_framegraph", {});
-            const cur = Number(fg?.frameCount ?? 0);
-            if (cur >= baseFrame + 2) break;
-            if (cur === lastFrame) await new Promise((r) => setTimeout(r, 50));
-            lastFrame = cur;
-          }
+          await waitCommittedFrames(2);
         }
         if (overrides?.length) await session.ecp("visual", "set_capture_overrides", { off: overrides });
         else await session.ecp("visual", "clear_capture_overrides", {});
         await adapter.setPose(session, pose);
         await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+        await waitCommittedFrames(2);
         await adapter.step(session, args.settle);
         // Concatenate `captures` back-to-back captures so the net-win blocks have enough independent units.
         const caps = [];

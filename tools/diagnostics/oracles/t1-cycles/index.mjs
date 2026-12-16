@@ -380,6 +380,8 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
     }
     const env = scene.physical_environment;
     const snap = env.snapshot();
+    const vsmLightSize = Number(bridge.renderer?.vsmSettings?.lightSize ?? 1.0);
+    const sunAngularDiameterDeg = (2 * Math.atan(Math.max(0.0005, vsmLightSize * 0.00465)) * 180) / Math.PI;
     return {
       geomBase64: b64(all),
       textures,
@@ -390,7 +392,7 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
         spotLights: spots,
         rectLights: rects,
         directionalLights: directionals,
-        sun: { enabled: !!env.solarEnabled, direction: [...snap.sunDirectionWorld], irradiance: [...snap.sunIrradiance], angularDiameterDeg: 0.53 },
+        sun: { enabled: !!env.solarEnabled, direction: [...snap.sunDirectionWorld], irradiance: [...snap.sunIrradiance], angularDiameterDeg: sunAngularDiameterDeg },
         environment: { source: env.source, constantRadiance: environmentRadiance },
         warnings
       }

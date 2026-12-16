@@ -486,6 +486,9 @@ async function configurePage(session, caseDef, wantSky) {
 async function checkFirstFrame(session, caseDef, pose, sky) {
   const adapter = ADAPTERS[caseDef.adapter];
   await configurePage(session, caseDef, sky || !!caseDef.compare?.sky);
+  if (pose.lighting) {
+    await adapter.setLighting(session, pose.lighting);
+  }
   await adapter.setPose(session, pose);
   const frames = await adapter.waitForFrames(session);
   if (!frames.ready) {
@@ -526,10 +529,29 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
         await previous?.close();
         sdfQuiet = await bootPage();
       }
+      if (pose.lighting) {
+        await adapter.setLighting(session, pose.lighting);
+      }
       await adapter.setPose(session, pose);
       const dir = join(outRoot, id);
       mkdirSync(dir, { recursive: true });
       const reset = await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+      // Ensure any pose-specific lazy deferred/MegaLightsV2/LocalVSM PSOs triggered ONLY once the camera
+      // faces this pose's lights finish compiling BEFORE the settle window starts (prevents cold-PSO black frames!).
+      await session.page.evaluate(async () => {
+        const r = globalThis.__EENGINE_ECP__?.renderer;
+        if (r?.waitForPendingPipelines) {
+          await r.waitForPendingPipelines();
+        }
+      });
+      await adapter.step(session, 2);
+      await session.page.evaluate(async () => {
+        const r = globalThis.__EENGINE_ECP__?.renderer;
+        if (r?.waitForPendingPipelines) {
+          await r.waitForPendingPipelines();
+        }
+        r?.invalidateTemporalHistory?.();
+      });
       const settle = args.poseSettle ?? Math.max(pose.settleFrames ?? 240, 360);
       const tailWindow = Math.min(120, Math.max(30, Math.floor(settle / 3)));
       const earlySteps = Math.max(1, settle - tailWindow);
@@ -574,10 +596,12 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       await session.page.screenshot({ path: join(dir, "engine_display.png") });
       const display = await captureDisplayState(session);
       writeFileSync(join(dir, "engine.f32"), Buffer.from(engineHdr.buffer, engineHdr.byteOffset, engineHdr.byteLength));
-      const exported = await exportSceneForCycles(session, { environmentRadiance: caseDef.t1?.environmentRadiance ?? null });
+      const exported = await exportSceneForCycles(session, {
+        environmentRadiance: pose.environmentRadiance ?? caseDef.t1?.environmentRadiance ?? null
+      });
       let environmentMap = null;
       let skyInfo = null;
-      if (wantSky) {
+      if (wantSky && exported.desc.environment?.source !== "authored") {
         const s = await session.ecp("visual", "bake_sky_equirect", { width: compare.skyWidth ?? 2048, height: compare.skyHeight ?? 1024 });
         const b = Buffer.from(s.rgbBase64, "base64");
         environmentMap = { width: s.width, height: s.height, data: new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4).slice() };

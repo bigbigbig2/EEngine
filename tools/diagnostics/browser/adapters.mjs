@@ -53,10 +53,15 @@ function makeHookAdapter(id, hook, defaultPage) {
     },
     /** Per-pose lighting preset (e.g. T1 poses need the authored constant environment). */
     async setLighting(session, preset) {
-      await call(session, ({ hook, preset }) => {
+      await call(session, async ({ hook, preset }) => {
         const lab = globalThis[hook];
         if (!lab.setLightPreset) throw new Error("page hook has no setLightPreset");
         lab.setLightPreset(preset);
+        const renderer = globalThis.__EENGINE_ECP__?.renderer;
+        if (renderer?.waitForPendingPipelines) {
+          if (typeof lab.frames === "function") lab.frames(1, 0);
+          await renderer.waitForPendingPipelines();
+        }
       }, { preset });
     },
     /** Per-pose scene animation switches (T1 poses render a static scene so the export equals the frame). */
@@ -152,6 +157,7 @@ function makeHookAdapter(id, hook, defaultPage) {
         stepped += chunk;
         const now = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
         if ((await productsReady()) && now > startCount) return { stepped, ready: true };
+        if (now === startCount) await new Promise((r) => setTimeout(r, 25));
       }
       return { stepped, ready: false };
     },
@@ -242,6 +248,15 @@ export async function resetPoseState(session, adapter, { giCache = true, vsm = t
     }, { giCache, vsm, exposure });
   }
   if (flushFrames > 0) await adapter.step(session, flushFrames, 0);
+  // Drain any pose-specific lazy WebGPU PSO compilations triggered on the flush frames, then reset temporal
+  // history once more so cold-PSO skipped frames never pollute the pose's temporal settle window.
+  await session.page.evaluate(async () => {
+    const r = globalThis.__EENGINE_ECP__?.renderer;
+    if (typeof r?.waitForPendingPipelines === "function") {
+      await r.waitForPendingPipelines();
+      r.invalidateTemporalHistory?.();
+    }
+  });
   return { ...reset, sdf };
 }
 
@@ -251,10 +266,12 @@ export const provingGroundAdapter = makeHookAdapter("proving-ground", "provingGr
 export const lightingParityAdapter = makeHookAdapter("lighting-parity", "parityLab", "/modules/lighting-parity/index.html");
 export const m0CalibrationAdapter = makeHookAdapter("m0-calibration", "m0CalibrationLab", "/modules/range-m0-calibration/index.html");
 export const surfaceVtAdapter = makeHookAdapter("range-surface-vt", "surfaceVtLab", "/modules/range-surface-vt/index.html");
+export const directShadowsAdapter = makeHookAdapter("range-direct-shadows", "directShadowsLab", "/modules/range-direct-shadows/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
   "proving-ground": provingGroundAdapter,
   "lighting-parity": lightingParityAdapter,
   "m0-calibration": m0CalibrationAdapter,
-  "range-surface-vt": surfaceVtAdapter
+  "range-surface-vt": surfaceVtAdapter,
+  "range-direct-shadows": directShadowsAdapter
 };
