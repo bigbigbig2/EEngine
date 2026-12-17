@@ -12,7 +12,7 @@
 // The consecutive motion frames go through the real video scorer (video-metrics.py: ColorVideoVDP video mode).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, waitWorldSdfQuiet } from "./browser/adapters.mjs";
@@ -48,6 +48,20 @@ export const EVENTS = Object.freeze({
     dynamics: { shutterAuto: true, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: true },
     movedCheck: "worldMovedEveryFrame"
   },
+  // M2-F 60 FPS dynamic stress test: large-radius local point/spot/area soft shadows orbiting on pure white matte walls/floor.
+  "direct-shadows-local-soft": {
+    kind: "scene",
+    defaultPose: "white-local-soft",
+    dynamics: { ...OFF, alcoveLightOrbit: true },
+    movedCheck: "lightMovedEveryFrame"
+  },
+  // M2-F 60 FPS dynamic stress test: fast-translating skylight shutter + thin baffle slicing oblique sun patch on white wall.
+  "direct-shadows-sun-slanted": {
+    kind: "scene",
+    defaultPose: "white-sun-slanted",
+    dynamics: { ...OFF, movingBox: true },
+    movedCheck: "bodyMovedEveryFrame"
+  },
   // M3 60 FPS diffuse GI & VBAO dynamic sequence: bright-red sliding occlusion door + roof shutter + orbiting local lamp.
   "gi-ao-dynamic": {
     kind: "scene",
@@ -68,6 +82,7 @@ export function parseDynamicT1Args(argv) {
     reference: false,
     seedCount: 1,
     renderScale: 1.0,
+    preTaa: null,
     out: null
   };
   for (let i = 0; i < argv.length; i++) {
@@ -80,6 +95,8 @@ export function parseDynamicT1Args(argv) {
     else if (argv[i] === "--reference" || argv[i] === "--judge") o.reference = true;
     else if (argv[i] === "--seed-count") o.seedCount = Math.max(1, Math.min(32, Number(argv[++i])));
     else if (argv[i] === "--render-scale") o.renderScale = Number(argv[++i]);
+    else if (argv[i] === "--pre-taa") o.preTaa = true;
+    else if (argv[i] === "--post-taa") o.preTaa = false;
     else if (argv[i] === "--out") o.out = argv[++i];
     else throw new Error(`unknown option ${argv[i]}`);
   }
@@ -115,6 +132,55 @@ const stateHashOf = (geomBytes, desc, camSig = "") =>
   sha(Buffer.concat([geomBytes, Buffer.from(JSON.stringify(lightsOf(desc))), Buffer.from(camSig)]));
 const lum = (v, i) => W709[0] * v[i * 3] + W709[1] * v[i * 3 + 1] + W709[2] * v[i * 3 + 2];
 
+const metricState = (v, ok) => (typeof v === "number" && Number.isFinite(v) ? (ok(v) ? "PASS" : "FAIL") : "INVALID");
+
+/** Evaluate configured dynamic quality, local-detail, shadow-edge, and temporal-jitter hard gates. */
+export function evaluateDynamicGates(video, dynamicThresholds) {
+  if (!dynamicThresholds || typeof dynamicThresholds !== "object") {
+    return {};
+  }
+  const out = {};
+  const fl = video?.flip ?? {};
+  const loc = video?.local ?? {};
+  const jit = video?.edgeTemporalJitter ?? {};
+  if (dynamicThresholds.videoJodMin !== undefined) {
+    out.videoJod = metricState(video?.videoJod?.videoJod, (v) => v >= dynamicThresholds.videoJodMin);
+  }
+  if (dynamicThresholds.flipMeanMax !== undefined) {
+    out.flipMean = metricState(fl.mean, (v) => v <= dynamicThresholds.flipMeanMax);
+  }
+  if (dynamicThresholds.flipMedianMax !== undefined) {
+    out.flipMedian = metricState(fl.median, (v) => v <= dynamicThresholds.flipMedianMax);
+  }
+  if (dynamicThresholds.flipBelow01Min !== undefined) {
+    out.flipBelow01 = metricState(fl.pixelsBelow0_1Mean, (v) => v >= dynamicThresholds.flipBelow01Min);
+  }
+  if (dynamicThresholds.flipP95Max !== undefined) {
+    out.flipP95Max = metricState(loc.flipP95Max ?? fl.flipP95Max, (v) => v <= dynamicThresholds.flipP95Max);
+  }
+  if (dynamicThresholds.worstFrameWorstRoiMeanMax !== undefined) {
+    out.worstFrameWorstRoiMean = metricState(
+      loc.worstFrameWorstRoiMean,
+      (v) => v <= dynamicThresholds.worstFrameWorstRoiMeanMax
+    );
+  }
+  if (dynamicThresholds.worstFrameEdgeBandMeanMax !== undefined) {
+    out.worstFrameEdgeBandMean = metricState(
+      loc.worstFrameEdgeBandMean,
+      (v) => v <= dynamicThresholds.worstFrameEdgeBandMeanMax
+    );
+  }
+  if (dynamicThresholds.worstFrameEdgeBandP95Max !== undefined) {
+    out.worstFrameEdgeBandP95 = metricState(
+      loc.worstFrameEdgeBandP95,
+      (v) => v <= dynamicThresholds.worstFrameEdgeBandP95Max
+    );
+  }
+  if (dynamicThresholds.edgeJitterRmsMax !== undefined) {
+    out.edgeJitterRms = metricState(jit.edgeJitterRms, (v) => v <= dynamicThresholds.edgeJitterRmsMax);
+  }
+  return out;
+}
 /** Relative mean absolute luminance error of e vs c over pixels in mask (or all finite pixels). */
 export function relErr(e, c, mask = null) {
   let d = 0, s = 0, n = 0;
@@ -140,6 +206,7 @@ async function main() {
     eventDef.kind === "camera-orbit" ||
     eventDef.kind === "camera-orbit-and-scene";
   const isCombinedEvent = eventDef.kind === "camera-orbit-and-scene";
+  const usePreTaa = args.preTaa ?? Boolean(caseDef.dynamic?.preTaa);
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `dynamic-t1-${args.event}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`);
   const framesDir = join(outRoot, "frames");
   mkdirSync(framesDir, { recursive: true });
@@ -161,7 +228,9 @@ async function main() {
     await adapter.setDynamics(session, OFF);
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
     await waitWorldSdfQuiet(session, adapter);
-    if (Math.abs(args.renderScale - 1.0) > 1e-4) {
+    if (usePreTaa) {
+      await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: false });
+    } else if (Math.abs(args.renderScale - 1.0) > 1e-4) {
       await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
     }
     let splineKeyframes = null;
@@ -350,7 +419,7 @@ async function main() {
       }
       log("cycles", { label: c.label, status: c.t1.status, tier: args.reference ? "judge" : "iterate", seedCount: args.seedCount, cached: c.t1.cached ?? null, reason: c.t1.reason ?? null });
     } else {
-      const r = renderT1({ repoRoot: REPO_ROOT, desc: c.exported.desc, geom: c.exported.geom, textures: c.exported.textures, environmentMap: c.environmentMap ?? null, camera: c.camera, width, height, options: baseCyclesOpts });
+      const r = renderT1({ repoRoot: REPO_ROOT, desc: c.exported.desc, geom: c.exported.geom, textures: c.exported.textures, environmentMap: c.environmentMap ?? null, camera: c.camera, width, height, options: { ...baseCyclesOpts, skipSunRender: true } });
       c.t1 = r;
       if (r.status === "VALID") c.cycles = loadT1(r.dir).main.combined;
       log("cycles", { label: c.label, status: r.status, tier: args.reference ? "judge" : "iterate", cached: r.cached ?? null, wallMs: r.wallMs ?? null, reason: r.reason ?? null });
@@ -420,9 +489,12 @@ async function main() {
         new Set(motion.map((c) => c.lightHash)).size === motion.length)
     : isCameraEvent
       ? new Set(motion.map((c) => c.camHash)).size === motion.length
-      : args.event === "moving-light"
+      : eventDef.movedCheck === "lightMovedEveryFrame"
         ? new Set(motion.map((c) => c.lightHash)).size === motion.length
-        : new Set(motion.map((c) => c.geomHash)).size === motion.length;
+        : eventDef.movedCheck === "worldMovedEveryFrame"
+          ? new Set(motion.map((c) => c.geomHash)).size === motion.length ||
+            new Set(motion.map((c) => c.lightHash)).size === motion.length
+          : new Set(motion.map((c) => c.geomHash)).size === motion.length;
   const comparableShifts = shifted.filter((s) => s.shiftedStrictlyWorse !== null);
   const checks = {
     complete: valid.length === caps.length ? "PASS" : "INVALID",
@@ -488,6 +560,9 @@ async function main() {
           status: "PASS",
           videoJod: line.videoJod,
           flip: line.flip,
+          local: line.local ?? null,
+          edgeTemporalJitter: line.edgeTemporalJitter ?? null,
+          crops1to1: line.crops1to1 ?? null,
           ...(line.cyclesSelfNoise ? { cyclesSelfNoise: line.cyclesSelfNoise } : {})
         }
       : { status: "INVALID", reason: (r.stderr ?? "").split(/\r?\n/).slice(-4).join(" | ") };
@@ -498,6 +573,18 @@ async function main() {
   if (args.seedCount >= 2 && video?.cyclesSelfNoise) {
     checks.referenceSelfNoise9_7 = video.cyclesSelfNoise.passes9_7 ? "PASS" : "FAIL";
   }
+  const threshPath = resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}/thresholds.json`);
+  let dynamicThresholds = null;
+  if (existsSync(threshPath)) {
+    try {
+      dynamicThresholds = JSON.parse(readFileSync(threshPath, "utf8"))?.dynamic ?? null;
+    } catch {
+      dynamicThresholds = null;
+    }
+  }
+  if (video?.status === "PASS" && dynamicThresholds) {
+    Object.assign(checks, evaluateDynamicGates(video, dynamicThresholds));
+  }
 
   const status = combine(Object.values(checks).filter((s) => s !== "INFO"));
   const summary = {
@@ -506,7 +593,8 @@ async function main() {
     event: args.event,
     pose: pose.id,
     ...(args.poses ? { poses: args.poses } : {}),
-    hdrChannel: hdrChannelUsed,
+    hdrChannel: usePreTaa ? `${hdrChannelUsed} (pre-TAA, temporal=false)` : hdrChannelUsed,
+    preTaa: usePreTaa,
     tier: args.reference ? "judge" : "iterate",
     samples: args.samples,
     seedCount: args.seedCount,

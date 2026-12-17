@@ -23,6 +23,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import viewing_geometry as vg  # noqa: E402
+import local_metrics as lm  # noqa: E402
 
 VIEW = None  # (geometry, identity) after vg.require()
 
@@ -90,87 +91,35 @@ def write_jpg(path, rgb, q=90):
         buf.tofile(path)
 
 
-# ---- R0-3 (refactoring plan V2 §2.9): local and pre-tonemap statistics. REPORT only by default until explicit
-# thresholds (e.g. worstRoiMeanMax / hdrFlipMeanMax) are calibrated against the multi-seed floor and approved.
-ROI_SIZE = 64
-ROI_STRIDE = 32
-EDGE_DILATE = 5
-BOOT_BLOCK = 32
-BOOT_N = 200
+# ---- R0-3 / M2-F: local, shadow-edge union band, and pre-tonemap statistics.
+# Hard-gated whenever thresholds specify flipP95Max / worstRoiMeanMax / edgeBandMeanMax / edgeBandP95Max;
+# defaults to REPORT when no local thresholds are supplied.
+ROI_SIZE = lm.ROI_SIZE
+ROI_STRIDE = lm.ROI_STRIDE
+EDGE_DILATE = lm.EDGE_DILATE
+BOOT_BLOCK = lm.BOOT_BLOCK
+BOOT_N = lm.BOOT_N
 EV_RANGE = (-6, 6)
 EV_MIN_PIXELS = 1000
-REC709_Y = (0.2126, 0.7152, 0.0722)
+REC709_Y = lm.REC709_Y
 
 
 def worst_rois(err, size=ROI_SIZE, stride=ROI_STRIDE, top=5):
-    """Mean error of every size x size window (stride), the `top` worst non-overlapping ones."""
-    h, w = err.shape
-    if h < size or w < size:
-        return []
-    ii = cv2.integral(err.astype(np.float64))
-    cand = []
-    for y in range(0, h - size + 1, stride):
-        for x in range(0, w - size + 1, stride):
-            s = ii[y + size, x + size] - ii[y, x + size] - ii[y + size, x] + ii[y, x]
-            cand.append((s / (size * size), x, y))
-    cand.sort(reverse=True)
-    picked = []
-    for m, x, y in cand:
-        if all(abs(x - px) >= size or abs(y - py) >= size for _, px, py in picked):
-            picked.append((m, x, y))
-        if len(picked) == top:
-            break
-    return [{"x": int(x), "y": int(y), "size": size, "mean": round(float(m), 4)} for m, x, y in picked]
+    return lm.worst_rois(err, size=size, stride=stride, top=top)
 
 
-def edge_band(ref_rgb, dilate=EDGE_DILATE):
-    """Reference Canny edges dilated to a band (depth / normal / ID edges join once the compare dir exports them)."""
-    e = cv2.Canny(cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2GRAY), 50, 150)
-    return cv2.dilate(e, np.ones((dilate, dilate), np.uint8)) > 0
+def edge_band(ref_rgb, test_rgb=None, dilate=EDGE_DILATE):
+    """Union of reference Canny, test Canny, and smooth-penumbra Sobel gradient band (dilated)."""
+    return lm.edge_band(ref_rgb, test_rgb=test_rgb, dilate=dilate)
 
 
 def block_bootstrap(err, stat, block=BOOT_BLOCK, n=BOOT_N, seed=0):
-    """95% interval of stat(err) resampling whole blocks, so spatially correlated errors are not counted as independent."""
-    h, w = err.shape
-    by, bx = h // block, w // block
-    if by * bx < 2:
-        return None
-    blocks = err[:by * block, :bx * block].reshape(by, block, bx, block).swapaxes(1, 2).reshape(by * bx, block * block)
-    rng = np.random.default_rng(seed)
-    num_blocks = len(blocks)
-    if stat is np.mean:
-        # Exact identity for equal-sized blocks: mean of resampled pixels == mean of resampled block means (1024x less memory).
-        block_means = blocks.mean(axis=1, dtype=np.float64)
-        vals = [float(block_means[rng.integers(0, num_blocks, num_blocks)].mean()) for _ in range(n)]
-    else:
-        # Reuse a single scratch buffer across resamples so CUDA-heavy Windows processes do not hit commit exhaustion.
-        scratch = np.empty_like(blocks)
-        vals = []
-        for _ in range(n):
-            np.take(blocks, rng.integers(0, num_blocks, num_blocks), axis=0, out=scratch)
-            vals.append(float(stat(scratch.ravel())))
-    lo, hi = np.percentile(vals, [2.5, 97.5])
-    return [round(float(lo), 4), round(float(hi), 4)]
+    return lm.block_bootstrap(err, stat, block=block, n=n, seed=seed)
 
 
-def local_stats(err, ref_rgb):
-    band = edge_band(ref_rgb)
-    rois = worst_rois(err)
-    p95 = lambda a: float(np.percentile(a, 95))
-    p95_inplace = lambda a: float(np.percentile(a, 95, overwrite_input=True))
-    return {
-        "verdict": "REPORT",
-        "flipP95": round(p95(err), 4),
-        "flipP99": round(float(np.percentile(err, 99)), 4),
-        "flipP999": round(float(np.percentile(err, 99.9)), 4),
-        "worstRoiMean": rois[0]["mean"] if rois else None,
-        "worstRois": rois,
-        "edgeBand": {"fraction": round(float(band.mean()), 4),
-                     "mean": round(float(err[band].mean()), 4) if band.any() else None,
-                     "p95": round(p95(err[band]), 4) if band.any() else None},
-        "ci95": {"mean": block_bootstrap(err, np.mean), "p95": block_bootstrap(err, p95_inplace)},
-        "noiseFloor": "PENDING: needs a second-seed reference (oracles t1-seed-noise.mjs)",
-    }
+def local_stats(err, ref_rgb, test_rgb=None, thresholds=None):
+    stats, _ = lm.local_stats(err, ref_rgb, test_rgb=test_rgb, thresholds=thresholds, with_bootstrap=True)
+    return stats
 
 
 def luminance709(lin):
@@ -246,7 +195,7 @@ def hdr_stats(d, shape):
     }
 
 
-def pose_metrics(d, pose_summary=None):
+def pose_metrics(d, pose_summary=None, thresholds=None):
     eng, cyc, eev = (load_rgb(os.path.join(d, f"{k}.png")) for k in ("engine", "cycles", "eevee"))
     if eng is None or cyc is None:
         return None
@@ -279,6 +228,7 @@ def pose_metrics(d, pose_summary=None):
         if img is None:
             continue
         m, err, heat = flip_ldr(cyc, img)
+        heat_u8 = np.clip(heat * 255, 0, 255).astype(np.uint8)
         out[name] = {
             "flipMean": round(m, 4),
             "flipMedian": round(float(np.median(err)), 4),
@@ -287,11 +237,27 @@ def pose_metrics(d, pose_summary=None):
             "jod": jod(cyc, img),
         }
         if name == "engine":
-            out[name]["local"] = local_stats(err, cyc)
+            loc, band = lm.local_stats(err, cyc, test_rgb=img, thresholds=thresholds, with_bootstrap=True)
+            crop_info = lm.export_1to1_crops(
+                os.path.join(d, "crops_1to1.png"),
+                img,
+                cyc,
+                heat_u8,
+                err,
+                band,
+                loc.get("worstRois", []),
+                top=4,
+                crop_size=192,
+                title_prefix=f"{os.path.basename(d)} ",
+                ref_label="Cycles",
+            )
+            if crop_info is not None:
+                loc["crops1to1"] = crop_info
+            out[name]["local"] = loc
             hdr = hdr_stats(d, eng.shape[:2])
             if hdr is not None:
                 out[name]["hdr"] = hdr
-        write_jpg(os.path.join(d, f"flip_{name}.jpg"), np.clip(heat * 255, 0, 255).astype(np.uint8))
+        write_jpg(os.path.join(d, f"flip_{name}.jpg"), heat_u8)
     pair = np.full((540 + 28, 960 * 2 + 8, 3), 20, np.uint8)
     for k, img in enumerate((eng, cyc)):
         pair[28:, k * 968:k * 968 + 960] = cv2.resize(img, (960, 540), interpolation=cv2.INTER_AREA)
@@ -420,7 +386,7 @@ def main():
     with open(os.path.join(root, "summary.json"), encoding="utf-8") as f:
         summary = json.load(f)
     labels = summary.get("labels", {})
-    poses, invalid = collect_poses(summary, root, pose_metrics, labels)
+    poses, invalid = collect_poses(summary, root, lambda pdir, entry=None: pose_metrics(pdir, entry, thresholds), labels)
     for p in poses:
         print(json.dumps({"pose": p["id"], **p["metrics"]}, ensure_ascii=False), flush=True)
     for p in invalid:

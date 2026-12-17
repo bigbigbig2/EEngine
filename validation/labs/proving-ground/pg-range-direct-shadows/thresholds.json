@@ -1,13 +1,27 @@
 {
-  "version": "parity-2",
-  "note": "M2 direct lighting & shadows proving ground thresholds (docs/modules/M2-direct-lighting-shadows.md). Pure direct+IBL domain vs native Cycles.",
+  "version": "parity-3",
+  "note": "M2 direct lighting & shadows proving ground thresholds (docs/modules/M2-direct-lighting-shadows.md). Pure direct+IBL domain vs native Cycles, with static and 60 FPS dynamic local-detail & shadow-edge hard gates.",
   "parity": {
     "jodMin": 9.6,
     "flipMeanMax": 0.04,
     "flipMedianMax": 0.04,
     "flipBelow01Min": 0.93,
+    "flipP95Max": 0.1,
+    "worstRoiMeanMax": 0.09,
+    "edgeBandMeanMax": 0.06,
+    "edgeBandP95Max": 0.14,
     "displaySelfCheckMaxDiff": 2,
     "minSeedCount": 4,
     "scorecardAllPass": false
+  },
+  "dynamic": {
+    "flipMeanMax": 0.04,
+    "flipMedianMax": 0.04,
+    "flipBelow01Min": 0.93,
+    "flipP95Max": 0.12,
+    "worstFrameWorstRoiMeanMax": 0.11,
+    "worstFrameEdgeBandMeanMax": 0.075,
+    "worstFrameEdgeBandP95Max": 0.16,
+    "edgeJitterRmsMax": 0.025
   }
 }

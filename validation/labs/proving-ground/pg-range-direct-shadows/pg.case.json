@@ -17,6 +17,9 @@
     1080
   ],
   "settleFrames": 160,
+  "dynamic": {
+    "preTaa": true
+  },
   "thresholds": "thresholds.json",
   "gate": false,
   "compare": {
@@ -24,7 +27,10 @@
       "sun-contact",
       "area-lights",
       "local-vsm-seam",
-      "stress-64"
+      "stress-64",
+      "white-local-soft",
+      "white-mega-soft",
+      "white-sun-slanted"
     ],
     "sky": true,
     "directIbl": true,
@@ -88,6 +94,34 @@
       "id": "dynamic-all",
       "view": "dynamic-all",
       "lighting": "dynamic-all",
+      "settleFrames": 160
+    },
+    {
+      "id": "white-local-soft",
+      "view": "white-local-soft",
+      "lighting": "white-local-soft",
+      "environmentRadiance": [
+        0.0078125,
+        0.0078125,
+        0.0078125
+      ],
+      "settleFrames": 160
+    },
+    {
+      "id": "white-mega-soft",
+      "view": "white-mega-soft",
+      "lighting": "white-mega-soft",
+      "environmentRadiance": [
+        0.0078125,
+        0.0078125,
+        0.0078125
+      ],
+      "settleFrames": 192
+    },
+    {
+      "id": "white-sun-slanted",
+      "view": "white-sun-slanted",
+      "lighting": "white-sun-slanted",
       "settleFrames": 160
     }
   ]

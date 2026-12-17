@@ -258,8 +258,21 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
       const medianCap = parity.flipMedianMax ?? parity.flipMeanMax;
       checks.flipMedian = metricState(e.flipMedian, (v) => v <= medianCap);
     }
+    if (parity.flipP95Max !== undefined) {
+      const p95Val = e.local?.flipP95 ?? e.flipP95;
+      checks.flipP95 = metricState(p95Val, (v) => v <= parity.flipP95Max);
+    }
+    if (parity.flipP99Max !== undefined) {
+      checks.flipP99 = metricState(e.local?.flipP99, (v) => v <= parity.flipP99Max);
+    }
     if (parity.worstRoiMeanMax !== undefined) {
       checks.worstRoiMean = metricState(e.local?.worstRoiMean, (v) => v <= parity.worstRoiMeanMax);
+    }
+    if (parity.edgeBandMeanMax !== undefined) {
+      checks.edgeBandMean = metricState(e.local?.edgeBand?.mean, (v) => v <= parity.edgeBandMeanMax);
+    }
+    if (parity.edgeBandP95Max !== undefined) {
+      checks.edgeBandP95 = metricState(e.local?.edgeBand?.p95, (v) => v <= parity.edgeBandP95Max);
     }
     if (parity.hdrFlipMeanMax !== undefined) {
       checks.hdrFlipMean = metricState(e.hdr?.hdrFlipMean, (v) => v <= parity.hdrFlipMeanMax);
@@ -276,6 +289,10 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
       jod: e.jod,
       flipMean: e.flipMean,
       ...(e.flipMedian !== undefined ? { flipMedian: e.flipMedian } : {}),
+      ...(e.flipP95 !== undefined ? { flipP95: e.flipP95 } : {}),
+      ...(e.local?.worstRoiMean !== undefined ? { worstRoiMean: e.local.worstRoiMean } : {}),
+      ...(e.local?.edgeBand?.mean !== undefined ? { edgeBandMean: e.local.edgeBand.mean } : {}),
+      ...(e.local?.edgeBand?.p95 !== undefined ? { edgeBandP95: e.local.edgeBand.p95 } : {}),
       flipBelow01: e.pixelsBelow0_1,
       checks,
       scorecardNotPass: card.notPass,

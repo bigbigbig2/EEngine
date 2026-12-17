@@ -26,6 +26,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import viewing_geometry as vg  # noqa: E402
+import local_metrics as lm  # noqa: E402
 
 VIEW = None  # (geometry, identity) after vg.require(); FLIP ppd and the CVVDP display come only from here
 
@@ -45,7 +46,7 @@ def write_jpg(path, rgb, q=88):
         buf.tofile(path)
 
 
-def flip_frame(ref_u8, test_u8):
+def flip_frame_detailed(ref_u8, test_u8):
     import flip_evaluator
 
     r = ref_u8.astype(np.float32) / 255.0
@@ -56,12 +57,20 @@ def flip_frame(ref_u8, test_u8):
     err = np.asarray(err, dtype=np.float32)
     if err.ndim == 3:
         err = err[..., 0]
-    return {
+    heat_u8 = (np.asarray(heat, dtype=np.float32).clip(0, 1) * 255).astype(np.uint8)
+    stats = {
         "flipMean": round(float(mean), 4),
         "flipMedian": round(float(np.median(err)), 4),
         "flipP95": round(float(np.percentile(err, 95)), 4),
+        "flipP99": round(float(np.percentile(err, 99)), 4),
         "pixelsBelow0_1": round(float((err < 0.1).mean()), 4),
-    }, (np.asarray(heat, dtype=np.float32).clip(0, 1) * 255).astype(np.uint8)
+    }
+    return stats, err, heat_u8
+
+
+def flip_frame(ref_u8, test_u8):
+    stats, _, heat_u8 = flip_frame_detailed(ref_u8, test_u8)
+    return stats, heat_u8
 
 
 def video_jod(ref_fhwc, test_fhwc, fps):
@@ -219,6 +228,7 @@ def score_directory(root):
     sharp_tl = {int(x["frame"]): x for x in summary.get("sharpnessTimeline", [])}
 
     eng_list, ref_list, cyc_list, cyc_a_list, cyc_b_list, frame_rows = [], [], [], [], [], []
+    err_list, heat_list, band_list = [], [], []
     has_cycles = False
     for f in range(n_frames):
         tag = f"{f:03d}"
@@ -226,7 +236,11 @@ def score_directory(root):
         ref = load_rgb(os.path.join(frames_dir, f"f{tag}_ref.png"))
         if eng is None or ref is None:
             raise RuntimeError(f"missing f{tag}_engine.png or f{tag}_ref.png in {frames_dir}")
-        fl, heat = flip_frame(ref, eng)
+        fl, err, heat = flip_frame_detailed(ref, eng)
+        loc, band = lm.local_stats(err, ref, test_rgb=eng, thresholds=None, with_bootstrap=False)
+        err_list.append(err)
+        heat_list.append(heat)
+        band_list.append(band)
         write_jpg(os.path.join(frames_dir, f"f{tag}_engine.jpg"), eng)
         write_jpg(os.path.join(frames_dir, f"f{tag}_ref.jpg"), ref)
         write_jpg(os.path.join(frames_dir, f"f{tag}_flip.jpg"), heat)
@@ -256,6 +270,13 @@ def score_directory(root):
             {
                 "frame": f,
                 **fl,
+                "worstRoiMean": loc["worstRoiMean"],
+                "worstRois": loc["worstRois"][:3],
+                "edgeBand": {
+                    "fraction": loc["edgeBand"]["fraction"],
+                    "mean": loc["edgeBand"]["mean"],
+                    "p95": loc["edgeBand"]["p95"],
+                },
                 "sharpRatio": sr,
                 "maxVelocityPx": sharp_tl.get(f, {}).get("maxVelocityPx", 0),
                 **({"cyclesFlipMean": cyc_flip} if cyc_flip is not None else {}),
@@ -295,20 +316,85 @@ def score_directory(root):
         ca_fhwc = np.stack(cyc_a_list, axis=0)
         cb_fhwc = np.stack(cyc_b_list, axis=0)
         sn_vj = video_jod(ca_fhwc, cb_fhwc, fps)
-        sn_flips = [flip_frame(ca_fhwc[i], cb_fhwc[i])[0] for i in range(n_frames)]
+        sn_flips = []
+        sn_worst_rois = []
+        sn_edge_p95s = []
+        for i in range(n_frames):
+            sf, serr, _ = flip_frame_detailed(ca_fhwc[i], cb_fhwc[i])
+            sloc, _ = lm.local_stats(serr, ca_fhwc[i], test_rgb=cb_fhwc[i], thresholds=None, with_bootstrap=False)
+            sn_flips.append(sf)
+            if sloc["worstRoiMean"] is not None:
+                sn_worst_rois.append(sloc["worstRoiMean"])
+            if sloc["edgeBand"]["p95"] is not None:
+                sn_edge_p95s.append(sloc["edgeBand"]["p95"])
         sn_flip_mean = round(float(np.mean([x["flipMean"] for x in sn_flips])), 4)
         sn_flip_median = round(float(np.mean([x["flipMedian"] for x in sn_flips])), 4)
         cycles_self_noise = {
             "videoJod": sn_vj,
             "flipMean": sn_flip_mean,
             "flipMedian": sn_flip_median,
+            "flipP95Max": round(float(np.max([x["flipP95"] for x in sn_flips])), 4),
+            "worstFrameWorstRoiMean": round(float(np.max(sn_worst_rois)), 4) if sn_worst_rois else None,
+            "worstFrameEdgeBandP95": round(float(np.max(sn_edge_p95s)), 4) if sn_edge_p95s else None,
             "passes9_7": bool(sn_vj["videoJod"] >= 9.7),
             "passesM0Floor": bool(sn_vj["videoJod"] >= 9.75 and sn_flip_mean <= 0.025),
         }
 
     flips = [r["flipMean"] for r in frame_rows]
+    flip_p95s = [r["flipP95"] for r in frame_rows]
+    flip_p99s = [r["flipP99"] for r in frame_rows]
+    roi_vals = [r["worstRoiMean"] for r in frame_rows if r.get("worstRoiMean") is not None]
+    eb_means = [r["edgeBand"]["mean"] for r in frame_rows if r.get("edgeBand", {}).get("mean") is not None]
+    eb_p95s = [r["edgeBand"]["p95"] for r in frame_rows if r.get("edgeBand", {}).get("p95") is not None]
     sharps = [r["sharpRatio"] for r in frame_rows]
     worst_idx = int(np.argmax(flips)) if flips else 0
+    worst_roi_idx = int(np.argmax([r.get("worstRoiMean") or -1.0 for r in frame_rows])) if frame_rows else 0
+    worst_edge_idx = int(np.argmax([r.get("edgeBand", {}).get("p95") or -1.0 for r in frame_rows])) if frame_rows else 0
+    edge_jitter = lm.edge_temporal_jitter(ref_fhwc, eng_fhwc, band_list)
+
+    # Export 1:1 lossless shadow-edge crop collages for f000, mid, worstFrame (and worstRoiFrame if distinct)
+    crops_dir = os.path.join(root, "crops")
+    crop_exports = {}
+    if n_frames > 0:
+        mid_idx = n_frames // 2
+        targets = [("f000", 0), ("mid", mid_idx), ("worst", worst_idx)]
+        if worst_roi_idx not in (0, mid_idx, worst_idx):
+            targets.append(("worst_roi", worst_roi_idx))
+        for tag_name, idx in targets:
+            out_png = os.path.join(crops_dir, f"crops_1to1_{tag_name}_f{idx:03d}.png")
+            info = lm.export_1to1_crops(
+                out_png,
+                eng_list[idx],
+                ref_list[idx],
+                heat_list[idx],
+                err_list[idx],
+                band_list[idx],
+                frame_rows[idx].get("worstRois", []),
+                top=4,
+                crop_size=192,
+                title_prefix=f"f{idx:03d} ({tag_name}) ",
+                ref_label="Ref",
+            )
+            if info is not None:
+                crop_exports[tag_name] = {
+                    "frame": idx,
+                    "path": os.path.join("crops", info["file"]),
+                    "crops": info["crops"],
+                }
+
+    local_summary = {
+        "flipP95Mean": round(float(np.mean(flip_p95s)), 4) if flip_p95s else None,
+        "flipP95Max": round(float(np.max(flip_p95s)), 4) if flip_p95s else None,
+        "flipP99Mean": round(float(np.mean(flip_p99s)), 4) if flip_p99s else None,
+        "flipP99Max": round(float(np.max(flip_p99s)), 4) if flip_p99s else None,
+        "worstRoiFrame": worst_roi_idx,
+        "worstFrameWorstRoiMean": round(float(np.max(roi_vals)), 4) if roi_vals else None,
+        "worstEdgeFrame": worst_edge_idx,
+        "edgeBandMean": round(float(np.mean(eb_means)), 4) if eb_means else None,
+        "edgeBandP95Mean": round(float(np.mean(eb_p95s)), 4) if eb_p95s else None,
+        "worstFrameEdgeBandMean": round(float(np.max(eb_means)), 4) if eb_means else None,
+        "worstFrameEdgeBandP95": round(float(np.max(eb_p95s)), 4) if eb_p95s else None,
+    }
     out = {
         "id": os.path.basename(root),
         "caseId": summary.get("caseId"),
@@ -326,10 +412,15 @@ def score_directory(root):
             "mean": round(float(np.mean(flips)), 4),
             "median": round(float(np.mean([r["flipMedian"] for r in frame_rows])), 4),
             "p95": round(float(np.percentile(flips, 95)), 4),
+            "flipP95Mean": local_summary["flipP95Mean"],
+            "flipP95Max": local_summary["flipP95Max"],
             "max": round(float(np.max(flips)), 4),
             "worstFrame": worst_idx,
             "pixelsBelow0_1Mean": round(float(np.mean([r["pixelsBelow0_1"] for r in frame_rows])), 4),
         },
+        "local": local_summary,
+        "edgeTemporalJitter": edge_jitter,
+        "crops1to1": crop_exports,
         "sharpness": {
             "median": round(float(np.median(sharps)), 4),
             "p10": round(float(np.percentile(sharps, 10)), 4),
@@ -352,6 +443,9 @@ def score_directory(root):
                 "stage": "video-metrics",
                 "videoJod": vj,
                 "flip": out["flip"],
+                "local": local_summary,
+                "edgeTemporalJitter": edge_jitter,
+                "crops1to1": crop_exports,
                 "sharpness": out["sharpness"],
                 **({"t2VsCycles": t2_vs_cycles} if t2_vs_cycles is not None else {}),
                 **({"liveVsCycles": live_vs_cycles} if live_vs_cycles is not None else {}),
@@ -415,8 +509,20 @@ def self_test():
         out = score_directory(tmp)
         assert out["sharpness"]["median"] < 0.35, f"heavy blurred video must drop sharpness < 0.35, got {out['sharpness']}"
         assert out["flip"]["mean"] > 0.01
+        assert out["local"]["worstFrameWorstRoiMean"] is not None
+        assert out["local"]["worstFrameEdgeBandP95"] is not None
+        assert out["edgeTemporalJitter"]["edgeJitterRms"] >= 0.0
+        assert "f000" in out["crops1to1"] and os.path.exists(os.path.join(tmp, out["crops1to1"]["f000"]["path"]))
         assert os.path.exists(os.path.join(tmp, "video-ab.html"))
-        print(json.dumps({"selfTest": "PASS", "identityJod": id_jod["videoJod"], "flicker36Jod": prev_jod, "blurSharpness": out["sharpness"]["median"]}))
+        print(json.dumps({
+            "selfTest": "PASS",
+            "identityJod": id_jod["videoJod"],
+            "flicker36Jod": prev_jod,
+            "blurSharpness": out["sharpness"]["median"],
+            "worstFrameWorstRoiMean": out["local"]["worstFrameWorstRoiMean"],
+            "worstFrameEdgeBandP95": out["local"]["worstFrameEdgeBandP95"],
+            "edgeJitterRms": out["edgeTemporalJitter"]["edgeJitterRms"],
+        }))
 
 
 def main():

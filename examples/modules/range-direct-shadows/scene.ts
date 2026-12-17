@@ -51,14 +51,20 @@ export type M2ViewId =
   | "local-vsm-seam"
   | "glass-transmission"
   | "stress-64"
-  | "dynamic-all";
+  | "dynamic-all"
+  | "white-local-soft"
+  | "white-mega-soft"
+  | "white-sun-slanted";
 
 export type M2LightPreset =
   | "sun-only"
   | "area-lights"
   | "local-vsm-8"
   | "stress-64"
-  | "dynamic-all";
+  | "dynamic-all"
+  | "white-local-soft"
+  | "white-mega-soft"
+  | "white-sun-slanted";
 
 export const M2_VIEWS: Readonly<Record<M2ViewId, M2ViewPose>> = Object.freeze({
   "sun-contact": {
@@ -96,6 +102,24 @@ export const M2_VIEWS: Readonly<Record<M2ViewId, M2ViewPose>> = Object.freeze({
     position: [-28.0, 2.65, -19.8],
     target: [-28.0, 1.05, -26.5],
     defaultPreset: "dynamic-all"
+  },
+  "white-local-soft": {
+    label: "7. 纯白平面大半径软影照妖镜（Local VSM r=0.14..0.25m）",
+    position: [-64.0, 1.95, 3.6],
+    target: [-64.0, 1.35, -3.8],
+    defaultPreset: "white-local-soft"
+  },
+  "white-mega-soft": {
+    label: "8. 纯白平面大半径软影照妖镜（MegaLightsV2 面光+超配额局光）",
+    position: [-64.0, 1.95, 3.6],
+    target: [-64.0, 1.35, -3.8],
+    defaultPreset: "white-mega-soft"
+  },
+  "white-sun-slanted": {
+    label: "9. 纯白墙动态太阳光斑斜边 + 高速遮挡体照妖镜",
+    position: [-64.0, 1.85, -22.2],
+    target: [-64.0, 1.25, -29.8],
+    defaultPreset: "white-sun-slanted"
   }
 });
 
@@ -913,6 +937,167 @@ export function createM2DirectShadowsScene() {
   }
 
   // =========================================================================
+  // ZONE 7 (x = -64, z = 0): Pure-white matte studio for large-radius soft-shadow stress testing
+  // Exposes 8x8 tile-dilation stairs, 4-tap PCSS blocker rings, dynamic coarse-mip stepping,
+  // and MegaLightsV2 wide-penumbra noise on smooth pure-white walls & floor.
+  // =========================================================================
+  const z7X = -64.0;
+  const matPureWhite = makeMat("M2 Pure White Matte Wall", { color: [0.88, 0.88, 0.88], roughness: 0.90 });
+  const matPureWhiteFloor = makeMat("M2 Pure White Matte Floor", { color: [0.84, 0.84, 0.84], roughness: 0.88 });
+  addMesh("Z7 Floor", boxGeometry("z7-floor", 12, 0.2, 12), matPureWhiteFloor, [z7X, -0.1, 0], false, true);
+  addMesh("Z7 Roof", boxGeometry("z7-roof", 12, 0.25, 12), matPureWhite, [z7X, 4.6, 0], true, true);
+  addMesh("Z7 Back Wall", boxGeometry("z7-back", 12, 4.6, 0.25), matPureWhite, [z7X, 2.3, -4.4], true, true);
+  addMesh("Z7 Left Wall", boxGeometry("z7-left", 0.25, 4.6, 12), matPureWhite, [z7X - 4.8, 2.3, 0], true, true);
+  addMesh("Z7 Right Wall", boxGeometry("z7-right", 0.25, 4.6, 12), matPureWhite, [z7X + 4.8, 2.3, 0], true, true);
+  addMesh("Z7 Front Wall", boxGeometry("z7-front", 12, 4.6, 0.25), matPureWhite, [z7X, 2.3, 5.4], true, true);
+
+  // Close-range pillars & vertical baffle casting 35-95 px wide soft penumbras onto back wall & floor
+  addMesh("Z7 Pillar Left", cylinderGeometry("z7-col-l", 0.11, 3.6, 24), matPillar, [z7X - 1.35, 1.8, -1.85], true, true);
+  addMesh("Z7 Pillar Right", cylinderGeometry("z7-col-r", 0.13, 3.6, 24), matPillar, [z7X + 1.15, 1.8, -1.65], true, true);
+  addMesh("Z7 Vertical Baffle", boxGeometry("z7-baffle", 0.10, 2.6, 0.72), matPillar, [z7X - 0.15, 1.3, -1.55], true, true);
+  addMesh("Z7 Low Contact Block", boxGeometry("z7-contact-blk", 0.55, 0.36, 0.45), matPillar, [z7X + 2.25, 0.18, -2.1], true, true);
+
+  // Local VSM path (<= 8 shadowed local lights): r = 0.25 m Point, r = 0.14 m Point, r = 0.18 m Spot
+  const z7LocalLights: DynamicLocalEntry[] = [];
+  {
+    const pBig = new PointLight();
+    pBig.name = "Z7 Hero Large-Radius Point (r=0.25m)";
+    pBig.color.set(1.0, 0.96, 0.90, 1);
+    pBig.intensity = 58;
+    pBig.distance = 28.0;
+    pBig.radius = 0.25;
+    pBig.casts_shadow = true;
+    const basePos: Triple = [z7X - 2.25, 2.05, -0.35];
+    pBig.localTransform.position.set(basePos[0], basePos[1], basePos[2]);
+    pBig.updateMatrices();
+    scene.add(pBig);
+    z7LocalLights.push({ light: pBig, basePos, baseIntensity: 58, orbitR: 0.72, speed: 1.9, phase: 0.0 });
+  }
+  {
+    const pMed = new PointLight();
+    pMed.name = "Z7 Medium-Large Point (r=0.14m)";
+    pMed.color.set(0.86, 0.93, 1.0, 1);
+    pMed.intensity = 42;
+    pMed.distance = 28.0;
+    pMed.radius = 0.14;
+    pMed.casts_shadow = true;
+    const basePos: Triple = [z7X + 2.1, 1.85, -0.25];
+    pMed.localTransform.position.set(basePos[0], basePos[1], basePos[2]);
+    pMed.updateMatrices();
+    scene.add(pMed);
+    z7LocalLights.push({ light: pMed, basePos, baseIntensity: 42, orbitR: 0.65, speed: 2.25, phase: 1.8 });
+  }
+  {
+    const sWide = new SpotLight();
+    sWide.name = "Z7 Large-Radius Spot (r=0.18m)";
+    sWide.color.set(1.0, 0.92, 0.82, 1);
+    sWide.intensity = 66;
+    sWide.distance = 28.0;
+    sWide.angle = 0.78;
+    sWide.penumbra = 0.30;
+    sWide.radius = 0.18;
+    sWide.casts_shadow = true;
+    const basePos: Triple = [z7X + 0.15, 3.35, 1.15];
+    const baseDir: Triple = [-0.25, -0.62, -1.0];
+    sWide.localTransform.position.set(basePos[0], basePos[1], basePos[2]);
+    orientForward(sWide, baseDir, [0, 1, 0]);
+    sWide.updateMatrices();
+    scene.add(sWide);
+    z7LocalLights.push({ light: sWide, basePos, baseDir, baseIntensity: 66, orbitR: 0.58, speed: 1.7, phase: 3.1 });
+  }
+
+  // MegaLightsV2 path in Zone 7: 2 shadowed RectAreaLights + 9 shadowed large-radius Point/Spot lights
+  // (forces MegaLightsV2 stochastic trace + ReBlurLite on pure white walls & wide penumbras)
+  const z7MegaLocalLights: DynamicLocalEntry[] = [];
+  const z7MegaRectLights: { readonly light: RectAreaLight; readonly basePos: Triple; readonly baseIntensity: number; readonly phase: number }[] = [];
+  for (let i = 0; i < 9; i++) {
+    const isSpot = i >= 5;
+    const fx = (i - 4) * 0.72;
+    const basePos: Triple = [z7X + fx, 2.0 + (i % 3) * 0.45, 0.25 + (i % 2) * 0.65];
+    if (!isSpot) {
+      const p = new PointLight();
+      p.name = `Z7 Mega Point ${i}`;
+      p.color.set(i % 2 === 0 ? 1.0 : 0.88, 0.94, i % 2 === 0 ? 0.88 : 1.0, 1);
+      p.intensity = 10.0;
+      p.distance = 26.0;
+      p.radius = i % 2 === 0 ? 0.22 : 0.14;
+      p.casts_shadow = true;
+      p.localTransform.position.set(basePos[0], basePos[1], basePos[2]);
+      p.updateMatrices();
+      scene.add(p);
+      z7MegaLocalLights.push({ light: p, basePos, baseIntensity: 10.0, orbitR: 0.55, speed: 1.8 + i * 0.15, phase: i * 0.9 });
+    } else {
+      const s = new SpotLight();
+      s.name = `Z7 Mega Spot ${i}`;
+      s.color.set(0.96, 0.93, 0.88, 1);
+      s.intensity = 15.0;
+      s.distance = 26.0;
+      s.angle = 0.76;
+      s.penumbra = 0.28;
+      s.radius = 0.18;
+      s.casts_shadow = true;
+      const baseDir: Triple = [-fx * 0.18, -0.55, -1.0];
+      s.localTransform.position.set(basePos[0], basePos[1] + 0.5, basePos[2]);
+      orientForward(s, baseDir, [0, 1, 0]);
+      s.updateMatrices();
+      scene.add(s);
+      z7MegaLocalLights.push({ light: s, basePos: [basePos[0], basePos[1] + 0.5, basePos[2]], baseDir, baseIntensity: 15.0, orbitR: 0.50, speed: 2.0 + i * 0.12, phase: i * 1.1 });
+    }
+  }
+  for (let i = 0; i < 2; i++) {
+    const r = new RectAreaLight();
+    r.name = `Z7 Mega Rect ${i}`;
+    r.width = i === 0 ? 1.6 : 1.1;
+    r.height = i === 0 ? 0.85 : 1.25;
+    r.color.set(i === 0 ? 1.0 : 0.88, 0.95, i === 0 ? 0.90 : 1.0, 1);
+    r.intensity = 52;
+    r.distance = 0.0;
+    r.twoSided = false;
+    r.casts_shadow = true;
+    r.areaRole = "direct";
+    const basePos: Triple = [z7X + (i === 0 ? -1.85 : 1.85), 2.85, 0.55];
+    r.localTransform.position.set(basePos[0], basePos[1], basePos[2]);
+    orientForward(r, [i === 0 ? 0.35 : -0.35, -0.42, -0.84], [0, 1, 0]);
+    r.updateMatrices();
+    scene.add(r);
+    z7MegaRectLights.push({ light: r, basePos, baseIntensity: 52, phase: i * 2.1 });
+  }
+
+  // =========================================================================
+  // ZONE 8 (x = -64, z = -26): Pure-white wall oblique sun patch + fast-translating skylight shutter & thin baffle
+  // Enclosed room blocks horizon completely so SkyEquirectBake cannot contaminate dynamic videoJod.
+  // =========================================================================
+  const z8X = -64.0;
+  const z8Z = -26.0;
+  addMesh("Z8 Floor", boxGeometry("z8-floor", 12, 0.2, 12), matPureWhiteFloor, [z8X, -0.1, z8Z], false, true);
+  addMesh("Z8 Back Wall", boxGeometry("z8-back", 12, 4.8, 0.25), matPureWhite, [z8X, 2.4, z8Z - 4.4], true, true);
+  addMesh("Z8 Left Wall", boxGeometry("z8-left", 0.25, 4.8, 12), matPureWhite, [z8X - 4.8, 2.4, z8Z], true, true);
+  addMesh("Z8 Right Wall", boxGeometry("z8-right", 0.25, 4.8, 12), matPureWhite, [z8X + 4.8, 2.4, z8Z], true, true);
+  addMesh("Z8 Front Wall", boxGeometry("z8-front", 12, 4.8, 0.25), matPureWhite, [z8X, 2.4, z8Z + 5.2], true, true);
+  // Roof slabs leaving a skylight aperture positioned so oblique sun (elev=36, azim=26) projects a centered
+  // bright patch across Z8 Back Wall (x in [-2.5, +2.3], y in [0, 2.9]) and foreground floor.
+  addMesh("Z8 Roof Back", boxGeometry("z8-roof-back", 12, 0.25, 3.6), matPureWhite, [z8X, 4.7, z8Z - 4.0], true, true);
+  addMesh("Z8 Roof Front", boxGeometry("z8-roof-front", 12, 0.25, 4.0), matPureWhite, [z8X, 4.7, z8Z + 3.6], true, true);
+  addMesh("Z8 Roof Left", boxGeometry("z8-roof-left", 4.6, 0.25, 4.2), matPureWhite, [z8X - 3.5, 4.7, z8Z - 0.3], true, true);
+  addMesh("Z8 Roof Right", boxGeometry("z8-roof-right", 2.4, 0.25, 4.2), matPureWhite, [z8X + 4.8, 4.7, z8Z - 0.3], true, true);
+
+  // Angled static diagonal roof bar casting a clean slanted bright/dark sun edge across Z8 Back Wall
+  const z8DiagonalBar = addMesh("Z8 Slanted Roof Bar", boxGeometry("z8-slant-bar", 4.8, 0.12, 0.32), matPillar, [z8X + 1.0, 4.45, z8Z - 0.9], true, true);
+  z8DiagonalBar.localTransform.quaternion.set(0, Math.sin(0.38), 0, Math.cos(0.38));
+  z8DiagonalBar.updateMatrices();
+
+  // Static thin vertical fin near wall (tests contact shadow & oblique edge precision)
+  addMesh("Z8 Static Thin Fin", boxGeometry("z8-static-fin", 0.03, 3.2, 0.65), matPillar, [z8X - 0.75, 1.6, z8Z - 2.65], true, true);
+
+  // Fast-translating skylight shutter blade + fast-sliding thin vertical baffle (60 FPS dynamic stress!)
+  const z8MovingShutter = addMesh("Z8 Fast Skylight Shutter", boxGeometry("z8-dyn-shutter", 1.15, 0.10, 3.8), matDynamicCaster, [z8X + 1.85, 4.15, z8Z - 0.8], true, true);
+  z8MovingShutter.localTransform.quaternion.set(0, Math.sin(-0.22), 0, Math.cos(-0.22));
+  z8MovingShutter.updateMatrices();
+  const z8MovingBaffle = addMesh("Z8 Fast Thin Vertical Baffle", boxGeometry("z8-dyn-baffle", 0.03, 3.6, 0.75), matDynamicCaster, [z8X + 1.55, 1.8, z8Z - 2.35], true, true);
+  z8MovingBaffle.localTransform.quaternion.set(0, Math.sin(0.28), 0, Math.cos(0.28));
+  z8MovingBaffle.updateMatrices();
+
+  // =========================================================================
   // Lighting presets & dynamic drivers
   // =========================================================================
   let sunDir: [number, number, number] = [0, 1, 0];
@@ -931,6 +1116,8 @@ export function createM2DirectShadowsScene() {
     const z3On = preset === "local-vsm-8";
     const z5On = preset === "stress-64";
     const z6On = preset === "dynamic-all";
+    const z7LocalOn = preset === "white-local-soft";
+    const z7MegaOn = preset === "white-mega-soft";
 
     for (const item of z2Lights) {
       item.light.intensity = z2On ? item.baseIntensity : 0;
@@ -947,6 +1134,15 @@ export function createM2DirectShadowsScene() {
     for (const item of z6RectLights) {
       item.light.intensity = z6On ? item.baseIntensity : 0;
     }
+    for (const item of z7LocalLights) {
+      item.light.intensity = z7LocalOn ? item.baseIntensity : 0;
+    }
+    for (const item of z7MegaLocalLights) {
+      item.light.intensity = z7MegaOn ? item.baseIntensity : 0;
+    }
+    for (const item of z7MegaRectLights) {
+      item.light.intensity = z7MegaOn ? item.baseIntensity : 0;
+    }
   }
 
   function setLightPreset(preset: string): void {
@@ -954,7 +1150,10 @@ export function createM2DirectShadowsScene() {
       preset === "area-lights" ||
       preset === "local-vsm-8" ||
       preset === "stress-64" ||
-      preset === "dynamic-all"
+      preset === "dynamic-all" ||
+      preset === "white-local-soft" ||
+      preset === "white-mega-soft" ||
+      preset === "white-sun-slanted"
         ? preset
         : "sun-only";
     activePreset = p;
@@ -965,6 +1164,12 @@ export function createM2DirectShadowsScene() {
       scene.physical_environment.setSource("physical");
       scene.physical_environment.setSkyIblScale(1.0);
       setSun(M2_DEFAULT_SUN.elevationDeg, M2_DEFAULT_SUN.azimuthDeg, M2_DEFAULT_SUN.intensity);
+    } else if (p === "white-sun-slanted") {
+      scene.lights.environment = neutralEnv;
+      scene.physical_environment.setSource("physical");
+      scene.physical_environment.setSkyIblScale(1.0);
+      // Oblique sun shining cleanly through Z8 roof skylight onto the pure-white back wall & floor
+      setSun(36, 26, M2_DEFAULT_SUN.intensity);
     } else {
       // Closed studio rooms: authored ultra-low ambient so direct local lighting & shadows dominate cleanly
       // in BOTH EEngine and Cycles directIbl mode.
@@ -1001,8 +1206,16 @@ export function createM2DirectShadowsScene() {
     z6MovingRod.position.set(z6Rx, 1.3, z6Z + 0.3);
     z6MovingRod.updateMatrices();
 
-    // 3. 8 dynamic point/spot lights orbiting + pulsing in Zone 3 and Zone 6
-    const updateDynList = (list: DynamicLocalEntry[], active: boolean) => {
+    // Zone 8 fast-translating skylight shutter & thin vertical baffle slicing oblique sun patch on white wall
+    const z8ShutterX = state.movingBox ? z8X + 1.85 - Math.sin(motionSeconds * 3.2) * 2.1 : z8X + 1.85;
+    const z8BaffleX = state.movingBox ? z8X + 1.55 - Math.sin(motionSeconds * 2.8 + 0.3) * 1.85 : z8X + 1.55;
+    z8MovingShutter.position.set(z8ShutterX, 4.15, z8Z - 0.8);
+    z8MovingShutter.updateMatrices();
+    z8MovingBaffle.position.set(z8BaffleX, 1.8, z8Z - 2.35);
+    z8MovingBaffle.updateMatrices();
+
+    // 3. 8 dynamic point/spot lights orbiting + pulsing in Zone 3, Zone 6, and Zone 7
+    const updateDynList = (list: DynamicLocalEntry[], active: boolean, withPulse = true) => {
       for (const entry of list) {
         if (!active) {
           entry.light.intensity = 0;
@@ -1011,7 +1224,7 @@ export function createM2DirectShadowsScene() {
         const a = motionSeconds * entry.speed + entry.phase;
         const ox = state.alcoveLightOrbit ? Math.cos(a) * entry.orbitR : 0;
         const oz = state.alcoveLightOrbit ? Math.sin(a) * entry.orbitR : 0;
-        const pulse = state.alcoveLightOrbit ? 0.65 + 0.35 * Math.sin(a * 1.7) : 1.0;
+        const pulse = state.alcoveLightOrbit && withPulse ? 0.65 + 0.35 * Math.sin(a * 1.7) : 1.0;
         entry.light.localTransform.position.set(
           entry.basePos[0] + ox,
           entry.basePos[1],
@@ -1021,10 +1234,12 @@ export function createM2DirectShadowsScene() {
         entry.light.updateMatrices();
       }
     };
-    updateDynList(z3Lights, activePreset === "local-vsm-8");
-    updateDynList(z6LocalLights, activePreset === "dynamic-all");
+    updateDynList(z3Lights, activePreset === "local-vsm-8", true);
+    updateDynList(z6LocalLights, activePreset === "dynamic-all", true);
+    updateDynList(z7LocalLights, activePreset === "white-local-soft", false);
+    updateDynList(z7MegaLocalLights, activePreset === "white-mega-soft", false);
 
-    // 4. 4 dynamic RectAreaLights in Zone 6
+    // 4. 4 dynamic RectAreaLights in Zone 6 + 2 dynamic RectAreaLights in Zone 7 MegaLightsV2
     for (const entry of z6RectLights) {
       if (activePreset !== "dynamic-all") {
         entry.light.intensity = 0;
@@ -1042,6 +1257,22 @@ export function createM2DirectShadowsScene() {
       entry.light.intensity = entry.baseIntensity * pulse;
       entry.light.updateMatrices();
     }
+    for (const entry of z7MegaRectLights) {
+      if (activePreset !== "white-mega-soft") {
+        entry.light.intensity = 0;
+        continue;
+      }
+      const a = motionSeconds * 1.85 + entry.phase;
+      const ox = state.alcoveLightOrbit ? Math.sin(a) * 0.75 : 0;
+      const oz = state.alcoveLightOrbit ? Math.cos(a) * 0.45 : 0;
+      entry.light.localTransform.position.set(
+        entry.basePos[0] + ox,
+        entry.basePos[1],
+        entry.basePos[2] + oz
+      );
+      entry.light.intensity = entry.baseIntensity;
+      entry.light.updateMatrices();
+    }
   }
 
   setLightPreset("sun-only");
@@ -1051,7 +1282,7 @@ export function createM2DirectShadowsScene() {
     meshCount,
     glassPanelsMeta,
     bounds: {
-      min: [-38, -0.5, -36] as [number, number, number],
+      min: [-74, -0.5, -36] as [number, number, number],
       max: [76, 6.0, 12] as [number, number, number]
     },
     getSunDir: () => sunDir,
