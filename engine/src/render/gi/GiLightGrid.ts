@@ -875,11 +875,13 @@ export class GiLightGrid {
       }
     }
 
+    const actualChanged =
+      this.lastRevision === -1 ? revChanged : diff.fullReset || diff.hadStep || diff.dirtyBoxes.length > 0;
     this.lastRevision = rev;
     this.lastOverrideRevision = overrideRevision;
     this.lastOrigin = origin;
     this.lastSnapshot = nextSnapshot;
-    return { changed: revChanged, fullReset: diff.fullReset, hadStep: diff.hadStep, dirtyBoxes: diff.dirtyBoxes };
+    return { changed: actualChanged, fullReset: diff.fullReset, hadStep: diff.hadStep, dirtyBoxes: diff.dirtyBoxes };
   }
 
   destroy(): void {
