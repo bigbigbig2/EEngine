@@ -515,7 +515,7 @@ struct FinalPixelLightingRanges {
   segments: vec4u, // reserved, noise word offset, reserved, reserved
   local_shadow_meta: vec4u, // headerWordOffset, headerCount, faceWordOffset, faceCount
   local_shadow_desc: vec4u, // descWordOffset, descCount, atlasDim|(slotStride<<16), border|(phase<<8)
-  local_contact_tuples: vec4u, // Hero local light tuples (isSpot<<24|slot) mapped to BendSSS layers 0..3; 0xffffffff = unused
+  local_contact_tuples: vec4u, // Hero local light tuples (isSpot<<24|slot) mapped to local contact shadow layers 0..3; 0xffffffff = unused
 }
 @group(1) @binding(9) var<uniform> lighting_ranges: FinalPixelLightingRanges;
 `;

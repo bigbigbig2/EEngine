@@ -1090,7 +1090,7 @@ export class NativeSurface {
     return this.neutralCanopyVolume;
   }
 
-  /** Neutral 1x1x1 white (1.0) 2d-array texture for Group 1 @binding(26) local BendSSS mask. */
+  /** Neutral 1x1x1 white (1.0) 2d-array texture for Group 1 @binding(26) local contact shadow mask. */
   get neutralLocalContactShadowEntry(): GPUBindGroupEntry {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot allocate provider defaults after teardown");
@@ -1600,6 +1600,8 @@ export class NativeSurface {
         frame.giWorldCandidate === true
           ? (Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535))) << 16) >>> 0
           : 0;
+      const vbaoCbX = (frame.vbaoParams?.noiseIndex ?? 0) & 1;
+      const vbaoCbY = ((frame.vbaoParams?.noiseIndex ?? 0) >> 1) & 1;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
         (Number(frame.diagnostic?.borders ?? false) |
           (Number(frame.giWorldCandidate === true) << 1) |
@@ -1621,6 +1623,15 @@ export class NativeSurface {
           (Number(captureAmortizationOff("revert.m1-spec-aa")) << 9) |
           // bit 10: M1 revert of dielectric-only KHR_materials_specular (restores legacy metallic multiplication).
           (Number(captureAmortizationOff("revert.m1-khr-specular")) << 10) |
+          // bits 11..12: M3 32-bit VBAO 2x2 checkerboard subpixel phase (cb.x, cb.y).
+          (vbaoCbX << 11) |
+          (vbaoCbY << 12) |
+          // bit 13: M3 revert of 32-bit VBAO checkerboard alignment + surf_oct4 normal rejection + real coat roughness.
+          (Number(captureAmortizationOff("revert.m3-vbao-fixes")) << 13) |
+          // bit 14: M3 revert of multi-bounce GI energy conservation (analytical SH completion + per-channel exact diff).
+          (Number(captureAmortizationOff("revert.m3-gi-energy-conservation")) << 14) |
+          // bit 15: M3 revert of GI Roofline split & half-res LDS probe tile cache.
+          (Number(captureAmortizationOff("revert.m3-gi-roofline-split")) << 15) |
           giFadeBits) >>> 0;
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;

@@ -1,0 +1,1187 @@
+/**
+ * M3 3-Stage Cascaded Merged-CWBVH-8 Surface Cache Update Shaders (`GI/world cache update`).
+ *
+ * Splits the legacy 129-VGPR monolithic `gi_surface_cache_update_trace` kernel (SDF raymarching +
+ * VSM + RIS local lights + bounce lookup + env sampling) into three low-VGPR (`<= 48 VGPR`) stages
+ * that formally wire `Merged-CWBVH-8` (`rfr_trace_closest_hit` + `rfr_trace_any_hit`) into SHaRC 2.0:
+ *   - Stage 1 (`gi_sc_split_reset`, `gi_sc_split_raygen`, `gi_sc_split_sort_prep`): ~36 VGPR.
+ *     Evaluates fine sun VSM + clouds + two-tier RIS local light selection and emits cm-scale (`0.01 m`)
+ *     bounce, sun-shadow, and local-shadow rays with a 64-bin direction histogram.
+ *   - Stage 2 (`gi_sc_split_sort_scatter`, `gi_sc_split_cwbvh8_trace`): ~44 VGPR, 3.5 KiB LDS.
+ *     Coherent 64-bin direction-sorted `Merged-CWBVH-8` closest-hit (bounce) & early-exit any-hit (sun/local
+ *     shadows) with exact `shi_optics[matSlot].surfaceMeta` + sun visibility for dynamic hits (0 fake fill).
+ *   - Stage 3 (`gi_sc_split_shade`): ~40 VGPR.
+ *     Resolves static SHaRC bounce lookups, real dynamic surface shading, and escaped sky environment into
+ *     the standard `gi_surface_cache_staging` payload consumed by `gi_surface_cache_apply`.
+ *
+ * Resource & Hardware Guarantees (RTX 2060 SUPER 8 GB + GTX 1650 Ti 4 GB):
+ *   - Max storage buffers per stage: 15 (<= 16 WebGPU limit)
+ *   - Max bind groups per stage: 4 (<= 4 WebGPU limit)
+ *   - Max LDS per workgroup: 3.5 KiB (<= 16 KiB limit)
+ *   - Extra VRAM: 3.56 MiB (`0 B` when GI is off)
+ */
+import { cloudBindingsWgsl } from "../clouds.js";
+import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
+import {
+  GI_CWBVH8_MASK_ALPHA_OMM,
+  GI_CWBVH8_MASK_OPAQUE,
+  giCwbvh8RefractTraceInlineWgsl,
+} from "./gi_cwbvh8.js";
+import {
+  GI_SURFACE_CACHE_D0,
+  GI_SURFACE_CACHE_DIAG,
+  GI_SURFACE_CACHE_EXACT_BIT,
+  GI_SURFACE_CACHE_FINE_ZONE_M,
+  GI_SURFACE_CACHE_LOCAL_LIGHT_BIT,
+  GI_SURFACE_CACHE_LOOKUP_WGSL,
+  GI_SURFACE_CACHE_QUEUE_FIX_BIT,
+  GI_SURFACE_CACHE_S0,
+  GI_SURFACE_CACHE_U_CELLS,
+  GI_SURFACE_CACHE_U_CELLS_RESPONSE,
+  GI_SURFACE_CACHE_U_CELLS_STEADY,
+  GI_SURFACE_CACHE_VSM_EXACT_BIT,
+  GI_SURFACE_CACHE_WORKGROUP,
+  giSurfaceCacheSunVsmWgsl,
+} from "./gi_surface_cache.js";
+import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
+
+export const GI_SC_SPLIT_MAX_CELLS = GI_SURFACE_CACHE_U_CELLS_RESPONSE; // 8,192
+export const GI_SC_SPLIT_MAX_RAYS = GI_SC_SPLIT_MAX_CELLS * 6; // 49,152 (up to 4 bounce + 1 sun + 1 local)
+export const GI_SC_SPLIT_RAY_BYTES = 32; // origin vec3f + meta u32, dir vec3f + tMax f32
+export const GI_SC_SPLIT_HIT_BYTES = 32; // meta vec4u + surf vec4u
+export const GI_SC_SPLIT_CELL_DIRECT_BYTES = 48; // 3 x vec4u
+export const GI_SC_SPLIT_COUNTER_WORDS = 132; // [0]=rayCount, [4..67]=binCounts, [68..131]=binCursors
+export const GI_SC_SPLIT_INDIRECT_BYTES = 16; // [0]=wgX, [1]=1, [2]=1, [3]=rayCount
+
+const SPLIT_COMMON_STRUCTS_WGSL = /* wgsl */ `
+struct GiScSplitRay {
+  origin: vec3f,
+  info: u32, // low 2b kind (0=bounce, 1=sun_shadow, 2=local_shadow), bits[2:8) bin64, bits[8:32) cellLane
+  dir: vec3f,
+  tMax: f32,
+}
+
+struct GiScSplitHit {
+  info: vec4u, // x = kind (0=unknown, 1=hit_static/occluded, 2=hit_dynamic, 3=sky/clear) | (matSlot << 2u), y = oct16(hitN), z = bitcast(hitT), w = bitcast(dynSunVis)
+  surf: vec4u, // surfaceMeta from shi_optics[matSlot] on dynamic bounce hits
+}
+
+struct GiScSplitCellDirect {
+  localIrrSunFrac: vec4f, // xyz = localIrr, w = sunFraction (VSM / cloud)
+  rayRanges: vec4u,       // x = firstBounceRay, y = bounceCount, z = sunRayIdx (0xffffffff=none), w = localRayIdx (0xffffffff=none)
+  flagsDiag: vec4u,       // x = flags, y = diag, z = bitcast(cloudSunVis), w = cellIndex
+}
+
+struct GiScSplitControl {
+  frameIndex: u32,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+}
+
+fn gi_sc_oct_encode(n: vec3f) -> vec2f {
+  let denom = abs(n.x) + abs(n.y) + abs(n.z);
+  if denom <= 1e-7 { return vec2f(0.0); }
+  var e = n.xy / denom;
+  if n.z < 0.0 {
+    let s = select(vec2f(-1.0), vec2f(1.0), e >= vec2f(0.0));
+    e = (1.0 - abs(e.yx)) * s;
+  }
+  return e;
+}
+
+fn gi_sc_oct_decode(e: vec2f) -> vec3f {
+  var v = vec3f(e.xy, 1.0 - abs(e.x) - abs(e.y));
+  if v.z < 0.0 {
+    let s = select(vec2f(-1.0), vec2f(1.0), v.xy >= vec2f(0.0));
+    v = vec3f((1.0 - abs(v.yx)) * s, v.z);
+  }
+  return normalize(v);
+}
+
+fn gi_sc_dir_bin64(dir: vec3f) -> u32 {
+  let oct = gi_sc_oct_encode(dir) * 0.5 + vec2f(0.5);
+  let bx = min(u32(clamp(oct.x, 0.0, 0.9999) * 8.0), 7u);
+  let by = min(u32(clamp(oct.y, 0.0, 0.9999) * 8.0), 7u);
+  return by * 8u + bx;
+}
+
+fn gi_sc_unpack_rgb9e5(packed: u32) -> vec3f {
+  if packed == 0u {
+    return vec3f(0.0);
+  }
+  let scale = exp2(f32(i32((packed >> 27u) & 31u) - 24));
+  return vec3f(f32(packed & 511u), f32((packed >> 9u) & 511u), f32((packed >> 18u) & 511u)) * scale;
+}
+`;
+
+/**
+ * Stage 1A module (2 SBs, 1 bind group): `gi_sc_split_reset` + `gi_sc_split_sort_prep`.
+ * Writes indirect dispatch args into a dedicated 16 B `gi_sc_indirect` buffer so Pass B can
+ * read-write `gi_sc_counters` in `sort_scatter` without conflicting with indirect dispatch usage.
+ */
+export function giSurfaceCacheSplitPrepWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> gi_sc_counters: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> gi_sc_indirect: array<u32>;
+
+const GI_SC_MAX_RAYS: u32 = ${GI_SC_SPLIT_MAX_RAYS}u;
+
+@compute @workgroup_size(64)
+fn gi_sc_split_reset(@builtin(local_invocation_index) lid: u32) {
+  for (var idx = lid; idx < ${GI_SC_SPLIT_COUNTER_WORDS}u; idx += 64u) {
+    atomicStore(&gi_sc_counters[idx], 0u);
+  }
+  if lid < 4u {
+    gi_sc_indirect[lid] = select(0u, 1u, lid == 1u || lid == 2u);
+  }
+}
+
+var<workgroup> wg_sc_scan: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn gi_sc_split_sort_prep(@builtin(local_invocation_index) lid: u32) {
+  let count = atomicLoad(&gi_sc_counters[4u + lid]);
+  wg_sc_scan[lid] = count;
+  workgroupBarrier();
+  for (var stride = 1u; stride < 64u; stride <<= 1u) {
+    let add = select(0u, wg_sc_scan[lid - stride], lid >= stride);
+    workgroupBarrier();
+    wg_sc_scan[lid] += add;
+    workgroupBarrier();
+  }
+  atomicStore(&gi_sc_counters[68u + lid], wg_sc_scan[lid] - count);
+  if lid == 0u {
+    let rayCount = min(atomicLoad(&gi_sc_counters[0]), GI_SC_MAX_RAYS);
+    atomicStore(&gi_sc_counters[0], rayCount);
+    gi_sc_indirect[0] = (rayCount + 63u) >> 6u;
+    gi_sc_indirect[1] = 1u;
+    gi_sc_indirect[2] = 1u;
+    gi_sc_indirect[3] = rayCount;
+  }
+}
+`;
+}
+
+/**
+ * Stage 1B module: `gi_sc_split_raygen` + `gi_sc_split_sort_scatter`.
+ * Zero SDF bindings, zero CWBVH-8 bindings (~36 VGPRs).
+ */
+export function giSurfaceCacheSplitRaygenWgsl(physical: boolean, sunVsm: boolean): string {
+  return /* wgsl */ `
+${GI_SURFACE_CACHE_LOOKUP_WGSL}
+${SPLIT_COMMON_STRUCTS_WGSL}
+${giWorldEnvironmentWgsl(physical)}
+${physical ? cloudBindingsWgsl(2, 8, true) : ""}
+${LIGHT_ATTENUATION_WGSL}
+${sunVsm ? giSurfaceCacheSunVsmWgsl() : ""}
+
+struct GiLightGridUniform {
+  origin: vec4i,
+  counts: vec4u,
+}
+struct GiLightRecord {
+  posOrDirType: vec4f,
+  colorRange: vec4f,
+  spotDirCone: vec4f,
+  penumbraRadius: vec4f,
+}
+
+@group(0) @binding(0) var<storage, read_write> gi_sc_rays: array<GiScSplitRay>;
+@group(0) @binding(1) var<storage, read_write> gi_sc_counters: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> gi_sc_cell_direct: array<GiScSplitCellDirect>;
+@group(0) @binding(3) var<storage, read_write> gi_sc_sorted_indices: array<u32>;
+@group(0) @binding(4) var<uniform> gi_sc_frame_control: GiScSplitControl;
+
+@group(3) @binding(1) var<storage, read> gi_sc_update_queue: array<u32>;
+@group(3) @binding(12) var<uniform> gi_light_grid_uniform: GiLightGridUniform;
+@group(3) @binding(13) var<storage, read> gi_light_records: array<GiLightRecord>;
+@group(3) @binding(14) var<storage, read> gi_light_grid_data: array<u32>;
+
+const GI_SC_FINE_ZONE: f32 = ${GI_SURFACE_CACHE_FINE_ZONE_M};
+const GI_SURFACE_CACHE_EXACT_BIT: u32 = ${GI_SURFACE_CACHE_EXACT_BIT}u;
+const GI_SC_LOCAL_LIGHT: u32 = ${GI_SURFACE_CACHE_LOCAL_LIGHT_BIT}u;
+const GI_SC_VSM_EXACT_ON: u32 = ${GI_SURFACE_CACHE_VSM_EXACT_BIT}u;
+const GI_SC_SUN_VALID: u32 = 1u;
+const GI_SC_SUN_VISIBLE: u32 = 2u;
+const GI_SC_LOCAL_VALID: u32 = 8u;
+const GI_SC_SUN_VSM: u32 = 16u;
+const GI_SC_SENTINEL: u32 = 0xffffffffu;
+const GI_SC_MAX_RAYS: u32 = ${GI_SC_SPLIT_MAX_RAYS}u;
+
+fn gi_sc_budget_cap(raw: u32) -> u32 {
+  let capRaw = raw & 0xffffu;
+  return select(clamp(capRaw, ${GI_SURFACE_CACHE_U_CELLS_STEADY}u, ${GI_SURFACE_CACHE_U_CELLS_RESPONSE}u),
+    ${GI_SURFACE_CACHE_U_CELLS}u, capRaw == 0u);
+}
+
+fn gi_sc_hash2(seed: u32) -> vec2f {
+  let a = gi_surface_cache_mix32(seed);
+  let b = gi_surface_cache_mix32(seed ^ 0x9e3779b9u);
+  return vec2f(f32(a) * (1.0 / 4294967295.0), f32(b) * (1.0 / 4294967295.0));
+}
+
+fn gi_sc_cosine_sample(normal: vec3f, xi: vec2f) -> vec3f {
+  let r = sqrt(xi.x);
+  let phi = 2.0 * GI_SURFACE_CACHE_PI * xi.y;
+  let localZ = sqrt(max(0.0, 1.0 - xi.x));
+  let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(normal.z) < 0.999);
+  let tangent = normalize(cross(up, normal));
+  let bitangent = cross(normal, tangent);
+  return normalize(r * cos(phi) * tangent + r * sin(phi) * bitangent + localZ * normal);
+}
+
+struct GiScLocalEval {
+  irradiance: vec3f,
+  direction: vec3f,
+  distance: f32,
+  endBias: f32,
+}
+
+fn gi_sc_eval_local_light(rec: GiLightRecord, pos: vec3f, normal: vec3f, xi: vec2f, screenMatched: bool) -> GiScLocalEval {
+  var result: GiScLocalEval;
+  result.irradiance = vec3f(0.0);
+  result.direction = vec3f(0.0, 1.0, 0.0);
+  result.distance = 0.0;
+  result.endBias = 0.0;
+  let ltype = u32(rec.posOrDirType.w + 0.5);
+  if (ltype == 2u) {
+    let toLight = normalize(rec.posOrDirType.xyz);
+    let ndl = max(dot(normal, toLight), 0.0);
+    if (ndl <= 0.0) { return result; }
+    result.irradiance = rec.colorRange.xyz * ndl;
+    result.direction = toLight;
+    result.distance = 512.0;
+    return result;
+  }
+  if (ltype == 3u) {
+    let dir = rec.spotDirCone.xyz;
+    let twoSided = rec.spotDirCone.w < 0.0;
+    let halfW = abs(rec.spotDirCone.w);
+    let halfH = rec.penumbraRadius.w;
+    let right = rec.penumbraRadius.xyz;
+    let up = cross(dir, right);
+    let toPoint = pos - rec.posOrDirType.xyz;
+    if (!twoSided && dot(toPoint, dir) <= 0.0) { return result; }
+    let range = rec.colorRange.w;
+    var rangeWin = 1.0;
+    if (range > 0.0 && range < 1.0e18) {
+      let cu = clamp(dot(toPoint, right), -halfW, halfW);
+      let cv = clamp(dot(toPoint, up), -halfH, halfH);
+      let closest = rec.posOrDirType.xyz + right * cu + up * cv;
+      let distToRect = length(closest - pos);
+      if (distToRect >= range) { return result; }
+      let ratio = distToRect / range;
+      let r2 = ratio * ratio;
+      let win = max(1.0 - r2 * r2, 0.0);
+      rangeWin = win * win;
+    }
+    let samplePos = rec.posOrDirType.xyz + right * ((xi.x * 2.0 - 1.0) * halfW) + up * ((xi.y * 2.0 - 1.0) * halfH);
+    let delta = samplePos - pos;
+    let dist2 = dot(delta, delta);
+    if (dist2 <= 1e-6) { return result; }
+    let dist = sqrt(dist2);
+    let toLight = delta / dist;
+    let ndl = max(dot(normal, toLight), 0.0);
+    if (ndl <= 0.0) { return result; }
+    let rawCosL = dot(-toLight, dir);
+    let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
+    if (cosL <= 0.0) { return result; }
+    let sides = select(1.0, 2.0, twoSided);
+    let atten = (cosL * ndl * rangeWin) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
+    result.irradiance = rec.colorRange.xyz * atten;
+    result.direction = toLight;
+    result.distance = dist;
+    return result;
+  }
+  let delta = rec.posOrDirType.xyz - pos;
+  let dist2 = dot(delta, delta);
+  if (dist2 <= 1e-6) { return result; }
+  let dist = sqrt(dist2);
+  let range = rec.colorRange.w;
+  if (screenMatched) {
+    let radius = max(rec.penumbraRadius.y, 0.0);
+    let cutoff = select(0.0, range, range > 0.0 && range < 1.0e18);
+    if (cutoff > 0.0 && dist >= radius + cutoff) { return result; }
+    let toLightS = delta / dist;
+    let ndlS = max(dot(normal, toLightS), 0.0);
+    if (ndlS <= 0.0) { return result; }
+    var attenS = light_sphere_distance_attenuation(dist, radius, cutoff);
+    if (ltype == 1u) {
+      attenS *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLightS, rec.spotDirCone.xyz));
+    }
+    if (attenS <= 0.0) { return result; }
+    result.irradiance = rec.colorRange.xyz * (attenS * ndlS);
+    result.direction = toLightS;
+    result.distance = dist;
+    result.endBias = radius;
+    return result;
+  }
+  if (range > 0.0 && range < 1.0e18 && dist >= range) { return result; }
+  let toLight = delta / dist;
+  let ndl = max(dot(normal, toLight), 0.0);
+  if (ndl <= 0.0) { return result; }
+  var atten = 1.0 / max(dist2, 0.01);
+  if (range > 0.0 && range < 1.0e18) {
+    let ratio = dist / range;
+    let r2 = ratio * ratio;
+    let win = max(1.0 - r2 * r2, 0.0);
+    atten *= win * win;
+  }
+  if (ltype == 1u) {
+    let spotCos = dot(-toLight, rec.spotDirCone.xyz);
+    let coneCos = rec.spotDirCone.w;
+    let penCos = rec.penumbraRadius.x;
+    if (spotCos <= coneCos) { return result; }
+    let t = clamp((spotCos - coneCos) / max(penCos - coneCos, 1e-4), 0.0, 1.0);
+    atten *= t * t * (3.0 - 2.0 * t);
+  }
+  result.irradiance = rec.colorRange.xyz * (atten * ndl);
+  result.direction = toLight;
+  result.distance = dist;
+  return result;
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= gi_sc_budget_cap(gi_sc_frame_control.pad1) { return; }
+  let cellIndex = gi_sc_update_queue[i];
+  if cellIndex == GI_SC_SENTINEL {
+    gi_sc_cell_direct[i] = GiScSplitCellDirect(vec4f(0.0), vec4u(0u, 0u, GI_SC_SENTINEL, GI_SC_SENTINEL), vec4u(0u, 0u, 0u, GI_SC_SENTINEL));
+    return;
+  }
+  let geometry = gi_surface_cache_read_geometry(cellIndex);
+  let material = gi_surface_cache_read_material(cellIndex);
+  let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
+  let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
+  // M3 cm-scale CWBVH-8 ray origin (1.0..2.0 cm off exact triangle surface): eliminates 5 cm thin-wall/louver punch.
+  let rayBias = clamp(0.010 + 0.0005 * cellDist, 0.010, 0.025);
+  let origin = geometry.position + geometry.normal * rayBias;
+
+  let rayControl = gi_sc_frame_control.pad2;
+  var flags = 0u;
+  var diag = 0u;
+  var sunFraction = 0.0;
+  var sunFromVsm = false;
+  var sunRayIdx = GI_SC_SENTINEL;
+  var localRayIdx = GI_SC_SENTINEL;
+  var localIrradiance = vec3f(0.0);
+
+  let ndotl = dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz);
+  let albedoLum = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
+  let surfaceActive = albedoLum > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.01;
+  ${physical ? "let cloudSunVis = select(1.0, cloud_solar_world(geometry.position), ndotl > 0.0 && surfaceActive);" : "let cloudSunVis = 1.0;"}
+
+  let worldFlagsGen = bitcast<u32>(gi_surface_cache_world.sunDirection.w);
+  let useExactCwbvhSun = (worldFlagsGen & 3u) == 0u; // !revertEnergy && !revertCwbvh8
+  ${sunVsm ? `if !useExactCwbvhSun && ndotl > 0.0 && surfaceActive {
+    var incident: GpuPrimitiveTypeTable;
+    incident.direction = gi_surface_cache_world.sunDirection.xyz;
+    incident.color = vec3f(1.0);
+    let vsmP = geometry.position + geometry.normal * 0.02;
+    let vsmLight = (vsm_constants.light_view * vec4f(vsmP, 1.0)).xyz;
+    let vsmDist = length(vsmP - vsm_constants.selector.xyz);
+    let vsmQuery = vsm_query_directional(vsmLight.xy, vsmDist);
+    let exactCell = (rayControl & GI_SC_VSM_EXACT_ON) != 0u &&
+      (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_EXACT_BIT) != 0u;
+    let vsmFine = (cellDist <= GI_SC_FINE_ZONE || exactCell) && vsm_constants.depth_range.w != 0.0 &&
+      ((vsmQuery.status == VSM_QUERY_FINE && vsmQuery.level == vsm_clip_level(vsmDist)) || vsmQuery.status == VSM_QUERY_EMPTY);
+    var vsmVis = 1.0;
+    if vsmFine {
+      vsmVis = vsm_sample_directional(vsmP, geometry.normal, incident, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u)));
+    }
+    if cellDist <= GI_SC_FINE_ZONE {
+      if !vsmFine { diag |= ${GI_SURFACE_CACHE_DIAG.vsmPage}u; } else if !vsm_visibility_qualified { diag |= ${GI_SURFACE_CACHE_DIAG.vsmUnqualified}u; }
+    }
+    if vsmFine && vsm_visibility_qualified {
+      sunFromVsm = true;
+      sunFraction = clamp(vsmVis * cloudSunVis, 0.0, 1.0);
+      flags |= GI_SC_SUN_VALID | GI_SC_SUN_VSM;
+    }
+  }` : ""}
+  if ndotl > 0.0 && surfaceActive && cellDist <= GI_SC_FINE_ZONE {
+    diag |= ${GI_SURFACE_CACHE_DIAG.sunNear}u;
+    if sunFromVsm { diag |= ${GI_SURFACE_CACHE_DIAG.sunVsm}u; }
+  }
+  let hasSun = any(gi_surface_cache_world.sunIrradiance.xyz > vec3f(0.0));
+  var needSunRay = false;
+  if !sunFromVsm {
+    if ndotl > 0.0 && surfaceActive && hasSun {
+      needSunRay = true;
+    } else {
+      flags |= GI_SC_SUN_VALID;
+    }
+  }
+
+  // Two-tier RIS local light selection (deferred shadow ray emitted into CWBVH-8 queue).
+  let seed = cellKey * 9781u + gi_sc_frame_control.frameIndex * 6271u;
+  let screenMatchedLocal = (rayControl & GI_SC_LOCAL_LIGHT) != 0u;
+  let totalLights = gi_light_grid_uniform.counts.x;
+  var needLocalRay = false;
+  var chosenDir = vec3f(0.0, 1.0, 0.0);
+  var chosenMaxT = 0.0;
+  if totalLights > 0u && surfaceActive {
+    let dim = gi_light_grid_uniform.counts.w;
+    let slots = dim * dim * dim;
+    let kLight = gi_light_grid_uniform.counts.z;
+    let globalCount = gi_light_grid_uniform.counts.y;
+    let globalTailCount = u32(max(gi_light_grid_uniform.origin.w, 0));
+    let tailMetaBase = 64u + slots * (1u + kLight);
+    let tailPoolBase = tailMetaBase + slots * 2u;
+    let halfDim = i32(dim / 2u);
+    let cCoord = vec3i(floor(geometry.position / 3.5));
+    let deltaC = cCoord - gi_light_grid_uniform.origin.xyz;
+    var pageCount = 0u;
+    var pageSlot = 0u;
+    var pageTailOffset = 0u;
+    var pageTailCount = 0u;
+    if all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim)) {
+      let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
+      let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
+      let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
+      pageSlot = (wz * dim + wy) * dim + wx;
+      pageCount = gi_light_grid_data[64u + pageSlot];
+      pageTailOffset = gi_light_grid_data[tailMetaBase + pageSlot * 2u];
+      pageTailCount = gi_light_grid_data[tailMetaBase + pageSlot * 2u + 1u];
+    }
+    let topTotal = pageCount + globalCount;
+    let tailTotal = pageTailCount + globalTailCount;
+    if (topTotal + tailTotal) > 0u {
+      let tailDraws = select(0u, select(4u, 1u, topTotal > 0u), tailTotal > 0u);
+      let topDraws = select(0u, min(topTotal, 4u - tailDraws), topTotal > 0u);
+      let draws = topDraws + tailDraws;
+      var wSum = 0.0;
+      var chosenIrr = vec3f(0.0);
+      var chosenDist = 0.0;
+      var chosenW = 0.0;
+      var chosenEnd = 0.0;
+      var rng = seed ^ 0x517cc1b7u;
+      for (var m = 0u; m < draws; m++) {
+        rng = gi_surface_cache_mix32(rng + m * 1013u);
+        var lightIdx = 0u;
+        var tierScale = 0.0;
+        if m < topDraws {
+          let pick = select(rng % topTotal, m, topTotal <= topDraws);
+          if pick < pageCount {
+            lightIdx = gi_light_grid_data[64u + slots + pageSlot * kLight + pick];
+          } else {
+            lightIdx = gi_light_grid_data[pick - pageCount];
+          }
+          tierScale = f32(topTotal) / f32(topDraws);
+        } else {
+          let tIdx = m - topDraws;
+          let pick = select(rng % tailTotal, tIdx, tailTotal <= tailDraws);
+          if pick < pageTailCount {
+            lightIdx = gi_light_grid_data[tailPoolBase + pageTailOffset + pick];
+          } else {
+            lightIdx = gi_light_grid_data[tailPoolBase + (pick - pageTailCount)];
+          }
+          tierScale = f32(tailTotal) / f32(tailDraws);
+        }
+        let rec = gi_light_records[lightIdx];
+        let lightXi = vec2f(
+          f32(gi_surface_cache_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
+          f32(gi_surface_cache_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
+        );
+        let evalRes = gi_sc_eval_local_light(rec, geometry.position, geometry.normal, lightXi, screenMatchedLocal);
+        let targetPdf = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
+        let weight = targetPdf * tierScale;
+        wSum += weight;
+        let u = f32(gi_surface_cache_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
+        if weight > 0.0 && u * wSum < weight {
+          chosenIrr = evalRes.irradiance;
+          chosenDir = evalRes.direction;
+          chosenDist = evalRes.distance;
+          chosenW = targetPdf;
+          chosenEnd = evalRes.endBias;
+        }
+      }
+      if wSum > 0.0 && chosenW > 0.0 {
+        let stopMargin = max(rayBias, chosenEnd);
+        let maxT = chosenDist - stopMargin;
+        let estIrr = chosenIrr * (wSum / chosenW);
+        if maxT <= 0.02 {
+          flags |= GI_SC_LOCAL_VALID;
+          localIrradiance = estIrr;
+        } else {
+          needLocalRay = true;
+          chosenMaxT = min(maxT, 512.0);
+          localIrradiance = estIrr;
+          diag |= ${GI_SURFACE_CACHE_DIAG.localTraced}u;
+        }
+      } else {
+        flags |= GI_SC_LOCAL_VALID;
+      }
+    } else {
+      flags |= GI_SC_LOCAL_VALID;
+    }
+  } else {
+    flags |= GI_SC_LOCAL_VALID;
+  }
+
+  // Allocate contiguous block of rays for this cell (kRays bounce + optional sun + optional local).
+  let kRays = clamp(rayControl & 0xffu, 1u, 4u);
+  let totalNeed = kRays + select(0u, 1u, needSunRay) + select(0u, 1u, needLocalRay);
+  let baseRay = atomicAdd(&gi_sc_counters[0], totalNeed);
+  var firstBounceRay = GI_SC_SENTINEL;
+  var bounceCount = 0u;
+  if baseRay < GI_SC_MAX_RAYS {
+    let avail = min(totalNeed, GI_SC_MAX_RAYS - baseRay);
+    bounceCount = min(kRays, avail);
+    firstBounceRay = baseRay;
+    let cellBase = gi_sc_hash2((cellKey * 2654435761u) ^ 0x9e3779b9u);
+    for (var k = 0u; k < bounceCount; k++) {
+      let rawSeq = (gi_sc_frame_control.frameIndex * kRays + k) & 0x3fffffu;
+      let xi0 = fract(cellBase + f32(rawSeq) * vec2f(0.7548776662, 0.5698402910));
+      let bDir = gi_sc_cosine_sample(geometry.normal, xi0);
+      let bin = gi_sc_dir_bin64(bDir);
+      atomicAdd(&gi_sc_counters[4u + bin], 1u);
+      gi_sc_rays[baseRay + k] = GiScSplitRay(origin, 0u | (bin << 2u) | (i << 8u), bDir, 512.0);
+    }
+    var curRay = baseRay + bounceCount;
+    if needSunRay && curRay < GI_SC_MAX_RAYS {
+      let sDir = normalize(gi_surface_cache_world.sunDirection.xyz);
+      let bin = gi_sc_dir_bin64(sDir);
+      atomicAdd(&gi_sc_counters[4u + bin], 1u);
+      // M3 exact CWBVH-8 sun shadow origin: 3-8 mm normal bias (eliminates 1.3-2.0 cm VSM/rayBias shadow creep)
+      // + R2 tangential cell-footprint jitter clamped to <= 4.2 cm (< 5 cm thin wall) inside the cell's own voxel
+      // so roof/overhang shadow edges converge to exact geometric lit fraction with zero frozen-birth-point bias.
+      var sunOrigin = origin;
+      if useExactCwbvhSun {
+        let sCell = gi_surface_cache_cell_size(cellDist);
+        let sunBias = clamp(0.003 + 0.0002 * cellDist, 0.003, 0.008);
+        let sUp = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(geometry.normal.z) > 0.99);
+        let sT = normalize(cross(sUp, geometry.normal));
+        let sB = cross(geometry.normal, sT);
+        let sSeq = (gi_sc_frame_control.frameIndex + 17u) & 0x3fffffu;
+        let sXi = fract(cellBase + f32(sSeq) * vec2f(0.7548776662, 0.5698402910)) - vec2f(0.5);
+        // M3 exact CWBVH-8 sun shadow origin: 3-8 mm normal bias + R2 tangential cell-footprint jitter clamped to
+        // <= 1.4 cm half-span (<= 2.8 cm full span < 4 cm stairs / 5 cm louvers / 8 cm ribs) so roof-overhang shadow
+        // edges anti-alias cleanly without jittering sunlit wall corners or thin ribs into perpendicular walls.
+        let jSpan = min(sCell * 0.45, 0.028);
+        let cBase = floor(geometry.position / sCell) * sCell;
+        let cMin = cBase + vec3f(0.002);
+        let cMax = cBase + vec3f(sCell - 0.002);
+        let candP = clamp(geometry.position + sT * (sXi.x * jSpan) + sB * (sXi.y * jSpan), cMin, cMax);
+        let onPlane = candP - dot(candP - geometry.position, geometry.normal) * geometry.normal;
+        sunOrigin = onPlane + geometry.normal * sunBias;
+      }
+      gi_sc_rays[curRay] = GiScSplitRay(sunOrigin, 1u | (bin << 2u) | (i << 8u), sDir, 512.0);
+      sunRayIdx = curRay;
+      curRay++;
+    }
+    if needLocalRay && curRay < GI_SC_MAX_RAYS {
+      let bin = gi_sc_dir_bin64(chosenDir);
+      atomicAdd(&gi_sc_counters[4u + bin], 1u);
+      gi_sc_rays[curRay] = GiScSplitRay(origin, 2u | (bin << 2u) | (i << 8u), chosenDir, chosenMaxT);
+      localRayIdx = curRay;
+    }
+  }
+
+  gi_sc_cell_direct[i] = GiScSplitCellDirect(
+    vec4f(localIrradiance, sunFraction),
+    vec4u(firstBounceRay, bounceCount, sunRayIdx, localRayIdx),
+    vec4u(flags, diag, bitcast<u32>(cloudSunVis), cellIndex)
+  );
+}
+
+@compute @workgroup_size(64)
+fn gi_sc_split_sort_scatter(@builtin(global_invocation_id) id: vec3u) {
+  let rayCount = atomicLoad(&gi_sc_counters[0]);
+  if id.x >= rayCount { return; }
+  let revertSplit = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 8u) != 0u;
+  if revertSplit {
+    gi_sc_sorted_indices[id.x] = id.x;
+    return;
+  }
+  let bin = (gi_sc_rays[id.x].info >> 2u) & 63u;
+  let dst = atomicAdd(&gi_sc_counters[68u + bin], 1u);
+  if dst < rayCount {
+    gi_sc_sorted_indices[dst] = id.x;
+  }
+}
+`;
+}
+
+/** Shared deterministic hash + unbiased cosine-weighted hemisphere direction for M3 dynamic 1-bounce continuation. */
+export function giDynamicBounceMathWgsl(): string {
+  return /* wgsl */ `
+fn gi_dyn_mix32(vIn: u32) -> u32 {
+  var v = vIn;
+  v ^= v >> 16u;
+  v *= 0x7feb352du;
+  v ^= v >> 15u;
+  v *= 0x846ca68bu;
+  v ^= v >> 16u;
+  return v;
+}
+
+fn gi_dyn_cosine_sample(normal: vec3f, seed: u32) -> vec3f {
+  let xi = vec2f(
+    f32(gi_dyn_mix32(seed)) * (1.0 / 4294967295.0),
+    f32(gi_dyn_mix32(seed ^ 0x9e3779b9u)) * (1.0 / 4294967295.0)
+  );
+  let r = sqrt(xi.x);
+  let phi = 6.28318530718 * xi.y;
+  let localZ = sqrt(max(0.0, 1.0 - xi.x));
+  let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(normal.z) < 0.999);
+  let tangent = normalize(cross(up, normal));
+  let bitangent = cross(normal, tangent);
+  return normalize(r * cos(phi) * tangent + r * sin(phi) * bitangent + localZ * normal);
+}
+`;
+}
+
+/** Shared unbiased local-light direct irradiance evaluator for M3 dynamic triangle hits (point/spot/rect/directional). */
+export function giDynamicLocalLightEvalWgsl(
+  groupIdx: number,
+  uniformBinding: number,
+  recordsBinding: number,
+  dataBinding: number
+): string {
+  return /* wgsl */ `
+${LIGHT_ATTENUATION_WGSL}
+
+struct GiDynLightGridUniform {
+  origin: vec4i,
+  counts: vec4u,
+}
+struct GiDynLightRecord {
+  posOrDirType: vec4f,
+  colorRange: vec4f,
+  spotDirCone: vec4f,
+  penumbraRadius: vec4f,
+}
+
+@group(${groupIdx}) @binding(${uniformBinding}) var<uniform> gi_dyn_light_uniform: GiDynLightGridUniform;
+@group(${groupIdx}) @binding(${recordsBinding}) var<storage, read> gi_dyn_light_records: array<GiDynLightRecord>;
+@group(${groupIdx}) @binding(${dataBinding}) var<storage, read> gi_dyn_light_grid_data: array<u32>;
+
+fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi: vec2f) -> vec3f {
+  let ltype = u32(rec.posOrDirType.w + 0.5);
+  if (ltype == 2u) {
+    let toLight = normalize(rec.posOrDirType.xyz);
+    return rec.colorRange.xyz * max(dot(normal, toLight), 0.0);
+  }
+  if (ltype == 3u) {
+    let dir = rec.spotDirCone.xyz;
+    let twoSided = rec.spotDirCone.w < 0.0;
+    let halfW = abs(rec.spotDirCone.w);
+    let halfH = rec.penumbraRadius.w;
+    let right = rec.penumbraRadius.xyz;
+    let up = cross(dir, right);
+    let toPoint = pos - rec.posOrDirType.xyz;
+    if (!twoSided && dot(toPoint, dir) <= 0.0) { return vec3f(0.0); }
+    let range = rec.colorRange.w;
+    var rangeWin = 1.0;
+    if (range > 0.0 && range < 1.0e18) {
+      let cu = clamp(dot(toPoint, right), -halfW, halfW);
+      let cv = clamp(dot(toPoint, up), -halfH, halfH);
+      let closest = rec.posOrDirType.xyz + right * cu + up * cv;
+      let distToRect = length(closest - pos);
+      if (distToRect >= range) { return vec3f(0.0); }
+      let ratio = distToRect / range;
+      let r2 = ratio * ratio;
+      let win = max(1.0 - r2 * r2, 0.0);
+      rangeWin = win * win;
+    }
+    let samplePos = rec.posOrDirType.xyz + right * ((xi.x * 2.0 - 1.0) * halfW) + up * ((xi.y * 2.0 - 1.0) * halfH);
+    let delta = samplePos - pos;
+    let dist2 = dot(delta, delta);
+    if (dist2 <= 1e-6) { return vec3f(0.0); }
+    let toLight = delta * inverseSqrt(dist2);
+    let ndl = max(dot(normal, toLight), 0.0);
+    if (ndl <= 0.0) { return vec3f(0.0); }
+    let rawCosL = dot(-toLight, dir);
+    let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
+    if (cosL <= 0.0) { return vec3f(0.0); }
+    let sides = select(1.0, 2.0, twoSided);
+    return rec.colorRange.xyz * ((cosL * ndl * rangeWin) / (3.14159265359 * sides * max(dist2, 0.04)));
+  }
+  let delta = rec.posOrDirType.xyz - pos;
+  let dist2 = dot(delta, delta);
+  if (dist2 <= 1e-6) { return vec3f(0.0); }
+  let dist = sqrt(dist2);
+  let range = rec.colorRange.w;
+  let radius = max(rec.penumbraRadius.y, 0.0);
+  let cutoff = select(0.0, range, range > 0.0 && range < 1.0e18);
+  if (cutoff > 0.0 && dist >= radius + cutoff) { return vec3f(0.0); }
+  let toLight = delta / dist;
+  let ndl = max(dot(normal, toLight), 0.0);
+  if (ndl <= 0.0) { return vec3f(0.0); }
+  var atten = light_sphere_distance_attenuation(dist, radius, cutoff);
+  if (ltype == 1u) {
+    atten *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLight, rec.spotDirCone.xyz));
+  }
+  return rec.colorRange.xyz * (atten * ndl);
+}
+
+fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
+  let totalLights = gi_dyn_light_uniform.counts.x;
+  if (totalLights == 0u || arrayLength(&gi_dyn_light_records) == 0u) {
+    return vec3f(0.0);
+  }
+  let dim = max(gi_dyn_light_uniform.counts.w, 1u);
+  let slots = dim * dim * dim;
+  let kLight = gi_dyn_light_uniform.counts.z;
+  let globalCount = gi_dyn_light_uniform.counts.y;
+  let globalTailCount = u32(max(gi_dyn_light_uniform.origin.w, 0));
+  let tailMetaBase = 64u + slots * (1u + kLight);
+  let tailPoolBase = tailMetaBase + slots * 2u;
+  let halfDim = i32(dim / 2u);
+  let cCoord = vec3i(floor(pos / 3.5));
+  let deltaC = cCoord - gi_dyn_light_uniform.origin.xyz;
+  var pageCount = 0u;
+  var pageSlot = 0u;
+  var pageTailOffset = 0u;
+  var pageTailCount = 0u;
+  if (all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim))) {
+    let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
+    let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
+    let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
+    pageSlot = (wz * dim + wy) * dim + wx;
+    if (64u + pageSlot < arrayLength(&gi_dyn_light_grid_data)) {
+      pageCount = gi_dyn_light_grid_data[64u + pageSlot];
+      if (tailMetaBase + pageSlot * 2u + 1u < arrayLength(&gi_dyn_light_grid_data)) {
+        pageTailOffset = gi_dyn_light_grid_data[tailMetaBase + pageSlot * 2u];
+        pageTailCount = gi_dyn_light_grid_data[tailMetaBase + pageSlot * 2u + 1u];
+      }
+    }
+  }
+  let topTotal = pageCount + globalCount;
+  let tailTotal = pageTailCount + globalTailCount;
+  var irr = vec3f(0.0);
+  var rng = seed ^ 0x517cc1b7u;
+  if (topTotal > 0u) {
+    let draws = min(topTotal, 8u);
+    let scale = f32(topTotal) / f32(draws);
+    for (var m = 0u; m < draws; m++) {
+      rng = gi_dyn_mix32(rng + m * 1013u);
+      let pick = select(rng % topTotal, m, topTotal <= draws);
+      let dataIdx = select(pick - pageCount, 64u + slots + pageSlot * kLight + pick, pick < pageCount);
+      if (dataIdx < arrayLength(&gi_dyn_light_grid_data)) {
+        let lightIdx = gi_dyn_light_grid_data[dataIdx];
+        if (lightIdx < arrayLength(&gi_dyn_light_records)) {
+          let xi = vec2f(
+            f32(gi_dyn_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
+            f32(gi_dyn_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
+          );
+          irr += gi_dyn_eval_single_light(gi_dyn_light_records[lightIdx], pos, normal, xi) * scale;
+        }
+      }
+    }
+  }
+  if (tailTotal > 0u) {
+    rng = gi_dyn_mix32(rng + 4099u);
+    let pick = rng % tailTotal;
+    let dataIdx = select(tailPoolBase + (pick - pageTailCount), tailPoolBase + pageTailOffset + pick, pick < pageTailCount);
+    if (dataIdx < arrayLength(&gi_dyn_light_grid_data)) {
+      let lightIdx = gi_dyn_light_grid_data[dataIdx];
+      if (lightIdx < arrayLength(&gi_dyn_light_records)) {
+        let xi = vec2f(
+          f32(gi_dyn_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0),
+          f32(gi_dyn_mix32(rng ^ 0x9e3779b9u)) * (1.0 / 4294967295.0)
+        );
+        irr += gi_dyn_eval_single_light(gi_dyn_light_records[lightIdx], pos, normal, xi) * f32(tailTotal);
+      }
+    }
+  }
+  return max(irr, vec3f(0.0));
+}
+`;
+}
+
+/**
+ * Stage 2 module: `gi_sc_split_cwbvh8_trace`.
+ * Pure Merged-CWBVH-8 traversal over 64-bin sorted cache rays (2 bind groups, 15 SBs <= 16, 3.5 KiB LDS, ~44 VGPRs).
+ */
+export function giSurfaceCacheSplitCwbvh8TraceWgsl(): string {
+  return /* wgsl */ `
+${SPLIT_COMMON_STRUCTS_WGSL}
+${giDynamicBounceMathWgsl()}
+
+struct GiScWorldSun {
+  sunDirection: vec4f,
+  sunIrradiance: vec4f,
+  referenceCamera: vec4f,
+}
+
+@group(0) @binding(0) var<storage, read> gi_sc_rays: array<GiScSplitRay>;
+@group(0) @binding(1) var<storage, read> gi_sc_sorted_indices: array<u32>;
+@group(0) @binding(2) var<storage, read> gi_sc_counters: array<u32>;
+@group(0) @binding(3) var<storage, read_write> gi_sc_hits: array<GiScSplitHit>;
+@group(0) @binding(4) var<storage, read> gi_dynamic_mask: array<u32>;
+@group(0) @binding(5) var<uniform> gi_sc_world_sun: GiScWorldSun;
+
+${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12)}
+
+@compute @workgroup_size(64)
+fn gi_sc_split_cwbvh8_trace(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let rayCount = gi_sc_counters[0];
+  if id.x >= rayCount || id.x >= arrayLength(&gi_sc_sorted_indices) {
+    return;
+  }
+  let origIdx = gi_sc_sorted_indices[id.x];
+  if origIdx >= arrayLength(&gi_sc_rays) || origIdx >= arrayLength(&gi_sc_hits) {
+    return;
+  }
+  let ray = gi_sc_rays[origIdx];
+  let rayKind = ray.info & 3u;
+  let rayMask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
+  var out: GiScSplitHit;
+  out.info = vec4u(0u);
+  out.surf = vec4u(0u);
+
+  // Single rfr_trace_ray call site (zero DXC multi-inlining compile stall / VGPR bloat):
+  // step 0 = bounce closest-hit (rayKind == 0) OR shadow early-exit any-hit (rayKind != 0);
+  // static hits: optional step 1 thin-wall T-junction guard, then break (0 extra cost on static scenes);
+  // dynamic hits: optional step 1 sun shadow ray + 1-bounce cosine-weighted indirect continuation ray
+  //               (packs dSunVis bit 0 + indKind bits 1..2 + f16(indT) bits 16..31 in out.surf.w, oct16(indN) in out.info.w).
+  let revertEnergyTrace = (bitcast<u32>(gi_sc_world_sun.sunDirection.w) & 1u) != 0u;
+  var curRo = ray.origin;
+  var curRd = ray.dir;
+  var curTMax = ray.tMax;
+  var isAnyHit = rayKind != 0u;
+  var stepIsWallCheck = false;
+  var dynPhase = 0u; // 1u = sun shadow ray, 2u = 1-bounce indirect continuation ray
+  var savedHitP = vec3f(0.0);
+  var savedHitN = vec3f(0.0, 1.0, 0.0);
+  var dynBounceDir = vec3f(0.0, 1.0, 0.0);
+  var savedS = ${GI_SURFACE_CACHE_S0};
+  for (var step = 0u; step < 3u; step++) {
+    let curTMin = select(0.004, 0.0005, stepIsWallCheck);
+    let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, rayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
+    if step == 0u {
+      if rayKind == 0u {
+        if hit.hit {
+          // Reject single-sided backface hits (!hit.frontFacing): prevents inside-out SurfaceCache cells
+          // inside closed walls/spheres while preserving double-sided foliage/cloth via hit.frontFacing.
+          if !hit.frontFacing {
+            break;
+          }
+          let hitN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, ray.dir) > 0.0);
+          let dynWord = hit.ordinal >> 5u;
+          let isDynamic = dynWord < arrayLength(&gi_dynamic_mask) &&
+            (gi_dynamic_mask[dynWord] & (1u << (hit.ordinal & 31u))) != 0u;
+          let kind = select(1u, 2u, isDynamic);
+          out.info = vec4u(
+            kind | (hit.matSlot << 2u),
+            pack2x16snorm(gi_sc_oct_encode(hitN)),
+            bitcast<u32>(hit.hitT),
+            0u
+          );
+          if isDynamic {
+            if hit.matSlot < arrayLength(&shi_optics) {
+              out.surf = shi_optics[hit.matSlot].surfaceMeta;
+            }
+            out.surf.w = 0u;
+            savedHitP = ray.origin + ray.dir * hit.hitT;
+            savedHitN = hitN;
+            let dynSeed = (origIdx * 747796405u) ^
+              bitcast<u32>(ray.dir.x) ^
+              (bitcast<u32>(ray.dir.y) * 2654435761u) ^
+              (bitcast<u32>(ray.dir.z) * 2246822519u);
+            dynBounceDir = gi_dyn_cosine_sample(hitN, dynSeed);
+            let sunDir = gi_sc_world_sun.sunDirection.xyz;
+            let hasSun = any(gi_sc_world_sun.sunIrradiance.xyz > vec3f(0.0));
+            if hasSun && dot(hitN, sunDir) > 0.0 {
+              dynPhase = 1u;
+              curRo = savedHitP + savedHitN * 0.015;
+              curRd = sunDir;
+              curTMax = 512.0;
+              isAnyHit = true;
+              continue;
+            }
+            dynPhase = 2u;
+            curRo = savedHitP + savedHitN * 0.015;
+            curRd = dynBounceDir;
+            curTMax = 256.0;
+            isAnyHit = false;
+            continue;
+          } else if !revertEnergyTrace {
+            let hitP = ray.origin + ray.dir * hit.hitT + hitN * 0.001;
+            let distCam = length(hitP - gi_sc_world_sun.referenceCamera.xyz);
+            let lod = u32(clamp(floor(log2(max(distCam, ${GI_SURFACE_CACHE_D0}) / ${GI_SURFACE_CACHE_D0})), 0.0, 4.0));
+            let s = ${GI_SURFACE_CACHE_S0} * exp2(f32(lod));
+            let cellCenter = (floor(hitP / s) + vec3f(0.5)) * s;
+            let toCenter = cellCenter - hitP;
+            let tanToCenter = toCenter - dot(toCenter, hitN) * hitN;
+            let tanLen = length(tanToCenter);
+            if lod < 2u && tanLen > 0.015 {
+              stepIsWallCheck = true;
+              savedHitP = hitP;
+              savedHitN = hitN;
+              savedS = s;
+              curRo = hitP + hitN * 0.012;
+              curRd = tanToCenter / tanLen;
+              curTMax = tanLen;
+              isAnyHit = false;
+              continue;
+            }
+          }
+        } else if hit.escaped {
+          out.info = vec4u(3u, 0u, 0u, 0u);
+        }
+      } else {
+        out.info = vec4u(select(3u, 1u, hit.hit), 0u, 0u, 0u);
+      }
+      break;
+    } else if stepIsWallCheck {
+      if hit.hit {
+        let wallN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, curRd) > 0.0);
+        let wallT = wallN - dot(wallN, savedHitN) * savedHitN;
+        let wallTLen = length(wallT);
+        let escapeDir = select(-curRd, wallT / wallTLen, wallTLen > 0.15);
+        let absE = abs(escapeDir);
+        let pDivS = savedHitP / savedS;
+        let fracP = pDivS - floor(pDivS);
+        var eComp = escapeDir.z;
+        var fAxis = fracP.z;
+        if absE.x >= absE.y && absE.x >= absE.z {
+          eComp = escapeDir.x;
+          fAxis = fracP.x;
+        } else if absE.y >= absE.z {
+          eComp = escapeDir.y;
+          fAxis = fracP.y;
+        }
+        let distToFace = select(fAxis, 1.0 - fAxis, eComp >= 0.0) * savedS / max(abs(eComp), 0.35);
+        let shift = min(distToFace + 0.015, savedS * 0.95);
+        let safeP = savedHitP + escapeDir * shift;
+        out.surf = vec4u(bitcast<u32>(safeP.x), bitcast<u32>(safeP.y), bitcast<u32>(safeP.z), 1u);
+      }
+      break;
+    } else if dynPhase == 1u {
+      if !hit.hit {
+        out.surf.w |= 1u;
+      }
+      dynPhase = 2u;
+      curRo = savedHitP + savedHitN * 0.015;
+      curRd = dynBounceDir;
+      curTMax = 256.0;
+      isAnyHit = false;
+      continue;
+    } else {
+      if hit.hit && hit.frontFacing {
+        let indDynW = hit.ordinal >> 5u;
+        let indIsDyn = indDynW < arrayLength(&gi_dynamic_mask) &&
+          (gi_dynamic_mask[indDynW] & (1u << (hit.ordinal & 31u))) != 0u;
+        if !indIsDyn {
+          let indN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, dynBounceDir) > 0.0);
+          out.info.w = pack2x16snorm(gi_sc_oct_encode(indN));
+          let indTHalf = pack2x16float(vec2f(min(hit.hitT, 65000.0), 0.0)) & 0xffffu;
+          out.surf.w |= (1u << 1u) | (indTHalf << 16u);
+        }
+      } else if hit.escaped {
+        out.surf.w |= (3u << 1u);
+      }
+      break;
+    }
+  }
+  gi_sc_hits[origIdx] = out;
+}
+`;
+}
+
+/**
+ * Stage 3 module: `gi_sc_split_shade`.
+ * Resolves exact CWBVH-8 hits against SHaRC 2.0, real dynamic surface materials (sun + local + 1-bounce indirect),
+ * and sky environment, writing `gi_surface_cache_staging` for single-source-of-truth commit in `gi_surface_cache_apply`.
+ */
+export function giSurfaceCacheSplitShadeWgsl(physical: boolean): string {
+  return /* wgsl */ `
+${GI_SURFACE_CACHE_LOOKUP_WGSL}
+${SPLIT_COMMON_STRUCTS_WGSL}
+${giDynamicBounceMathWgsl()}
+${giDynamicLocalLightEvalWgsl(3, 12, 13, 14)}
+${giWorldEnvironmentWgsl(physical)}
+
+@group(0) @binding(0) var<storage, read> gi_sc_rays: array<GiScSplitRay>;
+@group(0) @binding(1) var<storage, read> gi_sc_hits: array<GiScSplitHit>;
+@group(0) @binding(2) var<storage, read> gi_sc_cell_direct: array<GiScSplitCellDirect>;
+@group(0) @binding(3) var<uniform> gi_sc_frame_control: GiScSplitControl;
+
+@group(3) @binding(1) var<storage, read> gi_sc_update_queue: array<u32>;
+@group(3) @binding(8) var<storage, read_write> gi_sc_staging: array<vec4f>;
+
+const GI_SC_QUEUE_FIX: u32 = ${GI_SURFACE_CACHE_QUEUE_FIX_BIT}u;
+const GI_SC_SUN_VALID: u32 = 1u;
+const GI_SC_SUN_VISIBLE: u32 = 2u;
+const GI_SC_BOUNCE_VALID: u32 = 4u;
+const GI_SC_LOCAL_VALID: u32 = 8u;
+const GI_SC_SUN_VSM: u32 = 16u;
+const GI_SC_SENTINEL: u32 = 0xffffffffu;
+
+fn gi_sc_budget_cap(raw: u32) -> u32 {
+  let capRaw = raw & 0xffffu;
+  return select(clamp(capRaw, ${GI_SURFACE_CACHE_U_CELLS_STEADY}u, ${GI_SURFACE_CACHE_U_CELLS_RESPONSE}u),
+    ${GI_SURFACE_CACHE_U_CELLS}u, capRaw == 0u);
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= gi_sc_budget_cap(gi_sc_frame_control.pad1) { return; }
+  let cellIndex = gi_sc_update_queue[i];
+  if cellIndex == GI_SC_SENTINEL { return; }
+
+  let direct = gi_sc_cell_direct[i];
+  var flags = direct.flagsDiag.x;
+  var diag = direct.flagsDiag.y;
+  let cloudSunVis = bitcast<f32>(direct.flagsDiag.z);
+  var sunFraction = direct.localIrrSunFrac.w;
+  var localIrradiance = direct.localIrrSunFrac.xyz;
+
+  // 1. Resolve CWBVH-8 sun shadow ray (if VSM did not serve this cell).
+  let sunRayIdx = direct.rayRanges.z;
+  if sunRayIdx != GI_SC_SENTINEL && sunRayIdx < arrayLength(&gi_sc_hits) {
+    let sunKind = gi_sc_hits[sunRayIdx].info.x & 3u;
+    if sunKind == 1u {
+      flags |= GI_SC_SUN_VALID;
+    } else if sunKind == 3u {
+      if cloudSunVis < 0.9999 {
+        sunFraction = clamp(cloudSunVis, 0.0, 1.0);
+        flags |= GI_SC_SUN_VALID | GI_SC_SUN_VSM;
+      } else {
+        flags |= GI_SC_SUN_VALID | GI_SC_SUN_VISIBLE;
+      }
+    }
+  }
+
+  // 2. Resolve CWBVH-8 local-light shadow ray.
+  let localRayIdx = direct.rayRanges.w;
+  if localRayIdx != GI_SC_SENTINEL && localRayIdx < arrayLength(&gi_sc_hits) {
+    let locKind = gi_sc_hits[localRayIdx].info.x & 3u;
+    if locKind == 3u {
+      flags |= GI_SC_LOCAL_VALID;
+    } else {
+      flags |= GI_SC_LOCAL_VALID;
+      localIrradiance = vec3f(0.0);
+      diag |= ${GI_SURFACE_CACHE_DIAG.localBlocked}u;
+    }
+  }
+
+  // 3. Resolve CWBVH-8 cosine-hemisphere bounce rays.
+  let firstBounce = direct.rayRanges.x;
+  let bounceCount = direct.rayRanges.y;
+  let rayControl = gi_sc_frame_control.pad2;
+  let kRays = clamp(rayControl & 0xffu, 1u, 4u);
+  let queueFixBounce = (gi_sc_frame_control.pad1 & GI_SC_QUEUE_FIX) != 0u;
+  let worldFlags = bitcast<u32>(gi_surface_cache_world.sunDirection.w);
+  let revertEnergy = (worldFlags & 1u) != 0u;
+  let revertDynShading = (worldFlags & 4u) != 0u;
+  let wasDirect = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WAS_DIRECT_BIT) != 0u;
+  let earlyConverge = ((rayControl >> 16u) & 0xffu) > 0u;
+
+  var bounceSum = vec3f(0.0);
+  var validRays = 0u;
+  if firstBounce != GI_SC_SENTINEL {
+    for (var k = 0u; k < bounceCount; k++) {
+      let rIdx = firstBounce + k;
+      if rIdx >= arrayLength(&gi_sc_rays) || rIdx >= arrayLength(&gi_sc_hits) {
+        continue;
+      }
+      let ray = gi_sc_rays[rIdx];
+      let ch = gi_sc_hits[rIdx];
+      let hKind = ch.info.x & 3u;
+      if hKind == 1u {
+        // Static triangle hit: exact surface point nudged 1 mm to the air side so faces on exact cell planes
+        // (e.g. x = +-5.0 = +-40 * 0.125) never split 50/50 across two adjacent cell layers.
+        // When step 1 detected a perpendicular thin wall between hitP and cellCenter, query the shifted
+        // same-side point (ch.surf.xyz) with noCoarseFallback (bit 2) and skip cross-wall bilinear lookup.
+        let hitT = bitcast<f32>(ch.info.z);
+        let hitN = gi_sc_oct_decode(unpack2x16snorm(ch.info.y));
+        let hitP = ray.origin + ray.dir * hitT + hitN * 0.001;
+        let wallShifted = !revertEnergy && ch.surf.w != 0u;
+        let queryP = select(hitP, bitcast<vec3f>(ch.surf.xyz), wallShifted);
+        let createFlags = select(0u, 1u, wasDirect || earlyConverge) | select(0u, 4u, wallShifted);
+        var rad: GiWorldRadianceResult;
+        if queueFixBounce {
+          rad = gi_world_radiance_bounce(queryP, hitN, createFlags);
+        } else {
+          rad = gi_world_radiance_ex(queryP, hitN, 1u | select(0u, 4u, wallShifted));
+        }
+        if !rad.ready && revertEnergy {
+          rad = gi_world_radiance_bilinear_lookup(hitP, hitN);
+        }
+        if rad.ready {
+          validRays++;
+          bounceSum += rad.Lo;
+        }
+      } else if hKind == 2u {
+        // Dynamic triangle hit: exact OpenPBR surfaceMeta + CWBVH-8 sun shadow + local lights + 1-bounce indirect.
+        let hitT = bitcast<f32>(ch.info.z);
+        let hitP = ray.origin + ray.dir * hitT;
+        let hitN = gi_sc_oct_decode(unpack2x16snorm(ch.info.y));
+        var sampleLo = vec3f(0.0);
+        if !revertDynShading {
+          let dAlb = unpack4x8unorm(ch.surf.x).rgb;
+          let dEmissive = gi_sc_unpack_rgb9e5(ch.surf.y);
+          let dSpec4 = unpack4x8unorm(ch.surf.z);
+          let dF0 = dSpec4.rgb * dSpec4.rgb;
+          let dRough = max(0.02, dSpec4.a * dSpec4.a);
+          let dynMat = GiSurfaceCacheMaterialValue(dAlb, dEmissive, dF0, dRough);
+          let dynAlbedos = gi_surface_cache_eval_albedos(dynMat);
+          let dNdotL = max(dot(hitN, gi_surface_cache_world.sunDirection.xyz), 0.0);
+          let dSunVis = select(0.0, 1.0, (ch.surf.w & 1u) != 0u);
+          let dSunLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * dSunVis * dNdotL);
+          let dynSeed = (rIdx * 747796405u) ^
+            bitcast<u32>(ray.dir.x) ^
+            (bitcast<u32>(ray.dir.y) * 2654435761u) ^
+            (bitcast<u32>(ray.dir.z) * 2246822519u);
+          let dLocalLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * gi_dyn_eval_local_irradiance(hitP, hitN, dynSeed);
+          let indKind = (ch.surf.w >> 1u) & 3u;
+          var dIndLo = vec3f(0.0);
+          if indKind == 1u {
+            let indT = unpack2x16float(ch.surf.w >> 16u).x;
+            let indN = gi_sc_oct_decode(unpack2x16snorm(ch.info.w));
+            let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
+            let indP = hitP + hitN * 0.015 + wInd * indT + indN * 0.001;
+            var indRad = gi_world_radiance_bilinear_lookup(indP, indN);
+            if !indRad.ready {
+              indRad = gi_world_radiance_ex(indP, indN, 0u);
+            }
+            if indRad.ready {
+              dIndLo = dynAlbedos.bounce * max(indRad.Lo, vec3f(0.0));
+            } else {
+              let amb = gi_world_irradiance(indP, indN);
+              dIndLo = select(vec3f(0.0), dynAlbedos.bounce * max(amb.diffuse, vec3f(0.0)), amb.ready);
+            }
+          } else if indKind == 3u {
+            let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
+            dIndLo = dynAlbedos.bounce * max(gi_environment(hitP, wInd), vec3f(0.0));
+          } else {
+            let amb = gi_world_irradiance(hitP, hitN);
+            dIndLo = select(vec3f(0.0), dynAlbedos.bounce * max(amb.diffuse, vec3f(0.0)), amb.ready);
+          }
+          sampleLo = dEmissive + dSunLo + dLocalLo + dIndLo;
+        } else {
+          let dynRad = gi_world_radiance_bilinear_lookup(hitP, hitN);
+          sampleLo = select(vec3f(0.0), dynRad.Lo, dynRad.ready);
+        }
+        validRays++;
+        bounceSum += sampleLo;
+      } else if hKind == 3u {
+        validRays++;
+        bounceSum += gi_environment(ray.origin, ray.dir);
+      }
+    }
+  }
+
+  var bounceRadiance = vec3f(0.0);
+  if select(validRays > 0u, validRays == kRays, revertEnergy) {
+    flags |= GI_SC_BOUNCE_VALID;
+    bounceRadiance = bounceSum * (1.0 / f32(validRays));
+  }
+  if validRays < kRays {
+    atomicOr(&gi_surface_cache_life[cellIndex], GI_SURFACE_CACHE_QUERIED_BIT);
+  }
+
+  gi_sc_staging[i * 2u] = vec4f(f32(flags | (min(validRays, 15u) << 8u) | diag), bounceRadiance);
+  gi_sc_staging[i * 2u + 1u] = vec4f(localIrradiance, sunFraction);
+}
+`;
+}

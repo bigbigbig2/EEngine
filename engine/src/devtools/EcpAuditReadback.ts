@@ -16,9 +16,13 @@ import {
 } from "../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import {
+  INLINE_VBAO_SLICES,
+  INLINE_VBAO_STEPS_PER_SIDE,
   inlineVbaoDiagnosticWgsl,
   packInlineVbaoParams
 } from "../shaders/ao/inline_vbao.js";
+import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
+import { captureAmortizationOff } from "./CaptureOverrides.js";
 import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
 import { opaqueDeferredSunShadowProbeWgsl } from "../shaders/opaque_deferred_lighting.js";
@@ -192,9 +196,9 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   indirect_specular: D({ channel: "indirect_specular", owner: "sssr+gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when neither SSSR nor GI specular ran", resolution: "internal", alteredWorkload: false }),
   sssr_raw: D({ channel: "sssr_raw", owner: "sssr", producer: "HybridReflectionsRuntime denoised radiance", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when HybridReflections inactive", resolution: "internal", alteredWorkload: false }),
   sssr_trace: D({ channel: "sssr_trace", owner: "sssr", producer: "HybridReflectionsRuntime raw trace+shade product (64-Bin Classify -> HiZ/CWBVH-8/WorldSDF TraceGeometry -> ShadeHits, before Refl/Denoise)", components: "rgb, a=hit confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when HybridReflections inactive", resolution: "internal", alteredWorkload: false, note: "stage split (plan V2 §2.2 step 3): sssr_trace = trace+shade, sssr_raw = denoise/temporal resolve, term_spec_ind = composed x BSDF (split into term_env_spec sky vs term_gi_spec bounce via sky_frac). Work resolution: map to the same pixel domain before masking" }),
-  ao: D({ channel: "ao", owner: "ao", producer: "ContactAO / XeGTAO one-shot capture", components: "r=visibility", units: "0..1", invalid: "unavailable when AO disabled", resolution: "ao-native", alteredWorkload: true, note: "renders one fresh AO frame so all channels stay frame-aligned" }),
-  sun_shadow: D({ channel: "sun_shadow", owner: "vsm+bend-sss", producer: "OpaqueDeferredLightingPass sun shadow mask = min(VSM filtered, Bend SSS)", components: "r=visibility (rgb = debug colour when a VSM debug view is active)", units: "0..1 unitless (raw texel)", invalid: "1 on background and invalid pixels", resolution: "internal", alteredWorkload: false }),
-  sun_shadow_probe: D({ channel: "sun_shadow_probe", owner: "vsm+bend-sss", producer: "opaqueDeferredSunShadowProbeWgsl re-evaluated on the last frame's sun-shadow inputs", components: "uint32x4: x=f32 VSM filtered, y=f32 VSM production point-mode visibility (incl. clip transition blend), z=f32 Bend SSS, w=SUN_SHADOW_PROBE_FLAGS", units: "0..1 unitless", invalid: "w status 7 (not queried) on background, invalid and non-receiver pixels", resolution: "internal", alteredWorkload: false, note: "contract: min(x, z) reproduces sun_shadow; full resolution only (maxWidth ignored)" }),
+  ao: D({ channel: "ao", owner: "ao", producer: "32-bit VBAO one-shot diagnostic capture", components: "r=visibility", units: "0..1", invalid: "unavailable when AO disabled", resolution: "ao-native", alteredWorkload: true, note: "renders one fresh VBAO frame so all channels stay frame-aligned" }),
+  sun_shadow: D({ channel: "sun_shadow", owner: "vsm+hybrid-rt", producer: "SunShadowPass hybrid sun shadow mask (VSM + CWBVH-8/HZB contact + SIGMA-Pyramid)", components: "r=visibility (rgb = debug colour when a VSM debug view is active)", units: "0..1 unitless (raw texel)", invalid: "1 on background and invalid pixels", resolution: "internal", alteredWorkload: false }),
+  sun_shadow_probe: D({ channel: "sun_shadow_probe", owner: "vsm", producer: "opaqueDeferredSunShadowProbeWgsl re-evaluated on the last frame's sun-shadow inputs", components: "uint32x4: x=f32 VSM filtered, y=f32 VSM production point-mode visibility (incl. clip transition blend), z=f32 reserved (1.0), w=SUN_SHADOW_PROBE_FLAGS", units: "0..1 unitless", invalid: "w status 7 (not queried) on background, invalid and non-receiver pixels", resolution: "internal", alteredWorkload: false, note: "full resolution only (maxWidth ignored)" }),
   depth_linear: D({ channel: "depth_linear", owner: "native-surface", producer: "NativeSurface depth", components: "x=camera distance, y=reverse-Z depth, z=valid, w=world Y", units: "meters", invalid: "all 0 on background", resolution: "internal", alteredWorkload: false }),
   velocity: D({ channel: "velocity", owner: "temporal", producer: "FinalPixelAbi temporal_reproject_pixel (the production Seed reprojection: static, rigid, dynamic seed, ground-cover / impostor, sky) minus the NativeTaa jitter delta", components: "xy = current - previous (prev_px = cur_px - v), z = production valid, w = VELOCITY_PATH code", units: "destination pixels, unjittered", invalid: "xy = 0 and z = 0 when production has no valid history (w says why)", resolution: "internal", alteredWorkload: false, note: "plan V2 §2.2 step 2 (A2): replaces the hand-written copy that had the static sign reversed, decoded the 21+21+22-bit seed as two halves and ignored rigid instances and sky" }),
   instance_id: D({ channel: "instance_id", owner: "visibility", producer: "Temporal seed identity", components: "instance slot", units: "id", invalid: "background sentinel", resolution: "internal", alteredWorkload: false }),
@@ -1088,7 +1092,7 @@ export class EcpAuditReadback {
     if (inputs.width !== surfaceWidth || inputs.height !== surfaceHeight) {
       return { channel: ch, available: false, reason: `sun-shadow inputs ${inputs.width}x${inputs.height} are stale for surface ${surfaceWidth}x${surfaceHeight}` };
     }
-    const key = `${inputs.vsmFilter}|${inputs.bendSss ? 1 : 0}`;
+    const key = inputs.vsmFilter;
     let entry = this.sunProbePipelines.get(key);
     if (!entry || entry.device !== device) {
       const COMPUTE_STAGE = GPUShaderStage.COMPUTE;
@@ -1121,7 +1125,7 @@ export class EcpAuditReadback {
       let pipeline: GPUComputePipeline | null = null;
       let failure: string | null = null;
       try {
-        const module = device.createShaderModule({ label: "ECP2/sun-shadow-probe", code: opaqueDeferredSunShadowProbeWgsl(inputs.vsmFilter, inputs.bendSss) });
+        const module = device.createShaderModule({ label: "ECP2/sun-shadow-probe", code: opaqueDeferredSunShadowProbeWgsl(inputs.vsmFilter) });
         pipeline = await device.createComputePipelineAsync({
           label: "ECP2/sun-shadow-probe",
           layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
@@ -1182,7 +1186,7 @@ export class EcpAuditReadback {
         components: 4,
         dtype: "uint32",
         colorSpace: "sun-shadow-probe-v1",
-        probe: { vsmFilter: inputs.vsmFilter, bendSss: inputs.bendSss, statusCounts },
+        probe: { vsmFilter: inputs.vsmFilter, statusCounts },
         ...(includeBinary ? { dataBase64: bytesToBase64(new Uint8Array(raw)) } : {})
       };
     } finally {
@@ -1422,6 +1426,9 @@ export class EcpAuditReadback {
     });
     camera.update();
     const proj = audit.jitteredProjectionMatrix ?? camera.projectionMatrix;
+    const aoMode = audit.aoSettings.mode;
+    const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
+    const aoProfile = AO_PROFILES[aoMode];
     const packed = packInlineVbaoParams({
       width: w,
       height: h,
@@ -1431,7 +1438,9 @@ export class EcpAuditReadback {
       strength: audit.aoSettings.strength,
       finalValuePower: audit.aoSettings.finalValuePower,
       noiseIndex: audit.frameIndex & 63,
-      giActive: audit.giActive
+      giActive: audit.giActive,
+      mode: aoMode,
+      revertVbaoFixes: revertVbao
     });
     const raw = new ArrayBuffer(uboBytes);
     const f32 = new Float32Array(raw);
@@ -1440,7 +1449,11 @@ export class EcpAuditReadback {
     f32.set(packed, 16);
     u32[28] = w;
     u32[29] = h;
-    u32[30] = audit.surface.deferredGbuf !== null ? 1 : 0;
+    u32[30] =
+      (audit.surface.deferredGbuf !== null ? 1 : 0) |
+      ((revertVbao ? INLINE_VBAO_SLICES : aoProfile.slices) << 8) |
+      ((revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : aoProfile.steps) << 16) |
+      ((revertVbao ? 1 : 0) << 24);
     f32[31] = 0.25;
     device.queue.writeBuffer(ubo, 0, raw);
 
@@ -1970,7 +1983,8 @@ export class EcpAuditReadback {
           return { channel: ch, available: false, reason: "Ambient occlusion is disabled or unavailable" };
         }
         if (!aoShot.directional) {
-          return runHdrLike(aoShot.texture, 1, "linear-scalar-01", 1, true, "AO capture missing");
+          // Unitless 0..1 visibility (rgba16float): read raw texel (mode 5), never divide by pre-exposure (mode 1).
+          return runHdrLike(aoShot.texture, 5, "linear-scalar-01", 1, true, "AO capture missing");
         }
         // Directional r32uint bitmask -> decode countOneBits / 32.0 into float32
         const [w, h] = this.resolveTargetSize(aoShot.texture.width, aoShot.texture.height, maxWidth);

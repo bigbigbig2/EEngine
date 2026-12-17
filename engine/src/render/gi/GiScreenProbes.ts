@@ -11,6 +11,7 @@ import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import {
   GI_PIXEL_DENOISE_PARAMS_BYTES,
+  GI_SCREEN_PROBE_CWBVH_HIT_BYTES,
   GI_SCREEN_PROBE_GEOMETRY_BYTES,
   GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,
@@ -26,6 +27,7 @@ import {
   giScreenProbeOctSkyWords,
   giScreenProbeOctSpatialShWgsl,
   giScreenProbeOctTemporalWgsl,
+  giScreenProbeWorldFeedbackWgsl,
   giScreenProbePlaceWgsl,
   giScreenProbePrepareWgsl,
   giScreenProbeRaysPerProbe,
@@ -33,8 +35,13 @@ import {
   giScreenProbeScreenTraceWgsl,
   giScreenProbeShSpatialWgsl,
   giScreenProbeSortMissesWgsl,
+  giScreenProbeWorldShadeCwbvh8Wgsl,
+  giScreenProbeWorldTraceCwbvh8Wgsl,
   giScreenProbeWorldTraceWgsl,
 } from "../../shaders/gi/gi_screen_probe.js";
+import { GI_DYNAMIC_MASK_WORDS } from "./GiDynamicClassifier.js";
+import type { GiLightGridResources } from "./GiLightGrid.js";
+import type { GiSceneQuery } from "./GiSceneQuery.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
 import type { GiWorldSdf } from "./GiWorldSdf.js";
 import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
@@ -57,7 +64,7 @@ export interface GiScreenProbeEncodeInput {
   readonly profile: GlobalIlluminationProfile;
   readonly frameIndex: number;
   readonly resetHistory: boolean;
-  readonly lightingResponse: 0 | 1 | 2 | boolean;
+  readonly lightingResponse: 0 | 1 | 2 | 3 | boolean;
   readonly viewProjectionMatrix: ArrayLike<number>;
   readonly cameraPosition?: readonly [number, number, number];
   readonly cameraForward?: readonly [number, number, number];
@@ -72,6 +79,8 @@ export interface GiScreenProbeEncodeInput {
   readonly prevLit?: PrevLitHistorySnapshot | null;
   readonly worldSdf: GiWorldSdf;
   readonly surfaceCache: GiSurfaceCache;
+  readonly query?: GiSceneQuery | null;
+  readonly lightGrid?: GiLightGridResources | null;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
   readonly preExposureBuffer?: GPUBuffer;
@@ -83,14 +92,22 @@ interface ScreenProbeCorePipelines {
   readonly place: GPUComputePipeline;
   readonly prepare: GPUComputePipeline;
   readonly sortMisses: GPUComputePipeline;
-  readonly worldTrace: GPUComputePipeline;
   readonly screenResolve: GPUComputePipeline;
   readonly probeShSpatial2: GPUComputePipeline;
   readonly probeEnvShSpatial: GPUComputePipeline;
   readonly probeShSpatial3: GPUComputePipeline;
   readonly probeShSpatial4: GPUComputePipeline;
   readonly probeShSpatial8: GPUComputePipeline;
+  readonly probeWorldFeedback: GPUComputePipeline;
   readonly edgeStabilize: GPUComputePipeline;
+}
+
+interface ScreenProbeCwbvh8Pipeline {
+  readonly tracePipeline: GPUComputePipeline;
+  readonly shadePipelinePhys: GPUComputePipeline;
+  readonly shadePipelineAuth: GPUComputePipeline;
+  readonly g0Layout: GPUBindGroupLayout;
+  readonly g1Layout: GPUBindGroupLayout;
 }
 
 interface ScreenProbeOctPipelines {
@@ -99,6 +116,8 @@ interface ScreenProbeOctPipelines {
 }
 
 const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
+const cwbvh8PipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCwbvh8Pipeline | null>>();
+const sdfWorldTraceCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const octPipelineCache = new WeakMap<GPUDevice, Map<4 | 8, Promise<ScreenProbeOctPipelines>>>();
 const octSpatialShPipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
 
@@ -123,6 +142,112 @@ function compileCompute(
   );
 }
 
+function compileCwbvh8Pipeline(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<ScreenProbeCwbvh8Pipeline | null> {
+  if ((device.limits?.maxStorageBuffersPerShaderStage ?? 8) < 14) {
+    return Promise.resolve(null);
+  }
+  let pending = cwbvh8PipelineCache.get(device);
+  if (pending === undefined) {
+    const C = GPUShaderStage.COMPUTE;
+    const g0Layout = device.createBindGroupLayout({
+      label: "GI/screen probe CWBVH-8 g0",
+      entries: [
+        { binding: 0, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 1, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: C, buffer: { type: "storage" } },
+        { binding: 3, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: C, buffer: { type: "uniform" } },
+      ],
+    });
+    const g1Layout = device.createBindGroupLayout({
+      label: "GI/screen probe CWBVH-8 g1",
+      entries: [
+        { binding: 0, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 1, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 6, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 7, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 9, visibility: C, buffer: { type: "uniform" } },
+        { binding: 10, visibility: C, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    const module = device.createShaderModule({
+      label: "GI/screen probe world trace CWBVH-8",
+      code: giScreenProbeWorldTraceCwbvh8Wgsl(),
+    });
+    const pipeLayout = device.createPipelineLayout({
+      label: "GI/screen probe world trace CWBVH-8 layout",
+      bindGroupLayouts: [g0Layout, g1Layout],
+    });
+    const queue = PipelineCompilationQueue.forDevice(device);
+    pending = Promise.all([
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "GI/screen probe world trace CWBVH-8",
+            layout: pipeLayout,
+            compute: { module, entryPoint: "gi_screen_probe_world_trace_cwbvh8" },
+          }),
+        "GI/screen probe world trace CWBVH-8",
+        priority
+      ),
+      compileCompute(
+        device,
+        "GI/screen probe world shade CWBVH-8 (physical)",
+        giScreenProbeWorldShadeCwbvh8Wgsl(true),
+        "gi_screen_probe_world_shade_cwbvh8",
+        priority
+      ),
+      compileCompute(
+        device,
+        "GI/screen probe world shade CWBVH-8 (authored)",
+        giScreenProbeWorldShadeCwbvh8Wgsl(false),
+        "gi_screen_probe_world_shade_cwbvh8",
+        priority
+      ),
+    ]).then(([tracePipeline, shadePipelinePhys, shadePipelineAuth]) => ({
+      tracePipeline,
+      shadePipelinePhys,
+      shadePipelineAuth,
+      g0Layout,
+      g1Layout,
+    }));
+    cwbvh8PipelineCache.set(device, pending);
+    void pending.catch(() => {
+      cwbvh8PipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileSdfWorldTracePipeline(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Background
+): Promise<GPUComputePipeline> {
+  let pending = sdfWorldTraceCache.get(device);
+  if (pending === undefined) {
+    pending = compileCompute(
+      device,
+      "GI/screen probe world trace",
+      giScreenProbeWorldTraceWgsl(true),
+      "gi_screen_probe_world_trace",
+      priority
+    );
+    sdfWorldTraceCache.set(device, pending);
+    void pending.catch(() => {
+      sdfWorldTraceCache.delete(device);
+    });
+  }
+  return pending;
+}
+
 function compileCorePipelines(
   device: GPUDevice,
   priority = PipelineCompilationPriority.Normal
@@ -133,25 +258,25 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe place", giScreenProbePlaceWgsl(), "gi_screen_probe_place", priority),
       compileCompute(device, "GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare", priority),
       compileCompute(device, "GI/screen probe sort misses", giScreenProbeSortMissesWgsl(), "gi_screen_probe_sort_misses", priority),
-      compileCompute(device, "GI/screen probe world trace", giScreenProbeWorldTraceWgsl(true), "gi_screen_probe_world_trace", priority),
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
-      compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1), "gi_screen_probe_sh_spatial", priority),
-      compileCompute(device, "GI/screen probe env sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, true), "gi_screen_probe_sh_spatial", priority),
-      compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial", priority),
-      compileCompute(device, "GI/screen probe sh spatial s4", giScreenProbeShSpatialWgsl(4, 10), "gi_screen_probe_sh_spatial", priority),
-      compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, false, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe env sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, true, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2, 0, false, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s4", giScreenProbeShSpatialWgsl(4, 10, false, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6, false, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe world feedback", giScreenProbeWorldFeedbackWgsl(), "gi_screen_probe_world_feedback", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
-    ]).then(([place, prepare, sortMisses, worldTrace, screenResolve, probeShSpatial2, probeEnvShSpatial, probeShSpatial3, probeShSpatial4, probeShSpatial8, edgeStabilize]) => ({
+    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeEnvShSpatial, probeShSpatial3, probeShSpatial4, probeShSpatial8, probeWorldFeedback, edgeStabilize]) => ({
       place,
       prepare,
       sortMisses,
-      worldTrace,
       screenResolve,
       probeShSpatial2,
       probeEnvShSpatial,
       probeShSpatial3,
       probeShSpatial4,
       probeShSpatial8,
+      probeWorldFeedback,
       edgeStabilize,
     }));
     corePipelineCache.set(device, pending);
@@ -206,10 +331,12 @@ function compileOctSpatialShPipeline(
   let pending = byKey.get(key);
   if (pending === undefined) {
     const label = `GI/screen probe oct spatial sh ${octSize}x${octSize} (${physical ? "physical" : "authored"})`;
+    // M3 Roofline: worldFeedback=false removes GI_SURFACE_CACHE_* VGPR bloat & 63-lane hash stall from 522k threads;
+    // world feedback runs in dedicated 8,160-thread probeWorldFeedback pass right after octSpatialSh.
     pending = compileCompute(
       device,
       label,
-      giScreenProbeOctSpatialShWgsl(octSize, true, physical),
+      giScreenProbeOctSpatialShWgsl(octSize, false, physical, true, false),
       "gi_screen_probe_oct_spatial_sh",
       priority
     );
@@ -271,6 +398,7 @@ interface ScreenProbeViewResources {
   readonly rayDirs: GPUBuffer;
   readonly rayQueue: GPUBuffer;
   readonly sortedMissQueue: GPUBuffer;
+  readonly cwbvhHits: GPUBuffer;
   readonly counters: GPUBuffer;
   readonly indirectArgs: GPUBuffer;
   readonly paramsUniform: GPUBuffer;
@@ -285,11 +413,14 @@ interface ScreenProbeViewResources {
   sortMissesG0: GPUBindGroup | null;
   octTemporalG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   octSpatialShG0: readonly [GPUBindGroup, GPUBindGroup] | null;
+  octSpatialShEmptyG1: GPUBindGroup | null;
+  probeWorldFeedbackG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   probeShSpatial2G0: GPUBindGroup | null;
   probeShSpatial3G0: GPUBindGroup | null;
   probeShSpatial4G0: GPUBindGroup | null;
   probeShSpatial8G0: GPUBindGroup | null;
   probeEnvShSpatialG0: GPUBindGroup | null;
+  probeEnvShSpatialDirectG0: GPUBindGroup | null;
   probeEnvShSpatial2G0: GPUBindGroup | null;
   ping: 0 | 1;
   hasHistory: boolean;
@@ -317,6 +448,7 @@ export class GiScreenProbes {
   private readonly bindGroups = new GpuBindGroupCache(96);
   private readonly texViews = new WeakMap<GPUTexture, GPUTextureView>();
   private readonly dummyNoise: GPUBuffer;
+  private readonly physDynamicMask: GPUBuffer;
   private readonly paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly paramsF32 = new Float32Array(this.paramsData);
@@ -334,9 +466,14 @@ export class GiScreenProbes {
   private dummyPrevLitHdrView: GPUTextureView | null = null;
   private dummyPrevLitDepthTex: GPUTexture | null = null;
   private dummyPrevLitDepthView: GPUTextureView | null = null;
+  private dummyLightUniform: GPUBuffer | null = null;
+  private dummyLightRecords: GPUBuffer | null = null;
+  private dummyLightData: GPUBuffer | null = null;
   private noiseBuffer: GPUBuffer | null = null;
   private noiseHandle: ResourceHandle | null = null;
   private pipelines: ScreenProbeCorePipelines | null = null;
+  private cwbvh8Pipeline: ScreenProbeCwbvh8Pipeline | null = null;
+  private sdfWorldTracePipeline: GPUComputePipeline | null = null;
   private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
   private readonly octSpatialShPipelines = new Map<string, GPUComputePipeline>();
   private readonly pendingVariants = new Set<string>();
@@ -351,11 +488,27 @@ export class GiScreenProbes {
       size: 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    this.physDynamicMask = device.createBuffer({
+      label: "GI screen probes phys dynamic mask",
+      size: GI_DYNAMIC_MASK_WORDS * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.physDynamicMask, 0, new Uint32Array(GI_DYNAMIC_MASK_WORDS));
     if (accounting !== undefined) {
       this.sharedHandles.push(
         accounting.created(
           { kind: "buffer", category: "resident", owner: "GI/screen probes", label: this.dummyNoise.label, bytes: 16 },
           this.dummyNoise
+        ),
+        accounting.created(
+          {
+            kind: "buffer",
+            category: "resident",
+            owner: "GI/screen probes",
+            label: this.physDynamicMask.label,
+            bytes: GI_DYNAMIC_MASK_WORDS * 4,
+          },
+          this.physDynamicMask
         )
       );
     }
@@ -389,6 +542,7 @@ export class GiScreenProbes {
     void loadSssrNoiseTables().catch(() => undefined);
     return Promise.all([
       compileCorePipelines(device, priority),
+      compileCwbvh8Pipeline(device, priority),
       compileOctPipelines(device, options.octSize, priority),
       compileOctSpatialShPipeline(device, options.octSize, options.physical, priority),
     ]).then(() => undefined);
@@ -404,7 +558,27 @@ export class GiScreenProbes {
       if (owner.stopped) return;
       owner.pipelines = compiled;
     });
-    owner.trackJob(coreJob);
+    owner.trackJob(coreJob, "core");
+    const canCwbvh8 = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+    if (canCwbvh8) {
+      // Primary M3 Merged-CWBVH-8 probe trace+shade compiles at Normal (~2.5s); legacy SDF trace compiles in Background.
+      const cwbvhJob = compileCwbvh8Pipeline(device, PipelineCompilationPriority.Normal).then((compiled) => {
+        if (owner.stopped) return;
+        owner.cwbvh8Pipeline = compiled;
+      });
+      owner.trackJob(cwbvhJob, "cwbvh8");
+      const sdfJob = compileSdfWorldTracePipeline(device, PipelineCompilationPriority.Background).then((compiled) => {
+        if (owner.stopped) return;
+        owner.sdfWorldTracePipeline = compiled;
+      });
+      owner.trackJob(sdfJob, "sdf-fallback");
+    } else {
+      const sdfJob = compileSdfWorldTracePipeline(device, PipelineCompilationPriority.Normal).then((compiled) => {
+        if (owner.stopped) return;
+        owner.sdfWorldTracePipeline = compiled;
+      });
+      owner.trackJob(sdfJob, "sdf-fallback");
+    }
     const octSizes: readonly (4 | 8)[] = initial?.octSize !== undefined ? [initial.octSize] : [4, 8];
     const physList: readonly boolean[] = initial?.physical !== undefined ? [initial.physical] : [false, true];
     for (const octSize of octSizes) {
@@ -425,10 +599,17 @@ export class GiScreenProbes {
     return view;
   }
 
-  private trackJob(job: Promise<void>): void {
-    const tracked = job.catch(() => undefined).finally(() => {
-      this.pendingJobs.delete(tracked);
-    });
+  private trackJob(job: Promise<void>, label = "unknown"): void {
+    const tracked = job
+      .catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!msg.includes("Device was destroyed")) {
+          console.error(`GI/screen probes pipeline compile failed (${label}):`, error);
+        }
+      })
+      .finally(() => {
+        this.pendingJobs.delete(tracked);
+      });
     this.pendingJobs.add(tracked);
   }
 
@@ -446,7 +627,7 @@ export class GiScreenProbes {
       .finally(() => {
         this.pendingVariants.delete(key);
       });
-    this.trackJob(job);
+    this.trackJob(job, key);
   }
 
   private ensureOctSpatialShVariant(octSize: 4 | 8, physical: boolean): void {
@@ -464,7 +645,7 @@ export class GiScreenProbes {
       .finally(() => {
         this.pendingVariants.delete(key);
       });
-    this.trackJob(job);
+    this.trackJob(job, key);
   }
 
   private getDummyEnvironment(): GPUTextureView {
@@ -508,6 +689,7 @@ export class GiScreenProbes {
     return (
       !this.stopped &&
       this.pipelines !== null &&
+      (this.cwbvh8Pipeline !== null || this.sdfWorldTracePipeline !== null) &&
       this.octPipelines.size > 0 &&
       this.octSpatialShPipelines.size > 0
     );
@@ -521,7 +703,8 @@ export class GiScreenProbes {
     const oshReady = this.octSpatialShPipelines.has(oshKey);
     if (!octReady) this.ensureOctVariant(octSize);
     if (!oshReady) this.ensureOctSpatialShVariant(octSize, physical);
-    return this.pipelines !== null && octReady && oshReady;
+    const worldReady = this.cwbvh8Pipeline !== null || this.sdfWorldTracePipeline !== null;
+    return this.pipelines !== null && worldReady && octReady && oshReady;
   }
 
   get viewCount(): number {
@@ -535,8 +718,15 @@ export class GiScreenProbes {
     return n;
   }
 
+  /** Uploads G3a physical-slot dynamic bitset (consumed in screenTrace to route dynamic hits to exact CWBVH-8). */
+  setPhysicalDynamicMask(mask: Uint32Array): void {
+    if (this.stopped) return;
+    const words = Math.min(mask.length, GI_DYNAMIC_MASK_WORDS);
+    this.device.queue.writeBuffer(this.physDynamicMask, 0, mask.buffer as ArrayBuffer, mask.byteOffset, words * 4);
+  }
+
   get byteLength(): number {
-    let total = this.dummyNoise.size + (this.noiseBuffer?.size ?? 0);
+    let total = this.dummyNoise.size + this.physDynamicMask.size + (this.noiseBuffer?.size ?? 0);
     for (const view of this.views.values()) {
       total += view.bytes;
     }
@@ -736,6 +926,7 @@ export class GiScreenProbes {
     const rayDirs = makeBuf("GI/screen probe ray dirs", maxRays * GI_SCREEN_PROBE_RAY_DIR_BYTES, rw);
     const rayQueue = makeBuf("GI/screen probe ray queue", maxRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
     const sortedMissQueue = makeBuf("GI/screen probe sorted miss queue", maxRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
+    const cwbvhHits = makeBuf("GI/screen probe CWBVH-8 hits", maxRays * GI_SCREEN_PROBE_CWBVH_HIT_BYTES, rw);
     // [0..3]: missCount/hitCount/reserved; [4..67]: 64-bin dir counts; [68..131]: 64-bin dir cursors
     const counters = makeBuf("GI/screen probe counters", 132 * 4, rw);
     const indirectArgs = makeBuf(
@@ -808,6 +999,7 @@ export class GiScreenProbes {
       rayDirs,
       rayQueue,
       sortedMissQueue,
+      cwbvhHits,
       counters,
       indirectArgs,
       paramsUniform,
@@ -822,11 +1014,14 @@ export class GiScreenProbes {
       sortMissesG0: null,
       octTemporalG0: null,
       octSpatialShG0: null,
+      octSpatialShEmptyG1: null,
+      probeWorldFeedbackG0: null,
       probeShSpatial2G0: null,
       probeShSpatial3G0: null,
       probeShSpatial4G0: null,
       probeShSpatial8G0: null,
       probeEnvShSpatialG0: null,
+      probeEnvShSpatialDirectG0: null,
       probeEnvShSpatial2G0: null,
       ping: 0,
       hasHistory: false,
@@ -936,6 +1131,25 @@ export class GiScreenProbes {
         ],
       });
     state.octSpatialShG0 = [makeOctSpatialSh(0), makeOctSpatialSh(1)];
+    state.octSpatialShEmptyG1 = device.createBindGroup({
+      label: "GI/oct spatial sh empty g1",
+      layout: octSpatialPipe.getBindGroupLayout(1),
+      entries: [],
+    });
+    const makeWorldFeedback = (cur: 0 | 1): GPUBindGroup =>
+      device.createBindGroup({
+        label: `GI/probe world feedback g0 (${cur})`,
+        layout: pipes.probeWorldFeedback.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: state.paramsUniform } },
+          { binding: 1, resource: { buffer: state.probeGeometry } },
+          { binding: 2, resource: state.probeSh0View },
+          { binding: 3, resource: state.probeSh1View },
+          { binding: 4, resource: { buffer: state.probeEnvSh } },
+          { binding: 5, resource: state.probeAgeView[cur] },
+        ],
+      });
+    state.probeWorldFeedbackG0 = [makeWorldFeedback(0), makeWorldFeedback(1)];
     state.probeShSpatial2G0 = device.createBindGroup({
       label: "GI/screen probe sh spatial s2 g0",
       layout: pipes.probeShSpatial2.getBindGroupLayout(0),
@@ -947,6 +1161,7 @@ export class GiScreenProbes {
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.probeShTmp0View },
         { binding: 6, resource: state.probeShTmp1View },
+        { binding: 7, resource: { buffer: state.probeEnvSh } },
       ],
     });
     // Zero-VRAM 2-pass (s1 -> s2) coplanar spatial filter on 0-frame EnvDirect SH-L1:
@@ -964,6 +1179,18 @@ export class GiScreenProbes {
         { binding: 6, resource: state.probeShTmp1View },
       ],
     });
+    state.probeEnvShSpatialDirectG0 = device.createBindGroup({
+      label: "GI/screen probe env sh spatial s1 direct g0",
+      layout: pipes.probeEnvShSpatial.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: { buffer: state.probeEnvSh } },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.outEnvSh0View },
+        { binding: 6, resource: state.outEnvSh1View },
+      ],
+    });
     state.probeEnvShSpatial2G0 = device.createBindGroup({
       label: "GI/screen probe env sh spatial s2 g0",
       layout: pipes.probeShSpatial3.getBindGroupLayout(0),
@@ -975,6 +1202,7 @@ export class GiScreenProbes {
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.outEnvSh0View },
         { binding: 6, resource: state.outEnvSh1View },
+        { binding: 7, resource: { buffer: state.probeEnvSh } },
       ],
     });
     state.probeShSpatial3G0 = device.createBindGroup({
@@ -988,6 +1216,7 @@ export class GiScreenProbes {
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.probeSh0View },
         { binding: 6, resource: state.probeSh1View },
+        { binding: 7, resource: { buffer: state.probeEnvSh } },
       ],
     });
     state.probeShSpatial4G0 = device.createBindGroup({
@@ -1001,6 +1230,7 @@ export class GiScreenProbes {
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.probeShTmp0View },
         { binding: 6, resource: state.probeShTmp1View },
+        { binding: 7, resource: { buffer: state.probeEnvSh } },
       ],
     });
     state.probeShSpatial8G0 = device.createBindGroup({
@@ -1014,6 +1244,7 @@ export class GiScreenProbes {
         { binding: 4, resource: state.probeFiltMetaView },
         { binding: 5, resource: state.probeSh0View },
         { binding: 6, resource: state.probeSh1View },
+        { binding: 7, resource: { buffer: state.probeEnvSh } },
       ],
     });
     state.cachedPipes = pipes;
@@ -1050,6 +1281,7 @@ export class GiScreenProbes {
     state.rayDirs.destroy();
     state.rayQueue.destroy();
     state.sortedMissQueue.destroy();
+    state.cwbvhHits.destroy();
     state.counters.destroy();
     state.indirectArgs.destroy();
     state.paramsUniform.destroy();
@@ -1096,6 +1328,9 @@ export class GiScreenProbes {
     // ~111 frames through prev-lit, dominating floor settling after the surface cache had already converged by f180).
     // 16 traced steps = 32 real frames (512 rays/probe before 3x3 + multi-scale SH spatial + edge-stabilize temporal).
     const fastProbeSettle = !captureAmortizationOff("revert.gi-probe-lag");
+    // Keep 8x8 oct maxHistory = 40 (steadyAlpha = 1/6 = 0.167, tau ~ 96 frames) so multi-bounce closed cavities
+    // and high-albedo rooms converge to >99.5% equilibrium with zero cold-start freeze (maxHistory=160 froze
+    // 34% cold-start lag across 360 frames, costing -1.8..-2.2% in T3 White Furnace and shaded indirect walls).
     const maxHistory = fastProbeSettle ? (state.spp >= 16 ? 20 : 40) : (state.spp >= 16 ? 48 : 96);
     const prevLit = input.prevLit ?? null;
     const hasPrevLit = prevLit !== null && prevLit.valid && !resetHistory;
@@ -1156,25 +1391,39 @@ export class GiScreenProbes {
     const checkerboard =
       (state.staticFrames >= 8 || (gentleMotion && state.stableMotionFrames >= 4)) &&
       !resetHistory &&
-      responseCode !== 1 &&
+      responseCode === 0 &&
       state.gridW >= 2 &&
       !captureAmortizationOff("gi.screen-probe-checkerboard");
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;
+    const cwbvhPipe = this.cwbvh8Pipeline;
+    const cwbvh8Active =
+      cwbvhPipe !== null &&
+      input.query != null &&
+      input.query.shadowInlineReady &&
+      !captureAmortizationOff("revert.m3-gi-cwbvh8");
     // bit 4: GI screen hits keep only the view-independent part of prev-lit (M1 2026-12-11; revert.gi-screen-diffuse).
     // bit 8: the two biased probe spike clamps (static temporal cap, brightest-tap rejection); revert.gi-probe-clamps.
     // bit 16: bounded 25–38 real-frame octahedral temporal time constant; revert.gi-probe-lag.
     // bit 128: coplanar 2x2 ready-neighbour lookup on unready hit cell; revert.gi-hit-neighbor.
     // bit 256: Card E H31 legacy noise-dependent clamps (8/24 soft-knee, 24.0 ray lum cap, Pass 4 outlier clip); revert.gi-h31-bias.
     // bit 512: disable directional Sun -> Glossy/Metallic -> Diffuse GI bounce (revert.gi-probe-sun-spec).
+    // bit 1024: revert M3 multi-bounce GI energy conservation (analytical SH completion, vi>=0.97, s4 steadyFloor=0).
+    // bit 2048: M3 Merged-CWBVH-8 active for screen-probe world miss trace (cm-scale bias + exact triangle hits).
+    // bit 4096: revert M3 real dynamic surface shading (restores legacy amb.diffuse * 0.35 fake fill).
+    // bit 8192: revert M3 GI Roofline split/slimming.
     u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
       (captureAmortizationOff("revert.gi-screen-diffuse") ? 0 : 4) |
       (captureAmortizationOff("revert.gi-probe-clamps") ? 8 : 0) |
       (fastProbeSettle ? 16 : 0) |
       (captureAmortizationOff("revert.gi-hit-neighbor") ? 128 : 0) |
       (captureAmortizationOff("revert.gi-h31-bias") ? 256 : 0) |
-      (captureAmortizationOff("revert.gi-probe-sun-spec") ? 512 : 0);
+      (captureAmortizationOff("revert.gi-probe-sun-spec") ? 512 : 0) |
+      (captureAmortizationOff("revert.m3-gi-energy-conservation") ? 1024 : 0) |
+      (cwbvh8Active ? 2048 : 0) |
+      (captureAmortizationOff("revert.m3-gi-dynamic-shading") ? 4096 : 0) |
+      (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8192 : 0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1206,7 +1455,10 @@ export class GiScreenProbes {
     pu32[12] = state.pxGridW;
     pu32[13] = state.pxGridH;
     pu32[14] = hasDepthPyramid ? 1 : 0;
-    pu32[15] = captureAmortizationOff("revert.gi-relief-dc") ? 1 : 0;
+    pu32[15] =
+      (captureAmortizationOff("revert.gi-relief-dc") ? 1 : 0) |
+      (captureAmortizationOff("revert.m3-gi-energy-conservation") ? 2 : 0) |
+      (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8 : 0);
     for (let i = 0; i < 16; i++) {
       pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
@@ -1309,45 +1561,105 @@ export class GiScreenProbes {
         { binding: 5, resource: { buffer: noiseBuf } },
         { binding: 6, resource: state.octHistoryView[prev] },
         { binding: 7, resource: state.tempMetaView[prev] },
+        { binding: 8, resource: instanceIdView },
+        { binding: 9, resource: { buffer: this.physDynamicMask } },
       ],
     });
-    const worldTraceG0 = this.bindGroups.create(this.device, {
-      label: "GI/screen world trace sdf g0",
-      layout: pipes.worldTrace.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: traceRes.fineTable } },
-        { binding: 1, resource: { buffer: traceRes.coarseTable } },
-        { binding: 2, resource: traceRes.fineAtlasView },
-        { binding: 3, resource: traceRes.coarseAtlasView },
-        { binding: 4, resource: { buffer: traceRes.window } },
-        { binding: 7, resource: traceRes.linearSampler },
-        { binding: 8, resource: { buffer: traceRes.sdfBlob } },
-      ],
-    });
-    const worldTraceG1 = this.bindGroups.create(this.device, {
-      label: "GI/screen world trace sc g1",
-      layout: pipes.worldTrace.getBindGroupLayout(1),
-      entries: [
-        cacheRes.keys,
-        cacheRes.life,
-        cacheRes.geometry,
-        cacheRes.material,
-        cacheRes.indirect,
-        cacheRes.sun,
-        cacheRes.worldUniform,
-        cacheRes.local,
-      ].map((buffer, binding) => ({ binding, resource: { buffer } })),
-    });
-    const worldTraceG2 = this.bindGroups.create(this.device, {
-      label: "GI/screen world trace io g2",
-      layout: pipes.worldTrace.getBindGroupLayout(2),
-      entries: [
-        { binding: 0, resource: { buffer: state.sortedMissQueue } },
-        { binding: 1, resource: { buffer: state.counters } },
-        { binding: 2, resource: { buffer: state.raySamples } },
-        { binding: 3, resource: { buffer: state.paramsUniform } },
-      ],
-    });
+    const sdfWorldPipe = this.sdfWorldTracePipeline;
+    const worldTraceG0 =
+      !cwbvh8Active && sdfWorldPipe !== null
+        ? this.bindGroups.create(this.device, {
+            label: "GI/screen world trace sdf g0",
+            layout: sdfWorldPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: traceRes.fineTable } },
+              { binding: 1, resource: { buffer: traceRes.coarseTable } },
+              { binding: 2, resource: traceRes.fineAtlasView },
+              { binding: 3, resource: traceRes.coarseAtlasView },
+              { binding: 4, resource: { buffer: traceRes.window } },
+              { binding: 7, resource: traceRes.linearSampler },
+              { binding: 8, resource: { buffer: traceRes.sdfBlob } },
+            ],
+          })
+        : null;
+    const worldTraceG1 =
+      !cwbvh8Active && sdfWorldPipe !== null
+        ? this.bindGroups.create(this.device, {
+            label: "GI/screen world trace sc g1",
+            layout: sdfWorldPipe.getBindGroupLayout(1),
+            entries: [
+              cacheRes.keys,
+              cacheRes.life,
+              cacheRes.geometry,
+              cacheRes.material,
+              cacheRes.indirect,
+              cacheRes.sun,
+              cacheRes.worldUniform,
+              cacheRes.local,
+            ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+          })
+        : null;
+    const worldTraceG2 =
+      !cwbvh8Active && sdfWorldPipe !== null
+        ? this.bindGroups.create(this.device, {
+            label: "GI/screen world trace io g2",
+            layout: sdfWorldPipe.getBindGroupLayout(2),
+            entries: [
+              { binding: 0, resource: { buffer: state.sortedMissQueue } },
+              { binding: 1, resource: { buffer: state.counters } },
+              { binding: 2, resource: { buffer: state.raySamples } },
+              { binding: 3, resource: { buffer: state.paramsUniform } },
+            ],
+          })
+        : null;
+    const worldTraceCwbvhG0 = cwbvh8Active
+      ? this.bindGroups.create(this.device, {
+          label: "GI/screen world trace CWBVH-8 g0",
+          layout: cwbvhPipe!.g0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: state.sortedMissQueue } },
+            { binding: 1, resource: { buffer: state.counters } },
+            { binding: 2, resource: { buffer: state.cwbvhHits } },
+            { binding: 3, resource: { buffer: cacheRes.dynamicMask } },
+            { binding: 4, resource: { buffer: cacheRes.worldUniform } },
+          ],
+        })
+      : null;
+    const worldTraceCwbvhG1 = cwbvh8Active
+      ? input.query!.encodeInlineShadowGroup(command, cwbvhPipe!.g1Layout)
+      : null;
+    const shadePipe = cwbvh8Active
+      ? (physical ? cwbvhPipe!.shadePipelinePhys : cwbvhPipe!.shadePipelineAuth)
+      : null;
+    const worldShadeCwbvhG0 = shadePipe !== null
+      ? this.bindGroups.create(this.device, {
+          label: "GI/screen world shade CWBVH-8 io g0",
+          layout: shadePipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: state.sortedMissQueue } },
+            { binding: 1, resource: { buffer: state.counters } },
+            { binding: 2, resource: { buffer: state.raySamples } },
+            { binding: 3, resource: { buffer: state.paramsUniform } },
+            { binding: 4, resource: { buffer: state.cwbvhHits } },
+          ],
+        })
+      : null;
+    const worldShadeCwbvhG1 = shadePipe !== null
+      ? this.bindGroups.create(this.device, {
+          label: "GI/screen world shade CWBVH-8 sc g1",
+          layout: shadePipe.getBindGroupLayout(1),
+          entries: [
+            cacheRes.keys,
+            cacheRes.life,
+            cacheRes.geometry,
+            cacheRes.material,
+            cacheRes.indirect,
+            cacheRes.sun,
+            cacheRes.worldUniform,
+            cacheRes.local,
+          ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        })
+      : null;
     const skyView = physical
       ? (input.physical!.atmosphereView?.skyView ?? input.physical!.luts.views.worldSkyView)
       : (input.authoredEnvironment ?? this.getDummyEnvironment());
@@ -1355,6 +1667,55 @@ export class GiScreenProbes {
       physical && input.physical!.ibl !== null && input.physical!.ibl.hasDynamicSkyContent
         ? input.physical!.ibl.views.skyCloudField
         : this.getDummyEnvironment();
+    let worldShadeCwbvhG2: GPUBindGroup | null = null;
+    if (shadePipe !== null) {
+      let lightU = input.lightGrid?.uniform;
+      let lightR = input.lightGrid?.records;
+      let lightD = input.lightGrid?.gridData;
+      if (lightU === undefined || lightR === undefined || lightD === undefined) {
+        if (this.dummyLightUniform === null) {
+          this.dummyLightUniform = this.device.createBuffer({
+            label: "GI screen probes dummy light uniform",
+            size: 32,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+          });
+          this.dummyLightRecords = this.device.createBuffer({
+            label: "GI screen probes dummy light records",
+            size: 64,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          });
+          this.dummyLightData = this.device.createBuffer({
+            label: "GI screen probes dummy light data",
+            size: 512,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          });
+        }
+        lightU = this.dummyLightUniform;
+        lightR = this.dummyLightRecords!;
+        lightD = this.dummyLightData!;
+      }
+      worldShadeCwbvhG2 = this.bindGroups.create(this.device, {
+        label: `GI/screen world shade CWBVH-8 env+light g2 (${physical ? "phys" : "auth"})`,
+        layout: shadePipe.getBindGroupLayout(2),
+        entries: physical
+          ? [
+              { binding: 2, resource: skyCloudField },
+              { binding: 3, resource: { buffer: input.physical!.parameters } },
+              { binding: 4, resource: input.physical!.luts.views.transmittance },
+              { binding: 5, resource: skyView },
+              { binding: 7, resource: input.physical!.luts.sampler },
+              { binding: 9, resource: { buffer: lightU } },
+              { binding: 10, resource: { buffer: lightR } },
+              { binding: 11, resource: { buffer: lightD } },
+            ]
+          : [
+              { binding: 2, resource: skyView },
+              { binding: 9, resource: { buffer: lightU } },
+              { binding: 10, resource: { buffer: lightR } },
+              { binding: 11, resource: { buffer: lightD } },
+            ],
+      });
+    }
     const octSpatialShG2 = physical
       ? this.bindGroups.create(this.device, {
           label: "GI/oct spatial sh env phys g2",
@@ -1365,13 +1726,54 @@ export class GiScreenProbes {
             { binding: 4, resource: input.physical!.luts.views.transmittance },
             { binding: 5, resource: skyView },
             { binding: 7, resource: input.physical!.luts.sampler },
+            { binding: 8, resource: depthView },
           ],
         })
       : this.bindGroups.create(this.device, {
           label: "GI/oct spatial sh env auth g2",
           layout: octSpatialPipe.getBindGroupLayout(2),
-          entries: [{ binding: 2, resource: skyView }],
+          entries: [
+            { binding: 2, resource: skyView },
+            { binding: 8, resource: depthView },
+          ],
         });
+    // M3 Roofline: once all screen probes have converged (staticFrames >= 12, zero lighting response,
+    // no history reset), s4/s8 are 100% no-op pass-throughs and env_s2 is redundant on smooth sky SH.
+    // Run s1 -> s2 (+-32 px coplanar Reverse-Z depth-barrier polish) + direct env_s1 (6 dispatches -> 3 dispatches).
+    const steadyLeanShSpatial =
+      state.staticFrames >= 12 &&
+      !resetHistory &&
+      responseCode === 0 &&
+      !captureAmortizationOff("revert.m3-gi-roofline-split");
+    const shSpatial2DepthG1 = this.bindGroups.create(this.device, {
+      label: "GI/sh spatial s1 depth g1",
+      layout: pipes.probeShSpatial2.getBindGroupLayout(1),
+      entries: [{ binding: 0, resource: depthView }],
+    });
+    const shSpatial3DepthG1 = this.bindGroups.create(this.device, {
+      label: "GI/sh spatial s2 depth g1",
+      layout: pipes.probeShSpatial3.getBindGroupLayout(1),
+      entries: [{ binding: 0, resource: depthView }],
+    });
+    const shSpatial4DepthG1 = steadyLeanShSpatial
+      ? null
+      : this.bindGroups.create(this.device, {
+          label: "GI/sh spatial s4 depth g1",
+          layout: pipes.probeShSpatial4.getBindGroupLayout(1),
+          entries: [{ binding: 0, resource: depthView }],
+        });
+    const shSpatial8DepthG1 = steadyLeanShSpatial
+      ? null
+      : this.bindGroups.create(this.device, {
+          label: "GI/sh spatial s8 depth g1",
+          layout: pipes.probeShSpatial8.getBindGroupLayout(1),
+          entries: [{ binding: 0, resource: depthView }],
+        });
+    const envShSpatialDepthG1 = this.bindGroups.create(this.device, {
+      label: "GI/env sh spatial s1 depth g1",
+      layout: pipes.probeEnvShSpatial.getBindGroupLayout(1),
+      entries: [{ binding: 0, resource: depthView }],
+    });
     const screenResolveG0 = this.bindGroups.create(this.device, {
       label: "GI/screen hit resolve g0",
       layout: pipes.screenResolve.getBindGroupLayout(0),
@@ -1410,9 +1812,9 @@ export class GiScreenProbes {
         { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
       ],
     });
-    const octSpatialShG1 = this.bindGroups.create(this.device, {
-      label: "GI/oct spatial sh sc g1",
-      layout: octSpatialPipe.getBindGroupLayout(1),
+    const probeWorldFeedbackG1 = this.bindGroups.create(this.device, {
+      label: "GI/probe world feedback sc g1",
+      layout: pipes.probeWorldFeedback.getBindGroupLayout(1),
       entries: [
         { binding: 0, resource: { buffer: cacheRes.keys } },
         { binding: 1, resource: { buffer: cacheRes.life } },
@@ -1433,7 +1835,7 @@ export class GiScreenProbes {
       ],
     });
     const edgeG2 = this.bindGroups.create(this.device, {
-      label: `GI/edge stabilize g2 (${cur})`,
+      label: `GI/edge stabilize g2 (${cur}${steadyLeanShSpatial ? ",lean" : ""})`,
       layout: pipes.edgeStabilize.getBindGroupLayout(2),
       entries: [
         { binding: 0, resource: { buffer: state.pixelParamsUniform } },
@@ -1480,12 +1882,40 @@ export class GiScreenProbes {
     pass.setBindGroup(0, state.sortMissesG0!);
     pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
 
-    // 4. Indirect World HW-SDF Trace + Surface Cache (0 WRC; ESCAPE marks sky visibility only)
-    pass.setPipeline(pipes.worldTrace);
-    pass.setBindGroup(0, worldTraceG0);
-    pass.setBindGroup(1, worldTraceG1);
-    pass.setBindGroup(2, worldTraceG2);
-    pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+    // 4. Indirect World Trace + Surface Cache Lookup:
+    //    - Primary (M3): Merged-CWBVH-8 exact-triangle trace + lean zero-SDF shade pass (cm-scale bias, real dynamic shading).
+    //    - Fallback (revert.m3-gi-cwbvh8 or no CWBVH-8): legacy HW-SDF cone trace + shade pass.
+    if (
+      cwbvh8Active &&
+      shadePipe !== null &&
+      worldTraceCwbvhG0 !== null &&
+      worldTraceCwbvhG1 !== null &&
+      worldShadeCwbvhG0 !== null &&
+      worldShadeCwbvhG1 !== null &&
+      worldShadeCwbvhG2 !== null
+    ) {
+      pass.setPipeline(cwbvhPipe!.tracePipeline);
+      pass.setBindGroup(0, worldTraceCwbvhG0);
+      pass.setBindGroup(1, worldTraceCwbvhG1);
+      pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+
+      pass.setPipeline(shadePipe);
+      pass.setBindGroup(0, worldShadeCwbvhG0);
+      pass.setBindGroup(1, worldShadeCwbvhG1);
+      pass.setBindGroup(2, worldShadeCwbvhG2);
+      pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+    } else if (
+      sdfWorldPipe !== null &&
+      worldTraceG0 !== null &&
+      worldTraceG1 !== null &&
+      worldTraceG2 !== null
+    ) {
+      pass.setPipeline(sdfWorldPipe);
+      pass.setBindGroup(0, worldTraceG0);
+      pass.setBindGroup(1, worldTraceG1);
+      pass.setBindGroup(2, worldTraceG2);
+      pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+    }
 
     // 5. Indirect Screen-Hit Resolve (shared prev_lit_hdr_half + far LOD 3/4 inject)
     pass.setPipeline(pipes.screenResolve);
@@ -1501,39 +1931,60 @@ export class GiScreenProbes {
     pass.setBindGroup(0, state.octTemporalG0![cur]);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
-    // 7. Octahedral 3x3 Parallax Reuse + Decoupled SH_local / 0-Frame SH_env & World-Cache Feedback
+    // 7. Octahedral 3x3 Parallax Reuse + Decoupled SH_local / 0-Frame SH_env (zero SHaRC VGPR bloat)
     pass.setPipeline(octSpatialPipe);
     pass.setBindGroup(0, state.octSpatialShG0![cur]);
-    pass.setBindGroup(1, octSpatialShG1);
+    pass.setBindGroup(1, state.octSpatialShEmptyG1!);
     pass.setBindGroup(2, octSpatialShG2);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
-    // 8-11. Multi-Scale Coplanar Probe-Space SH-L1 À-Trous Filter (s1, s2, s4 steady-coplanar, s8 disocclusion)
+    // 7B. Dedicated 1-thread-per-probe SHaRC World Surface Cache feedback (8,160 threads vs 522,240 threads)
+    if (!resetHistory) {
+      pass.setPipeline(pipes.probeWorldFeedback);
+      pass.setBindGroup(0, state.probeWorldFeedbackG0![cur]);
+      pass.setBindGroup(1, probeWorldFeedbackG1);
+      pass.dispatchWorkgroups(gx, gy);
+    }
+
+    // 8-11B. Coplanar Probe-Space SH-L1 À-Trous Filter:
+    // - Steady converged (staticFrames >= 12, responseCode == 0): s1 -> s2 (+-32 px depth-barrier) + direct env_s1 (3 dispatches).
+    // - Motion / disocclusion / light response: full 4-scale s1->s2->s4->s8 + 2-scale env_s1->env_s2 (6 dispatches).
     pass.setPipeline(pipes.probeShSpatial2);
     pass.setBindGroup(0, state.probeShSpatial2G0!);
+    pass.setBindGroup(1, shSpatial2DepthG1);
     pass.dispatchWorkgroups(gx, gy);
 
     pass.setPipeline(pipes.probeShSpatial3);
     pass.setBindGroup(0, state.probeShSpatial3G0!);
+    pass.setBindGroup(1, shSpatial3DepthG1);
     pass.dispatchWorkgroups(gx, gy);
 
-    pass.setPipeline(pipes.probeShSpatial4);
-    pass.setBindGroup(0, state.probeShSpatial4G0!);
-    pass.dispatchWorkgroups(gx, gy);
+    if (steadyLeanShSpatial) {
+      pass.setPipeline(pipes.probeEnvShSpatial);
+      pass.setBindGroup(0, state.probeEnvShSpatialDirectG0!);
+      pass.setBindGroup(1, envShSpatialDepthG1);
+      pass.dispatchWorkgroups(gx, gy);
+    } else {
+      pass.setPipeline(pipes.probeShSpatial4);
+      pass.setBindGroup(0, state.probeShSpatial4G0!);
+      pass.setBindGroup(1, shSpatial4DepthG1!);
+      pass.dispatchWorkgroups(gx, gy);
 
-    pass.setPipeline(pipes.probeShSpatial8);
-    pass.setBindGroup(0, state.probeShSpatial8G0!);
-    pass.dispatchWorkgroups(gx, gy);
+      pass.setPipeline(pipes.probeShSpatial8);
+      pass.setBindGroup(0, state.probeShSpatial8G0!);
+      pass.setBindGroup(1, shSpatial8DepthG1!);
+      pass.dispatchWorkgroups(gx, gy);
 
-    // 11B. 2-Pass Spatial-Only Coplanar Filter (s1 -> s2) on 0-Frame EnvDirect SH-L1 reusing dead probeShTmp0/1
-    // (0 B extra VRAM, 0 temporal EMA -> 0.000 lightning/cloud ghost, 7x7 coplanar probe support).
-    pass.setPipeline(pipes.probeEnvShSpatial);
-    pass.setBindGroup(0, state.probeEnvShSpatialG0!);
-    pass.dispatchWorkgroups(gx, gy);
+      pass.setPipeline(pipes.probeEnvShSpatial);
+      pass.setBindGroup(0, state.probeEnvShSpatialG0!);
+      pass.setBindGroup(1, envShSpatialDepthG1);
+      pass.dispatchWorkgroups(gx, gy);
 
-    pass.setPipeline(pipes.probeShSpatial3);
-    pass.setBindGroup(0, state.probeEnvShSpatial2G0!);
-    pass.dispatchWorkgroups(gx, gy);
+      pass.setPipeline(pipes.probeShSpatial3);
+      pass.setBindGroup(0, state.probeEnvShSpatial2G0!);
+      pass.setBindGroup(1, shSpatial3DepthG1);
+      pass.dispatchWorkgroups(gx, gy);
+    }
 
     // 10. 1-Pass 16x16 (14x14 interior, 10.2 KiB LDS) Edge Stabilizer -> Anchor A6 ping-pong output
     pass.setPipeline(pipes.edgeStabilize);
@@ -1612,6 +2063,7 @@ export class GiScreenProbes {
     this.views.clear();
     this.bindGroups.clear();
     this.dummyNoise.destroy();
+    this.physDynamicMask.destroy();
     if (this.dummyEnvTex !== null) {
       this.dummyEnvTex.destroy();
       this.dummyEnvTex = null;
@@ -1636,6 +2088,18 @@ export class GiScreenProbes {
       this.dummyPrevLitDepthTex.destroy();
       this.dummyPrevLitDepthTex = null;
       this.dummyPrevLitDepthView = null;
+    }
+    if (this.dummyLightUniform !== null) {
+      this.dummyLightUniform.destroy();
+      this.dummyLightUniform = null;
+    }
+    if (this.dummyLightRecords !== null) {
+      this.dummyLightRecords.destroy();
+      this.dummyLightRecords = null;
+    }
+    if (this.dummyLightData !== null) {
+      this.dummyLightData.destroy();
+      this.dummyLightData = null;
     }
     for (const handle of this.sharedHandles) {
       this.accounting?.destroyed(handle);

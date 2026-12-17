@@ -1,15 +1,20 @@
-import {
-  xeGtaoRadiusIsRepresentable,
-  XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
-  XE_GTAO_DEFAULT_FALLOFF_RANGE
-} from "./XeGtaoPreparationAbi.js";
+const F32_MIN_NORMAL = 2 ** -126;
+const F32_MAX_FINITE = 3.4028234663852886e38;
+
+function aoRadiusIsRepresentable(radiusWorldUnits: number): boolean {
+  if (!Number.isFinite(radiusWorldUnits) || radiusWorldUnits <= 0) {
+    return false;
+  }
+  const r32 = Math.fround(radiusWorldUnits);
+  const maxScaled = Math.fround(r32 * 1.5);
+  return r32 >= F32_MIN_NORMAL && Number.isFinite(maxScaled) && maxScaled <= F32_MAX_FINITE;
+}
 
 export type AmbientOcclusionMode = "performance" | "fast" | "directional" | "reference";
 export type AmbientOcclusionConsumer = "off" | "scalar" | "directional";
 
-/** Manual fixed work profiles. A change is published with the ordinary frame;
- * invalid settings throw atomically. Fast/performance trade directional quality
- * for bounded scalar work. No automatic rate or sample-count selection. */
+/** Manual fixed work profiles for 32-bit VBAO + dual-lobe Bitmask-GGX.
+ * A change is published with the ordinary frame; invalid settings throw atomically. */
 export interface AmbientOcclusionSettings {
   readonly enabled: boolean;
   readonly mode: AmbientOcclusionMode;
@@ -23,35 +28,39 @@ export const AO_PROFILES = Object.freeze({
   performance: Object.freeze({
     rate: 2,
     slices: 2,
-    steps: 2,
+    steps: 3,
+    radiusScale: 0.85,
     filters: 0,
     directional: false,
-    rawFormat: "rg16float",
-    format: "rg16float"
+    rawFormat: "rg32uint",
+    format: "rg32uint"
   }),
   fast: Object.freeze({
     rate: 2,
-    slices: 3,
-    steps: 3,
+    slices: 2,
+    steps: 4,
+    radiusScale: 1.0,
     filters: 1,
     directional: false,
-    rawFormat: "rg16float",
-    format: "rg16float"
+    rawFormat: "rg32uint",
+    format: "rg32uint"
   }),
   directional: Object.freeze({
     rate: 2,
     slices: 3,
     steps: 4,
+    radiusScale: 1.0,
     filters: 1,
     directional: true,
     rawFormat: "rg32uint",
     format: "rg32uint"
   }),
   reference: Object.freeze({
-    rate: 1,
-    slices: 9,
-    steps: 3,
-    filters: 3,
+    rate: 2,
+    slices: 4,
+    steps: 5,
+    radiusScale: 1.15,
+    filters: 1,
     directional: true,
     rawFormat: "rg32uint",
     format: "rg32uint"
@@ -90,13 +99,7 @@ export function resolveAmbientOcclusionSettings(
       throw new RangeError(`Ambient occlusion ${name} must be positive finite`);
     }
   }
-  if (
-    !xeGtaoRadiusIsRepresentable(
-      next.radiusMeters / next.metersPerWorldUnit,
-      XE_GTAO_DEFAULT_RADIUS_MULTIPLIER,
-      XE_GTAO_DEFAULT_FALLOFF_RANGE
-    )
-  ) {
+  if (!aoRadiusIsRepresentable(next.radiusMeters / next.metersPerWorldUnit)) {
     throw new RangeError("Ambient occlusion radius exceeds normal f32 capacity");
   }
   if (

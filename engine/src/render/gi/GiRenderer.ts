@@ -241,7 +241,9 @@ export class GiRenderer {
     readonly frameIndex: number;
   }) => void) | null = null;
   private readonly packedDynamicMask = new Uint32Array(GI_DYNAMIC_MASK_WORDS);
+  private readonly physPackedDynamicMask = new Uint32Array(GI_DYNAMIC_MASK_WORDS);
   private packedMaskGeneration = -1;
+  private screenProbesSyncedMaskGen = -1;
   private readonly vtFeedbackStats = {
     attempted: 0,
     succeeded: 0,
@@ -694,10 +696,16 @@ export class GiRenderer {
           // Card F5: ORing recentTransformMask gives stationary rigid bodies immediate frame-0 Plane-2 admission
           // on their very first transform patch without altering GiDynamicClassifier's 4-patch promotion contract.
           const packed = this.packedDynamicMask;
+          const physPacked = this.physPackedDynamicMask;
           packed.fill(0);
+          physPacked.fill(0);
           if (this.dynamicClassifier.dynamicCount > 0 || this.dynamicClassifier.recentTransformCount > 0) {
             const physDyn = this.dynamicClassifier.dynamicMask;
             const physRecent = this.dynamicClassifier.recentTransformMask;
+            const physWords = Math.min(physDyn.length, GI_DYNAMIC_MASK_WORDS);
+            for (let pw = 0; pw < physWords; pw++) {
+              physPacked[pw] = (physDyn[pw]! | physRecent[pw]!) >>> 0;
+            }
             const physSlots = generation.source.physicalSlots;
             const limit = Math.min(physSlots.length, GI_DYNAMIC_MASK_WORDS * 32);
             for (let ord = 0; ord < limit; ord++) {
@@ -711,7 +719,16 @@ export class GiRenderer {
           }
           worldSdf?.setDynamicMask(packed);
           surfaceCache?.setDynamicMask(packed);
+          if (this.screenProbes !== null) {
+            this.screenProbes.setPhysicalDynamicMask(physPacked);
+            this.screenProbesSyncedMaskGen = generation.serial;
+          } else {
+            this.screenProbesSyncedMaskGen = -1;
+          }
           this.packedMaskGeneration = generation.serial;
+        } else if (this.screenProbes !== null && this.screenProbesSyncedMaskGen !== this.packedMaskGeneration) {
+          this.screenProbes.setPhysicalDynamicMask(this.physPackedDynamicMask);
+          this.screenProbesSyncedMaskGen = this.packedMaskGeneration;
         }
         if (!events.clear && g3aStep.sdfDirtyBoxes.length > 0) {
           worldSdf?.invalidateBoxes(g3aStep.sdfDirtyBoxes);
@@ -723,21 +740,27 @@ export class GiRenderer {
           hadStep: false,
           dirtyBoxes: [],
         };
-        if (lightSync.fullReset) {
+        if (lightSync.fullReset && lightSync.hadStep) {
           this.responseUntil = Math.max(this.responseUntil, input.frameIndex + LIGHTING_RESPONSE_FRAMES);
-          flushStepProbeHistoryForScreen = !captureAmortizationOff("revert.gi-sharc-dual-window");
-        } else if (lightSync.hadStep || g3aStep.dirtyBoxes.length > 0) {
-          // Discrete local-light toggle/power step gets a 1-frame stage-1 snap + 11-frame stage-2 settle.
-          // Continuous rigid-body dirtyBoxes use stage-2 settle ONLY so moving meshes never lock the whole
-          // screen permanently in stage-1 (which kills hasPrev fallback and crushes GI history to 1 frame).
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 12);
+          this.probeStepStage1Frame = input.frameIndex;
+          flushStepProbeHistoryForScreen = !captureAmortizationOff("revert.gi-sharc-dual-window");
+        } else if (
+          lightSync.fullReset ||
+          lightSync.hadStep ||
+          g3aStep.dirtyBoxes.length > 0 ||
+          g3aStep.needsInPlaceRefresh ||
+          lightSync.changed
+        ) {
+          // Discrete local-light toggle/power step gets a 1-frame stage-1 snap (f0) + 1-frame stage-3
+          // fresh-PrevLit oct flush (f1) + 16-frame stage-2 settle (f2..f17).
+          // Continuous dynamic transforms (needsInPlaceRefresh, even after Plane-2 promotion when dirtyBoxes=[])
+          // and smooth local-light orbits (lightSync.changed) use stage-2 settle ONLY so moving meshes/lights
+          // never lock ScreenProbes into 400-frame staticAlpha=0.04 + 50% checkerboard lag while avoiding 1-spp boiling.
+          this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 16);
           if (lightSync.hadStep) {
             this.probeStepStage1Frame = input.frameIndex;
             if (!captureAmortizationOff("revert.gi-sharc-dual-window")) {
-              // Card F1: flush stale pre-toggle octahedral probe history across discrete step burst frames f0..f2
-              // (matching GiSurfaceCache's 3-frame stepBurstBounce waves) so f2 integrates directly against
-              // 98%-converged multi-bounce SHaRC without baking f0/f1 partial bounces into octHistory/prevLit.
-              this.probeStepFlushFrames = Math.max(this.probeStepFlushFrames, 3);
               flushStepProbeHistoryForScreen = true;
             }
           }
@@ -823,6 +846,7 @@ export class GiRenderer {
               sunVsm: resources.sunVsm,
               surfaceWeather: resources.surfaceWeather ?? null,
               hasDynamicOccluders: hasDynamicInstances,
+              hasActiveSceneMotion: g3aStep.needsInPlaceRefresh || lightSync.changed,
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               feedback
             }, worldPass);
@@ -863,26 +887,34 @@ export class GiRenderer {
       this.surfaceCache !== null &&
       resources.nearest !== undefined
     ) {
-      const probeStepResp: 0 | 1 | 2 =
+      const probeStepResp: 0 | 1 | 2 | 3 =
         input.frameIndex === this.probeStepStage1Frame
           ? 1
-          : input.frameIndex < this.probeResponseUntil
-            ? 2
-            : 0;
-      const worldStepResp: 0 | 1 | 2 =
+          : input.frameIndex === this.probeStepStage1Frame + 1
+            ? 3
+            : input.frameIndex < this.probeResponseUntil
+              ? 2
+              : 0;
+      // Only hold ScreenProbes in stage 1 (PrevLitHistory disabled) on frame 0 of a discrete sun/env/light step;
+      // frame 1 already has a fresh post-switch PrevLitHistory (stage 3 flushes oct/pixel history while keeping
+      // fresh f0 PrevLitHistory -> T_95% <= 2 frames instead of stalling PrevLit for 10 frames).
+      const worldStepResp: 0 | 1 | 2 | 3 =
         input.frameIndex < this.responseUntil
-          ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
+          ? (this.responseUntil - input.frameIndex >= LIGHTING_RESPONSE_FRAMES
+              ? 1
+              : this.responseUntil - input.frameIndex === LIGHTING_RESPONSE_FRAMES - 1
+                ? 3
+                : 2)
           : 0;
-      const effectiveProbeResponse: 0 | 1 | 2 =
-        frame.lightingResponse === 1 || worldStepResp === 1 || probeStepResp === 1
+      const effectiveProbeResponse: 0 | 1 | 2 | 3 =
+        probeStepResp === 1 || worldStepResp === 1
           ? 1
-          : frame.lightingResponse === 2 || worldStepResp === 2 || probeStepResp === 2
-            ? 2
-            : 0;
-      const stepFlushNow = flushStepProbeHistoryForScreen || this.probeStepFlushFrames > 0;
-      if (this.probeStepFlushFrames > 0) {
-        this.probeStepFlushFrames--;
-      }
+          : probeStepResp === 3 || worldStepResp === 3
+            ? 3
+            : frame.lightingResponse !== 0 || worldStepResp === 2 || probeStepResp === 2
+              ? 2
+              : 0;
+      const stepFlushNow = flushStepProbeHistoryForScreen;
       this.screenProbes.encode(command, {
         view: input.view,
         width: input.width,
@@ -905,6 +937,8 @@ export class GiRenderer {
         prevLit: resources.prevLit ?? null,
         worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
+        query: lease.generation?.query ?? null,
+        lightGrid: this.lightGrid?.resources ?? null,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
         preExposureBuffer: resources.preExposureBuffer,

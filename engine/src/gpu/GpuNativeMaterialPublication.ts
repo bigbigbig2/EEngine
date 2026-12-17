@@ -50,10 +50,13 @@ export interface NativeMaterialPublicationSource {
   }>;
   /** Card H2 SW-OMM: optional sparse-indexed N=3 opacity micromap for alpha-masked foliage (`0 B` when absent). */
   readonly opacityMicromap?: SparseOpacityMicromapN3;
-  /** Card H/M7: lightweight linear surface albedo & HDR emissive summary for off-screen dynamic CWBVH-8 hits. */
+  /** Lightweight linear OpenPBR surface summary for off-screen dynamic CWBVH-8 hits (0 B extra VRAM). */
   readonly surfaceSummary?: Readonly<{
     readonly albedo: readonly [number, number, number];
     readonly emissive: readonly [number, number, number];
+    readonly f0?: readonly [number, number, number];
+    readonly roughness?: number;
+    readonly metallic?: number;
   }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
@@ -900,6 +903,13 @@ export class GpuNativeMaterialPublication {
           if (surf) {
             optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], 1);
             optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
+            const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
+            const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));
+            const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
+            const rSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.roughness ?? 0.88)));
+            const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
+            optU32[base + 10] = packUnorm8x4(f0r, f0g, f0b, rSqrt);
+            optU32[base + 11] = packUnorm8x4(met, 0, 0, 0);
           }
         }
         this.shadowOpticsBuffer.unmap();

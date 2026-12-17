@@ -10,6 +10,7 @@ import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
 import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 
 /**
  * World surface radiance cache (SHaRC 2.0 / Card C, design V2 §6.2).
@@ -45,14 +46,15 @@ import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 export const GI_SURFACE_CACHE_CAPACITY_LOG2 = 18;
 export const GI_SURFACE_CACHE_CAPACITY = 1 << GI_SURFACE_CACHE_CAPACITY_LOG2; // 262144 cells (~20.00 MiB @ 80 B/cell + 32 KiB active bitset)
 export const GI_SURFACE_CACHE_S0 = 0.125;
-export const GI_SURFACE_CACHE_D0 = 6.0;
+// M3: extend LOD-0 fine shell from 6 m to 8 m so indoor back walls (e.g. 6.2 m) stay at 0.125 m
+// instead of snapping into 0.250 m LOD-1 cells without doubling cell counts in large 10 m cavities.
+export const GI_SURFACE_CACHE_D0 = 8.0;
 /** Steps an unqueried cell survives (R4a, 2026-12-10: 2400 -> 480). The LOD key follows the camera
  * (6 / 12 / 24 m shells), so every LOD copy left behind by a moving camera stayed for 2400 steps; a 1440-frame
  * walk evicted none of them. Queried cells are renewed every step and are unaffected. */
 export const GI_SURFACE_CACHE_LIFE = 480;
-/** Steps a VOID cell survives, queried or not (R4a): long enough to stop the same spot re-running its exact
- * birth query every frame, short enough that a void never pins a probe chain. */
-export const GI_SURFACE_CACHE_VOID_LIFE = 48;
+/** Steps a VOID cell survives, queried or not (M3: 48 -> 12 so transient voids heal 4x faster). */
+export const GI_SURFACE_CACHE_VOID_LIFE = 12;
 /** Cold-start birth queue capacity; steady-state frames throttle via decayControl.pad0[31:16]. */
 export const GI_SURFACE_CACHE_N_BIRTH = 2048;
 /** Per-step birth budget after cold start (R4a, 2026-12-10): uniform for moving and stationary cameras.
@@ -86,8 +88,8 @@ export const GI_SURFACE_CACHE_CONVERGE_STEPS = 240;
  * still steps (~60 steps after World SDF completes at ~80 frames so 1st+2nd-hop multi-bounce reaches >99.5 % mean at
  * 4/8 = 0.5 EMA step weight), then ramp +1 ray per 3 still steps (8 -> 32 over still steps 140..212, sample-value-
  * independent and unbiased) so history reaches N_MAX = 32 by frame ~220. */
-export const GI_SURFACE_CACHE_RAMP_START_STEPS = 92;
-export const GI_SURFACE_CACHE_RAMP_END_STEPS = 140;
+export const GI_SURFACE_CACHE_RAMP_START_STEPS = 120;
+export const GI_SURFACE_CACHE_RAMP_END_STEPS = 220;
 export const GI_SURFACE_CACHE_SHORT_WINDOW = 8;
 /** M1 R7: cells closer than this to the reference camera lie in the guaranteed fine SDF window (was a literal 7.2
  * in two places). */
@@ -244,7 +246,7 @@ export function giSurfaceCacheDualWindowStep(
     lFastNew = state.mFast > 0.0 ? state.lFast + (lSample - state.lFast) * alphaFast : lSample;
     mFastNew = Math.min(mFastPrev + kValid, mFastCap);
 
-    const sigmaMin = 0.06 * Math.max(lSlow, Math.max(lFastNew, 0.01));
+    const sigmaMin = 0.25 * Math.max(lSlow, Math.max(lFastNew, 0.01));
     const varEff = Math.max(state.sigmaSlow * state.sigmaSlow, sigmaMin * sigmaMin);
     const se = Math.sqrt(varEff * (1.0 / Math.max(mFastNew, 1.0) + 1.0 / Math.max(state.mSlow, 1.0)) + 1.0e-6);
     const delta = lFastNew - lSlow;
@@ -257,7 +259,7 @@ export function giSurfaceCacheDualWindowStep(
       mFastNew >= GI_SURFACE_CACHE_DUAL_FAST_CAP &&
       state.mSlow >= 6.0 &&
       delta * sampleDelta > 0.0 &&
-      z > GI_SURFACE_CACHE_DUAL_Z_THRESHOLD
+      z > 3.5
     ) {
       const signDir = delta > 0.0 ? 1.0 : -1.0;
       if (state.hystState * signDir >= 0.5) {
@@ -285,8 +287,8 @@ export function giSurfaceCacheDualWindowStep(
     const varSample = diff * diff * kValid;
     const varPrev = state.sigmaSlow * state.sigmaSlow;
     const updates = Math.max(mSlow / Math.max(kValid, 1.0), 1.0);
-    const varAlpha = mSlow >= 8.0 ? 0.125 : 1.0 / updates;
-    const sigmaFloor = 0.06 * Math.max(lSample, 0.01);
+    const varAlpha = mSlow >= 8.0 ? 0.03 : 1.0 / updates;
+    const sigmaFloor = 0.25 * Math.max(lSample, 0.01);
     const varBlended = varPrev + (varSample - varPrev) * varAlpha;
     // Cap 1-frame variance growth during an unconfirmed breach (hystNew != 0) to 1.5x so a real step
     // cannot blind Frame-2 confirmation, while still allowing heavy-tailed emissive cells to learn true variance.
@@ -757,9 +759,12 @@ fn gi_surface_cache_write_material(slot: u32, albedo: vec3f, emission: vec3f, sp
   let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(specWord), specWord != 0u);
   let rSqrt = clamp(spec4.a, 0.04472136, 1.0);
   let f0Sqrt = clamp(spec4.rgb, vec3f(0.0), vec3f(1.0));
-  let r5 = u32(round(f0Sqrt.r * 31.0)) & 31u;
-  let g6 = u32(round(f0Sqrt.g * 63.0)) & 63u;
-  let b5 = u32(round(f0Sqrt.b * 31.0)) & 31u;
+  // Quantize sqrt(F0) with 30/60/30 levels (strictly fits 5/6/5 bits) so standard dielectric F0 = 0.04
+  // (sqrt = 0.20) lands EXACTLY on 6/30 = 12/60 = 6/30 = 0.200000 with zero RGB565 green/magenta chroma skew
+  // (legacy 31/63/31 rounded R/B down to 0.0375 and G up to 0.0426, injecting +13.7% green F0 bias).
+  let r5 = min(u32(round(f0Sqrt.r * 30.0)), 30u);
+  let g6 = min(u32(round(f0Sqrt.g * 60.0)), 60u);
+  let b5 = min(u32(round(f0Sqrt.b * 30.0)), 30u);
   let f0Rgb565 = r5 | (g6 << 5u) | (b5 << 11u);
   gi_surface_cache_material[base] = pack4x8unorm(vec4f(albedo, rSqrt));
   gi_surface_cache_material[base + 1u] = pack2x16float(emission.xy);
@@ -780,9 +785,9 @@ fn gi_surface_cache_read_material(slot: u32) -> GiSurfaceCacheMaterialValue {
   let w2 = gi_surface_cache_material[base + 2u];
   let f0Bits = w2 >> 16u;
   let f0Sqrt = vec3f(
-    f32(f0Bits & 31u) * (1.0 / 31.0),
-    f32((f0Bits >> 5u) & 63u) * (1.0 / 63.0),
-    f32((f0Bits >> 11u) & 31u) * (1.0 / 31.0)
+    f32(min(f0Bits & 31u, 30u)) * (1.0 / 30.0),
+    f32(min((f0Bits >> 5u) & 63u, 60u)) * (1.0 / 60.0),
+    f32(min((f0Bits >> 11u) & 31u, 30u)) * (1.0 / 30.0)
   );
   result.albedo = w0.rgb;
   result.roughness = select(0.88, max(0.002, w0.a * w0.a), w0.a > 0.001);
@@ -892,10 +897,12 @@ fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f, wideBirth: bool) -> GiS
   result.created = false;
   let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
-  // R4a: coarse-SDF (wide) births are keyed at >= LOD 2 (0.5 m), matching the coarse field's precision, so one
-  // surface patch does not collect several finer keys from coarse points scattered 0.3–0.5 m around it.
-  // Readers at the distance LOD reach these through the +1 LOD fallback in gi_world_radiance_ex.
-  let lod = select(u32(clamp(floor(log2(ratio)), 0.0, 4.0)), max(u32(clamp(floor(log2(ratio)), 0.0, 4.0)), 2u), wideBirth);
+  let baseLod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let revertEnergy = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  // M3: coarse-SDF wide births step at most +1 LOD (instead of jumping to lod >= 2 over baseLod = 0 at 8..12 m)
+  // so readers at baseLod always reach them via the +-1 LOD fallback; CWBVH-8 hits use exact create=1 (wideBirth=false).
+  let wideLod = select(min(baseLod + 1u, 4u), max(baseLod, 2u), revertEnergy);
+  let lod = select(baseLod, wideLod, wideBirth);
   let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
   let axis = gi_surface_cache_axis(n);
   let baseCell = vec3i(floor(p / s));
@@ -1038,40 +1045,65 @@ fn gi_surface_cache_find_ready_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
  * queryMask: GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT for screen consumers, QUERIED_BIT only for
  * internal cache-to-cache bounce rays. */
 /**
- * Card H/M5 V3 closed-cavity energy-conserving hemispherical bounce albedo:
- * Integrates (1 - F_d)*albedo + F_spec over the cosine-weighted hemisphere using
- * 2 * int_0^1 (1 - mu)^5 mu dmu = 1/21.
- * - White dielectric (albedo=1, f0=0.04): 1*(1 - fdBar) + fdBar == 1.000 identically (zero gain).
- * - White metal      (albedo=0, f0=1.00): 0 + 1.000 == 1.000 identically (fixes 100% metallic drop).
+ * M3 OpenPBR 1.1 hemispherical directional albedo integral E_dir(r, F0) = 2 * int_0^1 E_ms(v, r, F0) v dv.
+ * Single branchless helper computing all 3 albedos in one pass (zero CFG branching inside unrolled 2x2 lookups,
+ * exact quadratic in F0 with < 1.4e-15 residual, <= 0.0023 max error vs openpbr_dielectric_diffuse_trans,
+ * exact 1.000000 white furnace for all dielectrics & metals).
  */
-fn gi_surface_cache_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3f {
-  let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
-  let meanSchlick = gloss * (1.0 / 21.0);
-  let diffF0 = min(material.f0, vec3f(0.04));
-  let fdBar = diffF0 + (vec3f(1.0) - diffF0) * meanSchlick;
-  let fBar = material.f0 + (vec3f(1.0) - material.f0) * meanSchlick;
-  return min(material.albedo * (vec3f(1.0) - fdBar) + fBar, vec3f(1.0));
+struct GiSurfaceCacheAlbedos {
+  diffDirect: vec3f,
+  bounce: vec3f,
+  directBounce: vec3f,
 }
 
-/** Directional-light (sun/local) diffuse-hemisphere bounce albedo: prevents smooth conductors
- * (r << 1, e.g. mirror/metallic ramps) from scattering collimated direct sunlight isotropically
- * as if they were Lambertian diffusers, while preserving full energy on rough metals (r -> 1)
- * and exact 1.000 white-furnace indirect bounce via gi_surface_cache_bounce_albedo. */
-fn gi_surface_cache_direct_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3f {
-  let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
+fn gi_surface_cache_eval_albedos(material: GiSurfaceCacheMaterialValue) -> GiSurfaceCacheAlbedos {
+  let revertEnergy = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  let r = clamp(material.roughness, 0.0, 1.0);
+  let r2 = r * r;
+  let r4 = r2 * r2;
+  let a0Raw = max(0.0, 0.047619 + r * (0.041513 + r * (-0.434209 + r * (0.581895 - 0.234229 * r))));
+  let a1 = 0.952381 + r * (-0.125500 + r * (1.330467 + r * (-3.919316 + 2.194618 * r)));
+  let a2 = 1.0 - a0Raw - a1;
+  let f0Max = max(material.f0.r, max(material.f0.g, material.f0.b));
+  // Gate a0 off when specular is disabled (f0 == 0, pure Lambertian) so specular_factor=0 walls stay exact.
+  let a0 = select(0.0, a0Raw, f0Max > 1.0e-5);
+  let diffF0 = mix(material.f0, min(material.f0, vec3f(0.04)), smoothstep(0.08, 0.12, f0Max));
+  let eDiffNew = clamp(vec3f(a0) + diffF0 * (vec3f(a1) + diffF0 * a2), vec3f(0.0), vec3f(1.0));
+  let eSpecNew = clamp(vec3f(a0) + material.f0 * (vec3f(a1) + material.f0 * a2), vec3f(0.0), vec3f(1.0));
+  let gloss = (1.0 - r) * (1.0 - r);
   let meanSchlick = gloss * (1.0 / 21.0);
-  let diffF0 = min(material.f0, vec3f(0.04));
-  let fdBar = diffF0 + (vec3f(1.0) - diffF0) * meanSchlick;
-  let fBar = material.f0 + (vec3f(1.0) - material.f0) * meanSchlick;
-  let r2 = material.roughness * material.roughness;
-  return min(material.albedo * (vec3f(1.0) - fdBar) + fBar * (r2 * r2), vec3f(1.0));
+  let oldDiffF0 = min(material.f0, vec3f(0.04));
+  let eDiffOld = oldDiffF0 + (vec3f(1.0) - oldDiffF0) * meanSchlick;
+  let eSpecOld = material.f0 + (vec3f(1.0) - material.f0) * meanSchlick;
+  let eDiff = select(eDiffNew, eDiffOld, revertEnergy);
+  let eSpec = select(eSpecNew, eSpecOld, revertEnergy);
+  let diffPart = material.albedo * (vec3f(1.0) - eDiff);
+  // Rough matte surfaces (r >= 0.75) have quasi-isotropic hemispherical GGX specular reflection; r^4 discarded
+  // 28..40% of their multi-scattering specular bounce at r = 0.88..0.92. Smoothstep(0.35, 0.75, r) keeps glossy
+  // mirrors (r <= 0.35) strictly out of diffuse directBounce while conserving 100% on rough matte walls.
+  let roughIso = select(smoothstep(0.35, 0.75, r), r4, revertEnergy);
+  return GiSurfaceCacheAlbedos(
+    min(diffPart, vec3f(1.0)),
+    min(diffPart + eSpec, vec3f(1.0)),
+    min(diffPart + eSpec * roughIso, vec3f(1.0))
+  );
+}
+
+fn gi_surface_cache_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3f {
+  return gi_surface_cache_eval_albedos(material).bounce;
+}
+
+fn gi_surface_cache_direct_bounce_albedo(material: GiSurfaceCacheMaterialValue) -> vec3f {
+  return gi_surface_cache_eval_albedos(material).directBounce;
 }
 
 fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> GiWorldRadianceResult {
   var result: GiWorldRadianceResult;
+  let createMode = create & 3u;
+  let noCoarseFallback = (create & 4u) != 0u;
   var located: GiSurfaceCacheSlot;
-  if create != 0u {
-    located = gi_surface_cache_lookup_or_create(p, n, create == 2u);
+  if createMode != 0u {
+    located = gi_surface_cache_lookup_or_create(p, n, createMode == 2u);
   } else {
     located = gi_surface_cache_lookup_existing(p, n);
   }
@@ -1125,14 +1157,31 @@ fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> Gi
       }
     }
   }
-  if readySlot < 0 && !isVoid {
-    // Camera moved across an LOD boundary: allow +-1 adjacent LOD fallback only (never +2 coarser
-    // 0.50 m cells, which straddle 0.22 m thin walls and bleed exterior sunlight into dark rooms).
-    if baseLod < 4u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
+  let revertEnergyCore = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  if readySlot < 0 && (!isVoid || !revertEnergyCore) {
+    // Camera moved across an LOD boundary or transient VOID seam: allow +-1 adjacent LOD fallback.
+    // M3: require strict coplanar normal (>= 0.85) and plane distance (<= 0.08 m) on all LOD fallbacks,
+    // and disallow coarser baseLod+1 fallback on thin-wall-adjacent CWBVH-8 hits (noCoarseFallback).
+    var candSlot = -1;
+    if baseLod < 4u && (!noCoarseFallback || revertEnergyCore) {
+      candSlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
     }
-    if readySlot < 0 && baseLod > 0u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
+    if candSlot < 0 && baseLod > 0u {
+      candSlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
+    }
+    if candSlot >= 0 {
+      if !revertEnergyCore || isVoid {
+        let vg = gi_surface_cache_read_geometry(u32(candSlot));
+        let vnLen = dot(n, n);
+        let vnNorm = select(vg.normal, n * inverseSqrt(vnLen), vnLen > 0.5);
+        let maxPlaneLod = select(0.08, 0.12, revertEnergyCore);
+        let minDotLod = select(0.85, 0.80, revertEnergyCore);
+        if dot(vg.normal, vnNorm) >= minDotLod && abs(dot(vg.position - p, vg.normal)) <= maxPlaneLod {
+          readySlot = candSlot;
+        }
+      } else {
+        readySlot = candSlot;
+      }
     }
     if readySlot >= 0 && (queryMask & GI_SURFACE_CACHE_DIRECT_BIT) != 0u {
       atomicOr(&gi_surface_cache_life[u32(readySlot)], GI_SURFACE_CACHE_DIRECT_BIT);
@@ -1149,11 +1198,10 @@ fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> Gi
   let localIrr = gi_surface_cache_read_local(slot);
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-  let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-  let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+  let albedos = gi_surface_cache_eval_albedos(material);
   result.Lo = material.emission +
-    (directBounceAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
-    (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
+    (albedos.directBounce / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
+    (albedos.bounce / GI_SURFACE_CACHE_PI) * indirect.xyz;
   result.ready = true;
   return result;
 }
@@ -1267,11 +1315,10 @@ fn gi_world_radiance_bilinear_ex(p: vec3f, n: vec3f, create: u32) -> GiWorldRadi
       let localIrr = gi_surface_cache_read_local(u32(slot));
       let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[u32(slot)]);
       let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-      let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-      let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+      let albedos = gi_surface_cache_eval_albedos(material);
       let lo = material.emission +
-        (directBounceAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
-        (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
+        (albedos.directBounce / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
+        (albedos.bounce / GI_SURFACE_CACHE_PI) * indirect.xyz;
       acc += max(lo, vec3f(0.0)) * bw;
       wSum += bw;
     }
@@ -1302,10 +1349,12 @@ fn gi_world_radiance_probe_ex(
   create: u32
 ) -> GiWorldRadianceResult {
   var result: GiWorldRadianceResult;
+  let createMode = create & 3u;
+  let noCoarseFallback = (create & 4u) != 0u;
   let queryMask = GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT;
   var located: GiSurfaceCacheSlot;
-  if create != 0u {
-    located = gi_surface_cache_lookup_or_create(p, n, create == 2u);
+  if createMode != 0u {
+    located = gi_surface_cache_lookup_or_create(p, n, createMode == 2u);
   } else {
     located = gi_surface_cache_lookup_existing(p, n);
   }
@@ -1356,12 +1405,28 @@ fn gi_world_radiance_probe_ex(
       }
     }
   }
-  if readySlot < 0 && !isVoid {
-    if baseLod < 4u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
+  let revertEnergyProbe = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  if readySlot < 0 && (!isVoid || !revertEnergyProbe) {
+    var candSlot = -1;
+    if baseLod < 4u && (!noCoarseFallback || revertEnergyProbe) {
+      candSlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
     }
-    if readySlot < 0 && baseLod > 0u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
+    if candSlot < 0 && baseLod > 0u {
+      candSlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
+    }
+    if candSlot >= 0 {
+      if !revertEnergyProbe || isVoid {
+        let vg = gi_surface_cache_read_geometry(u32(candSlot));
+        let vnLen = dot(n, n);
+        let vnNorm = select(vg.normal, n * inverseSqrt(vnLen), vnLen > 0.5);
+        let maxPlaneLod = select(0.08, 0.12, revertEnergyProbe);
+        let minDotLod = select(0.85, 0.80, revertEnergyProbe);
+        if dot(vg.normal, vnNorm) >= minDotLod && abs(dot(vg.position - p, vg.normal)) <= maxPlaneLod {
+          readySlot = candSlot;
+        }
+      } else {
+        readySlot = candSlot;
+      }
     }
     if readySlot >= 0 {
       atomicOr(&gi_surface_cache_life[u32(readySlot)], GI_SURFACE_CACHE_DIRECT_BIT);
@@ -1381,32 +1446,32 @@ fn gi_world_radiance_probe_ex(
   let nNorm = select(geometry.normal, n * inverseSqrt(nLen2), nLen2 > 0.5);
   let evalN = select(geometry.normal, nNorm, dot(nNorm, geometry.normal) > 0.35);
   let ndotl = max(dot(evalN, gi_surface_cache_world.sunDirection.xyz), 0.0);
-  let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
-  let diffF0 = min(material.f0, vec3f(0.04));
-  let fdBar = diffF0 + (vec3f(1.0) - diffF0) * (gloss * (1.0 / 21.0));
-  let diffDirectAlbedo = min(material.albedo * (vec3f(1.0) - fdBar), vec3f(1.0));
-  let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-  let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
-  let sunSpec = gi_surface_cache_eval_slot_sun_spec(slot, evalN, viewDir, coneRoughness);
+  let albedos = gi_surface_cache_eval_albedos(material);
+  let useSunSpec = coneRoughness > 0.0 && (revertEnergyProbe || material.roughness < 0.75);
+  let sunAlb = select(albedos.directBounce, albedos.diffDirect, useSunSpec);
+  var sunSpec = vec3f(0.0);
+  if useSunSpec {
+    sunSpec = gi_surface_cache_eval_slot_sun_spec(slot, evalN, viewDir, coneRoughness);
+  }
   result.Lo = max(
     material.emission +
-      (diffDirectAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+      (sunAlb / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
       sunSpec +
-      (directBounceAlbedo / GI_SURFACE_CACHE_PI) * localIrr.xyz +
-      (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz,
+      (albedos.directBounce / GI_SURFACE_CACHE_PI) * localIrr.xyz +
+      (albedos.bounce / GI_SURFACE_CACHE_PI) * indirect.xyz,
     vec3f(0.0)
   );
   result.ready = true;
   return result;
 }
 
-fn gi_world_radiance_probe_bilinear_lookup(
+/** 2x2 coplanar bilinear lookup only (skips redundant center probe_ex when caller already missed). */
+fn gi_world_radiance_probe_bilinear_only(
   p: vec3f,
   n: vec3f,
   viewDir: vec3f,
   coneRoughness: f32
 ) -> GiWorldRadianceResult {
-  let center = gi_world_radiance_probe_ex(p, n, viewDir, coneRoughness, 0u);
   let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
@@ -1424,6 +1489,7 @@ fn gi_world_radiance_probe_bilinear_lookup(
   let fv = vF - f32(v0);
   let nLen2 = dot(n, n);
   let nNorm = select(n, n * inverseSqrt(nLen2), nLen2 > 0.5);
+  let useSunSpec = coneRoughness > 0.0;
 
   var acc = vec3f(0.0);
   var wSum = 0.0;
@@ -1449,18 +1515,18 @@ fn gi_world_radiance_probe_bilinear_lookup(
       let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]);
       let evalN = select(geometry.normal, nNorm, nLen2 > 0.5 && dot(nNorm, geometry.normal) > 0.35);
       let ndotl = max(dot(evalN, gi_surface_cache_world.sunDirection.xyz), 0.0);
-      let gloss = (1.0 - material.roughness) * (1.0 - material.roughness);
-      let diffF0 = min(material.f0, vec3f(0.04));
-      let fdBar = diffF0 + (vec3f(1.0) - diffF0) * (gloss * (1.0 / 21.0));
-      let diffDirectAlbedo = min(material.albedo * (vec3f(1.0) - fdBar), vec3f(1.0));
-      let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-      let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
-      let sunSpec = gi_surface_cache_eval_slot_sun_spec(uSlot, evalN, viewDir, coneRoughness);
+      let albedos = gi_surface_cache_eval_albedos(material);
+      let useSunSpecCell = useSunSpec && ((bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u || material.roughness < 0.75);
+      let sunAlb = select(albedos.directBounce, albedos.diffDirect, useSunSpecCell);
+      var sunSpec = vec3f(0.0);
+      if useSunSpecCell {
+        sunSpec = gi_surface_cache_eval_slot_sun_spec(uSlot, evalN, viewDir, coneRoughness);
+      }
       let lo = material.emission +
-        (diffDirectAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+        (sunAlb / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
         sunSpec +
-        (directBounceAlbedo / GI_SURFACE_CACHE_PI) * localIrr.xyz +
-        (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
+        (albedos.directBounce / GI_SURFACE_CACHE_PI) * localIrr.xyz +
+        (albedos.bounce / GI_SURFACE_CACHE_PI) * indirect.xyz;
       acc += max(lo, vec3f(0.0)) * bw;
       wSum += bw;
     }
@@ -1468,7 +1534,20 @@ fn gi_world_radiance_probe_bilinear_lookup(
   if wSum > 1e-4 {
     return GiWorldRadianceResult(acc / wSum, true);
   }
-  return center;
+  return GiWorldRadianceResult(vec3f(0.0), false);
+}
+
+fn gi_world_radiance_probe_bilinear_lookup(
+  p: vec3f,
+  n: vec3f,
+  viewDir: vec3f,
+  coneRoughness: f32
+) -> GiWorldRadianceResult {
+  let bil = gi_world_radiance_probe_bilinear_only(p, n, viewDir, coneRoughness);
+  if bil.ready {
+    return bil;
+  }
+  return gi_world_radiance_probe_ex(p, n, viewDir, coneRoughness, 0u);
 }
 
 /** Directional sun specular lookup for GI screen-probe PrevLitHistory hits
@@ -1580,11 +1659,10 @@ fn gi_surface_cache_eval_slot_radiance(slot: u32, normal: vec3f) -> vec3f {
   let localIrr = gi_surface_cache_read_local(slot);
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-  let bounceAlbedo = gi_surface_cache_bounce_albedo(material);
-  let directBounceAlbedo = gi_surface_cache_direct_bounce_albedo(material);
+  let albedos = gi_surface_cache_eval_albedos(material);
   let lo = material.emission +
-    (directBounceAlbedo / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
-    (bounceAlbedo / GI_SURFACE_CACHE_PI) * indirect.xyz;
+    (albedos.directBounce / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz) +
+    (albedos.bounce / GI_SURFACE_CACHE_PI) * indirect.xyz;
   return max(lo, vec3f(0.0));
 }
 
@@ -1766,10 +1844,21 @@ fn gi_world_radiance_lod_smooth(
           let loc = gi_surface_cache_read_local(uSlot);
           let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]);
           let ndotl = max(dot(geom.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-          let albOverPi = gi_surface_cache_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
-          let dirAlbOverPi = gi_surface_cache_direct_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
+          let matAlb = gi_surface_cache_eval_albedos(mat);
+          let albOverPi = matAlb.bounce * (1.0 / GI_SURFACE_CACHE_PI);
+          let dirAlbOverPi = matAlb.directBounce * (1.0 / GI_SURFACE_CACHE_PI);
+          let revertEnergySmooth = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+          // M3: when explicit GGX sunSpec is active (coneRoughness > 0), use diffuse albedo for sun so
+          // directBounce's eSpec*r^4 is not double-counted with gi_surface_cache_eval_slot_sun_spec.
+          let sunAlbOverPi = select(
+            select(dirAlbOverPi, matAlb.diffDirect * (1.0 / GI_SURFACE_CACHE_PI), coneRoughness > 0.0),
+            dirAlbOverPi,
+            revertEnergySmooth
+          );
           let dirLo = max(
-            mat.emission + dirAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
+            mat.emission +
+              sunAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+              dirAlbOverPi * loc.xyz +
               gi_surface_cache_eval_slot_sun_spec(uSlot, geom.normal, viewDir, coneRoughness),
             vec3f(0.0)
           );
@@ -1816,10 +1905,19 @@ fn gi_world_radiance_lod_smooth(
           let loc = gi_surface_cache_read_local(uAlt);
           let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uAlt]);
           let ndotl = max(dot(geom.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
-          let albOverPi = gi_surface_cache_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
-          let dirAlbOverPi = gi_surface_cache_direct_bounce_albedo(mat) * (1.0 / GI_SURFACE_CACHE_PI);
+          let matAlb = gi_surface_cache_eval_albedos(mat);
+          let albOverPi = matAlb.bounce * (1.0 / GI_SURFACE_CACHE_PI);
+          let dirAlbOverPi = matAlb.directBounce * (1.0 / GI_SURFACE_CACHE_PI);
+          let revertEnergyAlt = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+          let sunAlbOverPi = select(
+            select(dirAlbOverPi, matAlb.diffDirect * (1.0 / GI_SURFACE_CACHE_PI), coneRoughness > 0.0),
+            dirAlbOverPi,
+            revertEnergyAlt
+          );
           let dirLo = max(
-            mat.emission + dirAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + loc.xyz) +
+            mat.emission +
+              sunAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+              dirAlbOverPi * loc.xyz +
               gi_surface_cache_eval_slot_sun_spec(uAlt, geom.normal, viewDir, coneRoughness),
             vec3f(0.0)
           );
@@ -2492,6 +2590,7 @@ fn gi_surface_cache_eval_sh2_clamped_cosine(
 
 fn gi_surface_cache_apply_sh2_feedback(
   slot: u32,
+  probeN: vec3f,
   sh01R: vec4f,
   sh01G: vec4f,
   sh01B: vec4f,
@@ -2511,17 +2610,31 @@ fn gi_surface_cache_apply_sh2_feedback(
     return;
   }
   let cellGeom = gi_surface_cache_read_geometry(slot);
-  let eSh2 = gi_surface_cache_eval_sh2_clamped_cosine(
-    cellGeom.normal,
-    sh01R,
-    sh01G,
-    sh01B,
-    sh2R,
-    sh2G,
-    sh2B,
-    sh2C,
-    normScale
-  );
+  let revertEnergyFb = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  var eSh2: vec3f;
+  if !revertEnergyFb {
+    // M3 exact hemispherical cosine feedback with dipole carrier shift (gn - probeN):
+    // Flat wall (gn == probeN): exact integral L*(w.n) dw (eliminates +6.25% SH-L2 directional overshoot).
+    // Curved sphere white furnace (L = 1): sh01.x = 2*pi, sh01.yzw = pi*probeN -> exact pi*dot(gn, gn) = 1.0000*pi.
+    let gn = cellGeom.normal;
+    let dn = gn - probeN;
+    let mr = sh01R.yzw + (0.5 * sh01R.x) * dn;
+    let mg = sh01G.yzw + (0.5 * sh01G.x) * dn;
+    let mb = sh01B.yzw + (0.5 * sh01B.x) * dn;
+    eSh2 = max(vec3f(dot(mr, gn), dot(mg, gn), dot(mb, gn)) * normScale, vec3f(0.0));
+  } else {
+    eSh2 = gi_surface_cache_eval_sh2_clamped_cosine(
+      cellGeom.normal,
+      sh01R,
+      sh01G,
+      sh01B,
+      sh2R,
+      sh2G,
+      sh2B,
+      sh2C,
+      normScale
+    );
+  }
   let ind = gi_surface_cache_read_indirect(slot);
   if ind.w < 1.0 {
     gi_surface_cache_write_indirect(slot, eSh2, 1.0);
@@ -2585,7 +2698,7 @@ export const GI_SURFACE_CACHE_VSM_BINDINGS = Object.freeze({ constants: 15, desc
  * resident pages keep the SDF shadow ray. Before this the cache saw 0.59-0.77 sun visibility on cells the screen VSM
  * lit at 0.95-0.97 (lighting-parity hall / atrium), cutting their bounce energy.
  */
-function giSurfaceCacheSunVsmWgsl(): string {
+export function giSurfaceCacheSunVsmWgsl(): string {
   const b = GI_SURFACE_CACHE_VSM_BINDINGS;
   return /* wgsl */ `
 struct GpuPrimitiveTypeTable {
@@ -2669,24 +2782,20 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
     let prevQueriedDirtyDebt = atomicLoad(&gi_surface_cache_counters[19]);
     let dirtyDrainActive = hasDirtyBoxes || prevQueriedDirtyDebt > 0u;
     let prevT1Demand = atomicLoad(&gi_surface_cache_counters[2]) + atomicLoad(&gi_surface_cache_counters[15]);
-    // Card F: during active dirty-debt drain (f0 + frames while dirty cells remain), keep Tier-0
-    // compact (25% of budget = 2,048, overflowing seamlessly into Tier-1) and grant almost all
-    // remaining slots to Tier-1 so 0 slots are ever stranded in Tier-0 when prevLit hid screen-space
-    // dirty cells behind !direct / !queried during steady state.
-    let t0MaxCap = select(updateBudget / 4u, updateBudget / 2u, dirtyDrainActive || prevDirtyDebt > 0u);
-    let burstT0Cap = select(
-      clamp(
-        max(prevBirthQueued + prevT0Overflow + 256u, updateBudget / 4u),
-        updateBudget / 4u,
-        updateBudget / 2u
-      ),
-      updateBudget / 4u,
-      hasDirtyBoxes
+    // Card F + M3: fair debt aging + demand-sized Tier-0/1 caps so waiting hadDebt cells drain first
+    // (100% round-robin sweep of all dirty Bay cells in <= 3 frames with 0 permanent starvation) while
+    // frame 0 of discrete switches (prevDirtyDebt == 0) still prioritizes direct/wasDirect cells first.
+    let t0MaxCap = select(updateBudget / 4u, updateBudget - min(updateBudget, 512u), dirtyDrainActive || prevDirtyDebt > 0u);
+    let t0DemandTarget = select(prevBirthQueued + prevT0Demand + 256u, prevBirthQueued + prevDirtyDebt + 256u, prevDirtyDebt > 0u);
+    let burstT0Cap = clamp(
+      t0DemandTarget,
+      min(t0MaxCap, updateBudget / 16u),
+      t0MaxCap
     );
     let dynT0Cap = select(
       min(prevBirthQueued + prevT0Overflow + 64u, t0MaxCap),
       burstT0Cap,
-      sunChanged || dirtyDrainActive
+      sunChanged || dirtyDrainActive || prevDirtyDebt > 0u
     );
     let finalT0Cap = select(updateBudget / 8u, dynT0Cap, queueFix);
     atomicStore(&gi_surface_cache_counters[16], finalT0Cap);
@@ -2695,11 +2804,14 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
     // so unused tier-1 slots are never stranded as SENTINELs and flow directly to 2nd-hop tier-2 bounce cells.
     let remCap = updateBudget - finalT0Cap;
     let steadyT1Cap = clamp(prevT1Demand + 128u, min(remCap, updateBudget / 8u), (remCap * 3u) / 4u);
-    // When queried dirty debt is active, reserve almost all remaining budget for Tier-1 queried cells
-    // (leaving 256 for Tier-2); once queried dirty debt finishes (prevQueriedDirtyDebt == 0 && prevDirtyDebt > 0),
-    // split remaining budget with Tier-2 so background unqueried dirty cells also drain rapidly.
-    let t2Reserve = select(min(remCap, 256u), remCap / 2u, !dirtyDrainActive && prevDirtyDebt > 0u);
-    let dynT1Cap = select(steadyT1Cap, max(remCap - t2Reserve, steadyT1Cap), dirtyDrainActive || prevDirtyDebt > 0u);
+    // During dirty-debt drain, leave remaining budget available for Tier-1/2 so 0 slots strand as SENTINELs.
+    let t2Floor = select(min(remCap, 256u), remCap / 2u, !dirtyDrainActive && prevDirtyDebt > 0u);
+    let maxDirtyT1 = select(0u, remCap - t2Floor, remCap > t2Floor);
+    let dynT1Cap = select(
+      steadyT1Cap,
+      clamp(prevT1Demand + 256u, min(maxDirtyT1, updateBudget / 8u), maxDirtyT1),
+      dirtyDrainActive || prevDirtyDebt > 0u
+    );
     atomicStore(&gi_surface_cache_counters[17], select(remCap - (updateBudget / 8u), dynT1Cap, queueFix));
     atomicStore(&gi_surface_cache_counters[13], atomicLoad(&gi_surface_cache_counters[12]));
     atomicStore(&gi_surface_cache_counters[14], prevT1Demand);
@@ -2719,7 +2831,7 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
     atomicStore(&gi_surface_cache_counters[8], 0u);
     atomicStore(&gi_surface_cache_counters[9], 1u);
     atomicStore(&gi_surface_cache_counters[10], 1u);
-    atomicStore(&gi_surface_cache_counters[11], prevQueriedDirtyDebt);
+    atomicStore(&gi_surface_cache_counters[11], prevDirtyDebt);
     // [18] = total dirty-debt cells still awaiting birth/update selection (Card C C2).
     // [19] = active queried/direct dirty-debt cells still awaiting selection (Card F1 fast drain).
     atomicStore(&gi_surface_cache_counters[18], 0u);
@@ -2759,6 +2871,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
   let birthLimit = select(min(birthLimitRaw - 1u, GI_SURFACE_CACHE_N_BIRTH), GI_SURFACE_CACHE_N_BIRTH, birthLimitRaw == 0u);
   var forceRebirth = false;
   var dirtyTouched = false;
+  var softClampOnly = false;
   if dirtyCount > 0u {
     let cellPos = gi_surface_cache_read_geometry(i).position;
     let page = vec3i(floor(cellPos * (1.0 / 3.5)));
@@ -2838,6 +2951,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
         let zeroLocalLights = (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS) != 0u;
         gi_surface_cache_write_local(i, select(locPrev.xyz, vec3f(0.0), zeroLocalLights), 0.0);
       }
+      softClampOnly = softClampIndirect && !clampIndirect && !forceRebirth;
       if clampIndirect {
         // Card F: deterministic dirty-page count clamp to <= 0.2 (retaining prior E_ind.xyz as start)
         // so frame-0 bounce update immediately reaches 67%..89% (T_95% <= 2 frames) with 0 black flashes.
@@ -2847,16 +2961,22 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
         }
         gi_surface_cache_reset_indirect_stats(i);
       } else if softClampIndirect {
-        // Smooth continuous local-light orbit: cap indirect history softly to 4.0 so E_ind tracks
-        // orbiting light smoothly (T_90% ~ 3-5 frames) without resetting the whole building to 1-spp noise.
+        // Smooth continuous local-light orbit: cap indirect history to 0.5 (alpha = 4/(0.5+4) = 0.89 with
+        // 4 unbiased CWBVH-8 rays/cell -> crisp multi-bounce tracking without 1-spp noise or black flashes).
         let ind = gi_surface_cache_read_indirect(i);
-        if ind.w > 4.0 {
-          gi_surface_cache_write_indirect(i, ind.xyz, 4.0);
+        if ind.w > 0.5 {
+          gi_surface_cache_write_indirect(i, ind.xyz, 0.5);
         }
       }
     }
   }
 
+  if (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS) != 0u {
+    let locZ = gi_surface_cache_read_local(i);
+    if locZ.w <= 0.0 && any(locZ.xyz > vec3f(0.0)) {
+      gi_surface_cache_write_local(i, vec3f(0.0), 0.0);
+    }
+  }
   for (var attempt = 0u; attempt < 4u; attempt++) {
     let old = atomicLoad(&gi_surface_cache_life[i]);
     let state = (old >> 16u) & 3u;
@@ -2866,13 +2986,18 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
     let queried = (old & GI_SURFACE_CACHE_QUERIED_BIT) != 0u;
     let direct = (old & GI_SURFACE_CACHE_DIRECT_BIT) != 0u;
     let hadDebt = (old & GI_SURFACE_CACHE_DIRTY_DEBT_BIT) != 0u;
-    let owesDirtyUpdate = (dirtyTouched || hadDebt) && !isVoid;
+    // Strict round-robin dirty sweep: when an earlier sweep still has waiting hadDebt cells (counters[11] > 0u),
+    // do not re-arm DIRTY_DEBT on just-updated (!hadDebt) cells for soft smooth-orbit touches until the current
+    // sweep drains to 0, preventing 1-bit ping-pong starvation across continuous 60 FPS motion.
+    let deferSmoothRearm = softClampOnly && !hadDebt && atomicLoad(&gi_surface_cache_counters[11]) > 0u;
+    let owesDirtyUpdate = ((dirtyTouched && !deferSmoothRearm) || hadDebt) && !isVoid;
     // Stationary camera (after 64 still steps, once SDF/BLAS streaming settles) holds referenceCamera LOD shells fixed:
     // retain READY/PENDING/VOID cells at life >= 2 so read-only blind-spot consumers do not suffer a step-480 eviction
     // cliff and VOID seam cells do not pulse every 48 steps via transient STATE_NEW -> baseLod+1 leaks; moving frames
     // clear CAMERA_STILL and immediately evict unqueried / VOID cells on the next step.
     let cameraStill = (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_CAMERA_STILL) != 0u;
-    let voidHold = (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_VOID_HOLD) != 0u;
+    let revertEnergyDecay = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+    let voidHold = revertEnergyDecay && (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_VOID_HOLD) != 0u;
     let holdCell = (cameraStill && (state == GI_SURFACE_CACHE_STATE_READY || state == GI_SURFACE_CACHE_STATE_PENDING)) ||
       (voidHold && isVoid);
     let minReadyLife = select(0u, 2u, holdCell);
@@ -2962,10 +3087,12 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
       // background cells starve ~4k direct + ~12k queried bounce cells!).
       let tier1Eligible = select(queried, direct || needsWarmup, queueFix) ||
         (owesDirtyUpdate && (queried || direct || wasDirect));
-      // Card F: deterministic Tier-0 priority exclusively for 1st-hop screen-visible dirty cells
-      // (direct || wasDirect, ~2k-3k cells) so 100% of screen-probe hit surfaces update on frame 0
-      // without being drowned out by 15k+ 2nd-hop bounce-queried cells (which drain in Tier 1).
-      let dirtyPriority = owesDirtyUpdate && (direct || wasDirect);
+      // Card F + M3 fair debt aging: cells already waiting in DIRTY_DEBT from a prior frame (hadDebt) take Tier-0
+      // strictly ahead of just-updated (!hadDebt) cells so continuous smooth motion sweeps 100% of dirty cells
+      // round-robin in <= 3 frames (0 permanent starvation of PrevLit-covered walls); on frame 0 of a discrete
+      // switch (counters[11] == 0u, hadDebt == false), direct/wasDirect still claims Tier-0 first (T_95% <= 2f).
+      let dirtyPriority = (hadDebt && !isVoid) ||
+        (dirtyTouched && !isVoid && (direct || wasDirect) && atomicLoad(&gi_surface_cache_counters[11]) == 0u);
       var enqueued = false;
       if isPending || staleSun || dirtyPriority {
         // Keep counters[1] exact so reset_queues can compute prevT0Overflow on sun/birth bursts (t0 is tiny in steady state).
@@ -3192,7 +3319,15 @@ fn gi_surface_cache_birth_rays_pass(@builtin(global_invocation_id) id: vec3u) {
     // Cap exact birth ray half-span to 0.55 m (1.10 m total): cleanly covers coarse 0.50 m
     // SDF uncertainty while preventing LOD 2-4 cells from punching through adjacent pillars/drapes.
     let wide = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WIDE_BIRTH_BIT) != 0u;
-    let birthHalfSpan = select(min(0.90 * s, 0.55), 0.55, wide);
+    let worldBirthFlags = bitcast<u32>(gi_surface_cache_world.sunDirection.w);
+    let revertEnergyBirth = (worldBirthFlags & 1u) != 0u;
+    let cwbvh8Birth = (worldBirthFlags & 2u) == 0u;
+    let exactSpan = select(
+      select(min(0.45 * s, 0.12), min(0.45 * s, 0.025), cwbvh8Birth),
+      min(0.90 * s, 0.55),
+      revertEnergyBirth
+    );
+    let birthHalfSpan = select(exactSpan, 0.55, wide);
     ray.originNear = vec4f(geometry.position + geometry.normal * birthHalfSpan, 0.0);
     ray.directionFar = vec4f(-geometry.normal, 2.0 * birthHalfSpan);
     // rules.x = 4u: enable 4-step per-asset SDF empty-space prefix skip before BLAS traversal
@@ -3212,9 +3347,11 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
   if cellIndex == GI_SURFACE_CACHE_SENTINEL { return; }
   let hit = gi_surface_cache_birth_hits[i];
   let wideBirth = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WIDE_BIRTH_BIT) != 0u;
-  // R4a: a wide birth ray (+-0.55 m) can start inside a 0.2–0.3 m slab or cross it; its first hit is then the
-  // slab's far side (a back face, or the sunlit exterior face). Accept only front-face hits for wide births.
-  let wideRejected = wideBirth && hit.surface.w < 0.5;
+  // R4a + M3: reject single-sided backface birth hits (hit.surface.w < 0.5) on both wide AND exact births
+  // so inside-out cells pointing into solid wall/sphere interiors can never enter READY and spawn ghost copies.
+  let revertEnergyBirthApply = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  let isDoubleSidedBirth = (hit.identity.w & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
+  let wideRejected = hit.surface.w < 0.5 && (wideBirth || (!revertEnergyBirthApply && !isDoubleSidedBirth));
   // identity.x == 1u is GI_LEAF_HIT (gi_exact_leaf.ts); anything else (0 = miss, 2 =
   // GI_LEAF_UNKNOWN, or a MASK-rejected ray GiExactTrace could not resolve) must become
   // void, never a silently-wrong albedo (design §3.2 "身份 Unknown，cell 都转为 void").
@@ -3782,12 +3919,12 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       bounceSum += rayRadiance;
     }
   }
-  if validRays == kRays {
+  let revertEnergyTrace = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+  if select(validRays > 0u, validRays == kRays, revertEnergyTrace) {
     flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
-    // Card C USGRF: strict non-renormalization of UNKNOWN rays — only commit complete unbiased kRays tuples
-    // (never divide partial sums by validRays and never blend 0.0 into cold-start cells); incomplete tuples
-    // stay queued via QUERIED_BIT below and retry on the next R2 direction.
-    bounceRadiance = bounceSum * (1.0 / f32(kRays));
+    // M3 unbiased valid-ray weighting: commit validRays > 0 averaged over validRays and weight by kValid = validRays
+    // in apply (eliminates all-or-nothing drop stall on cold-start / high-bounce scenes).
+    bounceRadiance = bounceSum * (1.0 / f32(validRays));
   }
   if validRays < kRays {
     atomicOr(&gi_surface_cache_life[cellIndex], GI_SURFACE_CACHE_QUERIED_BIT);
@@ -3820,6 +3957,13 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
  * Cuts steady-state per-cell Monte Carlo variance ~8-10x on off-screen walls/ceilings lit by small sunlit patches.
  */
 fn gi_surface_cache_diffuse_coplanar_indirect(cellIndex: u32, curIndirect: vec3f) -> vec3f {
+  // M3 thin-wall leak fix: blind coplanar E_ind heat-equation diffusion (12.5-25 cm step without
+  // visibility testing) pumps bright exterior radiance across 5 cm thin partitions into sealed alcoves.
+  // When Merged-CWBVH-8 is active, 4 exact triangle rays/update already converge cleanly without diffusion;
+  // revert.m3-gi-cwbvh8 (bit 1) restores legacy coarse-SDF coplanar diffusion.
+  if (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 2u) == 0u {
+    return curIndirect;
+  }
   let idBase = (GI_SURFACE_CACHE_CAPACITY + cellIndex) * ${GI_SURFACE_CACHE_IDENTITY_WORDS}u;
   if idBase + 3u >= arrayLength(&gi_surface_cache_geometry) {
     return curIndirect;
@@ -3885,6 +4029,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   let currentEpoch = bitcast<u32>(gi_surface_cache_world.referenceCamera.w);
 
   let explicitWindowCap = (gi_surface_cache_frame_control.pad2 >> 16u) & 0xffu;
+  let dynamicScene = (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_DYNAMIC_SCENE) != 0u;
 
   if (flags & GI_SURFACE_CACHE_SUN_VALID) != 0u {
     let sunWord = gi_surface_cache_sun[cellIndex];
@@ -3894,10 +4039,9 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       (flags & GI_SURFACE_CACHE_SUN_VSM) != 0u);
     // Flush coarse-SDF visibility recorded before fine SDF pages finished streaming (~f80) or while
     // dynamic occluders (e.g. skylight shutter / moving box) are active; purely uniform-indexed & symmetric.
-    let dynamicScene = (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_DYNAMIC_SCENE) != 0u;
     let vSunAlpha = select(
       GI_SURFACE_CACHE_V_SUN_ALPHA,
-      0.5,
+      1.0,
       (explicitWindowCap > 0u && explicitWindowCap <= 8u) || dynamicScene
     );
     let newVsun = select(mix(unpacked.x, visible, vSunAlpha), visible, storedEpoch != currentEpoch);
@@ -3940,15 +4084,21 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       var lFastNew = select(lSample, lFastPrev + (lSample - lFastPrev) * alphaFast, mFastPrevRaw > 0.0);
       var mFastNew = min(mFastPrev + kValid, mFastCap);
 
-      let sigmaMin = 0.06 * max(lSlow, max(lFastNew, 0.01));
+      let revertEnergyDual = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+      // M3: narrow-slit right-skewed bounce immunity (symmetric variance floor 0.25*L, slow variance decay 0.03
+      // so cells remember heavy-tailed slit variance across rare-hit gaps, z > 3.5 -> 0 false resets while
+      // genuine light/door steps still trigger on frame 2 with z > 4.5).
+      let sigmaMinScale = select(0.25, 0.06, revertEnergyDual);
+      let sigmaMin = sigmaMinScale * max(lSlow, max(lFastNew, 0.01));
       let varEff = max(sigmaPrev * sigmaPrev, sigmaMin * sigmaMin);
       let se = sqrt(varEff * (1.0 / max(mFastNew, 1.0) + 1.0 / max(indirect.w, 1.0)) + 1.0e-6);
       let delta = lFastNew - lSlow;
       let sampleDelta = lSample - lSlow;
       let zScore = abs(delta) / se;
+      let zThresh = select(3.5, GI_SURFACE_CACHE_DUAL_Z_THRESHOLD, revertEnergyDual);
       var hystNew = 0.0;
       var resetTriggered = false;
-      if mFastNew >= GI_SURFACE_CACHE_DUAL_FAST_CAP && indirect.w >= 6.0 && delta * sampleDelta > 0.0 && zScore > GI_SURFACE_CACHE_DUAL_Z_THRESHOLD {
+      if mFastNew >= GI_SURFACE_CACHE_DUAL_FAST_CAP && indirect.w >= 6.0 && delta * sampleDelta > 0.0 && zScore > zThresh {
         let signDir = select(-1.0, 1.0, delta > 0.0);
         if hystPrev * signDir >= 0.5 {
           history = min(history, GI_SURFACE_CACHE_DUAL_RESET_COUNT);
@@ -3961,7 +4111,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       let alpha = kValid / max(history + kValid, 1.0);
       var newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
       let newCount = min(history + kValid, maxCount);
-      if !resetTriggered && !clampedDirty && newCount >= 4.0 {
+      if !resetTriggered && !clampedDirty && indirect.w > 0.6 && newCount >= 4.0 {
         newIndirect = gi_surface_cache_diffuse_coplanar_indirect(cellIndex, newIndirect);
       }
       gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
@@ -3970,8 +4120,8 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       let varSample = diff * diff * kValid;
       let varPrev = sigmaPrev * sigmaPrev;
       let updates = max(newCount / max(kValid, 1.0), 1.0);
-      let varAlpha = select(1.0 / updates, 0.125, newCount >= 8.0);
-      let sigmaFloor = 0.06 * max(lSample, 0.01);
+      let varAlpha = select(1.0 / updates, select(0.03, 0.125, revertEnergyDual), newCount >= 8.0);
+      let sigmaFloor = sigmaMinScale * max(lSample, 0.01);
       let varBlended = mix(varPrev, varSample, varAlpha);
       // Cap 1-frame variance growth during an unconfirmed breach (hystNew != 0) to 1.5x so a real step
       // cannot blind Frame-2 confirmation, while still letting heavy-tailed emissive cells learn true variance.
@@ -3990,7 +4140,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       let alpha = kValid / max(history + kValid, 1.0);
       var newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
       let newCount = min(history + kValid, maxCount);
-      if !clampedDirty && newCount >= 4.0 {
+      if !clampedDirty && indirect.w > 0.6 && newCount >= 4.0 {
         newIndirect = gi_surface_cache_diffuse_coplanar_indirect(cellIndex, newIndirect);
       }
       gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
@@ -3999,9 +4149,10 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
 
   if (flags & GI_SURFACE_CACHE_LOCAL_VALID) != 0u {
     let localPrev = gi_surface_cache_read_local(cellIndex);
-    // E_loc draws 1 RIS sample/update (vs 4 bounce rays for E_ind): without the same step-indexed convergence window,
-    // doorway cells born during f1..80 (coarse SDF occluding the corridor) stayed at count = 32 (alpha = 1/32, tau ~250 f).
-    let maxLocalCount = select(GI_SURFACE_CACHE_N_MAX, clamp(f32(explicitWindowCap) * 0.5, 4.0, GI_SURFACE_CACHE_N_MAX), explicitWindowCap > 0u);
+    // E_loc draws 1 RIS sample/update: during continuous dynamic motion (explicitWindowCap <= 2, 2.4f room sweep),
+    // cap local history to 2.0 (alpha=0.50/sweep -> 4.8f lag instead of 19.3f) so orbiting lights track smoothly.
+    let localFloor = select(4.0, 2.0, dynamicScene && explicitWindowCap > 0u && explicitWindowCap <= 2u);
+    let maxLocalCount = select(GI_SURFACE_CACHE_N_MAX, clamp(f32(explicitWindowCap) * 0.5, localFloor, GI_SURFACE_CACHE_N_MAX), explicitWindowCap > 0u);
     let localHist = min(localPrev.w, max(maxLocalCount - 1.0, 0.0));
     let newCount = min(localHist + 1.0, maxLocalCount);
     let newLocal = localPrev.xyz + (stagingLocal.xyz - localPrev.xyz) / newCount;
@@ -4011,8 +4162,9 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
   let state = (lifeWord >> 16u) & 3u;
   if state == GI_SURFACE_CACHE_STATE_PENDING {
-    // First successful update: promote to READY immediately (avoiding PENDING bootstrap cascade
-    // in indirect-only rooms); queried 0-bounce cells retain Tier-0 priority via zeroBounceCold.
+    // Promote every freshly-born static cell immediately to READY (zero-radiance passive cells converge
+    // monotonically upward from 0 without creating 16-frame PENDING holes that bias narrow-slit alcoves
+    // toward 100%-ready sky rays under validRays > 0u survivorship).
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_READY, true);
   }
 }
@@ -4132,8 +4284,9 @@ fn gi_surface_cache_step_burst_bounce_trace(@builtin(global_invocation_id) id: v
         bounceSum += gi_environment(origin, bounceDirection);
       }
     }
-    if validRays == 2u {
-      let sampleIrr = clamp(bounceSum * (0.5 * GI_SURFACE_CACHE_PI), vec3f(0.0), vec3f(65000.0));
+    let revertEnergyBurst = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
+    if select(validRays > 0u, validRays == 2u, revertEnergyBurst) {
+      let sampleIrr = clamp(bounceSum * (GI_SURFACE_CACHE_PI / f32(validRays)), vec3f(0.0), vec3f(65000.0));
       let base = cellIndex * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
       gi_surface_cache_indirect[base + 2u] = pack2x16float(sampleIrr.xy);
       gi_surface_cache_indirect[base + 3u] = pack2x16float(vec2f(sampleIrr.z, 100.0));
@@ -4205,9 +4358,10 @@ fn gi_surface_cache_reset_local(@builtin(global_invocation_id) id: vec3u) {
   let localPrev = gi_surface_cache_read_local(i);
   gi_surface_cache_write_local(i, localPrev.xyz, 0.0);
   let indirect = gi_surface_cache_read_indirect(i);
-  if indirect.w > 0.5 {
-    gi_surface_cache_write_indirect(i, indirect.xyz, 0.5);
+  if indirect.w > ${GI_SURFACE_CACHE_DUAL_RESET_COUNT} {
+    gi_surface_cache_write_indirect(i, indirect.xyz, ${GI_SURFACE_CACHE_DUAL_RESET_COUNT});
   }
   gi_surface_cache_reset_indirect_stats(i);
+  atomicOr(&gi_surface_cache_life[i], GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
 }
 `;

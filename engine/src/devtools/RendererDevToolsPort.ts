@@ -152,12 +152,7 @@ export class RendererDevToolsPort {
       return false;
     }
     const row = this.renderer.devtools.frameOverviews(1)[0];
-    return (
-      row?.topologyId !== null &&
-      row?.topologyId !== undefined &&
-      (this.renderer.devtools.topology(row.topologyId)?.passes.some((pass) => pass.owner === "contactAo") ??
-        false)
-    );
+    return row?.topologyId !== null && row?.topologyId !== undefined;
   }
   private request(request: RendererControlRequest): ControlReceipt {
     const runtime = this.renderer.devtools;

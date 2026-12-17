@@ -2525,6 +2525,7 @@ struct GiCwbvh8ShadowOptics {
 struct GiCwbvh8RefractHit {
   hit: bool,
   escaped: bool,
+  frontFacing: bool,
   hitT: f32,
   ordinal: u32,
   matSlot: u32,
@@ -2609,7 +2610,7 @@ fn rfr_intersect_tri(v0: vec3f, e1: vec3f, e2: vec3f, ro: vec3f, rd: vec3f, tMin
  * - \`filterOrdinal\`: \`0xffffffffu\` = any instance; otherwise restrict strictly to that instance (dual-interface exit!).
  * - \`requireRefractive\`: when true, require \`shi_optics[matSlot].optMeta.w > 0\` (\`transmission > 0\`).
  */
-fn rfr_trace_closest_hit(
+fn rfr_trace_ray(
   rayOrigin: vec3f,
   rayDir: vec3f,
   tMinIn: f32,
@@ -2617,11 +2618,14 @@ fn rfr_trace_closest_hit(
   rayMask: u32,
   filterOrdinal: u32,
   requireRefractive: bool,
+  anyHit: bool,
+  requireCastsShadow: bool,
   lid: u32
 ) -> GiCwbvh8RefractHit {
   var result: GiCwbvh8RefractHit;
   result.hit = false;
   result.escaped = false;
+  result.frontFacing = false;
   result.hitT = tMaxIn;
   result.ordinal = 0xffffffffu;
   result.matSlot = 0u;
@@ -2725,7 +2729,8 @@ fn rfr_trace_closest_hit(
           if (requireRefractive) {
             okRefr = matSlot < arrayLength(&shi_optics) && bitcast<f32>(shi_optics[matSlot].optMeta.w) > 0.01;
           }
-          if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && (rayMask & instClassMask) != 0u && okRefr) {
+          let okShadow = !requireCastsShadow || (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u;
+          if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && okShadow && (rayMask & instClassMask) != 0u && okRefr) {
             let worldBox = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[tlasNode].low, shi_top[tlasNode].high, vec2f(tMin, bestT));
             if (worldBox.x <= worldBox.y) {
               let rootNode = shi_instance_cwbvh[ordinal].x;
@@ -2820,11 +2825,14 @@ fn rfr_trace_closest_hit(
               continue;
             }
           }
+          result.hit = true;
+          result.hitT = triHit.x;
+          if (anyHit) {
+            return result;
+          }
           bestT = triHit.x;
           bBounds.y = min(bBounds.y, bestT);
           bestLocalN = cross(e1, e2);
-          result.hit = true;
-          result.hitT = triHit.x;
           result.ordinal = curOrdinal;
           result.matSlot = curMatSlot;
           result.origTriIdx = origTri;
@@ -2950,16 +2958,35 @@ fn rfr_trace_closest_hit(
 
   result.escaped = !result.hit && !truncated;
   if (result.hit) {
-    // Transform local face normal to world space via (worldToObject_3x3)^T!
+    // Transform local face normal to world space via (worldToObject_3x3)^T, honoring MirrorHandedness!
     let ord = result.ordinal;
+    let ordFlags = shi_instances[ord].flags;
     let m0 = vec3f(shi_transforms[ord].worldToObject[0], shi_transforms[ord].worldToObject[1], shi_transforms[ord].worldToObject[2]);
     let m1 = vec3f(shi_transforms[ord].worldToObject[4], shi_transforms[ord].worldToObject[5], shi_transforms[ord].worldToObject[6]);
     let m2 = vec3f(shi_transforms[ord].worldToObject[8], shi_transforms[ord].worldToObject[9], shi_transforms[ord].worldToObject[10]);
-    let wn = vec3f(dot(m0, bestLocalN), dot(m1, bestLocalN), dot(m2, bestLocalN));
+    var wn = vec3f(dot(m0, bestLocalN), dot(m1, bestLocalN), dot(m2, bestLocalN));
+    if ((ordFlags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
+      wn = -wn;
+    }
     let wLen2 = dot(wn, wn);
     result.worldNormal = select(vec3f(0.0, 1.0, 0.0), wn * inverseSqrt(wLen2), wLen2 > 1.0e-18);
+    let isDoubleSided = (ordFlags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
+    result.frontFacing = isDoubleSided || dot(result.worldNormal, rayDir) <= 0.0;
   }
   return result;
+}
+
+fn rfr_trace_closest_hit(
+  rayOrigin: vec3f,
+  rayDir: vec3f,
+  tMinIn: f32,
+  tMaxIn: f32,
+  rayMask: u32,
+  filterOrdinal: u32,
+  requireRefractive: bool,
+  lid: u32
+) -> GiCwbvh8RefractHit {
+  return rfr_trace_ray(rayOrigin, rayDir, tMinIn, tMaxIn, rayMask, filterOrdinal, requireRefractive, false, false, lid);
 }
 `;
 }

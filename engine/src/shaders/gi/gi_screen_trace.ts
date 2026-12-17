@@ -113,7 +113,8 @@ fn gi_screen_trace(
   invVPMatrix: mat4x4f,
   invProjMatrix: mat4x4f,
   fullDepth: texture_depth_2d,
-  nearestDepth: texture_2d<f32>
+  nearestDepth: texture_2d<f32>,
+  tightThickness: bool
 ) -> GiScreenHit {
   var hitFlag = false;
   var hitPixel = vec2i(-1);
@@ -201,12 +202,22 @@ fn gi_screen_trace(
             if surfZ > 0.0 && any(deltaPx >= vec2f(2.0)) {
               let linRay = gi_screen_linear_depth(pos.z, invProjMatrix);
               let linSurf = gi_screen_linear_depth(surfZ, invProjMatrix);
-              if abs(linRay - linSurf) <= max(0.15, 0.04 * linSurf) {
+              let thickTol = select(max(0.15, 0.04 * linSurf), max(0.04, 0.015 * linSurf), tightThickness);
+              if abs(linRay - linSurf) <= thickTol {
                 hitFlag = true;
                 hitPixel = cell;
                 hitZ = surfZ;
                 missReason = 0u;
                 break;
+              }
+            } else if !any(deltaPx >= vec2f(2.0)) {
+              // Still inside the 2-px self-intersection guard around origin: advance across this pixel
+              // instead of prematurely aborting Screen HiZ on iteration 0.
+              let stepT = min(inter.x, inter.y);
+              if stepT > dist + 1e-6 && stepT < 1.0 {
+                dist = stepT;
+                pos = origin + direction * dist;
+                continue;
               }
             }
             missReason = 2u;

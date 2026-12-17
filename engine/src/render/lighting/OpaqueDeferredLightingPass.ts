@@ -20,11 +20,11 @@ import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntim
 import { SSSR_WORK_SURFACE_BYTES } from "../reflections/SssrAbi.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
-  NATIVE_GI_DIFFUSE_WGSL,
+  nativeGiDiffuseWgsl,
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING
 } from "../../shaders/native/native_surface.js";
 import {
-  DEFERRED_SUN_BEND_SSS_BINDING,
+  DEFERRED_SUN_SHADOW_MASK_BINDING,
   OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES,
@@ -64,10 +64,13 @@ import {
 import {
   INLINE_VBAO_HALF_TEX_FORMAT,
   INLINE_VBAO_HALF_UNIFORM_BYTES,
+  INLINE_VBAO_SLICES,
+  INLINE_VBAO_STEPS_PER_SIDE,
   packVbaoHalfUniforms,
   vbaoHalfResComputeWgsl,
   type InlineVbaoParamsInput
 } from "../../shaders/ao/inline_vbao.js";
+import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import {
   createLtcGgxLutData,
   LTC_GGX_TEX_DIM,
@@ -99,7 +102,6 @@ export interface OpaqueDeferredPrepareDemand {
 export interface SunShadowProbeInputs {
   active: boolean;
   vsmFilter: "point" | "stable-pcf" | "soft-pcss";
-  bendSss: boolean;
   width: number;
   height: number;
   settings: GPUBuffer | null;
@@ -166,7 +168,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
 
 /**
  * Owns the decoupled Pass 2A (Clustered Local Lights + Local VSM) and Pass 2B
- * (Physical Sun Direct + conditional Sun VSM/Clouds/BendSSS + GI + IBL + bilateral ContactAO
+ * (Physical Sun Direct + conditional Hybrid Sun Shadow/Clouds + GI + IBL + 32-bit VBAO
  * + SSSR + HDR) compute pipelines for NativeSurface's G-Buffer-First deferred path.
  */
 export class OpaqueDeferredLightingPass {
@@ -245,7 +247,8 @@ export class OpaqueDeferredLightingPass {
   private readonly paramsData = new ArrayBuffer(32);
   private readonly paramsFloats = new Float32Array(this.paramsData, 0, 4);
   private readonly paramsUints = new Uint32Array(this.paramsData, 16, 4);
-  private vbaoHalfPipeline: LocalPipelineEntry | null = null;
+  private vbaoHalfLayout0: GPUBindGroupLayout | null = null;
+  private readonly vbaoHalfPipelines = new Map<string, LocalPipelineEntry>();
   private vbaoHalfTexture: GPUTexture | null = null;
   private vbaoHalfView: GPUTextureView | null = null;
   private vbaoHalfSize: readonly [number, number] = [0, 0];
@@ -270,7 +273,6 @@ export class OpaqueDeferredLightingPass {
   private readonly lastSunShadowInputs: SunShadowProbeInputs = {
     active: false,
     vsmFilter: "stable-pcf",
-    bendSss: false,
     width: 0,
     height: 0,
     settings: null,
@@ -2275,7 +2277,8 @@ export class OpaqueDeferredLightingPass {
       texture(11, "uint"),
       ...(lightingTerms
         ? [{ binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }]
-        : [])
+        : []),
+      { binding: 13, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -2291,7 +2294,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: opaqueDeferredHalfResGiWgsl(NATIVE_GI_DIFFUSE_WGSL, false, lightingTerms)
+      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16), this.useF16, lightingTerms)
     };
   }
 
@@ -2305,8 +2308,11 @@ export class OpaqueDeferredLightingPass {
     }
     const { layouts, source } = this.buildHalfResGiResources(lightingTerms);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const precision = this.useF16 ? "f16" : "f32";
     const ready = this.compileComputePipeline(
-      lightingTerms ? "Opaque deferred/GI half-res resolve/f32/terms" : "Opaque deferred/GI half-res resolve/f32",
+      lightingTerms
+        ? `Opaque deferred/GI half-res resolve/${precision}/terms`
+        : `Opaque deferred/GI half-res resolve/${precision}`,
       layouts,
       source,
       priority
@@ -2659,7 +2665,7 @@ export class OpaqueDeferredLightingPass {
         ? [
             uniform(12),
             ...(clouds ? cloudLayoutEntries(21, COMPUTE, true) : []),
-            ...(sunShadows ? [texture(DEFERRED_SUN_BEND_SSS_BINDING, "unfilterable-float")] : [])
+            ...(sunShadows ? [texture(DEFERRED_SUN_SHADOW_MASK_BINDING, "unfilterable-float")] : [])
           ]
         : []),
       { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } },
@@ -3733,7 +3739,6 @@ export class OpaqueDeferredLightingPass {
       const sunG1Wanted = new Set<number>([2, 4, 8, 9, 10, 12, 16]);
       probe.active = true;
       probe.vsmFilter = vsmFilter;
-      probe.bendSss = false;
       probe.width = frame.width;
       probe.height = frame.height;
       probe.settings = frame.settings;
@@ -3865,18 +3870,25 @@ export class OpaqueDeferredLightingPass {
     }
     if (hasAo) {
       const vbaoRes = this.ensureVbaoHalfResources(frame.width, frame.height);
-      const compiledVbaoHalf = this.getReadyVbaoHalfOrKickAsync();
+      const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
+      const vbaoProfile = AO_PROFILES[frame.vbaoParams?.mode ?? "fast"];
+      const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
+      const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;
+      const compiledVbaoHalf = this.getReadyVbaoHalfOrKickAsync(vbaoSlices, vbaoSteps, revertVbao);
       if (compiledVbaoHalf !== null) {
-        const vbaoInput: InlineVbaoParamsInput = frame.vbaoParams ?? {
-          width: frame.width,
-          height: frame.height,
-          projection: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.1, 0],
-          radiusMeters: 0.35,
-          metersPerWorldUnit: 1,
-          strength: 0,
-          finalValuePower: 1,
-          noiseIndex: (frame.frameIndex ?? 0) & 63,
-          giActive: envProfile.globalIllumination
+        const vbaoInput: InlineVbaoParamsInput = {
+          ...(frame.vbaoParams ?? {
+            width: frame.width,
+            height: frame.height,
+            projection: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.1, 0],
+            radiusMeters: 0.35,
+            metersPerWorldUnit: 1,
+            strength: 0,
+            finalValuePower: 1,
+            noiseIndex: (frame.frameIndex ?? 0) & 63,
+            giActive: envProfile.globalIllumination
+          }),
+          revertVbaoFixes: revertVbao
         };
         const packedBuf = packVbaoHalfUniforms(
           vbaoInput,
@@ -3899,7 +3911,8 @@ export class OpaqueDeferredLightingPass {
             { binding: 2, resource: frame.deferredGbuf.rt1View },
             { binding: 3, resource: frame.deferredGbuf.rt2View },
             { binding: 4, resource: { buffer: vbaoRes.uniformBuffer } },
-            { binding: 5, resource: vbaoRes.view }
+            { binding: 5, resource: vbaoRes.view },
+            { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } }
           ]
         });
         const vbaoPass = beginNativeComputePass(encoder, 377, {
@@ -3995,7 +4008,8 @@ export class OpaqueDeferredLightingPass {
               ? createNativeTextureView(frame.giEnvVisibility)
               : this.ensureDummyGiEnvShView()
         },
-        ...(envHalfGi !== null ? [{ binding: 12, resource: { buffer: envHalfGi } }] : [])
+        ...(envHalfGi !== null ? [{ binding: 12, resource: { buffer: envHalfGi } }] : []),
+        { binding: 13, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } }
       ];
       const halfGiG0 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[0]!,
@@ -4048,7 +4062,7 @@ export class OpaqueDeferredLightingPass {
         : []),
       ...(ambientFill && !hasAmbientFillEntry ? [this.ensureNeutralAmbientFillEntry()] : []),
       ...(sunShadowMaskView !== null
-        ? [{ binding: DEFERRED_SUN_BEND_SSS_BINDING, resource: sunShadowMaskView }]
+        ? [{ binding: DEFERRED_SUN_SHADOW_MASK_BINDING, resource: sunShadowMaskView }]
         : [])
     ];
     const envG0 = this.bindGroups.create(this.device, {
@@ -4168,54 +4182,79 @@ export class OpaqueDeferredLightingPass {
     }
   }
 
-  private prepareVbaoHalf(priority = PipelineCompilationPriority.Normal): Promise<void> {
-    if (this.vbaoHalfPipeline !== null) {
-      return this.vbaoHalfPipeline.ready;
+  private ensureVbaoHalfLayout(): GPUBindGroupLayout {
+    if (this.vbaoHalfLayout0 === null) {
+      this.vbaoHalfLayout0 = this.device.createBindGroupLayout({
+        label: "Opaque deferred/VBAO half-res g0",
+        entries: [
+          { binding: 0, visibility: COMPUTE, texture: { sampleType: "depth" } },
+          { binding: 1, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 2, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
+          {
+            binding: 5,
+            visibility: COMPUTE,
+            storageTexture: { format: INLINE_VBAO_HALF_TEX_FORMAT, access: "write-only" }
+          },
+          { binding: 6, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+        ]
+      });
     }
-    const layout0 = this.device.createBindGroupLayout({
-      label: "Opaque deferred/VBAO half-res g0",
-      entries: [
-        { binding: 0, visibility: COMPUTE, texture: { sampleType: "depth" } },
-        { binding: 1, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 2, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
-        {
-          binding: 5,
-          visibility: COMPUTE,
-          storageTexture: { format: INLINE_VBAO_HALF_TEX_FORMAT, access: "write-only" }
-        }
-      ]
-    });
+    return this.vbaoHalfLayout0;
+  }
+
+  private prepareVbaoHalf(
+    priority = PipelineCompilationPriority.Normal,
+    slices = INLINE_VBAO_SLICES,
+    steps = INLINE_VBAO_STEPS_PER_SIDE,
+    revertFixes = false
+  ): Promise<void> {
+    const key = `${slices}:${steps}:${revertFixes ? 1 : 0}`;
+    const existing = this.vbaoHalfPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const layout0 = this.ensureVbaoHalfLayout();
     const entry: LocalPipelineEntry = {
       layouts: [layout0],
       ready: Promise.resolve()
     };
     const ready = this.compileComputePipeline(
-      "Opaque deferred/VBAO half-res",
+      `Opaque deferred/VBAO half-res (${key})`,
       entry.layouts,
-      vbaoHalfResComputeWgsl(),
+      vbaoHalfResComputeWgsl(slices, steps, revertFixes),
       priority
     )
       .then((pipeline) => {
         entry.pipeline = pipeline;
       })
       .catch((error) => {
-        if (this.vbaoHalfPipeline === entry) {
-          this.vbaoHalfPipeline = null;
+        if (this.vbaoHalfPipelines.get(key) === entry) {
+          this.vbaoHalfPipelines.delete(key);
         }
         throw error;
       });
     Object.assign(entry, { ready });
-    this.vbaoHalfPipeline = entry;
+    this.vbaoHalfPipelines.set(key, entry);
     return ready;
   }
 
-  private getReadyVbaoHalfOrKickAsync(): LocalPipelineEntry | null {
-    if (this.vbaoHalfPipeline !== null && this.vbaoHalfPipeline.pipeline !== undefined) {
-      return this.vbaoHalfPipeline;
+  private getReadyVbaoHalfOrKickAsync(
+    slices = INLINE_VBAO_SLICES,
+    steps = INLINE_VBAO_STEPS_PER_SIDE,
+    revertFixes = false
+  ): LocalPipelineEntry | null {
+    const key = `${slices}:${steps}:${revertFixes ? 1 : 0}`;
+    const exact = this.vbaoHalfPipelines.get(key);
+    if (exact !== undefined && exact.pipeline !== undefined) {
+      return exact;
     }
-    void this.prepareVbaoHalf(PipelineCompilationPriority.Material).catch(() => undefined);
+    void this.prepareVbaoHalf(PipelineCompilationPriority.Material, slices, steps, revertFixes).catch(() => undefined);
+    const fallback = this.vbaoHalfPipelines.get(`${INLINE_VBAO_SLICES}:${INLINE_VBAO_STEPS_PER_SIDE}:0`);
+    if (fallback !== undefined && fallback.pipeline !== undefined) {
+      return fallback;
+    }
     return null;
   }
 

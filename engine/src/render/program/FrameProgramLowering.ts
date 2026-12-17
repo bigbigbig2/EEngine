@@ -56,8 +56,7 @@ import type { BloomPass } from "../passes/BloomPass.js";
 import type { LocalLightWorkGenerator } from "../lighting/LocalLightWorkGenerator.js";
 import type { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
-import { xeGtaoNoiseIndex } from "../ao/XeGtaoNoise.js";
-import type { InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
+import { vbaoNoiseIndex, type InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
 import { NATIVE_FORWARD_GI_BINDINGS } from "../../shaders/native/native_surface.js";
 import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
 import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
@@ -1628,7 +1627,7 @@ function compileSceneGraph(
     if (includeLateLighting) {
       appendLateResolveLightingEntries(frame, resources, entries);
     } else {
-      // Pass 1 (GBuffer) only needs surface weather + canopy volume; AO/GI/BendSSS bind in DeferredResolve.
+      // Pass 1 (GBuffer) only needs surface weather + canopy volume; VBAO/GI/SunShadow bind in DeferredResolve.
       if (surfaceWeatherUniform !== undefined && precipitationOcclusionPacked !== undefined) {
         entries.push(
           { binding: 23, resource: { buffer: resources.get(surfaceWeatherUniform) as GPUBuffer } },
@@ -1656,12 +1655,13 @@ function compileSceneGraph(
             metersPerWorldUnit: frame.ambientOcclusion.metersPerWorldUnit,
             strength: frame.ambientOcclusion.strength,
             finalValuePower: frame.ambientOcclusion.finalValuePower,
-            noiseIndex: xeGtaoNoiseIndex(
+            noiseIndex: vbaoNoiseIndex(
               frame.aoSampleIndex,
               temporalAoConsumer,
               frame.ambientOcclusion.mode
             ),
-            giActive: request.globalIllumination !== undefined
+            giActive: request.globalIllumination !== undefined,
+            mode: frame.ambientOcclusion.mode
           };
     const surfaceFrame: NativeSurfaceFrame = {
       diagnostic: {
@@ -1801,8 +1801,7 @@ function compileSceneGraph(
     deferredGbufToken = gbufferNode.write(deferredGbufToken!);
   }
 
-  // Card H/M5: ContactAoPass is retired (0 standalone AO pass, 0 B AO texture);
-  // 32-bit Visibility Bitmask AO + Bitmask-GGX runs inline inside Pass 2B using builtHzb.
+  // Half-res 32-bit Visibility Bitmask AO + Bitmask-GGX consumes builtHzb and upsamples inside Pass 2B.
   if (request.aoProfile !== "off" && builtHzb === undefined) {
     throw new Error("Inline 32-bit VBAO requires the shared UnifiedDepthPyramid (hzb)");
   }
@@ -1815,6 +1814,7 @@ function compileSceneGraph(
     const gi = graph.withStage("global-illumination", "GI", () =>
       graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
+        syncShadowOptics(frame);
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
@@ -2179,7 +2179,7 @@ function compileSceneGraph(
   if (usesDeferred && request.hasSunShadow && owners.sunShadow !== undefined) {
     const sunOwner = owners.sunShadow;
     // Card H2 Guardrail #2: explicitly read groundCoverDepth ?? result.frame.depth so 215k uninstanced
-    // grass blades receive 0-25 cm contact + 0.25-45 m CWBVH-8/VSM shadows after retiring BendSSS.
+    // grass blades receive 0-25 cm contact + 0.25-45 m CWBVH-8/VSM hybrid shadows.
     const sunInputDepth = groundCoverDepth ?? result.frame.depth;
     const sunNode = graph.withStage("surface", "SunShadow", () =>
       graph.add("SunShadow/V2-H2-Ultra hybrid", nativeFrame, (data, resources, context) => {
@@ -2372,12 +2372,13 @@ function compileSceneGraph(
                   metersPerWorldUnit: frame.ambientOcclusion.metersPerWorldUnit,
                   strength: frame.ambientOcclusion.strength,
                   finalValuePower: frame.ambientOcclusion.finalValuePower,
-                  noiseIndex: xeGtaoNoiseIndex(
+                  noiseIndex: vbaoNoiseIndex(
                     frame.aoSampleIndex,
                     temporalAoConsumer,
                     frame.ambientOcclusion.mode
                   ),
-                  giActive: request.globalIllumination !== undefined
+                  giActive: request.globalIllumination !== undefined,
+                  mode: frame.ambientOcclusion.mode
                 }
         });
         if (

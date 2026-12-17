@@ -327,8 +327,33 @@ export function giTwoTierRisSampleCpu(
 }
 
 function lightAabb(l: GiLightCpuRecord, smoothMotion = false): GiDirtyBox | null {
-  if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) {
+  if (l.type === GI_LIGHT_TYPE_DIRECTIONAL) {
     return null;
+  }
+  const infiniteRange = !(l.range > 0) || l.range >= 1e18;
+  if (infiniteRange) {
+    // Discrete add/remove/power-step on an unbounded 1/r^2 light requires a global reset, whereas
+    // smooth continuous motion (orbit/pulse <= 25%/frame) stays bounded by its physical inverse-square
+    // effective reach R_eff = clamp(sqrt(I / 0.015), 8, 32) m so moving distance=0 lamps never trigger
+    // per-frame full-cache resets, ScreenProbe history wipes, or coarse-SDF step bursts.
+    if (!smoothMotion) {
+      return null;
+    }
+    const lum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
+    const extra =
+      l.type === GI_LIGHT_TYPE_RECT_AREA
+        ? Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5)
+        : Math.max(0, l.radius ?? 0);
+    // Bound smooth infinite-range 1/r^2 reach to [5 m, 8.5 m] (<= 5^3 = 125 dirty pages << 4,096 bucket cap)
+    // so moving local lamps sweep strictly their active room in ~2 frames without bleeding into adjacent bays.
+    const r = Math.min(Math.max(Math.sqrt(Math.max(lum, 0) / 0.14), 5), 8.5) + extra;
+    return {
+      min: [l.posOrDir[0] - r, l.posOrDir[1] - r, l.posOrDir[2] - r],
+      max: [l.posOrDir[0] + r, l.posOrDir[1] + r, l.posOrDir[2] + r],
+      kind: GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
+      influenceRadius: 0,
+      eventMask: GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH,
+    };
   }
   const r = effectiveLightReachRadius(l);
   return {
@@ -412,7 +437,9 @@ export function giDiffLightSnapshots(
     const bOld = old !== undefined ? lightAabb(old, smoothMotion) : null;
     if (bNew === null || (old !== undefined && bOld === null)) {
       fullReset = true;
-      hadStep = true;
+      if (lightHadStep) {
+        hadStep = true;
+      }
       break;
     }
     raw.push(bNew);
@@ -443,7 +470,7 @@ export function giDiffLightSnapshots(
     }
   }
   if (fullReset) {
-    return { fullReset: true, hadStep: true, dirtyBoxes: [] };
+    return { fullReset: true, hadStep, dirtyBoxes: [] };
   }
   const { boxes } = giCompactDirtyBoxesLinear(raw, GI_DIRTY_COMPACT_BOX_LIMIT);
   return { fullReset: false, hadStep, dirtyBoxes: boxes };

@@ -1804,17 +1804,31 @@ export class GpuNativeMaterialScene {
       }
       const source = routedSources[index]!;
       const matObj = this.materialSources[index]!.material;
+      const baseR = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8));
+      const baseG = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8));
+      const baseB = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8));
+      const metallicVal = Math.max(0, Math.min(1, Number.isFinite(matObj.metallic_factor) ? matObj.metallic_factor : 0));
+      const roughnessVal = Math.max(0.02, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
+      const iorVal = Math.max(1.0, Number.isFinite(matObj.ior_factor) ? matObj.ior_factor : 1.5);
+      const dielecF0Scalar = ((iorVal - 1) / (iorVal + 1)) ** 2 * Math.max(0, Math.min(1, Number.isFinite(matObj.specular_factor) ? matObj.specular_factor : 1));
+      const specColR = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.r) ? matObj.specular_color_factor.r : 1));
+      const specColG = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.g) ? matObj.specular_color_factor.g : 1));
+      const specColB = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.b) ? matObj.specular_color_factor.b : 1));
+      const oneMinusM = 1 - metallicVal;
       const surfaceSummary = Object.freeze({
-        albedo: [
-          Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8)),
-          Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8)),
-          Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8))
-        ] as const,
+        albedo: [baseR * oneMinusM, baseG * oneMinusM, baseB * oneMinusM] as const,
         emissive: [
           Math.max(0, Number.isFinite(matObj.emissive_factor.r) ? matObj.emissive_factor.r : 0),
           Math.max(0, Number.isFinite(matObj.emissive_factor.g) ? matObj.emissive_factor.g : 0),
           Math.max(0, Number.isFinite(matObj.emissive_factor.b) ? matObj.emissive_factor.b : 0)
-        ] as const
+        ] as const,
+        f0: [
+          Math.min(1, dielecF0Scalar * specColR * oneMinusM + baseR * metallicVal),
+          Math.min(1, dielecF0Scalar * specColG * oneMinusM + baseG * metallicVal),
+          Math.min(1, dielecF0Scalar * specColB * oneMinusM + baseB * metallicVal)
+        ] as const,
+        roughness: roughnessVal,
+        metallic: metallicVal
       });
       if (this.materialProfiles[index]!.transparent) {
         const mat = matObj;

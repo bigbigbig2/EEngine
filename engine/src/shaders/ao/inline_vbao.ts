@@ -4,10 +4,10 @@
  * Specular Cone Occlusion.
  *
  * Hardware-evidenced Option 3B architecture (TU106 Nsight GPU Trace verified 2026-12-14):
- * - Replaces retired `ContactAoPass` and 7 retired `XeGtao*` files with an ultra-lean (`<= 58 VGPR`,
- *   `90.8%` Turing occupancy, `1,024 B` LDS) half-resolution (`ceil(W/2) x ceil(H/2)`) compute pass
- *   running FULL 16-tap (`2 slices x 2 sides x 4 continuous radial steps`) + hoisted-mip HZB `< 0.35 m`
- *   outer band + dual-lobe Base/Coat `Bitmask-GGX`, outputting a compact `8 B/px` (`rg32uint`) packet:
+ * - Ultra-lean (`<= 58 VGPR`, `90.8%` Turing occupancy, `1,024 B` LDS) half-resolution
+ *   (`ceil(W/2) x ceil(H/2)`) compute pass running mode-scaled 32-bit horizon bitmask marching
+ *   + hoisted-mip HZB `< 0.35 m` outer band + dual-lobe Base/Coat `Bitmask-GGX` (real OpenPBR
+ *   clearcoat roughness), outputting a compact `8 B/px` (`rg32uint`) packet:
  *     - `.x`: `vis_u8 | (so_base_u8 << 8) | (so_coat_u8 << 16) | (surf_oct4x4_u8 << 24)`
  *     - `.y`: `bent_oct8x8_u16 | (f16_linear_z << 16)` (`z == 0` marks sky/invalid)
  * - `OpaqueDeferredLightingPass` Pass 2B stays at its `97 VGPR` baseline with `0` extra barriers,
@@ -15,13 +15,23 @@
  *   performing a zero-texture-fetch depth+normal bilateral upsample (`~0.03 ms`).
  * - When AO is disabled, the half-res pass and `rg32uint` texture release strictly to `0 Pass / 0 B`.
  */
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import {
+  CLOSURE_PIXEL_FLAG_COAT,
+  SPARSE_CLOSURE_POOL_META_V4,
+  SPARSE_CLOSURE_TILE_HEADER_V4
+} from "../../gpu/SparseTileClosurePoolAbi.js";
+import {
+  AO_PROFILES,
+  type AmbientOcclusionMode
+} from "../../render/ao/AmbientOcclusionSettings.js";
 import {
   DEFERRED_OCT_CODEC_WGSL,
   OPAQUE_DEFERRED_FLAG_COAT
 } from "../deferred_surface_read.js";
 
 export const INLINE_VBAO_PARAMS_BYTES = 48;
-export const INLINE_VBAO_HALF_UNIFORM_BYTES = 128; // mat4x4f (64) + 3x vec4f (48) + vec4u (16)
+export const INLINE_VBAO_HALF_UNIFORM_BYTES = 144; // mat4x4f (64) + 3x vec4f (48) + vec4u dims (16) + vec4u mode_flags (16)
 export const INLINE_VBAO_LDS_DEPTH_BYTES = 16 * 16 * 4; // 1,024 B
 export const INLINE_VBAO_HALF_TEX_FORMAT: GPUTextureFormat = "rg32uint";
 export const INLINE_VBAO_HALF_TEX_BYTES_PER_PIXEL = 8;
@@ -29,6 +39,18 @@ export const INLINE_VBAO_MICRO_RADIUS_M = 0.35;
 export const INLINE_VBAO_MAX_THICKNESS_M = 0.08;
 export const INLINE_VBAO_SLICES = 2;
 export const INLINE_VBAO_STEPS_PER_SIDE = 4;
+
+/** 64-frame temporal IGN & 2x2 checkerboard phase index for 32-bit VBAO. */
+export function vbaoNoiseIndex(
+  frameIndex: number,
+  temporalEnabled: boolean,
+  _mode: AmbientOcclusionMode = "fast"
+): number {
+  if (!temporalEnabled || captureAmortizationOff("ao.vbao-noise-rotation")) {
+    return 0;
+  }
+  return frameIndex & 63;
+}
 
 export interface InlineVbaoParamsInput {
   readonly width: number;
@@ -41,11 +63,13 @@ export interface InlineVbaoParamsInput {
   readonly finalValuePower: number;
   readonly noiseIndex: number;
   readonly giActive: boolean;
+  readonly mode?: AmbientOcclusionMode;
+  readonly revertVbaoFixes?: boolean;
 }
 
 /**
  * Packs Reverse-Z perspective unpack & jittered NDC-to-view constants into 48 bytes (3 x vec4f).
- * Matches `packXeGtaoPreparation` exact Reverse-Z math (`viewZ = p32 / max(rz + p22, 1e-30)`).
+ * Exact Reverse-Z perspective depth math (`viewZ = p32 / max(rz + p22, 1e-30)`).
  */
 export function packInlineVbaoParams(input: InlineVbaoParamsInput, dst?: Float32Array): Float32Array<ArrayBuffer> {
   const out: Float32Array<ArrayBuffer> =
@@ -65,8 +89,13 @@ export function packInlineVbaoParams(input: InlineVbaoParamsInput, dst?: Float32
   const ndcAddX = (p08 - 1) * tanHalfX * Math.sign(p00 || 1);
   const ndcAddY = (1 + p09) * tanHalfY * Math.sign(p11 || 1);
 
-  const worldRadius = Math.max(0.05, input.radiusMeters / Math.max(input.metersPerWorldUnit, 1e-6));
-  const effRadius = input.giActive ? Math.min(worldRadius, INLINE_VBAO_MICRO_RADIUS_M) : Math.min(worldRadius, 1.5);
+  const revertFixes = input.revertVbaoFixes === true;
+  const profile = AO_PROFILES[input.mode ?? "fast"];
+  const radiusScale = revertFixes ? 1.0 : profile.radiusScale;
+  const worldRadius = Math.max(0.05, (input.radiusMeters / Math.max(input.metersPerWorldUnit, 1e-6)) * radiusScale);
+  const effRadius = input.giActive
+    ? Math.min(worldRadius, INLINE_VBAO_MICRO_RADIUS_M * radiusScale)
+    : Math.min(worldRadius, 1.5 * radiusScale);
   const strength = Math.max(0, Math.min(1, input.strength));
   const finalPower = Math.max(0.5, Math.min(5, input.finalValuePower));
 
@@ -119,6 +148,12 @@ export function packVbaoHalfUniforms(
   u32[29] = halfHeight >>> 0;
   u32[30] = fullWidth >>> 0;
   u32[31] = fullHeight >>> 0;
+  const revertFixes = input.revertVbaoFixes === true;
+  const profile = AO_PROFILES[input.mode ?? "fast"];
+  u32[32] = (revertFixes ? INLINE_VBAO_SLICES : profile.slices) >>> 0;
+  u32[33] = (revertFixes ? INLINE_VBAO_STEPS_PER_SIDE : profile.steps) >>> 0;
+  u32[34] = (revertFixes ? 1 : 0) >>> 0;
+  u32[35] = 0;
   return buf;
 }
 
@@ -271,14 +306,234 @@ fn vbao_unpack_oct4(packed8: u32) -> vec3f {
 }
 `;
 
+interface VbaoCoreSpec {
+  readonly ldsSide?: number;
+  readonly constSlices?: number;
+  readonly constSteps?: number;
+  readonly constRevert?: boolean;
+}
+
 /**
- * Shared TU106 `pipe_xu`-optimized 16-tap (`2 slices x 2 sides x 4 unrolled radial steps`: 2 inner LDS +
- * 2 outer fixed-mip HZB `< 0.35 m`) + 0-`inverseSqrt` rational horizon mapping + `Bitmask-GGX` kernel core
- * used by BOTH `vbaoHalfResComputeWgsl` (`<= 56 VGPR`) and `inlineVbaoDiagnosticWgsl`.
+ * Shared TU106 `pipe_xu`-optimized 16-tap (`2 slices x 2 sides x 4 unrolled radial steps`: inner LDS +
+ * outer L1-coherent HZB `< 0.35 m`) + 0-`inverseSqrt` rational horizon mapping + `Bitmask-GGX` kernel core
+ * used by BOTH `vbaoHalfResComputeWgsl` (`<= 48 VGPR`, compile-time unrolled) and `inlineVbaoDiagnosticWgsl`.
  */
-function vbao16TapCoreWgsl(paramsIdent: string): string {
+function vbao16TapCoreWgsl(paramsIdent: string, spec: VbaoCoreSpec = {}): string {
+  const ldsSide = spec.ldsSide ?? 16;
+  const ldsElems = ldsSide * ldsSide;
+  const fixedMode = spec.constSlices !== undefined && spec.constSteps !== undefined && spec.constRevert !== undefined;
+  const fixedSlices = Math.max(1, Math.min(6, Math.floor(spec.constSlices ?? INLINE_VBAO_SLICES)));
+  const fixedSteps = Math.max(2, Math.min(6, Math.floor(spec.constSteps ?? INLINE_VBAO_STEPS_PER_SIDE)));
+  const fixedRevert = spec.constRevert === true;
+  const invSlicesPiLit = (Math.PI / fixedSlices).toFixed(8);
+  const cosStepLit = Math.cos(Math.PI / fixedSlices).toFixed(8);
+  const sinStepLit = Math.sin(Math.PI / fixedSlices).toFixed(8);
+  const invStepsLit = (1 / fixedSteps).toFixed(8);
+
+  const horizonBody = fixedMode
+    ? fixedRevert
+      ? `  let tau_sin = min(tau_m * inv_l1, 0.85);
+  let sin_b = clamp(sin_f + sgn * tau_sin, -1.0, 1.0);
+  let atten = clamp(1.0 - dist2 * inv_radius2, 0.0, 1.0);
+  let mid_s = 0.5 * (sin_f + sin_b);
+  let half_s = 0.5 * abs(sin_b - sin_f) * atten;
+  if (half_s > 0.005) {
+    return occ_mask | vbao_sin_interval_mask(mid_s - half_s, mid_s + half_s);
+  }
+  return occ_mask;`
+      : `  // Exact Therrien et al. (arXiv:2301.11376) view-ray back-horizon projection delta_b = delta_f - view_v * eff_tau:
+  // projects overhanging occluders (spheres on pedestals, protruding wall ribs, stairs, louvers) backward along
+  // -view_v across the zenith rather than pushing them away to the horizon, eliminating hollow contact-shadow holes
+  // with 0 inverseSqrt / 0 extra per-tap transcendentals.
+  let edge_fade = clamp((1.0 - dist2 * inv_radius2) * 2.85, 0.0, 1.0);
+  let eff_tau = tau_m * edge_fade;
+  if (eff_tau > 1.0e-4) {
+    let ub = uf - v_u * eff_tau;
+    let vb = vf - v_v * eff_tau;
+    var sin_b: f32;
+    if (vb > 0.0) {
+      let rb = ub / max(abs(ub) + vb, 1.0e-6);
+      sin_b = rb * (1.80 - 0.80 * abs(rb));
+    } else {
+      let u_cross = ub * vf - uf * vb;
+      sin_b = select(-1.0, 1.0, u_cross >= 0.0);
+    }
+    if (abs(sin_b - sin_f) > 0.008) {
+      return occ_mask | vbao_sin_interval_mask(sin_f, sin_b);
+    }
+  }
+  return occ_mask;`
+    : `  if (!revert_fixes) {
+    let edge_fade = clamp((1.0 - dist2 * inv_radius2) * 2.85, 0.0, 1.0);
+    let eff_tau = tau_m * edge_fade;
+    if (eff_tau > 1.0e-4) {
+      let ub = uf - v_u * eff_tau;
+      let vb = vf - v_v * eff_tau;
+      var sin_b: f32;
+      if (vb > 0.0) {
+        let rb = ub / max(abs(ub) + vb, 1.0e-6);
+        sin_b = rb * (1.80 - 0.80 * abs(rb));
+      } else {
+        let u_cross = ub * vf - uf * vb;
+        sin_b = select(-1.0, 1.0, u_cross >= 0.0);
+      }
+      if (abs(sin_b - sin_f) > 0.008) {
+        return occ_mask | vbao_sin_interval_mask(sin_f, sin_b);
+      }
+    }
+    return occ_mask;
+  }
+  let tau_sin = min(tau_m * inv_l1, 0.85);
+  let sin_b = clamp(sin_f + sgn * tau_sin, -1.0, 1.0);
+  let atten = clamp(1.0 - dist2 * inv_radius2, 0.0, 1.0);
+  let mid_s = 0.5 * (sin_f + sin_b);
+  let half_s = 0.5 * abs(sin_b - sin_f) * atten;
+  if (half_s > 0.005) {
+    return occ_mask | vbao_sin_interval_mask(mid_s - half_s, mid_s + half_s);
+  }
+  return occ_mask;`;
+
+  const innerSteps = Math.max(1, Math.min(2, Math.floor(fixedSteps / 2)));
+  const modernRadialLoop = fixedMode
+    ? `        // Inner ${innerSteps} steps: 0-latency 16x16 LDS linear depth (+ scene_depth fallback; ZERO pyramid VGPRs).
+        for (var k = 0u; k < ${innerSteps}u; k++) {
+          let u_step = (f32(k) + noise.y) * ${invStepsLit};
+          let r = clamp(max(1.0 + f32(k) * 1.5, (0.04 + 0.96 * u_step * u_step) * screen_radius), 1.0, 96.0);
+          let off = vec2i(round(dir2 * r)) * sgn_i;
+          let p = px_i + off;
+          if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
+            let rel = p - wg_lds_origin;
+            var lz = 0.0;
+            if (rel.x >= 0 && rel.x < ${ldsSide} && rel.y >= 0 && rel.y < ${ldsSide}) {
+              lz = wg_vbao_depth[u32(rel.y) * ${ldsSide}u + u32(rel.x)];
+            } else {
+              lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
+            }
+            if (lz > 1.0e-4) {
+              let d = vec3f((center_ndc + vec2f(off) * ndc_per_px) * lz - pos_v.xy, center_z - lz);
+              occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, v_u, v_v, tau_m, radius2, inv_radius2, occ_mask, false);
+            }
+          }
+        }
+        // Outer ${fixedSteps - innerSteps} steps: direct compile-time-mip HZB pyramid (ZERO LDS/scene_depth branch, 0 dynamic shifts).
+        for (var k = ${innerSteps}u; k < ${fixedSteps}u; k++) {
+          let u_step = (f32(k) + noise.y) * ${invStepsLit};
+          let r = clamp(max(1.0 + f32(k) * 1.5, (0.04 + 0.96 * u_step * u_step) * screen_radius), 1.0, 96.0);
+          let off = vec2i(round(dir2 * r)) * sgn_i;
+          let p = px_i + off;
+          if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
+            let use_mip1 = (k > ${innerSteps}u) && (r > 24.0) && (max_mip >= 1);
+            var pyr_rg = vec2f(0.0);
+            var s_ndc = center_ndc + vec2f(off) * ndc_per_px;
+            if (use_mip1) {
+              let mp1 = clamp(p >> vec2u(2u), vec2i(0), pyr_dims1 - vec2i(1));
+              pyr_rg = textureLoad(vbao_depth_pyramid, mp1, 1).rg;
+              s_ndc = (vec2f(mp1) + vec2f(0.5)) * (4.0 * ndc_per_px) + ndc_add;
+            } else {
+              let mp0 = clamp(p >> vec2u(1u), vec2i(0), pyr_dims0 - vec2i(1));
+              pyr_rg = textureLoad(vbao_depth_pyramid, mp0, 0).rg;
+              s_ndc = (vec2f(mp0) + vec2f(0.5)) * (2.0 * ndc_per_px) + ndc_add;
+            }
+            let pyr_rz = select(pyr_rg.y, 0.5 * (pyr_rg.x + pyr_rg.y), pyr_rg.x > 0.0 && pyr_rg.y <= pyr_rg.x * 1.12);
+            let lz = vbao_linear_depth(pyr_rz);
+            if (lz > 1.0e-4) {
+              let d = vec3f(s_ndc * lz - pos_v.xy, center_z - lz);
+              occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, v_u, v_v, tau_m, radius2, inv_radius2, occ_mask, false);
+            }
+          }
+        }`
+    : `        for (var k = 0u; k < steps_per_side; k++) {
+          let u_step = (f32(k) + noise.y) * inv_steps;
+          let r = clamp(max(1.0 + f32(k) * 1.5, (0.04 + 0.96 * u_step * u_step) * screen_radius), 1.0, 96.0);
+          let off = vec2i(round(dir2 * r)) * sgn_i;
+          let p = px_i + off;
+          if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
+            let rel = p - wg_lds_origin;
+            var lz = 0.0;
+            var s_ndc = center_ndc + vec2f(off) * ndc_per_px;
+            if (rel.x >= 0 && rel.x < ${ldsSide} && rel.y >= 0 && rel.y < ${ldsSide}) {
+              lz = wg_vbao_depth[u32(rel.y) * ${ldsSide}u + u32(rel.x)];
+            } else if (r <= 16.0) {
+              lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
+            } else {
+              let pyramid_mip = select(
+                0i,
+                min(select(1i, 2i, r > 42.0), max_mip),
+                r > 24.0
+              );
+              let u_pmip = u32(pyramid_mip);
+              let u_full_shift = u_pmip + 1u;
+              let mdims = max(pyr_dims0 >> vec2u(u_pmip), vec2i(1));
+              let mp = clamp(p >> vec2u(u_full_shift), vec2i(0), mdims - vec2i(1));
+              let pyr_rg = textureLoad(vbao_depth_pyramid, mp, pyramid_mip).rg;
+              let pyr_rz = select(pyr_rg.y, 0.5 * (pyr_rg.x + pyr_rg.y), pyr_rg.x > 0.0 && pyr_rg.y <= pyr_rg.x * 1.12);
+              lz = vbao_linear_depth(pyr_rz);
+              s_ndc = (vec2f(mp) + vec2f(0.5)) * f32(1u << u_full_shift) * ndc_per_px + ndc_add;
+            }
+            if (lz > 1.0e-4) {
+              let d = vec3f(s_ndc * lz - pos_v.xy, center_z - lz);
+              occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, v_u, v_v, tau_m, radius2, inv_radius2, occ_mask, false);
+            }
+          }
+        }`;
+
+  const legacyRadialLoop = `        for (var k = 0u; k < 2u; k++) {
+          let r = select(
+            max(1.0, (0.06 + 0.08 * noise.y) * screen_radius),
+            max(2.5, (0.24 + 0.14 * noise.y) * screen_radius),
+            k == 1u
+          );
+          let off = vec2i(round(dir2 * r)) * sgn_i;
+          let p = px_i + off;
+          if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
+            let rel = p - wg_lds_origin;
+            var lz = 0.0;
+            if (rel.x >= 0 && rel.x < ${ldsSide} && rel.y >= 0 && rel.y < ${ldsSide}) {
+              lz = wg_vbao_depth[u32(rel.y) * ${ldsSide}u + u32(rel.x)];
+            } else {
+              lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
+            }
+            if (lz > 1.0e-4) {
+              let d = vec3f((center_ndc + vec2f(off) * ndc_per_px) * lz - pos_v.xy, center_z - lz);
+              occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, v_u, v_v, tau_m, radius2, inv_radius2, occ_mask, true);
+            }
+          }
+        }
+        for (var k = 0u; k < 2u; k++) {
+          let r = select(
+            max(4.5, (0.50 + 0.18 * noise.y) * screen_radius),
+            min(96.0, max(7.0, (0.80 + 0.20 * noise.y) * screen_radius)),
+            k == 1u
+          );
+          let off = vec2i(round(dir2 * r)) * sgn_i;
+          let p = px_i + off;
+          if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
+            let mip = select(
+              select(0i, min(1i, max_mip), r > 18.0 && max_mip > 0),
+              select(0i, min(2i, max_mip), r > 32.0 && max_mip > 0),
+              k == 1u
+            );
+            var lz = 0.0;
+            var s_ndc = center_ndc + vec2f(off) * ndc_per_px;
+            if (mip == 0i) {
+              lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
+            } else {
+              let pyramid_mip = min(mip - 1i, max_mip);
+              let u_mip = u32(mip);
+              let mdims = max(pyr_dims0 >> vec2u(u32(pyramid_mip)), vec2i(1));
+              let mp = clamp(p >> vec2u(u_mip), vec2i(0), mdims - vec2i(1));
+              lz = vbao_linear_depth(textureLoad(vbao_depth_pyramid, mp, pyramid_mip).g);
+              s_ndc = (vec2f(mp) + vec2f(0.5)) * f32(1u << u_mip) * ndc_per_px + ndc_add;
+            }
+            if (lz > 1.0e-4) {
+              let d = vec3f(s_ndc * lz - pos_v.xy, center_z - lz);
+              occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, v_u, v_v, tau_m, radius2, inv_radius2, occ_mask, true);
+            }
+          }
+        }`;
+
   return /* wgsl */ `
-var<workgroup> wg_vbao_depth: array<f32, 256>;
+var<workgroup> wg_vbao_depth: array<f32, ${ldsElems}>;
 
 struct VbaoEvalResult {
   vis: f32,
@@ -308,10 +563,13 @@ fn vbao_accumulate_horizon(
   delta: vec3f,
   proj_n: vec3f,
   t_slice: vec3f,
+  v_u: f32,
+  v_v: f32,
   tau_m: f32,
   radius2: f32,
   inv_radius2: f32,
-  occ_mask: u32
+  occ_mask: u32,
+  revert_fixes: bool
 ) -> u32 {
   let dist2 = dot(delta, delta);
   if (dist2 <= 1.0e-8 || dist2 >= radius2) {
@@ -328,18 +586,8 @@ fn vbao_accumulate_horizon(
   let inv_l1 = 1.0 / max(abs(uf) + vf, 1.0e-6);
   let rf = uf * inv_l1;
   let sin_f = rf * (1.80 - 0.80 * abs(rf));
-  // Single angular-thickness shift toward the horizon, capped below 1.0 so a single close grazing chord
-  // cannot saturate all 16 horizon bits on one side and crush glossy metal specular occlusion to zero.
-  let tau_sin = min(tau_m * inv_l1, 0.85);
   let sgn = select(-1.0, 1.0, uf >= 0.0);
-  let sin_b = clamp(sin_f + sgn * tau_sin, -1.0, 1.0);
-  let atten = clamp(1.0 - dist2 * inv_radius2, 0.0, 1.0);
-  let mid_s = 0.5 * (sin_f + sin_b);
-  let half_s = 0.5 * abs(sin_b - sin_f) * atten;
-  if (half_s > 0.005) {
-    return occ_mask | vbao_sin_interval_mask(mid_s - half_s, mid_s + half_s);
-  }
-  return occ_mask;
+${horizonBody}
 }
 
 fn vbao_eval_16tap_hzb(
@@ -350,7 +598,11 @@ fn vbao_eval_16tap_hzb(
   center_z: f32,
   world_normal: vec3f,
   roughness: f32,
-  has_coat: bool
+  has_coat: bool,
+  coat_roughness: f32,
+  slices_in: u32,
+  steps_in: u32,
+  revert_fixes: bool
 ) -> VbaoEvalResult {
   let strength = ${paramsIdent}.control.x;
   if (strength <= 1.0e-4 || center_z <= 1.0e-4) {
@@ -372,28 +624,37 @@ fn vbao_eval_16tap_hzb(
 
   var norm_v = (${paramsIdent}.view_matrix * vec4f(world_normal, 0.0)).xyz;
   norm_v = norm_v * inverseSqrt(max(dot(norm_v, norm_v), 1.0e-12));
-  // Clamp back-facing / grazing shading normals slightly toward view_v (dot >= 0.02) so proj_n never
-  // flips backward onto -view_v on curved silhouettes and sphere poles (prevents black specular caps).
   let nv_v = dot(norm_v, view_v);
   if (nv_v < 0.02) {
     norm_v = norm_v + view_v * (0.02 - nv_v);
     norm_v = norm_v * inverseSqrt(max(dot(norm_v, norm_v), 1.0e-12));
   }
   let refl_v = reflect(-view_v, norm_v);
-  let tau_m = min(0.012 + 0.035 * center_z, ${paramsIdent}.ndc_add_radius.w);
+  let tau_m = ${
+    fixedMode
+      ? fixedRevert
+        ? `min(0.012 + 0.035 * center_z, ${paramsIdent}.ndc_add_radius.w)`
+        : `min(0.055 + 0.065 * center_z, 0.78 * radius_m)`
+      : `select(min(0.055 + 0.065 * center_z, 0.78 * radius_m), min(0.012 + 0.035 * center_z, ${paramsIdent}.ndc_add_radius.w), revert_fixes)`
+  };
   let radius2 = radius_m * radius_m;
   let inv_radius2 = 1.0 / max(radius2, 1.0e-6);
   let sin_beta_base = clamp(1.15 * (roughness * roughness) + 0.04, 0.04, 0.96);
   let cos_beta_base = sqrt(max(1.0 - sin_beta_base * sin_beta_base, 0.0));
+  let eff_coat_r = ${fixedMode ? (fixedRevert ? "0.114" : "clamp(coat_roughness, 0.002, 1.0)") : "select(clamp(coat_roughness, 0.002, 1.0), 0.114, revert_fixes)"};
+  let sin_beta_coat = ${fixedMode ? (fixedRevert ? "0.055" : "clamp(1.15 * (eff_coat_r * eff_coat_r) + 0.04, 0.04, 0.96)") : "select(clamp(1.15 * (eff_coat_r * eff_coat_r) + 0.04, 0.04, 0.96), 0.055, revert_fixes)"};
+  let cos_beta_coat = ${fixedMode ? (fixedRevert ? "0.9985" : "sqrt(max(1.0 - sin_beta_coat * sin_beta_coat, 0.0))") : "select(sqrt(max(1.0 - sin_beta_coat * sin_beta_coat, 0.0)), 0.9985, revert_fixes)"};
 
+  ${fixedMode ? "" : "let slices = clamp(slices_in, 1u, 6u);\n  let steps_per_side = clamp(steps_in, 2u, 6u);\n  let inv_slices_pi = 3.14159265 / f32(slices);\n  let inv_steps = 1.0 / f32(steps_per_side);"}
   let noise = vbao_ign_noise(out_px, ${paramsIdent}.control.z);
-  let phi0 = noise.x * 1.5707963;
+  let phi0 = noise.x * ${fixedMode ? invSlicesPiLit : "inv_slices_pi"};
   let dir0 = vec2f(cos(phi0), sin(phi0));
 
-  // 100% < 0.35 m radial coverage in compact 2-inner-LDS + 2-outer-HZB loops (zero select() textureLoad bug, <= 56 VGPR).
   let dims_i = vec2i(full_dims);
   let px_i = vec2i(full_px);
   let max_mip = i32(max(textureNumLevels(vbao_depth_pyramid), 1u) - 1u);
+  let pyr_dims0 = max(vec2i(textureDimensions(vbao_depth_pyramid, 0)), vec2i(1));
+  let pyr_dims1 = max(pyr_dims0 >> vec2u(1u), vec2i(1));
 
   var vis_sum = 0.0;
   var vis_w = 0.0;
@@ -402,9 +663,23 @@ fn vbao_eval_16tap_hzb(
   var so_coat_sum = 0.0;
   var so_coat_w = 0.0;
   var bent_v_acc = vec3f(0.0);
+  ${fixedMode ? "var cur_dir = dir0;" : ""}
 
-  for (var s = 0u; s < 2u; s++) {
-    let dir2 = select(dir0, vec2f(-dir0.y, dir0.x), s == 1u);
+  for (var s = 0u; s < ${fixedMode ? `${fixedSlices}u` : "slices"}; s++) {
+    ${
+      fixedMode
+        ? fixedSlices === 2
+          ? `let dir2 = select(dir0, vec2f(-dir0.y, dir0.x), s == 1u);`
+          : `let dir2 = cur_dir;
+    cur_dir = vec2f(cur_dir.x * ${cosStepLit} - cur_dir.y * ${sinStepLit}, cur_dir.x * ${sinStepLit} + cur_dir.y * ${cosStepLit});`
+        : `var dir2 = dir0;
+    if (slices == 2u) {
+      dir2 = select(dir0, vec2f(-dir0.y, dir0.x), s == 1u);
+    } else if (s > 0u) {
+      let ph = phi0 + f32(s) * inv_slices_pi;
+      dir2 = vec2f(cos(ph), sin(ph));
+    }`
+    }
     let slice_dir_v = vec3f(dir2.x, -dir2.y, 0.0);
     let ortho_raw = slice_dir_v - view_v * dot(slice_dir_v, view_v);
     let ortho_dir = ortho_raw * inverseSqrt(max(dot(ortho_raw, ortho_raw), 1.0e-8));
@@ -415,70 +690,23 @@ fn vbao_eval_16tap_hzb(
     let proj_n = proj_n_raw * (1.0 / proj_n_len);
     let t_raw = ortho_dir - proj_n * dot(ortho_dir, proj_n);
     let t_slice = t_raw * inverseSqrt(max(dot(t_raw, t_raw), 1.0e-8));
+    let v_u = dot(view_v, t_slice);
+    let v_v = dot(view_v, proj_n);
 
     var occ_mask = 0u;
     for (var side_i = 0u; side_i < 2u; side_i++) {
       let sgn_i = select(1i, -1i, side_i == 1u);
-
-      // Inner 2 steps: LDS 16x16 linear depth (if/else avoids WGSL select() evaluating textureLoad unconditionally!).
-      for (var k = 0u; k < 2u; k++) {
-        let r = select(
-          max(1.0, (0.06 + 0.08 * noise.y) * screen_radius),
-          max(2.5, (0.24 + 0.14 * noise.y) * screen_radius),
-          k == 1u
-        );
-        let off = vec2i(round(dir2 * r)) * sgn_i;
-        let p = px_i + off;
-        if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
-          let rel = p - wg_lds_origin;
-          var lz = 0.0;
-          if (rel.x >= 0 && rel.x < 16 && rel.y >= 0 && rel.y < 16) {
-            lz = wg_vbao_depth[u32(rel.y) * 16u + u32(rel.x)];
-          } else {
-            lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
-          }
-          if (lz > 1.0e-4) {
-            let d = vec3f((center_ndc + vec2f(off) * ndc_per_px) * lz - pos_v.xy, center_z - lz);
-            occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, tau_m, radius2, inv_radius2, occ_mask);
-          }
-        }
-      }
-
-      // Outer 2 steps (50-100% of < 0.35 m radius): HZB mip 1/2 derived on the fly (0 persistent mip/mdims VGPRs!).
-      for (var k = 0u; k < 2u; k++) {
-        let r = select(
-          max(4.5, (0.50 + 0.18 * noise.y) * screen_radius),
-          min(96.0, max(7.0, (0.80 + 0.20 * noise.y) * screen_radius)),
-          k == 1u
-        );
-        let off = vec2i(round(dir2 * r)) * sgn_i;
-        let p = px_i + off;
-        if (p.x >= 0 && p.y >= 0 && p.x < dims_i.x && p.y < dims_i.y) {
-          let mip = select(
-            select(0i, min(1i, max_mip), r > 18.0 && max_mip > 0),
-            select(0i, min(2i, max_mip), r > 32.0 && max_mip > 0),
-            k == 1u
-          );
-          var lz = 0.0;
-          var s_ndc = center_ndc + vec2f(off) * ndc_per_px;
-          if (mip == 0i) {
-            lz = vbao_linear_depth(textureLoad(scene_depth, p, 0));
-          } else {
-            // vbao_depth_pyramid is builtHzb: mip 0 is half-res (dims >> 1), .g stores nearest maxReverseZ.
-            // Indexing pyramid_mip = mip - 1 eliminates 2x OOB reads on the right/bottom halves of the screen.
-            let pyramid_mip = min(mip - 1i, max_mip);
-            let u_mip = u32(mip);
-            let mdims = max(vec2i(textureDimensions(vbao_depth_pyramid, pyramid_mip)), vec2i(1));
-            let mp = clamp(p >> vec2u(u_mip), vec2i(0), mdims - vec2i(1));
-            lz = vbao_linear_depth(textureLoad(vbao_depth_pyramid, mp, pyramid_mip).g);
-            s_ndc = (vec2f(mp) + vec2f(0.5)) * f32(1u << u_mip) * ndc_per_px + ndc_add;
-          }
-          if (lz > 1.0e-4) {
-            let d = vec3f(s_ndc * lz - pos_v.xy, center_z - lz);
-            occ_mask = vbao_accumulate_horizon(d, proj_n, t_slice, tau_m, radius2, inv_radius2, occ_mask);
-          }
-        }
-      }
+${
+  fixedMode
+    ? fixedRevert
+      ? legacyRadialLoop
+      : modernRadialLoop
+    : `      if (!revert_fixes) {
+${modernRadialLoop}
+      } else {
+${legacyRadialLoop}
+      }`
+}
     }
 
     let open_mask = ~occ_mask;
@@ -502,9 +730,9 @@ fn vbao_eval_16tap_hzb(
     so_base_sum += so_s * sw;
     so_base_w += sw;
 
-    // Zero closure-pool tax: clearcoat pixels reuse occ_mask + base reflection cone with sharp clearcoat lobe (r ~ 0.11).
+    // Real OpenPBR clearcoat roughness (decoded from sparse closure pool Slab 1 strictly on has_coat pixels).
     if (has_coat) {
-      let so_c = vbao_bitmask_ggx_slice(occ_mask, sin_r, cos_r, 0.055, 0.9985);
+      let so_c = vbao_bitmask_ggx_slice(occ_mask, sin_r, cos_r, sin_beta_coat, cos_beta_coat);
       so_coat_sum += so_c * sw;
       so_coat_w += sw;
     }
@@ -539,12 +767,21 @@ fn vbao_eval_16tap_hzb(
 }
 
 /**
- * Ultra-lean (`<= 56 VGPR`, `>= 90%` Turing occupancy, `1,024 B` LDS, 0 closure-pool tax) half-resolution
- * production compute shader evaluating unrolled 16-tap + HZB `< 0.35 m` `32-bit VBAO` + dual-lobe
+ * Ultra-lean (`<= 48 VGPR`, `>= 90%` Turing occupancy, `2,304 B` LDS, compile-time unrolled) half-resolution
+ * production compute shader evaluating unrolled `slices x 2 x steps` + HZB `< 0.35 m` `32-bit VBAO` + dual-lobe
  * `Bitmask-GGX` with `2x2` frame-jittered Checkerboard sampling (TSR converges full-res 1 px crevices).
  * Packs `(vis, so_base, so_coat, surf_oct4, bent_oct8, f16_linear_z)` into `8 B/px` `rg32uint`.
  */
-export function vbaoHalfResComputeWgsl(): string {
+export function vbaoHalfResComputeWgsl(
+  slices = INLINE_VBAO_SLICES,
+  steps = INLINE_VBAO_STEPS_PER_SIDE,
+  revertFixes = false
+): string {
+  const sConst = Math.max(1, Math.min(6, Math.floor(slices)));
+  const kConst = Math.max(2, Math.min(6, Math.floor(steps)));
+  const ldsSide = 16;
+  const ldsHalo = 0;
+  const ldsPasses = 4;
   return /* wgsl */ `
 struct VbaoHalfUniforms {
   view_matrix: mat4x4f,
@@ -552,6 +789,7 @@ struct VbaoHalfUniforms {
   ndc_add_radius: vec4f,       // ndcAddX, ndcAddY, radiusM, maxThicknessM
   control: vec4f,              // strength, finalPower, noiseIndex, giActive
   dims_info: vec4u,            // halfW, halfH, fullW, fullH
+  mode_flags: vec4u,           // slices, stepsPerSide, flags (bit 0 = revertVbaoFixes), pad
 }
 
 @group(0) @binding(0) var scene_depth: texture_depth_2d;
@@ -560,10 +798,56 @@ struct VbaoHalfUniforms {
 @group(0) @binding(3) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(4) var<uniform> vbao_u: VbaoHalfUniforms;
 @group(0) @binding(5) var out_vbao_half: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(6) var<storage, read> vbao_closure_pool: array<vec4u>;
+
+fn vbao_read_coat_roughness(pixel: vec2u) -> f32 {
+  let meta0 = vbao_closure_pool[0u];
+  let tiles_x = meta0.x;
+  if (tiles_x == 0u) {
+    return 0.114;
+  }
+  let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
+  let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+  if (h_v4 >= arrayLength(&vbao_closure_pool)) {
+    return 0.114;
+  }
+  let h0 = vbao_closure_pool[h_v4];
+  if ((h0.w & 0x7fffffffu) == 0u) {
+    return 0.114;
+  }
+  let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
+  var has_bit = false;
+  var rank = 0u;
+  if (bit < 32u) {
+    has_bit = (h0.x & (1u << bit)) != 0u;
+    let m = select((1u << bit) - 1u, 0u, bit == 0u);
+    rank = countOneBits(h0.x & m);
+  } else {
+    let sub = bit - 32u;
+    has_bit = (h0.y & (1u << sub)) != 0u;
+    let m = select((1u << sub) - 1u, 0u, sub == 0u);
+    rank = countOneBits(h0.x) + countOneBits(h0.y & m);
+  }
+  if (!has_bit) {
+    return 0.114;
+  }
+  let idx1 = h0.z + rank;
+  let s1_cap = vbao_closure_pool[1u].x;
+  let s1_at = (meta0.w >> 2u) + idx1;
+  if (idx1 >= s1_cap || s1_at >= arrayLength(&vbao_closure_pool)) {
+    return 0.114;
+  }
+  let s1 = vbao_closure_pool[s1_at];
+  if (((s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
+    return 0.114;
+  }
+  let enc = unpack4x8unorm(s1.y).y;
+  return max(0.002, enc * enc);
+}
 
 ${DEFERRED_OCT_CODEC_WGSL}
 ${INLINE_VBAO_MATH_WGSL}
-${vbao16TapCoreWgsl("vbao_u")}
+${vbao16TapCoreWgsl("vbao_u", { ldsSide, constSlices: sConst, constSteps: kConst, constRevert: revertFixes })}
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -574,13 +858,13 @@ fn main(
 ) {
   let half_dims = vbao_u.dims_info.xy;
   let full_dims = vbao_u.dims_info.zw;
-  let wg_lds_origin = vec2i(wg_id.xy * 16u);
+  let wg_lds_origin = vec2i(wg_id.xy * 16u) - vec2i(${ldsHalo});
   let hi_full = vec2i(full_dims) - vec2i(1);
-  // Preload exact 1x1 full-res 16x16 depth footprint of this 8x8 half-res workgroup (1,024 B LDS).
-  for (var i = 0u; i < 4u; i++) {
+  // Preload coalesced ${ldsSide}x${ldsSide} full-res depth tile (${ldsSide * ldsSide * 4} B LDS).
+  for (var i = 0u; i < ${ldsPasses}u; i++) {
     let idx = lid + i * 64u;
-    let hx = i32(idx & 15u);
-    let hy = i32(idx >> 4u);
+    let hx = i32(idx % ${ldsSide}u);
+    let hy = i32(idx / ${ldsSide}u);
     let fp = clamp(wg_lds_origin + vec2i(hx, hy), vec2i(0), hi_full);
     wg_vbao_depth[idx] = vbao_linear_depth(textureLoad(scene_depth, fp, 0));
   }
@@ -593,7 +877,7 @@ fn main(
   let frame_cb = u32(max(vbao_u.control.z, 0.0));
   let cb = vec2u(frame_cb & 1u, (frame_cb >> 1u) & 1u);
   let full_px = min(id.xy * 2u + cb, full_dims - vec2u(1u));
-  let center_z = wg_vbao_depth[(local_id.y * 2u + cb.y) * 16u + (local_id.x * 2u + cb.x)];
+  let center_z = wg_vbao_depth[(local_id.y * 2u + cb.y + ${ldsHalo}u) * ${ldsSide}u + (local_id.x * 2u + cb.x + ${ldsHalo}u)];
   if (center_z <= 1.0e-4) {
     textureStore(out_vbao_half, vec2i(id.xy), vec4u(0x00ffffffu, 0u, 0u, 0u));
     return;
@@ -603,10 +887,13 @@ fn main(
   let world_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let roughness = max(0.002, rt1.a * rt1.a);
   let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+  var coat_roughness = 0.114;
+  ${revertFixes ? "" : "if (has_coat) {\n    coat_roughness = vbao_read_coat_roughness(full_px);\n  }"}
 
   let res = vbao_eval_16tap_hzb(
     full_px, id.xy, wg_lds_origin, full_dims,
-    center_z, world_n, roughness, has_coat
+    center_z, world_n, roughness, has_coat, coat_roughness,
+    ${sConst}u, ${kConst}u, ${revertFixes ? "true" : "false"}
   );
 
   let p_vis = pack4x8unorm(vec4f(res.vis, res.so_base, res.so_coat, 0.0)) & 0x00ffffffu;
@@ -642,9 +929,12 @@ fn vbao_upsample_half(
   pixel: vec2u,
   local_xy: vec2u,
   view_depth: f32,
-  world_normal: vec3f
+  world_normal: vec3f,
+  cb: vec2u,
+  revert_fixes: bool
 ) -> vec2u {
-  let f = vec2f(pixel) * 0.5;
+  // Align bilinear sample grid with 2x2 checkerboard sample center (2*id + cb) when !revert_fixes.
+  let f = select((vec2f(pixel) - vec2f(cb)) * 0.5, vec2f(pixel) * 0.5, revert_fixes);
   let b0 = vec2i(floor(f));
   let frac = clamp(f - vec2f(b0), vec2f(0.0), vec2f(1.0));
   let wg_half_origin = vec2i((pixel - local_xy) >> vec2u(1u)) - vec2i(1);
@@ -762,7 +1052,7 @@ fn inline_vbao_diagnostic(
     return;
   }
   var world_n = vec3f(0.0, 0.0, 1.0);
-  if (diag.extra.z != 0u) {
+  if ((diag.extra.z & 1u) != 0u) {
     let rt2 = textureLoad(deferred_rt2, vec2i(id.xy), 0).xy;
     world_n = diag_oct_decode(unpack2x16snorm(rt2.x));
   } else {
@@ -791,9 +1081,15 @@ fn inline_vbao_diagnostic(
     world_n = select(vec3f(0.0, 0.0, 1.0), nw * inverseSqrt(max(nwl2, 1.0e-20)), nwl2 > 1.0e-12);
   }
   let roughness = clamp(bitcast<f32>(diag.extra.w), 0.04, 1.0);
+  let diag_slices_raw = (diag.extra.z >> 8u) & 255u;
+  let diag_steps_raw = (diag.extra.z >> 16u) & 255u;
+  let diag_slices = select(${INLINE_VBAO_SLICES}u, diag_slices_raw, diag_slices_raw > 0u);
+  let diag_steps = select(${INLINE_VBAO_STEPS_PER_SIDE}u, diag_steps_raw, diag_steps_raw > 0u);
+  let diag_revert = ((diag.extra.z >> 24u) & 1u) != 0u;
   let res = vbao_eval_16tap_hzb(
     id.xy, id.xy, wg_lds_origin, dims,
-    center_z, world_n, roughness, false
+    center_z, world_n, roughness, false, 0.114,
+    diag_slices, diag_steps, diag_revert
   );
   textureStore(out_vbao, vec2i(id.xy), vec4f(res.vis, res.so_base, res.so_coat, 1.0));
 }

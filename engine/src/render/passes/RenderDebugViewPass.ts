@@ -24,7 +24,6 @@ import type { PackedVisibilityDebugSource } from "./PackedVisibilityPass.js";
 import {
   DEPTH_DEBUG_WGSL,
   ambientOcclusionDebugWgsl,
-  xeGtaoIntermediateDebugWgsl,
   MESHLET_ID_DEBUG_WGSL,
   PACKED_VISIBILITY_DEBUG_RESOLVE_WGSL,
   RENDER_DEBUG_VIEW_FORMAT,
@@ -134,30 +133,7 @@ export class RenderDebugViewPass {
         uniformEntry(2)
       ])
     );
-    for (const { view, mode, mip } of aoDiagnosticModes) {
-      this.scalarAoPipelines.set(
-        view,
-        createPipeline(`Render debug/V3 scalar ${view}`, xeGtaoIntermediateDebugWgsl(mode, mip, false), [
-          mode === "normal" || mode === "edges" ? uintTextureEntry(0) : floatTextureEntry(0),
-          depthTextureEntry(1),
-          uniformEntry(2)
-        ])
-      );
-    }
     this.pipelines = new Map([
-      ...aoDiagnosticModes.map(
-        ({ view, mode, mip }) =>
-          [
-            view,
-            createPipeline(`Render debug/${view}`, xeGtaoIntermediateDebugWgsl(mode, mip), [
-              mode === "normal" || mode === "raw" || mode === "edges"
-                ? uintTextureEntry(0)
-                : floatTextureEntry(0),
-              depthTextureEntry(1),
-              uniformEntry(2)
-            ])
-          ] as [RenderDebugView, CachedRenderPipelineDescriptor]
-      ),
       [
         RenderDebugViewValue.AmbientOcclusion,
         createPipeline("Render debug/Screen AO", ambientOcclusionDebugWgsl(true), [
@@ -545,9 +521,8 @@ function inputResourceIds(
     if (resources.nativeSurface === undefined) throw new Error("Native debug requires the real opaque Surface output");
     return [resources.nativeSurface, resources.depth];
   }
-  const diagnostic = aoDiagnosticModes.find((entry) => entry.view === view);
-  if (diagnostic) {
-    throw new Error(`RenderDebugViewPass '${view}' retired in Card H/M5 (inline 32-bit VBAO)`);
+  if (retiredAoDiagnosticViews.has(view)) {
+    throw new Error(`RenderDebugViewPass '${view}' retired (32-bit VBAO replaced legacy AO passes)`);
   }
   switch (view) {
     case RenderDebugViewValue.VisibilityKey:
@@ -606,22 +581,18 @@ function inputResourceIds(
   }
 }
 
-const aoDiagnosticModes: readonly {
-  view: RenderDebugView;
-  mode: "raw" | "edges" | "normal" | "depth";
-  mip: number;
-}[] = [
-  { view: RenderDebugViewValue.AoSpatial, mode: "raw", mip: 0 },
-  { view: RenderDebugViewValue.AoTemporal, mode: "raw", mip: 0 },
-  { view: RenderDebugViewValue.AoRaw, mode: "raw", mip: 0 },
-  { view: RenderDebugViewValue.AoEdges, mode: "edges", mip: 0 },
-  { view: RenderDebugViewValue.AoNormal, mode: "normal", mip: 0 },
-  { view: RenderDebugViewValue.AoViewDepth, mode: "depth", mip: 0 },
-  { view: RenderDebugViewValue.AoDepthMip1, mode: "depth", mip: 1 },
-  { view: RenderDebugViewValue.AoDepthMip2, mode: "depth", mip: 2 },
-  { view: RenderDebugViewValue.AoDepthMip3, mode: "depth", mip: 3 },
-  { view: RenderDebugViewValue.AoDepthMip4, mode: "depth", mip: 4 }
-];
+const retiredAoDiagnosticViews = new Set<RenderDebugView>([
+  RenderDebugViewValue.AoSpatial,
+  RenderDebugViewValue.AoTemporal,
+  RenderDebugViewValue.AoRaw,
+  RenderDebugViewValue.AoEdges,
+  RenderDebugViewValue.AoNormal,
+  RenderDebugViewValue.AoViewDepth,
+  RenderDebugViewValue.AoDepthMip1,
+  RenderDebugViewValue.AoDepthMip2,
+  RenderDebugViewValue.AoDepthMip3,
+  RenderDebugViewValue.AoDepthMip4
+]);
 
 function requireOptionalTexture(view: RenderDebugView, resource: ResourceId | null): ResourceId {
   if (resource === null) throw new Error(`RenderDebugViewPass requires '${view}' producer output`);

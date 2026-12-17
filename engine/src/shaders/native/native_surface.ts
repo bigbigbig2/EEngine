@@ -1,7 +1,6 @@
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../../render/environment/CloudResources.js";
-import { XE_GTAO_DIRECTIONAL_WGSL } from "../../render/ao/XeGtaoDirectionalAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl, nativeGeometryUsesSample } from "./native_geometry_inputs.js";
 import {
@@ -438,6 +437,32 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   let base = vec2i(floor(grid));
   let fraction = grid - floor(grid);
   // Zero-array 4-corner C0 bilinear gather (avoids local-memory spill from indexed arrays on DXC/Turing).
+  // M3 exact projective 3D plane-distance guard: rejects parallel offset step planes (e.g. 24 cm wall ribs,
+  // 18 cm louvers, 15 cm stairs, 5 cm thin walls) where relative depth is only 2-3% yet plane_dist >> max_plane,
+  // with exact 0.0 plane distance on flat oblique walls and < 0.001 m on smooth curved spheres.
+  let plane_guard_on = has_normal && (settings.source_payload.x & 16384u) == 0u;
+  let vm_gi = settings.view_matrix;
+  let vp_gi = settings.view_projection;
+  let cam_r_gi = vec3f(vm_gi[0].x, vm_gi[1].x, vm_gi[2].x);
+  let cam_u_gi = vec3f(vm_gi[0].y, vm_gi[1].y, vm_gi[2].y);
+  let cam_b_gi = vec3f(vm_gi[0].z, vm_gi[1].z, vm_gi[2].z);
+  let p00_gi = dot(vec3f(vp_gi[0].x, vp_gi[1].x, vp_gi[2].x), cam_r_gi);
+  let p11_gi = dot(vec3f(vp_gi[0].y, vp_gi[1].y, vp_gi[2].y), cam_u_gi);
+  let p02_gi = dot(vec3f(vp_gi[0].x, vp_gi[1].x, vp_gi[2].x), cam_b_gi);
+  let p12_gi = dot(vec3f(vp_gi[0].y, vp_gi[1].y, vp_gi[2].y), cam_b_gi);
+  let inv_p00_gi = 1.0 / select(1.0, p00_gi, abs(p00_gi) > 1.0e-4);
+  let inv_p11_gi = 1.0 / select(1.0, p11_gi, abs(p11_gi) > 1.0e-4);
+  let inv_dim_gi = 1.0 / max(dim, vec2f(1.0));
+  let cur_uv_gi = (vec2f(pixel) + vec2f(0.5)) * inv_dim_gi;
+  let cur_pv_gi = vec3f(
+    (cur_uv_gi.x * 2.0 - 1.0 + p02_gi) * inv_p00_gi * view_depth,
+    (1.0 - cur_uv_gi.y * 2.0 + p12_gi) * inv_p11_gi * view_depth,
+    -view_depth
+  );
+  let cur_nv_gi = (vm_gi * vec4f(guide_normal, 0.0)).xyz;
+  let max_plane_gi = max(0.04, view_depth * 0.013);
+  let cell_to_px = select(dim / max(vec2f(size), vec2f(1.0)), vec2f(16.0), is_tile16);
+
   let fx = fraction.x;
   let fy = fraction.y;
   var sh_r = ${H4}(0.0);
@@ -450,11 +475,49 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     let dy = i32(c >> 1u);
     let at = clamp(base + vec2i(dx, dy), vec2i(0), size - vec2i(1));
     let bw = max(select(1.0 - fx, fx, dx != 0) * select(1.0 - fy, fy, dy != 0), 0.01);
-    // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
+    // Prune first using lightweight binding 19 (8 B); decode tap normal ONCE per corner (-8 inverseSqrt/px).
     let probe_meta = textureLoad(native_gi_meta, at, 0);
-    let weight = bw * native_gi_geometry_weight(probe_meta, view_depth, guide_normal, has_normal);
+    if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {
+      continue;
+    }
+    let rel_c = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
+    if rel_c > 0.22 {
+      continue;
+    }
+    var tap_n = guide_normal;
+    var normal_weight = 1.0;
+    if has_normal {
+      tap_n = native_gi_oct_decode(probe_meta.xy);
+      let normal_dot = dot(tap_n, guide_normal);
+      if normal_dot < 0.70 {
+        continue;
+      }
+      let n_taper = saturate((normal_dot - 0.70) * (1.0 / 0.30));
+      let nd2 = normal_dot * normal_dot;
+      normal_weight = n_taper * n_taper * nd2 * nd2;
+    }
+    var weight = bw * smoothstep(0.14, 0.015, rel_c) * exp(-rel_c * 14.0) * normal_weight;
     if weight < 1e-5 {
       continue;
+    }
+    if plane_guard_on && abs(probe_meta.b - view_depth) > view_depth * 0.006 {
+      let tap_uv = (vec2f(at) + vec2f(0.5)) * cell_to_px * inv_dim_gi;
+      let hz = probe_meta.b;
+      let tap_pv = vec3f(
+        (tap_uv.x * 2.0 - 1.0 + p02_gi) * inv_p00_gi * hz,
+        (1.0 - tap_uv.y * 2.0 + p12_gi) * inv_p11_gi * hz,
+        -hz
+      );
+      let tap_nv = (vm_gi * vec4f(tap_n, 0.0)).xyz;
+      let dp_v = tap_pv - cur_pv_gi;
+      let d_plane = max(abs(dot(dp_v, cur_nv_gi)), abs(dot(dp_v, tap_nv)));
+      if d_plane >= max_plane_gi {
+        continue;
+      }
+      weight *= 1.0 - smoothstep(max_plane_gi * 0.5, max_plane_gi, d_plane);
+      if weight < 1e-5 {
+        continue;
+      }
     }
     let raw1 = textureLoad(native_gi_sh1, at, 0);
     let sky_conf = unpack2x16float(raw1.z);
@@ -467,7 +530,7 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
     let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
     // Card H/M5 V3 hemispherical-window dipole transport (flat wall: dn == 0; curved sphere: 1.000).
-    let dn = select(vec3f(0.0), guide_normal - native_gi_oct_decode(probe_meta.xy), has_normal);
+    let dn = select(vec3f(0.0), guide_normal - tap_n, has_normal);
     sh_r += ${H4}(vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn)) * wh;
     sh_g += ${H4}(vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn)) * wh;
     sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn)) * wh;
@@ -535,7 +598,23 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         }
         continue;
       }
-      let weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
+      var tap_d_plane = 0.0;
+      if plane_guard_on && abs(pm.b - view_depth) > view_depth * 0.006 {
+        let tap_uv = (vec2f(at) + vec2f(0.5)) * cell_to_px * inv_dim_gi;
+        let hz = pm.b;
+        let tap_pv = vec3f(
+          (tap_uv.x * 2.0 - 1.0 + p02_gi) * inv_p00_gi * hz,
+          (1.0 - tap_uv.y * 2.0 + p12_gi) * inv_p11_gi * hz,
+          -hz
+        );
+        let tap_nv = (vm_gi * vec4f(native_gi_oct_decode(pm.xy), 0.0)).xyz;
+        let dp_v = tap_pv - cur_pv_gi;
+        tap_d_plane = max(abs(dot(dp_v, cur_nv_gi)), abs(dot(dp_v, tap_nv)));
+      }
+      var weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
+      if plane_guard_on && tap_d_plane > 0.0 {
+        weight *= 1.0 - smoothstep(max_plane_gi * 0.5, max_plane_gi, tap_d_plane);
+      }
       if weight > 1e-5 {
         let raw1 = textureLoad(native_gi_sh1, at, 0);
         let sky_conf = unpack2x16float(raw1.z);
@@ -559,6 +638,9 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       var raw_nd = 1.0;
       if has_normal {
         raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
+      }
+      if plane_guard_on && raw_nd > 0.80 && tap_d_plane > max_plane_gi * 1.25 {
+        continue;
       }
       let is_crease = rel <= 0.24 && raw_nd >= 0.20;
       let is_rim = !is_crease && rel <= 0.20 && raw_nd >= -0.35;
@@ -1619,8 +1701,7 @@ ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${localContactShadows ? `@group(1) @binding(${NATIVE_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
-  // Card H/M5: ContactAoPass retired (0 standalone AO texture); opaque deferred Pass 2B runs inline
-  // 32-bit VBAO + Bitmask-GGX. Non-deferred/forward fallback bins use material-baked occlusion only.
+  // Opaque deferred Pass 2B runs 32-bit VBAO + Bitmask-GGX; forward fallback uses material occlusion only.
   return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);
 }
 fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal: vec3f, direction: vec3f, pixel: vec2u, view_depth: f32, occlusion: NativeSurfaceOcclusion) -> vec3f {
@@ -1628,7 +1709,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   if (lighting_mode == 1u || lighting_mode == 4u || lighting_mode == 5u || lighting_mode == 8u) {
     return vec3f(0.0);
   }
-  // XeGTAO sample evaluateIBL: steer only diffuse IBL, not resolved GI.
+  // Bent normal steers only diffuse IBL, not resolved GI.
   var diffuse_direction = normal;
   ${
     profile.ambientOcclusion === "directional"

@@ -22,7 +22,7 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "vt.bc7-transcode-rate",
   "vt.feedback-rate",
   "geometry.page-streaming-mod8",
-  "ao.xegtao-noise-rotation",
+  "ao.vbao-noise-rotation",
   // M1 GI surface cache / screen probes (revert = pre-change path, lighting architecture §8.1 rule 2)
   "revert.gi-probe-clamps",
   "revert.gi-screen-diffuse",
@@ -80,7 +80,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m2-sun-temporal-reproj",
   "revert.m2-megalights-roofline",
   "revert.m2-local-vsm-seam",
-  "revert.m2-shv-decouple-fog"
+  "revert.m2-shv-decouple-fog",
+  // M3 near-field 32-bit VBAO & multi-bounce unbiased diffuse GI (SHaRC 2.0 + ScreenProbes + Merged-CWBVH-8)
+  "revert.m3-vbao-fixes",
+  "revert.m3-gi-energy-conservation",
+  "revert.m3-gi-cwbvh8",
+  "revert.m3-gi-dynamic-shading",
+  "revert.m3-gi-roofline-split"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];
