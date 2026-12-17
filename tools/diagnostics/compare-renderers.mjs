@@ -383,7 +383,7 @@ async function main() {
   const t1Options = {
     ...(args.reference ? T1_JUDGE : {}),
     ...(args.noCaustics ? { caustics: false } : {}),
-    ...(args.maxBounces !== undefined ? { maxBounces: args.maxBounces } : {}),
+    ...(args.maxBounces !== undefined ? { maxBounces: args.maxBounces } : compare.maxBounces !== undefined ? { maxBounces: compare.maxBounces } : {}),
     ...(args.lobeBounces ? { lobeBounces: args.lobeBounces } : {}),
     ...(compare.directIbl ? { directIbl: true } : {}),
     seed: args.seed

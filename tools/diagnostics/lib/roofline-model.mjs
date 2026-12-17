@@ -168,7 +168,7 @@ export function buildViewportContext({
   const probeGridHeight = Math.ceil(internalHeight / probeTile);
   const probeCount = probeGridWidth * probeGridHeight;
   const tracedProbes = probeCheckerboard ? Math.ceil(probeGridWidth / 2) * probeGridHeight : probeCount;
-  const probeOctCells = raysPerProbe >= 32 ? 64 : 16; // 8x8 in quality (32 spp), 4x4 in performance (8 spp)
+  const probeOctCells = 64; // M3 unified 8x8 hemisphere octahedral atlas across performance (8 spp) and quality (32 spp)
   const pixelDenoiseDiv = raysPerProbe >= 32 ? 2 : 4; // half-res in quality, quarter-res in performance
   const pixelDenoiseCount = Math.ceil(internalWidth / pixelDenoiseDiv) * Math.ceil(internalHeight / pixelDenoiseDiv);
   return {
@@ -202,7 +202,7 @@ export function buildViewportContext({
   };
 }
 
-// Serialized dispatches inside Scope 241 (`GiScreenProbes.ts` "GI/ScreenProbes" exact 13-dispatch order).
+// Serialized steady-state dispatches inside Scope 241 (`GiScreenProbes.ts` "GI/ScreenProbes" M3 lean 10-stage order).
 const FUSED_SCREEN_STAGES = Object.freeze([
   "GI/screen probe placement",
   "GI/screen march",
@@ -213,9 +213,6 @@ const FUSED_SCREEN_STAGES = Object.freeze([
   "GI/screen oct spatial & SH",
   "GI/screen probe SH spatial s1",
   "GI/screen probe env SH spatial",
-  "GI/screen probe SH spatial s2",
-  "GI/screen probe SH spatial s4",
-  "GI/screen probe SH spatial s8",
   "GI/screen edge stabilize"
 ]);
 
@@ -1287,11 +1284,11 @@ const RULES = [
       return {
         activeElements: c.probeCount * octCells,
         unit: "probe-texels",
-        readBytes: c.probeCount * octCells * 8 * 9 + c.probeCount * 32,
+        readBytes: c.probeCount * octCells * (8 + 4) * 5 + c.probeCount * 32, // 5-tap axial (oct_cur 8B + oct_sky 4B)
         writeBytes: c.probeCount * (octCells * 8 + 64), // octFiltered + SH_local + SH_env + world-cache feedback
-        flops: c.probeCount * octCells * 160,
-        texels: c.probeCount * octCells * 9,
-        note: "Screen-probe 3x3 octahedral parallax reuse + SH projection + world-cache feedback"
+        flops: c.probeCount * octCells * 112,
+        texels: c.probeCount * octCells * 5,
+        note: "Screen-probe 5-tap axial 8x8 octahedral reuse + SH projection + world-cache feedback"
       };
     }
   },

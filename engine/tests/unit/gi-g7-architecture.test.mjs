@@ -35,7 +35,7 @@ test("Wave 3 GiWorldSdf frustum-forward scroll ranks forward pages strictly ahea
 
 test("Wave 3 two-stage safe ray origin, coplanar probe attenuation, and confidence-gated native specular", () => {
   const trace4 = giScreenProbeScreenTraceWgsl(false, 4);
-  assert.ok(trace4.includes("let screenBias = clamp(0.02 + 0.005 * geom.positionDepth.w, 0.02, 0.045);"));
+  assert.ok(trace4.includes("let screenBias = clamp(0.010 + 0.002 * geom.positionDepth.w, 0.010, 0.030);"));
   assert.ok(trace4.includes("let minBias = select(0.095, 0.21, outsideFine);"));
 
   const spat4 = giScreenProbeOctSpatialShWgsl(4);

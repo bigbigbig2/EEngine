@@ -667,7 +667,7 @@ def configure(scene, width, height, samples, bounces, denoise, caustics=False, t
         scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
         scene.cycles.denoising_prefilter = "ACCURATE"
     scene.cycles.max_bounces = bounces
-    scene.cycles.diffuse_bounces = lobes.get("diffuse") if lobes.get("diffuse") is not None else min(bounces, 6)
+    scene.cycles.diffuse_bounces = lobes.get("diffuse") if lobes.get("diffuse") is not None else (bounces if bounces >= 16 else min(bounces, 6))
     scene.cycles.glossy_bounces = lobes.get("glossy") if lobes.get("glossy") is not None else min(bounces, 6)
     scene.cycles.transmission_bounces = lobes.get("transmission") if lobes.get("transmission") is not None else min(bounces, 8)
     scene.cycles.transparent_max_bounces = 16

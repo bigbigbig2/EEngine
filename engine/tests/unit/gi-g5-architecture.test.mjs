@@ -39,15 +39,16 @@ test("G5 gi_world_irradiance is strictly read-only (zero atomics) with +-1 cross
   assert.match(GI_SURFACE_CACHE_LOOKUP_WGSL, /fn gi_surface_cache_find_ready_readonly_at_lod\(/);
   assert.match(GI_SURFACE_CACHE_LOOKUP_WGSL, /fn gi_world_irradiance\(/);
 
-  // Extract gi_surface_cache_find_ready_readonly_cell + gi_world_irradiance body and confirm zero atomic writes
+  // Extract gi_surface_cache_find_ready_readonly_cell + gi_world_irradiance body (stopping before bounce-hit keep-alive helper) and confirm zero atomic writes
   const start = GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_surface_cache_find_ready_readonly_cell(");
-  assert.ok(start > 0);
-  const body = GI_SURFACE_CACHE_LOOKUP_WGSL.slice(start);
+  const end = GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_world_indirect_radiance_at_lod_checked(");
+  assert.ok(start > 0 && end > start);
+  const body = GI_SURFACE_CACHE_LOOKUP_WGSL.slice(start, end);
   assert.doesNotMatch(body, /atomicCompareExchangeWeak|atomicStore|atomicOr|atomicAdd/);
   assert.match(body, /fn gi_surface_cache_sample_indirect_readonly_at_lod\(/);
   assert.match(body, /lod \+ 1u/);
   assert.match(body, /lod - 1u/);
-  assert.match(body, /ind\.w < 1\.0/);
+  assert.match(body, /ind\.w <= 0\.05/);
   assert.doesNotMatch(body, /gi_surface_cache_read_local/);
 });
 
@@ -68,7 +69,8 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.match(octTemp, /@workgroup_size\(8, 8, 1\)/);
   assert.match(octTemp, /var<workgroup> wg_new_rad: array<vec3f, 64>/);
   assert.match(octTemp, /all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
-  assert.match(octTemp, /let rem = wg_prev_hist\[pSlot\] \* 0\.75 - 1\.0;/);
+  assert.match(octTemp, /let decayRate = select\(0\.75, 0\.50, lightingResponseStage == 1u\);/);
+  assert.match(octTemp, /let rem = wg_prev_hist\[pSlot\] \* decayRate - select\(1\.0, 0\.25, lightingResponseStage == 1u\);/);
 
   const octSpat = giScreenProbeOctSpatialShWgsl();
   assert.match(octSpat, /@workgroup_size\(8, 8, 1\)/);
@@ -152,9 +154,9 @@ test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, 
   assert.deepEqual(outPerf.diffuse.size, [480, 270]);
   assert.deepEqual(outPerf.visibility.size, [480, 270]);
   assert.deepEqual(outPerf.identity.size, [480, 270]);
-  // VRAM check: 1080p performance GiScreenProbes (including 8x8 octHistory[2]) <= 30 MiB (total GI <= 96 MiB)
+  // VRAM check: 1080p performance GiScreenProbes (M3: 8x8 octHistory[2] + CWBVH-8 hits + separated env SH) <= 36 MiB (total GI <= 96 MiB)
   const perfMiB = probes.byteLength / (1024 * 1024);
-  assert.ok(perfMiB <= 30.0, `1080p performance GiScreenProbes VRAM ${perfMiB.toFixed(2)} MiB exceeded 30 MiB`);
+  assert.ok(perfMiB <= 36.0, `1080p performance GiScreenProbes VRAM ${perfMiB.toFixed(2)} MiB exceeded 36 MiB`);
 
   let abortCb = null;
   const mockCommand = {

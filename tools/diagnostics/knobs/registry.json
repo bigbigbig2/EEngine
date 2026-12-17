@@ -206,14 +206,14 @@
       }
     },
     {
-      "id": "ao.xegtao-noise-rotation",
+      "id": "ao.vbao-noise-rotation",
       "owner": "ao",
-      "source": "engine/src/render/ao/XeGtaoNoise.ts:13",
-      "behavior": "64-frame temporal noise rotation relying on temporal accumulation",
+      "source": "engine/src/shaders/ao/inline_vbao.ts",
+      "behavior": "64-frame temporal 2x2 checkerboard & IGN noise rotation relying on temporal accumulation",
       "trigger": "temporal consumer present",
       "switch": {
         "kind": "capture-override",
-        "override": "ao.xegtao-noise-rotation",
+        "override": "ao.vbao-noise-rotation",
         "t2": false,
         "caveat": "off = fixed noise phase (rotation is temporal supersampling, not throttling); excluded from the T2 set"
       }

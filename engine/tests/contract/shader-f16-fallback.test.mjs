@@ -44,8 +44,8 @@ test("M4: Pass 2B Env/GI and Pass 2G Half-Res GI emit clean f32 fallback, valid 
   for (const code of [f32Code, f16Code]) {
     assert.match(code, /deferred_upsample_half_gi\(/);
     assert.match(code, /if\s*\(gi_weight < 0\.9999\)/);
-    assert.match(code, /if\s*\(gi_far_fade > 1\.0e-4 \|\| base_spec_occ > 1\.0e-4\)/);
-    assert.match(code, /if\s*\(gi_far_fade > 1\.0e-4 \|\| coat_spec_occ > 1\.0e-4\)/);
+    assert.match(code, /if\s*\(gi_fade < 0\.9999 \|\| gi_far_fade > 1\.0e-4 \|\| base_spec_occ > 1\.0e-4\)/);
+    assert.match(code, /if\s*\(gi_fade < 0\.9999 \|\| gi_far_fade > 1\.0e-4 \|\| coat_spec_occ > 1\.0e-4\)/);
   }
 });
 
@@ -75,7 +75,7 @@ test("M4: Pass 2B isolates VSM VGPRs into zero-V5 Sun Shadow Pass and gates Sun 
   const shadowPass2B = opaqueDeferredEnvGiWgsl({ ...ENV_PROFILE, sunShadows: true, vsmFilter: "pcf", clouds: true }, NATIVE_GI_DIFFUSE_WGSL, false);
   assert.doesNotMatch(shadowPass2B, /vsm_sample_directional\(/);
   assert.match(shadowPass2B, /sun_shadow_mask/);
-  const sunShadowCode = opaqueDeferredSunShadowWgsl("pcf", true);
+  const sunShadowCode = opaqueDeferredSunShadowWgsl("stable-pcf");
   assert.match(sunShadowCode, /vsm_sample_directional\(/);
   assert.match(sunShadowCode, /sun_active/);
 });

@@ -420,6 +420,7 @@ async function main() {
     const t1BaseOpts = {
       ...(args.reference ? T1_JUDGE : T1_DEFAULTS),
       ...(compare.directIbl ? { directIbl: true } : {}),
+      ...(compare.maxBounces !== undefined ? { maxBounces: compare.maxBounces } : {}),
       ...(args.samples !== null ? { samples: args.samples } : {}),
       seed: args.seed
     };

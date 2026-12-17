@@ -10,10 +10,11 @@ import {
   globalIlluminationSettings
 } from "../../.test-dist/render/gi/GlobalIlluminationSettings.js";
 import {
-  XE_GTAO_PREP_BYTES,
-  packXeGtaoPreparation
-} from "../../.test-dist/render/ao/XeGtaoPreparationAbi.js";
-import { vbaoHalfResComputeWgsl } from "../../.test-dist/shaders/ao/inline_vbao.js";
+  INLINE_VBAO_MICRO_RADIUS_M,
+  INLINE_VBAO_PARAMS_BYTES,
+  packInlineVbaoParams,
+  vbaoHalfResComputeWgsl
+} from "../../.test-dist/shaders/ao/inline_vbao.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings
@@ -64,36 +65,41 @@ test("Modular Lumen Step 1A: GI Short-Range AO narrows near radius and restores 
     farRadiusMeters: 0
   });
 
-  // Packing ABI: preserves 96 B layout; appends far radius & fade range in output_control.yzw only when active.
+  // Packing ABI (migrated to 32-bit VBAO): preserves 48 B layout; caps effective radius to 0.35 m when GI is active.
   const proj = new Float32Array(16);
   proj[0] = 1.5;
   proj[5] = 2;
   proj[14] = 0.1;
-  const plain = packXeGtaoPreparation({
+  const plain = packInlineVbaoParams({
     width: 640,
     height: 360,
     projection: proj,
     radiusMeters: 1.25,
     metersPerWorldUnit: 1,
-    strength: 0.75
+    strength: 0.75,
+    finalValuePower: 2.2,
+    noiseIndex: 0,
+    giActive: false
   });
-  assert.equal(plain.byteLength, XE_GTAO_PREP_BYTES);
-  assert.deepEqual([...new Float32Array(plain, 80)], [0.75, 0, 0, 0]);
+  assert.equal(plain.byteLength, INLINE_VBAO_PARAMS_BYTES);
+  assert.ok(Math.abs(plain[6] - 1.25) < 1e-6, "GI inactive preserves full radius");
+  assert.ok(Math.abs(plain[8] - 0.75) < 1e-6);
+  assert.equal(plain[11], 0);
 
-  const coupled = packXeGtaoPreparation({
+  const coupled = packInlineVbaoParams({
     width: 640,
     height: 360,
     projection: proj,
-    radiusMeters: 0.35,
-    farRadiusMeters: 1.25,
+    radiusMeters: 1.25,
     metersPerWorldUnit: 0.5,
-    strength: 0.75
+    strength: 0.75,
+    finalValuePower: 2.2,
+    noiseIndex: 3,
+    giActive: true
   });
-  const outCtrl = [...new Float32Array(coupled, 80)];
-  assert.ok(Math.abs(outCtrl[0] - 0.75) < 1e-6);
-  assert.ok(Math.abs(outCtrl[1] - 2.5) < 1e-6, "farRadius in world units = 1.25 / 0.5 = 2.5");
-  assert.ok(Math.abs(outCtrl[2] - 48) < 1e-6, "farFadeStart in world units = 24 / 0.5 = 48");
-  assert.ok(Math.abs(outCtrl[3] - 62) < 1e-6, "farFadeEnd in world units = 31 / 0.5 = 62");
+  assert.ok(Math.abs(coupled[6] - INLINE_VBAO_MICRO_RADIUS_M) < 1e-6, "GI active caps micro radius to 0.35 m");
+  assert.ok(Math.abs(coupled[8] - 0.75) < 1e-6);
+  assert.equal(coupled[11], 1);
 
   const wgsl = vbaoHalfResComputeWgsl();
   assert.match(wgsl, /out_vbao_half/);

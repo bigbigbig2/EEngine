@@ -20,11 +20,11 @@ test("Wave 3 Pass 2B2 reads shared half-res PrevLitHistory (rgba16float + r32flo
   assert.ok(resolve.includes("gi_prev_lit_hdr: texture_2d<f32>"));
   assert.ok(resolve.includes("gi_prev_lit_depth: texture_2d<f32>"));
   assert.ok(resolve.includes("gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0)"));
-  assert.ok(resolve.includes("gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
+  assert.ok(resolve.includes("gi_world_radiance_probe_ex("), "must keep Surface Cache fallback");
 });
 
-test("Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes preserve exact 2*pi solid angle", () => {
-  assert.equal(giScreenProbeOctSize("performance"), 4);
+test("M3 unified 8x8 octahedral probes (and 4x4 shader variant) preserve exact 2*pi solid angle", () => {
+  assert.equal(giScreenProbeOctSize("performance"), 8);
   assert.equal(giScreenProbeOctSize("quality"), 8);
 
   for (const octSize of [4, 8]) {
@@ -74,11 +74,14 @@ test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolati
   assert.ok(!/rg16float/.test(src));
 });
 
-test("Pass 3B uses 2x2 bilinear octahedral neighbor lookup, live pre_exposure scale, and decoupled octFiltered sky visibility", () => {
+test("Pass 3B uses single nearest-cell lookup on 8x8 oct, live pre_exposure scale, and decoupled octFiltered sky visibility (optional legacy probeClamps)", () => {
   const src = giScreenProbeOctSpatialShWgsl(8);
   assert.ok(src.includes("let fCoord = nOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"));
-  assert.ok(src.includes("if (gi_probe_params.prevDims.w & 8u) != 0u && tapCount >= 5u && wAcc > maxTapW + 1e-4 {"));
-  assert.ok(src.includes("if maxTapLum > remMeanLum * 6.0 + 0.002 * curScale {"));
+  assert.ok(src.includes("let tc = clamp(vec2i(round(fCoord)), vec2i(0), vec2i(octMax));"));
+  assert.ok(!src.includes("maxTapLum > remMeanLum * 6.0"), "biased brightest-tap rejection must be dead-stripped in production");
+  const clampSrc = giScreenProbeOctSpatialShWgsl(8, false, true, true, true);
+  assert.ok(clampSrc.includes("if (gi_probe_params.prevDims.w & 8u) != 0u && tapCount >= 5u && wAcc > maxTapW + 1e-4 {"));
+  assert.ok(clampSrc.includes("if maxTapLum > remMeanLum * 6.0 + 0.002 * curScale {"));
 });
 
 test("Wave 3 Single-Pass Edge Stabilizer replaces 3-pass Pixel Temporal + A-Trous with 10.2 KiB LDS disocclusion polish", () => {

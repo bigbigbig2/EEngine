@@ -209,7 +209,7 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
 
   // Verify Option 3B half-res VBAO compute pass + zero-barrier Pass 2B 6x6 LDS upsample WGSL wiring.
   assert.equal(INLINE_VBAO_HALF_TEX_FORMAT, "rg32uint");
-  assert.equal(INLINE_VBAO_HALF_UNIFORM_BYTES, 128);
+  assert.equal(INLINE_VBAO_HALF_UNIFORM_BYTES, 144);
   const halfUbo = new Uint32Array(
     packVbaoHalfUniforms(
       {
@@ -221,7 +221,8 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
         strength: 1,
         finalValuePower: 2.2,
         noiseIndex: 7,
-        giActive: true
+        giActive: true,
+        mode: "directional"
       },
       960,
       540,
@@ -233,10 +234,14 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
   assert.equal(halfUbo[29], 540);
   assert.equal(halfUbo[30], 1920);
   assert.equal(halfUbo[31], 1080);
+  assert.equal(halfUbo[32], 3);
+  assert.equal(halfUbo[33], 4);
 
   const vbaoHalfWgsl = vbaoHalfResComputeWgsl();
   assert.match(vbaoHalfWgsl, /var<workgroup> wg_vbao_depth: array<f32, 256>;/);
   assert.match(vbaoHalfWgsl, /var vbao_depth_pyramid: texture_2d<f32>;/);
+  assert.match(vbaoHalfWgsl, /vbao_closure_pool/);
+  assert.match(vbaoHalfWgsl, /vbao_read_coat_roughness/);
   assert.match(vbaoHalfWgsl, /vbao_bitmask_ggx_slice/);
   assert.match(vbaoHalfWgsl, /texture_storage_2d<rg32uint, write>/);
 
@@ -259,6 +264,8 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
   assert.match(wgslOn, new RegExp(`@group\\(0\\) @binding\\(${OPAQUE_DEFERRED_VBAO_HALF_BINDING}\\) var vbao_half_in: texture_2d<u32>;`));
   assert.match(wgslOn, /var<workgroup> wg_vbao_half: array<vec2u, 36>;/);
   assert.match(wgslOn, /vbao_upsample_half/);
+  assert.match(wgslOn, /vbao_hfrac/);
+  assert.match(wgslOn, /vp_wn_l/);
   assert.match(wgslOn, /vbao_conditional_range_split_ratio/);
   assert.doesNotMatch(wgslOff, /wg_vbao_half|vbao_half_in|vbao_upsample_half/);
 

@@ -3,7 +3,15 @@
 // Its existing dependencies provide the unchanged BRDF/geometry/VSM kernels.
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL } from "/engine/.test-dist/debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "/engine/.test-dist/render/environment/CloudResources.js";
-import { XE_GTAO_DIRECTIONAL_WGSL } from "/engine/.test-dist/render/ao/XeGtaoDirectionalAbi.js";
+const XE_GTAO_DIRECTIONAL_WGSL = /* wgsl */ `
+fn xe_decode_directional(bits: u32) -> vec4f {
+  let x = f32(bits & 255u) / 255.0 * 2.0 - 1.0;
+  let y = f32((bits >> 8u) & 255u) / 255.0 * 2.0 - 1.0;
+  let z = f32((bits >> 16u) & 255u) / 255.0 * 2.0 - 1.0;
+  let w = f32((bits >> 24u) & 255u) / 255.0;
+  return vec4f(x, y, z, w);
+}
+`;
 import { NATIVE_DIFFUSE_AO_WGSL } from "/engine/.test-dist/shaders/ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl, nativeGeometryUsesSample } from "/engine/.test-dist/shaders/native/native_geometry_inputs.js";
 import { nativePublicationAccessors, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "/engine/.test-dist/gpu/NativePublicationAbi.js";

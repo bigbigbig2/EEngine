@@ -56,7 +56,7 @@ test("U1: Pass 2B folds physical sun direct + conditional VSM directly from defe
   const gbuf = plan.facts.find((fact) => fact.product === "deferred-gbuf");
   assert.equal(gbuf?.format, "rgba32uint");
 
-  const sunShadowWgsl = opaqueDeferredSunShadowWgsl("stable-pcf", false);
+  const sunShadowWgsl = opaqueDeferredSunShadowWgsl("stable-pcf");
   assert.match(sunShadowWgsl, /vsm_sample_directional\(/);
   assert.match(sunShadowWgsl, /receives_shadow/);
   assert.doesNotMatch(sunShadowWgsl, /frame_vertex_position_v5|surface_source_load/);

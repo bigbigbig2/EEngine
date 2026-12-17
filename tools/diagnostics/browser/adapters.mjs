@@ -267,11 +267,13 @@ export const lightingParityAdapter = makeHookAdapter("lighting-parity", "parityL
 export const m0CalibrationAdapter = makeHookAdapter("m0-calibration", "m0CalibrationLab", "/modules/range-m0-calibration/index.html");
 export const surfaceVtAdapter = makeHookAdapter("range-surface-vt", "surfaceVtLab", "/modules/range-surface-vt/index.html");
 export const directShadowsAdapter = makeHookAdapter("range-direct-shadows", "directShadowsLab", "/modules/range-direct-shadows/index.html");
+export const giAoAdapter = makeHookAdapter("range-gi-ao", "giAoLab", "/modules/range-gi-ao/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
   "proving-ground": provingGroundAdapter,
   "lighting-parity": lightingParityAdapter,
   "m0-calibration": m0CalibrationAdapter,
   "range-surface-vt": surfaceVtAdapter,
-  "range-direct-shadows": directShadowsAdapter
+  "range-direct-shadows": directShadowsAdapter,
+  "range-gi-ao": giAoAdapter
 };

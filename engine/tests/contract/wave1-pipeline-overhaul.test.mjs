@@ -119,7 +119,7 @@ test("W1.3 (migrated Card H/M5): Ultra-lean half-res 32-bit VBAO + Bitmask-GGX r
   assert.equal(INLINE_VBAO_MICRO_RADIUS_M, 0.35);
   assert.equal(INLINE_VBAO_MAX_THICKNESS_M, 0.08);
   assert.equal(INLINE_VBAO_HALF_TEX_FORMAT, "rg32uint");
-  assert.equal(AO_PROFILES.fast.format, "rg16float");
+  assert.equal(AO_PROFILES.fast.format, "rg32uint");
   assert.equal(AO_PROFILES.directional.format, "rg32uint");
 
   const halfWgsl = vbaoHalfResComputeWgsl();

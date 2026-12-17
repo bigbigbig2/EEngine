@@ -47,6 +47,13 @@ export const EVENTS = Object.freeze({
     defaultPose: "dynamic-all",
     dynamics: { shutterAuto: true, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: true },
     movedCheck: "worldMovedEveryFrame"
+  },
+  // M3 60 FPS diffuse GI & VBAO dynamic sequence: bright-red sliding occlusion door + roof shutter + orbiting local lamp.
+  "gi-ao-dynamic": {
+    kind: "scene",
+    defaultPose: "dynamic-gi",
+    dynamics: { shutterAuto: true, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: false },
+    movedCheck: "worldMovedEveryFrame"
   }
 });
 
@@ -306,6 +313,7 @@ async function main() {
   // Cycles phase (no browser; Blender factory startup guarantees instant shutter use_motion_blur=False).
   const baseCyclesOpts = {
     ...(args.reference ? { ...T1_JUDGE, samples: args.samples } : { samples: args.samples }),
+    ...(caseDef.compare?.maxBounces ? { maxBounces: caseDef.compare.maxBounces } : {}),
     ...(caseDef.compare?.directIbl ? { directIbl: true } : {})
   };
   for (const c of caps) {

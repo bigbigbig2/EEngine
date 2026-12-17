@@ -335,7 +335,7 @@ test("C3 counterexample 3: insufficient device binding capacity fails cleanly be
   assert.equal(lowTex.textures.length, 0);
 
   const lowSurf = createMockDevice({ maxStorageBuffersPerShaderStage: 8 });
-  await assert.rejects(() => GiSurfaceCache.create(lowSurf.device), /maxStorageBuffersPerShaderStage >= 13/);
+  await assert.rejects(() => GiSurfaceCache.create(lowSurf.device), /maxStorageBuffersPerShaderStage >= 14/);
   assert.equal(lowSurf.buffers.length, 0);
 
   const lowMat = createMockDevice({ maxStorageBuffersPerShaderStage: 5 });

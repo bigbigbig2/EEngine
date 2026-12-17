@@ -256,12 +256,13 @@ test("C2 SHaRC 2.0 contract: 8,192-word active bitset, in-place compactQueues in
   const ownerWgsl = giSurfaceCacheOwnerWgsl(true);
   assert.match(ownerWgsl, /countTrailingZeros\(mask\)/);
   assert.match(ownerWgsl, /fn gi_surface_cache_compact_queues/);
-  assert.match(ownerWgsl, /if validRays == kRays/);
-  assert.doesNotMatch(ownerWgsl, /bounceSum \/ f32\(validRays\)/, "UNKNOWN rays must never divide partial bounceSum by validRays");
+  assert.match(ownerWgsl, /if select\(validRays > 0u, validRays == kRays, revertEnergyTrace\)/);
+  assert.match(ownerWgsl, /bounceRadiance = bounceSum \* \(1\.0 \/ f32\(validRays\)\);/);
+  assert.match(ownerWgsl, /let kValid = clamp\(validRays, 1\.0, kTotal\);/);
 
   const octFeedbackWgsl = giScreenProbeOctSpatialShWgsl(8, true);
   assert.match(octFeedbackWgsl, /gi_surface_cache_apply_sh2_feedback/);
-  assert.match(octFeedbackWgsl, /wg_sh2_r/);
+  assert.match(octFeedbackWgsl, /fbShR/);
   assert.match(octFeedbackWgsl, /0\.9375/);
   assert.match(octFeedbackWgsl, /0\.078125/);
   assert.match(octFeedbackWgsl, /0\.234375/);

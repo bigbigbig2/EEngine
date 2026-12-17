@@ -1,0 +1,13 @@
+{
+  "version": "parity-2",
+  "note": "M3 near-field VBAO & multi-bounce diffuse GI proving ground thresholds (docs/modules/M3-ao-and-diffuse-gi.md). Full multi-bounce diffuse GI + AO domain vs native Cycles.",
+  "parity": {
+    "jodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
+    "flipBelow01Min": 0.90,
+    "displaySelfCheckMaxDiff": 2,
+    "minSeedCount": 4,
+    "scorecardAllPass": false
+  }
+}

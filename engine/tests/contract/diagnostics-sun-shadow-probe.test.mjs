@@ -16,20 +16,18 @@ const PROBE_OUT = "@group(0) @binding(3) var<storage, read_write> probe_out: arr
 
 test("probe prelude is byte-identical to the production sun-shadow prelude for every profile", () => {
   for (const filter of ["point", "stable-pcf", "soft-pcss"]) {
-    for (const bendSss of [false, true]) {
-      const prod = opaqueDeferredSunShadowWgsl(filter, bendSss);
-      const probe = opaqueDeferredSunShadowProbeWgsl(filter, bendSss);
-      const prodPrelude = prod.slice(0, prod.indexOf(ENTRY)).replace(PROD_OUT, PROBE_OUT);
-      assert.ok(probe.startsWith(prodPrelude), `${filter}/${bendSss}: probe must start with the production prelude verbatim`);
-      assert.equal(probe.split(ENTRY).length, 2, "exactly one entry point");
-      assert.doesNotMatch(probe, /sun_shadow_out/);
-      assert.match(probe, /vsm_sample_directional\(position, sun_face, incident, pixel\)/);
-      assert.match(probe, /vsm_sample_point\(query, light\.xy, reference, plane_gradient\)/);
-      assert.match(probe, /vsm_clip_transition_weight\(distance, query\.level\)/, "point-mode counterfactual mirrors the transition blend");
-      assert.equal(/bend_sss_mask/.test(probe), bendSss);
-      // WGSL reserved words only surface in a real compile (domains/shading.md); keep them out of probe locals.
-      assert.doesNotMatch(probe.slice(probe.indexOf(ENTRY)), /\b(let|var) (filter|self|meta|target|layout|active)\b/);
-    }
+    const prod = opaqueDeferredSunShadowWgsl(filter);
+    const probe = opaqueDeferredSunShadowProbeWgsl(filter);
+    const prodPrelude = prod.slice(0, prod.indexOf(ENTRY)).replace(PROD_OUT, PROBE_OUT);
+    assert.ok(probe.startsWith(prodPrelude), `${filter}: probe must start with the production prelude verbatim`);
+    assert.equal(probe.split(ENTRY).length, 2, "exactly one entry point");
+    assert.doesNotMatch(probe, /sun_shadow_out/);
+    assert.match(probe, /vsm_sample_directional\(position, sun_face, incident, pixel\)/);
+    assert.match(probe, /vsm_sample_point\(query, light\.xy, reference, plane_gradient\)/);
+    assert.match(probe, /vsm_clip_transition_weight\(distance, query\.level\)/, "point-mode counterfactual mirrors the transition blend");
+    assert.doesNotMatch(probe, /bend_sss_mask/);
+    // WGSL reserved words only surface in a real compile (domains/shading.md); keep them out of probe locals.
+    assert.doesNotMatch(probe.slice(probe.indexOf(ENTRY)), /\b(let|var) (filter|self|meta|target|layout|active)\b/);
   }
 });
 

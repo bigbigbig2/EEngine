@@ -1,0 +1,79 @@
+{
+  "id": "pg-range-gi-ao",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M3 near-field 32-bit VBAO and multi-bounce unbiased diffuse GI proving ground: Cornell high color-bleed + 5 cm thin wall + 1 px foreground pillar, 90-degree VBAO micro-crevices/louvers/clearcoat, off-screen strong sunlit red wall color bleed + 5 cm dark alcove, T3 sealed closed-cavity multi-bounce white furnace, and 60 FPS dynamic red sliding door/shutter/moving lamp.",
+  "adapter": "range-gi-ao",
+  "page": "/modules/range-gi-ao/index.html",
+  "query": {
+    "exposure": "fixed",
+    "gi": "1",
+    "ao": "1",
+    "ssr": "0",
+    "fog": "0",
+    "profile": "performance"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 240,
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "cornell-slit",
+      "vbao-crevices",
+      "offscreen-bleed"
+    ],
+    "sky": true,
+    "maxBounces": 16,
+    "directIbl": false,
+    "lighting": "sun-gi",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 1024
+  },
+  "poses": [
+    {
+      "id": "cornell-slit",
+      "view": "cornell-slit",
+      "lighting": "sun-gi",
+      "settleFrames": 240
+    },
+    {
+      "id": "vbao-crevices",
+      "view": "vbao-crevices",
+      "lighting": "sun-gi",
+      "settleFrames": 240
+    },
+    {
+      "id": "offscreen-bleed",
+      "view": "offscreen-bleed",
+      "lighting": "offscreen-sun",
+      "settleFrames": 240
+    },
+    {
+      "id": "closed-furnace",
+      "view": "closed-furnace",
+      "lighting": "furnace",
+      "environmentRadiance": [
+        0,
+        0,
+        0
+      ],
+      "settleFrames": 240
+    },
+    {
+      "id": "dynamic-gi",
+      "view": "dynamic-gi",
+      "lighting": "dynamic-gi",
+      "settleFrames": 240
+    }
+  ]
+}
