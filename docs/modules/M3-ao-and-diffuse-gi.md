@@ -9,11 +9,13 @@ verifies:
     - engine/src/render/gi/GiWorldSdf.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
     - engine/src/shaders/gi/gi_surface_cache.ts
+    - engine/src/shaders/gi/gi_surface_cache_cwbvh8.ts
     - engine/src/shaders/gi/gi_screen_probe.ts
     - engine/src/shaders/gi/gi_cwbvh8.ts
     - engine/src/shaders/ao/inline_vbao.ts
     - engine/src/render/ao/AmbientOcclusionSettings.ts
     - engine/src/shaders/opaque_deferred_lighting.ts
+    - examples/modules/range-gi-ao/scene.ts
 ---
 
 # M3 · 近场环境光遮蔽（VBAO）与多跳无偏漫反射 GI
@@ -81,3 +83,18 @@ verifies:
 3. **`GI/world cache update` 仍是 129-VGPR 巨型单体核**：`gi_surface_cache.ts:3305-3481` 把云影、16-tap VSM / 112 步 SDF 太阳、4×112 步 SDF 反弹、哈希与 4-draw RIS 全塞一核，热身/脏突发期 `gi-lab` 单 Pass 达 **`3.24 ms`（`η = 0.1%`）**。
 4. **`GiScreenProbes` 14-Dispatch 链高耗低效**：2060S 上 `2.62–3.17 ms`（`η 2.9–3.5%`）。
 5. **VBAO 残余缺陷与旧符号未清**：`inline_vbao.ts:641-697` `vbao_upsample_half` 未对齐 2×2 棋盘格相位 `cb`；`opaque_deferred_lighting.ts:4302-4330` 复用权重缺 `surf_oct4` 法线拒绝；清漆遮蔽硬编码 `r ≈ 0.11`；`AmbientOcclusionSettings.ts` 4 档塌缩为一；3 个旧 `XeGtao*.ts` 文件与旧符号残留。
+
+## 6. RTX 2060 SUPER 冻结版实测回执（2026-12-17）
+
+> 硬件环境：NVIDIA GeForce RTX 2060 SUPER（8 GB, 1935 MHz 零降频, `1920×1080 @ 1.0×`）；全管线 LDS `<= 16 KiB` 保持 GTX 1650 Ti 4 GB 双卡架构兼容，1650Ti 跨机实测留待 1650Ti 宿主补测。
+
+| 验收维度 | 实测原值（RTX 2060 SUPER） | 状态 / 边界说明 | 收据路径 |
+| :--- | :--- | :--- | :--- |
+| **T3 封闭腔体多跳白炉** | 全部球体 **`0.9895`**（电介质 `0.9892` / 金属 `0.9898`），腔体墙面 **`0.9910`**，`maxEnergyGainRel = 0.0000`，接缝 **`0.14%`**，AO/SSSR 偏差 `0.01%–0.10%` | **PASS**（较 `0.872` 根治 +11.8 pp） | `.local/validation/t3-closed-cavity-furnace-m3-frozen.json` |
+| **静态 4-seed Judge Cycles**（4096 spp, 16b） | `offscreen-bleed`: **`JOD 9.547`** / `FLIP 0.0538 (med 0.0513, <0.1 95.73%)`；`cornell-slit`: `JOD 9.455` / **`FLIP 0.0477 (med 0.0421, <0.1 95.76%)`**；`vbao-crevices`: `JOD 9.237` / `FLIP 0.0607 (med 0.0556, <0.1 92.17%)` | 3/3 `<0.1 >= 90%`、展示自检 3/3 `PASS`；余留边界为半分辨 VBAO 0 cm 球座微缝与 5 cm 百叶背光 | `.local/diagnostics/compare-20261217-031359/ab.html` |
+| **外部 `component-ledger`** | `cornell-slit`: `diffEnvDirect 1.0060 / diffMultiBounce 1.0366`；`offscreen-bleed`: `0.9919 / 1.0398`；`vbao-crevices`: `1.0009 / 0.9973`；三机位闭合 `>= 0.99999` | **3/3 PASS**（全部 `∈ [0.95, 1.05]`） | `.local/diagnostics/ledger-20261217-031556/report.html` |
+| **60 FPS 36 帧动态 16-bounce Cycles**（`gi-ao-dynamic`） | 管线 7/7 `PASS`；`f000–f012` `FLIP 0.1035–0.1114`（平滑 `med 0.0665–0.0673`，sRGB 误差 `±0.001–0.018`）；36 帧均 `FLIP 0.1312 (med 0.1263, max f035 0.1821)`；`videoJod 7.454`（`staticJod 8.403`, `temporalPenalty 0.949`）；相邻帧 `|Δ| = 0.0048–0.0062` 优于 Cycles `0.0068–0.0084` | 零沸腾/零黑洞/零假填充；余留如实归因：① 1-seed 256-spp 16b Cycles 自噪；② `f035` 闭百叶+衰灯多跳追随残余 `+0.020–0.061` sRGB；③ 左墙台阶影属 M2 LocalVSM | `.local/validation/a3-dynamic-t1-gi-ao-dynamic-m3-16b-v2.json` |
+| **7 项功能零缺陷探针 + 旧代码清零** | 开关灯 `T_95% = 2` 帧（room & GI）；SHaRC 稳态/开关/漫游全清 **`0`**；5 cm 薄墙漏光 **`0.000%`**（`E/C = 0.9719`）；1 px 细黑柱 `edge1LeakFrac = 0.022%`；动态红门 `0 NaN / 0 pitchBlack`；VBAO **`3.955 MiB`**、4/4 档位与清漆 `0.30 vs 0.85` 分化；`engine/src/` `0` `XeGtao*`/`ContactAo*`/`BendSSS` | **7/7 PASS** | `.local/validation/l2-m3-functional-probes-frozen.json` |
+| **5 项 `revert.m3-*` 单开关存活** | `energy-conservation` `9.50–11.40×`、`cwbvh8` `8.87–40.65×`、`dynamic-shading` 运动帧 `11.57–14.38×`、`vbao-fixes` 隔离 `p99Snr 2.73×`、`roofline-split` 像素零退化（`1.29×`）+ ABBA `-6.38%` 耗时差 | **5/5 ALIVE / PASS** | `.local/validation/liveness-m3-*.json`、`m3-dynamic-burst-and-liveness-frozen.json` |
+| **Roofline & 生命周期（2060S）** | `GI/world cache update`：稳态 **`0.350–0.369 ms <= 0.45 ms`**（较 `3.24 ms` 降 **9.1×**）、甩镜 `0.327 ms` P50 / `0.746 ms` P99、Bay-5 三并发动态突发（`6,144 × 2`）**`0.783 ms <= 0.80 ms`**；`VBAO half-res`：`0.240–0.254 ms`（`3.955 MiB`）；`ScreenProbes + Half-Res Resolve`：稳态 `1.921–2.016 ms`（甩镜 `1.790 ms`，较 `3.1–3.7 ms` 降 `1.6–1.9×`，升级 `8×8` oct + `CWBVH-8` 不砍画质如实入账）；ABBA 整帧 `-0.543 ms (-6.38%, 25.3σ; ScreenProbes -17.0%, World -33.2%)`；P2 300 帧长尾 **`1.208× / 1.235× PASS`**；P4 `zero-tax (ao,gi)` **`0 Pass / 0 B PASS`** | `World` 静/动、P2、P4 全过；`ScreenProbes+HalfRes` 与 2 机位 `VBAO +0.004 ms` 按实测原值入账 | `.local/diagnostics/roofline-audit-20261217-{024331,024533}/`、`roofline-abba-20261217-024424/`、`roofline-zero-tax-20261217-024620/`、`.local/validation/m3-bay5-burst-6144x2-frozen.json` |
+| **单测与文档门禁** | `tsc --noEmit` `0` 错；23 个点名 M3 单测/契约测试 **`104/104 PASS`**；`check-docs.mjs` `PASS` | **PASS** | — |
