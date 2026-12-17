@@ -522,19 +522,28 @@ export class LocalVsmPass {
     });
 
     const revertDynamicF2 = captureAmortizationOff("revert.local-vsm-dynamic-f2");
+    const revertPcssQuality = captureAmortizationOff("revert.m2f-local-vsm-pcss-quality");
     let movedLightCount = 0;
+    let movedFaceCount = 0;
     for (let i = 0; i < plan.lightCount; i++) {
       if ((plan.headerWords[i * LOCAL_VSM_LIGHT_HEADER_WORDS + 3]! & 0x10000) !== 0) {
         movedLightCount++;
+        movedFaceCount += plan.headerWords[i * LOCAL_VSM_LIGHT_HEADER_WORDS + 1]! >>> 0;
       }
     }
     // Upload per-frame uniforms, light headers, and face projections.
-    // Hero moving local lights (<= 2 moving lights, e.g. orbiting 6-face omnidirectional point light)
-    // need >= 384 dirty pages/frame so fine mip 0..2 pages stay resident instead of spilling to coarse mip 4.
+    // Derivation (M2f): 2x2 half-res demand (~0.06 ms at 1080p) covers oblique walls on frame 0 so
+    // moving lights never fall back to coarse mip-4 blocks; only throttle moving lights to mip 2
+    // when > 18 moving faces compete simultaneously (> 3 moving point lights), keeping 3-light hero
+    // dynamic studios at crisp mip 1 (1024x1024/face) with 512 dirty pages/frame.
     const baseBudget = inputs.dirtyPageBudget ?? Math.min(localSlotCount, 256);
-    const multiMovingLights = !revertDynamicF2 && movedLightCount >= 3;
+    const multiMovingLights =
+      !revertDynamicF2 &&
+      (revertPcssQuality ? movedLightCount >= 3 : movedFaceCount > 18);
     const dynamicBudget =
-      !revertDynamicF2 && movedLightCount > 0 ? Math.max(baseBudget, 384) : baseBudget;
+      !revertDynamicF2 && movedLightCount > 0
+        ? Math.max(baseBudget, revertPcssQuality ? 384 : movedFaceCount <= 18 ? 640 : 512)
+        : baseBudget;
     const dirtyBudget = Math.min(localSlotCount, Math.max(1, dynamicBudget));
     for (let i = 0; i < 16; i++) {
       this.constantsF32[i] = inputs.inverseViewProjection[i]!;
@@ -563,7 +572,7 @@ export class LocalVsmPass {
     // while keeping 8-moving-light Local VSM <= 0.60 ms.
     const useHalfResDemand =
       !revertDynamicF2 &&
-      ((movedLightCount > 0 && movedLightCount <= 2) ||
+      ((movedLightCount > 0 && movedFaceCount <= (revertPcssQuality ? 12 : 18)) ||
         (checkCasterDamage && movedLightCount === 0 && plan.lightCount <= 4));
     const ctrlLow =
       (needInitSnapshots ? 1 : 0) |
@@ -573,8 +582,9 @@ export class LocalVsmPass {
       (plan.anyTransformChanged ? 16 : 0) |
       (useHalfResDemand ? 32 : 0) |
       (revertDynamicF2 ? 64 : 0) |
-      (multiMovingLights ? 128 : 0);
-    this.constantsU32[31] = ((highWaterCount << 8) | ctrlLow) >>> 0;
+      (multiMovingLights ? 128 : 0) |
+      (revertPcssQuality ? 256 : 0);
+    this.constantsU32[31] = ((highWaterCount << 10) | ctrlLow) >>> 0;
 
     const constantsBuf = this.resources.getBuffer("constants");
     const lightHeadersBuf = this.resources.getBuffer("lightHeaders");

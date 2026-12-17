@@ -81,6 +81,11 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m2-megalights-roofline",
   "revert.m2-local-vsm-seam",
   "revert.m2-shv-decouple-fog",
+  // M2 quality rework (soft-shadow dilation, PCSS/denoise/dynamic-mip, sun edge/lag, MegaLightsV2 local)
+  "revert.m2f-local-vsm-dilation",
+  "revert.m2f-local-vsm-pcss-quality",
+  "revert.m2f-sun-shadow-edge",
+  "revert.m2f-megalights-local",
   // M3 near-field 32-bit VBAO & multi-bounce unbiased diffuse GI (SHaRC 2.0 + ScreenProbes + Merged-CWBVH-8)
   "revert.m3-vbao-fixes",
   "revert.m3-gi-energy-conservation",

@@ -6077,7 +6077,9 @@ export class Renderer {
                   (Number(captureAmortizationOff("revert.direct-local-pcss-umbra")) << 1) |
                   (Number(captureAmortizationOff("revert.local-vsm-dynamic-f2")) << 2) |
                   (Number(captureAmortizationOff("revert.local-vsm-terminator-f4")) << 3) |
-                  (Number(captureAmortizationOff("revert.m2-local-vsm-seam")) << 4)
+                  (Number(captureAmortizationOff("revert.m2-local-vsm-seam")) << 4) |
+                  (Number(captureAmortizationOff("revert.m2f-local-vsm-dilation")) << 5) |
+                  (Number(captureAmortizationOff("revert.m2f-local-vsm-pcss-quality")) << 6)
               }
             : undefined;
         finalPixelLighting = state.lighting.prepare(

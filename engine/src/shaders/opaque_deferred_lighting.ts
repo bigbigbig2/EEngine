@@ -876,6 +876,7 @@ var<workgroup> wg_use_linear_u: u32;
 var<workgroup> wg_admitted_u: u32;
 var<workgroup> wg_light_tuples: array<atomic<u32>, 8>;
 var<workgroup> wg_vis_flags: atomic<u32>;
+var<workgroup> wg_max_rad: array<atomic<u32>, 8>;
 
 fn local_vsm_load_proj_mat4(face_index: u32) -> mat4x4f {
   let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
@@ -1113,6 +1114,9 @@ fn main(
   if (lid == 0u) {
     atomicStore(&wg_vis_flags, 0u);
   }
+  if (lid < 8u) {
+    atomicStore(&wg_max_rad[lid], 1u);
+  }
   workgroupBarrier();
 
   let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
@@ -1120,6 +1124,15 @@ fn main(
   let revert_normal_bias = (local_flags & 1u) != 0u;
   let revert_terminator = (local_flags & 8u) != 0u;
   let revert_m2_seam = (local_flags & 16u) != 0u;
+  let revert_dilation = (local_flags & 32u) != 0u;
+  let revert_pcss_quality = (local_flags & 64u) != 0u;
+  if (lid == 0u) {
+    atomicStore(&local_vsm_indirect[20u], local_flags);
+  }
+  let vp = settings.view_projection;
+  let p11 = max(length(vec3f(vp[0].y, vp[1].y, vp[2].y)), 0.1);
+  let cam_clip_w = select(1.0, max(vp[0].w * position.x + vp[1].w * position.y + vp[2].w * position.z + vp[3].w, 0.05), px_valid);
+  let px_size_m = (2.0 * cam_clip_w) / max(p11 * f32(dims.y), 1.0);
   let stride = f32(LOCAL_VSM_SLOT_STRIDE);
   let border = f32(LOCAL_VSM_BORDER);
   let page_size = f32(LOCAL_VSM_PAGE_SIZE);
@@ -1254,6 +1267,24 @@ fn main(
                 if (filter_mode != 0u) {
                   let pf = select(0u, 1u, vis_c < 0.999) | select(0u, 2u, vis_c > 0.001);
                   my_tile_flags |= (pf << (sid * 2u));
+                  if (!revert_dilation) {
+                    // M2f physical conservative screen-space penumbra radius in 8x8 tiles:
+                    //   max_pen_world = min(light_rad * 3.5, max_pcss_texels * resolved_texel_world)
+                    //   tile_rad = clamp(ceil(max_pen_world / (px_size_m * 8)) + 1, 1, 14)
+                    // Keeps small r <= 0.05 m lights at 1..3 tiles while expanding r = 0.14..0.25 m
+                    // hero lights up to +-112 px so wide penumbras never hit 8x8 staircase cutoffs.
+                    let res_texel_w = approx_texel * f32(1u << min(r_mip, 4u));
+                    let max_pcss_t = select(select(56.0, 18.0, revert_pcss_quality), 3.5, revert_m2_seam);
+                    let max_pen_w = select(
+                      2.5 * res_texel_w,
+                      min(light_rad * 2.5, max_pcss_t * res_texel_w),
+                      filter_mode == 2u
+                    );
+                    let r_tiles = clamp(u32(ceil(max_pen_w / max(px_size_m * 8.0, 1.0e-4))) + 1u, 1u, 10u);
+                    if (r_tiles > 1u) {
+                      atomicMax(&wg_max_rad[sid], r_tiles);
+                    }
+                  }
                 }
               }
             } else {
@@ -1273,7 +1304,10 @@ fn main(
     }
 
     if (want_px) {
-      let q = u32(clamp(px_vis, 0.0, 1.0) * 255.0 + 0.5);
+      // M2f: quantize non-reverted Classify output into [0..254] so 255u is reserved strictly
+      // as the checkerboard reconstruction sentinel for wide penumbra tiles (Denoise maps 254 -> 255).
+      let q_scale = select(254.0, 255.0, revert_pcss_quality);
+      let q = u32(clamp(px_vis, 0.0, 1.0) * q_scale + 0.5);
       let shift = (sid & 3u) * 8u;
       let mask = ~(0xffu << shift);
       if (sid < 4u) {
@@ -1291,9 +1325,67 @@ fn main(
   if (lid == 0u) {
     local_vsm_tile_flags[tile_idx] = atomicLoad(&wg_vis_flags);
   }
+  if (lid < 8u && ((active_mask & (1u << lid)) != 0u)) {
+    // Only tiles that actually contain shadow pixels commit their screen-space penumbra radius:
+    // prevents close-up fully-lit foreground pixels from inflating distant shadows across the whole screen.
+    let vis_flags_u = atomicLoad(&wg_vis_flags);
+    let rad = atomicLoad(&wg_max_rad[lid]);
+    if (rad > 0u && (((vis_flags_u >> (lid * 2u)) & 1u) != 0u)) {
+      atomicMax(&local_vsm_indirect[12u + lid], rad);
+    }
+  }
   if (px_valid) {
     local_vsm_vis_mask[pixel.y * dims.x + pixel.x] = vec2u(vis_lo, vis_hi);
   }
+}
+`;
+}
+
+export function opaqueDeferredLocalVsmDilateHWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var<storage, read> local_vsm_tile_flags: array<u32>;
+@group(0) @binding(2) var<storage, read_write> local_vsm_tile_flags_h: array<u32>;
+@group(0) @binding(3) var<storage, read> local_vsm_indirect: array<u32>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let dims = settings.dimensions.xy;
+  let tiles_x = (dims.x + 7u) >> 3u;
+  let tiles_y = (dims.y + 7u) >> 3u;
+  if (id.x >= tiles_x || id.y >= tiles_y) {
+    return;
+  }
+  let row = id.y * tiles_x;
+  let tx_i = i32(id.x);
+  let max_tx = i32(tiles_x) - 1;
+  let local_flags = local_vsm_indirect[20u];
+  let revert_dilation = (local_flags & 32u) != 0u;
+  var out_flags = local_vsm_tile_flags[row + id.x];
+  for (var sid = 0u; sid < 8u; sid++) {
+    let rad_raw = local_vsm_indirect[12u + sid];
+    if (rad_raw == 0u) {
+      continue;
+    }
+    let rad = i32(select(clamp(rad_raw, 1u, 10u), 1u, revert_dilation));
+    let shift = sid * 2u;
+    var bits = (out_flags >> shift) & 3u;
+    if (bits == 3u) {
+      continue;
+    }
+    let x0 = max(tx_i - rad, 0);
+    let x1 = min(tx_i + rad, max_tx);
+    for (var nx = x0; nx <= x1; nx++) {
+      bits |= (local_vsm_tile_flags[row + u32(nx)] >> shift) & 3u;
+      if (bits == 3u) {
+        break;
+      }
+    }
+    out_flags |= (bits << shift);
+  }
+  local_vsm_tile_flags_h[row + id.x] = out_flags;
 }
 `;
 }
@@ -1304,8 +1396,10 @@ ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var<storage, read> local_vsm_tile_flags: array<u32>;
-@group(0) @binding(2) var<storage, read_write> local_vsm_penumbra_tiles: array<vec2u>;
-@group(0) @binding(3) var<storage, read_write> local_vsm_indirect: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> local_vsm_tile_flags_h: array<u32>;
+@group(0) @binding(3) var<storage, read_write> local_vsm_penumbra_tiles: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> local_vsm_tile_penumbra_mask: array<u32>;
+@group(0) @binding(5) var<storage, read_write> local_vsm_indirect: array<atomic<u32>>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -1315,37 +1409,231 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= tiles_x || id.y >= tiles_y) {
     return;
   }
-  let center_flags = local_vsm_tile_flags[id.y * tiles_x + id.x];
+  let tile_idx = id.y * tiles_x + id.x;
+  let center_flags = local_vsm_tile_flags[tile_idx];
   if (center_flags == 0u) {
+    local_vsm_tile_penumbra_mask[tile_idx] = 0u;
     return;
   }
-  // 3x3 screen-space tile dilation (+-8..15 px / +-12..24 shadow texels, 0 false slope self-shadowing!):
-  // ANY light whose 3x3 neighborhood contains BOTH lit (bit1) and occluded (bit0) pixels emits 1 refine WG.
-  let tx_i = i32(id.x);
   let ty_i = i32(id.y);
-  let max_tx = i32(tiles_x) - 1;
   let max_ty = i32(tiles_y) - 1;
-  var acc = center_flags;
-  for (var dy = -1; dy <= 1; dy++) {
-    let ny = clamp(ty_i + dy, 0, max_ty);
-    let row = u32(ny) * tiles_x;
-    for (var dx = -1; dx <= 1; dx++) {
-      let nx = clamp(tx_i + dx, 0, max_tx);
-      acc |= local_vsm_tile_flags[row + u32(nx)];
-    }
-  }
+  let local_flags = atomicLoad(&local_vsm_indirect[20u]);
+  let revert_dilation = (local_flags & 32u) != 0u;
+  let revert_pcss_quality = (local_flags & 64u) != 0u;
   let max_jobs = arrayLength(&local_vsm_penumbra_tiles);
   let tile_xy_bits = (id.x & 0x1ffu) | ((id.y & 0x1ffu) << 9u);
+  var pmask = 0u;
   for (var sid = 0u; sid < 8u; sid++) {
-    let cf = (center_flags >> (sid * 2u)) & 3u;
-    if (cf != 0u && ((acc >> (sid * 2u)) & 3u) == 3u) {
+    let shift = sid * 2u;
+    let cf = (center_flags >> shift) & 3u;
+    if (cf == 0u) {
+      continue;
+    }
+    let rad_raw = atomicLoad(&local_vsm_indirect[12u + sid]);
+    let rad = i32(select(clamp(max(rad_raw, 1u), 1u, 10u), 1u, revert_dilation));
+    var bits = (local_vsm_tile_flags_h[tile_idx] >> shift) & 3u;
+    if (bits != 3u) {
+      let y0 = max(ty_i - rad, 0);
+      let y1 = min(ty_i + rad, max_ty);
+      for (var ny = y0; ny <= y1; ny++) {
+        bits |= (local_vsm_tile_flags_h[u32(ny) * tiles_x + id.x] >> shift) & 3u;
+        if (bits == 3u) {
+          break;
+        }
+      }
+    }
+    if (bits == 3u) {
+      pmask |= (1u << sid);
       let tuple = atomicLoad(&local_vsm_indirect[4u + sid]);
       let slot_idx = atomicAdd(&local_vsm_indirect[0], 1u);
       if (slot_idx < max_jobs) {
-        local_vsm_penumbra_tiles[slot_idx] = vec2u(tile_xy_bits | (sid << 18u), tuple);
+        let wide_bit = select(0u, 1u << 21u, !revert_pcss_quality && rad >= 3);
+        let pcss_flag_bit = select(1u << 22u, 0u, revert_pcss_quality);
+        local_vsm_penumbra_tiles[slot_idx] = vec2u(tile_xy_bits | (sid << 18u) | wide_bit | pcss_flag_bit, tuple);
       }
     }
   }
+  local_vsm_tile_penumbra_mask[tile_idx] = pmask;
+}
+`;
+}
+
+export function opaqueDeferredLocalVsmDenoiseWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
+
+// Stage 4 (M2f): Active-tile depth+normal-guided LDS bilateral filter over Local VSM visibility mask.
+// Runs inside the same compute pass (Scope 344) right after Refine:
+//   - Non-penumbra tiles (~75% of screen): 1-instruction vec2u passthrough copy (0 texture reads, 0 barriers!).
+//   - Penumbra tiles: 12x12 LDS patch (2.3 KiB), deterministic radius from physical light tile_rad
+//     (3x3 for tile_rad <= 2, 5x5 for tile_rad >= 3), strict geometric-normal & linear-depth crease guard.
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var scene_depth: texture_depth_2d;
+@group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> local_vsm_vis_raw: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> local_vsm_vis_out: array<vec2u>;
+@group(0) @binding(5) var<storage, read> local_vsm_tile_penumbra_mask: array<u32>;
+@group(0) @binding(6) var<storage, read> local_vsm_indirect: array<u32>;
+
+var<workgroup> wg_dn_pmask: u32;
+var<workgroup> wg_dn_m2f: u32;
+var<workgroup> wg_dn_z: array<f32, 144>;
+var<workgroup> wg_dn_n: array<u32, 144>;
+var<workgroup> wg_dn_lo: array<u32, 144>;
+var<workgroup> wg_dn_hi: array<u32, 144>;
+
+fn local_vsm_remap_254_u32(w: u32) -> u32 {
+  let b0 = w & 0xffu;
+  let b1 = (w >> 8u) & 0xffu;
+  let b2 = (w >> 16u) & 0xffu;
+  let b3 = (w >> 24u) & 0xffu;
+  return select(b0, 255u, b0 >= 254u) |
+    (select(b1, 255u, b1 >= 254u) << 8u) |
+    (select(b2, 255u, b2 >= 254u) << 16u) |
+    (select(b3, 255u, b3 >= 254u) << 24u);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let dims = settings.dimensions.xy;
+  let tiles_x = (dims.x + 7u) >> 3u;
+  if (lid == 0u) {
+    let local_flags = local_vsm_indirect[20u];
+    let revert_pcss = (local_flags & 64u) != 0u;
+    let raw_pmask = local_vsm_tile_penumbra_mask[wg_id.y * tiles_x + wg_id.x];
+    wg_dn_pmask = select(raw_pmask, 0u, revert_pcss);
+    wg_dn_m2f = select(1u, 0u, revert_pcss);
+  }
+  let pmask = workgroupUniformLoad(&wg_dn_pmask);
+  let m2f_active = workgroupUniformLoad(&wg_dn_m2f) != 0u;
+  let pixel = wg_id.xy * 8u + local_id.xy;
+  let in_bounds = all(pixel < dims);
+  if (pmask == 0u) {
+    if (in_bounds) {
+      let px_idx = pixel.y * dims.x + pixel.x;
+      let raw_v = local_vsm_vis_raw[px_idx];
+      local_vsm_vis_out[px_idx] = select(
+        raw_v,
+        vec2u(local_vsm_remap_254_u32(raw_v.x), local_vsm_remap_254_u32(raw_v.y)),
+        m2f_active
+      );
+    }
+    return;
+  }
+
+  let dims_i = vec2i(dims);
+  let max_px = max(dims_i - vec2i(1), vec2i(0));
+  let base_px = vec2i(wg_id.xy * 8u) - vec2i(2, 2);
+  let inv_w2 = settings.inverse_view_projection[2].w;
+  let inv_w3 = settings.inverse_view_projection[3].w;
+
+  for (var i = lid; i < 144u; i += 64u) {
+    let lx = i32(i % 12u);
+    let ly = i32(i / 12u);
+    let sp = clamp(base_px + vec2i(lx, ly), vec2i(0), max_px);
+    let rz = textureLoad(scene_depth, sp, 0);
+    if (rz > 0.0 && rz <= 1.0) {
+      wg_dn_z[i] = 1.0 / max(inv_w2 * rz + inv_w3, 1.0e-7);
+      let rt2_y = textureLoad(deferred_rt2, sp, 0).y;
+      wg_dn_n[i] = (rt2_y >> 8u) & 0xffffu;
+      let v = local_vsm_vis_raw[u32(sp.y) * dims.x + u32(sp.x)];
+      wg_dn_lo[i] = v.x;
+      wg_dn_hi[i] = v.y;
+    } else {
+      wg_dn_z[i] = -1.0;
+      wg_dn_n[i] = 0u;
+      wg_dn_lo[i] = 0xffffffffu;
+      wg_dn_hi[i] = 0xffffffffu;
+    }
+  }
+  workgroupBarrier();
+
+  if (!in_bounds) {
+    return;
+  }
+  let px_idx = pixel.y * dims.x + pixel.x;
+  let cx = i32(local_id.x) + 2;
+  let cy = i32(local_id.y) + 2;
+  let cidx = u32(cy * 12 + cx);
+  let cz = wg_dn_z[cidx];
+  var out_lo = select(wg_dn_lo[cidx], local_vsm_remap_254_u32(wg_dn_lo[cidx]), m2f_active);
+  var out_hi = select(wg_dn_hi[cidx], local_vsm_remap_254_u32(wg_dn_hi[cidx]), m2f_active);
+  if (!(cz > 0.0)) {
+    local_vsm_vis_out[px_idx] = vec2u(out_lo, out_hi);
+    return;
+  }
+
+  let cn = deferred_unpack_oct8(wg_dn_n[cidx]);
+  let inv_z_tol = 1.0 / max(0.03, 0.025 * cz);
+  let w5 = array<f32, 5>(0.25, 0.68, 1.0, 0.68, 0.25);
+  let w3 = array<f32, 3>(0.50, 1.0, 0.50);
+  let out_scale = select(1.0, 255.0 / 254.0, m2f_active);
+
+  for (var sid = 0u; sid < 8u; sid++) {
+    if ((pmask & (1u << sid)) == 0u) {
+      continue;
+    }
+    let rad_tiles = local_vsm_indirect[12u + sid];
+    let use_5x5 = rad_tiles >= 3u;
+    let r = select(1, 2, use_5x5);
+    let shift = (sid & 3u) * 8u;
+    let is_hi = sid >= 4u;
+    let c_raw = (select(wg_dn_lo[cidx], wg_dn_hi[cidx], is_hi) >> shift) & 0xffu;
+    let c_is_hole = m2f_active && c_raw == 255u;
+    var acc = select(f32(c_raw), 0.0, c_is_hole);
+    var wsum = select(1.0, 0.0, c_is_hole);
+
+    for (var dy = -r; dy <= r; dy++) {
+      let wy = select(w3[u32(clamp(dy + 1, 0, 2))], w5[u32(clamp(dy + 2, 0, 4))], use_5x5);
+      let row_off = u32((cy + dy) * 12);
+      for (var dx = -r; dx <= r; dx++) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
+        let nidx = row_off + u32(cx + dx);
+        let nw = select(wg_dn_lo[nidx], wg_dn_hi[nidx], is_hi);
+        let nb = (nw >> shift) & 0xffu;
+        if (m2f_active && nb == 255u) {
+          continue;
+        }
+        let nz = wg_dn_z[nidx];
+        if (!(nz > 0.0)) {
+          continue;
+        }
+        let dz = abs(nz - cz) * inv_z_tol;
+        if (dz > select(2.2, 4.0, c_is_hole)) {
+          continue;
+        }
+        let nn = deferred_unpack_oct8(wg_dn_n[nidx]);
+        let nd = dot(cn, nn);
+        if (nd < select(0.85, 0.55, c_is_hole)) {
+          continue;
+        }
+        let wx = select(w3[u32(clamp(dx + 1, 0, 2))], w5[u32(clamp(dx + 2, 0, 4))], use_5x5);
+        let nd2 = nd * nd;
+        let w = (wx * wy) * (nd2 * nd2) / (1.0 + dz * dz * 1.5);
+        acc += f32(nb) * w;
+        wsum += w;
+      }
+    }
+    let q = select(
+      u32(clamp((acc / max(wsum, 1.0e-5)) * out_scale + 0.5, 0.0, 255.0)),
+      255u,
+      wsum <= 1.0e-5
+    );
+    let mask = ~(0xffu << shift);
+    if (!is_hi) {
+      out_lo = (out_lo & mask) | (q << shift);
+    } else {
+      out_hi = (out_hi & mask) | (q << shift);
+    }
+  }
+  local_vsm_vis_out[px_idx] = vec2u(out_lo, out_hi);
 }
 `;
 }
@@ -1387,6 +1675,8 @@ fn main(
   let tile_x = job.x & 0x1ffu;
   let tile_y = (job.x >> 9u) & 0x1ffu;
   let sid = (job.x >> 18u) & 7u;
+  let is_wide = (job.x & (1u << 21u)) != 0u;
+  let m2f_quant = (job.x & (1u << 22u)) != 0u;
   let tuple = job.y;
   if (lid == 0u) {
     let kind = tuple >> 24u;
@@ -1405,10 +1695,33 @@ fn main(
   }
   workgroupBarrier();
 
-  let pixel = vec2u(tile_x * 8u + local_id.x, tile_y * 8u + local_id.y);
+  // M2f warp-coherent checkerboard on wide soft penumbra tiles (rad >= 3, >= 24 px wide):
+  // Warp 0 (lid 0..31) evaluates all 32 even pixels with 100% SIMD utilization (0 masked lanes);
+  // Warp 1 (lid 32..63) writes the 255u reconstruction sentinel to all 32 odd pixels and exits immediately.
+  var lx = local_id.x;
+  var ly = local_id.y;
+  if (is_wide) {
+    let sub = lid & 31u;
+    ly = sub >> 2u;
+    let is_odd_warp = lid >= 32u;
+    lx = (sub & 3u) * 2u + ((ly ^ select(0u, 1u, is_odd_warp)) & 1u);
+    let pixel_w = vec2u(tile_x * 8u + lx, tile_y * 8u + ly);
+    if (is_odd_warp) {
+      if (all(pixel_w < dims)) {
+        let shift_w = (sid & 3u) * 8u;
+        let word_idx_w = (pixel_w.y * dims.x + pixel_w.x) * 2u + (sid >> 2u);
+        atomicAnd(&local_vsm_vis_mask[word_idx_w], ~(0xffu << shift_w));
+        atomicOr(&local_vsm_vis_mask[word_idx_w], 255u << shift_w);
+      }
+      return;
+    }
+  }
+  let pixel = vec2u(tile_x * 8u + lx, tile_y * 8u + ly);
   if (any(pixel >= dims)) {
     return;
   }
+  let shift = (sid & 3u) * 8u;
+  let word_idx = (pixel.y * dims.x + pixel.x) * 2u + (sid >> 2u);
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     return;
@@ -1442,9 +1755,8 @@ fn main(
     vsm_sample_local_shadow(sid, light_pos, position, geom_n_vsm, mapped_normal, vec2f(pixel) + vec2f(0.5)),
     light_active
   );
-  let q = u32(clamp(vis, 0.0, 1.0) * 255.0 + 0.5);
-  let shift = (sid & 3u) * 8u;
-  let word_idx = (pixel.y * dims.x + pixel.x) * 2u + (sid >> 2u);
+  let q_scale = select(255.0, 254.0, m2f_quant);
+  let q = u32(clamp(vis, 0.0, 1.0) * q_scale + 0.5);
   atomicAnd(&local_vsm_vis_mask[word_idx], ~(0xffu << shift));
   atomicOr(&local_vsm_vis_mask[word_idx], q << shift);
 }

@@ -39,6 +39,8 @@ import {
   opaqueDeferredLocalLightFastWgsl,
   opaqueDeferredLocalLightExtWgsl,
   opaqueDeferredLocalVsmClassifyWgsl,
+  opaqueDeferredLocalVsmDenoiseWgsl,
+  opaqueDeferredLocalVsmDilateHWgsl,
   opaqueDeferredLocalVsmDilateWgsl,
   opaqueDeferredLocalVsmRefineWgsl
 } from "../../shaders/opaque_deferred_lighting.js";
@@ -126,6 +128,9 @@ const COMPUTE = GPUShaderStage.COMPUTE;
 const ML_COUNTS_RESET = new Uint32Array([0, 0, 0, 0]);
 const ML_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
 const LOCAL_VSM_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+const LOCAL_VSM_MASK_INDIRECT_RESET = new Uint32Array(24);
+LOCAL_VSM_MASK_INDIRECT_RESET[1] = 1;
+LOCAL_VSM_MASK_INDIRECT_RESET[2] = 1;
 
 function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
@@ -176,10 +181,15 @@ export class OpaqueDeferredLightingPass {
   private readonly localFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localExtPipelines = new Map<string, LocalPipelineEntry>();
   private localVsmClassifyPipeline: LocalPipelineEntry | null = null;
+  private localVsmDilateHPipeline: LocalPipelineEntry | null = null;
   private localVsmDilatePipeline: LocalPipelineEntry | null = null;
   private localVsmRefinePipeline: LocalPipelineEntry | null = null;
+  private localVsmDenoisePipeline: LocalPipelineEntry | null = null;
   private localVsmVisBuffer: GPUBuffer | null = null;
+  private localVsmVisOutBuffer: GPUBuffer | null = null;
   private localVsmTileFlagsBuffer: GPUBuffer | null = null;
+  private localVsmTileFlagsHBuffer: GPUBuffer | null = null;
+  private localVsmTilePenumbraMaskBuffer: GPUBuffer | null = null;
   private localVsmPenumbraTilesBuffer: GPUBuffer | null = null;
   private localVsmIndirectBuffer: GPUBuffer | null = null;
   private localVsmVisSize: [number, number] = [0, 0];
@@ -709,9 +719,36 @@ export class OpaqueDeferredLightingPass {
     } else {
       jobs.push(this.localVsmClassifyPipeline.ready);
     }
+    if (this.localVsmDilateHPipeline === null) {
+      const g0Layout = this.device.createBindGroupLayout({
+        entries: [uniform(0), read(1), rw(2), read(3)]
+      });
+      const layouts = [g0Layout];
+      const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+      const ready = this.compileComputePipeline(
+        "Opaque deferred local-vsm-dilate-h",
+        layouts,
+        opaqueDeferredLocalVsmDilateHWgsl(),
+        priority
+      )
+        .then((pipeline) => {
+          entry.pipeline = pipeline;
+        })
+        .catch((error) => {
+          if (this.localVsmDilateHPipeline === entry) {
+            this.localVsmDilateHPipeline = null;
+          }
+          throw error;
+        });
+      Object.assign(entry, { ready });
+      this.localVsmDilateHPipeline = entry;
+      jobs.push(ready);
+    } else {
+      jobs.push(this.localVsmDilateHPipeline.ready);
+    }
     if (this.localVsmDilatePipeline === null) {
       const g0Layout = this.device.createBindGroupLayout({
-        entries: [uniform(0), read(1), rw(2), rw(3)]
+        entries: [uniform(0), read(1), read(2), rw(3), rw(4), rw(5)]
       });
       const layouts = [g0Layout];
       const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
@@ -777,26 +814,61 @@ export class OpaqueDeferredLightingPass {
     } else {
       jobs.push(this.localVsmRefinePipeline.ready);
     }
+    if (this.localVsmDenoisePipeline === null) {
+      const g0Layout = this.device.createBindGroupLayout({
+        entries: [uniform(0), texture(1, "depth"), texture(2, "uint"), read(3), rw(4), read(5), read(6)]
+      });
+      const layouts = [g0Layout];
+      const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+      const ready = this.compileComputePipeline(
+        "Opaque deferred local-vsm-denoise",
+        layouts,
+        opaqueDeferredLocalVsmDenoiseWgsl(),
+        priority
+      )
+        .then((pipeline) => {
+          entry.pipeline = pipeline;
+        })
+        .catch((error) => {
+          if (this.localVsmDenoisePipeline === entry) {
+            this.localVsmDenoisePipeline = null;
+          }
+          throw error;
+        });
+      Object.assign(entry, { ready });
+      this.localVsmDenoisePipeline = entry;
+      jobs.push(ready);
+    } else {
+      jobs.push(this.localVsmDenoisePipeline.ready);
+    }
     return Promise.all(jobs).then(() => undefined);
   }
 
   private getReadyLocalVsmMaskOrKickAsync(): {
     readonly classify: LocalPipelineEntry;
+    readonly dilateH: LocalPipelineEntry;
     readonly dilate: LocalPipelineEntry;
     readonly refine: LocalPipelineEntry;
+    readonly denoise: LocalPipelineEntry;
   } | null {
     const classify = this.localVsmClassifyPipeline;
+    const dilateH = this.localVsmDilateHPipeline;
     const dilate = this.localVsmDilatePipeline;
     const refine = this.localVsmRefinePipeline;
+    const denoise = this.localVsmDenoisePipeline;
     if (
       classify !== null &&
       classify.pipeline !== undefined &&
+      dilateH !== null &&
+      dilateH.pipeline !== undefined &&
       dilate !== null &&
       dilate.pipeline !== undefined &&
       refine !== null &&
-      refine.pipeline !== undefined
+      refine.pipeline !== undefined &&
+      denoise !== null &&
+      denoise.pipeline !== undefined
     ) {
-      return { classify, dilate, refine };
+      return { classify, dilateH, dilate, refine, denoise };
     }
     void this.prepareLocalVsmMask(PipelineCompilationPriority.Material).catch(() => undefined);
     return null;
@@ -804,13 +876,19 @@ export class OpaqueDeferredLightingPass {
 
   private ensureLocalVsmVisResources(width: number, height: number): {
     readonly visBuffer: GPUBuffer;
+    readonly visOutBuffer: GPUBuffer;
     readonly tileFlagsBuffer: GPUBuffer;
+    readonly tileFlagsHBuffer: GPUBuffer;
+    readonly tilePenumbraMaskBuffer: GPUBuffer;
     readonly penumbraTilesBuffer: GPUBuffer;
     readonly indirectBuffer: GPUBuffer;
   } {
     if (
       this.localVsmVisBuffer !== null &&
+      this.localVsmVisOutBuffer !== null &&
       this.localVsmTileFlagsBuffer !== null &&
+      this.localVsmTileFlagsHBuffer !== null &&
+      this.localVsmTilePenumbraMaskBuffer !== null &&
       this.localVsmPenumbraTilesBuffer !== null &&
       this.localVsmIndirectBuffer !== null &&
       this.localVsmVisSize[0] === width &&
@@ -818,7 +896,10 @@ export class OpaqueDeferredLightingPass {
     ) {
       return {
         visBuffer: this.localVsmVisBuffer,
+        visOutBuffer: this.localVsmVisOutBuffer,
         tileFlagsBuffer: this.localVsmTileFlagsBuffer,
+        tileFlagsHBuffer: this.localVsmTileFlagsHBuffer,
+        tilePenumbraMaskBuffer: this.localVsmTilePenumbraMaskBuffer,
         penumbraTilesBuffer: this.localVsmPenumbraTilesBuffer,
         indirectBuffer: this.localVsmIndirectBuffer
       };
@@ -829,6 +910,17 @@ export class OpaqueDeferredLightingPass {
     const tileFlagsBytes = Math.max(4, tileCount * 4);
     const penumbraBytes = Math.max(8, tileCount * 8 * 8);
     this.localVsmVisBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/local VSM visibility mask raw",
+        size: visBytes,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      visBytes,
+      "Opaque deferred/local VSM visibility mask raw",
+      "LocalVSM",
+      "work-cache"
+    );
+    this.localVsmVisOutBuffer = this.trackBuffer(
       this.device.createBuffer({
         label: "Opaque deferred/local VSM visibility mask",
         size: visBytes,
@@ -850,6 +942,28 @@ export class OpaqueDeferredLightingPass {
       "LocalVSM",
       "work-cache"
     );
+    this.localVsmTileFlagsHBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/local VSM tile flags H",
+        size: tileFlagsBytes,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      tileFlagsBytes,
+      "Opaque deferred/local VSM tile flags H",
+      "LocalVSM",
+      "work-cache"
+    );
+    this.localVsmTilePenumbraMaskBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/local VSM tile penumbra mask",
+        size: tileFlagsBytes,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      tileFlagsBytes,
+      "Opaque deferred/local VSM tile penumbra mask",
+      "LocalVSM",
+      "work-cache"
+    );
     this.localVsmPenumbraTilesBuffer = this.trackBuffer(
       this.device.createBuffer({
         label: "Opaque deferred/local VSM penumbra tile queue",
@@ -864,10 +978,10 @@ export class OpaqueDeferredLightingPass {
     this.localVsmIndirectBuffer = this.trackBuffer(
       this.device.createBuffer({
         label: "Opaque deferred/local VSM indirect dispatch",
-        size: 48,
+        size: 96,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       }),
-      48,
+      96,
       "Opaque deferred/local VSM indirect dispatch",
       "LocalVSM",
       "work-cache"
@@ -876,7 +990,10 @@ export class OpaqueDeferredLightingPass {
     this.bindGroups.clear();
     return {
       visBuffer: this.localVsmVisBuffer,
+      visOutBuffer: this.localVsmVisOutBuffer,
       tileFlagsBuffer: this.localVsmTileFlagsBuffer,
+      tileFlagsHBuffer: this.localVsmTileFlagsHBuffer,
+      tilePenumbraMaskBuffer: this.localVsmTilePenumbraMaskBuffer,
       penumbraTilesBuffer: this.localVsmPenumbraTilesBuffer,
       indirectBuffer: this.localVsmIndirectBuffer
     };
@@ -885,16 +1002,25 @@ export class OpaqueDeferredLightingPass {
   private destroyLocalVsmVisBuffer(immediate = false): void {
     const hadAny =
       this.localVsmVisBuffer !== null ||
+      this.localVsmVisOutBuffer !== null ||
       this.localVsmTileFlagsBuffer !== null ||
+      this.localVsmTileFlagsHBuffer !== null ||
+      this.localVsmTilePenumbraMaskBuffer !== null ||
       this.localVsmPenumbraTilesBuffer !== null ||
       this.localVsmIndirectBuffer !== null;
     if (hadAny) {
       this.releaseTracked(this.localVsmVisBuffer, immediate);
+      this.releaseTracked(this.localVsmVisOutBuffer, immediate);
       this.releaseTracked(this.localVsmTileFlagsBuffer, immediate);
+      this.releaseTracked(this.localVsmTileFlagsHBuffer, immediate);
+      this.releaseTracked(this.localVsmTilePenumbraMaskBuffer, immediate);
       this.releaseTracked(this.localVsmPenumbraTilesBuffer, immediate);
       this.releaseTracked(this.localVsmIndirectBuffer, immediate);
       this.localVsmVisBuffer = null;
+      this.localVsmVisOutBuffer = null;
       this.localVsmTileFlagsBuffer = null;
+      this.localVsmTileFlagsHBuffer = null;
+      this.localVsmTilePenumbraMaskBuffer = null;
       this.localVsmPenumbraTilesBuffer = null;
       this.localVsmIndirectBuffer = null;
       this.localVsmVisSize = [0, 0];
@@ -3236,6 +3362,7 @@ export class OpaqueDeferredLightingPass {
               hasDet: hasDetWork,
               compactSort,
               lightsMoved: dynamicLightsOrCasters,
+              revertM2fLocal: captureAmortizationOff("revert.m2f-megalights-local"),
               admittedLightCount: admitted,
               jitterDeltaPx
             },
@@ -3564,7 +3691,7 @@ export class OpaqueDeferredLightingPass {
             ? this.ensureLocalVsmVisResources(frame.width, frame.height)
             : null;
           if (visRes !== null) {
-            this.device.queue.writeBuffer(visRes.indirectBuffer, 0, LOCAL_VSM_INDIRECT_RESET);
+            this.device.queue.writeBuffer(visRes.indirectBuffer, 0, LOCAL_VSM_MASK_INDIRECT_RESET);
           }
           const extRes = canRunFast ? this.ensureLocalExtResources(frame.width, frame.height) : null;
           if (extRes !== null) {
@@ -3602,13 +3729,28 @@ export class OpaqueDeferredLightingPass {
             pass.setBindGroup(1, classifyG1);
             pass.dispatchWorkgroups(groupsX, groupsY);
 
+            const dilateHG0 = this.bindGroups.create(this.device, {
+              layout: compiledLocalVsmMask.dilateH.layouts[0]!,
+              entries: [
+                { binding: 0, resource: { buffer: frame.settings } },
+                { binding: 1, resource: { buffer: visRes.tileFlagsBuffer } },
+                { binding: 2, resource: { buffer: visRes.tileFlagsHBuffer } },
+                { binding: 3, resource: { buffer: visRes.indirectBuffer } }
+              ]
+            });
+            pass.setPipeline(compiledLocalVsmMask.dilateH.pipeline!);
+            pass.setBindGroup(0, dilateHG0);
+            pass.dispatchWorkgroups(Math.ceil(groupsX / 8), Math.ceil(groupsY / 8));
+
             const dilateG0 = this.bindGroups.create(this.device, {
               layout: compiledLocalVsmMask.dilate.layouts[0]!,
               entries: [
                 { binding: 0, resource: { buffer: frame.settings } },
                 { binding: 1, resource: { buffer: visRes.tileFlagsBuffer } },
-                { binding: 2, resource: { buffer: visRes.penumbraTilesBuffer } },
-                { binding: 3, resource: { buffer: visRes.indirectBuffer } }
+                { binding: 2, resource: { buffer: visRes.tileFlagsHBuffer } },
+                { binding: 3, resource: { buffer: visRes.penumbraTilesBuffer } },
+                { binding: 4, resource: { buffer: visRes.tilePenumbraMaskBuffer } },
+                { binding: 5, resource: { buffer: visRes.indirectBuffer } }
               ]
             });
             pass.setPipeline(compiledLocalVsmMask.dilate.pipeline!);
@@ -3637,6 +3779,22 @@ export class OpaqueDeferredLightingPass {
             pass.setBindGroup(0, refineG0);
             pass.setBindGroup(1, refineG1);
             pass.dispatchWorkgroupsIndirect(visRes.indirectBuffer, 0);
+
+            const denoiseG0 = this.bindGroups.create(this.device, {
+              layout: compiledLocalVsmMask.denoise.layouts[0]!,
+              entries: [
+                { binding: 0, resource: { buffer: frame.settings } },
+                { binding: 1, resource: depthView },
+                { binding: 2, resource: frame.deferredGbuf.rt2View },
+                { binding: 3, resource: { buffer: visRes.visBuffer } },
+                { binding: 4, resource: { buffer: visRes.visOutBuffer } },
+                { binding: 5, resource: { buffer: visRes.tilePenumbraMaskBuffer } },
+                { binding: 6, resource: { buffer: visRes.indirectBuffer } }
+              ]
+            });
+            pass.setPipeline(compiledLocalVsmMask.denoise.pipeline!);
+            pass.setBindGroup(0, denoiseG0);
+            pass.dispatchWorkgroups(groupsX, groupsY);
           }
           if (canRunFast && extRes !== null) {
             const fastG0 = this.bindGroups.create(this.device, {
@@ -3649,7 +3807,7 @@ export class OpaqueDeferredLightingPass {
                 { binding: 4, resource: frame.deferredGbuf.rt1View },
                 { binding: 5, resource: frame.deferredGbuf.rt2View },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-                ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visBuffer } }] : []),
+                ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visOutBuffer } }] : []),
                 { binding: 9, resource: { buffer: extRes.tilesBuffer } },
                 { binding: 10, resource: { buffer: extRes.indirectBuffer } }
               ]
@@ -3673,7 +3831,7 @@ export class OpaqueDeferredLightingPass {
                 { binding: 4, resource: frame.deferredGbuf.rt1View },
                 { binding: 5, resource: frame.deferredGbuf.rt2View },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-                ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visBuffer } }] : []),
+                ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visOutBuffer } }] : []),
                 { binding: 9, resource: { buffer: extRes.tilesBuffer } }
               ]
             });
@@ -3697,7 +3855,7 @@ export class OpaqueDeferredLightingPass {
                 { binding: 5, resource: frame.deferredGbuf.rt2View },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
                 ...(localTermsView !== null ? [{ binding: 7, resource: localTermsView }] : []),
-                ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visBuffer } }] : [])
+                ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visOutBuffer } }] : [])
               ]
             });
             const g1Entries: GPUBindGroupEntry[] = [
@@ -4101,8 +4259,10 @@ export class OpaqueDeferredLightingPass {
     this.localFastPipelines.clear();
     this.localExtPipelines.clear();
     this.localVsmClassifyPipeline = null;
+    this.localVsmDilateHPipeline = null;
     this.localVsmDilatePipeline = null;
     this.localVsmRefinePipeline = null;
+    this.localVsmDenoisePipeline = null;
     this.destroyLocalVsmVisBuffer(true);
     this.destroyLocalExtResources(true);
     this.megaLightsV2DetDirectPipelines.clear();

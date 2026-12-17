@@ -380,9 +380,10 @@ export class SunShadowPass {
     transmissive: boolean,
     hasRt2: boolean,
     hasAlphaOmm: boolean,
+    dynamic4Spp = false,
     priority = PipelineCompilationPriority.Normal
   ): PipelineEntry {
-    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}`;
+    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(dynamic4Spp)}`;
     let entry = this.cwbvhPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -408,7 +409,7 @@ export class SunShadowPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/cwbvh8/${key}`,
-      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm)
+      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, dynamic4Spp)
     });
     const created: PipelineEntry = {
       layouts,
@@ -656,7 +657,8 @@ export class SunShadowPass {
     const jobs: Promise<void>[] = [
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, true, priority).ready,
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, false, priority).ready,
-      this.ensureCwbvhPipeline(false, true, false, priority).ready,
+      this.ensureCwbvhPipeline(false, true, false, false, priority).ready,
+      this.ensureCwbvhPipeline(false, true, false, true, priority).ready,
       this.ensureTemporalPipeline(false, false, priority).ready,
       this.ensureTemporalPipeline(false, true, priority).ready,
       dilate.ready,
@@ -666,7 +668,8 @@ export class SunShadowPass {
     if (transmissive) {
       const [dilateTrans] = this.ensureDilateAndPyrPipelines(true, priority);
       jobs.push(
-        this.ensureCwbvhPipeline(true, true, false, priority).ready,
+        this.ensureCwbvhPipeline(true, true, false, false, priority).ready,
+        this.ensureCwbvhPipeline(true, true, false, true, priority).ready,
         this.ensureTemporalPipeline(true, false, priority).ready,
         this.ensureTemporalPipeline(true, true, priority).ready,
         dilateTrans.ready,
@@ -1004,6 +1007,7 @@ export class SunShadowPass {
 
     const revertContactDecouple = captureAmortizationOff("revert.m2-sun-contact-decouple");
     const revertTemporalReproj = captureAmortizationOff("revert.m2-sun-temporal-reproj");
+    const revertM2fEdge = captureAmortizationOff("revert.m2f-sun-shadow-edge");
     const hasDynamicReproj =
       !revertTemporalReproj &&
       inputs.currentIdentityTexture !== undefined &&
@@ -1013,11 +1017,12 @@ export class SunShadowPass {
       inputs.sourceInstancesBuffer !== undefined &&
       inputs.sourceInstancesBuffer !== null;
     if (inputs.hasMovingInstances === true) {
-      this.movingInstanceHold = 2;
+      this.movingInstanceHold = 3;
     } else if (this.movingInstanceHold > 0) {
       this.movingInstanceHold--;
     }
-    const hasMovingInstances = hasDynamicReproj && this.movingInstanceHold > 0;
+    const instancesMoving = this.movingInstanceHold > 0;
+    const hasMovingInstances = hasDynamicReproj && instancesMoving;
     const hasAlphaOmm = shadowQuery !== null && shadowQuery.hasAlphaOmmShadowCasters;
     const needFarSmrt =
       inputs.wpoActive ||
@@ -1031,7 +1036,8 @@ export class SunShadowPass {
       hasRt2,
       needFarSmrt
     );
-    const cwbvhEntry = shadowQuery !== null ? this.ensureCwbvhPipeline(transmissive, hasRt2, hasAlphaOmm) : null;
+    const dynamic4Spp = !revertM2fEdge && this.movingInstanceHold > 0;
+    const cwbvhEntry = shadowQuery !== null ? this.ensureCwbvhPipeline(transmissive, hasRt2, hasAlphaOmm, dynamic4Spp) : null;
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(transmissive, hasMovingInstances) : null;
     const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(transmissive) : [null, null];
     const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(transmissive, hasRt2) : null;
@@ -1097,6 +1103,14 @@ export class SunShadowPass {
       }
     }
 
+    // M2f: when rigid shadow casters move (`inputs.hasMovingInstances`), static wall/floor receivers
+    // have zero surface motion vectors, so N_eff = 8 drags moving shadows 1-2 frames behind.
+    // Snap dynamicMaxNeff = 1.0 (0-frame lag) and engage adaptive 4-SPP stratified CWBVH-8 on
+    // mixed shadow-edge tiles + deterministic 2-ring 12-tap elliptical SigmaResolve.
+    if (!revertM2fEdge && this.movingInstanceHold > 0) {
+      dynamicMaxNeff = 1.0;
+    }
+
     const currVp = inputs.unjitteredViewProjMatrix ?? null;
     let cameraBitIdentical = false;
     if (this.historyValid && currVp != null && currVp.length >= 16 && this.prevUnjitteredVp !== null) {
@@ -1144,9 +1158,10 @@ export class SunShadowPass {
         hasPrevDepth,
         hasDynamicReproj,
         hasGroundCover: inputs.hasGroundCover === true,
-        hasMovingInstances,
+        hasMovingInstances: instancesMoving,
         staticCamera,
         historyPing: prevIdx,
+        revertM2fEdge,
         jitterDeltaPx,
         transparentAabbMin: useTint ? transAabbMin : null,
         transparentAabbMax: useTint ? transAabbMax : null

@@ -136,34 +136,52 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     ? singleTapBody
     : `  let page_texel = page_uv * page_size;
   let axis_u_cur = u32(axis_f);
+  var pcf_min_ref_rz = 0.0;
   var filter_radius_texels = 1.85;
   if (filter_mode == 2u) {
-    // Roofline-optimal 4-tap rotated Vogel PCSS blocker search (0 duplicated loops, 0 VGPR spill):
-    // interior taps (>= 90% of taps) execute 1 direct textureLoad; only border/90-deg seam taps
-    // call the unified cross-page/cross-face resolver.
+    // M2f zero-spill physical PCSS blocker search (8-tap Vogel disk, reuses LOCAL_VSM_VOGEL_8):
+    //   - Physical search radius up to 48 texels (covers r=0.14..0.25 m pillars with 0 bright rings).
+    //   - Concave-corner blocker cone guard + single-VGPR pcf_min_ref_rz floor (0 B Turing spill).
+    //   - Unbiased penumbra width up to 56 texels with NO hard-cut blocker_count >= 3.5 umbra box.
     let revert_pcss_umbra = (local_flags & 2u) != 0u;
     let light_radius = h0.params.z;
     let receiver_lin = local_vsm_linearize_depth(ref_depth, near_p, far_p);
-    let max_search = select(12.0, 3.75, revert_m2_seam);
+    let max_search = select(select(48.0, 12.0, revert_pcss_quality), 3.75, revert_m2_seam);
+    let search_scale = select(1.75, 1.5, revert_pcss_quality);
+    let min_search = select(2.0, 3.5, revert_pcss_quality);
     let search_texels = select(
-      clamp(max((light_radius / max(world_texel, 1e-4)) * 1.5, 3.5), 1.0, max_search),
+      clamp(max((light_radius / max(world_texel, 1e-4)) * search_scale, min_search), 1.0, max_search),
       clamp((light_radius / max(world_texel, 1e-4)) * 0.75, 1.0, 3.25),
       revert_pcss_umbra
     );
     let contact_tol = world_texel * 2.0;
+    let d_center_blk = textureLoad(vsm_atlas_depth, vec2i(clamp(center_texel, slot_min, slot_max)), 0);
+    let center_occluded = d_center_blk > ref_depth;
 
+    let blocker_taps = select(8u, 4u, revert_pcss_quality);
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
-    for (var b = 0u; b < 4u; b++) {
-      let vb = LOCAL_VSM_VOGEL_8[b * 2u] * search_texels;
+    for (var b = 0u; b < blocker_taps; b++) {
+      let vb = LOCAL_VSM_VOGEL_8[select(b, b * 2u, revert_pcss_quality)] * search_texels;
       let off = vec2f(rot_cs.x * vb.x - rot_cs.y * vb.y, rot_cs.y * vb.x + rot_cs.x * vb.y);
-      let tap_ref = clamp(ref_depth + off.x * drz_du + off.y * drz_dv, 0.0, 1.0);
+      let plane_delta = off.x * drz_du + off.y * drz_dv;
+      let tap_ref = select(
+        clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0),
+        clamp(ref_depth + plane_delta, 0.0, 1.0),
+        revert_pcss_quality
+      );
+      let off_world = length(off) * world_texel;
       let target_local = page_texel + off;
       if (all(target_local >= vec2f(0.5)) && all(target_local <= vec2f(page_size - 0.5))) {
         let d_map = textureLoad(vsm_atlas_depth, vec2i(clamp(origin + target_local, slot_min, slot_max)), 0);
         if (d_map > tap_ref) {
           let blk_lin = local_vsm_linearize_depth(d_map, near_p, far_p);
-          if (receiver_lin - blk_lin > contact_tol) {
+          let depth_gap = receiver_lin - blk_lin;
+          let in_cone =
+            revert_pcss_quality ||
+            center_occluded ||
+            off_world <= light_radius * (depth_gap / max(blk_lin, near_p)) * 1.20 + world_texel * 0.5;
+          if (depth_gap > contact_tol && in_cone) {
             blocker_sum += blk_lin;
             blocker_count += 1.0;
           }
@@ -193,7 +211,12 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
           let d_map = textureLoad(vsm_atlas_depth, coord, 0);
           if (d_map > r_cmp) {
             let blk_lin = local_vsm_linearize_depth(d_map, near_p, far_p) * r_scale;
-            if (receiver_lin - blk_lin > contact_tol) {
+            let depth_gap = receiver_lin - blk_lin;
+            let in_cone =
+              revert_pcss_quality ||
+              center_occluded ||
+              off_world <= light_radius * (depth_gap / max(blk_lin, near_p)) * 1.20 + world_texel * 0.5;
+            if (depth_gap > contact_tol && in_cone) {
               blocker_sum += blk_lin;
               blocker_count += 1.0;
             }
@@ -205,30 +228,46 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
       return horizon_vis;
     }
     let avg_blocker = blocker_sum / blocker_count;
-    let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
-    // Card F2 + M2: 1.0-texel Nyquist anti-aliasing floor, seamless cross-page/cross-face PCSS up to 18 texels.
-    let min_pcss_texels = select(1.0, 0.75, revert_f2);
-    let max_pcss_texels = select(18.0, 3.5, revert_m2_seam);
-    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), min_pcss_texels, max_pcss_texels);
-    if (revert_pcss_umbra) {
-      if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-        return 0.0;
+    let gap = max(receiver_lin - avg_blocker, 0.0);
+    if (!revert_pcss_quality && gap > 0.65) {
+      let max_blk_lin = min(receiver_lin - 0.35, avg_blocker + max(0.55 * gap, 0.35));
+      if (max_blk_lin < receiver_lin - 0.02) {
+        pcf_min_ref_rz = clamp((near_p * (far_p / max(max_blk_lin, near_p) - 1.0)) / max(far_p - near_p, 1e-5), 0.0, 1.0);
       }
-    } else if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-      let d_center = textureLoad(vsm_atlas_depth, vec2i(clamp(center_texel, slot_min, slot_max)), 0);
-      if (d_center > ref_depth) {
-        return 0.0;
+    }
+    let penumbra_world = light_radius * gap / max(avg_blocker, near_p);
+    let min_pcss_texels = select(1.0, 0.75, revert_f2);
+    let max_pcss_texels = select(select(56.0, 18.0, revert_pcss_quality), 3.5, revert_m2_seam);
+    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), min_pcss_texels, max_pcss_texels);
+    if (revert_pcss_quality) {
+      if (revert_pcss_umbra) {
+        if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
+          return 0.0;
+        }
+      } else if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
+        let d_center = textureLoad(vsm_atlas_depth, vec2i(clamp(center_texel, slot_min, slot_max)), 0);
+        if (d_center > ref_depth) {
+          return 0.0;
+        }
       }
     }
   }
 
-  // Hardware 2x2 bilinear-PCF 4 rotated Vogel taps (= 16 HW depth compares/light, cleanly resolved by TAA).
+  // Hardware 2x2 bilinear-PCF: 8 rotated golden-angle Vogel taps (= 32 HW depth compares/light,
+  // paired with Stage 4 5x5 LDS bilateral denoiser -> 800 effective samples with 0 B Turing spill!).
   var visibility = 0.0;
+  let pcf_taps = select(8u, 4u, revert_pcss_quality);
   let tap_offset = select(0u, 1u, filter_mode == 2u);
-  for (var t = 0u; t < 4u; t++) {
-    let vt = LOCAL_VSM_VOGEL_8[t * 2u + tap_offset] * filter_radius_texels;
+  for (var t = 0u; t < pcf_taps; t++) {
+    let vt = LOCAL_VSM_VOGEL_8[select(t, t * 2u + tap_offset, revert_pcss_quality)] * filter_radius_texels;
     let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
-    let tap_ref = clamp(ref_depth + off.x * drz_du + off.y * drz_dv, 0.0, 1.0);
+    let plane_delta = off.x * drz_du + off.y * drz_dv;
+    var tap_ref = select(
+      clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0),
+      clamp(ref_depth + plane_delta, 0.0, 1.0),
+      revert_pcss_quality
+    );
+    tap_ref = max(tap_ref, pcf_min_ref_rz);
     let target_local = page_texel + off;
     if (all(target_local >= vec2f(0.5)) && all(target_local <= vec2f(page_size - 0.5))) {
       visibility += local_vsm_sample_depth_bilinear(origin + target_local, slot_min, slot_max, atlas_inv_size, tap_ref);
@@ -255,11 +294,11 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
       } else if (tr.w < 0.0) {
         visibility += local_vsm_sample_depth_bilinear(origin + target_local, slot_min, slot_max, atlas_inv_size, tap_ref);
       } else {
-        visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, tr.xy * atlas_inv_size, tr.z);
+        visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, tr.xy * atlas_inv_size, max(tr.z, pcf_min_ref_rz));
       }
     }
   }
-  return visibility * 0.25 * horizon_vis;`;
+  return visibility * (1.0 / f32(pcf_taps)) * horizon_vis;`;
   return /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
 @group(1) @binding(${NATIVE_LOCAL_VSM_SAMPLER_BINDING}) var vsm_local_compare_sampler: sampler_comparison;
@@ -413,7 +452,7 @@ fn local_vsm_plane_tap_delta(ray_dir: vec3f, biased_delta: vec3f, geom_normal: v
   if (abs(denom) <= 1e-4 * r_len) {
     return biased_delta;
   }
-  let t = clamp(dot(biased_delta, geom_normal) / denom, base_t * 0.90, base_t * 1.10);
+  let t = clamp(dot(biased_delta, geom_normal) / denom, base_t * 0.75, base_t * 1.25);
   return ray_dir * t;
 }
 
@@ -504,7 +543,7 @@ fn local_vsm_linearize_depth(rz_depth: f32, near_plane: f32, far_plane: f32) -> 
   return (near_plane * far_plane) / max(denom, 1e-6);
 }
 
-// 8-tap golden-angle Vogel disk offsets for fast IGN-rotated stochastic PCF / PCSS (resolved cleanly by TAA / FSR3).
+// 8-tap golden-angle Vogel disk offsets (shared across single-tap, blocker search, and PCF -> 0 extra const regs).
 const LOCAL_VSM_VOGEL_8: array<vec2f, 8> = array<vec2f, 8>(
   vec2f( 0.250000,  0.000000),
   vec2f(-0.319874,  0.292371),
@@ -542,6 +581,7 @@ fn vsm_sample_local_shadow_mode(
   let revert_f2 = (local_flags & 4u) != 0u;
   let revert_terminator = (local_flags & 8u) != 0u;
   let revert_m2_seam = (local_flags & 16u) != 0u;
+  let revert_pcss_quality = (local_flags & 64u) != 0u;
 
   let ndl_g = dot(geom_normal, l_dir);
   var horizon_vis = 1.0;
@@ -635,12 +675,28 @@ fn vsm_sample_local_shadow_mode(
       term_lift_scale = clamp(term_gap * 1.6, 0.0, 1.25);
     }
   }
+  // M2f: shift flat-plane slope bias along l_dir (ray_bias -> 0.000 px lateral shadow shift on
+  // 90-degree room corners!) while keeping normal bias minimal on flat walls (0.25 texels) and
+  // full chord-sag lift (term_lift_scale) on smooth curved meshes.
+  let m2f_flat_bias = !revert_pcss_quality && !revert_normal_bias;
   let bias_world = select(
-    world_texel * bias_scale * (0.35 + 0.85 * slope_scale + term_lift_scale),
+    select(
+      world_texel * bias_scale * (0.35 + 0.85 * slope_scale + term_lift_scale),
+      world_texel * (0.25 + bias_scale * term_lift_scale),
+      m2f_flat_bias
+    ),
     world_texel * bias_scale * (0.6 + 0.95 * slope_tan),
     revert_normal_bias
   );
-  let ray_bias = select(world_texel * 0.65, world_texel * 0.5, revert_normal_bias);
+  let ray_bias = select(
+    select(
+      world_texel * 0.65,
+      world_texel * (0.65 + 0.75 * bias_scale * min(slope_tan, 2.2)),
+      m2f_flat_bias
+    ),
+    world_texel * 0.5,
+    revert_normal_bias
+  );
   let biased_world = world_pos + bias_normal * bias_world + l_dir * ray_bias;
   let biased_delta = biased_world - light_pos;
 

@@ -121,7 +121,8 @@ export const MEGALIGHTS_V2_FLAGS = Object.freeze({
   allStochastic: 1 << 5,
   hasDet: 1 << 6,
   compactSort: 1 << 7,
-  lightsMoved: 1 << 8
+  lightsMoved: 1 << 8,
+  revertM2fLocal: 1 << 9
 } as const);
 
 export const MEGALIGHTS_V2_REQ_FLAGS = Object.freeze({
@@ -148,6 +149,8 @@ export interface MegaLightsV2ParamsInput {
   readonly hasDet?: boolean;
   readonly compactSort?: boolean;
   readonly lightsMoved?: boolean;
+  /** M2f A/B revert switch: restores legacy analytic rect diffuse * full-rect vis, 14 mm curved lift, and unguarded ReBlurLite holes. */
+  readonly revertM2fLocal?: boolean;
   readonly admittedLightCount: number;
   /** Unjitter delta `(currJitterPx - prevJitterPx)` so static reprojection cancels Halton jitter drift. */
   readonly jitterDeltaPx?: readonly [number, number];
@@ -191,6 +194,9 @@ export function packMegaLightsV2Params(
   }
   if (input.lightsMoved === true) {
     flags |= MEGALIGHTS_V2_FLAGS.lightsMoved;
+  }
+  if (input.revertM2fLocal === true) {
+    flags |= MEGALIGHTS_V2_FLAGS.revertM2fLocal;
   }
 
   u32[4] = input.frameIndex >>> 0;
@@ -403,6 +409,7 @@ const ML_FLAG_ALL_STOCHASTIC: u32 = ${MEGALIGHTS_V2_FLAGS.allStochastic}u;
 const ML_FLAG_HAS_DET: u32 = ${MEGALIGHTS_V2_FLAGS.hasDet}u;
 const ML_FLAG_COMPACT_SORT: u32 = ${MEGALIGHTS_V2_FLAGS.compactSort}u;
 const ML_FLAG_LIGHTS_MOVED: u32 = ${MEGALIGHTS_V2_FLAGS.lightsMoved}u;
+const ML_FLAG_REVERT_M2F_LOCAL: u32 = ${MEGALIGHTS_V2_FLAGS.revertM2fLocal}u;
 
 const ML_REQ_HAS_STOCH: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.hasStoch}u;
 const ML_REQ_UPD_DIFF: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.updDiff}u;
@@ -2631,21 +2638,30 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         ml_eval_rect_mis_spec_full(slot, cl, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_diff, mat_f0, roughness, &ls);
       }
     } else if (is_traced_rect) {
+      let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u;
       if (use_fast_rect) {
-        if (want_d) {
-          ml_eval_rect_analytic_fast(slot, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
-        }
-        if (want_s) {
-          ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+        if (!revert_m2f_ml) {
+          ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
+        } else {
+          if (want_d) {
+            ml_eval_rect_analytic_fast(slot, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
+          }
+          if (want_s) {
+            ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+          }
         }
       } else {
         let cl = ml_load_pixel_closure(pixel, rt2_px.y, normal);
         canopy_atten = cl.canopy_atten;
-        if (want_d) {
-          ml_eval_rect_analytic(slot, cl, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
-        }
-        if (want_s) {
-          ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+        if (!revert_m2f_ml) {
+          ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
+        } else {
+          if (want_d) {
+            ml_eval_rect_analytic(slot, cl, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
+          }
+          if (want_s) {
+            ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+          }
         }
       }
     } else if (use_fast_rect) {
@@ -2663,11 +2679,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (use_mis_spec) {
         ml_eval_rect_mis_spec_fast(slot, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_f0, roughness, &ls);
       } else if (is_traced_rect) {
-        if (want_d) {
-          ml_eval_rect_analytic_fast(slot, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
-        }
-        if (want_s) {
-          ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+        let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u;
+        if (!revert_m2f_ml) {
+          ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
+        } else {
+          if (want_d) {
+            ml_eval_rect_analytic_fast(slot, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
+          }
+          if (want_s) {
+            ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+          }
         }
       } else {
         ml_eval_rect_analytic_fast(slot, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
@@ -2688,11 +2709,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (use_mis_spec) {
         ml_eval_rect_mis_spec_full(slot, cl, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_diff, mat_f0, roughness, &ls);
       } else if (is_traced_rect) {
-        if (want_d) {
-          ml_eval_rect_analytic(slot, cl, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
-        }
-        if (want_s) {
-          ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+        let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u;
+        if (!revert_m2f_ml) {
+          ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
+        } else {
+          if (want_d) {
+            ml_eval_rect_analytic(slot, cl, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, true, false, &ld, &ls);
+          }
+          if (want_s) {
+            ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, false, true, &ld, &ls);
+          }
         }
       } else {
         ml_eval_rect_analytic(slot, cl, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
@@ -3587,8 +3613,13 @@ fn main(
   let center_s_hole = c_spec_pk == ML_HOLE_SENTINEL;
   let c_diff = select(ml_unpack_rgb9e5_fast(c_diff_pk), vec3f(0.0), center_d_hole);
   let c_spec = select(ml_unpack_rgb9e5_fast(c_spec_pk), vec3f(0.0), center_s_hole);
+  let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u;
   let inv_z_tol = 1.0 / max(rz * 0.055, 2.0e-5);
-  let spec_spatial_w = select(smoothstep(0.05, 0.25, roughness) * 0.95, 0.0, has_coat);
+  let spec_spatial_w = select(
+    smoothstep(select(0.02, 0.05, revert_m2f_ml), select(0.22, 0.25, revert_m2f_ml), roughness) * 0.95,
+    0.0,
+    has_coat
+  );
   let spec_gain = select(spec_spatial_w, 1.0, center_s_hole);
   let do_spec = spec_gain > 0.0;
 
@@ -3598,7 +3629,9 @@ fn main(
   var acc_s = c_spec * w_s;
 
   // Lockstep 14-tap checkerboard 7x7 zero-SFU LDS bilateral (expands to all 28 taps on holes).
+  // Zero extra live VGPRs across the 28-tap loop (eliminates Turing local-memory register spill!).
   let is_hole = center_d_hole || center_s_hole;
+  let relax_hole = !revert_m2f_ml && is_hole;
   let parity = (id.x ^ id.y ^ ml_params.flags_frame.x) & 1u;
   let t_start = select(parity * 14u, 0u, is_hole);
   let tap_count = select(14u, 28u, is_hole);
@@ -3614,11 +3647,13 @@ fn main(
     let n_nzr = unpack2x16snorm(wg_ml_nzr[nidx]);
     let nd = dot(normal, vec3f(n_nxy, n_nzr.x));
     let is_inner = (t < 4u) || (t >= 14u && t < 18u);
-    if (nd < select(0.90, 0.78, is_inner)) {
+    let nd_min = select(select(0.90, 0.78, is_inner), 0.45, relax_hole && is_inner);
+    if (nd < nd_min) {
       continue;
     }
     let dz = abs(nz - rz) * inv_z_tol;
-    if (dz > select(2.0, 2.8, nd > 0.94)) {
+    let dz_max = select(select(2.0, 2.8, nd > 0.94), 6.0, relax_hole && is_inner);
+    if (dz > dz_max) {
       continue;
     }
     let nd2 = nd * nd;
@@ -3630,9 +3665,9 @@ fn main(
       acc_d += ml_unpack_rgb9e5_fast(nd_pk) * wk_d;
       w_d += wk_d;
     }
-    if (do_spec && nd >= 0.88) {
+    if (do_spec && nd >= select(0.88, 0.55, relax_hole && is_inner)) {
       let ns_pk = wg_ml_spec[nidx];
-      if (ns_pk != ML_HOLE_SENTINEL && abs(n_nzr.y - roughness) < 0.10) {
+      if (ns_pk != ML_HOLE_SENTINEL && abs(n_nzr.y - roughness) < select(0.10, 0.16, relax_hole && is_inner)) {
         let ws = base_w * (nd4 * nd4) * spec_gain;
         acc_s += ml_unpack_rgb9e5_fast(ns_pk) * ws;
         w_s += ws;

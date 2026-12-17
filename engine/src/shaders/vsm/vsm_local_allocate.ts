@@ -22,7 +22,7 @@ struct LocalVsmConstants {
   camera_pos_fov: vec4f,
   viewport_and_lights: vec4u, // width, height, lightCount, faceCount
   atlas_and_frame: vec4u,     // atlasPagesPerAxis, localSlotBase, localSlotCount, frameSerial
-  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags | (instanceHighWater << 8)
+  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags | (instanceHighWater << 10)
 }
 
 struct LocalCasterSnapshot {
@@ -180,7 +180,7 @@ const LOCAL_CASTER_RELEVANT_FLAGS: u32 = ${
 fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
   let slot = gid.x + gid.y * 65535u * 64u;
   let ctrl = constants.partition_and_flags.w;
-  let high_water = ctrl >> 8u;
+  let high_water = ctrl >> 10u;
   if (slot >= high_water || slot >= arrayLength(&scene_instances) || slot >= arrayLength(&caster_snapshots)) {
     return;
   }

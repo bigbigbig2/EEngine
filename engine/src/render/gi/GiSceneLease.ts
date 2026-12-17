@@ -180,12 +180,14 @@ export class GiSceneLease {
     if (
       stale &&
       !productMismatch &&
-      !outside &&
       input.allowInPlaceRefresh === true &&
       !input.trailingTransactions &&
       this.current !== null &&
       this.current.source.refreshInPlace(command)
     ) {
+      // Refresh the live generation's transforms & TLAS in place even when `outside` is true:
+      // `this.current` still serves shadow/GI rays until a centered replacement promotes, so
+      // blocking in-place refresh while `outside` freezes moving casters at the stale snapshot.
       this.current.transforms.refresh(command);
       this.current.query.invalidateTopLevel();
       stale = false;
@@ -228,8 +230,18 @@ export class GiSceneLease {
       return;
     }
     if (!pending.source.isCurrent(command)) {
-      this.abandon(pending);
-      return;
+      // Do not livelock-abandon an in-flight window-shift or coarse->fine build on continuous
+      // non-structural rigid-body motion; refresh the pending snapshot in place instead.
+      if (
+        !(
+          input.allowInPlaceRefresh === true &&
+          !input.trailingTransactions &&
+          pending.source.refreshInPlace(command)
+        )
+      ) {
+        this.abandon(pending);
+        return;
+      }
     }
     const streaming = this.streaming();
     let missingCuts = false;

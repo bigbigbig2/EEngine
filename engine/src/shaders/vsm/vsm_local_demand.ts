@@ -217,10 +217,11 @@ fn main(
       let light_moved = any_dynamic_frame && (header_moved || (ctrl_flags & 6u) != 0u);
       let multi_moving = (ctrl_flags & 128u) != 0u;
       let revert_f2 = (ctrl_flags & 64u) != 0u;
+      let revert_pcss_quality = (ctrl_flags & 256u) != 0u;
       // Cap multi-light scenes (> 12 faces, e.g. 3..8 point/spot lights competing for 1024 physical slots)
-      // at mip 1 (1024x1024/face = 6 Mpx/point-light) when static, and mip 2 (512x512/face) when >= 3 lights
-      // move simultaneously so 100% of mip 4/3/2 pages fit inside the per-frame dirty budget with 0 black flashes
-      // and <= 0.60 ms GPU time (automatically refining back to mip 1 when lights stop moving!).
+      // at mip 1 (1024x1024/face = 6 Mpx/point-light) when static, and mip 2 (512x512/face) when > 18 moving
+      // faces compete simultaneously so 100% of mip 4/3/2 pages fit inside the per-frame dirty budget with
+      // 0 black flashes and <= 0.60 ms GPU time (automatically refining back to mip 1 when lights stop moving!).
       let static_min_mip = select(0u, 1u, constants.viewport_and_lights.w > 12u);
       let min_mip = select(static_min_mip, max(static_min_mip, 2u), !revert_f2 && multi_moving && light_moved);
       let mip = clamp(u32(floor(log2(max(ratio, 1.0)))), min_mip, LOCAL_VSM_MIP_COUNT - 1u);
@@ -230,7 +231,13 @@ fn main(
       let page_xy = min(vec2u(uv * axis_f), max_p);
       mark_entry_fast(local_vsm_entry_index(face_idx, mip, page_xy));
 
-      let border_texels = select(select(16.5, 8.5, multi_moving && light_moved), 4.5, revert_f2);
+      // M2f: wide soft-penumbra PCSS reaches up to 48..56 texels; dilate same-face neighbor pages
+      // within 52 texels (static) / 32 texels (moving) when <= 18 faces (<= 3 point lights) compete
+      // so cross-page taps stay on resident same-mip neighbors without overflowing the 1024-slot pool
+      // in dense 4..8 point-light scenes (> 18 faces).
+      let legacy_border = select(16.5, 8.5, multi_moving && light_moved);
+      let m2f_border = select(legacy_border, select(52.0, 32.0, light_moved), constants.viewport_and_lights.w <= 18u);
+      let border_texels = select(select(m2f_border, legacy_border, revert_pcss_quality), 4.5, revert_f2);
       let margin_uv = border_texels / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
       // Always dilate same-face neighbor pages within the cross-page PCF/PCSS margin (even on
       // static frames!) so BORDER=0 cross-page taps never hit a coarser mip cliff or missing page.
