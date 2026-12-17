@@ -316,6 +316,40 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
+const AOV_HDR_UINT_RGB9E5_WGSL = /* wgsl */ `
+${DEFERRED_CODEC_WGSL}
+${LINEAR_REC2020_TO_REC709_WGSL}
+
+struct Params {
+  dst_width: u32,
+  dst_height: u32,
+  mode: u32,
+  pad0: u32,
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<u32>;
+@group(0) @binding(1) var<storage, read> exposure_buf: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var<storage, read_write> out_f32: array<vec4f>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= params.dst_width || gid.y >= params.dst_height) {
+    return;
+  }
+  let src_dims = vec2i(textureDimensions(src_tex));
+  let u = (f32(gid.x) + 0.5) / f32(params.dst_width);
+  let v = (f32(gid.y) + 0.5) / f32(params.dst_height);
+  let sc = clamp(vec2i(i32(floor(u * f32(src_dims.x))), i32(floor(v * f32(src_dims.y)))), vec2i(0), max(src_dims - vec2i(1), vec2i(0)));
+  let packed = textureLoad(src_tex, sc, 0).x;
+  let conf = select(0.0, 1.0, packed != 0u);
+  let raw_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(packed), packed != 0u);
+  let pre_exp = max(exposure_buf[0], 1.0e-20);
+  let rgb_709 = max(eengine_linear_rec2020_to_rec709(raw_rgb) / pre_exp, vec3f(0.0));
+  out_f32[gid.y * params.dst_width + gid.x] = vec4f(rgb_709, conf);
+}
+`;
+
 const AOV_GBUF_WGSL = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
 ${SPARSE_CLOSURE_POOL_READ_WGSL}
@@ -340,7 +374,7 @@ struct Params {
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read_write> out_f32: array<vec4f>;
 @group(0) @binding(7) var gi_spec_tex: texture_2d<f32>;
-@group(0) @binding(8) var sssr_rad_tex: texture_2d<f32>;
+@group(0) @binding(8) var sssr_rad_tex: texture_2d<u32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -403,11 +437,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if ((params.flags & 2u) != 0u && alpha < params.sssr_max_alpha && params.sssr_strength > 0.0) {
       let sdims = vec2i(textureDimensions(sssr_rad_tex));
       let sc_s = clamp(vec2i(i32(floor(u * f32(sdims.x))), i32(floor(v * f32(sdims.y)))), vec2i(0), max(sdims - vec2i(1), vec2i(0)));
-      let s_raw = textureLoad(sssr_rad_tex, sc_s, 0);
-      let s_709 = max(eengine_linear_rec2020_to_rec709(s_raw.rgb) * params.inv_pre_exp, vec3f(0.0));
-      let route_w = (1.0 - smoothstep(params.sssr_max_alpha * (81.0 / 121.0), params.sssr_max_alpha, alpha)) * params.sssr_strength;
-      sssr_conf = clamp(s_raw.a, 0.0, 1.0);
-      spec_rad = spec_rad * (1.0 - sssr_conf * route_w) + s_709 * route_w;
+      let s_packed = textureLoad(sssr_rad_tex, sc_s, 0).x;
+      sssr_conf = select(0.0, 1.0, s_packed != 0u);
+      let s_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(s_packed), s_packed != 0u);
+      let s_709 = max(eengine_linear_rec2020_to_rec709(s_rgb) * params.inv_pre_exp, vec3f(0.0));
+      let route_w = (1.0 - smoothstep(params.sssr_max_alpha * 0.64, params.sssr_max_alpha, alpha)) * params.sssr_strength;
+      let eff_conf = sssr_conf * route_w;
+      spec_rad = mix(spec_rad, s_709, eff_conf);
     }
     let f_env = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * 0.12;
     out_val = vec4f(max(spec_rad * f_env * valid, vec3f(0.0)), sssr_conf * valid);
@@ -580,7 +616,7 @@ struct ProbeParams {
 @group(0) @binding(8) var local_direct_tex: texture_2d<f32>;
 @group(0) @binding(9) var gi_diff_tex: texture_2d<f32>;
 @group(0) @binding(10) var gi_spec_tex: texture_2d<f32>;
-@group(0) @binding(11) var sssr_tex: texture_2d<f32>;
+@group(0) @binding(11) var sssr_tex: texture_2d<u32>;
 @group(0) @binding(12) var sun_shadow_tex: texture_2d<f32>;
 @group(0) @binding(13) var inst_tex: texture_2d<u32>;
 @group(0) @binding(14) var<storage, read> exposure_buf: array<f32>;
@@ -690,13 +726,15 @@ fn main() {
   out_words[42] = bitcast<u32>(gs_rgb.b);
   out_words[43] = bitcast<u32>(gs.a);
 
-  // 44..47: SSSR Rec709 / preExposure + confidence
-  let sr = textureLoad(sssr_tex, scaled_coord(u, v, vec2i(textureDimensions(sssr_tex))), 0);
-  let sr_709 = eengine_linear_rec2020_to_rec709(sr.rgb) / pre_exp;
+  // 44..47: SSSR Rec709 / preExposure + confidence (M4 packed RGB9E5 r32uint, 0u = invalid)
+  let sr_packed = textureLoad(sssr_tex, scaled_coord(u, v, vec2i(textureDimensions(sssr_tex))), 0).x;
+  let sr_conf = select(0.0, 1.0, sr_packed != 0u);
+  let sr_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(sr_packed), sr_packed != 0u);
+  let sr_709 = eengine_linear_rec2020_to_rec709(sr_rgb) / pre_exp;
   out_words[44] = bitcast<u32>(sr_709.r);
   out_words[45] = bitcast<u32>(sr_709.g);
   out_words[46] = bitcast<u32>(sr_709.b);
-  out_words[47] = bitcast<u32>(sr.a);
+  out_words[47] = bitcast<u32>(sr_conf);
 
   // 48: sun shadow mask, 49: instance_id
   let ss = textureLoad(sun_shadow_tex, scaled_coord(u, v, vec2i(textureDimensions(sun_shadow_tex))), 0);
@@ -855,6 +893,8 @@ interface LazyPipelines {
   readonly device: GPUDevice;
   readonly hdrLayout: GPUBindGroupLayout;
   readonly hdrPipeline: GPUComputePipeline;
+  readonly hdrUintRgb9e5Layout: GPUBindGroupLayout;
+  readonly hdrUintRgb9e5Pipeline: GPUComputePipeline;
   readonly gbufLayout: GPUBindGroupLayout;
   readonly gbufPipeline: GPUComputePipeline;
   readonly depthVelLayout: GPUBindGroupLayout;
@@ -1218,6 +1258,24 @@ export class EcpAuditReadback {
       }
     });
 
+    const hdrUintRgb9e5Layout = device.createBindGroupLayout({
+      label: "ECP2/aov-hdr-uint-rgb9e5-layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const hdrUintRgb9e5Pipeline = device.createComputePipeline({
+      label: "ECP2/aov-hdr-uint-rgb9e5-pipeline",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [hdrUintRgb9e5Layout] }),
+      compute: {
+        module: device.createShaderModule({ label: "ECP2/aov-hdr-uint-rgb9e5-wgsl", code: AOV_HDR_UINT_RGB9E5_WGSL }),
+        entryPoint: "main"
+      }
+    });
+
     const gbufLayout = device.createBindGroupLayout({
       label: "ECP2/aov-gbuf-layout",
       entries: [
@@ -1229,7 +1287,7 @@ export class EcpAuditReadback {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } }
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } }
       ]
     });
     const gbufPipeline = device.createComputePipeline({
@@ -1294,7 +1352,7 @@ export class EcpAuditReadback {
         { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 13, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
@@ -1345,6 +1403,8 @@ export class EcpAuditReadback {
       device,
       hdrLayout,
       hdrPipeline,
+      hdrUintRgb9e5Layout,
+      hdrUintRgb9e5Pipeline,
       gbufLayout,
       gbufPipeline,
       depthVelLayout,
@@ -1706,6 +1766,69 @@ export class EcpAuditReadback {
       }
     };
 
+    const runUintRgb9e5HdrLike = async (
+      srcTex: GPUTexture | null,
+      colorSpace: string,
+      components: number,
+      useF32: boolean,
+      missingReason: string
+    ): Promise<EcpAovChannelResult> => {
+      if (!srcTex) {
+        return { channel: ch, available: false, reason: missingReason };
+      }
+      const [w, h] = this.resolveTargetSize(srcTex.width, srcTex.height, maxWidth);
+      const byteLength = w * h * 16;
+      const paramBuf = device.createBuffer({
+        label: `ECP2/params-${ch}`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      const outBuf = device.createBuffer({
+        label: `ECP2/out-${ch}`,
+        size: byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      });
+      try {
+        device.queue.writeBuffer(paramBuf, 0, new Uint32Array([w, h, 0, 0]));
+        const bg = device.createBindGroup({
+          label: `ECP2/bg-${ch}`,
+          layout: pipes.hdrUintRgb9e5Layout,
+          entries: [
+            { binding: 0, resource: srcTex.createView() },
+            { binding: 1, resource: { buffer: expBuf } },
+            { binding: 2, resource: { buffer: paramBuf } },
+            { binding: 3, resource: { buffer: outBuf } }
+          ]
+        });
+        const raw = await this.runComputeReadback(device, pipes.hdrUintRgb9e5Pipeline, bg, outBuf, byteLength, w, h);
+        const f32 = new Float32Array(raw);
+        const stats = computeFloat4Stats(f32, components);
+        const dtype = useF32 || forceFloat32 ? "float32" : "float16";
+        return {
+          channel: ch,
+          available: true,
+          width: w,
+          height: h,
+          components: 4,
+          dtype,
+          colorSpace,
+          preExposure: roundNum(preExposure, 6),
+          stats,
+          ...(includeBinary
+            ? {
+                dataBase64:
+                  dtype === "float32"
+                    ? bytesToBase64(new Uint8Array(raw))
+                    : encodeFloat32AsFloat16Base64(f32)
+              }
+            : {})
+        };
+      } finally {
+        paramBuf.destroy();
+        outBuf.destroy();
+      }
+    };
+
     const runGbufLike = async (
       mode: number,
       colorSpace: string,
@@ -1756,7 +1879,7 @@ export class EcpAuditReadback {
             { binding: 5, resource: { buffer: paramBuf } },
             { binding: 6, resource: { buffer: outBuf } },
             { binding: 7, resource: (halfGi.halfGiSpec ?? pipes.dummyFloatTex).createView() },
-            { binding: 8, resource: (audit.sssr?.radiance ?? pipes.dummyFloatTex).createView() }
+            { binding: 8, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() }
           ]
         });
         const raw = await this.runComputeReadback(device, pipes.gbufPipeline, bg, outBuf, byteLength, w, h);
@@ -1948,18 +2071,14 @@ export class EcpAuditReadback {
         }
         return runGbufLike(6, "linear-rec709-cdm2", false);
       case "sssr_trace":
-        return runHdrLike(
-          audit.sssr?.raw ?? null,
-          4,
-          "linear-rec709-cdm2",
-          3,
-          false,
-          "SSSR reflection product is inactive"
-        );
+        return {
+          channel: ch,
+          available: false,
+          reason: "M4 aliases pre-denoise trace scratch in-place for zero-VRAM À-Trous ping-pong; read sssr_raw for denoised reflections"
+        };
       case "sssr_raw":
-        return runHdrLike(
+        return runUintRgb9e5HdrLike(
           audit.sssr?.radiance ?? null,
-          4,
           "linear-rec709-cdm2",
           3,
           false,
@@ -2256,7 +2375,7 @@ export class EcpAuditReadback {
           { binding: 8, resource: (surface.deferredLocalDirect ?? pipes.dummyFloatTex).createView() },
           { binding: 9, resource: (halfGi.halfGiDiff ?? pipes.dummyFloatTex).createView() },
           { binding: 10, resource: (halfGi.halfGiSpec ?? pipes.dummyFloatTex).createView() },
-          { binding: 11, resource: (audit.sssr?.radiance ?? pipes.dummyFloatTex).createView() },
+          { binding: 11, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() },
           { binding: 12, resource: (halfGi.sunShadowMask ?? pipes.dummyFloatTex).createView() },
           { binding: 13, resource: (audit.seed.identity ?? pipes.dummyUintTex).createView() },
           { binding: 14, resource: { buffer: audit.exposureBuffer ?? pipes.dummyExposureBuf } },

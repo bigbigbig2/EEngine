@@ -6,13 +6,19 @@ import {
 } from "../../gpu/GeometryQueryDirectory.js";
 import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
-import { SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
-import { DEFERRED_RGB9E5_CODEC_WGSL } from "../deferred_surface_read.js";
+import {
+  REFL_HIT_LIGHT_MAX_HITS,
+  REFL_SECONDARY_POOL_WGSL,
+  SSSR_INDIRECT_LAYOUT_WGSL
+} from "../../render/reflections/SssrAbi.js";
+import { cloudBindingsWgsl } from "../clouds.js";
+import { DEFERRED_RGB9E5_CODEC_WGSL, OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "../geometry_source_decode_v5.js";
 import {
   GI_CWBVH8_MASK_ALPHA_OMM,
   GI_CWBVH8_MASK_OPAQUE,
   GI_CWBVH8_MASK_TRANSPARENT_TINT,
+  giCwbvh8RefractTraceInlineWgsl,
   giCwbvh8ShadowInlineWgsl
 } from "../gi/gi_cwbvh8.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "../gi/gi_hit_material.js";
@@ -20,16 +26,62 @@ import { GI_SCENE_MATERIAL_WGSL, GI_SCENE_MATERIAL_WORKGROUP } from "../gi/gi_sc
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { residentGeometryBanks } from "../resident_geometry.js";
-import { REFL_OCT8_CODEC_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
+import { REFL_OCT8_CODEC_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "./sssr_common.js";
 
 /**
- * Final compact 32 B (`2 x vec4u`) per-hit exact CWBVH-8 Hit Lighting record consumed by `Refl/ShadeWorld`:
- *   - `mat0`: `pack4x8unorm(sqrt(albedo.rgb), 1.0)` (`0u` = invalid/fallback)
- *   - `mat1`: `deferred_pack_rgb9e5(emission.rgb)` (unclamped linear HDR `[0, 65408]`)
- *   - `mat2`: `pack2x16snorm(deferred_oct_encode(mapped_normal))` (16-bit x 2 exact normal)
- *   - `mat3`: `pack4x8unorm(sqrt(f0Base.rgb), sqrt(rBaseBroadened))` (pure OpenPBR base lobe, matches deferred RT1)
- *   - `direct9e5`: `deferred_pack_rgb9e5(sunShadowed + localShadowed)` (pixel-exact CWBVH-8 shadowed direct light)
- *   - `coat`: `pack4x8unorm(coatFactor, sqrt(coatRoughness), 0.0, 0.0)` (independent OpenPBR clearcoat lobe, 0 B extra VRAM)
+ * Shared chunk uniform & ray-entry decoding helpers for M4 zero-overflow multi-chunk HitLight:
+ *   - `ray_entry`: [0..21]=trace_idx, [22..23]=sub (0..3), [24..29]=bin64 (0..63), [30]=is_secondary.
+ *   - `hit_work_u32`: aliases `GiSceneHit` (192 B = 12 x vec4u per hit inside active 12,288-hit chunk, 2.25 MiB L2-resident).
+ */
+export const REFL_CHUNK_AND_QUEUE_WGSL = /* wgsl */ `
+struct ReflChunkUniform {
+  info: vec4u, // x = chunk_idx, y = chunk_base, z = chunk_size, w = flags
+}
+
+const REFL_ENTRY_TRACE_MASK: u32 = 0x3fffffu;
+const REFL_ENTRY_SECONDARY_BIT: u32 = 0x40000000u;
+
+fn refl_entry_trace_idx(entry: u32) -> u32 { return entry & REFL_ENTRY_TRACE_MASK; }
+fn refl_entry_sub(entry: u32) -> u32 { return (entry >> 22u) & 3u; }
+fn refl_entry_bin64(entry: u32) -> u32 { return (entry >> 24u) & 0x3fu; }
+fn refl_entry_is_secondary(entry: u32) -> bool { return (entry & REFL_ENTRY_SECONDARY_BIT) != 0u; }
+fn refl_pack_ray_entry(trace_idx: u32, sub: u32, bin64: u32, is_secondary: bool) -> u32 {
+  return (trace_idx & REFL_ENTRY_TRACE_MASK) |
+    ((sub & 3u) << 22u) |
+    ((bin64 & 0x3fu) << 24u) |
+    select(0u, REFL_ENTRY_SECONDARY_BIT, is_secondary);
+}
+
+fn refl_sec_write_bank() -> u32 {
+  return (frame.work.z >> 6u) & 1u;
+}
+
+fn refl_secondary_pool_word_bank(
+  trace_xy: vec2u,
+  tiles_x: u32,
+  trace_h: u32,
+  max_sec: u32,
+  slot: u32,
+  pool_bank: u32
+) -> u32 {
+  if (trace_h == 0u || max_sec == 0u || slot >= max_sec) {
+    return 0u;
+  }
+  let tiles_y = (trace_h + 7u) >> 3u;
+  let tiles_total = max(tiles_x * tiles_y, 1u);
+  let map_words = tiles_total * 2u;
+  let local_idx = (trace_xy.y & 7u) * 8u + (trace_xy.x & 7u);
+  return 4u + map_words + (pool_bank & 1u) * max_sec * 64u + slot * 64u + local_idx;
+}
+`;
+
+/**
+ * Final per-hit exact CWBVH-8 Hit Lighting record stored inside `hit_work_u32[local_i * 12 .. +3]` (64 B of 192 B slot):
+ *   - `+0`: `mat0..mat3` (albedo_valid, emission_rgb9e5, oct16_normal, spec_f0_r)
+ *   - `+1`: `(direct9e5, coatWord, bounce2_rad9e5, bounce2_meta)`
+ *           `bounce2_meta`: [0..1]=kind (0=none, 1=hit_surface, 2=sky_escape), [2]=is_dyn, [8..31]=ordinal
+ *   - `+2`: `vec4f(bounce2_pos_or_dir.xyz, hit1_t)`
+ *   - `+3`: `(bounce2_albedo_pack, bounce2_oct16_n, bounce2_tp_rgb9e5, 0u)`
  */
 export const REFL_CWBVH_SHADED_WGSL = /* wgsl */ `
 struct ReflCwbvhShaded {
@@ -39,51 +91,52 @@ struct ReflCwbvhShaded {
   mat3: u32,
   direct9e5: u32,
   coat: u32,
-  pad1: u32,
-  pad2: u32,
+  bounce2Rad9e5: u32,
+  bounce2Meta: u32,
+  bounce2PosOrDir: vec4f,
+  bounce2Alb: u32,
+  bounce2NormOct: u32,
+  bounce2Tp9e5: u32,
+  pad0: u32,
 }
 `;
 
-const REFL_HIT_QUEUE_HELPERS_WGSL = /* wgsl */ `
-const REFL_SECONDARY_BIT: u32 = 0x80000000u;
-
-fn refl_hit_word_offset(ray_idx: u32) -> u32 {
-  return frame.capacity.w + ray_idx * 2u;
+const REFL_GBUF_READ_SURFACE_WGSL = /* wgsl */ `
+struct ReflGbufRaySurface {
+  normal: vec3f,
+  alpha: f32,
+  z: f32,
 }
 
-fn refl_world_miss_offset(slot: u32) -> u32 {
-  return frame.capacity.w * 3u + slot;
-}
-
-fn refl_secondary_pool_word(
-  work_xy: vec2u,
-  tiles_x: u32,
-  work_h: u32,
-  max_sec: u32,
-  slot: u32
-) -> u32 {
-  if (work_h == 0u || max_sec == 0u || slot >= max_sec) {
-    return 0u;
+fn refl_read_gbuf_ray_surface(pixel: vec2u, is_secondary: bool) -> ReflGbufRaySurface {
+  var out: ReflGbufRaySurface;
+  let px = vec2i(min(pixel, frame.dimensions.xy - vec2u(1u)));
+  out.z = textureLoad(final_depth, px, 0);
+  let rt2 = textureLoad(gbuf_rt2, px, 0).xy;
+  let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+  let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, px, 0).a);
+  out.normal = base_n;
+  out.alpha = base_r * base_r;
+  if (!is_secondary && frame.physical.y > 0.5 && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    // Primary coat cone radius / origin bias uses smooth coat roughness proxy without binding closure pool (keeps <=12 SB).
+    out.alpha = min(out.alpha, 0.0025);
   }
-  let tiles_y = (work_h + 7u) >> 3u;
-  let tiles_total = tiles_x * tiles_y;
-  let local_idx = (work_xy.y & 7u) * 8u + (work_xy.x & 7u);
-  return 4u + tiles_total + slot * 128u + local_idx * 2u;
+  return out;
 }
 `;
 
 /**
- * Scope 393 Dispatch 1 (`Refl/HitLight ResolveAttrs`):
- * Single-chunk exact V5 triangle attribute decoder (positions, smooth world normal, authored/implicit tangent,
- * vertex color, cone-scaled UV0/UV1 footprints) writing directly into `GiSceneHit[hitCap]` so existing
- * `GiSceneMaterials` routes evaluate full Native Materials once with 0 new material PSOs and 0 empty chunks.
+ * Scope 393 Dispatch 1 (`Refl/HitLight ResolveAttrs` — M4 Multi-Chunk, Zero Overflow):
+ * Decodes exact V5 triangle attributes for chunk `[chunk_base .. chunk_base + chunk_cnt - 1]` into `GiSceneHit[0..12287]`.
+ * Zero `work_surface` buffer: reconstructs exact ray pixel/surface from `ray_entry` + L2-cached G-Buffer.
  */
 export function reflCwbvhResolveAttrsWgsl(bankCount = 4): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
-${REFL_HIT_QUEUE_HELPERS_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
+${REFL_CHUNK_AND_QUEUE_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -91,19 +144,22 @@ ${GI_HIT_FOOTPRINT_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
-@group(0) @binding(2) var<storage, read> work_surface_in: array<SssrWorkSurface>;
-@group(0) @binding(3) var<storage, read> refl_denoise_aux: array<vec2u>;
-@group(0) @binding(4) var<storage, read> ray_queue_buf: array<u32>;
+@group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
+@group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
+@group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
 @group(0) @binding(6) var<storage, read> refl_cwbvh_geo: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> gi_hits: array<GiSceneHit>;
 @group(0) @binding(8) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(9) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(10) var final_depth: texture_depth_2d;
 
 ${residentGeometryBanks(1, 0, bankCount)}
 @group(1) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;
 @group(1) @binding(5) var<storage, read> gi_transforms: array<GeometryQueryInstance>;
 @group(1) @binding(6) var<storage, read> gi_source_instances: array<EEngineInstanceRecord>;
+
+${REFL_GBUF_READ_SURFACE_WGSL}
 
 const GI_LEAF_FORMAT_ADDRESS: u32 = 0x80000000u;
 var<private> gi_leaf_bank: u32;
@@ -137,62 +193,65 @@ fn refl_attr_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f 
 
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let miss_idx = id.x;
-  if (miss_idx >= arrayLength(&gi_hits)) {
+  let local_i = id.x;
+  let c_idx = chunk.info.x;
+  let chunk_cnt = work_args.chunk32[c_idx].w;
+  if (local_i >= arrayLength(&gi_hits)) {
     return;
   }
-  let total_hits = min(work_args.hitlight_args.w, min(frame.capacity.w, arrayLength(&refl_cwbvh_geo)));
-  if (miss_idx >= total_hits) {
-    gi_hits[miss_idx].identity.x = 0u;
+  if (local_i >= chunk_cnt || local_i >= arrayLength(&refl_cwbvh_geo)) {
+    gi_hits[local_i].identity.x = 0u;
     return;
   }
-  let geo = refl_cwbvh_geo[miss_idx];
+  let miss_idx = chunk.info.y + local_i;
+  let revert_hl = (frame.work.w & 1024u) != 0u;
+  if (revert_hl && miss_idx >= ${REFL_HIT_LIGHT_MAX_HITS}u) {
+    gi_hits[local_i].identity.x = 0u;
+    return;
+  }
+  let geo = refl_cwbvh_geo[local_i];
   if ((geo.w & 0x01000000u) == 0u) {
-    gi_hits[miss_idx].identity.x = 0u;
+    gi_hits[local_i].identity.x = 0u;
     return;
   }
   let ordinal = geo.w & 0x00ffffffu;
-  if (ordinal >= arrayLength(&gi_source_instances) || ordinal >= arrayLength(&gi_transforms)) {
-    gi_hits[miss_idx].identity.x = 0u;
+  if (ordinal >= arrayLength(&gi_source_instances) || ordinal >= arrayLength(&gi_transforms) || miss_idx >= arrayLength(&ray_miss_buf)) {
+    gi_hits[local_i].identity.x = 0u;
     return;
   }
-  let ray_idx = ray_queue_buf[refl_world_miss_offset(miss_idx)];
-  if (ray_idx >= frame.capacity.w) {
-    gi_hits[miss_idx].identity.x = 0u;
-    return;
-  }
-  let entry = ray_queue_buf[ray_idx];
-  let is_secondary = (entry & REFL_SECONDARY_BIT) != 0u;
-  let work_idx = entry & ~REFL_SECONDARY_BIT;
-  let surf = work_surface_in[work_idx];
-  let chosen_pixel = sssr_work_pixel(surf);
-  let uv = sssr_uv(vec2i(chosen_pixel));
-  let view_origin = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
+  let entry = ray_miss_buf[miss_idx];
+  let trace_idx = refl_entry_trace_idx(entry);
+  let sub = refl_entry_sub(entry);
+  let is_secondary = refl_entry_is_secondary(entry);
+  let tdims = refl_trace_dims();
+  let trace_xy = vec2u(trace_idx % tdims.x, trace_idx / tdims.x);
+  let chosen_pixel = refl_trace_to_full_pixel(trace_xy, sub);
+  let surf = refl_read_gbuf_ray_surface(chosen_pixel, is_secondary);
+  let chosen_r = sqrt(max(surf.alpha, 0.0));
 
-  var chosen_r = sqrt(max(sssr_work_alpha(surf), 0.0));
   var world_dir: vec3f;
   if (!is_secondary) {
-    world_dir = deferred_oct_decode(unpack2x16snorm(refl_denoise_aux[work_idx].y));
+    world_dir = deferred_oct_decode(unpack2x16snorm(raw_and_aux[trace_idx].x));
   } else {
-    let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(chosen_pixel), 0).a);
-    chosen_r = base_r;
-    let work_xy = vec2u(work_idx % frame.work.x, work_idx / frame.work.x);
     let tiles_x = secondary_base[2];
-    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
-    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    let tiles_y = (secondary_base[1] + 7u) >> 3u;
+    let tiles_total = max(tiles_x * tiles_y, 1u);
+    let tile_idx = (trace_xy.y >> 3u) * tiles_x + (trace_xy.x >> 3u);
+    let bank = refl_sec_write_bank();
+    let slot = refl_secondary_read_slot(tile_idx, tiles_total, bank);
+    let sec_word = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], secondary_base[3], slot, bank);
     if (sec_word != 0u) {
       world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
     } else {
-      let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
-      let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-      let base_vn = sssr_normalize((frame.view * vec4f(base_n, 0.0)).xyz);
+      let uv = sssr_uv(vec2i(chosen_pixel));
+      let view_origin = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
+      let base_vn = sssr_normalize((frame.view * vec4f(surf.normal, 0.0)).xyz);
       let rv = reflect(sssr_normalize(view_origin), base_vn);
       world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
     }
   }
 
-  let hit_off = refl_hit_word_offset(ray_idx);
-  let hit_t = unpack2x16float(ray_queue_buf[hit_off] & 0xffffu).x;
+  let hit_t = gi_hits[local_i].surface.x;
   let dirBase = geo.x;
   let row = geo.y >> 7u;
   let primitive = geo.y & 127u;
@@ -221,8 +280,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let p0 = frame_vertex_position_v5(vertex, meshlet, format, corners.x);
   let first = refl_attr_affine(transform.objectToWorld, frame_vertex_position_v5(vertex, meshlet, format, corners.y) - p0, 0.0);
   let second = refl_attr_affine(transform.objectToWorld, frame_vertex_position_v5(vertex, meshlet, format, corners.z) - p0, 0.0);
-  // Physical cone radius at hit_t from camera pixel angle combined in quadrature with GGX lobe half-angle
-  // (alpha = r^2, NOT linear r: for r = 0.04 chrome, alpha = 0.0016 vs r = 0.04 was a 25x / +4.6 mip over-blur).
   let pixel_angle = abs(frame.inv_projection[1][1]) * (2.0 / max(f32(frame.dimensions.y), 1.0));
   let ggx_half_angle = 0.5 * chosen_r * chosen_r;
   let cone_angle = sqrt(pixel_angle * pixel_angle + ggx_half_angle * ggx_half_angle);
@@ -302,27 +359,40 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     uv1Center,
     uv1Footprint
   );
-  gi_hits[miss_idx] = outHit;
+  gi_hits[local_i] = outHit;
 }
 `;
 }
 
 /**
- * Scope 393 Dispatch 2 (`Refl/HitLight DirectEval` — Fused PackMat + Direct Sun/Local RIS):
- * Reads evaluated `GiSceneMaterial` once, compacts 16 B `(albedo_valid, emission_rgb9e5, oct16_normal, spec_f0_r)`
- * in-place into `refl_cwbvh_geo_mat[miss_idx]`, and evaluates unshadowed pixel-exact Direct Sun + 4-draw unbiased
- * RIS Direct Local Lights (OpenPBR diffuse + multi-scattering GGX specular) into reused `reflHitScratch`.
- * Eliminates the separate `PackMat` dispatch & 64 B/hit memory round-trip (`9` storage buffers total).
+ * Scope 393 Dispatch 2 (`Refl/HitLight DirectEval` — Fused PackMat + Cloud Solar Transmittance + Direct Sun/Local RIS):
+ *   - Evaluates exact `cloud_solar_world(hit_world)` cloud transmittance on off-screen Direct Sun hits (returns 1.0 when clouds off).
+ *   - M5 extension hook: `WorldWeatherClipmap` (M5 scope) can modulate `(albedo, r_hit, f0)` here from `hit_world`
+ *     before BRDF evaluation without changing any M4 reflection buffer ABI.
+ *   - Packs `ReflCwbvhDirectReq` + 2nd-bounce sharp-mirror request in-place into `hit_work_u32[local_i * 12 .. +2]` (L2-resident).
  */
-export function reflCwbvhDirectEvalWgsl(): string {
+export function reflCwbvhDirectEvalWgsl(fastConstant = false): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${REFL_OCT8_CODEC_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
-${GI_SCENE_MATERIAL_WGSL}
-${REFL_HIT_QUEUE_HELPERS_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
+${REFL_CHUNK_AND_QUEUE_WGSL}
+${SSSR_VNDF_WGSL}
+${fastConstant ? "" : GI_SCENE_MATERIAL_WGSL}
 ${LIGHT_ATTENUATION_WGSL}
+${cloudBindingsWgsl(1, 4, true)}
+
+${
+  fastConstant
+    ? `struct ReflShadowOptics {
+  sigmaAIor: vec4f,
+  optMeta: vec4u,
+  surfaceMeta: vec4u,
+}`
+    : ""
+}
 
 struct ReflGiWorldUniform {
   sunDirection: vec4f,
@@ -342,11 +412,6 @@ struct ReflLightRecord {
   penumbraRadius: vec4f,
 }
 
-struct ReflCwbvhDirectReq {
-  origin_tMax: vec4f,
-  dir_meta: vec4u,
-}
-
 struct ReflLocalEval {
   irradiance: vec3f,
   direction: vec3f,
@@ -357,19 +422,23 @@ struct ReflLocalEval {
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
-@group(0) @binding(2) var<storage, read> work_surface_in: array<SssrWorkSurface>;
-@group(0) @binding(3) var<storage, read> refl_denoise_aux: array<vec2u>;
-@group(0) @binding(4) var<storage, read> ray_queue_buf: array<u32>;
+@group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
+@group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
+@group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
-@group(0) @binding(6) var<storage, read> gi_materials: array<GiSceneMaterial>;
+@group(0) @binding(6) var<storage, read> ${fastConstant ? "shi_optics: array<ReflShadowOptics>" : "gi_materials: array<GiSceneMaterial>"};
 @group(0) @binding(7) var<storage, read_write> refl_cwbvh_geo_mat: array<vec4u>;
-@group(0) @binding(8) var<storage, read_write> refl_direct_req: array<ReflCwbvhDirectReq>;
-@group(0) @binding(9) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(8) var<storage, read_write> hit_work_u32: array<vec4u>;
+@group(0) @binding(9) var gbuf_rt1: texture_2d<f32>;
+@group(0) @binding(10) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(11) var final_depth: texture_depth_2d;
 
 @group(1) @binding(0) var<uniform> gi_world: ReflGiWorldUniform;
 @group(1) @binding(1) var<uniform> gi_light_grid_uniform: ReflLightGridUniform;
 @group(1) @binding(2) var<storage, read> gi_light_records: array<ReflLightRecord>;
 @group(1) @binding(3) var<storage, read> gi_light_grid_data: array<u32>;
+
+${REFL_GBUF_READ_SURFACE_WGSL}
 
 const REFL_HL_PI: f32 = 3.14159265359;
 
@@ -383,12 +452,6 @@ fn refl_hl_mix32(input: u32) -> u32 {
   return x;
 }
 
-/**
- * OpenPBR 1.1 dual-lobe direct BRDF matching primary prepare_direct_physical_sphere + apply_direct_physical
- * in lighting_brdf.ts (diffuse (1 - F(V.H)) + Karis spherical-light GGX + Fdez-Agüera multi-scatter +
- * independent clearcoat GGX/Kelemen lobe + (1 - F_coat) base attenuation).
- * albedo from gi_hit_material already incorporates openpbr_coat_tir_ratio(baseDiff, coatFactor).
- */
 fn refl_hl_eval_brdf_radiance(
   irradiance: vec3f,
   normal: vec3f,
@@ -573,27 +636,76 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let miss_idx = (group.y * groups.x + group.x) * 64u + lane;
+  let local_i = (group.y * groups.x + group.x) * 64u + lane;
+  let c_idx = chunk.info.x;
+  let chunk_cnt = work_args.chunk64[c_idx].w;
+  let slot_stride = ${fastConstant ? "3u" : "12u"};
+  let slot_base = local_i * slot_stride;
   if (
-    miss_idx >= work_args.hitlight_args.w ||
-    miss_idx >= arrayLength(&gi_materials) ||
-    miss_idx >= arrayLength(&refl_cwbvh_geo_mat) ||
-    miss_idx >= arrayLength(&refl_direct_req)
+    local_i >= chunk_cnt ||
+    ${fastConstant ? "" : "local_i >= arrayLength(&gi_materials) ||"}
+    local_i >= arrayLength(&refl_cwbvh_geo_mat) ||
+    (slot_base + ${fastConstant ? "2u" : "6u"}) >= arrayLength(&hit_work_u32)
   ) {
     return;
   }
-  let geo = refl_cwbvh_geo_mat[miss_idx];
+  let miss_idx = chunk.info.y + local_i;
+  let geo = refl_cwbvh_geo_mat[local_i];
+  // Preserve sky-escape flag (bit 26 = 0x04000000u) intact for ShadeWorldCwbvh.
   if ((geo.w & 0x01000000u) == 0u) {
-    refl_cwbvh_geo_mat[miss_idx] = vec4u(0u);
-    refl_direct_req[miss_idx] = ReflCwbvhDirectReq(vec4f(0.0), vec4u(0u));
+    if ((geo.w & 0x04000000u) == 0u) {
+      refl_cwbvh_geo_mat[local_i] = vec4u(0u);
+    }
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
     return;
   }
-  let mat_in = gi_materials[miss_idx];
-  if (!(mat_in.diffuse.w > 0.5)) {
-    refl_cwbvh_geo_mat[miss_idx] = vec4u(0u);
-    refl_direct_req[miss_idx] = ReflCwbvhDirectReq(vec4f(0.0), vec4u(0u));
+  let revert_hl = (frame.work.w & 1024u) != 0u;
+  if (revert_hl && miss_idx >= ${REFL_HIT_LIGHT_MAX_HITS}u) {
+    refl_cwbvh_geo_mat[local_i] = vec4u(0u);
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
     return;
   }
+  ${
+    fastConstant
+      ? `if (miss_idx >= arrayLength(&ray_miss_buf) || geo.z >= arrayLength(&shi_optics)) {
+    refl_cwbvh_geo_mat[local_i] = vec4u(0u);
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
+    return;
+  }
+  let hit_dist = bitcast<f32>(geo.x);
+  let geom_n = deferred_oct_decode(unpack2x16snorm(geo.y));
+  let ordinal = geo.w & 0x00ffffffu;
+  let is_dyn = (geo.w >> 25u) & 1u;
+  let sm = shi_optics[geo.z].surfaceMeta;
+  let albedo = clamp(unpack4x8unorm(sm.x).rgb, vec3f(0.0), vec3f(1.0));
+  let mat0 = pack4x8unorm(vec4f(sqrt(albedo), 1.0));
+  let mat1 = sm.y;
+  let mn = geom_n;
+  let mat2 = geo.y;
+  let mat3 = sm.z;
+  let sm_w4 = unpack4x8unorm(sm.w);
+  let coatWord = pack4x8unorm(vec4f(sm_w4.y, sm_w4.z, 0.0, 0.0));
+  refl_cwbvh_geo_mat[local_i] = vec4u(mat0, mat1, mat2, mat3);`
+      : `let mat_in = gi_materials[local_i];
+  if (!(mat_in.diffuse.w > 0.5) || miss_idx >= arrayLength(&ray_miss_buf)) {
+    refl_cwbvh_geo_mat[local_i] = vec4u(0u);
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
+    return;
+  }
+
+  let hit_dist = bitcast<f32>(hit_work_u32[slot_base + 2u].x);
+  let geom_n = bitcast<vec3f>(hit_work_u32[slot_base + 6u].xyz);
+  let ordinal = geo.w & 0x00ffffffu;
+  let is_dyn = (geo.w >> 25u) & 1u;
+
   let albedo = clamp(mat_in.diffuse.rgb, vec3f(0.0), vec3f(1.0));
   let mat0 = pack4x8unorm(vec4f(sqrt(albedo), 1.0));
   let mat1 = deferred_pack_rgb9e5(max(mat_in.emission.rgb, vec3f(0.0)));
@@ -602,49 +714,43 @@ fn main(
   let mat2 = pack2x16snorm(clamp(deferred_oct_encode(mn), vec2f(-1.0), vec2f(1.0)));
   let mat3 = bitcast<u32>(mat_in.normal.w);
   let coatWord = bitcast<u32>(mat_in.emission.w);
-  refl_cwbvh_geo_mat[miss_idx] = vec4u(mat0, mat1, mat2, mat3);
-
-  let ray_idx = ray_queue_buf[refl_world_miss_offset(miss_idx)];
-  if (ray_idx >= frame.capacity.w) {
-    refl_direct_req[miss_idx] = ReflCwbvhDirectReq(vec4f(0.0), vec4u(0u));
-    return;
+  refl_cwbvh_geo_mat[local_i] = vec4u(mat0, mat1, mat2, mat3);`
   }
-  let entry = ray_queue_buf[ray_idx];
-  let is_secondary = (entry & REFL_SECONDARY_BIT) != 0u;
-  let work_idx = entry & ~REFL_SECONDARY_BIT;
-  let surf = work_surface_in[work_idx];
-  let chosen_pixel = sssr_work_pixel(surf);
+
+  let entry = ray_miss_buf[miss_idx];
+  let trace_idx = refl_entry_trace_idx(entry);
+  let sub = refl_entry_sub(entry);
+  let is_secondary = refl_entry_is_secondary(entry);
+  let tdims = refl_trace_dims();
+  let trace_xy = vec2u(trace_idx % tdims.x, trace_idx / tdims.x);
+  let chosen_pixel = refl_trace_to_full_pixel(trace_xy, sub);
+  let surf = refl_read_gbuf_ray_surface(chosen_pixel, is_secondary);
   let uv = sssr_uv(vec2i(chosen_pixel));
   let view_origin = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
   let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
 
-  var surf_n = sssr_work_normal(surf);
   var world_dir: vec3f;
   if (!is_secondary) {
-    world_dir = deferred_oct_decode(unpack2x16snorm(refl_denoise_aux[work_idx].y));
+    world_dir = deferred_oct_decode(unpack2x16snorm(raw_and_aux[trace_idx].x));
   } else {
-    let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
-    surf_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-    let work_xy = vec2u(work_idx % frame.work.x, work_idx / frame.work.x);
     let tiles_x = secondary_base[2];
-    let tile_idx = (work_xy.y >> 3u) * tiles_x + (work_xy.x >> 3u);
-    let sec_word = refl_secondary_pool_word(work_xy, tiles_x, secondary_base[1], secondary_base[3], secondary_base[4u + tile_idx]);
+    let tiles_y = (secondary_base[1] + 7u) >> 3u;
+    let tiles_total = max(tiles_x * tiles_y, 1u);
+    let tile_idx = (trace_xy.y >> 3u) * tiles_x + (trace_xy.x >> 3u);
+    let bank = refl_sec_write_bank();
+    let slot = refl_secondary_read_slot(tile_idx, tiles_total, bank);
+    let sec_word = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], secondary_base[3], slot, bank);
     if (sec_word != 0u) {
       world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
     } else {
-      let view_dir_p = sssr_normalize(-view_origin);
-      let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
-      let rv = reflect(-view_dir_p, view_n);
+      let view_n = sssr_normalize((frame.view * vec4f(surf.normal, 0.0)).xyz);
+      let rv = reflect(sssr_normalize(view_origin), view_n);
       world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
     }
   }
 
-  let hit_off = refl_hit_word_offset(ray_idx);
-  let hit_w0 = ray_queue_buf[hit_off];
-  let hit_dist = unpack2x16float(hit_w0 & 0xffffu).x;
-  let geom_n = refl_unpack_oct8(hit_w0 >> 16u);
   let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
-  let hit_world = world_origin + surf_n * bias + world_dir * hit_dist;
+  let hit_world = world_origin + surf.normal * bias + world_dir * hit_dist;
   let viewDir = -world_dir;
 
   var hit_n = mn;
@@ -657,18 +763,17 @@ fn main(
   let coat4 = select(vec4f(0.0), unpack4x8unorm(coatWord), coatWord != 0u);
   let coatFactor = coat4.x;
   let coatR = max(0.002, coat4.y * coat4.y);
-  // Kaplanyan & Dachsbacher (SIGGRAPH 2013) path-space roughness regularization:
-  // convolves secondary direct specular roughness in quadrature with primary GGX ray cone (0.15 * r_prim^2),
-  // preserving compact glossy highlights (Copper r=0.22 -> Gold r=0.14 => 0.164) while taming grazing singularities.
-  let primary_r = select(min(sqrt(max(sssr_work_alpha(surf), 0.0)), 0.16), sqrt(max(sssr_work_alpha(surf), 0.0)), !is_secondary);
+  let primary_r = sqrt(max(surf.alpha, 0.0));
   let r_hit_reg = clamp(sqrt(r_hit * r_hit + 0.15 * primary_r * primary_r), 0.002, 1.0);
   let coat_r_reg = clamp(sqrt(coatR * coatR + 0.15 * primary_r * primary_r), 0.002, 1.0);
 
-  // 1) Pixel-exact unshadowed Direct Sun BRDF (matching primary OpenPBR dual-lobe + physical 0.533 deg sun disk).
+  // 1) Pixel-exact Direct Sun BRDF with cloud_solar_world transmittance (M4 Task 3).
+  // M5 extension hook: WorldWeatherClipmap wet/puddle modulation plugs cleanly above before BRDF eval.
   let disableSun = (frame.work.w & 32u) != 0u;
   let disableLocal = (frame.work.w & 64u) != 0u;
   var sunLo = vec3f(0.0);
-  let sunIrr = gi_world.sunIrradiance.xyz;
+  let cloud_t = select(cloud_solar_world(hit_world), 1.0, revert_hl);
+  let sunIrr = gi_world.sunIrradiance.xyz * cloud_t;
   let sunDir = gi_world.sunDirection.xyz;
   let sunNdotl = max(dot(hit_n, sunDir), 0.0);
   if (!disableSun && sunNdotl > 1.0e-4 && dot(geom_n, sunDir) > -0.05 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
@@ -690,7 +795,7 @@ fn main(
   var localLo = vec3f(0.0);
   var localDir = vec3f(0.0, 1.0, 0.0);
   var localTMax = 0.0;
-  let shadowBias = clamp(0.015 + hit_dist * 0.0015, 0.015, 0.08);
+  let shadowBias = clamp(0.004 + hit_dist * 0.0004, 0.004, 0.03);
   let totalLights = gi_light_grid_uniform.counts.x;
   let surfaceActive =
     dot(albedo, vec3f(0.2126, 0.7152, 0.0722)) > 1.0e-5 ||
@@ -802,40 +907,64 @@ fn main(
     }
   }
 
-  // 3) Pack BOTH deterministic Direct Sun and unbiased 4-draw RIS Local Light separately (zero Sun-vs-Local
-  //    importance-sampling fireflies when an occluded Sun vastly outweighs a visible doorway local light).
-  let sunRad9e5 = select(0u, deferred_pack_rgb9e5(sunLo), max(sunLo.x, max(sunLo.y, sunLo.z)) > 1.0e-5);
+  // Cull negligible GGX-tail shadow rays (< 5e-4 linear, < 0.05% of unit radiance -> invisible even at 10x exposure)
+  // so chrome mirrors and out-of-range lights never launch wasted CWBVH-8 shadow traversals!
+  let sunRad9e5 = select(0u, deferred_pack_rgb9e5(sunLo), max(sunLo.x, max(sunLo.y, sunLo.z)) > 5.0e-4);
   let localRad9e5 = select(
     0u,
     deferred_pack_rgb9e5(localLo),
-    localTMax > 0.0 && max(localLo.x, max(localLo.y, localLo.z)) > 1.0e-5
+    localTMax > 0.0 && max(localLo.x, max(localLo.y, localLo.z)) > 5.0e-4
   );
 
-  // Offset shadow origin along the triangle's true geometric normal (never normal-mapped mn) to prevent
-  // self-shadowing acne on steep relief normal maps (e.g. beveled brick mortar).
+  // Flag sharp mirrors (r_hit < 0.22) AND sharp-mirror-on-glossy-metal hits (primary_r < 0.12 && r_hit <= 0.45)
+  // for exact CWBVH-8 2nd-bounce specular (VNDF-sampled for glossy metals -> exact cycles bounce, 0 SHaRC blobs!).
+  let want_bounce2 =
+    !revert_hl &&
+    max(f0.r, max(f0.g, f0.b)) > 0.35 &&
+    (r_hit < 0.22 || (primary_r < 0.12 && r_hit <= 0.45));
+  var refl2_oct = 0u;
+  if (want_bounce2) {
+    var refl2_dir: vec3f;
+    if (r_hit < 0.08) {
+      refl2_dir = sssr_normalize(reflect(world_dir, hit_n));
+    } else {
+      let b2Xi = vec2f(
+        f32(refl_hl_mix32(baseRng ^ 0x517cc1b7u)) * (1.0 / 4294967295.0),
+        f32(refl_hl_mix32(baseRng ^ 0x9e3779b9u)) * (1.0 / 4294967295.0)
+      );
+      refl2_dir = sssr_reflection(world_dir, hit_n, r_hit * r_hit, b2Xi);
+    }
+    refl2_oct = pack2x16snorm(clamp(deferred_oct_encode(refl2_dir), vec2f(-1.0), vec2f(1.0)));
+  }
+
   let shadowOrigin = hit_world + geom_n * shadowBias;
-  refl_direct_req[miss_idx] = ReflCwbvhDirectReq(
-    vec4f(shadowOrigin, localTMax),
-    vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, coatWord)
-  );
+  let metaFlags = (ordinal & 0x00ffffffu) | (is_dyn << 24u) | select(0u, 1u << 25u, want_bounce2);
+  hit_work_u32[slot_base] = vec4u(bitcast<u32>(shadowOrigin.x), bitcast<u32>(shadowOrigin.y), bitcast<u32>(shadowOrigin.z), bitcast<u32>(localTMax));
+  hit_work_u32[slot_base + 1u] = vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, coatWord);
+  hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(hit_dist), metaFlags, refl2_oct, 0u);
 }
 `;
 }
 
 /**
- * Scope 393 Dispatch 4 (`Refl/HitLight DirectShadow`):
- * Ultra-lean CWBVH-8 shadow visibility pass (`2.0 KiB` LDS, `12` storage buffers) tracing exact sun and
- * RIS local-light shadow rays (including off-screen walls 180 deg behind camera, dynamic objects, OMM foliage,
- * and optional colored glass transmittance), then packing final 32 B `ReflCwbvhShaded` records in-place.
+ * Scope 393 Dispatch 4 (`Refl/HitLight DirectShadow` + Up-to-2-Hop Sharp-Mirror 2nd-Bounce CWBVH-8):
+/**
+ * Stage 4A (`Refl/HitLight` DirectShadow — Lean 36-VGPR `sh_trace_shadow_ray`):
+ *   - Traces ONLY Sun + RIS Local shadow visibility rays using the ultra-lean shadow-only CWBVH-8 tracer
+ *     (~36 VGPRs, ~3x higher occupancy than full refraction/closest-hit traversal on all diffuse/glossy hits!).
+ *   - Tags sharp mirror hits (`want_bounce2`) with bit 3 (`8u`) of `b2Meta` for Stage 4B (`MirrorBounce`).
  */
 export function reflCwbvhDirectShadowWgsl(transmissive = false): string {
   const rayMask = transmissive
     ? `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
     : `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
+  const inlineCwbvh = giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false);
   return /* wgsl */ `
+${SSSR_FRAME_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
+${REFL_CHUNK_AND_QUEUE_WGSL}
 ${DEFERRED_RGB9E5_CODEC_WGSL}
-${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false)}
+${inlineCwbvh}
 
 struct ReflGiWorldUniform {
   sunDirection: vec4f,
@@ -853,10 +982,12 @@ fn refl_shadow_oct_decode(e: vec2f) -> vec3f {
   return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(max(len2, 1.0e-20)), len2 > 1.0e-20);
 }
 
-@group(0) @binding(0) var<uniform> work_args: SssrIndirectWork;
-@group(0) @binding(1) var<uniform> gi_world: ReflGiWorldUniform;
-@group(0) @binding(2) var<storage, read> refl_cwbvh_mat: array<vec4u>;
-@group(0) @binding(3) var<storage, read_write> refl_direct_buf: array<vec4u>;
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
+@group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
+@group(0) @binding(3) var<uniform> gi_world: ReflGiWorldUniform;
+@group(0) @binding(4) var<storage, read> refl_cwbvh_mat: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> hit_work_u32: array<vec4u>;
 
 @compute @workgroup_size(64)
 fn main(
@@ -864,32 +995,41 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let miss_idx = (group.y * groups.x + group.x) * 64u + lane;
+  let local_i = (group.y * groups.x + group.x) * 64u + lane;
+  let c_idx = chunk.info.x;
+  let chunk_cnt = work_args.chunk64[c_idx].w;
+  let slot_stride = select(12u, 3u, chunk.info.w != 0u);
+  let slot_base = local_i * slot_stride;
   if (
-    miss_idx >= work_args.hitlight_args.w ||
-    miss_idx >= arrayLength(&refl_cwbvh_mat) ||
-    (miss_idx * 2u + 1u) >= arrayLength(&refl_direct_buf)
+    local_i >= chunk_cnt ||
+    local_i >= arrayLength(&refl_cwbvh_mat) ||
+    (slot_base + 2u) >= arrayLength(&hit_work_u32)
   ) {
     return;
   }
-  let mat = refl_cwbvh_mat[miss_idx];
-  let out_base = miss_idx * 2u;
+  let mat = refl_cwbvh_mat[local_i];
   if (mat.x == 0u) {
-    refl_direct_buf[out_base] = vec4u(0u);
-    refl_direct_buf[out_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
     return;
   }
-  let w0 = refl_direct_buf[out_base];
-  let w1 = refl_direct_buf[out_base + 1u];
+  let w0 = hit_work_u32[slot_base];
+  let w1 = hit_work_u32[slot_base + 1u];
+  let w2 = hit_work_u32[slot_base + 2u];
   let origin = bitcast<vec3f>(w0.xyz);
   let localTMax = bitcast<f32>(w0.w);
   let localRad9e5 = w1.y;
   let sunRad9e5 = w1.z;
+  let coatWord = w1.w;
+  let ordinal = w2.y & 0x00ffffffu;
+  let is_dyn = (w2.y >> 24u) & 1u;
+  let want_bounce2 = (w2.y & (1u << 25u)) != 0u;
+  let refl2_oct = w2.z;
   let mask = ${rayMask};
 
   var totalDirect = vec3f(0.0);
-  // Single textual sh_trace_shadow_ray call site inside a 2-step loop (Sun then RIS Local):
-  // keeps ISA compact (~50% smaller, fits L1 I-Cache) with zero Sun-vs-Local importance fireflies.
+  // Single textual sh_trace_shadow_ray call site inside a 2-step loop (Sun then RIS Local -> ~36 VGPRs!).
   for (var passIdx = 0u; passIdx < 2u; passIdx++) {
     let rad9e5 = select(localRad9e5, sunRad9e5, passIdx == 0u);
     let tMax = select(localTMax, 256.0, passIdx == 0u);
@@ -901,8 +1041,197 @@ fn main(
     totalDirect += deferred_unpack_rgb9e5(rad9e5) * vis;
   }
 
-  refl_direct_buf[out_base] = mat;
-  refl_direct_buf[out_base + 1u] = vec4u(deferred_pack_rgb9e5(totalDirect), w1.w, 0u, 0u);
+  // Bit 3 (8u) signals Stage 4B (MirrorBounce) to trace multi-bounce mirror reflection; origin.xyz & refl2_oct preserved in s1/s2.
+  let b2Meta = (is_dyn << 2u) | select(0u, 8u, want_bounce2) | ((ordinal & 0x00ffffffu) << 8u);
+  hit_work_u32[slot_base] = vec4u(deferred_pack_rgb9e5(totalDirect), coatWord, 0u, b2Meta);
+  hit_work_u32[slot_base + 1u] = vec4u(w0.x, w0.y, w0.z, w2.x);
+  hit_work_u32[slot_base + 2u] = vec4u(0u, 0u, 0u, refl2_oct);
+}
+`;
+}
+
+/**
+ * Stage 4B (`Refl/HitLight` MirrorBounce — Isolated Multi-Bounce Mirror Tracer):
+ *   - 3-instruction early-out on all non-mirror hits (`(s0.w & 8u) == 0u` -> ~0.02 ms on diffuse/glossy scenes!).
+ *   - Traces up to 3 coherent mirror hops (4 total specular bounces) + terminal sun shadow via single-call-site `rfr_trace_ray`.
+ *   - Reuses exact `directShadowG0` + `cwbvhG1` bind groups (0 extra VRAM, 0 extra bind-group layouts!).
+ */
+export function reflCwbvhMirrorBounceWgsl(): string {
+  const rayMask = `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
+  // Stack depth 8 (2.0 KiB LDS -> ~2x higher SM occupancy than depth 12) for 2nd/3rd mirror bounce!
+  const inlineCwbvh = giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8);
+  return /* wgsl */ `
+${SSSR_FRAME_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+${REFL_CHUNK_AND_QUEUE_WGSL}
+${DEFERRED_RGB9E5_CODEC_WGSL}
+${inlineCwbvh}
+
+struct ReflGiWorldUniform {
+  sunDirection: vec4f,
+  sunIrradiance: vec4f,
+  referenceCamera: vec4f,
+}
+
+fn refl_shadow_oct_encode(n: vec3f) -> vec2f {
+  let sum = abs(n.x) + abs(n.y) + abs(n.z);
+  var p = n.xy / max(sum, 1.0e-8);
+  if (n.z < 0.0) {
+    let signs = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+    p = (vec2f(1.0) - abs(p.yx)) * signs;
+  }
+  return p;
+}
+
+fn refl_shadow_oct_decode(e: vec2f) -> vec3f {
+  var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    let signs = select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0));
+    n = vec3f((vec2f(1.0) - abs(n.yx)) * signs, n.z);
+  }
+  let len2 = dot(n, n);
+  return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(max(len2, 1.0e-20)), len2 > 1.0e-20);
+}
+
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
+@group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
+@group(0) @binding(3) var<uniform> gi_world: ReflGiWorldUniform;
+@group(0) @binding(4) var<storage, read> refl_cwbvh_mat: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> hit_work_u32: array<vec4u>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(num_workgroups) groups: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let local_i = (group.y * groups.x + group.x) * 64u + lane;
+  let c_idx = chunk.info.x;
+  let chunk_cnt = work_args.chunk64[c_idx].w;
+  let slot_stride = select(12u, 3u, chunk.info.w != 0u);
+  let slot_base = local_i * slot_stride;
+  if (local_i >= chunk_cnt || (slot_base + 2u) >= arrayLength(&hit_work_u32)) {
+    return;
+  }
+  let s0 = hit_work_u32[slot_base];
+  // Instant early-out for all non-mirror hits (diffuse walls, glossy panels, sky escapes).
+  if ((s0.w & 8u) == 0u) {
+    return;
+  }
+  let s1 = hit_work_u32[slot_base + 1u];
+  let s2 = hit_work_u32[slot_base + 2u];
+  let origin = bitcast<vec3f>(s1.xyz);
+  let refl2_oct = s2.w;
+  let mask = ${rayMask};
+
+  let disableEmit = (frame.work.w & 16u) != 0u;
+  let disableSun = (frame.work.w & 32u) != 0u;
+  let sunDir = gi_world.sunDirection.xyz;
+  let sunIrr = gi_world.sunIrradiance.xyz;
+  let hasSun = !disableSun && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4;
+
+  var curOrg = origin;
+  var curDir = refl_shadow_oct_decode(unpack2x16snorm(refl2_oct));
+  var b2Kind = 0u;
+  var b2Rad = vec3f(0.0);
+  var b2PosOrDir = vec3f(0.0);
+  var b2AlbPack = 0u;
+  var b2NormOct = 0u;
+  var b2Tp = vec3f(1.0);
+  var diffSun2 = vec3f(0.0);
+  var hop = 0u;
+  var state = 0u; // 0 = mirror bounce closest-hit (hop 0..4 -> up to 6 total specular bounces), 1 = terminal sun shadow, 2 = done
+
+  for (var iter = 0u; iter < 6u; iter++) {
+    if (state >= 2u) {
+      break;
+    }
+    let qDir = select(sunDir, curDir, state == 0u);
+    let qAnyHit = state == 1u;
+    let tr = rfr_trace_ray(curOrg, qDir, 0.004, 256.0, mask, 0xffffffffu, false, qAnyHit, qAnyHit, lane);
+    if (state == 0u) {
+      if (tr.escaped) {
+        b2Kind = 2u;
+        b2PosOrDir = curDir;
+        state = 2u;
+      } else if (!tr.hit) {
+        state = 2u;
+      } else {
+        let p2 = curOrg + curDir * tr.hitT;
+        var n2 = tr.worldNormal;
+        if (dot(n2, curDir) > 0.0) {
+          n2 = -n2;
+        }
+        var dAlb = vec3f(0.5);
+        var dEm = vec3f(0.0);
+        var dF0 = vec3f(0.04);
+        var dRough = 0.85;
+        if (tr.matSlot < arrayLength(&shi_optics)) {
+          let surfMeta = shi_optics[tr.matSlot].surfaceMeta;
+          dAlb = unpack4x8unorm(surfMeta.x).rgb;
+          dEm = select(deferred_unpack_rgb9e5(surfMeta.y), vec3f(0.0), disableEmit);
+          let sp = unpack4x8unorm(surfMeta.z);
+          dF0 = sp.rgb * sp.rgb;
+          dRough = max(0.002, sp.a * sp.a);
+        }
+        let ndv2 = clamp(dot(n2, -curDir), 0.001, 1.0);
+        let om2 = 1.0 - ndv2;
+        let om2_2 = om2 * om2;
+        let om2_5 = om2_2 * om2_2 * om2;
+        let fEnv2 = dF0 + (vec3f(1.0) - dF0) * ((1.0 - dRough) * (1.0 - dRough) * om2_5);
+        let fdEnv2 = min(dF0, vec3f(0.04)) + (vec3f(1.0) - min(dF0, vec3f(0.04))) * ((1.0 - dRough) * (1.0 - dRough) * om2_5);
+        b2Rad += b2Tp * dEm;
+        let isMirror2 = dRough < 0.22 && max(dF0.r, max(dF0.g, dF0.b)) > 0.35;
+        let nextTp = b2Tp * fEnv2;
+        if (isMirror2 && hop < 4u && max(nextTp.r, max(nextTp.g, nextTp.b)) > 0.06) {
+          b2Tp = nextTp;
+          curOrg = p2 + n2 * 0.003;
+          curDir = normalize(reflect(curDir, n2));
+          hop += 1u;
+        } else {
+          let indWeight = clamp(dAlb * (vec3f(1.0) - fdEnv2) + fEnv2, vec3f(0.0), vec3f(1.0));
+          b2Kind = 1u;
+          b2PosOrDir = p2;
+          b2AlbPack = pack4x8unorm(vec4f(indWeight, 1.0));
+          b2NormOct = pack2x16snorm(clamp(refl_shadow_oct_encode(n2), vec2f(-1.0), vec2f(1.0)));
+          let ndl2 = max(dot(n2, sunDir), 0.0);
+          let candSun2 = dAlb * (vec3f(1.0) - fdEnv2) * (1.0 / 3.14159265359) * (sunIrr * ndl2);
+          if (hasSun && ndl2 > 1.0e-3 && max(candSun2.x, max(candSun2.y, candSun2.z)) > 5.0e-3) {
+            diffSun2 = candSun2;
+            curOrg = p2 + n2 * 0.004;
+            state = 1u;
+          } else {
+            state = 2u;
+          }
+        }
+      }
+    } else {
+      if (!tr.hit) {
+        b2Rad += b2Tp * diffSun2;
+      }
+      state = 2u;
+    }
+  }
+
+  hit_work_u32[slot_base] = vec4u(
+    s0.x,
+    s0.y,
+    deferred_pack_rgb9e5(clamp(b2Rad, vec3f(0.0), vec3f(65000.0))),
+    (s0.w & 0xfffffff4u) | (b2Kind & 3u)
+  );
+  hit_work_u32[slot_base + 1u] = vec4u(
+    bitcast<u32>(b2PosOrDir.x),
+    bitcast<u32>(b2PosOrDir.y),
+    bitcast<u32>(b2PosOrDir.z),
+    s1.w
+  );
+  hit_work_u32[slot_base + 2u] = vec4u(
+    b2AlbPack,
+    b2NormOct,
+    deferred_pack_rgb9e5(clamp(b2Tp, vec3f(0.0), vec3f(1.0))),
+    0u
+  );
 }
 `;
 }

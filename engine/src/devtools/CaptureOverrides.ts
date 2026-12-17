@@ -91,7 +91,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m3-gi-energy-conservation",
   "revert.m3-gi-cwbvh8",
   "revert.m3-gi-dynamic-shading",
-  "revert.m3-gi-roofline-split"
+  "revert.m3-gi-roofline-split",
+  // M4 hybrid specular reflections & full-roughness C1 continuity (adaptive full-rate, 64-bin compact, HitLight/ShadeWorld, multi-level A-Trous + clearcoat base)
+  "revert.m4-full-rate-res",
+  "revert.m4-roughness-c1",
+  "revert.m4-64bin-compact",
+  "revert.m4-shadeworld-hitlight",
+  "revert.m4-atrous-clearcoat"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

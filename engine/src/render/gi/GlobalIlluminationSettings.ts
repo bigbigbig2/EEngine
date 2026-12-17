@@ -1,4 +1,5 @@
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 
 /** Public GI settings (scheme S). `performance` is the default and the only
  * profile measured for production; `quality` exists for comparison only. */
@@ -34,7 +35,7 @@ export const GLOBAL_ILLUMINATION_DEFAULTS: GlobalIlluminationSettings = Object.f
   profile: "performance",
   contactOcclusion: 0,
   shortRangeAoRadiusMeters: 0.35,
-  sssrMaxRoughness: 0.35
+  sssrMaxRoughness: 0.55
 });
 
 export function globalIlluminationSettings(
@@ -105,16 +106,17 @@ export function giEffectiveSssrSettings(
   giActive: boolean,
   gi: GlobalIlluminationSettings
 ): Readonly<ScreenSpaceReflectionsSettings> {
-  if (
-    !giActive ||
-    !sssr.enabled ||
-    gi.sssrMaxRoughness <= 0 ||
-    sssr.maxRoughness <= gi.sssrMaxRoughness
-  ) {
+  if (!giActive || !sssr.enabled || gi.sssrMaxRoughness <= 0) {
+    return sssr;
+  }
+  const effectiveCap = captureAmortizationOff("revert.m4-roughness-c1")
+    ? Math.min(gi.sssrMaxRoughness, 0.35)
+    : gi.sssrMaxRoughness;
+  if (sssr.maxRoughness <= effectiveCap) {
     return sssr;
   }
   return Object.freeze({
     ...sssr,
-    maxRoughness: gi.sssrMaxRoughness
+    maxRoughness: effectiveCap
   });
 }

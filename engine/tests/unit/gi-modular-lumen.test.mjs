@@ -106,22 +106,22 @@ test("Modular Lumen Step 1A: GI Short-Range AO narrows near radius and restores 
   assert.match(wgsl, /countOneBits/);
 });
 
-test("Modular Lumen Step 1B: GI caps active SSSR maxRoughness to avoid redundant rough tracing", () => {
+test("Modular Lumen Step 1B / M4: GI caps active SSSR maxRoughness to 0.55 for C1 handoff over [0.44, 0.55]", () => {
   const gi = globalIlluminationSettings({ enabled: true });
-  assert.equal(gi.sssrMaxRoughness, 0.35);
+  assert.equal(gi.sssrMaxRoughness, 0.55);
   const sssr = resolveScreenSpaceReflectionsSettings(SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, {
     enabled: true,
-    maxRoughness: 0.58,
-    roughnessFadeEnd: 0.5
+    maxRoughness: 0.62,
+    roughnessFadeEnd: 0.55
   });
 
   // GI inactive -> returns exact same reference.
   assert.equal(giEffectiveSssrSettings(sssr, false, gi), sssr);
 
-  // GI active -> caps maxRoughness to 0.35 while preserving all other fields.
+  // GI active -> caps maxRoughness to 0.55 while preserving all other fields.
   const coupled = giEffectiveSssrSettings(sssr, true, gi);
-  assert.equal(coupled.maxRoughness, 0.35);
-  assert.equal(coupled.roughnessFadeEnd, 0.5);
+  assert.equal(coupled.maxRoughness, 0.55);
+  assert.equal(coupled.roughnessFadeEnd, 0.55);
   assert.equal(coupled.strength, sssr.strength);
 
   // Already below ceiling -> exact same reference.
@@ -148,16 +148,14 @@ test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebG
     assert.ok(storageTexs <= 4, `octSpatialSh(${octSize}) storage textures ${storageTexs} > 4`);
   }
 
-  // Card H/M7 Decoupled HybridReflectionsRuntime: pure geometry trace (HiZ + CWBVH-8 + World SDF)
-  // separated from coherent ShadeHits (PrevLit + SHaRC 2.0 + USGRF Sky + off-axis fog + octFiltered fallback).
+  // M4 Fused TraceHiz + True 64-Bin Miss Compaction + Multi-Chunk CWBVH-8 + Slim ShadeWorldCwbvh:
   const reflTraceHiz = reflTraceHizGeomWgsl();
-  assert.ok(!reflTraceHiz.includes("refl_sample_gi_oct"), "Refl/TraceHizGeom must NOT sample octFiltered before world miss");
   assert.ok((reflTraceHiz.match(/var<storage\b/g) ?? []).length <= 8, "reflTraceHiz storage buffers <= 8");
   assert.ok((reflTraceHiz.match(/texture_storage_/g) ?? []).length <= 4, "reflTraceHiz storage textures <= 4");
 
   const reflCwbvh = reflTraceWorldCwbvh8Wgsl();
   assert.match(reflCwbvh, /rfr_trace_closest_hit\(/);
-  assert.ok((reflCwbvh.match(/var<storage\b/g) ?? []).length <= 16, "reflTraceWorldCwbvh8 storage buffers <= 16");
+  assert.ok((reflCwbvh.match(/var<storage\b/g) ?? []).length <= 15, "reflTraceWorldCwbvh8 storage buffers <= 15");
 
   const reflSdf = reflTraceWorldSdfWgsl();
   assert.match(reflSdf, /gi_world_trace_sdf_only\(/);
@@ -168,12 +166,11 @@ test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebG
   assert.match(shadeHits, /fn refl_sample_gi_oct\(/);
   assert.match(shadeHits, /atmosphere_aerial_lookup_offset\(/);
   assert.match(shadeHits, /fog_evaluate_off_axis_segment\(/);
-  assert.match(shadeHits, /gi_world_radiance_cone_ex\(/);
-  assert.match(shadeHits, /var prev_lit_hdr: texture_2d<f32>;/);
-  assert.ok((shadeHits.match(/var<storage\b/g) ?? []).length <= 16, "reflShadeHits storage buffers <= 16");
+  assert.match(shadeHits, /gi_world_indirect_radiance_fast\(/);
+  assert.ok((shadeHits.match(/var<storage\b/g) ?? []).length <= 15, "reflShadeHits storage buffers <= 15");
   assert.ok((shadeHits.match(/texture_storage_/g) ?? []).length <= 4, "reflShadeHits storage textures <= 4");
 
-  // Deferred Pass 2B composites refl_resolved inline (Option A) with <= 16 sampled textures, <= 8 storage buffers.
+  // Deferred Pass 2B composites compact r32uint RGB9E5 refl_resolved inline (Option A) with <= 16 sampled textures, <= 8 storage buffers.
   const envGi = opaqueDeferredEnvGiWgsl(
     {
       physicalSun: true,
@@ -190,7 +187,7 @@ test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebG
     GI_DIFFUSE_BINDINGS_STUB,
     false
   );
-  assert.match(envGi, /var refl_resolved: texture_2d<f32>;/);
+  assert.match(envGi, /var refl_resolved: texture_2d<u32>;/);
   assert.match(envGi, /fn deferred_sample_reflection\(/);
   assert.doesNotMatch(envGi, /deferred_gi_eval_specular/);
   const sampledTexs = (envGi.match(/var [a-zA-Z0-9_]+: texture_(2d|depth_2d|3d|cube|2d_array)/g) ?? []).length;

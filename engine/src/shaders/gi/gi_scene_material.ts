@@ -50,6 +50,14 @@ fn gi_stamp_unresolved(index: u32, isCoverage: bool, reason: u32) {
   }
 }
 
+@compute @workgroup_size(64)
+fn gi_clear_material_counters(@builtin(global_invocation_id) id: vec3u) {
+  let n = arrayLength(&gi_counts);
+  for (var i = id.x; i < n; i += 64u) {
+    atomicStore(&gi_counts[i], 0u);
+  }
+}
+
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
 fn gi_classify_material(@builtin(global_invocation_id) id: vec3u) {
   let limit = min(gi_settings.range.y, arrayLength(&gi_hits));

@@ -1,4 +1,8 @@
-import { SSSR_WORK_SURFACE_WGSL } from "../../render/reflections/SssrAbi.js";
+import {
+  REFL_CWBVH8_MAX_ALPHA,
+  REFL_RADIANCE_INVALID_U32,
+  SSSR_WORK_SURFACE_WGSL
+} from "../../render/reflections/SssrAbi.js";
 import { DEFERRED_RGB9E5_CODEC_WGSL } from "../deferred_surface_read.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
 
@@ -62,6 +66,55 @@ fn sssr_to709(c: vec3f) -> vec3f {
 fn sssr_to2020(c: vec3f) -> vec3f {
   return eengine_linear_rec709_to_rec2020(c);
 }
+const REFL_RADIANCE_INVALID: u32 = ${REFL_RADIANCE_INVALID_U32}u;
+fn refl_pack_rad_u32(rad2020: vec3f, valid: bool) -> u32 {
+  if (!valid) {
+    return REFL_RADIANCE_INVALID;
+  }
+  // Valid black (0,0,0) packs to exp=1, rgb=0 (0x08000000u -> exact 0.0) so 0u is strictly reserved as invalid sentinel.
+  let packed = deferred_pack_rgb9e5(clamp(rad2020, vec3f(0.0), vec3f(65000.0)));
+  return select(packed, 0x08000000u, packed == REFL_RADIANCE_INVALID);
+}
+fn refl_hash_u01(p: vec2u, frame_idx: u32) -> f32 {
+  var h = p.x * 374761393u + p.y * 668265263u + frame_idx * 2246822519u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+// Unbiased stochastic rounding for RGB9E5 temporal EMA storage: eliminates 9-bit mantissa truncation stall
+// at high history weights (E[unpack(pack_dither(x, u))] == x exactly, 0 hue tint via shared scalar u01).
+fn refl_pack_rad_u32_dither(rad2020: vec3f, valid: bool, u01: f32) -> u32 {
+  if (!valid) {
+    return REFL_RADIANCE_INVALID;
+  }
+  let c = clamp(rad2020, vec3f(0.0), vec3f(65000.0));
+  let max_c = max(c.r, max(c.g, c.b));
+  if (!(max_c > 1.0e-7)) {
+    return 0x08000000u;
+  }
+  var exp_s = clamp(i32(floor(log2(max_c))) + 16, 0, 31);
+  var denom = exp2(f32(exp_s - 24));
+  let rm = u32(floor(c.r / denom + u01));
+  let gm = u32(floor(c.g / denom + u01));
+  let bm = u32(floor(c.b / denom + u01));
+  if (max(rm, max(gm, bm)) >= 512u && exp_s < 31) {
+    exp_s += 1;
+    denom *= 2.0;
+    let rm2 = min(511u, u32(floor(c.r / denom + u01)));
+    let gm2 = min(511u, u32(floor(c.g / denom + u01)));
+    let bm2 = min(511u, u32(floor(c.b / denom + u01)));
+    let p2 = (rm2 & 511u) | ((gm2 & 511u) << 9u) | ((bm2 & 511u) << 18u) | (u32(exp_s) << 27u);
+    return select(p2, 0x08000000u, p2 == REFL_RADIANCE_INVALID);
+  }
+  let p = (min(rm, 511u) & 511u) | ((min(gm, 511u) & 511u) << 9u) | ((min(bm, 511u) & 511u) << 18u) | (u32(exp_s) << 27u);
+  return select(p, 0x08000000u, p == REFL_RADIANCE_INVALID);
+}
+fn refl_unpack_rad_u32(packed: u32) -> vec4f {
+  if (packed == REFL_RADIANCE_INVALID) {
+    return vec4f(0.0);
+  }
+  return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
+}
 `;
 
 export const SSSR_MATH_WGSL = /* wgsl */ `
@@ -76,6 +129,127 @@ fn sssr_work_clamp(pixel: vec2i) -> vec2i {
 }
 fn sssr_work_pixel(surface: SssrWorkSurface) -> vec2u {
   return vec2u(surface.pixel % frame.dimensions.x, surface.pixel / frame.dimensions.x);
+}
+fn refl_work_rate() -> u32 {
+  return max(frame.work.z & 0xfu, 1u);
+}
+fn refl_trace_mode() -> u32 {
+  return (frame.work.z >> 4u) & 3u;
+}
+fn refl_trace_dims() -> vec2u {
+  let tm = refl_trace_mode();
+  let tw = select(frame.work.x, (frame.work.x + 1u) >> 1u, tm >= 1u);
+  let th = select(frame.work.y, (frame.work.y + 1u) >> 1u, tm == 2u);
+  return max(vec2u(tw, th), vec2u(1u));
+}
+fn refl_half_dims() -> vec2u {
+  let r = refl_work_rate();
+  return max(select(frame.work.xy, (frame.work.xy + vec2u(1u)) >> vec2u(1u), r == 1u), vec2u(1u));
+}
+fn refl_trace_index(trace_xy: vec2u) -> u32 {
+  return trace_xy.y * refl_trace_dims().x + trace_xy.x;
+}
+fn refl_work_to_trace(work_xy: vec2u) -> vec2u {
+  let tm = refl_trace_mode();
+  let tx = select(work_xy.x, work_xy.x >> 1u, tm >= 1u);
+  let ty = select(work_xy.y, work_xy.y >> 1u, tm == 2u);
+  return min(vec2u(tx, ty), refl_trace_dims() - vec2u(1u));
+}
+fn refl_default_sub(trace_xy: vec2u, phase: u32) -> u32 {
+  let tm = refl_trace_mode();
+  if (tm == 2u) {
+    // 2x2 spatial-decorrelated 4-phase interleaved cycle (covers all 4 full-res pixels over 4 frames).
+    return (phase + ((trace_xy.x & 1u) << 1u) + ((trace_xy.y & 1u) * 3u)) & 3u;
+  }
+  if (tm == 1u) {
+    // 2x1 checkerboard cycle (0.67x full-rate -> covers both columns over 2 frames).
+    return (trace_xy.y ^ phase) & 1u;
+  }
+  let r = refl_work_rate();
+  if (r == 2u && frame.state.z != 0u) {
+    return (phase & 1u) | ((phase & 2u));
+  }
+  return 0u;
+}
+fn refl_trace_to_work(trace_xy: vec2u, sub: u32) -> vec2u {
+  let tm = refl_trace_mode();
+  var w = trace_xy;
+  if (tm == 2u) {
+    w = vec2u((trace_xy.x << 1u) | (sub & 1u), (trace_xy.y << 1u) | ((sub >> 1u) & 1u));
+  } else if (tm == 1u) {
+    w = vec2u((trace_xy.x << 1u) | (sub & 1u), trace_xy.y);
+  }
+  return min(w, frame.work.xy - vec2u(1u));
+}
+fn refl_work_to_full_pixel(work_xy: vec2u, sub: u32) -> vec2u {
+  let r = refl_work_rate();
+  if (r == 1u) {
+    return min(work_xy, frame.dimensions.xy - vec2u(1u));
+  }
+  let base_px = work_xy * r;
+  let off = select(vec2u(0u), vec2u(sub & 1u, (sub >> 1u) & 1u), r == 2u);
+  return min(base_px + off, frame.dimensions.xy - vec2u(1u));
+}
+fn refl_trace_to_full_pixel(trace_xy: vec2u, sub: u32) -> vec2u {
+  return refl_work_to_full_pixel(refl_trace_to_work(trace_xy, sub), sub);
+}
+// Compact 32-bit post-shade aux word in rawAndAux[trace_idx].y:
+// [0..1]=sub (0..3), [2..11]=hit_dist_log10 (0=miss, 1..1022=4mm..524m, 1023=sky),
+// [12]=is_sdf, [13..17]=sky_frac_u5 (0..31), [18..31]=hit_ordinal_14 (0x3fffu=none/static).
+fn refl_pack_hit_dist10(dist_m: f32, is_sky: bool) -> u32 {
+  if (is_sky) {
+    return 1023u;
+  }
+  if (!(dist_m >= 0.0)) {
+    return 0u;
+  }
+  let scaled = clamp(log2(max(dist_m, 0.004) * 250.0) * (1021.0 / 17.0), 0.0, 1021.0);
+  return 1u + u32(round(scaled));
+}
+fn refl_unpack_hit_dist10(code: u32) -> f32 {
+  if (code == 0u) {
+    return -1.0;
+  }
+  if (code >= 1023u) {
+    return 512.0;
+  }
+  return 0.004 * exp2(f32(code - 1u) * (17.0 / 1021.0));
+}
+fn refl_pack_shade_aux(sub: u32, dist_m: f32, is_sky: bool, is_sdf: bool, sky_frac: f32, hit_ordinal: u32) -> u32 {
+  let d10 = refl_pack_hit_dist10(dist_m, is_sky);
+  let s5 = u32(round(clamp(sky_frac, 0.0, 1.0) * 31.0)) & 31u;
+  let ord14 = select(0x3fffu, hit_ordinal, hit_ordinal < 0x3fffu);
+  return (sub & 3u) | ((d10 & 1023u) << 2u) | select(0u, 1u << 12u, is_sdf) | (s5 << 13u) | (ord14 << 18u);
+}
+fn refl_aux_sub(aux_y: u32) -> u32 { return aux_y & 3u; }
+fn refl_aux_hit_dist(aux_y: u32) -> f32 { return refl_unpack_hit_dist10((aux_y >> 2u) & 1023u); }
+fn refl_aux_is_sdf(aux_y: u32) -> bool { return (aux_y & (1u << 12u)) != 0u; }
+fn refl_aux_sky_frac(aux_y: u32) -> f32 { return f32((aux_y >> 13u) & 31u) * (1.0 / 31.0); }
+fn refl_aux_ordinal(aux_y: u32) -> u32 {
+  let o = (aux_y >> 18u) & 0x3fffu;
+  return select(0xffffffu, o, o < 0x3fffu);
+}
+// Compact 16-bit half-res statistics (2 px per u32): [0..4]=sqrt_var5, [5..10]=age6 (exact integer 0..63, zero round-to-even trap!), [11..15]=m1_5.
+fn refl_pack_stat16(variance: f32, count: f32, m1: f32) -> u32 {
+  let sv5 = u32(round(clamp(sqrt(max(variance, 0.0)), 0.0, 1.0) * 31.0)) & 31u;
+  let age6 = u32(round(clamp(count, 0.0, 63.0))) & 63u;
+  let m5 = u32(round(clamp(m1, 0.0, 1.0) * 31.0)) & 31u;
+  return sv5 | (age6 << 5u) | (m5 << 11u);
+}
+fn refl_unpack_stat16(p: u32) -> vec3f {
+  let sv = f32(p & 31u) * (1.0 / 31.0);
+  let age = f32((p >> 5u) & 63u);
+  let m1 = f32((p >> 11u) & 31u) * (1.0 / 31.0);
+  return vec3f(sv * sv, age, m1);
+}
+// Compact 32 KiB blue-noise decode (128x128 x 2 u8 packed 2 pixels per u32 -> 8,192 u32).
+fn refl_blue_noise_from_word(word: u32, idx: u32, phase: u32) -> vec2f {
+  let pair = (word >> ((idx & 1u) * 16u)) & 0xffffu;
+  let a = (f32(pair & 0xffu) + 0.5) * (1.0 / 256.0);
+  let b = (f32((pair >> 8u) & 0xffu) + 0.5) * (1.0 / 256.0);
+  let t = f32(phase & 255u);
+  let shift = vec2f(0.7548776662, 0.5698402910) * t;
+  return fract(vec2f(a, b) + shift);
 }
 fn sssr_finite3(value: vec3f) -> bool {
   return all(abs(value) <= vec3f(3.402823466e38));
@@ -192,14 +366,15 @@ fn sssr_reflection(view: vec3f, normal: vec3f, alpha: f32, random: vec2f) -> vec
 }
 
 // 64-Bin ray-coherence key: 16 octahedral direction sectors x 2 depth bands x 2 roughness tiers.
-// MSB = rough_bin (0 = sharp r < 0.25 -> CWBVH-8, 1 = mid 0.25 <= r < 0.55 -> World SDF) so
-// every warp in Refl/TraceGeometry has 100% coherent traversal tier and direction!
+// MSB = rough_bin (0 = primary CWBVH-8 r < 0.42 -> alpha < REFL_CWBVH8_MAX_ALPHA, 1 = broad r >= 0.42) so
+// every warp in Refl/TraceCwbvh8 has 100% coherent traversal tier and direction!
+const REFL_CWBVH8_MAX_ALPHA_F: f32 = ${REFL_CWBVH8_MAX_ALPHA};
 fn refl_64_bin_key(world_dir: vec3f, view_depth: f32, alpha: f32) -> u32 {
   let oct = deferred_oct_encode(world_dir) * 0.5 + vec2f(0.5);
   let q = vec2u(clamp(floor(oct * 4.0), vec2f(0.0), vec2f(3.0)));
   let oct_bin = (q.y << 2u) | q.x; // 0..15
   let depth_bin = select(0u, 1u, view_depth >= 8.0);
-  let rough_bin = select(0u, 1u, alpha >= 0.0729);
+  let rough_bin = select(0u, 1u, alpha >= REFL_CWBVH8_MAX_ALPHA_F);
   return (rough_bin << 5u) | (depth_bin << 4u) | oct_bin;
 }
 `;
@@ -269,7 +444,7 @@ export function computeRefl64BinKeyCpu(
   const qy = Math.min(3, Math.max(0, Math.floor((py * 0.5 + 0.5) * 4)));
   const octBin = (qy << 2) | qx;
   const depthBin = viewDepth >= 8.0 ? 1 : 0;
-  const roughBin = alpha >= 0.0625 ? 1 : 0;
+  const roughBin = alpha >= REFL_CWBVH8_MAX_ALPHA ? 1 : 0;
   return (roughBin << 5) | (depthBin << 4) | octBin;
 }
 

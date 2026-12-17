@@ -1991,6 +1991,7 @@ function compileSceneGraph(
               gbufClosurePool: mrt.closurePoolBuffer,
               gbufFrameIndex: frame.frameIndex,
               depth: texture(result.frame.depth),
+              previousDepth: frame.previousDepth?.gpu_texture,
               nearestDepth: texture(builtHzb!),
               prevLit: prevLitSnap,
               atmosphere: frame.environment,
@@ -2008,6 +2009,9 @@ function compileSceneGraph(
                         ? {
                             ...frame.gi.owner.reflectionWorldFallback,
                             shadowQuery: frame.gi.owner.activeShadowQuery,
+                            shadowOpticsBuffer: frame.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
+                            allOpaqueConstantMaterials:
+                              frame.runtime.nativeMaterials?.publication.allOpaqueConstantMaterials ?? false,
                             physical: frame.gi.input.physical,
                             authoredEnvironment: frame.gi.input.authoredEnvironment
                           }
@@ -2098,7 +2102,7 @@ function compileSceneGraph(
         kind: "transient_texture",
         width: reflWorkW,
         height: reflWorkH,
-        format: "rgba16float",
+        format: "r32uint",
         domain: "internal-half",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
       });

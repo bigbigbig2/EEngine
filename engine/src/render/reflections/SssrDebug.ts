@@ -2,12 +2,7 @@ import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../shaders/fullscreen_triangle.js";
 import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL } from "../../shaders/sssr/sssr_common.js";
-import {
-  SSSR_WORK_SURFACE_BYTES,
-  SSSR_WORK_SURFACE_WGSL,
-  type SssrDiagnosticMode,
-  type SssrSignalCaptureMode
-} from "./SssrAbi.js";
+import type { SssrDiagnosticMode, SssrSignalCaptureMode } from "./SssrAbi.js";
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -94,7 +89,7 @@ export function sssrDebugPipeline(view: string, enabled: boolean): DebugPipeline
   }
 }
 
-/** Debug borrows actual Wave 3 unified single-lobe reflection products. No history, readback or private submit. */
+/** Debug borrows actual M4 compact reflection products (`r32uint` radiance + packed `u16` half-res stats). */
 export class SssrDebug {
   async preparePipelines(mode: DebugPipeline): Promise<void> {
     await Promise.all([this.pipelines[0]!.prepare(), this.pipelines[mode]!.prepare()]);
@@ -121,7 +116,7 @@ export class SssrDebug {
       "reprojection-reason",
       "endpoint"
     ].map((mode) => {
-      let declarations = "@group(0) @binding(0) var signal: texture_2d<f32>;";
+      let declarations = "@group(0) @binding(0) var signal: texture_2d<u32>;";
       let body = "let rgb = vec3f(values[u32(coordinate.y) * extent.x + u32(coordinate.x)]);";
       let coordinates = `let extent = textureDimensions(signal);
   let coordinate = vec2i(min(vec2u(uv * vec2f(extent)), extent - vec2u(1u)));`;
@@ -135,7 +130,8 @@ export class SssrDebug {
           declarations += `
 @group(0) @binding(1) var<storage, read> exposure: array<f32>;
 ${SSSR_COLOR_WGSL}`;
-          body = `let radiance = max(sssr_to709(textureLoad(signal, coordinate, 0).rgb) / max(exposure[0], 1e-20), vec3f(0.0));
+          body = `let unpacked = refl_unpack_rad_u32(textureLoad(signal, coordinate, 0).x);
+  let radiance = max(sssr_to709(unpacked.rgb) / max(exposure[0], 1e-20), vec3f(0.0));
   let rgb = radiance / (vec3f(1.0) + radiance);`;
           break;
         case "diagnostic":
@@ -176,27 +172,32 @@ ${SSSR_COLOR_WGSL}`;
           }
           break;
         case "samples":
-          body = `let samples = textureLoad(signal, coordinate, 0).y * 64.0;
-  let t = clamp((samples - 1.0) / 31.0, 0.0, 1.0);
-  let rgb = select(vec3f(0.0), vec3f(1.0 - t, min(2.0 * t, 1.0), max(2.0 * t - 1.0, 0.0)), samples > 0.0);`;
-          break;
         case "variance":
-          body = "let rgb = vec3f(clamp(textureLoad(signal, coordinate, 0).x, 0.0, 1.0));";
+          declarations = `${SSSR_FRAME_WGSL}
+@group(0) @binding(0) var<storage, read> stats_u16: array<u32>;
+@group(0) @binding(1) var<uniform> frame: SssrFrame;`;
+          coordinates = `let r_u = max(frame.work.z & 0xfu, 1u);
+  let hdims = max(select(frame.work.xy, (frame.work.xy + vec2u(1u)) >> vec2u(1u), r_u == 1u), vec2u(1u));
+  let hxy = min(vec2u(uv * vec2f(hdims)), hdims - vec2u(1u));
+  let rw = (hdims.x + 1u) >> 1u;
+  let packed = (stats_u16[hxy.y * rw + (hxy.x >> 1u)] >> ((hxy.x & 1u) * 16u)) & 0xffffu;`;
+          body =
+            mode === "samples"
+              ? `let samples = f32((packed >> 5u) & 31u) * 2.0;
+  let t = clamp((samples - 1.0) / 31.0, 0.0, 1.0);
+  let rgb = select(vec3f(0.0), vec3f(1.0 - t, min(2.0 * t, 1.0), max(2.0 * t - 1.0, 0.0)), samples > 0.0);`
+              : `let sv = f32(packed & 31u) * (1.0 / 31.0);
+  let rgb = vec3f(clamp(sv, 0.0, 1.0));`;
           break;
         case "normal":
         case "roughness":
           declarations = `${SSSR_FRAME_WGSL}
-${SSSR_WORK_SURFACE_WGSL}
-@group(0) @binding(0) var<storage, read> work_surface: array<SssrWorkSurface>;
+@group(0) @binding(0) var signal: texture_2d<u32>;
 @group(0) @binding(1) var<uniform> frame: SssrFrame;`;
-          coordinates = `let extent = frame.work.xy;
-  let coordinate = vec2u(min(vec2u(uv * vec2f(extent)), extent - vec2u(1u)));
-  let surface = work_surface[coordinate.y * extent.x + coordinate.x];
-  let valid = sssr_work_eligible(surface);`;
-          body =
-            mode === "normal"
-              ? "let n = sssr_work_normal(surface); let rgb = select(vec3f(0.0), n * 0.5 + vec3f(0.5), valid);"
-              : "let rgb = select(vec3f(0.0), vec3f(sqrt(max(sssr_work_alpha(surface), 0.0))), valid);";
+          coordinates = `let extent = textureDimensions(signal);
+  let coordinate = vec2i(min(vec2u(uv * vec2f(extent)), extent - vec2u(1u)));
+  let valid = textureLoad(signal, coordinate, 0).x != 0u;`;
+          body = "let rgb = select(vec3f(0.0), vec3f(0.5, 0.8, 1.0), valid);";
           break;
       }
       const code = `${FULLSCREEN_TRIANGLE_VERTEX_WGSL.replace("fn main(", "fn vs_main(")}
@@ -243,15 +244,9 @@ ${declarations}
     if (runtime !== null) {
       const frame = runtime.frame;
       let entries: GPUBindGroupEntry[];
-      if (index === 5 || index === 6) {
+      if (index === 3 || index === 4) {
         entries = [
-          {
-            binding: 0,
-            resource: {
-              buffer: frame.workSurface,
-              size: frame.capacity.workPixels * SSSR_WORK_SURFACE_BYTES
-            }
-          },
+          { binding: 0, resource: { buffer: frame.statistics } },
           { binding: 1, resource: { buffer: frame.uniform } }
         ];
       } else {
@@ -259,9 +254,7 @@ ${declarations}
           view === RenderDebugView.ScreenSpaceReflectionRaw ||
           view === RenderDebugView.ScreenSpaceReflectionReprojected
             ? frame.capturedSignal!
-            : index === 3 || index === 4
-              ? frame.statistics
-              : frame.radiance;
+            : frame.resolved.radiance;
         let signalView = this.views.get(signal);
         if (!signalView) {
           signalView = signal.createView();
@@ -275,6 +268,8 @@ ${declarations}
           entries.push({ binding: 1, resource: { buffer: diagnostic } });
         } else if (index === 1) {
           entries.push({ binding: 1, resource: { buffer: frame.currentExposure, size: 4 } });
+        } else if (index === 5 || index === 6) {
+          entries.push({ binding: 1, resource: { buffer: frame.uniform } });
         }
       }
       pass.setBindGroup(

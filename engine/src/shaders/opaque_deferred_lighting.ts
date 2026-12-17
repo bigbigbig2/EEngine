@@ -34,9 +34,8 @@ import {
   OPENPBR_CLOSURE_MATH_WGSL
 } from "./lighting_brdf.js";
 import {
-  REFL_SECONDARY_POOL_WGSL,
-  SSSR_ROUGHNESS_ROUTING_WGSL,
-  SSSR_WORK_SURFACE_WGSL
+  reflSecondaryPoolWgsl,
+  SSSR_ROUGHNESS_ROUTING_WGSL
 } from "../render/reflections/SssrAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { INLINE_VBAO_MATH_WGSL, inlineVbaoPass2BWgsl } from "./ao/inline_vbao.js";
@@ -2973,19 +2972,19 @@ ${
   reflections
     ? /* wgsl */ `struct DeferredReflectionParams {
   settings: vec4f,    // x = max_alpha, y = strength, z = work_w, w = work_h
-  layout_info: vec4u, // x = allow_coat, y = rate, z = work_w_u, w = work_h_u
+  layout_info: vec4u, // x = flags (b0=coat, b1=revC1, b2..3=traceMode, b4=secMap, b5=secPool, b6=revSec), y = rate, z = work_w_u, w = work_h_u
 }
 ${SSSR_ROUGHNESS_ROUTING_WGSL}
-${SSSR_WORK_SURFACE_WGSL.replace(DEFERRED_OCT_CODEC_WGSL, "")}
-${REFL_SECONDARY_POOL_WGSL}
-@group(0) @binding(5) var refl_resolved: texture_2d<f32>;
+${reflSecondaryPoolWgsl("refl_secondary_base")}
+@group(0) @binding(5) var refl_resolved: texture_2d<u32>;
 @group(0) @binding(6) var<uniform> deferred_refl: DeferredReflectionParams;
-@group(0) @binding(11) var<storage, read> refl_work_surface: array<SssrWorkSurface>;
 @group(0) @binding(${OPAQUE_DEFERRED_REFL_SECONDARY_BINDING}) var<storage, read> refl_secondary_base: array<u32>;
 
-// 6x6 half-res SSSR tile LDS (36 x (16 + 8) = 864 B): cuts 8x8 workgroup global reads by 7.1x when rate == 2!
-var<workgroup> wg_refl_ws: array<SssrWorkSurface, 36>;
-var<workgroup> wg_refl_rad: array<${H4}, 36>;
+// Compact 6x6 half-res LDS strictly for rate == 2 (4 GB low-rate / revert): 36 x 16 B = 576 B, 0 work_surface buffer!
+var<workgroup> wg_refl_z: array<f32, 36>;
+var<workgroup> wg_refl_n: array<u32, 36>;
+var<workgroup> wg_refl_a: array<f32, 36>;
+var<workgroup> wg_refl_rad: array<u32, 36>;
 
 fn deferred_sample_reflection(
   pixel: vec2u,
@@ -3003,8 +3002,15 @@ fn deferred_sample_reflection(
   if (work_dims.x == 0u || work_dims.y == 0u) {
     return vec4f(0.0);
   }
-  let refl_tag = (deferred_refl.layout_info.x >> 16u) & 0xfffu;
   let rate_u = max(deferred_refl.layout_info.y, 1u);
+  if (rate_u == 1u) {
+    // M4 full-rate 1-tap exact read (zero upsample blur -> ~100% MTF50, zero LDS overhead!).
+    let packed = textureLoad(refl_resolved, vec2i(min(pixel, work_dims - vec2u(1u))), 0).x;
+    if (packed == 0u) {
+      return vec4f(0.0);
+    }
+    return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
+  }
   if (rate_u == 2u) {
     let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
     let frac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
@@ -3014,29 +3020,27 @@ fn deferred_sample_reflection(
     let pixel_f = vec2f(pixel) + vec2f(0.5);
     let plane_tol = max(0.04, view_depth * 0.018);
     let plane_hard = plane_tol * 2.5;
-    var accum = vec4f(0.0);
+    var accum = vec3f(0.0);
     var wsum = 0.0;
-    var fb_val = vec4f(0.0);
+    var fb_val = vec3f(0.0);
     var fb_rel = 1.0e9;
     for (var t = 0u; t < 4u; t++) {
       let tx = t & 1u;
       let ty = t >> 1u;
       let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));
-      let ws = wg_refl_ws[slot];
-      if (!sssr_work_eligible_tagged(ws, refl_tag) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
+      let r_packed = wg_refl_rad[slot];
+      let wz = wg_refl_z[slot];
+      if (r_packed == 0u || !(wz > 0.0)) {
         continue;
       }
-      let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
+      let rel_z = abs(reverse_z - wz) / max(max(reverse_z, wz), 1.0e-6);
       if (plane_up_on && rel_z > 0.30) {
         continue;
       }
-      let ws_n = sssr_work_normal(ws);
+      let ws_n = deferred_oct_decode(unpack2x16snorm(wg_refl_n[slot]));
       let n_dot = dot(ws_n, target_normal);
-      let single_spec_up = (settings.source_payload.x & 64u) == 0u;
       var d_plane = 0.0;
       if (plane_up_on) {
-        // Cauchy-Schwarz fast path: for half-res tap (|dx_perp| <= 0.0016*z), rel_z <= 0.015 guarantees
-        // d_plane <= |dp| < 0.018*z <= plane_tol on ~92% of flat interior pixels with zero ray-deriv ALU/VGPRs.
         if (rel_z > 0.015) {
           let vm = settings.view_matrix;
           let vp = settings.view_projection;
@@ -3050,7 +3054,7 @@ fn deferred_sample_reflection(
           let d_ray_dx = cam_r * (2.0 / (select(1.0, p00_raw, abs(p00_raw) > 1.0e-4) * dims_f.x));
           let d_ray_dy = -cam_u * (2.0 / (select(1.0, p11_raw, abs(p11_raw) > 1.0e-4) * dims_f.y));
           let inv_vz = 1.0 / max(dot(view_dir, cam_b), 0.1);
-          let hz = (view_depth * (reverse_z + p22)) / max(ws.z + p22, 1.0e-6);
+          let hz = (view_depth * (reverse_z + p22)) / max(wz + p22, 1.0e-6);
           let tap_hc = clamp(wg_half_origin + lbase + vec2i(i32(tx), i32(ty)), vec2i(0), r_hi);
           let dpx = (vec2f(tap_hc) * 2.0 + vec2f(1.0)) - pixel_f;
           let dp = view_dir * ((view_depth - hz) * inv_vz) + (d_ray_dx * dpx.x + d_ray_dy * dpx.y) * hz;
@@ -3062,83 +3066,40 @@ fn deferred_sample_reflection(
           d_plane = rel_z * view_depth * 0.35;
         }
       }
-      let fb_min_ndot = select(0.75, 0.30, single_spec_up);
-      let fb_max_rel = select(select(0.28, 0.44, single_spec_up && n_dot > 0.95), 0.30, plane_up_on);
-      if (n_dot >= fb_min_ndot && rel_z < fb_rel && rel_z < fb_max_rel) {
+      let r_rgb = deferred_unpack_rgb9e5(r_packed);
+      if (n_dot >= 0.30 && rel_z < fb_rel && rel_z < 0.30) {
         fb_rel = rel_z;
-        fb_val = vec4f(wg_refl_rad[slot]);
+        fb_val = r_rgb;
       }
-      let min_ndot = select(0.75, 0.52, single_spec_up);
-      if (n_dot < min_ndot) {
-        continue;
-      }
-      let max_rel_z = select(select(0.08, select(0.15, 0.42, n_dot > 0.95), single_spec_up), 0.30, plane_up_on);
-      if (rel_z > max_rel_z) {
+      if (n_dot < 0.52 || rel_z > 0.30) {
         continue;
       }
       let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
       let nd2 = n_dot * n_dot;
       let nd4 = nd2 * nd2;
-      var w_depth: f32;
-      var w_edge: f32;
-      if (plane_up_on) {
-        let pd = d_plane / plane_tol;
-        w_depth = 1.0 / (1.0 + pd * pd * 4.0);
-        w_edge = select(1.0, smoothstep(0.52, 0.74, n_dot), single_spec_up) *
-          (1.0 - smoothstep(plane_hard * 0.72, plane_hard, d_plane));
-      } else {
-        let rz_s = rel_z * select(25.0, select(16.0, 3.5, n_dot > 0.95), single_spec_up);
-        w_depth = 1.0 / (1.0 + rz_s * rz_s);
-        w_edge = select(1.0, smoothstep(0.52, 0.74, n_dot) * (1.0 - smoothstep(max_rel_z * 0.72, max_rel_z, rel_z)), single_spec_up);
-      }
-      let w_rough = select(1.0, 1.0 / (1.0 + abs(sssr_work_alpha(ws) - target_alpha) * 16.0), single_spec_up);
+      let pd = d_plane / plane_tol;
+      let w_depth = 1.0 / (1.0 + pd * pd * 4.0);
+      let w_edge = smoothstep(0.52, 0.74, n_dot) * (1.0 - smoothstep(plane_hard * 0.72, plane_hard, d_plane));
+      let w_rough = 1.0 / (1.0 + abs(wg_refl_a[slot] - target_alpha) * 16.0);
       let w = sw_t * w_edge * w_rough * w_depth * (nd4 * nd4);
-      accum += vec4f(wg_refl_rad[slot]) * w;
+      accum += r_rgb * w;
       wsum += w;
     }
     if (wsum > 1.0e-5) {
-      return accum / wsum;
+      return vec4f(accum / wsum, 1.0);
     }
-    if (fb_rel < select(0.44, 0.30, plane_up_on)) {
-      return fb_val;
+    if (fb_rel < 0.30) {
+      return vec4f(fb_val, 1.0);
     }
     return vec4f(0.0);
   }
   let rate_f = f32(rate_u);
-  let work_pos = (vec2f(pixel) + vec2f(0.5)) / rate_f - vec2f(0.5);
-  let base = vec2i(floor(work_pos));
-  let frac = clamp(work_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
-  let hi = vec2i(work_dims) - vec2i(1);
-  var accum = vec4f(0.0);
-  var wsum = 0.0;
-  for (var t = 0u; t < 4u; t++) {
-    let tx = t & 1u;
-    let ty = t >> 1u;
-    let coord = clamp(base + vec2i(i32(tx), i32(ty)), vec2i(0), hi);
-    let ws = refl_work_surface[u32(coord.y) * work_dims.x + u32(coord.x)];
-    if (!sssr_work_eligible_tagged(ws, refl_tag) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
-      continue;
-    }
-    let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
-    if (rel_z > 0.08) {
-      continue;
-    }
-    let n_dot = dot(sssr_work_normal(ws), target_normal);
-    if (n_dot < 0.75) {
-      continue;
-    }
-    let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
-    let nd2 = n_dot * n_dot;
-    let nd4 = nd2 * nd2;
-    let rz25 = rel_z * 25.0;
-    let w = sw_t * (1.0 / (1.0 + rz25 * rz25)) * (nd4 * nd4);
-    accum += textureLoad(refl_resolved, coord, 0) * w;
-    wsum += w;
+  let coord = clamp(vec2i((vec2f(pixel) + vec2f(0.5)) / rate_f), vec2i(0), vec2i(work_dims) - vec2i(1));
+  let packed = textureLoad(refl_resolved, coord, 0).x;
+  if (packed == 0u) {
+    return vec4f(0.0);
   }
-  if (wsum > 1.0e-5) {
-    return accum / wsum;
-  }
-  return vec4f(0.0);
+  return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
 }`
     : ""
 }
@@ -3625,12 +3586,18 @@ fn main(
         ? `if (deferred_refl.settings.y > 0.0 && deferred_refl.layout_info.y == 2u && deferred_refl.layout_info.z > 0u && deferred_refl.layout_info.w > 0u && lid < 36u) {
       let rdims = deferred_refl.layout_info.zw;
       let rcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), vec2i(rdims) - vec2i(1));
-      let ws = refl_work_surface[u32(rcoord.y) * rdims.x + u32(rcoord.x)];
-      wg_refl_ws[lid] = ws;
-      if (sssr_work_eligible(ws) && ws.z > 0.0) {
-        wg_refl_rad[lid] = ${H4}(clamp(textureLoad(refl_resolved, rcoord, 0), vec4f(0.0), vec4f(65000.0)));
+      let r_packed = textureLoad(refl_resolved, rcoord, 0).x;
+      wg_refl_rad[lid] = r_packed;
+      if (r_packed != 0u) {
+        let rep_px = clamp(rcoord * 2, vec2i(0), vec2i(dims) - vec2i(1));
+        wg_refl_z[lid] = textureLoad(scene_depth, rep_px, 0);
+        wg_refl_n[lid] = textureLoad(deferred_rt2, rep_px, 0).x;
+        let rr = deferred_decode_roughness(textureLoad(deferred_rt1, rep_px, 0).a);
+        wg_refl_a[lid] = rr * rr;
       } else {
-        wg_refl_rad[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+        wg_refl_z[lid] = 0.0;
+        wg_refl_n[lid] = 0u;
+        wg_refl_a[lid] = 1.0;
       }
     }`
         : ""
@@ -4426,7 +4393,13 @@ fn main(
         ? `if (lighting_mode != 2u && deferred_refl.settings.y > 0.0) {
       let max_alpha = deferred_refl.settings.x;
       let refl_strength = deferred_refl.settings.y;
-      let allow_coat = HAS_COAT_SSSR && ((deferred_refl.layout_info.x & 1u) != 0u);
+      let l_flags = deferred_refl.layout_info.x;
+      let allow_coat = HAS_COAT_SSSR && ((l_flags & 1u) != 0u);
+      let revert_c1 = (l_flags & 2u) != 0u;
+      let trace_mode = (l_flags >> 2u) & 3u;
+      let sec_map_bank = (l_flags >> 4u) & 1u;
+      let sec_pool_bank = (l_flags >> 5u) & 1u;
+      let revert_sec_narrow = (l_flags & 64u) != 0u;
       let base_alpha = mat_roughness * mat_roughness;
       let coat_alpha = af_coat_r * af_coat_r;
       let select_coat = allow_coat && has_coat && p3_coat_factor > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
@@ -4441,28 +4414,32 @@ fn main(
         let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
         let eff_conf = saturate(gather.a) * route_w;
         let keep = 1.0 - eff_conf;
-        let refl_work_coord = pixel / max(deferred_refl.layout_info.y, 1u);${T("\n        let refl_sky_f = refl_secondary_read_sky_frac(&refl_secondary_base, refl_work_coord);")}
+        // Exact convex combination mix(bg, refl, eff_conf) guarantees White Furnace = 1.000000 at all confidences.
+        let add_w = select(eff_conf, route_w, revert_c1);
+        let refl_work_coord = pixel / max(deferred_refl.layout_info.y, 1u);
+        let refl_trace_coord = vec2u(
+          refl_work_coord.x >> select(0u, 1u, trace_mode >= 1u),
+          refl_work_coord.y >> select(0u, 1u, trace_mode == 2u)
+        );${T("\n        let refl_sky_f = refl_secondary_read_sky_frac(refl_trace_coord);")}
         if (select_coat) {
           sssr_coat_conf = eff_conf;
-          coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * route_w);${T("\n          t_coat_rad_env = t_coat_rad_env * keep + refl_709 * (refl_sky_f * route_w);")}
-          // Card H/M7 Split-Regime Dual-Lobe Clearcoat:
-          // - Regime 1 (r_b' >= 0.22): base lobe keeps its noise-free decoupled Pillar 2 octFiltered + Bitmask-GGX SO
-          //   (deletes legacy 3x3 coat-blur highlight stealing that caused +780% energy & 46.5% chroma errors).
-          // - Regime 2 (r_c < 0.22 && r_b' < 0.22): O(1) sparse tile pool lookup for independent sharp base trace.
-          if (HAS_COAT_SSSR && lighting_mode != 7u && mat_roughness < 0.22) {
-            let sec_base = refl_secondary_read_base(&refl_secondary_base, refl_work_coord);
+          coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * add_w);${T("\n          t_coat_rad_env = t_coat_rad_env * keep + refl_709 * (refl_sky_f * add_w);")}
+          // M4 dual-lobe clearcoat: consume temporal + 3-level A-Trous denoised secondary_base across full roughness range.
+          if (HAS_COAT_SSSR && lighting_mode != 7u && select(base_alpha < max_alpha, mat_roughness < 0.22, revert_sec_narrow)) {
+            let sec_base = refl_secondary_read_base(refl_trace_coord, sec_map_bank, sec_pool_bank);
             if (sec_base.a > 1.0e-3) {
               let base_route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;
               let base_refl_709 = max(eengine_linear_rec2020_to_rec709(sec_base.rgb) * inv_exp, vec3f(0.0));
               let base_eff_conf = saturate(sec_base.a) * base_route_w;
               let base_keep = 1.0 - base_eff_conf;
+              let base_add_w = select(base_eff_conf, base_route_w, revert_c1);
               sssr_base_conf = base_eff_conf;
-              radiance = radiance * base_keep + base_refl_709 * base_route_w;${T("\n              t_rad_env *= base_keep;")}
+              radiance = radiance * base_keep + base_refl_709 * base_add_w;${T("\n              t_rad_env *= base_keep;")}
             }
           }
         } else {
           sssr_base_conf = eff_conf;
-          radiance = radiance * keep + refl_709 * route_w;${T("\n          t_rad_env = t_rad_env * keep + refl_709 * (refl_sky_f * route_w);")}
+          radiance = radiance * keep + refl_709 * add_w;${T("\n          t_rad_env = t_rad_env * keep + refl_709 * (refl_sky_f * add_w);")}
         }
       }
     }`

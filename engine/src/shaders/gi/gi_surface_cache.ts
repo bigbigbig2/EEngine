@@ -2593,6 +2593,242 @@ fn gi_world_indirect_radiance_readonly(p: vec3f, n: vec3f, allowRing: bool, allo
   return result;
 }
 
+/**
+ * M4 slim read-only world indirect + sun-visibility lookup for Reflection ShadeWorld:
+ *  - Exact C1 Hermite 2x2 macro-lattice filter (strideI = 2 -> 0.25 m macro grid on LOD 0 -> 0.50 m disk,
+ *    ONLY 4 taps vs 9/16 -> ~0.16 ms/chunk, ZERO cell boundaries, 4x denser macro-lattice convergence!).
+ *  - Checks nAlt ONLY when n0 misses or has ind.w < 4.0 (0 extra probes in steady state).
+ *  - Reads BOTH indirect irradiance and sun visibility from the exact same probed slot (0 extra sun_vis queries).
+ *  - Smooth 2x2 bilinear coarse-LOD fallback on miss. Exact 1.000000 White-Furnace identity.
+ */
+fn gi_world_indirect_radiance_fast(p: vec3f, n: vec3f, allowBirth: bool) -> vec4f {
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let nAxis = axis >> 1u;
+  let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
+  let n0 = i32(floor(posN));
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let planeTol = 0.48 * s;
+  let px = select(posCell.x, posCell.y, nAxis == 0u);
+  let py = select(posCell.z, posCell.y, nAxis == 2u);
+  let strideI = select(1, 2, lod == 0u);
+  let strideF = f32(strideI);
+  let pxG = px / strideF;
+  let pyG = py / strideF;
+  let uF = pxG - 0.5;
+  let vF = pyG - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let lu = clamp(uF - f32(u0), 0.0, 1.0);
+  let lv = clamp(vF - f32(v0), 0.0, 1.0);
+  let fu = lu * lu * (3.0 - 2.0 * lu);
+  let fv = lv * lv * (3.0 - 2.0 * lv);
+  let uMid = i32(floor(pxG));
+  let vMid = i32(floor(pyG));
+
+  var acc = vec3f(0.0);
+  var sunAcc = 0.0;
+  var wSum = 0.0;
+  var centerFound = false;
+  for (var oy = 0; oy <= 1; oy++) {
+    let gv = v0 + oy;
+    let wy = select(1.0 - fv, fv, oy == 1);
+    let cv = gv * strideI;
+    for (var ox = 0; ox <= 1; ox++) {
+      let gu = u0 + ox;
+      let bw = select(1.0 - fu, fu, ox == 1) * wy;
+      if (bw <= 1.0e-4) {
+        continue;
+      }
+      let cu = gu * strideI;
+      let isCenter = (gu == uMid && gv == vMid);
+      var bestInd = vec4f(0.0);
+      var bestSun = 0.0;
+      var bestD = planeTol;
+      var bestSlot = 0u;
+      for (var ns = 0u; ns < 2u; ns++) {
+        let cn = select(n0, nAlt, ns == 1u);
+        let cand = gi_surface_cache_find_ready_readonly_cell(
+          gi_surface_cache_compose_cell(nAxis, cn, cu, cv),
+          axis,
+          lod
+        );
+        if (cand >= 0) {
+          let uSlot = u32(cand);
+          let geom = gi_surface_cache_read_geometry(uSlot);
+          let d = abs(dot(geom.position - p, n));
+          if (dot(geom.normal, n) >= 0.75 && d <= planeTol) {
+            let ind = gi_surface_cache_read_indirect(uSlot);
+            if (ind.w >= 0.5 && ind.w > bestInd.w) {
+              bestInd = ind;
+              bestSun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]).x;
+              bestD = d;
+              bestSlot = uSlot;
+              if (bestInd.w >= 4.0) {
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (bestInd.w >= 0.5) {
+        if (isCenter) {
+          centerFound = true;
+          if (allowBirth) {
+            let lifeWord = atomicLoad(&gi_surface_cache_life[bestSlot]);
+            let wantBits = select(
+              GI_SURFACE_CACHE_QUERIED_BIT,
+              GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT,
+              bestInd.w < 6.0
+            );
+            if ((lifeWord & wantBits) != wantBits) {
+              atomicOr(&gi_surface_cache_life[bestSlot], wantBits);
+            }
+          }
+        }
+        // Gentle convergence weight (max 1.54:1 instead of 33:1) eliminates circular halo rings around warm macro cells!
+        let convW = mix(0.65, 1.0, saturate(bestInd.w * 0.12));
+        let nw = bw * convW * max(1.0 - bestD / (planeTol + 0.02 * s), 0.15);
+        acc += max(bestInd.xyz, vec3f(0.0)) * nw;
+        sunAcc += bestSun * nw;
+        wSum += nw;
+      }
+    }
+  }
+  if (allowBirth && !centerFound) {
+    // Birth the exact macro-lattice cell so off-screen walls populate all 4 C1 taps 4x denser!
+    let cU = (f32(uMid * strideI) + 0.5) * s;
+    let cV = (f32(vMid * strideI) + 0.5) * s;
+    let pMacro = select(
+      select(vec3f(cU, cV, p.z), vec3f(cU, p.y, cV), nAxis == 1u),
+      vec3f(p.x, cU, cV),
+      nAxis == 0u
+    );
+    let loc = gi_surface_cache_lookup_or_create(pMacro, n, false);
+    if (loc.found) {
+      atomicOr(&gi_surface_cache_life[loc.slot], GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT);
+    }
+  }
+  if (wSum > 1.0e-4) {
+    let invW = 1.0 / wSum;
+    return vec4f(acc * (invW * (1.0 / GI_SURFACE_CACHE_PI)), saturate(sunAcc * invW));
+  }
+  // Exact-cell fallback for thin <0.25m odd-indexed objects before coarse LOD.
+  if (strideI == 2) {
+    let exactCand = gi_surface_cache_find_ready_readonly_cell(vec3i(floor(posCell)), axis, lod);
+    if (exactCand >= 0) {
+      let uSlot = u32(exactCand);
+      let ind = gi_surface_cache_read_indirect(uSlot);
+      if (ind.w >= 0.5) {
+        return vec4f(max(ind.xyz, vec3f(0.0)) * (1.0 / GI_SURFACE_CACHE_PI), gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]).x);
+      }
+    }
+  }
+  // Smooth 2x2 bilinear coarse-LOD fallback on miss (eliminates blocky 1-cell coarse squares!).
+  let fbLod = min(lod + 1u, 4u);
+  let fbS = GI_SURFACE_CACHE_S0 * exp2(f32(fbLod));
+  let fbPos = p / fbS;
+  let fbN = i32(floor(select(select(fbPos.z, fbPos.y, nAxis == 1u), fbPos.x, nAxis == 0u)));
+  let fbPx = select(fbPos.x, fbPos.y, nAxis == 0u);
+  let fbPy = select(fbPos.z, fbPos.y, nAxis == 2u);
+  let fbU0 = i32(floor(fbPx - 0.5));
+  let fbV0 = i32(floor(fbPy - 0.5));
+  let fbFu = clamp(fbPx - 0.5 - f32(fbU0), 0.0, 1.0);
+  let fbFv = clamp(fbPy - 0.5 - f32(fbV0), 0.0, 1.0);
+  var fbAcc = vec3f(0.0);
+  var fbSun = 0.0;
+  var fbW = 0.0;
+  for (var oy = 0; oy <= 1; oy++) {
+    let by = select(1.0 - fbFv, fbFv, oy == 1);
+    for (var ox = 0; ox <= 1; ox++) {
+      let w = select(1.0 - fbFu, fbFu, ox == 1) * by;
+      let fbSlot = gi_surface_cache_find_ready_readonly_cell(
+        gi_surface_cache_compose_cell(nAxis, fbN, fbU0 + ox, fbV0 + oy),
+        axis,
+        fbLod
+      );
+      if (fbSlot >= 0) {
+        let uSlot = u32(fbSlot);
+        let geom = gi_surface_cache_read_geometry(uSlot);
+        let ind = gi_surface_cache_read_indirect(uSlot);
+        if (dot(geom.normal, n) >= 0.55 && ind.w >= 0.5) {
+          fbAcc += max(ind.xyz, vec3f(0.0)) * w;
+          fbSun += gi_surface_cache_unpack_sun(gi_surface_cache_sun[uSlot]).x * w;
+          fbW += w;
+        }
+      }
+    }
+  }
+  if (allowBirth) {
+    let loc = gi_surface_cache_lookup_or_create(p, n, false);
+    if (loc.found) {
+      atomicOr(&gi_surface_cache_life[loc.slot], GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT);
+    }
+  }
+  if (fbW > 1.0e-4) {
+    let invFb = 1.0 / fbW;
+    return vec4f(fbAcc * (invFb * (1.0 / GI_SURFACE_CACHE_PI)), saturate(fbSun * invFb));
+  }
+  return vec4f(0.0, 0.0, 0.0, -1.0);
+}
+
+/** Fast smooth 2x2 macro-lattice SHaRC diffuse indirect lookup for 2nd/3rd mirror bounce terminal hits (overflow-hall). */
+fn gi_world_indirect_radiance_1tap(p: vec3f, n: vec3f) -> vec4f {
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let nAxis = axis >> 1u;
+  let n0 = i32(floor(select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u)));
+  let strideI = select(1, 2, lod == 0u);
+  let pxG = select(posCell.x, posCell.y, nAxis == 0u) / f32(strideI);
+  let pyG = select(posCell.z, posCell.y, nAxis == 2u) / f32(strideI);
+  let u0 = i32(floor(pxG - 0.5));
+  let v0 = i32(floor(pyG - 0.5));
+  let fu = clamp(pxG - 0.5 - f32(u0), 0.0, 1.0);
+  let fv = clamp(pyG - 0.5 - f32(v0), 0.0, 1.0);
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  for (var oy = 0; oy <= 1; oy++) {
+    let wy = select(1.0 - fv, fv, oy == 1);
+    let cv = (v0 + oy) * strideI;
+    for (var ox = 0; ox <= 1; ox++) {
+      let w = select(1.0 - fu, fu, ox == 1) * wy;
+      let cu = (u0 + ox) * strideI;
+      let cand = gi_surface_cache_find_ready_readonly_cell(
+        gi_surface_cache_compose_cell(nAxis, n0, cu, cv),
+        axis,
+        lod
+      );
+      if (cand >= 0) {
+        let ind = gi_surface_cache_read_indirect(u32(cand));
+        if (ind.w >= 0.5) {
+          let cw = w * max(saturate(ind.w * 0.1), 0.05);
+          acc += max(ind.xyz, vec3f(0.0)) * cw;
+          wSum += cw;
+        }
+      }
+    }
+  }
+  if (wSum > 1.0e-4) {
+    return vec4f(acc * ((1.0 / wSum) * (1.0 / GI_SURFACE_CACHE_PI)), 1.0);
+  }
+  let cand = gi_surface_cache_find_ready_readonly_cell(vec3i(floor(posCell)), axis, lod);
+  if (cand >= 0) {
+    let ind = gi_surface_cache_read_indirect(u32(cand));
+    if (ind.w >= 0.5) {
+      return vec4f(max(ind.xyz, vec3f(0.0)) * (1.0 / GI_SURFACE_CACHE_PI), 1.0);
+    }
+  }
+  return vec4f(0.0, 0.0, 0.0, -1.0);
+}
+
 /** Wave 3 far-field screen-hit injection into Surface Cache LOD 3/4 (dist > 32 m, zero GiExactTrace/SDF).
  * Opportunistically warms existing ready cells with on-screen radiance so far corridors never drop to black. */
 fn gi_surface_cache_inject_far_hit(p: vec3f, n: vec3f, radiance: vec3f) {

@@ -46,8 +46,10 @@ import {
 import { isSssrProfile, planSssrCapacity, type SssrProfile } from "../reflections/SssrAbi.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
+  resolveAdaptiveReflectionResolution,
   resolveScreenSpaceReflectionsSettings,
   screenSpaceReflectionsHistoryKey,
+  type ScreenSpaceReflectionResolution,
   type ScreenSpaceReflectionsSettings
 } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
@@ -3313,6 +3315,20 @@ export class Renderer {
     }
     return preset;
   }
+  private resolveReflectionResolutionForState(
+    state: Readonly<{ width: number; height: number; outputWidth: number; outputHeight: number }>
+  ): ScreenSpaceReflectionResolution {
+    return resolveAdaptiveReflectionResolution(
+      this._screenSpaceReflectionsSettings.reflectionResolution,
+      state.width,
+      state.height,
+      state.outputWidth,
+      state.outputHeight,
+      this._initializationConfig?.screenSpaceReflectionsMemory?.maxBytes,
+      captureAmortizationOff("revert.m4-full-rate-res")
+    );
+  }
+
   private initialReflectionProfile(materials: readonly StandardMaterial[]): SssrProfile {
     const settings = this._screenSpaceReflectionsSettings;
     return settings.enabled &&
@@ -4968,6 +4984,7 @@ export class Renderer {
     }
     const reflectionProfile = runtime.nativeMaterials!.reflectionProfile;
     const reflectionLobes = reflectionProfile === "base" ? 1 : 2;
+    const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
     if (reflectionEnabled && !runtime.nativeMaterials!.bootstrapShading) {
       // Off/on admission follows the old owner's retirement fence above.
       planSssrCapacity(
@@ -4978,7 +4995,7 @@ export class Renderer {
         false,
         reflectionLobes,
         false,
-        reflectionSettings.reflectionResolution
+        adaptiveReflRes
       );
       if (state.reflectionError !== undefined) throw state.reflectionError;
       if (state.reflection === null) {
@@ -4999,7 +5016,7 @@ export class Renderer {
           diagnostic,
           reflectionLobes,
           signalCapture,
-          reflectionSettings.reflectionResolution
+          adaptiveReflRes
         )
       ) {
         this._lastFrameDeferral = "gpu-completion";
@@ -5581,11 +5598,16 @@ export class Renderer {
             ? `${ambientOcclusionKey}|${Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit)}|${Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)}`
             : ambientOcclusionKey;
       const effectiveAmbientOcclusionChanged = effectiveAmbientOcclusionKey !== state.aoKey;
-      const effectiveReflectionSettings = giEffectiveSssrSettings(
+      const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
+      const effectiveReflectionSettingsBase = giEffectiveSssrSettings(
         reflectionSettings,
         giCouplingActive,
         giSettings
       );
+      const effectiveReflectionSettings =
+        effectiveReflectionSettingsBase.reflectionResolution === adaptiveReflRes
+          ? effectiveReflectionSettingsBase
+          : Object.freeze({ ...effectiveReflectionSettingsBase, reflectionResolution: adaptiveReflRes });
       const effectiveReflectionColorKey = reflectionEnabled
         ? `${screenSpaceReflectionsHistoryKey(effectiveReflectionSettings)}|${Math.fround(effectiveReflectionSettings.strength)}`
         : null;
@@ -6633,7 +6655,7 @@ export class Renderer {
         })(),
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
         reflectionProfile,
-        reflectionResolution: reflectionSettings.reflectionResolution,
+        reflectionResolution: adaptiveReflRes,
         reflectionDebugLobe: this._reflectionDebugLobe,
         aoProfile:
           ambientOcclusion.enabled &&

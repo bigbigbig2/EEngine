@@ -15,6 +15,7 @@ import {
 } from "../../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import { SPARSE_CLOSURE_POOL_META_BYTES } from "../../gpu/SparseTileClosurePoolAbi.js";
+import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
 import {
   OPAQUE_DEFERRED_RT0_FORMAT,
   OPAQUE_DEFERRED_RT1_FORMAT,
@@ -26,18 +27,24 @@ import { GI_SCENE_HIT_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import {
   reflBinScatterWgsl,
   reflClassifyBinHistWgsl,
+  reflCompactWorldMiss64BinWgsl,
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
+  reflCwbvhMirrorBounceWgsl,
   reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
   reflPrepareWorldArgsWgsl,
-  reflShadeScreenWgsl,
-  reflShadeWorldWgsl,
+  reflShadeWorldCwbvhWgsl,
+  reflShadeWorldSdfWgsl,
   reflTraceHizGeomWgsl,
   reflTraceWorldCwbvh8Wgsl,
   reflTraceWorldSdfWgsl
 } from "../../shaders/sssr/sssr_intersect.js";
-import { REFL_SPATIAL_POLISH_WGSL, SSSR_TEMPORAL_WGSL } from "../../shaders/sssr/sssr_temporal.js";
+import {
+  reflAtrousWgsl,
+  reflSecondaryAtrousWgsl,
+  SSSR_TEMPORAL_WGSL
+} from "../../shaders/sssr/sssr_temporal.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiLightGrid } from "../gi/GiLightGrid.js";
@@ -49,15 +56,19 @@ import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
-  REFL_CWBVH_ARGS_OFFSET,
+  REFL_CHUNK1_ARGS_OFFSET,
+  REFL_CHUNK32_ARGS_OFFSET,
+  REFL_CHUNK64_ARGS_OFFSET,
+  REFL_COMPACT_ARGS_OFFSET,
   REFL_CWBVH_GEO_MAT_BYTES,
-  REFL_CWBVH_SHADED_BYTES,
-  REFL_HIT_LIGHT_MAX_HITS,
-  REFL_HITLIGHT_ARGS_OFFSET,
-  REFL_HIT_RECORD_BYTES,
+  REFL_FAST_CHUNK_SIZE,
+  REFL_FAST_MAX_CHUNKS,
+  REFL_HITLIGHT_CHUNK_SIZE,
+  REFL_HITLIGHT_MAX_CHUNKS,
+  REFL_NOISE_COMPACT_BYTES,
   REFL_SCATTER_ARGS_OFFSET,
   REFL_SDF_ARGS_OFFSET,
-  REFL_WORLD_SHADE_ARGS_OFFSET,
+  REFL_SEC_DENOISE_ARGS_OFFSET,
   resolveSssrMemorySettings,
   SSSR_COUNT_BYTES,
   SSSR_INDIRECT_ARGS_BYTES,
@@ -65,7 +76,7 @@ import {
   SSSR_SPARSE_DENOISE_ARGS_OFFSET,
   SSSR_TRACE_RAYS_ARGS_OFFSET,
   SSSR_UNIFORM_BYTES,
-  SSSR_WORK_SURFACE_BYTES,
+  type ReflTraceMode,
   type SssrCapacity,
   type SssrDiagnosticMode,
   type SssrLobeCount,
@@ -92,15 +103,19 @@ export interface HybridReflectionsCamera {
 export interface HybridReflectionsResolvedProduct {
   readonly radiance: GPUTexture;
   readonly virtualMotion: GPUTexture;
-  readonly statistics: GPUTexture;
-  readonly workSurface: GPUBuffer;
+  readonly statistics: GPUBuffer;
   readonly secondaryBase: GPUBuffer;
   readonly workWidth: number;
   readonly workHeight: number;
   readonly rate: 1 | 2 | 4;
+  readonly traceMode: ReflTraceMode;
+  readonly secMapBank: 0 | 1;
+  readonly secPoolBank: 0 | 1;
   readonly maxAlpha: number;
   readonly strength: number;
   readonly allowCoat: boolean;
+  readonly revertRoughnessC1?: boolean;
+  readonly revertAtrousClearcoat?: boolean;
   readonly frameTag?: number;
 }
 
@@ -108,13 +123,14 @@ export interface HybridReflectionsFrameInput {
   readonly allowCoat: boolean;
   readonly width: number;
   readonly height: number;
-  /** Optional Split-MRT RT0 (`rgba8unorm`, diffuse albedo) used for R9 specular-energy dominance weighting. */
   readonly gbufRt0?: GPUTexture;
   readonly gbufRt1: GPUTexture;
   readonly gbufRt2: GPUTexture;
   readonly gbufClosurePool: GPUBuffer;
   readonly gbufFrameIndex: number;
   readonly depth: GPUTexture;
+  /** Previous frame full-res depth for zero-`work_surface` temporal disocclusion validation. */
+  readonly previousDepth?: GPUTexture;
   /** Shared FrameProgram `nearest-depth` (`rg32float`, logical mips 1..6, half extent). */
   readonly nearestDepth: GPUTexture;
   readonly prevLit: PrevLitHistorySnapshot;
@@ -132,6 +148,8 @@ export interface HybridReflectionsFrameInput {
       readonly lightCount?: number;
       readonly acquireVtQueryFeedback?: (command: GPUCommandContext) => GPUBuffer | undefined;
       readonly shadowQuery?: GiSceneQuery | null;
+      readonly shadowOpticsBuffer?: GPUBuffer | null;
+      readonly allOpaqueConstantMaterials?: boolean;
       readonly physical: PhysicalEnvironmentView | null;
       readonly authoredEnvironment: GPUTextureView | null;
     } | null;
@@ -166,8 +184,11 @@ type Stage =
   | "classify"
   | "prefix64"
   | "scatter"
-  | "traceHiz"
+  | "traceHizNone"
+  | "traceHizAir"
+  | "traceHizAirFog"
   | "prepareWorldArgs"
+  | "compact64Bin"
   | "traceCwbvh8"
   | "traceSdf"
   | "resolveAttrs1"
@@ -175,29 +196,29 @@ type Stage =
   | "resolveAttrs3"
   | "resolveAttrs4"
   | "directEval"
+  | "directEvalFast"
   | "directShadowOpaque"
   | "directShadowTrans"
-  | "shadeScreenNone"
-  | "shadeScreenAir"
-  | "shadeScreenAirFog"
-  | "shadeScreenNoneCache"
-  | "shadeScreenAirCache"
-  | "shadeScreenAirFogCache"
-  | "shadeWorldNone"
-  | "shadeWorldAir"
-  | "shadeWorldAirFog"
-  | "shadeWorldNoneCache"
-  | "shadeWorldAirCache"
-  | "shadeWorldAirFogCache"
+  | "mirrorBounce"
+  | "shadeCwbvhNone"
+  | "shadeCwbvhAir"
+  | "shadeCwbvhAirFog"
+  | "shadeCwbvhNoneCache"
+  | "shadeCwbvhAirCache"
+  | "shadeCwbvhAirFogCache"
+  | "shadeSdfNone"
+  | "shadeSdfAir"
+  | "shadeSdfAirFog"
+  | "shadeSdfNoneCache"
+  | "shadeSdfAirCache"
+  | "shadeSdfAirFogCache"
   | "denoise"
-  | "spatialPolish";
-
-interface HitLightScratch {
-  readonly hitCap: number;
-  readonly cwbvhGeoMat: GPUBuffer;
-  readonly hitScratch: GPUBuffer;
-  readonly hitMats: GPUBuffer;
-}
+  | "atrous1"
+  | "atrous2"
+  | "atrous3"
+  | "secAtrous1"
+  | "secAtrous2"
+  | "secAtrous3";
 
 interface Workset {
   readonly capacity: SssrCapacity;
@@ -206,18 +227,22 @@ interface Workset {
   readonly textures: GPUTexture[];
   readonly buffers: GPUBuffer[];
   readonly uniform: GPUBuffer;
-  readonly surfaces: readonly [GPUBuffer, GPUBuffer];
+  readonly chunkUniforms: GPUBuffer;
   readonly radiance: readonly [GPUTexture, GPUTexture];
-  readonly statistics: readonly [GPUTexture, GPUTexture];
-  readonly raw: GPUTexture;
+  readonly statistics: readonly [GPUBuffer, GPUBuffer];
   readonly virtualMotion: GPUTexture;
-  readonly denoiseAux: GPUBuffer;
-  readonly rayQueueBuf: GPUBuffer;
+  readonly rawAndAux: GPUBuffer;
+  readonly rayAndMissBuf: GPUBuffer;
+  readonly hitWorkBuf: GPUBuffer;
+  readonly hlGeoMat: GPUBuffer;
+  readonly hlMatBuf: GPUBuffer;
+  readonly hlChunkCap: number;
   readonly secondaryBase: GPUBuffer;
   readonly activeTiles: GPUBuffer;
+  readonly glossyTiles: GPUBuffer;
+  readonly l23Args: GPUBuffer;
   readonly counts: GPUBuffer;
   readonly args: GPUBuffer;
-  hitLight: HitLightScratch | null;
   unsubmittedUploads: boolean;
 }
 
@@ -231,9 +256,12 @@ interface PendingFrame {
   readonly strength: number;
   readonly frameTag: number;
   readonly prevFrameTag: number;
+  readonly revertRoughnessC1: boolean;
+  readonly revertAtrousClearcoat: boolean;
   encoded: boolean;
   attached: boolean;
   outRadiance?: GPUTexture;
+  secPoolBank?: 0 | 1;
   command?: GPUCommandContext;
 }
 
@@ -243,8 +271,9 @@ interface HybridReflectionsPrograms {
   readonly prefixG0Layout: GPUBindGroupLayout;
   readonly scatterG0Layout: GPUBindGroupLayout;
   readonly traceHizG0Layout: GPUBindGroupLayout;
-  readonly traceHizG1Layout: GPUBindGroupLayout;
+  readonly traceHizG3Layout: GPUBindGroupLayout;
   readonly prepareWorldG0Layout: GPUBindGroupLayout;
+  readonly compact64G0Layout: GPUBindGroupLayout;
   readonly cwbvhG0Layout: GPUBindGroupLayout;
   readonly cwbvhG1Layout: GPUBindGroupLayout;
   readonly resolveAttrsG0Layout: GPUBindGroupLayout;
@@ -254,13 +283,18 @@ interface HybridReflectionsPrograms {
   readonly directShadowG0Layout: GPUBindGroupLayout;
   readonly sdfG0Layout: GPUBindGroupLayout;
   readonly sdfG1Layout: GPUBindGroupLayout;
-  readonly shadeG0Layout: GPUBindGroupLayout;
+  readonly shadeCwbvhG0Layout: GPUBindGroupLayout;
+  readonly shadeSdfG0Layout: GPUBindGroupLayout;
   readonly shadeG1CacheLayout: GPUBindGroupLayout;
   readonly shadeG2Layouts: Readonly<Record<OpticalProfile, GPUBindGroupLayout>>;
   readonly shadeG3Layout: GPUBindGroupLayout;
   readonly denoiseG0Layout: GPUBindGroupLayout;
   readonly denoiseG1Layout: GPUBindGroupLayout;
-  readonly spatialPolishG0Layout: GPUBindGroupLayout;
+  readonly atrousG0Layout: GPUBindGroupLayout;
+  readonly atrousL1G1Layout: GPUBindGroupLayout;
+  readonly atrousL2G1Layout: GPUBindGroupLayout;
+  readonly atrousL3G1Layout: GPUBindGroupLayout;
+  readonly secAtrousG0Layout: GPUBindGroupLayout;
   readonly emptyLayout: GPUBindGroupLayout;
   readonly pipelines: Partial<Record<Stage, GPUComputePipeline>>;
   readonly preparation: Map<Stage, Promise<GPUComputePipeline>>;
@@ -268,42 +302,60 @@ interface HybridReflectionsPrograms {
 
 const programsByDevice = new WeakMap<GPUDevice, HybridReflectionsPrograms>();
 
-function shadeScreenStageFor(profile: OpticalProfile, hasSurfaceCache: boolean): Stage {
-  if (hasSurfaceCache) {
-    return profile === "cloud"
-      ? "shadeScreenAirFogCache"
-      : profile === "air"
-        ? "shadeScreenAirCache"
-        : "shadeScreenNoneCache";
-  }
-  return profile === "cloud" ? "shadeScreenAirFog" : profile === "air" ? "shadeScreenAir" : "shadeScreenNone";
+function traceHizStageFor(profile: OpticalProfile): Stage {
+  return profile === "cloud" ? "traceHizAirFog" : profile === "air" ? "traceHizAir" : "traceHizNone";
 }
 
-function shadeWorldStageFor(profile: OpticalProfile, hasSurfaceCache: boolean): Stage {
+function shadeCwbvhStageFor(profile: OpticalProfile, hasSurfaceCache: boolean): Stage {
   if (hasSurfaceCache) {
     return profile === "cloud"
-      ? "shadeWorldAirFogCache"
+      ? "shadeCwbvhAirFogCache"
       : profile === "air"
-        ? "shadeWorldAirCache"
-        : "shadeWorldNoneCache";
+        ? "shadeCwbvhAirCache"
+        : "shadeCwbvhNoneCache";
   }
-  return profile === "cloud" ? "shadeWorldAirFog" : profile === "air" ? "shadeWorldAir" : "shadeWorldNone";
+  return profile === "cloud" ? "shadeCwbvhAirFog" : profile === "air" ? "shadeCwbvhAir" : "shadeCwbvhNone";
+}
+
+function shadeSdfStageFor(profile: OpticalProfile, hasSurfaceCache: boolean): Stage {
+  if (hasSurfaceCache) {
+    return profile === "cloud"
+      ? "shadeSdfAirFogCache"
+      : profile === "air"
+        ? "shadeSdfAirCache"
+        : "shadeSdfNoneCache";
+  }
+  return profile === "cloud" ? "shadeSdfAirFog" : profile === "air" ? "shadeSdfAir" : "shadeSdfNone";
+}
+
+function compactNoiseTables32KiB(rawTables: ArrayBuffer): Uint32Array {
+  const src = new Uint32Array(rawTables);
+  const compact = new Uint32Array(REFL_NOISE_COMPACT_BYTES / 4);
+  const s0 = src[0] ?? 0;
+  const s1 = src[1] ?? 0;
+  for (let idx = 0; idx < 128 * 128; idx++) {
+    const base = 65536 + idx * 8;
+    const a = (s0 ^ (src[base] ?? 0)) & 0xff;
+    const b = (s1 ^ (src[base + 1] ?? 0)) & 0xff;
+    const pair = a | (b << 8);
+    compact[idx >> 1] = (compact[idx >> 1]! | (pair << ((idx & 1) * 16))) >>> 0;
+  }
+  return compact;
 }
 
 /**
- * Card H/M7 `HybridReflectionsRuntime` (4 Decoupled GPU Scopes: `ClassifyBinSort` [388] -> `TraceGeometry` [184] ->
- * `ShadeHits` [389] -> `Denoise` [185]):
- *   - 64-Bin direction-roughness-depth ray sorting (`256 B` LDS single-pass histogram + scan + scatter).
- *   - Pure geometry traversal (`TraceHizGeom` + `Merged-CWBVH-8` exact triangle trace for `r < 0.25` +
- *     `L0/L1/L2 World SDF` for `0.25 <= r < 0.55`; zero `want_hiz_glint`, zero pre-miss `octFiltered`).
- *   - Split-Regime Dual-Lobe Clearcoat routing (`r_b' >= 0.22` broad base via decoupled `octFiltered + Bitmask-GGX`,
- *     `r_c < 0.22 && r_b' < 0.22` via sparse secondary tile pool).
- *   - Dupuy 2023 Spherical-Cap Bounded GGX VNDF, HPG 2026 compatibility-guided denoise, footprint-driven
- *     history window `N_max(alpha, d_eff, v_virt)`, closed-form 3D Fermat paraxial curvature-velocity Jacobian (`R9`),
- *     variance reactivity (`R4`), off-axis `(T_RH, S_RH)` fog media, and `sky_frac` split (`term_env_spec` vs `term_gi_spec`).
+ * M4 Compact Full-Rate `HybridReflectionsRuntime`:
+ *   - Eliminates `0.33x` nested sub-native flicker & keeps reflection VRAM <= 32 MiB @ 1080p full-rate
+ *     (<= 19.3 MiB @ 0.67x full-rate, <= 20.1 MiB @ 1080p 4 GB low-rate, strictly 0 B when off).
+ *   - True 64-Bin post-Hi-Z miss compaction -> coherent CWBVH-8 warps.
+ *   - Zero-overflow streaming multi-chunk HitLight (`CHUNK = 12,288`, 3.0 MiB L2-resident working set)
+ *     with `cloud_solar_world` cloud shadows and up-to-2-hop sharp-mirror CWBVH-8 reflections.
+ *   - Slimmed `ShadeWorldCwbvh` (`<= 9` hash probes returning diffuse + sun_vis together).
+ *   - Full-res `r32uint` `rgb9e5` temporal history with anti-diffusion 1-tap bijection + true 3-level
+ *     lobe/hit-distance aware À-Trous + equal temporal & 3-level À-Trous denoising for `secondary_base` clearcoat.
  */
 export class HybridReflectionsRuntime {
-  private readonly groups = new GpuBindGroupCache(160);
+  private readonly groups = new GpuBindGroupCache(192);
   private readonly views = new WeakMap<GPUTexture, GPUTextureView>();
   private readonly memory: Required<SssrMemorySettings>;
   private readonly noiseTables: GPUBuffer;
@@ -317,8 +369,10 @@ export class HybridReflectionsRuntime {
   private readonly dummyAuthoredEnv: GPUTexture;
   private readonly dummyAuthoredEnvView: GPUTextureView;
   private readonly dummyRt0: GPUTexture;
-  private readonly dummyCwbvhGeoMat: GPUBuffer;
-  private readonly dummyCwbvhShaded: GPUBuffer;
+  private readonly dummyPrevDepth: GPUTexture;
+  private readonly dummyCloudParams: GPUBuffer;
+  private readonly dummyCloudBsm: GPUTexture;
+  private readonly dummyCloudBsmView: GPUTextureView;
   private readonly dummyLightGridUniform: GPUBuffer;
   private readonly dummyLightRecords: GPUBuffer;
   private readonly dummyLightGridData: GPUBuffer;
@@ -339,17 +393,12 @@ export class HybridReflectionsRuntime {
   private active: Workset | null = null;
   private pending: PendingFrame | null = null;
   private readIndex: 0 | 1 = 0;
-  private lastMaxAlpha = 0.1225;
+  private lastMaxAlpha = 0.25;
   private lastStrength = 0;
   private submittedPhase = 0;
   private lastCommittedTag = 0;
-  private staticFrames = 0;
-  private pendingStaticFrames = 0;
-  private stableMotionFrames = 0;
-  private pendingStableMotionFrames = 0;
   private historyKey = "";
   private invalid = true;
-  private clearSurfacesPending: [boolean, boolean] = [false, false];
   private lastFence: Promise<void> | null = null;
   private retiredBytes = 0;
   private retiredGpuBytes = 0;
@@ -386,96 +435,51 @@ export class HybridReflectionsRuntime {
       this.active = null;
       this.groups.clear();
     });
+    const compactNoise = compactNoiseTables32KiB(tables);
     this.noiseTables = device.createBuffer({
-      label: "Refl/pinned Sobol and scrambling",
-      size: tables.byteLength,
+      label: "Refl/compact 32KiB blue-noise",
+      size: compactNoise.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
-    this.track(this.noiseTables, "buffer", tables.byteLength);
-    device.queue.writeBuffer(this.noiseTables, 0, tables);
+    this.track(this.noiseTables, "buffer", compactNoise.byteLength);
+    device.queue.writeBuffer(this.noiseTables, 0, compactNoise.buffer, compactNoise.byteOffset, compactNoise.byteLength);
     this.initializationFence = device.queue.onSubmittedWorkDone();
-    this.dummyDiagnostic = device.createBuffer({
-      label: "Refl/no diagnostic consumer",
-      size: 4,
-      usage: GPUBufferUsage.STORAGE
-    });
+
+    this.dummyDiagnostic = device.createBuffer({ label: "Refl/no diagnostic", size: 4, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummyDiagnostic, "buffer", 4);
-    this.dummySeedView = device.createBuffer({
-      label: "Refl/dummy seed view",
-      size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
-      usage: GPUBufferUsage.UNIFORM
-    });
+    this.dummySeedView = device.createBuffer({ label: "Refl/dummy seed view", size: NATIVE_TEMPORAL_SEED_VIEW_BYTES, usage: GPUBufferUsage.UNIFORM });
     this.track(this.dummySeedView, "buffer", NATIVE_TEMPORAL_SEED_VIEW_BYTES);
-    this.dummyInstanceRevs = device.createBuffer({
-      label: "Refl/dummy instance revs",
-      size: 16,
-      usage: GPUBufferUsage.STORAGE
-    });
+    this.dummyInstanceRevs = device.createBuffer({ label: "Refl/dummy instance revs", size: 16, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummyInstanceRevs, "buffer", 16);
-    this.dummySourceInstances = device.createBuffer({
-      label: "Refl/dummy source instances",
-      size: GPU_INSTANCE_RECORD_STRIDE,
-      usage: GPUBufferUsage.STORAGE
-    });
+    this.dummySourceInstances = device.createBuffer({ label: "Refl/dummy source instances", size: GPU_INSTANCE_RECORD_STRIDE, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummySourceInstances, "buffer", GPU_INSTANCE_RECORD_STRIDE);
-    this.dummyGiOct = device.createTexture({
-      label: "Refl/dummy GI oct",
-      size: [1, 1],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
+    this.dummyGiOct = device.createTexture({ label: "Refl/dummy GI oct", size: [1, 1], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
     this.track(this.dummyGiOct, "texture", 8);
     this.dummyGiOctView = this.dummyGiOct.createView();
-    this.dummyGiProbeGeom = device.createBuffer({
-      label: "Refl/dummy GI probe geom",
-      size: GI_SCREEN_PROBE_GEOMETRY_BYTES,
-      usage: GPUBufferUsage.STORAGE
-    });
+    this.dummyGiProbeGeom = device.createBuffer({ label: "Refl/dummy GI probe geom", size: GI_SCREEN_PROBE_GEOMETRY_BYTES, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummyGiProbeGeom, "buffer", GI_SCREEN_PROBE_GEOMETRY_BYTES);
-    this.dummyAuthoredEnv = device.createTexture({
-      label: "Refl/dummy authored env",
-      size: [1, 1],
+    this.dummyAuthoredEnv = device.createTexture({ label: "Refl/dummy authored env", size: [1, 1], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
+    this.track(this.dummyAuthoredEnv, "texture", 8);
+    this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
+    this.dummyRt0 = device.createTexture({ label: "Refl/dummy RT0", size: [1, 1], format: OPAQUE_DEFERRED_RT0_FORMAT, usage: GPUTextureUsage.TEXTURE_BINDING });
+    this.track(this.dummyRt0, "texture", 4);
+    this.dummyPrevDepth = device.createTexture({ label: "Refl/dummy prev depth", size: [1, 1], format: "depth32float", usage: GPUTextureUsage.TEXTURE_BINDING });
+    this.track(this.dummyPrevDepth, "texture", 4);
+    this.dummyCloudParams = device.createBuffer({ label: "Refl/dummy cloud params", size: CLOUD_PARAMETERS_BYTES, usage: GPUBufferUsage.UNIFORM });
+    this.track(this.dummyCloudParams, "buffer", CLOUD_PARAMETERS_BYTES);
+    this.dummyCloudBsm = device.createTexture({
+      label: "Refl/dummy cloud BSM",
+      size: [1, 1, 1],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
-    this.track(this.dummyAuthoredEnv, "texture", 8);
-    this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
-    this.dummyRt0 = device.createTexture({
-      label: "Refl/dummy RT0",
-      size: [1, 1],
-      format: OPAQUE_DEFERRED_RT0_FORMAT,
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.track(this.dummyRt0, "texture", 4);
-    this.dummyCwbvhGeoMat = device.createBuffer({
-      label: "Refl/dummy cwbvh geo mat",
-      size: REFL_CWBVH_GEO_MAT_BYTES,
-      usage: GPUBufferUsage.STORAGE
-    });
-    this.track(this.dummyCwbvhGeoMat, "buffer", REFL_CWBVH_GEO_MAT_BYTES);
-    this.dummyCwbvhShaded = device.createBuffer({
-      label: "Refl/dummy cwbvh shaded",
-      size: REFL_CWBVH_SHADED_BYTES,
-      usage: GPUBufferUsage.STORAGE
-    });
-    this.track(this.dummyCwbvhShaded, "buffer", REFL_CWBVH_SHADED_BYTES);
-    this.dummyLightGridUniform = device.createBuffer({
-      label: "Refl/dummy light grid uniform",
-      size: 32,
-      usage: GPUBufferUsage.UNIFORM
-    });
+    this.track(this.dummyCloudBsm, "texture", 8);
+    this.dummyCloudBsmView = this.dummyCloudBsm.createView({ dimension: "2d-array" });
+    this.dummyLightGridUniform = device.createBuffer({ label: "Refl/dummy light grid uniform", size: 32, usage: GPUBufferUsage.UNIFORM });
     this.track(this.dummyLightGridUniform, "buffer", 32);
-    this.dummyLightRecords = device.createBuffer({
-      label: "Refl/dummy light records",
-      size: 64,
-      usage: GPUBufferUsage.STORAGE
-    });
+    this.dummyLightRecords = device.createBuffer({ label: "Refl/dummy light records", size: 64, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummyLightRecords, "buffer", 64);
-    this.dummyLightGridData = device.createBuffer({
-      label: "Refl/dummy light grid data",
-      size: 256,
-      usage: GPUBufferUsage.STORAGE
-    });
+    this.dummyLightGridData = device.createBuffer({ label: "Refl/dummy light grid data", size: 256, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummyLightGridData, "buffer", 256);
   }
 
@@ -483,7 +487,7 @@ export class HybridReflectionsRuntime {
     let programs = programsByDevice.get(device);
     if (!programs) {
       const classifyG0Layout = device.createBindGroupLayout({
-        label: "Refl/classify g0 MRT+closure+depth+noise",
+        label: "Refl/classify g0",
         entries: [
           uniform(0),
           sampled(1, "unfilterable-float"),
@@ -496,18 +500,15 @@ export class HybridReflectionsRuntime {
         ]
       });
       const classifyG1Layout = device.createBindGroupLayout({
-        label: "Refl/classify g1 work+hist+clear",
+        label: "Refl/classify g1",
         entries: [
           storage(0, true),
           storage(1, true),
           storage(2, true),
-          storage(3, true),
-          output(4, "rgba16float"),
-          output(5, "rgba16float"),
-          output(6, "rgba16float"),
-          output(7, "rgba8unorm"),
-          storage(8, true),
-          storage(9, true)
+          output(3, "rgba16float"),
+          output(4, "r32uint"),
+          storage(5, true),
+          storage(6, true)
         ]
       });
       const prefixG0Layout = device.createBindGroupLayout({
@@ -526,41 +527,64 @@ export class HybridReflectionsRuntime {
         ]
       });
       const traceHizG0Layout = device.createBindGroupLayout({
-        label: "Refl/traceHiz g0 depth+mrt",
+        label: "Refl/traceHiz g0",
         entries: [
           uniform(0),
           sampled(1, "unfilterable-float"),
           sampled(2, "uint"),
           sampled(3, "depth"),
-          sampled(4, "unfilterable-float")
+          sampled(4, "unfilterable-float"),
+          sampled(5, "uint"),
+          storage(6, false),
+          storage(7, false),
+          uniform(8),
+          sampled(9, "float"),
+          sampled(10, "unfilterable-float"),
+          { binding: 11, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          storage(12, false)
         ]
       });
-      const traceHizG1Layout = device.createBindGroupLayout({
-        label: "Refl/traceHiz g1 queues",
-        entries: [
-          storage(0, false),
-          storage(1, false),
-          storage(2, true),
-          storage(3, true),
-          uniform(4),
-          storage(5, false)
-        ]
+      const traceHizG3Layout = device.createBindGroupLayout({
+        label: "Refl/traceHiz g3",
+        entries: [storage(0, true), storage(1, true), storage(2, true), storage(3, true)]
       });
       const prepareWorldG0Layout = device.createBindGroupLayout({
         label: "Refl/prepareWorldArgs g0",
-        entries: [uniform(0), storage(1, false), storage(2, true)]
+        entries: [uniform(0), storage(1, true), storage(2, true)]
+      });
+      const compact64G0Layout = device.createBindGroupLayout({
+        label: "Refl/compact64Bin g0",
+        entries: [uniform(0), uniform(1), storage(2, false), storage(3, true), storage(4, true)]
       });
       const cwbvhG0Layout = device.createBindGroupLayout({
         label: "Refl/traceCwbvh8 g0",
         entries: [
           uniform(0),
           uniform(1),
+          uniformDynamic(2),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          sampled(6, "uint"),
+          sampled(7, "depth"),
+          storage(8, true),
+          storage(9, true)
+        ]
+      });
+      const cwbvhG1Layout = device.createBindGroupLayout({
+        label: "Refl/traceCwbvh8 g1",
+        entries: [
+          storage(0, false),
+          storage(1, false),
           storage(2, false),
-          storage(3, true),
-          storage(4, true),
-          sampled(5, "uint"),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
           storage(6, false),
-          storage(7, true)
+          storage(7, false),
+          storage(8, false),
+          uniform(9),
+          storage(10, false)
         ]
       });
       const resolveAttrsG0Layout = device.createBindGroupLayout({
@@ -568,14 +592,15 @@ export class HybridReflectionsRuntime {
         entries: [
           uniform(0),
           uniform(1),
-          storage(2, false),
+          uniformDynamic(2),
           storage(3, false),
           storage(4, false),
           storage(5, false),
           storage(6, false),
           storage(7, true),
           sampled(8, "unfilterable-float"),
-          sampled(9, "uint")
+          sampled(9, "uint"),
+          sampled(10, "depth")
         ]
       });
       const makeResolveG1 = (bankCount: 1 | 2 | 3 | 4): GPUBindGroupLayout =>
@@ -599,42 +624,35 @@ export class HybridReflectionsRuntime {
         entries: [
           uniform(0),
           uniform(1),
-          storage(2, false),
+          uniformDynamic(2),
           storage(3, false),
           storage(4, false),
           storage(5, false),
           storage(6, false),
           storage(7, true),
           storage(8, true),
-          sampled(9, "uint")
+          sampled(9, "unfilterable-float"),
+          sampled(10, "uint"),
+          sampled(11, "depth")
         ]
       });
       const directEvalG1Layout = device.createBindGroupLayout({
-        label: "Refl/hitLight directEval g1",
-        entries: [uniform(0), uniform(1), storage(2, false), storage(3, false)]
+        label: "Refl/hitLight directEval g1 (lights+cloud)",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          storage(3, false),
+          uniform(4),
+          sampled(5, "unfilterable-float", "2d-array")
+        ]
       });
       const directShadowG0Layout = device.createBindGroupLayout({
         label: "Refl/hitLight directShadow g0",
-        entries: [uniform(0), uniform(1), storage(2, false), storage(3, true)]
-      });
-      const cwbvhG1Layout = device.createBindGroupLayout({
-        label: "Refl/traceCwbvh8 g1 inline shadow group",
-        entries: [
-          storage(0, false),
-          storage(1, false),
-          storage(2, false),
-          storage(3, false),
-          storage(4, false),
-          storage(5, false),
-          storage(6, false),
-          storage(7, false),
-          storage(8, false),
-          uniform(9),
-          storage(10, false)
-        ]
+        entries: [uniform(0), uniform(1), uniformDynamic(2), uniform(3), storage(4, false), storage(5, true)]
       });
       const sdfG0Layout = device.createBindGroupLayout({
-        label: "Refl/traceSdf g0 world sdf",
+        label: "Refl/traceSdf g0",
         entries: [
           storage(0, false),
           storage(1, false),
@@ -646,33 +664,47 @@ export class HybridReflectionsRuntime {
         ]
       });
       const sdfG1Layout = device.createBindGroupLayout({
-        label: "Refl/traceSdf g1 queues",
+        label: "Refl/traceSdf g1",
         entries: [
           uniform(0),
           uniform(1),
           storage(2, false),
           storage(3, false),
-          storage(4, true),
-          sampled(5, "uint"),
-          storage(6, false)
+          storage(4, false),
+          sampled(5, "unfilterable-float"),
+          sampled(6, "uint"),
+          sampled(7, "depth"),
+          storage(8, true)
         ]
       });
-      const shadeG0Layout = device.createBindGroupLayout({
-        label: "Refl/shade g0",
+      const shadeCwbvhG0Layout = device.createBindGroupLayout({
+        label: "Refl/shadeCwbvh g0",
         entries: [
           uniform(0),
-          sampled(1, "uint"),
-          sampled(2, "depth"),
+          uniform(1),
+          uniformDynamic(2),
+          sampled(3, "unfilterable-float"),
+          sampled(4, "uint"),
+          sampled(5, "depth"),
+          storage(6, false),
+          storage(7, false),
+          storage(8, false),
+          storage(9, false),
+          { binding: 10, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+        ]
+      });
+      const shadeSdfG0Layout = device.createBindGroupLayout({
+        label: "Refl/shadeSdf g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          sampled(2, "unfilterable-float"),
           sampled(3, "uint"),
-          storage(4, false),
+          sampled(4, "depth"),
           storage(5, false),
           storage(6, false),
-          uniform(7),
-          sampled(8, "float"),
-          sampled(9, "unfilterable-float"),
-          { binding: 10, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-          sampled(11, "unfilterable-float"),
-          storage(12, false)
+          storage(7, false),
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
         ]
       });
       const shadeG1CacheLayout = device.createBindGroupLayout({
@@ -715,7 +747,7 @@ export class HybridReflectionsRuntime {
       };
       const shadeG3Layout = device.createBindGroupLayout({
         label: "Refl/shade g3 outputs",
-        entries: [output(0, "rgba16float"), storage(1, true), storage(2, true), storage(3, true)]
+        entries: [storage(0, true), storage(1, true)]
       });
       const denoiseG0Layout = device.createBindGroupLayout({
         label: "Refl/denoise g0",
@@ -723,57 +755,91 @@ export class HybridReflectionsRuntime {
           uniform(0),
           storage(1, false),
           storage(2, false),
-          storage(3, false),
-          sampled(4, "uint"),
+          sampled(3, "depth"),
+          sampled(4, "depth"),
           sampled(5, "uint"),
-          storage(6, false),
-          sampled(7, "unfilterable-float"),
-          sampled(8, "unfilterable-float")
+          sampled(6, "uint"),
+          storage(7, false),
+          sampled(8, "unfilterable-float"),
+          sampled(9, "unfilterable-float"),
+          sampled(10, "uint"),
+          storage(11, false)
         ]
       });
       const denoiseG1Layout = device.createBindGroupLayout({
         label: "Refl/denoise g1",
         entries: [
-          sampled(0, "unfilterable-float"),
-          sampled(1, "unfilterable-float"),
-          sampled(2, "unfilterable-float"),
-          storage(3, false),
-          sampled(4, "uint"),
+          sampled(0, "uint"),
+          storage(1, false),
+          sampled(2, "uint"),
+          output(3, "r32uint"),
+          storage(4, true),
           output(5, "rgba16float"),
-          output(6, "rgba8unorm"),
-          output(7, "rgba16float"),
-          storage(8, true),
-          storage(9, false),
-          uniform(10),
-          uniform(11),
-          storage(12, false),
-          storage(13, false),
-          storage(14, true)
+          storage(6, true),
+          storage(7, false),
+          uniform(8),
+          uniform(9),
+          storage(10, false),
+          storage(11, false),
+          storage(12, true)
         ]
       });
-      const spatialPolishG0Layout = device.createBindGroupLayout({
-        label: "Refl/spatialPolish g0",
+      const atrousG0Layout = device.createBindGroupLayout({
+        label: "Refl/atrous g0",
         entries: [
           uniform(0),
           storage(1, false),
-          storage(2, false),
-          uniform(3),
-          sampled(4, "unfilterable-float"),
-          output(5, "rgba16float")
+          uniform(2),
+          storage(3, false),
+          sampled(4, "depth"),
+          sampled(5, "unfilterable-float"),
+          sampled(6, "uint"),
+          storage(7, false),
+          storage(8, false)
         ]
       });
-      const emptyLayout = device.createBindGroupLayout({
-        label: "Refl/empty group layout",
-        entries: []
+      const atrousL1G1Layout = device.createBindGroupLayout({
+        label: "Refl/atrous L1 g1",
+        entries: [
+          sampled(0, "uint"),
+          output(1, "r32uint"),
+          storage(2, false),
+          storage(3, true),
+          storage(4, true),
+          storage(5, true)
+        ]
       });
+      const atrousL2G1Layout = device.createBindGroupLayout({
+        label: "Refl/atrous L2 g1",
+        entries: [sampled(0, "uint"), storage(1, false), storage(2, true), storage(3, true), storage(4, true)]
+      });
+      const atrousL3G1Layout = device.createBindGroupLayout({
+        label: "Refl/atrous L3 g1",
+        entries: [output(0, "r32uint"), storage(1, false), storage(2, false), storage(3, false), storage(4, false)]
+      });
+      const secAtrousG0Layout = device.createBindGroupLayout({
+        label: "Refl/secAtrous g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          sampled(3, "depth"),
+          sampled(4, "unfilterable-float"),
+          sampled(5, "uint"),
+          storage(6, true),
+          storage(7, true)
+        ]
+      });
+      const emptyLayout = device.createBindGroupLayout({ label: "Refl/empty", entries: [] });
       programs = {
         classifyG0Layout,
         classifyG1Layout,
         prefixG0Layout,
         scatterG0Layout,
         traceHizG0Layout,
-        traceHizG1Layout,
+        traceHizG3Layout,
         prepareWorldG0Layout,
+        compact64G0Layout,
         cwbvhG0Layout,
         cwbvhG1Layout,
         resolveAttrsG0Layout,
@@ -783,13 +849,18 @@ export class HybridReflectionsRuntime {
         directShadowG0Layout,
         sdfG0Layout,
         sdfG1Layout,
-        shadeG0Layout,
+        shadeCwbvhG0Layout,
+        shadeSdfG0Layout,
         shadeG1CacheLayout,
         shadeG2Layouts,
         shadeG3Layout,
         denoiseG0Layout,
         denoiseG1Layout,
-        spatialPolishG0Layout,
+        atrousG0Layout,
+        atrousL1G1Layout,
+        atrousL2G1Layout,
+        atrousL3G1Layout,
+        secAtrousG0Layout,
         emptyLayout,
         pipelines: {},
         preparation: new Map()
@@ -829,7 +900,7 @@ export class HybridReflectionsRuntime {
     let pending = this.programs.preparation.get(stage);
     if (!pending) {
       let code: string;
-      let layout: GPUPipelineLayout | "auto" = "auto";
+      let layout: GPUPipelineLayout;
       switch (stage) {
         case "classify":
           code = reflClassifyBinHistWgsl();
@@ -839,27 +910,36 @@ export class HybridReflectionsRuntime {
           break;
         case "prefix64":
           code = reflPrefix64Wgsl();
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.prefixG0Layout]
-          });
+          layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.prefixG0Layout] });
           break;
         case "scatter":
           code = reflBinScatterWgsl();
+          layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.scatterG0Layout] });
+          break;
+        case "traceHizNone":
+        case "traceHizAir":
+        case "traceHizAirFog": {
+          const hasFog = stage === "traceHizAirFog";
+          const hasAir = hasFog || stage === "traceHizAir";
+          const profile: OpticalProfile = hasFog ? "cloud" : hasAir ? "air" : "none";
+          code = reflTraceHizGeomWgsl(hasAir, hasFog);
           layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.scatterG0Layout]
+            bindGroupLayouts: [
+              this.programs.traceHizG0Layout,
+              this.programs.emptyLayout,
+              this.programs.shadeG2Layouts[profile],
+              this.programs.traceHizG3Layout
+            ]
           });
           break;
-        case "traceHiz":
-          code = reflTraceHizGeomWgsl();
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.traceHizG0Layout, this.programs.traceHizG1Layout]
-          });
-          break;
+        }
         case "prepareWorldArgs":
           code = reflPrepareWorldArgsWgsl();
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.prepareWorldG0Layout]
-          });
+          layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.prepareWorldG0Layout] });
+          break;
+        case "compact64Bin":
+          code = reflCompactWorldMiss64BinWgsl();
+          layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.compact64G0Layout] });
           break;
         case "traceCwbvh8":
           code = reflTraceWorldCwbvh8Wgsl();
@@ -880,15 +960,18 @@ export class HybridReflectionsRuntime {
           const bankCount = Number(stage.slice(-1)) as 1 | 2 | 3 | 4;
           code = reflCwbvhResolveAttrsWgsl(bankCount);
           layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [
-              this.programs.resolveAttrsG0Layout,
-              this.programs.resolveAttrsG1Layouts[bankCount]
-            ]
+            bindGroupLayouts: [this.programs.resolveAttrsG0Layout, this.programs.resolveAttrsG1Layouts[bankCount]]
           });
           break;
         }
         case "directEval":
-          code = reflCwbvhDirectEvalWgsl();
+          code = reflCwbvhDirectEvalWgsl(false);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.directEvalG0Layout, this.programs.directEvalG1Layout]
+          });
+          break;
+        case "directEvalFast":
+          code = reflCwbvhDirectEvalWgsl(true);
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.directEvalG0Layout, this.programs.directEvalG1Layout]
           });
@@ -900,29 +983,35 @@ export class HybridReflectionsRuntime {
             bindGroupLayouts: [this.programs.directShadowG0Layout, this.programs.cwbvhG1Layout]
           });
           break;
-        case "shadeScreenNone":
-        case "shadeScreenAir":
-        case "shadeScreenAirFog":
-        case "shadeScreenNoneCache":
-        case "shadeScreenAirCache":
-        case "shadeScreenAirFogCache":
-        case "shadeWorldNone":
-        case "shadeWorldAir":
-        case "shadeWorldAirFog":
-        case "shadeWorldNoneCache":
-        case "shadeWorldAirCache":
-        case "shadeWorldAirFogCache": {
-          const isWorld = stage.startsWith("shadeWorld");
+        case "mirrorBounce":
+          code = reflCwbvhMirrorBounceWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.directShadowG0Layout, this.programs.cwbvhG1Layout]
+          });
+          break;
+        case "shadeCwbvhNone":
+        case "shadeCwbvhAir":
+        case "shadeCwbvhAirFog":
+        case "shadeCwbvhNoneCache":
+        case "shadeCwbvhAirCache":
+        case "shadeCwbvhAirFogCache":
+        case "shadeSdfNone":
+        case "shadeSdfAir":
+        case "shadeSdfAirFog":
+        case "shadeSdfNoneCache":
+        case "shadeSdfAirCache":
+        case "shadeSdfAirFogCache": {
+          const isCwbvh = stage.startsWith("shadeCwbvh");
           const hasCache = stage.endsWith("Cache");
           const hasFog = stage.includes("AirFog");
           const hasAir = hasFog || stage.includes("Air");
           const profile: OpticalProfile = hasFog ? "cloud" : hasAir ? "air" : "none";
-          code = isWorld
-            ? reflShadeWorldWgsl(hasAir, hasFog, hasCache)
-            : reflShadeScreenWgsl(hasAir, hasFog, hasCache);
+          code = isCwbvh
+            ? reflShadeWorldCwbvhWgsl(hasAir, hasFog, hasCache)
+            : reflShadeWorldSdfWgsl(hasAir, hasFog, hasCache);
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [
-              this.programs.shadeG0Layout,
+              isCwbvh ? this.programs.shadeCwbvhG0Layout : this.programs.shadeSdfG0Layout,
               hasCache ? this.programs.shadeG1CacheLayout : this.programs.emptyLayout,
               this.programs.shadeG2Layouts[profile],
               this.programs.shadeG3Layout
@@ -936,12 +1025,34 @@ export class HybridReflectionsRuntime {
             bindGroupLayouts: [this.programs.denoiseG0Layout, this.programs.denoiseG1Layout]
           });
           break;
-        case "spatialPolish":
-          code = REFL_SPATIAL_POLISH_WGSL;
+        case "atrous1":
+          code = reflAtrousWgsl(1);
           layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.spatialPolishG0Layout]
+            bindGroupLayouts: [this.programs.atrousG0Layout, this.programs.atrousL1G1Layout]
           });
           break;
+        case "atrous2":
+          code = reflAtrousWgsl(2);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.atrousG0Layout, this.programs.atrousL2G1Layout]
+          });
+          break;
+        case "atrous3":
+          code = reflAtrousWgsl(3);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.atrousG0Layout, this.programs.atrousL3G1Layout]
+          });
+          break;
+        case "secAtrous1":
+        case "secAtrous2":
+        case "secAtrous3": {
+          const lv = Number(stage.slice(-1)) as 1 | 2 | 3;
+          code = reflSecondaryAtrousWgsl(lv);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.secAtrousG0Layout]
+          });
+          break;
+        }
       }
       pending = PipelineCompilationQueue.forDevice(this.device)
         .run(
@@ -970,7 +1081,6 @@ export class HybridReflectionsRuntime {
     return pending;
   }
 
-  /** Scene optical profile changes are prepared before frame admission. */
   prepareOpticalProfile(profile: OpticalProfile): Promise<void> {
     let pending = this.opticalPreparation.get(profile);
     if (!pending) {
@@ -978,12 +1088,17 @@ export class HybridReflectionsRuntime {
         "classify",
         "prefix64",
         "scatter",
-        "traceHiz",
+        traceHizStageFor(profile),
         "prepareWorldArgs",
-        shadeScreenStageFor(profile, false),
-        shadeWorldStageFor(profile, false),
+        "compact64Bin",
+        shadeSdfStageFor(profile, false),
         "denoise",
-        "spatialPolish"
+        "atrous1",
+        "atrous2",
+        "atrous3",
+        "secAtrous1",
+        "secAtrous2",
+        "secAtrous3"
       ];
       if (this.device.limits.maxStorageBuffersPerShaderStage >= 15) {
         stages.push(
@@ -991,9 +1106,12 @@ export class HybridReflectionsRuntime {
           "traceSdf",
           "resolveAttrs1",
           "directEval",
+          "directEvalFast",
           "directShadowOpaque",
-          shadeScreenStageFor(profile, true),
-          shadeWorldStageFor(profile, true)
+          "mirrorBounce",
+          shadeCwbvhStageFor(profile, false),
+          shadeCwbvhStageFor(profile, true),
+          shadeSdfStageFor(profile, true)
         );
       } else if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
         stages.push("traceSdf");
@@ -1035,7 +1153,8 @@ export class HybridReflectionsRuntime {
       !active ||
       active.capacity.width !== width ||
       active.capacity.height !== height ||
-      active.capacity.rate !== capacity.rate;
+      active.capacity.rate !== capacity.rate ||
+      active.capacity.traceMode !== capacity.traceMode;
     const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
     const required = SSSR_NOISE_BYTES + (active?.charge ?? 0) + (replacement ? charge : 0) + debugBytes;
     if (required > this.memory.ownerMaxBytes) {
@@ -1067,13 +1186,16 @@ export class HybridReflectionsRuntime {
     const debugBytes =
       (input.diagnostic ? 4 * capacity.workPixels : 0) +
       (input.capture ? 8 * capacity.workPixels : 0);
-    const historyKey = `${screenSpaceReflectionsHistoryKey(settings)}|coat:${Number(input.allowCoat)}`;
+    const revertRoughnessC1 = captureAmortizationOff("revert.m4-roughness-c1");
+    const revertAtrousClearcoat = captureAmortizationOff("revert.m4-atrous-clearcoat");
+    const historyKey = `${screenSpaceReflectionsHistoryKey(settings)}|coat:${Number(input.allowCoat)}|tm:${capacity.traceMode}|c1:${Number(revertRoughnessC1)}`;
     let set = this.active;
     if (
       !set ||
       set.capacity.width !== input.width ||
       set.capacity.height !== input.height ||
-      set.capacity.rate !== capacity.rate
+      set.capacity.rate !== capacity.rate ||
+      set.capacity.traceMode !== capacity.traceMode
     ) {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
       const withoutRetired = SSSR_NOISE_BYTES + (this.active?.charge ?? 0) + charge + debugBytes;
@@ -1105,6 +1227,8 @@ export class HybridReflectionsRuntime {
       strength: settings.strength,
       frameTag,
       prevFrameTag,
+      revertRoughnessC1,
+      revertAtrousClearcoat,
       encoded: false,
       attached: false
     };
@@ -1190,7 +1314,7 @@ export class HybridReflectionsRuntime {
       input.capture &&
       (input.capture.texture.width !== capacity.workWidth ||
         input.capture.texture.height !== capacity.workHeight ||
-        input.capture.texture.format !== "rgba16float" ||
+        (input.capture.texture.format !== "r32uint" && input.capture.texture.format !== "rgba16float") ||
         input.capture.texture.depthOrArrayLayers !== 1 ||
         input.capture.texture.sampleCount !== 1 ||
         !["raw", "reprojected"].includes(input.capture.mode) ||
@@ -1198,7 +1322,7 @@ export class HybridReflectionsRuntime {
         (input.capture.texture.usage & (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING)) !==
           (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING))
     ) {
-      throw new RangeError("Refl signal capture requires a complete work-sized rgba16float texture");
+      throw new RangeError("Refl signal capture requires a complete work-sized texture");
     }
     for (const key of [
       "projection",
@@ -1240,6 +1364,9 @@ export class HybridReflectionsRuntime {
     if (
       wf.shadowQuery &&
       wf.shadowQuery.shadowInlineReady &&
+      wf.materials !== null &&
+      wf.materials !== undefined &&
+      wf.shadowQuery.geometryAttributeResources !== null &&
       this.device.limits.maxStorageBuffersPerShaderStage >= 15
     ) {
       cwbvhPipe = this.programs.pipelines.traceCwbvh8 ?? null;
@@ -1252,15 +1379,60 @@ export class HybridReflectionsRuntime {
   }
 
   private packFrame(pending: PendingFrame): void {
-    const { input, set, historyValid, maxAlpha, strength } = pending;
+    const { input, set, write, historyValid, maxAlpha, strength } = pending;
     const uints = this.scratchU32;
     const floats = this.scratchF32;
     const worldCaps = this.worldTraceCapabilities(input);
     const hasGi = input.gi !== null && input.gi !== undefined;
     const hasFog = Boolean(input.atmosphere && input.fog?.enabled);
-    const worldFlags =
-      (worldCaps.sdfPipe !== null ? 1 : 0) |
-      (worldCaps.cwbvhPipe !== null && pending.command !== undefined ? 2 : 0);
+    const wf = input.gi?.worldFallback ?? null;
+    const opticalProfile: OpticalProfile =
+      input.atmosphere && input.fog?.enabled ? "cloud" : input.atmosphere ? "air" : "none";
+    const geoAttrs = wf?.shadowQuery?.geometryAttributeResources ?? null;
+    const bankCount =
+      geoAttrs !== null && geoAttrs.bankCount >= 1 && geoAttrs.bankCount <= 4
+        ? (geoAttrs.bankCount as 1 | 2 | 3 | 4)
+        : null;
+    const resolveStage: Stage | null = bankCount !== null ? (`resolveAttrs${bankCount}` as Stage) : null;
+    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
+      ? "directShadowTrans"
+      : "directShadowOpaque";
+    const useCache =
+      wf !== null &&
+      worldCaps.hasSurfaceCache &&
+      this.programs.pipelines[shadeCwbvhStageFor(opticalProfile, true)] !== undefined;
+    const shadeCwbvhReady =
+      this.programs.pipelines[shadeCwbvhStageFor(opticalProfile, useCache)] !== undefined;
+    const revertP1HitLight = captureAmortizationOff("revert.p1-refl-hit-light");
+    const useFastConstant =
+      !revertP1HitLight &&
+      !captureAmortizationOff("revert.m4-shadeworld-hitlight") &&
+      wf !== null &&
+      wf.allOpaqueConstantMaterials === true &&
+      wf.shadowOpticsBuffer !== null &&
+      wf.shadowOpticsBuffer !== undefined &&
+      this.programs.pipelines.directEvalFast !== undefined;
+    const cwbvhReady =
+      !revertP1HitLight &&
+      worldCaps.cwbvhPipe !== null &&
+      pending.command !== undefined &&
+      wf !== null &&
+      this.programs.pipelines[shadowStage] !== undefined &&
+      shadeCwbvhReady &&
+      (useFastConstant ||
+        (wf.materials !== null &&
+          wf.materials !== undefined &&
+          resolveStage !== null &&
+          this.programs.pipelines[resolveStage] !== undefined &&
+          this.programs.pipelines.directEval !== undefined &&
+          set.hlChunkCap <= wf.materials.hitCapacity));
+    if (resolveStage !== null && !this.programs.pipelines[resolveStage]) {
+      void this.compileStage(resolveStage);
+    }
+    if (!this.programs.pipelines[shadowStage] && worldCaps.cwbvhPipe !== null) {
+      void this.compileStage(shadowStage);
+    }
+    const worldFlags = (worldCaps.sdfPipe !== null ? 1 : 0) | (cwbvhReady ? 2 : 0);
     const diagCode = input.diagnostic
       ? input.diagnostic.mode === "hit-confidence"
         ? 1
@@ -1273,9 +1445,7 @@ export class HybridReflectionsRuntime {
               : 5
       : 0;
 
-    // 0: dimensions (width, height, last_depth_mip, gbuf_frame_index)
     uints.set([input.width, input.height, set.capacity.mipCount - 1, input.gbufFrameIndex >>> 0], 0);
-    // 4: settings (max_alpha, world_thickness, stability, strength)
     floats.set(
       [
         maxAlpha,
@@ -1285,22 +1455,19 @@ export class HybridReflectionsRuntime {
       ],
       4
     );
-    // 8: state (phase, has_prev_lit, history_valid, diagnostic_mode)
     uints.set(
       [this.submittedPhase, Number(input.prevLit.valid), Number(historyValid), diagCode],
       8
     );
-    // 12: capacity (tiles_x, max_groups_axis, hiz_max_steps = 28 full / 48 low, ray_queue_cap)
     uints.set(
       [
-        set.capacity.tilesX,
+        set.capacity.traceTilesX,
         this.device.limits.maxComputeWorkgroupsPerDimension,
-        set.capacity.rate === 1 ? 28 : 48,
+        set.capacity.rate === 1 ? 36 : 48,
         set.capacity.rayQueueCapacity
       ],
       12
     );
-    // 16: physical (meters_per_world, allow_coat, gi_active, world_trace_flags)
     floats.set(
       [
         input.settings.metersPerWorldUnit,
@@ -1310,78 +1477,35 @@ export class HybridReflectionsRuntime {
       ],
       16
     );
-    let cameraStatic = historyValid;
-    let gentleMotion = false;
-    if (historyValid) {
-      const v = input.camera.view;
-      const p = this.previousView;
-      for (let index = 0; index < 16; index++) {
-        if (Math.abs((v[index] ?? 0) - p[index]!) > 1e-5) {
-          cameraStatic = false;
-          break;
-        }
-      }
-      if (!cameraStatic) {
-        const v0 = v[0] ?? 0, v1 = v[1] ?? 0, v2 = v[2] ?? 0;
-        const v4 = v[4] ?? 0, v5 = v[5] ?? 0, v6 = v[6] ?? 0;
-        const v8 = v[8] ?? 0, v9 = v[9] ?? 0, v10 = v[10] ?? 0;
-        const v12 = v[12] ?? 0, v13 = v[13] ?? 0, v14 = v[14] ?? 0;
-        const p0 = p[0]!, p1 = p[1]!, p2 = p[2]!;
-        const p4 = p[4]!, p5 = p[5]!, p6 = p[6]!;
-        const p8 = p[8]!, p9 = p[9]!, p10 = p[10]!;
-        const p12 = p[12]!, p13 = p[13]!, p14 = p[14]!;
-        const rotTrace =
-          v0 * p0 + v1 * p1 + v2 * p2 +
-          v4 * p4 + v5 * p5 + v6 * p6 +
-          v8 * p8 + v9 * p9 + v10 * p10;
-        const cosAngle = (rotTrace - 1) * 0.5;
-        const ex = -(v12 * v0 + v13 * v1 + v14 * v2);
-        const ey = -(v12 * v4 + v13 * v5 + v14 * v6);
-        const ez = -(v12 * v8 + v13 * v9 + v14 * v10);
-        const px = -(p12 * p0 + p13 * p1 + p14 * p2);
-        const py = -(p12 * p4 + p13 * p5 + p14 * p6);
-        const pz = -(p12 * p8 + p13 * p9 + p14 * p10);
-        const distSq = (ex - px) * (ex - px) + (ey - py) * (ey - py) + (ez - pz) * (ez - pz);
-        gentleMotion = cosAngle > 0.9985 && distSq < 0.30 * 0.30;
-      }
-    }
-    this.pendingStaticFrames = cameraStatic ? Math.min(this.staticFrames + 1, 16) : 0;
-    this.pendingStableMotionFrames =
-      cameraStatic || gentleMotion ? Math.min(this.stableMotionFrames + 1, 16) : 0;
-    const minStaticForChecker = set.capacity.rate === 1 ? 2 : 8;
-    const useCheckerboard =
-      (this.pendingStaticFrames >= minStaticForChecker ||
-        (gentleMotion && this.pendingStableMotionFrames >= 4)) &&
-      historyValid &&
-      !input.diagnostic &&
-      input.capture?.mode !== "raw" &&
-      set.capacity.workWidth >= 16 &&
-      !captureAmortizationOff("sssr.checkerboard");
     const forceClearIneligible = Boolean(input.capture || input.diagnostic);
     const revertReflHitLighting = captureAmortizationOff("revert.refl-hit-lighting");
     const disableHlEmissive = captureAmortizationOff("revert.p1-hl-emissive");
     const disableHlSun = captureAmortizationOff("revert.p1-hl-sun");
     const disableHlLocal = captureAmortizationOff("revert.p1-hl-local");
     const disableHlIndirect = captureAmortizationOff("revert.p1-hl-indirect");
+    const revert64Bin = captureAmortizationOff("revert.m4-64bin-compact");
+    const revertShadeWorldHl = captureAmortizationOff("revert.m4-shadeworld-hitlight");
+    const revertFullRateRes = captureAmortizationOff("revert.m4-full-rate-res");
     const packedWorkFlags =
       ((hasFog ? 1 : 0) |
-        (useCheckerboard ? 2 : 0) |
         (forceClearIneligible ? 4 : 0) |
         (revertReflHitLighting ? 8 : 0) |
         (disableHlEmissive ? 16 : 0) |
         (disableHlSun ? 32 : 0) |
         (disableHlLocal ? 64 : 0) |
         (disableHlIndirect ? 128 : 0) |
-        ((pending.frameTag & 0xfff) << 8) |
-        ((pending.prevFrameTag & 0xfff) << 20)) >>>
+        (pending.revertRoughnessC1 ? 256 : 0) |
+        (revert64Bin ? 512 : 0) |
+        (revertShadeWorldHl ? 1024 : 0) |
+        (pending.revertAtrousClearcoat ? 2048 : 0) |
+        (revertFullRateRes ? 4096 : 0) |
+        (useFastConstant ? 8192 : 0) |
+        ((pending.frameTag & 0xfff) << 16)) >>>
       0;
+    const packedRateAndMode =
+      ((set.capacity.rate & 0xf) | ((set.capacity.traceMode & 3) << 4) | ((write & 1) << 6)) >>> 0;
     uints.set(
-      [
-        set.capacity.workWidth,
-        set.capacity.workHeight,
-        set.capacity.rate,
-        packedWorkFlags
-      ],
+      [set.capacity.workWidth, set.capacity.workHeight, packedRateAndMode, packedWorkFlags],
       20
     );
     const matrices: readonly ArrayLike<number>[] = [
@@ -1405,32 +1529,25 @@ export class HybridReflectionsRuntime {
   private allocate(capacity: SssrCapacity): Workset {
     const textures: GPUTexture[] = [];
     const buffers: GPUBuffer[] = [];
-    const texture = (name: string, format: GPUTextureFormat): GPUTexture => {
+    const makeTex = (name: string, width: number, height: number, format: GPUTextureFormat): GPUTexture => {
       const resource = this.device.createTexture({
         label: `HybridRefl/${name}`,
-        size: [capacity.workWidth, capacity.workHeight],
+        size: [width, height],
         format,
         usage:
           GPUTextureUsage.STORAGE_BINDING |
           GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.COPY_SRC |
-          (format === "rgba16float" ? GPUTextureUsage.COPY_DST : 0)
+          GPUTextureUsage.COPY_SRC
       });
       textures.push(resource);
       this.track(
         resource,
         "texture",
-        estimateTextureBytes({
-          format,
-          width: capacity.workWidth,
-          height: capacity.workHeight,
-          depthOrArrayLayers: 1,
-          mipLevelCount: 1
-        })
+        estimateTextureBytes({ format, width, height, depthOrArrayLayers: 1, mipLevelCount: 1 })
       );
       return resource;
     };
-    const buffer = (name: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+    const makeBuf = (name: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
       const resource = this.device.createBuffer({ label: `HybridRefl/${name}`, size, usage });
       buffers.push(resource);
       this.track(resource, "buffer", size);
@@ -1438,69 +1555,115 @@ export class HybridReflectionsRuntime {
     };
     try {
       const radiance: readonly [GPUTexture, GPUTexture] = [
-        texture("history/radiance0", "rgba16float"),
-        texture("history/radiance1", "rgba16float")
+        makeTex("radiance0 r32uint", capacity.workWidth, capacity.workHeight, "r32uint"),
+        makeTex("radiance1 r32uint", capacity.workWidth, capacity.workHeight, "r32uint")
       ];
-      const statistics: readonly [GPUTexture, GPUTexture] = [
-        texture("history/statistics0", "rgba8unorm"),
-        texture("history/statistics1", "rgba8unorm")
+      const statsRowWords = Math.ceil(capacity.halfWidth / 2);
+      const statsBufBytes = Math.max(4, statsRowWords * capacity.halfHeight * 4);
+      const statistics: readonly [GPUBuffer, GPUBuffer] = [
+        makeBuf("stats0 u16 half", statsBufBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+        makeBuf("stats1 u16 half", statsBufBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)
       ];
-      const surfaces: readonly [GPUBuffer, GPUBuffer] = [
-        buffer(
-          "work surface 0",
-          capacity.workPixels * SSSR_WORK_SURFACE_BYTES,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-        ),
-        buffer(
-          "work surface 1",
-          capacity.workPixels * SSSR_WORK_SURFACE_BYTES,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-        )
-      ];
-      const uniform = buffer(
-        "frame constants",
-        SSSR_UNIFORM_BYTES,
+      const virtualMotion = makeTex(
+        "virtual motion R9/R4",
+        capacity.halfWidth,
+        capacity.halfHeight,
+        "rgba16float"
+      );
+      const uniform = makeBuf("frame constants", SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      const totalChunkSlots = REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS;
+      const chunkUniforms = makeBuf(
+        "hitlight chunk uniforms",
+        totalChunkSlots * 256,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
-      const raw = texture("raw", "rgba16float");
-      const virtualMotion = texture("virtual motion R9/R4", "rgba16float");
-      const denoiseAux = buffer(
-        "denoise aux (kappa+dist+inst+sky)",
-        Math.max(1, capacity.workPixels) * 8,
+      const chunkData = new Uint32Array((totalChunkSlots * 256) / 4);
+      for (let c = 0; c < REFL_HITLIGHT_MAX_CHUNKS; c++) {
+        const o = c * 64;
+        chunkData[o] = c;
+        chunkData[o + 1] = c * REFL_HITLIGHT_CHUNK_SIZE;
+        chunkData[o + 2] = REFL_HITLIGHT_CHUNK_SIZE;
+        chunkData[o + 3] = 0;
+      }
+      for (let c = 0; c < REFL_FAST_MAX_CHUNKS; c++) {
+        const o = (REFL_HITLIGHT_MAX_CHUNKS + c) * 64;
+        chunkData[o] = c;
+        chunkData[o + 1] = c * REFL_FAST_CHUNK_SIZE;
+        chunkData[o + 2] = REFL_FAST_CHUNK_SIZE;
+        chunkData[o + 3] = 1;
+      }
+      this.device.queue.writeBuffer(chunkUniforms, 0, chunkData);
+
+      const rawAndAux = makeBuf(
+        "raw+aux (aliased A-Trous L2)",
+        Math.max(8, capacity.tracePixels * 8),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
-      const rayQueueBuf = buffer(
-        "64-bin ray + 8B hit + world miss queue",
-        capacity.rayQueueCapacity * (4 + REFL_HIT_RECORD_BYTES + 4),
+      const rayAndMissBuf = makeBuf(
+        "64-bin ray+miss queue (aliased A-Trous L2)",
+        Math.max(4, capacity.rayQueueCapacity * 4),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const secondaryBase = buffer(
-        "sparse dual-sharp base pool + sky_frac",
+      const hlChunkCap = Math.min(capacity.rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
+      const fastChunkCap = Math.min(capacity.rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
+      const hitWorkBytes = Math.max(
+        capacity.rayQueueCapacity * 4,
+        fastChunkCap * 48,
+        hlChunkCap * GI_SCENE_HIT_BYTES
+      );
+      const hitWorkBuf = makeBuf(
+        "miss scratch / chunked HitLight / A-Trous L2",
+        hitWorkBytes,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      );
+      const hlGeoMat = makeBuf(
+        "chunked cwbvh geo/mat 16B",
+        Math.max(16, fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES),
+        GPUBufferUsage.STORAGE
+      );
+      const hlMatBuf = makeBuf(
+        "chunked GiSceneMaterial 48B",
+        Math.max(48, hlChunkCap * GI_SCENE_MATERIAL_BYTES),
+        GPUBufferUsage.STORAGE
+      );
+      const secondaryBase = makeBuf(
+        "secondary clearcoat pool + sky_frac",
         capacity.secondaryLayout.totalBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
       const secHeader = new Uint32Array([
-        capacity.workWidth,
-        capacity.workHeight,
-        capacity.tilesX,
+        capacity.traceWidth,
+        capacity.traceHeight,
+        capacity.traceTilesX,
         capacity.secondaryLayout.maxSecondaryTiles
       ]);
       this.device.queue.writeBuffer(secondaryBase, 0, secHeader);
-      const activeTiles = buffer(
-        "active tile list",
+      const activeTiles = makeBuf(
+        "active trace tile list",
+        Math.max(1, capacity.traceTiles) * 4,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      );
+      const glossyTiles = makeBuf(
+        "sparse glossy L2/L3 A-Trous tile list",
         Math.max(1, capacity.tiles) * 4,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const counts = buffer(
+      const l23Args = makeBuf(
+        "sparse glossy L2/L3 indirect args",
+        16,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      );
+      const counts = makeBuf(
         "64-bin counters & cursors",
         SSSR_COUNT_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
-      const args = buffer(
+      const args = makeBuf(
         "indirect dispatch args",
         SSSR_INDIRECT_ARGS_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
       );
+
       let gpuBytes = buffers.reduce((bytes, resource) => bytes + resource.size, 0);
       for (const resource of textures) {
         gpuBytes += estimateTextureBytes({
@@ -1520,74 +1683,27 @@ export class HybridReflectionsRuntime {
         buffers,
         radiance,
         statistics,
-        surfaces,
-        uniform,
-        raw,
         virtualMotion,
-        denoiseAux,
-        rayQueueBuf,
+        uniform,
+        chunkUniforms,
+        rawAndAux,
+        rayAndMissBuf,
+        hitWorkBuf,
+        hlGeoMat,
+        hlMatBuf,
+        hlChunkCap,
         secondaryBase,
         activeTiles,
+        glossyTiles,
+        l23Args,
         counts,
-        args,
-        hitLight: null
+        args
       };
     } catch (error) {
       for (const resource of [...textures, ...buffers]) {
         this.releaseResource(resource);
       }
       throw error;
-    }
-  }
-
-  private ensureHitLightScratch(set: Workset, materialCapacity: number): HitLightScratch | null {
-    if (set.hitLight !== null) {
-      if (set.hitLight.hitCap <= materialCapacity) {
-        return set.hitLight;
-      }
-      return null;
-    }
-    const hitCap = Math.min(set.capacity.rayQueueCapacity, REFL_HIT_LIGHT_MAX_HITS, materialCapacity);
-    if (hitCap < 1) {
-      return null;
-    }
-    const maxBinding = Math.min(
-      this.device.limits.maxBufferSize,
-      this.device.limits.maxStorageBufferBindingSize
-    );
-    const geoMatBytes = hitCap * REFL_CWBVH_GEO_MAT_BYTES;
-    const hitScratchBytes = Math.max(hitCap * GI_SCENE_HIT_BYTES, hitCap * REFL_CWBVH_SHADED_BYTES);
-    const hitMatsBytes = hitCap * GI_SCENE_MATERIAL_BYTES;
-    if (Math.max(geoMatBytes, hitScratchBytes, hitMatsBytes) > maxBinding) {
-      return null;
-    }
-    const created: GPUBuffer[] = [];
-    try {
-      const alloc = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-        const buf = this.device.createBuffer({ label: `Refl/HitLight ${label}`, size, usage });
-        this.track(buf, "buffer", size);
-        created.push(buf);
-        return buf;
-      };
-      const cwbvhGeoMat = alloc("cwbvh geo/mat 16B", geoMatBytes, GPUBufferUsage.STORAGE);
-      const hitScratch = alloc("GiSceneHit + Shaded 32B", hitScratchBytes, GPUBufferUsage.STORAGE);
-      const hitMats = alloc("GiSceneMaterial 48B", hitMatsBytes, GPUBufferUsage.STORAGE);
-      for (const buf of created) {
-        set.buffers.push(buf);
-        set.gpuBytes += buf.size;
-      }
-      set.hitLight = {
-        hitCap,
-        cwbvhGeoMat,
-        hitScratch,
-        hitMats
-      };
-      return set.hitLight;
-    } catch {
-      for (const buf of created) {
-        this.releaseResource(buf);
-      }
-      return null;
     }
   }
 
@@ -1598,7 +1714,6 @@ export class HybridReflectionsRuntime {
     }
     pending.attached = true;
     pending.command = command;
-    // Update physical.w world_trace_flags now that command is attached for CWBVH-8 TLAS!
     this.packFrame(pending);
     command.onFinished.addOne(() => {
       if (this.pending === pending) {
@@ -1623,17 +1738,8 @@ export class HybridReflectionsRuntime {
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.workPixels * 4);
     }
     const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
-    const debug = {
-      buffer: diagnostic,
-      size: input.diagnostic ? set.capacity.workPixels * 4 : 4
-    };
+    const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.workPixels * 4 : 4 };
     encoder.clearBuffer(set.counts);
-    if (
-      this.clearSurfacesPending[write] ||
-      ((pending.frameTag === 1 || pending.frameTag === 2) && this.submittedPhase >= 2)
-    ) {
-      encoder.clearBuffer(set.surfaces[write]);
-    }
 
     const opticalProfile: OpticalProfile =
       input.atmosphere && input.fog?.enabled
@@ -1646,22 +1752,24 @@ export class HybridReflectionsRuntime {
     const useSurfaceCache =
       wf !== null &&
       worldCaps.hasSurfaceCache &&
-      this.programs.pipelines[shadeScreenStageFor(opticalProfile, true)] !== undefined &&
-      this.programs.pipelines[shadeWorldStageFor(opticalProfile, true)] !== undefined;
-    const shadeScreenStage = shadeScreenStageFor(opticalProfile, useSurfaceCache);
-    const shadeWorldStage = shadeWorldStageFor(opticalProfile, useSurfaceCache);
+      this.programs.pipelines[shadeCwbvhStageFor(opticalProfile, true)] !== undefined &&
+      this.programs.pipelines[shadeSdfStageFor(opticalProfile, true)] !== undefined;
+    const traceHizStage = traceHizStageFor(opticalProfile);
+    const shadeCwbvhStage = shadeCwbvhStageFor(opticalProfile, useSurfaceCache);
+    const shadeSdfStage = shadeSdfStageFor(opticalProfile, useSurfaceCache);
     if (wf !== null && worldCaps.hasSurfaceCache && !useSurfaceCache) {
-      void this.compileStage(shadeScreenStageFor(opticalProfile, true));
-      void this.compileStage(shadeWorldStageFor(opticalProfile, true));
+      void this.compileStage(shadeCwbvhStageFor(opticalProfile, true));
+      void this.compileStage(shadeSdfStageFor(opticalProfile, true));
     }
 
     const classifyPipe = this.programs.pipelines.classify;
     const prefixPipe = this.programs.pipelines.prefix64;
     const scatterPipe = this.programs.pipelines.scatter;
-    const traceHizPipe = this.programs.pipelines.traceHiz;
+    const traceHizPipe = this.programs.pipelines[traceHizStage];
     const prepareWorldPipe = this.programs.pipelines.prepareWorldArgs;
-    const shadeScreenPipe = this.programs.pipelines[shadeScreenStage];
-    const shadeWorldPipe = this.programs.pipelines[shadeWorldStage];
+    const compact64Pipe = this.programs.pipelines.compact64Bin;
+    const shadeCwbvhPipe = this.programs.pipelines[shadeCwbvhStage];
+    const shadeSdfPipe = this.programs.pipelines[shadeSdfStage];
     const denoisePipe = this.programs.pipelines.denoise;
     if (
       !classifyPipe ||
@@ -1669,362 +1777,14 @@ export class HybridReflectionsRuntime {
       !scatterPipe ||
       !traceHizPipe ||
       !prepareWorldPipe ||
-      !shadeScreenPipe ||
-      !shadeWorldPipe ||
+      !compact64Pipe ||
+      !shadeSdfPipe ||
       !denoisePipe
     ) {
-      throw new Error(`Hybrid Reflections pipeline ${shadeScreenStage}/${shadeWorldStage} was not prepared`);
+      throw new Error(`Hybrid Reflections pipeline ${traceHizStage} was not prepared`);
     }
 
-    // ── Pass Scope 1 (Scope 388): Refl/ClassifyBinSort (Classify+Curvature -> Prefix64 -> 64-Bin Scatter) ──
-    const classifyG0 = this.groups.create(this.device, {
-      layout: this.programs.classifyG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.uniform } },
-        { binding: 1, resource: this.view(input.gbufRt1) },
-        { binding: 2, resource: this.view(input.gbufRt2) },
-        { binding: 3, resource: { buffer: input.gbufClosurePool } },
-        { binding: 4, resource: this.view(input.depth) },
-        { binding: 5, resource: this.view(input.nearestDepth) },
-        { binding: 6, resource: this.view(input.identity) },
-        { binding: 7, resource: { buffer: this.noiseTables } }
-      ]
-    });
-    const classifyG1 = this.groups.create(this.device, {
-      layout: this.programs.classifyG1Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.surfaces[write] } },
-        { binding: 1, resource: { buffer: set.activeTiles } },
-        { binding: 2, resource: { buffer: set.denoiseAux } },
-        { binding: 3, resource: { buffer: set.counts } },
-        { binding: 4, resource: this.view(set.raw) },
-        { binding: 5, resource: this.view(set.virtualMotion) },
-        { binding: 6, resource: this.view(set.radiance[write]) },
-        { binding: 7, resource: this.view(set.statistics[write]) },
-        { binding: 8, resource: { buffer: set.secondaryBase } },
-        { binding: 9, resource: debug }
-      ]
-    });
-    const prefixG0 = this.groups.create(this.device, {
-      layout: this.programs.prefixG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.uniform } },
-        { binding: 1, resource: { buffer: set.counts } },
-        { binding: 2, resource: { buffer: set.args } }
-      ]
-    });
-    const scatterG0 = this.groups.create(this.device, {
-      layout: this.programs.scatterG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.uniform } },
-        { binding: 1, resource: { buffer: set.activeTiles } },
-        { binding: 2, resource: { buffer: set.args } },
-        { binding: 3, resource: { buffer: set.denoiseAux } },
-        { binding: 4, resource: { buffer: set.counts } },
-        { binding: 5, resource: { buffer: set.rayQueueBuf } }
-      ]
-    });
-
-    const classifyPass = beginNativeComputePass(encoder, 388, { label: "Refl/ClassifyBinSort" });
-    classifyPass.setPipeline(classifyPipe);
-    classifyPass.setBindGroup(0, classifyG0);
-    classifyPass.setBindGroup(1, classifyG1);
-    classifyPass.dispatchWorkgroups(set.capacity.tilesX, set.capacity.tilesY);
-
-    classifyPass.setPipeline(prefixPipe);
-    classifyPass.setBindGroup(0, prefixG0);
-    classifyPass.dispatchWorkgroups(1, 1, 1);
-
-    classifyPass.setPipeline(scatterPipe);
-    classifyPass.setBindGroup(0, scatterG0);
-    classifyPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
-    classifyPass.end();
-
-    // ── Pass Scope 2 (Scope 184): Refl/TraceGeometry (Pure Hi-Z -> CWBVH-8 Sharp -> World SDF Mid-Rough) ──
-    const cwbvhPipe =
-      wf !== null && pending.command !== undefined ? worldCaps.cwbvhPipe : null;
-    const cwbvhG1 =
-      cwbvhPipe !== null && wf?.shadowQuery && pending.command !== undefined
-        ? wf.shadowQuery.encodeInlineShadowGroup(pending.command, this.programs.cwbvhG1Layout)
-        : null;
-    const sdfPipe = wf !== null ? worldCaps.sdfPipe : null;
-
-    const traceHizG0 = this.groups.create(this.device, {
-      layout: this.programs.traceHizG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.uniform } },
-        { binding: 1, resource: this.view(input.gbufRt1) },
-        { binding: 2, resource: this.view(input.gbufRt2) },
-        { binding: 3, resource: this.view(input.depth) },
-        { binding: 4, resource: this.view(input.nearestDepth) }
-      ]
-    });
-    const traceHizG1 = this.groups.create(this.device, {
-      layout: this.programs.traceHizG1Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.surfaces[write] } },
-        { binding: 1, resource: { buffer: set.denoiseAux } },
-        { binding: 2, resource: { buffer: set.rayQueueBuf } },
-        { binding: 3, resource: { buffer: set.counts } },
-        { binding: 4, resource: { buffer: set.args } },
-        { binding: 5, resource: { buffer: set.secondaryBase } }
-      ]
-    });
-
-    const traceHizPass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceHiz" });
-    traceHizPass.setPipeline(traceHizPipe);
-    traceHizPass.setBindGroup(0, traceHizG0);
-    traceHizPass.setBindGroup(1, traceHizG1);
-    traceHizPass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
-
-    if ((cwbvhPipe !== null && cwbvhG1 !== null) || sdfPipe !== null) {
-      const prepWorldG0 = this.groups.create(this.device, {
-        layout: this.programs.prepareWorldG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: set.uniform } },
-          { binding: 1, resource: { buffer: set.counts } },
-          { binding: 2, resource: { buffer: set.args } }
-        ]
-      });
-      traceHizPass.setPipeline(prepareWorldPipe);
-      traceHizPass.setBindGroup(0, prepWorldG0);
-      traceHizPass.dispatchWorkgroups(1, 1, 1);
-    }
-    traceHizPass.end();
-
-    const geoAttrs = wf?.shadowQuery?.geometryAttributeResources ?? null;
-    const bankCount =
-      geoAttrs !== null && geoAttrs.bankCount >= 1 && geoAttrs.bankCount <= 4
-        ? (geoAttrs.bankCount as 1 | 2 | 3 | 4)
-        : null;
-    const resolveAttrsStage: Stage | null = bankCount !== null ? (`resolveAttrs${bankCount}` as Stage) : null;
-    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
-      ? "directShadowTrans"
-      : "directShadowOpaque";
-    let resolveAttrsPipe: GPUComputePipeline | null = null;
-    let directEvalPipe: GPUComputePipeline | null = null;
-    let directShadowPipe: GPUComputePipeline | null = null;
-    if (
-      cwbvhPipe !== null &&
-      cwbvhG1 !== null &&
-      wf !== null &&
-      wf.materials !== null &&
-      wf.materials !== undefined &&
-      geoAttrs !== null &&
-      resolveAttrsStage !== null &&
-      pending.command !== undefined &&
-      this.device.limits.maxStorageBuffersPerShaderStage >= 15
-    ) {
-      resolveAttrsPipe = this.programs.pipelines[resolveAttrsStage] ?? null;
-      directEvalPipe = this.programs.pipelines.directEval ?? null;
-      directShadowPipe = this.programs.pipelines[shadowStage] ?? null;
-      if (!resolveAttrsPipe) {
-        void this.compileStage(resolveAttrsStage);
-      }
-      if (!directEvalPipe) {
-        void this.compileStage("directEval");
-      }
-      if (!directShadowPipe) {
-        void this.compileStage(shadowStage);
-      }
-    }
-    const vtFeedback =
-      wf?.materials?.virtual && pending.command
-        ? wf.acquireVtQueryFeedback?.(pending.command)
-        : undefined;
-    const revertP1HitLight = captureAmortizationOff("revert.p1-refl-hit-light");
-    const canRunHitLight =
-      !revertP1HitLight &&
-      resolveAttrsPipe !== null &&
-      directEvalPipe !== null &&
-      directShadowPipe !== null &&
-      wf !== null &&
-      wf.materials !== null &&
-      wf.materials !== undefined &&
-      geoAttrs !== null &&
-      bankCount !== null &&
-      pending.command !== undefined &&
-      (!wf.materials.virtual || vtFeedback !== undefined);
-    const hlScratch = canRunHitLight
-      ? this.ensureHitLightScratch(set, wf!.materials!.hitCapacity)
-      : null;
-
-    if (cwbvhPipe !== null && cwbvhG1 !== null) {
-      const cwbvhG0 = this.groups.create(this.device, {
-        layout: this.programs.cwbvhG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: set.uniform } },
-          { binding: 1, resource: { buffer: set.args } },
-          { binding: 2, resource: { buffer: set.surfaces[write] } },
-          { binding: 3, resource: { buffer: set.denoiseAux } },
-          { binding: 4, resource: { buffer: set.rayQueueBuf } },
-          { binding: 5, resource: this.view(input.gbufRt2) },
-          { binding: 6, resource: { buffer: set.secondaryBase } },
-          { binding: 7, resource: { buffer: hlScratch ? hlScratch.cwbvhGeoMat : this.dummyCwbvhGeoMat } }
-        ]
-      });
-      const cwbvhPass = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
-      cwbvhPass.setPipeline(cwbvhPipe);
-      cwbvhPass.setBindGroup(0, cwbvhG0);
-      cwbvhPass.setBindGroup(1, cwbvhG1);
-      cwbvhPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
-      cwbvhPass.end();
-    }
-
-    // ── Pass Scope 393: Refl/HitLight (Single-Chunk V5 Attr Decode -> GiSceneMaterials -> Fused Pack+DirectEval+Shadow) ──
-    if (hlScratch !== null && canRunHitLight) {
-      const resolveG1Entries: GPUBindGroupEntry[] = [
-        ...geoAttrs!.banks.slice(0, bankCount!).map((buffer, binding) => ({ binding, resource: { buffer } })),
-        { binding: 4, resource: { buffer: geoAttrs!.directories } },
-        { binding: 5, resource: { buffer: geoAttrs!.transforms } },
-        { binding: 6, resource: { buffer: geoAttrs!.sourceSnapshot } }
-      ];
-      const resolveG1 = this.groups.create(this.device, {
-        layout: this.programs.resolveAttrsG1Layouts[bankCount!],
-        entries: resolveG1Entries
-      });
-      const resolveG0 = this.groups.create(this.device, {
-        layout: this.programs.resolveAttrsG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: set.uniform } },
-          { binding: 1, resource: { buffer: set.args } },
-          { binding: 2, resource: { buffer: set.surfaces[write] } },
-          { binding: 3, resource: { buffer: set.denoiseAux } },
-          { binding: 4, resource: { buffer: set.rayQueueBuf } },
-          { binding: 5, resource: { buffer: set.secondaryBase } },
-          { binding: 6, resource: { buffer: hlScratch.cwbvhGeoMat } },
-          { binding: 7, resource: { buffer: hlScratch.hitScratch, size: hlScratch.hitCap * GI_SCENE_HIT_BYTES } },
-          { binding: 8, resource: this.view(input.gbufRt1) },
-          { binding: 9, resource: this.view(input.gbufRt2) }
-        ]
-      });
-      const resolvePass = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
-      resolvePass.setPipeline(resolveAttrsPipe!);
-      resolvePass.setBindGroup(0, resolveG0);
-      resolvePass.setBindGroup(1, resolveG1);
-      resolvePass.dispatchWorkgroupsIndirect(set.args, REFL_HITLIGHT_ARGS_OFFSET);
-      resolvePass.end();
-
-      wf!.materials!.encode(
-        pending.command!,
-        hlScratch.hitScratch,
-        hlScratch.hitMats,
-        false,
-        vtFeedback,
-        hlScratch.hitCap,
-        undefined,
-        set.args,
-        REFL_HITLIGHT_ARGS_OFFSET,
-        393,
-        "Refl/HitLight"
-      );
-
-      const directBufSize = hlScratch.hitCap * REFL_CWBVH_SHADED_BYTES;
-      const lightGrid = wf!.lightGrid ?? null;
-      const directEvalG0 = this.groups.create(this.device, {
-        layout: this.programs.directEvalG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: set.uniform } },
-          { binding: 1, resource: { buffer: set.args } },
-          { binding: 2, resource: { buffer: set.surfaces[write] } },
-          { binding: 3, resource: { buffer: set.denoiseAux } },
-          { binding: 4, resource: { buffer: set.rayQueueBuf } },
-          { binding: 5, resource: { buffer: set.secondaryBase } },
-          { binding: 6, resource: { buffer: hlScratch.hitMats } },
-          { binding: 7, resource: { buffer: hlScratch.cwbvhGeoMat } },
-          { binding: 8, resource: { buffer: hlScratch.hitScratch, size: directBufSize } },
-          { binding: 9, resource: this.view(input.gbufRt2) }
-        ]
-      });
-      const directEvalG1 = this.groups.create(this.device, {
-        layout: this.programs.directEvalG1Layout,
-        entries: [
-          { binding: 0, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
-          { binding: 1, resource: { buffer: lightGrid ? lightGrid.uniform : this.dummyLightGridUniform } },
-          { binding: 2, resource: { buffer: lightGrid ? lightGrid.records : this.dummyLightRecords } },
-          { binding: 3, resource: { buffer: lightGrid ? lightGrid.gridData : this.dummyLightGridData } }
-        ]
-      });
-      const directShadowG0 = this.groups.create(this.device, {
-        layout: this.programs.directShadowG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: set.args } },
-          { binding: 1, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
-          { binding: 2, resource: { buffer: hlScratch.cwbvhGeoMat } },
-          { binding: 3, resource: { buffer: hlScratch.hitScratch, size: directBufSize } }
-        ]
-      });
-      const directPass = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
-      directPass.setPipeline(directEvalPipe!);
-      directPass.setBindGroup(0, directEvalG0);
-      directPass.setBindGroup(1, directEvalG1);
-      directPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
-      directPass.setPipeline(directShadowPipe!);
-      directPass.setBindGroup(0, directShadowG0);
-      directPass.setBindGroup(1, cwbvhG1!);
-      directPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
-      directPass.end();
-    }
-
-    if (sdfPipe !== null && wf !== null) {
-      const traceRes = wf.worldSdf.tracingResources;
-      const sdfG0 = this.groups.create(this.device, {
-        layout: this.programs.sdfG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: traceRes.fineTable } },
-          { binding: 1, resource: { buffer: traceRes.coarseTable } },
-          { binding: 2, resource: traceRes.fineAtlasView },
-          { binding: 3, resource: traceRes.coarseAtlasView },
-          { binding: 4, resource: { buffer: traceRes.window } },
-          { binding: 7, resource: traceRes.linearSampler },
-          { binding: 8, resource: { buffer: traceRes.sdfBlob } }
-        ]
-      });
-      const sdfG1 = this.groups.create(this.device, {
-        layout: this.programs.sdfG1Layout,
-        entries: [
-          { binding: 0, resource: { buffer: set.uniform } },
-          { binding: 1, resource: { buffer: set.args } },
-          { binding: 2, resource: { buffer: set.surfaces[write] } },
-          { binding: 3, resource: { buffer: set.denoiseAux } },
-          { binding: 4, resource: { buffer: set.rayQueueBuf } },
-          { binding: 5, resource: this.view(input.gbufRt2) },
-          { binding: 6, resource: { buffer: set.secondaryBase } }
-        ]
-      });
-      const sdfPass = beginNativeComputePass(encoder, 391, { label: "Refl/TraceSdf" });
-      sdfPass.setPipeline(sdfPipe);
-      sdfPass.setBindGroup(0, sdfG0);
-      sdfPass.setBindGroup(1, sdfG1);
-      sdfPass.dispatchWorkgroupsIndirect(set.args, REFL_SDF_ARGS_OFFSET);
-      sdfPass.end();
-    }
-
-    // ── Pass Scope 3 (Scope 389): Refl/ShadeHits (3A Lean ShadeScreen + 3B Compacted ShadeWorld) ──
-    const shadeG0 = this.groups.create(this.device, {
-      layout: this.programs.shadeG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.uniform } },
-        { binding: 1, resource: this.view(input.gbufRt2) },
-        { binding: 2, resource: this.view(input.depth) },
-        { binding: 3, resource: this.view(input.identity) },
-        { binding: 4, resource: { buffer: input.currentExposure, size: 4 } },
-        { binding: 5, resource: { buffer: set.surfaces[write] } },
-        { binding: 6, resource: { buffer: set.rayQueueBuf } },
-        { binding: 7, resource: { buffer: set.args } },
-        { binding: 8, resource: input.prevLit.hdrView },
-        { binding: 9, resource: input.prevLit.depthView },
-        { binding: 10, resource: this.linearSampler },
-        { binding: 11, resource: this.view(input.gbufRt1) },
-        {
-          binding: 12,
-          resource:
-            hlScratch !== null
-              ? { buffer: hlScratch.hitScratch, size: hlScratch.hitCap * REFL_CWBVH_SHADED_BYTES }
-              : { buffer: this.dummyCwbvhShaded }
-        }
-      ]
-    });
+    // ── Shared Optical G2 & SurfaceCache G1 Bind Groups ──
     const shadeG1 =
       useSurfaceCache && wf !== null
         ? this.groups.create(this.device, {
@@ -2040,10 +1800,7 @@ export class HybridReflectionsRuntime {
               wf.surfaceCache.lookupResources.local
             ].map((buffer, binding) => ({ binding, resource: { buffer } }))
           })
-        : this.groups.create(this.device, {
-            layout: this.programs.emptyLayout,
-            entries: []
-          });
+        : this.emptyBindGroup;
     const envSpecView =
       input.environmentSpecular ??
       input.atmosphere?.ibl?.views.specular ??
@@ -2086,79 +1843,581 @@ export class HybridReflectionsRuntime {
     const shadeG3 = this.groups.create(this.device, {
       layout: this.programs.shadeG3Layout,
       entries: [
-        { binding: 0, resource: this.view(set.raw) },
-        { binding: 1, resource: { buffer: set.denoiseAux } },
-        { binding: 2, resource: { buffer: set.secondaryBase } },
-        { binding: 3, resource: debug }
+        { binding: 0, resource: { buffer: set.rawAndAux } },
+        { binding: 1, resource: { buffer: set.secondaryBase } }
       ]
     });
 
-    const shadeScreenPass = beginNativeComputePass(encoder, 389, { label: "Refl/ShadeScreen" });
-    shadeScreenPass.setPipeline(shadeScreenPipe);
-    shadeScreenPass.setBindGroup(0, shadeG0);
-    shadeScreenPass.setBindGroup(1, shadeG1);
-    shadeScreenPass.setBindGroup(2, shadeG2);
-    shadeScreenPass.setBindGroup(3, shadeG3);
-    shadeScreenPass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
-    shadeScreenPass.end();
+    // ── Pass Scope 1 (Scope 388): Refl/ClassifyBinSort ──
+    const classifyG0 = this.groups.create(this.device, {
+      layout: this.programs.classifyG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: this.view(input.gbufRt1) },
+        { binding: 2, resource: this.view(input.gbufRt2) },
+        { binding: 3, resource: { buffer: input.gbufClosurePool } },
+        { binding: 4, resource: this.view(input.depth) },
+        { binding: 5, resource: this.view(input.nearestDepth) },
+        { binding: 6, resource: this.view(input.identity) },
+        { binding: 7, resource: { buffer: this.noiseTables } }
+      ]
+    });
+    const classifyG1 = this.groups.create(this.device, {
+      layout: this.programs.classifyG1Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.activeTiles } },
+        { binding: 1, resource: { buffer: set.rawAndAux } },
+        { binding: 2, resource: { buffer: set.counts } },
+        { binding: 3, resource: this.view(set.virtualMotion) },
+        { binding: 4, resource: this.view(set.radiance[write]) },
+        { binding: 5, resource: { buffer: set.secondaryBase } },
+        { binding: 6, resource: debug }
+      ]
+    });
+    const prefixG0 = this.groups.create(this.device, {
+      layout: this.programs.prefixG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: { buffer: set.counts } },
+        { binding: 2, resource: { buffer: set.args } }
+      ]
+    });
+    const scatterG0 = this.groups.create(this.device, {
+      layout: this.programs.scatterG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: { buffer: set.activeTiles } },
+        { binding: 2, resource: { buffer: set.args } },
+        { binding: 3, resource: { buffer: set.rawAndAux } },
+        { binding: 4, resource: { buffer: set.counts } },
+        { binding: 5, resource: { buffer: set.rayAndMissBuf } }
+      ]
+    });
+
+    const classifyPass = beginNativeComputePass(encoder, 388, { label: "Refl/ClassifyBinSort" });
+    classifyPass.setPipeline(classifyPipe);
+    classifyPass.setBindGroup(0, classifyG0);
+    classifyPass.setBindGroup(1, classifyG1);
+    classifyPass.dispatchWorkgroups(set.capacity.traceTilesX, set.capacity.traceTilesY);
+    classifyPass.setPipeline(prefixPipe);
+    classifyPass.setBindGroup(0, prefixG0);
+    classifyPass.dispatchWorkgroups(1, 1, 1);
+    classifyPass.setPipeline(scatterPipe);
+    classifyPass.setBindGroup(0, scatterG0);
+    classifyPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
+    classifyPass.end();
+
+    // ── Pass Scope 2 (Scope 184): Refl/TraceHiz (Fused Hi-Z + Inline Screen Shade + True 64-Bin Compaction) ──
+    const traceHizG0 = this.groups.create(this.device, {
+      layout: this.programs.traceHizG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: this.view(input.gbufRt1) },
+        { binding: 2, resource: this.view(input.gbufRt2) },
+        { binding: 3, resource: this.view(input.depth) },
+        { binding: 4, resource: this.view(input.nearestDepth) },
+        { binding: 5, resource: this.view(input.identity) },
+        { binding: 6, resource: { buffer: input.currentExposure, size: 4 } },
+        { binding: 7, resource: { buffer: input.gbufClosurePool } },
+        { binding: 8, resource: { buffer: set.args } },
+        { binding: 9, resource: input.prevLit.hdrView },
+        { binding: 10, resource: input.prevLit.depthView },
+        { binding: 11, resource: this.linearSampler },
+        { binding: 12, resource: { buffer: set.rayAndMissBuf } }
+      ]
+    });
+    const traceHizG3 = this.groups.create(this.device, {
+      layout: this.programs.traceHizG3Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.rawAndAux } },
+        { binding: 1, resource: { buffer: set.hitWorkBuf } },
+        { binding: 2, resource: { buffer: set.counts } },
+        { binding: 3, resource: { buffer: set.secondaryBase } }
+      ]
+    });
+    const prepWorldG0 = this.groups.create(this.device, {
+      layout: this.programs.prepareWorldG0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: { buffer: set.counts } },
+        { binding: 2, resource: { buffer: set.args } }
+      ]
+    });
+    const compact64G0 = this.groups.create(this.device, {
+      layout: this.programs.compact64G0Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniform } },
+        { binding: 1, resource: { buffer: set.args } },
+        { binding: 2, resource: { buffer: set.hitWorkBuf } },
+        { binding: 3, resource: { buffer: set.counts } },
+        { binding: 4, resource: { buffer: set.rayAndMissBuf } }
+      ]
+    });
+
+    const traceHizPass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceHiz" });
+    traceHizPass.setPipeline(traceHizPipe);
+    traceHizPass.setBindGroup(0, traceHizG0);
+    traceHizPass.setBindGroup(1, this.emptyBindGroup);
+    traceHizPass.setBindGroup(2, shadeG2);
+    traceHizPass.setBindGroup(3, traceHizG3);
+    traceHizPass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+
+    const cwbvhPipe = wf !== null && pending.command !== undefined ? worldCaps.cwbvhPipe : null;
+    const cwbvhG1 =
+      cwbvhPipe !== null && wf?.shadowQuery && pending.command !== undefined
+        ? wf.shadowQuery.encodeInlineShadowGroup(pending.command, this.programs.cwbvhG1Layout)
+        : null;
+    const sdfPipe = wf !== null ? worldCaps.sdfPipe : null;
 
     if ((cwbvhPipe !== null && cwbvhG1 !== null) || sdfPipe !== null) {
-      const shadeWorldPass = beginNativeComputePass(encoder, 392, { label: "Refl/ShadeWorld" });
-      shadeWorldPass.setPipeline(shadeWorldPipe);
-      shadeWorldPass.setBindGroup(0, shadeG0);
-      shadeWorldPass.setBindGroup(1, shadeG1);
-      shadeWorldPass.setBindGroup(2, shadeG2);
-      shadeWorldPass.setBindGroup(3, shadeG3);
-      shadeWorldPass.dispatchWorkgroupsIndirect(set.args, REFL_WORLD_SHADE_ARGS_OFFSET);
-      shadeWorldPass.end();
+      traceHizPass.setPipeline(prepareWorldPipe);
+      traceHizPass.setBindGroup(0, prepWorldG0);
+      traceHizPass.dispatchWorkgroups(1, 1, 1);
+
+      traceHizPass.setPipeline(compact64Pipe);
+      traceHizPass.setBindGroup(0, compact64G0);
+      traceHizPass.dispatchWorkgroupsIndirect(set.args, REFL_COMPACT_ARGS_OFFSET);
+    }
+    traceHizPass.end();
+
+    // ── Pass Scope 3 (Scope 390): Streaming L2-Resident Multi-Chunk CWBVH-8 + HitLight + Slim ShadeWorldCwbvh ──
+    const geoAttrs = wf?.shadowQuery?.geometryAttributeResources ?? null;
+    const bankCount =
+      geoAttrs !== null && geoAttrs.bankCount >= 1 && geoAttrs.bankCount <= 4
+        ? (geoAttrs.bankCount as 1 | 2 | 3 | 4)
+        : null;
+    const resolveAttrsStage: Stage | null = bankCount !== null ? (`resolveAttrs${bankCount}` as Stage) : null;
+    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
+      ? "directShadowTrans"
+      : "directShadowOpaque";
+    let resolveAttrsPipe: GPUComputePipeline | null = null;
+    let directEvalPipe: GPUComputePipeline | null = null;
+    let directShadowPipe: GPUComputePipeline | null = null;
+    if (
+      cwbvhPipe !== null &&
+      cwbvhG1 !== null &&
+      wf !== null &&
+      wf.materials !== null &&
+      wf.materials !== undefined &&
+      geoAttrs !== null &&
+      resolveAttrsStage !== null &&
+      pending.command !== undefined &&
+      this.device.limits.maxStorageBuffersPerShaderStage >= 15
+    ) {
+      resolveAttrsPipe = this.programs.pipelines[resolveAttrsStage] ?? null;
+      directEvalPipe = this.programs.pipelines.directEval ?? null;
+      directShadowPipe = this.programs.pipelines[shadowStage] ?? null;
+      if (!resolveAttrsPipe) void this.compileStage(resolveAttrsStage);
+      if (!directEvalPipe) void this.compileStage("directEval");
+      if (!directShadowPipe) void this.compileStage(shadowStage);
+    }
+    const vtFeedback =
+      wf?.materials?.virtual && pending.command
+        ? wf.acquireVtQueryFeedback?.(pending.command)
+        : undefined;
+    const directEvalFastPipe = this.programs.pipelines.directEvalFast ?? null;
+    if (!directEvalFastPipe && cwbvhPipe !== null) {
+      void this.compileStage("directEvalFast");
+    }
+    const mirrorBouncePipe = this.programs.pipelines.mirrorBounce ?? null;
+    if (!mirrorBouncePipe && cwbvhPipe !== null) {
+      void this.compileStage("mirrorBounce");
+    }
+    const useFastConstant =
+      !captureAmortizationOff("revert.p1-refl-hit-light") &&
+      !captureAmortizationOff("revert.m4-shadeworld-hitlight") &&
+      cwbvhPipe !== null &&
+      cwbvhG1 !== null &&
+      directEvalFastPipe !== null &&
+      directShadowPipe !== null &&
+      shadeCwbvhPipe !== undefined &&
+      wf !== null &&
+      wf.allOpaqueConstantMaterials === true &&
+      wf.shadowOpticsBuffer !== null &&
+      wf.shadowOpticsBuffer !== undefined &&
+      pending.command !== undefined;
+    const canRunChunkedCwbvh =
+      useFastConstant ||
+      (!captureAmortizationOff("revert.p1-refl-hit-light") &&
+        cwbvhPipe !== null &&
+        cwbvhG1 !== null &&
+        resolveAttrsPipe !== null &&
+        directEvalPipe !== null &&
+        directShadowPipe !== null &&
+        shadeCwbvhPipe !== undefined &&
+        wf !== null &&
+        wf.materials !== null &&
+        wf.materials !== undefined &&
+        geoAttrs !== null &&
+        bankCount !== null &&
+        pending.command !== undefined &&
+        set.hlChunkCap <= wf.materials.hitCapacity &&
+        (!wf.materials.virtual || vtFeedback !== undefined));
+
+    if (canRunChunkedCwbvh) {
+      const chunkUniformBinding = { buffer: set.chunkUniforms, offset: 0, size: 16 };
+      const cwbvhG0 = this.groups.create(this.device, {
+        layout: this.programs.cwbvhG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: chunkUniformBinding },
+          { binding: 3, resource: { buffer: set.rawAndAux } },
+          { binding: 4, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 5, resource: { buffer: set.secondaryBase } },
+          { binding: 6, resource: this.view(input.gbufRt2) },
+          { binding: 7, resource: this.view(input.depth) },
+          { binding: 8, resource: { buffer: set.hlGeoMat } },
+          { binding: 9, resource: { buffer: set.hitWorkBuf } }
+        ]
+      });
+      const lightGrid = wf!.lightGrid ?? null;
+      const clouds = input.atmosphere?.clouds ?? null;
+      const directEvalG0 = this.groups.create(this.device, {
+        layout: this.programs.directEvalG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: chunkUniformBinding },
+          { binding: 3, resource: { buffer: set.rawAndAux } },
+          { binding: 4, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 5, resource: { buffer: set.secondaryBase } },
+          { binding: 6, resource: { buffer: useFastConstant ? wf!.shadowOpticsBuffer! : set.hlMatBuf } },
+          { binding: 7, resource: { buffer: set.hlGeoMat } },
+          { binding: 8, resource: { buffer: set.hitWorkBuf } },
+          { binding: 9, resource: this.view(input.gbufRt1) },
+          { binding: 10, resource: this.view(input.gbufRt2) },
+          { binding: 11, resource: this.view(input.depth) }
+        ]
+      });
+      const directEvalG1 = this.groups.create(this.device, {
+        layout: this.programs.directEvalG1Layout,
+        entries: [
+          { binding: 0, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 1, resource: { buffer: lightGrid ? lightGrid.uniform : this.dummyLightGridUniform } },
+          { binding: 2, resource: { buffer: lightGrid ? lightGrid.records : this.dummyLightRecords } },
+          { binding: 3, resource: { buffer: lightGrid ? lightGrid.gridData : this.dummyLightGridData } },
+          { binding: 4, resource: { buffer: clouds ? clouds.parameters : this.dummyCloudParams } },
+          { binding: 5, resource: clouds ? clouds.bsm : this.dummyCloudBsmView }
+        ]
+      });
+      const directShadowG0 = this.groups.create(this.device, {
+        layout: this.programs.directShadowG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: chunkUniformBinding },
+          { binding: 3, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 4, resource: { buffer: set.hlGeoMat } },
+          { binding: 5, resource: { buffer: set.hitWorkBuf } }
+        ]
+      });
+      const shadeCwbvhG0 = this.groups.create(this.device, {
+        layout: this.programs.shadeCwbvhG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: chunkUniformBinding },
+          { binding: 3, resource: this.view(input.gbufRt1) },
+          { binding: 4, resource: this.view(input.gbufRt2) },
+          { binding: 5, resource: this.view(input.depth) },
+          { binding: 6, resource: { buffer: input.currentExposure, size: 4 } },
+          { binding: 7, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 8, resource: { buffer: set.hlGeoMat } },
+          { binding: 9, resource: { buffer: set.hitWorkBuf } },
+          { binding: 10, resource: this.linearSampler }
+        ]
+      });
+
+      if (useFastConstant) {
+        // M4 Zero-Overflow Constant-Material Fast Path: <= 14 chunks x 45,056 rays.
+        // Chunk 0 is split into distinct Roofline scopes (390 TraceCwbvh8 / 393 HitLight / 392 ShadeWorld)
+        // for honest per-pass attribution; chunks 1..N-1 run fused inside scope 396 (Refl/HitLightOverflow).
+        const numFastChunks = Math.min(
+          REFL_FAST_MAX_CHUNKS,
+          Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
+        );
+        const dynOff0 = REFL_HITLIGHT_MAX_CHUNKS * 256;
+        const off64_0 = REFL_CHUNK64_ARGS_OFFSET;
+
+        const cwbvhPass0 = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
+        cwbvhPass0.setPipeline(cwbvhPipe!);
+        cwbvhPass0.setBindGroup(0, cwbvhG0, [dynOff0]);
+        cwbvhPass0.setBindGroup(1, cwbvhG1!);
+        cwbvhPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+        cwbvhPass0.end();
+
+        const hitLightPass0 = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
+        hitLightPass0.setPipeline(directEvalFastPipe!);
+        hitLightPass0.setBindGroup(0, directEvalG0, [dynOff0]);
+        hitLightPass0.setBindGroup(1, directEvalG1);
+        hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+
+        hitLightPass0.setPipeline(directShadowPipe!);
+        hitLightPass0.setBindGroup(0, directShadowG0, [dynOff0]);
+        hitLightPass0.setBindGroup(1, cwbvhG1!);
+        hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+
+        if (mirrorBouncePipe !== null) {
+          hitLightPass0.setPipeline(mirrorBouncePipe);
+          hitLightPass0.setBindGroup(0, directShadowG0, [dynOff0]);
+          hitLightPass0.setBindGroup(1, cwbvhG1!);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+        }
+        if (pending.revertRoughnessC1) {
+          // Keep scope 392 unique for shadeSdfPass when revert.m4-roughness-c1 also dispatches SDF fallback.
+          hitLightPass0.setPipeline(shadeCwbvhPipe!);
+          hitLightPass0.setBindGroup(0, shadeCwbvhG0, [dynOff0]);
+          hitLightPass0.setBindGroup(1, shadeG1);
+          hitLightPass0.setBindGroup(2, shadeG2);
+          hitLightPass0.setBindGroup(3, shadeG3);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+        }
+        hitLightPass0.end();
+
+        if (!pending.revertRoughnessC1) {
+          const shadePass0 = beginNativeComputePass(encoder, 392, { label: "Refl/ShadeWorld" });
+          shadePass0.setPipeline(shadeCwbvhPipe!);
+          shadePass0.setBindGroup(0, shadeCwbvhG0, [dynOff0]);
+          shadePass0.setBindGroup(1, shadeG1);
+          shadePass0.setBindGroup(2, shadeG2);
+          shadePass0.setBindGroup(3, shadeG3);
+          shadePass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+          shadePass0.end();
+        }
+
+        if (numFastChunks > 1) {
+          const overflowPass = beginNativeComputePass(encoder, 396, { label: "Refl/HitLightOverflow" });
+          for (let c = 1; c < numFastChunks; c++) {
+            const dynOff = (REFL_HITLIGHT_MAX_CHUNKS + c) * 256;
+            const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
+
+            overflowPass.setPipeline(cwbvhPipe!);
+            overflowPass.setBindGroup(0, cwbvhG0, [dynOff]);
+            overflowPass.setBindGroup(1, cwbvhG1!);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+            overflowPass.setPipeline(directEvalFastPipe!);
+            overflowPass.setBindGroup(0, directEvalG0, [dynOff]);
+            overflowPass.setBindGroup(1, directEvalG1);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+            overflowPass.setPipeline(directShadowPipe!);
+            overflowPass.setBindGroup(0, directShadowG0, [dynOff]);
+            overflowPass.setBindGroup(1, cwbvhG1!);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+            if (mirrorBouncePipe !== null) {
+              overflowPass.setPipeline(mirrorBouncePipe);
+              overflowPass.setBindGroup(0, directShadowG0, [dynOff]);
+              overflowPass.setBindGroup(1, cwbvhG1!);
+              overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+            }
+
+            overflowPass.setPipeline(shadeCwbvhPipe!);
+            overflowPass.setBindGroup(0, shadeCwbvhG0, [dynOff]);
+            overflowPass.setBindGroup(1, shadeG1);
+            overflowPass.setBindGroup(2, shadeG2);
+            overflowPass.setBindGroup(3, shadeG3);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+          }
+          overflowPass.end();
+        }
+      } else {
+        const resolveG0 = this.groups.create(this.device, {
+          layout: this.programs.resolveAttrsG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.args } },
+            { binding: 2, resource: chunkUniformBinding },
+            { binding: 3, resource: { buffer: set.rawAndAux } },
+            { binding: 4, resource: { buffer: set.rayAndMissBuf } },
+            { binding: 5, resource: { buffer: set.secondaryBase } },
+            { binding: 6, resource: { buffer: set.hlGeoMat } },
+            { binding: 7, resource: { buffer: set.hitWorkBuf, size: set.hlChunkCap * GI_SCENE_HIT_BYTES } },
+            { binding: 8, resource: this.view(input.gbufRt1) },
+            { binding: 9, resource: this.view(input.gbufRt2) },
+            { binding: 10, resource: this.view(input.depth) }
+          ]
+        });
+        const resolveG1 = this.groups.create(this.device, {
+          layout: this.programs.resolveAttrsG1Layouts[bankCount!],
+          entries: [
+            ...geoAttrs!.banks.slice(0, bankCount!).map((buffer, binding) => ({ binding, resource: { buffer } })),
+            { binding: 4, resource: { buffer: geoAttrs!.directories } },
+            { binding: 5, resource: { buffer: geoAttrs!.transforms } },
+            { binding: 6, resource: { buffer: geoAttrs!.sourceSnapshot } }
+          ]
+        });
+        const numChunks = Math.min(
+          REFL_HITLIGHT_MAX_CHUNKS,
+          Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_HITLIGHT_CHUNK_SIZE))
+        );
+        const cwbvhPass = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
+        for (let c = 0; c < numChunks; c++) {
+          const dynOff = c * 256;
+          const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
+          const off32 = REFL_CHUNK32_ARGS_OFFSET + c * 16;
+
+          cwbvhPass.setPipeline(cwbvhPipe!);
+          cwbvhPass.setBindGroup(0, cwbvhG0, [dynOff]);
+          cwbvhPass.setBindGroup(1, cwbvhG1!);
+          cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+          cwbvhPass.setPipeline(resolveAttrsPipe!);
+          cwbvhPass.setBindGroup(0, resolveG0, [dynOff]);
+          cwbvhPass.setBindGroup(1, resolveG1);
+          cwbvhPass.dispatchWorkgroupsIndirect(set.args, off32);
+
+          wf!.materials!.encode(
+            pending.command!,
+            set.hitWorkBuf,
+            set.hlMatBuf,
+            false,
+            vtFeedback,
+            set.hlChunkCap,
+            undefined,
+            set.args,
+            off32,
+            393,
+            "Refl/HitLight",
+            cwbvhPass
+          );
+
+          cwbvhPass.setPipeline(directEvalPipe!);
+          cwbvhPass.setBindGroup(0, directEvalG0, [dynOff]);
+          cwbvhPass.setBindGroup(1, directEvalG1);
+          cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+          cwbvhPass.setPipeline(directShadowPipe!);
+          cwbvhPass.setBindGroup(0, directShadowG0, [dynOff]);
+          cwbvhPass.setBindGroup(1, cwbvhG1!);
+          cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+          if (mirrorBouncePipe !== null) {
+            cwbvhPass.setPipeline(mirrorBouncePipe);
+            cwbvhPass.setBindGroup(0, directShadowG0, [dynOff]);
+            cwbvhPass.setBindGroup(1, cwbvhG1!);
+            cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+          }
+
+          cwbvhPass.setPipeline(shadeCwbvhPipe!);
+          cwbvhPass.setBindGroup(0, shadeCwbvhG0, [dynOff]);
+          cwbvhPass.setBindGroup(1, shadeG1);
+          cwbvhPass.setBindGroup(2, shadeG2);
+          cwbvhPass.setBindGroup(3, shadeG3);
+          cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+        }
+        cwbvhPass.end();
+      }
     }
 
-    if (input.capture?.mode === "raw") {
-      encoder.copyTextureToTexture({ texture: set.raw }, { texture: input.capture.texture }, [
-        set.capacity.workWidth,
-        set.capacity.workHeight
-      ]);
+    // ── Pass Scope 3B (Scopes 391/392): Optional World SDF Fallback (when CWBVH-8 absent or revert.m4-roughness-c1) ──
+    if (sdfPipe !== null && wf !== null && (!canRunChunkedCwbvh || pending.revertRoughnessC1)) {
+      const traceRes = wf.worldSdf.tracingResources;
+      const sdfG0 = this.groups.create(this.device, {
+        layout: this.programs.sdfG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: traceRes.fineTable } },
+          { binding: 1, resource: { buffer: traceRes.coarseTable } },
+          { binding: 2, resource: traceRes.fineAtlasView },
+          { binding: 3, resource: traceRes.coarseAtlasView },
+          { binding: 4, resource: { buffer: traceRes.window } },
+          { binding: 7, resource: traceRes.linearSampler },
+          { binding: 8, resource: { buffer: traceRes.sdfBlob } }
+        ]
+      });
+      const sdfG1 = this.groups.create(this.device, {
+        layout: this.programs.sdfG1Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: { buffer: set.rawAndAux } },
+          { binding: 3, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 4, resource: { buffer: set.secondaryBase } },
+          { binding: 5, resource: this.view(input.gbufRt1) },
+          { binding: 6, resource: this.view(input.gbufRt2) },
+          { binding: 7, resource: this.view(input.depth) },
+          { binding: 8, resource: { buffer: set.hitWorkBuf } }
+        ]
+      });
+      const sdfPass = beginNativeComputePass(encoder, 391, { label: "Refl/TraceSdf" });
+      sdfPass.setPipeline(sdfPipe);
+      sdfPass.setBindGroup(0, sdfG0);
+      sdfPass.setBindGroup(1, sdfG1);
+      sdfPass.dispatchWorkgroupsIndirect(set.args, REFL_SDF_ARGS_OFFSET);
+      sdfPass.end();
+
+      const shadeSdfG0 = this.groups.create(this.device, {
+        layout: this.programs.shadeSdfG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: this.view(input.gbufRt1) },
+          { binding: 3, resource: this.view(input.gbufRt2) },
+          { binding: 4, resource: this.view(input.depth) },
+          { binding: 5, resource: { buffer: input.currentExposure, size: 4 } },
+          { binding: 6, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 7, resource: { buffer: set.hitWorkBuf } },
+          { binding: 8, resource: this.linearSampler }
+        ]
+      });
+      const shadeSdfPass = beginNativeComputePass(encoder, 392, { label: "Refl/ShadeWorld" });
+      shadeSdfPass.setPipeline(shadeSdfPipe);
+      shadeSdfPass.setBindGroup(0, shadeSdfG0);
+      shadeSdfPass.setBindGroup(1, shadeG1);
+      shadeSdfPass.setBindGroup(2, shadeG2);
+      shadeSdfPass.setBindGroup(3, shadeG3);
+      shadeSdfPass.dispatchWorkgroupsIndirect(set.args, REFL_SDF_ARGS_OFFSET);
+      shadeSdfPass.end();
     }
 
-    // ── Pass Scope 4 (Scope 185): Refl/Denoise (HPG 2026 Compat + 3D Fermat R9 + Footprint N_max + R4) ──
+    // ── Pass Scope 4 (Scope 185): Refl/Denoise (Full-Res Temporal + R9 + Secondary Clearcoat Temporal) ──
+    const prevDepthTex =
+      input.previousDepth &&
+      input.previousDepth.width === input.width &&
+      input.previousDepth.height === input.height
+        ? input.previousDepth
+        : input.depth;
     const denoiseG0 = this.groups.create(this.device, {
       layout: this.programs.denoiseG0Layout,
       entries: [
         { binding: 0, resource: { buffer: set.uniform } },
         { binding: 1, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 2, resource: { buffer: input.previousExposure, size: 4 } },
-        { binding: 3, resource: { buffer: set.surfaces[write] } },
-        { binding: 4, resource: this.view(input.identity) },
-        { binding: 5, resource: this.view(input.previousIdentity) },
-        { binding: 6, resource: { buffer: set.denoiseAux } },
-        { binding: 7, resource: this.view(input.gbufRt0 ?? this.dummyRt0) },
-        { binding: 8, resource: this.view(input.gbufRt1) }
+        { binding: 3, resource: this.view(input.depth) },
+        { binding: 4, resource: this.view(prevDepthTex) },
+        { binding: 5, resource: this.view(input.identity) },
+        { binding: 6, resource: this.view(input.previousIdentity) },
+        { binding: 7, resource: { buffer: set.rawAndAux } },
+        { binding: 8, resource: this.view(input.gbufRt0 ?? this.dummyRt0) },
+        { binding: 9, resource: this.view(input.gbufRt1) },
+        { binding: 10, resource: this.view(input.gbufRt2) },
+        { binding: 11, resource: { buffer: input.gbufClosurePool } }
       ]
     });
     const denoiseG1 = this.groups.create(this.device, {
       layout: this.programs.denoiseG1Layout,
       entries: [
-        { binding: 0, resource: this.view(set.raw) },
-        { binding: 1, resource: this.view(set.radiance[this.readIndex]) },
-        { binding: 2, resource: this.view(set.statistics[this.readIndex]) },
-        { binding: 3, resource: { buffer: set.surfaces[this.readIndex] } },
-        { binding: 4, resource: this.view(input.seed) },
-        { binding: 5, resource: this.view(set.radiance[write]) },
-        { binding: 6, resource: this.view(set.statistics[write]) },
-        { binding: 7, resource: this.view(set.virtualMotion) },
-        { binding: 8, resource: debug },
-        { binding: 9, resource: { buffer: set.activeTiles } },
-        { binding: 10, resource: { buffer: set.args } },
+        { binding: 0, resource: this.view(set.radiance[this.readIndex]) },
+        { binding: 1, resource: { buffer: set.statistics[this.readIndex] } },
+        { binding: 2, resource: this.view(input.seed) },
+        { binding: 3, resource: this.view(set.radiance[write]) },
+        { binding: 4, resource: { buffer: set.statistics[write] } },
+        { binding: 5, resource: this.view(set.virtualMotion) },
+        { binding: 6, resource: debug },
+        { binding: 7, resource: { buffer: set.activeTiles } },
+        { binding: 8, resource: { buffer: set.args } },
         {
-          binding: 11,
+          binding: 9,
           resource: {
             buffer: input.seedView ?? this.dummySeedView,
             size: NATIVE_TEMPORAL_SEED_VIEW_BYTES
           }
         },
-        { binding: 12, resource: { buffer: input.instanceRevs ?? this.dummyInstanceRevs } },
-        { binding: 13, resource: { buffer: input.sourceInstances ?? this.dummySourceInstances } },
-        { binding: 14, resource: { buffer: set.secondaryBase } }
+        { binding: 10, resource: { buffer: input.instanceRevs ?? this.dummyInstanceRevs } },
+        { binding: 11, resource: { buffer: input.sourceInstances ?? this.dummySourceInstances } },
+        { binding: 12, resource: { buffer: set.secondaryBase } }
       ]
     });
     const denoisePass = beginNativeComputePass(encoder, 185, { label: "Refl/Denoise" });
@@ -2168,7 +2427,7 @@ export class HybridReflectionsRuntime {
     denoisePass.dispatchWorkgroupsIndirect(set.args, SSSR_SPARSE_DENOISE_ARGS_OFFSET);
     denoisePass.end();
 
-    if (input.capture?.mode === "reprojected") {
+    if (input.capture && input.capture.texture.format === "r32uint") {
       encoder.copyTextureToTexture(
         { texture: set.radiance[write] },
         { texture: input.capture.texture },
@@ -2176,43 +2435,149 @@ export class HybridReflectionsRuntime {
       );
     }
 
-    // ── Pass Scope 4B (Scope 394): Refl/SpatialPolish (0 B VRAM: reads radiance[write], writes dead set.raw) ──
-    const spatialPolishPipe = this.programs.pipelines.spatialPolish;
+    // ── Pass Scope 4B (Scope 394): True 3-Level Lobe/Hit-Distance A-Trous + Sparse Clearcoat Secondary A-Trous ──
+    const atrous1Pipe = this.programs.pipelines.atrous1;
+    const atrous2Pipe = this.programs.pipelines.atrous2;
+    const atrous3Pipe = this.programs.pipelines.atrous3;
+    const secAtrous1Pipe = this.programs.pipelines.secAtrous1;
+    const secAtrous2Pipe = this.programs.pipelines.secAtrous2;
+    const secAtrous3Pipe = this.programs.pipelines.secAtrous3;
     let outRadiance = set.radiance[write];
-    if (spatialPolishPipe && !captureAmortizationOff("revert.refl-spatial-polish")) {
-      const polishG0 = this.groups.create(this.device, {
-        layout: this.programs.spatialPolishG0Layout,
+    let secPoolBank: 0 | 1 = write;
+    const runAtrous =
+      !pending.revertAtrousClearcoat &&
+      !captureAmortizationOff("revert.refl-spatial-polish") &&
+      atrous1Pipe !== undefined &&
+      atrous2Pipe !== undefined &&
+      atrous3Pipe !== undefined;
+    if (runAtrous) {
+      encoder.clearBuffer(set.l23Args);
+      const atrousG0 = this.groups.create(this.device, {
+        layout: this.programs.atrousG0Layout,
         entries: [
           { binding: 0, resource: { buffer: set.uniform } },
-          { binding: 1, resource: { buffer: set.surfaces[write] } },
-          { binding: 2, resource: { buffer: set.activeTiles } },
-          { binding: 3, resource: { buffer: set.args } },
-          { binding: 4, resource: this.view(set.radiance[write]) },
-          { binding: 5, resource: this.view(set.raw) }
+          { binding: 1, resource: { buffer: set.activeTiles } },
+          { binding: 2, resource: { buffer: set.args } },
+          { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
+          { binding: 4, resource: this.view(input.depth) },
+          { binding: 5, resource: this.view(input.gbufRt1) },
+          { binding: 6, resource: this.view(input.gbufRt2) },
+          { binding: 7, resource: { buffer: input.gbufClosurePool } },
+          { binding: 8, resource: { buffer: set.statistics[write] } }
         ]
       });
+      const atrousG0L23 = this.groups.create(this.device, {
+        layout: this.programs.atrousG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.glossyTiles } },
+          { binding: 2, resource: { buffer: set.args } },
+          { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
+          { binding: 4, resource: this.view(input.depth) },
+          { binding: 5, resource: this.view(input.gbufRt1) },
+          { binding: 6, resource: this.view(input.gbufRt2) },
+          { binding: 7, resource: { buffer: input.gbufClosurePool } },
+          { binding: 8, resource: { buffer: set.statistics[write] } }
+        ]
+      });
+      const atrousL1G1 = this.groups.create(this.device, {
+        layout: this.programs.atrousL1G1Layout,
+        entries: [
+          { binding: 0, resource: this.view(set.radiance[write]) },
+          { binding: 1, resource: this.view(set.radiance[this.readIndex]) },
+          { binding: 2, resource: { buffer: set.rawAndAux } },
+          { binding: 3, resource: { buffer: set.statistics[this.readIndex] } },
+          { binding: 4, resource: { buffer: set.glossyTiles } },
+          { binding: 5, resource: { buffer: set.l23Args } }
+        ]
+      });
+      const atrousL2G1 = this.groups.create(this.device, {
+        layout: this.programs.atrousL2G1Layout,
+        entries: [
+          { binding: 0, resource: this.view(set.radiance[this.readIndex]) },
+          { binding: 1, resource: { buffer: set.statistics[this.readIndex] } },
+          { binding: 2, resource: { buffer: set.rawAndAux } },
+          { binding: 3, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 4, resource: { buffer: set.hitWorkBuf } }
+        ]
+      });
+      const atrousL3G1 = this.groups.create(this.device, {
+        layout: this.programs.atrousL3G1Layout,
+        entries: [
+          { binding: 0, resource: this.view(set.radiance[this.readIndex]) },
+          { binding: 1, resource: { buffer: set.statistics[this.readIndex] } },
+          { binding: 2, resource: { buffer: set.rawAndAux } },
+          { binding: 3, resource: { buffer: set.rayAndMissBuf } },
+          { binding: 4, resource: { buffer: set.hitWorkBuf } }
+        ]
+      });
+
       const polishPass = beginNativeComputePass(encoder, 394, { label: "Refl/SpatialPolish" });
-      polishPass.setPipeline(spatialPolishPipe);
-      polishPass.setBindGroup(0, polishG0);
+      polishPass.setPipeline(atrous1Pipe!);
+      polishPass.setBindGroup(0, atrousG0);
+      polishPass.setBindGroup(1, atrousL1G1);
       polishPass.dispatchWorkgroupsIndirect(set.args, SSSR_SPARSE_DENOISE_ARGS_OFFSET);
+
+      polishPass.setPipeline(atrous2Pipe!);
+      polishPass.setBindGroup(0, atrousG0L23);
+      polishPass.setBindGroup(1, atrousL2G1);
+      polishPass.dispatchWorkgroupsIndirect(set.l23Args, 0);
+
+      polishPass.setPipeline(atrous3Pipe!);
+      polishPass.setBindGroup(0, atrousG0L23);
+      polishPass.setBindGroup(1, atrousL3G1);
+      polishPass.dispatchWorkgroupsIndirect(set.l23Args, 0);
+
+      if (secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
+        const secG0 = this.groups.create(this.device, {
+          layout: this.programs.secAtrousG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.args } },
+            { binding: 2, resource: { buffer: input.currentExposure, size: 4 } },
+            { binding: 3, resource: this.view(input.depth) },
+            { binding: 4, resource: this.view(input.gbufRt1) },
+            { binding: 5, resource: this.view(input.gbufRt2) },
+            { binding: 6, resource: { buffer: set.secondaryBase } },
+            { binding: 7, resource: { buffer: set.hitWorkBuf } }
+          ]
+        });
+        polishPass.setPipeline(secAtrous1Pipe);
+        polishPass.setBindGroup(0, secG0);
+        polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+
+        polishPass.setPipeline(secAtrous2Pipe);
+        polishPass.setBindGroup(0, secG0);
+        polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+
+        polishPass.setPipeline(secAtrous3Pipe);
+        polishPass.setBindGroup(0, secG0);
+        polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+        secPoolBank = this.readIndex;
+      }
       polishPass.end();
-      outRadiance = set.raw;
+      outRadiance = set.radiance[this.readIndex];
     }
 
     pending.outRadiance = outRadiance;
+    pending.secPoolBank = secPoolBank;
     pending.encoded = true;
     return {
       radiance: outRadiance,
       virtualMotion: set.virtualMotion,
       statistics: set.statistics[write],
-      workSurface: set.surfaces[write],
       secondaryBase: set.secondaryBase,
       workWidth: set.capacity.workWidth,
       workHeight: set.capacity.workHeight,
       rate: set.capacity.rate,
+      traceMode: set.capacity.traceMode,
+      secMapBank: write,
+      secPoolBank,
       maxAlpha,
       strength,
       allowCoat: input.allowCoat,
+      revertRoughnessC1: pending.revertRoughnessC1,
+      revertAtrousClearcoat: pending.revertAtrousClearcoat,
       frameTag: pending.frameTag
     };
   }
@@ -2238,9 +2603,6 @@ export class HybridReflectionsRuntime {
     }
     if (pending.set !== this.active) {
       this.retire(this.active, this.lastFence);
-      this.clearSurfacesPending = [false, false];
-    } else {
-      this.clearSurfacesPending[pending.write] = false;
     }
     this.active = pending.set;
     this.active.unsubmittedUploads = false;
@@ -2250,8 +2612,6 @@ export class HybridReflectionsRuntime {
     this.previousViewProjection.set(this.pendingViewProjection);
     this.previousInverseProjection.set(this.pendingInverseProjection);
     this.previousView.set(this.pendingView);
-    this.staticFrames = this.pendingStaticFrames;
-    this.stableMotionFrames = this.pendingStableMotionFrames;
     this.historyKey = pending.historyKey;
     this.submittedPhase = (this.submittedPhase + 1) >>> 0;
     this.lastCommittedTag = pending.frameTag;
@@ -2280,12 +2640,9 @@ export class HybridReflectionsRuntime {
       throw new Error("Hybrid Reflections invalidation requires a frame boundary");
     }
     this.invalid = true;
-    this.clearSurfacesPending = [true, true];
     this.readIndex = 0;
     this.submittedPhase = 0;
     this.lastCommittedTag = 0;
-    this.staticFrames = 0;
-    this.stableMotionFrames = 0;
   }
 
   releaseHistory(): void {
@@ -2296,10 +2653,7 @@ export class HybridReflectionsRuntime {
     this.retire(this.active, this.lastFence);
     this.active = null;
     this.invalid = true;
-    this.clearSurfacesPending = [false, false];
     this.submittedPhase = 0;
-    this.staticFrames = 0;
-    this.stableMotionFrames = 0;
     this.historyKey = "";
     this.groups.clear();
   }
@@ -2339,8 +2693,7 @@ export class HybridReflectionsRuntime {
   get frame(): {
     readonly radiance: GPUTexture;
     readonly virtualMotion: GPUTexture;
-    readonly statistics: GPUTexture;
-    readonly workSurface: GPUBuffer;
+    readonly statistics: GPUBuffer;
     readonly secondaryBase: GPUBuffer;
     readonly depth: GPUTexture;
     readonly counts: GPUBuffer;
@@ -2356,12 +2709,11 @@ export class HybridReflectionsRuntime {
     const { set, write, maxAlpha, strength, input } = pending;
     const radiance = set.radiance[write];
     const resolvedRadiance = pending.outRadiance ?? radiance;
-    const workSurface = set.surfaces[write];
+    const secPoolBank = pending.secPoolBank ?? write;
     return {
       radiance,
       virtualMotion: set.virtualMotion,
       statistics: set.statistics[write],
-      workSurface,
       secondaryBase: set.secondaryBase,
       depth: input.nearestDepth,
       counts: set.counts,
@@ -2375,25 +2727,27 @@ export class HybridReflectionsRuntime {
         radiance: resolvedRadiance,
         virtualMotion: set.virtualMotion,
         statistics: set.statistics[write],
-        workSurface,
         secondaryBase: set.secondaryBase,
         workWidth: set.capacity.workWidth,
         workHeight: set.capacity.workHeight,
         rate: set.capacity.rate,
+        traceMode: set.capacity.traceMode,
+        secMapBank: write,
+        secPoolBank,
         maxAlpha,
         strength,
         allowCoat: input.allowCoat,
+        revertRoughnessC1: pending.revertRoughnessC1,
+        revertAtrousClearcoat: pending.revertAtrousClearcoat,
         frameTag: pending.frameTag
       }
     };
   }
 
-  /** Cold diagnostic access to the latest committed HybridReflections resolved radiance & R9/R4 virtual motion. */
   get lastProducts(): Readonly<{
     radiance: GPUTexture;
-    raw: GPUTexture;
     virtualMotion: GPUTexture;
-    statistics: GPUTexture;
+    statistics: GPUBuffer;
     secondaryBase: GPUBuffer;
     width: number;
     height: number;
@@ -2405,7 +2759,6 @@ export class HybridReflectionsRuntime {
     }
     return {
       radiance: this.active.radiance[this.readIndex]!,
-      raw: this.active.raw,
       virtualMotion: this.active.virtualMotion,
       statistics: this.active.statistics[this.readIndex]!,
       secondaryBase: this.active.secondaryBase,
@@ -2455,8 +2808,9 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummyGiProbeGeom);
       this.releaseResource(this.dummyAuthoredEnv);
       this.releaseResource(this.dummyRt0);
-      this.releaseResource(this.dummyCwbvhGeoMat);
-      this.releaseResource(this.dummyCwbvhShaded);
+      this.releaseResource(this.dummyPrevDepth);
+      this.releaseResource(this.dummyCloudParams);
+      this.releaseResource(this.dummyCloudBsm);
       this.releaseResource(this.dummyLightGridUniform);
       this.releaseResource(this.dummyLightRecords);
       this.releaseResource(this.dummyLightGridData);
@@ -2504,6 +2858,9 @@ export class HybridReflectionsRuntime {
 
 function uniform(binding: number): GPUBindGroupLayoutEntry {
   return { binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } };
+}
+function uniformDynamic(binding: number): GPUBindGroupLayoutEntry {
+  return { binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true } };
 }
 function storage(binding: number, writable: boolean): GPUBindGroupLayoutEntry {
   return {

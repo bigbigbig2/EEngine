@@ -17,7 +17,6 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
-import { SSSR_WORK_SURFACE_BYTES } from "../reflections/SssrAbi.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
   nativeGiDiffuseWgsl,
@@ -2760,9 +2759,8 @@ export class OpaqueDeferredLightingPass {
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
       ...(reflections
         ? [
-            texture(5, "unfilterable-float"),
+            texture(5, "uint"),
             uniform(6),
-            read(11),
             read(OPAQUE_DEFERRED_REFL_SECONDARY_BINDING)
           ]
         : []),
@@ -4093,7 +4091,15 @@ export class OpaqueDeferredLightingPass {
       this.paramsFloats[1] = refl.strength;
       this.paramsFloats[2] = refl.workWidth;
       this.paramsFloats[3] = refl.workHeight;
-      this.paramsUints[0] = ((refl.allowCoat ? 1 : 0) | (((refl.frameTag ?? 0) & 0xfff) << 16)) >>> 0;
+      this.paramsUints[0] =
+        ((refl.allowCoat ? 1 : 0) |
+          ((refl.revertRoughnessC1 ? 1 : 0) << 1) |
+          ((refl.traceMode & 3) << 2) |
+          ((refl.secMapBank & 1) << 4) |
+          ((refl.secPoolBank & 1) << 5) |
+          ((refl.revertAtrousClearcoat ? 1 : 0) << 6) |
+          (((refl.frameTag ?? 0) & 0xfff) << 16)) >>>
+        0;
       this.paramsUints[1] = refl.rate;
       this.paramsUints[2] = refl.workWidth;
       this.paramsUints[3] = refl.workHeight;
@@ -4101,13 +4107,6 @@ export class OpaqueDeferredLightingPass {
       envG0Entries.push(
         { binding: 5, resource: createNativeTextureView(refl.radiance) },
         { binding: 6, resource: { buffer: paramsBuf } },
-        {
-          binding: 11,
-          resource: {
-            buffer: refl.workSurface,
-            size: refl.workWidth * refl.workHeight * SSSR_WORK_SURFACE_BYTES
-          }
-        },
         {
           binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
           resource: { buffer: refl.secondaryBase }

@@ -1518,6 +1518,7 @@ export class NativeSurface {
         frame.generationSource,
         frame.hasDeferredExtended !== false,
         frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true,
+        this.ownedDeferredGbuf?.gbuf ?? null,
         ...Object.values(frame.geometry).flat(),
         ...resourceIdentity(frame.lightingEntries),
         ...frame.routes.flatMap((route) => [

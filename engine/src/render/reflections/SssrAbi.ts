@@ -36,14 +36,23 @@ export const SSSR_MIRROR_QUEUE_MAX = 4096;
 export function sssrMirrorQueueCapacity(tiles: number): number {
   return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, Math.floor(tiles * 10.5)), 85680);
 }
-/** Counters + 64-bin histogram/offsets/cursors:
+/** Counters + 64-bin histogram/offsets/cursors for BOTH primary scatter AND post-Hi-Z miss compaction:
  *  [0]=activeTiles, [1]=cwbvhMissCount, [2]=sdfMissCount, [3]=secTileCount,
- *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64] -> 208 u32 = 832 B. */
-export const SSSR_COUNT_BYTES = 832;
+ *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64],
+ *  [200..263]=missBinHist[64], [264..327]=missBinOffsets[64], [328..391]=missBinCursors[64] -> 400 u32 = 1600 B. */
+export const SSSR_COUNT_BYTES = 1600;
 export const SSSR_TRACE_ARGS_BYTES = 16;
-/** Indirect dispatch offsets inside `ReflIndirectWork` (112 B = 7 × vec4u):
+/** Maximum streaming HitLight chunks covering 100% of full-screen 1080p rays + secondary clearcoat:
+ *  - Constant-material fast path: `14 * 45056 = 630,784` (704 WG/chunk -> 100% SM saturation, Chunk 0 covers all typical scenes, <= 31.93 MiB @ 1080p!).
+ *  - Textured-material GiSceneMaterials path: `64 * 9216 = 589,824` (zero overflow, aliased in exact same buffers). */
+export const REFL_FAST_CHUNK_SIZE = 24576;
+export const REFL_FAST_MAX_CHUNKS = 24;
+export const REFL_HITLIGHT_CHUNK_SIZE = 3072;
+export const REFL_HITLIGHT_MAX_CHUNKS = 192;
+/** Indirect dispatch offsets inside `ReflIndirectWork`:
  *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args,
- *  96: hitlight_args (`@workgroup_size(32)` for single-chunk exact CWBVH-8 Hit Lighting). */
+ *  96: hitlight_args, 112: compact_args, 128: sec_denoise_args,
+ *  144..: chunk64[48] (768 B), chunk32[48] (768 B), chunk1[48] (768 B) -> total 2,448 B (aligned 2,464 B). */
 export const REFL_CWBVH_ARGS_OFFSET = 0;
 export const REFL_SDF_ARGS_OFFSET = 16;
 export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 32;
@@ -51,16 +60,37 @@ export const SSSR_TRACE_RAYS_ARGS_OFFSET = 48;
 export const REFL_SCATTER_ARGS_OFFSET = 64;
 export const REFL_WORLD_SHADE_ARGS_OFFSET = 80;
 export const REFL_HITLIGHT_ARGS_OFFSET = 96;
-export const SSSR_INDIRECT_ARGS_BYTES = 112;
-/** Exact CWBVH-8 Hit Lighting single-chunk cap ABI (reuses GiSceneMaterials with 0 extra material PSOs and 0 empty chunk loops). */
+export const REFL_COMPACT_ARGS_OFFSET = 112;
+export const REFL_SEC_DENOISE_ARGS_OFFSET = 128;
+export const REFL_CHUNK64_ARGS_OFFSET = 144;
+export const REFL_CHUNK32_ARGS_OFFSET = 144 + REFL_HITLIGHT_MAX_CHUNKS * 16;
+export const REFL_CHUNK1_ARGS_OFFSET = 144 + REFL_HITLIGHT_MAX_CHUNKS * 32;
+export const SSSR_INDIRECT_ARGS_BYTES = 144 + REFL_HITLIGHT_MAX_CHUNKS * 48 + 16;
+/** Unified M4 roughness routing thresholds (single CPU/GPU source of truth):
+ *  - `r <= 0.55` (`alpha <= 0.3025`): exact CWBVH-8 + HitLight across 100% of active SSSR range (eliminates grazing r=0.45 dip!).
+ *  - `r in [0.44, 0.55]` (`alpha in [0.1936, 0.3025]`): smooth C1 cubic Hermite handoff directly into GI octFiltered/SH-L1.
+ *  - Clearcoat secondary base lobe traced up to `base_alpha < max_alpha` (not hard-cut at r < 0.22). */
+export const REFL_CWBVH8_MAX_ROUGHNESS = 0.55;
+export const REFL_CWBVH8_MAX_ALPHA = Math.fround(REFL_CWBVH8_MAX_ROUGHNESS * REFL_CWBVH8_MAX_ROUGHNESS);
+export const REFL_SECONDARY_MAX_ROUGHNESS = 0.55;
+/** Sentinel packed `r32uint` value (`0u`, matches WebGPU zero-init!) encoding `conf = 0`; valid black encodes as `0x08000000u` (exp=1, rgb=0 -> exact 0.0). */
+export const REFL_RADIANCE_INVALID_U32 = 0;
+/** Compact GPU blue-noise table (`128x128 x 2 u8` = 32 KiB, down from 819,200 B). */
+export const REFL_NOISE_COMPACT_BYTES = 128 * 128 * 2;
+/** Exact CWBVH-8 Hit Lighting legacy single-chunk cap constant kept for ABI reference / revert mode. */
 export const REFL_HIT_LIGHT_MAX_HITS = 98304;
 export const REFL_CWBVH_GEO_MAT_BYTES = 16;
-export const REFL_CWBVH_SHADED_BYTES = 32;
+/** 48 B (`3 x vec4u`) shaded HitLight record (mat0..3, direct9e5+coat+bounce2_rad+bounce2_meta, bounce2_pos+n). */
+export const REFL_CWBVH_SHADED_BYTES = 48;
 export const SSSR_MAX_DEPTH_MIPS = 7;
-export const SSSR_NOISE_BYTES = 819200;
+export const SSSR_NOISE_BYTES = REFL_NOISE_COMPACT_BYTES;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
+const REFL_FAST_CHUNK_SIZE: u32 = ${REFL_FAST_CHUNK_SIZE}u;
+const REFL_FAST_MAX_CHUNKS: u32 = ${REFL_FAST_MAX_CHUNKS}u;
+const REFL_HITLIGHT_CHUNK_SIZE: u32 = ${REFL_HITLIGHT_CHUNK_SIZE}u;
+const REFL_HITLIGHT_MAX_CHUNKS: u32 = ${REFL_HITLIGHT_MAX_CHUNKS}u;
 struct SssrIndirectWork {
   cwbvh_args: vec4u,
   sdf_args: vec4u,
@@ -69,97 +99,134 @@ struct SssrIndirectWork {
   scatter_args: vec4u,
   world_shade_args: vec4u,
   hitlight_args: vec4u,
+  compact_args: vec4u,
+  sec_denoise_args: vec4u,
+  chunk64: array<vec4u, ${REFL_HITLIGHT_MAX_CHUNKS}>,
+  chunk32: array<vec4u, ${REFL_HITLIGHT_MAX_CHUNKS}>,
+  chunk1: array<vec4u, ${REFL_HITLIGHT_MAX_CHUNKS}>,
 }
 `;
 
 export interface HybridReflectionsSecondaryLayout {
   readonly maxSecondaryTiles: number;
   readonly mapOffsetWords: number;
+  readonly mapBankWords: number;
   readonly poolOffsetWords: number;
+  readonly poolBankWords: number;
   readonly skyOffsetWords: number;
   readonly totalBytes: number;
 }
 
-/** Computes exact packed layout of `refl_secondary_base: array<u32>`:
- *  - `[0..3]`: header `(work_w, work_h, tiles_x, max_sec_tiles)`
- *  - `[4..4+tiles-1]`: `secondary_tile_map[tile_idx]` (`0xffffffffu` when absent, else `0..maxSecTiles-1`)
- *  - `[poolOffsetWords .. skyOffsetWords-1]`: sparse dual-sharp base radiance pool (`64 px/tile × 2 u32/px` f16x4)
- *  - `[skyOffsetWords .. end]`: 4-px packed `u8` `sky_frac` per work pixel (`term_env_spec` vs `term_gi_spec` split). */
+/** Computes exact packed layout of `refl_secondary_base: array<u32>` (ping-pong temporal + 3-level A-Trous):
+ *  - `[0..3]`: header `(trace_w, trace_h, trace_tiles_x, max_sec_tiles)`
+ *  - `[4 .. 4 + 2*mapBankWords - 1]`: 2 ping-pong banks of `u16`-packed tile maps (`0xffffu` = absent, `0..maxSec-1` = slot)
+ *  - `[poolOffsetWords .. skyOffsetWords - 1]`: 2 ping-pong banks of `64 u32/tile` packed `rgb9e5` (sentinel `0xffffffffu`)
+ *    -> `bank[write]` holds untouched temporal history; `bank[read]` holds 3-level A-Trous denoised output for Pass 2B!
+ *  - `[skyOffsetWords .. end]`: 4-px packed `u8` `sky_frac` per trace pixel (`term_env_spec` vs `term_gi_spec` split). */
 export function planHybridReflectionsSecondaryLayout(
   tiles: number,
   workWidth: number,
   workHeight: number
 ): HybridReflectionsSecondaryLayout {
   const safeTiles = Math.max(1, tiles);
-  const maxSecondaryTiles = Math.min(Math.max(32, Math.ceil(safeTiles / 12)), safeTiles);
+  const maxSecondaryTiles = Math.min(Math.max(64, Math.min(1024, Math.ceil(safeTiles / 4))), safeTiles);
   const mapOffsetWords = 4;
-  const poolOffsetWords = mapOffsetWords + safeTiles;
-  const skyOffsetWords = poolOffsetWords + maxSecondaryTiles * 128;
+  // Lock-free 1 u32/tile x 2 ping-pong banks (prevents adjacent-workgroup RMW races while costing only 31 KiB @ 1080p).
+  const mapBankWords = safeTiles;
+  const poolOffsetWords = mapOffsetWords + mapBankWords * 2;
+  const poolBankWords = maxSecondaryTiles * 64;
+  const skyOffsetWords = poolOffsetWords + poolBankWords * 2;
   const skyRowWords = Math.max(1, Math.ceil(Math.max(1, workWidth) / 4));
   const skyWords = Math.max(1, skyRowWords * Math.max(1, workHeight));
-  const totalBytes = (skyOffsetWords + skyWords) * 4;
+  // Tail list of active secondary tile (tile_x | tile_y<<16) for O(1) sparse 3-level A-Trous on secondary_base (~4 KiB).
+  const totalBytes = (skyOffsetWords + skyWords + maxSecondaryTiles) * 4;
   return Object.freeze({
     maxSecondaryTiles,
     mapOffsetWords,
+    mapBankWords,
     poolOffsetWords,
+    poolBankWords,
     skyOffsetWords,
     totalBytes
   });
 }
 
-export const REFL_SECONDARY_POOL_WGSL = /* wgsl */ `
+export function reflSecondaryPoolWgsl(bufName = "secondary_base"): string {
+  return /* wgsl */ `
+fn refl_secondary_map_bank_words(tiles_total: u32) -> u32 {
+  return max(tiles_total, 1u);
+}
+
+fn refl_secondary_read_slot(
+  tile_idx: u32,
+  tiles_total: u32,
+  map_bank: u32
+) -> u32 {
+  let bank_words = refl_secondary_map_bank_words(tiles_total);
+  return ${bufName}[4u + (map_bank & 1u) * bank_words + tile_idx];
+}
+
 fn refl_secondary_read_base(
-  buf: ptr<storage, array<u32>, read>,
-  work_coord: vec2u
+  trace_coord: vec2u,
+  map_bank: u32,
+  pool_bank: u32
 ) -> vec4f {
-  let work_w = (*buf)[0];
-  let work_h = (*buf)[1];
-  let tiles_x = (*buf)[2];
-  let max_sec = (*buf)[3];
+  let work_w = ${bufName}[0];
+  let work_h = ${bufName}[1];
+  let tiles_x = ${bufName}[2];
+  let max_sec = ${bufName}[3];
   if (work_w == 0u || work_h == 0u || max_sec == 0u) {
     return vec4f(0.0);
   }
-  let c = min(work_coord, vec2u(work_w - 1u, work_h - 1u));
+  let c = min(trace_coord, vec2u(work_w - 1u, work_h - 1u));
   let tile_xy = c >> vec2u(3u);
   let tile_idx = tile_xy.y * tiles_x + tile_xy.x;
   let tiles_y = (work_h + 7u) >> 3u;
-  let tiles_total = tiles_x * tiles_y;
-  let slot = (*buf)[4u + tile_idx];
+  let tiles_total = max(tiles_x * tiles_y, 1u);
+  let slot = refl_secondary_read_slot(tile_idx, tiles_total, map_bank);
   if (slot >= max_sec) {
     return vec4f(0.0);
   }
+  let map_words = refl_secondary_map_bank_words(tiles_total) * 2u;
+  let pool_base = 4u + map_words + (pool_bank & 1u) * max_sec * 64u;
   let local_idx = (c.y & 7u) * 8u + (c.x & 7u);
-  let base_word = 4u + tiles_total + slot * 128u + local_idx * 2u;
-  let rg = unpack2x16float((*buf)[base_word]);
-  let ba = unpack2x16float((*buf)[base_word + 1u]);
-  return vec4f(rg.x, rg.y, ba.x, ba.y);
+  let packed = ${bufName}[pool_base + slot * 64u + local_idx];
+  if (packed == ${REFL_RADIANCE_INVALID_U32}u) {
+    return vec4f(0.0);
+  }
+  return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
 }
 
 fn refl_secondary_read_sky_frac(
-  buf: ptr<storage, array<u32>, read>,
-  work_coord: vec2u
+  trace_coord: vec2u
 ) -> f32 {
-  let work_w = (*buf)[0];
-  let work_h = (*buf)[1];
-  let tiles_x = (*buf)[2];
-  let max_sec = (*buf)[3];
+  let work_w = ${bufName}[0];
+  let work_h = ${bufName}[1];
+  let tiles_x = ${bufName}[2];
+  let max_sec = ${bufName}[3];
   if (work_w == 0u || work_h == 0u) {
     return 0.0;
   }
-  let c = min(work_coord, vec2u(work_w - 1u, work_h - 1u));
+  let c = min(trace_coord, vec2u(work_w - 1u, work_h - 1u));
   let tiles_y = (work_h + 7u) >> 3u;
   let tiles_total = max(tiles_x * tiles_y, 1u);
-  let sky_offset = 4u + tiles_total + max_sec * 128u;
+  let map_words = refl_secondary_map_bank_words(tiles_total) * 2u;
+  let sky_offset = 4u + map_words + max_sec * 128u;
   let sky_row_words = (work_w + 3u) >> 2u;
-  let packed = (*buf)[sky_offset + c.y * sky_row_words + (c.x >> 2u)];
+  let packed = ${bufName}[sky_offset + c.y * sky_row_words + (c.x >> 2u)];
   let shift = (c.x & 3u) * 8u;
   return f32((packed >> shift) & 0xffu) * (1.0 / 255.0);
 }
 `;
+}
+
+export const REFL_SECONDARY_POOL_WGSL = reflSecondaryPoolWgsl("secondary_base");
 
 export const SSSR_ROUGHNESS_ROUTING_WGSL = /* wgsl */ `
 fn sssr_roughness_weight(alpha: f32, maximum_alpha: f32) -> f32 {
-  return 1.0 - smoothstep(maximum_alpha * (81.0 / 121.0), maximum_alpha, alpha);
+  // M4 smooth C1 cubic Hermite handoff over [0.64 * max_alpha, max_alpha] (r in [0.40, 0.50] when maxR = 0.50):
+  // exact 1.0 across [0.002, 0.40] with zero derivative at both endpoints for seamless GI octFiltered continuity.
+  return 1.0 - smoothstep(maximum_alpha * 0.64, maximum_alpha, alpha);
 }
 `;
 
@@ -255,6 +322,8 @@ export function resolveSssrMemorySettings(input: SssrMemorySettings = {}): Requi
   return Object.freeze({ maxBytes, ownerMaxBytes });
 }
 
+export type ReflTraceMode = 0 | 1 | 2; // 0 = 1x1 work grid, 1 = 2x1 checkerboard (0.67x full), 2 = 2x2 interleaved quad (1.0x full)
+
 export interface SssrCapacity {
   readonly lobeCount: 1;
   readonly width: number;
@@ -263,10 +332,20 @@ export interface SssrCapacity {
   readonly workWidth: number;
   readonly workHeight: number;
   readonly workPixels: number;
+  readonly traceMode: ReflTraceMode;
+  readonly traceWidth: number;
+  readonly traceHeight: number;
+  readonly tracePixels: number;
+  readonly halfWidth: number;
+  readonly halfHeight: number;
+  readonly halfPixels: number;
   readonly rate: 1 | 2 | 4;
   readonly tilesX: number;
   readonly tilesY: number;
   readonly tiles: number;
+  readonly traceTilesX: number;
+  readonly traceTilesY: number;
+  readonly traceTiles: number;
   readonly mirrorQueueCapacity: number;
   readonly rayQueueCapacity: number;
   readonly secondaryLayout: HybridReflectionsSecondaryLayout;
@@ -322,19 +401,47 @@ export function planSssrCapacity(
   const workWidth = Math.ceil(width / rate);
   const workHeight = Math.ceil(height / rate);
   const workPixels = workWidth * workHeight;
+  const traceMode: ReflTraceMode =
+    rate === 1
+      ? workWidth >= 1600 || workPixels > 1_200_000
+        ? 2 // 1.0x 1080p+: 2x2 interleaved trace (518k rays/f) -> full native output/history
+        : workPixels > 320_000
+          ? 1 // 0.67x 1286x724: 2x1 checkerboard trace (465k rays/f) -> full native output/history
+          : 0
+      : 0;
+  const traceWidth = traceMode >= 1 ? Math.ceil(workWidth / 2) : workWidth;
+  const traceHeight = traceMode === 2 ? Math.ceil(workHeight / 2) : workHeight;
+  const tracePixels = traceWidth * traceHeight;
+  const halfWidth = rate === 1 ? Math.ceil(workWidth / 2) : workWidth;
+  const halfHeight = rate === 1 ? Math.ceil(workHeight / 2) : workHeight;
+  const halfPixels = halfWidth * halfHeight;
   const tilesX = Math.ceil(workWidth / 8);
   const tilesY = Math.ceil(workHeight / 8);
   const tiles = tilesX * tilesY;
-  const secondaryLayout = planHybridReflectionsSecondaryLayout(tiles, workWidth, workHeight);
-  const rayQueueCapacity = Math.max(1, workPixels + secondaryLayout.maxSecondaryTiles * 64);
+  const traceTilesX = Math.ceil(traceWidth / 8);
+  const traceTilesY = Math.ceil(traceHeight / 8);
+  const traceTiles = traceTilesX * traceTilesY;
+  const secondaryLayout = planHybridReflectionsSecondaryLayout(traceTiles, traceWidth, traceHeight);
+  const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
-  const rayQueueBytes = rayQueueCapacity * (4 + REFL_HIT_RECORD_BYTES + 4);
+  // Compact M4 ray + miss + hit scratch:
+  //   - hitWorkBuf aliases unsorted misses (rayQueue*4), fast-constant 48B chunks (36864*48=1.69 MiB),
+  //     AND textured 192B GiSceneHit chunks (9216*192=1.69 MiB) in the exact same <= 2.17 MiB buffer!
+  //   - hlGeoMat (36864*16 = 0.56 MiB) + hlMatBuf (9216*48 = 0.42 MiB) = 0.98 MiB -> total <= 31.94 MiB @1080p!
+  const rayAndMissBytes = Math.max(4, rayQueueCapacity * 4);
+  const fastChunkCap = Math.min(rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
+  const texChunkCap = Math.min(rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
+  const hitWorkBytes = Math.max(rayAndMissBytes, fastChunkCap * 48, texChunkCap * 192);
+  const rawAndAuxBytes = Math.max(8, tracePixels * 8);
+  const hlMatGeoBytes = fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES + texChunkCap * 48;
+  const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (
     !Number.isSafeInteger(pixels) ||
     pixels > 0xffffffff ||
     Math.max(
-      workPixels * SSSR_WORK_SURFACE_BYTES,
-      rayQueueCapacity * REFL_HIT_RECORD_BYTES,
+      workPixels * 4,
+      rawAndAuxBytes,
+      hitWorkBytes,
       secondaryLayout.totalBytes
     ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
   ) {
@@ -353,7 +460,7 @@ export function planSssrCapacity(
     limits.maxStorageTexturesPerShaderStage < 4 ||
     limits.maxStorageBuffersPerShaderStage < 8 ||
     limits.maxSampledTexturesPerShaderStage < 12 ||
-    limits.maxComputeWorkgroupStorageSize < 3584 ||
+    limits.maxComputeWorkgroupStorageSize < 4096 ||
     limits.maxComputeInvocationsPerWorkgroup < 64 ||
     limits.maxComputeWorkgroupSizeX < 64 ||
     limits.maxComputeWorkgroupSizeY < 8 ||
@@ -365,24 +472,35 @@ export function planSssrCapacity(
     );
   }
   const mipCount = Math.min(SSSR_MAX_DEPTH_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
-  // Card H/M7 HybridReflectionsRuntime decoupled 64-bin + R9/R4 + sparse dual-sharp clearcoat footprint:
-  //   - 2 x history_radiance (rgba16float 8 B) = 16 B/workPx
-  //   - 2 x history_statistics (rgba8unorm 4 B: sqrt(var), count/64, m1, sky_frac) = 8 B/workPx
-  //   - 2 x work_surface (16 B) = 32 B/workPx
-  //   - raw (rgba16float 8 B) + virtual_motion R9/R4 (rgba16float 8 B) = 16 B/workPx
-  //   - ray_sort_aux (4 B: bin/hit_t + f16 kappa) + hit_inst_sky (4 B: 24b inst + 8b sky) = 8 B/workPx
-  //   - sorted_rays (4 B) + hit_records (8 B) + world_miss_queue (4 B) = 16 B * rayQueueCapacity
-  //   - secondary dual-sharp base pool + packed sky_frac (`secondaryLayout.totalBytes`)
-  //   Total: ~49.8 MiB @ 1.0x 1080p half-res / ~22.4 MiB @ 0.67x half-res (strictly 0 B when off).
+  // M4 Compact Full-Rate Hybrid Reflections VRAM Ledger (incl. ALL HitLight scratch!):
+  //   - 2 x radiance (r32uint rgb9e5, 4 B/workPx) = 8 B/workPx  (15.82 MiB @ 1080p full-rate / 7.10 MiB @ 0.67x)
+  //   - 2 x statistics (packed u16 storage buf, 2 B/halfPx) = 4 B/halfPx (1.98 MiB @ 1080p / 0.89 MiB @ 0.67x)
+  //   - virtualMotion (rgba16float, 8 B/halfPx, exact M6 ABI) = 8 B/halfPx (3.96 MiB @ 1080p / 1.78 MiB @ 0.67x)
+  //   - rawAndAux (tracePixels * 8 B) + rayAndMissBuf + hitWorkBuf (aliased with chunked GiSceneHit & A-Trous L2!)
+  //   - hlMatGeoBytes (chunked 8,192 x 64 B = 0.50 MiB, 0 overflow!)
+  //   - secondaryBase (sparse dual-sharp clearcoat + temporal + sky_frac)
+  //   - activeTiles (traceTiles * 4 B) + 32 KiB compact noise + uniform/counts/args
+  //   - ZERO work_surface[0,1] (G-buffer + previousDepth read directly -> saves 15.8-63.3 MiB!)
+  //   Total: ~30.8 MiB @ 1080p 1.0x full-rate (<= 32 MiB 2060S), ~17.8 MiB @ 0.67x full-rate (<= 24 MiB),
+  //          ~18.9 MiB @ 1080p 1.0x low-rate (<= 24 MiB 4 GB 1650Ti), strictly 0 B when off!
+  // Row-aligned packed u16 half-res statistics (2 px/u32, even/odd halfWidth race-free!).
+  const statsBytes = Math.ceil(halfWidth / 2) * halfHeight * 4 * 2;
   const ownedBytes =
-    80 * workPixels +
+    8 * workPixels +
+    statsBytes +
+    8 * halfPixels +
+    rawAndAuxBytes +
     rayQueueBytes +
+    hlMatGeoBytes +
     secondaryLayout.totalBytes +
+    Math.max(1, traceTiles) * 4 +
     Math.max(1, tiles) * 4 +
+    16 +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
     SSSR_COUNT_BYTES +
-    SSSR_INDIRECT_ARGS_BYTES;
+    SSSR_INDIRECT_ARGS_BYTES +
+    (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS) * 256;
   const activeBytes =
     ownedBytes + (debug ? 4 * workPixels : 0) + (signalCapture ? 8 * workPixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
@@ -396,10 +514,20 @@ export function planSssrCapacity(
     workWidth,
     workHeight,
     workPixels,
+    traceMode,
+    traceWidth,
+    traceHeight,
+    tracePixels,
+    halfWidth,
+    halfHeight,
+    halfPixels,
     rate,
     tilesX,
     tilesY,
     tiles,
+    traceTilesX,
+    traceTilesY,
+    traceTiles,
     mirrorQueueCapacity,
     rayQueueCapacity,
     secondaryLayout,

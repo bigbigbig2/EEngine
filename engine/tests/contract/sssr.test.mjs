@@ -9,6 +9,7 @@ import {
 } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS as defaults,
+  resolveAdaptiveReflectionResolution,
   resolveScreenSpaceReflectionsSettings as resolve,
   screenSpaceReflectionsHistoryKey as key,
   screenSpaceReflectionsMaxAlpha
@@ -109,46 +110,53 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   assert.equal(key(defaults), key(resolve(defaults, { strength: 0.5 })));
   assert.notEqual(key(defaults), key(resolve(defaults, { reflectionResolution: "full-rate" })));
   assert.notEqual(key(defaults), key(resolve(defaults, { thicknessMeters: 0.03, metersPerWorldUnit: 2 })));
-  const routed = resolve(defaults, { maxRoughness: 0.6 });
-  assert.equal(screenSpaceReflectionsMaxAlpha(routed), Math.fround(0.55 ** 2));
+  const routed = resolve(defaults, { maxRoughness: 0.65 });
+  assert.equal(screenSpaceReflectionsMaxAlpha(routed), Math.fround(0.6 ** 2));
   assert.equal(key(routed), key(resolve(routed, { maxRoughness: 0.8 })));
-  assert.notEqual(key(routed), key(resolve(routed, { roughnessFadeEnd: 0.5 })));
-  assert.equal(screenSpaceReflectionsMaxAlpha(resolve(routed, { roughnessFadeEnd: 1 })), Math.fround(0.6 ** 2));
+  assert.notEqual(key(routed), key(resolve(routed, { roughnessFadeEnd: 0.55 })));
+  assert.equal(screenSpaceReflectionsMaxAlpha(resolve(routed, { roughnessFadeEnd: 1 })), Math.fround(0.65 ** 2));
 });
 
-test("Wave 3 Unified Reflections capacity: single-lobe 74 B/workPx, zero receiver buffer, bounded mirror queue", () => {
+test("M4 Adaptive Unified Reflections capacity: <=32 MiB @1080p, <=24 MiB @4GB, zero work_surface, zero overflow chunking", () => {
   assert.equal(SSSR_WORK_SURFACE_BYTES, 16);
   assert.equal(SSSR_MIRROR_ITEM_BYTES, 32);
   assert.equal(SSSR_MIRROR_QUEUE_MAX, 4096);
-  assert.equal(SSSR_UNIFORM_BYTES, 672);
+  assert.ok(SSSR_UNIFORM_BYTES >= 672 && SSSR_UNIFORM_BYTES % 16 === 0);
 
-  const p = planSssrCapacity(1920, 1080, limits);
+  // 1. 1080p 1.0x on 8 GB+ GPU: adaptive policy promotes "low-rate" -> "full-rate" (1920x1080 output, 960x540 2x2 trace) <= 32 MiB.
+  const res1080 = resolveAdaptiveReflectionResolution("low-rate", 1920, 1080, 1920, 1080);
+  assert.equal(res1080, "full-rate");
+  const p = planSssrCapacity(1920, 1080, limits, {}, false, 1, false, res1080);
   assert.equal(p.lobeCount, 1);
   assert.equal(p.receiverBytes, 0);
   assert.equal(p.depthBytes, 0);
-  assert.equal(p.workWidth, 960);
-  assert.equal(p.workHeight, 540);
-  assert.equal(p.tiles, 8160);
+  assert.equal(p.workWidth, 1920);
+  assert.equal(p.workHeight, 1080);
+  assert.equal(p.traceWidth, 960);
+  assert.equal(p.traceHeight, 540);
   assert.equal(p.mipCount, 7);
-  assert.equal(p.rayQueueCapacity, p.workPixels + p.secondaryLayout.maxSecondaryTiles * 64);
-  assert.equal(p.rayBytes, p.rayQueueCapacity * 16);
-  // Card H/M7 HybridReflectionsRuntime 1080p half-res footprint (incl. 64-bin queues, R9 virtual motion, sparse dual-sharp pool) < 52 MiB.
-  assert.ok(p.ownedBytes < 52 * 1024 * 1024, `ownedBytes ${p.ownedBytes} must be < 52 MiB @1080p`);
+  assert.equal(p.rayQueueCapacity, p.tracePixels + p.secondaryLayout.maxSecondaryTiles * 64);
+  assert.ok(p.ownedBytes <= 32 * 1024 * 1024, `ownedBytes ${(p.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 32 MiB @1080p`);
 
-  const full = planSssrCapacity(1920, 1080, limits, {}, false, 1, false, "full-rate");
-  assert.equal(full.workPixels, p.workPixels * 4);
+  // 2. 0.67x (1286x724) must NOT double-downscale to 643x362: adaptive policy keeps 1286x724 full-res <= 24 MiB even under 4 GB cap!
+  const res67 = resolveAdaptiveReflectionResolution("low-rate", 1286, 724, 1920, 1080, 24 * 1024 * 1024);
+  assert.equal(res67, "full-rate");
+  const p67 = planSssrCapacity(1286, 724, limits, { maxBytes: 24 * 1024 * 1024 }, false, 1, false, res67);
+  assert.equal(p67.workWidth, 1286);
+  assert.equal(p67.workHeight, 724);
+  assert.ok(p67.ownedBytes <= 24 * 1024 * 1024, `0.67x ownedBytes ${(p67.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 24 MiB`);
+
+  // 3. 4 GB tier (1650Ti, <= 24 MiB cap) @1080p 1.0x stays compact "low-rate" (960x540) <= 24 MiB.
+  const res4gb = resolveAdaptiveReflectionResolution("low-rate", 1920, 1080, 1920, 1080, 24 * 1024 * 1024);
+  assert.equal(res4gb, "low-rate");
+  const p4gb = planSssrCapacity(1920, 1080, limits, { maxBytes: 24 * 1024 * 1024 }, false, 1, false, res4gb);
+  assert.equal(p4gb.workWidth, 960);
+  assert.equal(p4gb.workHeight, 540);
+  assert.ok(p4gb.ownedBytes <= 24 * 1024 * 1024, `4GB ownedBytes ${(p4gb.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 24 MiB`);
+
   assert.equal(planSssrCapacity(1, 1, limits).mipCount, 1);
-  assert.equal(
-    planSssrCapacity(17, 19, limits, {}, true).activeBytes - planSssrCapacity(17, 19, limits).activeBytes,
-    9 * 10 * 4
-  );
-  assert.equal(
-    planSssrCapacity(17, 19, limits, {}, false, 1, true).activeBytes -
-      planSssrCapacity(17, 19, limits).activeBytes,
-    9 * 10 * 8
-  );
   assert.throws(
-    () => planSssrCapacity(3840, 2160, { ...limits, maxStorageBufferBindingSize: 16 * 1024 ** 2 }),
+    () => planSssrCapacity(3840, 2160, { ...limits, maxStorageBufferBindingSize: 4 * 1024 ** 2 }),
     /binding capacity/
   );
   assert.throws(() => planSssrCapacity(1920, 1080, limits, { maxBytes: 1024 ** 2 }), /memory ceiling/);

@@ -1808,13 +1808,38 @@ export class GpuNativeMaterialScene {
       const baseG = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8));
       const baseB = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8));
       const metallicVal = Math.max(0, Math.min(1, Number.isFinite(matObj.metallic_factor) ? matObj.metallic_factor : 0));
-      const roughnessVal = Math.max(0.02, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
+      const rawRoughnessVal = Math.max(0.002, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
+      const coatFactorVal = Math.max(0, Math.min(1, Number.isFinite(matObj.clearcoat_factor) ? matObj.clearcoat_factor : 0));
+      const coatRoughnessVal = Math.max(
+        0.002,
+        Math.min(1, Number.isFinite(matObj.clearcoat_roughness_factor) ? matObj.clearcoat_roughness_factor : 0.08)
+      );
       const iorVal = Math.max(1.0, Number.isFinite(matObj.ior_factor) ? matObj.ior_factor : 1.5);
-      const dielecF0Scalar = ((iorVal - 1) / (iorVal + 1)) ** 2 * Math.max(0, Math.min(1, Number.isFinite(matObj.specular_factor) ? matObj.specular_factor : 1));
+      // OpenPBR coat-modified base IOR & specular roughness broadening (matches lighting_brdf.ts & gi_hit_material.ts).
+      const etaS = iorVal + (iorVal / 1.5 - iorVal) * coatFactorVal;
+      const specFacVal = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_factor) ? matObj.specular_factor : 1));
+      const dielecF0Scalar = ((etaS - 1) / (etaS + 1)) ** 2 * specFacVal;
+      const rb2 = rawRoughnessVal * rawRoughnessVal;
+      const rc2 = coatRoughnessVal * coatRoughnessVal;
+      const roughnessVal =
+        coatFactorVal > 0
+          ? Math.max(0.002, Math.min(1, Math.pow(rb2 * rb2 + 2 * coatFactorVal * rc2 * rc2, 0.25)))
+          : rawRoughnessVal;
       const specColR = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.r) ? matObj.specular_color_factor.r : 1));
       const specColG = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.g) ? matObj.specular_color_factor.g : 1));
       const specColB = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.b) ? matObj.specular_color_factor.b : 1));
       const oneMinusM = 1 - metallicVal;
+      const exactConstant =
+        matObj.appearance_definition === undefined &&
+        this.materialSources[index]!.graph.samples.length === 0 &&
+        source.program.virtualTextures !== true &&
+        !this.materialProfiles[index]!.transparent &&
+        !this.materialProfiles[index]!.masked &&
+        !this.materialProfiles[index]!.unlit &&
+        !(matObj.transmission_factor > 0) &&
+        !(matObj.fuzz_weight > 0) &&
+        !(matObj.thin_film_weight > 0) &&
+        !(matObj.anisotropy_strength > 0);
       const surfaceSummary = Object.freeze({
         albedo: [baseR * oneMinusM, baseG * oneMinusM, baseB * oneMinusM] as const,
         emissive: [
@@ -1828,7 +1853,10 @@ export class GpuNativeMaterialScene {
           Math.min(1, dielecF0Scalar * specColB * oneMinusM + baseB * metallicVal)
         ] as const,
         roughness: roughnessVal,
-        metallic: metallicVal
+        metallic: metallicVal,
+        coatFactor: coatFactorVal,
+        coatRoughness: coatRoughnessVal,
+        exactConstant
       });
       if (this.materialProfiles[index]!.transparent) {
         const mat = matObj;

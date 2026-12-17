@@ -279,6 +279,9 @@ export class GiSceneLease {
       });
       return;
     }
+    if (frameIndex < 2) {
+      return;
+    }
     void Promise.all(
       pending.sets.map(async ({ set }, index) => {
         if (pending.cuts[index] !== undefined || pending.abandoned) {

@@ -35,12 +35,46 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
     enabled: false,
     strength: 1,
     reflectionResolution: "low-rate",
-    maxRoughness: Math.sqrt(0.2),
-    roughnessFadeEnd: 0.55,
+    maxRoughness: 0.55,
+    roughnessFadeEnd: 0.6,
     thicknessMeters: 0.015,
     metersPerWorldUnit: 1,
     temporalStability: 0.7
   });
+
+/**
+ * M4 adaptive reflection resolution policy:
+ *  - Eliminates nested 0.5x downscale whenever `renderScale < 1.0` (`internal < output`), preventing
+ *    `0.67x -> 643x362 (0.33x)` reflection aliasing/flicker while staying <= 18 MiB VRAM.
+ *  - At native `1.0x` (`internal == output`), promotes default `"low-rate"` to `"full-rate"` (native output &
+ *    history resolution fed by 2x2 interleaved tracing, <= 31.5 MiB VRAM) when the memory ceiling allows >= 32 MiB,
+ *    and stays compact `"low-rate"` (<= 19.5 MiB) on 4 GB GPUs (<= 24 MiB ceiling).
+ *  - When `revertFullRate` (`revert.m4-full-rate-res`) is true, preserves legacy nested `requested` resolution.
+ */
+export function resolveAdaptiveReflectionResolution(
+  requested: ScreenSpaceReflectionResolution,
+  internalWidth: number,
+  internalHeight: number,
+  outputWidth: number,
+  outputHeight: number,
+  memoryMaxBytes?: number,
+  revertFullRate = false
+): ScreenSpaceReflectionResolution {
+  if (revertFullRate || requested === "quarter-rate") {
+    return requested;
+  }
+  const subNative = internalWidth < outputWidth || internalHeight < outputHeight;
+  if (subNative) {
+    return "full-rate";
+  }
+  if (requested === "low-rate") {
+    const budget = memoryMaxBytes ?? 384 * 1024 * 1024;
+    if (budget >= 32 * 1024 * 1024) {
+      return "full-rate";
+    }
+  }
+  return requested;
+}
 
 const MIN_NORMAL_F32 = 2 ** -126;
 

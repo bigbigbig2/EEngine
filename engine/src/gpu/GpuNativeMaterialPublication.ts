@@ -57,6 +57,9 @@ export interface NativeMaterialPublicationSource {
     readonly f0?: readonly [number, number, number];
     readonly roughness?: number;
     readonly metallic?: number;
+    readonly coatFactor?: number;
+    readonly coatRoughness?: number;
+    readonly exactConstant?: boolean;
   }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
@@ -213,6 +216,9 @@ export class GpuNativeMaterialPublication {
   /** Card H2 Pillar 4 / SW-OMM: per-material-slot `GiCwbvh8ShadowOptics` (32 B/slot) when transparent or OMM casters exist, else null (0 B). */
   readonly shadowOpticsBuffer: GPUBuffer | null;
   readonly hasTransparentShadowOptics: boolean;
+  /** True iff every opaque material in this publication is an untextured constant OpenPBR material
+   *  whose `shadowOpticsBuffer.surfaceMeta` is bit-exact to `GiSceneMaterials` (0 B extra VRAM). */
+  readonly allOpaqueConstantMaterials: boolean;
   /** Card H2 SW-OMM: packed `u32` N=3 opacity micromap payload words for `GiSceneQuery` CWBVH-8 (null / 0 B when absent). */
   readonly ommWordsBuffer: GPUBuffer | null;
   readonly hasOmmWords: boolean;
@@ -827,6 +833,9 @@ export class GpuNativeMaterialPublication {
 
       const hasTransparentOptics = sources.some((s) => s.shadowOptics !== undefined);
       this.hasTransparentShadowOptics = hasTransparentOptics;
+      const opaqueSources = sources.filter((s) => s.forward === undefined && s.shadowOptics === undefined);
+      this.allOpaqueConstantMaterials =
+        opaqueSources.length > 0 && opaqueSources.every((s) => s.surfaceSummary?.exactConstant === true);
       const hasSurfaceSummary = sources.some((s) => s.surfaceSummary !== undefined);
       if (hasTransparentOptics || this.hasOmmWords || hasSurfaceSummary) {
         const opticsBytes = Math.max(48, directoryCount * 48);
@@ -908,8 +917,10 @@ export class GpuNativeMaterialPublication {
             const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
             const rSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.roughness ?? 0.88)));
             const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
+            const coatF = Math.max(0, Math.min(1, surf.coatFactor ?? 0));
+            const coatRSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.coatRoughness ?? 0.08)));
             optU32[base + 10] = packUnorm8x4(f0r, f0g, f0b, rSqrt);
-            optU32[base + 11] = packUnorm8x4(met, 0, 0, 0);
+            optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.exactConstant ? 1 : 0);
           }
         }
         this.shadowOpticsBuffer.unmap();

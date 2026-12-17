@@ -397,20 +397,26 @@ describe("P1 Reflection Hit Lighting L0 Mathematical & Bit-Layout Verification",
     assert.equal(resolve.includes("ggx_half_angle = 0.5 * chosen_r * chosen_r"), true);
     assert.equal(directEval.includes("let shadowOrigin = hit_world + geom_n * shadowBias;"), true);
     assert.equal(directEval.includes("coatFresnel"), true);
+    assert.equal(directEval.includes("cloud_solar_world("), true);
     assert.equal(directEval.includes("(frame.work.w & 32u)"), true);
     assert.equal(directEval.includes("(frame.work.w & 64u)"), true);
-    assert.equal(directShadow.includes("vec4u(deferred_pack_rgb9e5(totalDirect), w1.w, 0u, 0u)"), true);
+    assert.equal(directShadow.includes("deferred_pack_rgb9e5(totalDirect)"), true);
     assert.equal(shadeWorld.includes("(frame.work.w & 16u)"), true);
     assert.equal(shadeWorld.includes("(frame.work.w & 128u)"), true);
-    assert.equal(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, true, !is_dyn)"), true);
-    assert.equal(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("qRing = allowRing && lod <= 2u;"), true);
+    assert.equal(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), true);
+    assert.equal(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("), true);
 
     for (const id of [
       "revert.p1-refl-hit-light",
       "revert.p1-hl-emissive",
       "revert.p1-hl-sun",
       "revert.p1-hl-local",
-      "revert.p1-hl-indirect"
+      "revert.p1-hl-indirect",
+      "revert.m4-full-rate-res",
+      "revert.m4-roughness-c1",
+      "revert.m4-64bin-compact",
+      "revert.m4-shadeworld-hitlight",
+      "revert.m4-atrous-clearcoat"
     ]) {
       assert.equal(CAPTURE_OVERRIDE_IDS.includes(id), true, `Missing CaptureOverrideId: ${id}`);
     }

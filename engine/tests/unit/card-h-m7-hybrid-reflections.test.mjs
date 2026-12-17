@@ -10,6 +10,7 @@ import {
   reflClassifyBinHistWgsl,
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
+  reflCwbvhMirrorBounceWgsl,
   reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
   reflPrepareWorldArgsWgsl,
@@ -77,8 +78,10 @@ test("Card H/M7: 64-Bin ray key partitions sharp (0..31) vs mid-rough (32..63), 
     const dir = [Math.sin(theta) * Math.cos(phi), Math.sin(theta) * Math.sin(phi), Math.cos(theta)];
     const binSharpNear = computeRefl64BinKeyCpu(dir, 3.0, 0.01);
     const binSharpFar = computeRefl64BinKeyCpu(dir, 14.0, 0.01);
-    const binRoughNear = computeRefl64BinKeyCpu(dir, 3.0, 0.12);
+    const binCwbvhGlossy = computeRefl64BinKeyCpu(dir, 3.0, 0.25); // r=0.50 <= 0.55 stays in CWBVH-8 sharp bucket
+    const binRoughNear = computeRefl64BinKeyCpu(dir, 3.0, 0.32); // r=0.566 > 0.55 routes to rough bucket
     assert.ok(binSharpNear >= 0 && binSharpNear < 16, `expected sharp-near in 0..15, got ${binSharpNear}`);
+    assert.ok(binCwbvhGlossy >= 0 && binCwbvhGlossy < 16, `expected r=0.35 in CWBVH-8 sharp-near 0..15, got ${binCwbvhGlossy}`);
     assert.ok(binSharpFar >= 16 && binSharpFar < 32, `expected sharp-far in 16..31, got ${binSharpFar}`);
     assert.ok(binRoughNear >= 32 && binRoughNear < 48, `expected rough-near in 32..47, got ${binRoughNear}`);
     assert.equal(binSharpNear & 15, binSharpFar & 15, "octant sector must be invariant to depth");
@@ -220,7 +223,7 @@ test("Card H/M7: Dual-lobe clearcoat separation detector & Pass 2B coat-blur hac
 test("Card H/M7: Secondary pool layout alignment handles odd workWidth (643x362 @ 0.67x) & WGSL structural gates", () => {
   const odd = planHybridReflectionsSecondaryLayout(Math.ceil(643 / 8) * Math.ceil(362 / 8), 643, 362);
   const expectedRowWords = Math.ceil(643 / 4);
-  assert.equal(odd.totalBytes, (odd.skyOffsetWords + expectedRowWords * 362) * 4);
+  assert.equal(odd.totalBytes, (odd.skyOffsetWords + expectedRowWords * 362 + odd.maxSecondaryTiles) * 4);
 
   // Structural verification of decoupled pipeline
   assert.ok(reflClassifyBinHistWgsl().includes("wg_bin_hist: array<atomic<u32>, 64>"));
@@ -278,24 +281,23 @@ test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clea
   }
   assert.equal(totalScattered, 32, "zero ghost rays scattered from previous frame f16 store_dist");
   assert.deepEqual([...scatterHist], [...hist], "Histogram and BinScatter counts must match 1:1 across all 64 bins");
-  assert.ok(classify.includes("refl_denoise_aux[work_idx] = vec2u(0u, 0u);"));
+  assert.ok(classify.includes("raw_and_aux[trace_idx] = vec2u(REFL_RADIANCE_INVALID, 0u);"));
 
   // P0-1b: Full 8x8 tile transition from active (0x7fffffffu or 0..max_sec-1) to inactive (0xffffffffu) clears virtual_motion_clear once.
   assert.ok(classify.includes("var<workgroup> wg_clear_vmotion: u32;"));
   assert.ok(classify.includes("var sec_slot = 0x7fffffffu;"));
-  assert.ok(classify.includes("let was_active = prev_slot != 0xffffffffu;"));
+  assert.ok(classify.includes("prev_slot != 0xffffffffu"));
 
-  // P0-1c: Workgroup-synchronized wg_sec_slot + single canonical secondary ray direction across all 5 stages (0 re-sampling).
+  // P0-1c: Workgroup-synchronized wg_sec_slot + single canonical secondary ray direction across all stages (0 re-sampling).
   assert.ok(classify.includes("var<workgroup> wg_sec_slot: u32;"));
-  assert.ok(classify.includes("secondary_base[base_word] = pack2x16snorm(deferred_oct_encode(base_wd));"));
+  assert.ok(classify.includes("secondary_base[sw] = pack2x16snorm(clamp(deferred_oct_encode(base_wd), vec2f(-1.0), vec2f(1.0)));"));
   for (const [name, src] of [
     ["TraceHiz", traceHiz],
     ["TraceWorldCwbvh8", traceCwbvh],
     ["TraceWorldSdf", traceSdf],
-    ["ShadeScreen", shadeScreen],
     ["ShadeWorld", shadeWorld]
   ]) {
-    assert.ok(src.includes("refl_secondary_pool_word("), `${name} must read unified canonical secondary ray direction`);
+    assert.ok(src.includes("refl_secondary_pool_word_bank("), `${name} must read unified canonical secondary ray direction`);
     assert.ok(!src.includes("refl_secondary_jitter_2d"), `${name} must not re-sample a divergent secondary ray jitter`);
   }
 
@@ -304,38 +306,41 @@ test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clea
 
   // P0-1e: Zero fake 0.12 / 0.35 ambient light in dynamic reflections, OMM alpha check in closest-hit, and proven sky escape only.
   assert.ok(!shadeWorld.includes("vec3f(0.12)"), "0.12 fake dark-room ambient must be deleted");
-  assert.ok(!shadeWorld.includes("* 0.35"), "0.35 unoccluded environment bypass must be deleted");
-  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, true, !is_dyn)"), "dynamic non-emissive hits must query visibility-aware readonly SHaRC indirect radiance");
+  assert.ok(!shadeWorld.includes("amb.diffuse * 0.35") && !shadeWorld.includes("env * 0.35"), "0.35 unoccluded environment bypass must be deleted");
+  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), "M4 slim ShadeWorld must query bounded <=9-probe SHaRC indirect radiance");
   assert.ok(traceHiz.includes("!has_cwbvh8 && !has_sdf"), "projective sky shortcut must never bypass 3D world tracers");
   assert.ok(traceCwbvh.includes("} else if (hit.escaped) {"), "CWBVH-8 must only emit REFL_HIT_SKY on proven non-truncated TLAS escape");
   assert.ok(cwbvhInline.includes("shi_omm_eval_n3("), "rfr_trace_closest_hit must evaluate OMM coverage on AlphaTested instances");
 });
 
-test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed direct, readonly E_ind), energy-weighted TSR w_dom & unclamped GI emissive", () => {
+test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed direct, fast <=9-probe E_ind), energy-weighted TSR w_dom & unclamped GI emissive", () => {
   const traceCwbvh = reflTraceWorldCwbvh8Wgsl();
   const resolveAttrs = reflCwbvhResolveAttrsWgsl(1);
   const directEval = reflCwbvhDirectEvalWgsl();
   const directShadow = reflCwbvhDirectShadowWgsl(false);
   const directShadowTrans = reflCwbvhDirectShadowWgsl(true);
+  const mirrorBounce = reflCwbvhMirrorBounceWgsl();
   const shadeWorld = reflShadeWorldWgsl(true, false, true);
   const scOwner = giSurfaceCacheOwnerWgsl(false, false);
 
-  // 1. CWBVH-8 closest-hit stack depth increased to 12 (3.50 KiB LDS < 4 KiB) + exact geo hit export.
+  // 1. CWBVH-8 closest-hit stack depth increased to 12 (3.50 KiB LDS < 4 KiB) + chunked exact geo hit export.
   assert.ok(traceCwbvh.includes("array<u32, 768>"), "TraceCwbvh8 must use 12-deep LDS stack (64*12 = 768 u32 = 3.0 KiB + 0.5 KiB ctx)");
-  assert.ok(traceCwbvh.includes("refl_cwbvh_geo[miss_idx] = vec4u("), "TraceCwbvh8 must export compact 16 B exact geometry hit");
+  assert.ok(traceCwbvh.includes("refl_cwbvh_geo[local_i] = vec4u("), "TraceCwbvh8 must export compact 16 B exact geometry hit per L2 chunk");
   assert.ok(traceCwbvh.includes("result.dirBase = leaf.directoryBase;"));
   assert.ok(traceCwbvh.includes("result.localPrim = triOrigWord & 127u;"));
 
-  // 2. Single-chunk fused Exact Hit Lighting pipeline kernels & ShadeWorld exact fast path.
+  // 2. Multi-chunk fused Exact Hit Lighting pipeline kernels & ShadeWorld exact fast path.
   assert.ok(resolveAttrs.includes("frame_vertex_uv_v5("), "ResolveAttrs must decode exact V5 UVs");
   assert.ok(resolveAttrs.includes("gi_hit_footprint("), "ResolveAttrs must compute reflection cone UV footprint");
   assert.ok(directEval.includes("deferred_pack_rgb9e5(max(mat_in.emission.rgb"), "Fused DirectEval must pack unclamped HDR emission");
   assert.ok(directEval.includes("refl_hl_eval_brdf_radiance("), "DirectEval must compute exact diffuse+GGX direct BRDF");
   assert.ok(directEval.includes("refl_hl_eval_local_light("), "DirectEval must run unbiased RIS over GiLightGrid");
-  assert.ok(directShadow.includes("sh_trace_shadow_ray("), "DirectShadow must trace CWBVH-8 sun and local shadow rays");
+  assert.ok(directEval.includes("cloud_solar_world("), "M4 DirectEval must attenuate sun irradiance by cloud_solar_world");
+  assert.ok(directShadow.includes("sh_trace_shadow_ray("), "DirectShadow must trace lean CWBVH-8 sun and local shadow rays");
+  assert.ok(mirrorBounce.includes("rfr_trace_ray("), "MirrorBounce must trace dedicated multi-hop CWBVH-8 mirror rays");
   assert.ok(directShadowTrans.includes("GI_CWBVH8_MASK_TRANSPARENT_TINT") || directShadowTrans.includes("| 4u"));
-  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_readonly(hit_world, e_normal, true, !is_dyn)"), "ShadeWorld exact path must use plane-checked C1 quartic SHaRC indirect radiance across all HitLight hits");
-  assert.ok(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_readonly("));
+  assert.ok(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), "M4 slim ShadeWorld must use bounded <=9-probe SHaRC indirect radiance");
+  assert.ok(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("));
 
   // Analytical White-Furnace identity check for ShadeWorld exact indirect term:
   // For uniform incoming radiance D = L0 and baseColor = 1.0 (albedo = 1 - m, f0 = mix(f0Diel, 1.0, m)):
