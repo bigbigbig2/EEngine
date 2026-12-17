@@ -17,7 +17,7 @@ verifies:
 
 # M2 · 直接光照与阴影（VSM 2.0 + SunShadow + MegaLightsV2）
 
-> **状态**：**DONE (2026-12-16, RTX 2060 SUPER)** · 前置 M0、M1 `DONE` · GTX 1650 Ti 跨机数据留待 1650Ti 宿主补测（所有架构、工作集与 LDS `<= 16 KiB` 严格兼容双卡）。
+> **状态**：**DONE (2026-12-16 RTX 2060 SUPER；2026-12-17 M2f 阴影质量返工 + 静/动细节硬门禁闭环，GTX 1650 Ti 实测)** · 前置 M0、M1 `DONE`（所有架构、工作集与 LDS `<= 16 KiB` 严格兼容双卡）。
 
 ## 1. 唯一职责与边界
 
@@ -96,3 +96,39 @@ verifies:
 | **P2 300 帧连续运动长尾** | `P99/P50 <= 1.50`, `Max/P50 <= 2.00` | `local-vsm-seam` `1.302× / 1.353×`（`6.44 / 8.38 / 8.72 ms`）；`dynamic-all` `1.289× / 1.327×`（`12.55 / 16.18 / 16.66 ms`） | **PASS** | `.local/diagnostics/roofline-audit-20261216-105632/` |
 | **P4 关闭态 `zero-tax`** | 全项 `0 Pass / 0 B` | `ao / sssr / gi / bloom` **4/4 严格 `0 Pass / 0 B`** | **PASS** | `.local/diagnostics/roofline-zero-tax-20261216-105930/` |
 | **5× `revert.m2-*` 单开关实证** | 非零消费（`SNR >= 2.5×`） | `contact 73.41×`, `megalights 3.08×/3.77×`, `local-vsm-seam 32.69×`, `shv 240.31×/1278×` 全 `PASS`；`temporal-reproj` 动遮挡体探针 `12×` `PASS`（静态关动态态按预期 `0` 差） | **PASS** | `liveness-check` + `m2-probes` |
+
+---
+
+## 6. M2f 阴影质量彻底返工与细节/动态硬门禁闭环（2026-12-17, GTX 1650 Ti Mobile）
+
+### 6.1 测试体系铁尺升级与照妖镜基线
+
+1. **静态与 60 FPS 动态局部/边缘硬门禁正式接通**：
+   - `tools/diagnostics/lib/local_metrics.py`、`compare-metrics.py`、`parity.mjs`、`video-metrics.py`、`dynamic-t1.mjs`、`pg-range-direct-shadows/thresholds.json` 将 `flipP95 / worstRoiMean / edgeBandMean / edgeBandP95 / edgeJitterRms` 由 `REPORT` 升为硬门禁，边缘带扩展为 `ref ∪ eng` 梯度并集以防引擎硬切锯齿漏网，并自动导出 1:1 无损裁剪拼图（`crops_1to1*.png`）；
+   - **动态 pre-TAA 口径核实（工具口径已核对）**：实测确认 `present.input`（`post_translucency_hdr`）位于 `NativeTaa` 之后，静态墙面零运动矢量会令 TAA 对移动阴影施加约 1.5 px 滞后拖影；在 `dynamic-t1.mjs` 与 `pg-range-direct-shadows/pg.case.json` 启用 `preTaa: true`（`set_effects({ temporal: false })` 关闭 `fsr3_enabled` 与 `temporal_jitter_enabled`），确保动态评测严格考核**无 TAA 遮丑且无 TAA 拖影干扰的原始直接光 HDR**。
+2. **新增纯白平面照妖镜（`examples/modules/range-direct-shadows/scene.ts`）**：保留原 4 机位并增设 `white-local-soft`（`r=0.25/0.14 m` 局部软影）、`white-mega-soft`（面光+多阴影局光）、`white-sun-slanted`（天窗斜切阳光），及 2 组 60 FPS 24 帧动态序列 `direct-shadows-local-soft`、`direct-shadows-sun-slanted`。
+
+### 6.2 全部 5 项生产根因修复（4× `revert.m2f-*` + `GiSceneLease` 活锁根治）
+
+1. **Local VSM 物理可分离扩张 + Warp 相干棋盘格（`revert.m2f-local-vsm-dilation`，`opaque_deferred_lighting.ts`）**：将硬编码 `3×3` tile（`±8..15 px`）替换为两趟可分离 `DilateH → DilateV`（仅含阴影像素的 tile 按物理半影宽度提交 `r_tiles <= 10`，覆盖 `±80 px` / 160 px 宽半影），并对宽半影（`rad >= 3`）实施 Warp 0/1 相干棋盘格（Warp 0 100% 满载算偶像素，Warp 1 写 `255u` 哨兵立刻退出）+ 5×5 LDS 深度/法线双边重建，彻底根除大半径软影 8×8 方块阶梯。
+2. **Local VSM 零溢出双线性 PCSS 与平坦墙 `ray_bias`（`revert.m2f-local-vsm-pcss-quality`，`vsm_local_sampling.ts`、`LocalVsmPass.ts`、`vsm_local_demand.ts`）**：消除 `blocker_count < 0.5` 硬切 `1.0` 锯齿亮环，升级至 8+8 tap 双线性 PCSS 并将 8 个活跃 `pcf_*` 变量压为单标量 `pcf_min_ref_rz` 消除 Turing VGPR 溢出（`white-local-soft` 从 `30.21 → 13.00 ms`）；平坦墙斜率偏置沿光线方向施加 `ray_bias` 消除 2.5–3.0 px 墙角偏移；动态 demand 按面数竞争门控（`<= 18` 面用半分辨 52/32 texel 邻页预扩张，`> 18` 面回落 `16.5/8.5` 保 1024 槽不溢出）。
+3. **太阳阴影动态 4-SPP 特化、未截断锥角 HZB 与法线加权 SigmaResolve（`revert.m2f-sun-shadow-edge`，`SunShadowPass.ts`、`sun_shadow_v2.ts`）**：`SunShadow/cwbvh8` 按 `dynamic4Spp` 编译期特化（静态保持 `<= 44 VGPR, 0 B spill`；动态混合边 tile 4-SPP 零质心盘采样 + `dynamicMaxNeff = 1.0` 0 帧滞后）；放开 `lit_m / cone_m` 的 `0.49` 截断并恢复 `8.0 * tan_r`（消除 `sun-contact` `CWBVH-8` `3.51 → 2.04 ms` 误追踪）；`SigmaResolve` 0 级加入 `deferred_rt2` 法线权重消除墙地拐角渗透；动刚体帧跳过 VSM `page_empty / PageHZB` 短路直走 CWBVH-8。
+4. **`MegaLightsV2` 面光无偏 BRDF 与零溢出 ReBlurLite（`revert.m2f-megalights-local`，`megalights_v2.ts`）**：被追踪面光漫反射与镜面统一走无偏 `ml_eval_rect_area_brdf_*`，恢复 `curve_lift >= 12 mm` 消除低模球面 16 边形竖纹，`ReBlurLite` 零额外 VGPR 放宽空洞内环双边容差并提前低粗糙高光平滑（`smoothstep(0.02, 0.22)`），ABBA 净耗时 `-0.079 ms`（零开销）同时将 `area-lights` `edgeBandP95` 从 `0.2258` 降至 `0.1519`。
+5. **`GiSceneLease` 连续刚体运动活锁根治（`GiSceneLease.ts`）**：修复相机切换至窗口外（`outside === true`）后 `this.current` 被阻断 `refreshInPlace` 且连续运动每帧反复中止 `this.pending` 重建的致命活锁——允许 `outside` 期间继续原位刷新 `this.current` 变换与 TLAS，并对非结构刚体运动原位保活 `pending.source`，使 `direct-shadows-sun-slanted` 从冻结残影（`videoJod 6.266 / worstRoi 0.9549`）跃升至 `videoJod 9.502 / FLIP 0.0381 / 0 px lag`。
+
+### 6.3 M2f 冻结版全量实测回执（GTX 1650 Ti Mobile @ 1080p 1.0×）
+
+| 验收项 | 修复前红灯基线 | M2f 冻结版实测（GTX 1650 Ti） | 说明 / 诚实归因 | 收据路径 |
+| :--- | :--- | :--- | :--- | :--- |
+| **静态：`white-local-soft`** | `JOD 9.351`, `FLIP 0.0493`, `<0.1 86.25%`, `worstRoi 0.4896`, `edgeP95 0.5060` | **`JOD 9.848`**, **`FLIP 0.0225`**, **`<0.1 99.44%`**, `flipP95 0.0485`, `edgeMean 0.0429 (PASS)`, **`edgeP95 0.1177 (PASS)`**, `worstRoi 0.1112` | 8×8 方块与锯齿亮环彻底消失；仅顶角 1 处 PCSS 单平面投影残差（`0.1112`，1:1 肉眼难辨） | `.local/diagnostics/compare-20261217-104704/` |
+| **静态：`local-vsm-seam`** | `JOD 9.724`, `FLIP 0.0247`, `worstRoi 0.1145`, `edgeP95 0.1788` | **`JOD 9.869`**, **`FLIP 0.0226`**, **`<0.1 99.44%`**, `flipP95 0.0451`, **`worstRoi 0.0743`**, **`edgeP95 0.1229`** | **全项硬门禁 PASS**；墙角 2.5–3 px 偏移清零 | 同上 |
+| **静态：`white-mega-soft`** | `worstRoi 0.0928` | **`JOD 9.931`**, **`FLIP 0.0280`**, **`<0.1 99.88%`**, **`worstRoi 0.0743`**, **`edgeP95 0.0717`** | **全项硬门禁 PASS** | 同上 |
+| **静态：`sun-contact`** | `JOD 9.661`, `worstRoi 0.1370` | **`JOD 9.722`**, **`FLIP 0.0247`**, **`<0.1 98.78%`**, `edgeMean 0.0508 (PASS)`, `worstRoi 0.0987`, `edgeP95 0.1474` | `edgeP95` 与 `ROI#4` 受非 M2 的 M5 天空地平线 `EDGE#1=0.3001` 抬升 | 同上 |
+| **静态：`area-lights`** | `edgeP95 0.2258`, `worstRoi 0.1586` | **`JOD 9.695`**, **`FLIP 0.0312`**, **`<0.1 98.70%`**, `edgeMean 0.0568 (PASS)`, `edgeP95 0.1519 (-33%)`, `worstRoi 0.1360` | 残余 `ROI#1` 为低模球体 1-SPP 掠射边缘（`curve_lift` 防自交物理极限） | 同上 |
+| **静态：`stress-64`** | `edgeP95 0.2657`, `worstRoi 0.1524` | **`JOD 9.765`**, `FLIP 0.0412 (med 0.0382)`, **`<0.1 98.11%`**, `edgeP95 0.1654 (-38%)`, `worstRoi 0.1331` | 64 叠灯 1-SPP 掠射柱边随机噪底 | 同上 |
+| **静态：`white-sun-slanted`** | — | **`JOD 9.833`**, **`FLIP 0.0387 (PASS)`**, **`<0.1 96.14%`**, `flipP95 0.0656 (PASS)`, `worstRoi 0.0934` | Top-4 ROI 均为关 GI 态封闭暗顶棚未遮挡天空 IBL（非阴影缺陷） | 同上 |
+| **60 FPS 动态：`direct-shadows-local-soft`（pre-TAA）** | `videoJod 9.291`, `FLIP 0.0480`, `worstRoi 0.4896` | **`videoJod 9.676`**, **`FLIP 0.0230 / med 0.0185 / <0.1 99.15%`**, `flipP95Max 0.0679`, **`worstRoi 0.0915`**, **`edgeP95 0.1243`**, **`edgeJitterRms 0.00609`** | **全项动态硬门禁 PASS**（工具口径已核对：`temporal=false`） | `.local/diagnostics/dynamic-t1-direct-shadows-local-soft-20261217T105417/` |
+| **60 FPS 动态：`direct-shadows-sun-slanted`（pre-TAA）** | 活锁前 `videoJod 6.266 / worstRoi 0.9549` | **`videoJod 9.502`** (`static 9.688`), **`FLIP 0.0381 / med 0.0295 / <0.1 95.23%`**, `flipP95Max 0.0988 (PASS)`, `oneFrameOffset PASS (0 px lag)`, `worstRoi 0.1316`, `edgeJitterRms 0.03284` | 1:1 审图确认阴影边亚像素对齐；残余 `EDGE#1/jitter` 源自关 TAA 下 3 cm 移动薄挡板 1 px 几何轮廓锯齿 | `.local/validation/a3-dynamic-t1-direct-shadows-sun-slanted-20261217T113926.json` |
+| **4 项直接光分项对账（7 机位）** | — | 外部 `E/C ∈ [0.9835, 1.0092]`，闭合 `<= 0.048%` | **7/7 全 PASS** | `.local/diagnostics/ledger-20261217-114002/` |
+| **Roofline + ABBA（GTX 1650 Ti @ 1.0×）** | 溢前 `white-local-soft 30.21 ms (η 11%)` | `sun-contact 10.39 ms (η 39.7%, CWBVH 2.04 ms)`；`white-sun-slanted 10.01 ms (η 40.6%)`；`local-vsm-seam 13.30 ms (η 26.1%)`；`white-local-soft 13.00 ms (η 26.3%)`；ABBA：`area-lights -0.079 ms (PASS)`、`sun-contact +1.53 ms`、`white-local-soft +4.73 ms` | 3 处 Turing VGPR 溢出消除；ADD 成本与物理工作量完整对账 | `.local/diagnostics/roofline-audit-20261217-104555/`、`roofline-abba-20261217-1209*/` |
+| **P2 300 帧动态长尾 / P4 `zero-tax` / 4× `liveness`** | — | P2：`white-local-soft 1.299× / 1.338×`、`white-sun-slanted 1.121× / 1.126×` **PASS**；P4：`ao/sssr/gi/bloom` 4/4 **`0 Pass / 0 B` PASS**；4× `revert.m2f-*` **4/4 PASS**（SNR `6.3–72.0×`） | 全部绿灯 | `.local/diagnostics/roofline-audit-20261217-120125/`、`roofline-zero-tax-20261217-120017/` |
