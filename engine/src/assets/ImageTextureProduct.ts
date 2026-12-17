@@ -26,7 +26,7 @@ export interface ImageTextureItem {
   readonly y: number;
   readonly width: number;
   readonly height: number;
-  readonly kind: "image" | "exact" | "bc-page" | "ntc-guided-bc";
+  readonly kind: "image" | "exact" | "bc-page" | "ntc-guided-bc" | "oprc-procedural-bc";
   readonly codec: "avif" | "png" | "raw" | "zstd";
   readonly bytes: number;
   readonly decodedBytes: number;
@@ -305,6 +305,29 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
         if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
           throw new Error("Raw MicroNTC guided-BC page byte count mismatch");
         }
+      } else if (item.kind === "oprc-procedural-bc") {
+        if (
+          !["raw", "zstd"].includes(item.codec) ||
+          item.width !== 144 ||
+          item.height !== 144 ||
+          item.mip > tailFirst ||
+          item.decodedBytes < 48 ||
+          item.decodedBytes > IMAGE_TEXTURE_LIMITS.imageBytes
+        ) {
+          throw new Error("Virtual OPRC procedural-BC item encoded/decoded domain mismatch");
+        }
+        if (item.mip < tailFirst) {
+          checkedImageInteger(item.x, 0, width - 1);
+          checkedImageInteger(item.y, 0, height - 1);
+          if (item.x % 128 || item.y % 128) {
+            throw new Error("Virtual OPRC procedural-BC page must align to the 128-texel spatial grid");
+          }
+        } else if (item.x !== 0 || item.y !== 0) {
+          throw new Error("Virtual OPRC procedural-BC tail page origin must be zero");
+        }
+        if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
+          throw new Error("Raw OPRC procedural-BC page byte count mismatch");
+        }
       } else {
         if (
           item.kind !== "image" ||
@@ -404,7 +427,12 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
         }
       }
       const cellStride =
-        plane.target === "r8" || planeItemKind === "bc-page" || planeItemKind === "ntc-guided-bc" ? 128 : 512;
+        plane.target === "r8" ||
+        planeItemKind === "bc-page" ||
+        planeItemKind === "ntc-guided-bc" ||
+        planeItemKind === "oprc-procedural-bc"
+          ? 128
+          : 512;
       for (let mip = 0; mip < directory.mipCount; mip++) {
         const items = domains.get(`${planeIndex}/${mip}`) ?? [];
         if (mip > tailFirst) {
@@ -482,7 +510,7 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
 const OEIM_MAGIC = 0x4d49454f;
 const OEIM_HEADER_BYTES = 16;
 const OEIM_ITEM_BYTES = 52;
-const KIND_NAMES = ["image", "exact", "bc-page", "ntc-guided-bc"] as const;
+const KIND_NAMES = ["image", "exact", "bc-page", "ntc-guided-bc", "oprc-procedural-bc"] as const;
 const CODEC_NAMES = ["avif", "png", "raw", "zstd"] as const;
 
 function hexToBytes32(hex: string): Uint8Array {

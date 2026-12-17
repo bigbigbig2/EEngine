@@ -766,4 +766,5 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 392, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/ShadeWorld", domain: "gpu", role: "production" },
   { id: 393, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/HitLight", domain: "gpu", role: "production" },
   { id: 394, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/SpatialPolish", domain: "gpu", role: "production" },
+  { id: 395, owner: "ImageTextureTranscoder", name: "ImageTranscoder/FusedOprcProceduralBc7Bc5CS", domain: "gpu", role: "production" },
 ];

@@ -16,6 +16,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { bistroLocalModel } from "./lib/bistro-local-model";
+import { bistroOprcAssets } from "./integrated/bistro-oprc-extreme/assets-plugin";
 import { dungeonLocalModel } from "./integrated/dungeon-warkarma-texture-compression/local-model";
 import { skyAtmosphereAssets } from "./modules/sky-atmosphere/assets-plugin";
 
@@ -44,7 +45,7 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture", "virtual-texture-terrain"]), skyAtmosphereAssets(examplesRoot), zorahAssets(), proceduralFrontierAssets(examplesRoot), emeraldSquareAssets(examplesRoot), simreadyWarehouseAssets(examplesRoot), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture", "virtual-texture-terrain"]), skyAtmosphereAssets(examplesRoot), zorahAssets(), proceduralFrontierAssets(examplesRoot), emeraldSquareAssets(examplesRoot), simreadyWarehouseAssets(examplesRoot), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), bistroOprcAssets(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
     // EENGINE_DEV_HTTPS=1 or `npm run dev:h2`: TLS + HTTP/2 (see lib/dev-https.mjs).

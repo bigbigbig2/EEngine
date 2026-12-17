@@ -748,9 +748,10 @@ export class CookedAssetPreparation {
         snapshot.items[id]!.kind !== "image" &&
         snapshot.items[id]!.kind !== "exact" &&
         snapshot.items[id]!.kind !== "bc-page" &&
-        snapshot.items[id]!.kind !== "ntc-guided-bc"
+        snapshot.items[id]!.kind !== "ntc-guided-bc" &&
+        snapshot.items[id]!.kind !== "oprc-procedural-bc"
       ) {
-        throw new Error("Independent page delivery requires immutable image, exact, bc-page, or ntc-guided-bc pages");
+        throw new Error("Independent page delivery requires immutable image, exact, bc-page, ntc-guided-bc, or oprc-procedural-bc pages");
       }
     }
     // Cache identities belong to source registrations, not just identical recipes.

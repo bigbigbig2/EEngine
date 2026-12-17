@@ -1,5 +1,11 @@
 export { loadModel } from "./loaders/loadModel.js";
 export type { LoadModelOptions } from "./loaders/loadModel.js";
+export { loadOprcScene } from "./loaders/loadOprcScene.js";
+export type {
+  LoadOprcSceneOptions,
+  OprcLoadedScene,
+  OprcSceneFraming
+} from "./loaders/loadOprcScene.js";
 export { ModelAsset } from "./assets/ModelAsset.js";
 export { createProceduralModel, proceduralModelKey } from "./assets/geometry-product/ProceduralModel.js";
 export {

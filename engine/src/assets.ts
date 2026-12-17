@@ -101,6 +101,22 @@ export type {
 } from "./loaders/gltf/streaming/GlbSceneCatalog.js";
 export { load_usd } from "./loaders/load_usd.js";
 export { loadProductModel } from "./loaders/loadProductModel.js";
+export { loadOprcScene } from "./loaders/loadOprcScene.js";
+export type {
+  LoadOprcSceneOptions,
+  OprcLoadedScene,
+  OprcSceneFraming
+} from "./loaders/loadOprcScene.js";
+export { parseOprcContainer } from "./assets/oprc/OprcContainer.js";
+export type { OprcParsedContainer } from "./assets/oprc/OprcContainer.js";
+export { decompressOprcZstd } from "./assets/oprc/OprcZstd.js";
+export { buildOprcDirectVgProduct } from "./assets/oprc/OprcDirectVgProducer.js";
+export type { OprcDirectVgBuildResult } from "./assets/oprc/OprcDirectVgProducer.js";
+export { buildOprcSceneMaterials } from "./assets/oprc/OprcMaterialCodec.js";
+export type {
+  OprcBuiltMaterialsResult,
+  OprcMaterialBatchOptions
+} from "./assets/oprc/OprcMaterialCodec.js";
 export { loadAssetRelease, AssetReleaseScene } from "./loaders/loadAssetRelease.js";
 export type {
   AssetReleaseCellEntry,

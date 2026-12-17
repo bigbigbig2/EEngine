@@ -19,9 +19,18 @@ import {
   GPU_IMAGE_RESTORE_WGSL,
   MICRO_NTC_MLP_BYTES,
   MICRO_NTC_PARAMS_BYTES,
-  fusedMicroNtcGuidedBcWgsl
+  OPRC_PROCEDURAL_CALL_UNIFORM_BYTES,
+  OPRC_PROCEDURAL_CALL_UNIFORM_STRIDE,
+  OPRC_PROCEDURAL_MAX_BATCH_TILES,
+  OPRC_PROCEDURAL_RING_INPUT_BYTES,
+  OPRC_PROCEDURAL_RING_MAX_CALLS,
+  OPRC_PROCEDURAL_RING_OUTPUT_BYTES,
+  OPRC_PROCEDURAL_RING_PARAMS_BYTES,
+  fusedMicroNtcGuidedBcWgsl,
+  fusedOprcProceduralBcWgsl
 } from "../shaders/gpu_bc_encoder/index.js";
 import type { MicroNtcTilePayload } from "../assets/codec/MicroNtcGuidedBc.js";
+import type { OprcProceduralTilePayload } from "../assets/oprc/OprcProceduralBc.js";
 
 import { PreparedComputePipeline, PreparedRenderPipeline } from "./PreparedPipeline.js";
 
@@ -68,6 +77,36 @@ export interface MicroNtcTileEncodeRequest {
   readonly destPlane1: ImageEncodeDestination;
   /** Physical atlas destination for Plane 2 (BC7 Linear ORM). */
   readonly destPlane2: ImageEncodeDestination;
+}
+
+export interface OprcProceduralTileEncodeRequest {
+  readonly payload: OprcProceduralTilePayload;
+  readonly destPlane0: ImageEncodeDestination;
+  readonly destPlane1: ImageEncodeDestination;
+  readonly destPlane2: ImageEncodeDestination;
+}
+
+interface OprcProceduralRingSlot {
+  readonly bindGroup: GPUBindGroup;
+  readonly paramsBuffer: GPUBuffer;
+  readonly inputBuffer: GPUBuffer;
+  readonly outputBuffer: GPUBuffer;
+  activeCommand: ImageRecordCommand | null;
+  callCursor: number;
+  inWordCursor: number;
+  outVec4Cursor: number;
+  destroyed: boolean;
+}
+
+interface OprcProceduralRingState {
+  readonly pipeline: PreparedComputePipeline;
+  readonly layout: GPUBindGroupLayout;
+  readonly slots: readonly [OprcProceduralRingSlot, OprcProceduralRingSlot];
+  readonly callParamsScratch: Uint32Array;
+  readonly callParamsI32: Int32Array;
+  readonly callParamsF32: Float32Array;
+  readonly inputScratch: Uint32Array;
+  prepared: boolean;
 }
 
 /** Card G.6b: Bounded <= 2 MiB reusable ring buffer for single-kernel FusedMicroNtcGuidedBc7Bc5CS. */
@@ -188,6 +227,8 @@ export class ImageTextureTranscoder {
   #encodeDispatches = 0;
   #needsDrain = 0;
   #microNtcRing: MicroNtcRingState | null = null;
+  #oprcRing: OprcProceduralRingState | null = null;
+  #oprcDispatches = 0;
   #microNtcDispatches = 0;
 
   private constructor(
@@ -1382,7 +1423,8 @@ export class ImageTextureTranscoder {
       microNtcRingBytes: this.#microNtcRing ? MICRO_NTC_RING_TOTAL_BYTES : 0,
       microNtcDispatches: this.#microNtcDispatches,
       microNtcUseF16: this.#microNtcRing?.useF16 ?? false,
-      microNtcUseSubgroups: this.#microNtcRing?.useSubgroups ?? false
+      microNtcUseSubgroups: this.#microNtcRing?.useSubgroups ?? false,
+      oprcDispatches: this.#oprcDispatches
     };
   }
 
@@ -1815,6 +1857,397 @@ export class ImageTextureTranscoder {
       this.#microNtcRing.outputBuffer.destroy();
       this.#microNtcRing = null;
     }
+    if (this.#oprcRing !== null) {
+      let allDestroyed = true;
+      for (const s of this.#oprcRing.slots) {
+        if (!s.destroyed && s.activeCommand === null) {
+          s.paramsBuffer.destroy();
+          s.inputBuffer.destroy();
+          s.outputBuffer.destroy();
+          s.destroyed = true;
+        }
+        if (!s.destroyed) allDestroyed = false;
+      }
+      if (allDestroyed) {
+        this.#oprcRing = null;
+      }
+    }
+  }
+
+  async prepareOprcProceduralBc(): Promise<void> {
+    if (this.#disposed) {
+      throw new Error("Image transcoder is disposed/device lost");
+    }
+    const ring = this.#ensureOprcProceduralRing();
+    await ring.pipeline.prepare();
+    if (this.#disposed) {
+      throw new Error("OPRC procedural pipeline preparation outlived its device/owner");
+    }
+    ring.prepared = true;
+  }
+
+  #ensureOprcProceduralRing(): OprcProceduralRingState {
+    if (this.#oprcRing !== null) {
+      return this.#oprcRing;
+    }
+    const layout = this.#device.createBindGroupLayout({
+      label: "FusedOprcProceduralBc7Bc5CS layout",
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: true,
+            minBindingSize: OPRC_PROCEDURAL_CALL_UNIFORM_BYTES
+          }
+        },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const pipelineLayout = this.#device.createPipelineLayout({
+      label: "FusedOprcProceduralBc7Bc5CS pipeline layout",
+      bindGroupLayouts: [layout]
+    });
+    const module = this.#device.createShaderModule({
+      label: "FusedOprcProceduralBc7Bc5CS",
+      code: fusedOprcProceduralBcWgsl()
+    });
+    const pipeline = new PreparedComputePipeline(this.#device, {
+      label: "FusedOprcProceduralBc7Bc5CS",
+      layout: pipelineLayout,
+      compute: {
+        module,
+        entryPoint: "FusedOprcProceduralBc7Bc5CS"
+      }
+    });
+    const makeSlot = (idx: number): OprcProceduralRingSlot => {
+      const paramsBuffer = this.#device.createBuffer({
+        label: `ImageTranscoder/OPRC params ring[${idx}] (24 KiB)`,
+        size: OPRC_PROCEDURAL_RING_PARAMS_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      const inputBuffer = this.#device.createBuffer({
+        label: `ImageTranscoder/OPRC procedural input ring[${idx}] (768 KiB)`,
+        size: OPRC_PROCEDURAL_RING_INPUT_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      const outputBuffer = this.#device.createBuffer({
+        label: `ImageTranscoder/OPRC BC7+BC5+BC7 output ring[${idx}] (2.625 MiB)`,
+        size: OPRC_PROCEDURAL_RING_OUTPUT_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      });
+      const bindGroup = this.#device.createBindGroup({
+        label: `FusedOprcProceduralBc7Bc5CS dynamic bindGroup[${idx}]`,
+        layout,
+        entries: [
+          {
+            binding: 0,
+            resource: {
+              buffer: paramsBuffer,
+              offset: 0,
+              size: OPRC_PROCEDURAL_CALL_UNIFORM_BYTES
+            }
+          },
+          { binding: 1, resource: { buffer: inputBuffer } },
+          { binding: 2, resource: { buffer: outputBuffer } }
+        ]
+      });
+      return {
+        bindGroup,
+        paramsBuffer,
+        inputBuffer,
+        outputBuffer,
+        activeCommand: null,
+        callCursor: 0,
+        inWordCursor: 0,
+        outVec4Cursor: 0,
+        destroyed: false
+      };
+    };
+    const callBuf = new ArrayBuffer(OPRC_PROCEDURAL_CALL_UNIFORM_BYTES);
+    this.#oprcRing = {
+      pipeline,
+      layout,
+      slots: [makeSlot(0), makeSlot(1)],
+      callParamsScratch: new Uint32Array(callBuf),
+      callParamsI32: new Int32Array(callBuf),
+      callParamsF32: new Float32Array(callBuf),
+      inputScratch: new Uint32Array(OPRC_PROCEDURAL_RING_INPUT_BYTES / 4),
+      prepared: false
+    };
+    return this.#oprcRing;
+  }
+
+  /**
+   * Single-kernel fused synthesis + BC7/BC5/BC7 transcode of 1..8 3-plane `oprc-procedural-bc`
+   * tiles (`<= 24` physical pages per dispatch; up to 32 dispatches = 96+ pages coalesced per
+   * GPUCommandEncoder submission) with `0 B` intermediate RGBA8 textures.
+   */
+  recordOprcProceduralBc(
+    command: ImageRecordCommand,
+    requests: readonly OprcProceduralTileEncodeRequest[]
+  ): "recorded" | "needs-drain" {
+    if (this.#disposed) {
+      throw new Error("Image transcoder is disposed/device lost");
+    }
+    if (requests.length === 0) {
+      return "recorded";
+    }
+    const ring = this.#ensureOprcProceduralRing();
+    if (!ring.prepared) {
+      this.#needsDrain++;
+      return "needs-drain";
+    }
+    if (requests.length > OPRC_PROCEDURAL_MAX_BATCH_TILES) {
+      throw new RangeError(`OPRC procedural batch exceeds slot capacity (${OPRC_PROCEDURAL_MAX_BATCH_TILES})`);
+    }
+    // Double-buffered ring slots match WebGPU's 2-frame in-flight cadence so Frame N+1 does not stall
+    // waiting for Frame N's `onSubmittedWorkDone()` fence.
+    const slot =
+      ring.slots.find((s) => !s.destroyed && s.activeCommand === command) ??
+      ring.slots.find((s) => !s.destroyed && s.activeCommand === null);
+    if (!slot) {
+      this.#needsDrain++;
+      return "needs-drain";
+    }
+    if (slot.callCursor >= OPRC_PROCEDURAL_RING_MAX_CALLS) {
+      this.#needsDrain++;
+      return "needs-drain";
+    }
+
+    const startInWords = slot.inWordCursor;
+    const startOutVec4 = slot.outVec4Cursor;
+    let inCursor = startInWords;
+    let outCursor = startOutVec4;
+
+    const plan: Array<{
+      readonly req: OprcProceduralTileEncodeRequest;
+      readonly slot: number;
+      readonly blocksX: number;
+      readonly blocksY: number;
+      readonly rowStrideBytes: number;
+      readonly rowStrideVec4: number;
+      readonly baseOff: number;
+      readonly splatOff: number;
+      readonly sdfOff: number;
+      readonly p0Vec4: number;
+      readonly p1Vec4: number;
+      readonly p2Vec4: number;
+    }> = [];
+
+    for (let s = 0; s < requests.length; s++) {
+      const req = requests[s]!;
+      const p = req.payload;
+      const blocksX = Math.ceil(p.width / 4);
+      const blocksY = Math.ceil(p.height / 4);
+      const copyW = blocksX * 4;
+      const copyH = blocksY * 4;
+      for (const [dest, kind] of [
+        [req.destPlane0, "bc7"],
+        [req.destPlane1, "bc5"],
+        [req.destPlane2, "bc7"]
+      ] as const) {
+        const fmt = dest.texture.format;
+        const okFmt =
+          kind === "bc5"
+            ? fmt === "bc5-rg-unorm" || fmt === "bc5-rg-snorm"
+            : fmt === "bc7-rgba-unorm" || fmt === "bc7-rgba-unorm-srgb";
+        if (!okFmt) {
+          throw new Error(`OPRC destination format mismatch: expected ${kind}, got ${fmt}`);
+        }
+        const mipW = Math.max(1, dest.texture.width >>> dest.mip);
+        const mipH = Math.max(1, dest.texture.height >>> dest.mip);
+        if (
+          dest.x < 0 ||
+          dest.y < 0 ||
+          (dest.x & 3) !== 0 ||
+          (dest.y & 3) !== 0 ||
+          dest.layer < 0 ||
+          dest.layer >= dest.texture.depthOrArrayLayers ||
+          dest.mip < 0 ||
+          dest.mip >= dest.texture.mipLevelCount ||
+          dest.x + copyW > mipW ||
+          dest.y + copyH > mipH
+        ) {
+          throw new RangeError("OPRC destination region exceeds physical atlas texture bounds");
+        }
+      }
+
+      const rowStrideBytes = Math.ceil((blocksX * 16) / 256) * 256;
+      const rowStrideVec4 = rowStrideBytes / 16;
+      const planeVec4 = rowStrideVec4 * blocksY;
+      const needWords =
+        p.baseGridWords.length + p.splatWords.length + p.sdfWords.length;
+      if (
+        (inCursor + needWords) * 4 > OPRC_PROCEDURAL_RING_INPUT_BYTES ||
+        (outCursor + planeVec4 * 3) * 16 > OPRC_PROCEDURAL_RING_OUTPUT_BYTES
+      ) {
+        this.#needsDrain++;
+        return "needs-drain";
+      }
+
+      const baseOff = inCursor;
+      inCursor += p.baseGridWords.length;
+      const splatOff = inCursor;
+      inCursor += p.splatWords.length;
+      const sdfOff = inCursor;
+      inCursor += p.sdfWords.length;
+
+      const p0Vec4 = outCursor;
+      const p1Vec4 = p0Vec4 + planeVec4;
+      const p2Vec4 = p1Vec4 + planeVec4;
+      outCursor += planeVec4 * 3;
+
+      plan.push({
+        req,
+        slot: s,
+        blocksX,
+        blocksY,
+        rowStrideBytes,
+        rowStrideVec4,
+        baseOff,
+        splatOff,
+        sdfOff,
+        p0Vec4,
+        p1Vec4,
+        p2Vec4
+      });
+    }
+
+    if (slot.activeCommand === null) {
+      slot.activeCommand = command;
+      const release = () => {
+        slot.activeCommand = null;
+        slot.callCursor = 0;
+        slot.inWordCursor = 0;
+        slot.outVec4Cursor = 0;
+        if (this.#disposed && !slot.destroyed) {
+          slot.paramsBuffer.destroy();
+          slot.inputBuffer.destroy();
+          slot.outputBuffer.destroy();
+          slot.destroyed = true;
+          if (this.#oprcRing === ring && ring.slots.every((s) => s.destroyed)) {
+            this.#oprcRing = null;
+          }
+        }
+      };
+      command.observeSubmission({
+        submitted: (done) => {
+          void done.then(release, release);
+        },
+        aborted: release,
+        failed: release
+      });
+    }
+
+    const callIdx = slot.callCursor++;
+    slot.inWordCursor = inCursor;
+    slot.outVec4Cursor = outCursor;
+
+    const uScratch = ring.callParamsScratch;
+    const iScratch = ring.callParamsI32;
+    const fScratch = ring.callParamsF32;
+    uScratch.fill(0);
+    const originsBaseWord = OPRC_PROCEDURAL_MAX_BATCH_TILES * 16;
+
+    let maxWgX = 1;
+    let maxWgY = 1;
+    for (const entry of plan) {
+      const p = entry.req.payload;
+      const wgX = Math.ceil(entry.blocksX / 8);
+      const wgY = Math.ceil(entry.blocksY / 8);
+      if (wgX > maxWgX) maxWgX = wgX;
+      if (wgY > maxWgY) maxWgY = wgY;
+
+      const tOff = entry.slot * 16;
+      uScratch[tOff] = entry.blocksX;
+      uScratch[tOff + 1] = entry.blocksY;
+      uScratch[tOff + 2] = entry.rowStrideVec4;
+      uScratch[tOff + 3] = p.flags;
+      uScratch[tOff + 4] = entry.baseOff;
+      uScratch[tOff + 5] = entry.splatOff;
+      uScratch[tOff + 6] = p.splatCount;
+      uScratch[tOff + 7] = entry.sdfOff;
+      uScratch[tOff + 8] = entry.p0Vec4;
+      uScratch[tOff + 9] = entry.p1Vec4;
+      uScratch[tOff + 10] = entry.p2Vec4;
+      uScratch[tOff + 11] = ((p.mipLevel & 0xff) | ((p.materialSeed & 0xffffff) << 8)) >>> 0;
+      fScratch[tOff + 12] = p.gritDiffuse;
+      fScratch[tOff + 13] = p.gritNormal;
+      fScratch[tOff + 14] = p.woodAmp;
+      fScratch[tOff + 15] = p.normalGain;
+
+      const oOff = originsBaseWord + entry.slot * 4;
+      iScratch[oOff] = p.tileOriginX;
+      iScratch[oOff + 1] = p.tileOriginY;
+      iScratch[oOff + 2] = p.mipLevel;
+      iScratch[oOff + 3] = 0;
+
+      ring.inputScratch.set(p.baseGridWords, entry.baseOff);
+      if (p.splatWords.length > 0) {
+        ring.inputScratch.set(p.splatWords, entry.splatOff);
+      }
+      if (p.sdfWords.length > 0) {
+        ring.inputScratch.set(p.sdfWords, entry.sdfOff);
+      }
+    }
+
+    const dynByteOffset = callIdx * OPRC_PROCEDURAL_CALL_UNIFORM_STRIDE;
+    this.#device.queue.writeBuffer(
+      slot.paramsBuffer,
+      dynByteOffset,
+      uScratch.buffer,
+      0,
+      OPRC_PROCEDURAL_CALL_UNIFORM_BYTES
+    );
+    if (inCursor > startInWords) {
+      this.#device.queue.writeBuffer(
+        slot.inputBuffer,
+        startInWords * 4,
+        ring.inputScratch.buffer,
+        startInWords * 4,
+        (inCursor - startInWords) * 4
+      );
+    }
+
+    const pass = beginNativeComputePass(command.gpu_encoder, 395, {
+      label: "ImageTranscoder/FusedOprcProceduralBc7Bc5CS"
+    });
+    pass.setPipeline(ring.pipeline.requirePrepared());
+    pass.setBindGroup(0, slot.bindGroup, [dynByteOffset]);
+    pass.dispatchWorkgroups(maxWgX, maxWgY, plan.length);
+    this.#oprcDispatches += plan.length;
+    pass.end();
+
+    for (const entry of plan) {
+      const copyW = entry.blocksX * 4;
+      const copyH = entry.blocksY * 4;
+      const copies: readonly [number, ImageEncodeDestination][] = [
+        [entry.p0Vec4 * 16, entry.req.destPlane0],
+        [entry.p1Vec4 * 16, entry.req.destPlane1],
+        [entry.p2Vec4 * 16, entry.req.destPlane2]
+      ];
+      for (const [byteOff, dest] of copies) {
+        command.gpu_encoder.copyBufferToTexture(
+          {
+            buffer: slot.outputBuffer,
+            offset: byteOff,
+            bytesPerRow: entry.rowStrideBytes,
+            rowsPerImage: entry.blocksY
+          },
+          {
+            texture: dest.texture,
+            mipLevel: dest.mip,
+            origin: [dest.x, dest.y, dest.layer]
+          },
+          [copyW, copyH, 1]
+        );
+      }
+    }
+    this.#records += plan.length;
+    return "recorded";
   }
 }
 
