@@ -68,6 +68,20 @@ export const EVENTS = Object.freeze({
     defaultPose: "dynamic-gi",
     dynamics: { shutterAuto: true, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: false },
     movedCheck: "worldMovedEveryFrame"
+  },
+  // M4 60 FPS hybrid reflection dynamic sequence #1: low-angle continuous camera glide over full-screen mirror/wet corridor (1.0x & 0.67x).
+  "reflections-hall-sweep": {
+    kind: "camera-spline",
+    defaultPoses: ["overflow-hall", "overflow-hall-end"],
+    dynamics: OFF,
+    movedCheck: "cameraMovedEveryFrame"
+  },
+  // M4 60 FPS hybrid reflection dynamic sequence #2: high-speed crossing emissive panel + solid box + toggling lamp in front of mirror/chrome/clearcoat.
+  "reflections-dynamic-cross": {
+    kind: "scene",
+    defaultPose: "dynamic-mirror-cross",
+    dynamics: { shutterAuto: false, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: true },
+    movedCheck: "worldMovedEveryFrame"
   }
 });
 
@@ -228,10 +242,15 @@ async function main() {
     await adapter.setDynamics(session, OFF);
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
     await waitWorldSdfQuiet(session, adapter);
+    const isSubScale = Math.abs(args.renderScale - 1.0) > 1e-4;
+    const usePreTaaTap = usePreTaa && isSubScale;
     if (usePreTaa) {
-      await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: false });
-    } else if (Math.abs(args.renderScale - 1.0) > 1e-4) {
+      await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: usePreTaaTap });
+    } else if (isSubScale) {
       await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
+    }
+    if (usePreTaa || isSubScale) {
+      await adapter.waitForFrames(session);
     }
     let splineKeyframes = null;
     if (eventDef.kind === "camera-spline") {
@@ -257,10 +276,12 @@ async function main() {
     } else {
       await adapter.setPose(session, pose);
     }
-    // Arm M0 G-6 `present.input` tap so dynamic frames are captured in the unified post-translucency display domain.
+    // Arm M0 G-6 `present.input` tap (plus `taa.input` when capturing `preTaa` at sub-native scale).
     let g6Armed = false;
     try {
-      await session.ecp("visual", "set_capture_taps", { taps: ["present.input"] });
+      await session.ecp("visual", "set_capture_taps", {
+        taps: usePreTaaTap ? ["taa.input", "present.input"] : ["present.input"]
+      });
       g6Armed = true;
     } catch {
       g6Armed = false;
@@ -278,14 +299,16 @@ async function main() {
     display = await engineDisplayTransform(REPO_ROOT, await captureDisplayState(session));
     let cachedSkyBake = null;
     const grab = async (label, phase) => {
-      const ch = await captureChannels(
-        session,
-        g6Armed ? ["post_translucency_hdr", "linear_hdr", "depth_linear"] : ["linear_hdr", "depth_linear"],
-        { float32: false }
-      );
-      const useG6 = Boolean(ch.post_translucency_hdr?.available);
-      hdrChannelUsed = useG6 ? "post_translucency_hdr" : "linear_hdr";
-      const hdrRec = useG6 ? ch.post_translucency_hdr : ch.linear_hdr;
+      const wantCh = usePreTaaTap
+        ? ["pre_taa_hdr", "post_translucency_hdr", "linear_hdr", "depth_linear"]
+        : g6Armed
+          ? ["post_translucency_hdr", "linear_hdr", "depth_linear"]
+          : ["linear_hdr", "depth_linear"];
+      const ch = await captureChannels(session, wantCh, { float32: false });
+      const usePreTap = usePreTaaTap && Boolean(ch.pre_taa_hdr?.available);
+      const useG6 = !usePreTap && Boolean(ch.post_translucency_hdr?.available);
+      hdrChannelUsed = usePreTap ? "pre_taa_hdr" : useG6 ? "post_translucency_hdr" : "linear_hdr";
+      const hdrRec = usePreTap ? ch.pre_taa_hdr : useG6 ? ch.post_translucency_hdr : ch.linear_hdr;
       const exported = await exportSceneForCycles(session, {
         environmentRadiance: pose.environmentRadiance ?? caseDef.t1?.environmentRadiance ?? null
       });

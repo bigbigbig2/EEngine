@@ -1,0 +1,96 @@
+{
+  "id": "pg-range-reflections",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M4 hybrid reflections & full-roughness continuity proving ground: textureless metal/dielectric roughness ramp (0.002..0.90 direct + 75 deg grazing), 100% offscreen high-contrast geometric/sunlit red wall HitLight mirror (r=0.02/0.15/0.35, MTF50), dual-lobe clearcoat + curved chrome sphere/cylinder + mirror-facing-mirror + 1px emissive strip, full-screen >98,304 hit overflow mirror hall, 60 FPS preTaa dynamic sweeps & crossing objects, and T3 closed-cavity multi-bounce white furnace across metal/dielectric/clearcoat.",
+  "adapter": "range-reflections",
+  "page": "/modules/range-reflections/index.html",
+  "query": {
+    "exposure": "fixed",
+    "fixedExposure": "1.2",
+    "gi": "1",
+    "ao": "1",
+    "ssr": "1",
+    "fog": "0",
+    "profile": "performance"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 240,
+  "dynamic": {
+    "preTaa": true
+  },
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "roughness-ramp",
+      "offscreen-hitlight",
+      "clearcoat-curved-extreme",
+      "overflow-hall"
+    ],
+    "sky": true,
+    "maxBounces": 16,
+    "directIbl": false,
+    "lighting": "sun-refl",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 1024
+  },
+  "poses": [
+    {
+      "id": "roughness-ramp",
+      "view": "roughness-ramp",
+      "lighting": "sun-refl",
+      "settleFrames": 240
+    },
+    {
+      "id": "offscreen-hitlight",
+      "view": "offscreen-hitlight",
+      "lighting": "offscreen-sun",
+      "settleFrames": 240
+    },
+    {
+      "id": "clearcoat-curved-extreme",
+      "view": "clearcoat-curved-extreme",
+      "lighting": "sun-refl",
+      "settleFrames": 240
+    },
+    {
+      "id": "overflow-hall",
+      "view": "overflow-hall",
+      "lighting": "overflow-sun",
+      "settleFrames": 240
+    },
+    {
+      "id": "overflow-hall-end",
+      "view": "overflow-hall-end",
+      "lighting": "overflow-sun",
+      "settleFrames": 240
+    },
+    {
+      "id": "dynamic-mirror-cross",
+      "view": "dynamic-mirror-cross",
+      "lighting": "dynamic-cross",
+      "settleFrames": 240
+    },
+    {
+      "id": "closed-furnace",
+      "view": "closed-furnace",
+      "lighting": "furnace",
+      "environmentRadiance": [
+        0,
+        0,
+        0
+      ],
+      "settleFrames": 240
+    }
+  ]
+}

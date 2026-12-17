@@ -190,9 +190,11 @@ export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 
       if (!r?.globalIlluminationSettings?.enabled) return { enabled: false };
       const ev = r.globalIlluminationEvidence?.(b.scene);
       const state = r.globalIlluminationOracleWorldState?.(b.scene);
+      const isPhysical = b.scene?.physical_environment?.source === "physical";
+      const scReadyForEnv = state?.surfaceCache?.isReadyFor ? Boolean(state.surfaceCache.isReadyFor(isPhysical)) : true;
       return {
         enabled: true,
-        worldReady: Boolean(ev?.worldReady) && (ev?.screens ?? 0) > 0,
+        worldReady: Boolean(ev?.worldReady) && scReadyForEnv && (ev?.screens ?? 0) > 0,
         tilesComposed: state?.worldSdf?.tilesComposed ?? 0,
         backlog: state?.worldSdf?.pendingBacklog ?? 1,
       };
@@ -205,7 +207,7 @@ export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 
       quiet = 0;
       if (!status.worldReady) {
         // Yield briefly so background async WebGPU pipeline compilation finishes before burning frame budget.
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 120));
       }
     }
     await adapter.step(session, stepBatch, 0);
@@ -268,6 +270,7 @@ export const m0CalibrationAdapter = makeHookAdapter("m0-calibration", "m0Calibra
 export const surfaceVtAdapter = makeHookAdapter("range-surface-vt", "surfaceVtLab", "/modules/range-surface-vt/index.html");
 export const directShadowsAdapter = makeHookAdapter("range-direct-shadows", "directShadowsLab", "/modules/range-direct-shadows/index.html");
 export const giAoAdapter = makeHookAdapter("range-gi-ao", "giAoLab", "/modules/range-gi-ao/index.html");
+export const reflectionsAdapter = makeHookAdapter("range-reflections", "reflectionsLab", "/modules/range-reflections/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
   "proving-ground": provingGroundAdapter,
@@ -275,5 +278,6 @@ export const ADAPTERS = {
   "m0-calibration": m0CalibrationAdapter,
   "range-surface-vt": surfaceVtAdapter,
   "range-direct-shadows": directShadowsAdapter,
-  "range-gi-ao": giAoAdapter
+  "range-gi-ao": giAoAdapter,
+  "range-reflections": reflectionsAdapter
 };

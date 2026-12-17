@@ -1,0 +1,28 @@
+{
+  "version": "parity-3",
+  "note": "M4 hybrid reflections & full-roughness continuity proving ground thresholds (docs/modules/M4-reflections-and-roughness.md). Full multi-bounce GI + Hybrid Reflections + VBAO domain vs native 16-bounce Cycles, with static and 60 FPS preTaa dynamic local-detail & edge-band hard gates.",
+  "parity": {
+    "jodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
+    "flipBelow01Min": 0.9,
+    "flipP95Max": 0.12,
+    "worstRoiMeanMax": 0.11,
+    "edgeBandMeanMax": 0.075,
+    "edgeBandP95Max": 0.16,
+    "displaySelfCheckMaxDiff": 2,
+    "minSeedCount": 4,
+    "scorecardAllPass": false
+  },
+  "dynamic": {
+    "videoJodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
+    "flipBelow01Min": 0.9,
+    "flipP95Max": 0.13,
+    "worstFrameWorstRoiMeanMax": 0.12,
+    "worstFrameEdgeBandMeanMax": 0.08,
+    "worstFrameEdgeBandP95Max": 0.18,
+    "edgeJitterRmsMax": 0.025
+  }
+}
