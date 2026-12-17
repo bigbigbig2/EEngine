@@ -426,7 +426,7 @@ struct ReflLocalEval {
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
 @group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
-@group(0) @binding(6) var<storage, read> ${fastConstant ? "shi_optics: array<ReflShadowOptics>" : "gi_materials: array<GiSceneMaterial>"};
+@group(0) @binding(6) var<storage, ${fastConstant ? "read" : "read_write"}> ${fastConstant ? "shi_optics: array<ReflShadowOptics>" : "gi_materials: array<GiSceneMaterial>"};
 @group(0) @binding(7) var<storage, read_write> refl_cwbvh_geo_mat: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> hit_work_u32: array<vec4u>;
 @group(0) @binding(9) var gbuf_rt1: texture_2d<f32>;
@@ -937,8 +937,15 @@ fn main(
     refl2_oct = pack2x16snorm(clamp(deferred_oct_encode(refl2_dir), vec2f(-1.0), vec2f(1.0)));
   }
 
+  let deep_bounce = want_bounce2 && primary_r < 0.12 && r_hit < 0.12;
+  let mid_bounce = want_bounce2 && !deep_bounce && r_hit < 0.22;
   let shadowOrigin = hit_world + geom_n * shadowBias;
-  let metaFlags = (ordinal & 0x00ffffffu) | (is_dyn << 24u) | select(0u, 1u << 25u, want_bounce2);
+  let metaFlags =
+    (ordinal & 0x00ffffffu) |
+    (is_dyn << 24u) |
+    select(0u, 1u << 25u, want_bounce2) |
+    select(0u, 1u << 26u, deep_bounce) |
+    select(0u, 1u << 27u, mid_bounce);
   hit_work_u32[slot_base] = vec4u(bitcast<u32>(shadowOrigin.x), bitcast<u32>(shadowOrigin.y), bitcast<u32>(shadowOrigin.z), bitcast<u32>(localTMax));
   hit_work_u32[slot_base + 1u] = vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, coatWord);
   hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(hit_dist), metaFlags, refl2_oct, 0u);
@@ -947,12 +954,11 @@ fn main(
 }
 
 /**
- * Scope 393 Dispatch 4 (`Refl/HitLight DirectShadow` + Up-to-2-Hop Sharp-Mirror 2nd-Bounce CWBVH-8):
-/**
- * Stage 4A (`Refl/HitLight` DirectShadow — Lean 36-VGPR `sh_trace_shadow_ray`):
+ * Stage 4A (`Refl/HitLight` DirectShadow — Lean 36-VGPR `sh_trace_shadow_ray` + Compacted MirrorBounce Queue):
  *   - Traces ONLY Sun + RIS Local shadow visibility rays using the ultra-lean shadow-only CWBVH-8 tracer
  *     (~36 VGPRs, ~3x higher occupancy than full refraction/closest-hit traversal on all diffuse/glossy hits!).
- *   - Tags sharp mirror hits (`want_bounce2`) with bit 3 (`8u`) of `b2Meta` for Stage 4B (`MirrorBounce`).
+ *   - Workgroup-compacts active `want_bounce2` lanes into `hit_work_u32` tail and populates per-chunk indirect
+ *     `mirror_args[c_idx]` so `MirrorBounce` launches 0 workgroups on non-mirror chunks and 100% packed warps!
  */
 export function reflCwbvhDirectShadowWgsl(transmissive = false): string {
   const rayMask = transmissive
@@ -987,7 +993,11 @@ fn refl_shadow_oct_decode(e: vec2f) -> vec3f {
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<uniform> gi_world: ReflGiWorldUniform;
 @group(0) @binding(4) var<storage, read> refl_cwbvh_mat: array<vec4u>;
-@group(0) @binding(5) var<storage, read_write> hit_work_u32: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> hit_work_u32: array<u32>;
+@group(0) @binding(6) var<storage, read_write> mirror_args: array<atomic<u32>>;
+
+var<workgroup> wg_mb_cnt: atomic<u32>;
+var<workgroup> wg_mb_base: u32;
 
 @compute @workgroup_size(64)
 fn main(
@@ -995,71 +1005,144 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
+  if (lane == 0u) {
+    atomicStore(&wg_mb_cnt, 0u);
+    wg_mb_base = 0u;
+  }
+  workgroupBarrier();
+
   let local_i = (group.y * groups.x + group.x) * 64u + lane;
   let c_idx = chunk.info.x;
   let chunk_cnt = work_args.chunk64[c_idx].w;
-  let slot_stride = select(12u, 3u, chunk.info.w != 0u);
-  let slot_base = local_i * slot_stride;
+  let is_fast = chunk.info.w != 0u;
+  let slot_stride_u32 = select(48u, 12u, is_fast);
+  let slot_base = local_i * slot_stride_u32;
+  let chunk_cap = chunk.info.z;
+  let mirror_list_base = chunk_cap * slot_stride_u32;
+
+  var active_mb = false;
+  var local_mb_off = 0u;
   if (
-    local_i >= chunk_cnt ||
-    local_i >= arrayLength(&refl_cwbvh_mat) ||
-    (slot_base + 2u) >= arrayLength(&hit_work_u32)
+    local_i < chunk_cnt &&
+    local_i < arrayLength(&refl_cwbvh_mat) &&
+    (slot_base + 11u) < arrayLength(&hit_work_u32)
   ) {
-    return;
-  }
-  let mat = refl_cwbvh_mat[local_i];
-  if (mat.x == 0u) {
-    hit_work_u32[slot_base] = vec4u(0u);
-    hit_work_u32[slot_base + 1u] = vec4u(0u);
-    hit_work_u32[slot_base + 2u] = vec4u(0u);
-    return;
-  }
-  let w0 = hit_work_u32[slot_base];
-  let w1 = hit_work_u32[slot_base + 1u];
-  let w2 = hit_work_u32[slot_base + 2u];
-  let origin = bitcast<vec3f>(w0.xyz);
-  let localTMax = bitcast<f32>(w0.w);
-  let localRad9e5 = w1.y;
-  let sunRad9e5 = w1.z;
-  let coatWord = w1.w;
-  let ordinal = w2.y & 0x00ffffffu;
-  let is_dyn = (w2.y >> 24u) & 1u;
-  let want_bounce2 = (w2.y & (1u << 25u)) != 0u;
-  let refl2_oct = w2.z;
-  let mask = ${rayMask};
+    let mat = refl_cwbvh_mat[local_i];
+    if (mat.x == 0u) {
+      for (var k = 0u; k < 12u; k++) {
+        hit_work_u32[slot_base + k] = 0u;
+      }
+    } else {
+      let w0 = vec4u(
+        hit_work_u32[slot_base],
+        hit_work_u32[slot_base + 1u],
+        hit_work_u32[slot_base + 2u],
+        hit_work_u32[slot_base + 3u]
+      );
+      let w1 = vec4u(
+        hit_work_u32[slot_base + 4u],
+        hit_work_u32[slot_base + 5u],
+        hit_work_u32[slot_base + 6u],
+        hit_work_u32[slot_base + 7u]
+      );
+      let w2 = vec4u(
+        hit_work_u32[slot_base + 8u],
+        hit_work_u32[slot_base + 9u],
+        hit_work_u32[slot_base + 10u],
+        hit_work_u32[slot_base + 11u]
+      );
+      let origin = bitcast<vec3f>(w0.xyz);
+      let localTMax = bitcast<f32>(w0.w);
+      let localRad9e5 = w1.y;
+      let sunRad9e5 = w1.z;
+      let coatWord = w1.w;
+      let ordinal = w2.y & 0x00ffffffu;
+      let is_dyn = (w2.y >> 24u) & 1u;
+      let want_bounce2 = (w2.y & (1u << 25u)) != 0u;
+      let deep_bounce = (w2.y & (1u << 26u)) != 0u;
+      let mid_bounce = (w2.y & (1u << 27u)) != 0u;
+      let refl2_oct = w2.z;
+      let mask = ${rayMask};
 
-  var totalDirect = vec3f(0.0);
-  // Single textual sh_trace_shadow_ray call site inside a 2-step loop (Sun then RIS Local -> ~36 VGPRs!).
-  for (var passIdx = 0u; passIdx < 2u; passIdx++) {
-    let rad9e5 = select(localRad9e5, sunRad9e5, passIdx == 0u);
-    let tMax = select(localTMax, 256.0, passIdx == 0u);
-    if (rad9e5 == 0u || !(tMax > 0.0)) {
-      continue;
+      var totalDirect = vec3f(0.0);
+      // Single textual sh_trace_shadow_ray call site inside a 2-step loop (Sun then RIS Local -> ~36 VGPRs!).
+      for (var passIdx = 0u; passIdx < 2u; passIdx++) {
+        let rad9e5 = select(localRad9e5, sunRad9e5, passIdx == 0u);
+        let tMax = select(localTMax, 256.0, passIdx == 0u);
+        if (rad9e5 == 0u || !(tMax > 0.0)) {
+          continue;
+        }
+        let rayDir = select(refl_shadow_oct_decode(unpack2x16snorm(w1.x)), gi_world.sunDirection.xyz, passIdx == 0u);
+        let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, mask, lane).rgb;
+        totalDirect += deferred_unpack_rgb9e5(rad9e5) * vis;
+      }
+
+      // Bit 3 (8u) = MirrorBounce, bit 4 (16u) = 4-hop sharp mirror chain, bit 5 (32u) = 2-hop glossy->mirror chain.
+      let b2Meta =
+        (is_dyn << 2u) |
+        select(0u, 8u, want_bounce2) |
+        select(0u, 16u, deep_bounce) |
+        select(0u, 32u, mid_bounce) |
+        ((ordinal & 0x00ffffffu) << 8u);
+      hit_work_u32[slot_base] = deferred_pack_rgb9e5(totalDirect);
+      hit_work_u32[slot_base + 1u] = coatWord;
+      hit_work_u32[slot_base + 2u] = 0u;
+      hit_work_u32[slot_base + 3u] = b2Meta;
+      hit_work_u32[slot_base + 4u] = w0.x;
+      hit_work_u32[slot_base + 5u] = w0.y;
+      hit_work_u32[slot_base + 6u] = w0.z;
+      hit_work_u32[slot_base + 7u] = w2.x;
+      hit_work_u32[slot_base + 8u] = 0u;
+      hit_work_u32[slot_base + 9u] = 0u;
+      hit_work_u32[slot_base + 10u] = 0u;
+      hit_work_u32[slot_base + 11u] = refl2_oct;
+      if (want_bounce2) {
+        active_mb = true;
+        local_mb_off = atomicAdd(&wg_mb_cnt, 1u);
+      }
     }
-    let rayDir = select(refl_shadow_oct_decode(unpack2x16snorm(w1.x)), gi_world.sunDirection.xyz, passIdx == 0u);
-    let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, mask, lane).rgb;
-    totalDirect += deferred_unpack_rgb9e5(rad9e5) * vis;
   }
 
-  // Bit 3 (8u) signals Stage 4B (MirrorBounce) to trace multi-bounce mirror reflection; origin.xyz & refl2_oct preserved in s1/s2.
-  let b2Meta = (is_dyn << 2u) | select(0u, 8u, want_bounce2) | ((ordinal & 0x00ffffffu) << 8u);
-  hit_work_u32[slot_base] = vec4u(deferred_pack_rgb9e5(totalDirect), coatWord, 0u, b2Meta);
-  hit_work_u32[slot_base + 1u] = vec4u(w0.x, w0.y, w0.z, w2.x);
-  hit_work_u32[slot_base + 2u] = vec4u(0u, 0u, 0u, refl2_oct);
+  workgroupBarrier();
+  if (lane == 0u) {
+    let wg_total = atomicLoad(&wg_mb_cnt);
+    if (wg_total > 0u) {
+      let c_off = c_idx * 4u;
+      if ((c_off + 3u) < arrayLength(&mirror_args)) {
+        let g_base = atomicAdd(&mirror_args[c_off + 3u], wg_total);
+        wg_mb_base = g_base;
+        let groups_x = (g_base + wg_total + 63u) >> 6u;
+        atomicMax(&mirror_args[c_off], groups_x);
+        atomicStore(&mirror_args[c_off + 1u], 1u);
+        atomicStore(&mirror_args[c_off + 2u], 1u);
+      }
+    }
+  }
+  workgroupBarrier();
+  if (active_mb) {
+    let dst = mirror_list_base + wg_mb_base + local_mb_off;
+    if (dst < arrayLength(&hit_work_u32)) {
+      hit_work_u32[dst] = local_i;
+    }
+  }
 }
 `;
 }
 
 /**
- * Stage 4B (`Refl/HitLight` MirrorBounce — Isolated Multi-Bounce Mirror Tracer):
- *   - 3-instruction early-out on all non-mirror hits (`(s0.w & 8u) == 0u` -> ~0.02 ms on diffuse/glossy scenes!).
- *   - Traces up to 3 coherent mirror hops (4 total specular bounces) + terminal sun shadow via single-call-site `rfr_trace_ray`.
- *   - Reuses exact `directShadowG0` + `cwbvhG1` bind groups (0 extra VRAM, 0 extra bind-group layouts!).
+ * Stage 4B (`Refl/HitLight` MirrorBounce — Workgroup-Compacted Lean Opaque Multi-Bounce Tracer):
+ *   - Dispatched strictly via `mirror_args[c_idx]` (0 workgroups on diffuse/matte chunks, 100% packed warps!).
+ *   - Lean opaque CWBVH-8 (`stackDepth = 8`, 0 `shi_cwbvh8_tri_orig` fetch on opaque triangles, 0 geoAttr VGPR bloat!).
+ *   - Physical hop budget: sharp mirror->mirror (`deep_bounce`) traces up to 5 hops (6 total bounces);
+ *     glossy primary or mirror->rough glossy traces exact 1 hop + terminal sun shadow + SHaRC!
  */
 export function reflCwbvhMirrorBounceWgsl(): string {
   const rayMask = `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
-  // Stack depth 8 (2.0 KiB LDS -> ~2x higher SM occupancy than depth 12) for 2nd/3rd mirror bounce!
-  const inlineCwbvh = giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8);
+  const inlineCwbvh = giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8, {
+    leanOpaque: true,
+    needGeoAttrs: false,
+    allowAnyHit: true
+  });
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
@@ -1098,7 +1181,8 @@ fn refl_shadow_oct_decode(e: vec2f) -> vec3f {
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<uniform> gi_world: ReflGiWorldUniform;
 @group(0) @binding(4) var<storage, read> refl_cwbvh_mat: array<vec4u>;
-@group(0) @binding(5) var<storage, read_write> hit_work_u32: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> hit_work_u32: array<u32>;
+@group(0) @binding(6) var<storage, read> mirror_args: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(
@@ -1106,23 +1190,48 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let local_i = (group.y * groups.x + group.x) * 64u + lane;
+  let idx = (group.y * groups.x + group.x) * 64u + lane;
   let c_idx = chunk.info.x;
-  let chunk_cnt = work_args.chunk64[c_idx].w;
-  let slot_stride = select(12u, 3u, chunk.info.w != 0u);
-  let slot_base = local_i * slot_stride;
-  if (local_i >= chunk_cnt || (slot_base + 2u) >= arrayLength(&hit_work_u32)) {
+  let c_off = c_idx * 4u;
+  if ((c_off + 3u) >= arrayLength(&mirror_args)) {
     return;
   }
-  let s0 = hit_work_u32[slot_base];
-  // Instant early-out for all non-mirror hits (diffuse walls, glossy panels, sky escapes).
+  let mirror_cnt = mirror_args[c_off + 3u];
+  if (idx >= mirror_cnt) {
+    return;
+  }
+  let is_fast = chunk.info.w != 0u;
+  let slot_stride_u32 = select(48u, 12u, is_fast);
+  let mirror_list_base = chunk.info.z * slot_stride_u32;
+  if ((mirror_list_base + idx) >= arrayLength(&hit_work_u32)) {
+    return;
+  }
+  let local_i = hit_work_u32[mirror_list_base + idx];
+  let chunk_cnt = work_args.chunk64[c_idx].w;
+  let slot_base = local_i * slot_stride_u32;
+  if (local_i >= chunk_cnt || (slot_base + 11u) >= arrayLength(&hit_work_u32)) {
+    return;
+  }
+  let s0 = vec4u(
+    hit_work_u32[slot_base],
+    hit_work_u32[slot_base + 1u],
+    hit_work_u32[slot_base + 2u],
+    hit_work_u32[slot_base + 3u]
+  );
   if ((s0.w & 8u) == 0u) {
     return;
   }
-  let s1 = hit_work_u32[slot_base + 1u];
-  let s2 = hit_work_u32[slot_base + 2u];
+  let s1 = vec4u(
+    hit_work_u32[slot_base + 4u],
+    hit_work_u32[slot_base + 5u],
+    hit_work_u32[slot_base + 6u],
+    hit_work_u32[slot_base + 7u]
+  );
+  let refl2_oct = hit_work_u32[slot_base + 11u];
   let origin = bitcast<vec3f>(s1.xyz);
-  let refl2_oct = s2.w;
+  let deep_bounce = (s0.w & 16u) != 0u;
+  let mid_bounce = (s0.w & 32u) != 0u;
+  let max_hops = select(select(0u, 2u, mid_bounce), 4u, deep_bounce);
   let mask = ${rayMask};
 
   let disableEmit = (frame.work.w & 16u) != 0u;
@@ -1141,7 +1250,7 @@ fn main(
   var b2Tp = vec3f(1.0);
   var diffSun2 = vec3f(0.0);
   var hop = 0u;
-  var state = 0u; // 0 = mirror bounce closest-hit (hop 0..4 -> up to 6 total specular bounces), 1 = terminal sun shadow, 2 = done
+  var state = 0u;
 
   for (var iter = 0u; iter < 6u; iter++) {
     if (state >= 2u) {
@@ -1184,7 +1293,7 @@ fn main(
         b2Rad += b2Tp * dEm;
         let isMirror2 = dRough < 0.22 && max(dF0.r, max(dF0.g, dF0.b)) > 0.35;
         let nextTp = b2Tp * fEnv2;
-        if (isMirror2 && hop < 4u && max(nextTp.r, max(nextTp.g, nextTp.b)) > 0.06) {
+        if (isMirror2 && hop < max_hops && max(nextTp.r, max(nextTp.g, nextTp.b)) > 0.06) {
           b2Tp = nextTp;
           curOrg = p2 + n2 * 0.003;
           curDir = normalize(reflect(curDir, n2));
@@ -1214,24 +1323,18 @@ fn main(
     }
   }
 
-  hit_work_u32[slot_base] = vec4u(
-    s0.x,
-    s0.y,
-    deferred_pack_rgb9e5(clamp(b2Rad, vec3f(0.0), vec3f(65000.0))),
-    (s0.w & 0xfffffff4u) | (b2Kind & 3u)
-  );
-  hit_work_u32[slot_base + 1u] = vec4u(
-    bitcast<u32>(b2PosOrDir.x),
-    bitcast<u32>(b2PosOrDir.y),
-    bitcast<u32>(b2PosOrDir.z),
-    s1.w
-  );
-  hit_work_u32[slot_base + 2u] = vec4u(
-    b2AlbPack,
-    b2NormOct,
-    deferred_pack_rgb9e5(clamp(b2Tp, vec3f(0.0), vec3f(1.0))),
-    0u
-  );
+  hit_work_u32[slot_base] = s0.x;
+  hit_work_u32[slot_base + 1u] = s0.y;
+  hit_work_u32[slot_base + 2u] = deferred_pack_rgb9e5(clamp(b2Rad, vec3f(0.0), vec3f(65000.0)));
+  hit_work_u32[slot_base + 3u] = (s0.w & 0xffffffc4u) | (b2Kind & 3u);
+  hit_work_u32[slot_base + 4u] = bitcast<u32>(b2PosOrDir.x);
+  hit_work_u32[slot_base + 5u] = bitcast<u32>(b2PosOrDir.y);
+  hit_work_u32[slot_base + 6u] = bitcast<u32>(b2PosOrDir.z);
+  hit_work_u32[slot_base + 7u] = s1.w;
+  hit_work_u32[slot_base + 8u] = b2AlbPack;
+  hit_work_u32[slot_base + 9u] = b2NormOct;
+  hit_work_u32[slot_base + 10u] = deferred_pack_rgb9e5(clamp(b2Tp, vec3f(0.0), vec3f(1.0)));
+  hit_work_u32[slot_base + 11u] = 0u;
 }
 `;
 }

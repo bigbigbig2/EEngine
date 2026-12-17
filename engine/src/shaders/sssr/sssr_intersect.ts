@@ -1287,19 +1287,19 @@ fn main(@builtin(local_invocation_index) lane: u32) {
   let cwbvh_cnt = min(counts[1], cap);
   let sdf_cnt = min(counts[2], cap - cwbvh_cnt);
 
-  // Lanes 0..REFL_HITLIGHT_MAX_CHUNKS-1 populate per-chunk indirect args in parallel!
-  // Bit 13 of frame.work.w selects 36,864-ray constant-material fast chunks (<= 16 chunks) vs 9,216-ray textured chunks.
+  // All REFL_HITLIGHT_MAX_CHUNKS indirect triplets populated with a stride-64 loop (safe for any chunk count!).
+  // Bit 13 of frame.work.w selects 36,864-ray constant-material fast chunks (<= 16 chunks) vs 9,216-ray textured chunks (<= 64).
   let use_fast = (frame.work.w & 8192u) != 0u;
   let c_size = select(REFL_HITLIGHT_CHUNK_SIZE, REFL_FAST_CHUNK_SIZE, use_fast);
   let c_max = select(REFL_HITLIGHT_MAX_CHUNKS, REFL_FAST_MAX_CHUNKS, use_fast);
-  if (lane < ${REFL_HITLIGHT_MAX_CHUNKS}u) {
-    let base = lane * c_size;
-    let rem = select(0u, min(cwbvh_cnt - base, c_size), lane < c_max && cwbvh_cnt > base);
+  for (var ci = lane; ci < ${REFL_HITLIGHT_MAX_CHUNKS}u; ci += 64u) {
+    let base = ci * c_size;
+    let rem = select(0u, min(cwbvh_cnt - base, c_size), ci < c_max && cwbvh_cnt > base);
     let g64 = (rem + 63u) / 64u;
     let g32 = (rem + 31u) / 32u;
-    args.chunk64[lane] = vec4u(g64, select(0u, 1u, g64 != 0u), select(0u, 1u, g64 != 0u), rem);
-    args.chunk32[lane] = vec4u(g32, select(0u, 1u, g32 != 0u), select(0u, 1u, g32 != 0u), rem);
-    args.chunk1[lane] = vec4u(select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), rem);
+    args.chunk64[ci] = vec4u(g64, select(0u, 1u, g64 != 0u), select(0u, 1u, g64 != 0u), rem);
+    args.chunk32[ci] = vec4u(g32, select(0u, 1u, g32 != 0u), select(0u, 1u, g32 != 0u), rem);
+    args.chunk1[ci] = vec4u(select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), rem);
   }
 
   if (lane == 63u) {
@@ -1424,7 +1424,7 @@ ${REFL_OCT8_CODEC_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12)}
+${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12, { leanOpaque: true, needGeoAttrs: true, allowAnyHit: false })}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
@@ -1491,7 +1491,7 @@ fn main(
   let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
   let ray_origin = world_origin + surf_n * bias;
   let ray_mask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
-  let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, false, lane);
+  let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, chunk.info.w != 0u, lane);
 
   let slot_base = local_i * 12u;
   if (hit.hit) {
@@ -1655,6 +1655,7 @@ fn main(
   var conf = 0.0;
   var out_dist = -1.0;
   var is_sky = false;
+  var is_stoch_b2 = false;
   var sky_frac = 0.0;
   var hit_ordinal = 0xffffffu;
 
@@ -1778,6 +1779,7 @@ fn main(
     let e_base_ind = e_albedo * (vec3f(1.0) - e_fd_env) * e_ind_d + e_f_env * e_spec_ind;
     let e_ind_lo = e_base_ind * (1.0 - e_coat_fresnel) + vec3f(e_coat_fresnel) * e_ind_d;
     rad709 = max(e_emission + e_direct + e_ind_lo, vec3f(0.0));
+    is_stoch_b2 = !disable_ind && !revert_slim && b2_kind != 0u && e_r >= 0.12 && chosen_r < 0.08;
     let hit_clip = frame.view_projection * vec4f(hit_world, 1.0);
     let hit_uv = select(vec2f(0.5), (hit_clip.xy / max(hit_clip.w, 1e-4)) * vec2f(0.5, -0.5) + vec2f(0.5), hit_clip.w > 1e-4);
     rad709 = refl_apply_media(world_origin, hit_world, hit_uv, hit_dist, rad709);
@@ -1822,7 +1824,7 @@ fn main(
     conf,
     out_dist,
     is_sky,
-    false,
+    is_stoch_b2,
     sky_frac,
     hit_ordinal,
     exp_cur

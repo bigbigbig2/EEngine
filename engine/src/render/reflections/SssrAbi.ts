@@ -43,12 +43,12 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
 export const SSSR_COUNT_BYTES = 1600;
 export const SSSR_TRACE_ARGS_BYTES = 16;
 /** Maximum streaming HitLight chunks covering 100% of full-screen 1080p rays + secondary clearcoat:
- *  - Constant-material fast path: `14 * 45056 = 630,784` (704 WG/chunk -> 100% SM saturation, Chunk 0 covers all typical scenes, <= 31.93 MiB @ 1080p!).
- *  - Textured-material GiSceneMaterials path: `64 * 9216 = 589,824` (zero overflow, aliased in exact same buffers). */
-export const REFL_FAST_CHUNK_SIZE = 24576;
-export const REFL_FAST_MAX_CHUNKS = 24;
-export const REFL_HITLIGHT_CHUNK_SIZE = 3072;
-export const REFL_HITLIGHT_MAX_CHUNKS = 192;
+ *  - Constant-material fast path: `16 * 36864 = 589,824` (576 WG/chunk, 16 chunks -> 40 fewer UAV barriers than 24 chunks).
+ *  - Textured-material GiSceneMaterials path: `64 * 9216 = 589,824` (3x fewer chunks than 192, disjoint sub-ranges in `hlScratch`, <= 31.997 MiB @ 1080p!). */
+export const REFL_FAST_CHUNK_SIZE = 36864;
+export const REFL_FAST_MAX_CHUNKS = 16;
+export const REFL_HITLIGHT_CHUNK_SIZE = 9216;
+export const REFL_HITLIGHT_MAX_CHUNKS = 64;
 /** Indirect dispatch offsets inside `ReflIndirectWork`:
  *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args,
  *  96: hitlight_args, 112: compact_args, 128: sec_denoise_args,
@@ -224,9 +224,9 @@ export const REFL_SECONDARY_POOL_WGSL = reflSecondaryPoolWgsl("secondary_base");
 
 export const SSSR_ROUGHNESS_ROUTING_WGSL = /* wgsl */ `
 fn sssr_roughness_weight(alpha: f32, maximum_alpha: f32) -> f32 {
-  // M4 smooth C1 cubic Hermite handoff over [0.64 * max_alpha, max_alpha] (r in [0.40, 0.50] when maxR = 0.50):
-  // exact 1.0 across [0.002, 0.40] with zero derivative at both endpoints for seamless GI octFiltered continuity.
-  return 1.0 - smoothstep(maximum_alpha * 0.64, maximum_alpha, alpha);
+  // M4 smooth C1 cubic Hermite handoff over [0.45 * max_alpha, max_alpha] (r in [0.369, 0.55] when maxR = 0.55):
+  // exact 1.0 across [0.002, 0.369], 0.941 at r = 0.40, 0.649 midpoint at r = 0.45 -> smooth GI octFiltered continuity.
+  return 1.0 - smoothstep(maximum_alpha * 0.45, maximum_alpha, alpha);
 }
 `;
 
@@ -425,15 +425,18 @@ export function planSssrCapacity(
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
   // Compact M4 ray + miss + hit scratch:
-  //   - hitWorkBuf aliases unsorted misses (rayQueue*4), fast-constant 48B chunks (36864*48=1.69 MiB),
-  //     AND textured 192B GiSceneHit chunks (9216*192=1.69 MiB) in the exact same <= 2.17 MiB buffer!
-  //   - hlGeoMat (36864*16 = 0.56 MiB) + hlMatBuf (9216*48 = 0.42 MiB) = 0.98 MiB -> total <= 31.94 MiB @1080p!
+  //   - hitWorkBuf aliases unsorted misses (rayQueue*4), fast-constant 48B chunks + 4B compacted mirror list (36864*52=1.83 MiB),
+  //     AND textured 192B GiSceneHit chunks + 4B compacted mirror list (9216*196=1.72 MiB) inside the exact 2.23 MiB buffer!
+  //   - hlScratch packs fast hlGeoMat (36864*16 = 576 KiB) OR disjoint textured [hlGeoMat (144 KiB) | hlMatBuf (432 KiB)] = 576 KiB -> <= 31.997 MiB @ 1080p!
   const rayAndMissBytes = Math.max(4, rayQueueCapacity * 4);
   const fastChunkCap = Math.min(rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
   const texChunkCap = Math.min(rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
-  const hitWorkBytes = Math.max(rayAndMissBytes, fastChunkCap * 48, texChunkCap * 192);
+  const hitWorkBytes = Math.max(rayAndMissBytes, fastChunkCap * 52, texChunkCap * 196);
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
-  const hlMatGeoBytes = fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES + texChunkCap * 48;
+  const hlTexGeoBytes = Math.ceil(Math.max(16, texChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
+  const hlTexMatBytes = Math.max(48, texChunkCap * 48);
+  const hlFastGeoBytes = Math.max(16, fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES);
+  const hlMatGeoBytes = Math.max(hlFastGeoBytes, hlTexGeoBytes + hlTexMatBytes);
   const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (
     !Number.isSafeInteger(pixels) ||
@@ -495,7 +498,7 @@ export function planSssrCapacity(
     secondaryLayout.totalBytes +
     Math.max(1, traceTiles) * 4 +
     Math.max(1, tiles) * 4 +
-    16 +
+    REFL_HITLIGHT_MAX_CHUNKS * 16 +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
     SSSR_COUNT_BYTES +

@@ -234,9 +234,10 @@ interface Workset {
   readonly rawAndAux: GPUBuffer;
   readonly rayAndMissBuf: GPUBuffer;
   readonly hitWorkBuf: GPUBuffer;
-  readonly hlGeoMat: GPUBuffer;
-  readonly hlMatBuf: GPUBuffer;
+  readonly hlScratch: GPUBuffer;
+  readonly hlTexGeoBytes: number;
   readonly hlChunkCap: number;
+  readonly fastChunkCap: number;
   readonly secondaryBase: GPUBuffer;
   readonly activeTiles: GPUBuffer;
   readonly glossyTiles: GPUBuffer;
@@ -279,8 +280,10 @@ interface HybridReflectionsPrograms {
   readonly resolveAttrsG0Layout: GPUBindGroupLayout;
   readonly resolveAttrsG1Layouts: Readonly<Record<1 | 2 | 3 | 4, GPUBindGroupLayout>>;
   readonly directEvalG0Layout: GPUBindGroupLayout;
+  readonly directEvalTexG0Layout: GPUBindGroupLayout;
   readonly directEvalG1Layout: GPUBindGroupLayout;
   readonly directShadowG0Layout: GPUBindGroupLayout;
+  readonly mirrorBounceG0Layout: GPUBindGroupLayout;
   readonly sdfG0Layout: GPUBindGroupLayout;
   readonly sdfG1Layout: GPUBindGroupLayout;
   readonly shadeCwbvhG0Layout: GPUBindGroupLayout;
@@ -620,7 +623,7 @@ export class HybridReflectionsRuntime {
         4: makeResolveG1(4)
       };
       const directEvalG0Layout = device.createBindGroupLayout({
-        label: "Refl/hitLight directEval g0",
+        label: "Refl/hitLight directEvalFast g0",
         entries: [
           uniform(0),
           uniform(1),
@@ -629,6 +632,25 @@ export class HybridReflectionsRuntime {
           storage(4, false),
           storage(5, false),
           storage(6, false),
+          storage(7, true),
+          storage(8, true),
+          sampled(9, "unfilterable-float"),
+          sampled(10, "uint"),
+          sampled(11, "depth")
+        ]
+      });
+      // Textured DirectEval binds disjoint sub-ranges of `hlScratch` at binding 6 (hlMatBuf) & 7 (hlGeoMat):
+      // both use `storage` (read_write) so WebGPU whole-buffer usage scope has zero ReadOnly vs ReadWrite conflict!
+      const directEvalTexG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight directEvalTex g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          uniformDynamic(2),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          storage(6, true),
           storage(7, true),
           storage(8, true),
           sampled(9, "unfilterable-float"),
@@ -649,7 +671,29 @@ export class HybridReflectionsRuntime {
       });
       const directShadowG0Layout = device.createBindGroupLayout({
         label: "Refl/hitLight directShadow g0",
-        entries: [uniform(0), uniform(1), uniformDynamic(2), uniform(3), storage(4, false), storage(5, true)]
+        entries: [
+          uniform(0),
+          uniform(1),
+          uniformDynamic(2),
+          uniform(3),
+          storage(4, false),
+          storage(5, true),
+          storage(6, true)
+        ]
+      });
+      // MirrorBounce dispatches indirectly from `set.l23Args` while reading `mirror_args[c_off + 3]`:
+      // binding 6 MUST be `read-only-storage` so Indirect + ReadOnlyStorage stay in the read-only usage scope!
+      const mirrorBounceG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight mirrorBounce g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          uniformDynamic(2),
+          uniform(3),
+          storage(4, false),
+          storage(5, true),
+          storage(6, false)
+        ]
       });
       const sdfG0Layout = device.createBindGroupLayout({
         label: "Refl/traceSdf g0",
@@ -845,8 +889,10 @@ export class HybridReflectionsRuntime {
         resolveAttrsG0Layout,
         resolveAttrsG1Layouts,
         directEvalG0Layout,
+        directEvalTexG0Layout,
         directEvalG1Layout,
         directShadowG0Layout,
+        mirrorBounceG0Layout,
         sdfG0Layout,
         sdfG1Layout,
         shadeCwbvhG0Layout,
@@ -967,7 +1013,7 @@ export class HybridReflectionsRuntime {
         case "directEval":
           code = reflCwbvhDirectEvalWgsl(false);
           layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.directEvalG0Layout, this.programs.directEvalG1Layout]
+            bindGroupLayouts: [this.programs.directEvalTexG0Layout, this.programs.directEvalG1Layout]
           });
           break;
         case "directEvalFast":
@@ -986,7 +1032,7 @@ export class HybridReflectionsRuntime {
         case "mirrorBounce":
           code = reflCwbvhMirrorBounceWgsl();
           layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.directShadowG0Layout, this.programs.cwbvhG1Layout]
+            bindGroupLayouts: [this.programs.mirrorBounceG0Layout, this.programs.cwbvhG1Layout]
           });
           break;
         case "shadeCwbvhNone":
@@ -1577,19 +1623,21 @@ export class HybridReflectionsRuntime {
         totalChunkSlots * 256,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
+      const hlChunkCap = Math.min(capacity.rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
+      const fastChunkCap = Math.min(capacity.rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
       const chunkData = new Uint32Array((totalChunkSlots * 256) / 4);
       for (let c = 0; c < REFL_HITLIGHT_MAX_CHUNKS; c++) {
         const o = c * 64;
         chunkData[o] = c;
         chunkData[o + 1] = c * REFL_HITLIGHT_CHUNK_SIZE;
-        chunkData[o + 2] = REFL_HITLIGHT_CHUNK_SIZE;
+        chunkData[o + 2] = hlChunkCap;
         chunkData[o + 3] = 0;
       }
       for (let c = 0; c < REFL_FAST_MAX_CHUNKS; c++) {
         const o = (REFL_HITLIGHT_MAX_CHUNKS + c) * 64;
         chunkData[o] = c;
         chunkData[o + 1] = c * REFL_FAST_CHUNK_SIZE;
-        chunkData[o + 2] = REFL_FAST_CHUNK_SIZE;
+        chunkData[o + 2] = fastChunkCap;
         chunkData[o + 3] = 1;
       }
       this.device.queue.writeBuffer(chunkUniforms, 0, chunkData);
@@ -1604,26 +1652,22 @@ export class HybridReflectionsRuntime {
         Math.max(4, capacity.rayQueueCapacity * 4),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const hlChunkCap = Math.min(capacity.rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
-      const fastChunkCap = Math.min(capacity.rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
       const hitWorkBytes = Math.max(
         capacity.rayQueueCapacity * 4,
-        fastChunkCap * 48,
-        hlChunkCap * GI_SCENE_HIT_BYTES
+        fastChunkCap * 52,
+        hlChunkCap * (GI_SCENE_HIT_BYTES + 4)
       );
       const hitWorkBuf = makeBuf(
-        "miss scratch / chunked HitLight / A-Trous L2",
+        "miss scratch / chunked HitLight+MirrorList / A-Trous L2",
         hitWorkBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const hlGeoMat = makeBuf(
-        "chunked cwbvh geo/mat 16B",
-        Math.max(16, fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES),
-        GPUBufferUsage.STORAGE
-      );
-      const hlMatBuf = makeBuf(
-        "chunked GiSceneMaterial 48B",
-        Math.max(48, hlChunkCap * GI_SCENE_MATERIAL_BYTES),
+      const hlTexGeoBytes = Math.ceil(Math.max(16, hlChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
+      const hlTexMatBytes = Math.max(48, hlChunkCap * GI_SCENE_MATERIAL_BYTES);
+      const hlFastGeoBytes = Math.max(16, fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES);
+      const hlScratch = makeBuf(
+        "chunked cwbvh geo/mat + GiSceneMaterial disjoint scratch",
+        Math.max(hlFastGeoBytes, hlTexGeoBytes + hlTexMatBytes),
         GPUBufferUsage.STORAGE
       );
       const secondaryBase = makeBuf(
@@ -1649,8 +1693,8 @@ export class HybridReflectionsRuntime {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       const l23Args = makeBuf(
-        "sparse glossy L2/L3 indirect args",
-        16,
+        "per-chunk mirrorBounce / sparse glossy L2/L3 indirect args",
+        REFL_HITLIGHT_MAX_CHUNKS * 16,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       );
       const counts = makeBuf(
@@ -1689,9 +1733,10 @@ export class HybridReflectionsRuntime {
         rawAndAux,
         rayAndMissBuf,
         hitWorkBuf,
-        hlGeoMat,
-        hlMatBuf,
+        hlScratch,
+        hlTexGeoBytes,
         hlChunkCap,
+        fastChunkCap,
         secondaryBase,
         activeTiles,
         glossyTiles,
@@ -2055,7 +2100,16 @@ export class HybridReflectionsRuntime {
         (!wf.materials.virtual || vtFeedback !== undefined));
 
     if (canRunChunkedCwbvh) {
+      encoder.clearBuffer(set.l23Args);
       const chunkUniformBinding = { buffer: set.chunkUniforms, offset: 0, size: 16 };
+      const hlGeoRange = useFastConstant
+        ? { buffer: set.hlScratch, offset: 0, size: Math.max(16, set.fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES) }
+        : { buffer: set.hlScratch, offset: 0, size: Math.max(16, set.hlChunkCap * REFL_CWBVH_GEO_MAT_BYTES) };
+      const hlMatRange = {
+        buffer: set.hlScratch,
+        offset: set.hlTexGeoBytes,
+        size: Math.max(48, set.hlChunkCap * GI_SCENE_MATERIAL_BYTES)
+      };
       const cwbvhG0 = this.groups.create(this.device, {
         layout: this.programs.cwbvhG0Layout,
         entries: [
@@ -2067,14 +2121,14 @@ export class HybridReflectionsRuntime {
           { binding: 5, resource: { buffer: set.secondaryBase } },
           { binding: 6, resource: this.view(input.gbufRt2) },
           { binding: 7, resource: this.view(input.depth) },
-          { binding: 8, resource: { buffer: set.hlGeoMat } },
+          { binding: 8, resource: hlGeoRange },
           { binding: 9, resource: { buffer: set.hitWorkBuf } }
         ]
       });
       const lightGrid = wf!.lightGrid ?? null;
       const clouds = input.atmosphere?.clouds ?? null;
       const directEvalG0 = this.groups.create(this.device, {
-        layout: this.programs.directEvalG0Layout,
+        layout: useFastConstant ? this.programs.directEvalG0Layout : this.programs.directEvalTexG0Layout,
         entries: [
           { binding: 0, resource: { buffer: set.uniform } },
           { binding: 1, resource: { buffer: set.args } },
@@ -2082,8 +2136,8 @@ export class HybridReflectionsRuntime {
           { binding: 3, resource: { buffer: set.rawAndAux } },
           { binding: 4, resource: { buffer: set.rayAndMissBuf } },
           { binding: 5, resource: { buffer: set.secondaryBase } },
-          { binding: 6, resource: { buffer: useFastConstant ? wf!.shadowOpticsBuffer! : set.hlMatBuf } },
-          { binding: 7, resource: { buffer: set.hlGeoMat } },
+          { binding: 6, resource: useFastConstant ? { buffer: wf!.shadowOpticsBuffer! } : hlMatRange },
+          { binding: 7, resource: hlGeoRange },
           { binding: 8, resource: { buffer: set.hitWorkBuf } },
           { binding: 9, resource: this.view(input.gbufRt1) },
           { binding: 10, resource: this.view(input.gbufRt2) },
@@ -2108,8 +2162,21 @@ export class HybridReflectionsRuntime {
           { binding: 1, resource: { buffer: set.args } },
           { binding: 2, resource: chunkUniformBinding },
           { binding: 3, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
-          { binding: 4, resource: { buffer: set.hlGeoMat } },
-          { binding: 5, resource: { buffer: set.hitWorkBuf } }
+          { binding: 4, resource: hlGeoRange },
+          { binding: 5, resource: { buffer: set.hitWorkBuf } },
+          { binding: 6, resource: { buffer: set.l23Args } }
+        ]
+      });
+      const mirrorBounceG0 = this.groups.create(this.device, {
+        layout: this.programs.mirrorBounceG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: chunkUniformBinding },
+          { binding: 3, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 4, resource: hlGeoRange },
+          { binding: 5, resource: { buffer: set.hitWorkBuf } },
+          { binding: 6, resource: { buffer: set.l23Args } }
         ]
       });
       const shadeCwbvhG0 = this.groups.create(this.device, {
@@ -2123,14 +2190,14 @@ export class HybridReflectionsRuntime {
           { binding: 5, resource: this.view(input.depth) },
           { binding: 6, resource: { buffer: input.currentExposure, size: 4 } },
           { binding: 7, resource: { buffer: set.rayAndMissBuf } },
-          { binding: 8, resource: { buffer: set.hlGeoMat } },
+          { binding: 8, resource: hlGeoRange },
           { binding: 9, resource: { buffer: set.hitWorkBuf } },
           { binding: 10, resource: this.linearSampler }
         ]
       });
 
       if (useFastConstant) {
-        // M4 Zero-Overflow Constant-Material Fast Path: <= 14 chunks x 45,056 rays.
+        // M4 Zero-Overflow Constant-Material Fast Path: <= 16 chunks x 36,864 rays.
         // Chunk 0 is split into distinct Roofline scopes (390 TraceCwbvh8 / 393 HitLight / 392 ShadeWorld)
         // for honest per-pass attribution; chunks 1..N-1 run fused inside scope 396 (Refl/HitLightOverflow).
         const numFastChunks = Math.min(
@@ -2160,9 +2227,9 @@ export class HybridReflectionsRuntime {
 
         if (mirrorBouncePipe !== null) {
           hitLightPass0.setPipeline(mirrorBouncePipe);
-          hitLightPass0.setBindGroup(0, directShadowG0, [dynOff0]);
+          hitLightPass0.setBindGroup(0, mirrorBounceG0, [dynOff0]);
           hitLightPass0.setBindGroup(1, cwbvhG1!);
-          hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.l23Args, 0);
         }
         if (pending.revertRoughnessC1) {
           // Keep scope 392 unique for shadeSdfPass when revert.m4-roughness-c1 also dispatches SDF fallback.
@@ -2209,9 +2276,9 @@ export class HybridReflectionsRuntime {
 
             if (mirrorBouncePipe !== null) {
               overflowPass.setPipeline(mirrorBouncePipe);
-              overflowPass.setBindGroup(0, directShadowG0, [dynOff]);
+              overflowPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
               overflowPass.setBindGroup(1, cwbvhG1!);
-              overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+              overflowPass.dispatchWorkgroupsIndirect(set.l23Args, c * 16);
             }
 
             overflowPass.setPipeline(shadeCwbvhPipe!);
@@ -2233,7 +2300,7 @@ export class HybridReflectionsRuntime {
             { binding: 3, resource: { buffer: set.rawAndAux } },
             { binding: 4, resource: { buffer: set.rayAndMissBuf } },
             { binding: 5, resource: { buffer: set.secondaryBase } },
-            { binding: 6, resource: { buffer: set.hlGeoMat } },
+            { binding: 6, resource: hlGeoRange },
             { binding: 7, resource: { buffer: set.hitWorkBuf, size: set.hlChunkCap * GI_SCENE_HIT_BYTES } },
             { binding: 8, resource: this.view(input.gbufRt1) },
             { binding: 9, resource: this.view(input.gbufRt2) },
@@ -2272,7 +2339,7 @@ export class HybridReflectionsRuntime {
           wf!.materials!.encode(
             pending.command!,
             set.hitWorkBuf,
-            set.hlMatBuf,
+            set.hlScratch,
             false,
             vtFeedback,
             set.hlChunkCap,
@@ -2281,7 +2348,9 @@ export class HybridReflectionsRuntime {
             off32,
             393,
             "Refl/HitLight",
-            cwbvhPass
+            cwbvhPass,
+            0,
+            set.hlTexGeoBytes
           );
 
           cwbvhPass.setPipeline(directEvalPipe!);
@@ -2296,9 +2365,9 @@ export class HybridReflectionsRuntime {
 
           if (mirrorBouncePipe !== null) {
             cwbvhPass.setPipeline(mirrorBouncePipe);
-            cwbvhPass.setBindGroup(0, directShadowG0, [dynOff]);
+            cwbvhPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
             cwbvhPass.setBindGroup(1, cwbvhG1!);
-            cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+            cwbvhPass.dispatchWorkgroupsIndirect(set.l23Args, c * 16);
           }
 
           cwbvhPass.setPipeline(shadeCwbvhPipe!);
@@ -2451,7 +2520,7 @@ export class HybridReflectionsRuntime {
       atrous2Pipe !== undefined &&
       atrous3Pipe !== undefined;
     if (runAtrous) {
-      encoder.clearBuffer(set.l23Args);
+      encoder.clearBuffer(set.l23Args, 0, 16);
       const atrousG0 = this.groups.create(this.device, {
         layout: this.programs.atrousG0Layout,
         entries: [

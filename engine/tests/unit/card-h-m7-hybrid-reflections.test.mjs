@@ -337,7 +337,10 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
   assert.ok(directEval.includes("refl_hl_eval_local_light("), "DirectEval must run unbiased RIS over GiLightGrid");
   assert.ok(directEval.includes("cloud_solar_world("), "M4 DirectEval must attenuate sun irradiance by cloud_solar_world");
   assert.ok(directShadow.includes("sh_trace_shadow_ray("), "DirectShadow must trace lean CWBVH-8 sun and local shadow rays");
+  assert.ok(directShadow.includes("wg_mb_cnt"), "DirectShadow must workgroup-compact MirrorBounce rays");
   assert.ok(mirrorBounce.includes("rfr_trace_ray("), "MirrorBounce must trace dedicated multi-hop CWBVH-8 mirror rays");
+  assert.ok(mirrorBounce.includes("mirror_args"), "MirrorBounce must consume compacted per-chunk mirror_args");
+  assert.ok(reflPrepareWorldArgsWgsl().includes("ci += 64u"), "PrepareWorldArgs must stride-64 populate all HitLight chunk args");
   assert.ok(directShadowTrans.includes("GI_CWBVH8_MASK_TRANSPARENT_TINT") || directShadowTrans.includes("| 4u"));
   assert.ok(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), "M4 slim ShadeWorld must use bounded <=9-probe SHaRC indirect radiance");
   assert.ok(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("));

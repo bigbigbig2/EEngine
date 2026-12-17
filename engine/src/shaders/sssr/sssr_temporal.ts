@@ -656,8 +656,8 @@ fn main(
           let mean_rgb = length(mean);
           let is_glossy_shift =
             (total >= 4.0) &&
-            (rgb_shift > 0.80) &&
-            (dev_rgb < max(mean_rgb * 0.30, 0.03));
+            (rgb_shift > 0.84) &&
+            (dev_rgb < max(mean_rgb * 0.24, 0.025));
           // Symmetric variance-gated light-switch detector for sharp mirrors / low-variance regions.
           let is_uniform_shift =
             ((rel_shift > 0.75) &&
@@ -677,12 +677,16 @@ fn main(
 
           // On static sharp mirrors (r < 0.10):
           // - Untraced sub-pixel (!has_own_sample): preserve pixel's own exact native-res history untouched (hw = 1.0).
-          // - First own-traced sample after frame-0 3x3 fill (count <= 4): flush frame-0 blur immediately (hw = 0.0)!
+          // - First 4 frames (shared 2x2 quad counter <= 3.5): flush frame-0 3x3 fill on all 4 sub-pixels -> 100% MTF50!
+          // - After frame 4: true per-subpixel sample count is floor(count / 4) -> unbiased 1/N average on stochastic b2!
           if (curr_alpha < 0.01 && static_all > 0.5 && !is_uniform_shift) {
             if (!has_own_sample) {
               history_weight = 1.0;
             } else if (selected.statistics.y <= 3.5) {
               history_weight = 0.0;
+            } else {
+              let own_n = max(floor(count * 0.25), 1.0);
+              history_weight = min(1.0 - 1.0 / own_n, max_hw);
             }
           } else if (!has_own_sample && (no_disocc_jump > 0.25 || glossy_static > 0.5)) {
             history_weight = clamp(max(history_weight, mix(0.82, 0.96, static_all)), 0.0, max_hw);
@@ -1129,11 +1133,12 @@ fn main(
       surf = refl_denoise_read_surface(full_px);
       if (surf.eligible) {
         curr_r = sqrt(max(surf.alpha, 0.0));
+        let is_stoch_b2 = refl_aux_is_sdf(aux_y);
         wg_at_rad[inner_slot] = center_packed;
         wg_at_z[inner_slot] = surf.z;
         wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
         wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
-        if (curr_r > 0.04) {
+        if (curr_r > 0.04 || is_stoch_b2) {
           if (curr_r > 0.065) {
             atomicStore(&wg_any_glossy, 1u);
           }
@@ -1153,7 +1158,9 @@ fn main(
           grazing = 1.0 - saturate(abs(dot(view_n, view_dir_v)));
           let cone_px = (hit_dist * (2.2 * surf.alpha) / max(d_s + hit_dist, 0.1)) * f32(frame.work.y) * 0.5;
           let whip_boost = select(0.0, 1.0, cur_age < 5.0 && curr_r >= 0.045);
-          eff_cone_px = max(cone_px, whip_boost * 2.4);
+          // Sharp mirrors reflecting a stochastic rough metallic 2nd bounce (r_hit >= 0.12) get a tight L1-only
+          // coplanar 3x3 LDS denoise without touching sharp deterministic bars (is_stoch_b2 == false) or L2/L3!
+          eff_cone_px = max(max(cone_px, whip_boost * 2.4), select(0.0, 1.6, is_stoch_b2));
           if (eff_cone_px >= min_cone_for_stride) {
             needs_filter = true;
             atomicStore(&wg_any_filter, 1u);
@@ -1235,8 +1242,9 @@ fn main(
       let lobe_exp = clamp(1.0 / max(0.20 * surf.alpha, 0.012), 8.0, 96.0);
       let plane_tol = max(0.025, 0.008 * d_s * (1.0 + 2.5 * grazing));
       let plane_hard = plane_tol * 3.0;
-      let sigma_r = max(0.05, 0.24 * curr_r);
-      let luma_stop_w = 1.0 - smoothstep(0.05, 0.11, curr_r);
+      let sigma_r = select(max(0.05, 0.24 * curr_r), 0.02, curr_r <= 0.04);
+      let max_dr = select(0.16, 0.03, curr_r <= 0.04);
+      let luma_stop_w = select(1.0 - smoothstep(0.05, 0.11, curr_r), 0.0, curr_r <= 0.04);
       let phi_l = max(0.60, 3.5 * sqrt(cur_var) + select(0.0, 1.5, cur_age < 6.0));
       let inv_p00 = frame.inv_projection[0].x;
       let inv_p11 = frame.inv_projection[1].y;
@@ -1276,7 +1284,7 @@ fn main(
           }
           let nr = f32(n_meta & 0xffffu) * (1.0 / 65535.0);
           let dr = abs(nr - curr_r);
-          if (dr > 0.16) {
+          if (dr > max_dr) {
             continue;
           }
           let nx = pixel.x + ox;

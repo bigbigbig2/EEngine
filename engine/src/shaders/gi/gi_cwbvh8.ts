@@ -2505,12 +2505,22 @@ fn sh_trace_shadow_ray(
  * - `filterOrdinal == 0xffffffffu`: intersects all active instances matching `rayMask` (opaque / refractive).
  * - `filterOrdinal != 0xffffffffu`: intersects ONLY triangles of that single solid instance (for exact exit & TIR!).
  */
+export interface GiCwbvh8RefractTraceOptions {
+  readonly leanOpaque?: boolean;
+  readonly needGeoAttrs?: boolean;
+  readonly allowAnyHit?: boolean;
+}
+
 export function giCwbvh8RefractTraceInlineWgsl(
   wgSize = 64,
   groupIndex = 1,
   includeInstanceRecord = true,
-  stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH
+  stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH,
+  options: GiCwbvh8RefractTraceOptions = {}
 ): string {
+  const leanOpaque = options.leanOpaque === true;
+  const needGeoAttrs = options.needGeoAttrs !== false;
+  const allowAnyHit = options.allowAnyHit !== false || !leanOpaque;
   return /* wgsl */ `
 ${includeInstanceRecord ? GPU_INSTANCE_RECORD_WGSL : ""}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
@@ -2665,7 +2675,19 @@ fn rfr_trace_ray(
   var blasSteps = 0u;
   var runLoop = true;
 
-  if (filterOrdinal != 0xffffffffu) {
+  ${
+    leanOpaque
+      ? `if (shi_top[1].occupied == 0u) {
+      return result;
+    }
+    let rootSpan = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[1].low, shi_top[1].high, vec2f(tMin, bestT));
+    if (rootSpan.x > rootSpan.y) {
+      result.escaped = true;
+      return result;
+    }
+    wg_rfr_ctx[lid] = 1u;
+    wg_rfr_ctx[${wgSize}u + lid] = 0u;`
+      : `if (filterOrdinal != 0xffffffffu) {
     // Fast direct BLAS entry for single-instance dual-interface exit & TIR (0 TLAS traversal!)
     if (filterOrdinal >= arrayLength(&shi_instance_cwbvh)) {
       return result;
@@ -2698,6 +2720,7 @@ fn rfr_trace_ray(
     }
     wg_rfr_ctx[lid] = 1u;
     wg_rfr_ctx[${wgSize}u + lid] = 0u;
+  }`
   }
 
   while (runLoop) {
@@ -2725,11 +2748,15 @@ fn rfr_trace_ray(
             isTransparent
           );
           let matSlot = shi_instances[ordinal].material_handle;
-          var okRefr = true;
+          ${
+            leanOpaque
+              ? `let okRefr = true;`
+              : `var okRefr = true;
           if (requireRefractive) {
             okRefr = matSlot < arrayLength(&shi_optics) && bitcast<f32>(shi_optics[matSlot].optMeta.w) > 0.01;
+          }`
           }
-          let okShadow = !requireCastsShadow || (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u;
+          let okShadow = ${allowAnyHit ? `!requireCastsShadow || (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u` : "true"};
           if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && okShadow && (rayMask & instClassMask) != 0u && okRefr) {
             let worldBox = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[tlasNode].low, shi_top[tlasNode].high, vec2f(tMin, bestT));
             if (worldBox.x <= worldBox.y) {
@@ -2803,8 +2830,22 @@ fn rfr_trace_ray(
         let e2 = vec3f(shi_cwbvh8_tris[triIdx].v2x, shi_cwbvh8_tris[triIdx].v2y, shi_cwbvh8_tris[triIdx].v2z) - v0;
         let triHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));
         if (triHit.x > 0.0 && triHit.x < bestT) {
-          let triOrigWord = shi_cwbvh8_tri_orig[triIdx];
-          let origTri = triOrigWord >> 7u;
+          var triOrigWord = 0u;
+          var origTri = 0u;
+          ${
+            leanOpaque
+              ? needGeoAttrs
+                ? `if (curIsAlpha || !requireRefractive) {
+            triOrigWord = shi_cwbvh8_tri_orig[triIdx];
+            origTri = triOrigWord >> 7u;
+          }`
+                : `if (curIsAlpha) {
+            triOrigWord = shi_cwbvh8_tri_orig[triIdx];
+            origTri = triOrigWord >> 7u;
+          }`
+              : `triOrigWord = shi_cwbvh8_tri_orig[triIdx];
+          origTri = triOrigWord >> 7u;`
+          }
           if (curIsAlpha) {
             var ommState = 1u;
             var ommBase = 0xffffffffu;
@@ -2827,7 +2868,7 @@ fn rfr_trace_ray(
           }
           result.hit = true;
           result.hitT = triHit.x;
-          if (anyHit) {
+          if (${allowAnyHit ? "anyHit" : "false"}) {
             return result;
           }
           bestT = triHit.x;
@@ -2835,11 +2876,15 @@ fn rfr_trace_ray(
           bestLocalN = cross(e1, e2);
           result.ordinal = curOrdinal;
           result.matSlot = curMatSlot;
-          result.origTriIdx = origTri;
+          ${
+            needGeoAttrs
+              ? `result.origTriIdx = origTri;
           result.dirBase = leaf.directoryBase;
           result.leafRow = leaf.row;
           result.localPrim = triOrigWord & 127u;
-          result.baryUV = triHit.yz;
+          result.baryUV = triHit.yz;`
+              : ""
+          }
         }
       }
     } else if (nodeGroup >= 0x01000000u) {
@@ -2948,9 +2993,7 @@ fn rfr_trace_ray(
       sp--;
       nodeGroup = wg_rfr_stack[sp * ${wgSize}u + lid];
     } else {
-      if (filterOrdinal != 0xffffffffu) {
-        break;
-      }
+      ${leanOpaque ? "" : `if (filterOrdinal != 0xffffffffu) { break; }`}
       inBlas = false;
       runLoop = rfr_tlas_ascend(lid);
     }
