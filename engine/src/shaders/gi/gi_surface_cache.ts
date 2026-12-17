@@ -697,6 +697,45 @@ fn gi_surface_cache_write_identity(slot: u32, cell: vec3i, axis: u32, lod: u32) 
   gi_surface_cache_geometry[base + 1u] = bitcast<u32>(cell.y);
   gi_surface_cache_geometry[base + 2u] = bitcast<u32>(cell.z);
   gi_surface_cache_geometry[base + 3u] = gi_surface_cache_pack_identity_meta(axis, lod);
+  let dirIdx = GI_SURFACE_CACHE_CAPACITY * 8u + slot;
+  if dirIdx < arrayLength(&gi_surface_cache_geometry) {
+    gi_surface_cache_geometry[dirIdx] = 0u;
+  }
+}
+
+fn gi_surface_cache_canon_normal(axis: u32) -> vec3f {
+  if axis == 0u { return vec3f(1.0, 0.0, 0.0); }
+  if axis == 1u { return vec3f(-1.0, 0.0, 0.0); }
+  if axis == 2u { return vec3f(0.0, 1.0, 0.0); }
+  if axis == 3u { return vec3f(0.0, -1.0, 0.0); }
+  if axis == 4u { return vec3f(0.0, 0.0, 1.0); }
+  return vec3f(0.0, 0.0, -1.0);
+}
+
+// Duff et al. 2017 orthonormal basis matching gi_probe_basis for canonical axis frame (immune to n.z == 0 sign flips).
+fn gi_surface_cache_hemi_basis(n: vec3f) -> mat3x3f {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bit = vec3f(b, s + n.y * n.y * a, -n.y);
+  return mat3x3f(t, bit, n);
+}
+
+// Encodes worldDir into the 4x4 coarse hemisphere octahedral block [0..15] of canonical axis frame (or -1 if grazing/back).
+fn gi_surface_cache_dir_block16(axis: u32, worldDir: vec3f) -> i32 {
+  let cn = gi_surface_cache_canon_normal(axis);
+  let lz = dot(cn, worldDir);
+  if lz <= 0.01 { return -1; }
+  let basis = gi_surface_cache_hemi_basis(cn);
+  let lx = dot(basis[0], worldDir);
+  let ly = dot(basis[1], worldDir);
+  let p = vec2f(lx, ly) / max(abs(lx) + abs(ly) + lz, 1e-7);
+  let octE = vec2f(p.x + p.y, p.x - p.y);
+  let u = clamp(octE * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(0.9999));
+  let bx = min(u32(u.x * 4.0), 3u);
+  let by = min(u32(u.y * 4.0), 3u);
+  return i32((by << 2u) | bx);
 }
 
 fn gi_surface_cache_identity_matches(slot: u32, cell: vec3i, axis: u32, lod: u32) -> bool {
@@ -2193,11 +2232,11 @@ fn gi_surface_cache_find_ready_readonly_at_lod(p: vec3f, axis: u32, lod: u32) ->
   return gi_surface_cache_find_ready_readonly_cell(cell, axis, lod);
 }
 
-/** Read-only 2x2 tangent-plane bilinear interpolation of indirect irradiance
+/** Read-only 4x4 C1-quartic tangent-plane coplanar filter of indirect irradiance
  * (E_ind, excluding direct E_loc which NativeSurface shades directly) at an explicit LOD.
- * Straddle-safe across integer cell planes ({n0, nAlt}) with thin-wall normal/plane guard,
- * and accepts dirty-clamped warm cells (ind.w > 0.05) so smooth/dynamic invalidations never
- * drop thin grazing faces into unresolved black holes. */
+ * Straddle-safe across integer cell planes ({n0, nAlt}) with strict coplanar normal/plane guard,
+ * zero atomics, and 12.5:1 mature-cell weighting over 1-ray newborns so grazing faces and
+ * silhouette blind spots never exhibit 1-ray raw-MC mosaic blocks. */
 fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, n: vec3f, axis: u32, lod: u32) -> vec4f {
   let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
   let posCell = p / s;
@@ -2206,7 +2245,8 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, n: vec3f, axis: u3
   let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
   let n0 = i32(floor(posN));
   let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
-  let planeTol = 0.65 * s;
+  let planeTol = 0.48 * s;
+  let outerPlaneTol = 0.36 * s;
   var uAxis = 0u;
   var vAxis = 2u;
   if nAxis == 0u {
@@ -2219,8 +2259,10 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, n: vec3f, axis: u3
     uAxis = 0u;
     vAxis = 1u;
   }
-  let uF = posCell[uAxis] - 0.5;
-  let vF = posCell[vAxis] - 0.5;
+  let pu = posCell[uAxis];
+  let pv = posCell[vAxis];
+  let uF = pu - 0.5;
+  let vF = pv - 0.5;
   let u0 = i32(floor(uF));
   let v0 = i32(floor(vF));
   let fu = uF - f32(u0);
@@ -2228,59 +2270,84 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, n: vec3f, axis: u3
 
   var acc = vec3f(0.0);
   var wSum = 0.0;
-  for (var dv = 0; dv <= 1; dv++) {
-    for (var du = 0; du <= 1; du++) {
-      var bestInd = vec4f(0.0);
-      var bestPlaneD = planeTol;
-      for (var ns = 0u; ns < 2u; ns++) {
-        var c = baseCell;
-        c[nAxis] = select(n0, nAlt, ns == 1u);
-        c[uAxis] = u0 + du;
-        c[vAxis] = v0 + dv;
-        let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
-        if slot < 0 {
-          continue;
-        }
-        let uSlot = u32(slot);
-        let g = gi_surface_cache_read_geometry(uSlot);
-        if dot(g.normal, n) < 0.5 {
-          continue;
-        }
-        let planeD = abs(dot(g.position - p, n));
-        if planeD > bestPlaneD {
-          continue;
-        }
-        let ind = gi_surface_cache_read_indirect(uSlot);
-        if ind.w <= 0.05 {
-          continue;
-        }
+  var covSum = 0.0;
+  // Runtime-bounded single loop over 4x4 tangent taps prevents DXC from unrolling 32x hash lookups
+  // across every caller (gi_edge_stabilize, cwbvh_shade, world_trace), keeping PSO cold-compile fast.
+  let tapCount = select(16u, 0u, lod > 4u);
+  for (var tap = 0u; tap < tapCount; tap++) {
+    let du = i32(tap & 3u) - 1;
+    let dv = i32(tap >> 2u) - 1;
+    let cu = u0 + du;
+    let cv = v0 + dv;
+    let duF = (f32(cu) + 0.5) - pu;
+    let dvF = (f32(cv) + 0.5) - pv;
+    let tu = max(1.0 - duF * duF * 0.25, 0.0);
+    let tv = max(1.0 - dvF * dvF * 0.25, 0.0);
+    let kw = (tu * tu) * (tv * tv);
+    if kw <= 1e-4 {
+      continue;
+    }
+    let isCore = du >= 0 && du <= 1 && dv >= 0 && dv <= 1;
+    let by = select(1.0 - fv, fv, dv == 1);
+    let cellMinDot = select(0.85, 0.72, isCore);
+    let cellPlaneTol = select(outerPlaneTol, planeTol, isCore);
+    var bestInd = vec4f(0.0);
+    var bestPlaneD = cellPlaneTol;
+    let nsMax = select(2u, 0u, kw <= 1e-4);
+    for (var ns = 0u; ns < nsMax; ns++) {
+      var c = baseCell;
+      c[nAxis] = select(n0, nAlt, ns == 1u);
+      c[uAxis] = cu;
+      c[vAxis] = cv;
+      let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
+      if slot < 0 {
+        continue;
+      }
+      let uSlot = u32(slot);
+      let g = gi_surface_cache_read_geometry(uSlot);
+      if dot(g.normal, n) < cellMinDot {
+        continue;
+      }
+      let planeD = abs(dot(g.position - p, n));
+      if planeD > bestPlaneD {
+        continue;
+      }
+      let ind = gi_surface_cache_read_indirect(uSlot);
+      if ind.w <= 0.05 {
+        continue;
+      }
+      if bestInd.w <= 0.05 || ind.w > bestInd.w {
         bestInd = ind;
         bestPlaneD = planeD;
-        if ns == 0u && ind.w >= 1.0 && planeD <= 0.35 * s {
-          break;
-        }
       }
-      if bestInd.w <= 0.05 {
-        continue;
+      if ns == 0u && bestInd.w >= 4.0 && planeD <= 0.35 * s {
+        break;
       }
-      // Dirty-clamped cells (ind.w == GI_SURFACE_CACHE_DUAL_RESET_COUNT = 0.2) retain valid warm
-      // prior E_ind.xyz; keep their coverage weight >= 0.45 so gi_world_irradiance never drops to
-      // ready = false during continuous light/object motion while still down-weighting 1-ray newborns.
-      let convW = select(
-        max(saturate(bestInd.w * 0.25), 0.35),
-        0.55,
-        bestInd.w < 0.95
-      );
-      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1) * convW;
-      if bw <= 1e-4 {
-        continue;
-      }
-      acc += max(bestInd.xyz, vec3f(0.0)) * bw;
-      wSum += bw;
+    }
+    if bestInd.w <= 0.05 {
+      continue;
+    }
+    // Dirty-clamped cells (ind.w == 0.2) retain valid warm prior E_ind.xyz; down-weight unconverged
+    // 1-ray newborns (ind.w == 1.0 -> 0.08) 12.5:1 against mature cells (ind.w >= 8 -> 1.0) so a
+    // single outlier ray never creates a bright blue/orange/black tile on a grazing face.
+    let matW = select(
+      max(saturate(bestInd.w * 0.125), 0.08),
+      0.45,
+      bestInd.w < 0.95
+    );
+    let planeW = max(1.0 - bestPlaneD / (cellPlaneTol + 0.02 * s), 0.15);
+    let bw = kw * matW * planeW;
+    acc += max(bestInd.xyz, vec3f(0.0)) * bw;
+    wSum += bw;
+    if isCore {
+      let coreCov = select(1.0 - fu, fu, du == 1) * by * select(max(saturate(bestInd.w * 0.25), 0.35), 0.55, bestInd.w < 0.95);
+      covSum += coreCov;
+    } else {
+      covSum += kw * 0.35;
     }
   }
-  if wSum > 1e-4 {
-    return vec4f(acc / wSum, clamp(wSum, 0.0, 1.0));
+  if wSum > 1e-5 {
+    return vec4f(acc / wSum, clamp(covSum, 0.0, 1.0));
   }
   return vec4f(0.0);
 }
@@ -3070,9 +3137,13 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
       // (strictly sample-count-based, radiance-blind & symmetric; never competes with isPending in Tier 0).
       var indW = 8.0;
       var needsWarmup = false;
-      if nextState == GI_SURFACE_CACHE_STATE_READY && (recent || direct) && !(dirtyDrainActive && !owesDirtyUpdate) {
+      if nextState == GI_SURFACE_CACHE_STATE_READY && (recent || direct || windowed) {
         indW = gi_surface_cache_read_indirect(i).w;
-        if recent && !(queueFix && direct) {
+        if indW < 4.0 {
+          // Always graduate unconverged <4-ray READY cells (even during dirty drain or after birth window)
+          // so grazing side faces never stay frozen at cnt = 1-2 raw Monte Carlo outliers.
+          needsWarmup = true;
+        } else if recent && !(queueFix && direct) && !(dirtyDrainActive && !owesDirtyUpdate) {
           needsWarmup = indW < select(6.0, 8.0, queueFix);
         }
       }
@@ -3779,6 +3850,10 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   if cellIndex == GI_SURFACE_CACHE_SENTINEL {
     gi_surface_cache_staging[i * 2u] = vec4f(0.0);
     gi_surface_cache_staging[i * 2u + 1u] = vec4f(0.0);
+    let dirTailIdx = GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2u + i;
+    if dirTailIdx < arrayLength(&gi_surface_cache_staging) {
+      gi_surface_cache_staging[dirTailIdx] = vec4f(0.0);
+    }
     return;
   }
   let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
@@ -3867,6 +3942,12 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let kRays = clamp(rayControl & 0xffu, 1u, 8u);
   var bounceSum = vec3f(0.0);
   var validRays = 0u;
+  var skyHotMask = 0u;
+  var brightHotMask = 0u;
+  let cellAxis = gi_surface_cache_axis(geometry.normal);
+  let cellIndPrev = gi_surface_cache_read_indirect(cellIndex);
+  let avgRayLum = dot(max(cellIndPrev.xyz, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * (1.0 / GI_SURFACE_CACHE_PI);
+  let brightThresh = max(avgRayLum * 2.5, 0.04);
   let queueFixBounce = (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_QUEUE_FIX) != 0u;
   for (var k = 0u; k < kRays; k++) {
     let rawSeq = (gi_surface_cache_frame_control.frameIndex * kRays + k) & 0x3fffffu;
@@ -3875,6 +3956,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, xi0);
     let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
     var rayValid = false;
+    var rayIsSky = false;
     var rayRadiance = vec3f(0.0);
     if bounceHit.kind == 0u {
       // R4a: create the cell on the projected surface point only; the air-side stand-off point is a
@@ -3912,11 +3994,20 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       }
     } else if bounceHit.kind == 1u {
       rayValid = true;
+      rayIsSky = true;
       rayRadiance = gi_environment(origin, bounceDirection);
     }
     if rayValid {
       validRays++;
       bounceSum += rayRadiance;
+      let rayLum = dot(max(rayRadiance, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+      if rayIsSky && rayLum > 0.01 {
+        let b16 = gi_surface_cache_dir_block16(cellAxis, bounceDirection);
+        if b16 >= 0 { skyHotMask |= 1u << u32(b16); }
+      } else if !rayIsSky && rayLum > brightThresh {
+        let b16 = gi_surface_cache_dir_block16(cellAxis, bounceDirection);
+        if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
+      }
     }
   }
   let revertEnergyTrace = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
@@ -3948,6 +4039,10 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   // Flags travel as an exact small integer (bits[0:8) flags, bits[8:12) valid bounce rays), not a bitcast denormal.
   gi_surface_cache_staging[i * 2u] = vec4f(f32(flags | (min(validRays, 15u) << 8u) | diag), bounceRadiance);
   gi_surface_cache_staging[i * 2u + 1u] = vec4f(localIrradiance, sunFraction);
+  let dirTailIdx = GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2u + i;
+  if dirTailIdx < arrayLength(&gi_surface_cache_staging) {
+    gi_surface_cache_staging[dirTailIdx] = vec4f(f32(skyHotMask), f32(brightHotMask), 0.0, 0.0);
+  }
 }
 
 /**
@@ -4037,12 +4132,13 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     let storedEpoch = bitcast<u32>(unpacked.y);
     let visible = select(select(0.0, 1.0, (flags & GI_SURFACE_CACHE_SUN_VISIBLE) != 0u), stagingLocal.w,
       (flags & GI_SURFACE_CACHE_SUN_VSM) != 0u);
-    // Flush coarse-SDF visibility recorded before fine SDF pages finished streaming (~f80) or while
-    // dynamic occluders (e.g. skylight shutter / moving box) are active; purely uniform-indexed & symmetric.
+    // Flush coarse-SDF visibility quickly on discrete light steps (alpha = 1.0); during continuous dynamic
+    // occluder motion (shutter / moving box) use alpha = 0.45 (95% converged in 5 frames = 80 ms, while cutting
+    // binary 0/1 jittered shadow-edge strobing variance by 3.4x); purely uniform-indexed & symmetric.
     let vSunAlpha = select(
-      GI_SURFACE_CACHE_V_SUN_ALPHA,
+      select(GI_SURFACE_CACHE_V_SUN_ALPHA, 0.45, dynamicScene),
       1.0,
-      (explicitWindowCap > 0u && explicitWindowCap <= 8u) || dynamicScene
+      explicitWindowCap > 0u && explicitWindowCap <= 8u
     );
     let newVsun = select(mix(unpacked.x, visible, vSunAlpha), visible, storedEpoch != currentEpoch);
     gi_surface_cache_sun[cellIndex] = gi_surface_cache_pack_sun(newVsun, currentEpoch);
@@ -4052,7 +4148,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     let indirect = gi_surface_cache_read_indirect(cellIndex);
     let respStage = gi_surface_cache_frame_control.pad0;
     let queueFixSteadyCap = select(GI_SURFACE_CACHE_N_MAX, 20.0, (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_QUEUE_FIX) != 0u);
-    var maxCount = select(select(queueFixSteadyCap, 6.0, respStage >= 2u), 2.0, respStage == 1u);
+    var maxCount = select(select(queueFixSteadyCap, 12.0, respStage >= 2u), 2.0, respStage == 1u);
     // M1 R2 (symmetric): convergence period caps the window independent of the sample values.
     if explicitWindowCap > 0u {
       maxCount = min(maxCount, f32(explicitWindowCap));
@@ -4068,6 +4164,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     var history = select(min(indirect.w, max(maxCount - kValid, 0.0)), 0.0, clampedDirty);
     let sample = GI_SURFACE_CACHE_PI * bounceRadiance;
     let dualEnabled = (gi_surface_cache_frame_control.pad2 & GI_SURFACE_CACHE_DUAL_WINDOW_ON) != 0u;
+    var resetTriggeredAny = false;
     if dualEnabled {
       // Card F SHaRC 2.0: symmetric variance-normalized two-sample z-test + 2-frame same-sign hysteresis
       // (M_fast >= 4, |L_fast - L_slow| / se > 3.0 twice in same direction -> clamp slow history <= 0.5).
@@ -4104,6 +4201,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
           history = min(history, GI_SURFACE_CACHE_DUAL_RESET_COUNT);
           hystNew = 0.0;
           resetTriggered = true;
+          resetTriggeredAny = true;
         } else {
           hystNew = signDir;
         }
@@ -4145,14 +4243,83 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       }
       gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
     }
+
+    // M3 world-space 16-block directional importance mask (bits 0..15 skyMask, bits 16..31 brightMask)
+    // stored in geometry tail [CAPACITY * 8 + cellIndex]: pure sampling guidance for Frame-1 disoccluded
+    // screen probes (0 energy bias, 0 light leak, 0 bits set in uniform T3 White Furnace).
+    let dirIdx = GI_SURFACE_CACHE_CAPACITY * 8u + cellIndex;
+    let dirTailIdx = GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2u + i;
+    if dirIdx < arrayLength(&gi_surface_cache_geometry) && dirTailIdx < arrayLength(&gi_surface_cache_staging) {
+      let dirStage = gi_surface_cache_staging[dirTailIdx];
+      let newSky = u32(max(dirStage.x, 0.0) + 0.5) & 0xffffu;
+      let newBright = u32(max(dirStage.y, 0.0) + 0.5) & 0xffffu;
+      let oldDir = gi_surface_cache_geometry[dirIdx];
+      let periodicRefresh = dynamicScene && ((gi_surface_cache_frame_control.frameIndex + cellIndex) & 255u) == 0u;
+      let clearDir = clampedDirty || resetTriggeredAny || respStage == 1u || periodicRefresh;
+      var propSky = select(oldDir & 0xffffu, 0u, clearDir) | newSky;
+      var propBright = select((oldDir >> 16u) & 0xffffu, 0u, clearDir) | newBright;
+      if !clearDir && (countOneBits(propSky) < 8u || countOneBits(propBright) < 4u) {
+        let idBase = (GI_SURFACE_CACHE_CAPACITY + cellIndex) * ${GI_SURFACE_CACHE_IDENTITY_WORDS}u;
+        if idBase + 3u < arrayLength(&gi_surface_cache_geometry) {
+          let cell = vec3i(
+            bitcast<i32>(gi_surface_cache_geometry[idBase]),
+            bitcast<i32>(gi_surface_cache_geometry[idBase + 1u]),
+            bitcast<i32>(gi_surface_cache_geometry[idBase + 2u])
+          );
+          let idMeta = gi_surface_cache_geometry[idBase + 3u];
+          let axis = idMeta & 7u;
+          let lod = (idMeta >> 3u) & 7u;
+          let nAxis = axis >> 1u;
+          let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+          let geom = gi_surface_cache_read_geometry(cellIndex);
+          let planeTol = 0.15 * s;
+          let fIdx = gi_surface_cache_frame_control.frameIndex;
+          let step = select(1, 2, lod == 0u && ((fIdx >> 1u) & 1u) != 0u);
+          let dirBase = (fIdx & 1u) * 2u;
+          for (var d = 0u; d < 2u; d++) {
+            let dir = dirBase + d;
+            let du = select(0, select(-step, step, dir == 1u), dir < 2u);
+            let dv = select(select(-step, step, dir == 3u), 0, dir < 2u);
+            var offset: vec3i;
+            if nAxis == 0u {
+              offset = vec3i(0, du, dv);
+            } else if nAxis == 1u {
+              offset = vec3i(du, 0, dv);
+            } else {
+              offset = vec3i(du, dv, 0);
+            }
+            let cand = gi_surface_cache_find_ready_readonly_cell(cell + offset, axis, lod);
+            if cand >= 0 {
+              let uSlot = u32(cand);
+              let nGeom = gi_surface_cache_read_geometry(uSlot);
+              if dot(nGeom.normal, geom.normal) >= 0.96 && abs(dot(nGeom.position - geom.position, geom.normal)) <= planeTol {
+                let nDir = gi_surface_cache_geometry[GI_SURFACE_CACHE_CAPACITY * 8u + uSlot];
+                let nSky = nDir & 0xffffu;
+                let nBright = (nDir >> 16u) & 0xffffu;
+                if countOneBits(propSky | nSky) <= 8u {
+                  propSky |= nSky;
+                }
+                if countOneBits(propBright | nBright) <= 4u {
+                  propBright |= nBright;
+                }
+              }
+            }
+          }
+        }
+      }
+      gi_surface_cache_geometry[dirIdx] = (propSky & 0xffffu) | ((propBright & 0xffffu) << 16u);
+    }
   }
 
   if (flags & GI_SURFACE_CACHE_LOCAL_VALID) != 0u {
     let localPrev = gi_surface_cache_read_local(cellIndex);
-    // E_loc draws 1 RIS sample/update: during continuous dynamic motion (explicitWindowCap <= 2, 2.4f room sweep),
-    // cap local history to 2.0 (alpha=0.50/sweep -> 4.8f lag instead of 19.3f) so orbiting lights track smoothly.
-    let localFloor = select(4.0, 2.0, dynamicScene && explicitWindowCap > 0u && explicitWindowCap <= 2u);
-    let maxLocalCount = select(GI_SURFACE_CACHE_N_MAX, clamp(f32(explicitWindowCap) * 0.5, localFloor, GI_SURFACE_CACHE_N_MAX), explicitWindowCap > 0u);
+    // E_loc draws 1 RIS sample/update: during continuous dynamic motion (dynamicScene, e.g. orbiting alcove lamp),
+    // cap local history to 2.0 (alpha=0.50/sweep -> 4.8f lag instead of 19.3f) independent of E_ind windowCap.
+    let maxLocalCount = select(
+      select(GI_SURFACE_CACHE_N_MAX, clamp(f32(explicitWindowCap) * 0.5, 4.0, GI_SURFACE_CACHE_N_MAX), explicitWindowCap > 0u),
+      2.0,
+      dynamicScene && explicitWindowCap > 0u && explicitWindowCap <= 16u
+    );
     let localHist = min(localPrev.w, max(maxLocalCount - 1.0, 0.0));
     let newCount = min(localHist + 1.0, maxLocalCount);
     let newLocal = localPrev.xyz + (stagingLocal.xyz - localPrev.xyz) / newCount;

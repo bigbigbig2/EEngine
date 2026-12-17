@@ -8,9 +8,11 @@ import {
   type ImageEncodeRegion,
   type ImageRecordCommand,
   type ImageTextureTranscoder,
-  type MicroNtcTileEncodeRequest
+  type MicroNtcTileEncodeRequest,
+  type OprcProceduralTileEncodeRequest
 } from "./ImageTextureTranscoder.js";
 import { unpackMicroNtcTilePayload } from "../assets/codec/MicroNtcGuidedBc.js";
+import { unpackOprcTilePayload } from "../assets/oprc/OprcProceduralBc.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
@@ -579,7 +581,7 @@ export class VirtualTextureResidency {
       (s0Sem === "color-rgb" || s0Sem === "color-rgba") &&
       (s1Sem === "normal-xy" || s1Sem === "data-rg") &&
       (s2Sem === "data-rgb" || s2Sem === "data-rgba") &&
-      sources.every((s) => s.directory.items.some((it) => it.kind === "ntc-guided-bc"));
+      sources.every((s) => s.directory.items.some((it) => it.kind === "ntc-guided-bc" || it.kind === "oprc-procedural-bc"));
     const group: SharedTableGroup | null = shared
       ? {
           allocation,
@@ -888,7 +890,14 @@ export class VirtualTextureResidency {
           !imagePlaneConstant(plane) &&
           source.directory.items.some((item) => item.plane === planeIndex && item.kind === "ntc-guided-bc"),
       );
-      if (needsImageTranscoder || needsMicroNtcTranscoder) {
+      const needsOprcProceduralTranscoder = source.directory.planes.some(
+        (plane, planeIndex) =>
+          plane.mode === "virtual" &&
+          plane.target !== "r8" &&
+          !imagePlaneConstant(plane) &&
+          source.directory.items.some((item) => item.plane === planeIndex && item.kind === "oprc-procedural-bc"),
+      );
+      if (needsImageTranscoder || needsMicroNtcTranscoder || needsOprcProceduralTranscoder) {
         this.transcoder ??= await this.graphics.prepareImageTranscoder();
         if (needsImageTranscoder) {
           await this.transcoder.prepare(
@@ -902,6 +911,9 @@ export class VirtualTextureResidency {
         }
         if (needsMicroNtcTranscoder) {
           await this.transcoder.prepareMicroNtcGuidedBc();
+        }
+        if (needsOprcProceduralTranscoder) {
+          await this.transcoder.prepareOprcProceduralBc();
         }
       }
       const abort = new AbortController();
@@ -1019,6 +1031,56 @@ export class VirtualTextureResidency {
                 if (status === "needs-drain") {
                   grp.bootstrappedOffsets.delete(page.localOffset);
                   throw new RangeError("VT bootstrap MicroNTC tail transcode exceeded GPU ring budget");
+                }
+              }
+              this.microNtcBatches++;
+              this.microNtcTiles++;
+              this.microNtcPages += 3;
+              const perPlaneBytes = Math.round(lease.result.bytes.byteLength / 3);
+              this.countPageUpload(p0, perPlaneBytes);
+              this.countPageUpload(p1, perPlaneBytes);
+              this.countPageUpload(p2, perPlaneBytes);
+            }
+          } else if (lease.item.kind === "oprc-procedural-bc") {
+            const grp = page.group;
+            if (!grp?.groupedNtc) {
+              throw new Error("OPRC procedural virtual tail page requires a 3-plane groupedNtc SharedTableGroup");
+            }
+            if (!grp.bootstrappedOffsets.has(page.localOffset)) {
+              const peers = grp.pagesByOffset[page.localOffset];
+              const p0 = peers?.[0];
+              const p1 = peers?.[1];
+              const p2 = peers?.[2];
+              if (!p0?.reserved || !p1?.reserved || !p2?.reserved) {
+                throw new Error("Grouped OPRC tail peers are missing reserved physical slots");
+              }
+              grp.bootstrappedOffsets.add(page.localOffset);
+              publication.onAborted.addOne(() => {
+                grp.bootstrappedOffsets.delete(page.localOffset);
+              });
+              const payload = unpackOprcTilePayload(new Uint8Array(lease.result.bytes));
+              const d0 = this.destination(p0, p0.reserved.slot);
+              const d1 = this.destination(p1, p1.reserved.slot);
+              const d2 = this.destination(p2, p2.reserved.slot);
+              const req: OprcProceduralTileEncodeRequest = {
+                payload,
+                destPlane0: { texture: d0.texture, mip: 0, layer: d0.layer, x: d0.x, y: d0.y },
+                destPlane1: { texture: d1.texture, mip: 0, layer: d1.layer, x: d1.x, y: d1.y },
+                destPlane2: { texture: d2.texture, mip: 0, layer: d2.layer, x: d2.x, y: d2.y },
+              };
+              if (batch) {
+                await batch((hidden) => {
+                  combined.throwIfAborted();
+                  if (!record.live || publication.closed || this.stopped) {
+                    throw new Error("VT bootstrap was cancelled before OPRC recording");
+                  }
+                  return this.transcoder!.recordOprcProceduralBc(hidden, [req]);
+                });
+              } else {
+                const status = this.transcoder!.recordOprcProceduralBc(publication, [req]);
+                if (status === "needs-drain") {
+                  grp.bootstrappedOffsets.delete(page.localOffset);
+                  throw new RangeError("VT bootstrap OPRC tail transcode exceeded GPU ring budget");
                 }
               }
               this.microNtcBatches++;
@@ -1297,7 +1359,7 @@ export class VirtualTextureResidency {
         group.push({ page, lease });
         continue;
       }
-      if (lease.item.kind === "ntc-guided-bc") {
+      if (lease.item.kind === "ntc-guided-bc" || lease.item.kind === "oprc-procedural-bc") {
         const grp = page.group;
         if (!grp?.groupedNtc) {
           this.discard(page);
@@ -1380,6 +1442,9 @@ export class VirtualTextureResidency {
         const ntcRequests: MicroNtcTileEncodeRequest[] = [];
         const ntcPendingUploads: Upload[] = [];
         const ntcDecodedBytes: number[] = [];
+        const oprcRequests: OprcProceduralTileEncodeRequest[] = [];
+        const oprcPendingUploads: Upload[] = [];
+        const oprcDecodedBytes: number[] = [];
         const releaseReserved = (reserved: Array<{ page: Page; slot: number; victim?: Page }>) => {
           for (const r of reserved) {
             if (r.victim) {
@@ -1390,7 +1455,7 @@ export class VirtualTextureResidency {
           }
         };
         for (const triple of ntcTriples) {
-          if (ntcRequests.length >= maxTriples) break;
+          if (ntcRequests.length + oprcRequests.length >= maxTriples) break;
           const peers: readonly [Page, Page, Page] = [triple.p0, triple.p1, triple.p2];
           if (peers.some((p) => !p.source.live || p.slot !== VT_MISSING)) {
             continue;
@@ -1420,34 +1485,62 @@ export class VirtualTextureResidency {
             releaseReserved(reserved);
             continue;
           }
-          let payload;
-          try {
-            payload = unpackMicroNtcTilePayload(new Uint8Array(triple.lease.result.bytes));
-          } catch (error) {
-            releaseReserved(reserved);
-            for (const peer of peers) this.discard(peer);
-            this.fail(error);
-            continue;
-          }
           const d0 = this.destination(peers[0], reserved[0]!.slot);
           const d1 = this.destination(peers[1], reserved[1]!.slot);
           const d2 = this.destination(peers[2], reserved[2]!.slot);
-          ntcRequests.push({
-            payload,
-            destPlane0: { texture: d0.texture, mip: 0, layer: d0.layer, x: d0.x, y: d0.y },
-            destPlane1: { texture: d1.texture, mip: 0, layer: d1.layer, x: d1.x, y: d1.y },
-            destPlane2: { texture: d2.texture, mip: 0, layer: d2.layer, x: d2.x, y: d2.y },
-          });
           const perPlaneBytes = Math.round(triple.lease.result.bytes.byteLength / 3);
-          for (const r of reserved) {
-            ntcPendingUploads.push({
-              page: r.page,
-              slot: r.slot,
-              generation: 0,
-              victim: r.victim,
-              lease: r.page.ready?.[0] ?? triple.lease,
+          if (triple.lease.item.kind === "oprc-procedural-bc") {
+            let oprcPayload;
+            try {
+              oprcPayload = unpackOprcTilePayload(new Uint8Array(triple.lease.result.bytes));
+            } catch (error) {
+              releaseReserved(reserved);
+              for (const peer of peers) this.discard(peer);
+              this.fail(error);
+              continue;
+            }
+            oprcRequests.push({
+              payload: oprcPayload,
+              destPlane0: { texture: d0.texture, mip: 0, layer: d0.layer, x: d0.x, y: d0.y },
+              destPlane1: { texture: d1.texture, mip: 0, layer: d1.layer, x: d1.x, y: d1.y },
+              destPlane2: { texture: d2.texture, mip: 0, layer: d2.layer, x: d2.x, y: d2.y },
             });
-            ntcDecodedBytes.push(perPlaneBytes);
+            for (const r of reserved) {
+              oprcPendingUploads.push({
+                page: r.page,
+                slot: r.slot,
+                generation: 0,
+                victim: r.victim,
+                lease: r.page.ready?.[0] ?? triple.lease,
+              });
+              oprcDecodedBytes.push(perPlaneBytes);
+            }
+          } else {
+            let payload;
+            try {
+              payload = unpackMicroNtcTilePayload(new Uint8Array(triple.lease.result.bytes));
+            } catch (error) {
+              releaseReserved(reserved);
+              for (const peer of peers) this.discard(peer);
+              this.fail(error);
+              continue;
+            }
+            ntcRequests.push({
+              payload,
+              destPlane0: { texture: d0.texture, mip: 0, layer: d0.layer, x: d0.x, y: d0.y },
+              destPlane1: { texture: d1.texture, mip: 0, layer: d1.layer, x: d1.x, y: d1.y },
+              destPlane2: { texture: d2.texture, mip: 0, layer: d2.layer, x: d2.x, y: d2.y },
+            });
+            for (const r of reserved) {
+              ntcPendingUploads.push({
+                page: r.page,
+                slot: r.slot,
+                generation: 0,
+                victim: r.victim,
+                lease: r.page.ready?.[0] ?? triple.lease,
+              });
+              ntcDecodedBytes.push(perPlaneBytes);
+            }
           }
         }
         if (ntcRequests.length > 0) {
@@ -1467,6 +1560,27 @@ export class VirtualTextureResidency {
             for (let i = 0; i < ntcPendingUploads.length; i++) {
               const upload = ntcPendingUploads[i]!;
               this.countPageUpload(upload.page, ntcDecodedBytes[i]!);
+              selected.push(upload);
+            }
+          }
+        }
+        if (oprcRequests.length > 0) {
+          const status = this.transcoder.recordOprcProceduralBc(command, oprcRequests);
+          if (status === "needs-drain") {
+            for (const upload of oprcPendingUploads) {
+              if (upload.victim) {
+                coldCandidates(upload.page.pool).push(upload.victim);
+              } else {
+                upload.page.pool.free.push(upload.slot);
+              }
+            }
+          } else {
+            this.microNtcBatches++;
+            this.microNtcTiles += oprcRequests.length;
+            this.microNtcPages += oprcPendingUploads.length;
+            for (let i = 0; i < oprcPendingUploads.length; i++) {
+              const upload = oprcPendingUploads[i]!;
+              this.countPageUpload(upload.page, oprcDecodedBytes[i]!);
               selected.push(upload);
             }
           }
@@ -2546,7 +2660,8 @@ export class VirtualTextureResidency {
     if (!page.group?.groupedNtc) return false;
     const ownerId = page.plan.owners[0];
     if (ownerId === undefined) return false;
-    return page.source.source.directory.items[ownerId]?.kind === "ntc-guided-bc";
+    const kind = page.source.source.directory.items[ownerId]?.kind;
+    return kind === "ntc-guided-bc" || kind === "oprc-procedural-bc";
   }
   private hasMicroNtcSources(): boolean {
     for (const src of this.sources.values()) {

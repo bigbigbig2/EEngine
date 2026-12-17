@@ -635,6 +635,7 @@ export class GiRenderer {
     });
     if (lease === null || this.stopped) return;
     let flushStepProbeHistoryForScreen = false;
+    let envSkyChanged = false;
     if (frame.primary && this.encodedSerial !== frame.serial) {
       this.encodedSerial = frame.serial;
       const view = this.views.get(input.view);
@@ -771,6 +772,23 @@ export class GiRenderer {
           const weatherKeyNow = resources.surfaceWeather?.stateKey ?? 0;
           const weatherChanged = weatherKeyNow !== this.lastWeatherStateKey;
           this.lastWeatherStateKey = weatherKeyNow;
+          envSkyChanged =
+            events.clear ||
+            weatherChanged ||
+            events.environment ||
+            events.sunDirection ||
+            events.sunIntensity;
+          const hasDynamicInstances =
+            this.dynamicClassifier.dynamicCount > 0 ||
+            this.dynamicClassifier.recentTransformCount > 0 ||
+            g3aStep.dirtyBoxes.length > 0 ||
+            g3aStep.needsInPlaceRefresh;
+          // Do not run surfaceCache.step() before ScreenProbes finishes async PSO compilation (unless an
+          // oracle hook owns cache queries), or surfaceCache burns its entire 220-frame cold-start warmup
+          // on an empty 0-cell hash table and enters 2048-cell/1-ray sharcSteady before frame 1 of GI!
+          if (!frame.computeReady && this.oracleEncodeHook === null) {
+            worldSdf.compose(command, generation, input.products, refCam, view?.forward, undefined, hasDynamicInstances);
+          } else {
           if (events.clear || weatherChanged || surfaceCache.takeDiagnosticClear()) {
             surfaceCache.invalidateFull(command);
           } else {
@@ -796,11 +814,6 @@ export class GiRenderer {
           const worldLightingResponse: 0 | 1 | 2 = input.frameIndex < this.responseUntil
             ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
             : 0;
-          const hasDynamicInstances =
-            this.dynamicClassifier.dynamicCount > 0 ||
-            this.dynamicClassifier.recentTransformCount > 0 ||
-            g3aStep.dirtyBoxes.length > 0 ||
-            g3aStep.needsInPlaceRefresh;
           const worldDynamic =
             events.clear ||
             weatherChanged ||
@@ -850,6 +863,7 @@ export class GiRenderer {
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               feedback
             }, worldPass);
+          }
           }
         } else {
           const hasDynamicInstances =
@@ -922,6 +936,7 @@ export class GiRenderer {
         profile: this.settings.profile,
         frameIndex: frame.sampleFrameIndex,
         resetHistory: frame.resetHistory || stepFlushNow,
+        resetEnvHistory: envSkyChanged || frame.resetHistory || stepFlushNow,
         lightingResponse: effectiveProbeResponse,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
         cameraPosition: [input.view.camera.camera.worldMatrix[12]!, input.view.camera.camera.worldMatrix[13]!, input.view.camera.camera.worldMatrix[14]!],

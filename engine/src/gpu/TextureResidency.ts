@@ -640,7 +640,7 @@ export class TextureResidency {
         if (p0Items.length === 0) continue;
         // Never promote `ntc-guided-bc` tiles into <=1K resident arrays: MNTC payloads decode exclusively
         // through VirtualTextureResidency's single-kernel FusedMicroNtcGuidedBc7Bc5CS path.
-        if (p0Items.some((it) => it.kind === "ntc-guided-bc")) continue;
+        if (p0Items.some((it) => it.kind === "ntc-guided-bc" || it.kind === "oprc-procedural-bc")) continue;
         const zeroDecode = p0Items.every((it) => it.kind === "bc-page");
         if (!zeroDecode && !allowLegacySmall) continue;
         try {
@@ -1087,7 +1087,9 @@ export class TextureResidency {
           return 3;
         };
         const isMicroNtcSource = (src: ImageTextureSource): boolean =>
-          src.directory.items.some((it) => it.plane === 0 && it.kind === "ntc-guided-bc");
+          src.directory.items.some(
+            (it) => it.plane === 0 && (it.kind === "ntc-guided-bc" || it.kind === "oprc-procedural-bc")
+          );
         for (const textures of leaves.values()) {
           const ntcBuckets = new Map<string, ImageTextureSource[]>();
           const stdBuckets = new Map<string, ImageTextureSource[]>();

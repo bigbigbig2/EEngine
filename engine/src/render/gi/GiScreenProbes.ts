@@ -64,6 +64,8 @@ export interface GiScreenProbeEncodeInput {
   readonly profile: GlobalIlluminationProfile;
   readonly frameIndex: number;
   readonly resetHistory: boolean;
+  /** Flush EnvDirect temporal history on frame 0 when sky/sun/clouds/weather change (strict 0-frame reactivity). */
+  readonly resetEnvHistory?: boolean;
   readonly lightingResponse: 0 | 1 | 2 | 3 | boolean;
   readonly viewProjectionMatrix: ArrayLike<number>;
   readonly cameraPosition?: readonly [number, number, number];
@@ -95,6 +97,7 @@ interface ScreenProbeCorePipelines {
   readonly screenResolve: GPUComputePipeline;
   readonly probeShSpatial2: GPUComputePipeline;
   readonly probeEnvShSpatial: GPUComputePipeline;
+  readonly probeEnvShSpatial2Temporal: GPUComputePipeline;
   readonly probeShSpatial3: GPUComputePipeline;
   readonly probeShSpatial4: GPUComputePipeline;
   readonly probeShSpatial8: GPUComputePipeline;
@@ -113,6 +116,7 @@ interface ScreenProbeCwbvh8Pipeline {
 interface ScreenProbeOctPipelines {
   readonly screenTrace: GPUComputePipeline;
   readonly octTemporal: GPUComputePipeline;
+  readonly worldGuiding: boolean;
 }
 
 const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
@@ -261,18 +265,20 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
       compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe env sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, true, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe env sh spatial s2 temporal", giScreenProbeShSpatialWgsl(2, 0, false, true, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2, 0, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s4", giScreenProbeShSpatialWgsl(4, 10, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe world feedback", giScreenProbeWorldFeedbackWgsl(), "gi_screen_probe_world_feedback", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
-    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeEnvShSpatial, probeShSpatial3, probeShSpatial4, probeShSpatial8, probeWorldFeedback, edgeStabilize]) => ({
+    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeEnvShSpatial, probeEnvShSpatial2Temporal, probeShSpatial3, probeShSpatial4, probeShSpatial8, probeWorldFeedback, edgeStabilize]) => ({
       place,
       prepare,
       sortMisses,
       screenResolve,
       probeShSpatial2,
       probeEnvShSpatial,
+      probeEnvShSpatial2Temporal,
       probeShSpatial3,
       probeShSpatial4,
       probeShSpatial8,
@@ -300,13 +306,15 @@ function compileOctPipelines(
   let pending = byOct.get(octSize);
   if (pending === undefined) {
     const subgroups = device.features.has("subgroups");
+    const worldGuiding = octSize === 8 && (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 10;
     const suffix = `${octSize}x${octSize}`;
     pending = Promise.all([
-      compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize), "gi_screen_probe_screen_trace", priority),
+      compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize, worldGuiding), "gi_screen_probe_screen_trace", priority),
       compileCompute(device, `GI/screen probe oct temporal ${suffix}`, giScreenProbeOctTemporalWgsl(octSize), "gi_screen_probe_oct_temporal", priority),
     ]).then(([screenTrace, octTemporal]) => ({
       screenTrace,
       octTemporal,
+      worldGuiding,
     }));
     byOct.set(octSize, pending);
     void pending.catch(() => {
@@ -380,10 +388,10 @@ interface ScreenProbeViewResources {
   readonly probeShTmp1: GPUTexture;
   readonly probeShTmp1View: GPUTextureView;
   readonly probeEnvSh: GPUBuffer;
-  readonly outEnvSh0: GPUTexture;
-  readonly outEnvSh0View: GPUTextureView;
-  readonly outEnvSh1: GPUTexture;
-  readonly outEnvSh1View: GPUTextureView;
+  readonly outEnvSh0: readonly [GPUTexture, GPUTexture];
+  readonly outEnvSh0View: readonly [GPUTextureView, GPUTextureView];
+  readonly outEnvSh1: readonly [GPUTexture, GPUTexture];
+  readonly outEnvSh1View: readonly [GPUTextureView, GPUTextureView];
   readonly probeFiltMeta: GPUTexture;
   readonly probeFiltMetaView: GPUTextureView;
   // Direct ping-pong Anchor A6 output textures (eliminates 5 intermediate pixel-denoise textures).
@@ -420,8 +428,7 @@ interface ScreenProbeViewResources {
   probeShSpatial4G0: GPUBindGroup | null;
   probeShSpatial8G0: GPUBindGroup | null;
   probeEnvShSpatialG0: GPUBindGroup | null;
-  probeEnvShSpatialDirectG0: GPUBindGroup | null;
-  probeEnvShSpatial2G0: GPUBindGroup | null;
+  probeEnvShSpatial2G0: readonly [GPUBindGroup, GPUBindGroup] | null;
   ping: 0 | 1;
   hasHistory: boolean;
   hasPrevCamPose: boolean;
@@ -788,8 +795,12 @@ export class GiScreenProbes {
       get outMeta() {
         return state.outMeta[lastWritten()];
       },
-      outEnvSh0: state.outEnvSh0,
-      outEnvSh1: state.outEnvSh1,
+      get outEnvSh0() {
+        return state.outEnvSh0[lastWritten()];
+      },
+      get outEnvSh1() {
+        return state.outEnvSh1[lastWritten()];
+      },
     };
   }
 
@@ -823,8 +834,8 @@ export class GiScreenProbes {
       identity: state.outMeta[writeSlot],
       octFiltered: state.octFiltered,
       probeGeometry: state.probeGeometry,
-      envDiffuse: state.outEnvSh0,
-      envVisibility: state.outEnvSh1,
+      envDiffuse: state.outEnvSh0[writeSlot],
+      envVisibility: state.outEnvSh1[writeSlot],
     };
   }
 
@@ -905,8 +916,14 @@ export class GiScreenProbes {
     const probeShTmp0 = makeTex("GI/screen probe SH0 tmp", "rgba32uint", 16);
     const probeShTmp1 = makeTex("GI/screen probe SH1 tmp", "rgba32uint", 16);
     const probeEnvSh = makeBuf("GI/screen probe env SH", Math.max(1, grid.count) * 32, rw);
-    const outEnvSh0 = makeTex("GI/screen probe out env SH0", "rgba32uint", 16);
-    const outEnvSh1 = makeTex("GI/screen probe out env SH1", "rgba32uint", 16);
+    const outEnvSh0: readonly [GPUTexture, GPUTexture] = [
+      makeTex("GI/screen probe out env SH0 A", "rgba32uint", 16),
+      makeTex("GI/screen probe out env SH0 B", "rgba32uint", 16),
+    ];
+    const outEnvSh1: readonly [GPUTexture, GPUTexture] = [
+      makeTex("GI/screen probe out env SH1 A", "rgba32uint", 16),
+      makeTex("GI/screen probe out env SH1 B", "rgba32uint", 16),
+    ];
     const probeFiltMeta = makeTex("GI/screen probe filt meta", "rgba16float", 8);
     const outSh0: readonly [GPUTexture, GPUTexture] = [
       makePxTex("GI/screen probe out SH0 A", "rgba32uint", 16),
@@ -983,9 +1000,9 @@ export class GiScreenProbes {
       probeShTmp1View: probeShTmp1.createView(),
       probeEnvSh,
       outEnvSh0,
-      outEnvSh0View: outEnvSh0.createView(),
+      outEnvSh0View: [outEnvSh0[0].createView(), outEnvSh0[1].createView()],
       outEnvSh1,
-      outEnvSh1View: outEnvSh1.createView(),
+      outEnvSh1View: [outEnvSh1[0].createView(), outEnvSh1[1].createView()],
       probeFiltMeta,
       probeFiltMetaView: probeFiltMeta.createView(),
       outSh0,
@@ -1021,7 +1038,6 @@ export class GiScreenProbes {
       probeShSpatial4G0: null,
       probeShSpatial8G0: null,
       probeEnvShSpatialG0: null,
-      probeEnvShSpatialDirectG0: null,
       probeEnvShSpatial2G0: null,
       ping: 0,
       hasHistory: false,
@@ -1164,9 +1180,9 @@ export class GiScreenProbes {
         { binding: 7, resource: { buffer: state.probeEnvSh } },
       ],
     });
-    // Zero-VRAM 2-pass (s1 -> s2) coplanar spatial filter on 0-frame EnvDirect SH-L1:
-    // executes right after probeShSpatial8 when probeShTmp0/1 are dead, expanding effective support from
-    // 3x3 to 7x7 coplanar probes (eliminates 16-48 px skylight boiling circles with 0 temporal ghost & 0 B VRAM).
+    // 2-pass (s1 -> s2 + 0-frame-reactive temporal reprojection) coplanar filter on EnvDirect SH-L1:
+    // executes right after probeShSpatial8 when probeShTmp0/1 are dead, eliminating 60-83% of fast-whip
+    // 100-200 px skylight blotches while flushing immediately (0 frames lag) on any sky/sun/cloud/weather event.
     state.probeEnvShSpatialG0 = device.createBindGroup({
       label: "GI/screen probe env sh spatial s1 g0",
       layout: pipes.probeEnvShSpatial.getBindGroupLayout(0),
@@ -1179,32 +1195,27 @@ export class GiScreenProbes {
         { binding: 6, resource: state.probeShTmp1View },
       ],
     });
-    state.probeEnvShSpatialDirectG0 = device.createBindGroup({
-      label: "GI/screen probe env sh spatial s1 direct g0",
-      layout: pipes.probeEnvShSpatial.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: state.paramsUniform } },
-        { binding: 1, resource: { buffer: state.probeGeometry } },
-        { binding: 2, resource: { buffer: state.probeEnvSh } },
-        { binding: 4, resource: state.probeFiltMetaView },
-        { binding: 5, resource: state.outEnvSh0View },
-        { binding: 6, resource: state.outEnvSh1View },
-      ],
-    });
-    state.probeEnvShSpatial2G0 = device.createBindGroup({
-      label: "GI/screen probe env sh spatial s2 g0",
-      layout: pipes.probeShSpatial3.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: state.paramsUniform } },
-        { binding: 1, resource: { buffer: state.probeGeometry } },
-        { binding: 2, resource: state.probeShTmp0View },
-        { binding: 3, resource: state.probeShTmp1View },
-        { binding: 4, resource: state.probeFiltMetaView },
-        { binding: 5, resource: state.outEnvSh0View },
-        { binding: 6, resource: state.outEnvSh1View },
-        { binding: 7, resource: { buffer: state.probeEnvSh } },
-      ],
-    });
+    const makeEnvSpatial2Temporal = (cur: 0 | 1): GPUBindGroup => {
+      const prev: 0 | 1 = cur === 0 ? 1 : 0;
+      return device.createBindGroup({
+        label: `GI/screen probe env sh spatial s2 temporal g0 (${cur})`,
+        layout: pipes.probeEnvShSpatial2Temporal.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: state.paramsUniform } },
+          { binding: 1, resource: { buffer: state.probeGeometry } },
+          { binding: 2, resource: state.probeShTmp0View },
+          { binding: 3, resource: state.probeShTmp1View },
+          { binding: 4, resource: state.probeFiltMetaView },
+          { binding: 5, resource: state.outEnvSh0View[cur] },
+          { binding: 6, resource: state.outEnvSh1View[cur] },
+          { binding: 7, resource: { buffer: state.probeEnvSh } },
+          { binding: 8, resource: state.outEnvSh0View[prev] },
+          { binding: 9, resource: state.outEnvSh1View[prev] },
+          { binding: 10, resource: state.tempMetaView[prev] },
+        ],
+      });
+    };
+    state.probeEnvShSpatial2G0 = [makeEnvSpatial2Temporal(0), makeEnvSpatial2Temporal(1)];
     state.probeShSpatial3G0 = device.createBindGroup({
       label: "GI/screen probe sh spatial s3 g0",
       layout: pipes.probeShSpatial3.getBindGroupLayout(0),
@@ -1267,8 +1278,10 @@ export class GiScreenProbes {
     state.probeShTmp0.destroy();
     state.probeShTmp1.destroy();
     state.probeEnvSh.destroy();
-    state.outEnvSh0.destroy();
-    state.outEnvSh1.destroy();
+    state.outEnvSh0[0].destroy();
+    state.outEnvSh0[1].destroy();
+    state.outEnvSh1[0].destroy();
+    state.outEnvSh1[1].destroy();
     state.probeFiltMeta.destroy();
     state.outSh0[0].destroy();
     state.outSh0[1].destroy();
@@ -1389,7 +1402,7 @@ export class GiScreenProbes {
     state.stableMotionFrames = cameraStatic || gentleMotion ? Math.min(state.stableMotionFrames + 1, 16) : 0;
     const responseCode = u32[9]!;
     const checkerboard =
-      (state.staticFrames >= 8 || (gentleMotion && state.stableMotionFrames >= 4)) &&
+      state.staticFrames >= 8 &&
       !resetHistory &&
       responseCode === 0 &&
       state.gridW >= 2 &&
@@ -1413,6 +1426,7 @@ export class GiScreenProbes {
     // bit 2048: M3 Merged-CWBVH-8 active for screen-probe world miss trace (cm-scale bias + exact triangle hits).
     // bit 4096: revert M3 real dynamic surface shading (restores legacy amb.diffuse * 0.35 fake fill).
     // bit 8192: revert M3 GI Roofline split/slimming.
+    // bit 16384: flush EnvDirect temporal history on frame 0 (sky/sun/cloud/weather change -> 0-frame lag).
     u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
       (captureAmortizationOff("revert.gi-screen-diffuse") ? 0 : 4) |
       (captureAmortizationOff("revert.gi-probe-clamps") ? 8 : 0) |
@@ -1423,7 +1437,8 @@ export class GiScreenProbes {
       (captureAmortizationOff("revert.m3-gi-energy-conservation") ? 1024 : 0) |
       (cwbvh8Active ? 2048 : 0) |
       (captureAmortizationOff("revert.m3-gi-dynamic-shading") ? 4096 : 0) |
-      (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8192 : 0);
+      (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8192 : 0) |
+      (input.resetEnvHistory ? 16384 : 0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1458,6 +1473,7 @@ export class GiScreenProbes {
     pu32[15] =
       (captureAmortizationOff("revert.gi-relief-dc") ? 1 : 0) |
       (captureAmortizationOff("revert.m3-gi-energy-conservation") ? 2 : 0) |
+      (cameraStatic ? 4 : 0) |
       (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8 : 0);
     for (let i = 0; i < 16; i++) {
       pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1547,6 +1563,7 @@ export class GiScreenProbes {
         { binding: 2, resource: depthView },
         { binding: 3, resource: instanceIdView },
         { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
+        { binding: 5, resource: { buffer: this.physDynamicMask } },
       ],
     });
     const screenTraceG0 = this.bindGroups.create(this.device, {
@@ -1565,6 +1582,18 @@ export class GiScreenProbes {
         { binding: 9, resource: { buffer: this.physDynamicMask } },
       ],
     });
+    const screenTraceG2 = octPipes.worldGuiding
+      ? this.bindGroups.create(this.device, {
+          label: "GI/screen march sc g2",
+          layout: octPipes.screenTrace.getBindGroupLayout(2),
+          entries: [
+            { binding: 0, resource: { buffer: cacheRes.keys } },
+            { binding: 1, resource: { buffer: cacheRes.life } },
+            { binding: 2, resource: { buffer: cacheRes.geometry } },
+            { binding: 3, resource: { buffer: cacheRes.worldUniform } },
+          ],
+        })
+      : null;
     const sdfWorldPipe = this.sdfWorldTracePipeline;
     const worldTraceG0 =
       !cwbvh8Active && sdfWorldPipe !== null
@@ -1774,6 +1803,11 @@ export class GiScreenProbes {
       layout: pipes.probeEnvShSpatial.getBindGroupLayout(1),
       entries: [{ binding: 0, resource: depthView }],
     });
+    const envShSpatial2DepthG1 = this.bindGroups.create(this.device, {
+      label: "GI/env sh spatial s2 temporal depth g1",
+      layout: pipes.probeEnvShSpatial2Temporal.getBindGroupLayout(1),
+      entries: [{ binding: 0, resource: depthView }],
+    });
     const screenResolveG0 = this.bindGroups.create(this.device, {
       label: "GI/screen hit resolve g0",
       layout: pipes.screenResolve.getBindGroupLayout(0),
@@ -1810,6 +1844,7 @@ export class GiScreenProbes {
         { binding: 2, resource: depthView },
         { binding: 3, resource: instanceIdView },
         { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
+        { binding: 5, resource: { buffer: this.physDynamicMask } },
       ],
     });
     const probeWorldFeedbackG1 = this.bindGroups.create(this.device, {
@@ -1870,6 +1905,9 @@ export class GiScreenProbes {
     pass.setPipeline(octPipes.screenTrace);
     pass.setBindGroup(0, screenTraceG0);
     pass.setBindGroup(1, state.screenTraceG1!);
+    if (screenTraceG2 !== null) {
+      pass.setBindGroup(2, screenTraceG2);
+    }
     pass.dispatchWorkgroups(Math.ceil((activeProbes * state.spp) / 64));
 
     // 3. 64-bin direction prefix sum + Indirect dispatch argument preparation (1 workgroup)
@@ -1959,12 +1997,7 @@ export class GiScreenProbes {
     pass.setBindGroup(1, shSpatial3DepthG1);
     pass.dispatchWorkgroups(gx, gy);
 
-    if (steadyLeanShSpatial) {
-      pass.setPipeline(pipes.probeEnvShSpatial);
-      pass.setBindGroup(0, state.probeEnvShSpatialDirectG0!);
-      pass.setBindGroup(1, envShSpatialDepthG1);
-      pass.dispatchWorkgroups(gx, gy);
-    } else {
+    if (!steadyLeanShSpatial) {
       pass.setPipeline(pipes.probeShSpatial4);
       pass.setBindGroup(0, state.probeShSpatial4G0!);
       pass.setBindGroup(1, shSpatial4DepthG1!);
@@ -1974,17 +2007,19 @@ export class GiScreenProbes {
       pass.setBindGroup(0, state.probeShSpatial8G0!);
       pass.setBindGroup(1, shSpatial8DepthG1!);
       pass.dispatchWorkgroups(gx, gy);
-
-      pass.setPipeline(pipes.probeEnvShSpatial);
-      pass.setBindGroup(0, state.probeEnvShSpatialG0!);
-      pass.setBindGroup(1, envShSpatialDepthG1);
-      pass.dispatchWorkgroups(gx, gy);
-
-      pass.setPipeline(pipes.probeShSpatial3);
-      pass.setBindGroup(0, state.probeEnvShSpatial2G0!);
-      pass.setBindGroup(1, shSpatial3DepthG1);
-      pass.dispatchWorkgroups(gx, gy);
     }
+
+    // Always run 2-pass EnvDirect s1 -> s2+temporal (120 WGs @1080p ~0.015 ms) so static & dynamic
+    // walls never revert to raw single-pass skylight shot noise while flushing in 0 frames on sky/sun change.
+    pass.setPipeline(pipes.probeEnvShSpatial);
+    pass.setBindGroup(0, state.probeEnvShSpatialG0!);
+    pass.setBindGroup(1, envShSpatialDepthG1);
+    pass.dispatchWorkgroups(gx, gy);
+
+    pass.setPipeline(pipes.probeEnvShSpatial2Temporal);
+    pass.setBindGroup(0, state.probeEnvShSpatial2G0![cur]);
+    pass.setBindGroup(1, envShSpatial2DepthG1);
+    pass.dispatchWorkgroups(gx, gy);
 
     // 10. 1-Pass 16x16 (14x14 interior, 10.2 KiB LDS) Edge Stabilizer -> Anchor A6 ping-pong output
     pass.setPipeline(pipes.edgeStabilize);

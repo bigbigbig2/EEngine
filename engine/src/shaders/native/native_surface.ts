@@ -389,17 +389,18 @@ fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
   );
 }
 
-fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: vec3f, has_normal: bool) -> f32 {
+fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: vec3f, has_normal: bool, coplanar_max_rel: f32) -> f32 {
   if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {
     return 0.0;
   }
   let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-  if relative > 0.22 {
+  if relative > max(0.22, coplanar_max_rel) {
     return 0.0;
   }
   var normal_weight = 1.0;
+  var normal_dot = 1.0;
   if has_normal {
-    let normal_dot = dot(native_gi_oct_decode(probe_meta.xy), guide_normal);
+    normal_dot = dot(native_gi_oct_decode(probe_meta.xy), guide_normal);
     if normal_dot < 0.70 {
       return 0.0;
     }
@@ -407,8 +408,13 @@ fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: v
     let nd2 = normal_dot * normal_dot;
     normal_weight = n_taper * n_taper * nd2 * nd2;
   }
-  let d_taper = smoothstep(0.14, 0.015, relative);
-  return d_taper * exp(-relative * 14.0) * normal_weight;
+  let coplanar_grazing = has_normal && normal_dot >= 0.92;
+  let eff_rel = select(0.14, coplanar_max_rel, coplanar_grazing);
+  if relative >= eff_rel {
+    return 0.0;
+  }
+  let d_taper = smoothstep(eff_rel, 0.015, relative);
+  return d_taper * exp(-relative * select(14.0, 5.0, coplanar_grazing)) * normal_weight;
 }
 
 fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
@@ -460,8 +466,17 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     -view_depth
   );
   let cur_nv_gi = (vm_gi * vec4f(guide_normal, 0.0)).xyz;
+  let view_len_gi = length(cur_pv_gi);
+  let cos_view_gi = select(1.0, abs(dot(cur_nv_gi, -cur_pv_gi / view_len_gi)), has_normal && view_len_gi > 1.0e-5);
+  let coplanar_max_rel_gi = clamp(0.14 / max(cos_view_gi, 0.25), 0.14, 0.48);
+  let rel_prefilter_gi = max(0.22, coplanar_max_rel_gi);
   let max_plane_gi = max(0.04, view_depth * 0.013);
   let cell_to_px = select(dim / max(vec2f(size), vec2f(1.0)), vec2f(16.0), is_tile16);
+  // Exact cell-center quantization bound for coplanar grazing taps: a cell of width cell_to_px
+  // stores its winner depth at an arbitrary sub-pixel up to 0.5*cell_to_px from cell center, inducing
+  // up to 2*(0.5*cell_to_px * px_world)*sin(theta) perpendicular plane error (~0 on facing walls).
+  let px_world_gi = 2.0 * view_depth * max(abs(inv_p00_gi) * inv_dim_gi.x, abs(inv_p11_gi) * inv_dim_gi.y);
+  let grazing_plane_gi = max_plane_gi + max(cell_to_px.x, cell_to_px.y) * px_world_gi * (1.0 - cos_view_gi);
 
   let fx = fraction.x;
   let fy = fraction.y;
@@ -481,14 +496,15 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       continue;
     }
     let rel_c = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-    if rel_c > 0.22 {
+    if rel_c > rel_prefilter_gi {
       continue;
     }
     var tap_n = guide_normal;
     var normal_weight = 1.0;
+    var normal_dot = 1.0;
     if has_normal {
       tap_n = native_gi_oct_decode(probe_meta.xy);
-      let normal_dot = dot(tap_n, guide_normal);
+      normal_dot = dot(tap_n, guide_normal);
       if normal_dot < 0.70 {
         continue;
       }
@@ -496,7 +512,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       let nd2 = normal_dot * normal_dot;
       normal_weight = n_taper * n_taper * nd2 * nd2;
     }
-    var weight = bw * smoothstep(0.14, 0.015, rel_c) * exp(-rel_c * 14.0) * normal_weight;
+    let coplanar_grazing_gi = has_normal && normal_dot >= 0.92;
+    let eff_rel_gi = select(0.14, coplanar_max_rel_gi, coplanar_grazing_gi);
+    if rel_c >= eff_rel_gi {
+      continue;
+    }
+    var weight = bw * smoothstep(eff_rel_gi, 0.015, rel_c) * exp(-rel_c * select(14.0, 5.0, coplanar_grazing_gi)) * normal_weight;
     if weight < 1e-5 {
       continue;
     }
@@ -511,10 +532,11 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       let tap_nv = (vm_gi * vec4f(tap_n, 0.0)).xyz;
       let dp_v = tap_pv - cur_pv_gi;
       let d_plane = max(abs(dot(dp_v, cur_nv_gi)), abs(dot(dp_v, tap_nv)));
-      if d_plane >= max_plane_gi {
+      let eff_plane_gi = select(max_plane_gi, grazing_plane_gi, coplanar_grazing_gi);
+      if d_plane >= eff_plane_gi {
         continue;
       }
-      weight *= 1.0 - smoothstep(max_plane_gi * 0.5, max_plane_gi, d_plane);
+      weight *= 1.0 - smoothstep(eff_plane_gi * 0.5, eff_plane_gi, d_plane);
       if weight < 1e-5 {
         continue;
       }
@@ -611,9 +633,11 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         let dp_v = tap_pv - cur_pv_gi;
         tap_d_plane = max(abs(dot(dp_v, cur_nv_gi)), abs(dot(dp_v, tap_nv)));
       }
-      var weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
+      var weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal, coplanar_max_rel_gi);
       if plane_guard_on && tap_d_plane > 0.0 {
-        weight *= 1.0 - smoothstep(max_plane_gi * 0.5, max_plane_gi, tap_d_plane);
+        let ring_grazing = has_normal && dot(native_gi_oct_decode(pm.xy), guide_normal) >= 0.92;
+        let ring_plane_gi = select(max_plane_gi, grazing_plane_gi, ring_grazing);
+        weight *= 1.0 - smoothstep(ring_plane_gi * 0.5, ring_plane_gi, tap_d_plane);
       }
       if weight > 1e-5 {
         let raw1 = textureLoad(native_gi_sh1, at, 0);
@@ -644,7 +668,9 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       }
       let is_crease = rel <= 0.24 && raw_nd >= 0.20;
       let is_rim = !is_crease && rel <= 0.20 && raw_nd >= -0.35;
-      let is_sil = !is_crease && !is_rim && !fb_is_crease && raw_nd >= 0.10;
+      // Restrict wide (rel > 0.28) silhouette bleed strictly to thin outdoor features against open sky;
+      // architectural pillars silhouetted against a sunlit background wall 6+ m behind must never pull far sunlit GI.
+      let is_sil = !is_crease && !is_rim && !fb_is_crease && raw_nd >= 0.10 && (rel <= 0.28 || sky_empty_cnt >= 2u);
       if !is_crease && !is_sil && !is_rim {
         continue;
       }

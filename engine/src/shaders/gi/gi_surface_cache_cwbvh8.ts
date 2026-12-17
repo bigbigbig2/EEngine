@@ -1026,7 +1026,13 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if i >= gi_sc_budget_cap(gi_sc_frame_control.pad1) { return; }
   let cellIndex = gi_sc_update_queue[i];
-  if cellIndex == GI_SC_SENTINEL { return; }
+  if cellIndex == GI_SC_SENTINEL {
+    let dirTailIdx = ${GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2}u + i;
+    if dirTailIdx < arrayLength(&gi_sc_staging) {
+      gi_sc_staging[dirTailIdx] = vec4f(0.0);
+    }
+    return;
+  }
 
   let direct = gi_sc_cell_direct[i];
   var flags = direct.flagsDiag.x;
@@ -1078,6 +1084,13 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
 
   var bounceSum = vec3f(0.0);
   var validRays = 0u;
+  var skyHotMask = 0u;
+  var brightHotMask = 0u;
+  let cellGeom = gi_surface_cache_read_geometry(cellIndex);
+  let cellAxis = gi_surface_cache_axis(cellGeom.normal);
+  let cellIndPrev = gi_surface_cache_read_indirect(cellIndex);
+  let avgRayLum = dot(max(cellIndPrev.xyz, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * (1.0 / GI_SURFACE_CACHE_PI);
+  let brightThresh = max(avgRayLum * 2.5, 0.04);
   if firstBounce != GI_SC_SENTINEL {
     for (var k = 0u; k < bounceCount; k++) {
       let rIdx = firstBounce + k;
@@ -1110,6 +1123,11 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
         if rad.ready {
           validRays++;
           bounceSum += rad.Lo;
+          let rayLum = dot(max(rad.Lo, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+          if rayLum > brightThresh {
+            let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
+            if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
+          }
         }
       } else if hKind == 2u {
         // Dynamic triangle hit: exact OpenPBR surfaceMeta + CWBVH-8 sun shadow + local lights + 1-bounce indirect.
@@ -1164,9 +1182,19 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
         }
         validRays++;
         bounceSum += sampleLo;
+        let rayLum = dot(max(sampleLo, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+        if rayLum > brightThresh {
+          let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
+          if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
+        }
       } else if hKind == 3u {
+        let envL = gi_environment(ray.origin, ray.dir);
         validRays++;
-        bounceSum += gi_environment(ray.origin, ray.dir);
+        bounceSum += envL;
+        if dot(max(envL, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) > 0.01 {
+          let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
+          if b16 >= 0 { skyHotMask |= 1u << u32(b16); }
+        }
       }
     }
   }
@@ -1182,6 +1210,10 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
 
   gi_sc_staging[i * 2u] = vec4f(f32(flags | (min(validRays, 15u) << 8u) | diag), bounceRadiance);
   gi_sc_staging[i * 2u + 1u] = vec4f(localIrradiance, sunFraction);
+  let dirTailIdx = ${GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2}u + i;
+  if dirTailIdx < arrayLength(&gi_sc_staging) {
+    gi_sc_staging[dirTailIdx] = vec4f(f32(skyHotMask), f32(brightHotMask), 0.0, 0.0);
+  }
 }
 `;
 }

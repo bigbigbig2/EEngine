@@ -56,7 +56,7 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   const place = giScreenProbePlaceWgsl();
   assert.doesNotMatch(place, /0\.7548776662/);
   assert.match(place, /gi_probe_sample_offset\(/);
-  assert.match(place, /let encodedSub = f32\(1 \+ subPx\.y \* 16 \+ subPx\.x\);/);
+  assert.match(place, /let encodedSub = f32\(1 \+ subPx\.y \* 16 \+ subPx\.x \+ select\(0, 256, isDynProbe\)\);/);
 
   const trace = giScreenProbeScreenTraceWgsl(true);
   assert.match(trace, /var blockIdx = localRay & 15u;/);

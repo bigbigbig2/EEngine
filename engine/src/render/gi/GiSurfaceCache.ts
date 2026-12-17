@@ -757,7 +757,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private lastForwardZ = Number.NaN;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
-    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 80 + 11 * 1024 * 1024, accounting);
+    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 84 + 11 * 1024 * 1024, accounting);
     this.exactTrace = exactTrace;
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
@@ -767,7 +767,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.life = this.allocate("life", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
       this.geometry = this.allocate(
         "geometry",
-        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS) * 4,
+        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS + 1) * 4,
         storageWrite
       );
       this.material = this.allocate("material", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storageWrite);
@@ -790,7 +790,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
       this.birthHits = this.allocate("birth hits", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_HIT_BYTES, storage);
       this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storageWrite);
-      this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 32, storage);
+      this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 48, storage);
       this.splitRays = this.allocate("split CWBVH-8 rays", GI_SC_SPLIT_MAX_RAYS * GI_SC_SPLIT_RAY_BYTES, storage);
       this.splitHits = this.allocate("split CWBVH-8 hits", GI_SC_SPLIT_MAX_RAYS * GI_SC_SPLIT_HIT_BYTES, storage);
       this.splitCellDirect = this.allocate("split cell direct", GI_SC_SPLIT_MAX_CELLS * GI_SC_SPLIT_CELL_DIRECT_BYTES, storage);
@@ -1441,12 +1441,16 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (activeStepBurst) {
       windowCap = stepBurstRemaining >= 13 ? GI_SURFACE_CACHE_K_STILL : GI_SURFACE_CACHE_SHORT_WINDOW;
     } else if (this.dirtyBurstSteps > 0 && queueFix) {
-      windowCap = smoothMotionBurst ? 2 : GI_SURFACE_CACHE_SHORT_WINDOW;
+      // Keep windowCap = 4 during smoothMotionBurst (raysPerUpdate = 2):
+      // alpha = 0.50/sweep tracks moving red doors/shutters within ~4 frames (matching 041615 dynamic-t1)
+      // while halving raw 2-ray MC bounce variance compared to windowCap = 2.
+      windowCap = 4;
     } else if (windowEnabled && queueFix && settledStillSteps < GI_SURFACE_CACHE_RAMP_END_STEPS) {
       // M3 unbiased 3-phase multi-bounce warmup (sample-value-independent, 0.000 ms steady-state cost):
-      // Hold windowCap = 4 (alpha = 1.0 -> 1.0 sweep/bounce, 2x faster tau_multi) for steps 0..71 so high-albedo
-      // rooms (rho = 0.80..0.84, ~30k cells) reach >99.3% equilibrium before sharcSteady drops to 2048/1-ray at f220.
-      const fastWarmup = !revertEnergy && settledStillSteps < 72;
+      // Hold windowCap = 4 (alpha = 1.0 -> 1.0 sweep/bounce) ONLY during initial cold-start empty-cache boot
+      // (stepsSinceClear < 72) so high-albedo rooms reach >99.3% equilibrium rapidly; once booted, NEVER wipe
+      // converged SHaRC history back to raw 4-ray noise when the camera moves/stops interactively.
+      const fastWarmup = !revertEnergy && this.stepsSinceClear < 72 && settledStillSteps < 72;
       windowCap = fastWarmup
         ? GI_SURFACE_CACHE_K_STILL
         : settledStillSteps < GI_SURFACE_CACHE_RAMP_START_STEPS
