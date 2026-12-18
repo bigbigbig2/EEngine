@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>M1-M4 Integrated Dynamic Showcase · M1-M4 综合动态靶场</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="../../shared/example-page.css" />
+    <link rel="stylesheet" href="../../shared/loading-screen.css" />
+  </head>
+  <body>
+    <section id="engine-boot-splash" class="engine-loading-screen" aria-label="EEngine 启动中">
+      <main class="els-center">
+        <div class="els-heading"><strong class="els-title">准备 M1–M4 综合动态靶场（Grand Sunlit Atelier &amp; Kinetic Gallery）</strong></div>
+        <div class="els-track"><span class="els-fill"></span></div>
+        <p class="els-detail" role="status">正在构建 2K VT/常驻纹理、OpenPBR 1.1 全闭包雕塑、SW-OMM 金属花格、斜射太阳 + 18 盏动态 MegaLightsV2、深红/钴蓝多跳 GI 壁龛与 32-bit VBAO、以及满屏纹理 HitLight 混合镜面长廊</p>
+      </main>
+    </section>
+    <main class="viewport">
+      <canvas id="viewport" tabindex="0" aria-label="M1-M4 integrated dynamic showcase viewport"></canvas>
+      <div id="loading" role="status">
+        <strong id="phase">Preparing M1-M4 integrated showcase…</strong><span id="elapsed"></span>
+      </div>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,79 @@
+{
+  "id": "pg-range-m1-m4-showcase",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M1-M4 integrated complex dynamic showcase (Grand Sunlit Atelier & Kinetic Gallery): simultaneously exercises M1 (2K VT + 512px resident procedural stone/marble/terrazzo/wood maps, Specular AA, OpenPBR 1.1 EON/F82/Thin-Film/Clearcoat/Fuzz/Anisotropy, N=3 SW-OMM alpha-cutout botanical bronze lattice), M2 (oblique golden-hour VSM+CWBVH-8 sunlight + 18 dynamic local Rect/Spot/Point MegaLightsV2 & LocalVSM + 2.5 cm thin wall), M3 (deep crimson/cobalt multi-bounce GI alcoves + 32-bit VBAO crevices + dynamic skylight louvers), and M4 (full-roughness textured marble/terrazzo/slate floor, full textured CWBVH-8 HitLight + GiSceneMaterials + SW-OMM reflections, offscreen sunlit courtyard mirror, opposing gallery mirrors, curved clearcoat/chrome kinetic centerpiece). Strictly skips M5 (fog/clouds/refractive glass/caustics/weather) and M6 (TSR/translucency).",
+  "adapter": "range-m1-m4-showcase",
+  "page": "/modules/range-m1-m4-showcase/index.html",
+  "query": {
+    "exposure": "fixed",
+    "fixedExposure": "1.1",
+    "gi": "1",
+    "ao": "1",
+    "ssr": "1",
+    "fog": "0",
+    "profile": "performance"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 240,
+  "dynamic": {
+    "preTaa": true
+  },
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "atrium-overview",
+      "alcove-gi-mirror",
+      "openpbr-kinetic-closeup",
+      "gallery-corridor"
+    ],
+    "sky": true,
+    "maxBounces": 16,
+    "directIbl": false,
+    "lighting": "golden-gallery",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 1024
+  },
+  "poses": [
+    {
+      "id": "atrium-overview",
+      "view": "atrium-overview",
+      "lighting": "golden-gallery",
+      "settleFrames": 240
+    },
+    {
+      "id": "alcove-gi-mirror",
+      "view": "alcove-gi-mirror",
+      "lighting": "golden-gallery",
+      "settleFrames": 240
+    },
+    {
+      "id": "openpbr-kinetic-closeup",
+      "view": "openpbr-kinetic-closeup",
+      "lighting": "golden-gallery",
+      "settleFrames": 240
+    },
+    {
+      "id": "gallery-corridor",
+      "view": "gallery-corridor",
+      "lighting": "golden-gallery",
+      "settleFrames": 240
+    },
+    {
+      "id": "gallery-corridor-end",
+      "view": "gallery-corridor-end",
+      "lighting": "golden-gallery",
+      "settleFrames": 240
+    }
+  ]
+}

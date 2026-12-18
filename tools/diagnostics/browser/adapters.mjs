@@ -271,6 +271,7 @@ export const surfaceVtAdapter = makeHookAdapter("range-surface-vt", "surfaceVtLa
 export const directShadowsAdapter = makeHookAdapter("range-direct-shadows", "directShadowsLab", "/modules/range-direct-shadows/index.html");
 export const giAoAdapter = makeHookAdapter("range-gi-ao", "giAoLab", "/modules/range-gi-ao/index.html");
 export const reflectionsAdapter = makeHookAdapter("range-reflections", "reflectionsLab", "/modules/range-reflections/index.html");
+export const m1m4ShowcaseAdapter = makeHookAdapter("range-m1-m4-showcase", "m1m4ShowcaseLab", "/modules/range-m1-m4-showcase/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
   "proving-ground": provingGroundAdapter,
@@ -279,5 +280,6 @@ export const ADAPTERS = {
   "range-surface-vt": surfaceVtAdapter,
   "range-direct-shadows": directShadowsAdapter,
   "range-gi-ao": giAoAdapter,
-  "range-reflections": reflectionsAdapter
+  "range-reflections": reflectionsAdapter,
+  "range-m1-m4-showcase": m1m4ShowcaseAdapter
 };

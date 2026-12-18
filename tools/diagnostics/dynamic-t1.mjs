@@ -82,6 +82,20 @@ export const EVENTS = Object.freeze({
     defaultPose: "dynamic-mirror-cross",
     dynamics: { shutterAuto: false, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: true },
     movedCheck: "worldMovedEveryFrame"
+  },
+  // M1-M4 integrated 60 FPS dynamic sequence #1: concurrent louvers + crossing emissive/solid props + orbiting/pulsing MegaLights + spinning kinetic rings.
+  "m1-m4-kinetic-all": {
+    kind: "scene",
+    defaultPose: "atrium-overview",
+    dynamics: { shutterAuto: true, movingBox: true, alcoveLightOrbit: true, specularRibbonSweep: true },
+    movedCheck: "worldMovedEveryFrame"
+  },
+  // M1-M4 integrated 60 FPS dynamic sequence #2: low-angle continuous camera glide down the textured marble/mirror gallery corridor.
+  "m1-m4-gallery-sweep": {
+    kind: "camera-spline",
+    defaultPoses: ["gallery-corridor", "gallery-corridor-end"],
+    dynamics: OFF,
+    movedCheck: "cameraMovedEveryFrame"
   }
 });
 
