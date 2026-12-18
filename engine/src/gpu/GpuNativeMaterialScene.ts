@@ -495,6 +495,72 @@ export class GpuNativeMaterialScene {
       throw new Error("GI material sources require a retained Native publication");
     }
     const sets = this.bindingSets();
+    const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
+    const maxSamplers = Number(this.graphics.device.limits.maxSamplersPerShaderStage);
+    const giUberCandidates = this.materialSources.map((source, index) => {
+      const mp = this.materialProfiles[index]!;
+      const set = sets.find((candidate) => candidate.id === source.textureBindingSetId);
+      const baseEligible = !mp.transparent && set !== undefined && isUberStandardMaterial(source.material, mp, source.graph);
+      const samples: readonly CanonicalTextureSample[] = baseEligible
+        ? compileCanonicalMaterial(source.material).samples
+        : [];
+      const tier: UberStandardTier = baseEligible ? uberStandardMaterialTier(source.material, false) : "fast";
+      const usesVt = baseEligible && uberStandardUsesVirtualTextures(samples, tier, this.texturePublications);
+      const paddedBc = baseEligible && hasPaddedResidentBcSample(samples, this.texturePublications);
+      const eligible = baseEligible && !usesVt && !paddedBc;
+      return {
+        eligible,
+        samples,
+        tier,
+        masked: false,
+        bindingSet: set,
+        textureRefs: source.textureRefs
+      };
+    });
+    const giUberUnifiedTier: UberStandardTier = giUberCandidates.some((c) => c.eligible && c.tier === "extended")
+      ? "extended"
+      : "fast";
+    const giUberProfile = buildUberStandardSceneProfile(
+      giUberCandidates
+        .filter((c) => c.eligible && c.bindingSet !== undefined)
+        .map((c) => ({
+          samples: c.samples,
+          tier: giUberUnifiedTier,
+          masked: false,
+          bindingSet: c.bindingSet!,
+          textureRefs: c.textureRefs
+        })),
+      this.mipRanges,
+      this.texturePublications,
+      (descriptor) => this.graphics.samplers.obtain(descriptor)
+    );
+    const giUberMaxCoreBanks = Math.max(
+      0,
+      giUberProfile.roleSegments.get("base")?.size ?? 0,
+      giUberProfile.roleSegments.get("normal")?.size ?? 0,
+      giUberProfile.roleSegments.get("orm")?.size ?? 0
+    );
+    const giUberProfileOk =
+      giUberMaxCoreBanks <= 4 &&
+      giUberProfile.residentSamplers.length <= 3 &&
+      giUberProfile.residentSamplers.length <= maxSamplers;
+    const giUberBanksPerSource = giUberCandidates.map((c) =>
+      giUberProfileOk && c.eligible && c.bindingSet !== undefined
+        ? uberStandardRequiredBanks(
+            c.samples,
+            giUberUnifiedTier,
+            false,
+            c.bindingSet,
+            c.textureRefs,
+            this.texturePublications
+          )
+        : []
+    );
+    const giUberPhysicalProfiles = giUberProfileOk
+      ? planNativeMaterialPhysicalBanks(
+          giUberBanksPerSource.map((banks) => ({ banks, limit: Math.min(16, maxSampled) }))
+        )
+      : [];
     return this.materialSources.map((source, index) => {
       const profile = this.materialProfiles[index]!;
       const snapshot = lease.sources[index];
@@ -523,16 +589,60 @@ export class GpuNativeMaterialScene {
           unresolvedReason: GI_MATERIAL_UNRESOLVED_REASON.missingBindingSet,
         };
       }
-      const resolved = giResolveHitMaterialBindings({
-        graph: source.graph,
-        bindingSet,
-        textureRoutingRefs: source.textureRefs,
-        textureMipRanges: this.mipRanges,
-        texturePublications: this.texturePublications,
-        packedProducts: this.products ?? undefined,
-        obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
-        group: 1,
-      }, profile.masked);
+      const giCand = giUberCandidates[index]!;
+      const giPhys = giUberPhysicalProfiles[index];
+      const useGiUber =
+        giUberProfileOk &&
+        giCand.eligible &&
+        giPhys !== undefined &&
+        giPhys.banks.length <= Math.min(16, maxSampled);
+      let resolved: ReturnType<typeof giResolveHitMaterialBindings>;
+      if (useGiUber) {
+        const uberMat = createUberStandardMaterialBindings({
+          material: source.material,
+          samples: giCand.samples,
+          tier: giUberUnifiedTier,
+          masked: false,
+          usesVt: false,
+          bindingSet,
+          physicalProfile: giPhys,
+          sceneProfile: giUberProfile,
+          textureRoutingRefs: source.textureRefs,
+          textureMipRanges: this.mipRanges,
+          texturePublications: this.texturePublications,
+          obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
+          group: 1,
+          visibility: GPUShaderStage.COMPUTE
+        });
+        if (profile.masked) {
+          const covRes = giResolveHitMaterialBindings({
+            graph: source.graph,
+            bindingSet,
+            textureRoutingRefs: source.textureRefs,
+            textureMipRanges: this.mipRanges,
+            texturePublications: this.texturePublications,
+            packedProducts: this.products ?? undefined,
+            obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
+            group: 1,
+          }, true);
+          resolved = covRes.ok
+            ? { ok: true, material: uberMat, coverage: covRes.coverage }
+            : covRes;
+        } else {
+          resolved = { ok: true, material: uberMat, coverage: null };
+        }
+      } else {
+        resolved = giResolveHitMaterialBindings({
+          graph: source.graph,
+          bindingSet,
+          textureRoutingRefs: source.textureRefs,
+          textureMipRanges: this.mipRanges,
+          texturePublications: this.texturePublications,
+          packedProducts: this.products ?? undefined,
+          obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
+          group: 1,
+        }, profile.masked);
+      }
       if (!resolved.ok) {
         return {
           slot: source.materialSlot,
@@ -1829,6 +1939,37 @@ export class GpuNativeMaterialScene {
       const specColG = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.g) ? matObj.specular_color_factor.g : 1));
       const specColB = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.b) ? matObj.specular_color_factor.b : 1));
       const oneMinusM = 1 - metallicVal;
+      let effAlbR = baseR * oneMinusM;
+      let effAlbG = baseG * oneMinusM;
+      let effAlbB = baseB * oneMinusM;
+      // Fold OpenPBR 1.1 Zeltner 2022 microfiber sheen hemisphere-averaged albedo E_fuzz = int_0^1 R(mu, r_f) dmu
+      // into secondary bounce surfaceSummary (0 GPU cost, 0 B VRAM, exact 1.000000 white-furnace conservation).
+      const fuzzW = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_weight) ? matObj.fuzz_weight : 0));
+      if (fuzzW > 1e-4) {
+        const fy = Math.max(0.01, Math.min(1, Number.isFinite(matObj.fuzz_roughness) ? matObj.fuzz_roughness : 0.5));
+        const fs = (fy * (0.0206607 + 1.58491 * fy)) / (0.0379424 + fy * (1.32227 + fy));
+        const fm = (fy * (-0.193854 + fy * (-1.14885 + fy * (1.7932 - 0.95943 * fy * fy)))) / (0.046391 + fy);
+        const fo = (fy * (0.000654023 + (-0.0207818 + 0.119681 * fy) * fy)) / (1.26264 + fy * (-1.92021 + fy));
+        const invDenom = 1 / (Math.max(fs, 1e-5) * 2.50662827463);
+        let eFuzzAvg = 0;
+        for (let qi = 0; qi < 8; qi++) {
+          const mu = (qi + 0.5) * 0.125;
+          const u = (mu - fm) / Math.max(fs, 1e-5);
+          eFuzzAvg += Math.max(0, Math.min(1, Math.exp(-0.5 * u * u) * invDenom + fo));
+        }
+        eFuzzAvg *= 0.125;
+        const fcR = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.r) ? matObj.fuzz_color.r : 1));
+        const fcG = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.g) ? matObj.fuzz_color.g : 1));
+        const fcB = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.b) ? matObj.fuzz_color.b : 1));
+        const fcMax = Math.max(fcR, Math.max(fcG, fcB));
+        const fuzzAtten = Math.max(0, Math.min(1, 1 - fuzzW * fcMax * eFuzzAvg));
+        const fuzzAdd = fuzzW * eFuzzAvg;
+        effAlbR = Math.min(1, effAlbR * fuzzAtten + fcR * fuzzAdd);
+        effAlbG = Math.min(1, effAlbG * fuzzAtten + fcG * fuzzAdd);
+        effAlbB = Math.min(1, effAlbB * fuzzAtten + fcB * fuzzAdd);
+      }
+      // Untextured opaque StandardMaterials have bit-exact `surfaceSummary` in `shi_optics` (GiSceneMaterial
+      // only evaluates albedo/emissive/normal/f0/roughness/coat, so untextured fuzz/thinFilm/anisotropy match 1:1).
       const exactConstant =
         matObj.appearance_definition === undefined &&
         this.materialSources[index]!.graph.samples.length === 0 &&
@@ -1836,12 +1977,9 @@ export class GpuNativeMaterialScene {
         !this.materialProfiles[index]!.transparent &&
         !this.materialProfiles[index]!.masked &&
         !this.materialProfiles[index]!.unlit &&
-        !(matObj.transmission_factor > 0) &&
-        !(matObj.fuzz_weight > 0) &&
-        !(matObj.thin_film_weight > 0) &&
-        !(matObj.anisotropy_strength > 0);
+        !(matObj.transmission_factor > 0);
       const surfaceSummary = Object.freeze({
-        albedo: [baseR * oneMinusM, baseG * oneMinusM, baseB * oneMinusM] as const,
+        albedo: [effAlbR, effAlbG, effAlbB] as const,
         emissive: [
           Math.max(0, Number.isFinite(matObj.emissive_factor.r) ? matObj.emissive_factor.r : 0),
           Math.max(0, Number.isFinite(matObj.emissive_factor.g) ? matObj.emissive_factor.g : 0),

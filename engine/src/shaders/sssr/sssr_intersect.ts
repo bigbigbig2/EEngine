@@ -2,11 +2,21 @@ import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { CLOSURE_PIXEL_FLAG_SLAB2, SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import {
+  REFL_FAST_CHUNK_SIZE,
   REFL_HIT_KIND,
   REFL_HIT_LIGHT_MAX_HITS,
   REFL_HITLIGHT_CHUNK_SIZE,
   REFL_HITLIGHT_MAX_CHUNKS,
+  REFL_HYB_TEX_AUX_OFFSET,
+  REFL_HYB_TEX_COUNT_OFFSET,
+  REFL_HYB_TEX_LIST_OFFSET,
+  REFL_L23_TEX_B1_SLOT,
+  REFL_L23_TEX_B32_SLOT,
+  REFL_L23_TEX_B64_SLOT,
+  REFL_L23_TEX_STATE_SLOT,
   REFL_SECONDARY_POOL_WGSL,
+  REFL_TEX_MAX_BATCHES,
+  REFL_TEX_MICRO_BATCH,
   SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../render/reflections/SssrAbi.js";
 import {
@@ -21,7 +31,8 @@ import {
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
   reflCwbvhMirrorBounceWgsl,
-  reflCwbvhResolveAttrsWgsl
+  reflCwbvhResolveAttrsWgsl,
+  reflScatterTexMatWgsl
 } from "./refl_hit_light.js";
 import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "../gi/gi_world_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../gi/gi_surface_cache.js";
@@ -36,6 +47,7 @@ export {
   SSSR_VNDF_WGSL,
   REFL_CWBVH_SHADED_WGSL,
   reflCwbvhResolveAttrsWgsl,
+  reflScatterTexMatWgsl,
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
   reflCwbvhMirrorBounceWgsl
@@ -1409,13 +1421,18 @@ fn main(
 }
 
 /**
- * Scope 390 (`Refl/TraceCwbvh8` — Chunked 64-Bin Coherent Closest-Hit Tracer, Zero `work_surface`):
+ * Scope 390 (`Refl/TraceCwbvh8` — Chunked 64-Bin Coherent Closest-Hit Tracer, WG=32 single-warp, Zero `work_surface`):
  *   - Consumes 64-Bin direction-coherent `ray_miss_buf[chunk_base + local_i]`.
- *   - Writes 16 B `refl_cwbvh_geo[local_i]` (bit 24 = hit, bit 25 = is_dyn, bit 26 = escaped sky)
- *     and `hit_t` into `hit_work_u32[local_i * 12 + 2].x` (`GiSceneHit.surface.x`).
+ *   - Single 32-thread warp per workgroup (0 cross-warp barrier tail stall, 1.75 KiB LDS!).
+ *   - `hybrid = true`: unified 36,864-ray macro-chunks for mixed constant+textured scenes — constant hits
+ *     (`(shi_optics[matSlot].surfaceMeta.w >> 24u) != 0u`) bypass `ResolveAttrs` & `GiSceneMaterials` completely,
+ *     while textured hits compact into `texList` (`hit_work_u32`) for `4,608`-ray micro-batching (0 B extra VRAM!).
  *   - Strictly 5 storage buffers in G0 + 10 in G1 = 15 <= 15!
  */
-export function reflTraceWorldCwbvh8Wgsl(): string {
+export function reflTraceWorldCwbvh8Wgsl(hybrid = false): string {
+  const texListWord = REFL_HYB_TEX_LIST_OFFSET >>> 2;
+  const texCountWord = REFL_HYB_TEX_COUNT_OFFSET >>> 2;
+  const texAuxWord = REFL_HYB_TEX_AUX_OFFSET >>> 2;
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -1435,7 +1452,14 @@ ${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12, { leanOpaque: true, needGeoAtt
 @group(0) @binding(6) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(7) var final_depth: texture_depth_2d;
 @group(0) @binding(8) var<storage, read_write> refl_cwbvh_geo: array<vec4u>;
-@group(0) @binding(9) var<storage, read_write> hit_work_u32: array<vec4u>;
+@group(0) @binding(9) var<storage, read_write> hit_work_u32: ${hybrid ? "array<atomic<u32>>" : "array<vec4u>"};
+${
+  hybrid
+    ? `
+var<workgroup> wg_tex_cnt: atomic<u32>;
+var<workgroup> wg_tex_base: u32;`
+    : ""
+}
 
 @compute @workgroup_size(64)
 fn main(
@@ -1443,88 +1467,189 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let local_i = (group.y * groups.x + group.x) * 64u + lane;
+${
+  hybrid
+    ? `  if (lane == 0u) {
+    atomicStore(&wg_tex_cnt, 0u);
+    wg_tex_base = 0u;
+  }
+  workgroupBarrier();
+`
+    : ""
+}  let local_i = (group.y * groups.x + group.x) * 64u + lane;
   let c_idx = chunk.info.x;
   let chunk_cnt = work_args.chunk64[c_idx].w;
-  if (local_i >= chunk_cnt || local_i >= arrayLength(&refl_cwbvh_geo)) {
-    return;
-  }
-  let miss_idx = chunk.info.y + local_i;
-  if (miss_idx >= arrayLength(&ray_miss_buf)) {
-    refl_cwbvh_geo[local_i] = vec4u(0u);
-    return;
-  }
-  let entry = ray_miss_buf[miss_idx];
-  let trace_idx = refl_entry_trace_idx(entry);
-  let sub = refl_entry_sub(entry);
-  let is_secondary = refl_entry_is_secondary(entry);
-  let tdims = refl_trace_dims();
-  let trace_xy = vec2u(trace_idx % tdims.x, trace_idx / tdims.x);
-  let chosen_pixel = refl_trace_to_full_pixel(trace_xy, sub);
-  let chosen_z = textureLoad(final_depth, vec2i(chosen_pixel), 0);
-  let uv = sssr_uv(vec2i(chosen_pixel));
-  let view_origin = sssr_unproject(vec3f(uv, chosen_z), frame.inv_projection);
-  let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
-  let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
-  let surf_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-
-  var world_dir: vec3f;
-  if (!is_secondary) {
-    world_dir = deferred_oct_decode(unpack2x16snorm(raw_and_aux[trace_idx].x));
-  } else {
-    let tiles_x = secondary_base[2];
-    let tiles_y = (secondary_base[1] + 7u) >> 3u;
-    let tiles_total = max(tiles_x * tiles_y, 1u);
-    let tile_idx = (trace_xy.y >> 3u) * tiles_x + (trace_xy.x >> 3u);
-    let bank = refl_sec_write_bank();
-    let slot = refl_secondary_read_slot(tile_idx, tiles_total, bank);
-    let sec_word = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], secondary_base[3], slot, bank);
-    if (sec_word != 0u) {
-      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+  ${hybrid ? "var is_tex_hit = false;\n  var local_tex_off = 0u;" : ""}
+  if (local_i < chunk_cnt && local_i < arrayLength(&refl_cwbvh_geo)) {
+    let miss_idx = chunk.info.y + local_i;
+    ${hybrid ? `let aux_w = ${texAuxWord}u + local_i * 2u;` : ""}
+    if (miss_idx >= arrayLength(&ray_miss_buf)) {
+      refl_cwbvh_geo[local_i] = vec4u(0u);
+      ${hybrid ? `if ((aux_w + 1u) < arrayLength(&hit_work_u32)) { atomicStore(&hit_work_u32[aux_w + 1u], 0u); }` : ""}
     } else {
-      let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
-      let rv = reflect(sssr_normalize(view_origin), view_n);
-      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+      let entry = ray_miss_buf[miss_idx];
+      let trace_idx = refl_entry_trace_idx(entry);
+      let sub = refl_entry_sub(entry);
+      let is_secondary = refl_entry_is_secondary(entry);
+      let tdims = refl_trace_dims();
+      let trace_xy = vec2u(trace_idx % tdims.x, trace_idx / tdims.x);
+      let chosen_pixel = refl_trace_to_full_pixel(trace_xy, sub);
+      let chosen_z = textureLoad(final_depth, vec2i(chosen_pixel), 0);
+      let uv = sssr_uv(vec2i(chosen_pixel));
+      let view_origin = sssr_unproject(vec3f(uv, chosen_z), frame.inv_projection);
+      let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
+      let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
+      let surf_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+
+      var world_dir: vec3f;
+      if (!is_secondary) {
+        world_dir = deferred_oct_decode(unpack2x16snorm(raw_and_aux[trace_idx].x));
+      } else {
+        let tiles_x = secondary_base[2];
+        let tiles_y = (secondary_base[1] + 7u) >> 3u;
+        let tiles_total = max(tiles_x * tiles_y, 1u);
+        let tile_idx = (trace_xy.y >> 3u) * tiles_x + (trace_xy.x >> 3u);
+        let bank = refl_sec_write_bank();
+        let slot = refl_secondary_read_slot(tile_idx, tiles_total, bank);
+        let sec_word = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], secondary_base[3], slot, bank);
+        if (sec_word != 0u) {
+          world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+        } else {
+          let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
+          let rv = reflect(sssr_normalize(view_origin), view_n);
+          world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+        }
+      }
+
+      let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
+      let ray_origin = world_origin + surf_n * bias;
+      let ray_mask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
+      let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, ${hybrid ? "false" : "chunk.info.w != 0u"}, lane);
+
+      if (hit.hit) {
+        let hit_inst = shi_instances[hit.ordinal];
+        let is_dyn = select(0u, 1u, eengine_instance_motion_valid(hit_inst) && !eengine_instance_motion_identity(hit_inst));
+        ${
+          hybrid
+            ? `let is_const = hit.matSlot < arrayLength(&shi_optics) && (shi_optics[hit.matSlot].surfaceMeta.w >> 24u) != 0u;
+        if (is_const) {
+          var hn = hit.worldNormal;
+          if (dot(hn, world_dir) > 0.0) {
+            hn = -hn;
+          }
+          refl_cwbvh_geo[local_i] = vec4u(
+            bitcast<u32>(clamp(hit.hitT, 0.0, 65000.0)),
+            pack2x16snorm(clamp(deferred_oct_encode(hn), vec2f(-1.0), vec2f(1.0))),
+            hit.matSlot,
+            (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u)
+          );
+          if ((aux_w + 1u) < arrayLength(&hit_work_u32)) {
+            atomicStore(&hit_work_u32[aux_w + 1u], 0u);
+          }
+        } else {
+          let packedBary = pack2x16unorm(clamp(hit.baryUV, vec2f(0.0), vec2f(1.0)));
+          refl_cwbvh_geo[local_i] = vec4u(
+            hit.dirBase,
+            (hit.leafRow << 7u) | (hit.localPrim & 127u),
+            packedBary,
+            (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u) | 0x08000000u
+          );
+          if ((aux_w + 1u) < arrayLength(&hit_work_u32)) {
+            atomicStore(&hit_work_u32[aux_w], bitcast<u32>(clamp(hit.hitT, 0.0, 65000.0)));
+            atomicStore(&hit_work_u32[aux_w + 1u], 0u);
+          }
+          is_tex_hit = true;
+          local_tex_off = atomicAdd(&wg_tex_cnt, 1u);
+        }`
+            : `if (chunk.info.w != 0u) {
+          var hn = hit.worldNormal;
+          if (dot(hn, world_dir) > 0.0) {
+            hn = -hn;
+          }
+          refl_cwbvh_geo[local_i] = vec4u(
+            bitcast<u32>(clamp(hit.hitT, 0.0, 65000.0)),
+            pack2x16snorm(clamp(deferred_oct_encode(hn), vec2f(-1.0), vec2f(1.0))),
+            hit.matSlot,
+            (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u)
+          );
+        } else {
+          let packedBary = pack2x16unorm(clamp(hit.baryUV, vec2f(0.0), vec2f(1.0)));
+          refl_cwbvh_geo[local_i] = vec4u(
+            hit.dirBase,
+            (hit.leafRow << 7u) | (hit.localPrim & 127u),
+            packedBary,
+            (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u)
+          );
+          let slot_base = local_i * 12u;
+          if ((slot_base + 2u) < arrayLength(&hit_work_u32)) {
+            hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(clamp(hit.hitT, 0.0, 65000.0)), 0u, 0u, 0u);
+          }
+        }`
+        }
+      } else if (hit.escaped) {
+        // Bit 26 = proven sky escape (zero HitLight needed, shaded directly via gi_environment in ShadeWorldCwbvh).
+        refl_cwbvh_geo[local_i] = vec4u(0u, 0u, 0u, 0x04000000u);
+        ${hybrid ? `if ((aux_w + 1u) < arrayLength(&hit_work_u32)) { atomicStore(&hit_work_u32[aux_w + 1u], 0u); }` : ""}
+      } else {
+        refl_cwbvh_geo[local_i] = vec4u(0u);
+        ${hybrid ? `if ((aux_w + 1u) < arrayLength(&hit_work_u32)) { atomicStore(&hit_work_u32[aux_w + 1u], 0u); }` : ""}
+      }
     }
   }
-
-  let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
-  let ray_origin = world_origin + surf_n * bias;
-  let ray_mask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
-  let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, chunk.info.w != 0u, lane);
-
-  let slot_base = local_i * 12u;
-  if (hit.hit) {
-    let hit_inst = shi_instances[hit.ordinal];
-    let is_dyn = select(0u, 1u, eengine_instance_motion_valid(hit_inst) && !eengine_instance_motion_identity(hit_inst));
-    if (chunk.info.w != 0u) {
-      var hn = hit.worldNormal;
-      if (dot(hn, world_dir) > 0.0) {
-        hn = -hn;
-      }
-      refl_cwbvh_geo[local_i] = vec4u(
-        bitcast<u32>(clamp(hit.hitT, 0.0, 65000.0)),
-        pack2x16snorm(clamp(deferred_oct_encode(hn), vec2f(-1.0), vec2f(1.0))),
-        hit.matSlot,
-        (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u)
-      );
-    } else {
-      let packedBary = pack2x16unorm(clamp(hit.baryUV, vec2f(0.0), vec2f(1.0)));
-      refl_cwbvh_geo[local_i] = vec4u(
-        hit.dirBase,
-        (hit.leafRow << 7u) | (hit.localPrim & 127u),
-        packedBary,
-        (hit.ordinal & 0x00ffffffu) | 0x01000000u | (is_dyn << 25u)
-      );
-      if ((slot_base + 2u) < arrayLength(&hit_work_u32)) {
-        hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(clamp(hit.hitT, 0.0, 65000.0)), 0u, 0u, 0u);
-      }
+${
+  hybrid
+    ? `
+  workgroupBarrier();
+  if (lane == 0u) {
+    let wg_total = atomicLoad(&wg_tex_cnt);
+    if (wg_total > 0u) {
+      wg_tex_base = atomicAdd(&hit_work_u32[${texCountWord}u], wg_total);
     }
-  } else if (hit.escaped) {
-    // Bit 26 = proven sky escape (zero HitLight needed, shaded directly via gi_environment in ShadeWorldCwbvh).
-    refl_cwbvh_geo[local_i] = vec4u(0u, 0u, 0u, 0x04000000u);
-  } else {
-    refl_cwbvh_geo[local_i] = vec4u(0u);
+  }
+  workgroupBarrier();
+  if (is_tex_hit) {
+    let dst = wg_tex_base + local_tex_off;
+    if (dst < ${REFL_FAST_CHUNK_SIZE}u) {
+      atomicStore(&hit_work_u32[${texListWord}u + dst], local_i);
+    }
+  }`
+    : ""
+}
+}
+`;
+}
+
+/**
+ * Scope 390B (`Refl/PrepTexBatches` — 1-WG Indirect Prep for Hybrid 36,864-Ray Macro-Chunk Textured Micro-Batches):
+ *   - Reads `texCount` from `hit_work_u32[REFL_HYB_TEX_COUNT_WORD]`, resets it to 0 for the next macro-chunk,
+ *     and populates 8 micro-batch indirect triplets (`texBatch32`, `texBatch64`, `texBatch1`) in `l23_args[17..40]`
+ *     so empty micro-batches execute 0 workgroups across ResolveAttrs, GiSceneMaterials, and ScatterTexMat!
+ */
+export function reflPrepTexBatchesWgsl(): string {
+  const texCountWord = REFL_HYB_TEX_COUNT_OFFSET >>> 2;
+  return /* wgsl */ `
+struct ReflChunkUniform {
+  info: vec4u,
+}
+@group(0) @binding(0) var<storage, read_write> hit_work_u32: array<u32>;
+@group(0) @binding(1) var<storage, read_write> l23_args: array<vec4u>;
+@group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
+
+@compute @workgroup_size(${REFL_TEX_MAX_BATCHES})
+fn main(@builtin(local_invocation_index) b: u32) {
+  let total_tex = min(hit_work_u32[${texCountWord}u], ${REFL_FAST_CHUNK_SIZE}u);
+  let base = b * ${REFL_TEX_MICRO_BATCH}u;
+  let rem = select(0u, min(total_tex - base, ${REFL_TEX_MICRO_BATCH}u), total_tex > base);
+  let g32 = (rem + 31u) >> 5u;
+  let g64 = (rem + 63u) >> 6u;
+  let nz = select(0u, 1u, rem != 0u);
+  l23_args[${REFL_L23_TEX_B32_SLOT}u + b] = vec4u(g32, nz, nz, rem);
+  l23_args[${REFL_L23_TEX_B64_SLOT}u + b] = vec4u(g64, nz, nz, rem);
+  l23_args[${REFL_L23_TEX_B1_SLOT}u + b] = vec4u(nz, nz, nz, rem);
+  workgroupBarrier();
+  if (b == 0u) {
+    l23_args[${REFL_L23_TEX_STATE_SLOT}u] = vec4u(chunk.info.y, chunk.info.x, total_tex, 0u);
+    hit_work_u32[${texCountWord}u] = 0u;
   }
 }
 `;
@@ -1673,6 +1798,7 @@ fn main(
     let e_rt0 = unpack4x8unorm(s0.x);
     let e_albedo = e_rt0.rgb * e_rt0.rgb;
     let disable_emit = (frame.work.w & 16u) != 0u;
+    let disable_local = (frame.work.w & 64u) != 0u;
     let disable_ind = (frame.work.w & 128u) != 0u;
     let revert_slim = (frame.work.w & 1024u) != 0u;
     let e_emission = select(deferred_unpack_rgb9e5(s0.y), vec3f(0.0), disable_emit);
@@ -1760,7 +1886,7 @@ fn main(
       var b2_ind = e_ind_d;
       ${
         hasSurfaceCache
-          ? `let b2_q = gi_world_indirect_radiance_1tap(b2_pos, b2_n);
+          ? `let b2_q = gi_world_indirect_radiance_1tap_ex(b2_pos, b2_n, !disable_local);
       if (b2_q.w >= 0.0) {
         b2_ind = max(b2_q.rgb, vec3f(0.0));
       }`

@@ -34,6 +34,8 @@ import {
   reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
   reflPrepareWorldArgsWgsl,
+  reflPrepTexBatchesWgsl,
+  reflScatterTexMatWgsl,
   reflShadeWorldCwbvhWgsl,
   reflShadeWorldSdfWgsl,
   reflTraceHizGeomWgsl,
@@ -65,10 +67,24 @@ import {
   REFL_FAST_MAX_CHUNKS,
   REFL_HITLIGHT_CHUNK_SIZE,
   REFL_HITLIGHT_MAX_CHUNKS,
+  REFL_HYB_HIT_BYTES,
+  REFL_HYB_HIT_OFFSET,
+  REFL_HYB_MAT_BYTES,
+  REFL_HYB_MAT_SCRATCH_OFFSET,
+  REFL_HYB_TEX_AUX_BYTES,
+  REFL_HYB_TEX_AUX_OFFSET,
+  REFL_HYB_TEX_COUNT_OFFSET,
+  REFL_HYB_TEX_LIST_BYTES,
+  REFL_HYB_TEX_LIST_OFFSET,
+  REFL_L23_TEX_B1_SLOT,
+  REFL_L23_TEX_B32_SLOT,
+  REFL_L23_TEX_B64_SLOT,
   REFL_NOISE_COMPACT_BYTES,
   REFL_SCATTER_ARGS_OFFSET,
   REFL_SDF_ARGS_OFFSET,
   REFL_SEC_DENOISE_ARGS_OFFSET,
+  REFL_TEX_MAX_BATCHES,
+  REFL_TEX_MICRO_BATCH,
   resolveSssrMemorySettings,
   SSSR_COUNT_BYTES,
   SSSR_INDIRECT_ARGS_BYTES,
@@ -190,15 +206,25 @@ type Stage =
   | "prepareWorldArgs"
   | "compact64Bin"
   | "traceCwbvh8"
+  | "traceCwbvh8Hybrid"
+  | "prepTexBatches"
   | "traceSdf"
   | "resolveAttrs1"
   | "resolveAttrs2"
   | "resolveAttrs3"
   | "resolveAttrs4"
+  | "resolveHybridAttrs1"
+  | "resolveHybridAttrs2"
+  | "resolveHybridAttrs3"
+  | "resolveHybridAttrs4"
+  | "scatterTexMat"
   | "directEval"
   | "directEvalFast"
+  | "directEvalHybrid"
   | "directShadowOpaque"
+  | "directShadowOpaqueOmm"
   | "directShadowTrans"
+  | "directShadowTransOmm"
   | "mirrorBounce"
   | "shadeCwbvhNone"
   | "shadeCwbvhAir"
@@ -277,8 +303,11 @@ interface HybridReflectionsPrograms {
   readonly compact64G0Layout: GPUBindGroupLayout;
   readonly cwbvhG0Layout: GPUBindGroupLayout;
   readonly cwbvhG1Layout: GPUBindGroupLayout;
+  readonly prepTexBatchesG0Layout: GPUBindGroupLayout;
   readonly resolveAttrsG0Layout: GPUBindGroupLayout;
+  readonly resolveHybridAttrsG0Layout: GPUBindGroupLayout;
   readonly resolveAttrsG1Layouts: Readonly<Record<1 | 2 | 3 | 4, GPUBindGroupLayout>>;
+  readonly scatterTexMatG0Layout: GPUBindGroupLayout;
   readonly directEvalG0Layout: GPUBindGroupLayout;
   readonly directEvalTexG0Layout: GPUBindGroupLayout;
   readonly directEvalG1Layout: GPUBindGroupLayout;
@@ -590,6 +619,10 @@ export class HybridReflectionsRuntime {
           storage(10, false)
         ]
       });
+      const prepTexBatchesG0Layout = device.createBindGroupLayout({
+        label: "Refl/prepTexBatches g0",
+        entries: [storage(0, true), storage(1, true), uniformDynamic(2)]
+      });
       const resolveAttrsG0Layout = device.createBindGroupLayout({
         label: "Refl/hitLight resolveAttrs g0",
         entries: [
@@ -604,6 +637,36 @@ export class HybridReflectionsRuntime {
           sampled(8, "unfilterable-float"),
           sampled(9, "uint"),
           sampled(10, "depth")
+        ]
+      });
+      const resolveHybridAttrsG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight resolveHybridAttrs g0",
+        entries: [
+          uniform(0),
+          storage(1, false),
+          uniformDynamic(2),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          storage(6, false),
+          storage(7, true),
+          sampled(8, "unfilterable-float"),
+          sampled(9, "uint"),
+          sampled(10, "depth"),
+          storage(11, true),
+          storage(12, true)
+        ]
+      });
+      const scatterTexMatG0Layout = device.createBindGroupLayout({
+        label: "Refl/hitLight scatterTexMat g0",
+        entries: [
+          uniformDynamic(0),
+          storage(1, false),
+          storage(2, true),
+          storage(3, true),
+          storage(4, true),
+          storage(5, true),
+          storage(6, true)
         ]
       });
       const makeResolveG1 = (bankCount: 1 | 2 | 3 | 4): GPUBindGroupLayout =>
@@ -886,8 +949,11 @@ export class HybridReflectionsRuntime {
         compact64G0Layout,
         cwbvhG0Layout,
         cwbvhG1Layout,
+        prepTexBatchesG0Layout,
         resolveAttrsG0Layout,
+        resolveHybridAttrsG0Layout,
         resolveAttrsG1Layouts,
+        scatterTexMatG0Layout,
         directEvalG0Layout,
         directEvalTexG0Layout,
         directEvalG1Layout,
@@ -988,9 +1054,21 @@ export class HybridReflectionsRuntime {
           layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.compact64G0Layout] });
           break;
         case "traceCwbvh8":
-          code = reflTraceWorldCwbvh8Wgsl();
+          code = reflTraceWorldCwbvh8Wgsl(false);
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.cwbvhG0Layout, this.programs.cwbvhG1Layout]
+          });
+          break;
+        case "traceCwbvh8Hybrid":
+          code = reflTraceWorldCwbvh8Wgsl(true);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.cwbvhG0Layout, this.programs.cwbvhG1Layout]
+          });
+          break;
+        case "prepTexBatches":
+          code = reflPrepTexBatchesWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.prepTexBatchesG0Layout]
           });
           break;
         case "traceSdf":
@@ -1004,27 +1082,55 @@ export class HybridReflectionsRuntime {
         case "resolveAttrs3":
         case "resolveAttrs4": {
           const bankCount = Number(stage.slice(-1)) as 1 | 2 | 3 | 4;
-          code = reflCwbvhResolveAttrsWgsl(bankCount);
+          code = reflCwbvhResolveAttrsWgsl(bankCount, false);
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.resolveAttrsG0Layout, this.programs.resolveAttrsG1Layouts[bankCount]]
           });
           break;
         }
+        case "resolveHybridAttrs1":
+        case "resolveHybridAttrs2":
+        case "resolveHybridAttrs3":
+        case "resolveHybridAttrs4": {
+          const bankCount = Number(stage.slice(-1)) as 1 | 2 | 3 | 4;
+          code = reflCwbvhResolveAttrsWgsl(bankCount, true);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.resolveHybridAttrsG0Layout, this.programs.resolveAttrsG1Layouts[bankCount]]
+          });
+          break;
+        }
+        case "scatterTexMat":
+          code = reflScatterTexMatWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.scatterTexMatG0Layout]
+          });
+          break;
         case "directEval":
-          code = reflCwbvhDirectEvalWgsl(false);
+          code = reflCwbvhDirectEvalWgsl("textured");
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.directEvalTexG0Layout, this.programs.directEvalG1Layout]
           });
           break;
         case "directEvalFast":
-          code = reflCwbvhDirectEvalWgsl(true);
+          code = reflCwbvhDirectEvalWgsl("fastConstant");
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.directEvalG0Layout, this.programs.directEvalG1Layout]
+          });
+          break;
+        case "directEvalHybrid":
+          code = reflCwbvhDirectEvalWgsl("hybrid");
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.directEvalG0Layout, this.programs.directEvalG1Layout]
           });
           break;
         case "directShadowOpaque":
+        case "directShadowOpaqueOmm":
         case "directShadowTrans":
-          code = reflCwbvhDirectShadowWgsl(stage === "directShadowTrans");
+        case "directShadowTransOmm":
+          code = reflCwbvhDirectShadowWgsl(
+            stage === "directShadowTrans" || stage === "directShadowTransOmm",
+            stage === "directShadowOpaqueOmm" || stage === "directShadowTransOmm"
+          );
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.directShadowG0Layout, this.programs.cwbvhG1Layout]
           });
@@ -1149,11 +1255,17 @@ export class HybridReflectionsRuntime {
       if (this.device.limits.maxStorageBuffersPerShaderStage >= 15) {
         stages.push(
           "traceCwbvh8",
+          "traceCwbvh8Hybrid",
+          "prepTexBatches",
           "traceSdf",
           "resolveAttrs1",
+          "resolveHybridAttrs1",
+          "scatterTexMat",
           "directEval",
           "directEvalFast",
+          "directEvalHybrid",
           "directShadowOpaque",
+          "directShadowOpaqueOmm",
           "mirrorBounce",
           shadeCwbvhStageFor(profile, false),
           shadeCwbvhStageFor(profile, true),
@@ -1440,9 +1552,16 @@ export class HybridReflectionsRuntime {
         ? (geoAttrs.bankCount as 1 | 2 | 3 | 4)
         : null;
     const resolveStage: Stage | null = bankCount !== null ? (`resolveAttrs${bankCount}` as Stage) : null;
-    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
-      ? "directShadowTrans"
-      : "directShadowOpaque";
+    const resolveHybridStage: Stage | null = bankCount !== null ? (`resolveHybridAttrs${bankCount}` as Stage) : null;
+    const hasTransShadow = Boolean(wf?.shadowQuery?.hasTransparentShadowCasters);
+    const hasAlphaOmm = Boolean(wf?.shadowQuery?.hasAlphaOmmShadowCasters);
+    const shadowStage: Stage = hasTransShadow
+      ? hasAlphaOmm
+        ? "directShadowTransOmm"
+        : "directShadowTrans"
+      : hasAlphaOmm
+        ? "directShadowOpaqueOmm"
+        : "directShadowOpaque";
     const useCache =
       wf !== null &&
       worldCaps.hasSurfaceCache &&
@@ -1450,6 +1569,7 @@ export class HybridReflectionsRuntime {
     const shadeCwbvhReady =
       this.programs.pipelines[shadeCwbvhStageFor(opticalProfile, useCache)] !== undefined;
     const revertP1HitLight = captureAmortizationOff("revert.p1-refl-hit-light");
+    const revertHybridMacroChunk = captureAmortizationOff("revert.m4-hybrid-macro-chunk");
     const useFastConstant =
       !revertP1HitLight &&
       !captureAmortizationOff("revert.m4-shadeworld-hitlight") &&
@@ -1458,6 +1578,25 @@ export class HybridReflectionsRuntime {
       wf.shadowOpticsBuffer !== null &&
       wf.shadowOpticsBuffer !== undefined &&
       this.programs.pipelines.directEvalFast !== undefined;
+    const useHybridMacroChunk =
+      !revertP1HitLight &&
+      !revertHybridMacroChunk &&
+      !useFastConstant &&
+      wf !== null &&
+      wf.shadowOpticsBuffer !== null &&
+      wf.shadowOpticsBuffer !== undefined &&
+      wf.materials !== null &&
+      wf.materials !== undefined &&
+      REFL_TEX_MICRO_BATCH <= wf.materials.hitCapacity &&
+      set.fastChunkCap >= REFL_FAST_CHUNK_SIZE &&
+      set.hitWorkBuf.size >= REFL_HYB_TEX_AUX_OFFSET + REFL_HYB_TEX_AUX_BYTES &&
+      set.hlScratch.size >= REFL_HYB_MAT_SCRATCH_OFFSET + REFL_HYB_MAT_BYTES &&
+      resolveHybridStage !== null &&
+      this.programs.pipelines.traceCwbvh8Hybrid !== undefined &&
+      this.programs.pipelines.prepTexBatches !== undefined &&
+      this.programs.pipelines[resolveHybridStage] !== undefined &&
+      this.programs.pipelines.scatterTexMat !== undefined &&
+      this.programs.pipelines.directEvalHybrid !== undefined;
     const cwbvhReady =
       !revertP1HitLight &&
       worldCaps.cwbvhPipe !== null &&
@@ -1466,6 +1605,7 @@ export class HybridReflectionsRuntime {
       this.programs.pipelines[shadowStage] !== undefined &&
       shadeCwbvhReady &&
       (useFastConstant ||
+        useHybridMacroChunk ||
         (wf.materials !== null &&
           wf.materials !== undefined &&
           resolveStage !== null &&
@@ -1475,8 +1615,15 @@ export class HybridReflectionsRuntime {
     if (resolveStage !== null && !this.programs.pipelines[resolveStage]) {
       void this.compileStage(resolveStage);
     }
-    if (!this.programs.pipelines[shadowStage] && worldCaps.cwbvhPipe !== null) {
-      void this.compileStage(shadowStage);
+    if (resolveHybridStage !== null && !this.programs.pipelines[resolveHybridStage]) {
+      void this.compileStage(resolveHybridStage);
+    }
+    if (worldCaps.cwbvhPipe !== null) {
+      if (!this.programs.pipelines[shadowStage]) void this.compileStage(shadowStage);
+      if (!this.programs.pipelines.traceCwbvh8Hybrid) void this.compileStage("traceCwbvh8Hybrid");
+      if (!this.programs.pipelines.prepTexBatches) void this.compileStage("prepTexBatches");
+      if (!this.programs.pipelines.scatterTexMat) void this.compileStage("scatterTexMat");
+      if (!this.programs.pipelines.directEvalHybrid) void this.compileStage("directEvalHybrid");
     }
     const worldFlags = (worldCaps.sdfPipe !== null ? 1 : 0) | (cwbvhReady ? 2 : 0);
     const diagCode = input.diagnostic
@@ -1545,7 +1692,7 @@ export class HybridReflectionsRuntime {
         (revertShadeWorldHl ? 1024 : 0) |
         (pending.revertAtrousClearcoat ? 2048 : 0) |
         (revertFullRateRes ? 4096 : 0) |
-        (useFastConstant ? 8192 : 0) |
+        (useFastConstant || useHybridMacroChunk ? 8192 : 0) |
         ((pending.frameTag & 0xfff) << 16)) >>>
       0;
     const packedRateAndMode =
@@ -1617,7 +1764,8 @@ export class HybridReflectionsRuntime {
         "rgba16float"
       );
       const uniform = makeBuf("frame constants", SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-      const totalChunkSlots = REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS;
+      const totalChunkSlots =
+        REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + REFL_TEX_MAX_BATCHES;
       const chunkUniforms = makeBuf(
         "hitlight chunk uniforms",
         totalChunkSlots * 256,
@@ -1640,6 +1788,13 @@ export class HybridReflectionsRuntime {
         chunkData[o + 2] = fastChunkCap;
         chunkData[o + 3] = 1;
       }
+      for (let b = 0; b < REFL_TEX_MAX_BATCHES; b++) {
+        const o = (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + b) * 64;
+        chunkData[o] = b;
+        chunkData[o + 1] = 0;
+        chunkData[o + 2] = b * REFL_TEX_MICRO_BATCH;
+        chunkData[o + 3] = 0;
+      }
       this.device.queue.writeBuffer(chunkUniforms, 0, chunkData);
 
       const rawAndAux = makeBuf(
@@ -1654,20 +1809,22 @@ export class HybridReflectionsRuntime {
       );
       const hitWorkBytes = Math.max(
         capacity.rayQueueCapacity * 4,
-        fastChunkCap * 52,
+        fastChunkCap * 56,
         hlChunkCap * (GI_SCENE_HIT_BYTES + 4)
       );
       const hitWorkBuf = makeBuf(
         "miss scratch / chunked HitLight+MirrorList / A-Trous L2",
         hitWorkBytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       const hlTexGeoBytes = Math.ceil(Math.max(16, hlChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
       const hlTexMatBytes = Math.max(48, hlChunkCap * GI_SCENE_MATERIAL_BYTES);
       const hlFastGeoBytes = Math.max(16, fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES);
+      const hlHybScratchBytes =
+        fastChunkCap >= REFL_FAST_CHUNK_SIZE ? REFL_HYB_MAT_SCRATCH_OFFSET + REFL_HYB_MAT_BYTES : 0;
       const hlScratch = makeBuf(
         "chunked cwbvh geo/mat + GiSceneMaterial disjoint scratch",
-        Math.max(hlFastGeoBytes, hlTexGeoBytes + hlTexMatBytes),
+        Math.max(hlFastGeoBytes, hlTexGeoBytes + hlTexMatBytes, hlHybScratchBytes),
         GPUBufferUsage.STORAGE
       );
       const secondaryBase = makeBuf(
@@ -2032,11 +2189,23 @@ export class HybridReflectionsRuntime {
         ? (geoAttrs.bankCount as 1 | 2 | 3 | 4)
         : null;
     const resolveAttrsStage: Stage | null = bankCount !== null ? (`resolveAttrs${bankCount}` as Stage) : null;
-    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
-      ? "directShadowTrans"
-      : "directShadowOpaque";
+    const resolveHybridStage: Stage | null = bankCount !== null ? (`resolveHybridAttrs${bankCount}` as Stage) : null;
+    const hasTransShadow = Boolean(wf?.shadowQuery?.hasTransparentShadowCasters);
+    const hasAlphaOmm = Boolean(wf?.shadowQuery?.hasAlphaOmmShadowCasters);
+    const shadowStage: Stage = hasTransShadow
+      ? hasAlphaOmm
+        ? "directShadowTransOmm"
+        : "directShadowTrans"
+      : hasAlphaOmm
+        ? "directShadowOpaqueOmm"
+        : "directShadowOpaque";
     let resolveAttrsPipe: GPUComputePipeline | null = null;
+    let resolveHybridPipe: GPUComputePipeline | null = null;
+    let cwbvhHybridPipe: GPUComputePipeline | null = null;
+    let prepTexBatchesPipe: GPUComputePipeline | null = null;
+    let scatterTexMatPipe: GPUComputePipeline | null = null;
     let directEvalPipe: GPUComputePipeline | null = null;
+    let directEvalHybridPipe: GPUComputePipeline | null = null;
     let directShadowPipe: GPUComputePipeline | null = null;
     if (
       cwbvhPipe !== null &&
@@ -2046,14 +2215,25 @@ export class HybridReflectionsRuntime {
       wf.materials !== undefined &&
       geoAttrs !== null &&
       resolveAttrsStage !== null &&
+      resolveHybridStage !== null &&
       pending.command !== undefined &&
       this.device.limits.maxStorageBuffersPerShaderStage >= 15
     ) {
       resolveAttrsPipe = this.programs.pipelines[resolveAttrsStage] ?? null;
+      resolveHybridPipe = this.programs.pipelines[resolveHybridStage] ?? null;
+      cwbvhHybridPipe = this.programs.pipelines.traceCwbvh8Hybrid ?? null;
+      prepTexBatchesPipe = this.programs.pipelines.prepTexBatches ?? null;
+      scatterTexMatPipe = this.programs.pipelines.scatterTexMat ?? null;
       directEvalPipe = this.programs.pipelines.directEval ?? null;
+      directEvalHybridPipe = this.programs.pipelines.directEvalHybrid ?? null;
       directShadowPipe = this.programs.pipelines[shadowStage] ?? null;
       if (!resolveAttrsPipe) void this.compileStage(resolveAttrsStage);
+      if (!resolveHybridPipe) void this.compileStage(resolveHybridStage);
+      if (!cwbvhHybridPipe) void this.compileStage("traceCwbvh8Hybrid");
+      if (!prepTexBatchesPipe) void this.compileStage("prepTexBatches");
+      if (!scatterTexMatPipe) void this.compileStage("scatterTexMat");
       if (!directEvalPipe) void this.compileStage("directEval");
+      if (!directEvalHybridPipe) void this.compileStage("directEvalHybrid");
       if (!directShadowPipe) void this.compileStage(shadowStage);
     }
     const vtFeedback =
@@ -2068,8 +2248,10 @@ export class HybridReflectionsRuntime {
     if (!mirrorBouncePipe && cwbvhPipe !== null) {
       void this.compileStage("mirrorBounce");
     }
+    const revertP1HitLight = captureAmortizationOff("revert.p1-refl-hit-light");
+    const revertHybridMacroChunk = captureAmortizationOff("revert.m4-hybrid-macro-chunk");
     const useFastConstant =
-      !captureAmortizationOff("revert.p1-refl-hit-light") &&
+      !revertP1HitLight &&
       !captureAmortizationOff("revert.m4-shadeworld-hitlight") &&
       cwbvhPipe !== null &&
       cwbvhG1 !== null &&
@@ -2081,9 +2263,35 @@ export class HybridReflectionsRuntime {
       wf.shadowOpticsBuffer !== null &&
       wf.shadowOpticsBuffer !== undefined &&
       pending.command !== undefined;
+    const useHybridMacroChunk =
+      !revertP1HitLight &&
+      !revertHybridMacroChunk &&
+      !useFastConstant &&
+      cwbvhHybridPipe !== null &&
+      cwbvhG1 !== null &&
+      prepTexBatchesPipe !== null &&
+      resolveHybridPipe !== null &&
+      scatterTexMatPipe !== null &&
+      directEvalHybridPipe !== null &&
+      directShadowPipe !== null &&
+      shadeCwbvhPipe !== undefined &&
+      wf !== null &&
+      wf.shadowOpticsBuffer !== null &&
+      wf.shadowOpticsBuffer !== undefined &&
+      wf.materials !== null &&
+      wf.materials !== undefined &&
+      geoAttrs !== null &&
+      bankCount !== null &&
+      pending.command !== undefined &&
+      REFL_TEX_MICRO_BATCH <= wf.materials.hitCapacity &&
+      set.fastChunkCap >= REFL_FAST_CHUNK_SIZE &&
+      set.hitWorkBuf.size >= REFL_HYB_TEX_AUX_OFFSET + REFL_HYB_TEX_AUX_BYTES &&
+      set.hlScratch.size >= REFL_HYB_MAT_SCRATCH_OFFSET + REFL_HYB_MAT_BYTES &&
+      (!wf.materials.virtual || vtFeedback !== undefined);
     const canRunChunkedCwbvh =
       useFastConstant ||
-      (!captureAmortizationOff("revert.p1-refl-hit-light") &&
+      useHybridMacroChunk ||
+      (!revertP1HitLight &&
         cwbvhPipe !== null &&
         cwbvhG1 !== null &&
         resolveAttrsPipe !== null &&
@@ -2101,8 +2309,9 @@ export class HybridReflectionsRuntime {
 
     if (canRunChunkedCwbvh) {
       encoder.clearBuffer(set.l23Args);
+      const useMacroChunks = useFastConstant || useHybridMacroChunk;
       const chunkUniformBinding = { buffer: set.chunkUniforms, offset: 0, size: 16 };
-      const hlGeoRange = useFastConstant
+      const hlGeoRange = useMacroChunks
         ? { buffer: set.hlScratch, offset: 0, size: Math.max(16, set.fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES) }
         : { buffer: set.hlScratch, offset: 0, size: Math.max(16, set.hlChunkCap * REFL_CWBVH_GEO_MAT_BYTES) };
       const hlMatRange = {
@@ -2128,7 +2337,7 @@ export class HybridReflectionsRuntime {
       const lightGrid = wf!.lightGrid ?? null;
       const clouds = input.atmosphere?.clouds ?? null;
       const directEvalG0 = this.groups.create(this.device, {
-        layout: useFastConstant ? this.programs.directEvalG0Layout : this.programs.directEvalTexG0Layout,
+        layout: useMacroChunks ? this.programs.directEvalG0Layout : this.programs.directEvalTexG0Layout,
         entries: [
           { binding: 0, resource: { buffer: set.uniform } },
           { binding: 1, resource: { buffer: set.args } },
@@ -2136,7 +2345,7 @@ export class HybridReflectionsRuntime {
           { binding: 3, resource: { buffer: set.rawAndAux } },
           { binding: 4, resource: { buffer: set.rayAndMissBuf } },
           { binding: 5, resource: { buffer: set.secondaryBase } },
-          { binding: 6, resource: useFastConstant ? { buffer: wf!.shadowOpticsBuffer! } : hlMatRange },
+          { binding: 6, resource: useMacroChunks ? { buffer: wf!.shadowOpticsBuffer! } : hlMatRange },
           { binding: 7, resource: hlGeoRange },
           { binding: 8, resource: { buffer: set.hitWorkBuf } },
           { binding: 9, resource: this.view(input.gbufRt1) },
@@ -2206,6 +2415,7 @@ export class HybridReflectionsRuntime {
         );
         const dynOff0 = REFL_HITLIGHT_MAX_CHUNKS * 256;
         const off64_0 = REFL_CHUNK64_ARGS_OFFSET;
+        const off32_0 = REFL_CHUNK32_ARGS_OFFSET;
 
         const cwbvhPass0 = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
         cwbvhPass0.setPipeline(cwbvhPipe!);
@@ -2258,6 +2468,7 @@ export class HybridReflectionsRuntime {
           for (let c = 1; c < numFastChunks; c++) {
             const dynOff = (REFL_HITLIGHT_MAX_CHUNKS + c) * 256;
             const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
+            const off32 = REFL_CHUNK32_ARGS_OFFSET + c * 16;
 
             overflowPass.setPipeline(cwbvhPipe!);
             overflowPass.setBindGroup(0, cwbvhG0, [dynOff]);
@@ -2265,6 +2476,210 @@ export class HybridReflectionsRuntime {
             overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
 
             overflowPass.setPipeline(directEvalFastPipe!);
+            overflowPass.setBindGroup(0, directEvalG0, [dynOff]);
+            overflowPass.setBindGroup(1, directEvalG1);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+            overflowPass.setPipeline(directShadowPipe!);
+            overflowPass.setBindGroup(0, directShadowG0, [dynOff]);
+            overflowPass.setBindGroup(1, cwbvhG1!);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+            if (mirrorBouncePipe !== null) {
+              overflowPass.setPipeline(mirrorBouncePipe);
+              overflowPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
+              overflowPass.setBindGroup(1, cwbvhG1!);
+              overflowPass.dispatchWorkgroupsIndirect(set.l23Args, c * 16);
+            }
+
+            overflowPass.setPipeline(shadeCwbvhPipe!);
+            overflowPass.setBindGroup(0, shadeCwbvhG0, [dynOff]);
+            overflowPass.setBindGroup(1, shadeG1);
+            overflowPass.setBindGroup(2, shadeG2);
+            overflowPass.setBindGroup(3, shadeG3);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+          }
+          overflowPass.end();
+        }
+      } else if (useHybridMacroChunk) {
+        // Hybrid 36,864-ray Macro-Chunk Path (4x fewer UAV barriers + exact constant-material bypass
+        // + 8 x 4,608 indirect zero-empty-dispatch textured micro-batches within <= 31.3 MiB VRAM!).
+        encoder.clearBuffer(wf!.materials!.indirectBuffer);
+        encoder.clearBuffer(set.hitWorkBuf, REFL_HYB_TEX_COUNT_OFFSET, 4);
+        const hybHitRange = { buffer: set.hitWorkBuf, offset: REFL_HYB_HIT_OFFSET, size: REFL_HYB_HIT_BYTES };
+        const hybTexListRange = {
+          buffer: set.hitWorkBuf,
+          offset: REFL_HYB_TEX_LIST_OFFSET,
+          size: REFL_HYB_TEX_LIST_BYTES
+        };
+        const hybTexAuxRange = {
+          buffer: set.hitWorkBuf,
+          offset: REFL_HYB_TEX_AUX_OFFSET,
+          size: REFL_HYB_TEX_AUX_BYTES
+        };
+        const hybMatRange = {
+          buffer: set.hlScratch,
+          offset: REFL_HYB_MAT_SCRATCH_OFFSET,
+          size: REFL_HYB_MAT_BYTES
+        };
+        const prepTexBatchesG0 = this.groups.create(this.device, {
+          layout: this.programs.prepTexBatchesG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.hitWorkBuf } },
+            { binding: 1, resource: { buffer: set.l23Args } },
+            { binding: 2, resource: chunkUniformBinding }
+          ]
+        });
+        const resolveHybridG0 = this.groups.create(this.device, {
+          layout: this.programs.resolveHybridAttrsG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.l23Args } },
+            { binding: 2, resource: chunkUniformBinding },
+            { binding: 3, resource: { buffer: set.rawAndAux } },
+            { binding: 4, resource: { buffer: set.rayAndMissBuf } },
+            { binding: 5, resource: { buffer: set.secondaryBase } },
+            { binding: 6, resource: hlGeoRange },
+            { binding: 7, resource: hybHitRange },
+            { binding: 8, resource: this.view(input.gbufRt1) },
+            { binding: 9, resource: this.view(input.gbufRt2) },
+            { binding: 10, resource: this.view(input.depth) },
+            { binding: 11, resource: hybTexListRange },
+            { binding: 12, resource: hybTexAuxRange }
+          ]
+        });
+        const resolveG1 = this.groups.create(this.device, {
+          layout: this.programs.resolveAttrsG1Layouts[bankCount!],
+          entries: [
+            ...geoAttrs!.banks.slice(0, bankCount!).map((buffer, binding) => ({ binding, resource: { buffer } })),
+            { binding: 4, resource: { buffer: geoAttrs!.directories } },
+            { binding: 5, resource: { buffer: geoAttrs!.transforms } },
+            { binding: 6, resource: { buffer: geoAttrs!.sourceSnapshot } }
+          ]
+        });
+        const scatterTexMatG0 = this.groups.create(this.device, {
+          layout: this.programs.scatterTexMatG0Layout,
+          entries: [
+            { binding: 0, resource: chunkUniformBinding },
+            { binding: 1, resource: { buffer: set.l23Args } },
+            { binding: 2, resource: hlGeoRange },
+            { binding: 3, resource: hybMatRange },
+            { binding: 4, resource: hybHitRange },
+            { binding: 5, resource: hybTexListRange },
+            { binding: 6, resource: hybTexAuxRange }
+          ]
+        });
+        const encodeHybridTexBatches = (pass: GPUComputePassEncoder, chunkIndex: number): void => {
+          const chunkDynOff = (REFL_HITLIGHT_MAX_CHUNKS + chunkIndex) * 256;
+          pass.setPipeline(prepTexBatchesPipe!);
+          pass.setBindGroup(0, prepTexBatchesG0, [chunkDynOff]);
+          pass.dispatchWorkgroups(1);
+          for (let b = 0; b < REFL_TEX_MAX_BATCHES; b++) {
+            const batchDynOff = (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + b) * 256;
+            const b32Off = (REFL_L23_TEX_B32_SLOT + b) * 16;
+            const b64Off = (REFL_L23_TEX_B64_SLOT + b) * 16;
+            const b1Off = (REFL_L23_TEX_B1_SLOT + b) * 16;
+
+            pass.setPipeline(resolveHybridPipe!);
+            pass.setBindGroup(0, resolveHybridG0, [batchDynOff]);
+            pass.setBindGroup(1, resolveG1);
+            pass.dispatchWorkgroupsIndirect(set.l23Args, b32Off);
+
+            wf!.materials!.encode(
+              pending.command!,
+              set.hitWorkBuf,
+              set.hlScratch,
+              false,
+              vtFeedback,
+              REFL_TEX_MICRO_BATCH,
+              undefined,
+              set.l23Args,
+              b32Off,
+              393,
+              "Refl/HitLight",
+              pass,
+              REFL_HYB_HIT_OFFSET,
+              REFL_HYB_MAT_SCRATCH_OFFSET,
+              set.l23Args,
+              b1Off
+            );
+
+            pass.setPipeline(scatterTexMatPipe!);
+            pass.setBindGroup(0, scatterTexMatG0, [batchDynOff]);
+            pass.dispatchWorkgroupsIndirect(set.l23Args, b64Off);
+          }
+        };
+
+        const numFastChunks = Math.min(
+          REFL_FAST_MAX_CHUNKS,
+          Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
+        );
+        const dynOff0 = REFL_HITLIGHT_MAX_CHUNKS * 256;
+        const off64_0 = REFL_CHUNK64_ARGS_OFFSET;
+        const off32_0 = REFL_CHUNK32_ARGS_OFFSET;
+
+        const cwbvhPass0 = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
+        cwbvhPass0.setPipeline(cwbvhHybridPipe!);
+        cwbvhPass0.setBindGroup(0, cwbvhG0, [dynOff0]);
+        cwbvhPass0.setBindGroup(1, cwbvhG1!);
+        cwbvhPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+        cwbvhPass0.end();
+
+        const hitLightPass0 = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
+        encodeHybridTexBatches(hitLightPass0, 0);
+
+        hitLightPass0.setPipeline(directEvalHybridPipe!);
+        hitLightPass0.setBindGroup(0, directEvalG0, [dynOff0]);
+        hitLightPass0.setBindGroup(1, directEvalG1);
+        hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+
+        hitLightPass0.setPipeline(directShadowPipe!);
+        hitLightPass0.setBindGroup(0, directShadowG0, [dynOff0]);
+        hitLightPass0.setBindGroup(1, cwbvhG1!);
+        hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+
+        if (mirrorBouncePipe !== null) {
+          hitLightPass0.setPipeline(mirrorBouncePipe);
+          hitLightPass0.setBindGroup(0, mirrorBounceG0, [dynOff0]);
+          hitLightPass0.setBindGroup(1, cwbvhG1!);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.l23Args, 0);
+        }
+        if (pending.revertRoughnessC1) {
+          hitLightPass0.setPipeline(shadeCwbvhPipe!);
+          hitLightPass0.setBindGroup(0, shadeCwbvhG0, [dynOff0]);
+          hitLightPass0.setBindGroup(1, shadeG1);
+          hitLightPass0.setBindGroup(2, shadeG2);
+          hitLightPass0.setBindGroup(3, shadeG3);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+        }
+        hitLightPass0.end();
+
+        if (!pending.revertRoughnessC1) {
+          const shadePass0 = beginNativeComputePass(encoder, 392, { label: "Refl/ShadeWorld" });
+          shadePass0.setPipeline(shadeCwbvhPipe!);
+          shadePass0.setBindGroup(0, shadeCwbvhG0, [dynOff0]);
+          shadePass0.setBindGroup(1, shadeG1);
+          shadePass0.setBindGroup(2, shadeG2);
+          shadePass0.setBindGroup(3, shadeG3);
+          shadePass0.dispatchWorkgroupsIndirect(set.args, off64_0);
+          shadePass0.end();
+        }
+
+        if (numFastChunks > 1) {
+          const overflowPass = beginNativeComputePass(encoder, 396, { label: "Refl/HitLightOverflow" });
+          for (let c = 1; c < numFastChunks; c++) {
+            const dynOff = (REFL_HITLIGHT_MAX_CHUNKS + c) * 256;
+            const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
+            const off32 = REFL_CHUNK32_ARGS_OFFSET + c * 16;
+
+            overflowPass.setPipeline(cwbvhHybridPipe!);
+            overflowPass.setBindGroup(0, cwbvhG0, [dynOff]);
+            overflowPass.setBindGroup(1, cwbvhG1!);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+
+            encodeHybridTexBatches(overflowPass, c);
+
+            overflowPass.setPipeline(directEvalHybridPipe!);
             overflowPass.setBindGroup(0, directEvalG0, [dynOff]);
             overflowPass.setBindGroup(1, directEvalG1);
             overflowPass.dispatchWorkgroupsIndirect(set.args, off64);

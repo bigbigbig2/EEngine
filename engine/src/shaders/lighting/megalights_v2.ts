@@ -753,7 +753,7 @@ fn ml_eval_brdf_direct(
         }
       }
       let a2 = base_alpha * base_alpha;
-      mrp_norm_spec = a2 / max(a2 + mrp_t * rho_h * rho_h, 1.0e-8);
+      mrp_norm_spec = a2 / max(a2 + mrp_t * (rho_h * rho_h) / max(voh_spec, 0.05), 1.0e-8);
     }
     spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
   }
@@ -818,7 +818,7 @@ fn ml_eval_brdf_direct(
           }
         }
         let ca2 = base_ca * base_ca;
-        mrp_norm_coat = ca2 / max(ca2 + mrp_tc * rho_hc * rho_hc, 1.0e-8);
+        mrp_norm_coat = ca2 / max(ca2 + mrp_tc * (rho_hc * rho_hc) / max(c_voh_eval, 0.05), 1.0e-8);
       }
       coat_ca = clamp(sqrt(base_ca * base_ca + (1.0 - mrp_tc) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
     }
@@ -831,7 +831,8 @@ fn ml_eval_brdf_direct(
     let c_nov = saturate(dot(cn, view_dir));
     let coat_base_f = select(F_Dielectric_Exact(cl.coat_ior, mix(max(c_nov, 0.001), 0.5, cr * cr)) * cw, coat_f, revert_m1_openpbr);
     base_atten = vec3f(1.0 - coat_base_f) * mix(vec3f(1.0), cl.coat_tint, cw);
-    diff_term *= openpbr_coat_tir_ratio_ex(mat_diff, cw, cl.coat_ior, cl.coat_darkening);
+    let coat_tir_alb = clamp(mat_diff + max(mat_f0 - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
+    diff_term *= openpbr_coat_tir_ratio_ex(coat_tir_alb, cw, cl.coat_ior, cl.coat_darkening);
   }
   var fuzz_rad = vec3f(0.0);
   if (cl.fuzz_weight > 1.0e-4) {
@@ -898,7 +899,7 @@ fn ml_eval_brdf_standard_fast(
         }
       }
       let a2 = base_alpha * base_alpha;
-      mrp_norm_spec = a2 / max(a2 + mrp_t * rho_h * rho_h, 1.0e-8);
+      mrp_norm_spec = a2 / max(a2 + mrp_t * (rho_h * rho_h) / max(voh_spec, 0.05), 1.0e-8);
     }
     spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
   }
@@ -1021,7 +1022,8 @@ fn ml_eval_rect_analytic(
     let c_f0 = openpbr_coat_f0(cl.coat_ior);
     let coat_f = (c_f0 * c_norm.x + c_norm.y) * cw;
     base_scale = vec3f(1.0 - saturate(coat_f)) * mix(vec3f(1.0), cl.coat_tint, cw);
-    coat_tir_r = openpbr_coat_tir_ratio_ex(mat_diff, cw, cl.coat_ior, cl.coat_darkening);
+    let coat_tir_alb_r = clamp(mat_diff + max(mat_f0 - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
+    coat_tir_r = openpbr_coat_tir_ratio_ex(coat_tir_alb_r, cw, cl.coat_ior, cl.coat_darkening);
     if (has_coat) {
       coat_rad = light_col * (coat_f * f_coat);
     }
@@ -1943,8 +1945,9 @@ fn main(
       let u_pick = max(u_px.z, 1.0e-7);
 
       // Exact unbiased QMC light selection (100% O(1/N) Golden-Ratio temporal stratification, 0 white noise!):
-      // - stoch_n <= 8: exact per-pixel discrete CDF inverted with Golden-Ratio u_pick.
-      // - stoch_n > 8: tile-importance CDF inverted with Golden-Ratio u_pick (0 white-noise RIS variance!).
+      // - stoch_n <= 8: 1-pass per-pixel discrete CDF inverted with Golden-Ratio u_pick.
+      // - 9 <= stoch_n <= 24: zero-extra-VGPR 2-pass per-pixel discrete CDF (exact per-pixel nol + behind-surface culling!).
+      // - stoch_n > 24: tile-importance CDF inverted with Golden-Ratio u_pick.
       var st_choice_idx = 0u;
       var st_inv_pdf = 1.0;
       var ris_found = true;
@@ -1981,6 +1984,71 @@ fn main(
             }
             st_choice_idx = win_k;
             st_inv_pdf = min(w_sum / max(loc_w[win_k], 1.0e-8), 4096.0);
+          } else {
+            ris_found = false;
+          }
+        } else if (stoch_n <= 24u) {
+          // Single-pass 12-VGPR packed f16 discrete CDF (2x fewer LightDB fetches than 2-pass!).
+          var pk_w: array<u32, 12>;
+          var w_sum = 0.0;
+          var k_pair = 0u;
+          for (var k = 0u; k < stoch_n; k += 2u) {
+            let w0 = ml_pixel_ris_target(
+              wg_stoch_tuples[k],
+              world_pos,
+              normal,
+              has_distinct_coat_n,
+              coat_n,
+              refl_dir,
+              want_spec_boost
+            );
+            var w1 = 0.0;
+            if ((k + 1u) < stoch_n) {
+              w1 = ml_pixel_ris_target(
+                wg_stoch_tuples[k + 1u],
+                world_pos,
+                normal,
+                has_distinct_coat_n,
+                coat_n,
+                refl_dir,
+                want_spec_boost
+              );
+            }
+            pk_w[k_pair] = pack2x16float(vec2f(min(w0, 65000.0), min(w1, 65000.0)));
+            let u_pair = unpack2x16float(pk_w[k_pair]);
+            w_sum += u_pair.x + u_pair.y;
+            k_pair++;
+          }
+          if (w_sum > 0.0) {
+            let pick_thresh = u_pick * w_sum;
+            var acc = 0.0;
+            var win_k = 0u;
+            var win_w = 0.0;
+            var done = false;
+            let pairs = (stoch_n + 1u) >> 1u;
+            for (var p_i = 0u; p_i < pairs; p_i++) {
+              let u_pair = unpack2x16float(pk_w[p_i]);
+              if (u_pair.x > 0.0) {
+                win_k = p_i * 2u;
+                win_w = u_pair.x;
+                acc += u_pair.x;
+                if (acc >= pick_thresh) {
+                  done = true;
+                  break;
+                }
+              }
+              if ((p_i * 2u + 1u) < stoch_n && u_pair.y > 0.0) {
+                win_k = p_i * 2u + 1u;
+                win_w = u_pair.y;
+                acc += u_pair.y;
+                if (acc >= pick_thresh) {
+                  done = true;
+                  break;
+                }
+              }
+            }
+            st_choice_idx = win_k;
+            st_inv_pdf = min(w_sum / max(win_w, 1.0e-8), 4096.0);
           } else {
             ris_found = false;
           }
@@ -2943,7 +3011,12 @@ fn ml_eval_rect_area_brdf_fast(
     return;
   }
   let two_sided = (src.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
-  let diff_visit = ${compactSort ? "(frame_idx >> 2u)" : "(frame_idx >> 1u)"};
+  let is_glossy_split = want_d != want_s;
+  let diff_visit = ${
+    compactSort
+      ? "select(frame_idx >> 2u, frame_idx >> 3u, is_glossy_split)"
+      : "select(frame_idx >> 1u, frame_idx >> 2u, is_glossy_split)"
+  };
   let u2 = ml_stbn_3d(pixel, diff_visit).xy;
   let quad = ${
     compactSort
@@ -3001,7 +3074,12 @@ fn ml_eval_rect_area_brdf_full(
     return;
   }
   let two_sided = (src.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
-  let diff_visit = ${compactSort ? "(frame_idx >> 2u)" : "(frame_idx >> 1u)"};
+  let is_glossy_split = want_d != want_s;
+  let diff_visit = ${
+    compactSort
+      ? "select(frame_idx >> 2u, frame_idx >> 3u, is_glossy_split)"
+      : "select(frame_idx >> 1u, frame_idx >> 2u, is_glossy_split)"
+  };
   let u2 = ml_stbn_3d(pixel, diff_visit).xy;
   let quad = ${
     compactSort
@@ -3357,6 +3435,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var prev_s_ok = false;
   var prev_d = vec3f(0.0);
   var prev_s = vec3f(0.0);
+  var is_static_steady = false;
   if (temporal_on) {
     let dims_i = vec2i(dims);
     let dims_f = max(vec2f(dims), vec2f(1.0));
@@ -3371,7 +3450,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let prev_pos = prev_uv * dims_f + ml_params.jitter_delta_px.xy - vec2f(0.5);
       if (all(prev_pos >= vec2f(-0.5)) && all(prev_pos < dims_f - vec2f(0.5))) {
         let exp_rz = clip.z / clip.w;
-        if (all(abs(prev_pos - vec2f(id.xy)) < vec2f(0.02))) {
+        let static_cam_px = all(abs((prev_uv * dims_f - vec2f(0.5)) - vec2f(id.xy)) < vec2f(0.02));
+        is_static_steady = static_cam_px && !lights_moved;
+        var center_hit_ok = false;
+        if (all(abs(prev_pos - vec2f(id.xy)) < vec2f(0.02)) || static_cam_px) {
           var depth_ok = true;
           if (has_prev_depth) {
             let prev_rz = textureLoad(prev_depth, p, 0);
@@ -3379,16 +3461,28 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           }
           if (depth_ok) {
             let ph = prev_hist_in[px_idx];
-            if (ph.x != ML_HOLE_SENTINEL) {
+            if (ph.x != ML_HOLE_SENTINEL && ph.y != ML_HOLE_SENTINEL) {
               prev_d_ok = true;
-              prev_d = deferred_unpack_rgb9e5(ph.x) * exp_scale;
-            }
-            if (ph.y != ML_HOLE_SENTINEL) {
               prev_s_ok = true;
+              prev_d = deferred_unpack_rgb9e5(ph.x) * exp_scale;
               prev_s = deferred_unpack_rgb9e5(ph.y) * exp_scale;
+              center_hit_ok = true;
+            } else if (!static_cam_px) {
+              if (ph.x != ML_HOLE_SENTINEL) {
+                prev_d_ok = true;
+                prev_d = deferred_unpack_rgb9e5(ph.x) * exp_scale;
+              }
+              if (ph.y != ML_HOLE_SENTINEL) {
+                prev_s_ok = true;
+                prev_s = deferred_unpack_rgb9e5(ph.y) * exp_scale;
+              }
+              center_hit_ok = true;
             }
+          } else if (!static_cam_px) {
+            center_hit_ok = true;
           }
-        } else {
+        }
+        if (!center_hit_ok) {
           let base_px = vec2i(floor(prev_pos));
           let f = clamp(prev_pos - vec2f(base_px), vec2f(0.0), vec2f(1.0));
           let ws = array<f32, 4>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
@@ -3430,10 +3524,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
+  let half_rate_alpha = min(1.0, (2.0 * base_alpha) / (1.0 + base_alpha));
+  let is_split_lobe = req_upd_diff != req_upd_spec;
+
   var d_pk = ML_HOLE_SENTINEL;
   if (upd_diff || share_diff) {
     let st_d = select(vec3f(0.0), deferred_unpack_rgb9e5(req.z) * vis_rgb, req_lit);
-    let d_alpha = select(base_alpha * 0.90, base_alpha, upd_diff);
+    let steady_d_alpha = select(base_alpha, half_rate_alpha, is_split_lobe);
+    let d_alpha = select(select(base_alpha * 0.90, base_alpha, upd_diff), steady_d_alpha, is_static_steady && upd_diff);
     let od = select(st_d, mix(prev_d, st_d, d_alpha), prev_d_ok);
     d_pk = deferred_pack_rgb9e5(min(od, vec3f(ML_MAX_PACK_RAD)));
   } else if (prev_d_ok) {
@@ -3446,7 +3544,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let r_raw = deferred_decode_roughness(textureLoad(deferred_rt1, p, 0).a);
     let has_coat_b = (textureLoad(deferred_rt2, p, 0).y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
     let base_s_alpha = select(base_alpha * 0.85, base_alpha, upd_spec);
-    let spec_alpha = select(base_s_alpha, max(base_s_alpha, 0.08), r_raw < 0.25 || has_coat_b);
+    let moving_s_alpha = select(base_s_alpha, max(base_s_alpha, 0.08), r_raw < 0.25 || has_coat_b);
+    let steady_s_alpha = select(base_alpha, half_rate_alpha, is_split_lobe);
+    // Only clamp spec_alpha >= 0.08 during camera/light motion; static TAA-jittered cameras converge unbiased!
+    let spec_alpha = select(moving_s_alpha, steady_s_alpha, is_static_steady && upd_spec);
     let os = select(st_s, mix(prev_s, st_s, spec_alpha), prev_s_ok);
     s_pk = deferred_pack_rgb9e5(min(os, vec3f(ML_MAX_PACK_RAD)));
   } else if (prev_s_ok) {

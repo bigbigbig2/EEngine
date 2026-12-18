@@ -1837,7 +1837,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   ) * diffuse_energy;`
       : "var diffuse = irradiance * material.diffuse * diffuse_energy * RECIPROCAL_PI * diffuse_ao;"
   }
-  ${hasCoat ? "if (material.coatFactor > 0.0) { diffuse *= environment_coat_tir_ratio_ex(material.diffuse, material.coatFactor, material.coatIor, material.coatDarkening); }" : ""}
+  ${hasCoat ? "if (material.coatFactor > 0.0) { let coat_tir_alb = clamp(material.diffuse + max(material.specularF0 - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0)); diffuse *= environment_coat_tir_ratio_ex(coat_tir_alb, material.coatFactor, material.coatIor, material.coatDarkening); }" : ""}
   if (material.translucencyWeight > 0.0) {
     // Filament surface_light_indirect.fs::evaluateSubsurfaceIBL (commit 41f996de8f, Apache-2.0):
     // combine view-independent back irradiance with view-dependent reverse-view prefiltered radiance.

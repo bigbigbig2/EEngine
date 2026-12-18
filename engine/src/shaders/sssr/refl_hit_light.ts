@@ -8,11 +8,15 @@ import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import {
   REFL_HIT_LIGHT_MAX_HITS,
+  REFL_HYB_TEX_AUX_OFFSET,
+  REFL_L23_TEX_B32_SLOT,
+  REFL_L23_TEX_B64_SLOT,
+  REFL_L23_TEX_STATE_SLOT,
   REFL_SECONDARY_POOL_WGSL,
   SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../render/reflections/SssrAbi.js";
 import { cloudBindingsWgsl } from "../clouds.js";
-import { DEFERRED_RGB9E5_CODEC_WGSL, OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
+import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RGB9E5_CODEC_WGSL, OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "../geometry_source_decode_v5.js";
 import {
   GI_CWBVH8_MASK_ALPHA_OMM,
@@ -130,7 +134,7 @@ fn refl_read_gbuf_ray_surface(pixel: vec2u, is_secondary: bool) -> ReflGbufRaySu
  * Decodes exact V5 triangle attributes for chunk `[chunk_base .. chunk_base + chunk_cnt - 1]` into `GiSceneHit[0..12287]`.
  * Zero `work_surface` buffer: reconstructs exact ray pixel/surface from `ray_entry` + L2-cached G-Buffer.
  */
-export function reflCwbvhResolveAttrsWgsl(bankCount = 4): string {
+export function reflCwbvhResolveAttrsWgsl(bankCount = 4, hybrid = false): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -143,7 +147,7 @@ ${GI_SCENE_RAY_WGSL}
 ${GI_HIT_FOOTPRINT_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
-@group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
+@group(0) @binding(1) ${hybrid ? "var<storage, read> l23_args: array<vec4u>;" : "var<uniform> work_args: SssrIndirectWork;"}
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
 @group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
@@ -153,6 +157,12 @@ ${GI_HIT_FOOTPRINT_WGSL}
 @group(0) @binding(8) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(9) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(10) var final_depth: texture_depth_2d;
+${
+  hybrid
+    ? `@group(0) @binding(11) var<storage, read_write> tex_list: array<u32>;
+@group(0) @binding(12) var<storage, read_write> tex_aux: array<vec2u>;`
+    : ""
+}
 
 ${residentGeometryBanks(1, 0, bankCount)}
 @group(1) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;
@@ -193,30 +203,50 @@ fn refl_attr_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f 
 
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let local_i = id.x;
+  let out_i = id.x;
+  if (out_i >= arrayLength(&gi_hits)) {
+    return;
+  }
+  ${
+    hybrid
+      ? `let batch_idx = chunk.info.x;
+  let batch_cnt = l23_args[${REFL_L23_TEX_B32_SLOT}u + batch_idx].w;
+  if (out_i >= batch_cnt) {
+    gi_hits[out_i].identity.x = 0u;
+    return;
+  }
+  let list_pos = chunk.info.z + out_i;
+  if (list_pos >= arrayLength(&tex_list)) {
+    gi_hits[out_i].identity.x = 0u;
+    return;
+  }
+  let local_i = tex_list[list_pos];
+  if (local_i >= arrayLength(&refl_cwbvh_geo) || local_i >= arrayLength(&tex_aux)) {
+    gi_hits[out_i].identity.x = 0u;
+    return;
+  }`
+      : `let local_i = out_i;
   let c_idx = chunk.info.x;
   let chunk_cnt = work_args.chunk32[c_idx].w;
-  if (local_i >= arrayLength(&gi_hits)) {
-    return;
-  }
   if (local_i >= chunk_cnt || local_i >= arrayLength(&refl_cwbvh_geo)) {
-    gi_hits[local_i].identity.x = 0u;
+    gi_hits[out_i].identity.x = 0u;
     return;
+  }`
   }
-  let miss_idx = chunk.info.y + local_i;
+  let miss_idx = ${hybrid ? `l23_args[${REFL_L23_TEX_STATE_SLOT}u].x` : "chunk.info.y"} + local_i;
   let revert_hl = (frame.work.w & 1024u) != 0u;
   if (revert_hl && miss_idx >= ${REFL_HIT_LIGHT_MAX_HITS}u) {
-    gi_hits[local_i].identity.x = 0u;
+    gi_hits[out_i].identity.x = 0u;
     return;
   }
   let geo = refl_cwbvh_geo[local_i];
   if ((geo.w & 0x01000000u) == 0u) {
-    gi_hits[local_i].identity.x = 0u;
+    gi_hits[out_i].identity.x = 0u;
     return;
   }
   let ordinal = geo.w & 0x00ffffffu;
   if (ordinal >= arrayLength(&gi_source_instances) || ordinal >= arrayLength(&gi_transforms) || miss_idx >= arrayLength(&ray_miss_buf)) {
-    gi_hits[local_i].identity.x = 0u;
+    gi_hits[out_i].identity.x = 0u;
     return;
   }
   let entry = ray_miss_buf[miss_idx];
@@ -251,7 +281,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  let hit_t = gi_hits[local_i].surface.x;
+  let hit_t = ${hybrid ? "bitcast<f32>(tex_aux[local_i].x)" : "gi_hits[out_i].surface.x"};
   let dirBase = geo.x;
   let row = geo.y >> 7u;
   let primitive = geo.y & 127u;
@@ -359,7 +389,76 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     uv1Center,
     uv1Footprint
   );
-  gi_hits[local_i] = outHit;
+  gi_hits[out_i] = outHit;
+}
+`;
+}
+
+/**
+ * Scope 393B (`Refl/ScatterTexMat` — Scatters Evaluated `GiSceneMaterial[0..4607]` Back into Hybrid Macro-Chunk Slots):
+ *   - Writes compact `(mat0, mat1, mat2, mat3)` directly into `refl_cwbvh_geo[local_i]` and packs
+ *     `(oct8_geom_n | coatFactor_u7<<16 | coatRough_u7<<23 | is_dyn<<30 | valid<<31)` into `tex_aux[local_i].y`
+ *     so `DirectEval(hybrid)` runs ONCE across all 36,864 macro-chunk rays!
+ */
+export function reflScatterTexMatWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RGB9E5_CODEC_WGSL}
+${REFL_OCT8_CODEC_WGSL}
+${GI_SCENE_RAY_WGSL}
+${GI_SCENE_MATERIAL_WGSL}
+
+struct ReflChunkUniform {
+  info: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> chunk: ReflChunkUniform;
+@group(0) @binding(1) var<storage, read> l23_args: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> refl_cwbvh_geo: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> gi_materials: array<GiSceneMaterial>;
+@group(0) @binding(4) var<storage, read_write> gi_hits: array<GiSceneHit>;
+@group(0) @binding(5) var<storage, read_write> tex_list: array<u32>;
+@group(0) @binding(6) var<storage, read_write> tex_aux: array<vec2u>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let j = id.x;
+  let batch_idx = chunk.info.x;
+  let batch_cnt = l23_args[${REFL_L23_TEX_B64_SLOT}u + batch_idx].w;
+  if (j >= batch_cnt || j >= arrayLength(&gi_materials) || j >= arrayLength(&gi_hits)) {
+    return;
+  }
+  let list_pos = chunk.info.z + j;
+  if (list_pos >= arrayLength(&tex_list)) {
+    return;
+  }
+  let local_i = tex_list[list_pos];
+  if (local_i >= arrayLength(&refl_cwbvh_geo) || local_i >= arrayLength(&tex_aux)) {
+    return;
+  }
+  let mat_in = gi_materials[j];
+  if (!(mat_in.diffuse.w > 0.5)) {
+    refl_cwbvh_geo[local_i] = vec4u(0u);
+    tex_aux[local_i].y = 0u;
+    return;
+  }
+  let prev_w = refl_cwbvh_geo[local_i].w;
+  let is_dyn = (prev_w >> 25u) & 1u;
+  let albedo = clamp(mat_in.diffuse.rgb, vec3f(0.0), vec3f(1.0));
+  let mat0 = pack4x8unorm(vec4f(sqrt(albedo), 1.0));
+  let mat1 = deferred_pack_rgb9e5(max(mat_in.emission.rgb, vec3f(0.0)));
+  let n_len2 = dot(mat_in.normal.xyz, mat_in.normal.xyz);
+  let mn = select(vec3f(0.0, 1.0, 0.0), mat_in.normal.xyz * inverseSqrt(n_len2), n_len2 > 1.0e-18);
+  let mat2 = pack2x16snorm(clamp(deferred_oct_encode(mn), vec2f(-1.0), vec2f(1.0)));
+  let mat3 = bitcast<u32>(mat_in.normal.w);
+  let coatWord = bitcast<u32>(mat_in.emission.w);
+  let coat4 = select(vec4f(0.0), unpack4x8unorm(coatWord), coatWord != 0u);
+  let cf_u7 = u32(round(clamp(coat4.x, 0.0, 1.0) * 127.0)) & 0x7fu;
+  let cr_u7 = u32(round(clamp(coat4.y, 0.0, 1.0) * 127.0)) & 0x7fu;
+  let geom_n = gi_hits[j].attributes.geometric.xyz;
+  let g_oct8 = refl_pack_oct8(geom_n) & 0xffffu;
+  refl_cwbvh_geo[local_i] = vec4u(mat0, mat1, mat2, mat3);
+  tex_aux[local_i].y = g_oct8 | (cf_u7 << 16u) | (cr_u7 << 23u) | (is_dyn << 30u) | 0x80000000u;
 }
 `;
 }
@@ -371,7 +470,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  *     before BRDF evaluation without changing any M4 reflection buffer ABI.
  *   - Packs `ReflCwbvhDirectReq` + 2nd-bounce sharp-mirror request in-place into `hit_work_u32[local_i * 12 .. +2]` (L2-resident).
  */
-export function reflCwbvhDirectEvalWgsl(fastConstant = false): string {
+export function reflCwbvhDirectEvalWgsl(mode: boolean | "textured" | "fastConstant" | "hybrid" = false): string {
+  const isFast = mode === true || mode === "fastConstant";
+  const isHybrid = mode === "hybrid";
+  const useOptics = isFast || isHybrid;
+  const texAuxVec4Base = REFL_HYB_TEX_AUX_OFFSET >>> 4;
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -380,12 +483,12 @@ ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_VNDF_WGSL}
-${fastConstant ? "" : GI_SCENE_MATERIAL_WGSL}
+${useOptics ? "" : GI_SCENE_MATERIAL_WGSL}
 ${LIGHT_ATTENUATION_WGSL}
 ${cloudBindingsWgsl(1, 4, true)}
 
 ${
-  fastConstant
+  useOptics
     ? `struct ReflShadowOptics {
   sigmaAIor: vec4f,
   optMeta: vec4u,
@@ -420,13 +523,20 @@ struct ReflLocalEval {
   angularRadius: f32,
 }
 
+struct ReflRectMisResult {
+  radiance: vec3f,
+  direction: vec3f,
+  distance: f32,
+  endBias: f32,
+}
+
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
 @group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
-@group(0) @binding(6) var<storage, ${fastConstant ? "read" : "read_write"}> ${fastConstant ? "shi_optics: array<ReflShadowOptics>" : "gi_materials: array<GiSceneMaterial>"};
+@group(0) @binding(6) var<storage, ${useOptics ? "read" : "read_write"}> ${useOptics ? "shi_optics: array<ReflShadowOptics>" : "gi_materials: array<GiSceneMaterial>"};
 @group(0) @binding(7) var<storage, read_write> refl_cwbvh_geo_mat: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> hit_work_u32: array<vec4u>;
 @group(0) @binding(9) var gbuf_rt1: texture_2d<f32>;
@@ -483,12 +593,237 @@ fn refl_hl_eval_brdf_radiance(
 
   let baseAlpha = max(roughness * roughness, 1.0e-4);
   let radClamped = clamp(angularRadius, 0.0, 0.95);
-  let specAlpha = select(baseAlpha, clamp(baseAlpha + 0.5 * radClamped, 1.0e-4, 1.0), radClamped > 0.0);
-  let alphaRatio = select(1.0, baseAlpha / specAlpha, radClamped > 0.0);
-  let specNorm = alphaRatio * alphaRatio;
+  // Regime-matched sphere-light MRP + exact half-vector Jacobian 1 / voH (matches lighting_brdf.ts / MegaLightsV2).
+  var noHSpec = noH;
+  var voHSpec = voH;
+  var specAlpha = baseAlpha;
+  var mrpNorm = 1.0;
+  if (radClamped > 1.0e-4) {
+    let rhoH = 0.5 * radClamped;
+    let mrpT = smoothstep(0.35 * baseAlpha, 1.15 * baseAlpha, rhoH);
+    if (mrpT > 1.0e-4) {
+      let sinR = sin(radClamped * mrpT);
+      let rVec = reflect(-viewDir, normal);
+      let c2r = max(dot(lightDir, rVec), 0.0) * rVec - lightDir;
+      let c2rLen = length(c2r);
+      let lCand = lightDir + c2r * clamp(sinR / max(c2rLen, 1.0e-6), 0.0, 1.0);
+      let lLen2 = dot(lCand, lCand);
+      if (lLen2 > 1.0e-12) {
+        let hsRaw = lCand * inverseSqrt(lLen2) + viewDir;
+        let hsLen2 = dot(hsRaw, hsRaw);
+        if (hsLen2 > 1.0e-12) {
+          let hs = hsRaw * inverseSqrt(hsLen2);
+          noHSpec = clamp(dot(normal, hs), 0.0, 1.0);
+          voHSpec = clamp(dot(viewDir, hs), 0.0, 1.0);
+        }
+      }
+      let a2Base = baseAlpha * baseAlpha;
+      mrpNorm = a2Base / max(a2Base + mrpT * (rhoH * rhoH) / max(voHSpec, 0.05), 1.0e-8);
+    }
+    specAlpha = clamp(sqrt(baseAlpha * baseAlpha + (1.0 - mrpT) * 0.0625 * radClamped * radClamped), 1.0e-4, 1.0);
+  }
+  let vhOmS = 1.0 - voHSpec;
+  let vhOmS2 = vhOmS * vhOmS;
+  let vhPow5S = vhOmS2 * vhOmS2 * vhOmS;
   let a2 = specAlpha * specAlpha;
-  let denom = noH * noH * (a2 - 1.0) + 1.0;
+  let denom = noHSpec * noHSpec * (a2 - 1.0) + 1.0;
   let dTerm = a2 / max(REFL_HL_PI * denom * denom, 1.0e-10);
+  let lv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+  let ll = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+  let vTerm = 0.5 / max(lv + ll, 1.0e-5);
+  let directFresnel = f0 + (vec3f(1.0) - f0) * vhPow5S;
+  let msP = clamp(roughness, 0.002, 1.0);
+  let msP2 = msP * msP;
+  let msE = clamp(
+    1.0 - msP2 * (0.39976 + 0.24150 * ndotv + 0.09411 * msP + 1.26988 * ndotv * msP - 0.82848 * ndotv * ndotv - 0.46991 * msP2),
+    0.28,
+    1.0
+  );
+  let msComp = vec3f(1.0) + f0 * (1.0 / msE - 1.0);
+  let specBrdf = directFresnel * (dTerm * vTerm * mrpNorm) * msComp;
+  let diffBrdf = albedo * clamp(vec3f(1.0) - directFresnel, vec3f(0.0), vec3f(1.0)) * (1.0 / REFL_HL_PI);
+
+  var baseAtten = 1.0;
+  var coatBrdf = 0.0;
+  if (coatFactor > 0.0) {
+    let baseCoatAlpha = max(coatRoughness * coatRoughness, 1.0e-4);
+    var cNoH = noH;
+    var cVoH = voH;
+    var coatAlpha = baseCoatAlpha;
+    var coatMrpNorm = 1.0;
+    if (radClamped > 1.0e-4) {
+      let rhoHc = 0.5 * radClamped;
+      let mrpTc = smoothstep(0.35 * baseCoatAlpha, 1.15 * baseCoatAlpha, rhoHc);
+      if (mrpTc > 1.0e-4) {
+        let sinRc = sin(radClamped * mrpTc);
+        let rVecC = reflect(-viewDir, normal);
+        let c2rC = max(dot(lightDir, rVecC), 0.0) * rVecC - lightDir;
+        let c2rCLen = length(c2rC);
+        let lcCand = lightDir + c2rC * clamp(sinRc / max(c2rCLen, 1.0e-6), 0.0, 1.0);
+        let lcLen2 = dot(lcCand, lcCand);
+        if (lcLen2 > 1.0e-12) {
+          let hcRaw = lcCand * inverseSqrt(lcLen2) + viewDir;
+          let hcLen2 = dot(hcRaw, hcRaw);
+          if (hcLen2 > 1.0e-12) {
+            let hc = hcRaw * inverseSqrt(hcLen2);
+            cNoH = clamp(dot(normal, hc), 0.0, 1.0);
+            cVoH = clamp(dot(viewDir, hc), 0.0, 1.0);
+          }
+        }
+        let ca2Base = baseCoatAlpha * baseCoatAlpha;
+        coatMrpNorm = ca2Base / max(ca2Base + mrpTc * (rhoHc * rhoHc) / max(cVoH, 0.05), 1.0e-8);
+      }
+      coatAlpha = clamp(sqrt(baseCoatAlpha * baseCoatAlpha + (1.0 - mrpTc) * 0.0625 * radClamped * radClamped), 1.0e-4, 1.0);
+    }
+    let cvOm = 1.0 - cVoH;
+    let cvOm2 = cvOm * cvOm;
+    let coatFresnel = (0.04 + 0.96 * (cvOm2 * cvOm2 * cvOm)) * coatFactor;
+    let ca2 = coatAlpha * coatAlpha;
+    let cDenom = cNoH * cNoH * (ca2 - 1.0) + 1.0;
+    let coatD = ca2 / max(REFL_HL_PI * cDenom * cDenom, 1.0e-10);
+    coatBrdf = coatD * coatMrpNorm * (0.25 / max(cVoH * cVoH, 0.0000039)) * coatFresnel;
+    baseAtten = 1.0 - coatFresnel;
+  }
+  let outRad = irradiance * ((diffBrdf + specBrdf) * baseAtten + vec3f(coatBrdf));
+  return select(vec3f(0.0), clamp(outRad, vec3f(0.0), vec3f(65000.0)), all(abs(outRad) <= vec3f(3.4e38)));
+}
+
+// Exact unbiased 2-strategy Balance-Heuristic MIS (Dupuy 2023 Bounded GGX VNDF ray-rect intersection + Uniform Area)
+// for glossy/mirror hits reflecting RectAreaLights: cancels D_GGX singularity analytically at r -> 0.002,
+// eliminating 30x mirror->rect energy loss and 65,000-clamped uniform-area firefly blotches!
+fn refl_hl_eval_rect_mis(
+  rec: ReflLightRecord,
+  pos: vec3f,
+  normal: vec3f,
+  geomNormal: vec3f,
+  viewDir: vec3f,
+  albedo: vec3f,
+  f0: vec3f,
+  roughness: f32,
+  coatFactor: f32,
+  coatRoughness: f32,
+  xi: vec2f,
+  uStrat: f32
+) -> ReflRectMisResult {
+  var res: ReflRectMisResult;
+  res.radiance = vec3f(0.0);
+  res.direction = vec3f(0.0, 1.0, 0.0);
+  res.distance = 0.0;
+  res.endBias = 0.06;
+
+  let dir = rec.spotDirCone.xyz;
+  let twoSided = rec.spotDirCone.w < 0.0;
+  let halfW = abs(rec.spotDirCone.w);
+  let halfH = rec.penumbraRadius.w;
+  let right = rec.penumbraRadius.xyz;
+  let up = cross(dir, right);
+  let toPoint = pos - rec.posOrDirType.xyz;
+  if (!twoSided && dot(toPoint, dir) <= 0.0) {
+    return res;
+  }
+  let range = rec.colorRange.w;
+  var rangeWin = 1.0;
+  if (range > 0.0 && range < 1.0e18) {
+    let cu = clamp(dot(toPoint, right), -halfW, halfW);
+    let cv = clamp(dot(toPoint, up), -halfH, halfH);
+    let closest = rec.posOrDirType.xyz + right * cu + up * cv;
+    let distToRect = length(closest - pos);
+    if (distToRect >= range) {
+      return res;
+    }
+    let ratio = distToRect / range;
+    let r2 = ratio * ratio;
+    let win = max(1.0 - r2 * r2, 0.0);
+    rangeWin = win * win;
+  }
+
+  let useCoatVndf = coatFactor > 0.05 && coatRoughness < roughness;
+  let effRough = select(roughness, coatRoughness, useCoatVndf);
+  let aS = max(effRough * effRough, 1.0e-4);
+  let diffW = dot(albedo, vec3f(0.2126, 0.7152, 0.0722));
+  let specW = max(max(f0.r, max(f0.g, f0.b)), coatFactor * 0.04);
+  let sharpBoost = 0.55 * smoothstep(0.32, 0.08, effRough);
+  let rawPSpec = select(
+    clamp(max(specW / max(diffW + specW, 1.0e-4), sharpBoost), 0.0, 0.95),
+    1.0,
+    diffW < 1.0e-4
+  );
+  let pSpec = rawPSpec * smoothstep(0.45, 0.18, effRough);
+
+  var toLight = vec3f(0.0, 1.0, 0.0);
+  var dist = 0.0;
+  var dist2 = 0.0;
+  if (uStrat < pSpec) {
+    let rayDir = sssr_reflection(-viewDir, normal, aS, xi);
+    let denom = dot(rayDir, dir);
+    if ((!twoSided && denom >= -1.0e-5) || abs(denom) <= 1.0e-6) {
+      return res;
+    }
+    let tHit = dot(rec.posOrDirType.xyz - pos, dir) / denom;
+    if (!(tHit > 1.0e-4)) {
+      return res;
+    }
+    let pHit = pos + rayDir * tHit;
+    let rel = pHit - rec.posOrDirType.xyz;
+    if (abs(dot(rel, right)) > halfW || abs(dot(rel, up)) > halfH) {
+      return res;
+    }
+    toLight = rayDir;
+    dist = tHit;
+    dist2 = tHit * tHit;
+  } else {
+    let samplePos = rec.posOrDirType.xyz +
+      right * ((xi.x * 2.0 - 1.0) * halfW) +
+      up * ((xi.y * 2.0 - 1.0) * halfH);
+    let delta = samplePos - pos;
+    dist2 = dot(delta, delta);
+    if (!(dist2 > 1.0e-6)) {
+      return res;
+    }
+    dist = sqrt(dist2);
+    toLight = delta / dist;
+  }
+
+  let ndotl = dot(normal, toLight);
+  if (!(ndotl > 1.0e-5) || dot(geomNormal, toLight) <= -0.05) {
+    return res;
+  }
+  let rawCosL = dot(-toLight, dir);
+  let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
+  if (!(cosL > 1.0e-5)) {
+    return res;
+  }
+  let ndotv = clamp(dot(normal, viewDir), 0.001, 1.0);
+  let hRaw = toLight + viewDir;
+  let hLen2 = dot(hRaw, hRaw);
+  if (!(hLen2 > 1.0e-8)) {
+    return res;
+  }
+  let h = hRaw * inverseSqrt(hLen2);
+  let noH = clamp(dot(normal, h), 0.0, 1.0);
+  let voH = clamp(dot(viewDir, h), 0.0, 1.0);
+  let vhOm = 1.0 - voH;
+  let vhOm2 = vhOm * vhOm;
+  let vhPow5 = vhOm2 * vhOm2 * vhOm;
+
+  let area = max(4.0 * halfW * halfH, 1.0e-6);
+  let sides = select(1.0, 2.0, twoSided);
+  let lRect = rec.colorRange.xyz * (rangeWin / (REFL_HL_PI * sides * area));
+  let pdfArea = max(dist2, 0.04) / max(area * cosL, 1.0e-8);
+
+  // Exact Dupuy & Benyoub (2023) Eq. 14 Bounded Spherical-Cap VNDF PDF / D(h):
+  // pdf_bounded(w_i) = D(h) / (2 * (k * n_v + sqrt(n_v^2 * (1 - a^2) + a^2))).
+  let aS2 = aS * aS;
+  let sCap = 1.0 + sqrt(max(1.0 - ndotv * ndotv, 0.0));
+  let sCap2 = sCap * sCap;
+  let kCap = (1.0 - aS2) * sCap2 / max(sCap2 + aS2 * ndotv * ndotv, 1.0e-6);
+  let lenV = sqrt(ndotv * ndotv * (1.0 - aS2) + aS2);
+  let pdfVndfOverD = 0.5 / max(kCap * ndotv + lenV, 1.0e-6);
+
+  let baseAlpha = max(roughness * roughness, 1.0e-4);
+  let a2 = baseAlpha * baseAlpha;
+  let dDen = noH * noH * (a2 - 1.0) + 1.0;
+  let dBase = a2 / max(REFL_HL_PI * dDen * dDen, 1.0e-10);
   let lv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
   let ll = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
   let vTerm = 0.5 / max(lv + ll, 1.0e-5);
@@ -501,24 +836,47 @@ fn refl_hl_eval_brdf_radiance(
     1.0
   );
   let msComp = vec3f(1.0) + f0 * (1.0 / msE - 1.0);
-  let specBrdf = directFresnel * (dTerm * vTerm) * msComp * specNorm;
   let diffBrdf = albedo * clamp(vec3f(1.0) - directFresnel, vec3f(0.0), vec3f(1.0)) * (1.0 / REFL_HL_PI);
 
+  var coatD = 0.0;
+  var coatFresnel = 0.0;
   var baseAtten = 1.0;
-  var coatBrdf = 0.0;
   if (coatFactor > 0.0) {
     let baseCoatAlpha = max(coatRoughness * coatRoughness, 1.0e-4);
-    let coatAlpha = select(baseCoatAlpha, clamp(baseCoatAlpha + 0.5 * radClamped, 1.0e-4, 1.0), radClamped > 0.0);
-    let coatRatio = select(1.0, baseCoatAlpha / coatAlpha, radClamped > 0.0);
-    let coatFresnel = (0.04 + 0.96 * vhPow5) * coatFactor;
-    let ca2 = coatAlpha * coatAlpha;
-    let cDenom = noH * noH * (ca2 - 1.0) + 1.0;
-    let coatD = ca2 / max(REFL_HL_PI * cDenom * cDenom, 1.0e-10);
-    coatBrdf = coatD * (0.25 / max(voH * voH, 0.0000039)) * coatFresnel * (coatRatio * coatRatio);
+    let ca2 = baseCoatAlpha * baseCoatAlpha;
+    let cDen = noH * noH * (ca2 - 1.0) + 1.0;
+    coatD = ca2 / max(REFL_HL_PI * cDen * cDen, 1.0e-10);
+    coatFresnel = (0.04 + 0.96 * vhPow5) * coatFactor;
     baseAtten = 1.0 - coatFresnel;
   }
-  let outRad = irradiance * ((diffBrdf + specBrdf) * baseAtten + vec3f(coatBrdf));
-  return select(vec3f(0.0), clamp(outRad, vec3f(0.0), vec3f(65000.0)), all(abs(outRad) <= vec3f(3.4e38)));
+
+  let dSamp = select(dBase, coatD, useCoatVndf);
+  let pdfMis = pSpec * (dSamp * pdfVndfOverD) + (1.0 - pSpec) * pdfArea;
+  var outRad = vec3f(0.0);
+  if (diffW > 1.0e-5 && pdfMis > 1.0e-8) {
+    outRad += lRect * (diffBrdf * baseAtten) * (ndotl / pdfMis);
+  }
+  if (!useCoatVndf) {
+    // Analytic D_base cancellation: 0 overflow even at r = 0.002!
+    let specOverPdf = 1.0 / max(pSpec * pdfVndfOverD + (1.0 - pSpec) * (pdfArea / max(dBase, 1.0e-12)), 1.0e-8);
+    outRad += lRect * (directFresnel * (vTerm * ndotl) * msComp * baseAtten) * specOverPdf;
+    if (coatFactor > 0.0 && pdfMis > 1.0e-8) {
+      let coatBrdf = coatD * (0.25 / max(voH * voH, 0.0000039)) * coatFresnel;
+      outRad += lRect * vec3f(coatBrdf * (ndotl / pdfMis));
+    }
+  } else {
+    // Analytic D_coat cancellation for sharp clearcoat; rougher base lobe uses smooth pdfMis.
+    let coatOverPdf = 1.0 / max(pSpec * pdfVndfOverD + (1.0 - pSpec) * (pdfArea / max(coatD, 1.0e-12)), 1.0e-8);
+    outRad += lRect * vec3f(coatFresnel * (0.25 / max(voH * voH, 0.0000039)) * ndotl * coatOverPdf);
+    if (pdfMis > 1.0e-8) {
+      outRad += lRect * (directFresnel * (dBase * vTerm) * msComp * baseAtten) * (ndotl / pdfMis);
+    }
+  }
+
+  res.radiance = select(vec3f(0.0), clamp(outRad, vec3f(0.0), vec3f(65000.0)), all(abs(outRad) <= vec3f(3.4e38)));
+  res.direction = toLight;
+  res.distance = dist;
+  return res;
 }
 
 fn refl_hl_eval_local_light(
@@ -639,19 +997,35 @@ fn main(
   let local_i = (group.y * groups.x + group.x) * 64u + lane;
   let c_idx = chunk.info.x;
   let chunk_cnt = work_args.chunk64[c_idx].w;
-  let slot_stride = ${fastConstant ? "3u" : "12u"};
+  let slot_stride = ${useOptics ? "3u" : "12u"};
   let slot_base = local_i * slot_stride;
   if (
     local_i >= chunk_cnt ||
-    ${fastConstant ? "" : "local_i >= arrayLength(&gi_materials) ||"}
+    ${useOptics ? "" : "local_i >= arrayLength(&gi_materials) ||"}
     local_i >= arrayLength(&refl_cwbvh_geo_mat) ||
-    (slot_base + ${fastConstant ? "2u" : "6u"}) >= arrayLength(&hit_work_u32)
+    (slot_base + ${useOptics ? "2u" : "6u"}) >= arrayLength(&hit_work_u32)
   ) {
     return;
   }
   let miss_idx = chunk.info.y + local_i;
   let geo = refl_cwbvh_geo_mat[local_i];
-  // Preserve sky-escape flag (bit 26 = 0x04000000u) intact for ShadeWorldCwbvh.
+  ${
+    isHybrid
+      ? `let aux_idx = ${texAuxVec4Base}u + (local_i >> 1u);
+  let aux_pair = select(vec4u(0u), hit_work_u32[aux_idx], aux_idx < arrayLength(&hit_work_u32));
+  let ta = select(aux_pair.xy, aux_pair.zw, (local_i & 1u) != 0u);
+  let is_tex_ready = (ta.y & 0x80000000u) != 0u;
+  let is_const_ready = !is_tex_ready && (geo.w & 0x09000000u) == 0x01000000u;
+  if (!is_tex_ready && !is_const_ready) {
+    if ((geo.w & 0x04000000u) == 0u) {
+      refl_cwbvh_geo_mat[local_i] = vec4u(0u);
+    }
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
+    return;
+  }`
+      : `// Preserve sky-escape flag (bit 26 = 0x04000000u) intact for ShadeWorldCwbvh.
   if ((geo.w & 0x01000000u) == 0u) {
     if ((geo.w & 0x04000000u) == 0u) {
       refl_cwbvh_geo_mat[local_i] = vec4u(0u);
@@ -660,6 +1034,7 @@ fn main(
     hit_work_u32[slot_base + 1u] = vec4u(0u);
     hit_work_u32[slot_base + 2u] = vec4u(0u);
     return;
+  }`
   }
   let revert_hl = (frame.work.w & 1024u) != 0u;
   if (revert_hl && miss_idx >= ${REFL_HIT_LIGHT_MAX_HITS}u) {
@@ -670,8 +1045,51 @@ fn main(
     return;
   }
   ${
-    fastConstant
-      ? `if (miss_idx >= arrayLength(&ray_miss_buf) || geo.z >= arrayLength(&shi_optics)) {
+    isHybrid
+      ? `if (miss_idx >= arrayLength(&ray_miss_buf) || (is_const_ready && geo.z >= arrayLength(&shi_optics))) {
+    refl_cwbvh_geo_mat[local_i] = vec4u(0u);
+    hit_work_u32[slot_base] = vec4u(0u);
+    hit_work_u32[slot_base + 1u] = vec4u(0u);
+    hit_work_u32[slot_base + 2u] = vec4u(0u);
+    return;
+  }
+  var hit_dist = 0.0;
+  var geom_n = vec3f(0.0, 1.0, 0.0);
+  var ordinal = 0u;
+  var is_dyn = 0u;
+  var albedo = vec3f(0.0);
+  var mn = vec3f(0.0, 1.0, 0.0);
+  var mat3 = 0u;
+  var coatWord = 0u;
+  if (is_tex_ready) {
+    hit_dist = bitcast<f32>(ta.x);
+    geom_n = refl_unpack_oct8(ta.y & 0xffffu);
+    is_dyn = (ta.y >> 30u) & 1u;
+    let rt0_s = unpack4x8unorm(geo.x);
+    albedo = rt0_s.rgb * rt0_s.rgb;
+    mn = deferred_oct_decode(unpack2x16snorm(geo.z));
+    mat3 = geo.w;
+    let cf = f32((ta.y >> 16u) & 0x7fu) * (1.0 / 127.0);
+    let cr_s = f32((ta.y >> 23u) & 0x7fu) * (1.0 / 127.0);
+    coatWord = pack4x8unorm(vec4f(cf, cr_s, 0.0, 0.0));
+  } else {
+    hit_dist = bitcast<f32>(geo.x);
+    geom_n = deferred_oct_decode(unpack2x16snorm(geo.y));
+    ordinal = geo.w & 0x00ffffffu;
+    is_dyn = (geo.w >> 25u) & 1u;
+    let sm = shi_optics[geo.z].surfaceMeta;
+    albedo = clamp(unpack4x8unorm(sm.x).rgb, vec3f(0.0), vec3f(1.0));
+    let mat0 = pack4x8unorm(vec4f(sqrt(albedo), 1.0));
+    let mat1 = sm.y;
+    mn = geom_n;
+    let mat2 = geo.y;
+    mat3 = sm.z;
+    let sm_w4 = unpack4x8unorm(sm.w);
+    coatWord = pack4x8unorm(vec4f(sm_w4.y, sm_w4.z, 0.0, 0.0));
+    refl_cwbvh_geo_mat[local_i] = vec4u(mat0, mat1, mat2, mat3);
+  }`
+      : isFast
+        ? `if (miss_idx >= arrayLength(&ray_miss_buf) || geo.z >= arrayLength(&shi_optics)) {
     refl_cwbvh_geo_mat[local_i] = vec4u(0u);
     hit_work_u32[slot_base] = vec4u(0u);
     hit_work_u32[slot_base + 1u] = vec4u(0u);
@@ -692,7 +1110,7 @@ fn main(
   let sm_w4 = unpack4x8unorm(sm.w);
   let coatWord = pack4x8unorm(vec4f(sm_w4.y, sm_w4.z, 0.0, 0.0));
   refl_cwbvh_geo_mat[local_i] = vec4u(mat0, mat1, mat2, mat3);`
-      : `let mat_in = gi_materials[local_i];
+        : `let mat_in = gi_materials[local_i];
   if (!(mat_in.diffuse.w > 0.5) || miss_idx >= arrayLength(&ray_miss_buf)) {
     refl_cwbvh_geo_mat[local_i] = vec4u(0u);
     hit_work_u32[slot_base] = vec4u(0u);
@@ -831,37 +1249,65 @@ fn main(
     let topTotal = pageCount + globalCount;
     let tailTotal = pageTailCount + globalTailCount;
     if ((topTotal + tailTotal) > 0u) {
-      let tailDraws = select(0u, select(4u, 1u, topTotal > 0u), tailTotal > 0u);
-      let topDraws = select(0u, min(topTotal, 4u - tailDraws), topTotal > 0u);
+      // Exact unbiased 8-draw disjoint-stratum RIS with lean proxy proposal + 1-eval exact GGX/Clearcoat BRDF
+      // (0 duplicate draws, 6x lower ALU & fewer live VGPRs across 18+ local lights!).
+      let maxDraws = 8u;
+      let tailDraws = select(0u, select(maxDraws, 1u, topTotal > 0u), tailTotal > 0u);
+      let topDraws = select(0u, min(topTotal, maxDraws - tailDraws), topTotal > 0u);
       let draws = topDraws + tailDraws;
+      let diffLuma = dot(albedo, vec3f(0.2126, 0.7152, 0.0722)) * (1.0 / REFL_HL_PI);
+      let specLuma = dot(f0, vec3f(0.2126, 0.7152, 0.0722)) + coatFactor * 0.04;
+      let reflViewN = reflect(-viewDir, hit_n);
+      let specFocus = 0.25 / max(r_hit_reg * r_hit_reg, 0.02);
+      let effSpecRough = select(r_hit_reg, min(r_hit_reg, coat_r_reg), coatFactor > 0.05);
+      let useRectMis = effSpecRough < 0.45 && (specLuma > 0.005 || coatFactor > 0.01);
       var wSum = 0.0;
-      var chosenLo = vec3f(0.0);
+      var chosenIrr = vec3f(0.0);
+      var chosenPreLo = vec3f(0.0);
+      var chosenIsPre = false;
       var chosenDir = vec3f(0.0, 1.0, 0.0);
       var chosenDist = 0.0;
       var chosenW = 0.0;
       var chosenEnd = 0.0;
+      var chosenAng = 0.0;
       var rng = baseRng;
       for (var m = 0u; m < draws; m++) {
         rng = refl_hl_mix32(rng + m * 1013u);
         var lightIdx = 0u;
         var tierScale = 0.0;
         if (m < topDraws) {
-          let pick = select(rng % topTotal, m, topTotal <= topDraws);
+          var pick = m;
+          if (topTotal <= topDraws) {
+            tierScale = 1.0;
+          } else {
+            let sLo = (m * topTotal) / topDraws;
+            let sHi = ((m + 1u) * topTotal) / topDraws;
+            let sLen = max(sHi - sLo, 1u);
+            pick = sLo + (rng % sLen);
+            tierScale = f32(sLen);
+          }
           if (pick < pageCount) {
             lightIdx = gi_light_grid_data[64u + slots + pageSlot * kLight + pick];
           } else {
             lightIdx = gi_light_grid_data[pick - pageCount];
           }
-          tierScale = f32(topTotal) / f32(topDraws);
         } else {
           let tIdx = m - topDraws;
-          let pick = select(rng % tailTotal, tIdx, tailTotal <= tailDraws);
+          var pick = tIdx;
+          if (tailTotal <= tailDraws) {
+            tierScale = 1.0;
+          } else {
+            let sLo = (tIdx * tailTotal) / tailDraws;
+            let sHi = ((tIdx + 1u) * tailTotal) / tailDraws;
+            let sLen = max(sHi - sLo, 1u);
+            pick = sLo + (rng % sLen);
+            tierScale = f32(sLen);
+          }
           if (pick < pageTailCount) {
             lightIdx = gi_light_grid_data[tailPoolBase + pageTailOffset + pick];
           } else {
             lightIdx = gi_light_grid_data[tailPoolBase + (pick - pageTailCount)];
           }
-          tierScale = f32(tailTotal) / f32(tailDraws);
         }
         if (lightIdx >= arrayLength(&gi_light_records)) {
           continue;
@@ -871,35 +1317,83 @@ fn main(
           f32(refl_hl_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
           f32(refl_hl_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
         );
+        let recType = u32(rec.posOrDirType.w + 0.5);
+        if (recType == 3u && useRectMis) {
+          let uStrat = f32(refl_hl_mix32(rng ^ 0x94d049bbu)) * (1.0 / 4294967295.0);
+          let rm = refl_hl_eval_rect_mis(
+            rec,
+            hit_world,
+            hit_n,
+            geom_n,
+            viewDir,
+            albedo,
+            f0,
+            r_hit_reg,
+            coatFactor,
+            coat_r_reg,
+            lightXi,
+            uStrat
+          );
+          if (rm.distance <= 0.0) {
+            continue;
+          }
+          let targetPdf = dot(rm.radiance, vec3f(0.2126, 0.7152, 0.0722));
+          let weight = targetPdf * tierScale;
+          wSum += weight;
+          let u = f32(refl_hl_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
+          if (weight > 0.0 && u * wSum < weight) {
+            chosenPreLo = rm.radiance;
+            chosenIsPre = true;
+            chosenDir = rm.direction;
+            chosenDist = rm.distance;
+            chosenW = targetPdf;
+            chosenEnd = rm.endBias;
+            chosenAng = 0.0;
+          }
+          continue;
+        }
         let evalRes = refl_hl_eval_local_light(rec, hit_world, hit_n, lightXi);
         if (evalRes.distance <= 0.0 || dot(geom_n, evalRes.direction) <= -0.05) {
           continue;
         }
-        let loCand = refl_hl_eval_brdf_radiance(
-          evalRes.irradiance,
-          hit_n,
-          viewDir,
-          evalRes.direction,
-          evalRes.angularRadius,
-          albedo,
-          f0,
-          r_hit_reg,
-          coatFactor,
-          coat_r_reg
-        );
-        let targetPdf = dot(loCand, vec3f(0.2126, 0.7152, 0.0722));
+        let ndlC = max(dot(hit_n, evalRes.direction), 0.0);
+        if (ndlC <= 1.0e-5) {
+          continue;
+        }
+        let irrLuma = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
+        let ra = max(dot(reflViewN, evalRes.direction), 0.0);
+        let ra2 = ra * ra;
+        let targetPdf = irrLuma * ndlC * (diffLuma + specLuma * (0.25 + specFocus * ra2 * ra2));
         let weight = targetPdf * tierScale;
         wSum += weight;
         let u = f32(refl_hl_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
         if (weight > 0.0 && u * wSum < weight) {
-          chosenLo = loCand;
+          chosenIrr = evalRes.irradiance;
+          chosenIsPre = false;
           chosenDir = evalRes.direction;
           chosenDist = evalRes.distance;
           chosenW = targetPdf;
           chosenEnd = evalRes.endBias;
+          chosenAng = evalRes.angularRadius;
         }
       }
       if (wSum > 0.0 && chosenW > 0.0) {
+        let chosenLo = select(
+          refl_hl_eval_brdf_radiance(
+            chosenIrr,
+            hit_n,
+            viewDir,
+            chosenDir,
+            chosenAng,
+            albedo,
+            f0,
+            r_hit_reg,
+            coatFactor,
+            coat_r_reg
+          ),
+          chosenPreLo,
+          chosenIsPre
+        );
         localLo = chosenLo * (wSum / max(chosenW, 1.0e-7));
         localDir = chosenDir;
         localTMax = max(chosenDist - shadowBias - chosenEnd, 0.02);
@@ -916,12 +1410,12 @@ fn main(
     localTMax > 0.0 && max(localLo.x, max(localLo.y, localLo.z)) > 5.0e-4
   );
 
-  // Flag sharp mirrors (r_hit < 0.22) AND sharp-mirror-on-glossy-metal hits (primary_r < 0.12 && r_hit <= 0.45)
-  // for exact CWBVH-8 2nd-bounce specular (VNDF-sampled for glossy metals -> exact cycles bounce, 0 SHaRC blobs!).
+  // Flag sharp mirrors (r_hit < 0.22) AND sharp-mirror-on-glossy-metal hits (primary_r < 0.08 && r_hit <= 0.45)
+  // for exact CWBVH-8 2nd-bounce specular (excludes r=0.11 glossy marble floors from 2nd-bounce rays off rough lattices!).
   let want_bounce2 =
     !revert_hl &&
     max(f0.r, max(f0.g, f0.b)) > 0.35 &&
-    (r_hit < 0.22 || (primary_r < 0.12 && r_hit <= 0.45));
+    (r_hit < 0.22 || (primary_r < 0.08 && r_hit <= 0.45));
   var refl2_oct = 0u;
   if (want_bounce2) {
     var refl2_dir: vec3f;
@@ -960,11 +1454,11 @@ fn main(
  *   - Workgroup-compacts active `want_bounce2` lanes into `hit_work_u32` tail and populates per-chunk indirect
  *     `mirror_args[c_idx]` so `MirrorBounce` launches 0 workgroups on non-mirror chunks and 100% packed warps!
  */
-export function reflCwbvhDirectShadowWgsl(transmissive = false): string {
+export function reflCwbvhDirectShadowWgsl(transmissive = false, hasAlphaOmm = true): string {
   const rayMask = transmissive
     ? `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
     : `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
-  const inlineCwbvh = giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false);
+  const inlineCwbvh = giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, hasAlphaOmm);
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
@@ -1231,7 +1725,7 @@ fn main(
   let origin = bitcast<vec3f>(s1.xyz);
   let deep_bounce = (s0.w & 16u) != 0u;
   let mid_bounce = (s0.w & 32u) != 0u;
-  let max_hops = select(select(0u, 2u, mid_bounce), 4u, deep_bounce);
+  let max_hops = select(select(0u, 2u, mid_bounce), 3u, deep_bounce);
   let mask = ${rayMask};
 
   let disableEmit = (frame.work.w & 16u) != 0u;

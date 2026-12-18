@@ -2776,8 +2776,10 @@ fn gi_world_indirect_radiance_fast(p: vec3f, n: vec3f, allowBirth: bool) -> vec4
   return vec4f(0.0, 0.0, 0.0, -1.0);
 }
 
-/** Fast smooth 2x2 macro-lattice SHaRC diffuse indirect lookup for 2nd/3rd mirror bounce terminal hits (overflow-hall). */
-fn gi_world_indirect_radiance_1tap(p: vec3f, n: vec3f) -> vec4f {
+/** Fast smooth 2x2 macro-lattice SHaRC diffuse indirect + local direct irradiance lookup for 2nd/3rd mirror bounce terminal hits.
+ *  When includeLocal == true, folds gi_surface_cache_read_local(slot) from the exact same probed slot (0 extra hash probes)
+ *  so local-lit interiors (RectArea/Spot/Point) retain full 2nd-bounce specular energy! */
+fn gi_world_indirect_radiance_1tap_ex(p: vec3f, n: vec3f, includeLocal: bool) -> vec4f {
   let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
@@ -2807,10 +2809,15 @@ fn gi_world_indirect_radiance_1tap(p: vec3f, n: vec3f) -> vec4f {
         lod
       );
       if (cand >= 0) {
-        let ind = gi_surface_cache_read_indirect(u32(cand));
+        let uSlot = u32(cand);
+        let ind = gi_surface_cache_read_indirect(uSlot);
         if (ind.w >= 0.5) {
           let cw = w * max(saturate(ind.w * 0.1), 0.05);
-          acc += max(ind.xyz, vec3f(0.0)) * cw;
+          var irr = max(ind.xyz, vec3f(0.0));
+          if (includeLocal) {
+            irr += max(gi_surface_cache_read_local(uSlot).xyz, vec3f(0.0));
+          }
+          acc += irr * cw;
           wSum += cw;
         }
       }
@@ -2821,12 +2828,21 @@ fn gi_world_indirect_radiance_1tap(p: vec3f, n: vec3f) -> vec4f {
   }
   let cand = gi_surface_cache_find_ready_readonly_cell(vec3i(floor(posCell)), axis, lod);
   if (cand >= 0) {
-    let ind = gi_surface_cache_read_indirect(u32(cand));
+    let uSlot = u32(cand);
+    let ind = gi_surface_cache_read_indirect(uSlot);
     if (ind.w >= 0.5) {
-      return vec4f(max(ind.xyz, vec3f(0.0)) * (1.0 / GI_SURFACE_CACHE_PI), 1.0);
+      var irr = max(ind.xyz, vec3f(0.0));
+      if (includeLocal) {
+        irr += max(gi_surface_cache_read_local(uSlot).xyz, vec3f(0.0));
+      }
+      return vec4f(irr * (1.0 / GI_SURFACE_CACHE_PI), 1.0);
     }
   }
   return vec4f(0.0, 0.0, 0.0, -1.0);
+}
+
+fn gi_world_indirect_radiance_1tap(p: vec3f, n: vec3f) -> vec4f {
+  return gi_world_indirect_radiance_1tap_ex(p, n, false);
 }
 
 /** Wave 3 far-field screen-hit injection into Surface Cache LOD 3/4 (dist > 32 m, zero GiExactTrace/SDF).

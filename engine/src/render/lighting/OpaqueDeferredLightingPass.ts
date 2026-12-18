@@ -3302,12 +3302,20 @@ export class OpaqueDeferredLightingPass {
             frame.preExposure === undefined && frame.preExposureBuffer !== undefined
               ? frame.preExposureBuffer
               : null;
+          const currJitter: readonly [number, number] = frame.temporalJitter ?? [0, 0];
+          const prevJitter: readonly [number, number] = resetHistory ? currJitter : this.megaV2PrevJitter;
+          const jitterDeltaPx: readonly [number, number] = [
+            currJitter[0] - prevJitter[0],
+            currJitter[1] - prevJitter[1]
+          ];
+          const jitterStatic = Math.abs(jitterDeltaPx[0]) <= 0.02 && Math.abs(jitterDeltaPx[1]) <= 0.02;
           const staticInPlace =
             compactSort &&
             compiledTemporalInPlace !== null &&
             !resetHistory &&
             !lightsMoved &&
             cameraStatic &&
+            jitterStatic &&
             frame.hasMovingInstances !== true &&
             frame.autoExposureEnabled !== true &&
             gpuPreExpBuf === null &&
@@ -3319,12 +3327,6 @@ export class OpaqueDeferredLightingPass {
               ? frame.shadowQuery!.encodeInlineShadowGroup(frame.command!, compiledTrace.layouts[1]!)
               : null;
           const runTrace = cwbvhReady && traceG1 !== null;
-          const currJitter: readonly [number, number] = frame.temporalJitter ?? [0, 0];
-          const prevJitter: readonly [number, number] = resetHistory ? currJitter : this.megaV2PrevJitter;
-          const jitterDeltaPx: readonly [number, number] = [
-            currJitter[0] - prevJitter[0],
-            currJitter[1] - prevJitter[1]
-          ];
           if (resetHistory || !cameraStatic || lightsMoved || frame.hasMovingInstances === true) {
             this.megaV2StaticFrames = 0;
           } else {

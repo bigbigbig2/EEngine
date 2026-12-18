@@ -548,7 +548,7 @@ fn eval_fast_punctual_brdf(
         }
       }
       let a2 = base_alpha * base_alpha;
-      mrp_norm_spec = a2 / max(a2 + mrp_t * rho_h * rho_h, 1.0e-8);
+      mrp_norm_spec = a2 / max(a2 + mrp_t * (rho_h * rho_h) / max(vo_h_spec, 0.05), 1.0e-8);
     }
     spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
   }
@@ -3874,7 +3874,8 @@ fn main(
             dv_sun = (0.5 / max(lv_s + ll_s, EPSILON)) * d_ggx_s;
           }
           let spec_b = sun_f * dv_sun * environment_dfg_energy_compensation(sun_dfg, mat_f0_s);
-          let sun_coat_tir = environment_coat_tir_ratio_ex(mat_diffuse_s, coat_factor_sun, coat_ior_sun, coat_dark_sun);
+          let sun_coat_tir_alb = clamp(mat_diffuse_s + max(mat_f0_s - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
+          let sun_coat_tir = environment_coat_tir_ratio_ex(sun_coat_tir_alb, coat_factor_sun, coat_ior_sun, coat_dark_sun);
           let eon_diff_s = openpbr_eon_diffuse_brdf_pi(mat_diffuse_s, eon_rough_sun, no_l, no_v, dot(sun_dir, direction));
           // OpenPBR 1.1 / Cycles Principled v2 rough-dielectric diffuse transmittance using the already-sampled
           // height-correlated Smith GGX sun_dfg LUT (0 extra texture reads, matches Phase 2 IBL & Cycles main.glossCol
@@ -4257,7 +4258,8 @@ fn main(
           coat_factor,
           coat_ior_p2
         );
-        let coat_tir_p2 = environment_coat_tir_ratio_ex(mat_diffuse, coat_factor, coat_ior_p2, coat_dark_p2);
+        let coat_tir_alb_p2 = clamp(mat_diffuse + max(mat_f0 - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
+        let coat_tir_p2 = environment_coat_tir_ratio_ex(coat_tir_alb_p2, coat_factor, coat_ior_p2, coat_dark_p2);
         diffuse *= coat_tir_p2;${T("\n        diffuse_env *= coat_tir_p2;")}
         base_attenuation = vec3f(1.0 - coat_fresnel) * mix(vec3f(1.0), coat_tint_p2, coat_factor);
         coat_fresnel_val = coat_fresnel;

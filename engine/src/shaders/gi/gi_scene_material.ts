@@ -58,6 +58,14 @@ fn gi_clear_material_counters(@builtin(global_invocation_id) id: vec3u) {
   }
 }
 
+@compute @workgroup_size(64)
+fn gi_clear_material_indirect(@builtin(global_invocation_id) id: vec3u) {
+  let n = arrayLength(&gi_dispatch);
+  for (var i = id.x; i < n; i += 64u) {
+    gi_dispatch[i] = vec4u(0u);
+  }
+}
+
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
 fn gi_classify_material(@builtin(global_invocation_id) id: vec3u) {
   let limit = min(gi_settings.range.y, arrayLength(&gi_hits));
@@ -191,14 +199,50 @@ fn native_material_constant(base: u32, offset: u32) -> f32 {
 
 @compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
 fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
-  let routeCount = min(gi_route.y, gi_counts[gi_route.x * 2u]);
-  if id.x >= routeCount {
-    return;
+  var index = id.x;
+  var hit: GiSceneHit;
+  var base = 0u;
+  if gi_route.z != 0u {
+    let limit = min(gi_route.y, arrayLength(&gi_hits));
+    if index >= limit {
+      return;
+    }
+    hit = gi_hits[index];
+    if hit.identity.x != 1u {
+      if index < arrayLength(&gi_materials) {
+        gi_materials[index].diffuse = vec4f(0.0);
+      }
+      return;
+    }
+    if hit.attributes.geometric.w == 0.0 {
+      if index < arrayLength(&gi_materials) {
+        gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u));
+      }
+      return;
+    }
+    if hit.identity.z >= arrayLength(&gi_base) {
+      if index < arrayLength(&gi_materials) {
+        gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u));
+      }
+      return;
+    }
+    base = gi_base[hit.identity.z];
+    if (base & 0x80000000u) != 0u {
+      if index < arrayLength(&gi_materials) {
+        gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(max(base & 0x7fffffffu, 1u)));
+      }
+      return;
+    }
+  } else {
+    let routeCount = min(gi_route.y, gi_counts[gi_route.x * 2u]);
+    if id.x >= routeCount {
+      return;
+    }
+    let queueOffset = gi_counts[gi_route.x * 2u + 1u];
+    index = gi_queue[queueOffset + id.x];
+    hit = gi_hits[index];
+    base = gi_base[hit.identity.z];
   }
-  let queueOffset = gi_counts[gi_route.x * 2u + 1u];
-  let index = gi_queue[queueOffset + id.x];
-  let hit = gi_hits[index];
-  let base = gi_base[hit.identity.z];
   var inputs: NativeMaterialInputs;
   ${assignments.join("\n  ")}
   ${coverage ? `gi_materials[index].emission.w = f32(gi_hit_coverage(base, inputs) + 1u);` : /* wgsl */ `

@@ -47,7 +47,7 @@ export function giResolveHitMaterialBindings(
   masked: boolean
 ): GiResolvedHitMaterialBindings {
   const baseNames = ["baseColor", "metallic", "emissive", "normalTS", "normalTSValidity"];
-  const specNames = [...baseNames, "roughness", "ior", "specularWeight", "specularColor", "coatWeight", "coatRoughness"];
+  const specNames = [...baseNames, "roughness", "ior", "specularWeight", "specularColor", "coatWeight", "coatRoughness", "coatIor", "coatDarkening", "coatTint"];
   const pickRoots = (names: readonly string[]) =>
     Object.fromEntries(
       names.flatMap((name) => {

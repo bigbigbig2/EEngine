@@ -2356,9 +2356,9 @@ fn sh_trace_shadow_ray(
           if (ommState == 1u) {
             return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "min(bestHitDist, h.x)" : "0.0"});
           }
-          // Unknown OMM sub-triangle conservatively attenuates by 50% transmittance without VT stall.
+          // Unknown OMM sub-triangle uses its baked majority-coverage hint (2=UnknownTransparent -> 75% T, 3=UnknownOpaque -> 25% T) without VT stall.
           ${wantHitDist ? "bestHitDist = min(bestHitDist, h.x);" : ""}
-          transmittance *= 0.5;
+          transmittance *= select(0.25, 0.75, ommState == 2u);
           if (${transmissive ? "max(transmittance.r, max(transmittance.g, transmittance.b)) <= 0.05" : "transmittance <= 0.05"}) {
             return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "bestHitDist" : "0.0"});
           }
@@ -2575,6 +2575,14 @@ fn rfr_box_span_inv(originInv: vec3f, invDir: vec3f, low: vec3f, high: vec3f, in
   return vec2f(tNear, tFar);
 }
 
+fn rfr_top_span_inv(originInv: vec3f, invDir: vec3f, interval: vec2f, idx: u32) -> vec2f {
+  let node = shi_top[idx];
+  if (node.occupied == 0u) {
+    return vec2f(1.0, 0.0);
+  }
+  return rfr_box_span_inv(originInv, invDir, node.low, node.high, interval);
+}
+
 fn rfr_tlas_ascend(lid: u32) -> bool {
   let packed0 = wg_rfr_ctx[lid];
   var tlasNode = packed0 & 0x000fffffu;
@@ -2632,24 +2640,10 @@ fn rfr_trace_ray(
   requireCastsShadow: bool,
   lid: u32
 ) -> GiCwbvh8RefractHit {
-  var result: GiCwbvh8RefractHit;
-  result.hit = false;
-  result.escaped = false;
-  result.frontFacing = false;
-  result.hitT = tMaxIn;
-  result.ordinal = 0xffffffffu;
-  result.matSlot = 0u;
-  result.origTriIdx = 0u;
-  result.dirBase = 0u;
-  result.leafRow = 0u;
-  result.localPrim = 0u;
-  result.baryUV = vec2f(0.0);
-  result.worldNormal = vec3f(0.0, 1.0, 0.0);
-
   let tMin = max(tMinIn, 1.0e-4);
   var bestT = max(tMin, tMaxIn);
   if (bestT <= tMin || all(rayDir == vec3f(0.0)) || shi_limits.w == 0u) {
-    return result;
+    return GiCwbvh8RefractHit(false, false, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
   }
   let safeWorldDir = select(
     rayDir,
@@ -2659,7 +2653,19 @@ fn rfr_trace_ray(
   let worldInvDir = vec3f(1.0) / safeWorldDir;
   let worldOriginInv = rayOrigin * worldInvDir;
 
+  // Defer constructing the 15-VGPR GiCwbvh8RefractHit return struct until after the traversal loop.
+  var hitFound = false;
+  var bestOrdinal = 0xffffffffu;
+  var bestMatSlot = 0u;
   var bestLocalN = vec3f(0.0, 1.0, 0.0);
+  ${
+    needGeoAttrs
+      ? `var bestOrigTri = 0u;
+  var bestDirBase = 0u;
+  var bestLeafRowPrim = 0u;
+  var bestBaryUV = vec2f(0.0);`
+      : ""
+  }
   var inBlas = false;
   var curOrdinal = 0u;
   var curMatSlot = 0u;
@@ -2677,24 +2683,24 @@ fn rfr_trace_ray(
 
   ${
     leanOpaque
-      ? `if (shi_top[1].occupied == 0u) {
-      return result;
+      ? `let rootN = shi_top[1];
+    if (rootN.occupied == 0u) {
+      return GiCwbvh8RefractHit(false, false, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
     }
-    let rootSpan = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[1].low, shi_top[1].high, vec2f(tMin, bestT));
+    let rootSpan = rfr_box_span_inv(worldOriginInv, worldInvDir, rootN.low, rootN.high, vec2f(tMin, bestT));
     if (rootSpan.x > rootSpan.y) {
-      result.escaped = true;
-      return result;
+      return GiCwbvh8RefractHit(false, true, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
     }
     wg_rfr_ctx[lid] = 1u;
     wg_rfr_ctx[${wgSize}u + lid] = 0u;`
       : `if (filterOrdinal != 0xffffffffu) {
     // Fast direct BLAS entry for single-instance dual-interface exit & TIR (0 TLAS traversal!)
     if (filterOrdinal >= arrayLength(&shi_instance_cwbvh)) {
-      return result;
+      return GiCwbvh8RefractHit(false, false, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
     }
     let rootNode = shi_instance_cwbvh[filterOrdinal].x;
     if (rootNode >= 0xfffffffeu) {
-      return result;
+      return GiCwbvh8RefractHit(false, false, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
     }
     let r0 = vec4f(shi_transforms[filterOrdinal].worldToObject[0], shi_transforms[filterOrdinal].worldToObject[4], shi_transforms[filterOrdinal].worldToObject[8], shi_transforms[filterOrdinal].worldToObject[3]);
     let r1 = vec4f(shi_transforms[filterOrdinal].worldToObject[1], shi_transforms[filterOrdinal].worldToObject[5], shi_transforms[filterOrdinal].worldToObject[9], shi_transforms[filterOrdinal].worldToObject[7]);
@@ -2710,98 +2716,112 @@ fn rfr_trace_ray(
     nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
     inBlas = true;
   } else {
-    if (shi_top[1].occupied == 0u) {
-      return result;
+    let rootN = shi_top[1];
+    if (rootN.occupied == 0u) {
+      return GiCwbvh8RefractHit(false, false, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
     }
-    let rootSpan = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[1].low, shi_top[1].high, vec2f(tMin, bestT));
+    let rootSpan = rfr_box_span_inv(worldOriginInv, worldInvDir, rootN.low, rootN.high, vec2f(tMin, bestT));
     if (rootSpan.x > rootSpan.y) {
-      result.escaped = true;
-      return result;
+      return GiCwbvh8RefractHit(false, true, false, tMaxIn, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
     }
     wg_rfr_ctx[lid] = 1u;
     wg_rfr_ctx[${wgSize}u + lid] = 0u;
   }`
   }
 
+  let topLimit = select(128u, 512u, shi_limits.w > 512u);
+
   while (runLoop) {
     if (!inBlas) {
-      let topLimit = select(128u, 512u, shi_limits.w > 512u);
+      // Tight register-resident TLAS loop (0 LDS reads/writes per TLAS node; spills ctx ONLY on BLAS entry).
       let packed0 = wg_rfr_ctx[lid];
-      let tlasNode = packed0 & 0x000fffffu;
-      let topSteps = packed0 >> 20u;
-      if (topSteps >= topLimit) {
-        truncated = true;
-        break;
-      }
-      let nextStepsMask = (topSteps + 1u) << 20u;
-      wg_rfr_ctx[lid] = nextStepsMask | tlasNode;
-      var descend = false;
-      if (shi_top[tlasNode].occupied != 0u) {
-        if (tlasNode >= shi_limits.w) {
-          let ordinal = shi_top[tlasNode].instance;
-          let srcFlags = shi_instances[ordinal].flags;
-          let isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
-          let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
-          let instClassMask = select(
-            select(${GI_CWBVH8_MASK_OPAQUE}u, ${GI_CWBVH8_MASK_ALPHA_OMM}u, isAlpha),
-            ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
-            isTransparent
-          );
-          let matSlot = shi_instances[ordinal].material_handle;
-          ${
-            leanOpaque
-              ? `let okRefr = true;`
-              : `var okRefr = true;
-          if (requireRefractive) {
-            okRefr = matSlot < arrayLength(&shi_optics) && bitcast<f32>(shi_optics[matSlot].optMeta.w) > 0.01;
-          }`
-          }
-          let okShadow = ${allowAnyHit ? `!requireCastsShadow || (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u` : "true"};
-          if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && okShadow && (rayMask & instClassMask) != 0u && okRefr) {
-            let worldBox = rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[tlasNode].low, shi_top[tlasNode].high, vec2f(tMin, bestT));
+      var tlasNode = packed0 & 0x000fffffu;
+      var topSteps = packed0 >> 20u;
+      var tlasBitstack = wg_rfr_ctx[${wgSize}u + lid];
+      loop {
+        if (topSteps >= topLimit) {
+          truncated = true;
+          runLoop = false;
+          break;
+        }
+        topSteps++;
+        var descend = false;
+        let topN = shi_top[tlasNode];
+        if (topN.occupied != 0u) {
+          if (tlasNode >= shi_limits.w) {
+            let worldBox = rfr_box_span_inv(worldOriginInv, worldInvDir, topN.low, topN.high, vec2f(tMin, bestT));
             if (worldBox.x <= worldBox.y) {
-              let rootNode = shi_instance_cwbvh[ordinal].x;
-              if (rootNode < 0xfffffffeu) {
-                let r0 = vec4f(shi_transforms[ordinal].worldToObject[0], shi_transforms[ordinal].worldToObject[4], shi_transforms[ordinal].worldToObject[8], shi_transforms[ordinal].worldToObject[3]);
-                let r1 = vec4f(shi_transforms[ordinal].worldToObject[1], shi_transforms[ordinal].worldToObject[5], shi_transforms[ordinal].worldToObject[9], shi_transforms[ordinal].worldToObject[7]);
-                let r2 = vec4f(shi_transforms[ordinal].worldToObject[2], shi_transforms[ordinal].worldToObject[6], shi_transforms[ordinal].worldToObject[10], shi_transforms[ordinal].worldToObject[11]);
-                localOrigin = vec3f(dot(r0.xyz, rayOrigin) + r0.w, dot(r1.xyz, rayOrigin) + r1.w, dot(r2.xyz, rayOrigin) + r2.w);
-                localDir = vec3f(dot(r0.xyz, rayDir), dot(r1.xyz, rayDir), dot(r2.xyz, rayDir));
-                let safeDir = select(localDir, select(vec3f(1.0e-18), vec3f(-1.0e-18), localDir < vec3f(0.0)), abs(localDir) < vec3f(1.0e-18));
-                localInvDir = vec3f(1.0) / safeDir;
-                curOrdinal = ordinal;
-                curMatSlot = matSlot;
-                curIsAlpha = isAlpha;
-                bBounds = worldBox;
-                nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
-                triGroup = 0u;
-                sp = 0u;
-                blasSteps = 0u;
-                inBlas = true;
-                descend = true;
+              let ordinal = topN.instance;
+              let srcFlags = shi_instances[ordinal].flags;
+              let isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+              let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+              let instClassMask = select(
+                select(${GI_CWBVH8_MASK_OPAQUE}u, ${GI_CWBVH8_MASK_ALPHA_OMM}u, isAlpha),
+                ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
+                isTransparent
+              );
+              let matSlot = shi_instances[ordinal].material_handle;
+              ${
+                leanOpaque
+                  ? `let okRefr = true;`
+                  : `var okRefr = true;
+              if (requireRefractive) {
+                okRefr = matSlot < arrayLength(&shi_optics) && bitcast<f32>(shi_optics[matSlot].optMeta.w) > 0.01;
+              }`
+              }
+              let okShadow = ${allowAnyHit ? `!requireCastsShadow || (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u` : "true"};
+              if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && okShadow && (rayMask & instClassMask) != 0u && okRefr) {
+                let rootNode = shi_instance_cwbvh[ordinal].x;
+                if (rootNode < 0xfffffffeu) {
+                  let r0 = vec4f(shi_transforms[ordinal].worldToObject[0], shi_transforms[ordinal].worldToObject[4], shi_transforms[ordinal].worldToObject[8], shi_transforms[ordinal].worldToObject[3]);
+                  let r1 = vec4f(shi_transforms[ordinal].worldToObject[1], shi_transforms[ordinal].worldToObject[5], shi_transforms[ordinal].worldToObject[9], shi_transforms[ordinal].worldToObject[7]);
+                  let r2 = vec4f(shi_transforms[ordinal].worldToObject[2], shi_transforms[ordinal].worldToObject[6], shi_transforms[ordinal].worldToObject[10], shi_transforms[ordinal].worldToObject[11]);
+                  localOrigin = vec3f(dot(r0.xyz, rayOrigin) + r0.w, dot(r1.xyz, rayOrigin) + r1.w, dot(r2.xyz, rayOrigin) + r2.w);
+                  localDir = vec3f(dot(r0.xyz, rayDir), dot(r1.xyz, rayDir), dot(r2.xyz, rayDir));
+                  let safeDir = select(localDir, select(vec3f(1.0e-18), vec3f(-1.0e-18), localDir < vec3f(0.0)), abs(localDir) < vec3f(1.0e-18));
+                  localInvDir = vec3f(1.0) / safeDir;
+                  curOrdinal = ordinal;
+                  curMatSlot = matSlot;
+                  curIsAlpha = isAlpha;
+                  bBounds = worldBox;
+                  nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
+                  triGroup = 0u;
+                  sp = 0u;
+                  blasSteps = 0u;
+                  wg_rfr_ctx[lid] = (topSteps << 20u) | (tlasNode & 0x000fffffu);
+                  wg_rfr_ctx[${wgSize}u + lid] = tlasBitstack;
+                  inBlas = true;
+                  break;
+                }
               }
             }
-          }
-        } else {
-          let li = tlasNode * 2u;
-          let ri = li + 1u;
-          let ls = select(vec2f(1.0, 0.0), rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[li].low, shi_top[li].high, vec2f(tMin, bestT)), shi_top[li].occupied != 0u);
-          let rs = select(vec2f(1.0, 0.0), rfr_box_span_inv(worldOriginInv, worldInvDir, shi_top[ri].low, shi_top[ri].high, vec2f(tMin, bestT)), shi_top[ri].occupied != 0u);
-          let hl = ls.x <= ls.y;
-          let hr = rs.x <= rs.y;
-          if (hl && hr) {
-            wg_rfr_ctx[${wgSize}u + lid] = (wg_rfr_ctx[${wgSize}u + lid] << 1u) | 1u;
-            wg_rfr_ctx[lid] = nextStepsMask | (select(ri, li, ls.x <= rs.x) & 0x000fffffu);
-            descend = true;
-          } else if (hl || hr) {
-            wg_rfr_ctx[${wgSize}u + lid] = wg_rfr_ctx[${wgSize}u + lid] << 1u;
-            wg_rfr_ctx[lid] = nextStepsMask | (select(ri, li, hl) & 0x000fffffu);
-            descend = true;
+          } else {
+            let li = tlasNode * 2u;
+            let ri = li + 1u;
+            let ls = rfr_top_span_inv(worldOriginInv, worldInvDir, vec2f(tMin, bestT), li);
+            let rs = rfr_top_span_inv(worldOriginInv, worldInvDir, vec2f(tMin, bestT), ri);
+            let hl = ls.x <= ls.y;
+            let hr = rs.x <= rs.y;
+            if (hl && hr) {
+              tlasBitstack = (tlasBitstack << 1u) | 1u;
+              tlasNode = select(ri, li, ls.x <= rs.x);
+              descend = true;
+            } else if (hl || hr) {
+              tlasBitstack = tlasBitstack << 1u;
+              tlasNode = select(ri, li, hl);
+              descend = true;
+            }
           }
         }
-      }
-      if (!descend) {
-        runLoop = rfr_tlas_ascend(lid);
+        if (!descend) {
+          if (tlasBitstack == 0u) {
+            runLoop = false;
+            break;
+          }
+          let tz = countTrailingZeros(tlasBitstack);
+          tlasNode = (tlasNode >> tz) ^ 1u;
+          tlasBitstack = (tlasBitstack >> tz) ^ 1u;
+        }
       }
     } else if (triGroup >= 0x01000000u) {
       let shLeafBase = triGroup & 0x00ffffffu;
@@ -2862,27 +2882,27 @@ fn rfr_trace_ray(
             if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
               ommState = shi_omm_eval_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
             }
-            if (ommState == 0u) {
+            // Skip both guaranteed Transparent (0u) and majority-transparent UnknownTransparent (2u, <50% opaque)
+            // so N=3 SW-OMM cutouts in reflections & GI preserve exact open-area coverage without VT texture stalls.
+            if ((ommState & 1u) == 0u) {
               continue;
             }
           }
-          result.hit = true;
-          result.hitT = triHit.x;
-          if (${allowAnyHit ? "anyHit" : "false"}) {
-            return result;
-          }
+          hitFound = true;
           bestT = triHit.x;
+          if (${allowAnyHit ? "anyHit" : "false"}) {
+            return GiCwbvh8RefractHit(true, false, false, bestT, curOrdinal, curMatSlot, 0u, 0u, 0u, 0u, vec2f(0.0), vec3f(0.0, 1.0, 0.0));
+          }
           bBounds.y = min(bBounds.y, bestT);
           bestLocalN = cross(e1, e2);
-          result.ordinal = curOrdinal;
-          result.matSlot = curMatSlot;
+          bestOrdinal = curOrdinal;
+          bestMatSlot = curMatSlot;
           ${
             needGeoAttrs
-              ? `result.origTriIdx = origTri;
-          result.dirBase = leaf.directoryBase;
-          result.leafRow = leaf.row;
-          result.localPrim = triOrigWord & 127u;
-          result.baryUV = triHit.yz;`
+              ? `bestOrigTri = origTri;
+          bestDirBase = leaf.directoryBase;
+          bestLeafRowPrim = (leaf.row << 7u) | (triOrigWord & 127u);
+          bestBaryUV = triHit.yz;`
               : ""
           }
         }
@@ -2909,50 +2929,51 @@ fn rfr_trace_ray(
       }
       let curNode = baseN + nb;
       nodeGroup = 0u;
-      let p_e = shi_cwbvh8_nodes[curNode].p_e_imask;
+      let nd = shi_cwbvh8_nodes[curNode];
+      let p_e = nd.p_e_imask;
       let adjO = (bitcast<vec3f>(p_e.xyz) - localOrigin) * localInvDir;
       let adjStep = vec3f(
         bitcast<f32>((p_e.w & 0xffu) << 23u),
         bitcast<f32>(((p_e.w >> 8u) & 0xffu) << 23u),
         bitcast<f32>(((p_e.w >> 16u) & 0xffu) << 23u)
       ) * localInvDir;
+      let negX = localInvDir.x < 0.0;
+      let negY = localInvDir.y < 0.0;
+      let negZ = localInvDir.z < 0.0;
       var hitPacked = 0u;
       var nearChildT = 3.0e38;
       let curFar = min(bBounds.y, bestT);
       for (var half = 0u; half < 2u; half++) {
-        let mw = select(shi_cwbvh8_nodes[curNode].base_meta.w, shi_cwbvh8_nodes[curNode].base_meta.z, half == 0u);
+        let mw = select(nd.base_meta.w, nd.base_meta.z, half == 0u);
         if (mw == 0u) {
           continue;
         }
-        var qxLo: u32; var qxHi: u32;
-        var qyLo: u32; var qyHi: u32;
-        var qzLo: u32; var qzHi: u32;
-        if (half == 0u) {
-          qxLo = shi_cwbvh8_nodes[curNode].q_x.x; qxHi = shi_cwbvh8_nodes[curNode].q_x.z;
-          qyLo = shi_cwbvh8_nodes[curNode].q_y.x; qyHi = shi_cwbvh8_nodes[curNode].q_y.z;
-          qzLo = shi_cwbvh8_nodes[curNode].q_z.x; qzHi = shi_cwbvh8_nodes[curNode].q_z.z;
-        } else {
-          qxLo = shi_cwbvh8_nodes[curNode].q_x.y; qxHi = shi_cwbvh8_nodes[curNode].q_x.w;
-          qyLo = shi_cwbvh8_nodes[curNode].q_y.y; qyHi = shi_cwbvh8_nodes[curNode].q_y.w;
-          qzLo = shi_cwbvh8_nodes[curNode].q_z.y; qzHi = shi_cwbvh8_nodes[curNode].q_z.w;
-        }
+        let qxLo = select(nd.q_x.y, nd.q_x.x, half == 0u);
+        let qxHi = select(nd.q_x.w, nd.q_x.z, half == 0u);
+        let qyLo = select(nd.q_y.y, nd.q_y.x, half == 0u);
+        let qyHi = select(nd.q_y.w, nd.q_y.z, half == 0u);
+        let qzLo = select(nd.q_z.y, nd.q_z.x, half == 0u);
+        let qzHi = select(nd.q_z.w, nd.q_z.z, half == 0u);
+        // Octant-sign pre-swap eliminates 48 min/max ALU ops per 8-wide BLAS node!
+        let qxNear = select(qxLo, qxHi, negX);
+        let qxFar  = select(qxHi, qxLo, negX);
+        let qyNear = select(qyLo, qyHi, negY);
+        let qyFar  = select(qyHi, qyLo, negY);
+        let qzNear = select(qzLo, qzHi, negZ);
+        let qzFar  = select(qzHi, qzLo, negZ);
         var remSlots = mw;
         var sh = 0u;
         while (remSlots != 0u) {
           let slotMeta = remSlots & 0xffu;
           if (slotMeta != 0u) {
-            let tx0 = f32((qxLo >> sh) & 0xffu) * adjStep.x + adjO.x;
-            let tx1 = f32((qxHi >> sh) & 0xffu) * adjStep.x + adjO.x;
-            var tn = max(bBounds.x, min(tx0, tx1));
-            var tf = min(curFar, max(tx0, tx1));
-            let ty0 = f32((qyLo >> sh) & 0xffu) * adjStep.y + adjO.y;
-            let ty1 = f32((qyHi >> sh) & 0xffu) * adjStep.y + adjO.y;
-            tn = max(tn, min(ty0, ty1));
-            tf = min(tf, max(ty0, ty1));
-            let tz0 = f32((qzLo >> sh) & 0xffu) * adjStep.z + adjO.z;
-            let tz1 = f32((qzHi >> sh) & 0xffu) * adjStep.z + adjO.z;
-            tn = max(tn, min(tz0, tz1));
-            tf = min(tf, max(tz0, tz1)) * 1.00000024;
+            let tx0 = fma(f32((qxNear >> sh) & 0xffu), adjStep.x, adjO.x);
+            let tx1 = fma(f32((qxFar >> sh) & 0xffu), adjStep.x, adjO.x);
+            let ty0 = fma(f32((qyNear >> sh) & 0xffu), adjStep.y, adjO.y);
+            let ty1 = fma(f32((qyFar >> sh) & 0xffu), adjStep.y, adjO.y);
+            let tz0 = fma(f32((qzNear >> sh) & 0xffu), adjStep.z, adjO.z);
+            let tz1 = fma(f32((qzFar >> sh) & 0xffu), adjStep.z, adjO.z);
+            let tn = max(bBounds.x, max(tx0, max(ty0, tz0)));
+            let tf = min(curFar, min(tx1, min(ty1, tz1))) * 1.00000024;
             if (tn <= tf) {
               let off = slotMeta & 0x1fu;
               if ((slotMeta & ${GI_CWBVH8_META_INTERNAL_BIT}u) != 0u) {
@@ -2974,10 +2995,10 @@ fn rfr_trace_ray(
       let hitIntMask = hitPacked & 0xffu;
       let bestBit = (hitPacked >> 16u) & 0xffu;
       if (hitLeafMask != 0u) {
-        triGroup = (shi_cwbvh8_nodes[curNode].base_meta.y & 0x00ffffffu) | (hitLeafMask << 24u);
+        triGroup = (nd.base_meta.y & 0x00ffffffu) | (hitLeafMask << 24u);
       }
       if (hitIntMask != 0u) {
-        let childBase = shi_cwbvh8_nodes[curNode].base_meta.x & 0x00ffffffu;
+        let childBase = nd.base_meta.x & 0x00ffffffu;
         let rem = hitIntMask & ~(1u << bestBit);
         if (rem != 0u) {
           if (sp < ${stackDepth}u) {
@@ -2999,10 +3020,22 @@ fn rfr_trace_ray(
     }
   }
 
-  result.escaped = !result.hit && !truncated;
-  if (result.hit) {
+  var result: GiCwbvh8RefractHit;
+  result.hit = hitFound;
+  result.escaped = !hitFound && !truncated;
+  result.frontFacing = false;
+  result.hitT = select(tMaxIn, bestT, hitFound);
+  result.ordinal = bestOrdinal;
+  result.matSlot = bestMatSlot;
+  result.origTriIdx = ${needGeoAttrs ? "bestOrigTri" : "0u"};
+  result.dirBase = ${needGeoAttrs ? "bestDirBase" : "0u"};
+  result.leafRow = ${needGeoAttrs ? "(bestLeafRowPrim >> 7u)" : "0u"};
+  result.localPrim = ${needGeoAttrs ? "(bestLeafRowPrim & 127u)" : "0u"};
+  result.baryUV = ${needGeoAttrs ? "bestBaryUV" : "vec2f(0.0)"};
+  result.worldNormal = vec3f(0.0, 1.0, 0.0);
+  if (hitFound) {
     // Transform local face normal to world space via (worldToObject_3x3)^T, honoring MirrorHandedness!
-    let ord = result.ordinal;
+    let ord = bestOrdinal;
     let ordFlags = shi_instances[ord].flags;
     let m0 = vec3f(shi_transforms[ord].worldToObject[0], shi_transforms[ord].worldToObject[1], shi_transforms[ord].worldToObject[2]);
     let m1 = vec3f(shi_transforms[ord].worldToObject[4], shi_transforms[ord].worldToObject[5], shi_transforms[ord].worldToObject[6]);

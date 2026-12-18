@@ -517,9 +517,23 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
       });
     } else if ((el as SpotLight).isSpotLight === true) {
       const s = el as SpotLight;
+      const wm = s.worldMatrix;
       const pos = typeof s.getWorldPosition === "function" ? s.getWorldPosition() : s.position;
-      const dir = (s as { world_direction?: { x: number; y: number; z: number } }).world_direction ?? { x: 0, y: -1, z: 0 };
-      const dLen = Math.hypot(dir.x, dir.y, dir.z) || 1;
+      // Match LightDatabase.ts (`packSpotLightRecord`: `light.forward` = normalized +Z column of worldMatrix).
+      const fwd = (s as { forward?: { x: number; y: number; z: number } }).forward;
+      let dx = wm ? wm[8]! : (fwd?.x ?? 0);
+      let dy = wm ? wm[9]! : (fwd?.y ?? -1);
+      let dz = wm ? wm[10]! : (fwd?.z ?? 0);
+      const dLen = Math.hypot(dx, dy, dz);
+      if (dLen > 1e-6) {
+        dx /= dLen;
+        dy /= dLen;
+        dz /= dLen;
+      } else {
+        dx = 0;
+        dy = -1;
+        dz = 0;
+      }
       const range = Math.max(0, Number(s.distance ?? 0));
       const radius = Math.max(0, Number((s as { radius?: number }).radius ?? 0));
       const angle = Number((s as { angle?: number }).angle ?? Math.PI / 4);
@@ -532,7 +546,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         posOrDir: [pos.x, pos.y, pos.z],
         colorIntensity: ci,
         range,
-        spotDir: [dir.x / dLen, dir.y / dLen, dir.z / dLen],
+        spotDir: [dx, dy, dz],
         coneCos,
         penumbraCos,
         radius,
@@ -603,12 +617,25 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
       });
     } else if ((el as DirectionalLight).isDirectionalLight === true) {
       const d = el as DirectionalLight;
-      const dir = (d as { world_direction?: { x: number; y: number; z: number } }).world_direction ?? { x: 0, y: -1, z: 0 };
-      const dLen = Math.hypot(dir.x, dir.y, dir.z) || 1;
+      const wm = d.worldMatrix;
+      const fwd = (d as { forward?: { x: number; y: number; z: number } }).forward;
+      let dx = wm ? wm[8]! : (fwd?.x ?? 0);
+      let dy = wm ? wm[9]! : (fwd?.y ?? -1);
+      let dz = wm ? wm[10]! : (fwd?.z ?? 0);
+      const dLen = Math.hypot(dx, dy, dz);
+      if (dLen > 1e-6) {
+        dx /= dLen;
+        dy /= dLen;
+        dz /= dLen;
+      } else {
+        dx = 0;
+        dy = -1;
+        dz = 0;
+      }
       out.push({
         id,
         type: GI_LIGHT_TYPE_DIRECTIONAL,
-        posOrDir: [-dir.x / dLen, -dir.y / dLen, -dir.z / dLen],
+        posOrDir: [-dx, -dy, -dz],
         colorIntensity: ci,
         range: 0,
         spotDir: [0, -1, 0],

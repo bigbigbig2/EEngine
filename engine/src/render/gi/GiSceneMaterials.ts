@@ -20,6 +20,7 @@ type Route = { readonly bindings: NativeMaterialBindings; readonly bindingSet: n
 type Pass = { readonly pipeline: GPUComputePipeline; readonly resources: GPUBindGroup; readonly settings: GPUBuffer; readonly bases: GPUBuffer; readonly virtual: boolean };
 type QueuePipelines = readonly [
   clearCounters: GPUComputePipeline,
+  clearIndirect: GPUComputePipeline,
   classify: GPUComputePipeline,
   finalize: GPUComputePipeline,
   scatter: GPUComputePipeline,
@@ -55,11 +56,13 @@ export class GiSceneMaterials extends GiGpuOwner {
   readonly unresolvedSlots: ReadonlyMap<number, GiUnresolvedMaterialSlot>;
   get hasCoverage(): boolean { return this.passes[1].length !== 0; }
   get hitCapacity(): number { return this.capacity; }
+  get indirectBuffer(): GPUBuffer { return this.indirect; }
 
   private constructor(
     device: GPUDevice,
     readonly lease: Lease,
     private readonly clearCounters: GPUComputePipeline,
+    private readonly clearIndirect: GPUComputePipeline,
     private readonly classify: GPUComputePipeline,
     private readonly finalize: GPUComputePipeline,
     private readonly scatter: GPUComputePipeline,
@@ -84,23 +87,26 @@ export class GiSceneMaterials extends GiGpuOwner {
       this.tickets = this.allocate("hit route tickets", capacity * 8, GPUBufferUsage.STORAGE);
       this.queue = this.allocate("compacted hit IDs", capacity * 4, GPUBufferUsage.STORAGE);
       this.counters = this.allocate("route counters & offsets", maxRoutes * 8, storage);
-      this.indirect = this.allocate("indirect arguments", maxRoutes * 16, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE);
+      this.indirect = this.allocate("indirect arguments", maxRoutes * 16, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
       this.settings = [0, 1].map((phase) => {
         const settings = this.allocate("classifier settings", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         device.queue.writeBuffer(settings, 0, Uint32Array.of(routes[phase]!.length, capacity, capacity, phase));
         return settings;
       }) as [GPUBuffer, GPUBuffer];
-      this.passes = [0, 1].map((phase) => routes[phase]!.map((route, index) => {
-        const pipeline = pipelines[phase]![index]!;
-        const settings = this.allocate("route settings", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-        const bases = this.allocate("material offsets", route.bases.byteLength, storage);
-        device.queue.writeBuffer(settings, 0, Uint32Array.of(index, capacity, 0, 0));
-        device.queue.writeBuffer(bases, 0, route.bases);
-        const resources = device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(1), entries: route.bindings.entries,
+      this.passes = [0, 1].map((phase) => {
+        const singleDirect = phase === 0 && routes[phase]!.length === 1 ? 1 : 0;
+        return routes[phase]!.map((route, index) => {
+          const pipeline = pipelines[phase]![index]!;
+          const settings = this.allocate("route settings", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+          const bases = this.allocate("material offsets", route.bases.byteLength, storage);
+          device.queue.writeBuffer(settings, 0, Uint32Array.of(index, capacity, singleDirect, 0));
+          device.queue.writeBuffer(bases, 0, route.bases);
+          const resources = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(1), entries: route.bindings.entries,
+          });
+          return { pipeline, settings, bases, resources, virtual: route.bindings.program.virtualTextures === true };
         });
-        return { pipeline, settings, bases, resources, virtual: route.bindings.program.virtualTextures === true };
-      })) as [Pass[], Pass[]];
+      }) as [Pass[], Pass[]];
       this.virtual = routes[0].some((route) => route.bindings.program.virtualTextures === true);
       device.queue.writeBuffer(this.constants, 0, constants);
       device.queue.writeBuffer(this.directory, 0, directory);
@@ -197,7 +203,9 @@ export class GiSceneMaterials extends GiGpuOwner {
             candidate.bindings.entries.every((entry, index) => entry.resource === bindings.entries[index]!.resource)
         );
         if (routeIndex < 0) {
-          const route: Route = { bindings, bindingSet: source.bindingSet, bases: new Uint32Array(Math.max(1, count)) };
+          const bases = new Uint32Array(Math.max(1, count));
+          bases.fill(defaultMissingWord);
+          const route: Route = { bindings, bindingSet: source.bindingSet, bases };
           routeIndex = routes[phase].length;
           routes[phase].push(route);
         }
@@ -206,6 +214,17 @@ export class GiSceneMaterials extends GiGpuOwner {
         route.bases[source.slot] = words;
         values.push(constants);
         words += constants.length;
+      }
+    }
+
+    // Copy any unresolved slot reason codes into single-route phase-0 `bases` so direct evaluation matches `gi_classify_material`.
+    if (routes[0].length === 1) {
+      const singleBases = routes[0][0]!.bases;
+      for (let slot = 0; slot < count; slot++) {
+        const dirWord = directory[slot * 2]!;
+        if ((dirWord & GI_MATERIAL_UNRESOLVED_TAG) !== 0) {
+          singleBases[slot] = dirWord;
+        }
       }
     }
 
@@ -234,6 +253,8 @@ export class GiSceneMaterials extends GiGpuOwner {
       classifier = Promise.all([
         compile.run(() => device.createComputePipelineAsync({ label: "GI material clear counters", layout: "auto",
           compute: { module, entryPoint: "gi_clear_material_counters" } })),
+        compile.run(() => device.createComputePipelineAsync({ label: "GI material clear indirect", layout: "auto",
+          compute: { module, entryPoint: "gi_clear_material_indirect" } })),
         compile.run(() => device.createComputePipelineAsync({ label: "GI material classify", layout: "auto",
           compute: { module, entryPoint: "gi_classify_material" } })),
         compile.run(() => device.createComputePipelineAsync({ label: "GI material finalize", layout: "auto",
@@ -279,11 +300,12 @@ export class GiSceneMaterials extends GiGpuOwner {
       }
       return pipeline;
     })));
-    const [[clearCounters, classify, finalize, scatter], shading, coverage] = await Promise.all([classifier, pending[0]!, pending[1]!]);
+    const [[clearCounters, clearIndirect, classify, finalize, scatter], shading, coverage] = await Promise.all([classifier, pending[0]!, pending[1]!]);
     return new GiSceneMaterials(
       device,
       lease,
       clearCounters,
+      clearIndirect,
       classify,
       finalize,
       scatter,
@@ -305,6 +327,7 @@ export class GiSceneMaterials extends GiGpuOwner {
       readonly output: GPUBuffer;
       readonly feedback: GPUBuffer | undefined;
       readonly clearGroup: GPUBindGroup;
+      readonly clearIndirectGroup: GPUBindGroup;
       readonly classifyGroup: GPUBindGroup;
       readonly finalizeGroup: GPUBindGroup;
       readonly scatterGroup: GPUBindGroup;
@@ -340,6 +363,10 @@ export class GiSceneMaterials extends GiGpuOwner {
         const clearGroup = this.device.createBindGroup({
           layout: this.clearCounters.getBindGroupLayout(0),
           entries: [{ binding: 3, resource: { buffer: this.counters } }]
+        });
+        const clearIndirectGroup = this.device.createBindGroup({
+          layout: this.clearIndirect.getBindGroupLayout(0),
+          entries: [{ binding: 5, resource: { buffer: this.indirect } }]
         });
         const classifyGroup = this.device.createBindGroup({
           layout: this.classify.getBindGroupLayout(0),
@@ -386,11 +413,63 @@ export class GiSceneMaterials extends GiGpuOwner {
             entries: [{ binding: 1, resource: { buffer: feedback } }]
           });
         });
-        cached = { hits, output, feedback, clearGroup, classifyGroup, finalizeGroup, scatterGroup, routeGroups, routeVtGroups };
+        cached = { hits, output, feedback, clearGroup, clearIndirectGroup, classifyGroup, finalizeGroup, scatterGroup, routeGroups, routeVtGroups };
         if (this.sharedPassGroupCache.size >= 16) this.sharedPassGroupCache.clear();
         this.sharedPassGroupCache.set(key, cached);
       }
     }
+    // Single-route direct fast path (1 dispatch instead of 5+N dispatches!):
+    // When all opaque scene materials share 1 unified Uber route (phase 0), bypass clearCounters/classify/finalize/scatter/clearIndirect!
+    if (phase === 0 && this.passes[0].length === 1) {
+      const route = this.passes[0][0]!;
+      const directPass =
+        sharedPass !== undefined
+          ? sharedPass
+          : timestampWrites === undefined
+            ? command.beginComputePass({ label: `${labelPrefix} native hit evaluation` }, scopeId)
+            : command.gpu_encoder.beginComputePass({ label: `${labelPrefix} native hit evaluation`, timestampWrites });
+      directPass.setPipeline(route.pipeline);
+      directPass.setBindGroup(
+        0,
+        cached
+          ? cached.routeGroups[0]!
+          : this.device.createBindGroup({
+              layout: route.pipeline.getBindGroupLayout(0),
+              entries: [
+                hitRange,
+                { buffer: this.queue },
+                { buffer: this.counters },
+                { buffer: route.bases },
+                { buffer: this.constants },
+                outRange,
+                { buffer: route.settings }
+              ].map((resource, binding) => ({ binding, resource }))
+            })
+      );
+      directPass.setBindGroup(1, route.resources);
+      if (route.virtual) {
+        if (feedback === undefined) {
+          throw new Error("GI VT material evaluation requires its query feedback buffer");
+        }
+        directPass.setBindGroup(
+          2,
+          cached
+            ? cached.routeVtGroups[0]!
+            : this.device.createBindGroup({
+                layout: route.pipeline.getBindGroupLayout(2),
+                entries: [{ binding: 1, resource: { buffer: feedback } }]
+              })
+        );
+      }
+      if (indirectDispatch !== undefined) {
+        directPass.dispatchWorkgroupsIndirect(indirectDispatch, indirectOffset);
+      } else {
+        directPass.dispatchWorkgroups(Math.ceil(count / GI_SCENE_MATERIAL_WORKGROUP));
+      }
+      if (sharedPass === undefined) directPass.end();
+      return;
+    }
+
     const classifyGroup = cached
       ? cached.classifyGroup
       : this.device.createBindGroup({
@@ -409,7 +488,11 @@ export class GiSceneMaterials extends GiGpuOwner {
       classify = sharedPass;
       classify.setPipeline(this.clearCounters);
       classify.setBindGroup(0, cached!.clearGroup);
-      classify.dispatchWorkgroups(1);
+      if (sharedNonEmptyIndirect !== undefined) {
+        classify.dispatchWorkgroupsIndirect(sharedNonEmptyIndirect, sharedNonEmptyOffset);
+      } else {
+        classify.dispatchWorkgroups(1);
+      }
     } else {
       command.clearBuffer(this.counters);
       classify =
@@ -436,7 +519,11 @@ export class GiSceneMaterials extends GiGpuOwner {
       { binding: 4, resource: { buffer: this.settings[phase] } },
       { binding: 5, resource: { buffer: this.indirect } },
     ] }));
-    classify.dispatchWorkgroups(1);
+    if (sharedPass !== undefined && sharedNonEmptyIndirect !== undefined) {
+      classify.dispatchWorkgroupsIndirect(sharedNonEmptyIndirect, sharedNonEmptyOffset);
+    } else {
+      classify.dispatchWorkgroups(1);
+    }
     classify.setPipeline(this.scatter);
     classify.setBindGroup(0, cached ? cached.scatterGroup : this.device.createBindGroup({ layout: this.scatter.getBindGroupLayout(0), entries: [
       { binding: 2, resource: { buffer: this.tickets } },
@@ -471,6 +558,11 @@ export class GiSceneMaterials extends GiGpuOwner {
           entries: [{ binding: 1, resource: { buffer: feedback } }] }));
       }
       evaluate.dispatchWorkgroupsIndirect(this.indirect, index * 16);
+    }
+    if (sharedPass !== undefined && sharedNonEmptyIndirect !== undefined) {
+      evaluate.setPipeline(this.clearIndirect);
+      evaluate.setBindGroup(0, cached!.clearIndirectGroup);
+      evaluate.dispatchWorkgroupsIndirect(sharedNonEmptyIndirect, sharedNonEmptyOffset);
     }
     if (sharedPass === undefined) evaluate.end();
   }

@@ -138,7 +138,11 @@ fn environment_dfg_f82_multi_scatter(
   let f_bar = f0 + (vec3f(1.0) - f0) * k5;
   let b = (vec3f(1.0) - clamp(f82_tint, vec3f(0.0), vec3f(1.0))) * f_bar * (1.0 / denom);
   let avg_mu = mix(clamp(no_v, 0.0, 1.0), 0.25, clamp(roughness * roughness, 0.0, 1.0));
-  let f82_delta = b * (avg_mu * (1.0 - avg_mu) * dfg.x);
+  // Exact Hoffman (2019) / OpenPBR 1.1 F82-Tint grazing dip: b * mu * (1 - mu)^6 (matches F_Schlick_F82).
+  let om = 1.0 - avg_mu;
+  let om2 = om * om;
+  let om6 = om2 * om2 * om2;
+  let f82_delta = b * (avg_mu * om6 * dfg.x);
   return clamp(base_ms - f82_delta, vec3f(0.0), vec3f(1.0));
 }
 

@@ -89,7 +89,7 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let coat = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   let coatR = clamp(${scalar("coatRoughness", "0.08")}, 0.002, 1.0);
   let coatIor = clamp(${scalar("coatIor", "1.5")}, 1.0, 2.5);
-  let coatDark = clamp(${scalar("coatDarkening", "1.0")}, 0.0, 1.0);
+  let coatDark = clamp(${scalar("coatDarkening", "0.0")}, 0.0, 1.0);
   let coatTint = clamp(${vector("coatTint", "vec3f(1.0)")}, vec3f(0.0), vec3f(1.0));
   // OpenPBR 1.1 / Cycles Principled v2 dual-interface unification with primary NativeSurface:
   // 1) Preserve base dielectric IOR under clearcoat (glTF KHR_materials_clearcoat & Cycles Principled v2 closure.h:364).
@@ -124,7 +124,7 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let coatEff = clamp(coat * coatDark, 0.0, 1.0);
   let tirRatio = select(
     vec3f(1.0),
-    mix(vec3f(1.0), vec3f(1.0 - k0) / max(vec3f(1.0) - min(baseDiff, vec3f(1.0)) * k0, vec3f(1.0e-4)), coatEff),
+    mix(vec3f(1.0), vec3f(1.0 - k0) / max(vec3f(1.0) - min(color, vec3f(1.0)) * k0, vec3f(1.0e-4)), coatEff),
     coatEff > 0.0
   );
   let coatTrans = select(vec3f(1.0), mix(vec3f(1.0), coatTint, coat), coat > 0.0);

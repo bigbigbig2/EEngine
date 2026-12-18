@@ -624,9 +624,14 @@ fn main(
         if (accepted) {
           let rough_t = smoothstep(0.0225, 0.20, curr_alpha);
           let hist_sv = sqrt(max(selected.statistics.x, 0.0));
-          // Physical roughness & variance-adaptive history cap: sharp crisp mirrors cap at 10 frames,
-          // glossy lobes and mirror-on-glossy stochastic 2nd bounces cap at 48 frames (0 RGB9E5 stall via dither!).
-          let n_cap = mix(10.0, 48.0, max(smoothstep(0.001, 0.022, curr_alpha), smoothstep(0.02, 0.08, hist_sv)));
+          // Physical roughness & variance-adaptive history cap: crisp sharp mirrors converge cleanly across
+          // 18+ local RIS lights (n_cap = 24..63, 0 RGB9E5 stall via dither, 0-lag motion/light-switch reset!).
+          let static_all_pre = (1.0 - smoothstep(0.15, 0.8, v_eff_px)) * select(1.0, 0.0, target_moved);
+          let n_cap = select(
+            mix(24.0, 63.0, max(smoothstep(0.001, 0.022, curr_alpha), smoothstep(0.015, 0.06, hist_sv))),
+            63.0,
+            static_all_pre > 0.5
+          );
           let cone_rad_m = abs(d_eff) * max(curr_r, 0.02);
           let sigma_px = clamp((cone_rad_m / max(d_s + max(d_eff, 0.0), 0.1)) * f32(frame.work.y) * 0.5, 0.5, 24.0);
           let motion_t = smoothstep(0.05, 0.25, v_eff_px);
@@ -685,7 +690,9 @@ fn main(
             } else if (selected.statistics.y <= 3.5) {
               history_weight = 0.0;
             } else {
-              let own_n = max(floor(count * 0.25), 1.0);
+              // Exact 1/own_n during ramp-up (frames 4..62), then smooth 45-sample steady EMA at count saturation
+              // so polished marble & sharp mirrors eliminate 18-light RIS sparkle with zero frame-0 lock-in!
+              let own_n = select(max(floor(count * 0.25), 1.0), 45.0, count >= 62.5);
               history_weight = min(1.0 - 1.0 / own_n, max_hw);
             }
           } else if (!has_own_sample && (no_disocc_jump > 0.25 || glossy_static > 0.5)) {
@@ -964,7 +971,7 @@ fn main(
  *         symmetric log-luma edge-stopping (White-Furnace exact = `1.000000`, zero foreground/silhouette bleed).
  */
 export function reflAtrousWgsl(level: 1 | 2 | 3): string {
-  const stride = level === 1 ? 1 : level === 2 ? 2 : 5;
+  const stride = level === 1 ? 1 : level === 2 ? 2 : 4;
   const readsTex = level === 1 || level === 2;
   const writesTex = level === 1 || level === 3;
   return /* wgsl */ `

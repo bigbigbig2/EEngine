@@ -97,7 +97,8 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m4-roughness-c1",
   "revert.m4-64bin-compact",
   "revert.m4-shadeworld-hitlight",
-  "revert.m4-atrous-clearcoat"
+  "revert.m4-atrous-clearcoat",
+  "revert.m4-hybrid-macro-chunk"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

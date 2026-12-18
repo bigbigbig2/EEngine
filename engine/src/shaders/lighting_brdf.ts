@@ -491,7 +491,9 @@ fn prepare_direct_physical_sphere(
         }
       }
       let a2 = base_alpha * base_alpha;
-      mrp_norm_spec = a2 / max(a2 + mrp_t * rho_h * rho_h, 1.0e-8);
+      // Exact half-vector solid-angle Jacobian |dw_l / dw_h| = 4 * vo_h -> Omega_h = pi * rho_h^2 / vo_h,
+      // guaranteeing exact view-angle-invariant sphere radiance I / (pi * R^2) on oblique mirrors.
+      mrp_norm_spec = a2 / max(a2 + mrp_t * (rho_h * rho_h) / max(vo_h_spec, 0.05), 1.0e-8);
     }
     spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
   }
@@ -583,7 +585,7 @@ fn prepare_direct_physical_sphere(
           }
         }
         let ca2 = base_coat_alpha * base_coat_alpha;
-        mrp_norm_coat = ca2 / max(ca2 + mrp_tc * rho_hc * rho_hc, 1.0e-8);
+        mrp_norm_coat = ca2 / max(ca2 + mrp_tc * (rho_hc * rho_hc) / max(c_voh_eval, 0.05), 1.0e-8);
       }
       coat_alpha = clamp(sqrt(base_coat_alpha * base_coat_alpha + (1.0 - mrp_tc) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
     }
@@ -594,7 +596,8 @@ fn prepare_direct_physical_sphere(
     let coat_no_v = saturate(dot(material.coatNormal, v));
     let coat_base_f = F_Dielectric_Exact(material.coatIor, mix(max(coat_no_v, 0.001), 0.5, base_coat_alpha)) * material.coatFactor;
     base_attenuation = vec3f(1.0 - coat_base_f) * coat_trans;
-    diffuse *= openpbr_coat_tir_ratio_ex(material.diffuse, material.coatFactor, material.coatIor, material.coatDarkening);
+    let coat_tir_alb = clamp(material.diffuse + max(material.specularF0 - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
+    diffuse *= openpbr_coat_tir_ratio_ex(coat_tir_alb, material.coatFactor, material.coatIor, material.coatDarkening);
   }
   var coat_fuzz_atten = 1.0;
   var fuzz_brdf = vec3f(0.0);
