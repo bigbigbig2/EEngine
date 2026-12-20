@@ -2797,7 +2797,7 @@ export class NativeSurface {
         previousDepth: resolve?.previousDepth,
         shadowQuery: resolve?.shadowQuery,
         command: resolve?.command,
-        hasCoat: state.deferredGbuf.closurePool !== null && this.currentHasDeferredCoat,
+        hasCoat: this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.closurePool !== null && this.currentHasDeferredTranslucency,
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,

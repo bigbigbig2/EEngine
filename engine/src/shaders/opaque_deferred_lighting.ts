@@ -252,7 +252,8 @@ fn deferred_surface_write(
     canopy_atten,
     seed_meta,
     receives_shadow,
-    shading_view.frame_index
+    shading_view.frame_index,
+    select(0u, shading_view.frame_index, settings.source.w != 0u)
   );
   textureStore(deferred_rt0, vec2i(pixel), packed.rt0);
   textureStore(deferred_rt1, vec2i(pixel), packed.rt1);
@@ -709,7 +710,8 @@ fn main(
               var atten = light_sphere_distance_attenuation(center_d, l_rad, l_dist);
               if (kind == 1u) {
                 let ang_cos = dot(l_dir, -ld.dir_cone.xyz);
-                atten *= light_get_spot_attenuation(ld.dir_cone.w, bitcast<f32>(ld.info.w), ang_cos);
+                let sin_r = l_rad / max(center_d, max(l_rad, 1.0e-2));
+                atten *= light_get_sphere_spot_attenuation(ld.dir_cone.w, bitcast<f32>(ld.info.w), ang_cos, sin_r);
               }
               let inc_col = ld.col_rad.xyz * atten;
               if (!any(inc_col != vec3f(0.0))) {
@@ -3639,7 +3641,7 @@ fn main(
     env_s1 = closure_pool_load_slab1(pixel);
   }
   let has_ext = env_s1.valid;
-  let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && has_ext;
+  let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
   let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;
   let lighting_mode = shading_view.lighting_mode;
   ${
@@ -3824,6 +3826,23 @@ fn main(
             sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
           }
         }
+      } else if (HAS_COAT && has_coat) {
+        let wc_s = deferred_decode_water_coat(flags);
+        let cf = wc_s.x;
+        coat_factor_sun = cf;
+        let cr = wc_s.y;
+        coat_ior_sun = 1.333;
+        coat_dark_sun = 0.0;
+        let coat_no_h = saturate(dot(normal, h));
+        coat_no_l = no_l;
+        let coat_a_raw = cr * cr;
+        let coat_a = sqrt(coat_a_raw * coat_a_raw + 1.35140625e-6);
+        let coat_a2 = coat_a * coat_a;
+        let c_fres = F_Dielectric_Exact(1.333, vo_h) * cf;
+        let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
+        coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
+        let coat_base_f = F_Dielectric_Exact(1.333, mix(max(no_v, 0.001), 0.5, cr * cr)) * cf;
+        base_atten_sun = vec3f(1.0 - coat_base_f);
       }
       if (no_l != 0.0 || (has_sub && sub_val != 0.0) || (has_coat && coat_no_l != 0.0 && coat_brdf != 0.0)) {
         let mat_micro = deferred_micro_aperture(no_l_raw, mat_occ);
@@ -4240,15 +4259,16 @@ fn main(
     }
     diffuse *= diff_energy_p2;${T("\n    diffuse_env *= diff_energy_p2;")}
 
-    if ((HAS_COAT || HAS_TRANSLUCENCY) && (has_coat || has_translucent) && env_s1.valid) {
+    if ((HAS_COAT && has_coat) || (HAS_TRANSLUCENCY && has_translucent && env_s1.valid)) {
       let s1_p2 = env_s1;
-      if (HAS_COAT && has_coat && s1_p2.valid) {
-        let coat_factor = closure_slab1_coat_weight(s1_p2);
-        let coat_roughness = closure_slab1_coat_roughness(s1_p2);
-        let coat_normal = closure_slab1_coat_normal(s1_p2, normal);
-        let coat_ior_p2 = select(closure_slab1_coat_ior(s1_p2), 1.5, revert_m1_openpbr);
-        let coat_dark_p2 = select(closure_slab1_coat_darkening(s1_p2), 1.0, revert_m1_openpbr);
-        let coat_tint_p2 = select(closure_slab1_coat_tint(s1_p2), vec3f(1.0), revert_m1_openpbr);
+      if (HAS_COAT && has_coat) {
+        let wc_p2 = deferred_decode_water_coat(flags);
+        let coat_factor = select(wc_p2.x, closure_slab1_coat_weight(s1_p2), s1_p2.valid);
+        let coat_roughness = select(wc_p2.y, closure_slab1_coat_roughness(s1_p2), s1_p2.valid);
+        let coat_normal = select(normal, closure_slab1_coat_normal(s1_p2, normal), s1_p2.valid);
+        let coat_ior_p2 = select(1.333, select(closure_slab1_coat_ior(s1_p2), 1.5, revert_m1_openpbr), s1_p2.valid);
+        let coat_dark_p2 = select(0.0, select(closure_slab1_coat_darkening(s1_p2), 1.0, revert_m1_openpbr), s1_p2.valid);
+        let coat_tint_p2 = select(vec3f(1.0), select(closure_slab1_coat_tint(s1_p2), vec3f(1.0), revert_m1_openpbr), s1_p2.valid);
         let coat_n_dot_v = dot(coat_normal, direction);
         let coat_fresnel = environment_clearcoat_dfg_fresnel_ior(
           environment_dfg,
@@ -4380,12 +4400,17 @@ fn main(
     var af_coat_n = normal;
     var af_coat_r = 0.04;
     var p3_coat_factor = 0.0;
-    if (HAS_COAT && has_coat && env_s1.valid) {
-      let s1_p3 = env_s1;
-      if (s1_p3.valid) {
+    if (HAS_COAT && has_coat) {
+      if (env_s1.valid) {
+        let s1_p3 = env_s1;
         p3_coat_factor = closure_slab1_coat_weight(s1_p3);
         af_coat_r = closure_slab1_coat_roughness(s1_p3);
         af_coat_n = closure_slab1_coat_normal(s1_p3, normal);
+      } else {
+        let wc_p3 = deferred_decode_water_coat(flags);
+        p3_coat_factor = wc_p3.x;
+        af_coat_r = wc_p3.y;
+        af_coat_n = normal;
       }
     }
     var sssr_base_conf = 0.0;
@@ -4639,7 +4664,12 @@ ${T(`      let t_pre_fill = direct;
         dbg_rgb = normal * 0.5 + vec3f(0.5);
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: {
-        dbg_rgb = vec3f(mat_roughness);
+        var eff_dbg_r = mat_roughness;
+        if (!env_s1.valid && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+          let dbg_wc = deferred_decode_water_coat(flags);
+          eff_dbg_r = mix(mat_roughness, dbg_wc.y, dbg_wc.x);
+        }
+        dbg_rgb = vec3f(eff_dbg_r);
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giDiffuse}u: {
         let e = max(dbg_gi_diff * dbg_exp, vec3f(0.0));

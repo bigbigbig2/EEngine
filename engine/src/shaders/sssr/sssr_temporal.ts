@@ -62,13 +62,18 @@ fn refl_denoise_read_surface(pixel: vec2u) -> ReflDenoiseSurf {
   s.base_alpha = base_a;
   s.z = z;
   s.motion_valid = motion_valid;
-  if (allow_coat && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && closure_pool_active()) {
-    let s1 = closure_pool_load_slab1(vec2u(px));
-    if (s1.valid && closure_slab1_coat_weight(s1) > 0.02) {
-      let coat_r = closure_slab1_coat_roughness(s1);
+  if (allow_coat && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+    if (closure_pool_active()) {
+      s1 = closure_pool_load_slab1(vec2u(px));
+    }
+    let wc = deferred_decode_water_coat(rt2.y);
+    let coat_w = select(wc.x, closure_slab1_coat_weight(s1), s1.valid);
+    if (coat_w > 0.02) {
+      let coat_r = select(wc.y, closure_slab1_coat_roughness(s1), s1.valid);
       let coat_a = coat_r * coat_r;
       if (coat_a < max_alpha) {
-        s.normal = closure_slab1_coat_normal(s1, base_n);
+        s.normal = select(base_n, closure_slab1_coat_normal(s1, base_n), s1.valid);
         s.alpha = coat_a;
         s.lobe = 1u;
         s.eligible = true;
@@ -728,6 +733,15 @@ fn main(
       }
       if (frame.state.z == 0u) {
         reason = 1u;
+        if (nbr_cnt >= 2.0 && (curr_alpha >= 0.0025 || curr_lobe == 1u)) {
+          let nbr_mean = nbr_sum / nbr_cnt;
+          let nbr_dev = sqrt(max(nbr_sq / nbr_cnt - nbr_mean * nbr_mean, vec3f(0.0)));
+          let clamped_cur = min(cur_rgb, nbr_mean + 1.15 * nbr_dev);
+          let blend_t = select(0.55 * smoothstep(0.0025, 0.05, curr_alpha), 0.45, curr_lobe == 1u);
+          result = mix(clamped_cur, nbr_mean, blend_t);
+          let c_lum = sssr_luma(result, exp_cur);
+          out_m1 = c_lum / (1.0 + c_lum);
+        }
       }
 
       // R9 Energy-Dominant Reflection Weight & R4 Reactivity (exact M6 NativeTaaRuntime ABI!).

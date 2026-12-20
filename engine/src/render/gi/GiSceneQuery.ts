@@ -44,6 +44,8 @@ export interface GiSceneQuerySource {
   readonly count: number;
   readonly records: GPUBuffer;
   readonly bounds: GPUBuffer;
+  readonly physicalSlots?: Uint32Array;
+  readonly ensureTransformsEncoded?: (command: GPUCommandContext) => void;
 }
 
 export interface GiSceneQueryDistance {
@@ -81,14 +83,14 @@ interface BaseQueryPipelines {
   readonly refitCwbvh8: GPUComputePipeline;
   readonly lbvh: LbvhPipelines;
   readonly sort: SortPipelines;
-  readonly traceCached: GPUComputePipeline;
-  readonly traceCachedSorted: GPUComputePipeline;
+  readonly traceCached: GPUComputePipeline | null;
+  readonly traceCachedSorted: GPUComputePipeline | null;
 }
 
 interface BankPipelines {
   readonly buildTriangles: GPUComputePipeline;
-  readonly traceUncached: GPUComputePipeline;
-  readonly resolveAttributes: GPUComputePipeline;
+  readonly traceUncached: GPUComputePipeline | null;
+  readonly resolveAttributes: GPUComputePipeline | null;
 }
 
 interface ShadowPipelines {
@@ -203,28 +205,32 @@ function compileBasePipelines(
           compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_scatter" }
         })
       ]).then(([hist, prefix, scatter]): SortPipelines => ({ hist, prefix, scatter })),
-      run({
-        label: "GI Merged-CWBVH-8 trace (cached 36 B)",
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({
-            label: "GI Merged-CWBVH-8 trace (cached)",
-            code: giCwbvh8TraceWgsl(true, 1, false)
-          }),
-          entryPoint: "gi_cwbvh8_trace"
-        }
-      }),
-      run({
-        label: "GI Merged-CWBVH-8 trace (cached 36 B sorted)",
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({
-            label: "GI Merged-CWBVH-8 trace (cached sorted)",
-            code: giCwbvh8TraceWgsl(true, 1, true)
-          }),
-          entryPoint: "gi_cwbvh8_trace"
-        }
-      })
+      device.limits.maxStorageBuffersPerShaderStage >= 11
+        ? run({
+            label: "GI Merged-CWBVH-8 trace (cached 36 B)",
+            layout: "auto",
+            compute: {
+              module: device.createShaderModule({
+                label: "GI Merged-CWBVH-8 trace (cached)",
+                code: giCwbvh8TraceWgsl(true, 1, false)
+              }),
+              entryPoint: "gi_cwbvh8_trace"
+            }
+          })
+        : Promise.resolve(null),
+      device.limits.maxStorageBuffersPerShaderStage >= 11
+        ? run({
+            label: "GI Merged-CWBVH-8 trace (cached 36 B sorted)",
+            layout: "auto",
+            compute: {
+              module: device.createShaderModule({
+                label: "GI Merged-CWBVH-8 trace (cached sorted)",
+                code: giCwbvh8TraceWgsl(true, 1, true)
+              }),
+              entryPoint: "gi_cwbvh8_trace"
+            }
+          })
+        : Promise.resolve(null)
     ]).then(([buildTop, refitCwbvh8, lbvh, sort, traceCached, traceCachedSorted]) => ({
       buildTop,
       refitCwbvh8,
@@ -256,6 +262,7 @@ function compileBankPipelines(
     const compile = PipelineCompilationQueue.forDevice(device);
     const run = (descriptor: GPUComputePipelineDescriptor) =>
       compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
+    const canCompileFullGi = device.limits.maxStorageBuffersPerShaderStage >= 10 + bankCount;
     pending = Promise.all([
       run({
         label: `GI CWBVH-8 build 36 B triangles (${bankCount}b)`,
@@ -265,22 +272,26 @@ function compileBankPipelines(
           entryPoint: "gi_cwbvh8_build_triangles"
         }
       }),
-      run({
-        label: `GI Merged-CWBVH-8 trace uncached (${bankCount}b)`,
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({ code: giCwbvh8TraceWgsl(false, bankCount, false) }),
-          entryPoint: "gi_cwbvh8_trace"
-        }
-      }),
-      run({
-        label: `GI CWBVH-8 post-hit resolve attributes (${bankCount}b)`,
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({ code: giCwbvh8ResolveAttributesWgsl(bankCount) }),
-          entryPoint: "gi_cwbvh8_resolve_attributes"
-        }
-      })
+      canCompileFullGi
+        ? run({
+            label: `GI Merged-CWBVH-8 trace uncached (${bankCount}b)`,
+            layout: "auto",
+            compute: {
+              module: device.createShaderModule({ code: giCwbvh8TraceWgsl(false, bankCount, false) }),
+              entryPoint: "gi_cwbvh8_trace"
+            }
+          })
+        : Promise.resolve(null),
+      canCompileFullGi
+        ? run({
+            label: `GI CWBVH-8 post-hit resolve attributes (${bankCount}b)`,
+            layout: "auto",
+            compute: {
+              module: device.createShaderModule({ code: giCwbvh8ResolveAttributesWgsl(bankCount) }),
+              entryPoint: "gi_cwbvh8_resolve_attributes"
+            }
+          })
+        : Promise.resolve(null)
     ]).then(([buildTriangles, traceUncached, resolveAttributes]) => ({
       buildTriangles,
       traceUncached,
@@ -359,7 +370,19 @@ export class GiSceneQuery extends GiGpuOwner {
   private readonly refitResources: GPUBindGroup;
   private readonly triangleCache: GPUBuffer | null;
   private readonly triangleOrig: GPUBuffer | null;
+  private readonly triangleNormals: GPUBuffer | null;
+  private readonly physToOrdinal: GPUBuffer;
+  private readonly physToOrdinalCount: number;
   private readonly triangleBuild: { readonly group: GPUBindGroup; readonly groups: number } | null;
+  private coreMetaArena: GPUBuffer | null = null;
+  private coreMetaArenaBytes = 0;
+  private coreMetaConfig: GPUBuffer | null = null;
+  private coreMetaDirty = true;
+  private lastCoreOptics: GPUBuffer | null = null;
+  private lastCoreOmm: GPUBuffer | null = null;
+  private lastCoreSmooth = true;
+  private lastCoreSyncedCommand: GPUCommandContext | null = null;
+  private coreBindGroups = new WeakMap<GPUBindGroupLayout, GPUBindGroup>();
   private readonly index: GiSceneCwbvh8Index;
   private readonly domainBuffer: GPUBuffer;
   private readonly leafCount: number;
@@ -378,6 +401,7 @@ export class GiSceneQuery extends GiGpuOwner {
   private sortUniform: GPUBuffer | null = null;
   private shadowPipelines: ShadowPipelines | null = null;
   private buildCommand: GPUCommandContext | null = null;
+  private topBuildCommand: GPUCommandContext | null = null;
   private built = false;
   private topDirty = true;
 
@@ -410,6 +434,7 @@ export class GiSceneQuery extends GiGpuOwner {
       const subLeafBytes = (outerLeafCount + extraSubLeaves) * GI_CWBVH8_LEAF_BYTES;
       const cacheBytes = Math.max(GI_CWBVH8_TRIANGLE_BYTES, this.index.primitives * GI_CWBVH8_TRIANGLE_BYTES);
       const origBytes = Math.max(16, this.index.primitives * 4);
+      const normBytes = Math.max(16, this.index.primitives * 12);
       const instCwbvhBytes = Math.max(16, source.count * 16);
       const lbvhBytes = leafCount > GI_SCENE_FAST_TOP_LIMIT ? leafCount * 16 + Math.ceil(leafCount / 256) * 1024 + 512 : 0;
       const estBase =
@@ -470,7 +495,11 @@ export class GiSceneQuery extends GiGpuOwner {
       segmentWords[1 + this.index.copies.length * 3] = outerLeafCount;
       const segments = this.allocate("segment primitive bases", segmentWords.byteLength, storage);
       this.assets = this.allocate("Product asset keys", this.index.assetWords.byteLength, storage);
-      this.instanceCwbvh = this.allocate("instance pre-resolved CWBVH roots", instCwbvhBytes, GPUBufferUsage.STORAGE);
+      this.instanceCwbvh = this.allocate(
+        "instance pre-resolved CWBVH roots",
+        instCwbvhBytes,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      );
       this.limits = this.allocate("query limits", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.domainBuffer = this.allocate("leased geometry domain", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       device.queue.writeBuffer(
@@ -478,11 +507,41 @@ export class GiSceneQuery extends GiGpuOwner {
         0,
         domain === undefined ? new Float32Array(8) : Float32Array.of(...domain.low, 1, ...domain.high, 0)
       );
-      this.empty = this.allocate("no distance pages", 16, GPUBufferUsage.STORAGE);
+      this.empty = this.allocate("no distance pages", 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      {
+        const ps = source.physicalSlots;
+        let maxPhys = Math.max(0, source.count);
+        if (ps !== undefined) {
+          for (let ord = 0; ord < ps.length; ord++) {
+            const s = ps[ord]!;
+            if (s >= maxPhys) maxPhys = s + 1;
+          }
+        }
+        const mapLen = Math.max(4, Math.ceil(maxPhys / 4) * 4);
+        const mapWords = new Uint32Array(mapLen);
+        mapWords.fill(0xffffffff);
+        if (ps !== undefined) {
+          for (let ord = 0; ord < ps.length; ord++) {
+            const s = ps[ord]!;
+            if (s < mapLen) mapWords[s] = ord >>> 0;
+          }
+        } else {
+          for (let ord = 0; ord < source.count && ord < mapLen; ord++) {
+            mapWords[ord] = ord >>> 0;
+          }
+        }
+        this.physToOrdinalCount = mapLen;
+        this.physToOrdinal = this.allocate(
+          "physical-slot to ordinal map",
+          mapWords.byteLength,
+          storage | GPUBufferUsage.COPY_SRC
+        );
+        device.queue.writeBuffer(this.physToOrdinal, 0, mapWords);
+      }
       this.emptyShadowOptics = this.allocate(
         "default shadow optics",
         GI_CWBVH8_SHADOW_OPTICS_BYTES,
-        storage
+        storage | GPUBufferUsage.COPY_SRC
       );
       const defaultOpticsWords = new Uint32Array(12);
       const defaultOpticsF32 = new Float32Array(defaultOpticsWords.buffer);
@@ -493,7 +552,7 @@ export class GiSceneQuery extends GiGpuOwner {
       device.queue.writeBuffer(this.emptyShadowOptics, 0, defaultOpticsWords);
 
       this.leafCount = leafCount;
-      this.top = this.allocate("instance index", leafCount * 64, GPUBufferUsage.STORAGE);
+      this.top = this.allocate("instance index", leafCount * 64, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
       if (leafCount > GI_SCENE_FAST_TOP_LIMIT) {
         const groupCount = Math.ceil(leafCount / 256);
         const keysA = this.allocate("LBVH keys A", leafCount * 4, GPUBufferUsage.STORAGE);
@@ -547,13 +606,21 @@ export class GiSceneQuery extends GiGpuOwner {
         cacheTriangles &&
         outerLeafCount > 0 &&
         outerLeafCount <= device.limits.maxComputeWorkgroupsPerDimension &&
-        Math.max(cacheBytes, origBytes) <= maximumBinding &&
-        this.byteLength + alignedAllocBytes(cacheBytes) + alignedAllocBytes(origBytes) + 16 <= maximumBytes;
+        Math.max(cacheBytes, Math.max(origBytes, normBytes)) <= maximumBinding &&
+        this.byteLength +
+          alignedAllocBytes(cacheBytes) +
+          alignedAllocBytes(origBytes) +
+          alignedAllocBytes(normBytes) +
+          16 <=
+          maximumBytes;
       this.triangleCache = canCache
         ? this.allocate("CWBVH-8 36 B triangles", cacheBytes, GPUBufferUsage.STORAGE)
         : null;
       this.triangleOrig = canCache
-        ? this.allocate("CWBVH-8 tri orig indices", origBytes, GPUBufferUsage.STORAGE)
+        ? this.allocate("CWBVH-8 tri orig indices", origBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC)
+        : null;
+      this.triangleNormals = canCache
+        ? this.allocate("CWBVH-8 tri smooth normals", normBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC)
         : null;
       if (canCache) {
         const cfg = this.allocate("CWBVH-8 triangle build config", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -571,7 +638,8 @@ export class GiSceneQuery extends GiGpuOwner {
             { binding: 6, resource: { buffer: cfg } },
             { binding: 7, resource: { buffer: this.cwbvh8Nodes } },
             { binding: 8, resource: { buffer: this.cwbvh8Leaves } },
-            { binding: 9, resource: { buffer: this.triangleOrig! } }
+            { binding: 9, resource: { buffer: this.triangleOrig! } },
+            { binding: 10, resource: { buffer: this.triangleNormals! } }
           ]
         });
         this.triangleBuild = { group, groups: outerLeafCount };
@@ -598,7 +666,7 @@ export class GiSceneQuery extends GiGpuOwner {
     priority = PipelineCompilationPriority.Background,
     bankCount = 1
   ): Promise<void> {
-    const minStorage = 10 + bankCount;
+    const minStorage = 6 + bankCount;
     if (device.limits.maxStorageBuffersPerShaderStage < minStorage) {
       return Promise.resolve();
     }
@@ -632,7 +700,7 @@ export class GiSceneQuery extends GiGpuOwner {
   ): Promise<GiSceneQuery> {
     const banks = leases[0]?.banks;
     const bankCount = banks?.length ?? 0;
-    const minStorage = 10 + bankCount;
+    const minStorage = accountingOwner === "ShadowAccel" ? 6 + bankCount : 10 + bankCount;
     if (
       bankCount < 1 ||
       bankCount > 4 ||
@@ -693,6 +761,8 @@ export class GiSceneQuery extends GiGpuOwner {
 
   invalidateTopLevel(): void {
     this.topDirty = true;
+    this.coreMetaDirty = true;
+    this.topBuildCommand = null;
   }
 
   private ensureSortBuffers(rayCount: number): boolean {
@@ -823,24 +893,31 @@ export class GiSceneQuery extends GiGpuOwner {
   }
 
   ensureTopLevelBuilt(command: GPUCommandContext): void {
-    if (this.built && !this.topDirty) {
+    this.source.ensureTransformsEncoded?.(command);
+    const needInitial = !this.built && this.buildCommand === null;
+    if (!needInitial && !this.topDirty) {
       return;
     }
     if (this.buildCommand !== null && this.buildCommand !== command) {
       throw new Error("GI query directories have an unsubmitted producer");
     }
-    if (this.buildCommand !== null) {
+    if (this.topBuildCommand !== null && this.topBuildCommand !== command) {
+      throw new Error("GI query top-level index has an unsubmitted producer");
+    }
+    if (!needInitial && this.topBuildCommand === command) {
       return;
     }
-    this.buildCommand = command;
-    const initialBuild = !this.built;
-    if (initialBuild) {
+    if (needInitial) {
+      this.buildCommand = command;
       for (const copy of this.index.copies) {
         command.copyBufferToBuffer(copy.buffer, 0, this.directories, copy.offset, copy.buffer.size);
       }
     }
+    this.topBuildCommand = command;
+    this.topDirty = false;
+    this.coreMetaDirty = true;
     this.encodeTopLevelBuild(command);
-    if (initialBuild) {
+    if (needInitial) {
       const pass = beginNativeComputePass(command, 357, { label: "GI Merged-CWBVH-8 refit & quantize" });
       pass.setPipeline(this.basePipelines.refitCwbvh8);
       pass.setBindGroup(0, this.refitResources);
@@ -856,15 +933,33 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     command.observeSubmission({
       submitted: () => {
-        this.buildCommand = null;
-        this.built = true;
-        this.topDirty = false;
+        if (needInitial) {
+          this.buildCommand = null;
+          this.built = true;
+        }
+        if (this.topBuildCommand === command) {
+          this.topBuildCommand = null;
+        }
       },
       aborted: () => {
-        this.buildCommand = null;
+        if (needInitial) {
+          this.buildCommand = null;
+        }
+        if (this.topBuildCommand === command) {
+          this.topBuildCommand = null;
+        }
+        this.topDirty = true;
+        this.coreMetaDirty = true;
       },
       failed: () => {
-        this.buildCommand = null;
+        if (needInitial) {
+          this.buildCommand = null;
+        }
+        if (this.topBuildCommand === command) {
+          this.topBuildCommand = null;
+        }
+        this.topDirty = true;
+        this.coreMetaDirty = true;
       }
     });
   }
@@ -988,6 +1083,9 @@ export class GiSceneQuery extends GiGpuOwner {
         ? this.basePipelines.traceCachedSorted
         : this.basePipelines.traceCached
       : this.bankPipelines.traceUncached;
+    if (tracePipeline === null || this.bankPipelines.resolveAttributes === null) {
+      throw new Error("Full GI trace/resolve pipelines require maxStorageBuffersPerShaderStage >= 10 + bankCount");
+    }
     const traceEntries: GPUBindGroupEntry[] = [
       ...(useCache ? [] : bankEntries),
       { binding: 4, resource: { buffer: this.directories } },
@@ -1067,7 +1165,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
   /** Returns whether the compact 36 B/tri CWBVH-8 triangle cache is ready for inline shadow rays. */
   get shadowInlineReady(): boolean {
-    return this.triangleCache !== null && this.triangleOrig !== null;
+    return this.triangleCache !== null && this.triangleOrig !== null && this.triangleNormals !== null;
   }
 
   /** Exposes resident V5 geometry banks, cluster directories, transforms, and source instances for post-hit attribute decode. */
@@ -1145,6 +1243,217 @@ export class GiSceneQuery extends GiGpuOwner {
         { binding: 10, resource: { buffer: this.triangleOrig } }
       ]
     });
+  }
+
+  /**
+   * WebGPU Core (`maxStorageBuffersPerShaderStage <= 8`) 5-binding `@group(1)` inline CWBVH-8 bind group
+   * (`4` read-only storage buffers + `1` uniform config), including smooth barycentric vertex normals.
+   */
+  encodeInlineCore8ShadowGroup(
+    command: GPUCommandContext,
+    layout: GPUBindGroupLayout,
+    override?: { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer; readonly smoothNormals?: boolean }
+  ): GPUBindGroup | null {
+    if (this.triangleCache === null || this.triangleOrig === null || this.triangleNormals === null) {
+      return null;
+    }
+    this.observe(command);
+    const needsRebuild =
+      !this.built ||
+      this.topDirty ||
+      (this.buildCommand === command && this.lastCoreSyncedCommand !== command);
+    this.ensureTopLevelBuilt(command);
+    const rebuiltNow = this.buildCommand === command && this.lastCoreSyncedCommand !== command;
+
+    const opticsBuf = override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
+    const ommBuf = override?.ommWords ?? this.shadowOmmWords ?? this.empty;
+    const smoothNormals = override?.smoothNormals !== false;
+
+    const topBytes = this.top.size;
+    const instCwbvhBytes = this.instanceCwbvh.size;
+    const instancesBytes = this.source.sourceSnapshot.size;
+    const transformsBytes = this.source.records.size;
+    const opticsBytes = opticsBuf.size;
+    const ommBytes = ommBuf.size;
+    const origBytes = this.triangleOrig.size;
+    const normBytes = this.triangleNormals.size;
+    const physBytes = this.physToOrdinal.size;
+
+    const offTop = 0;
+    const offInstCwbvh = offTop + (topBytes >>> 2);
+    const offInstances = offInstCwbvh + (instCwbvhBytes >>> 2);
+    const offTransforms = offInstances + (instancesBytes >>> 2);
+    const offOptics = offTransforms + (transformsBytes >>> 2);
+    const offOmm = offOptics + (opticsBytes >>> 2);
+    const offOrig = offOmm + (ommBytes >>> 2);
+    const offNorm = offOrig + (origBytes >>> 2);
+    const offPhysMap = offNorm + (normBytes >>> 2);
+    const totalBytes = Math.max(64, (offPhysMap + (physBytes >>> 2)) * 4);
+    if (totalBytes > this.device.limits.maxStorageBufferBindingSize) {
+      return null;
+    }
+
+    let reallocated = false;
+    if (this.coreMetaArena === null || this.coreMetaArenaBytes < totalBytes) {
+      const allocBytes = Math.ceil(totalBytes / 4096) * 4096;
+      const arena = this.device.createBuffer({
+        label: `${this.owner}/Core8 merged CWBVH meta arena`,
+        size: allocBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      const handle = this.accounting?.created(
+        {
+          kind: "buffer",
+          owner: this.owner,
+          category: "resident",
+          bytes: allocBytes,
+          label: arena.label
+        },
+        arena
+      );
+      this.releases.push(() => {
+        arena.destroy();
+        if (handle !== undefined) this.accounting?.destroyed(handle);
+      });
+      this.coreMetaArena = arena;
+      this.coreMetaArenaBytes = allocBytes;
+      reallocated = true;
+    }
+    if (this.coreMetaConfig === null) {
+      const cfg = this.device.createBuffer({
+        label: `${this.owner}/Core8 merged CWBVH meta config`,
+        size: 80,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      const handle = this.accounting?.created(
+        {
+          kind: "buffer",
+          owner: this.owner,
+          category: "resident",
+          bytes: 80,
+          label: cfg.label
+        },
+        cfg
+      );
+      this.releases.push(() => {
+        cfg.destroy();
+        if (handle !== undefined) this.accounting?.destroyed(handle);
+      });
+      this.coreMetaConfig = cfg;
+      reallocated = true;
+    }
+
+    const dirty =
+      reallocated ||
+      needsRebuild ||
+      rebuiltNow ||
+      this.coreMetaDirty ||
+      this.lastCoreOptics !== opticsBuf ||
+      this.lastCoreOmm !== ommBuf ||
+      this.lastCoreSmooth !== smoothNormals;
+
+    if (dirty) {
+      const arena = this.coreMetaArena;
+      command.copyBufferToBuffer(this.top, 0, arena, offTop * 4, topBytes);
+      command.copyBufferToBuffer(this.instanceCwbvh, 0, arena, offInstCwbvh * 4, instCwbvhBytes);
+      command.copyBufferToBuffer(this.source.sourceSnapshot, 0, arena, offInstances * 4, instancesBytes);
+      command.copyBufferToBuffer(this.source.records, 0, arena, offTransforms * 4, transformsBytes);
+      command.copyBufferToBuffer(opticsBuf, 0, arena, offOptics * 4, opticsBytes);
+      command.copyBufferToBuffer(ommBuf, 0, arena, offOmm * 4, ommBytes);
+      command.copyBufferToBuffer(this.triangleOrig, 0, arena, offOrig * 4, origBytes);
+      command.copyBufferToBuffer(this.triangleNormals, 0, arena, offNorm * 4, normBytes);
+      command.copyBufferToBuffer(this.physToOrdinal, 0, arena, offPhysMap * 4, physBytes);
+
+      const cfgWords = new Uint32Array([
+        this.source.count >>> 0,
+        256,
+        768,
+        this.leafCount >>> 0,
+        offTop >>> 0,
+        offInstCwbvh >>> 0,
+        offInstances >>> 0,
+        offTransforms >>> 0,
+        offOptics >>> 0,
+        offOmm >>> 0,
+        offOrig >>> 0,
+        offNorm >>> 0,
+        Math.floor(instCwbvhBytes / 16) >>> 0,
+        Math.floor(opticsBytes / 48) >>> 0,
+        Math.floor(ommBytes / 4) >>> 0,
+        smoothNormals ? (this.index.primitives >>> 0) : 0,
+        offPhysMap >>> 0,
+        this.physToOrdinalCount >>> 0,
+        0,
+        0
+      ]);
+      this.device.queue.writeBuffer(this.coreMetaConfig, 0, cfgWords);
+      this.coreMetaDirty = false;
+      this.lastCoreOptics = opticsBuf;
+      this.lastCoreOmm = ommBuf;
+      this.lastCoreSmooth = smoothNormals;
+      this.lastCoreSyncedCommand = command;
+      this.coreBindGroups = new WeakMap();
+    }
+
+    let cached = this.coreBindGroups.get(layout);
+    if (cached === undefined) {
+      cached = this.device.createBindGroup({
+        label: "GI Merged-CWBVH-8 Core8 inline shadow group",
+        layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.cwbvh8Nodes } },
+          { binding: 1, resource: { buffer: this.cwbvh8Leaves } },
+          { binding: 2, resource: { buffer: this.triangleCache } },
+          { binding: 3, resource: { buffer: this.coreMetaArena } },
+          { binding: 4, resource: { buffer: this.coreMetaConfig } }
+        ]
+      });
+      this.coreBindGroups.set(layout, cached);
+    }
+    return cached;
+  }
+
+  private coreShadeBindGroups = new WeakMap<GPUBindGroupLayout, GPUBindGroup>();
+
+  /**
+   * 3-binding (`triangleCache`, `coreMetaArena`, `coreMetaConfig` — only 2 storage buffers!) `@group(1)`
+   * post-trace geometry/attribute decode bind group for zero-BVH shading stages.
+   */
+  encodeInlineCore8ShadeGroup(
+    command: GPUCommandContext,
+    layout: GPUBindGroupLayout,
+    dummy4Layout: GPUBindGroupLayout,
+    override?: { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer; readonly smoothNormals?: boolean }
+  ): GPUBindGroup | null {
+    const prevArena = this.coreMetaArena;
+    const prevOptics = this.lastCoreOptics;
+    const prevSmooth = this.lastCoreSmooth;
+    const dirtyBefore = this.coreMetaDirty;
+    if (this.encodeInlineCore8ShadowGroup(command, dummy4Layout, override) === null) {
+      return null;
+    }
+    if (
+      dirtyBefore ||
+      this.coreMetaArena !== prevArena ||
+      this.lastCoreOptics !== prevOptics ||
+      this.lastCoreSmooth !== prevSmooth
+    ) {
+      this.coreShadeBindGroups = new WeakMap();
+    }
+    let cached = this.coreShadeBindGroups.get(layout);
+    if (cached === undefined) {
+      cached = this.device.createBindGroup({
+        label: "GI Merged-CWBVH-8 Core8 post-trace shade group",
+        layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.triangleCache! } },
+          { binding: 1, resource: { buffer: this.coreMetaArena! } },
+          { binding: 2, resource: { buffer: this.coreMetaConfig! } }
+        ]
+      });
+      this.coreShadeBindGroups.set(layout, cached);
+    }
+    return cached;
   }
 
   encodeShadow(

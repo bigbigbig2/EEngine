@@ -1066,7 +1066,8 @@ fn native_visibility_fragment(
     geometric,
     deferred_seed_meta,
     receives_shadow,
-    view.mrt_params.y
+    view.mrt_params.y,
+    select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `var material: StandardMaterial;
@@ -1216,11 +1217,12 @@ fn native_visibility_fragment(
     canopy_atten,
     deferred_seed_meta,
     receives_shadow,
-    view.mrt_params.y
+    view.mrt_params.y,
+    select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
   closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
-      : `let packed = deferred_pack_mrt_fast(
+      : `let packed = deferred_pack_mrt_fast_coat(
     pixel,
     material.diffuse,
     material.specularF0,
@@ -1230,7 +1232,9 @@ fn native_visibility_fragment(
     geometric,
     deferred_seed_meta,
     receives_shadow,
-    view.mrt_params.y
+    view.mrt_params.y,
+    select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u),
+    max(-material.coatFactor, 0.0)
   );
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
   }`

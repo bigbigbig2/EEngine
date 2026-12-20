@@ -50,7 +50,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Diagnostic/authoring flag: force this HasImpostor instance onto the octahedral impostor path at any distance. */
   ForceImpostor: 1 << 22,
   /** Diagnostic/authoring flag: lock this HasImpostor instance to full 3D VG geometry and suppress impostor routing. */
-  DisableImpostorSwitch: 1 << 23
+  DisableImpostorSwitch: 1 << 23,
+  /** Transparent instance that does NOT block local-light VSM shadows (alpha blend, thin sheet, or partial transmission < 0.95). */
+  NonBlockingTransparentShadow: 1 << 24
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -61,6 +63,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.Unlit |
   GPU_INSTANCE_FLAGS.WindAnimated |
   GPU_INSTANCE_FLAGS.NoSurfaceWeather |
+  GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
   GPU_INSTANCE_SHADING_BIN_MASK;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */

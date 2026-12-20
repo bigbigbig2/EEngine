@@ -2085,7 +2085,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   switch settings.source_payload.z {
     case ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u: { native_surface_debug_rgb = select(base, select(material.diffuse / max(1.0 - metallic, 1.0e-4), base, metallic > 0.99), weather_diag_active); }
     case ${NATIVE_SURFACE_DEBUG_MODE.normal}u: { native_surface_debug_rgb = mapped_normal * 0.5 + 0.5; }
-    case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: { native_surface_debug_rgb = vec3f(select(clamp(${scalar("roughness", "1.0")}, 0.0, 1.0), material.roughness, weather_diag_active)); }
+    case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: { let dbg_wc_w = clamp(-material.coatFactor, 0.0, 1.0); let dbg_eff_r = select(material.roughness, mix(material.roughness, material.coatRoughness, dbg_wc_w), dbg_wc_w > 0.0); native_surface_debug_rgb = vec3f(select(clamp(${scalar("roughness", "1.0")}, 0.0, 1.0), dbg_eff_r, weather_diag_active)); }
     default: {}
   }`
       : ""

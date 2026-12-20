@@ -1194,6 +1194,16 @@ export class GiSurfaceCache extends GiGpuOwner {
 
   /** Clamps every occupied cell's indirect sample count to <= 2 (design §3.2 "失效":
    * environment/sky change). */
+  /** Immediately clears accumulated indirect/environment bounce radiance while preserving cell keys,
+   * geometry, materials, and direct sun/local light state (0-frame lightning extinction with 0 KEY_EMPTY sky leak). */
+  invalidateIndirect(command: GPUCommandContext): void {
+    this.observe(command);
+    command.clearBuffer(this.indirect, 0, this.indirect.size);
+    this.notifyDiscreteStep();
+    this.environmentClamps++;
+    this.stationarySteps = 0;
+  }
+
   invalidateEnvironment(command: GPUCommandContext): void {
     if (this.clampPipeline === null) return; // not compiled yet; next environment change retries
     this.observe(command);

@@ -282,7 +282,7 @@ fn get_spot_light_info(
     incident.distance = center_distance;
     incident.radius = light.radius / max(center_distance, max(light.radius, 1.0e-2));
     let angle_cos = dot(incident.direction, -light.direction);
-    let spot_attenuation = light_get_spot_attenuation(light.coneCos, light.penumbraCos, angle_cos);
+    let spot_attenuation = light_get_sphere_spot_attenuation(light.coneCos, light.penumbraCos, angle_cos, incident.radius);
     if (spot_attenuation > 0.0) {
         incident.color = light.color * spot_attenuation;
         incident.color *= light_sphere_distance_attenuation(center_distance, light.radius, light.distance);

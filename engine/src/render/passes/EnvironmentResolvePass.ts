@@ -19,7 +19,7 @@ import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_envi
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native/native_transparency.js";
 
-/** One output writer; existing atmosphere, W2 unified three-segment fog, optional light shafts
+/** One output writer; existing atmosphere, W2 unified three-segment fog
  * and octahedral kernels compose once into FinalHDR. 8x8 independent pixels, no atomics/barriers. */
 export function environmentResolveWgsl(
   physical: boolean,
@@ -27,7 +27,6 @@ export function environmentResolveWgsl(
   masks = false,
   clouds = false,
   fog = false,
-  lightShafts = false,
   diagnostic = false,
   lightingTerms = false
 ): string {
@@ -211,11 +210,6 @@ ${
 @group(0) @binding(35) var fog_integrated: texture_3d<f32>;
 @group(0) @binding(36) var fog_sky_irradiance: texture_2d<f32>;
 `
-    : ""
-}
-${
-  lightShafts
-    ? `@group(0) @binding(38) var light_shafts_tex: texture_2d<f32>;`
     : ""
 }
 ${
@@ -426,8 +420,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           let v0 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.15));
           let v1 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.48));
           let v2 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.82));
-          // Multi-point segment average + physical multi-scattering floor so distant horizon haze stays luminous.
-          sky_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
+          let raw_sky_cvis = (v0 + v1 + v2) * 0.33333334;
+          sky_fog_cloud_vis = select(raw_sky_cvis, 0.72 + 0.28 * raw_sky_cvis, (fog_params.control_and_counts.x & FOG_FLAG_REVERT_W4_CLOUD_FLOOR_BIT) != 0u);
         }`
             : ""
         }
@@ -511,7 +505,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           let v0 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.15));
           let v1 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.48));
           let v2 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.82));
-          op_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
+          let raw_op_cvis = (v0 + v1 + v2) * 0.33333334;
+          op_fog_cloud_vis = select(raw_op_cvis, 0.72 + 0.28 * raw_op_cvis, (fog_params.control_and_counts.x & FOG_FLAG_REVERT_W4_CLOUD_FLOOR_BIT) != 0u);
         }`
             : ""
         }
@@ -616,47 +611,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }`
         : ""
     }
-  }`
-      : ""
-  }
-  ${
-    lightShafts
-      ? `{
-    let is_sky_px = z <= 1e-6;
-    var shaft_weight = 1.0;
-    if (!is_sky_px) {
-      let sp = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
-      let s_dist = length(sp.xyz / sp.w - origin);
-      // Screen-space crepuscular rays apply across sky, distant silhouettes, and architectural colonnades
-      // without bleeding halos onto near camera foreground occluders.
-      shaft_weight = smoothstep(2.0, 14.0, s_dist);
-    }
-    // 4-tap sky-mask bilateral upsample from 1/4-res light shafts to prevent silhouette halos.
-    let s_dims = vec2i(textureDimensions(light_shafts_tex));
-    let spos = (vec2f(id.xy) + 0.5) * 0.25 - 0.5;
-    let sbase = vec2i(floor(spos));
-    let sfrac = fract(spos);
-    let target_sky = select(0.0, 1.0, is_sky_px);
-    var s_sum = vec3f(0.0);
-    var s_w = 0.0;
-    for (var tap = 0u; tap < 4u; tap++) {
-      let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
-      let coord = clamp(sbase + off, vec2i(0), s_dims - vec2i(1));
-      let st = textureLoad(light_shafts_tex, coord, 0);
-      let bw = select(1.0 - sfrac.x, sfrac.x, (tap & 1u) != 0u) *
-        select(1.0 - sfrac.y, sfrac.y, (tap >> 1u) != 0u);
-      let bilateral_w = exp(-abs(st.a - target_sky) * 4.5);
-      let w = bw * bilateral_w;
-      s_sum += st.rgb * w;
-      s_w += w;
-    }
-    let fallback_s = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb;
-    let shaft_rgb = select(fallback_s, s_sum / s_w, s_w > 1e-5) * shaft_weight;
-    result += clamp(
-      eengine_linear_rec709_to_rec2020_fp16_safe(shaft_rgb) * exposure,
-      vec3f(0.0),
-      vec3f(65504.0)
-    );
   }`
       : ""
   }
@@ -1016,12 +970,11 @@ export class EnvironmentResolvePass {
     masks: boolean,
     clouds = false,
     fog = false,
-    lightShafts = false,
     diagnostic = false,
     lightingTerms = false
   ): PreparedComputePipeline {
     const useFog = physical && fog;
-    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${lightShafts}/${diagnostic}/${lightingTerms}`;
+    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${diagnostic}/${lightingTerms}`;
     let pipeline = this.pipelines.get(key);
     if (pipeline) {
       return pipeline;
@@ -1064,9 +1017,6 @@ export class EnvironmentResolvePass {
         texture(36, "float", "2d")
       );
     }
-    if (lightShafts) {
-      entries.push(texture(38, "float", "2d"));
-    }
     if (oit) {
       entries.push(
         texture(12, "unfilterable-float"),
@@ -1102,7 +1052,7 @@ export class EnvironmentResolvePass {
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: this.device.createShaderModule({
-          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, lightShafts, diagnostic, lightingTerms)
+          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, diagnostic, lightingTerms)
         }),
         entryPoint: "main"
       }
@@ -1162,19 +1112,18 @@ export class EnvironmentResolvePass {
     masks: boolean;
     clouds: boolean;
     fog?: boolean;
-    lightShafts?: boolean;
     diagnostic?: boolean;
   }): Promise<void> {
     if (profile) {
-      const { physical, oit, masks, clouds, fog = false, lightShafts = false, diagnostic = false } = profile;
+      const { physical, oit, masks, clouds, fog = false, diagnostic = false } = profile;
       const jobs: Promise<unknown>[] = [
-        this.pipeline(physical, oit, masks, clouds, fog, lightShafts, false).prepare()
+        this.pipeline(physical, oit, masks, clouds, fog, false).prepare()
       ];
-      if (!oit && !masks && !clouds && !fog && !lightShafts) {
+      if (!oit && !masks && !clouds && !fog) {
         jobs.push(this.skyOnlyPipeline(physical).prepare());
       }
       if (diagnostic && clouds) {
-        jobs.push(this.pipeline(physical, oit, masks, clouds, fog, lightShafts, true).prepare());
+        jobs.push(this.pipeline(physical, oit, masks, clouds, fog, true).prepare());
       }
       await Promise.all(jobs);
       return;
@@ -1186,7 +1135,7 @@ export class EnvironmentResolvePass {
     for (const physical of [false, true]) {
       for (const oit of [false, true]) {
         for (const masks of [false, true]) {
-          jobs.push(this.pipeline(physical, oit, masks, false, false, false, false).prepare());
+          jobs.push(this.pipeline(physical, oit, masks, false, false, false).prepare());
         }
       }
     }
@@ -1210,7 +1159,6 @@ export class EnvironmentResolvePass {
         integrated: ResourceId;
         skyIrradiance: ResourceId;
       };
-      lightShafts?: ResourceId;
       clouds?: {
         luminance: ResourceId;
         transmission: ResourceId;
@@ -1228,14 +1176,12 @@ export class EnvironmentResolvePass {
   ): ResourceId {
     const physical = input.environment !== undefined;
     const hasFog = physical && input.fog !== undefined;
-    const hasLightShafts = input.lightShafts !== undefined;
     if (
       input.skyOnlyInPlace === true &&
       !input.oit &&
       !input.temporal &&
       !input.clouds &&
-      !hasFog &&
-      !hasLightShafts
+      !hasFog
     ) {
       const skyPipe = this.skyOnlyPipeline(physical);
       const node = graph.add("Environment/Sky-Only Early-Z", input, (data, resources, context) => {
@@ -1316,11 +1262,10 @@ export class EnvironmentResolvePass {
       !!input.oit,
       !!input.temporal,
       !!input.clouds,
-      hasFog,
-      hasLightShafts
+      hasFog
     );
     const diagnosticPipeline = input.clouds
-      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, hasFog, hasLightShafts, true)
+      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, hasFog, true)
       : null;
     const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
@@ -1363,9 +1308,6 @@ export class EnvironmentResolvePass {
           { binding: 36, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
         );
       }
-      if (hasLightShafts && data.lightShafts !== undefined) {
-        entries.push({ binding: 38, resource: resolveTextureView(resources.get(data.lightShafts)) });
-      }
       if (data.clouds) {
         entries.push(
           ...cloudEntries(data.clouds.selection, 21, true),
@@ -1406,7 +1348,6 @@ export class EnvironmentResolvePass {
           !!data.temporal,
           !!data.clouds,
           hasFog,
-          hasLightShafts,
           false,
           true
         );
@@ -1461,7 +1402,6 @@ export class EnvironmentResolvePass {
       input.fog?.parameters,
       input.fog?.integrated,
       input.fog?.skyIrradiance,
-      input.lightShafts,
       input.clouds?.parameters,
       input.clouds?.luminance,
       input.clouds?.transmission,

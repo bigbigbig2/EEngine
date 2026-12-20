@@ -41,6 +41,15 @@ export const PRECIPITATION_OCCLUSION_PACKED_WORDS =
   (PRECIPITATION_OCCLUSION_SIZE * PRECIPITATION_OCCLUSION_SIZE) / 2;
 export const PRECIPITATION_OCCLUSION_PACKED_BYTES =
   PRECIPITATION_OCCLUSION_PACKED_WORDS * 4;
+/** M5 persistent camera-following 512x512 WorldWeatherClipmap appended at [131072..393215] (+0 extra bindings). */
+export const WORLD_WEATHER_CLIPMAP_WORDS =
+  PRECIPITATION_OCCLUSION_SIZE * PRECIPITATION_OCCLUSION_SIZE;
+export const WORLD_WEATHER_CLIPMAP_BYTES = WORLD_WEATHER_CLIPMAP_WORDS * 4;
+export const PRECIPITATION_WEATHER_PACKED_TOTAL_WORDS =
+  PRECIPITATION_OCCLUSION_PACKED_WORDS + WORLD_WEATHER_CLIPMAP_WORDS;
+export const PRECIPITATION_WEATHER_PACKED_TOTAL_BYTES =
+  PRECIPITATION_WEATHER_PACKED_TOTAL_WORDS * 4;
+export const WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES = 64;
 export const PRECIPITATION_OCCLUSION_HORIZONTAL_SPAN_M = 80.0;
 export const PRECIPITATION_OCCLUSION_VERTICAL_SPAN_M = 180.0;
 export const PRECIPITATION_OCCLUSION_BELOW_CAM_M = 60.0;
@@ -104,6 +113,7 @@ export interface SurfaceWeatherUniformInput {
   readonly verticalSpanM?: number;
   readonly timeSeconds: number;
   readonly occlusionEnabled: boolean;
+  readonly clipmapCoatEnabled?: boolean;
   readonly snowSlopeThreshold?: number;
   readonly puddleScale?: number;
   readonly rippleIntensity?: number;
@@ -138,7 +148,7 @@ export function packSurfaceWeatherUniform(
 
   target[8] = verticalSpan;
   target[9] = Number.isFinite(input.timeSeconds) ? input.timeSeconds : 0.0;
-  target[10] = input.occlusionEnabled ? 1.0 : 0.0;
+  target[10] = input.occlusionEnabled ? (input.clipmapCoatEnabled ? 2.0 : 1.0) : (input.clipmapCoatEnabled ? 1.75 : 0.0);
   target[11] = input.snowSlopeThreshold ?? 0.62;
 
   target[12] = input.puddleScale ?? 1.0 / 7.5;
@@ -345,6 +355,167 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let q0 = u32(round(z0 * 65535.0));
   let q1 = u32(round(z1 * 65535.0));
   occ_packed[id.y * half_w + id.x] = q0 | (q1 << 16u);
+}
+`;
+
+/**
+ * M5 Scope 350 (`WorldWeatherClipmap/update`): Persistent camera-following 512x512 world-space weather state map.
+ * Reprojects previous spatial wetness, basin puddle depth, drifted snow thickness, and roof-eave drip boundary
+ * across camera motion, integrates shallow-water 4-neighbor basin pooling/drainage, and publishes packed RGBA8
+ * directly into `occ_packed[131072 .. 393215]` (+0 extra binding slots on NativeSurface & GiSurfaceCache).
+ */
+export const WORLD_WEATHER_CLIPMAP_UPDATE_WGSL = /* wgsl */ `
+struct WorldWeatherClipmapUniform {
+  // xy: currAnchorXZ_m, z: invHorizontalSpan (1 / 80m), w: dtSeconds
+  curr_anchor_span_dt: vec4f,
+  // xy: prevAnchorXZ_m, z: hasPrevHistory (0 or 1), w: snapToTarget (0 or 1)
+  prev_anchor_flags: vec4f,
+  // x: targetWetness, y: targetPuddleLevel, z: targetSnow, w: rainIntensity
+  targets: vec4f,
+  // x: puddleScale, y: anchorTopY_m, z: verticalSpanM, w: occlusionEnabled (0 or 1)
+  tuning: vec4f,
+};
+
+@group(0) @binding(0) var<uniform> clip_u: WorldWeatherClipmapUniform;
+@group(0) @binding(1) var occ_depth: texture_depth_2d;
+@group(0) @binding(2) var<storage, read> prev_clipmap: array<u32>;
+@group(0) @binding(3) var<storage, read_write> next_clipmap: array<u32>;
+@group(0) @binding(4) var<storage, read_write> occ_packed: array<u32>;
+
+fn wwc_hash21(p_in: vec2f) -> f32 {
+  var p = fract(p_in * vec2f(127.1, 311.7));
+  p = p + vec2f(dot(p, p + vec2f(34.23, 19.17)));
+  return fract(p.x * p.y);
+}
+
+fn wwc_noise2(p: vec2f) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = wwc_hash21(i);
+  let b = wwc_hash21(i + vec2f(1.0, 0.0));
+  let c = wwc_hash21(i + vec2f(0.0, 1.0));
+  let d = wwc_hash21(i + vec2f(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn wwc_read_prev(coord: vec2i) -> vec4f {
+  let c = clamp(coord, vec2i(0), vec2i(${PRECIPITATION_OCCLUSION_SIZE - 1}));
+  return unpack4x8unorm(prev_clipmap[u32(c.y) * ${PRECIPITATION_OCCLUSION_SIZE}u + u32(c.x)]);
+}
+
+fn wwc_sample_prev_bilinear(uv: vec2f) -> vec4f {
+  let fc = uv * ${PRECIPITATION_OCCLUSION_SIZE}.0 - vec2f(0.5);
+  let p0 = vec2i(floor(fc));
+  let f = clamp(fc - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  let s00 = wwc_read_prev(p0);
+  let s10 = wwc_read_prev(p0 + vec2i(1, 0));
+  let s01 = wwc_read_prev(p0 + vec2i(0, 1));
+  let s11 = wwc_read_prev(p0 + vec2i(1, 1));
+  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+fn wwc_top_height(coord: vec2i) -> f32 {
+  let c = clamp(coord, vec2i(0), vec2i(${PRECIPITATION_OCCLUSION_SIZE - 1}));
+  let z = textureLoad(occ_depth, c, 0);
+  if (z <= 1.0e-5) {
+    return -1.0e4;
+  }
+  return clip_u.tuning.y - (1.0 - z) * clip_u.tuning.z;
+}
+
+fn wwc_equilibrium(world_xz: vec2f, eave_drip: f32) -> vec4f {
+  let puddle_scale = max(clip_u.tuning.x, 0.01);
+  let p_base = world_xz * puddle_scale;
+  let p_rot2 = vec2f(p_base.x * 0.50 - p_base.y * 0.866, p_base.x * 0.866 + p_base.y * 0.50);
+  let n2 = wwc_noise2(p_rot2 * 2.35 + vec2f(17.3, -9.1));
+  let p_rot1 = vec2f(p_base.x * 0.9205 - p_base.y * 0.3907, p_base.x * 0.3907 + p_base.y * 0.9205);
+  let n1 = wwc_noise2(p_rot1 + vec2f(n2 - 0.5, 0.5 - n2) * 0.55);
+  let basin = clamp(n1 * 0.68 + n2 * 0.32, 0.0, 1.0);
+
+  let target_wet = clip_u.targets.x;
+  let target_pud = clip_u.targets.y;
+  let target_snow = clip_u.targets.z;
+
+  // Spatially heterogeneous porous saturation + eave drip-line concentration right outside roof overhangs
+  let wet_eq = clamp(target_wet * (0.86 + 0.24 * basin + 0.18 * eave_drip), 0.0, 1.0);
+  let pud_thresh = 1.0 - target_pud * 0.86;
+  let pud_active = smoothstep(0.01, 0.14, target_pud);
+  let pud_eq = clamp(
+    smoothstep(pud_thresh - 0.12, pud_thresh + 0.08, basin + eave_drip * 0.08) * pud_active,
+    0.0,
+    1.0
+  );
+
+  let wind_axis = vec2f(0.84, 0.54);
+  let wind_perp = vec2f(-0.54, 0.84);
+  let s_uv = vec2f(dot(world_xz, wind_axis) * 0.24, dot(world_xz, wind_perp) * 0.54);
+  let sn = wwc_noise2(s_uv + vec2f(3.1, -7.4)) * 0.6 + n2 * 0.4;
+  let snow_eq = clamp(target_snow * (0.84 + 0.32 * sn), 0.0, 1.0);
+  return vec4f(wet_eq, pud_eq, snow_eq, eave_drip);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = ${PRECIPITATION_OCCLUSION_SIZE}u;
+  if (id.x >= size || id.y >= size) {
+    return;
+  }
+  let inv_span = clip_u.curr_anchor_span_dt.z;
+  let span_m = 1.0 / max(inv_span, 1.0e-5);
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / f32(size);
+  let world_xz = clip_u.curr_anchor_span_dt.xy + (uv - vec2f(0.5)) * span_m;
+
+  // Detect roof overhang eave drip lines directly from top-down blocker height discontinuities (> 1.2 m jump)
+  var eave_drip = 0.0;
+  if (clip_u.tuning.w > 0.5) {
+    let p = vec2i(id.xy);
+    let hc = wwc_top_height(p);
+    let hn = max(
+      max(wwc_top_height(p + vec2i(2, 0)), wwc_top_height(p - vec2i(2, 0))),
+      max(wwc_top_height(p + vec2i(0, 2)), wwc_top_height(p - vec2i(0, 2)))
+    );
+    if (hc > -1.0e3 && hn - hc > 1.2) {
+      eave_drip = clamp((hn - hc - 1.2) * 0.35, 0.0, 1.0);
+    }
+  }
+
+  let eq = wwc_equilibrium(world_xz, eave_drip);
+  let prev_uv = (world_xz - clip_u.prev_anchor_flags.xy) * inv_span + vec2f(0.5);
+  let in_prev =
+    clip_u.prev_anchor_flags.z > 0.5 &&
+    clip_u.prev_anchor_flags.w < 0.5 &&
+    all(prev_uv >= vec2f(0.002)) &&
+    all(prev_uv <= vec2f(0.998));
+
+  var state = eq;
+  if (in_prev) {
+    let prev_c = wwc_sample_prev_bilinear(prev_uv);
+    let texel_uv = 1.0 / f32(size);
+    let n_pud =
+      0.25 * (
+        wwc_sample_prev_bilinear(prev_uv + vec2f(texel_uv, 0.0)).y +
+        wwc_sample_prev_bilinear(prev_uv - vec2f(texel_uv, 0.0)).y +
+        wwc_sample_prev_bilinear(prev_uv + vec2f(0.0, texel_uv)).y +
+        wwc_sample_prev_bilinear(prev_uv - vec2f(0.0, texel_uv)).y
+      );
+    let dt = clamp(clip_u.curr_anchor_span_dt.w, 0.0, 0.25);
+    let alpha_wet = clamp(dt * (0.45 + clip_u.targets.w * 1.15) + 0.02, 0.02, 1.0);
+    let alpha_pud = clamp(dt * (0.35 + clip_u.targets.w * 0.95) + 0.02, 0.02, 1.0);
+    let alpha_snow = clamp(dt * 0.30 + 0.02, 0.02, 1.0);
+    let leveled_prev_pud = mix(prev_c.y, n_pud, 0.18);
+    state = vec4f(
+      mix(prev_c.x, eq.x, alpha_wet),
+      mix(leveled_prev_pud, eq.y, alpha_pud),
+      mix(prev_c.z, eq.z, alpha_snow),
+      eave_drip
+    );
+  }
+
+  let packed = pack4x8unorm(clamp(state, vec4f(0.0), vec4f(1.0)));
+  let linear_idx = id.y * size + id.x;
+  next_clipmap[linear_idx] = packed;
+  occ_packed[${PRECIPITATION_OCCLUSION_PACKED_WORDS}u + linear_idx] = packed;
 }
 `;
 

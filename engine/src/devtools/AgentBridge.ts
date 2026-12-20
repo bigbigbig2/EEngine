@@ -2832,6 +2832,9 @@ export class EngineAgentBridge {
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
       clouds: this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false,
+      fog: this.scene
+        ? this.scene.volumetrics.heightFog.enabled || this.scene.volumetrics.volumes.length > 0
+        : false,
       precipitation: this.scene
         ? this.scene.weather.enabled && this.scene.weather.snapshot().controls.precipitationEnabled
         : false,
@@ -2875,6 +2878,18 @@ export class EngineAgentBridge {
       this.scene.physical_environment.weather.configure({ enabled: args.clouds });
       if (this.scene.weather.enabled) {
         this.scene.weather.configure({ cloudsEnabled: args.clouds });
+      }
+    }
+    if (typeof args.fog === "boolean" && this.scene) {
+      this.scene.volumetrics.configureHeight({
+        enabled: args.fog,
+        froxelEnabled: args.fog
+      });
+      if (this.scene.weather.enabled) {
+        this.scene.weather.configure({
+          fogEnabled: args.fog,
+          froxelEnabled: args.fog
+        });
       }
     }
     if (typeof args.precipitation === "boolean" && this.scene) {
@@ -2946,6 +2961,10 @@ export class EngineAgentBridge {
       before.shadows !== renderer.shadowVisibilityEnabled ||
       before.bloom !== renderer.bloom_enabled ||
       before.clouds !== (this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false) ||
+      before.fog !==
+        (this.scene
+          ? this.scene.volumetrics.heightFog.enabled || this.scene.volumetrics.volumes.length > 0
+          : false) ||
       before.precipitation !==
         (this.scene ? this.scene.weather.enabled && this.scene.weather.snapshot().controls.precipitationEnabled : false) ||
       before.weather !== (this.scene ? this.scene.weather.enabled : false) ||
@@ -2968,6 +2987,9 @@ export class EngineAgentBridge {
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
       clouds: this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false,
+      fog: this.scene
+        ? this.scene.volumetrics.heightFog.enabled || this.scene.volumetrics.volumes.length > 0
+        : false,
       precipitation: this.scene
         ? this.scene.weather.enabled && this.scene.weather.snapshot().controls.precipitationEnabled
         : false,

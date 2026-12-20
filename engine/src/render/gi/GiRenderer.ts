@@ -167,7 +167,12 @@ export class GiRenderer {
     readonly luminance: number;
     readonly lightEpoch: number;
     readonly environmentEpoch: number;
+    readonly physical: boolean;
   } | null = null;
+  private prevSunDirection: readonly [number, number, number] | null = null;
+  private prevSunLuminance: number | null = null;
+  private smoothSunTickFrame = -1;
+  private fastSunTickFrame = -1;
   private responseUntil = -1;
   private probeResponseUntil = -1;
   private probeStepStage1Frame = -1;
@@ -305,20 +310,54 @@ export class GiRenderer {
       this.responseFrame = input.frameIndex;
       const [r, g, b] = input.sunIrradiance;
       const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const isPhysical = input.physical !== null;
+      const d = input.sunDirection;
+      let sunMovedThisFrame = false;
+      let fastSunStepThisFrame = false;
+      if (this.prevSunDirection !== null) {
+        const p = this.prevSunDirection;
+        const stepCos = Math.min(1, Math.max(-1, d[0] * p[0] + d[1] * p[1] + d[2] * p[2]));
+        const stepDeg = (Math.acos(stepCos) * 180) / Math.PI;
+        const prevLum = this.prevSunLuminance ?? luminance;
+        const stepLumRel = Math.abs(luminance - prevLum) / Math.max(luminance, prevLum, 1e-6);
+        sunMovedThisFrame =
+          d[0] !== p[0] || d[1] !== p[1] || d[2] !== p[2] || Math.abs(luminance - prevLum) > 1e-6;
+        fastSunStepThisFrame = stepDeg > 1.5 || stepLumRel > 0.05;
+      }
+      this.prevSunDirection = [d[0], d[1], d[2]];
+      this.prevSunLuminance = luminance;
       const reference = this.lightingReference;
       let event = false;
       if (reference !== null) {
-        const d = input.sunDirection, e = reference.direction;
+        const e = reference.direction;
         const cosine = Math.min(1, Math.max(-1, d[0] * e[0] + d[1] * e[1] + d[2] * e[2]));
-        // Card F: smooth local-light motion (alcoveLightOrbit) is handled via selective dirtyBoxes in encode()
-        // so it never resets global stationarySteps; only sun, environment, or discrete light steps trigger global response.
-        event = (Math.acos(cosine) * 180) / Math.PI > LIGHTING_EVENT_DEGREES ||
-          Math.abs(luminance - reference.luminance) > LIGHTING_EVENT_LUMINANCE * Math.max(luminance, reference.luminance) ||
-          input.environmentEpoch !== reference.environmentEpoch;
+        const sunAngleJump = (Math.acos(cosine) * 180) / Math.PI > LIGHTING_EVENT_DEGREES;
+        const sunLumJump =
+          Math.abs(luminance - reference.luminance) >
+          LIGHTING_EVENT_LUMINANCE * Math.max(luminance, reference.luminance);
+        const envEpochChanged = input.environmentEpoch !== reference.environmentEpoch;
+        // Smooth physical time-of-day sun ticks (<= 5 deg & <= 20% luminance) increment queryGeneration every frame;
+        // avoid Stage-1 PrevLitHistory kills, and only engage Stage-2 probeResponseUntil on rapid sun sweeps
+        // (> 0.4 deg/frame or > 2% luminance/frame) so slow astronomical motion keeps converged pixel history.
+        const discreteEnvChange =
+          envEpochChanged && (!isPhysical || !sunMovedThisFrame || input.resetHistory);
+        event = sunAngleJump || sunLumJump || discreteEnvChange || isPhysical !== reference.physical;
+        if (!event && isPhysical && sunMovedThisFrame) {
+          this.smoothSunTickFrame = input.frameIndex;
+          this.fastSunTickFrame = fastSunStepThisFrame ? input.frameIndex : -1;
+          if (envEpochChanged) {
+            this.lightingReference = { ...reference, environmentEpoch: input.environmentEpoch };
+          }
+        }
       }
       if (reference === null || event) {
-        this.lightingReference = { direction: [...input.sunDirection] as [number, number, number], luminance,
-          lightEpoch: input.lightEpoch, environmentEpoch: input.environmentEpoch };
+        this.lightingReference = {
+          direction: [d[0], d[1], d[2]],
+          luminance,
+          lightEpoch: input.lightEpoch,
+          environmentEpoch: input.environmentEpoch,
+          physical: isPhysical
+        };
       }
       if (event) this.responseUntil = input.frameIndex + LIGHTING_RESPONSE_FRAMES;
     }
@@ -741,6 +780,12 @@ export class GiRenderer {
           hadStep: false,
           dirtyBoxes: [],
         };
+        const smoothPhysicalSunOnly =
+          this.smoothSunTickFrame === input.frameIndex &&
+          frame.lightingResponse !== 1 &&
+          !input.resetHistory &&
+          !events.clear;
+        const fastSmoothSunSweep = smoothPhysicalSunOnly && this.fastSunTickFrame === input.frameIndex;
         if (lightSync.fullReset && lightSync.hadStep) {
           this.responseUntil = Math.max(this.responseUntil, input.frameIndex + LIGHTING_RESPONSE_FRAMES);
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 12);
@@ -751,13 +796,15 @@ export class GiRenderer {
           lightSync.hadStep ||
           g3aStep.dirtyBoxes.length > 0 ||
           g3aStep.needsInPlaceRefresh ||
-          lightSync.changed
+          lightSync.changed ||
+          fastSmoothSunSweep
         ) {
           // Discrete local-light toggle/power step gets a 1-frame stage-1 snap (f0) + 1-frame stage-3
           // fresh-PrevLit oct flush (f1) + 16-frame stage-2 settle (f2..f17).
-          // Continuous dynamic transforms (needsInPlaceRefresh, even after Plane-2 promotion when dirtyBoxes=[])
-          // and smooth local-light orbits (lightSync.changed) use stage-2 settle ONLY so moving meshes/lights
-          // never lock ScreenProbes into 400-frame staticAlpha=0.04 + 50% checkerboard lag while avoiding 1-spp boiling.
+          // Continuous dynamic transforms (needsInPlaceRefresh, even after Plane-2 promotion when dirtyBoxes=[]),
+          // smooth local-light orbits (lightSync.changed), and smooth physical sun progression use stage-2 settle
+          // ONLY so moving meshes/lights/sun never lock ScreenProbes into 400-frame staticAlpha=0.04 while avoiding
+          // Stage-1 PrevLitHistory kills and 1-spp boiling.
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 16);
           if (lightSync.hadStep) {
             this.probeStepStage1Frame = input.frameIndex;
@@ -772,12 +819,13 @@ export class GiRenderer {
           const weatherKeyNow = resources.surfaceWeather?.stateKey ?? 0;
           const weatherChanged = weatherKeyNow !== this.lastWeatherStateKey;
           this.lastWeatherStateKey = weatherKeyNow;
+          const discreteEnvOrSunEvent =
+            !smoothPhysicalSunOnly &&
+            (events.environment || events.sunDirection || events.sunIntensity);
           envSkyChanged =
             events.clear ||
             weatherChanged ||
-            events.environment ||
-            events.sunDirection ||
-            events.sunIntensity;
+            discreteEnvOrSunEvent;
           const hasDynamicInstances =
             this.dynamicClassifier.dynamicCount > 0 ||
             this.dynamicClassifier.recentTransformCount > 0 ||
@@ -792,7 +840,10 @@ export class GiRenderer {
           if (events.clear || weatherChanged || surfaceCache.takeDiagnosticClear()) {
             surfaceCache.invalidateFull(command);
           } else {
-            if (events.environment || events.sunDirection || events.sunIntensity) {
+            if (input.resetHistory) {
+              surfaceCache.invalidateIndirect(command);
+            }
+            if (discreteEnvOrSunEvent || input.resetHistory) {
               surfaceCache.invalidateEnvironment(command);
             }
             if (lightSync.changed && lightSync.fullReset) {
@@ -815,6 +866,7 @@ export class GiRenderer {
             ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
             : 0;
           const worldDynamic =
+            input.resetHistory ||
             events.clear ||
             weatherChanged ||
             events.environment ||
@@ -1173,7 +1225,7 @@ export class GiRenderer {
           const buf = this.graphics.device.createBuffer({
             label: "GiRenderer/SW-OMM N=3 ordinal table",
             size: Math.max(16, packed.byteLength),
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
             mappedAtCreation: true,
           });
           new Uint32Array(buf.getMappedRange()).set(packed);

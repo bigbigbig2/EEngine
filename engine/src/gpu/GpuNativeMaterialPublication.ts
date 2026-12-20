@@ -47,12 +47,14 @@ export interface NativeMaterialPublicationSource {
     readonly ior: number;
     readonly minSlabThicknessM: number;
     readonly transmission?: number;
+    readonly dispersion?: number;
   }>;
   /** Card H2 SW-OMM: optional sparse-indexed N=3 opacity micromap for alpha-masked foliage (`0 B` when absent). */
   readonly opacityMicromap?: SparseOpacityMicromapN3;
   /** Lightweight linear OpenPBR surface summary for off-screen dynamic CWBVH-8 hits (0 B extra VRAM). */
   readonly surfaceSummary?: Readonly<{
     readonly albedo: readonly [number, number, number];
+    readonly alpha?: number;
     readonly emissive: readonly [number, number, number];
     readonly f0?: readonly [number, number, number];
     readonly roughness?: number;
@@ -816,7 +818,7 @@ export class GpuNativeMaterialPublication {
         this.ommWordsBuffer = device.createBuffer({
           label: "Native/SW-OMM N=3 words (GiSceneQuery)",
           size: Math.max(16, totalOmmWords * 4),
-          usage: GPUBufferUsage.STORAGE,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
           mappedAtCreation: true
         });
         buffers.push(this.ommWordsBuffer);
@@ -842,7 +844,7 @@ export class GpuNativeMaterialPublication {
         this.shadowOpticsBuffer = device.createBuffer({
           label: "Native/shadow optics & SW-OMM meta (GiCwbvh8ShadowOptics)",
           size: opticsBytes,
-          usage: GPUBufferUsage.STORAGE,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
           mappedAtCreation: true
         });
         buffers.push(this.shadowOpticsBuffer);
@@ -897,7 +899,8 @@ export class GpuNativeMaterialPublication {
             optF32[base + 1] = Math.max(0, Number.isFinite(opt.sigmaA[1]) ? opt.sigmaA[1] : 0);
             optF32[base + 2] = Math.max(0, Number.isFinite(opt.sigmaA[2]) ? opt.sigmaA[2] : 0);
             optF32[base + 3] = Math.max(1.0, Number.isFinite(opt.ior) ? opt.ior : 1.5);
-            optF32[base + 4] = Math.max(0.001, Number.isFinite(opt.minSlabThicknessM) ? opt.minSlabThicknessM : 0.01);
+            optF32[base + 4] = Math.max(0.0, Number.isFinite(opt.minSlabThicknessM) ? opt.minSlabThicknessM : 0.0);
+            optF32[base + 6] = Math.min(Math.max(Number.isFinite(opt.dispersion) ? opt.dispersion! : 0, 0), 2.0);
             optF32[base + 7] = Math.min(Math.max(Number.isFinite(opt.transmission) ? opt.transmission! : 0, 0), 1);
           }
           const omm = source.opacityMicromap;
@@ -910,7 +913,7 @@ export class GpuNativeMaterialPublication {
           }
           const surf = source.surfaceSummary;
           if (surf) {
-            optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], 1);
+            optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], surf.alpha ?? 1);
             optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
             const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
             const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));

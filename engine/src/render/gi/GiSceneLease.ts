@@ -103,7 +103,7 @@ export class GiSceneLease {
     private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined,
     private readonly accountingOwner = "GI/query candidate"
   ) {
-    const minStorageBuffers = 12;
+    const minStorageBuffers = accountingOwner === "ShadowAccel" ? 8 : 12;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
     if (maxStorage < minStorageBuffers) {
       throw new Error(
@@ -606,7 +606,9 @@ export class GiSceneLease {
             sourceSnapshot: pending.source.sourceSnapshot,
             count: pending.source.count,
             records: transforms.records,
-            bounds: transforms.bounds
+            bounds: transforms.bounds,
+            physicalSlots: pending.source.physicalSlots,
+            ensureTransformsEncoded: (command) => transforms.encode(command)
           },
           leases,
           pending.queryBytes,

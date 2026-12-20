@@ -646,6 +646,10 @@ export class SunShadowPass {
     return created;
   }
 
+  private canUseInlineCwbvh(): boolean {
+    return (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 13;
+  }
+
   async preparePipelines(
     vsmFilter: VsmFilterMode = "stable-pcf",
     vsmActive = true,
@@ -653,12 +657,17 @@ export class SunShadowPass {
     transmissive = false
   ): Promise<void> {
     const mode: SunShadowClassifyMode = vsmActive && vsmFilter === "point" ? "point" : "smrt";
+    const canCwbvh = this.canUseInlineCwbvh();
     const [dilate, pyrDown] = this.ensureDilateAndPyrPipelines(false, priority);
     const jobs: Promise<void>[] = [
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, true, priority).ready,
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, false, priority).ready,
-      this.ensureCwbvhPipeline(false, true, false, false, priority).ready,
-      this.ensureCwbvhPipeline(false, true, false, true, priority).ready,
+      ...(canCwbvh
+        ? [
+            this.ensureCwbvhPipeline(false, true, false, false, priority).ready,
+            this.ensureCwbvhPipeline(false, true, false, true, priority).ready
+          ]
+        : []),
       this.ensureTemporalPipeline(false, false, priority).ready,
       this.ensureTemporalPipeline(false, true, priority).ready,
       dilate.ready,
@@ -668,8 +677,12 @@ export class SunShadowPass {
     if (transmissive) {
       const [dilateTrans] = this.ensureDilateAndPyrPipelines(true, priority);
       jobs.push(
-        this.ensureCwbvhPipeline(true, true, false, false, priority).ready,
-        this.ensureCwbvhPipeline(true, true, false, true, priority).ready,
+        ...(canCwbvh
+          ? [
+              this.ensureCwbvhPipeline(true, true, false, false, priority).ready,
+              this.ensureCwbvhPipeline(true, true, false, true, priority).ready
+            ]
+          : []),
         this.ensureTemporalPipeline(true, false, priority).ready,
         this.ensureTemporalPipeline(true, true, priority).ready,
         dilateTrans.ready,
@@ -942,7 +955,7 @@ export class SunShadowPass {
         : "smrt";
     const bypassSigma = classifyMode !== "smrt";
     const hasRt2 = inputs.deferredRt2View !== undefined && inputs.deferredRt2View !== null;
-    const shadowQuery = !bypassSigma && inputs.shadowQuery?.shadowInlineReady ? inputs.shadowQuery : null;
+    const shadowQuery = !bypassSigma && this.canUseInlineCwbvh() && inputs.shadowQuery?.shadowInlineReady ? inputs.shadowQuery : null;
 
     const slen = Math.hypot(
       inputs.sunDirectionToLight[0],
@@ -965,7 +978,9 @@ export class SunShadowPass {
     let transmissive = shadowQuery !== null && shadowQuery.hasTransparentShadowCasters;
     let transAabbMin: readonly [number, number, number] | null = null;
     let transAabbMax: readonly [number, number, number] | null = null;
-    if (transmissive && inputs.transparentCasterBounds != null) {
+    if (inputs.transparentCasterBounds === null) {
+      transmissive = false;
+    } else if (transmissive && inputs.transparentCasterBounds !== undefined) {
       const tb = inputs.transparentCasterBounds;
       const pad = Math.max(0.5, 45.0 * inputs.tanSunAngularRadius);
       transAabbMin = [tb.min[0] - pad, tb.min[1] - pad, tb.min[2] - pad];
@@ -1029,59 +1044,16 @@ export class SunShadowPass {
       shadowQuery === null ||
       (inputs.maxVisibleReceiverDistM ?? Infinity) >= SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M;
 
-    const classifyEntry = this.ensureClassifyPipeline(
-      inputs.vsmFilter,
-      inputs.vsmActive,
-      classifyMode,
-      hasRt2,
-      needFarSmrt
-    );
-    const dynamic4Spp = !revertM2fEdge && this.movingInstanceHold > 0;
-    const cwbvhEntry = shadowQuery !== null ? this.ensureCwbvhPipeline(transmissive, hasRt2, hasAlphaOmm, dynamic4Spp) : null;
-    const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(transmissive, hasMovingInstances) : null;
-    const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(transmissive) : [null, null];
-    const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(transmissive, hasRt2) : null;
-
-    if (
-      classifyEntry.pipeline === undefined ||
-      (!bypassSigma &&
-        (temporalEntry?.pipeline === undefined ||
-          dilateEntry?.pipeline === undefined ||
-          pyrDownEntry?.pipeline === undefined ||
-          sigmaEntry?.pipeline === undefined))
-    ) {
-      return false;
-    }
-    const useCwbvh = shadowQuery !== null && cwbvhEntry?.pipeline !== undefined;
-    const useTint = transmissive && useCwbvh;
-
-    this.ensureResources(w, h, useTint);
-
     if (inputs.temporalReset) {
       this.historyValid = false;
     }
-    const currJitter: readonly [number, number] = inputs.temporalJitter ?? [0, 0];
-    const prevJitter: readonly [number, number] = this.historyValid ? this.prevJitter : currJitter;
-    const jitterDeltaPx: readonly [number, number] = [
-      currJitter[0] - prevJitter[0],
-      currJitter[1] - prevJitter[1]
-    ];
-    const prevIdx = this.historyIndex;
-    const currIdx = 1 - prevIdx;
-    const prevHistoryBuf = prevIdx === 0 ? this.historyA! : this.historyB!;
-    const currHistoryBuf = currIdx === 0 ? this.historyA! : this.historyB!;
-    const prevTintBuf = prevIdx === 0 ? this.tintA : this.tintB;
-    const currTintBuf = currIdx === 0 ? this.tintA : this.tintB;
-
-    const hasPrevDepth =
-      inputs.previousDepthTexture !== undefined &&
-      inputs.previousDepthTexture !== null &&
-      inputs.previousDepthTexture !== inputs.contactDepthTexture;
 
     // Physical sun-motion temporal response: when the sun rotates by deltaTheta per frame,
     // a shadow edge at distance d moves by d * deltaTheta; scaling N_eff inversely with
     // (deltaTheta / tanSunAngularRadius) keeps dynamic sweeping sun shadows lag-free while
     // retaining full 8-frame accumulation when the sun is stationary.
+    // Computed BEFORE selecting cwbvhEntry so dynamic4Spp matches SigmaResolve's
+    // `is_dyn_4spp = !revert_m2f_edge && max_neff <= 1.5` contract on both moving instances AND moving sun.
     let dynamicMaxNeff = SUN_SHADOW_V2_MAX_NEFF;
     if (!revertTemporalReproj && this.historyValid && this.prevSunDir !== null) {
       const cosDelta = Math.max(
@@ -1110,6 +1082,52 @@ export class SunShadowPass {
     if (!revertM2fEdge && this.movingInstanceHold > 0) {
       dynamicMaxNeff = 1.0;
     }
+
+    const classifyEntry = this.ensureClassifyPipeline(
+      inputs.vsmFilter,
+      inputs.vsmActive,
+      classifyMode,
+      hasRt2,
+      needFarSmrt
+    );
+    const dynamic4Spp = !revertM2fEdge && (this.movingInstanceHold > 0 || dynamicMaxNeff <= 1.5);
+    const cwbvhEntry = shadowQuery !== null ? this.ensureCwbvhPipeline(transmissive, hasRt2, hasAlphaOmm, dynamic4Spp) : null;
+    const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(transmissive, hasMovingInstances) : null;
+    const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(transmissive) : [null, null];
+    const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(transmissive, hasRt2) : null;
+
+    if (
+      classifyEntry.pipeline === undefined ||
+      (!bypassSigma &&
+        (temporalEntry?.pipeline === undefined ||
+          dilateEntry?.pipeline === undefined ||
+          pyrDownEntry?.pipeline === undefined ||
+          sigmaEntry?.pipeline === undefined))
+    ) {
+      return false;
+    }
+    const useCwbvh = shadowQuery !== null && cwbvhEntry?.pipeline !== undefined;
+    const useTint = transmissive && useCwbvh;
+
+    this.ensureResources(w, h, useTint);
+
+    const currJitter: readonly [number, number] = inputs.temporalJitter ?? [0, 0];
+    const prevJitter: readonly [number, number] = this.historyValid ? this.prevJitter : currJitter;
+    const jitterDeltaPx: readonly [number, number] = [
+      currJitter[0] - prevJitter[0],
+      currJitter[1] - prevJitter[1]
+    ];
+    const prevIdx = this.historyIndex;
+    const currIdx = 1 - prevIdx;
+    const prevHistoryBuf = prevIdx === 0 ? this.historyA! : this.historyB!;
+    const currHistoryBuf = currIdx === 0 ? this.historyA! : this.historyB!;
+    const prevTintBuf = prevIdx === 0 ? this.tintA : this.tintB;
+    const currTintBuf = currIdx === 0 ? this.tintA : this.tintB;
+
+    const hasPrevDepth =
+      inputs.previousDepthTexture !== undefined &&
+      inputs.previousDepthTexture !== null &&
+      inputs.previousDepthTexture !== inputs.contactDepthTexture;
 
     const currVp = inputs.unjitteredViewProjMatrix ?? null;
     let cameraBitIdentical = false;

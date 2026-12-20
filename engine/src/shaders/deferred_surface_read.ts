@@ -131,6 +131,25 @@ fn deferred_decode_roughness(enc: f32) -> f32 {
   let t = clamp(enc, 0.0, 1.0);
   return max(0.002, t * t);
 }
+
+// M5 Zero-Slab Physical Water-Film Clearcoat Codec (IOR = 1.333 -> F0 = 0.02037, 0 B SparseTileClosurePool):
+// On pixels without a SparseTileClosurePool Slab 1 record (!s1.valid), RT2.y bits 6 (EMISSIVE) & 7 (CANOPY)
+// are guaranteed 0. When OPAQUE_DEFERRED_FLAG_COAT (bit 2) is set and !s1.valid, {bit 6, bit 7} carry a 2-bit
+// water-film level q in 0..3 -> vec2f(coat_weight, coat_roughness).
+fn deferred_encode_water_coat_bits(water_coat: f32) -> u32 {
+  if (!(water_coat > 0.02)) {
+    return 0u;
+  }
+  let q = clamp(u32(floor(clamp(water_coat, 0.0, 1.0) * 3.999)), 0u, 3u);
+  return ${OPAQUE_DEFERRED_FLAG_COAT}u | ((q & 1u) << 6u) | (((q >> 1u) & 1u) << 7u);
+}
+
+fn deferred_decode_water_coat(flags: u32) -> vec2f {
+  let q = ((flags >> 6u) & 1u) | (((flags >> 7u) & 1u) << 1u);
+  let w = select(select(0.28, 0.56, q == 1u), select(0.82, 1.00, q == 3u), q >= 2u);
+  let r = select(select(0.140, 0.085, q == 1u), select(0.045, 0.020, q == 3u), q >= 2u);
+  return vec2f(w, r);
+}
 `;
 
 export const DEFERRED_RGB9E5_CODEC_WGSL = /* wgsl */ `
@@ -204,12 +223,16 @@ fn deferred_pack_mrt(
   canopy_atten: f32,
   seed_meta: u32,
   receives_shadow: bool,
-  frame_index: u32
+  frame_index: u32,
+  dither_frame: u32
 ) -> DeferredPackedMrt {
-  let diff_enc = deferred_unorm8_dither_vec3(sqrt(clamp(material.diffuse, vec3f(0.0), vec3f(1.0))), pixel, frame_index);
-  let f0_enc = deferred_unorm8_dither_vec3(sqrt(clamp(material.specularF0, vec3f(0.0), vec3f(1.0))), pixel, frame_index + 17u);
+  let diff_enc = deferred_unorm8_dither_vec3(sqrt(clamp(material.diffuse, vec3f(0.0), vec3f(1.0))), pixel, dither_frame);
+  let f0_enc = deferred_unorm8_dither_vec3(sqrt(clamp(material.specularF0, vec3f(0.0), vec3f(1.0))), pixel, dither_frame + 17u);
+  let raw_coat_factor = material.coatFactor;
+  let zero_slab_water_coat = max(-raw_coat_factor, 0.0);
+  let authored_coat_factor = max(raw_coat_factor, 0.0);
   let has_translucency = material.translucencyWeight > 0.0;
-  let has_coat = material.coatFactor > 0.0;
+  let has_authored_coat = authored_coat_factor > 0.0;
   let has_emissive = any(base_radiance > vec3f(1.0e-6));
   let has_canopy = canopy_atten < 0.999;
   let has_eon = material.diffuseRoughness > 0.002;
@@ -221,6 +244,11 @@ fn deferred_pack_mrt(
     has_thin_film &&
     !has_translucency &&
     (material.thinFilmWeight < 0.995 || abs(material.thinFilmIor - 1.3) > 0.01);
+  let has_slab2 = has_translucency || has_f82 || has_aniso || has_fuzz || has_thin_film_slab2;
+  // Zero-slab water coat NEVER allocates SparseTileClosurePool Slab 1 on fast materials!
+  let has_slab1 = has_emissive || has_authored_coat || has_canopy || has_eon || has_thin_film || has_slab2;
+  let has_coat = has_authored_coat || (has_slab1 && zero_slab_water_coat > 0.02);
+  let zero_slab_coat_bits = select(deferred_encode_water_coat_bits(zero_slab_water_coat), 0u, has_slab1);
   let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
   let geom_oct8 = deferred_pack_oct8(geometry_normal);
   let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
@@ -231,14 +259,12 @@ fn deferred_pack_mrt(
     ((seed_meta & 7u) << 3u) |
     select(0u, ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u, has_emissive) |
     select(0u, ${OPAQUE_DEFERRED_FLAG_CANOPY}u, has_canopy) |
+    zero_slab_coat_bits |
     (geom_oct8 << 8u);
 
   let rt0 = vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0));
   let rt1 = vec4f(f0_enc, deferred_encode_roughness(material.roughness));
   let rt2 = vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags);
-
-  let has_slab2 = has_translucency || has_f82 || has_aniso || has_fuzz || has_thin_film_slab2;
-  let has_slab1 = has_emissive || has_coat || has_canopy || has_eon || has_thin_film || has_slab2;
   var tile_flags = 0u;
   var slab1 = vec4u(0u);
   var slab2 = vec4u(0u);
@@ -264,11 +290,17 @@ fn deferred_pack_mrt(
 
     let w0 = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
     // OpenPBR 1.1 Slab 1: w1 = (coat_weight, coat_rough_enc, coat_darkening, coat_eta_norm=(ior-1)/1.5)
-    let coat_ior_clamped = clamp(select(1.5, material.coatIor, material.coatIor >= 1.0), 1.0, 2.5);
+    let use_merged_water = !has_authored_coat && zero_slab_water_coat > 0.02;
+    let merged_wc = deferred_decode_water_coat(deferred_encode_water_coat_bits(zero_slab_water_coat));
+    let eff_slab_coat_w = select(authored_coat_factor, merged_wc.x, use_merged_water);
+    let eff_slab_coat_r = select(material.coatRoughness, merged_wc.y, use_merged_water);
+    let eff_slab_coat_dark = select(material.coatDarkening, 0.0, use_merged_water);
+    let eff_slab_coat_ior = select(select(1.5, material.coatIor, material.coatIor >= 1.0), 1.333, use_merged_water);
+    let coat_ior_clamped = clamp(eff_slab_coat_ior, 1.0, 2.5);
     let w1 = pack4x8unorm(vec4f(
-      clamp(material.coatFactor, 0.0, 1.0),
-      deferred_encode_roughness(material.coatRoughness),
-      clamp(material.coatDarkening, 0.0, 1.0),
+      clamp(eff_slab_coat_w, 0.0, 1.0),
+      deferred_encode_roughness(eff_slab_coat_r),
+      clamp(eff_slab_coat_dark, 0.0, 1.0),
       (coat_ior_clamped - 1.0) * (1.0 / 1.5)
     ));
     let coat_oct = select(deferred_pack_oct8(material.coatNormal), 0u, coat_same_n);
@@ -327,10 +359,11 @@ fn deferred_pack_mrt_fast(
   geometry_normal: vec3f,
   seed_meta: u32,
   receives_shadow: bool,
-  frame_index: u32
+  frame_index: u32,
+  dither_frame: u32
 ) -> DeferredPackedFastMrt {
-  let diff_enc = deferred_unorm8_dither_vec3(sqrt(clamp(diffuse, vec3f(0.0), vec3f(1.0))), pixel, frame_index);
-  let f0_enc = deferred_unorm8_dither_vec3(sqrt(clamp(specular_f0, vec3f(0.0), vec3f(1.0))), pixel, frame_index + 17u);
+  let diff_enc = deferred_unorm8_dither_vec3(sqrt(clamp(diffuse, vec3f(0.0), vec3f(1.0))), pixel, dither_frame);
+  let f0_enc = deferred_unorm8_dither_vec3(sqrt(clamp(specular_f0, vec3f(0.0), vec3f(1.0))), pixel, dither_frame + 17u);
   let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
   let geom_oct8 = deferred_pack_oct8(geometry_normal);
   let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
@@ -343,6 +376,37 @@ fn deferred_pack_mrt_fast(
     vec4f(f0_enc, deferred_encode_roughness(roughness)),
     vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags)
   );
+}
+
+fn deferred_pack_mrt_fast_coat(
+  pixel: vec2u,
+  diffuse: vec3f,
+  specular_f0: vec3f,
+  roughness: f32,
+  occlusion: f32,
+  mapped_normal: vec3f,
+  geometry_normal: vec3f,
+  seed_meta: u32,
+  receives_shadow: bool,
+  frame_index: u32,
+  dither_frame: u32,
+  water_coat: f32
+) -> DeferredPackedFastMrt {
+  var p = deferred_pack_mrt_fast(
+    pixel,
+    diffuse,
+    specular_f0,
+    roughness,
+    occlusion,
+    mapped_normal,
+    geometry_normal,
+    seed_meta,
+    receives_shadow,
+    frame_index,
+    dither_frame
+  );
+  p.rt2.y |= deferred_encode_water_coat_bits(water_coat);
+  return p;
 }
 `;
 
@@ -462,6 +526,14 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
         mat.subsurfacePower = closure_slab2_subsurface_power(s2);
       }
     }
+  } else if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    let wc = deferred_decode_water_coat(flags);
+    mat.coatFactor = wc.x;
+    mat.coatRoughness = wc.y;
+    mat.coatNormal = mapped;
+    mat.coatTint = vec3f(1.0);
+    mat.coatIor = 1.333;
+    mat.coatDarkening = 0.0;
   }
 
   out.material = mat;
@@ -598,9 +670,11 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   var base_radiance = vec3f(0.0);
   var canopy_atten = 1.0;
 
+  var has_s1_valid = false;
   if (closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
     if (s1.valid) {
+      has_s1_valid = true;
       if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {
         base_radiance = closure_slab1_emissive(s1);
       }
@@ -635,6 +709,15 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
         }
       }
     }
+  }
+  if (!has_s1_valid && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    let wc = deferred_decode_water_coat(flags);
+    mat.coatFactor = wc.x;
+    mat.coatRoughness = wc.y;
+    mat.coatNormal = mapped;
+    mat.coatTint = vec3f(1.0);
+    mat.coatIor = 1.333;
+    mat.coatDarkening = 0.0;
   }
 
   out.material = mat;

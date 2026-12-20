@@ -81,6 +81,7 @@ export interface LocalLightRoutingDemand {
   readonly hasDirectionalLights: boolean;
   readonly hasShadowedRectAreaLights: boolean;
   readonly hasLocalShadows: boolean;
+  readonly hasTransmissiveShadowCasters?: boolean;
 }
 
 /**
@@ -650,11 +651,29 @@ fn ml_load_pixel_closure(pixel: vec2u, rt2_y: u32, normal: vec3f) -> MlPixelClos
   c.fuzz_rough = 0.5;
   c.fuzz_color = vec3f(1.0);
   if (!closure_pool_active()) {
+    if ((rt2_y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+      let wc = deferred_decode_water_coat(rt2_y);
+      c.has_coat = true;
+      c.coat_weight = wc.x;
+      c.coat_roughness = wc.y;
+      c.coat_normal = normal;
+      c.coat_ior = 1.333;
+      c.coat_darkening = 0.0;
+    }
     return c;
   }
   let s1 = closure_pool_load_slab1(pixel);
   c.s1 = s1;
   if (!s1.valid) {
+    if ((rt2_y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+      let wc = deferred_decode_water_coat(rt2_y);
+      c.has_coat = true;
+      c.coat_weight = wc.x;
+      c.coat_roughness = wc.y;
+      c.coat_normal = normal;
+      c.coat_ior = 1.333;
+      c.coat_darkening = 0.0;
+    }
     return c;
   }
   let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
@@ -1508,7 +1527,8 @@ fn ml_light_stoch_tile_importance(
     if (s.coneCos > 0.0) {
       let perp = sqrt(max(dot(to_c, to_c) - proj * proj, 0.0));
       let sin_outer = sqrt(max(1.0 - s.coneCos * s.coneCos, 0.0));
-      if (perp * s.coneCos > proj * sin_outer + tile_r) {
+      // Account for finite-radius sphere emitter angular cone widening (+ s.radius).
+      if (perp * s.coneCos > proj * sin_outer + tile_r + s.radius) {
         return 0.0;
       }
     }

@@ -117,7 +117,7 @@ export function selectGeometryProductResidencyProfileV1(
     throw new RangeError("Resident descriptor capacity exceeds negotiated buffer limits or alignment");
   }
   if (!featureEnabled) return disabledPlan(normalizedLimits, requestedProfile, evidence, "feature-off");
-  if (normalizedLimits.maxStorageBuffersPerShaderStage < 16) {
+  if (normalizedLimits.maxStorageBuffersPerShaderStage < 8) {
     return disabledPlan(normalizedLimits, requestedProfile, evidence, "unsupported-limits");
   }
 
@@ -155,7 +155,9 @@ export function selectGeometryProductResidencyProfileV1(
     options.configuredBankBytes === undefined &&
     targetCapacity <= maximumBankBytes &&
     targetCapacity >= OEGPACK_V4_PAGE_BYTES;
-  const bankCount = useSingleBank ? 1 : GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
+  const maxBanksByLimit =
+    normalizedLimits.maxStorageBuffersPerShaderStage <= 8 ? 2 : GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
+  const bankCount = useSingleBank ? 1 : maxBanksByLimit;
   const bankBytes = useSingleBank
     ? Math.floor(targetCapacity / OEGPACK_V4_PAGE_BYTES) * OEGPACK_V4_PAGE_BYTES
     : Math.floor(

@@ -516,7 +516,7 @@ export class LocalVsmPass {
       feedbackFrame: inputs.demandFrameIndex ?? gen,
       previousHzb: null,
       requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
-      excludedFlags: GPU_INSTANCE_FLAGS.Transparent,
+      excludedFlags: GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow,
       demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
       coneEnabled: false,
     });

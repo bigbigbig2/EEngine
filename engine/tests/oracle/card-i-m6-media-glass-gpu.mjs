@@ -282,10 +282,11 @@ export async function runCardIM6MediaGlassGpu() {
       await drawN(view, 32);
 
       const vs = [...renderer.viewStates.values()].at(-1);
+      const retiredLightShaftsBytes = vs.lightShafts?.allocatedBytes ?? 0;
       assert.equal(
-        vs.lightShafts.allocatedBytes,
+        retiredLightShaftsBytes,
         0,
-        `Gate 1 FAIL: LightShafts must be 0 B when Froxel Fog is active, got ${vs.lightShafts.allocatedBytes}`
+        `Gate 1 FAIL: LightShafts must be 0 B (physically retired) when Froxel Fog is active, got ${retiredLightShaftsBytes}`
       );
       const postFogHdr = vs.nativeTaa.lastOutputTexture;
       assert.ok(postFogHdr !== null, "Expected NativeTaa post-fog HDR output");
@@ -314,7 +315,7 @@ export async function runCardIM6MediaGlassGpu() {
       await drawN(view, 18);
       const withIntLight = await readHdrRegionRgb(renderer.device, vs.nativeTaa.lastOutputTexture, 80, 60, 176, 132);
 
-      summary.gate1_lightShaftsRetiredBytes = vs.lightShafts.allocatedBytes;
+      summary.gate1_lightShaftsRetiredBytes = retiredLightShaftsBytes;
       summary.gate2_sealedIndoorLuma = Number(sealedDark.luma.toFixed(5));
       summary.gate2_withExteriorWallBlockedLuma = Number(withExtLight.luma.toFixed(5));
       summary.gate2_withInteriorLightLuma = Number(withIntLight.luma.toFixed(5));

@@ -373,55 +373,130 @@ fn cloud_sample_height_gradient(h: f32, type_mask: vec3f) -> f32 {
   return cloud_sample_gradient(cloud_height_gradient_params(type_mask), h);
 }
 
-// WickedEngine volumetricCloudsHF.hlsli::SampleAnvilDeformation (WGSL-safe pow guard)
-fn cloud_sample_anvil_deformation(h: f32, type_mask: vec3f) -> f32 {
-  let grad = cloud_height_gradient_params(type_mask);
-  let anvil = cloud_anvil_params(type_mask);
+// WickedEngine volumetricCloudsHF.hlsli::SampleAnvilDeformation (non-eager pow guard)
+fn cloud_sample_anvil_with_grad(h: f32, type_mask: vec3f, grad: vec4f) -> f32 {
+  if (type_mask.z <= 1e-4) {
+    return 1.0;
+  }
+  let anvil = vec4f(3.0, 0.32, 2.2, 0.22) * type_mask.z;
   let top_base = clamp(h + anvil.y + (1.0 - grad.w), 0.0, 1.0);
   let bot_base = clamp((1.0 - h) + anvil.w + grad.x, 0.0, 1.0);
-  let top_term = select(1.0, pow(max(top_base, 1e-5), anvil.x), anvil.x > 1e-4);
-  let bot_term = select(1.0, pow(max(bot_base, 1e-5), anvil.z), anvil.z > 1e-4);
+  var top_term = 1.0;
+  if (anvil.x > 1e-4) {
+    top_term = pow(max(top_base, 1e-5), anvil.x);
+  }
+  var bot_term = 1.0;
+  if (anvil.z > 1e-4) {
+    bot_term = pow(max(bot_base, 1e-5), anvil.z);
+  }
   return clamp(top_term + bot_term, 0.35, 1.0);
 }
 
-// Faithful WickedEngine volumetricCloudsHF.hlsli::SampleCloudDensity (Layer 1 Cumulus/Stratocumulus/Congestus).
-// When with_detail == false (coarse skip, BSM, VolumetricShadow, VolumetricGroundContribution),
-// skips 3-channel Curl and 32^3 Detail erosion.
-fn cloud_sample_density(
-  planet_m: vec3f,
+fn cloud_sample_anvil_deformation(h: f32, type_mask: vec3f) -> f32 {
+  return cloud_sample_anvil_with_grad(h, type_mask, cloud_height_gradient_params(type_mask));
+}
+
+struct CloudDensityConsts {
+  base_m: f32,
+  top_m: f32,
+  inv_thickness: f32,
+  cov_lo: f32,
+  inv_cov_span: f32,
+  cov_scale: f32,
+  inv_weather_tile: f32,
+  inv_shape_tile: f32,
+  inv_detail_tile: f32,
+  inv_curl_tile: f32,
+  max_grad_w: f32,
+};
+
+fn cloud_prepare_density_consts() -> CloudDensityConsts {
+  let p = cloud_parameters;
+  let base_m = p.shell_and_cirrus.x;
+  let top_m = p.shell_and_cirrus.y;
+  let inv_thickness = 1.0 / max(top_m - base_m, 1.0);
+  let cov_lo = clamp((1.0 - p.control.y) * 0.72, 0.0, 0.94);
+  let cov_hi = clamp(cov_lo + 0.55, cov_lo + 0.1, 1.0);
+  let inv_cov_span = 1.0 / max(cov_hi - cov_lo, 1e-6);
+  let cov_scale = clamp(p.control.y * 1.25, 0.0, 1.0);
+  let inv_weather_tile = 1.0 / max(p.detail_and_wind.y, 1000.0);
+  let inv_shape_tile = 1.0 / max(p.shaping.w, 1000.0);
+  let detail_tile = max(p.detail_and_wind.x, 200.0);
+  let inv_detail_tile = 1.0 / detail_tile;
+  let inv_curl_tile = 1.0 / (detail_tile * 4.2);
+  let max_ct = clamp(0.45 + 0.55 * p.shaping.x, 0.0, 1.0);
+  let max_grad_w = cloud_height_gradient_params(cloud_weather_type_mask(max_ct)).w;
+  return CloudDensityConsts(
+    base_m, top_m, inv_thickness, cov_lo, inv_cov_span, cov_scale,
+    inv_weather_tile, inv_shape_tile, inv_detail_tile, inv_curl_tile, max_grad_w
+  );
+}
+
+fn cloud_sphere_prepped(cam_r: f32, b_origin: f32, radius: f32) -> vec2f {
+  let c = (cam_r - radius) * (cam_r + radius);
+  let disc = b_origin * b_origin - c;
+  if (disc < 0.0) {
+    return vec2f(1e30, -1e30);
+  }
+  let h = sqrt(disc);
+  return vec2f(-b_origin - h, -b_origin + h);
+}
+
+fn cloud_shell_interval(cam_r: f32, b_origin: f32, rb: f32, rt: f32, ray_limit: f32) -> vec2f {
+  let hit_b = cloud_sphere_prepped(cam_r, b_origin, rb);
+  let hit_t = cloud_sphere_prepped(cam_r, b_origin, rt);
+  var ts = 0.0;
+  var te = 0.0;
+  if (cam_r < rb) {
+    if (hit_b.y > 0.0 && hit_t.y > 0.0) {
+      ts = max(0.0, hit_b.y);
+      te = min(hit_t.y, ray_limit);
+    }
+  } else if (cam_r > rt) {
+    if (hit_t.x > 0.0) {
+      ts = hit_t.x;
+      te = min(select(hit_t.y, min(hit_b.x, hit_t.y), hit_b.x > 0.0), ray_limit);
+    }
+  } else {
+    ts = 0.0;
+    te = min(select(hit_t.y, min(hit_b.x, hit_t.y), hit_b.x > 0.0), ray_limit);
+  }
+  return vec2f(ts, te);
+}
+
+fn cloud_sample_density_fast(
+  local_pos: vec3f,
+  alt_m: f32,
   shape_mip: f32,
   detail_mip: f32,
-  with_detail: bool
+  with_detail: bool,
+  allow_curl: bool,
+  dc: CloudDensityConsts
 ) -> CloudSample {
   let p = cloud_parameters;
   var out = CloudSample(0.0, 0.0, 0.0, 0.5, 0.0);
-  if (p.control.x <= 0.0 || p.control.y <= 1e-4) {
+  if (alt_m <= dc.base_m || alt_m >= dc.top_m) {
     return out;
   }
-  let alt_m = length(planet_m) - CLOUD_PLANET_RADIUS_M;
-  let base_m = p.shell_and_cirrus.x;
-  let top_m = p.shell_and_cirrus.y;
-  if (alt_m <= base_m || alt_m >= top_m) {
-    return out;
-  }
-  let h = clamp((alt_m - base_m) / max(top_m - base_m, 1.0), 0.0, 1.0);
+  let rel_alt = alt_m - dc.base_m;
+  let h = clamp(rel_alt * dc.inv_thickness, 0.0, 1.0);
   out.height_frac = h;
 
-  let local = planet_m - vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
   let wind_advect = p.detail_and_wind.zw;
   let shear_offset = p.wind_shear.xy * (h * p.wind_shear.z);
-  let weather_tile = max(p.detail_and_wind.y, 1000.0);
-  let weather_uv = (local.xz - wind_advect + shear_offset * 0.45) / weather_tile;
+  let adv_xz = local_pos.xz - wind_advect;
+  let weather_uv = (adv_xz + shear_offset * 0.45) * dc.inv_weather_tile;
   let weather = textureSampleLevel(cloud_weather, cloud_sampler, weather_uv, 0.0);
 
-  // Preserve exact zero coverage for clear authored weather cells (e.g. split-sky BSM tests)
   if (weather.r <= 0.002 && p.control.y < 0.98) {
+    out.coverage = -1.0;
     return out;
   }
-  let cov_lo = clamp((1.0 - p.control.y) * 0.72, 0.0, 0.94);
-  let cov_hi = clamp(cov_lo + 0.55, cov_lo + 0.1, 1.0);
-  let eff_cov = cloud_remap(weather.r, cov_lo, cov_hi) * clamp(p.control.y * 1.25, 0.0, 1.0);
+  let eff_cov = clamp((weather.r - dc.cov_lo) * dc.inv_cov_span, 0.0, 1.0) * dc.cov_scale;
   if (eff_cov <= 0.02) {
+    if (weather.r < dc.cov_lo - 0.06) {
+      out.coverage = -1.0;
+    }
     return out;
   }
 
@@ -435,60 +510,68 @@ fn cloud_sample_density(
   if (height_grad <= 1e-4) {
     return out;
   }
-  let anvil = cloud_sample_anvil_deformation(h, type_mask);
 
   out.coverage = eff_cov;
   out.cloud_type = cloud_type;
   out.rain = weather.b;
 
-  // WickedEngine anti-tiling vertical skew & wind advection
-  let shape_tile = max(p.shaping.w, 1000.0);
-  let low_pos = vec3f(
-    local.x - wind_advect.x + shear_offset.x,
-    (alt_m - base_m) + (local.x * 0.045 + local.z * 0.02),
-    local.z - wind_advect.y + shear_offset.y
-  );
-  let shape_tex = textureSampleLevel(cloud_shape, cloud_sampler, low_pos / shape_tile, max(shape_mip, 0.0));
-
-  // WickedEngine volumetricCloudsHF.hlsli:498-516: dilate Perlin-Worley with 3-octave Worley FBM
-  // Plus soft-bottom / feathered-edge density shaping so cumulus stays airy and translucent at rims
-  // instead of cutting into heavy clay-like opaque blocks.
+  let sheared_xz = adv_xz + shear_offset;
+  let low_pos = vec3f(sheared_xz.x, rel_alt + (local_pos.x * 0.045 + local_pos.z * 0.02), sheared_xz.y);
+  let shape_tex = textureSampleLevel(cloud_shape, cloud_sampler, low_pos * dc.inv_shape_tile, max(shape_mip, 0.0));
   let low_freq_fbm = clamp(shape_tex.g * 0.625 + shape_tex.b * 0.25 + shape_tex.a * 0.125, 0.0, 1.0);
   var cloud_sample = cloud_remap_unclamped(shape_tex.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0);
   cloud_sample *= height_grad;
   cloud_sample = cloud_remap_unclamped(cloud_sample, 1.0 - eff_cov, 1.0, 0.0, 1.0);
-  let soft_bottom = mix(0.46, 1.0, smoothstep(0.0, 0.20, h));
-  cloud_sample *= pow(eff_cov, 1.08) * anvil * soft_bottom;
-
   if (cloud_sample <= 1e-4) {
     return out;
   }
 
-  // WickedEngine volumetricCloudsHF.hlsli:518-538: 3-channel Curl + height-dilated 64^3 Worley detail erosion
-  if (with_detail && p.shaping.y > 1e-3 && detail_mip < 3.6) {
-    let detail_tile = max(p.detail_and_wind.x, 200.0);
-    var high_pos = vec3f(
-      local.x - wind_advect.x + shear_offset.x,
-      alt_m - base_m,
-      local.z - wind_advect.y + shear_offset.y
-    );
-    if (p.shaping.z > 1e-3 && detail_mip < 1.35) {
-      let curl_raw = textureSampleLevel(cloud_curl, cloud_sampler, high_pos.xz / (detail_tile * 4.2), 0.0).rgb;
+  let anvil = cloud_sample_anvil_with_grad(h, type_mask, grad_params);
+  let soft_bottom = mix(0.46, 1.0, smoothstep(0.0, 0.20, h));
+  let cov_pow = eff_cov * (0.892 + eff_cov * (0.148 - 0.040 * eff_cov));
+  cloud_sample *= cov_pow * anvil * soft_bottom;
+  if (cloud_sample <= 1e-4) {
+    return out;
+  }
+
+  if (with_detail && p.shaping.y > 1e-3 && detail_mip < 2.65) {
+    var high_pos = vec3f(sheared_xz.x, rel_alt, sheared_xz.y);
+    if (allow_curl && p.shaping.z > 1e-3 && detail_mip < 1.25) {
+      let curl_raw = textureSampleLevel(cloud_curl, cloud_sampler, high_pos.xz * dc.inv_curl_tile, 0.0).rgb;
       let curl = cloud_decode_curl(curl_raw);
-      let curl_lod = 1.0 - smoothstep(0.75, 1.35, detail_mip);
-      let curl_weight = (0.28 + 0.72 * pow(clamp(1.0 - h, 0.0, 1.0), 1.8)) * p.shaping.z * detail_tile * 0.34 * curl_lod;
+      let curl_lod = 1.0 - smoothstep(0.70, 1.25, detail_mip);
+      let omh = clamp(1.0 - h, 0.0, 1.0);
+      let omh_p = omh * omh * (1.18 - 0.18 * omh);
+      let curl_weight = (0.28 + 0.72 * omh_p) * p.shaping.z * (0.34 / dc.inv_detail_tile) * curl_lod;
       high_pos += vec3f(curl.x, curl.z, curl.y) * curl_weight;
     }
-    let detail_tex = textureSampleLevel(cloud_detail, cloud_sampler, high_pos / detail_tile, max(detail_mip, 0.0)).rgb;
+    let detail_tex = textureSampleLevel(cloud_detail, cloud_sampler, high_pos * dc.inv_detail_tile, max(detail_mip, 0.0)).rgb;
     let high_freq_fbm = clamp(detail_tex.r * 0.625 + detail_tex.g * 0.25 + detail_tex.b * 0.125, 0.0, 1.0);
-    // Wispy bottom (high_freq_fbm), convex puffy cauliflower billows toward sides & tops (1.0 - high_freq_fbm)
     let detail_mod = mix(high_freq_fbm, 1.0 - high_freq_fbm, clamp(h * 4.5, 0.0, 1.0));
-    let lod_fade = 1.0 - smoothstep(2.2, 3.6, detail_mip);
+    let lod_fade = 1.0 - smoothstep(1.85, 2.65, detail_mip);
     cloud_sample = cloud_remap_unclamped(cloud_sample, detail_mod * p.shaping.y * 0.50 * lod_fade, 1.0, 0.0, 1.0);
   }
 
   out.density = max(cloud_sample, 0.0) * p.sun_scattering.w;
   return out;
+}
+
+fn cloud_sample_density(
+  planet_m: vec3f,
+  shape_mip: f32,
+  detail_mip: f32,
+  with_detail: bool
+) -> CloudSample {
+  let p = cloud_parameters;
+  if (p.control.x <= 0.0 || p.control.y <= 1e-4) {
+    return CloudSample(0.0, 0.0, 0.0, 0.5, 0.0);
+  }
+  let dc = cloud_prepare_density_consts();
+  let alt_m = length(planet_m) - CLOUD_PLANET_RADIUS_M;
+  let local_pos = planet_m - vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
+  var res = cloud_sample_density_fast(local_pos, alt_m, shape_mip, detail_mip, with_detail, with_detail, dc);
+  res.coverage = max(res.coverage, 0.0);
+  return res;
 }
 `;
 
@@ -738,19 +821,21 @@ fn cloud_eval_cirrus(
   if (density <= 1e-4) {
     return cloud_identity();
   }
-  let horizon_fade = smoothstep(0.015, 0.14, view_dir.y) * smoothstep(175000.0, 52000.0, t);
+  let airmass_atten = exp(-t / 120000.0);
+  let horizon_fade = smoothstep(0.015, 0.14, view_dir.y) * airmass_atten;
   let tau = density * 0.24 * horizon_fade;
   let trans = exp(-tau);
   let cos_theta = dot(view_dir, light_dir);
   let phases = cloud_sample_participating_media_phase(cos_theta, 0.68);
-  // High-albedo ice crystals: combine forward phase + hexagonal-prism isotropic scatter so sunlit cirrus
-  // glows softly luminous white/gold against blue sky instead of darkening into dull grey smudges.
-  let direct = sun_irr_cirrus * (
-    phases.phase[0] * 0.65 * exp(-tau * 0.4) +
-    (phases.phase[1] * 0.55 + CLOUD_INV_4PI * 0.85)
-  );
-  let ambient = sky_irr_hemi * CLOUD_INV_2PI * 1.15;
-  let in_light = 0.98 * (direct + ambient);
+  let cir_media = cloud_sample_participating_media(0.50, 0.50, vec3f(1.0));
+  // Energy-conserving ice-crystal multiple scattering (single-scattering albedo <= 0.99, zero W4 magic constants).
+  var direct = vec3f(0.0);
+  for (var ms = 0u; ms < CLOUD_MS_COUNT; ms++) {
+    direct += sun_irr_cirrus * (cir_media.scattering_weight[ms] * phases.phase[ms] * exp(-tau * cir_media.extinction_scale[ms]));
+  }
+  let ambient = sky_irr_hemi * CLOUD_INV_2PI;
+  let ice_albedo = 0.99;
+  let in_light = ice_albedo * (direct + ambient);
   return CloudOptics(max(in_light * (1.0 - trans), vec3f(0.0)), vec3f(trans));
 }
 
@@ -882,16 +967,59 @@ fn cloud_sample_light_grid(
   return vec4f(far_env, far_tau);
 }
 
-// Coarse-to-fine empty-space skipping volumetric cloud + high-altitude cirrus march.
-// Performs shell-intersection early-out BEFORE atmosphere LUT fetches for occluded pixels.
-fn cloud_march_ray(
+fn cloud_sample_light_grid_local(
+  world_m: vec3f,
+  height_frac: f32,
+  light_env: CloudLightEnv,
+  inv_two_half_ext: f32
+) -> vec4f {
+  let p = cloud_parameters;
+  let half_ext = p.light_grid_origin_extent.w;
+  let rel_xz = world_m.xz - p.light_grid_origin_extent.xz;
+  let max_rel = max(abs(rel_xz.x), abs(rel_xz.y));
+  let h_clamped = clamp(height_frac, 0.0, 1.0);
+  if (half_ext > 1.0 && max_rel < half_ext) {
+    let raw_u = rel_xz.x * inv_two_half_ext + 0.5;
+    let raw_v = rel_xz.y * inv_two_half_ext + 0.5;
+    let uvw = clamp(
+      vec3f(raw_u, raw_v, h_clamped),
+      vec3f(0.5 / 64.0, 0.5 / 64.0, 0.5 / 16.0),
+      vec3f(1.0 - 0.5 / 64.0, 1.0 - 0.5 / 64.0, 1.0 - 0.5 / 16.0)
+    );
+    let lg = textureSampleLevel(cloud_light_grid, cloud_sampler, uvw, 0.0);
+    let edge_fade = smoothstep(half_ext * 0.85, half_ext, max_rel);
+    if (edge_fade <= 0.0) {
+      return lg;
+    }
+    var far_tau = 0.5;
+    if (!light_env.use_moon) {
+      far_tau = cloud_bsm_macro_tau_fast(world_m);
+    }
+    let planet_m = world_m + vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
+    let far_env = cloud_sample_ambient_light(h_clamped, light_env.sky_irr_hemi) + cloud_eval_lightning(planet_m);
+    return mix(lg, vec4f(far_env, far_tau), edge_fade);
+  }
+  var far_tau = 0.5;
+  if (!light_env.use_moon) {
+    far_tau = cloud_bsm_macro_tau_fast(world_m);
+  }
+  let planet_m = world_m + vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
+  let far_env = cloud_sample_ambient_light(h_clamped, light_env.sky_irr_hemi) + cloud_eval_lightning(planet_m);
+  return vec4f(far_env, far_tau);
+}
+
+fn cloud_march_ray_prepped(
+  origin_local: vec3f,
   origin_planet: vec3f,
+  cam_r: f32,
   view_dir: vec3f,
   max_dist_m: f32,
   jitter_01: f32,
   pixel_rad: f32,
-  trans_lut: texture_2d<f32>,
-  lut_sampler: sampler
+  light_env: CloudLightEnv,
+  dc: CloudDensityConsts,
+  scat_w: vec4f,
+  ext_s: vec4f
 ) -> CloudRayResult {
   let p = cloud_parameters;
   var res = CloudRayResult(vec3f(0.0), 1.0, max_dist_m, max_dist_m, false);
@@ -899,63 +1027,50 @@ fn cloud_march_ray(
     return res;
   }
 
-  // 1. Pure-ALU planetary cloud shell intersection FIRST (immediate early-out for occluded geometry!)
-  let r_base = CLOUD_PLANET_RADIUS_M + p.shell_and_cirrus.x;
-  let r_top = CLOUD_PLANET_RADIUS_M + p.shell_and_cirrus.y;
-  let cam_r = length(origin_planet);
-  let hit_base = cloud_sphere(origin_planet, view_dir, r_base);
-  let hit_top = cloud_sphere(origin_planet, view_dir, r_top);
-  let hit_ground = cloud_sphere(origin_planet, view_dir, CLOUD_PLANET_RADIUS_M);
+  let b_origin = dot(origin_planet, view_dir);
+  let r_base = CLOUD_PLANET_RADIUS_M + dc.base_m;
+  let r_top = CLOUD_PLANET_RADIUS_M + dc.top_m;
+  let hit_ground = cloud_sphere_prepped(cam_r, b_origin, CLOUD_PLANET_RADIUS_M);
 
   var ray_limit = min(max_dist_m, 95000.0);
   if (hit_ground.x > 0.0) {
     ray_limit = min(ray_limit, hit_ground.x);
   }
 
-  var t_start = 0.0;
-  var t_end = 0.0;
-  if (cam_r < r_base) {
-    if (hit_base.y > 0.0 && hit_top.y > 0.0) {
-      t_start = max(0.0, hit_base.y);
-      t_end = min(hit_top.y, ray_limit);
-    }
-  } else if (cam_r > r_top) {
-    if (hit_top.x > 0.0) {
-      t_start = hit_top.x;
-      t_end = select(hit_top.y, min(hit_base.x, hit_top.y), hit_base.x > 0.0);
-      t_end = min(t_end, ray_limit);
-    }
-  } else {
-    t_start = 0.0;
-    t_end = select(hit_top.y, min(hit_base.x, hit_top.y), hit_base.x > 0.0);
-    t_end = min(t_end, ray_limit);
-  }
+  let full_iv = cloud_shell_interval(cam_r, b_origin, r_base, r_top, ray_limit);
+  let full_t0 = full_iv.x;
+  let full_t1 = min(full_iv.y, full_t0 + 34000.0);
+
+  let thickness = max(dc.top_m - dc.base_m, 1.0);
+  let r_base_act = CLOUD_PLANET_RADIUS_M + dc.base_m + thickness * 0.008;
+  let r_top_act = CLOUD_PLANET_RADIUS_M + dc.base_m + thickness * min(dc.max_grad_w + 0.005, 1.0);
+  let act_iv = cloud_shell_interval(cam_r, b_origin, r_base_act, r_top_act, full_t1);
+  let t_start = max(act_iv.x, full_t0);
+  let t_end = min(act_iv.y, full_t1);
 
   let has_layer1 = t_end > t_start + 1.0 && p.control.y > 1e-4;
-  if (has_layer1) {
-    // WickedEngine maxMarchingDistance cap prevents runaway step budgets at horizon grazing angles
-    t_end = min(t_end, t_start + 34000.0);
-  }
   var has_layer2 = false;
   if (p.shell_and_cirrus.w > 1e-4 && view_dir.y > 0.015) {
     let cirrus_r = CLOUD_PLANET_RADIUS_M + max(p.shell_and_cirrus.z, 8000.0);
-    let c_hit = cloud_sphere(origin_planet, view_dir, cirrus_r);
+    let c_hit = cloud_sphere_prepped(cam_r, b_origin, cirrus_r);
     let c_t = select(c_hit.x, c_hit.y, c_hit.x < 0.0);
     has_layer2 = c_t > 0.0 && c_t < max_dist_m && c_t < 180000.0;
   }
 
-  // HZB / depth early-out: zero LUT fetches and zero noise reads when foreground occludes both layers!
   if (!has_layer1 && !has_layer2) {
     return res;
   }
 
-  let light_env = cloud_prepare_light_env(trans_lut, lut_sampler);
   let cos_theta = dot(view_dir, light_env.light_dir);
   let phases = cloud_sample_participating_media_phase(cos_theta, clamp(p.lighting.z, 0.25, 0.92));
-  let ms_scat = clamp(p.wind_shear.w, 0.0, 0.82);
-  let ms_ext = clamp(p.lighting.w, 0.15, 0.85);
-  let media = cloud_sample_participating_media(ms_scat, ms_ext, vec3f(1.0));
-  let base_albedo = clamp(1.0 - p.irradiance_absorption.w, 0.5, 0.99);
+  let phase_weights = vec4f(
+    scat_w.x * phases.phase[0],
+    scat_w.y * phases.phase[1],
+    scat_w.z * phases.phase[2],
+    scat_w.w * phases.phase[3]
+  );
+  let neg_ext_log2e = -1.44269504 * ext_s;
+  let inv_two_half_ext = 0.5 / max(p.light_grid_origin_extent.w, 1.0);
 
   var accum_l = vec3f(0.0);
   var accum_t = 1.0;
@@ -964,100 +1079,84 @@ fn cloud_march_ray(
   var front_depth = max_dist_m;
 
   if (has_layer1) {
-    let span = t_end - t_start;
+    let full_span = max(full_t1 - full_t0, t_end - t_start);
     let max_steps = u32(clamp(p.march.x, 16.0, 96.0));
     let step_k = 0.00004;
-    let fine_step_base = max(log(1.0 + step_k * span) / (step_k * f32(max_steps)), 40.0);
-    let coarse_mult = clamp(p.march.y, 1.5, 4.0);
-    let shape_tile = max(p.shaping.w, 1000.0);
-    let detail_tile = max(p.detail_and_wind.x, 200.0);
+    let fine_step_base = log(1.0 + step_k * full_span) / max(step_k * f32(max_steps), 1.0e-6);
+    let coarse_mult = clamp(p.march.y * 1.24, 1.8, 4.2);
+    let shape_mip_scale = max(pixel_rad * 0.50, 0.00028) * 128.0 * dc.inv_shape_tile;
+    let detail_mip_scale = max(pixel_rad * 0.60, 0.00032) * 64.0 * dc.inv_detail_tile;
+    let detail_mip_offset = log2(max(detail_mip_scale / max(shape_mip_scale, 1e-12), 1e-6));
+
+    let cam_alt_m = cam_r - CLOUD_PLANET_RADIUS_M;
+    let inv_cam_r = 1.0 / max(cam_r, 1.0);
+    let dir_radial = b_origin * inv_cam_r;
+    let curvature_k = 0.5 * max(1.0 - dir_radial * dir_radial, 0.0) * inv_cam_r;
 
     var t = t_start + fine_step_base * jitter_01;
     var coarse = true;
     var zero_streak = 0u;
     var coarse_hit_t = 0.0;
-    var cloud_depth_m = 0.0;
     var iter = 0u;
-    let max_iters = max_steps + 14u;
+    let max_iters = max_steps + 4u;
 
     loop {
-      if (t >= t_end || accum_t <= 0.01 || iter >= max_iters) {
+      if (t >= t_end || accum_t <= 0.024 || iter >= max_iters) {
         break;
       }
       iter++;
 
-      let fine_step = fine_step_base * (1.0 + step_k * max(t - t_start, 0.0));
-      // Adaptive front-skin step refinement: tighten step (72-145 m) across the visible outer
-      // cauliflower skin (first ~260 m, accum_t > 0.34), relaxing immediately deep inside the cloud
-      // so all 3 GPU tiers stay comfortably under 1.0 / 1.8 / 3.2 ms budgets while keeping crisp rims.
-      let surface_step = clamp(fine_step * 0.72, 72.0, 145.0);
-      let skin_relax = smoothstep(130.0, 440.0, cloud_depth_m);
-      let active_fine = mix(surface_step, fine_step, select(skin_relax, 1.0, accum_t < 0.34));
-      let ds = select(active_fine, fine_step * coarse_mult, coarse);
+      // Match step growth to both intra-shell travel and camera distance (Nyquist-consistent with 3D mip LOD),
+      // and lengthen analytical Beer-Lambert steps once behind the front 78% cloud silhouette (accum_t < 0.22).
+      let dist_growth = 1.0 + step_k * max(t - full_t0, 0.0) + 0.000042 * max(t - 3200.0, 0.0);
+      let core_mult = select(1.0, 1.48, !coarse && accum_t < 0.22);
+      let fine_step = fine_step_base * dist_growth * core_mult;
+      let ds = select(fine_step, fine_step * coarse_mult, coarse);
       let step_len = min(ds, t_end - t);
       let sample_t = t + step_len * 0.5;
-      let pos_planet = origin_planet + view_dir * sample_t;
-
-      let footprint_m = sample_t * max(pixel_rad * 0.50, 0.00028);
-      let shape_mip = clamp(log2(max(footprint_m * 128.0 / shape_tile, 1.0)), 0.0, 3.8);
-      let detail_mip = clamp(
-        log2(max(sample_t * max(pixel_rad * 0.60, 0.00032) * 64.0 / detail_tile, 1.0)),
-        0.0,
-        3.2
-      );
+      let local_pos = origin_local + view_dir * sample_t;
+      let alt_m = cam_alt_m + sample_t * (dir_radial + sample_t * curvature_k);
 
       if (coarse) {
-        let coarse_s = cloud_sample_density(pos_planet, shape_mip, 4.0, false);
+        let shape_mip = clamp(log2(max(sample_t * shape_mip_scale, 1.0)), 0.0, 3.8);
+        let coarse_s = cloud_sample_density_fast(local_pos, alt_m, shape_mip, 4.0, false, false, dc);
         if (coarse_s.density > 1e-5) {
           coarse = false;
           zero_streak = 0u;
           coarse_hit_t = sample_t;
-          t = max(t_start, t - fine_step * (coarse_mult - 0.5));
+          t = max(t_start, t - fine_step * 0.65);
           continue;
         }
-        t += step_len;
+        let skip_mult = select(1.0, 1.75, coarse_s.coverage < -0.5);
+        t += min(step_len * skip_mult, t_end - t);
       } else {
-        let fine_s = cloud_sample_density(pos_planet, shape_mip, detail_mip, accum_t > 0.03);
+        let raw_mip = log2(max(sample_t * shape_mip_scale, 0.125));
+        let shape_mip = clamp(raw_mip, 0.0, 3.8);
+        let detail_mip = clamp(raw_mip + detail_mip_offset, 0.0, 3.2);
+        let fine_s = cloud_sample_density_fast(
+          local_pos, alt_m, shape_mip, detail_mip, accum_t > 0.12, accum_t > 0.28, dc
+        );
         if (fine_s.density > 1e-5) {
           zero_streak = 0u;
-          cloud_depth_m += step_len;
           if (!res.cloud_hit) {
             front_depth = sample_t;
             res.cloud_hit = true;
           }
           let sigma_t = fine_s.density;
-          let step_trans = exp(-min(sigma_t * step_len, 40.0));
+          let step_trans = exp2(max(-1.44269504 * sigma_t * step_len, -58.0));
 
-          // USGRF Pillar 1: 1-tap hardware-trilinear view-independent Cloud Light Grid (replaces 4-6 step
-          // sun shadow march + ground-bounce loop while keeping sharp 3D density boundaries + real-time HG-Draine).
-          let lg = cloud_sample_light_grid(pos_planet, fine_s.height_frac, light_env);
+          let lg = cloud_sample_light_grid_local(local_pos, fine_s.height_frac, light_env, inv_two_half_ext);
           let tau_sun = max(lg.a, 0.0);
 
           let local_light_irr = mix(light_env.irr_base, light_env.irr_top, clamp(fine_s.height_frac, 0.0, 1.0));
-          var direct_scatter = vec3f(0.0);
-          for (var ms = 0u; ms < CLOUD_MS_COUNT; ms++) {
-            let trans_ms = exp(-min(tau_sun * media.extinction_scale[ms], 40.0));
-            direct_scatter += trans_ms * local_light_irr *
-              (media.scattering_weight[ms] * phases.phase[ms]);
-          }
+          let ms_trans = exp2(max(tau_sun * neg_ext_log2e, vec4f(-58.0)));
+          let direct_scatter = local_light_irr * dot(ms_trans, phase_weights);
 
           let env_lum = max(lg.rgb, vec3f(0.0));
-          let lightning_lum = vec3f(0.0);
-          // Energy-conserving albedo <= 0.99; during active precipitation (absorption_ratio > 0.02),
-          // softly deepen lower cloud-base absorption for rain-laden nimbus bottoms & distant virga
-          // while remaining bit-exact 0 change on dry weather (absorption <= 0.02).
-          let virga_boost =
-            (1.0 - smoothstep(0.0, 0.38, fine_s.height_frac)) *
-            clamp((p.irradiance_absorption.w - 0.02) * 2.2, 0.0, 0.42);
-          let rain_darken = clamp(
-            fine_s.rain * p.irradiance_absorption.w * 0.45 + virga_boost * (0.35 + 0.65 * fine_s.rain),
-            0.0,
-            0.48
-          );
-          let local_albedo = base_albedo * (1.0 - rain_darken);
-          let total_in_light = local_albedo * (direct_scatter + env_lum + lightning_lum);
+          let coalbedo = p.irradiance_absorption.w * (1.0 + fine_s.rain);
+          let local_albedo = clamp(1.0 - coalbedo, 0.5, 0.99);
+          let total_in_light = local_albedo * (direct_scatter + env_lum);
 
-          // Step-size-invariant Frostbite/WickedEngine analytical integration
           let contribution_w = accum_t * (1.0 - step_trans);
           accum_l += contribution_w * total_in_light;
           accum_t *= step_trans;
@@ -1067,7 +1166,6 @@ fn cloud_march_ray(
           zero_streak++;
           if (zero_streak >= 2u) {
             coarse = true;
-            cloud_depth_m = 0.0;
           }
         }
         t += step_len;
@@ -1075,15 +1173,9 @@ fn cloud_march_ray(
     }
   }
 
-  // Layer 2: High-Altitude Cirrus / Altostratus behind lower cumulus
-  if (has_layer2 && accum_t > 0.01) {
+  if (has_layer2 && accum_t > 0.015) {
     let cirrus = cloud_eval_cirrus(
-      origin_planet,
-      view_dir,
-      max_dist_m,
-      light_env.irr_cirrus,
-      light_env.sky_irr_hemi,
-      light_env.light_dir
+      origin_planet, view_dir, max_dist_m, light_env.irr_cirrus, light_env.sky_irr_hemi, light_env.light_dir
     );
     let c_alpha = 1.0 - cirrus.transmittance.x;
     if (c_alpha > 1e-4) {
@@ -1104,19 +1196,34 @@ fn cloud_march_ray(
     }
   }
 
-  // Smooth horizon blend (WickedEngine CalculateAtmosphereBlend)
   let mean_depth = select(max_dist_m, depth_weighted / max(depth_weight_sum, 1e-6), depth_weight_sum > 1e-5);
-  if (res.cloud_hit && mean_depth > 52000.0) {
-    let fade = smoothstep(92000.0, 52000.0, mean_depth);
-    accum_l *= fade;
-    accum_t = mix(1.0, accum_t, fade);
-  }
-
   res.luminance = max(accum_l, vec3f(0.0));
   res.transmittance = clamp(accum_t, 0.0, 1.0);
   res.mean_depth_m = mean_depth;
   res.front_depth_m = min(front_depth, mean_depth);
   return res;
+}
+
+fn cloud_march_ray(
+  origin_planet: vec3f,
+  view_dir: vec3f,
+  max_dist_m: f32,
+  jitter_01: f32,
+  pixel_rad: f32,
+  trans_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> CloudRayResult {
+  let light_env = cloud_prepare_light_env(trans_lut, lut_sampler);
+  let dc = cloud_prepare_density_consts();
+  let ms_a = clamp(cloud_parameters.wind_shear.w, 0.0, 0.82);
+  let ms_b = clamp(cloud_parameters.lighting.w, 0.15, 0.85);
+  let scat_w = vec4f(1.0, ms_a, ms_a * ms_a, ms_a * ms_a * ms_a);
+  let ext_s = vec4f(1.0, ms_b, ms_b * ms_b, ms_b * ms_b * ms_b);
+  let origin_local = origin_planet - vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
+  return cloud_march_ray_prepped(
+    origin_local, origin_planet, length(origin_planet), view_dir, max_dist_m,
+    jitter_01, pixel_rad, light_env, dc, scat_w, ext_s
+  );
 }
 `;
 

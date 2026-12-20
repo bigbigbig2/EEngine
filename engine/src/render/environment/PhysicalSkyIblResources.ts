@@ -505,11 +505,15 @@ export class PhysicalSkyIblResources {
       }
       return this.selection(this.active);
     }
-    const probeData = this.buildSkyProbeData(snapshot, cameraPosition, 0, SKY_RESOLUTION);
     const lightningActive =
       (snapshot.weather?.lightningBoltIntensity ?? 0) > 1e-4 ||
       (snapshot.weather?.lightningIntensity ?? 0) > 1e-4 ||
       (snapshot.celestial?.lightningSkyFlash ?? 0) > 1e-4;
+    const effectiveCameraPos: readonly [number, number, number] =
+      clouds === null && !lightningActive
+        ? [0, Math.round((cameraPosition[1] ?? 0) * 0.5) * 2, 0]
+        : cameraPosition;
+    const probeData = this.buildSkyProbeData(snapshot, effectiveCameraPos, 0, SKY_RESOLUTION);
     const key = `${snapshot.lutGeneration}:${snapshot.opticalRevision ?? 0}:${snapshot.celestialRevision ?? 0}:${snapshot.solarEnabled ? 1 : 0}:${new Uint32Array(probeData.buffer).join(",")}:${clouds?.key ?? "clear"}`;
     const skyLightingKey = `${snapshot.lutGeneration}:${snapshot.opticalRevision ?? 0}:${snapshot.celestialRevision ?? 0}:${snapshot.solarEnabled ? 1 : 0}:${snapshot.sunDirectionWorld.join(",")}:${(snapshot.sunIrradiance ?? []).join(",")}:${snapshot.skyLuminanceScale}:${snapshot.skyIblScale ?? 1}`;
     const lutViews = [luts.transmittance, luts.worldSkyView, luts.multiScattering];
@@ -522,7 +526,7 @@ export class PhysicalSkyIblResources {
         lutViews,
         lutSampler,
         snapshot,
-        cameraPosition,
+        effectiveCameraPos,
         key,
         skyLightingKey,
         scope,
@@ -552,7 +556,7 @@ export class PhysicalSkyIblResources {
     set.skyLightingKey = skyLightingKey;
     set.hasDynamicSky = lightningActive;
     this.pending.push(set);
-    this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, cameraPosition, clouds, -1);
+    this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, effectiveCameraPos, clouds, -1);
     return this.selection(set);
   }
 
@@ -609,101 +613,42 @@ export class PhysicalSkyIblResources {
       state = { active: null, job: null };
     }
 
-    // Only keep 6-stage progressive slicing for pure camera-anchor shifts (unchanged sun/sky lighting).
-    // When sun direction/irradiance or optical sky changes (e.g. dynamic time-of-day sweep), rebuild
-    // synchronously in 1 frame so sky IBL stays 0-frame coherent with direct sunlight (no stage-0 livelock).
-    const activeValid =
-      !reset &&
-      state.active !== null &&
-      !state.active.destroyed &&
-      state.active.skyLightingKey === skyLightingKey &&
-      state.active.lutSampler === lutSampler &&
-      state.active.lutViews.every((view, index) => view === lutViews[index]);
-
-    // First frame, explicit reset/LUT replacement, or sun/sky lighting change: build synchronously in 1 frame
-    // so the rendered image has 100% physically valid same-frame environment IBL.
-    if (!activeValid) {
-      if (this.pending.length >= SKY_CACHE_CAPACITY) {
-        throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
-      }
-      const set = state.job ? state.job.set : this.createSet(key, lutViews, lutSampler);
-      set.key = key;
-      set.skyLightingKey = skyLightingKey;
-      set.lutViews = lutViews;
-      set.lutSampler = lutSampler;
-      const created = state.job === null;
-      const job: ClearSkyJob = {
-        set,
-        key,
-        lutViews,
-        lutSampler,
-        snapshot,
-        position: [...position],
-        stage: 5
-      };
-      this.pending.push(set);
-      this.clearSteps.push({
-        scope,
-        state,
-        job,
-        hitSet: null,
-        cancelledSet: null,
-        created,
-        complete: true,
-        priorStage: state.job?.stage ?? 0
-      });
-      this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, position, null, -1);
-      return this.selection(set);
+    // M5 0-Frame Clear-Sky IBL: build synchronously in 0 frames whenever either lighting or probe anchor changes,
+    // completely retiring the legacy 6-stage progressive slicing so clear-sky and cloud-sky updates share 0-frame latency.
+    if (this.pending.length >= SKY_CACHE_CAPACITY) {
+      throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
     }
-
-    // Live clear-sky update while serving committed `state.active`: slice across 6 balanced
-    // stages (`stage 0..5`) to eliminate single-frame GGX prefilter P99 stalls.
-    if (!this.pending.includes(state.active!)) {
-      if (this.pending.length >= SKY_CACHE_CAPACITY) {
-        throw new RangeError("Physical sky batch exceeds four admitted probe scopes");
-      }
-      this.pending.push(state.active!);
-    }
-
-    let job = state.job;
-    let created = false;
-    const priorStage = job?.stage ?? 0;
-    if (
-      !job ||
-      job.key !== key ||
-      job.lutSampler !== lutSampler ||
-      job.lutViews.some((view, index) => view !== lutViews[index])
-    ) {
-      const set = job ? job.set : this.createSet(key, lutViews, lutSampler);
-      created = job === null;
-      set.key = key;
-      set.skyLightingKey = skyLightingKey;
-      set.lutViews = lutViews;
-      set.lutSampler = lutSampler;
-      job = {
-        set,
-        key,
-        lutViews,
-        lutSampler,
-        snapshot,
-        position: [...position],
-        stage: 0
-      };
-    }
-
-    const complete = job.stage === 5;
+    const cancelledSet = state.job ? state.job.set : null;
+    const set = this.createSet(key, lutViews, lutSampler);
+    set.key = key;
+    set.skyLightingKey = skyLightingKey;
+    set.lutViews = lutViews;
+    set.lutSampler = lutSampler;
+    const job: ClearSkyJob = {
+      set,
+      key,
+      lutViews,
+      lutSampler,
+      snapshot,
+      position: [...position],
+      stage: 5
+    };
+    recordNativeFact(encoder, "weather.iblStage", -1);
+    recordNativeFact(encoder, "weather.iblAge", 0);
+    recordNativeFact(encoder, "weather.iblPublishPending", 1);
+    this.pending.push(set);
     this.clearSteps.push({
       scope,
       state,
       job,
       hitSet: null,
-      cancelledSet: null,
-      created,
-      complete,
-      priorStage
+      cancelledSet,
+      created: true,
+      complete: true,
+      priorStage: 0
     });
-    this.encodeClearSkyStage(encoder, parameters, job.set, luts, lutSampler, job.snapshot, job.position, job.stage);
-    return this.selection(state.active!);
+    this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, position, null, -1);
+    return this.selection(set);
   }
 
   /** USGRF Pillar 1: 0-frame co-sourced SkyCloudField (64x64 Oct + LDS SH-L2 + analytic cloud-to-ground
@@ -1712,6 +1657,11 @@ export class PhysicalSkyIblResources {
   }
 
   private recycleSet(set: SkySet): void {
+    if (!this.destroyed && !set.destroyed && this.pool.length < SKY_CACHE_CAPACITY) {
+      set.bindGroups.clear();
+      this.pool.push(set);
+      return;
+    }
     this.destroySet(set);
   }
 }

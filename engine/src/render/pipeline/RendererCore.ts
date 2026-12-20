@@ -144,7 +144,6 @@ import {
 import { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import type { FogView } from "../environment/FogView.js";
-import type { LightShaftsPass } from "../environment/LightShaftsPass.js";
 import type { CloudView } from "../environment/CloudView.js";
 import type { AtmosphereView } from "../environment/AtmosphereView.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
@@ -432,9 +431,6 @@ export class Renderer {
     const cloudsEnabled = !bootstrap && cloudsSnapshot.enabled;
     const fogEnabled = !bootstrap && scene.volumetrics.enabled;
     const froxelFogActive = fogEnabled && scene.volumetrics.heightFog.froxelEnabled;
-    // Card I/M6 W2: Hard-cull duplicate screen-space LightShaftsPass (0 Pass / 0 B) whenever Froxel Fog is active.
-    const lightShaftsEnabled =
-      !bootstrap && world.physical !== null && scene.volumetrics.lightShaftsEnabled && !froxelFogActive;
     const precipFlags = this.scenePrecipitationFlags(scene);
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
@@ -470,18 +466,27 @@ export class Renderer {
     const hasRefractiveTransmission =
       !bootstrap && publication.hasRefractiveTransmission && runtime.refractiveInstanceCount > 0;
     const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
-    const localLightDemand = this.sceneLocalLightDemand(scene, localShadowsReady);
+    const rawLocalLightDemand = this.sceneLocalLightDemand(scene, localShadowsReady);
+    const hasTransmissiveLocalShadows =
+      (this.device.limits.maxStorageBuffersPerShaderStage ?? 8) >= 11 &&
+      rawLocalLightDemand.localShadowCasters &&
+      publication.hasTransparentShadowOptics;
+    const localLightDemand = {
+      ...rawLocalLightDemand,
+      hasTransmissiveShadowCasters: hasTransmissiveLocalShadows
+    };
     const localLightRouting = selectLocalLightRouting({
       localLightCount: localLightDemand.localLightCount,
       hasDirectionalLights: localLightDemand.hasDirectionalLights,
       hasShadowedRectAreaLights: localLightDemand.hasShadowedRectAreaLights,
-      hasLocalShadows: localLightDemand.localShadowCasters
+      hasLocalShadows: localLightDemand.localShadowCasters,
+      hasTransmissiveShadowCasters: hasTransmissiveLocalShadows
     });
     const localLightModeBucket =
       localLightRouting === "none"
         ? "none"
         : localLightRouting === "megaLightsV2"
-          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}`
+          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(hasTransmissiveLocalShadows)}`
           : `direct-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}`;
     const hasGroundCover =
       !bootstrap &&
@@ -494,7 +499,7 @@ export class Renderer {
       runtime.hasImpostors &&
       this._graphics.impostorAtlas.hasLayers &&
       scene.impostorSwitchPixels > 0;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasRefractiveTransmission}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasRefractiveTransmission}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -611,7 +616,6 @@ export class Renderer {
           masks: policy !== "bypass" && (hasOit || cloudsEnabled),
           clouds: cloudsEnabled,
           fog: world.physical !== null && fogEnabled,
-          lightShafts: lightShaftsEnabled,
           diagnostic: this.weatherDiagnosticsEnabled()
         })
       );
@@ -629,14 +633,30 @@ export class Renderer {
       } else if (hasSeparateTranslucency) {
         jobs.push(state.transparency.prepareSeparatePipelines());
       }
+      const wantSharedShadowVolume =
+        world.physical !== null &&
+        ((fogEnabled && scene.volumetrics.heightFog.shadows) ||
+          (!captureAmortizationOff("revert.m2-shv-decouple-fog") &&
+            hasTransparency &&
+            this._shadowVisibilityEnabled &&
+            scene.physical_environment.solarEnabled));
+      const wantShadowCwbvh =
+        globalIllumination ||
+        hasRefractiveTransmission ||
+        (froxelFogActive && publication.bins.length > 0) ||
+        (this._shadowVisibilityEnabled &&
+          (hasSunShadow ||
+            localLightDemand.hasShadowedRectAreaLights ||
+            hasTransmissiveLocalShadows ||
+            localLightDemand.localLightCount > 8));
       if (hasRefractiveTransmission) {
         const withFog = world.physical !== null && fogEnabled;
         jobs.push(
           state.solidGlassRefraction.prepare({ withCwbvh: false, withFog })
         );
-        if (globalIllumination) {
+        if (wantShadowCwbvh) {
           jobs.push(
-            state.solidGlassRefraction.prepare({ withCwbvh: true, withFog }),
+            state.solidGlassRefraction.prepare({ withCwbvh: true, withFog, withSharc: globalIllumination }),
             state.refractiveCaustics.prepare()
           );
         }
@@ -648,26 +668,14 @@ export class Renderer {
           state.clouds.prepare(this.weatherDiagnosticsEnabled())
         );
       }
-      const wantSharedShadowVolume =
-        world.physical !== null &&
-        ((fogEnabled && scene.volumetrics.heightFog.shadows) ||
-          (!captureAmortizationOff("revert.m2-shv-decouple-fog") &&
-            hasTransparency &&
-            this._shadowVisibilityEnabled &&
-            scene.physical_environment.solarEnabled));
-      const wantShadowCwbvh =
-        globalIllumination ||
-        (this._shadowVisibilityEnabled &&
-          (hasSunShadow ||
-            localLightDemand.hasShadowedRectAreaLights ||
-            localLightDemand.localLightCount > 8));
       if (world.physical && fogEnabled) {
         jobs.push(
           state.fog.prepare({
             shadows: shadow && scene.volumetrics.heightFog.shadows,
             localLights: scene.volumetrics.heightFog.localLighting && localLightRecords,
             sharedShadowVolume: wantSharedShadowVolume && shadow && scene.volumetrics.heightFog.shadows,
-            giCoupling: globalIllumination
+            giCoupling: globalIllumination,
+            shadowCwbvh: !globalIllumination && wantShadowCwbvh
           })
         );
       }
@@ -689,9 +697,6 @@ export class Renderer {
             })
           );
         }
-      }
-      if (lightShaftsEnabled) {
-        jobs.push(state.lightShafts.preparePipelines());
       }
       if (precipOcclusionEnabled) {
         jobs.push(state.precipitationOcclusion.preparePipelines());
@@ -1372,9 +1377,6 @@ export class Renderer {
             localLights: scene.volumetrics.heightFog.localLighting && localLights
           })
         );
-      }
-      if (scene.volumetrics.lightShaftsEnabled && !(scene.volumetrics.enabled && scene.volumetrics.heightFog.froxelEnabled)) {
-        jobs.push(this._defaultViewState.lightShafts.preparePipelines());
       }
     }
     if (shadowEnabled) {
@@ -2342,16 +2344,31 @@ export class Renderer {
   }
   /** Awaits any in-flight lazy deferred/shadow PSO compilations (deterministic captures & preset switches). */
   async waitForPendingPipelines(): Promise<void> {
-    const jobs: Promise<unknown>[] = [];
-    for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
-      if (state) {
-        jobs.push(state.surface.waitForPendingDeferredPipelines());
+    for (let pass = 0; pass < 4; pass++) {
+      const jobs: Promise<unknown>[] = [this.initialPipelinePreparation];
+      const nativeScenes = this._graphics?.render_world_if_created?.activeNativeMaterialScenes() ?? [];
+      for (const native of nativeScenes) {
+        jobs.push(native.waitForPendingRefresh());
       }
+      for (const state of new Set([this._defaultViewState, ...this.viewStates.values()])) {
+        if (!state) continue;
+        jobs.push(state.surface.waitForPendingDeferredPipelines());
+        jobs.push(state.fog.waitForPendingPipelines());
+        if (state.precipitationOcclusion.allocatedBytes > 0) {
+          jobs.push(state.precipitationOcclusion.preparePipelines());
+        }
+        const readiness = this.scenePipelineReadiness.get(state);
+        if (readiness) {
+          for (const entry of readiness.values()) {
+            if (entry.pending) jobs.push(entry.pending);
+          }
+        }
+      }
+      if (this._localVsmPass && !this._localVsmPass.pipelinesReady) {
+        jobs.push(this._localVsmPass.preparePipelines());
+      }
+      await Promise.all(jobs);
     }
-    if (this._localVsmPass && !this._localVsmPass.pipelinesReady) {
-      jobs.push(this._localVsmPass.preparePipelines());
-    }
-    await Promise.all(jobs);
   }
   /** Explicit exposure reset. Color/TAA invalidation does not reset metering. */
   resetExposure(view?: View): void {
@@ -2493,7 +2510,7 @@ export class Renderer {
       sssr: state.reflection?.lastProducts ?? null,
       multiDomainTerms: this._environmentResolve.lastMultiDomainTerms,
       cardIAllocations: {
-        lightShaftsBytes: state.lightShafts.allocatedBytes,
+        lightShaftsBytes: 0,
         solidGlassBytes: state.solidGlassRefraction.allocatedBytes,
         refractiveCausticsBytes: state.refractiveCaustics.allocatedBytes
       },
@@ -2850,36 +2867,6 @@ export class Renderer {
             }
             for (const item of replacements) {
               item.state.fog = item.next;
-            }
-            retireLater(replacements.map((item) => item.old));
-            results.push({
-              id: req.id,
-              ok: true,
-              rolledBack: false,
-              durationMs: Math.round((performance.now() - t0) * 100) / 100,
-              details: { views: replacements.length }
-            });
-            break;
-          }
-          case "light-shafts": {
-            const Ctor = resolveExport<typeof LightShaftsPass>(req, "LightShaftsPass");
-            const replacements: Array<{ state: ViewRenderState; next: LightShaftsPass; old: LightShaftsPass }> = [];
-            try {
-              await runValidated(async () => {
-                for (const state of viewStates) {
-                  const next = new Ctor(this.device, this._graphics.resource_accounting);
-                  await next.preparePipelines();
-                  replacements.push({ state, next, old: state.lightShafts });
-                }
-              });
-            } catch (error) {
-              for (const item of replacements) {
-                item.next.destroy();
-              }
-              throw error;
-            }
-            for (const item of replacements) {
-              item.state.lightShafts = item.next;
             }
             retireLater(replacements.map((item) => item.old));
             results.push({
@@ -3629,10 +3616,14 @@ export class Renderer {
       "texture-compression-bc",
       ...(config.requiredFeatures ?? [])
     ]);
-    const minStorageBuffers = Math.max(
-      VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE,
-      config.requiredLimits?.maxStorageBuffersPerShaderStage ?? 0
-    );
+    const requestedStorageBuffers = config.requiredLimits?.maxStorageBuffersPerShaderStage;
+    const minStorageBuffers =
+      requestedStorageBuffers !== undefined && requestedStorageBuffers >= 8
+        ? requestedStorageBuffers
+        : Math.max(
+            VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE,
+            requestedStorageBuffers ?? 0
+          );
     const adapterColorAttachmentBytes = Number(adapter.limits.maxColorAttachmentBytesPerSample ?? 32);
     const negotiatedColorAttachmentBytes =
       config.requiredLimits?.maxColorAttachmentBytesPerSample !== undefined
@@ -3772,16 +3763,18 @@ export class Renderer {
       const accounting = this._graphics.resource_accounting;
       this._vsmCapabilities = vsmCapabilities;
       this._vsm = VsmResources.create(device, vsmCapabilities, accounting);
-      this._vsmDepthBounds = new VsmDepthBoundsPass(device, accounting);
-      this._vsmReceiverDemand = new VsmReceiverDemandPass(
-        device,
-        config.diagnosticExperiment?.vsmReceiverDemand,
-        accounting
-      );
-      this._vsmAllocatePages = new VsmAllocatePagesPass(device, accounting);
-      this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
-      this._vsmInvalidation = new VsmInvalidationPass(device, accounting);
-      this._localVsmPass = new LocalVsmPass(this._graphics);
+      if (vsmCapabilities.profile !== "shadow-disabled") {
+        this._vsmDepthBounds = new VsmDepthBoundsPass(device, accounting);
+        this._vsmReceiverDemand = new VsmReceiverDemandPass(
+          device,
+          config.diagnosticExperiment?.vsmReceiverDemand,
+          accounting
+        );
+        this._vsmAllocatePages = new VsmAllocatePagesPass(device, accounting);
+        this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
+        this._vsmInvalidation = new VsmInvalidationPass(device, accounting);
+        this._localVsmPass = new LocalVsmPass(this._graphics);
+      }
     }
     this._frameCoordinator = new FrameCoordinator(this._graphics);
     this._frameCoordinator.onFrameAvailable.add(() => this.frameAvailable.send0());
@@ -4226,7 +4219,7 @@ export class Renderer {
       if (!this.worldTemplateTaken) {
         world = new WorldRenderState(
           this._vsm,
-          this._vsm ? this._vsmDepthBounds : null,
+          this._vsm && this._vsm.profile !== "shadow-disabled" ? this._vsmDepthBounds : null,
           this._environmentRuntime
         );
         this.worldTemplateTaken = true;
@@ -4243,7 +4236,9 @@ export class Renderer {
         }
         world = new WorldRenderState(
           this._vsm ? VsmResources.create(this.device, this._vsm.capabilities, this._graphics.resource_accounting) : null,
-          this._vsm ? new VsmDepthBoundsPass(this.device, this._graphics.resource_accounting) : null,
+          this._vsm && this._vsm.profile !== "shadow-disabled"
+            ? new VsmDepthBoundsPass(this.device, this._graphics.resource_accounting)
+            : null,
           physical
         );
       }
@@ -4875,7 +4870,6 @@ export class Renderer {
             masks: this.fsr3_enabled && observation.view.options.temporal !== false && clouds,
             clouds,
             fog: world.physical !== null && fog,
-            lightShafts: false,
             diagnostic: this.weatherDiagnosticsEnabled()
           })
         );
@@ -5236,15 +5230,12 @@ export class Renderer {
       const cloudsEnabled = !bootstrapShading && scene.physical_environment.weather.snapshot().enabled;
       const fogEnabled = !bootstrapShading && scene.volumetrics.enabled;
       const froxelFogActive = fogEnabled && scene.volumetrics.heightFog.froxelEnabled;
-      // Card I/M6 W2: Hard-cull duplicate screen-space LightShaftsPass (0 Pass / 0 B) whenever Froxel Fog is active.
-      const lightShaftsEnabled =
-        !bootstrapShading && world.physical !== null && scene.volumetrics.lightShaftsEnabled && !froxelFogActive;
       const precipFlags = this.scenePrecipitationFlags(scene);
       const precipitationOcclusionEnabled = !bootstrapShading && precipFlags.occlusionEnabled;
       const precipitationEnabled = !bootstrapShading && precipFlags.precipitationEnabled;
       const lightningBoltEnabled =
         !bootstrapShading && precipFlags.lightningBoltActive && state.lightningBolt.isPipelinePrepared;
-      const environmentSourceKey = `${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+      const environmentSourceKey = `${cloudsEnabled}/${fogEnabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
       if (state.environmentSourceKey !== environmentSourceKey) {
         state.invalidate();
         state.reflection?.invalidate();
@@ -5254,6 +5245,22 @@ export class Renderer {
         state.nativeTaa.invalidate();
         state.reflection?.invalidate();
       }
+      const weatherSnapEarly = scene.weather.snapshot();
+      const lightningFlashActive =
+        weatherSnapEarly.enabled &&
+        weatherSnapEarly.controls.lightningEnabled &&
+        (weatherSnapEarly.lightning.active || weatherSnapEarly.lightning.envelope > 1e-4);
+      const lightningEdgeOrActive = lightningFlashActive || state.lastLightningFlashActive;
+      if (lightningEdgeOrActive) {
+        state.lightningEpoch = (state.lightningEpoch + 1) >>> 0;
+        state.temporal.histories.invalidateNames(["color"], "explicit");
+        state.nativeTaa.invalidate();
+        state.reflection?.invalidate();
+        state.prevLit.invalidate();
+      }
+      batch.commits.push(() => {
+        state.lastLightningFlashActive = lightningFlashActive;
+      });
       const scenePrepare = command.diagnostics?.beginCpu(10);
       const canRetainColor =
         temporalPolicy === state.temporalPolicy &&
@@ -5344,7 +5351,7 @@ export class Renderer {
           [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
           !bootstrapShading && environmentSource === "physical" && runtime.nativeMaterials!.hasLit,
           state,
-          cameraCut || cameraChanged || state.resetPending,
+          cameraCut || cameraChanged || state.resetPending || lightningEdgeOrActive,
           state.atmosphereView,
           undefined,
           cloudsEnabled
@@ -5538,20 +5545,26 @@ export class Renderer {
           environmentEpoch:
             environmentSource === "authored"
               ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
-              : (environmentGeneration ?? world.physical?.queryGeneration ?? 0),
-          resetHistory: cameraCut || cameraChanged,
+              : (((environmentGeneration ?? world.physical?.queryGeneration ?? 0) + state.lightningEpoch * 0x10000) & 0x7fffffff) >>> 0,
+          resetHistory: cameraCut || cameraChanged || lightningEdgeOrActive,
           // Prepared transactions join this frame's submit and run their pre-finish work after GI.
           trailingTransactions: this._frameCoordinator.hasPendingTransactions
         });
       } else {
         const sunPe = scene.physical_environment;
+        const hasSceneProducts = (this._publications.get(scene)?.products.length ?? 0) > 0;
+        const hasSceneRefractive =
+          (runtime.nativeMaterials?.hasRefractiveTransmission ?? false) && runtime.refractiveInstanceCount > 0;
         const wantShadowAccel =
-          this._shadowVisibilityEnabled &&
           !bootstrapShading &&
-          hasLit &&
-          ((world.physical !== null && sunPe.solarEnabled && sunPe.sunDirectionWorld[1]! > -0.15) ||
-            environment.lights.hasShadowedRectAreaLights ||
-            environment.lights.activeLocalLightIds.length > 8);
+          hasSceneProducts &&
+          (froxelFogActive ||
+            hasSceneRefractive ||
+            (this._shadowVisibilityEnabled &&
+              hasLit &&
+              ((world.physical !== null && sunPe.solarEnabled && sunPe.sunDirectionWorld[1]! > -0.15) ||
+                environment.lights.hasShadowedRectAreaLights ||
+                environment.lights.activeLocalLightIds.length > 8)));
         if (world.shadowAccel !== null && (!wantShadowAccel || world.shadowAccel.retired)) {
           world.shadowAccel.retire(world.lastFence);
           world.shadowAccel = null;
@@ -5930,11 +5943,396 @@ export class Renderer {
         !bootstrapShading &&
         (runtime.nativeMaterials?.hasSeparateTranslucency ?? false) &&
         runtime.separateTranslucencyCount > 0;
-      const hasRefractiveTransmission =
+      const sceneHasRefractive =
         !bootstrapShading &&
         (runtime.nativeMaterials?.hasRefractiveTransmission ?? false) &&
         runtime.refractiveInstanceCount > 0;
-      const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
+      const viewVisibility = (() => {
+        const vp = view.gpu_camera_state.viewProjectionMatrix;
+        const camX = camera.worldMatrix[12]!;
+        const camY = camera.worldMatrix[13]!;
+        const camZ = camera.worldMatrix[14]!;
+        const hasVp = vp != null && vp.length >= 16;
+        const r0x = hasVp ? vp[0]! : 0, r0y = hasVp ? vp[4]! : 0, r0z = hasVp ? vp[8]! : 0, r0w = hasVp ? vp[12]! : 0;
+        const r1x = hasVp ? vp[1]! : 0, r1y = hasVp ? vp[5]! : 0, r1z = hasVp ? vp[9]! : 0, r1w = hasVp ? vp[13]! : 0;
+        const r2x = hasVp ? vp[2]! : 0, r2y = hasVp ? vp[6]! : 0, r2z = hasVp ? vp[10]! : 0, r2w = hasVp ? vp[14]! : 0;
+        const r3x = hasVp ? vp[3]! : 0, r3y = hasVp ? vp[7]! : 0, r3z = hasVp ? vp[11]! : 0, r3w = hasVp ? vp[15]! : 0;
+        const planes = [
+          [r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w],
+          [r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w],
+          [r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w],
+          [r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w],
+          [r2x, r2y, r2z, r2w],
+          [r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w]
+        ] as const;
+        const boxInFrustum = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): boolean => {
+          if (!hasVp) return true;
+          for (let i = 0; i < 6; i++) {
+            const p = planes[i]!;
+            const a = p[0]!, b = p[1]!, c = p[2]!, d = p[3]!;
+            if (a * (a >= 0 ? x1 : x0) + b * (b >= 0 ? y1 : y0) + c * (c >= 0 ? z1 : z0) + d < 0) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const pe = scene.physical_environment;
+        const sunDir = pe.sunDirectionWorld;
+        const sx = sunDir[0]!, sy = sunDir[1]!, sz = sunDir[2]!;
+        const sunActive = world.physical !== null && pe.solarEnabled && sy > -0.15;
+        // Exact Minkowski frustum-plane sun-cone test: true iff exists P in view frustum and t in [0, tMax]
+        // such that P + t * sunDir intersects [x0..x1, y0..y1, z0..z1].
+        const boxInSunCone = (
+          x0: number, y0: number, z0: number,
+          x1: number, y1: number, z1: number,
+          tMax: number
+        ): boolean => {
+          if (!hasVp) return true;
+          if (!sunActive) return boxInFrustum(x0, y0, z0, x1, y1, z1);
+          // Test the 5 finite frustum planes (left, right, bottom, top, near; Reverse-Z plane 5 is also near/far safe).
+          for (let i = 0; i < 6; i++) {
+            const p = planes[i]!;
+            const a = p[0]!, b = p[1]!, c = p[2]!, d = p[3]!;
+            const maxOnBox = a * (a >= 0 ? x1 : x0) + b * (b >= 0 ? y1 : y0) + c * (c >= 0 ? z1 : z0) + d;
+            const sunDot = a * sx + b * sy + c * sz;
+            const coneGain = sunDot < 0 ? -tMax * sunDot : 0;
+            if (maxOnBox + coneGain < 0) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        let sceneMinY = Infinity;
+        for (const mesh of scene.instances.instances) {
+          const bb = mesh.bounding_box;
+          if (bb.length >= 6 && Number.isFinite(bb[1]!) && bb[1]! <= bb[4]! && bb[1]! < sceneMinY) {
+            sceneMinY = bb[1]!;
+          }
+        }
+        const groundY = Number.isFinite(sceneMinY) ? sceneMinY : 0;
+
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        let foundTransCaster = false;
+        let allTransMinX = Infinity, allTransMinY = Infinity, allTransMinZ = Infinity;
+        let allTransMaxX = -Infinity, allTransMaxY = -Infinity, allTransMaxZ = -Infinity;
+        let foundAnyTransCaster = false;
+        let maxVisDistSq = 0;
+        let visMinX = Infinity, visMinY = Infinity, visMinZ = Infinity;
+        let visMaxX = -Infinity, visMaxY = -Infinity, visMaxZ = -Infinity;
+        let hasVisibleRefractiveSurface = false;
+        let visibleRefractiveTileBudget = 0;
+        const tilesW = Math.max(1, Math.ceil(width / 8));
+        const tilesH = Math.max(1, Math.ceil(height / 8));
+        const fullTiles = tilesW * tilesH;
+        let rCastMinX = Infinity, rCastMinY = Infinity, rCastMinZ = Infinity;
+        let rCastMaxX = -Infinity, rCastMaxY = -Infinity, rCastMaxZ = -Infinity;
+        let foundRefractiveBounds = false;
+        const straightTintBoxes: Array<{
+          readonly min: readonly [number, number, number];
+          readonly max: readonly [number, number, number];
+        }> = [];
+        const opaqueShadowBoxes: Array<readonly [number, number, number, number, number, number]> = [];
+        const visRefrScreenBoxes: Array<{ u0: number; u1: number; v0: number; v1: number; convex: boolean }> = [];
+        let multiSlabColsMask = 0;
+        const markColsRange = (uLo: number, uHi: number): void => {
+          const c0 = Math.max(0, Math.min(31, Math.floor(Math.max(0, uLo) * 32)));
+          const c1 = Math.max(0, Math.min(31, Math.floor(Math.min(0.999999, uHi) * 32)));
+          for (let c = c0; c <= c1; c++) {
+            multiSlabColsMask = (multiSlabColsMask | (1 << c)) >>> 0;
+          }
+        };
+        const refractiveItems: Array<{
+          readonly min: readonly [number, number, number];
+          readonly max: readonly [number, number, number];
+          readonly distSq: number;
+          readonly convex: boolean;
+        }> = [];
+
+        for (const mesh of scene.instances.instances) {
+          const bb = mesh.bounding_box;
+          const bbValid =
+            bb.length >= 6 &&
+            Number.isFinite(bb[0]!) &&
+            Number.isFinite(bb[3]!) &&
+            bb[0]! <= bb[3]! &&
+            bb[1]! <= bb[4]! &&
+            bb[2]! <= bb[5]!;
+          if (!bbValid) {
+            continue;
+          }
+          const x0 = bb[0]!, y0 = bb[1]!, z0 = bb[2]!, x1 = bb[3]!, y1 = bb[4]!, z1 = bb[5]!;
+          const inFrustum = boxInFrustum(x0, y0, z0, x1, y1, z1);
+          if (inFrustum) {
+            if (x0 < visMinX) visMinX = x0;
+            if (y0 < visMinY) visMinY = y0;
+            if (z0 < visMinZ) visMinZ = z0;
+            if (x1 > visMaxX) visMaxX = x1;
+            if (y1 > visMaxY) visMaxY = y1;
+            if (z1 > visMaxZ) visMaxZ = z1;
+            const fx = Math.max(Math.abs(x0 - camX), Math.abs(x1 - camX));
+            const fy = Math.max(Math.abs(y0 - camY), Math.abs(y1 - camY));
+            const fz = Math.max(Math.abs(z0 - camZ), Math.abs(z1 - camZ));
+            const d2 = fx * fx + fy * fy + fz * fz;
+            if (d2 > maxVisDistSq) {
+              maxVisDistSq = d2;
+            }
+          }
+          const mat = mesh.material as
+            | {
+                transparent?: boolean;
+                transmission_factor?: number;
+                thickness_factor?: number;
+                roughness_factor?: number;
+                roughness?: number;
+                diffuse_color?: { readonly a?: number };
+              }
+            | undefined;
+          const isRefractive = Boolean(mat && Number(mat.transmission_factor) > 0);
+          const isOpaqueShadow = Boolean(mesh.castShadow && mat && !mat.transparent && !isRefractive);
+          if (sceneHasRefractive && isOpaqueShadow) {
+            opaqueShadowBoxes.push([x0, y0, z0, x1, y1, z1]);
+          }
+          if (sceneHasRefractive && isRefractive && inFrustum) {
+            hasVisibleRefractiveSurface = true;
+            const meshConvex = mesh.geometry?.isConvexSolid() === true;
+            if (!hasVp) {
+              visibleRefractiveTileBudget = fullTiles;
+              multiSlabColsMask = 0xffffffff;
+            } else {
+              let sxMin = 1;
+              let sxMax = -1;
+              let syMin = 1;
+              let syMax = -1;
+              let crossesNear = false;
+              for (let cx = 0; cx < 2; cx++) {
+                const px = cx === 0 ? x0 : x1;
+                for (let cy = 0; cy < 2; cy++) {
+                  const py = cy === 0 ? y0 : y1;
+                  for (let cz = 0; cz < 2; cz++) {
+                    const pz = cz === 0 ? z0 : z1;
+                    const cw = vp[3]! * px + vp[7]! * py + vp[11]! * pz + vp[15]!;
+                    if (cw <= 0.05) {
+                      crossesNear = true;
+                      break;
+                    }
+                    const invW = 1.0 / cw;
+                    const nx = (vp[0]! * px + vp[4]! * py + vp[8]! * pz + vp[12]!) * invW;
+                    const ny = (vp[1]! * px + vp[5]! * py + vp[9]! * pz + vp[13]!) * invW;
+                    if (nx < sxMin) sxMin = nx;
+                    if (nx > sxMax) sxMax = nx;
+                    if (ny < syMin) syMin = ny;
+                    if (ny > syMax) syMax = ny;
+                  }
+                  if (crossesNear) break;
+                }
+                if (crossesNear) break;
+              }
+              if (crossesNear || sxMin > sxMax) {
+                visibleRefractiveTileBudget = fullTiles;
+                multiSlabColsMask = 0xffffffff;
+              } else {
+                const u0 = Math.max(0, Math.min(1, sxMin * 0.5 + 0.5));
+                const u1 = Math.max(0, Math.min(1, sxMax * 0.5 + 0.5));
+                const v0 = Math.max(0, Math.min(1, 0.5 - syMax * 0.5));
+                const v1 = Math.max(0, Math.min(1, 0.5 - syMin * 0.5));
+                if (visibleRefractiveTileBudget < fullTiles) {
+                  const tw = Math.min(tilesW, Math.ceil((u1 - u0) * tilesW) + 2);
+                  const th = Math.min(tilesH, Math.ceil((v1 - v0) * tilesH) + 2);
+                  visibleRefractiveTileBudget = Math.min(fullTiles, visibleRefractiveTileBudget + Math.max(0, tw * th));
+                }
+                if (!meshConvex) {
+                  markColsRange(u0 - 0.03, u1 + 0.03);
+                }
+                visRefrScreenBoxes.push({ u0, u1, v0, v1, convex: meshConvex });
+              }
+            }
+          }
+          if (!mesh.castShadow || !mat || (!mat.transparent && !isRefractive)) {
+            continue;
+          }
+          const matThick = Number(mat.thickness_factor ?? 0);
+          const matRough = Number(mat.roughness_factor ?? mat.roughness ?? 0);
+          // All shadow-casting transparent/refractive instances are excluded from VSM/LocalVSM depth raster
+          // and MUST be included in transparentCasterBounds & localLightsOverlapTransparentCasters so
+          // SunShadowPass & MegaLightsV2 CWBVH-8 evaluate both tinted sheet/slab transmission and smooth
+          // solid-glass direct-light umbra occlusion (roughPass == 0) around RefractiveCausticsPass focal spots.
+          const dropH = Math.max(0.5, y1 - groundY);
+          const sunTMax = Math.min(64.0, dropH / Math.max(sy, 0.08) + 2.0);
+          straightTintBoxes.push({
+            min: [x0, y0, z0] as const,
+            max: [x1, y1, z1] as const
+          });
+          foundAnyTransCaster = true;
+          if (boxInSunCone(x0, y0, z0, x1, y1, z1, sunTMax)) {
+            if (x0 < minX) minX = x0;
+            if (y0 < minY) minY = y0;
+            if (z0 < minZ) minZ = z0;
+            if (x1 > maxX) maxX = x1;
+            if (y1 > maxY) maxY = y1;
+            if (z1 > maxZ) maxZ = z1;
+            foundTransCaster = true;
+          }
+
+          if (sceneHasRefractive && isRefractive) {
+            const causticPad = Math.min(5.0, dropH * 1.15 + 0.5);
+            const nearCamSq =
+              (0.5 * (x0 + x1) - camX) ** 2 +
+              (0.5 * (y0 + y1) - camY) ** 2 +
+              (0.5 * (z0 + z1) - camZ) ** 2;
+            if (
+              nearCamSq <= 28 * 28 &&
+              (inFrustum || boxInSunCone(x0 - causticPad, y0, z0 - causticPad, x1 + causticPad, y1, z1 + causticPad, sunTMax))
+            ) {
+              if (x0 < rCastMinX) rCastMinX = x0;
+              if (y0 < rCastMinY) rCastMinY = y0;
+              if (z0 < rCastMinZ) rCastMinZ = z0;
+              if (x1 > rCastMaxX) rCastMaxX = x1;
+              if (y1 > rCastMaxY) rCastMaxY = y1;
+              if (z1 > rCastMaxZ) rCastMaxZ = z1;
+              foundRefractiveBounds = true;
+              const matTrans = Number(mat.transmission_factor ?? 0);
+              if (matTrans >= 0.95 && matThick > 1e-5 && matRough < 0.22) {
+                refractiveItems.push({
+                  min: [x0, y0, z0] as const,
+                  max: [x1, y1, z1] as const,
+                  distSq: nearCamSq,
+                  convex: mesh.geometry?.isConvexSolid() === true
+                });
+              }
+            }
+          }
+        }
+
+        let localLightsOverlapTransparentCasters = false;
+        if (foundAnyTransCaster && straightTintBoxes.length > 0) {
+          const hasVis = visMinX <= visMaxX;
+          for (const light of scene.lights.elements) {
+            if (!light.casts_shadow || !(light.intensity > 0)) {
+              continue;
+            }
+            if ((light as { isDirectionalLight?: boolean }).isDirectionalLight === true) {
+              continue;
+            }
+            const wm = light.worldMatrix;
+            const lx = wm[12]!;
+            const ly = wm[13]!;
+            const lz = wm[14]!;
+            const rawRange = Number((light as { distance?: number }).distance ?? 0);
+            const effRange =
+              rawRange > 0 && rawRange < 1e9
+                ? rawRange
+                : Math.min(36.0, Math.max(6.0, Math.sqrt(Math.max(Number(light.intensity), 0) / 0.015)));
+            const lPad =
+              Math.max(
+                Number((light as { width?: number }).width ?? 0),
+                Number((light as { height?: number }).height ?? 0),
+                Number((light as { radius?: number }).radius ?? 0)
+              ) *
+                0.6 +
+              0.5;
+            const reachSq = (effRange + 2.0) * (effRange + 2.0);
+            for (const tb of straightTintBoxes) {
+              if (hasVis) {
+                const segMinX = Math.min(visMinX, lx - lPad);
+                const segMaxX = Math.max(visMaxX, lx + lPad);
+                const segMinY = Math.min(visMinY, ly - lPad);
+                const segMaxY = Math.max(visMaxY, ly + lPad);
+                const segMinZ = Math.min(visMinZ, lz - lPad);
+                const segMaxZ = Math.max(visMaxZ, lz + lPad);
+                if (
+                  segMaxX < tb.min[0] ||
+                  segMinX > tb.max[0] ||
+                  segMaxY < tb.min[1] ||
+                  segMinY > tb.max[1] ||
+                  segMaxZ < tb.min[2] ||
+                  segMinZ > tb.max[2]
+                ) {
+                  continue;
+                }
+              }
+              const cx = Math.max(tb.min[0], Math.min(lx, tb.max[0]));
+              const cy = Math.max(tb.min[1], Math.min(ly, tb.max[1]));
+              const cz = Math.max(tb.min[2], Math.min(lz, tb.max[2]));
+              const dx = lx - cx;
+              const dy = ly - cy;
+              const dz = lz - cz;
+              if (dx * dx + dy * dy + dz * dz <= reachSq) {
+                localLightsOverlapTransparentCasters = true;
+                if (tb.min[0] < allTransMinX) allTransMinX = tb.min[0];
+                if (tb.min[1] < allTransMinY) allTransMinY = tb.min[1];
+                if (tb.min[2] < allTransMinZ) allTransMinZ = tb.min[2];
+                if (tb.max[0] > allTransMaxX) allTransMaxX = tb.max[0];
+                if (tb.max[1] > allTransMaxY) allTransMaxY = tb.max[1];
+                if (tb.max[2] > allTransMaxZ) allTransMaxZ = tb.max[2];
+              }
+            }
+          }
+        }
+        if (!foundTransCaster && localLightsOverlapTransparentCasters && allTransMinX <= allTransMaxX) {
+          minX = allTransMinX; minY = allTransMinY; minZ = allTransMinZ;
+          maxX = allTransMaxX; maxY = allTransMaxY; maxZ = allTransMaxZ;
+          foundTransCaster = true;
+        }
+        if (multiSlabColsMask !== 0xffffffff && visRefrScreenBoxes.length > 1) {
+          // Multiple refractive solids in view can deflect rays >60 deg laterally into non-overlapping neighbors
+          // (e.g., prism TIR -> partial slabs / lens); enable multi-slab traversal across all visible columns.
+          multiSlabColsMask = 0xffffffff;
+        }
+        refractiveItems.sort((a, b) => a.distSq - b.distSq);
+        const isCasterSunClear = (cMin: readonly [number, number, number], cMax: readonly [number, number, number]): boolean => {
+          if (!sunActive || sy <= 0.05) return false;
+          const tReach = 18.0;
+          const eMinX = Math.min(cMin[0], cMin[0] + sx * tReach) - 0.02;
+          const eMaxX = Math.max(cMax[0], cMax[0] + sx * tReach) + 0.02;
+          const eMinY = cMin[1] + 0.02;
+          const eMaxY = cMax[1] + sy * tReach + 0.02;
+          const eMinZ = Math.min(cMin[2], cMin[2] + sz * tReach) - 0.02;
+          const eMaxZ = Math.max(cMax[2], cMax[2] + sz * tReach) + 0.02;
+          for (let bi = 0; bi < opaqueShadowBoxes.length; bi++) {
+            const ob = opaqueShadowBoxes[bi]!;
+            if (ob[4] <= cMin[1] + 0.02) continue;
+            if (
+              ob[3] >= eMinX && ob[0] <= eMaxX &&
+              ob[4] >= eMinY && ob[1] <= eMaxY &&
+              ob[5] >= eMinZ && ob[2] <= eMaxZ
+            ) {
+              return false;
+            }
+          }
+          return true;
+        };
+        return {
+          hasVisibleRefractiveSurface,
+          maxVisibleRefractiveTilesHint: hasVisibleRefractiveSurface ? Math.max(64, visibleRefractiveTileBudget) : 0,
+          multiSlabRefractiveColsMask: multiSlabColsMask >>> 0,
+          refractiveCasterBounds: foundRefractiveBounds
+            ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
+            : null,
+          refractiveCasters: refractiveItems.map(({ min, max, convex }) => ({
+            min,
+            max,
+            singleConvex: convex,
+            sunUnoccluded: isCasterSunClear(min, max),
+            opaqueBlockers: opaqueShadowBoxes
+          })),
+          transparentCasterBounds: foundTransCaster
+            ? {
+                min: [minX, minY, minZ] as const,
+                max: [maxX, maxY, maxZ] as const,
+                sceneMinY: groundY
+              }
+            : null,
+          localLightsOverlapTransparentCasters,
+          maxVisibleReceiverDistM: maxVisDistSq > 0 ? Math.sqrt(maxVisDistSq) : Infinity
+        };
+      })();
+      const hasRefractiveTransmission =
+        sceneHasRefractive && viewVisibility.hasVisibleRefractiveSurface;
+      const hasRefractiveCaustics =
+        sceneHasRefractive && viewVisibility.refractiveCasters.length > 0;
+      const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission || hasRefractiveCaustics;
       if (!hasSeparateTranslucency) {
         state.transparency.releaseSeparateHistory(command.gpuDone);
       }
@@ -5949,6 +6347,7 @@ export class Renderer {
         hasOit,
         hasSeparateTranslucency,
         hasRefractiveTransmission,
+        hasRefractiveCaustics,
         clouds: hasClouds,
         debugView: this._render_debug_view
       });
@@ -6168,7 +6567,7 @@ export class Renderer {
               inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
               frameIndex,
               lightningFlash: weatherSnap.enabled ? weatherSnap.lightning.fogFlashRgb : undefined,
-              resetHistory: cameraCut || cameraChanged || state.resetPending
+              resetHistory: cameraCut || cameraChanged || state.resetPending || lightningEdgeOrActive
             }
           )
         : null;
@@ -6189,6 +6588,8 @@ export class Renderer {
             rainIntensity:
               weatherSnap.precipitation.type === "rain" ? weatherSnap.precipitation.intensity : 0,
             timeSeconds: envSnap.timeSeconds,
+            deltaSeconds: timeDeltaSeconds,
+            revertClipmapCoat: captureAmortizationOff("revert.m5-weather-clipmap-coat"),
             snowSlopeThreshold: weatherSnap.surfaceTuning.snowSlopeThreshold,
             puddleScale: weatherSnap.surfaceTuning.puddleScale,
             rippleIntensity: weatherSnap.surfaceTuning.rippleIntensity,
@@ -6285,6 +6686,7 @@ export class Renderer {
         reflectionReset:
           cameraCut ||
           cameraChanged ||
+          lightningEdgeOrActive ||
           !state.seed.frame.previousValid ||
           (reflectionEnabled && effectiveAmbientOcclusionChanged),
         reflectionDebugLobe: this._reflectionDebugLobe,
@@ -6355,198 +6757,83 @@ export class Renderer {
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
         refractiveCausticsOwner: state.refractiveCaustics,
-        refractiveCasterBounds: (() => {
-          if (!hasRefractiveTransmission) {
-            return null;
+        hasVisibleRefractiveSurface: viewVisibility.hasVisibleRefractiveSurface,
+        maxVisibleRefractiveTilesHint: viewVisibility.maxVisibleRefractiveTilesHint,
+        multiSlabRefractiveColsMask: viewVisibility.multiSlabRefractiveColsMask,
+        refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
+        refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
+        refractivePunctualLights: (() => {
+          if (!hasRefractiveTransmission && !hasRefractiveCaustics) {
+            return undefined;
           }
-          let minX = Infinity;
-          let minY = Infinity;
-          let minZ = Infinity;
-          let maxX = -Infinity;
-          let maxY = -Infinity;
-          let maxZ = -Infinity;
-          let found = false;
-          for (const mesh of scene.instances.instances) {
-            if (!mesh.castShadow) {
-              continue;
-            }
-            const mat = mesh.material as { transmission_factor?: number } | undefined;
-            if (!mat || !(Number(mat.transmission_factor) > 0)) {
-              continue;
-            }
-            const bb = mesh.bounding_box;
-            if (
-              bb.length >= 6 &&
-              Number.isFinite(bb[0]!) &&
-              Number.isFinite(bb[3]!) &&
-              bb[0]! <= bb[3]! &&
-              bb[1]! <= bb[4]! &&
-              bb[2]! <= bb[5]!
-            ) {
-              if (bb[0]! < minX) minX = bb[0]!;
-              if (bb[1]! < minY) minY = bb[1]!;
-              if (bb[2]! < minZ) minZ = bb[2]!;
-              if (bb[3]! > maxX) maxX = bb[3]!;
-              if (bb[4]! > maxY) maxY = bb[4]!;
-              if (bb[5]! > maxZ) maxZ = bb[5]!;
-              found = true;
-            }
-          }
-          return found ? { min: [minX, minY, minZ] as const, max: [maxX, maxY, maxZ] as const } : null;
-        })(),
-        ...(() => {
-          let minX = Infinity;
-          let minY = Infinity;
-          let minZ = Infinity;
-          let maxX = -Infinity;
-          let maxY = -Infinity;
-          let maxZ = -Infinity;
-          let sceneMinY = Infinity;
-          let maxVisDistSq = 0;
-          let visMinX = Infinity;
-          let visMinY = Infinity;
-          let visMinZ = Infinity;
-          let visMaxX = -Infinity;
-          let visMaxY = -Infinity;
-          let visMaxZ = -Infinity;
-          let found = false;
-          const vp = view.gpu_camera_state.viewProjectionMatrix;
           const camX = camera.worldMatrix[12]!;
           const camY = camera.worldMatrix[13]!;
           const camZ = camera.worldMatrix[14]!;
-          const hasVp = vp != null && vp.length >= 16;
-          const r0x = hasVp ? vp[0]! : 0, r0y = hasVp ? vp[4]! : 0, r0z = hasVp ? vp[8]! : 0, r0w = hasVp ? vp[12]! : 0;
-          const r1x = hasVp ? vp[1]! : 0, r1y = hasVp ? vp[5]! : 0, r1z = hasVp ? vp[9]! : 0, r1w = hasVp ? vp[13]! : 0;
-          const r2x = hasVp ? vp[2]! : 0, r2y = hasVp ? vp[6]! : 0, r2z = hasVp ? vp[10]! : 0, r2w = hasVp ? vp[14]! : 0;
-          const r3x = hasVp ? vp[3]! : 0, r3y = hasVp ? vp[7]! : 0, r3z = hasVp ? vp[11]! : 0, r3w = hasVp ? vp[15]! : 0;
-          const boxOutside = (a: number, b: number, c: number, d: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): boolean =>
-            a * (a >= 0 ? x1 : x0) + b * (b >= 0 ? y1 : y0) + c * (c >= 0 ? z1 : z0) + d < 0;
-          for (const mesh of scene.instances.instances) {
-            const bb = mesh.bounding_box;
-            const bbValid =
-              bb.length >= 6 &&
-              Number.isFinite(bb[0]!) &&
-              Number.isFinite(bb[3]!) &&
-              bb[0]! <= bb[3]! &&
-              bb[1]! <= bb[4]! &&
-              bb[2]! <= bb[5]!;
-            if (bbValid) {
-              if (bb[1]! < sceneMinY) {
-                sceneMinY = bb[1]!;
-              }
-              if (
-                !hasVp ||
-                !(
-                  boxOutside(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
-                  boxOutside(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
-                  boxOutside(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
-                  boxOutside(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
-                  boxOutside(r2x, r2y, r2z, r2w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!) ||
-                  boxOutside(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w, bb[0]!, bb[1]!, bb[2]!, bb[3]!, bb[4]!, bb[5]!)
-                )
-              ) {
-                if (bb[0]! < visMinX) visMinX = bb[0]!;
-                if (bb[1]! < visMinY) visMinY = bb[1]!;
-                if (bb[2]! < visMinZ) visMinZ = bb[2]!;
-                if (bb[3]! > visMaxX) visMaxX = bb[3]!;
-                if (bb[4]! > visMaxY) visMaxY = bb[4]!;
-                if (bb[5]! > visMaxZ) visMaxZ = bb[5]!;
-                const fx = Math.max(Math.abs(bb[0]! - camX), Math.abs(bb[3]! - camX));
-                const fy = Math.max(Math.abs(bb[1]! - camY), Math.abs(bb[4]! - camY));
-                const fz = Math.max(Math.abs(bb[2]! - camZ), Math.abs(bb[5]! - camZ));
-                const d2 = fx * fx + fy * fy + fz * fz;
-                if (d2 > maxVisDistSq) {
-                  maxVisDistSq = d2;
-                }
-              }
-            }
-            if (!mesh.castShadow || !bbValid) {
+          const candidates: Array<{
+            readonly score: number;
+            readonly spec: import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput;
+          }> = [];
+          for (const light of scene.lights.elements) {
+            const anyLight = light as {
+              isPointLight?: boolean;
+              isSpotLight?: boolean;
+              intensity: number;
+              distance?: number;
+              radius?: number;
+              casts_shadow: boolean;
+              color: { r: number; g: number; b: number };
+              worldMatrix: ArrayLike<number>;
+              forward?: { x: number; y: number; z: number };
+              angle?: number;
+              penumbra?: number;
+            };
+            const isSpot = anyLight.isSpotLight === true;
+            const isPoint = anyLight.isPointLight === true;
+            if ((!isSpot && !isPoint) || !(anyLight.intensity > 0)) {
               continue;
             }
-            const mat = mesh.material as { transparent?: boolean; transmission_factor?: number } | undefined;
-            if (!mat || (!mat.transparent && !(Number(mat.transmission_factor) > 0))) {
+            const cr = anyLight.color.r * anyLight.intensity;
+            const cg = anyLight.color.g * anyLight.intensity;
+            const cb = anyLight.color.b * anyLight.intensity;
+            const peak = Math.max(cr, cg, cb);
+            if (!(peak > 1e-4)) {
               continue;
             }
-            if (bb[0]! < minX) minX = bb[0]!;
-            if (bb[1]! < minY) minY = bb[1]!;
-            if (bb[2]! < minZ) minZ = bb[2]!;
-            if (bb[3]! > maxX) maxX = bb[3]!;
-            if (bb[4]! > maxY) maxY = bb[4]!;
-            if (bb[5]! > maxZ) maxZ = bb[5]!;
-            found = true;
-          }
-          const transparentCasterBounds = found
-            ? {
-                min: [minX, minY, minZ] as const,
-                max: [maxX, maxY, maxZ] as const,
-                sceneMinY: Number.isFinite(sceneMinY) ? sceneMinY : minY
-              }
-            : null;
-          let localLightsOverlapTransparentCasters = false;
-          if (transparentCasterBounds !== null) {
-            const hasVis = visMinX <= visMaxX;
-            for (const light of scene.lights.elements) {
-              if (!light.casts_shadow || !(light.intensity > 0)) {
-                continue;
-              }
-              if ((light as { isDirectionalLight?: boolean }).isDirectionalLight === true) {
-                continue;
-              }
-              const wm = light.worldMatrix;
-              const lx = wm[12]!;
-              const ly = wm[13]!;
-              const lz = wm[14]!;
-              const lPad = Math.max(
-                Number((light as { width?: number }).width ?? 0),
-                Number((light as { height?: number }).height ?? 0),
-                Number((light as { radius?: number }).radius ?? 0)
-              ) * 0.6 + 0.5;
-              // Exact convex-hull ray-segment test: every shadow ray from any visible receiver to light L
-              // lies strictly inside union(visibleReceiverAabb, lightAabb). If disjoint from transparent casters,
-              // no local shadow ray in this view can hit transparent geometry (skips transmissive CWBVH overhead!).
-              if (hasVis) {
-                const segMinX = Math.min(visMinX, lx - lPad);
-                const segMaxX = Math.max(visMaxX, lx + lPad);
-                const segMinY = Math.min(visMinY, ly - lPad);
-                const segMaxY = Math.max(visMaxY, ly + lPad);
-                const segMinZ = Math.min(visMinZ, lz - lPad);
-                const segMaxZ = Math.max(visMaxZ, lz + lPad);
-                if (
-                  segMaxX < minX ||
-                  segMinX > maxX ||
-                  segMaxY < minY ||
-                  segMinY > maxY ||
-                  segMaxZ < minZ ||
-                  segMinZ > maxZ
-                ) {
-                  continue;
-                }
-              }
-              const range = Number((light as { distance?: number }).distance ?? 0);
-              if (!(range > 0) || range >= 1e18) {
-                localLightsOverlapTransparentCasters = true;
-                break;
-              }
-              const pad = range + 2.5;
-              const cx = Math.max(minX, Math.min(lx, maxX));
-              const cy = Math.max(minY, Math.min(ly, maxY));
-              const cz = Math.max(minZ, Math.min(lz, maxZ));
-              const dx = lx - cx;
-              const dy = ly - cy;
-              const dz = lz - cz;
-              if (dx * dx + dy * dy + dz * dz <= pad * pad) {
-                localLightsOverlapTransparentCasters = true;
-                break;
-              }
+            const px = anyLight.worldMatrix[12]!;
+            const py = anyLight.worldMatrix[13]!;
+            const pz = anyLight.worldMatrix[14]!;
+            const distSq = (px - camX) * (px - camX) + (py - camY) * (py - camY) + (pz - camZ) * (pz - camZ);
+            if (distSq > 48 * 48) {
+              continue;
             }
+            const angle = isSpot ? Number(anyLight.angle ?? 0.5) : Math.PI;
+            const penumbra = isSpot ? Number(anyLight.penumbra ?? 0.15) : 0;
+            const cosOuter = isSpot ? Math.cos(angle) : -1.0;
+            const cosInner = isSpot ? Math.cos(angle * (1 - penumbra)) : -0.99;
+            const fwd = anyLight.forward;
+            candidates.push({
+              score: peak / Math.max(distSq, 1.0),
+              spec: {
+                position: [px, py, pz] as const,
+                range: Number(anyLight.distance ?? 0) > 0 && Number(anyLight.distance ?? 0) < 1e5 ? Number(anyLight.distance) : 4096.0,
+                colorIntensity: [cr, cg, cb] as const,
+                isSpot,
+                direction: isSpot && fwd ? ([fwd.x, fwd.y, fwd.z] as const) : ([0, -1, 0] as const),
+                cosOuter,
+                invCosRange: isSpot ? 1.0 / Math.max(cosInner - cosOuter, 1e-4) : 1.0,
+                castsShadow: Boolean(anyLight.casts_shadow),
+                radius: Math.max(Number(anyLight.radius ?? 0.01), 0.01)
+              }
+            });
           }
-          const maxVisibleReceiverDistM = maxVisDistSq > 0 ? Math.sqrt(maxVisDistSq) : Infinity;
-          return { transparentCasterBounds, localLightsOverlapTransparentCasters, maxVisibleReceiverDistM };
+          candidates.sort((a, b) => b.score - a.score);
+          return candidates.slice(0, 3).map((c) => c.spec);
         })(),
+        transparentCasterBounds: viewVisibility.transparentCasterBounds,
+        localLightsOverlapTransparentCasters: viewVisibility.localLightsOverlapTransparentCasters,
+        maxVisibleReceiverDistM: viewVisibility.maxVisibleReceiverDistM,
         hasMovingInstances: (batch.motion.get(scene) ?? world.motionRevision) !== world.motionRevision,
         autoExposureEnabled: state.exposure.autoExposure,
-        lightShaftsOwner: state.lightShafts,
-        lightShaftsSettings: scene.volumetrics.lightShafts,
         precipitationOcclusion: precipitationOcclusionFrame,
         precipitationOcclusionOwner: state.precipitationOcclusion,
         precipitation: precipitationFrame,
@@ -6608,6 +6895,7 @@ export class Renderer {
         hasOit,
         hasSeparateTranslucency,
         hasRefractiveTransmission,
+        hasRefractiveCaustics,
         hasImpostors:
           runtime.hasImpostors &&
           this._graphics.impostorAtlas.hasLayers &&
@@ -6644,11 +6932,10 @@ export class Renderer {
           if (!wantShv) {
             state.sharedShadowVolume.releaseResources();
           }
-          if (!lightShaftsEnabled) {
-            state.lightShafts.releaseTextures();
-          }
-          if (!hasRefractiveTransmission) {
+          if (!viewVisibility.hasVisibleRefractiveSurface) {
             state.solidGlassRefraction.releaseResources();
+          }
+          if (viewVisibility.refractiveCasters.length === 0) {
             state.refractiveCaustics.releaseResources();
           }
           return active;
@@ -6672,7 +6959,6 @@ export class Renderer {
           scene.physical_environment.aerialPerspectiveEnabled,
         clouds: cloudsEnabled,
         fog: fogEnabled,
-        lightShafts: lightShaftsEnabled,
         precipitationOcclusion: precipitationOcclusionEnabled,
         precipitation: precipitationEnabled,
         lightningBolt: lightningBoltEnabled,
@@ -6849,9 +7135,6 @@ export class Renderer {
         }
         if (!fogEnabled && !precipitationEnabled && !bootstrapShading) {
           world.physical?.wind.release(command.gpuDone);
-        }
-        if (!lightShaftsEnabled && !bootstrapShading) {
-          state.lightShafts.releaseTextures();
         }
         if (precipitationOcclusionEnabled) {
           state.precipitationOcclusion.commit();

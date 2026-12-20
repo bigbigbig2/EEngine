@@ -1,3 +1,4 @@
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
 import {
@@ -8,6 +9,7 @@ import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import {
   GI_CWBVH8_MASK_ALPHA_OMM,
   GI_CWBVH8_MASK_OPAQUE,
+  GI_CWBVH8_MASK_TRANSPARENT_TINT,
   giCwbvh8RefractTraceInlineWgsl,
 } from "./gi_cwbvh8.js";
 import {
@@ -1875,36 +1877,72 @@ fn gi_screen_probe_world_trace_cwbvh8(
     return;
   }
   let item = gi_probe_ray_queue[id.x];
-  let rayMask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
+  let opaqueRayMask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
+  var curRayMask = opaqueRayMask | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
   var out: GiScreenProbeCwbvhHit;
   out.info = vec4u(0u);
   out.surf = vec4u(0u);
 
   // Single rfr_trace_ray call site (zero DXC multi-inlining compile stall / VGPR bloat):
-  // step 0 = closest-hit primary miss ray;
-  // static hits: optional step 1 thin-wall T-junction guard, then break (0 extra cost on static scenes);
-  // dynamic hits: optional step 1 sun shadow ray + 1-bounce cosine-weighted indirect continuation ray.
+  // primaryPhase = true: closest-hit primary miss ray (includes 1-step White-Furnace-conserving
+  //   colored-glass transmission tint when crossing a Transparent dielectric, zero cost on opaque scenes);
+  // static hits: optional thin-wall T-junction guard, then break;
+  // dynamic hits: optional sun shadow ray + 1-bounce cosine-weighted indirect continuation ray.
   let revertEnergyProbeTrace = (bitcast<u32>(gi_probe_world_sun.sunDirection.w) & 1u) != 0u;
   var curRo = item.point;
   var curRd = item.vector;
   var curTMax = 512.0;
   var isAnyHit = false;
+  var primaryPhase = true;
   var stepIsWallCheck = false;
   var dynPhase = 0u; // 1u = sun shadow ray, 2u = 1-bounce indirect continuation ray
+  var glassOffsetT = 0.0;
+  var glassTintPacked = 0u;
   var savedHitP = vec3f(0.0);
   var savedHitN = vec3f(0.0, 1.0, 0.0);
   var dynBounceDir = vec3f(0.0, 1.0, 0.0);
   var savedS = ${GI_SURFACE_CACHE_S0};
   for (var step = 0u; step < 3u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
-    let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, rayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
-    if step == 0u {
+    let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
+    if primaryPhase {
       if hit.hit {
+        let isTransHit = (shi_instances[hit.ordinal].flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+        if isTransHit && glassTintPacked == 0u && step == 0u {
+          // 1-step energy-conserving colored-glass transmission (White Furnace: albedo=1, sigma=0 -> tint=1.0 exact).
+          var gTint = vec3f(1.0);
+          if hit.matSlot < arrayLength(&shi_optics) {
+            let optG = shi_optics[hit.matSlot];
+            let sG = unpack4x8unorm(optG.surfaceMeta.x);
+            let trG = clamp(bitcast<f32>(optG.optMeta.w), 0.0, 1.0);
+            let slabG = max(bitcast<f32>(optG.optMeta.x), 0.0);
+            let iorG = max(optG.sigmaAIor.w, 1.0);
+            let sigmaG = max(optG.sigmaAIor.rgb, vec3f(0.0));
+            if trG > 0.05 {
+              let cosIg = clamp(abs(dot(hit.worldNormal, item.vector)), 0.0, 1.0);
+              let f0g = ((iorG - 1.0) / (iorG + 1.0));
+              let f0g2 = f0g * f0g;
+              let f1g = f0g2 + (1.0 - f0g2) * pow(1.0 - cosIg, 5.0);
+              let beerG = exp(-sigmaG * slabG);
+              gTint = clamp(vec3f(f1g) + (1.0 - f1g) * mix(vec3f(1.0), sG.rgb * beerG, trG), vec3f(0.02), vec3f(1.0));
+            } else {
+              gTint = clamp(mix(vec3f(1.0), sG.rgb, sG.w), vec3f(0.02), vec3f(1.0));
+            }
+          }
+          glassTintPacked = pack4x8unorm(vec4f(gTint, 1.0));
+          glassOffsetT = hit.hitT + 0.004;
+          curRo = item.point + item.vector * glassOffsetT;
+          curTMax = max(512.0 - glassOffsetT, 0.05);
+          curRayMask = opaqueRayMask;
+          continue;
+        }
+        primaryPhase = false;
         // Reject single-sided backface hits (!hit.frontFacing) so screen probes never seed inside-out cells
         // inside closed spheres/walls while keeping DoubleSided thin foliage/curtains active on both sides.
         if !hit.frontFacing {
           break;
         }
+        let totalHitT = glassOffsetT + hit.hitT;
         let hitN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, item.vector) > 0.0);
         let dynWord = hit.ordinal >> 5u;
         let isDynamic = dynWord < arrayLength(&gi_dynamic_mask) &&
@@ -1913,15 +1951,15 @@ fn gi_screen_probe_world_trace_cwbvh8(
         out.info = vec4u(
           kind | (hit.matSlot << 2u),
           pack2x16snorm(gi_probe_oct_encode(hitN)),
-          bitcast<u32>(hit.hitT),
-          0u
+          bitcast<u32>(totalHitT),
+          select(glassTintPacked, 0u, isDynamic)
         );
         if isDynamic {
           if hit.matSlot < arrayLength(&shi_optics) {
             out.surf = shi_optics[hit.matSlot].surfaceMeta;
           }
           out.surf.w = 0u;
-          savedHitP = item.point + item.vector * hit.hitT;
+          savedHitP = item.point + item.vector * totalHitT;
           savedHitN = hitN;
           let dynSeed = (item.rayIndex * 747796405u) ^
             bitcast<u32>(item.vector.x) ^
@@ -1930,6 +1968,7 @@ fn gi_screen_probe_world_trace_cwbvh8(
           dynBounceDir = gi_dyn_cosine_sample(hitN, dynSeed);
           let sunDir = gi_probe_world_sun.sunDirection.xyz;
           let hasSun = any(gi_probe_world_sun.sunIrradiance.xyz > vec3f(0.0));
+          curRayMask = opaqueRayMask;
           if hasSun && dot(hitN, sunDir) > 0.0 {
             dynPhase = 1u;
             curRo = savedHitP + savedHitN * 0.015;
@@ -1945,7 +1984,7 @@ fn gi_screen_probe_world_trace_cwbvh8(
           isAnyHit = false;
           continue;
         } else if !revertEnergyProbeTrace {
-          let hitP = item.point + item.vector * hit.hitT + hitN * 0.001;
+          let hitP = item.point + item.vector * totalHitT + hitN * 0.001;
           let distCam = length(hitP - gi_probe_world_sun.referenceCamera.xyz);
           let lod = u32(clamp(floor(log2(max(distCam, ${GI_SURFACE_CACHE_D0}) / ${GI_SURFACE_CACHE_D0})), 0.0, 4.0));
           let s = ${GI_SURFACE_CACHE_S0} * exp2(f32(lod));
@@ -1961,12 +2000,13 @@ fn gi_screen_probe_world_trace_cwbvh8(
             curRo = hitP + hitN * 0.012;
             curRd = tanToCenter / tanLen;
             curTMax = tanLen;
+            curRayMask = opaqueRayMask;
             isAnyHit = false;
             continue;
           }
         }
       } else if hit.escaped {
-        out.info = vec4u(3u, 0u, 0u, 0u);
+        out.info = vec4u(3u, 0u, 0u, glassTintPacked);
       }
       break;
     } else if stepIsWallCheck {
@@ -2068,6 +2108,16 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
   let ch = gi_probe_cwbvh_hits[id.x];
   let cKind = ch.info.x & 3u;
   if cKind == 3u {
+    if ch.info.w != 0u {
+      let gTintSky = unpack4x8unorm(ch.info.w).rgb;
+      let skyLo = max(gi_environment(item.point, item.vector), vec3f(0.0)) * gTintSky;
+      gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
+        skyLo,
+        GI_OCT_DIST_MAX_HIT,
+        curScale
+      );
+      return;
+    }
     // M3: pack exact escaping 3D sky ray direction into unused RGB lanes of sky-miss ray samples so
     // oct_spatial_sh evaluates physical Hillaire sky at the true mean escaping direction (not fixed dCenter).
     gi_probe_ray_samples[item.rayIndex] = vec2u(
@@ -2155,8 +2205,9 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
     rad = gi_world_radiance_probe_bilinear_only(queryP, hitN, viewDir, sunSpecRough);
   }
   if rad.ready {
+    let gTintStatic = select(vec3f(1.0), unpack4x8unorm(ch.info.w).rgb, ch.info.w != 0u);
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
-      rad.Lo,
+      rad.Lo * gTintStatic,
       min(max(hitT, 0.0), GI_OCT_DIST_MAX_HIT),
       curScale
     );

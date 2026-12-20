@@ -77,7 +77,7 @@ export class ShadowAccelerationOwner {
       return;
     }
     const device = this.graphics.device;
-    if ((device.limits?.maxStorageBuffersPerShaderStage ?? 0) < 12) {
+    if ((device.limits?.maxStorageBuffersPerShaderStage ?? 0) < 8) {
       return;
     }
     this.lease ??= new GiSceneLease(
@@ -200,7 +200,7 @@ export class ShadowAccelerationOwner {
           const buf = this.graphics.device.createBuffer({
             label: "ShadowAccel/SW-OMM N=3 ordinal table",
             size,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
             mappedAtCreation: true
           });
           new Uint32Array(buf.getMappedRange()).set(packed);

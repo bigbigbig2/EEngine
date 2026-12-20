@@ -17,8 +17,7 @@
       "license": "MIT",
       "licenseFile": "LICENSE-WickedEngine.txt",
       "portedFiles": [
-        "WickedEngine/shaders/fogHF.hlsli",
-        "WickedEngine/shaders/lightShaftsCS.hlsl"
+        "WickedEngine/shaders/fogHF.hlsli"
       ]
     }
   ],
@@ -26,12 +25,10 @@
     "shaders": [
       "engine/src/shaders/atmosphere/height_fog.ts",
       "engine/src/shaders/atmosphere/volumetric_fog.ts",
-      "engine/src/shaders/atmosphere/light_shafts.ts",
       "engine/src/shaders/local_light_work.ts"
     ],
     "owners": [
       "engine/src/render/environment/FogView.ts",
-      "engine/src/render/environment/LightShaftsPass.ts",
       "engine/src/render/passes/EnvironmentResolvePass.ts"
     ]
   },
@@ -40,7 +37,6 @@
     "Added NaN/Inf sanitization (fog_sanitize_vec4) in both InjectAndScatter and Integrate plus 0-extra-VRAM 5-tap XY spatial cross filter inside Integrate.",
     "Replaced O(N) brute-force 64-light cap with EEngine 3D clustered LocalLightWork SPARSE traversal (local_light_cluster + local_light_lookup + global_count) and full (tilesX x tilesY x 24) media cluster occupancy.",
     "Ported WickedEngine fogHF.hlsli startDistance / maxOpacity / directional solar inscatter tint & energy-conserving cone phase into both Froxel and dual-layer analytic height fog, with far Cloud BSM shadow coupling.",
-    "Aligned Anchor A3 segment boundary to exact Euclidean ray distance froxel_far / cos_view across Froxel, Analytic Height Fog, AerialPerspective 3D LUT build & lookup, and transparent OIT to eliminate screen-corner double-counting.",
-    "Ported WickedEngine lightShaftsCS.hlsl 48-tap IGN radial blur coupled with live volumetric cloud transmittance (cloud_luminance.a) and 4-tap sky-mask bilateral upsampling in EnvironmentResolvePass."
+    "Aligned Anchor A3 segment boundary to exact Euclidean ray distance froxel_far / cos_view across Froxel, Analytic Height Fog, AerialPerspective 3D LUT build & lookup, and transparent OIT to eliminate screen-corner double-counting."
   ]
 }

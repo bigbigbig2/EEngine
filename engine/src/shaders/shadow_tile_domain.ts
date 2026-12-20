@@ -32,9 +32,12 @@ struct ShadowTileDomain {
   // x: alphaTestedShadowMaxDistance (0 = unlimited), y: alphaTestedLodErrorScale (>= 1.0)
   foliage_policy: vec4f,
   padding: array<vec4u, ${(VSM_SHADOW_DOMAIN_HEADER_BYTES - 64 - VSM_MAX_CLIP_LEVELS * 16 - 64) / 16}>,
-  rows: array<u32>,
+  rows: array<vec4u, ${(SHADOW_TILE_STATIC_WORD_OFFSET * 2) / 4}>,
 }
-@group(2) @binding(15) var<storage, read> shadow_tiles: ShadowTileDomain;
+@group(2) @binding(15) var<uniform> shadow_tiles: ShadowTileDomain;
+fn shadow_tile_row(word: u32) -> u32 {
+  return shadow_tiles.rows[word >> 2u][word & 3u];
+}
 ${MATH}
 fn shadow_wpo_weight(pivot_world: vec3f, instance_flags: u32) -> f32 {
   return vsm_wpo_weight(
@@ -66,7 +69,7 @@ fn shadow_domain_hit_layer(light: vec2f, radius: vec2f, level: u32, coarse: bool
   if max(padded_radius.x, padded_radius.y) * 2.0 >= cell * domain_axis {
     let root_bit = select(5460u, 20u, coarse);
     let root_word = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u + select(root_bit / 32u, 172u, coarse);
-    return (shadow_tiles.rows[root_word] & (1u << (root_bit & 31u))) != 0u;
+    return (shadow_tile_row(root_word) & (1u << (root_bit & 31u))) != 0u;
   }
   let diameter = max(padded_radius.x, padded_radius.y) * 2.0 / cell;
   let mip = u32(clamp(ceil(log2(max(diameter, 1.0))), 0.0, select(6.0, 2.0, coarse)));
@@ -85,7 +88,7 @@ fn shadow_domain_hit_layer(light: vec2f, radius: vec2f, level: u32, coarse: bool
           (u32(y) & (axis - 1u)) * axis + (u32(x) & (axis - 1u));
       }
       let word = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u + select(bit / 32u, 172u, coarse);
-      if (shadow_tiles.rows[word] & (1u << (bit & 31u))) != 0u { return true; }
+      if (shadow_tile_row(word) & (1u << (bit & 31u))) != 0u { return true; }
     }
   }
   return false;
@@ -124,7 +127,7 @@ fn shadow_domain_any_selected() -> bool {
   for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
     if shadow_tiles.clips[level].z <= 0.0 { continue; }
     let base = level * ${SHADOW_TILE_WORDS_PER_CLIP}u;
-    if ((shadow_tiles.rows[base + 170u] | shadow_tiles.rows[base + 172u]) & (1u << 20u)) != 0u {
+    if ((shadow_tile_row(base + 170u) | shadow_tile_row(base + 172u)) & (1u << 20u)) != 0u {
       return true;
     }
   }

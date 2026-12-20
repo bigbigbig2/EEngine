@@ -117,7 +117,7 @@ const BIN_MASKED_OFFSET: u32 = ${LOCAL_VSM_MASKED_OFFSET}u;
 const BIN_CAPACITY: u32 = ${LOCAL_VSM_HALF_DRAW_ITEMS}u;
 const BIN_MASKED_CAPACITY: u32 = ${LOCAL_VSM_MASKED_CAPACITY}u;
 const CASTER_REQUIRED_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u;
-const CASTER_MASK_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u;
+const CASTER_MASK_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow | GPU_INSTANCE_FLAGS.GeometryPending}u;
 
 @group(0) @binding(0) var<uniform> constants: LocalVsmConstants;
 @group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
@@ -226,7 +226,7 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
   if (mat_slot < arrayLength(&raster_directory)) {
     let mat_entry = raster_directory[mat_slot];
-    is_masked = mat_entry.valid != 0u && mat_entry.raster_class != 0u;
+    is_masked = (hot_inst.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u && mat_entry.valid != 0u && mat_entry.raster_class != 0u;
     double_sided = mat_entry.valid != 0u && (mat_entry.flags & 16u) != 0u;
   }
 

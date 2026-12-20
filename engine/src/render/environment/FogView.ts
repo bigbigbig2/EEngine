@@ -1,5 +1,6 @@
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import { mat4Invert } from "../../core/math/Mat4.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -14,6 +15,8 @@ import {
   FOG_FLAG_LOCAL_LIGHTING,
   FOG_FLAG_SHADOWS,
   FOG_FLAG_SOLAR_LIGHTING,
+  FOG_FLAG_REVERT_GI_OFF,
+  FOG_FLAG_REVERT_W4_CLOUD_FLOOR,
   FOG_FLAG_SPATIAL_FILTER,
   FOG_UNIFORM_BYTES,
 } from "../../shaders/atmosphere/height_fog.js";
@@ -125,6 +128,7 @@ export class FogView {
   private readonly injectPipelines = new Map<string, PreparedComputePipeline>();
   private readonly preparedInjectKeys = new Set<string>();
   private readonly pendingInjectKeys = new Set<string>();
+  private readonly pendingInjectTasks = new Set<Promise<unknown>>();
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly hzbMipViews = new WeakMap<GPUTexture, Map<number, GPUTextureView>>();
   private integratePipeline: PreparedComputePipeline | null = null;
@@ -274,11 +278,15 @@ export class FogView {
     withShadows: boolean,
     withLocalLights: boolean,
     withSharedShadowVolume = false,
-    withGiCoupling = false
+    withGiCoupling = false,
+    withShadowCwbvh = false
   ): PreparedComputePipeline {
     const useVsm = withShadows && !withSharedShadowVolume;
-    const canGi = withGiCoupling && (this.device.limits?.maxStorageBuffersPerShaderStage ?? 16) >= 14;
-    const key = `${useVsm}/${withLocalLights}/${withSharedShadowVolume}/${canGi}`;
+    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 16;
+    const canGi = withGiCoupling && maxStorage >= 14;
+    const shadowCwbvhStorage = 1 + (useVsm ? 1 : 0) + (withLocalLights ? 3 : 0) + 4;
+    const canShadowCwbvh = !canGi && withShadowCwbvh && maxStorage >= shadowCwbvhStorage;
+    const key = `${useVsm}/${withLocalLights}/${withSharedShadowVolume}/${canGi}/${canShadowCwbvh}`;
     let pipeline = this.injectPipelines.get(key);
     if (pipeline === undefined) {
       const group0Layout = this.device.createBindGroupLayout({
@@ -361,13 +369,32 @@ export class FogView {
             ],
           })
         );
+      } else if (canShadowCwbvh) {
+        bindGroupLayouts.push(
+          this.device.createBindGroupLayout({
+            label: `FogView/InjectShadowCwbvh ${key}`,
+            entries: [
+              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+              { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+              { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+              { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            ],
+          })
+        );
       }
       pipeline = new PreparedComputePipeline(this.device, {
         label: `FogView/InjectAndScatter ${key}`,
         layout: this.device.createPipelineLayout({ bindGroupLayouts }),
         compute: {
           module: this.device.createShaderModule({
-            code: volumetricFogInjectScatterWgsl(useVsm, withLocalLights, withSharedShadowVolume, canGi),
+            code: volumetricFogInjectScatterWgsl(
+              useVsm,
+              withLocalLights,
+              withSharedShadowVolume,
+              canGi,
+              canShadowCwbvh
+            ),
           }),
           entryPoint: "main",
         },
@@ -396,47 +423,51 @@ export class FogView {
     localLights?: boolean;
     sharedShadowVolume?: boolean;
     giCoupling?: boolean;
+    shadowCwbvh?: boolean;
   }): Promise<void> {
     if (this.destroyed) {
       return;
     }
-    const canGiLimit = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 16) >= 14;
+    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 16;
+    const canGiLimit = maxStorage >= 14;
     const giOpt = Boolean(options?.giCoupling) && canGiLimit;
-    const combos: readonly (readonly [boolean, boolean, boolean, boolean, string])[] =
+    const useVsmOpt = Boolean(options?.shadows) && !options?.sharedShadowVolume;
+    const locOpt = Boolean(options?.localLights);
+    const shvOpt = Boolean(options?.sharedShadowVolume);
+    const shadowStorage = 1 + (useVsmOpt ? 1 : 0) + (locOpt ? 3 : 0) + 4;
+    const scOpt = !giOpt && Boolean(options?.shadowCwbvh) && maxStorage >= shadowStorage;
+    const mkKey = (s: boolean, l: boolean, sv: boolean, gi: boolean, sc: boolean): string =>
+      `${s ? 1 : 0}/${l ? 1 : 0}/${sv ? 1 : 0}/${gi ? 1 : 0}/${sc ? 1 : 0}`;
+    const combos: readonly (readonly [boolean, boolean, boolean, boolean, boolean, string])[] =
       options !== undefined
         ? [
-            [
-              Boolean(options.shadows) && !options.sharedShadowVolume,
-              Boolean(options.localLights),
-              Boolean(options.sharedShadowVolume),
-              giOpt,
-              `${Boolean(options.shadows) && !options.sharedShadowVolume ? 1 : 0}/${options.localLights ? 1 : 0}/${options.sharedShadowVolume ? 1 : 0}/${giOpt ? 1 : 0}`,
-            ],
-            ...(giOpt
+            [useVsmOpt, locOpt, shvOpt, giOpt, scOpt, mkKey(useVsmOpt, locOpt, shvOpt, giOpt, scOpt)],
+            ...(giOpt || scOpt
               ? [
                   [
-                    Boolean(options.shadows) && !options.sharedShadowVolume,
-                    Boolean(options.localLights),
-                    Boolean(options.sharedShadowVolume),
+                    useVsmOpt,
+                    locOpt,
+                    shvOpt,
                     false,
-                    `${Boolean(options.shadows) && !options.sharedShadowVolume ? 1 : 0}/${options.localLights ? 1 : 0}/${options.sharedShadowVolume ? 1 : 0}/0`,
+                    false,
+                    mkKey(useVsmOpt, locOpt, shvOpt, false, false),
                   ] as const,
                 ]
               : []),
           ]
         : [
-            [false, false, false, false, "0/0/0/0"],
-            [false, true, false, false, "0/1/0/0"],
-            [true, false, false, false, "1/0/0/0"],
-            [true, true, false, false, "1/1/0/0"],
-            [false, false, true, false, "0/0/1/0"],
-            [false, true, true, false, "0/1/1/0"],
+            [false, false, false, false, false, "0/0/0/0/0"],
+            [false, true, false, false, false, "0/1/0/0/0"],
+            [true, false, false, false, false, "1/0/0/0/0"],
+            [true, true, false, false, false, "1/1/0/0/0"],
+            [false, false, true, false, false, "0/0/1/0/0"],
+            [false, true, true, false, false, "0/1/1/0/0"],
           ];
     await Promise.all([
-      ...combos.map(([s, l, sv, gi]) => this.getInjectPipeline(s, l, sv, gi).prepare()),
+      ...combos.map(([s, l, sv, gi, sc]) => this.getInjectPipeline(s, l, sv, gi, sc).prepare()),
       this.getIntegratePipeline().prepare(),
     ]);
-    for (const [, , , , key] of combos) {
+    for (const [, , , , , key] of combos) {
       this.preparedInjectKeys.add(key);
     }
     this.integratePrepared = true;
@@ -445,6 +476,12 @@ export class FogView {
   resetHistory(): void {
     this.historyValid = false;
     this.frameIndex = 0;
+  }
+
+  async waitForPendingPipelines(): Promise<void> {
+    while (this.pendingInjectTasks.size > 0) {
+      await Promise.all([...this.pendingInjectTasks]);
+    }
   }
 
   private ensureVolumeSet(quality: FroxelFogQuality): FroxelTextureSet {
@@ -629,6 +666,12 @@ export class FogView {
     if (spatialFilterEnabled) {
       flags |= FOG_FLAG_SPATIAL_FILTER;
     }
+    if (captureAmortizationOff("revert.m5-froxel-gi-off")) {
+      flags |= FOG_FLAG_REVERT_GI_OFF;
+    }
+    if (captureAmortizationOff("revert.m5-clouds-ibl")) {
+      flags |= FOG_FLAG_REVERT_W4_CLOUD_FLOOR;
+    }
 
     const uniformData = packFogParameters({
       invViewProj,
@@ -716,7 +759,8 @@ export class FogView {
     vsm?: FogVsmInputs,
     hzb: GPUTexture | null = null,
     sharedShadowVolume?: FogSharedShadowVolumeInputs,
-    giCoupling?: FogGiCouplingInputs
+    giCoupling?: FogGiCouplingInputs,
+    encodeShadowCwbvhGroup?: (layout: GPUBindGroupLayout) => GPUBindGroup | null
   ): void {
     if (this.destroyed || !frame.enabled || !frame.froxelEnabled || this.volumeSet === null) {
       return;
@@ -729,25 +773,45 @@ export class FogView {
         frame.localLightCount > 0 &&
         localLightWork !== null
     );
-    const withGiCoupling = Boolean(
-      giCoupling !== undefined &&
-        (this.device.limits?.maxStorageBuffersPerShaderStage ?? 16) >= 14
-    );
+    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 16;
+    const withGiCoupling = Boolean(giCoupling !== undefined && maxStorage >= 14);
+    const shadowStorage = 1 + (withShadows ? 1 : 0) + (withLocalLights ? 3 : 0) + 4;
+    let shadowCwbvhProbeGroup: GPUBindGroup | null = null;
+    let wantShadowCwbvh = Boolean(!withGiCoupling && (withLocalLights || !withSharedShadowVolume) && encodeShadowCwbvhGroup !== undefined && maxStorage >= shadowStorage);
+    if (wantShadowCwbvh) {
+      const probePipe = this.getInjectPipeline(
+        withShadows,
+        withLocalLights,
+        withSharedShadowVolume,
+        false,
+        true
+      );
+      if (probePipe.isPrepared) {
+        const giGroupIdx = withShadows || withLocalLights || withSharedShadowVolume ? 2 : 1;
+        shadowCwbvhProbeGroup = encodeShadowCwbvhGroup!(probePipe.requirePrepared().getBindGroupLayout(giGroupIdx));
+        if (shadowCwbvhProbeGroup === null) {
+          wantShadowCwbvh = false;
+        }
+      }
+    }
 
-    const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}/${withSharedShadowVolume ? 1 : 0}/${withGiCoupling ? 1 : 0}`;
+    const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}/${withSharedShadowVolume ? 1 : 0}/${withGiCoupling ? 1 : 0}/${wantShadowCwbvh ? 1 : 0}`;
     if (!this.preparedInjectKeys.has(key) || !this.integratePrepared) {
       if (!this.pendingInjectKeys.has(key)) {
         this.pendingInjectKeys.add(key);
-        void this.prepare({
+        const task = this.prepare({
           shadows: withShadows,
           localLights: withLocalLights,
           sharedShadowVolume: withSharedShadowVolume,
           giCoupling: withGiCoupling,
+          shadowCwbvh: wantShadowCwbvh,
         })
           .catch(() => undefined)
           .finally(() => {
             this.pendingInjectKeys.delete(key);
+            this.pendingInjectTasks.delete(task);
           });
+        this.pendingInjectTasks.add(task);
       }
       return;
     }
@@ -755,7 +819,8 @@ export class FogView {
       withShadows,
       withLocalLights,
       withSharedShadowVolume,
-      withGiCoupling
+      withGiCoupling,
+      wantShadowCwbvh
     ).requirePrepared();
     const integratePipe = this.getIntegratePipeline().requirePrepared();
 
@@ -853,6 +918,9 @@ export class FogView {
         ],
       });
       injectPass.setBindGroup(giGroupIdx, giGroup);
+    } else if (wantShadowCwbvh && shadowCwbvhProbeGroup !== null) {
+      const giGroupIdx = withShadows || withLocalLights || withSharedShadowVolume ? 2 : 1;
+      injectPass.setBindGroup(giGroupIdx, shadowCwbvhProbeGroup);
     }
 
     injectPass.dispatchWorkgroups(Math.ceil(gx / 4), Math.ceil(gy / 4), Math.ceil(gz / 4));

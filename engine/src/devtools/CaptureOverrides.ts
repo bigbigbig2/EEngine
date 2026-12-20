@@ -98,7 +98,13 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m4-64bin-compact",
   "revert.m4-shadeworld-hitlight",
   "revert.m4-atrous-clearcoat",
-  "revert.m4-hybrid-macro-chunk"
+  "revert.m4-hybrid-macro-chunk",
+  // M5 physical atmosphere, volumetric clouds/fog, WorldWeatherClipmap water-film & solid/thin/nested glass + caustics
+  "revert.m5-glass-refraction",
+  "revert.m5-caustics",
+  "revert.m5-clouds-ibl",
+  "revert.m5-froxel-gi-off",
+  "revert.m5-weather-clipmap-coat"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

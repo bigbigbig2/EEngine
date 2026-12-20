@@ -716,9 +716,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     domain: "gpu" as const,
     role: "production" as const,
   })),
-  { id: 350, owner: "LightShaftsPass", name: "LightShafts/clear", domain: "gpu", role: "production" },
-  { id: 351, owner: "LightShaftsPass", name: "LightShafts/occlusion", domain: "gpu", role: "production" },
-  { id: 352, owner: "LightShaftsPass", name: "LightShafts/radial blur", domain: "gpu", role: "production" },
+  { id: 350, owner: "WorldWeatherClipmap", name: "WorldWeatherClipmap/update", domain: "gpu", role: "production" },
   { id: 353, owner: "LocalExposurePass", name: "LocalExposure/splat", domain: "gpu", role: "production" },
   { id: 354, owner: "LocalExposurePass", name: "LocalExposure/blur", domain: "gpu", role: "production" },
   {

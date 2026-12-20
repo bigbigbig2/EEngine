@@ -332,16 +332,20 @@ fn sssr_read_mrt_candidate(pixel: vec2u, revert_sec_narrow: bool) -> SssrCandida
     return c;
   }
   let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  if (has_coat_flag && closure_pool_active()) {
-    let s1 = closure_pool_load_slab1(pixel);
-    let coat_w = closure_slab1_coat_weight(s1);
+  if (has_coat_flag) {
+    var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+    if (closure_pool_active()) {
+      s1 = closure_pool_load_slab1(pixel);
+    }
+    let wc = deferred_decode_water_coat(rt2.y);
+    let coat_w = select(wc.x, closure_slab1_coat_weight(s1), s1.valid);
     base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(pixel), 0).a);
     base_alpha = base_r * base_r;
     if (coat_w > 0.02) {
-      let coat_r = closure_slab1_coat_roughness(s1);
+      let coat_r = select(wc.y, closure_slab1_coat_roughness(s1), s1.valid);
       let coat_alpha = coat_r * coat_r;
       if (coat_alpha < max_alpha) {
-        c.normal = closure_slab1_coat_normal(s1, base_n);
+        c.normal = select(base_n, closure_slab1_coat_normal(s1, base_n), s1.valid);
         c.base_normal = base_n;
         c.alpha = coat_alpha;
         c.base_alpha_prime = base_alpha;
@@ -1035,13 +1039,18 @@ fn main(
     var chosen_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
     let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(chosen_pixel), 0).a);
     var chosen_alpha = base_r * base_r;
-    if (!is_secondary && frame.physical.y > 0.5 && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u && closure_pool_active()) {
-      let s1 = closure_pool_load_slab1(chosen_pixel);
-      if (s1.valid && closure_slab1_coat_weight(s1) > 0.02) {
-        let coat_r = closure_slab1_coat_roughness(s1);
+    if (!is_secondary && frame.physical.y > 0.5 && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+      var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+      if (closure_pool_active()) {
+        s1 = closure_pool_load_slab1(chosen_pixel);
+      }
+      let wc = deferred_decode_water_coat(rt2.y);
+      let coat_w = select(wc.x, closure_slab1_coat_weight(s1), s1.valid);
+      if (coat_w > 0.02) {
+        let coat_r = select(wc.y, closure_slab1_coat_roughness(s1), s1.valid);
         let coat_a = coat_r * coat_r;
         if (coat_a < frame.settings.x) {
-          chosen_normal = closure_slab1_coat_normal(s1, chosen_normal);
+          chosen_normal = select(chosen_normal, closure_slab1_coat_normal(s1, chosen_normal), s1.valid);
           chosen_alpha = coat_a;
         }
       }

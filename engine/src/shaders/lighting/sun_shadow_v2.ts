@@ -559,11 +559,13 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
           sun_params.range_params.z,
           flags
         );
-        // M2f: while rigid shadow casters are moving (SUN_FLAG_HAS_MOVING_INSTANCES), VSM dirty pages
-        // can lag behind under dirtyPageBudget, leaving stale page_empty / vsm_cull_aux PageHZB
-        // min-max bounds. Bypass VSM HZB short-circuit on moving-instance frames so CWBVH-8 (refit every
-        // frame in 0.1 ms) produces 0-frame-lag shadows with zero ghosting; static frames keep full HZB culling.
-        let allow_vsm_hzb = (flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u;
+        // M2f: while rigid shadow casters OR the sun are moving rapidly (SUN_FLAG_HAS_MOVING_INSTANCES or
+        // max_neff <= 1.5), VSM dirty pages can lag behind under dirtyPageBudget, leaving stale page_empty /
+        // vsm_cull_aux PageHZB min-max bounds. Bypass VSM HZB short-circuit so CWBVH-8 produces 0-frame-lag
+        // shadows with zero sawtooth/ghosting; static frames keep full HZB culling.
+        let allow_vsm_hzb =
+          (flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u &&
+          (sun_params.jitter_contact_params.w > 1.5 || (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u);
         if (allow_vsm_hzb && page_empty && !trans_hit) {
           needs_cwbvh = false;
           hzb_short_circuit = true;

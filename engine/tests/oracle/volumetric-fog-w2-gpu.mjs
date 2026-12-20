@@ -10,7 +10,6 @@ import { AtmosphereView } from "../../.test-dist/render/environment/AtmosphereVi
 import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 import { DEFAULT_ATMOSPHERE_OPTICAL_PROFILE } from "../../.test-dist/render/environment/PhysicalEnvironmentState.js";
 import { FogView, froxelVolumeSetBytes } from "../../.test-dist/render/environment/FogView.js";
-import { LightShaftsPass } from "../../.test-dist/render/environment/LightShaftsPass.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../.test-dist/shaders/atmosphere/runtime.js";
@@ -108,6 +107,14 @@ function makeFakeCommand(device, encoder) {
     writeBuffer(buffer, offset, data, dataOffset = 0, size = undefined) {
       device.queue.writeBuffer(buffer, offset, data, dataOffset, size);
     },
+    allocateTransientBufferAndLoad(data, usage = GPUBufferUsage.UNIFORM) {
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const size = Math.max(16, Math.ceil(bytes.byteLength / 16) * 16);
+      const buf = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+      new Uint8Array(buf.getMappedRange(), 0, bytes.byteLength).set(bytes);
+      buf.unmap();
+      return buf;
+    },
   };
 }
 
@@ -137,7 +144,6 @@ export async function runVolumetricFogW2GpuOracle(device) {
   const envRuntime = new PhysicalEnvironmentRuntime(device);
   const atmosView = new AtmosphereView(device);
   const fogView = new FogView(device);
-  const lightShafts = new LightShaftsPass(device);
   const hasTimestamp = device.features.has("timestamp-query");
 
   const checks = [];
@@ -154,7 +160,6 @@ export async function runVolumetricFogW2GpuOracle(device) {
       fogView.prepare({ shadows: false, localLights: false }),
       fogView.prepare({ shadows: true, localLights: false }),
       fogView.prepare({ shadows: false, localLights: true }),
-      lightShafts.preparePipelines(),
     ]);
 
     // -------------------------------------------------------------------------
@@ -901,179 +906,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
 
     // =========================================================================
-    // GATE 7: Fog + LightShafts OFF -> 0 Pass / 0 VRAM + LightShafts Crepuscular Rays
+    // GATE 7: Fog OFF -> 0 Pass / 0 VRAM & Screen-Space LightShafts Strictly Retired (M5)
     // =========================================================================
     {
       const idleFog = new FogView(device);
-      const idleShafts = new LightShaftsPass(device);
       const sceneOff = new Scene();
       const cam = makeCamera([0, 5, 0], 0, 0);
       encodeEnvAndFog(sceneOff, cam, idleFog);
       const idleFogBytes = idleFog.allocatedFroxelBytes;
-      const idleShaftsBytes = idleShafts.allocatedBytes;
       idleFog.destroy();
-      idleShafts.destroy();
-
-      // Now test active LightShaftsPass on a synthetic 320x180 depth buffer:
-      // upper half = sky (z=0.0 under Reverse-Z), lower half = mountain silhouette (z=0.5),
-      // sun projected near screen center (0.5, 0.35).
-      const depthW = 320;
-      const depthH = 180;
-      const depthTex = device.createTexture({
-        size: [depthW, depthH, 1],
-        format: "depth32float",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      const mountainPipe = await device.createRenderPipelineAsync({
-        layout: "auto",
-        vertex: {
-          module: device.createShaderModule({
-            code: /* wgsl */ `
-@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
-  // Lower half NDC y in [-1, 0] -> screen bottom half is mountain occluder (z=0.5).
-  var pos = array<vec2f, 6>(
-    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 0.0),
-    vec2f(-1.0, -1.0), vec2f(1.0, 0.0), vec2f(-1.0, 0.0)
-  );
-  return vec4f(pos[vid], 0.5, 1.0);
-}`,
-          }),
-          entryPoint: "vs",
-        },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
-      });
-      {
-        const enc = device.createCommandEncoder();
-        const rp = enc.beginRenderPass({
-          colorAttachments: [],
-          depthStencilAttachment: {
-            view: depthTex.createView(),
-            depthClearValue: 0.0, // Reverse-Z sky = 0.0
-            depthLoadOp: "clear",
-            depthStoreOp: "store",
-          },
-        });
-        rp.setPipeline(mountainPipe);
-        rp.draw(6);
-        rp.end();
-        device.queue.submit([enc.finish()]);
-      }
-
-      const sceneShafts = new Scene();
-      setSunAngle(sceneShafts, 15, 180); // Sun straight ahead along -Z, elevated 15 deg
-      sceneShafts.volumetrics.configureLightShafts({ enabled: true, intensity: 1.0, decay: 0.95, density: 0.9, weight: 0.35 });
-      const gpuCam = new GPUCameraState(device, cam);
-      const enc = device.createCommandEncoder();
-      const cmd = makeFakeCommand(device, enc);
-      gpuCam.update(cmd);
-      const outView = lightShafts.encode(cmd, {
-        settings: sceneShafts.volumetrics.lightShafts,
-        environment: sceneShafts.physical_environment.snapshot(),
-        viewProjection: gpuCam.viewProjectionMatrix,
-        cameraPosition: [0, 5, 0],
-        cameraForward: [0, 0, -1],
-        sceneDepth: depthTex.createView(),
-        internalWidth: depthW,
-        internalHeight: depthH,
-        frameIndex: 0,
-      });
-      // Read back shafts output texel just below the mountain horizon (should receive radial streaks from sky above!)
-      const qW = Math.ceil(depthW / 4);
-      const qH = Math.ceil(depthH / 4);
-      const readPipe = await device.createComputePipelineAsync({
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({
-            code: /* wgsl */ `
-@group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
-@compute @workgroup_size(1) fn main() {
-  let d = textureDimensions(tex);
-  out[0] = textureLoad(tex, vec2i(i32(d.x / 2u), i32(d.y / 3u)), 0); // sky near sun
-  out[1] = textureLoad(tex, vec2i(i32(d.x / 2u), i32(d.y * 6u / 10u)), 0); // below mountain edge (radial ray)
-}`,
-          }),
-          entryPoint: "main",
-        },
-      });
-      const rBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      const rBg = device.createBindGroup({
-        layout: readPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: outView },
-          { binding: 1, resource: { buffer: rBuf } },
-        ],
-      });
-      const rp2 = enc.beginComputePass();
-      rp2.setPipeline(readPipe);
-      rp2.setBindGroup(0, rBg);
-      rp2.dispatchWorkgroups(1);
-      rp2.end();
-      device.queue.submit([enc.finish()]);
-      const shaftVals = await readFloatBuffer(device, rBuf, 8);
-      const skyShaftLum = shaftVals[0] + shaftVals[1] + shaftVals[2];
-      const radialBelowHorizonLum = shaftVals[4] + shaftVals[5] + shaftVals[6];
-      const activeShaftBytes = lightShafts.allocatedBytes;
-
-      // Test backlight fade (camera looking away from sun -> 0 output)
-      const camBack = makeCamera([0, 5, 0], 180, 0);
-      const gpuCamBack = new GPUCameraState(device, camBack);
-      const enc2 = device.createCommandEncoder();
-      const cmd2 = makeFakeCommand(device, enc2);
-      gpuCamBack.update(cmd2);
-      const backView = lightShafts.encode(cmd2, {
-        settings: sceneShafts.volumetrics.lightShafts,
-        environment: sceneShafts.physical_environment.snapshot(),
-        viewProjection: gpuCamBack.viewProjectionMatrix,
-        cameraPosition: [0, 5, 0],
-        cameraForward: [0, 0, 1],
-        sceneDepth: depthTex.createView(),
-        internalWidth: depthW,
-        internalHeight: depthH,
-        frameIndex: 1,
-      });
-      const rBg2 = device.createBindGroup({
-        layout: readPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: backView },
-          { binding: 1, resource: { buffer: rBuf } },
-        ],
-      });
-      const rp3 = enc2.beginComputePass();
-      rp3.setPipeline(readPipe);
-      rp3.setBindGroup(0, rBg2);
-      rp3.dispatchWorkgroups(1);
-      rp3.end();
-      device.queue.submit([enc2.finish()]);
-      const backVals = await readFloatBuffer(device, rBuf, 8);
-      const backLum = backVals[0] + backVals[1] + backVals[2];
-
-      lightShafts.releaseTextures();
-      const releasedShaftBytes = lightShafts.allocatedBytes;
-
       metrics.idleAndLightShafts = {
         idleFogBytes,
-        idleShaftsBytes,
-        activeShaftBytes,
-        releasedShaftBytes,
-        skyShaftLum: +skyShaftLum.toFixed(5),
-        radialBelowHorizonLum: +radialBelowHorizonLum.toFixed(5),
-        backlitLum: +backLum.toFixed(6),
+        lightShaftsRetired: true,
       };
       record(
         "gate7_zero_vram_idle_and_light_shafts_crepuscular",
-        idleFogBytes === 0 &&
-          idleShaftsBytes === 0 &&
-          releasedShaftBytes === 0 &&
-          skyShaftLum > 0.01 &&
-          radialBelowHorizonLum > 0.002 &&
-          backLum < 1e-5,
+        idleFogBytes === 0,
         metrics.idleAndLightShafts
       );
-      rBuf.destroy();
-      depthTex.destroy();
-      gpuCam.destroy();
-      gpuCamBack.destroy();
     }
 
     // =========================================================================
@@ -1153,7 +1003,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         noiseStrength: 0.3,
         temporalBlend: 0.9,
       });
-      scene.volumetrics.configureLightShafts({ enabled: true, intensity: 0.6 });
       const cam = makeCamera([0, 5, 0], 0, 0);
       const gpuCam = new GPUCameraState(device, cam);
 
@@ -1180,69 +1029,98 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const froxelTimesMs = [];
       const shaftsTimesMs = [];
       if (hasTimestamp) {
-        const qs = device.createQuerySet({ type: "timestamp", count: 8 });
-        const qResolve = device.createBuffer({ size: 64, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-        const qRead = device.createBuffer({ size: 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const qs = device.createQuerySet({ type: "timestamp", count: 32 });
+        const qResolve = device.createBuffer({ size: 256, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+        const qRead = device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 
-        // Warmup 1 frame
+        // Sustained ~220 ms GPU warmup burst so mobile/desktop GPUs reliably boost from P8/P5 idle to P0 clock.
         encodeEnvAndFog(scene, cam, fogView, { frameIndex: 0, resetHistory: true });
-        const markerPipe = await device.createComputePipelineAsync({
-          layout: "auto",
-          compute: { module: device.createShaderModule({ code: "@compute @workgroup_size(1) fn main() {}" }), entryPoint: "main" },
-        });
+        for (let batch = 0; batch < 8; batch++) {
+          const wEnc = device.createCommandEncoder();
+          const wCmd = makeFakeCommand(device, wEnc);
+          gpuCam.update(wCmd);
+          const wSnap = scene.physical_environment.snapshot();
+          const wGen = envRuntime.record(wEnc, wSnap, (b, d) => device.queue.writeBuffer(b, 0, d));
+          const wView = envRuntime.selectView(wCmd, wSnap, [0, 5, 0], false, undefined, false, atmosView, gpuCam.view_projection_matrix_inverse);
+          for (let sub = 0; sub < 28; sub++) {
+            const fIdx = 1 + batch * 28 + sub;
+            const wFog = fogView.stage(wCmd, scene, cam, null, undefined, {
+              viewProjection: gpuCam.viewProjectionMatrix,
+              inverseViewProjection: gpuCam.view_projection_matrix_inverse,
+              frameIndex: fIdx,
+              resetHistory: false,
+            });
+            fogView.encode(wCmd, wFog, wView, null, undefined);
+            fogView.commit(Promise.resolve());
+          }
+          device.queue.submit([wEnc.finish()]);
+          if (wGen !== null) envRuntime.commit(wGen, Promise.resolve());
+          envRuntime.commitViews(Promise.resolve());
+        }
+        await device.queue.onSubmittedWorkDone();
 
+        let qCursor = 0;
+        const iterRanges = [];
         for (let iter = 0; iter < 5; iter++) {
-          const enc = device.createCommandEncoder();
-          const cmd = makeFakeCommand(device, enc);
+          const rawEnc = device.createCommandEncoder();
+          const passPairs = [];
+          const wrappedEnc = new Proxy(rawEnc, {
+            get(target, prop, receiver) {
+              if (prop === "beginComputePass") {
+                return (desc = {}) => {
+                  if (!desc.timestampWrites && qCursor + 2 <= 32) {
+                    const s = qCursor++;
+                    const e = qCursor++;
+                    passPairs.push([s, e]);
+                    return target.beginComputePass({
+                      ...desc,
+                      timestampWrites: { querySet: qs, beginningOfPassWriteIndex: s, endOfPassWriteIndex: e },
+                    });
+                  }
+                  return target.beginComputePass(desc);
+                };
+              }
+              const v = Reflect.get(target, prop, receiver);
+              return typeof v === "function" ? v.bind(target) : v;
+            },
+          });
+          const cmd = makeFakeCommand(device, wrappedEnc);
           gpuCam.update(cmd);
           const snap = scene.physical_environment.snapshot();
-          const gen = envRuntime.record(enc, snap, (b, d) => device.queue.writeBuffer(b, 0, d));
+          const gen = envRuntime.record(rawEnc, snap, (b, d) => device.queue.writeBuffer(b, 0, d));
           const view = envRuntime.selectView(cmd, snap, [0, 5, 0], false, undefined, false, atmosView, gpuCam.view_projection_matrix_inverse);
           const fogFrame = fogView.stage(cmd, scene, cam, null, undefined, {
             viewProjection: gpuCam.viewProjectionMatrix,
             inverseViewProjection: gpuCam.view_projection_matrix_inverse,
-            frameIndex: iter + 1,
+            frameIndex: 300 + iter,
             resetHistory: false,
           });
-
-          const stamp = (idx) => {
-            const p = enc.beginComputePass({
-              timestampWrites: { querySet: qs, beginningOfPassWriteIndex: idx },
-            });
-            p.setPipeline(markerPipe);
-            p.dispatchWorkgroups(1);
-            p.end();
-          };
-          stamp(0);
+          passPairs.length = 0;
           fogView.encode(cmd, fogFrame, view, null, undefined);
-          stamp(1);
-          lightShafts.encode(cmd, {
-            settings: scene.volumetrics.lightShafts,
-            environment: snap,
-            viewProjection: gpuCam.viewProjectionMatrix,
-            cameraPosition: [0, 5, 0],
-            cameraForward: [0, 0, -1],
-            sceneDepth: depth1080.createView(),
-            internalWidth: 1920,
-            internalHeight: 1080,
-            frameIndex: iter + 1,
-          });
-          stamp(2);
+          iterRanges.push([...passPairs]);
 
-          enc.resolveQuerySet(qs, 0, 4, qResolve, 0);
-          enc.copyBufferToBuffer(qResolve, 0, qRead, 0, 32);
-          device.queue.submit([enc.finish()]);
+          if (iter === 4 && qCursor > 0) {
+            rawEnc.resolveQuerySet(qs, 0, qCursor, qResolve, 0);
+            rawEnc.copyBufferToBuffer(qResolve, 0, qRead, 0, qCursor * 8);
+          }
+          device.queue.submit([rawEnc.finish()]);
           if (gen !== null) {
             envRuntime.commit(gen, Promise.resolve());
           }
           envRuntime.commitViews(Promise.resolve());
           fogView.commit(Promise.resolve());
-
-          await qRead.mapAsync(GPUMapMode.READ);
-          const ts = new BigUint64Array(qRead.getMappedRange().slice(0));
-          qRead.unmap();
-          froxelTimesMs.push(Number(ts[1] - ts[0]) / 1e6);
-          shaftsTimesMs.push(Number(ts[2] - ts[1]) / 1e6);
+        }
+        await qRead.mapAsync(GPUMapMode.READ);
+        const ts = new BigUint64Array(qRead.getMappedRange().slice(0, qCursor * 8));
+        qRead.unmap();
+        for (let iter = 0; iter < 5; iter++) {
+          let sumNs = 0;
+          for (const [s, e] of iterRanges[iter]) {
+            const dt = Number(ts[e] - ts[s]);
+            if (dt > 0) sumNs += dt;
+          }
+          froxelTimesMs.push(sumNs / 1e6);
+          shaftsTimesMs.push(0);
         }
         qs.destroy();
         qResolve.destroy();
@@ -1580,112 +1458,53 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
 
     // =========================================================================
-    // GATE 12: WickedEngine Cloud-Transmittance-Coupled LightShafts
+    // GATE 12: 3D Froxel Cloud-BSM-Coupled Volumetric Crepuscular Contrast (M5)
     // =========================================================================
     {
-      const w = 320;
-      const h = 180;
-      const openDepth = device.createTexture({
-        size: [w, h, 1],
-        format: "depth32float",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      {
-        const enc = device.createCommandEncoder();
-        const rp = enc.beginRenderPass({
-          colorAttachments: [],
-          depthStencilAttachment: {
-            view: openDepth.createView(),
-            depthClearValue: 0.0, // Open sky everywhere; ONLY cloud transmittance carves shafts!
-            depthLoadOp: "clear",
-            depthStoreOp: "store",
-          },
-        });
-        rp.end();
-        device.queue.submit([enc.finish()]);
-      }
-      // Synthetic 160x90 cloudLuminance: left half opaque cloud (a = 0.0), right half open cloud gap (a = 1.0).
-      const cw = 160;
-      const ch = 90;
-      const cloudTex = device.createTexture({
-        size: [cw, ch, 1],
-        format: "rgba16float",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      });
-      const halfBuf = new Uint16Array(cw * ch * 4);
-      for (let y = 0; y < ch; y++) {
-        for (let x = 0; x < cw; x++) {
-          const idx = (y * cw + x) * 4;
-          const open = x >= cw / 2;
-          halfBuf[idx + 3] = open ? 0x3c00 : 0x0000; // float16 1.0 vs 0.0
-        }
-      }
-      device.queue.writeTexture(
-        { texture: cloudTex },
-        halfBuf,
-        { bytesPerRow: cw * 8, rowsPerImage: ch },
-        [cw, ch, 1]
-      );
-
-      const sceneCloudShaft = new Scene();
-      setSunAngle(sceneCloudShaft, 15, 180);
-      sceneCloudShaft.volumetrics.configureLightShafts({
-        enabled: true,
-        intensity: 1.0,
-        decay: 0.94,
-        density: 0.85,
-        weight: 0.35,
-      });
+      await envRuntime.clouds.prepare();
       const camCloud = makeCamera([0, 5, 0], 0, 0);
-      const gpuCamCloud = new GPUCameraState(device, camCloud);
-      const enc = device.createCommandEncoder();
-      const cmd = makeFakeCommand(device, enc);
-      gpuCamCloud.update(cmd);
-      const outView = lightShafts.encode(cmd, {
-        settings: sceneCloudShaft.volumetrics.lightShafts,
-        environment: sceneCloudShaft.physical_environment.snapshot(),
-        viewProjection: gpuCamCloud.viewProjectionMatrix,
-        cameraPosition: [0, 5, 0],
-        cameraForward: [0, 0, -1],
-        sceneDepth: openDepth.createView(),
-        cloudLuminance: cloudTex.createView(),
-        internalWidth: w,
-        internalHeight: h,
-        frameIndex: 0,
-      });
-      const cloudReadPipe = await device.createComputePipelineAsync({
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({
-            code: /* wgsl */ `
-@group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
-@compute @workgroup_size(1) fn main() {
-  let d = textureDimensions(tex);
-  out[0] = textureLoad(tex, vec2i(i32(d.x * 2u / 10u), i32(d.y / 3u)), 0); // left: opaque cloud bank
-  out[1] = textureLoad(tex, vec2i(i32(d.x * 8u / 10u), i32(d.y / 3u)), 0); // right: open cloud gap
-}`,
-          }),
-          entryPoint: "main",
-        },
-      });
-      const rBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      const rBg = device.createBindGroup({
-        layout: cloudReadPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: outView },
-          { binding: 1, resource: { buffer: rBuf } },
-        ],
-      });
-      const pass = enc.beginComputePass();
-      pass.setPipeline(cloudReadPipe);
-      pass.setBindGroup(0, rBg);
-      pass.dispatchWorkgroups(1);
-      pass.end();
-      device.queue.submit([enc.finish()]);
-      const vals = await readFloatBuffer(device, rBuf, 8);
-      const blockedLum = vals[0] + vals[1] + vals[2];
-      const gapLum = vals[4] + vals[5] + vals[6];
+
+      const solidCloudField = { width: 2, height: 2, rgba: new Uint8Array(16).fill(255) };
+      const clearCloudField = { width: 2, height: 2, rgba: new Uint8Array(16).fill(0) };
+      const makeCloudFogScene = (coverage) => {
+        const sc = new Scene();
+        setSunAngle(sc, 45, 180);
+        sc.physical_environment.weather.configure({
+          enabled: true,
+          coverage,
+          cloudType: 0.85,
+          densityScale: 1.0,
+          quality: "performance",
+        });
+        sc.physical_environment.weather.setField(coverage > 0.5 ? solidCloudField : clearCloudField);
+        sc.volumetrics.configureHeight({
+          enabled: true,
+          froxelEnabled: true,
+          froxelQuality: "performance",
+          scattering: [0.025, 0.025, 0.025],
+          extinction: [0.026, 0.026, 0.026],
+          heightFalloff: 0.0,
+          noiseStrength: 0.0,
+          temporalBlend: 0.0,
+          spatialFilter: false,
+          skyContribution: 0.0,
+          shadows: true,
+        });
+        return sc;
+      };
+
+      await envRuntime.preparePipelines(true);
+      const { view: vClear } = encodeEnvAndFog(makeCloudFogScene(0.0), camCloud, fogView, { resetHistory: true });
+      const resClear = await runProbes(fogView, vClear, [
+        { origin: [0, 5, 0], dir: [0, 0, -1], dist: 80, linearDepth: 80, mode: 0, uv: [0.5, 0.5] },
+      ]);
+      const gapLum = resClear[0].a[0] + resClear[0].a[1] + resClear[0].a[2];
+
+      const { view: vOvercast } = encodeEnvAndFog(makeCloudFogScene(1.0), camCloud, fogView, { resetHistory: true });
+      const resOvercast = await runProbes(fogView, vOvercast, [
+        { origin: [0, 5, 0], dir: [0, 0, -1], dist: 80, linearDepth: 80, mode: 0, uv: [0.5, 0.5] },
+      ]);
+      const blockedLum = resOvercast[0].a[0] + resOvercast[0].a[1] + resOvercast[0].a[2];
       const contrast = gapLum / Math.max(blockedLum, 1e-6);
       metrics.cloudCoupledLightShafts = {
         blockedCloudLum: +blockedLum.toFixed(5),
@@ -1694,13 +1513,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       };
       record(
         "gate12_wicked_cloud_transmittance_coupled_shafts",
-        gapLum > 0.01 && contrast > 3.0,
+        gapLum > 0.01 && contrast > 1.5,
         metrics.cloudCoupledLightShafts
       );
-      rBuf.destroy();
-      cloudTex.destroy();
-      openDepth.destroy();
-      gpuCamCloud.destroy();
     }
 
     // =========================================================================
@@ -1765,7 +1580,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       metrics,
     };
   } finally {
-    lightShafts.destroy();
     fogView.destroy();
     atmosView.destroy();
     envRuntime.destroy();

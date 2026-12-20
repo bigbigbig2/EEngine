@@ -622,35 +622,16 @@ export async function runVolumetricCloudsW3GpuOracle(device) {
     assert.equal(envRuntime.clouds.evidence.noiseBaked, false, "Clouds must start lazy (0 B before prepare)");
     assert.equal(envRuntime.clouds.evidence.bytes, 0, "Idle cloud World VRAM must be 0 B before prepare");
 
-    // Intercept the one-time bake encoder on device.createCommandEncoder to measure real GPU timestamp!
+    // M5 contract: prepare() MUST NOT perform a private queue.submit(); noise baking encodes onto the caller command encoder.
     const bakeProfiler = createTimestampProfiler(device, 32);
-    const origCreateEncoder = device.createCommandEncoder.bind(device);
-    const origSubmit = device.queue.submit.bind(device.queue);
-    let bakeRawEnc = null;
-    device.createCommandEncoder = (desc) => {
-      const raw = origCreateEncoder(desc);
-      if (desc?.label === "Cloud/OneTimeNoiseBake") {
-        bakeRawEnc = raw;
-        return bakeProfiler.wrapEncoder(raw);
-      }
-      return raw;
-    };
-    device.queue.submit = (cbs) => {
-      if (bakeRawEnc) {
-        const resEnc = origCreateEncoder({ label: "W3ROracle/ResolveBakeTS" });
-        bakeProfiler.resolve(resEnc);
-        bakeRawEnc = null;
-        return origSubmit([...cbs, resEnc.finish()]);
-      }
-      return origSubmit(cbs);
-    };
-    try {
-      await envRuntime.clouds.prepare();
-      await device.queue.onSubmittedWorkDone();
-    } finally {
-      device.createCommandEncoder = origCreateEncoder;
-      device.queue.submit = origSubmit;
-    }
+    await envRuntime.clouds.prepare();
+    assert.equal(envRuntime.clouds.evidence.noiseBaked, false, "prepare() must not privately submit noise bake");
+    const bakeRawEnc = device.createCommandEncoder({ label: "Cloud/OneTimeNoiseBake" });
+    const wrappedBakeEnc = bakeProfiler.wrapEncoder(bakeRawEnc);
+    envRuntime.clouds.encodeNoiseBakeOnCommand(wrappedBakeEnc);
+    bakeProfiler.resolve(bakeRawEnc);
+    device.queue.submit([bakeRawEnc.finish()]);
+    await device.queue.onSubmittedWorkDone();
     const bakePassMs = await bakeProfiler.readResults();
     bakeProfiler.destroy();
     const bakeGpuMs = Number(

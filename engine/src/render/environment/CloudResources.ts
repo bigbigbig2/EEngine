@@ -8,6 +8,7 @@
  *   frontDepthKm / meanExtinction / maxOpticalDepth, alternating cascade refresh on wind drift)
  * - Strictly 0 VRAM allocated when clouds are disabled (Anchor A5)
  */
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -529,20 +530,13 @@ export class CloudResources {
       this.bsmPipe!.prepare(),
       this.lightGridPipe!.prepare(),
     ]);
-    if (!this.noiseBaked) {
-      if (!this.noiseBaking) {
-        this.noiseBaking = this.bakeNoiseTextures();
-      }
-      await this.noiseBaking;
-    }
+    this.ensureNoiseTexturesAllocated();
   }
 
-  private async bakeNoiseTextures(): Promise<void> {
-    if (this.destroyed || this.noiseBaked) {
+  private ensureNoiseTexturesAllocated(): void {
+    if (this.destroyed || this.noiseSet !== null) {
       return;
     }
-    const t0 = performance.now();
-
     const baseMips = 8; // 128 -> 1
     const detailMips = 7; // 64 -> 1
     const texUsage3d = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
@@ -591,7 +585,36 @@ export class CloudResources {
     });
     this.track(defaultWeatherMap, "texture", estimateTextureBytes({ format: "rgba8unorm", width: 512, height: 512 }));
 
-    const encoder = this.device.createCommandEncoder({ label: "Cloud/OneTimeNoiseBake" });
+    const bytes =
+      mip3dBytes(128, 128, 128, 4) +
+      mip3dBytes(64, 64, 64, 4) +
+      128 * 128 * 4 +
+      512 * 512 * 4;
+
+    this.noiseSet = {
+      baseShape,
+      detailErosion,
+      curlNoise,
+      defaultWeatherMap,
+      baseShapeView: baseShape.createView({ dimension: "3d" }),
+      detailErosionView: detailErosion.createView({ dimension: "3d" }),
+      curlNoiseView: curlNoise.createView({ dimension: "2d" }),
+      defaultWeatherView: defaultWeatherMap.createView({ dimension: "2d" }),
+      bytes,
+    };
+    this.noiseBaked = false;
+  }
+
+  /** Encodes the one-time 3D/2D cloud noise bake directly onto the FrameGraph single-submit command encoder. */
+  private encodeNoiseBakeOnCommand(encoder: GPUCommandEncoder): void {
+    if (this.destroyed || this.noiseBaked || this.noiseSet === null) {
+      return;
+    }
+    const t0 = performance.now();
+    const baseMips = 8;
+    const detailMips = 7;
+    const { baseShape, detailErosion, curlNoise, defaultWeatherMap } = this.noiseSet;
+
     const encode3dMipChain = (tex: GPUTexture, size: number, mips: number) => {
       const pipe = this.mip3dPipe!.requirePrepared();
       let dim = size;
@@ -614,7 +637,6 @@ export class CloudResources {
       }
     };
 
-    // 1. BaseShape 128^3 + mips
     {
       const pipe = this.bakeBasePipe!.requirePrepared();
       const pass = encoder.beginComputePass({ label: "Cloud/BakeBaseShape" });
@@ -631,7 +653,6 @@ export class CloudResources {
       encode3dMipChain(baseShape, 128, baseMips);
     }
 
-    // 2. DetailErosion 64^3 + mips
     {
       const pipe = this.bakeDetailPipe!.requirePrepared();
       const pass = encoder.beginComputePass({ label: "Cloud/BakeDetailErosion" });
@@ -648,7 +669,6 @@ export class CloudResources {
       encode3dMipChain(detailErosion, 64, detailMips);
     }
 
-    // 3. CurlNoise 128^2
     {
       const pipe = this.bakeCurlPipe!.requirePrepared();
       const pass = encoder.beginComputePass({ label: "Cloud/BakeCurl" });
@@ -664,7 +684,6 @@ export class CloudResources {
       pass.end();
     }
 
-    // 4. WeatherMap 512^2
     {
       const pipe = this.bakeWeatherPipe!.requirePrepared();
       const pass = encoder.beginComputePass({ label: "Cloud/BakeWeatherMap" });
@@ -680,34 +699,7 @@ export class CloudResources {
       pass.end();
     }
 
-    this.device.queue.submit([encoder.finish()]);
     this.lastBakeMs = Number((performance.now() - t0).toFixed(2));
-
-    if (this.destroyed) {
-      baseShape.destroy();
-      detailErosion.destroy();
-      curlNoise.destroy();
-      defaultWeatherMap.destroy();
-      return;
-    }
-
-    const bytes =
-      mip3dBytes(128, 128, 128, 4) +
-      mip3dBytes(64, 64, 64, 4) +
-      128 * 128 * 4 +
-      512 * 512 * 4;
-
-    this.noiseSet = {
-      baseShape,
-      detailErosion,
-      curlNoise,
-      defaultWeatherMap,
-      baseShapeView: baseShape.createView({ dimension: "3d" }),
-      detailErosionView: detailErosion.createView({ dimension: "3d" }),
-      curlNoiseView: curlNoise.createView({ dimension: "2d" }),
-      defaultWeatherView: defaultWeatherMap.createView({ dimension: "2d" }),
-      bytes,
-    };
     this.noiseBaked = true;
   }
 
@@ -727,6 +719,9 @@ export class CloudResources {
     }
     if (this.destroyed || !this.noiseSet) {
       throw new Error("Cloud selection requires prepared live CloudResources");
+    }
+    if (!this.noiseBaked) {
+      this.encodeNoiseBakeOnCommand(command.gpu_encoder);
     }
     if (!irradiance) {
       throw new Error("Cloud selection requires atmosphere SkyIrradiance LUT view");
@@ -789,9 +784,15 @@ export class CloudResources {
     const qAdvZ = Math.round(windAdvectXZ[1] / 4);
     const optical = resolveAtmosphereOpticalProfile(snapshot);
     const celestial = snapshot.celestial;
+    const revertCloudsIbl = captureAmortizationOff("revert.m5-clouds-ibl");
 
     const staticKey = JSON.stringify([
       weather.revision,
+      weather.coverage,
+      weather.cloudType,
+      weather.densityScale,
+      weather.cloudBaseAltitude,
+      weather.cloudThickness,
       c0Anchor,
       c1Anchor,
       c2Anchor,
@@ -810,6 +811,7 @@ export class CloudResources {
       weather.lightningBoltIntensity ?? 0,
       weather.lightningBoltTop ?? null,
       weather.lightningBoltGround ?? null,
+      revertCloudsIbl,
     ]);
     const key = `${staticKey}|${qAdvX},${qAdvZ}`;
 
@@ -911,6 +913,10 @@ export class CloudResources {
         })
       );
     }
+    if (revertCloudsIbl) {
+      data[11] = Math.min(0.48, (data[11] ?? 0.02) * 2.2 + 0.08);
+      data[47] = Math.min(1.0, Math.max(0.25, (data[47] ?? 0.35) * 1.25 + 0.08));
+    }
     command.writeBuffer(parameters, 0, data.buffer, 0, data.byteLength);
 
     let weatherView = this.noiseSet.defaultWeatherView;
@@ -940,12 +946,16 @@ export class CloudResources {
     const lightGridView = lightGridTexture.createView({ dimension: "3d" });
     // Only invalidate temporal history on structural grid/projection switches (quality/divisor/stride/field),
     // NEVER on smooth sun motion, time-of-day cycling, or slider edits (eliminates strobe jitter!).
+    const lightningHistoryBucket = Math.round(
+      Math.max(weather.lightningIntensity ?? 0, weather.lightningBoltIntensity ?? 0) * 16
+    );
     const historyKey = JSON.stringify([
       weather.quality,
       spec.viewDivisor,
       spec.viewPhaseStride,
       snapshot.worldToUnit,
       weather.field !== null,
+      lightningHistoryBucket,
     ]);
 
     const selection: CloudSelection = {

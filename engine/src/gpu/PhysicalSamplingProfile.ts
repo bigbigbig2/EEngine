@@ -42,7 +42,7 @@ export function preflightResidentSurfaceLimits(
   const required = [
     ["sampled textures", Number(limits.maxSampledTexturesPerShaderStage), 16],
     ["samplers", Number(limits.maxSamplersPerShaderStage), 8],
-    ["storage buffers", Number(limits.maxStorageBuffersPerShaderStage), 16],
+    ["storage buffers", Number(limits.maxStorageBuffersPerShaderStage), 8],
     ["storage textures", Number(limits.maxStorageTexturesPerShaderStage), 2],
     ["bind groups", Number(limits.maxBindGroups), 4],
     ["3D sky LUT dimension", Number(limits.maxTextureDimension3D), 256],

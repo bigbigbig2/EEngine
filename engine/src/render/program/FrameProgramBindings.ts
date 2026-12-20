@@ -97,6 +97,11 @@ export type SceneFrameBindings = Readonly<{
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
+  refractiveCasters?: readonly import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds[];
+  hasVisibleRefractiveSurface?: boolean;
+  maxVisibleRefractiveTilesHint?: number;
+  multiSlabRefractiveColsMask?: number;
+  refractivePunctualLights?: readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[];
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
   /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
   localLightsOverlapTransparentCasters?: boolean;
@@ -106,8 +111,6 @@ export type SceneFrameBindings = Readonly<{
   maxVisibleReceiverDistM?: number;
   /** True when GPU auto-exposure is active (pre-exposure buffer can vary frame-to-frame). */
   autoExposureEnabled?: boolean;
-  lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
-  lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
   precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;
   precipitationOcclusionOwner?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionPass;
   precipitation?: import("../environment/PrecipitationPass.js").PrecipitationFrame | null;

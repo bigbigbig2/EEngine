@@ -93,7 +93,11 @@ fn gi_spread(input: u32) -> u32 {
 fn gi_top_leaf(index: u32) -> GiTopNode {
   var leaf = GiTopNode(vec3f(1.0e30), index, vec3f(-1.0e30), 0u);
   if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
-    leaf.occupied = 1u;
+    let instFlags = gi_source[index].flags;
+    let isTrans = (instFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+    let isAlpha = (instFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+    leaf.occupied = select(select(1u, 2u, isAlpha), 4u, isTrans) |
+      select(0u, 8u, (instFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u);
     if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) != 0u ||
       gi_transform[index].shardGenerationMaskFlags[2] == 0u {
       leaf.low = vec3f(-3.0e30);
@@ -345,7 +349,11 @@ fn gi_lbvh_write_leaves(@builtin(global_invocation_id) gid: vec3u) {
   let index = gi_vals[gid.x];
   var leaf = GiTopNode(vec3f(1.0e30), index, vec3f(-1.0e30), 0u);
   if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
-    leaf.occupied = 1u;
+    let instFlags = gi_source[index].flags;
+    let isTrans = (instFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+    let isAlpha = (instFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+    leaf.occupied = select(select(1u, 2u, isAlpha), 4u, isTrans) |
+      select(0u, 8u, (instFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u);
     gi_instance_cwbvh[index] = gi_top_resolve_instance_root(index);
     if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) != 0u ||
       gi_transform[index].shardGenerationMaskFlags[2] == 0u {

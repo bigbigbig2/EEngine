@@ -13,13 +13,26 @@ import { meshSdfSourceFromPagesV1, type GeometryMeshSdfSourceV1 } from "./Geomet
 import {
   createDefaultWebGeometryCookerModule,
   encodeWebCanonicalGeometryV1,
-  encodeWebGeometryCookRecipeV1
+  encodeWebGeometryCookRecipeV1,
+  type EmscriptenWebGeometryCookerModuleV1
 } from "../web-cook/wasm/WebGeometryCookerAbi.js";
 import type { ModelInstanceContent } from "../../scene/ModelInstance.js";
 
 // CPU-only sharing follows the immutable Geometry version. Weak entries cannot
 // extend source/Worker/page lifetime or share mutable device publications.
 const contents = new WeakMap<Geometry, Map<string, WeakRef<ModelInstanceContent>>>();
+// Reuse a single Emscripten cooker module across procedural models so multi-mesh scenes
+// (e.g. 48+ procedural geometries) do not instantiate dozens of redundant WASM heaps (~3.4 GiB).
+let sharedCookerModule: Promise<EmscriptenWebGeometryCookerModuleV1> | null = null;
+function getSharedProceduralCookerModule(): Promise<EmscriptenWebGeometryCookerModuleV1> {
+  if (sharedCookerModule === null) {
+    sharedCookerModule = createDefaultWebGeometryCookerModule().catch((error) => {
+      sharedCookerModule = null;
+      throw error;
+    });
+  }
+  return sharedCookerModule;
+}
 
 /** Ordinary immutable Geometry uses the same content/Product owner as GLB.
  * Only baked compatibility enters its key; parameter edits never restart cook. */
@@ -108,7 +121,7 @@ export function createProceduralModel(geometry: Geometry, material: StandardMate
   // Keep the transient canonical bytes in the cook activation, not in the
   // long-lived content closures that retain its immutable profile and receipt.
   const result = (async (input: ArrayBuffer) => {
-    const module = await createDefaultWebGeometryCookerModule();
+    const module = await getSharedProceduralCookerModule();
     const sourceIdentityHash = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
     const revision = await cookWasmGeometryProductRevisionV1(
       module,

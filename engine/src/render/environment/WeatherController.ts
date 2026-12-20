@@ -7,6 +7,7 @@
  * Strictly enforces Anchor A1 per-channel change gating: steady-state update(dt) advances
  * simulation time and inertia without incrementing opticalRevision / triggering 4-LUT rebuilds.
  */
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import type {
   AtmosphereOpticalProfile,
   GlobalWindSnapshot,
@@ -1014,11 +1015,22 @@ export class WeatherController {
       };
     }
 
-    // 6. Three-segment unified fog (W2-R)
+    // 6. Three-segment unified fog (W2-R) + M5 Marshall-Palmer (1948) rain/snow optical extinction coupling
+    const revertClipmapCoat = captureAmortizationOff("revert.m5-weather-clipmap-coat");
+    const precipExtinctionAdd =
+      !revertClipmapCoat && effPrecipIntensity > 1e-4
+        ? effPrecipType === "rain"
+          ? 0.0026 * Math.pow(clamp(effPrecipIntensity, 0, 1), 0.63)
+          : effPrecipType === "snow"
+            ? 0.0042 * Math.pow(clamp(effPrecipIntensity, 0, 1), 0.75)
+            : 0
+        : 0;
     const fogMult = ctrl.fogDensity ?? 1.0;
     const effVisKm = clamp(resolved.fog.visibilityKm / Math.max(fogMult, 0.05), 0.4, 80.0);
-    const sigmaT = 3.912 / (effVisKm * 1000.0);
-    const sigmaS = sigmaT * 0.96;
+    const baseSigmaT = 3.912 / (effVisKm * 1000.0);
+    const sigmaT = baseSigmaT + precipExtinctionAdd;
+    const precipAlbedo = effPrecipType === "snow" ? 0.99 : 0.96;
+    const sigmaS = baseSigmaT * 0.96 + precipExtinctionAdd * precipAlbedo;
     const fc = resolved.fog.fogColor;
     const fogPayload: Partial<HeightFogSettings> = {
       enabled: ctrl.fogEnabled && resolved.fog.enabled && fogMult > 0,

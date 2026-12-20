@@ -19,7 +19,6 @@ import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/
 import { AtmosphereView } from "../../.test-dist/render/environment/AtmosphereView.js";
 import { FogView } from "../../.test-dist/render/environment/FogView.js";
 import { CloudView } from "../../.test-dist/render/environment/CloudView.js";
-import { LightShaftsPass } from "../../.test-dist/render/environment/LightShaftsPass.js";
 import { HierarchicalZBuffer } from "../../.test-dist/render/HierarchicalZBuffer.js";
 import { WEATHER_AUTO_EXPOSURE_SETTINGS } from "../../.test-dist/render/environment/WeatherPresets.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
@@ -165,7 +164,6 @@ async function runPhase1CombinedTimestampBenchmark(device) {
   const atmoView = new AtmosphereView(device);
   const fogView = new FogView(device);
   const cloudView = new CloudView(device);
-  const lightShafts = new LightShaftsPass(device);
   const hzb = new HierarchicalZBuffer(graphics);
 
   const depthTex = device.createTexture({
@@ -209,7 +207,6 @@ async function runPhase1CombinedTimestampBenchmark(device) {
       atmoView.preparePipelines(),
       fogView.prepare({ shadows: false, localLights: false }),
       cloudView.prepare(false),
-      lightShafts.preparePipelines(),
       HierarchicalZBuffer.preparePipelines(graphics),
     ]);
 
@@ -241,7 +238,6 @@ async function runPhase1CombinedTimestampBenchmark(device) {
       scene.weather.update(1 / 60);
       const envSnap = scene.physical_environment.snapshot();
       const fogSnap = scene.volumetrics.snapshot();
-      const shaftsSnap = scene.volumetrics.lightShafts;
       const measure = frame >= 6;
       const rawEnc = device.createCommandEncoder();
       let restore = () => {};
@@ -288,19 +284,6 @@ async function runPhase1CombinedTimestampBenchmark(device) {
         resetHistory: frame === 0,
       });
       fogView.encode(cmd, fogFrame, envView);
-      const shaftsOut = lightShafts.encode(cmd, {
-        settings: shaftsSnap,
-        environment: envSnap,
-        viewProjection: vpMat,
-        cameraPosition: [cam.position.x, cam.position.y, cam.position.z],
-        cameraForward: forwardNorm,
-        sceneDepth: depthView,
-        cloudLuminance: cloudView.output[0].createView(),
-        internalWidth: width,
-        internalHeight: height,
-        frameIndex: frame,
-      });
-      assert.ok(shaftsOut !== null, "LightShafts must execute during goldenDusk facing sun");
 
       restore();
       if (measure) {
@@ -341,7 +324,6 @@ async function runPhase1CombinedTimestampBenchmark(device) {
     profiler.destroy();
     depthTex.destroy();
     hzb.destroy();
-    lightShafts.destroy();
     cloudView.destroy();
     fogView.destroy();
     atmoView.destroy();

@@ -81,6 +81,8 @@ export class StandardMaterial extends Material {
   attenuation_distance = Infinity;
   /** Non-negative volume thickness hint in meters (glTF KHR_materials_volume; 0 = thin-walled). */
   thickness_factor = 0;
+  /** glTF KHR_materials_dispersion (20 / V_d in [0, 2]; 0 = achromatic). */
+  dispersion_factor = 0;
   /** glTF KHR_materials_specular, kept independent of metallic/roughness. */
   specular_factor = 1;
   specular_color_factor = new Color(1, 1, 1);
@@ -291,6 +293,7 @@ export class StandardMaterial extends Material {
       this.attenuation_color.hash(),
       hashFloat(Number.isFinite(this.attenuation_distance) ? this.attenuation_distance : -1),
       hashFloat(this.thickness_factor),
+      hashFloat(this.dispersion_factor),
       this.weather_response ? 1 : 0,
       this.emissive_factor.hash(),
       this.translucency_color.hash(),
@@ -379,6 +382,7 @@ export class StandardMaterial extends Material {
       this.attenuation_color.equals(other.attenuation_color) &&
       this.attenuation_distance === other.attenuation_distance &&
       this.thickness_factor === other.thickness_factor &&
+      this.dispersion_factor === other.dispersion_factor &&
       this.specular_factor === other.specular_factor &&
       this.specular_color_factor.equals(other.specular_color_factor) &&
       this.clearcoat_factor === other.clearcoat_factor &&
@@ -448,6 +452,7 @@ export interface MaterialOpticalMedium {
   readonly attenuationColor: readonly [number, number, number];
   readonly attenuationDistance: number;
   readonly thicknessFactor: number;
+  readonly dispersion: number;
 }
 
 /**
@@ -475,7 +480,9 @@ export function computeBeerLambertSigmaA(
 
 /** Extracts general optical `(ior, sigma_a)` medium parameters for software/RT transmission & colored shadows. */
 export function materialOpticalMedium(
-  material: Pick<StandardMaterial, "ior_factor" | "attenuation_color" | "attenuation_distance" | "thickness_factor">
+  material: Pick<StandardMaterial, "ior_factor" | "attenuation_color" | "attenuation_distance" | "thickness_factor"> & {
+    readonly dispersion_factor?: number;
+  }
 ): MaterialOpticalMedium {
   const ior = Number.isFinite(material.ior_factor) && material.ior_factor >= 1 ? material.ior_factor : 1.5;
   const attenuationColor: readonly [number, number, number] = Object.freeze([
@@ -487,12 +494,17 @@ export function materialOpticalMedium(
     material.attenuation_distance > 0 ? material.attenuation_distance : Infinity;
   const thicknessFactor =
     Number.isFinite(material.thickness_factor) && material.thickness_factor > 0 ? material.thickness_factor : 0;
+  const dispersion =
+    Number.isFinite(material.dispersion_factor) && (material.dispersion_factor ?? 0) > 0
+      ? Math.min(2.0, material.dispersion_factor!)
+      : 0;
   return Object.freeze({
     ior,
     absorptionSigmaA: computeBeerLambertSigmaA(attenuationColor, attenuationDistance),
     attenuationColor,
     attenuationDistance,
-    thicknessFactor
+    thicknessFactor,
+    dispersion
   });
 }
 

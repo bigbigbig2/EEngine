@@ -367,7 +367,7 @@ ${deferredRectPhase1}{
 
 ${deferredRectPhase2}{
     inc_punctual.color *= native_light_visibility(shadow, native_micro_aperture(dot(mapped_normal, inc_punctual.direction), (*fast_surf).occ_vis));
-    if (!local_s1.valid) {
+    if (!local_s1.valid && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u) {
       re_direct_standard_fast(inc_punctual, mapped_normal, view_dir, *fast_surf, reflected);
     } else {
       let surf_ps = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1);

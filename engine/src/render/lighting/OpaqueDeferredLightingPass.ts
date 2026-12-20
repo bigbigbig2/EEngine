@@ -97,6 +97,8 @@ export interface OpaqueDeferredPrepareDemand {
   readonly hasUnshadowedRectAreaLights?: boolean;
   /** Whether any authored DirectionalLight is active (evaluated by Pass 2A Direct when localLightCount === 0). */
   readonly hasDirectionalLights?: boolean;
+  /** Whether any transparent/refractive shadow caster exists and CWBVH-8 inline shadows are available. */
+  readonly hasTransmissiveShadowCasters?: boolean;
 }
 
 /** Last encoded sun-shadow pass inputs, exposed through `lastAuditProducts` for devtools probes only. */
@@ -565,6 +567,9 @@ export class OpaqueDeferredLightingPass {
           this.prepareMegaLightsV2DetDirect(false, false, PipelineCompilationPriority.Material),
           this.prepareMegaLightsV2StochRayGen(compactSort, PipelineCompilationPriority.Material),
           this.prepareMegaLightsV2Trace(false, compactSort, false, PipelineCompilationPriority.Material),
+          ...(this.canUseInlineShadowCwbvh()
+            ? [this.prepareMegaLightsV2Trace(true, compactSort, false, PipelineCompilationPriority.Material)]
+            : []),
           this.prepareMegaLightsV2ShadeLitStoch(compactSort, true, true, PipelineCompilationPriority.Material),
           this.prepareMegaLightsV2ShadeLitStoch(compactSort, false, true, PipelineCompilationPriority.Material),
           this.prepareMegaLightsV2Temporal(false, PipelineCompilationPriority.Material),
@@ -591,19 +596,25 @@ export class OpaqueDeferredLightingPass {
         }
       } else {
         const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
+        const hasTransmissive =
+          hasLocalShadows && this.canUseInlineShadowCwbvh() && demand?.hasTransmissiveShadowCasters === true;
         const hasDetRect = demand?.hasUnshadowedRectAreaLights === true;
         const hasRect = demand?.hasShadowedRectAreaLights === true || hasDetRect;
         const routing = selectLocalLightRouting({
           localLightCount: knownCount,
           hasDirectionalLights: demand?.hasDirectionalLights === true,
           hasShadowedRectAreaLights: demand?.hasShadowedRectAreaLights === true,
-          hasLocalShadows
+          hasLocalShadows,
+          hasTransmissiveShadowCasters: hasTransmissive
         });
         if (routing === "megaLightsV2") {
           jobs.push(
             this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2StochRayGen(compactSort, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2Trace(false, compactSort, false, PipelineCompilationPriority.Material),
+            ...(hasTransmissive
+              ? [this.prepareMegaLightsV2Trace(true, compactSort, false, PipelineCompilationPriority.Material)]
+              : []),
             this.prepareMegaLightsV2ShadeLitStoch(compactSort, hasRect, true, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2Temporal(false, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2Temporal(true, PipelineCompilationPriority.Material),
@@ -619,7 +630,8 @@ export class OpaqueDeferredLightingPass {
           if (hasLocalShadows) {
             jobs.push(this.prepareMegaLightsV2DetDirect(false, hasDetRect, PipelineCompilationPriority.Material));
           }
-        } else if (routing === "direct") {
+        }
+        if (routing === "direct" || (hasTransmissive && knownCount <= 8 && demand?.hasShadowedRectAreaLights !== true)) {
           jobs.push(
             this.prepareLocal(
               { ...noContact, localShadows: hasLocalShadows, hasRectAreaLights: hasRect },
@@ -1510,12 +1522,19 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
+  private canUseInlineShadowCwbvh(): boolean {
+    return (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+  }
+
   private prepareMegaLightsV2Trace(
     transmissive: boolean,
     compactSort = true,
     hasAlphaOmm = false,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
+    if (!this.canUseInlineShadowCwbvh()) {
+      return Promise.resolve();
+    }
     const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}`;
     const existing = this.megaLightsV2TracePipelines.get(key);
     if (existing !== undefined) {
@@ -2842,11 +2861,24 @@ export class OpaqueDeferredLightingPass {
     // Card D3: HAS_COAT / HAS_TRANSLUCENCY are pure WGSL override constants with identical bind-group
     // layouts. While the narrowed override specialization compiles asynchronously, execute the
     // already-prepared superset (hasCoat=true, hasTranslucency=true) for zero black frames & zero sync stalls.
-    if (profile.hasCoat === false || profile.hasTranslucency === false) {
-      const supersetKey = envProfileKey({ ...profile, hasCoat: true, hasTranslucency: true });
-      const superset = this.envPipelines.get(supersetKey);
-      if (superset !== undefined && superset.pipeline !== undefined) {
-        return superset;
+    const reflFallbacks: Array<OpaqueDeferredLightingDescriptorProfile["reflections"]> =
+      profile.reflections === "off"
+        ? ["off"]
+        : profile.reflections === "base-coat"
+          ? ["base-coat", "base"]
+          : ["base", "base-coat"];
+    for (const r of reflFallbacks) {
+      for (const [hc, ht] of [
+        [true, true],
+        [true, false],
+        [false, true],
+        [false, false]
+      ] as const) {
+        const candKey = envProfileKey({ ...profile, reflections: r, hasCoat: hc, hasTranslucency: ht });
+        const cand = this.envPipelines.get(candKey);
+        if (cand !== undefined && cand.pipeline !== undefined) {
+          return cand;
+        }
       }
     }
     return null;
@@ -3191,14 +3223,21 @@ export class OpaqueDeferredLightingPass {
               lightingTerms: localTerms
             };
       const cwbvhReady =
+        this.canUseInlineShadowCwbvh() &&
         frame.shadowQuery != null &&
         frame.shadowQuery.shadowInlineReady &&
         frame.command !== undefined;
+      const transmissiveLocal =
+        localShadows &&
+        cwbvhReady &&
+        Boolean(frame.shadowQuery?.hasTransparentShadowCasters) &&
+        (frame.localLightsOverlapTransparentCasters ?? false);
       const routing = selectLocalLightRouting({
         localLightCount: admitted,
         hasDirectionalLights: frame.hasDirectionalLights === true,
         hasShadowedRectAreaLights: hasShadowedRect,
-        hasLocalShadows: localShadows
+        hasLocalShadows: localShadows,
+        hasTransmissiveShadowCasters: transmissiveLocal
       });
       const useMegaLightsV2 = routing === "megaLightsV2";
 
@@ -3215,19 +3254,20 @@ export class OpaqueDeferredLightingPass {
         this.destroyLocalExtResources();
         const revertRoofline = captureAmortizationOff("revert.m2-megalights-roofline");
         const compactSort = !revertRoofline;
+        const transmissive =
+          cwbvhReady &&
+          Boolean(frame.shadowQuery?.hasTransparentShadowCasters) &&
+          (frame.localLightsOverlapTransparentCasters ?? true);
         const allStochastic =
           !revertRoofline &&
-          (admitted > LOCAL_LIGHT_DIRECT_MAX_TOTAL ||
+          (transmissive ||
+            admitted > LOCAL_LIGHT_DIRECT_MAX_TOTAL ||
             (hasShadowedRect && !localShadows && frame.hasDirectionalLights !== true));
         const shadowedRectCount = frame.activeShadowedRectAreaLightCount ?? (hasShadowedRect ? 1 : 0);
         const hasDetWork =
           revertRoofline ||
           frame.hasDirectionalLights === true ||
           (!allStochastic && (hasUnshadowedRect || admitted > shadowedRectCount));
-        const transmissive =
-          cwbvhReady &&
-          Boolean(frame.shadowQuery?.hasTransparentShadowCasters) &&
-          (frame.localLightsOverlapTransparentCasters ?? true);
         const hasDetRect = hasUnshadowedRect;
         const hasPunctualLights = frame.hasPunctualLocalLights ?? true;
         const compiledDetDirect = hasDetWork
@@ -3240,7 +3280,7 @@ export class OpaqueDeferredLightingPass {
         const compiledTrace = cwbvhReady
           ? this.getReadyMegaLightsV2TraceOrKickAsync(transmissive, compactSort, hasAlphaOmm)
           : null;
-        const shadeLitLocalVsm = localShadows && allStochastic && compactSort;
+        const shadeLitLocalVsm = localShadows && !transmissive && allStochastic && compactSort;
         const compiledLocalVsmStoch = shadeLitLocalVsm ? this.getReadyMegaLightsV2LocalVsmStochOrKickAsync() : null;
         const compiledShadeLit = this.getReadyMegaLightsV2ShadeLitStochOrKickAsync(
           compactSort,
@@ -3354,7 +3394,7 @@ export class OpaqueDeferredLightingPass {
               prevPreExposure,
               frameIndex: (frame.frameIndex ?? this.megaV2FrameCounter) >>> 0,
               cwbvhActive: runTrace,
-              localVsmActive: localShadows,
+              localVsmActive: localShadows && !(transmissive && runTrace),
               temporalValid: !resetHistory,
               hasPrevDepth,
               hasTransparent: transmissive,
@@ -3919,7 +3959,7 @@ export class OpaqueDeferredLightingPass {
       frame.profile.reflections !== "off" && frame.reflectionResolved !== undefined
         ? frame.profile.reflections
         : ("off" as const);
-    const hasCoat = frame.hasCoat ?? frame.profile.hasCoat ?? true;
+    const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const ambientFill = frame.hasAmbientFill ?? frame.profile.ambientFill ?? false;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =

@@ -121,8 +121,10 @@ export type FrameProgramRequest = FrameProgramBase &
         hasOit?: boolean;
         /** True when at least one BLEND instance uses Post-TSR Separate Translucency (`transparency_order === "separate"`). */
         hasSeparateTranslucency?: boolean;
-        /** True when at least one instance uses Card I/M6 Solid Glass Dual-Interface Refraction (`transmission_factor > 0`). */
+        /** True when at least one visible instance uses Card I/M6 Solid Glass Dual-Interface Refraction (`transmission_factor > 0`). */
         hasRefractiveTransmission?: boolean;
+        /** True when at least one solid shadow-casting refractive caster can cast visible caustics. */
+        hasRefractiveCaustics?: boolean;
         /** True when distant macro-tree Octahedral Impostors are active for this scene. */
         hasImpostors?: boolean;
         /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
@@ -142,7 +144,6 @@ export type FrameProgramRequest = FrameProgramBase &
         aerialPerspective?: boolean;
         clouds?: boolean;
         fog?: boolean;
-        lightShafts?: boolean;
         precipitationOcclusion?: boolean;
         precipitation?: boolean;
         lightningBolt?: boolean;
@@ -792,8 +793,9 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   const hasOit = frameHasOit(request);
   const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
   const hasRefractiveTransmission = frameHasRefractiveTransmission(request);
+  const hasRefractiveCaustics = frameHasRefractiveCaustics(request);
   const hasTransparency =
-    !!request.hasTransparency || hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
+    !!request.hasTransparency || hasOit || hasSeparateTranslucency || hasRefractiveTransmission || hasRefractiveCaustics;
   if (request.bootstrapShading && (request.environmentSource !== "physical" || hasTransparency ||
       request.globalIllumination !== undefined || request.clouds || request.fog ||
       request.precipitationOcclusion || request.precipitation || request.lightningBolt ||
@@ -810,6 +812,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     hasOit,
     hasSeparateTranslucency,
     hasRefractiveTransmission,
+    hasRefractiveCaustics,
     activeSets: Object.freeze(activeSets),
     textureBankMask: request.textureBankMask ?? 0xffff,
     reflectionProfile,
@@ -844,13 +847,13 @@ function structuralKey(request: FrameProgramRequest): string {
     `|${request.virtualGeometry ? 1 : 0}|${request.virtualBankCount}|${request.virtualTextureBanks ?? 0}` +
     `|${request.previousHzb ? 1 : 0}|${request.currentHzbLateRecheck ? 1 : 0}|${setsKey}|${request.textureBankMask ?? 0xffff}` +
     `|${request.hasLit ? 1 : 0}|${request.bootstrapShading === true ? 1 : 0}|${(request.hasOpaqueLit ?? request.hasLit) ? 1 : 0}` +
-    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}|${frameHasRefractiveTransmission(request) ? 1 : 0}` +
+    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}|${frameHasRefractiveTransmission(request) ? 1 : 0}|${frameHasRefractiveCaustics(request) ? 1 : 0}` +
     `|${request.hasImpostors ? 1 : 0}|${request.hasGroundCover ? 1 : 0}|${request.hasSunShadow ? 1 : 0}` +
     `|${request.globalIllumination ?? "off"}|${request.reflectionProfile ?? "off"}|${request.reflectionResolution ?? "low-rate"}` +
     `|${request.reflectionProfile === "base" && request.reflectionDebugLobe === 1 ? 1 : 0}` +
     `|${request.aoProfile ?? "off"}|${request.shadowProfile ?? "off"}|${request.localShadows ? 1 : 0}` +
     `|${request.physicalEnvironment ? 1 : 0}|${request.aerialPerspective !== false ? 1 : 0}` +
-    `|${request.clouds ? 1 : 0}|${request.fog ? 1 : 0}|${request.lightShafts ? 1 : 0}` +
+    `|${request.clouds ? 1 : 0}|${request.fog ? 1 : 0}` +
     `|${request.precipitationOcclusion ? 1 : 0}|${request.precipitation ? 1 : 0}|${request.lightningBolt ? 1 : 0}` +
     `|${request.environmentSource}|${request.fsr3Enabled !== false ? 1 : 0}|${request.bloomEnabled !== false ? 1 : 0}` +
     `|${request.lensFlareEnabled === true ? 1 : 0}|${request.localExposureEnabled === true ? 1 : 0}` +
@@ -1086,9 +1089,15 @@ export function frameHasOit(request: {
   hasOit?: boolean;
   hasSeparateTranslucency?: boolean;
   hasRefractiveTransmission?: boolean;
+  hasRefractiveCaustics?: boolean;
 }): boolean {
   if (request.hasOit !== undefined) return request.hasOit;
-  return !!request.hasTransparency && !request.hasSeparateTranslucency && !request.hasRefractiveTransmission;
+  return (
+    !!request.hasTransparency &&
+    !request.hasSeparateTranslucency &&
+    !request.hasRefractiveTransmission &&
+    !request.hasRefractiveCaustics
+  );
 }
 
 export function frameHasSeparateTranslucency(request: {
@@ -1103,6 +1112,15 @@ export function frameHasRefractiveTransmission(request: {
   return request.hasRefractiveTransmission === true;
 }
 
+export function frameHasRefractiveCaustics(request: {
+  hasRefractiveTransmission?: boolean;
+  hasRefractiveCaustics?: boolean;
+}): boolean {
+  return request.hasRefractiveCaustics !== undefined
+    ? request.hasRefractiveCaustics === true
+    : request.hasRefractiveTransmission === true;
+}
+
 /** True when Native TAA / Native TSR consumes Seed/response/identity inline without a separate mask pass. */
 export function frameUsesInlineTemporalClassification(request: {
   internalWidth: number;
@@ -1114,6 +1132,7 @@ export function frameUsesInlineTemporalClassification(request: {
   hasOit?: boolean;
   hasSeparateTranslucency?: boolean;
   hasRefractiveTransmission?: boolean;
+  hasRefractiveCaustics?: boolean;
   clouds?: boolean;
   debugView?: RenderDebugView;
 }): boolean {

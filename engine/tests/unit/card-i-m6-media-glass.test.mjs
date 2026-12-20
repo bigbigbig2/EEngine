@@ -9,7 +9,8 @@ import {
 import {
   evaluateSolidGlassRefractionCpu,
   fresnelDielectricExactCpu,
-  solidGlassRefractionWgsl
+  solidGlassRefractionWgsl,
+  solidGlassTraceWgsl
 } from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
 import {
   evaluateRefractiveCausticFluxCpu,
@@ -164,9 +165,15 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.ok(!fogGiWgsl.includes("atomicAdd"), "Froxel GI coupling MUST be strictly read-only with 0 atomics");
     assert.ok(!fogGiWgsl.includes("atomicMax"), "Froxel GI coupling MUST be strictly read-only with 0 atomics");
 
-    const glassProd = solidGlassRefractionWgsl(true, true, false);
-    const glassTerms = solidGlassRefractionWgsl(true, true, true);
-    assert.ok(glassProd.includes("rfr_trace_closest_hit"));
+    const glassTrace = solidGlassTraceWgsl();
+    const glassProd = solidGlassRefractionWgsl(true, true, false, true);
+    const glassTerms = solidGlassRefractionWgsl(true, true, true, true);
+    assert.ok(glassTrace.includes("rfr_trace_closest_hit"));
+    assert.ok(glassTrace.includes("trace_records_out"));
+    assert.ok(!glassProd.includes("rfr_trace_closest_hit"), "Stage 2B shade kernel must remain zero-BVH");
+    assert.ok(glassProd.includes("trace_records_in"));
+    assert.ok(glassProd.includes("glass_intersect_code_tri"));
+    assert.ok(glassProd.includes("glass_sharc_lookup_irradiance"));
     assert.ok(glassProd.includes("fog_evaluate_off_axis_segment"));
     assert.ok(!glassProd.includes("trans_terms"));
     assert.ok(glassTerms.includes("trans_terms"));
@@ -175,8 +182,8 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.ok(causticsSplat.includes("rfr_trace_closest_hit"));
     assert.ok(REFRACTIVE_CAUSTICS_RESOLVE_WGSL.includes("caustic_accum"));
 
-    const envProd = environmentResolveWgsl(true, false, false, false, true, false, false, false);
-    const envTerms = environmentResolveWgsl(true, false, false, false, true, false, false, true);
+    const envProd = environmentResolveWgsl(true, false, false, false, true, false, false);
+    const envTerms = environmentResolveWgsl(true, false, false, false, true, false, true);
     assert.ok(!envProd.includes("media_terms"));
     assert.ok(!envProd.includes("trans_terms"));
     assert.ok(envTerms.includes("media_terms"));

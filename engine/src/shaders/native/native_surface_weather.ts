@@ -22,6 +22,7 @@ import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import {
   PRECIPITATION_OCCLUSION_PACKED_WORDS,
   PRECIPITATION_OCCLUSION_SIZE,
+  PRECIPITATION_WEATHER_PACKED_TOTAL_WORDS,
   SURFACE_WEATHER_UNIFORM_BYTES,
   SURFACE_WEATHER_UNIFORM_STRUCT_WGSL,
 } from "../atmosphere/precipitation.js";
@@ -56,6 +57,7 @@ export function nativeSurfaceWeatherWgsl(): string {
   const occSize = PRECIPITATION_OCCLUSION_SIZE;
   const occHalf = PRECIPITATION_OCCLUSION_SIZE / 2;
   const occWords = PRECIPITATION_OCCLUSION_PACKED_WORDS;
+  const clipTotalWords = PRECIPITATION_WEATHER_PACKED_TOTAL_WORDS;
 
   return /* wgsl */ `
 ${SURFACE_WEATHER_UNIFORM_STRUCT_WGSL}
@@ -117,6 +119,53 @@ fn native_weather_read_packed_depth(coord: vec2i) -> f32 {
   let packed = precipitation_occlusion_packed[word_idx];
   let q = select(packed & 0xffffu, packed >> 16u, (c.x & 1) != 0);
   return f32(q) * (1.0 / 65535.0);
+}
+
+fn native_weather_read_clipmap_cell(coord: vec2i) -> vec4f {
+  let c = clamp(coord, vec2i(0), vec2i(${occSize - 1}, ${occSize - 1}));
+  let word_idx = ${occWords}u + u32(c.y) * ${occSize}u + u32(c.x);
+  return unpack4x8unorm(precipitation_occlusion_packed[word_idx]);
+}
+
+// Bilinearly samples persistent 512x512 WorldWeatherClipmap: (wetness, puddleDepth, snowThickness, eaveDrip).
+fn native_weather_sample_clipmap(world_pos_m: vec3f) -> vec4f {
+  let uv = (world_pos_m.xz - surface_weather.occlusion_origin_span.xz) * surface_weather.occlusion_origin_span.w + vec2f(0.5);
+  let edge_dist = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+  if (edge_dist >= 0.495) {
+    return vec4f(surface_weather.params.xyz, 0.0);
+  }
+  let fc = uv * ${occSize}.0 - vec2f(0.5);
+  let p0 = vec2i(floor(fc));
+  let f = clamp(fc - vec2f(p0), vec2f(0.0), vec2f(1.0));
+  let s00 = native_weather_read_clipmap_cell(p0);
+  let s10 = native_weather_read_clipmap_cell(p0 + vec2i(1, 0));
+  let s01 = native_weather_read_clipmap_cell(p0 + vec2i(0, 1));
+  let s11 = native_weather_read_clipmap_cell(p0 + vec2i(1, 1));
+  let s = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+  let border_blend = smoothstep(0.46, 0.495, edge_dist);
+  return mix(s, vec4f(surface_weather.params.xyz, 0.0), border_blend);
+}
+
+fn native_weather_apply_water_coat(
+  material: ptr<function, StandardMaterial>,
+  coat_weight_in: f32,
+  coat_roughness_in: f32
+) {
+  let cw = clamp(coat_weight_in, 0.0, 1.0);
+  if (!(cw > 0.02)) {
+    return;
+  }
+  let cr = clamp(coat_roughness_in, 0.004, 1.0);
+  if ((*material).coatFactor > 1.0e-4) {
+    (*material).coatFactor = max((*material).coatFactor, cw);
+    (*material).coatRoughness = mix((*material).coatRoughness, cr, cw);
+    (*material).coatIor = mix((*material).coatIor, 1.333, cw);
+  } else {
+    // Negative sentinel encodes M5 Zero-Slab RT2.y IOR=1.333 water-film clearcoat (0 B closure pool!)
+    (*material).coatFactor = -cw;
+    (*material).coatRoughness = cr;
+    (*material).coatIor = 1.333;
+  }
 }
 
 // 4-tap bilinear PCF roof exposure with organic sub-texel eave feathering.
@@ -326,22 +375,40 @@ fn native_apply_surface_weather(
   let time_s = surface_weather.occlusion_depth_and_time.y;
   let _unused_sun_dir = sun_dir_world;
 
-  // --- 1. Lagarde (2012) Porous Wetness Darkening + Water Film (IOR = 1.333, F0 = 0.02037) ---
-  let eff_wet = clamp(wetness * roof_exposure, 0.0, 1.0);
+  let use_clipmap_coat =
+    surface_weather.occlusion_depth_and_time.z > 1.5 &&
+    arrayLength(&precipitation_occlusion_packed) >= ${clipTotalWords}u;
+  let clip_state = select(
+    vec4f(wetness, puddle_level, snow_level, 0.0),
+    native_weather_sample_clipmap(world_pos_m),
+    use_clipmap_coat
+  );
+  var water_coat_w = 0.0;
+  var water_coat_r = 0.14;
+
+  // --- 1. Lagarde (2012) Porous Wetness Darkening + Deferred IOR = 1.333 Water-Film Clearcoat ---
+  let eff_wet = clamp(clip_state.x * roof_exposure, 0.0, 1.0);
   if (eff_wet > 1.0e-4) {
     let porosity_default = clamp(surface_weather.puddle_and_snow_tuning.z, 0.0, 1.0);
     let porosity = clamp(((*material).roughness - 0.15) / 0.75, 0.0, 1.0) * porosity_default * (1.0 - metallic);
-    // Internal multiple scattering inside water-filled pores lowers albedo & deepens saturation (d^1.5 = d*sqrt(d), 0 pow/log/exp).
+    // Internal multiple scattering inside water-filled pores lowers dielectric diffuse albedo & deepens saturation.
     let d_clamped = max((*material).diffuse, vec3f(0.0));
-    let wet_diffuse = d_clamped * sqrt(d_clamped) * 0.52;
+    let wet_diffuse = d_clamped * sqrt(d_clamped) * 0.46;
     (*material).diffuse = mix((*material).diffuse, wet_diffuse, eff_wet * porosity);
-    // Thin water film (IOR = 1.333 -> F0 = 0.02037) drops roughness & converges dielectric F0 to physical water.
-    (*material).roughness = mix((*material).roughness, min((*material).roughness, 0.17), eff_wet * 0.84);
-    (*material).specularF0 = mix(
-      (*material).specularF0,
-      vec3f(${WEATHER_WATER_F0}),
-      eff_wet * (1.0 - metallic) * 0.62
-    );
+    if (use_clipmap_coat) {
+      // M5 Physical Deferred Clearcoat: preserve underlying substrate F0 & roughness (e.g. brushed copper / basalt)
+      // while forming an upper air-water dielectric film (IOR = 1.333 -> F0 = 0.02037).
+      water_coat_w = clamp(eff_wet * 0.74, 0.0, 1.0);
+      water_coat_r = mix(0.14, 0.065, eff_wet);
+    } else {
+      // Legacy reverted single-lobe RT1 overwrite (revert.m5-weather-clipmap-coat)
+      (*material).roughness = mix((*material).roughness, min((*material).roughness, 0.17), eff_wet * 0.84);
+      (*material).specularF0 = mix(
+        (*material).specularF0,
+        vec3f(${WEATHER_WATER_F0}),
+        eff_wet * (1.0 - metallic) * 0.62
+      );
+    }
     *mapped_normal = native_safe_normal(mix(*mapped_normal, geometry_normal, eff_wet * 0.24), geometry_normal);
 
     // --- 1B. Exposed Vertical Wall & Column Downward Rain Rivulets / Dripping Streaks ---
@@ -353,8 +420,13 @@ fn native_apply_surface_weather(
         let riv = native_weather_wall_rivulet(world_pos_m, geometry_normal, time_s, wall_mask);
         if (riv.x > 0.005) {
           (*material).diffuse = (*material).diffuse * mix(1.0, 0.72, riv.x * (1.0 - metallic));
-          (*material).roughness = mix((*material).roughness, 0.055, riv.x * 0.90);
-          (*material).specularF0 = mix((*material).specularF0, vec3f(${WEATHER_WATER_F0}), riv.x * (1.0 - metallic));
+          if (use_clipmap_coat) {
+            water_coat_w = max(water_coat_w, clamp(riv.x * 0.92, 0.0, 1.0));
+            water_coat_r = mix(water_coat_r, 0.045, riv.x * 0.90);
+          } else {
+            (*material).roughness = mix((*material).roughness, 0.055, riv.x * 0.90);
+            (*material).specularF0 = mix((*material).specularF0, vec3f(${WEATHER_WATER_F0}), riv.x * (1.0 - metallic));
+          }
           *mapped_normal = native_safe_normal(
             *mapped_normal + vec3f(0.0, riv.y, 0.0),
             geometry_normal
@@ -364,49 +436,65 @@ fn native_apply_surface_weather(
     }
   }
 
-  // --- 2. Horizontal Puddles + Capillary Damp Rim + 8-16 cm Lagarde Ripples & Wind Micro-Ripples ---
+  // --- 2. Horizontal Puddles + Capillary Damp Rim + 8-16 cm Lagarde Ripples ---
   let up = clamp(geometry_normal.y, 0.0, 1.0);
   let flat_mask = smoothstep(0.84, 0.96, up);
-  let eff_puddle = clamp(puddle_level * roof_exposure * flat_mask, 0.0, 1.0);
-  if (eff_puddle > 0.01) {
+  let macro_puddle = clamp(puddle_level * roof_exposure * flat_mask, 0.0, 1.0);
+  if (macro_puddle > 0.01) {
     let puddle_scale = max(surface_weather.puddle_and_snow_tuning.x, 0.01);
-    // Domain-rotate both puddle noise octaves (23 deg & 60 deg) + organic cross-warp so
-    // puddle boundaries NEVER inherit axis-aligned square X/Z grid regularity!
     let p_base = world_pos_m.xz * puddle_scale;
     let p_rot2 = vec2f(p_base.x * 0.50 - p_base.y * 0.866, p_base.x * 0.866 + p_base.y * 0.50);
     let n2 = native_weather_noise_2d_scalar(p_rot2 * 2.35 + vec2f(17.3, -9.1));
     let p_rot1 = vec2f(p_base.x * 0.9205 - p_base.y * 0.3907, p_base.x * 0.3907 + p_base.y * 0.9205);
     let n1 = native_weather_noise_2d_scalar(p_rot1 + vec2f(n2 - 0.5, 0.5 - n2) * 0.55);
     let puddle_field = n1 * 0.68 + n2 * 0.32;
-    let puddle_thresh = 1.0 - eff_puddle * 0.86;
-    let puddle_active = smoothstep(0.01, 0.14, eff_puddle);
-    let puddle_mask =
+    let puddle_thresh = 1.0 - macro_puddle * 0.86;
+    let puddle_active = smoothstep(0.01, 0.14, macro_puddle);
+    let proc_puddle_mask =
       smoothstep(puddle_thresh - 0.08, puddle_thresh + 0.07, puddle_field) * puddle_active;
+    // Combine persistent 512^2 shallow-water clipmap basin depth with sub-texel shoreline detail
+    let clip_pud = clamp(clip_state.y * roof_exposure * flat_mask, 0.0, 1.0);
+    let puddle_mask = select(
+      proc_puddle_mask,
+      clamp(smoothstep(0.22, 0.68, clip_pud * 0.65 + proc_puddle_mask * 0.45), 0.0, 1.0),
+      use_clipmap_coat
+    );
 
-    // UE5/Surface-Forge organic damp roughness breakup outside puddles (0 extra noise taps!):
-    // damp concrete varies organically across 0.12..0.34, dramatically contrasting mirror 0.024 puddles!
     let wet_blotch = clamp(puddle_field * 0.65 + n2 * 0.35, 0.0, 1.0);
     if (eff_wet > 1.0e-4) {
-      let damp_rough = mix(0.32, 0.12, wet_blotch);
-      (*material).roughness = mix((*material).roughness, damp_rough, eff_wet * (1.0 - puddle_mask) * 0.72);
+      if (use_clipmap_coat) {
+        water_coat_w = mix(water_coat_w, clamp(0.45 + 0.40 * wet_blotch, 0.0, 1.0), eff_wet * (1.0 - puddle_mask) * 0.72);
+        water_coat_r = mix(water_coat_r, mix(0.14, 0.055, wet_blotch), eff_wet * (1.0 - puddle_mask) * 0.72);
+      } else {
+        let damp_rough = mix(0.32, 0.12, wet_blotch);
+        (*material).roughness = mix((*material).roughness, damp_rough, eff_wet * (1.0 - puddle_mask) * 0.72);
+      }
     }
 
-    // Lagarde capillary-wicking dark damp rim hugging puddle shorelines (0 extra noise taps!)
     let damp_rim =
       smoothstep(puddle_thresh - 0.22, puddle_thresh - 0.02, puddle_field) *
       (1.0 - puddle_mask) *
       puddle_active;
     if (damp_rim > 0.005) {
-      (*material).diffuse = (*material).diffuse * mix(1.0, 0.68, damp_rim * (1.0 - metallic));
-      (*material).roughness = mix((*material).roughness, 0.095, damp_rim * 0.65);
+      (*material).diffuse = (*material).diffuse * mix(1.0, 0.66, damp_rim * (1.0 - metallic));
+      if (use_clipmap_coat) {
+        water_coat_w = max(water_coat_w, damp_rim * 0.84);
+        water_coat_r = min(water_coat_r, 0.055);
+      } else {
+        (*material).roughness = mix((*material).roughness, 0.095, damp_rim * 0.65);
+      }
     }
 
     if (puddle_mask > 0.005) {
-      let submerged_dark = mix(1.0, 0.74, puddle_mask * (1.0 - metallic));
+      let submerged_dark = mix(1.0, 0.70, puddle_mask * (1.0 - metallic));
       (*material).diffuse = (*material).diffuse * submerged_dark;
-      // Razor-mirror single-interface water puddle (IOR = 1.333 -> F0 = 0.02037, roughness 0.024 preserved by 0.002 codec).
-      (*material).roughness = mix((*material).roughness, 0.024, puddle_mask);
-      (*material).specularF0 = mix((*material).specularF0, vec3f(${WEATHER_WATER_F0}), puddle_mask);
+      if (use_clipmap_coat) {
+        water_coat_w = mix(water_coat_w, 1.0, puddle_mask);
+        water_coat_r = mix(water_coat_r, 0.020, puddle_mask);
+      } else {
+        (*material).roughness = mix((*material).roughness, 0.024, puddle_mask);
+        (*material).specularF0 = mix((*material).specularF0, vec3f(${WEATHER_WATER_F0}), puddle_mask);
+      }
 
       var puddle_normal = vec3f(0.0, 1.0, 0.0);
       let ripple_intensity = clamp(surface_weather.puddle_and_snow_tuning.y, 0.0, 1.0);
@@ -425,7 +513,7 @@ fn native_apply_surface_weather(
   }
 
   // --- 3. AAA Powder Snow (UE5 80.lv Snow + God of War + Bowles 2015 / Deliot-Belcour 2023) ---
-  let eff_snow = clamp(snow_level * roof_exposure, 0.0, 1.0);
+  let eff_snow = clamp(clip_state.z * roof_exposure, 0.0, 1.0);
   if (eff_snow > 1.0e-4 && geometry_normal.y > 0.25) {
     let slope_thresh = clamp(surface_weather.occlusion_depth_and_time.w, 0.30, 0.96);
 
@@ -497,6 +585,7 @@ fn native_apply_surface_weather(
       // Ice dielectric IOR = 1.31 -> F0 = 0.0180 (powdery snow multi-scatter micro-lobe ~0.020..0.024)
       (*material).specularF0 = mix((*material).specularF0, vec3f(0.020, 0.021, 0.024), snow_mask);
       (*material).coatFactor = (*material).coatFactor * (1.0 - snow_mask);
+      water_coat_w = water_coat_w * (1.0 - snow_mask);
       // Card G.5: Snow-capped canopy boughs suppress backlit leaf translucency 1:1 with foliage_weather.ts impostors.
       (*material).translucencyWeight = (*material).translucencyWeight * (1.0 - snow_mask * 0.85);
 
@@ -514,6 +603,10 @@ fn native_apply_surface_weather(
         }
       }
     }
+  }
+
+  if (use_clipmap_coat && water_coat_w > 0.02) {
+    native_weather_apply_water_coat(material, water_coat_w, water_coat_r);
   }
 }
 `;

@@ -67,6 +67,7 @@ import type { VsmAllocationFrame } from "../vsm/VsmResidency.js";
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
 import {
   frameHasOit,
+  frameHasRefractiveCaustics,
   frameHasRefractiveTransmission,
   frameHasSeparateTranslucency,
   frameTemporalPolicy,
@@ -1218,95 +1219,6 @@ function compileSceneGraph(
     });
   }
 
-  let lightShaftsResource: ResourceId | undefined;
-  if (request.fog && request.physicalEnvironment && fogParamsResource !== undefined && fogIntegratedResource !== undefined) {
-    const fogNode = graph.add(
-      "Fog/Froxel volumetric integration",
-      bind("fog-frame", (bindings) => ({ bindings })),
-      (data, resources, context) => {
-        const f = data.bindings;
-        if (!f.fog || !f.fogOwner || !f.environment) {
-          return;
-        }
-        const command = context.encoder as GPUCommandContext;
-        const hzbRes =
-          builtHzb !== undefined
-            ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
-            : null;
-        const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
-        const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
-        const giWf = f.gi?.owner.reflectionWorldFallback ?? null;
-        const giCoupling =
-          giWf !== null && f.environment.ibl !== null
-            ? {
-                coarseTable: giWf.worldSdf.tracingResources.coarseTable,
-                coarseAtlasView: giWf.worldSdf.tracingResources.coarseAtlasView,
-                window: giWf.worldSdf.tracingResources.window,
-                sharcKeys: giWf.surfaceCache.lookupResources.keys,
-                sharcLife: giWf.surfaceCache.lookupResources.life,
-                sharcGeometry: giWf.surfaceCache.lookupResources.geometry,
-                sharcMaterial: giWf.surfaceCache.lookupResources.material,
-                sharcIndirect: giWf.surfaceCache.lookupResources.indirect,
-                sharcLocal: giWf.surfaceCache.lookupResources.local,
-                sharcSun: giWf.surfaceCache.lookupResources.sun,
-                sharcWorldUniform: giWf.surfaceCache.lookupResources.worldUniform,
-                skyCloudShBuffer: f.environment.ibl.shBuffer
-              }
-            : undefined;
-        f.fogOwner.encode(
-          command,
-          f.fog,
-          f.environment,
-          f.localLightWork,
-          vsmAtlasDepth !== null && vsmSamplingConstants !== null
-            ? {
-                constants: resources.get(vsmSamplingConstants) as GPUBuffer,
-                descriptors: {
-                  buffer: resources.get(finalLighting!) as GPUBuffer,
-                  offset: f.finalPixelLighting!.plan.descriptorOffset,
-                  size: f.finalPixelLighting!.plan.descriptorBytes
-                },
-                atlas: resolveTextureView(resources.get(vsmAtlasDepth)),
-                sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!
-                  .resource as GPUSampler
-              }
-            : undefined,
-          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null,
-          shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : undefined,
-          giCoupling
-        );
-      }
-    );
-    if (sharedShadowVolumeToken !== undefined) {
-      fogNode.read(sharedShadowVolumeToken);
-    }
-    if (builtHzb !== undefined) {
-      fogNode.read(builtHzb);
-    }
-    if (clusters) {
-      fogNode.read(clusters.parameters);
-      fogNode.read(clusters.data);
-      fogNode.read(clusters.lookup);
-    }
-    if (finalLighting !== undefined) {
-      fogNode.read(finalLighting);
-    }
-    if (vsmAtlasDepth !== null) {
-      fogNode.read(vsmAtlasDepth);
-    }
-    if (vsmSamplingConstants !== null) {
-      fogNode.read(vsmSamplingConstants);
-    }
-    fogNode.read(cameraBuffer);
-    fogNode.read(fogParamsResource);
-    if (fogVolumesResource !== undefined) {
-      fogNode.read(fogVolumesResource);
-    }
-    if (opticalSkyIrradiance !== undefined) {
-      fogNode.read(opticalSkyIrradiance);
-    }
-    fogIntegratedResource = fogNode.write(fogIntegratedResource);
-  }
   if (request.clouds) {
     const owner = initial.clouds!;
     // Allocate cloud grid against output resolution so renderScale < 1 (e.g. 0.7x FSR3) does not
@@ -1378,50 +1290,6 @@ function compileSceneGraph(
     node.read(cloudProducts.parameters);
     cloudProducts.luminance = node.write(cloudProducts.luminance);
     cloudProducts.transmission = node.write(cloudProducts.transmission);
-  }
-  if (request.lightShafts && request.physicalEnvironment) {
-    const shaftsImported = graph.import_resource(
-      "LightShafts/output",
-      { kind: "imported" },
-      bind("light-shafts-output", (bindings) =>
-        bindings.lightShaftsOwner!.ensureOutput(request.internalWidth, request.internalHeight)
-      )
-    );
-    const shaftsCloudLum = cloudProducts?.luminance;
-    const shaftsNode = graph.add(
-      "LightShafts/distant crepuscular rays",
-      bind("light-shafts-frame", (bindings) => ({ bindings })),
-      (data, resources, context) => {
-        const f = data.bindings;
-        if (!f.lightShaftsOwner || !f.lightShaftsSettings || !f.environmentSnapshot) {
-          return;
-        }
-        const command = context.encoder as GPUCommandContext;
-        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
-        const wm = f.camera.worldMatrix;
-        const cloudLuminance =
-          shaftsCloudLum !== undefined ? resolveTextureView(resources.get(shaftsCloudLum)) : undefined;
-        f.lightShaftsOwner.encode(command, {
-          settings: f.lightShaftsSettings,
-          environment: f.environmentSnapshot,
-          viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
-          cameraPosition: [wm[12]!, wm[13]!, wm[14]!],
-          cameraForward: [-wm[8]!, -wm[9]!, -wm[10]!],
-          sceneDepth: resolveTextureView(depth.gpu_texture ?? depth),
-          cloudLuminance,
-          internalWidth: request.internalWidth,
-          internalHeight: request.internalHeight,
-          frameIndex: f.frameIndex,
-          fogSettings: f.fog?.snapshot.height
-        });
-      }
-    );
-    shaftsNode.read(cameraBuffer);
-    shaftsNode.read(result.frame.depth);
-    if (shaftsCloudLum !== undefined) {
-      shaftsNode.read(shaftsCloudLum);
-    }
-    lightShaftsResource = shaftsNode.write(shaftsImported);
   }
   const temporalAoConsumer =
     temporalFilterEnabled &&
@@ -1927,6 +1795,112 @@ function compileSceneGraph(
         bind("gi-env-visibility", (bindings) => bindings.gi!.envVisibility)
       )
     );
+  }
+  // Order Fog/Froxel after GI/World so SHaRC 2.0 indirect bounce & World SDF reads always see same-frame
+  // invalidation and updates (0-frame lightning extinction, zero 1-frame stale SHaRC bounce leak into Froxel EMA).
+  if (request.fog && request.physicalEnvironment && fogParamsResource !== undefined && fogIntegratedResource !== undefined) {
+    const fogNode = graph.add(
+      "Fog/Froxel volumetric integration",
+      bind("fog-frame", (bindings) => ({ bindings })),
+      (data, resources, context) => {
+        const f = data.bindings;
+        if (!f.fog || !f.fogOwner || !f.environment) {
+          return;
+        }
+        const command = context.encoder as GPUCommandContext;
+        const hzbRes =
+          builtHzb !== undefined
+            ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
+            : null;
+        const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
+        const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
+        const giWf = f.gi?.owner.reflectionWorldFallback ?? null;
+        const giCoupling =
+          giWf !== null && f.environment.ibl !== null
+            ? {
+                coarseTable: giWf.worldSdf.tracingResources.coarseTable,
+                coarseAtlasView: giWf.worldSdf.tracingResources.coarseAtlasView,
+                window: giWf.worldSdf.tracingResources.window,
+                sharcKeys: giWf.surfaceCache.lookupResources.keys,
+                sharcLife: giWf.surfaceCache.lookupResources.life,
+                sharcGeometry: giWf.surfaceCache.lookupResources.geometry,
+                sharcMaterial: giWf.surfaceCache.lookupResources.material,
+                sharcIndirect: giWf.surfaceCache.lookupResources.indirect,
+                sharcLocal: giWf.surfaceCache.lookupResources.local,
+                sharcSun: giWf.surfaceCache.lookupResources.sun,
+                sharcWorldUniform: giWf.surfaceCache.lookupResources.worldUniform,
+                skyCloudShBuffer: f.environment.ibl.shBuffer
+              }
+            : undefined;
+        let encodeShadowCwbvhGroup: ((layout: GPUBindGroupLayout) => GPUBindGroup | null) | undefined;
+        if (giCoupling === undefined) {
+          syncShadowOptics(f);
+          const shadowQuery = resolveShadowQuery(f);
+          if (shadowQuery !== null) {
+            const pub = f.runtime.nativeMaterials?.publication;
+            encodeShadowCwbvhGroup = (layout: GPUBindGroupLayout) =>
+              shadowQuery.encodeInlineCore8ShadowGroup(command, layout, {
+                optics: pub?.shadowOpticsBuffer ?? undefined
+              });
+          }
+        }
+        f.fogOwner.encode(
+          command,
+          f.fog,
+          f.environment,
+          f.localLightWork,
+          vsmAtlasDepth !== null && vsmSamplingConstants !== null
+            ? {
+                constants: resources.get(vsmSamplingConstants) as GPUBuffer,
+                descriptors: {
+                  buffer: resources.get(finalLighting!) as GPUBuffer,
+                  offset: f.finalPixelLighting!.plan.descriptorOffset,
+                  size: f.finalPixelLighting!.plan.descriptorBytes
+                },
+                atlas: resolveTextureView(resources.get(vsmAtlasDepth)),
+                sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!
+                  .resource as GPUSampler
+              }
+            : undefined,
+          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null,
+          shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : undefined,
+          giCoupling,
+          encodeShadowCwbvhGroup
+        );
+      }
+    );
+    if (giField !== undefined) {
+      fogNode.read(giField);
+    }
+    if (sharedShadowVolumeToken !== undefined) {
+      fogNode.read(sharedShadowVolumeToken);
+    }
+    if (builtHzb !== undefined) {
+      fogNode.read(builtHzb);
+    }
+    if (clusters) {
+      fogNode.read(clusters.parameters);
+      fogNode.read(clusters.data);
+      fogNode.read(clusters.lookup);
+    }
+    if (finalLighting !== undefined) {
+      fogNode.read(finalLighting);
+    }
+    if (vsmAtlasDepth !== null) {
+      fogNode.read(vsmAtlasDepth);
+    }
+    if (vsmSamplingConstants !== null) {
+      fogNode.read(vsmSamplingConstants);
+    }
+    fogNode.read(cameraBuffer);
+    fogNode.read(fogParamsResource);
+    if (fogVolumesResource !== undefined) {
+      fogNode.read(fogVolumesResource);
+    }
+    if (opticalSkyIrradiance !== undefined) {
+      fogNode.read(opticalSkyIrradiance);
+    }
+    fogIntegratedResource = fogNode.write(fogIntegratedResource);
   }
   const temporalPolicy = frameTemporalPolicy(request);
   const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
@@ -2818,13 +2792,13 @@ function compileSceneGraph(
   const hasOit = frameHasOit(request);
   const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
   const hasRefractiveTransmission = frameHasRefractiveTransmission(request);
+  const hasRefractiveCaustics = frameHasRefractiveCaustics(request);
   const aoTemporalPreview = request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal;
   let reflectedHdr = nativeHdr;
   if (
-    hasRefractiveTransmission &&
+    hasRefractiveCaustics &&
     usesDeferred &&
-    request.physicalEnvironment &&
-    request.globalIllumination !== undefined &&
+    (request.physicalEnvironment || request.hasLit) &&
     !aoTemporalPreview
   ) {
     const causticsInputHdr = reflectedHdr;
@@ -2841,37 +2815,57 @@ function compileSceneGraph(
         const hdrOut = texture(causticsOutputHdr);
         const causticsOwner = f.refractiveCausticsOwner;
         const bounds = f.refractiveCasterBounds;
+        const casters = f.refractiveCasters;
+        const punctualLights = f.refractivePunctualLights ?? [];
         const rt0 = owners.surface.lastProducts?.deferredGbuf?.rt0 ?? null;
+        const rt2 = owners.surface.lastProducts?.deferredGbuf?.rt2 ?? null;
         const shadowQuery = resolveShadowQuery(f);
         const pe = f.view.environment.scene.physical_environment;
-        const sunActive = pe.solarEnabled && pe.sunDirectionWorld[1]! > 0.01;
+        const sunActive = Boolean(request.physicalEnvironment) && pe.solarEnabled && pe.sunDirectionWorld[1]! > 0.01;
         let encoded = false;
-        if (causticsOwner && bounds && rt0 && shadowQuery && sunActive) {
+        if (
+          causticsOwner &&
+          (bounds || (casters && casters.length > 0)) &&
+          rt0 &&
+          shadowQuery &&
+          (sunActive || punctualLights.length > 0)
+        ) {
           syncShadowOptics(f);
           const sunDir: readonly [number, number, number] = [
             pe.sunDirectionWorld[0]!,
             pe.sunDirectionWorld[1]!,
             pe.sunDirectionWorld[2]!
           ];
-          const sunIrr =
-            pe.source === "physical"
+          const sunIrr = sunActive
+            ? pe.source === "physical"
               ? physicalGroundSunIrradiance(pe.sunIrradiance, sunDir[1])
-              : ([pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!] as const);
+              : ([pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!] as const)
+            : ([0, 0, 0] as const);
           encoded = causticsOwner.encode({
             command,
             width: request.internalWidth,
             height: request.internalHeight,
             viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
             inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
+            cameraPosition: [
+              f.camera.worldMatrix[12]!,
+              f.camera.worldMatrix[13]!,
+              f.camera.worldMatrix[14]!
+            ],
             sunDirectionToLight: sunDir,
             sunIrradiance: sunIrr,
+            sunActive,
+            punctualLights,
             preExposure: f.preExposure.multiplier,
             casterBounds: bounds,
+            casters,
             deferredRt0: rt0,
+            deferredRt2: rt2,
             sceneDepth: texture(sceneDepth),
             hdrIn,
             hdrOut,
-            shadowQuery
+            shadowQuery,
+            revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics")
           });
         }
         if (!encoded) {
@@ -3022,6 +3016,11 @@ function compileSceneGraph(
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
         });
+        frame.job.prepared.execution.transparent?.publishDemandFeedback(
+          context.encoder as GPUCommandContext,
+          frame.job.streamingRuntime,
+          frame.job.demandFrameIndex
+        );
       })
     );
     const target = (name: string, format: GPUTextureFormat): ResourceId =>
@@ -3132,6 +3131,7 @@ function compileSceneGraph(
           transparency: -1
         }
       : undefined;
+  const preFogGlassHdrInput = hasRefractiveTransmission && !aoTemporalPreview ? reflectedHdr : -1;
   let finalHdr = !plan.stages.includes("environment-resolve")
     ? reflectedHdr
     : graph.withStage("environment-resolve", "environment", () => {
@@ -3152,7 +3152,6 @@ function compileSceneGraph(
           !finalTemporal &&
           !cloudProducts &&
           !request.fog &&
-          lightShaftsResource === undefined &&
           !request.hasGroundCover &&
           !request.hasImpostors &&
           (!request.physicalEnvironment || request.aerialPerspective === false);
@@ -3177,7 +3176,6 @@ function compileSceneGraph(
                   skyIrradiance: opticalSkyIrradiance
                 }
               : undefined,
-          lightShafts: lightShaftsResource,
           width: request.internalWidth,
           height: request.internalHeight,
           oit,
@@ -3194,20 +3192,20 @@ function compileSceneGraph(
     let glassGbufId = -1;
     let glassDepthId = -1;
     let solidGlassHdrId = -1;
-    const solidGlassNode = graph.withStage("environment-resolve", "SolidGlassRefraction", () =>
-      graph.add("Transparency/SolidGlassRefract", nativeFrame, (data, resources, context) => {
+    const glassGbufNode = graph.withStage("environment-resolve", "SolidGlassFrontGBuffer", () =>
+      graph.add("Transparency/RefractiveFrontGBuffer", nativeFrame, (data, resources, context) => {
         const f = data.bindings;
+        if (f.hasVisibleRefractiveSurface === false) {
+          return;
+        }
         const command = context.encoder as GPUCommandContext;
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const opaqueHdr = texture(glassOpaqueHdrInput);
-        const outputHdr = texture(solidGlassHdrId);
         const glassGbuf = texture(glassGbufId);
         const glassDepth = texture(glassDepthId);
         const opaqueDepth = texture(sceneDepth);
-        syncShadowOptics(f);
         owners.transparency.encodeRefractiveFrontGbuf(command, {
           geometry: nativeWinnerGeometry(
             f.job.prepared.execution.transparent ?? f.job.prepared.execution,
@@ -3229,6 +3227,73 @@ function compileSceneGraph(
           glassDepth,
           virtualFeedback: f.virtualTextures?.frameFeedback
         });
+        f.job.prepared.execution.transparent?.publishDemandFeedback(
+          command,
+          f.job.streamingRuntime,
+          f.job.demandFrameIndex
+        );
+      })
+    );
+    glassGbufId = glassGbufNode.create("Transparency/refractive front G-Buffer", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "rgba32uint",
+      domain: "internal-full",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    glassDepthId = glassGbufNode.create("Transparency/refractive front depth", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "depth32float",
+      domain: "internal-full",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    for (const id of [
+      sceneDepth,
+      cameraBuffer,
+      gpuPreviousExposure,
+      result.frame.meshletWork.records,
+      frameInstancesAfterShadow,
+      result.frame.frameGeometry,
+      vertexPayload,
+      virtualMetadata,
+      ...(virtualBanks ?? []),
+      ...vtResources,
+      ...transparentGeometryResourcesAfterShadow
+    ]) {
+      if (id !== undefined && id !== null) {
+        glassGbufNode.read(id);
+      }
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = glassGbufNode.write(vtFeedback);
+    }
+
+    const solidGlassNode = graph.withStage("environment-resolve", "SolidGlassRefraction", () =>
+      graph.add("Transparency/SolidGlassRefract", nativeFrame, (data, resources, context) => {
+        const f = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        const opaqueHdr = texture(glassOpaqueHdrInput);
+        const outputHdr = texture(solidGlassHdrId);
+        if (f.hasVisibleRefractiveSurface === false) {
+          command.gpu_encoder.copyTextureToTexture(
+            { texture: opaqueHdr },
+            { texture: outputHdr },
+            [request.internalWidth, request.internalHeight, 1]
+          );
+          return;
+        }
+        const preFogOpaqueHdr = preFogGlassHdrInput >= 0 ? texture(preFogGlassHdrInput) : opaqueHdr;
+        const glassGbuf = texture(glassGbufId);
+        const glassDepth = texture(glassDepthId);
+        const opaqueDepth = texture(sceneDepth);
+        syncShadowOptics(f);
         const pe = f.view.environment.scene.physical_environment;
         const sunDir: readonly [number, number, number] = [
           pe.sunDirectionWorld[0]!,
@@ -3252,6 +3317,17 @@ function compileSceneGraph(
                 skyIrradianceLut: f.environment.luts.views.irradiance
               }
             : null;
+        const sharcLookup = f.gi?.owner.reflectionWorldFallback?.surfaceCache.lookupResources ?? null;
+        const sharcInputs =
+          sharcLookup !== null
+            ? {
+                keys: sharcLookup.keys,
+                life: sharcLookup.life,
+                geometry: sharcLookup.geometry,
+                indirect: sharcLookup.indirect,
+                worldUniform: sharcLookup.worldUniform
+              }
+            : null;
         const encoded =
           f.solidGlassRefractionOwner?.encode({
             command,
@@ -3268,18 +3344,25 @@ function compileSceneGraph(
             sunDirection: sunDir,
             sunActive,
             sunIrradiance: sunIrr,
-            skyScale: f.environment ? pe.skyLuminanceScale : 1.0,
             glassGbuf,
             glassDepth,
             opaqueHdr,
+            preFogOpaqueHdr,
             opaqueDepth,
             outputHdr,
             skySpecIbl: f.environment?.ibl?.views.specular ?? null,
+            skyDiffIbl: f.environment?.ibl?.views.diffuse ?? null,
+            skyScale: 1.0,
             sharedShadow:
               shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : null,
             shadowQuery: resolveShadowQuery(f),
             shadowOpticsBuffer: f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
             fog: fogInputs,
+            sharc: sharcInputs,
+            punctualLights: f.refractivePunctualLights,
+            maxActiveTilesHint: f.maxVisibleRefractiveTilesHint,
+            nestedColsMask: f.multiSlabRefractiveColsMask,
+            revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer
           }) ?? false;
         if (!encoded) {
@@ -3291,22 +3374,6 @@ function compileSceneGraph(
         }
       })
     );
-    glassGbufId = solidGlassNode.create("Transparency/refractive front G-Buffer", {
-      kind: "transient_texture",
-      width: request.internalWidth,
-      height: request.internalHeight,
-      format: "rgba32uint",
-      domain: "internal-full",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-    });
-    glassDepthId = solidGlassNode.create("Transparency/refractive front depth", {
-      kind: "transient_texture",
-      width: request.internalWidth,
-      height: request.internalHeight,
-      format: "depth32float",
-      domain: "internal-full",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-    });
     solidGlassHdrId = solidGlassNode.create("Transparency/solid glass HDR", {
       kind: "transient_texture",
       width: request.internalWidth,
@@ -3321,22 +3388,17 @@ function compileSceneGraph(
         GPUTextureUsage.COPY_DST
     });
     for (const id of [
+      glassGbufId,
+      glassDepthId,
       glassOpaqueHdrInput,
+      ...(preFogGlassHdrInput >= 0 && preFogGlassHdrInput !== glassOpaqueHdrInput ? [preFogGlassHdrInput] : []),
       sceneDepth,
       cameraBuffer,
       gpuPreviousExposure,
-      result.frame.meshletWork.records,
-      frameInstancesAfterShadow,
-      result.frame.frameGeometry,
-      vertexPayload,
       physicalEnvironmentSun,
       atmosphereEnvironment,
       opticalSkyIrradiance,
       surfaceEnvironment?.specular,
-      virtualMetadata,
-      ...(virtualBanks ?? []),
-      ...vtResources,
-      ...transparentGeometryResourcesAfterShadow,
       ...(fogParamsResource === undefined ? [] : [fogParamsResource]),
       ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource]),
       ...(sharedShadowVolumeToken === undefined ? [] : [sharedShadowVolumeToken])
@@ -3344,9 +3406,6 @@ function compileSceneGraph(
       if (id !== undefined && id !== null) {
         solidGlassNode.read(id);
       }
-    }
-    if (vtFeedback !== undefined) {
-      vtFeedback = solidGlassNode.write(vtFeedback);
     }
     finalHdr = solidGlassHdrId;
   }
@@ -3530,6 +3589,11 @@ function compileSceneGraph(
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
         });
+        frame.job.prepared.execution.transparent?.publishDemandFeedback(
+          command,
+          frame.job.streamingRuntime,
+          frame.job.demandFrameIndex
+        );
         if (useSeparateBuffer) {
           const jitter = frame.frameJitter ?? [0, 0];
           owners.transparency.encodeSeparateComposite(command, {

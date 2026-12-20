@@ -21,12 +21,6 @@ import {
   VOLUMETRIC_FOG_INTEGRATE_WGSL,
   volumetricFogInjectScatterWgsl,
 } from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
-import {
-  LIGHT_SHAFTS_OCCLUSION_WGSL,
-  LIGHT_SHAFTS_RADIAL_BLUR_WGSL,
-  LIGHT_SHAFTS_UNIFORM_BYTES,
-} from "../../.test-dist/shaders/atmosphere/light_shafts.js";
-import { LightShaftsPass } from "../../.test-dist/render/environment/LightShaftsPass.js";
 import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 import {
   DEFAULT_ATMOSPHERE_OPTICAL_PROFILE,
@@ -256,7 +250,6 @@ test("SceneVolumetrics validates dual-layer height fog, Froxel tiers, and indepe
 
 test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when disabled", async () => {
   assert.equal(FOG_UNIFORM_BYTES, 320);
-  assert.equal(LIGHT_SHAFTS_UNIFORM_BYTES, 48);
 
   // Exact VRAM footprints for 3 × rgba16float 3D volumes (scatterA, scatterB, integrated):
   assert.deepEqual(FROXEL_QUALITY_DIMS.performance, [128, 72, 64]);
@@ -292,22 +285,6 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
   await Promise.resolve();
   assert.equal(fogView.allocatedFroxelBytes, 0);
 
-  // LightShaftsPass disabled allocates strictly 0 VRAM and encodes 0 passes.
-  const shafts = new LightShaftsPass(device);
-  assert.equal(shafts.allocatedBytes, 0);
-  const out = shafts.encode(command, {
-    settings: scene.volumetrics.lightShafts,
-    environment: scene.physical_environment.snapshot(),
-    viewProjection: camera.projectionMatrix,
-    cameraPosition: [0, 2, 0],
-    cameraForward: [0, 0, -1],
-    sceneDepth: { label: "depth" },
-    internalWidth: 1920,
-    internalHeight: 1080,
-    frameIndex: 0,
-  });
-  assert.equal(out, null);
-  assert.equal(shafts.allocatedBytes, 0);
 
   const packed = packFogParameters({
     invViewProj: new Float32Array(16),
@@ -359,7 +336,6 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
   assert.ok(Math.abs(f32[79] - 0.3) < 1e-6);
 
   fogView.destroy();
-  shafts.destroy();
 });
 
 test("PhysicalEnvironmentRuntime syncs aerialStartDistanceKm (Anchor A3) without rebuilding World optical LUTs", async () => {
@@ -398,6 +374,8 @@ test("Retired W2 legacy files (WeatherEndpoints, CloudDemand) are deleted from d
     "../../src/shaders/weather_endpoints.ts",
     "../../src/shaders/weather_endpoint_abi.ts",
     "../../src/render/environment/CloudDemand.ts",
+    "../../src/render/environment/LightShaftsPass.ts",
+    "../../src/shaders/atmosphere/light_shafts.ts",
   ];
   for (const rel of retired) {
     await assert.rejects(
@@ -421,8 +399,6 @@ test("W2-R faithful Godot 4 + WickedEngine shader provenance and anti-shortcut m
 
   assert.match(VOLUMETRIC_FOG_INTEGRATE_WGSL, /FOG_FLAG_SPATIAL_FILTER_BIT/, "Integrate must support spatial cross filter");
   assert.match(VOLUMETRIC_FOG_INTEGRATE_WGSL, /fog_sanitize_vec4/, "Integrate must sanitize NaN/Inf");
-  assert.match(LIGHT_SHAFTS_OCCLUSION_WGSL, /cloud_luminance/, "LightShafts occlusion must couple cloud transmittance");
-  assert.match(LIGHT_SHAFTS_RADIAL_BLUR_WGSL, /sample_count:\s*u32\s*=\s*48u/, "LightShafts blur must use 48 taps");
 
   for (const rel of [
     "../../src/render/assets/fog/LICENSE",

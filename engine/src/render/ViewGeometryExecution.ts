@@ -106,10 +106,13 @@ interface PipelinePack {
   readonly cullPrepareLayout: GPUBindGroupLayout;
   readonly cullInstancesLayout: GPUBindGroupLayout;
   readonly instanceLayout: GPUBindGroupLayout;
+  readonly selectionPrepLayout: GPUBindGroupLayout;
+  readonly emptyGroup1Layout: GPUBindGroupLayout;
   readonly traverseLayout: GPUBindGroupLayout;
   readonly selectGroupsLayout: GPUBindGroupLayout;
   readonly hzbLayout: GPUBindGroupLayout;
   readonly dispatchLayout: GPUBindGroupLayout;
+  readonly routePrepLayout: GPUBindGroupLayout;
   readonly routeLayout: GPUBindGroupLayout;
   readonly hwCullLayout: GPUBindGroupLayout;
   readonly swClearLayout: GPUBindGroupLayout;
@@ -184,14 +187,20 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     visibility,
     buffer: { type: "uniform", minBindingSize }
   });
-  const cullGroups = [uniform(0, 256), uniform(1, VIEW_CULL_SETTINGS_BYTES), read(2), read(3), write(4)];
+  const cullGroups = [
+    uniform(0, 256),
+    uniform(1, VIEW_CULL_SETTINGS_BYTES),
+    read(2),
+    uniform(3, SHADOW_TILE_DOMAIN_BYTES),
+    write(4)
+  ];
   const cullPrepare = [uniform(0, VIEW_CULL_SETTINGS_BYTES), read(1), read(2), read(3), write(4)];
   const cullInstances = [
     uniform(0, 256),
     uniform(1, VIEW_CULL_SETTINGS_BYTES),
     read(2),
     read(3),
-    read(4),
+    uniform(4, SHADOW_TILE_DOMAIN_BYTES),
     read(5),
     read(6),
     write(7),
@@ -199,7 +208,9 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     write(9)
   ];
   const instance = [uniform(0, 16), read(1), read(2), write(3), read(4), write(5)];
-  // 7 storage buffers in Group 0 + 3 in hzbLayout = 10 storage buffers total.
+  // 3 storage buffers in Group 0 + 1 in dispatchLayout = 4 storage buffers total.
+  const selectionPrep = [uniform(0, 256), uniform(1, 144), write(5), write(6), read(9)];
+  // 6 storage buffers in Group 0 + 2 in hzbLayout = 8 storage buffers total (WebGPU Core <= 8).
   const traverse = [
     uniform(0, 256),
     uniform(1, 144),
@@ -207,11 +218,10 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     read(4),
     write(5),
     write(6),
-    write(7),
     read(8),
     read(9)
   ];
-  // 7 storage buffers in Group 0 + 3 in hzbLayout = 10 storage buffers total.
+  // 6 storage buffers in Group 0 + 2 in hzbLayout = 8 storage buffers total (WebGPU Core <= 8).
   const selectGroups = [
     uniform(0, 256),
     uniform(1, 144),
@@ -220,17 +230,18 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     read(4),
     write(5),
     write(6),
-    write(7),
     read(8)
   ];
   const hzb: GPUBindGroupLayoutEntry[] = [
     { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
     write(1),
     write(2),
-    read(3)
+    uniform(3, SHADOW_TILE_DOMAIN_BYTES)
   ];
   const dispatch = [write(0)];
-  // 8 storage buffers in Group 0 + 1 in dispatchLayout (prep/prefix only) = 9 storage buffers total.
+  // 2 storage buffers in Group 0 + 1 in dispatchLayout = 3 storage buffers total.
+  const routePrep = [uniform(0, 128), write(1), write(8)];
+  // 8 storage buffers in Group 0 (WebGPU Core <= 8).
   const route = [
     uniform(0, 128),
     write(1),
@@ -288,10 +299,12 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     cullPrepare,
     cullInstances,
     instance,
+    selectionPrep,
     traverse,
     selectGroups,
     hzb,
     dispatch,
+    routePrep,
     route,
     hwCull,
     swClear,
@@ -311,11 +324,11 @@ export function viewGeometryPipelineLayoutSets(banks: number, specA = false) {
     [e.cullPrepare],
     [e.cullInstances],
     [e.instance],
+    [e.selectionPrep, [], e.dispatch],
     [e.traverse, e.hzb],
-    [e.traverse, e.dispatch],
     [e.selectGroups, e.hzb],
+    [e.routePrep, e.dispatch],
     [e.route],
-    [e.route, e.dispatch],
     [e.hwCull],
     [e.swClear],
     [e.swRaster],
@@ -362,10 +375,13 @@ function pipelinePack(
   const cullPrepareLayout = device.createBindGroupLayout({ entries: entries.cullPrepare });
   const cullInstancesLayout = device.createBindGroupLayout({ entries: entries.cullInstances });
   const instanceLayout = device.createBindGroupLayout({ entries: entries.instance });
+  const selectionPrepLayout = device.createBindGroupLayout({ entries: entries.selectionPrep });
+  const emptyGroup1Layout = device.createBindGroupLayout({ entries: [] });
   const traverseLayout = device.createBindGroupLayout({ entries: entries.traverse });
   const selectGroupsLayout = device.createBindGroupLayout({ entries: entries.selectGroups });
   const hzbLayout = device.createBindGroupLayout({ entries: entries.hzb });
   const dispatchLayout = device.createBindGroupLayout({ entries: entries.dispatch });
+  const routePrepLayout = device.createBindGroupLayout({ entries: entries.routePrep });
   const routeLayout = device.createBindGroupLayout({ entries: entries.route });
   const hwCullLayout = device.createBindGroupLayout({ entries: entries.hwCull });
   const swClearLayout = device.createBindGroupLayout({ entries: entries.swClear });
@@ -483,8 +499,8 @@ function pipelinePack(
   const instance = compute("Geometry/instance snapshot", instanceModule, "main", [instanceLayout]);
 
   const prepareLevel1 = compute("Geometry/prepare_level1_traversal", selectionModule, "prepare_level1_traversal", [
-    traverseLayout,
-    hzbLayout,
+    selectionPrepLayout,
+    emptyGroup1Layout,
     dispatchLayout
   ]);
   const traverseLevel1 = compute("Geometry/traverse_level1_bvh", selectionModule, "traverse_level1_bvh", [
@@ -492,8 +508,8 @@ function pipelinePack(
     hzbLayout
   ]);
   const prepareLevel2 = compute("Geometry/prepare_level2_traversal", selectionModule, "prepare_level2_traversal", [
-    traverseLayout,
-    hzbLayout,
+    selectionPrepLayout,
+    emptyGroup1Layout,
     dispatchLayout
   ]);
   const traverseLevel2 = compute("Geometry/traverse_level2_bvh", selectionModule, "traverse_level2_bvh", [
@@ -504,7 +520,7 @@ function pipelinePack(
     "Geometry/prepare_deep_bvh_fallback",
     selectionModule,
     "prepare_deep_bvh_fallback",
-    [traverseLayout, hzbLayout, dispatchLayout]
+    [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
   );
   const traverseDeepFallback = compute(
     "Geometry/traverse_deep_bvh_fallback",
@@ -516,7 +532,7 @@ function pipelinePack(
     "Geometry/prepare_select_groups",
     selectionModule,
     "prepare_select_groups",
-    [traverseLayout, hzbLayout, dispatchLayout]
+    [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
   );
   const selectGroups = compute("Geometry/select_groups", selectionModule, "select_groups", [
     selectGroupsLayout,
@@ -528,7 +544,7 @@ function pipelinePack(
   ]);
 
   const prepareRoute = compute("Geometry/prepare_route_dispatch", routeModule, "prepare_route_dispatch", [
-    routeLayout,
+    routePrepLayout,
     dispatchLayout
   ]);
   const routeAndBin = compute("Geometry/route_and_bin_clusters", routeModule, "route_and_bin_clusters", [routeLayout]);
@@ -536,7 +552,7 @@ function pipelinePack(
     "Geometry/prefix_and_finalize_queues",
     routeModule,
     "prefix_and_finalize_queues",
-    [routeLayout, dispatchLayout]
+    [routePrepLayout, dispatchLayout]
   );
   const scatterHw = compute("Geometry/scatter_hw_clusters", routeModule, "scatter_hw_clusters", [routeLayout]);
   const hwCull = compute("Geometry/cull_hw_mrt_triangles", hwCullModule, "cull_hw_mrt_triangles", [hwCullLayout]);
@@ -611,10 +627,13 @@ function pipelinePack(
     cullPrepareLayout,
     cullInstancesLayout,
     instanceLayout,
+    selectionPrepLayout,
+    emptyGroup1Layout,
     traverseLayout,
     selectGroupsLayout,
     hzbLayout,
     dispatchLayout,
+    routePrepLayout,
     routeLayout,
     hwCullLayout,
     swClearLayout,
@@ -729,6 +748,8 @@ interface Batch {
   readonly rejectionWords: number;
   readonly rejectionCapacity: number;
   readonly countWord: number;
+  readonly prepFirstGroup: GPUBindGroup;
+  readonly prepRecoveryGroup: GPUBindGroup;
   readonly traverseFirstGroup: GPUBindGroup;
   readonly traverseRecoveryGroup: GPUBindGroup;
   readonly selectFirstGroup: GPUBindGroup;
@@ -954,10 +975,13 @@ export class ViewGeometryExecution {
   readonly #hwCullRecoveryGroup?: GPUBindGroup;
   #seeds!: GPUBuffer;
   #slotBatchWords = new Uint32Array(0);
-  #rejects!: GPUBuffer;
+  #rejectBaseWord = 0;
+  readonly #emptyGroup1: GPUBindGroup;
   readonly #demandActive: GPUBuffer;
   readonly #demandMask: GPUBuffer;
   #instanceGroup!: GPUBindGroup;
+  readonly #routePrepGroup: GPUBindGroup;
+  readonly #routePrepRecoveryGroup: GPUBindGroup;
   readonly #routeGroup: GPUBindGroup;
   readonly #routeRecoveryGroup: GPUBindGroup;
   readonly #visBinCount: number;
@@ -1018,6 +1042,8 @@ export class ViewGeometryExecution {
   #selectedRouted = false;
   #packetEncoder?: GPUCommandEncoder;
   #packetGeneration = 0;
+  #feedbackEncoder?: GPUCommandEncoder;
+  #feedbackGeneration = 0;
   #lastCompletion: Promise<void> = Promise.resolve();
 
   constructor(
@@ -1245,7 +1271,7 @@ export class ViewGeometryExecution {
       this.#emptyShadowTiles = this.allocate(
         "Geometry/no shadow domain",
         SHADOW_TILE_DOMAIN_BYTES,
-        GPUBufferUsage.STORAGE
+        GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM
       );
       this.#instanceSettings = buffer(
         "View instance settings",
@@ -1327,6 +1353,21 @@ export class ViewGeometryExecution {
       });
       device.queue.writeTexture({ texture: this.#emptyHzb }, new Float32Array([0]), {}, [1, 1]);
       this.#emptyHzbView = this.#emptyHzb.createView();
+      this.#emptyGroup1 = device.createBindGroup({
+        layout: this.#pack.emptyGroup1Layout,
+        entries: []
+      });
+      const makeRoutePrepGroup = (settingsBuf: GPUBuffer) =>
+        device.createBindGroup({
+          layout: this.#pack.routePrepLayout,
+          entries: [
+            { binding: 0, resource: { buffer: settingsBuf } },
+            { binding: 1, resource: { buffer: this.refs } },
+            { binding: 8, resource: { buffer: this.binControl } }
+          ]
+        });
+      this.#routePrepGroup = makeRoutePrepGroup(this.#routeSettings);
+      this.#routePrepRecoveryGroup = makeRoutePrepGroup(this.#routeSettingsRecovery);
       const makeRouteGroup = (settingsBuf: GPUBuffer) =>
         device.createBindGroup({
           layout: this.#pack.routeLayout,
@@ -1494,9 +1535,9 @@ export class ViewGeometryExecution {
     };
     const previousSeeds = this.#seeds;
     const previousSettings = this.#settings;
-    const previousRejects = this.#rejects;
     const previousFrontierWord = this.#frontierWord;
     const previousSlotBatchWord = this.#slotBatchWord;
+    const previousRejectBaseWord = this.#rejectBaseWord;
     let frontierChanged = false;
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     let hierarchyEnd = 0;
@@ -1530,17 +1571,50 @@ export class ViewGeometryExecution {
       }
     }
     // Tasks buffer stores overflow_0[N], overflow_1[N], group_tasks[N], frontier bits,
-    // and (when multi-batch) slot_batch[] packed right after frontier (keeps <= 10 storage buffers).
+    // (when multi-batch) slot_batch[], and tail HZB rejected frontier (keeps <= 8 storage buffers).
     this.#frontierWord = this.#nodeCapacity * 12;
     this.#slotBatchWord = this.#frontierWord + frontier.length;
     const multiBatch = this.plan.batches.length > 1;
     const slotCount = multiBatch ? Math.max(1, this.scene.highWaterCount) : 0;
     const slotBatchPaddedWords = multiBatch ? Math.ceil(slotCount / 4) * 4 : 4;
     this.#slotBatchCount = slotCount;
+    this.#rejectBaseWord = this.#slotBatchWord + slotBatchPaddedWords;
+
+    const batchCount = Math.max(1, this.plan.batches.length);
+    if (this.#settingsBytes?.length !== batchCount * 512) {
+      this.#settingsBytes = new Uint8Array(batchCount * 512);
+      this.#settingsView = new DataView(this.#settingsBytes.buffer);
+    }
+    this.#settings = replace(
+      this.#settings,
+      "View immutable batch slices",
+      this.#settingsBytes.length,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
+    const hzbEnabled = this.raster && this.role === "opaque";
+    let rejectionWords = hzbEnabled ? Math.ceil(batchCount / 4) * 4 : 4;
+    const maxBindingWords = Math.max(
+      this.#rejectBaseWord + rejectionWords,
+      Math.floor((Math.min(Number(device.limits.maxStorageBufferBindingSize), Number(device.limits.maxBufferSize)) - 64) / 4)
+    );
+    const availableRejectWords = Math.max(rejectionWords, maxBindingWords - this.#rejectBaseWord);
+    const maximumWords = Math.min((16 * 1024 ** 2) / 4, availableRejectWords);
+    const recordBudget = hzbEnabled ? Math.floor(Math.max(0, maximumWords - rejectionWords) / 8) : 0;
+    let seedTotal = 0;
+    for (const batch of this.plan.batches) {
+      seedTotal += batch.count;
+    }
+    const rejects = this.plan.batches.map((batch, index) => {
+      const capacity = hzbEnabled ? Math.floor((recordBudget * batch.count) / Math.max(1, seedTotal)) : 0;
+      const value = { ...batch, rejectionWords, rejectionCapacity: capacity, countWord: index };
+      rejectionWords += capacity * 8;
+      return value;
+    });
+
     this.#seeds = replace(
       this.#seeds,
-      "View traversal queues, frontier and slot batch map",
-      64 + (this.#slotBatchWord + slotBatchPaddedWords) * 4,
+      "View traversal queues, frontier, slot batch map and rejected frontier",
+      64 + (this.#rejectBaseWord + Math.max(4, rejectionWords)) * 4,
       storage
     );
     if (
@@ -1590,38 +1664,19 @@ export class ViewGeometryExecution {
         slotCount * 4
       );
     }
-    const batchCount = Math.max(1, this.plan.batches.length);
-    if (this.#settingsBytes?.length !== batchCount * 512) {
-      this.#settingsBytes = new Uint8Array(batchCount * 512);
-      this.#settingsView = new DataView(this.#settingsBytes.buffer);
-    }
-    this.#settings = replace(
-      this.#settings,
-      "View immutable batch slices",
-      this.#settingsBytes.length,
-      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    );
-    const hzbEnabled = this.raster && this.role === "opaque";
-    let rejectionWords = hzbEnabled ? Math.ceil(batchCount / 4) * 4 : 4;
-    const maximumWords = (16 * 1024 ** 2) / 4;
-    const recordBudget = hzbEnabled ? Math.floor((maximumWords - rejectionWords) / 8) : 0;
-    let seedTotal = 0;
-    for (const batch of this.plan.batches) {
-      seedTotal += batch.count;
-    }
-    const rejects = this.plan.batches.map((batch, index) => {
-      const capacity = hzbEnabled ? Math.floor((recordBudget * batch.count) / Math.max(1, seedTotal)) : 0;
-      const value = { ...batch, rejectionWords, rejectionCapacity: capacity, countWord: index };
-      rejectionWords += capacity * 8;
-      return value;
-    });
-    this.#rejects = replace(
-      this.#rejects,
-      "View disjoint rejected frontier",
-      Math.max(16, rejectionWords * 4),
-      storage | GPUBufferUsage.INDIRECT
-    );
+
     const selectionOutput = this.refs;
+    const prepGroup = (offset: number) =>
+      device.createBindGroup({
+        layout: this.#pack.selectionPrepLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#view } },
+          { binding: 1, resource: { buffer: this.#settings, offset, size: 144 } },
+          { binding: 5, resource: { buffer: this.#seeds } },
+          { binding: 6, resource: { buffer: selectionOutput } },
+          { binding: 9, resource: { buffer: this.#visibleSlots } }
+        ]
+      });
     const traverseGroup = (offset: number) =>
       device.createBindGroup({
         layout: this.#pack.traverseLayout,
@@ -1632,7 +1687,6 @@ export class ViewGeometryExecution {
           { binding: 4, resource: { buffer: this.instances } },
           { binding: 5, resource: { buffer: this.#seeds } },
           { binding: 6, resource: { buffer: selectionOutput } },
-          { binding: 7, resource: { buffer: this.#rejects } },
           { binding: 8, resource: { buffer: this.scene.instances } },
           { binding: 9, resource: { buffer: this.#visibleSlots } }
         ]
@@ -1648,16 +1702,23 @@ export class ViewGeometryExecution {
           { binding: 4, resource: { buffer: this.instances } },
           { binding: 5, resource: { buffer: this.#seeds } },
           { binding: 6, resource: { buffer: selectionOutput } },
-          { binding: 7, resource: { buffer: this.#rejects } },
           { binding: 8, resource: { buffer: this.scene.instances } }
         ]
       });
     const stableBindings =
       previousSeeds === this.#seeds &&
       previousSettings === this.#settings &&
-      previousRejects === this.#rejects;
+      previousRejectBaseWord === this.#rejectBaseWord;
     this.#batches = rejects.map((batch, index) => ({
       ...batch,
+      prepFirstGroup:
+        stableBindings && this.#batches[index]
+          ? this.#batches[index]!.prepFirstGroup
+          : prepGroup(index * 512),
+      prepRecoveryGroup:
+        stableBindings && this.#batches[index]
+          ? this.#batches[index]!.prepRecoveryGroup
+          : prepGroup(index * 512 + 256),
       traverseFirstGroup:
         stableBindings && this.#batches[index]
           ? this.#batches[index]!.traverseFirstGroup
@@ -1700,6 +1761,17 @@ export class ViewGeometryExecution {
   private rebuildBatchTraverseGroups(): void {
     const device = this.graphics.device;
     const product = this.runtime.virtualGeometry!;
+    const makePrep = (offset: number) =>
+      device.createBindGroup({
+        layout: this.#pack.selectionPrepLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#view } },
+          { binding: 1, resource: { buffer: this.#settings, offset, size: 144 } },
+          { binding: 5, resource: { buffer: this.#seeds } },
+          { binding: 6, resource: { buffer: this.refs } },
+          { binding: 9, resource: { buffer: this.#visibleSlots } }
+        ]
+      });
     const make = (offset: number) =>
       device.createBindGroup({
         layout: this.#pack.traverseLayout,
@@ -1710,13 +1782,14 @@ export class ViewGeometryExecution {
           { binding: 4, resource: { buffer: this.instances } },
           { binding: 5, resource: { buffer: this.#seeds } },
           { binding: 6, resource: { buffer: this.refs } },
-          { binding: 7, resource: { buffer: this.#rejects } },
           { binding: 8, resource: { buffer: this.scene.instances } },
           { binding: 9, resource: { buffer: this.#visibleSlots } }
         ]
       });
     this.#batches = this.#batches.map((batch, index) => ({
       ...batch,
+      prepFirstGroup: makePrep(index * 512),
+      prepRecoveryGroup: makePrep(index * 512 + 256),
       traverseFirstGroup: make(index * 512),
       traverseRecoveryGroup: make(index * 512 + 256)
     }));
@@ -2617,6 +2690,8 @@ export class ViewGeometryExecution {
     this.#selectedRouted = false;
     this.#packetEncoder = undefined;
     this.#packetGeneration = 0;
+    this.#feedbackEncoder = undefined;
+    this.#feedbackGeneration = 0;
     const encoder = command.gpu_encoder,
       device = this.graphics.device;
     const maxGroupsPerDim = Number(device.limits.maxComputeWorkgroupsPerDimension);
@@ -2625,7 +2700,11 @@ export class ViewGeometryExecution {
     words[2] = frame.generation;
     device.queue.writeBuffer(this.refs, 0, words);
     if (this.raster && this.role === "opaque") {
-      encoder.clearBuffer(this.#rejects, 0, Math.ceil(Math.max(1, this.#batches.length) / 4) * 16);
+      encoder.clearBuffer(
+        this.#seeds,
+        64 + this.#rejectBaseWord * 4,
+        Math.ceil(Math.max(1, this.#batches.length) / 4) * 16
+      );
     }
     const maskWords = (this.#demandMask.size - 16) / 4;
     const coneEnabled = frame.coneEnabled ?? (frame.hierarchyView.kind === "perspective");
@@ -2875,7 +2954,7 @@ export class ViewGeometryExecution {
         settings.setUint32(at + 124, maxGroupsPerDim, true);
         settings.setUint32(at + 128, this.#slotBatchWord, true);
         settings.setUint32(at + 132, this.#slotBatchCount, true);
-        settings.setUint32(at + 136, 0, true);
+        settings.setUint32(at + 136, this.#rejectBaseWord, true);
         settings.setUint32(at + 140, 0, true);
       }
     }
@@ -3462,35 +3541,37 @@ export class ViewGeometryExecution {
     let first = true;
     for (const batch of this.#batches) {
       if (recovery && (!frame.previousHzb || batch.rejectionCapacity === 0)) continue;
+      const prepGroup = recovery ? batch.prepRecoveryGroup : batch.prepFirstGroup;
       const traverseGroup = recovery ? batch.traverseRecoveryGroup : batch.traverseFirstGroup;
       const selectGroup = recovery ? batch.selectRecoveryGroup : batch.selectFirstGroup;
       const pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
         label: recovery ? "Geometry/2-level HZB recovery traversal" : "Geometry/2-level first traversal"
       });
       // 2-Level Bounded LDS BVH8 traversal (0 emit_visible_seeds, 0 maxDepth serial loop; L2 0.00ms skipped when empty).
-      pass.setBindGroup(0, traverseGroup);
-      pass.setBindGroup(1, hzbGroup);
-      pass.setBindGroup(2, this.#dispatchGroup);
-      pass.setPipeline(this.#pack.prepareLevel1.requirePrepared());
-      pass.dispatchWorkgroups(1);
-      pass.setPipeline(this.#pack.traverseLevel1.requirePrepared());
-      pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal);
-      pass.setPipeline(this.#pack.prepareLevel2.requirePrepared());
-      pass.dispatchWorkgroups(1);
-      pass.setPipeline(this.#pack.traverseLevel2.requirePrepared());
-      pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal);
-      pass.setPipeline(this.#pack.prepareLevel2.requirePrepared());
-      pass.dispatchWorkgroups(1);
-      pass.setPipeline(this.#pack.traverseLevel2.requirePrepared());
-      pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal);
-      if (this.#needsDeepBvhFallback) {
-        pass.setPipeline(this.#pack.prepareDeepFallback.requirePrepared());
+      const encodePrep = (pipe: PreparedComputePipeline) => {
+        pass.setBindGroup(0, prepGroup);
+        pass.setBindGroup(1, this.#emptyGroup1);
+        pass.setBindGroup(2, this.#dispatchGroup);
+        pass.setPipeline(pipe.requirePrepared());
         pass.dispatchWorkgroups(1);
-        pass.setPipeline(this.#pack.traverseDeepFallback.requirePrepared());
+      };
+      const encodeTrav = (pipe: PreparedComputePipeline) => {
+        pass.setBindGroup(0, traverseGroup);
+        pass.setBindGroup(1, hzbGroup);
+        pass.setPipeline(pipe.requirePrepared());
         pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal);
+      };
+      encodePrep(this.#pack.prepareLevel1);
+      encodeTrav(this.#pack.traverseLevel1);
+      encodePrep(this.#pack.prepareLevel2);
+      encodeTrav(this.#pack.traverseLevel2);
+      encodePrep(this.#pack.prepareLevel2);
+      encodeTrav(this.#pack.traverseLevel2);
+      if (this.#needsDeepBvhFallback) {
+        encodePrep(this.#pack.prepareDeepFallback);
+        encodeTrav(this.#pack.traverseDeepFallback);
       }
-      pass.setPipeline(this.#pack.prepareSelectGroups.requirePrepared());
-      pass.dispatchWorkgroups(1);
+      encodePrep(this.#pack.prepareSelectGroups);
 
       pass.setBindGroup(0, selectGroup);
       pass.setBindGroup(1, hzbGroup);
@@ -3545,16 +3626,46 @@ export class ViewGeometryExecution {
     }
   }
 
+  /**
+   * Publishes delayed page-demand & work-status readbacks for this View role at most once per frame
+   * (essential for `role === "transparent"` standalone virtual-geometry glass/translucent assets).
+   */
+  publishDemandFeedback(
+    command: GPUCommandContext,
+    streamingRuntime: import("../gpu/GeometryPageStreamingRuntime.js").GeometryPageStreamingRuntimeV1 | undefined,
+    frameIndex: number | undefined,
+    consumer: object = this
+  ): void {
+    if (!streamingRuntime || frameIndex === undefined || this.#destroyed) {
+      return;
+    }
+    const encoder = command.gpu_encoder;
+    const gen = this.#currentGeneration;
+    if (this.#feedbackEncoder === encoder && this.#feedbackGeneration === gen) {
+      return;
+    }
+    this.#feedbackEncoder = encoder;
+    this.#feedbackGeneration = gen;
+    this.demand.encode(encoder, frameIndex);
+    streamingRuntime.encodeDemandReadback(command, this.feedback, frameIndex, consumer);
+    streamingRuntime.encodeWorkStatusReadback(command, this.refs, frameIndex, false, consumer);
+  }
+
   private encodeRouteIntoPass(pass: GPUComputePassEncoder, recovery = false): void {
-    pass.setBindGroup(0, recovery ? this.#routeRecoveryGroup : this.#routeGroup);
+    const prepGroup = recovery ? this.#routePrepRecoveryGroup : this.#routePrepGroup;
+    const mainGroup = recovery ? this.#routeRecoveryGroup : this.#routeGroup;
+    pass.setBindGroup(0, prepGroup);
     pass.setBindGroup(1, this.#dispatchGroup);
     pass.setPipeline(this.#pack.prepareRoute.requirePrepared());
     pass.dispatchWorkgroups(1);
+    pass.setBindGroup(0, mainGroup);
     pass.setPipeline(this.#pack.routeAndBin.requirePrepared());
     pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.routeScatter);
-    pass.setPipeline(this.#pack.prefixAndFinalize.requirePrepared());
+    pass.setBindGroup(0, prepGroup);
     pass.setBindGroup(1, this.#dispatchGroup);
+    pass.setPipeline(this.#pack.prefixAndFinalize.requirePrepared());
     pass.dispatchWorkgroups(1);
+    pass.setBindGroup(0, mainGroup);
     pass.setPipeline(this.#pack.scatterHw.requirePrepared());
     pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.routeScatter);
     const hwCullGroup = recovery ? this.#hwCullRecoveryGroup : this.#hwCullGroup;

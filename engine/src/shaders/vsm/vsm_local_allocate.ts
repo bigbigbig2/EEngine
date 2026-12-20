@@ -169,7 +169,7 @@ const LOCAL_CASTER_RELEVANT_FLAGS: u32 = ${
   GPU_INSTANCE_FLAGS.CastsShadow |
   GPU_INSTANCE_FLAGS.AlphaTested |
   GPU_INSTANCE_FLAGS.DoubleSided |
-  GPU_INSTANCE_FLAGS.Transparent |
+  GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
   GPU_INSTANCE_FLAGS.GeometryPending
 }u;
 
@@ -188,7 +188,7 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
   let is_caster =
     (inst.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u) ==
       ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u &&
-    (inst.flags & ${GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) == 0u;
+    (inst.flags & ${GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow | GPU_INSTANCE_FLAGS.GeometryPending}u) == 0u;
   var w_min = vec3f(0.0);
   var w_max = vec3f(0.0);
   var flags_key = 0u;

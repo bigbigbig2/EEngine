@@ -224,11 +224,20 @@ fn shared_shadow_volume_sample_world(
 ) -> vec4f {
   let clip = p.curr_view_proj * vec4f(world_pos, 1.0);
   if (clip.w <= 1.0e-5) {
-    return vec4f(1.0);
+    let c_back = textureSampleLevel(vol, lin_sampler, vec3f(0.5, 0.5, 0.30), 0.0);
+    return vec4f(vec3f(c_back.a), c_back.a);
   }
   let ndc = clip.xy / clip.w;
   let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  return shared_shadow_volume_sample_uvw(uv, linear_depth, p, vol, lin_sampler);
+  let view_z = select(linear_depth, clip.w, clip.w > 0.02);
+  let s_in = shared_shadow_volume_sample_uvw(uv, view_z, p, vol, lin_sampler);
+  let out_dist = max(max(-uv.x, uv.x - 1.0), max(-uv.y, uv.y - 1.0));
+  if (out_dist > 0.0) {
+    let c_ref = textureSampleLevel(vol, lin_sampler, vec3f(0.5, 0.5, 0.30), 0.0);
+    let w_out = clamp(out_dist * 6.0, 0.0, 1.0);
+    return mix(s_in, vec4f(vec3f(c_ref.a), c_ref.a), w_out);
+  }
+  return s_in;
 }
 `;
 
@@ -282,14 +291,15 @@ fn shv_slice_to_depth(slice_norm: f32) -> f32 {
 
 fn shv_world_from_uv_depth(uv: vec2f, linear_depth: f32) -> vec3f {
   let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-  let far_h = shv_params.inv_view_proj * vec4f(ndc, 0.0, 1.0);
-  let far_w = far_h.xyz / max(abs(far_h.w), 1.0e-6) * select(1.0, -1.0, far_h.w < 0.0);
+  // Reverse-Z near plane (z = 1.0) stays strictly finite for infinite-far projections.
+  let near_p = shv_params.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+  let near_pw = near_p.xyz / max(abs(near_p.w), 1.0e-6) * select(1.0, -1.0, near_p.w < 0.0);
   let cam = shv_params.camera_near.xyz;
-  let ray = normalize(far_w - cam);
+  let ray = normalize(near_pw - cam);
   // Align linear Z depth along camera forward axis (unit ray scaled by linear_depth / cos_angle).
-  let near_h = shv_params.inv_view_proj * vec4f(0.0, 0.0, 0.0, 1.0);
-  let near_w = near_h.xyz / max(abs(near_h.w), 1.0e-6) * select(1.0, -1.0, near_h.w < 0.0);
-  let cam_fwd = normalize(near_w - cam);
+  let ctr_h = shv_params.inv_view_proj * vec4f(0.0, 0.0, 1.0, 1.0);
+  let ctr_w = ctr_h.xyz / max(abs(ctr_h.w), 1.0e-6) * select(1.0, -1.0, ctr_h.w < 0.0);
+  let cam_fwd = normalize(ctr_w - cam);
   let cos_a = max(dot(ray, cam_fwd), 0.15);
   return cam + ray * (linear_depth / cos_a);
 }
@@ -315,8 +325,8 @@ fn main(
   let frame = packed >> 8u;
   let sun_dir = shv_params.sun_dir_far.xyz;
 
-  // 0.5 ray/froxel 3D spatiotemporal checkerboard.
-  let active_ray = (((id.x ^ id.y ^ id.z ^ frame) & 1u) == 0u);
+  // 0.5 ray/froxel 3D spatiotemporal Z-pair interleaving (100% uniform per 32-lane SIMT warp in 4x4x4 workgroup).
+  let active_ray = ((((id.z >> 1u) ^ frame) & 1u) == 0u);
   let jitter = select(0.5, 0.25 + 0.5 * shv_hash3(id, frame), active_ray);
   let uv = (vec2f(id.xy) + vec2f(0.5)) / max(vec2f(dims.xy), vec2f(1.0));
   let slice_norm = (f32(id.z) + jitter) / max(f32(dims.z), 1.0);
@@ -346,9 +356,14 @@ fn main(
   }
 
   var vis_rgb = vec3f(1.0);
+  var v_sky_a = 1.0;
+  var sky_ray_sampled = false;
+  let cwbvh_max_d = shv_params.ranges.y;
+  let cwbvh_handoff_start = max(cwbvh_max_d - 6.0, 0.0);
+  let use_cwbvh = ${cwbvh ? `(flags & ${SHARED_SHADOW_VOLUME_FLAGS.cwbvhActive}u) != 0u && linear_depth <= cwbvh_max_d` : "false"};
   ${
     vsm
-      ? `if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.vsmActive}u) != 0u && vsm_constants.depth_range.w != 0.0) {
+      ? `if ((!use_cwbvh || linear_depth > cwbvh_handoff_start) && (flags & ${SHARED_SHADOW_VOLUME_FLAGS.vsmActive}u) != 0u && vsm_constants.depth_range.w != 0.0) {
     var inc: GpuPrimitiveTypeTable;
     inc.direction = sun_dir;
     inc.color = vec3f(1.0);
@@ -359,12 +374,30 @@ fn main(
   }
   ${
     cwbvh
-      ? `if ((flags & ${SHARED_SHADOW_VOLUME_FLAGS.cwbvhActive}u) != 0u && linear_depth <= shv_params.ranges.y) {
+      ? `if (use_cwbvh) {
     let cwbvh_res = sh_trace_shadow_ray(world_pos, sun_dir, 0.02, 48.0, ${rayMask}, lid);
-    let handoff = smoothstep(39.0, 45.0, linear_depth);
+    let handoff = smoothstep(cwbvh_handoff_start, max(cwbvh_max_d, cwbvh_handoff_start + 0.5), linear_depth);
     // Inside [0, 39 m] short-range CWBVH-8 delivers exact opaque + Beer-Lambert RGB tinted glass shadows
     // (colored volumetric light shafts!), then smoothly blends into VSM 2.0 over [39 m, 45 m].
     vis_rgb = mix(cwbvh_res.xyz, vis_rgb, handoff);
+    let wg_sky_hash = (id.x >> 2u) * 3u + (id.y >> 2u) * 5u;
+    let need_sky_ray = handoff < 0.999 && (!prev_valid || ((((id.z >> 1u) + wg_sky_hash + (frame >> 1u)) & 3u) == 0u));
+    if (need_sky_ray) {
+      sky_ray_sampled = true;
+      let sky_phi = shv_hash3(id ^ vec3u(17u, 53u, 97u), frame) * 6.2831853;
+      let sky_dir = normalize(vec3f(cos(sky_phi) * 0.52, 0.85, sin(sky_phi) * 0.52));
+      let sky_res = sh_trace_shadow_ray(
+        world_pos,
+        sky_dir,
+        0.08,
+        22.0,
+        ${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u,
+        lid
+      );
+      v_sky_a = mix(clamp(dot(sky_res.xyz, vec3f(0.33333334)), 0.0, 1.0), 1.0, handoff);
+    } else {
+      v_sky_a = prev_val.a;
+    }
   }`
       : ""
   }
@@ -376,9 +409,10 @@ fn main(
       : ""
   }
 
-  let curr_val = vec4f(clamp(vis_rgb, vec3f(0.0), vec3f(1.0)), 1.0);
+  let curr_val = vec4f(clamp(vis_rgb, vec3f(0.0), vec3f(1.0)), clamp(v_sky_a, 0.0, 1.0));
   let alpha = select(1.0, shv_params.ranges.z, prev_valid);
-  let blended = mix(prev_val, curr_val, alpha);
+  let alpha_sky = select(alpha, max(alpha, 0.5), prev_valid && sky_ray_sampled && abs(curr_val.a - prev_val.a) > 0.35);
+  let blended = vec4f(mix(prev_val.rgb, curr_val.rgb, alpha), mix(prev_val.a, curr_val.a, alpha_sky));
   textureStore(curr_shadow_volume, vec3i(id), blended);
 }
 `;

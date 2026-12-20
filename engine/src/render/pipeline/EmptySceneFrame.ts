@@ -262,7 +262,6 @@ export function renderEmptySceneFrame(
     } else {
       state.fog.release(fence);
     }
-    state.lightShafts.releaseTextures();
     state.precipitationOcclusion.release(fence);
     state.precipitation.release(fence);
     state.lightningBolt.release(fence);

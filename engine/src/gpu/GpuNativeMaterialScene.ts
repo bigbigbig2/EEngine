@@ -245,6 +245,8 @@ export class GpuNativeMaterialScene {
   private retirementComplete = false;
   private destroyed = false;
   private upgrading = false;
+  private upgradeTask: Promise<void> | undefined;
+  private candidateTask: Promise<void> | undefined;
   private upgradeError: unknown;
   private readonly budgetedPreparation: boolean;
   private readonly geometryBankCount: number;
@@ -804,8 +806,11 @@ export class GpuNativeMaterialScene {
     return false;
   }
 
-  /** True when any opaque lit material may write clearcoat to RT3. */
+  /** True when any opaque lit material (or active M5 zero-slab water-film clearcoat) writes clearcoat. */
   get hasDeferredCoat(): boolean {
+    if ((this.prepared ?? this.candidate ?? this.active)?.surfaceWeather) {
+      return true;
+    }
     for (let i = 0; i < this.materialSources.length; i++) {
       const profile = this.materialProfiles[i]!;
       if (profile.unlit || profile.transparent) continue;
@@ -943,7 +948,8 @@ export class GpuNativeMaterialScene {
       (current.hasOpaqueLit || current.reflections !== "off");
     const aoMismatch = current.ambientOcclusion !== this.ambientOcclusion;
     const diagnosticMismatch = current.surfaceDiagnostic !== this.surfaceDiagnostic;
-    const structuralMismatch = reflectionMismatch || aoMismatch || diagnosticMismatch;
+    const weatherMismatch = current.surfaceWeather !== this.surfaceWeather;
+    const structuralMismatch = reflectionMismatch || aoMismatch || diagnosticMismatch || weatherMismatch;
     if (this.refresh) {
       return !structuralMismatch;
     }
@@ -963,7 +969,7 @@ export class GpuNativeMaterialScene {
     if (next !== this.candidate && next !== this.active) {
       this.candidate?.publication.abort();
       this.candidate = next;
-      void Promise.all([next.publication.ready, this.prepareRasterPrograms(next)]).then(
+      const task = Promise.all([next.publication.ready, this.prepareRasterPrograms(next)]).then(
         () => {
           next.ready = true;
         },
@@ -973,6 +979,12 @@ export class GpuNativeMaterialScene {
           }
         }
       );
+      const candTask: Promise<void> = task.finally(() => {
+        if (this.candidateTask === candTask) {
+          this.candidateTask = undefined;
+        }
+      });
+      this.candidateTask = candTask;
     }
     return (this.candidate ?? this.active!).ready;
   }
@@ -1246,9 +1258,14 @@ export class GpuNativeMaterialScene {
     }
     this.upgrading = true;
     this.dirty = false;
-    return this.prepareFullSnapshot(this.active).finally(() => {
+    const task = this.prepareFullSnapshot(this.active).finally(() => {
       this.upgrading = false;
+      if (this.upgradeTask === task) {
+        this.upgradeTask = undefined;
+      }
     });
+    this.upgradeTask = task;
+    return task;
   }
 
   private async prepareFullSnapshot(previous: Snapshot): Promise<void> {
@@ -1302,6 +1319,19 @@ export class GpuNativeMaterialScene {
       !this.active.bootstrap &&
       this.candidate !== this.active
     );
+  }
+
+  /** Awaits any in-flight asynchronous snapshot refresh or full upgrade compilation. */
+  async waitForPendingRefresh(): Promise<void> {
+    for (let guard = 0; guard < 16 && (this.refresh || this.upgradeTask || this.candidateTask); guard++) {
+      const r = this.refresh;
+      const u = this.upgradeTask;
+      const c = this.candidateTask;
+      await Promise.all([r, u, c]);
+      if (this.refresh === r && this.upgradeTask === u && this.candidateTask === c) {
+        break;
+      }
+    }
   }
 
   /** Returns alpha invalidation conservatively; the VSM owner owns its history. */
@@ -1844,7 +1874,9 @@ export class GpuNativeMaterialScene {
               );
             })
           ? "base-coat"
-          : "base";
+          : this.surfaceWeather
+            ? "base-coat"
+            : "base";
     if (
       previous !== undefined &&
       previous.bootstrap === bootstrap &&
@@ -1980,6 +2012,7 @@ export class GpuNativeMaterialScene {
         !(matObj.transmission_factor > 0);
       const surfaceSummary = Object.freeze({
         albedo: [effAlbR, effAlbG, effAlbB] as const,
+        alpha: Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.a) ? matObj.diffuse_color.a : 1)),
         emissive: [
           Math.max(0, Number.isFinite(matObj.emissive_factor.r) ? matObj.emissive_factor.r : 0),
           Math.max(0, Number.isFinite(matObj.emissive_factor.g) ? matObj.emissive_factor.g : 0),
@@ -2002,7 +2035,9 @@ export class GpuNativeMaterialScene {
         const transmission = Math.min(Math.max(mat.transmission_factor, 0), 1);
         const isRefractive = transmission > 0;
         const hasVolumeAtten = Number.isFinite(medium.attenuationDistance) && medium.attenuationDistance > 0;
-        const thinThickness = Math.max(medium.thicknessFactor, isRefractive ? 0.01 : 0.02);
+        const thinThickness = isRefractive
+          ? Math.max(0, medium.thicknessFactor)
+          : Math.max(medium.thicknessFactor, 0.02);
         const sigmaA: readonly [number, number, number] = hasVolumeAtten
           ? medium.absorptionSigmaA
           : isRefractive
@@ -2019,7 +2054,8 @@ export class GpuNativeMaterialScene {
           sigmaA,
           ior: medium.ior,
           minSlabThicknessM: thinThickness,
-          transmission
+          transmission,
+          dispersion: medium.dispersion
         });
         if (bootstrap) {
           complete.push({

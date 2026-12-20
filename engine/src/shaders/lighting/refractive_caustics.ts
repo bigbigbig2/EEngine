@@ -1,44 +1,81 @@
 /**
- * Card I/M6 On-Demand Arbitrary-Triangle-Mesh Refractive Caustics
+ * M5 Per-Object Arbitrary-Triangle-Mesh Refractive Caustics (Directional Sun + Punctual Spot/Point)
  * (`Caustics/RefractivePhotonSplat`, Scope 384 + `Caustics/BilateralResolve`, Scope 385).
  *
- * ZERO primitive hacks (no sphere/cylinder analytic shortcuts!):
- * - Dispatches a coherent `128x128` (`16,384`) light-space photon grid enclosing the world AABB of
- *   active refractive casters (`transmission_factor > 0 && castShadow`).
- * - Traces EVERY photon through real `Merged-CWBVH-8` triangle geometry:
- *     1. Closest refractive entry triangle `(p_enter, n_enter, instOrdinal, matSlot)`
- *     2. Exact Snell entry refraction + internal `Merged-CWBVH-8` dual-interface exit (up to 2 TIR bounces)
- *     3. Exact Beer-Lambert absorption `exp(-sigma_a * d_slab)` & dual Fresnel `(1 - F_1)(1 - F_2)`
- *     4. Exit ray trace to opaque receiver triangle `(p_recv, n_recv)`
- *     5. Depth-tested screen-space atomic splat of conserved photon flux into half-res `(W/2 x H/2 x 3 u32)`
- *        fixed-point irradiance buffer (`0.375 MiB` @ 1080p when active, **`0 Pass / 0 B`** when no refractive casters exist!).
- * - Scope 385 performs a `3x3` depth/normal bilateral resolve, multiplies by diffuse albedo `rt0^2 / pi * preExposure`,
- *   and additively deposits caustics onto opaque HDR before tone mapping & solid glass.
+ * WebGPU Core (`maxStorageBuffersPerShaderStage <= 8`) compliant:
+ * - Uses 5-binding `@group(1)` Core-8 inline `Merged-CWBVH-8` (`4` read-only storage buffers + `1` uniform config),
+ *   bringing total storage buffers in Scope 384 to `5 <= 8` and Scope 385 to `1 <= 8`.
+ * - Dispatches tight per-caster photon grids (orthographic sun starting `8 cm` in front of each caster AABB +
+ *   perspective punctual cones) in a single 3D dispatch (`id.z = emitterIndex`), unifying approach, upstream
+ *   anyHit shadow check, internal TIR/exit, and receiver hit into STRICTLY ONE (`1`) `rfr_trace_ray` call site
+ *   (`<= 44 VGPR`, `0 B` local-memory spill).
+ * - Multi-slab photon tracing (up to 3 slabs = 6 interfaces) with smooth barycentric vertex normals, hollow-vessel &
+ *   nested-glass support, Beer-Lambert absorption, Abbe RGB 3-wavelength Cauchy dispersion, and surface-area-conserving
+ *   Jacobian flux deposition.
+ * - Scope 385 performs a `3x3` octahedral-normal (`deferred_rt2`) + Reverse-Z depth bilateral resolve to prevent
+ *   caustic bleeding across 90-degree corners.
  */
-import { giCwbvh8RefractTraceInlineWgsl } from "../gi/gi_cwbvh8.js";
+import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 
 export const REFRACTIVE_CAUSTICS_GRID_DIM = 128;
-export const REFRACTIVE_CAUSTICS_PARAMS_BYTES = 240; // mat4 VP (64) + mat4 invVP (64) + 7 vec4f (112)
+export const REFRACTIVE_CAUSTICS_MAX_EMITTERS = 16;
+export const REFRACTIVE_CAUSTICS_HEADER_WORDS = 44; // 176 B
+export const REFRACTIVE_CAUSTICS_EMITTER_WORDS = 36; // 144 B
+export const REFRACTIVE_CAUSTICS_PARAMS_BYTES =
+  (REFRACTIVE_CAUSTICS_HEADER_WORDS + REFRACTIVE_CAUSTICS_MAX_EMITTERS * REFRACTIVE_CAUSTICS_EMITTER_WORDS) * 4; // 1904 B
 /** Fixed-point photon irradiance accumulator scale (1/4096 lux resolution, max ~1M lux before u32 overflow). */
 export const REFRACTIVE_CAUSTICS_FP_SCALE = 4096.0;
+
+export interface RefractiveCausticEmitterGpuJob {
+  /** Directional: light plane center; Punctual: light world position. */
+  readonly origin: readonly [number, number, number];
+  /** Directional: cellAreaM2 (`spanU * spanV / gridDim^2`); Punctual: base tangent cell area (`tanUSpan * tanVSpan / gridDim^2`). */
+  readonly cellMeasure: number;
+  readonly basisU: readonly [number, number, number];
+  readonly spanU: number;
+  readonly basisV: readonly [number, number, number];
+  readonly spanV: number;
+  readonly basisDir: readonly [number, number, number];
+  readonly maxTraceOrRangeM: number;
+  /** Directional: ground sun irradiance (W/m^2); Punctual: radiant intensity `color * intensity` (W/sr). */
+  readonly radiometry: readonly [number, number, number];
+  readonly isPunctual: boolean;
+  /** Physical emitter radius in meters for finite-sphere caustic stratification (0 = pinhole/sun). */
+  readonly lightRadiusM?: number;
+  readonly tanUMid?: number;
+  readonly tanVMid?: number;
+  readonly cosOuter?: number;
+  readonly invCosRange?: number;
+  readonly spotAxis?: readonly [number, number, number];
+  readonly isSpot?: boolean;
+  /** Optional exclusive target caster world AABB so overlapping emitter grids never double-count adjacent casters. */
+  readonly boxMin?: readonly [number, number, number];
+  readonly boxMax?: readonly [number, number, number];
+  readonly singleConvex?: boolean;
+  readonly upstreamUnoccluded?: boolean;
+}
 
 export interface RefractiveCausticsParamsInput {
   readonly viewProjection: Float32Array;
   readonly inverseViewProjection: Float32Array;
-  readonly lightOrigin: readonly [number, number, number];
-  readonly cellAreaM2: number;
-  readonly lightTangentU: readonly [number, number, number];
-  readonly spanUM: number;
-  readonly lightTangentV: readonly [number, number, number];
-  readonly spanVM: number;
-  readonly lightDirToScene: readonly [number, number, number]; // unit direction photons travel (-sunDir)
-  readonly maxTraceDistM: number;
-  readonly sunIrradiance: readonly [number, number, number];
+  readonly cameraPosition?: readonly [number, number, number];
   readonly preExposure: number;
   readonly width: number;
   readonly height: number;
   readonly gridDim?: number;
+  readonly flags?: number;
+  readonly emitters?: readonly RefractiveCausticEmitterGpuJob[];
+  // Legacy single-emitter fields retained for compatibility:
+  readonly lightOrigin?: readonly [number, number, number];
+  readonly cellAreaM2?: number;
+  readonly lightTangentU?: readonly [number, number, number];
+  readonly spanUM?: number;
+  readonly lightTangentV?: readonly [number, number, number];
+  readonly spanVM?: number;
+  readonly lightDirToScene?: readonly [number, number, number];
+  readonly maxTraceDistM?: number;
+  readonly sunIrradiance?: readonly [number, number, number];
 }
 
 export function packRefractiveCausticsParams(
@@ -50,47 +87,110 @@ export function packRefractiveCausticsParams(
   f32.fill(0);
   f32.set(input.viewProjection.subarray(0, 16), 0);
   f32.set(input.inverseViewProjection.subarray(0, 16), 16);
-  // [32..35] lightOrigin.xyz, cellAreaM2
-  f32[32] = input.lightOrigin[0];
-  f32[33] = input.lightOrigin[1];
-  f32[34] = input.lightOrigin[2];
-  f32[35] = Math.max(input.cellAreaM2, 1e-8);
-  // [36..39] lightTangentU.xyz, spanUM
-  f32[36] = input.lightTangentU[0];
-  f32[37] = input.lightTangentU[1];
-  f32[38] = input.lightTangentU[2];
-  f32[39] = Math.max(input.spanUM, 0.05);
-  // [40..43] lightTangentV.xyz, spanVM
-  f32[40] = input.lightTangentV[0];
-  f32[41] = input.lightTangentV[1];
-  f32[42] = input.lightTangentV[2];
-  f32[43] = Math.max(input.spanVM, 0.05);
-  // [44..47] lightDirToScene.xyz, maxTraceDistM
-  f32[44] = input.lightDirToScene[0];
-  f32[45] = input.lightDirToScene[1];
-  f32[46] = input.lightDirToScene[2];
-  f32[47] = Math.max(input.maxTraceDistM, 1.0);
-  // [48..51] sunIrradiance.rgb, preExposure
-  f32[48] = Math.max(input.sunIrradiance[0], 0);
-  f32[49] = Math.max(input.sunIrradiance[1], 0);
-  f32[50] = Math.max(input.sunIrradiance[2], 0);
-  f32[51] = Math.min(Math.max(input.preExposure, 1e-6), 1e6);
-  // [52..55] width, height, halfW, halfH
+
+  const cam = input.cameraPosition ?? [0, 1.6, 4.0];
+  f32[32] = cam[0];
+  f32[33] = cam[1];
+  f32[34] = cam[2];
+  f32[35] = Math.min(Math.max(input.preExposure, 1e-6), 1e6);
+
   const w = Math.max(1, input.width >>> 0);
   const h = Math.max(1, input.height >>> 0);
-  u32[52] = w;
-  u32[53] = h;
-  u32[54] = Math.max(1, (w + 1) >>> 1);
-  u32[55] = Math.max(1, (h + 1) >>> 1);
-  // [56..59] gridDim, 0, 0, 0
-  u32[56] = Math.max(16, (input.gridDim ?? REFRACTIVE_CAUSTICS_GRID_DIM) >>> 0);
+  u32[36] = w;
+  u32[37] = h;
+  u32[38] = Math.max(1, (w + 1) >>> 1);
+  u32[39] = Math.max(1, (h + 1) >>> 1);
+
+  const fallbackEmitters: RefractiveCausticEmitterGpuJob[] =
+    input.emitters !== undefined
+      ? [...input.emitters]
+      : input.lightOrigin &&
+          input.lightTangentU &&
+          input.lightTangentV &&
+          input.lightDirToScene &&
+          input.sunIrradiance
+        ? [
+            {
+              origin: input.lightOrigin,
+              cellMeasure: Math.max(input.cellAreaM2 ?? 1e-4, 1e-8),
+              basisU: input.lightTangentU,
+              spanU: Math.max(input.spanUM ?? 0.1, 0.02),
+              basisV: input.lightTangentV,
+              spanV: Math.max(input.spanVM ?? 0.1, 0.02),
+              basisDir: input.lightDirToScene,
+              maxTraceOrRangeM: Math.max(input.maxTraceDistM ?? 8.0, 0.5),
+              radiometry: input.sunIrradiance,
+              isPunctual: false
+            }
+          ]
+        : [];
+
+  const emitterCount = Math.min(REFRACTIVE_CAUSTICS_MAX_EMITTERS, fallbackEmitters.length);
+  u32[40] = Math.max(8, (input.gridDim ?? REFRACTIVE_CAUSTICS_GRID_DIM) >>> 0);
+  u32[41] = emitterCount >>> 0;
+  u32[42] = (input.flags ?? 0) >>> 0;
+  u32[43] = 0;
+
+  for (let i = 0; i < emitterCount; i++) {
+    const e = fallbackEmitters[i]!;
+    const base = REFRACTIVE_CAUSTICS_HEADER_WORDS + i * REFRACTIVE_CAUSTICS_EMITTER_WORDS;
+    f32[base + 0] = e.origin[0];
+    f32[base + 1] = e.origin[1];
+    f32[base + 2] = e.origin[2];
+    f32[base + 3] = Math.max(e.cellMeasure, 1e-9);
+
+    f32[base + 4] = e.basisU[0];
+    f32[base + 5] = e.basisU[1];
+    f32[base + 6] = e.basisU[2];
+    f32[base + 7] = Math.max(e.spanU, 1e-3);
+
+    f32[base + 8] = e.basisV[0];
+    f32[base + 9] = e.basisV[1];
+    f32[base + 10] = e.basisV[2];
+    f32[base + 11] = Math.max(e.spanV, 1e-3);
+
+    f32[base + 12] = e.basisDir[0];
+    f32[base + 13] = e.basisDir[1];
+    f32[base + 14] = e.basisDir[2];
+    f32[base + 15] = Math.max(e.maxTraceOrRangeM, 0.25);
+
+    f32[base + 16] = Math.max(e.radiometry[0], 0);
+    f32[base + 17] = Math.max(e.radiometry[1], 0);
+    f32[base + 18] = Math.max(e.radiometry[2], 0);
+    // Encode finite punctual emitter radius cleanly above 1.0 so `im.w > 0.5` remains unchanged for punctual mode.
+    f32[base + 19] = e.isPunctual ? 1.0 + Math.min(Math.max(e.lightRadiusM ?? 0, 0), 10.0) : 0.0;
+
+    f32[base + 20] = e.tanUMid ?? 0.0;
+    f32[base + 21] = e.tanVMid ?? 0.0;
+    f32[base + 22] = e.cosOuter ?? -1.0;
+    f32[base + 23] = e.invCosRange ?? 1.0;
+
+    const axis = e.spotAxis ?? e.basisDir;
+    f32[base + 24] = axis[0];
+    f32[base + 25] = axis[1];
+    f32[base + 26] = axis[2];
+    f32[base + 27] = e.isSpot ? 1.0 : 0.0;
+
+    if (e.boxMin && e.boxMax) {
+      f32[base + 28] = e.boxMin[0];
+      f32[base + 29] = e.boxMin[1];
+      f32[base + 30] = e.boxMin[2];
+      f32[base + 31] = 1.0;
+      f32[base + 32] = e.boxMax[0];
+      f32[base + 33] = e.boxMax[1];
+      f32[base + 34] = e.boxMax[2];
+      f32[base + 35] = (e.singleConvex ? 1.0 : 0.0) + (e.upstreamUnoccluded ? 2.0 : 0.0);
+    } else {
+      f32[base + 31] = 0.0;
+    }
+  }
   return out;
 }
 
 /**
  * Pure CPU energy-conservation verification of photon flux deposition:
- * total deposited irradiance integrated over receiver area `sum(E_px * A_px)` equals
- * total incident transmitted photon flux `sum(I_sun * A_cell * T_1 * T_2 * T_vol * cos_recv)`.
+ * total deposited irradiance integrated over receiver surface area `sum(E_px * A_px)` equals
+ * total incident transmitted photon flux `sum(Phi_photon * T_1 * T_2 * T_vol)`.
  */
 export function evaluateRefractiveCausticFluxCpu(input: {
   readonly sunIrradiance: readonly [number, number, number];
@@ -111,25 +211,60 @@ export function evaluateRefractiveCausticFluxCpu(input: {
   ];
 }
 
-export function refractiveCausticsSplatWgsl(): string {
-  return /* wgsl */ `
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true)}
+const CAUSTICS_PARAMS_STRUCT_WGSL = /* wgsl */ `
+struct CausticEmitterGpu {
+  origin_area: vec4f,
+  u_span: vec4f,
+  v_span: vec4f,
+  dir_max_t: vec4f,
+  irr_mode: vec4f,
+  cone_uv_mid: vec4f,
+  spot_axis: vec4f,
+  box_min: vec4f,
+  box_max: vec4f,
+}
 
 struct RefractiveCausticsParams {
   view_proj: mat4x4f,
   inv_view_proj: mat4x4f,
-  light_origin_cell_area: vec4f,
-  light_u_span: vec4f,
-  light_v_span: vec4f,
-  light_dir_max_t: vec4f,
-  sun_irr_pre_exp: vec4f,
+  cam_pre_exp: vec4f,
   dims_half: vec4u,
-  grid_pad: vec4u,
+  grid_counts: vec4u,
+  emitters: array<CausticEmitterGpu, ${REFRACTIVE_CAUSTICS_MAX_EMITTERS}>,
 }
+`;
+
+export function refractiveCausticsSplatWgsl(): string {
+  return /* wgsl */ `
+${giCwbvh8RefractTraceCore8InlineWgsl(32, 1, 5, false)}
+${CAUSTICS_PARAMS_STRUCT_WGSL}
 
 @group(0) @binding(0) var<uniform> params: RefractiveCausticsParams;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var<storage, read_write> caustic_accum: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> caustic_tile_words: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> caustic_indirect: array<atomic<u32>>;
+@group(0) @binding(5) var caustic_active_tiles: texture_storage_2d<r32uint, write>;
+
+fn caustics_mark_screen_tile(tx: i32, ty: i32, tiles_w: i32, tiles_h: i32) {
+  if (tx < 0 || ty < 0 || tx >= tiles_w || ty >= tiles_h) {
+    return;
+  }
+  let tile_idx = u32(ty * tiles_w + tx);
+  let word_idx = tile_idx >> 5u;
+  let bit = 1u << (tile_idx & 31u);
+  let prev = atomicOr(&caustic_tile_words[word_idx], bit);
+  if ((prev & bit) == 0u) {
+    let slot = atomicAdd(&caustic_indirect[0], 1u);
+    if (slot < 65536u) {
+      textureStore(
+        caustic_active_tiles,
+        vec2i(i32(slot & 255u), i32(slot >> 8u)),
+        vec4u((u32(ty) << 16u) | u32(tx), 0u, 0u, 0u)
+      );
+    }
+  }
+}
 
 fn caustics_fresnel(cos_i_in: f32, eta_i: f32, eta_t: f32) -> f32 {
   let ci = clamp(abs(cos_i_in), 0.0, 1.0);
@@ -145,145 +280,666 @@ fn caustics_fresnel(cos_i_in: f32, eta_i: f32, eta_t: f32) -> f32 {
   return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
 }
 
-@compute @workgroup_size(8, 8)
+fn caustics_wavelength_ior(ior_d: f32, dispersion: f32, channel: u32) -> f32 {
+  if (dispersion <= 1.0e-3 || ior_d <= 1.001) {
+    return ior_d;
+  }
+  let delta_fc = (ior_d - 1.0) * (dispersion * 0.05);
+  if (channel == 0u) {
+    return max(1.001, ior_d - 0.305 * delta_fc);
+  }
+  if (channel == 2u) {
+    return max(1.001, ior_d + 0.695 * delta_fc);
+  }
+  return ior_d;
+}
+
+fn caustics_ray_hits_box(
+  orig: vec3f,
+  dir: vec3f,
+  bmin: vec3f,
+  bmax: vec3f,
+  tmax: f32,
+  out_tn: ptr<function, f32>,
+  out_tf: ptr<function, f32>
+) -> bool {
+  let safe_d = select(dir, select(vec3f(1.0e-18), vec3f(-1.0e-18), dir < vec3f(0.0)), abs(dir) < vec3f(1.0e-18));
+  let inv_d = vec3f(1.0) / safe_d;
+  let t0 = (bmin - orig) * inv_d;
+  let t1 = (bmax - orig) * inv_d;
+  let lo = min(t0, t1);
+  let hi = max(t0, t1);
+  let tn = max(0.0, max(lo.x, max(lo.y, lo.z)));
+  let tf = min(tmax, min(hi.x, min(hi.y, hi.z)));
+  *out_tn = tn;
+  *out_tf = tf;
+  return tn <= tf;
+}
+
+fn caustics_eval_photon_flux(ix: u32, iy: u32, ez: u32, grid_dim: u32, out_orig: ptr<function, vec3f>, out_dir: ptr<function, vec3f>) -> vec3f {
+  let u_norm = (f32(ix) + 0.5) / f32(grid_dim) - 0.5;
+  let v_norm = (f32(iy) + 0.5) / f32(grid_dim) - 0.5;
+  let oa = params.emitters[ez].origin_area;
+  let us = params.emitters[ez].u_span;
+  let vs = params.emitters[ez].v_span;
+  let dm = params.emitters[ez].dir_max_t;
+  let im = params.emitters[ez].irr_mode;
+  // Deterministic 4x4 spatial stratification across the finite physical emitter disk (zero temporal flicker):
+  let cell_idx = (ix & 3u) + ((iy & 3u) * 4u);
+  let perm = (cell_idx * 7u + ((ix >> 2u) * 5u) + ((iy >> 2u) * 11u)) & 15u;
+  let sx = (f32(perm & 3u) + 0.5) * 0.25;
+  let sy = (f32(perm >> 2u) + 0.5) * 0.25;
+  let disk_r = sqrt(sx);
+  let disk_ang = sy * 6.28318530718;
+  let disk_vec = us.xyz * cos(disk_ang) + vs.xyz * sin(disk_ang);
+  if (im.w <= 0.5) {
+    let base_orig = oa.xyz + us.xyz * (u_norm * us.w) + vs.xyz * (v_norm * vs.w);
+    // Exact 0.533 deg physical solar disk stratification (half-angle = 0.00465 rad) smooths faceted TIR ripples.
+    let sun_d = normalize(dm.xyz + disk_vec * (disk_r * 0.00465));
+    *out_orig = base_orig;
+    *out_dir = sun_d;
+    return im.rgb * oa.w;
+  }
+  let cm = params.emitters[ez].cone_uv_mid;
+  let sa = params.emitters[ez].spot_axis;
+  let tan_u = cm.x + u_norm * us.w;
+  let tan_v = cm.y + v_norm * vs.w;
+  let base_ray = dm.xyz + us.xyz * tan_u + vs.xyz * tan_v;
+  let d = normalize(base_ray);
+  *out_orig = oa.xyz;
+  *out_dir = d;
+  let sec2 = 1.0 + tan_u * tan_u + tan_v * tan_v;
+  let d_omega = oa.w / (sec2 * sqrt(sec2));
+  var spot_w = 1.0;
+  if (sa.w > 0.5) {
+    let cd = dot(d, normalize(sa.xyz));
+    let t_cone = clamp((cd - cm.z) * cm.w, 0.0, 1.0);
+    spot_w = t_cone * t_cone * (3.0 - 2.0 * t_cone);
+  }
+  if (spot_w <= 1.0e-4) {
+    return vec3f(0.0);
+  }
+  return im.rgb * (spot_w * d_omega);
+}
+
+fn caustics_oct_pack(n_in: vec3f) -> u32 {
+  let n = normalize(n_in);
+  let l1 = abs(n.x) + abs(n.y) + abs(n.z);
+  var p = n.xy / max(l1, 1.0e-8);
+  if (n.z < 0.0) {
+    p = (vec2f(1.0) - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+  }
+  return pack2x16snorm(clamp(p, vec2f(-1.0), vec2f(1.0)));
+}
+
+fn caustics_oct_unpack(w: u32) -> vec3f {
+  let e = unpack2x16snorm(w);
+  var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  return normalize(n);
+}
+
+var<workgroup> wg_recv_pos: array<vec4f, 32>;
+
+@compute @workgroup_size(8, 4, 1)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let grid_dim = params.grid_pad.x;
-  if (id.x >= grid_dim || id.y >= grid_dim) {
-    return;
-  }
-  let u = (f32(id.x) + 0.5) / f32(grid_dim) - 0.5;
-  let v = (f32(id.y) + 0.5) / f32(grid_dim) - 0.5;
-  let ray_dir = normalize(params.light_dir_max_t.xyz);
-  let ray_orig =
-    params.light_origin_cell_area.xyz +
-    params.light_u_span.xyz * (u * params.light_u_span.w) +
-    params.light_v_span.xyz * (v * params.light_v_span.w);
+  let grid_dim = params.grid_counts.x;
+  let emitter_count = min(params.grid_counts.y, ${REFRACTIVE_CAUSTICS_MAX_EMITTERS}u);
+  let ez = id.z;
+  var alive = id.x < grid_dim && id.y < grid_dim && ez < emitter_count;
 
-  // 1. Trace photon from sun grid into ANY refractive triangle mesh (mask=4 = transparent, requireRefractive=true).
-  let enter = rfr_trace_closest_hit(ray_orig, ray_dir, 0.01, params.light_dir_max_t.w, 4u, 0xffffffffu, true, lid);
-  if (!enter.hit) {
-    return;
-  }
-  let mat_slot = enter.matSlot;
-  var sigma_a = vec3f(0.0);
-  var ior = 1.5;
-  var transmission = 1.0;
-  if (mat_slot < arrayLength(&shi_optics)) {
-    let opt = shi_optics[mat_slot];
-    sigma_a = max(opt.sigmaAIor.rgb, vec3f(0.0));
-    ior = max(opt.sigmaAIor.w, 1.0);
-    transmission = clamp(bitcast<f32>(opt.optMeta.w), 0.0, 1.0);
-  }
-  if (transmission <= 0.01) {
-    return;
-  }
+  var cur_orig = vec3f(0.0);
+  var cur_dir = vec3f(0.0, -1.0, 0.0);
+  var phase1_tmin = 0.004;
+  var phase1_tmax = 1.0;
+  var has_target_box = false;
+  var is_punctual_em = false;
+  var is_single_convex = false;
+  var need_upstream_vis = false;
+  var state_bits = 1u << 22u;
+  var deferred_n_packed = vec2u(0u, 0u);
+  var packed_th = vec2u(pack2x16float(vec2f(1.0, 1.0)), pack2x16float(vec2f(1.0, 0.0)));
+  var rem_or_dslab = 1.0;
+  var ior_f1 = vec2f(1.5, 0.04);
 
-  let p_enter = ray_orig + ray_dir * enter.hitT;
-  let n_enter = select(enter.worldNormal, -enter.worldNormal, dot(enter.worldNormal, ray_dir) > 0.0);
-  let cos_i1 = clamp(-dot(ray_dir, n_enter), 0.0, 1.0);
-  let f1 = caustics_fresnel(cos_i1, 1.0, ior);
-  var cur_d = refract(ray_dir, n_enter, 1.0 / ior);
-  if (dot(cur_d, cur_d) < 1.0e-8) {
-    return;
-  }
-  cur_d = normalize(cur_d);
-  var cur_o = p_enter - n_enter * 0.003;
+  var recv_pos = vec3f(0.0);
+  var recv_normal_oct = 0u;
+  var found_receiver = false;
 
-  // 2. Internal dual-interface exit & TIR bounces inside the exact same triangle mesh!
-  var p_exit = p_enter;
-  var exit_dir = cur_d;
-  var d_slab = 0.0;
-  var f2 = 0.0;
-  var exited = false;
-  for (var b = 0u; b < 3u; b++) {
-    let ex = rfr_trace_closest_hit(cur_o, cur_d, 0.004, 16.0, 7u, enter.ordinal, false, lid);
-    if (!ex.hit) {
-      break;
+  if (alive) {
+    phase1_tmax = params.emitters[ez].dir_max_t.w;
+    has_target_box = params.emitters[ez].box_min.w > 0.5;
+    let init_flux = caustics_eval_photon_flux(id.x, id.y, ez, grid_dim, &cur_orig, &cur_dir);
+    if (max(init_flux.r, max(init_flux.g, init_flux.b)) <= 1.0e-7) {
+      alive = false;
+    } else if (has_target_box) {
+      let bmin = params.emitters[ez].box_min;
+      let max_t0 = params.emitters[ez].dir_max_t.w;
+      var box_tn = 0.0;
+      var box_tf = max_t0;
+      if (!caustics_ray_hits_box(cur_orig, cur_dir, bmin.xyz, params.emitters[ez].box_max.xyz, max_t0, &box_tn, &box_tf)) {
+        alive = false;
+      } else {
+        phase1_tmin = max(0.004, box_tn - 0.02);
+        phase1_tmax = min(max_t0, box_tf + 0.02);
+      }
     }
-    d_slab += ex.hitT;
-    p_exit = cur_o + cur_d * ex.hitT;
-    let n_in = select(ex.worldNormal, -ex.worldNormal, dot(ex.worldNormal, cur_d) > 0.0);
-    let cos_i2 = clamp(-dot(cur_d, n_in), 0.0, 1.0);
-    let sin2_t2 = ior * ior * max(0.0, 1.0 - cos_i2 * cos_i2);
-    if (sin2_t2 >= 1.0) {
-      cur_d = normalize(reflect(cur_d, n_in));
-      cur_o = p_exit + n_in * 0.003;
+    if (alive) {
+      is_punctual_em = params.emitters[ez].irr_mode.w > 0.5;
+      let box_flags = u32(round(max(params.emitters[ez].box_max.w, 0.0)));
+      is_single_convex = (box_flags & 1u) != 0u;
+      let upstream_clear = (box_flags & 2u) != 0u;
+      // Always test upstream glass/opaque occlusion when multiple casters exist so downstream casters
+      // never double-count photons already refracted through an upstream glass body.
+      need_upstream_vis = (!upstream_clear || emitter_count > 1u) && ((is_punctual_em && has_target_box && phase1_tmin > 0.04) || (!is_punctual_em && params.emitters[ez].dir_max_t.w < 24.0));
+      state_bits = (1u << 22u) | select(1u << 29u, 0u, need_upstream_vis);
+      rem_or_dslab = params.emitters[ez].dir_max_t.w;
+    }
+  }
+
+  // Zero-spill packed traversal state (<= 12 outer VGPRs live across rfr_trace_compact):
+  // state_bits:
+  //   0..11  : cur_ordinal (12b)
+  //   12..21 : cur_mat_slot (10b)
+  //   22..23 : phase (0 = upstream blocker anyHit, 1 = approach target glass [mask 4], 2 = medium exit/TIR, 3 = air to receiver)
+  //   24..25 : slab_idx (0..2)
+  //   26..27 : bounce_idx (0..3)
+  //   28     : pre_thin_passed
+  //   29     : upstream_checked
+  //   30     : use_spectral_split
+  //   31     : traversed_solid_slab
+  if (alive) {
+  for (var step_iter = 0u; step_iter < 9u; step_iter++) {
+    let phase = (state_bits >> 22u) & 3u;
+    var q_o = cur_orig;
+    var q_d = cur_dir;
+    var q_tmin = 0.004;
+    var q_tmax = rem_or_dslab;
+    var q_mask = 7u;
+    var q_filter = 0xffffffffu;
+    var q_any = false;
+    var q_shadow = false;
+
+    if (phase == 0u) {
+      let def_ng = caustics_oct_unpack(deferred_n_packed.y);
+      q_o = cur_orig + def_ng * 0.006;
+      if (is_punctual_em) {
+        let to_em = params.emitters[ez].origin_area.xyz - q_o;
+        let d_em = length(to_em);
+        q_d = to_em / max(d_em, 1.0e-4);
+        q_tmin = 0.015;
+        q_tmax = max(0.02, d_em - 0.03);
+      } else {
+        q_d = -cur_dir;
+        q_tmin = 0.015;
+        q_tmax = 12.0;
+      }
+      // Include both opaque blockers and upstream glass casters (excluding self) so nested casters
+      // partition light paths cleanly with zero double-counting.
+      q_mask = 7u;
+      q_filter = 0x80000000u | (state_bits & 0xfffu);
+      q_any = true;
+      q_shadow = true;
+    } else if (phase == 1u) {
+      q_tmin = select(0.004, phase1_tmin, (state_bits & (1u << 28u)) == 0u);
+      q_tmax = min(rem_or_dslab, phase1_tmax);
+      q_mask = select(7u, 4u, has_target_box || need_upstream_vis);
+    } else if (phase == 2u) {
+      q_tmin = 0.0025;
+      q_tmax = 2.5;
+      q_mask = 4u;
+      q_filter = state_bits & 0xfffu;
+    } else if (phase == 3u) {
+      let exited_flat_base = rem_or_dslab < 0.0;
+      let allow_self_reentry = !is_single_convex && !exited_flat_base;
+      let can_hit_other_glass = (((state_bits >> 24u) & 3u) + 1u) < 3u;
+      // cur_orig is already offset 0.8 mm along outward normal; keep q_tmin = 0.0004 (0.4 mm) so
+      // non-convex casters (e.g. goblet foot 1.5 mm above floor) never punch through resting receivers.
+      q_tmin = select(0.0002, 0.0004, allow_self_reentry);
+      q_tmax = 6.5;
+      // Always test downstream refractive glass bodies (mask 4) even when the current caster is convex
+      // (e.g., outer convex cylinder -> inner cobalt sphere), excluding only self for convex casters.
+      q_mask = select(3u, 7u, can_hit_other_glass);
+      q_filter = select(0x80000000u | (state_bits & 0xfffu), 0xffffffffu, allow_self_reentry);
+    }
+
+    let compact_hit = rfr_trace_compact(q_o, q_d, q_tmin, q_tmax, q_mask, q_filter, false, q_any, q_shadow, lid);
+
+    if (phase == 0u) {
+      if (compact_hit.y < 0xfffffffeu) {
+        alive = false;
+        break;
+      }
+      let def_n = caustics_oct_unpack(deferred_n_packed.x);
+      let def_ng2 = caustics_oct_unpack(deferred_n_packed.y);
+      let refr_after_sun = refract(cur_dir, def_n, 1.0 / ior_f1.x);
+      if (dot(refr_after_sun, refr_after_sun) < 1.0e-8) {
+        alive = false;
+        break;
+      }
+      cur_dir = normalize(refr_after_sun);
+      cur_orig = cur_orig - def_ng2 * 0.0025;
+      rem_or_dslab = 0.0;
+      state_bits = (state_bits & ~(3u << 22u)) | (2u << 22u) | (1u << 29u) | (1u << 31u);
       continue;
     }
-    f2 = caustics_fresnel(cos_i2, ior, 1.0);
-    exit_dir = normalize(refract(cur_d, n_in, ior));
-    exited = true;
-    break;
+
+    if (compact_hit.y >= 0xfffffffeu) {
+      alive = false;
+      break;
+    }
+    let hit = rfr_decode_compact_hit(compact_hit, q_d);
+
+    if (phase == 2u) {
+      rem_or_dslab += hit.hitT;
+      let p_exit = cur_orig + cur_dir * hit.hitT;
+      let n_in = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, cur_dir) > 0.0);
+      let n_in_g = select(hit.worldGeomNormal, -hit.worldGeomNormal, dot(hit.worldGeomNormal, cur_dir) > 0.0);
+      let cos_i2 = clamp(-dot(cur_dir, n_in), 0.0, 1.0);
+      let sin2_t2 = ior_f1.x * ior_f1.x * max(0.0, 1.0 - cos_i2 * cos_i2);
+      let b_idx = (state_bits >> 26u) & 3u;
+      let mat_s = (state_bits >> 12u) & 0x3ffu;
+      var cur_sigma = vec3f(0.0);
+      var cur_albedo = vec3f(1.0);
+      var cur_tr = 1.0;
+      var cur_coh = 1.0;
+      if (mat_s < shi_optics_count()) {
+        let opt = shi_load_optics(mat_s);
+        cur_sigma = max(opt.sigmaAIor.rgb, vec3f(0.0));
+        cur_tr = clamp(bitcast<f32>(opt.optMeta.w), 0.0, 1.0);
+        cur_albedo = unpack4x8unorm(opt.surfaceMeta.x).rgb;
+        let r_sq = unpack4x8unorm(opt.surfaceMeta.z).w;
+        cur_coh = 1.0 - smoothstep(0.05, 0.22, clamp(r_sq * r_sq, 0.0, 1.0));
+      }
+      if (sin2_t2 >= 1.0) {
+        if (b_idx + 1u >= 3u) {
+          alive = false;
+          break;
+        }
+        // Principled BSDF dielectric internal TIR reflection is uncolored (1.0); cur_albedo is applied once at slab exit.
+        cur_dir = normalize(reflect(cur_dir, n_in));
+        cur_orig = p_exit + n_in_g * 0.0025;
+        state_bits = (state_bits & ~(3u << 26u)) | ((b_idx + 1u) << 26u);
+        continue;
+      }
+      let f2 = caustics_fresnel(cos_i2, ior_f1.x, 1.0);
+      let exit_dir = normalize(refract(cur_dir, n_in, ior_f1.x));
+      let beer_t = exp(-cur_sigma * max(rem_or_dslab, 0.0));
+      let th_prev = vec3f(unpack2x16float(packed_th.x), unpack2x16float(packed_th.y).x);
+      // 2-interface transmission weight cur_tr^2 matches Principled BSDF (entry cur_tr * exit cur_tr; 1^2 = 1 for pure glass).
+      let th_next = th_prev * cur_albedo * beer_t * ((1.0 - ior_f1.y) * (1.0 - f2) * cur_tr * cur_tr * cur_coh);
+      packed_th = vec2u(pack2x16float(th_next.rg), pack2x16float(vec2f(th_next.b, 0.0)));
+      let exit_flat_base = n_in_g.y > 0.92 && cur_dir.y < -0.05;
+      cur_orig = p_exit - n_in_g * select(0.0008, 0.0002, exit_flat_base);
+      rem_or_dslab = select(1.0, -1.0, exit_flat_base);
+      cur_dir = exit_dir;
+      state_bits = (state_bits & ~(3u << 22u)) | (3u << 22u);
+      continue;
+    }
+
+    // phase == 1u (approach target caster) or phase == 3u (air after slab exit)
+    var cand_tr = 0.0;
+    var cand_thick = 0.05;
+    var cand_ior = 1.5;
+    var cand_disp = 0.0;
+    var cand_albedo = vec3f(1.0);
+    var cand_rough = 0.04;
+    if (hit.matSlot < shi_optics_count()) {
+      let copt = shi_load_optics(hit.matSlot);
+      cand_ior = max(copt.sigmaAIor.w, 1.0);
+      cand_thick = max(bitcast<f32>(copt.optMeta.x), 0.0);
+      cand_disp = select(0.0, clamp(bitcast<f32>(copt.optMeta.z), 0.0, 2.0), copt.optMeta.y == 0u);
+      cand_tr = clamp(bitcast<f32>(copt.optMeta.w), 0.0, 1.0);
+      cand_albedo = unpack4x8unorm(copt.surfaceMeta.x).rgb;
+      let r_sq = unpack4x8unorm(copt.surfaceMeta.z).w;
+      cand_rough = clamp(r_sq * r_sq, 0.0, 1.0);
+    }
+
+    if (phase == 1u) {
+      if (cand_tr <= 0.01) {
+        alive = false;
+        break;
+      }
+      let p_cand = cur_orig + cur_dir * hit.hitT;
+      let bmin = params.emitters[ez].box_min;
+      let in_target = bmin.w <= 0.5 || (all(p_cand >= bmin.xyz) && all(p_cand <= params.emitters[ez].box_max.xyz));
+      if (!in_target) {
+        if (cand_thick <= 1.0e-5 && (state_bits & (1u << 28u)) == 0u) {
+          let n_sh = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, cur_dir) > 0.0);
+          let ng_sh = select(hit.worldGeomNormal, -hit.worldGeomNormal, dot(hit.worldGeomNormal, cur_dir) > 0.0);
+          let f_sh = caustics_fresnel(clamp(-dot(cur_dir, n_sh), 0.0, 1.0), 1.0, cand_ior);
+          let t_sh = (1.0 - f_sh) / max(1.0 + f_sh, 1.0e-5);
+          let th_prev = vec3f(unpack2x16float(packed_th.x), unpack2x16float(packed_th.y).x);
+          let th_next = th_prev * cand_albedo * (cand_tr * t_sh);
+          packed_th = vec2u(pack2x16float(th_next.rg), pack2x16float(vec2f(th_next.b, 0.0)));
+          cur_orig = p_cand - ng_sh * 0.004;
+          rem_or_dslab = max(0.05, rem_or_dslab - hit.hitT);
+          state_bits |= (1u << 28u);
+          continue;
+        }
+        alive = false;
+        break;
+      }
+    } else if (cand_tr <= 0.01) {
+      // phase == 3u hit opaque receiver!
+      recv_pos = cur_orig + cur_dir * hit.hitT;
+      let rn = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, cur_dir) > 0.0);
+      let l1 = abs(rn.x) + abs(rn.y) + abs(rn.z);
+      var oct = rn.xy / max(l1, 1.0e-8);
+      if (rn.z < 0.0) {
+        oct = (vec2f(1.0) - abs(oct.yx)) * select(vec2f(-1.0), vec2f(1.0), oct >= vec2f(0.0));
+      }
+      recv_normal_oct = pack2x16snorm(clamp(oct, vec2f(-1.0), vec2f(1.0)));
+      found_receiver = true;
+      break;
+    }
+
+    // Enter refractive slab (from phase == 1u first hit or phase == 3u nested hit)
+    var slab_idx = (state_bits >> 24u) & 3u;
+    if (phase == 3u) {
+      if (slab_idx + 1u >= 3u) {
+        alive = false;
+        break;
+      }
+      slab_idx++;
+    }
+    let coherent_w = 1.0 - smoothstep(0.05, 0.22, cand_rough);
+    if (coherent_w <= 1.0e-3) {
+      alive = false;
+      break;
+    }
+    let wl_channel = (id.x + id.y * 2u) % 3u;
+    var th_cur = vec3f(unpack2x16float(packed_th.x), unpack2x16float(packed_th.y).x);
+    var use_spec = (state_bits & (1u << 30u)) != 0u;
+    if (slab_idx == 0u && !use_spec && cand_disp > 1.0e-3) {
+      use_spec = true;
+      th_cur *= select(
+        vec3f(0.0, 0.0, 3.0),
+        select(vec3f(3.0, 0.0, 0.0), vec3f(0.0, 3.0, 0.0), wl_channel == 1u),
+        wl_channel == 0u
+      );
+    }
+    let p_enter = cur_orig + cur_dir * hit.hitT;
+    let n_enter = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, cur_dir) > 0.0);
+    let ng_enter = select(hit.worldGeomNormal, -hit.worldGeomNormal, dot(hit.worldGeomNormal, cur_dir) > 0.0);
+    let eff_ior = select(cand_ior, caustics_wavelength_ior(cand_ior, cand_disp, wl_channel), use_spec);
+    let f1 = caustics_fresnel(clamp(-dot(cur_dir, n_enter), 0.0, 1.0), 1.0, eff_ior);
+    if (cand_thick <= 1.0e-5) {
+      let t_sheet = (1.0 - f1) / max(1.0 + f1, 1.0e-5);
+      th_cur *= cand_albedo * (cand_tr * t_sheet);
+      packed_th = vec2u(pack2x16float(th_cur.rg), pack2x16float(vec2f(th_cur.b, 0.0)));
+      cur_orig = p_enter - ng_enter * 0.004;
+      state_bits =
+        (state_bits & ~((3u << 22u) | (3u << 24u))) |
+        (3u << 22u) |
+        (slab_idx << 24u) |
+        select(0u, 1u << 30u, use_spec);
+      continue;
+    }
+    packed_th = vec2u(pack2x16float(th_cur.rg), pack2x16float(vec2f(th_cur.b, 0.0)));
+    ior_f1 = vec2f(eff_ior, f1);
+    if ((state_bits & (1u << 29u)) == 0u) {
+      cur_orig = p_enter;
+      deferred_n_packed = vec2u(caustics_oct_pack(n_enter), caustics_oct_pack(ng_enter));
+      state_bits =
+        (hit.ordinal & 0xfffu) |
+        ((hit.matSlot & 0x3ffu) << 12u) |
+        (0u << 22u) |
+        (slab_idx << 24u) |
+        (state_bits & (1u << 28u)) |
+        select(0u, 1u << 30u, use_spec);
+      continue;
+    }
+    let refr_in = refract(cur_dir, n_enter, 1.0 / eff_ior);
+    if (dot(refr_in, refr_in) < 1.0e-8) {
+      alive = false;
+      break;
+    }
+    cur_dir = normalize(refr_in);
+    cur_orig = p_enter - ng_enter * 0.0025;
+    rem_or_dslab = 0.0;
+    state_bits =
+      (hit.ordinal & 0xfffu) |
+      ((hit.matSlot & 0x3ffu) << 12u) |
+      (2u << 22u) |
+      (slab_idx << 24u) |
+      (state_bits & (1u << 28u)) |
+      (1u << 29u) |
+      select(0u, 1u << 30u, use_spec) |
+      (1u << 31u);
   }
-  if (!exited) {
+  }
+
+  let traversed_solid_slab = (state_bits & (1u << 31u)) != 0u;
+  let valid_hit = alive && found_receiver && traversed_solid_slab;
+  wg_recv_pos[lid] = select(vec4f(0.0), vec4f(recv_pos, 1.0), valid_hit);
+  workgroupBarrier();
+
+  if (!valid_hit) {
     return;
   }
 
-  // 3. Trace refracted exit ray to receiving opaque scene surface (mask = 3 = opaque | alpha)!
-  let recv = rfr_trace_closest_hit(p_exit + exit_dir * 0.004, exit_dir, 0.004, 48.0, 3u, 0xffffffffu, false, lid);
-  if (!recv.hit) {
-    return;
+  // Workgroup-local Jacobian photon beam footprint area (512 B LDS):
+  // Focused caustics keep sharp 2x2 bilinear energy conservation; strongly diverged rays use their true
+  // physical beam area + 3x3 smoothing so stray photons never produce isolated glowing dots or moire rings.
+  let lx = local_id.x;
+  let ly = local_id.y;
+  var du_len = -1.0;
+  var dv_len = -1.0;
+  var du_vec = vec3f(0.0);
+  var dv_vec = vec3f(0.0);
+  if (lx + 1u < 8u) {
+    let nb = wg_recv_pos[ly * 8u + (lx + 1u)];
+    if (nb.w > 0.5) {
+      let d = nb.xyz - recv_pos;
+      let l = length(d);
+      if (du_len < 0.0 || l < du_len) { du_len = l; du_vec = d; }
+    }
   }
-  let p_recv = p_exit + exit_dir * (0.004 + recv.hitT);
-  let n_recv = select(recv.worldNormal, -recv.worldNormal, dot(recv.worldNormal, exit_dir) > 0.0);
-  let cos_recv = clamp(-dot(exit_dir, n_recv), 0.0, 1.0);
+  if (lx > 0u) {
+    let nb = wg_recv_pos[ly * 8u + (lx - 1u)];
+    if (nb.w > 0.5) {
+      let d = recv_pos - nb.xyz;
+      let l = length(d);
+      if (du_len < 0.0 || l < du_len) { du_len = l; du_vec = d; }
+    }
+  }
+  if (ly + 1u < 4u) {
+    let nb = wg_recv_pos[(ly + 1u) * 8u + lx];
+    if (nb.w > 0.5) {
+      let d = nb.xyz - recv_pos;
+      let l = length(d);
+      if (dv_len < 0.0 || l < dv_len) { dv_len = l; dv_vec = d; }
+    }
+  }
+  if (ly > 0u) {
+    let nb = wg_recv_pos[(ly - 1u) * 8u + lx];
+    if (nb.w > 0.5) {
+      let d = recv_pos - nb.xyz;
+      let l = length(d);
+      if (dv_len < 0.0 || l < dv_len) { dv_len = l; dv_vec = d; }
+    }
+  }
+  var beam_area = 0.0;
+  if (du_len >= 0.0 && dv_len >= 0.0) {
+    beam_area = length(cross(du_vec, dv_vec));
+  } else if (du_len >= 0.0) {
+    beam_area = du_len * du_len;
+  } else if (dv_len >= 0.0) {
+    beam_area = dv_len * dv_len;
+  } else {
+    // Completely isolated stray photon with no valid workgroup neighbor: conservative wide footprint.
+    beam_area = 0.04;
+  }
+  let e_oct = unpack2x16snorm(recv_normal_oct);
+  var rv = vec3f(e_oct.x, e_oct.y, 1.0 - abs(e_oct.x) - abs(e_oct.y));
+  if (rv.z < 0.0) {
+    let fld = (1.0 - abs(rv.yx)) * select(vec2f(-1.0), vec2f(1.0), rv.xy >= vec2f(0.0));
+    rv = vec3f(fld.x, fld.y, rv.z);
+  }
+  let recv_normal = normalize(rv);
+  let cos_recv = clamp(-dot(cur_dir, recv_normal), 0.0, 1.0);
   if (cos_recv <= 1.0e-4) {
     return;
   }
 
-  // 4. Project receiver hit to screen space & depth-test against visible opaque scene_depth.
-  let clip = params.view_proj * vec4f(p_recv, 1.0);
+  var dummy_o = vec3f(0.0);
+  var dummy_d = vec3f(0.0);
+  var photon_flux = caustics_eval_photon_flux(id.x, id.y, ez, grid_dim, &dummy_o, &dummy_d);
+  let is_punctual = params.emitters[ez].irr_mode.w > 0.5;
+  if (is_punctual) {
+    let dist_from_light = length(recv_pos - params.emitters[ez].origin_area.xyz);
+    let range = max(params.emitters[ez].dir_max_t.w, 0.1);
+    let ratio2 = (dist_from_light / range) * (dist_from_light / range);
+    let win = max(0.0, 1.0 - ratio2 * ratio2);
+    photon_flux *= win * win;
+    if (win <= 1.0e-4) {
+      return;
+    }
+  }
+  let throughput = vec3f(unpack2x16float(packed_th.x), unpack2x16float(packed_th.y).x);
+  let min_patch_area = select(params.emitters[ez].origin_area.w * 0.20, 1.0e-5, is_punctual);
+
+  let clip = params.view_proj * vec4f(recv_pos, 1.0);
   if (clip.w <= 1.0e-4) {
     return;
   }
   let ndc = clip.xy / clip.w;
-  let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) {
+  let sample_uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  if (any(sample_uv < vec2f(0.0)) || any(sample_uv >= vec2f(1.0))) {
     return;
   }
-  let full_px = clamp(vec2i(uv * vec2f(params.dims_half.xy)), vec2i(0), vec2i(params.dims_half.xy) - vec2i(1));
+  let full_px = clamp(vec2i(sample_uv * vec2f(params.dims_half.xy)), vec2i(0), vec2i(params.dims_half.xy) - vec2i(1));
   let screen_rz = textureLoad(scene_depth, full_px, 0);
   let hit_rz = clip.z / clip.w;
-  // Tight Reverse-Z depth check prevents occluded caustics behind foreground walls from leaking.
-  if (!(screen_rz > 0.0 && screen_rz <= 1.0) || abs(hit_rz - screen_rz) > max(screen_rz * 0.08, 0.002)) {
+  if (!(screen_rz > 0.0 && screen_rz <= 1.0) || abs(hit_rz - screen_rz) > max(screen_rz * 0.015, 2.5e-5)) {
     return;
   }
 
-  // Compute receiver half-pixel footprint area in world m^2 from screen Jacobian for conserved irradiance!
   let half_dims = params.dims_half.zw;
-  let cell_area = params.light_origin_cell_area.w;
   let px_u_world = params.inv_view_proj * vec4f(ndc + vec2f(4.0 / f32(params.dims_half.x), 0.0), hit_rz, 1.0);
   let px_v_world = params.inv_view_proj * vec4f(ndc + vec2f(0.0, 4.0 / f32(params.dims_half.y)), hit_rz, 1.0);
-  let dp_u = px_u_world.xyz / max(px_u_world.w, 1.0e-6) - p_recv;
-  let dp_v = px_v_world.xyz / max(px_v_world.w, 1.0e-6) - p_recv;
-  let half_px_area = max(length(cross(dp_u, dp_v)), cell_area * 0.25);
+  let dp_u = px_u_world.xyz / max(px_u_world.w, 1.0e-6) - recv_pos;
+  let dp_v = px_v_world.xyz / max(px_v_world.w, 1.0e-6) - recv_pos;
+  let perp_cam_area = length(cross(dp_u, dp_v));
+  let view_dir_to_cam = normalize(params.cam_pre_exp.xyz - recv_pos);
+  let ndotv_cam = dot(recv_normal, view_dir_to_cam); if (ndotv_cam <= 1.0e-3) { return; } let cos_cam = max(ndotv_cam, 0.16);
+  let surface_patch_area = max(perp_cam_area / cos_cam, min_patch_area);
+  // Smoothly transition from razor-sharp 2x2 bilinear splat (focused solar caustics) to 3x3 or 5x5
+  // energy-conserving footprint (finite-radius punctual lights or strongly diverged rays) so regular
+  // photon lattices never create period-8 banding on close receivers while strictly conserving flux Phi.
+  let diverge_ratio = beam_area / max(surface_patch_area, 1.0e-6);
+  let use_5x5_splat = is_punctual;
+  let use_wide_splat = is_punctual || diverge_ratio > 2.2;
+  // Enforce true physical Jacobian beam footprint when a strongly diverged grazing photon spans more than
+  // the splat kernel support (7.5 half-res cells for 3x3, 18.0 for 5x5) so isolated rays never spike dots
+  // while focused caustics keep 100% strict flux conservation (sum(w) = 1.0).
+  let cap_mult = select(7.5, 18.0, is_punctual);
+  let cap_area = beam_area * (1.0 / cap_mult);
+  let eff_denom_area = select(surface_patch_area, max(surface_patch_area, cap_area), diverge_ratio > cap_mult);
+  let deposit_irr = (photon_flux * throughput) / eff_denom_area;
+  if (max(deposit_irr.r, max(deposit_irr.g, deposit_irr.b)) <= 1.0e-5) {
+    return;
+  }
 
-  let beer_t = exp(-sigma_a * max(d_slab, 0.0));
-  let t12 = (1.0 - f1) * (1.0 - f2) * transmission;
-  // Energy-conserving irradiance deposited into the half-res texel (distributed across 2x2 bilinear footprint).
-  let irr = params.sun_irr_pre_exp.rgb * beer_t * (t12 * cos_recv * (cell_area / half_px_area));
-  let hpos = uv * vec2f(half_dims) - vec2f(0.5);
-  let hbase = vec2i(floor(hpos));
-  let hfrac = fract(hpos);
-  for (var oy = 0; oy <= 1; oy++) {
-    for (var ox = 0; ox <= 1; ox++) {
-      let hc = hbase + vec2i(ox, oy);
-      if (hc.x >= 0 && hc.y >= 0 && u32(hc.x) < half_dims.x && u32(hc.y) < half_dims.y) {
-        let bw = select(1.0 - hfrac.x, hfrac.x, ox == 1) * select(1.0 - hfrac.y, hfrac.y, oy == 1);
-        let q = vec3u(clamp(round(irr * (bw * ${REFRACTIVE_CAUSTICS_FP_SCALE})), vec3f(0.0), vec3f(268435455.0)));
-        let base = (u32(hc.y) * half_dims.x + u32(hc.x)) * 3u;
-        if (q.r > 0u) {
-          atomicAdd(&caustic_accum[base], q.r);
+  let half_pos = sample_uv * vec2f(half_dims) - vec2f(0.5);
+  let half_base = vec2i(floor(half_pos));
+  let half_frac = fract(half_pos);
+  var any_deposited = false;
+  if (!use_wide_splat) {
+    for (var oy = 0; oy <= 1; oy++) {
+      for (var ox = 0; ox <= 1; ox++) {
+        let half_coord = half_base + vec2i(ox, oy);
+        if (half_coord.x >= 0 && half_coord.y >= 0 && u32(half_coord.x) < half_dims.x && u32(half_coord.y) < half_dims.y) {
+          let bilinear_w = select(1.0 - half_frac.x, half_frac.x, ox == 1) * select(1.0 - half_frac.y, half_frac.y, oy == 1);
+          if (bilinear_w > 0.04) {
+            let quant = vec3u(clamp(round(deposit_irr * (bilinear_w * ${REFRACTIVE_CAUSTICS_FP_SCALE})), vec3f(0.0), vec3f(268435455.0)));
+            if ((quant.r | quant.g | quant.b) != 0u) {
+              let base_idx = (u32(half_coord.y) * half_dims.x + u32(half_coord.x)) * 3u;
+              if (quant.r > 0u) {
+                atomicAdd(&caustic_accum[base_idx], quant.r);
+              }
+              if (quant.g > 0u) {
+                atomicAdd(&caustic_accum[base_idx + 1u], quant.g);
+              }
+              if (quant.b > 0u) {
+                atomicAdd(&caustic_accum[base_idx + 2u], quant.b);
+              }
+              any_deposited = true;
+            }
+          }
         }
-        if (q.g > 0u) {
-          atomicAdd(&caustic_accum[base + 1u], q.g);
+      }
+    }
+  } else if (use_5x5_splat) {
+    // Normalized 1D Gaussian (sigma = 1.45 half-res px, sum = 1.0) eliminates 4-half-res-px lattice banding.
+    let w5 = array<f32, 5>(0.11533, 0.23538, 0.29858, 0.23538, 0.11533);
+    let center_coord = vec2i(round(half_pos));
+    for (var oy = -2; oy <= 2; oy++) {
+      let wy = w5[u32(oy + 2)];
+      for (var ox = -2; ox <= 2; ox++) {
+        let half_coord = center_coord + vec2i(ox, oy);
+        if (half_coord.x >= 0 && half_coord.y >= 0 && u32(half_coord.x) < half_dims.x && u32(half_coord.y) < half_dims.y) {
+          let kw = wy * w5[u32(ox + 2)];
+          let quant = vec3u(clamp(round(deposit_irr * (kw * ${REFRACTIVE_CAUSTICS_FP_SCALE})), vec3f(0.0), vec3f(268435455.0)));
+          if ((quant.r | quant.g | quant.b) != 0u) {
+            let base_idx = (u32(half_coord.y) * half_dims.x + u32(half_coord.x)) * 3u;
+            if (quant.r > 0u) {
+              atomicAdd(&caustic_accum[base_idx], quant.r);
+            }
+            if (quant.g > 0u) {
+              atomicAdd(&caustic_accum[base_idx + 1u], quant.g);
+            }
+            if (quant.b > 0u) {
+              atomicAdd(&caustic_accum[base_idx + 2u], quant.b);
+            }
+            any_deposited = true;
+          }
         }
-        if (q.b > 0u) {
-          atomicAdd(&caustic_accum[base + 2u], q.b);
+      }
+    }
+  } else {
+    let center_coord = vec2i(round(half_pos));
+    for (var oy = -1; oy <= 1; oy++) {
+      for (var ox = -1; ox <= 1; ox++) {
+        let half_coord = center_coord + vec2i(ox, oy);
+        if (half_coord.x >= 0 && half_coord.y >= 0 && u32(half_coord.x) < half_dims.x && u32(half_coord.y) < half_dims.y) {
+          let kw = select(select(0.0625, 0.125, ox == 0 || oy == 0), 0.25, ox == 0 && oy == 0);
+          let quant = vec3u(clamp(round(deposit_irr * (kw * ${REFRACTIVE_CAUSTICS_FP_SCALE})), vec3f(0.0), vec3f(268435455.0)));
+          if ((quant.r | quant.g | quant.b) != 0u) {
+            let base_idx = (u32(half_coord.y) * half_dims.x + u32(half_coord.x)) * 3u;
+            if (quant.r > 0u) {
+              atomicAdd(&caustic_accum[base_idx], quant.r);
+            }
+            if (quant.g > 0u) {
+              atomicAdd(&caustic_accum[base_idx + 1u], quant.g);
+            }
+            if (quant.b > 0u) {
+              atomicAdd(&caustic_accum[base_idx + 2u], quant.b);
+            }
+            any_deposited = true;
+          }
         }
+      }
+    }
+  }
+  if (any_deposited) {
+    let tiles_w = i32((params.dims_half.x + 7u) >> 3u);
+    let tiles_h = i32((params.dims_half.y + 7u) >> 3u);
+    let pad_t = select(select(2, 3, use_wide_splat), 4, use_5x5_splat);
+    let tx0 = (half_base.x - pad_t) >> 2;
+    let tx1 = (half_base.x + pad_t + 1) >> 2;
+    let ty0 = (half_base.y - pad_t) >> 2;
+    let ty1 = (half_base.y + pad_t + 1) >> 2;
+    for (var ty = ty0; ty <= ty1; ty++) {
+      for (var tx = tx0; tx <= tx1; tx++) {
+        caustics_mark_screen_tile(tx, ty, tiles_w, tiles_h);
       }
     }
   }
@@ -294,76 +950,128 @@ fn main(
 export const REFRACTIVE_CAUSTICS_RESOLVE_WGSL = /* wgsl */ `
 const CAUSTICS_RECIP_PI: f32 = 0.31830988618379067;
 ${OPTICAL_TRANSPORT_WGSL}
-
-struct RefractiveCausticsParams {
-  view_proj: mat4x4f,
-  inv_view_proj: mat4x4f,
-  light_origin_cell_area: vec4f,
-  light_u_span: vec4f,
-  light_v_span: vec4f,
-  light_dir_max_t: vec4f,
-  sun_irr_pre_exp: vec4f,
-  dims_half: vec4u,
-  grid_pad: vec4u,
-}
+${CAUSTICS_PARAMS_STRUCT_WGSL}
 
 @group(0) @binding(0) var<uniform> params: RefractiveCausticsParams;
 @group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
-@group(0) @binding(2) var scene_depth: texture_depth_2d;
-@group(0) @binding(3) var<storage, read> caustic_accum: array<u32>;
-@group(0) @binding(4) var hdr_in: texture_2d<f32>;
-@group(0) @binding(5) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(3) var scene_depth: texture_depth_2d;
+@group(0) @binding(4) var<storage, read> caustic_accum: array<u32>;
+@group(0) @binding(5) var hdr_in: texture_2d<f32>;
+@group(0) @binding(6) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var caustic_active_tiles: texture_2d<u32>;
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn caustics_decode_oct_normal(packed_word: u32) -> vec3f {
+  let e = unpack2x16snorm(packed_word);
+  var v = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (v.z < 0.0) {
+    let folded = (1.0 - abs(v.yx)) * select(vec2f(-1.0), vec2f(1.0), v.xy >= vec2f(0.0));
+    v = vec3f(folded.x, folded.y, v.z);
+  }
+  let len_v = length(v);
+  return select(vec3f(0.0, 1.0, 0.0), v / len_v, len_v > 1.0e-5);
+}
+
+var<workgroup> wg_caustic_lds: array<vec3u, 64>;
+var<workgroup> wg_caustic_nonzero: atomic<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
   let dims = params.dims_half.xy;
+  let half_dims = params.dims_half.zw;
+  let packed_tile = textureLoad(caustic_active_tiles, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;
+  let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
+  let id = vec3u(tile_xy * 8u + local_id.xy, 0u);
+  let half_tile_base = vec2i(tile_xy * 4u) - vec2i(2, 2);
+
+  if (lid == 0u) {
+    atomicStore(&wg_caustic_nonzero, 0u);
+  }
+  workgroupBarrier();
+
+  {
+    let lx = i32(lid & 7u);
+    let ly = i32(lid >> 3u);
+    let th = clamp(half_tile_base + vec2i(lx, ly), vec2i(0), vec2i(half_dims) - vec2i(1));
+    let idx = (u32(th.y) * half_dims.x + u32(th.x)) * 3u;
+    let q = vec3u(caustic_accum[idx], caustic_accum[idx + 1u], caustic_accum[idx + 2u]);
+    wg_caustic_lds[lid] = q;
+    let any_bits = q.x | q.y | q.z;
+    if (any_bits != 0u) {
+      atomicOr(&wg_caustic_nonzero, 1u);
+    }
+  }
+  workgroupBarrier();
+
   if (any(id.xy >= dims)) {
     return;
   }
-  let px = vec2i(id.xy);
-  let base_hdr = textureLoad(hdr_in, px, 0);
-  let rz = textureLoad(scene_depth, px, 0);
-  if (!(rz > 0.0 && rz <= 1.0)) {
-    textureStore(hdr_out, px, base_hdr);
+  let pixel_coord = vec2i(id.xy);
+  let base_hdr = textureLoad(hdr_in, pixel_coord, 0);
+  if (atomicLoad(&wg_caustic_nonzero) == 0u) {
+    textureStore(hdr_out, pixel_coord, base_hdr);
     return;
   }
-  let half_dims = params.dims_half.zw;
-  let hc = vec2i(id.xy >> vec2u(1u));
-  var sum_irr = vec3f(0.0);
-  var sum_w = 0.0;
-  for (var oy = -1; oy <= 1; oy++) {
-    for (var ox = -1; ox <= 1; ox++) {
-      let nc = clamp(hc + vec2i(ox, oy), vec2i(0), vec2i(half_dims) - vec2i(1));
-      let fpx = clamp(nc * 2 + vec2i(1, 1), vec2i(0), vec2i(dims) - vec2i(1));
-      let nrz = textureLoad(scene_depth, fpx, 0);
-      let dz = abs(nrz - rz) / max(rz, 1.0e-4);
-      let sw = select(1.0, select(0.5, 0.25, ox != 0 && oy != 0), ox != 0 || oy != 0);
-      let rw = exp(-dz * 18.0);
-      let w = sw * rw;
-      let idx = (u32(nc.y) * half_dims.x + u32(nc.x)) * 3u;
-      let irr = vec3f(
-        f32(caustic_accum[idx]),
-        f32(caustic_accum[idx + 1u]),
-        f32(caustic_accum[idx + 2u])
-      ) * (1.0 / ${REFRACTIVE_CAUSTICS_FP_SCALE});
-      sum_irr += irr * w;
-      sum_w += w;
+
+  let center_rz = textureLoad(scene_depth, pixel_coord, 0);
+  if (!(center_rz > 0.0 && center_rz <= 1.0)) {
+    textureStore(hdr_out, pixel_coord, base_hdr);
+    return;
+  }
+  let use_normal_weight = (params.grid_counts.z & 1u) != 0u;
+  var center_normal = vec3f(0.0, 1.0, 0.0);
+  if (use_normal_weight) {
+    center_normal = caustics_decode_oct_normal(textureLoad(deferred_rt2, pixel_coord, 0).x);
+  }
+
+  let half_pos = (vec2f(id.xy) + vec2f(0.5)) * 0.5 - vec2f(0.5);
+  let half_center = vec2i(id.xy >> vec2u(1u));
+  let lds_center = half_center - half_tile_base;
+  var accum_irr = vec3f(0.0);
+  var weight_sum = 0.0;
+  for (var oy = -2; oy <= 2; oy++) {
+    for (var ox = -2; ox <= 2; ox++) {
+      let lds_xy = lds_center + vec2i(ox, oy);
+      let lds_idx = u32(lds_xy.y * 8 + lds_xy.x);
+      let q = wg_caustic_lds[lds_idx];
+      let tap_half = clamp(half_center + vec2i(ox, oy), vec2i(0), vec2i(half_dims) - vec2i(1));
+      let tap_full = clamp(tap_half * 2 + vec2i(1, 1), vec2i(0), vec2i(dims) - vec2i(1));
+      let tap_rz = textureLoad(scene_depth, tap_full, 0);
+      let dz = abs(tap_rz - center_rz) / max(center_rz, 1.0e-4);
+      let d_sub = vec2f(half_center + vec2i(ox, oy)) - half_pos;
+      let r2 = dot(d_sub, d_sub);
+      let spatial_w = exp(-0.55 * r2);
+      let depth_w = exp(-dz * 36.0);
+      var normal_w = 1.0;
+      if (use_normal_weight) {
+        let tap_normal = caustics_decode_oct_normal(textureLoad(deferred_rt2, tap_full, 0).x);
+        let ndot = max(dot(center_normal, tap_normal), 0.0);
+        normal_w = pow(ndot, 16.0);
+      }
+      let filter_weight = spatial_w * depth_w * normal_w;
+      let tap_irr = vec3f(f32(q.x), f32(q.y), f32(q.z)) * (1.0 / ${REFRACTIVE_CAUSTICS_FP_SCALE});
+      accum_irr += tap_irr * filter_weight;
+      weight_sum += filter_weight;
     }
   }
-  if (sum_w <= 1.0e-5) {
-    textureStore(hdr_out, px, base_hdr);
+  if (weight_sum <= 1.0e-5) {
+    textureStore(hdr_out, pixel_coord, base_hdr);
     return;
   }
-  let filt_irr = sum_irr / sum_w;
-  if (max(filt_irr.r, max(filt_irr.g, filt_irr.b)) <= 1.0e-6) {
-    textureStore(hdr_out, px, base_hdr);
+  let filtered_irr = accum_irr / weight_sum;
+  if (max(filtered_irr.r, max(filtered_irr.g, filtered_irr.b)) <= 1.0e-6) {
+    textureStore(hdr_out, pixel_coord, base_hdr);
     return;
   }
-  let rt0 = textureLoad(deferred_rt0, px, 0).rgb;
+  let rt0 = textureLoad(deferred_rt0, pixel_coord, 0).rgb;
   let albedo = rt0 * rt0;
-  let caustic_rad709 = albedo * filt_irr * CAUSTICS_RECIP_PI;
-  let caustic_rec2020 = eengine_linear_rec709_to_rec2020_fp16_safe(caustic_rad709) * params.sun_irr_pre_exp.w;
+  let caustic_rad709 = albedo * filtered_irr * CAUSTICS_RECIP_PI;
+  let caustic_rec2020 = eengine_linear_rec709_to_rec2020_fp16_safe(caustic_rad709) * params.cam_pre_exp.w;
   let final_rgb = clamp(base_hdr.rgb + caustic_rec2020, vec3f(0.0), vec3f(65504.0));
-  textureStore(hdr_out, px, vec4f(final_rgb, base_hdr.a));
+  textureStore(hdr_out, pixel_coord, vec4f(final_rgb, base_hdr.a));
 }
 `;

@@ -79,14 +79,13 @@ struct SelectionSettings {
   previous_world_to_clip: mat4x4f,
   // x: node_capacity, y: wind_max_disp (f32 bits), z: frontier_word_base, w: max_groups_per_dim
   tasks: vec4u,
-  // x: slot_batch_word_base (inside tasks.records), y: slot_batch_count, z: 0, w: 0
+  // x: slot_batch_word_base (inside tasks records), y: slot_batch_count, z: reject_word_base (inside tasks records), w: 0
   batch_map: vec4u,
 }
 
 struct TraversalTasks {
-  // [0]=overflow_0 count, [1]=overflow_1 count, [2]=group_tasks count, [3]=active_src (0|1), [4]=level2_pass, [5..15]=reserved
-  header: array<atomic<u32>, 16>,
-  records: array<vec4u>,
+  // [0]=overflow_0 count, [1]=overflow_1 count, [2]=group_tasks count, [3]=active_src (0|1), [4]=level2_pass, [5..15]=reserved, [16..]=records & tail rejects
+  words: array<atomic<u32>>,
 }
 
 struct VisibleIndexListRead {
@@ -94,8 +93,8 @@ struct VisibleIndexListRead {
   items: array<u32>,
 }
 
-// Group 0: Traverse pipelines omit binding 3 (resident_heap); select_groups omits binding 8 (visible_slots).
-// Total storage buffers per entry point <= 10 (7 in Group 0 + 3 in Group 1).
+// Group 0: Traverse pipelines omit binding 3 (resident_heap); select_groups omits binding 9 (visible_slots).
+// Total storage buffers per entry point <= 8 (6 in Group 0 + 2 in Group 1; shadow_tiles is uniform).
 @group(0) @binding(0) var<uniform> view: EEngineHierarchyView;
 @group(0) @binding(1) var<uniform> selection: SelectionSettings;
 @group(0) @binding(2) var<storage, read> metadata: array<u32>;
@@ -103,7 +102,6 @@ struct VisibleIndexListRead {
 @group(0) @binding(4) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var<storage, read_write> tasks: TraversalTasks;
 @group(0) @binding(6) var<storage, read_write> output: ViewClusterQueue;
-@group(0) @binding(7) var<storage, read_write> rejected: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> source_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(9) var<storage, read> visible_slots: VisibleIndexListRead;
 
@@ -152,14 +150,36 @@ var<workgroup> task_valid: u32;
 var<workgroup> wg_group_count: u32;
 var<workgroup> wg_grp: array<SelectGroupCtx, 8>;
 
+fn task_rec_load(rec_idx: u32) -> vec4u {
+  let b = 16u + rec_idx * 4u;
+  return vec4u(
+    atomicLoad(&tasks.words[b]),
+    atomicLoad(&tasks.words[b + 1u]),
+    atomicLoad(&tasks.words[b + 2u]),
+    atomicLoad(&tasks.words[b + 3u])
+  );
+}
+
+fn task_rec_store(rec_idx: u32, v: vec4u) {
+  let b = 16u + rec_idx * 4u;
+  atomicStore(&tasks.words[b], v.x);
+  atomicStore(&tasks.words[b + 1u], v.y);
+  atomicStore(&tasks.words[b + 2u], v.z);
+  atomicStore(&tasks.words[b + 3u], v.w);
+}
+
+fn rej_word_at(off: u32) -> u32 {
+  return 16u + selection.batch_map.z + off;
+}
+
 fn selection_frontier_node(node: u32) -> bool {
   let word = selection.tasks.z + node / 32u;
-  return (tasks.records[word / 4u][word & 3u] & (1u << (node & 31u))) != 0u;
+  return (atomicLoad(&tasks.words[16u + word]) & (1u << (node & 31u))) != 0u;
 }
 
 fn selection_slot_batch(slot: u32) -> u32 {
   let word = selection.batch_map.x + slot;
-  return tasks.records[word / 4u][word & 3u];
+  return atomicLoad(&tasks.words[16u + word]);
 }
 
 fn selection_wind_pad(flags: u32) -> f32 {
@@ -332,19 +352,19 @@ fn selection_demand(asset: EEngineGeometryProductResolvedAssetV1, page: u32, usa
 }
 
 fn selection_reject(instance_slot: u32, geometry: u32, node: u32, mask: vec4u, kind: u32) -> bool {
-  let index = atomicAdd(&rejected[selection.reject.z], 1u);
+  let index = atomicAdd(&tasks.words[rej_word_at(selection.reject.z)], 1u);
   if (index >= selection.reject.y) {
     atomicAdd(&output.control.reject_pressure, 1u);
     return false;
   }
-  let at = selection.reject.x + index * 8u;
-  atomicStore(&rejected[at], instance_slot);
-  atomicStore(&rejected[at + 1u], geometry);
-  atomicStore(&rejected[at + 2u], node);
+  let at = rej_word_at(selection.reject.x + index * 8u);
+  atomicStore(&tasks.words[at], instance_slot);
+  atomicStore(&tasks.words[at + 1u], geometry);
+  atomicStore(&tasks.words[at + 2u], node);
   for (var i = 0u; i < 4u; i++) {
-    atomicStore(&rejected[at + 3u + i], mask[i]);
+    atomicStore(&tasks.words[at + 3u + i], mask[i]);
   }
-  atomicStore(&rejected[at + 7u], kind);
+  atomicStore(&tasks.words[at + 7u], kind);
   atomicAdd(&output.control.predicted_nodes, 1u);
   return true;
 }
@@ -472,18 +492,18 @@ fn evaluate_bvh_node(seed: vec4u, proj: EEngineHierarchyProjParams) -> vec3u {
 @compute @workgroup_size(1)
 fn prepare_level1_traversal() {
   atomicStore(&output.control.count, 0u);
-  atomicStore(&tasks.header[0], 0u);
-  atomicStore(&tasks.header[1], 0u);
-  atomicStore(&tasks.header[2], 0u);
-  atomicStore(&tasks.header[3], 0u);
-  atomicStore(&tasks.header[4], 0u);
+  atomicStore(&tasks.words[0], 0u);
+  atomicStore(&tasks.words[1], 0u);
+  atomicStore(&tasks.words[2], 0u);
+  atomicStore(&tasks.words[3], 0u);
+  atomicStore(&tasks.words[4], 0u);
   var count = 0u;
   if (selection.batch.w == 0u) {
     count = min(visible_slots.count, selection.batch.y);
   } else {
-    count = min(atomicLoad(&rejected[selection.reject.z]), selection.reject.y);
+    count = min(atomicLoad(&tasks.words[rej_word_at(selection.reject.z)]), selection.reject.y);
   }
-  atomicStore(&tasks.header[5], count);
+  atomicStore(&tasks.words[5], count);
   selection_dispatch(${wTrav}u, count, 64u);
   selection_dispatch(${wGroups}u, 0u, 8u);
 }
@@ -498,7 +518,7 @@ fn traverse_level1_bvh(
   if (lane == 0u) {
     wg_head = 0u;
     wg_tail = 0u;
-    wg_input_count = atomicLoad(&tasks.header[5]);
+    wg_input_count = atomicLoad(&tasks.words[5]);
     atomicStore(&wg_visited_sum, 0u);
     wg_proj_params = hierarchy_compute_proj_params(&view);
   }
@@ -515,12 +535,13 @@ fn traverse_level1_bvh(
   let at = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
   if (at < input_count) {
     if (selection.batch.w != 0u) {
-      let r_at = selection.reject.x + at * 8u;
+      let r_off = selection.reject.x + at * 8u;
+      let r_at = rej_word_at(r_off);
       seed = vec4u(
-        atomicLoad(&rejected[r_at]),
-        atomicLoad(&rejected[r_at + 1u]),
-        atomicLoad(&rejected[r_at + 2u]),
-        select(0u, r_at, atomicLoad(&rejected[r_at + 7u]) == 1u)
+        atomicLoad(&tasks.words[r_at]),
+        atomicLoad(&tasks.words[r_at + 1u]),
+        atomicLoad(&tasks.words[r_at + 2u]),
+        select(0u, r_off, atomicLoad(&tasks.words[r_at + 7u]) == 1u)
       );
       has_seed = true;
     } else if (at < arrayLength(&visible_slots.items)) {
@@ -606,10 +627,10 @@ fn traverse_level1_bvh(
     }
 
     // Immediate 0-barrier subgroup (or 2-barrier Core) leaf group compaction.
-    ${unorderedCompactBoolWgsl(caps, "grp_emit", "is_group", "&tasks.header[2]", "grp_dst")}
+    ${unorderedCompactBoolWgsl(caps, "grp_emit", "is_group", "&tasks.words[2]", "grp_dst")}
     if (is_group) {
       if (grp_dst < node_cap) {
-        tasks.records[node_cap * 2u + grp_dst] = seed;
+        task_rec_store(node_cap * 2u + grp_dst, seed);
       } else {
         atomicAdd(&output.control.traversal_dropped, 1u);
       }
@@ -625,7 +646,7 @@ fn traverse_level1_bvh(
     let spill_count = wg_push_total - fit_lds;
     if (lane == 0u) {
       if (spill_count != 0u) {
-        let sb = atomicAdd(&tasks.header[0], spill_count);
+        let sb = atomicAdd(&tasks.words[0], spill_count);
         wg_spill_base = sb;
         atomicMax(&output.control.traversal_peak_wave, sb + spill_count);
         let end = sb + spill_count;
@@ -646,7 +667,7 @@ fn traverse_level1_bvh(
       } else {
         let dst = spill_base + (pos - fit_lds);
         if (dst < node_cap) {
-          tasks.records[dst] = rec;
+          task_rec_store(dst, rec);
         }
       }
     }
@@ -658,7 +679,7 @@ fn traverse_level1_bvh(
       } else {
         let dst = spill_base + (pos - fit_lds);
         if (dst < node_cap) {
-          tasks.records[dst] = rec;
+          task_rec_store(dst, rec);
         }
       }
     }
@@ -675,7 +696,7 @@ fn traverse_level1_bvh(
   let rem = final_tail - final_head;
   if (rem != 0u) {
     if (lane == 0u) {
-      let sb = atomicAdd(&tasks.header[0], rem);
+      let sb = atomicAdd(&tasks.words[0], rem);
       wg_spill_base = sb;
       atomicMax(&output.control.traversal_peak_wave, sb + rem);
       let end = sb + rem;
@@ -688,7 +709,7 @@ fn traverse_level1_bvh(
     for (var k = lane; k < rem; k += 64u) {
       let dst = spill_base + k;
       if (dst < node_cap) {
-        tasks.records[dst] = wg_queue[(final_head + k) & 255u];
+        task_rec_store(dst, wg_queue[(final_head + k) & 255u]);
       }
     }
   }
@@ -703,15 +724,15 @@ fn traverse_level1_bvh(
 @compute @workgroup_size(1)
 fn prepare_level2_traversal() {
   let node_cap = selection.tasks.x;
-  let pass_idx = atomicLoad(&tasks.header[4]);
+  let pass_idx = atomicLoad(&tasks.words[4]);
   let src = pass_idx & 1u;
   let dst = src ^ 1u;
-  let raw_count = atomicLoad(&tasks.header[src]);
+  let raw_count = atomicLoad(&tasks.words[src]);
   let count = min(raw_count, node_cap);
-  atomicStore(&tasks.header[dst], 0u);
-  atomicStore(&tasks.header[3], src);
-  atomicStore(&tasks.header[5], count);
-  atomicStore(&tasks.header[4], pass_idx + 1u);
+  atomicStore(&tasks.words[dst], 0u);
+  atomicStore(&tasks.words[3], src);
+  atomicStore(&tasks.words[5], count);
+  atomicStore(&tasks.words[4], pass_idx + 1u);
   // 16 overflow seeds per WG -> 16 * 8 = 128 fits inside wg_queue[256] with 2x headroom; 0 -> (0,0,0) skipped!
   selection_dispatch(${wTrav}u, count, 16u);
 }
@@ -726,8 +747,8 @@ fn traverse_level2_bvh(
   if (lane == 0u) {
     wg_head = 0u;
     wg_tail = 0u;
-    wg_input_count = atomicLoad(&tasks.header[5]);
-    wg_src_phase = atomicLoad(&tasks.header[3]);
+    wg_input_count = atomicLoad(&tasks.words[5]);
+    wg_src_phase = atomicLoad(&tasks.words[3]);
     atomicStore(&wg_visited_sum, 0u);
     wg_proj_params = hierarchy_compute_proj_params(&view);
   }
@@ -741,7 +762,7 @@ fn traverse_level2_bvh(
   if (lane < 16u) {
     let at = (workgroup.x + workgroup.y * grid.x) * 16u + lane;
     if (at < input_count) {
-      seed = tasks.records[src_phase * node_cap + at];
+      seed = task_rec_load(src_phase * node_cap + at);
       has_seed = true;
     }
   }
@@ -777,10 +798,10 @@ fn traverse_level2_bvh(
       is_group = res.z != 0u;
     }
 
-    ${unorderedCompactBoolWgsl(caps, "grp_emit", "is_group", "&tasks.header[2]", "grp_dst")}
+    ${unorderedCompactBoolWgsl(caps, "grp_emit", "is_group", "&tasks.words[2]", "grp_dst")}
     if (is_group) {
       if (grp_dst < node_cap) {
-        tasks.records[node_cap * 2u + grp_dst] = seed;
+        task_rec_store(node_cap * 2u + grp_dst, seed);
       } else {
         atomicAdd(&output.control.traversal_dropped, 1u);
       }
@@ -794,7 +815,7 @@ fn traverse_level2_bvh(
     let spill_count = wg_push_total - fit_lds;
     if (lane == 0u) {
       if (spill_count != 0u) {
-        let sb = atomicAdd(&tasks.header[dst_phase], spill_count);
+        let sb = atomicAdd(&tasks.words[dst_phase], spill_count);
         wg_spill_base = sb;
         atomicMax(&output.control.traversal_peak_wave, sb + spill_count);
         let end = sb + spill_count;
@@ -815,7 +836,7 @@ fn traverse_level2_bvh(
       } else {
         let dst = spill_base + (pos - fit_lds);
         if (dst < node_cap) {
-          tasks.records[dst_phase * node_cap + dst] = rec;
+          task_rec_store(dst_phase * node_cap + dst, rec);
         }
       }
     }
@@ -831,7 +852,7 @@ fn traverse_level2_bvh(
   let rem = final_tail - final_head;
   if (rem != 0u) {
     if (lane == 0u) {
-      let sb = atomicAdd(&tasks.header[dst_phase], rem);
+      let sb = atomicAdd(&tasks.words[dst_phase], rem);
       wg_spill_base = sb;
       atomicMax(&output.control.traversal_peak_wave, sb + rem);
       let end = sb + rem;
@@ -844,7 +865,7 @@ fn traverse_level2_bvh(
     for (var k = lane; k < rem; k += 64u) {
       let dst = spill_base + k;
       if (dst < node_cap) {
-        tasks.records[dst_phase * node_cap + dst] = wg_queue[(final_head + k) & 255u];
+        task_rec_store(dst_phase * node_cap + dst, wg_queue[(final_head + k) & 255u]);
       }
     }
   }
@@ -859,15 +880,15 @@ fn traverse_level2_bvh(
 @compute @workgroup_size(1)
 fn prepare_deep_bvh_fallback() {
   let node_cap = selection.tasks.x;
-  let pass_idx = atomicLoad(&tasks.header[4]);
+  let pass_idx = atomicLoad(&tasks.words[4]);
   let src = pass_idx & 1u;
   let dst = src ^ 1u;
-  let raw_count = atomicLoad(&tasks.header[src]);
+  let raw_count = atomicLoad(&tasks.words[src]);
   let count = min(raw_count, node_cap);
-  atomicStore(&tasks.header[dst], 0u);
-  atomicStore(&tasks.header[3], src);
-  atomicStore(&tasks.header[5], count);
-  atomicStore(&tasks.header[4], pass_idx + 1u);
+  atomicStore(&tasks.words[dst], 0u);
+  atomicStore(&tasks.words[3], src);
+  atomicStore(&tasks.words[5], count);
+  atomicStore(&tasks.words[4], pass_idx + 1u);
   // 0 workgroups (0.00 ms skipped) for all standard BVH trees with depth <= 12.
   selection_dispatch(${wTrav}u, count, 64u);
 }
@@ -882,8 +903,8 @@ fn traverse_deep_bvh_fallback(
 ) {
   let node_cap = selection.tasks.x;
   if (lane == 0u) {
-    wg_input_count = atomicLoad(&tasks.header[5]);
-    wg_src_phase = atomicLoad(&tasks.header[3]);
+    wg_input_count = atomicLoad(&tasks.words[5]);
+    wg_src_phase = atomicLoad(&tasks.words[3]);
     atomicStore(&wg_visited_sum, 0u);
     wg_proj_params = hierarchy_compute_proj_params(&view);
   }
@@ -892,7 +913,7 @@ fn traverse_deep_bvh_fallback(
   let src_phase = workgroupUniformLoad(&wg_src_phase);
   let at = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
   if (at < input_count) {
-    let root_seed = tasks.records[src_phase * node_cap + at];
+    let root_seed = task_rec_load(src_phase * node_cap + at);
     var stk_cur: array<u32, 16>;
     var stk_end: array<u32, 16>;
     stk_cur[0] = root_seed.z;
@@ -912,9 +933,9 @@ fn traverse_deep_bvh_fallback(
       let cur = vec4u(root_seed.xy, nid, 0u);
       let res = evaluate_bvh_node(cur, proj_params);
       if (res.z != 0u) {
-        let grp_dst = atomicAdd(&tasks.header[2], 1u);
+        let grp_dst = atomicAdd(&tasks.words[2], 1u);
         if (grp_dst < node_cap) {
-          tasks.records[node_cap * 2u + grp_dst] = cur;
+          task_rec_store(node_cap * 2u + grp_dst, cur);
         } else {
           atomicAdd(&output.control.traversal_dropped, 1u);
         }
@@ -943,13 +964,13 @@ fn traverse_deep_bvh_fallback(
 
 @compute @workgroup_size(1)
 fn prepare_select_groups() {
-  let pass_idx = atomicLoad(&tasks.header[4]);
+  let pass_idx = atomicLoad(&tasks.words[4]);
   let final_dst = pass_idx & 1u;
-  let leftover = atomicLoad(&tasks.header[final_dst]);
+  let leftover = atomicLoad(&tasks.words[final_dst]);
   if (leftover != 0u) {
     atomicAdd(&output.control.traversal_dropped, leftover);
   }
-  let group_count = min(atomicLoad(&tasks.header[2]), selection.tasks.x);
+  let group_count = min(atomicLoad(&tasks.words[2]), selection.tasks.x);
   atomicAdd(&output.control.group_tasks, group_count);
   selection_dispatch(${wGroups}u, group_count, 8u);
 }
@@ -973,7 +994,7 @@ fn select_groups(
   let group_lane = lane / 8u;
   let cluster_lane = lane & 7u;
   if (lane == 0u) {
-    let gc = min(atomicLoad(&tasks.header[2]), selection.tasks.x);
+    let gc = min(atomicLoad(&tasks.words[2]), selection.tasks.x);
     wg_group_count = gc;
     task_valid = select(0u, 1u, tile * 8u < gc);
     atomicStore(&local_count, 0u);
@@ -993,7 +1014,7 @@ fn select_groups(
   let group_live = task < group_count;
   if (cluster_lane == 0u) {
     if (group_live) {
-      let s = tasks.records[selection.tasks.x * 2u + task];
+      let s = task_rec_load(selection.tasks.x * 2u + task);
       let inst = instances[s.x];
       let transform = hot_instance_object_to_world(inst);
       let geom_gen = eengine_instance_geometry_generation(source_instances[s.x]);
@@ -1120,7 +1141,7 @@ fn select_groups(
     var vertices = 0u;
     var rejected_here = false;
     if (selected && seed.w != 0u) {
-      selected = (atomicLoad(&rejected[seed.w + 3u + local / 32u]) & (1u << (local & 31u))) != 0u;
+      selected = (atomicLoad(&tasks.words[rej_word_at(seed.w + 3u + local / 32u)]) & (1u << (local & 31u))) != 0u;
     }
     if (selected) {
       let c_slot = first + local;

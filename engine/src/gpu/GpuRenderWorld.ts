@@ -1721,6 +1721,14 @@ function materialClassificationFlags(
     flags |= GPU_INSTANCE_FLAGS.AlphaTested;
   } else if (coverage === "transparent") {
     flags |= GPU_INSTANCE_FLAGS.Transparent;
+    const solidFullRefractiveShadow =
+      (material.transmission_factor ?? 0) >= 0.95 &&
+      (material.diffuse_color?.a ?? 1) >= 0.99 &&
+      (material.thickness_factor ?? 0) > 1e-5 &&
+      (material.roughness_factor ?? 1) <= 0.08;
+    if (!solidFullRefractiveShadow) {
+      flags |= GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow;
+    }
   }
   if (material.draw_side === DrawSide.Double) {
     flags |= GPU_INSTANCE_FLAGS.DoubleSided;

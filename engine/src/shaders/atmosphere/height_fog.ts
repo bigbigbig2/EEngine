@@ -20,6 +20,8 @@ export const FOG_FLAG_SHADOWS = 1 << 4;
 export const FOG_FLAG_HISTORY_VALID = 1 << 5;
 export const FOG_FLAG_CLOUDS_BSM = 1 << 6;
 export const FOG_FLAG_SPATIAL_FILTER = 1 << 7;
+export const FOG_FLAG_REVERT_GI_OFF = 1 << 8;
+export const FOG_FLAG_REVERT_W4_CLOUD_FLOOR = 1 << 9;
 
 export const HG_DRAINE_PHASE_WGSL = /* wgsl */ `
 const FOG_PI: f32 = 3.141592653589793;
@@ -105,6 +107,8 @@ const FOG_FLAG_SHADOWS_BIT: u32 = 16u;
 const FOG_FLAG_HISTORY_VALID_BIT: u32 = 32u;
 const FOG_FLAG_CLOUDS_BSM_BIT: u32 = 64u;
 const FOG_FLAG_SPATIAL_FILTER_BIT: u32 = 128u;
+const FOG_FLAG_REVERT_GI_OFF_BIT: u32 = 256u;
+const FOG_FLAG_REVERT_W4_CLOUD_FLOOR_BIT: u32 = 512u;
 
 fn fog_is_enabled(fog: FogParameters) -> bool {
   return (fog.control_and_counts.x & FOG_FLAG_ENABLED_BIT) != 0u;
@@ -684,7 +688,15 @@ fn fog_evaluate_off_axis_segment(
         let lin_z = dot(p_mid - cam_pos, cam_fwd);
         if (all(uv >= vec2f(0.02)) && all(uv <= vec2f(0.98)) && lin_z >= near_m && lin_z <= far_m) {
           let w_slice = fog_froxel_depth_to_slice(lin_z, near_m, far_m);
-          let sc = textureSampleLevel(scatter_tex, lut_sampler, vec3f(uv, w_slice), 0.0);
+          let sc_dims_f = vec3f(textureDimensions(scatter_tex));
+          let sc_half = vec3f(0.5) / max(sc_dims_f, vec3f(1.0));
+          let sc_uvw = clamp(vec3f(uv, w_slice), sc_half, vec3f(1.0) - sc_half);
+          var sc = textureSampleLevel(scatter_tex, lut_sampler, sc_uvw, 0.0);
+          if (sc.a < 0.0) {
+            let sc_dims = vec3i(textureDimensions(scatter_tex));
+            let sc_coord = clamp(vec3i(vec3f(uv, w_slice) * vec3f(sc_dims)), vec3i(0), sc_dims - vec3i(1));
+            sc = textureLoad(scatter_tex, sc_coord, 0);
+          }
           if (sc.a >= 0.0) {
             let j = max(sc.rgb, vec3f(0.0));
             let sigma_t = max(sc.a, 0.0);

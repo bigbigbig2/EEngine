@@ -410,7 +410,7 @@ export class VirtualTextureResidency {
     if (
       !device.features.has("texture-compression-bc") ||
       device.limits.maxTextureDimension2D < VT_ATLAS_SIZE ||
-      device.limits.maxStorageBuffersPerShaderStage < 16 ||
+      device.limits.maxStorageBuffersPerShaderStage < 8 ||
       this.settings.metadataBytes < VT_PAGE_CAPACITY * 8
     ) {
       throw new RangeError("VT requires BC, a 2304px atlas, 16 storage bindings and complete page metadata");

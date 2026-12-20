@@ -77,6 +77,7 @@ export class SharedShadowVolumePass {
   private paramsBuf: GPUBuffer | null = null;
   private ping = 0;
   private historyValid = false;
+  private lastPipelineKey: string | null = null;
   private destroyed = false;
 
   constructor(
@@ -114,6 +115,7 @@ export class SharedShadowVolumePass {
 
   invalidate(): void {
     this.historyValid = false;
+    this.lastPipelineKey = null;
   }
 
   private track(res: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number, label: string): void {
@@ -176,6 +178,7 @@ export class SharedShadowVolumePass {
     this.paramsBuf = null;
     this.ping = 0;
     this.historyValid = false;
+    this.lastPipelineKey = null;
     this.bindGroups.clear();
   }
 
@@ -234,8 +237,9 @@ export class SharedShadowVolumePass {
     if (this.destroyed) {
       return Promise.resolve();
     }
-    const transmissive = options.cwbvh && options.transmissive === true;
-    const key = this.pipelineKey(options.vsm, options.clouds, options.cwbvh, transmissive);
+    const allowCwbvh = options.cwbvh && (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11;
+    const transmissive = allowCwbvh && options.transmissive === true;
+    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive);
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -267,7 +271,7 @@ export class SharedShadowVolumePass {
     const layouts: GPUBindGroupLayout[] = [
       this.device.createBindGroupLayout({ label: `SharedShadowVolume/g0/${key}`, entries: g0Entries })
     ];
-    if (options.cwbvh) {
+    if (allowCwbvh) {
       const read = (binding: number): GPUBindGroupLayoutEntry => ({
         binding,
         visibility: COMPUTE,
@@ -295,7 +299,7 @@ export class SharedShadowVolumePass {
     const source = sharedShadowVolumeWgsl({
       vsm: options.vsm,
       clouds: options.clouds,
-      cwbvh: options.cwbvh,
+      cwbvh: allowCwbvh,
       transmissive
     });
     const entry: PipelineEntry = { layouts, ready: Promise.resolve() };
@@ -336,7 +340,7 @@ export class SharedShadowVolumePass {
     }
     const hasVsm = input.vsm != null;
     const hasClouds = input.clouds != null;
-    const hasCwbvh = input.shadowQuery != null && input.shadowQuery.shadowInlineReady;
+    const hasCwbvh = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11 && input.shadowQuery != null && input.shadowQuery.shadowInlineReady;
     const transmissive = hasCwbvh && Boolean(input.shadowQuery?.hasTransparentShadowCasters);
     const key = this.pipelineKey(hasVsm, hasClouds, hasCwbvh, transmissive);
     const entry = this.pipelines.get(key);
@@ -349,7 +353,9 @@ export class SharedShadowVolumePass {
     }
 
     const res = this.ensureResources();
-    const historyValid = this.historyValid && input.resetHistory !== true;
+    // Invalidate temporal history on pipeline feature transitions (e.g. CWBVH-8 becoming ready on cold start)
+    // so pre-CWBVH v_sky=1.0 froxels never linger inside sealed rooms for ~96 frames.
+    const historyValid = this.historyValid && input.resetHistory !== true && this.lastPipelineKey === key;
     const packed = packSharedShadowVolumeParams(
       {
         inverseViewProjection: input.inverseViewProjection,
@@ -430,6 +436,7 @@ export class SharedShadowVolumePass {
     }
     this.ping ^= 1;
     this.historyValid = true;
+    this.lastPipelineKey = key;
     return true;
   }
 

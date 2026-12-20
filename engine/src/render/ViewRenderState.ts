@@ -1,5 +1,4 @@
 import { FogView } from "./environment/FogView.js";
-import { LightShaftsPass } from "./environment/LightShaftsPass.js";
 import { AtmosphereView } from "./environment/AtmosphereView.js";
 import { PrecipitationOcclusionPass } from "./environment/PrecipitationOcclusionPass.js";
 import { PrecipitationPass } from "./environment/PrecipitationPass.js";
@@ -48,7 +47,6 @@ export class ViewRenderState {
   readonly transparency: NativeTransparency;
   clouds: CloudView;
   fog: FogView;
-  lightShafts: LightShaftsPass;
   atmosphereView: AtmosphereView;
   readonly precipitationOcclusion: PrecipitationOcclusionPass;
   readonly precipitation: PrecipitationPass;
@@ -66,6 +64,8 @@ export class ViewRenderState {
   reflectionError: unknown;
   reflectionColorKey: string | null = null;
   bootstrapShading = false;
+  lastLightningFlashActive = false;
+  lightningEpoch = 0;
   aoKey: string | null = null;
   environmentSourceKey: string | null = null;
   temporalPolicy: "native" | "upscale" | "bypass" | null = null;
@@ -123,7 +123,6 @@ export class ViewRenderState {
     this.transparency = new NativeTransparency(graphics);
     this.clouds = new CloudView(device, graphics.resource_accounting);
     this.fog = new FogView(device, graphics.resource_accounting);
-    this.lightShafts = new LightShaftsPass(device, graphics.resource_accounting);
     this.atmosphereView = new AtmosphereView(device, graphics.resource_accounting);
     this.precipitationOcclusion = new PrecipitationOcclusionPass(graphics);
     this.precipitation = new PrecipitationPass(device, graphics.resource_accounting);
@@ -191,7 +190,6 @@ export class ViewRenderState {
     this.transparency.destroy();
     this.clouds.destroy();
     this.fog.destroy();
-    this.lightShafts.destroy();
     this.atmosphereView.destroy();
     this.precipitationOcclusion.destroy();
     this.precipitation.destroy();

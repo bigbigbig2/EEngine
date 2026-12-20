@@ -67,7 +67,7 @@ export class ShadowTileDomain {
     this.buffer = device.createBuffer({
       label: "Shadow geometry/selected dirty hierarchy",
       size: SHADOW_TILE_DOMAIN_BYTES,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     });
     this.constants = device.createBuffer({
       label: "Shadow geometry/tile domain constants",

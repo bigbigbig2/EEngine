@@ -24,14 +24,17 @@ import {
   packSurfaceWeatherUniform,
   PRECIPITATION_OCCLUSION_BYTES,
   PRECIPITATION_OCCLUSION_MAX_CLUSTER_VERTICES,
-  PRECIPITATION_OCCLUSION_PACKED_BYTES,
-  PRECIPITATION_OCCLUSION_PACK_WGSL,
   PRECIPITATION_OCCLUSION_SIZE,
   PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES,
   precipitationOcclusionDepthWgsl,
+  PRECIPITATION_OCCLUSION_PACK_WGSL,
   PRECIPITATION_OCCLUSION_PREPARE_INDIRECT_WGSL,
+  PRECIPITATION_WEATHER_PACKED_TOTAL_BYTES,
   shouldRedrawPrecipitationOcclusion,
   SURFACE_WEATHER_UNIFORM_BYTES,
+  WORLD_WEATHER_CLIPMAP_BYTES,
+  WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES,
+  WORLD_WEATHER_CLIPMAP_UPDATE_WGSL,
   type PrecipitationOcclusionAnchor,
 } from "../../shaders/atmosphere/precipitation.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
@@ -47,6 +50,8 @@ export interface PrecipitationOcclusionStageInput {
   readonly snowAccumulation: number;
   readonly rainIntensity: number;
   readonly timeSeconds: number;
+  readonly deltaSeconds?: number;
+  readonly revertClipmapCoat?: boolean;
   readonly snowSlopeThreshold?: number;
   readonly puddleScale?: number;
   readonly rippleIntensity?: number;
@@ -65,6 +70,7 @@ export interface PrecipitationOcclusionStageInput {
 export interface PrecipitationOcclusionFrame {
   readonly active: boolean;
   readonly needsRedraw: boolean;
+  readonly clipmapCoatEnabled: boolean;
   readonly hasGeometry: boolean;
   readonly anchor: PrecipitationOcclusionAnchor;
   readonly depthTexture: GPUTexture;
@@ -106,6 +112,9 @@ interface OcclusionGpuResources {
   readonly depthTexture: GPUTexture;
   readonly depthView: GPUTextureView;
   readonly packedDepthBuffer: GPUBuffer;
+  readonly clipmapHistoryA: GPUBuffer;
+  readonly clipmapHistoryB: GPUBuffer;
+  readonly clipmapUniformBuffer: GPUBuffer;
   readonly surfaceWeatherBuffer: GPUBuffer;
   readonly viewUniformBuffer: GPUBuffer;
   readonly indirectArgsBuffer: GPUBuffer;
@@ -117,9 +126,11 @@ interface SharedPipelines {
   readonly prepareLayout: GPUBindGroupLayout;
   readonly depthLayout: GPUBindGroupLayout;
   readonly packLayout: GPUBindGroupLayout;
+  readonly clipmapLayout: GPUBindGroupLayout;
   readonly preparePipeline: PreparedComputePipeline;
   readonly depthPipeline: PreparedRenderPipeline;
   readonly packPipeline: PreparedComputePipeline;
+  readonly clipmapPipeline: PreparedComputePipeline;
 }
 
 const pipelineCache = new WeakMap<GPUDevice, Map<number, SharedPipelines>>();
@@ -242,13 +253,55 @@ function obtainPipelines(device: GPUDevice, bankCount = activeGeometryBankCount(
     compute: { module: packModule, entryPoint: "main" },
   });
 
+  const clipmapLayout = device.createBindGroupLayout({
+    label: "WorldWeatherClipmap/Update layout",
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "uniform", minBindingSize: WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.COMPUTE,
+        texture: { sampleType: "depth", viewDimension: "2d" },
+      },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "read-only-storage" },
+      },
+      {
+        binding: 3,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "storage" },
+      },
+      {
+        binding: 4,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "storage" },
+      },
+    ],
+  });
+  const clipmapModule = device.createShaderModule({
+    label: "WorldWeatherClipmap/Update",
+    code: WORLD_WEATHER_CLIPMAP_UPDATE_WGSL,
+  });
+  const clipmapPipeline = new PreparedComputePipeline(device, {
+    label: "WorldWeatherClipmap/Update",
+    layout: device.createPipelineLayout({ bindGroupLayouts: [clipmapLayout] }),
+    compute: { module: clipmapModule, entryPoint: "main" },
+  });
+
   const created: SharedPipelines = {
     prepareLayout,
     depthLayout,
     packLayout,
+    clipmapLayout,
     preparePipeline,
     depthPipeline,
     packPipeline,
+    clipmapPipeline,
   };
   byBank.set(bankCount, created);
   return created;
@@ -257,7 +310,15 @@ function obtainPipelines(device: GPUDevice, bankCount = activeGeometryBankCount(
 export class PrecipitationOcclusionPass {
   private readonly device: GPUDevice;
   private readonly surfaceWeatherScratch = new Float32Array(SURFACE_WEATHER_UNIFORM_BYTES / 4);
+  private readonly clipmapUniformScratch = new Float32Array(WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES / 4);
   private readonly viewUniformScratch = new ArrayBuffer(PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES);
+  private clipmapPing = 0;
+  private clipmapHasHistory = false;
+  private prevClipmapAnchorX_m = 0;
+  private prevClipmapAnchorZ_m = 0;
+  private prevTargetWetness = -1;
+  private prevTargetPuddle = -1;
+  private prevTargetSnow = -1;
   private readonly viewUniformF32 = new Float32Array(this.viewUniformScratch);
   private readonly viewUniformU32 = new Uint32Array(this.viewUniformScratch);
 
@@ -313,6 +374,7 @@ export class PrecipitationOcclusionPass {
       this.pipelines.preparePipeline.prepare(),
       this.pipelines.depthPipeline.prepare(),
       this.pipelines.packPipeline.prepare(),
+      this.pipelines.clipmapPipeline.prepare(),
     ]);
   }
 
@@ -378,6 +440,7 @@ export class PrecipitationOcclusionPass {
       );
     }
 
+    const clipmapCoatEnabled = !input.revertClipmapCoat;
     packSurfaceWeatherUniform(
       {
         wetness: input.wetness,
@@ -391,6 +454,7 @@ export class PrecipitationOcclusionPass {
         verticalSpanM: anchor.verticalSpanM,
         timeSeconds: input.timeSeconds,
         occlusionEnabled: hasGeometry,
+        clipmapCoatEnabled,
         snowSlopeThreshold: input.snowSlopeThreshold,
         puddleScale: input.puddleScale,
         rippleIntensity: input.rippleIntensity,
@@ -399,6 +463,32 @@ export class PrecipitationOcclusionPass {
       },
       this.surfaceWeatherScratch
     );
+
+    const macroJump =
+      !this.clipmapHasHistory ||
+      Math.abs(input.wetness - this.prevTargetWetness) > 0.12 ||
+      Math.abs(input.puddleLevel - this.prevTargetPuddle) > 0.12 ||
+      Math.abs(input.snowAccumulation - this.prevTargetSnow) > 0.12;
+    const cu = this.clipmapUniformScratch;
+    cu[0] = anchor.anchorX_m;
+    cu[1] = anchor.anchorZ_m;
+    cu[2] = 1.0 / Math.max(1.0, anchor.horizontalSpanM);
+    cu[3] = Number.isFinite(input.deltaSeconds) && input.deltaSeconds! > 0 ? input.deltaSeconds! : 1 / 60;
+    cu[4] = this.clipmapHasHistory ? this.prevClipmapAnchorX_m : anchor.anchorX_m;
+    cu[5] = this.clipmapHasHistory ? this.prevClipmapAnchorZ_m : anchor.anchorZ_m;
+    cu[6] = this.clipmapHasHistory ? 1.0 : 0.0;
+    cu[7] = macroJump ? 1.0 : 0.0;
+    cu[8] = input.wetness;
+    cu[9] = input.puddleLevel;
+    cu[10] = input.snowAccumulation;
+    cu[11] = input.rainIntensity;
+    cu[12] = input.puddleScale ?? 1.0 / 7.5;
+    cu[13] = anchor.anchorTopY_m;
+    cu[14] = anchor.verticalSpanM;
+    cu[15] = hasGeometry ? 1.0 : 0.0;
+    this.prevTargetWetness = input.wetness;
+    this.prevTargetPuddle = input.puddleLevel;
+    this.prevTargetSnow = input.snowAccumulation;
 
     if (needsRedraw) {
       this.stagedCommit = {
@@ -424,6 +514,7 @@ export class PrecipitationOcclusionPass {
     return {
       active: true,
       needsRedraw,
+      clipmapCoatEnabled,
       hasGeometry,
       anchor,
       depthTexture: resources.depthTexture,
@@ -455,12 +546,54 @@ export class PrecipitationOcclusionPass {
       SURFACE_WEATHER_UNIFORM_BYTES
     );
 
+    const pipelines = this.pipelines ?? obtainPipelines(this.device);
+    const encodeClipmapUpdate = (): void => {
+      if (!frame.clipmapCoatEnabled || !pipelines.clipmapPipeline.isPrepared) {
+        return;
+      }
+      command.writeBuffer(
+        resources.clipmapUniformBuffer,
+        0,
+        this.clipmapUniformScratch.buffer,
+        0,
+        WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES
+      );
+      const prevBuf = this.clipmapPing === 0 ? resources.clipmapHistoryA : resources.clipmapHistoryB;
+      const nextBuf = this.clipmapPing === 0 ? resources.clipmapHistoryB : resources.clipmapHistoryA;
+      const clipGroup = this.device.createBindGroup({
+        label: "WorldWeatherClipmap/Update group",
+        layout: pipelines.clipmapLayout,
+        entries: [
+          { binding: 0, resource: { buffer: resources.clipmapUniformBuffer } },
+          { binding: 1, resource: frame.depthView },
+          { binding: 2, resource: { buffer: prevBuf } },
+          { binding: 3, resource: { buffer: nextBuf } },
+          { binding: 4, resource: { buffer: resources.packedDepthBuffer } },
+        ],
+      });
+      const clipPass = beginNativeComputePass(command, 350, {
+        label: "WorldWeatherClipmap/update",
+      });
+      clipPass.setPipeline(pipelines.clipmapPipeline.requirePrepared());
+      clipPass.setBindGroup(0, clipGroup);
+      clipPass.dispatchWorkgroups(
+        Math.ceil(PRECIPITATION_OCCLUSION_SIZE / 8),
+        Math.ceil(PRECIPITATION_OCCLUSION_SIZE / 8),
+        1
+      );
+      clipPass.end();
+      this.clipmapPing ^= 1;
+      this.clipmapHasHistory = true;
+      this.prevClipmapAnchorX_m = frame.anchor.anchorX_m;
+      this.prevClipmapAnchorZ_m = frame.anchor.anchorZ_m;
+    };
+
     if (!frame.needsRedraw) {
+      encodeClipmapUpdate();
       this.lastEncodedRedraw = false;
       return;
     }
 
-    const pipelines = this.pipelines ?? obtainPipelines(this.device);
     const preparePipe = pipelines.preparePipeline.requirePrepared();
     const depthPipe = pipelines.depthPipeline.requirePrepared();
     const packPipe = pipelines.packPipeline.requirePrepared();
@@ -485,6 +618,7 @@ export class PrecipitationOcclusionPass {
         1
       );
       packPass.end();
+      encodeClipmapUpdate();
     };
 
     if (!frame.hasGeometry || this.executionRecord === null || frame.mainExecution === null || frame.runtime === null) {
@@ -623,6 +757,7 @@ export class PrecipitationOcclusionPass {
       this.committed.hasRendered = false;
     }
     this.stagedCommit = null;
+    this.clipmapHasHistory = false;
   }
 
   /** Strict Anchor A5: retires all occlusion depth & traversal GPU resources to 0 B when disabled. */
@@ -634,6 +769,8 @@ export class PrecipitationOcclusionPass {
     this.committed = null;
     this.stagedCommit = null;
     this.lastEncodedRedraw = false;
+    this.clipmapHasHistory = false;
+    this.clipmapPing = 0;
 
     if (oldResources === null && oldExecution === null) {
       return;
@@ -678,9 +815,24 @@ export class PrecipitationOcclusionPass {
     });
     const depthView = depthTexture.createView({ dimension: "2d" });
     const packedDepthBuffer = this.device.createBuffer({
-      label: "Precipitation/OcclusionPacked 512x512 u16",
-      size: PRECIPITATION_OCCLUSION_PACKED_BYTES,
+      label: "Precipitation/OcclusionAndWorldWeatherClipmap 512x512",
+      size: PRECIPITATION_WEATHER_PACKED_TOTAL_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    const clipmapHistoryA = this.device.createBuffer({
+      label: "WorldWeatherClipmap/HistoryA 512x512",
+      size: WORLD_WEATHER_CLIPMAP_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const clipmapHistoryB = this.device.createBuffer({
+      label: "WorldWeatherClipmap/HistoryB 512x512",
+      size: WORLD_WEATHER_CLIPMAP_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const clipmapUniformBuffer = this.device.createBuffer({
+      label: "WorldWeatherClipmap/Uniform 64B",
+      size: WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     const surfaceWeatherBuffer = this.device.createBuffer({
       label: "SurfaceWeather/Uniform 64B",
@@ -705,7 +857,9 @@ export class PrecipitationOcclusionPass {
     });
     const totalBytes =
       depthBytes +
-      PRECIPITATION_OCCLUSION_PACKED_BYTES +
+      PRECIPITATION_WEATHER_PACKED_TOTAL_BYTES +
+      WORLD_WEATHER_CLIPMAP_BYTES * 2 +
+      WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES +
       SURFACE_WEATHER_UNIFORM_BYTES +
       PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES +
       16;
@@ -726,10 +880,40 @@ export class PrecipitationOcclusionPass {
           owner: "PrecipitationOcclusion/packedDepth",
           kind: "buffer",
           category: "work-cache",
-          bytes: PRECIPITATION_OCCLUSION_PACKED_BYTES,
+          bytes: PRECIPITATION_WEATHER_PACKED_TOTAL_BYTES,
           label: packedDepthBuffer.label,
         },
         packedDepthBuffer
+      ),
+      this.graphics.resource_accounting.created(
+        {
+          owner: "WorldWeatherClipmap/historyA",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: WORLD_WEATHER_CLIPMAP_BYTES,
+          label: clipmapHistoryA.label,
+        },
+        clipmapHistoryA
+      ),
+      this.graphics.resource_accounting.created(
+        {
+          owner: "WorldWeatherClipmap/historyB",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: WORLD_WEATHER_CLIPMAP_BYTES,
+          label: clipmapHistoryB.label,
+        },
+        clipmapHistoryB
+      ),
+      this.graphics.resource_accounting.created(
+        {
+          owner: "WorldWeatherClipmap/uniform",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: WORLD_WEATHER_CLIPMAP_UNIFORM_BYTES,
+          label: clipmapUniformBuffer.label,
+        },
+        clipmapUniformBuffer
       ),
       this.graphics.resource_accounting.created(
         {
@@ -767,6 +951,9 @@ export class PrecipitationOcclusionPass {
       depthTexture,
       depthView,
       packedDepthBuffer,
+      clipmapHistoryA,
+      clipmapHistoryB,
+      clipmapUniformBuffer,
       surfaceWeatherBuffer,
       viewUniformBuffer,
       indirectArgsBuffer,
@@ -828,6 +1015,9 @@ export class PrecipitationOcclusionPass {
   private destroyResources(resources: OcclusionGpuResources): void {
     resources.depthTexture.destroy();
     resources.packedDepthBuffer.destroy();
+    resources.clipmapHistoryA.destroy();
+    resources.clipmapHistoryB.destroy();
+    resources.clipmapUniformBuffer.destroy();
     resources.surfaceWeatherBuffer.destroy();
     resources.viewUniformBuffer.destroy();
     resources.indirectArgsBuffer.destroy();

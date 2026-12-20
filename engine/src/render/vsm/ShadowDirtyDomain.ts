@@ -45,7 +45,7 @@ export class ShadowDirtyDomain {
     this.buffer = device.createBuffer({
       label: "VSM/selected dirty hierarchy",
       size: SHADOW_TILE_DOMAIN_BYTES,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     try {
       this.constants = device.createBuffer({

@@ -99,8 +99,56 @@ ${CLOUD_VIEW_COMMON_WGSL}
 @group(1) @binding(10) var out_depth: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(11) var scene_hzb: texture_2d<f32>;
 
+var<workgroup> wg_light_env: CloudLightEnv;
+var<workgroup> wg_dc: CloudDensityConsts;
+var<workgroup> wg_scat_w: vec4f;
+var<workgroup> wg_ext_s: vec4f;
+var<workgroup> wg_origin_local: vec3f;
+var<workgroup> wg_origin_planet: vec3f;
+var<workgroup> wg_cam_r: f32;
+var<workgroup> wg_cam_fwd: vec3f;
+var<workgroup> wg_pixel_rad: f32;
+var<workgroup> wg_ray_00: vec3f;
+var<workgroup> wg_ray_du: vec3f;
+var<workgroup> wg_ray_dv: vec3f;
+
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) tid: vec3u) {
+fn main(
+  @builtin(global_invocation_id) tid: vec3u,
+  @builtin(local_invocation_index) local_idx: u32
+) {
+  if (local_idx == 0u) {
+    let cw = camera.transform[3].xyz;
+    let safe_w = vec3f(cw.x, max(cw.y, 0.0), cw.z);
+    let ol = safe_w * (cloud_parameters.control.w * 1000.0);
+    let op = ol + vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
+    wg_origin_local = ol;
+    wg_origin_planet = op;
+    wg_cam_r = length(op);
+    wg_cam_fwd = normalize((camera.view_matrix_inverse * vec4f(0.0, 0.0, -1.0, 0.0)).xyz);
+    wg_pixel_rad = 2.0 / (max(abs(camera.projection_matrix[0][0]), 0.1) * f32(max(view_params.size.x, 1u)));
+    wg_light_env = cloud_prepare_light_env(trans_lut, lut_sampler);
+    wg_dc = cloud_prepare_density_consts();
+    let ms_a = clamp(cloud_parameters.wind_shear.w, 0.0, 0.82);
+    let ms_b = clamp(cloud_parameters.lighting.w, 0.15, 0.85);
+    let ms_a2 = ms_a * ms_a;
+    let ms_b2 = ms_b * ms_b;
+    wg_scat_w = vec4f(1.0, ms_a, ms_a2, ms_a2 * ms_a);
+    wg_ext_s = vec4f(1.0, ms_b, ms_b2, ms_b2 * ms_b);
+
+    let j_ndc = camera.projection_matrix[2].xy;
+    let p00 = camera.projection_matrix_inverse * vec4f(-1.0 - j_ndc.x, 1.0 - j_ndc.y, 1.0, 1.0);
+    let p10 = camera.projection_matrix_inverse * vec4f(1.0 - j_ndc.x, 1.0 - j_ndc.y, 1.0, 1.0);
+    let p01 = camera.projection_matrix_inverse * vec4f(-1.0 - j_ndc.x, -1.0 - j_ndc.y, 1.0, 1.0);
+    let r00 = (camera.view_matrix_inverse * vec4f(p00.xyz / p00.w, 0.0)).xyz;
+    let r10 = (camera.view_matrix_inverse * vec4f(p10.xyz / p10.w, 0.0)).xyz;
+    let r01 = (camera.view_matrix_inverse * vec4f(p01.xyz / p01.w, 0.0)).xyz;
+    wg_ray_00 = r00;
+    wg_ray_du = r10 - r00;
+    wg_ray_dv = r01 - r00;
+  }
+  workgroupBarrier();
+
   let render_dims = view_params.extra.yz;
   if (any(tid.xy >= render_dims)) {
     return;
@@ -116,36 +164,24 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
   let uv = cloud_pixel_uv(resolved_pixel, resolved_dims);
   let center_px = uv * vec2f(depth_dims);
 
-  // Unjittered ray direction so the cloud lattice stays rock-solid across TAA/FSR frames.
-  let jitter_ndc = camera.projection_matrix[2].xy;
-  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) - jitter_ndc;
-  let near_view = camera.projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
-  let view_dir = normalize((camera.view_matrix_inverse * vec4f(normalize(near_view.xyz / near_view.w), 0.0)).xyz);
+  let view_dir = normalize(wg_ray_00 + uv.x * wg_ray_du + uv.y * wg_ray_dv);
   let cam_world = camera.transform[3].xyz;
-  let origin_planet = cloud_planet(cam_world, cloud_parameters);
 
-  // 1-tap HZB conservative farthest Reverse-Z depth (0 = sky): zero nested full-res depth loops!
   let min_z = cloud_sample_farthest_reverse_z(
-    uv,
-    center_px,
-    depth_dims,
-    temporal.wind_dt.w,
-    scene_hzb,
-    scene_depth
+    uv, center_px, depth_dims, temporal.wind_dt.w, scene_hzb, scene_depth
   );
 
   var max_dist_m = 200000.0;
   var endpoint_km = 0.0;
   if (min_z > 0.0) {
+    let jitter_ndc = camera.projection_matrix[2].xy;
+    let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) - jitter_ndc;
     let ep = camera.view_projection_matrix_inverse * vec4f(ndc, min_z, 1.0);
     let dist_m = length(ep.xyz / ep.w - cam_world) * (cloud_parameters.control.w * 1000.0);
     max_dist_m = min(max_dist_m, dist_m);
     endpoint_km = dist_m * 0.001;
   }
 
-  // Cycle-locked spatio-temporal blue noise march jitter:
-  // Keeps all Bayer sub-pixels within the same 2x2 cycle on the same spatial STBN slice
-  // (eliminating inter-phase checkerboard boiling), advancing smoothly across 8 slices per full cycle.
   var jitter_01 = 0.5;
   if (cloud_parameters.march.z > 0.5) {
     let cycle_period = max(stride * stride, 1u);
@@ -154,28 +190,20 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
     jitter_01 = textureLoad(cloud_stbn, vec2i(resolved_pixel % vec2u(128u)), slice, 0).r;
   }
 
-  let pixel_rad = 2.0 / (max(abs(camera.projection_matrix[0][0]), 0.1) * f32(resolved_dims.x));
-  let result = cloud_march_ray(
-    origin_planet,
-    view_dir,
-    max_dist_m,
-    jitter_01,
-    pixel_rad,
-    trans_lut,
-    lut_sampler
+  let result = cloud_march_ray_prepped(
+    wg_origin_local, wg_origin_planet, wg_cam_r, view_dir, max_dist_m,
+    jitter_01, wg_pixel_rad, wg_light_env, wg_dc, wg_scat_w, wg_ext_s
   );
 
   var final_lum = result.luminance;
   let final_t = result.transmittance;
 
-  // Single post-loop AerialPerspective 3D LUT lookup at weighted mean depth starting strictly at
-  // aerial_start_distance_km / cos_view (Anchor A3 zero double-counting against Froxel/HeightFog).
   if (result.cloud_hit && environment.aerial_disabled == 0u) {
     let safe_cam = vec3f(cam_world.x, max(cam_world.y, 0.0), cam_world.z);
     let start_km = atmosphere_world_to_planet_radius(safe_cam, environment.world_to_unit, environment.bottom_radius);
     let end_world = safe_cam + view_dir * (result.mean_depth_m / max(cloud_parameters.control.w * 1000.0, 1e-6));
     let end_km = atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius);
-    let cam_fwd = normalize((camera.view_matrix_inverse * vec4f(0.0, 0.0, -1.0, 0.0)).xyz);
+    let cam_fwd = wg_cam_fwd;
     let cos_view_c = max(dot(view_dir, cam_fwd), 0.1);
     let aerial_start_km = environment.aerial_start_distance_km / cos_view_c;
     let ap = atmosphere_aerial_lookup_offset(
@@ -189,7 +217,17 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
       lut_sampler
     );
     let cloud_alpha = 1.0 - final_t;
-    final_lum = final_lum * ap.transmittance + ap.inscattering * cloud_alpha;
+    var ap_inscatter = ap.inscattering;
+    let seg_dist_km = length(end_km - start_km);
+    if (seg_dist_km > environment.aerial_max_distance_km) {
+      let max_dir = (end_km - start_km) / max(seg_dist_km, 1e-4);
+      let ap_cap_km = start_km + max_dir * environment.aerial_max_distance_km;
+      let t_beyond = atmosphere_transmittance_between(ap_cap_km, end_km, environment, trans_lut, lut_sampler);
+      let t_cap = atmosphere_transmittance_between(start_km, ap_cap_km, environment, trans_lut, lut_sampler);
+      let src_rad = ap.inscattering / max(vec3f(1.0) - t_cap, vec3f(0.02));
+      ap_inscatter = ap.inscattering * t_beyond + src_rad * (vec3f(1.0) - t_beyond);
+    }
+    final_lum = final_lum * ap.transmittance + ap_inscatter * cloud_alpha;
   }
 
   let mean_depth_km = min(result.mean_depth_m * 0.001, 200.0);
@@ -277,25 +315,48 @@ fn cloud_clip_aabb(current: vec4f, history: vec4f, min_color: vec4f, max_color: 
   return clipped;
 }
 
-// Takram cloudsResolve.frag::getClosestFragment (selects closest cloud depth in 3x3 render neighborhood)
-fn cloud_get_closest_fragment(low_coord: vec2i, render_dims: vec2i) -> vec4f {
-  var best = textureLoad(cur_depth, low_coord, 0);
-  var best_front = select(1e7, best.y, best.w > 0.5);
+var<workgroup> wg_res_ray00: vec3f;
+var<workgroup> wg_res_du: vec3f;
+var<workgroup> wg_res_dv: vec3f;
+
+fn cloud_get_closest_fragment_depth(low_coord: vec2i, render_dims: vec2i, center_d: vec4f) -> f32 {
+  var best_x = center_d.x;
+  var best_front = select(1e7, center_d.y, center_d.w > 0.5);
   for (var oy = -1; oy <= 1; oy++) {
     for (var ox = -1; ox <= 1; ox++) {
+      if (ox == 0 && oy == 0) {
+        continue;
+      }
       let nc = clamp(low_coord + vec2i(ox, oy), vec2i(0), render_dims - vec2i(1));
       let nd = textureLoad(cur_depth, nc, 0);
       if (nd.w > 0.5 && nd.y < best_front) {
         best_front = nd.y;
-        best = nd;
+        best_x = nd.x;
       }
     }
   }
-  return best;
+  return best_x;
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) local_idx: u32
+) {
+  if (local_idx == 0u) {
+    let j_ndc = camera.projection_matrix[2].xy;
+    let p00 = camera.projection_matrix_inverse * vec4f(-1.0 - j_ndc.x, 1.0 - j_ndc.y, 1.0, 1.0);
+    let p10 = camera.projection_matrix_inverse * vec4f(1.0 - j_ndc.x, 1.0 - j_ndc.y, 1.0, 1.0);
+    let p01 = camera.projection_matrix_inverse * vec4f(-1.0 - j_ndc.x, -1.0 - j_ndc.y, 1.0, 1.0);
+    let r00 = (camera.view_matrix_inverse * vec4f(p00.xyz / p00.w, 0.0)).xyz;
+    let r10 = (camera.view_matrix_inverse * vec4f(p10.xyz / p10.w, 0.0)).xyz;
+    let r01 = (camera.view_matrix_inverse * vec4f(p01.xyz / p01.w, 0.0)).xyz;
+    wg_res_ray00 = r00;
+    wg_res_du = r10 - r00;
+    wg_res_dv = r01 - r00;
+  }
+  workgroupBarrier();
+
   let dims = view_params.size.xy;
   if (any(id.xy >= dims)) {
     return;
@@ -313,14 +374,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv = cloud_pixel_uv(id.xy, dims);
   let center_px = uv * vec2f(depth_dims);
 
-  // History reset / first frame: clean spatial reconstruction from contiguous packed cur_radiance (0 checkerboard!)
   if (!history_valid) {
     let cur_d = textureLoad(cur_depth, low_coord, 0);
     if (stride <= 1u) {
       textureStore(out_radiance, pixel, textureLoad(cur_radiance, low_coord, 0));
       textureStore(out_depth, pixel, cur_d);
     } else {
-      let smooth_r = textureSampleLevel(cur_radiance, linear_sampler, uv, 0.0);
+      let phase_off = vec2f(f32(phase % stride), f32(phase / stride)) + vec2f(0.5);
+      let low_uv = clamp(
+        (vec2f(id.xy) + vec2f(0.5) - phase_off) / (vec2f(render_dims) * f32(stride)) + vec2f(0.5) / vec2f(render_dims),
+        vec2f(0.5) / vec2f(render_dims),
+        vec2f(1.0) - vec2f(0.5) / vec2f(render_dims)
+      );
+      let smooth_r = textureSampleLevel(cur_radiance, linear_sampler, low_uv, 0.0);
       textureStore(out_radiance, pixel, vec4f(max(smooth_r.rgb, vec3f(0.0)), clamp(smooth_r.a, 0.0, 1.0)));
       textureStore(out_depth, pixel, cur_d);
     }
@@ -329,22 +395,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   let jitter_ndc = camera.projection_matrix[2].xy;
   let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) - jitter_ndc;
-  let near_view = camera.projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
-  let view_dir = normalize((camera.view_matrix_inverse * vec4f(normalize(near_view.xyz / near_view.w), 0.0)).xyz);
+  let view_dir = normalize(wg_res_ray00 + uv.x * wg_res_du + uv.y * wg_res_dv);
   let cam_world = camera.transform[3].xyz;
 
-  // 3x3 neighborhood moment variance statistics (Takram varianceClipping.glsl) on contiguous cur_radiance!
   let cur_r = textureLoad(cur_radiance, low_coord, 0);
   let cur_d = textureLoad(cur_depth, low_coord, 0);
-  var m1 = vec4f(0.0);
-  var m2 = vec4f(0.0);
-  var hard_min = vec4f(1e30);
-  var hard_max = vec4f(-1e30);
-  var fallback_r = vec4f(0.0);
-  var fallback_w = 0.0;
+  var m1 = cur_r;
+  var m2 = cur_r * cur_r;
+  var hard_min = cur_r;
+  var hard_max = cur_r;
+  var fallback_r = cur_r;
+  var fallback_w = 1.0;
 
   for (var oy = -1; oy <= 1; oy++) {
     for (var ox = -1; ox <= 1; ox++) {
+      if (ox == 0 && oy == 0) {
+        continue;
+      }
       let nc = clamp(low_coord + vec2i(ox, oy), vec2i(0), render_dims - vec2i(1));
       let nr = textureLoad(cur_radiance, nc, 0);
       m1 += nr;
@@ -356,13 +423,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       fallback_w += sw;
     }
   }
-  let mean = m1 / 9.0;
-  let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec4f(0.0)));
-  let spatial_fallback = select(cur_r, fallback_r / fallback_w, fallback_w > 0.0);
+  let mean = m1 * (1.0 / 9.0);
+  let sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec4f(0.0)));
+  let spatial_fallback = fallback_r * (1.0 / fallback_w);
 
-  // Closest fragment depth selection (Takram getClosestFragment) for crisp parallax reprojection
-  let closest_d = cloud_get_closest_fragment(low_coord, render_dims);
-  let est_depth_km = select(closest_d.x, cur_d.x, is_active && cur_d.w > 0.5);
+  var est_depth_km = cur_d.x;
+  if (!(is_active && cur_d.w > 0.5)) {
+    est_depth_km = cloud_get_closest_fragment_depth(low_coord, render_dims, cur_d);
+  }
   let rep_dist_m = clamp(est_depth_km * 1000.0, 500.0, 120000.0);
 
   // Reproject representative cloud world point (accounting for wind advection) into previous frame UV
@@ -863,10 +931,21 @@ export class CloudView {
     const resPipe = this.resolvePipe.requirePrepared();
     const depthView = depth.createView();
     const hzbView = hzb !== null ? hzb.createView() : this.ensureDummyHzb();
-    const curRadView = p.luminance.createView();
-    const curDepView = p.transmission.createView();
+    const directResetFullGrid = !history.valid;
+    const outRadView = history.outputRadiance.createView();
+    const outDepView = history.outputDepth.createView();
+    const curRadView = directResetFullGrid ? outRadView : p.luminance.createView();
+    const curDepView = directResetFullGrid ? outDepView : p.transmission.createView();
+    const activeParams = directResetFullGrid
+      ? command.allocateTransientBufferAndLoad(
+          new Uint32Array([w, h, this.internalWidth, this.divisor, this.internalHeight, w, h, 1]).buffer,
+          GPUBufferUsage.UNIFORM
+        )
+      : p.parameters;
+    const dispatchW = directResetFullGrid ? w : renderW;
+    const dispatchH = directResetFullGrid ? h : renderH;
 
-    // Pass 1: Cloud/Raymarch (tightly packed renderW x renderH active sub-pixel lattice)
+    // Pass 1: Cloud/Raymarch (full w x h on reset frames directly into output; packed renderW x renderH in steady state)
     const rayGroup0 = this.device.createBindGroup({
       layout: this.rayGroup0Layout!,
       entries: cloudEntries(selection, 0, false),
@@ -876,7 +955,7 @@ export class CloudView {
       entries: [
         { binding: 0, resource: { buffer: camera } },
         { binding: 1, resource: { buffer: environmentParameters } },
-        { binding: 2, resource: { buffer: p.parameters } },
+        { binding: 2, resource: { buffer: activeParams } },
         { binding: 3, resource: { buffer: history.settings } },
         { binding: 4, resource: transmittanceView },
         { binding: 5, resource: aerialView },
@@ -892,33 +971,35 @@ export class CloudView {
     rayPass.setPipeline(rayPipe);
     rayPass.setBindGroup(0, rayGroup0);
     rayPass.setBindGroup(1, rayGroup1);
-    rayPass.dispatchWorkgroups(Math.ceil(renderW / 8), Math.ceil(renderH / 8), 1);
+    rayPass.dispatchWorkgroups(Math.ceil(dispatchW / 8), Math.ceil(dispatchH / 8), 1);
     rayPass.end();
 
-    // Pass 2: Cloud/TemporalResolve (Takram 5-tap Catmull-Rom + 3x3 variance clipAABB + getClosestFragment)
-    const resGroup0 = this.device.createBindGroup({
-      layout: this.resolveGroup0Layout!,
-      entries: [
-        { binding: 0, resource: { buffer: camera } },
-        { binding: 1, resource: { buffer: history.previousCamera } },
-        { binding: 2, resource: { buffer: p.parameters } },
-        { binding: 3, resource: { buffer: history.settings } },
-        { binding: 4, resource: curRadView },
-        { binding: 5, resource: curDepView },
-        { binding: 6, resource: history.previousRadiance.createView() },
-        { binding: 7, resource: history.previousDepth.createView() },
-        { binding: 8, resource: this.linearSampler! },
-        { binding: 9, resource: depthView },
-        { binding: 10, resource: history.outputRadiance.createView() },
-        { binding: 11, resource: history.outputDepth.createView() },
-        { binding: 12, resource: hzbView },
-      ],
-    });
-    const resPass = beginNativeComputePass(command, 260, { label: "Cloud/TemporalResolve" });
-    resPass.setPipeline(resPipe);
-    resPass.setBindGroup(0, resGroup0);
-    resPass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8), 1);
-    resPass.end();
+    // Pass 2: Cloud/TemporalResolve (skipped when directResetFullGrid already wrote full-grid output)
+    if (!directResetFullGrid) {
+      const resGroup0 = this.device.createBindGroup({
+        layout: this.resolveGroup0Layout!,
+        entries: [
+          { binding: 0, resource: { buffer: camera } },
+          { binding: 1, resource: { buffer: history.previousCamera } },
+          { binding: 2, resource: { buffer: p.parameters } },
+          { binding: 3, resource: { buffer: history.settings } },
+          { binding: 4, resource: curRadView },
+          { binding: 5, resource: curDepView },
+          { binding: 6, resource: history.previousRadiance.createView() },
+          { binding: 7, resource: history.previousDepth.createView() },
+          { binding: 8, resource: this.linearSampler! },
+          { binding: 9, resource: depthView },
+          { binding: 10, resource: outRadView },
+          { binding: 11, resource: outDepView },
+          { binding: 12, resource: hzbView },
+        ],
+      });
+      const resPass = beginNativeComputePass(command, 260, { label: "Cloud/TemporalResolve" });
+      resPass.setPipeline(resPipe);
+      resPass.setBindGroup(0, resGroup0);
+      resPass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8), 1);
+      resPass.end();
+    }
 
     this.resolved = [history.outputRadiance, history.outputDepth];
     this.temporal.finish(command, camera);

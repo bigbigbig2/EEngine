@@ -124,14 +124,17 @@ export class CloudTemporal {
     if (this.pending) {
       throw new Error("CloudTemporal already staged");
     }
-    const phase =
-      stride === 1
-        ? 0
-        : stride === 4
-          ? BAYER_4X4_ORDER[this.step % 16]!
-          : BAYER_2X2_ORDER[this.step % 4]!;
     const valid =
       this.valid && !reset && key === this.key && time >= this.time && time - this.time <= 1.0;
+    // Full-rate (stride = 1) raymarch on cold start / explicit reset (camera cut, post-lightning frame)
+    // eliminates 2x2 Bayer quarter-res subsampling phase drift with 0 B extra VRAM and 0.00 ms steady-state cost.
+    const activeStride: 1 | 2 | 4 = valid ? stride : 1;
+    const phase =
+      activeStride === 1
+        ? 0
+        : activeStride === 4
+          ? BAYER_4X4_ORDER[this.step % 16]!
+          : BAYER_2X2_ORDER[this.step % 4]!;
     const deltaWindX = valid ? windAdvectXZ[0] - this.prevWindAdvect[0] : 0;
     const deltaWindZ = valid ? windAdvectXZ[1] - this.prevWindAdvect[1] : 0;
 
@@ -139,13 +142,13 @@ export class CloudTemporal {
     recordNativeFact(command.gpu_encoder, "weather.time", time);
 
     // 32-byte uniform (2 vec4f):
-    // [0]: x = valid ? (1 + cycle) : 0, y = phase, z = stride, w = step % 64
+    // [0]: x = valid ? (1 + cycle) : 0, y = phase, z = activeStride, w = step % 64
     // [1]: x = deltaWindX, y = deltaWindZ, z = dt, w = hzbMip (< 0 disables HZB path)
     const cycle = valid ? 1 + (Math.floor(this.step / (stride * stride)) % 4096) : 0;
     const settingsData = new Float32Array([
       cycle,
       phase,
-      stride,
+      activeStride,
       this.step & 63,
       deltaWindX,
       deltaWindZ,
@@ -166,7 +169,7 @@ export class CloudTemporal {
       previousCamera: this.camera!,
       settings,
       phase,
-      stride,
+      stride: activeStride,
       valid,
     };
 
