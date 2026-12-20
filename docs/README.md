@@ -34,7 +34,6 @@ verifies:
 | 确认产品边界、WebGPU 能力线与不变量 | [产品边界](PRODUCT.md) · [WebGPU 能力合同](WEBGPU.md) · [Native Shading 不变量](architecture/native-shading.md) |
 | 查稳定格式 ABI、ADR 与上游移植出处 | [规范](specs/README.md) · [ADR](adr/README.md) · [来源账本](porting/README.md) |
 | 选验证命令、理解诊断脚本与门禁退出码 | [验证入口](VALIDATION.md) · [诊断工具说明](../tools/diagnostics/README.md) |
-| 查看编辑器与业务交互 SDK 独立设计 | [EEngine 编辑器与交互 SDK 设计](design/eengine-editor-sdk-2026-12.md) |
 | 查专题测评历史快照 | [2026-12-10 Cycles 观感对标基线](reports/2026-12-10-cycles-parity-baseline/README.md) |
 | 回查已归档的旧方案与历史教训（不作现役依据） | [历史架构摘要](architecture/history-summary.md) · `docs/history/` |
 

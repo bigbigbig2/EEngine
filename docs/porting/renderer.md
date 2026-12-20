@@ -21,7 +21,6 @@ verifies:
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/render/environment/FogView.ts
-    - engine/src/render/environment/LightShaftsPass.ts
     - engine/src/render/assets/fog/source.json
     - engine/src/render/environment/CloudResources.ts
     - engine/src/render/environment/CloudView.ts
