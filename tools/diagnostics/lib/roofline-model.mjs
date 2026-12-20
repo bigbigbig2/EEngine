@@ -990,16 +990,19 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("LightShafts/"),
-    eval: (c) => ({
-      activeElements: c.quarterPixels,
-      unit: "quarter-px",
-      readBytes: c.quarterPixels * 8,
-      writeBytes: c.quarterPixels * 8,
-      flops: c.quarterPixels * 96,
-      texels: c.quarterPixels * 8,
-      note: "Legacy screen-space radial light shafts (superseded when Froxel volumetric fog is active)"
-    })
+    match: (k) => k.includes("WorldWeatherClipmap/"),
+    eval: () => {
+      const cells = 512 * 512;
+      return {
+        activeElements: cells,
+        unit: "clipmap-texels",
+        readBytes: cells * 12,
+        writeBytes: cells * 8,
+        flops: cells * 72,
+        texels: cells * 2,
+        note: "M5 persistent 512x512 camera-anchored WorldWeatherClipmap spatial wetness/puddle/snow/eave integration"
+      };
+    }
   },
   {
     match: (k) => k.includes("VsmReceiverDemandPass/") || k.includes("LocalVSM/demand"),
@@ -1701,6 +1704,14 @@ export const FEATURE_OWNERS = Object.freeze({
   clouds: {
     passPatterns: [/^Cloud/i],
     memoryOwners: ["Cloud", "Cloud/Resources", "Cloud/View", "Cloud/Temporal", "CloudPass", "CloudIBL"]
+  },
+  fog: {
+    passPatterns: [/^FogView\//i, /volumetricfog/i, /froxel.*fog/i],
+    memoryOwners: ["FogView", "VolumetricFog", "HeightFog", "FogResources"]
+  },
+  glass: {
+    passPatterns: [/SolidGlassRefract/i, /^Caustics\//i, /RefractiveCaustics/i],
+    memoryOwners: ["SolidGlassRefractionPass", "RefractiveCausticsPass"]
   },
   precipitation: {
     passPatterns: [/precipitation/i, /lightning/i],

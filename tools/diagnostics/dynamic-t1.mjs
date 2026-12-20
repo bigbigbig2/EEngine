@@ -24,6 +24,11 @@ import { evaluateCameraTrajectory } from "./video-parity.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
+function releaseTypedBuffer(v) {
+  try {
+    if (v?.buffer instanceof ArrayBuffer && !v.buffer.detached) v.buffer.transfer(0);
+  } catch {}
+}
 const OFF = { shutterAuto: false, movingBox: false, alcoveLightOrbit: false, specularRibbonSweep: false };
 const W709 = [0.2126, 0.7152, 0.0722];
 export const EVENTS = Object.freeze({
@@ -94,6 +99,20 @@ export const EVENTS = Object.freeze({
   "m1-m4-gallery-sweep": {
     kind: "camera-spline",
     defaultPoses: ["gallery-corridor", "gallery-corridor-end"],
+    dynamics: OFF,
+    movedCheck: "cameraMovedEveryFrame"
+  },
+  // M5 60 FPS dynamic sequence #1: 24h sunrise -> noon -> dusk -> moonlit night sweep + clear -> thunderstorm -> snowfall evolution.
+  "weather-24h-storm-cycle": {
+    kind: "scene",
+    defaultPose: "weather-24h-storm-cycle",
+    dynamics: { shutterAuto: true, movingBox: false, alcoveLightOrbit: false, specularRibbonSweep: false },
+    movedCheck: "worldMovedEveryFrame"
+  },
+  // M5 60 FPS dynamic sequence #2: continuous camera glide through fogged gallery corridor past thin, nested, and thick refractive glass.
+  "glass-fog-corridor-sweep": {
+    kind: "camera-spline",
+    defaultPoses: ["glass-fog-corridor-start", "glass-fog-corridor-end"],
     dynamics: OFF,
     movedCheck: "cameraMovedEveryFrame"
   }
@@ -313,16 +332,23 @@ async function main() {
     display = await engineDisplayTransform(REPO_ROOT, await captureDisplayState(session));
     let cachedSkyBake = null;
     const grab = async (label, phase) => {
-      const wantCh = usePreTaaTap
-        ? ["pre_taa_hdr", "post_translucency_hdr", "linear_hdr", "depth_linear"]
-        : g6Armed
-          ? ["post_translucency_hdr", "linear_hdr", "depth_linear"]
-          : ["linear_hdr", "depth_linear"];
-      const ch = await captureChannels(session, wantCh, { float32: false });
-      const usePreTap = usePreTaaTap && Boolean(ch.pre_taa_hdr?.available);
-      const useG6 = !usePreTap && Boolean(ch.post_translucency_hdr?.available);
-      hdrChannelUsed = usePreTap ? "pre_taa_hdr" : useG6 ? "post_translucency_hdr" : "linear_hdr";
-      const hdrRec = usePreTap ? ch.pre_taa_hdr : useG6 ? ch.post_translucency_hdr : ch.linear_hdr;
+      // Request only the single needed HDR channel (meta.camera is attached to every channel result);
+      // avoids 3x GPU readback + ~66 MB unused depth_linear/linear_hdr base64 CDP payload per frame.
+      const primaryCh = usePreTaaTap ? "pre_taa_hdr" : g6Armed ? "post_translucency_hdr" : "linear_hdr";
+      let ch = await captureChannels(session, [primaryCh], { float32: false });
+      let hdrRec = ch[primaryCh];
+      hdrChannelUsed = primaryCh;
+      if (!hdrRec?.available && primaryCh !== "post_translucency_hdr" && g6Armed) {
+        ch = await captureChannels(session, ["post_translucency_hdr"], { float32: false });
+        hdrRec = ch.post_translucency_hdr;
+        hdrChannelUsed = "post_translucency_hdr";
+      }
+      if (!hdrRec?.available && hdrChannelUsed !== "linear_hdr") {
+        ch = await captureChannels(session, ["linear_hdr"], { float32: false });
+        hdrRec = ch.linear_hdr;
+        hdrChannelUsed = "linear_hdr";
+      }
+      if (!hdrRec?.available) throw new Error(`capture ${label}: no HDR channel available (${hdrRec?.reason ?? "missing"})`);
       const exported = await exportSceneForCycles(session, {
         environmentRadiance: pose.environmentRadiance ?? caseDef.t1?.environmentRadiance ?? null
       });
@@ -347,7 +373,7 @@ async function main() {
           exported.desc.sun.irradiance = [...cachedSkyBake.groundSunIrradiance];
         }
       }
-      width = hdrRec.width; height = hdrRec.height; camera = ch.depth_linear.meta.camera;
+      width = hdrRec.width; height = hdrRec.height; camera = hdrRec.meta.camera;
       const geomBytes = bytesOf(exported.geom);
       const geomHash = sha(geomBytes);
       const lightHash = lightHashOf(exported.desc);
@@ -461,6 +487,13 @@ async function main() {
       if (r.status === "VALID") c.cycles = loadT1(r.dir).main.combined;
       log("cycles", { label: c.label, status: r.status, tier: args.reference ? "judge" : "iterate", cached: r.cached ?? null, wallMs: r.wallMs ?? null, reason: r.reason ?? null });
     }
+    // Release per-frame exported geometry immediately after Cycles consumes it (environmentMap may be shared across frames).
+    releaseTypedBuffer(c.exported?.geom);
+    c.exported = null;
+  }
+  for (const c of caps) {
+    releaseTypedBuffer(c.environmentMap?.data);
+    c.environmentMap = null;
   }
   const valid = caps.filter((c) => c.cycles);
   const pre = caps.find((c) => c.label === "pre");
@@ -565,6 +598,19 @@ async function main() {
     writeFileSync(join(framesDir, `${anchor}_engine.png`), encodePng(width, height, display.apply(c.engine, width, height)));
     writeFileSync(join(framesDir, `${anchor}_ref.png`), encodePng(width, height, display.apply(c.cycles, width, height)));
   }
+  // Immediately detach & unmap large float32 frame buffers (~350-700 MiB) back to the OS before spawning video-metrics.py.
+  for (const c of caps) {
+    releaseTypedBuffer(c.engine);
+    releaseTypedBuffer(c.cycles);
+    releaseTypedBuffer(c.cyclesHalfA);
+    releaseTypedBuffer(c.cyclesHalfB);
+    c.engine = null;
+    c.cycles = null;
+    c.cyclesHalfA = null;
+    c.cyclesHalfB = null;
+    c.exported = null;
+    c.environmentMap = null;
+  }
   writeFileSync(
     join(outRoot, "video-summary.json"),
     JSON.stringify(
@@ -590,7 +636,7 @@ async function main() {
   let video = null;
   try {
     const py = JSON.parse(readFileSync(resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json"), "utf8")).pythonAudit;
-    const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), outRoot], { encoding: "utf8", env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" }, timeout: 20 * 60_000 });
+    const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), outRoot], { encoding: "utf8", env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8", PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True" }, timeout: 20 * 60_000 });
     const line = (r.stdout ?? "").split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((j) => j?.stage === "video-metrics");
     video = line
       ? {

@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
 import {
@@ -76,6 +77,7 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: M4ViewId = initialView;
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 let motionSeconds = 0;
@@ -196,6 +198,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -235,6 +239,61 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView, true);
+  if (query.get("preset") && query.get("ecp") !== "1") {
+    setLightPreset(query.get("preset")!);
+  }
+  const applyPresetInteractive = (preset: string) => {
+    setLightPreset(preset);
+    if (renderer) {
+      const curAo = renderer.ambientOcclusionSettings;
+      renderer.setAmbientOcclusionSettings({ ...curAo, enabled: preset === "furnace" ? false : aoEnabled });
+      renderer.invalidateTemporalHistory();
+    }
+  };
+  hud = mountRangeHud({
+    badge: "M4 靶场",
+    title: "混合镜面反射与粗糙度连续",
+    caseId: "pg-range-reflections",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    views: (Object.keys(M4_VIEWS) as M4ViewId[]).map((id) => ({ id, label: M4_VIEWS[id].label })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => {
+      const vid = id as M4ViewId;
+      setView(vid, true);
+      applyPresetInteractive(M4_VIEWS[vid].defaultPreset);
+    },
+    presets: [
+      { id: "sun-refl", label: "阳光粗糙度/清漆" },
+      { id: "offscreen-sun", label: "100% 屏外红墙强光" },
+      { id: "overflow-sun", label: "满屏镜面溢出走廊" },
+      { id: "dynamic-cross", label: "动态横穿镜面" },
+      { id: "furnace", label: "T3 14球封闭白炉" }
+    ],
+    getCurrentPreset: () => getPreset(),
+    onSelectPreset: applyPresetInteractive,
+    extraToggles: [
+      {
+        id: "lamp",
+        label: "局部点光 (L)",
+        read: () => lampOn,
+        write: (on) => {
+          lampOn = on;
+          setLampPower(on ? 18 : 0);
+          renderer?.invalidateTemporalHistory();
+        }
+      }
+    ],
+    isDynamicsActive: () => dynamics.movingBox || dynamics.specularRibbonSweep || dynamics.alcoveLightOrbit,
+    onToggleDynamics: (next) => setDynamics({ movingBox: next, specularRibbonSweep: next, alcoveLightOrbit: next }),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60),
+    extraCommands: [
+      { label: "M4 反射连续性与溢出专项门禁", command: "node tools/diagnostics/m4-reflection-stress.mjs" }
+    ]
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();

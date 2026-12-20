@@ -1,0 +1,6 @@
+{
+  "id": "emerald-metropolis",
+  "title": "Grand Coastal Metropolis v7.0 · 写实滨海大都会",
+  "description": "50×50 大尺度写实滨海大都会（12km 山脉/河谷/海湾地貌 + 256 块 2049² 水力侵蚀地形）：OEGPACK V7 + 10-bit AVIF→GPU BC7/BC5/BC4 转码、三平面悬崖材质图、8K Virtual Texture、弯曲河谷高架桥、屋顶生态与 VSM 阴影。",
+  "tags": ["integrated", "city", "open-world", "terrain", "virtual-texture", "virtual-geometry", "vsm", "offline-cook", "webgpu"]
+}

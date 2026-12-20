@@ -1,0 +1,6 @@
+{
+  "id": "range-m1-m4-showcase",
+  "title": "M1–M4 Showcase Range · 全材质多跳光照与动态反射联调靶场",
+  "description": "M1–M4 综合动态联调靶场（Grand Sunlit Atelier & Kinetic Gallery）：同时压测 OpenPBR 1.1 全闭包与 2K VT / SW-OMM 镂空青铜格栅（M1）、斜射太阳 VSM+CWBVH-8 与 18 盏动态局部光（M2）、深红/钴蓝壁龛多跳 GI 与 32-bit VBAO（M3），以及带纹理大理石/水磨石全粗糙度反射、屏外天井镜与曲面清漆动态雕塑（M4）。",
+  "tags": ["range", "m1", "m2", "m3", "m4", "showcase", "openpbr", "gi", "reflections", "diagnostics", "webgpu"]
+}

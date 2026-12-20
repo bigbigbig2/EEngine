@@ -1,0 +1,6 @@
+{
+  "id": "range-weather-glass",
+  "title": "M5 Weather & Glass Range · 大气、云雾、天气与折射焦散靶场",
+  "description": "M5 物理大气、体积云雾、空间天气与折射焦散专治靶场：覆盖厚双凸透镜/棱镜/有色高脚杯与磨砂阶梯折射焦散、薄壁窗与嵌套容器室内零漏蓝天折射、512² WorldWeatherClipmap 屋檐干湿零渗透与水膜清漆、3D Froxel 云隙光束与密室零漏雾，以及 24h 雷暴闪电动态过渡。",
+  "tags": ["range", "m5", "atmosphere", "clouds", "volumetric-fog", "weather", "refraction", "caustics", "diagnostics", "webgpu"]
+}

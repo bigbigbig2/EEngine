@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
@@ -65,6 +66,7 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: M3ViewId = initialView;
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 let motionSeconds = 0;
@@ -181,6 +183,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -215,6 +219,49 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView, true);
+  if (query.get("preset") && query.get("ecp") !== "1") {
+    setLightPreset(query.get("preset")!);
+  }
+  hud = mountRangeHud({
+    badge: "M3 靶场",
+    title: "近场 VBAO 与多跳 GI",
+    caseId: "pg-range-gi-ao",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    views: (Object.keys(M3_VIEWS) as M3ViewId[]).map((id, i) => ({ id, label: M3_VIEWS[id].label, shortcut: String(i + 1) })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => setView(id as M3ViewId, true),
+    presets: [
+      { id: "sun-gi", label: "阳光色溢 GI" },
+      { id: "cornell-lamp", label: "Cornell 室内暖灯" },
+      { id: "offscreen-sun", label: "屏外红墙强阳光" },
+      { id: "furnace", label: "T3 封闭腔多跳白炉" },
+      { id: "dynamic-gi", label: "动态推拉门+天窗" }
+    ],
+    getCurrentPreset: () => getPreset(),
+    onSelectPreset: (id) => {
+      setLightPreset(id);
+      renderer?.invalidateTemporalHistory();
+    },
+    extraToggles: [
+      {
+        id: "lamp",
+        label: "室内点光 (L)",
+        read: () => lampOn,
+        write: (on) => {
+          lampOn = on;
+          setLampPower(on ? 18 : 0);
+          renderer?.invalidateTemporalHistory();
+        }
+      }
+    ],
+    isDynamicsActive: () => dynamics.shutterAuto || dynamics.movingBox || dynamics.alcoveLightOrbit,
+    onToggleDynamics: (next) => setDynamics({ shutterAuto: next, movingBox: next, alcoveLightOrbit: next }),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60)
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();

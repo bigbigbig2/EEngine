@@ -382,6 +382,16 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
     const snap = env.snapshot();
     const vsmLightSize = Number(bridge.renderer?.vsmSettings?.lightSize ?? 1.0);
     const sunAngularDiameterDeg = (2 * Math.atan(Math.max(0.0005, vsmLightSize * 0.00465)) * 180) / Math.PI;
+    const hf = scene.volumetrics?.heightFog;
+    const hfMaxExt = hf?.enabled ? Math.max(Number(hf.extinction?.[0] ?? 0), Number(hf.extinction?.[1] ?? 0), Number(hf.extinction?.[2] ?? 0)) : 0;
+    const volumetrics = hf?.enabled && hfMaxExt >= 1e-3 ? {
+      scattering: [Number(hf.scattering?.[0] ?? 0), Number(hf.scattering?.[1] ?? 0), Number(hf.scattering?.[2] ?? 0)],
+      extinction: [Number(hf.extinction?.[0] ?? 0), Number(hf.extinction?.[1] ?? 0), Number(hf.extinction?.[2] ?? 0)],
+      baseHeight: Number(hf.baseHeight ?? 0),
+      heightFalloff: Number(hf.heightFalloff ?? 0),
+      g: Number(hf.g ?? 0),
+      maxDistance: Number(hf.maxDistance ?? 120)
+    } : null;
     return {
       geomBase64: b64(all),
       textures,
@@ -394,6 +404,7 @@ export async function exportSceneForCycles(session, { environmentRadiance = null
         directionalLights: directionals,
         sun: { enabled: !!env.solarEnabled, direction: [...snap.sunDirectionWorld], irradiance: [...snap.sunIrradiance], angularDiameterDeg: sunAngularDiameterDeg },
         environment: { source: env.source, constantRadiance: environmentRadiance },
+        ...(volumetrics ? { volumetrics } : {}),
         warnings
       }
     };

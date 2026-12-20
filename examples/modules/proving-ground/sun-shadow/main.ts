@@ -3,6 +3,7 @@
 // alpha) so the T0 analytic oracle is exact. Automation hook: window.provingGround (see
 // tools/diagnostics/browser/adapters.mjs). Not a gallery example: no example.json on purpose.
 import { ExampleLoadingScreen } from "../../../shared/loading-screen.ts";
+import { mountRangeHud } from "../../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../../shared/sssr-preset.ts";
 import { VSM_DEMO_PRESET } from "../../../shared/vsm-controls.ts";
@@ -99,6 +100,9 @@ let renderer: Renderer | undefined;
 let ready = false;
 let failure: string | null = null;
 let sun: [number, number] = [45, 60];
+let activeViewId = (query.get("view") && query.get("view")! in VIEWS ? query.get("view")! : "overview");
+let activeSunPreset = "45,60";
+let isPaused = paused;
 const gpuErrors: string[] = [];
 
 function setSun(elevationDeg: number, azimuthDeg: number): void {
@@ -163,14 +167,58 @@ async function start(): Promise<void> {
   setSun(sun[0], sun[1]);
   resize();
   await loader.prepare(renderer, scene);
-  const initial = VIEWS.overview!;
+  const initial = VIEWS[activeViewId] ?? VIEWS.overview!;
   setCamera(initial.position, initial.target, true);
   ready = true;
   phaseEl.textContent = "Ready";
+  const SUN_VIEW_LABELS: Record<string, string> = {
+    overview: "1. 全景总览 (overview)",
+    pillars: "2. 亚像素细柱排 (pillars)",
+    table: "3. 悬挑桌面与细桌腿接触影 (table)",
+    slant: "4. 35°×30° 斜切墙终结线 (slant)",
+    grazing: "5. 低掠射角接收面 (grazing)",
+    wall: "6. 背景墙垂直投射 (wall)"
+  };
+  mountRangeHud({
+    badge: "L3 专项",
+    title: "太阳 VSM 阴影边缘真值靶场",
+    caseId: "pg-l3-sun-shadow-edge",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: 3.2,
+    builtins: { gi: false, ao: false, sssr: false, vsm: true, autoExposure: false },
+    views: Object.keys(VIEWS).map((id, i) => ({ id, label: SUN_VIEW_LABELS[id] ?? id, shortcut: String(i + 1) })),
+    getCurrentView: () => activeViewId,
+    onSelectView: (id) => {
+      const v = VIEWS[id];
+      if (!v) return;
+      activeViewId = id;
+      setCamera(v.position, v.target, true);
+    },
+    presets: [
+      { id: "45,60", label: "标准太阳 (仰角45° 方位60°)" },
+      { id: "18,125", label: "低角度长斜影 (18° / 125°)" },
+      { id: "72,20", label: "近天顶陡峭影 (72° / 20°)" },
+      { id: "8,240", label: "极低掠射夕阳 (8° / 240°)" }
+    ],
+    getCurrentPreset: () => activeSunPreset,
+    onSelectPreset: (id) => {
+      activeSunPreset = id;
+      const [el, az] = id.split(",").map(Number);
+      setSun(el!, az!);
+      renderer?.invalidateTemporalHistory();
+    },
+    isPaused: () => isPaused,
+    onTogglePause: (next) => { isPaused = next; },
+    onStepFrame: () => frames(1),
+    extraCommands: [
+      { label: "运行 T0 解析阳光可见性对账", command: "node tools/diagnostics/run.mjs --case pg-l3-sun-shadow-edge" }
+    ]
+  });
   if (!paused) {
     const loop = () => {
       requestAnimationFrame(loop);
-      frames(1);
+      if (!isPaused) frames(1);
     };
     requestAnimationFrame(loop);
   }

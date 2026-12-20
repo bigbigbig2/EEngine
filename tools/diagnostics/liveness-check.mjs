@@ -57,6 +57,7 @@ export function parseLivenessArgs(argv) {
     pose: null,
     overrides: [],
     effects: {},
+    query: {},
     warmup: 128,
     settle: 28, // + 2 flushFrames + 4 avgFrames -> aligned to 16-frame Halton period
     avgFrames: 4,
@@ -79,6 +80,11 @@ export function parseLivenessArgs(argv) {
     } else if (a === "--effect") {
       const [k, v] = parseEffectEntry(String(argv[++i] ?? ""));
       o.effects[k] = v;
+    } else if (a === "--query") {
+      const spec = String(argv[++i] ?? "");
+      const eq = spec.indexOf("=");
+      if (eq <= 0) throw new Error(`--query expects key=value (got ${JSON.stringify(spec)})`);
+      o.query[spec.slice(0, eq).trim()] = spec.slice(eq + 1).trim();
     } else if (a === "--warmup") {
       o.warmup = Math.max(0, Number(argv[++i]));
     } else if (a === "--settle") {
@@ -384,7 +390,10 @@ async function main() {
   let session;
   try {
     session = await openSession({ viewport: caseDef.viewport });
-    await session.page.goto(`${session.origin}${adapter.url(caseDef)}`, { waitUntil: "domcontentloaded" });
+    const urlCaseDef = Object.keys(args.query).length
+      ? { ...caseDef, query: { ...(caseDef.query ?? {}), ...args.query } }
+      : caseDef;
+    await session.page.goto(`${session.origin}${adapter.url(urlCaseDef)}`, { waitUntil: "domcontentloaded" });
     await adapter.ready(session);
     await adapter.configure(session, caseDef);
     if (pose.lighting) await adapter.setLighting(session, pose.lighting);

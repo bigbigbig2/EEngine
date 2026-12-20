@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
@@ -63,6 +64,7 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: M2ViewId = initialView;
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 let motionSeconds = 0;
@@ -183,6 +185,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -217,6 +221,44 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView, true);
+  if (query.get("preset") && query.get("ecp") !== "1") {
+    setLightPreset(query.get("preset")!);
+  }
+  hud = mountRangeHud({
+    badge: "M2 靶场",
+    title: "直接光照与阴影",
+    caseId: "pg-range-direct-shadows",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    builtins: { fog: true },
+    views: (Object.keys(M2_VIEWS) as M2ViewId[]).map((id, i) => ({ id, label: M2_VIEWS[id].label, shortcut: String(i + 1) })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => setView(id as M2ViewId, true),
+    presets: [
+      { id: "sun-only", label: "纯太阳接触影" },
+      { id: "area-lights", label: "MegaLights 面光" },
+      { id: "local-vsm-8", label: "8灯 LocalVSM 面缝" },
+      { id: "stress-64", label: "64灯重叠压测" },
+      { id: "dynamic-all", label: "全动态综合" },
+      { id: "white-local-soft", label: "白板 Local 软影" },
+      { id: "white-mega-soft", label: "白板 Mega 软影" },
+      { id: "white-sun-slanted", label: "白板斜切太阳" }
+    ],
+    getCurrentPreset: () => getPreset(),
+    onSelectPreset: (id) => {
+      setLightPreset(id);
+      renderer?.invalidateTemporalHistory();
+    },
+    isDynamicsActive: () => dynamics.shutterAuto || dynamics.movingBox || dynamics.alcoveLightOrbit,
+    onToggleDynamics: (next) => setDynamics({ shutterAuto: next, movingBox: next, alcoveLightOrbit: next }),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60),
+    extraCommands: [
+      { label: "60 FPS 动态软影对账 (M2f)", command: "node tools/diagnostics/dynamic-t1.mjs --scenario direct-shadows-local-soft" }
+    ]
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();

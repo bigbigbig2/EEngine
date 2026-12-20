@@ -1,0 +1,6 @@
+{
+  "id": "simready-warehouse",
+  "title": "SimReady Warehouse · 实时类光追工业仓储",
+  "description": "NVIDIA Physical AI SimReady Warehouse 完整 7 分区（96×63×12 m，30,077 实例，156.9M 渲染三角面）：Scheme S 实时多反弹 GI、12 路静态缓存高棚灯 Local VSM 软阴影、BendSSS 多光源接触阴影、SSSR 地面反射、AgX + Local Exposure 与 FSR3 超分。",
+  "tags": ["integrated", "warehouse", "simready", "gi", "vsm", "local-lights", "sssr", "xegtao", "fsr3", "offline-cook", "webgpu"]
+}

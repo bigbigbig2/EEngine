@@ -417,11 +417,29 @@ def build_meshes(desc, geom, contact_ao_distance, imgs=None, glass_names=(), dir
         nrm = np.frombuffer(geom, dtype="<f4", count=tri * 9, offset=m["normalOffset"]).reshape(-1, 3)
         verts = np.stack([pos[:, 0], -pos[:, 2], pos[:, 1]], axis=1)
         norms = np.stack([nrm[:, 0], -nrm[:, 2], nrm[:, 1]], axis=1)
+        # Weld vertices sharing identical position & smooth normal so Cycles MNEE sees continuous vertex normals.
+        # Only enable Cycles MNEE (`is_smooth_curved`) on strictly smooth closed manifolds with ZERO normal-split
+        # seams (`len(uniq_v) == len(uniq_pos)`): flat-capped cylinders, faceted prisms, and sharp-rimmed goblets
+        # lose 91-100% of caustic energy under Cycles MNEE and must use unbiased path tracing instead.
+        pos_key = np.round(verts * 1e4).astype(np.int64)
+        vkey = np.hstack([pos_key, np.round(norms * 1e3).astype(np.int64)])
+        uniq_pos = np.unique(pos_key, axis=0)
+        uniq_v, inv_v = np.unique(vkey, axis=0, return_inverse=True)
+        is_smooth_curved = len(uniq_v) < len(verts) and len(uniq_v) == len(uniq_pos) and tri >= 24
+        if is_smooth_curved:
+            first_v = np.zeros(len(uniq_v), dtype=np.int64)
+            for vi in range(len(verts) - 1, -1, -1):
+                first_v[inv_v[vi]] = vi
+            uniq_coords = verts[first_v]
+            loop_vidx = inv_v.astype(np.int32)
+        else:
+            uniq_coords = verts
+            loop_vidx = np.arange(len(verts), dtype=np.int32)
         me = bpy.data.meshes.new(m["name"] or "mesh")
-        me.vertices.add(len(verts))
-        me.vertices.foreach_set("co", verts.astype(np.float32).ravel())
+        me.vertices.add(len(uniq_coords))
+        me.vertices.foreach_set("co", uniq_coords.astype(np.float32).ravel())
         me.loops.add(len(verts))
-        me.loops.foreach_set("vertex_index", np.arange(len(verts), dtype=np.int32))
+        me.loops.foreach_set("vertex_index", loop_vidx)
         me.polygons.add(tri)
         me.polygons.foreach_set("loop_start", np.arange(0, len(verts), 3, dtype=np.int32))
         me.polygons.foreach_set("loop_total", np.full(tri, 3, dtype=np.int32))
@@ -441,6 +459,8 @@ def build_meshes(desc, geom, contact_ao_distance, imgs=None, glass_names=(), dir
         infos.append(info)
         ob = bpy.data.objects.new(m["name"] or "mesh", me)
         ob.visible_shadow = bool(m.get("castShadow", True))
+        ob["t1_is_smooth_curved"] = bool(is_smooth_curved)
+        ob["t1_transmission"] = float(m["material"].get("transmission", 0.0))
         if direct_ibl:
             # Pure direct+IBL surface domain: keep camera hits & direct-light shadows intact,
             # while letting bounce-1 BSDF rays escape cleanly to the unoccluded World IBL (zero mesh-to-mesh GI/SSSR).
@@ -499,10 +519,142 @@ def set_world_map(scene, scene_dir, env):
     return bg
 
 
-def set_world_from_desc(scene, desc, scene_dir):
-    if desc.get("environmentMap"):
-        return set_world_map(scene, scene_dir, desc["environmentMap"])
-    return set_world(scene, desc["environment"]["constantRadiance"])
+def attach_world_height_fog(scene, desc, geom):
+    vol = desc.get("volumetrics")
+    if not vol or scene.world is None or not scene.world.use_nodes:
+        return None
+    scat = [max(0.0, float(x)) for x in vol.get("scattering", [0, 0, 0])]
+    ext = [max(scat[i], float(vol.get("extinction", [0, 0, 0])[i])) for i in range(3)]
+    s_max = max(scat)
+    # Cycles ShaderNodeVolumeScatter already has sigma_t = s_max (built-in absorption = s_max - scat[i]),
+    # so VolumeAbsorption must only add the remaining extinction max(0, ext[i] - s_max) without double-counting.
+    abso = [max(0.0, ext[i] - (s_max if s_max > 1e-6 else 0.0)) for i in range(3)]
+    a_max = max(abso)
+    if s_max <= 1e-6 and a_max <= 1e-6:
+        return None
+    # Bound volume to padded mesh AABB (in Blender coords x=X, y=-Z, z=Y) so distant SUN/sky aren't extinguished from infinity
+    bmin = np.array([-60.0, -60.0, -5.0], dtype=np.float64)
+    bmax = np.array([60.0, 60.0, 30.0], dtype=np.float64)
+    if len(geom) >= 36 and desc.get("meshes"):
+        mins, maxs = [], []
+        for m in desc["meshes"]:
+            tri = int(m.get("triangles", 0))
+            if tri <= 0:
+                continue
+            pos = np.frombuffer(geom, dtype="<f4", count=tri * 9, offset=m["positionOffset"]).reshape(-1, 3)
+            vb = np.stack([pos[:, 0], -pos[:, 2], pos[:, 1]], axis=1)
+            mins.append(vb.min(axis=0))
+            maxs.append(vb.max(axis=0))
+        if mins:
+            bmin = np.minimum.reduce(mins) - 1.0
+            bmax = np.maximum.reduce(maxs) + 1.0
+    nt = scene.world.node_tree
+    out_node = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None)
+    if out_node is None:
+        return None
+    geo_n = nt.nodes.new("ShaderNodeNewGeometry")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(geo_n.outputs["Position"], sep.inputs["Vector"])
+
+    def axis_in_range(sock, lo_v, hi_v):
+        ge = nt.nodes.new("ShaderNodeMath")
+        ge.operation = "GREATER_THAN"
+        nt.links.new(sock, ge.inputs[0])
+        ge.inputs[1].default_value = float(lo_v)
+        le = nt.nodes.new("ShaderNodeMath")
+        le.operation = "LESS_THAN"
+        nt.links.new(sock, le.inputs[0])
+        le.inputs[1].default_value = float(hi_v)
+        mul = nt.nodes.new("ShaderNodeMath")
+        mul.operation = "MULTIPLY"
+        nt.links.new(ge.outputs[0], mul.inputs[0])
+        nt.links.new(le.outputs[0], mul.inputs[1])
+        return mul.outputs[0]
+
+    mx = axis_in_range(sep.outputs["X"], bmin[0], bmax[0])
+    my = axis_in_range(sep.outputs["Y"], bmin[1], bmax[1])
+    mz = axis_in_range(sep.outputs["Z"], bmin[2], bmax[2])
+    mxy = nt.nodes.new("ShaderNodeMath")
+    mxy.operation = "MULTIPLY"
+    nt.links.new(mx, mxy.inputs[0])
+    nt.links.new(my, mxy.inputs[1])
+    box_mask = nt.nodes.new("ShaderNodeMath")
+    box_mask.operation = "MULTIPLY"
+    nt.links.new(mxy.outputs[0], box_mask.inputs[0])
+    nt.links.new(mz, box_mask.inputs[1])
+
+    # exp(-heightFalloff * max(Z - baseHeight, 0.0))
+    sub_h = nt.nodes.new("ShaderNodeMath")
+    sub_h.operation = "SUBTRACT"
+    nt.links.new(sep.outputs["Z"], sub_h.inputs[0])
+    sub_h.inputs[1].default_value = float(vol.get("baseHeight", 0.0))
+    max_h = nt.nodes.new("ShaderNodeMath")
+    max_h.operation = "MAXIMUM"
+    nt.links.new(sub_h.outputs[0], max_h.inputs[0])
+    max_h.inputs[1].default_value = 0.0
+    mul_f = nt.nodes.new("ShaderNodeMath")
+    mul_f.operation = "MULTIPLY"
+    nt.links.new(max_h.outputs[0], mul_f.inputs[0])
+    mul_f.inputs[1].default_value = -max(0.0, float(vol.get("heightFalloff", 0.0)))
+    exp_h = nt.nodes.new("ShaderNodeMath")
+    exp_h.operation = "EXPONENT"
+    nt.links.new(mul_f.outputs[0], exp_h.inputs[0])
+
+    dens_factor = nt.nodes.new("ShaderNodeMath")
+    dens_factor.operation = "MULTIPLY"
+    nt.links.new(box_mask.outputs[0], dens_factor.inputs[0])
+    nt.links.new(exp_h.outputs[0], dens_factor.inputs[1])
+
+    vol_sock = None
+    if s_max > 1e-6:
+        vs = nt.nodes.new("ShaderNodeVolumeScatter")
+        vs.inputs["Color"].default_value = (scat[0] / s_max, scat[1] / s_max, scat[2] / s_max, 1.0)
+        vs.inputs["Anisotropy"].default_value = float(vol.get("g", 0.0))
+        ds = nt.nodes.new("ShaderNodeMath")
+        ds.operation = "MULTIPLY"
+        nt.links.new(dens_factor.outputs[0], ds.inputs[0])
+        ds.inputs[1].default_value = float(s_max)
+        nt.links.new(ds.outputs[0], vs.inputs["Density"])
+        vol_sock = vs.outputs["Volume"]
+    if a_max > 1e-6:
+        # Cycles ShaderNodeVolumeAbsorption computes sigma_a = (1 - Color) * Density,
+        # so Color = 1 - abso / a_max reproduces the exact per-channel absorption sigma_a = abso * dens_factor.
+        va = nt.nodes.new("ShaderNodeVolumeAbsorption")
+        va.inputs["Color"].default_value = (
+            max(0.0, min(1.0, 1.0 - abso[0] / a_max)),
+            max(0.0, min(1.0, 1.0 - abso[1] / a_max)),
+            max(0.0, min(1.0, 1.0 - abso[2] / a_max)),
+            1.0,
+        )
+        da = nt.nodes.new("ShaderNodeMath")
+        da.operation = "MULTIPLY"
+        nt.links.new(dens_factor.outputs[0], da.inputs[0])
+        da.inputs[1].default_value = float(a_max)
+        nt.links.new(da.outputs[0], va.inputs["Density"])
+        if vol_sock is None:
+            vol_sock = va.outputs["Volume"]
+        else:
+            add_v = nt.nodes.new("ShaderNodeAddShader")
+            nt.links.new(vol_sock, add_v.inputs[0])
+            nt.links.new(va.outputs["Volume"], add_v.inputs[1])
+            vol_sock = add_v.outputs["Shader"]
+    if vol_sock is not None:
+        scene.cycles.volume_bounces = max(getattr(scene.cycles, "volume_bounces", 0), 4)
+        scene.cycles.volume_step_rate = 0.5
+        scene.cycles.volume_max_steps = 1024
+        # Blender 5.x unbiased null-tracking underestimates majorants on discontinuous world box_mask volumes
+        # (verified 2.12x extinction loss vs exact analytical homogeneous absorption); biased raymarch is exact to 0.2%.
+        if hasattr(scene.cycles, "volume_biased"):
+            scene.cycles.volume_biased = True
+        link = nt.links.new(vol_sock, out_node.inputs["Volume"])
+        return (nt, out_node, link)
+    return None
+
+
+def set_world_from_desc(scene, desc, scene_dir, geom=b""):
+    bg = set_world_map(scene, scene_dir, desc["environmentMap"]) if desc.get("environmentMap") else set_world(scene, desc["environment"]["constantRadiance"])
+    attach_world_height_fog(scene, desc, geom)
+    return bg
 
 
 def _light_color(l):
@@ -606,9 +758,11 @@ def add_lights(desc):
     sun = add_sun(desc["sun"]) if desc["sun"]["enabled"] else None
     local = []
     for pl in desc.get("pointLights", []):
-        local.append(add_point(pl))
+        if float(pl.get("intensity", 0.0)) > 1e-7:
+            local.append(add_point(pl))
     for sl in desc.get("spotLights", []):
-        local.append(add_spot(sl))
+        if float(sl.get("intensity", 0.0)) > 1e-7:
+            local.append(add_spot(sl))
     for rl in desc.get("rectLights", []):
         local.extend(add_rect(rl))
     for dl in desc.get("directionalLights", []):
@@ -829,12 +983,26 @@ def main():
                          filter_glossy=args.filter_glossy, judge=args.judge, lobes=lobes)
     imgs = load_textures(desc, scene_dir)
     infos = build_meshes(desc, geom, args.contact_ao_distance, imgs, glass, direct_ibl=args.direct_ibl)
-    bg = set_world_from_desc(scene, desc, scene_dir)
+    bg = set_world_from_desc(scene, desc, scene_dir, geom)
+    if "volume_bounces" in settings:
+        settings["volume_bounces"] = getattr(scene.cycles, "volume_bounces", settings["volume_bounces"])
     if args.direct_ibl and scene.world is not None:
         # Disable World NEE shadow-ray occlusion against meshes so BSDF bounce-1 evaluates exact unoccluded IBL
         # (self-checked: White Furnace diffuse=1.0000, metal r=0.05=1.0000, while direct lights still cast full shadows).
         scene.world.cycles.sampling_method = "NONE"
     sun_ob, local = add_lights(desc)
+    if args.caustics and not args.direct_ibl:
+        for lob in ([sun_ob] if sun_ob is not None else []) + list(local):
+            if lob is not None and getattr(lob, "data", None) is not None and hasattr(lob.data, "cycles"):
+                lob.data.cycles.is_caustics_light = True
+        for ob in scene.objects:
+            if ob.type != "MESH" or not hasattr(ob, "cycles"):
+                continue
+            tr_w = float(ob.get("t1_transmission", 0.0))
+            if tr_w >= 0.90 and bool(ob.get("t1_is_smooth_curved", False)) and ob.visible_shadow:
+                ob.cycles.is_caustics_caster = True
+            elif tr_w <= 0.05:
+                ob.cycles.is_caustics_receiver = True
     cam_info = setup_camera(scene, desc["camera"], width, height)
 
     t_main, main_planes = render_passes(scene, out, "main.", MAIN_PASSES)
@@ -846,11 +1014,18 @@ def main():
     t_sun, sun_planes = 0.0, {}
     if sun_ob is not None and not args.skip_sun:
         bg.inputs["Strength"].default_value = 0.0
+        if scene.world and scene.world.use_nodes:
+            w_out = next((n for n in scene.world.node_tree.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None)
+            if w_out and w_out.inputs["Volume"].is_linked:
+                for lk in list(w_out.inputs["Volume"].links):
+                    scene.world.node_tree.links.remove(lk)
         for ob in local:
             ob.hide_render = True
         for info in infos:
             if info["emission"] and info["emission_socket"] is not None:
                 info["emission_socket"].default_value = 0.0
+        if sun_ob is not None and getattr(sun_ob, "data", None) is not None and hasattr(sun_ob.data, "cycles"):
+            sun_ob.data.cycles.is_caustics_light = False
         configure(scene, width, height, args.sun_samples, 0, False, False, filter_glossy=args.filter_glossy, judge=args.judge)
         t_sun, sun_planes = render_passes(scene, out, "sun.", SUN_PASSES)
 

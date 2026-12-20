@@ -25,6 +25,15 @@
         --badge-integrated-text: #1d4ed8;
         --badge-module-bg: #f0fdf4;
         --badge-module-text: #15803d;
+        --badge-range-bg: #f5f3ff;
+        --badge-range-text: #6d28d9;
+        --badge-oracle-bg: #fef3c7;
+        --badge-oracle-text: #b45309;
+        --badge-repro-bg: #ecfeff;
+        --badge-repro-text: #0e7490;
+        --range-accent: #6d28d9;
+        --range-accent-hover: #5b21b6;
+        --range-accent-subtle: #f5f3ff;
         --radius: 8px;
         --radius-sm: 5px;
         --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
@@ -117,6 +126,82 @@
         display: flex;
         align-items: center;
         gap: 10px;
+      }
+
+      /* Top-level Library View Switcher */
+      .library-switcher {
+        display: inline-flex;
+        align-items: center;
+        background: #f1f5f9;
+        border: 1px solid var(--border-color);
+        padding: 3px;
+        border-radius: 9px;
+        gap: 3px;
+      }
+
+      .library-switch-btn {
+        border: none;
+        background: transparent;
+        padding: 6px 14px;
+        border-radius: 6px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--text-secondary);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+        white-space: nowrap;
+      }
+
+      .library-switch-btn svg {
+        width: 14px;
+        height: 14px;
+        stroke: currentColor;
+        flex-shrink: 0;
+      }
+
+      .library-switch-btn:hover {
+        color: var(--text-primary);
+      }
+
+      .library-switch-btn.active {
+        background: #ffffff;
+        color: var(--primary);
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      }
+
+      .library-switch-btn[data-view="ranges"].active {
+        color: var(--range-accent);
+      }
+
+      .library-switch-count {
+        font-size: 11px;
+        font-family: var(--font-mono);
+        padding: 1px 6px;
+        border-radius: 10px;
+        background: #e2e8f0;
+        color: var(--text-secondary);
+      }
+
+      .library-switch-btn.active .library-switch-count {
+        background: var(--primary-subtle);
+        color: var(--primary);
+      }
+
+      .library-switch-btn[data-view="ranges"].active .library-switch-count {
+        background: var(--range-accent-subtle);
+        color: var(--range-accent);
+      }
+
+      .library-view {
+        display: none;
+      }
+
+      .library-view.active {
+        display: block;
       }
 
       .status-pill {
@@ -410,6 +495,122 @@
       .badge.module {
         background: var(--badge-module-bg);
         color: var(--badge-module-text);
+      }
+
+      .badge.range {
+        background: var(--badge-range-bg);
+        color: var(--badge-range-text);
+      }
+
+      .badge.oracle {
+        background: var(--badge-oracle-bg);
+        color: var(--badge-oracle-text);
+      }
+
+      .badge.repro {
+        background: var(--badge-repro-bg);
+        color: var(--badge-repro-text);
+      }
+
+      /* Range Proving Ground Card Extensions */
+      .range-hero-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        font-family: var(--font-mono);
+        color: var(--range-accent);
+        background: var(--range-accent-subtle);
+        border: 1px solid #ddd6fe;
+        padding: 3px 9px;
+        border-radius: 999px;
+        margin-bottom: 10px;
+      }
+
+      .card.range-card {
+        cursor: default;
+      }
+
+      .card.range-card:hover {
+        border-color: #c4b5fd;
+      }
+
+      .range-card-head-link {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        text-decoration: none;
+        color: inherit;
+        margin-bottom: 10px;
+      }
+
+      .range-card-title-link {
+        text-decoration: none;
+        color: inherit;
+        display: block;
+      }
+
+      .range-card-title-link:hover .card-title {
+        color: var(--range-accent);
+      }
+
+      .card.range-card:hover .card-open-arrow {
+        color: var(--range-accent);
+      }
+
+      .preset-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px dashed var(--border-color);
+      }
+
+      .preset-bar-label {
+        width: 100%;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text-muted);
+        margin-bottom: 1px;
+      }
+
+      .preset-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        font-size: 11px;
+        font-family: var(--font-mono);
+        color: var(--text-secondary);
+        background: #f8fafc;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        padding: 2px 7px;
+        text-decoration: none;
+        transition: background 0.15s, border-color 0.15s, color 0.15s;
+      }
+
+      .preset-chip:hover {
+        background: var(--range-accent-subtle);
+        border-color: #c4b5fd;
+        color: var(--range-accent);
+      }
+
+      .range-open-link {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--range-accent);
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .range-open-link:hover {
+        color: var(--range-accent-hover);
+        text-decoration: underline;
       }
 
       .card-route {
@@ -728,6 +929,20 @@
       }
 
       @media (max-width: 768px) {
+        .nav-inner {
+          height: auto;
+          padding: 10px 0;
+          flex-wrap: wrap;
+        }
+        .library-switcher {
+          order: 3;
+          width: 100%;
+          justify-content: center;
+        }
+        .library-switch-btn {
+          flex: 1;
+          justify-content: center;
+        }
         .toolbar-row {
           flex-direction: column;
           align-items: stretch;
@@ -756,6 +971,31 @@
           <span class="brand-tag">v4 Native</span>
         </a>
 
+        <nav class="library-switcher" id="library-switcher" aria-label="示例库视图切换">
+          <button type="button" class="library-switch-btn active" data-view="gallery" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7"></rect>
+              <rect x="14" y="3" width="7" height="7"></rect>
+              <rect x="14" y="14" width="7" height="7"></rect>
+              <rect x="3" y="14" width="7" height="7"></rect>
+            </svg>
+            <span>场景示例库</span>
+            <span class="library-switch-count" id="gallery-total-count">24</span>
+          </button>
+          <button type="button" class="library-switch-btn" data-view="ranges" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <circle cx="12" cy="12" r="4"></circle>
+              <line x1="12" y1="2" x2="12" y2="5"></line>
+              <line x1="12" y1="19" x2="12" y2="22"></line>
+              <line x1="2" y1="12" x2="5" y2="12"></line>
+              <line x1="19" y1="12" x2="22" y2="12"></line>
+            </svg>
+            <span>靶场示例库</span>
+            <span class="library-switch-count" id="ranges-total-count">14</span>
+          </button>
+        </nav>
+
         <div class="nav-meta">
           <div class="status-pill clickable" id="gpu-status-btn" title="点击查看 WebGPU 硬件信息">
             <span class="dot" id="gpu-dot"></span>
@@ -770,6 +1010,8 @@
     </header>
 
     <main class="container">
+      <!-- ==================== VIEW 1: 场景示例库（原卡片画廊） ==================== -->
+      <div id="view-gallery" class="library-view active">
       <section class="hero">
         <h1 class="hero-title">渲染技术示例与场景库</h1>
         <p class="hero-sub">
@@ -783,19 +1025,19 @@
             <div class="segmented-tabs" id="category-tabs">
               <button class="tab-btn active" data-category="all">
                 <span>全部</span>
-                <span class="tab-count">22</span>
+                <span class="tab-count">24</span>
               </button>
               <button class="tab-btn" data-category="integrated">
                 <span>综合集成</span>
-                <span class="tab-count">8</span>
+                <span class="tab-count">10</span>
               </button>
               <button class="tab-btn" data-category="gi-ao">
                 <span>光照 / AO</span>
-                <span class="tab-count">4</span>
+                <span class="tab-count">5</span>
               </button>
               <button class="tab-btn" data-category="materials">
                 <span>材质 / 贴图</span>
-                <span class="tab-count">10</span>
+                <span class="tab-count">11</span>
               </button>
               <button class="tab-btn" data-category="sky">
                 <span>大气 / 阴影</span>
@@ -833,7 +1075,7 @@
 
           <!-- Results Summary -->
           <div class="results-meta">
-            <span id="results-count-text">共 22 个示例可用</span>
+            <span id="results-count-text">共 24 个示例可用</span>
             <button class="clear-btn" id="clear-filters-btn" style="display: none;">清除筛选条件</button>
           </div>
         </div>
@@ -995,6 +1237,31 @@
             <button class="cmd-btn" data-cmd="npm --prefix examples run demo:emerald-square" title="复制独立运行命令">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               <span>demo:emerald-square (5190)</span>
+            </button>
+          </div>
+        </a>
+
+        <!-- Grand Coastal Metropolis v7.0 -->
+        <a href="/integrated/emerald-metropolis/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="integrated" data-subcategory="materials" data-tags="integrated city open-world emerald-metropolis terrain virtual-texture virtual-geometry avif vsm impostor offline-cook" data-search="emerald metropolis grand coastal metropolis v7.0 写实滨海大都会 50x50 12km 2049 侵蚀地貌 三平面悬崖 8k vt 河谷高架桥 开放世界 demo:emerald-metropolis 5191">
+          <div class="card-header">
+            <div class="card-badge-row">
+              <span class="badge integrated">综合场景</span>
+              <span class="card-route">integrated/emerald-metropolis</span>
+            </div>
+            <div class="card-open-arrow" title="在新标签页打开">↗</div>
+          </div>
+          <div class="card-content">
+            <div class="card-title">Grand Coastal Metropolis v7.0 · 写实滨海大都会</div>
+            <p class="card-desc">50×50 大尺度写实滨海大都会（12km 山脉/河谷/海湾地貌 + 256 块 2049² 水力侵蚀地形）：OEGPACK V7 + 10-bit AVIF→GPU BC7/BC5/BC4 转码、三平面悬崖细节材质图、8K Virtual Texture、弯曲河谷高架桥、屋顶生态与 VSM 阴影。</p>
+            <div class="card-tags">
+              <span class="tag">12km 滨海大都会</span><span class="tag">2049² 侵蚀地貌</span><span class="tag">8K VT + 三平面悬崖</span><span class="tag">OEGPACK V7</span><span class="tag">VSM 阴影</span>
+            </div>
+          </div>
+          <div class="card-footer">
+            <span class="open-link-text">打开示例 ↗</span>
+            <button class="cmd-btn" data-cmd="npm --prefix examples run demo:emerald-metropolis" title="复制独立运行命令">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+              <span>demo:emerald-metropolis (5191)</span>
             </button>
           </div>
         </a>
@@ -1363,6 +1630,601 @@
           </div>
         </div>
       </section>
+      </div>
+
+      <!-- ==================== VIEW 2: 靶场示例库（独立切换视图） ==================== -->
+      <div id="view-ranges" class="library-view">
+        <section class="hero">
+          <div class="range-hero-badge">PROVING GROUND · T0–T3 真值与 Roofline 验收靶场</div>
+          <h1 class="hero-title">物理真值与验收靶场库</h1>
+          <p class="hero-sub">
+            独立于场景画廊的全量专项验收靶场：完整覆盖 M0–M5 里程碑专治靶场与 M1–M4 综合联调靶场、L3/T3 物理专项实验台、Cycles T1 观感对标与动态 60 FPS 照妖镜。所有多机位靶场均支持点击下方机位标签直达对应测试预设。
+          </p>
+
+          <div class="toolbar">
+            <div class="toolbar-row">
+              <div class="segmented-tabs" id="range-category-tabs">
+                <button type="button" class="tab-btn active" data-range-category="all">
+                  <span>全部靶场</span>
+                  <span class="tab-count">14</span>
+                </button>
+                <button type="button" class="tab-btn" data-range-category="milestone">
+                  <span>里程碑 M0–M5</span>
+                  <span class="tab-count">7</span>
+                </button>
+                <button type="button" class="tab-btn" data-range-category="oracle">
+                  <span>物理专项</span>
+                  <span class="tab-count">4</span>
+                </button>
+                <button type="button" class="tab-btn" data-range-category="repro">
+                  <span>对标 / 复现</span>
+                  <span class="tab-count">3</span>
+                </button>
+              </div>
+
+              <div class="search-wrapper">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input type="text" id="range-search-input" class="search-input" placeholder="搜索靶场、模块编号 (M0-M5) 或机位名称..." autocomplete="off" />
+                <span class="search-key">/</span>
+              </div>
+            </div>
+
+            <div class="results-meta">
+              <span id="range-results-count-text">共 14 个靶场可用</span>
+              <button type="button" class="clear-btn" id="range-clear-filters-btn" style="display: none;">清除筛选条件</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="grid" id="ranges-grid">
+          <!-- R1. M0 Calibration Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m0 calibration 真值标尺 校准室 白炉 玻璃 g-6 动态校准 roofline pg-m0-calibration">
+            <a href="/modules/range-m0-calibration/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M0 靶场</span>
+                <span class="card-route">modules/range-m0-calibration</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-m0-calibration/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M0 Calibration Range · 真值标尺与动态校准靶场</div>
+              </a>
+              <p class="card-desc">覆盖解析光与纯 Principled 校准室、13 球白炉能量守恒架、半透明玻璃 G-6 显像域核验，以及 60 FPS 运镜/刚体/动灯/HDR&gt;100 动态基准。</p>
+              <div class="card-tags">
+                <span class="tag">M0 标尺</span><span class="tag">T0/T1/T3</span><span class="tag">Roofline</span><span class="tag">60 FPS</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-m0-calibration/index.html?view=calibration" target="_blank" rel="noopener noreferrer">calibration</a>
+                <a class="preset-chip" href="/modules/range-m0-calibration/index.html?view=furnace" target="_blank" rel="noopener noreferrer">furnace</a>
+                <a class="preset-chip" href="/modules/range-m0-calibration/index.html?view=glass" target="_blank" rel="noopener noreferrer">glass</a>
+                <a class="preset-chip" href="/modules/range-m0-calibration/index.html?view=dynamic" target="_blank" rel="noopener noreferrer">dynamic</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-m0-calibration/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-m0-calibration" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-m0-calibration</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R2. M1 Surface / VT Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m1 surface vt openpbr 1.1 specular aa srgb mipmap 64材质 uber sw-omm 针叶 白炉 pg-range-surface-vt">
+            <a href="/modules/range-surface-vt/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M1 靶场</span>
+                <span class="card-route">modules/range-surface-vt</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-surface-vt/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M1 Surface / VT Range · 表面着色与虚拟纹理靶场</div>
+              </a>
+              <p class="card-desc">OpenPBR 1.1 12 球全闭包阵、Specular AA 与线性 sRGB Mipmap 墙、64 材质混合 VT+Uber 墙、SW-OMM 180m 针叶林与 16 球白炉架。</p>
+              <div class="card-tags">
+                <span class="tag">OpenPBR 1.1</span><span class="tag">Virtual Texture</span><span class="tag">SW-OMM</span><span class="tag">Specular AA</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-surface-vt/index.html?view=openpbr" target="_blank" rel="noopener noreferrer">openpbr</a>
+                <a class="preset-chip" href="/modules/range-surface-vt/index.html?view=micro-mips" target="_blank" rel="noopener noreferrer">micro-mips</a>
+                <a class="preset-chip" href="/modules/range-surface-vt/index.html?view=vt-uber" target="_blank" rel="noopener noreferrer">vt-uber</a>
+                <a class="preset-chip" href="/modules/range-surface-vt/index.html?view=foliage" target="_blank" rel="noopener noreferrer">foliage</a>
+                <a class="preset-chip" href="/modules/range-surface-vt/index.html?view=furnace" target="_blank" rel="noopener noreferrer">furnace</a>
+                <a class="preset-chip" href="/modules/range-surface-vt/index.html?view=dynamic" target="_blank" rel="noopener noreferrer">dynamic</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-surface-vt/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-range-surface-vt" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-range-surface-vt</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R3. M2 Direct Lighting & Shadows Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m2 m2f direct shadows 太阳半影 接触阴影 rectarealight megalightsv2 local vsm 面缝 64灯 照妖镜 white-local-soft white-mega-soft white-sun-slanted pg-range-direct-shadows">
+            <a href="/modules/range-direct-shadows/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M2 靶场</span>
+                <span class="card-route">modules/range-direct-shadows</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-direct-shadows/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M2 Direct Shadows Range · 直接光照与阴影靶场</div>
+              </a>
+              <p class="card-desc">太阳接触阴影/半影、多尺寸 RectAreaLight（MegaLightsV2）、Local VSM 90° 面缝、有色玻璃透射、64 灯重叠压测，及 M2f 纯白平面大半径软影与斜切动影照妖镜。</p>
+              <div class="card-tags">
+                <span class="tag">Sun VSM+CWBVH</span><span class="tag">Local VSM</span><span class="tag">MegaLightsV2</span><span class="tag">M2f 照妖镜</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=sun-contact" target="_blank" rel="noopener noreferrer">sun-contact</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=area-lights" target="_blank" rel="noopener noreferrer">area-lights</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=local-vsm-seam" target="_blank" rel="noopener noreferrer">local-vsm-seam</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=glass-transmission" target="_blank" rel="noopener noreferrer">glass-transmission</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=stress-64" target="_blank" rel="noopener noreferrer">stress-64</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=white-local-soft" target="_blank" rel="noopener noreferrer">white-local-soft</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=white-mega-soft" target="_blank" rel="noopener noreferrer">white-mega-soft</a>
+                <a class="preset-chip" href="/modules/range-direct-shadows/index.html?view=white-sun-slanted" target="_blank" rel="noopener noreferrer">white-sun-slanted</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-direct-shadows/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-range-direct-shadows" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-range-direct-shadows</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R4. M3 GI & AO Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m3 gi ao vbao cornell 色溢 薄墙 窄缝 离屏红墙 多跳白炉 动态推拉门 pg-range-gi-ao">
+            <a href="/modules/range-gi-ao/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M3 靶场</span>
+                <span class="card-route">modules/range-gi-ao</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-gi-ao/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M3 GI &amp; VBAO Range · 近场 AO 与多跳漫反射 GI 靶场</div>
+              </a>
+              <p class="card-desc">Cornell 高色溢与 5cm 薄墙窄缝、90° 内角/微阶梯/百叶 VBAO、离屏强阳光红墙色溢、全封闭腔体多跳白炉（L=1.000）及 60 FPS 动态推拉门与开关灯。</p>
+              <div class="card-tags">
+                <span class="tag">VBAO</span><span class="tag">Multi-Bounce GI</span><span class="tag">色溢/防漏光</span><span class="tag">动态 GI</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-gi-ao/index.html?view=cornell-slit" target="_blank" rel="noopener noreferrer">cornell-slit</a>
+                <a class="preset-chip" href="/modules/range-gi-ao/index.html?view=vbao-crevices" target="_blank" rel="noopener noreferrer">vbao-crevices</a>
+                <a class="preset-chip" href="/modules/range-gi-ao/index.html?view=offscreen-bleed" target="_blank" rel="noopener noreferrer">offscreen-bleed</a>
+                <a class="preset-chip" href="/modules/range-gi-ao/index.html?view=closed-furnace" target="_blank" rel="noopener noreferrer">closed-furnace</a>
+                <a class="preset-chip" href="/modules/range-gi-ao/index.html?view=dynamic-gi" target="_blank" rel="noopener noreferrer">dynamic-gi</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-gi-ao/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-range-gi-ao" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-range-gi-ao</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R5. M4 Reflections & Roughness Continuity Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m4 reflections roughness sssr hitlight clearcoat fermat 混合镜面反射 粗糙度阶梯 屏外红墙 双瓣清漆 曲面铬球 溢出走廊 动态横穿 多跳白炉 pg-range-reflections">
+            <a href="/modules/range-reflections/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M4 靶场</span>
+                <span class="card-route">modules/range-reflections</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-reflections/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M4 Reflections Range · 混合镜面反射与粗糙度连续性靶场</div>
+              </a>
+              <p class="card-desc">r=0.002..0.90 金属/电介质双阶梯（直视+75°掠射）、100% 屏外几何/红墙 CWBVH-8 HitLight 镜面、双瓣清漆与 3D Fermat 曲面铬球、&gt;98,304 命中溢出湿地走廊、动态横穿 0 残影及 T3 全封闭多跳白炉。</p>
+              <div class="card-tags">
+                <span class="tag">Hi-Z + CWBVH-8</span><span class="tag">HitLight</span><span class="tag">双瓣清漆</span><span class="tag">全粗糙度连续</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-reflections/index.html?view=roughness-ramp" target="_blank" rel="noopener noreferrer">roughness-ramp</a>
+                <a class="preset-chip" href="/modules/range-reflections/index.html?view=offscreen-hitlight" target="_blank" rel="noopener noreferrer">offscreen-hitlight</a>
+                <a class="preset-chip" href="/modules/range-reflections/index.html?view=clearcoat-curved-extreme" target="_blank" rel="noopener noreferrer">clearcoat-curved-extreme</a>
+                <a class="preset-chip" href="/modules/range-reflections/index.html?view=overflow-hall" target="_blank" rel="noopener noreferrer">overflow-hall</a>
+                <a class="preset-chip" href="/modules/range-reflections/index.html?view=dynamic-mirror-cross" target="_blank" rel="noopener noreferrer">dynamic-mirror-cross</a>
+                <a class="preset-chip" href="/modules/range-reflections/index.html?view=closed-furnace" target="_blank" rel="noopener noreferrer">closed-furnace</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-reflections/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-range-reflections" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-range-reflections</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R6. M1-M4 Integrated Showcase Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m1 m2 m3 m4 m1-m4 showcase 综合联调 阳光画廊 openpbr vt sw-omm megalightsv2 localvsm gi vbao hitlight 曲面清漆雕塑 atrium-overview alcove-gi-mirror openpbr-kinetic-closeup gallery-corridor pg-range-m1-m4-showcase">
+            <a href="/modules/range-m1-m4-showcase/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M1–M4 联调靶场</span>
+                <span class="card-route">modules/range-m1-m4-showcase</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-m1-m4-showcase/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M1–M4 Showcase Range · 全材质多跳光照与动态反射联调靶场</div>
+              </a>
+              <p class="card-desc">阳光画廊与动态艺术馆综合联调：同时压测 OpenPBR 1.1 全闭包与 2K VT / SW-OMM 青铜镂空格栅、斜射太阳 + 18 盏动态局部光、深红/钴蓝壁龛多跳 GI + 32-bit VBAO，及纹理大理石全粗糙度反射与对置画廊镜。</p>
+              <div class="card-tags">
+                <span class="tag">M1–M4 全联调</span><span class="tag">OpenPBR + 2K VT</span><span class="tag">18 局部光 + GI</span><span class="tag">纹理 HitLight</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-m1-m4-showcase/index.html?view=atrium-overview" target="_blank" rel="noopener noreferrer">atrium-overview</a>
+                <a class="preset-chip" href="/modules/range-m1-m4-showcase/index.html?view=alcove-gi-mirror" target="_blank" rel="noopener noreferrer">alcove-gi-mirror</a>
+                <a class="preset-chip" href="/modules/range-m1-m4-showcase/index.html?view=openpbr-kinetic-closeup" target="_blank" rel="noopener noreferrer">openpbr-kinetic-closeup</a>
+                <a class="preset-chip" href="/modules/range-m1-m4-showcase/index.html?view=gallery-corridor" target="_blank" rel="noopener noreferrer">gallery-corridor</a>
+                <a class="preset-chip" href="/modules/range-m1-m4-showcase/index.html?view=gallery-corridor-end" target="_blank" rel="noopener noreferrer">gallery-corridor-end</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-m1-m4-showcase/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-range-m1-m4-showcase" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-range-m1-m4-showcase</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R7. M5 Atmosphere, Clouds, Fog, Weather & Glass Caustics Range -->
+          <article class="card range-card" data-range-category="milestone" data-search="m5 weather glass caustics atmosphere clouds froxel fog clipmap 大气 体积云 体积雾 丁达尔 空间天气 屋檐 水洼 水膜 实体玻璃 折射 焦散 棱镜 高脚杯 嵌套玻璃 雷暴 闪电 pg-range-weather-glass">
+            <a href="/modules/range-weather-glass/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge range">M5 靶场</span>
+                <span class="card-route">modules/range-weather-glass</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开默认靶场">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/range-weather-glass/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">M5 Weather &amp; Glass Range · 大气、云雾、天气与折射焦散靶场</div>
+              </a>
+              <p class="card-desc">厚双凸透镜/60°棱镜/有色高脚杯与磨砂阶梯太阳+聚光焦散、薄壁窗与前后嵌套玻璃室内零漏蓝天折射、512² WorldWeatherClipmap 屋檐干湿零渗透与 IOR=1.333 水膜、3D Froxel 云隙光束与密室零漏雾，及 24h 雷暴闪电过渡。</p>
+              <div class="card-tags">
+                <span class="tag">实体玻璃折射+焦散</span><span class="tag">WorldWeatherClipmap</span><span class="tag">3D Froxel 雾</span><span class="tag">Hillaire 大气+云</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/range-weather-glass/index.html?view=glass-caustics-optical" target="_blank" rel="noopener noreferrer">glass-caustics-optical</a>
+                <a class="preset-chip" href="/modules/range-weather-glass/index.html?view=glass-thin-nested-interior" target="_blank" rel="noopener noreferrer">glass-thin-nested-interior</a>
+                <a class="preset-chip" href="/modules/range-weather-glass/index.html?view=weather-eave-puddle" target="_blank" rel="noopener noreferrer">weather-eave-puddle</a>
+                <a class="preset-chip" href="/modules/range-weather-glass/index.html?view=fog-crepuscular-indoor" target="_blank" rel="noopener noreferrer">fog-crepuscular-indoor</a>
+                <a class="preset-chip" href="/modules/range-weather-glass/index.html?view=weather-eave-puddle&amp;preset=storm-cycle-start&amp;exposure=auto" target="_blank" rel="noopener noreferrer">24h-storm-cycle</a>
+                <a class="preset-chip" href="/modules/range-weather-glass/index.html?view=glass-fog-corridor-start" target="_blank" rel="noopener noreferrer">glass-fog-corridor</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/range-weather-glass/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-range-weather-glass" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-range-weather-glass</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R8. Proving Ground · Sun Shadow -->
+          <article class="card range-card" data-range-category="oracle" data-search="proving ground sun shadow 太阳 vsm 阴影 边缘 斜墙 细柱 overview pillars table slant grazing wall pg-l3-sun-shadow-edge">
+            <a href="/modules/proving-ground/sun-shadow/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge oracle">物理专项</span>
+                <span class="card-route">proving-ground/sun-shadow</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/proving-ground/sun-shadow/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">Proving Ground · 太阳 VSM 阴影边缘靶场</div>
+              </a>
+              <p class="card-desc">极简立方体、斜墙、细柱与桌面几何，关闭 GI/AO/SSSR/TAA，专用于对标 T0 解析光线真值、核验太阳 VSM / CWBVH-8 阴影边缘精度与斜边抗锯齿。</p>
+              <div class="card-tags">
+                <span class="tag">Sun Shadow</span><span class="tag">T0 解析真值</span><span class="tag">L3 边缘精度</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/proving-ground/sun-shadow/index.html?view=overview" target="_blank" rel="noopener noreferrer">overview</a>
+                <a class="preset-chip" href="/modules/proving-ground/sun-shadow/index.html?view=pillars" target="_blank" rel="noopener noreferrer">pillars</a>
+                <a class="preset-chip" href="/modules/proving-ground/sun-shadow/index.html?view=table" target="_blank" rel="noopener noreferrer">table</a>
+                <a class="preset-chip" href="/modules/proving-ground/sun-shadow/index.html?view=slant" target="_blank" rel="noopener noreferrer">slant</a>
+                <a class="preset-chip" href="/modules/proving-ground/sun-shadow/index.html?view=grazing" target="_blank" rel="noopener noreferrer">grazing</a>
+                <a class="preset-chip" href="/modules/proving-ground/sun-shadow/index.html?view=wall" target="_blank" rel="noopener noreferrer">wall</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/proving-ground/sun-shadow/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-l3-sun-shadow-edge" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-l3-sun-shadow-edge</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R9. Proving Ground · White Furnace -->
+          <article class="card range-card" data-range-category="oracle" data-search="proving ground white furnace 白炉 能量守恒 t3 oracle brdf 多重散射 13球 pg-t3-white-furnace">
+            <a href="/modules/proving-ground/white-furnace/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge oracle">物理专项</span>
+                <span class="card-route">proving-ground/white-furnace</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/proving-ground/white-furnace/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">Proving Ground · T3 白炉能量守恒靶场</div>
+              </a>
+              <p class="card-desc">13 颗白色材质球（含电介质、金属与清漆）置于 L = 1.000 均匀白炉环境中，检验全粗糙度下 BRDF 多重散射能量守恒物理不变量，杜绝能量丢失或过亮增益。</p>
+              <div class="card-tags">
+                <span class="tag">T3 White Furnace</span><span class="tag">能量守恒</span><span class="tag">BRDF 多重散射</span>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/proving-ground/white-furnace/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-t3-white-furnace" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-t3-white-furnace</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R10. VSM Lab · Shadow Suites & Page Pressure -->
+          <article class="card range-card" data-range-category="oracle" data-search="vsm lab 虚拟阴影图 接触 细杆 重叠 离屏 clipmap 页压力 运动 contact thin overlap offscreen clip-ladder page-grid scale motion demo:vsm">
+            <a href="/modules/vsm-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge oracle">物理专项</span>
+                <span class="card-route">modules/vsm-lab</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/vsm-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">VSM Lab · 虚拟阴影几何与页压力专项靶场</div>
+              </a>
+              <p class="card-desc">9 组确定性 VSM 几何压测套件（接触、亚像素细杆、层叠遮挡、离屏投射物、Clipmap 阶梯、物理页池压力与动态投射体），支持 Parity / Isolated 模式与 GPU 原始帧统计采集。</p>
+              <div class="card-tags">
+                <span class="tag">VSM 9 套压测</span><span class="tag">页池压力</span><span class="tag">GPU Capture</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达测试套件:</span>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=contact" target="_blank" rel="noopener noreferrer">contact</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=thin" target="_blank" rel="noopener noreferrer">thin</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=overlap" target="_blank" rel="noopener noreferrer">overlap</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=offscreen" target="_blank" rel="noopener noreferrer">offscreen</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=clip-ladder" target="_blank" rel="noopener noreferrer">clip-ladder</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=page-grid" target="_blank" rel="noopener noreferrer">page-grid</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=scale" target="_blank" rel="noopener noreferrer">scale</a>
+                <a class="preset-chip" href="/modules/vsm-lab/index.html?suite=motion" target="_blank" rel="noopener noreferrer">motion</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/vsm-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="yarn demo:vsm" title="复制独立运行命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>demo:vsm</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R11. XeGTAO Lab · Dungeon AO Diagnostics -->
+          <article class="card range-card" data-range-category="oracle" data-search="xegtao lab dungeon 环境光遮蔽 深度金字塔 边缘降噪 法线重建 可见性诊断 test:ao demo:ao">
+            <a href="/integrated/xegtao-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge oracle">物理专项</span>
+                <span class="card-route">integrated/xegtao-lab</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/integrated/xegtao-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">XeGTAO Lab · 屏幕空间环境遮蔽诊断靶场</div>
+              </a>
+              <p class="card-desc">基于完整 Dungeon 几何的屏幕空间 AO 分步诊断靶场：支持深度降采样金字塔、视空间法线重建、原始可见性积分与边缘感知空间/时域降噪逐级检视。</p>
+              <div class="card-tags">
+                <span class="tag">XeGTAO / VBAO</span><span class="tag">深度金字塔</span><span class="tag">分步缓冲区诊断</span>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/integrated/xegtao-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="npm --prefix examples run test:ao" title="复制自动化检查命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>validation/xegtao-lab</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R12. Lighting Parity -->
+          <article class="card range-card" data-range-category="repro" data-search="lighting parity cycles 观感对标 主厅 走廊 高窗 天井 玻璃 hall floor shafts corridor atrium glass t1 真值 pg-lighting-parity">
+            <a href="/modules/lighting-parity/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge repro">对标 / 复现</span>
+                <span class="card-route">modules/lighting-parity</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/lighting-parity/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">Lighting Parity · Cycles 观感对标厅</div>
+              </a>
+              <p class="card-desc">程序化纹理主厅与走廊室内外光照对标环境，所有纹理、材质与局部点/聚/面光源 1:1 导出 Blender Cycles（T1 离线真值），对比曝光、色溢与直接/间接光照一致性。</p>
+              <div class="card-tags">
+                <span class="tag">Cycles T1</span><span class="tag">观感对标</span><span class="tag">JOD / FLIP</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/lighting-parity/index.html?view=hall" target="_blank" rel="noopener noreferrer">hall</a>
+                <a class="preset-chip" href="/modules/lighting-parity/index.html?view=floor" target="_blank" rel="noopener noreferrer">floor</a>
+                <a class="preset-chip" href="/modules/lighting-parity/index.html?view=shafts" target="_blank" rel="noopener noreferrer">shafts</a>
+                <a class="preset-chip" href="/modules/lighting-parity/index.html?view=corridor" target="_blank" rel="noopener noreferrer">corridor</a>
+                <a class="preset-chip" href="/modules/lighting-parity/index.html?view=atrium" target="_blank" rel="noopener noreferrer">atrium</a>
+                <a class="preset-chip" href="/modules/lighting-parity/index.html?view=glass" target="_blank" rel="noopener noreferrer">glass</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/lighting-parity/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/parity.mjs --lab pg-lighting-parity" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-lighting-parity</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R13. GI Lab (pg-seed-gi-lab & pg-l0-runtime) -->
+          <article class="card range-card" data-range-category="repro" data-search="gi lab seed runtime l0 l3 冷启动 显存浸泡 太阳阴影锯齿 墙根漏光 cornell alcove specular pillars thinwall shutter pg-seed-gi-lab pg-l0-runtime">
+            <a href="/modules/gi-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge repro">对标 / 复现</span>
+                <span class="card-route">modules/gi-lab</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/gi-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">GI Lab · L0 冷启动/浸泡与 L3 动态种子靶场</div>
+              </a>
+              <p class="card-desc">同时承载 L0 首帧冷启动与 30s 显存浸泡门禁（pg-l0-runtime）及 L3 正午动态天窗/运动盒/环绕局部光种子复现（pg-seed-gi-lab），对标实时 T0 解析阳光可见性与薄墙零漏光。</p>
+              <div class="card-tags">
+                <span class="tag">L0 Cold-Start / Soak</span><span class="tag">L3 Seed Repro</span><span class="tag">Scheme S GI</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/gi-lab/index.html?view=cornell" target="_blank" rel="noopener noreferrer">cornell</a>
+                <a class="preset-chip" href="/modules/gi-lab/index.html?view=alcove" target="_blank" rel="noopener noreferrer">alcove</a>
+                <a class="preset-chip" href="/modules/gi-lab/index.html?view=specular" target="_blank" rel="noopener noreferrer">specular</a>
+                <a class="preset-chip" href="/modules/gi-lab/index.html?view=pillars" target="_blank" rel="noopener noreferrer">pillars</a>
+                <a class="preset-chip" href="/modules/gi-lab/index.html?view=thinwall" target="_blank" rel="noopener noreferrer">thinwall</a>
+                <a class="preset-chip" href="/modules/gi-lab/index.html?view=shutter" target="_blank" rel="noopener noreferrer">shutter</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/gi-lab/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="node tools/diagnostics/run.mjs --case pg-seed-gi-lab" title="复制对账命令">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>pg-seed-gi-lab</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- R14. GI Camera-Cut Repro -->
+          <article class="card range-card" data-range-category="repro" data-search="gi cut repro 相机瞬切 复现 atrium arcade upper 中庭 回廊 二层 历史重置 甩头">
+            <a href="/modules/gi-cut-repro/index.html" target="_blank" rel="noopener noreferrer" class="range-card-head-link">
+              <div class="card-badge-row">
+                <span class="badge repro">对标 / 复现</span>
+                <span class="card-route">modules/gi-cut-repro</span>
+              </div>
+              <div class="card-open-arrow" title="在新标签页打开">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </div>
+            </a>
+            <div class="card-content">
+              <a href="/modules/gi-cut-repro/index.html" target="_blank" rel="noopener noreferrer" class="range-card-title-link">
+                <div class="card-title">GI Camera-Cut Repro · 相机瞬切复现靶场</div>
+              </a>
+              <p class="card-desc">内置中庭 (atrium) / 回廊 (arcade) / 二层 (upper) 三机位一键瞬切条，专门复现与核验 GI 时域重投影、历史失效与快速切镜时的画面稳定性。</p>
+              <div class="card-tags">
+                <span class="tag">Camera Cut</span><span class="tag">GI 时域稳定</span><span class="tag">回归复现</span>
+              </div>
+              <div class="preset-bar">
+                <span class="preset-bar-label">直达机位预设:</span>
+                <a class="preset-chip" href="/modules/gi-cut-repro/index.html?view=atrium" target="_blank" rel="noopener noreferrer">atrium</a>
+                <a class="preset-chip" href="/modules/gi-cut-repro/index.html?view=arcade" target="_blank" rel="noopener noreferrer">arcade</a>
+                <a class="preset-chip" href="/modules/gi-cut-repro/index.html?view=upper" target="_blank" rel="noopener noreferrer">upper</a>
+              </div>
+            </div>
+            <div class="card-footer">
+              <a href="/modules/gi-cut-repro/index.html" target="_blank" rel="noopener noreferrer" class="range-open-link">打开靶场 ↗</a>
+              <button type="button" class="cmd-btn" data-cmd="http://localhost:5173/modules/gi-cut-repro/index.html" title="复制页面地址">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>复制 URL</span>
+              </button>
+            </div>
+          </article>
+
+          <!-- Empty Search Fallback for Ranges -->
+          <div class="empty-state" id="range-empty-state">
+            <p>没有找到与当前筛选条件匹配的靶场</p>
+            <button type="button" class="cmd-btn" id="range-reset-state-btn" style="padding: 6px 14px;">重置靶场筛选</button>
+          </div>
+        </section>
+
+        <section class="reference-section">
+          <div class="reference-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke-width="2">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+            <span>靶场自动化验收与真值对账命令</span>
+          </div>
+          <div class="reference-grid">
+            <div class="reference-item">
+              <h4>静态 Cycles 真值与局部细节对账</h4>
+              <p>执行 JOD / FLIP / worstRoiMean / edgeBand 静态硬门禁并生成 1:1 裁剪拼图。</p>
+              <code class="code-box">node tools/diagnostics/parity.mjs --lab pg-range-direct-shadows</code>
+            </div>
+            <div class="reference-item">
+              <h4>60 FPS 动态序列真值对账</h4>
+              <p>逐帧对比动态阴影/GI 序列（pre-TAA 原始 HDR）与边缘时域抖动。</p>
+              <code class="code-box">node tools/diagnostics/dynamic-t1.mjs --scenario direct-shadows-local-soft</code>
+            </div>
+            <div class="reference-item">
+              <h4>直达任意机位（URL 参数）</h4>
+              <p>所有里程碑靶场支持 ?view=&lt;id&gt; 直接切换机位与对应灯光预设。</p>
+              <code class="code-box">/modules/range-direct-shadows/index.html?view=white-local-soft</code>
+            </div>
+          </div>
+        </section>
+      </div>
     </main>
 
     <!-- WebGPU Diagnostics Modal -->
@@ -1392,15 +2254,65 @@
     </div>
 
     <script type="module">
+      // ==================== Top-Level Library View Switcher ====================
+      let activeLibrary = "gallery";
+      const viewGallery = document.getElementById("view-gallery");
+      const viewRanges = document.getElementById("view-ranges");
+      const librarySwitcher = document.getElementById("library-switcher");
+      const librarySwitchBtns = Array.from(document.querySelectorAll(".library-switch-btn"));
+
+      function setActiveLibrary(view, updateHash = true) {
+        activeLibrary = view === "ranges" ? "ranges" : "gallery";
+        viewGallery.classList.toggle("active", activeLibrary === "gallery");
+        viewRanges.classList.toggle("active", activeLibrary === "ranges");
+
+        librarySwitchBtns.forEach(btn => {
+          const isCurrent = btn.dataset.view === activeLibrary;
+          btn.classList.toggle("active", isCurrent);
+          btn.setAttribute("aria-pressed", isCurrent ? "true" : "false");
+        });
+
+        if (updateHash) {
+          const targetHash = activeLibrary === "ranges" ? "#ranges" : "#gallery";
+          if (location.hash !== targetHash) {
+            history.replaceState(null, "", targetHash);
+          }
+        }
+      }
+
+      librarySwitcher.addEventListener("click", e => {
+        const btn = e.target.closest(".library-switch-btn");
+        if (!btn || !btn.dataset.view) return;
+        setActiveLibrary(btn.dataset.view, true);
+        window.scrollTo({ top: 0, behavior: "instant" });
+      });
+
+      window.addEventListener("hashchange", () => {
+        const target = location.hash.toLowerCase() === "#ranges" ? "ranges" : "gallery";
+        setActiveLibrary(target, false);
+      });
+
+      // ==================== Gallery View Filtering (Strictly Scoped) ====================
       let currentCategory = "all";
       let activeTags = new Set();
       let searchQuery = "";
 
-      const allCards = Array.from(document.querySelectorAll(".card"));
+      const allCards = Array.from(document.querySelectorAll("#examples-grid .card"));
       const emptyState = document.getElementById("empty-state");
       const resultsCountText = document.getElementById("results-count-text");
       const clearBtn = document.getElementById("clear-filters-btn");
       const searchInput = document.getElementById("search-input");
+      const galleryTotalCountEl = document.getElementById("gallery-total-count");
+      if (galleryTotalCountEl) galleryTotalCountEl.textContent = String(allCards.length);
+      document.querySelectorAll("#category-tabs .tab-btn").forEach(btn => {
+        const cat = btn.dataset.category;
+        const countEl = btn.querySelector(".tab-count");
+        if (!cat || !countEl) return;
+        const count = cat === "all"
+          ? allCards.length
+          : allCards.filter(c => cat === "integrated" ? c.dataset.category === "integrated" : c.dataset.subcategory === cat).length;
+        countEl.textContent = String(count);
+      });
 
       function updateFilters() {
         let visibleCount = 0;
@@ -1456,10 +2368,10 @@
         searchQuery = "";
         searchInput.value = "";
 
-        document.querySelectorAll(".tab-btn").forEach(btn => {
+        document.querySelectorAll("#category-tabs .tab-btn").forEach(btn => {
           btn.classList.toggle("active", btn.dataset.category === "all");
         });
-        document.querySelectorAll(".tag-pill").forEach(tag => {
+        document.querySelectorAll("#view-gallery .tag-pill").forEach(tag => {
           tag.classList.remove("active");
         });
 
@@ -1473,14 +2385,14 @@
       document.getElementById("category-tabs").addEventListener("click", e => {
         const btn = e.target.closest(".tab-btn");
         if (!btn || !btn.dataset.category) return;
-        document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll("#category-tabs .tab-btn").forEach(b => b.classList.remove("active"));
         btn.classList.add("active");
         currentCategory = btn.dataset.category;
         updateFilters();
       });
 
       // 标签筛选
-      document.querySelectorAll(".tag-pill").forEach(tagBtn => {
+      document.querySelectorAll("#view-gallery .tag-pill").forEach(tagBtn => {
         tagBtn.addEventListener("click", () => {
           const tag = tagBtn.dataset.tag;
           if (activeTags.has(tag)) {
@@ -1500,14 +2412,89 @@
         updateFilters();
       });
 
-      // 快捷键
+      // ==================== Proving Ground / Ranges View Filtering ====================
+      let currentRangeCategory = "all";
+      let rangeSearchQuery = "";
+
+      const allRangeCards = Array.from(document.querySelectorAll("#ranges-grid .range-card"));
+      const rangeEmptyState = document.getElementById("range-empty-state");
+      const rangeResultsCountText = document.getElementById("range-results-count-text");
+      const rangeClearBtn = document.getElementById("range-clear-filters-btn");
+      const rangeSearchInput = document.getElementById("range-search-input");
+      const rangesTotalCountEl = document.getElementById("ranges-total-count");
+      if (rangesTotalCountEl) rangesTotalCountEl.textContent = String(allRangeCards.length);
+      document.querySelectorAll("#range-category-tabs .tab-btn").forEach(btn => {
+        const cat = btn.dataset.rangeCategory;
+        const countEl = btn.querySelector(".tab-count");
+        if (!cat || !countEl) return;
+        const count = cat === "all"
+          ? allRangeCards.length
+          : allRangeCards.filter(c => c.dataset.rangeCategory === cat).length;
+        countEl.textContent = String(count);
+      });
+
+      function updateRangeFilters() {
+        let visibleCount = 0;
+
+        allRangeCards.forEach(card => {
+          const category = card.dataset.rangeCategory;
+          const searchData = (card.dataset.search || "").toLowerCase() + " " + card.textContent.toLowerCase();
+
+          const matchCategory = currentRangeCategory === "all" || category === currentRangeCategory;
+          let matchSearch = true;
+          if (rangeSearchQuery.trim() !== "") {
+            matchSearch = searchData.includes(rangeSearchQuery.toLowerCase().trim());
+          }
+
+          const isVisible = matchCategory && matchSearch;
+          card.style.display = isVisible ? "flex" : "none";
+          if (isVisible) visibleCount++;
+        });
+
+        rangeResultsCountText.textContent = `共找到 ${visibleCount} 个靶场 (共 ${allRangeCards.length} 个)`;
+        const hasFilters = currentRangeCategory !== "all" || rangeSearchQuery.trim() !== "";
+        rangeClearBtn.style.display = hasFilters ? "inline-block" : "none";
+        rangeEmptyState.style.display = visibleCount === 0 ? "block" : "none";
+      }
+
+      function resetRangeFilters() {
+        currentRangeCategory = "all";
+        rangeSearchQuery = "";
+        rangeSearchInput.value = "";
+
+        document.querySelectorAll("#range-category-tabs .tab-btn").forEach(btn => {
+          btn.classList.toggle("active", btn.dataset.rangeCategory === "all");
+        });
+
+        updateRangeFilters();
+      }
+
+      rangeClearBtn.addEventListener("click", resetRangeFilters);
+      document.getElementById("range-reset-state-btn")?.addEventListener("click", resetRangeFilters);
+
+      document.getElementById("range-category-tabs").addEventListener("click", e => {
+        const btn = e.target.closest(".tab-btn");
+        if (!btn || !btn.dataset.rangeCategory) return;
+        document.querySelectorAll("#range-category-tabs .tab-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentRangeCategory = btn.dataset.rangeCategory;
+        updateRangeFilters();
+      });
+
+      rangeSearchInput.addEventListener("input", e => {
+        rangeSearchQuery = e.target.value;
+        updateRangeFilters();
+      });
+
+      // 快捷键（自动聚焦当前激活视图的搜索框）
       window.addEventListener("keydown", e => {
-        if ((e.key === "/" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) && document.activeElement !== searchInput) {
+        const activeInput = activeLibrary === "ranges" ? rangeSearchInput : searchInput;
+        if ((e.key === "/" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) && document.activeElement !== activeInput) {
           e.preventDefault();
-          searchInput.focus();
-          searchInput.select();
-        } else if (e.key === "Escape" && document.activeElement === searchInput) {
-          searchInput.blur();
+          activeInput.focus();
+          activeInput.select();
+        } else if (e.key === "Escape" && (document.activeElement === searchInput || document.activeElement === rangeSearchInput)) {
+          document.activeElement.blur();
         }
       });
 
@@ -1614,8 +2601,13 @@
         if (e.target === modal) modal.classList.remove("open");
       });
 
+      const initialViewFromHash = location.hash.toLowerCase() === "#ranges" || new URLSearchParams(location.search).get("view") === "ranges"
+        ? "ranges"
+        : "gallery";
+      setActiveLibrary(initialViewFromHash, false);
       probeWebGPU();
       updateFilters();
+      updateRangeFilters();
     </script>
   </body>
 </html>

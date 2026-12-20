@@ -1,0 +1,89 @@
+{
+  "id": "pg-range-weather-glass",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M5 physical atmosphere, volumetric clouds/fog, spatial WorldWeatherClipmap & refractive glass/caustics proving ground: thick optical lens/prism/tinted goblet + 0.25/0.50/0.85 partial transmission ramp + punctual spotlight caustics, thin-walled (thickness=0) window + front-to-back nested glass vessels + enclosed interior off-screen refraction (zero sky leak & zero double-fog), half-covered eave corridor + wet plaza (512^2 WorldWeatherClipmap 0 eave penetration + deferred IOR=1.333 water-film clearcoat), split outdoor crepuscular Froxel shafts + sealed dark indoor vault (GI-ON & GI-OFF zero fog leak), and 60 FPS preTaa 24h storm cycle & glass-fog corridor sweep.",
+  "adapter": "range-weather-glass",
+  "page": "/modules/range-weather-glass/index.html",
+  "query": {
+    "exposure": "fixed",
+    "fixedExposure": "1.0",
+    "gi": "1",
+    "ao": "1",
+    "ssr": "1",
+    "fog": "0",
+    "profile": "performance"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 420,
+  "dynamic": {
+    "preTaa": true
+  },
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "compare": {
+    "poses": [
+      "glass-caustics-optical",
+      "glass-thin-nested-interior"
+    ],
+    "sky": true,
+    "maxBounces": 16,
+    "directIbl": false,
+    "lighting": "optical-bench",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false,
+      "specularRibbonSweep": false
+    },
+    "skyWidth": 2048,
+    "skyHeight": 1024
+  },
+  "poses": [
+    {
+      "id": "glass-caustics-optical",
+      "view": "glass-caustics-optical",
+      "lighting": "optical-bench",
+      "settleFrames": 420
+    },
+    {
+      "id": "glass-thin-nested-interior",
+      "view": "glass-thin-nested-interior",
+      "lighting": "interior-optical",
+      "settleFrames": 420
+    },
+    {
+      "id": "weather-eave-puddle",
+      "view": "weather-eave-puddle",
+      "lighting": "rain-eave",
+      "settleFrames": 180
+    },
+    {
+      "id": "fog-crepuscular-indoor",
+      "view": "fog-crepuscular-indoor",
+      "lighting": "froxel-shafts",
+      "settleFrames": 180
+    },
+    {
+      "id": "weather-24h-storm-cycle",
+      "view": "weather-eave-puddle",
+      "lighting": "storm-cycle-start",
+      "settleFrames": 120
+    },
+    {
+      "id": "glass-fog-corridor-start",
+      "view": "glass-fog-corridor-start",
+      "lighting": "interior-fog",
+      "settleFrames": 300
+    },
+    {
+      "id": "glass-fog-corridor-end",
+      "view": "glass-fog-corridor-end",
+      "lighting": "interior-fog",
+      "settleFrames": 120
+    }
+  ]
+}

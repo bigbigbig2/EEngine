@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
@@ -65,6 +66,8 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: M1ViewId = initialView;
+let currentPreset = query.get("preset") ?? (initialView === "furnace" && query.get("ecp") !== "1" ? "furnace" : "physical");
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 let motionSeconds = 0;
@@ -176,6 +179,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -210,6 +215,52 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView);
+  if (query.get("ecp") !== "1") {
+    setLightPreset(currentPreset);
+  }
+  hud = mountRangeHud({
+    badge: "M1 靶场",
+    title: "表面着色与虚拟纹理",
+    caseId: "pg-range-surface-vt",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    views: (Object.keys(M1_VIEWS) as M1ViewId[]).map((id, i) => ({ id, label: M1_VIEWS[id].label, shortcut: String(i + 1) })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => {
+      const vid = id as M1ViewId;
+      setView(vid);
+      const targetPreset = vid === "furnace" ? "furnace" : "physical";
+      currentPreset = targetPreset;
+      setLightPreset(targetPreset);
+      renderer?.invalidateTemporalHistory();
+    },
+    presets: [
+      { id: "physical", label: "物理天空 + 太阳" },
+      { id: "authored", label: "手写环境光" },
+      { id: "furnace", label: "T3 16球白炉 (L=1)" }
+    ],
+    getCurrentPreset: () => currentPreset,
+    onSelectPreset: (id) => {
+      currentPreset = id;
+      setLightPreset(id);
+      renderer?.invalidateTemporalHistory();
+    },
+    isDynamicsActive: () => dynamics.movingBox || dynamics.alcoveLightOrbit,
+    onToggleDynamics: (next) => setDynamics({ movingBox: next, alcoveLightOrbit: next }),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60),
+    extraActions: [
+      {
+        label: "翻转 64 材质墙粗糙度",
+        run: () => {
+          toggleMaterialWall();
+          renderer?.invalidateTemporalHistory();
+        }
+      }
+    ]
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();

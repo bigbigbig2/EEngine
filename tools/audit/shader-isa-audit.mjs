@@ -357,9 +357,15 @@ async function collectCoreShaders() {
     "main"
   );
   await safeAdd(
+    "solid_glass_trace",
+    "transparency",
+    () => solidGlass.solidGlassTraceWgsl(),
+    "main"
+  );
+  await safeAdd(
     "solid_glass_refraction",
     "transparency",
-    () => solidGlass.solidGlassRefractionWgsl(true, true, false),
+    () => solidGlass.solidGlassRefractionWgsl(true, true, false, true),
     "main"
   );
   await safeAdd(

@@ -75,21 +75,48 @@ def flip_frame(ref_u8, test_u8):
 
 def video_jod(ref_fhwc, test_fhwc, fps):
     """Score full (T, H, W, 3) uint8 sRGB sequence in ColorVideoVDP video mode, plus static mean image-mode JOD."""
+    import gc
+    import time
     import pycvvdp
     import torch
 
+    def _run(dev):
+        metric = pycvvdp.cvvdp(display_name=VIEW[0]["cvvdpDisplay"], heatmap=None, quiet=True, device=dev)
+        try:
+            with torch.inference_mode():
+                qv, _ = metric.predict(test_fhwc, ref_fhwc, dim_order="FHWC", frames_per_second=float(fps))
+                T = ref_fhwc.shape[0]
+                idxs = sorted(set([0, T // 2, max(0, T - 1)]))
+                still_jods = []
+                for idx in idxs:
+                    qs, _ = metric.predict(test_fhwc[idx], ref_fhwc[idx], dim_order="HWC")
+                    still_jods.append(float(qs))
+            return float(qv), float(np.mean(still_jods))
+        finally:
+            del metric
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    metric = pycvvdp.cvvdp(display_name=VIEW[0]["cvvdpDisplay"], heatmap=None, quiet=True, device=device)
-    qv, _ = metric.predict(test_fhwc, ref_fhwc, dim_order="FHWC", frames_per_second=float(fps))
-    # Sample image-mode JOD on 3 evenly spaced frames to separate pure spatial loss from temporal flicker penalty!
-    T = ref_fhwc.shape[0]
-    idxs = sorted(set([0, T // 2, max(0, T - 1)]))
-    still_jods = []
-    for idx in idxs:
-        qs, _ = metric.predict(test_fhwc[idx], ref_fhwc[idx], dim_order="HWC")
-        still_jods.append(float(qs))
-    still_mean = float(np.mean(still_jods))
-    vj = float(qv)
+    try:
+        vj, still_mean = _run(device)
+    except RuntimeError as exc:
+        if device.type == "cuda" and ("out of memory" in str(exc).lower() or "cuda" in str(exc).lower()):
+            print(f"[video-metrics] CUDA attempt 1 failed ({exc}); retrying after cache reclaim...", file=sys.stderr)
+            gc.collect()
+            torch.cuda.empty_cache()
+            time.sleep(0.5)
+            try:
+                vj, still_mean = _run(device)
+            except RuntimeError as exc2:
+                print(f"[video-metrics] CUDA retry failed ({exc2}); falling back to CPU", file=sys.stderr)
+                gc.collect()
+                torch.cuda.empty_cache()
+                device = torch.device("cpu")
+                vj, still_mean = _run(device)
+        else:
+            raise
     return {
         "videoJod": round(vj, 3),
         "staticSampleJodMean": round(still_mean, 3),
@@ -286,6 +313,54 @@ def score_directory(root):
 
     ref_fhwc = np.stack(ref_list, axis=0)
     eng_fhwc = np.stack(eng_list, axis=0)
+
+    flips = [r["flipMean"] for r in frame_rows]
+    flip_p95s = [r["flipP95"] for r in frame_rows]
+    flip_p99s = [r["flipP99"] for r in frame_rows]
+    roi_vals = [r["worstRoiMean"] for r in frame_rows if r.get("worstRoiMean") is not None]
+    eb_means = [r["edgeBand"]["mean"] for r in frame_rows if r.get("edgeBand", {}).get("mean") is not None]
+    eb_p95s = [r["edgeBand"]["p95"] for r in frame_rows if r.get("edgeBand", {}).get("p95") is not None]
+    sharps = [r["sharpRatio"] for r in frame_rows]
+    worst_idx = int(np.argmax(flips)) if flips else 0
+    worst_roi_idx = int(np.argmax([r.get("worstRoiMean") or -1.0 for r in frame_rows])) if frame_rows else 0
+    worst_edge_idx = int(np.argmax([r.get("edgeBand", {}).get("p95") or -1.0 for r in frame_rows])) if frame_rows else 0
+    # Run numpy edge-jitter & 1:1 crop exports BEFORE importing PyTorch/CVVDP so peak commit stays low on 16 GB hosts.
+    edge_jitter = lm.edge_temporal_jitter(ref_fhwc, eng_fhwc, band_list)
+
+    crops_dir = os.path.join(root, "crops")
+    crop_exports = {}
+    if n_frames > 0:
+        mid_idx = n_frames // 2
+        targets = [("f000", 0), ("mid", mid_idx), ("worst", worst_idx)]
+        if worst_roi_idx not in (0, mid_idx, worst_idx):
+            targets.append(("worst_roi", worst_roi_idx))
+        for tag_name, idx in targets:
+            out_png = os.path.join(crops_dir, f"crops_1to1_{tag_name}_f{idx:03d}.png")
+            info = lm.export_1to1_crops(
+                out_png,
+                eng_list[idx],
+                ref_list[idx],
+                heat_list[idx],
+                err_list[idx],
+                band_list[idx],
+                frame_rows[idx].get("worstRois", []),
+                top=4,
+                crop_size=192,
+                title_prefix=f"f{idx:03d} ({tag_name}) ",
+                ref_label="Ref",
+            )
+            if info is not None:
+                crop_exports[tag_name] = {
+                    "frame": idx,
+                    "path": os.path.join("crops", info["file"]),
+                    "crops": info["crops"],
+                }
+
+    del eng_list, ref_list, heat_list, err_list, band_list
+    import gc
+    gc.collect()
+
+    out_res = summary.get("outputResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]])
     vj = video_jod(ref_fhwc, eng_fhwc, fps)
 
     t2_vs_cycles = None
@@ -310,6 +385,9 @@ def score_directory(root):
                 "max": round(float(np.max(live_c_flips)), 4),
             },
         }
+        del cyc_fhwc
+    del ref_fhwc, eng_fhwc, cyc_list
+    gc.collect()
 
     cycles_self_noise = None
     if len(cyc_a_list) == n_frames and len(cyc_b_list) == n_frames and n_frames > 0:
@@ -340,48 +418,6 @@ def score_directory(root):
             "passesM0Floor": bool(sn_vj["videoJod"] >= 9.75 and sn_flip_mean <= 0.025),
         }
 
-    flips = [r["flipMean"] for r in frame_rows]
-    flip_p95s = [r["flipP95"] for r in frame_rows]
-    flip_p99s = [r["flipP99"] for r in frame_rows]
-    roi_vals = [r["worstRoiMean"] for r in frame_rows if r.get("worstRoiMean") is not None]
-    eb_means = [r["edgeBand"]["mean"] for r in frame_rows if r.get("edgeBand", {}).get("mean") is not None]
-    eb_p95s = [r["edgeBand"]["p95"] for r in frame_rows if r.get("edgeBand", {}).get("p95") is not None]
-    sharps = [r["sharpRatio"] for r in frame_rows]
-    worst_idx = int(np.argmax(flips)) if flips else 0
-    worst_roi_idx = int(np.argmax([r.get("worstRoiMean") or -1.0 for r in frame_rows])) if frame_rows else 0
-    worst_edge_idx = int(np.argmax([r.get("edgeBand", {}).get("p95") or -1.0 for r in frame_rows])) if frame_rows else 0
-    edge_jitter = lm.edge_temporal_jitter(ref_fhwc, eng_fhwc, band_list)
-
-    # Export 1:1 lossless shadow-edge crop collages for f000, mid, worstFrame (and worstRoiFrame if distinct)
-    crops_dir = os.path.join(root, "crops")
-    crop_exports = {}
-    if n_frames > 0:
-        mid_idx = n_frames // 2
-        targets = [("f000", 0), ("mid", mid_idx), ("worst", worst_idx)]
-        if worst_roi_idx not in (0, mid_idx, worst_idx):
-            targets.append(("worst_roi", worst_roi_idx))
-        for tag_name, idx in targets:
-            out_png = os.path.join(crops_dir, f"crops_1to1_{tag_name}_f{idx:03d}.png")
-            info = lm.export_1to1_crops(
-                out_png,
-                eng_list[idx],
-                ref_list[idx],
-                heat_list[idx],
-                err_list[idx],
-                band_list[idx],
-                frame_rows[idx].get("worstRois", []),
-                top=4,
-                crop_size=192,
-                title_prefix=f"f{idx:03d} ({tag_name}) ",
-                ref_label="Ref",
-            )
-            if info is not None:
-                crop_exports[tag_name] = {
-                    "frame": idx,
-                    "path": os.path.join("crops", info["file"]),
-                    "crops": info["crops"],
-                }
-
     local_summary = {
         "flipP95Mean": round(float(np.mean(flip_p95s)), 4) if flip_p95s else None,
         "flipP95Max": round(float(np.max(flip_p95s)), 4) if flip_p95s else None,
@@ -403,8 +439,8 @@ def score_directory(root):
         "domain": summary.get("domain"),
         "instantShutter": summary.get("instantShutter", True),
         "useMotionBlur": summary.get("useMotionBlur", False),
-        "outputResolution": summary.get("outputResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
-        "internalResolution": summary.get("internalResolution", [ref_fhwc.shape[2], ref_fhwc.shape[1]]),
+        "outputResolution": out_res,
+        "internalResolution": summary.get("internalResolution", out_res),
         "dynamics": summary.get("dynamics"),
         "viewingGeometry": VIEW[1],
         "videoJod": vj,

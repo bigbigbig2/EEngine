@@ -85,7 +85,7 @@ test("Ruler-v2 Roofline: ReSTIR DI, Cloud/CloudIBL, FogView, VSM, GI/rough specu
     ["FogView", "FogView/inject & scatter"],
     ["FogView", "FogView/integrate"],
     ["Fog", "Camera joint transmission prefix"],
-    ["LightShaftsPass", "LightShafts/occlusion"],
+    ["WorldWeatherClipmap", "WorldWeatherClipmap/update"],
     ["VsmAtlasRasterPass", "VsmAtlasRasterPass/addToGraph/render-1"],
     ["VsmReceiverDemandPass", "VsmReceiverDemandPass/addToGraph/compute-1"],
     ["LocalVsmPass", "LocalVSM/raster"],

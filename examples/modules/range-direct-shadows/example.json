@@ -1,0 +1,6 @@
+{
+  "id": "range-direct-shadows",
+  "title": "M2 Direct Shadows Range · 直接光照与阴影靶场",
+  "description": "M2 直接光照与阴影专治靶场：覆盖太阳 VSM+CWBVH-8 接触阴影与半影、多尺寸 RectAreaLight（MegaLightsV2）、Local VSM 90° 面缝、有色玻璃透射、64 灯重叠压测及 M2f 纯白平面软影与斜切动影照妖镜。",
+  "tags": ["range", "m2", "vsm", "local-vsm", "megalights", "cwbvh", "shadows", "diagnostics", "webgpu"]
+}

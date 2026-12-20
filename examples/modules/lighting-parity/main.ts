@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
@@ -44,6 +45,7 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: ParityViewId = initialView;
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 const gpuErrors: string[] = [];
@@ -116,6 +118,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -147,6 +151,24 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView);
+  hud = mountRangeHud({
+    badge: "T1 对标",
+    title: "Lighting Parity · Cycles 观感对标厅",
+    caseId: "pg-lighting-parity",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    views: (Object.keys(PARITY_VIEWS) as ParityViewId[]).map((id, i) => ({
+      id,
+      label: PARITY_VIEWS[id].label,
+      shortcut: String(i + 1)
+    })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => setView(id as ParityViewId),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60)
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();

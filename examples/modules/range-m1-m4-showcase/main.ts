@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
 import {
@@ -75,6 +76,7 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: ShowcaseViewId = initialView;
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 let motionSeconds = 0;
@@ -189,6 +191,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -228,6 +232,48 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView, true);
+  if (query.get("preset") && query.get("ecp") !== "1") {
+    setLightPreset(query.get("preset")!);
+  }
+  hud = mountRangeHud({
+    badge: "M1–M4 联调",
+    title: "阳光画廊与动力学雕塑综合靶场",
+    caseId: "pg-range-m1-m4-showcase",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    views: (Object.keys(SHOWCASE_VIEWS) as ShowcaseViewId[]).map((id) => ({ id, label: SHOWCASE_VIEWS[id].label })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => setView(id as ShowcaseViewId, true),
+    presets: [
+      { id: "golden-gallery", label: "黄金斜阳 + 18 局部光" },
+      { id: "dusk-megalights", label: "暮色室内 18 局部光" }
+    ],
+    getCurrentPreset: () => getPreset(),
+    onSelectPreset: (id) => {
+      setLightPreset(id);
+      renderer?.invalidateTemporalHistory();
+    },
+    extraToggles: [
+      {
+        id: "lamp",
+        label: "画廊重点灯 (L)",
+        read: () => lampOn,
+        write: (on) => {
+          lampOn = on;
+          setLampPower(on ? 18 : 0);
+          renderer?.invalidateTemporalHistory();
+        }
+      }
+    ],
+    isDynamicsActive: () =>
+      dynamics.shutterAuto || dynamics.movingBox || dynamics.alcoveLightOrbit || dynamics.specularRibbonSweep,
+    onToggleDynamics: (next) =>
+      setDynamics({ shutterAuto: next, movingBox: next, alcoveLightOrbit: next, specularRibbonSweep: next }),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60)
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();

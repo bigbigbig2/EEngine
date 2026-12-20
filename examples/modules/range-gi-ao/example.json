@@ -1,0 +1,6 @@
+{
+  "id": "range-gi-ao",
+  "title": "M3 GI & VBAO Range · 近场 AO 与多跳漫反射 GI 靶场",
+  "description": "M3 近场 AO 与多跳无偏漫反射 GI 专治靶场：覆盖 Cornell 高色溢与 5cm 薄墙窄缝、90° 内角/微阶梯/百叶 32-bit VBAO、离屏强阳光红墙色溢、全封闭腔体多跳白炉（L=1.000）及 60 FPS 动态推拉门与开关灯。",
+  "tags": ["range", "m3", "gi", "vbao", "sharc", "screen-probes", "cwbvh", "diagnostics", "webgpu"]
+}

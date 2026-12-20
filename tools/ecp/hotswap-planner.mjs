@@ -80,13 +80,6 @@ export const HOTSWAP_BOUNDARIES = Object.freeze([
     label: "FogView (Height / Volumetric Fog)"
   },
   {
-    id: "light-shafts",
-    tier: 2,
-    relPath: "engine/src/render/environment/LightShaftsPass.ts",
-    exportName: "LightShaftsPass",
-    label: "LightShaftsPass"
-  },
-  {
     id: "clouds",
     tier: 2,
     relPath: "engine/src/render/environment/CloudView.ts",

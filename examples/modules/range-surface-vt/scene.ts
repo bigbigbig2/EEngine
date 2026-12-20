@@ -74,7 +74,7 @@ function makeTextureFromSampler(
   tex.magFilter = TextureFilterType.Linear;
   tex.mipmapFilter = TextureFilterType.Linear;
   tex.flags |= TextureFlags.GenerateMipMaps;
-  tex.maxAnisotropy = 8;
+  (tex as Texture & { maxAnisotropy?: number }).maxAnisotropy = 8;
   return tex;
 }
 

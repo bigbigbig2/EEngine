@@ -1,0 +1,6 @@
+{
+  "id": "range-surface-vt",
+  "title": "M1 Surface / VT Range · 表面着色与虚拟纹理靶场",
+  "description": "M1 表面着色、虚拟纹理与几何冷启动专治靶场：覆盖 OpenPBR 1.1 12 球全闭包阵、Specular AA 与线性 sRGB Mipmap 墙、64 材质混合 VT+Uber 墙、SW-OMM 180m 针叶林与 16 球白炉架。",
+  "tags": ["range", "m1", "openpbr", "virtual-texture", "sw-omm", "specular-aa", "diagnostics", "webgpu"]
+}

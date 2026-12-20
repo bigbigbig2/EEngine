@@ -338,7 +338,7 @@ export function createM0CalibrationScene() {
   let sunDir: [number, number, number] = [0, 1, 0];
   let activePreset: "physical" | "authored" | "furnace" = "physical";
 
-  function setSun(elevationDeg: number, azimuthDeg: number, intensity = M0_DEFAULT_SUN.intensity): void {
+  function setSun(elevationDeg: number, azimuthDeg: number, intensity: number = M0_DEFAULT_SUN.intensity): void {
     const e = (elevationDeg * Math.PI) / 180;
     const a = (azimuthDeg * Math.PI) / 180;
     sunDir = [Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)];

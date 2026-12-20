@@ -4,6 +4,7 @@
 // BRDF with albedo 1 must reflect exactly L = 1 everywhere on every sphere. Automation hook: window.provingGround
 // (see tools/diagnostics/browser/adapters.mjs). Not a gallery example: no example.json on purpose.
 import { ExampleLoadingScreen } from "../../../shared/loading-screen.ts";
+import { mountRangeHud } from "../../../shared/range-hud.ts";
 import { Geometry, Mesh, PerspectiveCamera, Renderer, Scene, StandardMaterial, Texture, TextureImage } from "../../../../engine/src/index.ts";
 import { Attribute } from "../../../../engine/src/geometry/Attribute.ts";
 import { GeometryAttribute } from "../../../../engine/src/geometry/GeometryAttribute.ts";
@@ -117,6 +118,7 @@ camera.fovDegrees = 38;
 
 let renderer: Renderer | undefined;
 let ready = false;
+let isPaused = paused;
 let failure: string | null = null;
 const gpuErrors: string[] = [];
 
@@ -175,10 +177,28 @@ async function start(): Promise<void> {
   setCamera(initial.position, initial.target, true);
   ready = true;
   phaseEl.textContent = "Ready";
+  mountRangeHud({
+    badge: "T3 白炉",
+    title: "13 球 BRDF 能量守恒靶场",
+    caseId: "pg-t3-white-furnace",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: 1.0,
+    builtins: { gi: false, ao: false, sssr: false, vsm: false, autoExposure: false },
+    views: [{ id: "front", label: "1. 正交全阵列视角 (13 颗电介质/金属/清漆球)", shortcut: "1" }],
+    getCurrentView: () => "front",
+    onSelectView: () => setCamera(initial.position, initial.target, true),
+    isPaused: () => isPaused,
+    onTogglePause: (next) => { isPaused = next; },
+    onStepFrame: () => frames(1),
+    extraCommands: [
+      { label: "运行 T3 白炉能量守恒自动化审计", command: "node tools/diagnostics/run.mjs --case pg-t3-white-furnace" }
+    ]
+  });
   if (!paused) {
     const loop = () => {
       requestAnimationFrame(loop);
-      frames(1);
+      if (!isPaused) frames(1);
     };
     requestAnimationFrame(loop);
   }

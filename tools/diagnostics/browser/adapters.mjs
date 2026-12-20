@@ -145,19 +145,25 @@ function makeHookAdapter(id, hook, defaultPage) {
      * default view for a while (~200 frames for gi-lab's authored preset). Step until audit products exist
      * again, in chunks, so the following settle measures convergence rather than republication.
      */
-    async waitForFrames(session, { maxFrames = 900, chunk = 16 } = {}) {
+    async waitForFrames(session, { maxFrames = 900, chunk = 16, timeoutMs = 45_000 } = {}) {
       let stepped = 0;
+      const deadline = Date.now() + timeoutMs;
       const productsReady = () => session.page.evaluate(() => {
         const r = globalThis.__EENGINE_ECP__?.renderer;
         return !!r?.inspectAuditProducts?.() && (r._defaultViewState?.frameCount ?? 0) > 0;
       });
       const startCount = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
-      while (stepped < maxFrames) {
-        await this.step(session, chunk);
-        stepped += chunk;
+      while (Date.now() < deadline && (stepped < maxFrames || stepped < maxFrames * 4)) {
+        const prev = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
+        await this.step(session, prev === startCount ? 2 : chunk);
+        stepped += prev === startCount ? 2 : chunk;
         const now = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
         if ((await productsReady()) && now > startCount) return { stepped, ready: true };
-        if (now === startCount) await new Promise((r) => setTimeout(r, 25));
+        if (now === prev) {
+          await new Promise((r) => setTimeout(r, 150));
+        } else if (stepped >= maxFrames) {
+          break;
+        }
       }
       return { stepped, ready: false };
     },
@@ -187,31 +193,53 @@ export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 
     const status = await session.page.evaluate(() => {
       const b = globalThis.__EENGINE_ECP__;
       const r = b?.renderer;
-      if (!r?.globalIlluminationSettings?.enabled) return { enabled: false };
+      const streamEv = b?.scene && typeof r?.geometryStreamingEvidence === "function"
+        ? r.geometryStreamingEvidence(b.scene)
+        : null;
+      const streamComplete =
+        !streamEv ||
+        (streamEv.feedback?.complete !== false &&
+          (streamEv.scheduler?.inFlightReads ?? 0) === 0 &&
+          (streamEv.scheduler?.queuedDemands ?? 0) === 0);
+      if (!r?.globalIlluminationSettings?.enabled) {
+        return { enabled: false, streamComplete };
+      }
       const ev = r.globalIlluminationEvidence?.(b.scene);
       const state = r.globalIlluminationOracleWorldState?.(b.scene);
       const isPhysical = b.scene?.physical_environment?.source === "physical";
       const scReadyForEnv = state?.surfaceCache?.isReadyFor ? Boolean(state.surfaceCache.isReadyFor(isPhysical)) : true;
+      const leaseTier = state?.lease?.generation?.tier ?? "fine";
+      const leaseFineReady = leaseTier !== "coarse" || Boolean(state?.lease?.coarseSufficient);
       return {
         enabled: true,
-        worldReady: Boolean(ev?.worldReady) && scReadyForEnv && (ev?.screens ?? 0) > 0,
+        streamComplete,
+        worldReady: Boolean(ev?.worldReady) && scReadyForEnv && (ev?.screens ?? 0) > 0 && leaseFineReady,
         tilesComposed: state?.worldSdf?.tilesComposed ?? 0,
         backlog: state?.worldSdf?.pendingBacklog ?? 1,
       };
     });
-    if (!status.enabled) return { waitedFrames: waited, backlogQuiet: true, hasGiWorld: false };
-    if (status.worldReady && status.tilesComposed > 0 && status.backlog === 0) {
+    if (!status.enabled) {
+      if (status.streamComplete && waited >= 12) {
+        return { waitedFrames: waited, backlogQuiet: true, hasGiWorld: false };
+      }
+      await adapter.step(session, 2, 0);
+      await new Promise((r) => setTimeout(r, 25));
+      waited += 2;
+      continue;
+    }
+    if (status.streamComplete && status.worldReady && status.tilesComposed > 0 && status.backlog === 0) {
       quiet += stepBatch;
       if (quiet >= consecutiveFrames) break;
     } else {
       quiet = 0;
-      if (!status.worldReady) {
-        // Yield briefly so background async WebGPU pipeline compilation finishes before burning frame budget.
-        await new Promise((r) => setTimeout(r, 120));
+      if (!status.worldReady || !status.streamComplete) {
+        // Yield briefly so background async WebGPU pipeline compilation & mapAsync page streaming finish.
+        await new Promise((r) => setTimeout(r, 60));
       }
     }
-    await adapter.step(session, stepBatch, 0);
-    waited += stepBatch;
+    const stepNow = status.streamComplete ? stepBatch : 2;
+    await adapter.step(session, stepNow, 0);
+    waited += stepNow;
   }
   return { waitedFrames: waited, backlogQuiet: quiet >= consecutiveFrames, hasGiWorld: true };
 }
@@ -271,6 +299,7 @@ export const surfaceVtAdapter = makeHookAdapter("range-surface-vt", "surfaceVtLa
 export const directShadowsAdapter = makeHookAdapter("range-direct-shadows", "directShadowsLab", "/modules/range-direct-shadows/index.html");
 export const giAoAdapter = makeHookAdapter("range-gi-ao", "giAoLab", "/modules/range-gi-ao/index.html");
 export const reflectionsAdapter = makeHookAdapter("range-reflections", "reflectionsLab", "/modules/range-reflections/index.html");
+export const weatherGlassAdapter = makeHookAdapter("range-weather-glass", "weatherGlassLab", "/modules/range-weather-glass/index.html");
 export const m1m4ShowcaseAdapter = makeHookAdapter("range-m1-m4-showcase", "m1m4ShowcaseLab", "/modules/range-m1-m4-showcase/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
@@ -281,5 +310,6 @@ export const ADAPTERS = {
   "range-direct-shadows": directShadowsAdapter,
   "range-gi-ao": giAoAdapter,
   "range-reflections": reflectionsAdapter,
+  "range-weather-glass": weatherGlassAdapter,
   "range-m1-m4-showcase": m1m4ShowcaseAdapter
 };

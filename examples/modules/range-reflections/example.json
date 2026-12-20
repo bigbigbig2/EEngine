@@ -1,0 +1,6 @@
+{
+  "id": "range-reflections",
+  "title": "M4 Reflections Range · 混合镜面反射与粗糙度连续性靶场",
+  "description": "M4 混合镜面反射与全粗糙度连续性专治靶场：覆盖 r=0.002..0.90 金属/电介质双阶梯、100% 屏外几何/红墙 CWBVH-8 HitLight 镜面、双瓣清漆与 3D Fermat 曲面铬球/柱、>98,304 命中溢出镜面走廊、动态横穿镜面及全封闭多跳白炉。",
+  "tags": ["range", "m4", "sssr", "reflections", "clearcoat", "cwbvh", "hitlight", "diagnostics", "webgpu"]
+}

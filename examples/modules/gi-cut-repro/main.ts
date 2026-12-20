@@ -8,6 +8,7 @@
  * Automation: window.giRepro.{view(name), run({dwellMs, settleMs}), capture(), renderer}.
  */
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud } from "../../shared/range-hud.ts";
 import { FirstPersonControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
@@ -142,9 +143,45 @@ async function start(): Promise<void> {
   controls = new FirstPersonControls(camera, canvas);
   controls.movementSpeed = 3;
   controls.lookSpeed = 0.15;
-  view((query.get("view") as ReproView | null) ?? "atrium");
+  view(((query.get("view") && query.get("view")! in REPRO_VIEWS ? query.get("view") : "atrium") as ReproView));
   running = true;
-  await mountDemoDevTools(renderer);
+  if (query.get("ecp") !== "1" && query.get("hud") !== "0") {
+    const oldBar = document.getElementById("repro-bar");
+    if (oldBar) oldBar.style.display = "none";
+  }
+  mountRangeHud({
+    badge: "瞬切复现",
+    title: "GI Camera-Cut 稳定性靶场",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: config.fixedExposure,
+    views: [
+      { id: "atrium", label: "1. 中庭强阳光 (atrium)", shortcut: "1" },
+      { id: "arcade", label: "2. 遮蔽回廊间接光 (arcade)", shortcut: "2" },
+      { id: "upper", label: "3. 二层俯视回廊 (upper)", shortcut: "3" }
+    ],
+    getCurrentView: () => currentView,
+    onSelectView: (id) => view(id as ReproView),
+    isPaused: () => !running,
+    onTogglePause: (nextPaused) => { running = !nextPaused; },
+    onStepFrame: () => {
+      if (renderer) {
+        controls?.update(1 / 60);
+        camera.update();
+        renderer.render(scene, camera, 1 / 60);
+      }
+    },
+    extraActions: [
+      {
+        label: "⚡ 自动执行中庭→回廊瞬切序列",
+        run: async () => {
+          status.textContent = "running camera-cut sequence...";
+          await run({ dwellMs: 2500, settleMs: 2000 });
+          status.textContent = "camera-cut sequence complete";
+        }
+      }
+    ]
+  });
   requestAnimationFrame(frame);
   status.textContent = `ready · ${meshes} meshes · ${JSON.stringify(config)}`;
 }

@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
@@ -52,6 +53,8 @@ let paused = initialPaused;
 let disposed = false;
 let failure: string | null = null;
 let currentView: M0ViewId = initialView;
+let currentPreset = query.get("preset") ?? (initialView === "furnace" && query.get("ecp") !== "1" ? "furnace" : "physical");
+let hud: RangeHudHandle | undefined;
 let lastTime = performance.now();
 let rafId = 0;
 let motionSeconds = 0;
@@ -148,6 +151,8 @@ async function release(): Promise<void> {
   disposed = true;
   ready = false;
   cancelAnimationFrame(rafId);
+  hud?.dispose();
+  hud = undefined;
   renderer?.destroy();
   renderer = undefined;
   phaseEl.textContent = "Released";
@@ -181,6 +186,46 @@ async function start(): Promise<void> {
   resize();
   await loader.prepare(renderer, scene);
   setView(initialView);
+  if (query.get("ecp") !== "1") {
+    setLightPreset(currentPreset);
+  }
+  hud = mountRangeHud({
+    badge: "M0 靶场",
+    title: "真值标尺与动态校准",
+    caseId: "pg-m0-calibration",
+    renderer: () => renderer,
+    scene: () => scene,
+    defaultFixedExposure: fixedExposure,
+    views: (Object.keys(M0_VIEWS) as M0ViewId[]).map((id, i) => ({ id, label: M0_VIEWS[id].label, shortcut: String(i + 1) })),
+    getCurrentView: () => currentView,
+    onSelectView: (id) => {
+      const vid = id as M0ViewId;
+      setView(vid);
+      const targetPreset = vid === "furnace" ? "furnace" : "physical";
+      currentPreset = targetPreset;
+      setLightPreset(targetPreset);
+      renderer?.invalidateTemporalHistory();
+    },
+    presets: [
+      { id: "physical", label: "物理天空 + 太阳" },
+      { id: "authored", label: "手写环境光" },
+      { id: "furnace", label: "T3 均匀白炉 (L=1)" }
+    ],
+    getCurrentPreset: () => currentPreset,
+    onSelectPreset: (id) => {
+      currentPreset = id;
+      setLightPreset(id);
+      renderer?.invalidateTemporalHistory();
+    },
+    isDynamicsActive: () => dynamics.movingBox || dynamics.alcoveLightOrbit,
+    onToggleDynamics: (next) => setDynamics({ movingBox: next, alcoveLightOrbit: next }),
+    isPaused: () => paused,
+    onTogglePause: (next) => { paused = next; },
+    onStepFrame: () => stepOneFrame(1 / 60),
+    extraCommands: [
+      { label: "60 FPS 动态序列对账 (M0)", command: "node tools/diagnostics/dynamic-t1.mjs --case pg-m0-calibration" }
+    ]
+  });
   ready = true;
   phaseEl.textContent = "Ready";
   lastTime = performance.now();
@@ -194,8 +239,10 @@ Object.assign(window, {
     setView,
     setCamera,
     setLightPreset: (preset: string) => {
+      currentPreset = preset;
       setLightPreset(preset);
       renderer?.invalidateTemporalHistory();
+      hud?.sync();
     },
     setSun: (elevationDeg: number, azimuthDeg: number) => {
       setSun(elevationDeg, azimuthDeg);

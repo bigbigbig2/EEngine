@@ -1,0 +1,6 @@
+{
+  "id": "range-m0-calibration",
+  "title": "M0 Calibration Range · 真值标尺与动态校准靶场",
+  "description": "M0 真值标尺与 Roofline 校准专治靶场：覆盖解析光与纯 Principled 校准室、13 球白炉能量守恒架、半透明玻璃 G-6 显像域核验，以及 60 FPS 运镜、刚体、动灯与 HDR>100 动态基准。",
+  "tags": ["range", "m0", "calibration", "cycles", "white-furnace", "roofline", "diagnostics", "webgpu"]
+}
