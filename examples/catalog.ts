@@ -168,15 +168,17 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     badgeTone: "standard",
     routeLabel: "modules/hello-standard",
     href: "/modules/hello-standard/index.html",
-    title: "Hello Standard · 标准全栈管线教科书范例",
+    title: "Hello Standard · 现代清水石材艺术中庭标准全栈范例",
     description:
-      "零外部资产下载、纯程序化阳光庭院（约 55 行主入口），演示 `runExampleApp` + `{ preset: \"standard\" }` 开箱即用的完整渲染链路：0.67× Native TSR v2、物理天空、VSM 软影、多跳 GI 色溢、32-bit VBAO 与混合镜面反射。",
-    tags: ["runExampleApp", "preset: standard", "0.67× Native TSR v2", "零下载", "OpenPBR 1.1"],
+      "零外部资产下载的 360° 全围合现代美术馆中庭（清水板纹混凝土、Vals 暖灰石材、烟熏胡桃木吸音格栅、安藤式悬浮光之墙、18 叶天窗百叶、二层悬挑回廊与悬浮石阶、黑岩镜面水渠、动态青铜雕塑、光学水晶棱柱与建筑洗墙面光/聚光），零覆写演示 `{ preset: \"standard\" }` 开箱 AAA 全栈效果。",
+    tags: ["runExampleApp", "preset: standard", "0.67× Native TSR v2", "LTC 面光 + 局部 PCSS", "零下载", "OpenPBR 1.1"],
     presetChips: [
       { label: "Balanced 0.67× (默认)", href: "/modules/hello-standard/index.html" },
       { label: "Quality 1.0×", href: "/modules/hello-standard/index.html?quality=quality" },
-      { label: "材质与水池机位", href: "/modules/hello-standard/index.html?view=materials" },
-      { label: "GI 色溢壁龛", href: "/modules/hello-standard/index.html?view=alcove" }
+      { label: "光之墙与水镜雕塑", href: "/modules/hello-standard/index.html?view=sculpture" },
+      { label: "二层回廊俯瞰", href: "/modules/hello-standard/index.html?view=mezzanine" },
+      { label: "水晶与胡桃木近景", href: "/modules/hello-standard/index.html?view=crystal" },
+      { label: "蓝调暮色美术馆", href: "/modules/hello-standard/index.html?view=dusk" }
     ]
   },
   {

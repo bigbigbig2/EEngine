@@ -3,43 +3,59 @@ import { createHelloStandardScene, HELLO_STANDARD_VIEWS } from "./scene.ts";
 
 /**
  * EEngine Golden Quickstart · Standard Pipeline (`preset: "standard"`).
- * Zero asset downloads, zero post-init overrides: pure engine defaults out of the box
- * (0.67× Native TSR v2 + VSM + 32-bit VBAO + Multi-Bounce GI + Hybrid Reflections + Physical Sky).
+ * Zero external downloads, zero post-init overrides: pure calibrated engine defaults out of the box
+ * inside "Atelier Lumière" — a 360° modernist architectural light atrium & reflection cloister.
  */
 runExampleApp({
   id: "hello-standard",
-  title: "Hello Standard · 标准管线范例",
+  title: "Hello Standard · 现代清水石材艺术中庭标准全栈范例",
   mode: "procedural",
   renderer: { preset: "standard" },
   camera: {
     near: 0.05,
-    far: 300,
-    fovDegrees: 48,
-    position: HELLO_STANDARD_VIEWS.courtyard!.position,
-    target: HELLO_STANDARD_VIEWS.courtyard!.target
+    far: 320,
+    fovDegrees: 44,
+    position: HELLO_STANDARD_VIEWS.atrium!.position,
+    target: HELLO_STANDARD_VIEWS.atrium!.target
   },
   controls: {
     kind: "orbit",
     enableDamping: true,
     dampingFactor: 0.08,
-    minDistance: 2.0,
-    maxDistance: 28
+    minDistance: 1.5,
+    maxDistance: 22,
+    maxPolarAngle: Math.PI * 0.56
   },
   views: HELLO_STANDARD_VIEWS,
-  defaultView: "courtyard",
+  defaultView: "atrium",
   panel: {
     subtitle: "Standard Pipeline · 0.67× Native TSR v2",
     defaultDirectory: "场景",
     postProcess: true
   },
-  setup({ panel }) {
-    const { scene, kineticRing, setSunAngles } = createHelloStandardScene();
-    let animateRing = true;
-    let sunElevation = 32;
-    let sunAzimuth = 38;
+  async setup({ renderer, query, panel, setPhase }) {
+    setPhase("程序化烘焙清水混凝土、石材与胡桃木 PBR 材质…");
+    const { scene, updateAnimation, setSunAngles, setClouds, bakeSummary } = await createHelloStandardScene(
+      renderer.device
+    );
+
+    const bootDusk = query.get("view") === "dusk";
+    let animateSculpture = true;
+    let sunElevation = bootDusk ? 8 : 44;
+    let sunAzimuth = bootDusk ? 64 : 32;
+    let cloudsEnabled = true;
+    let cloudCoverage = 0.38;
+    if (bootDusk) {
+      setSunAngles(sunElevation, sunAzimuth);
+    }
+
+    const applyLighting = () => {
+      setSunAngles(sunElevation, sunAzimuth);
+      panel?.invalidate();
+    };
 
     if (panel) {
-      const folder = panel.group("场景", "阳光庭院控制", true);
+      const folder = panel.group("场景", "中庭天窗光影与装置控制", true);
       panel.bind(folder, {
         label: "太阳高度角 (°)",
         read: () => sunElevation,
@@ -47,7 +63,7 @@ runExampleApp({
           sunElevation = v;
           setSunAngles(sunElevation, sunAzimuth);
         },
-        options: { min: 6, max: 78, step: 1 }
+        options: { min: 4, max: 78, step: 1 }
       });
       panel.bind(folder, {
         label: "太阳方位角 (°)",
@@ -59,24 +75,48 @@ runExampleApp({
         options: { min: -180, max: 180, step: 2 }
       });
       panel.bind(folder, {
-        label: "动态黄铜环旋转（检验 TSR）",
-        read: () => animateRing,
+        label: "天窗体积云",
+        read: () => cloudsEnabled,
         write: (v) => {
-          animateRing = v;
+          cloudsEnabled = v;
+          setClouds(cloudsEnabled, cloudCoverage);
+        }
+      });
+      panel.bind(folder, {
+        label: "云量覆盖率",
+        read: () => cloudCoverage,
+        write: (v) => {
+          cloudCoverage = v;
+          setClouds(cloudsEnabled, cloudCoverage);
+        },
+        options: { min: 0.0, max: 0.85, step: 0.02 }
+      });
+      panel.bind(folder, {
+        label: "动态青铜悬浮雕塑（检验 TSR）",
+        read: () => animateSculpture,
+        write: (v) => {
+          animateSculpture = v;
         }
       });
     }
 
     return {
       scene,
-      framing: () => ({ center: [0, 1.5, -0.5], radius: 8.0 }),
+      framing: () => ({ center: [0, 3.2, -3.0], radius: 13.5 }),
+      report: () => ({ proceduralBakeMs: bakeSummary.bakeMs, proceduralTextures: bakeSummary.textureCount }),
+      onSelectView(viewId) {
+        if (viewId === "dusk") {
+          sunElevation = 8;
+          sunAzimuth = 64;
+          applyLighting();
+        } else if (sunElevation < 16) {
+          sunElevation = 44;
+          sunAzimuth = 32;
+          applyLighting();
+        }
+      },
       onFrame(_dt, elapsed) {
-        if (!animateRing) return;
-        const yaw = elapsed * 0.45;
-        const pitch = Math.sin(elapsed * 0.7) * 0.35;
-        const cy = Math.cos(yaw), sy = Math.sin(yaw);
-        const cp = Math.cos(pitch), sp = Math.sin(pitch);
-        kineticRing.quaternion.set(sp * cy, cp * sy, -sp * sy, cp * cy);
+        updateAnimation(elapsed, animateSculpture);
       }
     };
   }
