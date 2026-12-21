@@ -30,7 +30,7 @@ import {
 import type { ScreenSpaceReflectionResolution } from "../../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import { DEMO_AUTO_EXPOSURE } from "../../shared/auto-exposure.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
@@ -1095,61 +1095,52 @@ async function start(): Promise<void> {
     speedDown: 1.4
   };
 
-  renderer = new Renderer({
-    diagnosticExperiment: demoDiagnosticExperiment(query),
-    autoExposure: query.get("exposure") !== "fixed",
-    exposure: warehouseExposure,
-    renderScale: initialRenderScale,
-    enableVsm: true,
-    imageTextureKernels: await exampleImageKernels(),
-    enablePhysicalEnvironment: true,
-    geometryResidency: {
-      maxResidentBytes: geometryCapacityBytes,
-      maxUploadBytes: 96 * 1024 * 1024
-    },
-    geometryProducts: {
-      cpuMetadataBytes: 64 * 1024 * 1024,
-      metadataBytes: 64 * 1024 * 1024,
-      residency: {
-        // Desktop single-bank unified geometry pool when maxStorageBufferBindingSize >= capacityBytes
-        // (falls back to 4 banks automatically on 128 MiB portable devices).
-        configuredCapacityBytes: geometryCapacityBytes,
-        queryCpuBytes: 192 * 1024 * 1024
-      }
-    },
-    ambientOcclusion: {
-      ...AO_DEMO_PRESET,
-      enabled: initialAo,
-      mode: (query.get("aoMode") as "performance" | "fast" | "directional" | "reference" | null) ?? "fast",
-      radiusMeters: 1.20,
-      strength: 0.85,
-      finalValuePower: 1.45
-    },
-    screenSpaceReflections: {
-      // Scheme C dual-lobe epoxy clearcoat SSSR (1/2 res low-rate): concrete base (r = 0.287) stays
-      // strictly outside SSSR while the entire epoxy top-coat (r = 0.10..0.16 via macro wear map)
-      // stays strictly below the fade-start (r = 0.196), eliminating mid-floor SSSR puddle cutoffs.
-      enabled: initialSssr,
-      reflectionResolution: initialSssrRes,
-      maxRoughness: 0.24,
-      roughnessFadeEnd: 0.24,
-      strength: 0.80,
-      thicknessMeters: 0.18,
-      metersPerWorldUnit: 1,
-      temporalStability: 0.92
-    },
-    globalIllumination: globalIlluminationSettings(
-      giEnabled
-        ? {
-            enabled: true,
-            profile: giProfile,
-            contactOcclusion: giContactOcclusion,
-            shortRangeAoRadiusMeters: giShortRangeAoRadius
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "standard",
+        diagnosticExperiment: demoDiagnosticExperiment(query),
+        autoExposure: query.get("exposure") !== "fixed",
+        exposure: warehouseExposure,
+        renderScale: initialRenderScale,
+        imageTextureKernels: await exampleImageKernels(),
+        geometryResidency: {
+          maxResidentBytes: geometryCapacityBytes,
+          maxUploadBytes: 96 * 1024 * 1024
+        },
+        geometryProducts: {
+          cpuMetadataBytes: 64 * 1024 * 1024,
+          metadataBytes: 64 * 1024 * 1024,
+          residency: {
+            // Desktop single-bank unified geometry pool when maxStorageBufferBindingSize >= capacityBytes
+            // (falls back to 4 banks automatically on 128 MiB portable devices).
+            configuredCapacityBytes: geometryCapacityBytes,
+            queryCpuBytes: 192 * 1024 * 1024
           }
-        : { enabled: false }
-    ),
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
-  });
+        },
+        ambientOcclusion: {
+          enabled: initialAo,
+          mode: (query.get("aoMode") as "performance" | "fast" | "directional" | "reference" | null) ?? "fast"
+        },
+        screenSpaceReflections: {
+          enabled: initialSssr,
+          reflectionResolution: initialSssrRes
+        },
+        globalIllumination: globalIlluminationSettings(
+          giEnabled
+            ? {
+                enabled: true,
+                profile: giProfile,
+                contactOcclusion: giContactOcclusion,
+                shortRangeAoRadiusMeters: giShortRangeAoRadius
+              }
+            : { enabled: false }
+        ),
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
+      },
+      query
+    )
+  );
 
   await loader.initialize(renderer, { context });
   if (closed) {

@@ -26,11 +26,10 @@ import {
   mountDemoDevTools
 } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
-import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import { setupVsmControls, VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
+import { setupVsmControls } from "../../shared/vsm-controls.ts";
 import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
 import { SPONZA_EXPOSURE, SPONZA_GI, SPONZA_PRESENTATION_EV, SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 
@@ -61,10 +60,9 @@ const FEATURE_OVERRIDES = Object.freeze({
   hzb: featureSwitch("hzb"),
   gi: featureSwitch("gi")
 });
-// Default 0.75 internal scale with FSR3 + jitter to 1080p output: on a GTX 1650 Ti the
-// frame drops from ~20.7 to ~15.3 ms (docs/performance/README.md 2.2i). ?renderScale=1
-// starts native with TAA (validation labs pass it so baselines stay comparable).
-const SPONZA_DEFAULT_RENDER_SCALE = 0.75;
+// Standard balanced 0.67× Native TSR v2 default via `preset: "standard"`;
+// `?quality=quality` or `?renderScale=1` switches to native 1.0× TAA.
+const SPONZA_DEFAULT_RENDER_SCALE = 0.67;
 const RENDER_SCALE = ((): number => {
   const value = query.get("renderScale");
   if (value === null) return SPONZA_DEFAULT_RENDER_SCALE;
@@ -621,31 +619,34 @@ async function start(): Promise<void> {
   if (!context) throw new Error("WebGPU canvas context unavailable");
   const kernels = await loader.task("environment", "读取并校验本地图像处理内核", () => exampleImageKernels());
   if (closing) return;
-  renderer = new Renderer({
-    geometryProducts: {
-      metadataBytes: SPONZA_RESOURCE_BUDGET.metadataBytes,
-      residency: {
-        requestedProfile: "HighEnd",
-        configuredCapacityBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes,
-        configuredBankBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes / 4
-      }
-    },
-    imageTextureKernels: kernels,
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    devtoolsBudget: DEMO_CAPTURE_BUDGET,
-    // Diagnostic shader slices / per-bin Surface timing (performance labs only).
-    diagnosticExperiment:
-      query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe") ? demoDiagnosticExperiment(query) : undefined,
-    enableVsm: FEATURE_OVERRIDES.vsm ?? true,
-    enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: FEATURE_OVERRIDES.ao ?? AO_DEMO_PRESET.enabled },
-    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: FEATURE_OVERRIDES.ssr ?? SSSR_KITCHEN_PRESET.enabled },
-    globalIllumination: { ...SPONZA_GI, enabled: FEATURE_OVERRIDES.gi ?? SPONZA_GI.enabled },
-    autoExposure,
-    fixedExposure,
-    exposure,
-    renderScale: RENDER_SCALE
-  });
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "standard",
+        geometryProducts: {
+          metadataBytes: SPONZA_RESOURCE_BUDGET.metadataBytes,
+          residency: {
+            requestedProfile: "HighEnd",
+            configuredCapacityBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes,
+            configuredBankBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes / 4
+          }
+        },
+        imageTextureKernels: kernels,
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+        devtoolsBudget: DEMO_CAPTURE_BUDGET,
+        diagnosticExperiment:
+          query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe")
+            ? demoDiagnosticExperiment(query)
+            : undefined,
+        globalIllumination: SPONZA_GI,
+        autoExposure,
+        fixedExposure,
+        exposure,
+        renderScale: RENDER_SCALE
+      },
+      query
+    )
+  );
   await loader.initialize(renderer, { context });
   if (closing) {
     renderer.destroy();
@@ -659,7 +660,6 @@ async function start(): Promise<void> {
   void renderer.device.lost.then((info) => {
     if (!closing) fail(new Error(`Device lost: ${info.reason}: ${info.message}`));
   });
-  renderer.setVsmSettings(VSM_DEMO_PRESET);
   renderer.devtools.setMode("off");
   syncEffects();
   syncPresentationExposure();

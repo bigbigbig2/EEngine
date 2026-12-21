@@ -1,6 +1,0 @@
-{
-  "id": "virtual-texture",
-  "title": "Virtual Texture · Island Tree",
-  "description": "An offline-cooked 8K virtual-textured tree with continuous alpha, Physical Sky, VSM and a grid ground.",
-  "tags": ["module", "virtual-texture", "transparency", "sky", "offline-assets", "spark", "webgpu"]
-}

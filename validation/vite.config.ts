@@ -13,7 +13,7 @@ const authoredLargeSource = resolve(root, "../.local/validation/web-authored-lar
 const localAssets = Object.freeze([
   Object.freeze({
     route: "/assets/texture-dungeon/dungeon.glb",
-    path: resolve(root, "../examples/assets/three/rendering-lab/dungeon_warkarma.glb"),
+    path: resolve(root, "../.local/models/dungeon_warkarma.glb"),
     label: "texture dungeon source"
   }),
   Object.freeze({
@@ -46,7 +46,7 @@ function formalAssetPlugin() {
     name: "eengine-formal-local-assets",
     configureServer(server: import("vite").ViteDevServer) {
       const cookedAssets = [
-        { route: "/assets/texture-dungeon/cooked", directory: "../examples/integrated/dungeon-warkarma-texture-compression/assets/cooked" },
+        { route: "/assets/texture-dungeon/cooked", directory: "../.local/assets/dungeon" },
         { route: "/assets/web-authored-large/cooked", directory: "../.local/devtools-stage2/authored-cooked" }
       ];
       for (const asset of cookedAssets) {

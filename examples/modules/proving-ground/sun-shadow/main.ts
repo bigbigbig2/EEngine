@@ -3,11 +3,17 @@
 // alpha) so the T0 analytic oracle is exact. Automation hook: window.provingGround (see
 // tools/diagnostics/browser/adapters.mjs). Not a gallery example: no example.json on purpose.
 import { ExampleLoadingScreen } from "../../../shared/loading-screen.ts";
-import { mountRangeHud } from "../../../shared/range-hud.ts";
-import { AO_DEMO_PRESET } from "../../../shared/ao-preset.ts";
-import { SSSR_KITCHEN_PRESET } from "../../../shared/sssr-preset.ts";
-import { VSM_DEMO_PRESET } from "../../../shared/vsm-controls.ts";
-import { BoxGeometry, Mesh, PerspectiveCamera, Renderer, Scene, StandardMaterial } from "../../../../engine/src/index.ts";
+import { mountRangeHud, RANGE_CALIBRATION_VSM_SETTINGS } from "../../../shared/range-hud.ts";
+import {
+  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
+  BoxGeometry,
+  Mesh,
+  PerspectiveCamera,
+  Renderer,
+  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
+  Scene,
+  StandardMaterial
+} from "../../../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 
 type Triple = readonly [number, number, number];
@@ -147,8 +153,8 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: false },
-    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: false },
+    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: false },
+    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: false },
     globalIllumination: globalIlluminationSettings({ enabled: false, profile: "performance" }),
     autoExposure: false,
     fixedExposure: 3.2,
@@ -159,7 +165,7 @@ async function start(): Promise<void> {
     gpuErrors.push(event.error.message);
   });
   // Same VSM configuration as gi-lab so findings transfer to the seed scene.
-  renderer.setVsmSettings({ ...VSM_DEMO_PRESET, depthBiasTexels: 2.5, angularBiasTexels: 0.35, dirtyPageBudget: 256 });
+  renderer.setVsmSettings(RANGE_CALIBRATION_VSM_SETTINGS);
   renderer.bloom_enabled = false;
   renderer.fsr3_enabled = false;
   renderer.temporal_jitter_enabled = false;

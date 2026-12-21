@@ -1,4 +1,5 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
 import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
 import {
@@ -224,32 +225,27 @@ async function start(): Promise<void> {
   if (!navigator.gpu) throw new Error("浏览器没有启用 WebGPU。");
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("无法创建 WebGPU 画布。");
-  renderer = new Renderer({
-    autoExposure: false,
-    fixedExposure: 1,
-    enableVsm: false,
-    enablePhysicalEnvironment: false,
-    ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: false },
-    globalIllumination: { enabled: false },
-    renderScale: 1,
-    geometryProducts: {
-      metadataBytes: budgets.gpuMetadataBytes,
-      cpuMetadataBytes: budgets.sharedCpuMetadataBytes,
-      residency: {
-        requestedProfile: "HighEnd",
-        configuredCapacityBytes: budgets.geometryCapacityBytes,
-        configuredBankBytes: budgets.bankBytes,
-        configuredResidentDescriptorBytes: budgets.residentDescriptorBytes,
-        initialBankBytes: 16 * MiB,
-        queryCpuBytes: budgets.queryCpuBytes
-      }
-    }
-  });
-  renderer.fsr3_enabled = false;
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "minimal",
+        geometryProducts: {
+          metadataBytes: budgets.gpuMetadataBytes,
+          cpuMetadataBytes: budgets.sharedCpuMetadataBytes,
+          residency: {
+            requestedProfile: "HighEnd",
+            configuredCapacityBytes: budgets.geometryCapacityBytes,
+            configuredBankBytes: budgets.bankBytes,
+            configuredResidentDescriptorBytes: budgets.residentDescriptorBytes,
+            initialBankBytes: 16 * MiB,
+            queryCpuBytes: budgets.queryCpuBytes
+          }
+        }
+      },
+      new URLSearchParams(location.search)
+    )
+  );
   renderer.pixel_ratio = 1;
-  renderer.temporal_jitter_enabled = false;
-  renderer.bloom_enabled = false;
   renderer.shadowVisibilityEnabled = false;
   renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
   await loader.initialize(renderer, { context });

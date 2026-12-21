@@ -1,6 +1,0 @@
-{
-  "id": "sssr-kitchen",
-  "title": "SSSR / Reflection Gallery",
-  "description": "程序几何反射展厅：粗糙度分区地面、金属球、clearcoat、彩色灯条与移动反射目标。",
-  "tags": ["module", "sssr", "screen-space-reflections", "procedural", "webgpu"]
-}

@@ -24,6 +24,8 @@ import {
 } from "../../../engine/src/assets.ts";
 import {
   loadModel,
+  loadOprcScene,
+  type OprcLoadedScene,
   type ModelAsset,
   type ModelInstance,
   FirstPersonControls,
@@ -44,11 +46,10 @@ import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/Geomet
 
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
-import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
+import { setupVsmControls } from "../../shared/vsm-controls.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
-import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { DEMO_AUTO_EXPOSURE, demoExposureFromQuery, setupExposureControls } from "../../shared/auto-exposure.ts";
 import { SUN_CALENDAR_YEAR } from "../../shared/sun-calendar.ts";
 
@@ -84,7 +85,13 @@ const RENDER_SCALE = ((): number => {
   return scale;
 })();
 const fixture = query.get("fixture") === "1";
-const cookedMode = query.get("mode") !== "raw";
+const rawModeParam = (query.get("mode") ?? "cooked").toLowerCase();
+const oprcMode = rawModeParam === "oprc";
+const cookedMode = rawModeParam !== "raw" && !oprcMode;
+const oprcMaxNonVectorDim: 512 | 1024 = query.get("oprcRes") === "1024" ? 1024 : 512;
+const oprcUrl =
+  query.get("oprcUrl") ?? "/assets/local-bistro-oprc/bistro_full_scene_10m_master.oprc.pak";
+let oprcLoaded: OprcLoadedScene | undefined;
 const requestedGeometryMiB = Number(query.get("geometryMiB") ?? (fixture ? 128 : 1536));
 const geometryCapacityBytes =
   Number.isSafeInteger(requestedGeometryMiB) && requestedGeometryMiB >= 128 && requestedGeometryMiB <= 2048
@@ -812,22 +819,32 @@ async function start(): Promise<void> {
   if (!navigator.gpu) throw new Error("WebGPU is unavailable");
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU canvas context is unavailable");
-  ui.text("mode-name", cookedMode ? "Cooked" : "Raw");
+  const modeLabel = oprcMode ? "OEG-PROC 8.48 MiB" : cookedMode ? "Cooked" : "Raw";
+  ui.text("mode-name", modeLabel);
   const alternateMode = new URL(location.href);
-  alternateMode.searchParams.set("mode", cookedMode ? "raw" : "cooked");
-  ui.link(cookedMode ? "Switch to Raw" : "Switch to Cooked", alternateMode.href);
-  ui.text("mode-switch", cookedMode ? "Raw" : "Cooked");
+  alternateMode.searchParams.set("mode", oprcMode ? "cooked" : cookedMode ? "oprc" : "cooked");
+  ui.link(oprcMode ? "Switch to Cooked" : cookedMode ? "Switch to OEG-PROC" : "Switch to Cooked", alternateMode.href);
+  ui.text("mode-switch", oprcMode ? "Cooked" : cookedMode ? "OEG-PROC" : "Cooked");
   ui.text(
     "importer-note",
-    cookedMode
-      ? "glTF material importer: KHR_materials_specular factors/maps supported."
-      : "WebCook importer: KHR_materials_specular maps are not currently consumed."
+    oprcMode
+      ? "OEG-PROC 8.48 MiB Direct-VG + procedural VT stream (?mode=oprc)."
+      : cookedMode
+        ? "glTF material importer: KHR_materials_specular factors/maps supported."
+        : "WebCook importer: KHR_materials_specular maps are not currently consumed."
   );
-  if (!cookedMode) {
+  if (!cookedMode && !oprcMode) {
     const head = await fetch(sourceUrl, { method: "HEAD", signal: abort.signal });
     if (!head.ok) throw new Error(`Local GLB unavailable: HTTP ${head.status}`);
     sourceBytes = Number(head.headers.get("content-length"));
   }
+  const preloadedOprcBytes = oprcMode
+    ? fetch(oprcUrl, { signal: abort.signal }).then(async (res) => {
+        if (!res.ok) throw new Error(`Local OEG-PROC unavailable (${oprcUrl}): HTTP ${res.status}`);
+        return new Uint8Array(await res.arrayBuffer());
+      })
+    : undefined;
+  void preloadedOprcBytes?.catch(() => undefined);
   // Overlap cooked release metadata + startup index + dependency prefetch directly
   // with WebGPU adapter/device initialization (~3.0 s) so zero IO/CPU time sits idle.
   const preloadedRelease = cookedMode
@@ -854,56 +871,57 @@ async function start(): Promise<void> {
       })
     : undefined;
   void preloadedRelease?.catch(() => undefined);
-  renderer = new Renderer({
-    geometryProducts: {
-      metadataBytes: 128 * MiB,
-      residency: {
-        requestedProfile: "HighEnd",
-        configuredCapacityBytes: geometryCapacityBytes,
-        configuredBankBytes: geometryCapacityBytes / 4
-      }
-    },
-    devtoolsBudget:
-      query.get("devtools") === "1" || query.get("performanceCapture") === "1"
-        ? query.get("performanceCapture") === "1"
-          ? {
-              ...DEMO_CAPTURE_BUDGET,
-              liveFrames: 32,
-              captureFrames: 128,
-              spansPerFrame: 512,
-              metricsPerFrame: 512,
-              maxJobs: 256,
-              maxObservations: 512
-            }
-          : DEMO_CAPTURE_BUDGET
-        : undefined,
-    diagnosticExperiment:
-      query.get("devtools") === "1" || query.get("performanceCapture") === "1"
-        ? demoDiagnosticExperiment(query)
-        : undefined,
-    imageTextureKernels: await loader.task("environment", "读取并校验本地图像处理内核", () =>
-      exampleImageKernels()
-    ),
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    enableVsm: true,
-    enablePhysicalEnvironment: true,
-    ambientOcclusion: AO_DEMO_PRESET,
-    screenSpaceReflections: {
-      ...SSSR_KITCHEN_PRESET,
-      enabled: moodUsesSssr(initialLightingMood)
-    },
-    autoExposure,
-    fixedExposure,
-    exposure: exposureSettings,
-    globalIllumination: initialGi,
-    renderScale: RENDER_SCALE
-  });
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "standard",
+        geometryProducts: {
+          metadataBytes: 128 * MiB,
+          residency: {
+            requestedProfile: "HighEnd",
+            configuredCapacityBytes: geometryCapacityBytes,
+            configuredBankBytes: geometryCapacityBytes / 4
+          }
+        },
+        devtoolsBudget:
+          query.get("devtools") === "1" || query.get("performanceCapture") === "1"
+            ? query.get("performanceCapture") === "1"
+              ? {
+                  ...DEMO_CAPTURE_BUDGET,
+                  liveFrames: 32,
+                  captureFrames: 128,
+                  spansPerFrame: 512,
+                  metricsPerFrame: 512,
+                  maxJobs: 256,
+                  maxObservations: 512
+                }
+              : DEMO_CAPTURE_BUDGET
+            : undefined,
+        diagnosticExperiment:
+          query.get("devtools") === "1" || query.get("performanceCapture") === "1"
+            ? demoDiagnosticExperiment(query)
+            : undefined,
+        imageTextureKernels: await loader.task("environment", "读取并校验本地图像处理内核", () =>
+          exampleImageKernels()
+        ),
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+        screenSpaceReflections: {
+          enabled: moodUsesSssr(initialLightingMood)
+        },
+        autoExposure,
+        fixedExposure,
+        exposure: exposureSettings,
+        globalIllumination: initialGi,
+        renderScale: RENDER_SCALE
+      },
+      query
+    )
+  );
   await loader.initialize(renderer, { context });
   if (closing) {
     void preloadedRelease?.then((source) => source.close(), () => undefined);
     return;
   }
-  renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
   for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
   aoControls.apply();
@@ -915,9 +933,35 @@ async function start(): Promise<void> {
   applyBistroLightingMood(initialLightingMood);
   renderer.bloom_enabled = scene.postProcess.bloom.enabled;
   renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
-  setPhase("Reading / parsing GLB range catalog");
+  setPhase(oprcMode ? "Fetching / unpacking 8.48 MiB OEG-PROC scene" : "Reading / parsing GLB range catalog");
   ui.panel.onRefresh(refresh, { intervalMs: 500 });
-  if (cookedMode) {
+  if (oprcMode) {
+    loading = (async () => {
+      const pakBytes = await loader.task("assets", "读取 8.48 MiB OEG-PROC 全场景压缩包", () =>
+        preloadedOprcBytes!
+      );
+      sourceBytes = pakBytes.byteLength;
+      const loadedScene = await loader.task("geometry", "Direct-VG 几何直通解包与程序化 VT 材质构建", () =>
+        loadOprcScene(pakBytes, {
+          signal: abort.signal,
+          maxNonVectorDimension: oprcMaxNonVectorDim,
+          onPhase: setPhase
+        })
+      );
+      if (closing) {
+        loadedScene.dispose();
+        return;
+      }
+      oprcLoaded = loadedScene;
+      framing = {
+        center: [...loadedScene.framing.center] as [number, number, number],
+        radius: loadedScene.framing.radius
+      };
+      camera.aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
+      applyTavernFrontView(framing);
+      loadedScene.instantiate(scene);
+    })();
+  } else if (cookedMode) {
     loading = loadCookedScene(
       renderer,
       scene,
@@ -1341,6 +1385,8 @@ async function release(): Promise<void> {
     controls = undefined;
     cooked?.dispose();
     cooked = undefined;
+    oprcLoaded?.dispose();
+    oprcLoaded = undefined;
     loaded = false;
     loading = undefined;
     if (rawInstance) {
@@ -1398,10 +1444,9 @@ const aoControls = setupAoControls(
     ui.set("debug-view", view);
     sssrControls.refresh();
     resetFrameSamples();
-  },
-  AO_DEMO_PRESET
+  }
 );
-const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples, SSSR_KITCHEN_PRESET);
+const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples);
 function diagnosticControlsDisabled(disabled: boolean): void {
   ui.panel.setEnabled(!disabled);
   ui.disable("step", disabled || !paused);

@@ -1,13 +1,12 @@
 import type { Renderer, RenderDebugViewName } from "../../engine/src/index.ts";
-import type { AmbientOcclusionSettings } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
-import { AO_DEMO_PRESET } from "./ao-preset.ts";
+import { AMBIENT_OCCLUSION_DEFAULT_SETTINGS } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import type { ExampleControls } from "./example-controls.ts";
 export function setupAoControls(
   ui: ExampleControls,
   getRenderer: () => Renderer | undefined,
   onChange: () => void,
   onDebugViewChange: (view: RenderDebugViewName) => void,
-  preset = AO_DEMO_PRESET
+  preset = AMBIENT_OCCLUSION_DEFAULT_SETTINGS
 ) {
   const fields = [
     ["ao-mode", "mode"],
@@ -42,11 +41,11 @@ export function setupAoControls(
     const r = getRenderer(),
       ao = r?.ambientOcclusionSettings;
     return ao
-      ? `${ao.enabled && ao.strength > 0 ? "XeGTAO on" : "XeGTAO off"} · ${ao.mode} · ${ao.radiusMeters} m. Authored material AO retained.`
+      ? `${ao.enabled && ao.strength > 0 ? "32-bit VBAO on" : "32-bit VBAO off"} · ${ao.mode} · ${ao.radiusMeters} m. Authored material AO retained.`
       : "Waiting for Renderer";
   });
   ui.status("ao-runtime", "ao-mode", () =>
-    getRenderer()?.fsr3_enabled ? "FSR3 temporal reconstruction on" : "FSR3 off: spatial AO only"
+    getRenderer()?.fsr3_enabled ? "Native TSR v2 temporal reconstruction on" : "TSR off: spatial AO only"
   );
   ui.watch("ao-mode", () => ui.disable("ao-view-temporal", !getRenderer()?.fsr3_enabled));
   for (const [key, view] of [

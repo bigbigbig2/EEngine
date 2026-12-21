@@ -47,7 +47,7 @@ try {
       await route.continue();
     });
     await page.setViewportSize({ width: 1920, height: 1080 });
-    await page.goto(`${base}/modules/sky-atmosphere/index.html?devtools=0`);
+    await page.goto(`${base}/integrated/sponza/index.html?devtools=0`);
     await page.waitForSelector('.engine-loading-screen[data-stage="assets"]');
     await page.screenshot({ path: resolve(output, "startup.png") });
     assert.equal(await page.locator(".els-header, .els-scene, .els-brand").count(), 0);
@@ -66,7 +66,7 @@ try {
       undefined,
       { timeout: 180000 }
     );
-    result.report = await page.evaluate(() => window.skyModuleDemo.report());
+    result.report = await page.evaluate(() => window.sponzaDemo.report());
     assert.ok(result.report.startup.renderedFrameCount > 0);
     assert.ok(
       result.report.rendererInitialization.firstCompletedAtMs !== null,
@@ -108,19 +108,11 @@ try {
     await page.route("**/assets/cooked/release.json", (route) =>
       route.fulfill({ status: 404, body: "missing fixture" })
     );
-    await page.goto(`${base}/modules/sky-atmosphere/index.html?devtools=0`);
+    await page.goto(`${base}/integrated/sponza/index.html?devtools=0`);
     await page.waitForSelector('.engine-loading-screen[data-mode="failed"]');
     assert.ok((await page.locator(".els-detail").textContent()).length);
     await page.getByRole("button", { name: "重新加载示例", exact: true }).waitFor();
     await page.screenshot({ path: resolve(output, "failure.png") });
-  });
-  await check("file-selection", async (page) => {
-    await page.goto(`${base}/modules/forest/index.html?devtools=0`);
-    await page.getByRole("button", { name: "选择 GLB 模型", exact: true }).waitFor();
-    assert.equal(await page.locator(".els-clock").textContent(), "等待输入");
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("button", { name: "选择 GLB 模型", exact: true }).click();
-    await chooser;
   });
 } finally {
   await session.close();

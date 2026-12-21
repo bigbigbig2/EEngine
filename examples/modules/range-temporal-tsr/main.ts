@@ -1,8 +1,7 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
-import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
-import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
+import { mountRangeHud, RANGE_CALIBRATION_VSM_SETTINGS, type RangeHudHandle } from "../../shared/range-hud.ts";
 import {
+  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   FirstPersonControls,
   PerspectiveCamera,
   Renderer,
@@ -192,7 +191,7 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: core8Limits ? 8 : 16 },
     enableVsm: vsmEnabled,
     enablePhysicalEnvironment: skyEnabled,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: aoEnabled },
+    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
     screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
     globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile }),
     autoExposure,
@@ -208,7 +207,7 @@ async function start(): Promise<void> {
     fail(event.error);
   });
   if (vsmEnabled) {
-    renderer.setVsmSettings({ ...VSM_DEMO_PRESET, depthBiasTexels: 2.5, angularBiasTexels: 0.35, dirtyPageBudget: 256 });
+    renderer.setVsmSettings(RANGE_CALIBRATION_VSM_SETTINGS);
   }
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");

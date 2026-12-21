@@ -87,7 +87,7 @@ for (const semantic of ["color-rgba", "normal-xy", "data-rg", "scalar-r"]) {
 }
 // Real repository image, full source resolution. No Zorah, no scene reduction.
 const glb = await readFile(
-  "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb"
+  ".local/models/dungeon_warkarma.glb"
 );
 const jsonBytes = glb.readUInt32LE(12),
   doc = JSON.parse(glb.toString("utf8", 20, 20 + jsonBytes));

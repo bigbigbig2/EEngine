@@ -4,13 +4,13 @@ import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
-import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
+import { RANGE_CALIBRATION_VSM_SETTINGS } from "../../shared/range-hud.ts";
 import {
+  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   FirstPersonControls,
   PerspectiveCamera,
   Renderer,
+  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   Texture,
   TextureImage,
   type PhysicalLightingDiagnostic,
@@ -318,8 +318,8 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: vsmEnabled,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: aoEnabled },
-    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: ssrEnabled },
+    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
+    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
     globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile: initialProfile }),
     autoExposure: initialAutoExposure,
     fixedExposure: Math.max(0.1, Math.min(64, initialFixedExposure)),
@@ -332,10 +332,8 @@ async function start(): Promise<void> {
   });
   if (vsmEnabled) {
     renderer.setVsmSettings({
-      ...VSM_DEMO_PRESET,
-      depthBiasTexels: 1.2,
-      angularBiasTexels: 0.35,
-      dirtyPageBudget: 256
+      ...RANGE_CALIBRATION_VSM_SETTINGS,
+      depthBiasTexels: 1.2
     });
   }
   renderer.packed_visibility_sse_threshold = 0.1;

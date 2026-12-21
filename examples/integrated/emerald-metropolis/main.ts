@@ -33,7 +33,7 @@ import {
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
@@ -729,7 +729,7 @@ async function start(): Promise<void> {
   if (!context) throw new Error("浏览器不支持 WebGPU，请使用新版 Chrome / Edge");
 
   const rawScale = Number(query.get("scale") ?? "0.75");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.75;
+  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.67;
   const initialFsr3 = query.get("fsr3") !== "0";
   const enableVsmAlloc = query.get("enableVsm") !== "0";
 
@@ -776,35 +776,34 @@ async function start(): Promise<void> {
     void preloadedRelease.then((s) => s.close(), () => undefined);
   };
 
-  renderer = new Renderer({
-    autoExposure: true,
-    exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
-    renderScale: initialRenderScale,
-    enableVsm: enableVsmAlloc,
-    imageTextureKernels: await exampleImageKernels(),
-    enablePhysicalEnvironment: true,
-    geometryResidency: {
-      maxResidentBytes: 384 * 1024 * 1024,
-      maxUploadBytes: 64 * 1024 * 1024
-    },
-    geometryProducts: {
-      residency: {
-        configuredCapacityBytes: 384 * 1024 * 1024,
-        configuredBankBytes: 96 * 1024 * 1024
-      }
-    },
-    ambientOcclusion: {
-      ...AO_DEMO_PRESET,
-      enabled: aoEnabled,
-      strength: 0.85,
-      radiusMeters: 1.5
-    },
-    screenSpaceReflections: { enabled: sssrEnabled, strength: 0.75, maxRoughness: 0.45 },
-    globalIllumination: globalIlluminationSettings(
-      giEnabled ? { enabled: true, profile: "performance" } : { enabled: false }
-    ),
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
-  });
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "standard",
+        exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
+        renderScale: initialRenderScale,
+        enableVsm: enableVsmAlloc,
+        imageTextureKernels: await exampleImageKernels(),
+        geometryResidency: {
+          maxResidentBytes: 384 * 1024 * 1024,
+          maxUploadBytes: 64 * 1024 * 1024
+        },
+        geometryProducts: {
+          residency: {
+            configuredCapacityBytes: 384 * 1024 * 1024,
+            configuredBankBytes: 96 * 1024 * 1024
+          }
+        },
+        ambientOcclusion: { enabled: aoEnabled },
+        screenSpaceReflections: { enabled: sssrEnabled },
+        globalIllumination: globalIlluminationSettings(
+          giEnabled ? { enabled: true, profile: "performance" } : { enabled: false }
+        ),
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
+      },
+      query
+    )
+  );
 
   await loader.initialize(renderer, { context });
   if (closed) {

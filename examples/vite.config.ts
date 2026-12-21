@@ -1,4 +1,3 @@
-import { localCookedAssets } from "./lib/local-assets-plugin.mjs";
 // @ts-expect-error Shared dev-server helper is plain ESM.
 import { devHttps } from "./lib/dev-https.mjs";
 // @ts-expect-error Shared build tooling is plain ESM.
@@ -8,17 +7,13 @@ import { helloImageAssetsPlugin } from "./shared/hello-image-assets-plugin";
 import { sponzaAssets } from "./integrated/sponza/assets-plugin";
 import { zorahAssets } from "./integrated/zorah-virtual-geometry/assets-plugin";
 import { proceduralFrontierAssets } from "./integrated/procedural-frontier/assets-plugin";
-import { emeraldSquareAssets } from "./integrated/emerald-square/assets-plugin"; import { emeraldMetropolisAssets } from "./integrated/emerald-metropolis/assets-plugin";
+import { emeraldMetropolisAssets } from "./integrated/emerald-metropolis/assets-plugin";
 import { simreadyWarehouseAssets } from "./integrated/simready-warehouse/assets-plugin";
-import { livingRoomAssets } from "./modules/xegtao-living-room/assets-plugin";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { bistroLocalModel } from "./lib/bistro-local-model";
-import { bistroOprcAssets } from "./integrated/bistro-oprc-extreme/assets-plugin";
-import { dungeonLocalModel } from "./integrated/dungeon-warkarma-texture-compression/local-model";
-import { skyAtmosphereAssets } from "./modules/sky-atmosphere/assets-plugin";
 
 const examplesRoot = fileURLToPath(new URL(".", import.meta.url));
 const integratedRoot = resolve(examplesRoot, "integrated");
@@ -45,7 +40,17 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture", "virtual-texture-terrain"]), skyAtmosphereAssets(examplesRoot), zorahAssets(), proceduralFrontierAssets(examplesRoot), emeraldSquareAssets(examplesRoot), emeraldMetropolisAssets(examplesRoot), simreadyWarehouseAssets(examplesRoot), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), bistroOprcAssets(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [
+    zorahAssets(),
+    proceduralFrontierAssets(examplesRoot),
+    emeraldMetropolisAssets(examplesRoot),
+    simreadyWarehouseAssets(examplesRoot),
+    sponzaAssets(examplesRoot),
+    imageWorkerAssets(),
+    imageKernelsPlugin(examplesRoot),
+    helloImageAssetsPlugin(examplesRoot),
+    bistroLocalModel(examplesRoot)
+  ],
   server: {
     port: 5173,
     // EENGINE_DEV_HTTPS=1 or `npm run dev:h2`: TLS + HTTP/2 (see lib/dev-https.mjs).

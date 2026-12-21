@@ -1,4 +1,4 @@
-import { loadCookedScene } from "../../examples/integrated/dungeon-warkarma-texture-compression/cooked-scene.ts";
+import { loadCookedScene } from "../../examples/lib/cooked-scene.ts";
 import type { Renderer, Scene } from "../../engine/src/index.ts";
 
 export const AUTHORED_SOURCE = Object.freeze({

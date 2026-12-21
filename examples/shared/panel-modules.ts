@@ -63,7 +63,7 @@ export const EFFECT_FIELDS: Record<EffectModule, readonly EffectFieldSpec[]> = {
   ],
   gi: [
     ["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }],
-    ["contactOcclusion", "接触 AO 权重（XeGTAO→GI）", { min: 0, max: 1, step: 0.05 }],
+    ["contactOcclusion", "接触 AO 权重（VBAO→GI）", { min: 0, max: 1, step: 0.05 }],
     ["shortRangeAoRadiusMeters", "短程 AO 半径上限（m，0=关）", { min: 0, max: 1.5, step: 0.05 }],
     ["sssrMaxRoughness", "GI 协同 SSSR 粗糙度上限（0=关）", { min: 0, max: 1, step: 0.01 }]
   ]
@@ -236,7 +236,7 @@ export function mountEffectModules(
   for (const module of modules) {
     const folder = panel.group(
       "光照",
-      { vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "GI" }[module],
+      { vsm: "VSM", ao: "32-bit VBAO", sssr: "混合反射", gi: "GI" }[module],
       false
     );
     folders.set(module, folder);
@@ -386,7 +386,7 @@ export function mountEffectModules(
       );
     }
     if (module === "ao") {
-      panel.note(folder, "XeGTAO 拥有独立时域历史，与 FSR3 颜色重建分离；关闭时严格 0 Pass / 0 B。");
+      panel.note(folder, "32-bit VBAO 拥有独立时域历史，与 Native TSR v2 颜色重建分离；关闭时严格 0 Pass / 0 B。");
     }
     if (module === "sssr") {
       const note = panel.note(folder, "");
@@ -394,7 +394,7 @@ export function mountEffectModules(
         () => {
           const s = renderer()?.screenSpaceReflectionsSettings;
           note.textContent = s
-            ? `有效粗糙度上限 ${Math.min(s.maxRoughness, s.roughnessFadeEnd).toFixed(2)}；SSSR 历史独立于 FSR3，关闭时严格 0 Pass / 0 B。`
+            ? `有效粗糙度上限 ${Math.min(s.maxRoughness, s.roughnessFadeEnd).toFixed(2)}；混合反射历史独立于 Native TSR v2，关闭时严格 0 Pass / 0 B。`
             : "未就绪";
         },
         { folder }

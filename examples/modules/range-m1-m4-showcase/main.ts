@@ -1,8 +1,7 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
-import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
-import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
+import { mountRangeHud, RANGE_CALIBRATION_VSM_SETTINGS, type RangeHudHandle } from "../../shared/range-hud.ts";
 import {
+  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   FirstPersonControls,
   PerspectiveCamera,
   Renderer,
@@ -29,7 +28,7 @@ const flag = (key: string, fallback: boolean): boolean => {
 const giEnabled = flag("gi", true);
 const vsmEnabled = flag("vsm", true);
 const aoEnabled = flag("ao", true);
-const aoMode = (query.get("aoMode") ?? AO_DEMO_PRESET.mode) as typeof AO_DEMO_PRESET.mode;
+const aoMode = (query.get("aoMode") ?? AMBIENT_OCCLUSION_DEFAULT_SETTINGS.mode) as typeof AMBIENT_OCCLUSION_DEFAULT_SETTINGS.mode;
 const ssrEnabled = flag("ssr", true);
 const skyEnabled = flag("sky", true);
 const renderScale = Math.max(0.5, Math.min(1.0, Number(query.get("renderScale") ?? 1.0)));
@@ -211,7 +210,7 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: vsmEnabled,
     enablePhysicalEnvironment: skyEnabled,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: aoEnabled, mode: aoMode },
+    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled, mode: aoMode },
     screenSpaceReflections: ssrSettings,
     globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile }),
     autoExposure,
@@ -224,7 +223,7 @@ async function start(): Promise<void> {
     fail(event.error);
   });
   if (vsmEnabled) {
-    renderer.setVsmSettings({ ...VSM_DEMO_PRESET, depthBiasTexels: 2.5, angularBiasTexels: 0.35, dirtyPageBudget: 256 });
+    renderer.setVsmSettings(RANGE_CALIBRATION_VSM_SETTINGS);
   }
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");

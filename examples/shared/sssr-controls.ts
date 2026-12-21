@@ -1,15 +1,11 @@
-import type {
-  Renderer,
-  RenderDebugViewName,
-  ScreenSpaceReflectionsSettings
-} from "../../engine/src/index.ts";
-import { SSSR_KITCHEN_PRESET } from "./sssr-preset.ts";
+import type { Renderer, RenderDebugViewName } from "../../engine/src/index.ts";
+import { SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import type { ExampleControls } from "./example-controls.ts";
 export function setupSssrControls(
   ui: ExampleControls,
   getRenderer: () => Renderer | undefined,
   onChange: () => void,
-  preset = SSSR_KITCHEN_PRESET
+  preset = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS
 ) {
   const fields = [
     ["ssr-roughness", "maxRoughness"],
@@ -76,8 +72,8 @@ export function setupSssrControls(
   });
   ui.status("ssr-color-temporal", "ssr-strength", () =>
     getRenderer()?.fsr3_enabled
-      ? "FSR3 on · separate color history"
-      : "FSR3 off · SSSR history still active when enabled"
+      ? "Native TSR v2 on · separate reflection history"
+      : "TSR off · reflection history still active when enabled"
   );
   ui.onAction("ssr-reset", () => {
     ui.set("ssr", true);

@@ -14,7 +14,7 @@ export const root = fileURLToPath(new URL("../", import.meta.url));
 export const manifestPath = join(root, "engine/tests/fixtures/v4-cook-golden/manifest.txt");
 export const SCENES = {
   cornell: ".local/assets/v4-cook-golden/three-ssgi-cornell.glb",
-  dungeon: "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb",
+  dungeon: ".local/models/dungeon_warkarma.glb",
   venicemask: "examples/modules/hello-hdr-gltf/assets/venice_mask.glb",
   sponza: "examples/integrated/sponza/assets/source/Sponza.source.glb",
 };

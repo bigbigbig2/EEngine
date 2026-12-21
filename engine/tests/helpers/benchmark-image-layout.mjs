@@ -63,7 +63,7 @@ for (const cellSize of [128, 256, 512]) {
   });
 }
 const catalog = await readOfflineCatalog(
-  "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb"
+  ".local/models/dungeon_warkarma.glb"
 );
 const cells = [];
 for (const size of [32, 64, 128, 256]) {

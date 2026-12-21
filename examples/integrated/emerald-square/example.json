@@ -1,6 +1,0 @@
-{
-  "id": "emerald-square",
-  "title": "Emerald Square 6×6 · 537m 开放世界现代都市",
-  "description": "NVIDIA ORCA Emerald Square 6×6 无缝拼接（30M 实例三角面）：视锥首屏索引 + HTTP Range 局部性流式加载、10-bit AVIF→Spark GPU BC7/BC5/BC4 转码、1,549 路灯最近 12 盏动态局部光 VSM、中央公园 GPU 草坪与按需懒加载 Scheme S GI。",
-  "tags": ["integrated", "city", "open-world", "virtual-geometry", "texture-compression", "vsm", "sssr", "gi", "offline-cook", "webgpu"]
-}

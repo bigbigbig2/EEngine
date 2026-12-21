@@ -8,7 +8,8 @@ const read = (file) => readFile(new URL(`../integrated/sponza/${file}`, import.m
 
 test("Sponza enables production GI with the performance profile", async () => {
   const { SPONZA_GI } = await import("../integrated/sponza/preset.ts");
-  assert.deepEqual(SPONZA_GI, { enabled: true, profile: "performance" });
+  assert.equal(SPONZA_GI.enabled, true);
+  assert.equal(SPONZA_GI.profile, "performance");
   assert.match(await read("preset.ts"), /SPONZA_GI = globalIlluminationSettings\(\{ enabled: true, profile: "performance" \}\)/);
   assert.match(await read("main.ts"), /globalIllumination: SPONZA_GI,/);
 });

@@ -1,7 +1,22 @@
 import "./range-hud.css";
-import type { Renderer, Scene } from "../../engine/src/index.ts";
+import type { Renderer, Scene, VsmSettings } from "../../engine/src/index.ts";
 import { getDevToolsController, onDevToolsControllerChange } from "./devtools-bridge.ts";
 import { mountDemoDevTools } from "./devtools-host.ts";
+
+/**
+ * Tight clip-extent VSM calibration settings used exclusively by small-room (~20 m) Proving-Ground ranges
+ * so Cycles shadow-edge alignment stays unchanged while standard Showcases consume `VSM_DEFAULT_SETTINGS`.
+ */
+export const RANGE_CALIBRATION_VSM_SETTINGS: Readonly<Partial<VsmSettings>> = Object.freeze({
+  filterMode: "stable-pcf",
+  debugView: "none",
+  clipExtentScale: 0.25,
+  clipTransitionRatio: 0.11,
+  filterRadiusTexels: 1.5,
+  depthBiasTexels: 2.5,
+  angularBiasTexels: 0.35,
+  dirtyPageBudget: 256
+});
 
 export interface RangeHudViewItem {
   readonly id: string;
@@ -91,10 +106,7 @@ const ALL_TARGET_RANGES: readonly { route: string; label: string }[] = [
   { route: "/modules/lighting-parity/index.html", label: "T1 · Lighting Parity (Cycles 观感对标厅)" },
   { route: "/modules/proving-ground/sun-shadow/index.html", label: "L3 · Proving Ground 太阳 VSM 阴影边缘" },
   { route: "/modules/proving-ground/white-furnace/index.html", label: "T3 · Proving Ground 白炉能量守恒" },
-  { route: "/modules/gi-cut-repro/index.html", label: "Repro · GI 相机瞬切稳定性复现" },
-  { route: "/modules/gi-lab/index.html", label: "L0/L3 · GI Lab 种子与显存浸泡实验台" },
-  { route: "/modules/vsm-lab/index.html", label: "Lab · VSM 虚拟阴影 9 套压测实验台" },
-  { route: "/integrated/xegtao-lab/index.html", label: "Lab · XeGTAO 屏幕空间遮蔽实验室" }
+  { route: "/modules/gi-lab/index.html", label: "L0/L3 · GI Lab 种子与显存浸泡实验台" }
 ];
 
 const THEME_KEY = "eengine-panel-theme";

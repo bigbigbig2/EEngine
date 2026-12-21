@@ -16,7 +16,7 @@ export const PANEL_DIRECTORY_META: Record<PanelDirectory, { subtitle: string }> 
   场景: { subtitle: "场景专属内容、导演预设与材质切换" },
   相机: { subtitle: "精选观景机位、视野角与导航控制" },
   环境: { subtitle: "昼夜天文、大气光学、云雾降水与全局风场" },
-  光照: { subtitle: "VSM 阴影、接触阴影、XeGTAO、SSSR 与 GI" },
+  光照: { subtitle: "VSM 阴影、接触阴影、32-bit VBAO、混合反射与 GI" },
   后处理: { subtitle: "输出重建、曝光测光、调色 LUT 与物理镜头" },
   几何: { subtitle: "虚拟几何 LOD、两阶段 HZB 剔除与远景替身" },
   性能: { subtitle: "实时帧率曲线、显存分布与状态遥测（2 Hz 低开销）" },

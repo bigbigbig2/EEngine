@@ -1,6 +1,0 @@
-{
-  "id": "bistro-oprc-extreme",
-  "title": "Bistro Full Scene · OEG-PROC 8.48 MiB Extreme",
-  "description": "Standalone 8.48 MiB OEG-PROC (.oprc.pak) Bistro Full Scene loaded via Direct-VG SoA4 and single-kernel WebGPU procedural VT (FusedOprcProceduralBc7Bc5CS), sharing full Bistro lighting, weather, VSM, XeGTAO, SSSR, M3 GI and FSR3.",
-  "tags": ["oprc", "procedural-vt", "direct-vg", "texture-compression", "vsm", "xegtao", "sssr", "gi", "fsr3"]
-}

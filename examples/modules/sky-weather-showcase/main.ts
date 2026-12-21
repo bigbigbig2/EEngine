@@ -18,6 +18,7 @@ import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import type { GroundGridSpacingMeters } from "../../shared/mesa-scene.ts";
 import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
 import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
@@ -661,18 +662,18 @@ async function main(): Promise<void> {
     exampleImageKernels()
   );
 
-  // Full production stack: FSR3 + Temporal Jitter + Bloom/LensFlare + VSM + XeGTAO + SSSR + 24h Auto-Exposure (GI A5-ready)
-  renderer = new Renderer({
-    enableVsm: true,
-    enablePhysicalEnvironment: true,
-    imageTextureKernels,
-    autoExposure: true,
-    exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
-    ambientOcclusion: { enabled: true, mode: "fast", strength: 0.85 },
-    screenSpaceReflections: { enabled: true, strength: 0.72, maxRoughness: 0.45 },
-    globalIllumination: { enabled: false },
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
-  });
+  // Standard EEngine full stack (`preset: "standard"` = 0.67× Native TSR v2 + engine defaults) with 24h weather exposure.
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "standard",
+        imageTextureKernels,
+        exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
+      },
+      new URLSearchParams(location.search)
+    )
+  );
 
   const context = canvas.getContext("webgpu");
   if (!context) {

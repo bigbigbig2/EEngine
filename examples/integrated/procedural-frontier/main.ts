@@ -47,7 +47,7 @@ import {
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
@@ -2438,41 +2438,37 @@ async function boot(): Promise<void> {
   const initialFsr3 = query.get("fsr3") !== "0";
   const initialSse = Number(query.get("sse") ?? "2.2") || 2.2;
 
-  const rawScale = Number(query.get("scale") ?? "0.90");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.90;
+  const rawScale = Number(query.get("renderScale") ?? query.get("scale") ?? "0.67");
+  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.67;
 
-  renderer = new Renderer({
-    autoExposure: true,
-    exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
-    renderScale: initialRenderScale,
-    enableVsm: true,
-    imageTextureKernels: await exampleImageKernels(),
-    enablePhysicalEnvironment: true,
-    geometryResidency: {
-      maxResidentBytes: 384 * 1024 * 1024,
-      maxUploadBytes: 64 * 1024 * 1024
-    },
-    geometryProducts: {
-      residency: {
-        configuredCapacityBytes: 384 * 1024 * 1024,
-        configuredBankBytes: 96 * 1024 * 1024
-      }
-    },
-    ambientOcclusion: {
-      ...AO_DEMO_PRESET,
-      enabled: initialAo,
-      strength: 1.0,
-      radiusMeters: 1.25
-    },
-    screenSpaceReflections: { enabled: initialSssr, strength: 0.92, maxRoughness: 0.56, roughnessFadeEnd: 0.48 },
-    globalIllumination: {
-      ...globalIlluminationSettings,
-      enabled: initialGi,
-      profile: "performance",
-      contactOcclusion: 0.5
-    },
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
-  });
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "standard",
+        exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
+        renderScale: initialRenderScale,
+        imageTextureKernels: await exampleImageKernels(),
+        geometryResidency: {
+          maxResidentBytes: 384 * 1024 * 1024,
+          maxUploadBytes: 64 * 1024 * 1024
+        },
+        geometryProducts: {
+          residency: {
+            configuredCapacityBytes: 384 * 1024 * 1024,
+            configuredBankBytes: 96 * 1024 * 1024
+          }
+        },
+        ambientOcclusion: { enabled: initialAo },
+        screenSpaceReflections: { enabled: initialSssr },
+        globalIllumination: globalIlluminationSettings({
+          enabled: initialGi,
+          profile: "performance"
+        }),
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
+      },
+      query
+    )
+  );
 
   // Kick off ALL network fetches + AssetRelease catalog parsing immediately in parallel with WebGPU device init!
   const fetchJson = async <T>(file: string): Promise<T> => {

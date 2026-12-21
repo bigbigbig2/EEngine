@@ -1,6 +1,0 @@
-{
-  "id": "sea-island",
-  "title": "Sea Island · 海岛",
-  "description": "程序化海岛空示例：物理天空、三层体积云、高度雾与 VSM；岛屿、竹林、水面与月夜按阶段接入。",
-  "tags": ["module", "webgpu", "procedural", "sky", "atmosphere", "clouds", "vsm"]
-}

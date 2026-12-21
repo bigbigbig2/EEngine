@@ -111,8 +111,8 @@ function hexToRgb(hex: string): [number, number, number] {
 
 function debugViewCategory(view: string): string {
   if (view === "none") return "最终画面";
-  if (view.startsWith("ao-") || view.startsWith("ambient-occlusion")) return "XeGTAO";
-  if (view.startsWith("screen-space-reflection-")) return "SSSR 反射";
+  if (view.startsWith("ao-") || view.startsWith("ambient-occlusion")) return "32-bit VBAO";
+  if (view.startsWith("screen-space-reflection-")) return "混合反射";
   if (view.startsWith("gi-")) return "GI 全局光照";
   if (view.startsWith("vt-")) return "虚拟纹理 (VT)";
   if (
@@ -245,19 +245,6 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     apply();
   };
 
-  if (options.id === "xegtao-living-room" && ui) {
-    let materialMode = ui.value("view") === "material" ? "material" : "clay";
-    panel.bind(panel.group("场景", "材质模式"), {
-      label: "材质",
-      read: () => materialMode,
-      write: (value) => {
-        materialMode = value;
-        ui.edit("view", value);
-      },
-      options: { options: { 白模: "clay", 原材质: "material" } }
-    });
-  }
-
   // ── 后处理 → 输出与重建 ──
   const postDir = panel.directory("后处理");
   const syncOutputBadge = () => {
@@ -266,7 +253,8 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     if (options.nativeBaseline) {
       output.setBadge?.("基线", "info");
     } else if (r.fsr3_enabled) {
-      output.setBadge?.(`FSR3 ${Math.round(r.internal_resolution_scale * 100)}%`, "on");
+      const pct = Math.round(r.internal_resolution_scale * 100);
+      output.setBadge?.(pct >= 100 ? "TAA 100%" : `TSR ${pct}%`, "on");
     } else {
       output.setBadge?.("原生", "off");
     }
@@ -274,8 +262,38 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   syncOutputBadge();
   panel.onRefresh(syncOutputBadge, { folder: postDir });
 
+  if (!options.nativeBaseline) {
+    panel.bind(output, {
+      label: "画质与超分档位",
+      read: () => {
+        const r = renderer();
+        if (!r) return "balanced";
+        if (r.quality_preset) return r.quality_preset;
+        const s = r.internal_resolution_scale;
+        return s >= 0.95 ? "quality" : s <= 0.62 ? "performance" : "balanced";
+      },
+      write: (value) => {
+        const r = renderer();
+        if (!r) return;
+        const q = value as "quality" | "balanced" | "performance";
+        r.setQualityPreset(q);
+        const scale = r.internal_resolution_scale;
+        if (ui?.has("render-scale")) ui.set("render-scale", scale);
+        syncOutputBadge();
+        panel.invalidate();
+      },
+      options: {
+        options: {
+          "Balanced · 0.67× Native TSR v2（推荐）": "balanced",
+          "Quality · 1.00× Native TAA": "quality",
+          "Performance · 0.58× Native TSR v2": "performance"
+        }
+      }
+    });
+  }
+
   panel.bind(output, {
-    label: "FSR3 颜色重建",
+    label: "Native TSR v2 时域重建",
     read: () => renderer()?.fsr3_enabled ?? false,
     write: (value) => {
       if (!value) edit("render-scale", 1, () => renderer()?.setResolutionScale(1));
@@ -582,7 +600,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     syncOutputBadge();
   });
   if (options.nativeBaseline) {
-    panel.note(output, "保留本示例原生输出基线：FSR3、抖动与 Bloom 锁定关闭。");
+    panel.note(output, "保留本示例极简原生基线：时域重建、抖动与 Bloom 锁定关闭。");
   }
 
   // ── 相机 → 导航与机位 ──
@@ -912,7 +930,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         options.modules.includes("gi")
           ? "GI"
           : options.modules.includes("ao")
-            ? "XeGTAO"
+            ? "32-bit VBAO"
             : options.modules.includes("sssr")
               ? "SSSR"
               : "VSM"
@@ -944,7 +962,7 @@ function mountDiagnostics(
     "最终画面",
     "几何与材质",
     "光照与时域",
-    "XeGTAO",
+    "32-bit VBAO",
     "SSSR 反射",
     "GI 全局光照",
     "虚拟纹理 (VT)"
@@ -1005,9 +1023,9 @@ function mountDiagnostics(
         (value.startsWith("ao-") || value === "ambient-occlusion-temporal") &&
         (!r.ambientOcclusionSettings.enabled || r.ambientOcclusionSettings.strength === 0)
       )
-        throw new Error("该 AO 中间视图需要开启 XeGTAO 且强度大于 0");
+        throw new Error("该 AO 中间视图需要开启 32-bit VBAO 且强度大于 0");
       if (value === "ambient-occlusion-temporal" && !r.fsr3_enabled)
-        throw new Error("该视图需要开启 FSR3 颜色重建；独立 AO 历史请选择 AO Temporal");
+        throw new Error("该视图需要开启 Native TSR v2 时域重建；独立 AO 历史请选择 AO Temporal");
       if (
         value.startsWith("screen-space-reflection-") &&
         (!r.screenSpaceReflectionsSettings.enabled || r.screenSpaceReflectionsSettings.strength === 0)

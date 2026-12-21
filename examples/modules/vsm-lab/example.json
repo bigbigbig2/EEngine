@@ -1,6 +1,0 @@
-{
-  "id": "vsm-lab",
-  "title": "VSM Lab · 效果与性能",
-  "description": "与 Mesa Commons 共用天空、太阳和地面配置，提供确定性阴影几何、页预算和 GPU 采集。",
-  "tags": ["module", "vsm", "sky", "diagnostics", "webgpu"]
-}

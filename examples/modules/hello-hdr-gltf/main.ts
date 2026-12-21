@@ -15,6 +15,7 @@ import {
   Scene
 } from "../../../engine/src/index.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 
 const loader = new ExampleLoadingScreen({
   name: document.title,
@@ -272,21 +273,19 @@ async function start(): Promise<void> {
   const kernels = await loader.task("environment", "读取并校验本地图像处理内核", () => exampleImageKernels());
   markStartup("kernels-ready");
   loadAbort.signal.throwIfAborted();
-  renderer = new Renderer({
-    imageTextureKernels: kernels,
-    autoExposure: false,
-    fixedExposure: Number(ui.value("exposure")),
-    enableVsm: false,
-    enablePhysicalEnvironment: false,
-    ambientOcclusion: { enabled: false },
-    renderScale: 1,
-    ...(diagnosticHost ? { devtoolsBudget: DEMO_CAPTURE_BUDGET } : {})
-  });
+  renderer = new Renderer(
+    resolveExampleRendererConfig(
+      {
+        preset: "minimal",
+        imageTextureKernels: kernels,
+        fixedExposure: Number(ui.value("exposure")),
+        ...(diagnosticHost ? { devtoolsBudget: DEMO_CAPTURE_BUDGET } : {})
+      },
+      new URLSearchParams(location.search)
+    )
+  );
   renderer.packed_visibility_hzb_enabled = false;
   renderer.packed_visibility_current_hzb_late_recheck_enabled = false;
-  renderer.fsr3_enabled = false;
-  renderer.temporal_jitter_enabled = false;
-  renderer.bloom_enabled = false;
   await loader.initialize(renderer, { context });
   if (diagnosticHost) observeDevice();
   markStartup("renderer-ready");

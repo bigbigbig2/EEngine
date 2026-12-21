@@ -296,7 +296,7 @@ test("coarse LOD reduces real geometry while preserving corner attributes", asyn
   );
   const glb = new Uint8Array(
     await readFile(
-      new URL("../../../examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb", import.meta.url),
+      new URL("../../../.local/models/dungeon_warkarma.glb", import.meta.url),
     ),
   );
   const source = await openGlbRangeSource("https://fixture.test/dungeon.glb", {

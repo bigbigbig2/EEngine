@@ -702,7 +702,7 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
     disabled: () => Boolean(renderer()?.fsr3_enabled),
     options: { min: 0, max: 1, step: 0.02 }
   });
-  panel.note(filmSub, "开启 FSR3 时由 FSR3 内置 RCAS 自动接管锐化，关闭 FSR3 后终端 RCAS 生效，避免双重锐化。");
+  panel.note(filmSub, "开启 Native TSR v2 时由 Post-R5/Pre-DoF 双门控 RCAS 融合锐化；关闭时域重建后独立终端 RCAS 生效，避免双重锐化。");
 
   panel.bind(filmSub, {
     label: "物理暗角 (cos⁴)",

@@ -1,17 +1,6 @@
 import { VSM_DEFAULT_SETTINGS } from "../../engine/src/render/vsm/VsmSettings.ts";
-import type { VsmSettings } from "../../engine/src/render/vsm/VsmSettings.ts";
 import type { Renderer } from "../../engine/src/index.ts";
 import type { ExampleControls } from "./example-controls.ts";
-export const VSM_DEMO_PRESET = Object.freeze({
-  filterMode: "stable-pcf",
-  debugView: "none",
-  clipExtentScale: 0.25,
-  clipTransitionRatio: 0.11,
-  filterRadiusTexels: 1.5,
-  depthBiasTexels: 8,
-  angularBiasTexels: 0.45,
-  dirtyPageBudget: 64
-} satisfies Partial<VsmSettings>);
 
 export function setupVsmControls(
   ui: ExampleControls,
@@ -28,7 +17,7 @@ export function setupVsmControls(
     ["vsm-filter", "filterMode"],
     ["vsm-debug-view", "debugView"]
   ] as const;
-  const defaults = { ...VSM_DEFAULT_SETTINGS, ...VSM_DEMO_PRESET };
+  const defaults = VSM_DEFAULT_SETTINGS;
   for (const [key, property] of fields) {
     if (!ui.has(key)) continue;
     ui.set(key, defaults[property]);

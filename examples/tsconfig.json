@@ -11,5 +11,5 @@
     "strict": true,
     "noEmit": true
   },
-  "include": ["integrated/**/*.ts", "modules/**/*.ts"]
+  "include": ["catalog.ts", "shared/**/*.ts", "integrated/**/*.ts", "modules/**/*.ts"]
 }

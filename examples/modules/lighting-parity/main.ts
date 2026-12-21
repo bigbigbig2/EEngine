@@ -1,9 +1,12 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
-import { mountRangeHud, type RangeHudHandle } from "../../shared/range-hud.ts";
-import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
-import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
-import { VSM_DEMO_PRESET } from "../../shared/vsm-controls.ts";
-import { FirstPersonControls, PerspectiveCamera, Renderer } from "../../../engine/src/index.ts";
+import { mountRangeHud, RANGE_CALIBRATION_VSM_SETTINGS, type RangeHudHandle } from "../../shared/range-hud.ts";
+import {
+  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
+  FirstPersonControls,
+  PerspectiveCamera,
+  Renderer,
+  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS
+} from "../../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { createLightingParityScene, PARITY_VIEWS, type ParityViewId } from "./scene.ts";
 
@@ -132,8 +135,8 @@ async function start(): Promise<void> {
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     enableVsm: vsmEnabled,
     enablePhysicalEnvironment: skyEnabled,
-    ambientOcclusion: { ...AO_DEMO_PRESET, enabled: aoEnabled },
-    screenSpaceReflections: { ...SSSR_KITCHEN_PRESET, enabled: ssrEnabled },
+    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
+    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
     globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile }),
     autoExposure,
     fixedExposure,
@@ -144,7 +147,7 @@ async function start(): Promise<void> {
     gpuErrors.push(event.error.message);
     fail(event.error);
   });
-  if (vsmEnabled) renderer.setVsmSettings({ ...VSM_DEMO_PRESET, depthBiasTexels: 2.5, angularBiasTexels: 0.35, dirtyPageBudget: 256 });
+  if (vsmEnabled) renderer.setVsmSettings(RANGE_CALIBRATION_VSM_SETTINGS);
   renderer.bloom_enabled = false;
   renderer.devtools.setMode("off");
   if (!autoExposure) renderer.setFixedExposure(fixedExposure);
