@@ -1,13 +1,4 @@
-import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
-import { mountRangeHud, RANGE_CALIBRATION_VSM_SETTINGS, type RangeHudHandle } from "../../shared/range-hud.ts";
-import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  FirstPersonControls,
-  PerspectiveCamera,
-  Renderer,
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS
-} from "../../../engine/src/index.ts";
-import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
+import { runRangeApp } from "../../shared/range-app.ts";
 import {
   createM0CalibrationScene,
   M0_VIEWS,
@@ -15,265 +6,64 @@ import {
   type M0ViewId
 } from "./scene.ts";
 
-const query = new URLSearchParams(location.search);
-const initialPaused = query.has("paused");
-const fixedExposure = Math.max(0.1, Math.min(64, Number(query.get("fixedExposure") ?? 2.4)));
-const autoExposure = (query.get("exposure") ?? "fixed") === "auto";
-const profile = query.get("profile") === "performance" ? "performance" : "quality";
-const flag = (key: string, fallback: boolean): boolean => {
-  const raw = query.get(key);
-  return raw === null ? fallback : raw !== "0" && raw.toLowerCase() !== "false";
-};
-const giEnabled = flag("gi", true);
-const vsmEnabled = flag("vsm", true);
-const aoEnabled = flag("ao", true);
-const ssrEnabled = flag("ssr", true);
-const skyEnabled = flag("sky", true);
-const initialView = (query.get("view") && query.get("view")! in M0_VIEWS ? query.get("view") : "calibration") as M0ViewId;
-
-const canvas = document.getElementById("viewport") as HTMLCanvasElement;
-const phaseEl = document.getElementById("phase")!;
-const { scene, meshCount, bounds, textures, getSunDir, setSun, setLightPreset, updateDynamic } = createM0CalibrationScene();
-
-// Expose raw authored procedural textures for 1:1 Cycles export (`tools/diagnostics/oracles/t1-cycles/index.mjs`).
-(globalThis as { __EENGINE_T1_TEXTURE_SOURCES__?: Map<string, unknown> }).__EENGINE_T1_TEXTURE_SOURCES__ = new Map(
-  Object.values(textures).map((t) => [t.label, t])
-);
-const loader = new ExampleLoadingScreen({ name: document.title, mode: "procedural", scene: () => scene });
-
-const camera = new PerspectiveCamera();
-camera.near = 0.05;
-camera.far = 200;
-camera.fovDegrees = 52;
-const controls = new FirstPersonControls(camera, canvas);
-controls.movementSpeed = 3.2;
-controls.lookSpeed = 0.16;
-controls.dampingFactor = 1;
-
-let renderer: Renderer | undefined;
-let ready = false;
-let paused = initialPaused;
-let disposed = false;
-let failure: string | null = null;
-let currentView: M0ViewId = initialView;
-let currentPreset = query.get("preset") ?? (initialView === "furnace" && query.get("ecp") !== "1" ? "furnace" : "physical");
-let hud: RangeHudHandle | undefined;
-let lastTime = performance.now();
-let rafId = 0;
-let motionSeconds = 0;
-const gpuErrors: string[] = [];
-const dynamics: M0DynamicState = {
-  shutterAuto: false,
-  movingBox: false,
-  alcoveLightOrbit: false,
-  specularRibbonSweep: false
-};
-
-function setCamera(position: readonly number[], target: readonly number[], cut = true): void {
-  controls.stop();
-  camera.position.set(position[0]!, position[1]!, position[2]!);
-  camera.lookAt({ x: target[0]!, y: target[1]!, z: target[2]! });
-  controls.setOrientation();
-  camera.update();
-  if (cut) renderer?.invalidateTemporalHistory();
-}
-
-function setView(id: M0ViewId): void {
-  const pose = M0_VIEWS[id];
-  if (!pose) return;
-  currentView = id;
-  setCamera(pose.position, pose.target, true);
-}
-
-function setDynamics(patch: Partial<M0DynamicState>): void {
-  if (patch.shutterAuto !== undefined) dynamics.shutterAuto = Boolean(patch.shutterAuto);
-  if (patch.movingBox !== undefined) dynamics.movingBox = Boolean(patch.movingBox);
-  if (patch.alcoveLightOrbit !== undefined) dynamics.alcoveLightOrbit = Boolean(patch.alcoveLightOrbit);
-  if (patch.specularRibbonSweep !== undefined) dynamics.specularRibbonSweep = Boolean(patch.specularRibbonSweep);
-  if (!dynamics.movingBox && !dynamics.alcoveLightOrbit) {
-    motionSeconds = 0;
-  }
-  updateDynamic(motionSeconds, dynamics);
-}
-
-function resize(): void {
-  if (!renderer || disposed) return;
-  const width = Math.max(320, window.innerWidth);
-  const height = Math.max(240, window.innerHeight);
-  renderer.resize(width, height);
-  camera.aspect = width / height;
-  camera.update();
-}
-
-function stepOneFrame(dt: number): void {
-  if (!renderer || disposed) return;
-  if (dt > 0 && (dynamics.movingBox || dynamics.alcoveLightOrbit)) {
-    motionSeconds += dt;
-    updateDynamic(motionSeconds, dynamics);
-  }
-  controls.update(dt);
-  camera.update();
-  renderer.render(scene, camera, dt);
-}
-
-function loop(now: number): void {
-  rafId = requestAnimationFrame(loop);
-  if (disposed || !renderer || !ready) return;
-  const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.1);
-  lastTime = now;
-  if (!paused) stepOneFrame(dt);
-}
-
-function report() {
-  return {
-    ready,
-    paused,
-    disposed,
-    failure,
-    frame: renderer?.frame_count ?? 0,
-    view: currentView,
-    meshCount,
-    sunDirection: getSunDir(),
-    dynamics: { ...dynamics },
-    motionSeconds,
-    gi: renderer?.globalIlluminationEvidence(scene) ?? null,
-    resolution: renderer?.resolutionEvidence() ?? null,
-    gpuErrors: [...gpuErrors]
-  };
-}
-
-function fail(error: unknown): void {
-  failure = error instanceof Error ? error.message : String(error);
-  loader.fail(error);
-  phaseEl.textContent = failure;
-  console.error(error);
-}
-
-async function release(): Promise<void> {
-  if (disposed) return;
-  disposed = true;
-  ready = false;
-  cancelAnimationFrame(rafId);
-  hud?.dispose();
-  hud = undefined;
-  renderer?.destroy();
-  renderer = undefined;
-  phaseEl.textContent = "Released";
-}
-
-async function start(): Promise<void> {
-  const context = canvas.getContext("webgpu");
-  if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
-  renderer = new Renderer({
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    enableVsm: vsmEnabled,
-    enablePhysicalEnvironment: skyEnabled,
-    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
-    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
-    globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile }),
-    autoExposure,
-    fixedExposure,
-    renderScale: 1
-  });
-  await loader.initialize(renderer, { context });
-  renderer.device.addEventListener("uncapturederror", (event) => {
-    gpuErrors.push(event.error.message);
-    fail(event.error);
-  });
-  if (vsmEnabled) {
-    renderer.setVsmSettings(RANGE_CALIBRATION_VSM_SETTINGS);
-  }
-  renderer.bloom_enabled = false;
-  renderer.devtools.setMode("off");
-  if (!autoExposure) renderer.setFixedExposure(fixedExposure);
-  resize();
-  await loader.prepare(renderer, scene);
-  setView(initialView);
-  if (query.get("ecp") !== "1") {
-    setLightPreset(currentPreset);
-  }
-  hud = mountRangeHud({
-    badge: "M0 靶场",
-    title: "真值标尺与动态校准",
-    caseId: "pg-m0-calibration",
-    renderer: () => renderer,
-    scene: () => scene,
-    defaultFixedExposure: fixedExposure,
-    views: (Object.keys(M0_VIEWS) as M0ViewId[]).map((id, i) => ({ id, label: M0_VIEWS[id].label, shortcut: String(i + 1) })),
-    getCurrentView: () => currentView,
-    onSelectView: (id) => {
-      const vid = id as M0ViewId;
-      setView(vid);
-      const targetPreset = vid === "furnace" ? "furnace" : "physical";
-      currentPreset = targetPreset;
-      setLightPreset(targetPreset);
-      renderer?.invalidateTemporalHistory();
-    },
-    presets: [
-      { id: "physical", label: "物理天空 + 太阳" },
-      { id: "authored", label: "手写环境光" },
-      { id: "furnace", label: "T3 均匀白炉 (L=1)" }
-    ],
-    getCurrentPreset: () => currentPreset,
-    onSelectPreset: (id) => {
-      currentPreset = id;
-      setLightPreset(id);
-      renderer?.invalidateTemporalHistory();
-    },
-    isDynamicsActive: () => dynamics.movingBox || dynamics.alcoveLightOrbit,
-    onToggleDynamics: (next) => setDynamics({ movingBox: next, alcoveLightOrbit: next }),
-    isPaused: () => paused,
-    onTogglePause: (next) => { paused = next; },
-    onStepFrame: () => stepOneFrame(1 / 60),
-    extraCommands: [
-      { label: "60 FPS 动态序列对账 (M0)", command: "node tools/diagnostics/dynamic-t1.mjs --case pg-m0-calibration" }
-    ]
-  });
-  ready = true;
-  phaseEl.textContent = "Ready";
-  lastTime = performance.now();
-  rafId = requestAnimationFrame(loop);
-}
-
-// Automation hook (`tools/diagnostics/browser/adapters.mjs` -> `m0-calibration`).
-Object.assign(window, {
-  m0CalibrationLab: {
-    report,
-    setView,
-    setCamera,
-    setLightPreset: (preset: string) => {
+runRangeApp<M0ViewId, M0DynamicState>({
+  id: "range-m0-calibration",
+  hookName: "m0CalibrationLab",
+  badge: "M0 靶场",
+  title: "真值标尺与动态校准",
+  caseId: "pg-m0-calibration",
+  views: M0_VIEWS,
+  defaultView: "calibration",
+  defaultFixedExposure: 2.4,
+  defaultProfile: "quality",
+  cameraFovDegrees: 52,
+  cameraFar: 200,
+  movementSpeed: 3.2,
+  applyPresetOnDigitKey: false,
+  presets: [
+    { id: "physical", label: "物理天空 + 太阳" },
+    { id: "authored", label: "手写环境光" },
+    { id: "furnace", label: "T3 均匀白炉 (L=1)" }
+  ],
+  extraCommands: [
+    { label: "60 FPS 动态序列对账 (M0)", command: "node tools/diagnostics/dynamic-t1.mjs --case pg-m0-calibration" }
+  ],
+  createDynamics: () => ({
+    shutterAuto: false,
+    movingBox: false,
+    alcoveLightOrbit: false,
+    specularRibbonSweep: false
+  }),
+  hudDynamicsKeys: ["movingBox", "alcoveLightOrbit"],
+  build: ({ query, invalidate }) => {
+    const { scene, meshCount, bounds, textures, getSunDir, setSun, setLightPreset, updateDynamic } =
+      createM0CalibrationScene();
+    let currentPreset = "physical";
+    const applyPreset = (preset: string): void => {
       currentPreset = preset;
       setLightPreset(preset);
-      renderer?.invalidateTemporalHistory();
-      hud?.sync();
-    },
-    setSun: (elevationDeg: number, azimuthDeg: number) => {
-      setSun(elevationDeg, azimuthDeg);
-      renderer?.invalidateTemporalHistory();
-    },
-    setDynamics,
-    views: M0_VIEWS,
-    bounds,
-    frames: (count = 1, dt = 1 / 60) => {
-      if (!ready || !paused) throw new Error("frames requires a ready paused m0CalibrationLab");
-      for (let i = 0; i < count; i++) stepOneFrame(dt);
-    },
-    release
+    };
+    return {
+      scene,
+      meshCount,
+      bounds,
+      textures,
+      getSunDir,
+      getPreset: () => currentPreset,
+      setLightPreset: applyPreset,
+      setSun,
+      updateDynamic,
+      onBootPreset: (initialView, initialPreset) => {
+        currentPreset =
+          initialPreset ?? (initialView === "furnace" && query.get("ecp") !== "1" ? "furnace" : "physical");
+        if (query.get("ecp") !== "1") applyPreset(currentPreset);
+      },
+      onSelectView: (id, apply) => {
+        if (apply) {
+          applyPreset(id === "furnace" ? "furnace" : "physical");
+          invalidate();
+        }
+      }
+    };
   }
 });
-
-canvas.addEventListener("pointerdown", () => { controls.enabled = true; canvas.focus(); }, { capture: true });
-window.addEventListener("resize", resize);
-window.addEventListener("keydown", (event) => {
-  const ids = Object.keys(M0_VIEWS) as M0ViewId[];
-  const k = Number(event.key);
-  if (Number.isInteger(k) && k >= 1 && k <= ids.length && !event.repeat) setView(ids[k - 1]!);
-  if (event.code === "KeyP" && !event.repeat) paused = !paused;
-  if (event.code === "KeyM" && !event.repeat) {
-    const next = !(dynamics.movingBox || dynamics.alcoveLightOrbit);
-    setDynamics({ movingBox: next, alcoveLightOrbit: next });
-  }
-});
-window.addEventListener("pagehide", () => void release().catch(console.error), { once: true });
-
-void start().catch(fail);

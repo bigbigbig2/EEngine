@@ -26,7 +26,7 @@ export interface CatalogItem {
  * Single source of truth for the EEngine Examples Library (`examples/index.html`).
  * Strictly partitioned into 3 non-overlapping views:
  *   - `showcases`  (7): Flagship real-world scenes built on `preset: "standard"` (0.67× Native TSR v2)
- *   - `quickstart` (2): Minimal textbook API examples (`preset: "minimal"`)
+ *   - `quickstart` (3): Textbook API examples (`hello-standard`, `hello-cube`, `hello-hdr-gltf`)
  *   - `ranges`    (12): Automated Proving Grounds & T0–T3 physical oracles (M0–M6 + core labs)
  */
 export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
@@ -159,7 +159,26 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     commandLabel: "prepare:zorah"
   },
 
-  // ==================== 2. 入门范例 (Quickstart · 2) ====================
+  // ==================== 2. 入门范例 (Quickstart · 3) ====================
+  {
+    id: "hello-standard",
+    section: "quickstart",
+    subCategory: "basics",
+    badge: "标准管线示范 · 零下载",
+    badgeTone: "standard",
+    routeLabel: "modules/hello-standard",
+    href: "/modules/hello-standard/index.html",
+    title: "Hello Standard · 标准全栈管线教科书范例",
+    description:
+      "零外部资产下载、纯程序化阳光庭院（约 55 行主入口），演示 `runExampleApp` + `{ preset: \"standard\" }` 开箱即用的完整渲染链路：0.67× Native TSR v2、物理天空、VSM 软影、多跳 GI 色溢、32-bit VBAO 与混合镜面反射。",
+    tags: ["runExampleApp", "preset: standard", "0.67× Native TSR v2", "零下载", "OpenPBR 1.1"],
+    presetChips: [
+      { label: "Balanced 0.67× (默认)", href: "/modules/hello-standard/index.html" },
+      { label: "Quality 1.0×", href: "/modules/hello-standard/index.html?quality=quality" },
+      { label: "材质与水池机位", href: "/modules/hello-standard/index.html?view=materials" },
+      { label: "GI 色溢壁龛", href: "/modules/hello-standard/index.html?view=alcove" }
+    ]
+  },
   {
     id: "hello-cube",
     section: "quickstart",

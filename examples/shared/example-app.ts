@@ -9,6 +9,7 @@ import {
 import { resolveExampleRendererConfig } from "./example-config.ts";
 export { resolveExampleRendererConfig } from "./example-config.ts";
 import { ExampleDebugPanel } from "./debug-panel.ts";
+import type { PanelDirectory } from "./panel-layout.ts";
 import { mountDemoDevTools } from "./devtools-host.ts";
 import { ExampleLoadingScreen } from "./loading-screen.ts";
 import { allowPanelFrame } from "./panel-frame-control.ts";
@@ -36,8 +37,11 @@ export interface ExampleOrbitOptions {
   readonly kind: "orbit";
   readonly minDistance?: number;
   readonly maxDistance?: number;
+  readonly maxPolarAngle?: number;
+  readonly enablePan?: boolean;
   readonly dampingFactor?: number;
   readonly enableDamping?: boolean;
+  readonly stopListenToKeyEvents?: boolean;
 }
 
 export interface ExampleFirstPersonOptions {
@@ -45,6 +49,7 @@ export interface ExampleFirstPersonOptions {
   readonly movementSpeed?: number;
   readonly lookSpeed?: number;
   readonly dampingFactor?: number;
+  readonly enableSpeedWheel?: boolean;
 }
 
 export type ExampleControlsOptions = ExampleOrbitOptions | ExampleFirstPersonOptions;
@@ -55,10 +60,12 @@ export interface ExamplePanelConfig {
   readonly modules?: readonly EffectModule[];
   readonly physicalSky?: boolean;
   readonly nativeBaseline?: boolean;
+  readonly defaultDirectory?: PanelDirectory;
   readonly postProcess?: LibraryPanelOptions["postProcess"];
   readonly weather?: LibraryPanelOptions["weather"];
   readonly singleDirectorPreset?: boolean;
   readonly toneMapping?: LibraryPanelOptions["toneMapping"];
+  readonly cameraPresetsLabel?: string;
 }
 
 export interface ExampleAppContext {
@@ -66,7 +73,10 @@ export interface ExampleAppContext {
   readonly canvas: HTMLCanvasElement;
   readonly query: URLSearchParams;
   readonly renderer: Renderer;
+  readonly getRenderer: () => Renderer | undefined;
+  readonly setRenderer: (next: Renderer) => void;
   readonly scene: Scene;
+  readonly getScene: () => Scene;
   readonly camera: PerspectiveCamera;
   readonly controls: OrbitControls | FirstPersonControls;
   readonly loader: ExampleLoadingScreen;
@@ -74,17 +84,34 @@ export interface ExampleAppContext {
   readonly setPhase: (text: string) => void;
   readonly setCamera: (position: Vec3Tuple, target: Vec3Tuple, cut?: boolean) => void;
   readonly selectView: (viewId: string) => void;
+  readonly getActiveView: () => string;
   readonly resetCamera: () => void;
+  readonly resize: () => void;
+  readonly setRunning: (running: boolean) => void;
+  readonly dispose: () => Promise<void>;
 }
 
 export interface ExampleSetupResult {
   /** Optional externally-constructed Scene to replace the default empty scene. */
   readonly scene?: Scene;
+  /** Optional pre-render hook executed before `renderer.render`. */
   readonly onFrame?: (dt: number, elapsedSeconds: number) => void;
+  /** Optional post-render hook executed after `renderer.render`. */
+  readonly onAfterRender?: (dt: number, elapsedSeconds: number) => void;
+  /** Optional hook executed right after `loader.prepare` and panel mounting. */
+  readonly onReady?: () => void;
+  /** Optional hook invoked before camera view selection. */
+  readonly onSelectView?: (viewId: string) => void;
+  /** Optional custom keyboard handler (panel already handles KeyH and Digit1..9). */
+  readonly onKeyDown?: (event: KeyboardEvent) => void;
   readonly onDispose?: () => void | Promise<void>;
   readonly report?: () => unknown;
   readonly framing?: () => { center: readonly number[]; radius: number } | undefined;
   readonly bounds?: ArrayLike<number>;
+  /** Override panel options computed inside `setup` (e.g. weather/postProcess callbacks). */
+  readonly panelOverrides?: Partial<ExamplePanelConfig>;
+  /** Skip default `loader.prepare(renderer, scene)` (used by streaming cooked/asset scenes). */
+  readonly skipPrepare?: boolean;
 }
 
 export interface ExampleAppOptions {
@@ -94,15 +121,20 @@ export interface ExampleAppOptions {
   readonly canvasId?: string;
   readonly phaseId?: string;
   /**
-   * Base RendererConfig. Defaults to `{ preset: "standard" }` (0.67× Native TSR v2 + all modern
-   * subsystems using engine defaults). Pass `{ preset: "minimal" }` for bare-metal quickstarts.
+   * Base RendererConfig (or async factory receiving `query` & `loader` for loading image kernels).
+   * Defaults to `{ preset: "standard" }` (0.67× Native TSR v2 + all modern subsystems).
    */
-  readonly renderer?: RendererConfig;
+  readonly renderer?:
+    | RendererConfig
+    | ((query: URLSearchParams, loader: ExampleLoadingScreen) => Promise<RendererConfig> | RendererConfig);
   readonly camera: ExampleCameraOptions;
   readonly controls?: ExampleControlsOptions;
   readonly views?: Readonly<Record<string, ExampleCameraView>>;
   readonly defaultView?: string;
   readonly panel?: boolean | ExamplePanelConfig;
+  /** Set `true` if `setup` attaches its own custom `createDevToolsHost`. */
+  readonly customDevTools?: boolean;
+  readonly onUncapturedError?: (event: GPUUncapturedErrorEvent) => void;
   readonly setup: (ctx: ExampleAppContext) => Promise<ExampleSetupResult | void> | ExampleSetupResult | void;
 }
 
@@ -113,7 +145,7 @@ export interface ExampleAppHandle {
 /**
  * Standard lifecycle runner for EEngine examples.
  * Eliminates duplicated WebGPU bootstrap, URL parsing, ResizeObserver, camera wiring,
- * DevTools/ECP attachment, shared panel mounting, and disposal boilerplate.
+ * DevTools/ECP attachment, shared panel mounting, hotkeys, and disposal boilerplate.
  */
 export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
   const query = new URLSearchParams(location.search);
@@ -145,6 +177,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     fps.movementSpeed = ctrlSpec.movementSpeed ?? 6;
     fps.lookSpeed = ctrlSpec.lookSpeed ?? 0.18;
     fps.dampingFactor = ctrlSpec.dampingFactor ?? 0.35;
+    if (ctrlSpec.enableSpeedWheel !== undefined) fps.enableSpeedWheel = ctrlSpec.enableSpeedWheel;
     controls = fps;
   } else {
     const orbit = new OrbitControls(camera, canvas);
@@ -152,6 +185,9 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     orbit.dampingFactor = ctrlSpec.dampingFactor ?? 0.08;
     if (ctrlSpec.minDistance !== undefined) orbit.minDistance = ctrlSpec.minDistance;
     if (ctrlSpec.maxDistance !== undefined) orbit.maxDistance = ctrlSpec.maxDistance;
+    if (ctrlSpec.maxPolarAngle !== undefined) orbit.maxPolarAngle = ctrlSpec.maxPolarAngle;
+    if (ctrlSpec.enablePan !== undefined) orbit.enablePan = ctrlSpec.enablePan;
+    if (ctrlSpec.stopListenToKeyEvents) orbit.stopListenToKeyEvents();
     controls = orbit;
   }
 
@@ -165,6 +201,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
   let disposed = false;
   let lastTime = performance.now();
   let elapsedSeconds = 0;
+  const events = new AbortController();
 
   const views = options.views;
   const viewIds = views ? Object.keys(views) : [];
@@ -196,6 +233,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     activeViewId = viewId;
     if (v.fovDegrees !== undefined) camera.fovDegrees = v.fovDegrees;
     setCamera(v.position, v.target, true);
+    setupResult?.onSelectView?.(viewId);
     panel?.invalidate();
   };
 
@@ -229,9 +267,9 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     if (disposed) return;
     disposed = true;
     running = false;
+    events.abort();
     if (rafId) cancelAnimationFrame(rafId);
     resizeObserver?.disconnect();
-    window.removeEventListener("resize", resize);
     disposeDevTools?.();
     panel?.dispose();
     controls.dispose();
@@ -254,10 +292,11 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.1);
     lastTime = now;
     elapsedSeconds += dt;
-    controls.update(dt);
-    setupResult?.onFrame?.(dt, elapsedSeconds);
     if (allowPanelFrame(renderer)) {
+      controls.update(dt);
+      setupResult?.onFrame?.(dt, elapsedSeconds);
       renderer.render(scene, camera, dt);
+      setupResult?.onAfterRender?.(dt, elapsedSeconds);
     }
   };
 
@@ -270,29 +309,32 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
       throw new Error("无法创建 WebGPU canvas context。");
     }
 
-    const rendererConfig = resolveExampleRendererConfig(options.renderer, query);
+    const baseConfig =
+      typeof options.renderer === "function" ? await options.renderer(query, loader) : options.renderer;
+    const rendererConfig = resolveExampleRendererConfig(baseConfig, query);
     setPhase("初始化 WebGPU 与标准管线");
     renderer = new Renderer(rendererConfig);
     await loader.initialize(renderer, { context });
     if (disposed) return;
 
     renderer.device.addEventListener("uncapturederror", (event) => {
+      options.onUncapturedError?.(event);
       console.error(`[${options.id}] WebGPU error:`, event.error);
     });
 
     resize();
     resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(canvas);
-    window.addEventListener("resize", resize);
+    window.addEventListener("resize", resize, { signal: events.signal });
 
     const hideUi = query.get("ecp") === "1" || query.get("hud") === "0";
     const wantPanel = options.panel !== false && !hideUi;
-    const panelCfg: ExamplePanelConfig = typeof options.panel === "object" ? options.panel : {};
+    const basePanelCfg: ExamplePanelConfig = typeof options.panel === "object" ? options.panel : {};
     if (wantPanel) {
       panel = new ExampleDebugPanel({
-        title: panelCfg.title ?? options.title ?? document.title,
+        title: basePanelCfg.title ?? options.title ?? document.title,
         subtitle:
-          panelCfg.subtitle ??
+          basePanelCfg.subtitle ??
           (rendererConfig.preset === "minimal"
             ? "Minimal OpenPBR Baseline"
             : `Standard · ${rendererConfig.quality ?? "balanced"} (${Math.round((rendererConfig.renderScale ?? 1) * 100)}% TSR)`)
@@ -305,7 +347,12 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
       canvas,
       query,
       renderer,
+      getRenderer: () => renderer,
+      setRenderer: (next) => {
+        renderer = next;
+      },
       scene,
+      getScene: () => scene,
       camera,
       controls,
       loader,
@@ -313,18 +360,27 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
       setPhase,
       setCamera,
       selectView,
-      resetCamera
+      getActiveView: () => activeViewId,
+      resetCamera,
+      resize,
+      setRunning: (next) => {
+        running = next;
+      },
+      dispose
     });
     if (disposed) return;
     if (setupResult?.scene) {
       scene = setupResult.scene;
     }
 
-    setPhase("准备 GPU 资源");
-    await loader.prepare(renderer, scene);
-    if (disposed) return;
+    if (!setupResult?.skipPrepare) {
+      setPhase("准备 GPU 资源");
+      await loader.prepare(renderer, scene);
+      if (disposed) return;
+    }
 
     if (panel) {
+      const panelCfg: ExamplePanelConfig = { ...basePanelCfg, ...setupResult?.panelOverrides };
       const nativeBaseline = panelCfg.nativeBaseline ?? rendererConfig.preset === "minimal";
       const framingFn =
         setupResult?.framing ?? (setupResult?.bounds ? () => framingFromBounds(setupResult?.bounds) : undefined);
@@ -339,6 +395,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
         modules: panelCfg.modules ?? (nativeBaseline ? [] : ALL_EFFECT_MODULES),
         physicalSky: panelCfg.physicalSky ?? Boolean(rendererConfig.enablePhysicalEnvironment),
         nativeBaseline,
+        defaultDirectory: panelCfg.defaultDirectory,
         postProcess: panelCfg.postProcess,
         weather: panelCfg.weather,
         singleDirectorPreset: panelCfg.singleDirectorPreset,
@@ -346,7 +403,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
         ...(views && viewIds.length > 0
           ? {
               cameraPresets: {
-                label: "预设机位",
+                label: panelCfg.cameraPresetsLabel ?? "预设机位",
                 choices: viewIds.map((id) => ({ value: id, label: views[id]!.label })),
                 read: () => activeViewId,
                 write: (id) => selectView(id)
@@ -358,21 +415,41 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
         report: setupResult?.report,
         framing: framingFn
       });
+      panel.setEnabled(true);
     }
 
-    if (!hideUi && query.get("devtools") !== "0") {
+    if (!options.customDevTools && !hideUi && query.get("devtools") !== "0") {
       disposeDevTools = await mountDemoDevTools(renderer);
     }
 
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if ((event.target as HTMLElement)?.matches("input, select, textarea")) return;
+        if (event.code === "KeyH" && !event.repeat) panel?.toggleCollapsed();
+        const k = Number(event.key);
+        if (Number.isInteger(k) && k >= 1 && k <= viewIds.length && !event.repeat) {
+          selectView(viewIds[k - 1]!);
+        }
+        setupResult?.onKeyDown?.(event);
+      },
+      { signal: events.signal }
+    );
+
+    setupResult?.onReady?.();
     setPhase("就绪");
     running = true;
     lastTime = performance.now();
     rafId = requestAnimationFrame(frame);
   };
 
-  window.addEventListener("pagehide", () => {
-    void dispose();
-  });
+  window.addEventListener(
+    "pagehide",
+    () => {
+      void dispose();
+    },
+    { once: true }
+  );
 
   void start().catch((error) => {
     loader.fail(error);

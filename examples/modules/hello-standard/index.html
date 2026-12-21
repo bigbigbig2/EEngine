@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Hello Standard · 标准管线范例</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="../../shared/example-page.css" />
+    <link rel="stylesheet" href="../../shared/loading-screen.css" />
+  </head>
+  <body>
+    <section id="engine-boot-splash" class="engine-loading-screen" aria-label="EEngine 启动中">
+      <main class="els-center">
+        <div class="els-heading"><strong class="els-title">准备运行环境</strong></div>
+        <div class="els-track"><span class="els-fill"></span></div>
+        <p class="els-detail" role="status">正在加载标准渲染管线</p>
+      </main>
+    </section>
+    <main class="viewport">
+      <canvas id="viewport" tabindex="0" aria-label="Hello Standard viewport"></canvas>
+      <div id="loading" role="status">
+        <strong id="phase">正在构建庭院场景…</strong><span id="elapsed"></span>
+      </div>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

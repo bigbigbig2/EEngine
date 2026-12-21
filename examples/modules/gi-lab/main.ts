@@ -1,8 +1,7 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
 import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
-import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
-import { ExampleControls } from "../../shared/example-controls.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { RANGE_CALIBRATION_VSM_SETTINGS } from "../../shared/range-hud.ts";
 import {
@@ -18,7 +17,6 @@ import {
 } from "../../../engine/src/index.ts";
 import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
-import { PANEL } from "./panel.ts";
 import {
   createGiLabScene,
   GI_LAB_VIEWS,
@@ -32,33 +30,26 @@ import {
 const query = new URLSearchParams(location.search);
 const boolParam = (key: string, fallback: boolean): boolean => {
   const raw = query.get(key);
-  if (raw === null) return fallback;
-  return raw !== "0" && raw.toLowerCase() !== "false";
+  return raw === null ? fallback : raw !== "0" && raw.toLowerCase() !== "false";
 };
 const initialPaused = query.has("paused");
 const enableDevTools = boolParam("devtools", true);
 const initialProfile = query.get("profile") === "quality" ? "quality" : "performance";
 const initialAutoExposure = (query.get("exposure") ?? "fixed") === "auto";
-const initialFixedExposure = Number(query.get("fixedExposure") ?? 3.2);
-const initialView = (query.get("view") && query.get("view")! in GI_LAB_VIEWS
-  ? query.get("view")
-  : "cornell") as GiLabViewId;
+const initialFixedExposure = Math.max(0.1, Math.min(64, Number(query.get("fixedExposure") ?? 3.2)));
+const initialView = (
+  query.get("view") && query.get("view")! in GI_LAB_VIEWS ? query.get("view") : "cornell"
+) as GiLabViewId;
 
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 const phaseEl = document.getElementById("phase")!;
-const loader = new ExampleLoadingScreen({
-  name: document.title,
-  mode: "procedural",
-  scene: () => scene
-});
-const ui = new ExampleControls(PANEL);
-
 const { scene, meshCount, updateDynamic, bounds } = createGiLabScene();
+const loader = new ExampleLoadingScreen({ name: document.title, mode: "procedural", scene: () => scene });
+
 const camera = new PerspectiveCamera();
 camera.near = 0.05;
 camera.far = 160;
 camera.fovDegrees = 48;
-
 const controls = new FirstPersonControls(camera, canvas);
 controls.movementSpeed = 4.0;
 controls.lookSpeed = 0.16;
@@ -66,7 +57,6 @@ controls.dampingFactor = 1;
 
 function neutralAuthoredEnvironment(): Texture {
   const sampler = Sampler2D.uint16(4, 16, 16);
-  // Subtle linear 0.08 constant authored environment for the "authored" Cornell preset.
   sampler.data.fill(0x2d1f);
   const image = TextureImage.fromSampler2D(sampler);
   image.color_space = 2;
@@ -74,7 +64,31 @@ function neutralAuthoredEnvironment(): Texture {
 }
 scene.lights.environment = neutralAuthoredEnvironment();
 
+const state = {
+  view: initialView as GiLabViewId,
+  motionMode: "off" as GiLabMotionMode,
+  lightingPreset: "noon",
+  lightingContribution: "all" as PhysicalLightingDiagnostic,
+  sunElevation: 52,
+  sunAzimuth: 64,
+  sunIntensity: 2.5,
+  skyScale: 2.4,
+  skyIblScale: 1.0,
+  dynamic: {
+    shutterOpen: 1.0,
+    shutterAuto: false,
+    movingBox: false,
+    alcoveLightEnabled: true,
+    alcoveLightOrbit: false,
+    alcoveLightColor: "warm" as GiLabLightColor,
+    alcoveLightIntensity: 18,
+    emissivePanel: true,
+    specularRibbonSweep: false
+  } as GiLabDynamicState
+};
+
 let renderer: Renderer | undefined;
+let panel: ExampleDebugPanel | undefined;
 let disposed = false;
 let ready = false;
 let paused = initialPaused;
@@ -82,7 +96,6 @@ let failure: string | null = null;
 let rafId = 0;
 let lastTime = performance.now();
 let simSeconds = 0;
-let currentView: GiLabViewId = initialView;
 let disposeDevTools: (() => void) | undefined;
 let releasePromise: Promise<void> | undefined;
 let prevFpsTime = performance.now();
@@ -98,22 +111,6 @@ function sunDirectionFromAngles(elevationDeg: number, azimuthDeg: number): [numb
   return [Math.sin(azim) * cosE, Math.sin(elev), Math.cos(azim) * cosE];
 }
 
-let specularRibbonSweep = false;
-
-function readDynamicState(): GiLabDynamicState {
-  return {
-    shutterOpen: Number(ui.value("shutter-open")),
-    shutterAuto: ui.flag("shutter-auto"),
-    movingBox: ui.flag("moving-box"),
-    alcoveLightEnabled: ui.flag("alcove-light"),
-    alcoveLightOrbit: ui.flag("alcove-light-orbit"),
-    alcoveLightColor: (ui.value("alcove-light-color") as GiLabLightColor) || "warm",
-    alcoveLightIntensity: Number(ui.value("alcove-light-intensity")),
-    emissivePanel: ui.flag("emissive-panel"),
-    specularRibbonSweep
-  };
-}
-
 function setCamera(position: readonly number[], target: readonly number[], cut = true): void {
   controls.stop();
   camera.position.set(position[0]!, position[1]!, position[2]!);
@@ -126,96 +123,86 @@ function setCamera(position: readonly number[], target: readonly number[], cut =
 function applyView(id: GiLabViewId): void {
   const pose = GI_LAB_VIEWS[id];
   if (!pose) return;
-  currentView = id;
-  if (ui.value("camera-preset") !== id) ui.set("camera-preset", id);
-  if (ui.value("motion-mode") !== "off") ui.set("motion-mode", "off");
+  state.view = id;
+  state.motionMode = "off";
   setCamera(pose.position, pose.target, true);
+  panel?.invalidate();
 }
 
-function applySunFromControls(): void {
-  const preset = ui.value("lighting-preset");
-  const elev = Number(ui.value("sun-elevation"));
-  const azim = Number(ui.value("sun-azimuth"));
-  const intensity = Number(ui.value("sun-intensity"));
-  const skyScale = Number(ui.value("sky-scale"));
-  const skyIblScale = Number(ui.value("sky-ibl-scale"));
-  const dir = sunDirectionFromAngles(elev, azim);
-  if (preset === "authored") {
+function applySun(): void {
+  const dir = sunDirectionFromAngles(state.sunElevation, state.sunAzimuth);
+  if (state.lightingPreset === "authored") {
     scene.physical_environment.setSource("authored");
-    scene.physical_environment.setSolarEnabled(intensity > 0.001);
-    scene.physical_environment.setSun(dir, [intensity * 2.2, intensity * 2.15, intensity * 2.05]);
+    scene.physical_environment.setSolarEnabled(state.sunIntensity > 0.001);
+    scene.physical_environment.setSun(dir, [
+      state.sunIntensity * 2.2,
+      state.sunIntensity * 2.15,
+      state.sunIntensity * 2.05
+    ]);
   } else {
     scene.physical_environment.setSource("physical");
-    const solarOn = intensity > 0.001 && preset !== "local-only" && preset !== "emissive-only";
+    const solarOn =
+      state.sunIntensity > 0.001 &&
+      state.lightingPreset !== "local-only" &&
+      state.lightingPreset !== "emissive-only";
     scene.physical_environment.setSolarEnabled(solarOn);
-    scene.physical_environment.setSun(dir, [1.474 * intensity, 1.8504 * intensity, 1.91198 * intensity]);
-    scene.physical_environment.setSkyLuminanceScale(skyScale);
-    scene.physical_environment.setSkyIblScale(skyIblScale);
+    scene.physical_environment.setSun(dir, [
+      1.474 * state.sunIntensity,
+      1.8504 * state.sunIntensity,
+      1.91198 * state.sunIntensity
+    ]);
+    scene.physical_environment.setSkyLuminanceScale(state.skyScale);
+    scene.physical_environment.setSkyIblScale(state.skyIblScale);
   }
-  scene.physical_environment.setLightingDiagnostic(
-    (ui.value("lighting-contribution") as PhysicalLightingDiagnostic) || "all",
-    false
-  );
+  scene.physical_environment.setLightingDiagnostic(state.lightingContribution, false);
 }
 
 function applyLightingPreset(preset: string): void {
+  state.lightingPreset = preset;
   if (preset === "noon") {
-    ui.set("sun-elevation", "52");
-    ui.set("sun-azimuth", "64");
-    ui.set("sun-intensity", "2.5");
-    ui.set("sky-scale", "2.4");
-    ui.set("alcove-light", true);
-    ui.set("emissive-panel", true);
+    state.sunElevation = 52;
+    state.sunAzimuth = 64;
+    state.sunIntensity = 2.5;
+    state.skyScale = 2.4;
+    state.dynamic.alcoveLightEnabled = true;
+    state.dynamic.emissivePanel = true;
   } else if (preset === "sunset") {
-    ui.set("sun-elevation", "12");
-    ui.set("sun-azimuth", "58");
-    ui.set("sun-intensity", "3.0");
-    ui.set("sky-scale", "1.6");
-    ui.set("alcove-light", true);
-    ui.set("emissive-panel", true);
+    state.sunElevation = 12;
+    state.sunAzimuth = 58;
+    state.sunIntensity = 3.0;
+    state.skyScale = 1.6;
+    state.dynamic.alcoveLightEnabled = true;
+    state.dynamic.emissivePanel = true;
   } else if (preset === "overcast") {
-    ui.set("sun-elevation", "55");
-    ui.set("sun-azimuth", "15");
-    ui.set("sun-intensity", "0.3");
-    ui.set("sky-scale", "3.5");
-    ui.set("alcove-light", false);
-    ui.set("emissive-panel", true);
+    state.sunElevation = 55;
+    state.sunAzimuth = 15;
+    state.sunIntensity = 0.3;
+    state.skyScale = 3.5;
+    state.dynamic.alcoveLightEnabled = false;
+    state.dynamic.emissivePanel = true;
   } else if (preset === "local-only") {
-    ui.set("sun-intensity", "0");
-    ui.set("sky-scale", "0.05");
-    ui.set("alcove-light", true);
-    ui.set("alcove-light-intensity", "26");
-    ui.set("emissive-panel", false);
-    ui.set("shutter-open", "0");
+    state.sunIntensity = 0;
+    state.skyScale = 0.05;
+    state.dynamic.alcoveLightEnabled = true;
+    state.dynamic.alcoveLightIntensity = 26;
+    state.dynamic.emissivePanel = false;
+    state.dynamic.shutterOpen = 0;
   } else if (preset === "emissive-only") {
-    ui.set("sun-intensity", "0");
-    ui.set("sky-scale", "0.02");
-    ui.set("alcove-light", false);
-    ui.set("emissive-panel", true);
-    ui.set("shutter-open", "0");
+    state.sunIntensity = 0;
+    state.skyScale = 0.02;
+    state.dynamic.alcoveLightEnabled = false;
+    state.dynamic.emissivePanel = true;
+    state.dynamic.shutterOpen = 0;
   } else if (preset === "authored") {
-    ui.set("sun-elevation", "48");
-    ui.set("sun-azimuth", "25");
-    ui.set("sun-intensity", "1.8");
-    ui.set("alcove-light", true);
-    ui.set("emissive-panel", true);
+    state.sunElevation = 48;
+    state.sunAzimuth = 25;
+    state.sunIntensity = 1.8;
+    state.dynamic.alcoveLightEnabled = true;
+    state.dynamic.emissivePanel = true;
   }
-  applySunFromControls();
-  updateDynamic(simSeconds, readDynamicState());
-}
-
-function applyRenderControls(): void {
-  if (!renderer || disposed) return;
-  renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
-  renderer.setGlobalIlluminationSettings({
-    contactOcclusion: Math.max(0, Math.min(1, Number(ui.value("gi-contact-ao"))))
-  });
-  renderer.packed_visibility_sse_threshold = Math.max(0.1, Number(ui.value("lod-sse")));
-  renderer.fsr3_enabled = ui.flag("fsr3");
-  renderer.temporal_jitter_enabled = ui.flag("fsr3") && ui.flag("jitter");
-  if (!initialAutoExposure) {
-    renderer.setFixedExposure(Math.max(0.1, Math.min(64, Number(ui.value("fixed-exposure")))));
-  }
+  applySun();
+  updateDynamic(simSeconds, state.dynamic);
+  panel?.invalidate();
 }
 
 function resize(): void {
@@ -230,10 +217,9 @@ function resize(): void {
 function stepOneFrame(dt: number): void {
   if (!renderer || disposed) return;
   simSeconds += dt;
-  updateDynamic(simSeconds, readDynamicState());
-  const motionMode = ui.value("motion-mode") as GiLabMotionMode;
-  if (motionMode !== "off") {
-    const pose = sampleGiLabMotion(motionMode, simSeconds);
+  updateDynamic(simSeconds, state.dynamic);
+  if (state.motionMode !== "off") {
+    const pose = sampleGiLabMotion(state.motionMode, simSeconds);
     setCamera(pose.position, pose.target, false);
   } else {
     controls.update(dt);
@@ -252,7 +238,6 @@ function loop(now: number): void {
 }
 
 function report() {
-  const gi = renderer?.globalIlluminationEvidence(scene) ?? null;
   return {
     ready,
     paused,
@@ -260,24 +245,19 @@ function report() {
     failure,
     frame: renderer?.frame_count ?? 0,
     fps: Number(submittedFps.toFixed(1)),
-    view: currentView,
-    motionMode: ui.value("motion-mode"),
-    lightingPreset: ui.value("lighting-preset"),
+    view: state.view,
+    motionMode: state.motionMode,
+    lightingPreset: state.lightingPreset,
     debugView: renderer?.render_debug_view ?? "none",
     meshCount,
-    gi,
+    gi: renderer?.globalIlluminationEvidence(scene) ?? null,
     resolution: renderer?.resolutionEvidence() ?? null,
     gpuErrors: [...gpuErrors]
   };
 }
 
 function fail(error: unknown): void {
-  failure =
-    error instanceof Error
-      ? error.message
-      : error && typeof error === "object" && "message" in error && typeof error.message === "string"
-        ? error.message
-        : String(error);
+  failure = error instanceof Error ? error.message : String(error);
   loader.fail(error);
   phaseEl.textContent = failure;
   console.error(error);
@@ -290,6 +270,8 @@ async function release(): Promise<void> {
   cancelAnimationFrame(rafId);
   events.abort();
   disposeDevTools?.();
+  panel?.dispose();
+  panel = undefined;
   releasePromise = (async () => {
     try {
       renderer?.destroy();
@@ -301,78 +283,198 @@ async function release(): Promise<void> {
   return releasePromise;
 }
 
-async function start(): Promise<void> {
-  const context = canvas.getContext("webgpu");
-  if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
-
-  const giEnabled = boolParam("gi", true);
-  const vsmEnabled = boolParam("vsm", true);
-  const aoEnabled = boolParam("ao", true);
-  const ssrEnabled = boolParam("ssr", true);
-
-  ui.set("lod-sse", "0.1");
-  ui.set("fixed-exposure", String(initialFixedExposure));
-  ui.set("camera-preset", initialView);
-
-  renderer = new Renderer({
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    enableVsm: vsmEnabled,
-    enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
-    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
-    globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile: initialProfile }),
-    autoExposure: initialAutoExposure,
-    fixedExposure: Math.max(0.1, Math.min(64, initialFixedExposure)),
-    renderScale: 1
+function buildPanel(): void {
+  panel = new ExampleDebugPanel({
+    title: "GI Lab · Cornell & 动态全局光照",
+    subtitle: "G6 屏幕探针 + 稀疏 SDF/WRC 动态验证靶场"
   });
-  await loader.initialize(renderer, { context });
-  renderer.device.addEventListener("uncapturederror", (event) => {
-    gpuErrors.push(event.error.message);
-    fail(event.error);
+  panel.setEnabled(true);
+
+  const viewChoices = (Object.keys(GI_LAB_VIEWS) as GiLabViewId[]).map((id) => ({
+    value: id,
+    label: GI_LAB_VIEWS[id].label
+  }));
+
+  const sceneFolder = panel.group("场景", "机位与压测", true);
+  panel.bind(sceneFolder, {
+    label: "自动相机轨迹",
+    read: () => state.motionMode,
+    write: (v) => {
+      state.motionMode = v as GiLabMotionMode;
+    },
+    options: {
+      options: [
+        { value: "off", label: "手动控制（WASD + 鼠标）" },
+        { value: "pillar-disocclusion", label: "绕柱 Disocclusion 压测" },
+        { value: "fast-pan", label: "快速左右扫屏压测" },
+        { value: "random-whip", label: "随机来回急甩压测" },
+        { value: "orbit", label: "主厅环绕展示" }
+      ]
+    }
   });
-  if (vsmEnabled) {
-    renderer.setVsmSettings({
-      ...RANGE_CALIBRATION_VSM_SETTINGS,
-      depthBiasTexels: 1.2
-    });
-  }
-  renderer.packed_visibility_sse_threshold = 0.1;
-  renderer.bloom_enabled = false;
-  renderer.devtools.setMode("off");
+  panel.bind(sceneFolder, {
+    label: "光照预设",
+    read: () => state.lightingPreset,
+    write: (v) => applyLightingPreset(String(v)),
+    options: {
+      options: [
+        { value: "noon", label: "正午物理太阳（暖溢色）" },
+        { value: "sunset", label: "低角度黄昏（强色温变化）" },
+        { value: "overcast", label: "高天空散射 / 弱太阳" },
+        { value: "local-only", label: "关太阳 · 仅暗室局部光" },
+        { value: "emissive-only", label: "关太阳 · 仅自发光面板" },
+        { value: "authored", label: "经典 Authored 白光 Cornell" }
+      ]
+    }
+  });
+  panel.bind(sceneFolder, {
+    label: "太阳高度角 (°)",
+    read: () => state.sunElevation,
+    write: (v) => {
+      state.sunElevation = v;
+      applySun();
+    },
+    options: { min: 4, max: 82, step: 1 }
+  });
+  panel.bind(sceneFolder, {
+    label: "太阳方位角 (°)",
+    read: () => state.sunAzimuth,
+    write: (v) => {
+      state.sunAzimuth = v;
+      applySun();
+    },
+    options: { min: -180, max: 180, step: 2 }
+  });
+  panel.bind(sceneFolder, {
+    label: "太阳强度",
+    read: () => state.sunIntensity,
+    write: (v) => {
+      state.sunIntensity = v;
+      applySun();
+    },
+    options: { min: 0, max: 5, step: 0.1 }
+  });
+  panel.bind(sceneFolder, {
+    label: "天空亮度倍率",
+    read: () => state.skyScale,
+    write: (v) => {
+      state.skyScale = v;
+      applySun();
+    },
+    options: { min: 0, max: 6, step: 0.1 }
+  });
+  panel.bind(sceneFolder, {
+    label: "天空 GI / IBL 倍率",
+    read: () => state.skyIblScale,
+    write: (v) => {
+      state.skyIblScale = v;
+      applySun();
+    },
+    options: { min: 0, max: 4, step: 0.05 }
+  });
 
-  applyLightingPreset(ui.value("lighting-preset"));
-  applyRenderControls();
-  resize();
-  await loader.prepare(renderer, scene);
-  applyView(initialView);
+  const dynFolder = panel.group("场景", "动态几何与暗室光源", true);
+  panel.bind(dynFolder, {
+    label: "天窗挡板开度",
+    read: () => state.dynamic.shutterOpen,
+    write: (v) => {
+      state.dynamic.shutterOpen = v;
+      updateDynamic(simSeconds, state.dynamic);
+    },
+    options: { min: 0, max: 1, step: 0.02 }
+  });
+  panel.bind(dynFolder, {
+    label: "天窗自动往复开合",
+    read: () => state.dynamic.shutterAuto,
+    write: (v) => {
+      state.dynamic.shutterAuto = v;
+      updateDynamic(simSeconds, state.dynamic);
+    }
+  });
+  panel.bind(dynFolder, {
+    label: "轨道移动彩色反弹盒",
+    read: () => state.dynamic.movingBox,
+    write: (v) => {
+      state.dynamic.movingBox = v;
+      updateDynamic(simSeconds, state.dynamic);
+    }
+  });
+  panel.bind(dynFolder, {
+    label: "暗室点光开关",
+    read: () => state.dynamic.alcoveLightEnabled,
+    write: (v) => {
+      state.dynamic.alcoveLightEnabled = v;
+      updateDynamic(simSeconds, state.dynamic);
+    }
+  });
+  panel.bind(dynFolder, {
+    label: "暗室点光巡游",
+    read: () => state.dynamic.alcoveLightOrbit,
+    write: (v) => {
+      state.dynamic.alcoveLightOrbit = v;
+      updateDynamic(simSeconds, state.dynamic);
+    }
+  });
+  panel.bind(dynFolder, {
+    label: "暗室点光颜色",
+    read: () => state.dynamic.alcoveLightColor,
+    write: (v) => {
+      state.dynamic.alcoveLightColor = v as GiLabLightColor;
+      updateDynamic(simSeconds, state.dynamic);
+    },
+    options: {
+      options: [
+        { value: "warm", label: "暖琥珀" },
+        { value: "cyan", label: "青蓝" },
+        { value: "magenta", label: "洋红" }
+      ]
+    }
+  });
+  panel.bind(dynFolder, {
+    label: "暗室点光强度",
+    read: () => state.dynamic.alcoveLightIntensity,
+    write: (v) => {
+      state.dynamic.alcoveLightIntensity = v;
+      updateDynamic(simSeconds, state.dynamic);
+    },
+    options: { min: 0, max: 40, step: 1 }
+  });
+  panel.bind(dynFolder, {
+    label: "暗室自发光灯牌",
+    read: () => state.dynamic.emissivePanel,
+    write: (v) => {
+      state.dynamic.emissivePanel = v;
+      updateDynamic(simSeconds, state.dynamic);
+    }
+  });
+  panel.action(sceneFolder, "清除时域历史（观察收敛）", () => renderer?.invalidateTemporalHistory());
 
-  if (enableDevTools) {
-    disposeDevTools = await mountDemoDevTools(renderer);
-  }
-
-  observeRendererControls(ui, () => renderer);
   mountLibraryPanel({
     id: "gi-lab",
-    panel: ui.panel,
-    ui,
+    panel,
     renderer: () => renderer,
     scene: () => scene,
     camera,
     controls: () => controls,
     canvas,
     framing: () => framingFromBounds(bounds),
+    cameraPresets: {
+      label: "验证机位",
+      choices: viewChoices,
+      read: () => state.view,
+      write: (v) => applyView(v as GiLabViewId)
+    },
     modules: ["gi", "vsm", "ao", "sssr"],
     physicalSky: true,
     nativeBaseline: false,
-    resetCamera: () => applyView(currentView),
+    resetCamera: () => applyView(state.view),
     release,
     report
   });
 
-  // Live GI telemetry note inside the panel's diagnostics folder
-  const diagFolder = ui.panel.group("诊断", "GI 实时遥测");
-  const telemetryNote = ui.panel.note(diagFolder, "正在准备 GI 世界…");
-  ui.panel.onRefresh(
+  const diagFolder = panel.group("诊断", "GI 实时遥测");
+  const telemetryNote = panel.note(diagFolder, "正在准备 GI 世界…");
+  panel.onRefresh(
     () => {
       if (!renderer || disposed) return;
       const now = performance.now();
@@ -394,42 +496,50 @@ async function start(): Promise<void> {
     },
     { folder: diagFolder, intervalMs: 500 }
   );
+}
 
-  // Wire custom panel controls
-  ui.onChange("camera-preset", () => applyView(ui.value("camera-preset") as GiLabViewId));
-  ui.onChange("lighting-preset", () => applyLightingPreset(ui.value("lighting-preset")));
-  for (const key of ["sun-elevation", "sun-azimuth", "sun-intensity", "sky-scale", "sky-ibl-scale", "lighting-contribution"]) {
-    ui.onChange(key, () => applySunFromControls());
-  }
-  for (const key of [
-    "shutter-open",
-    "shutter-auto",
-    "moving-box",
-    "alcove-light",
-    "alcove-light-orbit",
-    "alcove-light-color",
-    "alcove-light-intensity",
-    "emissive-panel"
-  ]) {
-    ui.onChange(key, () => updateDynamic(simSeconds, readDynamicState()));
-  }
-  for (const key of [
-    "debug-view",
-    "gi-contact-ao",
-    "lod-sse",
-    "fsr3",
-    "jitter",
-    "fixed-exposure"
-  ]) {
-    ui.onChange(key, () => applyRenderControls());
-  }
-  ui.onAction("invalidate-gi-history", () => {
-    renderer?.invalidateTemporalHistory();
+async function start(): Promise<void> {
+  const context = canvas.getContext("webgpu");
+  if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
+
+  const giEnabled = boolParam("gi", true);
+  const vsmEnabled = boolParam("vsm", true);
+  const aoEnabled = boolParam("ao", true);
+  const ssrEnabled = boolParam("ssr", true);
+
+  renderer = new Renderer({
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    enableVsm: vsmEnabled,
+    enablePhysicalEnvironment: true,
+    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
+    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
+    globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile: initialProfile }),
+    autoExposure: initialAutoExposure,
+    fixedExposure: initialFixedExposure,
+    renderScale: 1
   });
-  ui.onAction("reset-camera", () => applyView(currentView));
-  ui.onAction("dispose", () => {
-    void release().catch(console.error);
+  await loader.initialize(renderer, { context });
+  renderer.device.addEventListener("uncapturederror", (event) => {
+    gpuErrors.push(event.error.message);
+    fail(event.error);
   });
+  if (vsmEnabled) {
+    renderer.setVsmSettings({ ...RANGE_CALIBRATION_VSM_SETTINGS, depthBiasTexels: 1.2 });
+  }
+  renderer.packed_visibility_sse_threshold = 0.1;
+  renderer.bloom_enabled = false;
+  renderer.devtools.setMode("off");
+  if (!initialAutoExposure) renderer.setFixedExposure(initialFixedExposure);
+
+  applyLightingPreset(state.lightingPreset);
+  resize();
+  await loader.prepare(renderer, scene);
+  applyView(initialView);
+
+  if (enableDevTools) {
+    disposeDevTools = await mountDemoDevTools(renderer);
+  }
+  buildPanel();
 
   ready = true;
   phaseEl.textContent = "Ready";
@@ -437,42 +547,43 @@ async function start(): Promise<void> {
   rafId = requestAnimationFrame(loop);
 }
 
-// Automation & interactive inspection hook
 Object.assign(window, {
   giLab: {
     report,
     setView: applyView,
     setCamera,
-    setLightPreset: (preset: string) => {
-      ui.set("lighting-preset", preset);
-      applyLightingPreset(preset);
+    setLightPreset: applyLightingPreset,
+    setMotion: (mode: GiLabMotionMode) => {
+      state.motionMode = mode;
+      panel?.invalidate();
     },
-    setMotion: (mode: GiLabMotionMode) => ui.set("motion-mode", mode),
     setDebugView: (view: RenderDebugViewName) => {
-      ui.set("debug-view", view);
-      applyRenderControls();
+      if (renderer) renderer.render_debug_view = view;
+      panel?.invalidate();
     },
     setLightingContribution: (mode: PhysicalLightingDiagnostic) => {
-      ui.set("lighting-contribution", mode);
-      applySunFromControls();
+      state.lightingContribution = mode;
+      applySun();
+      panel?.invalidate();
     },
     setShutter: (open: number) => {
-      ui.set("shutter-auto", false);
-      ui.set("shutter-open", String(open));
-      updateDynamic(simSeconds, readDynamicState());
+      state.dynamic.shutterAuto = false;
+      state.dynamic.shutterOpen = open;
+      updateDynamic(simSeconds, state.dynamic);
+      panel?.invalidate();
     },
-    /** Diagnostics: toggle the animated scene content (skylight shutter, orbiting box/light, specular ribbon) deterministically. */
     setDynamics: (patch: {
       shutterAuto?: boolean;
       movingBox?: boolean;
       alcoveLightOrbit?: boolean;
       specularRibbonSweep?: boolean;
     }) => {
-      if (patch.shutterAuto !== undefined) ui.set("shutter-auto", patch.shutterAuto);
-      if (patch.movingBox !== undefined) ui.set("moving-box", patch.movingBox);
-      if (patch.alcoveLightOrbit !== undefined) ui.set("alcove-light-orbit", patch.alcoveLightOrbit);
-      if (patch.specularRibbonSweep !== undefined) specularRibbonSweep = patch.specularRibbonSweep;
-      updateDynamic(simSeconds, readDynamicState());
+      if (patch.shutterAuto !== undefined) state.dynamic.shutterAuto = patch.shutterAuto;
+      if (patch.movingBox !== undefined) state.dynamic.movingBox = patch.movingBox;
+      if (patch.alcoveLightOrbit !== undefined) state.dynamic.alcoveLightOrbit = patch.alcoveLightOrbit;
+      if (patch.specularRibbonSweep !== undefined) state.dynamic.specularRibbonSweep = patch.specularRibbonSweep;
+      updateDynamic(simSeconds, state.dynamic);
+      panel?.invalidate();
     },
     views: GI_LAB_VIEWS,
     frames: (count = 1, dt = 1 / 60) => {
@@ -486,7 +597,7 @@ Object.assign(window, {
 canvas.addEventListener(
   "pointerdown",
   () => {
-    if (ui.value("motion-mode") !== "off") ui.set("motion-mode", "off");
+    state.motionMode = "off";
     controls.enabled = true;
     canvas.focus();
   },
@@ -497,7 +608,7 @@ window.addEventListener(
   "keydown",
   (event) => {
     if ((event.target as HTMLElement)?.matches("input, select, textarea")) return;
-    if (event.code === "KeyH" && !event.repeat) ui.panel.toggleCollapsed();
+    if (event.code === "KeyH" && !event.repeat) panel?.toggleCollapsed();
     const digits: Record<string, GiLabViewId> = {
       Digit1: "cornell",
       Digit2: "alcove",
@@ -511,9 +622,6 @@ window.addEventListener(
   },
   { signal: events.signal }
 );
-window.addEventListener("pagehide", () => {
-  ui.dispose();
-  void release().catch(console.error);
-}, { once: true });
+window.addEventListener("pagehide", () => void release().catch(console.error), { once: true });
 
 void start().catch(fail);
