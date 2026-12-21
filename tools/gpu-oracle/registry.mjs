@@ -1080,7 +1080,34 @@ entry: "runPineMaterialGpu",
     requiredFeatures: ["texture-formats-tier1"],
     timeoutMs: 2400000,
     description:
-      "TSR-a2 strict parity gate: 0.67x and 0.58x 3-Pass Native TSR v2 must match or beat 14-Pass FSR3 across all 7 analytic families with <=0.5% signed energy bias and <=3% slanted-edge overshoot."
+      "TSR-a2 strict parity gate: 1.0x/0.67x/0.58x/0.50x Native TSR v2 must match or beat 14-Pass FSR3 across all 7 analytic families with <=0.5% strict signed energy bias and <=3% slanted-edge overshoot."
+  }),
+  Object.freeze({
+    name: "m6-temporal-l1-audit",
+    file: "engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    entry: "runM6TemporalL1AuditGpuOracle",
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 300000,
+    description:
+      "M6 L1 T0 analytic signal field audit mode (1.0x/0.67x/0.58x/0.50x, production RCAS, 5/15/30 deg edges, NoiseGain, 0.25 px/f EdgeWobbleRMS, 3f disocclusion + Resurrection, optical virtual MV parallax, HDR energy)."
+  }),
+  Object.freeze({
+    name: "m6-temporal-l1-signal-field",
+    file: "engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    entry: "runM6TemporalL1SignalFieldGpuOracle",
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 300000,
+    description:
+      "M6 L1 T0 strict hard gate (1.0x/0.67x/0.58x/0.50x, production dual-gated RCAS, 5/15/30 deg MTF50 x ringing <=3% x NoiseGain <=1.05x, EdgeWobbleRMS <=0.012, 3f disocc <=1%, Resurrection frame-0 win, optical parallax >=70% reduction, HDR <=0.5%)."
+  }),
+  Object.freeze({
+    name: "m6-tsr2-fsr3-compare",
+    file: "engine/tests/oracle/final-pixel-temporal-matrix-gpu.mjs",
+    entry: "runM6Tsr2Fsr3ParityGpuOracle",
+    requiredFeatures: ["texture-formats-tier1", "timestamp-query"],
+    timeoutMs: 300000,
+    description:
+      "M6 V6 T-SR2 same-input benchmark comparing NativeTaaRuntime vs 14-Pass Fsr3UpscalerRuntime via validation-only Rec.2020->709 + SeedView adapter with GPU timestamp ratio < 0.5x."
   }),
   Object.freeze({
     name: "native-temporal-identity",

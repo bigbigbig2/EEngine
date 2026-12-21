@@ -300,6 +300,7 @@ export const directShadowsAdapter = makeHookAdapter("range-direct-shadows", "dir
 export const giAoAdapter = makeHookAdapter("range-gi-ao", "giAoLab", "/modules/range-gi-ao/index.html");
 export const reflectionsAdapter = makeHookAdapter("range-reflections", "reflectionsLab", "/modules/range-reflections/index.html");
 export const weatherGlassAdapter = makeHookAdapter("range-weather-glass", "weatherGlassLab", "/modules/range-weather-glass/index.html");
+export const temporalTsrAdapter = makeHookAdapter("range-temporal-tsr", "temporalTsrLab", "/modules/range-temporal-tsr/index.html");
 export const m1m4ShowcaseAdapter = makeHookAdapter("range-m1-m4-showcase", "m1m4ShowcaseLab", "/modules/range-m1-m4-showcase/index.html");
 export const ADAPTERS = {
   "gi-lab": giLabAdapter,
@@ -311,5 +312,6 @@ export const ADAPTERS = {
   "range-gi-ao": giAoAdapter,
   "range-reflections": reflectionsAdapter,
   "range-weather-glass": weatherGlassAdapter,
+  "range-temporal-tsr": temporalTsrAdapter,
   "range-m1-m4-showcase": m1m4ShowcaseAdapter
 };

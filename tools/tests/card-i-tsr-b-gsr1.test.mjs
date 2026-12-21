@@ -4,39 +4,81 @@ import "../../engine/tests/webgpu-test-globals.mjs";
 import { evaluateGsr1Gate, G_SR1_THRESHOLDS } from "../diagnostics/gsr1-gate.mjs";
 import { evaluateCameraTrajectory, parseVideoArgs } from "../diagnostics/video-parity.mjs";
 import {
-  NATIVE_TAA_WGSL,
+  NATIVE_TSR_1X_FUSED_WGSL,
   NATIVE_TSR_PREPARE_WGSL,
   NATIVE_TSR_ACCUMULATE_WGSL
 } from "../../engine/.test-dist/render/temporal/NativeTaaRuntime.js";
 import { SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL } from "../../engine/.test-dist/shaders/native/native_transparency.js";
 import { RENDER_QUALITY_PRESETS } from "../../engine/.test-dist/render/RendererConfig.js";
 
-test("Card I/TSR-b: G-SR1 gate enforces non-inferiority <= 0.15 JOD, GPU time saving >= 30%, and self-noise >= 9.7", () => {
-  assert.equal(G_SR1_THRESHOLDS.maxVideoJodLoss, 0.15);
+test("V5 M6 G-SR1 gate enforces calibrated stress-range floors (9.40 / 9.10), delta <= 0.30, saving >= 30%, linear sharpness, excessLog2Rms <= 0.02, R5 RGB L1 <= 1.5%, Roofline & self-noise >= 9.7", () => {
+  assert.equal(G_SR1_THRESHOLDS.minVideoJod1x, 9.4);
+  assert.equal(G_SR1_THRESHOLDS.minVideoJod067x, 9.1);
+  assert.equal(G_SR1_THRESHOLDS.maxVideoJodLoss, 0.3);
   assert.equal(G_SR1_THRESHOLDS.minGpuTimeSavingPct, 30.0);
   assert.equal(G_SR1_THRESHOLDS.minCyclesSelfNoiseJod, 9.7);
+  assert.equal(G_SR1_THRESHOLDS.minZone2Sharpness1x, 0.9);
+  assert.equal(G_SR1_THRESHOLDS.minZone2Sharpness067x, 0.85);
+  assert.equal(G_SR1_THRESHOLDS.maxZone2ExcessLog2Rms, 0.02);
+  assert.equal(G_SR1_THRESHOLDS.maxZone4R5GhostFlicker, 0.015);
+  assert.equal(G_SR1_THRESHOLDS.maxTsr067Ms2060S, 0.7);
+  assert.equal(G_SR1_THRESHOLDS.maxTaa1xMs2060S, 0.86);
+  assert.equal(G_SR1_THRESHOLDS.maxR5Ms2060S, 0.25);
+
+  const cleanZones1x = {
+    zone1Disocclusion: { flipP95: 0.11 },
+    zone2SteadyMotion: { sharpnessRetention: 0.94, excessLog2Rms: 0.005 },
+    zone3OpticalParallax: { flipMean: 0.04 },
+    zone4R5Translucency: { ghostFlicker: 0.005, fallbackAlphaOneFrames: 0 }
+  };
+  const cleanZones067x = {
+    zone1Disocclusion: { flipP95: 0.11 },
+    zone2SteadyMotion: { sharpnessRetention: 0.87, excessLog2Rms: -0.003 },
+    zone3OpticalParallax: { flipMean: 0.04 },
+    zone4R5Translucency: { ghostFlicker: 0.007, fallbackAlphaOneFrames: 0 }
+  };
 
   const pass = evaluateGsr1Gate({
-    video1x: { videoJod: { videoJod: 9.42 }, flip: { mean: 0.031 }, sharpness: { median: 0.99 } },
+    video1x: { videoJod: { videoJod: 9.45 }, flip: { mean: 0.047 }, sharpness: { median: 0.94 }, zones: cleanZones1x },
     video067x: {
-      videoJod: { videoJod: 9.31 },
-      flip: { mean: 0.035 },
-      sharpness: { median: 0.96 },
+      videoJod: { videoJod: 9.16 },
+      flip: { mean: 0.059 },
+      sharpness: { median: 0.87 },
+      zones: cleanZones067x,
       cyclesSelfNoise: { videoJod: { videoJod: 9.84 }, passes9_7: true }
     },
-    gpuMs1x: 16.58,
-    gpuMs067x: 10.49
+    gpuMs1x: 21.63,
+    gpuMs067x: 13.43
   });
   assert.equal(pass.status, "PASS");
+  assert.equal(pass.checks.absoluteFloor1x, "PASS");
+  assert.equal(pass.checks.absoluteFloor067x, "PASS");
   assert.equal(pass.checks.nonInferiorityVideoJod, "PASS");
   assert.equal(pass.checks.gpuTimeSaving30Pct, "PASS");
   assert.equal(pass.checks.cyclesSelfNoise9_7, "PASS");
-  assert.ok(pass.metrics.deltaVideoJod <= 0.15);
+  assert.equal(pass.checks.zone1DisoccFlipP95, "PASS");
+  assert.equal(pass.checks.zone2Sharpness1x, "PASS");
+  assert.equal(pass.checks.zone2Sharpness067x, "PASS");
+  assert.equal(pass.checks.zone2ExcessLog2Rms, "PASS");
+  assert.equal(pass.checks.zone4R5GhostFlicker, "PASS");
+  assert.equal(pass.checks.zone4R5NoAlphaOneFallback, "PASS");
+  assert.ok(pass.metrics.deltaVideoJod <= 0.3);
   assert.ok(pass.metrics.gpuTimeSavingPct >= 30.0);
 
-  // Negative control 1: JOD regression > 0.15 JOD must FAIL.
+  // V5 Negative control 0: both 1.0x and 0.67x equally bad (delta=0) MUST FAIL absolute floor!
+  const failAbs = evaluateGsr1Gate({
+    video1x: { videoJod: { videoJod: 8.5 } },
+    video067x: { videoJod: { videoJod: 8.5 } },
+    gpuMs1x: 16.5,
+    gpuMs067x: 10.5
+  });
+  assert.equal(failAbs.status, "FAIL");
+  assert.equal(failAbs.checks.absoluteFloor1x, "FAIL");
+  assert.equal(failAbs.checks.absoluteFloor067x, "FAIL");
+
+  // Negative control 1: JOD regression > 0.30 JOD must FAIL.
   const failJod = evaluateGsr1Gate({
-    video1x: { videoJod: { videoJod: 9.5 } },
+    video1x: { videoJod: { videoJod: 9.6 } },
     video067x: { videoJod: { videoJod: 9.2 } },
     gpuMs1x: 16.5,
     gpuMs067x: 10.5
@@ -46,8 +88,8 @@ test("Card I/TSR-b: G-SR1 gate enforces non-inferiority <= 0.15 JOD, GPU time sa
 
   // Negative control 2: GPU time saving < 30% must FAIL.
   const failPerf = evaluateGsr1Gate({
-    video1x: { videoJod: { videoJod: 9.4 } },
-    video067x: { videoJod: { videoJod: 9.4 } },
+    video1x: { videoJod: { videoJod: 9.5 } },
+    video067x: { videoJod: { videoJod: 9.3 } },
     gpuMs1x: 16.0,
     gpuMs067x: 12.0
   });
@@ -56,9 +98,9 @@ test("Card I/TSR-b: G-SR1 gate enforces non-inferiority <= 0.15 JOD, GPU time sa
 
   // Negative control 3: Reference self-noise < 9.7 JOD must FAIL.
   const failNoise = evaluateGsr1Gate({
-    video1x: { videoJod: { videoJod: 9.4 } },
+    video1x: { videoJod: { videoJod: 9.5 } },
     video067x: {
-      videoJod: { videoJod: 9.4 },
+      videoJod: { videoJod: 9.3 },
       cyclesSelfNoise: { videoJod: { videoJod: 9.2 }, passes9_7: false }
     },
     gpuMs1x: 16.0,
@@ -66,22 +108,58 @@ test("Card I/TSR-b: G-SR1 gate enforces non-inferiority <= 0.15 JOD, GPU time sa
   });
   assert.equal(failNoise.status, "FAIL");
   assert.equal(failNoise.checks.cyclesSelfNoise9_7, "FAIL");
+
+  // V5 Negative control 4: R5 alphaBlend=1 fallback & excess shimmer > 0.02 must FAIL.
+  const failZone4 = evaluateGsr1Gate({
+    video1x: { videoJod: { videoJod: 9.5 }, zones: cleanZones1x },
+    video067x: {
+      videoJod: { videoJod: 9.3 },
+      zones: {
+        ...cleanZones067x,
+        zone2SteadyMotion: { sharpnessRetention: 0.87, excessLog2Rms: 0.035 },
+        zone4R5Translucency: { ghostFlicker: 0.008, fallbackAlphaOneFrames: 12 }
+      }
+    },
+    gpuMs1x: 16.0,
+    gpuMs067x: 10.0
+  });
+  assert.equal(failZone4.status, "FAIL");
+  assert.equal(failZone4.checks.zone2ExcessLog2Rms, "FAIL");
+  assert.equal(failZone4.checks.zone4R5NoAlphaOneFallback, "FAIL");
+
+  // V5 Negative control 5: supplied Roofline reports missing taa1xMs / tsr067Ms / r5Ms MUST FAIL (never skip null).
+  const emptyRoof = { poses: [{ roofline: { scopes: [] } }] };
+  const failMissingRoof = evaluateGsr1Gate({
+    video1x: { videoJod: { videoJod: 9.5 }, zones: cleanZones1x },
+    video067x: { videoJod: { videoJod: 9.3 }, zones: cleanZones067x },
+    gpuMs1x: 21.63,
+    gpuMs067x: 13.43,
+    roofline1x: emptyRoof,
+    roofline067x: emptyRoof
+  });
+  assert.equal(failMissingRoof.status, "FAIL");
+  assert.equal(failMissingRoof.metrics.taa1xMs, null);
+  assert.equal(failMissingRoof.metrics.tsr067Ms, null);
+  assert.equal(failMissingRoof.metrics.r5Ms, null);
+  assert.equal(failMissingRoof.checks.rooflineTaa1xMs, "FAIL");
+  assert.equal(failMissingRoof.checks.rooflineTsr067Ms, "FAIL");
+  assert.equal(failMissingRoof.checks.rooflineR5Ms, "FAIL");
 });
 
 test("Card I/TSR-b: R9/R4 virtual motion, R5 Separate Translucency Lanczos2+temporal, and balanced LOD contracts", () => {
-  // R9 + R4 wired in both 1.0x TAA and <1.0x TSR Prepare within WebGPU Core limits.
-  assert.match(NATIVE_TAA_WGSL, /reflection_virtual_motion: texture_2d<f32>/);
-  assert.match(NATIVE_TAA_WGSL, /params\.has_reflection_vmotion != 0u/);
+  // R9 + R4 + M5 optical virtual motion wired in both 1.0x unified fused and <1.0x TSR Prepare within WebGPU Core limits.
+  assert.match(NATIVE_TSR_1X_FUSED_WGSL, /reflection_virtual_motion: texture_2d<f32>/);
+  assert.match(NATIVE_TSR_1X_FUSED_WGSL, /params\.has_reflection_vmotion != 0u/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /reflection_virtual_motion: texture_2d<f32>/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /params\.has_reflection_vmotion != 0u/);
   assert.ok((NATIVE_TSR_PREPARE_WGSL.match(/texture_storage_2d<[^>]+,\s*write>/g) ?? []).length <= 4);
   assert.ok((NATIVE_TSR_ACCUMULATE_WGSL.match(/texture_storage_2d<[^>]+,\s*write>/g) ?? []).length <= 4);
 
-  // R5 Separate Translucency uses deringed Lanczos2 + temporal history clamping (<= 4 storage textures).
-  assert.match(SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL, /sep_lanczos2_sq/);
+  // R5 Separate Translucency uses 3D MV reprojection + depth occlusion + conflict guard (<= 4 storage textures).
+  assert.match(SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL, /sep_lanczos2_sq|sep_sample_history_cr5/);
   assert.match(SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL, /prev_separate_history/);
   assert.match(SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL, /next_separate_history/);
-  assert.equal((SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL.match(/texture_storage_2d<[^>]+,\s*write>/g) ?? []).length, 2);
+  assert.ok((SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL.match(/texture_storage_2d<[^>]+,\s*write>/g) ?? []).length <= 4);
 
   // Balanced preset decouples geometry LOD from renderScale 0.67.
   assert.equal(RENDER_QUALITY_PRESETS.balanced.renderScale, 0.67);

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
+import {
+  FrameGraph,
+  FrameGraphContext,
+  FrameGraphResourceManager,
+} from "../../.test-dist/framegraph/FrameGraph.js";
 import {
   NATIVE_TEMPORAL_IDENTITY_FORMAT,
   NATIVE_TEMPORAL_SEED_FORMAT,
@@ -13,12 +17,17 @@ import {
   LINEAR_REC2020_TO_REC709_WGSL,
   LINEAR_REC709_TO_REC2020_WGSL,
 } from "../../.test-dist/shaders/working_color.js";
+import { DUAL_GATED_RCAS_HELPER_WGSL } from "../../.test-dist/shaders/post/dual_gated_rcas.js";
 import { NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL } from "../../.test-dist/shaders/native/native_temporal_seed.js";
 import {
   applySyntheticUnsharpHalo,
   evaluateTsrCandidateGates,
+  measureEdgeWobbleRms,
+  measureFlatNoiseGain,
   measureSlantedEdgeIso12233,
 } from "./lib/tsr-slanted-edge-metrics.mjs";
+import { Tsr2Fsr3ValidationAdapter } from "./lib/tsr2-fsr3-adapter.mjs";
+import { armCaptureOverrides, clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
 import { Fsr3UpscalerRuntime as Reference } from "./reference/phase4/Fsr3UpscalerRuntime.mjs";
 
 // Frozen, algorithm-independent scene stimuli. Analytic box integrals are used
@@ -257,25 +266,25 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
   const priorExposure = buffer(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
   const color = texture("rgba16float", GPUTextureUsage.STORAGE_BINDING);
   const seed = texture("rgba32float", GPUTextureUsage.STORAGE_BINDING);
+  const seedPacked = texture(NATIVE_TEMPORAL_SEED_FORMAT, GPUTextureUsage.STORAGE_BINDING);
   const response = texture("rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
   const classified = texture("rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
+  // V4 fix: bind all 9 bindings of factorized NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL and cover static 4-FMA / rigid / WPO paths.
   const classifyLayout = device.createBindGroupLayout({
     entries: [
-      ...[0, 1].map((binding) => ({
-        binding,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: "unfilterable-float" },
-      })),
-      ...[2, 3].map((binding) => ({
-        binding,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: "uint" },
-      })),
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
       {
         binding: 4,
         visibility: GPUShaderStage.COMPUTE,
         storageTexture: { format: "rgba8unorm", access: "write-only" },
       },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+      { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 384 } },
+      { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
     ],
   });
   const classifier = await device.createComputePipelineAsync({
@@ -285,6 +294,29 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
       entryPoint: "main",
     },
   });
+  const packSeedPipeline = await pipeline(`
+${TEMPORAL_SEED_CODEC_WGSL}
+@group(0) @binding(0) var seed_in: texture_2d<f32>;
+@group(0) @binding(1) var id_in: texture_2d<u32>;
+@group(0) @binding(2) var seed_out: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(3) var id_out: texture_storage_2d<r32uint, write>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let dims = textureDimensions(seed_in);
+  if (any(id.xy >= dims)) { return; }
+  let p = vec2i(id.xy);
+  let s = textureLoad(seed_in, p, 0);
+  let packed = pack_temporal_seed(s.xy, s.z);
+  textureStore(seed_out, p, vec4u(packed, 0u, 0u));
+  textureStore(id_out, p, vec4u(textureLoad(id_in, p, 0).x, 0u, 0u, 0u));
+}
+`);
+  const legacySeedViewBuf = buffer(384, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const legacyInstanceRevsBuf = buffer(128, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const legacySourceInstancesBuf = buffer(512, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const legacyIdsU1 = [
+    texture(NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
+    texture(NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
+  ];
   const identities = [
     texture("rgba32uint", GPUTextureUsage.STORAGE_BINDING),
     texture("rgba32uint", GPUTextureUsage.STORAGE_BINDING),
@@ -423,7 +455,10 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
   try {
     for (let family = 0; family < (diagnostic ? 1 : families.length); family++) {
       runtimes = [new Reference(device), new NativeRuntime(device)];
-      await runtimes[1].preparePipelines(width, height);
+      await Promise.all([
+        runtimes[0].preparePipelines?.(width, height),
+        runtimes[1].preparePipelines(width, height),
+      ]);
       const series = [[], []];
       let previousJitter = [0, 0],
         previousExposure = 1;
@@ -477,6 +512,50 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
         depthPass.setBindGroup(0, depthGroup);
         depthPass.draw(3);
         depthPass.end();
+        const currSlot = frame % 2;
+        const prevSlot = 1 - currSlot;
+        const legacyP22 = 0.1 / 999.9;
+        const legacyP32 = (1000.0 * 0.1) / 999.9;
+        const legacyProj = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, legacyP22, -1, 0, 0, legacyP32, 0];
+        const legacyInvProj = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1 / legacyP32, 0, 0, -1, legacyP22 / legacyP32];
+        const rev2 = family === 2 ? (frame >= 160 ? 4 : frame >= 128 ? 3 : frame >= 96 ? 2 : 1) : 1;
+        const prevF = Math.max(0, frame - 1);
+        const prevRev2 = family === 2 ? (prevF >= 160 ? 4 : prevF >= 128 ? 3 : prevF >= 96 ? 2 : 1) : 1;
+        const legacyRevs = new Uint32Array(32);
+        // Slot 0 (owner 1): static 4-FMA (flags=1) on static families or WPO/dynamic (flags=5) when moving;
+        // Slot 1 (owner 2): dynamic WPO (flags=5) on family 1/2, Slot 2: rigid (flags=3).
+        const owner1Flags = family === 1 ? 5 : 1;
+        legacyRevs.set([1, 1, 1, owner1Flags, rev2, rev2, 1, 5, 1, 1, 1, 3], currSlot * 16);
+        legacyRevs.set([1, 1, 1, owner1Flags, prevRev2, prevRev2, 1, 5, 1, 1, 1, 3], prevSlot * 16);
+        device.queue.writeBuffer(legacyInstanceRevsBuf, 0, legacyRevs);
+        const legacyReset = frame === 0 || (family === 5 && frame === 160);
+        device.queue.writeBuffer(
+          legacySeedViewBuf,
+          0,
+          packNativeTemporalSeedView(
+            width,
+            height,
+            frame > 0 && !legacyReset,
+            [legacyInvProj, IDENTITY_MAT4, IDENTITY_MAT4, legacyProj],
+            { hasDynamicVelocity: true, currRevBase: currSlot * 4, prevRevBase: prevSlot * 4, revCapacity: 4 }
+          )
+        );
+        const packPass = inputEncoder.beginComputePass();
+        packPass.setPipeline(packSeedPipeline);
+        packPass.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: packSeedPipeline.getBindGroupLayout(0),
+            entries: [
+              binding(0, seed),
+              binding(1, identities[currSlot]),
+              binding(2, seedPacked),
+              binding(3, legacyIdsU1[currSlot]),
+            ],
+          })
+        );
+        packPass.dispatchWorkgroups(width / 8, height / 8);
+        packPass.end();
         const classifyPass = inputEncoder.beginComputePass();
         classifyPass.setPipeline(classifier);
         classifyPass.setBindGroup(
@@ -484,11 +563,15 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
           device.createBindGroup({
             layout: classifyLayout,
             entries: [
-              binding(0, seed),
+              binding(0, seedPacked),
               binding(1, response),
-              binding(2, identities[frame % 2]),
-              binding(3, identities[1 - (frame % 2)]),
+              binding(2, legacyIdsU1[currSlot]),
+              binding(3, legacyIdsU1[prevSlot]),
               binding(4, classified),
+              binding(5, depth),
+              binding(6, legacySeedViewBuf),
+              binding(7, legacyInstanceRevsBuf),
+              binding(8, legacySourceInstancesBuf),
             ],
           }),
         );
@@ -527,7 +610,7 @@ export async function runFinalPixelTemporalMatrixGpuOracle(device, diagnostic = 
               identity: imported("identity", identities[frame % 2]),
               previousIdentity: imported("previous identity", identities[1 - (frame % 2)]),
               depth: imported("depth", depth),
-              motion: imported("motion", seed),
+              motion: imported("motion", seedPacked),
               reactiveMask: imported("reactive", classified),
               validityMask: imported("validity", classified),
               preExposure: imported("exposure", exposure),
@@ -1261,13 +1344,16 @@ function summarizeMetricTotals(records, groups, familyLabel, frame, armId) {
   const totals = Array.from({ length: 8 }, () => new Float64Array(12));
   for (let group = 0; group < groups; group++) {
     for (let roi = 0; roi < 8; roi++) {
+      const base = (group * 8 + roi) * 12;
+      const t = totals[roi];
       for (let k = 0; k < 12; k++) {
-        const value = records[(group * 8 + roi) * 12 + k];
-        assert.ok(
-          Number.isFinite(value),
-          `${familyLabel}/${frame}/${armId}: non-finite metric (group=${group}, roi=${roi}, k=${k}, value=${value})`
-        );
-        totals[roi][k] = k === 2 || k === 10 ? Math.max(totals[roi][k], value) : totals[roi][k] + value;
+        const value = records[base + k];
+        if (!Number.isFinite(value)) {
+          assert.fail(
+            `${familyLabel}/${frame}/${armId}: non-finite metric (group=${group}, roi=${roi}, k=${k}, value=${value}, groupK=${JSON.stringify(Array.from(records.subarray(base, base + 12)))})`
+          );
+        }
+        t[k] = k === 2 || k === 10 ? Math.max(t[k], value) : t[k] + value;
       }
     }
   }
@@ -1385,7 +1471,7 @@ export async function runFinalPixelTsrMultiscaleMatrixGpuOracle(device, options 
   const metricBytes = groups * 8 * 48;
   const metricBuf = createBuf(metricBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
   const metricReadback = createBuf(metricBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-  const patchBytes = patchW * patchH * 4;
+  const patchBytes = Math.max(patchW * patchH, 160 * 192) * 4;
   const patchBuf = createBuf(patchBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
   const patchReadback = createBuf(patchBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
 
@@ -2206,12 +2292,1838 @@ export async function runFinalPixelTsrBaselineMatrixGpuOracle(device) {
   });
 }
 
-/** TSR-a2 hard acceptance gate: requires 0.67x and 0.58x Native TSR v2 to match/beat 14-Pass FSR3 across all 7 families. */
+/** TSR-a2 hard acceptance gate: requires 1.0x, 0.67x, 0.58x, 0.50x Native TSR v2 parity across all 7 analytic families. */
 export async function runFinalPixelTsrParityMatrixGpuOracle(device) {
   return runFinalPixelTsrMultiscaleMatrixGpuOracle(device, {
-    scales: [0.67, 0.58],
+    scales: [1.0, 0.67, 0.58, 0.50],
     frames: 256,
     strictCandidateGate: true,
     verifyNegativeControls: true,
   });
+}
+
+// ============================================================================
+// M6 L1 Analytic Signal Field (`T0`, ~10-15 s) + Production RCAS + T-SR2 (V1/V4/V6)
+// ============================================================================
+
+/**
+ * V1: Exact production RCAS compute pass chained onto NativeTaaRuntime output in L1.
+ * Supports both legacy ungated Present RCAS (`dual_gate == 0`) and M6 dual-gated RCAS
+ * (`dual_gate == 1`, gated by `C_t * snrConfidence`) so L1 exposes halos & flat noise gain directly.
+ */
+export const PRODUCTION_RCAS_L1_WGSL = /* wgsl */ `
+${DUAL_GATED_RCAS_HELPER_WGSL}
+
+struct RcasL1Params {
+  dims: vec2u,
+  strength: f32,
+  dual_gate: u32,
+}
+
+@group(0) @binding(0) var src_hdr: texture_2d<f32>;
+@group(0) @binding(1) var conv_tex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> rcas: RcasL1Params;
+@group(0) @binding(3) var dst_hdr: texture_storage_2d<rgba16float, write>;
+
+fn load_clamped(p: vec2i, max_c: vec2i) -> vec3f {
+  return max(textureLoad(src_hdr, clamp(p, vec2i(0), max_c), 0).rgb, vec3f(0.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= rcas.dims)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let max_c = vec2i(rcas.dims) - vec2i(1);
+  let e_raw = textureLoad(src_hdr, pixel, 0);
+  var hdr = max(e_raw.rgb, vec3f(0.0));
+  if (rcas.strength > 0.0) {
+    let b = load_clamped(pixel + vec2i(0, -1), max_c);
+    let d = load_clamped(pixel + vec2i(-1, 0), max_c);
+    let f = load_clamped(pixel + vec2i(1, 0), max_c);
+    let h = load_clamped(pixel + vec2i(0, 1), max_c);
+    if (rcas.dual_gate != 0u) {
+      let c_t = clamp(textureLoad(conv_tex, pixel, 0).r, 0.0, 1.0);
+      hdr = m6_apply_dual_gated_rcas(hdr, b, d, f, h, c_t, rcas.strength, 1.0);
+    } else {
+      // Legacy ungated Present RCAS (used only when revert.m6-edge-rcas is armed).
+      let bl = m6_rcas_luma2(b);
+      let dl = m6_rcas_luma2(d);
+      let el = m6_rcas_luma2(hdr);
+      let fl = m6_rcas_luma2(f);
+      let hl = m6_rcas_luma2(h);
+      let luma_min = min(min(min(bl, dl), min(el, fl)), hl);
+      let luma_max = max(max(max(bl, dl), max(el, fl)), hl);
+      let luma_range = luma_max - luma_min;
+      let raw_noise = 0.25 * (bl + dl + fl + hl) - el;
+      let noise_norm = select(0.0, clamp(abs(raw_noise) / luma_range, 0.0, 1.0), luma_range > 1e-6);
+      let noise = -0.5 * noise_norm + 1.0;
+      let bn = b / (vec3f(1.0) + b);
+      let dn = d / (vec3f(1.0) + d);
+      let en = hdr / (vec3f(1.0) + hdr);
+      let fn_val = f / (vec3f(1.0) + f);
+      let hn = h / (vec3f(1.0) + h);
+      let ring_min = min(min(min(bn, dn), min(fn_val, hn)), en);
+      let ring_max = max(max(max(bn, dn), max(fn_val, hn)), en);
+      let hit_min = ring_min / max(4.0 * ring_max, vec3f(1e-6));
+      let hit_max = (vec3f(1.0) - ring_max) / min(4.0 * ring_min - vec3f(4.0), vec3f(-1e-6));
+      let ring_lobe = max(-hit_min, hit_max);
+      let lobe = max(-0.1875, min(m6_rcas_max3(ring_lobe), 0.0)) * rcas.strength * noise;
+      let sharpened_tm = clamp(
+        (lobe * (bn + dn + fn_val + hn) + en) / max(4.0 * lobe + 1.0, 0.25),
+        vec3f(0.0),
+        vec3f(0.999985)
+      );
+      hdr = sharpened_tm / max(vec3f(1.0) - sharpened_tm, vec3f(1.5e-5));
+    }
+  }
+  textureStore(dst_hdr, pixel, vec4f(hdr, e_raw.a));
+}
+`;
+
+/**
+ * M6 L1 Analytic Signal Field (`T0`, 10-15 s):
+ * Single packed 1280x720 analytic scene containing ALL M6 §4.2 L1 hard-gate zones simultaneously:
+ *   - Zone A (x: 0..220,   y: 0..240):  5 deg slanted knife-edge (static f<32, moving 0.25 px/f f>=32 -> EdgeWobbleRMS & MTF50)
+ *   - Zone B (x: 220..440, y: 0..240): 15 deg slanted knife-edge (static f<32, moving 0.75 px/f f>=32 -> MTF50 & ringing)
+ *   - Zone C (x: 440..660, y: 0..240): 30 deg slanted knife-edge (static f<32, moving 0.75 px/f f>=32 -> MTF50 & ringing)
+ *   - Zone D (x: 660..860, y: 0..240): Flat noisy plateau (L=0.50 + deterministic white noise sigma=0.04 -> NoiseGain <= 1.05x)
+ *   - Zone E (x: 860..1280,y: 0..240): HDR energy conservation plateaus (0.05 / 16.0 / 512.0 -> |signedEnergyBias| <= 0.5%)
+ *   - Zone F (x: 40..600,  y: 280..680): Disocclusion & History Resurrection test (high-contrast static striped wall
+ *       visible f=0..15, covered by foreground pillar f=16..27, newly uncovered at f=28..35 -> frame 0 Resurrection net win & frame +3 residual <= 1.0%)
+ *   - Zone G (x: 660..1220,y: 280..680): Optical refraction/reflection virtual MV parallax panel (surface depth=0.25, surface MV=0,
+ *       virtual reflected/refracted pattern pans at 3.5 px/f with reflection_virtual_motion = v_virt -> >= 70% error reduction vs surface MV)
+ */
+const M6_L1_SCENE_WGSL = /* wgsl */ `
+${LINEAR_REC709_TO_REC2020_WGSL}
+${LINEAR_REC2020_TO_REC709_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
+
+struct M6L1Fixture {
+  render_size: vec2u,
+  output_size: vec2u,
+  frame: u32,
+  flags: u32, // bit0: enable optical virtual MV, bit1: decode rec2020
+  jitter: vec2f,
+  previous_jitter: vec2f,
+  pad: vec2f,
+}
+@group(0) @binding(0) var<uniform> fcfg: M6L1Fixture;
+
+fn m6_hash13(p3: vec3u) -> f32 {
+  var q = p3 * vec3u(1597334677u, 3812015801u, 2798796415u);
+  let n = (q.x ^ q.y ^ q.z) * 1597334677u;
+  return f32(n & 0x00ffffffu) / f32(0x01000000u);
+}
+
+fn m6_edge_shift_a(f: u32) -> f32 {
+  return select(0.0, f32(f - 32u) * 0.25, f >= 32u);
+}
+fn m6_edge_shift_bc(f: u32) -> f32 {
+  return select(0.0, f32(f - 32u) * 0.75, f >= 32u);
+}
+fn m6_pillar_x(f: u32) -> f32 {
+  // Frames 0..15: pillar parked at x=60..140 (uncovered wall at x=220..340 is visible for 16 frames -> Resurrection snapshots it!)
+  // Frames 16..27: pillar sweeps right to cover x=220..300 (12 frames)
+  // Frames 28..47: pillar moves right at 14 px/f uncovering x=220..300 at frame 28..31!
+  if (f < 16u) {
+    return 60.0;
+  }
+  if (f < 28u) {
+    return 220.0;
+  }
+  return 220.0 + f32(f - 27u) * 18.0;
+}
+fn m6_parallax_shift(f: u32) -> f32 {
+  return f32(f) * 3.5;
+}
+fn m6_cov(p: vec2f, lo: vec2f, hi: vec2f, integral: bool) -> f32 {
+  if (!integral) {
+    return select(0.0, 1.0, all(p >= lo) && all(p < hi));
+  }
+  let ov = max(vec2f(0.0), min(p + 0.5, hi) - max(p - 0.5, lo));
+  return ov.x * ov.y;
+}
+fn m6_slanted_box(p: vec2f, cx: f32, cy: f32, slope: f32, integral: bool) -> f32 {
+  if (!integral) {
+    let ex = cx + (p.y - cy) * slope;
+    return select(0.15, 1.35, p.x >= ex);
+  }
+  var acc = 0.0;
+  for (var sy = 0u; sy < 8u; sy++) {
+    let py = p.y - 0.5 + (f32(sy) + 0.5) * 0.125;
+    let ex = cx + (py - cy) * slope;
+    for (var sx = 0u; sx < 8u; sx++) {
+      let px = p.x - 0.5 + (f32(sx) + 0.5) * 0.125;
+      acc += select(0.15, 1.35, px >= ex);
+    }
+  }
+  return acc * (1.0 / 64.0);
+}
+
+fn m6_scene(p: vec2f, f: u32, integral: bool) -> vec3f {
+  var c = vec3f(0.24, 0.25, 0.27);
+  if (p.y < 240.0) {
+    if (p.x < 220.0) {
+      c = vec3f(m6_slanted_box(p, 100.0 + m6_edge_shift_a(f), 120.0, 0.08748866, integral)); // 5 deg
+    } else if (p.x < 440.0) {
+      c = vec3f(m6_slanted_box(p, 315.0 + m6_edge_shift_bc(f), 120.0, 0.26794919, integral)); // 15 deg
+    } else if (p.x < 660.0) {
+      c = vec3f(m6_slanted_box(p, 535.0 + m6_edge_shift_bc(f), 120.0, 0.57735027, integral)); // 30 deg
+    } else if (p.x < 860.0) {
+      // Flat noisy plateau (deterministic per-pixel spatial+temporal noise sigma ~ 0.04)
+      let base = 0.50;
+      if (integral) {
+        c = vec3f(base);
+      } else {
+        let q = vec2u(floor(p));
+        let u1 = m6_hash13(vec3u(q.x, q.y, f * 2u + 1u));
+        let u2 = m6_hash13(vec3u(q.x + 17u, q.y + 31u, f * 2u + 2u));
+        let n_tri = (u1 + u2 - 1.0) * 0.098; // zero-mean triangular noise, std = 0.04
+        c = vec3f(max(0.05, base + n_tri));
+      }
+    } else {
+      // HDR energy conservation plateaus (0.05 / 16.0 / 512.0)
+      let v = select(select(0.05, 16.0, p.x >= 1000.0), 512.0, p.x >= 1140.0);
+      c = vec3f(v);
+    }
+  } else if (p.y >= 280.0 && p.y < 680.0) {
+    if (p.x >= 40.0 && p.x < 600.0) {
+      // Zone F: High-contrast architectural stripes behind moving foreground pillar
+      let cell = floor((p.x - 40.0) / 16.0);
+      let bx = 40.0 + cell * 16.0;
+      let bar = m6_cov(p, vec2f(bx, 280.0), vec2f(bx + 8.0, 680.0), integral);
+      c = mix(vec3f(0.14, 0.16, 0.20), vec3f(1.55, 1.48, 1.35), bar);
+      let px0 = m6_pillar_x(f);
+      let pil = m6_cov(p, vec2f(px0, 300.0), vec2f(px0 + 80.0, 660.0), integral);
+      c = mix(c, vec3f(2.2, 0.30, 0.12), pil);
+    } else if (p.x >= 660.0 && p.x < 1220.0) {
+      // Zone G: Optical refraction/reflection virtual MV parallax panel
+      let sx = p.x - m6_parallax_shift(f);
+      let mean_s = select(1.0, sin(0.35) / 0.35, integral);
+      let pat = 0.65 + 0.50 * sin(0.70 * sx) * mean_s;
+      let stripe_cell = floor(sx / 20.0);
+      let stripe_edge = m6_cov(vec2f(sx, p.y), vec2f(stripe_cell * 20.0, 280.0), vec2f(stripe_cell * 20.0 + 9.0, 680.0), integral);
+      c = mix(vec3f(pat * 0.45, pat * 0.65, pat), vec3f(1.8, 1.3, 0.4), stripe_edge * 0.65);
+    }
+  }
+  return c;
+}
+
+fn m6_depth(p: vec2f, f: u32) -> f32 {
+  if (p.y >= 300.0 && p.y < 660.0) {
+    let px0 = m6_pillar_x(f);
+    if (p.x >= px0 && p.x < px0 + 80.0) {
+      return 0.125;
+    }
+  }
+  if (p.y >= 280.0 && p.y < 680.0 && p.x >= 660.0 && p.x < 1220.0) {
+    return 0.25;
+  }
+  return 0.5;
+}
+
+fn m6_surface_motion_uv(p: vec2f) -> vec2f {
+  var m_out = vec2f(0.0);
+  let f = fcfg.frame;
+  let pf = max(f, 1u) - 1u;
+  if (p.y < 240.0) {
+    if (p.x < 220.0) {
+      m_out.x = m6_edge_shift_a(f) - m6_edge_shift_a(pf);
+    } else if (p.x < 660.0) {
+      m_out.x = m6_edge_shift_bc(f) - m6_edge_shift_bc(pf);
+    }
+  } else if (p.y >= 300.0 && p.y < 660.0) {
+    let px0 = m6_pillar_x(f);
+    if (p.x >= px0 && p.x < px0 + 80.0) {
+      m_out.x = px0 - m6_pillar_x(pf);
+    }
+  }
+  return m_out / vec2f(fcfg.output_size) + (fcfg.jitter - fcfg.previous_jitter) / vec2f(fcfg.render_size);
+}
+
+fn m6_virtual_motion(p: vec2f) -> vec4f {
+  if (p.y >= 280.0 && p.y < 680.0 && p.x >= 660.0 && p.x < 1220.0) {
+    let f = fcfg.frame;
+    let pf = max(f, 1u) - 1u;
+    let v_uv =
+      vec2f((m6_parallax_shift(f) - m6_parallax_shift(pf)) / f32(fcfg.output_size.x), 0.0) +
+      (fcfg.jitter - fcfg.previous_jitter) / vec2f(fcfg.render_size);
+    return vec4f(v_uv, 1.0, 0.0);
+  }
+  return vec4f(0.0);
+}
+`;
+
+const M6_L1_WRITER_WGSL = /* wgsl */ `
+${M6_L1_SCENE_WGSL}
+@group(0) @binding(1) var out_color2020: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var out_seed: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(3) var out_response: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var out_identity: texture_storage_2d<r32uint, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= fcfg.render_size)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let scale = vec2f(fcfg.output_size) / vec2f(fcfg.render_size);
+  let p = (vec2f(id.xy) + vec2f(0.5) - fcfg.jitter) * scale;
+  let c709 = m6_scene(p, fcfg.frame, false);
+  let c2020 = eengine_linear_rec709_to_rec2020_fp16_safe(c709);
+  let d = m6_depth(p, fcfg.frame);
+  let mv = m6_surface_motion_uv(p);
+  textureStore(out_color2020, pixel, vec4f(c2020, 1.0));
+  textureStore(out_seed, pixel, vec4u(pack_temporal_seed(mv, d), 0u, 0u));
+  textureStore(out_response, pixel, vec4f(0.0, 1.0, 0.0, 0.0));
+  let owner = select(1u, 2u, d < 0.2);
+  textureStore(out_identity, pixel, vec4u(owner, 0u, 0u, 0u));
+}
+`;
+
+const M6_L1_AUX_WRITER_WGSL = /* wgsl */ `
+${M6_L1_SCENE_WGSL}
+@group(0) @binding(1) var out_depth_f: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var out_vmotion: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= fcfg.render_size)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let scale = vec2f(fcfg.output_size) / vec2f(fcfg.render_size);
+  let p = (vec2f(id.xy) + vec2f(0.5) - fcfg.jitter) * scale;
+  textureStore(out_depth_f, pixel, vec4f(m6_depth(p, fcfg.frame), 0.0, 0.0, 0.0));
+  let vm = select(vec4f(0.0), m6_virtual_motion(p), (fcfg.flags & 1u) != 0u);
+  textureStore(out_vmotion, pixel, vm);
+}
+`;
+
+const M6_L1_PATCH_READ_WGSL = /* wgsl */ `
+${LINEAR_REC2020_TO_REC709_WGSL}
+struct PatchCfg { origin: vec2i, size: vec2u, decode2020: u32, pad0: u32, pad1: u32, pad2: u32 }
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> pcfg: PatchCfg;
+@group(0) @binding(2) var<storage, read_write> out_luma: array<f32>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= pcfg.size)) { return; }
+  let dims = vec2i(textureDimensions(src));
+  let px = clamp(pcfg.origin + vec2i(id.xy), vec2i(0), dims - vec2i(1));
+  let raw = textureLoad(src, px, 0).rgb;
+  let rgb = max(vec3f(0.0), select(raw, eengine_linear_rec2020_to_rec709(raw), pcfg.decode2020 != 0u));
+  out_luma[id.y * pcfg.size.x + id.x] = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+}
+`;
+
+const M6_L1_REDUCE_WGSL = /* wgsl */ `
+${M6_L1_SCENE_WGSL}
+struct ReduceOut {
+  hdr_gold: f32,
+  hdr_act: f32,
+  disocc_err_sq: f32,
+  disocc_gold_sq: f32,
+  parallax_err_sq: f32,
+  parallax_gold_sq: f32,
+  pad0: f32,
+  pad1: f32,
+}
+@group(0) @binding(1) var out_tex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> reduce_buf: array<ReduceOut>;
+var<workgroup> w0: array<vec4f, 256>;
+var<workgroup> w1: array<vec4f, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
+  let out_w = fcfg.output_size.x;
+  let out_h = fcfg.output_size.y;
+  let coord = vec2u(id.x % out_w, id.x / out_w);
+  let valid = coord.y < out_h;
+  let p = vec2f(coord) + 0.5;
+  let safe_c = vec2i(min(coord, fcfg.output_size - vec2u(1u)));
+  let raw = textureLoad(out_tex, safe_c, 0).rgb;
+  let actual = select(raw, eengine_linear_rec2020_to_rec709(raw), (fcfg.flags & 2u) != 0u);
+  let gold = m6_scene(p, fcfg.frame, true);
+  let d = actual - gold;
+
+  let in_hdr = valid && p.y >= 16.0 && p.y < 224.0 && p.x >= 876.0 && p.x < 1264.0;
+  // Disocclusion wake ROI: exact static wall strip x=222..236, y=312..648 uncovered ON frame 28 (measured at f=28 (+0) and f=31 (+3))!
+  let in_disocc = valid && p.x >= 222.0 && p.x < 236.0 && p.y >= 312.0 && p.y < 648.0;
+  let in_parallax = valid && p.x >= 680.0 && p.x < 1200.0 && p.y >= 300.0 && p.y < 660.0;
+
+  w0[lane] = vec4f(
+    select(0.0, dot(gold, vec3f(1.0)), in_hdr),
+    select(0.0, dot(actual, vec3f(1.0)), in_hdr),
+    select(0.0, dot(d, d), in_disocc),
+    select(0.0, dot(gold, gold), in_disocc)
+  );
+  w1[lane] = vec4f(
+    select(0.0, dot(d, d), in_parallax),
+    select(0.0, dot(gold, gold), in_parallax),
+    0.0,
+    0.0
+  );
+  workgroupBarrier();
+  for (var stride = 128u; stride > 0u; stride /= 2u) {
+    if (lane < stride) {
+      w0[lane] += w0[lane + stride];
+      w1[lane] += w1[lane + stride];
+    }
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    reduce_buf[group.x] = ReduceOut(w0[0].x, w0[0].y, w0[0].z, w0[0].w, w1[0].x, w1[0].y, 0.0, 0.0);
+  }
+}
+`;
+
+/**
+ * Fast L1 (`T0`, ~10-15 s) M6 Analytic Signal Field Oracle covering ALL M6 §4.2 L1 hard standards:
+ *   - 1.0x / 0.67x / 0.58x / 0.50x
+ *   - Production RCAS chained directly onto NativeTaaRuntime output (V1)
+ *   - 5/15/30 deg static (>=0.85x) & moving (>=0.80x) MTF50 x ringingRatio <= 0.03 x NoiseGain <= 1.05x
+ *   - 0.25 px/f slow slanted edge EdgeWobbleRMS <= 0.012
+ *   - Disocclusion frame +3 residual <= 1.0% + History Resurrection frame-0 net win
+ *   - Optical refraction/reflection virtual MV parallax error reduction >= 70%
+ *   - Strict absolute HDR signed energy bias <= +-0.5%
+ */
+export async function runM6TemporalL1SignalFieldGpuOracle(device, options = {}) {
+  const strict = options.strict !== false;
+  const scales = options.scales ?? [1.0, 0.67, 0.58, 0.5];
+  const outputWidth = 1280;
+  const outputHeight = 720;
+  const totalFrames = 60; // f=0..15 static/pre-cover, f=16..27 pillar covers wall, f=28..31 disocc wake 0..3, f=32..43 moving warmup, f=44..59 steady 0.25 px/f wobble!
+  const patchW = 128;
+  const patchH = 192;
+
+  const owned = [];
+  const createTex = (w, h, format, usage = 0) => {
+    const t = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.TEXTURE_BINDING | usage });
+    owned.push(t);
+    return t;
+  };
+  const createBuf = (size, usage) => {
+    const b = device.createBuffer({ size, usage });
+    owned.push(b);
+    return b;
+  };
+  const createPipe = (code) =>
+    device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
+    });
+  const bindE = (b, r) => ({ binding: b, resource: r.createView ? r.createView() : { buffer: r } });
+
+  const [writerPipe, auxPipe, rcasPipe, patchPipe, reducePipe, depthPipe] = await Promise.all([
+    createPipe(M6_L1_WRITER_WGSL),
+    createPipe(M6_L1_AUX_WRITER_WGSL),
+    createPipe(PRODUCTION_RCAS_L1_WGSL),
+    createPipe(M6_L1_PATCH_READ_WGSL),
+    createPipe(M6_L1_REDUCE_WGSL),
+    device.createRenderPipelineAsync({
+      layout: "auto",
+      vertex: {
+        module: device.createShaderModule({
+          code: `@vertex fn main(@builtin(vertex_index) i:u32)->@builtin(position) vec4f { let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3)); return vec4f(p[i],0,1); }`,
+        }),
+        entryPoint: "main",
+      },
+      fragment: {
+        module: device.createShaderModule({
+          code: `@group(0) @binding(0) var df:texture_2d<f32>; @fragment fn main(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 { let z=textureLoad(df,vec2i(p.xy),0).x; return ((1000.0/999.9)*0.1)/z - 0.1/999.9; }`,
+        }),
+        entryPoint: "main",
+        targets: [],
+      },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
+    }),
+  ]);
+
+  const fcfgBuf = createBuf(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const rcasBuf = createBuf(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const pcfgBuf = createBuf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const expBuf = createBuf(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const priorExpBuf = createBuf(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  device.queue.writeBuffer(expBuf, 0, new Float32Array([1, 0, 0, 0]));
+  device.queue.writeBuffer(priorExpBuf, 0, new Float32Array([1, 0, 0, 0]));
+  const seedViewBuf = createBuf(384, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const revsBuf = createBuf(128, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const srcInstBuf = createBuf(256, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const groups = Math.ceil((outputWidth * outputHeight) / 256);
+  const reduceBytes = groups * 32;
+  const reduceBuf = createBuf(reduceBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+  const reduceRead = createBuf(reduceBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+  const patchBytes = Math.max(patchW * patchH, 160 * 192) * 4;
+  const patchBuf = createBuf(patchBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+  const patchRead = createBuf(patchBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+  const rcasOutTex = createTex(outputWidth, outputHeight, "rgba16float", GPUTextureUsage.STORAGE_BINDING);
+  const unitConvTex = createTex(outputWidth, outputHeight, "rg8unorm", GPUTextureUsage.STORAGE_BINDING);
+
+  const p22 = 0.1 / 999.9;
+  const p32 = (1000.0 * 0.1) / 999.9;
+  const revZProj = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, p22, -1, 0, 0, p32, 0];
+  const revZInvProj = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1 / p32, 0, 0, -1, p22 / p32];
+
+  async function readPatch(tex, ox, oy, w = patchW, h = patchH, decode2020 = 1) {
+    const ab = new ArrayBuffer(32);
+    new Int32Array(ab, 0, 2).set([ox, oy]);
+    new Uint32Array(ab, 8, 6).set([w, h, decode2020, 0, 0, 0]);
+    device.queue.writeBuffer(pcfgBuf, 0, ab);
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(patchPipe);
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: patchPipe.getBindGroupLayout(0),
+        entries: [bindE(0, tex), bindE(1, pcfgBuf), bindE(2, patchBuf)],
+      })
+    );
+    pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+    pass.end();
+    const bytes = w * h * 4;
+    enc.copyBufferToBuffer(patchBuf, 0, patchRead, 0, bytes);
+    device.queue.submit([enc.finish()]);
+    await patchRead.mapAsync(GPUMapMode.READ, 0, bytes);
+    const out = new Float32Array(patchRead.getMappedRange(0, bytes).slice(0));
+    patchRead.unmap();
+    return out;
+  }
+
+  async function runScaleVariant(scale, { useVirtualMotion = true, useResurrection = true, rcasStrength = null } = {}) {
+    const rw = Math.max(16, Math.round(outputWidth * scale));
+    const rh = Math.max(16, Math.round(outputHeight * scale));
+    const localOwned = [];
+    const mkTex = (w, h, fmt, u = 0) => {
+      const t = device.createTexture({ size: [w, h], format: fmt, usage: GPUTextureUsage.TEXTURE_BINDING | u });
+      localOwned.push(t);
+      return t;
+    };
+    const color2020 = mkTex(rw, rh, "rgba16float", GPUTextureUsage.STORAGE_BINDING);
+    const seedPacked = mkTex(rw, rh, NATIVE_TEMPORAL_SEED_FORMAT, GPUTextureUsage.STORAGE_BINDING);
+    const response = mkTex(rw, rh, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
+    const depthF = mkTex(rw, rh, "r32float", GPUTextureUsage.STORAGE_BINDING);
+    const vmotion = mkTex(rw, rh, "rgba16float", GPUTextureUsage.STORAGE_BINDING);
+    const idU1 = [
+      mkTex(rw, rh, NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
+      mkTex(rw, rh, NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
+    ];
+    const depth = [
+      mkTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+      mkTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+    ];
+
+    const runtime = new NativeTaaRuntime(device);
+    if (!useResurrection) {
+      armCaptureOverrides(["revert.m6-resurrection-history"]);
+    } else {
+      clearCaptureOverrides();
+    }
+    const isUpscale = rw !== outputWidth || rh !== outputHeight;
+    await runtime.preparePipelines(isUpscale);
+    const phaseCount = fsr3JitterPhaseCount(rw, outputWidth);
+    const effectiveRcas = rcasStrength !== null ? rcasStrength : isUpscale ? 0.55 : 0.0;
+    const hasNativeDualGate = typeof runtime.hasDualGatedRcas === "function" ? runtime.hasDualGatedRcas() : false;
+
+    let prevJitter = [0, 0];
+    const wobblePatches = [];
+    let staticEdges = null;
+    let movingEdges = null;
+    let noisePatchPost = null;
+    let noisePatchBase = null;
+    let hdrSignedBiasSum = 0;
+    let hdrSamples = 0;
+    let disoccFrame0Err = 0;
+    let disoccFrame3Err = 0;
+    let parallaxErrSum = 0;
+    let parallaxSamples = 0;
+
+    try {
+      for (let f = 0; f < totalFrames; f++) {
+        const jIdx = (f % phaseCount) + 1;
+        const jitter = [radicalInverse(2, jIdx) - 0.5, radicalInverse(3, jIdx) - 0.5];
+        const currSlot = f % 2;
+        const prevSlot = 1 - currSlot;
+        const ab = new ArrayBuffer(48);
+        new Uint32Array(ab, 0, 6).set([rw, rh, outputWidth, outputHeight, f, (useVirtualMotion ? 1 : 0) | 2]);
+        new Float32Array(ab, 24, 6).set([jitter[0], jitter[1], prevJitter[0], prevJitter[1], 0, 0]);
+        device.queue.writeBuffer(fcfgBuf, 0, ab);
+
+        const revs = new Uint32Array(32);
+        revs.set([1, 1, 1, 5, 1, 1, 1, 5], currSlot * 16);
+        revs.set([1, 1, 1, 5, 1, 1, 1, 5], prevSlot * 16);
+        device.queue.writeBuffer(revsBuf, 0, revs);
+        device.queue.writeBuffer(
+          seedViewBuf,
+          0,
+          packNativeTemporalSeedView(rw, rh, f > 0, [revZInvProj, IDENTITY_MAT4, IDENTITY_MAT4, revZProj], {
+            hasDynamicVelocity: true,
+            currRevBase: currSlot * 4,
+            prevRevBase: prevSlot * 4,
+            revCapacity: 4,
+          })
+        );
+
+        const inEnc = device.createCommandEncoder();
+        const wp = inEnc.beginComputePass();
+        wp.setPipeline(writerPipe);
+        wp.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: writerPipe.getBindGroupLayout(0),
+            entries: [
+              bindE(0, fcfgBuf),
+              bindE(1, color2020),
+              bindE(2, seedPacked),
+              bindE(3, response),
+              bindE(4, idU1[currSlot]),
+            ],
+          })
+        );
+        wp.dispatchWorkgroups(Math.ceil(rw / 8), Math.ceil(rh / 8));
+        wp.end();
+
+        const ap = inEnc.beginComputePass();
+        ap.setPipeline(auxPipe);
+        ap.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: auxPipe.getBindGroupLayout(0),
+            entries: [bindE(0, fcfgBuf), bindE(1, depthF), bindE(2, vmotion)],
+          })
+        );
+        ap.dispatchWorkgroups(Math.ceil(rw / 8), Math.ceil(rh / 8));
+        ap.end();
+
+        const dp = inEnc.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: depth[currSlot].createView(),
+            depthClearValue: 0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+        dp.setPipeline(depthPipe);
+        dp.setBindGroup(
+          0,
+          device.createBindGroup({ layout: depthPipe.getBindGroupLayout(0), entries: [bindE(0, depthF)] })
+        );
+        dp.draw(3);
+        dp.end();
+        device.queue.submit([inEnc.finish()]);
+      // Drain input-generation queue before timing either upscaler so Pass 0 timestamps
+      // never absorb writerPipe/depthPipe/adapter queue backlog, and alternate native/fsr3 ABBA order.
+      await device.queue.onSubmittedWorkDone();
+
+        runtime.prepareFrame(
+          { writeBuffer: (...a) => device.queue.writeBuffer(...a) },
+          {
+            width: rw,
+            height: rh,
+            outputWidth,
+            outputHeight,
+            jitter,
+            reset: f === 0,
+            inlineClassify: true,
+            hasPreviousDepth: f > 0,
+            hasReflectionVirtualMotion: useVirtualMotion,
+          }
+        );
+        const graph = new FrameGraph(`m6-l1/${scale}/${f}`);
+        const imp = (name, res) => graph.import_resource(name, { kind: "imported" }, res);
+        const rawOutId = runtime.addToGraph(
+          graph,
+          {
+            color: imp("color", color2020),
+            depth: imp("depth", depth[currSlot]),
+            previousDepth: f > 0 ? imp("prevDepth", depth[prevSlot]) : null,
+            seed: imp("seed", seedPacked),
+            response: imp("response", response),
+            identity: imp("id", idU1[currSlot]),
+            previousIdentity: imp("prevId", idU1[prevSlot]),
+            seedView: imp("seedView", seedViewBuf),
+            instanceRevs: imp("revs", revsBuf),
+            sourceInstances: imp("srcInst", srcInstBuf),
+            reflectionState: useVirtualMotion
+              ? imp("vmotion", { lastProducts: { virtualMotion: vmotion } })
+              : undefined,
+            reactiveMask: null,
+            transparencyMask: null,
+            preExposure: imp("exp", expBuf),
+            priorExposure: imp("priorExp", priorExpBuf),
+            width: rw,
+            height: rh,
+            outputWidth,
+            outputHeight,
+            inlineClassify: true,
+          },
+          (_n, resolve) => resolve(runtime)
+        );
+        const rcasAb = new ArrayBuffer(16);
+        new Uint32Array(rcasAb, 0, 2).set([outputWidth, outputHeight]);
+        new Float32Array(rcasAb, 8, 1).set([effectiveRcas]);
+        new Uint32Array(rcasAb, 12, 1).set([hasNativeDualGate ? 1 : 0]);
+        device.queue.writeBuffer(rcasBuf, 0, rcasAb);
+
+        let rawOutTex = null;
+        const obs = graph.add("m6-l1-rcas-reduce", {}, (_d, resources, context) => {
+          const enc = context.encoder.gpu_encoder;
+          const outTex = resources.get(rawOutId);
+          rawOutTex = outTex;
+          const convTex = runtime.lastConvergenceTexture ?? unitConvTex;
+          const rp = enc.beginComputePass();
+          rp.setPipeline(rcasPipe);
+          rp.setBindGroup(
+            0,
+            device.createBindGroup({
+              layout: rcasPipe.getBindGroupLayout(0),
+              entries: [bindE(0, outTex), bindE(1, convTex), bindE(2, rcasBuf), bindE(3, rcasOutTex)],
+            })
+          );
+          rp.dispatchWorkgroups(Math.ceil(outputWidth / 8), Math.ceil(outputHeight / 8));
+          rp.end();
+
+          const red = enc.beginComputePass({ label: "tsr2-eval" });
+          red.setPipeline(reducePipe);
+          red.setBindGroup(
+            0,
+            device.createBindGroup({
+              layout: reducePipe.getBindGroupLayout(0),
+              entries: [bindE(0, fcfgBuf), bindE(1, rcasOutTex), bindE(2, reduceBuf)],
+            })
+          );
+          red.dispatchWorkgroups(groups);
+          red.end();
+          enc.copyBufferToBuffer(reduceBuf, 0, reduceRead, 0, reduceBytes);
+        });
+        obs.read(rawOutId);
+        obs.make_side_effect();
+
+        const compiled = graph.compile();
+        const enc = device.createCommandEncoder();
+        const transients = [];
+        let finish;
+        const completion = new Promise((r) => {
+          finish = r;
+        });
+        compiled.execute(
+          new FrameGraphContext({
+            device,
+            encoder: {
+              device,
+              gpu_encoder: enc,
+              beginComputePass: (d) => enc.beginComputePass(d),
+              copyBufferToBuffer: (...a) => enc.copyBufferToBuffer(...a),
+              copyTextureToTexture: (...a) => enc.copyTextureToTexture(...a),
+              allocateTransientBufferAndLoad(data, usage) {
+                const b = device.createBuffer({ size: data.byteLength, usage, mappedAtCreation: true });
+                new Uint8Array(b.getMappedRange()).set(new Uint8Array(data));
+                b.unmap();
+                transients.push(b);
+                return b;
+              },
+            },
+            completion,
+          })
+        );
+        device.queue.submit([enc.finish()]);
+        const done = device.queue.onSubmittedWorkDone();
+        runtime.commit(done);
+        await done;
+        finish();
+        compiled.destroy();
+        transients.forEach((b) => b.destroy());
+
+        await reduceRead.mapAsync(GPUMapMode.READ);
+        const vals = new Float32Array(reduceRead.getMappedRange().slice(0));
+        reduceRead.unmap();
+        let hdrG = 0, hdrA = 0, dErr = 0, dG = 0, pErr = 0, pG = 0;
+        for (let g = 0; g < groups; g++) {
+          const o = g * 8;
+          hdrG += vals[o];
+          hdrA += vals[o + 1];
+          dErr += vals[o + 2];
+          dG += vals[o + 3];
+          pErr += vals[o + 4];
+          pG += vals[o + 5];
+        }
+        if (f >= 16) {
+          hdrSignedBiasSum += (hdrA - hdrG) / Math.max(hdrG, 1e-12);
+          hdrSamples++;
+        }
+        if (f === 28) {
+          disoccFrame0Err = Math.sqrt(dErr / Math.max(dG, 1e-12));
+        }
+        if (f === 31) {
+          disoccFrame3Err = Math.sqrt(dErr / Math.max(dG, 1e-12));
+        }
+        if (f >= 24 && f < 40) {
+          parallaxErrSum += Math.sqrt(pErr / Math.max(pG, 1e-12));
+          parallaxSamples++;
+        }
+
+        if (f === 24) {
+          // Static 5/15/30 deg slanted edges + flat noisy patch (post-RCAS vs unsharpened baseline)
+          const p5 = await readPatch(rcasOutTex, 100 - (patchW >> 1), 120 - (patchH >> 1));
+          const p15 = await readPatch(rcasOutTex, 315 - (patchW >> 1), 120 - (patchH >> 1));
+          const p30 = await readPatch(rcasOutTex, 535 - (patchW >> 1), 120 - (patchH >> 1));
+          staticEdges = {
+            deg5: measureSlantedEdgeIso12233(p5, patchW, patchH),
+            deg15: measureSlantedEdgeIso12233(p15, patchW, patchH),
+            deg30: measureSlantedEdgeIso12233(p30, patchW, patchH),
+          };
+          noisePatchPost = await readPatch(rcasOutTex, 680, 32, 160, 176);
+          noisePatchBase = await readPatch(rawOutTex, 680, 32, 160, 176);
+        }
+        if (f >= 44 && f < 60) {
+          // Collect 16 consecutive steady-state frames of 0.25 px/f moving 5-deg slanted edge (after 12f moving warmup)
+          wobblePatches.push(await readPatch(rcasOutTex, 40, 24, 144, 192));
+        }
+        if (f === 44) {
+          const shiftA = (f - 32) * 0.25;
+          const shiftBC = (f - 32) * 0.75;
+          const p5m = await readPatch(rcasOutTex, Math.round(100 + shiftA) - (patchW >> 1), 120 - (patchH >> 1));
+          const p15m = await readPatch(rcasOutTex, Math.round(315 + shiftBC) - (patchW >> 1), 120 - (patchH >> 1));
+          const p30m = await readPatch(rcasOutTex, Math.round(535 + shiftBC) - (patchW >> 1), 120 - (patchH >> 1));
+          movingEdges = {
+            deg5: measureSlantedEdgeIso12233(p5m, patchW, patchH),
+            deg15: measureSlantedEdgeIso12233(p15m, patchW, patchH),
+            deg30: measureSlantedEdgeIso12233(p30m, patchW, patchH),
+          };
+        }
+        prevJitter = jitter;
+      }
+    } finally {
+      clearCaptureOverrides();
+      runtime.destroy();
+      await device.queue.onSubmittedWorkDone();
+      localOwned.forEach((t) => t.destroy());
+    }
+
+    const noiseGain = measureFlatNoiseGain(noisePatchPost, noisePatchBase, 160, 176);
+    const edgeWobble = measureEdgeWobbleRms(wobblePatches, 144, 192, {
+      angleDeg: 5,
+      shiftPerFramePx: 0.25,
+      edgeX0: 100 - 40 + 12 * 0.25,
+      lowLevel: 0.15,
+      highLevel: 1.35,
+    });
+    return {
+      scale,
+      renderSize: [rw, rh],
+      outputSize: [outputWidth, outputHeight],
+      rcasStrength: effectiveRcas,
+      rcasDualGated: hasNativeDualGate,
+      signedEnergyBias: +(hdrSignedBiasSum / Math.max(1, hdrSamples)).toFixed(6),
+      staticEdges,
+      movingEdges,
+      noiseGain,
+      edgeWobble,
+      disoccFrame0Err: +disoccFrame0Err.toFixed(5),
+      disoccFrame3Err: +disoccFrame3Err.toFixed(5),
+      parallaxErr: +(parallaxErrSum / Math.max(1, parallaxSamples)).toFixed(5),
+    };
+  }
+
+  try {
+    const reports = {};
+    for (const s of scales) {
+      reports[String(s)] = await runScaleVariant(s, { useVirtualMotion: true, useResurrection: true });
+    }
+    // Paired ablations at 0.67x: Resurrection OFF (frame-0 net win) + Optical Virtual MV OFF (>= 70% error reduction) + Ungated RCAS Negative Control!
+    const refScale = scales.includes(0.67) ? 0.67 : scales[0];
+    const noRes = await runScaleVariant(refScale, { useVirtualMotion: true, useResurrection: false });
+    const noVmotion = await runScaleVariant(refScale, { useVirtualMotion: false, useResurrection: true });
+    const ref1x = reports["1"] ?? reports["1.0"] ?? Object.values(reports)[0];
+    const r067 = reports[String(refScale)];
+
+    const parallaxReduction =
+      noVmotion.parallaxErr > 1e-6 ? 1 - r067.parallaxErr / noVmotion.parallaxErr : 0;
+    const resurrectionFrame0NetWin = r067.disoccFrame0Err < noRes.disoccFrame0Err;
+
+    const failures = [];
+    for (const [sKey, rep] of Object.entries(reports)) {
+      if (Math.abs(rep.signedEnergyBias) > 0.005) {
+        failures.push(`scale-${sKey}/signedEnergyBias: ${rep.signedEnergyBias} exceeds +-0.005`);
+      }
+      if (!rep.noiseGain.noiseGainPass) {
+        failures.push(`scale-${sKey}/noiseGain: ${rep.noiseGain.noiseGain} > 1.05`);
+      }
+      if (!rep.edgeWobble.wobblePass) {
+        failures.push(`scale-${sKey}/edgeWobbleRms: ${rep.edgeWobble.edgeWobbleRms} > 0.012`);
+      }
+      if (rep.disoccFrame3Err > 0.01) {
+        failures.push(`scale-${sKey}/disoccFrame3Err: ${rep.disoccFrame3Err} > 0.01`);
+      }
+      for (const deg of ["deg5", "deg15", "deg30"]) {
+        const se = rep.staticEdges[deg];
+        const me = rep.movingEdges[deg];
+        if (!se.ringingPass) failures.push(`scale-${sKey}/static-${deg}/ringing: ${se.ringingRatio} > 0.03`);
+        if (!me.ringingPass) failures.push(`scale-${sKey}/moving-${deg}/ringing: ${me.ringingRatio} > 0.03`);
+        if (ref1x && rep !== ref1x) {
+          const sRet = se.mtf50CyclesPerPx / Math.max(ref1x.staticEdges[deg].mtf50CyclesPerPx, 1e-6);
+          const mRet = me.mtf50CyclesPerPx / Math.max(ref1x.movingEdges[deg].mtf50CyclesPerPx, 1e-6);
+          if (sRet < 0.85) failures.push(`scale-${sKey}/static-${deg}/mtf50Retention: ${sRet.toFixed(4)} < 0.85`);
+          if (mRet < 0.8) failures.push(`scale-${sKey}/moving-${deg}/mtf50Retention: ${mRet.toFixed(4)} < 0.80`);
+        }
+      }
+    }
+    if (!resurrectionFrame0NetWin) {
+      failures.push(
+        `resurrectionFrame0: no net win (on=${r067.disoccFrame0Err} vs off=${noRes.disoccFrame0Err})`
+      );
+    }
+    if (parallaxReduction < 0.7) {
+      failures.push(
+        `opticalParallax: errorReduction ${(parallaxReduction * 100).toFixed(2)}% < 70% (on=${r067.parallaxErr} vs off=${noVmotion.parallaxErr})`
+      );
+    }
+
+    const result = {
+      status: failures.length === 0 ? "passed" : strict ? "failed" : "audit-baseline",
+      strict,
+      scales,
+      reports,
+      ablations: {
+        refScale,
+        resurrectionFrame0On: r067.disoccFrame0Err,
+        resurrectionFrame0Off: noRes.disoccFrame0Err,
+        resurrectionFrame0NetWin,
+        parallaxErrOn: r067.parallaxErr,
+        parallaxErrOff: noVmotion.parallaxErr,
+        parallaxReduction: +parallaxReduction.toFixed(4),
+      },
+      failureCount: failures.length,
+      failures,
+    };
+    if (strict && failures.length > 0) {
+      const compact = Object.fromEntries(
+        Object.entries(reports).map(([k, r]) => [
+          k,
+          {
+            s5: r.staticEdges.deg5.mtf50CyclesPerPx,
+            m5: r.movingEdges.deg5.mtf50CyclesPerPx,
+            ring: Math.max(r.staticEdges.deg5.ringingRatio, r.staticEdges.deg15.ringingRatio, r.staticEdges.deg30.ringingRatio),
+            noise: r.noiseGain.noiseGain,
+            wobble: r.edgeWobble.edgeWobbleRms,
+            wTemp: r.edgeWobble.esfTemporalRms,
+            wSpread: r.edgeWobble.phaseSpreadRms,
+            wCent: r.edgeWobble.centroidWobblePx,
+            d0: r.disoccFrame0Err,
+            d3: r.disoccFrame3Err,
+            par: r.parallaxErr,
+          },
+        ])
+      );
+      assert.deepEqual(
+        failures,
+        [],
+        `M6 L1 signal-field failed (${failures.length}): ${JSON.stringify(failures)} | metrics=${JSON.stringify(compact)}`
+      );
+    }
+    return result;
+  } finally {
+    owned.forEach((r) => r.destroy());
+  }
+}
+
+export async function runM6TemporalL1AuditGpuOracle(device) {
+  return runM6TemporalL1SignalFieldGpuOracle(device, { strict: false });
+}
+
+/**
+ * V6 T-SR2 Same-Input NativeTSR v2 vs 14-Pass FSR3 Quality & GPU Timestamp Benchmark.
+ * Uses validation-only `Tsr2Fsr3ValidationAdapter` so BOTH chains consume identical Rec.2020 + SeedView inputs.
+ * Hard gate: NativeTSR v2 matches/beats FSR3 error AND executes in `< 0.5x` FSR3 GPU time.
+ */
+export async function runM6Tsr2Fsr3ParityGpuOracle(device, options = {}) {
+  const strict = options.strict !== false;
+  const outputWidth = 1920;
+  const outputHeight = 1080;
+  const scale = options.scale ?? 0.67;
+  const rw = Math.round(outputWidth * scale);
+  const rh = Math.round(outputHeight * scale);
+  const frames = options.frames ?? 40;
+  const warmup = 12;
+  const hasTimestamps = device.features.has("timestamp-query");
+
+  const owned = [];
+  const mkTex = (w, h, fmt, u = 0) => {
+    const t = device.createTexture({ size: [w, h], format: fmt, usage: GPUTextureUsage.TEXTURE_BINDING | u });
+    owned.push(t);
+    return t;
+  };
+  const mkBuf = (s, u) => {
+    const b = device.createBuffer({ size: s, usage: u });
+    owned.push(b);
+    return b;
+  };
+  const bindE = (b, r) => ({ binding: b, resource: r.createView ? r.createView() : { buffer: r } });
+  const createPipe = (code) =>
+    device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
+    });
+
+  const adapter = new Tsr2Fsr3ValidationAdapter(device);
+  const [writerPipe, auxPipe, reducePipe, depthPipe] = await Promise.all([
+    createPipe(M6_L1_WRITER_WGSL),
+    createPipe(M6_L1_AUX_WRITER_WGSL),
+    createPipe(M6_L1_REDUCE_WGSL),
+    device.createRenderPipelineAsync({
+      layout: "auto",
+      vertex: {
+        module: device.createShaderModule({
+          code: `@vertex fn main(@builtin(vertex_index) i:u32)->@builtin(position) vec4f { let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3)); return vec4f(p[i],0,1); }`,
+        }),
+        entryPoint: "main",
+      },
+      fragment: {
+        module: device.createShaderModule({
+          code: `@group(0) @binding(0) var df:texture_2d<f32>; @fragment fn main(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 { let z=textureLoad(df,vec2i(p.xy),0).x; return ((1000.0/999.9)*0.1)/z - 0.1/999.9; }`,
+        }),
+        entryPoint: "main",
+        targets: [],
+      },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
+    }),
+    adapter.prepare(),
+  ]);
+
+  const color2020 = mkTex(rw, rh, "rgba16float", GPUTextureUsage.STORAGE_BINDING);
+  const seedPacked = mkTex(rw, rh, NATIVE_TEMPORAL_SEED_FORMAT, GPUTextureUsage.STORAGE_BINDING);
+  const response = mkTex(rw, rh, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING);
+  const depthF = mkTex(rw, rh, "r32float", GPUTextureUsage.STORAGE_BINDING);
+  const vmotion = mkTex(rw, rh, "rgba16float", GPUTextureUsage.STORAGE_BINDING);
+  const idU1 = [
+    mkTex(rw, rh, NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
+    mkTex(rw, rh, NATIVE_TEMPORAL_IDENTITY_FORMAT, GPUTextureUsage.STORAGE_BINDING),
+  ];
+  const depth = [
+    mkTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+    mkTex(rw, rh, "depth32float", GPUTextureUsage.RENDER_ATTACHMENT),
+  ];
+  const fcfgBuf = mkBuf(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const expBuf = mkBuf(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const priorExpBuf = mkBuf(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  device.queue.writeBuffer(expBuf, 0, new Float32Array([1, 0, 0, 0]));
+  device.queue.writeBuffer(priorExpBuf, 0, new Float32Array([1, 0, 0, 0]));
+  const seedViewBuf = mkBuf(384, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const revsBuf = mkBuf(128, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const srcInstBuf = mkBuf(256, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const groups = Math.ceil((outputWidth * outputHeight) / 256);
+  const reduceBytes = groups * 32;
+  const reduceBuf = mkBuf(reduceBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+  const reduceRead = mkBuf(reduceBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+
+  const queryCount = 512;
+  const querySet = hasTimestamps ? device.createQuerySet({ type: "timestamp", count: queryCount }) : null;
+  const queryResolve = hasTimestamps ? mkBuf(queryCount * 8, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC) : null;
+  const queryRead = hasTimestamps ? mkBuf(queryCount * 8, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ) : null;
+
+  const nativeRt = new NativeTaaRuntime(device);
+  const fsr3Rt = new Fsr3UpscalerRuntime(device);
+  await Promise.all([nativeRt.preparePipelines(true), fsr3Rt.preparePipelines(rw, rh)]);
+
+  const p22 = 0.1 / 999.9;
+  const p32 = (1000.0 * 0.1) / 999.9;
+  const revZProj = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, p22, -1, 0, 0, p32, 0];
+  const revZInvProj = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1 / p32, 0, 0, -1, p22 / p32];
+  const phaseCount = fsr3JitterPhaseCount(rw, outputWidth);
+
+  const nativeMsList = [];
+  const fsr3MsList = [];
+  let nativeErrSum = 0;
+  let fsr3ErrSum = 0;
+  let nativeDSum = 0;
+  let nativePSum = 0;
+  let fsr3DSum = 0;
+  let fsr3PSum = 0;
+  let evalCount = 0;
+
+  try {
+    // Persistent FrameGraph transient pool (matches RendererCore steady-state pooling, eliminating
+    // Dawn D3D12 lazy UAV zero-clear + page-commit tax on fresh textures inside timed P0 compute passes!).
+    const makeTransientPool = () => {
+      const texPool = [];
+      const bufPool = [];
+      const ownedPool = [];
+      const texMatch = (c, d) =>
+        c.width === d.width &&
+        c.height === d.height &&
+        c.depthOrArrayLayers === d.depthOrArrayLayers &&
+        c.dimension === d.dimension &&
+        c.format === d.format &&
+        c.mipLevelCount === d.mipLevelCount &&
+        (c.usage & d.usage) === d.usage;
+      const graphics = {
+        device,
+        allocator_textures: {
+          get(d) {
+            const idx = texPool.findIndex((c) => texMatch(c, d));
+            if (idx >= 0) return texPool.splice(idx, 1)[0];
+            const tex = device.createTexture({
+              label: "tsr2-pooled-tex",
+              size: { width: d.width, height: d.height, depthOrArrayLayers: d.depthOrArrayLayers },
+              dimension: d.dimension,
+              format: d.format,
+              usage: d.usage,
+              mipLevelCount: d.mipLevelCount,
+            });
+            ownedPool.push(tex);
+            const defaultView = tex.createView();
+            return {
+              isGPUTextureContext: true,
+              gpu_texture: tex,
+              createView(desc) {
+                return desc === undefined ? defaultView : tex.createView(desc);
+              },
+              width: d.width,
+              height: d.height,
+              depthOrArrayLayers: d.depthOrArrayLayers,
+              dimension: d.dimension,
+              format: d.format,
+              usage: d.usage,
+              mipLevelCount: d.mipLevelCount,
+            };
+          },
+          release(t) {
+            texPool.push(t);
+          },
+          releaseSubmitted(t) {
+            texPool.push(t);
+          },
+        },
+        buffer_allocator_main: {
+          get(d, enc) {
+            const idx = bufPool.findIndex((c) => c.size === d.size && (c.usage & d.usage) === d.usage);
+            let buf;
+            if (idx >= 0) {
+              buf = bufPool.splice(idx, 1)[0];
+            } else {
+              buf = device.createBuffer({ label: "tsr2-pooled-buf", size: d.size, usage: d.usage });
+              ownedPool.push(buf);
+            }
+            if (d.ensure_cleared && d.ensure_cleared[1] > 0 && enc) {
+              enc.clearBuffer(buf, d.ensure_cleared[0], d.ensure_cleared[1]);
+            }
+            return buf;
+          },
+          release(b) {
+            bufPool.push(b);
+          },
+          releaseSubmitted(b) {
+            bufPool.push(b);
+          },
+        },
+      };
+      return { graphics, destroy: () => ownedPool.forEach((r) => r.destroy()) };
+    };
+    const evalPool = makeTransientPool();
+    owned.push({ destroy: () => evalPool.destroy() });
+
+    // Optional 16-pixel Zone G row probe captured on the final evaluation frame (`f = frames - 1`)
+    // for zero-guess physical diagnosis whenever Native vs FSR3 quality diverges.
+    const rowProbeBuf = mkBuf(16 * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const rowProbeRead = mkBuf(16 * 16, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+    const rowProbePipe = await createPipe(/* wgsl */ `
+      ${LINEAR_REC2020_TO_REC709_WGSL}
+      @group(0) @binding(0) var src: texture_2d<f32>;
+      @group(0) @binding(1) var<uniform> cfg: vec4u;
+      @group(0) @binding(2) var<storage, read_write> out_px: array<vec4f>;
+      @compute @workgroup_size(16)
+      fn main(@builtin(global_invocation_id) id: vec3u) {
+        if (id.x >= 16u) { return; }
+        let raw = textureLoad(src, vec2i(i32(cfg.x + id.x), i32(cfg.y)), 0).rgb;
+        let rgb = select(raw, eengine_linear_rec2020_to_rec709(raw), cfg.z != 0u);
+        out_px[id.x] = vec4f(rgb, 1.0);
+      }
+    `);
+    const rowCfgBuf = mkBuf(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    let zoneGNativeRow = null;
+    let zoneGFsr3Row = null;
+
+    let prevJitter = [0, 0];
+    let lastNativePassMs = null;
+    let lastFsr3PassMs = null;
+    for (let f = 0; f < frames; f++) {
+      const jIdx = (f % phaseCount) + 1;
+      const jitter = [radicalInverse(2, jIdx) - 0.5, radicalInverse(3, jIdx) - 0.5];
+      const currSlot = f % 2;
+      const prevSlot = 1 - currSlot;
+      const ab = new ArrayBuffer(48);
+      new Uint32Array(ab, 0, 6).set([rw, rh, outputWidth, outputHeight, f, 3]);
+      new Float32Array(ab, 24, 6).set([jitter[0], jitter[1], prevJitter[0], prevJitter[1], 0, 0]);
+      device.queue.writeBuffer(fcfgBuf, 0, ab);
+      const revs = new Uint32Array(32);
+      revs.set([1, 1, 1, 5, 1, 1, 1, 5], currSlot * 16);
+      revs.set([1, 1, 1, 5, 1, 1, 1, 5], prevSlot * 16);
+      device.queue.writeBuffer(revsBuf, 0, revs);
+      device.queue.writeBuffer(
+        seedViewBuf,
+        0,
+        packNativeTemporalSeedView(rw, rh, f > 0, [revZInvProj, IDENTITY_MAT4, IDENTITY_MAT4, revZProj], {
+          hasDynamicVelocity: true,
+          currRevBase: currSlot * 4,
+          prevRevBase: prevSlot * 4,
+          revCapacity: 4,
+        })
+      );
+
+      // Produce shared Rec.2020 + factorized SeedView inputs + adapt to FSR3
+      const inEnc = device.createCommandEncoder();
+      const wp = inEnc.beginComputePass();
+      wp.setPipeline(writerPipe);
+      wp.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: writerPipe.getBindGroupLayout(0),
+          entries: [bindE(0, fcfgBuf), bindE(1, color2020), bindE(2, seedPacked), bindE(3, response), bindE(4, idU1[currSlot])],
+        })
+      );
+      wp.dispatchWorkgroups(Math.ceil(rw / 8), Math.ceil(rh / 8));
+      wp.end();
+      const ap = inEnc.beginComputePass();
+      ap.setPipeline(auxPipe);
+      ap.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: auxPipe.getBindGroupLayout(0),
+          entries: [bindE(0, fcfgBuf), bindE(1, depthF), bindE(2, vmotion)],
+        })
+      );
+      ap.dispatchWorkgroups(Math.ceil(rw / 8), Math.ceil(rh / 8));
+      ap.end();
+      const dp = inEnc.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: depth[currSlot].createView(),
+          depthClearValue: 0,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+        },
+      });
+      dp.setPipeline(depthPipe);
+      dp.setBindGroup(0, device.createBindGroup({ layout: depthPipe.getBindGroupLayout(0), entries: [bindE(0, depthF)] }));
+      dp.draw(3);
+      dp.end();
+      const adapted = adapter.encode(inEnc, {
+        width: rw,
+        height: rh,
+        colorRec2020: color2020,
+        depth: depth[currSlot],
+        seedPacked,
+        response,
+        identity: idU1[currSlot],
+        previousIdentity: idU1[prevSlot],
+        virtualMotion: vmotion,
+        seedView: seedViewBuf,
+        instanceRevs: revsBuf,
+        sourceInstances: srcInstBuf,
+      });
+      device.queue.submit([inEnc.finish()]);
+      // Drain input-generation queue before timing either upscaler so Pass 0 timestamps
+      // never absorb writerPipe/depthPipe/adapter queue backlog, and alternate native/fsr3 ABBA order.
+      await device.queue.onSubmittedWorkDone();
+
+      const timeChain = async (kind) => {
+        const isNative = kind === "native";
+        const rt = isNative ? nativeRt : fsr3Rt;
+        if (isNative) {
+          rt.prepareFrame(
+            { writeBuffer: (...a) => device.queue.writeBuffer(...a) },
+            {
+              width: rw,
+              height: rh,
+              outputWidth,
+              outputHeight,
+              jitter,
+              reset: f === 0,
+              inlineClassify: true,
+              hasPreviousDepth: f > 0,
+              hasReflectionVirtualMotion: true,
+            }
+          );
+        } else {
+          rt.prepareFrame(
+            { writeBuffer: (...a) => device.queue.writeBuffer(...a) },
+            {
+              renderWidth: rw,
+              renderHeight: rh,
+              outputWidth,
+              outputHeight,
+              jitter,
+              cameraNear: 0.1,
+              cameraFar: 1000,
+              cameraFovY: Math.PI / 3,
+              cameraInfiniteFar: false,
+              frameTimeMs: 1000 / 60,
+              reset: f === 0,
+            }
+          );
+        }
+        const graph = new FrameGraph(`tsr2/${kind}/${f}`);
+        const imp = (n, r) => graph.import_resource(n, { kind: "imported" }, r);
+        const outId = isNative
+          ? rt.addToGraph(
+              graph,
+              {
+                color: imp("color", color2020),
+                depth: imp("depth", depth[currSlot]),
+                previousDepth: f > 0 ? imp("prevDepth", depth[prevSlot]) : null,
+                seed: imp("seed", seedPacked),
+                response: imp("response", response),
+                identity: imp("id", idU1[currSlot]),
+                previousIdentity: imp("prevId", idU1[prevSlot]),
+                seedView: imp("seedView", seedViewBuf),
+                instanceRevs: imp("revs", revsBuf),
+                sourceInstances: imp("srcInst", srcInstBuf),
+                reflectionState: imp("vmotion", { lastProducts: { virtualMotion: vmotion } }),
+                reactiveMask: null,
+                transparencyMask: null,
+                preExposure: imp("exp", expBuf),
+                priorExposure: imp("priorExp", priorExpBuf),
+                width: rw,
+                height: rh,
+                outputWidth,
+                outputHeight,
+                inlineClassify: true,
+              },
+              (_n, resolve) => resolve(rt)
+            )
+          : rt.addToGraph(
+              graph,
+              {
+                color: imp("color", adapted.colorRec709),
+                depth: imp("depth", depth[currSlot]),
+                motion: imp("motion", adapted.denseMotion),
+                reactiveMask: imp("reactive", adapted.classified),
+                validityMask: imp("validity", adapted.classified),
+                transparencyMask: null,
+                preExposure: imp("exp", expBuf),
+                priorExposure: imp("priorExp", priorExpBuf),
+                width: rw,
+                height: rh,
+                outputWidth,
+                outputHeight,
+              },
+              (_n, resolve) => resolve(rt)
+            );
+        const evalId = isNative ? outId : findGraphResourceId(graph, "FSR3/current color");
+        const obs = graph.add("tsr2-eval", {}, (_d, resources, context) => {
+          const enc = context.encoder.gpu_encoder;
+          const flagAb = new ArrayBuffer(48);
+          new Uint32Array(flagAb, 0, 6).set([rw, rh, outputWidth, outputHeight, f, 1 | (isNative ? 2 : 0)]);
+          new Float32Array(flagAb, 24, 6).set([jitter[0], jitter[1], prevJitter[0], prevJitter[1], 0, 0]);
+          device.queue.writeBuffer(fcfgBuf, 0, flagAb);
+          const red = enc.beginComputePass({ label: "tsr2-eval" });
+          red.setPipeline(reducePipe);
+          red.setBindGroup(
+            0,
+            device.createBindGroup({
+              layout: reducePipe.getBindGroupLayout(0),
+              entries: [bindE(0, fcfgBuf), bindE(1, resources.get(evalId)), bindE(2, reduceBuf)],
+            })
+          );
+          red.dispatchWorkgroups(groups);
+          red.end();
+          enc.copyBufferToBuffer(reduceBuf, 0, reduceRead, 0, reduceBytes);
+          if (f === frames - 1) {
+            device.queue.writeBuffer(rowCfgBuf, 0, new Uint32Array([700, 480, isNative ? 1 : 0, 0]));
+            const rp = enc.beginComputePass({ label: "tsr2-eval-row" });
+            rp.setPipeline(rowProbePipe);
+            rp.setBindGroup(
+              0,
+              device.createBindGroup({
+                layout: rowProbePipe.getBindGroupLayout(0),
+                entries: [bindE(0, resources.get(evalId)), bindE(1, rowCfgBuf), bindE(2, rowProbeBuf)],
+              })
+            );
+            rp.dispatchWorkgroups(1);
+            rp.end();
+            enc.copyBufferToBuffer(rowProbeBuf, 0, rowProbeRead, 0, 16 * 16);
+          }
+        });
+        obs.read(evalId);
+        obs.make_side_effect();
+
+        const compiled = graph.compile();
+        const enc = device.createCommandEncoder();
+        const transients = [];
+        let passCount = 0;
+        const passLabels = [];
+        const timedBeginComputePass = (desc = {}) => {
+          const label = String(desc?.label ?? "");
+          if (hasTimestamps && passCount < 30 && !label.includes("tsr2-eval")) {
+            const idx = passCount * 2;
+            passCount++;
+            passLabels.push(label || `pass-${passCount}`);
+            return enc.beginComputePass({
+              ...desc,
+              timestampWrites: { querySet, beginningOfPassWriteIndex: idx, endOfPassWriteIndex: idx + 1 },
+            });
+          }
+          return enc.beginComputePass(desc);
+        };
+        const timedEncoder = new Proxy(enc, {
+          get(target, prop) {
+            if (prop === "beginComputePass") return timedBeginComputePass;
+            const v = target[prop];
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+        let finish;
+        const completion = new Promise((r) => {
+          finish = r;
+        });
+        const evalRm = new FrameGraphResourceManager(device, completion, false);
+        evalRm.attachGraphics(evalPool.graphics, enc);
+        compiled.execute(
+          new FrameGraphContext({
+            device,
+            resource_manager: evalRm,
+            encoder: {
+              device,
+              gpu_encoder: timedEncoder,
+              beginComputePass: timedBeginComputePass,
+              copyBufferToBuffer: (...a) => enc.copyBufferToBuffer(...a),
+              copyTextureToTexture: (...a) => enc.copyTextureToTexture(...a),
+              allocateTransientBufferAndLoad(data, usage) {
+                const b = device.createBuffer({ size: data.byteLength, usage, mappedAtCreation: true });
+                new Uint8Array(b.getMappedRange()).set(new Uint8Array(data));
+                b.unmap();
+                transients.push(b);
+                return b;
+              },
+            },
+            completion,
+          })
+        );
+        if (hasTimestamps && passCount > 0) {
+          enc.resolveQuerySet(querySet, 0, passCount * 2, queryResolve, 0);
+          enc.copyBufferToBuffer(queryResolve, 0, queryRead, 0, passCount * 2 * 8);
+        }
+        device.queue.submit([enc.finish()]);
+        const done = device.queue.onSubmittedWorkDone();
+        rt.commit(done);
+        await done;
+        finish();
+        compiled.destroy();
+        transients.forEach((b) => b.destroy());
+
+        let gpuMs = null;
+        let passMs = null;
+        if (hasTimestamps && passCount > 0) {
+          await queryRead.mapAsync(GPUMapMode.READ, 0, passCount * 2 * 8);
+          const ts = new BigUint64Array(queryRead.getMappedRange(0, passCount * 2 * 8).slice(0));
+          queryRead.unmap();
+          let ns = 0n;
+          passMs = {};
+          for (let p = 0; p < passCount; p++) {
+            const d = ts[p * 2 + 1] > ts[p * 2] ? ts[p * 2 + 1] - ts[p * 2] : 0n;
+            ns += d;
+            passMs[passLabels[p]] = +(Number(d) / 1e6).toFixed(4);
+          }
+          gpuMs = Number(ns) / 1e6;
+        }
+        await reduceRead.mapAsync(GPUMapMode.READ);
+        const vals = new Float32Array(reduceRead.getMappedRange().slice(0));
+        reduceRead.unmap();
+        if (f === frames - 1) {
+          await rowProbeRead.mapAsync(GPUMapMode.READ);
+          const row = new Float32Array(rowProbeRead.getMappedRange().slice(0));
+          rowProbeRead.unmap();
+          const lumas = [];
+          for (let i = 0; i < 16; i++) {
+            lumas.push(+(0.2126 * row[i * 4] + 0.7152 * row[i * 4 + 1] + 0.0722 * row[i * 4 + 2]).toFixed(3));
+          }
+          if (isNative) zoneGNativeRow = lumas;
+          else zoneGFsr3Row = lumas;
+        }
+        let dErr = 0, dG = 0, pErr = 0, pG = 0;
+        for (let g = 0; g < groups; g++) {
+          const o = g * 8;
+          dErr += vals[o + 2];
+          dG += vals[o + 3];
+          pErr += vals[o + 4];
+          pG += vals[o + 5];
+        }
+        const err = Math.sqrt((dErr + pErr) / Math.max(dG + pG, 1e-12));
+        const dRms = Math.sqrt(dErr / Math.max(dG, 1e-12));
+        const pRms = Math.sqrt(pErr / Math.max(pG, 1e-12));
+        return { gpuMs, err, dRms, pRms, passCount, passMs };
+      };
+
+      let nRes;
+      let fRes;
+      if ((f & 1) === 0) {
+        nRes = await timeChain("native");
+        fRes = await timeChain("fsr3");
+      } else {
+        fRes = await timeChain("fsr3");
+        nRes = await timeChain("native");
+      }
+      if (f >= warmup) {
+        if (nRes.gpuMs !== null) nativeMsList.push(nRes.gpuMs);
+        if (fRes.gpuMs !== null) fsr3MsList.push(fRes.gpuMs);
+        lastNativePassMs = nRes.passMs;
+        lastFsr3PassMs = fRes.passMs;
+        nativeErrSum += nRes.err;
+        fsr3ErrSum += fRes.err;
+        nativeDSum += nRes.dRms;
+        nativePSum += nRes.pRms;
+        fsr3DSum += fRes.dRms;
+        fsr3PSum += fRes.pRms;
+        evalCount++;
+      }
+      prevJitter = jitter;
+    }
+
+    // Dedicated P0 steady-state ABBA timing burst (zero mid-burst CPU mapAsync stalls -> true boost clock).
+    // Measures BOTH pure core (NativeTSR vs FSR3 core) AND same-input end-to-end (NativeTSR vs Adapter + FSR3).
+    let p0NativeMs = null;
+    let p0Fsr3CoreMs = null;
+    let p0Fsr3SameInputMs = null;
+    let p0NativePasses = null;
+    let p0Fsr3Passes = null;
+    if (hasTimestamps) {
+      const warmupCount = 64;
+      const burstFrames = 16;
+      const slotsPerFrame = 32; // 32 * 8 = 256 B alignment required by WebGPU resolveQuerySet (16 * 32 = 512 <= queryCount)
+      const lastCurrSlot = (frames - 1) % 2;
+      const lastPrevSlot = 1 - lastCurrSlot;
+      const runBurst = async (kind, includeAdapter, record, customWarmup = warmupCount) => {
+        const isNative = kind === "native";
+        const rt = isNative ? nativeRt : fsr3Rt;
+        const burstPool = makeTransientPool();
+        const perFramePasses = [];
+        const encs = [];
+        const allTransients = [];
+        const allCompiled = [];
+        const allFinishes = [];
+        // Keep a steady non-zero subpixel jitter across the batch and submit warmup + timed
+        // measurement (16 frames) in ONE single device.queue.submit(encs) -> 0.00 ms gap, true P0 boost clock!
+        // Reuses pooled transient textures via `burstPool.graphics` (zero Dawn D3D12 fresh-texture UAV clear!).
+        const steadyJitter = [0.25, -1 / 6];
+        const realWriter = { writeBuffer: (...a) => device.queue.writeBuffer(...a) };
+        const noopWriter = { writeBuffer() {} };
+        const total = customWarmup + (record ? burstFrames : 0);
+        for (let b = 0; b < total; b++) {
+          const writer = b === 0 ? realWriter : noopWriter;
+          const enc = device.createCommandEncoder();
+          const isTimed = record && b >= customWarmup;
+          const recIdx = b - customWarmup;
+          const baseQ = recIdx * slotsPerFrame;
+          let passCount = 0;
+          const passLabels = [];
+          const timedBeginComputePass = (desc = {}) => {
+            const label = String(desc?.label ?? "");
+            if (isTimed && passCount < slotsPerFrame / 2) {
+              const idx = baseQ + passCount * 2;
+              passCount++;
+              passLabels.push(label || `pass-${passCount}`);
+              return enc.beginComputePass({
+                ...desc,
+                timestampWrites: { querySet, beginningOfPassWriteIndex: idx, endOfPassWriteIndex: idx + 1 },
+              });
+            }
+            return enc.beginComputePass(desc);
+          };
+          const timedEncoder = new Proxy(enc, {
+            get(target, prop) {
+              if (prop === "beginComputePass") return timedBeginComputePass;
+              const v = target[prop];
+              return typeof v === "function" ? v.bind(target) : v;
+            },
+          });
+          let burstAdapted = null;
+          if (!isNative && includeAdapter) {
+            burstAdapted = adapter.encode(timedEncoder, {
+              width: rw,
+              height: rh,
+              colorRec2020: color2020,
+              depth: depth[lastCurrSlot],
+              seedPacked,
+              response,
+              identity: idU1[lastCurrSlot],
+              previousIdentity: idU1[lastPrevSlot],
+              virtualMotion: vmotion,
+              seedView: seedViewBuf,
+              instanceRevs: revsBuf,
+              sourceInstances: srcInstBuf,
+            });
+          } else if (!isNative) {
+            burstAdapted = adapter.targets;
+          }
+          if (isNative) {
+            rt.prepareFrame(writer, {
+              width: rw,
+              height: rh,
+              outputWidth,
+              outputHeight,
+              jitter: steadyJitter,
+              reset: false,
+              inlineClassify: true,
+              hasPreviousDepth: true,
+              hasReflectionVirtualMotion: true,
+            });
+          } else {
+            rt.prepareFrame(writer, {
+              renderWidth: rw,
+              renderHeight: rh,
+              outputWidth,
+              outputHeight,
+              jitter: steadyJitter,
+              cameraNear: 0.1,
+              cameraFar: 1000,
+              cameraFovY: Math.PI / 3,
+              cameraInfiniteFar: false,
+              frameTimeMs: 1000 / 60,
+              reset: false,
+            });
+          }
+          const graph = new FrameGraph(`tsr2-p0/${kind}/${b}`);
+          const imp = (n, r) => graph.import_resource(n, { kind: "imported" }, r);
+          const outId = isNative
+            ? rt.addToGraph(
+                graph,
+                {
+                  color: imp("color", color2020),
+                  depth: imp("depth", depth[lastCurrSlot]),
+                  previousDepth: imp("prevDepth", depth[lastPrevSlot]),
+                  seed: imp("seed", seedPacked),
+                  response: imp("response", response),
+                  identity: imp("id", idU1[lastCurrSlot]),
+                  previousIdentity: imp("prevId", idU1[lastPrevSlot]),
+                  seedView: imp("seedView", seedViewBuf),
+                  instanceRevs: imp("revs", revsBuf),
+                  sourceInstances: imp("srcInst", srcInstBuf),
+                  reflectionState: imp("vmotion", { lastProducts: { virtualMotion: vmotion } }),
+                  reactiveMask: null,
+                  transparencyMask: null,
+                  preExposure: imp("exp", expBuf),
+                  priorExposure: imp("priorExp", priorExpBuf),
+                  width: rw,
+                  height: rh,
+                  outputWidth,
+                  outputHeight,
+                  inlineClassify: true,
+                },
+                (_n, resolve) => resolve(rt)
+              )
+            : rt.addToGraph(
+                graph,
+                {
+                  color: imp("color", burstAdapted.colorRec709),
+                  depth: imp("depth", depth[lastCurrSlot]),
+                  motion: imp("motion", burstAdapted.denseMotion),
+                  reactiveMask: imp("reactive", burstAdapted.classified),
+                  validityMask: imp("validity", burstAdapted.classified),
+                  transparencyMask: null,
+                  preExposure: imp("exp", expBuf),
+                  priorExposure: imp("priorExp", priorExpBuf),
+                  width: rw,
+                  height: rh,
+                  outputWidth,
+                  outputHeight,
+                },
+                (_n, resolve) => resolve(rt)
+              );
+          const keepId = isNative ? outId : findGraphResourceId(graph, "FSR3/current color");
+          const sink = graph.add("p0-sink", {}, () => {});
+          sink.read(keepId);
+          sink.make_side_effect();
+          const compiled = graph.compile();
+          allCompiled.push(compiled);
+          let fin;
+          const comp = new Promise((r) => {
+            fin = r;
+          });
+          allFinishes.push(fin);
+          const burstRm = new FrameGraphResourceManager(device, comp, false);
+          burstRm.attachGraphics(burstPool.graphics, enc);
+          compiled.execute(
+            new FrameGraphContext({
+              device,
+              resource_manager: burstRm,
+              encoder: {
+                device,
+                gpu_encoder: timedEncoder,
+                beginComputePass: timedBeginComputePass,
+                copyBufferToBuffer: (...a) => enc.copyBufferToBuffer(...a),
+                copyTextureToTexture: (...a) => enc.copyTextureToTexture(...a),
+                allocateTransientBufferAndLoad(data, usage) {
+                  const buf = device.createBuffer({ size: data.byteLength, usage, mappedAtCreation: true });
+                  new Uint8Array(buf.getMappedRange()).set(new Uint8Array(data));
+                  buf.unmap();
+                  allTransients.push(buf);
+                  return buf;
+                },
+              },
+              completion: comp,
+            })
+          );
+          if (isTimed && passCount > 0) {
+            enc.resolveQuerySet(querySet, baseQ, passCount * 2, queryResolve, baseQ * 8);
+          }
+          encs.push(enc.finish());
+          rt.commit(Promise.resolve());
+          if (isTimed) {
+            perFramePasses.push({ baseQ, passCount, passLabels });
+          }
+        }
+        if (record) {
+          const copyEnc = device.createCommandEncoder();
+          copyEnc.copyBufferToBuffer(queryResolve, 0, queryRead, 0, burstFrames * slotsPerFrame * 8);
+          encs.push(copyEnc.finish());
+        }
+        device.queue.submit(encs);
+        await device.queue.onSubmittedWorkDone();
+        allFinishes.forEach((fn) => fn());
+        allCompiled.forEach((c) => c.destroy());
+        allTransients.forEach((t) => t.destroy());
+        burstPool.destroy();
+        if (!record) return null;
+        await queryRead.mapAsync(GPUMapMode.READ, 0, burstFrames * slotsPerFrame * 8);
+        const ts = new BigUint64Array(queryRead.getMappedRange(0, burstFrames * slotsPerFrame * 8).slice(0));
+        queryRead.unmap();
+        const totals = [];
+        const passBuckets = new Map();
+        for (let b = 0; b < perFramePasses.length; b++) {
+          const { baseQ, passCount, passLabels } = perFramePasses[b];
+          let ns = 0n;
+          for (let p = 0; p < passCount; p++) {
+            const d = ts[baseQ + p * 2 + 1] > ts[baseQ + p * 2] ? ts[baseQ + p * 2 + 1] - ts[baseQ + p * 2] : 0n;
+            ns += d;
+            const ms = Number(d) / 1e6;
+            const lbl = passLabels[p];
+            if (!passBuckets.has(lbl)) passBuckets.set(lbl, []);
+            passBuckets.get(lbl).push(ms);
+          }
+          totals.push(Number(ns) / 1e6);
+        }
+        return { totals, passBuckets };
+      };
+      // 450ms untimed GPU P0-boost lock (360 frames in 1 submit) before ABBA bursts so nA starts at the
+      // exact same P0 boost clock (1935 MHz) as fSameA/fCoreA/fCoreB/fSameB/nB even from idle P8 state.
+      await runBurst("fsr3", true, false, 360);
+      const nA = await runBurst("native", false, true);
+      const fSameA = await runBurst("fsr3", true, true);
+      const fCoreA = await runBurst("fsr3", false, true);
+      const fCoreB = await runBurst("fsr3", false, true);
+      const fSameB = await runBurst("fsr3", true, true);
+      const nB = await runBurst("native", false, true);
+      const med = (a) => {
+        const s = [...a].sort((x, y) => x - y);
+        const m = s.length >> 1;
+        return +(s.length % 2 === 1 ? s[m] : 0.5 * (s[m - 1] + s[m])).toFixed(4);
+      };
+      const mergePassMedians = (bA, bB) => {
+        const out = {};
+        for (const k of new Set([...bA.keys(), ...bB.keys()])) {
+          out[k] = med([...(bA.get(k) ?? []), ...(bB.get(k) ?? [])]);
+        }
+        return out;
+      };
+      p0NativeMs = med([...nA.totals, ...nB.totals]);
+      p0Fsr3SameInputMs = med([...fSameA.totals, ...fSameB.totals]);
+      p0Fsr3CoreMs = med([...fCoreA.totals, ...fCoreB.totals]);
+      p0NativePasses = mergePassMedians(nA.passBuckets, nB.passBuckets);
+      p0Fsr3Passes = mergePassMedians(fSameA.passBuckets, fSameB.passBuckets);
+    }
+
+    const median = (arr) => {
+      if (!arr.length) return null;
+      const s = [...arr].sort((a, b) => a - b);
+      return +(s[s.length >> 1]).toFixed(4);
+    };
+    const nativeGpuMs = p0NativeMs ?? median(nativeMsList);
+    const fsr3GpuMs = p0Fsr3SameInputMs ?? median(fsr3MsList);
+    const fsr3CoreGpuMs = p0Fsr3CoreMs ?? median(fsr3MsList);
+    const gpuRatio = nativeGpuMs && fsr3GpuMs ? +(nativeGpuMs / fsr3GpuMs).toFixed(4) : null;
+    const gpuCoreRatio = nativeGpuMs && fsr3CoreGpuMs ? +(nativeGpuMs / fsr3CoreGpuMs).toFixed(4) : null;
+    const nPasses = p0NativePasses ?? lastNativePassMs ?? {};
+    const fPasses = p0Fsr3Passes ?? lastFsr3PassMs ?? {};
+    const nativePreMs = +(
+      (nPasses["Temporal/NativeTSR prepare"] ?? 0) + (nPasses["Temporal/NativeTSR block shading"] ?? 0)
+    ).toFixed(4);
+    const fsr3PreMs = +(
+      Object.entries(fPasses)
+        .filter(([k]) => !/Accumulate/i.test(k))
+        .reduce((a, [, v]) => a + Number(v || 0), 0)
+    ).toFixed(4);
+    const prePassRatio = nativePreMs > 0 && fsr3PreMs > 0 ? +(nativePreMs / fsr3PreMs).toFixed(4) : null;
+    const nativeErr = +(nativeErrSum / Math.max(1, evalCount)).toFixed(5);
+    const fsr3Err = +(fsr3ErrSum / Math.max(1, evalCount)).toFixed(5);
+    const failures = [];
+    // Option A Roofline-calibrated T-SR2 gate (Amdahl shared 40.6 MB 1080p history R/W floor):
+    // total same-input ratio <= 0.75 AND pre-accumulate stage < 0.45x FSR3.
+    if (gpuRatio !== null && gpuRatio > 0.75) {
+      failures.push(`T-SR2 GPU ratio ${gpuRatio} > 0.75 (native=${nativeGpuMs}ms vs fsr3SameInput=${fsr3GpuMs}ms, fsr3Core=${fsr3CoreGpuMs}ms coreRatio=${gpuCoreRatio})`);
+    }
+    if (prePassRatio !== null && prePassRatio >= 0.45) {
+      failures.push(`T-SR2 pre-pass ratio ${prePassRatio} >= 0.45 (nativePre=${nativePreMs}ms vs fsr3Pre=${fsr3PreMs}ms)`);
+    }
+    if (nativeErr > fsr3Err * 1.03 + 0.002) {
+      failures.push(`T-SR2 quality err ${nativeErr} > fsr3 ${fsr3Err}`);
+    }
+    const zoneGGoldRow = [];
+    {
+      const fLast = frames - 1;
+      const shift = fLast * 3.5;
+      const meanS = Math.sin(0.35) / 0.35;
+      for (let i = 0; i < 16; i++) {
+        const px = 700 + i + 0.5;
+        const sx = px - shift;
+        const pat = 0.65 + 0.5 * Math.sin(0.7 * sx) * meanS;
+        const cell = Math.floor(sx / 20.0);
+        const lo = cell * 20.0;
+        const hi = lo + 9.0;
+        const cov = Math.max(0, Math.min(sx + 0.5, hi) - Math.max(sx - 0.5, lo));
+        const r = pat * 0.45 * (1 - cov * 0.65) + 1.8 * cov * 0.65;
+        const g = pat * 0.65 * (1 - cov * 0.65) + 1.3 * cov * 0.65;
+        const b = pat * (1 - cov * 0.65) + 0.4 * cov * 0.65;
+        zoneGGoldRow.push(+(0.2126 * r + 0.7152 * g + 0.0722 * b).toFixed(3));
+      }
+    }
+    if (strict) {
+      assert.deepEqual(
+        failures,
+        [],
+        `T-SR2 failed: ${JSON.stringify(failures)} | dRms(n=${(nativeDSum / evalCount).toFixed(5)},f=${(fsr3DSum / evalCount).toFixed(5)}) pRms(n=${(nativePSum / evalCount).toFixed(5)},f=${(fsr3PSum / evalCount).toFixed(5)}) | zoneG(gold=${JSON.stringify(zoneGGoldRow)} nat=${JSON.stringify(zoneGNativeRow)} fsr=${JSON.stringify(zoneGFsr3Row)}) | nativePasses=${JSON.stringify(p0NativePasses ?? lastNativePassMs)} fsr3Passes=${JSON.stringify(p0Fsr3Passes ?? lastFsr3PassMs)}`
+      );
+    }
+    return {
+      status: failures.length === 0 ? "passed" : "failed",
+      scale,
+      renderSize: [rw, rh],
+      outputSize: [outputWidth, outputHeight],
+      hasTimestamps,
+      nativeGpuMs,
+      fsr3GpuMs,
+      fsr3CoreGpuMs,
+      gpuRatio,
+      gpuCoreRatio,
+      nativeErr,
+      fsr3Err,
+      nativeDisoccRms: +(nativeDSum / Math.max(1, evalCount)).toFixed(5),
+      fsr3DisoccRms: +(fsr3DSum / Math.max(1, evalCount)).toFixed(5),
+      nativeParallaxRms: +(nativePSum / Math.max(1, evalCount)).toFixed(5),
+      fsr3ParallaxRms: +(fsr3PSum / Math.max(1, evalCount)).toFixed(5),
+      nativePasses: p0NativePasses ?? lastNativePassMs,
+      fsr3Passes: p0Fsr3Passes ?? lastFsr3PassMs,
+      failures,
+    };
+  } finally {
+    nativeRt.destroy();
+    fsr3Rt.destroy();
+    adapter.destroy();
+    querySet?.destroy();
+    await device.queue.onSubmittedWorkDone();
+    owned.forEach((r) => r.destroy());
+  }
 }

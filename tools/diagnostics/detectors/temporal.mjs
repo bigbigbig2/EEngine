@@ -39,12 +39,94 @@ export function displayPlanes(hdr, exposure) {
 }
 
 /**
- * Disocclusion band: pixels within |velocity| + margin of a depth silhouette. History is legitimately missing
- * there, so temporal error in the band is reported separately instead of being counted as ghosting.
- * dist: camera distance per pixel (0 = background); velocity: 2 floats per pixel (px) or null.
+ * Disocclusion band (V2 physical reprojection fix):
+ * When `prevDist` (and optional `currId`/`prevId`) are supplied, computes the TRUE physical disocclusion mask
+ * by reprojecting `(x, y) -> (x - vx, y - vy)` into frame `t - 1` and checking depth + instance-ID agreement
+ * across the 2x2 reprojected footprint:
+ *   - Moving foreground rigid bodies match their own prior depth & ID -> band = 0 (kept in steady-motion zone!).
+ *   - Newly uncovered background behind a fast occluder fails depth/ID match -> band = 1 across the entire wake!
+ * Falls back to directional occluder crossing when only a single frame's depth is available.
  */
-export function disocclusionBand(width, height, dist, velocity, { depthJump = TEMPORAL_DEFAULTS.depthJump, disoccMarginPx = TEMPORAL_DEFAULTS.disoccMarginPx } = {}) {
+export function disocclusionBand(
+  width,
+  height,
+  dist,
+  velocity,
+  {
+    depthJump = TEMPORAL_DEFAULTS.depthJump,
+    disoccMarginPx = TEMPORAL_DEFAULTS.disoccMarginPx,
+    prevDist = null,
+    currId = null,
+    prevId = null,
+    depthRelTol = 0.04,
+    velocitySign = 1
+  } = {}
+) {
   const n = width * height;
+  let vmax = 0;
+  if (prevDist) {
+    const raw = new Uint8Array(n);
+    let anyRaw = false;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x;
+        const vx = velocity ? velocity[i * 2] * velocitySign : 0;
+        const vy = velocity ? velocity[i * 2 + 1] * velocitySign : 0;
+        const v = Math.hypot(vx, vy);
+        if (v > vmax) vmax = v;
+        const px = x - vx;
+        const py = y - vy;
+        if (px < 0 || py < 0 || px > width - 1 || py > height - 1) {
+          raw[i] = 1;
+          anyRaw = true;
+          continue;
+        }
+        const x0 = Math.floor(px);
+        const y0 = Math.floor(py);
+        const x1 = Math.min(width - 1, x0 + 1);
+        const y1 = Math.min(height - 1, y0 + 1);
+        const curD = dist[i];
+        const hasId = Boolean(currId && prevId);
+        const cid = hasId ? currId[i] : 0;
+        let matched = false;
+        const coords = [y0 * width + x0, y0 * width + x1, y1 * width + x0, y1 * width + x1];
+        for (let k = 0; k < 4; k++) {
+          const j = coords[k];
+          if (hasId && prevId[j] !== cid) continue;
+          const prvD = prevDist[j];
+          const curSky = !(curD > 0 && curD < 1e4);
+          const prvSky = !(prvD > 0 && prvD < 1e4);
+          if (curSky && prvSky) {
+            matched = true;
+            break;
+          }
+          if (!curSky && !prvSky) {
+            const tol = depthRelTol * Math.max(curD, prvD, 0.1);
+            if (Math.abs(curD - prvD) <= tol) {
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          raw[i] = 1;
+          anyRaw = true;
+        }
+      }
+    }
+    const physMargin = Math.min(1, Math.max(0, disoccMarginPx));
+    let band = raw;
+    if (anyRaw && physMargin > 0) {
+      const dt = distanceTransform(raw, width, height);
+      band = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        if (dt[i] <= physMargin) band[i] = 1;
+      }
+    }
+    return { band, rawDisocclusion: raw, maxVelocityPx: Math.round(vmax * 10) / 10, mode: "physical-reprojection" };
+  }
+
+  // Single-frame fallback (no prevDist supplied): mark silhouette margin + directional occluder crossing.
   const edge = new Uint8Array(n);
   const jump = (a, b) => (a > 0) !== (b > 0) || (a > 0 && Math.abs(a - b) > depthJump * Math.min(a, b));
   for (let y = 0; y < height; y++) {
@@ -54,14 +136,35 @@ export function disocclusionBand(width, height, dist, velocity, { depthJump = TE
     }
   }
   const d = distanceTransform(edge, width, height);
-  let vmax = 0;
   const band = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const v = velocity ? Math.hypot(velocity[i * 2], velocity[i * 2 + 1]) : 0;
-    if (v > vmax) vmax = v;
-    if (d[i] <= v + disoccMarginPx) band[i] = 1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const vx = velocity ? velocity[i * 2] * velocitySign : 0;
+      const vy = velocity ? velocity[i * 2 + 1] * velocitySign : 0;
+      const v = Math.hypot(vx, vy);
+      if (v > vmax) vmax = v;
+      if (d[i] <= disoccMarginPx) {
+        band[i] = 1;
+        continue;
+      }
+      if (v > 0.25) {
+        const px = Math.round(x - vx);
+        const py = Math.round(y - vy);
+        if (px < 0 || py < 0 || px >= width || py >= height) {
+          band[i] = 1;
+        } else {
+          const curD = dist[i];
+          const srcD = dist[py * width + px];
+          // Background pixel whose reprojected source sits on a closer occluder is disoccluded.
+          if (srcD > 0 && (curD <= 0 || srcD < curD * (1 - depthJump))) {
+            band[i] = 1;
+          }
+        }
+      }
+    }
   }
-  return { band, maxVelocityPx: Math.round(vmax * 10) / 10 };
+  return { band, maxVelocityPx: Math.round(vmax * 10) / 10, mode: "single-frame-fallback" };
 }
 
 /** Live vs settled error map (luma and chroma), components outside the disocclusion band. */
@@ -118,12 +221,23 @@ export function detectTemporalError({ width, height, live, settled, band = null,
   };
 }
 
-function laplacianTiles(lum, width, height, tile) {
+function laplacianTiles(lum, width, height, tile, excludeMask = null, includeMask = null) {
   const tx = Math.ceil(width / tile), ty = Math.ceil(height / tile);
   const energy = new Float64Array(tx * ty), count = new Uint32Array(tx * ty), sum = new Float64Array(tx * ty);
   for (let y = 1; y < height - 1; y++) {
     for (let x = 1; x < width - 1; x++) {
       const i = y * width + x;
+      // V2 fix: skip pixels whose 5-tap stencil touches the excluded band instead of zeroing luminance
+      // (zeroing injected artificial step edges along every mask boundary).
+      if (
+        excludeMask &&
+        (excludeMask[i] || excludeMask[i - 1] || excludeMask[i + 1] || excludeMask[i - width] || excludeMask[i + width])
+      ) {
+        continue;
+      }
+      if (includeMask && !includeMask[i]) {
+        continue;
+      }
       const l = 4 * lum[i] - lum[i - 1] - lum[i + 1] - lum[i - width] - lum[i + width];
       const t = Math.floor(y / tile) * tx + Math.floor(x / tile);
       energy[t] += l * l;
@@ -136,29 +250,34 @@ function laplacianTiles(lum, width, height, tile) {
   return { energy, count, tx, ty };
 }
 
-/** Motion blur: per-tile Laplacian energy of live relative to settled (1 = equally sharp, < 1 = blurrier). */
-export function detectSharpness({ width, height, live, settled, band = null, exposure = null }, options = {}) {
-  const o = { ...TEMPORAL_DEFAULTS, minTileEnergy: 2e-3, ...options };
+/** Motion blur: per-tile linear RMS Laplacian gradient ratio of live relative to settled (1 = equally sharp, < 1 = blurrier). */
+export function detectSharpness({ width, height, live, settled, band = null, includeMask = null, exposure = null }, options = {}) {
+  const o = { ...TEMPORAL_DEFAULTS, minTileEnergy: 2e-3, minTilePixels: 16, ...options };
   const exp = exposure ?? referenceExposure(settled);
-  let L = displayPlanes(live, exp).lum, S = displayPlanes(settled, exp).lum;
-  if (band) {
-    L = Float32Array.from(L); S = Float32Array.from(S);
-    for (let i = 0; i < band.length; i++) if (band[i]) { L[i] = 0; S[i] = 0; }
-  }
-  const a = laplacianTiles(L, width, height, o.tile), b = laplacianTiles(S, width, height, o.tile);
+  const L = displayPlanes(live, exp).lum;
+  const S = displayPlanes(settled, exp).lum;
+  const a = laplacianTiles(L, width, height, o.tile, band, includeMask);
+  const b = laplacianTiles(S, width, height, o.tile, band, includeMask);
   const ratios = [], tiles = [];
   for (let t = 0; t < a.energy.length; t++) {
-    if (!b.count[t]) continue;
+    if (b.count[t] < o.minTilePixels) continue;
     const es = b.energy[t] / b.count[t];
     if (es < o.minTileEnergy) continue;
-    const r = (a.energy[t] / a.count[t]) / es;
+    // Linear RMS gradient ratio sqrt(<L_live^2> / <L_ref^2>) instead of squared energy ratio,
+    // so a 10% linear edge contrast loss reads 0.90 rather than 0.81.
+    const r = Math.sqrt(Math.max(0, (a.energy[t] / a.count[t]) / es));
     ratios.push(r);
     const x = t % a.tx, y = (t - x) / a.tx;
     tiles.push({ r, bbox: [x * o.tile, y * o.tile, Math.min(width, (x + 1) * o.tile) - 1, Math.min(height, (y + 1) * o.tile) - 1] });
   }
   tiles.sort((p, q) => p.r - q.r);
   return {
-    metrics: { tiles: ratios.length, sharpRatioP10: round(percentile(ratios, 10)), sharpRatioMedian: round(percentile(ratios, 50)) },
+    metrics: {
+      formula: "linear-sqrt-laplacian",
+      tiles: ratios.length,
+      sharpRatioP10: round(percentile(ratios, 10)),
+      sharpRatioMedian: round(percentile(ratios, 50))
+    },
     findings: tiles.slice(0, Math.min(o.maxFindings, 6)).map((t) => ({ kind: "motion-blur", score: round(t.r), bbox: t.bbox, detail: { sharpRatio: round(t.r) } }))
   };
 }
@@ -292,15 +411,67 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
     );
   };
 
+  // V2 fix: zero-allocation 4x4 bicubic Catmull-Rom luminance resampling eliminates bilinear subpixel attenuation false shimmer.
+  const sampleCatmullRom = (plane, fx, fy) => {
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    if (x0 < 1 || y0 < 1 || x0 + 2 >= width || y0 + 2 >= height) return sampleBilinear(plane, fx, fy);
+    const tx = fx - x0;
+    const tx2 = tx * tx;
+    const tx3 = tx2 * tx;
+    const wx0 = -0.5 * tx + tx2 - 0.5 * tx3;
+    const wx1 = 1.0 - 2.5 * tx2 + 1.5 * tx3;
+    const wx2 = 0.5 * tx + 2.0 * tx2 - 1.5 * tx3;
+    const wx3 = -0.5 * tx2 + 0.5 * tx3;
+
+    const ty = fy - y0;
+    const ty2 = ty * ty;
+    const ty3 = ty2 * ty;
+    const wy0 = -0.5 * ty + ty2 - 0.5 * ty3;
+    const wy1 = 1.0 - 2.5 * ty2 + 1.5 * ty3;
+    const wy2 = 0.5 * ty + 2.0 * ty2 - 1.5 * ty3;
+    const wy3 = -0.5 * ty2 + 0.5 * ty3;
+
+    const r0 = (y0 - 1) * width + x0;
+    const r1 = y0 * width + x0;
+    const r2 = (y0 + 1) * width + x0;
+    const r3 = (y0 + 2) * width + x0;
+
+    const v10 = plane[r1], v11 = plane[r1 + 1];
+    const v20 = plane[r2], v21 = plane[r2 + 1];
+    let cmin = v10 < v11 ? v10 : v11;
+    let cmax = v10 > v11 ? v10 : v11;
+    if (v20 < cmin) cmin = v20; else if (v20 > cmax) cmax = v20;
+    if (v21 < cmin) cmin = v21; else if (v21 > cmax) cmax = v21;
+
+    const s0 = plane[r0 - 1] * wx0 + plane[r0] * wx1 + plane[r0 + 1] * wx2 + plane[r0 + 2] * wx3;
+    const s1 = plane[r1 - 1] * wx0 + v10 * wx1 + v11 * wx2 + plane[r1 + 2] * wx3;
+    const s2 = plane[r2 - 1] * wx0 + v20 * wx1 + v21 * wx2 + plane[r2 + 2] * wx3;
+    const s3 = plane[r3 - 1] * wx0 + plane[r3] * wx1 + plane[r3 + 1] * wx2 + plane[r3 + 2] * wx3;
+    const acc = s0 * wy0 + s1 * wy1 + s2 * wy2 + s3 * wy3;
+    const clamped = acc < cmin ? cmin : acc > cmax ? cmax : acc;
+    return clamped > 0 ? clamped : 0;
+  };
+
   const sumSq = new Float32Array(n);
   const countValid = new Uint16Array(n);
   const prevDelta = new Float32Array(n).fill(NaN);
   let totalPairs = 0, totalSq = 0, flipOpportunities = 0, flipCount = 0;
   const allAbsDeltas = [];
+  const allAbsLumDeltas = [];
+  const movingAbsLumDeltas = [];
 
   for (let t = 1; t < T; t++) {
     const cur = frames[t], prv = frames[t - 1];
-    const band = cur.dist && cur.velocity ? disocclusionBand(width, height, cur.dist, cur.velocity, o).band : null;
+    const band =
+      cur.dist && cur.velocity
+        ? disocclusionBand(width, height, cur.dist, cur.velocity, {
+            ...o,
+            prevDist: prv.dist ?? null,
+            currId: cur.instanceId ?? null,
+            prevId: prv.instanceId ?? null
+          }).band
+        : null;
     const nextDelta = new Float32Array(n).fill(NaN);
     const vel = cur.velocity;
     for (let y = 1; y < height - 1; y++) {
@@ -317,8 +488,9 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
           if (!Number.isFinite(pd) || pd <= 0 || pd >= 1e4) continue;
           if (Math.abs(cur.dist[i] - pd) / Math.max(cur.dist[i], 0.1) > o.depthRelTol) continue;
         }
-        const prevLum = sampleBilinear(lums[t - 1], px, py);
+        const prevLum = sampleCatmullRom(lums[t - 1], px, py);
         if (!Number.isFinite(prevLum)) continue;
+        const absLumDelta = Math.abs(lums[t][i] - prevLum);
         const dLog = Math.log2(lums[t][i] + o.lumaEps) - Math.log2(prevLum + o.lumaEps);
         nextDelta[i] = dLog;
         const sq = dLog * dLog;
@@ -326,7 +498,13 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
         countValid[i]++;
         totalSq += sq;
         totalPairs++;
-        if ((i + t) % 5 === 0) allAbsDeltas.push(Math.abs(dLog));
+        if ((i + t) % 5 === 0) {
+          allAbsDeltas.push(Math.abs(dLog));
+          allAbsLumDeltas.push(absLumDelta);
+          if (Math.hypot(vx, vy) >= 0.05) {
+            movingAbsLumDeltas.push(absLumDelta);
+          }
+        }
 
         const pIdx = Math.round(py) * width + Math.round(px);
         const pdLog = prevDelta[pIdx];
@@ -359,6 +537,8 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
       evaluatedPairs: totalPairs,
       shimmerLog2Rms: round(totalPairs ? Math.sqrt(totalSq / totalPairs) : 0, 4),
       shimmerP99Log2: round(percentile(allAbsDeltas, 99), 4),
+      flickerP99: round(percentile(allAbsLumDeltas, 99), 4),
+      movingFlickerP99: round(percentile(movingAbsLumDeltas.length ? movingAbsLumDeltas : allAbsLumDeltas, 99), 4),
       signFlipRate: round(flipOpportunities ? flipCount / flipOpportunities : 0, 4),
       hotspotPx,
       hotspotFraction: round(hotspotPx / n, 5),

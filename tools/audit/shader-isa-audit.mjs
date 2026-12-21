@@ -263,10 +263,13 @@ async function collectCoreShaders() {
   const taaMod = await importEngineModule("render/temporal/NativeTaaRuntime.js");
   const seedMod = await importEngineModule("shaders/native/native_temporal_seed.js");
   const radMod = await importEngineModule("render/temporal/GpuRadiometryPass.js");
-  await safeAdd("native_taa_1x", "temporal", () => taaMod.NATIVE_TAA_WGSL);
+  await safeAdd("native_tsr_1x_fused", "temporal", () => taaMod.NATIVE_TSR_1X_FUSED_WGSL);
+  await safeAdd("native_tsr_1x_block_shading", "temporal", () => taaMod.NATIVE_TSR_1X_BLOCK_SHADING_WGSL);
   await safeAdd("native_tsr_prepare", "temporal", () => taaMod.NATIVE_TSR_PREPARE_WGSL);
   await safeAdd("native_tsr_block_shading", "temporal", () => taaMod.NATIVE_TSR_BLOCK_SHADING_WGSL);
   await safeAdd("native_tsr_accumulate", "temporal", () => taaMod.NATIVE_TSR_ACCUMULATE_WGSL);
+  await safeAdd("native_tsr_resurrection_snapshot", "temporal", () => taaMod.NATIVE_TSR_RESURRECTION_SNAPSHOT_WGSL);
+  await safeAdd("native_tsr_edge_rcas", "temporal", () => taaMod.NATIVE_TSR_EDGE_RCAS_WGSL);
   const transparencyMod = await importEngineModule("shaders/native/native_transparency.js");
   await safeAdd(
     "separate_translucency_composite_r5",

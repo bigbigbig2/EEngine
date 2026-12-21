@@ -55,12 +55,23 @@
     {
       "id": "sssr.checkerboard",
       "owner": "sssr",
-      "source": "engine/src/render/reflections/SssrRuntime.ts:892-945",
-      "behavior": "50% temporal checkerboard trace when static or gentle motion (< 0.30 m/frame)",
-      "trigger": "camera static or gentle motion",
+      "source": "engine/src/render/reflections/SssrAbi.ts:429",
+      "behavior": "2x2 / 2x1 interleaved checkerboard trace in full-rate HybridReflectionsRuntime (off = 1x1 full-rate trace)",
+      "trigger": "full-rate HybridReflections at high resolution",
       "switch": {
         "kind": "capture-override",
         "override": "sssr.checkerboard"
+      }
+    },
+    {
+      "id": "t2.mip-bias-zero",
+      "owner": "temporal",
+      "source": "engine/src/render/program/FrameProgramLowering.ts:342",
+      "behavior": "lock texture MIP bias to 0.0 during T2 SSAA reference accumulation (eliminates negative-bias aliasing in reference)",
+      "trigger": "always",
+      "switch": {
+        "kind": "capture-override",
+        "override": "t2.mip-bias-zero"
       }
     },
     {

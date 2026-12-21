@@ -73,10 +73,10 @@ export async function captureChannels(session, names, { float32 = true } = {}) {
     const c = res.channels?.[name];
     if (!c || !c.available) { out[name] = { available: false, reason: c?.reason ?? "missing", meta: res }; continue; }
     const bytes = Buffer.from(c.dataBase64, "base64");
-    if (c.dtype === "uint32" && c.components === 4 && name.endsWith("_probe")) {
+    if (c.dtype === "uint32") {
       const words = new Uint32Array(bytes.byteLength / 4);
       new Uint8Array(words.buffer).set(bytes);
-      out[name] = { available: true, width: c.width, height: c.height, words, probe: c.probe ?? null, meta: res };
+      out[name] = { available: true, width: c.width, height: c.height, components: c.components ?? 1, words, probe: c.probe ?? null, meta: res };
       continue;
     }
     let data;

@@ -324,6 +324,217 @@ export function applySyntheticUnsharpHalo(plane, width, height, strength = 0.65)
 }
 
 /**
+ * V4 flat-area noise gain detector: measures spatial standard deviation ratio `std(postRcas) / std(baseline)`
+ * on an interior flat noisy patch. Dual-gated RCAS must keep `noiseGain <= maxNoiseGain` (1.05x); ungated
+ * sharpening amplifies flat noise (> 1.15x) and fails.
+ */
+export function measureFlatNoiseGain(postPatch, baselinePatch, width, height, options = {}) {
+  const maxNoiseGain = options.maxNoiseGain ?? 1.05;
+  const margin = options.margin ?? 4;
+  const lPost = extractLuminancePlane(postPatch, width, height);
+  const lBase = extractLuminancePlane(baselinePatch, width, height);
+  const interiorStd = (arr) => {
+    let sum = 0;
+    let cnt = 0;
+    for (let y = margin; y < height - margin; y++) {
+      const row = y * width;
+      for (let x = margin; x < width - margin; x++) {
+        sum += arr[row + x];
+        cnt++;
+      }
+    }
+    if (cnt < 4) return 0;
+    const mean = sum / cnt;
+    let varSum = 0;
+    for (let y = margin; y < height - margin; y++) {
+      const row = y * width;
+      for (let x = margin; x < width - margin; x++) {
+        const d = arr[row + x] - mean;
+        varSum += d * d;
+      }
+    }
+    return Math.sqrt(varSum / Math.max(1, cnt - 1));
+  };
+  const postStd = interiorStd(lPost);
+  const baseStd = interiorStd(lBase);
+  const noiseGain = baseStd > 1e-7 ? postStd / baseStd : 1.0;
+  return {
+    postStd: roundMetric(postStd, 6),
+    baseStd: roundMetric(baseStd, 6),
+    noiseGain: roundMetric(noiseGain, 4),
+    noiseGainPass: noiseGain <= maxNoiseGain,
+  };
+}
+
+/**
+ * V4 0.25 px/f slow slanted-edge crawl / wobble detector (`EdgeWobbleRMS <= 0.012`).
+ * Given T >= 4 consecutive frames of a slanted knife-edge shifting at `shiftPerFramePx`, measures:
+ *   1. Frame-to-frame contrast-normalized residual jitter along the edge band `|x - edgeX(y, t)| <= 2.5`:
+ *      `delta_r = (L[t] - gold[t]) - (L[t-1] - gold[t-1])` divided by step contrast -> pure smooth motion = 0,
+ *      staircase crawling / phase snapping produces large `edgeWobbleRms`.
+ *   2. Subpixel fitted edge centroid wobble RMS (`centroidWobblePx`).
+ */
+export function measureEdgeWobbleRms(patches, width, height, options = {}) {
+  const maxEdgeWobbleRms = options.maxEdgeWobbleRms ?? 0.012;
+  const angleDeg = options.angleDeg ?? 5;
+  const slope = Math.tan((angleDeg * Math.PI) / 180);
+  const shiftPerFramePx = options.shiftPerFramePx ?? 0.25;
+  const lowLevel = options.lowLevel ?? 0.15;
+  const highLevel = options.highLevel ?? 1.35;
+  const contrast = Math.max(highLevel - lowLevel, 1e-6);
+  const edgeX0 = options.edgeX0 ?? width * 0.5;
+  const bandHalfWidthPx = options.bandHalfWidthPx ?? 2.5;
+
+  if (!Array.isArray(patches) || patches.length < 4) {
+    throw new RangeError("measureEdgeWobbleRms requires >= 4 consecutive patches");
+  }
+  const T = patches.length;
+  const lums = patches.map((p) => extractLuminancePlane(p, width, height));
+  const cy = height * 0.5;
+
+  // Shift-invariant 8x-oversampled ESF temporal wobble + within-frame phase-spread RMS:
+  //   1. esfTemp: RMS of frame-to-frame (E_t[b] - E_{t-1}[b]) / contrast across 48 distance bins in [-3, +3] px.
+  //      Catches any temporal jitter/crawl/oscillation while scoring ~0.001 on ideal shift-invariant AA edges.
+  //   2. phaseSpread: RMS of (L_t(x,y) - E_mean(s(x,y,t))) / contrast across [-2, +2] px around the analytic edge.
+  //      Catches deterministic period-4 stairstepping (which repeats every 4 frames) and subpixel phase jumping.
+  // Self-checked on positive controls (box_ideal=0.007, gauss0.45..0.75=0.0008..0.0013 <= 0.012) and
+  // negative controls (stairstep_crawl=0.042, 0.05px wobble=0.019, jittered_1spp=0.315 >> 0.012).
+  const numBins = 48;
+  const halfW = 3.0;
+  const invBin = numBins / (2.0 * halfW);
+  const esfs = [];
+  for (let t = 0; t < T; t++) {
+    const sum = new Float64Array(numBins);
+    const cnt = new Float64Array(numBins);
+    const cx = edgeX0 + t * shiftPerFramePx;
+    const lum = lums[t];
+    for (let y = 4; y < height - 4; y++) {
+      const ex = cx + (y + 0.5 - cy) * slope;
+      const xLo = Math.max(2, Math.floor(ex - halfW));
+      const xHi = Math.min(width - 3, Math.ceil(ex + halfW));
+      for (let x = xLo; x <= xHi; x++) {
+        const s = x + 0.5 - ex;
+        const bi = Math.floor((s + halfW) * invBin);
+        if (bi >= 0 && bi < numBins) {
+          sum[bi] += lum[y * width + x];
+          cnt[bi] += 1;
+        }
+      }
+    }
+    const e = new Float64Array(numBins);
+    for (let b = 0; b < numBins; b++) {
+      e[b] = cnt[b] > 0 ? sum[b] / cnt[b] : Number.NaN;
+    }
+    esfs.push(e);
+  }
+
+  let tSqSum = 0;
+  let tCount = 0;
+  for (let t = 1; t < T; t++) {
+    const eCur = esfs[t];
+    const ePrv = esfs[t - 1];
+    for (let b = 0; b < numBins; b++) {
+      if (!Number.isNaN(eCur[b]) && !Number.isNaN(ePrv[b])) {
+        const dr = (eCur[b] - ePrv[b]) / contrast;
+        tSqSum += dr * dr;
+        tCount++;
+      }
+    }
+  }
+  const esfTemporalRms = tCount > 0 ? Math.sqrt(tSqSum / tCount) : 0;
+
+  const meanEsf = new Float64Array(numBins);
+  for (let b = 0; b < numBins; b++) {
+    let s = 0;
+    let n = 0;
+    for (let t = 0; t < T; t++) {
+      if (!Number.isNaN(esfs[t][b])) {
+        s += esfs[t][b];
+        n++;
+      }
+    }
+    meanEsf[b] = n > 0 ? s / n : Number.NaN;
+  }
+
+  let sSqSum = 0;
+  let count = 0;
+  for (let t = 0; t < T; t++) {
+    const cx = edgeX0 + t * shiftPerFramePx;
+    const lum = lums[t];
+    const eCur = esfs[t];
+    for (let y = 4; y < height - 4; y++) {
+      const ex = cx + (y + 0.5 - cy) * slope;
+      const xLo = Math.max(2, Math.floor(ex - bandHalfWidthPx));
+      const xHi = Math.min(width - 3, Math.ceil(ex + bandHalfWidthPx));
+      for (let x = xLo; x <= xHi; x++) {
+        const s = x + 0.5 - ex;
+        const bf = (s + halfW) * invBin - 0.5;
+        const b0 = Math.max(0, Math.min(numBins - 2, Math.floor(bf)));
+        const frac = Math.max(0, Math.min(1, bf - b0));
+        const m0 = Number.isNaN(eCur[b0]) ? meanEsf[b0] : eCur[b0];
+        const m1 = Number.isNaN(eCur[b0 + 1]) ? meanEsf[b0 + 1] : eCur[b0 + 1];
+        if (!Number.isNaN(m0) && !Number.isNaN(m1)) {
+          const pred = m0 + (m1 - m0) * frac;
+          const dr = (lum[y * width + x] - pred) / contrast;
+          sSqSum += dr * dr;
+          count++;
+        }
+      }
+    }
+  }
+  const phaseSpreadRms = count > 0 ? Math.sqrt(sSqSum / count) : 0;
+  const edgeWobbleRms = Math.hypot(esfTemporalRms, phaseSpreadRms);
+
+  // Also check per-frame fitted centroid residual vs linear expected shift.
+  const intercepts = [];
+  const perFrameMeanDx = [];
+  for (let t = 0; t < T; t++) {
+    const lum = lums[t];
+    const cx = edgeX0 + t * shiftPerFramePx;
+    let errSq = 0;
+    let errSigned = 0;
+    let rows = 0;
+    for (let y = 6; y < height - 6; y++) {
+      const ex = cx + (y + 0.5 - cy) * slope;
+      const xLo = Math.max(2, Math.floor(ex - 5));
+      const xHi = Math.min(width - 3, Math.ceil(ex + 5));
+      let wSum = 0;
+      let wxSum = 0;
+      const row = y * width;
+      for (let x = xLo; x <= xHi; x++) {
+        const g = Math.abs(lum[row + x + 1] - lum[row + x - 1]);
+        wSum += g;
+        wxSum += g * (x + 0.5);
+      }
+      if (wSum > 1e-6) {
+        const estX = wxSum / wSum;
+        const dx = estX - ex;
+        errSq += dx * dx;
+        errSigned += dx;
+        rows++;
+      }
+    }
+    if (rows > 0) {
+      intercepts.push(Math.sqrt(errSq / rows));
+      perFrameMeanDx.push(roundMetric(errSigned / rows, 3));
+    }
+  }
+  const centroidWobblePx =
+    intercepts.length > 0 ? intercepts.reduce((a, b) => a + b, 0) / intercepts.length : 0;
+
+  return {
+    frames: T,
+    samples: count,
+    edgeWobbleRms: roundMetric(edgeWobbleRms, 5),
+    esfTemporalRms: roundMetric(esfTemporalRms, 5),
+    phaseSpreadRms: roundMetric(phaseSpreadRms, 5),
+    centroidWobblePx: roundMetric(centroidWobblePx, 4),
+    perFrameMeanDx,
+    wobblePass: edgeWobbleRms <= maxEdgeWobbleRms,
+  };
+}
+
+/**
  * Evaluates a candidate <1.0x TSR run against the matched-domain 14-Pass FSR3 baseline and 1.0x reference gates.
  * Returns `{ passed, failures, summary }` without throwing so `TSR-a1` can record exact baseline debt while `TSR-a2`
  * asserts `failures.length === 0`.
@@ -338,9 +549,18 @@ export function evaluateTsrCandidateGates({
   candidateMovingEdge = null,
   referenceMovingEdge = null,
   native1xMovingEdge = null,
+  multiAngleEdges = null,
+  noiseGainReport = null,
+  edgeWobbleReport = null,
+  disocclusion3Frame = null,
+  opticalParallax = null,
   evalStartFrame = 64,
   maxRingingRatio = 0.03,
   maxSignedEnergyBias = 0.005,
+  maxNoiseGain = 1.05,
+  maxEdgeWobbleRms = 0.012,
+  maxDisoccFrame3Err = 0.01,
+  minParallaxReduction = 0.7,
   minMtf50RetentionVsRef = 0.95,
   minMtf50RetentionVsNative1x = 0.85,
   minMovingMtf50RetentionVsNative1x = 0.80,
@@ -375,10 +595,8 @@ export function evaluateTsrCandidateGates({
         );
       }
     }
-    if (
-      Math.abs(candMeans.signedEnergy) >
-      Math.max(maxSignedEnergyBias, Math.abs(refMeans.signedEnergy) + 0.001)
-    ) {
+    // V4 strict absolute energy conservation gate: never relax signedEnergyBias to match FSR3 drift.
+    if (Math.abs(candMeans.signedEnergy) > maxSignedEnergyBias) {
       failures.push(
         `${familyName}/ROI${roi}/signedEnergyBias: |${roundMetric(candMeans.signedEnergy, 5)}| > ${maxSignedEnergyBias}`,
       );
@@ -434,11 +652,56 @@ export function evaluateTsrCandidateGates({
     minMovingMtf50RetentionVsNative1x,
   );
 
+  // V4 additional hard gates (multi-angle 5/15/30 deg, NoiseGain <= 1.05x, EdgeWobbleRMS <= 0.012, 3f disocc, optical parallax).
+  const multiAngleVerdicts = {};
+  if (multiAngleEdges && typeof multiAngleEdges === "object") {
+    for (const [angleTag, entry] of Object.entries(multiAngleEdges)) {
+      const minRatio = entry.moving ? minMovingMtf50RetentionVsNative1x : minMtf50RetentionVsNative1x;
+      multiAngleVerdicts[angleTag] = evalSingleEdge(
+        `edge-${angleTag}`,
+        entry.candidate,
+        entry.reference ?? null,
+        entry.native1x ?? null,
+        minRatio,
+      );
+    }
+  }
+  if (noiseGainReport && noiseGainReport.noiseGain > maxNoiseGain) {
+    failures.push(`${familyName}/noiseGain: ${noiseGainReport.noiseGain} > ${maxNoiseGain}`);
+  }
+  if (edgeWobbleReport && edgeWobbleReport.edgeWobbleRms > maxEdgeWobbleRms) {
+    failures.push(`${familyName}/edgeWobbleRms: ${edgeWobbleReport.edgeWobbleRms} > ${maxEdgeWobbleRms}`);
+  }
+  if (disocclusion3Frame) {
+    if (disocclusion3Frame.frame3Residual > maxDisoccFrame3Err) {
+      failures.push(
+        `${familyName}/disocclusion3Frame: frame3Residual ${roundMetric(disocclusion3Frame.frame3Residual, 5)} > ${maxDisoccFrame3Err}`,
+      );
+    }
+    if (
+      disocclusion3Frame.resurrectionNetWin === false
+    ) {
+      failures.push(
+        `${familyName}/resurrectionFrame0: no net win (on=${roundMetric(disocclusion3Frame.frame0ResOn, 5)} vs off=${roundMetric(disocclusion3Frame.frame0ResOff, 5)})`,
+      );
+    }
+  }
+  if (opticalParallax && opticalParallax.errorReduction < minParallaxReduction) {
+    failures.push(
+      `${familyName}/opticalParallax: reduction ${roundMetric(opticalParallax.errorReduction, 4)} < ${minParallaxReduction}`,
+    );
+  }
+
   return {
     passed: failures.length === 0,
     failures,
     roiSummaries,
     edgeVerdict,
     movingEdgeVerdict,
+    multiAngleVerdicts,
+    noiseGainReport,
+    edgeWobbleReport,
+    disocclusion3Frame,
+    opticalParallax,
   };
 }

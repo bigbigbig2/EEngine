@@ -151,12 +151,48 @@ test("ISO 12233 slanted-edge MTF50 & Overshoot: separates true sharpness from un
   assert.ok(ringed.ringingRatio > 0.03);
 });
 
-test("video-parity parseVideoArgs defaults t2Samples to integer Halton period 32 and supports --domain taa-output", () => {
+test("V1/V3 video-parity parseVideoArgs defaults domain to post-translucency, integer Halton t2Samples & settle", () => {
   const def = parseVideoArgs([]);
-  assert.equal(def.t2Samples, 32);
-  assert.equal(def.domain, "display");
-  const taaDom = parseVideoArgs(["--render-scale", "0.67", "--domain", "taa-output"]);
+  assert.equal(def.t2Samples, 16);
+  assert.equal(def.t2PerFrameSettle, 16);
+  assert.equal(def.domain, "post-translucency");
+  const taaDom = parseVideoArgs(["--render-scale", "0.67", "--domain", "taa-output", "--t2-samples", "32"]);
   assert.equal(taaDom.renderScale, 0.67);
   assert.equal(taaDom.domain, "taa-output");
+  assert.equal(taaDom.t2Samples, 32);
   assert.throws(() => parseVideoArgs(["--domain", "invalid"]), /unknown --domain/);
+});
+
+test("V2 physical disocclusionBand: keeps moving foreground in steady-motion and catches full 15 px wake", () => {
+  const prevDist = new Float32Array(N).fill(10);
+  const currDist = new Float32Array(N).fill(10);
+  const prevId = new Uint32Array(N).fill(1);
+  const currId = new Uint32Array(N).fill(1);
+  const vel = new Float32Array(N * 2);
+  for (let y = 20; y < 100; y++) {
+    for (let x = 30; x < 60; x++) { prevDist[y * W + x] = 2; prevId[y * W + x] = 2; }
+    for (let x = 45; x < 75; x++) {
+      currDist[y * W + x] = 2;
+      currId[y * W + x] = 2;
+      vel[(y * W + x) * 2] = 15;
+    }
+  }
+  const { band, mode } = disocclusionBand(W, H, currDist, vel, { prevDist, currId, prevId });
+  assert.equal(mode, "physical-reprojection");
+  for (let x = 32; x <= 43; x++) {
+    assert.equal(band[60 * W + x], 1, `wake pixel x=${x} missed by disocclusionBand`);
+  }
+  for (let x = 48; x <= 72; x++) {
+    assert.equal(band[60 * W + x], 0, `moving foreground interior x=${x} wrongly carved out`);
+  }
+});
+
+test("V2 detectSharpness: masking a flat region does not inject artificial boundary Laplacian energy", () => {
+  const flat = new Float32Array(N * 3).fill(0.5);
+  const band = new Uint8Array(N);
+  for (let y = 20; y < 80; y++) for (let x = 40; x < 100; x++) band[y * W + x] = 1;
+  const m = detectSharpness({ width: W, height: H, live: flat, settled: flat, band }).metrics;
+  assert.equal(m.tiles, 0, "masked flat image must produce 0 energetic tiles");
+  const tex = detectSharpness({ width: W, height: H, live: truth, settled: truth, band }).metrics;
+  assert.ok(Math.abs(tex.sharpRatioMedian - 1) < 1e-6);
 });

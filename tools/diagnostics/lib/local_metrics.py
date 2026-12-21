@@ -320,6 +320,106 @@ def export_1to1_crops(out_path, eng_rgb, ref_rgb, heat_u8, err, band, rois, top=
     return {"file": os.path.basename(out_path), "crops": crop_records}
 
 
+def export_4x_comparison_collage(
+    out_path,
+    ref_rgb,
+    live_rgb,
+    heat_u8,
+    err,
+    band,
+    rois,
+    *,
+    live_1x_rgb=None,
+    live_label="0.67x",
+    top=4,
+    crop_size=64,
+    zoom=4,
+    title_prefix="",
+):
+    """Export lossless 4x nearest-neighbor zoomed side-by-side collage:
+      - 4-panel `[T2 | 1.0x | 0.67x | FLIP]` when `live_1x_rgb` is provided;
+      - 3-panel `[T2 | Live | FLIP]` otherwise.
+    Every pixel renders as a sharp 4x4 block so subpixel halos, ringing, crawl, and ghosts are unmistakable.
+    """
+    h, w = err.shape
+    cs = min(int(crop_size), h, w)
+    if cs < 16:
+        return None
+    z = max(2, int(zoom))
+    ps = cs * z
+    selected = []
+    for r in (rois or []):
+        if len(selected) >= top:
+            break
+        selected.append({"x": r["x"], "y": r["y"], "size": r["size"], "mean": r["mean"], "tag": r.get("tag", f"ROI#{len(selected)+1}")})
+    if band is not None and band.any():
+        edge_rois = worst_rois(err, top=2, mask=band)
+        for er in edge_rois:
+            cx, cy = er["x"] + er["size"] // 2, er["y"] + er["size"] // 2
+            covered = any(abs(cx - (s["x"] + s["size"] // 2)) < cs // 2 and abs(cy - (s["y"] + s["size"] // 2)) < cs // 2 for s in selected)
+            if not covered:
+                if len(selected) >= top:
+                    selected[-1] = {"x": er["x"], "y": er["y"], "size": er["size"], "mean": er["mean"], "tag": "EDGE#1"}
+                else:
+                    selected.append({"x": er["x"], "y": er["y"], "size": er["size"], "mean": er["mean"], "tag": "EDGE#1"})
+                break
+    if not selected:
+        selected.append({"x": max(0, (w - ROI_SIZE) // 2), "y": max(0, (h - ROI_SIZE) // 2), "size": min(ROI_SIZE, w, h), "mean": round(float(err.mean()), 4), "tag": "CENTER"})
+
+    has_1x = live_1x_rgb is not None and live_1x_rgb.shape == ref_rgb.shape
+    cols = 4 if has_1x else 3
+    hdr_h = 26
+    gap = 6
+    row_h = hdr_h + ps + gap
+    col_w = ps * cols + gap * (cols - 1)
+    canvas = np.full((row_h * len(selected) + gap, col_w + gap * 2, 3), 24, dtype=np.uint8)
+    crop_records = []
+
+    def zoom_patch(img):
+        return cv2.resize(img, (ps, ps), interpolation=cv2.INTER_NEAREST)
+
+    for idx, item in enumerate(selected):
+        cx = item["x"] + item["size"] // 2
+        cy = item["y"] + item["size"] // 2
+        x0 = max(0, min(w - cs, cx - cs // 2))
+        y0 = max(0, min(h - cs, cy - cs // 2))
+        x1, y1 = x0 + cs, y0 + cs
+        c_ref = zoom_patch(ref_rgb[y0:y1, x0:x1])
+        c_live = zoom_patch(live_rgb[y0:y1, x0:x1])
+        c_heat = zoom_patch(heat_u8[y0:y1, x0:x1])
+        c_err = err[y0:y1, x0:x1]
+        panels = [(c_ref, "T2")]
+        if has_1x:
+            panels.append((zoom_patch(live_1x_rgb[y0:y1, x0:x1]), "1.0x"))
+            panels.append((c_live, live_label))
+        else:
+            panels.append((c_live, live_label))
+        panels.append((c_heat, "FLIP"))
+
+        ry = gap + idx * row_h
+        label = f"{title_prefix}{item['tag']} ({x0},{y0}) {z}x | roiMean={item['mean']:.4f} cropP95={float(np.percentile(c_err, 95)):.4f}"
+        cv2.putText(canvas, label, (gap + 2, ry + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 235, 235), 1, cv2.LINE_AA)
+        py = ry + hdr_h
+        for k, (panel, name) in enumerate(panels):
+            px = gap + k * (ps + gap)
+            canvas[py:py + ps, px:px + ps] = panel
+            cv2.rectangle(canvas, (px, py), (px + 72, py + 18), (16, 16, 16), -1)
+            cv2.putText(canvas, name, (px + 4, py + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (240, 240, 240), 1, cv2.LINE_AA)
+
+        crop_records.append({
+            "tag": item["tag"],
+            "x0": int(x0),
+            "y0": int(y0),
+            "size": int(cs),
+            "zoom": int(z),
+            "roiMean": round(float(item["mean"]), 4),
+            "cropP95": round(float(np.percentile(c_err, 95)), 4),
+        })
+
+    write_png(out_path, canvas)
+    return {"file": os.path.basename(out_path), "panels": [p[1] for p in panels], "crops": crop_records}
+
+
 def self_test():
     """Self-verify edge band union (smooth penumbra + engine-only stairs), local verdict, jitter, and 1:1 crops."""
     import tempfile

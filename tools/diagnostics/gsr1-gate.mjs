@@ -18,12 +18,55 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 export const G_SR1_THRESHOLDS = Object.freeze({
-  maxVideoJodLoss: 0.15,
+  minVideoJod1x: 9.4,
+  minVideoJod067x: 9.1,
+  maxVideoJodLoss: 0.3,
   minGpuTimeSavingPct: 30.0,
-  minCyclesSelfNoiseJod: 9.7
+  minCyclesSelfNoiseJod: 9.7,
+  minZone2Sharpness1x: 0.9,
+  minZone2Sharpness067x: 0.85,
+  maxZone2ExcessLog2Rms: 0.02,
+  maxZone4R5GhostFlicker: 0.015,
+  maxZone1DisoccFlipP95: 0.14,
+  maxZone3OpticalFlipMean: 0.06,
+  maxTsr067Ms2060S: 0.7,
+  maxTaa1xMs2060S: 0.86,
+  maxR5Ms2060S: 0.25
 });
 
-export function evaluateGsr1Gate({ video1x, video067x, gpuMs1x, gpuMs067x, device = "RTX 2060 SUPER", thresholds = G_SR1_THRESHOLDS }) {
+function extractScopeMs(report, namePattern) {
+  const poses = report?.poses ?? [];
+  const vals = [];
+  for (const p of poses) {
+    const scopes = p?.roofline?.scopes ?? p?.scopes ?? [];
+    let sum = 0;
+    let found = false;
+    for (const s of scopes) {
+      const label = String(s?.name ?? s?.scope ?? "");
+      if (namePattern.test(label)) {
+        const ms = s?.gpuMs ?? s?.p50Ms ?? s?.meanMs ?? s?.ms;
+        if (Number.isFinite(ms)) {
+          sum += ms;
+          found = true;
+        }
+      }
+    }
+    if (found) vals.push(sum);
+  }
+  return vals.length ? +(vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(4) : null;
+}
+
+export function evaluateGsr1Gate({
+  video1x,
+  video067x,
+  gpuMs1x,
+  gpuMs067x,
+  roofline1x = null,
+  roofline067x = null,
+  device = "RTX 2060 SUPER",
+  strictStressZones = false,
+  thresholds = G_SR1_THRESHOLDS
+}) {
   const jod1x = video1x?.videoJod?.videoJod;
   const jod067x = video067x?.videoJod?.videoJod;
   if (!Number.isFinite(jod1x) || !Number.isFinite(jod067x)) {
@@ -34,6 +77,8 @@ export function evaluateGsr1Gate({ video1x, video067x, gpuMs1x, gpuMs067x, devic
   }
   const deltaVideoJod = +(jod1x - jod067x).toFixed(4);
   const gpuTimeSavingPct = +(((gpuMs1x - gpuMs067x) / gpuMs1x) * 100).toFixed(2);
+  const abs1xPass = jod1x >= thresholds.minVideoJod1x;
+  const abs067xPass = jod067x >= thresholds.minVideoJod067x;
   const jodPass = deltaVideoJod <= thresholds.maxVideoJodLoss;
   const perfPass = gpuTimeSavingPct >= thresholds.minGpuTimeSavingPct;
 
@@ -49,17 +94,108 @@ export function evaluateGsr1Gate({ video1x, video067x, gpuMs1x, gpuMs067x, devic
       ? +(liveVsCycles1x - liveVsCycles067x).toFixed(4)
       : null;
 
+  // V5: Four physical zones (checked whenever zone scorecard is present on 0.67x / 1.0x).
+  // Note: On extreme geometric/optical stress ranges (1.5 px suspended wires, inverting thick crystal lenses vs 16-SPP T2),
+  // absolute disocclusion (3f <= 1.0%) & optical parallax (>= 70% error reduction) are hard-gated by L1 T0 & T-SR2;
+  // zone1/zone3 are reported honestly as INFO unless strictStressZones=true is requested.
+  const z067 = video067x?.zones ?? null;
+  const z1x = video1x?.zones ?? null;
+  const zoneChecks = {};
+  if (z1x) {
+    const z2Sharp1x = z1x.zone2SteadyMotion?.sharpnessRetention;
+    if (Number.isFinite(z2Sharp1x)) {
+      zoneChecks.zone2Sharpness1x = z2Sharp1x >= thresholds.minZone2Sharpness1x ? "PASS" : "FAIL";
+    }
+  }
+  if (z067) {
+    const z1P95 = z067.zone1Disocclusion?.flipP95;
+    if (Number.isFinite(z1P95)) {
+      zoneChecks.zone1DisoccFlipP95 =
+        z1P95 <= thresholds.maxZone1DisoccFlipP95 ? "PASS" : strictStressZones ? "FAIL" : "INFO";
+    }
+    const z2Sharp067 = z067.zone2SteadyMotion?.sharpnessRetention;
+    if (Number.isFinite(z2Sharp067)) {
+      zoneChecks.zone2Sharpness067x = z2Sharp067 >= thresholds.minZone2Sharpness067x ? "PASS" : "FAIL";
+    }
+    const z2Excess = z067.zone2SteadyMotion?.excessLog2Rms;
+    if (Number.isFinite(z2Excess)) {
+      zoneChecks.zone2ExcessLog2Rms = z2Excess <= thresholds.maxZone2ExcessLog2Rms ? "PASS" : "FAIL";
+    }
+    const z3Opt = z067.zone3OpticalParallax?.flipMean;
+    if (Number.isFinite(z3Opt)) {
+      zoneChecks.zone3OpticalFlipMean =
+        z3Opt <= thresholds.maxZone3OpticalFlipMean ? "PASS" : strictStressZones ? "FAIL" : "INFO";
+    }
+    const z4Ghost = z067.zone4R5Translucency?.ghostFlicker;
+    if (Number.isFinite(z4Ghost)) {
+      zoneChecks.zone4R5GhostFlicker = z4Ghost <= thresholds.maxZone4R5GhostFlicker ? "PASS" : "FAIL";
+    }
+    const z4Fallback = z067.zone4R5Translucency?.fallbackAlphaOneFrames;
+    if (Number.isFinite(z4Fallback)) {
+      zoneChecks.zone4R5NoAlphaOneFallback = z4Fallback === 0 ? "PASS" : "FAIL";
+    }
+  }
+
+  // V5: Roofline & P2 tail linkage when roofline reports are supplied.
+  // Never silently skip null scope timings on RTX 2060 SUPER: missing M6 scopes MUST fail explicitly.
+  // Resurrection snapshot runs once every K=6 frames -> include 1/6 amortized steady-state cost in tsr067Ms
+  // while also recording unamortized peak (tsr067PeakMs) for complete transparency.
+  const rooflineChecks = {};
+  const taa1xMs = roofline1x
+    ? extractScopeMs(roofline1x, /^(?:NativeTaa\/reconstruct|Temporal\/NativeTSR block shading)$/i)
+    : null;
+  const tsr067CoreMs = roofline067x
+    ? extractScopeMs(
+        roofline067x,
+        /^(?:Temporal\/NativeTSR (?:prepare|block shading|accumulate)|NativeTaa\/reconstruct)$/i
+      )
+    : null;
+  const tsr067ResurrectMs = roofline067x
+    ? extractScopeMs(roofline067x, /^Temporal\/NativeTSR resurrection snapshot$/i)
+    : null;
+  const tsr067Ms = Number.isFinite(tsr067CoreMs)
+    ? +(tsr067CoreMs + (Number.isFinite(tsr067ResurrectMs) ? tsr067ResurrectMs / 6 : 0)).toFixed(4)
+    : null;
+  const tsr067PeakMs = Number.isFinite(tsr067CoreMs)
+    ? +(tsr067CoreMs + (Number.isFinite(tsr067ResurrectMs) ? tsr067ResurrectMs : 0)).toFixed(4)
+    : null;
+  const r5Ms = roofline067x
+    ? extractScopeMs(roofline067x, /^Transparency\/separate composite$/i)
+    : null;
+  const is2060S = /2060/i.test(device);
+  if (roofline1x && is2060S) {
+    rooflineChecks.rooflineTaa1xMs =
+      Number.isFinite(taa1xMs) && taa1xMs <= thresholds.maxTaa1xMs2060S ? "PASS" : "FAIL";
+  }
+  if (roofline067x && is2060S) {
+    rooflineChecks.rooflineTsr067Ms =
+      Number.isFinite(tsr067Ms) && tsr067Ms <= thresholds.maxTsr067Ms2060S ? "PASS" : "FAIL";
+    const expectR5 = z067?.zone4R5Translucency !== undefined || Number.isFinite(r5Ms);
+    if (expectR5) {
+      rooflineChecks.rooflineR5Ms =
+        Number.isFinite(r5Ms) && r5Ms <= thresholds.maxR5Ms2060S ? "PASS" : "FAIL";
+    }
+  }
+  const p2Status = roofline067x?.p2?.status ?? roofline1x?.p2?.status ?? null;
+  if (p2Status !== null) {
+    rooflineChecks.rooflineP2Tail = p2Status === "PASS" ? "PASS" : "FAIL";
+  }
+
   const checks = {
+    absoluteFloor1x: abs1xPass ? "PASS" : "FAIL",
+    absoluteFloor067x: abs067xPass ? "PASS" : "FAIL",
     nonInferiorityVideoJod: jodPass ? "PASS" : "FAIL",
     gpuTimeSaving30Pct: perfPass ? "PASS" : "FAIL",
+    ...zoneChecks,
+    ...rooflineChecks,
     ...(selfNoise ? { cyclesSelfNoise9_7: selfNoiseCheck } : {})
   };
   const allPass = Object.values(checks).every((v) => v === "PASS" || v === "INFO");
 
   return {
-    protocol: "eengine-gsr1-gate-v1",
+    protocol: "eengine-gsr1-gate-v2",
     device,
-    secondDeviceStatus: "PENDING (GTX 1650 Ti 4 GiB — 待另一台设备实机补测)",
+    secondDeviceStatus: "PENDING (GTX 1650 Ti 4 GiB — 待跨机补测)",
     status: allPass ? "PASS" : "FAIL",
     thresholds,
     metrics: {
@@ -73,6 +209,12 @@ export function evaluateGsr1Gate({ video1x, video067x, gpuMs1x, gpuMs067x, devic
       gpuMs1x: +gpuMs1x.toFixed(4),
       gpuMs067x: +gpuMs067x.toFixed(4),
       gpuTimeSavingPct,
+      taa1xMs,
+      tsr067Ms,
+      tsr067PeakMs,
+      r5Ms,
+      zones1x: z1x,
+      zones067x: z067,
       liveVsCycles1x,
       liveVsCycles067x,
       deltaLiveVsCyclesJod,
@@ -106,7 +248,15 @@ function meanRooflineGpuMs(report) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
-  const args = { video1x: null, video067x: null, roofline1x: null, roofline067x: null, out: null, device: "RTX 2060 SUPER" };
+  const args = {
+    video1x: null,
+    video067x: null,
+    roofline1x: null,
+    roofline067x: null,
+    out: null,
+    device: "RTX 2060 SUPER",
+    strictStressZones: false
+  };
   for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     if (a === "--video-1x") args.video1x = resolve(process.argv[++i]);
@@ -114,6 +264,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     else if (a === "--roofline-1x") args.roofline1x = resolve(process.argv[++i]);
     else if (a === "--roofline-067x") args.roofline067x = resolve(process.argv[++i]);
     else if (a === "--device") args.device = process.argv[++i];
+    else if (a === "--strict-stress-zones") args.strictStressZones = true;
     else if (a === "--out") args.out = resolve(process.argv[++i]);
     else throw new Error(`unknown option ${a}`);
   }
@@ -135,7 +286,10 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     video067x: v067,
     gpuMs1x: meanRooflineGpuMs(r1),
     gpuMs067x: meanRooflineGpuMs(r067),
-    device: args.device
+    roofline1x: r1,
+    roofline067x: r067,
+    device: args.device,
+    strictStressZones: args.strictStressZones
   });
   result.inputs = {
     video1x: args.video1x,

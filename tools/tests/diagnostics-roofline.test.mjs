@@ -317,7 +317,7 @@ test("NativeTaa and 3-Pass NativeTSR scopes enforce single-output rgba16f write 
 
   const taa1x = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "NativeTaa/reconstruct", p50Ms: 0.45 }, gpu, ctx1x);
   assert.equal(taa1x.modeled, true);
-  assert.equal(taa1x.writeMiB, +(1920 * 1080 * 8 / 1048576).toFixed(3), "single histories.color[writeIndex] rgba16f write");
+  assert.equal(taa1x.writeMiB, +(1920 * 1080 * 10 / 1048576).toFixed(3), "unified 1:1 writes output_history rgba16f (8 B) + rg8unorm convergence (2 B)");
 
   const prep = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "Temporal/NativeTSR prepare", p50Ms: 0.25 }, gpu, ctx067);
   const block = computeScopeRoofline({ owner: "NativeTaaRuntime", name: "Temporal/NativeTSR block shading", p50Ms: 0.04 }, gpu, ctx067);
@@ -326,6 +326,6 @@ test("NativeTaa and 3-Pass NativeTSR scopes enforce single-output rgba16f write 
   assert.equal(block.modeled, true);
   assert.equal(accum.modeled, true);
   assert.equal(block.activeElements, Math.ceil(ctx067.internalWidth / 4) * Math.ceil(ctx067.internalHeight / 4));
-  assert.equal(accum.writeMiB, +(1920 * 1080 * 9 / 1048576).toFixed(3), "accumulate writes single output_history rgba16f (8 B) + next_convergence r8unorm (1 B)");
+  assert.equal(accum.writeMiB, +(1920 * 1080 * 10 / 1048576).toFixed(3), "accumulate writes single output_history rgba16f (8 B) + next_convergence rg8unorm (2 B)");
   assert.ok(block.tFloorMs < prep.tFloorMs && block.tFloorMs < accum.tFloorMs);
 });

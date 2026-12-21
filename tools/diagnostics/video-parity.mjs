@@ -33,8 +33,9 @@ export function parseVideoArgs(argv) {
     fps: 60,
     renderScale: 1.0,
     dynamics: "all", // "all" | "off" | "box" | "shutter" | "lights"
-    t2Samples: 32, // integer multiple of Halton periods (8 / 16 / 32) to eliminate fractional-phase bias
-    domain: "display", // "display" (linear_hdr) | "taa-output" (CaptureTaps taa.output -> post_taa_hdr)
+    t2Samples: 16, // integer multiple of Halton periods (8 / 16 / 32) to eliminate fractional-phase bias
+    t2PerFrameSettle: 16, // V3: dt=0 frozen frames after stepping dt so GI/SSSR/Fog settle before Halton SSAA
+    domain: "post-translucency", // V1 default: "post-translucency" (post_translucency_hdr) | "display" (linear_hdr) | "taa-output" (post_taa_hdr)
     warmFrames: 240,
     cyclesEvery: 0,
     cyclesSamples: 128,
@@ -43,7 +44,10 @@ export function parseVideoArgs(argv) {
     renderScaleSwitch: false,
     lighting: null,
     outDir: null,
-    metricsOnly: null
+    metricsOnly: null,
+    compare1x: null,
+    saveT2: null,
+    reuseT2: null
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -54,10 +58,13 @@ export function parseVideoArgs(argv) {
     else if (a === "--render-scale") o.renderScale = Number(argv[++i]);
     else if (a === "--dynamics") o.dynamics = argv[++i];
     else if (a === "--lighting") o.lighting = argv[++i];
-    else if (a === "--t2-samples") o.t2Samples = Math.max(4, Number(argv[++i]));
+    else if (a === "--t2-samples") o.t2Samples = Math.max(8, Number(argv[++i]));
+    else if (a === "--t2-per-frame-settle") o.t2PerFrameSettle = Math.max(0, Number(argv[++i]));
     else if (a === "--domain") {
       const dom = argv[++i];
-      if (dom !== "display" && dom !== "taa-output") throw new Error(`unknown --domain ${dom} (expected display|taa-output)`);
+      if (dom !== "post-translucency" && dom !== "display" && dom !== "taa-output") {
+        throw new Error(`unknown --domain ${dom} (expected post-translucency|display|taa-output)`);
+      }
       o.domain = dom;
     }
     else if (a === "--warm-frames") o.warmFrames = Math.max(16, Number(argv[++i]));
@@ -68,6 +75,9 @@ export function parseVideoArgs(argv) {
     else if (a === "--render-scale-switch") o.renderScaleSwitch = true;
     else if (a === "--out") o.outDir = resolve(argv[++i]);
     else if (a === "--metrics-only") o.metricsOnly = resolve(argv[++i]);
+    else if (a === "--compare-1x") o.compare1x = resolve(argv[++i]);
+    else if (a === "--save-t2") o.saveT2 = resolve(argv[++i]);
+    else if (a === "--reuse-t2") o.reuseT2 = resolve(argv[++i]);
     else throw new Error(`unknown option ${a}`);
   }
   return o;
@@ -158,26 +168,63 @@ async function waitPreparedAtFrozenTime(session, adapter, { timeoutMs = 20_000 }
   throw new Error(`video-parity: renderer did not produce prepared audit products within ${timeoutMs} ms at frozen time`);
 }
 
+function resampleUint32Nearest(src, srcW, srcH, dstW, dstH) {
+  if (!src) return null;
+  if (srcW === dstW && srcH === dstH) return Uint32Array.from(src);
+  const out = new Uint32Array(dstW * dstH);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor(((y + 0.5) * srcH) / dstH));
+    const sRow = sy * srcW;
+    const dRow = y * dstW;
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, Math.floor(((x + 0.5) * srcW) / dstW));
+      out[dRow + x] = src[sRow + sx];
+    }
+  }
+  return out;
+}
+
+function encodeMaskRgba(mask, width, height) {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    const v = mask[i] ? 255 : 0;
+    rgba[i * 4] = v;
+    rgba[i * 4 + 1] = v;
+    rgba[i * 4 + 2] = v;
+    rgba[i * 4 + 3] = 255;
+  }
+  return rgba;
+}
+
 async function lockSharedDisplayTransform(session) {
-  // Ensure auto-exposure does not drift independently between Pass 1 (Live FSR3/TAA) and Pass 2 (T2 Reference).
-  const locked = await session.page.evaluate(() => {
+  // Ensure auto-exposure does not drift independently between Pass 1 (Live TSR/TAA) and Pass 2 (T2 Reference).
+  const lockedExposure = await session.page.evaluate(() => {
     const r = globalThis.__EENGINE_ECP__?.renderer;
-    if (!r) return null;
+    if (!r) return 1.0;
+    const cur = typeof r.fixedExposure === "number" && r.fixedExposure > 0 ? r.fixedExposure : 1.0;
     if (r.autoExposureEnabled) {
-      const cur = typeof r.fixedExposure === "number" && r.fixedExposure > 0 ? r.fixedExposure : 1.0;
       r.setAutoExposure?.(false, cur);
     }
-    return true;
+    return cur;
   });
   try {
     const state = await captureDisplayState(session);
     const view = await engineDisplayTransform(REPO_ROOT, state);
-    return { mode: "engine-lut", info: view.info, apply: (hdr, w, h) => view.apply(hdr, w, h), locked };
+    return { mode: "engine-lut", info: view.info, apply: (hdr, w, h) => view.apply(hdr, w, h), locked: true, lockedExposure };
   } catch {
     const ch = await captureChannels(session, ["linear_hdr"], { float32: false });
     const exp = referenceExposure(pick(ch.linear_hdr, [0, 1, 2]));
-    return { mode: "reinhard-fallback", info: { exposure: exp, toneMapping: "reinhard-srgb" }, apply: (hdr, w, h) => fallbackTonemapRgba(hdr, w, h, exp), locked };
+    return { mode: "reinhard-fallback", info: { exposure: exp, toneMapping: "reinhard-srgb" }, apply: (hdr, w, h) => fallbackTonemapRgba(hdr, w, h, exp), locked: true, lockedExposure };
   }
+}
+
+async function relockExposure(session, lockedExposure) {
+  await session.page.evaluate((exp) => {
+    const r = globalThis.__EENGINE_ECP__?.renderer;
+    if (r && typeof r.setAutoExposure === "function") {
+      r.setAutoExposure(false, exp);
+    }
+  }, lockedExposure);
 }
 
 async function main() {
@@ -187,7 +234,9 @@ async function main() {
   if (!py?.ready || !existsSync(py.exe)) throw new Error("pythonAudit not ready in .local/tools/toolchain-manifest.json");
 
   if (args.metricsOnly) {
-    const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), args.metricsOnly], {
+    const pyArgs = [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), args.metricsOnly];
+    if (args.compare1x) pyArgs.push("--compare-1x", args.compare1x);
+    const r = spawnSync(py.exe, pyArgs, {
       encoding: "utf8",
       env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" },
       stdio: "inherit"
@@ -230,24 +279,40 @@ async function main() {
       keyframes.push({ id: p.id, position: resolved.position, target: resolved.target });
     }
 
-    // ---- Pass 1: Production continuous real-time sequence at requested renderScale (e.g. 0.67x FSR3 or 1.0x TAA) ----
+    // ---- Pass 1: Production continuous real-time sequence at requested renderScale (0.67x/1.0x/etc.) ----
     await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, args.lighting);
     const cam0 = evaluateCameraTrajectory(keyframes, 0, args.frames);
     await adapter.setPose(session, cam0);
     await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
-    const liveHdrChannel = args.domain === "taa-output" ? "post_taa_hdr" : "linear_hdr";
+    const usePostTranslucency = args.domain === "post-translucency";
+    const liveHdrChannel =
+      usePostTranslucency ? "post_translucency_hdr" : args.domain === "taa-output" ? "post_taa_hdr" : "linear_hdr";
     await session.ecp("perf", "set_effects", { renderScale: args.renderScale, temporal: true });
-    if (args.domain === "taa-output") {
+    if (usePostTranslucency) {
+      const st = await session.ecp("visual", "set_capture_taps", { taps: ["present.input"] });
+      if (!st.armed) throw new Error("video-parity: present.input tap could not be armed");
+    } else if (args.domain === "taa-output") {
       const st = await session.ecp("visual", "set_capture_taps", { taps: ["taa.output"] });
       if (!st.armed) throw new Error("video-parity: taa.output tap could not be armed");
     }
-    // Wait for async extent/upscale pipeline preparation (e.g. 0.67x FSR3/TSR) at dt=0 before warm-up frames.
+    // Wait for async extent/upscale pipeline preparation at dt=0 before warm-up frames.
     await waitPreparedAtFrozenTime(session, adapter);
     await adapter.step(session, args.warmFrames, 0); // converge GI & history at t = 0 without advancing dynamic clock
     const display = await lockSharedDisplayTransform(session);
 
-    log("pass1-live", { out: outRoot, frames: args.frames, fps: args.fps, renderScale: args.renderScale, domain: args.domain, dynamics: dynamicsPatch });
+    log("pass1-live", {
+      out: outRoot,
+      frames: args.frames,
+      fps: args.fps,
+      renderScale: args.renderScale,
+      domain: args.domain,
+      liveHdrChannel,
+      lockedExposure: display.lockedExposure,
+      dynamics: dynamicsPatch
+    });
+    const hookName = adapter.hookName ?? (caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab");
     const liveSeq = [];
+    const r5TelemetryTimeline = [];
     let outW = 0, outH = 0, internalW = 0, internalH = 0;
     const scaleTimeline = [];
     for (let f = 0; f < args.frames; f++) {
@@ -264,11 +329,13 @@ async function main() {
       const cam = evaluateCameraTrajectory(keyframes, f, args.frames);
       await session.page.evaluate(({ hook, pos, tgt, cut }) => {
         globalThis[hook].setCamera(pos, tgt, cut);
-      }, { hook: caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab", pos: cam.position, tgt: cam.target, cut: false });
+      }, { hook: hookName, pos: cam.position, tgt: cam.target, cut: false });
       await adapter.step(session, 1, dt);
-      const ch = await captureChannels(session, [liveHdrChannel, "depth_linear", "velocity"], { float32: false });
+      const ch = await captureChannels(session, [liveHdrChannel, "depth_linear", "velocity", "instance_id"], { float32: false });
       const liveHdr = ch[liveHdrChannel];
       if (!liveHdr?.available) throw new Error(`video-parity: channel ${liveHdrChannel} unavailable (${liveHdr?.reason ?? "unknown"})`);
+      const r5Tel = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?.inspectAuditProducts?.()?.separateTranslucency ?? null);
+      if (r5Tel) r5TelemetryTimeline.push({ frame: f, ...r5Tel });
       outW = liveHdr.width;
       outH = liveHdr.height;
       internalW = ch.depth_linear.width;
@@ -280,52 +347,171 @@ async function main() {
             scaleValues: [outW / ch.velocity.width, outH / ch.velocity.height]
           })
         : null;
+      const instanceId = ch.instance_id?.available
+        ? resampleUint32Nearest(ch.instance_id.words, ch.instance_id.width, ch.instance_id.height, outW, outH)
+        : null;
       const tag = String(f).padStart(3, "0");
       writeFileSync(join(framesDir, `f${tag}_engine.png`), encodePng(outW, outH, display.apply(hdr, outW, outH)));
-      liveSeq.push({ frame: f, hdr, dist, velocity });
+      liveSeq.push({ frame: f, hdr, dist, velocity, instanceId });
     }
-    if (args.domain === "taa-output") {
+    if (usePostTranslucency || args.domain === "taa-output") {
       await session.ecp("visual", "clear_capture_taps", {});
     }
     const liveShimmer = detectMotionShimmer({ width: outW, height: outH, frames: liveSeq });
 
-    // ---- Pass 2: Deterministic replay at Native 1.0x + T2 zero-amortization + frozen-time (dt=0) SSAA per frame ----
-    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, args.lighting);
-    await session.ecp("perf", "set_effects", { renderScale: 1.0, temporal: true });
-    await setT2(session, t2, true);
-    await adapter.setPose(session, cam0);
-    await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
-    await waitPreparedAtFrozenTime(session, adapter);
-    await adapter.step(session, args.warmFrames, 0);
-    // A3: T2 is a reference only after it reached a steady state at frozen time (variants live, no TAA restart).
-    const t2Settle = await settleT2(session, adapter);
-    log("pass2-t2-reference", { t2Samples: args.t2Samples, cyclesEvery: args.cyclesEvery, t2Settled: t2Settle.settled, t2SettleFrames: t2Settle.frames });
-    if (!t2Settle.settled) throw new Error(`T2 reference did not settle within ${t2Settle.frames} frozen frames: not a qualified reference`);
+    const t2Channel = usePostTranslucency ? "post_translucency_hdr" : "pre_taa_hdr";
     const perFrameSharpness = [];
     const refSeq = [];
+    const reuseMetaPath = args.reuseT2 ? join(args.reuseT2, "t2-meta.json") : null;
+    if (args.reuseT2 && (!reuseMetaPath || !existsSync(reuseMetaPath))) {
+      throw new Error(`--reuse-t2 missing t2-meta.json in ${args.reuseT2}`);
+    }
+    if (args.reuseT2) {
+      const meta = JSON.parse(readFileSync(reuseMetaPath, "utf8"));
+      const wantPoses = defaultPoseList.join(",");
+      const gotPoses = (meta.poses ?? []).join(",");
+      if (
+        meta.caseId !== args.caseId ||
+        gotPoses !== wantPoses ||
+        meta.frames !== args.frames ||
+        meta.fps !== args.fps ||
+        meta.t2Samples !== args.t2Samples ||
+        meta.t2PerFrameSettle !== args.t2PerFrameSettle ||
+        meta.domain !== args.domain ||
+        meta.width !== outW ||
+        meta.height !== outH ||
+        JSON.stringify(meta.dynamics) !== JSON.stringify(dynamicsPatch)
+      ) {
+        throw new Error(`--reuse-t2 metadata mismatch: ${JSON.stringify(meta)}`);
+      }
+      log("pass2-t2-reuse", { dir: args.reuseT2, frames: args.frames, t2Samples: args.t2Samples, t2Channel });
+      for (let f = 0; f < args.frames; f++) {
+        const tag = String(f).padStart(3, "0");
+        const buf = readFileSync(join(args.reuseT2, `f${tag}_ref.f32`));
+        const refHdr = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4).slice();
+        writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
+        refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, instanceId: liveSeq[f].instanceId });
+
+        const prevFrame = f > 0 ? liveSeq[f - 1] : null;
+        const disocc = disocclusionBand(outW, outH, liveSeq[f].dist, liveSeq[f].velocity, {
+          prevDist: prevFrame?.dist ?? null,
+          currId: liveSeq[f].instanceId ?? null,
+          prevId: prevFrame?.instanceId ?? null
+        });
+        const { band, maxVelocityPx } = disocc;
+        writeFileSync(join(framesDir, `f${tag}_disocc.png`), encodePng(outW, outH, encodeMaskRgba(band, outW, outH)));
+
+        const vel = liveSeq[f].velocity;
+        let steadyMoveCount = 0;
+        const steadyMoveMask = vel ? new Uint8Array(outW * outH) : null;
+        if (steadyMoveMask && vel) {
+          for (let i = 0; i < outW * outH; i++) {
+            if (!band[i] && Math.hypot(vel[i * 2], vel[i * 2 + 1]) >= 0.05) {
+              steadyMoveMask[i] = 1;
+              steadyMoveCount++;
+            }
+          }
+        }
+        const sh = detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band });
+        const shMove =
+          steadyMoveMask && steadyMoveCount >= 256
+            ? detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band, includeMask: steadyMoveMask })
+            : sh;
+        perFrameSharpness.push({
+          frame: f,
+          maxVelocityPx,
+          disoccMode: disocc.mode,
+          disoccFraction: +(band.reduce((s, v) => s + v, 0) / Math.max(1, outW * outH)).toFixed(5),
+          steadyMoveFraction: +(steadyMoveCount / Math.max(1, outW * outH)).toFixed(5),
+          sharpRatioMedian: sh.metrics.sharpRatioMedian,
+          sharpRatioP10: sh.metrics.sharpRatioP10,
+          steadyMoveSharpMedian: shMove.metrics.sharpRatioMedian
+        });
+      }
+    } else {
+    // ---- Pass 2: Deterministic replay at Native 1.0x + T2 zero-amortization + frozen-time (dt=0) settle & Halton SSAA ----
+    await setupDeterministicStart(session, adapter, caseDef, dynamicsPatch, args.lighting);
+    await session.ecp("perf", "set_effects", { renderScale: 1.0, temporal: true });
+    // V3: re-lock Pass 2 exposure to the exact locked exposure from Pass 1 so auto-exposure never drifts.
+    await relockExposure(session, display.lockedExposure);
+    await setT2(session, t2, true, { postTranslucency: usePostTranslucency });
+    await adapter.setPose(session, cam0);
+    await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+    await relockExposure(session, display.lockedExposure);
+    await waitPreparedAtFrozenTime(session, adapter);
+    await adapter.step(session, args.warmFrames, 0);
+    // A3/V3: T2 is a reference only after it reached a steady state at frozen time (variants live, no TAA restart).
+    const t2Settle = await settleT2(session, adapter, { postTranslucency: usePostTranslucency });
+    log("pass2-t2-reference", {
+      t2Samples: args.t2Samples,
+      t2PerFrameSettle: args.t2PerFrameSettle,
+      t2Channel,
+      cyclesEvery: args.cyclesEvery,
+      t2Settled: t2Settle.settled,
+      t2SettleFrames: t2Settle.frames
+    });
+    if (!t2Settle.settled) throw new Error(`T2 reference did not settle within ${t2Settle.frames} frozen frames: not a qualified reference`);
+    if (args.saveT2) {
+      mkdirSync(args.saveT2, { recursive: true });
+    }
     for (let f = 0; f < args.frames; f++) {
       const cam = evaluateCameraTrajectory(keyframes, f, args.frames);
       await session.page.evaluate(({ hook, pos, tgt }) => {
         globalThis[hook].setCamera(pos, tgt, false);
-      }, { hook: caseDef.adapter === "lighting-parity" ? "parityLab" : "giLab", pos: cam.position, tgt: cam.target });
+      }, { hook: hookName, pos: cam.position, tgt: cam.target });
       // Advance simulation by exactly 1 tick (dt = 1/fps) to match Pass 1's dynamic world state at frame f,
-      // then accumulate `t2Samples` jittered frames at frozen time (dt = 0) to eliminate temporal lag & aliasing.
+      // then V3: settle GI/SSSR/Fog at frozen time (dt=0) BEFORE averaging integer Halton cycle of t2Channel.
       await adapter.step(session, 1, dt);
-      // A3: average the jittered reconstruction INPUT (taa.input tap) at frozen time instead of the TAA output, so
-      // the reference carries no history from frame f-1 (plan V2 §2.2 step 5; was temporal:true + linear_hdr).
-      const acc = await accumulate(session, adapter, { pre_taa_hdr: [0, 1, 2] }, { frames: args.t2Samples, float32: false });
-      const refHdr = acc.mean.pre_taa_hdr;
+      const acc = await accumulate(
+        session,
+        adapter,
+        { [t2Channel]: [0, 1, 2] },
+        { frames: args.t2Samples, float32: false, perFrameSettle: args.t2PerFrameSettle }
+      );
+      const refHdr = acc.mean[t2Channel];
       const tag = String(f).padStart(3, "0");
+      if (args.saveT2) {
+        writeFileSync(join(args.saveT2, `f${tag}_ref.f32`), Buffer.from(refHdr.buffer, refHdr.byteOffset, refHdr.byteLength));
+      }
       writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
-      refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity });
+      refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, instanceId: liveSeq[f].instanceId });
 
-      const { band, maxVelocityPx } = disocclusionBand(outW, outH, liveSeq[f].dist, liveSeq[f].velocity);
+      // V2: True physical reprojection depth + ID disocclusion mask; moving foreground stays in steady-motion zone!
+      const prevFrame = f > 0 ? liveSeq[f - 1] : null;
+      const disocc = disocclusionBand(outW, outH, liveSeq[f].dist, liveSeq[f].velocity, {
+        prevDist: prevFrame?.dist ?? null,
+        currId: liveSeq[f].instanceId ?? null,
+        prevId: prevFrame?.instanceId ?? null
+      });
+      const { band, maxVelocityPx } = disocc;
+      writeFileSync(join(framesDir, `f${tag}_disocc.png`), encodePng(outW, outH, encodeMaskRgba(band, outW, outH)));
+
+      // Steady-motion zone mask: non-disoccluded pixels with |v| >= 0.05 px/f (includes moving foreground rigid bodies).
+      const vel = liveSeq[f].velocity;
+      let steadyMoveCount = 0;
+      const steadyMoveMask = vel ? new Uint8Array(outW * outH) : null;
+      if (steadyMoveMask && vel) {
+        for (let i = 0; i < outW * outH; i++) {
+          if (!band[i] && Math.hypot(vel[i * 2], vel[i * 2 + 1]) >= 0.05) {
+            steadyMoveMask[i] = 1;
+            steadyMoveCount++;
+          }
+        }
+      }
       const sh = detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band });
+      const shMove =
+        steadyMoveMask && steadyMoveCount >= 256
+          ? detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band, includeMask: steadyMoveMask })
+          : sh;
       perFrameSharpness.push({
         frame: f,
         maxVelocityPx,
+        disoccMode: disocc.mode,
+        disoccFraction: +(band.reduce((s, v) => s + v, 0) / Math.max(1, outW * outH)).toFixed(5),
+        steadyMoveFraction: +(steadyMoveCount / Math.max(1, outW * outH)).toFixed(5),
         sharpRatioMedian: sh.metrics.sharpRatioMedian,
-        sharpRatioP10: sh.metrics.sharpRatioP10
+        sharpRatioP10: sh.metrics.sharpRatioP10,
+        steadyMoveSharpMedian: shMove.metrics.sharpRatioMedian
       });
 
       if (args.cyclesEvery > 0 && f % args.cyclesEvery === 0) {
@@ -353,7 +539,26 @@ async function main() {
         cyclesQueue.push({ frame: f, tag, camera: ch.depth_linear.meta.camera, exported, environmentMap });
       }
     }
-    await setT2(session, t2, false);
+    if (args.saveT2) {
+      writeFileSync(
+        join(args.saveT2, "t2-meta.json"),
+        JSON.stringify({
+          caseId: args.caseId,
+          poses: defaultPoseList,
+          frames: args.frames,
+          fps: args.fps,
+          t2Samples: args.t2Samples,
+          t2PerFrameSettle: args.t2PerFrameSettle,
+          domain: args.domain,
+          width: outW,
+          height: outH,
+          lockedExposure: display.lockedExposure,
+          dynamics: dynamicsPatch
+        }, null, 2)
+      );
+    }
+    await setT2(session, t2, false, { postTranslucency: usePostTranslucency });
+    }
     const refShimmer = detectMotionShimmer({ width: outW, height: outH, frames: refSeq });
 
     await session.close().catch(() => {});
@@ -448,13 +653,27 @@ async function main() {
       outputResolution: [outW, outH],
       internalResolution: [internalW, internalH],
       t2Samples: args.t2Samples,
-      display: { mode: display.mode, ...display.info },
+      t2PerFrameSettle: args.t2PerFrameSettle,
+      t2Channel,
+      liveHdrChannel,
+      display: { mode: display.mode, lockedExposure: display.lockedExposure, ...display.info },
+      zoneRois: caseDef.zones ?? null,
+      r5Telemetry: r5TelemetryTimeline.length
+        ? {
+            framesObserved: r5TelemetryTimeline.length,
+            fallbackAlphaOneFrames: r5TelemetryTimeline.filter((x) => x.frame > 0 && x.alphaBlend >= 0.999 && !x.motionReprojActive).length,
+            motionReprojFrames: r5TelemetryTimeline.filter((x) => x.motionReprojActive).length,
+            maxAlphaBlend: +Math.max(...r5TelemetryTimeline.map((x) => x.alphaBlend)).toFixed(4),
+            timeline: r5TelemetryTimeline
+          }
+        : null,
       motionShimmer: {
         engine: liveShimmer.metrics,
         reference: refShimmer.metrics,
         excessLog2Rms: +(liveShimmer.metrics.shimmerLog2Rms - refShimmer.metrics.shimmerLog2Rms).toFixed(4),
         excessSignFlipRate: +(liveShimmer.metrics.signFlipRate - refShimmer.metrics.signFlipRate).toFixed(4)
       },
+      sharpnessFormula: "linear-sqrt-laplacian",
       sharpnessTimeline: perFrameSharpness,
       cyclesAnchors
     };
@@ -464,7 +683,9 @@ async function main() {
     lock.release();
   }
 
-  const r = spawnSync(py.exe, [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), outRoot], {
+  const pyArgs = [resolve(REPO_ROOT, "tools/diagnostics/video-metrics.py"), outRoot];
+  if (args.compare1x) pyArgs.push("--compare-1x", args.compare1x);
+  const r = spawnSync(py.exe, pyArgs, {
     encoding: "utf8",
     env: { ...process.env, PYTHONPATH: py.sitePackages ?? "", PYTHONIOENCODING: "utf-8" },
     stdio: "inherit"

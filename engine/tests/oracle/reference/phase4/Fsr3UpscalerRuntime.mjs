@@ -58,6 +58,18 @@ export class Fsr3UpscalerRuntime {
     generationValue = 0;
     frameIndex = -1;
     previousJitter = [0, 0];
+    async preparePipelines(width, height) {
+        await this.lumaPyramid.preparePipelines(width, height);
+        await Promise.all([
+            this.prepareInputs,
+            this.shadingPyramid,
+            this.shadingChange,
+            this.prepareReactivity,
+            this.lumaInstability,
+            this.accumulate,
+            this.rcas,
+        ].map((owner) => owner.preparePipelines?.()));
+    }
     /** Last submitted offsets in actual top-left raster pixels; no GPU readback. */
     jitterEvidence() {
         return {
@@ -355,6 +367,7 @@ export class Fsr3UpscalerRuntime {
             depth: input.depth,
             motion: input.motion,
             validityMask: input.validityMask,
+            transparentReceiver: input.transparentReceiver ?? defaultMask,
             constants,
             currentLuma,
             width: input.width,

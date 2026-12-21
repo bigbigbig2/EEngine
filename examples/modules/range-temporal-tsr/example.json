@@ -1,0 +1,6 @@
+{
+  "id": "range-temporal-tsr",
+  "title": "M6 Temporal TSR & Translucency Range · 统一时域超分、光学视差与独立透明靶场",
+  "description": "M6 统一时域超分重建（1:1 TAA / Native TSR v2）、光学视差契约与 R5 独立透明专治靶场：覆盖 Z1 ISO-12233 5°/15°/30° 斜边卡/西门子星/1px 细栅栏/高频法线砖墙/HDR 能量阵列、Z2 0.25 px/f 慢推与 15 px/f 高速去遮挡复活、Z3 薄窗/实心透镜折射与湿地面水膜反射视差走廊、Z4 R5 独立透明多层异速运动与 Z5 零 MV 动态光照/瞬切/动态切分辨率。",
+  "tags": ["range", "m6", "taa", "tsr", "upscaling", "optical-parallax", "translucency", "rcas", "diagnostics", "webgpu"]
+}

@@ -230,15 +230,54 @@ const RULES = [
     })
   },
   {
+    match: (k) => k.includes("Temporal/mip disocclusion"),
+    eval: (c) => ({
+      activeElements: c.internalPixels,
+      unit: "internal-px",
+      readBytes: c.internalPixels * (4 + 4 + 4 + 4), // curr/prev depth32f + curr/prev r32uint identity
+      writeBytes: c.internalPixels * 1, // r8unorm d_safe
+      flops: c.internalPixels * 32,
+      texels: c.internalPixels * 8,
+      note: "M6 pre-GBuffer de-occlusion MIP safety factor d_safe (prev_id + prev_depth)"
+    })
+  },
+  {
+    match: (k) => k.includes("Temporal/NativeTSR edge rcas"),
+    eval: (c) => ({
+      activeElements: c.outputPixels,
+      unit: "output-px",
+      readBytes: c.outputPixels * (8 + 2), // post-TSR HDR rgba16f + convergence rg8unorm
+      writeBytes: c.outputPixels * 8, // sharpened HDR rgba16f
+      flops: c.outputPixels * 56,
+      texels: c.outputPixels * 6,
+      note: "M6 Post-R5/Pre-DoF dual-gated RCAS (C_t * snrConfidence)"
+    })
+  },
+  {
+    match: (k) => k.includes("Temporal/NativeTSR resurrection snapshot"),
+    eval: (c) => {
+      const halfPx = Math.ceil(c.outputWidth / 2) * Math.ceil(c.outputHeight / 2);
+      return {
+        activeElements: halfPx,
+        unit: "half-output-px",
+        readBytes: halfPx * (8 + 2 + 4 + 4), // history rgba16f + conv rg8 + depth32f + identity r32uint
+        writeBytes: halfPx * 12, // compact 12 B/px RGB9E5 + id + meta storage buffer (5.93 MiB @ 1080p)
+        flops: halfPx * 24,
+        texels: halfPx * 4,
+        note: "M6 rolling K=6 0.5x output-res History Resurrection snapshot (12 B/px)"
+      };
+    }
+  },
+  {
     match: (k) => k.includes("NativeTaa/reconstruct"),
     eval: (c) => ({
       activeElements: c.outputPixels,
       unit: "output-px",
-      readBytes: c.internalPixels * (8 + 4 + 8 + 4) + c.outputPixels * 8, // cur HDR + depth + seed + identity/response + prev history
-      writeBytes: c.outputPixels * 8, // NativeTaaRuntime writes single histories.color[writeIndex] rgba16float
-      flops: c.outputPixels * 110,
-      texels: c.outputPixels * 6,
-      note: "TAA neighborhood clamp + Catmull-Rom/Lanczos history reprojection (single rgba16f write)"
+      readBytes: c.internalPixels * (8 + 4 + 4 + 8 + 4 + 8) + c.outputPixels * (8 + 2), // cur HDR + depth + prevDepth + seed + resp + id + prev history + prev conv
+      writeBytes: c.outputPixels * (8 + 2), // output_history rgba16f (8 B) + next_convergence rg8unorm (2 B)
+      flops: c.outputPixels * 120,
+      texels: c.outputPixels * 7,
+      note: "M6 unified 1:1 2-pass fused Prepare+Accumulate (5-tap HW Catmull-Rom + rg8 convergence + structure tensor)"
     })
   },
   {
@@ -246,25 +285,28 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.internalPixels,
       unit: "internal-px",
-      readBytes: c.internalPixels * (4 + 4 + 8 + 8 + 4 + 8 + 8), // depth + prevDepth + color + seed + response + curr/prev identity + prev_luma_history
-      writeBytes: c.internalPixels * (8 + 4 + 8 + 2), // dilatedVelocity rgba16f (8 B) + tsrMeta rgba8 (4 B) + next_luma_history rgba16f (8 B) + curr_raw_luma r16f (2 B)
+      readBytes: c.internalPixels * (4 + 4 + 8 + 8 + 4 + 8), // depth + prevDepth + color + seed + response + curr/prev identity
+      writeBytes: c.internalPixels * (4 + 4 + 0.5), // dilatedVelocity rg16f (4 B) + tsrMeta rgba8 (4 B) + half-res curr_raw_luma r16f (0.5 B)
       flops: c.internalPixels * 96,
       texels: c.internalPixels * 5,
-      note: "NativeTSR internal-res depth dilation, disocclusion, raw luma & instability preparation"
+      note: "M6 NativeTSR internal-res depth dilation, disocclusion, optical virtual MV & half-res raw luma preparation"
     })
   },
   {
     match: (k) => k.includes("Temporal/NativeTSR block shading"),
     eval: (c) => {
       const blocks = Math.ceil(c.internalWidth / 4) * Math.ceil(c.internalHeight / 4);
+      const is1x = c.internalWidth === c.outputWidth && c.internalHeight === c.outputHeight;
       return {
         activeElements: blocks,
         unit: "internal-4x4-blocks",
-        readBytes: c.internalPixels * (2 + 2 + 8) + blocks * 16, // curr/prev raw luma r16f + dilated_velocity rgba16f + prev_block_memory rgba32uint
-        writeBytes: blocks * 32, // next_block_memory rgba32uint (16 B) + 4x half-res shading_change rgba8unorm (16 B)
+        readBytes: is1x
+          ? c.internalPixels * 4 + blocks * (16 + 16 + 16 + 8) // 1:1 reads half-res point input_color + 1x block depth/id + prev block/luma/rawLuma
+          : c.internalPixels * (0.5 + 0.5 + 1.0) + blocks * (16 + 16), // <1.0x reads half-res curr/prev raw luma + rg16f dilated_velocity + prev block/luma
+        writeBytes: blocks * (16 + 16 + 16 + (is1x ? 8 : 0)), // next_block_memory (16 B) + 4x half-res shading_change (16 B) + 4x half-res luma_history (16 B) [+ 1:1 half rawLuma 8 B]
         flops: c.internalPixels * 48 + blocks * 96,
         texels: c.internalPixels * 3 + blocks,
-        note: "NativeTSR 1/4x1/4 raw 5-tap sorted-set + 8-frame straightness shading-change detector"
+        note: "M6 unified 1/4x1/4 raw 5-tap sorted-set + 8-frame straightness + 4-frame log-luma instability"
       };
     }
   },
@@ -273,11 +315,11 @@ const RULES = [
     eval: (c) => ({
       activeElements: c.outputPixels,
       unit: "output-px",
-      readBytes: c.internalPixels * (8 + 8 + 4) + c.outputPixels * (8 + 1), // input HDR + dilatedVelocity rgba16f + tsrMeta rgba8 + prev_history rgba16f + prev_convergence r8
-      writeBytes: c.outputPixels * (8 + 1), // output_history rgba16f (8 B) + next_convergence r8unorm (1 B)
-      flops: c.outputPixels * 160,
-      texels: c.outputPixels * 14,
-      note: "NativeTSR Lanczos2 upsampling + temporal accumulation + r8 convergence memory"
+      readBytes: c.internalPixels * (8 + 4 + 4) + c.outputPixels * (8 + 2), // input HDR + dilatedVelocity rg16f (4 B) + tsrMeta rgba8 + prev_history rgba16f + prev_convergence rg8
+      writeBytes: c.outputPixels * (8 + 2), // output_history rgba16f (8 B) + next_convergence rg8unorm (2 B)
+      flops: c.outputPixels * 145,
+      texels: c.outputPixels * 7,
+      note: "M6 unified Zero-LDS subpixel Accumulate + 5-tap HW Catmull-Rom + Jacobian rg8 convergence + structure tensor"
     })
   },
   {

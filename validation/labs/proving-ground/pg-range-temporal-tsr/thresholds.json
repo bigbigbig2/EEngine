@@ -1,0 +1,28 @@
+{
+  "version": "parity-3",
+  "note": "M6 unified temporal reconstruction (1:1 TAA / Native TSR v2), optical parallax & R5 translucency thresholds (docs/modules/M6-temporal-tsr-translucency.md §4.2).",
+  "parity": {
+    "jodMin": 9.5,
+    "flipMeanMax": 0.05,
+    "flipMedianMax": 0.05,
+    "flipBelow01Min": 0.9,
+    "flipP95Max": 0.14,
+    "worstRoiMeanMax": 0.14,
+    "edgeBandMeanMax": 0.085,
+    "edgeBandP95Max": 0.18,
+    "displaySelfCheckMaxDiff": 2,
+    "minSeedCount": 4,
+    "scorecardAllPass": false
+  },
+  "dynamic": {
+    "videoJod1xMin": 9.6,
+    "videoJod067xMin": 9.45,
+    "deltaVideoJodMax": 0.15,
+    "gpuSavingPctMin": 30.0,
+    "zone1DisoccFlipP95Max": 0.14,
+    "zone2SharpnessMin": 0.9,
+    "zone2FlickerP99Max": 0.03,
+    "zone3OpticalFlipMeanMax": 0.06,
+    "zone4R5GhostFlickerMax": 0.015
+  }
+}

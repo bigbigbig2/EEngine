@@ -87,6 +87,7 @@ const ALL_TARGET_RANGES: readonly { route: string; label: string }[] = [
   { route: "/modules/range-reflections/index.html", label: "M4 · 混合镜面反射与粗糙度连续性靶场" },
   { route: "/modules/range-m1-m4-showcase/index.html", label: "M1–M4 · 全材质光照与动态反射联调靶场" },
   { route: "/modules/range-weather-glass/index.html", label: "M5 · 大气、云雾、天气与折射焦散靶场" },
+  { route: "/modules/range-temporal-tsr/index.html", label: "M6 · 统一时域超分、光学视差与独立透明靶场" },
   { route: "/modules/lighting-parity/index.html", label: "T1 · Lighting Parity (Cycles 观感对标厅)" },
   { route: "/modules/proving-ground/sun-shadow/index.html", label: "L3 · Proving Ground 太阳 VSM 阴影边缘" },
   { route: "/modules/proving-ground/white-furnace/index.html", label: "T3 · Proving Ground 白炉能量守恒" },

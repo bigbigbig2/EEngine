@@ -1,0 +1,104 @@
+{
+  "id": "pg-range-temporal-tsr",
+  "layer": "L5",
+  "kind": "compare",
+  "description": "M6 unified temporal super-resolution (1:1 TAA / Native TSR v2), optical refraction/reflection virtual motion parallax contract, dual-gated RCAS, and 1.0x R5 independent translucency proving ground covering Z1-Z5.",
+  "adapter": "range-temporal-tsr",
+  "page": "/modules/range-temporal-tsr/index.html",
+  "query": {
+    "exposure": "fixed",
+    "fixedExposure": "1.0",
+    "gi": "1",
+    "ao": "1",
+    "ssr": "1",
+    "profile": "performance"
+  },
+  "viewport": [
+    1920,
+    1080
+  ],
+  "settleFrames": 180,
+  "thresholds": "thresholds.json",
+  "gate": false,
+  "zones": {
+    "opticalParallax": [
+      [0.34, 0.32, 0.66, 0.78]
+    ],
+    "r5Translucency": [
+      [0.67, 0.28, 0.94, 0.74]
+    ]
+  },
+  "compare": {
+    "poses": [
+      "m6-sweep-start",
+      "m6-sweep-end"
+    ],
+    "sky": true,
+    "maxBounces": 12,
+    "directIbl": false,
+    "lighting": "daylight-sweep",
+    "dynamicsOff": {
+      "shutterAuto": false,
+      "movingBox": false,
+      "alcoveLightOrbit": false
+    },
+    "skyWidth": 1024,
+    "skyHeight": 512
+  },
+  "poses": [
+    {
+      "id": "m6-sweep-start",
+      "view": "m6-sweep-start",
+      "lighting": "daylight-sweep",
+      "settleFrames": 180
+    },
+    {
+      "id": "m6-sweep-end",
+      "view": "m6-sweep-end",
+      "lighting": "daylight-sweep",
+      "settleFrames": 120
+    },
+    {
+      "id": "z1-static-fine",
+      "view": "z1-static-fine",
+      "lighting": "daylight-sweep",
+      "settleFrames": 180
+    },
+    {
+      "id": "z2-slow-start",
+      "view": "z2-slow-start",
+      "lighting": "daylight-sweep",
+      "settleFrames": 120
+    },
+    {
+      "id": "z2-slow-end",
+      "view": "z2-slow-end",
+      "lighting": "daylight-sweep",
+      "settleFrames": 120
+    },
+    {
+      "id": "z2-motion-disocc",
+      "view": "z2-motion-disocc",
+      "lighting": "daylight-sweep",
+      "settleFrames": 120
+    },
+    {
+      "id": "z3-optical-parallax",
+      "view": "z3-optical-parallax",
+      "lighting": "optical-rain",
+      "settleFrames": 180
+    },
+    {
+      "id": "z4-r5-translucency",
+      "view": "z4-r5-translucency",
+      "lighting": "daylight-sweep",
+      "settleFrames": 120
+    },
+    {
+      "id": "z5-dynamic-lighting",
+      "view": "z5-dynamic-lighting",
+      "lighting": "lighting-flash",
+      "settleFrames": 120
+    }
+  ]
+}

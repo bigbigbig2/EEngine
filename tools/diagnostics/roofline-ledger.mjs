@@ -146,17 +146,18 @@ async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, d
     let allScopes = res.topScopes ?? [];
     const doc = res.document;
     let scopeKeyCollisions = [];
-    if (doc?.catalog?.scopes) {
+    const docScopes = doc?.catalogs?.scopes ?? doc?.catalog?.scopes ?? null;
+    if (docScopes) {
       const ids = new Map();
-      for (const s of doc.catalog.scopes) {
+      for (const s of docScopes) {
         if (s.domain !== "gpu" || s.role !== "production") continue;
         const k = `${s.owner}/${s.name}`;
         ids.set(k, [...(ids.get(k) ?? []), s.id]);
       }
       scopeKeyCollisions = [...ids].filter(([, v]) => v.length > 1).map(([key, v]) => ({ key, ids: v }));
     }
-    if (doc?.frames?.length && doc?.catalog?.scopes) {
-      const cat = new Map(doc.catalog.scopes.map((s) => [s.id, s]));
+    if (doc?.frames?.length && docScopes) {
+      const cat = new Map(docScopes.map((s) => [s.id, s]));
       const series = new Map();
       for (const fr of doc.frames) {
         if (fr.outcome !== "submitted" || fr.finalization !== "complete") continue;

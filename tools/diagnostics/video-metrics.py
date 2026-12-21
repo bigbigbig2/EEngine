@@ -132,7 +132,7 @@ def laplacian_sharpness_ratio(ref_u8, test_u8):
     lt = cv2.Laplacian(tg, cv2.CV_32F)[2:-2, 2:-2]
     er = float(np.mean(lr ** 2))
     et = float(np.mean(lt ** 2))
-    return round(et / max(er, 1e-8), 4)
+    return round(float(np.sqrt(max(0.0, et / max(er, 1e-8)))), 4)
 
 
 VIDEO_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>动态视频 & FSR3 时空对标</title>
@@ -246,16 +246,38 @@ ia.onload=()=>{if(!window._fit){window._fit=1;fit()}};renderSummary();draw();
 </script></body></html>"""
 
 
-def score_directory(root):
+def _roi_box_mask(shape_hw, boxes):
+    h, w = shape_hw
+    mask = np.zeros((h, w), dtype=bool)
+    for b in (boxes or []):
+        if len(b) != 4:
+            continue
+        x0 = max(0, min(w, int(round(b[0] * w)) if b[2] <= 1.05 and b[3] <= 1.05 else int(round(b[0]))))
+        y0 = max(0, min(h, int(round(b[1] * h)) if b[2] <= 1.05 and b[3] <= 1.05 else int(round(b[1]))))
+        x1 = max(0, min(w, int(round(b[2] * w)) if b[2] <= 1.05 and b[3] <= 1.05 else int(round(b[2]))))
+        y1 = max(0, min(h, int(round(b[3] * h)) if b[2] <= 1.05 and b[3] <= 1.05 else int(round(b[3]))))
+        if x1 > x0 and y1 > y0:
+            mask[y0:y1, x0:x1] = True
+    return mask
+
+
+def score_directory(root, compare_1x_dir=None):
     summary_path = os.path.join(root, "video-summary.json")
     summary = json.load(open(summary_path, encoding="utf-8")) if os.path.exists(summary_path) else {}
     frames_dir = os.path.join(root, "frames")
     n_frames = int(summary.get("frames", 0))
     fps = float(summary.get("fps", 60))
     sharp_tl = {int(x["frame"]): x for x in summary.get("sharpnessTimeline", [])}
+    sharp_is_linear = summary.get("sharpnessFormula") == "linear-sqrt-laplacian"
+    def _to_linear_sharp(val):
+        if val is None:
+            return None
+        v = float(val)
+        return round(v if sharp_is_linear else float(np.sqrt(max(0.0, v))), 4)
+    zone_rois = summary.get("zoneRois") or {}
 
     eng_list, ref_list, cyc_list, cyc_a_list, cyc_b_list, frame_rows = [], [], [], [], [], []
-    err_list, heat_list, band_list = [], [], []
+    err_list, heat_list, band_list, disocc_masks = [], [], [], []
     has_cycles = False
     for f in range(n_frames):
         tag = f"{f:03d}"
@@ -268,6 +290,8 @@ def score_directory(root):
         err_list.append(err)
         heat_list.append(heat)
         band_list.append(band)
+        disocc_img = load_rgb(os.path.join(frames_dir, f"f{tag}_disocc.png"))
+        disocc_masks.append((disocc_img[..., 0] > 127) if disocc_img is not None else None)
         write_jpg(os.path.join(frames_dir, f"f{tag}_engine.jpg"), eng)
         write_jpg(os.path.join(frames_dir, f"f{tag}_ref.jpg"), ref)
         write_jpg(os.path.join(frames_dir, f"f{tag}_flip.jpg"), heat)
@@ -288,7 +312,7 @@ def score_directory(root):
             cyc_a_list.append(cyc_a)
             cyc_b_list.append(cyc_b)
 
-        sr = sharp_tl.get(f, {}).get("sharpRatioMedian")
+        sr = _to_linear_sharp(sharp_tl.get(f, {}).get("sharpRatioMedian"))
         if sr is None:
             sr = laplacian_sharpness_ratio(ref, eng)
         eng_list.append(eng)
@@ -329,6 +353,7 @@ def score_directory(root):
 
     crops_dir = os.path.join(root, "crops")
     crop_exports = {}
+    crops_4x = {}
     if n_frames > 0:
         mid_idx = n_frames // 2
         targets = [("f000", 0), ("mid", mid_idx), ("worst", worst_idx)]
@@ -355,8 +380,94 @@ def score_directory(root):
                     "path": os.path.join("crops", info["file"]),
                     "crops": info["crops"],
                 }
+            eng_1x = None
+            if compare_1x_dir:
+                eng_1x = load_rgb(os.path.join(compare_1x_dir, "frames", f"f{idx:03d}_engine.png"))
+            out_4x = os.path.join(crops_dir, f"crops_4x_{tag_name}_f{idx:03d}.png")
+            scale_lbl = f"{summary.get('renderScale', 1.0):.2f}x"
+            info_4x = lm.export_4x_comparison_collage(
+                out_4x,
+                ref_list[idx],
+                eng_list[idx],
+                heat_list[idx],
+                err_list[idx],
+                band_list[idx],
+                frame_rows[idx].get("worstRois", []),
+                live_1x_rgb=eng_1x,
+                live_label=scale_lbl,
+                top=4,
+                crop_size=64,
+                zoom=4,
+                title_prefix=f"f{idx:03d} ({tag_name}) ",
+            )
+            if info_4x is not None:
+                crops_4x[tag_name] = {
+                    "frame": idx,
+                    "path": os.path.join("crops", info_4x["file"]),
+                    "panels": info_4x["panels"],
+                    "crops": info_4x["crops"],
+                }
 
-    del eng_list, ref_list, heat_list, err_list, band_list
+    # True physical 4-zone scorecard (M6 §4.2 L2)
+    disocc_errs = []
+    for f in range(1, n_frames):
+        dm = disocc_masks[f]
+        if dm is not None and dm.any():
+            disocc_errs.append(err_list[f][dm])
+    disocc_all = np.concatenate(disocc_errs) if disocc_errs else None
+    steady_sharps = [
+        _to_linear_sharp(sharp_tl.get(f, {}).get("steadyMoveSharpMedian", sharp_tl.get(f, {}).get("sharpRatioMedian")))
+        for f in range(n_frames)
+    ]
+    steady_sharps = [float(x) for x in steady_sharps if x is not None]
+    ms_all = summary.get("motionShimmer") or {}
+    ms_eng = ms_all.get("engine") or {}
+    ms_ref = ms_all.get("reference") or {}
+    opt_mask = _roi_box_mask(err_list[0].shape, zone_rois.get("opticalParallax")) if n_frames > 0 and zone_rois.get("opticalParallax") else None
+    opt_errs = [err_list[f][opt_mask] for f in range(n_frames) if opt_mask is not None and opt_mask.any()]
+    opt_all = np.concatenate(opt_errs) if opt_errs else None
+    r5_mask = _roi_box_mask(err_list[0].shape, zone_rois.get("r5Translucency")) if n_frames > 0 and zone_rois.get("r5Translucency") else None
+    r5_errs = [err_list[f][r5_mask] for f in range(n_frames) if r5_mask is not None and r5_mask.any()]
+    r5_all = np.concatenate(r5_errs) if r5_errs else None
+    r5_rgb_l1 = [
+        float(np.abs(eng_list[f][r5_mask].astype(np.float32) - ref_list[f][r5_mask].astype(np.float32)).mean() / 255.0)
+        for f in range(n_frames)
+        if r5_mask is not None and r5_mask.any()
+    ]
+    r5_tel = summary.get("r5Telemetry")
+    zones_scorecard = {
+        "zone1Disocclusion": {
+            "pixels": int(disocc_all.size) if disocc_all is not None else 0,
+            "flipMean": round(float(np.mean(disocc_all)), 4) if disocc_all is not None else None,
+            "flipP95": round(float(np.percentile(disocc_all, 95)), 4) if disocc_all is not None else None,
+        },
+        "zone2SteadyMotion": {
+            "sharpnessFormula": "linear-sqrt-laplacian",
+            "sharpnessRetention": round(float(np.median(steady_sharps)), 4) if steady_sharps else round(float(np.median(sharps)), 4),
+            "excessLog2Rms": ms_all.get("excessLog2Rms"),
+            "excessSignFlipRate": ms_all.get("excessSignFlipRate"),
+            "flickerP99": ms_eng.get("movingFlickerP99", ms_eng.get("flickerP99")),
+            "refFlickerP99": ms_ref.get("movingFlickerP99", ms_ref.get("flickerP99")),
+            "shimmerLog2Rms": ms_eng.get("shimmerLog2Rms"),
+            "refShimmerLog2Rms": ms_ref.get("shimmerLog2Rms"),
+        },
+        "zone3OpticalParallax": {
+            "pixels": int(opt_all.size) if opt_all is not None else 0,
+            "flipMean": round(float(np.mean(opt_all)), 4) if opt_all is not None else None,
+            "flipP95": round(float(np.percentile(opt_all, 95)), 4) if opt_all is not None else None,
+        },
+        "zone4R5Translucency": {
+            "pixels": int(r5_all.size) if r5_all is not None else 0,
+            "ghostFlicker": round(float(np.mean(r5_rgb_l1)), 4) if r5_rgb_l1 else None,
+            "ghostFlickerMax": round(float(np.max(r5_rgb_l1)), 4) if r5_rgb_l1 else None,
+            "flipMean": round(float(np.mean(r5_all)), 4) if r5_all is not None else None,
+            "flipP95": round(float(np.percentile(r5_all, 95)), 4) if r5_all is not None else None,
+            "fallbackAlphaOneFrames": r5_tel.get("fallbackAlphaOneFrames") if isinstance(r5_tel, dict) else None,
+            "motionReprojFrames": r5_tel.get("motionReprojFrames") if isinstance(r5_tel, dict) else None,
+        },
+    }
+
+    del eng_list, ref_list, heat_list, err_list, band_list, disocc_masks
     import gc
     gc.collect()
 
@@ -456,8 +567,11 @@ def score_directory(root):
         },
         "local": local_summary,
         "edgeTemporalJitter": edge_jitter,
+        "zones": zones_scorecard,
         "crops1to1": crop_exports,
+        "crops4x": crops_4x,
         "sharpness": {
+            "formula": "linear-sqrt-laplacian",
             "median": round(float(np.median(sharps)), 4),
             "p10": round(float(np.percentile(sharps, 10)), 4),
         },
@@ -481,7 +595,9 @@ def score_directory(root):
                 "flip": out["flip"],
                 "local": local_summary,
                 "edgeTemporalJitter": edge_jitter,
+                "zones": zones_scorecard,
                 "crops1to1": crop_exports,
+                "crops4x": crops_4x,
                 "sharpness": out["sharpness"],
                 **({"t2VsCycles": t2_vs_cycles} if t2_vs_cycles is not None else {}),
                 **({"liveVsCycles": live_vs_cycles} if live_vs_cycles is not None else {}),
@@ -566,6 +682,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir", nargs="?", default="")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--compare-1x", default=None)
     a = ap.parse_args()
     VIEW = vg.require()
     if a.self_test:
@@ -573,7 +690,7 @@ def main():
         return
     if not a.dir:
         ap.error("dir is required unless --self-test is passed")
-    score_directory(os.path.abspath(a.dir))
+    score_directory(os.path.abspath(a.dir), compare_1x_dir=os.path.abspath(a.compare_1x) if a.compare_1x else None)
 
 
 if __name__ == "__main__":
