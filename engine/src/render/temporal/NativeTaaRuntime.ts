@@ -1484,13 +1484,31 @@ fn tsr_accumulate_core(
   let frozen_history = !revert_unified && ct >= 0.85 && next_st >= 0.90 && is_steady && instability < 0.15;
 
   // Precompute frozen-steady alpha clamp so history_ycocg dies before Stage 3 register peak.
+  // Never prematurely freeze thin sub-pixel bevels / high-contrast edges (thin_conf > 0.25 or local
+  // contrast > 1.5), allowing full Halton(2,3) super-resolution coverage instead of welding dashed lines.
+  let edge_contrast_ratio = (box9_max.x - box9_min.x) / max(box9_min.x + 0.05, 0.05);
   let luma_drift = abs(upsampled_ycocg.x - history_ycocg.x) / max(history_ycocg.x, 0.1);
-  let frozen_clamp = frozen_history && ((luma_drift <= 0.01) || (shading_change_eff < 0.02 && luma_drift <= 0.08));
+  let frozen_clamp =
+    frozen_history &&
+    thin_conf <= 0.25 &&
+    edge_contrast_ratio <= 1.5 &&
+    ((luma_drift <= 0.01) || (shading_change_eff < 0.02 && luma_drift <= 0.08));
 
   // Stage 3: Ellipsoidal variance rectification + Bayesian blend + direct RGB knee mix (0 redundant YCoCg transforms).
+  // Bridge the [0.05, 0.65] px/f slow-motion deadzone: engage clean_rigid smoothly right alongside motion_limit
+  // (0.04..0.25 px/f) so slow rigid camera crawls retain super-resolution history (move_cap_eff = 6.5, box = 2.35s)
+  // instead of collapsing to 3.243 / 1.0s while fast 5 px/f pans stay sharper!
   let motion_limit = clamp(motion_speed_px * 4.0, 0.0, 1.0);
+  let clean_rigid =
+    smoothstep(0.04, 0.25, motion_speed_px) *
+    clamp((ct - 0.45) * 2.5, 0.0, 1.0) *
+    clamp((0.14 - shading_change_eff) * 8.333, 0.0, 1.0) *
+    clamp((0.15 - disocclusion) * 7.692, 0.0, 1.0) *
+    clamp((0.18 - reactive) * 6.667, 0.0, 1.0);
   let depth_tighten = select(
-    clamp(0.75 - farthest_view_z / 20.0, 0.0, 0.75) * smoothstep(0.05, 0.50, motion_speed_px),
+    clamp(0.75 - farthest_view_z / 20.0, 0.0, 0.75) *
+      smoothstep(0.05, 0.50, motion_speed_px) *
+      (1.0 - clean_rigid * 0.75),
     clamp(0.75 - farthest_view_z / 20.0, 0.0, 1.0),
     revert_unified
   );
@@ -1499,12 +1517,6 @@ fn tsr_accumulate_core(
     clamp(motion_speed_px * 0.1, 0.0, 1.0),
     max(depth_tighten, max(ct_tighten, max(sqrt(reactive), shading_change_eff)))
   );
-  let clean_rigid =
-    clamp((motion_speed_px - 0.65) * 1.176, 0.0, 1.0) *
-    clamp((ct - 0.50) * 2.857, 0.0, 1.0) *
-    clamp((0.12 - shading_change_eff) * 10.0, 0.0, 1.0) *
-    clamp((0.15 - disocclusion) * 7.692, 0.0, 1.0) *
-    clamp((0.15 - reactive) * 7.692, 0.0, 1.0);
   let move_cap_eff = mix(cycle_w_norm, mix(3.243, select(5.0, 6.5, IS_SUB_NATIVE), clean_rigid), motion_limit);
   var box_scale = mix(3.0, 1.0, box_scale_t);
   if (!revert_unified) {
@@ -1560,9 +1572,15 @@ fn tsr_accumulate_core(
     next_ct = clamp((w_prev + sample_w) / cycle_w_norm, 0.0, 1.0);
   }
 
-  let hist_k = knee_tonemap(ycocg_to_rgb(clipped_history), k);
-  let curr_k = knee_tonemap(ycocg_to_rgb(upsampled_ycocg), k);
-  let raw_resolved = knee_untonemap(mix(hist_k, curr_k, alpha), k);
+  // Edge-aware perceptual Karis blend knee: keep flat & low-contrast regions (incl. uniform HDR chips)
+  // strictly at high linear knee k (0.00% linear energy bias!), while smoothly engaging perceptual
+  // Karis compression (k_blend -> 1.0) ONLY across high-contrast >= 3:1 slanted edges / emissive strips
+  // so 100:1 LED coves and skylight silhouettes anti-alias smoothly instead of forming bright stair-steps.
+  let edge_karis_w = smoothstep(2.5, 9.0, edge_contrast_ratio);
+  let k_blend = mix(k, min(k, 1.0), edge_karis_w);
+  let hist_k = knee_tonemap(ycocg_to_rgb(clipped_history), k_blend);
+  let curr_k = knee_tonemap(ycocg_to_rgb(upsampled_ycocg), k_blend);
+  let raw_resolved = knee_untonemap(mix(hist_k, curr_k, alpha), k_blend);
   // Convex Rec.709 gamut cone fast path: static 1-tap history + convex neighborhood blend cannot escape gamut.
   var resolved_rgb = clamp(raw_resolved, vec3f(0.0), vec3f(FP16_MAX_SAFE));
   if (motion_speed_px >= 2e-3 || any(raw_resolved < vec3f(0.0))) {

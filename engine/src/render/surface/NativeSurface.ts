@@ -1291,6 +1291,7 @@ export class NativeSurface {
       halfGiSpec: GPUTexture | null;
       halfGiMeta: GPUTexture | null;
       sunShadowMask: GPUTexture | null;
+      sunShadowMaskUnaliased: boolean;
       sunShadowInputs: Readonly<SunShadowProbeInputs>;
       lightingTerms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null;
     }>;

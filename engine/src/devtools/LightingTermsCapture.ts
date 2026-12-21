@@ -8,6 +8,7 @@
 
 let armed = false;
 let revision = 0;
+let sunShadowAudit = false;
 
 /** Owner read (OpaqueDeferredLightingPass): true only while the diagnostic capture has armed the term output. */
 export function lightingTermsCaptureArmed(): boolean {
@@ -20,4 +21,14 @@ export function setLightingTermsCapture(on: boolean): { armed: boolean; revision
     revision++;
   }
   return { armed, revision };
+}
+
+/** Diagnostic-only unaliased sun_shadow AOV copy gate (strictly 0 B / 0 Pass when uncalled). */
+export function sunShadowAuditCaptureArmed(): boolean {
+  return sunShadowAudit || armed;
+}
+
+export function setSunShadowAuditCapture(on: boolean): boolean {
+  sunShadowAudit = on;
+  return sunShadowAudit;
 }

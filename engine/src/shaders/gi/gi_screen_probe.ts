@@ -227,9 +227,27 @@ export function giScreenProbeGrid(internalWidth: number, internalHeight: number)
   return { width, height, count: width * height };
 }
 
-/** Pixel-level edge-preserving resolve divisor: 4 (quarter-res) in performance, 2 (half-res) in quality. */
-export function giPixelDenoiseDiv(profile: GlobalIlluminationProfile): number {
-  return profile === "quality" ? 2 : 4;
+/** Pixel-level edge-preserving resolve divisor:
+ *  - `quality` always uses `div = 2`;
+ *  - `performance` uses `div = 2` on sub-native internal grids (`<= 1.1M` px, e.g. 0.67x 1286x723 -> 643x362,
+ *    eliminating cascading 6x6 output-pixel blocky bleed while staying <= 35 MiB VRAM), and `div = 4` on
+ *    full >= 1080p native grids (`480x270`) to stay strictly within the <= 36 MiB 4 GB budget. */
+export function giPixelDenoiseDiv(
+  profile: GlobalIlluminationProfile,
+  internalWidth?: number,
+  internalHeight?: number
+): number {
+  if (profile === "quality") {
+    return 2;
+  }
+  if (
+    internalWidth !== undefined &&
+    internalHeight !== undefined &&
+    internalWidth * internalHeight <= 1_100_000
+  ) {
+    return 2;
+  }
+  return 4;
 }
 
 export function giPixelDenoiseGrid(
@@ -237,7 +255,7 @@ export function giPixelDenoiseGrid(
   internalHeight: number,
   profile: GlobalIlluminationProfile
 ): GiScreenProbeGrid {
-  const div = giPixelDenoiseDiv(profile);
+  const div = giPixelDenoiseDiv(profile, internalWidth, internalHeight);
   const width = Math.max(1, Math.ceil(internalWidth / div));
   const height = Math.max(1, Math.ceil(internalHeight / div));
   return { width, height, count: width * height };
@@ -2978,9 +2996,11 @@ fn gi_screen_probe_oct_temporal(
       );
       let cellHits = 1.0 + wg_out_hist[pSlot] / cellPeriod;
       let steadyAlpha = clamp(1.0 / cellHits, minAlpha, 1.0);
-      // M3 exact within-cell cos*J weighted EMA: min(steadyAlpha, 0.25) * wCell stays strictly <= 0.90 < 1.0
-      // (linear in wCell -> exact 1.0000 stationary cosine-weighted mean, 0 variance in white furnace).
-      let weightedSteadyAlpha = select(clamp(min(steadyAlpha, 0.25) * wCell, 0.0, 1.0), steadyAlpha, revertEnergyTemp);
+      // M3 exact within-cell cos*J weighted EMA: lift cap on freshly disoccluded cells (cellHits <= 3)
+      // so whip-stop revealed walls converge in 2-3 frames instead of boiling for 9 frames, while keeping
+      // steady-state min(steadyAlpha, 0.25) * wCell strictly <= 0.90 (exact 1.0000 stationary mean).
+      let steadyCap = select(0.25, 0.65, cellHits <= 3.0);
+      let weightedSteadyAlpha = select(clamp(min(steadyAlpha, steadyCap) * wCell, 0.0, 1.0), steadyAlpha, revertEnergyTemp);
       // Discrete lighting steps (stage 1) snap immediately (0.90); continuous dynamic-mesh / smooth-orbit
       // frames (stage 2): stationary camera tracks moving doors/lights briskly (0.70 -> ~2.8f prio response),
       // while moving camera holds a smoother window (0.08..0.16) so fast-whip walls remain spotless.
@@ -3582,14 +3602,20 @@ fn gi_screen_probe_oct_spatial_sh(
     // 64/64 fine oct cells directly with 2-3 stratified rays on Frame 1 before SH projection, strictly gating
     // far/sky hits (dist >= 0.80 m) so near-field contact shadows, corners, ribs, and 5 cm thin walls stay razor-sharp.
     let isMovingOrDynOct = (gi_probe_params.prevDims.w & 1u) == 0u || gi_probe_params.flags.y >= 2u;
+    // Keep gentle coplanar Ring-2 reuse active on open flat walls & vertical concrete pillars (coplanar >= 2)
+    // strictly for far/sky hits (dist >= 0.80 m && !nearBarrierOct) so 8-spp probes never form 16x16 leopard
+    // mottling while contact crevices, corners, ribs, and 5 cm thin walls remain razor-sharp.
     let allowRing2Oct = !revertEnergySpatial && !axial5Active && !nearBarrierOct &&
-      atomicLoad(&wg_coplanar_cnt[pSlot]) >= 4u &&
-      (wg_center_hist[pSlot] < 8.0 || isMovingOrDynOct) &&
+      atomicLoad(&wg_coplanar_cnt[pSlot]) >= 2u &&
       (!cValid || cIsSky || cHitDist >= 0.80);
     if allowRing2Oct {
       let cDynBit = u32(max(i32(round(cGeom.normalValid.w)) - 1, 0)) & 256u;
       let cDepthOct = cGeom.positionDepth.w;
-      let ring2Decay = select(saturate((10.0 - wg_center_hist[pSlot]) * (1.0 / 6.0)), 1.0, isMovingOrDynOct || !cValid);
+      let ring2Decay = select(
+        mix(0.45, 1.0, saturate((16.0 - wg_center_hist[pSlot]) * (1.0 / 10.0))),
+        1.0,
+        isMovingOrDynOct || !cValid
+      );
       let gridI2 = vec2i(grid);
       for (var k2 = 1u; k2 < 9u; k2++) {
         // Free LDS midpoint check: Ring-1 neighbor k2 MUST be strictly coplanar on the same wall!
@@ -4220,8 +4246,11 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
   // 0.85 moving/dyn) and moving quality (0.35), while static quality stays 0.0.
   let isPerfLowSpp = gi_probe_params.cfg.y <= 8u;
   let isMovingOrDyn = (gi_probe_params.prevDims.w & 1u) == 0u || gi_probe_params.flags.y >= 2u;
+  // Smooth cNearVis gate (0.45..0.85) lets shadowed flat concrete columns & piers (cNearVis ~ 0.65..0.80)
+  // receive strict midpoint-verified coplanar SH smoothing while tight <12 cm contact crevices stay sharp.
+  let openVisW = smoothstep(0.45, 0.85, cNearVis);
   let openFloorW = select(
-    select(0.0, select(0.35, select(0.65, 0.85, isMovingOrDyn), isPerfLowSpp), cNearVis >= 0.85 && (isPerfLowSpp || isMovingOrDyn)),
+    select(0.0, select(0.35, select(0.65, 0.85, isMovingOrDyn), isPerfLowSpp) * openVisW, isPerfLowSpp || isMovingOrDyn),
     select(0.0, 0.35, isPerfLowSpp),
     revertEnergySh
   );
@@ -4707,20 +4736,26 @@ fn gi_edge_stabilize(
         let basePx = cellU * div;
         let q0 = (div - 2u) / 2u;
         let p0 = min(basePx + vec2u(q0, q0), ext - vec2u(1u));
-        // Depth-continuous 90-degree corners have (mm.y - mm.x) <= 2% yet jump normals by 90 deg:
-        // verify opposing cell corner shares the same geometry normal before taking the 1-tap shortcut.
+        // Depth-continuous 90-degree corners & coplanar emissive cove-strip seams have (mm.y - mm.x) <= 2%
+        // yet jump normals or instance IDs: verify opposing cell corner shares BOTH instance ID and normal!
         var knownStartNormKey = 0xffffffffu;
         if flatCell {
           let pEnd = min(basePx + vec2u(div - 1u, div - 1u), ext - vec2u(1u));
-          let nKeyStart = gi_view_fast_norm_key(p0);
-          let nKeyEnd = gi_view_fast_norm_key(pEnd);
-          knownStartNormKey = nKeyStart;
-          let cornerNormalSame = nKeyStart != 0xffffffffu && nKeyStart == nKeyEnd;
-          if !cornerNormalSame {
-            let nStart = select(vec3f(0.0), deferred_unpack_oct8(nKeyStart), nKeyStart != 0xffffffffu);
-            let nEnd = select(vec3f(0.0), deferred_unpack_oct8(nKeyEnd), nKeyEnd != 0xffffffffu);
-            if dot(nStart, nEnd) < 0.92 {
-              flatCell = false;
+          let instStart = gi_view_fast_key(p0).x;
+          let instEnd = gi_view_fast_key(pEnd).x;
+          if instStart == 0xffffffffu || instStart != instEnd {
+            flatCell = false;
+          } else {
+            let nKeyStart = gi_view_fast_norm_key(p0);
+            let nKeyEnd = gi_view_fast_norm_key(pEnd);
+            knownStartNormKey = nKeyStart;
+            let cornerNormalSame = nKeyStart != 0xffffffffu && nKeyStart == nKeyEnd;
+            if !cornerNormalSame {
+              let nStart = select(vec3f(0.0), deferred_unpack_oct8(nKeyStart), nKeyStart != 0xffffffffu);
+              let nEnd = select(vec3f(0.0), deferred_unpack_oct8(nKeyEnd), nKeyEnd != 0xffffffffu);
+              if dot(nStart, nEnd) < 0.92 {
+                flatCell = false;
+              }
             }
           }
         }

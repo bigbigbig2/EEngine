@@ -913,7 +913,13 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
   let fov = 0.05 * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
   let border = smoothstep(vec2f(0.0), fov, hit.position.xy) *
     (1.0 - smoothstep(vec2f(1.0) - fov, vec2f(1.0), hit.position.xy));
-  let eff_thickness = max(frame.settings.y, abs(ray_hit.z) * 0.025);
+  // When exact 3D CWBVH-8 fallback is resident, tighten HiZ slab thickness so thin handrails & moldings
+  // at 0.67x never accept false distant behind-surface / sky hits; hand marginal misses cleanly to CWBVH-8.
+  let eff_thickness = select(
+    max(frame.settings.y, abs(ray_hit.z) * 0.025),
+    clamp(abs(ray_hit.z) * 0.012, 0.025, 0.12),
+    has_cwbvh8
+  );
   let confidence = 1.0 - smoothstep(0.0, eff_thickness, error_distance);
   return border.x * border.y * confidence * confidence;
 }
@@ -979,8 +985,9 @@ fn refl_sample_prev_lit_hiz(hit_world: vec3f, cone_radius: f32) -> vec4f {
   let cone_px = (cone_radius / max(prev_clip.w, 0.25)) * f32(lit_dims.y);
   let max_lod = min(2.0, f32(max(num_mips, 1u) - 1u));
   let lod = clamp(log2(max(1.0, cone_px * 0.25)), 0.0, max_lod);
-  // Prevent 1-px foreground silhouette color bleeding across depth discontinuities on sharp mirrors.
-  var depth_edge = false;
+  // Depth-guarded 2x2 bilinear on sharp depth edges: prevents BOTH foreground silhouette bleeding AND
+  // nearest-neighbor staircase waves on reflected horizontal cove LED strips along stepping stones!
+  var s: vec4f;
   if (lod < 0.5 && center_pz > 0.0) {
     let pz_l = textureLoad(prev_lit_depth, clamp(best_cell + vec2i(-1, 0), vec2i(0), max_cell), 0).x;
     let pz_r = textureLoad(prev_lit_depth, clamp(best_cell + vec2i(1, 0), vec2i(0), max_cell), 0).x;
@@ -990,13 +997,38 @@ fn refl_sample_prev_lit_hiz(hit_world: vec3f, cone_radius: f32) -> vec4f {
       max(abs(pz_l - center_pz) / max(center_pz, pz_l), abs(pz_r - center_pz) / max(center_pz, pz_r)),
       max(abs(pz_u - center_pz) / max(center_pz, pz_u), abs(pz_d - center_pz) / max(center_pz, pz_d))
     );
-    depth_edge = max_dz > 0.04;
+    if (max_dz > 0.04) {
+      let f_lit = lit_pos - vec2f(0.5);
+      let c00 = clamp(vec2i(floor(f_lit)), vec2i(0), max_cell);
+      let c10 = clamp(c00 + vec2i(1, 0), vec2i(0), max_cell);
+      let c01 = clamp(c00 + vec2i(0, 1), vec2i(0), max_cell);
+      let c11 = clamp(c00 + vec2i(1, 1), vec2i(0), max_cell);
+      let fr = clamp(f_lit - vec2f(c00), vec2f(0.0), vec2f(1.0));
+      let d00 = textureLoad(prev_lit_depth, c00, 0).x;
+      let d10 = textureLoad(prev_lit_depth, c10, 0).x;
+      let d01 = textureLoad(prev_lit_depth, c01, 0).x;
+      let d11 = textureLoad(prev_lit_depth, c11, 0).x;
+      let w00 = select(0.0, (1.0 - fr.x) * (1.0 - fr.y), d00 > 0.0 && abs(d00 - center_pz) <= max(center_pz, d00) * 0.04);
+      let w10 = select(0.0, fr.x * (1.0 - fr.y), d10 > 0.0 && abs(d10 - center_pz) <= max(center_pz, d10) * 0.04);
+      let w01 = select(0.0, (1.0 - fr.x) * fr.y, d01 > 0.0 && abs(d01 - center_pz) <= max(center_pz, d01) * 0.04);
+      let w11 = select(0.0, fr.x * fr.y, d11 > 0.0 && abs(d11 - center_pz) <= max(center_pz, d11) * 0.04);
+      let ws = w00 + w10 + w01 + w11;
+      if (ws > 1.0e-5) {
+        s = (
+          textureLoad(prev_lit_hdr, c00, 0) * w00 +
+          textureLoad(prev_lit_hdr, c10, 0) * w10 +
+          textureLoad(prev_lit_hdr, c01, 0) * w01 +
+          textureLoad(prev_lit_hdr, c11, 0) * w11
+        ) / ws;
+      } else {
+        s = textureLoad(prev_lit_hdr, best_cell, 0);
+      }
+    } else {
+      s = textureSampleLevel(prev_lit_hdr, linear_sampler, prev_uv, lod);
+    }
+  } else {
+    s = textureSampleLevel(prev_lit_hdr, linear_sampler, prev_uv, lod);
   }
-  var s = select(
-    textureSampleLevel(prev_lit_hdr, linear_sampler, prev_uv, lod),
-    textureLoad(prev_lit_hdr, best_cell, 0),
-    depth_edge
-  );
   let min_a = select(0.35, 0.99, lod < 0.95);
   if (!(s.a >= min_a)) {
     s = textureLoad(prev_lit_hdr, best_cell, 0);

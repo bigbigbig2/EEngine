@@ -1563,7 +1563,7 @@ fn main(
       let sun_dir = sun_params.sun_dir_tan.xyz;
       let basis = sun_build_basis(sun_dir);
       let ray_t_max = max(sun_params.range_params.z, 45.0);
-      let rot_s = sun_stbn_2d(pixel, select(sun_params.flags_frame.x, 0u, dyn_4spp_px)).x * 6.2831853;
+      let rot_s = sun_stbn_2d(pixel, sun_params.flags_frame.x).x * 6.2831853;
       let k_s = ((pixel.x & 1u) + ((pixel.y & 1u) << 1u) + s) & 3u;
       let a_s = SUN_VOGEL_A[k_s] + rot_s;
       let r_s = SUN_VOGEL_R[k_s] * sun_params.sun_dir_tan.w;
@@ -2703,7 +2703,7 @@ fn main(
     mip_lo = max(mip_lo, 1u);
   }
   let inv_dims = vec2f(1.0) / max(vec2f(dims), vec2f(1.0));
-  let bn = sun_stbn_2d(pixel, select(sun_params.flags_frame.x, 0u, is_dyn_4spp));
+  let bn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
   let rot_a = bn.x * 6.2831853;
   let ca = cos(rot_a);
   let sa = sin(rot_a);

@@ -1075,9 +1075,11 @@ fn main(
         if (transmission < 0.995 && params.sun_dir_active.w > 0.5 && room_v_sky > 0.2) {
           let sun_dir_w = normalize(params.sun_dir_active.xyz);
           if (dot(n1, sun_dir_w) > 1.0e-3) {
-            // Skip expensive 24 m sun shadow ray on clear low-roughness glass away from the solar specular lobe
-            // (diffuse weight <= 15% of incident sun); frosted/semi-opaque glass & specular glints always trace exact sun.
-            if (transmission < 0.85 || rough >= 0.15 || dot(n1, normalize(v_dir + sun_dir_w)) > 0.85) {
+            // When SharedShadowVolume is absent ((flags & 4u) == 0u), any dielectric with a non-zero diffuse
+            // component (transmission < 0.995, e.g. architectural balustrades) must trace exact 1-ray sun
+            // visibility so shadowed glass never receives fake unshadowed sunlight (eliminates milky shadow veil).
+            let no_shv = (params.dims_flags.z & 4u) == 0u;
+            if (no_shv || transmission < 0.85 || rough >= 0.15 || dot(n1, normalize(v_dir + sun_dir_w)) > 0.85) {
               need_exact_sun = true;
             }
           }
@@ -1568,7 +1570,34 @@ fn main(
           let next_ng = select(dec_ng, -dec_ng, dot(dec_ng, ray_d) > 0.0);
           let cos_next = clamp(-dot(ray_d, next_n), 0.0, 1.0);
           let f_next = tr_fresnel_exact(cos_next, 1.0, next_ior);
-          extra_refl_rgb += th_air * (f_next * 0.90);
+          let is_next_thin = next_slab <= 1.0e-5;
+          let is_next_thin_slab = !is_next_thin && next_slab <= 0.05 && !next_has_disp;
+          if (is_next_thin || is_next_thin_slab) {
+            extra_refl_rgb += th_air * (f_next * 0.90);
+          } else {
+            // Curved / solid 2nd-layer refractive object behind another glass pane (e.g. crystal sphere viewed
+            // through a glass balustrade): evaluate its OWN curved Fresnel reflection direction r_next
+            // (direct sun GGX glint + skylight/room reflection) directly into extra_rad_rgb9e5 instead of
+            // multiplying by the 1st-layer balustrade's flat reflection!
+            let r_next = reflect(ray_d, next_n);
+            let sky_up = smoothstep(-0.10, 0.55, r_next.y);
+            var next_env_709 = mix(vec3f(0.28, 0.25, 0.23), vec3f(1.65, 1.80, 2.05) * max(params.sun_irr_sky_scale.w, 0.35), sky_up * clamp(room_v_sky + 0.35, 0.0, 1.0));
+            if (params.sun_dir_active.w > 0.5) {
+              let sun_d_n = normalize(params.sun_dir_active.xyz);
+              let ndl_sn = max(dot(next_n, sun_d_n), 0.0);
+              if (ndl_sn > 1.0e-4) {
+                let h_sn = normalize(-ray_d + sun_d_n);
+                let ndh_sn = max(dot(next_n, h_sn), 0.0);
+                let a_sn = 0.012;
+                let a2_sn = a_sn * a_sn;
+                let d_den = ndh_sn * ndh_sn * (a2_sn - 1.0) + 1.0;
+                let ggx_sn = min(a2_sn / max(3.14159265 * d_den * d_den, 1.0e-6), 400.0);
+                next_env_709 += params.sun_irr_sky_scale.rgb * (ggx_sn * 0.25 * ndl_sn);
+              }
+            }
+            let prev_ex_r = tr_unpack_rgb9e5(extra_rad_rgb9e5);
+            extra_rad_rgb9e5 = tr_pack_rgb9e5(prev_ex_r + th_air * (f_next * next_env_709));
+          }
           if (next_tr < 0.995) {
             let diff_w = (1.0 - f_next) * (1.0 - next_tr);
             var irr_n = vec3f(0.0);
@@ -1603,8 +1632,6 @@ fn main(
             let add_diff = th_air * next_base * (diff_w * 0.318309886) * irr_n;
             extra_rad_rgb9e5 = tr_pack_rgb9e5(prev_ex + add_diff);
           }
-          let is_next_thin = next_slab <= 1.0e-5;
-          let is_next_thin_slab = !is_next_thin && next_slab <= 0.05 && !next_has_disp;
           var next_in_med = false;
           if (is_next_thin) {
             let t_sheet_n = (1.0 - f_next) / max(1.0 + f_next, 1.0e-4);
@@ -2359,28 +2386,54 @@ fn glass_try_project_prefog(p_world: vec3f, p_from: vec3f, rough: f32, dims: vec
   if (any(uv < vec2f(0.003)) || any(uv > vec2f(0.997)) || hit_rz <= 0.0) {
     return vec4f(0.0);
   }
-  let spx = clamp(vec2i(uv * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
+  let max_px = vec2i(dims) - vec2i(1);
+  let spx = clamp(vec2i(uv * vec2f(dims)), vec2i(0), max_px);
   let s_rz = textureLoad(opaque_depth, spx, 0);
   if (!(s_rz > 0.0 && s_rz <= 1.0 && abs(s_rz - hit_rz) <= max(s_rz * 0.012, 2.5e-5))) {
     return vec4f(0.0);
   }
-  var rad = textureLoad(pre_fog_hdr, spx, 0).rgb;
-  if (rough > 0.06) {
-    let blur_uv = (rough * rough * 6.0) / vec2f(dims);
-    let p0 = clamp(vec2i(clamp(uv - blur_uv, vec2f(0.0), vec2f(0.9999)) * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
-    let p1 = clamp(vec2i(clamp(uv + blur_uv, vec2f(0.0), vec2f(0.9999)) * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
-    let r0 = textureLoad(opaque_depth, p0, 0);
-    let r1 = textureLoad(opaque_depth, p1, 0);
-    var sum_c = rad;
-    var sum_w = 1.0;
-    if (r0 > 0.0 && abs(r0 - hit_rz) <= max(hit_rz * 0.016, 3.5e-5)) {
-      sum_c += textureLoad(pre_fog_hdr, p0, 0).rgb;
-      sum_w += 1.0;
-    }
-    if (r1 > 0.0 && abs(r1 - hit_rz) <= max(hit_rz * 0.016, 3.5e-5)) {
-      sum_c += textureLoad(pre_fog_hdr, p1, 0).rgb;
-      sum_w += 1.0;
-    }
+  // Depth-guarded 2x2 bilinear filtering eliminates sub-pixel integer-snap white snowflakes across
+  // fine louvers/walnut slats viewed through refracting glass while strictly preventing silhouette bleed!
+  let f_px = uv * vec2f(dims) - vec2f(0.5);
+  let p00 = clamp(vec2i(floor(f_px)), vec2i(0), max_px);
+  let p10 = clamp(p00 + vec2i(1, 0), vec2i(0), max_px);
+  let p01 = clamp(p00 + vec2i(0, 1), vec2i(0), max_px);
+  let p11 = clamp(p00 + vec2i(1, 1), vec2i(0), max_px);
+  let fr = clamp(f_px - vec2f(p00), vec2f(0.0), vec2f(1.0));
+  let b_tol = max(s_rz * 0.018, 3.5e-5);
+  let rz00 = textureLoad(opaque_depth, p00, 0);
+  let rz10 = textureLoad(opaque_depth, p10, 0);
+  let rz01 = textureLoad(opaque_depth, p01, 0);
+  let rz11 = textureLoad(opaque_depth, p11, 0);
+  let w00 = select(0.0, (1.0 - fr.x) * (1.0 - fr.y), rz00 > 0.0 && abs(rz00 - hit_rz) <= b_tol);
+  let w10 = select(0.0, fr.x * (1.0 - fr.y), rz10 > 0.0 && abs(rz10 - hit_rz) <= b_tol);
+  let w01 = select(0.0, (1.0 - fr.x) * fr.y, rz01 > 0.0 && abs(rz01 - hit_rz) <= b_tol);
+  let w11 = select(0.0, fr.x * fr.y, rz11 > 0.0 && abs(rz11 - hit_rz) <= b_tol);
+  let w_bi = w00 + w10 + w01 + w11;
+  var rad = vec3f(0.0);
+  if (w_bi > 1.0e-5) {
+    rad = (
+      textureLoad(pre_fog_hdr, p00, 0).rgb * w00 +
+      textureLoad(pre_fog_hdr, p10, 0).rgb * w10 +
+      textureLoad(pre_fog_hdr, p01, 0).rgb * w01 +
+      textureLoad(pre_fog_hdr, p11, 0).rgb * w11
+    ) / w_bi;
+  } else {
+    rad = textureLoad(pre_fog_hdr, spx, 0).rgb;
+  }
+  if (rough > 0.04) {
+    let blur_uv = vec2f(rough * rough * 7.0) / vec2f(dims);
+    let p_l = clamp(vec2i(clamp(uv - vec2f(blur_uv.x, 0.0), vec2f(0.0), vec2f(0.9999)) * vec2f(dims)), vec2i(0), max_px);
+    let p_r = clamp(vec2i(clamp(uv + vec2f(blur_uv.x, 0.0), vec2f(0.0), vec2f(0.9999)) * vec2f(dims)), vec2i(0), max_px);
+    let p_u = clamp(vec2i(clamp(uv - vec2f(0.0, blur_uv.y), vec2f(0.0), vec2f(0.9999)) * vec2f(dims)), vec2i(0), max_px);
+    let p_d = clamp(vec2i(clamp(uv + vec2f(0.0, blur_uv.y), vec2f(0.0), vec2f(0.9999)) * vec2f(dims)), vec2i(0), max_px);
+    var sum_c = rad * 2.0;
+    var sum_w = 2.0;
+    let r_tol = max(hit_rz * 0.02, 4.0e-5);
+    if (abs(textureLoad(opaque_depth, p_l, 0) - hit_rz) <= r_tol) { sum_c += textureLoad(pre_fog_hdr, p_l, 0).rgb; sum_w += 1.0; }
+    if (abs(textureLoad(opaque_depth, p_r, 0) - hit_rz) <= r_tol) { sum_c += textureLoad(pre_fog_hdr, p_r, 0).rgb; sum_w += 1.0; }
+    if (abs(textureLoad(opaque_depth, p_u, 0) - hit_rz) <= r_tol) { sum_c += textureLoad(pre_fog_hdr, p_u, 0).rgb; sum_w += 1.0; }
+    if (abs(textureLoad(opaque_depth, p_d, 0) - hit_rz) <= r_tol) { sum_c += textureLoad(pre_fog_hdr, p_d, 0).rgb; sum_w += 1.0; }
     rad = sum_c / sum_w;
   }
   return vec4f(glass_apply_media_segment(rad, p_from, p_world), 1.0);
@@ -2475,6 +2528,14 @@ ${
   let diff_albedo = albedo * (1.0 - metallic);
   let spec_f0 = mix(f0, albedo, metallic);
   var rad_709 = emissive + glass_eval_diffuse_lit_709(p_hit, n_s, n_g, diff_albedo, exact_sun, exact_punc0);
+  // Indirect metallic/dielectric Fresnel specular IBL so refracted bronze pedestals & metallic collars
+  // viewed through solid crystal spheres never collapse to black when off-screen!
+  let ndv_w = clamp(dot(n_s, view_to_eye), 0.001, 1.0);
+  let om_w = 1.0 - ndv_w;
+  let om_w2 = om_w * om_w;
+  let f_env_w = spec_f0 + (vec3f(1.0) - spec_f0) * ((1.0 - rough) * (1.0 - rough) * om_w2 * om_w2 * om_w);
+  let r_w = reflect(-view_to_eye, n_s);
+  rad_709 += f_env_w * glass_eval_cube_radiance_709(r_w);
   if (params.sun_dir_active.w > 0.5 && rough < 0.65) {
     let sun_dir = normalize(params.sun_dir_active.xyz);
     let sun_exact_ok = env_cube.sky_meta.x > 0.15 && exact_sun != 0u;
@@ -2930,10 +2991,11 @@ fn main(
 
   var diff_contrib = vec3f(0.0);
   if (transmission < 0.999) {
-    // Clear architectural glass / optical crystal (transmission >= 0.88, <= 12% diffuse) uses the
-    // hoisted 128-B uniform env cube (0 DRAM hash probes); frosted/semi-opaque glass (< 0.88) queries SHaRC.
+    // Query local SHaRC diffuse GI for any glass with non-trivial diffuse albedo (transmission < 0.985,
+    // including architectural balustrades at 0.93) so shadowed glass never picks up bright whole-room average haze;
+    // near-pure optical crystal (>= 0.985) stays on the hoisted 128-B uniform env cube.
     var ind_irr_709 = glass_eval_cube_irradiance_709(n1);
-    if (transmission < 0.88) {
+    if (transmission < 0.985) {
       let sh_e = glass_sharc_lookup_irradiance(p_entry + ng1 * 0.03, n1);
       ind_irr_709 = select(ind_irr_709, sh_e.rgb, sh_e.w > 0.5);
     }
@@ -2975,7 +3037,9 @@ fn main(
     let pr_valid = pr_clip.w > 1.0e-4 && s_valid;
     let pr_prev_uv = select(s_prev_uv, vec2f(pr_clip.x / pr_clip.w * 0.5 + 0.5, 0.5 - pr_clip.y / pr_clip.w * 0.5), pr_valid);
     let probe_parallax_px = length((pr_prev_uv - s_prev_uv) * vec2f(dims));
-    let motion_gate = smoothstep(0.05, 0.45, probe_parallax_px);
+    // Gate optical reactivity cleanly above slow sub-pixel crawls (0.18..0.85 px) and cap reactivity ceilings
+    // so glass silhouettes retain full 0.67x TSR anti-aliasing instead of collapsing to raw 1-frame jaggies.
+    let motion_gate = smoothstep(0.18, 0.85, probe_parallax_px);
 
     let p_refl_virt = p_entry - v_dir * clamp(vm_refl_dist, 0.05, 80.0);
     let r_clip = params.prev_view_proj * vec4f(p_refl_virt, 1.0);
@@ -2985,14 +3049,14 @@ fn main(
 
     if (is_thin) {
       // Thin-walled sheet (thickness == 0): background keeps opaque MV (opt_reactive = 0);
-      // grazing Fresnel reflection mixes reflection virtual MV & raises opt_reactive in dual-lobe transition.
+      // grazing Fresnel reflection mixes reflection virtual MV & raises modest opt_reactive in dual-lobe transition.
       let refl_dom = smoothstep(0.32, 0.72, w_f) * select(0.0, 1.0, r_valid);
-      let dual_lobe_react = smoothstep(0.14, 0.48, w_f) * (1.0 - smoothstep(0.75, 0.95, w_f)) * 0.78 * motion_gate;
+      let dual_lobe_react = smoothstep(0.18, 0.52, w_f) * (1.0 - smoothstep(0.75, 0.95, w_f)) * 0.42 * motion_gate;
       out_vm = vec4f(select(vec2f(0.0), v_refl_uv, refl_dom > 0.01), refl_dom, dual_lobe_react);
     } else if (vm_had_tir || vm_multi_slab) {
-      // TIR or nested multi-slab complex optical path: emit glass surface MV during camera motion so TSR
-      // moves the lens/rim with the glass instead of inheriting background wall MV, plus high opt_reactive.
-      out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), clamp(0.78 + 0.22 * w_f, 0.0, 1.0) * motion_gate);
+      // TIR or nested multi-slab complex optical path: emit glass surface MV during camera motion while capping
+      // opt_reactive <= 0.62 so rims stay ghost-free without losing silhouette AA.
+      out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), clamp(0.48 + 0.14 * w_f, 0.0, 0.62) * motion_gate);
     } else if (vm_refract_valid) {
       let refr_vec = vm_refract_pos - p_entry;
       let refr_dist = clamp(length(refr_vec), 0.05, 80.0);
@@ -3017,29 +3081,29 @@ fn main(
       let surf_curv =
         select(0.0, length(n1 - nr), textureLoad(glass_depth, px_r, 0) > 0.0) +
         select(0.0, length(n1 - nb), textureLoad(glass_depth, px_b, 0) > 0.0);
-      let curved_lens = smoothstep(0.002, 0.008, surf_curv);
+      let curved_lens = smoothstep(0.003, 0.012, surf_curv);
       let flatness = smoothstep(0.88, 0.985, bend_cos) * (1.0 - curved_lens);
       let p_refr_virt = p_entry - v_dir * (refr_dist * flatness);
       let bg_clip = params.prev_view_proj * vec4f(p_refr_virt, 1.0);
       let bg_valid = bg_clip.w > 1.0e-4;
       let bg_prev_uv = select(curr_uv_vm, vec2f(bg_clip.x / bg_clip.w * 0.5 + 0.5, 0.5 - bg_clip.y / bg_clip.w * 0.5), bg_valid);
       let v_refr_uv = curr_uv_vm - bg_prev_uv;
-      let bend_react = max(smoothstep(0.97, 0.78, bend_cos) * 0.78, curved_lens * 0.96) * motion_gate;
+      let bend_react = max(smoothstep(0.96, 0.76, bend_cos) * 0.48, curved_lens * 0.62) * motion_gate;
       if (w_f < 0.55 && bg_valid) {
         let base_dom = clamp((1.0 - w_f - 0.25) / 0.55, 0.0, 1.0);
         // Curved lenses override opaque background wall MV with lens surface MV during motion.
         let w_dom = max(base_dom, (1.0 - flatness) * motion_gate);
-        let opt_react = max((select(0.06, 0.28, vm_has_disp) + smoothstep(0.25, 0.55, w_f) * 0.45) * motion_gate, bend_react);
-        out_vm = vec4f(v_refr_uv, w_dom, clamp(opt_react, 0.0, 1.0));
+        let opt_react = max((select(0.04, 0.20, vm_has_disp) + smoothstep(0.28, 0.55, w_f) * 0.30) * motion_gate, bend_react);
+        out_vm = vec4f(v_refr_uv, w_dom, clamp(opt_react, 0.0, 0.65));
       } else if (r_valid) {
         let w_dom = max(clamp((w_f - 0.35) / 0.55, 0.0, 1.0), (1.0 - flatness) * motion_gate);
         let mv_out = mix(v_surf_uv, v_refl_uv, flatness);
-        out_vm = vec4f(mv_out, w_dom, clamp(max((1.0 - w_f) * 0.65 * motion_gate, bend_react), 0.0, 1.0));
+        out_vm = vec4f(mv_out, w_dom, clamp(max((1.0 - w_f) * 0.42 * motion_gate, bend_react), 0.0, 0.65));
       } else {
-        out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.92 * motion_gate);
+        out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.55 * motion_gate);
       }
     } else {
-      out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.75 * motion_gate);
+      out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.45 * motion_gate);
     }
   }
   if (all(pixel < textureDimensions(optical_vmotion_out))) {

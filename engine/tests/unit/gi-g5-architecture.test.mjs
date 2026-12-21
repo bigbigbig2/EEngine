@@ -27,10 +27,12 @@ test("G6-P 16x16 octahedral probe grid, structured ray budgets, and pixel denois
   assert.equal(giScreenProbeRayBudget(1280, 720, "performance"), 28800);
   assert.equal(giScreenProbeRayBudget(1280, 720, "quality"), 115200);
 
-  // Pixel denoiser resolution: div=4 (performance) / div=2 (quality)
+  // Pixel denoiser resolution: div=4 at native 1080p performance (<= 36 MiB VRAM), div=2 at 0.67x sub-native & quality
   assert.equal(giPixelDenoiseDiv("performance"), 4);
+  assert.equal(giPixelDenoiseDiv("performance", 1286, 723), 2);
   assert.equal(giPixelDenoiseDiv("quality"), 2);
   assert.deepEqual(giPixelDenoiseGrid(1920, 1080, "performance"), { width: 480, height: 270, count: 129600 });
+  assert.deepEqual(giPixelDenoiseGrid(1286, 723, "performance"), { width: 643, height: 362, count: 232766 });
   assert.deepEqual(giPixelDenoiseGrid(1920, 1080, "quality"), { width: 960, height: 540, count: 518400 });
 });
 

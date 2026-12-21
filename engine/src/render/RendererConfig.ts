@@ -282,7 +282,7 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   globalIllumination: Object.freeze({
     enabled: true,
     profile: "performance",
-    contactOcclusion: 0,
+    contactOcclusion: 0.4,
     shortRangeAoRadiusMeters: 0.35,
     sssrMaxRoughness: 0.35
   }),

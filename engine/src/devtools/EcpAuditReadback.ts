@@ -23,6 +23,7 @@ import {
 } from "../shaders/ao/inline_vbao.js";
 import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
 import { captureAmortizationOff } from "./CaptureOverrides.js";
+import { setSunShadowAuditCapture, sunShadowAuditCaptureArmed } from "./LightingTermsCapture.js";
 import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
 import { opaqueDeferredSunShadowProbeWgsl } from "../shaders/opaque_deferred_lighting.js";
@@ -1607,6 +1608,19 @@ export class EcpAuditReadback {
 
     const device = renderer.device;
     const pipes = this.ensurePipelines(device);
+
+    // If sun_shadow is requested and the unaliased audit snapshot hasn't been captured yet, arm it and
+    // wait for a live frame so OpaqueDeferredLightingPass copies SunShadowMask before FrameGraph aliases the transient texture.
+    const wantsSunShadow = requested.includes("sun_shadow");
+    const preAudit = wantsSunShadow ? renderer.inspectAuditProducts() : null;
+    if (wantsSunShadow && preAudit && !preAudit.surface.deferredLightingAudit.sunShadowMaskUnaliased && !sunShadowAuditCaptureArmed()) {
+      setSunShadowAuditCapture(true);
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        await new Promise<void>((resolve) => {
+          globalThis.requestAnimationFrame(() => globalThis.requestAnimationFrame(() => resolve()));
+        });
+      }
+    }
 
     // If AO is requested, capture one fresh frame first so AO & all other channels stay frame-aligned.
     let aoShot: { texture: GPUTexture; directional: boolean } | null = null;

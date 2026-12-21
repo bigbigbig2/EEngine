@@ -15,7 +15,7 @@ import {
 } from "../../gpu/ResourceAccounting.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
-import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
+import { lightingTermsCaptureArmed, sunShadowAuditCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
@@ -268,6 +268,9 @@ export class OpaqueDeferredLightingPass {
   private vbaoHalfUniformBuffer: GPUBuffer | null = null;
   private readonly vbaoHalfUniformData = new ArrayBuffer(INLINE_VBAO_HALF_UNIFORM_BYTES);
   private lastSunShadowMaskTexture: GPUTexture | null = null;
+  private auditSunShadowMaskTexture: GPUTexture | null = null;
+  private auditSunShadowMaskSize: readonly [number, number] = [0, 0];
+  private auditSunShadowMaskFrame = -1;
   /** Capture-only lighting-term buffer & RGB local/env/sun sub-term carriers (M0 / C0 / Card B / Card E); 0 B while unarmed. */
   private lightingTermsBuffer: GPUBuffer | null = null;
   private lightingTermsExtBuffer: GPUBuffer | null = null;
@@ -456,14 +459,17 @@ export class OpaqueDeferredLightingPass {
     halfGiSpec: GPUTexture | null;
     halfGiMeta: GPUTexture | null;
     sunShadowMask: GPUTexture | null;
+    sunShadowMaskUnaliased: boolean;
     sunShadowInputs: Readonly<SunShadowProbeInputs>;
     lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
   }> {
+    const hasUnaliasedCopy = this.auditSunShadowMaskTexture !== null && this.auditSunShadowMaskFrame >= 0;
     return {
       halfGiDiff: this.halfGiDiffTexture,
       halfGiSpec: this.halfGiSpecTexture,
       halfGiMeta: this.halfGiMetaTexture,
-      sunShadowMask: this.lastSunShadowMaskTexture,
+      sunShadowMask: hasUnaliasedCopy ? this.auditSunShadowMaskTexture : this.lastSunShadowMaskTexture,
+      sunShadowMaskUnaliased: hasUnaliasedCopy,
       sunShadowInputs: this.lastSunShadowInputs,
       lightingTerms:
         this.lightingTermsBuffer !== null && this.lightingTermsInfo !== null
@@ -3945,6 +3951,35 @@ export class OpaqueDeferredLightingPass {
       frame.lightingEntries.some((entry) => entry.binding === 21);
     const sunShadowMaskView = sunShadows ? createNativeTextureView(frame.sunShadowMask!) : null;
     this.lastSunShadowMaskTexture = sunShadows ? frame.sunShadowMask! : null;
+    if (sunShadows && sunShadowAuditCaptureArmed()) {
+      const sw = frame.sunShadowMask!.width;
+      const sh = frame.sunShadowMask!.height;
+      if (
+        this.auditSunShadowMaskTexture === null ||
+        this.auditSunShadowMaskSize[0] !== sw ||
+        this.auditSunShadowMaskSize[1] !== sh
+      ) {
+        this.auditSunShadowMaskTexture?.destroy();
+        this.auditSunShadowMaskTexture = this.device.createTexture({
+          label: "Opaque deferred/audit unaliased sunShadowMask",
+          size: { width: sw, height: sh },
+          format: frame.sunShadowMask!.format,
+          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+        });
+        this.auditSunShadowMaskSize = [sw, sh];
+      }
+      encoder.copyTextureToTexture(
+        { texture: frame.sunShadowMask! },
+        { texture: this.auditSunShadowMaskTexture },
+        { width: sw, height: sh, depthOrArrayLayers: 1 }
+      );
+      this.auditSunShadowMaskFrame = frame.frameIndex ?? 0;
+    } else if (!sunShadowAuditCaptureArmed() && this.auditSunShadowMaskTexture !== null) {
+      this.auditSunShadowMaskTexture.destroy();
+      this.auditSunShadowMaskTexture = null;
+      this.auditSunShadowMaskSize = [0, 0];
+      this.auditSunShadowMaskFrame = -1;
+    }
     const probe = this.lastSunShadowInputs;
     if (sunShadows && frame.lightingEntries.some((entry) => entry.binding === 10)) {
       const vsmFilter = frame.profile.vsmFilter ?? "stable-pcf";
@@ -4307,6 +4342,10 @@ export class OpaqueDeferredLightingPass {
     this.destroyMegaLightsV2History();
     this.destroyHalfGiTargets();
     this.lastSunShadowMaskTexture = null;
+    this.auditSunShadowMaskTexture?.destroy();
+    this.auditSunShadowMaskTexture = null;
+    this.auditSunShadowMaskSize = [0, 0];
+    this.auditSunShadowMaskFrame = -1;
   }
 
   destroy(): void {
@@ -4359,6 +4398,10 @@ export class OpaqueDeferredLightingPass {
     this.releaseTracked(this.dummyTemporalSeedViewBuffer, true);
     this.dummyTemporalSeedViewBuffer = null;
     this.lastSunShadowMaskTexture = null;
+    this.auditSunShadowMaskTexture?.destroy();
+    this.auditSunShadowMaskTexture = null;
+    this.auditSunShadowMaskSize = [0, 0];
+    this.auditSunShadowMaskFrame = -1;
     this.releaseTracked(this.paramsBuffer, true);
     this.paramsBuffer = null;
     this.destroyVbaoHalfResources(true);

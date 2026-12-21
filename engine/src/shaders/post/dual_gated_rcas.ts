@@ -37,7 +37,12 @@ fn m6_apply_dual_gated_rcas(
   if (rcas_strength <= 1e-4) {
     return max(e_raw, vec3f(0.0));
   }
-  let cov_gate = smoothstep(0.35, 0.85, clamp(coverage_ct, 0.0, 1.0));
+  // Smooth non-breathing coverage curve: avoids abrupt RCAS shutoff during motion followed by sudden
+  // sharpness overshoot snap on whip-stop (0.844x -> 1.200x breathing), while staying strictly 0 on
+  // freshly disoccluded 1-frame reset pixels (coverage_ct <= 0.05).
+  let ct_clamped = clamp(coverage_ct, 0.0, 1.0);
+  let disocc_mute = smoothstep(0.05, 0.16, ct_clamped);
+  let cov_gate = disocc_mute * mix(0.28, 1.0, smoothstep(0.16, 0.92, ct_clamped));
   if (cov_gate <= 1e-4) {
     return max(e_raw, vec3f(0.0));
   }
@@ -64,13 +69,17 @@ fn m6_apply_dual_gated_rcas(
   let luma_max = max(max(max(bl, dl), max(el, fl)), hl);
   let luma_range = luma_max - luma_min;
 
-  // Flat-noise & salt-and-pepper SNR confidence gate (keeps flat noisy patch NoiseGain <= 1.02x).
-  let contrast_conf = smoothstep(0.045, 0.15, luma_range);
+  // Mid/low-contrast micro-texture clarity gate + anti-jaggy high-contrast edge attenuation:
+  // gently lifts subtle stone/wood detail (luma_range 0.025..0.09) without amplifying flat noise
+  // (NoiseGain <= 1.02x) and attenuates harsh high-contrast step/emissive edges so RCAS never turns
+  // antialiased silhouettes or bright LED coves into stair-steps.
+  let contrast_conf = smoothstep(0.025, 0.095, luma_range);
+  let alias_edge_guard = 1.0 - 0.65 * smoothstep(0.30, 0.70, luma_range);
   let raw_noise = 0.25 * (bl + dl + fl + hl) - el;
   let noise_norm = select(0.0, clamp(abs(raw_noise) / luma_range, 0.0, 1.0), luma_range > 1e-6);
-  let clean_conf = 1.0 - smoothstep(0.24, 0.62, noise_norm);
-  let hdr_peak_conf = 1.0 - smoothstep(4.0, 16.0, m6_rcas_max3(e));
-  let snr_conf = contrast_conf * clean_conf * hdr_peak_conf;
+  let clean_conf = 1.0 - smoothstep(0.22, 0.58, noise_norm);
+  let hdr_peak_conf = 1.0 - smoothstep(1.8, 6.0, m6_rcas_max3(e));
+  let snr_conf = contrast_conf * alias_edge_guard * clean_conf * hdr_peak_conf;
 
   let total_gate = cov_gate * snr_conf;
   if (total_gate <= 1e-4) {

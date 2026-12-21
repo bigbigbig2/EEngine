@@ -3209,7 +3209,42 @@ fn deferred_upsample_half_gi(
   var acc_vbao = vec3f(0.0);
   var vbao_wsum = 0.0;
   var vbao_best_w = -1.0;
-  var vbao_best_pkt = vec2u(0x00ffffffu, 0xffffffffu);`
+  var vbao_best_pkt = vec2u(0x00ffffffu, 0xffffffffu);
+  // Symmetric 3x3 depth+normal Gaussian bilateral filter directly over the already-loaded 6x6 wg_vbao_half
+  // LDS tile (0 extra texture fetches, 0 B extra VRAM): erases the 2x2 half-res checkerboard noise grid
+  // while keeping depth/normal corners razor-sharp.
+  if (!revert_vbao) {
+    let v_center = vec2i(local_xy >> vec2u(1u)) + vec2i(1);
+    let v_sub = vec2f(f32(local_xy.x & 1u) - 0.5, f32(local_xy.y & 1u) - 0.5) * 0.5;
+    for (var voy = -1; voy <= 1; voy++) {
+      let sy = clamp(v_center.y + voy, 0, 5);
+      let dy = f32(voy) - v_sub.y;
+      for (var vox = -1; vox <= 1; vox++) {
+        let sx = clamp(v_center.x + vox, 0, 5);
+        let dx = f32(vox) - v_sub.x;
+        let v_slot = u32(sy) * 6u + u32(sx);
+        let vp = wg_vbao_half[v_slot];
+        let vp_z = unpack2x16float(vp.y).y;
+        if (vp_z > 1.0e-4) {
+          let vp_wz = clamp(1.0 - abs(vp_z - view_depth) * vbao_inv_z_tol, 0.0, 1.0);
+          let vp_oct = (vec2f(f32((vp.x >> 24u) & 15u), f32((vp.x >> 28u) & 15u)) - vec2f(7.0)) * (1.0 / 7.0);
+          let vp_wn_l = clamp(1.0 - (abs(vbao_c_oct.x - vp_oct.x) + abs(vbao_c_oct.y - vp_oct.y)) * 1.35, 0.0, 1.0);
+          let vp_wn = vp_wn_l * vp_wn_l;
+          let vp_sw = exp(-(dx * dx + dy * dy) * 0.65);
+          let vp_rank = vp_sw * vp_wz * (vp_wn + 1.0e-4);
+          if (vp_wz > 0.0 && vp_rank > vbao_best_w) {
+            vbao_best_w = vp_rank;
+            vbao_best_pkt = vp;
+          }
+          if (vp_wz > 0.0 && vp_wn_l > 0.0) {
+            let vp_w = vp_sw * vp_wz * vp_wn;
+            acc_vbao += unpack4x8unorm(vp.x).xyz * vp_w;
+            vbao_wsum += vp_w;
+          }
+        }
+      }
+    }
+  }`
       : ""
   }${T(`
   var acc_env_diff = vec4f(0.0);
@@ -3224,32 +3259,7 @@ fn deferred_upsample_half_gi(
   for (var t = 0u; t < 4u; t++) {
     let tx = t & 1u;
     let ty = t >> 1u;
-    let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));${
-      hasAo
-        ? `
-    if (!revert_vbao) {
-      let vp = wg_vbao_half[slot];
-      let vp_z = unpack2x16float(vp.y).y;
-      if (vp_z > 1.0e-4) {
-        let vp_wz = clamp(1.0 - abs(vp_z - view_depth) * vbao_inv_z_tol, 0.0, 1.0);
-        let vp_oct = (vec2f(f32((vp.x >> 24u) & 15u), f32((vp.x >> 28u) & 15u)) - vec2f(7.0)) * (1.0 / 7.0);
-        let vp_wn_l = clamp(1.0 - (abs(vbao_c_oct.x - vp_oct.x) + abs(vbao_c_oct.y - vp_oct.y)) * 1.35, 0.0, 1.0);
-        let vp_wn = vp_wn_l * vp_wn_l;
-        let vp_bw = select(1.0 - vbao_hfrac.x, vbao_hfrac.x, tx != 0u) * select(1.0 - vbao_hfrac.y, vbao_hfrac.y, ty != 0u);
-        let vp_rank = vp_bw * vp_wz * (vp_wn + 1.0e-4);
-        if (vp_wz > 0.0 && vp_rank > vbao_best_w) {
-          vbao_best_w = vp_rank;
-          vbao_best_pkt = vp;
-        }
-        if (vp_wz > 0.0 && vp_wn_l > 0.0) {
-          let vp_w = vp_bw * vp_wz * vp_wn;
-          acc_vbao += unpack4x8unorm(vp.x).xyz * vp_w;
-          vbao_wsum += vp_w;
-        }
-      }
-    }`
-        : ""
-    }
+    let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));
     let h_meta = wg_gi_meta[slot];
     if (h_meta.y == 0u || f32(wg_gi_diff[slot].a) <= 0.0) {
       continue;

@@ -755,14 +755,16 @@ fn main(
           reason = 5u;
         }
       }
-      if (frame.state.z == 0u) {
-        reason = 1u;
+      if (frame.state.z == 0u || (reason == 5u && curr_alpha >= 0.004)) {
+        if (frame.state.z == 0u) {
+          reason = 1u;
+        }
         if (nbr_cnt >= 2.0 && (curr_alpha >= 0.0025 || curr_lobe == 1u)) {
           let nbr_mean = nbr_sum / nbr_cnt;
           let nbr_dev = sqrt(max(nbr_sq / nbr_cnt - nbr_mean * nbr_mean, vec3f(0.0)));
-          let clamped_cur = min(cur_rgb, nbr_mean + 1.15 * nbr_dev);
+          let clamped_cur = min(cur_rgb, nbr_mean + 1.25 * nbr_dev);
           let blend_t = select(0.55 * smoothstep(0.0025, 0.05, curr_alpha), 0.45, curr_lobe == 1u);
-          result = mix(clamped_cur, nbr_mean, blend_t);
+          result = mix(clamped_cur, nbr_mean, select(blend_t * 0.65, blend_t, frame.state.z == 0u));
           let c_lum = sssr_luma(result, exp_cur);
           out_m1 = c_lum / (1.0 + c_lum);
         }
@@ -787,13 +789,15 @@ fn main(
       let r_ratio = curr_r / 0.14;
       let geom_dom = 1.0 / (1.0 + (r_ratio * r_ratio) * (1.0 + d_s / max(abs(d_eff), 0.05)));
       let w_dom = geom_dom * spec_energy_share;
-      // Ensure moving specular reflections (w_dom > 0.08, v_eff_px > 0.03) publish optical reactivity so
-      // M6 TSR never engages its slow-edge 250f lock on non-rigid planar reflections (0.0 on static frames).
-      let slow_refl_react = smoothstep(0.03, 0.15, v_eff_px) * smoothstep(0.08, 0.35, w_dom) * 0.38;
+      // Calibrated optical reactivity: accurate virtual MV (v_virt_uv, w_dom) already tracks planar reflections
+      // through TSR; gate variance/parallax reactivity cleanly above slow crawls (0.20..0.80 px) and cap <= 0.60
+      // so brushed bronze handrails never trigger TSR collapse / 60 Hz boiling on 0.35 px/f slow pans!
+      let motion_react_gate = smoothstep(0.18, 0.80, v_eff_px);
+      let slow_refl_react = smoothstep(0.20, 0.85, v_eff_px) * smoothstep(0.25, 0.65, w_dom) * 0.18;
       let r4_reactive = clamp(
-        sqrt(out_variance) * 2.0 + max(smoothstep(0.5, 4.0, v_virt_px) * w_dom * 0.65, slow_refl_react),
+        sqrt(out_variance) * 0.85 * motion_react_gate + max(smoothstep(0.8, 4.5, v_virt_px) * w_dom * 0.45, slow_refl_react),
         0.0,
-        1.0
+        0.60
       );
       out_vmotion = vec4f(
         clamp(v_virt_uv, vec2f(-2.0), vec2f(2.0)),
@@ -1390,8 +1394,12 @@ fn main(
       let plane_hard = plane_tol * 3.0;
       let sigma_r = select(max(0.05, 0.24 * curr_r), 0.02, curr_r <= 0.04);
       let max_dr = select(0.16, 0.03, curr_r <= 0.04);
-      let luma_stop_w = select(1.0 - smoothstep(0.05, 0.11, curr_r), 0.0, curr_r <= 0.04);
-      let phi_l = max(0.60, 3.5 * sqrt(cur_var) + select(0.0, 1.5, cur_age < 6.0));
+      let luma_stop_w = select(mix(1.0, 0.18, smoothstep(0.05, 0.18, curr_r)), 0.0, curr_r <= 0.04);
+      let phi_l = clamp(
+        0.35 + 2.0 * sqrt(cur_var) + select(0.0, 0.40, cur_age < 4.0) + smoothstep(0.10, 0.25, curr_r) * 0.65,
+        0.30,
+        1.85
+      );
       let inv_p00 = frame.inv_projection[0].x;
       let inv_p11 = frame.inv_projection[1].y;
       let inv_p30 = frame.inv_projection[3].x;
@@ -1425,7 +1433,7 @@ fn main(
           }
           let n_norm = deferred_oct_decode(unpack2x16snorm(wg_at_n[slot]));
           let n_dot = dot(n_norm, surf.normal);
-          if (n_dot < 0.72) {
+          if (n_dot < 0.50) {
             continue;
           }
           let nr = f32(n_meta & 0xffffu) * (1.0 / 65535.0);
@@ -1549,8 +1557,12 @@ fn main(
             let plane_tol = max(0.025, 0.008 * d_s * (1.0 + 2.5 * grazing));
             let plane_hard = plane_tol * 3.0;
             let sigma_r = max(0.05, 0.24 * curr_r);
-            let luma_stop_w = 1.0 - smoothstep(0.05, 0.11, curr_r);
-            let phi_l = max(0.60, 3.5 * sqrt(cur_var) + select(0.0, 1.5, cur_age < 6.0));
+            let luma_stop_w = mix(1.0, 0.18, smoothstep(0.05, 0.18, curr_r));
+            let phi_l = clamp(
+              0.35 + 2.0 * sqrt(cur_var) + select(0.0, 0.40, cur_age < 4.0) + smoothstep(0.10, 0.25, curr_r) * 0.65,
+              0.30,
+              1.85
+            );
             let eff_stride = ${stride};
             let inv_p00 = frame.inv_projection[0].x;
             let inv_p11 = frame.inv_projection[1].y;
@@ -1612,7 +1624,7 @@ fn main(
                   continue;
                 }
                 let n_dot = dot(n_norm, surf.normal);
-                if (n_dot < 0.72) {
+                if (n_dot < 0.50) {
                   continue;
                 }
                 let dr = abs(nr - curr_r);

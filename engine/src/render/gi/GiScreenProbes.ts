@@ -885,7 +885,7 @@ export class GiScreenProbes {
     const device = this.device;
     const accounting = this.accounting;
     const grid = giScreenProbeGrid(width, height);
-    const pxDiv = giPixelDenoiseDiv(profile);
+    const pxDiv = giPixelDenoiseDiv(profile, width, height);
     const pxGrid = giPixelDenoiseGrid(width, height, profile);
     const octSize = giScreenProbeOctSize(profile);
     const spp = giScreenProbeRaysPerProbe(profile);
