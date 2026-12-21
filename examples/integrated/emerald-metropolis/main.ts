@@ -1116,7 +1116,7 @@ async function start(): Promise<void> {
     report,
     isPlaying: () => false,
     timeSeconds: () => (performance.now() - bootStartedAt) / 1000,
-    cloudsEnabled: () => false
+    cloudsEnabled: () => scene.weather.snapshot().controls.cloudsEnabled
   });
 
   pacing = new ExampleFramePacing(

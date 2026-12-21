@@ -30,7 +30,7 @@ test("AO defaults, immutable snapshots and atomic pre-initialization edits", () 
     radiusMeters: 1,
     metersPerWorldUnit: 1,
     strength: 1,
-    finalValuePower: 2.2,
+    finalValuePower: 1.2,
     mode: "fast"
   });
   const renderer = new Renderer({ ambientOcclusion: { mode: "performance" } });

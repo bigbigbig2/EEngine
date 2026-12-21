@@ -761,28 +761,30 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
   // Dramatic oblique afternoon sun (44° elev, 32° azim): pours right through the 18 skylight louvers
   // onto the walnut gallery wall, optical crystal monoliths, stone stairs, and reflecting canal!
   setSunAngles(44, 32);
-  setClouds(true, 0.38);
+  // Keep volumetric clouds OFF by default inside the enclosed gallery atrium (toggleable in panel):
+  // avoids ~25% uncontrolled solar attenuation on indoor walls and unnecessary full-stack cloud/BSM GPU burn.
+  setClouds(false, 0.38);
 
-  // Subtle architectural gallery volumetric air so skylight louvers paint delicate sunbeam depth without haze washout
+  // Lightweight analytic atmospheric air depth (zero heavy Froxel SDF/SHaRC burn inside low-optical-depth interior).
   scene.volumetrics.configureHeight({
     enabled: true,
-    scattering: [0.0022, 0.0021, 0.00195],
-    extinction: [0.0024, 0.0023, 0.00215],
-    g: 0.72,
+    scattering: [0.0012, 0.00115, 0.00105],
+    extinction: [0.0014, 0.00135, 0.00125],
+    g: 0.68,
     baseHeight: 0.0,
     heightFalloff: 0.06,
     maxDistance: 48,
     solarLighting: true,
     localLighting: false,
-    shadows: true,
-    froxelEnabled: true,
+    shadows: false,
+    froxelEnabled: false,
     froxelQuality: "balanced",
     froxelNear: 0.5,
     froxelMaxDistance: 36,
     temporalBlend: 0.88,
-    noiseStrength: 0.04,
+    noiseStrength: 0.0,
     skyContribution: 0.32,
-    maxOpacity: 0.14,
+    maxOpacity: 0.10,
     inscatterColor: [1.0, 0.95, 0.88]
   });
 

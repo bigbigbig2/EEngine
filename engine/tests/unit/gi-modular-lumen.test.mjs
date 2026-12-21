@@ -106,9 +106,9 @@ test("Modular Lumen Step 1A: GI Short-Range AO narrows near radius and restores 
   assert.match(wgsl, /countOneBits/);
 });
 
-test("Modular Lumen Step 1B / M4: GI caps active SSSR maxRoughness to 0.55 for C1 handoff over [0.44, 0.55]", () => {
+test("Modular Lumen Step 1B / M4: GI caps active SSSR maxRoughness to 0.35 by default", () => {
   const gi = globalIlluminationSettings({ enabled: true });
-  assert.equal(gi.sssrMaxRoughness, 0.55);
+  assert.equal(gi.sssrMaxRoughness, 0.35);
   const sssr = resolveScreenSpaceReflectionsSettings(SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, {
     enabled: true,
     maxRoughness: 0.62,
@@ -118,9 +118,9 @@ test("Modular Lumen Step 1B / M4: GI caps active SSSR maxRoughness to 0.55 for C
   // GI inactive -> returns exact same reference.
   assert.equal(giEffectiveSssrSettings(sssr, false, gi), sssr);
 
-  // GI active -> caps maxRoughness to 0.55 while preserving all other fields.
+  // GI active -> caps maxRoughness to 0.35 while preserving all other fields.
   const coupled = giEffectiveSssrSettings(sssr, true, gi);
-  assert.equal(coupled.maxRoughness, 0.55);
+  assert.equal(coupled.maxRoughness, 0.35);
   assert.equal(coupled.roughnessFadeEnd, 0.55);
   assert.equal(coupled.strength, sssr.strength);
 

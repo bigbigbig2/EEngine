@@ -173,7 +173,7 @@ export const DEFAULT_COLOR_GRADING_SETTINGS: Readonly<ColorGradingSettings> = Ob
 });
 
 export const DEFAULT_FILM_FINISH_SETTINGS: Readonly<FilmFinishSettings> = Object.freeze({
-  rcasSharpness: 0.55,
+  rcasSharpness: 0,
   rcasAtNative: false,
   vignetteIntensity: 0,
   vignetteSmoothness: 0.45,
@@ -199,13 +199,13 @@ export const DEFAULT_BLOOM_SETTINGS: Readonly<BloomSettings> = Object.freeze({
 
 export const DEFAULT_LOCAL_EXPOSURE_SETTINGS: Readonly<LocalExposureSettings> = Object.freeze({
   enabled: false,
-  highlightContrast: 0.8,
-  shadowContrast: 0.78,
-  detailStrength: 1.12,
+  highlightContrast: 0.88,
+  shadowContrast: 0.86,
+  detailStrength: 1.0,
   spatialSigma: 1.5,
   rangeSigma: 1.25,
-  minGainEv: -2.0,
-  maxGainEv: 2.0
+  minGainEv: -1.5,
+  maxGainEv: 1.5
 });
 
 export const DEFAULT_DEPTH_OF_FIELD_SETTINGS: Readonly<DepthOfFieldSettings> = Object.freeze({
@@ -239,9 +239,11 @@ export const DEFAULT_POST_PROCESS_SETTINGS: Readonly<PostProcessSettings> = Obje
 });
 
 /**
- * Calibrated out-of-the-box AAA post-processing defaults for `RendererConfig({ preset: "standard" })`.
+ * Physically neutral, restrained out-of-the-box post-processing defaults for `RendererConfig({ preset: "standard" })`.
  * Adopted automatically by untouched `Scene.postProcess` instances while keeping bare `new Scene()`
  * and `preset: "minimal"` / physics validation oracles 100% neutral (`DEFAULT_POST_PROCESS_SETTINGS`).
+ * - Zero artificial color tinting, zero vignette, Local Exposure off by default (opt-in for extreme HDR scenes);
+ * - Restrained physical scatter bloom (`0.045`) and mild sub-native dual-gated RCAS (`0.22`).
  */
 export const STANDARD_POST_PROCESS_SETTINGS: Readonly<PostProcessSettingsUpdate> = Object.freeze({
   colorGrading: Object.freeze({
@@ -249,17 +251,17 @@ export const STANDARD_POST_PROCESS_SETTINGS: Readonly<PostProcessSettingsUpdate>
     exposureOffsetEv: 0,
     temperature: 0,
     tint: 0,
-    contrast: 1.05,
-    vibrance: 1.06,
+    contrast: 1.0,
+    vibrance: 1.0,
     saturation: 1.0,
-    shadows: Object.freeze([0.97, 0.99, 1.03] as const),
+    shadows: Object.freeze([1.0, 1.0, 1.0] as const),
     midtones: Object.freeze([1.0, 1.0, 1.0] as const),
-    highlights: Object.freeze([1.02, 1.0, 0.97] as const)
+    highlights: Object.freeze([1.0, 1.0, 1.0] as const)
   }),
   filmFinish: Object.freeze({
-    rcasSharpness: 0.72,
+    rcasSharpness: 0.22,
     rcasAtNative: false,
-    vignetteIntensity: 0.14,
+    vignetteIntensity: 0,
     vignetteSmoothness: 0.5,
     vignetteRoundness: 1.0,
     chromaticAberration: 0,
@@ -269,22 +271,22 @@ export const STANDARD_POST_PROCESS_SETTINGS: Readonly<PostProcessSettingsUpdate>
   bloom: Object.freeze({
     enabled: true,
     mode: "scatter",
-    intensity: 0.16,
-    threshold: 1.55,
-    knee: 0.72,
-    radius: 0.76,
-    maxLuminanceCap: 6.5,
+    intensity: 0.045,
+    threshold: 1.25,
+    knee: 0.5,
+    radius: 0.85,
+    maxLuminanceCap: 6.0,
     lensDirtIntensity: 0
   }),
   localExposure: Object.freeze({
-    enabled: true,
-    highlightContrast: 0.84,
-    shadowContrast: 0.8,
-    detailStrength: 1.14,
+    enabled: false,
+    highlightContrast: 0.88,
+    shadowContrast: 0.86,
+    detailStrength: 1.0,
     spatialSigma: 1.5,
     rangeSigma: 1.25,
-    minGainEv: -1.8,
-    maxGainEv: 1.8
+    minGainEv: -1.5,
+    maxGainEv: 1.5
   })
 });
 

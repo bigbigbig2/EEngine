@@ -79,7 +79,7 @@ export const AMBIENT_OCCLUSION_DEFAULT_SETTINGS: Readonly<AmbientOcclusionSettin
   radiusMeters: 1,
   metersPerWorldUnit: 1,
   strength: 1,
-  finalValuePower: 2.2
+  finalValuePower: 1.2
 });
 export function resolveAmbientOcclusionSettings(
   current: AmbientOcclusionSettings,

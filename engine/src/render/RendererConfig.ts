@@ -206,45 +206,37 @@ export interface RendererConfig {
 export const DEFAULT_RENDERER_CONFIG: RendererConfig = Object.freeze({ renderScale: 1, enableVsm: true });
 
 /**
- * Calibrated photographic auto-exposure metering profile for `preset: "standard"`.
- * - Center-weighted midtone metering (`low=0.45, high=0.90, centerWeight=0.35`, `keyValue=0.21`) matches
- *   photographic middle grey without sky-slit pumping or dim indoor crushing.
- * - Smooth highlight protection (`p98.5 ± 3%` band, `2.5` stops headroom) prevents masonry/sky clipping while
- *   keeping sunlit rooms crisp and bright.
- * - Bounded eye adaptation (`[-8.0, +10.0]` EV) with a gentle 4-point psychophysical curve keeps dark spaces
- *   rich and daylight vivid.
+ * Neutral photographic auto-exposure metering profile for `preset: "standard"`.
+ * - Center-weighted midtone metering (`low=0.50, high=0.92, centerWeight=0.35`, `keyValue=0.18`) follows
+ *   standard 18% middle grey without artificial shadow crushing or highlight pumping.
+ * - Smooth highlight protection (`p98.5 ± 3%` band, `2.5` stops headroom) prevents masonry/sky clipping.
+ * - Bounded eye adaptation (`[-8.0, +10.0]` EV) with flat neutral compensation curve (`[]`).
  */
 export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.freeze({
   minLogLuminance: -12,
   maxLogLuminance: 16,
-  lowPercentile: 0.45,
-  highPercentile: 0.9,
+  lowPercentile: 0.5,
+  highPercentile: 0.92,
   highlightPercentile: 0.985,
   highlightHeadroom: 2.5,
-  keyValue: 0.21,
+  keyValue: 0.18,
   speedUp: 2.8,
   speedDown: 1.6,
   minAdaptedLogLuminance: -8.0,
   maxAdaptedLogLuminance: 10.0,
-  compensationCurve: Object.freeze([
-    Object.freeze([-8.0, -0.85] as const),
-    Object.freeze([-4.5, -0.1] as const),
-    Object.freeze([-1.0, 0.0] as const),
-    Object.freeze([4.0, 0.25] as const)
-  ] as const),
+  compensationCurve: Object.freeze([]) as readonly (readonly [number, number])[],
   meteringCenterWeight: 0.35,
   highlightBand: 0.03
 });
 
 /**
- * Canonical out-of-the-box AAA full-stack EEngine configuration.
- * Every subsystem's parameters are explicitly calibrated from M1–M6 physics & Roofline validation:
- * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, M6 dual-gated Post-R5/Pre-DoF RCAS `0.72` zero-overshoot)
- * - VSM `soft-pcss` (`lightSize=1.8`) + M2 hybrid CWBVH-8/HZB contact-hardening sun shadows + `soft-pcss` local shadows (`normalBias=1.35`)
- * - 32-bit directional VBAO + bent-normal steering (`directional`, `finalValuePower=2.2`, GI-coupled `0.50 m` near-field)
- * - Scheme S Multi-Bounce GI (`performance`, `contactOcclusion=0` via `W_micro`, `sssrMaxRoughness=0.55`)
- * - Hybrid Reflections (`low-rate` auto-promoted to `full-rate` 2×2 interleaved on 8 GB+ GPUs, `<= 24 MiB` on 4 GB; `thickness=0.035`, `temporalStability=0.82`, `maxRoughness=0.55`)
- * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + `STANDARD_POST_PROCESS_SETTINGS` (UE5 Local Exposure + calibrated scatter bloom + photographic GT7 grading + subtle vignette).
+ * Canonical physically neutral full-stack EEngine configuration (`preset: "standard"`).
+ * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, restrained dual-gated RCAS `0.22`)
+ * - VSM `soft-pcss` (`lightSize=1.0` physical solar disk) + M2 hybrid CWBVH-8/HZB contact-hardening sun shadows
+ * - 32-bit directional VBAO (`finalValuePower=1.2`, GI-coupled `0.35 m` near-field)
+ * - Scheme S Multi-Bounce GI (`performance`, `sssrMaxRoughness=0.35` handing rough specular cleanly to GI)
+ * - Hybrid Reflections (`low-rate` auto-promoted on 8 GB+ GPUs, `maxRoughness=0.35`, `roughnessFadeEnd=0.40`, `thickness=0.025`, `temporalStability=0.72`)
+ * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + physically neutral `STANDARD_POST_PROCESS_SETTINGS`.
  */
 export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   preset: "standard",
@@ -254,7 +246,7 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   vsm: Object.freeze({
     filterMode: "soft-pcss",
     filterRadiusTexels: 1.5,
-    lightSize: 1.8,
+    lightSize: 1.0,
     depthBiasTexels: 1,
     angularBiasTexels: 1,
     clipExtentScale: 1,
@@ -275,24 +267,24 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     radiusMeters: 1,
     metersPerWorldUnit: 1,
     strength: 1,
-    finalValuePower: 2.2
+    finalValuePower: 1.2
   }),
   screenSpaceReflections: Object.freeze({
     enabled: true,
     strength: 1,
     reflectionResolution: "low-rate",
-    maxRoughness: 0.55,
-    roughnessFadeEnd: 0.6,
-    thicknessMeters: 0.035,
+    maxRoughness: 0.35,
+    roughnessFadeEnd: 0.4,
+    thicknessMeters: 0.025,
     metersPerWorldUnit: 1,
-    temporalStability: 0.82
+    temporalStability: 0.72
   }),
   globalIllumination: Object.freeze({
     enabled: true,
     profile: "performance",
     contactOcclusion: 0,
-    shortRangeAoRadiusMeters: 0.5,
-    sssrMaxRoughness: 0.55
+    shortRangeAoRadiusMeters: 0.35,
+    sssrMaxRoughness: 0.35
   }),
   bloom: true,
   toneMapping: "engine",

@@ -35,9 +35,9 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
     enabled: false,
     strength: 1,
     reflectionResolution: "low-rate",
-    maxRoughness: 0.55,
-    roughnessFadeEnd: 0.6,
-    thicknessMeters: 0.015,
+    maxRoughness: 0.35,
+    roughnessFadeEnd: 0.4,
+    thicknessMeters: 0.025,
     metersPerWorldUnit: 1,
     temporalStability: 0.7
   });

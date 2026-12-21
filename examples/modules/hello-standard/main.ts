@@ -43,7 +43,7 @@ runExampleApp({
     let animateSculpture = true;
     let sunElevation = bootDusk ? 8 : 44;
     let sunAzimuth = bootDusk ? 64 : 32;
-    let cloudsEnabled = true;
+    let cloudsEnabled = false;
     let cloudCoverage = 0.38;
     if (bootDusk) {
       setSunAngles(sunElevation, sunAzimuth);

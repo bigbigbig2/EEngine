@@ -363,9 +363,11 @@ runExampleApp({
       );
     }
 
-    // Scene post-process lens flare opt-in (keeps engine's standard 0.67× TSR & Bloom defaults untouched)
-    scene.postProcess.set({ lensFlare: { enabled: true } });
-    renderer.setLensFlare(scene.postProcess.lensFlare);
+    // Keep lens flare opt-in via panel/query so untouched scene adopts clean STANDARD_POST_PROCESS_SETTINGS on boot.
+    if (ctx.query.get("lensFlare") === "1") {
+      scene.postProcess.set({ lensFlare: { enabled: true } });
+      renderer.setLensFlare(scene.postProcess.lensFlare);
+    }
     applyShowcasePreset("partlyCloudy", true, true);
 
     window.skyWeatherShowcase = {

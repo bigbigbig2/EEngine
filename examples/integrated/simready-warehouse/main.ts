@@ -10,9 +10,9 @@
  *   Scheme S GI multi-bounce (with QMC Monte Carlo RectAreaLight tracing in GiSurfaceCache).
  * - BendSSS multi-light screen-space contact shadows (`maxLocalLights: 4`) + directional XeGTAO ground every
  *   pallet slat, box edge, rack foot, and workbench tool.
- * - Glossy-only SSSR (`quarter-rate`, `maxRoughness: 0.36`) + native LTC GGX broad area reflections
- *   deliver Cycles-matched silky merged light pools across the epoxy/concrete floor with zero motion flicker.
- * - EEngine native tone mapper (`toneMapping: "engine"`) + Jimenez Scatter Bloom + FSR3 (0.67x -> native).
+ * - Glossy-only SSSR (`preset: "standard"`, `maxRoughness: 0.35`) + native LTC GGX broad area reflections
+ *   deliver Cycles-matched silky merged light pools across the epoxy/concrete floor.
+ * - EEngine native tone mapper (`toneMapping: "engine"`) + Jimenez Scatter Bloom + Native TSR v2 (`0.67x -> native`).
  */
 
 import {
@@ -269,10 +269,10 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     bloomIntensity: 0.024,
     bloomThreshold: 1.85,
     exposureOffsetEv: 0.0,
-    contrast: 1.02,
-    saturation: 1.04,
-    vibrance: 1.06,
-    temperature: 0.01
+    contrast: 1.0,
+    saturation: 1.0,
+    vibrance: 1.0,
+    temperature: 0.0
   },
   "sunbeam-volumetric": {
     highbayIntensity: 360,
@@ -297,10 +297,10 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     bloomIntensity: 0.045,
     bloomThreshold: 1.55,
     exposureOffsetEv: 0.0,
-    contrast: 1.04,
-    saturation: 1.05,
-    vibrance: 1.08,
-    temperature: 0.06
+    contrast: 1.0,
+    saturation: 1.0,
+    vibrance: 1.0,
+    temperature: 0.03
   },
   "night-shift": {
     highbayIntensity: 580,
@@ -325,10 +325,10 @@ const MOOD_TABLE: Record<WarehouseMoodId, MoodParams> = {
     bloomIntensity: 0.048,
     bloomThreshold: 1.45,
     exposureOffsetEv: 0.0,
-    contrast: 1.06,
-    saturation: 1.04,
-    vibrance: 1.06,
-    temperature: 0.01
+    contrast: 1.02,
+    saturation: 1.0,
+    vibrance: 1.0,
+    temperature: 0.0
   }
 };
 
@@ -551,12 +551,12 @@ function applyWarehouseMood(mood: WarehouseMoodId): void {
       vibrance: m.vibrance,
       temperature: m.temperature
     },
-    filmFinish: { vignetteIntensity: 0.02, dithering: true },
+    filmFinish: { vignetteIntensity: 0, dithering: true },
     localExposure: {
       enabled: query.get("localExposure") === "1",
-      highlightContrast: 0.94,
-      shadowContrast: 0.95,
-      detailStrength: 1.06
+      highlightContrast: 0.9,
+      shadowContrast: 0.9,
+      detailStrength: 1.0
     },
     bloom: {
       enabled: query.get("bloom") !== "0",

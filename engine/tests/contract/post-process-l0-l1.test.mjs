@@ -173,10 +173,14 @@ test("PostProcessState, default optical lens flare (zero artificial starbursts),
   // Renderer standard defaults adopt cleanly on untouched scenes and survive reset() without mutating DEFAULT_POST_PROCESS_SETTINGS.
   assert.equal(state.adoptDefaults(STANDARD_POST_PROCESS_SETTINGS), true);
   assert.equal(state.isUserModified, false);
-  assert.equal(state.localExposure.enabled, true);
-  assert.equal(state.bloom.intensity, 0.16);
-  assert.equal(state.filmFinish.rcasSharpness, 0.72);
+  assert.equal(state.localExposure.enabled, false);
+  assert.equal(state.localExposure.detailStrength, 1.0);
+  assert.equal(state.bloom.intensity, 0.045);
+  assert.equal(state.filmFinish.rcasSharpness, 0.22);
+  assert.equal(state.filmFinish.vignetteIntensity, 0);
+  assert.equal(DEFAULT_POST_PROCESS_SETTINGS.filmFinish.rcasSharpness, 0);
   assert.equal(DEFAULT_POST_PROCESS_SETTINGS.localExposure.enabled, false);
+  assert.equal(DEFAULT_POST_PROCESS_SETTINGS.localExposure.detailStrength, 1.0);
   state.applyPreset("parisian-night");
   assert.equal(state.isUserModified, true);
   // User-modified scenes are never overwritten by late renderer default adoption.
@@ -186,7 +190,8 @@ test("PostProcessState, default optical lens flare (zero artificial starbursts),
   assert.ok(state.bloom.lensDirtIntensity > 0);
   state.reset();
   assert.equal(state.isUserModified, false);
-  assert.equal(state.localExposure.enabled, true);
+  assert.equal(state.localExposure.enabled, false);
+  assert.equal(state.filmFinish.rcasSharpness, 0.22);
   assert.ok(getPostProcessPreset("noir").colorGrading?.saturation < 0.2);
 
   assert.ok(packPresentRcasStrength(0) < packPresentRcasStrength(1));

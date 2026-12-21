@@ -317,8 +317,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.82,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.22,
-    sssrRoughnessFadeEnd: 0.16,
+    sssrMaxRoughness: 0.28,
+    sssrRoughnessFadeEnd: 0.34,
     sssrStrength: 0.94,
     exposureKey: [0.28, 2.2, 2.8],
     exteriorLightScale: 0.18,
@@ -344,32 +344,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: 0.03,
+        temperature: 0.02,
         tint: 0.0,
-        contrast: 1.05,
-        vibrance: 1.02,
-        saturation: 0.96,
-        shadows: [0.94, 0.98, 1.05],
+        contrast: 1.0,
+        vibrance: 1.0,
+        saturation: 1.0,
+        shadows: [1.0, 1.0, 1.0],
         midtones: [1.0, 1.0, 1.0],
-        highlights: [1.04, 1.01, 0.95]
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.24,
-        threshold: 2.0,
-        knee: 0.84,
-        radius: 0.62,
-        maxLuminanceCap: 6.5
+        intensity: 0.045,
+        threshold: 1.5,
+        knee: 0.55,
+        radius: 0.75,
+        maxLuminanceCap: 6.0
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.84,
-        shadowContrast: 0.82,
-        detailStrength: 1.14
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.16,
+        vignetteIntensity: 0.0,
         dithering: true
       }
     }
@@ -398,8 +398,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.74,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.46,
-    sssrRoughnessFadeEnd: 0.38,
+    sssrMaxRoughness: 0.35,
+    sssrRoughnessFadeEnd: 0.40,
     sssrStrength: 0.84,
     exposureKey: [0.27, 2.2, 2.8],
     exteriorLightScale: 0.18,
@@ -434,32 +434,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: 0.07,
+        temperature: 0.04,
         tint: 0.0,
-        contrast: 1.05,
-        vibrance: 1.08,
-        saturation: 1.02,
-        shadows: [0.92, 0.97, 1.07],
+        contrast: 1.0,
+        vibrance: 1.02,
+        saturation: 1.0,
+        shadows: [1.0, 1.0, 1.0],
         midtones: [1.0, 1.0, 1.0],
-        highlights: [1.06, 1.00, 0.90]
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.32,
-        threshold: 1.55,
-        knee: 0.82,
-        radius: 0.70,
-        maxLuminanceCap: 7.0
+        intensity: 0.055,
+        threshold: 1.4,
+        knee: 0.6,
+        radius: 0.78,
+        maxLuminanceCap: 6.5
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.82,
-        shadowContrast: 0.82,
-        detailStrength: 1.12
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.18,
+        vignetteIntensity: 0.0,
         dithering: true
       }
     }
@@ -488,8 +488,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.74,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.36,
-    sssrRoughnessFadeEnd: 0.28,
+    sssrMaxRoughness: 0.35,
+    sssrRoughnessFadeEnd: 0.40,
     sssrStrength: 0.78,
     exposureKey: [0.25, 2.2, 2.8],
     exteriorLightScale: 0.54,
@@ -523,32 +523,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: 0.08,
-        tint: 0.02,
-        contrast: 1.06,
-        vibrance: 1.04,
-        saturation: 0.98,
-        shadows: [0.94, 0.95, 1.06],
-        midtones: [1.0, 0.99, 0.98],
-        highlights: [1.06, 0.99, 0.90]
+        temperature: 0.05,
+        tint: 0.0,
+        contrast: 1.0,
+        vibrance: 1.02,
+        saturation: 1.0,
+        shadows: [1.0, 1.0, 1.0],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.32,
-        threshold: 1.45,
-        knee: 0.80,
-        radius: 0.70,
-        maxLuminanceCap: 7.5
+        intensity: 0.06,
+        threshold: 1.35,
+        knee: 0.6,
+        radius: 0.78,
+        maxLuminanceCap: 6.5
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.82,
-        shadowContrast: 0.78,
-        detailStrength: 1.12
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.22,
+        vignetteIntensity: 0.0,
         dithering: true
       }
     }
@@ -580,8 +580,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 1.04,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.58,
-    sssrRoughnessFadeEnd: 0.50,
+    sssrMaxRoughness: 0.35,
+    sssrRoughnessFadeEnd: 0.40,
     sssrStrength: 0.96,
     exposureKey: [0.26, 2.2, 2.8],
     exteriorLightScale: 0.24,
@@ -611,32 +611,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.07,
-        tint: 0.01,
-        contrast: 1.08,
-        vibrance: 1.00,
-        saturation: 0.94,
-        shadows: [0.94, 0.99, 1.04],
-        midtones: [0.99, 1.00, 1.01],
-        highlights: [0.98, 1.01, 1.02]
+        temperature: -0.04,
+        tint: 0.0,
+        contrast: 1.0,
+        vibrance: 1.0,
+        saturation: 0.98,
+        shadows: [1.0, 1.0, 1.0],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.26,
-        threshold: 1.55,
-        knee: 0.80,
-        radius: 0.66,
-        maxLuminanceCap: 6.5
+        intensity: 0.05,
+        threshold: 1.45,
+        knee: 0.6,
+        radius: 0.75,
+        maxLuminanceCap: 6.0
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.82,
-        shadowContrast: 0.80,
-        detailStrength: 1.12
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.20,
+        vignetteIntensity: 0.0,
         dithering: true
       }
     }
@@ -669,8 +669,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.50,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.58,
-    sssrRoughnessFadeEnd: 0.50,
+    sssrMaxRoughness: 0.35,
+    sssrRoughnessFadeEnd: 0.40,
     sssrStrength: 1.0,
     exposureKey: [0.22, 2.2, 2.8],
     exteriorLightScale: 1.05,
@@ -701,32 +701,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.09,
+        temperature: -0.05,
         tint: 0.0,
-        contrast: 1.09,
-        vibrance: 1.06,
-        saturation: 1.00,
-        shadows: [0.90, 0.97, 1.08],
-        midtones: [0.98, 1.0, 1.02],
-        highlights: [1.04, 1.00, 0.95]
+        contrast: 1.02,
+        vibrance: 1.0,
+        saturation: 1.0,
+        shadows: [1.0, 1.0, 1.0],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.38,
-        threshold: 1.30,
-        knee: 0.78,
-        radius: 0.76,
-        maxLuminanceCap: 8.0
+        intensity: 0.075,
+        threshold: 1.25,
+        knee: 0.6,
+        radius: 0.82,
+        maxLuminanceCap: 7.0
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.80,
-        shadowContrast: 0.80,
-        detailStrength: 1.12
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.26,
+        vignetteIntensity: 0.04,
         dithering: true
       }
     }
@@ -755,8 +755,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.68,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.42,
-    sssrRoughnessFadeEnd: 0.34,
+    sssrMaxRoughness: 0.35,
+    sssrRoughnessFadeEnd: 0.40,
     sssrStrength: 0.82,
     exposureKey: [0.22, 2.2, 2.8],
     exteriorLightScale: 0.90,
@@ -784,32 +784,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.07,
+        temperature: -0.04,
         tint: 0.0,
-        contrast: 1.07,
-        vibrance: 1.08,
-        saturation: 1.02,
-        shadows: [0.89, 0.96, 1.10],
-        midtones: [0.98, 1.0, 1.02],
-        highlights: [1.06, 1.00, 0.92]
+        contrast: 1.02,
+        vibrance: 1.0,
+        saturation: 1.0,
+        shadows: [1.0, 1.0, 1.0],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.38,
-        threshold: 1.35,
-        knee: 0.78,
-        radius: 0.76,
-        maxLuminanceCap: 8.0
+        intensity: 0.075,
+        threshold: 1.25,
+        knee: 0.6,
+        radius: 0.82,
+        maxLuminanceCap: 7.0
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.80,
-        shadowContrast: 0.80,
-        detailStrength: 1.12
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.26,
+        vignetteIntensity: 0.04,
         dithering: true
       }
     }
@@ -841,8 +841,8 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.90,
     skyIblScale: 1.04,
     sssrEnabled: false,
-    sssrMaxRoughness: 0.44,
-    sssrRoughnessFadeEnd: 0.36,
+    sssrMaxRoughness: 0.35,
+    sssrRoughnessFadeEnd: 0.40,
     sssrStrength: 0.80,
     exposureKey: [0.25, 2.2, 2.8],
     exteriorLightScale: 0.85,
@@ -869,32 +869,32 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.10,
+        temperature: -0.04,
         tint: 0.0,
-        contrast: 1.06,
-        vibrance: 1.04,
-        saturation: 0.96,
-        shadows: [0.90, 0.97, 1.09],
-        midtones: [0.98, 1.00, 1.02],
-        highlights: [1.04, 1.01, 0.96]
+        contrast: 1.0,
+        vibrance: 1.0,
+        saturation: 1.0,
+        shadows: [1.0, 1.0, 1.0],
+        midtones: [1.0, 1.0, 1.0],
+        highlights: [1.0, 1.0, 1.0]
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.30,
-        threshold: 1.50,
-        knee: 0.82,
-        radius: 0.68,
-        maxLuminanceCap: 7.0
+        intensity: 0.055,
+        threshold: 1.4,
+        knee: 0.6,
+        radius: 0.78,
+        maxLuminanceCap: 6.5
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.82,
-        shadowContrast: 0.82,
-        detailStrength: 1.10
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0
       },
       filmFinish: {
-        vignetteIntensity: 0.20,
+        vignetteIntensity: 0.0,
         dithering: true
       }
     }

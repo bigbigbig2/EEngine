@@ -1289,7 +1289,7 @@ let activeQualityTier: BistroQualityTier = "balanced";
 
 const initialQualityTier: BistroQualityTier = (() => {
   const raw = query.get("quality");
-  if (raw === "ultra") return "ultra";
+  if (raw === "quality" || raw === "ultra") return "ultra";
   if (raw === "balanced") return "balanced";
   return query.get("renderScale") === "1" ? "ultra" : "balanced";
 })();
@@ -1655,7 +1655,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
     if (streetMode === "off" || scale <= 0) clearBistroLocalLights();
     else populateBistroLocalLights(scale);
   };
-  const setSssr = (enabled: boolean, maxRoughness = 0.40, roughnessFadeEnd = 0.33) => {
+  const setSssr = (enabled: boolean, maxRoughness = 0.35, roughnessFadeEnd = 0.4) => {
     renderer?.setScreenSpaceReflectionsSettings({
       enabled,
       maxRoughness,
@@ -1741,7 +1741,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.82);
-    setSssr(false, 0.40, 0.33);
+    setSssr(false, 0.35, 0.4);
     setDefaultExposureIfNotOverridden(0.3, 6.3, 7.1);
     setStreet(0);
     applyPost("default", {
@@ -1758,10 +1758,10 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.3,
-        threshold: 2.3,
-        knee: 0.86,
-        radius: 0.6,
+        intensity: 0.05,
+        threshold: 1.5,
+        knee: 0.55,
+        radius: 0.78,
         maxLuminanceCap: 6.0,
         lensDirtIntensity: 0.0
       },
@@ -1773,14 +1773,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         dithering: true
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.8,
-        shadowContrast: 0.78,
-        detailStrength: 1.12,
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0,
         spatialSigma: 1.5,
         rangeSigma: 1.25,
-        minGainEv: -2.0,
-        maxGainEv: 2.0
+        minGainEv: -1.5,
+        maxGainEv: 1.5
       }
     });
   } else if (mood === "night") {
@@ -1825,28 +1825,28 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.54);
-    setSssr(false, 0.40, 0.33);
+    setSssr(false, 0.35, 0.4);
     setDefaultExposureIfNotOverridden(0.25, 5.5, 6.5);
     setStreet(1.72);
     applyPost("default", {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.04,
+        temperature: -0.02,
         tint: 0.0,
         power: [1.0, 1.0, 1.0],
-        contrast: 1.04,
-        vibrance: 1.04,
-        saturation: 1.02
+        contrast: 1.0,
+        vibrance: 1.0,
+        saturation: 1.0
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.38,
+        intensity: 0.08,
         threshold: 1.35,
-        knee: 0.78,
-        radius: 0.76,
-        maxLuminanceCap: 8.0,
+        knee: 0.6,
+        radius: 0.82,
+        maxLuminanceCap: 7.0,
         lensDirtIntensity: 0.0
       },
       lensFlare: { enabled: false },
@@ -1857,14 +1857,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         dithering: true
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.80,
-        shadowContrast: 0.80,
-        detailStrength: 1.12,
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0,
         spatialSigma: 1.5,
         rangeSigma: 1.25,
-        minGainEv: -2.0,
-        maxGainEv: 2.0
+        minGainEv: -1.5,
+        maxGainEv: 1.5
       }
     });
   } else if (mood === "rain-day") {
@@ -1918,27 +1918,27 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(1.06);
-    setSssr(true, 0.56, 0.48);
+    setSssr(true, 0.35, 0.4);
     setDefaultExposureIfNotOverridden(0.28, 6.0, 7.0);
     setStreet(0);
     applyPost("default", {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.06,
+        temperature: -0.03,
         tint: 0.0,
         power: [1.0, 1.0, 1.0],
-        contrast: 1.06,
-        vibrance: 0.98,
-        saturation: 0.94
+        contrast: 1.0,
+        vibrance: 1.0,
+        saturation: 0.98
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.22,
-        threshold: 1.75,
-        knee: 0.80,
-        radius: 0.62,
+        intensity: 0.05,
+        threshold: 1.5,
+        knee: 0.55,
+        radius: 0.78,
         maxLuminanceCap: 6.0,
         lensDirtIntensity: 0.0
       },
@@ -1950,14 +1950,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         dithering: true
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.82,
-        shadowContrast: 0.80,
-        detailStrength: 1.12,
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0,
         spatialSigma: 1.5,
         rangeSigma: 1.25,
-        minGainEv: -2.0,
-        maxGainEv: 2.0
+        minGainEv: -1.5,
+        maxGainEv: 1.5
       }
     });
   } else if (mood === "rain-night") {
@@ -2010,28 +2010,28 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.46);
-    setSssr(true, 0.58, 0.50);
+    setSssr(true, 0.35, 0.4);
     setDefaultExposureIfNotOverridden(0.25, 5.5, 6.5);
     setStreet(1.85);
     applyPost("default", {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.05,
+        temperature: -0.03,
         tint: 0.0,
         power: [1.0, 1.0, 1.0],
-        contrast: 1.06,
-        vibrance: 1.04,
-        saturation: 1.02
+        contrast: 1.02,
+        vibrance: 1.0,
+        saturation: 1.0
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.40,
+        intensity: 0.085,
         threshold: 1.35,
-        knee: 0.80,
-        radius: 0.78,
-        maxLuminanceCap: 8.5,
+        knee: 0.6,
+        radius: 0.82,
+        maxLuminanceCap: 7.5,
         lensDirtIntensity: 0.0
       },
       lensFlare: { enabled: false },
@@ -2042,14 +2042,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         dithering: true
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.80,
-        shadowContrast: 0.82,
-        detailStrength: 1.12,
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0,
         spatialSigma: 1.5,
         rangeSigma: 1.25,
-        minGainEv: -2.0,
-        maxGainEv: 2.0
+        minGainEv: -1.5,
+        maxGainEv: 1.5
       }
     });
   } else if (mood === "snow-day") {
@@ -2100,27 +2100,27 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.88);
-    setSssr(false, 0.40, 0.33);
+    setSssr(false, 0.35, 0.4);
     setDefaultExposureIfNotOverridden(0.29, 6.3, 7.1);
     setStreet(0);
     applyPost("default", {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.03,
+        temperature: -0.02,
         tint: 0.0,
         power: [1.0, 1.0, 1.0],
-        contrast: 1.02,
+        contrast: 1.0,
         vibrance: 1.0,
-        saturation: 0.98
+        saturation: 1.0
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.24,
-        threshold: 2.2,
-        knee: 0.84,
-        radius: 0.6,
+        intensity: 0.05,
+        threshold: 1.5,
+        knee: 0.55,
+        radius: 0.78,
         maxLuminanceCap: 6.0,
         lensDirtIntensity: 0.0
       },
@@ -2132,14 +2132,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         dithering: true
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.78,
-        shadowContrast: 0.78,
-        detailStrength: 1.12,
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0,
         spatialSigma: 1.5,
         rangeSigma: 1.25,
-        minGainEv: -2.0,
-        maxGainEv: 2.0
+        minGainEv: -1.5,
+        maxGainEv: 1.5
       }
     });
   } else {
@@ -2190,28 +2190,28 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.58);
-    setSssr(false, 0.40, 0.33);
+    setSssr(false, 0.35, 0.4);
     setDefaultExposureIfNotOverridden(0.26, 5.5, 6.5);
     setStreet(1.72);
     applyPost("default", {
       colorGrading: {
         toneMapping: "engine",
         exposureOffsetEv: 0.0,
-        temperature: -0.05,
+        temperature: -0.03,
         tint: 0.0,
         power: [1.0, 1.0, 1.0],
-        contrast: 1.04,
-        vibrance: 1.03,
+        contrast: 1.0,
+        vibrance: 1.0,
         saturation: 1.0
       },
       bloom: {
         enabled: true,
         mode: "scatter",
-        intensity: 0.38,
+        intensity: 0.08,
         threshold: 1.35,
-        knee: 0.78,
-        radius: 0.76,
-        maxLuminanceCap: 8.0,
+        knee: 0.6,
+        radius: 0.82,
+        maxLuminanceCap: 7.0,
         lensDirtIntensity: 0.0
       },
       lensFlare: { enabled: false },
@@ -2222,14 +2222,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         dithering: true
       },
       localExposure: {
-        enabled: true,
-        highlightContrast: 0.80,
-        shadowContrast: 0.80,
-        detailStrength: 1.12,
+        enabled: false,
+        highlightContrast: 0.88,
+        shadowContrast: 0.86,
+        detailStrength: 1.0,
         spatialSigma: 1.5,
         rangeSigma: 1.25,
-        minGainEv: -2.0,
-        maxGainEv: 2.0
+        minGainEv: -1.5,
+        maxGainEv: 1.5
       }
     });
   }
