@@ -6,8 +6,7 @@ import type {
   ScreenSpaceReflectionsSettings,
   GlobalIlluminationSettings
 } from "../../engine/src/index.ts";
-import type { ExampleDebugPanel, PanelControlOptions, PanelFolder } from "./debug-panel.ts";
-import type { ExampleControls, ControlValue } from "./example-controls.ts";
+import type { ExampleDebugPanel, PanelControlOptions, PanelFolder, SettingValue } from "./debug-panel.ts";
 import { resolveAmbientOcclusionSettings } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
 import { resolveScreenSpaceReflectionsSettings } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { resolveVsmSettings } from "../../engine/src/render/vsm/VsmSettings.ts";
@@ -114,106 +113,7 @@ const EFFECT_SUBGROUPS: Partial<
   ]
 };
 
-export const MODULE_LEGACY_KEYS: Record<EffectModule, Record<string, string[]>> = {
-  vsm: {
-    enabled: ["vsm"],
-    filterMode: ["vsm-filter"],
-    lightSize: [],
-    depthBiasTexels: ["vsm-depth-bias"],
-    angularBiasTexels: ["vsm-angular-bias"],
-    clipExtentScale: ["vsm-coverage"],
-    clipTransitionRatio: ["vsm-transition"],
-    dirtyPageBudget: ["vsm-dirty-budget"],
-    filterRadiusTexels: ["vsm-radius"]
-  },
-  ao: {
-    enabled: ["xegtao", "enabled"],
-    mode: ["ao-mode"],
-    radiusMeters: ["ao-radius", "radius"],
-    metersPerWorldUnit: ["ao-world-scale", "scale"],
-    strength: ["ao-strength", "strength"],
-    finalValuePower: ["ao-power", "power"]
-  },
-  sssr: {
-    enabled: ["ssr", "enabled"],
-    reflectionResolution: ["ssr-resolution"],
-    maxRoughness: ["ssr-roughness", "roughness"],
-    strength: ["ssr-strength", "strength"],
-    thicknessMeters: ["ssr-thickness", "thickness"],
-    metersPerWorldUnit: ["ssr-world-scale"],
-    temporalStability: ["ssr-stability", "stability"]
-  },
-  gi: {
-    enabled: ["gi"],
-    profile: ["gi-profile"]
-  }
-};
-
-const sharedKeys = new Set([
-  ...Object.values(MODULE_LEGACY_KEYS).flatMap((fields) => Object.values(fields).flat()),
-  "vsm-rebuild",
-  "vsm-reset",
-  "ao-reset",
-  "ssr-reset",
-  "gi-reset",
-  "view",
-  "debug-view",
-  "vt-view",
-  "reset-camera",
-  "frame-scene",
-  "pause",
-  "step",
-  "fullscreen",
-  "dispose",
-  "release",
-  "reload",
-  "move-speed",
-  "look-speed",
-  "damping-factor",
-  "fov",
-  "auto-forward",
-  "vsm-debug-view",
-  "ssr-debug-view",
-  "ssr-lobe",
-  "lobe",
-  "fsr3",
-  "temporal",
-  "render-scale",
-  "jitter",
-  "bloom",
-  "tone-mapping",
-  "exposure",
-  "fixed-exposure",
-  "display-exposure",
-  "apply-exposure",
-  "read-exposure",
-  "reset-exposure",
-  "export",
-  "profile",
-  "gi-compare-direct",
-  "gi-compare-final",
-  "hzb",
-  "sse",
-  "sun-azimuth",
-  "sun-elevation",
-  "sun",
-  "sky",
-  "aerial-perspective",
-  "ibl-updates",
-  "ibl-horizontal-step",
-  "ibl-vertical-step"
-]);
-
-export function isSharedModuleField(key: string): boolean {
-  return (
-    sharedKeys.has(key) ||
-    key.startsWith("view-") ||
-    key.startsWith("ao-view-") ||
-    key.startsWith("exposure-")
-  );
-}
-
-function defaultFieldValue(property: string): ControlValue {
+function defaultFieldValue(property: string): SettingValue {
   if (property === "mode") return "fast";
   if (property === "filterMode") return "stable-pcf";
   if (property === "localShadowFilterMode") return "soft-pcss";
@@ -227,7 +127,6 @@ export function mountEffectModules(
   panel: ExampleDebugPanel,
   renderer: () => Renderer | undefined,
   modules: readonly EffectModule[],
-  ui?: ExampleControls,
   options: { hideModuleReset?: boolean; scene?: () => Scene | undefined } = {}
 ) {
   const folders = new Map<EffectModule, PanelFolder>();
@@ -261,7 +160,7 @@ export function mountEffectModules(
     };
     const startup = { ...settings() };
 
-    const apply = (patch: Record<string, ControlValue>) => {
+    const apply = (patch: Record<string, SettingValue>) => {
       const r = renderer();
       if (!r) throw new Error("Renderer 未就绪");
       // Validate the entire patch before touching scene callbacks or resources.
@@ -300,25 +199,6 @@ export function mountEffectModules(
     syncBadge();
     panel.onRefresh(syncBadge, { folder: lightDir });
 
-    // Old scene actions now use the same direct field port. No whole-preset
-    // callback runs when editing a shared effect, and refresh remains read-only.
-    for (const [property, keys] of Object.entries(MODULE_LEGACY_KEYS[module])) {
-      for (const key of keys) {
-        if (!ui?.has(key)) continue;
-        if (
-          module === "sssr" &&
-          ["enabled", "roughness", "strength", "thickness", "stability"].includes(key) &&
-          !ui.has("ssr-resolution")
-        )
-          continue;
-        ui.connect(key, {
-          read: () => (settings() as unknown as Record<string, ControlValue>)[property]!,
-          write: (value) => apply({ [property]: value })
-        });
-        ui.place(key, folder);
-      }
-    }
-
     panel.bind(folder, {
       label: "启用",
       read: () => Boolean(settings()?.enabled),
@@ -351,7 +231,7 @@ export function mountEffectModules(
         panel.bind(targetFolder, {
           label,
           read: () =>
-            (settings() as unknown as Record<string, ControlValue>)?.[property] ??
+            (settings() as unknown as Record<string, SettingValue>)?.[property] ??
             defaultFieldValue(property),
           write: (value) => apply({ [property]: value }),
           options: fieldOptions,
@@ -402,7 +282,7 @@ export function mountEffectModules(
     }
     if (!options.hideModuleReset) {
       panel.action(folder, "恢复本示例模块预设", () => {
-        const { debug, debugView, ...preset } = startup as Record<string, ControlValue>;
+        const { debug, debugView, ...preset } = startup as Record<string, SettingValue>;
         apply(preset);
         syncBadge();
       });

@@ -33,7 +33,7 @@ import {
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
@@ -294,9 +294,9 @@ let selectedViewpoint: ViewpointId = "harbor-panorama";
 let selectedMood: CityMoodId = "sunny-day";
 let navMode: NavMode = "walk";
 let shadowsEnabled = query.get("shadows") !== "0";
-let aoEnabled = query.get("ao") === "1";
-let sssrEnabled = query.get("sssr") === "1";
-let giEnabled = query.get("gi") === "1";
+let aoEnabled = query.get("ao") !== "0";
+let sssrEnabled = query.get("sssr") !== "0" && query.get("ssr") !== "0";
+let giEnabled = query.get("gi") !== "0";
 let currentNightFactor = 0.0;
 let statusPre: HTMLPreElement | null = null;
 let weatherPanelCtrl: WeatherPanelController | null = null;
@@ -728,10 +728,7 @@ async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("浏览器不支持 WebGPU，请使用新版 Chrome / Edge");
 
-  const rawScale = Number(query.get("scale") ?? "0.75");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.67;
-  const initialFsr3 = query.get("fsr3") !== "0";
-  const enableVsmAlloc = query.get("enableVsm") !== "0";
+  const enableVsmAlloc = query.get("enableVsm") !== "0" && query.get("vsm") !== "0";
 
   // Position initial camera BEFORE preload so startup index prioritizes initial frustum
   const initialCamera = (query.get("camera") as ViewpointId | null) ?? "harbor-panorama";
@@ -781,7 +778,6 @@ async function start(): Promise<void> {
       {
         preset: "standard",
         exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
-        renderScale: initialRenderScale,
         enableVsm: enableVsmAlloc,
         imageTextureKernels: await exampleImageKernels(),
         geometryResidency: {
@@ -794,11 +790,6 @@ async function start(): Promise<void> {
             configuredBankBytes: 96 * 1024 * 1024
           }
         },
-        ambientOcclusion: { enabled: aoEnabled },
-        screenSpaceReflections: { enabled: sssrEnabled },
-        globalIllumination: globalIlluminationSettings(
-          giEnabled ? { enabled: true, profile: "performance" } : { enabled: false }
-        ),
         requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
       },
       query
@@ -816,51 +807,19 @@ async function start(): Promise<void> {
   });
 
   updateViewportSize();
-  // Engine default GT7 Filmic tone mapping ("engine"), keeping heavy L1-L3 post effects OFF by default
-  scene.postProcess.applyPreset("default");
-  scene.postProcess.set({
-    colorGrading: {
-      toneMapping: "engine",
-      exposureOffsetEv: 0.0,
-      temperature: 0.0,
-      tint: 0.0,
-      power: [1.0, 1.0, 1.0],
-      contrast: 1.0,
-      vibrance: 1.0,
-      saturation: 1.0
-    },
-    filmFinish: { rcasSharpness: 0.2, vignetteIntensity: 0.0, dithering: true },
-    localExposure: { enabled: query.get("localExposure") === "1" },
-    lensFlare: { enabled: false },
-    bloom: {
-      enabled: query.get("bloom") === "1",
-      mode: "scatter",
-      intensity: 0.3,
-      threshold: 2.3,
-      knee: 0.86,
-      radius: 0.6,
-      maxLuminanceCap: 6.0,
-      lensDirtIntensity: 0.0
-    }
-  });
-  renderer.fsr3_enabled = initialFsr3;
-  renderer.temporal_jitter_enabled = initialFsr3;
-  renderer.bloom_enabled = scene.postProcess.bloom.enabled;
-  renderer.lens_flare_enabled = false;
-  renderer.shadowVisibilityEnabled = enableVsmAlloc && shadowsEnabled;
-  if (enableVsmAlloc) {
-    renderer.setVsmSettings({
-      dirtyPageBudget: 48,
-      shadowLodErrorTexels: 2.0,
-      clipSelectionBias: 1.25,
-      separateStaticDynamicCache: true,
-      alphaTestedShadowMaxDistance: 220,
-      alphaTestedLodErrorScale: 4.0,
-      localShadowsEnabled: false
-    });
+  // Pure EEngine `preset: "standard"` defaults (0.67× Native TSR v2, GT7, Bloom, dual-gated RCAS).
+  if (query.has("localExposure")) {
+    scene.postProcess.set({ localExposure: { enabled: query.get("localExposure") === "1" } });
   }
-  renderer.packed_visibility_sse_threshold = 3.2;
-  renderer.packed_visibility_motion_sse_scale = 1.4;
+  if (query.has("bloom")) {
+    scene.postProcess.set({ bloom: { enabled: query.get("bloom") === "1" } });
+    renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+  }
+  renderer.shadowVisibilityEnabled = enableVsmAlloc && shadowsEnabled;
+  if (query.has("sse")) {
+    const sse = Number(query.get("sse"));
+    if (Number.isFinite(sse) && sse > 0) renderer.packed_visibility_sse_threshold = sse;
+  }
 
   disposeDevTools = await mountDemoDevTools(renderer);
   if (closed) {

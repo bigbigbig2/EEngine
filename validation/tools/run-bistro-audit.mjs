@@ -72,7 +72,7 @@ sensor.stdout.pipe(sensorFile);
 sensor.stderr.on("data", (data) => index.errors.push("Sensor: " + data));
 sensor.on("error", (error) => index.errors.push("Sensor: " + error));
 const server = await createServer({
-  configFile: resolve(root, "examples/integrated/bistro-texture-compression/vite.config.ts"),
+  configFile: resolve(root, "examples/vite.config.ts"),
   clearScreen: false,
   server: {
     host: "127.0.0.1",

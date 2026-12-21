@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 const out = resolve(process.argv[2] ?? ".local/validation/bistro-audit-preflight");
 await mkdir(out, { recursive: true });
 const server = await createServer({
-  configFile: resolve("examples/integrated/bistro-texture-compression/vite.config.ts"),
+  configFile: resolve("examples/vite.config.ts"),
   clearScreen: false,
   server: { host: "127.0.0.1", port: 4183, strictPort: true, fs: { allow: [resolve(".")] } },
 });

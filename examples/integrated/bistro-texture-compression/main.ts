@@ -1,11 +1,9 @@
+import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
 import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import type { PostProcessPanelController } from "../../shared/post-process-controls.ts";
 import type { WeatherPanelController } from "../../shared/weather-controls.ts";
-import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
-import { PANEL } from "./panel.ts";
-import { ExampleControls } from "../../shared/example-controls.ts";
 import {
   createDevToolsHost,
   DEMO_CAPTURE_BUDGET,
@@ -13,8 +11,7 @@ import {
 } from "../../shared/devtools-host.ts";
 import {
   readDevToolsFrames,
-  nativeScopeSummary,
-  prepareRendererProfile
+  nativeScopeSummary
 } from "../../../engine/src/devtools/index.ts";
 import { exampleImageKernels } from "../../shared/image-kernels";
 import {
@@ -32,25 +29,17 @@ import {
   PerspectiveCamera,
   PointLight,
   Renderer,
-  RenderDebugView,
-  type RenderDebugViewName,
   type ExposureDiagnostics,
-  type PhysicalLightingDiagnostic,
   type WeatherPresetId,
   Scene
 } from "../../../engine/src/index.ts";
-import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
 import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
-import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
-import { setupVsmControls } from "../../shared/vsm-controls.ts";
-import { setupAoControls } from "../../shared/ao-controls.ts";
-import { setupSssrControls } from "../../shared/sssr-controls.ts";
-import { DEMO_AUTO_EXPOSURE, demoExposureFromQuery, setupExposureControls } from "../../shared/auto-exposure.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
 import { SUN_CALENDAR_YEAR } from "../../shared/sun-calendar.ts";
 
 const loader = new ExampleLoadingScreen({
@@ -58,32 +47,10 @@ const loader = new ExampleLoadingScreen({
   mode: new URLSearchParams(location.search).get("mode") === "raw" ? "raw" : "cooked",
   scene: () => scene
 });
-const ui = new ExampleControls(PANEL);
+let panel: ExampleDebugPanel | undefined;
 
 const MiB = 1024 ** 2;
 const query = new URLSearchParams(location.search);
-/** Scheme S GI (performance) on by default in daytime (saves ~3.6 ms vs quality with 99%+ identical bounce);
- * night presets disable GI (-7.0 ms) where local streetlamps + volumetric fog dominate;
- * `?gi=0` forces off, `?gi=quality` forces quality. */
-const initialGi = globalIlluminationSettings(
-  query.get("gi") === "0"
-    ? { enabled: false }
-    : {
-        enabled: true,
-        profile: query.get("gi") === "quality" ? "quality" : "performance",
-        contactOcclusion: 0.5
-      }
-);
-/** Default 0.67 internal scale (AMD FSR3 Quality: 1286×724 → 1920×1080) with FSR3 + jitter;
- * "ultra" tier uses 0.77 (FSR3 Ultra Quality: 1478×831 → 1920×1080); `?renderScale=1` starts native with TAA. */
-const BISTRO_DEFAULT_RENDER_SCALE = 0.67;
-const RENDER_SCALE = ((): number => {
-  const value = query.get("renderScale");
-  if (value === null) return BISTRO_DEFAULT_RENDER_SCALE;
-  const scale = Number(value);
-  if (!(scale > 0 && scale <= 1)) throw new RangeError("renderScale must be in (0, 1]");
-  return scale;
-})();
 const fixture = query.get("fixture") === "1";
 const rawModeParam = (query.get("mode") ?? "cooked").toLowerCase();
 const oprcMode = rawModeParam === "oprc";
@@ -97,21 +64,7 @@ const geometryCapacityBytes =
   Number.isSafeInteger(requestedGeometryMiB) && requestedGeometryMiB >= 128 && requestedGeometryMiB <= 2048
     ? requestedGeometryMiB * MiB
     : (fixture ? 128 : 1536) * MiB;
-const BISTRO_DEFAULT_EXPOSURE = Object.freeze({
-  ...DEMO_AUTO_EXPOSURE,
-  settings: Object.freeze({
-    ...DEMO_AUTO_EXPOSURE.settings,
-    keyValue: 0.20,
-    speedUp: 6.3,
-    speedDown: 7.1
-  })
-});
-// Eye adaptation by default tuned for Bistro;
-// ?performanceCapture / ?fixedExposure keep the fixed exposure, ?exposure= overrides.
-const exposureConfig = demoExposureFromQuery(query, BISTRO_DEFAULT_EXPOSURE);
-const autoExposure = exposureConfig.autoExposure;
-const fixedExposure = exposureConfig.fixedExposure;
-const exposureSettings = exposureConfig.settings;
+const forceFixedCapture = query.has("performanceCapture") && !query.has("exposure");
 let exposureDiagnostic: ExposureDiagnostics | null = null;
 let sunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
 const sunIrradiance = [1.474, 1.8504, 1.91198] as const;
@@ -487,9 +440,9 @@ function snapshot() {
       temporal: renderer && renderer.frame_count > 0 ? renderer.temporalHistoryEvidence() : null,
       resolution: renderer?.resolutionEvidence() ?? null,
       exposure: {
-        autoExposure: renderer?.autoExposureEnabled ?? autoExposure,
-        fixedExposure: renderer?.fixedExposure ?? fixedExposure,
-        settings: renderer?.exposureSettings ?? exposureSettings,
+        autoExposure: renderer?.autoExposureEnabled ?? !forceFixedCapture,
+        fixedExposure: renderer?.fixedExposure ?? 5,
+        settings: renderer?.exposureSettings ?? null,
         lastRequestedGpuSample: exposureDiagnostic
       },
       environment: scene.physical_environment.snapshot(),
@@ -535,112 +488,21 @@ function snapshot() {
   };
 }
 
-const rows: Array<[string, string]> = [
-  ["Hardware", ""],
-  ["Adapter", "adapter"],
-  ["Baseline", "baseline"],
-  ["Driver actual VRAM", "driver"],
-  ["Scene", ""],
-  ["Triangles", "triangles"],
-  ["Primitives / materials", "scene"],
-  ["Source images", "images"],
-  ["Texture", ""],
-  ["Cooked tasks", "tasks"],
-  ["TextureProducts", "products"],
-  ["BC7 / BC4 / R8", "formats"],
-  ["Live bytes", "live"],
-  ["Allocated bytes", "allocated"],
-  ["Peak bytes", "peak"],
-  ["Retiring bytes", "retiring"],
-  ["Pending / in-flight", "pending"],
-  ["Segments", "segments"],
-  ["Neutral / free bytes", "overhead"],
-  ["Current min mip (max)", "mip"],
-  ["Upload", ""],
-  ["Mandatory image bytes", "mandatory"],
-  ["Uploaded bytes", "uploaded"],
-  ["Load / frame", ""],
-  ["Raw preparation", "preparation"],
-  ["First completed", "first"],
-  ["Current-view texture demand", "full"],
-  ["Submitted FPS / interval P50", "fps"],
-  ["RAF / ready / deferred", "callbacks"],
-  ["Normal CPU P50/P95", "cpu"],
-  ["Profiled CPU P50/P95", "profiledCpu"],
-  ["Normal submit/completion P50/P95", "completion"],
-  ["Profiled submit/completion P50/P95", "profiledCompletion"],
-  ["In-flight / limit", "inFlight"],
-  ["Completion / publication deferrals", "deferrals"],
-  ["Profiled GPU P50/P95", "gpu"],
-  ["Profiled Surface P50/P95", "surface"],
-  ["Total software bytes", "total"]
-];
-const cells = new Map<string, HTMLElement>();
-for (const [label, key] of rows) {
-  const dt = document.createElement("dt");
-  dt.textContent = label;
-  ui.output("metrics").append(dt);
-  if (!key) {
-    dt.className = "group";
-    continue;
-  }
-  const dd = document.createElement("dd");
-  dd.textContent = "UNKNOWN";
-  cells.set(key, dd);
-  ui.output("metrics").append(dd);
-}
-const renderCells = new Map<string, HTMLElement>();
-for (const [key, label] of [
-  ["effects", "Active effects"],
-  ["exposure", "Exposure"],
-  ["geometryActivity", "Geometry activity"],
-  ["geometryDelta", "Last 0.5 s upload / evict / reload"],
-  ["pages", "Resident / pinned pages"],
-  ["geometryBytes", "Resident geometry bytes"],
-  ["geometryCapacity", "Shared heap / metadata"],
-  ["geometryRequested", "Requested geometry capacity"],
-  ["io", "Pending / in-flight"],
-  ["evictions", "Evictions / reloads"],
-  ["thrash", "Short-term thrash bytes"],
-  ["blocked", "Blocked uploads"],
-  ["overflow", "Demand / readback overflow"],
-  ["geometryErrors", "Failed / stream error"],
-  ["frame", "Submitted frame"],
-  ["temporal", "FSR3 generation / color resets"],
-  ["resolution", "Internal / output"],
-  ["jitter", "Raster / FSR jitter (pixels)"],
-  ["clip", "Camera near / far"],
-  ["stages", "Frame stages"]
-]) {
-  const dt = document.createElement("dt"),
-    dd = document.createElement("dd");
-  dt.textContent = label!;
-  dd.textContent = "PENDING";
-  renderCells.set(key!, dd);
-  ui.output("render-state").append(dt, dd);
-}
-for (const [label, value] of scope) {
-  const dt = document.createElement("dt"),
-    dd = document.createElement("dd");
-  dt.textContent = label!;
-  dd.textContent = value!;
-  ui.output("scope").append(dt, dd);
-}
 const bytes = (n?: number | null) =>
   n === undefined || n === null ? "UNKNOWN" : `${(n / MiB).toFixed(2)} MiB`;
 const time = (n?: number | null) =>
   n === undefined || n === null ? "PENDING" : `${(n / 1000).toFixed(1)} s`;
-const pair = (p: ReturnType<typeof percentile>) =>
-  p ? `${p.p50.toFixed(2)} / ${p.p95.toFixed(2)} ms` : "UNKNOWN";
+
+let bistroDiagNote: HTMLElement | undefined;
 
 function refreshDetails(): void {
   if (closing || !renderer) return;
   const s = snapshot();
   lastSnapshot = s;
-  const t = s.texture,
-    p = s.preparation;
-  const g = s.geometryPages,
-    scheduler = s.streaming?.scheduler;
+  const t = s.texture;
+  const p = s.preparation;
+  const g = s.geometryPages;
+  const scheduler = s.streaming?.scheduler;
   if (g) {
     geometryDelta = lastGeometrySample
       ? {
@@ -668,149 +530,29 @@ function refreshDetails(): void {
               : "NO PAGE CHANGE IN LAST 0.5 s";
     lastGeometrySample = { uploaded: g.uploadedBytes, evicted: g.evicted, reloads: g.reloads };
   }
-  const state = s.renderState;
-  ui.text("quick-fps", s.stable.submissions.framesPerSecond?.toFixed(1) ?? "--");
-  const activeCpu = profiled ? s.stable.profiled.cpuFrameMs : s.stable.normal.cpuFrameMs;
-  ui.text("quick-cpu", activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--");
-  ui.text(
-    "quick-gpu",
-    profiled && s.stable.profiled.nativeScopeSumMs
-      ? `${s.stable.profiled.nativeScopeSumMs.p50.toFixed(1)} ms`
-      : "--"
-  );
-  ui.text("fsr3-generation", String(state.temporal?.fsr3Generation ?? 0));
-  const vsm = renderer.vsmCapabilities;
-  for (const [key, value] of Object.entries({
-    profile: vsm?.profile ?? "Unavailable",
-    atlas: vsm ? `${vsm.atlasDimension} x ${vsm.atlasDimension}` : "--",
-    clips: String(vsm?.clipLevels ?? 0),
-    page: vsm ? `${vsm.pageSize} px + ${vsm.border} px border` : "--",
-    slots: String(vsm?.residentSlots ?? 0),
-    filter: renderer.vsmSettings.filterMode
-  }))
-    vsmCells.get(key)!.textContent = value;
-  const shadow = s.streaming?.publication;
-  const shadowStatus = shadow?.shadowStatus;
-  vsmCells.get("dirtyBudget")!.textContent = String(renderer.vsmSettings.dirtyPageBudget);
-  vsmCells.get("shadow")!.textContent = shadow
-    ? shadow.shadowValid
-      ? "valid"
-      : shadow.shadowLimited
-        ? "limited"
-        : "invalid"
-    : "--";
-  vsmCells.get("misses")!.textContent = String(shadowStatus?.allocationMisses ?? 0);
-  vsmCells.get("evictions")!.textContent = String(shadowStatus?.evictions ?? 0);
-  vsmCells.get("coarseMisses")!.textContent = String(shadowStatus?.coarseMisses ?? 0);
-  vsmCells.get("sourceVertices")!.textContent = String(shadowStatus?.sourceVertices ?? 0);
-  vsmCells.get("sourceTriangles")!.textContent = String(shadowStatus?.sourceTriangles ?? 0);
-  vsmCells.get("chunkCompletion")!.textContent = shadowStatus
-    ? `${shadowStatus.completedChunks} / ${shadowStatus.expectedChunks}`
-    : "0 / 0";
-  vsmCells.get("rejectedTriangles")!.textContent = String(shadowStatus?.rejectedTriangles ?? 0);
-  vsmCells.get("rasterFailures")!.textContent = String(shadowStatus?.rasterFailure ?? 0);
-  vsmCells.get("pendingPages")!.textContent = String(shadowStatus?.pendingPages ?? 0);
-  aoControls.refresh();
-  sssrControls.refresh();
-  const jitterEvidence = state.temporal?.jitter;
-  const committedJitter = jitterEvidence?.lastJitter;
-  const renderValues: Record<string, string> = {
-    effects: [
-      state.vsm && "VSM",
-      state.gtao && "XeGTAO",
-      state.ssr?.enabled && "SSSR",
-      state.fsr3 && "FSR3",
-      state.bloom && "Bloom",
-      state.jitter && "Jitter",
-      "Sun / Sky / IBL / Atmosphere"
-    ]
-      .filter(Boolean)
-      .join("\n"),
-    exposure: autoExposure ? "AUTO (GPU metering)" : `FIXED ${fixedExposure}`,
-    geometryActivity,
-    geometryDelta: `${bytes(geometryDelta.uploadedBytes)} / ${geometryDelta.evicted} / ${geometryDelta.reloads}`,
-    pages: g ? `${g.resident} / ${g.pinned}` : "PENDING",
-    geometryBytes: bytes(g?.residentBytes),
-    geometryCapacity: `${bytes(s.geometry?.allocatedBytes)} / ${bytes(s.geometry?.metadataBytes)}`,
-    geometryRequested: bytes(s.geometryRequestedCapacityBytes),
-    io: `${scheduler?.pending ?? 0} / ${bytes(scheduler?.inFlightBytes)}`,
-    evictions: `${g?.evicted ?? 0} / ${g?.reloads ?? 0}`,
-    thrash: bytes(g?.thrashBytes),
-    blocked: String(scheduler?.blockedUploads ?? 0),
-    overflow: `${scheduler?.demandOverflow ?? 0} / ${s.streaming?.readback.overflow ?? 0}`,
-    geometryErrors: `${(g?.failed ?? 0) + (scheduler?.failed ?? 0)} / ${state.streamingError ?? "none"}`,
-    frame: String(state.frame),
-    temporal: `${state.temporal?.fsr3Generation ?? 0} / ${state.temporal?.color.invalidationCount ?? 0} (${state.temporal?.color.lastInvalidationReason ?? "none"})`,
-    resolution: `${state.resolution?.internal.join(" × ")} → ${state.resolution?.output.join(" × ")}\nCSS ${state.resolution?.css.join(" × ")} / DPR ${state.resolution?.pixelRatio}`,
-    jitter: `${committedJitter?.map((value) => value.toFixed(3)).join(", ") ?? ""}\nphase ${state.temporal?.phaseIndex} / ${state.temporal?.jitter?.phaseCount}`,
-    clip: `${camera.near.toFixed(3)} / ${camera.far.toFixed(1)}`,
-    stages: state.stages.join("\n")
-  };
-  for (const [key, value] of Object.entries(renderValues)) renderCells.get(key)!.textContent = value;
   if (p?.activeBatches) setPhase(`Preparing BC Texture Products (${p.cookedTasks} cooked)`);
   else if (!settled && (renderer?.sourcePublicationEvidence()?.admissions ?? 0))
     setPhase("Mapping / publishing GPU Render World");
   else if (renderer?.sceneRefinementEvidence(scene)) {
-    const state = renderer.sceneRefinementEvidence(scene)!;
+    const rs = renderer.sceneRefinementEvidence(scene)!;
     setPhase(
-      state.phase === "view-settled"
-        ? `View settled (epoch ${state.epoch})`
-        : state.phase === "limited"
-          ? `Capacity limited (epoch ${state.epoch})`
-          : state.firstCompletedAtMs === null
+      rs.phase === "view-settled"
+        ? `View settled (epoch ${rs.epoch})`
+        : rs.phase === "limited"
+          ? `Capacity limited (epoch ${rs.epoch})`
+          : rs.firstCompletedAtMs === null
             ? "Bootstrap ready / waiting for first completed frame"
             : "Refining geometry / visible texture pages / valid shadows"
     );
   }
-  const raf = s.stable.submittedIntervalMs;
-  const values: Record<string, string> = {
-    adapter:
-      [s.adapter?.description, s.adapter?.device, s.adapter?.vendor, s.adapter?.architecture]
-        .filter(Boolean)
-        .join(" ") || "UNKNOWN",
-    baseline: "RTX 2060 8GB",
-    driver: "UNKNOWN",
-    triangles: s.asset.triangles?.toLocaleString() ?? "UNKNOWN",
-    scene: `${s.asset.primitives ?? "?"} / ${s.asset.materials ?? "?"}`,
-    images: String(s.asset.images ?? "UNKNOWN"),
-    tasks: String(p?.cookedTasks ?? 0),
-    products: String(s.quality.productCount),
-    formats: `${s.formats.bc7} / ${s.formats.bc4} / ${s.formats.r8Coverage}`,
-    live: `${bytes(t?.residentTextureBytes)} resident / ${t?.virtual?.resident ?? 0} VT pages (${t?.virtual?.pinned ?? 0} pinned)`,
-    allocated: `${bytes(t?.allocatedBytes)} resident / ${bytes(t?.virtual?.allocatedBytes)} VT`,
-    peak: `${bytes(t?.allocatedPeakBytes)} resident; VT staging ${bytes(t?.virtual?.stagingPeakBytes)}`,
-    retiring: bytes(t?.retiringTextureBytes),
-    pending: `${t?.pendingTextureCount ?? 0} resident; ${t?.virtual?.pending ?? 0} VT pages${t?.virtual?.limited ? " (capacity limited)" : ""}`,
-    segments: String(t?.segmentCount ?? 0),
-    overhead: `${bytes(s.overhead.neutralBytes)} / ${bytes(s.overhead.freeBytes)}`,
-    mip: t?.virtual?.sources
-      ? `target ${t.virtual.demand.targetMip} / actual ${t.virtual.demand.actualMip}; missing ${t.virtual.demand.missing}`
-      : t
-        ? t.pendingTextureCount
-          ? "INITIALIZING"
-          : "0 (complete resident chain)"
-        : "UNKNOWN",
-    mandatory: bytes(s.upload?.mandatoryBytes),
-    uploaded: `${bytes(s.upload?.totalBytes)} resident / ${bytes(s.upload?.virtualBytes)} VT (${bytes(s.upload?.virtualCopyBytes)} padded copy)`,
-    preparation: time((p?.wallMs ?? 0) + (p?.activeElapsedMs ?? 0)),
-    first: time(firstUsefulMs),
-    full: time(fullQualityMs),
-    fps:
-      raf && s.stable.submissions.framesPerSecond !== null
-        ? `${s.stable.submissions.framesPerSecond.toFixed(1)} / ${raf.p50.toFixed(2)} ms`
-        : "PENDING",
-    callbacks: `${s.stable.submissions.rafCallbacks} / ${s.stable.submissions.readyCallbacks} / ${s.stable.submissions.deferred}`,
-    cpu: pair(s.stable.normal.cpuFrameMs),
-    profiledCpu: pair(s.stable.profiled.cpuFrameMs),
-    completion: pair(s.stable.completionLatencyMs.normal),
-    profiledCompletion: pair(s.stable.completionLatencyMs.profiled),
-    inFlight: `${s.stable.submission?.inFlight ?? 0} / ${s.stable.submission?.inFlightLimit ?? 0}`,
-    deferrals: `${s.stable.submission?.completionDeferredTicks ?? 0} / ${s.stable.submission?.publicationDeferredTicks ?? 0}`,
-    gpu: pair(s.stable.profiled.nativeScopeSumMs),
-    surface: pair(s.stable.profiled.surfaceScopeSumMs),
-    total: bytes(s.memory?.allocatedBytes)
-  };
-  for (const [key, value] of Object.entries(values)) cells.get(key)!.textContent = value;
+  if (bistroDiagNote) {
+    const activeCpu = profiled ? s.stable.profiled.cpuFrameMs : s.stable.normal.cpuFrameMs;
+    bistroDiagNote.textContent = [
+      `FPS ${s.stable.submissions.framesPerSecond?.toFixed(1) ?? "--"} · CPU p50 ${activeCpu ? `${activeCpu.p50.toFixed(1)} ms` : "--"} · Frame ${s.renderState.frame}`,
+      `几何 ${bytes(g?.residentBytes)} (${g?.resident ?? 0} pages) · 纹理 ${bytes(t?.allocatedBytes)} · 总计 ${bytes(s.memory?.allocatedBytes)}`,
+      `状态 ${geometryActivity} · 首帧 ${time(firstUsefulMs)} · 就绪 ${time(fullQualityMs)}`
+    ].join("\n");
+  }
   element("elapsed").textContent = time(performance.now() - started);
 }
 
@@ -820,19 +562,8 @@ async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("WebGPU canvas context is unavailable");
   const modeLabel = oprcMode ? "OEG-PROC 8.48 MiB" : cookedMode ? "Cooked" : "Raw";
-  ui.text("mode-name", modeLabel);
   const alternateMode = new URL(location.href);
   alternateMode.searchParams.set("mode", oprcMode ? "cooked" : cookedMode ? "oprc" : "cooked");
-  ui.link(oprcMode ? "Switch to Cooked" : cookedMode ? "Switch to OEG-PROC" : "Switch to Cooked", alternateMode.href);
-  ui.text("mode-switch", oprcMode ? "Cooked" : cookedMode ? "OEG-PROC" : "Cooked");
-  ui.text(
-    "importer-note",
-    oprcMode
-      ? "OEG-PROC 8.48 MiB Direct-VG + procedural VT stream (?mode=oprc)."
-      : cookedMode
-        ? "glTF material importer: KHR_materials_specular factors/maps supported."
-        : "WebCook importer: KHR_materials_specular maps are not currently consumed."
-  );
   if (!cookedMode && !oprcMode) {
     const head = await fetch(sourceUrl, { method: "HEAD", signal: abort.signal });
     if (!head.ok) throw new Error(`Local GLB unavailable: HTTP ${head.status}`);
@@ -905,14 +636,7 @@ async function start(): Promise<void> {
           exampleImageKernels()
         ),
         requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-        screenSpaceReflections: {
-          enabled: moodUsesSssr(initialLightingMood)
-        },
-        autoExposure,
-        fixedExposure,
-        exposure: exposureSettings,
-        globalIllumination: initialGi,
-        renderScale: RENDER_SCALE
+        ...(forceFixedCapture ? { autoExposure: false, fixedExposure: 5 } : {})
       },
       query
     )
@@ -922,19 +646,13 @@ async function start(): Promise<void> {
     void preloadedRelease?.then((source) => source.close(), () => undefined);
     return;
   }
-  vsmControls.sync();
-  for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
-  aoControls.apply();
-  sssrControls.apply();
   renderer.devtools.setMode("off");
   if (query.get("devtools") === "1") await devtoolsHost?.ui(true);
-  applyBistroQualityTier(initialQualityTier);
-  applyBistroLocalVsmControls();
+  if (query.has("localShadows") || query.has("localFilter")) {
+    applyBistroLocalVsmControls();
+  }
   applyBistroLightingMood(initialLightingMood);
-  renderer.bloom_enabled = scene.postProcess.bloom.enabled;
-  renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   setPhase(oprcMode ? "Fetching / unpacking 8.48 MiB OEG-PROC scene" : "Reading / parsing GLB range catalog");
-  ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (oprcMode) {
     loading = (async () => {
       const pakBytes = await loader.task("assets", "读取 8.48 MiB OEG-PROC 全场景压缩包", () =>
@@ -1042,23 +760,11 @@ async function start(): Promise<void> {
   if (closing) return;
   applyBistroEmissiveProfile(activeLightingMood);
   controls = new FirstPersonControls(camera, canvas);
-  controls.movementSpeed = Number(ui.value("move-speed") ?? 3.0);
-  controls.lookSpeed = Number(ui.value("look-speed") ?? 0.15);
-  controls.dampingFactor = Number(ui.value("damping-factor") ?? 0.35);
-  controls.autoForward = ui.flag("auto-forward") ?? false;
+  controls.movementSpeed = 3.0;
+  controls.lookSpeed = 0.15;
+  controls.dampingFactor = 0.35;
+  controls.autoForward = false;
   controls.enableSpeedWheel = true;
-  controls.addEventListener("change", () => {
-    if (controls) {
-      const currentSpeed = Math.round(controls.movementSpeed * 10) / 10;
-      if (ui.value("move-speed") !== String(currentSpeed)) {
-        ui.set("move-speed", String(currentSpeed));
-        ui.text("move-speed-value", `${currentSpeed} u/s`);
-      }
-    }
-  });
-  diagnosticControlsDisabled(false);
-  aoControls.refresh();
-  vsmControls.sync();
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas.parentElement!);
   resize();
@@ -1166,11 +872,81 @@ async function start(): Promise<void> {
   };
   renderer.onFrameAvailable.add(resumeFrame);
   frameId = requestAnimationFrame(frame);
-  observeRendererControls(ui, () => renderer);
+  panel = new ExampleDebugPanel({
+    title: "Bistro Exterior",
+    subtitle: `${modeLabel} · Standard 0.67× Native TSR v2`
+  });
+  const directorFolder = panel.group("场景", "导演台", true);
+  panel.note(directorFolder, `资产模式：${modeLabel}（支持 ?mode=cooked / ?mode=oprc / ?mode=raw）`);
+  panel.bind(directorFolder, {
+    label: "场景氛围预设",
+    read: () => activeLightingMood,
+    write: (v) => applyBistroLightingMood(v as BistroLightingMood),
+    options: {
+      options: [
+        { value: "day", label: "白天" },
+        { value: "night", label: "晚上" },
+        { value: "rain-day", label: "雨天白天" },
+        { value: "rain-night", label: "雨天晚上" },
+        { value: "snow-day", label: "下雪白天" },
+        { value: "snow-night", label: "下雪晚上" }
+      ]
+    }
+  });
+  panel.bind(directorFolder, {
+    label: "画质档位",
+    read: () => activeQualityTier,
+    write: (v) => applyBistroQualityTier(v as BistroQualityTier),
+    options: {
+      options: [
+        { value: "balanced", label: "Balanced · 0.67× Native TSR v2（标准默认）" },
+        { value: "ultra", label: "Quality · 1.00× Native TAA" }
+      ]
+    }
+  });
+  panel.bind(directorFolder, {
+    label: "街灯开关策略",
+    read: () => bistroStreetLightMode,
+    write: (v) => {
+      bistroStreetLightMode = v as BistroStreetLightMode;
+      if (bistroStreetLightMode === "on") populateBistroLocalLights(0.75);
+      else if (bistroStreetLightMode === "off") clearBistroLocalLights();
+      else if (scene.weather.snapshot().enabled) syncBistroStreetLightsWithWeather();
+      else populateBistroLocalLights(0.32);
+      renderer?.invalidateTemporalHistory();
+      resetFrameSamples();
+    },
+    options: {
+      options: [
+        { value: "auto", label: "自动随昼夜点亮" },
+        { value: "on", label: "常开 (On)" },
+        { value: "off", label: "常关 (Off)" }
+      ]
+    }
+  });
+  panel.bind(directorFolder, {
+    label: "街灯亮度倍率",
+    read: () => bistroStreetLightUserScale,
+    write: (v) => {
+      bistroStreetLightUserScale = Math.max(0, v);
+      if (bistroStreetLightMode === "off") clearBistroLocalLights();
+      else if (bistroStreetLightBaseScale > 0) populateBistroLocalLights(bistroStreetLightBaseScale);
+      else if (bistroStreetLightMode === "on") populateBistroLocalLights(0.75);
+      renderer?.invalidateTemporalHistory();
+      resetFrameSamples();
+    },
+    options: { min: 0, max: 3.0, step: 0.05 }
+  });
+  panel.action(
+    directorFolder,
+    oprcMode ? "切换至 Cooked 资产 (?mode=cooked)" : "切换至 OEG-PROC 8.48 MiB (?mode=oprc)",
+    () => {
+      location.assign(alternateMode.href);
+    }
+  );
   mountLibraryPanel({
     id: "bistro-texture-compression",
-    panel: ui.panel,
-    ui,
+    panel,
     renderer: () => renderer,
     scene: () => scene,
     camera,
@@ -1210,7 +986,6 @@ async function start(): Promise<void> {
           ctrl.applyPreset(initialWeatherPreset, { syncTimeOfDay: false });
           syncBistroStreetLightsWithWeather();
         } else {
-          // Re-apply initial mood through weatherPanelCtrl so WeatherPanel overrides stay synced
           applyBistroLightingMood(initialLightingMood);
         }
       }
@@ -1223,9 +998,12 @@ async function start(): Promise<void> {
       sunDirection = [...direction];
     }
   });
-  // Start on "场景 -> 导演台" so the left smoked-glass panel opens cleanly on the director deck.
-  const directorFolder = ui.panel.group("场景", "导演台", true);
-  ui.panel.open(directorFolder);
+  const diagFolder = panel.group("诊断", "Bistro 流式与性能概览", false);
+  bistroDiagNote = panel.note(diagFolder, "等待统计…");
+  panel.onRefresh(refreshDetails, { folder: diagFolder, intervalMs: 1000 });
+  panel.onRefresh(refresh, { intervalMs: 500 });
+  panel.setEnabled(true);
+  panel.open(directorFolder);
   if (!cookedMode) {
     await loader.task("geometry", "生成模型几何产品并准备材质", () => asset?.whenContentReady());
     if (closing || !renderer) return;
@@ -1263,8 +1041,6 @@ function configureSceneCamera(value = framing): number | null {
   if (!value) return null;
   const radius = value.radius;
   camera.fovDegrees = 45;
-  ui.set("fov", "45");
-  ui.text("fov-value", "45 deg");
   camera.near = Math.max(0.01, radius / 5000);
   camera.far = radius * 20;
   return radius;
@@ -1274,8 +1050,6 @@ function applyTavernFrontView(value = framing): void {
   if (configureSceneCamera(value) === null) return;
   // Iconic Bistro Hero Corner Angle: full corner storefront & turquoise dome, blue Vespa centered, foreground streetlamp & right archway depth
   camera.fovDegrees = 48;
-  ui.set("fov", "48");
-  ui.text("fov-value", "48 deg");
   camera.position.set(-22.0, 4.55, -0.6);
   camera.lookAt({ x: -12.0, y: 5.05, z: -0.35 });
   camera.update();
@@ -1314,12 +1088,10 @@ function fail(error: unknown): void {
     message: error instanceof Error ? error.message : String(error),
     stack: error instanceof Error ? error.stack : undefined
   };
-  ui.text("error", `${failure.phase}: ${failure.message}`);
+  panel?.showError(`${failure.phase}: ${failure.message}`);
   console.error(error);
   refresh();
-  void release().catch((cleanupError) => {
-    ui.text("error", ui.text("error") + `\nRelease: ${String(cleanupError)}`);
-  });
+  void release().catch(console.error);
 }
 
 async function release(): Promise<void> {
@@ -1328,18 +1100,16 @@ async function release(): Promise<void> {
   devtoolsHost?.disposeUi();
   lastSnapshot = renderer ? snapshot() : undefined;
   closing = true;
-  ui.dispose();
+  panel?.dispose();
+  panel = undefined;
   exposureDiagnostic = null;
-  ui.text("exposure-diagnostic", "Renderer released; previous exposure sample is stale");
   if (resumeFrame) renderer?.onFrameAvailable.remove(resumeFrame);
   resumeFrame = undefined;
-  diagnosticControlsDisabled(true);
   cancelAnimationFrame(frameId);
   clearInterval(refreshId);
   resizeObserver?.disconnect();
   controls?.dispose();
   abort.abort(new Error("Demo released"));
-  ui.disable("release", true);
   element("phase").textContent = "Releasing";
   const owner = renderer?.graphics?.texture_residency_if_created;
   try {
@@ -1405,303 +1175,14 @@ async function release(): Promise<void> {
   }
 }
 
-ui.onAction("frame-scene", frameScene);
-ui.onAction("reset-camera", frameTavernFront);
-
-const vsmCells = new Map<string, HTMLElement>();
-for (const [key, label] of [
-  ["profile", "Profile"],
-  ["atlas", "Atlas"],
-  ["clips", "Clip levels"],
-  ["page", "Page size"],
-  ["slots", "Resident slot capacity"],
-  ["filter", "Shadow filter"],
-  ["dirtyBudget", "Dirty page budget"],
-  ["shadow", "Shadow status"],
-  ["misses", "Allocation misses"],
-  ["evictions", "Evictions"],
-  ["coarseMisses", "Coarse misses"],
-  ["sourceVertices", "Source vertices"],
-  ["sourceTriangles", "Source triangles"],
-  ["chunkCompletion", "Chunk completion"],
-  ["rejectedTriangles", "Rejected triangles"],
-  ["rasterFailures", "Raster failures"],
-  ["pendingPages", "Pending pages"]
-]) {
-  const dt = document.createElement("dt"),
-    dd = document.createElement("dd");
-  dt.textContent = label!;
-  dd.textContent = "--";
-  vsmCells.set(key!, dd);
-  ui.output("vsm-state").append(dt, dd);
-}
-const vsmControls = setupVsmControls(ui, () => renderer, resetFrameSamples);
-const aoControls = setupAoControls(
-  ui,
-  () => renderer,
-  resetFrameSamples,
-  (view) => {
-    ui.set("debug-view", view);
-    sssrControls.refresh();
-    resetFrameSamples();
-  }
-);
-const sssrControls = setupSssrControls(ui, () => renderer, resetFrameSamples);
-function diagnosticControlsDisabled(disabled: boolean): void {
-  ui.panel.setEnabled(!disabled);
-  ui.disable("step", disabled || !paused);
-}
-diagnosticControlsDisabled(true);
-// FirstPersonControls listens globally; focused sidebar inputs own their keys.
-
-setupExposureControls(ui, {
-  config: exposureConfig,
-  renderer: () => renderer,
-  release: () => release(),
-  onError: (error) => failCleanup(error)
-});
-ui.set("gi", initialGi.enabled);
-ui.set("gi-profile", initialGi.profile);
-ui.onChange("gi", () => {
-  if (!renderer) return;
-  renderer.setGlobalIlluminationSettings({ enabled: ui.flag("gi") });
-  resetFrameSamples();
-});
-ui.onChange("gi-profile", () => {
-  if (!renderer) return;
-  renderer.setGlobalIlluminationSettings({ profile: ui.value("gi-profile") as typeof initialGi.profile });
-  resetFrameSamples();
-});
-function compareGi(mode: "all" | "direct-only"): void {
-  ui.set("gi", true);
-  ui.set("debug-view", "none");
-  if (renderer) {
-    renderer.setGlobalIlluminationSettings({ enabled: true });
-    renderer.render_debug_view = "none";
-  }
-  scene.physical_environment.setLightingDiagnostic(
-    mode,
-    scene.physical_environment.aerialPerspectiveEnabled
-  );
-  renderer?.invalidateTemporalHistory();
-  resetFrameSamples();
-}
-ui.onAction("gi-compare-final", () => compareGi("all"));
-ui.onAction("gi-compare-direct", () => compareGi("direct-only"));
-if (RENDER_SCALE < 1) {
-  ui.set("fsr3", true);
-  ui.set("jitter", true);
-  ui.set("render-scale", String(RENDER_SCALE));
-  ui.text("render-scale-value", `${Math.round(RENDER_SCALE * 100)}%`);
-}
-ui.onAction("read-exposure", async () => {
-  const active = renderer;
-  if (!active) return;
-  ui.disable("read-exposure", true);
-  try {
-    const sample = await active.readExposureDiagnostics();
-    if (renderer !== active) return;
-    exposureDiagnostic = sample;
-    ui.text(
-      "exposure-diagnostic",
-      sample.autoExposure
-        ? `Exposure ${sample.exposure.toPrecision(5)} · Metered L ${sample.meteredLuminance.toPrecision(5)} · Adapted L ${sample.adaptedLuminance.toPrecision(5)} · Log L ${sample.adaptedLogLuminance.toFixed(3)} stops · Highlight L ${sample.highlightLuminance.toPrecision(5)} (one-shot)`
-        : `Fixed exposure ${sample.exposure.toPrecision(5)} · Meter disabled (one-shot)`
-    );
-  } catch (error) {
-    ui.text("exposure-diagnostic", `Diagnostic unavailable: ${String(error)}`);
-  } finally {
-    ui.disable("read-exposure", renderer === null || closing);
-  }
-});
-ui.onAction("reset-exposure", () => {
-  renderer?.resetExposure();
-  exposureDiagnostic = null;
-  ui.text("exposure-diagnostic", "Exposure reset; read again after the next frame");
-});
-
-ui.onChange("debug-view", () => {
-  if (!renderer) return;
-  renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
-  aoControls.refresh();
-  sssrControls.refresh();
-  resetFrameSamples();
-});
-const effectSwitches = [
-  [
-    "vsm",
-    (r: Renderer, v: boolean) => {
-      r.shadowVisibilityEnabled = v;
-    }
-  ],
-  [
-    "xegtao",
-    (r: Renderer, v: boolean) => {
-      r.setAmbientOcclusionSettings({ enabled: v });
-      aoControls.refresh();
-    }
-  ],
-  [
-    "ssr",
-    (r: Renderer, v: boolean) => {
-      r.setScreenSpaceReflectionsSettings({ enabled: v });
-      sssrControls.refresh();
-    }
-  ],
-  [
-    "fsr3",
-    (r: Renderer, v: boolean) => {
-      r.fsr3_enabled = v;
-      if (v) ui.set("jitter", r.temporal_jitter_enabled);
-    }
-  ],
-  [
-    "bloom",
-    (r: Renderer, v: boolean) => {
-      r.bloom_enabled = v;
-    }
-  ],
-  [
-    "jitter",
-    (r: Renderer, v: boolean) => {
-      r.temporal_jitter_enabled = v;
-    }
-  ],
-  [
-    "hzb",
-    (r: Renderer, v: boolean) => {
-      r.packed_visibility_hzb_enabled = v;
-    }
-  ]
-] as const;
-
-for (const [id, set] of effectSwitches) {
-  ui.onChange(id, () => {
-    if (!renderer) return;
-    const enabled = ui.flag(id);
-    if (id === "fsr3" && !enabled) {
-      // The production bypass requires equal internal/output extents.
-      renderer.internal_resolution_scale = 1;
-      ui.set("render-scale", "1");
-      ui.text("render-scale-value", "100%");
-      ui.set("jitter", false);
-      renderer.temporal_jitter_enabled = false;
-    }
-    set(renderer, enabled);
-    aoControls.refresh();
-    sssrControls.refresh();
-    if (id !== "xegtao" && id !== "ssr") renderer.invalidateTemporalHistory();
-    resetFrameSamples();
-  });
-}
-ui.onChange("auto-forward", () => {
-  if (controls) controls.autoForward = ui.flag("auto-forward");
-});
-for (const [id, format, apply] of [
-  [
-    "render-scale",
-    (v: number) => `${Math.round(v * 100)}%`,
-    (v: number) => {
-      if (renderer?.fsr3_enabled) {
-        renderer.internal_resolution_scale = v;
-        camera.aspect = renderer.aspect_ratio;
-        camera.update();
-      }
-    }
-  ],
-  [
-    "move-speed",
-    (v: number) => `${v.toFixed(1)} u/s`,
-    (v: number) => {
-      if (controls) controls.movementSpeed = v;
-    }
-  ],
-  [
-    "look-speed",
-    (v: number) => v.toFixed(2),
-    (v: number) => {
-      if (controls) controls.lookSpeed = v;
-    }
-  ],
-  [
-    "damping-factor",
-    (v: number) => v.toFixed(2),
-    (v: number) => {
-      if (controls) controls.dampingFactor = v;
-    }
-  ],
-  [
-    "fov",
-    (v: number) => `${v} deg`,
-    (v: number) => {
-      camera.fovDegrees = v;
-      camera.update();
-    }
-  ]
-] as const) {
-  ui.onChange(id, () => {
-    ui.text(`${id}-value`, format(Number(ui.value(id))));
-  });
-  ui.onChange(id, () => {
-    if (!ui.validate(id)) return;
-    apply(Number(ui.value(id)));
-    renderer?.invalidateTemporalHistory();
-    resetFrameSamples();
-  });
-}
-ui.onChange("sse", () => {
-  if (!renderer || !ui.validate("sse")) return;
-  renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
-  renderer.invalidateTemporalHistory();
-  resetFrameSamples();
-});
-// Legacy Sun/Sky panel handlers removed — unified WeatherController owns Sun, Sky, Clouds, Fog & Day-Cycle.
-ui.onChange("pause", () => {
-  paused = ui.flag("pause");
-  ui.disable("step", !paused);
-  stepFrames = 0;
-  resetFrameSamples();
-  renderer?.invalidateTemporalHistory();
-});
 document.addEventListener("visibilitychange", resetFrameSamples);
-ui.onAction("step", () => {
-  if (paused) stepFrames++;
-});
-ui.onAction("release", () => {
-  void release().catch(failCleanup);
-});
-ui.onAction("reload", () => {
-  void release()
-    .then(() => location.reload())
-    .catch(failCleanup);
-});
 function failCleanup(error: unknown): void {
-  ui.text("error", ui.text("error") + `\nRelease: ${String(error)}`);
+  panel?.showError(error);
   console.error(error);
 }
-ui.onChange("profile", () => {
-  profiled = ui.flag("profile");
-  resetFrameSamples();
-  if (renderer) {
-    renderer.devtools.selectProfile(
-      prepareRendererProfile(renderer.devtools, { mode: "live", timestampEveryAttempts: 1 })
-    );
-    renderer.devtools.setMode(profiled ? "live" : "off");
-  }
-});
 function report() {
   return closing ? { ...lastSnapshot, teardown, failure } : snapshot();
 }
-ui.onAction("export", () => {
-  const url = URL.createObjectURL(
-    new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" })
-  );
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "bistro-texture-compression.json";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
 function setDemoCamera(
   position: readonly [number, number, number],
   target: readonly [number, number, number],
@@ -2098,78 +1579,22 @@ function applyBistroLocalVsmControls(): void {
   });
 }
 
+let bistroStreetLightMode: BistroStreetLightMode =
+  initialLightingMood === "day" || initialLightingMood === "rain-day" || initialLightingMood === "snow-day"
+    ? "off"
+    : "auto";
+
 function applyBistroQualityTier(tier: BistroQualityTier): void {
   activeQualityTier = tier;
-  ui.set("bistro-quality", tier);
-  if (!renderer) {
-    return;
-  }
-  const isUltra = tier === "ultra";
-  const allowGi = query.get("gi") !== "0" && moodUsesGi(activeLightingMood);
-  const giProfile =
-    query.get("gi") === "quality" ? "quality" : isUltra ? "quality" : "performance";
-  // Balanced uses 0.67× FSR3 Quality (1286×724 → 1920×1080); Ultra uses 0.77× FSR3 Ultra Quality (1478×831 → 1920×1080)
-  const tierScale = isUltra ? 0.77 : BISTRO_DEFAULT_RENDER_SCALE;
-  const scale = query.has("renderScale") ? RENDER_SCALE : tierScale;
-  const sse = isUltra ? 1.5 : 2.0;
-  const localFilter = isUltra ? "soft-pcss" : "stable-pcf";
-  // Keep Native TAA / TSR active at 1.00x native scale as well as upscaled tiers.
-  renderer.fsr3_enabled = true;
-  renderer.temporal_jitter_enabled = true;
-  renderer.setResolutionScale(scale);
-  ui.set("fsr3", true);
-  ui.set("jitter", true);
-  ui.set("render-scale", String(scale));
-  ui.text("render-scale-value", `${Math.round(scale * 100)}%`);
-  renderer.packed_visibility_sse_threshold = sse;
-  ui.set("sse", String(sse));
-  renderer.setVsmSettings({
-    filterMode: isUltra ? "soft-pcss" : "stable-pcf",
-    localShadowFilterMode: localFilter,
-    lightSize: 0.45,
-    depthBiasTexels: 5.5,
-    angularBiasTexels: 0.65,
-    clipExtentScale: 0.25,
-    shadowLodErrorTexels: isUltra ? 2.0 : 4.0,
-    dirtyPageBudget: isUltra ? 32 : 16
-  });
-  renderer.setAmbientOcclusionSettings({
-    enabled: true,
-    mode: "fast",
-    radiusMeters: 1.25,
-    metersPerWorldUnit: 0.91,
-    strength: 1.0,
-    finalValuePower: 1.5
-  });
-  const sssrOn = moodUsesSssr(activeLightingMood);
-  renderer.setScreenSpaceReflectionsSettings({
-    enabled: sssrOn,
-    reflectionResolution: isUltra ? "full-rate" : "low-rate",
-    // Keep SSSR on wet puddles & glossy paint (never grazing sky glare on dry matte stone!)
-    maxRoughness: sssrOn ? 0.56 : 0.40,
-    roughnessFadeEnd: sssrOn ? 0.48 : 0.33,
-    strength: 1.0,
-    thicknessMeters: 0.22,
-    temporalStability: 0.84
-  });
-  ui.set("ssr", sssrOn);
-  sssrControls.refresh();
-  renderer.setGlobalIlluminationSettings({
-    enabled: allowGi,
-    profile: giProfile,
-    contactOcclusion: 0.5
-  });
-  ui.set("gi", allowGi);
-  ui.set("gi-profile", giProfile);
-  renderer.setPhysicalClearSkyProbeSpacingMeters(300, 55);
-  scene.contactShadows.enabled = true;
+  if (!renderer) return;
+  renderer.setQualityPreset(tier === "ultra" ? "quality" : "balanced");
   renderer.invalidateTemporalHistory();
   resetFrameSamples();
-  ui.panel.invalidate();
+  panel?.invalidate();
 }
 
 function syncBistroStreetLightsWithWeather(): void {
-  const mode = (ui.value("street-light-mode") || "auto") as BistroStreetLightMode;
+  const mode = bistroStreetLightMode;
   if (mode === "off") {
     clearBistroLocalLights();
     return;
@@ -2210,8 +1635,6 @@ function applyBistroViewpoint(viewId: BistroViewpointId): void {
   };
   const p = poses[viewId];
   camera.fovDegrees = p.fov;
-  ui.set("fov", String(p.fov));
-  ui.text("fov-value", `${p.fov} deg`);
   camera.position.set(p.pos[0], p.pos[1], p.pos[2]);
   camera.lookAt({ x: p.target[0], y: p.target[1], z: p.target[2] });
   camera.update();
@@ -2225,22 +1648,19 @@ function applyBistroViewpoint(viewId: BistroViewpointId): void {
 function applyBistroLightingMood(mood: BistroLightingMood): void {
   clearPendingThunder();
   activeLightingMood = mood;
-  ui.set("bistro-lighting", mood);
   const streetMode: BistroStreetLightMode =
     mood === "day" || mood === "rain-day" || mood === "snow-day" ? "off" : "auto";
-  ui.set("street-light-mode", streetMode);
+  bistroStreetLightMode = streetMode;
   const setStreet = (scale: number) => {
     if (streetMode === "off" || scale <= 0) clearBistroLocalLights();
     else populateBistroLocalLights(scale);
   };
   const setSssr = (enabled: boolean, maxRoughness = 0.40, roughnessFadeEnd = 0.33) => {
-    ui.set("ssr", enabled);
     renderer?.setScreenSpaceReflectionsSettings({
       enabled,
       maxRoughness,
       roughnessFadeEnd
     });
-    sssrControls.refresh();
   };
   const setDefaultExposureIfNotOverridden = (keyValue: number, speedUp: number, speedDown: number) => {
     if (!renderer) return;
@@ -2280,31 +1700,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
   };
 
   if (renderer) {
-    const giEnabled = query.get("gi") !== "0" && moodUsesGi(mood);
-    const giProfile =
-      query.get("gi") === "quality"
-        ? "quality"
-        : activeQualityTier === "ultra"
-          ? "quality"
-          : "performance";
     renderer.setPhysicalClearSkyProbeSpacingMeters(300, 55);
-    renderer.packed_visibility_sse_threshold = activeQualityTier === "ultra" ? 1.5 : 2.0;
-    ui.set("sse", activeQualityTier === "ultra" ? "1.5" : "2");
-    renderer.setAmbientOcclusionSettings({
-      enabled: true,
-      mode: "fast",
-      radiusMeters: 1.25,
-      metersPerWorldUnit: 0.91,
-      strength: 1.0,
-      finalValuePower: 1.5
-    });
-    renderer.setGlobalIlluminationSettings({
-      enabled: giEnabled,
-      profile: giProfile,
-      contactOcclusion: 0.5
-    });
-    ui.set("gi", giEnabled);
-    ui.set("gi-profile", giProfile);
   }
   applyBistroEmissiveProfile(mood);
 
@@ -2371,7 +1767,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2456,7 +1851,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2550,7 +1944,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2643,7 +2036,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2734,7 +2126,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2825,7 +2216,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       },
       lensFlare: { enabled: false },
       filmFinish: {
-        rcasSharpness: 0.55,
         vignetteIntensity: 0.0,
         chromaticAberration: 0.0,
         filmGrainIntensity: 0.0,
@@ -2846,49 +2236,8 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
   scene.contactShadows.enabled = true;
   renderer?.invalidateTemporalHistory();
   resetFrameSamples();
-  ui.panel.invalidate();
+  panel?.invalidate();
 }
-
-ui.set("bistro-lighting", initialLightingMood);
-ui.set("bistro-quality", initialQualityTier);
-ui.set("street-light-mode", initialLightingMood === "day" || initialLightingMood === "rain-day" || initialLightingMood === "snow-day" ? "off" : "auto");
-ui.set("street-light-intensity", 1.0);
-ui.set("ssr", moodUsesSssr(initialLightingMood));
-
-ui.onChange("bistro-lighting", () => {
-  applyBistroLightingMood(ui.value("bistro-lighting") as BistroLightingMood);
-});
-ui.onChange("bistro-quality", () => {
-  applyBistroQualityTier(ui.value("bistro-quality") as BistroQualityTier);
-});
-ui.onChange("street-light-mode", () => {
-  const mode = ui.value("street-light-mode") as BistroStreetLightMode;
-  if (mode === "on") {
-    populateBistroLocalLights(0.75);
-  } else if (mode === "off") {
-    clearBistroLocalLights();
-  } else if (scene.weather.snapshot().enabled) {
-    syncBistroStreetLightsWithWeather();
-  } else {
-    populateBistroLocalLights(0.32);
-  }
-  renderer?.invalidateTemporalHistory();
-  resetFrameSamples();
-});
-ui.onChange("street-light-intensity", () => {
-  const scale = Number(ui.value("street-light-intensity"));
-  bistroStreetLightUserScale = Number.isFinite(scale) ? Math.max(0, scale) : 1.0;
-  const mode = (ui.value("street-light-mode") || "auto") as BistroStreetLightMode;
-  if (mode === "off") {
-    clearBistroLocalLights();
-  } else if (bistroStreetLightBaseScale > 0) {
-    populateBistroLocalLights(bistroStreetLightBaseScale);
-  } else if (mode === "on") {
-    populateBistroLocalLights(0.75);
-  }
-  renderer?.invalidateTemporalHistory();
-  resetFrameSamples();
-});
 
 const initialPpPreset = query.get("ppPreset") as
   | "default"
@@ -3123,12 +2472,8 @@ window.addEventListener("pagehide", () => {
 });
 void start().catch(fail);
 
-window.addEventListener("pagehide", () => ui.dispose(), { once: true });
-
-ui.panel.onRefresh(refreshDetails, { folder: ui.section("Diagnostics"), intervalMs: 2000 });
-
 function refresh(): void {
-  if (!renderer || !ui.panel.active) return;
+  if (!renderer || !panel?.active) return;
   const progress = renderer.sceneRefinementEvidence(scene);
   if (progress)
     setPhase(
@@ -3138,6 +2483,4 @@ function refresh(): void {
           ? "当前视角受容量限制"
           : "场景精化中"
     );
-  const timing = percentile(cpu[profiled ? "profiled" : "normal"]);
-  ui.text("quick-cpu", timing ? timing.p50.toFixed(2) + " ms" : "--");
 }

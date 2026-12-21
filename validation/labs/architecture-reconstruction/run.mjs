@@ -132,7 +132,7 @@ try {
     origin = lab.origin;
     chrome = { page: lab.page, browser: lab.browser, chromeVersion: lab.chromeVersion, transport: "host", close: () => lab.close() };
   } else {
-    server = await createServer({ configFile: resolve(root, `examples/integrated/${spec.folder}/vite.config.ts`),
+    server = await createServer({ configFile: resolve(root, "examples/vite.config.ts"),
       plugins: vtPools ? [{ name: "validation-bistro-vt-pools", enforce: "pre", transform(code, id) {
         if (id.split("?")[0] !== resolve(root, `examples/integrated/${spec.folder}/main.ts`).replaceAll("\\", "/")) return;
         const entry = "renderer = new Renderer({";

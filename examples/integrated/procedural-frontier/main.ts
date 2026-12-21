@@ -47,7 +47,7 @@ import {
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
@@ -369,7 +369,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.14
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.16,
         dithering: true
       }
@@ -460,7 +459,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.18,
         dithering: true
       }
@@ -550,7 +548,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.22,
         dithering: true
       }
@@ -639,7 +636,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.20,
         dithering: true
       }
@@ -730,7 +726,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.26,
         dithering: true
       }
@@ -814,7 +809,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.12
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.26,
         dithering: true
       }
@@ -900,7 +894,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
         detailStrength: 1.10
       },
       filmFinish: {
-        rcasSharpness: 0.10,
         vignetteIntensity: 0.20,
         dithering: true
       }
@@ -1254,36 +1247,7 @@ function setNavMode(mode: NavMode): void {
 function applyQualityTier(tier: FrontierQualityTier): void {
   activeQualityTier = tier;
   if (!renderer) return;
-  const isUltra = tier === "ultra";
-  const meta = FRONTIER_WEATHERS[selectedWeather];
-  const scale = isUltra ? 1.0 : 0.90;
-  renderer.fsr3_enabled = true;
-  renderer.temporal_jitter_enabled = true;
-  renderer.setResolutionScale(scale);
-  renderer.packed_visibility_sse_threshold = isUltra ? 1.5 : 2.1;
-  renderer.packed_visibility_motion_sse_scale = 1.15;
-  renderer.setVsmSettings({
-    filterMode: isUltra ? "soft-pcss" : "stable-pcf",
-    localShadowFilterMode: isUltra ? "soft-pcss" : "stable-pcf",
-    shadowLodErrorTexels: isUltra ? 2.0 : 3.0,
-    dirtyPageBudget: isUltra ? 112 : 96,
-    wpoDisableDistance: 48,
-    separateStaticDynamicCache: true,
-    alphaTestedShadowMaxDistance: isUltra ? 150 : 130
-  });
-  const sssrOn = isUltra ? true : meta.sssrEnabled;
-  renderer.setScreenSpaceReflectionsSettings({
-    enabled: sssrOn,
-    reflectionResolution: isUltra ? "full-rate" : "low-rate",
-    strength: meta.sssrStrength,
-    maxRoughness: meta.sssrMaxRoughness,
-    roughnessFadeEnd: meta.sssrRoughnessFadeEnd
-  });
-  renderer.setGlobalIlluminationSettings({
-    enabled: query.get("gi") !== "0",
-    profile: isUltra ? "quality" : "performance",
-    contactOcclusion: 0.5
-  });
+  renderer.setQualityPreset(tier === "ultra" ? "quality" : "balanced");
   renderer.invalidateTemporalHistory();
   panel.invalidate();
 }
@@ -2432,21 +2396,11 @@ function setupPanel(): void {
 }
 
 async function boot(): Promise<void> {
-  const initialAo = query.get("ao") !== "0";
-  const initialSssr = query.get("sssr") === "1";
-  const initialGi = query.get("gi") !== "0";
-  const initialFsr3 = query.get("fsr3") !== "0";
-  const initialSse = Number(query.get("sse") ?? "2.2") || 2.2;
-
-  const rawScale = Number(query.get("renderScale") ?? query.get("scale") ?? "0.67");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.67;
-
   renderer = new Renderer(
     resolveExampleRendererConfig(
       {
         preset: "standard",
         exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
-        renderScale: initialRenderScale,
         imageTextureKernels: await exampleImageKernels(),
         geometryResidency: {
           maxResidentBytes: 384 * 1024 * 1024,
@@ -2458,12 +2412,6 @@ async function boot(): Promise<void> {
             configuredBankBytes: 96 * 1024 * 1024
           }
         },
-        ambientOcclusion: { enabled: initialAo },
-        screenSpaceReflections: { enabled: initialSssr },
-        globalIllumination: globalIlluminationSettings({
-          enabled: initialGi,
-          profile: "performance"
-        }),
         requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
       },
       query
@@ -2509,22 +2457,11 @@ async function boot(): Promise<void> {
 
   // Initial baseline GT7 Filmic grading (subsequently refined per-mood in setWeather)
   scene.postProcess.set(FRONTIER_WEATHERS.fairCumulus.postProcess);
-  renderer.fsr3_enabled = initialFsr3;
-  renderer.temporal_jitter_enabled = initialFsr3;
-  renderer.bloom_enabled = scene.postProcess.bloom.enabled;
-  renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   renderer.setPhysicalClearSkyProbeSpacingMeters(300, 55);
-  renderer.setVsmSettings({
-    dirtyPageBudget: 96,
-    shadowLodErrorTexels: 3.0,
-    clipSelectionBias: 1.5,
-    wpoDisableDistance: 48,
-    separateStaticDynamicCache: true,
-    alphaTestedShadowMaxDistance: 130,
-    alphaTestedLodErrorScale: 3.2
-  });
-  renderer.packed_visibility_sse_threshold = initialSse;
-  renderer.packed_visibility_motion_sse_scale = 1.15;
+  if (query.has("sse")) {
+    const sse = Number(query.get("sse"));
+    if (Number.isFinite(sse) && sse > 0) renderer.packed_visibility_sse_threshold = sse;
+  }
 
   // Optional PBR debug visualization override via `?debug=base-color|shading-normal|roughness`
   const debugMode = query.get("debug");

@@ -30,15 +30,14 @@ import {
 import type { ScreenSpaceReflectionResolution } from "../../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
-import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
-import { DEMO_AUTO_EXPOSURE } from "../../shared/auto-exposure.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { demoDiagnosticExperiment, mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
-import { mountPostProcessControls } from "../../shared/post-process-controls.ts";
 import { createEpoxyFloorMaps, type EpoxyFloorMaps } from "./epoxy-floor-maps.ts";
 
 type ViewpointId =
@@ -678,60 +677,15 @@ function setupPanel(): void {
     }
   });
 
-  const cameraFolder = panel.group("相机", "第一人称漫游与视角", true);
-  panel.bind(cameraFolder, {
-    label: "视野角 FOV (°)",
-    read: () => camera.fovDegrees,
+  panel.bind(directorFolder, {
+    label: "主高棚灯 Local VSM 软阴影（4 路）",
+    read: () => localShadowsEnabled,
     write: (v) => {
-      camera.fovDegrees = v;
-      camera.update();
-      renderer?.invalidateTemporalHistory();
-    },
-    options: { min: 20, max: 100, step: 1 }
-  });
-  panel.bind(cameraFolder, {
-    label: "移动速度 (m/s)",
-    read: () => controls.movementSpeed,
-    write: (v) => {
-      controls.movementSpeed = v;
-    },
-    options: { min: 0.5, max: 35, step: 0.5 }
-  });
-  panel.bind(cameraFolder, {
-    label: "视角灵敏度",
-    read: () => controls.lookSpeed,
-    write: (v) => {
-      controls.lookSpeed = v;
-    },
-    options: { min: 0.04, max: 0.6, step: 0.02 }
-  });
-  panel.bind(cameraFolder, {
-    label: "移动/转向阻尼",
-    read: () => controls.dampingFactor,
-    write: (v) => {
-      controls.dampingFactor = v;
-    },
-    options: { min: 0.05, max: 1.0, step: 0.05 }
-  });
-  panel.bind(cameraFolder, {
-    label: "滚轮调节移速",
-    read: () => controls.enableSpeedWheel,
-    write: (v) => {
-      controls.enableSpeedWheel = v;
+      localShadowsEnabled = v;
+      renderer?.setVsmSettings({ localShadowsEnabled: v });
+      syncWarehouseLightsAndEmissive();
     }
   });
-  panel.bind(cameraFolder, {
-    label: "反转垂直视角 (Y)",
-    read: () => controls.invertY,
-    write: (v) => {
-      controls.invertY = v;
-    }
-  });
-  panel.action(cameraFolder, "复位当前机位", () => setViewpoint(selectedViewpoint));
-  panel.note(
-    cameraFolder,
-    "左/右键拖拽环顾视角 · WASD / 方向键移动 · E / Space 上升 · Q / C 下降 · Shift 加速 · Ctrl 慢行 · 滚轮调速"
-  );
   panel.bind(directorFolder, {
     label: "高棚灯亮度倍率",
     read: () => highbayIntensityScale,
@@ -796,147 +750,29 @@ function setupPanel(): void {
     options: { min: 0.35, max: 1.0, step: 0.02 }
   });
 
-  const rtFolder = panel.group("光照", "光追级效果 · GI · 局部 VSM · BendSSS · SSSR · AO", true);
-  const currentGiSettings = () =>
-    globalIlluminationSettings(
-      giEnabled
-        ? {
-            enabled: true,
-            profile: giProfile,
-            contactOcclusion: giContactOcclusion,
-            shortRangeAoRadiusMeters: giShortRangeAoRadius
-          }
-        : { enabled: false }
-    );
-  panel.bind(rtFolder, {
-    label: "Scheme S 实时 GI",
-    read: () => giEnabled,
-    write: (v) => {
-      giEnabled = v;
-      renderer?.setGlobalIlluminationSettings(currentGiSettings());
-    }
-  });
-  panel.bind(rtFolder, {
-    label: "GI 质量档",
-    read: () => giProfile,
-    write: (v) => {
-      giProfile = v as "performance" | "quality";
-      if (giEnabled) {
-        renderer?.setGlobalIlluminationSettings(currentGiSettings());
-      }
+  mountLibraryPanel({
+    id: "simready-warehouse",
+    panel,
+    renderer: () => renderer,
+    scene: () => scene,
+    camera,
+    controls: () => controls,
+    canvas,
+    modules: ["vsm", "ao", "sssr", "gi"],
+    physicalSky: true,
+    postProcess: true,
+    nativeBaseline: false,
+    cameraPresets: {
+      label: "精选机位 (1–6)",
+      choices: VIEWPOINTS.map((vp) => ({ value: vp.id, label: vp.label })),
+      read: () => selectedViewpoint,
+      write: (v) => setViewpoint(v as ViewpointId)
     },
-    options: { options: { "高性能 (Performance)": "performance", "高画质 (Quality)": "quality" } }
+    resetCamera: () => setViewpoint(selectedViewpoint),
+    release: close,
+    report
   });
-  panel.bind(rtFolder, {
-    label: "GI 短距接触遮蔽权重",
-    read: () => giContactOcclusion,
-    write: (v) => {
-      giContactOcclusion = v;
-      if (giEnabled) {
-        renderer?.setGlobalIlluminationSettings(currentGiSettings());
-      }
-    },
-    options: { min: 0, max: 1, step: 0.05 }
-  });
-  panel.bind(rtFolder, {
-    label: "短程 AO 半径上限 (m，0=关)",
-    read: () => giShortRangeAoRadius,
-    write: (v) => {
-      giShortRangeAoRadius = v;
-      if (giEnabled) {
-        renderer?.setGlobalIlluminationSettings(currentGiSettings());
-      }
-    },
-    options: { min: 0, max: 1.5, step: 0.05 }
-  });
-  panel.bind(rtFolder, {
-    label: "主高棚灯 Local VSM 软阴影（4 路）",
-    read: () => localShadowsEnabled,
-    write: (v) => {
-      localShadowsEnabled = v;
-      renderer?.setVsmSettings({ localShadowsEnabled: v });
-      syncWarehouseLightsAndEmissive();
-    }
-  });
-  panel.bind(rtFolder, {
-    label: "BendSSS 多光源接触阴影",
-    read: () => contactShadowsEnabled,
-    write: (v) => {
-      contactShadowsEnabled = v;
-      syncContactShadows();
-    }
-  });
-  panel.bind(rtFolder, {
-    label: "SSSR 镜面/金属屏幕空间反射",
-    read: () => renderer?.screenSpaceReflectionsSettings.enabled ?? true,
-    write: (v) => {
-      renderer?.setScreenSpaceReflectionsSettings({ enabled: v });
-    }
-  });
-  panel.bind(rtFolder, {
-    label: "SSSR 分辨率档",
-    read: () => renderer?.screenSpaceReflectionsSettings.reflectionResolution ?? "low-rate",
-    write: (v) => {
-      renderer?.setScreenSpaceReflectionsSettings({
-        reflectionResolution: v as ScreenSpaceReflectionResolution
-      });
-    },
-    options: {
-      options: {
-        "高帧率 (Quarter 1/4)": "quarter-rate",
-        "高清倒影 (Low 1/2 · 推荐)": "low-rate",
-        "全分辨率 (Full 1/1)": "full-rate"
-      }
-    }
-  });
-  panel.bind(rtFolder, {
-    label: "XeGTAO 环境遮蔽",
-    read: () => renderer?.ambientOcclusionSettings.enabled ?? true,
-    write: (v) => {
-      renderer?.setAmbientOcclusionSettings({ enabled: v });
-    }
-  });
-
-  const perfFolder = panel.group("性能", "FSR3 超分 · 分辨率缩放 · 细节阈值", false);
-  panel.bind(perfFolder, {
-    label: "FSR3 / TAA 时域超分抗锯齿",
-    read: () => renderer?.fsr3_enabled ?? true,
-    write: (v) => {
-      if (!renderer) return;
-      if (!v && renderer.resolutionEvidence().renderScale < 1) {
-        renderer.setResolutionScale(1);
-      }
-      renderer.fsr3_enabled = v;
-      renderer.temporal_jitter_enabled = v;
-      renderer.invalidateTemporalHistory();
-    }
-  });
-  panel.bind(perfFolder, {
-    label: "内部渲染缩放 (FSR3 重建原分辨率)",
-    read: () => String(renderer?.resolutionEvidence().renderScale ?? 0.67),
-    write: (v) => {
-      const s = Number(v);
-      if (renderer && Number.isFinite(s) && s > 0 && s <= 1) renderer.setResolutionScale(s);
-    },
-    options: {
-      options: {
-        "原生 AA (1.00×)": "1",
-        "质量超分 (0.75×)": "0.75",
-        "平衡超分 (0.67× · 推荐)": "0.67",
-        "性能超分 (0.58×)": "0.58"
-      }
-    }
-  });
-  panel.bind(perfFolder, {
-    label: "Virtual Geometry SSE 误差 (px)",
-    read: () => renderer?.packed_visibility_sse_threshold ?? 1.75,
-    write: (v) => {
-      if (renderer) renderer.packed_visibility_sse_threshold = v;
-    },
-    options: { min: 1.0, max: 6.0, step: 0.25 }
-  });
-
-  mountPostProcessControls({ panel, renderer: () => renderer, scene: () => scene });
+  panel.setEnabled(true);
 
   const diagFolder = panel.group("诊断", "帧率与流式资源账本", false);
   statusPre = document.createElement("pre");
@@ -1027,18 +863,8 @@ async function close(): Promise<void> {
 }
 
 async function start(): Promise<void> {
-  setupPanel();
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("浏览器不支持 WebGPU，请使用新版 Chrome / Edge");
-
-  const rawScale = Number(query.get("scale") ?? "0.67");
-  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.67;
-  const initialFsr3 = query.get("fsr3") !== "0";
-  const initialAo = query.get("ao") !== "0";
-  const initialSssr = query.get("sssr") !== "0";
-  const sssrResParam = query.get("sssrRes");
-  const initialSssrRes: ScreenSpaceReflectionResolution =
-    sssrResParam === "quarter-rate" || sssrResParam === "full-rate" ? sssrResParam : "low-rate";
 
   const initialCamera = (query.get("camera") as ViewpointId | null) ?? "interior-hero";
   camera.aspect = Math.max(1, Math.round(window.innerWidth)) / Math.max(1, Math.round(window.innerHeight));
@@ -1078,31 +904,11 @@ async function start(): Promise<void> {
   const bankBytes = maxStorageBinding >= 96 * 1024 * 1024 ? 96 * 1024 * 1024 : 64 * 1024 * 1024;
   const geometryCapacityBytes = bankBytes * 4;
 
-  // Indoor studio warehouse exposure: high headroom so bright skylights & ceiling LEDs bloom
-  // naturally without clamping the interior down, keeping walls, floor & cardboard bright like Cycles.
-  const warehouseExposure = {
-    ...DEMO_AUTO_EXPOSURE.settings,
-    lowPercentile: 0.20,
-    highPercentile: 0.86,
-    highlightPercentile: 0.995,
-    highlightHeadroom: 2.5,
-    meteringCenterWeight: 0.35,
-    keyValue: Number(query.get("exposureKey") ?? "0.18"),
-    minAdaptedLogLuminance: -4.2,
-    maxAdaptedLogLuminance: 3.0,
-    compensationCurve: [[-9.5, 0], [-5, 0]] as const,
-    speedUp: 2.0,
-    speedDown: 1.4
-  };
-
   renderer = new Renderer(
     resolveExampleRendererConfig(
       {
         preset: "standard",
         diagnosticExperiment: demoDiagnosticExperiment(query),
-        autoExposure: query.get("exposure") !== "fixed",
-        exposure: warehouseExposure,
-        renderScale: initialRenderScale,
         imageTextureKernels: await exampleImageKernels(),
         geometryResidency: {
           maxResidentBytes: geometryCapacityBytes,
@@ -1112,30 +918,10 @@ async function start(): Promise<void> {
           cpuMetadataBytes: 64 * 1024 * 1024,
           metadataBytes: 64 * 1024 * 1024,
           residency: {
-            // Desktop single-bank unified geometry pool when maxStorageBufferBindingSize >= capacityBytes
-            // (falls back to 4 banks automatically on 128 MiB portable devices).
             configuredCapacityBytes: geometryCapacityBytes,
             queryCpuBytes: 192 * 1024 * 1024
           }
         },
-        ambientOcclusion: {
-          enabled: initialAo,
-          mode: (query.get("aoMode") as "performance" | "fast" | "directional" | "reference" | null) ?? "fast"
-        },
-        screenSpaceReflections: {
-          enabled: initialSssr,
-          reflectionResolution: initialSssrRes
-        },
-        globalIllumination: globalIlluminationSettings(
-          giEnabled
-            ? {
-                enabled: true,
-                profile: giProfile,
-                contactOcclusion: giContactOcclusion,
-                shortRangeAoRadiusMeters: giShortRangeAoRadius
-              }
-            : { enabled: false }
-        ),
         requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
       },
       query
@@ -1153,25 +939,20 @@ async function start(): Promise<void> {
   });
 
   updateViewportSize();
-  renderer.fsr3_enabled = initialFsr3;
-  renderer.temporal_jitter_enabled = initialFsr3;
-  renderer.setVsmSettings({
-    dirtyPageBudget: 24,
-    shadowLodErrorTexels: 2.5,
-    clipSelectionBias: 1.35,
-    separateStaticDynamicCache: true,
-    localShadowsEnabled,
-    localShadowFilterMode: "soft-pcss",
-    localShadowNormalBias: 1.25
-  });
-  renderer.packed_visibility_sse_threshold = Number(query.get("sse") ?? "2.0");
-  renderer.packed_visibility_motion_sse_scale = 1.0;
+  if (query.has("localShadows")) {
+    renderer.setVsmSettings({ localShadowsEnabled });
+  }
+  if (query.has("sse")) {
+    const sse = Number(query.get("sse"));
+    if (Number.isFinite(sse) && sse > 0) renderer.packed_visibility_sse_threshold = sse;
+  }
 
   disposeDevTools = await mountDemoDevTools(renderer);
   if (closed) {
     closePreloadedRelease();
     return;
   }
+  setupPanel();
 
   initWarehouseLights();
   syncContactShadows();

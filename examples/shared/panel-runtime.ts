@@ -11,7 +11,6 @@ import type {
 import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugView.ts";
 import { enrichAgentBridgeIfActive } from "../../engine/src/devtools.ts";
 import type { ExampleDebugPanel, PanelOptionEntry } from "./debug-panel.ts";
-import type { ExampleControls } from "./example-controls.ts";
 import { ALL_EFFECT_MODULES, mountEffectModules, type EffectModule } from "./panel-modules.ts";
 import {
   mountPostProcessControls,
@@ -31,7 +30,6 @@ import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../../engine/src/render/environme
 export type LibraryPanelOptions = {
   id: string;
   panel: ExampleDebugPanel;
-  ui?: ExampleControls;
   renderer: () => Renderer | undefined;
   scene: () => Scene | undefined;
   camera: PerspectiveCamera;
@@ -139,7 +137,7 @@ export function framingFromBounds(bounds: ArrayLike<number> | undefined) {
 
 /** Mounted after the scene's startup preset. Reads never initialize effects. */
 export function mountLibraryPanel(options: LibraryPanelOptions): void {
-  const { panel, ui, renderer, camera, canvas } = options;
+  const { panel, renderer, camera, canvas } = options;
   if (panel.disposed) return;
   const initialRenderer = renderer();
   if (!initialRenderer) throw new Error("共享面板必须在 Renderer 就绪后挂载");
@@ -151,7 +149,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   const mountedModules: readonly EffectModule[] = options.nativeBaseline
     ? options.modules
     : ALL_EFFECT_MODULES;
-  mountEffectModules(panel, renderer, mountedModules, ui, {
+  mountEffectModules(panel, renderer, mountedModules, {
     hideModuleReset: singlePreset,
     scene: options.nativeBaseline ? undefined : options.scene
   });
@@ -237,14 +235,6 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     () => !frameControl.paused
   );
 
-  for (const key of ["fsr3", "temporal", "render-scale", "jitter", "bloom", "tone-mapping"])
-    ui?.place(key, output);
-  for (const key of ["exposure", "fixed-exposure", "display-exposure"]) ui?.place(key, exposure);
-  const edit = (key: string, value: string | number | boolean, apply: () => void) => {
-    if (ui?.has(key)) ui.edit(key, value);
-    apply();
-  };
-
   // ── 后处理 → 输出与重建 ──
   const postDir = panel.directory("后处理");
   const syncOutputBadge = () => {
@@ -277,8 +267,6 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         if (!r) return;
         const q = value as "quality" | "balanced" | "performance";
         r.setQualityPreset(q);
-        const scale = r.internal_resolution_scale;
-        if (ui?.has("render-scale")) ui.set("render-scale", scale);
         syncOutputBadge();
         panel.invalidate();
       },
@@ -296,10 +284,8 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     label: "Native TSR v2 时域重建",
     read: () => renderer()?.fsr3_enabled ?? false,
     write: (value) => {
-      if (!value) edit("render-scale", 1, () => renderer()?.setResolutionScale(1));
-      edit(ui?.has("fsr3") ? "fsr3" : "temporal", value, () => {
-        renderer()!.fsr3_enabled = value;
-      });
+      if (!value) renderer()?.setResolutionScale(1);
+      renderer()!.fsr3_enabled = value;
       syncOutputBadge();
     },
     disabled: () => options.nativeBaseline ?? false
@@ -308,7 +294,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     label: "内部渲染比例",
     read: () => renderer()?.internal_resolution_scale ?? 1,
     write: (value) => {
-      edit("render-scale", value, () => renderer()?.setResolutionScale(value));
+      renderer()?.setResolutionScale(value);
       syncOutputBadge();
     },
     disabled: () => options.nativeBaseline || !renderer()?.fsr3_enabled,
@@ -317,34 +303,30 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   panel.bind(output, {
     label: "相机抖动（诊断）",
     read: () => renderer()?.temporal_jitter_enabled ?? false,
-    write: (value) =>
-      edit("jitter", value, () => {
-        renderer()!.temporal_jitter_enabled = value;
-      }),
+    write: (value) => {
+      renderer()!.temporal_jitter_enabled = value;
+    },
     disabled: () => options.nativeBaseline || !renderer()?.fsr3_enabled
   });
   if (!hasFullPostProcess) {
     panel.bind(output, {
       label: "Bloom",
       read: () => renderer()?.bloom_enabled ?? false,
-      write: (value) =>
-        edit("bloom", value, () => {
-          renderer()!.bloom_enabled = value;
-        }),
+      write: (value) => {
+        renderer()!.bloom_enabled = value;
+      },
       disabled: () => options.nativeBaseline ?? false
     });
   }
 
-  let tone = options.toneMapping ?? (ui?.value("tone-mapping") || "engine");
+  let tone = options.toneMapping ?? "engine";
   const startupTone = tone;
   if (!hasFullPostProcess) {
     panel.bind(output, {
       label: "色调映射",
       read: () => tone,
       write: (value) => {
-        edit("tone-mapping", value, () =>
-          renderer()?.setToneMapping(value as "engine" | "neutral" | "aces" | "reinhard")
-        );
+        renderer()?.setToneMapping(value as "engine" | "neutral" | "aces" | "reinhard");
         tone = value;
       },
       options: {
@@ -375,19 +357,6 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     exposureSettings: { ...initialRenderer.exposureSettings }
   };
 
-  // Existing scene actions use these ports too.
-  for (const key of ["exposure", "fixed-exposure"])
-    if (ui?.has(key))
-      ui.connect(key, {
-        read: () => renderer()?.fixedExposure ?? outputPreset.exposure,
-        write: (value) => {
-          const r = renderer();
-          if (!r) return;
-          if (r.autoExposureEnabled) r.setAutoExposure(false, Number(value));
-          else r.setFixedExposure(Number(value));
-        }
-      });
-
   // ── 后处理 → 曝光与测光（支持零重载运行时热切换自动 / 固定曝光） ──
   const isAutoExposureNow = () => renderer()?.autoExposureEnabled ?? true;
   const syncExposureBadge = () => {
@@ -416,12 +385,10 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     label: "固定曝光倍率",
     read: () => renderer()?.fixedExposure ?? 1,
     write: (value) => {
-      edit(ui?.has("exposure") ? "exposure" : "fixed-exposure", value, () => {
-        const r = renderer();
-        if (!r) return;
-        if (r.autoExposureEnabled) r.setAutoExposure(false, value);
-        else r.setFixedExposure(value);
-      });
+      const r = renderer();
+      if (!r) return;
+      if (r.autoExposureEnabled) r.setAutoExposure(false, value);
+      else r.setFixedExposure(value);
       syncExposureBadge();
     },
     disabled: () => isAutoExposureNow(),
@@ -540,14 +507,14 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     aeDisabled
   );
 
-  let presentationEv = ui?.has("display-exposure") ? ui.number("display-exposure") : 0;
+  let presentationEv = 0;
   const startupEv = presentationEv;
   if (!hasFullPostProcess) {
     panel.bind(exposure, {
       label: "显示曝光补偿（EV）",
-      read: () => (ui?.has("display-exposure") ? ui.number("display-exposure") : presentationEv),
+      read: () => presentationEv,
       write: (value) => {
-        edit("display-exposure", value, () => renderer()?.setPresentationExposure(2 ** value));
+        renderer()?.setPresentationExposure(2 ** value);
         presentationEv = value;
       },
       options: { min: -8, max: 8, step: 0.25 }
@@ -569,32 +536,22 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   });
 
   panel.action(output, "恢复本示例输出预设", () => {
-    edit(ui?.has("fsr3") ? "fsr3" : "temporal", outputPreset.fsr, () => {
-      renderer()!.fsr3_enabled = outputPreset.fsr;
-    });
-    edit("render-scale", outputPreset.scale, () => renderer()?.setResolutionScale(outputPreset.scale));
-    edit("jitter", outputPreset.jitter, () => {
-      renderer()!.temporal_jitter_enabled = outputPreset.jitter;
-    });
+    renderer()!.fsr3_enabled = outputPreset.fsr;
+    renderer()?.setResolutionScale(outputPreset.scale);
+    renderer()!.temporal_jitter_enabled = outputPreset.jitter;
     if (!hasFullPostProcess) {
-      edit("bloom", outputPreset.bloom, () => {
-        renderer()!.bloom_enabled = outputPreset.bloom;
-      });
+      renderer()!.bloom_enabled = outputPreset.bloom;
     }
     renderer()?.setAutoExposure(outputPreset.autoExposure, outputPreset.exposure);
     if (outputPreset.autoExposure) {
       renderer()?.setExposureSettings(outputPreset.exposureSettings);
       renderer()?.resetExposure();
-    } else if (ui?.has("exposure") || ui?.has("fixed-exposure")) {
-      ui.set(ui.has("exposure") ? "exposure" : "fixed-exposure", outputPreset.exposure);
     }
     syncExposureBadge();
     if (!hasFullPostProcess) {
-      edit("display-exposure", startupEv, () => renderer()?.setPresentationExposure(2 ** startupEv));
+      renderer()?.setPresentationExposure(2 ** startupEv);
       presentationEv = startupEv;
-      edit("tone-mapping", startupTone, () =>
-        renderer()?.setToneMapping(startupTone as "engine" | "neutral" | "aces" | "reinhard")
-      );
+      renderer()?.setToneMapping(startupTone as "engine" | "neutral" | "aces" | "reinhard");
       tone = startupTone;
     }
     syncOutputBadge();
@@ -651,12 +608,11 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   panel.bind(navigation, {
     label: "视野角（°）",
     read: () => camera.fovDegrees,
-    write: (value) =>
-      edit("fov", value, () => {
-        camera.fovDegrees = value;
-        camera.update();
-        renderer()?.invalidateTemporalHistory();
-      }),
+    write: (value) => {
+      camera.fovDegrees = value;
+      camera.update();
+      renderer()?.invalidateTemporalHistory();
+    },
     options: { min: 15, max: 110, step: 1 }
   });
   const controls = options.controls();
@@ -698,19 +654,17 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   panel.bind(geometry, {
     label: "LOD SSE 阈值（px）",
     read: () => renderer()?.packed_visibility_sse_threshold ?? 4,
-    write: (value) =>
-      edit("sse", value, () => {
-        renderer()!.packed_visibility_sse_threshold = value;
-      }),
+    write: (value) => {
+      renderer()!.packed_visibility_sse_threshold = value;
+    },
     options: { min: 0.1, max: 64, step: 0.1 }
   });
   panel.bind(geometry, {
     label: "HZB 上帧遮挡剔除",
     read: () => renderer()?.packed_visibility_hzb_enabled ?? false,
-    write: (value) =>
-      edit("hzb", value, () => {
-        renderer()!.packed_visibility_hzb_enabled = value;
-      }),
+    write: (value) => {
+      renderer()!.packed_visibility_hzb_enabled = value;
+    },
     disabled: () => nativeGeometry
   });
   panel.bind(geometry, {
@@ -825,7 +779,6 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         ? options.scene()?.postProcess.colorGrading.exposureOffsetEv
         : presentationEv,
       weatherOverrides: weatherCtrl?.snapshotOverrides(),
-      uiControls: ui?.snapshot(),
       panelSnapshot: panel.snapshotSettings()
     });
     return { filename: formatPresetFilename(options.id, now), payload };
@@ -922,7 +875,6 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
           ? "环境"
           : "场景");
   panel.directory(focus).expanded = true;
-  if (focus === "场景") panel.open(panel.group("场景", "示例操作"));
   if (options.modules.length && focus === "光照") {
     panel.open(
       panel.group(
@@ -945,7 +897,7 @@ function mountDiagnostics(
   options: LibraryPanelOptions,
   folder: ReturnType<ExampleDebugPanel["folder"]>
 ) {
-  const { panel, renderer, ui } = options;
+  const { panel, renderer } = options;
   const includeVt = options.id.startsWith("virtual-texture");
   const eligible = RENDER_DEBUG_VIEW_OPTIONS.filter(
     (view) =>
@@ -993,26 +945,23 @@ function mountDiagnostics(
   };
 
   const environment = () => options.scene()?.physical_environment;
-  const lightingKey = ui?.has("lighting-contribution") ? "lighting-contribution" : "lighting";
-  if (!ui?.has(lightingKey)) {
-    panel.bind(folder, {
-      label: "光照分量",
-      read: () => environment()?.lightingDiagnostic ?? "all",
-      write: (value) => {
-        resetOverlays();
-        renderer()!.render_debug_view = "none";
-        environment()?.setLightingDiagnostic(
-          value as keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS,
-          environment()!.aerialPerspectiveEnabled
-        );
-      },
-      options: {
-        options: (Object.keys(PHYSICAL_LIGHTING_DIAGNOSTICS) as (keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS)[]).map(
-          (key) => ({ value: key, label: LIGHTING_DIAGNOSTIC_LABELS[key] })
-        )
-      }
-    });
-  }
+  panel.bind(folder, {
+    label: "光照分量",
+    read: () => environment()?.lightingDiagnostic ?? "all",
+    write: (value) => {
+      resetOverlays();
+      renderer()!.render_debug_view = "none";
+      environment()?.setLightingDiagnostic(
+        value as keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS,
+        environment()!.aerialPerspectiveEnabled
+      );
+    },
+    options: {
+      options: (Object.keys(PHYSICAL_LIGHTING_DIAGNOSTICS) as (keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS)[]).map(
+        (key) => ({ value: key, label: LIGHTING_DIAGNOSTIC_LABELS[key] })
+      )
+    }
+  });
 
   const debugBinding = panel.bind(folder, {
     label: "Renderer 画面",
@@ -1034,9 +983,6 @@ function mountDiagnostics(
       if (value.startsWith("gi-") && !r.globalIlluminationSettings.enabled)
         throw new Error("该 GI 视图需要先在「光照 → GI」中启用 GI");
       resetOverlays();
-      if (ui?.has("vt-view")) ui.edit("vt-view", value);
-      const key = ui?.has("view") ? "view" : "debug-view";
-      if (ui?.has(key)) ui.edit(key, value);
       renderer()!.render_debug_view = value as RenderDebugViewName;
     },
     options: { options: viewEntries }
@@ -1074,7 +1020,6 @@ function mountDiagnostics(
       write: (value) => {
         resetOverlays();
         renderer()!.render_debug_view = "none";
-        if (ui?.has("vsm-debug-view")) ui.edit("vsm-debug-view", value);
         renderer()!.setVsmSettings({
           debugView: value as "none" | "visibility" | "clip-level" | "page-state"
         });
@@ -1123,9 +1068,6 @@ function mountDiagnostics(
 
   panel.action(folder, "恢复最终着色", () => {
     resetOverlays();
-    if (ui?.has("view")) ui.edit("view", options.id === "xegtao-living-room" ? "material" : "none");
-    if (ui?.has("debug-view")) ui.edit("debug-view", "none");
-    if (ui?.has("vt-view")) ui.edit("vt-view", "none");
     renderer()!.render_debug_view = "none";
   });
 }
@@ -1147,8 +1089,7 @@ function mountSky(options: LibraryPanelOptions) {
   };
 
   const direction = (key: "sun-azimuth" | "sun-elevation", value: number) => {
-    if (options.ui?.has(key)) options.ui.edit(key, value);
-    else if (options.sky)
+    if (options.sky)
       options.sky.direction(
         key === "sun-azimuth" ? value : azimuth(),
         key === "sun-elevation" ? value : elevation()
@@ -1161,28 +1102,25 @@ function mountSky(options: LibraryPanelOptions) {
       options.applySunDirection?.(env().sunDirectionWorld);
     }
   };
-  const disabledDirection = () => sky.dynamic || options.ui?.flag("sun-calendar") === true;
+  const disabledDirection = () => sky.dynamic;
   panel.bind(folder, {
     label: "太阳方位（°）",
-    read: () => (options.ui?.has("sun-azimuth") ? options.ui.number("sun-azimuth") : azimuth()),
+    read: () => azimuth(),
     write: (value) => direction("sun-azimuth", value),
     disabled: disabledDirection,
     options: { min: 0, max: 360, step: 1 }
   });
   panel.bind(folder, {
     label: "太阳高度（°）",
-    read: () => (options.ui?.has("sun-elevation") ? options.ui.number("sun-elevation") : elevation()),
+    read: () => elevation(),
     write: (value) => direction("sun-elevation", value),
     disabled: disabledDirection,
     options: { min: -90, max: 90, step: 1 }
   });
   panel.bind(folder, {
     label: "太阳辐照倍率",
-    read: () => (options.ui?.has("sun") ? options.ui.number("sun") : sky.sunScale),
-    write: (value) => {
-      if (options.ui?.has("sun")) options.ui.edit("sun", value);
-      else sky.setSunScale(value);
-    },
+    read: () => sky.sunScale,
+    write: (value) => sky.setSunScale(value),
     options: { min: 0, max: 5, step: 0.05 }
   });
   panel.bind(folder, {
@@ -1193,10 +1131,7 @@ function mountSky(options: LibraryPanelOptions) {
   panel.bind(folder, {
     label: "天空亮度",
     read: () => env().skyLuminanceScale,
-    write: (value) => {
-      if (options.ui?.has("sky")) options.ui.edit("sky", value);
-      else env().setSkyLuminanceScale(value);
-    },
+    write: (value) => env().setSkyLuminanceScale(value),
     options: { min: 0, max: 5, step: 0.05 }
   });
   panel.bind(folder, {
@@ -1211,10 +1146,7 @@ function mountSky(options: LibraryPanelOptions) {
   panel.bind(folder, {
     label: "空气透视",
     read: () => env().aerialPerspectiveEnabled,
-    write: (value) => {
-      if (options.ui?.has("aerial-perspective")) options.ui.edit("aerial-perspective", value);
-      else env().setLightingDiagnostic(env().lightingDiagnostic, value);
-    }
+    write: (value) => env().setLightingDiagnostic(env().lightingDiagnostic, value)
   });
   if (options.dynamicSun) {
     panel.bind(folder, {
@@ -1228,8 +1160,7 @@ function mountSky(options: LibraryPanelOptions) {
     label: "动态晴空 IBL",
     read: () => renderer()!.physical_clear_sky_ibl_updates_enabled,
     write: (value) => {
-      if (options.ui?.has("ibl-updates")) options.ui.edit("ibl-updates", value);
-      else renderer()!.physical_clear_sky_ibl_updates_enabled = value;
+      renderer()!.physical_clear_sky_ibl_updates_enabled = value;
     }
   });
   for (const [index, label] of [
@@ -1240,13 +1171,9 @@ function mountSky(options: LibraryPanelOptions) {
       label,
       read: () => renderer()!.physical_clear_sky_probe_spacing_meters[index],
       write: (value) => {
-        const key = index === 0 ? "ibl-horizontal-step" : "ibl-vertical-step";
-        if (options.ui?.has(key)) options.ui.edit(key, value);
-        else {
-          const spacing = [...renderer()!.physical_clear_sky_probe_spacing_meters];
-          spacing[index] = value;
-          renderer()!.setPhysicalClearSkyProbeSpacingMeters(spacing[0]!, spacing[1]!);
-        }
+        const spacing = [...renderer()!.physical_clear_sky_probe_spacing_meters];
+        spacing[index] = value;
+        renderer()!.setPhysicalClearSkyProbeSpacingMeters(spacing[0]!, spacing[1]!);
       },
       options: { min: index === 0 ? 100 : 5, max: index === 0 ? 2000 : 200, step: index === 0 ? 50 : 5 }
     });
@@ -1255,11 +1182,9 @@ function mountSky(options: LibraryPanelOptions) {
     direction("sun-azimuth", initial.azimuth);
     direction("sun-elevation", initial.elevation);
     env().setSun(env().sunDirectionWorld, initial.irradiance);
-    if (options.ui?.has("sky")) options.ui.edit("sky", initial.scale);
-    else env().setSkyLuminanceScale(initial.scale);
+    env().setSkyLuminanceScale(initial.scale);
     env().setSkyIblScale(initial.iblScale);
-    if (options.ui?.has("aerial-perspective")) options.ui.edit("aerial-perspective", initial.aerial);
-    else env().setLightingDiagnostic("all", initial.aerial);
+    env().setLightingDiagnostic("all", initial.aerial);
   });
   panel.onDispose(() => sky.dispose());
 }

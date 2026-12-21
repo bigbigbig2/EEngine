@@ -18,7 +18,7 @@ export async function openSession({ viewport = [1920, 1080], headed = false, por
   const { launchChrome } = await import(BROWSER);
   const t0 = Date.now();
   const server = await createServer({
-    configFile: resolve(REPO_ROOT, "examples/modules/gi-lab/vite.config.ts"),
+    configFile: resolve(REPO_ROOT, "examples/vite.config.ts"),
     clearScreen: false,
     logLevel: "warn",
     server: { host: "127.0.0.1", port, strictPort: false, hmr: false, watch: null }

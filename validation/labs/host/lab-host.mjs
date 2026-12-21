@@ -67,7 +67,7 @@ export function viteOptions(folder, profile, port, { watch = false } = {}) {
   const make = PROFILES[profile];
   if (!make) throw new Error(`unknown lab profile ${profile}`);
   return {
-    configFile: resolve(root, `examples/integrated/${folder}/vite.config.ts`),
+    configFile: resolve(root, "examples/vite.config.ts"),
     ...make(),
     clearScreen: false,
     logLevel: "warn",

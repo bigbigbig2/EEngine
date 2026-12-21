@@ -1,50 +1,37 @@
+import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
+import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
+import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
-import { resolveExampleRendererConfig } from "../../shared/example-app.ts";
 import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
-import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime.ts";
+import { framingFromBounds, mountLibraryPanel } from "../../shared/panel-runtime.ts";
 import {
   DirectionalLight,
   FirstPersonControls,
   OrbitControls,
   PerspectiveCamera,
   Renderer,
-  Scene,
-  type RenderDebugViewName
+  Scene
 } from "../../../engine/src/index.ts";
 import {
   loadAssetRelease,
-  type AssetReleaseScene,
-  type AssetReleaseAttachment
+  type AssetReleaseAttachment,
+  type AssetReleaseScene
 } from "../../../engine/src/assets.ts";
-import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { RangeIoTransport } from "../../../engine/src/assets/RangeIoTransport.ts";
-import { ExampleControls } from "../../shared/example-controls.ts";
-import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
-import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
-import { PANEL } from "./panel.ts";
+import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { zorahLoadingStatus } from "./loading-state.ts";
 
-// ?rangeCache=opfs keeps fetched shard ranges in origin-private storage
-// (bounded, content-addressed shard paths only) so a later visit reads them
-// from the local SSD profile instead of the network/dev server.
-if (new URLSearchParams(location.search).get("rangeCache") === "opfs") {
+const query = new URLSearchParams(location.search);
+if (query.get("rangeCache") === "opfs") {
   RangeIoTransport.configure({ cache: "opfs", cacheMatch: "/__zorah/shards/", cacheBytes: 8 * 1024 ** 3 });
 }
-
-// ?assets=<origin> loads the release from a separate local asset server
-// (examples/lib/fast-asset-server.mjs) instead of this dev server.
-const assetsParam = new URLSearchParams(location.search).get("assets");
+const assetsParam = query.get("assets");
 const assetBase = assetsParam && /^https?:\/\//u.test(assetsParam) ? new URL(assetsParam).origin + "/" : location.href;
 
-const loader = new ExampleLoadingScreen({
-  name: document.title,
-  mode: "cooked",
-  scene: () => scene
-});
-const ui = new ExampleControls(PANEL);
 const canvas = document.querySelector<HTMLCanvasElement>("#viewport")!;
 const camera = new PerspectiveCamera({ fovDegrees: 45, near: 0.02, far: 2000 });
 const scene = new Scene();
+const loader = new ExampleLoadingScreen({ name: document.title, mode: "cooked", scene: () => scene });
 const orbit = new OrbitControls(camera, canvas);
 const fly = new FirstPersonControls(camera, canvas);
 fly.enabled = true;
@@ -53,51 +40,59 @@ fly.movementSpeed = 8;
 fly.enableSpeedWheel = true;
 orbit.minDistance = 0.5;
 orbit.maxDistance = 200000;
+
 const abort = new AbortController();
-const MiB = 1024 ** 2,
-  GiB = 1024 ** 3;
-const outputWidth = 1920,
-  outputHeight = 1080;
+const MiB = 1024 ** 2;
+const GiB = 1024 ** 3;
+const outputWidth = 1920;
+const outputHeight = 1080;
 const budgets = Object.freeze({
   loaderCpuMetadataBytes: 8 * GiB,
   sharedCpuMetadataBytes: 8 * GiB,
   queryCpuBytes: 4 * GiB,
   gpuMetadataBytes: 512 * MiB,
-  // Four banks use a 30-bit byte offset in the shared render/query ABI.
   geometryCapacityBytes: 4 * GiB,
   residentDescriptorBytes: 256 * MiB,
   bankBytes: GiB
 });
 const views = {
-  overview: { position: [46, 6.45, 0.32], target: [38, 5.8, 0.53] },
-  detail: { position: [40, 3, 7], target: [35, 5, 0] },
-  travel: { position: [90, 48, -105], target: [18, 12, 0] }
-};
+  overview: { label: "主体概览", position: [46, 6.45, 0.32], target: [38, 5.8, 0.53] },
+  detail: { label: "近景细节", position: [40, 3, 7], target: [35, 5, 0] },
+  travel: { label: "另一侧", position: [90, 48, -105], target: [18, 12, 0] }
+} as const;
+type ViewId = keyof typeof views;
+
 let renderer: Renderer | undefined;
+let panel: ExampleDebugPanel | undefined;
 let rendererReady = false;
 let source: AssetReleaseScene | undefined;
 let attachment: AssetReleaseAttachment | undefined;
+let activeView: ViewId = "overview";
+let outputScale = 1;
 let paused = false;
 let attaching = false;
 let attachmentMs = 0;
 let pacing: ExampleFramePacing | undefined;
-let frameId = 0,
-  refreshTimer = 0;
+let frameId = 0;
+let refreshTimer = 0;
 let closed = false;
 let failure: string | null = null;
 let phase = "初始化 WebGPU";
-let readBytes = 0,
-  ranges = 0,
-  cpuMs = 0;
+let readBytes = 0;
+let ranges = 0;
+let cpuMs = 0;
 let closing: Promise<unknown> | undefined;
 let teardown: unknown = null;
 const gpuErrors: string[] = [];
+
 const size = (bytes: number) =>
   bytes >= GiB ? `${(bytes / GiB).toFixed(2)} GiB` : `${(bytes / MiB).toFixed(1)} MiB`;
+
 function setPhase(text: string): void {
   phase = text;
   document.getElementById("phase")!.textContent = text;
 }
+
 function fail(error: unknown): void {
   loader.fail(error);
   if (closed) return;
@@ -106,29 +101,33 @@ function fail(error: unknown): void {
   output.classList.add("failed");
   output.setAttribute("role", "alert");
   setPhase(`渲染已停止 · ${failure.split("\n")[0]}`);
-  ui.text("error", failure);
+  panel?.showError(failure);
   console.error(error);
 }
-function viewpoint(name: keyof typeof views): void {
+
+function viewpoint(name: ViewId): void {
+  activeView = name;
   const view = views[name];
-  camera.position.set(view.position[0]!, view.position[1]!, view.position[2]!);
-  orbit.target.set(view.target[0]!, view.target[1]!, view.target[2]!);
+  camera.position.set(view.position[0], view.position[1], view.position[2]);
+  orbit.target.set(view.target[0], view.target[1], view.target[2]);
   camera.lookAt(orbit.target);
   camera.update();
   orbit.reset();
   fly.lookAt(orbit.target);
   fly.stop();
   renderer?.invalidateTemporalHistory();
+  panel?.invalidate();
 }
 viewpoint("overview");
+
 function resize(): void {
   if (!renderer || closed) return;
-  const scale = Number(ui.value("output-scale"));
-  renderer.resize(Math.round(outputWidth * scale), Math.round(outputHeight * scale));
+  renderer.resize(Math.round(outputWidth * outputScale), Math.round(outputHeight * outputScale));
   camera.aspect = outputWidth / outputHeight;
   camera.update();
   orbit.updateViewportSize();
 }
+
 function report() {
   const sourceEvidence = source?.evidence();
   return {
@@ -149,11 +148,9 @@ function report() {
       near: camera.near,
       fovDegrees: camera.fovDegrees
     },
-    sse: renderer?.packed_visibility_sse_threshold ?? Number(ui.value("sse")),
+    sse: renderer?.packed_visibility_sse_threshold ?? 4,
     cpuFrameMs: cpuMs,
     fetchedBytes: sourceEvidence?.fetchedBytes ?? readBytes,
-    // Access events include Worker geometry reads. Release.fetchedBytes tracks
-    // locator/metadata reads only; keep both scopes explicit.
     observedAssetBytes: readBytes,
     completedRanges: ranges,
     frame: rendererReady ? renderer?.frame_count : 0,
@@ -190,11 +187,10 @@ function report() {
     teardown
   };
 }
+
 function refresh(): void {
   if (closed || !source || failure) return;
   const world = renderer?.sourcePublicationEvidence()?.worlds[0];
-  // Polled every second, also while the camera moves: use the cheap status,
-  // not the complete evidence (which scans every resident page).
   const streaming = renderer?.geometryStreamingStatus(scene);
   const refinement = renderer?.sceneRefinementEvidence(scene);
   if (refinement?.phase === "failed" || world?.error || streaming?.lastError) {
@@ -213,6 +209,7 @@ function refresh(): void {
     })
   );
 }
+
 const submitted = () => pacing?.submitted(performance.now());
 const wake = () => {
   try {
@@ -221,6 +218,152 @@ const wake = () => {
     fail(error);
   }
 };
+
+async function attachDirectory(): Promise<void> {
+  if (!source || attachment || attaching || closed) return;
+  attaching = true;
+  const at = performance.now();
+  try {
+    const owner = source;
+    attachment = await loader.task("geometry", "挂接完整场景目录与粗层", () =>
+      owner.attach(scene, abort.signal)
+    );
+  } finally {
+    attaching = false;
+    attachmentMs = performance.now() - at;
+  }
+  refresh();
+}
+
+async function detachDirectory(): Promise<void> {
+  attachment?.detach();
+  attachment = undefined;
+  await renderer?.releaseScene(scene);
+}
+
+async function close(): Promise<unknown> {
+  loader.cancel();
+  if (closing) return closing;
+  closed = true;
+  abort.abort();
+  cancelAnimationFrame(frameId);
+  clearInterval(refreshTimer);
+  pacing?.dispose();
+  orbit.dispose();
+  fly.dispose();
+  renderer?.onFrameFinished.remove(submitted);
+  renderer?.onFrameAvailable.remove(wake);
+  return (closing = (async () => {
+    attachment?.detach();
+    attachment = undefined;
+    await renderer?.releaseScene(scene);
+    await source?.close();
+    if (renderer) {
+      const device = renderer.device;
+      await device.queue.onSubmittedWorkDone();
+      const publication = renderer.sourcePublicationEvidence();
+      const geometry = geometryProductGpuBudgetEvidence(device);
+      renderer.destroy();
+      teardown = {
+        publication,
+        geometry,
+        afterDestroy: geometryProductGpuBudgetEvidence(device)
+      };
+    }
+    panel?.dispose();
+    return teardown;
+  })());
+}
+
+function buildPanel(): void {
+  panel = new ExampleDebugPanel({
+    title: "Zorah · Virtual Geometry",
+    subtitle: "16.27 亿源面 / 默认 1920×1080 · SSE 4 / 双方向光"
+  });
+  const sceneFolder = panel.group("场景", "Zorah 虚拟几何流式加载", true);
+  panel.bind(sceneFolder, {
+    label: "导航模式",
+    read: () => (orbit.enabled ? "orbit" : "fly"),
+    write: (v) => {
+      orbit.enabled = v === "orbit";
+      fly.enabled = !orbit.enabled;
+      if (fly.enabled) fly.lookAt(orbit.target);
+      else orbit.reset();
+    },
+    options: { options: { 自由漫游: "fly", 环绕观察: "orbit" } }
+  });
+  panel.bind(sceneFolder, {
+    label: "输出分辨率比例",
+    read: () => String(outputScale),
+    write: (v) => {
+      outputScale = Number(v);
+      resize();
+    },
+    options: { options: { "50%": "0.5", "75%": "0.75", "100%": "1" } }
+  });
+  panel.action(sceneFolder, "暂停 / 继续渲染", () => {
+    paused = !paused;
+    refresh();
+  });
+  panel.action(sceneFolder, "释放并重新加载", async () => {
+    await detachDirectory();
+    await attachDirectory();
+  });
+  panel.action(sceneFolder, "导出运行状态 JSON", () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "zorah-streaming.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  const capFolder = panel.group("性能", "流式加载与容量", true);
+  const capNote = panel.note(capFolder, "等待场景目录…");
+  panel.onRefresh(
+    () => {
+      const gpuText =
+        rendererReady && !closed ? size(geometryProductGpuBudgetEvidence(renderer!.device).totalBytes) : "等待 GPU";
+      const cpuText = source
+        ? `${size(source.evidence().geometryMetadataBytes)} 元数据 / ${size(source.evidence().modelDirectoryBytes)} 目录`
+        : "等待工作集";
+      capNote.textContent = [
+        `Render ${cpuMs.toFixed(1)} ms · Payload ${size(readBytes)} · 挂接 ${attachmentMs.toFixed(0)} ms`,
+        `目录 ${attachment?.placements ?? 0}/${source?.product.placements ?? 0} 实例 · ${attachment?.cells ?? 0} cell`,
+        `GPU 几何 ${gpuText} · CPU ${cpuText}`
+      ].join("\n");
+    },
+    { folder: capFolder, intervalMs: 500 }
+  );
+
+  mountLibraryPanel({
+    id: "zorah-virtual-geometry",
+    panel,
+    renderer: () => renderer,
+    scene: () => scene,
+    camera,
+    controls: () => (orbit.enabled ? orbit : fly),
+    canvas,
+    modules: [],
+    physicalSky: false,
+    nativeBaseline: true,
+    cameraPresets: {
+      label: "机位",
+      choices: (Object.keys(views) as ViewId[]).map((id) => ({ value: id, label: views[id].label })),
+      read: () => activeView,
+      write: (id) => viewpoint(id as ViewId)
+    },
+    resetCamera: () => viewpoint("overview"),
+    release: async () => {
+      await close();
+    },
+    report,
+    framing: () => framingFromBounds(source?.product.bounds),
+    toneMapping: "neutral"
+  });
+  panel.setEnabled(true);
+}
+
 async function start(): Promise<void> {
   if (!navigator.gpu) throw new Error("浏览器没有启用 WebGPU。");
   const context = canvas.getContext("webgpu");
@@ -242,12 +385,12 @@ async function start(): Promise<void> {
           }
         }
       },
-      new URLSearchParams(location.search)
+      query
     )
   );
   renderer.pixel_ratio = 1;
   renderer.shadowVisibilityEnabled = false;
-  renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
+  renderer.packed_visibility_sse_threshold = 4;
   await loader.initialize(renderer, { context });
   rendererReady = true;
   renderer.setToneMapping("neutral");
@@ -292,8 +435,8 @@ async function start(): Promise<void> {
     },
     (_now, delta) => {
       if (!renderer || closed || failure || paused) return false;
-      const at = performance.now(),
-        before = renderer.frame_count;
+      const at = performance.now();
+      const before = renderer.frame_count;
       if (allowPanelFrame(renderer)) renderer.render(scene, camera, delta);
       cpuMs = cpuMs * 0.9 + (performance.now() - at) * 0.1;
       return renderer.frame_count > before;
@@ -312,160 +455,9 @@ async function start(): Promise<void> {
   };
   frameId = requestAnimationFrame(animate);
   refreshTimer = window.setInterval(refresh, 1000);
-  observeRendererControls(ui, () => renderer);
-  mountLibraryPanel({
-    id: "zorah-virtual-geometry",
-    panel: ui.panel,
-    ui,
-    renderer: () => renderer,
-    scene: () => scene,
-    camera,
-    controls: () => (orbit.enabled ? orbit : fly),
-    canvas,
-    modules: [],
-    physicalSky: false,
-    nativeBaseline: true,
-    resetCamera: () => viewpoint("overview"),
-    release: async () => {
-      await close();
-    },
-    report: report,
+  buildPanel();
+}
 
-    framing: () => framingFromBounds(source?.product.bounds),
-    toneMapping: "neutral"
-  });
-  ui.panel.setEnabled(true);
-}
-async function attachDirectory(): Promise<void> {
-  if (!source || attachment || attaching || closed) return;
-  attaching = true;
-  const at = performance.now();
-  try {
-    const owner = source;
-    attachment = await loader.task("geometry", "挂接完整场景目录与粗层", () =>
-      owner.attach(scene, abort.signal)
-    );
-  } finally {
-    attaching = false;
-    attachmentMs = performance.now() - at;
-  }
-  refresh();
-}
-async function detachDirectory(): Promise<void> {
-  attachment?.detach();
-  attachment = undefined;
-  await renderer?.releaseScene(scene);
-}
-async function close(): Promise<unknown> {
-  loader.cancel();
-  if (closing) return closing;
-  closed = true;
-  abort.abort();
-  cancelAnimationFrame(frameId);
-  clearInterval(refreshTimer);
-  pacing?.dispose();
-  orbit.dispose();
-  fly.dispose();
-  renderer?.onFrameFinished.remove(submitted);
-  renderer?.onFrameAvailable.remove(wake);
-  return (closing = (async () => {
-    attachment?.detach();
-    attachment = undefined;
-    await renderer?.releaseScene(scene);
-    await source?.close();
-    if (renderer) {
-      const device = renderer.device;
-      await device.queue.onSubmittedWorkDone();
-      const publication = renderer.sourcePublicationEvidence();
-      const geometry = geometryProductGpuBudgetEvidence(device);
-      renderer.destroy();
-      teardown = {
-        publication,
-        geometry,
-        afterDestroy: geometryProductGpuBudgetEvidence(device)
-      };
-    }
-    ui.dispose();
-    return teardown;
-  })());
-}
-for (const name of Object.keys(views) as (keyof typeof views)[]) ui.onAction(name, () => viewpoint(name));
-ui.onChange("navigation", () => {
-  orbit.enabled = ui.value("navigation") === "orbit";
-  fly.enabled = !orbit.enabled;
-  if (fly.enabled) fly.lookAt(orbit.target);
-  else orbit.reset();
-});
-ui.onChange("debug-view", () => {
-  if (renderer) renderer.render_debug_view = ui.value("debug-view") as RenderDebugViewName;
-});
-ui.onChange("sse", () => {
-  if (renderer) renderer.packed_visibility_sse_threshold = Number(ui.value("sse"));
-});
-ui.onChange("exposure", () => renderer?.setFixedExposure(Number(ui.value("exposure"))));
-ui.onChange("output-scale", resize);
-ui.onAction("fullscreen", async () => {
-  if (document.fullscreenElement) await document.exitFullscreen();
-  else await document.documentElement.requestFullscreen();
-});
-ui.onAction("pause", () => {
-  paused = !paused;
-  refresh();
-});
-ui.onAction("reload", async () => {
-  await detachDirectory();
-  await attachDirectory();
-});
-ui.onAction("export", () => {
-  const url = URL.createObjectURL(
-    new Blob([JSON.stringify(report(), null, 2)], { type: "application/json" })
-  );
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "zorah-streaming.json";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
-ui.metric("cpu", "Render call", () => `${cpuMs.toFixed(1)} ms`);
-ui.metric("read", "Payload read", () => size(readBytes));
-ui.status("activation", "加载与容量", () =>
-  source
-    ? `完整目录 ${attachment?.placements ?? 0} / ${source.product.placements} 实例；${source.product.models.length} 模型身份；${attachment?.cells ?? 0} cell`
-    : "等待场景目录"
-);
-ui.status(
-  "capacities",
-  "加载与容量",
-  () =>
-    "几何页峰值上限 4 GiB（当前地址格式）；描述符 256 MiB，GPU 元数据 512 MiB；CPU 源描述 8 GiB，共享描述 8 GiB，查询 4 GiB。"
-);
-ui.status(
-  "actual-settings",
-  "加载与容量",
-  () =>
-    `实际误差 SSE ${renderer?.packed_visibility_sse_threshold ?? ui.value("sse")} px；输出 ${renderer?.resolutionEvidence().output.join("×") ?? "等待初始化"}。目录完整与当前画面完整分别检查。`
-);
-ui.status("allocated", "加载与容量", () =>
-  rendererReady && !closed
-    ? `GPU 几何分配 ${size(geometryProductGpuBudgetEvidence(renderer!.device).totalBytes)}；有效页面与排队请求见导出状态。`
-    : "等待 GPU"
-);
-ui.status("working-set", "加载与容量", () =>
-  source
-    ? `CPU 几何描述 ${size(source.evidence().geometryMetadataBytes)}；轻量模型目录 ${size(source.evidence().modelDirectoryBytes)}。`
-    : "等待工作集"
-);
-ui.status(
-  "preparation",
-  "加载与容量",
-  () => `完整轻目录挂接 ${attachmentMs.toFixed(0)} ms（异步耗时）；模型与页准备由引擎管理。`
-);
-ui.status(
-  "completeness",
-  "加载与容量",
-  () =>
-    "16988 个原始节点（含山体），场景成员持续完整。完整粗层持续保留；GPU 需求驱动细节页面驻留。Render call 只统计同步渲染调用。点击画面后鼠标转向、WASD 移动、Shift 加速、Q/E 升降、Esc 释放鼠标。"
-);
 window.addEventListener("resize", resize);
 document.addEventListener("visibilitychange", () =>
   pacing?.setVisible(document.visibilityState === "visible")
@@ -480,7 +472,6 @@ Object.assign(window, {
     close,
     clear: detachDirectory,
     resume: attachDirectory,
-    // Actual frame submission events, without polling resource diagnostics.
     observeFrames(listener: () => void) {
       if (!renderer) throw new Error("Renderer has not been created");
       const owner = renderer;

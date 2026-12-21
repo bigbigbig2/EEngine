@@ -185,7 +185,7 @@ let chrome;
 const save = () => writeFile(resolve(output, "capture.json"), JSON.stringify(capture, null, 2));
 try {
   server = await createServer({
-    configFile: resolve(root, `examples/integrated/${spec.folder}/vite.config.ts`),
+    configFile: resolve(root, "examples/vite.config.ts"),
     clearScreen: false,
     server: { hmr: false, host: "127.0.0.1", port, strictPort: true, fs: { allow: [root] } }
   });
