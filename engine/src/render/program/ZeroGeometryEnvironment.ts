@@ -160,8 +160,8 @@ export function lowerZeroGeometryEnvironment(
   if (zeroBindings.cloudSelection) {
     const divisor = zeroBindings.cloudSelection.viewDivisor;
     const stride = zeroBindings.cloudSelection.viewPhaseStride;
-    const cloudTargetW = Math.max(state.width, state.outputWidth);
-    const cloudTargetH = Math.max(state.height, state.outputHeight);
+    const cloudTargetW = state.width;
+    const cloudTargetH = state.height;
     const products = zeroBindings.cloudView.allocate(cloudTargetW, cloudTargetH, divisor, stride);
     const resource = (name: string, key: keyof typeof products) =>
       imported(name, (b) =>
@@ -311,7 +311,7 @@ export function lowerZeroGeometryEnvironment(
     undefined,
     {
       bloomGlow,
-      rcasSharpness: policy === "native" ? 0.2 : null
+      rcasSharpness: policy === "upscale" ? 0.2 : null
     }
   );
   return graph.compile();

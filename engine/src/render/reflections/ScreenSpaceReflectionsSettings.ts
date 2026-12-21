@@ -43,29 +43,26 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
   });
 
 /**
- * M4 adaptive reflection resolution policy:
- *  - Eliminates nested 0.5x downscale whenever `renderScale < 1.0` (`internal < output`), preventing
- *    `0.67x -> 643x362 (0.33x)` reflection aliasing/flicker while staying <= 18 MiB VRAM.
- *  - At native `1.0x` (`internal == output`), promotes default `"low-rate"` to `"full-rate"` (native output &
- *    history resolution fed by 2x2 interleaved tracing, <= 31.5 MiB VRAM) when the memory ceiling allows >= 32 MiB,
- *    and stays compact `"low-rate"` (<= 19.5 MiB) on 4 GB GPUs (<= 24 MiB ceiling).
- *  - When `revertFullRate` (`revert.m4-full-rate-res`) is true, preserves legacy nested `requested` resolution.
+ * M4/M6 adaptive reflection resolution policy:
+ *  - Strictly honors the 4 GB VRAM budget (`budget < 32 MiB`) at EVERY renderScale (`1.0x`, `0.67x`, etc.)
+ *    so sub-native `0.67x` NEVER bypasses the 4 GB cap or causes a `1.8x` pixel/VRAM inversion on 1650 Ti.
+ *  - On 8 GB+ GPUs (`budget >= 32 MiB`), promotes `"low-rate"` to `"full-rate"` (internal-resolution output
+ *    and history fed by 2x2 interleaved tracing in `SssrAbi.ts`, strictly proportional to `s^2`).
+ *  - On 4 GB GPUs (`budget < 32 MiB`), keeps `"low-rate"` at both `1.0x` (`960x540`) and `0.67x` (`643x362`),
+ *    preserving strict `s^2` work & ray scaling (`0.45x` at `0.67x`) and `<= 24 MiB` VRAM.
+ *  - When `revertFullRate` (`revert.m4-full-rate-res`) is true, preserves legacy `requested` resolution.
  */
 export function resolveAdaptiveReflectionResolution(
   requested: ScreenSpaceReflectionResolution,
-  internalWidth: number,
-  internalHeight: number,
-  outputWidth: number,
-  outputHeight: number,
+  _internalWidth: number,
+  _internalHeight: number,
+  _outputWidth: number,
+  _outputHeight: number,
   memoryMaxBytes?: number,
   revertFullRate = false
 ): ScreenSpaceReflectionResolution {
   if (revertFullRate || requested === "quarter-rate") {
     return requested;
-  }
-  const subNative = internalWidth < outputWidth || internalHeight < outputHeight;
-  if (subNative) {
-    return "full-rate";
   }
   if (requested === "low-rate") {
     const budget = memoryMaxBytes ?? 384 * 1024 * 1024;

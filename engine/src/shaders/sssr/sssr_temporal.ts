@@ -257,12 +257,16 @@ fn candidate(
   let nearest = vec2i(round(coordinate));
   let exp_ratio = current_exposure[0] / max(previous_exposure[0], 1e-20);
   let revert_anti_diff = (frame.work.w & 2048u) != 0u;
+  let revert_fast_bilinear = (frame.work.w & 16384u) != 0u;
 
-  // M4 Task 5 Anti-Diffusion Bijection: on full-rate sharp mirrors (r < 0.15) OR slow continuous camera
-  // push (v_eff < 1.25 px), accept exact 1-tap nearest coplanar pixel first -> 0 slow-pan diffusion clouds
-  // and ~100% MTF50 preservation!
-  let prefer_nearest = !revert_anti_diff && rate_u == 1u &&
-    (curr_alpha < 0.0225 || v_eff_px < 1.25 || all(abs(coordinate - vec2f(nearest)) < vec2f(0.16)));
+  // M4 Task 5 / M6 Anti-Diffusion Bijection: use exact 1-tap nearest ONLY when truly stationary (v_eff < 0.05 px)
+  // or sub-pixel aligned (< 0.03 px) so static mirrors keep 100% MTF50 while moving glossy floors NEVER quantize
+  // sub-pixel virtual velocities into integer-stepped S-shaped waves across periodic reflected verticals!
+  let prefer_nearest = !revert_anti_diff && rate_u == 1u && select(
+    v_eff_px < 0.05 || all(abs(coordinate - vec2f(nearest)) < vec2f(0.03)),
+    curr_alpha < 0.0225 || v_eff_px < 1.25 || all(abs(coordinate - vec2f(nearest)) < vec2f(0.16)),
+    revert_fast_bilinear
+  );
   if (prefer_nearest) {
     let n_tap = eval_history_tap(nearest, uv, curr_id, curr_full, expected_depth, grazing, is_virtual, exp_ratio, rate_u);
     if (n_tap.weight > 0.1) {
@@ -613,14 +617,20 @@ fn main(
           !target_moved &&
           surface_history.weight > 0.1 &&
           surface_history.statistics.y >= 4.0;
+        let revert_m4_mov = (frame.work.w & 16384u) != 0u;
+        let virt_thresh = select(0.25, 0.05, !revert_m4_mov && curr_alpha < 0.0225);
         if (!skip_virt_probe && has_valid_virt && curr_alpha <= 0.18 &&
-            any(abs(hit_uv_unjit - surface_uv) * vec2f(frame.work.xy) > vec2f(0.25))) {
+            any(abs(hit_uv_unjit - surface_uv) * vec2f(frame.work.xy) > vec2f(virt_thresh))) {
           hit_history = candidate(hit_uv_unjit, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, true);
         }
         var selected = surface_history;
         reason = 6u;
+        // On sharp planar mirrors (r < 0.15) with valid virtual reprojection, ALWAYS prefer hit_history over
+        // surface_history so periodic reflected textures never let wrong-velocity surface_history bend stripes sideways.
+        let force_sharp_virt = !revert_m4_mov && curr_alpha < 0.0225;
         if (hit_history.weight > 0.1 && (surface_history.weight <= 0.1 ||
             target_moved ||
+            force_sharp_virt ||
             length(hit_history.color - mean) < length(surface_history.color - mean))) {
           selected = hit_history;
           reason = 7u;
@@ -640,8 +650,16 @@ fn main(
           let cone_rad_m = abs(d_eff) * max(curr_r, 0.02);
           let sigma_px = clamp((cone_rad_m / max(d_s + max(d_eff, 0.0), 0.1)) * f32(frame.work.y) * 0.5, 0.5, 24.0);
           let motion_t = smoothstep(0.05, 0.25, v_eff_px);
+          // On exact planar virtual-depth reprojection (reason == 7u), traced subpixels refresh at moderate
+          // moving history (~3 frames -> hw=0.67) to bound bilinear diffusion < 0.9 px while untraced 2x2
+          // subpixels reuse sharp virtual history (~5 frames -> hw=0.88) instead of blurry 3x3 fill.
+          let min_moving_hist = select(
+            1.0,
+            select(select(1.0, 2.5, tm >= 1u), select(5.0, 3.0, has_own_sample), reason == 7u),
+            !revert_m4_mov && !target_moved
+          );
           let moving_hist = select(
-            clamp(sigma_px / max(v_eff_px, 0.12), 1.0, n_cap),
+            clamp(sigma_px / max(v_eff_px, 0.12), min_moving_hist, n_cap),
             2.0,
             target_moved
           );
@@ -701,7 +719,12 @@ fn main(
               history_weight = min(1.0 - 1.0 / own_n, max_hw);
             }
           } else if (!has_own_sample && (no_disocc_jump > 0.25 || glossy_static > 0.5)) {
-            history_weight = clamp(max(history_weight, mix(0.82, 0.96, static_all)), 0.0, max_hw);
+            let mov_untraced_hw = select(
+              0.82,
+              0.88,
+              !revert_m4_mov && curr_alpha < 0.01 && reason == 7u && !target_moved && !is_uniform_shift && no_disocc_jump > 0.35
+            );
+            history_weight = clamp(max(history_weight, mix(mov_untraced_hw, 0.96, static_all)), 0.0, max_hw);
           }
 
           // Unbiased static EMA across ALL roughnesses:
@@ -709,7 +732,8 @@ fn main(
           // - Never clamp converged static glossy pixels to a noisy 1-spp box (0% energy darkening on emissive/sun!).
           // - Clamp immediately on camera motion, moving objects, or uniform light switches!
           let unbiased_static = (static_all > 0.5) && !target_moved && !is_uniform_shift;
-          let sigma_mult = mix(1.6, 3.0, rough_t) + 0.8 * static_all * keep_static + 4.5 * glossy_static;
+          let virt_sharp_slack = select(0.0, 1.2, !revert_m4_mov && curr_alpha < 0.0225 && reason == 7u && !target_moved && !is_uniform_shift);
+          let sigma_mult = mix(1.6, 3.0, rough_t) + virt_sharp_slack + 0.8 * static_all * keep_static + 4.5 * glossy_static;
           let hist_headroom = abs(selected.color) * (0.40 * glossy_static);
           let extent = sigma_mult * deviation + abs(mean) * 0.02 + hist_headroom + vec3f(0.0001 * exp_cur);
           let clipped = select(
@@ -763,8 +787,11 @@ fn main(
       let r_ratio = curr_r / 0.14;
       let geom_dom = 1.0 / (1.0 + (r_ratio * r_ratio) * (1.0 + d_s / max(abs(d_eff), 0.05)));
       let w_dom = geom_dom * spec_energy_share;
+      // Ensure moving specular reflections (w_dom > 0.08, v_eff_px > 0.03) publish optical reactivity so
+      // M6 TSR never engages its slow-edge 250f lock on non-rigid planar reflections (0.0 on static frames).
+      let slow_refl_react = smoothstep(0.03, 0.15, v_eff_px) * smoothstep(0.08, 0.35, w_dom) * 0.38;
       let r4_reactive = clamp(
-        sqrt(out_variance) * 2.0 + smoothstep(0.5, 4.0, v_virt_px) * w_dom * 0.65,
+        sqrt(out_variance) * 2.0 + max(smoothstep(0.5, 4.0, v_virt_px) * w_dom * 0.65, slow_refl_react),
         0.0,
         1.0
       );
@@ -842,51 +869,125 @@ fn main(
         if (rep.valid) {
           let sec_jit_delta = vec2f(-0.5 * frame.projection[2].x, 0.5 * frame.projection[2].y) -
             vec2f(-0.5 * seed_view.previous_projection[2].x, 0.5 * seed_view.previous_projection[2].y);
-          let sec_mot_unjit = rep.motion - sec_jit_delta;
-          let prev_uv = sssr_uv(vec2i(cur_fpx)) - sec_mot_unjit;
+          let revert_m4_sec_mov = (frame.work.w & 16384u) != 0u;
+          let uv_s = sssr_uv(vec2i(cur_fpx));
+          var sec_mot_unjit = rep.motion - sec_jit_delta;
+          var use_virt_sec = false;
+          let d_hit_s = refl_aux_hit_dist(aux_z0.y);
+          if (!revert_m4_sec_mov && d_hit_s > 0.0 && d_hit_s < 500.0 && cz > 0.0 && cz <= 1.0) {
+            let vp_s = sssr_unproject(vec3f(uv_s, cz), frame.inv_projection);
+            let wp_s = (frame.inv_view * vec4f(vp_s, 1.0)).xyz;
+            let cam_w_s = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+            let cam_to_s = wp_s - cam_w_s;
+            let ds_s = max(length(cam_to_s), 1.0e-4);
+            let p_virt_s = cam_w_s + cam_to_s * ((ds_s + d_hit_s) / ds_s);
+            let v_clip_s = frame.previous_view_projection * vec4f(p_virt_s, 1.0);
+            if (v_clip_s.w > 0.05) {
+              let hit_uv_s = (v_clip_s.xy / v_clip_s.w) * vec2f(0.5, -0.5) + vec2f(0.5);
+              if (sssr_inside(hit_uv_s)) {
+                sec_mot_unjit = (uv_s - hit_uv_s) - sec_jit_delta;
+                use_virt_sec = true;
+              }
+            }
+          }
+          let prev_uv = uv_s - sec_mot_unjit;
           if (sssr_inside(prev_uv)) {
-            let prev_txy = vec2u(clamp(vec2i(floor(prev_uv * vec2f(tdims))), vec2i(0), vec2i(tdims) - vec2i(1)));
-            let prev_tile_flat = (prev_txy.y >> 3u) * tiles_x + (prev_txy.x >> 3u);
-            let prev_slot = secondary_base[4u + r_bank * tiles_total + prev_tile_flat];
-            if (prev_slot < max_sec) {
-              let prev_word = refl_secondary_pool_word_bank(prev_txy, tiles_x, secondary_base[1], max_sec, prev_slot, r_bank);
-              let prev_p = secondary_base[prev_word];
-              if (prev_p != REFL_RADIANCE_INVALID) {
-                let prev_fpx = vec2i(refl_trace_to_full_pixel(prev_txy, 0u));
-                let pid = textureLoad(previous_identity, prev_fpx, 0).x;
-                let pz = textureLoad(previous_depth, prev_fpx, 0);
-                if (pid == cid && pz > 0.0 && pz <= 1.0) {
-                  let old_d = sssr_linear_depth(sssr_uv(prev_fpx), pz, frame.previous_inv_projection);
-                  let rel_e = abs(old_d - rep.expected_depth) / max(rep.expected_depth, 1e-5);
-                  if (rel_e < 0.14) {
-                    let exp_ratio = current_exposure[0] / max(previous_exposure[0], 1e-20);
-                    let cur_c = deferred_unpack_rgb9e5(cur_p);
-                    let hist_c = deferred_unpack_rgb9e5(prev_p) * exp_ratio;
-                    let v_px = length(sec_mot_unjit * vec2f(tdims));
-                    // Symmetric disocclusion guard + primary-age sample-count ramp for clearcoat base lobe:
-                    // prevents 1st-frame noisy sample lock-in after camera whips while converging to hw=0.965 at steady state.
-                    let h_dims_s = refl_half_dims();
-                    let h_xy_s = select(vec2u(prev_fpx), vec2u(prev_fpx) >> vec2u(1u), rate_u == 1u);
-                    let h_c_s = min(h_xy_s, h_dims_s - vec2u(1u));
-                    let h_rw_s = (h_dims_s.x + 1u) >> 1u;
-                    let h_w_s = history_stats[h_c_s.y * h_rw_s + (h_c_s.x >> 1u)];
-                    let prev_stat_s = refl_unpack_stat16((h_w_s >> ((h_c_s.x & 1u) * 16u)) & 0xffffu);
-                    let sec_n = min(max(prev_stat_s.y, 0.0) + 1.0, 48.0);
-                    let hw_ramp = clamp((sec_n - 1.0) / max(sec_n, 1.0), 0.0, 0.965);
-                    let c_l = sssr_luma(cur_c, current_exposure[0]);
-                    let h_l = sssr_luma(hist_c, current_exposure[0]);
-                    let r_shift = abs(h_l - c_l) / max(max(h_l, c_l), 0.05);
-                    let hw_base = select(
-                      mix(0.965, 0.55, smoothstep(0.25, 2.5, v_px)),
-                      0.45,
-                      r_shift > 0.85 && v_px > 0.15
-                    );
-                    let hw = min(hw_base, hw_ramp);
-                    let blended = mix(cur_c, hist_c, hw);
-                    secondary_base[cur_word] = refl_pack_rad_u32_dither(blended, true, refl_hash_u01(t_xy_z0, frame.state.x ^ 0x51a3u));
+            let exp_ratio = current_exposure[0] / max(previous_exposure[0], 1e-20);
+            let max_sec_rel = select(0.14, 0.42, use_virt_sec);
+            var hist_c = vec3f(0.0);
+            var hist_w = 0.0;
+            var rep_prev_fpx = vec2i(0);
+            if (!revert_m4_sec_mov) {
+              let p_pos = prev_uv * vec2f(tdims) - vec2f(0.5);
+              let p0 = vec2i(floor(p_pos));
+              let pf = clamp(p_pos - vec2f(p0), vec2f(0.0), vec2f(1.0));
+              let tmax_i = vec2i(tdims) - vec2i(1);
+              for (var ty = 0; ty <= 1; ty++) {
+                let wy = select(1.0 - pf.y, pf.y, ty == 1);
+                for (var tx = 0; tx <= 1; tx++) {
+                  let wx = select(1.0 - pf.x, pf.x, tx == 1);
+                  let bw = wx * wy;
+                  if (bw <= 1.0e-4) {
+                    continue;
+                  }
+                  let p_txy = vec2u(clamp(p0 + vec2i(tx, ty), vec2i(0), tmax_i));
+                  let p_tile_flat = (p_txy.y >> 3u) * tiles_x + (p_txy.x >> 3u);
+                  let p_slot = secondary_base[4u + r_bank * tiles_total + p_tile_flat];
+                  if (p_slot >= max_sec) {
+                    continue;
+                  }
+                  let p_word = refl_secondary_pool_word_bank(p_txy, tiles_x, secondary_base[1], max_sec, p_slot, r_bank);
+                  let p_val = secondary_base[p_word];
+                  if (p_val == REFL_RADIANCE_INVALID) {
+                    continue;
+                  }
+                  let p_fpx = vec2i(refl_trace_to_full_pixel(p_txy, 0u));
+                  let pid = textureLoad(previous_identity, p_fpx, 0).x;
+                  let pz = textureLoad(previous_depth, p_fpx, 0);
+                  if (pid == cid && pz > 0.0 && pz <= 1.0) {
+                    let old_d = sssr_linear_depth(sssr_uv(p_fpx), pz, frame.previous_inv_projection);
+                    let rel_e = abs(old_d - rep.expected_depth) / max(rep.expected_depth, 1e-5);
+                    if (rel_e < max_sec_rel) {
+                      hist_c += deferred_unpack_rgb9e5(p_val) * exp_ratio * bw;
+                      hist_w += bw;
+                      if (bw >= 0.25) {
+                        rep_prev_fpx = p_fpx;
+                      }
+                    }
                   }
                 }
               }
+              if (hist_w > 1.0e-4) {
+                hist_c /= hist_w;
+              }
+            } else {
+              let prev_txy = vec2u(clamp(vec2i(floor(prev_uv * vec2f(tdims))), vec2i(0), vec2i(tdims) - vec2i(1)));
+              let prev_tile_flat = (prev_txy.y >> 3u) * tiles_x + (prev_txy.x >> 3u);
+              let prev_slot = secondary_base[4u + r_bank * tiles_total + prev_tile_flat];
+              if (prev_slot < max_sec) {
+                let prev_word = refl_secondary_pool_word_bank(prev_txy, tiles_x, secondary_base[1], max_sec, prev_slot, r_bank);
+                let prev_p = secondary_base[prev_word];
+                if (prev_p != REFL_RADIANCE_INVALID) {
+                  let p_fpx = vec2i(refl_trace_to_full_pixel(prev_txy, 0u));
+                  let pid = textureLoad(previous_identity, p_fpx, 0).x;
+                  let pz = textureLoad(previous_depth, p_fpx, 0);
+                  if (pid == cid && pz > 0.0 && pz <= 1.0) {
+                    let old_d = sssr_linear_depth(sssr_uv(p_fpx), pz, frame.previous_inv_projection);
+                    let rel_e = abs(old_d - rep.expected_depth) / max(rep.expected_depth, 1e-5);
+                    if (rel_e < 0.14) {
+                      hist_c = deferred_unpack_rgb9e5(prev_p) * exp_ratio;
+                      hist_w = 1.0;
+                      rep_prev_fpx = p_fpx;
+                    }
+                  }
+                }
+              }
+            }
+            if (hist_w > 1.0e-4) {
+              let cur_c = deferred_unpack_rgb9e5(cur_p);
+              let v_px = length(sec_mot_unjit * vec2f(tdims));
+              // Symmetric disocclusion guard + primary-age sample-count ramp for clearcoat base lobe:
+              // prevents 1st-frame noisy sample lock-in after camera whips while converging to hw=0.965 at steady state.
+              let h_dims_s = refl_half_dims();
+              let h_xy_s = select(vec2u(rep_prev_fpx), vec2u(rep_prev_fpx) >> vec2u(1u), rate_u == 1u);
+              let h_c_s = min(h_xy_s, h_dims_s - vec2u(1u));
+              let h_rw_s = (h_dims_s.x + 1u) >> 1u;
+              let h_w_s = history_stats[h_c_s.y * h_rw_s + (h_c_s.x >> 1u)];
+              let prev_stat_s = refl_unpack_stat16((h_w_s >> ((h_c_s.x & 1u) * 16u)) & 0xffffu);
+              let sec_n = min(max(prev_stat_s.y, 0.0) + 1.0, 48.0);
+              let hw_ramp = clamp((sec_n - 1.0) / max(sec_n, 1.0), 0.0, 0.965);
+              let c_l = sssr_luma(cur_c, current_exposure[0]);
+              let h_l = sssr_luma(hist_c, current_exposure[0]);
+              let r_shift = abs(h_l - c_l) / max(max(h_l, c_l), 0.05);
+              let mov_sec_floor = select(select(0.40, 0.72, use_virt_sec), 0.55, revert_m4_sec_mov);
+              let hw_base = select(
+                mix(0.965, mov_sec_floor, smoothstep(0.25, 2.0, v_px)),
+                0.45,
+                r_shift > 0.85 && v_px > 0.15
+              );
+              let hw = min(hw_base, hw_ramp);
+              let blended = mix(cur_c, hist_c, hw);
+              secondary_base[cur_word] = refl_pack_rad_u32_dither(blended, true, refl_hash_u01(t_xy_z0, frame.state.x ^ 0x51a3u));
             }
           }
         }
@@ -1651,7 +1752,15 @@ fn main(
   let c_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(c_fpx), 0).a);
 
   var out_packed = center_p;
-  if (c_r > 0.04 && c_z > 0.0 && c_z <= 1.0) {
+  let revert_sec_cone = (frame.work.w & 16384u) != 0u;
+  // Resolution-independent physical cone stride gate: trace_mode == 2x2 doubles screen-space stride per level,
+  // so gate L2/L3 by base-lobe GGX footprint (c_r^2 * 0.25 * work.y) vs effective work-pixel stride to match
+  // T2 (trace_mode == 0) sharpness without over-blurring smooth r=0.14 clearcoat floors across 12..42 px!
+  let trace_scale = f32(frame.work.x) / max(f32(w_w), 1.0);
+  let eff_stride_work = f32(${stride}) * trace_scale;
+  let sec_cone_work = (c_r * c_r) * 0.25 * f32(frame.work.y);
+  let allow_sec_filter = revert_sec_cone || (${level === 1 ? "true" : "sec_cone_work >= eff_stride_work * 1.4"});
+  if (allow_sec_filter && c_r > 0.04 && c_z > 0.0 && c_z <= 1.0) {
     let exp_cur = current_exposure[0];
     let c_l = log(1.0 + sssr_luma(center_rgb, exp_cur));
     let phi_l = max(0.55, 2.5 * c_r);

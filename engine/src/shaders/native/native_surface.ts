@@ -1157,7 +1157,8 @@ export function nativeSurfaceBindingGroups(
         visibility: COMPUTE,
         buffer: { type: "storage" as const }
       },
-      ...(foliageOptics ? [read(16)] : [])
+      ...(foliageOptics ? [read(16)] : []),
+      { binding: 18, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const } }
     ];
     const microLighting: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -1229,6 +1230,9 @@ export function nativeSurfaceBindingGroups(
   }
   if (nativeSurfaceNeedsColdInstances(profile)) {
     geometry.push(read(16));
+  }
+  if (deferred) {
+    geometry.push({ binding: 18, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const } });
   }
   const lighting: GPUBindGroupLayoutEntry[] = [];
   if (deferred) {
@@ -2328,6 +2332,7 @@ ${foliageOptics ? "@group(0) @binding(4) var<storage, read> frame_instances: arr
 @group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
 @group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;
 ${foliageOptics ? "@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
+@group(0) @binding(18) var mip_safety: texture_2d<f32>;
 @group(2) @binding(0) var<storage, read> native_publication: array<u32>;
 @group(2) @binding(2) var<storage, read> native_tiles: array<u32>;
 @group(2) @binding(3) var<uniform> route: vec4u;
@@ -2385,7 +2390,7 @@ ${
         ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}`
     : ""
 }
-${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "        eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));" : ""}
+${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "        { let mip_safe_dims = max(vec2i(textureDimensions(mip_safety)), vec2i(1)); let mip_d_safe = textureLoad(mip_safety, clamp(vec2i(pixel), vec2i(0), mip_safe_dims - vec2i(1)), 0).x; eengine_mip_bias_grad_scale = mix(1.0, exp2(bitcast<f32>(settings.source.x)), mip_d_safe); }" : ""}
         var inputs: NativeMaterialInputs;
 ${microInputs.join("\n")}
         let values = native_material_evaluate(entry.constant_base, inputs);
@@ -2646,6 +2651,7 @@ ${
 ${reactiveDeclaration}
 ${productBindings}
 ${needsColdInstances ? "@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
+${deferred ? "@group(0) @binding(18) var mip_safety: texture_2d<f32>;" : ""}
 @group(2) @binding(0) var<storage, read> native_publication: array<u32>;
 ${profile.compact ? "@group(2) @binding(2) var<storage, read> native_tiles: array<u32>;" : ""}
 @group(2) @binding(3) var<uniform> route: vec4u;
@@ -2788,7 +2794,7 @@ ${
         ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n        native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n        native_vt_miss_active = native_vt_feedback_active;"}
         ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}\n`
     : ""
-}${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "        eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));\n" : ""}${evaluation}
+}${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? (deferred ? "        { let mip_safe_dims = max(vec2i(textureDimensions(mip_safety)), vec2i(1)); let mip_d_safe = textureLoad(mip_safety, clamp(vec2i(pixel), vec2i(0), mip_safe_dims - vec2i(1)), 0).x; eengine_mip_bias_grad_scale = mix(1.0, exp2(bitcast<f32>(settings.source.x)), mip_d_safe); }\n" : "        eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));\n") : ""}${evaluation}
       }
     }
   }

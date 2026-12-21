@@ -4427,6 +4427,7 @@ fn main(
       let sec_map_bank = (l_flags >> 4u) & 1u;
       let sec_pool_bank = (l_flags >> 5u) & 1u;
       let revert_sec_narrow = (l_flags & 64u) != 0u;
+      let revert_sec_fallback = (l_flags & 128u) != 0u;
       let base_alpha = mat_roughness * mat_roughness;
       let coat_alpha = af_coat_r * af_coat_r;
       let select_coat = allow_coat && has_coat && p3_coat_factor > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
@@ -4453,7 +4454,11 @@ fn main(
           coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * add_w);${T("\n          t_coat_rad_env = t_coat_rad_env * keep + refl_709 * (refl_sky_f * add_w);")}
           // M4 dual-lobe clearcoat: consume temporal + 3-level A-Trous denoised secondary_base across full roughness range.
           if (HAS_COAT_SSSR && lighting_mode != 7u && select(base_alpha < max_alpha, mat_roughness < 0.22, revert_sec_narrow)) {
-            let sec_base = refl_secondary_read_base(refl_trace_coord, sec_map_bank, sec_pool_bank);
+            let sec_base = select(
+              refl_secondary_read_base_bilinear(refl_work_coord, trace_mode, sec_map_bank, sec_pool_bank),
+              refl_secondary_read_base(refl_trace_coord, sec_map_bank, sec_pool_bank),
+              revert_sec_fallback
+            );
             if (sec_base.a > 1.0e-3) {
               let base_route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;
               let base_refl_709 = max(eengine_linear_rec2020_to_rec709(sec_base.rgb) * inv_exp, vec3f(0.0));
@@ -4462,6 +4467,36 @@ fn main(
               let base_add_w = select(base_eff_conf, base_route_w, revert_c1);
               sssr_base_conf = base_eff_conf;
               radiance = radiance * base_keep + base_refl_709 * base_add_w;${T("\n              t_rad_env *= base_keep;")}
+            } else if (!revert_sec_fallback && eff_conf > 1.0e-3) {
+              // M4 secondary tile pool overflow fallback: when >maxSecondaryTiles (1024) dual-lobe clearcoat
+              // tiles exist on screen, reuse coplanar primary raytraced reflection blurred by 4-tap L1 footprint
+              // matched to (mat_roughness - af_coat_r) instead of bright unoccluded sky IBL or overly sharp 0.035 coat.
+              // Exact convex combination preserves White Furnace = 1.000000 at 0 B VRAM.
+              let n_align = smoothstep(0.75, 0.96, dot(normal, af_coat_n));
+              let base_route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;
+              let base_eff_conf = eff_conf * base_route_w * n_align;
+              let base_keep = 1.0 - base_eff_conf;
+              let base_add_w = select(base_eff_conf, base_route_w * n_align, revert_c1);
+              var fb_refl_709 = refl_709;
+              let dr_fb = mat_roughness - af_coat_r;
+              if (dr_fb > 0.03) {
+                let wmax = max(vec2i(deferred_refl.layout_info.zw) - vec2i(1), vec2i(0));
+                let rad = i32(round(clamp(dr_fb * 48.0, 2.0, 8.0)));
+                let wc = vec2i(refl_work_coord);
+                var acc_fb = refl_709;
+                var w_fb = 1.0;
+                let p0 = textureLoad(refl_resolved, clamp(wc + vec2i(-rad, -rad), vec2i(0), wmax), 0).x;
+                let p1 = textureLoad(refl_resolved, clamp(wc + vec2i( rad, -rad), vec2i(0), wmax), 0).x;
+                let p2 = textureLoad(refl_resolved, clamp(wc + vec2i(-rad,  rad), vec2i(0), wmax), 0).x;
+                let p3 = textureLoad(refl_resolved, clamp(wc + vec2i( rad,  rad), vec2i(0), wmax), 0).x;
+                if (p0 != 0u) { acc_fb += max(eengine_linear_rec2020_to_rec709(deferred_unpack_rgb9e5(p0)) * inv_exp, vec3f(0.0)); w_fb += 1.0; }
+                if (p1 != 0u) { acc_fb += max(eengine_linear_rec2020_to_rec709(deferred_unpack_rgb9e5(p1)) * inv_exp, vec3f(0.0)); w_fb += 1.0; }
+                if (p2 != 0u) { acc_fb += max(eengine_linear_rec2020_to_rec709(deferred_unpack_rgb9e5(p2)) * inv_exp, vec3f(0.0)); w_fb += 1.0; }
+                if (p3 != 0u) { acc_fb += max(eengine_linear_rec2020_to_rec709(deferred_unpack_rgb9e5(p3)) * inv_exp, vec3f(0.0)); w_fb += 1.0; }
+                fb_refl_709 = acc_fb / w_fb;
+              }
+              sssr_base_conf = base_eff_conf;
+              radiance = radiance * base_keep + fb_refl_709 * base_add_w;${T("\n              t_rad_env = t_rad_env * base_keep + fb_refl_709 * (refl_sky_f * base_add_w);")}
             }
           }
         } else {

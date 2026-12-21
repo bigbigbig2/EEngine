@@ -37,7 +37,8 @@ import {
 } from "../../.test-dist/shaders/ao/inline_vbao.js";
 import { AO_PROFILES } from "../../.test-dist/render/ao/AmbientOcclusionSettings.js";
 import {
-  NATIVE_TAA_WGSL,
+  NATIVE_TSR_1X_FUSED_WGSL,
+  NATIVE_TSR_1X_BLOCK_SHADING_WGSL,
   NATIVE_TSR_PREPARE_WGSL,
   NATIVE_TSR_BLOCK_SHADING_WGSL,
   NATIVE_TSR_ACCUMULATE_WGSL
@@ -134,16 +135,17 @@ test("W1.3 (migrated Card H/M5): Ultra-lean half-res 32-bit VBAO + Bitmask-GGX r
   assert.match(diagWgsl, /vbao_conditional_range_split_ratio/);
 });
 
-test("W1.4: NativeTaaRuntime unifies 1.00x 1-pass TAA and 0.50x..0.99x 3-pass Native TSR v2", () => {
-  assert.match(NATIVE_TAA_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
+test("W1.4: NativeTaaRuntime unifies 1.00x 2-pass fused and 0.50x..0.99x 3-pass Native TSR v2", () => {
+  assert.match(NATIVE_TSR_1X_FUSED_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
+  assert.match(NATIVE_TSR_1X_BLOCK_SHADING_WGSL, /block_memory_out/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /var<workgroup> tile_depth/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /dilated_velocity/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /tsr_meta/);
-  assert.match(NATIVE_TSR_PREPARE_WGSL, /luma_history_out/);
+  assert.match(NATIVE_TSR_BLOCK_SHADING_WGSL, /next_luma_history_out/);
   assert.match(NATIVE_TSR_BLOCK_SHADING_WGSL, /block_memory_out/);
   assert.match(NATIVE_TSR_BLOCK_SHADING_WGSL, /shading_change_out/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /lanczos2_approx_sq|lanczos2/);
-  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /sample_history_lanczos12/);
+  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /sample_history_catmull_rom_5tap/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /next_convergence/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
 });

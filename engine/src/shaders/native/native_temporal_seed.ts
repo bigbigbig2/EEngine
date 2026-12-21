@@ -26,6 +26,99 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /**
+ * M6 §2.3 lightweight (< 0.08 ms) pre-GBuffer de-occlusion MIP safety factor `d_safe in [0, 1]`.
+ * Compares current depth + r32uint instance identity against reprojected previous_identity & previous_depth:
+ * newly revealed / offscreen / ID-mismatched / depth-disoccluded pixels output `0.0` (forcing gradScale = 1.0
+ * in deferred/VisBuffer shading so frame-0 disocclusion never aliases), while converged surfaces output `1.0`.
+ */
+export const NATIVE_TEMPORAL_MIP_DISOCCLUSION_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
+
+@group(0) @binding(0) var scene_depth: texture_depth_2d;
+@group(0) @binding(1) var previous_depth: texture_depth_2d;
+@group(0) @binding(2) var current_identity: texture_2d<u32>;
+@group(0) @binding(3) var previous_identity: texture_2d<u32>;
+@group(0) @binding(4) var dynamic_velocity: texture_2d<u32>;
+@group(0) @binding(5) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(6) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(7) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+@group(0) @binding(8) var mip_safety_out: texture_storage_2d<r8unorm, write>;
+
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "dynamic_velocity",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
+
+fn mip_prev_view_depth(d: f32) -> f32 {
+  let p22 = seed_view.previous_projection[2].z;
+  let p32 = seed_view.previous_projection[3].z;
+  let denom = d + p22;
+  if (!(d > 0.0) || !(denom > 1e-7) || !(p32 > 0.0)) {
+    return 1e9;
+  }
+  return p32 / denom;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(current_identity);
+  if (any(id.xy >= size)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let max_coord = vec2i(size) - vec2i(1);
+  if (seed_view.control.z == 0u) {
+    textureStore(mip_safety_out, pixel, vec4f(0.0));
+    return;
+  }
+  let depth = textureLoad(scene_depth, pixel, 0);
+  if (!(depth > 0.0)) {
+    textureStore(mip_safety_out, pixel, vec4f(1.0));
+    return;
+  }
+  let curr_id = textureLoad(current_identity, pixel, 0).x;
+  let reproj = temporal_reproject_pixel(id.xy, depth, curr_id);
+  if (!reproj.valid) {
+    textureStore(mip_safety_out, pixel, vec4f(0.0));
+    return;
+  }
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(size);
+  let prev_uv = uv - reproj.motion;
+  if (any(prev_uv < vec2f(0.0)) || any(prev_uv >= vec2f(1.0))) {
+    textureStore(mip_safety_out, pixel, vec4f(0.0));
+    return;
+  }
+  let prev_pos = prev_uv * vec2f(size) - vec2f(0.5);
+  let base = vec2i(floor(prev_pos));
+  var id_match = false;
+  var best_prev_z = 1e9;
+  let exp_z = reproj.expected_depth;
+  for (var dy = 0; dy <= 1; dy++) {
+    for (var dx = 0; dx <= 1; dx++) {
+      let c = clamp(base + vec2i(dx, dy), vec2i(0), max_coord);
+      if (textureLoad(previous_identity, c, 0).x == curr_id) {
+        id_match = true;
+      }
+      let pz = mip_prev_view_depth(textureLoad(previous_depth, c, 0));
+      if (abs(pz - exp_z) < abs(best_prev_z - exp_z)) {
+        best_prev_z = pz;
+      }
+    }
+  }
+  if (!id_match) {
+    textureStore(mip_safety_out, pixel, vec4f(0.0));
+    return;
+  }
+  let depth_ok = !(exp_z > 0.0) || abs(exp_z - best_prev_z) <= max(0.035 * max(exp_z, best_prev_z), 0.002);
+  textureStore(mip_safety_out, pixel, vec4f(select(0.0, 1.0, depth_ok)));
+}
+`;
+
+/**
  * Lossless factorized temporal classification consumer.
  * Reads depth + r32uint identity + ping-pong instance_revs + analytic SeedView (+ optional
  * dynamic_velocity & source_instances for moving/wind/foliage pixels) and preserves exact

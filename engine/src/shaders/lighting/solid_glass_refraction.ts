@@ -42,7 +42,7 @@ import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 
 export const SOLID_GLASS_MAX_PUNCTUAL_LIGHTS = 3;
-export const SOLID_GLASS_PARAMS_BYTES = 400; // mat4 invVP (64) + mat4 VP (64) + 5 vec4 (80) + 12 vec4 punctual lights (192)
+export const SOLID_GLASS_PARAMS_BYTES = 448; // mat4 invVP (64) + mat4 VP (64) + 4 vec4 (64) + 12 vec4 punctual lights (192) + mat4 prevVP (64)
 
 export interface SolidGlassPunctualLightInput {
   readonly position: readonly [number, number, number];
@@ -78,6 +78,10 @@ export interface SolidGlassParamsInput {
   readonly revertDoubleFog?: boolean;
   readonly revertOffscreenSky?: boolean;
   readonly revertSingleLayer?: boolean;
+  /** M6 §2.4 previous-frame jittered ViewProjection for refraction/reflection virtual MV contract. */
+  readonly prevViewProjection?: Float32Array | null;
+  readonly hasReflVirtualMotionIn?: boolean;
+  readonly revertOpticalVmotion?: boolean;
 }
 
 export function packSolidGlassParams(
@@ -116,7 +120,10 @@ export function packSolidGlassParams(
     (input.revertDoubleFog ? 8 : 0) |
     (input.revertOffscreenSky ? 16 : 0) |
     (input.revertSingleLayer ? 32 : 0) |
-    (input.hasSharc ? 64 : 0);
+    (input.hasSharc ? 64 : 0) |
+    (input.prevViewProjection != null ? 128 : 0) |
+    (input.revertOpticalVmotion ? 256 : 0) |
+    (input.hasReflVirtualMotionIn ? 512 : 0);
   const maxTiles = Math.min(Math.max(input.maxActiveTiles ?? 65535, 64), 65535) >>> 0;
   u32[47] = (lightCount >>> 0) | (maxTiles << 16);
 
@@ -144,6 +151,10 @@ export function packSolidGlassParams(
     f32[b + 15] = Math.max(l.radius ?? 0.01, 0.01);
   }
   u32[48 + 14] = (input.nestedColsMask ?? 0xffffffff) >>> 0;
+  // WGSL SolidGlassParams: invVP(0..15) + VP(16..31) + 4*vec4(32..47) + punctual[3](48..95) -> prev_view_proj starts at float 96 (384 B).
+  if (input.prevViewProjection != null) {
+    f32.set(input.prevViewProjection.subarray(0, 16), 96);
+  }
   return out;
 }
 
@@ -330,14 +341,30 @@ struct SolidGlassParams {
   sun_irr_sky_scale: vec4f,
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
+  prev_view_proj: mat4x4f,
 }
 
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
 @group(0) @binding(1) var glass_depth: texture_depth_2d;
 @group(0) @binding(4) var active_tiles_out: texture_storage_2d<r32uint, write>;
 @group(0) @binding(5) var<storage, read_write> indirect_args: array<atomic<u32>>;
+@group(0) @binding(7) var refl_vmotion_in: texture_2d<f32>;
+@group(0) @binding(8) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
 
 var<workgroup> wg_sub_mask: atomic<u32>;
+
+fn classify_init_vmotion(p: vec2u, dims: vec2u) {
+  var vm = vec4f(0.0);
+  if ((params.dims_flags.z & 512u) != 0u) {
+    let rdims = max(vec2i(textureDimensions(refl_vmotion_in)), vec2i(1));
+    let uv = (vec2f(p) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
+    let rp = clamp(vec2i(uv * vec2f(rdims)), vec2i(0), rdims - vec2i(1));
+    vm = textureLoad(refl_vmotion_in, rp, 0);
+  }
+  if (all(p < textureDimensions(optical_vmotion_out))) {
+    textureStore(optical_vmotion_out, vec2i(p), vm);
+  }
+}
 
 // Each 8x8 workgroup inspects a 16x16 pixel block (four 8x8 tiles, 2x2 depth taps per thread, 0 HDR reads/writes).
 @compute @workgroup_size(8, 8)
@@ -355,20 +382,17 @@ fn main(
   let dims = params.dims_flags.xy;
   let base_px = id.xy * 2u;
   var has_glass = false;
-  if (base_px.x < dims.x && base_px.y < dims.y) {
-    let d00 = textureLoad(glass_depth, vec2i(base_px), 0);
-    has_glass = d00 > 0.0 && d00 <= 1.0;
-    if (!has_glass && base_px.x + 1u < dims.x) {
-      let d10 = textureLoad(glass_depth, vec2i(base_px + vec2u(1u, 0u)), 0);
-      has_glass = d10 > 0.0 && d10 <= 1.0;
-    }
-    if (!has_glass && base_px.y + 1u < dims.y) {
-      let d01 = textureLoad(glass_depth, vec2i(base_px + vec2u(0u, 1u)), 0);
-      has_glass = d01 > 0.0 && d01 <= 1.0;
-    }
-    if (!has_glass && base_px.x + 1u < dims.x && base_px.y + 1u < dims.y) {
-      let d11 = textureLoad(glass_depth, vec2i(base_px + vec2u(1u, 1u)), 0);
-      has_glass = d11 > 0.0 && d11 <= 1.0;
+  for (var oy = 0u; oy < 2u; oy++) {
+    for (var ox = 0u; ox < 2u; ox++) {
+      let p = base_px + vec2u(ox, oy);
+      if (all(p < dims)) {
+        let d = textureLoad(glass_depth, vec2i(p), 0);
+        let is_g = d > 0.0 && d <= 1.0;
+        if (is_g) {
+          has_glass = true;
+        }
+        classify_init_vmotion(p, dims);
+      }
     }
   }
   if (has_glass) {
@@ -435,6 +459,7 @@ struct SolidGlassParams {
   sun_irr_sky_scale: vec4f,
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
+  prev_view_proj: mat4x4f,
 }
 
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
@@ -444,6 +469,8 @@ struct SolidGlassParams {
 @group(0) @binding(4) var active_tiles_out: texture_storage_2d<r32uint, write>;
 @group(0) @binding(5) var<storage, read_write> indirect_args: array<atomic<u32>>;
 ${lightingTerms ? "@group(0) @binding(6) var<storage, read_write> trans_terms: array<vec2u>;" : ""}
+@group(0) @binding(7) var refl_vmotion_in: texture_2d<f32>;
+@group(0) @binding(8) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
 
 var<workgroup> wg_sub_mask_lt: atomic<u32>;
 
@@ -467,6 +494,16 @@ fn main(
       let p = base_px + vec2u(ox, oy);
       if (all(p < dims)) {
         let px = vec2i(p);
+        var vm_init = vec4f(0.0);
+        if ((params.dims_flags.z & 512u) != 0u) {
+          let rdims = max(vec2i(textureDimensions(refl_vmotion_in)), vec2i(1));
+          let uv_i = (vec2f(p) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
+          let rp = clamp(vec2i(uv_i * vec2f(rdims)), vec2i(0), rdims - vec2i(1));
+          vm_init = textureLoad(refl_vmotion_in, rp, 0);
+        }
+        if (all(p < textureDimensions(optical_vmotion_out))) {
+          textureStore(optical_vmotion_out, px, vm_init);
+        }
         let g_rz = textureLoad(glass_depth, px, 0);
         if (g_rz > 0.0 && g_rz <= 1.0) {
           has_g = true;
@@ -544,6 +581,7 @@ struct SolidGlassParams {
   sun_irr_sky_scale: vec4f,
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
+  prev_view_proj: mat4x4f,
 }
 
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
@@ -1448,7 +1486,8 @@ fn main(
 
       trace_records_out[rec_base] = vec4u(th_rgb9e5, final_code, refl_code, tr_oct_encode(ray_d));
       trace_records_out[rec_base + 1u] = vec4u(bitcast<u32>(ray_o.x), bitcast<u32>(ray_o.y), bitcast<u32>(ray_o.z), out_meta);
-      trace_records_out[rec_base + 2u] = vec4u(extra_rad_rgb9e5, exact_punc0_bits | punc0_tint_rgb24, tr_pack_rgb9e5(extra_refl_rgb), 0u);
+      let vm_trace_meta = (primary_flags & 8u) | (((state_bits >> 24u) & 3u) << 4u);
+      trace_records_out[rec_base + 2u] = vec4u(extra_rad_rgb9e5, exact_punc0_bits | punc0_tint_rgb24, tr_pack_rgb9e5(extra_refl_rgb), vm_trace_meta);
   }
 }
 `;
@@ -1830,6 +1869,7 @@ struct SolidGlassParams {
   sun_irr_sky_scale: vec4f,
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
+  prev_view_proj: mat4x4f,
 }
 
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
@@ -1847,6 +1887,7 @@ struct SolidGlassParams {
 ${lightingTerms ? "@group(0) @binding(12) var<storage, read_write> trans_terms: array<vec2u>;" : ""}
 @group(0) @binding(13) var active_tiles_tex: texture_2d<u32>;
 @group(0) @binding(14) var<storage, read> trace_records_in: array<vec4u>;
+@group(0) @binding(15) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
 
 fn glass_oct_decode(e: vec2f) -> vec3f {
   var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
@@ -2377,6 +2418,12 @@ fn main(
   var trans_contrib = vec3f(0.0);
   var extra_refl_rgb = vec3f(0.0);
   var exact_sun_mode = 0u;
+  var vm_refract_pos = vec3f(0.0);
+  var vm_refract_valid = false;
+  var vm_refl_dist = 12.0;
+  var vm_had_tir = false;
+  var vm_multi_slab = false;
+  var vm_has_disp = false;
   let rec_base = (wg_id.x * 64u + lid) * 3u;
 
   ${
@@ -2388,6 +2435,8 @@ fn main(
     let rec2 = trace_records_in[rec_base + 2u];
     let extra_rad_709 = glass_unpack_rgb9e5(rec2.x);
     let exact_punc0_packed = rec2.y;
+    vm_had_tir = (rec2.w & 8u) != 0u;
+    vm_multi_slab = ((rec2.w >> 4u) & 3u) > 0u;
 
     var throughput = glass_unpack_rgb9e5(rec0.x);
     let final_code = rec0.y;
@@ -2409,6 +2458,7 @@ fn main(
       let s_rz = textureLoad(opaque_depth, spx, 0);
       let p_refl_0 = glass_reconstruct_world(vec2u(spx), dims, max(s_rz, 1.0e-5));
       let t_rf = max(length(p_refl_0 - refl_origin), 0.02);
+      vm_refl_dist = t_rf;
       let pr_rf = glass_try_project_prefog(refl_origin + refl_dir * t_rf, refl_origin, rough, dims);
       if (pr_rf.w > 0.5) {
         refl_rad = pr_rf.rgb;
@@ -2417,6 +2467,7 @@ fn main(
     } else if (refl_code < 0xfffffffcu && (params.dims_flags.z & 16u) == 0u) {
       let post_r = glass_intersect_code_tri(refl_origin, refl_dir, refl_code);
       let t_rw = select(2.5, post_r.hitT, post_r.valid);
+      vm_refl_dist = t_rw;
       let p_rw = refl_origin + refl_dir * t_rw;
       let pr_rw = glass_try_project_prefog(p_rw, refl_origin, rough, dims);
       if (pr_rw.w > 0.5) {
@@ -2498,6 +2549,8 @@ fn main(
         let spx_f = clamp(vec2i(sx_f, sy_f), vec2i(0), vec2i(dims) - vec2i(1));
         let s_rz_f = textureLoad(opaque_depth, spx_f, 0);
         let p_bg_f = glass_reconstruct_world(vec2u(spx_f), dims, max(s_rz_f, 1.0e-5));
+        vm_refract_pos = p_bg_f;
+        vm_refract_valid = true;
         final_hit_t = max(length(p_bg_f - ray_o_rec), 0.005);
         final_geom_n = -ray_d_rec;
         let pr_s = glass_try_project_prefog(p_bg_f, p_exit_px, cur_rough, dims);
@@ -2507,14 +2560,20 @@ fn main(
           bg_g = glass_apply_media_segment(textureLoad(pre_fog_hdr, spx_f, 0).rgb, p_exit_px, p_bg_f);
         }
       } else if (final_code == 0xfffffffeu) {
+        vm_refract_pos = p_exit_px + d_air_px * 100.0;
+        vm_refract_valid = true;
         bg_g = glass_sample_escaped_sky(d_air_px, cur_rough);
       } else {
         let post_c = glass_intersect_code_tri(ray_o_rec, ray_d_rec, final_code);
         if (!post_c.valid) {
+          vm_refract_pos = p_exit_px + d_air_px * 100.0;
+          vm_refract_valid = true;
           bg_g = glass_sample_sky(d_air_px, cur_rough);
         } else {
           final_hit_t = post_c.hitT;
           let p_hit_0 = ray_o_rec + ray_d_rec * post_c.hitT;
+          vm_refract_pos = p_hit_0;
+          vm_refract_valid = true;
           let wnrms = glass_decode_tri_normals(post_c);
           final_geom_n = wnrms.worldGeomNormal;
           let pr_f = glass_try_project_prefog(p_hit_0, p_exit_px, cur_rough, dims);
@@ -2566,6 +2625,7 @@ fn main(
         }
       }
       if (has_disp_px && raw_slab > 1.0e-5 && disp0 > 1.0e-4 && ior > 1.001) {
+        vm_has_disp = true;
         var term_709 = throughput * max(eengine_linear_rec2020_to_rec709(bg_g), vec3f(0.0));
         let delta_n = (ior - 1.0) * (disp0 * 0.05);
         let ior_r = max(1.001, ior - 0.305 * delta_n);
@@ -2630,6 +2690,8 @@ fn main(
     var bg_sample = textureLoad(post_fog_hdr, px, 0).rgb;
     if (op_rz > 0.0 && op_rz < g_rz) {
       let p_bg = glass_reconstruct_world(pixel, dims, op_rz);
+      vm_refract_pos = p_bg;
+      vm_refract_valid = true;
       bg_sample = glass_apply_media_segment(textureLoad(pre_fog_hdr, px, 0).rgb, p_entry, p_bg);
     }
     let bg_s_709 = max(eengine_linear_rec2020_to_rec709(bg_sample), vec3f(0.0));
@@ -2733,6 +2795,101 @@ fn main(
     vec3f(65504.0)
   );
   textureStore(output_hdr, px, vec4f(final_rgb, post_bg.a));
+
+  // M6 §2.4 Optical Parallax Virtual MV Contract (rgba16float: xy = jittered v_virt_uv, z = w_dom, w = opt_reactive).
+  // Virtual points MUST project along the incoming camera ray (p_entry - v_dir * d) so static frames produce
+  // exact v_virt_uv == jitter_delta_uv (0 unjittered MV, 0 speckle) and translating cameras follow 1st-order
+  // optical parallax depth (1 / (z_entry + d)). Difference against p_entry prev UV cancels Halton jitter
+  // identically to 0.0 px on static cameras, cleanly gating curved-lens / TIR reactivity to actual camera motion.
+  var out_vm = vec4f(0.0);
+  if ((params.dims_flags.z & 128u) != 0u && (params.dims_flags.z & 256u) == 0u) {
+    let curr_uv_vm = (vec2f(pixel) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
+    let luma_w = vec3f(0.2126, 0.7152, 0.0722);
+    let refl_lum = max(dot(front_refl_contrib, luma_w), 0.0);
+    let trans_lum = max(dot(trans_contrib, luma_w), 0.0);
+    let total_opt_lum = max(refl_lum + trans_lum, 1.0e-5);
+    let w_f = clamp(refl_lum / total_opt_lum, 0.0, 1.0);
+
+    let s_clip = params.prev_view_proj * vec4f(p_entry, 1.0);
+    let s_valid = s_clip.w > 1.0e-4;
+    let s_prev_uv = select(curr_uv_vm, vec2f(s_clip.x / s_clip.w * 0.5 + 0.5, 0.5 - s_clip.y / s_clip.w * 0.5), s_valid);
+    let v_surf_uv = curr_uv_vm - s_prev_uv;
+
+    let p_probe = p_entry - v_dir * 2.0;
+    let pr_clip = params.prev_view_proj * vec4f(p_probe, 1.0);
+    let pr_valid = pr_clip.w > 1.0e-4 && s_valid;
+    let pr_prev_uv = select(s_prev_uv, vec2f(pr_clip.x / pr_clip.w * 0.5 + 0.5, 0.5 - pr_clip.y / pr_clip.w * 0.5), pr_valid);
+    let probe_parallax_px = length((pr_prev_uv - s_prev_uv) * vec2f(dims));
+    let motion_gate = smoothstep(0.05, 0.45, probe_parallax_px);
+
+    let p_refl_virt = p_entry - v_dir * clamp(vm_refl_dist, 0.05, 80.0);
+    let r_clip = params.prev_view_proj * vec4f(p_refl_virt, 1.0);
+    let r_valid = r_clip.w > 1.0e-4;
+    let r_prev_uv = select(curr_uv_vm, vec2f(r_clip.x / r_clip.w * 0.5 + 0.5, 0.5 - r_clip.y / r_clip.w * 0.5), r_valid);
+    let v_refl_uv = curr_uv_vm - r_prev_uv;
+
+    if (is_thin) {
+      // Thin-walled sheet (thickness == 0): background keeps opaque MV (opt_reactive = 0);
+      // grazing Fresnel reflection mixes reflection virtual MV & raises opt_reactive in dual-lobe transition.
+      let refl_dom = smoothstep(0.32, 0.72, w_f) * select(0.0, 1.0, r_valid);
+      let dual_lobe_react = smoothstep(0.14, 0.48, w_f) * (1.0 - smoothstep(0.75, 0.95, w_f)) * 0.78 * motion_gate;
+      out_vm = vec4f(select(vec2f(0.0), v_refl_uv, refl_dom > 0.01), refl_dom, dual_lobe_react);
+    } else if (vm_had_tir || vm_multi_slab) {
+      // TIR or nested multi-slab complex optical path: emit glass surface MV during camera motion so TSR
+      // moves the lens/rim with the glass instead of inheriting background wall MV, plus high opt_reactive.
+      out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), clamp(0.78 + 0.22 * w_f, 0.0, 1.0) * motion_gate);
+    } else if (vm_refract_valid) {
+      let refr_vec = vm_refract_pos - p_entry;
+      let refr_dist = clamp(length(refr_vec), 0.05, 80.0);
+      let bend_cos = dot(refr_vec / max(length(refr_vec), 1.0e-5), -v_dir);
+      // Measure 1-px entry surface normal curvature from glass_gbuf so curved crystal spheres/lenses
+      // are detected EVERYWHERE — including the optical-axis center where bend_cos == 1.0 yet a convex
+      // lens still forms an inverted real image that moves with the sphere rather than the far background.
+      let px_r = select(
+        max(px - vec2i(1, 0), vec2i(0)),
+        min(px + vec2i(1, 0), vec2i(dims) - vec2i(1)),
+        px.x + 1 < i32(dims.x) && textureLoad(glass_depth, px + vec2i(1, 0), 0) > 0.0
+      );
+      let px_b = select(
+        max(px - vec2i(0, 1), vec2i(0)),
+        min(px + vec2i(0, 1), vec2i(dims) - vec2i(1)),
+        px.y + 1 < i32(dims.y) && textureLoad(glass_depth, px + vec2i(0, 1), 0) > 0.0
+      );
+      let nr_raw = glass_oct_decode(unpack2x16snorm(textureLoad(glass_gbuf, px_r, 0).x));
+      let nb_raw = glass_oct_decode(unpack2x16snorm(textureLoad(glass_gbuf, px_b, 0).x));
+      let nr = select(nr_raw, -nr_raw, dot(nr_raw, v_dir) < 0.0);
+      let nb = select(nb_raw, -nb_raw, dot(nb_raw, v_dir) < 0.0);
+      let surf_curv =
+        select(0.0, length(n1 - nr), textureLoad(glass_depth, px_r, 0) > 0.0) +
+        select(0.0, length(n1 - nb), textureLoad(glass_depth, px_b, 0) > 0.0);
+      let curved_lens = smoothstep(0.002, 0.008, surf_curv);
+      let flatness = smoothstep(0.88, 0.985, bend_cos) * (1.0 - curved_lens);
+      let p_refr_virt = p_entry - v_dir * (refr_dist * flatness);
+      let bg_clip = params.prev_view_proj * vec4f(p_refr_virt, 1.0);
+      let bg_valid = bg_clip.w > 1.0e-4;
+      let bg_prev_uv = select(curr_uv_vm, vec2f(bg_clip.x / bg_clip.w * 0.5 + 0.5, 0.5 - bg_clip.y / bg_clip.w * 0.5), bg_valid);
+      let v_refr_uv = curr_uv_vm - bg_prev_uv;
+      let bend_react = max(smoothstep(0.97, 0.78, bend_cos) * 0.78, curved_lens * 0.96) * motion_gate;
+      if (w_f < 0.55 && bg_valid) {
+        let base_dom = clamp((1.0 - w_f - 0.25) / 0.55, 0.0, 1.0);
+        // Curved lenses override opaque background wall MV with lens surface MV during motion.
+        let w_dom = max(base_dom, (1.0 - flatness) * motion_gate);
+        let opt_react = max((select(0.06, 0.28, vm_has_disp) + smoothstep(0.25, 0.55, w_f) * 0.45) * motion_gate, bend_react);
+        out_vm = vec4f(v_refr_uv, w_dom, clamp(opt_react, 0.0, 1.0));
+      } else if (r_valid) {
+        let w_dom = max(clamp((w_f - 0.35) / 0.55, 0.0, 1.0), (1.0 - flatness) * motion_gate);
+        let mv_out = mix(v_surf_uv, v_refl_uv, flatness);
+        out_vm = vec4f(mv_out, w_dom, clamp(max((1.0 - w_f) * 0.65 * motion_gate, bend_react), 0.0, 1.0));
+      } else {
+        out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.92 * motion_gate);
+      }
+    } else {
+      out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.75 * motion_gate);
+    }
+  }
+  if (all(pixel < textureDimensions(optical_vmotion_out))) {
+    textureStore(optical_vmotion_out, px, out_vm);
+  }
   ${
     lightingTerms
       ? `{

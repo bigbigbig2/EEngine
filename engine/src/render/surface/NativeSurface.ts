@@ -143,9 +143,11 @@ export interface NativeSurfaceFrame {
   readonly reactive?: GPUTexture;
   /** Whether temporal anti-aliasing / reconstruction is active this frame. */
   readonly temporalActive?: boolean;
-  /** Texture LOD bias in mips (log2 internal / output width when upscaling, else 0):
+  /** Texture LOD bias in mips (`log2(s) - 0.25` when converged, `0` under `t2.mip-bias-zero`):
    * materials pick the mip of the output pixel footprint, not the internal one. */
   readonly mipBias?: number;
+  /** M6 §2.3 pre-GBuffer de-occlusion safety factor (`r8unorm`, 0=disoccluded -> gradScale=1, 1=converged). */
+  readonly mipSafety?: GPUTexture;
   /** Temporal owns production Seed outputs and successful-submit view roles. */
   readonly temporal?: {
     readonly seed: GPUTexture;
@@ -349,6 +351,8 @@ export class NativeSurface {
   private scheme2bClosureClearedFrameIndex = -1;
   private dummyClosurePool: GPUBuffer | null = null;
   private dummyClosureCtrl: GPUBuffer | null = null;
+  private neutralMipSafetyTexture: GPUTexture | null = null;
+  private neutralMipSafetyView: GPUTextureView | null = null;
   private closureCompactIndirect: GPUBuffer | null = null;
   private closureWatermarkReadback: GPUBuffer | null = null;
   private closureWatermarkState: "idle" | "copied" | "mapping" = "idle";
@@ -1090,6 +1094,23 @@ export class NativeSurface {
     return this.neutralCanopyVolume;
   }
 
+  private ensureNeutralMipSafetyView(): GPUTextureView {
+    if (this.neutralMipSafetyView !== null) {
+      return this.neutralMipSafetyView;
+    }
+    const tex = this.device.createTexture({
+      label: "NativeSurface/neutral mip safety 1x1",
+      size: [1, 1],
+      format: "r8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    this.device.queue.writeTexture({ texture: tex }, new Uint8Array([255]), { bytesPerRow: 256 }, [1, 1, 1]);
+    this.neutralMipSafetyTexture = tex;
+    this.neutralMipSafetyView = tex.createView();
+    this.track(tex, "texture", 1);
+    return this.neutralMipSafetyView;
+  }
+
   /** Neutral 1x1x1 white (1.0) 2d-array texture for Group 1 @binding(26) local contact shadow mask. */
   get neutralLocalContactShadowEntry(): GPUBindGroupEntry {
     if (this.destroyed) {
@@ -1513,6 +1534,7 @@ export class NativeSurface {
         frame.depth,
         frame.background,
         frame.reactive,
+        frame.mipSafety ?? null,
         frame.preExposure,
         frame.camera,
         frame.generationSource,
@@ -1851,7 +1873,8 @@ export class NativeSurface {
             OPAQUE_DEFERRED_RT1_BINDING,
             OPAQUE_DEFERRED_RT2_BINDING,
             OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
-            ...(usesColdInstances ? [16] : [])
+            ...(usesColdInstances ? [16] : []),
+            18
           ]
         : [
             0,
@@ -1865,7 +1888,8 @@ export class NativeSurface {
                   OPAQUE_DEFERRED_RT0_BINDING,
                   OPAQUE_DEFERRED_RT1_BINDING,
                   OPAQUE_DEFERRED_RT2_BINDING,
-                  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING
+                  OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
+                  18
                 ]
               : [7]),
             ...(this.reactive && !isDeferred ? [8] : []),
@@ -2277,6 +2301,11 @@ export class NativeSurface {
       if (frame.geometry.sourceInstances !== undefined) {
         geometryEntries.push({ binding: 16, resource: { buffer: frame.geometry.sourceInstances } });
       }
+      const mipSafetyView =
+        frame.mipSafety !== undefined
+          ? createNativeTextureView(frame.mipSafety)
+          : this.ensureNeutralMipSafetyView();
+      geometryEntries.push({ binding: 18, resource: mipSafetyView });
       const microGeometryEntries: GPUBindGroupEntry[] =
         microVisAttrBuffer !== undefined
           ? [
@@ -2294,7 +2323,8 @@ export class NativeSurface {
                 : []),
               ...(frame.geometry.sourceInstances !== undefined
                 ? [{ binding: 16, resource: { buffer: frame.geometry.sourceInstances } }]
-                : [])
+                : []),
+              { binding: 18, resource: mipSafetyView }
             ]
           : [];
       const lightingEntries = [
@@ -3104,6 +3134,11 @@ export class NativeSurface {
         this.neutralLocalContactTexture = null;
       }
       this.neutralLocalContactEntry = null;
+      if (this.neutralMipSafetyTexture !== null) {
+        this.releaseResource(this.neutralMipSafetyTexture);
+        this.neutralMipSafetyTexture = null;
+      }
+      this.neutralMipSafetyView = null;
       if (this.ltcGgxLutBuffer !== null) {
         this.releaseResource(this.ltcGgxLutBuffer);
         this.ltcGgxLutBuffer = null;

@@ -14,6 +14,13 @@ import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { AppearanceRenderDescriptor } from "../../gpu/AppearanceProgramRegistry.js";
 import { NATIVE_AMBIENT_FILL_BINDING, NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../../gpu/FinalPixelAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
+import { HOT_CULL_CLUSTER_WORDS } from "../../gpu/ResidentClusterAbi.js";
+import {
+  VIEW_GEOMETRY_BIN_HEADER_WORDS,
+  VIEW_GEOMETRY_BIN_WORDS,
+  VIEW_GEOMETRY_WGSL
+} from "../../gpu/ViewGeometryAbi.js";
 import { localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { AMBIENT_FILL_WGSL } from "../ambient_fill.js";
 import {
@@ -84,11 +91,12 @@ export const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
 ];
 
 /**
- * Wave 5.3 Post-TSR Single-Pass Separate Translucency blend state (`rgba16float`, 100% WebGPU Core,
- * zero `float32-blendable` dependency).
- * Identical Porter-Duff Over math works BOTH for:
- *   - `renderScale == 1.0`: direct blend onto `postTranslucencyHdr` loaded with opaque HDR
- *   - `renderScale < 1.0`: offscreen clear `[0, 0, 0, 1]` -> accumulates `(L_premul, T = prod(1 - alpha))`
+ * Wave 5.3 + M6 §2.6 Post-TSR Single-Pass Separate Translucency MRT (`rgba16float + rgba16float + rg16float` = 20 B/px <= 32 B Core):
+ *   - Location 0 (`rgba16float`): Porter-Duff Over `(L_premul, T = prod(1 - alpha))`
+ *   - Location 1 (`rgba16float`, additive): `(v_px.x * w, v_px.y * w, w, |v_px|^2 * w)` -> exact alpha-weighted
+ *     mean 3D velocity & multi-layer velocity variance (`sigma_v == 0` for single layer / co-moving hollow shells,
+ *     `sigma_v > 0` for overlapping counter-moving layers -> automatic multi-layer conflict guard!).
+ *   - Location 2 (`rg16float`, max): `(fragment.position.z, alpha)` -> exact frontmost Reverse-Z transparent depth.
  */
 export const NATIVE_SEPARATE_TRANSLUCENCY_TARGETS: readonly GPUColorTargetState[] = [
   {
@@ -97,18 +105,27 @@ export const NATIVE_SEPARATE_TRANSLUCENCY_TARGETS: readonly GPUColorTargetState[
       color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
       alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" }
     }
+  },
+  {
+    format: "rgba16float",
+    blend: {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" }
+    }
+  },
+  {
+    format: "rg16float",
+    blend: {
+      color: { srcFactor: "one", dstFactor: "one", operation: "max" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "max" }
+    }
   }
 ];
 
 /**
- * Card I/TSR-b (`R5`, Scope 370): Subpixel jitter-compensated 9-tap deringed Lanczos2 upsample +
- * linear premultiplied `(L, T)` temporal stabilization over immutable Post-TSR `opaque_hdr` into
- * fresh transient `output_hdr` (`rgba16float`, 100% WebGPU Core: 3 read textures <= 16, 2 storage writes <= 4).
- *
- * Fast-path bypass: uncovered opaque pixels (`a >= 0.999 && rgb <= 1e-6` in 5-tap cross and history)
- * immediately copy `opaque_hdr` with zero Lanczos2 work. Static/slow cameras accumulate across the Halton
- * cycle (`alpha = 0.25`, tightly clamped to current 3x3 `[min9, max9]`); moving cameras ramp `alpha -> 1.0`
- * for zero foreground-glass parallax ghosting while keeping sharp deringed Lanczos2 reconstruction.
+ * M6 §2.6 (`R5`, Scope 370): 1.0x output-domain Separate Translucency true 3D MV Catmull-Rom reprojection,
+ * frontmost depth occlusion check, 3x3 variance clamp, and multi-layer velocity-variance conflict guard
+ * (100% WebGPU Core: 6 read textures <= 16, 3 write storage textures <= 4, 2 storage buffers <= 8).
  */
 export const SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL = /* wgsl */ `
 struct SeparateCompositeParams {
@@ -118,8 +135,10 @@ struct SeparateCompositeParams {
   downscale: vec2f,
   alpha_blend: f32,
   history_valid: u32,
-  pad0: u32,
+  flags: u32, // bit 0: t2_passthrough, bit 1: revert_r5_motion_reproj
   pad1: u32,
+  jitter_delta_uv: vec2f,
+  pad2: vec2f,
 }
 
 @group(0) @binding(0) var opaque_hdr: texture_2d<f32>;
@@ -130,6 +149,11 @@ struct SeparateCompositeParams {
 @group(0) @binding(5) var<storage, read> prior_exposure: array<f32>;
 @group(0) @binding(6) var output_hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var next_separate_history: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var separate_vel_accum: texture_2d<f32>;
+@group(0) @binding(9) var separate_depth_max: texture_2d<f32>;
+@group(0) @binding(10) var prev_separate_depth: texture_2d<f32>;
+@group(0) @binding(11) var next_separate_depth: texture_storage_2d<r16float, write>;
+@group(0) @binding(12) var linear_clamp: sampler;
 
 fn sep_lanczos2_sq(x2: f32) -> f32 {
   let d = min(x2, 4.0);
@@ -142,6 +166,44 @@ fn sep_is_empty(s: vec4f) -> bool {
   return s.a >= 0.999 && (s.r + s.g + s.b) <= 1.0e-6;
 }
 
+fn sep_sample_history_cr5(uv: vec2f, out_dims: vec2u) -> vec4f {
+  let tex_size = vec2f(out_dims);
+  let inv_size = vec2f(1.0) / max(tex_size, vec2f(1.0));
+  let sample_pos = uv * tex_size;
+  let nearest = round(sample_pos - vec2f(0.5));
+  if (all(abs((sample_pos - vec2f(0.5)) - nearest) < vec2f(2.0e-3))) {
+    let exact = clamp(vec2i(nearest), vec2i(0), vec2i(out_dims) - vec2i(1));
+    return textureLoad(prev_separate_history, exact, 0);
+  }
+  let tc1 = floor(sample_pos - vec2f(0.5)) + vec2f(0.5);
+  let f = sample_pos - tc1;
+  let f2 = f * f;
+  let f3 = f2 * f;
+  let w0 = f2 - 0.5 * (f3 + f);
+  let w1 = 1.5 * f3 - 2.5 * f2 + vec2f(1.0);
+  let w3 = 0.5 * (f3 - f2);
+  let w2 = vec2f(1.0) - w0 - w1 - w3;
+  let w12 = w1 + w2;
+  let tc0 = (tc1 - vec2f(1.0)) * inv_size;
+  let tc3 = (tc1 + vec2f(2.0)) * inv_size;
+  let tc12 = (tc1 + w2 / max(w12, vec2f(1.0e-5))) * inv_size;
+
+  let s0 = textureSampleLevel(prev_separate_history, linear_clamp, vec2f(tc12.x, tc0.y), 0.0);
+  let s1 = textureSampleLevel(prev_separate_history, linear_clamp, vec2f(tc0.x, tc12.y), 0.0);
+  let s2 = textureSampleLevel(prev_separate_history, linear_clamp, vec2f(tc12.x, tc12.y), 0.0);
+  let s3 = textureSampleLevel(prev_separate_history, linear_clamp, vec2f(tc3.x, tc12.y), 0.0);
+  let s4 = textureSampleLevel(prev_separate_history, linear_clamp, vec2f(tc12.x, tc3.y), 0.0);
+  let cw0 = w12.x * w0.y;
+  let cw1 = w0.x * w12.y;
+  let cw2 = w12.x * w12.y;
+  let cw3 = w3.x * w12.y;
+  let cw4 = w12.x * w3.y;
+  let res = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(cw0 + cw1 + cw2 + cw3 + cw4, 1.0e-5);
+  let cmin = min(min(min(s0, s1), min(s2, s3)), s4);
+  let cmax = max(max(max(s0, s1), max(s2, s3)), s4);
+  return clamp(res, cmin, cmax);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   if (any(gid.xy >= params.output_dims)) {
@@ -152,6 +214,22 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   let in_dims = vec2i(params.internal_dims);
   let max_in = max(in_dims - vec2i(1), vec2i(0));
 
+  // T2 zero-history jittered reference mode: composite raw jitter-aligned sample without temporal history or shift.
+  if ((params.flags & 1u) != 0u) {
+    let raw_coord = clamp(pixel, vec2i(0), max_in);
+    let raw_sep = clamp(textureLoad(separate_hdr, raw_coord, 0), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));
+    let raw_z = textureLoad(separate_depth_max, raw_coord, 0).x;
+    textureStore(next_separate_history, pixel, raw_sep);
+    textureStore(next_separate_depth, pixel, vec4f(raw_z, 0.0, 0.0, 0.0));
+    if (sep_is_empty(raw_sep)) {
+      textureStore(output_hdr, pixel, opaque);
+    } else {
+      let composed = clamp(raw_sep.rgb + raw_sep.a * opaque.rgb, vec3f(0.0), vec3f(65504.0));
+      textureStore(output_hdr, pixel, vec4f(composed, opaque.a));
+    }
+    return;
+  }
+
   let src_pos = (vec2f(gid.xy) + vec2f(0.5)) * params.downscale + params.jitter_px;
   let center_in = clamp(vec2i(floor(src_pos)), vec2i(0), max_in);
 
@@ -160,25 +238,20 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   let cR = textureLoad(separate_hdr, clamp(center_in + vec2i(1, 0), vec2i(0), max_in), 0);
   let cU = textureLoad(separate_hdr, clamp(center_in + vec2i(0, -1), vec2i(0), max_in), 0);
   let cD = textureLoad(separate_hdr, clamp(center_in + vec2i(0, 1), vec2i(0), max_in), 0);
-  let prev_h = select(
-    vec4f(0.0, 0.0, 0.0, 1.0),
-    textureLoad(prev_separate_history, pixel, 0),
-    params.history_valid != 0u
-  );
   if (
     sep_is_empty(c0) &&
     sep_is_empty(cL) &&
     sep_is_empty(cR) &&
     sep_is_empty(cU) &&
-    sep_is_empty(cD) &&
-    sep_is_empty(prev_h)
+    sep_is_empty(cD)
   ) {
     textureStore(next_separate_history, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
+    textureStore(next_separate_depth, pixel, vec4f(0.0));
     textureStore(output_hdr, pixel, opaque);
     return;
   }
 
-  // Exact jitter-compensated 3x3 Lanczos2 reconstruction with 2x2 center deringing clamp.
+  // Exact jitter-compensated 3x3 Lanczos2 reconstruction + 3x3 variance statistics + frontmost depth dilation.
   let base_pos = vec2f(center_in) + vec2f(0.5);
   let frac = src_pos - base_pos;
   let step_x = select(-1, 1, frac.x >= 0.0);
@@ -190,6 +263,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   var max2 = vec4f(0.0);
   var min9 = vec4f(65504.0);
   var max9 = vec4f(0.0);
+  var m1 = vec4f(0.0);
+  var m2 = vec4f(0.0);
+  var front_z = 0.0;
+  var best_vel_coord = center_in;
 
   for (var dy = -1; dy <= 1; dy++) {
     for (var dx = -1; dx <= 1; dx++) {
@@ -197,6 +274,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       let s = clamp(textureLoad(separate_hdr, coord, 0), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));
       min9 = min(min9, s);
       max9 = max(max9, s);
+      m1 += s;
+      m2 += s * s;
       if ((dx == 0 || dx == step_x) && (dy == 0 || dy == step_y)) {
         min2 = min(min2, s);
         max2 = max(max2, s);
@@ -205,28 +284,86 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       let w = sep_lanczos2_sq(dot(off, off));
       acc += s * w;
       wsum += w;
+
+      let dm = textureLoad(separate_depth_max, coord, 0);
+      if (dm.x > front_z) {
+        front_z = dm.x;
+        best_vel_coord = coord;
+      }
     }
   }
   var sep_curr = clamp(c0, vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));
   if (wsum > 1.0e-5) {
     sep_curr = clamp(acc / wsum, min2, max2);
   }
+  let mean9 = m1 * (1.0 / 9.0);
+  let sigma9 = sqrt(max(m2 * (1.0 / 9.0) - mean9 * mean9, vec4f(0.0)));
 
+  let revert_r5 = (params.flags & 2u) != 0u;
   var sep_final = sep_curr;
-  if (params.history_valid != 0u && params.alpha_blend < 0.999) {
+
+  if (params.history_valid != 0u) {
     let cur_e = pre_exposure[0];
     let pri_e = prior_exposure[0];
     let exp_ok = cur_e > 0.0 && pri_e > 0.0 && cur_e < 1.0e6 && pri_e < 1.0e6;
     let delta_exp = select(1.0, clamp(cur_e / pri_e, 1.0e-4, 1.0e4), exp_ok);
-    let prev_scaled = vec4f(
-      clamp(prev_h.rgb * delta_exp, vec3f(0.0), vec3f(65504.0)),
-      clamp(prev_h.a, 0.0, 1.0)
-    );
-    let prev_clamped = clamp(prev_scaled, min9, max9);
-    sep_final = mix(prev_clamped, sep_curr, clamp(params.alpha_blend, 0.05, 1.0));
+
+    if (revert_r5) {
+      if (params.alpha_blend < 0.999) {
+        let prev_h = textureLoad(prev_separate_history, pixel, 0);
+        let prev_scaled = vec4f(
+          clamp(prev_h.rgb * delta_exp, vec3f(0.0), vec3f(65504.0)),
+          clamp(prev_h.a, 0.0, 1.0)
+        );
+        let prev_clamped = clamp(prev_scaled, min9, max9);
+        sep_final = mix(prev_clamped, sep_curr, clamp(params.alpha_blend, 0.05, 1.0));
+      }
+    } else {
+      // M6 §2.6: true 3D MV Catmull-Rom reprojection + frontmost depth occlusion check + multi-layer conflict guard.
+      let vel_acc = textureLoad(separate_vel_accum, best_vel_coord, 0);
+      let has_mv = vel_acc.z > 1.0e-4 && front_z > 1.0e-6;
+      var v_unjit_uv = vec2f(0.0);
+      var conflict = 0.0;
+      if (has_mv) {
+        let inv_w = 1.0 / vel_acc.z;
+        let mean_v_px = vel_acc.xy * inv_w;
+        let mean_v2 = vel_acc.w * inv_w;
+        let var_v = max(0.0, mean_v2 - dot(mean_v_px, mean_v_px));
+        let sigma_v_px = sqrt(var_v);
+        conflict = smoothstep(0.35, 3.0, sigma_v_px);
+        v_unjit_uv = mean_v_px / max(vec2f(params.internal_dims), vec2f(1.0)) - params.jitter_delta_uv;
+      }
+      let out_uv = (vec2f(gid.xy) + vec2f(0.5)) / max(vec2f(params.output_dims), vec2f(1.0));
+      let hist_uv = out_uv - v_unjit_uv;
+      let in_bounds = all(hist_uv >= vec2f(0.0)) && all(hist_uv < vec2f(1.0));
+      if (has_mv && in_bounds) {
+        let prev_z = textureSampleLevel(
+          prev_separate_depth,
+          linear_clamp,
+          clamp(hist_uv, vec2f(0.5) / vec2f(params.output_dims), vec2f(1.0) - vec2f(0.5) / vec2f(params.output_dims)),
+          0.0
+        ).x;
+        let depth_match = prev_z > 1.0e-6 && abs(front_z - prev_z) <= max(0.10 * max(front_z, prev_z), 2.0e-4);
+        if (depth_match) {
+          let prev_h = sep_sample_history_cr5(hist_uv, params.output_dims);
+          let prev_scaled = vec4f(
+            clamp(prev_h.rgb * delta_exp, vec3f(0.0), vec3f(65504.0)),
+            clamp(prev_h.a, 0.0, 1.0)
+          );
+          let gamma = mix(1.6, 0.65, conflict);
+          let vmin = max(min9, mean9 - sigma9 * gamma);
+          let vmax = min(max9, mean9 + sigma9 * gamma);
+          let prev_clamped = clamp(prev_scaled, vmin, vmax);
+          let eff_alpha = mix(clamp(params.alpha_blend, 0.10, 0.35), 0.88, conflict);
+          sep_final = mix(prev_clamped, sep_curr, eff_alpha);
+        }
+      }
+    }
   }
+
   sep_final = vec4f(clamp(sep_final.rgb, vec3f(0.0), vec3f(65504.0)), clamp(sep_final.a, 0.0, 1.0));
   textureStore(next_separate_history, pixel, sep_final);
+  textureStore(next_separate_depth, pixel, vec4f(front_z, 0.0, 0.0, 0.0));
 
   if (sep_is_empty(sep_final)) {
     textureStore(output_hdr, pixel, opaque);
@@ -234,6 +371,123 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let composed = clamp(sep_final.rgb + sep_final.a * opaque.rgb, vec3f(0.0), vec3f(65504.0));
   textureStore(output_hdr, pixel, vec4f(composed, opaque.a));
+}
+`;
+
+/**
+ * M6 §2.6 (`R5` Deterministic Back-to-Front Painter's Sort):
+ * Sorts each active Separate Translucency `packetBin` slice in `hw_clusters` strictly back-to-front by
+ * camera view-space depth (with deterministic `(instance_slot, descriptor_slot)` tie-breaking) in LDS.
+ * Eliminates non-deterministic GPU `atomicAdd` cull scatter order across overlapping translucent panels
+ * at ~0.005 ms / 0 B VRAM (0 Pass / 0 B when no separate translucency routes exist; 4 storage buffers <= 8).
+ */
+export const SEPARATE_TRANSLUCENCY_SORT_WGSL = /* wgsl */ `
+${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_GEOMETRY_WGSL}
+
+struct SeparateSortView {
+  view_projection: mat4x4f,
+  view_matrix: mat4x4f,
+  camera_position: vec4f,
+  pad: vec4f,
+}
+
+@group(0) @binding(0) var<storage, read_write> hw_clusters: array<ViewClusterRef>;
+@group(0) @binding(1) var<storage, read> bin_control: array<u32>;
+@group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
+@group(0) @binding(3) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(4) var<uniform> view: SeparateSortView;
+@group(0) @binding(5) var<uniform> sort_bins: array<vec4u, 16>;
+
+var<workgroup> wg_depth: array<f32, 256>;
+var<workgroup> wg_ref: array<ViewClusterRef, 256>;
+
+fn sep_sort_u32(idx: u32) -> u32 {
+  let v = sort_bins[idx >> 2u];
+  let c = idx & 3u;
+  if (c == 0u) { return v.x; }
+  if (c == 1u) { return v.y; }
+  if (c == 2u) { return v.z; }
+  return v.w;
+}
+
+fn sep_sort_before(da: f32, ra: ViewClusterRef, db: f32, rb: ViewClusterRef) -> bool {
+  if (abs(da - db) > 1.0e-4) {
+    return da > db; // Farthest linear depth first (back-to-front Porter-Duff Over)
+  }
+  if (ra.instance_slot != rb.instance_slot) {
+    return ra.instance_slot < rb.instance_slot;
+  }
+  return ra.descriptor_slot < rb.descriptor_slot;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_sort(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let num_bins = sep_sort_u32(0u);
+  if (group.x >= num_bins || bin_control[0u] != 0u) {
+    return;
+  }
+  let packet_bin = sep_sort_u32(group.x + 1u);
+  let at = ${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + packet_bin * ${VIEW_GEOMETRY_BIN_WORDS}u;
+  if (at + 1u >= arrayLength(&bin_control)) {
+    return;
+  }
+  let raw_count = bin_control[at];
+  let first = bin_control[at + 1u];
+  if (raw_count <= 1u || first >= arrayLength(&hw_clusters)) {
+    return;
+  }
+  let count = min(min(raw_count, 256u), arrayLength(&hw_clusters) - first);
+  let desc_cap = resident_heap[0u];
+  let inst_cap = arrayLength(&instances);
+
+  if (lane < count) {
+    let r = hw_clusters[first + lane];
+    var lin_z = 0.0;
+    if (r.descriptor_slot < desc_cap && r.instance_slot < inst_cap) {
+      let c_at = resident_heap[1u] + r.descriptor_slot * ${HOT_CULL_CLUSTER_WORDS}u;
+      let bmin = bitcast<vec3f>(vec3u(resident_heap[c_at], resident_heap[c_at + 1u], resident_heap[c_at + 2u]));
+      let bmax = bitcast<vec3f>(vec3u(resident_heap[c_at + 4u], resident_heap[c_at + 5u], resident_heap[c_at + 6u]));
+      let local_center = (bmin + bmax) * 0.5;
+      let world_center = hot_instance_world_position(instances[r.instance_slot], local_center);
+      lin_z = -(view.view_matrix * vec4f(world_center, 1.0)).z;
+    }
+    wg_depth[lane] = lin_z;
+    wg_ref[lane] = r;
+  } else {
+    wg_depth[lane] = -1.0e30;
+    wg_ref[lane] = ViewClusterRef(0xffffffffu, 0xffffffffu);
+  }
+  workgroupBarrier();
+
+  for (var k = 2u; k <= 256u; k = k << 1u) {
+    for (var j = k >> 1u; j > 0u; j = j >> 1u) {
+      let ixj = lane ^ j;
+      if (ixj > lane) {
+        let asc = (lane & k) == 0u;
+        let da = wg_depth[lane];
+        let db = wg_depth[ixj];
+        let ra = wg_ref[lane];
+        let rb = wg_ref[ixj];
+        let a_before_b = sep_sort_before(da, ra, db, rb);
+        let do_swap = select(a_before_b, !a_before_b, asc);
+        if (do_swap) {
+          wg_depth[lane] = db;
+          wg_depth[ixj] = da;
+          wg_ref[lane] = rb;
+          wg_ref[ixj] = ra;
+        }
+      }
+      workgroupBarrier();
+    }
+  }
+
+  if (lane < count) {
+    hw_clusters[first + lane] = wg_ref[lane];
+  }
 }
 `;
 
@@ -689,12 +943,12 @@ export function nativeTransparencyDescriptor(
     geometryLayout: [
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
       { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
-      ...(profile.layers === "temporal"
+      ...(profile.layers === "temporal" || isSeparate
         ? [
             { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
             { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
           ]
-        : isSeparate || isRefractive
+        : isRefractive
           ? []
           : [
               {
@@ -779,13 +1033,13 @@ ${
     : ""
 }
 ${
-  profile.layers === "temporal"
+  profile.layers === "temporal" || isSeparate
     ? `${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 @group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;
 @group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
     : ""
 }
-${isRefractive ? "alias NativeOitOutput = vec4u;" : profile.layers === "temporal" || isSeparate ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
+${isRefractive ? "alias NativeOitOutput = vec4u;" : profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate ? "struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
@@ -970,7 +1224,21 @@ ${shared.material}
   ${
     isSeparate
       ? `let safe_sep = select(vec3f(0.0), clamp(radiance, vec3f(0.0), vec3f(65000.0)), all(abs(radiance) <= vec3f(3.402823e38)));
-  return vec4f(safe_sep * alpha, alpha);`
+  let hot_inst_s = frame_instances[fragment.identity.x];
+  var prev_world_s = fragment.world_position;
+  if (!hot_instance_motion_identity(hot_inst_s)) {
+    prev_world_s = eengine_instance_previous_from_current(source_instances[fragment.identity.x]) * fragment.world_position;
+  }
+  let prev_clip_s = temporal_view.previous_projection * temporal_view.previous_view * prev_world_s;
+  let dims_s = max(vec2f(temporal_view.control.xy), vec2f(1.0));
+  let prev_uv_s = prev_clip_s.xy / max(abs(prev_clip_s.w), 1.0e-6) * vec2f(0.5, -0.5) + vec2f(0.5);
+  let curr_uv_s = fragment.position.xy / dims_s;
+  let mv_valid_s = temporal_view.control.z != 0u && hot_instance_motion_valid(hot_inst_s) &&
+    prev_clip_s.w > 1.0e-6 && all(abs(prev_clip_s) < vec4f(3.402823466e38));
+  let v_px_s = clamp((curr_uv_s - prev_uv_s) * dims_s, vec2f(-220.0), vec2f(220.0));
+  let w_mv_s = select(0.0, max(alpha, 0.02), mv_valid_s);
+  let vel_accum_out = vec4f(v_px_s * w_mv_s, w_mv_s, dot(v_px_s, v_px_s) * w_mv_s);
+  return NativeOitOutput(vec4f(safe_sep * alpha, alpha), vel_accum_out, vec2f(fragment.position.z, alpha));`
       : `let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
   let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
   let packed = native_oit_pack(fragment.position.z, alpha);
@@ -1000,7 +1268,7 @@ ${shared.material}
   });
   return {
     source:
-      (profile.layers === "temporal" || isSeparate || isRefractive
+      (profile.layers === "temporal" || isRefractive
         ? shader.source.replace("-> NativeOitOutput {", "-> @location(0) NativeOitOutput {")
         : shader.source) +
       `

@@ -1,3 +1,4 @@
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
@@ -14,7 +15,8 @@ import { beginNativeComputePass, beginNativeRenderPass, recordNativeFact } from 
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
   NATIVE_OIT_LAYER_COUNT,
-  SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
+  SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL,
+  SEPARATE_TRANSLUCENCY_SORT_WGSL
 } from "../../shaders/native/native_transparency.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
@@ -23,7 +25,8 @@ import {
 } from "../../gpu/PipelineCompilationQueue.js";
 import { LINEAR_REC2020_TO_REC709_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
-import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
+import { NATIVE_AMBIENT_FILL_BINDING, NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
+import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
 import {
   NATIVE_SHARED_SHADOW_PARAMS_BINDING,
@@ -68,6 +71,12 @@ export interface NativeSeparateTranslucencyFrame {
   readonly worldToUnit: number;
   readonly depth: GPUTexture;
   readonly colorTarget: GPUTexture;
+  /** M6 §2.6 additive 3D velocity + variance MRT (`rgba16float`, internal res). */
+  readonly velAccumTarget?: GPUTexture;
+  /** M6 §2.6 hardware-max frontmost Reverse-Z depth MRT (`rg16float`, internal res). */
+  readonly depthMaxTarget?: GPUTexture;
+  /** NativeTemporalSeed view uniform for 3D motion-vector computation (`binding 16`). */
+  readonly temporalViewBuffer?: GPUBuffer;
   /** True for < 1.00x offscreen target (clears to [0,0,0,1]); false for 1.00x/bypass load-in-place. */
   readonly clearTarget: boolean;
   readonly lightingEntries: readonly GPUBindGroupEntry[];
@@ -77,13 +86,17 @@ export interface NativeSeparateTranslucencyFrame {
 export interface NativeSeparateCompositeFrame {
   readonly opaqueHdr: GPUTexture;
   readonly separateHdr: GPUTexture;
+  readonly separateVelAccum?: GPUTexture;
+  readonly separateDepthMax?: GPUTexture;
   readonly outputHdr: GPUTexture;
   /** Jitter offset in internal-resolution pixel units: [jitterX, jitterY]. */
   readonly jitterPx: readonly [number, number];
+  /** Jitter delta in UV units (`(currJitter - prevJitter) / internalDims`) to unjitter 3D MV. */
+  readonly jitterDeltaUv?: readonly [number, number];
   /** Pre-exposure and prior-exposure storage buffers for exposure-invariant R5 temporal stabilization. */
   readonly preExposure: GPUBuffer;
   readonly priorExposure: GPUBuffer;
-  /** Optional unjittered view-projection matrix used to ramp R5 alpha -> 1.0 under camera motion (0 parallax ghosting). */
+  /** Optional unjittered view-projection matrix used only when `revert.m6-r5-motion-reproj` is armed. */
   readonly unjitteredViewProj?: Float32Array;
   /** True on cut, bypass, or temporal invalidation. */
   readonly resetHistory?: boolean;
@@ -145,18 +158,39 @@ export class NativeTransparency {
   private compositePipeline: GPUComputePipeline | null = null;
   private compositeReady: Promise<void> | null = null;
   private compositeParamsBuffer: GPUBuffer | null = null;
-  private readonly compositeParamsScratch = new ArrayBuffer(48);
+  private readonly compositeParamsScratch = new ArrayBuffer(64);
   private readonly compositeParamsU32 = new Uint32Array(this.compositeParamsScratch);
   private readonly compositeParamsF32 = new Float32Array(this.compositeParamsScratch);
+  private separateSortLayout: GPUBindGroupLayout | null = null;
+  private separateSortPipeline: GPUComputePipeline | null = null;
+  private separateSortBinsBuffer: GPUBuffer | null = null;
+  private readonly separateSortBinsScratch = new Uint32Array(64);
   private separateHistory: readonly [GPUTexture, GPUTexture] | null = null;
+  private separateDepthHistory: readonly [GPUTexture, GPUTexture] | null = null;
   private separateHistoryHandles: readonly ResourceHandle[] = [];
   private separateHistorySize: readonly [number, number] = [0, 0];
   private separateHistoryIndex: 0 | 1 = 0;
   private separateHistoryValid = false;
   private separatePrevViewProj: Float32Array | null = null;
+  private separateFallbackVelAccum: GPUTexture | null = null;
+  private separateFallbackDepthMax: GPUTexture | null = null;
+  private separateFallbackSize: readonly [number, number] = [0, 0];
+  private dummyTemporalViewBuffer: GPUBuffer | null = null;
+  private dummySourceInstancesBuffer: GPUBuffer | null = null;
   private separateTermsPipeline: GPUComputePipeline | null = null;
   private separateTermsLayout: GPUBindGroupLayout | null = null;
   private separateTermsReady: Promise<void> | null = null;
+  private lastSeparateTelemetry: {
+    readonly alphaBlend: number;
+    readonly cameraMotionFactor: number;
+    readonly historyValid: boolean;
+    readonly motionReprojActive: boolean;
+    readonly t2Passthrough: boolean;
+  } | null = null;
+
+  get separateCompositeTelemetry() {
+    return this.lastSeparateTelemetry;
+  }
   constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     const prepareLayout = graphics.device.createBindGroupLayout({
@@ -237,8 +271,8 @@ export class NativeTransparency {
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 48 } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 64 } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         {
@@ -250,7 +284,16 @@ export class NativeTransparency {
           binding: 7,
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { format: "rgba16float", access: "write-only" }
-        }
+        },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        {
+          binding: 11,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { format: "r16float", access: "write-only" }
+        },
+        { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       ]
     });
     this.compositeLayout = layout;
@@ -258,20 +301,52 @@ export class NativeTransparency {
       label: "Transparency/separate composite shader",
       code: SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
     });
-    this.compositeReady = PipelineCompilationQueue.forDevice(device)
-      .run(
-        () =>
-          device.createComputePipelineAsync({
-            label: "Transparency/separate composite",
-            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-            compute: { module, entryPoint: "cs_main" }
-          }),
-        "Transparency/separate composite",
-        PipelineCompilationPriority.Material
-      )
-      .then((pipeline) => {
-        this.compositePipeline = pipeline;
-      });
+    const sortLayout = device.createBindGroupLayout({
+      label: "Transparency/separate sort layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 160 } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 256 } }
+      ]
+    });
+    this.separateSortLayout = sortLayout;
+    const sortModule = device.createShaderModule({
+      label: "Transparency/separate sort shader",
+      code: SEPARATE_TRANSLUCENCY_SORT_WGSL
+    });
+    this.compositeReady = Promise.all([
+      PipelineCompilationQueue.forDevice(device)
+        .run(
+          () =>
+            device.createComputePipelineAsync({
+              label: "Transparency/separate composite",
+              layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+              compute: { module, entryPoint: "cs_main" }
+            }),
+          "Transparency/separate composite",
+          PipelineCompilationPriority.Material
+        )
+        .then((pipeline) => {
+          this.compositePipeline = pipeline;
+        }),
+      PipelineCompilationQueue.forDevice(device)
+        .run(
+          () =>
+            device.createComputePipelineAsync({
+              label: "Transparency/separate sort",
+              layout: device.createPipelineLayout({ bindGroupLayouts: [sortLayout] }),
+              compute: { module: sortModule, entryPoint: "cs_sort" }
+            }),
+          "Transparency/separate sort",
+          PipelineCompilationPriority.Material
+        )
+        .then((pipeline) => {
+          this.separateSortPipeline = pipeline;
+        })
+    ]).then(() => undefined);
     return this.compositeReady;
   }
 
@@ -680,9 +755,68 @@ export class NativeTransparency {
       ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
     ];
 
+    let velAccumTex = frame.velAccumTarget;
+    let depthMaxTex = frame.depthMaxTarget;
+    if (velAccumTex === undefined || depthMaxTex === undefined) {
+      const fb = this.ensureSeparateFallbackMrts(frame.colorTarget.width, frame.colorTarget.height);
+      velAccumTex ??= fb.velAccum;
+      depthMaxTex ??= fb.depthMax;
+    }
+    const temporalViewBuf = frame.temporalViewBuffer ?? this.ensureDummyTemporalViewBuffer();
+    const sourceInstBuf = frame.geometry.sourceInstances ?? this.ensureDummySourceInstancesBuffer();
+
+    let sortBinCount = 0;
+    for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
+      if (route.order !== "separate" || route.refractive) {
+        continue;
+      }
+      if (sortBinCount + 2 <= 63) {
+        this.separateSortBinsScratch[1 + sortBinCount++] = bin * 2;
+        this.separateSortBinsScratch[1 + sortBinCount++] = bin * 2 + 1;
+      }
+    }
+    this.separateSortBinsScratch[0] = sortBinCount;
+    if (sortBinCount > 0) {
+      if (this.separateSortBinsBuffer === null) {
+        this.separateSortBinsBuffer = device.createBuffer({
+          label: "Transparency/separate sort bins",
+          size: 256,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        });
+      }
+      command.writeBuffer(this.separateSortBinsBuffer, 0, this.separateSortBinsScratch.buffer, 0, 256);
+    }
+
     let indirectDraws = 0;
     let separateRoutes = 0;
     frame.execution.encodePackets(command, (first) => {
+      if (
+        sortBinCount > 0 &&
+        this.separateSortPipeline !== null &&
+        this.separateSortLayout !== null &&
+        this.separateSortBinsBuffer !== null
+      ) {
+        const sortPass = beginNativeComputePass(command, 369, {
+          label: "Transparency/separate sort"
+        });
+        sortPass.setPipeline(this.separateSortPipeline);
+        sortPass.setBindGroup(
+          0,
+          this.groups.create(device, {
+            layout: this.separateSortLayout,
+            entries: [
+              { binding: 0, resource: { buffer: frame.execution.hwClusters } },
+              { binding: 1, resource: { buffer: frame.execution.binControl } },
+              { binding: 2, resource: { buffer: frame.geometry.residentClusters } },
+              { binding: 3, resource: { buffer: frame.geometry.instances } },
+              { binding: 4, resource: { buffer: state.separateView } },
+              { binding: 5, resource: { buffer: this.separateSortBinsBuffer } }
+            ]
+          })
+        );
+        sortPass.dispatchWorkgroups(sortBinCount);
+        sortPass.end();
+      }
       const pass = beginNativeRenderPass(command, 369, {
         label: "Transparency/separate translucency",
         colorAttachments: [
@@ -691,6 +825,18 @@ export class NativeTransparency {
             loadOp: first && frame.clearTarget ? "clear" : "load",
             storeOp: "store",
             clearValue: [0, 0, 0, 1]
+          },
+          {
+            view: createNativeTextureView(velAccumTex),
+            loadOp: first ? "clear" : "load",
+            storeOp: "store",
+            clearValue: [0, 0, 0, 0]
+          },
+          {
+            view: createNativeTextureView(depthMaxTex),
+            loadOp: first ? "clear" : "load",
+            storeOp: "store",
+            clearValue: [0, 0, 0, 0]
           }
         ],
         depthStencilAttachment: {
@@ -752,7 +898,9 @@ export class NativeTransparency {
             ...(needsBinControl ? [{ binding: 6, resource: { buffer: frame.execution.binControl } }] : []),
             ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
             { binding: 13, resource: createNativeTextureView(frame.depth) },
-            { binding: 14, resource: { buffer: state.separateParameters } }
+            { binding: 14, resource: { buffer: state.separateParameters } },
+            { binding: 16, resource: { buffer: temporalViewBuf } },
+            { binding: 17, resource: { buffer: sourceInstBuf } }
           ];
           const g0 = this.groups.create(device, { layout: compiled.layouts[0]!, entries });
           pass.setBindGroup(0, g0);
@@ -788,17 +936,100 @@ export class NativeTransparency {
     );
   }
 
-  private ensureSeparateHistory(width: number, height: number): readonly [GPUTexture, GPUTexture] {
+  private ensureDummyTemporalViewBuffer(): GPUBuffer {
+    if (this.dummyTemporalViewBuffer === null) {
+      this.dummyTemporalViewBuffer = this.graphics.device.createBuffer({
+        label: "Transparency/dummy temporal view",
+        size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      });
+    }
+    return this.dummyTemporalViewBuffer;
+  }
+
+  private ensureDummySourceInstancesBuffer(): GPUBuffer {
+    if (this.dummySourceInstancesBuffer === null) {
+      this.dummySourceInstancesBuffer = this.graphics.device.createBuffer({
+        label: "Transparency/dummy source instances",
+        size: GPU_INSTANCE_RECORD_STRIDE,
+        usage: GPUBufferUsage.STORAGE
+      });
+    }
+    return this.dummySourceInstancesBuffer;
+  }
+
+  private ensureSeparateFallbackMrts(
+    width: number,
+    height: number
+  ): { readonly velAccum: GPUTexture; readonly depthMax: GPUTexture } {
+    if (
+      this.separateFallbackVelAccum !== null &&
+      this.separateFallbackDepthMax !== null &&
+      this.separateFallbackSize[0] === width &&
+      this.separateFallbackSize[1] === height
+    ) {
+      return { velAccum: this.separateFallbackVelAccum, depthMax: this.separateFallbackDepthMax };
+    }
+    this.releaseSeparateFallbackMrts(this.lastFence);
+    const device = this.graphics.device;
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    this.separateFallbackVelAccum = device.createTexture({
+      label: "Transparency/separate fallback vel accum",
+      size: [width, height],
+      format: "rgba16float",
+      usage
+    });
+    this.separateFallbackDepthMax = device.createTexture({
+      label: "Transparency/separate fallback depth max",
+      size: [width, height],
+      format: "rg16float",
+      usage
+    });
+    this.separateFallbackSize = [width, height];
+    this.groups.clear();
+    return { velAccum: this.separateFallbackVelAccum, depthMax: this.separateFallbackDepthMax };
+  }
+
+  private releaseSeparateFallbackMrts(completion?: Promise<void>): void {
+    if (this.separateFallbackVelAccum === null && this.separateFallbackDepthMax === null) {
+      return;
+    }
+    const v = this.separateFallbackVelAccum;
+    const d = this.separateFallbackDepthMax;
+    this.separateFallbackVelAccum = null;
+    this.separateFallbackDepthMax = null;
+    this.separateFallbackSize = [0, 0];
+    this.groups.clear();
+    const dispose = (): void => {
+      v?.destroy();
+      d?.destroy();
+    };
+    if (completion) {
+      void completion.then(dispose, dispose);
+    } else {
+      dispose();
+    }
+  }
+
+  private ensureSeparateHistory(
+    width: number,
+    height: number
+  ): {
+    readonly color: readonly [GPUTexture, GPUTexture];
+    readonly depth: readonly [GPUTexture, GPUTexture];
+  } {
     if (
       this.separateHistory !== null &&
+      this.separateDepthHistory !== null &&
       this.separateHistorySize[0] === width &&
       this.separateHistorySize[1] === height
     ) {
-      return this.separateHistory;
+      return { color: this.separateHistory, depth: this.separateDepthHistory };
     }
     this.releaseSeparateHistory(this.lastFence);
     const device = this.graphics.device;
-    const bytes = width * height * 8;
+    const colorBytes = width * height * 8;
+    const depthBytes = width * height * 2;
     const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
     const tex0 = device.createTexture({
       label: "Transparency/separate R5 history 0",
@@ -812,29 +1043,47 @@ export class NativeTransparency {
       format: "rgba16float",
       usage
     });
+    const depth0 = device.createTexture({
+      label: "Transparency/separate R5 depth history 0",
+      size: [width, height],
+      format: "r16float",
+      usage
+    });
+    const depth1 = device.createTexture({
+      label: "Transparency/separate R5 depth history 1",
+      size: [width, height],
+      format: "r16float",
+      usage
+    });
     this.separateHistory = [tex0, tex1];
+    this.separateDepthHistory = [depth0, depth1];
     this.separateHistoryHandles = [
-      this.graphics.resource_accounting.trackTexture(tex0, bytes, "NativeTransparency/R5History", "history"),
-      this.graphics.resource_accounting.trackTexture(tex1, bytes, "NativeTransparency/R5History", "history")
+      this.graphics.resource_accounting.trackTexture(tex0, colorBytes, "NativeTransparency/R5History", "history"),
+      this.graphics.resource_accounting.trackTexture(tex1, colorBytes, "NativeTransparency/R5History", "history"),
+      this.graphics.resource_accounting.trackTexture(depth0, depthBytes, "NativeTransparency/R5History", "history"),
+      this.graphics.resource_accounting.trackTexture(depth1, depthBytes, "NativeTransparency/R5History", "history")
     ];
     this.separateHistorySize = [width, height];
     this.separateHistoryIndex = 0;
     this.separateHistoryValid = false;
     this.separatePrevViewProj = null;
     this.groups.clear();
-    return this.separateHistory;
+    return { color: this.separateHistory, depth: this.separateDepthHistory };
   }
 
   /** Releases R5 Separate Translucency temporal history immediately to 0 B when unused. */
   releaseSeparateHistory(completion?: Promise<void>): void {
-    if (this.separateHistory === null) {
+    this.releaseSeparateFallbackMrts(completion);
+    if (this.separateHistory === null && this.separateDepthHistory === null) {
       this.separateHistoryValid = false;
       this.separatePrevViewProj = null;
       return;
     }
-    const stale = this.separateHistory;
+    const staleColor = this.separateHistory;
+    const staleDepth = this.separateDepthHistory;
     const handles = this.separateHistoryHandles;
     this.separateHistory = null;
+    this.separateDepthHistory = null;
     this.separateHistoryHandles = [];
     this.separateHistorySize = [0, 0];
     this.separateHistoryIndex = 0;
@@ -842,8 +1091,10 @@ export class NativeTransparency {
     this.separatePrevViewProj = null;
     this.groups.clear();
     const dispose = (): void => {
-      stale[0].destroy();
-      stale[1].destroy();
+      staleColor?.[0].destroy();
+      staleColor?.[1].destroy();
+      staleDepth?.[0].destroy();
+      staleDepth?.[1].destroy();
       handles.forEach((h) => this.graphics.resource_accounting.destroyed(h));
     };
     if (completion) {
@@ -888,17 +1139,18 @@ export class NativeTransparency {
     const outH = frame.outputHdr.height;
     const inW = frame.separateHdr.width;
     const inH = frame.separateHdr.height;
-    const historyPair = this.ensureSeparateHistory(outW, outH);
+    const historySet = this.ensureSeparateHistory(outW, outH);
     const readIdx = this.separateHistoryIndex;
     const writeIdx: 0 | 1 = readIdx === 0 ? 1 : 0;
 
-    // Ramp R5 temporal alpha -> 1.0 under camera motion for zero foreground-glass parallax ghosting;
-    // static / subtle camera keeps alpha = 0.25 with 3x3 box clamp for jitter-free subpixel supersampling.
+    const t2Passthrough = captureAmortizationOff("t2.taa-passthrough");
+    const revertR5 = captureAmortizationOff("revert.m6-r5-motion-reproj");
     let cameraMotionFactor = 0;
     if (frame.resetHistory) {
       this.separateHistoryValid = false;
       cameraMotionFactor = 1;
-    } else if (frame.unjitteredViewProj !== undefined) {
+    } else if (revertR5 && frame.unjitteredViewProj !== undefined) {
+      // Legacy fallback ONLY when `revert.m6-r5-motion-reproj` is armed for liveness proof.
       if (this.separatePrevViewProj !== null) {
         let maxDiff = 0;
         for (let i = 0; i < 16; i++) {
@@ -913,17 +1165,34 @@ export class NativeTransparency {
       }
       this.separatePrevViewProj.set(frame.unjitteredViewProj);
     }
-    const alphaBlend = this.separateHistoryValid ? 0.25 + 0.75 * cameraMotionFactor : 1.0;
+    // M6 §2.6: Production R5 NEVER disables temporal accumulation on camera/object motion (`alphaBlend` stays 0.16);
+    // true 3D MV reprojection + depth occlusion + multi-layer velocity-variance conflict handles motion cleanly.
+    const alphaBlend = t2Passthrough
+      ? 1.0
+      : !this.separateHistoryValid
+        ? 1.0
+        : revertR5
+          ? 0.25 + 0.75 * cameraMotionFactor
+          : 0.16;
+    const motionReprojActive = !revertR5 && !t2Passthrough && this.separateHistoryValid;
+    this.lastSeparateTelemetry = {
+      alphaBlend,
+      cameraMotionFactor,
+      historyValid: this.separateHistoryValid && !t2Passthrough,
+      motionReprojActive,
+      t2Passthrough
+    };
 
     const layout = this.compositeLayout;
     const pipeline = this.compositePipeline;
     if (this.compositeParamsBuffer === null) {
       this.compositeParamsBuffer = device.createBuffer({
         label: "Transparency/separate composite params",
-        size: 48,
+        size: 64,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
     }
+    const jDelta = frame.jitterDeltaUv ?? [0, 0];
     this.compositeParamsU32[0] = outW >>> 0;
     this.compositeParamsU32[1] = outH >>> 0;
     this.compositeParamsU32[2] = inW >>> 0;
@@ -933,10 +1202,22 @@ export class NativeTransparency {
     this.compositeParamsF32[6] = inW / Math.max(1, outW);
     this.compositeParamsF32[7] = inH / Math.max(1, outH);
     this.compositeParamsF32[8] = alphaBlend;
-    this.compositeParamsU32[9] = this.separateHistoryValid ? 1 : 0;
-    this.compositeParamsU32[10] = 0;
+    this.compositeParamsU32[9] = this.separateHistoryValid && !t2Passthrough ? 1 : 0;
+    this.compositeParamsU32[10] = (t2Passthrough ? 1 : 0) | (revertR5 ? 2 : 0);
     this.compositeParamsU32[11] = 0;
-    command.writeBuffer(this.compositeParamsBuffer, 0, this.compositeParamsScratch, 0, 48);
+    this.compositeParamsF32[12] = jDelta[0];
+    this.compositeParamsF32[13] = jDelta[1];
+    this.compositeParamsF32[14] = 0;
+    this.compositeParamsF32[15] = 0;
+    command.writeBuffer(this.compositeParamsBuffer, 0, this.compositeParamsScratch, 0, 64);
+
+    let velAccumTex = frame.separateVelAccum;
+    let depthMaxTex = frame.separateDepthMax;
+    if (velAccumTex === undefined || depthMaxTex === undefined) {
+      const fb = this.ensureSeparateFallbackMrts(inW, inH);
+      velAccumTex ??= fb.velAccum;
+      depthMaxTex ??= fb.depthMax;
+    }
 
     const pass = beginNativeComputePass(command, 370, {
       label: "Transparency/separate composite"
@@ -949,12 +1230,17 @@ export class NativeTransparency {
         entries: [
           { binding: 0, resource: createNativeTextureView(frame.opaqueHdr) },
           { binding: 1, resource: createNativeTextureView(frame.separateHdr) },
-          { binding: 2, resource: createNativeTextureView(historyPair[readIdx]) },
+          { binding: 2, resource: createNativeTextureView(historySet.color[readIdx]) },
           { binding: 3, resource: { buffer: this.compositeParamsBuffer } },
           { binding: 4, resource: { buffer: frame.preExposure } },
           { binding: 5, resource: { buffer: frame.priorExposure } },
           { binding: 6, resource: createNativeTextureView(frame.outputHdr) },
-          { binding: 7, resource: createNativeTextureView(historyPair[writeIdx]) }
+          { binding: 7, resource: createNativeTextureView(historySet.color[writeIdx]) },
+          { binding: 8, resource: createNativeTextureView(velAccumTex) },
+          { binding: 9, resource: createNativeTextureView(depthMaxTex) },
+          { binding: 10, resource: createNativeTextureView(historySet.depth[readIdx]) },
+          { binding: 11, resource: createNativeTextureView(historySet.depth[writeIdx]) },
+          { binding: 12, resource: this.airSampler }
         ]
       })
     );
@@ -1352,11 +1638,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     this.neutralSharedShadowParams = null;
     this.neutralSharedShadowEntries = null;
     this.releaseSeparateHistory();
+    this.dummyTemporalViewBuffer?.destroy();
+    this.dummyTemporalViewBuffer = null;
+    this.dummySourceInstancesBuffer?.destroy();
+    this.dummySourceInstancesBuffer = null;
     this.compositeParamsBuffer?.destroy();
     this.compositeParamsBuffer = null;
     this.compositePipeline = null;
     this.compositeLayout = null;
     this.compositeReady = null;
+    this.separateSortBinsBuffer?.destroy();
+    this.separateSortBinsBuffer = null;
+    this.separateSortPipeline = null;
+    this.separateSortLayout = null;
     this.separateTermsPipeline = null;
     this.separateTermsLayout = null;
     this.separateTermsReady = null;

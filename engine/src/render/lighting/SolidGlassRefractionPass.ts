@@ -110,6 +110,14 @@ export interface SolidGlassRefractionEncodeInput {
   readonly revertGlassImprovements?: boolean;
   /** Capture-only transmission delta buffer (`width * height * 8 B`); null/undefined in production. */
   readonly transmissionTermsBuffer?: GPUBuffer | null;
+  /** M6 §2.4 previous-frame jittered ViewProjection for refraction/reflection virtual MV contract. */
+  readonly prevViewProjection?: Float32Array | null;
+  /** Optional M4 reflection virtual motion texture (`halfWidth x halfHeight` rgba16float) merged into opticalVirtualMotionOut. */
+  readonly reflectionVirtualMotion?: GPUTexture | null;
+  /** Output M4+M5 unified optical virtual motion texture (`internalWidth x internalHeight` rgba16float). */
+  readonly opticalVirtualMotionOut?: GPUTexture | null;
+  /** M6 `revert.m6-optical-vmotion` ablation switch. */
+  readonly revertOpticalVmotion?: boolean;
 }
 
 export class SolidGlassRefractionPass {
@@ -131,10 +139,21 @@ export class SolidGlassRefractionPass {
   private neutralShvView: GPUTextureView | null = null;
   private neutralShvParams: GPUBuffer | null = null;
   private neutralOpticsBuf: GPUBuffer | null = null;
+  private dummyVmotionOutTex: GPUTexture | null = null;
+  private dummyVmotionOutView: GPUTextureView | null = null;
   private traceRecordsBuf: GPUBuffer | null = null;
   private traceRecordsBytes = 0;
   private traceRecordTiles = 0;
+  private opticalVirtualMotionPopulated = false;
   private destroyed = false;
+
+  get lastOpticalVirtualMotionPopulated(): boolean {
+    return this.opticalVirtualMotionPopulated;
+  }
+
+  markOpticalVirtualMotionUnused(): void {
+    this.opticalVirtualMotionPopulated = false;
+  }
 
   constructor(
     private readonly device: GPUDevice,
@@ -153,6 +172,7 @@ export class SolidGlassRefractionPass {
       8 +
       SHARED_SHADOW_VOLUME_PARAMS_BYTES +
       GI_CWBVH8_SHADOW_OPTICS_BYTES +
+      8 +
       this.traceRecordsBytes
     );
   }
@@ -212,6 +232,7 @@ export class SolidGlassRefractionPass {
       this.neutralShvTex === null &&
       this.neutralShvParams === null &&
       this.neutralOpticsBuf === null &&
+      this.dummyVmotionOutTex === null &&
       this.traceRecordsBuf === null
     ) {
       return;
@@ -223,6 +244,7 @@ export class SolidGlassRefractionPass {
     this.releaseTracked(this.neutralShvTex, immediate);
     this.releaseTracked(this.neutralShvParams, immediate);
     this.releaseTracked(this.neutralOpticsBuf, immediate);
+    this.releaseTracked(this.dummyVmotionOutTex, immediate);
     this.releaseTracked(this.traceRecordsBuf, immediate);
     this.paramsBuf = null;
     this.activeTilesTex = null;
@@ -234,6 +256,8 @@ export class SolidGlassRefractionPass {
     this.neutralShvView = null;
     this.neutralShvParams = null;
     this.neutralOpticsBuf = null;
+    this.dummyVmotionOutTex = null;
+    this.dummyVmotionOutView = null;
     this.traceRecordsBuf = null;
     this.traceRecordsBytes = 0;
     this.traceRecordTiles = 0;
@@ -249,6 +273,7 @@ export class SolidGlassRefractionPass {
     readonly neutralShvView: GPUTextureView;
     readonly neutralShvParams: GPUBuffer;
     readonly neutralOpticsBuf: GPUBuffer;
+    readonly dummyVmotionOutView: GPUTextureView;
   } {
     if (this.linearSamplerObj === null) {
       this.linearSamplerObj = this.device.createSampler({
@@ -335,6 +360,15 @@ export class SolidGlassRefractionPass {
         GI_CWBVH8_SHADOW_OPTICS_BYTES,
         this.neutralOpticsBuf.label
       );
+
+      this.dummyVmotionOutTex = this.device.createTexture({
+        label: "SolidGlassRefraction/dummy vmotion 1x1",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING
+      });
+      this.track(this.dummyVmotionOutTex, "texture", 8, this.dummyVmotionOutTex.label);
+      this.dummyVmotionOutView = this.dummyVmotionOutTex.createView();
       this.bindGroups.clear();
     }
     return {
@@ -345,7 +379,8 @@ export class SolidGlassRefractionPass {
       neutralSkyView: this.neutralSkyView!,
       neutralShvView: this.neutralShvView!,
       neutralShvParams: this.neutralShvParams!,
-      neutralOpticsBuf: this.neutralOpticsBuf!
+      neutralOpticsBuf: this.neutralOpticsBuf!,
+      dummyVmotionOutView: this.dummyVmotionOutView!
     };
   }
 
@@ -455,13 +490,17 @@ export class SolidGlassRefractionPass {
             { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
             { binding: 4, visibility: COMPUTE, storageTexture: { format: "r32uint", access: "write-only" } },
             { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
-            { binding: 6, visibility: COMPUTE, buffer: { type: "storage" } }
+            { binding: 6, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 7, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+            { binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
           ]
         : [
             { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
             { binding: 1, visibility: COMPUTE, texture: { sampleType: "depth" } },
             { binding: 4, visibility: COMPUTE, storageTexture: { format: "r32uint", access: "write-only" } },
-            { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } }
+            { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 7, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+            { binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
           ]
     });
     const entry: ClassifyPipelineEntry = { layout, ready: Promise.resolve() };
@@ -545,7 +584,8 @@ export class SolidGlassRefractionPass {
         ? [{ binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }]
         : []),
       { binding: 13, visibility: COMPUTE, texture: { sampleType: "uint" } },
-      { binding: 14, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+      { binding: 14, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 15, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
     ];
     const read = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -626,6 +666,7 @@ export class SolidGlassRefractionPass {
   }
 
   encode(input: SolidGlassRefractionEncodeInput): boolean {
+    this.opticalVirtualMotionPopulated = false;
     if (this.destroyed) {
       return false;
     }
@@ -679,7 +720,10 @@ export class SolidGlassRefractionPass {
         punctualLights: input.punctualLights,
         revertDoubleFog: revert,
         revertOffscreenSky: revert,
-        revertSingleLayer: revert
+        revertSingleLayer: revert,
+        prevViewProjection: input.prevViewProjection ?? null,
+        hasReflVirtualMotionIn: input.reflectionVirtualMotion != null,
+        revertOpticalVmotion: input.revertOpticalVmotion === true
       },
       this.paramsData
     );
@@ -689,6 +733,8 @@ export class SolidGlassRefractionPass {
     const glassDepthView = input.glassDepth.createView({ aspect: "depth-only" });
     const postFogView = input.opaqueHdr.createView();
     const outputHdrView = input.outputHdr.createView();
+    const reflVmotionInView = input.reflectionVirtualMotion?.createView() ?? res.neutralSkyView;
+    const opticalVmotionOutView = input.opticalVirtualMotionOut?.createView() ?? res.dummyVmotionOutView;
     const classifyG0 = this.bindGroups.create(this.device, {
       layout: classifyEntry.layout,
       entries: lightingTerms && input.transmissionTermsBuffer != null
@@ -699,13 +745,17 @@ export class SolidGlassRefractionPass {
             { binding: 3, resource: outputHdrView },
             { binding: 4, resource: res.activeTilesView },
             { binding: 5, resource: { buffer: res.indirectArgsBuf } },
-            { binding: 6, resource: { buffer: input.transmissionTermsBuffer } }
+            { binding: 6, resource: { buffer: input.transmissionTermsBuffer } },
+            { binding: 7, resource: reflVmotionInView },
+            { binding: 8, resource: opticalVmotionOutView }
           ]
         : [
             { binding: 0, resource: { buffer: res.paramsBuf } },
             { binding: 1, resource: glassDepthView },
             { binding: 4, resource: res.activeTilesView },
-            { binding: 5, resource: { buffer: res.indirectArgsBuf } }
+            { binding: 5, resource: { buffer: res.indirectArgsBuf } },
+            { binding: 7, resource: reflVmotionInView },
+            { binding: 8, resource: opticalVmotionOutView }
           ]
     });
 
@@ -727,7 +777,8 @@ export class SolidGlassRefractionPass {
         ? [{ binding: 12, resource: { buffer: input.transmissionTermsBuffer } }]
         : []),
       { binding: 13, resource: res.activeTilesView },
-      { binding: 14, resource: { buffer: traceRec.buf } }
+      { binding: 14, resource: { buffer: traceRec.buf } },
+      { binding: 15, resource: opticalVmotionOutView }
     ];
     const g0 = this.bindGroups.create(this.device, {
       layout: entry.layouts[0]!,
@@ -847,6 +898,7 @@ export class SolidGlassRefractionPass {
     }
     pass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
     pass.end();
+    this.opticalVirtualMotionPopulated = input.opticalVirtualMotionOut != null;
     return true;
   }
 

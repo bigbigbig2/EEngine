@@ -174,7 +174,7 @@ export const DEFAULT_COLOR_GRADING_SETTINGS: Readonly<ColorGradingSettings> = Ob
 
 export const DEFAULT_FILM_FINISH_SETTINGS: Readonly<FilmFinishSettings> = Object.freeze({
   rcasSharpness: 0.55,
-  rcasAtNative: true,
+  rcasAtNative: false,
   vignetteIntensity: 0,
   vignetteSmoothness: 0.45,
   vignetteRoundness: 1.0,

@@ -4140,6 +4140,7 @@ export class OpaqueDeferredLightingPass {
           ((refl.secMapBank & 1) << 4) |
           ((refl.secPoolBank & 1) << 5) |
           ((refl.revertAtrousClearcoat ? 1 : 0) << 6) |
+          ((captureAmortizationOff("revert.m4-clearcoat-overflow-fallback") ? 1 : 0) << 7) |
           (((refl.frameTag ?? 0) & 0xfff) << 16)) >>>
         0;
       this.paramsUints[1] = refl.rate;

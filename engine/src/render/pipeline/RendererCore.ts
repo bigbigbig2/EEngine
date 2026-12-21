@@ -2508,6 +2508,7 @@ export class Renderer {
         jitterDelta: state.nativeTaa.submittedJitterDeltaUv()
       },
       sssr: state.reflection?.lastProducts ?? null,
+      separateTranslucency: state.transparency.separateCompositeTelemetry,
       multiDomainTerms: this._environmentResolve.lastMultiDomainTerms,
       cardIAllocations: {
         lightShaftsBytes: 0,
@@ -6375,11 +6376,14 @@ export class Renderer {
           hasTransparencyMask: hasOit || hasClouds,
           hasPreviousDepth: state.targets.hasDepthHistory,
           hasReflectionVirtualMotion:
-            reflectionEnabled &&
-            state.reflection !== null &&
-            isSssrProfile(reflectionProfile) &&
-            !bootstrapShading &&
-            runtime.nativeMaterials!.hasOpaqueLit,
+            hasRefractiveTransmission ||
+            (reflectionEnabled &&
+              state.reflection !== null &&
+              isSssrProfile(reflectionProfile) &&
+              !bootstrapShading &&
+              runtime.nativeMaterials!.hasOpaqueLit),
+          unjitteredViewProj: view.gpu_camera_state.viewProjectionMatrix,
+          inverseViewProj: view.gpu_camera_state.view_projection_matrix_inverse,
           historyReadIndex: state.seed.frame.historyReadIndex
         });
       }
@@ -6398,7 +6402,9 @@ export class Renderer {
         countersEnabled: sampleGeometryCounters,
         width,
         height,
-        hierarchyView: createPackedHierarchyView(camera, height),
+        // M6 §2.3: anchor geometry LOD SSE to outputHeight so renderScale < 1.0 (e.g. 0.67x)
+        // never prematurely downgrades meshlet LOD relative to the 1.0x display target.
+        hierarchyView: createPackedHierarchyView(camera, state.outputHeight),
         worldToClipMatrix: camera.viewProjectionMatrix,
         virtualGeometry: runtime.virtualGeometry ?? undefined,
         sseThreshold: this.geometrySseThreshold(descriptor),

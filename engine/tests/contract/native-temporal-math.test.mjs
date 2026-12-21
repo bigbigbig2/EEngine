@@ -207,10 +207,15 @@ test("TSR-a lifecycle: RenderTargets depthPrevious and NativeTaaRuntime release 
   runtime.commit(Promise.resolve());
   await Promise.resolve();
   const native1xBytes = runtime.allocatedBytes;
+  const native1xTsrExtra = runtime.tsrExclusiveHistoryBytes;
+  assert.ok(
+    native1xTsrExtra > 0 && native1xTsrExtra <= 24 * 1024 * 1024,
+    `M6 unified 1.0x TSR-exclusive histories must stay within <= 24 MiB budget (got ${(native1xTsrExtra / 1048576).toFixed(2)} MiB)`
+  );
   assert.equal(
     native1xBytes,
-    baseDummyBytes + 1920 * 1080 * 8 * 2,
-    "1.0x native mode must retain 0 B of TSR-only histories (luma, blockMemory, convergence)"
+    baseDummyBytes + 1920 * 1080 * 8 * 2 + native1xTsrExtra,
+    "1.0x unified mode must account exactly for color history + bounded <=24 MiB TSR auxiliary histories"
   );
 
   runtime.releaseHistory();

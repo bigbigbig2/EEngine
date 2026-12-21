@@ -26,8 +26,11 @@ import {
 import {
   applySyntheticUnsharpHalo,
   evaluateTsrCandidateGates,
+  measureEdgeWobbleRms,
+  measureFlatNoiseGain,
   measureSlantedEdgeIso12233,
 } from "../oracle/lib/tsr-slanted-edge-metrics.mjs";
+import { TSR2_FSR3_ADAPTER_WGSL } from "../oracle/lib/tsr2-fsr3-adapter.mjs";
 
 function makeSlantedEdgePatch(width, height, blurRadius = 0) {
   const raw = new Float32Array(width * height);
@@ -70,7 +73,7 @@ function makeSlantedEdgePatch(width, height, blurRadius = 0) {
 
 test("CaptureTaps and EcpAuditReadback register taa.output / post_taa_hdr with 0 B when unarmed", () => {
   clearCaptureTaps();
-  assert.deepEqual(CAPTURE_TAP_IDS, ["taa.input", "taa.output"]);
+  assert.deepEqual(CAPTURE_TAP_IDS, ["taa.input", "taa.output", "present.input"]);
   assert.equal(captureTapArmed("taa.output"), false);
   assert.equal(captureTapState().stagingBytes, 0);
   assert.match(captureTapRecord("taa.output").reason ?? "", /not armed/);
@@ -252,4 +255,64 @@ test("ISO 12233 slanted-edge MTF50 + Overshoot and evaluateTsrCandidateGates fir
   });
   assert.equal(movingBlurVerdict.passed, false);
   assert.ok(movingBlurVerdict.failures.some((f) => f.includes("movingSlantedEdge/mtf50")));
+
+  // 6. V4 strict absolute signedEnergyBias: even if FSR3 reference drifts by -4%, candidate at -2.5% MUST FAIL!
+  const strictBiasVerdict = evaluateTsrCandidateGates({
+    familyName: "v4-strict-bias",
+    candidateSeries: makeSeries({ signedEnergy: -0.025 }),
+    referenceSeries: makeSeries({ signedEnergy: -0.04 }),
+    candidateEdge: sharp,
+    referenceEdge: sharp,
+    native1xEdge: sharp,
+  });
+  assert.equal(strictBiasVerdict.passed, false);
+  assert.ok(strictBiasVerdict.failures.some((f) => f.includes("signedEnergyBias")));
+
+  // 7. V4 flat NoiseGain detector: clean patch == 1.0x PASS, unsharp-amplified noisy patch > 1.05x FAIL.
+  const nw = 64, nh = 64;
+  const noisy = new Float32Array(nw * nh);
+  let seed = 1337;
+  for (let i = 0; i < noisy.length; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    noisy[i] = 0.5 + ((seed / 2 ** 32) - 0.5) * 0.14;
+  }
+  const cleanNg = measureFlatNoiseGain(noisy, noisy, nw, nh);
+  assert.equal(cleanNg.noiseGainPass, true);
+  assert.equal(cleanNg.noiseGain, 1.0);
+  const boostedNg = measureFlatNoiseGain(applySyntheticUnsharpHalo(noisy, nw, nh, 0.5), noisy, nw, nh);
+  assert.equal(boostedNg.noiseGainPass, false);
+  assert.ok(boostedNg.noiseGain > 1.15);
+
+  // 8. V4 0.25 px/f EdgeWobbleRMS detector: smooth analytic edge -> 0.000 PASS; integer-snapped crawl -> > 0.03 FAIL.
+  const ew = 96, eh = 128;
+  const slope = Math.tan((5 * Math.PI) / 180);
+  const makeMovingFrame = (shift, snapToInt) => {
+    const arr = new Float32Array(ew * eh);
+    const effShift = snapToInt ? Math.round(shift) : shift;
+    for (let y = 0; y < eh; y++) {
+      for (let x = 0; x < ew; x++) {
+        let s = 0;
+        for (let sy = 0; sy < 8; sy++) {
+          const py = y + (sy + 0.5) / 8;
+          const ex = ew * 0.5 + effShift + (py - eh * 0.5) * slope;
+          for (let sx = 0; sx < 8; sx++) s += x + (sx + 0.5) / 8 >= ex ? 1.35 : 0.15;
+        }
+        arr[y * ew + x] = s / 64;
+      }
+    }
+    return arr;
+  };
+  const smoothSeq = Array.from({ length: 12 }, (_, t) => makeMovingFrame(t * 0.25, false));
+  const crawlSeq = Array.from({ length: 12 }, (_, t) => makeMovingFrame(t * 0.25, true));
+  const smoothWobble = measureEdgeWobbleRms(smoothSeq, ew, eh, { angleDeg: 5, shiftPerFramePx: 0.25, edgeX0: ew * 0.5 });
+  const crawlWobble = measureEdgeWobbleRms(crawlSeq, ew, eh, { angleDeg: 5, shiftPerFramePx: 0.25, edgeX0: ew * 0.5 });
+  assert.equal(smoothWobble.wobblePass, true);
+  assert.ok(smoothWobble.edgeWobbleRms < 0.008);
+  assert.ok(smoothWobble.esfTemporalRms < 0.003);
+  assert.equal(crawlWobble.wobblePass, false);
+  assert.ok(crawlWobble.edgeWobbleRms > 0.03);
+
+  // 9. V6 validation-only T-SR2 adapter respects WebGPU Core limits (<=4 storage textures).
+  const adapterWriteTex = TSR2_FSR3_ADAPTER_WGSL.match(/texture_storage_2d<[^>]+,\s*write>/g) ?? [];
+  assert.ok(adapterWriteTex.length <= 4, `TSR2 adapter uses ${adapterWriteTex.length} storage textures`);
 });

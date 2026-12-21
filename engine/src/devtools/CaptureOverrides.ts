@@ -23,6 +23,9 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "vt.feedback-rate",
   "geometry.page-streaming-mod8",
   "ao.vbao-noise-rotation",
+  // M6 T2 zero-amortization reference cleanliness overrides (mipBias=0, zero-history jittered post_translucency_hdr)
+  "t2.mip-bias-zero",
+  "t2.taa-passthrough",
   // M1 GI surface cache / screen probes (revert = pre-change path, lighting architecture §8.1 rule 2)
   "revert.gi-probe-clamps",
   "revert.gi-screen-diffuse",
@@ -104,7 +107,16 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m5-caustics",
   "revert.m5-clouds-ibl",
   "revert.m5-froxel-gi-off",
-  "revert.m5-weather-clipmap-coat"
+  "revert.m5-weather-clipmap-coat",
+  // M6 unified temporal reconstruction (1:1 TAA / Native TSR v2), optical virtual motion, dual-gated RCAS, R5 motion reprojection
+  "revert.m6-unified-tsr",
+  "revert.m6-resurrection-history",
+  "revert.m6-optical-vmotion",
+  "revert.m6-edge-rcas",
+  "revert.m6-r5-motion-reproj",
+  // M6 cross-module upstream fixes (M3 off-frustum local light ScreenProbe flush guard; M4 clearcoat secondary tile overflow fallback + fast-sweep bilinear)
+  "revert.m3-gi-offfrustum-light",
+  "revert.m4-clearcoat-overflow-fallback"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

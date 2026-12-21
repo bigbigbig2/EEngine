@@ -17,6 +17,7 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import {
+  NATIVE_TEMPORAL_MIP_DISOCCLUSION_WGSL,
   NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL,
   NATIVE_TEMPORAL_SKY_CLEAR_WGSL
 } from "../../shaders/native/native_temporal_seed.js";
@@ -100,11 +101,16 @@ function nextPow2Capacity(needed: number): number {
  */
 export class NativeTemporalSeed {
   async preparePipelines(): Promise<void> {
-    await Promise.all([this.pipeline.prepare(), this.skyPipeline.prepare()]);
+    await Promise.all([
+      this.pipeline.prepare(),
+      this.skyPipeline.prepare(),
+      this.mipDisoccPipeline.prepare()
+    ]);
   }
 
   private readonly pipeline: PreparedComputePipeline;
   private readonly skyPipeline: PreparedComputePipeline;
+  private readonly mipDisoccPipeline: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
   private readonly dummyDynamicVelocity: GPUTexture;
   private readonly dummyDynamicHandle?: ResourceHandle;
@@ -210,6 +216,41 @@ export class NativeTemporalSeed {
           module: device.createShaderModule({
             label: "Temporal/empty sky Seed",
             code: NATIVE_TEMPORAL_SKY_CLEAR_WGSL
+          }),
+          entryPoint: "main"
+        }
+      });
+    const mipDisoccLayout = device.createBindGroupLayout({
+      label: "Temporal/mip disocclusion layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES }
+        },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        {
+          binding: 8,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { format: "r8unorm", access: "write-only" }
+        }
+      ]
+    });
+    this.mipDisoccPipeline =
+      programs?.mipDisoccPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/mip disocclusion",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [mipDisoccLayout] }),
+        compute: {
+          module: device.createShaderModule({
+            label: "Temporal/mip disocclusion",
+            code: NATIVE_TEMPORAL_MIP_DISOCCLUSION_WGSL
           }),
           entryPoint: "main"
         }
@@ -754,6 +795,108 @@ export class NativeTemporalSeed {
       height: this.pending.height,
       format: "rgba8unorm",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+    return output;
+  }
+
+  /**
+   * M6 §2.3 lightweight (< 0.08 ms) pre-GBuffer de-occlusion MIP safety factor (`r8unorm`, transient).
+   * Compares current depth + r32uint identity against previous_depth + previous_identity so deferred/VisBuffer
+   * shading only applies negative TSR MIP bias (`log2(s) - 0.25`) on temporally matched pixels (`d_safe = 1`),
+   * holding newly disoccluded pixels at `gradScale = 1.0` (`d_safe = 0`).
+   */
+  addMipDisocclusionToGraph(
+    graph: FrameGraph,
+    products: {
+      readonly depth: ResourceId;
+      readonly previousDepth: ResourceId;
+      readonly identity: ResourceId;
+      readonly previousIdentity?: ResourceId;
+      readonly seed: ResourceId;
+      readonly viewBuffer?: ResourceId;
+      readonly instanceRevs?: ResourceId;
+      readonly sourceInstances?: ResourceId;
+    },
+    bind: NativeTemporalSeedGraphBinder = (_name, resolve) => resolve(this)
+  ): ResourceId {
+    if (!this.pending || !this.attached || this.destroyed) {
+      throw new Error("Mip disocclusion requires an attached NativeTemporalSeed frame");
+    }
+    const prevId =
+      products.previousIdentity ??
+      graph.import_resource(
+        "Temporal/mip previous identity",
+        { kind: "imported", domain: "internal-full" },
+        bind("mip-previous-identity", (runtime) => runtime.frame.previousIdentity)
+      );
+    const viewBufferId =
+      products.viewBuffer ??
+      graph.import_resource(
+        "Temporal/mip seed view",
+        { kind: "imported" },
+        bind("mip-seed-view", (runtime) => runtime.frame.viewBuffer)
+      );
+    const instanceRevsId =
+      products.instanceRevs ??
+      graph.import_resource(
+        "Temporal/mip instance revs",
+        { kind: "imported" },
+        bind("mip-instance-revs", (runtime) => runtime.frame.instanceRevs)
+      );
+    const ownerRef = bind("mip-disocc-owner", (runtime) => ({ runtime }));
+    let output = -1;
+    const pass = graph.add("Temporal/mip disocclusion", { ownerRef }, (data, resources, context) => {
+      const encoder = resolveGpuEncoder(context);
+      const runtime = data.ownerRef.runtime;
+      if (!encoder || !runtime.pending) {
+        return;
+      }
+      const pipe = runtime.mipDisoccPipeline.requirePrepared();
+      const group = runtime.groups.create(runtime.device, {
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: resolveTextureView(resources.get(products.depth)) },
+          { binding: 1, resource: resolveTextureView(resources.get(products.previousDepth)) },
+          { binding: 2, resource: resolveTextureView(resources.get(products.identity)) },
+          { binding: 3, resource: resolveTextureView(resources.get(prevId)) },
+          { binding: 4, resource: resolveTextureView(resources.get(products.seed)) },
+          { binding: 5, resource: { buffer: resources.get(viewBufferId) as GPUBuffer } },
+          { binding: 6, resource: { buffer: resources.get(instanceRevsId) as GPUBuffer } },
+          {
+            binding: 7,
+            resource: {
+              buffer:
+                products.sourceInstances !== undefined
+                  ? (resources.get(products.sourceInstances) as GPUBuffer)
+                  : runtime.dummySourceInstances
+            }
+          },
+          { binding: 8, resource: resolveTextureView(resources.get(output)) }
+        ]
+      });
+      const compute = beginNativeComputePass(encoder, 397, { label: "Temporal/mip disocclusion" });
+      compute.setPipeline(pipe);
+      compute.setBindGroup(0, group);
+      compute.dispatchWorkgroups(Math.ceil(runtime.pending.width / 8), Math.ceil(runtime.pending.height / 8));
+      compute.end();
+    });
+    pass.read(products.depth);
+    pass.read(products.previousDepth);
+    pass.read(products.identity);
+    pass.read(prevId);
+    pass.read(products.seed);
+    pass.read(viewBufferId);
+    pass.read(instanceRevsId);
+    if (products.sourceInstances !== undefined) {
+      pass.read(products.sourceInstances);
+    }
+    output = pass.create("Temporal/mip disocclusion safety", {
+      kind: "transient_texture",
+      domain: "internal-full",
+      width: this.pending.width,
+      height: this.pending.height,
+      format: "r8unorm",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
     return output;
   }

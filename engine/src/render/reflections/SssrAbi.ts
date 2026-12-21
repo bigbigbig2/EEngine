@@ -1,3 +1,4 @@
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { screenSpaceReflectionRate, type ScreenSpaceReflectionResolution } from "./ScreenSpaceReflectionsSettings.js";
 import { DEFERRED_OCT_CODEC_WGSL } from "../../shaders/deferred_surface_read.js";
 
@@ -151,10 +152,15 @@ export interface HybridReflectionsSecondaryLayout {
 export function planHybridReflectionsSecondaryLayout(
   tiles: number,
   workWidth: number,
-  workHeight: number
+  workHeight: number,
+  maxSecondaryTilesCap = 1024,
+  maxSecondaryDivisor = 4
 ): HybridReflectionsSecondaryLayout {
   const safeTiles = Math.max(1, tiles);
-  const maxSecondaryTiles = Math.min(Math.max(64, Math.min(1024, Math.ceil(safeTiles / 4))), safeTiles);
+  const maxSecondaryTiles = Math.min(
+    Math.max(64, Math.min(maxSecondaryTilesCap, Math.ceil(safeTiles / Math.max(1, maxSecondaryDivisor)))),
+    safeTiles
+  );
   const mapOffsetWords = 4;
   // Lock-free 1 u32/tile x 2 ping-pong banks (prevents adjacent-workgroup RMW races while costing only 31 KiB @ 1080p).
   const mapBankWords = safeTiles;
@@ -220,6 +226,44 @@ fn refl_secondary_read_base(
     return vec4f(0.0);
   }
   return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
+}
+
+fn refl_secondary_read_base_bilinear(
+  work_coord: vec2u,
+  trace_mode: u32,
+  map_bank: u32,
+  pool_bank: u32
+) -> vec4f {
+  if (trace_mode == 0u) {
+    return refl_secondary_read_base(work_coord, map_bank, pool_bank);
+  }
+  let work_w = ${bufName}[0];
+  let work_h = ${bufName}[1];
+  if (work_w == 0u || work_h == 0u || ${bufName}[3] == 0u) {
+    return vec4f(0.0);
+  }
+  let step_f = vec2f(select(1.0, 2.0, trace_mode >= 1u), select(1.0, 2.0, trace_mode == 2u));
+  let t_pos = (vec2f(work_coord) + vec2f(0.5)) / step_f - vec2f(0.5);
+  let t0 = vec2i(floor(t_pos));
+  let f = clamp(t_pos - vec2f(t0), vec2f(0.0), vec2f(1.0));
+  let tmax = vec2i(i32(work_w) - 1, i32(work_h) - 1);
+  let c00 = vec2u(clamp(t0, vec2i(0), tmax));
+  let c10 = vec2u(clamp(t0 + vec2i(1, 0), vec2i(0), tmax));
+  let c01 = vec2u(clamp(t0 + vec2i(0, 1), vec2i(0), tmax));
+  let c11 = vec2u(clamp(t0 + vec2i(1, 1), vec2i(0), tmax));
+  let s00 = refl_secondary_read_base(c00, map_bank, pool_bank);
+  let s10 = refl_secondary_read_base(c10, map_bank, pool_bank);
+  let s01 = refl_secondary_read_base(c01, map_bank, pool_bank);
+  let s11 = refl_secondary_read_base(c11, map_bank, pool_bank);
+  let w00 = (1.0 - f.x) * (1.0 - f.y) * s00.a;
+  let w10 = f.x * (1.0 - f.y) * s10.a;
+  let w01 = (1.0 - f.x) * f.y * s01.a;
+  let w11 = f.x * f.y * s11.a;
+  let wsum = w00 + w10 + w01 + w11;
+  if (wsum <= 1.0e-4) {
+    return vec4f(0.0);
+  }
+  return vec4f((s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11) / wsum, 1.0);
 }
 
 fn refl_secondary_read_sky_frac(
@@ -426,13 +470,18 @@ export function planSssrCapacity(
   const workWidth = Math.ceil(width / rate);
   const workHeight = Math.ceil(height / rate);
   const workPixels = workWidth * workHeight;
+  const disableCheckerboard =
+    captureAmortizationOff("sssr.checkerboard") &&
+    resolveSssrMemorySettings(memory).maxBytes >= 96 * 1024 * 1024;
+  // M6 s^2 proportional reflection trace scaling:
+  // At rate === 1, keep 2x2 interleaved tracing (`traceMode = 2`) across all production scales
+  // (1.0x 1920x1080 -> 518k rays, 0.67x 1286x724 -> 233k = 0.45x, 0.58x -> 174k = 0.34x, 0.50x -> 130k = 0.25x),
+  // eliminating the legacy 0.67x 2x1 trace leak that ran 466k rays (90% of 1.0x) and erased TSR savings.
   const traceMode: ReflTraceMode =
-    rate === 1
-      ? workWidth >= 1600 || workPixels > 1_200_000
-        ? 2 // 1.0x 1080p+: 2x2 interleaved trace (518k rays/f) -> full native output/history
-        : workPixels > 320_000
-          ? 1 // 0.67x 1286x724: 2x1 checkerboard trace (465k rays/f) -> full native output/history
-          : 0
+    rate === 1 && !disableCheckerboard
+      ? workPixels > 320_000
+        ? 2
+        : 0
       : 0;
   const traceWidth = traceMode >= 1 ? Math.ceil(workWidth / 2) : workWidth;
   const traceHeight = traceMode === 2 ? Math.ceil(workHeight / 2) : workHeight;
@@ -446,7 +495,16 @@ export function planSssrCapacity(
   const traceTilesX = Math.ceil(traceWidth / 8);
   const traceTilesY = Math.ceil(traceHeight / 8);
   const traceTiles = traceTilesX * traceTilesY;
-  const secondaryLayout = planHybridReflectionsSecondaryLayout(traceTiles, traceWidth, traceHeight);
+  // In T2 zero-amortization reference mode (`disableCheckerboard === true`, `maxBytes >= 96 MiB`),
+  // lift secondary clearcoat tile cap from 1024 (only 3.1% of 1080p 1x1 trace tiles) so T2 traces
+  // true physical base-lobe reflections across clearcoat floors without overflow mismatch vs Live.
+  const secondaryLayout = planHybridReflectionsSecondaryLayout(
+    traceTiles,
+    traceWidth,
+    traceHeight,
+    disableCheckerboard ? 16384 : 1024,
+    disableCheckerboard ? 2 : 4
+  );
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
   // Compact M4 ray + miss + hit scratch:

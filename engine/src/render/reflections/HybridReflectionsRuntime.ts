@@ -1679,6 +1679,7 @@ export class HybridReflectionsRuntime {
     const revert64Bin = captureAmortizationOff("revert.m4-64bin-compact");
     const revertShadeWorldHl = captureAmortizationOff("revert.m4-shadeworld-hitlight");
     const revertFullRateRes = captureAmortizationOff("revert.m4-full-rate-res");
+    const revertClearcoatOverflow = captureAmortizationOff("revert.m4-clearcoat-overflow-fallback");
     const packedWorkFlags =
       ((hasFog ? 1 : 0) |
         (forceClearIneligible ? 4 : 0) |
@@ -1693,6 +1694,7 @@ export class HybridReflectionsRuntime {
         (pending.revertAtrousClearcoat ? 2048 : 0) |
         (revertFullRateRes ? 4096 : 0) |
         (useFastConstant || useHybridMacroChunk ? 8192 : 0) |
+        (revertClearcoatOverflow ? 16384 : 0) |
         ((pending.frameTag & 0xfff) << 16)) >>>
       0;
     const packedRateAndMode =

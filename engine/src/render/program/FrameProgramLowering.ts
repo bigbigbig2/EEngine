@@ -340,6 +340,9 @@ function compileSceneGraph(
     return active;
   };
   const resolveTsrMipBias = (frame: SceneFrameBindings): number => {
+    if (captureAmortizationOff("t2.mip-bias-zero")) {
+      return 0;
+    }
     const baseBias =
       request.internalWidth >= request.outputWidth ? 0 : Math.log2(request.internalWidth / request.outputWidth);
     if (frameTemporalPolicy(request) === "bypass") {
@@ -347,8 +350,9 @@ function compileSceneGraph(
     }
     const phaseCount = fsr3JitterPhaseCount(request.internalWidth, request.outputWidth);
     const converged = Math.min(1, Math.max(0, frame.nativeTaa.preparedFrameIndex / Math.max(1, phaseCount)));
-    // Match TSR temporal supersampling texel density without over-sharpening 1-px normal/mortar edges.
-    return baseBias - 0.75 * converged;
+    // M6 §2.3: physical steady MIP bias `log2(s) - 0.25` paired with per-pixel `d_safe` de-occlusion gating
+    // and M1 Specular AA (replaces overly aggressive `-0.75` bias that caused fine mortar/normal shimmer).
+    return baseBias - 0.25 * converged;
   };
   const makeScheme2BContext = (
     currentDeferredGbuf: ResourceId | undefined,
@@ -1221,10 +1225,9 @@ function compileSceneGraph(
 
   if (request.clouds) {
     const owner = initial.clouds!;
-    // Allocate cloud grid against output resolution so renderScale < 1 (e.g. 0.7x FSR3) does not
-    // compound with viewDivisor to collapse volumetric clouds to 0.35x / 0.175x of output width.
-    const cloudTargetW = Math.max(request.internalWidth, request.outputWidth);
-    const cloudTargetH = Math.max(request.internalHeight, request.outputHeight);
+    // M6 §2.3: allocate cloud grid at internal resolution (not max(internal, output)) so 0.67x saves 2.25x cloud pixels.
+    const cloudTargetW = request.internalWidth;
+    const cloudTargetH = request.internalHeight;
     const products = owner.allocate(
       cloudTargetW,
       cloudTargetH,
@@ -1570,6 +1573,7 @@ function compileSceneGraph(
       reactive: texture(reactive),
       temporalActive: frameTemporalPolicy(request) !== "bypass",
       mipBias: resolveTsrMipBias(frame),
+      mipSafety: mipSafetyId !== undefined ? texture(mipSafetyId) : undefined,
       geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
       publication: material.publication,
       routes: material.routes,
@@ -1597,6 +1601,52 @@ function compileSceneGraph(
     return surfaceFrame;
   };
 
+  const temporalPolicy = frameTemporalPolicy(request);
+  const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
+  const temporalDebug =
+    request.debugView === RenderDebugViewValue.Velocity ||
+    request.debugView === RenderDebugViewValue.HistoryValidity ||
+    request.debugView === RenderDebugViewValue.Reactive;
+  const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
+  // Color resolve, SunShadow, Reflections, MIP de-occlusion, and demanded debug share one exact history import.
+  const previousIdentity =
+    temporalPolicy !== "bypass" || temporalDebug || reflectionsActive || request.hasSunShadow
+      ? graph.import_resource(
+          "Temporal/previous identity",
+          { kind: "imported", domain: "internal-full" },
+          bindSeed("previous-identity", (owner) => owner.frame.previousIdentity)
+        )
+      : undefined;
+  const previousDepthId =
+    temporalPolicy !== "bypass"
+      ? graph.import_resource(
+          "Temporal/previous depth",
+          { kind: "imported", domain: "internal-full", label: "depth32float previous" },
+          bind("previous-depth", (bindings) => bindings.previousDepth ?? bindings.depth)
+        )
+      : undefined;
+
+  // M6 §2.3: pre-GBuffer lightweight (< 0.08 ms) de-occlusion MIP safety factor `d_safe` (0 Pass / 0 B in bypass).
+  let mipSafetyId: ResourceId | undefined;
+  if (usesDeferred && temporalPolicy !== "bypass" && previousDepthId !== undefined && previousIdentity !== undefined) {
+    mipSafetyId = graph.withStage("surface-gbuffer", "NativeTemporalSeed", () =>
+      owners.temporalSeed.addMipDisocclusionToGraph(
+        graph,
+        {
+          depth: result.frame.depth,
+          previousDepth: previousDepthId,
+          identity,
+          previousIdentity,
+          seed,
+          viewBuffer: seedView,
+          instanceRevs,
+          sourceInstances: instances
+        },
+        bindSeed
+      )
+    );
+  }
+
   // G-Buffer-First (Wave 1 + Wave 2.5 Scheme 2B): Pass 1 `NativeSurface/GBuffer` shades
   // surviving Micro-Tri / Hashed / Unlit VisBuffer pixels into the shared Split MRT (0.00 ms
   // auto-skip when micro_written == 0), then ContactAO & GI read normal-mapped RT2 directly.
@@ -1608,6 +1658,9 @@ function compileSceneGraph(
         owners.surface.encodeGBuffer(command.gpu_encoder);
       })
     );
+    if (mipSafetyId !== undefined) {
+      gbufferNode.read(mipSafetyId);
+    }
     for (const resource of vtResources) {
       gbufferNode.read(resource);
     }
@@ -1902,23 +1955,6 @@ function compileSceneGraph(
     }
     fogIntegratedResource = fogNode.write(fogIntegratedResource);
   }
-  const temporalPolicy = frameTemporalPolicy(request);
-  const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
-  const temporalDebug =
-    request.debugView === RenderDebugViewValue.Velocity ||
-    request.debugView === RenderDebugViewValue.HistoryValidity ||
-    request.debugView === RenderDebugViewValue.Reactive;
-  const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
-  // Color resolve, SunShadow, Reflections, and demanded debug classification share one exact history import.
-  const previousIdentity =
-    temporalPolicy !== "bypass" || temporalDebug || reflectionsActive || request.hasSunShadow
-      ? graph.import_resource(
-          "Temporal/previous identity",
-          { kind: "imported", domain: "internal-full" },
-          bindSeed("previous-identity", (owner) => owner.frame.previousIdentity)
-        )
-      : undefined;
-
   // Wave 3 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes):
   // executes directly after GI and feeds Pass 2B inline 4-tap bilateral composite (Option A).
   if (reflectionsActive) {
@@ -2652,6 +2688,7 @@ function compileSceneGraph(
             debugOverlay: frame.view.environment.scene.impostorDebugOverlay,
             frameIndex: frame.frameIndex,
             worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
+            mipBias: resolveTsrMipBias(frame),
             preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
             sourceInstances: impBindings.sourceInstances,
             visibleImpostors: impBindings.visibleSlots,
@@ -3187,7 +3224,15 @@ function compileSceneGraph(
           skyOnlyInPlace: envSkyOnlyInPlace
         });
       });
+  let opticalVirtualMotionId: ResourceId | null = null;
+  let opticalVmotionOwnerRef: { readonly owner?: { readonly lastOpticalVirtualMotionPopulated: boolean } } | null = null;
   if (hasRefractiveTransmission && !aoTemporalPreview) {
+    const emitOpticalVmotion = temporalPolicy !== "bypass";
+    if (emitOpticalVmotion) {
+      opticalVmotionOwnerRef = bind("optical-vmotion-owner", (bindings) => ({
+        owner: bindings.solidGlassRefractionOwner
+      }));
+    }
     const glassOpaqueHdrInput = finalHdr;
     let glassGbufId = -1;
     let glassDepthId = -1;
@@ -3282,6 +3327,7 @@ function compileSceneGraph(
         const opaqueHdr = texture(glassOpaqueHdrInput);
         const outputHdr = texture(solidGlassHdrId);
         if (f.hasVisibleRefractiveSurface === false) {
+          f.solidGlassRefractionOwner?.markOpticalVirtualMotionUnused();
           command.gpu_encoder.copyTextureToTexture(
             { texture: opaqueHdr },
             { texture: outputHdr },
@@ -3289,6 +3335,16 @@ function compileSceneGraph(
           );
           return;
         }
+        let reflVmotionTex: GPUTexture | null = null;
+        if (reflectionsActive && reflectionState >= 0) {
+          const reflOwner = resources.get(reflectionState) as {
+            readonly frame?: { readonly resolved?: { readonly virtualMotion?: GPUTexture } };
+            readonly lastProducts?: { readonly virtualMotion?: GPUTexture } | null;
+          } | null;
+          reflVmotionTex = reflOwner?.lastProducts?.virtualMotion ?? reflOwner?.frame?.resolved?.virtualMotion ?? null;
+        }
+        const opticalVmotionOutTex =
+          opticalVirtualMotionId !== null ? texture(opticalVirtualMotionId) : null;
         const preFogOpaqueHdr = preFogGlassHdrInput >= 0 ? texture(preFogGlassHdrInput) : opaqueHdr;
         const glassGbuf = texture(glassGbufId);
         const glassDepth = texture(glassDepthId);
@@ -3363,7 +3419,11 @@ function compileSceneGraph(
             maxActiveTilesHint: f.maxVisibleRefractiveTilesHint,
             nestedColsMask: f.multiSlabRefractiveColsMask,
             revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
-            transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer
+            transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
+            prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,
+            reflectionVirtualMotion: reflVmotionTex,
+            opticalVirtualMotionOut: opticalVmotionOutTex,
+            revertOpticalVmotion: captureAmortizationOff("revert.m6-optical-vmotion")
           }) ?? false;
         if (!encoded) {
           command.gpu_encoder.copyTextureToTexture(
@@ -3387,11 +3447,22 @@ function compileSceneGraph(
         GPUTextureUsage.COPY_SRC |
         GPUTextureUsage.COPY_DST
     });
+    if (emitOpticalVmotion) {
+      opticalVirtualMotionId = solidGlassNode.create("Transparency/optical virtual motion", {
+        kind: "transient_texture",
+        width: request.internalWidth,
+        height: request.internalHeight,
+        format: "rgba16float",
+        domain: "internal-full",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+      });
+    }
     for (const id of [
       glassGbufId,
       glassDepthId,
       glassOpaqueHdrInput,
       ...(preFogGlassHdrInput >= 0 && preFogGlassHdrInput !== glassOpaqueHdrInput ? [preFogGlassHdrInput] : []),
+      ...(reflectionsActive && reflectionState >= 0 ? [reflectionState] : []),
       sceneDepth,
       cameraBuffer,
       gpuPreviousExposure,
@@ -3483,19 +3554,15 @@ function compileSceneGraph(
     assertTextureProduct(plan, graph, "ao-preview-radiance", reconstructionInput);
   }
   let reconstructedRadiance = reconstructionInput;
+  let postTaaDepth: ResourceId = result.frame.depth;
   if (temporalPolicy === "native" || temporalPolicy === "upscale") {
-    const previousDepthId = graph.import_resource(
-      "Temporal/previous depth",
-      { kind: "imported", domain: "internal-full", label: "depth32float previous" },
-      bind("previous-depth", (bindings) => bindings.previousDepth ?? bindings.depth)
-    );
     reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
       initial.nativeTaa.addToGraph(
         graph,
         {
           color: reconstructionInput,
           depth: sceneDepth,
-          previousDepth: previousDepthId,
+          previousDepth: previousDepthId!,
           seed,
           response: inlineTemporalClassify ? reactive : undefined,
           identity,
@@ -3507,6 +3574,11 @@ function compileSceneGraph(
           transparencyMask: finalTemporal?.transparency ?? null,
           transparentReceiver: oit?.receiver,
           reflectionState: reflectionsActive && reflectionState >= 0 ? reflectionState : undefined,
+          opticalVirtualMotion: opticalVirtualMotionId,
+          isOpticalVirtualMotionPopulated:
+            opticalVmotionOwnerRef !== null
+              ? () => opticalVmotionOwnerRef!.owner?.lastOpticalVirtualMotionPopulated === true
+              : undefined,
           preExposure: reconstructionExposure,
           priorExposure: reconstructionPriorExposure,
           width: result.frame.domain.width,
@@ -3541,6 +3613,7 @@ function compileSceneGraph(
       );
       syncDepthNode.read(sceneDepth);
       syncDepthNode.read(reconstructedRadiance);
+      postTaaDepth = syncDepthNode.write(result.frame.depth);
       syncDepthNode.make_side_effect();
     }
   }
@@ -3551,9 +3624,12 @@ function compileSceneGraph(
     const preserveTaaHistory = temporalPolicy !== "bypass";
     // Always render Separate Translucency into an internal-res buffer with the exact jittered
     // camera whenever TAA/TSR is active (1.0x or <1.0x) so depth testing matches jittered sceneDepth
-    // with zero +-0.5 px Z-clipping shimmer, then unjitter-composite onto immutable Post-TAA HDR.
+    // with zero +-0.5 px Z-clipping shimmer, then unjitter-composite onto immutable Post-TAA HDR
+    // with M6 §2.6 3D MV reprojection + depth occlusion + multi-layer velocity-variance conflict guard.
     const useSeparateBuffer = isUpscaled || preserveTaaHistory;
     let separateTargetId = -1;
+    let separateVelAccumId = -1;
+    let separateDepthMaxId = -1;
     let postTranslucencyHdrId = -1;
     const separateNode = graph.withStage("separate-translucency", "NativeTransparency", () =>
       graph.add("Transparency/separate translucency", nativeFrame, (data, resources, context) => {
@@ -3563,9 +3639,10 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const opaqueHdr = texture(separateOpaqueInput);
         const entries = buildTransparencyLightingEntries(frame, resources);
-        const targetTex = useSeparateBuffer ? texture(separateTargetId) : opaqueHdr;
+        const targetTex = useSeparateBuffer
+          ? texture(separateTargetId)
+          : texture(separateOpaqueInput);
         owners.transparency.encodeSeparateTranslucency(command, {
           geometry: nativeWinnerGeometry(
             frame.job.prepared.execution.transparent ?? frame.job.prepared.execution,
@@ -3585,6 +3662,9 @@ function compileSceneGraph(
           worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
           depth: texture(sceneDepth),
           colorTarget: targetTex,
+          velAccumTarget: useSeparateBuffer ? texture(separateVelAccumId) : undefined,
+          depthMaxTarget: useSeparateBuffer ? texture(separateDepthMaxId) : undefined,
+          temporalViewBuffer: resources.get(seedView) as GPUBuffer,
           clearTarget: useSeparateBuffer,
           lightingEntries: entries,
           virtualFeedback: frame.virtualTextures?.frameFeedback
@@ -3594,30 +3674,6 @@ function compileSceneGraph(
           frame.job.streamingRuntime,
           frame.job.demandFrameIndex
         );
-        if (useSeparateBuffer) {
-          const jitter = frame.frameJitter ?? [0, 0];
-          owners.transparency.encodeSeparateComposite(command, {
-            opaqueHdr,
-            separateHdr: targetTex,
-            outputHdr: texture(postTranslucencyHdrId),
-            jitterPx: jitter,
-            preExposure: resources.get(reconstructionExposure) as GPUBuffer,
-            priorExposure: resources.get(reconstructionPriorExposure) as GPUBuffer,
-            unjitteredViewProj: frame.unjitteredViewProj,
-            resetHistory: temporalPolicy === "bypass" || frame.restirReset === true
-          });
-          const liveTransTerms = owners.environmentResolve.liveTransmissionTermsBuffer;
-          if (lightingTermsCaptureArmed() && liveTransTerms !== null) {
-            owners.transparency.encodeSeparateTranslucencyTermsCapture(command, {
-              opaqueHdr,
-              separateHdr: targetTex,
-              preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
-              transmissionTermsBuffer: liveTransTerms,
-              width: request.internalWidth,
-              height: request.internalHeight
-            });
-          }
-        }
       })
     );
     if (useSeparateBuffer) {
@@ -3632,23 +3688,27 @@ function compileSceneGraph(
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.COPY_SRC
       });
-      postTranslucencyHdrId = separateNode.create("Transparency/post-translucency HDR", {
+      separateVelAccumId = separateNode.create("Transparency/separate vel accum", {
         kind: "transient_texture",
-        width: request.outputWidth,
-        height: request.outputHeight,
+        width: request.internalWidth,
+        height: request.internalHeight,
         format: "rgba16float",
-        domain: "output-full",
-        usage:
-          GPUTextureUsage.RENDER_ATTACHMENT |
-          GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.STORAGE_BINDING |
-          GPUTextureUsage.COPY_DST |
-          GPUTextureUsage.COPY_SRC
+        domain: "internal-full",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      separateDepthMaxId = separateNode.create("Transparency/separate depth max", {
+        kind: "transient_texture",
+        width: request.internalWidth,
+        height: request.internalHeight,
+        format: "rg16float",
+        domain: "internal-full",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
       });
     }
     for (const id of [
-      separateOpaqueInput,
+      ...(useSeparateBuffer ? [] : [separateOpaqueInput]),
       cameraBuffer,
+      seedView,
       sceneDepth,
       giField,
       giVisibility,
@@ -3658,8 +3718,6 @@ function compileSceneGraph(
       result.frame.frameGeometry,
       vertexPayload,
       gpuPreviousExposure,
-      reconstructionExposure,
-      reconstructionPriorExposure,
       lightRecords,
       clusters?.parameters,
       clusters?.lookup,
@@ -3690,10 +3748,68 @@ function compileSceneGraph(
     if (vtFeedback !== undefined) {
       vtFeedback = separateNode.write(vtFeedback);
     }
-    reconstructedRadiance =
-      isUpscaled || preserveTaaHistory
-        ? postTranslucencyHdrId
-        : separateNode.write(separateOpaqueInput);
+    if (useSeparateBuffer) {
+      const compositeNode = graph.withStage("separate-translucency", "NativeTransparency", () =>
+        graph.add("Transparency/separate composite", nativeFrame, (data, resources, context) => {
+          const frame = data.bindings;
+          const command = context.encoder as GPUCommandContext;
+          const texture = (id: ResourceId): GPUTexture => {
+            const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+            return value.gpu_texture ?? value;
+          };
+          const opaqueHdr = texture(separateOpaqueInput);
+          const targetTex = texture(separateTargetId);
+          const jitter = frame.frameJitter ?? [0, 0];
+          owners.transparency.encodeSeparateComposite(command, {
+            opaqueHdr,
+            separateHdr: targetTex,
+            separateVelAccum: texture(separateVelAccumId),
+            separateDepthMax: texture(separateDepthMaxId),
+            outputHdr: texture(postTranslucencyHdrId),
+            jitterPx: jitter,
+            jitterDeltaUv: frame.nativeTaa.preparedJitterDelta,
+            preExposure: resources.get(reconstructionExposure) as GPUBuffer,
+            priorExposure: resources.get(reconstructionPriorExposure) as GPUBuffer,
+            unjitteredViewProj: frame.unjitteredViewProj,
+            resetHistory: temporalPolicy === "bypass" || frame.restirReset === true
+          });
+          const liveTransTerms = owners.environmentResolve.liveTransmissionTermsBuffer;
+          if (lightingTermsCaptureArmed() && liveTransTerms !== null) {
+            owners.transparency.encodeSeparateTranslucencyTermsCapture(command, {
+              opaqueHdr,
+              separateHdr: targetTex,
+              preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+              transmissionTermsBuffer: liveTransTerms,
+              width: request.internalWidth,
+              height: request.internalHeight
+            });
+          }
+        })
+      );
+      postTranslucencyHdrId = compositeNode.create("Transparency/post-translucency HDR", {
+        kind: "transient_texture",
+        width: request.outputWidth,
+        height: request.outputHeight,
+        format: "rgba16float",
+        domain: "output-full",
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.STORAGE_BINDING |
+          GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.COPY_SRC
+      });
+      compositeNode.read(separateOpaqueInput);
+      compositeNode.read(separateTargetId);
+      compositeNode.read(separateVelAccumId);
+      compositeNode.read(separateDepthMaxId);
+      compositeNode.read(reconstructionExposure);
+      compositeNode.read(reconstructionPriorExposure);
+      compositeNode.read(gpuPreviousExposure);
+      reconstructedRadiance = postTranslucencyHdrId;
+    } else {
+      reconstructedRadiance = separateNode.write(separateOpaqueInput);
+    }
   }
   if (vtFeedback !== undefined && hasSeparateTranslucency) {
     const finish = graph.withStage("separate-translucency", "VirtualTexture", () =>
@@ -3719,6 +3835,37 @@ function compileSceneGraph(
     finish.write(vtFeedback);
     finish.make_side_effect();
   }
+  const isUpscaling =
+    request.internalWidth !== request.outputWidth ||
+    request.internalHeight !== request.outputHeight;
+  // M6 §2.5: Post-R5 / Pre-DoF dual-gated RCAS (C_t * snrConfidence, Scope 398).
+  // Runs before Precipitation / DoF / MotionBlur / present.input so L2 post_translucency_hdr captures
+  // exact production sharpening and DoF/MotionBlur are never oversharpened. 0 Pass / 0 B at 1:1 default.
+  if (
+    isUpscaling &&
+    temporalPolicy !== "bypass" &&
+    !aoTemporalPreview &&
+    (request.debugView === RenderDebugViewValue.None || isNativeSurfaceOverlay(request.debugView))
+  ) {
+    const rcasInputHdr = reconstructedRadiance;
+    const rcasStrengthRef = bind("edge-rcas-strength", (bindings) => ({
+      resolve: () => bindings.postProcess?.filmFinish.rcasSharpness ?? 0.55
+    }));
+    reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
+      initial.nativeTaa.addEdgeRcasToGraph(
+        graph,
+        {
+          inputHdr: rcasInputHdr,
+          preExposure: reconstructionExposure,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          resolveStrength: () => rcasStrengthRef.resolve(),
+          usePreExposure: true
+        },
+        (name, resolve) => bind(`native-taa-rcas/${name}`, (bindings) => resolve(bindings.nativeTaa))
+      )
+    );
+  }
   if (request.precipitation && !aoTemporalPreview) {
     const reconstructedRadianceInput = reconstructedRadiance;
     const precipNode = graph.withStage("precipitation", "Precipitation", () =>
@@ -3731,7 +3878,7 @@ function compileSceneGraph(
             return;
           }
           const colorRes = resources.get(reconstructedRadianceInput) as GPUTexture & { gpu_texture?: GPUTexture };
-          const depthRes = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+          const depthRes = resources.get(postTaaDepth) as GPUTexture & { gpu_texture?: GPUTexture };
           const preExpBuf = resources.get(gpuPreviousExposure) as GPUBuffer;
           f.precipitationOwner.encode(context.encoder as GPUCommandContext, f.precipitation, {
             colorTargetView: resolveTextureView(colorRes.gpu_texture ?? colorRes),
@@ -3744,7 +3891,7 @@ function compileSceneGraph(
       )
     );
     precipNode.read(reconstructedRadianceInput);
-    precipNode.read(result.frame.depth);
+    precipNode.read(postTaaDepth);
     precipNode.read(gpuPreviousExposure);
     if (precipitationOcclusionDepth !== undefined) {
       precipNode.read(precipitationOcclusionDepth);
@@ -3766,7 +3913,7 @@ function compileSceneGraph(
             return;
           }
           const colorRes = resources.get(reconstructedRadianceInput) as GPUTexture & { gpu_texture?: GPUTexture };
-          const depthRes = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+          const depthRes = resources.get(postTaaDepth) as GPUTexture & { gpu_texture?: GPUTexture };
           const preExpBuf = resources.get(gpuPreviousExposure) as GPUBuffer;
           f.lightningBoltOwner.encode(context.encoder as GPUCommandContext, f.lightningBolt, {
             colorTargetView: resolveTextureView(colorRes.gpu_texture ?? colorRes),
@@ -3777,7 +3924,7 @@ function compileSceneGraph(
       )
     );
     boltNode.read(reconstructedRadianceInput);
-    boltNode.read(result.frame.depth);
+    boltNode.read(postTaaDepth);
     boltNode.read(gpuPreviousExposure);
     reconstructedRadiance = boltNode.write(reconstructedRadianceInput);
   }
@@ -3787,7 +3934,7 @@ function compileSceneGraph(
     reconstructedRadiance = graph.withStage("radiometry", "depthOfField", () =>
       owners.depthOfField!.addToGraph(graph, {
         scene: dofInput,
-        depth: result.frame.depth,
+        depth: postTaaDepth,
         width: request.outputWidth,
         height: request.outputHeight,
         depthWidth: request.internalWidth,
@@ -3952,9 +4099,6 @@ function compileSceneGraph(
         )
       : null);
   const fullDebugPresent = debugColor !== null && !isNativeSurfaceOverlay(request.debugView);
-  const isUpscaling =
-    request.internalWidth !== request.outputWidth ||
-    request.internalHeight !== request.outputHeight;
   const allowPresentRcas = !fullDebugPresent && temporalPolicy !== "bypass" && !aoTemporalPreview;
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
@@ -3973,13 +4117,20 @@ function compileSceneGraph(
         localExposureGrid: fullDebugPresent ? null : localExposureGrid,
         bindDynamic: bind("present-post", (bindings) => {
           const post = bindings.postProcess;
-          const rcasEnabled = allowPresentRcas && (isUpscaling || post?.filmFinish.rcasAtNative === true);
+          const t2Passthrough = captureAmortizationOff("t2.taa-passthrough");
+          const revertEdgeRcas = captureAmortizationOff("revert.m6-edge-rcas");
+          // M6 §2.5: Upscaling RCAS moved to Post-R5 / Pre-DoF dual-gated pass (`Scope 398`), so Present RCAS
+          // is strictly off in production at <1.0x and off at 1:1 default (`rcasAtNative: false`).
+          // Arming `revert.m6-edge-rcas` disables Pre-DoF dual-gated RCAS and restores legacy Present RCAS.
+          const rcasEnabled =
+            !t2Passthrough &&
+            allowPresentRcas &&
+            ((isUpscaling && revertEdgeRcas) || (!isUpscaling && post?.filmFinish.rcasAtNative === true));
           return {
             bloomSettings: post?.bloom,
             filmFinish: post?.filmFinish,
             colorGrading: post?.colorGrading,
             toneMapping: post?.colorGrading.toneMapping ?? bindings.displayToneMapping ?? "engine",
-            // 1:1 native disables Present RCAS by default (saves 4 full-res HDR taps & avoids oversharpening).
             rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.55) : null,
             frameIndex: bindings.postProcessFrameIndex ?? 0,
             captureFrameIndex: bindings.presentCaptureFrameIndex ?? bindings.frameIndex,

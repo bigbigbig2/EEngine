@@ -780,6 +780,49 @@ export class GiRenderer {
           hadStep: false,
           dirtyBoxes: [],
         };
+        const frustum = input.view.camera.camera.frustum;
+        let lightAffectsView =
+          captureAmortizationOff("revert.m3-gi-offfrustum-light") || lightSync.fullReset;
+        if (!lightAffectsView && lightSync.dirtyBoxes.length > 0) {
+          for (let bi = 0; bi < lightSync.dirtyBoxes.length; bi++) {
+            const b = lightSync.dirtyBoxes[bi]!;
+            const pad = Math.max(b.influenceRadius, 1.5);
+            const hx = 0.5 * (b.max[0] - b.min[0]);
+            const hy = 0.5 * (b.max[1] - b.min[1]);
+            const hz = 0.5 * (b.max[2] - b.min[2]);
+            const isSphere = Math.abs(hx - hy) < 1e-3 && Math.abs(hx - hz) < 1e-3;
+            const cx = 0.5 * (b.min[0] + b.max[0]);
+            const cy = 0.5 * (b.min[1] + b.max[1]);
+            const cz = 0.5 * (b.min[2] + b.max[2]);
+            let inside = true;
+            for (let pi = 0; pi < 6; pi++) {
+              const o = pi * 4;
+              const nx = frustum[o]!;
+              const ny = frustum[o + 1]!;
+              const nz = frustum[o + 2]!;
+              const nw = frustum[o + 3]!;
+              if (nx === 0 && ny === 0 && nz === 0) continue;
+              if (isSphere) {
+                if (nx * cx + ny * cy + nz * cz + nw < -(hx + pad)) {
+                  inside = false;
+                  break;
+                }
+              } else {
+                const px = nx >= 0 ? b.max[0] + pad : b.min[0] - pad;
+                const py = ny >= 0 ? b.max[1] + pad : b.min[1] - pad;
+                const pz = nz >= 0 ? b.max[2] + pad : b.min[2] - pad;
+                if (nx * px + ny * py + nz * pz + nw < 0) {
+                  inside = false;
+                  break;
+                }
+              }
+            }
+            if (inside) {
+              lightAffectsView = true;
+              break;
+            }
+          }
+        }
         const smoothPhysicalSunOnly =
           this.smoothSunTickFrame === input.frameIndex &&
           frame.lightingResponse !== 1 &&
@@ -793,20 +836,19 @@ export class GiRenderer {
           flushStepProbeHistoryForScreen = !captureAmortizationOff("revert.gi-sharc-dual-window");
         } else if (
           lightSync.fullReset ||
-          lightSync.hadStep ||
+          (lightSync.hadStep && lightAffectsView) ||
           g3aStep.dirtyBoxes.length > 0 ||
           g3aStep.needsInPlaceRefresh ||
-          lightSync.changed ||
+          (lightSync.changed && lightAffectsView) ||
           fastSmoothSunSweep
         ) {
-          // Discrete local-light toggle/power step gets a 1-frame stage-1 snap (f0) + 1-frame stage-3
-          // fresh-PrevLit oct flush (f1) + 16-frame stage-2 settle (f2..f17).
+          // Discrete local-light toggle/power step affecting the current camera frustum gets a 1-frame
+          // stage-1 snap (f0) + 1-frame stage-3 fresh-PrevLit oct flush (f1) + 16-frame stage-2 settle (f2..f17).
+          // Off-frustum local lights still invalidate SHaRC dirtyBoxes below without wiping visible ScreenProbes!
           // Continuous dynamic transforms (needsInPlaceRefresh, even after Plane-2 promotion when dirtyBoxes=[]),
-          // smooth local-light orbits (lightSync.changed), and smooth physical sun progression use stage-2 settle
-          // ONLY so moving meshes/lights/sun never lock ScreenProbes into 400-frame staticAlpha=0.04 while avoiding
-          // Stage-1 PrevLitHistory kills and 1-spp boiling.
+          // smooth in-frustum local-light orbits, and smooth physical sun progression use stage-2 settle ONLY.
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 16);
-          if (lightSync.hadStep) {
+          if (lightSync.hadStep && lightAffectsView) {
             this.probeStepStage1Frame = input.frameIndex;
             if (!captureAmortizationOff("revert.gi-sharc-dual-window")) {
               flushStepProbeHistoryForScreen = true;
