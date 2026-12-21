@@ -273,8 +273,10 @@ export function mountEffectModules(
       panel.onRefresh(
         () => {
           const s = renderer()?.screenSpaceReflectionsSettings;
+          const adaptiveHint =
+            s?.reflectionResolution === "low-rate" ? "（8 GB+ 显存自动升至内部全率 2×2 隔行）" : "";
           note.textContent = s
-            ? `有效粗糙度上限 ${Math.min(s.maxRoughness, s.roughnessFadeEnd).toFixed(2)}；混合反射历史独立于 Native TSR v2，关闭时严格 0 Pass / 0 B。`
+            ? `有效粗糙度上限 ${Math.min(s.maxRoughness, s.roughnessFadeEnd).toFixed(2)}${adaptiveHint}；混合反射历史独立于 Native TSR v2，关闭时严格 0 Pass / 0 B。`
             : "未就绪";
         },
         { folder }

@@ -6,7 +6,13 @@ import {
 import { resolveSssrMemorySettings, type SssrMemorySettings } from "./reflections/SssrAbi.js";
 import { resolveExposureSettings, type ExposureSettings } from "./temporal/ExposureSettings.js";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "./vsm/VsmSettings.js";
-import type { ToneMappingMode } from "./post/PostProcessSettings.js";
+import {
+  DEFAULT_POST_PROCESS_SETTINGS,
+  STANDARD_POST_PROCESS_SETTINGS,
+  normalizePostProcessSettings,
+  type PostProcessSettingsUpdate,
+  type ToneMappingMode
+} from "./post/PostProcessSettings.js";
 import {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
@@ -172,6 +178,8 @@ export interface RendererConfig {
   readonly bloom?: boolean;
   /** Initial display tone-mapping curve (defaults to `"engine"` GT7 photographic curve). */
   readonly toneMapping?: ToneMappingMode;
+  /** Default post-processing baseline adopted by untouched `Scene.postProcess` instances. */
+  readonly postProcess?: PostProcessSettingsUpdate;
   /** Immutable named error budgets; omitted means exact/full-rate rejection. No shader or resource ownership transfers. */
   /** Internal visibility resolution relative to the output, in (0, 1]. */
   readonly renderScale?: number;
@@ -199,9 +207,12 @@ export const DEFAULT_RENDERER_CONFIG: RendererConfig = Object.freeze({ renderSca
 
 /**
  * Calibrated photographic auto-exposure metering profile for `preset: "standard"`.
- * - Center-weighted midtone metering (`low=0.45, high=0.90, centerWeight=0.35`) avoids sky-slit exposure pumping.
- * - Smooth highlight protection (`p98.5 ± 3%` band, `2.8` stops headroom) prevents masonry/sky clipping without crushing alcoves.
- * - Bounded eye adaptation (`[-8.0, +10.0]` EV) with a 4-point psychophysical curve keeps dark spaces moody and daylight crisp.
+ * - Center-weighted midtone metering (`low=0.45, high=0.90, centerWeight=0.35`, `keyValue=0.21`) matches
+ *   photographic middle grey without sky-slit pumping or dim indoor crushing.
+ * - Smooth highlight protection (`p98.5 ± 3%` band, `2.5` stops headroom) prevents masonry/sky clipping while
+ *   keeping sunlit rooms crisp and bright.
+ * - Bounded eye adaptation (`[-8.0, +10.0]` EV) with a gentle 4-point psychophysical curve keeps dark spaces
+ *   rich and daylight vivid.
  */
 export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.freeze({
   minLogLuminance: -12,
@@ -209,17 +220,17 @@ export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.fre
   lowPercentile: 0.45,
   highPercentile: 0.9,
   highlightPercentile: 0.985,
-  highlightHeadroom: 2.8,
-  keyValue: 0.18,
+  highlightHeadroom: 2.5,
+  keyValue: 0.21,
   speedUp: 2.8,
   speedDown: 1.6,
   minAdaptedLogLuminance: -8.0,
   maxAdaptedLogLuminance: 10.0,
   compensationCurve: Object.freeze([
-    Object.freeze([-8.0, -1.2] as const),
-    Object.freeze([-4.5, -0.25] as const),
+    Object.freeze([-8.0, -0.85] as const),
+    Object.freeze([-4.5, -0.1] as const),
     Object.freeze([-1.0, 0.0] as const),
-    Object.freeze([4.0, 0.3] as const)
+    Object.freeze([4.0, 0.25] as const)
   ] as const),
   meteringCenterWeight: 0.35,
   highlightBand: 0.03
@@ -228,12 +239,12 @@ export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.fre
 /**
  * Canonical out-of-the-box AAA full-stack EEngine configuration.
  * Every subsystem's parameters are explicitly calibrated from M1–M6 physics & Roofline validation:
- * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, M6 dual-gated Post-R5/Pre-DoF RCAS)
- * - VSM `stable-pcf` + M2 hybrid CWBVH-8/HZB sun contact shadows + `soft-pcss` local shadows (`normalBias=1.35`)
- * - 32-bit directional VBAO + bent-normal steering (`directional`, `finalValuePower=1.8`, GI-coupled `0.35 m` near-field)
+ * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, M6 dual-gated Post-R5/Pre-DoF RCAS `0.72` zero-overshoot)
+ * - VSM `soft-pcss` (`lightSize=1.8`) + M2 hybrid CWBVH-8/HZB contact-hardening sun shadows + `soft-pcss` local shadows (`normalBias=1.35`)
+ * - 32-bit directional VBAO + bent-normal steering (`directional`, `finalValuePower=2.2`, GI-coupled `0.50 m` near-field)
  * - Scheme S Multi-Bounce GI (`performance`, `contactOcclusion=0` via `W_micro`, `sssrMaxRoughness=0.55`)
- * - Hybrid Reflections (`low-rate` auto-promoted to `full-rate` 2×2 interleaved on 8 GB+ GPUs, `<= 24 MiB` on 4 GB; `maxRoughness=0.55`)
- * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + scatter bloom + GT7 (`"engine"`) tone mapping.
+ * - Hybrid Reflections (`low-rate` auto-promoted to `full-rate` 2×2 interleaved on 8 GB+ GPUs, `<= 24 MiB` on 4 GB; `thickness=0.035`, `temporalStability=0.82`, `maxRoughness=0.55`)
+ * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + `STANDARD_POST_PROCESS_SETTINGS` (UE5 Local Exposure + calibrated scatter bloom + photographic GT7 grading + subtle vignette).
  */
 export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   preset: "standard",
@@ -241,9 +252,9 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   renderScale: 0.67,
   enableVsm: true,
   vsm: Object.freeze({
-    filterMode: "stable-pcf",
+    filterMode: "soft-pcss",
     filterRadiusTexels: 1.5,
-    lightSize: 1,
+    lightSize: 1.8,
     depthBiasTexels: 1,
     angularBiasTexels: 1,
     clipExtentScale: 1,
@@ -264,7 +275,7 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     radiusMeters: 1,
     metersPerWorldUnit: 1,
     strength: 1,
-    finalValuePower: 1.8
+    finalValuePower: 2.2
   }),
   screenSpaceReflections: Object.freeze({
     enabled: true,
@@ -272,19 +283,20 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     reflectionResolution: "low-rate",
     maxRoughness: 0.55,
     roughnessFadeEnd: 0.6,
-    thicknessMeters: 0.015,
+    thicknessMeters: 0.035,
     metersPerWorldUnit: 1,
-    temporalStability: 0.7
+    temporalStability: 0.82
   }),
   globalIllumination: Object.freeze({
     enabled: true,
     profile: "performance",
     contactOcclusion: 0,
-    shortRangeAoRadiusMeters: 0.35,
+    shortRangeAoRadiusMeters: 0.5,
     sssrMaxRoughness: 0.55
   }),
   bloom: true,
-  toneMapping: "engine"
+  toneMapping: "engine",
+  postProcess: STANDARD_POST_PROCESS_SETTINGS
 });
 
 /** Bare-metal raster + OpenPBR baseline (no VSM/AO/GI/Reflections/Sky/AE/Bloom/Jitter). */
@@ -322,11 +334,48 @@ export const BALANCED_TSR_RENDERER_CONFIG: RendererConfig = Object.freeze({
   enableVsm: true
 });
 
+function mergePostProcessUpdate(
+  base?: PostProcessSettingsUpdate,
+  override?: PostProcessSettingsUpdate
+): PostProcessSettingsUpdate | undefined {
+  if (!base && !override) return undefined;
+  return Object.freeze({
+    ...(base?.colorGrading || override?.colorGrading
+      ? { colorGrading: Object.freeze({ ...base?.colorGrading, ...override?.colorGrading }) }
+      : {}),
+    ...(base?.filmFinish || override?.filmFinish
+      ? { filmFinish: Object.freeze({ ...base?.filmFinish, ...override?.filmFinish }) }
+      : {}),
+    ...(base?.bloom || override?.bloom
+      ? { bloom: Object.freeze({ ...base?.bloom, ...override?.bloom }) }
+      : {}),
+    ...(base?.lensFlare || override?.lensFlare
+      ? { lensFlare: Object.freeze({ ...base?.lensFlare, ...override?.lensFlare }) }
+      : {}),
+    ...(base?.localExposure || override?.localExposure
+      ? { localExposure: Object.freeze({ ...base?.localExposure, ...override?.localExposure }) }
+      : {}),
+    ...(base?.depthOfField || override?.depthOfField
+      ? { depthOfField: Object.freeze({ ...base?.depthOfField, ...override?.depthOfField }) }
+      : {}),
+    ...(base?.motionBlur || override?.motionBlur
+      ? { motionBlur: Object.freeze({ ...base?.motionBlur, ...override?.motionBlur }) }
+      : {})
+  });
+}
+
 function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig): RendererConfig {
   const qualityRenderScale =
     override.quality !== undefined && override.renderScale === undefined
       ? RENDER_QUALITY_PRESETS[override.quality]?.renderScale
       : undefined;
+  const rawMergedPostProcess = mergePostProcessUpdate(base.postProcess, override.postProcess);
+  const mergedPostProcess =
+    rawMergedPostProcess &&
+    override.toneMapping !== undefined &&
+    override.postProcess?.colorGrading?.toneMapping === undefined
+      ? mergePostProcessUpdate(rawMergedPostProcess, { colorGrading: { toneMapping: override.toneMapping } })
+      : rawMergedPostProcess;
   return Object.freeze({
     ...base,
     ...override,
@@ -349,6 +398,7 @@ function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig
     ambientOcclusion: Object.freeze({ ...base.ambientOcclusion, ...override.ambientOcclusion }),
     ...(base.vsm || override.vsm ? { vsm: Object.freeze({ ...base.vsm, ...override.vsm }) } : {}),
     ...(base.exposure || override.exposure ? { exposure: Object.freeze({ ...base.exposure, ...override.exposure }) } : {}),
+    ...(mergedPostProcess ? { postProcess: mergedPostProcess } : {}),
     requiredFeatures: Object.freeze([...(base.requiredFeatures ?? []), ...(override.requiredFeatures ?? [])]),
     requiredLimits: Object.freeze({ ...base.requiredLimits, ...override.requiredLimits }),
     geometryResidency: Object.freeze({ ...base.geometryResidency, ...override.geometryResidency }),
@@ -417,6 +467,9 @@ export function validateRendererConfig(config: RendererConfig): void {
     resolveVsmSettings(VSM_DEFAULT_SETTINGS, config.vsm);
   }
   resolveExposureSettings(config.exposure);
+  if (config.postProcess !== undefined) {
+    normalizePostProcessSettings(DEFAULT_POST_PROCESS_SETTINGS, config.postProcess);
+  }
   if (config.bloom !== undefined && typeof config.bloom !== "boolean") {
     throw new RangeError("Renderer bloom must be boolean");
   }

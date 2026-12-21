@@ -12,6 +12,7 @@ import {
 } from "../../.test-dist/render/post/BlueNoiseDither.js";
 import {
   DEFAULT_POST_PROCESS_SETTINGS,
+  STANDARD_POST_PROCESS_SETTINGS,
   PostProcessState,
   getPostProcessPreset
 } from "../../.test-dist/render/post/PostProcessSettings.js";
@@ -168,10 +169,24 @@ test("PostProcessState, default optical lens flare (zero artificial starbursts),
   assert.equal(DEFAULT_LENS_FLARE_SETTINGS.glareIntensity, 0);
   const state = new PostProcessState();
   assert.equal(state.snapshot.colorGrading.toneMapping, DEFAULT_POST_PROCESS_SETTINGS.colorGrading.toneMapping);
+  assert.equal(state.isUserModified, false);
+  // Renderer standard defaults adopt cleanly on untouched scenes and survive reset() without mutating DEFAULT_POST_PROCESS_SETTINGS.
+  assert.equal(state.adoptDefaults(STANDARD_POST_PROCESS_SETTINGS), true);
+  assert.equal(state.isUserModified, false);
+  assert.equal(state.localExposure.enabled, true);
+  assert.equal(state.bloom.intensity, 0.16);
+  assert.equal(state.filmFinish.rcasSharpness, 0.72);
+  assert.equal(DEFAULT_POST_PROCESS_SETTINGS.localExposure.enabled, false);
   state.applyPreset("parisian-night");
+  assert.equal(state.isUserModified, true);
+  // User-modified scenes are never overwritten by late renderer default adoption.
+  assert.equal(state.adoptDefaults(STANDARD_POST_PROCESS_SETTINGS), false);
   assert.equal(state.colorGrading.toneMapping, "agx-punchy");
   assert.equal(state.lensFlare.glareIntensity, 0);
   assert.ok(state.bloom.lensDirtIntensity > 0);
+  state.reset();
+  assert.equal(state.isUserModified, false);
+  assert.equal(state.localExposure.enabled, true);
   assert.ok(getPostProcessPreset("noir").colorGrading?.saturation < 0.2);
 
   assert.ok(packPresentRcasStrength(0) < packPresentRcasStrength(1));

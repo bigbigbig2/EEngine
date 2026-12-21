@@ -238,6 +238,56 @@ export const DEFAULT_POST_PROCESS_SETTINGS: Readonly<PostProcessSettings> = Obje
   motionBlur: DEFAULT_MOTION_BLUR_SETTINGS
 });
 
+/**
+ * Calibrated out-of-the-box AAA post-processing defaults for `RendererConfig({ preset: "standard" })`.
+ * Adopted automatically by untouched `Scene.postProcess` instances while keeping bare `new Scene()`
+ * and `preset: "minimal"` / physics validation oracles 100% neutral (`DEFAULT_POST_PROCESS_SETTINGS`).
+ */
+export const STANDARD_POST_PROCESS_SETTINGS: Readonly<PostProcessSettingsUpdate> = Object.freeze({
+  colorGrading: Object.freeze({
+    toneMapping: "engine",
+    exposureOffsetEv: 0,
+    temperature: 0,
+    tint: 0,
+    contrast: 1.05,
+    vibrance: 1.06,
+    saturation: 1.0,
+    shadows: Object.freeze([0.97, 0.99, 1.03] as const),
+    midtones: Object.freeze([1.0, 1.0, 1.0] as const),
+    highlights: Object.freeze([1.02, 1.0, 0.97] as const)
+  }),
+  filmFinish: Object.freeze({
+    rcasSharpness: 0.72,
+    rcasAtNative: false,
+    vignetteIntensity: 0.14,
+    vignetteSmoothness: 0.5,
+    vignetteRoundness: 1.0,
+    chromaticAberration: 0,
+    filmGrainIntensity: 0,
+    dithering: true
+  }),
+  bloom: Object.freeze({
+    enabled: true,
+    mode: "scatter",
+    intensity: 0.16,
+    threshold: 1.55,
+    knee: 0.72,
+    radius: 0.76,
+    maxLuminanceCap: 6.5,
+    lensDirtIntensity: 0
+  }),
+  localExposure: Object.freeze({
+    enabled: true,
+    highlightContrast: 0.84,
+    shadowContrast: 0.8,
+    detailStrength: 1.14,
+    spatialSigma: 1.5,
+    rangeSigma: 1.25,
+    minGainEv: -1.8,
+    maxGainEv: 1.8
+  })
+});
+
 function clampFinite(value: number | undefined, fallback: number, min: number, max: number): number {
   if (value === undefined || !Number.isFinite(value)) {
     return fallback;
@@ -564,8 +614,10 @@ export function getPostProcessPreset(id: PostProcessPresetId): PostProcessSettin
 }
 
 export class PostProcessState {
+  private defaultBase: Readonly<PostProcessSettings> = DEFAULT_POST_PROCESS_SETTINGS;
   private current: Readonly<PostProcessSettings> = DEFAULT_POST_PROCESS_SETTINGS;
   private version = 1;
+  private userModified = false;
 
   get snapshot(): Readonly<PostProcessSettings> {
     return this.current;
@@ -573,6 +625,11 @@ export class PostProcessState {
 
   get revision(): number {
     return this.version;
+  }
+
+  /** True once application or UI code has explicitly mutated this state via `set`/`applyPreset`/`setCubeLut`. */
+  get isUserModified(): boolean {
+    return this.userModified;
   }
 
   get colorGrading(): Readonly<ColorGradingSettings> {
@@ -603,8 +660,24 @@ export class PostProcessState {
     return this.current.motionBlur;
   }
 
+  /**
+   * Adopts renderer-level defaults (such as `STANDARD_POST_PROCESS_SETTINGS` from `preset: "standard"`)
+   * without overwriting scenes that have already configured custom post-processing.
+   */
+  adoptDefaults(defaults: PostProcessSettingsUpdate): boolean {
+    const resolved = normalizePostProcessSettings(DEFAULT_POST_PROCESS_SETTINGS, defaults);
+    this.defaultBase = resolved;
+    if (this.userModified) {
+      return false;
+    }
+    this.current = resolved;
+    this.version++;
+    return true;
+  }
+
   set(update: PostProcessSettingsUpdate): Readonly<PostProcessSettings> {
     this.current = normalizePostProcessSettings(this.current, update);
+    this.userModified = true;
     this.version++;
     return this.current;
   }
@@ -622,7 +695,7 @@ export class PostProcessState {
 
   applyPreset(id: PostProcessPresetId): Readonly<PostProcessSettings> {
     if (id === "default") {
-      this.current = DEFAULT_POST_PROCESS_SETTINGS;
+      this.current = this.defaultBase;
     } else {
       const base = normalizePostProcessSettings(DEFAULT_POST_PROCESS_SETTINGS, getPostProcessPreset(id));
       // Preserve L2/L3 toggles if already configured by the caller
@@ -633,12 +706,14 @@ export class PostProcessState {
         motionBlur: this.current.motionBlur
       });
     }
+    this.userModified = true;
     this.version++;
     return this.current;
   }
 
   reset(): Readonly<PostProcessSettings> {
-    this.current = DEFAULT_POST_PROCESS_SETTINGS;
+    this.current = this.defaultBase;
+    this.userModified = false;
     this.version++;
     return this.current;
   }

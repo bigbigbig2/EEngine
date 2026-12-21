@@ -928,6 +928,8 @@ export class Renderer {
   private defaultFixedExposure: number | undefined;
   private _displayToneMapping: import("../post/PostProcessSettings.js").ToneMappingMode = "engine";
   private _displayToneMappingExplicit = false;
+  private _postProcessDefaults: import("../post/PostProcessSettings.js").PostProcessSettingsUpdate | undefined = undefined;
+  private readonly postProcessAdoptedScenes = new WeakSet<Scene>();
   private _present!: SurfacePresentPass;
   private _sssrDebug!: SssrDebug;
   private _screenSpaceReflectionsSettings = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS;
@@ -1077,7 +1079,15 @@ export class Renderer {
   private _publicationTail: Promise<void> = Promise.resolve();
   private _publicationEncoding: object | null = null;
 
+  private applyRendererPostProcessDefaults(scene: Scene): void {
+    if (!this._postProcessDefaults || this.postProcessAdoptedScenes.has(scene)) {
+      return;
+    }
+    this.postProcessAdoptedScenes.add(scene);
+    scene.postProcess.adoptDefaults(this._postProcessDefaults);
+  }
   private observeScene(scene: Scene): void {
+    this.applyRendererPostProcessDefaults(scene);
     if (!this.observedScenes.has(scene)) {
       scene.onDisposed.add(this.onSceneDisposed, this);
       this.observedScenes.add(scene);
@@ -2135,6 +2145,20 @@ export class Renderer {
     }
     if (this._rendererConfig.toneMapping !== undefined) {
       this._displayToneMapping = this._rendererConfig.toneMapping;
+      this._displayToneMappingExplicit = true;
+    }
+    if (this._rendererConfig.postProcess !== undefined) {
+      this._postProcessDefaults =
+        this._rendererConfig.toneMapping !== undefined &&
+        this._rendererConfig.postProcess.colorGrading?.toneMapping === undefined
+          ? Object.freeze({
+              ...this._rendererConfig.postProcess,
+              colorGrading: Object.freeze({
+                ...this._rendererConfig.postProcess.colorGrading,
+                toneMapping: this._rendererConfig.toneMapping
+              })
+            })
+          : this._rendererConfig.postProcess;
     }
     if (this._rendererConfig.preset === "minimal") {
       this.bloom_enabled = this._rendererConfig.bloom ?? false;
@@ -3606,6 +3630,18 @@ export class Renderer {
     }
     if (options.config?.toneMapping !== undefined) {
       this.setToneMapping(options.config.toneMapping);
+    }
+    if (config.postProcess !== undefined) {
+      this._postProcessDefaults =
+        config.toneMapping !== undefined && config.postProcess.colorGrading?.toneMapping === undefined
+          ? Object.freeze({
+              ...config.postProcess,
+              colorGrading: Object.freeze({
+                ...config.postProcess.colorGrading,
+                toneMapping: config.toneMapping
+              })
+            })
+          : config.postProcess;
     }
     this._initializationConfig = config;
     if (config.quality !== undefined) {
@@ -6683,7 +6719,7 @@ export class Renderer {
       const effectiveLensFlareEnabled =
         effectiveBloomEnabled && (this.lens_flare_enabled || scenePost.lensFlare.enabled);
       const effectiveToneMapping =
-        scene.postProcess.revision > 1
+        scene.postProcess.isUserModified
           ? scenePost.colorGrading.toneMapping
           : this._displayToneMappingExplicit
             ? this._displayToneMapping

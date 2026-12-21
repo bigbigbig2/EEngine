@@ -72,28 +72,36 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(std.autoExposure, true);
   assert.equal(std.ambientOcclusion?.enabled, true);
   assert.equal(std.ambientOcclusion?.mode, "directional");
-  assert.equal(std.ambientOcclusion?.finalValuePower, 1.8);
-  assert.equal(std.vsm?.filterMode, "stable-pcf");
+  assert.equal(std.ambientOcclusion?.finalValuePower, 2.2);
+  assert.equal(std.vsm?.filterMode, "soft-pcss");
+  assert.equal(std.vsm?.lightSize, 1.8);
   assert.equal(std.vsm?.localShadowFilterMode, "soft-pcss");
   assert.equal(std.vsm?.localShadowNormalBias, 1.35);
   assert.equal(std.exposure?.lowPercentile, STANDARD_EXPOSURE_SETTINGS.lowPercentile);
+  assert.equal(std.exposure?.keyValue, 0.21);
   assert.equal(std.exposure?.meteringCenterWeight, 0.35);
   assert.equal(std.exposure?.compensationCurve?.length, 4);
   assert.equal(std.screenSpaceReflections?.enabled, true);
   assert.equal(std.screenSpaceReflections?.maxRoughness, 0.55);
+  assert.equal(std.screenSpaceReflections?.thicknessMeters, 0.035);
+  assert.equal(std.screenSpaceReflections?.temporalStability, 0.82);
   assert.equal(std.globalIllumination?.enabled, true);
   assert.equal(std.globalIllumination?.profile, "performance");
-  assert.equal(std.globalIllumination?.shortRangeAoRadiusMeters, 0.35);
+  assert.equal(std.globalIllumination?.shortRangeAoRadiusMeters, 0.5);
   assert.equal(std.bloom, true);
   assert.equal(std.toneMapping, "engine");
+  assert.equal(std.postProcess?.localExposure?.enabled, true);
+  assert.equal(std.postProcess?.bloom?.intensity, 0.16);
+  assert.equal(std.postProcess?.filmFinish?.rcasSharpness, 0.72);
   assert.deepEqual(resolveRendererPreset("standard"), STANDARD_RENDERER_CONFIG);
   assert.deepEqual(resolveRendererPreset("minimal"), MINIMAL_RENDERER_CONFIG);
   assert.equal(RENDERER_PRESETS.standard, STANDARD_RENDERER_CONFIG);
 
-  // Explicit quality + nested VSM/exposure overrides preserve sibling calibrated fields.
+  // Explicit quality + nested VSM/exposure/toneMapping overrides preserve sibling calibrated fields.
   const stdQuality = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {
     preset: "standard",
     quality: "quality",
+    toneMapping: "agx-punchy",
     vsm: { lightSize: 1.5 },
     exposure: { keyValue: 0.22 },
     globalIllumination: { enabled: false }
@@ -105,6 +113,9 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(stdQuality.vsm?.localShadowNormalBias, 1.35);
   assert.equal(stdQuality.exposure?.keyValue, 0.22);
   assert.equal(stdQuality.exposure?.meteringCenterWeight, 0.35);
+  assert.equal(stdQuality.toneMapping, "agx-punchy");
+  assert.equal(stdQuality.postProcess?.colorGrading?.toneMapping, "agx-punchy");
+  assert.equal(stdQuality.postProcess?.localExposure?.enabled, true);
   assert.equal(stdQuality.screenSpaceReflections?.enabled, true);
   assert.equal(stdQuality.globalIllumination?.enabled, false);
 

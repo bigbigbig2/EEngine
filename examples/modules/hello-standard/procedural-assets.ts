@@ -416,7 +416,8 @@ function synthesizeArchitecturalConcrete(size: number, seed: number): BespokePbr
       let tone = (0.96 + panelVar * 0.08) * (0.95 + macro * 0.10) * (0.98 + streak * 0.04) + (micro - 0.5) * 0.018;
       let h = 0.62 + (macro - 0.5) * 0.08 + (streak - 0.5) * 0.04 + (micro - 0.5) * 0.025;
       let ao = 0.96 + macro * 0.04;
-      let rough = 0.62 + (1 - macro) * 0.12 + (panelVar - 0.5) * 0.05;
+      // Realistic matte board-formed concrete (0.74..0.86 -> stays cleanly above SSSR 0.55 roughness cutoff!)
+      let rough = 0.74 + (1 - macro) * 0.10 + (panelVar - 0.5) * 0.04;
 
       // Fine shuttering panel joint lines (razor-thin architectural reveal)
       const edgeU = Math.min(lu, 1 - lu);
@@ -460,7 +461,7 @@ function synthesizeArchitecturalConcrete(size: number, seed: number): BespokePbr
   return {
     albedo: makeTileableTexture(albedo, size, 1, "arch-concrete:albedo", "ac-a-v3"),
     normal: makeTileableTexture(bakeNormalFromHeight(height, size, 2.2), size, 0, "arch-concrete:normal", "ac-n-v3"),
-    orm: makeTileableTexture(orm, size, 0, "arch-concrete:orm", "ac-orm-v3")
+    orm: makeTileableTexture(orm, size, 0, "arch-concrete:orm", "ac-orm-v4")
   };
 }
 
@@ -636,24 +637,6 @@ function synthesizeWarmClayPlaster(size: number, seed: number): BespokePbrMaps {
   };
 }
 
-/** Whisper-smooth capillary ripple normal map for serene indoor museum reflecting water. */
-function synthesizeCanalWaterNormal(size = 256): Texture {
-  const height = new Float32Array(size * size);
-  const inv = 1 / size;
-  const tau = Math.PI * 2;
-  for (let y = 0; y < size; y++) {
-    const v = y * inv;
-    for (let x = 0; x < size; x++) {
-      const u = x * inv;
-      const w1 = Math.sin((u * 2 + v * 3) * tau) * 0.36;
-      const w2 = Math.sin((u * 5 - v * 2) * tau + 1.1) * 0.24;
-      const w3 = (tileFbm2D(u, v, 6, 6, 3, 909) - 0.5) * 0.42;
-      height[y * size + x] = 0.5 + (w1 + w2 + w3) * 0.22;
-    }
-  }
-  return makeTileableTexture(bakeNormalFromHeight(height, size, 1.15), size, 0, "canal-water:normal", "cw-n-v3");
-}
-
 // ============================================================================
 // Atrium Material Palette
 // ============================================================================
@@ -667,6 +650,7 @@ export interface AtriumMaterials {
   readonly warmClayAccent: StandardMaterial;
   readonly brushedBronze: StandardMaterial;
   readonly darkGunmetal: StandardMaterial;
+  readonly acousticFelt: StandardMaterial;
   readonly mirrorSteel: StandardMaterial;
   readonly oxbloodLacquer: StandardMaterial;
   readonly balustradeGlass: StandardMaterial;
@@ -716,17 +700,16 @@ export async function bakeAtriumMaterials(device?: GPUDevice): Promise<AtriumMat
   const pierMaps = synthesizeValsQuartziteSlabs("limestone-pier", texRes, [0.64, 0.615, 0.565], false, [0.56, 0.72], 303);
   const walnutMaps = synthesizeSmokedWalnut(texRes, 404);
   const clayMaps = synthesizeWarmClayPlaster(texRes, 505);
-  const waterNormal = synthesizeCanalWaterNormal(device ? 256 : 64);
 
   const bakeMs = performance.now() - t0;
 
   const archConcrete = buildMaterialFromMaps(concreteMaps, {
     name: "Board-Formed Architectural Concrete",
     normalScale: 0.28,
-    roughnessFactor: 0.90,
+    roughnessFactor: 0.96,
     occlusionStrength: 0.54,
     uvScale: [0.28, 0.28],
-    diffuseRoughness: 0.34
+    diffuseRoughness: 0.38
   });
 
   const valsStoneFloor = buildMaterialFromMaps(floorMaps, {
@@ -790,6 +773,13 @@ export async function bakeAtriumMaterials(device?: GPUDevice): Promise<AtriumMat
   darkGunmetal.metallic_factor = 0.92;
   darkGunmetal.roughness_factor = 0.32;
 
+  const acousticFelt = new StandardMaterial();
+  acousticFelt.name = "Matte Charcoal Architectural Acoustic Felt";
+  acousticFelt.diffuse_color.set(0.032, 0.033, 0.036, 1.0);
+  acousticFelt.metallic_factor = 0.0;
+  acousticFelt.roughness_factor = 0.94;
+  acousticFelt.diffuse_roughness_factor = 0.72;
+
   const mirrorSteel = new StandardMaterial();
   mirrorSteel.name = "Mirror Polished Stainless Steel";
   mirrorSteel.diffuse_color.set(0.92, 0.94, 0.96, 1.0);
@@ -828,17 +818,14 @@ export async function bakeAtriumMaterials(device?: GPUDevice): Promise<AtriumMat
   opticalCrystal.attenuation_distance = 3.8;
   opticalCrystal.dispersion_factor = 0.0;
 
+  // Serene architectural black-mirror reflecting water (optically flat calm surface: avoids 8-bit normal quantization ripples)
   const canalWater = new StandardMaterial();
   canalWater.name = "Black-Mirror Reflecting Canal Water";
-  canalWater.diffuse_color.set(0.014, 0.022, 0.028, 1.0);
+  canalWater.diffuse_color.set(0.010, 0.015, 0.020, 1.0);
   canalWater.metallic_factor = 0.0;
-  canalWater.roughness_factor = 0.018;
-  canalWater.clearcoat_factor = 1.0;
-  canalWater.clearcoat_roughness_factor = 0.012;
-  canalWater.coat_ior_factor = 1.333;
-  canalWater.texture_normal = waterNormal;
-  canalWater.normal_uv_scale = [0.55, 0.55];
-  canalWater.normal_scale = 0.007;
+  canalWater.ior_factor = 1.333;
+  canalWater.roughness_factor = 0.015;
+  canalWater.clearcoat_factor = 0.0;
 
   const warmLinearDiffuser = new StandardMaterial();
   warmLinearDiffuser.name = "2700K Linear Cove Diffuser Glass";
@@ -855,6 +842,7 @@ export async function bakeAtriumMaterials(device?: GPUDevice): Promise<AtriumMat
     warmClayAccent,
     brushedBronze,
     darkGunmetal,
+    acousticFelt,
     mirrorSteel,
     oxbloodLacquer,
     balustradeGlass,
@@ -862,6 +850,6 @@ export async function bakeAtriumMaterials(device?: GPUDevice): Promise<AtriumMat
     canalWater,
     warmLinearDiffuser,
     bakeMs,
-    textureCount: ATRIUM_GPU_RECIPES.length * 3 + 16
+    textureCount: ATRIUM_GPU_RECIPES.length * 3 + 15
   };
 }

@@ -278,7 +278,7 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
   const southSlatsMesh = Mesh.from(finalizeProceduralGeometry("al-south-walnut-slats", southSlats), mats.smokedWalnut);
   southSlatsMesh.name = "south-wall-walnut-slats";
   scene.add(southSlatsMesh);
-  addBox("south-wall-backing", 17.6, 8.5, 0.06, 0, 4.4, 11.56, mats.darkGunmetal, 0.004);
+  addBox("south-wall-backing", 17.6, 8.5, 0.06, 0, 4.4, 11.56, mats.acousticFelt, 0.004);
   addBox("south-wall-cove-glow", 16.4, 0.04, 0.10, 0, 8.72, 11.42, mats.warmLinearDiffuser, 0.003);
 
   // ==========================================================================
@@ -294,7 +294,7 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
   }
 
   // Center-North Smoked-Walnut Vertical Acoustic Slat Wall (54 precision timber slats: VBAO & TSR hero!)
-  addBox("west-acoustic-backing", 0.06, 8.85, 11.2, -9.52, 4.55, -3.5, mats.darkGunmetal, 0.004);
+  addBox("west-acoustic-backing", 0.06, 8.85, 11.2, -9.52, 4.55, -3.5, mats.acousticFelt, 0.004);
   const westWalnutSlats: ProceduralPart[] = [];
   for (let i = 0; i < 54; i++) {
     const sz = -8.9 + i * 0.205;
@@ -638,25 +638,25 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
     areaLights.push({ light, dayIntensity, duskIntensity, dayColor, duskColor });
   };
 
-  // (0) Large physical skylight portal area light: models cool azure/twilight sky dome pouring through the central oculus
+  // (0) Gentle physical skylight portal fill: subtle cool sky-bounce fill without washing out GI/sun contrast
   addCoveAreaLight(
     "skylight-portal-fill",
     [-0.3, 9.85, -2.4],
     [-0.3, 0.0, -2.4],
     8.8,
     14.5,
-    [0.82, 0.90, 1.0],
-    95,
-    28,
-    24.0,
-    [0.44, 0.60, 0.96]
+    [0.78, 0.88, 1.0],
+    14,
+    10,
+    22.0,
+    [0.36, 0.52, 0.94]
   );
   // (1) Warm 2700K architectural linear wall-washer grazing down the smoked-walnut slatted gallery wall
-  addCoveAreaLight("cove-west-walnut", [-8.75, 8.75, -3.5], [-8.95, 2.2, -3.5], 9.8, 0.28, [1.0, 0.78, 0.50], 56, 145, 14.0);
+  addCoveAreaLight("cove-west-walnut", [-8.75, 8.75, -3.5], [-8.95, 2.2, -3.5], 9.8, 0.28, [1.0, 0.76, 0.46], 64, 155, 13.5);
   // (2) Warm linear mezzanine soffit cove illuminating the shaded ground-floor East colonnade
-  addCoveAreaLight("cove-east-soffit", [6.8, 4.08, -3.8], [6.6, 0.0, -3.8], 10.4, 0.30, [1.0, 0.80, 0.56], 52, 130, 11.0);
+  addCoveAreaLight("cove-east-soffit", [6.8, 4.08, -3.8], [6.6, 0.0, -3.8], 10.4, 0.30, [1.0, 0.78, 0.52], 58, 140, 10.5);
   // (3) Warm rear light-chamber floor graze illuminating behind the floating Tadao Ando Light Wall
-  addCoveAreaLight("cove-north-lightwall", [0, 0.35, -12.4], [0, 5.8, -14.1], 9.2, 0.32, [1.0, 0.82, 0.58], 44, 140, 16.0);
+  addCoveAreaLight("cove-north-lightwall", [0, 0.35, -12.4], [0, 5.8, -14.1], 9.2, 0.32, [1.0, 0.80, 0.54], 54, 155, 15.0);
 
   // Precision Museum Gallery Track SpotLights (`casts_shadow = true` -> Local VSM `soft-pcss`!)
   const fixtureGeo = createTrackSpotFixtureGeometry("al-track-spot-fixture");
@@ -692,15 +692,15 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
   };
 
   // Spot 1: Raking gallery spotlight sculpting the Hero Kinetic Bronze Pendulum over the dark canal
-  addTrackSpot("spot-hero-pendulum", [2.6, 9.95, -4.6], [0, 3.65, -7.45], 0.48, 135, 290, 18.0);
+  addTrackSpot("spot-hero-pendulum", [2.6, 9.95, -4.6], [0, 3.65, -7.45], 0.48, 175, 320, 18.0);
   // Spot 2: Crisp museum spot grazing the Optical Crystal Prism Monoliths & bronze collar
-  addTrackSpot("spot-crystal-prisms", [-5.35, 9.95, 0.9], [-4.35, 0.95, -1.35], 0.36, 65, 185, 15.0);
+  addTrackSpot("spot-crystal-prisms", [-5.35, 9.95, 0.9], [-4.35, 0.95, -1.35], 0.36, 95, 210, 15.0);
   // Spot 3: Warm key spotlight revealing the dual-lobe Oxblood Lacquer Sculptural Torus
-  addTrackSpot("spot-oxblood-torus", [-5.35, 9.95, 6.2], [-7.25, 1.2, 4.45], 0.42, 85, 210, 15.0);
+  addTrackSpot("spot-oxblood-torus", [-5.35, 9.95, 6.2], [-7.25, 1.2, 4.45], 0.42, 105, 225, 15.0);
   // Spot 4: Upper mezzanine relief wall spot + floating staircase warm highlight
-  addTrackSpot("spot-mezz-relief", [6.65, 9.95, -4.6], [9.4, 6.9, -4.6], 0.58, 52, 165, 14.0);
+  addTrackSpot("spot-mezz-relief", [6.65, 9.95, -4.6], [9.4, 6.9, -4.6], 0.58, 68, 180, 14.0);
   // Spot 5: Dedicated architectural downlight sculpting the floating cantilevered limestone staircase
-  addTrackSpot("spot-floating-stairs", [6.65, 9.95, 5.2], [8.55, 2.2, 4.4], 0.52, 75, 220, 15.0);
+  addTrackSpot("spot-floating-stairs", [6.65, 9.95, 5.2], [8.55, 2.2, 4.4], 0.52, 95, 235, 15.0);
 
   // ==========================================================================
   // 8. Calibrated Physical Atmosphere, Skylight Sun Shafts & Crisp Cumulus Clouds
@@ -712,10 +712,10 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
     const dir: Vec3Tuple = [Math.sin(azim) * cosE, Math.sin(elev), Math.cos(azim) * cosE];
 
     const duskFactor = Math.max(0, Math.min(1, (16 - elevationDeg) / 11));
-    const sunGain = 1.05 - duskFactor * 0.25;
+    const sunGain = 1.22 - duskFactor * 0.34;
     scene.physical_environment.setSource("physical");
     scene.physical_environment.setSolarEnabled(true);
-    scene.physical_environment.setSkyLuminanceScale(1.25 + duskFactor * 0.2);
+    scene.physical_environment.setSkyLuminanceScale(1.22 + duskFactor * 0.22);
     scene.physical_environment.setSun(dir, [
       HILLAIRE_SUN_BASE[0] * sunGain,
       HILLAIRE_SUN_BASE[1] * sunGain,
@@ -724,7 +724,7 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
 
     // Smoothly balance practical museum lighting against daylight vs blue-hour twilight
     const emissiveGain = 1.0 + duskFactor * 0.95;
-    mats.warmLinearDiffuser.emissive_factor.set(4.2 * emissiveGain, 2.95 * emissiveGain, 1.65 * emissiveGain);
+    mats.warmLinearDiffuser.emissive_factor.set(5.4 * emissiveGain, 3.65 * emissiveGain, 1.95 * emissiveGain);
     for (const a of areaLights) {
       a.light.intensity = a.dayIntensity + (a.duskIntensity - a.dayIntensity) * duskFactor;
       a.light.color.set(
@@ -762,6 +762,29 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
   // onto the walnut gallery wall, optical crystal monoliths, stone stairs, and reflecting canal!
   setSunAngles(44, 32);
   setClouds(true, 0.38);
+
+  // Subtle architectural gallery volumetric air so skylight louvers paint delicate sunbeam depth without haze washout
+  scene.volumetrics.configureHeight({
+    enabled: true,
+    scattering: [0.0022, 0.0021, 0.00195],
+    extinction: [0.0024, 0.0023, 0.00215],
+    g: 0.72,
+    baseHeight: 0.0,
+    heightFalloff: 0.06,
+    maxDistance: 48,
+    solarLighting: true,
+    localLighting: false,
+    shadows: true,
+    froxelEnabled: true,
+    froxelQuality: "balanced",
+    froxelNear: 0.5,
+    froxelMaxDistance: 36,
+    temporalBlend: 0.88,
+    noiseStrength: 0.04,
+    skyContribution: 0.32,
+    maxOpacity: 0.14,
+    inscatterColor: [1.0, 0.95, 0.88]
+  });
 
   const updateAnimation = (elapsedSeconds: number, animateSculpture: boolean): void => {
     if (!animateSculpture) return;
