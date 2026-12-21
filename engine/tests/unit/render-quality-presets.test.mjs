@@ -4,10 +4,14 @@ import "../webgpu-test-globals.mjs";
 import {
   BALANCED_TSR_RENDERER_CONFIG,
   DEFAULT_RENDERER_CONFIG,
+  MINIMAL_RENDERER_CONFIG,
+  RENDERER_PRESETS,
   RENDER_QUALITY_PRESETS,
+  STANDARD_RENDERER_CONFIG,
   computeSmoothMotionSseScale,
   mergeRendererConfig,
   resolveRenderQualityPreset,
+  resolveRendererPreset,
   validateRendererConfig
 } from "../../.test-dist/render/RendererConfig.js";
 import {
@@ -54,6 +58,49 @@ test("V2-W4A RenderQuality presets preserve 1.00x default and honor explicit ren
   assert.equal(balancedPreset.enableTsr, true);
 
   assert.throws(() => validateRendererConfig({ quality: "ultra" }), RangeError);
+});
+
+test("RendererPreset standard & minimal provide canonical out-of-the-box configs with clean explicit overrides", () => {
+  const std = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { preset: "standard" });
+  validateRendererConfig(std);
+  assert.equal(std.preset, "standard");
+  assert.equal(std.quality, "balanced");
+  assert.equal(std.renderScale, 0.67);
+  assert.equal(std.enableVsm, true);
+  assert.equal(std.enablePhysicalEnvironment, true);
+  assert.equal(std.autoExposure, true);
+  assert.equal(std.ambientOcclusion?.enabled, true);
+  assert.equal(std.screenSpaceReflections?.enabled, true);
+  assert.equal(std.globalIllumination?.enabled, true);
+  assert.deepEqual(resolveRendererPreset("standard"), STANDARD_RENDERER_CONFIG);
+  assert.deepEqual(resolveRendererPreset("minimal"), MINIMAL_RENDERER_CONFIG);
+  assert.equal(RENDERER_PRESETS.standard, STANDARD_RENDERER_CONFIG);
+
+  // Explicit quality override on top of `preset: "standard"` cleanly switches scale to 1.0x without resetting features.
+  const stdQuality = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {
+    preset: "standard",
+    quality: "quality",
+    globalIllumination: { enabled: false }
+  });
+  validateRendererConfig(stdQuality);
+  assert.equal(stdQuality.renderScale, 1);
+  assert.equal(stdQuality.enableVsm, true);
+  assert.equal(stdQuality.screenSpaceReflections?.enabled, true);
+  assert.equal(stdQuality.globalIllumination?.enabled, false);
+
+  // Minimal preset turns off heavy features cleanly.
+  const min = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { preset: "minimal" });
+  validateRendererConfig(min);
+  assert.equal(min.renderScale, 1);
+  assert.equal(min.enableVsm, false);
+  assert.equal(min.enablePhysicalEnvironment, false);
+  assert.equal(min.autoExposure, false);
+  assert.equal(min.ambientOcclusion?.enabled, false);
+  assert.equal(min.screenSpaceReflections?.enabled, false);
+  assert.equal(min.globalIllumination?.enabled, false);
+
+  assert.throws(() => validateRendererConfig({ preset: "custom" }), RangeError);
+  assert.throws(() => resolveRendererPreset("custom"), RangeError);
 });
 
 test("V2-W4A computeSmoothMotionSseScale holds then linearly decays without cliff", () => {

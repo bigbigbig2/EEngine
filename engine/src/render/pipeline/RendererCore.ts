@@ -2127,6 +2127,11 @@ export class Renderer {
     this.setGlobalIlluminationSettings(this._rendererConfig.globalIllumination ?? {});
     this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
+    if (this._rendererConfig.preset === "minimal") {
+      this.bloom_enabled = false;
+      this.temporal_jitter_enabled = false;
+      this.fsr3_enabled = false;
+    }
     if (this._rendererConfig.quality !== undefined) {
       this.applyQualityPresetValues(this._rendererConfig.quality, this._rendererConfig.renderScale);
     }

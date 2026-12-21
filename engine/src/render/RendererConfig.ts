@@ -38,6 +38,7 @@ export interface RendererDiagnosticExperiment {
 }
 
 export type RenderQuality = "quality" | "balanced" | "performance";
+export type RendererPreset = "standard" | "minimal";
 
 export interface RenderQualityPreset {
   readonly quality: RenderQuality;
@@ -113,6 +114,15 @@ export function computeSmoothMotionSseScale(
 
 /** Immutable Renderer capability and execution configuration. */
 export interface RendererConfig {
+  /**
+   * High-level capability preset applied before explicit field overrides:
+   * - `"standard"`: canonical modern EEngine full-stack default (`balanced` 0.67× Native TSR v2,
+   *   VSM, 32-bit VBAO, Multi-Bounce GI, Hybrid Reflections, Physical Environment, Auto-Exposure),
+   *   consuming every subsystem's engine default with zero ad-hoc demo overrides.
+   * - `"minimal"`: bare-metal OpenPBR raster baseline (VSM/AO/GI/Reflections/Sky/AE/Bloom/Jitter off)
+   *   for minimal examples and deterministic harnesses.
+   */
+  readonly preset?: RendererPreset;
   /** Optional V2-W4A quality preset (`"quality" | "balanced" | "performance"`). Explicit `renderScale` takes precedence. */
   readonly quality?: RenderQuality;
   /** Immutable main-view foliage sampling and temporal protection. No recook. */
@@ -179,6 +189,45 @@ export interface RendererConfig {
 
 export const DEFAULT_RENDERER_CONFIG: RendererConfig = Object.freeze({ renderScale: 1, enableVsm: true });
 
+/** Canonical out-of-the-box full-stack EEngine configuration (0.67× Native TSR v2 + all modern subsystems on engine defaults). */
+export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
+  preset: "standard",
+  quality: "balanced",
+  renderScale: 0.67,
+  enableVsm: true,
+  enablePhysicalEnvironment: true,
+  autoExposure: true,
+  ambientOcclusion: Object.freeze({ enabled: true }),
+  screenSpaceReflections: Object.freeze({ enabled: true }),
+  globalIllumination: Object.freeze({ enabled: true })
+});
+
+/** Bare-metal raster + OpenPBR baseline (no VSM/AO/GI/Reflections/Sky/AE/Bloom/Jitter). */
+export const MINIMAL_RENDERER_CONFIG: RendererConfig = Object.freeze({
+  preset: "minimal",
+  renderScale: 1,
+  enableVsm: false,
+  enablePhysicalEnvironment: false,
+  autoExposure: false,
+  fixedExposure: 1,
+  ambientOcclusion: Object.freeze({ enabled: false }),
+  screenSpaceReflections: Object.freeze({ enabled: false }),
+  globalIllumination: Object.freeze({ enabled: false })
+});
+
+export const RENDERER_PRESETS: Readonly<Record<RendererPreset, RendererConfig>> = Object.freeze({
+  standard: STANDARD_RENDERER_CONFIG,
+  minimal: MINIMAL_RENDERER_CONFIG
+});
+
+export function resolveRendererPreset(preset: RendererPreset): RendererConfig {
+  const resolved = RENDERER_PRESETS[preset];
+  if (!resolved) {
+    throw new RangeError(`Unknown Renderer preset: ${String(preset)}`);
+  }
+  return resolved;
+}
+
 /** Recommended AAA `0.67× TSR` balanced renderer preset (V2-W4A Scheme E). */
 export const BALANCED_TSR_RENDERER_CONFIG: RendererConfig = Object.freeze({
   quality: "balanced",
@@ -186,8 +235,7 @@ export const BALANCED_TSR_RENDERER_CONFIG: RendererConfig = Object.freeze({
   enableVsm: true
 });
 
-export function mergeRendererConfig(base: RendererConfig, override?: RendererConfig): RendererConfig {
-  if (!override) return base;
+function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig): RendererConfig {
   const qualityRenderScale =
     override.quality !== undefined && override.renderScale === undefined
       ? RENDER_QUALITY_PRESETS[override.quality]?.renderScale
@@ -230,6 +278,15 @@ export function mergeRendererConfig(base: RendererConfig, override?: RendererCon
   });
 }
 
+export function mergeRendererConfig(base: RendererConfig, override?: RendererConfig): RendererConfig {
+  if (!override) return base;
+  const presetBase =
+    override.preset !== undefined && RENDERER_PRESETS[override.preset]
+      ? mergeRendererConfigLayer(base, RENDERER_PRESETS[override.preset])
+      : base;
+  return mergeRendererConfigLayer(presetBase, override);
+}
+
 export function validateRendererConfig(config: RendererConfig): void {
   foliageSettings(config.foliage);
   for (const [name, bytes] of Object.entries({
@@ -268,6 +325,13 @@ export function validateRendererConfig(config: RendererConfig): void {
   resolveSssrMemorySettings(config.screenSpaceReflectionsMemory);
   resolveAmbientOcclusionSettings(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, config.ambientOcclusion ?? {});
   resolveExposureSettings(config.exposure);
+  if (
+    config.preset !== undefined &&
+    config.preset !== "standard" &&
+    config.preset !== "minimal"
+  ) {
+    throw new RangeError(`Unknown Renderer preset: ${String(config.preset)}`);
+  }
   if (
     config.quality !== undefined &&
     config.quality !== "quality" &&

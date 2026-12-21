@@ -79,13 +79,17 @@ export {
 export {
   BALANCED_TSR_RENDERER_CONFIG,
   DEFAULT_RENDERER_CONFIG,
+  MINIMAL_RENDERER_CONFIG,
+  RENDERER_PRESETS,
   RENDER_QUALITY_PRESETS,
+  STANDARD_RENDERER_CONFIG,
   computeSmoothMotionSseScale,
   mergeRendererConfig,
   resolveRenderQualityPreset,
+  resolveRendererPreset,
   validateRendererConfig,
 } from "./render/RendererConfig.js";
-export type { RenderQuality, RenderQualityPreset, RendererConfig } from "./render/RendererConfig.js";
+export type { RenderQuality, RenderQualityPreset, RendererConfig, RendererPreset } from "./render/RendererConfig.js";
 export type { FoliageSettings } from "./render/foliage/FoliageSettings.js";
 export {
   FoliageWindInput,
