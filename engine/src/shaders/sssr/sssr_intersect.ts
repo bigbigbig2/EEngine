@@ -1233,6 +1233,22 @@ fn main(
               out_dist = 8.0;
             }
           }
+        } else if (out_conf > 0.001 && out_conf < 0.99 && frame.physical.z <= 0.5) {
+          // GI-off partial screen-edge hit: blend remaining miss weight against prefiltered environment IBL
+          // so refl_write_raw_output (binary valid flag) preserves smooth border fade instead of amplifying edge hits.
+          var fb_env = vec3f(0.0);
+          if (textureDimensions(env_specular_atlas, 0).x > 1u) {
+            fb_env = max(sample_native_environment_atlas(env_specular_atlas, linear_sampler, world_dir, chosen_r), vec3f(0.0));
+          } else if (textureDimensions(environment_map, 0).x > 1u || ${air ? "true" : "false"}) {
+            fb_env = max(gi_environment(world_origin, world_dir), vec3f(0.0));
+          }
+          let miss_w = 1.0 - out_conf;
+          let prev_tot = max(dot(rad709, vec3f(0.2126, 0.7152, 0.0722)) * out_conf, 0.0);
+          let env_tot = max(dot(fb_env, vec3f(0.2126, 0.7152, 0.0722)) * miss_w, 0.0);
+          rad709 = rad709 * out_conf + fb_env * miss_w;
+          let denom_l = prev_tot + env_tot;
+          out_sky_frac = select(miss_w, clamp((prev_tot * out_sky_frac + env_tot) / denom_l, 0.0, 1.0), denom_l > 1.0e-6);
+          out_conf = 1.0;
         }
         shaded_inline = true;
       }

@@ -760,6 +760,10 @@ export interface ViewGeometryFrame {
   readonly shadowTiles?: GPUBuffer;
   readonly hierarchyView: GeometryHierarchyView;
   readonly viewportWidth: number;
+  /** Actual raster target height in pixels (defaults to `hierarchyView.viewportHeight` when renderScale === 1). */
+  readonly viewportHeight?: number;
+  /** Optional LOD-evaluation viewport width matching `hierarchyView.viewportHeight` when LOD SSE is anchored to output resolution. */
+  readonly lodViewportWidth?: number;
   readonly worldToClipMatrix?: ArrayLike<number>;
   readonly sse: number;
   /** Conservative radial periphery SSE boost packed into `camera_position.w` (0 disables; forced 0 in shadow/ortho views). */
@@ -2660,8 +2664,12 @@ export class ViewGeometryExecution {
   begin(command: GPUCommandContext, frame: ViewGeometryFrame): void {
     if (this.#destroyed || frame.generation < 1 || frame.generation >= 0xffffffff)
       throw new Error("Invalid View geometry frame lifetime");
+    const actualViewportHeight = frame.viewportHeight ?? frame.hierarchyView.viewportHeight;
     if (!Number.isFinite(frame.viewportWidth) || frame.viewportWidth < 1) {
       throw new RangeError("View geometry requires its actual viewport width");
+    }
+    if (!Number.isFinite(actualViewportHeight) || actualViewportHeight < 1) {
+      throw new RangeError("View geometry requires its actual viewport height");
     }
     this.transparent?.begin(command, {
       ...frame,
@@ -2717,7 +2725,7 @@ export class ViewGeometryExecution {
       true,
       maxGroupsPerDim,
       {
-        viewportWidth: frame.viewportWidth,
+        viewportWidth: frame.lodViewportWidth ?? frame.viewportWidth,
         coneEnabled,
         peripherySseBoost: shadowMode ? 0 : Math.max(0, frame.peripherySseBoost ?? 0),
         pageDemandFlags: frame.demandFlags ?? 0x1ffff,
@@ -2767,7 +2775,7 @@ export class ViewGeometryExecution {
     device.queue.writeBuffer(this.#instanceSettings, 0, this.#instanceWords);
     if (this.raster) {
       const vpW = Math.min(65535, Math.max(1, Math.round(frame.viewportWidth)));
-      const vpH = Math.min(65535, Math.max(1, Math.round(frame.hierarchyView.viewportHeight)));
+      const vpH = Math.min(65535, Math.max(1, Math.round(actualViewportHeight)));
       const packedViewport = (vpW | (vpH << 16)) >>> 0;
       const enable2b =
         this.role === "opaque" && frame.scheme2b?.enable === true && this.hasScheme2BMrtRoutes;
@@ -2893,7 +2901,7 @@ export class ViewGeometryExecution {
     ) {
       const staticKey =
         `${frame.sceneContentRevision}|${frame.streamingContentRevision ?? 0}|` +
-        `${frame.viewportWidth}|${frame.hierarchyView.viewportHeight}|${frame.sse}|` +
+        `${frame.viewportWidth}|${actualViewportHeight}|${frame.lodViewportWidth ?? frame.viewportWidth}|${frame.hierarchyView.viewportHeight}|${frame.sse}|` +
         `${frame.previousHzb.width}x${frame.previousHzb.height}x${frame.previousHzb.mipLevelCount}|` +
         `${this.#rolesRevision}|${this.plan.clusterBound}|${this.#batches.length}`;
       let sameCamera = this.#hasPrevUnjitteredVp && staticKey === this.#prevStaticSceneKey;

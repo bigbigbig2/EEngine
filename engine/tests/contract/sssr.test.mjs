@@ -23,6 +23,7 @@ import {
   SSSR_WORK_SURFACE_BYTES,
   SSSR_WORK_SURFACE_WGSL
 } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { reflAtrousWgsl } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 
 const limits = {
   maxTextureDimension2D: 16384,
@@ -195,4 +196,15 @@ test("SSSR consumes exactly the pinned 1spp Sobol/scrambling data", async () => 
   );
   assert.equal(bytes.readUInt32LE(0), 32);
   assert.equal(bytes.readUInt32LE(65536 * 4), 162);
+});
+
+test("SSSR A-Trous L3 guards aliased scratch0/1/2 reads with 1-bit-per-tile glossy written bitmask", () => {
+  const cap = planSssrCapacity(864, 480, limits);
+  assert.equal(cap.glossyBitmaskWords, Math.ceil(cap.tiles / 32));
+  const l1 = reflAtrousWgsl(1);
+  const l3 = reflAtrousWgsl(3);
+  assert.match(l1, /glossy_tiles_out:\s*array<atomic<u32>>/);
+  assert.match(l1, /atomicOr\(&glossy_tiles_out\[bm_word\]/);
+  assert.match(l3, /active_tiles\[bm_word\]/);
+  assert.match(l3, /return REFL_RADIANCE_INVALID;/);
 });

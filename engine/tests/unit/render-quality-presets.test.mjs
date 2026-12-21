@@ -7,6 +7,7 @@ import {
   MINIMAL_RENDERER_CONFIG,
   RENDERER_PRESETS,
   RENDER_QUALITY_PRESETS,
+  STANDARD_EXPOSURE_SETTINGS,
   STANDARD_RENDERER_CONFIG,
   computeSmoothMotionSseScale,
   mergeRendererConfig,
@@ -70,21 +71,40 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(std.enablePhysicalEnvironment, true);
   assert.equal(std.autoExposure, true);
   assert.equal(std.ambientOcclusion?.enabled, true);
+  assert.equal(std.ambientOcclusion?.mode, "directional");
+  assert.equal(std.ambientOcclusion?.finalValuePower, 1.8);
+  assert.equal(std.vsm?.filterMode, "stable-pcf");
+  assert.equal(std.vsm?.localShadowFilterMode, "soft-pcss");
+  assert.equal(std.vsm?.localShadowNormalBias, 1.35);
+  assert.equal(std.exposure?.lowPercentile, STANDARD_EXPOSURE_SETTINGS.lowPercentile);
+  assert.equal(std.exposure?.meteringCenterWeight, 0.35);
+  assert.equal(std.exposure?.compensationCurve?.length, 4);
   assert.equal(std.screenSpaceReflections?.enabled, true);
+  assert.equal(std.screenSpaceReflections?.maxRoughness, 0.55);
   assert.equal(std.globalIllumination?.enabled, true);
+  assert.equal(std.globalIllumination?.profile, "performance");
+  assert.equal(std.globalIllumination?.shortRangeAoRadiusMeters, 0.35);
+  assert.equal(std.bloom, true);
+  assert.equal(std.toneMapping, "engine");
   assert.deepEqual(resolveRendererPreset("standard"), STANDARD_RENDERER_CONFIG);
   assert.deepEqual(resolveRendererPreset("minimal"), MINIMAL_RENDERER_CONFIG);
   assert.equal(RENDERER_PRESETS.standard, STANDARD_RENDERER_CONFIG);
 
-  // Explicit quality override on top of `preset: "standard"` cleanly switches scale to 1.0x without resetting features.
+  // Explicit quality + nested VSM/exposure overrides preserve sibling calibrated fields.
   const stdQuality = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {
     preset: "standard",
     quality: "quality",
+    vsm: { lightSize: 1.5 },
+    exposure: { keyValue: 0.22 },
     globalIllumination: { enabled: false }
   });
   validateRendererConfig(stdQuality);
   assert.equal(stdQuality.renderScale, 1);
   assert.equal(stdQuality.enableVsm, true);
+  assert.equal(stdQuality.vsm?.lightSize, 1.5);
+  assert.equal(stdQuality.vsm?.localShadowNormalBias, 1.35);
+  assert.equal(stdQuality.exposure?.keyValue, 0.22);
+  assert.equal(stdQuality.exposure?.meteringCenterWeight, 0.35);
   assert.equal(stdQuality.screenSpaceReflections?.enabled, true);
   assert.equal(stdQuality.globalIllumination?.enabled, false);
 
@@ -95,12 +115,15 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(min.enableVsm, false);
   assert.equal(min.enablePhysicalEnvironment, false);
   assert.equal(min.autoExposure, false);
+  assert.equal(min.bloom, false);
   assert.equal(min.ambientOcclusion?.enabled, false);
   assert.equal(min.screenSpaceReflections?.enabled, false);
   assert.equal(min.globalIllumination?.enabled, false);
 
   assert.throws(() => validateRendererConfig({ preset: "custom" }), RangeError);
   assert.throws(() => resolveRendererPreset("custom"), RangeError);
+  assert.throws(() => validateRendererConfig({ toneMapping: "bogus" }), RangeError);
+  assert.throws(() => validateRendererConfig({ vsm: { filterMode: "bogus" } }), RangeError);
 });
 
 test("V2-W4A computeSmoothMotionSseScale holds then linearly decays without cliff", () => {

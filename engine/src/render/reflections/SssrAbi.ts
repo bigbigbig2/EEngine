@@ -412,6 +412,7 @@ export interface SssrCapacity {
   readonly tilesX: number;
   readonly tilesY: number;
   readonly tiles: number;
+  readonly glossyBitmaskWords: number;
   readonly traceTilesX: number;
   readonly traceTilesY: number;
   readonly traceTiles: number;
@@ -572,6 +573,7 @@ export function planSssrCapacity(
   //          ~18.9 MiB @ 1080p 1.0x low-rate (<= 24 MiB 4 GB 1650Ti), strictly 0 B when off!
   // Row-aligned packed u16 half-res statistics (2 px/u32, even/odd halfWidth race-free!).
   const statsBytes = Math.ceil(halfWidth / 2) * halfHeight * 4 * 2;
+  const glossyBitmaskWords = Math.ceil(Math.max(1, tiles) / 32);
   const ownedBytes =
     8 * workPixels +
     statsBytes +
@@ -581,7 +583,7 @@ export function planSssrCapacity(
     hlMatGeoBytes +
     secondaryLayout.totalBytes +
     Math.max(1, traceTiles) * 4 +
-    Math.max(1, tiles) * 4 +
+    (Math.max(1, tiles) + glossyBitmaskWords) * 4 +
     REFL_HITLIGHT_MAX_CHUNKS * 16 +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
@@ -612,6 +614,7 @@ export function planSssrCapacity(
     tilesX,
     tilesY,
     tiles,
+    glossyBitmaskWords,
     traceTilesX,
     traceTilesY,
     traceTiles,

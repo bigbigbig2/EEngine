@@ -39,6 +39,8 @@ export interface PackedVisibilityPrepareJob {
   readonly countersEnabled: boolean;
   readonly width: number;
   readonly height: number;
+  /** Output display width matching `hierarchyView.viewportHeight` when LOD SSE is anchored to output resolution. */
+  readonly lodViewportWidth?: number;
   readonly hierarchyView: GeometryHierarchyView;
   readonly worldToClipMatrix?: ArrayLike<number>;
   readonly virtualGeometry?: GeometryProductGpuBindingsV1;
@@ -315,6 +317,8 @@ export class PackedVisibilityPass {
     data.prepared.execution.begin(command, {
       hierarchyView: data.hierarchyView,
       viewportWidth: data.width,
+      viewportHeight: data.height,
+      lodViewportWidth: data.lodViewportWidth ?? data.width,
       worldToClipMatrix: data.worldToClipMatrix,
       sse: data.sseThreshold,
       peripherySseBoost: data.peripherySseBoost,

@@ -2127,8 +2127,17 @@ export class Renderer {
     this.setGlobalIlluminationSettings(this._rendererConfig.globalIllumination ?? {});
     this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
+    if (this._rendererConfig.vsm !== undefined) {
+      this._vsmSettings = resolveVsmSettings(this._vsmSettings, this._rendererConfig.vsm);
+    }
+    if (this._rendererConfig.bloom !== undefined) {
+      this.bloom_enabled = this._rendererConfig.bloom;
+    }
+    if (this._rendererConfig.toneMapping !== undefined) {
+      this._displayToneMapping = this._rendererConfig.toneMapping;
+    }
     if (this._rendererConfig.preset === "minimal") {
-      this.bloom_enabled = false;
+      this.bloom_enabled = this._rendererConfig.bloom ?? false;
       this.temporal_jitter_enabled = false;
       this.fsr3_enabled = false;
     }
@@ -3589,6 +3598,15 @@ export class Renderer {
     this.setAmbientOcclusionSettings(options.config?.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(options.config?.screenSpaceReflections ?? {});
     this.setGlobalIlluminationSettings(options.config?.globalIllumination ?? {});
+    if (options.config?.vsm !== undefined) {
+      this.setVsmSettings(options.config.vsm);
+    }
+    if (options.config?.bloom !== undefined) {
+      this.bloom_enabled = options.config.bloom;
+    }
+    if (options.config?.toneMapping !== undefined) {
+      this.setToneMapping(options.config.toneMapping);
+    }
     this._initializationConfig = config;
     if (config.quality !== undefined) {
       this.applyQualityPresetValues(config.quality, config.renderScale);
@@ -6407,6 +6425,7 @@ export class Renderer {
         countersEnabled: sampleGeometryCounters,
         width,
         height,
+        lodViewportWidth: state.outputWidth,
         // M6 §2.3: anchor geometry LOD SSE to outputHeight so renderScale < 1.0 (e.g. 0.67x)
         // never prematurely downgrades meshlet LOD relative to the 1.0x display target.
         hierarchyView: createPackedHierarchyView(camera, state.outputHeight),

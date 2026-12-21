@@ -562,10 +562,9 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   }
   if total >= 0.008 {
     let inv_f = 1.0 / total;
-    let inv = ${H}(inv_f);
-    result.sh_r = sh_r * inv;
-    result.sh_g = sh_g * inv;
-    result.sh_b = sh_b * inv;
+    result.sh_r = ${H4}(clamp(vec4f(sh_r) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.sh_g = ${H4}(clamp(vec4f(sh_g) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.sh_b = ${H4}(clamp(vec4f(sh_b) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.visibility = vis * inv_f;
     result.valid = 1.0;
     native_gi_cached_reactive = result.visibility.g;
@@ -574,11 +573,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   }
   let has_c0 = total >= 1e-5;
   if has_c0 {
+    // Normalize in f32 before casting to f16: total in [1e-5, 1.53e-5) makes f16(1/total) overflow to +Inf
+    // (propagating +Inf -> 65000.0 white fireflies in half_gi_eval_sh_spec on sharp bevel seams).
     let inv_f = 1.0 / total;
-    let inv = ${H}(inv_f);
-    result.sh_r = sh_r * inv;
-    result.sh_g = sh_g * inv;
-    result.sh_b = sh_b * inv;
+    result.sh_r = ${H4}(clamp(vec4f(sh_r) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.sh_g = ${H4}(clamp(vec4f(sh_g) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.sh_b = ${H4}(clamp(vec4f(sh_b) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.visibility = vis * inv_f;
     result.valid = 1.0;
   }
@@ -723,11 +723,11 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     }
     var has_fb = false;
     if ring_total > 1e-5 {
+      // Normalize in f32 before casting to f16 so ring_total in [1e-5, 1.53e-5) never overflows f16(1/ring_total) to +Inf.
       let inv_rf = 1.0 / ring_total;
-      let inv_r = ${H}(inv_rf);
-      sh_r *= inv_r;
-      sh_g *= inv_r;
-      sh_b *= inv_r;
+      sh_r = ${H4}(clamp(vec4f(sh_r) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
+      sh_g = ${H4}(clamp(vec4f(sh_g) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
+      sh_b = ${H4}(clamp(vec4f(sh_b) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
       vis *= inv_rf;
       has_fb = true;
     }

@@ -1113,7 +1113,7 @@ ${
 @group(1) @binding(1) var radiance_out: texture_storage_2d<r32uint, write>;
 @group(1) @binding(2) var<storage, read> raw_and_aux: array<vec2u>;
 @group(1) @binding(3) var<storage, read_write> hit_dist_half_out: array<u32>;
-@group(1) @binding(4) var<storage, read_write> glossy_tiles_out: array<u32>;
+@group(1) @binding(4) var<storage, read_write> glossy_tiles_out: array<atomic<u32>>;
 @group(1) @binding(5) var<storage, read_write> l23_args_out: array<atomic<u32>>;
 var<workgroup> wg_hd_f16: array<u32, 64>;
 // M4 L1 10x10 LDS tile cache (1.6 KiB << 16 KiB LDS -> 9x DRAM fetch reduction on glossy tiles + 0-halo fast mirror bypass!).
@@ -1144,6 +1144,17 @@ ${
   return textureLoad(radiance_in, xy, 0).x;
 }`
     : `fn atrous_read(xy: vec2i) -> u32 {
+  // L3 reads scratch0/1/2 (aliased to rawAndAux/rayAndMissBuf/hitWorkBuf). Only 8x8 work tiles
+  // emitted into glossy_tiles by L1 were overwritten by L2; checking the 1-bit-per-tile written
+  // bitmask in the tail of active_tiles guarantees L3 never decodes untouched raw_and_aux.y words!
+  let work_tiles_x = (frame.work.x + 7u) >> 3u;
+  let work_tiles_y = (frame.work.y + 7u) >> 3u;
+  let work_tiles_total = max(work_tiles_x * work_tiles_y, 1u);
+  let wt_flat = (u32(xy.y) >> 3u) * work_tiles_x + (u32(xy.x) >> 3u);
+  let bm_word = work_tiles_total + (wt_flat >> 5u);
+  if (bm_word >= arrayLength(&active_tiles) || (active_tiles[bm_word] & (1u << (wt_flat & 31u))) == 0u) {
+    return REFL_RADIANCE_INVALID;
+  }
   let idx = u32(xy.y) * frame.work.x + u32(xy.x);
   let n0 = arrayLength(&scratch0);
   if (idx < n0) {
@@ -1205,7 +1216,10 @@ fn main(
   let tile_origin = refl_denoise_work_xy(tile_xy, group.z, vec2u(0u, 0u));
   let work_xy = tile_origin + local_id.xy;`
       : `let tile_idx = group.x;
-  if (tile_idx >= arrayLength(&active_tiles)) {
+  let work_tiles_x = (frame.work.x + 7u) >> 3u;
+  let work_tiles_y = (frame.work.y + 7u) >> 3u;
+  let work_tiles_total = max(work_tiles_x * work_tiles_y, 1u);
+  if (tile_idx >= work_tiles_total || tile_idx >= arrayLength(&active_tiles)) {
     return;
   }
   let packed_tile = active_tiles[tile_idx];
@@ -1293,13 +1307,23 @@ fn main(
   }
   workgroupBarrier();
   if (lane == 0u && atomicLoad(&wg_any_glossy) != 0u) {
+    let work_tiles_x = (frame.work.x + 7u) >> 3u;
+    let work_tiles_y = (frame.work.y + 7u) >> 3u;
+    let work_tiles_total = max(work_tiles_x * work_tiles_y, 1u);
+    let wtx = tile_origin.x >> 3u;
+    let wty = tile_origin.y >> 3u;
     let g_idx = atomicAdd(&l23_args_out[0], 1u);
     if (g_idx == 0u) {
       atomicStore(&l23_args_out[1], 1u);
       atomicStore(&l23_args_out[2], 1u);
     }
-    if (g_idx < arrayLength(&glossy_tiles_out)) {
-      glossy_tiles_out[g_idx] = ((tile_origin.x >> 3u) & 0xffffu) | (((tile_origin.y >> 3u) & 0xffffu) << 16u);
+    if (g_idx < work_tiles_total && g_idx < arrayLength(&glossy_tiles_out)) {
+      atomicStore(&glossy_tiles_out[g_idx], (wtx & 0xffffu) | ((wty & 0xffffu) << 16u));
+      let wt_flat = wty * work_tiles_x + wtx;
+      let bm_word = work_tiles_total + (wt_flat >> 5u);
+      if (bm_word < arrayLength(&glossy_tiles_out)) {
+        atomicOr(&glossy_tiles_out[bm_word], 1u << (wt_flat & 31u));
+      }
     }
   }
   let tile_filters = atomicLoad(&wg_any_filter) != 0u;

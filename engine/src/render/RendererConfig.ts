@@ -5,6 +5,8 @@ import {
 } from "./reflections/ScreenSpaceReflectionsSettings.js";
 import { resolveSssrMemorySettings, type SssrMemorySettings } from "./reflections/SssrAbi.js";
 import { resolveExposureSettings, type ExposureSettings } from "./temporal/ExposureSettings.js";
+import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "./vsm/VsmSettings.js";
+import type { ToneMappingMode } from "./post/PostProcessSettings.js";
 import {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
@@ -156,6 +158,8 @@ export interface RendererConfig {
   readonly displayProfile?: "sdr" | "hdr-auto";
   /** Create the VSM resource and pass owners. Disabled for A-D validation runs. */
   readonly enableVsm?: boolean;
+  /** Initial VSM shadow settings; runtime edits use Renderer.setVsmSettings. */
+  readonly vsm?: Partial<VsmSettings>;
   /** Create physical sky and atmosphere resources. Disabled for geometry-only A-D runs. */
   readonly enablePhysicalEnvironment?: boolean;
   /** Initial automatic GPU exposure mode (runtime-toggleable via Renderer.setAutoExposure). Default true. */
@@ -164,6 +168,10 @@ export interface RendererConfig {
   readonly fixedExposure?: number;
   /** Initial HDR metering policy; adjustable at runtime with Renderer.setExposureSettings. */
   readonly exposure?: Partial<ExposureSettings>;
+  /** Enable physical scatter bloom post-process pass (defaults to true on standard, false on minimal). */
+  readonly bloom?: boolean;
+  /** Initial display tone-mapping curve (defaults to `"engine"` GT7 photographic curve). */
+  readonly toneMapping?: ToneMappingMode;
   /** Immutable named error budgets; omitted means exact/full-rate rejection. No shader or resource ownership transfers. */
   /** Internal visibility resolution relative to the output, in (0, 1]. */
   readonly renderScale?: number;
@@ -189,17 +197,94 @@ export interface RendererConfig {
 
 export const DEFAULT_RENDERER_CONFIG: RendererConfig = Object.freeze({ renderScale: 1, enableVsm: true });
 
-/** Canonical out-of-the-box full-stack EEngine configuration (0.67× Native TSR v2 + all modern subsystems on engine defaults). */
+/**
+ * Calibrated photographic auto-exposure metering profile for `preset: "standard"`.
+ * - Center-weighted midtone metering (`low=0.45, high=0.90, centerWeight=0.35`) avoids sky-slit exposure pumping.
+ * - Smooth highlight protection (`p98.5 ± 3%` band, `2.8` stops headroom) prevents masonry/sky clipping without crushing alcoves.
+ * - Bounded eye adaptation (`[-8.0, +10.0]` EV) with a 4-point psychophysical curve keeps dark spaces moody and daylight crisp.
+ */
+export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.freeze({
+  minLogLuminance: -12,
+  maxLogLuminance: 16,
+  lowPercentile: 0.45,
+  highPercentile: 0.9,
+  highlightPercentile: 0.985,
+  highlightHeadroom: 2.8,
+  keyValue: 0.18,
+  speedUp: 2.8,
+  speedDown: 1.6,
+  minAdaptedLogLuminance: -8.0,
+  maxAdaptedLogLuminance: 10.0,
+  compensationCurve: Object.freeze([
+    Object.freeze([-8.0, -1.2] as const),
+    Object.freeze([-4.5, -0.25] as const),
+    Object.freeze([-1.0, 0.0] as const),
+    Object.freeze([4.0, 0.3] as const)
+  ] as const),
+  meteringCenterWeight: 0.35,
+  highlightBand: 0.03
+});
+
+/**
+ * Canonical out-of-the-box AAA full-stack EEngine configuration.
+ * Every subsystem's parameters are explicitly calibrated from M1–M6 physics & Roofline validation:
+ * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, M6 dual-gated Post-R5/Pre-DoF RCAS)
+ * - VSM `stable-pcf` + M2 hybrid CWBVH-8/HZB sun contact shadows + `soft-pcss` local shadows (`normalBias=1.35`)
+ * - 32-bit directional VBAO + bent-normal steering (`directional`, `finalValuePower=1.8`, GI-coupled `0.35 m` near-field)
+ * - Scheme S Multi-Bounce GI (`performance`, `contactOcclusion=0` via `W_micro`, `sssrMaxRoughness=0.55`)
+ * - Hybrid Reflections (`low-rate` auto-promoted to `full-rate` 2×2 interleaved on 8 GB+ GPUs, `<= 24 MiB` on 4 GB; `maxRoughness=0.55`)
+ * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + scatter bloom + GT7 (`"engine"`) tone mapping.
+ */
 export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   preset: "standard",
   quality: "balanced",
   renderScale: 0.67,
   enableVsm: true,
+  vsm: Object.freeze({
+    filterMode: "stable-pcf",
+    filterRadiusTexels: 1.5,
+    lightSize: 1,
+    depthBiasTexels: 1,
+    angularBiasTexels: 1,
+    clipExtentScale: 1,
+    clipSelectionBias: 1,
+    clipTransitionRatio: 0.16,
+    separateStaticDynamicCache: true,
+    adaptiveDirtyPageBudget: true,
+    localShadowsEnabled: true,
+    localShadowFilterMode: "soft-pcss",
+    localShadowNormalBias: 1.35
+  }),
   enablePhysicalEnvironment: true,
   autoExposure: true,
-  ambientOcclusion: Object.freeze({ enabled: true }),
-  screenSpaceReflections: Object.freeze({ enabled: true }),
-  globalIllumination: Object.freeze({ enabled: true })
+  exposure: STANDARD_EXPOSURE_SETTINGS,
+  ambientOcclusion: Object.freeze({
+    enabled: true,
+    mode: "directional",
+    radiusMeters: 1,
+    metersPerWorldUnit: 1,
+    strength: 1,
+    finalValuePower: 1.8
+  }),
+  screenSpaceReflections: Object.freeze({
+    enabled: true,
+    strength: 1,
+    reflectionResolution: "low-rate",
+    maxRoughness: 0.55,
+    roughnessFadeEnd: 0.6,
+    thicknessMeters: 0.015,
+    metersPerWorldUnit: 1,
+    temporalStability: 0.7
+  }),
+  globalIllumination: Object.freeze({
+    enabled: true,
+    profile: "performance",
+    contactOcclusion: 0,
+    shortRangeAoRadiusMeters: 0.35,
+    sssrMaxRoughness: 0.55
+  }),
+  bloom: true,
+  toneMapping: "engine"
 });
 
 /** Bare-metal raster + OpenPBR baseline (no VSM/AO/GI/Reflections/Sky/AE/Bloom/Jitter). */
@@ -210,6 +295,8 @@ export const MINIMAL_RENDERER_CONFIG: RendererConfig = Object.freeze({
   enablePhysicalEnvironment: false,
   autoExposure: false,
   fixedExposure: 1,
+  bloom: false,
+  toneMapping: "engine",
   ambientOcclusion: Object.freeze({ enabled: false }),
   screenSpaceReflections: Object.freeze({ enabled: false }),
   globalIllumination: Object.freeze({ enabled: false })
@@ -260,6 +347,8 @@ function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig
       ...override.screenSpaceReflectionsMemory
     }),
     ambientOcclusion: Object.freeze({ ...base.ambientOcclusion, ...override.ambientOcclusion }),
+    ...(base.vsm || override.vsm ? { vsm: Object.freeze({ ...base.vsm, ...override.vsm }) } : {}),
+    ...(base.exposure || override.exposure ? { exposure: Object.freeze({ ...base.exposure, ...override.exposure }) } : {}),
     requiredFeatures: Object.freeze([...(base.requiredFeatures ?? []), ...(override.requiredFeatures ?? [])]),
     requiredLimits: Object.freeze({ ...base.requiredLimits, ...override.requiredLimits }),
     geometryResidency: Object.freeze({ ...base.geometryResidency, ...override.geometryResidency }),
@@ -324,7 +413,24 @@ export function validateRendererConfig(config: RendererConfig): void {
   );
   resolveSssrMemorySettings(config.screenSpaceReflectionsMemory);
   resolveAmbientOcclusionSettings(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, config.ambientOcclusion ?? {});
+  if (config.vsm !== undefined) {
+    resolveVsmSettings(VSM_DEFAULT_SETTINGS, config.vsm);
+  }
   resolveExposureSettings(config.exposure);
+  if (config.bloom !== undefined && typeof config.bloom !== "boolean") {
+    throw new RangeError("Renderer bloom must be boolean");
+  }
+  if (
+    config.toneMapping !== undefined &&
+    config.toneMapping !== "engine" &&
+    config.toneMapping !== "agx" &&
+    config.toneMapping !== "agx-punchy" &&
+    config.toneMapping !== "aces" &&
+    config.toneMapping !== "neutral" &&
+    config.toneMapping !== "reinhard"
+  ) {
+    throw new RangeError(`Unknown Renderer toneMapping: ${String(config.toneMapping)}`);
+  }
   if (
     config.preset !== undefined &&
     config.preset !== "standard" &&

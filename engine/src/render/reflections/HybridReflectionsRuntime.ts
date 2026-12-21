@@ -1847,9 +1847,9 @@ export class HybridReflectionsRuntime {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       const glossyTiles = makeBuf(
-        "sparse glossy L2/L3 A-Trous tile list",
-        Math.max(1, capacity.tiles) * 4,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        "sparse glossy L2/L3 A-Trous tile list + written bitmask",
+        (Math.max(1, capacity.tiles) + capacity.glossyBitmaskWords) * 4,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
       const l23Args = makeBuf(
         "per-chunk mirrorBounce / sparse glossy L2/L3 indirect args",
@@ -2938,6 +2938,11 @@ export class HybridReflectionsRuntime {
       atrous3Pipe !== undefined;
     if (runAtrous) {
       encoder.clearBuffer(set.l23Args, 0, 16);
+      encoder.clearBuffer(
+        set.glossyTiles,
+        Math.max(1, set.capacity.tiles) * 4,
+        set.capacity.glossyBitmaskWords * 4
+      );
       const atrousG0 = this.groups.create(this.device, {
         layout: this.programs.atrousG0Layout,
         entries: [
