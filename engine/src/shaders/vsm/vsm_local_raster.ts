@@ -137,6 +137,10 @@ fn project_sphere_uv_bounds(
   center: vec3f,
   radius: f32
 ) -> vec4f {
+  var out_l = true;
+  var out_r = true;
+  var out_b = true;
+  var out_t = true;
   var u_min = 2.0;
   var v_min = 2.0;
   var u_max = -1.0;
@@ -150,6 +154,12 @@ fn project_sphere_uv_bounds(
     let sz = select(-radius, radius, (corner & 4u) != 0u);
     let p = center + vec3f(sx, sy, sz);
     let clip = vp * vec4f(p, 1.0);
+    // Exact homogeneous 4-plane face-frustum separation (1.10 = +-0.05 UV gutter) rejects off-frustum
+    // static meshlets straddling z = 0 before falling back to whole-face [0, 1] x [0, 1].
+    out_l = out_l && (clip.x < -1.10 * clip.w);
+    out_r = out_r && (clip.x > 1.10 * clip.w);
+    out_b = out_b && (clip.y < -1.10 * clip.w);
+    out_t = out_t && (clip.y > 1.10 * clip.w);
     if (clip.w <= 1e-4) {
       straddles_near = true;
     } else {
@@ -164,7 +174,7 @@ fn project_sphere_uv_bounds(
     }
   }
 
-  if (!any_in_front) {
+  if (!any_in_front || out_l || out_r || out_b || out_t) {
     return vec4f(-1.0, -1.0, -2.0, -2.0);
   }
   if (straddles_near) {
@@ -221,13 +231,14 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   let center_w = hot_instance_world_position(hot_inst, local_center);
   let radius_w = max(local_radius * hot_inst.conservative_scale, 0.01);
 
-  var double_sided = false;
+  let double_sided = (hot_inst.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
   var is_masked = false;
-  let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
-  if (mat_slot < arrayLength(&raster_directory)) {
-    let mat_entry = raster_directory[mat_slot];
-    is_masked = (hot_inst.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u && mat_entry.valid != 0u && mat_entry.raster_class != 0u;
-    double_sided = mat_entry.valid != 0u && (mat_entry.flags & 16u) != 0u;
+  if ((hot_inst.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
+    let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
+    if (mat_slot < arrayLength(&raster_directory)) {
+      let mat_entry = raster_directory[mat_slot];
+      is_masked = mat_entry.valid != 0u && mat_entry.raster_class != 0u;
+    }
   }
 
   for (var fi = 0u; fi < active_faces; fi++) {

@@ -99,6 +99,8 @@ export interface OpaqueDeferredPrepareDemand {
   readonly hasDirectionalLights?: boolean;
   /** Whether any transparent/refractive shadow caster exists and CWBVH-8 inline shadows are available. */
   readonly hasTransmissiveShadowCasters?: boolean;
+  /** Whether the scene currently has active `ambientFill` RectAreaLights (avoids compiling unused duplicate env-gi PSO). */
+  readonly hasAmbientFill?: boolean;
 }
 
 /** Last encoded sun-shadow pass inputs, exposed through `lastAuditProducts` for devtools probes only. */
@@ -520,31 +522,39 @@ export class OpaqueDeferredLightingPass {
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");
     }
-    const jobs: Promise<void>[] = [this.prepareEnv(profile, PipelineCompilationPriority.Material)];
+    const activeAmbientFill =
+      profile.ambientFill !== undefined
+        ? profile.ambientFill
+        : (demand?.hasAmbientFill ?? true);
+    const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
+      ...profile,
+      ambientFill: activeAmbientFill
+    };
+    const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
     if (profile.ambientFill === undefined) {
-      jobs.push(
-        this.prepareEnv({ ...profile, ambientFill: false }, PipelineCompilationPriority.Material)
-      );
+      // Prewarm the opposite ambientFill variant in Background so it never blocks first-frame readiness.
+      void this.prepareEnv(
+        { ...profile, ambientFill: !activeAmbientFill },
+        PipelineCompilationPriority.Background
+      ).catch(() => undefined);
     }
     if (profile.ambientOcclusion !== "off") {
       jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material));
     }
     if (profile.globalIllumination) {
       jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
-      // Also prewarm the non-GI env variant so GI warmup frames and dynamic GI-off transitions never miss.
+      // Prewarm the non-GI env variant for the active ambientFill mode so GI warmup frames never miss.
       jobs.push(
         this.prepareEnv(
-          { ...profile, globalIllumination: false },
+          { ...primaryEnvProfile, globalIllumination: false },
           PipelineCompilationPriority.Material
         )
       );
       if (profile.ambientFill === undefined) {
-        jobs.push(
-          this.prepareEnv(
-            { ...profile, globalIllumination: false, ambientFill: false },
-            PipelineCompilationPriority.Material
-          )
-        );
+        void this.prepareEnv(
+          { ...profile, globalIllumination: false, ambientFill: !activeAmbientFill },
+          PipelineCompilationPriority.Background
+        ).catch(() => undefined);
       }
     }
     if (profile.physicalSun && profile.sunShadows) {
@@ -628,7 +638,11 @@ export class OpaqueDeferredLightingPass {
             );
           }
           if (hasLocalShadows) {
-            jobs.push(this.prepareMegaLightsV2DetDirect(false, hasDetRect, PipelineCompilationPriority.Material));
+            void this.prepareMegaLightsV2DetDirect(
+              false,
+              hasDetRect,
+              PipelineCompilationPriority.Background
+            ).catch(() => undefined);
           }
         }
         if (routing === "direct" || (hasTransmissive && knownCount <= 8 && demand?.hasShadowedRectAreaLights !== true)) {

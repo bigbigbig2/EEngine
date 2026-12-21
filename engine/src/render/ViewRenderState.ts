@@ -29,8 +29,29 @@ import { NativeSurface } from "./surface/NativeSurface.js";
 import { PrevLitHistory } from "./PrevLitHistory.js";
 import type { HybridReflectionsRuntime } from "./reflections/HybridReflectionsRuntime.js";
 import type { View } from "./View.js";
+import type { RenderDebugView } from "../debug/RenderDebugView.js";
 
 let nextStateIdentity = 1;
+
+/** Snapshot of the last hot-toggle configuration whose pipelines & material publication
+ * were completely ready on this View, allowing zero-freeze fallback rendering while a
+ * toggled feature compiles new PSOs asynchronously. */
+export interface ReadyHotToggleSnapshot {
+  readonly runtimeHandle: unknown;
+  readonly worldIdentity: number;
+  readonly format: GPUTextureFormat;
+  readonly debug: RenderDebugView;
+  readonly cloudsEnabled: boolean;
+  readonly fogEnabled: boolean;
+  readonly froxelFogActive: boolean;
+  readonly fogShadows: boolean;
+  readonly fogLocalLighting: boolean;
+  readonly reflectionEnabled: boolean;
+  readonly surfaceDiagnostic: boolean;
+  readonly surfaceWeather: boolean;
+  readonly ambientOcclusion: string;
+  readonly vsmFilter: string;
+}
 
 /** Private mutable observation state. Programs/layouts are borrowed from the
  * device's first state, while histories, uniforms and attachments never alias. */
@@ -95,6 +116,8 @@ export class ViewRenderState {
   renderScale = 1;
   temporalEnabled = true;
   stopped = false;
+  lastReadyHotToggles: ReadyHotToggleSnapshot | null = null;
+  activeFallbackHotToggles: ReadyHotToggleSnapshot | null = null;
 
   constructor(
     graphics: GraphicsContext,
@@ -184,6 +207,8 @@ export class ViewRenderState {
       return;
     }
     this.stopped = true;
+    this.lastReadyHotToggles = null;
+    this.activeFallbackHotToggles = null;
     this.nativeTaa.destroy();
     this.seed.destroy();
     this.surface.destroy();

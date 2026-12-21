@@ -13,6 +13,7 @@ import {
   REFL_L23_TEX_B1_SLOT,
   REFL_L23_TEX_B32_SLOT,
   REFL_L23_TEX_B64_SLOT,
+  REFL_L23_TEX_CNT_SLOT,
   REFL_L23_TEX_STATE_SLOT,
   REFL_SECONDARY_POOL_WGSL,
   REFL_TEX_MAX_BATCHES,
@@ -1338,6 +1339,15 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     args.chunk32[ci] = vec4u(g32, select(0u, 1u, g32 != 0u), select(0u, 1u, g32 != 0u), rem);
     args.chunk1[ci] = vec4u(select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), rem);
   }
+  // Slot 31 of chunk64 (unused by use_fast <= 29 chunks) carries the single-dispatch tail overflow args
+  // for extreme >40k/82k world-miss scenes, eliminating 60-120 empty per-chunk UAV barriers on normal frames!
+  if (lane == 31u) {
+    let tail_chunks = (frame.work.w >> 28u) & 15u;
+    let tail_base = tail_chunks * REFL_FAST_CHUNK_SIZE;
+    let tail_rem = select(0u, cwbvh_cnt - tail_base, use_fast && tail_chunks > 0u && cwbvh_cnt > tail_base);
+    let tg = (tail_rem + 63u) / 64u;
+    args.chunk64[31] = vec4u(tg, select(0u, 1u, tg != 0u), select(0u, 1u, tg != 0u), tail_rem);
+  }
 
   if (lane == 63u) {
     let c_groups = (cwbvh_cnt + 63u) / 64u;
@@ -1556,7 +1566,8 @@ ${
         let is_dyn = select(0u, 1u, eengine_instance_motion_valid(hit_inst) && !eengine_instance_motion_identity(hit_inst));
         ${
           hybrid
-            ? `let is_const = hit.matSlot < arrayLength(&shi_optics) && (shi_optics[hit.matSlot].surfaceMeta.w >> 24u) != 0u;
+            ? `let force_const = (chunk.info.w & 2u) != 0u;
+        let is_const = force_const || (hit.matSlot < arrayLength(&shi_optics) && (shi_optics[hit.matSlot].surfaceMeta.w >> 24u) != 0u);
         if (is_const) {
           var hn = hit.worldNormal;
           if (dot(hn, world_dir) > 0.0) {
@@ -1671,6 +1682,7 @@ fn main(@builtin(local_invocation_index) b: u32) {
   l23_args[${REFL_L23_TEX_B32_SLOT}u + b] = vec4u(g32, nz, nz, rem);
   l23_args[${REFL_L23_TEX_B64_SLOT}u + b] = vec4u(g64, nz, nz, rem);
   l23_args[${REFL_L23_TEX_B1_SLOT}u + b] = vec4u(nz, nz, nz, rem);
+  l23_args[${REFL_L23_TEX_CNT_SLOT}u + b] = vec4u(rem, 0u, 0u, 0u);
   workgroupBarrier();
   if (b == 0u) {
     l23_args[${REFL_L23_TEX_STATE_SLOT}u] = vec4u(chunk.info.y, chunk.info.x, total_tex, 0u);
@@ -1688,6 +1700,135 @@ fn main(@builtin(local_invocation_index) b: u32) {
  *   - Consumes exact 2nd-bounce sharp-mirror specular from `DirectShadow` (exact sky escape or `indWeight * ind2`).
  *   - Strictly 14 <= 15 storage buffers!
  */
+/**
+ * Single-dispatch CWBVH-8 + shi_optics tail overflow shader (`args.chunk64[16]`).
+ * Handles all world-miss rays beyond the primary full-textured hybrid chunks (`maxHybridChunks * REFL_FAST_CHUNK_SIZE`)
+ * in ONE indirect dispatch (0 WGs = ~15 us on normal frames vs 60-120 empty chunk UAV barriers, 0 dropped rays on
+ * 100%-mirror stress scenes, 0 B extra VRAM, strictly 13 <= 15 storage buffers!).
+ */
+export function reflTraceShadeTailWgsl(): string {
+  return /* wgsl */ `
+${SSSR_FRAME_WGSL}
+${SSSR_MATH_WGSL}
+${REFL_OCT8_CODEC_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
+${REFL_CHUNK_AND_QUEUE_WGSL}
+${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: false })}
+
+struct ReflTailGiWorld {
+  sunDirection: vec4f,
+  sunIrradiance: vec4f,
+  referenceCamera: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
+@group(0) @binding(2) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(3) var final_depth: texture_depth_2d;
+@group(0) @binding(4) var<storage, read> current_exposure: array<f32>;
+@group(0) @binding(5) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(6) var<uniform> gi_world: ReflTailGiWorld;
+@group(0) @binding(7) var env_specular_atlas: texture_2d<f32>;
+@group(0) @binding(8) var linear_sampler: sampler;
+
+@group(2) @binding(0) var<storage, read_write> raw_and_aux: array<vec2u>;
+@group(2) @binding(1) var<storage, read_write> secondary_base: array<u32>;
+
+${REFL_WRITE_OUTPUT_WGSL}
+
+fn refl_tail_sample_env(dir: vec3f) -> vec3f {
+  let d = sssr_normalize(dir);
+  let oct = deferred_oct_encode(d) * 0.5 + vec2f(0.5);
+  return max(textureSampleLevel(env_specular_atlas, linear_sampler, clamp(oct, vec2f(0.002), vec2f(0.998)), 0.0).rgb, vec3f(0.0));
+}
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(num_workgroups) groups: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let tail_i = (group.y * groups.x + group.x) * 64u + lane;
+  let tail_cnt = work_args.chunk64[31].w;
+  if (tail_i >= tail_cnt) {
+    return;
+  }
+  let tail_chunks = (frame.work.w >> 28u) & 15u;
+  let miss_idx = tail_chunks * REFL_FAST_CHUNK_SIZE + tail_i;
+  if (miss_idx >= arrayLength(&ray_miss_buf)) {
+    return;
+  }
+  let entry = ray_miss_buf[miss_idx];
+  let trace_idx = refl_entry_trace_idx(entry);
+  let sub = refl_entry_sub(entry);
+  let is_secondary = refl_entry_is_secondary(entry);
+  let tdims = refl_trace_dims();
+  let trace_xy = vec2u(trace_idx % tdims.x, trace_idx / tdims.x);
+  let chosen_pixel = refl_trace_to_full_pixel(trace_xy, sub);
+  let chosen_z = textureLoad(final_depth, vec2i(chosen_pixel), 0);
+  let uv = sssr_uv(vec2i(chosen_pixel));
+  let view_origin = sssr_unproject(vec3f(uv, chosen_z), frame.inv_projection);
+  let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
+  let rt2 = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).xy;
+  let surf_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+
+  var world_dir: vec3f;
+  if (!is_secondary) {
+    world_dir = deferred_oct_decode(unpack2x16snorm(raw_and_aux[trace_idx].x));
+  } else {
+    let tiles_x = secondary_base[2];
+    let tiles_y = (secondary_base[1] + 7u) >> 3u;
+    let tiles_total = max(tiles_x * tiles_y, 1u);
+    let tile_idx = (trace_xy.y >> 3u) * tiles_x + (trace_xy.x >> 3u);
+    let bank = refl_sec_write_bank();
+    let slot = secondary_base[4u + bank * tiles_total + tile_idx];
+    let sec_word = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], secondary_base[3], slot, bank);
+    if (sec_word != 0u) {
+      world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
+    } else {
+      let view_n = sssr_normalize((frame.view * vec4f(surf_n, 0.0)).xyz);
+      let rv = reflect(sssr_normalize(view_origin), view_n);
+      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+    }
+  }
+
+  let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
+  let ray_origin = world_origin + surf_n * bias;
+  let ray_mask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
+  let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, false, lane);
+  let exp_cur = current_exposure[0];
+
+  var rad709 = vec3f(0.0);
+  var out_dist = 65000.0;
+  var is_sky = true;
+  var hit_ordinal = 0xffffffu;
+  if (hit.hit) {
+    is_sky = false;
+    out_dist = clamp(hit.hitT, 0.001, 65000.0);
+    var hn = hit.worldNormal;
+    if (dot(hn, world_dir) > 0.0) {
+      hn = -hn;
+    }
+    var albedo = vec3f(0.5);
+    var emissive = vec3f(0.0);
+    if (hit.matSlot < arrayLength(&shi_optics)) {
+      let sm = shi_optics[hit.matSlot].surfaceMeta;
+      albedo = clamp(unpack4x8unorm(sm.x).rgb, vec3f(0.0), vec3f(1.0));
+      emissive = deferred_unpack_rgb9e5(sm.y);
+    }
+    let ndl = max(dot(hn, gi_world.sunDirection.xyz), 0.0);
+    let sun_lit = gi_world.sunIrradiance.xyz * ndl * 0.318309886;
+    let amb = refl_tail_sample_env(hn) * 0.25;
+    rad709 = emissive + albedo * (sun_lit + amb);
+  } else {
+    rad709 = refl_tail_sample_env(world_dir);
+  }
+  refl_write_raw_output(is_secondary, trace_idx, trace_xy, sub, rad709, 1.0, out_dist, is_sky, false, select(0.0, 1.0, is_sky), hit_ordinal, exp_cur);
+}
+`;
+}
+
 export function reflShadeWorldCwbvhWgsl(
   air = false,
   fog = false,

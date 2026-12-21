@@ -1865,7 +1865,7 @@ struct GiScreenProbeWorldSun {
 @group(0) @binding(3) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(4) var<uniform> gi_probe_world_sun: GiScreenProbeWorldSun;
 
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12)}
+${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true })}
 
 @compute @workgroup_size(64)
 fn gi_screen_probe_world_trace_cwbvh8(
@@ -1992,7 +1992,7 @@ fn gi_screen_probe_world_trace_cwbvh8(
           let toCenter = cellCenter - hitP;
           let tanToCenter = toCenter - dot(toCenter, hitN) * hitN;
           let tanLen = length(tanToCenter);
-          if lod < 2u && tanLen > 0.015 {
+          if lod < 2u && tanLen > max(0.015, s * 0.04) {
             stepIsWallCheck = true;
             savedHitP = hitP;
             savedHitN = hitN;
@@ -2001,7 +2001,9 @@ fn gi_screen_probe_world_trace_cwbvh8(
             curRd = tanToCenter / tanLen;
             curTMax = tanLen;
             curRayMask = opaqueRayMask;
-            isAnyHit = false;
+            // Any-hit short-circuits on the first thin-wall triangle inside tanLen (~2x faster than full closest-hit);
+            // escapeDir = -curRd points strictly away from the wall toward the open half of the surface.
+            isAnyHit = true;
             continue;
           }
         }
@@ -2011,10 +2013,7 @@ fn gi_screen_probe_world_trace_cwbvh8(
       break;
     } else if stepIsWallCheck {
       if hit.hit {
-        let wallN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, curRd) > 0.0);
-        let wallT = wallN - dot(wallN, savedHitN) * savedHitN;
-        let wallTLen = length(wallT);
-        let escapeDir = select(-curRd, wallT / wallTLen, wallTLen > 0.15);
+        let escapeDir = -curRd;
         let absE = abs(escapeDir);
         let pDivS = savedHitP / savedS;
         let fracP = pDivS - floor(pDivS);

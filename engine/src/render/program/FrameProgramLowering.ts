@@ -1138,11 +1138,13 @@ function compileSceneGraph(
   };
 
   // Card H2 Pillar 4 / M2: Shared 64x36x32 Froxel / Forward-Transparency Shadow Volume (1.125 MiB).
-  // Decoupled from fog switch: active whenever shadowed Froxel Fog OR forward transparency/glass needs it;
-  // strictly 0 Pass / 0 B when both are off.
+  // Decoupled from fog switch: active whenever shadowed Froxel Fog OR forward OIT/SeparateTranslucency needs it;
+  // SolidGlassRefraction traces exact CWBVH-8 sun shadows + screen-sky visibility directly, so glass-only scenes
+  // pay strictly 0 Pass / 0 B for SharedShadowVolume!
+  const hasForwardTransp = request.hasOit || request.hasSeparateTranslucency;
   const wantSharedShadowVolume =
     request.physicalEnvironment &&
-    ((request.fog && fogParamsResource !== undefined) || request.hasTransparency);
+    ((request.fog && fogParamsResource !== undefined) || hasForwardTransp);
   let sharedShadowVolumeToken: ResourceId | undefined;
   if (wantSharedShadowVolume) {
     const shvNode = graph.add(
@@ -1159,7 +1161,7 @@ function compileSceneGraph(
         const shadowQuery = resolveShadowQuery(f);
         const transpActive =
           !captureAmortizationOff("revert.m2-shv-decouple-fog") &&
-          request.hasTransparency &&
+          hasForwardTransp &&
           pe.solarEnabled &&
           pe.sunDirectionWorld[1]! > -0.15 &&
           (vsmAtlasDepth !== null || shadowQuery !== null);
@@ -1778,7 +1780,8 @@ function compileSceneGraph(
                   occlusionPacked: resources.get(precipitationOcclusionPacked) as GPUBuffer,
                   stateKey: frame.precipitationOcclusion.surfaceStateKey
                 }
-              : null
+              : null,
+          needWorldSdf: Boolean(request.fog && request.physicalEnvironment && frame.fog?.enabled)
         });
       })
     );
@@ -2284,7 +2287,8 @@ function compileSceneGraph(
           unjitteredViewProjMatrix: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
           maxVisibleReceiverDistM: frame.maxVisibleReceiverDistM,
           hasGroundCover: groundCoverDepth !== undefined,
-          hasMovingInstances: frame.hasMovingInstances === true
+          hasMovingInstances: frame.hasMovingInstances === true,
+          movingCasterBounds: frame.movingCasterBounds ?? null
         });
       })
     );
@@ -3418,6 +3422,7 @@ function compileSceneGraph(
             punctualLights: f.refractivePunctualLights,
             maxActiveTilesHint: f.maxVisibleRefractiveTilesHint,
             nestedColsMask: f.multiSlabRefractiveColsMask,
+            hasMultipleRefractives: f.hasMultipleRefractives,
             revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
             prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,

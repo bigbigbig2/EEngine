@@ -235,6 +235,16 @@ export interface InstancePatchResult {
   readonly sourceBytes: number;
   readonly uploadedBytes: number;
   readonly density: number;
+  /** World-space union AABB (old + new) of patched transform/visibility instances for localized shadow invalidation. */
+  readonly movingWorldBounds?: {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+    readonly boxes?: readonly {
+      readonly slot: number;
+      readonly min: readonly [number, number, number];
+      readonly max: readonly [number, number, number];
+    }[];
+  } | null;
 }
 
 export interface GpuSceneEvidence {
@@ -1647,6 +1657,92 @@ export class GpuScene {
         transformOrders.length * 16 * 4 +
         materialOrders.length * ((materialFlags === undefined ? 4 : 8) + (materialWindParams === undefined ? 0 : 4)) +
         visibilityOrders.length * 4;
+      const upload = { calls: uploadCalls, sourceBytes, uploadedBytes };
+      const pendingRev = this.contentRevision + 1;
+      const logEntries: GpuSceneChangeEntry[] = [];
+      const prevOffsetByLocal = new Map<number, number>();
+      for (let i = 0; i < dirtyIndices.length; i++) {
+        prevOffsetByLocal.set(dirtyIndices[i]!, i * GPU_INSTANCE_RECORD_STRIDE);
+      }
+      let movMinX = Infinity;
+      let movMinY = Infinity;
+      let movMinZ = Infinity;
+      let movMaxX = -Infinity;
+      let movMaxY = -Infinity;
+      let movMaxZ = -Infinity;
+      const movBoxes: {
+        readonly slot: number;
+        readonly min: readonly [number, number, number];
+        readonly max: readonly [number, number, number];
+      }[] = [];
+      let movBoxesOverflow = false;
+      const expandMoving = (aabb: readonly [number, number, number, number, number, number] | null) => {
+        if (aabb === null) return;
+        const [x0, y0, z0, x1, y1, z1] = aabb;
+        if (!Number.isFinite(x0) || !Number.isFinite(x1)) return;
+        if (x0 < movMinX) movMinX = x0;
+        if (y0 < movMinY) movMinY = y0;
+        if (z0 < movMinZ) movMinZ = z0;
+        if (x1 > movMaxX) movMaxX = x1;
+        if (y1 > movMaxY) movMaxY = y1;
+        if (z1 > movMaxZ) movMaxZ = z1;
+      };
+      const emitKind = (indices: Uint32Array | undefined, orders: ArrayLike<number>, kind: GpuSceneChangeKind) => {
+        if (indices === undefined || orders.length === 0) return;
+        const trackBounds = kind === "transform" || kind === "visibility";
+        for (let k = 0; k < orders.length; k++) {
+          const order = orders[k]!;
+          const localIndex = indices[order]!;
+          const physicalSlot = entry.physicalSlots[localIndex]!;
+          const prevOff = prevOffsetByLocal.get(localIndex);
+          const oldWorldAabb = prevOff !== undefined ? recordWorldAabb(previousRecords, prevOff) : null;
+          const newWorldAabb = recordWorldAabb(entry.bytes, localIndex * GPU_INSTANCE_RECORD_STRIDE);
+          if (trackBounds) {
+            expandMoving(oldWorldAabb);
+            expandMoving(newWorldAabb);
+            if (!movBoxesOverflow) {
+              let bx0 = Infinity, by0 = Infinity, bz0 = Infinity;
+              let bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
+              if (oldWorldAabb !== null && Number.isFinite(oldWorldAabb[0]) && Number.isFinite(oldWorldAabb[3])) {
+                bx0 = oldWorldAabb[0]; by0 = oldWorldAabb[1]; bz0 = oldWorldAabb[2];
+                bx1 = oldWorldAabb[3]; by1 = oldWorldAabb[4]; bz1 = oldWorldAabb[5];
+              }
+              if (newWorldAabb !== null && Number.isFinite(newWorldAabb[0]) && Number.isFinite(newWorldAabb[3])) {
+                if (newWorldAabb[0] < bx0) bx0 = newWorldAabb[0];
+                if (newWorldAabb[1] < by0) by0 = newWorldAabb[1];
+                if (newWorldAabb[2] < bz0) bz0 = newWorldAabb[2];
+                if (newWorldAabb[3] > bx1) bx1 = newWorldAabb[3];
+                if (newWorldAabb[4] > by1) by1 = newWorldAabb[4];
+                if (newWorldAabb[5] > bz1) bz1 = newWorldAabb[5];
+              }
+              if (bx0 <= bx1) {
+                if (movBoxes.length < 8) {
+                  movBoxes.push(Object.freeze({
+                    slot: physicalSlot,
+                    min: Object.freeze([bx0, by0, bz0] as const),
+                    max: Object.freeze([bx1, by1, bz1] as const)
+                  }));
+                } else {
+                  movBoxesOverflow = true;
+                }
+              }
+            }
+          }
+          logEntries.push({ revision: pendingRev, physicalSlot, kind, oldWorldAabb, newWorldAabb });
+        }
+      };
+      emitKind(batch.staticInstances?.indices, staticOrders, "transform");
+      emitKind(batch.transforms?.indices, transformOrders, "transform");
+      emitKind(batch.materials?.indices, materialOrders, "material");
+      emitKind(batch.visibility?.indices, visibilityOrders, "visibility");
+      const movingWorldBounds =
+        movMinX <= movMaxX
+          ? Object.freeze({
+              min: Object.freeze([movMinX, movMinY, movMinZ] as const),
+              max: Object.freeze([movMaxX, movMaxY, movMaxZ] as const),
+              ...(!movBoxesOverflow && movBoxes.length > 0 ? { boxes: Object.freeze(movBoxes) } : {})
+            })
+          : null;
       const result = Object.freeze({
         staticCount: staticOrders.length,
         transformCount: transformOrders.length,
@@ -1656,31 +1752,9 @@ export class GpuScene {
         dirtySpanCount: uploadCalls,
         sourceBytes,
         uploadedBytes,
-        density
+        density,
+        movingWorldBounds
       });
-      const upload = { calls: uploadCalls, sourceBytes, uploadedBytes };
-      const pendingRev = this.contentRevision + 1;
-      const logEntries: GpuSceneChangeEntry[] = [];
-      const prevOffsetByLocal = new Map<number, number>();
-      for (let i = 0; i < dirtyIndices.length; i++) {
-        prevOffsetByLocal.set(dirtyIndices[i]!, i * GPU_INSTANCE_RECORD_STRIDE);
-      }
-      const emitKind = (indices: Uint32Array | undefined, orders: ArrayLike<number>, kind: GpuSceneChangeKind) => {
-        if (indices === undefined || orders.length === 0) return;
-        for (let k = 0; k < orders.length; k++) {
-          const order = orders[k]!;
-          const localIndex = indices[order]!;
-          const physicalSlot = entry.physicalSlots[localIndex]!;
-          const prevOff = prevOffsetByLocal.get(localIndex);
-          const oldWorldAabb = prevOff !== undefined ? recordWorldAabb(previousRecords, prevOff) : null;
-          const newWorldAabb = recordWorldAabb(entry.bytes, localIndex * GPU_INSTANCE_RECORD_STRIDE);
-          logEntries.push({ revision: pendingRev, physicalSlot, kind, oldWorldAabb, newWorldAabb });
-        }
-      };
-      emitKind(batch.staticInstances?.indices, staticOrders, "transform");
-      emitKind(batch.transforms?.indices, transformOrders, "transform");
-      emitKind(batch.materials?.indices, materialOrders, "material");
-      emitKind(batch.visibility?.indices, visibilityOrders, "visibility");
       this.pendingChangeEntries = logEntries;
       command.observeSubmission({
         submitted: (fence) => {

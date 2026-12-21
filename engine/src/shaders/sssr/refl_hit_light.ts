@@ -9,10 +9,13 @@ import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import {
   REFL_HIT_LIGHT_MAX_HITS,
   REFL_HYB_TEX_AUX_OFFSET,
+  REFL_L23_TEX_B1_SLOT,
   REFL_L23_TEX_B32_SLOT,
   REFL_L23_TEX_B64_SLOT,
+  REFL_L23_TEX_CNT_SLOT,
   REFL_L23_TEX_STATE_SLOT,
   REFL_SECONDARY_POOL_WGSL,
+  REFL_TEX_MAX_BATCHES,
   SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../render/reflections/SssrAbi.js";
 import { cloudBindingsWgsl } from "../clouds.js";
@@ -210,7 +213,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ${
     hybrid
       ? `let batch_idx = chunk.info.x;
-  let batch_cnt = l23_args[${REFL_L23_TEX_B32_SLOT}u + batch_idx].w;
+  let batch_cnt = l23_args[${REFL_L23_TEX_CNT_SLOT}u + batch_idx].x;
   if (out_i >= batch_cnt) {
     gi_hits[out_i].identity.x = 0u;
     return;
@@ -424,7 +427,7 @@ struct ReflChunkUniform {
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let j = id.x;
   let batch_idx = chunk.info.x;
-  let batch_cnt = l23_args[${REFL_L23_TEX_B64_SLOT}u + batch_idx].w;
+  let batch_cnt = l23_args[${REFL_L23_TEX_CNT_SLOT}u + batch_idx].x;
   if (j >= batch_cnt || j >= arrayLength(&gi_materials) || j >= arrayLength(&gi_hits)) {
     return;
   }
@@ -1402,12 +1405,16 @@ fn main(
   }
 
   // Cull negligible GGX-tail shadow rays (< 5e-4 linear, < 0.05% of unit radiance -> invisible even at 10x exposure)
-  // so chrome mirrors and out-of-range lights never launch wasted CWBVH-8 shadow traversals!
-  let sunRad9e5 = select(0u, deferred_pack_rgb9e5(sunLo), max(sunLo.x, max(sunLo.y, sunLo.z)) > 5.0e-4);
+  // AND skip invisible daylight local-light secondary shadow rays whose unshadowed radiance is < 1.5% of the hit's own
+  // sunlit direct radiance (in dark interiors where sunPeak == 0, localShadowThresh stays strictly at 5e-4!).
+  let sunPeak = max(sunLo.x, max(sunLo.y, sunLo.z));
+  let localPeak = max(localLo.x, max(localLo.y, localLo.z));
+  let sunRad9e5 = select(0u, deferred_pack_rgb9e5(sunLo), sunPeak > 5.0e-4);
+  let localShadowThresh = max(5.0e-4, sunPeak * 0.015);
   let localRad9e5 = select(
     0u,
     deferred_pack_rgb9e5(localLo),
-    localTMax > 0.0 && max(localLo.x, max(localLo.y, localLo.z)) > 5.0e-4
+    localTMax > 0.0 && localPeak > localShadowThresh
   );
 
   // Flag sharp mirrors (r_hit < 0.22) AND sharp-mirror-on-glossy-metal hits (primary_r < 0.08 && r_hit <= 0.45)
@@ -1506,6 +1513,14 @@ fn main(
   workgroupBarrier();
 
   let local_i = (group.y * groups.x + group.x) * 64u + lane;
+  // Reset l23_args tex-batch indirect slots (B32/B64/B1) after this non-empty chunk's tex batches finished:
+  // DirectShadow dispatches via set.args (NOT l23_args) and binds l23_args read_write, so this is 100% WebGPU valid
+  // and ensures subsequent empty overflow chunks launch 0 WGs across prepTexBatches + Resolve + GiSceneMaterials + Scatter!
+  if (local_i == 0u) {
+    for (var k = ${REFL_L23_TEX_B32_SLOT * 4}u; k < ${(REFL_L23_TEX_B1_SLOT + REFL_TEX_MAX_BATCHES) * 4}u; k++) {
+      atomicStore(&mirror_args[k], 0u);
+    }
+  }
   let c_idx = chunk.info.x;
   let chunk_cnt = work_args.chunk64[c_idx].w;
   let is_fast = chunk.info.w != 0u;
@@ -1567,7 +1582,10 @@ fn main(
           continue;
         }
         let rayDir = select(refl_shadow_oct_decode(unpack2x16snorm(w1.x)), gi_world.sunDirection.xyz, passIdx == 0u);
-        let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, mask, lane).rgb;
+        // Strip TRANSPARENT_TINT on secondary local-light shadow rays so opaque+alphaOMM subtrees prune glass BLASes
+        // while keeping full colored-glass sun shadow tint on passIdx == 0u!
+        let passMask = select(mask & ~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u, mask, passIdx == 0u);
+        let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, passMask, lane).rgb;
         totalDirect += deferred_unpack_rgb9e5(rad9e5) * vis;
       }
 

@@ -82,6 +82,9 @@ export interface GiDynamicStepResult {
   readonly requiresFullClear: boolean;
   /** True when at least one non-structural patch occurred (needs in-place transform/top-level refresh). */
   readonly needsInPlaceRefresh: boolean;
+  /** True when a patch alters room-scale light transport (translating/aperture-changing bodies, visibility/material
+   *  changes, or newly moving bodies with dirtyBoxes); false for localized in-place rotation around a fixed center. */
+  readonly hasMacroOccluderMotion: boolean;
   /** Bounded dirty world AABBs (<= GI_DIRTY_BOX_LIMIT) for surface-cache local invalidation. */
   readonly dirtyBoxes: readonly GiDirtyBox[];
   /** Card F5: static World SDF dirty AABBs (excludes Plane-2-admitted newBox air so moving bodies
@@ -758,6 +761,7 @@ export class GiDynamicClassifier {
       return {
         requiresFullClear: true,
         needsInPlaceRefresh: false,
+        hasMacroOccluderMotion: false,
         dirtyBoxes: [],
         sdfDirtyBoxes: [],
         mergedCount: 0,
@@ -770,6 +774,7 @@ export class GiDynamicClassifier {
 
     let requiresFullClear = false;
     let needsInPlaceRefresh = false;
+    let hasMacroOccluderMotion = false;
     let maskDirty = false;
     let recentMaskDirty = false;
     const rawBoxes: GiDirtyBox[] = [];
@@ -811,6 +816,7 @@ export class GiDynamicClassifier {
       return {
         requiresFullClear: true,
         needsInPlaceRefresh: false,
+        hasMacroOccluderMotion: false,
         dirtyBoxes: [],
         sdfDirtyBoxes: [],
         mergedCount: 0,
@@ -878,17 +884,42 @@ export class GiDynamicClassifier {
           }
         }
         // Already-dynamic instance moving again: emit NO dirty box (zero cache churn!).
-      }
-
-      if (agg.visibility && !tracker.dynamic) {
-        pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
-        if (!tracker.recent) {
-          pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+        // Check physical macro-occluder criterion: translating bodies (centroid shift >= 4 cm), pivoting
+        // walls/shutters (AABB extent delta >= 8 cm), or newly moving instances affect room-scale indirect light;
+        // symmetric in-place rotation (spinners/rings/fans) keeps 0-frame Plane-2 shading without disabling GI steady state.
+        if (!wasDynamic || agg.oldBox === null || agg.newBox === null) {
+          hasMacroOccluderMotion = true;
+        } else {
+          const ob = agg.oldBox;
+          const nb = agg.newBox;
+          const dcx = 0.5 * ((nb[0] + nb[3]) - (ob[0] + ob[3]));
+          const dcy = 0.5 * ((nb[1] + nb[4]) - (ob[1] + ob[4]));
+          const dcz = 0.5 * ((nb[2] + nb[5]) - (ob[2] + ob[5]));
+          const centroidShiftSq = dcx * dcx + dcy * dcy + dcz * dcz;
+          const dex = Math.abs((nb[3] - nb[0]) - (ob[3] - ob[0]));
+          const dey = Math.abs((nb[4] - nb[1]) - (ob[4] - ob[1]));
+          const dez = Math.abs((nb[5] - nb[2]) - (ob[5] - ob[2]));
+          if (centroidShiftSq >= 0.04 * 0.04 || Math.max(dex, dey, dez) >= 0.08) {
+            hasMacroOccluderMotion = true;
+          }
         }
       }
 
-      if (agg.material && !tracker.dynamic) {
-        pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_MATERIAL, this.influenceRadius);
+      if (agg.visibility) {
+        hasMacroOccluderMotion = true;
+        if (!tracker.dynamic) {
+          pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+          if (!tracker.recent) {
+            pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
+          }
+        }
+      }
+
+      if (agg.material) {
+        hasMacroOccluderMotion = true;
+        if (!tracker.dynamic) {
+          pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_MATERIAL, this.influenceRadius);
+        }
       }
     }
 
@@ -944,6 +975,7 @@ export class GiDynamicClassifier {
     return {
       requiresFullClear: false,
       needsInPlaceRefresh,
+      hasMacroOccluderMotion: hasMacroOccluderMotion || boxes.length > 0,
       dirtyBoxes: boxes,
       sdfDirtyBoxes: sdfCompacted.boxes,
       mergedCount: merges,

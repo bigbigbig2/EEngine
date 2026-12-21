@@ -51,30 +51,30 @@ export const REFL_FAST_MAX_CHUNKS = 29;
 export const REFL_HITLIGHT_CHUNK_SIZE = 8192;
 export const REFL_HITLIGHT_MAX_CHUNKS = 72;
 /** Hybrid 20,480-ray macro-chunk textured micro-batching (4 x 5,120 = 20,480, 100% 256-B aligned -> <= 31.99 MiB @ 1080p!).
- *  `hitWorkBuf` (`read-only` to GiSceneMaterials) holds `GiSceneHit[5120]`, `texList[20480]`, `texCount`, and `texAux[20480]`;
- *  `hlScratch` (`read_write` output to GiSceneMaterials — separate GPUBuffer -> zero WebGPU usage conflict!) holds
- *  `refl_cwbvh_geo[20480]` (`0..327,680`) and `GiSceneMaterial[5120]` (`327,680..573,440 <= 576 KiB`!). */
+ *  Strictly honors the <= 32.00 MiB 1080p ceiling and <= 24 MiB 4 GB budget. */
 export const REFL_TEX_MICRO_BATCH = 5120;
 export const REFL_TEX_MAX_BATCHES = 4;
 export const REFL_HYB_HIT_OFFSET = 0;
-export const REFL_HYB_HIT_BYTES = REFL_TEX_MICRO_BATCH * 192; // 983,040 B (256-B aligned)
-export const REFL_HYB_TEX_LIST_OFFSET = REFL_HYB_HIT_OFFSET + REFL_HYB_HIT_BYTES; // 983,040 B (256-B aligned)
+export const REFL_HYB_HIT_BYTES = REFL_TEX_MICRO_BATCH * 192; // 1,966,080 B (256-B aligned)
+export const REFL_HYB_TEX_LIST_OFFSET = REFL_HYB_HIT_OFFSET + REFL_HYB_HIT_BYTES; // 1,966,080 B (256-B aligned)
 export const REFL_HYB_TEX_LIST_BYTES = REFL_FAST_CHUNK_SIZE * 4; // 81,920 B (256-B aligned)
-export const REFL_HYB_TEX_COUNT_OFFSET = REFL_HYB_TEX_LIST_OFFSET + REFL_HYB_TEX_LIST_BYTES; // 1,064,960 B (256-B aligned)
-export const REFL_HYB_TEX_AUX_OFFSET = REFL_HYB_TEX_COUNT_OFFSET + 256; // 1,065,216 B (>= 20480*48=983,040, 256-B aligned!)
-export const REFL_HYB_TEX_AUX_BYTES = REFL_FAST_CHUNK_SIZE * 8; // 163,840 B -> ends at 1,229,056 B <= 2,335,744 B @ 1080p!
+export const REFL_HYB_TEX_COUNT_OFFSET = REFL_HYB_TEX_LIST_OFFSET + REFL_HYB_TEX_LIST_BYTES; // 2,048,000 B (256-B aligned)
+export const REFL_HYB_TEX_AUX_OFFSET = REFL_HYB_TEX_COUNT_OFFSET + 256; // 2,048,256 B (256-B aligned)
+export const REFL_HYB_TEX_AUX_BYTES = REFL_FAST_CHUNK_SIZE * 8; // 163,840 B -> ends at 2,212,096 B <= 2,335,744 B @ 1080p!
 export const REFL_HYB_MAT_SCRATCH_OFFSET = REFL_FAST_CHUNK_SIZE * 16; // 327,680 B inside hlScratch (256-B aligned!)
-export const REFL_HYB_MAT_BYTES = REFL_TEX_MICRO_BATCH * 48; // 245,760 B -> hlScratch total = 573,440 B <= 576 KiB!
+export const REFL_HYB_MAT_BYTES = REFL_TEX_MICRO_BATCH * 48; // 491,520 B -> hlScratch total = 819,200 B!
 /** Disjoint slot indices inside `l23Args` (`72 x 16 B = 1,152 B`):
  *  [0..28]  mirrorBounce indirect args (29 macro-chunks),
  *  [29]     texState (x = current macro-chunk miss_base = c * 20480),
- *  [30..33] texBatch32[0..3] (ResolveAttrs + GiSceneMaterials single-route direct, w = batchCnt),
- *  [34..37] texBatch64[0..3] (ScatterTexMat, w = batchCnt),
- *  [38..41] texBatch1[0..3]  (1-WG non-empty gate for multi-route GiSceneMaterials fallback). */
+ *  [30..31] texBatch32[0..1] (ResolveAttrs + GiSceneMaterials single-route direct; auto-zeroed by ScatterTexMat),
+ *  [34..35] texBatch64[0..1] (ScatterTexMat; auto-zeroed by ScatterTexMat so empty chunks need 0 prepTexBatches!),
+ *  [38..39] texBatch1[0..1]  (1-WG non-empty gate for multi-route GiSceneMaterials fallback; auto-zeroed),
+ *  [42..43] texBatchCnt[0..1] (read-only batch ray count for ResolveAttrs & ScatterTexMat; race-free). */
 export const REFL_L23_TEX_STATE_SLOT = 29;
 export const REFL_L23_TEX_B32_SLOT = 30;
 export const REFL_L23_TEX_B64_SLOT = 34;
 export const REFL_L23_TEX_B1_SLOT = 38;
+export const REFL_L23_TEX_CNT_SLOT = 42;
 /** Indirect dispatch offsets inside `ReflIndirectWork`:
  *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args,
  *  96: hitlight_args, 112: compact_args, 128: sec_denoise_args,
@@ -515,7 +515,9 @@ export function planSssrCapacity(
   const rayAndMissBytes = Math.max(4, rayQueueCapacity * 4);
   const fastChunkCap = Math.min(rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
   const texChunkCap = Math.min(rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
-  const hitWorkBytes = Math.max(rayAndMissBytes, fastChunkCap * 56, texChunkCap * 196);
+  const hlHybWorkBytes =
+    fastChunkCap >= REFL_FAST_CHUNK_SIZE ? REFL_HYB_TEX_AUX_OFFSET + REFL_HYB_TEX_AUX_BYTES : 0;
+  const hitWorkBytes = Math.max(rayAndMissBytes, fastChunkCap * 56, texChunkCap * 196, hlHybWorkBytes);
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
   const hlTexGeoBytes = Math.ceil(Math.max(16, texChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
   const hlTexMatBytes = Math.max(48, texChunkCap * 48);

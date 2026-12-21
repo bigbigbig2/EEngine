@@ -326,8 +326,16 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
   // 1. CWBVH-8 closest-hit stack depth increased to 12 (3.50 KiB LDS < 4 KiB) + chunked exact geo hit export.
   assert.ok(traceCwbvh.includes("array<u32, 768>"), "TraceCwbvh8 must use 12-deep WG=64 LDS stack (64*12 = 768 u32 = 3.0 KiB + 0.5 KiB ctx)");
   assert.ok(traceCwbvh.includes("refl_cwbvh_geo[local_i] = vec4u("), "TraceCwbvh8 must export compact 16 B exact geometry hit per L2 chunk");
-  assert.ok(traceCwbvh.includes("result.dirBase = bestDirBase;") || traceCwbvh.includes("result.dirBase = leaf.directoryBase;"));
-  assert.ok(traceCwbvh.includes("result.localPrim = (bestLeafRowPrim & 127u);") || traceCwbvh.includes("result.localPrim = triOrigWord & 127u;"));
+  assert.ok(
+    traceCwbvh.includes("result.dirBase = bestDirBase;") ||
+      traceCwbvh.includes("result.dirBase = leaf.directoryBase;") ||
+      traceCwbvh.includes("result.dirBase = bestLeaf.directoryBase;")
+  );
+  assert.ok(
+    traceCwbvh.includes("result.localPrim = (bestLeafRowPrim & 127u);") ||
+      traceCwbvh.includes("result.localPrim = triOrigWord & 127u;") ||
+      traceCwbvh.includes("result.localPrim = bestTriOrigWord & 127u;")
+  );
 
   // 2. Multi-chunk fused Exact Hit Lighting pipeline kernels & ShadeWorld exact fast path.
   assert.ok(resolveAttrs.includes("frame_vertex_uv_v5("), "ResolveAttrs must decode exact V5 UVs");

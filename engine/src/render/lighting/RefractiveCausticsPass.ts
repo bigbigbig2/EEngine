@@ -588,7 +588,7 @@ export class RefractiveCausticsPass {
           if (
             distCenter - halfDiag > light.range ||
             distCenter <= halfDiag + 0.04 ||
-            peakI / Math.max(distCenter * distCenter, 0.04) < 0.12
+            peakI / Math.max(distCenter * distCenter, 0.04) < 0.35
           ) {
             continue;
           }
@@ -695,11 +695,12 @@ export class RefractiveCausticsPass {
     }
 
     // Size per-emitter photon grid after final emitter count is known so multi-caster + punctual scenes
-    // stay within a tight <= 0.40 ms photon budget on GTX 1650 Ti while 1-2 casters keep sharp focus.
+    // keep constant total photon work (~32k-65k photons, 100% energy-conserving via cellMeasure scaling)
+    // and stay within a tight <= 0.45 ms photon budget while 1-2 casters keep sharp 128x128 focus.
     const finalGridDim = Math.max(
       48,
       (input.gridDim ??
-        (emitters.length <= 2 ? 128 : emitters.length <= 5 ? 112 : 96)) >>>
+        (emitters.length <= 2 ? 128 : emitters.length <= 4 ? 96 : emitters.length <= 8 ? 80 : 64)) >>>
         0
     );
     if (finalGridDim !== gridDim) {

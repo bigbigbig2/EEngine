@@ -50,7 +50,10 @@ import { DEFERRED_SETTINGS_AND_VIEW_WGSL } from "../opaque_deferred_lighting.js"
 import { vsmCullAuxReadWgsl } from "../vsm/vsm_cull_aux.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 
-export const SUN_SHADOW_V2_PARAMS_BYTES = 112;
+export const SUN_SHADOW_V2_MAX_TRANS_BOXES = 12;
+export const SUN_SHADOW_V2_MAX_MOVING_BOXES = 8;
+export const SUN_SHADOW_V2_PARAMS_BYTES =
+  144 + SUN_SHADOW_V2_MAX_TRANS_BOXES * 32 + SUN_SHADOW_V2_MAX_MOVING_BOXES * 32;
 // 1.5 cm CWBVH-8 ray start (decoupled from Stage 1A 0-25 cm contact pre-march):
 // closes the [1.5 cm, 25 cm] corner light-leak gap without collapsing grass/slender-leg contact shadows.
 export const SUN_SHADOW_V2_DEFAULT_CWBVH_START_M = 0.015;
@@ -76,7 +79,8 @@ export const SUN_SHADOW_V2_FLAGS = Object.freeze({
   hasMovingInstances: 1 << 12,
   staticCamera: 1 << 13,
   historyPing: 1 << 14,
-  revertM2fEdge: 1 << 15
+  revertM2fEdge: 1 << 15,
+  hasMovingBounds: 1 << 16
 } as const);
 
 export interface SunShadowV2ParamsInput {
@@ -126,6 +130,19 @@ export interface SunShadowV2ParamsInput {
   /** World-space union AABB of transparent shadow casters (padded for solar angular radius); null = unbounded fallback. */
   readonly transparentAabbMin?: readonly [number, number, number] | null;
   readonly transparentAabbMax?: readonly [number, number, number] | null;
+  /** Optional tight per-object transparent caster AABBs (padded, <= 12); eliminates empty-room union false positives. */
+  readonly transparentBoxes?: readonly {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  }[];
+  /** World-space trailing union AABB of moving casters (padded for solar angular radius); null = unbounded moving fallback. */
+  readonly movingAabbMin?: readonly [number, number, number] | null;
+  readonly movingAabbMax?: readonly [number, number, number] | null;
+  /** Optional tight per-object moving caster AABBs (padded, <= 8); eliminates empty-air union false positives. */
+  readonly movingBoxes?: readonly {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  }[];
 }
 
 export function packSunShadowV2Params(
@@ -203,6 +220,12 @@ export function packSunShadowV2Params(
   if (input.revertM2fEdge) {
     flags |= SUN_SHADOW_V2_FLAGS.revertM2fEdge;
   }
+  const mMin = input.movingAabbMin;
+  const mMax = input.movingAabbMax;
+  const hasMovingBounds = Boolean(input.hasMovingInstances && mMin != null && mMax != null);
+  if (hasMovingBounds) {
+    flags |= SUN_SHADOW_V2_FLAGS.hasMovingBounds;
+  }
 
   u32[12] = input.frameIndex >>> 0;
   u32[13] = flags >>> 0;
@@ -214,6 +237,11 @@ export function packSunShadowV2Params(
   f32[19] = Math.max(1.0, Math.min(SUN_SHADOW_V2_MAX_NEFF, input.maxNeff ?? SUN_SHADOW_V2_MAX_NEFF));
   const tMin = input.transparentAabbMin;
   const tMax = input.transparentAabbMax;
+  const tBoxes = input.hasTransparent ? input.transparentBoxes : undefined;
+  const tBoxCount =
+    tBoxes !== undefined && tBoxes.length > 0 && tBoxes.length <= SUN_SHADOW_V2_MAX_TRANS_BOXES
+      ? tBoxes.length
+      : 0;
   if (input.hasTransparent && tMin != null && tMax != null) {
     f32[20] = tMin[0];
     f32[21] = tMin[1];
@@ -222,7 +250,7 @@ export function packSunShadowV2Params(
     f32[24] = tMax[0];
     f32[25] = tMax[1];
     f32[26] = tMax[2];
-    f32[27] = 0.0;
+    u32[27] = tBoxCount >>> 0;
   } else {
     f32[20] = 0.0;
     f32[21] = 0.0;
@@ -231,7 +259,78 @@ export function packSunShadowV2Params(
     f32[24] = 0.0;
     f32[25] = 0.0;
     f32[26] = 0.0;
-    f32[27] = 0.0;
+    u32[27] = 0;
+  }
+  const mBoxes = hasMovingBounds ? input.movingBoxes : undefined;
+  const mBoxCount =
+    mBoxes !== undefined && mBoxes.length > 0 && mBoxes.length <= SUN_SHADOW_V2_MAX_MOVING_BOXES
+      ? mBoxes.length
+      : 0;
+  if (hasMovingBounds) {
+    f32[28] = mMin![0];
+    f32[29] = mMin![1];
+    f32[30] = mMin![2];
+    f32[31] = 1.0;
+    f32[32] = mMax![0];
+    f32[33] = mMax![1];
+    f32[34] = mMax![2];
+    u32[35] = mBoxCount >>> 0;
+  } else {
+    f32[28] = 0.0;
+    f32[29] = 0.0;
+    f32[30] = 0.0;
+    f32[31] = 0.0;
+    f32[32] = 0.0;
+    f32[33] = 0.0;
+    f32[34] = 0.0;
+    u32[35] = 0;
+  }
+  for (let i = 0; i < SUN_SHADOW_V2_MAX_TRANS_BOXES; i++) {
+    const base = 36 + i * 8;
+    if (i < tBoxCount) {
+      const b = tBoxes![i]!;
+      f32[base] = b.min[0];
+      f32[base + 1] = b.min[1];
+      f32[base + 2] = b.min[2];
+      f32[base + 3] = 0.0;
+      f32[base + 4] = b.max[0];
+      f32[base + 5] = b.max[1];
+      f32[base + 6] = b.max[2];
+      f32[base + 7] = 0.0;
+    } else {
+      f32[base] = 0.0;
+      f32[base + 1] = 0.0;
+      f32[base + 2] = 0.0;
+      f32[base + 3] = 0.0;
+      f32[base + 4] = 0.0;
+      f32[base + 5] = 0.0;
+      f32[base + 6] = 0.0;
+      f32[base + 7] = 0.0;
+    }
+  }
+  const movBoxesBase = 36 + SUN_SHADOW_V2_MAX_TRANS_BOXES * 8;
+  for (let i = 0; i < SUN_SHADOW_V2_MAX_MOVING_BOXES; i++) {
+    const base = movBoxesBase + i * 8;
+    if (i < mBoxCount) {
+      const b = mBoxes![i]!;
+      f32[base] = b.min[0];
+      f32[base + 1] = b.min[1];
+      f32[base + 2] = b.min[2];
+      f32[base + 3] = 0.0;
+      f32[base + 4] = b.max[0];
+      f32[base + 5] = b.max[1];
+      f32[base + 6] = b.max[2];
+      f32[base + 7] = 0.0;
+    } else {
+      f32[base] = 0.0;
+      f32[base + 1] = 0.0;
+      f32[base + 2] = 0.0;
+      f32[base + 3] = 0.0;
+      f32[base + 4] = 0.0;
+      f32[base + 5] = 0.0;
+      f32[base + 6] = 0.0;
+      f32[base + 7] = 0.0;
+    }
   }
   return target;
 }
@@ -292,7 +391,11 @@ struct SunShadowV2Params {
   flags_frame: vec4u,           // x = frame_index, y = flags, z = max_active_tiles, w = contact_steps
   jitter_contact_params: vec4f, // xy = jitter_delta_px, z = contact_max_dist_m (0.25), w = max_neff (1..8)
   trans_aabb_min: vec4f,        // xyz = world min of transparent shadow casters (padded), w = 1 if valid else 0
-  trans_aabb_max: vec4f,        // xyz = world max of transparent shadow casters (padded), w = reserved
+  trans_aabb_max: vec4f,        // xyz = world max of transparent shadow casters (padded), w = bitcast<f32>(trans_box_count)
+  moving_aabb_min: vec4f,       // xyz = world min of moving casters (3-frame trailing union, solar-cone padded), w = 1 if bounded
+  moving_aabb_max: vec4f,       // xyz = world max of moving casters, w = bitcast<f32>(moving_box_count)
+  trans_boxes: array<vec4f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES * 2}>,   // [2*i] = min, [2*i+1] = max (solar-cone padded)
+  moving_boxes: array<vec4f, ${SUN_SHADOW_V2_MAX_MOVING_BOXES * 2}>, // [2*i] = min, [2*i+1] = max (solar-cone padded)
 }
 
 const SUN_FLAG_CWBVH: u32 = ${SUN_SHADOW_V2_FLAGS.cwbvhActive}u;
@@ -311,6 +414,7 @@ const SUN_FLAG_HAS_MOVING_INSTANCES: u32 = ${SUN_SHADOW_V2_FLAGS.hasMovingInstan
 const SUN_FLAG_STATIC_CAMERA: u32 = ${SUN_SHADOW_V2_FLAGS.staticCamera}u;
 const SUN_FLAG_HIST_PING: u32 = ${SUN_SHADOW_V2_FLAGS.historyPing}u;
 const SUN_FLAG_REVERT_M2F_EDGE: u32 = ${SUN_SHADOW_V2_FLAGS.revertM2fEdge}u;
+const SUN_FLAG_MOVING_BOUNDED: u32 = ${SUN_SHADOW_V2_FLAGS.hasMovingBounds}u;
 const SUN_NO_HIT_DIST: f32 = 65000.0;
 
 fn sun_saturate(v: f32) -> f32 {
@@ -400,18 +504,27 @@ fn sun_view_z_from_rz(reverse_z: f32, inv_vp: mat4x4f) -> f32 {
   return 1.0 / max(inv_vp[2].w * reverse_z + inv_vp[3].w, 1.0e-7);
 }
 
+fn sun_ray_hits_aabb_inv(origin: vec3f, inv_d: vec3f, bmin: vec3f, bmax: vec3f, t_max: f32) -> bool {
+  let t0 = (bmin - origin) * inv_d;
+  let t1 = (bmax - origin) * inv_d;
+  let tmin = min(t0, t1);
+  let tmax = max(t0, t1);
+  let enter_t = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+  let exit_t = min(min(tmax.x, tmax.y), min(tmax.z, t_max));
+  return enter_t <= exit_t;
+}
+
 fn sun_ray_hits_trans_aabb(
   origin: vec3f,
   dir: vec3f,
-  bmin_valid: vec4f,
-  bmax: vec3f,
+  p: SunShadowV2Params,
   t_max: f32,
   flags: u32
 ) -> bool {
   if ((flags & SUN_FLAG_TRANSPARENT) == 0u) {
     return false;
   }
-  if (bmin_valid.w < 0.5) {
+  if (p.trans_aabb_min.w < 0.5) {
     return true;
   }
   let inv_d = vec3f(
@@ -419,13 +532,52 @@ fn sun_ray_hits_trans_aabb(
     select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
     select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
   );
-  let t0 = (bmin_valid.xyz - origin) * inv_d;
-  let t1 = (bmax - origin) * inv_d;
-  let tmin = min(t0, t1);
-  let tmax = max(t0, t1);
-  let enter_t = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
-  let exit_t = min(min(tmax.x, tmax.y), min(tmax.z, t_max));
-  return enter_t <= exit_t;
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, p.trans_aabb_min.xyz, p.trans_aabb_max.xyz, t_max)) {
+    return false;
+  }
+  let box_cnt = min(bitcast<u32>(p.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u);
+  if (box_cnt == 0u) {
+    return true;
+  }
+  for (var i = 0u; i < box_cnt; i++) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, p.trans_boxes[i * 2u].xyz, p.trans_boxes[i * 2u + 1u].xyz, t_max)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn sun_ray_hits_moving_aabb(
+  origin: vec3f,
+  dir: vec3f,
+  p: SunShadowV2Params,
+  t_max: f32,
+  flags: u32
+) -> bool {
+  if ((flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u) {
+    return false;
+  }
+  if ((flags & SUN_FLAG_MOVING_BOUNDED) == 0u || p.moving_aabb_min.w < 0.5) {
+    return true;
+  }
+  let inv_d = vec3f(
+    select(1.0 / dir.x, 1.0e12, abs(dir.x) < 1.0e-8),
+    select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
+    select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
+  );
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, p.moving_aabb_min.xyz, p.moving_aabb_max.xyz, t_max)) {
+    return false;
+  }
+  let box_cnt = min(bitcast<u32>(p.moving_aabb_max.w), ${SUN_SHADOW_V2_MAX_MOVING_BOXES}u);
+  if (box_cnt == 0u) {
+    return true;
+  }
+  for (var i = 0u; i < box_cnt; i++) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, p.moving_boxes[i * 2u].xyz, p.moving_boxes[i * 2u + 1u].xyz, t_max)) {
+      return true;
+    }
+  }
+  return false;
 }
 `;
 
@@ -520,52 +672,67 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
       ? /* wgsl */ `
   // Post-Stage-1A VSM spatial-empty & unified 8x8 Min/Max PageHZB lit/self-plane/umbra classifier
   // (0 VSM VGPRs live across Stage 1A + single merged neighbor cone loop -> high Turing occupancy!).
-  // Never short-circuit exact current-frame CWBVH-8 using VSM HZB when instances or sun are moving:
+  // Never short-circuit exact current-frame CWBVH-8 using VSM HZB for pixels whose sun ray can hit a
+  // moving caster (or when moving bounds are unavailable / sun itself rotates rapidly):
   // under VSM_DEFERRED_INVALIDATION_BUDGET (48 pages/frame), Sun VSM pages can lag 1 frame behind
-  // fast-moving casters/sun while CWBVH-8 TLAS is rebuilt synchronously every frame.
+  // fast-moving casters while CWBVH-8 TLAS is rebuilt synchronously every frame. Static receivers
+  // outside the conservative solar-cone-padded moving AABB keep full PageHZB culling!
   if (
     receives_shadow &&
     !backface_culled &&
     contact_vis > 0.0 &&
     vsm_constants.depth_range.w != 0.0 &&
-    cam_dist > 1.5 &&
-    (flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u &&
+    cam_dist > 0.35 &&
+    !moving_unbounded &&
+    !moving_hit &&
     sun_params.jitter_contact_params.w >= 7.99
   ) {
     let light_p = (vsm_constants.light_view * vec4f(position, 1.0)).xyz;
     let pages = vsm_constants.dimensions.x;
     let levels = vsm_constants.control.x;
-    let clip_level = vsm_select_clip(
+    // Match vsm_sampling.ts & vsm_receiver_demand.ts exact selector.w + 1-level fine fallback
+    // so pixels near clip boundaries or under fine eviction still hit resident PageHZB pages!
+    let base_clip = vsm_select_clip(
       cam_dist,
       vsm_constants.clip_origin_extent[0].z,
-      max(vsm_constants.selector.w, 1.0),
+      vsm_constants.selector.w,
       levels,
       pages
     );
-    if (clip_level < levels) {
-      let clip = vsm_constants.clip_origin_extent[clip_level];
-      let page_w = clip.z / f32(pages);
-      let wp = vec2i(floor(light_p.xy / page_w));
-      if (vsm_world_in_window(wp, clip, 0u, pages)) {
-        let desc = final_pixel_vsm_descriptor(vsm_sampling_index(clip_level, 0u, wp, pages));
-        let page_empty =
-          (desc.reserved & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) ==
+    var clip_level = base_clip;
+    var clip = vec4f(0.0);
+    var page_w = 1.0;
+    var wp = vec2i(0);
+    var desc = VsmSamplingDescriptor(0u, 0u, VSM_QUERY_MISSING, 0u);
+    var page_empty = false;
+    var has_hzb_page = false;
+    let max_try_level = min(base_clip + 2u, levels);
+    for (var try_lvl = base_clip; try_lvl < max_try_level; try_lvl++) {
+      let c_try = vsm_constants.clip_origin_extent[try_lvl];
+      let pw_try = c_try.z / f32(pages);
+      let wp_try = vec2i(floor(light_p.xy / pw_try));
+      if (vsm_world_in_window(wp_try, c_try, 0u, pages)) {
+        let d_try = final_pixel_vsm_descriptor(vsm_sampling_index(try_lvl, 0u, wp_try, pages));
+        let pe_try =
+          (d_try.reserved & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u) ==
           ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER}u;
-        let trans_hit = sun_ray_hits_trans_aabb(
-          position,
-          sun_dir,
-          sun_params.trans_aabb_min,
-          sun_params.trans_aabb_max.xyz,
-          sun_params.range_params.z,
-          flags
-        );
-        // M2f: while rigid shadow casters OR the sun are moving rapidly (SUN_FLAG_HAS_MOVING_INSTANCES or
-        // max_neff <= 1.5), VSM dirty pages can lag behind under dirtyPageBudget, leaving stale page_empty /
-        // vsm_cull_aux PageHZB min-max bounds. Bypass VSM HZB short-circuit so CWBVH-8 produces 0-frame-lag
-        // shadows with zero sawtooth/ghosting; static frames keep full HZB culling.
+        if (pe_try || d_try.status == VSM_QUERY_FINE) {
+          clip_level = try_lvl;
+          clip = c_try;
+          page_w = pw_try;
+          wp = wp_try;
+          desc = d_try;
+          page_empty = pe_try;
+          has_hzb_page = true;
+          break;
+        }
+      }
+    }
+    if (has_hzb_page) {
+      {
+        let trans_hit = trans_hit_px;
         let allow_vsm_hzb =
-          (flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u &&
-          (sun_params.jitter_contact_params.w > 1.5 || (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u);
+          sun_params.jitter_contact_params.w > 1.5 || (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u;
         if (allow_vsm_hzb && page_empty && !trans_hit) {
           needs_cwbvh = false;
           hzb_short_circuit = true;
@@ -590,26 +757,36 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
           let margin_rz = max(0.04 * depth_scale, 2.0e-4);
           let thin_guard_rz = 0.15 * depth_scale;
 
+          let blk_w = max(page_w * 0.125, 1.0e-5);
+          let vsm_size_f = max(f32(vsm_constants.dimensions.y), 1.0);
+          let texel_w = page_w / vsm_size_f;
+          let tan_sun = max(sun_params.sun_dir_tan.w, 1.0e-4);
+          let p_blk = vec2f(f32(bx), f32(by)) + local_f;
+
           // Unified strict-lit & self-plane-lit cone check (1 single neighbor loop -> ~45% fewer VGPRs!).
+          // Physical solar-cone derivation: any blocker outside 1.5 VSM texels of P must rise >= 1.5 * texel_w / tan_sun
+          // toward the sun to intersect the solar cone (within 1.5 texels, exact stored_tx + Stage 1A contact guard apply).
+          // Scaling max_self_rz from texel_w / tan_sun (2x conservative) lets sunlit horizontal floors & walls at
+          // clip levels 0..3 pass PageHZB culling instead of failing an arbitrary 0.22 m cap.
           var try_lit = !trans_hit && (mm.y + margin_rz < recv_rz);
           var use_self_plane = false;
           var grad_blk = vec2f(0.0);
-          let max_self_rz = 0.22 * depth_scale;
+          let max_self_rz = clamp((texel_w / tan_sun) * 0.75, 0.22, 1.25) * depth_scale;
           let eps_rz = max(0.015 * depth_scale, 1.5e-4);
           if (
             !try_lit &&
             !trans_hit &&
             (flags & SUN_FLAG_CONTACT) != 0u &&
             sun_params.jitter_contact_params.z >= 0.15 &&
-            sun_ndl_g > 0.25
+            sun_ndl_g > 0.12
           ) {
-            grad_blk = vsm_receiver_plane_gradient(sun_face, page_w * 0.125 * depth_scale);
+            grad_blk = vsm_receiver_plane_gradient(sun_face, blk_w * depth_scale);
             let du_c = select(0.0, 1.0, grad_blk.x > 0.0) - local_f.x;
             let dv_c = select(0.0, 1.0, grad_blk.y > 0.0) - local_f.y;
             let self_span_c = max(grad_blk.x * du_c + grad_blk.y * dv_c, 0.0);
             if (self_span_c <= max_self_rz && mm.y <= recv_rz + self_span_c + eps_rz) {
               let vsm_size = vsm_constants.dimensions.y;
-              let texel_tol = (abs(grad_blk.x) + abs(grad_blk.y)) * (8.0 / max(f32(vsm_size), 1.0)) * 0.75 + eps_rz;
+              let texel_tol = (abs(grad_blk.x) + abs(grad_blk.y)) * (8.0 / vsm_size_f) * 0.75 + eps_rz;
               // Exact PageHZB bound: stored_tx <= mm.y everywhere in the 8x8 block -> skip uncached 64 MiB
               // vsm_atlas_depth textureLoad whenever mm.y already satisfies the self-plane tolerance!
               if (mm.y <= recv_rz + texel_tol) {
@@ -619,7 +796,7 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
                 let vsm_border = vsm_constants.dimensions.z;
                 let vsm_stride = vsm_size + 2u * vsm_border;
                 let base_tx = vec2i(vec2u(desc.slot_x * vsm_stride + vsm_border, desc.slot_y * vsm_stride + vsm_border));
-                let t_coord = base_tx + clamp(vec2i(floor(frac_uv * f32(vsm_size))), vec2i(0), vec2i(i32(vsm_size) - 1));
+                let t_coord = base_tx + clamp(vec2i(floor(frac_uv * vsm_size_f)), vec2i(0), vec2i(i32(vsm_size) - 1));
                 let stored_tx = textureLoad(vsm_atlas_depth, t_coord, 0);
                 if (stored_tx <= recv_rz + texel_tol) {
                   try_lit = true;
@@ -629,29 +806,35 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
             }
           }
           let revert_m2f_hzb = (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u;
-          let lit_m_raw = (8.0 * sun_params.sun_dir_tan.w) / max(page_w * 0.125, 1.0e-5) + 0.08;
-          if (try_lit && (revert_m2f_hzb || lit_m_raw <= 0.95)) {
+          // Exact conservative multi-block cone window (supports up to 2.95 HZB blocks = clip levels 0 & 1
+          // even under physical/wide solar angular radius, instead of aborting PageHZB culling at 0.95 blocks!).
+          let lit_m_raw = (8.0 * sun_params.sun_dir_tan.w) / blk_w + 0.08;
+          if (try_lit && (revert_m2f_hzb || lit_m_raw <= 2.95)) {
             let lit_m = select(lit_m_raw, clamp(lit_m_raw, 0.08, 0.49), revert_m2f_hzb);
-            let x0 = select(i32(bx), i32(bx) - 1, local_f.x < lit_m);
-            let x1 = select(i32(bx), i32(bx) + 1, local_f.x > 1.0 - lit_m);
-            let y0 = select(i32(by), i32(by) - 1, local_f.y < lit_m);
-            let y1 = select(i32(by), i32(by) + 1, local_f.y > 1.0 - lit_m);
-            var all_lit = true;
+            let x0 = i32(floor(p_blk.x - lit_m));
+            let x1 = i32(floor(p_blk.x + lit_m));
+            let y0 = i32(floor(p_blk.y - lit_m));
+            let y1 = i32(floor(p_blk.y + lit_m));
+            var all_lit = x0 >= -7 && x1 <= 15 && y0 >= -7 && y1 <= 15;
             for (var ny = y0; ny <= y1 && all_lit; ny++) {
               for (var nx = x0; nx <= x1 && all_lit; nx++) {
                 if (nx == i32(bx) && ny == i32(by)) {
                   continue;
                 }
-                var max_ok_rz = recv_rz - margin_rz;
+                // Exact solar-cone height lower bound for neighbor block [nx, nx+1] x [ny, ny+1]:
+                // any geometry below recv_rz + (d_min_safe / tan_sun) * depth_scale - margin_rz is
+                // geometrically disjoint from P's solar cone (zero planar assumption!).
+                let b_lo = vec2f(f32(nx), f32(ny));
+                let d_blk_v = max(b_lo - p_blk, max(p_blk - (b_lo + vec2f(1.0)), vec2f(0.0)));
+                let d_min_safe = max(0.0, length(d_blk_v) * blk_w - 1.5 * texel_w);
+                var max_ok_rz = recv_rz + (d_min_safe / tan_sun) * depth_scale - margin_rz;
                 if (use_self_plane) {
-                  let du_n = f32(nx) + select(0.0, 1.0, grad_blk.x > 0.0) - (f32(bx) + local_f.x);
-                  let dv_n = f32(ny) + select(0.0, 1.0, grad_blk.y > 0.0) - (f32(by) + local_f.y);
+                  let du_n = f32(nx) + select(0.0, 1.0, grad_blk.x > 0.0) - p_blk.x;
+                  let dv_n = f32(ny) + select(0.0, 1.0, grad_blk.y > 0.0) - p_blk.y;
                   let span_n = max(grad_blk.x * du_n + grad_blk.y * dv_n, 0.0);
-                  if (span_n > max_self_rz) {
-                    all_lit = false;
-                    continue;
+                  if (span_n <= max_self_rz) {
+                    max_ok_rz = max(max_ok_rz, recv_rz + span_n + eps_rz);
                   }
-                  max_ok_rz = recv_rz + span_n + eps_rz;
                 }
                 if (nx >= 0 && nx <= 7 && ny >= 0 && ny <= 7) {
                   let nmm = vsm_cull_aux_page_hzb_minmax(slot, u32(nx), u32(ny));
@@ -694,22 +877,44 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
           if (!hzb_short_circuit && mm.x - margin_rz > recv_rz && (mm.x - recv_rz) > thin_guard_rz && !wpo_near) {
             let d_est = max((mm.x - recv_rz) / depth_scale, 0.25);
             let cone_m_raw = (d_est * sun_params.sun_dir_tan.w) / max(page_w * 0.125, 1.0e-5) + 0.04;
-            if (revert_m2f_hzb || cone_m_raw <= 0.95) {
+            if (revert_m2f_hzb || cone_m_raw <= 2.95) {
               let cone_m = select(cone_m_raw, clamp(cone_m_raw, 0.04, 0.49), revert_m2f_hzb);
-              let ux0 = select(i32(bx), i32(bx) - 1, local_f.x < cone_m);
-              let ux1 = select(i32(bx), i32(bx) + 1, local_f.x > 1.0 - cone_m);
-              let uy0 = select(i32(by), i32(by) - 1, local_f.y < cone_m);
-              let uy1 = select(i32(by), i32(by) + 1, local_f.y > 1.0 - cone_m);
-              if (ux0 >= 0 && ux1 <= 7 && uy0 >= 0 && uy1 <= 7) {
+              let ux0 = i32(floor(f32(bx) + local_f.x - cone_m));
+              let ux1 = i32(floor(f32(bx) + local_f.x + cone_m));
+              let uy0 = i32(floor(f32(by) + local_f.y - cone_m));
+              let uy1 = i32(floor(f32(by) + local_f.y + cone_m));
+              if (ux0 >= -7 && ux1 <= 15 && uy0 >= -7 && uy1 <= 15) {
                 var all_umbra = true;
                 var min_x = mm.x;
-                for (var ny = uy0; ny <= uy1; ny++) {
-                  for (var nx = ux0; nx <= ux1; nx++) {
-                    if (nx != i32(bx) || ny != i32(by)) {
+                for (var ny = uy0; ny <= uy1 && all_umbra; ny++) {
+                  for (var nx = ux0; nx <= ux1 && all_umbra; nx++) {
+                    if (nx == i32(bx) && ny == i32(by)) {
+                      continue;
+                    }
+                    if (nx >= 0 && nx <= 7 && ny >= 0 && ny <= 7) {
                       let nmm = vsm_cull_aux_page_hzb_minmax(slot, u32(nx), u32(ny));
                       min_x = min(min_x, nmm.x);
                       if (!(nmm.x - margin_rz > recv_rz && (nmm.x - recv_rz) > thin_guard_rz)) {
                         all_umbra = false;
+                      }
+                    } else {
+                      let dpx = select(select(0, 1, nx > 7), -1, nx < 0);
+                      let dpy = select(select(0, 1, ny > 7), -1, ny < 0);
+                      let nwp = wp + vec2i(dpx, dpy);
+                      if (!vsm_world_in_window(nwp, clip, 0u, pages)) {
+                        all_umbra = false;
+                      } else {
+                        let ndesc = final_pixel_vsm_descriptor(vsm_sampling_index(clip_level, 0u, nwp, pages));
+                        if (ndesc.status != VSM_QUERY_FINE) {
+                          all_umbra = false;
+                        } else {
+                          let nslot = ndesc.slot_y * atlas_axis + ndesc.slot_x;
+                          let nmm = vsm_cull_aux_page_hzb_minmax(nslot, u32((nx + 8) & 7), u32((ny + 8) & 7));
+                          min_x = min(min_x, nmm.x);
+                          if (!(nmm.x - margin_rz > recv_rz && (nmm.x - recv_rz) > thin_guard_rz)) {
+                            all_umbra = false;
+                          }
+                        }
                       }
                     }
                   }
@@ -979,6 +1184,33 @@ fn main(
           : "false"
       };
       var hzb_short_circuit = false;
+      ${
+        isSmrt
+          ? `let moving_unbounded =
+        (flags & SUN_FLAG_HAS_MOVING_INSTANCES) != 0u &&
+        (flags & SUN_FLAG_MOVING_BOUNDED) == 0u;
+      let moving_hit =
+        needs_cwbvh &&
+        (flags & SUN_FLAG_MOVING_BOUNDED) != 0u &&
+        sun_ray_hits_moving_aabb(
+          position,
+          sun_dir,
+          sun_params,
+          sun_params.range_params.z,
+          flags
+        );
+      let trans_hit_px =
+        needs_cwbvh &&
+        (flags & SUN_FLAG_TRANSPARENT) != 0u &&
+        sun_ray_hits_trans_aabb(
+          position,
+          sun_dir,
+          sun_params,
+          sun_params.range_params.z,
+          flags
+        );`
+          : ""
+      }
 
       ${hzbClassifyWgsl}
       ${vsmEvalWgsl}
@@ -991,7 +1223,11 @@ fn main(
       let v_out = saturate(vis);
       textureStore(direct_out, vec2i(pixel), vec4f(v_out, v_out, v_out, 0.0));`
             : `if (needs_cwbvh) {
-        atomicOr(&wg_tile_needs_cwbvh, 1u);
+        let px_dyn =
+          (flags & SUN_FLAG_REVERT_M2F_EDGE) == 0u &&
+          (sun_params.jitter_contact_params.w <= 1.5 || moving_unbounded || moving_hit);
+        let px_bits = select(1u, 3u, px_dyn) | select(0u, 4u, trans_hit_px);
+        atomicOr(&wg_tile_needs_cwbvh, px_bits);
       } else {
         let vf_px = select(0u, 1u, vis > 0.001) | select(0u, 2u, vis < 0.999);
         atomicOr(&wg_tile_vis_flags, vf_px);
@@ -1007,13 +1243,36 @@ fn main(
   if (lid == 0u) {
     let tiles_x = (dims.x + 7u) >> 3u;
     let tidx = wg_id.y * tiles_x + wg_id.x;
-    let has_cb = atomicLoad(&wg_tile_needs_cwbvh) != 0u;
-    if (has_cb) {
-      let slot = atomicAdd(&tile_indirect[0], 1u);
-      if (slot < sun_params.flags_frame.z) {
-        active_tiles[slot] = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
+    let cb_mask = atomicLoad(&wg_tile_needs_cwbvh);
+    if (cb_mask != 0u) {
+      let max_tiles = sun_params.flags_frame.z;
+      let packed = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
+      if ((cb_mask & 6u) == 6u) {
+        // Dynamic 4-SPP transmissive tiles append from the back of the 2nd half (tile_indirect[12..14]).
+        let dtslot = atomicAdd(&tile_indirect[12], 1u);
+        if (dtslot < max_tiles) {
+          active_tiles[max_tiles * 2u - 1u - dtslot] = packed;
+        }
+      } else if ((cb_mask & 2u) != 0u) {
+        // Dynamic 4-SPP opaque tiles append from the back of the 1st half (tile_indirect[4..6], zero-tint lean!).
+        let dslot = atomicAdd(&tile_indirect[4], 1u);
+        if (dslot < max_tiles) {
+          active_tiles[max_tiles - 1u - dslot] = packed;
+        }
+      } else if ((cb_mask & 4u) != 0u) {
+        // Static transmissive-glass tiles append from the front of the 2nd half (tile_indirect[8..10]).
+        let tslot = atomicAdd(&tile_indirect[8], 1u);
+        if (tslot < max_tiles) {
+          active_tiles[max_tiles + tslot] = packed;
+        }
+      } else {
+        // Static opaque 1-SPP tiles append from the front of the 1st half (tile_indirect[0..2], 36-VGPR zero-tint!).
+        let slot = atomicAdd(&tile_indirect[0], 1u);
+        if (slot < max_tiles) {
+          active_tiles[slot] = packed;
+        }
       }
-      if (tidx < sun_params.flags_frame.z) {
+      if (tidx < max_tiles) {
         tile_flags[tidx] = 3u;
       }
     } else if (tidx < sun_params.flags_frame.z) {
@@ -1086,10 +1345,11 @@ fn main(
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  if (wg_id.x >= arrayLength(&active_tiles)) {
+  let tile_idx_in = ${transmissive ? "sun_params.flags_frame.z + wg_id.x" : "wg_id.x"};
+  if (tile_idx_in >= arrayLength(&active_tiles)) {
     return;
   }
-  let packed_tile = active_tiles[wg_id.x];
+  let packed_tile = active_tiles[tile_idx_in];
   let pixel = vec2u((packed_tile & 0xffffu) * 8u + (lid & 7u), (packed_tile >> 16u) * 8u + (lid >> 3u));
   let dims = settings.dimensions.xy;
   if (any(pixel >= dims)) {
@@ -1142,7 +1402,7 @@ fn main(
   let ray_t_max = max(sun_params.range_params.z, 45.0);
   let eff_ray_mask = ${
     transmissive
-      ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, sun_params.trans_aabb_min, sun_params.trans_aabb_max.xyz, ray_t_max, flags))`
+      ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, sun_params, ray_t_max, flags))`
       : rayMaskExpr
   };
   let tr = sh_trace_shadow_ray(
@@ -1196,6 +1456,7 @@ ${tintBinding}
 // (~5-10% of screen); basis & ray_t_max are recomputed inside mixed_tile to avoid holding 8 VGPRs
 // live across sh_trace_shadow_ray + workgroupBarrier.
 var<workgroup> wg_cwbvh_vflags: atomic<u32>;
+var<workgroup> wg_cwbvh_mixed: u32;
 
 // Exact zero-centroid, area-stratified 4-point disk quadrature:
 // inner pair r = sqrt(1/4) = 0.50 at {0, pi}, outer pair r = sqrt(3/4) = 0.8660254 at {pi/2, 3pi/2}.
@@ -1207,7 +1468,9 @@ fn main(
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  if (wg_id.x >= arrayLength(&active_tiles)) {
+  let max_tiles = sun_params.flags_frame.z;
+  let tile_idx_dyn = ${transmissive ? "max_tiles * 2u - 1u - wg_id.x" : "max_tiles - 1u - wg_id.x"};
+  if (wg_id.x >= max_tiles || tile_idx_dyn >= arrayLength(&active_tiles)) {
     return;
   }
   if (lid == 0u) {
@@ -1215,7 +1478,7 @@ fn main(
   }
   workgroupBarrier();
 
-  let packed_tile = active_tiles[wg_id.x];
+  let packed_tile = active_tiles[tile_idx_dyn];
   let pixel = vec2u((packed_tile & 0xffffu) * 8u + (lid & 7u), (packed_tile >> 16u) * 8u + (lid >> 3u));
   let dims = settings.dimensions.xy;
   let in_bounds = !any(pixel >= dims);
@@ -1239,14 +1502,7 @@ fn main(
   var eff_ray_mask = ${rayMaskExpr};
   var is_translucent_px = false;
   var wpo_near = false;
-
-  var final_vis = 1.0;
-  var final_dist = SUN_NO_HIT_DIST;
-  ${transmissive ? "var final_tint = vec3f(1.0);" : ""}
-  ${transmissive ? "var tint_acc = vec3f(0.0);" : ""}
-  var vis_sum = 0.0;
-  var hit_dist_sum = 0.0;
-  var hit_cnt = 0.0;
+  var dyn_4spp_px = false;
 
   if (trace_active) {
     let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
@@ -1281,19 +1537,40 @@ fn main(
       let ray_t_max = max(sun_params.range_params.z, 45.0);
       eff_ray_mask = ${
         transmissive
-          ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, sun_dir, sun_params.trans_aabb_min, sun_params.trans_aabb_max.xyz, ray_t_max, flags))`
+          ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, sun_dir, sun_params, ray_t_max, flags))`
           : rayMaskExpr
       };
+      dyn_4spp_px =
+        (sun_params.jitter_contact_params.w <= 1.5) ||
+        sun_ray_hits_moving_aabb(ray_origin, sun_dir, sun_params, ray_t_max, flags);
+    }
+  }
 
-      let rot0 = sun_stbn_2d(pixel, 0u).x * 6.2831853;
-      let k0 = (pixel.x & 1u) + ((pixel.y & 1u) << 1u);
-      let a0 = SUN_VOGEL_A[k0] + rot0;
-      let r0 = SUN_VOGEL_R[k0] * sun_params.sun_dir_tan.w;
-      let basis0 = sun_build_basis(sun_dir);
-      let ray_dir = normalize(sun_dir + basis0[0] * (cos(a0) * r0) + basis0[1] * (sin(a0) * r0));
+  // Strictly ONE textual sh_trace_shadow_ray call site (0 double-inlining VGPR spill on Turing!):
+  // sample 0 executes on all active lanes -> workgroup-uniform mixed_tile check -> samples 1..3 run
+  // strictly on moving-shadow pixels inside mixed edge tiles.
+  var final_vis = 1.0;
+  var final_dist = SUN_NO_HIT_DIST;
+  ${transmissive ? "var final_tint = vec3f(1.0);\n  var tint_acc = vec3f(0.0);" : ""}
+  var vis_sum = 0.0;
+  var hit_dist_sum = 0.0;
+  var hit_cnt = 0.0;
+  var active_sample = trace_active;
+  var ran_4spp = false;
+
+  for (var s = 0u; s < 4u; s++) {
+    if (active_sample) {
+      let sun_dir = sun_params.sun_dir_tan.xyz;
+      let basis = sun_build_basis(sun_dir);
+      let ray_t_max = max(sun_params.range_params.z, 45.0);
+      let rot_s = sun_stbn_2d(pixel, select(sun_params.flags_frame.x, 0u, dyn_4spp_px)).x * 6.2831853;
+      let k_s = ((pixel.x & 1u) + ((pixel.y & 1u) << 1u) + s) & 3u;
+      let a_s = SUN_VOGEL_A[k_s] + rot_s;
+      let r_s = SUN_VOGEL_R[k_s] * sun_params.sun_dir_tan.w;
+      let rdir = normalize(sun_dir + basis[0] * (cos(a_s) * r_s) + basis[1] * (sin(a_s) * r_s));
       let tr = sh_trace_shadow_ray(
         ray_origin,
-        ray_dir,
+        rdir,
         sun_params.range_params.x,
         ray_t_max,
         sun_face,
@@ -1301,52 +1578,41 @@ fn main(
         eff_ray_mask,
         lid
       );
-      let cwbvh_luma = max(tr.x, max(tr.y, tr.z));
-      final_vis = cwbvh_luma;
-      final_dist = tr.w;
-      vis_sum = cwbvh_luma;
+      let lk = max(tr.x, max(tr.y, tr.z));
+      vis_sum += lk;
       if (tr.w < SUN_NO_HIT_DIST * 0.5) {
-        hit_dist_sum = tr.w;
-        hit_cnt = 1.0;
+        hit_dist_sum += tr.w;
+        hit_cnt += 1.0;
       }
-      ${transmissive ? "final_tint = select(vec3f(1.0), tr.xyz / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4); tint_acc = tr.xyz;" : ""}
-      atomicOr(&wg_cwbvh_vflags, select(0u, 1u, cwbvh_luma > 0.5) | select(0u, 2u, cwbvh_luma <= 0.5));
+      ${transmissive ? "tint_acc += tr.xyz;" : ""}
+      if (s == 0u) {
+        final_vis = lk;
+        final_dist = tr.w;
+        ${transmissive ? "final_tint = select(vec3f(1.0), tr.xyz / max(lk, 1.0e-4), lk > 1.0e-4);" : ""}
+        atomicOr(
+          &wg_cwbvh_vflags,
+          select(0u, 1u, lk > 0.5) |
+            select(0u, 2u, lk <= 0.5) |
+            select(0u, 4u, dyn_4spp_px)
+        );
+      }
+    }
+    if (s == 0u) {
+      workgroupBarrier();
+      if (lid == 0u) {
+        wg_cwbvh_mixed = select(0u, 1u, (atomicLoad(&wg_cwbvh_vflags) & 7u) == 7u);
+      }
+      let mixed_tile = workgroupUniformLoad(&wg_cwbvh_mixed) != 0u;
+      if (!mixed_tile) {
+        break;
+      }
+      active_sample = trace_active && dyn_4spp_px;
+      ran_4spp = active_sample;
     }
   }
 
-  workgroupBarrier();
-  let mixed_tile = (atomicLoad(&wg_cwbvh_vflags) & 3u) == 3u;
-
   if (trace_active) {
-    if (mixed_tile) {
-      let sun_dir = sun_params.sun_dir_tan.xyz;
-      let basis = sun_build_basis(sun_dir);
-      let ray_t_max = max(sun_params.range_params.z, 45.0);
-      let dyn_rot_a = sun_stbn_2d(pixel, 0u).x * 6.2831853;
-      let dyn_k0 = (pixel.x & 1u) + ((pixel.y & 1u) << 1u);
-      for (var s = 1u; s < 4u; s++) {
-        let sk = (dyn_k0 + s) & 3u;
-        let ak = SUN_VOGEL_A[sk] + dyn_rot_a;
-        let rk = SUN_VOGEL_R[sk] * sun_params.sun_dir_tan.w;
-        let rdir = normalize(sun_dir + basis[0] * (cos(ak) * rk) + basis[1] * (sin(ak) * rk));
-        let trk = sh_trace_shadow_ray(
-          ray_origin,
-          rdir,
-          sun_params.range_params.x,
-          ray_t_max,
-          sun_face,
-          select(0.0, 0.015, is_translucent_px),
-          eff_ray_mask,
-          lid
-        );
-        let lk = max(trk.x, max(trk.y, trk.z));
-        vis_sum += lk;
-        if (trk.w < SUN_NO_HIT_DIST * 0.5) {
-          hit_dist_sum += trk.w;
-          hit_cnt += 1.0;
-        }
-        ${transmissive ? "tint_acc += trk.xyz;" : ""}
-      }
+    if (ran_4spp) {
       final_vis = vis_sum * 0.25;
       final_dist = select(SUN_NO_HIT_DIST, hit_dist_sum / max(hit_cnt, 1.0), hit_cnt > 0.5);
       ${transmissive ? "let avg_t = tint_acc * 0.25; let avg_l = max(avg_t.x, max(avg_t.y, avg_t.z)); final_tint = select(vec3f(1.0), avg_t / max(avg_l, 1.0e-4), avg_l > 1.0e-4);" : ""}
@@ -1586,8 +1852,24 @@ fn main(
       raw_vis = sun_unpack_raw_vis(raw_word);
       raw_dist = sun_unpack_raw_dist(raw_word);
       prev_data = vec3f(raw_vis, raw_dist, 0.0);
+      ${
+        hasMovingInstances
+          ? `var px_moving_cone = false;
+      if (!dyn_instant && !revert_m2f_edge && (flags & SUN_FLAG_MOVING_BOUNDED) != 0u) {
+        let wpos_m = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+        px_moving_cone = sun_ray_hits_moving_aabb(
+          wpos_m,
+          sun_params.sun_dir_tan.xyz,
+          sun_params,
+          sun_params.range_params.z,
+          flags
+        );
+      }
+      let px_dyn_instant = dyn_instant || px_moving_cone;`
+          : "let px_dyn_instant = dyn_instant;"
+      }
 
-      if (!dyn_instant && (flags & SUN_FLAG_TEMPORAL_VALID) != 0u && seed_view.control.z != 0u) {
+      if (!px_dyn_instant && (flags & SUN_FLAG_TEMPORAL_VALID) != 0u && seed_view.control.z != 0u) {
         let dims_f = max(vec2f(dims), vec2f(1.0));
         let uv = (vec2f(pixel) + vec2f(0.5)) / dims_f;
         let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
@@ -2371,7 +2653,18 @@ fn main(
 
   let flags = sun_params.flags_frame.y;
   let revert_m2f_edge = (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u;
-  let is_dyn_4spp = !revert_m2f_edge && sun_params.jitter_contact_params.w <= 1.5;
+  let is_dyn_4spp =
+    !revert_m2f_edge &&
+    (sun_params.jitter_contact_params.w <= 1.5 ||
+      ((flags & SUN_FLAG_MOVING_BOUNDED) != 0u &&
+        n_eff <= 1.5 &&
+        sun_ray_hits_moving_aabb(
+          position,
+          sun_dir,
+          sun_params,
+          sun_params.range_params.z,
+          flags
+        )));
   let eff_n_var = select(n_eff, max(n_eff, 4.0), is_dyn_4spp);
 
   // Jeffreys Beta(0.5, 0.5) posterior variance: on M2f dynamic 4-SPP frames, eff_n_var = 4.0 keeps

@@ -261,6 +261,14 @@ fn aabb_overlaps_face_tile(
   if (dot(d, d) > light_range2) {
     return false;
   }
+  let nx0 = 2.0 * tile_lo.x - 1.0;
+  let nx1 = 2.0 * tile_hi.x - 1.0;
+  let ny0 = 1.0 - 2.0 * tile_hi.y;
+  let ny1 = 1.0 - 2.0 * tile_lo.y;
+  var out_l = true;
+  var out_r = true;
+  var out_b = true;
+  var out_t = true;
   var u_min = 2.0;
   var v_min = 2.0;
   var u_max = -1.0;
@@ -274,6 +282,13 @@ fn aabb_overlaps_face_tile(
       select(bmin.z, bmax.z, (corner & 4u) != 0u)
     );
     let clip = vp * vec4f(p, 1.0);
+    // Exact homogeneous 4-plane tile-frustum separation (valid for both clip.w > 0 and clip.w <= 0
+    // because all four tile planes pass through the light origin; eliminates false whole-face dirtying
+    // when a moving caster straddles z = 0 outside a cube face's 90-deg frustum).
+    out_l = out_l && (clip.x < nx0 * clip.w);
+    out_r = out_r && (clip.x > nx1 * clip.w);
+    out_b = out_b && (clip.y < ny0 * clip.w);
+    out_t = out_t && (clip.y > ny1 * clip.w);
     if (clip.w <= 1e-4) {
       straddles_near = true;
     } else {
@@ -287,7 +302,7 @@ fn aabb_overlaps_face_tile(
       v_max = max(v_max, v);
     }
   }
-  if (!any_in_front) {
+  if (!any_in_front || out_l || out_r || out_b || out_t) {
     return false;
   }
   if (straddles_near) {

@@ -301,7 +301,12 @@ test("M2-4 MegaLightsV2 Roofline: parallel prefix-sum CDF, 2x2 2D quadrant strat
 
 test("M2-5 SharedShadowVolume decoupled from fog switch & ShadowAccelerationOwner standalone CWBVH-8", () => {
   const lowerSrc = readFileSync(resolve(ENGINE_ROOT, "src/render/program/FrameProgramLowering.ts"), "utf8");
-  assert.match(lowerSrc, /request\.hasTransparency\)/, "SharedShadowVolume must activate on hasTransparency even when fog is off");
+  assert.match(
+    lowerSrc,
+    /const hasForwardTransp = request\.hasOit \|\| request\.hasSeparateTranslucency;/,
+    "SharedShadowVolume must activate on forward OIT/SeparateTranslucency even when fog is off (0 Pass / 0 B on glass-only scenes)"
+  );
+  assert.match(lowerSrc, /hasForwardTransp\)/);
   assert.match(lowerSrc, /revert\.m2-shv-decouple-fog/);
   assert.match(lowerSrc, /f\.gi\?\.owner\.activeShadowQuery \?\? f\.shadowAccel\?\.activeShadowQuery/);
 

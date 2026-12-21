@@ -43,6 +43,7 @@ import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 
 export const SOLID_GLASS_MAX_PUNCTUAL_LIGHTS = 3;
 export const SOLID_GLASS_PARAMS_BYTES = 448; // mat4 invVP (64) + mat4 VP (64) + 4 vec4 (64) + 12 vec4 punctual lights (192) + mat4 prevVP (64)
+export const SOLID_GLASS_ENV_CUBE_BYTES = 128; // 6 x vec4f env cube faces + 1 x vec4f meta (x = room_v_sky)
 
 export interface SolidGlassPunctualLightInput {
   readonly position: readonly [number, number, number];
@@ -74,6 +75,7 @@ export interface SolidGlassParamsInput {
   readonly skyScale: number;
   readonly maxActiveTiles?: number;
   readonly nestedColsMask?: number;
+  readonly hasMultipleRefractives?: boolean;
   readonly punctualLights?: readonly SolidGlassPunctualLightInput[];
   readonly revertDoubleFog?: boolean;
   readonly revertOffscreenSky?: boolean;
@@ -123,7 +125,8 @@ export function packSolidGlassParams(
     (input.hasSharc ? 64 : 0) |
     (input.prevViewProjection != null ? 128 : 0) |
     (input.revertOpticalVmotion ? 256 : 0) |
-    (input.hasReflVirtualMotionIn ? 512 : 0);
+    (input.hasReflVirtualMotionIn ? 512 : 0) |
+    (input.hasMultipleRefractives ? 1024 : 0);
   const maxTiles = Math.min(Math.max(input.maxActiveTiles ?? 65535, 64), 65535) >>> 0;
   u32[47] = (lightCount >>> 0) | (maxTiles << 16);
 
@@ -562,6 +565,170 @@ fn main(
 `;
 }
 
+/**
+ * Single-workgroup (64-thread) frame-wide screen-probe environment cube + room_v_sky pre-pass.
+ * Hoists 64 scattered full-screen opaque_depth + pre_fog_hdr fetches and 6x64 dot products OUT of every
+ * 8x8 glass tile in Trace and Shade (~2,500x -> 1x per frame, 0 extra storage buffer slots in Trace/Shade!).
+ */
+export function solidGlassEnvProbeWgsl(): string {
+  return /* wgsl */ `
+const GLASS_EP_INV_PI: f32 = 0.31830988618379067;
+${OPTICAL_TRANSPORT_WGSL}
+${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
+${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
+
+struct SolidGlassPunctualLight {
+  pos_range: vec4f,
+  color_type: vec4f,
+  dir_cos_outer: vec4f,
+  spot_shadow: vec4f,
+}
+
+struct SolidGlassParams {
+  inv_view_proj: mat4x4f,
+  view_proj: mat4x4f,
+  camera_pos_exposure: vec4f,
+  sun_dir_active: vec4f,
+  sun_irr_sky_scale: vec4f,
+  dims_flags: vec4u,
+  punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
+  prev_view_proj: mat4x4f,
+}
+
+struct SolidGlassEnvCube {
+  faces: array<vec4f, 6>,
+  sky_meta: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> params: SolidGlassParams;
+@group(0) @binding(1) var pre_fog_hdr: texture_2d<f32>;
+@group(0) @binding(2) var opaque_depth: texture_depth_2d;
+@group(0) @binding(3) var sky_spec_ibl: texture_2d<f32>;
+@group(0) @binding(4) var sky_diff_ibl: texture_2d<f32>;
+@group(0) @binding(5) var linear_sampler: sampler;
+@group(0) @binding(6) var shared_shadow_vol: texture_3d<f32>;
+@group(0) @binding(7) var<uniform> shared_shadow_params: SharedShadowVolumeParams;
+@group(0) @binding(8) var<storage, read_write> env_cube_out: SolidGlassEnvCube;
+
+var<workgroup> wg_ep_room_v_sky: f32;
+var<workgroup> wg_ep_sky_flag: array<u32, 32>;
+var<workgroup> wg_ep_dir: array<vec3f, 64>;
+var<workgroup> wg_ep_rad: array<vec3f, 64>;
+
+fn ep_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
+  let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(dims);
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let w4 = params.inv_view_proj * vec4f(ndc, rz, 1.0);
+  return w4.xyz / max(w4.w, 1.0e-7);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) lid: u32) {
+  let dims = params.dims_flags.xy;
+  let cam_pos = params.camera_pos_exposure.xyz;
+  let pre_exp = max(params.camera_pos_exposure.w, 1.0e-6);
+  if (lid == 0u) {
+    var rv = -1.0;
+    if ((params.dims_flags.z & 4u) != 0u && shared_shadow_volume_is_active(shared_shadow_params)) {
+      rv = clamp(textureSampleLevel(shared_shadow_vol, linear_sampler, vec3f(0.5, 0.5, 0.30), 0.0).a, 0.0, 1.0);
+    }
+    wg_ep_room_v_sky = rv;
+  }
+  {
+    let gx = lid & 7u;
+    let gy = lid >> 3u;
+    let uv_env = (vec2f(f32(gx) + 0.5, f32(gy) + 0.5)) * 0.125;
+    let spx_env = clamp(vec2i(uv_env * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
+    let rz_env = textureLoad(opaque_depth, spx_env, 0);
+    if (lid < 32u) {
+      wg_ep_sky_flag[lid] = select(0u, 1u, !(rz_env > 0.0 && rz_env <= 1.0));
+    }
+    var d_env = vec3f(0.0, 1.0, 0.0);
+    var l_env = vec3f(0.0);
+    if (rz_env > 0.0 && rz_env <= 1.0) {
+      let p_env = ep_reconstruct_world(vec2u(spx_env), dims, rz_env);
+      let dv = p_env - cam_pos;
+      let dl2 = dot(dv, dv);
+      d_env = select(vec3f(0.0, 0.0, -1.0), dv * inverseSqrt(max(dl2, 1.0e-12)), dl2 > 1.0e-10);
+      l_env = clamp(
+        eengine_linear_rec2020_to_rec709(textureLoad(pre_fog_hdr, spx_env, 0).rgb) / pre_exp,
+        vec3f(0.0),
+        vec3f(4.0)
+      );
+    } else {
+      let p_far = ep_reconstruct_world(vec2u(spx_env), dims, 1.0e-4);
+      let dv = p_far - cam_pos;
+      let dl2 = dot(dv, dv);
+      d_env = select(vec3f(0.0, 1.0, 0.0), dv * inverseSqrt(max(dl2, 1.0e-12)), dl2 > 1.0e-10);
+      l_env = clamp(
+        sample_native_environment_atlas(sky_spec_ibl, linear_sampler, d_env, 0.35) * params.sun_irr_sky_scale.w,
+        vec3f(0.0),
+        vec3f(4.0)
+      );
+    }
+    wg_ep_dir[lid] = d_env;
+    wg_ep_rad[lid] = l_env;
+  }
+  workgroupBarrier();
+
+  if (lid < 6u) {
+    var local_rv = wg_ep_room_v_sky;
+    if (local_rv < 0.0) {
+      var sky_cnt = 0u;
+      for (var k = 0u; k < 32u; k++) {
+        sky_cnt += wg_ep_sky_flag[k];
+      }
+      local_rv = clamp(f32(sky_cnt) * (2.5 / 32.0), 0.0, 1.0);
+    }
+    let axis_d = select(
+      select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0), lid == 5u),
+      select(
+        select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, -1.0, 0.0), lid == 3u),
+        select(vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), lid == 1u),
+        lid < 2u
+      ),
+      lid < 4u
+    );
+    var sum_rad = vec3f(0.0);
+    var sum_w = 0.0;
+    var mean_rad = vec3f(0.0);
+    var ground_sum = vec3f(0.0);
+    var ground_w = 0.0;
+    for (var k = 0u; k < 64u; k++) {
+      let pr = wg_ep_rad[k];
+      let pd = wg_ep_dir[k];
+      mean_rad += pr;
+      let w = max(dot(pd, axis_d), 0.0);
+      sum_rad += pr * w;
+      sum_w += w;
+      let gw_raw = max(-pd.y, 0.0);
+      let gw = gw_raw * gw_raw;
+      ground_sum += pr * gw;
+      ground_w += gw;
+    }
+    mean_rad *= (1.0 / 64.0);
+    let ground_rad = select(mean_rad, ground_sum / max(ground_w, 1.0e-4), ground_w > 0.08);
+    let sky_axis = max(
+      sample_native_environment_atlas_mip(sky_diff_ibl, linear_sampler, axis_d, 0u) * params.sun_irr_sky_scale.w * GLASS_EP_INV_PI,
+      vec3f(0.0)
+    ) * local_rv;
+    let outdoor_fb = select(
+      select(0.5 * sky_axis + 0.5 * ground_rad, ground_rad, axis_d.y < -0.5),
+      sky_axis,
+      axis_d.y > 0.5
+    );
+    let fallback_axis = mix(mean_rad * 0.88, outdoor_fb, local_rv);
+    let fit_axis = sum_rad / max(sum_w, 1.0e-4);
+    let conf = clamp(sum_w * 0.14, 0.0, 1.0);
+    env_cube_out.faces[lid] = vec4f(mix(fallback_axis, fit_axis, conf), 0.0);
+    if (lid == 0u) {
+      env_cube_out.sky_meta = vec4f(local_rv, 0.0, 0.0, 0.0);
+    }
+  }
+}
+`;
+}
+
 export function solidGlassTraceWgsl(): string {
   return /* wgsl */ `
 ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5, false)}
@@ -584,13 +751,18 @@ struct SolidGlassParams {
   prev_view_proj: mat4x4f,
 }
 
+struct SolidGlassEnvCube {
+  faces: array<vec4f, 6>,
+  sky_meta: vec4f,
+}
+
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
 @group(0) @binding(1) var glass_gbuf: texture_2d<u32>;
 @group(0) @binding(2) var glass_depth: texture_depth_2d;
 @group(0) @binding(3) var opaque_depth: texture_depth_2d;
 @group(0) @binding(4) var active_tiles_tex: texture_2d<u32>;
 @group(0) @binding(5) var<storage, read_write> trace_records_out: array<vec4u>;
-@group(0) @binding(6) var shared_shadow_vol: texture_3d<f32>;
+@group(0) @binding(6) var<uniform> env_cube: SolidGlassEnvCube;
 
 fn tr_oct_encode(n_in: vec3f) -> u32 {
   let n = normalize(n_in);
@@ -668,15 +840,17 @@ fn tr_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
   return w4.xyz / max(w4.w, 1.0e-7);
 }
 
-// Pure depth-only 8-step exponential crossing + 1-step secant screen-space reflection test (returns hit pixel or -1).
+// Pure depth-only 12-step exponential crossing (~26 m reach) + 1-step secant screen-space reflection test (returns hit pixel or -1).
 fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> vec2i {
   var prev_t = 0.04;
   var prev_diff = 1.0;
   var has_prev = false;
   var cur_t = 0.08;
-  for (var s = 0u; s < 8u; s++) {
-    let p_test = p_start + refl_dir * cur_t;
-    let clip = params.view_proj * vec4f(p_test, 1.0);
+  // Hoist affine projection outside the 12-step screen-march loop (1 FMA per step instead of 16 FMAs).
+  let clip_start = params.view_proj * vec4f(p_start, 1.0);
+  let clip_dir = params.view_proj * vec4f(refl_dir, 0.0);
+  for (var s = 0u; s < 12u; s++) {
+    let clip = clip_start + clip_dir * cur_t;
     if (clip.w <= 1.0e-4) {
       break;
     }
@@ -696,8 +870,7 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
       if (has_prev && prev_diff > 0.0 && diff <= 0.0 && (-diff) <= max(s_rz * 0.24, 0.0045)) {
         let alpha = clamp(prev_diff / max(prev_diff - diff, 1.0e-6), 0.0, 1.0);
         let t_hit = mix(prev_t, cur_t, alpha);
-        let p_hit = p_start + refl_dir * t_hit;
-        let clip_h = params.view_proj * vec4f(p_hit, 1.0);
+        let clip_h = clip_start + clip_dir * t_hit;
         if (clip_h.w > 1.0e-4) {
           let ndc_h = clip_h.xy / clip_h.w;
           let uv_h = vec2f(ndc_h.x * 0.5 + 0.5, 0.5 - ndc_h.y * 0.5);
@@ -715,7 +888,7 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
       prev_diff = diff;
       has_prev = true;
     }
-    cur_t = cur_t * 1.72 + 0.06;
+    cur_t = cur_t * 1.62 + 0.06;
   }
   return vec2i(-1, -1);
 }
@@ -742,10 +915,10 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
       has_prev = true;
     }
   }
+  let clip_dir = params.view_proj * vec4f(ray_dir, 0.0);
   var cur_t = 0.015;
   for (var s = 0u; s < 8u; s++) {
-    let p_test = p_start + ray_dir * cur_t;
-    let clip = params.view_proj * vec4f(p_test, 1.0);
+    let clip = clip0 + clip_dir * cur_t;
     if (clip.w <= 1.0e-4) {
       break;
     }
@@ -797,9 +970,6 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
   return vec2f(-1.0, 0.0);
 }
 
-var<workgroup> wg_room_v_sky: f32;
-var<workgroup> wg_packed_tile_tr: u32;
-
 @compute @workgroup_size(64)
 fn main(
   @builtin(workgroup_id) wg_id: vec3u,
@@ -809,20 +979,10 @@ fn main(
   if (wg_id.x * 192u + 191u >= arrayLength(&trace_records_out)) {
     return;
   }
-  if (lid == 0u) {
-    wg_packed_tile_tr = textureLoad(active_tiles_tex, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;
-    let sd = textureDimensions(shared_shadow_vol);
-    wg_room_v_sky = select(
-      1.0,
-      clamp(textureLoad(shared_shadow_vol, vec3i(i32(sd.x >> 1u), i32(sd.y >> 1u), i32(min(sd.z - 1u, 10u))), 0).a, 0.0, 1.0),
-      (params.dims_flags.z & 4u) != 0u && sd.x > 1u
-    );
-  }
-  workgroupBarrier();
-  let room_v_sky = wg_room_v_sky;
-  let packed_tile = wg_packed_tile_tr;
-  let tile8_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
   let dims = params.dims_flags.xy;
+  let room_v_sky = env_cube.sky_meta.x;
+  let packed_tile = textureLoad(active_tiles_tex, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;
+  let tile8_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
   let pixel = tile8_xy * 8u + vec2u(lid & 7u, lid >> 3u);
   if (any(pixel >= dims)) {
     trace_records_out[rec_base] = vec4u(0u, 0xfffffffdu, 0xffffffffu, 0u);
@@ -868,11 +1028,13 @@ fn main(
         let ng1 = select(n_geom, -n_geom, dot(n_geom, v_dir) < 0.0);
 
         var ior = 1.5;
+        var sigma_a0 = vec3f(0.0);
         var raw_slab = 0.0;
         var transmission = 1.0;
         var has_disp0 = false;
         if (mat_slot0 < shi_optics_count()) {
           let opt = shi_load_optics(mat_slot0);
+          sigma_a0 = max(opt.sigmaAIor.rgb, vec3f(0.0));
           ior = max(opt.sigmaAIor.w, 1.0);
           raw_slab = max(bitcast<f32>(opt.optMeta.x), 0.0);
           has_disp0 = raw_slab > 1.0e-5 && clamp(bitcast<f32>(opt.optMeta.z), 0.0, 2.0) > 1.0e-4;
@@ -885,6 +1047,11 @@ fn main(
         let cos_i1 = clamp(dot(v_dir, n1), 0.0, 1.0);
         let f1 = tr_fresnel_exact(cos_i1, 1.0, ior);
         let thin0 = raw_slab <= 1.0e-5;
+        // Analytical parallel-slab fast path for thin non-dispersive architectural panes (<= 5 cm glazing/balustrades):
+        // computes exact Snell lateral exit offset, Beer-Lambert absorption, and dual-interface Fresnel with 0 internal CWBVH rays;
+        // thick/curved/dispersive solids (> 5 cm or dispersion > 0) keep full 3D multi-bounce + TIR CWBVH-8 tracing.
+        let thin_slab0 = !thin0 && raw_slab <= 0.05 && !has_disp0;
+        let is_thin_plane0 = thin0 || thin_slab0;
 
         var need_world_refl = false;
         if ((params.dims_flags.z & 1u) != 0u && (params.dims_flags.z & 16u) == 0u && rough < 0.28) {
@@ -895,7 +1062,10 @@ fn main(
             let ssr_px = tr_try_screen_reflection_px(refl_origin, refl_dir, dims);
             if (ssr_px.x >= 0) {
               refl_code = 0x80000000u | ((u32(ssr_px.y) & 0x3fffu) << 15u) | (u32(ssr_px.x) & 0x7fffu);
-            } else if (rough < 0.24 && (room_v_sky < 0.65 || refl_dir.y < 0.22 || r_f0 >= 0.08)) {
+            } else if (rough < 0.24 && (r_f0 >= 0.09 || !is_thin_plane0)) {
+              // On thin architectural panes at near-normal incidence (r_f0 < 9%), SSR misses fall back cleanly to
+              // the already-computed 64-probe indoor env cube instead of firing 24 m opaque world CWBVH-8 rays.
+              // Grazing panes (r_f0 >= 9%) and thick/curved solids always trace exact world CWBVH-8 reflections.
               need_world_refl = true;
             }
           }
@@ -903,8 +1073,13 @@ fn main(
 
         var need_exact_sun = false;
         if (transmission < 0.995 && params.sun_dir_active.w > 0.5 && room_v_sky > 0.2) {
-          if (dot(n1, normalize(params.sun_dir_active.xyz)) > 1.0e-3) {
-            need_exact_sun = true;
+          let sun_dir_w = normalize(params.sun_dir_active.xyz);
+          if (dot(n1, sun_dir_w) > 1.0e-3) {
+            // Skip expensive 24 m sun shadow ray on clear low-roughness glass away from the solar specular lobe
+            // (diffuse weight <= 15% of incident sun); frosted/semi-opaque glass & specular glints always trace exact sun.
+            if (transmission < 0.85 || rough >= 0.15 || dot(n1, normalize(v_dir + sun_dir_w)) > 0.85) {
+              need_exact_sun = true;
+            }
           }
         }
 
@@ -914,6 +1089,16 @@ fn main(
           th_rgb9e5 = tr_pack_rgb9e5(base_col * (transmission * t_sheet0));
           ray_o = p_entry - ng1 * 0.0004;
           ray_d = -v_dir;
+        } else if (thin_slab0) {
+          let refr0_raw = refract(-v_dir, n1, 1.0 / ior);
+          let refr0 = select(normalize(refr0_raw), -v_dir, dot(refr0_raw, refr0_raw) < 1.0e-8);
+          let d_slab0 = raw_slab / max(-dot(refr0, n1), 0.25);
+          let beer_slab0 = exp(-sigma_a0 * d_slab0);
+          let t_slab0 = (1.0 - f1) / max(1.0 + f1, 1.0e-4);
+          th_rgb9e5 = tr_pack_rgb9e5(base_col * (transmission * t_slab0) * beer_slab0);
+          extra_refl_rgb = base_col * (transmission * (1.0 - f1) * f1) * beer_slab0 * 0.85;
+          ray_o = p_entry + refr0 * d_slab0 - ng1 * 0.0004;
+          ray_d = -v_dir;
         } else {
           th_rgb9e5 = tr_pack_rgb9e5(base_col * (transmission * (1.0 - f1)));
           let refr0 = refract(-v_dir, n1, 1.0 / ior);
@@ -921,12 +1106,17 @@ fn main(
           ray_o = p_entry - ng1 * 0.0006;
         }
 
-        let can_multi = (params.dims_flags.z & 32u) == 0u;
+        let nested_mask = bitcast<u32>(params.punctual[0].spot_shadow.z);
+        let col_bit = 1u << min((pixel.x * 32u) / max(dims.x, 1u), 31u);
+        let has_multi_refr = (params.dims_flags.z & 1024u) != 0u;
+        let can_multi =
+          (params.dims_flags.z & 32u) == 0u &&
+          ((nested_mask & col_bit) != 0u || (!is_thin_plane0 && has_multi_refr));
         let has_sun_sh = params.sun_dir_active.w > 0.5 && room_v_sky > 0.15;
         let has_punc0_sh = (params.dims_flags.w & 0xffffu) > 0u && params.punctual[0].spot_shadow.y > 0.5;
         let track_hit_sun = transmission >= 0.995 && (has_sun_sh || has_punc0_sh);
         primary_flags =
-          select(0u, 1u, thin0) |
+          select(0u, 1u, is_thin_plane0) |
           select(0u, 2u, has_disp0) |
           select(0u, 4u, can_multi) |
           select(0u, 64u, track_hit_sun) |
@@ -937,7 +1127,7 @@ fn main(
           inst_ord0 |
           ((mat_slot0 & 0x3ffu) << 12u) |
           (1u << 22u) |
-          select(0u, 1u << 28u, !thin0) |
+          select(0u, 1u << 28u, !is_thin_plane0) |
           select(0u, 1u << 30u, need_world_refl) |
           select(0u, 1u << 31u, need_exact_sun);
       }
@@ -987,6 +1177,8 @@ fn main(
         var q_filter = select(select(0x80000000u | cur_ord, 0xffffffffu, allow_self_reentry), cur_ord, in_medium);
         var q_any = false;
         var q_shadow = false;
+        var thin_screen_fallback = false;
+        var thin_screen_code = 0xffffffffu;
 
         if (phase != 1u) {
           if (phase == 0u) {
@@ -1040,34 +1232,59 @@ fn main(
               q_shadow = true;
             }
           }
-        } else if (!in_medium && !allow_next_glass) {
-          if ((primary_flags & 1u) != 0u && slab_idx == 0u) {
-            let op_rz0 = textureLoad(opaque_depth, vec2i(pixel), 0);
-            if (op_rz0 > 0.0 && op_rz0 < g_rz) {
-              final_code = 0xffffffffu;
-              if (has_pending_refl) {
-                state_bits = (state_bits & ~((1u << 30u) | (3u << 22u))) | (2u << 22u);
-                continue;
+        } else if (!in_medium && (primary_flags & 1u) != 0u && slab_idx == 0u) {
+          // Thin window / parallel-slab pane (ray_d == -v_dir): project Snell-displaced exit ray onto opaque_depth.
+          // When a visible opaque surface lies behind p_exit:
+          //   - !allow_next_glass -> sample full-lit pre_fog_hdr directly (0 CWBVH-8 rays!);
+          //   - allow_next_glass  -> trace TRANSPARENT-ONLY (q_mask = 4u, skips 100% of opaque TLAS subtrees!)
+          //     up to t_opaque: if a 2nd glass lies in front, run exact multi-slab chain; else sample pre_fog_hdr!
+          let clip_e = params.view_proj * vec4f(ray_o, 1.0);
+          if (clip_e.w > 1.0e-4) {
+            let uv_e = (clip_e.xy / clip_e.w) * vec2f(0.5, -0.5) + vec2f(0.5);
+            let exit_rz = clip_e.z / clip_e.w;
+            if (all(uv_e >= vec2f(0.002)) && all(uv_e <= vec2f(0.998)) && exit_rz > 0.0 && exit_rz <= 1.0) {
+              let spx_e = clamp(vec2i(uv_e * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
+              let op_rz_e = textureLoad(opaque_depth, spx_e, 0);
+              if (op_rz_e <= 0.0) {
+                // Sky behind parallel-slab thin glass: opaque_depth == 0 proves no opaque geometry along
+                // exit ray (ray_d == -v_dir); short-circuit directly to escaped sky (0 CWBVH-8 rays!) or
+                // trace transparent-only (q_mask = 4u) if another glass pane can lie behind.
+                if (!allow_next_glass) {
+                  final_code = 0xfffffffeu;
+                  if (has_pending_refl) {
+                    state_bits = (state_bits & ~((1u << 30u) | (3u << 22u))) | (2u << 22u);
+                    continue;
+                  }
+                  if (has_pending_sun) {
+                    state_bits = (state_bits & ~((1u << 31u) | (3u << 22u))) | (3u << 22u);
+                    continue;
+                  }
+                  break;
+                }
+                q_mask = 4u;
+                thin_screen_fallback = true;
+                thin_screen_code = 0xfffffffeu;
+              } else if (op_rz_e < min(exit_rz, g_rz)) {
+                let code_e = 0x80000000u | ((u32(spx_e.y) & 0x3fffu) << 15u) | (u32(spx_e.x) & 0x7fffu);
+                if (!allow_next_glass) {
+                  final_code = code_e;
+                  if (has_pending_refl) {
+                    state_bits = (state_bits & ~((1u << 30u) | (3u << 22u))) | (2u << 22u);
+                    continue;
+                  }
+                  if (has_pending_sun) {
+                    state_bits = (state_bits & ~((1u << 31u) | (3u << 22u))) | (3u << 22u);
+                    continue;
+                  }
+                  break;
+                }
+                let p_op_e = tr_reconstruct_world(vec2u(spx_e), dims, op_rz_e);
+                let t_op_e = max(length(p_op_e - ray_o) - 0.01, 0.002);
+                q_mask = 4u;
+                q_t_max = min(q_t_max, t_op_e);
+                thin_screen_fallback = true;
+                thin_screen_code = code_e;
               }
-              if (has_pending_sun) {
-                state_bits = (state_bits & ~((1u << 31u) | (3u << 22u))) | (3u << 22u);
-                continue;
-              }
-              break;
-            }
-          } else if (false && (primary_flags & 2u) == 0u) {
-            let scr_hit = tr_try_screen_refraction(ray_o, ray_d, dims);
-            if (scr_hit.y > 0.0) {
-              final_code = bitcast<u32>(scr_hit.x);
-              if (has_pending_refl) {
-                state_bits = (state_bits & ~((1u << 30u) | (3u << 22u))) | (2u << 22u);
-                continue;
-              }
-              if (has_pending_sun) {
-                state_bits = (state_bits & ~((1u << 31u) | (3u << 22u))) | (3u << 22u);
-                continue;
-              }
-              break;
             }
           }
         }
@@ -1143,6 +1360,8 @@ fn main(
         var next_tr = 0.0;
         var next_ior = 1.5;
         var next_slab = 0.0;
+        var next_has_disp = false;
+        var next_sigma = vec3f(0.0);
         var next_base = vec3f(1.0);
         if (!in_medium && allow_next_glass && did_hit) {
           let hit_flags = shi_inst_flags(compact_hit.y);
@@ -1154,7 +1373,9 @@ fn main(
               if (next_tr > 0.01) {
                 want_next_glass = true;
                 next_ior = max(next_opt.sigmaAIor.w, 1.0);
+                next_sigma = max(next_opt.sigmaAIor.rgb, vec3f(0.0));
                 next_slab = max(bitcast<f32>(next_opt.optMeta.x), 0.0);
+                next_has_disp = next_slab > 1.0e-5 && clamp(bitcast<f32>(next_opt.optMeta.z), 0.0, 2.0) > 1.0e-4;
                 next_base = unpack4x8unorm(next_opt.surfaceMeta.x).rgb;
               }
             }
@@ -1383,11 +1604,23 @@ fn main(
             extra_rad_rgb9e5 = tr_pack_rgb9e5(prev_ex + add_diff);
           }
           let is_next_thin = next_slab <= 1.0e-5;
+          let is_next_thin_slab = !is_next_thin && next_slab <= 0.05 && !next_has_disp;
           var next_in_med = false;
           if (is_next_thin) {
             let t_sheet_n = (1.0 - f_next) / max(1.0 + f_next, 1.0e-4);
             th_air *= next_base * (next_tr * t_sheet_n);
             ray_o = p_next - next_ng * 0.0005;
+          } else if (is_next_thin_slab) {
+            // Analytical parallel-slab fast path for 2nd-layer thin glazing (<= 5 cm balustrades/railings):
+            // exact Snell exit offset, Beer-Lambert absorption, and dual-interface Fresnel with 0 internal CWBVH rays!
+            let refr_n_raw = refract(ray_d, next_n, 1.0 / next_ior);
+            let refr_n = select(normalize(refr_n_raw), ray_d, dot(refr_n_raw, refr_n_raw) < 1.0e-8);
+            let d_slab_n = next_slab / max(-dot(refr_n, next_n), 0.25);
+            let beer_n = exp(-next_sigma * d_slab_n);
+            let t_slab_n = (1.0 - f_next) / max(1.0 + f_next, 1.0e-4);
+            extra_refl_rgb += th_air * (next_base * (next_tr * (1.0 - f_next) * f_next) * beer_n * 0.85);
+            th_air *= next_base * (next_tr * t_slab_n) * beer_n;
+            ray_o = p_next + refr_n * d_slab_n - next_ng * 0.0004;
           } else {
             th_air *= next_base * (next_tr * (1.0 - f_next));
             let refr_n = refract(ray_d, next_n, 1.0 / next_ior);
@@ -1411,7 +1644,11 @@ fn main(
           continue;
         }
 
-        final_code = select(0xfffffffeu, (compact_hit.y & 0x7ffu) | ((compact_hit.z & 0xfffffu) << 11u), did_hit);
+        if (thin_screen_fallback && !did_hit) {
+          final_code = thin_screen_code;
+        } else {
+          final_code = select(0xfffffffeu, (compact_hit.y & 0x7ffu) | ((compact_hit.z & 0xfffffu) << 11u), did_hit);
+        }
         var queue_hit_sun = has_pending_sun;
         var queue_hit_punc0 = has_pending_punc0;
         if (did_hit && (primary_flags & 64u) != 0u) {
@@ -1872,6 +2109,11 @@ struct SolidGlassParams {
   prev_view_proj: mat4x4f,
 }
 
+struct SolidGlassEnvCube {
+  faces: array<vec4f, 6>,
+  sky_meta: vec4f,
+}
+
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
 @group(0) @binding(1) var glass_gbuf: texture_2d<u32>;
 @group(0) @binding(2) var glass_depth: texture_depth_2d;
@@ -1888,6 +2130,7 @@ ${lightingTerms ? "@group(0) @binding(12) var<storage, read_write> trans_terms: 
 @group(0) @binding(13) var active_tiles_tex: texture_2d<u32>;
 @group(0) @binding(14) var<storage, read> trace_records_in: array<vec4u>;
 @group(0) @binding(15) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(16) var<uniform> env_cube: SolidGlassEnvCube;
 
 fn glass_oct_decode(e: vec2f) -> vec3f {
   var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
@@ -1898,30 +2141,24 @@ fn glass_oct_decode(e: vec2f) -> vec3f {
   return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(max(l2, 1.0e-20)), l2 > 1.0e-20);
 }
 
-var<workgroup> wg_room_v_sky: f32;
-var<workgroup> wg_packed_tile: u32;
-var<workgroup> wg_env_cube: array<vec3f, 6>;
-var<workgroup> wg_probe_dir: array<vec3f, 64>;
-var<workgroup> wg_probe_rad: array<vec3f, 64>;
-
 fn glass_eval_cube_radiance_709(dir_in: vec3f) -> vec3f {
   let nd = normalize(dir_in);
   let nd2 = nd * nd;
-  let cx = wg_env_cube[select(1u, 0u, nd.x >= 0.0)];
-  let cy = wg_env_cube[select(3u, 2u, nd.y >= 0.0)];
-  let cz = wg_env_cube[select(5u, 4u, nd.z >= 0.0)];
+  let cx = env_cube.faces[select(1u, 0u, nd.x >= 0.0)].xyz;
+  let cy = env_cube.faces[select(3u, 2u, nd.y >= 0.0)].xyz;
+  let cz = env_cube.faces[select(5u, 4u, nd.z >= 0.0)].xyz;
   return max(nd2.x * cx + nd2.y * cy + nd2.z * cz, vec3f(0.0));
 }
 
 fn glass_eval_cube_irradiance_709(n_in: vec3f) -> vec3f {
   let n = normalize(n_in);
   let n2 = n * n;
-  let lx = wg_env_cube[select(1u, 0u, n.x >= 0.0)];
-  let ly = wg_env_cube[select(3u, 2u, n.y >= 0.0)];
-  let lz = wg_env_cube[select(5u, 4u, n.z >= 0.0)];
-  let perp_x = 0.125 * (wg_env_cube[2] + wg_env_cube[3] + wg_env_cube[4] + wg_env_cube[5]);
-  let perp_y = 0.125 * (wg_env_cube[0] + wg_env_cube[1] + wg_env_cube[4] + wg_env_cube[5]);
-  let perp_z = 0.125 * (wg_env_cube[0] + wg_env_cube[1] + wg_env_cube[2] + wg_env_cube[3]);
+  let lx = env_cube.faces[select(1u, 0u, n.x >= 0.0)].xyz;
+  let ly = env_cube.faces[select(3u, 2u, n.y >= 0.0)].xyz;
+  let lz = env_cube.faces[select(5u, 4u, n.z >= 0.0)].xyz;
+  let perp_x = 0.125 * (env_cube.faces[2].xyz + env_cube.faces[3].xyz + env_cube.faces[4].xyz + env_cube.faces[5].xyz);
+  let perp_y = 0.125 * (env_cube.faces[0].xyz + env_cube.faces[1].xyz + env_cube.faces[4].xyz + env_cube.faces[5].xyz);
+  let perp_z = 0.125 * (env_cube.faces[0].xyz + env_cube.faces[1].xyz + env_cube.faces[2].xyz + env_cube.faces[3].xyz);
   return max(
     GLASS_PI * (
       n2.x * (0.5 * lx + perp_x) +
@@ -1970,7 +2207,7 @@ fn glass_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
 
 fn glass_sample_sky(dir: vec3f, roughness: f32) -> vec3f {
   let nd = normalize(dir);
-  let room_v_sky = wg_room_v_sky;
+  let room_v_sky = env_cube.sky_meta.x;
   let up_d = normalize(vec3f(nd.x, max(nd.y, 0.008), nd.z));
   let sky_709 = max(
     sample_native_environment_atlas(sky_spec_ibl, linear_sampler, up_d, max(roughness, select(0.35, 0.0, nd.y >= 0.0))) * params.sun_irr_sky_scale.w,
@@ -2055,7 +2292,7 @@ fn glass_eval_diffuse_lit_709(p_world: vec3f, n_surf: vec3f, n_geom: vec3f, albe
   var irrad = vec3f(0.0);
   let has_shv = (params.dims_flags.z & 4u) != 0u && shared_shadow_volume_is_active(shared_shadow_params);
   let shv_probe = select(vec3f(1.0), glass_eval_sun_vis(p_world + n_geom * 0.18), has_shv);
-  let sun_exact_ok = params.sun_dir_active.w > 0.5 && wg_room_v_sky > 0.15 && exact_sun != 0u;
+  let sun_exact_ok = params.sun_dir_active.w > 0.5 && env_cube.sky_meta.x > 0.15 && exact_sun != 0u;
   let sun_probe = select(shv_probe, select(vec3f(0.0), vec3f(1.0), exact_sun == 2u), sun_exact_ok);
   if (params.sun_dir_active.w > 0.5) {
     let sun_dir = normalize(params.sun_dir_active.xyz);
@@ -2240,7 +2477,7 @@ ${
   var rad_709 = emissive + glass_eval_diffuse_lit_709(p_hit, n_s, n_g, diff_albedo, exact_sun, exact_punc0);
   if (params.sun_dir_active.w > 0.5 && rough < 0.65) {
     let sun_dir = normalize(params.sun_dir_active.xyz);
-    let sun_exact_ok = wg_room_v_sky > 0.15 && exact_sun != 0u;
+    let sun_exact_ok = env_cube.sky_meta.x > 0.15 && exact_sun != 0u;
     let sun_vis = select(glass_eval_sun_vis(p_hit + n_g * 0.18), select(vec3f(0.0), vec3f(1.0), exact_sun == 2u), sun_exact_ok);
     rad_709 += params.sun_irr_sky_scale.rgb * sun_vis * glass_ggx_spec(n_s, view_to_eye, sun_dir, rough, spec_f0);
   }
@@ -2275,96 +2512,9 @@ fn main(
   let dims = params.dims_flags.xy;
   let cam_pos = params.camera_pos_exposure.xyz;
   let pre_exp = max(params.camera_pos_exposure.w, 1.0e-6);
-  if (lid == 0u) {
-    wg_packed_tile = textureLoad(active_tiles_tex, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;
-    var rv = 1.0;
-    if ((params.dims_flags.z & 4u) != 0u && shared_shadow_volume_is_active(shared_shadow_params)) {
-      rv = clamp(textureSampleLevel(shared_shadow_vol, linear_sampler, vec3f(0.5, 0.5, 0.30), 0.0).a, 0.0, 1.0);
-    }
-    wg_room_v_sky = rv;
-  }
-  {
-    let gx = lid & 7u;
-    let gy = lid >> 3u;
-    let uv_env = (vec2f(f32(gx) + 0.5, f32(gy) + 0.5)) * 0.125;
-    let spx_env = clamp(vec2i(uv_env * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
-    let rz_env = textureLoad(opaque_depth, spx_env, 0);
-    var d_env = vec3f(0.0, 1.0, 0.0);
-    var l_env = vec3f(0.0);
-    if (rz_env > 0.0 && rz_env <= 1.0) {
-      let p_env = glass_reconstruct_world(vec2u(spx_env), dims, rz_env);
-      let dv = p_env - cam_pos;
-      let dl2 = dot(dv, dv);
-      d_env = select(vec3f(0.0, 0.0, -1.0), dv * inverseSqrt(max(dl2, 1.0e-12)), dl2 > 1.0e-10);
-      l_env = clamp(
-        eengine_linear_rec2020_to_rec709(textureLoad(pre_fog_hdr, spx_env, 0).rgb) / pre_exp,
-        vec3f(0.0),
-        vec3f(4.0)
-      );
-    } else {
-      let p_far = glass_reconstruct_world(vec2u(spx_env), dims, 1.0e-4);
-      let dv = p_far - cam_pos;
-      let dl2 = dot(dv, dv);
-      d_env = select(vec3f(0.0, 1.0, 0.0), dv * inverseSqrt(max(dl2, 1.0e-12)), dl2 > 1.0e-10);
-      l_env = clamp(
-        sample_native_environment_atlas(sky_spec_ibl, linear_sampler, d_env, 0.35) * params.sun_irr_sky_scale.w,
-        vec3f(0.0),
-        vec3f(4.0)
-      );
-    }
-    wg_probe_dir[lid] = d_env;
-    wg_probe_rad[lid] = l_env;
-  }
-  workgroupBarrier();
 
-  if (lid < 6u) {
-    let axis_d = select(
-      select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0), lid == 5u),
-      select(
-        select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, -1.0, 0.0), lid == 3u),
-        select(vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), lid == 1u),
-        lid < 2u
-      ),
-      lid < 4u
-    );
-    var sum_rad = vec3f(0.0);
-    var sum_w = 0.0;
-    var mean_rad = vec3f(0.0);
-    var ground_sum = vec3f(0.0);
-    var ground_w = 0.0;
-    for (var k = 0u; k < 64u; k++) {
-      let pr = wg_probe_rad[k];
-      let pd = wg_probe_dir[k];
-      mean_rad += pr;
-      let w = max(dot(pd, axis_d), 0.0);
-      sum_rad += pr * w;
-      sum_w += w;
-      let gw_raw = max(-pd.y, 0.0);
-      let gw = gw_raw * gw_raw;
-      ground_sum += pr * gw;
-      ground_w += gw;
-    }
-    mean_rad *= (1.0 / 64.0);
-    let ground_rad = select(mean_rad, ground_sum / max(ground_w, 1.0e-4), ground_w > 0.08);
-    let sky_axis = max(
-      sample_native_environment_atlas_mip(sky_diff_ibl, linear_sampler, axis_d, 0u) * params.sun_irr_sky_scale.w * GLASS_INV_PI,
-      vec3f(0.0)
-    ) * wg_room_v_sky;
-    // Hemisphere-aware outdoor fallback: horizontal axes (+Z behind camera, +/-X) see 50% sky + 50% sunlit ground bounce,
-    // nadir (-Y) sees ground bounce, zenith (+Y) sees sky dome.
-    let outdoor_fb = select(
-      select(0.5 * sky_axis + 0.5 * ground_rad, ground_rad, axis_d.y < -0.5),
-      sky_axis,
-      axis_d.y > 0.5
-    );
-    let fallback_axis = mix(mean_rad * 0.88, outdoor_fb, wg_room_v_sky);
-    let fit_axis = sum_rad / max(sum_w, 1.0e-4);
-    let conf = clamp(sum_w * 0.14, 0.0, 1.0);
-    wg_env_cube[lid] = mix(fallback_axis, fit_axis, conf);
-  }
-  workgroupBarrier();
-
-  let packed_tile = wg_packed_tile;
+  // Environment cube & room_v_sky are precomputed ONCE per frame in solidGlassEnvProbeWgsl (0 per-tile barrier/DRAM probe!).
+  let packed_tile = textureLoad(active_tiles_tex, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;
   let tile8_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
   let local_xy = vec2u(lid & 7u, lid >> 3u);
   let pixel = tile8_xy * 8u + local_xy;
@@ -2780,8 +2930,13 @@ fn main(
 
   var diff_contrib = vec3f(0.0);
   if (transmission < 0.999) {
-    let sh_e = glass_sharc_lookup_irradiance(p_entry + ng1 * 0.03, n1);
-    let ind_irr_709 = select(glass_eval_cube_irradiance_709(n1), sh_e.rgb, sh_e.w > 0.5);
+    // Clear architectural glass / optical crystal (transmission >= 0.88, <= 12% diffuse) uses the
+    // hoisted 128-B uniform env cube (0 DRAM hash probes); frosted/semi-opaque glass (< 0.88) queries SHaRC.
+    var ind_irr_709 = glass_eval_cube_irradiance_709(n1);
+    if (transmission < 0.88) {
+      let sh_e = glass_sharc_lookup_irradiance(p_entry + ng1 * 0.03, n1);
+      ind_irr_709 = select(ind_irr_709, sh_e.rgb, sh_e.w > 0.5);
+    }
     let diff_709 = base_col * (direct_diff_irr_709 + ind_irr_709) * GLASS_INV_PI;
     let diff_2020 = eengine_linear_rec709_to_rec2020_fp16_safe(max(diff_709, vec3f(0.0))) * pre_exp;
     diff_contrib = (1.0 - r_front) * (1.0 - transmission) * diff_2020;

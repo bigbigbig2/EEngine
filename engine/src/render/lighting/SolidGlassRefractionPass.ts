@@ -17,8 +17,10 @@ import {
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
   packSolidGlassParams,
+  SOLID_GLASS_ENV_CUBE_BYTES,
   SOLID_GLASS_PARAMS_BYTES,
   solidGlassClassifyTilesWgsl,
+  solidGlassEnvProbeWgsl,
   solidGlassRefractionWgsl,
   solidGlassTraceWgsl,
   type SolidGlassPunctualLightInput
@@ -107,6 +109,8 @@ export interface SolidGlassRefractionEncodeInput {
   readonly maxActiveTilesHint?: number;
   /** 32-bit horizontal screen-column mask where >=2 refractive AABBs overlap or a non-convex mesh projects. */
   readonly nestedColsMask?: number;
+  /** True when >=2 refractive objects are visible in the frustum (enables lateral prism TIR multi-slab on thick solids). */
+  readonly hasMultipleRefractives?: boolean;
   readonly revertGlassImprovements?: boolean;
   /** Capture-only transmission delta buffer (`width * height * 8 B`); null/undefined in production. */
   readonly transmissionTermsBuffer?: GPUBuffer | null;
@@ -122,6 +126,7 @@ export interface SolidGlassRefractionEncodeInput {
 
 export class SolidGlassRefractionPass {
   private readonly classifyPipelines = new Map<boolean, ClassifyPipelineEntry>();
+  private envProbePipelineEntry: ClassifyPipelineEntry | null = null;
   private tracePipelineEntry: TracePipelineEntry | null = null;
   private readonly pipelines = new Map<string, PipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
@@ -130,6 +135,7 @@ export class SolidGlassRefractionPass {
 
   private linearSamplerObj: GPUSampler | null = null;
   private paramsBuf: GPUBuffer | null = null;
+  private envCubeBuf: GPUBuffer | null = null;
   private activeTilesTex: GPUTexture | null = null;
   private activeTilesView: GPUTextureView | null = null;
   private indirectArgsBuf: GPUBuffer | null = null;
@@ -166,6 +172,7 @@ export class SolidGlassRefractionPass {
     }
     return (
       SOLID_GLASS_PARAMS_BYTES +
+      SOLID_GLASS_ENV_CUBE_BYTES +
       ACTIVE_TILES_TEX_BYTES +
       INDIRECT_ARGS_BYTES +
       8 +
@@ -226,6 +233,7 @@ export class SolidGlassRefractionPass {
   releaseResources(immediate = false): void {
     if (
       this.paramsBuf === null &&
+      this.envCubeBuf === null &&
       this.activeTilesTex === null &&
       this.indirectArgsBuf === null &&
       this.neutralSkyTex === null &&
@@ -238,6 +246,7 @@ export class SolidGlassRefractionPass {
       return;
     }
     this.releaseTracked(this.paramsBuf, immediate);
+    this.releaseTracked(this.envCubeBuf, immediate);
     this.releaseTracked(this.activeTilesTex, immediate);
     this.releaseTracked(this.indirectArgsBuf, immediate);
     this.releaseTracked(this.neutralSkyTex, immediate);
@@ -247,6 +256,7 @@ export class SolidGlassRefractionPass {
     this.releaseTracked(this.dummyVmotionOutTex, immediate);
     this.releaseTracked(this.traceRecordsBuf, immediate);
     this.paramsBuf = null;
+    this.envCubeBuf = null;
     this.activeTilesTex = null;
     this.activeTilesView = null;
     this.indirectArgsBuf = null;
@@ -266,6 +276,7 @@ export class SolidGlassRefractionPass {
 
   private ensureResources(): {
     readonly paramsBuf: GPUBuffer;
+    readonly envCubeBuf: GPUBuffer;
     readonly activeTilesView: GPUTextureView;
     readonly indirectArgsBuf: GPUBuffer;
     readonly linearSampler: GPUSampler;
@@ -293,6 +304,13 @@ export class SolidGlassRefractionPass {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
       this.track(this.paramsBuf, "buffer", SOLID_GLASS_PARAMS_BYTES, this.paramsBuf.label);
+
+      this.envCubeBuf = this.device.createBuffer({
+        label: "SolidGlassRefraction/env cube",
+        size: SOLID_GLASS_ENV_CUBE_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM
+      });
+      this.track(this.envCubeBuf, "buffer", SOLID_GLASS_ENV_CUBE_BYTES, this.envCubeBuf.label);
 
       this.activeTilesTex = this.device.createTexture({
         label: "SolidGlassRefraction/active tiles 256x256 r32uint",
@@ -373,6 +391,7 @@ export class SolidGlassRefractionPass {
     }
     return {
       paramsBuf: this.paramsBuf,
+      envCubeBuf: this.envCubeBuf!,
       activeTilesView: this.activeTilesView!,
       indirectArgsBuf: this.indirectArgsBuf!,
       linearSampler: this.linearSamplerObj,
@@ -427,7 +446,7 @@ export class SolidGlassRefractionPass {
         { binding: 3, visibility: COMPUTE, texture: { sampleType: "depth" } },
         { binding: 4, visibility: COMPUTE, texture: { sampleType: "uint" } },
         { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
-        { binding: 6, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } }
+        { binding: 6, visibility: COMPUTE, buffer: { type: "uniform" } }
       ]
     });
     const g1Layout = this.device.createBindGroupLayout({
@@ -469,6 +488,58 @@ export class SolidGlassRefractionPass {
       });
     Object.assign(entry, { ready });
     this.tracePipelineEntry = entry;
+    return entry;
+  }
+
+  private ensureEnvProbePipeline(
+    priority = PipelineCompilationPriority.Normal
+  ): ClassifyPipelineEntry {
+    if (this.envProbePipelineEntry !== null) {
+      return this.envProbePipelineEntry;
+    }
+    const layout = this.device.createBindGroupLayout({
+      label: "SolidGlassRefraction/env-probe-g0",
+      entries: [
+        { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 3, visibility: COMPUTE, texture: { sampleType: "float" } },
+        { binding: 4, visibility: COMPUTE, texture: { sampleType: "float" } },
+        { binding: 5, visibility: COMPUTE, sampler: { type: "filtering" } },
+        { binding: 6, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 7, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 8, visibility: COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const entry: ClassifyPipelineEntry = { layout, ready: Promise.resolve() };
+    const code = solidGlassEnvProbeWgsl();
+    const ready = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        async () => {
+          const module = this.device.createShaderModule({
+            label: "SolidGlassRefraction/env-probe",
+            code
+          });
+          return await this.device.createComputePipelineAsync({
+            label: "SolidGlassRefraction/env-probe",
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+            compute: { module, entryPoint: "main" }
+          });
+        },
+        "SolidGlassRefraction/env-probe",
+        priority
+      )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.envProbePipelineEntry === entry) {
+          this.envProbePipelineEntry = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.envProbePipelineEntry = entry;
     return entry;
   }
 
@@ -562,10 +633,11 @@ export class SolidGlassRefractionPass {
     const withSharc = Boolean(options.withSharc && options.withCwbvh && maxStorage >= sharcNeeded);
     const key = this.pipelineKey(options.withCwbvh, options.withFog, lightingTerms, withSharc);
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, priority);
+    const envProbeEntry = this.ensureEnvProbePipeline(priority);
     const traceWait = options.withCwbvh ? this.ensureTracePipeline(priority).ready : Promise.resolve();
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
-      return Promise.all([classifyEntry.ready, traceWait, existing.ready]).then(() => undefined);
+      return Promise.all([classifyEntry.ready, envProbeEntry.ready, traceWait, existing.ready]).then(() => undefined);
     }
     const g0Entries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
@@ -585,7 +657,8 @@ export class SolidGlassRefractionPass {
         : []),
       { binding: 13, visibility: COMPUTE, texture: { sampleType: "uint" } },
       { binding: 14, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 15, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
+      { binding: 15, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+      { binding: 16, visibility: COMPUTE, buffer: { type: "uniform" } }
     ];
     const read = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -717,6 +790,7 @@ export class SolidGlassRefractionPass {
         skyScale: input.skyScale,
         maxActiveTiles: traceRec.maxTiles,
         nestedColsMask: input.nestedColsMask,
+        hasMultipleRefractives: input.hasMultipleRefractives,
         punctualLights: input.punctualLights,
         revertDoubleFog: revert,
         revertOffscreenSky: revert,
@@ -778,7 +852,8 @@ export class SolidGlassRefractionPass {
         : []),
       { binding: 13, resource: res.activeTilesView },
       { binding: 14, resource: { buffer: traceRec.buf } },
-      { binding: 15, resource: opticalVmotionOutView }
+      { binding: 15, resource: opticalVmotionOutView },
+      { binding: 16, resource: { buffer: res.envCubeBuf } }
     ];
     const g0 = this.bindGroups.create(this.device, {
       layout: entry.layouts[0]!,
@@ -814,7 +889,7 @@ export class SolidGlassRefractionPass {
           { binding: 3, resource: opaqueDepthView },
           { binding: 4, resource: res.activeTilesView },
           { binding: 5, resource: { buffer: traceRec.buf } },
-          { binding: 6, resource: input.sharedShadow?.view ?? res.neutralShvView }
+          { binding: 6, resource: { buffer: res.envCubeBuf } }
         ]
       });
     } else {
@@ -862,13 +937,35 @@ export class SolidGlassRefractionPass {
       );
     }
 
-    // Stage 1: Lightweight 8x8 tile classifier (~10 VGPR, 0 BVH).
+    const envProbeEntry = this.ensureEnvProbePipeline(PipelineCompilationPriority.Normal);
+    if (envProbeEntry.pipeline === undefined) {
+      return false;
+    }
+    const envProbeG0 = this.bindGroups.create(this.device, {
+      layout: envProbeEntry.layout,
+      entries: [
+        { binding: 0, resource: { buffer: res.paramsBuf } },
+        { binding: 1, resource: preFogTex.createView() },
+        { binding: 2, resource: opaqueDepthView },
+        { binding: 3, resource: input.skySpecIbl ?? res.neutralSkyView },
+        { binding: 4, resource: input.skyDiffIbl ?? res.neutralSkyView },
+        { binding: 5, resource: res.linearSampler },
+        { binding: 6, resource: input.sharedShadow?.view ?? res.neutralShvView },
+        { binding: 7, resource: { buffer: input.sharedShadow?.params ?? res.neutralShvParams } },
+        { binding: 8, resource: { buffer: res.envCubeBuf } }
+      ]
+    });
+
+    // Stage 1: Lightweight 8x8 tile classifier (~10 VGPR, 0 BVH) + 1-WG frame-wide 64-probe env cube.
     const classifyPass = beginNativeComputePass(input.command.gpu_encoder, 386, {
       label: "Transparency/SolidGlassRefract"
     });
     classifyPass.setPipeline(classifyEntry.pipeline);
     classifyPass.setBindGroup(0, classifyG0);
     classifyPass.dispatchWorkgroups(Math.ceil(input.width / 16), Math.ceil(input.height / 16));
+    classifyPass.setPipeline(envProbeEntry.pipeline);
+    classifyPass.setBindGroup(0, envProbeG0);
+    classifyPass.dispatchWorkgroups(1);
     classifyPass.end();
 
     // Stage 2A: Pure geometry & Fresnel CWBVH-8 refraction/reflection trace (0 samplers, 0 SHaRC, 0 Froxel -> zero VGPR spill).
@@ -906,6 +1003,7 @@ export class SolidGlassRefractionPass {
     this.destroyed = true;
     this.releaseResources(true);
     this.classifyPipelines.clear();
+    this.envProbePipelineEntry = null;
     this.tracePipelineEntry = null;
     this.pipelines.clear();
     this.bindGroups.clear();

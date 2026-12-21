@@ -105,10 +105,8 @@ interface ScreenProbeCorePipelines {
   readonly edgeStabilize: GPUComputePipeline;
 }
 
-interface ScreenProbeCwbvh8Pipeline {
+interface ScreenProbeCwbvh8TracePipeline {
   readonly tracePipeline: GPUComputePipeline;
-  readonly shadePipelinePhys: GPUComputePipeline;
-  readonly shadePipelineAuth: GPUComputePipeline;
   readonly g0Layout: GPUBindGroupLayout;
   readonly g1Layout: GPUBindGroupLayout;
 }
@@ -120,7 +118,8 @@ interface ScreenProbeOctPipelines {
 }
 
 const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
-const cwbvh8PipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCwbvh8Pipeline | null>>();
+const cwbvh8TracePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCwbvh8TracePipeline | null>>();
+const cwbvh8ShadePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
 const sdfWorldTraceCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const octPipelineCache = new WeakMap<GPUDevice, Map<4 | 8, Promise<ScreenProbeOctPipelines>>>();
 const octSpatialShPipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
@@ -146,14 +145,14 @@ function compileCompute(
   );
 }
 
-function compileCwbvh8Pipeline(
+function compileCwbvh8TracePipeline(
   device: GPUDevice,
   priority = PipelineCompilationPriority.Normal
-): Promise<ScreenProbeCwbvh8Pipeline | null> {
+): Promise<ScreenProbeCwbvh8TracePipeline | null> {
   if ((device.limits?.maxStorageBuffersPerShaderStage ?? 8) < 14) {
     return Promise.resolve(null);
   }
-  let pending = cwbvh8PipelineCache.get(device);
+  let pending = cwbvh8TracePipelineCache.get(device);
   if (pending === undefined) {
     const C = GPUShaderStage.COMPUTE;
     const g0Layout = device.createBindGroupLayout({
@@ -191,8 +190,8 @@ function compileCwbvh8Pipeline(
       bindGroupLayouts: [g0Layout, g1Layout],
     });
     const queue = PipelineCompilationQueue.forDevice(device);
-    pending = Promise.all([
-      queue.run(
+    pending = queue
+      .run(
         () =>
           device.createComputePipelineAsync({
             label: "GI/screen probe world trace CWBVH-8",
@@ -201,31 +200,42 @@ function compileCwbvh8Pipeline(
           }),
         "GI/screen probe world trace CWBVH-8",
         priority
-      ),
-      compileCompute(
-        device,
-        "GI/screen probe world shade CWBVH-8 (physical)",
-        giScreenProbeWorldShadeCwbvh8Wgsl(true),
-        "gi_screen_probe_world_shade_cwbvh8",
-        priority
-      ),
-      compileCompute(
-        device,
-        "GI/screen probe world shade CWBVH-8 (authored)",
-        giScreenProbeWorldShadeCwbvh8Wgsl(false),
-        "gi_screen_probe_world_shade_cwbvh8",
-        priority
-      ),
-    ]).then(([tracePipeline, shadePipelinePhys, shadePipelineAuth]) => ({
-      tracePipeline,
-      shadePipelinePhys,
-      shadePipelineAuth,
-      g0Layout,
-      g1Layout,
-    }));
-    cwbvh8PipelineCache.set(device, pending);
+      )
+      .then((tracePipeline) => ({
+        tracePipeline,
+        g0Layout,
+        g1Layout,
+      }));
+    cwbvh8TracePipelineCache.set(device, pending);
     void pending.catch(() => {
-      cwbvh8PipelineCache.delete(device);
+      cwbvh8TracePipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileCwbvh8ShadePipeline(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  let byPhys = cwbvh8ShadePipelineCache.get(device);
+  if (byPhys === undefined) {
+    byPhys = new Map();
+    cwbvh8ShadePipelineCache.set(device, byPhys);
+  }
+  let pending = byPhys.get(physical);
+  if (pending === undefined) {
+    pending = compileCompute(
+      device,
+      `GI/screen probe world shade CWBVH-8 (${physical ? "physical" : "authored"})`,
+      giScreenProbeWorldShadeCwbvh8Wgsl(physical),
+      "gi_screen_probe_world_shade_cwbvh8",
+      priority
+    );
+    byPhys.set(physical, pending);
+    void pending.catch(() => {
+      if (byPhys!.get(physical) === pending) byPhys!.delete(physical);
     });
   }
   return pending;
@@ -479,7 +489,8 @@ export class GiScreenProbes {
   private noiseBuffer: GPUBuffer | null = null;
   private noiseHandle: ResourceHandle | null = null;
   private pipelines: ScreenProbeCorePipelines | null = null;
-  private cwbvh8Pipeline: ScreenProbeCwbvh8Pipeline | null = null;
+  private cwbvh8Pipeline: ScreenProbeCwbvh8TracePipeline | null = null;
+  private readonly cwbvh8ShadePipelines = new Map<boolean, GPUComputePipeline>();
   private sdfWorldTracePipeline: GPUComputePipeline | null = null;
   private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
   private readonly octSpatialShPipelines = new Map<string, GPUComputePipeline>();
@@ -547,9 +558,16 @@ export class GiScreenProbes {
     priority = PipelineCompilationPriority.Background
   ): Promise<void> {
     void loadSssrNoiseTables().catch(() => undefined);
+    const canCwbvh8 = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+    // LPT order: start the heaviest CWBVH-8 world shade shader first at Normal priority so it never forms a cold-start tail.
     return Promise.all([
+      ...(canCwbvh8
+        ? [
+            compileCwbvh8ShadePipeline(device, options.physical, PipelineCompilationPriority.Normal),
+            compileCwbvh8TracePipeline(device, priority),
+          ]
+        : []),
       compileCorePipelines(device, priority),
-      compileCwbvh8Pipeline(device, priority),
       compileOctPipelines(device, options.octSize, priority),
       compileOctSpatialShPipeline(device, options.octSize, options.physical, priority),
     ]).then(() => undefined);
@@ -567,13 +585,17 @@ export class GiScreenProbes {
     });
     owner.trackJob(coreJob, "core");
     const canCwbvh8 = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+    const physList: readonly boolean[] = initial?.physical !== undefined ? [initial.physical] : [false, true];
     if (canCwbvh8) {
-      // Primary M3 Merged-CWBVH-8 probe trace+shade compiles at Normal (~2.5s); legacy SDF trace compiles in Background.
-      const cwbvhJob = compileCwbvh8Pipeline(device, PipelineCompilationPriority.Normal).then((compiled) => {
+      // Primary M3 Merged-CWBVH-8 probe trace + active-sky shade compile at Normal; unused sky variant compiles lazily on demand.
+      const cwbvhJob = compileCwbvh8TracePipeline(device, PipelineCompilationPriority.Normal).then((compiled) => {
         if (owner.stopped) return;
         owner.cwbvh8Pipeline = compiled;
       });
-      owner.trackJob(cwbvhJob, "cwbvh8");
+      owner.trackJob(cwbvhJob, "cwbvh8-trace");
+      for (const phys of physList) {
+        owner.ensureCwbvh8ShadeVariant(phys);
+      }
       const sdfJob = compileSdfWorldTracePipeline(device, PipelineCompilationPriority.Background).then((compiled) => {
         if (owner.stopped) return;
         owner.sdfWorldTracePipeline = compiled;
@@ -587,7 +609,6 @@ export class GiScreenProbes {
       owner.trackJob(sdfJob, "sdf-fallback");
     }
     const octSizes: readonly (4 | 8)[] = initial?.octSize !== undefined ? [initial.octSize] : [4, 8];
-    const physList: readonly boolean[] = initial?.physical !== undefined ? [initial.physical] : [false, true];
     for (const octSize of octSizes) {
       owner.ensureOctVariant(octSize);
       for (const phys of physList) {
@@ -630,6 +651,23 @@ export class GiScreenProbes {
       .then((compiled) => {
         if (this.stopped) return;
         this.octPipelines.set(octSize, compiled);
+      })
+      .finally(() => {
+        this.pendingVariants.delete(key);
+      });
+    this.trackJob(job, key);
+  }
+
+  private ensureCwbvh8ShadeVariant(physical: boolean): void {
+    const key = `cwbvh8-shade:${physical ? "phys" : "auth"}`;
+    if (this.stopped || this.cwbvh8ShadePipelines.has(physical) || this.pendingVariants.has(key)) {
+      return;
+    }
+    this.pendingVariants.add(key);
+    const job = compileCwbvh8ShadePipeline(this.device, physical, PipelineCompilationPriority.Normal)
+      .then((compiled) => {
+        if (this.stopped) return;
+        this.cwbvh8ShadePipelines.set(physical, compiled);
       })
       .finally(() => {
         this.pendingVariants.delete(key);
@@ -1411,8 +1449,13 @@ export class GiScreenProbes {
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;
     const cwbvhPipe = this.cwbvh8Pipeline;
+    const cwbvhShadePipe = this.cwbvh8ShadePipelines.get(physical) ?? null;
+    if (cwbvhPipe !== null && cwbvhShadePipe === null) {
+      this.ensureCwbvh8ShadeVariant(physical);
+    }
     const cwbvh8Active =
       cwbvhPipe !== null &&
+      cwbvhShadePipe !== null &&
       input.query != null &&
       input.query.shadowInlineReady &&
       !captureAmortizationOff("revert.m3-gi-cwbvh8");
@@ -1657,9 +1700,7 @@ export class GiScreenProbes {
     const worldTraceCwbvhG1 = cwbvh8Active
       ? input.query!.encodeInlineShadowGroup(command, cwbvhPipe!.g1Layout)
       : null;
-    const shadePipe = cwbvh8Active
-      ? (physical ? cwbvhPipe!.shadePipelinePhys : cwbvhPipe!.shadePipelineAuth)
-      : null;
+    const shadePipe = cwbvh8Active ? cwbvhShadePipe : null;
     const worldShadeCwbvhG0 = shadePipe !== null
       ? this.bindGroups.create(this.device, {
           label: "GI/screen world shade CWBVH-8 io g0",

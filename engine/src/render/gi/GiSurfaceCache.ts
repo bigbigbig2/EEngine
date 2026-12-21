@@ -505,6 +505,49 @@ async function compileSplitTraceShared(
   return pending;
 }
 
+const splitShadeCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
+
+async function compileSplitShade(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  let byPhys = splitShadeCache.get(device);
+  if (byPhys === undefined) {
+    byPhys = new Map();
+    splitShadeCache.set(device, byPhys);
+  }
+  let pending = byPhys.get(physical);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const { group1, splitGroup0Shade, splitGroup3Shade } = sharedBufferLayouts(device);
+    const group2 = environmentLayout(device, physical);
+    const shadeModule = device.createShaderModule({
+      label: `GI surface cache split shade (physical=${physical})`,
+      code: giSurfaceCacheSplitShadeWgsl(physical),
+    });
+    const shadeLayout = device.createPipelineLayout({
+      label: `GI surface cache split shade layout (physical=${physical})`,
+      bindGroupLayouts: [splitGroup0Shade, group1, group2, splitGroup3Shade],
+    });
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label: "GI surface cache gi_sc_split_shade",
+          layout: shadeLayout,
+          compute: { module: shadeModule, entryPoint: "gi_sc_split_shade" },
+        }),
+      "GI/surface cache gi_sc_split_shade",
+      priority
+    );
+    byPhys.set(physical, pending);
+    void pending.catch(() => {
+      if (byPhys!.get(physical) === pending) byPhys!.delete(physical);
+    });
+  }
+  return pending;
+}
+
 async function compileSplit(
   device: GPUDevice,
   physical: boolean,
@@ -523,27 +566,17 @@ async function compileSplit(
     const {
       group1,
       splitGroup0Raygen,
-      splitGroup0Shade,
       splitGroup3Raygen,
       splitGroup3RaygenVsm,
-      splitGroup3Shade,
     } = sharedBufferLayouts(device);
     const group2 = environmentLayout(device, physical);
     const raygenModule = device.createShaderModule({
       label: `GI surface cache split raygen (physical=${physical}, sunVsm=${sunVsm})`,
       code: giSurfaceCacheSplitRaygenWgsl(physical, sunVsm),
     });
-    const shadeModule = device.createShaderModule({
-      label: `GI surface cache split shade (physical=${physical})`,
-      code: giSurfaceCacheSplitShadeWgsl(physical),
-    });
     const raygenLayout = device.createPipelineLayout({
       label: `GI surface cache split raygen layout (physical=${physical}, sunVsm=${sunVsm})`,
       bindGroupLayouts: [splitGroup0Raygen, group1, group2, sunVsm ? splitGroup3RaygenVsm : splitGroup3Raygen],
-    });
-    const shadeLayout = device.createPipelineLayout({
-      label: `GI surface cache split shade layout (physical=${physical})`,
-      bindGroupLayouts: [splitGroup0Shade, group1, group2, splitGroup3Shade],
     });
     const run = (module: GPUShaderModule, entryPoint: string, layout: GPUPipelineLayout) =>
       compile.run(
@@ -551,11 +584,13 @@ async function compileSplit(
         `GI/surface cache ${entryPoint}`,
         priority
       );
+    // LPT order: start the heaviest split shade shader at Normal priority FIRST so it never sits behind smaller Background jobs.
+    const shadePromise = compileSplitShade(device, physical, PipelineCompilationPriority.Normal);
     pending = Promise.all([
       compileSplitTraceShared(device, priority),
       run(raygenModule, "gi_sc_split_raygen", raygenLayout),
       run(raygenModule, "gi_sc_split_sort_scatter", raygenLayout),
-      run(shadeModule, "gi_sc_split_shade", shadeLayout),
+      shadePromise,
     ]).then(([[reset, sortPrep, cwbvh8Trace], raygen, sortScatter, shade]) => ({
       reset,
       raygen,
@@ -901,14 +936,11 @@ export class GiSurfaceCache extends GiGpuOwner {
     priority = PipelineCompilationPriority.Background
   ): Promise<void> {
     return Promise.all([
+      ...((device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS
+        ? [compileSplit(device, physical, priority, physical)]
+        : [compileLegacy(device, physical, priority, false)]),
       GiExactTrace.prewarm(device, priority),
       compileCore(device, physical, priority),
-      ...((device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS
-        ? [
-            compileSplit(device, physical, priority, false),
-            compileSplit(device, physical, priority, true),
-          ]
-        : [compileLegacy(device, physical, priority, false)]),
       compileClamp(device, priority),
     ]).then(() => undefined);
   }
@@ -959,8 +991,8 @@ export class GiSurfaceCache extends GiGpuOwner {
           })
       );
       if (canSplit) {
-        // Primary M3 CWBVH-8 split path compiles at Normal (~1.6s); legacy SDF fallback compiles in Background.
-        owner.ensureSplitVariant(physical, false, PipelineCompilationPriority.Normal);
+        // Primary M3 CWBVH-8 split path compiles at Normal (matching prewarm sunVsm=physical); legacy SDF compiles in Background.
+        owner.ensureSplitVariant(physical, physical, PipelineCompilationPriority.Normal);
         owner.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Background);
       } else {
         owner.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Normal);
@@ -1399,12 +1431,17 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (this.stepBurstSteps > 0) {
       this.stepBurstSteps--;
     }
+    const cwbvhActiveForSettle = !revertCwbvh8 && input.query.shadowInlineReady;
+    const rampEndSteps =
+      cwbvhActiveForSettle && !revertRooflineSplit ? 96 : GI_SURFACE_CACHE_RAMP_END_STEPS;
+    const coldWarmupSteps =
+      cwbvhActiveForSettle && !revertRooflineSplit ? 48 : GI_SURFACE_CACHE_RAMP_START_STEPS;
     const sharcSteady =
       queueFix &&
       !captureAmortizationOff("gi.surface-cache-birth") &&
       !captureAmortizationOff("revert.gi-cache-rate") &&
       respCode === 0 &&
-      settledStillSteps >= GI_SURFACE_CACHE_RAMP_END_STEPS &&
+      settledStillSteps >= rampEndSteps &&
       this.dirtyBurstSteps === 0 &&
       !activeStepBurst &&
       this.sunEpochBurstSteps === 0;
@@ -1421,7 +1458,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     const initialColdWarmup =
       stationaryFull &&
       !sharcSteady &&
-      settledStillSteps < GI_SURFACE_CACHE_RAMP_END_STEPS &&
+      settledStillSteps < coldWarmupSteps &&
       this.dirtyBurstSteps === 0 &&
       dirtyCount === 0;
     const updateBudget =
@@ -1439,7 +1476,19 @@ export class GiSurfaceCache extends GiGpuOwner {
       multiRay &&
       (runStepBurstBounce ||
         (cameraStill && (!sharcSteady || this.dirtyBurstSteps > 0 || activeStepBurst || respCode !== 0)));
-    const raysPerUpdate = multiRayStep ? (smoothMotionBurst ? 2 : GI_SURFACE_CACHE_K_STILL) : 1;
+    const cwbvhPostWarmupRamp =
+      cwbvhActiveForSettle &&
+      !revertRooflineSplit &&
+      !activeStepBurst &&
+      respCode === 0 &&
+      settledStillSteps >= coldWarmupSteps &&
+      this.dirtyBurstSteps === 0 &&
+      dirtyCount === 0;
+    const raysPerUpdate = multiRayStep
+      ? smoothMotionBurst || cwbvhPostWarmupRamp
+        ? 2
+        : GI_SURFACE_CACHE_K_STILL
+      : 1;
     const windowEnabled = multiRayStep && !captureAmortizationOff("revert.gi-cache-window");
     const shortWindow = windowEnabled && !queueFix && settledStillSteps < GI_SURFACE_CACHE_CONVERGE_STEPS;
     // Hold 8 rays while World SDF is still draining and for the first 92 settled still steps thereafter,
@@ -1552,7 +1601,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       if (dirtyCount > 0) {
         this.staticIdleFrames = 0;
       }
-      if (sdfBacklog === 0) this.stationarySteps++;
+      // When Merged-CWBVH-8 split tracing is active, SurfaceCache does not sample World SDF at all,
+      // so stationary convergence must not stall waiting for background World SDF streaming backlog.
+      if (cwbvhActiveForSettle || sdfBacklog === 0) this.stationarySteps++;
     }
     let birthBudget: number;
     if (
@@ -1662,6 +1713,27 @@ export class GiSurfaceCache extends GiGpuOwner {
       });
     const g3UpdateBase = makeG3Update(false);
     const g3UpdateLegacy = legacyUsesVsm ? makeG3Update(true) : g3UpdateBase;
+
+    // M3 Roofline steady-state maintenance amortization:
+    // Once SHaRC has converged (sharcSteady: camera/sun/lights/macro-occluders still >= 140 steps,
+    // zero dirty boxes, zero lighting response, birthBudget == 0), amortize world-cache decay +
+    // maintenance trace to 1-in-4 frames (skipping decay alongside update preserves cell TTL identically,
+    // and any camera/light/macro-occluder change clears sharcSteady immediately on frame 0).
+    const stepIdxNow = this.steps;
+    this.steps++;
+    this.stepsSinceClear++;
+    if (
+      sharcSteady &&
+      dirtyCount === 0 &&
+      birthBudget === 0 &&
+      !revertRooflineSplit &&
+      (stepIdxNow & 3) !== 0
+    ) {
+      if (sharedPass !== undefined) {
+        sharedPass.end();
+      }
+      return;
+    }
 
     // Pass 1 (Scope 326): resetQueues -> 128-WG active-bitset decay -> 1-WG in-place queue compaction + indirect args.
     // Ended strictly BEFORE any dispatchWorkgroupsIndirect(this.counters, ...) to satisfy WebGPU sync-scope validation.
@@ -1906,8 +1978,6 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
 
     void generation;
-    this.steps++;
-    this.stepsSinceClear++;
   }
 
   override async retire(): Promise<void> {

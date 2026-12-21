@@ -375,10 +375,11 @@ export class GiRenderer {
   ): Promise<void> {
     const octSize = giScreenProbeOctSize(options.profile);
     const priority = PipelineCompilationPriority.Background;
+    // LPT order: enqueue GiSurfaceCache first so the heaviest shader (gi_sc_split_shade) gets a compiler slot immediately.
     return Promise.all([
-      GiWorldSdf.prewarm(device, priority),
       GiSurfaceCache.prewarm(device, options.physical, priority),
       GiScreenProbes.prewarm(device, { octSize, physical: options.physical }, priority),
+      GiWorldSdf.prewarm(device, priority),
       // Pre-warm the uncached direct-bank trace shader (large scenes like Bistro exceed
       // the 48 MiB decoded triangle cache budget and select uncached tracing at lease build).
       GiSceneQuery.prewarm(device, false, false, priority),
@@ -410,7 +411,10 @@ export class GiRenderer {
     }
     const primary = this.primaryView === input.view;
     this.prepareOwners(input);
-    const worldStreaming = this.worldSdf !== null && this.worldSdf.initialStreaming;
+    const cwbvhReadyNow =
+      this.lease?.generation?.query.shadowInlineReady === true &&
+      !captureAmortizationOff("revert.m3-gi-cwbvh8");
+    const worldStreaming = !cwbvhReadyNow && this.worldSdf !== null && this.worldSdf.initialStreaming;
     const lightStage = this.lightingResponse(input);
     const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
     const override = this.oracleProbeOverride;
@@ -647,6 +651,8 @@ export class GiRenderer {
       readonly occlusionPacked: GPUBuffer;
       readonly stateKey: number;
     } | null;
+    /** True when an active pass outside GI (e.g. volumetric Froxel fog) consumes World SDF clipmaps. */
+    readonly needWorldSdf?: boolean;
   }): void {
     void resources;
     const command = frame.command;
@@ -838,7 +844,7 @@ export class GiRenderer {
           lightSync.fullReset ||
           (lightSync.hadStep && lightAffectsView) ||
           g3aStep.dirtyBoxes.length > 0 ||
-          g3aStep.needsInPlaceRefresh ||
+          g3aStep.hasMacroOccluderMotion ||
           (lightSync.changed && lightAffectsView) ||
           fastSmoothSunSweep
         ) {
@@ -873,11 +879,38 @@ export class GiRenderer {
             this.dynamicClassifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
+          const needWorldSdf =
+            resources.needWorldSdf === true ||
+            !generation.query.shadowInlineReady ||
+            captureAmortizationOff("revert.m3-gi-cwbvh8") ||
+            captureAmortizationOff("revert.p1-refl-hit-light") ||
+            this.graphics.device.limits.maxStorageBuffersPerShaderStage < 15 ||
+            this.oracleEncodeHook !== null;
+          const worldSdfComposeOptions = {
+            localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
+            coarseAndFarOnly:
+              generation.query.shadowInlineReady &&
+              !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
+              !captureAmortizationOff("revert.p1-refl-hit-light") &&
+              this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
+              this.oracleEncodeHook === null
+          };
           // Do not run surfaceCache.step() before ScreenProbes finishes async PSO compilation (unless an
           // oracle hook owns cache queries), or surfaceCache burns its entire 220-frame cold-start warmup
           // on an empty 0-cell hash table and enters 2048-cell/1-ray sharcSteady before frame 1 of GI!
           if (!frame.computeReady && this.oracleEncodeHook === null) {
-            worldSdf.compose(command, generation, input.products, refCam, view?.forward, undefined, hasDynamicInstances);
+            if (needWorldSdf) {
+              worldSdf.compose(
+                command,
+                generation,
+                input.products,
+                refCam,
+                view?.forward,
+                undefined,
+                hasDynamicInstances,
+                worldSdfComposeOptions
+              );
+            }
           } else {
           if (events.clear || weatherChanged || surfaceCache.takeDiagnosticClear()) {
             surfaceCache.invalidateFull(command);
@@ -915,10 +948,10 @@ export class GiRenderer {
             events.sunDirection ||
             events.sunIntensity ||
             lightSync.changed ||
-            hasDynamicInstances ||
+            g3aStep.hasMacroOccluderMotion ||
             g3aStep.maskDirty ||
             g3aStep.recentMaskDirty ||
-            worldSdf.hasPendingWork(generation) ||
+            (!generation.query.shadowInlineReady && worldSdf.hasPendingWork(generation)) ||
             this.oracleEncodeHook !== null;
           if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic, view?.forward)) {
             let feedback: GPUBuffer | undefined;
@@ -933,9 +966,23 @@ export class GiRenderer {
                 }
               }
             }
-            // Wave 3: coalesce World SDF compose + Surface Cache step into 1 Compute Pass Scope (`GI/World`).
-            const worldPass = command.beginComputePass({ label: "GI/World" }, 326);
-            worldSdf.compose(command, generation, input.products, refCam, view?.forward, worldPass, hasDynamicInstances);
+            // Wave 3: coalesce World SDF compose + Surface Cache step into 1 Compute Pass Scope (`GI/World`)
+            // ONLY when an active consumer actually reads World SDF (Fog, <15 SB fallback, revert.m3-gi-cwbvh8, or oracle);
+            // under Merged-CWBVH-8 with no SDF consumer, skip worldSdf.compose completely (0 Pass / 0.00 ms!).
+            let worldPass: GPUComputePassEncoder | undefined;
+            if (needWorldSdf) {
+              worldPass = command.beginComputePass({ label: "GI/World" }, 326);
+              worldSdf.compose(
+                command,
+                generation,
+                input.products,
+                refCam,
+                view?.forward,
+                worldPass,
+                hasDynamicInstances,
+                worldSdfComposeOptions
+              );
+            }
             surfaceCache.step(command, generation, {
               query: generation.query,
               materials,
@@ -953,7 +1000,7 @@ export class GiRenderer {
               sunVsm: resources.sunVsm,
               surfaceWeather: resources.surfaceWeather ?? null,
               hasDynamicOccluders: hasDynamicInstances,
-              hasActiveSceneMotion: g3aStep.needsInPlaceRefresh || lightSync.changed,
+              hasActiveSceneMotion: g3aStep.hasMacroOccluderMotion || lightSync.changed,
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               feedback
             }, worldPass);
@@ -965,7 +1012,31 @@ export class GiRenderer {
             this.dynamicClassifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
-          worldSdf?.compose(command, generation, input.products, refCam, view?.forward, undefined, hasDynamicInstances);
+          const needWorldSdfElse =
+            resources.needWorldSdf === true ||
+            !generation.query.shadowInlineReady ||
+            captureAmortizationOff("revert.m3-gi-cwbvh8") ||
+            this.graphics.device.limits.maxStorageBuffersPerShaderStage < 15 ||
+            this.oracleEncodeHook !== null;
+          if (needWorldSdfElse) {
+            worldSdf?.compose(
+              command,
+              generation,
+              input.products,
+              refCam,
+              view?.forward,
+              undefined,
+              hasDynamicInstances,
+              {
+                localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
+                coarseAndFarOnly:
+                  generation.query.shadowInlineReady &&
+                  !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
+                  this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
+                  this.oracleEncodeHook === null
+              }
+            );
+          }
         }
         if (this.oracleEncodeHook !== null && worldSdf !== null && surfaceCache !== null) {
           this.oracleEncodeHook(command, {

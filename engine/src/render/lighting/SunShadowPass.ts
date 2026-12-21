@@ -83,6 +83,21 @@ export interface TransparentShadowCasterBounds {
   readonly max: readonly [number, number, number];
   /** World-space minimum Y across all scene instances, used to bound the sun shadow prism conservatively. */
   readonly sceneMinY: number;
+  /** Optional tight per-object transparent caster AABBs (sun-cone filtered) for exact per-box VSM HZB culling. */
+  readonly boxes?: readonly {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  }[];
+}
+
+export interface MovingShadowCasterBounds {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+  readonly boxes?: readonly {
+    readonly slot: number;
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  }[];
 }
 
 export interface SunShadowEncodeInputs {
@@ -129,6 +144,8 @@ export interface SunShadowEncodeInputs {
   readonly hasGroundCover?: boolean;
   /** True when at least one rigid scene instance moved in this frame. */
   readonly hasMovingInstances?: boolean;
+  /** World-space union AABB (old + new) of moving casters on this frame; null = unbounded moving fallback. */
+  readonly movingCasterBounds?: MovingShadowCasterBounds | null;
 }
 
 interface PipelineEntry {
@@ -137,7 +154,8 @@ interface PipelineEntry {
   layouts?: readonly GPUBindGroupLayout[];
 }
 
-const TILE_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+// Four indirect dispatch structs: [0..2]=static opaque, [4..6]=dyn opaque, [8..10]=static trans, [12..14]=dyn trans.
+const TILE_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
 const STAGE1_VSM_SMRT_BINDINGS = new Set([2, 4, 8, 9, 10, 12]);
 const STAGE1_VSM_FILTER_BINDINGS = new Set([2, 4, 8, 9, 10, 12, 16]);
 const STAGE1_NOVSM_BINDINGS = new Set([4, 12]);
@@ -171,6 +189,9 @@ export class SunShadowPass {
   private sigmaIndirectBuffer: GPUBuffer | null = null;
   private maxActiveTiles = 0;
   private movingInstanceHold = 0;
+  private movingUnboundedHold = 0;
+  private readonly movingBoundsRing: (MovingShadowCasterBounds | null)[] = [null, null, null];
+  private movingBoundsSlot = 0;
   private prevUnjitteredVp: Float32Array | null = null;
 
   private historyA: GPUBuffer | null = null;
@@ -723,7 +744,7 @@ export class SunShadowPass {
       this.tileIndirectBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "SunShadow/tile indirect",
-          size: 16,
+          size: 64,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         }),
         "SunShadow/tile indirect"
@@ -802,7 +823,7 @@ export class SunShadowPass {
       this.activeTilesBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "SunShadow/active tiles",
-          size: Math.max(16, this.maxActiveTiles * 4),
+          size: Math.max(16, this.maxActiveTiles * 8),
           usage: GPUBufferUsage.STORAGE
         }),
         "SunShadow/active tiles"
@@ -978,6 +999,9 @@ export class SunShadowPass {
     let transmissive = shadowQuery !== null && shadowQuery.hasTransparentShadowCasters;
     let transAabbMin: readonly [number, number, number] | null = null;
     let transAabbMax: readonly [number, number, number] | null = null;
+    let transBoxesPadded:
+      | { readonly min: readonly [number, number, number]; readonly max: readonly [number, number, number] }[]
+      | undefined;
     if (inputs.transparentCasterBounds === null) {
       transmissive = false;
     } else if (transmissive && inputs.transparentCasterBounds !== undefined) {
@@ -985,6 +1009,13 @@ export class SunShadowPass {
       const pad = Math.max(0.5, 45.0 * inputs.tanSunAngularRadius);
       transAabbMin = [tb.min[0] - pad, tb.min[1] - pad, tb.min[2] - pad];
       transAabbMax = [tb.max[0] + pad, tb.max[1] + pad, tb.max[2] + pad];
+      if (tb.boxes !== undefined && tb.boxes.length > 0 && tb.boxes.length <= 12) {
+        const bPad = Math.max(0.18, 25.0 * inputs.tanSunAngularRadius);
+        transBoxesPadded = tb.boxes.map((b) => ({
+          min: [b.min[0] - bPad, b.min[1] - bPad, b.min[2] - bPad] as const,
+          max: [b.max[0] + bPad, b.max[1] + bPad, b.max[2] + bPad] as const
+        }));
+      }
       const m = inputs.viewProjectionMatrix;
       if (m != null && m.length >= 16) {
         const tMax =
@@ -1031,13 +1062,102 @@ export class SunShadowPass {
       inputs.previousIdentityTexture !== null &&
       inputs.sourceInstancesBuffer !== undefined &&
       inputs.sourceInstancesBuffer !== null;
+    this.movingBoundsSlot = (this.movingBoundsSlot + 1) % this.movingBoundsRing.length;
     if (inputs.hasMovingInstances === true) {
       this.movingInstanceHold = 3;
-    } else if (this.movingInstanceHold > 0) {
-      this.movingInstanceHold--;
+      if (inputs.movingCasterBounds != null) {
+        this.movingBoundsRing[this.movingBoundsSlot] = inputs.movingCasterBounds;
+      } else {
+        this.movingBoundsRing[this.movingBoundsSlot] = null;
+        this.movingUnboundedHold = 3;
+      }
+    } else {
+      this.movingBoundsRing[this.movingBoundsSlot] = null;
+      if (this.movingInstanceHold > 0) {
+        this.movingInstanceHold--;
+      }
+    }
+    if (this.movingUnboundedHold > 0 && inputs.hasMovingInstances !== true) {
+      this.movingUnboundedHold--;
+    } else if (this.movingUnboundedHold > 0 && inputs.movingCasterBounds != null) {
+      this.movingUnboundedHold--;
     }
     const instancesMoving = this.movingInstanceHold > 0;
     const hasMovingInstances = hasDynamicReproj && instancesMoving;
+    let movingAabbMin: readonly [number, number, number] | null = null;
+    let movingAabbMax: readonly [number, number, number] | null = null;
+    let movingBoxesPadded:
+      | { readonly min: readonly [number, number, number]; readonly max: readonly [number, number, number] }[]
+      | undefined;
+    if (instancesMoving && this.movingUnboundedHold === 0) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let maxZ = -Infinity;
+      const bySlot = new Map<number, [number, number, number, number, number, number]>();
+      let allHaveBoxes = true;
+      for (let i = 0; i < this.movingBoundsRing.length; i++) {
+        const b = this.movingBoundsRing[i];
+        if (b == null) continue;
+        if (b.min[0] < minX) minX = b.min[0];
+        if (b.min[1] < minY) minY = b.min[1];
+        if (b.min[2] < minZ) minZ = b.min[2];
+        if (b.max[0] > maxX) maxX = b.max[0];
+        if (b.max[1] > maxY) maxY = b.max[1];
+        if (b.max[2] > maxZ) maxZ = b.max[2];
+        if (allHaveBoxes) {
+          if (b.boxes === undefined || b.boxes.length === 0) {
+            allHaveBoxes = false;
+          } else {
+            for (const sub of b.boxes) {
+              const cur = bySlot.get(sub.slot);
+              if (cur === undefined) {
+                if (bySlot.size >= 8) {
+                  allHaveBoxes = false;
+                  break;
+                }
+                bySlot.set(sub.slot, [sub.min[0], sub.min[1], sub.min[2], sub.max[0], sub.max[1], sub.max[2]]);
+              } else {
+                if (sub.min[0] < cur[0]) cur[0] = sub.min[0];
+                if (sub.min[1] < cur[1]) cur[1] = sub.min[1];
+                if (sub.min[2] < cur[2]) cur[2] = sub.min[2];
+                if (sub.max[0] > cur[3]) cur[3] = sub.max[0];
+                if (sub.max[1] > cur[4]) cur[4] = sub.max[1];
+                if (sub.max[2] > cur[5]) cur[5] = sub.max[2];
+              }
+            }
+          }
+        }
+      }
+      if (minX <= maxX) {
+        // Physical solar-disk cone padding bounded by caster height above sceneMinY (avoids over-inflating indoor moving AABBs by 45 m!).
+        const sceneMinY = inputs.transparentCasterBounds?.sceneMinY;
+        const maxCasterShadowM =
+          sNorm[1] > 0.08 && sceneMinY !== undefined
+            ? Math.min(45.0, Math.max(1.5, (maxY - sceneMinY) / sNorm[1]))
+            : 45.0;
+        const pad = Math.max(0.14, maxCasterShadowM * inputs.tanSunAngularRadius + 0.08);
+        movingAabbMin = [minX - pad, minY - pad, minZ - pad];
+        movingAabbMax = [maxX + pad, maxY + pad, maxZ + pad];
+        if (allHaveBoxes && bySlot.size > 0 && bySlot.size <= 8) {
+          movingBoxesPadded = [];
+          for (const cur of bySlot.values()) {
+            const subShadowM =
+              sNorm[1] > 0.08 && sceneMinY !== undefined
+                ? Math.min(45.0, Math.max(1.5, (cur[4] - sceneMinY) / sNorm[1]))
+                : maxCasterShadowM;
+            const subPad = Math.max(0.12, subShadowM * inputs.tanSunAngularRadius + 0.06);
+            movingBoxesPadded.push({
+              min: [cur[0] - subPad, cur[1] - subPad, cur[2] - subPad] as const,
+              max: [cur[3] + subPad, cur[4] + subPad, cur[5] + subPad] as const
+            });
+          }
+        }
+      }
+    }
+    const movingBounded = movingAabbMin !== null && movingAabbMax !== null;
     const hasAlphaOmm = shadowQuery !== null && shadowQuery.hasAlphaOmmShadowCasters;
     const needFarSmrt =
       inputs.wpoActive ||
@@ -1076,10 +1196,12 @@ export class SunShadowPass {
     }
 
     // M2f: when rigid shadow casters move (`inputs.hasMovingInstances`), static wall/floor receivers
-    // have zero surface motion vectors, so N_eff = 8 drags moving shadows 1-2 frames behind.
-    // Snap dynamicMaxNeff = 1.0 (0-frame lag) and engage adaptive 4-SPP stratified CWBVH-8 on
-    // mixed shadow-edge tiles + deterministic 2-ring 12-tap elliptical SigmaResolve.
-    if (!revertM2fEdge && this.movingInstanceHold > 0) {
+    // inside the moving caster's shadow cone have zero surface motion vectors, so N_eff = 8 drags
+    // moving shadows 1-2 frames behind. When tight `movingCasterBounds` are available, localize
+    // N_eff = 1.0 + 4-SPP + VSM HZB bypass strictly to pixels intersecting that solar-cone-padded
+    // AABB (keeping 95%+ static screen area on fast VSM HZB + 1-SPP N_eff = 8); fall back to global
+    // dynamicMaxNeff = 1.0 only when bounds are unavailable.
+    if (!revertM2fEdge && this.movingInstanceHold > 0 && !movingBounded) {
       dynamicMaxNeff = 1.0;
     }
 
@@ -1091,7 +1213,18 @@ export class SunShadowPass {
       needFarSmrt
     );
     const dynamic4Spp = !revertM2fEdge && (this.movingInstanceHold > 0 || dynamicMaxNeff <= 1.5);
-    const cwbvhEntry = shadowQuery !== null ? this.ensureCwbvhPipeline(transmissive, hasRt2, hasAlphaOmm, dynamic4Spp) : null;
+    // Split static opaque vs static transmissive vs dynamic opaque vs dynamic transmissive inside ONE Stage-2 pass:
+    // - Static opaque tiles: 36-VGPR `transmissive = false, dynamic4Spp = false` (1st half front, offset 0).
+    // - Dynamic opaque tiles: 1-call-site `transmissive = false, dynamic4Spp = true` (1st half back, offset 16).
+    // - Static transmissive tiles: `transmissive = true, dynamic4Spp = false` (2nd half front, offset 32).
+    // - Dynamic transmissive tiles: 1-call-site `transmissive = true, dynamic4Spp = true` (2nd half back, offset 48).
+    const cwbvhStaticOpaqueEntry = shadowQuery !== null ? this.ensureCwbvhPipeline(false, hasRt2, hasAlphaOmm, false) : null;
+    const cwbvhStaticTransEntry =
+      shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, false) : null;
+    const cwbvhDynOpaqueEntry =
+      shadowQuery !== null && dynamic4Spp ? this.ensureCwbvhPipeline(false, hasRt2, hasAlphaOmm, true) : null;
+    const cwbvhDynTransEntry =
+      shadowQuery !== null && dynamic4Spp && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, true) : null;
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(transmissive, hasMovingInstances) : null;
     const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(transmissive) : [null, null];
     const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(transmissive, hasRt2) : null;
@@ -1106,8 +1239,12 @@ export class SunShadowPass {
     ) {
       return false;
     }
-    const useCwbvh = shadowQuery !== null && cwbvhEntry?.pipeline !== undefined;
-    const useTint = transmissive && useCwbvh;
+    const useCwbvh = shadowQuery !== null && cwbvhStaticOpaqueEntry?.pipeline !== undefined;
+    const useTransCwbvh = useCwbvh && transmissive && cwbvhStaticTransEntry?.pipeline !== undefined;
+    const useDynOpaqueCwbvh = useCwbvh && dynamic4Spp && cwbvhDynOpaqueEntry?.pipeline !== undefined;
+    const useDynTransCwbvh = useCwbvh && dynamic4Spp && transmissive && cwbvhDynTransEntry?.pipeline !== undefined;
+    const useDynCwbvh = useDynOpaqueCwbvh && (!transmissive || useDynTransCwbvh);
+    const useTint = transmissive && useTransCwbvh;
 
     this.ensureResources(w, h, useTint);
 
@@ -1179,17 +1316,21 @@ export class SunShadowPass {
         hasMovingInstances: instancesMoving,
         staticCamera,
         historyPing: prevIdx,
-        revertM2fEdge,
+        revertM2fEdge: revertM2fEdge || (dynamic4Spp && !useDynCwbvh),
         jitterDeltaPx,
         transparentAabbMin: useTint ? transAabbMin : null,
-        transparentAabbMax: useTint ? transAabbMax : null
+        transparentAabbMax: useTint ? transAabbMax : null,
+        transparentBoxes: useTint ? transBoxesPadded : undefined,
+        movingAabbMin: movingBounded ? movingAabbMin : null,
+        movingAabbMax: movingBounded ? movingAabbMax : null,
+        movingBoxes: movingBounded ? movingBoxesPadded : undefined
       },
       this.paramsData
     );
 
     // Upload params & reset indirect tile counters BEFORE opening compute passes (WebGPU rule).
     command.writeBuffer(this.paramsBuffer!, 0, this.paramsData, 0, SUN_SHADOW_V2_PARAMS_BYTES);
-    command.writeBuffer(this.tileIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 16);
+    command.writeBuffer(this.tileIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 64);
     command.writeBuffer(this.sigmaIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 16);
     if (useTint && this.rawTint !== null) {
       // Clear rawTint to 0 (decoded as vec3f(1.0) white transmittance for skipped tiles).
@@ -1235,9 +1376,21 @@ export class SunShadowPass {
       entries: g1Entries
     });
 
-    const cwbvhG1 =
+    const cwbvhStaticOpaqueG1 =
       useCwbvh && shadowQuery !== null
-        ? shadowQuery.encodeInlineShadowGroup(command, cwbvhEntry!.layouts![1]!)
+        ? shadowQuery.encodeInlineShadowGroup(command, cwbvhStaticOpaqueEntry!.layouts![1]!)
+        : null;
+    const cwbvhStaticTransG1 =
+      useTransCwbvh && shadowQuery !== null
+        ? shadowQuery.encodeInlineShadowGroup(command, cwbvhStaticTransEntry!.layouts![1]!)
+        : null;
+    const cwbvhDynOpaqueG1 =
+      useDynOpaqueCwbvh && shadowQuery !== null
+        ? shadowQuery.encodeInlineShadowGroup(command, cwbvhDynOpaqueEntry!.layouts![1]!)
+        : null;
+    const cwbvhDynTransG1 =
+      useDynTransCwbvh && shadowQuery !== null
+        ? shadowQuery.encodeInlineShadowGroup(command, cwbvhDynTransEntry!.layouts![1]!)
         : null;
 
     // Stage 1: Classify + 0-25 cm groundCoverDepth Pre-March + VSM 2.0 SMRT.
@@ -1255,9 +1408,9 @@ export class SunShadowPass {
       return true;
     }
 
-    // Stage 2: Indirect Merged-CWBVH-8 active 8x4 tile sun trace.
-    if (useCwbvh && cwbvhG1 !== null) {
-      const cwbvhG0Entries: GPUBindGroupEntry[] = [
+    // Stage 2: Indirect Merged-CWBVH-8 active 8x8 tile sun trace (static opaque + static transmissive + dynamic 4-SPP in 1 pass).
+    if (useCwbvh && cwbvhStaticOpaqueG1 !== null) {
+      const cwbvhBaseG0Entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: inputs.settings } },
         ...(hasRt2 ? [{ binding: 1, resource: rt2View }] : []),
         { binding: 2, resource: contactDepthView },
@@ -1265,21 +1418,55 @@ export class SunShadowPass {
         { binding: 4, resource: { buffer: this.activeTilesBuffer! } },
         { binding: 5, resource: { buffer: this.rawVisDistBuffer! } }
       ];
-      if (useTint) {
-        cwbvhG0Entries.push({ binding: 6, resource: { buffer: this.rawTint! } });
-      }
-      const cwbvhG0 = this.device.createBindGroup({
-        label: "SunShadow/cwbvh8-g0",
-        layout: cwbvhEntry!.layouts![0]!,
-        entries: cwbvhG0Entries
+      const cwbvhStaticOpaqueG0 = this.device.createBindGroup({
+        label: "SunShadow/cwbvh8-static-opaque-g0",
+        layout: cwbvhStaticOpaqueEntry!.layouts![0]!,
+        entries: cwbvhBaseG0Entries
       });
       const pass2 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_CWBVH8, {
         label: "SunShadow/CWBVH-8 active tiles"
       });
-      pass2.setPipeline(cwbvhEntry!.pipeline!);
-      pass2.setBindGroup(0, cwbvhG0);
-      pass2.setBindGroup(1, cwbvhG1);
+      pass2.setPipeline(cwbvhStaticOpaqueEntry!.pipeline!);
+      pass2.setBindGroup(0, cwbvhStaticOpaqueG0);
+      pass2.setBindGroup(1, cwbvhStaticOpaqueG1);
       pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 0);
+
+      const cwbvhTintG0Entries = useTint
+        ? [...cwbvhBaseG0Entries, { binding: 6, resource: { buffer: this.rawTint! } }]
+        : cwbvhBaseG0Entries;
+      if (useTransCwbvh && cwbvhStaticTransG1 !== null) {
+        const cwbvhStaticTransG0 = this.device.createBindGroup({
+          label: "SunShadow/cwbvh8-static-trans-g0",
+          layout: cwbvhStaticTransEntry!.layouts![0]!,
+          entries: cwbvhTintG0Entries
+        });
+        pass2.setPipeline(cwbvhStaticTransEntry!.pipeline!);
+        pass2.setBindGroup(0, cwbvhStaticTransG0);
+        pass2.setBindGroup(1, cwbvhStaticTransG1);
+        pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 32);
+      }
+      if (useDynOpaqueCwbvh && cwbvhDynOpaqueG1 !== null) {
+        const cwbvhDynOpaqueG0 = this.device.createBindGroup({
+          label: "SunShadow/cwbvh8-dyn-opaque-g0",
+          layout: cwbvhDynOpaqueEntry!.layouts![0]!,
+          entries: cwbvhBaseG0Entries
+        });
+        pass2.setPipeline(cwbvhDynOpaqueEntry!.pipeline!);
+        pass2.setBindGroup(0, cwbvhDynOpaqueG0);
+        pass2.setBindGroup(1, cwbvhDynOpaqueG1);
+        pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 16);
+      }
+      if (useDynTransCwbvh && cwbvhDynTransG1 !== null) {
+        const cwbvhDynTransG0 = this.device.createBindGroup({
+          label: "SunShadow/cwbvh8-dyn-trans-g0",
+          layout: cwbvhDynTransEntry!.layouts![0]!,
+          entries: cwbvhTintG0Entries
+        });
+        pass2.setPipeline(cwbvhDynTransEntry!.pipeline!);
+        pass2.setBindGroup(0, cwbvhDynTransG0);
+        pass2.setBindGroup(1, cwbvhDynTransG1);
+        pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 48);
+      }
       pass2.end();
     }
 

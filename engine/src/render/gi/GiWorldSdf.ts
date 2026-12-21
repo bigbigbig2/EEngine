@@ -392,6 +392,7 @@ export class GiWorldSdf {
   private localInstancesInitialized = false;
   private lastLocalOverrideRevision = -1;
   private initialComposeDone = false;
+  private coarseAndFarOnlyMode = false;
   private farTilesComposed = 0;
   private farWindowActive = false;
   private diagnosticResetPending = false;
@@ -637,11 +638,14 @@ export class GiWorldSdf {
     const fineOrigin = this.previousOrigin[0];
     const coarseOrigin = this.previousOrigin[1];
     const farOrigin = this.previousOrigin[2];
-    if (fineOrigin === null || coarseOrigin === null || farOrigin === null) {
+    if ((!this.coarseAndFarOnlyMode && fineOrigin === null) || coarseOrigin === null || farOrigin === null) {
       this.resetLiveTablesColdStart();
       return;
     }
-    const fineRefresh = giWorldSdfScrollRequests(null, fineOrigin, LEVEL_DIMS[0]);
+    const fineRefresh =
+      !this.coarseAndFarOnlyMode && fineOrigin !== null
+        ? giWorldSdfScrollRequests(null, fineOrigin, LEVEL_DIMS[0])
+        : [];
     const coarseRefresh = giWorldSdfScrollRequests(null, coarseOrigin, LEVEL_DIMS[1]);
     const farRefresh = giWorldSdfScrollRequests(null, farOrigin, LEVEL_DIMS[2]);
     const maxLen = Math.max(fineRefresh.length, coarseRefresh.length);
@@ -708,8 +712,10 @@ export class GiWorldSdf {
     cameraWorld: readonly [number, number, number],
     cameraForward?: readonly [number, number, number],
     sharedPass?: GPUComputePassEncoder,
-    hasDynamicInstances = false): void {
+    hasDynamicInstances = false,
+    options?: { readonly localGeometryOnly?: boolean; readonly coarseAndFarOnly?: boolean }): void {
     if (this.stopped) return;
+    this.coarseAndFarOnlyMode = options?.coarseAndFarOnly === true;
     this.latestObservedSerial = Math.max(this.latestObservedSerial, generation.serial);
     if (this.diagnosticResetPending) {
       this.diagnosticResetPending = false;
@@ -768,16 +774,21 @@ export class GiWorldSdf {
           this.directoryGeneration = generation.serial;
           if (this.directoryContentRevision !== nextRevision) {
             this.directoryContentRevision = nextRevision;
-            this.backlog.length = 0;
-            this.pendingTableResets.length = 0;
-            if (
-              this.previousOrigin[0] !== null &&
-              this.previousOrigin[1] !== null &&
-              this.previousOrigin[2] !== null
-            ) {
-              this.enqueueLiveInPlaceRefresh();
-            } else {
-              this.resetLiveTablesColdStart();
+            // When only dynamic instance transforms changed (`localGeometryOnly`), GiRenderer already
+            // called `invalidateBoxes(g3aStep.sdfDirtyBoxes)` for macro-occluder motion — do NOT wipe
+            // and re-compose the entire 3-level World SDF clipmap every frame!
+            if (!options?.localGeometryOnly) {
+              this.backlog.length = 0;
+              this.pendingTableResets.length = 0;
+              if (
+                (this.coarseAndFarOnlyMode || this.previousOrigin[0] !== null) &&
+                this.previousOrigin[1] !== null &&
+                this.previousOrigin[2] !== null
+              ) {
+                this.enqueueLiveInPlaceRefresh();
+              } else {
+                this.resetLiveTablesColdStart();
+              }
             }
           }
         } else {
@@ -810,7 +821,7 @@ export class GiWorldSdf {
             const previousDirectory = this.directory;
             const canRefreshInPlace =
               previousDirectory !== null &&
-              this.previousOrigin[0] !== null &&
+              (this.coarseAndFarOnlyMode || this.previousOrigin[0] !== null) &&
               this.previousOrigin[1] !== null &&
               this.previousOrigin[2] !== null;
             this.directory = directory;
@@ -872,7 +883,9 @@ export class GiWorldSdf {
       GiWorldSdfPageCoord | null,
       GiWorldSdfPageCoord | null,
     ] = [this.previousOrigin[0], this.previousOrigin[1], this.previousOrigin[2]];
-    for (const level of [0, 1, 2] as const) {
+    const coarseAndFarOnly = options?.coarseAndFarOnly === true;
+    const activeLevels: readonly (0 | 1 | 2)[] = coarseAndFarOnly ? [1, 2] : [0, 1, 2];
+    for (const level of activeLevels) {
       const previous = this.previousOrigin[level];
       const origin = giWorldSdfStableOrigin(previous, cameraWorld, level);
       if (previous === null || previous[0] !== origin[0] || previous[1] !== origin[1] || previous[2] !== origin[2]) {
@@ -941,11 +954,14 @@ export class GiWorldSdf {
     }
     const patchBatch = this.pendingTableResets.length > 0 ? this.pendingTableResets.splice(0) : null;
     const hasCompose = this.backlog.length > 0;
+    // When only Volumetric Fog consumes World SDF (`coarseAndFarOnly`), skip Plane-2 fine `localInstances`
+    // rebuilds (Fog reads coarse/far tables only and never touches `fineTable` local OBB instances).
     const needsLocalRefresh =
-      !this.localInstancesInitialized ||
-      hasDynamicInstances ||
-      originChanged ||
-      patchBatch !== null;
+      !coarseAndFarOnly &&
+      (!this.localInstancesInitialized ||
+        hasDynamicInstances ||
+        originChanged ||
+        patchBatch !== null);
     if (!hasCompose && patchBatch === null && !needsLocalRefresh) {
       if (this.tilesComposed > 0) this.initialComposeDone = true;
       return;
@@ -1146,7 +1162,7 @@ export class GiWorldSdf {
       return TOTAL_TABLE_SLOTS;
     }
     return (
-      (this.previousOrigin[0] === null ? GI_WORLD_SDF_TABLE_SLOTS : 0) +
+      (!this.coarseAndFarOnlyMode && this.previousOrigin[0] === null ? GI_WORLD_SDF_TABLE_SLOTS : 0) +
       (this.previousOrigin[1] === null ? GI_WORLD_SDF_TABLE_SLOTS : 0) +
       (this.previousOrigin[2] === null ? GI_WORLD_SDF_FAR_TABLE_SLOTS : 0)
     );
@@ -1166,7 +1182,7 @@ export class GiWorldSdf {
       this.pipeline !== null &&
       this.directory !== null &&
       this.directoryGeneration >= 0 &&
-      this.previousOrigin[0] !== null &&
+      (this.coarseAndFarOnlyMode || this.previousOrigin[0] !== null) &&
       this.previousOrigin[1] !== null &&
       this.previousOrigin[2] !== null &&
       this.tilesComposed > 0

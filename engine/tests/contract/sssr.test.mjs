@@ -111,7 +111,7 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   assert.equal(key(defaults), key(resolve(defaults, { strength: 0.5 })));
   assert.notEqual(key(defaults), key(resolve(defaults, { reflectionResolution: "full-rate" })));
   assert.notEqual(key(defaults), key(resolve(defaults, { thicknessMeters: 0.03, metersPerWorldUnit: 2 })));
-  const routed = resolve(defaults, { maxRoughness: 0.65 });
+  const routed = resolve(defaults, { maxRoughness: 0.65, roughnessFadeEnd: 0.6 });
   assert.equal(screenSpaceReflectionsMaxAlpha(routed), Math.fround(0.6 ** 2));
   assert.equal(key(routed), key(resolve(routed, { maxRoughness: 0.8 })));
   assert.notEqual(key(routed), key(resolve(routed, { roughnessFadeEnd: 0.55 })));

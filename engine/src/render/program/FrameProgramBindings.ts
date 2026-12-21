@@ -101,12 +101,15 @@ export type SceneFrameBindings = Readonly<{
   hasVisibleRefractiveSurface?: boolean;
   maxVisibleRefractiveTilesHint?: number;
   multiSlabRefractiveColsMask?: number;
+  hasMultipleRefractives?: boolean;
   refractivePunctualLights?: readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[];
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
   /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
   localLightsOverlapTransparentCasters?: boolean;
   /** True when at least one rigid scene instance moved on this frame. */
   hasMovingInstances?: boolean;
+  /** World-space union AABB (old + new) of moving instances on this frame for localized shadow-cone updates. */
+  movingCasterBounds?: import("../lighting/SunShadowPass.js").MovingShadowCasterBounds | null;
   /** Conservative upper bound (meters) on distance from camera to any frustum-visible receiver AABB. */
   maxVisibleReceiverDistM?: number;
   /** True when GPU auto-exposure is active (pre-exposure buffer can vary frame-to-frame). */

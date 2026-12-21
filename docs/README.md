@@ -29,6 +29,7 @@ verifies:
 | 如果你要…… | 打开 |
 | :--- | :--- |
 | 确认当前活跃模块、全局铁律与推进顺序 | [MASTER.md](MASTER.md) → 对应 [模块设计书](modules/README.md) |
+| **当前专项**：全栈性能与加载大瘦身 + 画质根因联修总方案 | [全栈性能/加载/画质根因联修总方案](design/fullstack-perf-quality-remediation-2026-12.md) |
 | 查看实时诚实的画质与 Roofline 差距总账 | [统一性能与画质度量账本](performance/README.md) |
 | 追当前帧、资产、阴影、GI 或反射的源码入口 | [领域与 Owner 索引](domains/README.md) → 源码与直接消费者 |
 | 确认产品边界、WebGPU 能力线与不变量 | [产品边界](PRODUCT.md) · [WebGPU 能力合同](WEBGPU.md) · [Native Shading 不变量](architecture/native-shading.md) |

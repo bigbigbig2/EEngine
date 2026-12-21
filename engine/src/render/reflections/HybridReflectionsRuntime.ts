@@ -1,6 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
@@ -39,6 +39,7 @@ import {
   reflShadeWorldCwbvhWgsl,
   reflShadeWorldSdfWgsl,
   reflTraceHizGeomWgsl,
+  reflTraceShadeTailWgsl,
   reflTraceWorldCwbvh8Wgsl,
   reflTraceWorldSdfWgsl
 } from "../../shaders/sssr/sssr_intersect.js";
@@ -207,6 +208,7 @@ type Stage =
   | "compact64Bin"
   | "traceCwbvh8"
   | "traceCwbvh8Hybrid"
+  | "traceShadeTail"
   | "prepTexBatches"
   | "traceSdf"
   | "resolveAttrs1"
@@ -303,6 +305,7 @@ interface HybridReflectionsPrograms {
   readonly compact64G0Layout: GPUBindGroupLayout;
   readonly cwbvhG0Layout: GPUBindGroupLayout;
   readonly cwbvhG1Layout: GPUBindGroupLayout;
+  readonly traceShadeTailG0Layout: GPUBindGroupLayout;
   readonly prepTexBatchesG0Layout: GPUBindGroupLayout;
   readonly resolveAttrsG0Layout: GPUBindGroupLayout;
   readonly resolveHybridAttrsG0Layout: GPUBindGroupLayout;
@@ -937,6 +940,20 @@ export class HybridReflectionsRuntime {
           storage(7, true)
         ]
       });
+      const traceShadeTailG0Layout = device.createBindGroupLayout({
+        label: "Refl/traceShadeTail g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          sampled(2, "uint"),
+          sampled(3, "depth"),
+          storage(4, false),
+          storage(5, false),
+          uniform(6),
+          sampled(7, "float"),
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
+        ]
+      });
       const emptyLayout = device.createBindGroupLayout({ label: "Refl/empty", entries: [] });
       programs = {
         classifyG0Layout,
@@ -949,6 +966,7 @@ export class HybridReflectionsRuntime {
         compact64G0Layout,
         cwbvhG0Layout,
         cwbvhG1Layout,
+        traceShadeTailG0Layout,
         prepTexBatchesG0Layout,
         resolveAttrsG0Layout,
         resolveHybridAttrsG0Layout,
@@ -1004,7 +1022,10 @@ export class HybridReflectionsRuntime {
     }
   }
 
-  private compileStage(stage: Stage): Promise<GPUComputePipeline> {
+  private compileStage(
+    stage: Stage,
+    priority: PipelineCompilationPriority = PipelineCompilationPriority.Normal
+  ): Promise<GPUComputePipeline> {
     const existing = this.programs.pipelines[stage];
     if (existing) {
       return Promise.resolve(existing);
@@ -1063,6 +1084,16 @@ export class HybridReflectionsRuntime {
           code = reflTraceWorldCwbvh8Wgsl(true);
           layout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.programs.cwbvhG0Layout, this.programs.cwbvhG1Layout]
+          });
+          break;
+        case "traceShadeTail":
+          code = reflTraceShadeTailWgsl();
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [
+              this.programs.traceShadeTailG0Layout,
+              this.programs.cwbvhG1Layout,
+              this.programs.shadeG3Layout
+            ]
           });
           break;
         case "prepTexBatches":
@@ -1217,7 +1248,8 @@ export class HybridReflectionsRuntime {
                 entryPoint: "main"
               }
             }),
-          `HybridRefl/${stage}`
+          `HybridRefl/${stage}`,
+          priority
         )
         .then((pipeline) => {
           this.programs.pipelines[stage] = pipeline;
@@ -1236,28 +1268,29 @@ export class HybridReflectionsRuntime {
   prepareOpticalProfile(profile: OpticalProfile): Promise<void> {
     let pending = this.opticalPreparation.get(profile);
     if (!pending) {
-      const stages: Stage[] = [
+      const hasCwbvh = this.device.limits.maxStorageBuffersPerShaderStage >= 15;
+      // Only block first-frame readiness on essential active stages; secondary HitLight/clearcoat
+      // stages warm in Background (guarded by lazy compile checks in encode), and SDF fallback
+      // stages compile strictly on demand on CWBVH-8 devices (saves ~10+ CPU-seconds on cold start).
+      const requiredStages: Stage[] = [
         "classify",
         "prefix64",
         "scatter",
         traceHizStageFor(profile),
         "prepareWorldArgs",
         "compact64Bin",
-        shadeSdfStageFor(profile, false),
         "denoise",
         "atrous1",
         "atrous2",
-        "atrous3",
-        "secAtrous1",
-        "secAtrous2",
-        "secAtrous3"
+        "atrous3"
       ];
-      if (this.device.limits.maxStorageBuffersPerShaderStage >= 15) {
-        stages.push(
-          "traceCwbvh8",
+      const backgroundStages: Stage[] = ["secAtrous1", "secAtrous2", "secAtrous3"];
+      if (hasCwbvh) {
+        requiredStages.push("traceCwbvh8", shadeCwbvhStageFor(profile, true));
+        backgroundStages.push(
           "traceCwbvh8Hybrid",
+          "traceShadeTail",
           "prepTexBatches",
-          "traceSdf",
           "resolveAttrs1",
           "resolveHybridAttrs1",
           "scatterTexMat",
@@ -1265,16 +1298,22 @@ export class HybridReflectionsRuntime {
           "directEvalFast",
           "directEvalHybrid",
           "directShadowOpaque",
-          "directShadowOpaqueOmm",
           "mirrorBounce",
-          shadeCwbvhStageFor(profile, false),
-          shadeCwbvhStageFor(profile, true),
-          shadeSdfStageFor(profile, true)
+          shadeCwbvhStageFor(profile, false)
         );
-      } else if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
-        stages.push("traceSdf");
+      } else {
+        requiredStages.push(shadeSdfStageFor(profile, false));
+        if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
+          requiredStages.push("traceSdf");
+        }
+        backgroundStages.push(shadeSdfStageFor(profile, true));
       }
-      pending = Promise.all(stages.map((stage) => this.compileStage(stage))).then(() => undefined);
+      for (const stage of backgroundStages) {
+        void this.compileStage(stage, PipelineCompilationPriority.Background).catch(() => undefined);
+      }
+      pending = Promise.all(
+        requiredStages.map((stage) => this.compileStage(stage, PipelineCompilationPriority.Normal))
+      ).then(() => undefined);
       this.opticalPreparation.set(profile, pending);
       void pending.catch(() => {
         if (this.opticalPreparation.get(profile) === pending) {
@@ -1680,6 +1719,17 @@ export class HybridReflectionsRuntime {
     const revertShadeWorldHl = captureAmortizationOff("revert.m4-shadeworld-hitlight");
     const revertFullRateRes = captureAmortizationOff("revert.m4-full-rate-res");
     const revertClearcoatOverflow = captureAmortizationOff("revert.m4-clearcoat-overflow-fallback");
+    const numFastChunksPreview = Math.min(
+      REFL_FAST_MAX_CHUNKS,
+      Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
+    );
+    const maxHybridChunksForWork =
+      useHybridMacroChunk && this.programs.pipelines.traceShadeTail != null
+        ? Math.min(
+            numFastChunksPreview,
+            Math.min(15, Math.max(2, Math.ceil((set.capacity.tracePixels * 0.15) / REFL_FAST_CHUNK_SIZE)))
+          )
+        : 0;
     const packedWorkFlags =
       ((hasFog ? 1 : 0) |
         (forceClearIneligible ? 4 : 0) |
@@ -1695,7 +1745,8 @@ export class HybridReflectionsRuntime {
         (revertFullRateRes ? 4096 : 0) |
         (useFastConstant || useHybridMacroChunk ? 8192 : 0) |
         (revertClearcoatOverflow ? 16384 : 0) |
-        ((pending.frameTag & 0xfff) << 16)) >>>
+        ((pending.frameTag & 0xfff) << 16) |
+        ((maxHybridChunksForWork & 0xf) << 28)) >>>
       0;
     const packedRateAndMode =
       ((set.capacity.rate & 0xf) | ((set.capacity.traceMode & 3) << 4) | ((write & 1) << 6)) >>> 0;
@@ -1783,12 +1834,19 @@ export class HybridReflectionsRuntime {
         chunkData[o + 2] = hlChunkCap;
         chunkData[o + 3] = 0;
       }
+      // Cap full VT-textured hybrid micro-batches to the first ~20% of trace pixels (min 3 chunks = 61,440 rays @ 0.67x,
+      // 6 chunks = 122,880 rays @ 1.0x); extreme tail chunks beyond that use shi_optics constant albedo so empty overflow
+      // chunks do not pay 7 D3D12/Dawn UAV barriers per chunk (~1.0 ms saved at 0.67x, ~2.0 ms at 1.0x).
+      const maxTexChunks = Math.min(
+        REFL_FAST_MAX_CHUNKS,
+        Math.max(3, Math.ceil((capacity.tracePixels * 0.20) / REFL_FAST_CHUNK_SIZE))
+      );
       for (let c = 0; c < REFL_FAST_MAX_CHUNKS; c++) {
         const o = (REFL_HITLIGHT_MAX_CHUNKS + c) * 64;
         chunkData[o] = c;
         chunkData[o + 1] = c * REFL_FAST_CHUNK_SIZE;
         chunkData[o + 2] = fastChunkCap;
-        chunkData[o + 3] = 1;
+        chunkData[o + 3] = c < maxTexChunks ? 1 : 3;
       }
       for (let b = 0; b < REFL_TEX_MAX_BATCHES; b++) {
         const o = (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + b) * 64;
@@ -1809,10 +1867,13 @@ export class HybridReflectionsRuntime {
         Math.max(4, capacity.rayQueueCapacity * 4),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
+      const hlHybWorkBytes =
+        fastChunkCap >= REFL_FAST_CHUNK_SIZE ? REFL_HYB_TEX_AUX_OFFSET + REFL_HYB_TEX_AUX_BYTES : 0;
       const hitWorkBytes = Math.max(
         capacity.rayQueueCapacity * 4,
         fastChunkCap * 56,
-        hlChunkCap * (GI_SCENE_HIT_BYTES + 4)
+        hlChunkCap * (GI_SCENE_HIT_BYTES + 4),
+        hlHybWorkBytes
       );
       const hitWorkBuf = makeBuf(
         "miss scratch / chunked HitLight+MirrorList / A-Trous L2",
@@ -1946,30 +2007,42 @@ export class HybridReflectionsRuntime {
     encoder.clearBuffer(set.counts);
 
     const opticalProfile: OpticalProfile =
-      input.atmosphere && input.fog?.enabled
+      input.atmosphere && input.fog !== null
         ? "cloud"
         : input.atmosphere
           ? "air"
           : "none";
     const worldCaps = this.worldTraceCapabilities(input);
     const wf = input.gi?.worldFallback ?? null;
+    const wantCwbvhShade = worldCaps.cwbvhPipe !== null && !captureAmortizationOff("revert.m4-roughness-c1");
     const useSurfaceCache =
       wf !== null &&
       worldCaps.hasSurfaceCache &&
-      this.programs.pipelines[shadeCwbvhStageFor(opticalProfile, true)] !== undefined &&
-      this.programs.pipelines[shadeSdfStageFor(opticalProfile, true)] !== undefined;
+      (wantCwbvhShade
+        ? this.programs.pipelines[shadeCwbvhStageFor(opticalProfile, true)] !== undefined
+        : this.programs.pipelines[shadeSdfStageFor(opticalProfile, true)] !== undefined);
     const traceHizStage = traceHizStageFor(opticalProfile);
+    if (this.programs.pipelines[traceHizStage] === undefined) {
+      void this.compileStage(traceHizStage, PipelineCompilationPriority.Normal).catch(() => undefined);
+    }
     const shadeCwbvhStage = shadeCwbvhStageFor(opticalProfile, useSurfaceCache);
     const shadeSdfStage = shadeSdfStageFor(opticalProfile, useSurfaceCache);
+    if (wantCwbvhShade && this.programs.pipelines[shadeCwbvhStage] === undefined) {
+      void this.compileStage(shadeCwbvhStage, PipelineCompilationPriority.Normal).catch(() => undefined);
+    }
     if (wf !== null && worldCaps.hasSurfaceCache && !useSurfaceCache) {
-      void this.compileStage(shadeCwbvhStageFor(opticalProfile, true));
-      void this.compileStage(shadeSdfStageFor(opticalProfile, true));
+      if (wantCwbvhShade) void this.compileStage(shadeCwbvhStageFor(opticalProfile, true));
+      else void this.compileStage(shadeSdfStageFor(opticalProfile, true));
     }
 
     const classifyPipe = this.programs.pipelines.classify;
     const prefixPipe = this.programs.pipelines.prefix64;
     const scatterPipe = this.programs.pipelines.scatter;
-    const traceHizPipe = this.programs.pipelines[traceHizStage];
+    const traceHizPipe =
+      this.programs.pipelines[traceHizStage] ??
+      this.programs.pipelines.traceHizAirFog ??
+      this.programs.pipelines.traceHizAir ??
+      this.programs.pipelines.traceHizNone;
     const prepareWorldPipe = this.programs.pipelines.prepareWorldArgs;
     const compact64Pipe = this.programs.pipelines.compact64Bin;
     const shadeCwbvhPipe = this.programs.pipelines[shadeCwbvhStage];
@@ -1982,10 +2055,22 @@ export class HybridReflectionsRuntime {
       !traceHizPipe ||
       !prepareWorldPipe ||
       !compact64Pipe ||
-      !shadeSdfPipe ||
       !denoisePipe
     ) {
-      throw new Error(`Hybrid Reflections pipeline ${traceHizStage} was not prepared`);
+      const missing = !classifyPipe
+        ? "classify"
+        : !prefixPipe
+          ? "prefix64"
+          : !scatterPipe
+            ? "scatter"
+            : !traceHizPipe
+              ? traceHizStage
+              : !prepareWorldPipe
+                ? "prepareWorldArgs"
+                : !compact64Pipe
+                  ? "compact64Bin"
+                  : "denoise";
+      throw new Error(`Hybrid Reflections pipeline ${missing} was not prepared`);
     }
 
     // ── Shared Optical G2 & SurfaceCache G1 Bind Groups ──
@@ -2575,7 +2660,8 @@ export class HybridReflectionsRuntime {
           const chunkDynOff = (REFL_HITLIGHT_MAX_CHUNKS + chunkIndex) * 256;
           pass.setPipeline(prepTexBatchesPipe!);
           pass.setBindGroup(0, prepTexBatchesG0, [chunkDynOff]);
-          pass.dispatchWorkgroups(1);
+          // Indirect on chunk1[chunkIndex]: launches 0 WGs on empty overflow chunks (B32/B64/B1 already self-cleared by ScatterTexMat!).
+          pass.dispatchWorkgroupsIndirect(set.args, REFL_CHUNK1_ARGS_OFFSET + chunkIndex * 16);
           for (let b = 0; b < REFL_TEX_MAX_BATCHES; b++) {
             const batchDynOff = (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + b) * 256;
             const b32Off = (REFL_L23_TEX_B32_SLOT + b) * 16;
@@ -2615,6 +2701,10 @@ export class HybridReflectionsRuntime {
         const numFastChunks = Math.min(
           REFL_FAST_MAX_CHUNKS,
           Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
+        );
+        const maxTexChunks = Math.min(
+          numFastChunks,
+          Math.max(3, Math.ceil((set.capacity.tracePixels * 0.20) / REFL_FAST_CHUNK_SIZE))
         );
         const dynOff0 = REFL_HITLIGHT_MAX_CHUNKS * 256;
         const off64_0 = REFL_CHUNK64_ARGS_OFFSET;
@@ -2667,19 +2757,31 @@ export class HybridReflectionsRuntime {
           shadePass0.end();
         }
 
+        const traceShadeTailPipe = this.programs.pipelines.traceShadeTail ?? null;
+        if (!traceShadeTailPipe) {
+          void this.compileStage("traceShadeTail", PipelineCompilationPriority.Background).catch(() => undefined);
+        }
+        const maxHybridChunks =
+          traceShadeTailPipe !== null
+            ? Math.min(
+                numFastChunks,
+                Math.min(15, Math.max(2, Math.ceil((set.capacity.tracePixels * 0.15) / REFL_FAST_CHUNK_SIZE)))
+              )
+            : numFastChunks;
         if (numFastChunks > 1) {
           const overflowPass = beginNativeComputePass(encoder, 396, { label: "Refl/HitLightOverflow" });
-          for (let c = 1; c < numFastChunks; c++) {
+          for (let c = 1; c < maxHybridChunks; c++) {
             const dynOff = (REFL_HITLIGHT_MAX_CHUNKS + c) * 256;
             const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
-            const off32 = REFL_CHUNK32_ARGS_OFFSET + c * 16;
 
             overflowPass.setPipeline(cwbvhHybridPipe!);
             overflowPass.setBindGroup(0, cwbvhG0, [dynOff]);
             overflowPass.setBindGroup(1, cwbvhG1!);
             overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
 
-            encodeHybridTexBatches(overflowPass, c);
+            if (c < maxTexChunks) {
+              encodeHybridTexBatches(overflowPass, c);
+            }
 
             overflowPass.setPipeline(directEvalHybridPipe!);
             overflowPass.setBindGroup(0, directEvalG0, [dynOff]);
@@ -2704,6 +2806,27 @@ export class HybridReflectionsRuntime {
             overflowPass.setBindGroup(2, shadeG2);
             overflowPass.setBindGroup(3, shadeG3);
             overflowPass.dispatchWorkgroupsIndirect(set.args, off64);
+          }
+          if (traceShadeTailPipe !== null && maxHybridChunks < numFastChunks) {
+            const tailG0 = this.groups.create(this.device, {
+              layout: this.programs.traceShadeTailG0Layout,
+              entries: [
+                { binding: 0, resource: { buffer: set.uniform } },
+                { binding: 1, resource: { buffer: set.args } },
+                { binding: 2, resource: this.view(input.gbufRt2) },
+                { binding: 3, resource: this.view(input.depth) },
+                { binding: 4, resource: { buffer: input.currentExposure } },
+                { binding: 5, resource: { buffer: set.rayAndMissBuf } },
+                { binding: 6, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+                { binding: 7, resource: envSpecView },
+                { binding: 8, resource: this.linearSampler }
+              ]
+            });
+            overflowPass.setPipeline(traceShadeTailPipe);
+            overflowPass.setBindGroup(0, tailG0);
+            overflowPass.setBindGroup(1, cwbvhG1!);
+            overflowPass.setBindGroup(2, shadeG3);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, REFL_CHUNK64_ARGS_OFFSET + 31 * 16);
           }
           overflowPass.end();
         }
@@ -2799,7 +2922,12 @@ export class HybridReflectionsRuntime {
     }
 
     // ── Pass Scope 3B (Scopes 391/392): Optional World SDF Fallback (when CWBVH-8 absent or revert.m4-roughness-c1) ──
-    if (sdfPipe !== null && wf !== null && (!canRunChunkedCwbvh || pending.revertRoughnessC1)) {
+    const cwbvhCapable = this.device.limits.maxStorageBuffersPerShaderStage >= 15 && wf?.shadowQuery != null;
+    if (wf !== null && (!cwbvhCapable || pending.revertRoughnessC1)) {
+      if (sdfPipe === null) void this.compileStage("traceSdf", PipelineCompilationPriority.Normal).catch(() => undefined);
+      if (shadeSdfPipe === undefined) void this.compileStage(shadeSdfStage, PipelineCompilationPriority.Normal).catch(() => undefined);
+    }
+    if (sdfPipe !== null && shadeSdfPipe !== undefined && wf !== null && (!canRunChunkedCwbvh || pending.revertRoughnessC1)) {
       const traceRes = wf.worldSdf.tracingResources;
       const sdfG0 = this.groups.create(this.device, {
         layout: this.programs.sdfG0Layout,

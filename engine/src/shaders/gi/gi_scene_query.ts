@@ -80,6 +80,8 @@ struct GiTopNode {
 @group(0) @binding(5) var<storage, read> gi_assets: array<vec4u>;
 @group(0) @binding(6) var<storage, read_write> gi_instance_cwbvh: array<vec4u>;
 var<workgroup> gi_order: array<vec2u, ${GI_SCENE_FAST_TOP_LIMIT}>;
+var<workgroup> gi_bmin: array<vec3f, 128>;
+var<workgroup> gi_bmax: array<vec3f, 128>;
 ${GI_TOP_ASSET_RESOLVE_WGSL}
 
 fn gi_spread(input: u32) -> u32 {
@@ -114,15 +116,46 @@ fn gi_top_leaf(index: u32) -> GiTopNode {
 fn gi_build_top(@builtin(local_invocation_id) id: vec3u) {
   let leafCount = gi_limits.w;
   if gi_limits.x > leafCount { return; }
+  // Pass 1: resolve per-instance CWBVH-8 root once and reduce tight world AABB across bounded active leaves.
+  var lmin = vec3f(1.0e30);
+  var lmax = vec3f(-1.0e30);
   for (var index = id.x; index < leafCount; index += 128u) {
     let leaf = gi_top_leaf(index);
     if (index < gi_limits.x) {
       gi_instance_cwbvh[index] = select(vec4u(0xffffffffu), gi_top_resolve_instance_root(index), leaf.occupied != 0u);
     }
-    let center = clamp((leaf.low * 0.5 + leaf.high * 0.5 + 64.0) * (1023.0 / 128.0), vec3f(0), vec3f(1023));
-    let coord = vec3u(center);
-    let key = gi_spread(coord.x) | (gi_spread(coord.y) << 1u) | (gi_spread(coord.z) << 2u);
-    gi_order[index] = vec2u(select(0xffffffffu, key, leaf.occupied != 0u), index);
+    if (leaf.occupied != 0u && leaf.low.x > -1.0e20 && leaf.high.x < 1.0e20) {
+      lmin = min(lmin, leaf.low);
+      lmax = max(lmax, leaf.high);
+    }
+  }
+  gi_bmin[id.x] = lmin;
+  gi_bmax[id.x] = lmax;
+  workgroupBarrier();
+  for (var s = 64u; s > 0u; s >>= 1u) {
+    if (id.x < s) {
+      gi_bmin[id.x] = min(gi_bmin[id.x], gi_bmin[id.x + s]);
+      gi_bmax[id.x] = max(gi_bmax[id.x], gi_bmax[id.x + s]);
+    }
+    workgroupBarrier();
+  }
+  let sceneMin = select(vec3f(-64.0), gi_bmin[0], gi_bmin[0].x <= gi_bmax[0].x);
+  let sceneMax = select(vec3f(64.0), gi_bmax[0], gi_bmin[0].x <= gi_bmax[0].x);
+  let sceneSpan = max(sceneMax - sceneMin, vec3f(1.0e-3));
+  let invSceneSpan = vec3f(1023.0) / sceneSpan;
+
+  // Pass 2: tight scene-bounds 30-bit Morton code (pure spatial coherence; splitting large walls to bit 30
+  // inflates both halves to full-room AABBs and doubles TLAS traversal).
+  for (var index = id.x; index < leafCount; index += 128u) {
+    let leaf = gi_top_leaf(index);
+    var sortKey = 0xffffffffu;
+    if (leaf.occupied != 0u) {
+      let unbounded = leaf.low.x <= -1.0e20 || leaf.high.x >= 1.0e20;
+      let center = select(leaf.low * 0.5 + leaf.high * 0.5, (sceneMin + sceneMax) * 0.5, unbounded);
+      let coord = vec3u(clamp((center - sceneMin) * invSceneSpan, vec3f(0.0), vec3f(1023.0)));
+      sortKey = gi_spread(coord.x) | (gi_spread(coord.y) << 1u) | (gi_spread(coord.z) << 2u);
+    }
+    gi_order[index] = vec2u(sortKey, index);
   }
   workgroupBarrier();
   for (var run = 2u; run <= leafCount; run *= 2u) {

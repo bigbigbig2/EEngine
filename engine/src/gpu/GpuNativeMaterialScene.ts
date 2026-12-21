@@ -909,6 +909,58 @@ export class GpuNativeMaterialScene {
     return this.active?.bootstrap ?? false;
   }
 
+  /** True when a non-bootstrap active publication is ready to keep rendering while a hot-toggle candidate compiles. */
+  get activeSnapshotReady(): boolean {
+    return (
+      this.active !== null &&
+      this.active.ready &&
+      !this.active.bootstrap &&
+      this.error === undefined &&
+      !this.stopped
+    );
+  }
+
+  get committedPublication(): GpuNativeMaterialPublication | undefined {
+    return this.active?.publication;
+  }
+
+  get committedRevision(): number {
+    return this.active?.revision ?? 0;
+  }
+
+  get committedReflectionProfile(): SssrProfile {
+    return this.active?.reflections ?? "off";
+  }
+
+  get committedClouds(): boolean {
+    return this.active?.clouds ?? false;
+  }
+
+  get committedFog(): boolean {
+    return this.active?.fog ?? false;
+  }
+
+  get committedAmbientOcclusion(): AmbientOcclusionConsumer {
+    return this.active?.ambientOcclusion ?? "off";
+  }
+
+  get committedVsmFilter(): VsmFilterMode {
+    return this.active?.vsmFilter ?? "stable-pcf";
+  }
+
+  get committedSurfaceWeather(): boolean {
+    return this.active?.surfaceWeather ?? false;
+  }
+
+  get committedSurfaceDiagnostic(): boolean {
+    return this.active?.surfaceDiagnostic ?? false;
+  }
+
+  /** Pending asynchronous compilation promise for a hot-toggle or refresh candidate, if any. */
+  get pendingCandidateTask(): Promise<void> | undefined {
+    return this.candidateTask ?? this.refresh;
+  }
+
   get fullUpgradeError(): unknown {
     return this.upgradeError;
   }

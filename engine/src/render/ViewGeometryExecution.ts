@@ -845,6 +845,7 @@ export class ViewGeometryExecution {
   #rolesRequiredFlags = -1;
   #rolesExcludedFlags = -1;
   readonly #nodeCapacity: number;
+  readonly #needsSecondLevel2: boolean;
   readonly #needsDeepBvhFallback: boolean;
   readonly #directRefs: boolean;
   readonly #mainForPatch?: ViewGeometryExecution;
@@ -1166,6 +1167,7 @@ export class ViewGeometryExecution {
       return value;
     };
     this.#nodeCapacity = boundedCapacity(potentialNodes, effectiveMaxNodeCapacity);
+    this.#needsSecondLevel2 = runtime.hierarchyMaxDepth > 4;
     this.#needsDeepBvhFallback = runtime.hierarchyMaxDepth > 12;
     this.capacity = viewGeometryCapacity(
       boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY),
@@ -3573,8 +3575,10 @@ export class ViewGeometryExecution {
       encodeTrav(this.#pack.traverseLevel1);
       encodePrep(this.#pack.prepareLevel2);
       encodeTrav(this.#pack.traverseLevel2);
-      encodePrep(this.#pack.prepareLevel2);
-      encodeTrav(this.#pack.traverseLevel2);
+      if (this.#needsSecondLevel2) {
+        encodePrep(this.#pack.prepareLevel2);
+        encodeTrav(this.#pack.traverseLevel2);
+      }
       if (this.#needsDeepBvhFallback) {
         encodePrep(this.#pack.prepareDeepFallback);
         encodeTrav(this.#pack.traverseDeepFallback);

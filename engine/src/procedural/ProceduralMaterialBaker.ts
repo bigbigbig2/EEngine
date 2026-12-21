@@ -617,100 +617,88 @@ function writeRecipeUniforms(recipe: ProceduralMaterialRecipe): ArrayBuffer {
   return buffer;
 }
 
+interface BakerDevicePipelines {
+  readonly evalBindGroupLayout: GPUBindGroupLayout;
+  readonly normalBindGroupLayout: GPUBindGroupLayout;
+  readonly evalPipeline: GPUComputePipeline;
+  readonly normalPipeline: GPUComputePipeline;
+}
+
+const bakerPipelineCache = new WeakMap<GPUDevice, Promise<BakerDevicePipelines>>();
+
+function getOrCreateBakerPipelines(device: GPUDevice): Promise<BakerDevicePipelines> {
+  let pending = bakerPipelineCache.get(device);
+  if (pending !== undefined) return pending;
+  const evalBindGroupLayout = device.createBindGroupLayout({
+    label: "procedural-pbr-eval-bgl",
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+    ]
+  });
+  const normalBindGroupLayout = device.createBindGroupLayout({
+    label: "procedural-pbr-normal-bgl",
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+    ]
+  });
+  const evalModule = device.createShaderModule({
+    label: "procedural-pbr-eval-wgsl",
+    code: PROCEDURAL_EVAL_WGSL
+  });
+  const normalModule = device.createShaderModule({
+    label: "procedural-pbr-normal-wgsl",
+    code: HEIGHT_TO_NORMAL_WGSL
+  });
+  pending = Promise.all([
+    device.createComputePipelineAsync({
+      label: "procedural-pbr-eval-pipeline",
+      layout: device.createPipelineLayout({
+        label: "procedural-pbr-eval-layout",
+        bindGroupLayouts: [evalBindGroupLayout]
+      }),
+      compute: { module: evalModule, entryPoint: "main" }
+    }),
+    device.createComputePipelineAsync({
+      label: "procedural-pbr-normal-pipeline",
+      layout: device.createPipelineLayout({
+        label: "procedural-pbr-normal-layout",
+        bindGroupLayouts: [normalBindGroupLayout]
+      }),
+      compute: { module: normalModule, entryPoint: "main" }
+    })
+  ]).then(([evalPipeline, normalPipeline]) => ({
+    evalBindGroupLayout,
+    normalBindGroupLayout,
+    evalPipeline,
+    normalPipeline
+  }));
+  bakerPipelineCache.set(device, pending);
+  void pending.catch(() => {
+    if (bakerPipelineCache.get(device) === pending) {
+      bakerPipelineCache.delete(device);
+    }
+  });
+  return pending;
+}
+
 /**
  * WebGPU Compute procedural PBR material baker.
  * Bakes arbitrary batches of tileable Albedo (sRGB) + Normal (OpenGL tangent) + ORM (AO/Rough/Metal)
- * sets in a single GPU command submission with zero external image downloads.
+ * sets in a single GPU command submission with zero external image downloads and non-blocking async PSO compile.
  */
 export class ProceduralMaterialBaker {
   readonly #device: GPUDevice;
-  readonly #evalPipeline: GPUComputePipeline;
-  readonly #normalPipeline: GPUComputePipeline;
-  readonly #evalBindGroupLayout: GPUBindGroupLayout;
-  readonly #normalBindGroupLayout: GPUBindGroupLayout;
+  readonly #pipelinesReady: Promise<BakerDevicePipelines>;
   #disposed = false;
 
   constructor(device: GPUDevice) {
     this.#device = device;
-    this.#evalBindGroupLayout = device.createBindGroupLayout({
-      label: "procedural-pbr-eval-bgl",
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "uniform" }
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" }
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" }
-        },
-        {
-          binding: 3,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" }
-        }
-      ]
-    });
-
-    this.#normalBindGroupLayout = device.createBindGroupLayout({
-      label: "procedural-pbr-normal-bgl",
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "uniform" }
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "read-only-storage" }
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" }
-        }
-      ]
-    });
-
-    const evalModule = device.createShaderModule({
-      label: "procedural-pbr-eval-wgsl",
-      code: PROCEDURAL_EVAL_WGSL
-    });
-    const normalModule = device.createShaderModule({
-      label: "procedural-pbr-normal-wgsl",
-      code: HEIGHT_TO_NORMAL_WGSL
-    });
-
-    this.#evalPipeline = device.createComputePipeline({
-      label: "procedural-pbr-eval-pipeline",
-      layout: device.createPipelineLayout({
-        label: "procedural-pbr-eval-layout",
-        bindGroupLayouts: [this.#evalBindGroupLayout]
-      }),
-      compute: {
-        module: evalModule,
-        entryPoint: "main"
-      }
-    });
-
-    this.#normalPipeline = device.createComputePipeline({
-      label: "procedural-pbr-normal-pipeline",
-      layout: device.createPipelineLayout({
-        label: "procedural-pbr-normal-layout",
-        bindGroupLayouts: [this.#normalBindGroupLayout]
-      }),
-      compute: {
-        module: normalModule,
-        entryPoint: "main"
-      }
-    });
+    this.#pipelinesReady = getOrCreateBakerPipelines(device);
   }
 
   async bakeBatch(recipes: readonly ProceduralMaterialRecipe[]): Promise<ProceduralBakeBatchResult> {
@@ -783,6 +771,11 @@ export class ProceduralMaterialBaker {
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
 
+    const { evalBindGroupLayout, normalBindGroupLayout, evalPipeline, normalPipeline } = await this.#pipelinesReady;
+    if (this.#disposed) {
+      throw new Error("ProceduralMaterialBaker has been disposed");
+    }
+
     const uniformBuffers: GPUBuffer[] = [];
     try {
       const encoder = this.#device.createCommandEncoder({
@@ -800,7 +793,7 @@ export class ProceduralMaterialBaker {
 
         const evalGroup = this.#device.createBindGroup({
           label: `procedural-eval-bg-${item.recipe.id}`,
-          layout: this.#evalBindGroupLayout,
+          layout: evalBindGroupLayout,
           entries: [
             { binding: 0, resource: { buffer: uniformBuffer } },
             { binding: 1, resource: { buffer: albedoGpu } },
@@ -811,7 +804,7 @@ export class ProceduralMaterialBaker {
 
         const normalGroup = this.#device.createBindGroup({
           label: `procedural-normal-bg-${item.recipe.id}`,
-          layout: this.#normalBindGroupLayout,
+          layout: normalBindGroupLayout,
           entries: [
             { binding: 0, resource: { buffer: uniformBuffer } },
             { binding: 1, resource: { buffer: heightGpu } },
@@ -823,11 +816,11 @@ export class ProceduralMaterialBaker {
         const pass = encoder.beginComputePass({
           label: `procedural-bake-${item.recipe.id}`
         });
-        pass.setPipeline(this.#evalPipeline);
+        pass.setPipeline(evalPipeline);
         pass.setBindGroup(0, evalGroup);
         pass.dispatchWorkgroups(groups, groups, 1);
 
-        pass.setPipeline(this.#normalPipeline);
+        pass.setPipeline(normalPipeline);
         pass.setBindGroup(0, normalGroup);
         pass.dispatchWorkgroups(groups, groups, 1);
         pass.end();
