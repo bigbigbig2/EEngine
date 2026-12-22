@@ -1827,6 +1827,15 @@ entry: "runPineMaterialGpu",
     description: "Real indirect batches, zero and partial tails, and full-width ray identity."
   }),
   Object.freeze({
+    name: "glass-hit-identity",
+    file: "engine/tests/oracle/glass-hit-identity-gpu.mjs",
+    entry: "runGlassHitIdentityGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 40000,
+    description: "Core8 glass traversal, full hit identity, truncation and post-hit record validation."
+  }),
+  Object.freeze({
     name: "core8-frozen-meta",
     file: "engine/tests/oracle/core8-frozen-meta-gpu.mjs",
     entry: "runCore8FrozenMetaGpu",

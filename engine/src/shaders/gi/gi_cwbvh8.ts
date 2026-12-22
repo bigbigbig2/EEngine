@@ -59,6 +59,16 @@ export const GI_CWBVH8_SHADOW_HIT_BYTES = 32;
 /** Per-material optics record for shadow tint: `[sigma_a.r, sigma_a.g, sigma_a.b, ior]` + `[minThickness, ommWordOffset, ommTriBase, 0]`. */
 export const GI_CWBVH8_SHADOW_OPTICS_BYTES = 48;
 
+export const GI_COMPACT_HIT_WGSL = /* wgsl */ `
+const GI_COMPACT_UNRESOLVED: u32 = 0xfffffffeu;
+const GI_COMPACT_ESCAPED: u32 = 0xffffffffu;
+
+fn gi_compact_hit_valid(hit: vec4u) -> bool {
+  let distance = bitcast<f32>(hit.x);
+  return hit.y < GI_COMPACT_UNRESOLVED && distance > 0.0 && distance <= 3.402823466e+38;
+}
+`;
+
 const GI_CWBVH8_STRUCTS_WGSL = /* wgsl */ `
 struct GiCwbvh8Node {
   p_e_imask: vec4u,
@@ -3440,7 +3450,10 @@ fn rfr_trace_compact(
   let tMin = max(tMinIn, 5.0e-5);
   var bestT = max(tMin, tMaxIn);
   let leafLimit = shi_core_cfg.limits.w;
-  if (bestT <= tMin || all(rayDir == vec3f(0.0)) || leafLimit == 0u) {
+  if (bestT <= tMin || all(rayDir == vec3f(0.0))) {
+    return vec4u(bitcast<u32>(tMaxIn), 0xfffffffeu, 0u, 0u);
+  }
+  if (leafLimit == 0u) {
     return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
   }
   let occReqMask = rayMask & 7u;
@@ -3468,11 +3481,11 @@ fn rfr_trace_compact(
 
   if (singleInstanceMode) {
     if (filterOrdinal >= shi_core_cfg.counts.x) {
-      return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
+      return vec4u(bitcast<u32>(tMaxIn), 0xfffffffeu, 0u, 0u);
     }
     let rootNode = shi_inst_root_node(filterOrdinal);
     if (rootNode >= 0xfffffffeu || !shi_tr_valid(filterOrdinal)) {
-      return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
+      return vec4u(bitcast<u32>(tMaxIn), 0xfffffffeu, 0u, 0u);
     }
     let r0 = vec4f(shi_w2o_elem(filterOrdinal, 0u), shi_w2o_elem(filterOrdinal, 4u), shi_w2o_elem(filterOrdinal, 8u), shi_w2o_elem(filterOrdinal, 3u));
     let r1 = vec4f(shi_w2o_elem(filterOrdinal, 1u), shi_w2o_elem(filterOrdinal, 5u), shi_w2o_elem(filterOrdinal, 9u), shi_w2o_elem(filterOrdinal, 7u));
@@ -3786,7 +3799,7 @@ fn rfr_trace_compact(
     }
   }
 
-  let hitFound = bestOrdinal < 0xfffffffeu;
+  let hitFound = bestOrdinal < 0xfffffffeu && (anyHit || !truncated);
   let outOrd = select(select(0xffffffffu, 0xfffffffeu, truncated), bestOrdinal, hitFound);
   return vec4u(
     bitcast<u32>(select(tMaxIn, bestT, hitFound)),

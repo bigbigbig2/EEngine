@@ -15,7 +15,7 @@
  * - Scope 385 performs a `3x3` octahedral-normal (`deferred_rt2`) + Reverse-Z depth bilateral resolve to prevent
  *   caustic bleeding across 90-degree corners.
  */
-import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
+import { GI_COMPACT_HIT_WGSL, giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 
 export const REFRACTIVE_CAUSTICS_GRID_DIM = 128;
@@ -237,6 +237,7 @@ struct RefractiveCausticsParams {
 export function refractiveCausticsSplatWgsl(): string {
   return /* wgsl */ `
 ${giCwbvh8RefractTraceCore8InlineWgsl(32, 1, 5, false)}
+${GI_COMPACT_HIT_WGSL}
 ${CAUSTICS_PARAMS_STRUCT_WGSL}
 
 @group(0) @binding(0) var<uniform> params: RefractiveCausticsParams;
@@ -403,6 +404,7 @@ fn main(
   var is_single_convex = false;
   var need_upstream_vis = false;
   var state_bits = 1u << 22u;
+  var medium = vec2u(0u);
   var deferred_n_packed = vec2u(0u, 0u);
   var packed_th = vec2u(pack2x16float(vec2f(1.0, 1.0)), pack2x16float(vec2f(1.0, 0.0)));
   var rem_or_dslab = 1.0;
@@ -443,10 +445,8 @@ fn main(
     }
   }
 
-  // Zero-spill packed traversal state (<= 12 outer VGPRs live across rfr_trace_compact):
+  // Traversal control bits; medium ordinal and material slot are independent words.
   // state_bits:
-  //   0..11  : cur_ordinal (12b)
-  //   12..21 : cur_mat_slot (10b)
   //   22..23 : phase (0 = upstream blocker anyHit, 1 = approach target glass [mask 4], 2 = medium exit/TIR, 3 = air to receiver)
   //   24..25 : slab_idx (0..2)
   //   26..27 : bounce_idx (0..3)
@@ -483,7 +483,7 @@ fn main(
       // Include both opaque blockers and upstream glass casters (excluding self) so nested casters
       // partition light paths cleanly with zero double-counting.
       q_mask = 7u;
-      q_filter = 0x80000000u | (state_bits & 0xfffu);
+      q_filter = 0x80000000u | medium.x;
       q_any = true;
       q_shadow = true;
     } else if (phase == 1u) {
@@ -494,7 +494,7 @@ fn main(
       q_tmin = 0.0025;
       q_tmax = 2.5;
       q_mask = 4u;
-      q_filter = state_bits & 0xfffu;
+      q_filter = medium.x;
     } else if (phase == 3u) {
       let exited_flat_base = rem_or_dslab < 0.0;
       let allow_self_reentry = !is_single_convex && !exited_flat_base;
@@ -506,13 +506,13 @@ fn main(
       // Always test downstream refractive glass bodies (mask 4) even when the current caster is convex
       // (e.g., outer convex cylinder -> inner cobalt sphere), excluding only self for convex casters.
       q_mask = select(3u, 7u, can_hit_other_glass);
-      q_filter = select(0x80000000u | (state_bits & 0xfffu), 0xffffffffu, allow_self_reentry);
+      q_filter = select(0x80000000u | medium.x, 0xffffffffu, allow_self_reentry);
     }
 
     let compact_hit = rfr_trace_compact(q_o, q_d, q_tmin, q_tmax, q_mask, q_filter, false, q_any, q_shadow, lid);
 
     if (phase == 0u) {
-      if (compact_hit.y < 0xfffffffeu) {
+      if (compact_hit.y != GI_COMPACT_ESCAPED) {
         alive = false;
         break;
       }
@@ -530,7 +530,7 @@ fn main(
       continue;
     }
 
-    if (compact_hit.y >= 0xfffffffeu) {
+    if (!gi_compact_hit_valid(compact_hit)) {
       alive = false;
       break;
     }
@@ -544,7 +544,7 @@ fn main(
       let cos_i2 = clamp(-dot(cur_dir, n_in), 0.0, 1.0);
       let sin2_t2 = ior_f1.x * ior_f1.x * max(0.0, 1.0 - cos_i2 * cos_i2);
       let b_idx = (state_bits >> 26u) & 3u;
-      let mat_s = (state_bits >> 12u) & 0x3ffu;
+      let mat_s = medium.y;
       var cur_sigma = vec3f(0.0);
       var cur_albedo = vec3f(1.0);
       var cur_tr = 1.0;
@@ -687,9 +687,8 @@ fn main(
     if ((state_bits & (1u << 29u)) == 0u) {
       cur_orig = p_enter;
       deferred_n_packed = vec2u(caustics_oct_pack(n_enter), caustics_oct_pack(ng_enter));
+      medium = vec2u(hit.ordinal, hit.matSlot);
       state_bits =
-        (hit.ordinal & 0xfffu) |
-        ((hit.matSlot & 0x3ffu) << 12u) |
         (0u << 22u) |
         (slab_idx << 24u) |
         (state_bits & (1u << 28u)) |
@@ -704,9 +703,8 @@ fn main(
     cur_dir = normalize(refr_in);
     cur_orig = p_enter - ng_enter * 0.0025;
     rem_or_dslab = 0.0;
+    medium = vec2u(hit.ordinal, hit.matSlot);
     state_bits =
-      (hit.ordinal & 0xfffu) |
-      ((hit.matSlot & 0x3ffu) << 12u) |
       (2u << 22u) |
       (slab_idx << 24u) |
       (state_bits & (1u << 28u)) |

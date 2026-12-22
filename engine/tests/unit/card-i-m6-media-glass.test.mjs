@@ -172,7 +172,10 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.ok(glassTrace.includes("trace_records_out"));
     assert.ok(!glassProd.includes("rfr_trace_closest_hit"), "Stage 2B shade kernel must remain zero-BVH");
     assert.ok(glassProd.includes("trace_records_in"));
-    assert.ok(glassProd.includes("glass_intersect_code_tri"));
+    assert.ok(glassProd.includes("glass_decode_world_record"));
+    assert.ok(!glassProd.includes("glass_intersect_code_tri"));
+    assert.ok(glassTrace.includes("transmission_hit = compact_hit"));
+    assert.ok(glassTrace.includes("reflection_hit = compact_hit"));
     assert.ok(glassProd.includes("glass_sharc_lookup_irradiance"));
     assert.ok(glassProd.includes("fog_evaluate_off_axis_segment"));
     assert.ok(!glassProd.includes("trans_terms"));

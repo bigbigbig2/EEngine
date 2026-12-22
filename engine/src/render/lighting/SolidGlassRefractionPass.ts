@@ -26,6 +26,7 @@ import {
   type SolidGlassPunctualLightInput
 } from "../../shaders/lighting/solid_glass_refraction.js";
 import { SHARED_SHADOW_VOLUME_PARAMS_BYTES } from "../../shaders/lighting/shared_shadow_volume.js";
+import { GLASS_TRACE_TILE_BYTES } from "../../shaders/lighting/glass_trace_record.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES } from "../../shaders/gi/gi_cwbvh8.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 
@@ -34,8 +35,7 @@ const ACTIVE_TILES_TEX_DIM = 256;
 const ACTIVE_TILES_TEX_BYTES = ACTIVE_TILES_TEX_DIM * ACTIVE_TILES_TEX_DIM * 4;
 const INDIRECT_ARGS_BYTES = 32;
 const INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
-const BYTES_PER_TILE_TRACE_RECORD = 64 * 48; // 64 1x1 pixels per 8x8 tile * (3 * vec4u = 48 B) = 3072 B/tile
-const MIN_TRACE_RECORD_TILES = 1024; // 2.0 MiB minimum bucket
+const MIN_TRACE_RECORD_TILES = 1024;
 
 interface TracePipelineEntry {
   readonly g0Layout: GPUBindGroupLayout;
@@ -412,7 +412,10 @@ export class SolidGlassRefractionPass {
     while (bucketTiles < requested && bucketTiles < fullScreenTiles) {
       bucketTiles = Math.min(fullScreenTiles, bucketTiles * 2);
     }
-    const neededBytes = bucketTiles * BYTES_PER_TILE_TRACE_RECORD;
+    const neededBytes = bucketTiles * GLASS_TRACE_TILE_BYTES;
+    if (neededBytes > Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize)) {
+      throw new RangeError("Glass trace record working set exceeds the admitted storage binding size");
+    }
     if (this.traceRecordsBuf === null || this.traceRecordTiles < bucketTiles || (this.traceRecordTiles > bucketTiles * 2 && bucketTiles >= MIN_TRACE_RECORD_TILES)) {
       this.releaseTracked(this.traceRecordsBuf, false);
       this.traceRecordsBuf = this.device.createBuffer({
