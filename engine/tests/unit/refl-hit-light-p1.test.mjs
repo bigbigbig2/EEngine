@@ -415,7 +415,6 @@ describe("P1 Reflection Hit Lighting L0 Mathematical & Bit-Layout Verification",
       "revert.m4-full-rate-res",
       "revert.m4-roughness-c1",
       "revert.m4-64bin-compact",
-      "revert.m4-shadeworld-hitlight",
       "revert.m4-atrous-clearcoat"
     ]) {
       assert.equal(CAPTURE_OVERRIDE_IDS.includes(id), true, `Missing CaptureOverrideId: ${id}`);

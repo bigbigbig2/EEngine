@@ -71,60 +71,39 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
 export const SSSR_COUNT_BYTES = 1600;
 export const SSSR_TRACE_ARGS_BYTES = 16;
 export const REFL_RAY_ENTRY_BYTES = 8;
-export const REFL_FAST_CHUNK_SIZE = 20480;
 export const REFL_HITLIGHT_CHUNK_SIZE = 8192;
-// Core WebGPU guarantees 64 KiB of uniform binding; each batch has three 16 B records.
-export const REFL_HITLIGHT_MAX_CHUNKS = Math.floor((65536 - 160) / 48);
-export function reflectionChunkCount(capacity: number, fast: boolean): number {
-  return Math.ceil(capacity / (fast ? REFL_FAST_CHUNK_SIZE : REFL_HITLIGHT_CHUNK_SIZE));
+// Core WebGPU guarantees 64 KiB of uniform binding; each batch has two 16 B records.
+export const REFL_HITLIGHT_MAX_CHUNKS = Math.floor((65536 - 144) / 32);
+export function reflectionChunkCount(capacity: number): number {
+  return Math.ceil(capacity / REFL_HITLIGHT_CHUNK_SIZE);
 }
-/** Hybrid 20,480-ray macro-chunk textured micro-batching (4 x 5,120 = 20,480, 100% 256-B aligned -> <= 31.99 MiB @ 1080p!).
- *  Strictly honors the <= 32.00 MiB 1080p ceiling and <= 24 MiB 4 GB budget. */
-export const REFL_TEX_MICRO_BATCH = 5120;
-export const REFL_TEX_MAX_BATCHES = 4;
-export const REFL_HYB_HIT_OFFSET = 0;
-export const REFL_HYB_HIT_BYTES = REFL_TEX_MICRO_BATCH * 192; // 1,966,080 B (256-B aligned)
-export const REFL_HYB_TEX_LIST_OFFSET = REFL_HYB_HIT_OFFSET + REFL_HYB_HIT_BYTES; // 1,966,080 B (256-B aligned)
-export const REFL_HYB_TEX_LIST_BYTES = REFL_FAST_CHUNK_SIZE * 4; // 81,920 B (256-B aligned)
-export const REFL_HYB_TEX_COUNT_OFFSET = REFL_HYB_TEX_LIST_OFFSET + REFL_HYB_TEX_LIST_BYTES; // 2,048,000 B (256-B aligned)
-export const REFL_HYB_TEX_AUX_OFFSET = REFL_HYB_TEX_COUNT_OFFSET + 256; // 2,048,256 B (256-B aligned)
-export const REFL_HYB_TEX_AUX_BYTES = REFL_FAST_CHUNK_SIZE * 8; // 163,840 B -> ends at 2,212,096 B <= 2,335,744 B @ 1080p!
-export const REFL_HYB_MAT_SCRATCH_OFFSET = REFL_FAST_CHUNK_SIZE * 16; // 327,680 B inside hlScratch (256-B aligned!)
-export const REFL_HYB_MAT_BYTES = REFL_TEX_MICRO_BATCH * 48; // 491,520 B -> hlScratch total = 819,200 B!
-/** Disjoint slot indices inside `l23Args` (`72 x 16 B = 1,152 B`):
- *  [0..28]  mirrorBounce indirect args (29 macro-chunks),
- *  [29]     texState (x = current macro-chunk miss_base = c * 20480),
- *  [30..31] texBatch32[0..1] (ResolveAttrs + GiSceneMaterials single-route direct; auto-zeroed by ScatterTexMat),
- *  [34..35] texBatch64[0..1] (ScatterTexMat; auto-zeroed by ScatterTexMat so empty chunks need 0 prepTexBatches!),
- *  [38..39] texBatch1[0..1]  (1-WG non-empty gate for multi-route GiSceneMaterials fallback; auto-zeroed),
- *  [42..43] texBatchCnt[0..1] (read-only batch ray count for ResolveAttrs & ScatterTexMat; race-free). */
-export const REFL_L23_TEX_STATE_SLOT = 29;
-export const REFL_L23_TEX_B32_SLOT = 30;
-export const REFL_L23_TEX_B64_SLOT = 34;
-export const REFL_L23_TEX_B1_SLOT = 38;
-export const REFL_L23_TEX_CNT_SLOT = 42;
-export const REFL_MIRROR_ARGS_SLOT = REFL_L23_TEX_CNT_SLOT + REFL_TEX_MAX_BATCHES;
+export const REFL_MIRROR_ARGS_SLOT = 1;
 export function reflectionMirrorArgsOffset(chunk: number): number {
   return (REFL_MIRROR_ARGS_SLOT + chunk) * 16;
 }
 /** Indirect dispatch offsets inside `ReflIndirectWork`:
  *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args,
- *  96: hitlight_args, 112: compact_args, 128: sec_denoise_args,
- *  144..: three aligned chunk arrays, then the dedicated tail descriptor. */
+ *  96: reserved, 112: compact_args, 128: sec_denoise_args,
+ *  144..: two aligned batch arrays. */
 export const REFL_CWBVH_ARGS_OFFSET = 0;
 export const REFL_SDF_ARGS_OFFSET = 16;
 export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 32;
 export const SSSR_TRACE_RAYS_ARGS_OFFSET = 48;
 export const REFL_SCATTER_ARGS_OFFSET = 64;
 export const REFL_WORLD_SHADE_ARGS_OFFSET = 80;
-export const REFL_HITLIGHT_ARGS_OFFSET = 96;
 export const REFL_COMPACT_ARGS_OFFSET = 112;
 export const REFL_SEC_DENOISE_ARGS_OFFSET = 128;
 export const REFL_CHUNK64_ARGS_OFFSET = 144;
 export const REFL_CHUNK32_ARGS_OFFSET = 144 + REFL_HITLIGHT_MAX_CHUNKS * 16;
-export const REFL_CHUNK1_ARGS_OFFSET = 144 + REFL_HITLIGHT_MAX_CHUNKS * 32;
-export const REFL_TAIL_ARGS_OFFSET = REFL_CHUNK1_ARGS_OFFSET + REFL_HITLIGHT_MAX_CHUNKS * 16;
-export const SSSR_INDIRECT_ARGS_BYTES = REFL_TAIL_ARGS_OFFSET + 16;
+export const SSSR_INDIRECT_ARGS_BYTES = REFL_CHUNK32_ARGS_OFFSET + REFL_HITLIGHT_MAX_CHUNKS * 16;
+
+export function selectReflectionWorldRoute(geometryReady: boolean, virtualMaterial: boolean, feedbackReady: boolean,
+  sdfReady: boolean, allowMixedSdf: boolean): { readonly cwbvh: boolean; readonly sdf: boolean; readonly flags: number } {
+  const cwbvh = geometryReady && (!virtualMaterial || feedbackReady);
+  const sdf = sdfReady && (!cwbvh || allowMixedSdf);
+  return { cwbvh, sdf, flags: Number(sdf) | (Number(cwbvh) << 1) };
+}
+
 /** Unified M4 roughness routing thresholds (single CPU/GPU source of truth):
  *  - `r <= 0.55` (`alpha <= 0.3025`): exact CWBVH-8 + HitLight across 100% of active SSSR range (eliminates grazing r=0.45 dip!).
  *  - `r in [0.44, 0.55]` (`alpha in [0.1936, 0.3025]`): smooth C1 cubic Hermite handoff directly into GI octFiltered/SH-L1.
@@ -136,8 +115,6 @@ export const REFL_SECONDARY_MAX_ROUGHNESS = 0.55;
 export const REFL_RADIANCE_INVALID_U32 = 0;
 /** Compact GPU blue-noise table (`128x128 x 2 u8` = 32 KiB, down from 819,200 B). */
 export const REFL_NOISE_COMPACT_BYTES = 128 * 128 * 2;
-/** Exact CWBVH-8 Hit Lighting legacy single-chunk cap constant kept for ABI reference / revert mode. */
-export const REFL_HIT_LIGHT_MAX_HITS = 98304;
 export const REFL_CWBVH_GEO_MAT_BYTES = 16;
 /** 48 B (`3 x vec4u`) shaded HitLight record (mat0..3, direct9e5+coat+bounce2_rad+bounce2_meta, bounce2_pos+n). */
 export const REFL_CWBVH_SHADED_BYTES = 48;
@@ -146,7 +123,6 @@ export const SSSR_NOISE_BYTES = REFL_NOISE_COMPACT_BYTES;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
-const REFL_FAST_CHUNK_SIZE: u32 = ${REFL_FAST_CHUNK_SIZE}u;
 const REFL_HITLIGHT_CHUNK_SIZE: u32 = ${REFL_HITLIGHT_CHUNK_SIZE}u;
 const REFL_HITLIGHT_MAX_CHUNKS: u32 = ${REFL_HITLIGHT_MAX_CHUNKS}u;
 struct SssrIndirectWork {
@@ -156,13 +132,11 @@ struct SssrIndirectWork {
   trace_args: vec4u,
   scatter_args: vec4u,
   world_shade_args: vec4u,
-  hitlight_args: vec4u,
+  reserved_args: vec4u,
   compact_args: vec4u,
   sec_denoise_args: vec4u,
   chunk64: array<vec4u, ${REFL_HITLIGHT_MAX_CHUNKS}>,
   chunk32: array<vec4u, ${REFL_HITLIGHT_MAX_CHUNKS}>,
-  chunk1: array<vec4u, ${REFL_HITLIGHT_MAX_CHUNKS}>,
-  tail_args: vec4u,
 }
 `;
 
@@ -452,7 +426,6 @@ export interface SssrCapacity {
   readonly mirrorQueueCapacity: number;
   readonly rayQueueCapacity: number;
   readonly ordinaryChunks: number;
-  readonly fastChunks: number;
   readonly chunkUniformStride: number;
   readonly bounceArgsBytes: number;
   readonly secondaryLayout: HybridReflectionsSecondaryLayout;
@@ -547,23 +520,17 @@ export function planSssrCapacity(
   );
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
-  const ordinaryChunks = reflectionChunkCount(rayQueueCapacity, false);
-  const fastChunks = reflectionChunkCount(rayQueueCapacity, true);
+  const ordinaryChunks = reflectionChunkCount(rayQueueCapacity);
   const chunkUniformStride = Math.max(16, limits.minUniformBufferOffsetAlignment ?? 256);
   const bounceArgsBytes = reflectionMirrorArgsOffset(ordinaryChunks);
-  const chunkUniformBytes = (ordinaryChunks + fastChunks + REFL_TEX_MAX_BATCHES) * chunkUniformStride;
+  const chunkUniformBytes = ordinaryChunks * chunkUniformStride;
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
-  const fastChunkCap = Math.min(rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
   const texChunkCap = Math.min(rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
-  const hlHybWorkBytes =
-    fastChunkCap >= REFL_FAST_CHUNK_SIZE ? REFL_HYB_TEX_AUX_OFFSET + REFL_HYB_TEX_AUX_BYTES : 0;
-  const hitWorkBytes = Math.max(rayAndMissBytes, fastChunkCap * 56, texChunkCap * 196, hlHybWorkBytes);
+  const hitWorkBytes = Math.max(rayAndMissBytes, texChunkCap * 196);
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
   const hlTexGeoBytes = Math.ceil(Math.max(16, texChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
   const hlTexMatBytes = Math.max(48, texChunkCap * 48);
-  const hlFastGeoBytes = Math.max(16, fastChunkCap * REFL_CWBVH_GEO_MAT_BYTES);
-  const hlHybScratchBytes = fastChunkCap >= REFL_FAST_CHUNK_SIZE ? REFL_HYB_MAT_SCRATCH_OFFSET + REFL_HYB_MAT_BYTES : 0;
-  const hlMatGeoBytes = Math.max(hlFastGeoBytes, hlTexGeoBytes + hlTexMatBytes, hlHybScratchBytes);
+  const hlMatGeoBytes = hlTexGeoBytes + hlTexMatBytes;
   const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (
     !Number.isSafeInteger(pixels) ||
@@ -587,7 +554,7 @@ export function planSssrCapacity(
     Math.ceil(width / 8) > groupLimit ||
     Math.ceil(height / 8) > groupLimit ||
     Math.ceil(rayQueueCapacity / 64) > groupLimit * groupLimit ||
-    groupLimit < Math.ceil(REFL_FAST_CHUNK_SIZE / 32)
+    groupLimit < Math.ceil(REFL_HITLIGHT_CHUNK_SIZE / 32)
   ) {
     throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
   }
@@ -666,7 +633,6 @@ export function planSssrCapacity(
     mirrorQueueCapacity,
     rayQueueCapacity,
     ordinaryChunks,
-    fastChunks,
     chunkUniformStride,
     bounceArgsBytes,
     secondaryLayout,

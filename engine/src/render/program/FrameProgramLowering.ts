@@ -2023,9 +2023,6 @@ function compileSceneGraph(
                         ? {
                             ...frame.gi.owner.reflectionWorldFallback,
                             shadowQuery: frame.gi.owner.activeShadowQuery,
-                            shadowOpticsBuffer: frame.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
-                            allOpaqueConstantMaterials:
-                              frame.runtime.nativeMaterials?.publication.allOpaqueConstantMaterials ?? false,
                             physical: frame.gi.input.physical,
                             authoredEnvironment: frame.gi.input.authoredEnvironment
                           }

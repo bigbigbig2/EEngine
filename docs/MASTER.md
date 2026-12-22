@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.15](design/eengine-universal-runbook.md#r015) | IN_PROGRESS | R0.14 | 反射间接地址、批尾与主副瓣压缩已通过窄域 GPU 回读 | 冻结反射路由并删除按队列排名改变材质与光照的分支 |
+| [R0.16](design/eengine-universal-runbook.md#r016) | IN_PROGRESS | R0.15 | 反射生产着色换序一致；棋盘最终画面混色仍待定位 | 保留完整玻璃与焦散命中身份，移除伪有效命中 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,7 +35,8 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.14：普通/fast 按实际容量编码，tail 不再占用普通第 32 批；镜面续跳参数与纹理微批不共址，trace ID 不再截为 22 位。两份射线队列各 8 B/条；资源账本计入额外容量，未放宽生产上限。
-- 17 项点名测试通过。GPU `.local/validation/R0.14/reflection-queue-addresses.json`：第 32 与 74 批、零批、129 条二维尾批、130 条交错主副瓣以及 3 条 SDF 尾项通过。证据范围是间接派发与压缩；不含复杂场景 HitLight 或整帧 Roofline。
+- R0.15：一次确定生产路由后才入队；VT 缺反馈不发无消费者的世界命中。删除按排名改材质的宏批、廉价尾部及失去消费者的 PSO，只保留 native hit 材质链。18 项点名测试通过。
+- GPU `.local/validation/R0.15/`：`reflection-hit-rank.json` 两瓣 32 字一致；`reflection-hit-material-rank.json` 实景排序/不排序各 49,152 条世界射线，降噪前逐像素相同，13,104 个非零信号；`reflection-queue-addresses.json` 普通队列边界与副瓣无回归。实景对照关闭了间接光项，不是性能或最终画质证明。
+- `reflection-hit-material-smoke.json` 保留曝光/合成后棋盘夹具失败：无相机抖动时 5/52 个采样未达到原对比红绿阈值。不归为排名问题，R4 继续分离足迹、mip、采样和重建贡献。VT 不就绪只点名验证资格分支，未宣称通用显存/流送切换通过。
 - R0.11 仍缺 BC-only 替代与 Tier 1 等价格式。三旗舰独立源参考待 R0.20。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

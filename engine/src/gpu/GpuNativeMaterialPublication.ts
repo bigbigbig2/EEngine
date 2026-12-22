@@ -220,7 +220,6 @@ export class GpuNativeMaterialPublication {
   readonly hasTransparentShadowOptics: boolean;
   /** True iff every opaque material in this publication is an untextured constant OpenPBR material
    *  whose `shadowOpticsBuffer.surfaceMeta` is bit-exact to `GiSceneMaterials` (0 B extra VRAM). */
-  readonly allOpaqueConstantMaterials: boolean;
   /** Card H2 SW-OMM: packed `u32` N=3 opacity micromap payload words for `GiSceneQuery` CWBVH-8 (null / 0 B when absent). */
   readonly ommWordsBuffer: GPUBuffer | null;
   readonly hasOmmWords: boolean;
@@ -835,9 +834,6 @@ export class GpuNativeMaterialPublication {
 
       const hasTransparentOptics = sources.some((s) => s.shadowOptics !== undefined);
       this.hasTransparentShadowOptics = hasTransparentOptics;
-      const opaqueSources = sources.filter((s) => s.forward === undefined && s.shadowOptics === undefined);
-      this.allOpaqueConstantMaterials =
-        opaqueSources.length > 0 && opaqueSources.every((s) => s.surfaceSummary?.exactConstant === true);
       const hasSurfaceSummary = sources.some((s) => s.surfaceSummary !== undefined);
       if (hasTransparentOptics || this.hasOmmWords || hasSurfaceSummary) {
         const opticsBytes = Math.max(48, directoryCount * 48);

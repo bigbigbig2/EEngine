@@ -100,7 +100,6 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m4-full-rate-res",
   "revert.m4-roughness-c1",
   "revert.m4-64bin-compact",
-  "revert.m4-shadeworld-hitlight",
   "revert.m4-atrous-clearcoat",
   "revert.m4-history-nearest",
   "revert.m4-fast-bilinear",
@@ -113,7 +112,6 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m4-secondary-bilinear",
   "revert.m4-confidence-composite",
   "revert.m4-gi-roughness-cap",
-  "revert.m4-hybrid-macro-chunk",
   // M5 physical atmosphere, volumetric clouds/fog, WorldWeatherClipmap water-film & solid/thin/nested glass + caustics
   "revert.m5-glass-refraction",
   "revert.m5-caustics",

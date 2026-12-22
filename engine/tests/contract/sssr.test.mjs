@@ -17,8 +17,7 @@ import {
   planSssrCapacity,
   resolveReflectionCapacity,
   REFL_HITLIGHT_CHUNK_SIZE,
-  REFL_TAIL_ARGS_OFFSET,
-  REFL_CHUNK64_ARGS_OFFSET,
+  selectReflectionWorldRoute,
   REFL_RAY_ENTRY_BYTES,
   REFL_TRACE_DIAGNOSTICS,
   REFL_COMPOSITE_DIAGNOSTICS,
@@ -152,11 +151,11 @@ test("Adaptive reflection grids account for all buffers and honor the requested 
   assert.equal(scaledFull.traceMode, 2);
   assert.equal(scaledFull.traceWidth, 643);
   assert.equal(scaledFull.traceHeight, 362);
-  assert.equal(scaledFull.ownedBytes, 18292516);
-  assert.equal(p.ownedBytes, 38280932);
+  assert.equal(scaledFull.ownedBytes, 18237764);
+  assert.equal(p.ownedBytes, 38222596);
 
   const nativeLow = planSssrCapacity(1920, 1080, limits);
-  assert.equal(nativeLow.ownedBytes, 25739340);
+  assert.equal(nativeLow.ownedBytes, 25681004);
   const ceiling = { maxBytes: nativeLow.activeBytes };
   const atNative = resolveReflectionCapacity(1920, 1080, limits, ceiling, "low-rate");
   const scaled = resolveReflectionCapacity(1286, 724, limits, ceiling, "low-rate");
@@ -249,10 +248,17 @@ test("R0.09: every reflection capture axis owns one bit in one consumer domain",
   assert.equal(reflectionDiagnosticBits("trace") | reflectionDiagnosticBits("composite"), 0);
 });
 
-test("Wide reflection entries and independent tail slots cover every admitted ray", () => {
+test("Wide reflection entries cover every admitted ray", () => {
   const full = planSssrCapacity(3840, 2160, limits, {}, false, 1, false, "full-rate");
   assert.ok(full.ordinaryChunks > 72);
   assert.ok(full.ordinaryChunks * REFL_HITLIGHT_CHUNK_SIZE >= full.rayQueueCapacity);
   assert.ok(full.rayBytes >= full.rayQueueCapacity * REFL_RAY_ENTRY_BYTES * 2);
-  assert.ok(REFL_TAIL_ARGS_OFFSET > REFL_CHUNK64_ARGS_OFFSET + 31 * 16);
+});
+
+test("Reflection world flags admit only routes with a consumer in this frame", () => {
+  const select = (geometry, virtual, feedback, sdf, mixed) => selectReflectionWorldRoute(geometry, virtual, feedback, sdf, mixed);
+  assert.deepEqual(select(true, true, false, true, false), { cwbvh: false, sdf: true, flags: 1 });
+  assert.deepEqual(select(true, true, true, true, false), { cwbvh: true, sdf: false, flags: 2 });
+  assert.deepEqual(select(true, false, false, true, true), { cwbvh: true, sdf: true, flags: 3 });
+  assert.deepEqual(select(false, false, false, false, false), { cwbvh: false, sdf: false, flags: 0 });
 });

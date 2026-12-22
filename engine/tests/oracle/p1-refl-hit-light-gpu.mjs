@@ -50,6 +50,7 @@ import { Sampler2D } from "../../.test-dist/texture/Sampler2D.js";
 import { TextureFilterType } from "../../.test-dist/texture/TextureFilterType.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+import { armCaptureOverrides, clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
 
 const check = (cond, msg) => {
   if (!cond) {
@@ -159,7 +160,7 @@ async function readRgba16f(device, tex) {
   device.queue.submit([enc.finish()]);
   await device.queue.onSubmittedWorkDone();
   await buf.mapAsync(GPUMapMode.READ);
-  const view = new DataView(buf.getMappedRange());
+  const view = new DataView(buf.getMappedRange().slice(0));
   buf.unmap();
   buf.destroy();
   const out = new Float32Array(tex.width * tex.height * 4);
@@ -224,6 +225,8 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
 
   let latestHdrTex = null;
   let lastReflPasses = [];
+  let lastWorldRoute = null;
+  let rankCapture = null;
   const origCreateTexture = device.createTexture.bind(device);
   device.createTexture = (desc) => origCreateTexture({ ...desc, usage: desc.usage | GPUTextureUsage.COPY_SRC });
 
@@ -242,15 +245,33 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
   HybridReflectionsRuntime.prototype.encode = function (encoder) {
     const labels = [];
     const origBegin = encoder.beginComputePass.bind(encoder);
+    const savedPhase = this.submittedPhase;
+    if (rankCapture) this.submittedPhase = rankCapture.phase;
     encoder.beginComputePass = (desc) => {
       labels.push(desc?.label ?? "");
+      if (rankCapture && desc?.label === "Refl/Denoise") {
+        const set = this.pending.set;
+        encoder.copyBufferToBuffer(set.rawAndAux, 0, rankCapture.data, 0, rankCapture.bytes);
+        encoder.copyBufferToBuffer(set.counts, 0, rankCapture.data, rankCapture.bytes, 16);
+      }
       return origBegin(desc);
     };
     try {
       return origReflEncode.call(this, encoder);
     } finally {
       encoder.beginComputePass = origBegin;
+      this.submittedPhase = savedPhase;
       lastReflPasses = labels;
+      const world = this.pending?.input.gi?.worldFallback;
+      lastWorldRoute = {
+        hasGi: this.pending?.input.gi != null,
+        shadow: Boolean(world?.shadowQuery),
+        materials: Boolean(world?.materials),
+        virtual: world?.materials?.virtual,
+        banks: world?.shadowQuery?.geometryAttributeResources?.bankCount,
+        stages: Object.keys(this.programs.pipelines),
+        errors: [...errors]
+      };
     }
   };
 
@@ -259,6 +280,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
   renderer.setAutoExposure(false);
   renderer.setFixedExposure(1.0);
   renderer.fsr3_enabled = false;
+  renderer.temporal_jitter_enabled = false;
   renderer.setGlobalIlluminationSettings({ enabled: true });
   renderer.setScreenSpaceReflectionsSettings({
     enabled: true,
@@ -284,6 +306,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
       if (ev?.worldReady && lastReflPasses.includes("Refl/HitLight")) {
         return f + 1;
       }
+      await new Promise(resolve => setTimeout(resolve, 8));
     }
     return maxFrames;
   };
@@ -300,6 +323,25 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     renderer.destroy();
   };
 
+  const readRankOrder = async (scene, camera, flat) => {
+    const bytes = W * H * 8;
+    const data = device.createBuffer({ size: bytes + 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    rankCapture = { bytes, data, phase: 0 };
+    armCaptureOverrides(flat ? ["revert.m4-64bin-compact", "revert.p1-hl-indirect"] : ["revert.p1-hl-indirect"]);
+    try {
+      const serial = renderer.frame_count;
+      await tick(scene, camera, 1);
+      check(renderer.frame_count === serial + 1, "Rank replay did not submit exactly one frame");
+      check(lastReflPasses.includes("Refl/HitLight"), "Rank replay skipped production hit materials");
+      await data.mapAsync(GPUMapMode.READ);
+      return new Uint32Array(data.getMappedRange().slice(0));
+    } finally {
+      rankCapture = null;
+      clearCaptureOverrides();
+      data.destroy();
+    }
+  };
+
   return {
     W,
     H,
@@ -310,13 +352,15 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     waitWorldReady,
     getHdr: () => readRgba16f(device, latestHdrTex),
     getPasses: () => [...lastReflPasses],
+    getRoute: () => lastWorldRoute,
+    readRankOrder,
     dispose
   };
 }
 
 function makeMirrorMat() {
   const m = new StandardMaterial();
-  m.base_color_factor.set(1.0, 1.0, 1.0, 1.0);
+  m.diffuse_color.set(1.0, 1.0, 1.0, 1.0);
   m.metallic_factor = 1.0;
   m.roughness_factor = 0.002;
   return m;
@@ -324,13 +368,17 @@ function makeMirrorMat() {
 
 function makeBlackMat() {
   const m = new StandardMaterial();
-  m.base_color_factor.set(0.0, 0.0, 0.0, 1.0);
+  m.diffuse_color.set(0.0, 0.0, 0.0, 1.0);
   m.metallic_factor = 0.0;
   m.roughness_factor = 0.95;
   return m;
 }
 
-export async function runP1ReflHitLightGpuOracle() {
+export async function runReflectionHitMaterialSmokeGpuOracle() {
+  return runP1ReflHitLightGpuOracle(undefined, true);
+}
+
+export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) {
   const W = 256;
   const H = 192;
   const harness = await createOracleHarness(W, H, { enableVsm: false });
@@ -344,13 +392,13 @@ export async function runP1ReflHitLightGpuOracle() {
     {
       const scene = new Scene();
       scenes.push(scene);
-      scene.environment = makeConstantEnv([0, 0, 0]);
-      scene.environmentIntensity = 0;
+      scene.lights.environment = makeConstantEnv([0, 0, 0]);
+      scene.physical_environment.setSource("authored");
 
-      const camera = new PerspectiveCamera(45, W / H, 0.1, 100);
+      const camera = new PerspectiveCamera({ fovDegrees: 45, aspect: W / H, near: 0.1, far: 100 });
       camera.position.set(0, 0, 3.0);
-      camera.lookAt(0, 0, 0);
-      camera.updateMatrices();
+      camera.lookAt({ x: 0, y: 0, z: 0 });
+      camera.update();
 
       // Mirror plane strictly at z = 0 facing +Z
       const mirror = Mesh.from(new BoxGeometry(10, 8, 0.2), makeMirrorMat());
@@ -368,10 +416,10 @@ export async function runP1ReflHitLightGpuOracle() {
       // Target 1 (Top-Left, x in [-3.4, -0.8], y in [0.4, 2.6], front face z = 6.0):
       // 4x4 high-contrast red/green checkerboard emissive texture
       const checkerMat = new StandardMaterial();
-      checkerMat.base_color_factor.set(0, 0, 0, 1);
+      checkerMat.diffuse_color.set(0, 0, 0, 1);
       checkerMat.roughness_factor = 0.9;
       checkerMat.emissive_factor.set(4.0, 4.0, 4.0);
-      checkerMat.emissive_texture = makeCheckerTexture(128, 4);
+      checkerMat.texture_emissive = makeCheckerTexture(128, 4);
       const checkerQuad = Mesh.from(new BoxGeometry(2.6, 2.2, 0.2), checkerMat);
       checkerQuad.position.set(-2.1, 1.5, 6.1);
       checkerQuad.updateMatrices();
@@ -380,20 +428,20 @@ export async function runP1ReflHitLightGpuOracle() {
       // Target 2 (Top-Right, center [2.1, 1.5, 6.3]):
       // Rotated + non-uniformly scaled Morton-subdivided UV sphere (>4 tris), pure blue emissive
       const sphereMat = new StandardMaterial();
-      sphereMat.base_color_factor.set(0, 0, 0, 1);
+      sphereMat.diffuse_color.set(0, 0, 0, 1);
       sphereMat.roughness_factor = 0.9;
       sphereMat.emissive_factor.set(0.15, 0.3, 5.0);
       const rotSphere = Mesh.from(buildUvSphere(0.95, 28, 16), sphereMat);
       rotSphere.position.set(2.1, 1.5, 6.4);
       rotSphere.localTransform.scale.set(1.25, 0.85, 1.0);
-      rotSphere.rotation.set(0.3, 0.7, 0.4);
+      rotSphere.localTransform.quaternion.set(0, Math.sin(0.35), 0, Math.cos(0.35));
       rotSphere.updateMatrices();
       scene.add(rotSphere);
 
       // Target 3 (Bottom-Left, x in [-3.4, -0.8], y in [-2.6, -0.4], front face z = 6.0):
       // Negatively-scaled mirrored instance (scale.x = -1), yellow emissive
       const mirrorBoxMat = new StandardMaterial();
-      mirrorBoxMat.base_color_factor.set(0, 0, 0, 1);
+      mirrorBoxMat.diffuse_color.set(0, 0, 0, 1);
       mirrorBoxMat.roughness_factor = 0.9;
       mirrorBoxMat.emissive_factor.set(5.0, 4.2, 0.15);
       const negBox = Mesh.from(new BoxGeometry(2.6, 2.2, 0.2), mirrorBoxMat);
@@ -405,7 +453,7 @@ export async function runP1ReflHitLightGpuOracle() {
       // Target 4 (Bottom-Right, x in [0.8, 3.4], y in [-2.6, -0.4], front face z = 6.0):
       // Dynamic moving magenta emissive box (translated every frame -> is_dyn == 1)
       const dynMat = new StandardMaterial();
-      dynMat.base_color_factor.set(0, 0, 0, 1);
+      dynMat.diffuse_color.set(0, 0, 0, 1);
       dynMat.roughness_factor = 0.9;
       dynMat.emissive_factor.set(4.8, 0.15, 4.8);
       const dynBox = Mesh.from(new BoxGeometry(2.4, 2.2, 0.2), dynMat);
@@ -413,6 +461,7 @@ export async function runP1ReflHitLightGpuOracle() {
       dynBox.updateMatrices();
       scene.add(dynBox);
 
+      if (materialOnly) await harness.renderer.prepare(scene);
       await harness.waitWorldReady(scene, camera, 140);
       // Move dynamic box across 8 frames to guarantee non-identity motion matrix & exact HitLight tracking
       await harness.tick(scene, camera, 8, (i) => {
@@ -424,8 +473,27 @@ export async function runP1ReflHitLightGpuOracle() {
       const passes = harness.getPasses();
       check(
         passes.includes("Refl/TraceCwbvh8") && passes.includes("Refl/HitLight") && passes.includes("Refl/ShadeWorld"),
-        `Gate 1 expected active HitLight passes, got: ${passes.join(", ")}`
+        `Gate 1 expected active HitLight passes, got: ${passes.join(", ")}; ${JSON.stringify(harness.getRoute())}`
       );
+
+      if (materialOnly) {
+        const sorted = await harness.readRankOrder(scene, camera, false);
+        const flat = await harness.readRankOrder(scene, camera, true);
+        const offset = W * H * 2;
+        const counts = [sorted[offset + 1], flat[offset + 1]];
+        check(counts[0] > 8192 && counts[0] === counts[1], `Rank replay did not cover identical multi-batch queues: ${counts}`);
+        const changed = [];
+        let samples = 0;
+        for (let index = 0; index < offset; index += 2) {
+          if ((sorted[index] & 0x07ffffff) !== 0) samples++;
+          if (sorted[index] !== flat[index] || sorted[index + 1] !== flat[index + 1]) {
+            if (changed.length < 8) changed.push({ pixel: index / 2, sorted: sorted[index], flat: flat[index] });
+          }
+        }
+        check(samples > 100 && !changed.length, `Raw hit outputs differ across queue ranks: ${JSON.stringify({ samples, changed })}`);
+        check(harness.errors.length === 0, `WebGPU validation errors: ${harness.errors.join("; ")}`);
+        return { samples, counts, comparedPixels: offset / 2, stages: passes };
+      }
 
       // Analytical pixel -> z=6 hit mapping: hx = nx * 4.9706, hy = ny * 3.7279
       const tanHalfY = Math.tan((45 * Math.PI) / 360);
@@ -442,6 +510,7 @@ export async function runP1ReflHitLightGpuOracle() {
       let wrongHits = 0;
       const checkerReds = [];
       const checkerGreens = [];
+      const checkerFailures = [];
       for (const [qx, qy, expectKind] of [
         // Top-left checkerboard interior sample points (avoiding cell boundaries)
         ...Array.from({ length: 4 }, (_, cy) =>
@@ -468,6 +537,7 @@ export async function runP1ReflHitLightGpuOracle() {
           const domG = rgb[1] > 1.5 && rgb[1] > rgb[0] * 3.0;
           if (!domR && !domG) {
             wrongHits++;
+            checkerFailures.push({ x: Math.round(px), y: Math.round(py), rgb });
           } else if (domR) {
             checkerReds.push(rgb[0] / Math.max(rgb[1], 0.05));
           } else {
@@ -486,7 +556,7 @@ export async function runP1ReflHitLightGpuOracle() {
 
       check(
         wrongHits === 0,
-        `Gate 1 failed: ${wrongHits}/${testedPts} deterministic rays hit wrong primitive/material (checkerReds=${checkerReds.length}, checkerGreens=${checkerGreens.length})`
+        `Gate 1 failed: ${wrongHits}/${testedPts} deterministic rays hit wrong primitive/material (checkerReds=${checkerReds.length}, checkerGreens=${checkerGreens.length}); ${JSON.stringify(checkerFailures)}`
       );
       check(
         checkerReds.length === 8 && checkerGreens.length === 8,

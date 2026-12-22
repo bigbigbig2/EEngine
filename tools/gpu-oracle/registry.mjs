@@ -1813,6 +1813,13 @@ entry: "runPineMaterialGpu",
       "V2-W1 hard gate: 1/8-resolution UAV-free HW VT Feedback prim!=0 multi-triangle page/mip precision, fold_hw_feedback used fallback protection, 0-micro-tri auto-skip, and 60-frame steady-state 0 evictions / 0 ImageTextureTranscoder."
   }),
   Object.freeze({
+    name: "reflection-hit-rank",
+    file: "engine/tests/oracle/reflection-queue-addresses-gpu.mjs",
+    entry: "runReflectionHitRankGpu",
+    timeoutMs: 40000,
+    description: "Production reflection DirectEval rank invariance for both lobes."
+  }),
+  Object.freeze({
     name: "reflection-queue-addresses",
     file: "engine/tests/oracle/reflection-queue-addresses-gpu.mjs",
     entry: "runReflectionQueueAddressesGpu",
@@ -1910,6 +1917,16 @@ entry: "runPineMaterialGpu",
     timeoutMs: 120000,
     description:
       "M0 K-CAL0 empirical hardware Roofline calibration: STREAM Copy (128 MiB) & Triad (144 MiB) sustained WebGPU DRAM bandwidth, FP32 FMA throughput, and SFU/pipe_xu throughput with unquantized timestamp verification."
+  }),
+  Object.freeze({
+    name: "reflection-hit-material-smoke",
+    file: "engine/tests/oracle/p1-refl-hit-light-gpu.mjs",
+    entry: "runReflectionHitMaterialSmokeGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 65000,
+    description: "Production reflection hit materials on textured and transformed off-screen geometry."
   }),
   Object.freeze({
     name: "p1-refl-hit-light",
