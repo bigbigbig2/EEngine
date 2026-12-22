@@ -19,7 +19,7 @@ verifies:
 2. [Runbook](design/eengine-universal-runbook.md) 只维护任务、依赖、单次提交与准出；[通用架构书](design/eengine-universal-rendering-2026-12-22.md) 是唯一目标设计与证据详解。
 3. [模块索引](modules/README.md) 只按回归域查 owner 和靶场；[领域事实](domains/README.md)、[测量](performance/README.md)、[验证](VALIDATION.md) 不各排一份工作线。
 
-> 新会话只读 MASTER、Runbook 公共协议及当前一张卡，按 § 定点加载设计与直接消费者。不从旧报告的“下一步”开工。
+> 新会话先读 MASTER、Runbook 公共协议、分层快检及当前一张卡，按 § 定点加载设计与直接消费者。不从旧报告的“下一步”开工。
 
 ---
 
@@ -28,7 +28,7 @@ verifies:
 | 如果你要…… | 打开 |
 | :--- | :--- |
 | 当前任务与交接 | [MASTER.md](MASTER.md) → [施工清单](design/eengine-universal-runbook.md) |
-| 查架构决策、ABI、实测归因、FogView 或 GI 反证 | [通用架构书](design/eengine-universal-rendering-2026-12-22.md) |
+| 查架构、ABI、实测、旗舰默认体验（§13）和动态缺陷（§14） | [通用架构书](design/eengine-universal-rendering-2026-12-22.md) |
 | 查看实时诚实的画质与 Roofline 差距总账 | [统一性能与画质度量账本](performance/README.md) |
 | 追当前帧、资产、阴影、GI 或反射的源码入口 | [领域与 Owner 索引](domains/README.md) → 源码与直接消费者 |
 | 确认产品边界、WebGPU 能力线与不变量 | [产品边界](PRODUCT.md) · [WebGPU 能力合同](WEBGPU.md) · [Native Shading 不变量](architecture/native-shading.md) |

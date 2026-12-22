@@ -20,7 +20,7 @@ verifies:
 
 ## Protocol
 
-1. **取卡**：读总控、此节、当前卡和它引用的 § / K；用 `rg -n -A 6 '^### R0[.]01 ' docs/design/eengine-universal-runbook.md` 替换编号定位。文件按 basename 在 engine/src、engine/tools、tools/diagnostics、validation 下定位，重名按 § 的路径和调用者核准。先确认当前 HEAD、并行修改、实际函数及消费者；若行号漂移以符号为准。依赖是上一决策已记录且该阶段入口通过，不是允许越过必要能力。
+1. **取卡**：读总控、此节、当前卡和它引用的 § / K；用 `rg -n -A 6 '^### R0[.]01 ' docs/design/eengine-universal-runbook.md` 替换编号定位。带小写后缀的是插入卡（如 R0.02a），按文件顺序依次执行，不跳号；原卡 ID 不变。文件按 basename 在 engine/src、engine/tools、tools/diagnostics、validation 下定位，重名按 § 的路径和调用者核准。先确认当前 HEAD、并行修改、实际函数及消费者；若行号漂移以符号为准。依赖是上一决策已记录且该阶段入口通过，不是允许越过必要能力。
 2. **一张卡一个问题**：先写假设、解释不了的现象、反证、预期、耗时和字节，再开一个诊断开关。实现与直接消费者、退役路径、边界断言一次交付。A 是冻结的上一个可用实现或独立参考，B 只切本项；去临时桥后再确认生产命中。诊断专用参考不能成为第二套产品实现。公共 ABI、阈值、Native Shading 不变量有变先停下审批。多次实验串行，不借用并行工作树。
 3. **命令**：下列 U:、C:、T: 分别把冒号后名称拼到 `engine/tests/unit/`、`engine/tests/contract/`、`tools/tests/`，再接 `.test.mjs`；仅逐个 `node tools/test-node.mjs --strict <精确路径>`。例：`node tools/test-node.mjs --strict tools/tests/diagnostics-gate.test.mjs`。只在实际依赖测试构建且过期时先更新构建。不带 Lab 的测试名是已有入口，缺少所述反例须同卡补断言，不能拿现有正则检查代替运行。文档变动跑 `npm run check:docs`。
 4. **GPU**：G: 对应 `node tools/gpu-oracle.mjs <注册名> --json --timeout 90000`，仅在外层持有 tools/ecp/gpu-lock.mjs 的独占租约且已核实工作量时运行；已有内置锁的工具不嵌套。Lab 指本手册要求新增的短探针或其输入，**不是已有 CLI**。先 L0 秒级；需要实机才选一项 L1（预热后单场景一次，含启动总超时 120 s，超时缺证；长于一分钟后台）。注册超时大于 90 s 或工作量不确定的 G 默认移到本阶段 L2，按注册超时另报；缺特性不强跑，不用旧测试内的固定时间线判产品，L1 仍须有同条件最小切片。禁止全库测试。只留摘要、必要裁片与失败帧，不在主帧中同步读回。
@@ -29,12 +29,28 @@ verifies:
 7. **图像门**：只要改变输出，锁曝光原图、同帧热图、最坏 ROI 1:1 与 4×、事件前/当帧/后帧及恢复时间都要查。线性分项按 §7 和规约独立闭合；T0 解析、T1 独立离线、T2 引擎参考、T3 不变量不可换名。局部穿墙、黑场自亮、突变、丢身份、时间拖影一次即否；轻微差异按预登记自噪/可见性界和盲审留证，边界未校准不得通过。分数是定位信号，不靠换阈值、换曝光或删样本消警。
 8. **退出**：不达即撤本候选，不回滚他人改动，保留负证；连续两次假设被否定回源码，不试第三个旋钮。缺证或必要项未过留在 MASTER；通过且未获提交授权为 VERIFIED_UNCOMMITTED。获准后每卡一个中文提交，含证据指针和下一状态；阶段末卡提交前做文末指定的一次 L2。R8 全量另需授权。不得用后续卡预期节省抵本卡失败。
 
+## 只测本次决策需要的证据
+
+**每次开工先报最小计划**：当前卡、一个待证伪因果、相关 K / 短轨迹、哪些参考可复用、总墙时上限、写入估计和失败动作。新命令落地前按既有具名入口执行，不假装下面的目标接口已存在。新增后沿用 gate.mjs 的选例、GPU 锁、会话与身份校验；不再造平行套件。
+
+| 请求（目标 bench 子命令） | 执行边界 | 输出与停止条件 |
+|---|---|---|
+| doctor / affected | CPU 检查 manifest、指纹、改变的 producer→consumer、历史收据与缺失依赖，目标数秒；按需验文件，不递归扫描 .local | 给出最小计划和失效理由；不启动浏览器、下载、烘焙、GPU 校准或 Blender |
+| quick | 优先合成 CPU 夹具；必要时一个针对性姿态或事件 + 一个综合哨兵。默认复用已锁定会话，先核实际配置和历史代；目标 30 s 内，单次 L1 含启动上限 120 s | 有异常先保留最坏片段，同一回放查首次异常；不自动扩大场景或反复换参数。缺证时停，不计通过 |
+| compare | 对冻结片段做本地同域复算、跟踪热点和分项；参考身份相符才复用。可能调用 CUDA 的工具不算 CPU 预检 | 返回 case/pose/事件/帧/区域/最早异常产品与不确定性；无证据只报未定位，不重烘全景 |
+| abba | 仅正确性先过且存在性能假设时，按 Protocol 同步序列，时间与捕获分离。一次一个变量；PSO 冷启另用新 profile | 不因相对噪声不显著而无限加帧；小效应先查可证的工作量差，真机净胜不明仍不能判 P |
+
+- **耗时反证**：video-parity.mjs:32–40、:300、:442、:465 与 oracles/t2-reference.mjs:99–124，默认无复用时仅 36 帧参考采集便有 36×(16 稳定+16 采样)=1152 次 step 帧，加双路各 240 预热共 1632 帧，尚未计 Live、额外收敛、回读、指标或编译。不是 36 帧小测，也不能由此推断过去一两天全耗在这里。不要当单卡默认命令。
+- **先复算，再补采**：先检查校准键与 §13.3 的参考依赖；热宿主保留可共享的不可变资产与 PSO，不复用上一腿相机、历史、随机流、在途请求或曝光。按准备、下载、编译、预热、采样、读回、指标、等待锁分别记墙时；首次超时交付瓶颈和缺项，禁止自动转全量或偷降参考精度。
+- **集中复验**：同一动图可同时提取多个检测量，不为每种指标各启动一次浏览器。L2 用未受影响的有效证据加最少新增组合，先报总耗时与磁盘；慢任务分块断点复用，离线参考生产独立排程，仅补失效资产。缺真值不阻断不依赖它的 CPU 夹具，但依赖它的画质准出仍阻断。
+- **动态强制闭环**：改变视觉信号的卡必须查 §14。先用旧版重放已知坏例，再用同事件验证新版本与邻近干净反例；光照灭开、遮挡暴露、亚像素慢移急停选最相关的一项，另查原速最坏连续段及放大裁片。新回归当卡阻断；既有问题登记到唯一必修卡，附失败证据，不能靠性能收益关闭。若某一现象无法从编号定位，先重放源卡，不启动无关阶段。
+
 ## R0 前置迁移清单
 
 | 边界 | 已收敛的文档 / 待执行的代码 | 责任 |
 |---|---|---|
 | 入口 | 根 AGENTS、MASTER、PRODUCT、WEBGPU、VALIDATION、architecture/native-shading、modules、domains、performance、workstreams 与诊断 README 统一指向能力包络；历史文本只追溯，不读作命令 | 文档就绪；实际门禁尚未迁移 |
-| 决策 | tools/diagnostics/gate.mjs 的 rulesFor/selectCases/finish、source-map.json、lib/evidence-set.mjs 的 summarize/buildReceipt、verdict.mjs、调用它们的 package scripts 与 CI | R0.01 先分层；R0.02 再接配置。保留原始退出码、失败原因、阈值版本、参考与未测集合 |
+| 决策 | tools/diagnostics/gate.mjs 的 rulesFor/selectCases/finish、source-map.json、lib/evidence-set.mjs 的 summarize/buildReceipt、verdict.mjs、调用它们的 package scripts 与 CI | R0.01 先分层；R0.02 再接配置，R0.02a 接实际场景。保留原始退出码、失败原因、阈值版本、参考与未测集合 |
 | 输入 | validation/labs/proving-ground/ 下 pg-lighting-parity、pg-m0-calibration、pg-range-surface-vt、pg-range-direct-shadows、pg-range-gi-ao、pg-range-reflections、pg-range-weather-glass、pg-range-temporal-tsr、pg-range-m1-m4-showcase、pg-t3-white-furnace 的 pg.case.json 与 thresholds.json；tools/diagnostics/dynamic-coverage.json | 逐文件核注册与消费者，禁止批量放宽数字。物理/完整性硬约束、场景现象必查、感知警报、应用声明预算分字段；未迁移版本不得签发 |
 | 原始测量 | compare-metrics.py:315、333、parity.mjs、gsr1-gate.mjs、m5-physical-gates.mjs、k-cal0.mjs、lib/roofline-model.mjs、roofline-ledger.mjs、integrated-audit/，以及同名测试 | R0 按下列卡逐入口迁移；旧工具只作带标签原始诊断。无真实 counter 的成本项报 unknown，不给零或伪效率 |
 
@@ -60,11 +76,29 @@ verifies:
 - 最小验证：T:diagnostics-gate、T:card-i-tsr-b-gsr1；模拟每个域改动及跨域修改，删一个必测场景、能力或事件。
 - 准出 / 止损：交集不能漏综合 canary；覆盖不全不可签发，原分数完整；未知变更要求人工定域，不触发全库。新增场景注册同样检查。
 
+<a id="r002a"></a>
+
+### R0.02a 建立统一场景清单与 CPU 预检
+
+- 前置：R0.02；门：E。
+- 改与删：§13.4；复用 pg.case.json、source-map.json、examples/lib/local-asset-paths.mjs、examples/catalog.ts，新增 bench doctor/affected 入口；删“存在页面即就绪”的判法。
+- 最小验证：T:diagnostics-gate；临时目录构造缺页、陈旧 hash、未就绪参考和配置漂移；逐个列出三座旗舰及综合负载。
+- 准出 / 止损：不启动浏览器/Blender、不下载；按依赖输出状态、预估时间/字节、最小修复动作。新机缺资产不能假绿，也不妨碍无关 CPU 卡。
+
+<a id="r002b"></a>
+
+### R0.02b 核对源资产与导出身份
+
+- 前置：R0.02a；门：E。
+- 改与删：§13.2；先取得在途 examples/blender-scenes 的可追溯版本。tools/export-blend.py、prepare.mjs、registry.ts 接入源→产品差异清单；禁正式导出静默裁剪、未登记材质替代和错镜头。
+- 最小验证：T:diagnostics-reference-cost 补元数据夹具；重放 pebbles_scatter 20000→4000、三处材质 fallback、源画幅与 active camera；不批量重烘。
+- 准出 / 止损：每项能区分可对照/不可对照并定位原因；缺真实源先标缺证。该卡验检查器，不宣称资产已修。缺失上游脚本时只接入独立契约，移交实际差异给对应资产卡。
+
 <a id="r003"></a>
 
 ### R0.03 绑定实际设备和校准
 
-- 前置：R0.02；门：E。
+- 前置：R0.02b；门：E。
 - 改与删：§4.1、8.1；roofline-ledger.mjs:312/377、lib/roofline-model.mjs:48/73、k-cal0.mjs、k-cal0-stream-gpu.mjs:323。删二次申请 adapter、未知型号补值和覆盖后复读。
 - 最小验证：T:diagnostics-m0-calibration、T:diagnostics-roofline；K16 交换设备会话、单独破坏一个输出；G:k-cal0-stream 仅做短已知答案。
 - 准出 / 止损：每核独立快照，错配或坏核禁用该校准；无时间戳只报代理，既不阻断渲染也不造 GPU 效率。
@@ -78,11 +112,38 @@ verifies:
 - 最小验证：T:diagnostics-reference-cost；K16 用模拟 renderer 和未生效代，分别请求 1、0.67、0.8；用归档 manifest 重放，不跑 Blender。
 - 准出 / 止损：实际网格、SSE、开关、种子、反弹与曝光指纹齐；接口缺失、旧代、相机错一帧均拒绝配对。
 
+<a id="r004a"></a>
+
+### R0.04a 统一示例宿主与配置来源
+
+- 前置：R0.04；门：C。
+- 改与删：§13.1、13.4；examples/shared/example-app.ts、example-config.ts、blender-scenes/main.ts 与 integrated-audit/capture-integrated.mjs 共享 scene recipe、相机/事件驱动及有效配置收据。删各自隐式算法覆盖；先迁一条旗舰入口，再共用其余配方，不移动目录。
+- 最小验证：U:render-quality-presets；现有 examples/tests/blender-scenes.test.mjs 在归属确认后补运行断言；同配方比较交互与采集的相机、灯、曝光、实际网格。
+- 准出 / 止损：加性能采集标志不改变摄影；显式覆写带来源和生效帧，诊断退出恢复。既有入口未合入先协调，不提交并行源码。
+
+<a id="r004b"></a>
+
+### R0.04b 空配置等价标准生产管线
+
+- 前置：R0.04a；门：C。
+- 改与删：§13.1；RendererConfig.ts:206/241/412、RendererCore.ts:2242 和示例宿主统一解析；取消空构造与显式 standard 两套初始语义。保留显式 minimal 和用户显式字段，公开 ABI 变更另审。
+- 最小验证：U:render-quality-presets 补空构造、空对象、显式 standard、单项覆盖、minimal；对比实际 shader、网格、资源、曝光和首个完整帧。
+- 准出 / 止损：同输入前两种与 standard 的有效计划及输出相同；不靠示例偷偷补参。列出受影响调用方及迁移成本，不能只改旧测试期望。
+
+<a id="r004c"></a>
+
+### R0.04c 分离参考身份和派生缓存
+
+- 前置：R0.04b；门：E。
+- 改与删：§13.3；compare-renderers.mjs、oracles/t1-cycles/index.mjs、video-parity.mjs:369、lib/evidence-set.mjs。为源 A、规范 B、实时 C、引擎参考 D 分键，删只按路径/pose 名复用。
+- 最小验证：T:diagnostics-reference-cost、T:diagnostics-evidence-set；对冻结小数组逐个换 Look、镜头、外部纹理、shader、轨迹或损坏一个文件。
+- 准出 / 止损：只换着色器不得重算 A/B；只换显示不重算线性；错配不得复用 D；命中和失效理由可查，缺缓存不自动启动离线长任务。
+
 <a id="r005"></a>
 
 ### R0.05 动态参考分域
 
-- 前置：R0.04；门：E。
+- 前置：R0.04c；门：E。
 - 改与删：§8.1；analyze-audit.py:221/646/721、compare-metrics.py、parity.mjs、gsr1-gate.mjs。删逐图挑 MV 正负、借用别档深度和曝光、T2 替 T1。
 - 最小验证：T:diagnostics-velocity、T:diagnostics-temporal；K13 已知平移、反向运动和亮度阶跃小数组，单独错位一帧。
 - 准出 / 止损：方向由投影合同确定；两网格同物理位移回到同输出位置，错位必报；独立参考、自噪、自动曝光分列。
@@ -96,20 +157,47 @@ verifies:
 - 最小验证：T:diagnostics-term-attribution；K13 仅透明发唯一色，再单开降水（此时短探针尚未实现，使用已有同域小数组和 tap 路由回放；实际采集并入 R0.07）；遮断 present.input 负控。
 - 准出 / 止损：每通道仅在应见阶段出现一次；缺分量记未观测不填零；显示与线性不能混比。此卡不改绘制顺序。
 
+<a id="r006a"></a>
+
+### R0.06a 源输入与摄影分离
+
+- 前置：R0.06；门：C。
+- 改与删：§13；blender-scenes/tools/export-blend.py、main.ts:applyBlenderSceneLighting/selectCameraView、lib/engine-display.mjs 和正式显示链。恢复原始光色、单位、世界与投影；删除只套默认太阳和全屏拉伸；不支持的输入须隔离并标记。
+- 最小验证：C:post-process-l0-l1、G:sky-radiometry；灯光灰卡、黑世界和 4:3 重投影分别测；固定一份 HDR，分别切源显示、标准摄影和线性调试。
+- 准出 / 止损：无自发亮、无遮挡灰卡与解析一致，切 Look 不改同帧线性分项。源 OCIO 不可用时只能并排离线源图；未校准曲线保留现状，不以调色补光。
+
 <a id="r007"></a>
 
 ### R0.07 建短探针的同帧账
 
-- 前置：R0.06；门：E。
-- 改与删：§1、11.5；接 AgentBridge.ts:2627、NativeScopeCatalog.ts、roofline-ledger.mjs:132/166；新增 tools/diagnostics 下 Lab 短入口，替代一次性浏览器注入作为后续工具。
+- 前置：R0.06a；门：E。
+- 改与删：§1、11.5、14；实现 bench quick/compare/abba 的单机位路径，接 AgentBridge.ts:2627、NativeScopeCatalog.ts、roofline-ledger.mjs:132/166；新增 tools/diagnostics 下 Lab 短入口，替代一次性浏览器注入作为后续工具。
 - 最小验证：U:gpu-frame-timing、U:gpu-queue-evidence；合成含重复 ID、缺时间戳、零 dispatch 的两帧，再用中庭普通/分段/普通自检。
 - 准出 / 止损：同帧 union 不大于 command 加计时量化误差；缺段不可作零；拆后仅归因。CLI、锁、超时、逐帧清单与反例同交付。
+
+<a id="r007a"></a>
+
+### R0.07a 短动态检测器自检
+
+- 前置：R0.07；门：E。
+- 改与删：§14.1–2；detectors/temporal.mjs、temporal-stage.mjs、video-metrics.py、gsr1-gate.mjs。删除空支持填零、跨区借分、关键区无记录自动略过；保留原始诊断与独立裁决。
+- 最小验证：T:diagnostics-temporal、T:card-i-tsr-b-gsr1；CPU 合成干净片与逐项注入的闪、糊、抖、残影，另验真实亮度阶跃、无对比、掩码空和丢帧。
+- 准出 / 止损：已标注必检故障逐项命中，干净对照无误杀，故障帧与 ROI 可定位；空区 UNCOVERED、错域 INVALID，不以参考也闪作为免责。
+
+<a id="r007b"></a>
+
+### R0.07b 首异常追踪与最小复现
+
+- 前置：R0.07a；门：E。
+- 改与删：§14.3；video-parity.mjs、temporal-stage.mjs、EcpAuditReadback.ts、NativeScopeCatalog.ts、Lab。输出跟踪 ROI、全屏热点与事件环形片段；禁止将后级最大误差直接当根因。
+- 最小验证：T:diagnostics-velocity、T:diagnostics-temporal；Lab 单一慢移急停，分别向冻结上游与 TAA 后注入同一故障，比较首次异常层；关闭采集再计时。
+- 准出 / 止损：区分上游与重建，错一帧/符号反转能检出；没有中间证据报未定位。保留最坏段、原速循环、热图及 1:1/4×，关态无额外帧提交与专属产品。
 
 <a id="r008"></a>
 
 ### R0.08 按实际 dispatch 计量
 
-- 前置：R0.07；门：E。
+- 前置：R0.07b；门：E。
 - 改与删：§3、8.1；roofline-ledger.mjs:420/437、lib/roofline-model.mjs:172/642、GiScreenProbes.ts:1442；删预算猜实发、scope 前缀吞 Overflow 和 P50 求和代帧时。
 - 最小验证：T:diagnostics-roofline；Lab 中庭静止、响应、reset 分测，记录 241/390/393/396 的 serial、variant、队列头和 dispatch。
 - 准出 / 止损：网格与实际 args 对上，inactive/unknown/expired 分列；同一 ID 重复执行先逐帧合并，无计数不报工作效率。
@@ -123,11 +211,20 @@ verifies:
 - 最小验证：C:sssr；Lab 固定清漆双瓣 ROI，每次只翻一位，统计 producer 数、consumer 分支与 345 实际受影响像素。
 - 准出 / 止损：非目标位、资源代和支路不变，惰性开关显式报无效；single_ao 不读 contact 时不得记为已消费。
 
+<a id="r009a"></a>
+
+### R0.09a 冻结修改前的动态缺陷清单
+
+- 前置：R0.09；门：E。
+- 改与删：§13–14；bench quick/compare 和场景注册表联动，首批每个旗舰仅 original 与一条相关短轨迹，中庭维持历史可比项。删只凭静态展示图作结论的入口。
+- 最小验证：T:diagnostics-gate；先重放同源短片，再串行查 Classroom 桌脚与窗边、Barcelona 高光与反射、Lone Monk 拱廊；逐场单独限时，沿用有效 A/B，不批量渲染。
+- 准出 / 止损：每条记录真实命中/未触发/缺参考/未定位与责任卡。无完整资产可先跑独立夹具证明检测链，旗舰缺口不得判绿，进入 R0 末复核前须补齐必测基线。
+
 <a id="r010"></a>
 
 ### R0.10 能力与资源准入计划
 
-- 前置：R0.09；门：C。
+- 前置：R0.09a；门：C。
 - 改与删：§4；RendererCore.ts:3791、RendererConfig.ts、GpuVramGovernor.ts:18/87、VirtualTextureAbi.ts:71、TextureResidency.ts:212、ScreenSpaceReflectionsSettings.ts:55、VsmCapabilities.ts:173。统一请求前计划与设备复核，删型号推导、假显存和抬高显式上限。
 - 最小验证：C:webgpu-2026-capability、C:virtual-texture-residency；伪 limits 逐个削减、任意非整档额度、K15 改 DPR。
 - 准出 / 止损：各 owner 同用一份可行计划；binding 上限不作总量。无合法实现明确未支持，不能关阴影冒充成功；稀疏增长在 R2、全局扣款在 R7。
@@ -208,10 +305,19 @@ verifies:
 
 ### R0.19 首帧稀疏闭包不丢项
 
-- 前置：R0.18；门：C。本卡含阶段末复核。
+- 前置：R0.18；门：C。
 - 改与删：§8.4；SparseTileClosurePoolAbi.ts:557/598/616/842、NativeSurface.ts:2935 与 deferred_surface_read.ts。计数前缀与分波 spill，删仅下帧增池和超量无写。
 - 最小验证：U:card-g-surface-closure-vt、C:material-closure-v2；K04 对照 dense，Lab 分别压满 mixed、Slab 和 tile 列表。
 - 准出 / 止损：每像素身份及所有有效字段一致，二维 args 不越界，首帧覆盖完整，未创建扩展项不付产品税。
+
+<a id="r020"></a>
+
+### R0.20 三座旗舰首机位交付与基线复核
+
+- 前置：R0.19；门：C。本卡含阶段末复核。
+- 改与删：§13.2–4；按资产差异修复确认的导出/加载路径，正式配方禁采样截断、未知材质和无来源补光；统一发布清单，不提交大资产。每个独立差异单独反证，必要时先拆当前卡，不能一并调参。
+- 最小验证：T:diagnostics-reference-cost；检查三场景 original 的 A/B 来源、几何/光源/画幅和 C 当前代；已有有效参考只复用。D 只用于待归因片段。
+- 准出 / 止损：配对覆盖和实际消费齐全；无法转换或无参考留 BLOCKED 并给最小生成计划，超预算另授权。存量算法错误带可复现失败转交对应必修卡，不计产品通过。
 
 ## R1 · 冷启动与离线交付
 
@@ -219,7 +325,7 @@ verifies:
 
 ### R1.01 记录真正首用 DAG
 
-- 前置：R0.19；门：E。
+- 前置：R0.20；门：E。
 - 改与删：§11.4；PipelineCompilationQueue.ts:19/151、RendererCore.ts 的 preparation evidence、profile-s0.mjs、capture.mjs 的 pso-compile-attribution 入口。删最后 256 项充全集、frame+2 当 ready 的判法。
 - 最小验证：U:pipeline-compilation-concurrency；K14 造 300 个有依赖 job，打乱完成顺序，延迟首次绑定；Lab 中庭首次 prepare。
 - 准出 / 止损：enqueue/start/end/firstUse 和调用者一一对应；下载、setup、首完整帧、后台排空独立，重叠服务时间不累加成墙时。
@@ -462,11 +568,20 @@ verifies:
 - 最小验证：U:opaque-deferred-lighting；Lab K09 保持所有灯常开，移动遮挡、掠射清漆与窄高光，测 345 和更新。
 - 准出 / 止损：亮带、边界与第一帧响应不差，逐像素 spec 保留；关灯差额不算收益，无净胜保留原积分。
 
+<a id="r305a"></a>
+
+### R3.05a 定位并修复 AO 动态缺陷
+
+- 前置：R3.05；门：C。
+- 改与删：§14；inline_vbao.ts:940–984、OpaqueDeferredLightingPass.ts、opaque_deferred_lighting.ts。追踪半分辨重建与 bent winner，只有反证成立才替换误选或跨面权重；删已证错的分支。
+- 最小验证：U:card-h-m5-cwbvh8-vbao、T:diagnostics-temporal；桌脚慢移急停，377→345→TAA 前后逐层对照，另测反向移动细杆。
+- 准出 / 止损：接触边无爬行、错面或周期明暗；关 AO 只能定位，不能当修复。未复现须证明事件有效并列证据，未消除的真实缺陷阻断本阶段。
+
 <a id="r306"></a>
 
 ### R3.06 AO 支撑只消费一次
 
-- 前置：R3.05；门：X。本卡含阶段末复核。
+- 前置：R3.05a；门：X。本卡含阶段末复核。
 - 改与删：§8.1、11.5；inline_vbao.ts、OpaqueDeferredLightingPass.ts、opaque_deferred_lighting.ts:4086/4105。明确接触项所有权，删同支撑重复遮蔽，非重叠项留独立信号。
 - 最小验证：U:card-h-m5-cwbvh8-vbao；Lab 377+345，受光白炉、墙脚细缝、薄叶及开关脉冲分测。
 - 准出 / 止损：均匀无遮挡不变暗、细接触不丢、消费计数可证；不把整套采样内联进 2B 换 pass 数。
@@ -523,7 +638,7 @@ verifies:
 ### R4.06 双瓣时域保能
 
 - 前置：R4.05；门：C。本卡含阶段末复核。
-- 改与删：§9.4；sssr_temporal.ts:620/758/876/1791、NativeTaaRuntime.ts 的反射输入。分出虚像运动和表面运动，删揭露区只截正峰却无残差的恢复。
+- 改与删：§9.4、14；Barcelona 亮边与屏外反射交接先录失败轨迹，定位来源跳变或历史残留；sssr_temporal.ts:620/758/876/1791、NativeTaaRuntime.ts 的反射输入。分出虚像运动和表面运动，删揭露区只截正峰却无残差的恢复。
 - 最小验证：U:card-h-m7-hybrid-reflections；Lab K13 交错亮暗脉冲、反向运动、镜边露出，读 pre/post 线性能量。
 - 准出 / 止损：主副瓣不串历史、均值在参考不确定性内，恢复不延迟、无高光尾巴；不能靠变暗消噪。
 
@@ -606,7 +721,7 @@ verifies:
 ### R5.09 变化驱动的 GI 更新时间
 
 - 前置：R5.08；门：C。本卡含阶段末复核。
-- 改与删：§9.4；GiDynamicClassifier.ts、GiRenderer.ts、GiSurfaceCache.ts 和 gi_surface_cache.ts。按变换、照明和几何代发布脏区，删逐帧质心阈值漏报与嵌套节拍相乘。
+- 改与删：§9.4、14；Classroom 窗边暗角、开门和急停逐帧定位 241/372/345 的闪烁与粘滞；GiDynamicClassifier.ts、GiRenderer.ts、GiSurfaceCache.ts 和 gi_surface_cache.ts。按变换、照明和几何代发布脏区，删逐帧质心阈值漏报与嵌套节拍相乘。
 - 最小验证：U:gi-g3-dynamic-invalidation；Lab K12 固化长静止后的状态，单独慢移、同 AABB 自转和灭灯，录年龄/受影响 cell。
 - 准出 / 止损：首个受影响帧撤旧值并有当前响应；多弹恢复单列，不靠全域重建或延迟帧隐藏尾峰。
 
@@ -700,7 +815,7 @@ verifies:
 ### R7.02 多层运动只在必要处拆开
 
 - 前置：R7.01；门：C。
-- 改与删：§9.4；NativeTaaRuntime.ts:923/1491、sssr_temporal.ts、solid_glass_refraction.ts。按支撑拆虚像/折射残差，删冲突运动平均成单 MV 和不对称脉冲截断。
+- 改与删：§9.4、14；Lone Monk 拱门慢移、急停、反向逐层量边缘抖动、细节恢复、历史锁与脉冲；NativeTaaRuntime.ts:923/1491、sssr_temporal.ts、solid_glass_refraction.ts。按支撑拆虚像/折射残差，删冲突运动平均成单 MV 和不对称脉冲截断。
 - 最小验证：C:temporal-fabric；Lab K13 静地动镜像、移动背景隔玻璃、亮暗交替，测恢复曲线与新增 bytes。
 - 准出 / 止损：反向层不串影，揭露即响应，周期积分不偏暗；仅单层时无稀疏旁带税。
 
@@ -820,15 +935,15 @@ verifies:
 
 | 阶段 | 最小组合与必须归档的判据 |
 |---|---|
-| R0 | 重放 K01–K07、K16 的边界与负控，出第一份无插桩、无错误捷径的中庭 A。没保留原始帧与计数的旧探针只能归因，不能当新 A |
+| R0 | 重放 K01–K07、K13、K16 的边界与负控；三座旗舰各核一个原始机位和一条短轨迹的覆盖及问题去向，出第一份无插桩、无错误捷径的中庭 A。没保留原始帧与计数的旧探针只能归因，不能当新 A |
 | R1 | 中庭冷首屏与热切换；外加一份真实流送包。核对 job DAG、首材质、编译窗、首可见、首完整帧、在线 bake、staging 与总网络量 |
 | R2 | 动态中庭 + 近缝 + 植被，分别开关 GI 保留投影。合算 245/247、方向与本地建图、362/378/379 和同帧 command；保留静态反例但不代活动帧 |
-| R3 | 中庭 344/345、复杂材质、稠密多灯与全炉白，含路由边界与遮挡，按物理分项、扩展覆盖和总成本退出 |
-| R4 | 屏外镜像、清漆双瓣、窄亮带与粗糙度连续扫描；原生及放大各看 390、393、396、345、时域与总帧 |
-| R5 | 薄墙、亮窗、动态平板、中庭和 G:t3-closed-cavity-furnace，核 241/372/345、方向支撑和事件首帧。该长 oracle 使用注册超时并另报耗时，不套 L1 预算 |
+| R3 | Classroom 桌脚 AO 慢移、中庭 344/345、复杂材质、稠密多灯与全炉白，含路由边界与遮挡，按物理分项、扩展覆盖和总成本退出 |
+| R4 | Barcelona 镜面交接、屏外镜像、清漆双瓣、窄亮带与粗糙度连续扫描；原生及放大各看 390、393、396、345、时域与总帧 |
+| R5 | Classroom 窗边、薄墙、亮窗、动态平板、中庭和 G:t3-closed-cavity-furnace，核 241/372/345、方向支撑和事件首帧。该长 oracle 使用注册超时并另报耗时，不套 L1 预算 |
 | R6 | 黑箱双层、带雾玻璃、§10.1 同网格雾束、云影湿地与闪电；逐项报告光路段、346/347、源场维护、关闭转移与峰值 |
-| R7 | K13/K15；镜面与透明叠层、DPR 与流送压力切换，记录实际网格、曝光响应、承诺峰值和失效首帧；无时间戳能力单列 |
-| R8 | 先锁清单：实际声明的能力与限制、网格、网络状态、应用预算、参考噪声和场景事件。按 [M7 矩阵](../modules/M7-full-stack-portability.md) 覆盖全材质六机位、综合中庭、Sponza、Bistro 各天气、密林、天气玻璃与至少一个未调参组合；静态、固定时步动态、冷启、失效、关闭→重开。逐行保留时序、P50/P95/P99/Max、PSO DAG、帧内工作量、峰值、物理闭合和视觉证据。覆盖不足不外推；全量仅按单独授权范围运行 |
+| R7 | K13/K15；Lone Monk 过拱门、镜面与透明叠层、DPR 与流送压力切换，记录实际网格、曝光响应、承诺峰值和失效首帧；无时间戳能力单列 |
+| R8 | 先锁清单：实际声明的能力与限制、网格、网络状态、应用预算、参考噪声和场景事件。按 [M7 矩阵](../modules/M7-full-stack-portability.md) 覆盖三座旗舰、全材质六机位、综合中庭、Sponza、Bistro 各天气、密林、天气玻璃与至少一个未调参组合；静态、固定时步动态、冷启、失效、关闭→重开。逐行保留时序、P50/P95/P99/Max、PSO DAG、帧内工作量、峰值、物理闭合和视觉证据。覆盖不足不外推；全量仅按单独授权范围运行 |
 
 ### 短探针接口（R0.07 需要实现）
 
