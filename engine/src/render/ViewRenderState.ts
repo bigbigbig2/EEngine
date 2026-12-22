@@ -84,6 +84,7 @@ export class ViewRenderState {
   reflectionRetirement: Promise<void> | null = null;
   reflectionError: unknown;
   reflectionColorKey: string | null = null;
+  reflectionAdmission: Readonly<{ width: number; height: number; requested: string; overrideRevision: number; rate: 1 | 2 | 4 }> | null = null;
   bootstrapShading = false;
   lastLightningFlashActive = false;
   lightningEpoch = 0;

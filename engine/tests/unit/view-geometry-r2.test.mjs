@@ -145,7 +145,7 @@ test("Wave 4 capability specialization matrix covers subgroups, atomic-vec2u-min
   assert.ok(SW_RASTER_CLEAR_WGSL.includes("fn clear_sw_target") && SW_RASTER_CLEAR_WGSL.includes("array<vec4u>"));
 });
 
-test("R2 resolveRendererGeometryProductsConfig wires legacy residency and desktop auto limits safely", () => {
+test("R2 resolveRendererGeometryProductsConfig preserves explicit ceilings across binding limits", () => {
   const MiB = 1024 * 1024;
   const desktopLimits = { maxBufferSize: 1024 * MiB, maxStorageBufferBindingSize: 512 * MiB, maxStorageBuffersPerShaderStage: 16 };
   const portableLimits = { maxBufferSize: 256 * MiB, maxStorageBufferBindingSize: 128 * MiB, maxStorageBuffersPerShaderStage: 16 };
@@ -166,12 +166,9 @@ test("R2 resolveRendererGeometryProductsConfig wires legacy residency and deskto
   const bridgedPlan = selectGeometryProductResidencyProfileV1(desktopLimits, bridged?.residency);
   assert.equal(bridgedPlan.capacityBytes, 256 * MiB);
 
-  // 3. Unconfigured desktop device auto-promotes to 384 MiB (1x 384 MiB bank on 512 MiB binding limit)
   const autoDesktop = resolveRendererGeometryProductsConfig(desktopLimits, {});
-  assert.equal(autoDesktop?.residency?.configuredCapacityBytes, 384 * MiB);
   const desktopPlan = selectGeometryProductResidencyProfileV1(desktopLimits, autoDesktop?.residency);
-  assert.equal(desktopPlan.capacityBytes, 384 * MiB);
-  assert.equal(desktopPlan.bankBytes, 384 * MiB);
+  assert.equal(desktopPlan.capacityBytes, 128 * MiB);
 
   // 4. Low-limit device stays on Portable 128 MiB ceiling
   const autoPortable = resolveRendererGeometryProductsConfig(portableLimits, {});

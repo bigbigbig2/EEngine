@@ -194,7 +194,7 @@ export interface RendererConfig {
     readonly maxBytes?: number;
     readonly ownerMaxBytes?: number;
   }>;
-  /** Optional device VRAM budget tier override for GpuVramGovernor (defaults to 4 GiB / ~3.35 GiB watermark). */
+  /** Optional application accounting ceiling, soft watermark and overlap policy. */
   readonly vramGovernor?: GpuVramGovernorOptions;
   readonly requiredFeatures?: readonly GPUFeatureName[];
   readonly requiredLimits?: Readonly<{
@@ -529,17 +529,8 @@ export function validateRendererConfig(config: RendererConfig): void {
   }
 }
 
-const DESKTOP_AUTO_LIMIT_THRESHOLD_BYTES = 512 * 1024 * 1024;
-const DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES = 384 * 1024 * 1024;
-
-/**
- * R2 / Wave 2 residency wiring: honors explicit `geometryProducts.residency.configuredCapacityBytes`,
- * bridges legacy `geometryResidency.maxResidentBytes`, and promotes unconfigured desktop
- * devices (negotiated limit >= 512 MiB) from the 128 MiB portable ceiling to a lazy-growing
- * 384 MiB unified single-bank `geometry_pool` ceiling without guessing physical VRAM.
- */
 export function resolveRendererGeometryProductsConfig(
-  limits: Readonly<{ maxBufferSize: number; maxStorageBufferBindingSize: number }>,
+  _limits: Readonly<{ maxBufferSize: number; maxStorageBufferBindingSize: number }>,
   config?: RendererConfig | null
 ): RendererConfig["geometryProducts"] {
   const products = config?.geometryProducts;
@@ -554,17 +545,6 @@ export function resolveRendererGeometryProductsConfig(
       residency: Object.freeze({
         ...residency,
         configuredCapacityBytes: legacyCapacity
-      })
-    });
-  }
-  const requestedProfile = residency?.requestedProfile ?? "auto";
-  const effectiveLimit = Math.min(Number(limits.maxBufferSize), Number(limits.maxStorageBufferBindingSize));
-  if (requestedProfile === "auto" && effectiveLimit >= DESKTOP_AUTO_LIMIT_THRESHOLD_BYTES) {
-    return Object.freeze({
-      ...products,
-      residency: Object.freeze({
-        ...residency,
-        configuredCapacityBytes: DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES
       })
     });
   }

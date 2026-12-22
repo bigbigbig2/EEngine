@@ -68,16 +68,14 @@ export interface VsmCapabilities {
 
 export const VSM_VIRTUAL_PAGES_PER_AXIS = 64;
 export interface VsmResourceBudget {
-  /** Maximum atlas allocation, in MiB. 64 (4096^2) is the default borderless single pool;
-   * 32 (4096x2048) is the 4 GiB GpuVramGovernor emergency mode; 256 explicitly opts into 8192^2. */
-  readonly atlasMiB?: 16 | 32 | 64 | 256;
+  /** Maximum atlas allocation in MiB, aligned down to whole pages. */
+  readonly atlasMiB?: number;
   /** Nine converted clips match the old nominal far extent; default ten also
    * covers its forward-offset/snapping fringe. Larger ranges are explicit. */
   readonly clipLevels?: number;
 }
 const LARGE_ATLAS = 8192;
 const HIGH_ATLAS = 4096;
-const BOUNDED_ATLAS = 2048;
 export const VSM_MAX_RESIDENT_SLOTS = Math.floor(LARGE_ATLAS / (VSM_PAGE_SIZE + VSM_BORDER * 2)) ** 2;
 
 function limitsOf(device: GPUDevice): VsmCapabilities["limits"] {
@@ -194,7 +192,8 @@ function profileFits(
     atlasHeight
   );
   if (
-    candidate.residentSlots <= candidate.coarseReservedSlots ||
+    candidate.localReservedSlots === 0 ||
+    candidate.sunSlotsWhenLocalActive - candidate.dynamicCompositeReservedSlots <= candidate.coarseReservedSlots ||
     Math.ceil(candidate.virtualEntryCount / 64) > limits.maxComputeWorkgroupsPerDimension
   ) {
     return false;
@@ -214,60 +213,30 @@ function profileFits(
   ].every((bytes) => fitsBuffer(bytes, limits));
 }
 
-/** Negotiate once after device creation and before any VSM resource allocation. */
 export function negotiateVsmCapabilities(device: GPUDevice, budget: VsmResourceBudget = {}): VsmCapabilities {
-  const atlasMiB = budget.atlasMiB ?? 64;
+  const atlasBytes = Math.floor((budget.atlasMiB ?? 64) * 1024 ** 2);
   const clipLevels = budget.clipLevels ?? 10;
   if (!Number.isInteger(clipLevels) || clipLevels < 10 || clipLevels > VSM_MAX_CLIP_LEVELS) {
     throw new RangeError("VSM resource clip levels must be an integer in [10, 16]");
   }
-  if (![16, 32, 64, 256].includes(atlasMiB)) {
-    throw new RangeError("Invalid VSM atlas budget");
+  if (!Number.isSafeInteger(atlasBytes) || atlasBytes <= 0) throw new RangeError("Invalid VSM atlas budget");
+  const pitch = VSM_PAGE_SIZE + VSM_BORDER * 2;
+  const limit = Math.min(LARGE_ATLAS, device.limits.maxTextureDimension2D);
+  const maxAxis = Math.floor(limit / pitch);
+  const pageBudget = Math.floor(atlasBytes / (4 * pitch * pitch));
+  const preferredWidth = Math.min(maxAxis, Math.floor(Math.sqrt(pageBudget)));
+  let bestWidth = 0;
+  let bestHeight = 0;
+  for (let width = Math.min(maxAxis, pageBudget); width > 0; width--) {
+    const height = Math.min(width, Math.floor(pageBudget / width));
+    if (width * height < bestWidth * bestHeight || !profileFits(device, width * pitch, clipLevels, height * pitch)) continue;
+    if (width * height > bestWidth * bestHeight || Math.abs(width - preferredWidth) < Math.abs(bestWidth - preferredWidth)) {
+      bestWidth = width;
+      bestHeight = height;
+    }
   }
-  if (atlasMiB === 256 && profileFits(device, LARGE_ATLAS, clipLevels)) {
-    return makeCapabilities(
-      device,
-      "vsm-directional-high",
-      "explicit 256 MiB atlas budget",
-      clipLevels,
-      LARGE_ATLAS
-    );
-  }
-  if (atlasMiB >= 64 && profileFits(device, HIGH_ATLAS, clipLevels)) {
-    return makeCapabilities(
-      device,
-      "vsm-directional-high",
-      "device limits satisfy directional high profile",
-      clipLevels,
-      HIGH_ATLAS
-    );
-  }
-  if (atlasMiB === 32 && profileFits(device, HIGH_ATLAS, clipLevels, BOUNDED_ATLAS)) {
-    return makeCapabilities(
-      device,
-      "vsm-directional-bounded",
-      "explicit 32 MiB 4096x2048 emergency single-pool budget",
-      clipLevels,
-      HIGH_ATLAS,
-      BOUNDED_ATLAS
-    );
-  }
-  if (profileFits(device, BOUNDED_ATLAS, clipLevels)) {
-    return makeCapabilities(
-      device,
-      "vsm-directional-bounded",
-      atlasMiB === 16
-        ? "explicit 16 MiB atlas budget"
-        : "high profile limits unavailable; bounded directional profile selected",
-      clipLevels,
-      BOUNDED_ATLAS
-    );
-  }
-  return makeCapabilities(
-    device,
-    "shadow-disabled",
-    "device cannot satisfy the minimum fixed VSM resource profile",
-    0,
-    0
-  );
+  if (!bestWidth) return makeCapabilities(device, "shadow-disabled", "No atlas satisfies VSM limits and page budget", 0, 0);
+  return makeCapabilities(device,
+    bestWidth * bestHeight >= (HIGH_ATLAS / pitch) ** 2 ? "vsm-directional-high" : "vsm-directional-bounded",
+    "Page-aligned atlas fits device limits and atlas byte ceiling", clipLevels, bestWidth * pitch, bestHeight * pitch);
 }

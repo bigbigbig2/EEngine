@@ -9,13 +9,13 @@ import {
 } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS as defaults,
-  resolveAdaptiveReflectionResolution,
   resolveScreenSpaceReflectionsSettings as resolve,
   screenSpaceReflectionsHistoryKey as key,
   screenSpaceReflectionsMaxAlpha
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import {
   planSssrCapacity,
+  resolveReflectionCapacity,
   REFL_TRACE_DIAGNOSTICS,
   REFL_COMPOSITE_DIAGNOSTICS,
   reflectionDiagnosticBits,
@@ -130,10 +130,7 @@ test("M4 Adaptive Unified Reflections capacity: <=32 MiB @1080p, <=24 MiB @4GB, 
   assert.equal(SSSR_MIRROR_QUEUE_MAX, 4096);
   assert.ok(SSSR_UNIFORM_BYTES >= 672 && SSSR_UNIFORM_BYTES % 16 === 0);
 
-  // 1. 1080p 1.0x on 8 GB+ GPU: adaptive policy promotes "low-rate" -> "full-rate" (1920x1080 output, 960x540 2x2 trace) <= 32 MiB.
-  const res1080 = resolveAdaptiveReflectionResolution("low-rate", 1920, 1080, 1920, 1080);
-  assert.equal(res1080, "full-rate");
-  const p = planSssrCapacity(1920, 1080, limits, {}, false, 1, false, res1080);
+  const p = resolveReflectionCapacity(1920, 1080, limits, undefined, "low-rate");
   assert.equal(p.lobeCount, 1);
   assert.equal(p.receiverBytes, 0);
   assert.equal(p.depthBytes, 0);
@@ -145,10 +142,7 @@ test("M4 Adaptive Unified Reflections capacity: <=32 MiB @1080p, <=24 MiB @4GB, 
   assert.equal(p.rayQueueCapacity, p.tracePixels + p.secondaryLayout.maxSecondaryTiles * 64);
   assert.ok(p.ownedBytes <= 32 * 1024 * 1024, `ownedBytes ${(p.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 32 MiB @1080p`);
 
-  // 2. M6 §2.3: 0.67x (1286x724) on 8 GB+ GPU uses full-rate work surface + 2x2 trace (233k rays = 0.45x of 1.0x, exact s^2).
-  const res67_8gb = resolveAdaptiveReflectionResolution("low-rate", 1286, 724, 1920, 1080);
-  assert.equal(res67_8gb, "full-rate");
-  const p67_8gb = planSssrCapacity(1286, 724, limits, {}, false, 1, false, res67_8gb);
+  const p67_8gb = resolveReflectionCapacity(1286, 724, limits, undefined, "low-rate");
   assert.equal(p67_8gb.workWidth, 1286);
   assert.equal(p67_8gb.workHeight, 724);
   assert.equal(p67_8gb.traceMode, 2);
@@ -156,19 +150,14 @@ test("M4 Adaptive Unified Reflections capacity: <=32 MiB @1080p, <=24 MiB @4GB, 
   assert.equal(p67_8gb.traceHeight, 362);
   assert.ok(p67_8gb.ownedBytes <= 24 * 1024 * 1024, `0.67x 8GB ownedBytes ${(p67_8gb.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 24 MiB`);
 
-  // 3. 4 GB tier (1650Ti, <= 24 MiB cap) honors 4 GB ceiling at BOTH 1.0x and 0.67x (zero 1.8x sub-native inversion!).
-  const res4gb = resolveAdaptiveReflectionResolution("low-rate", 1920, 1080, 1920, 1080, 24 * 1024 * 1024);
-  assert.equal(res4gb, "low-rate");
-  const p4gb = planSssrCapacity(1920, 1080, limits, { maxBytes: 24 * 1024 * 1024 }, false, 1, false, res4gb);
-  assert.equal(p4gb.workWidth, 960);
-  assert.equal(p4gb.workHeight, 540);
-  assert.ok(p4gb.ownedBytes <= 24 * 1024 * 1024, `4GB 1.0x ownedBytes ${(p4gb.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 24 MiB`);
-  const res67_4gb = resolveAdaptiveReflectionResolution("low-rate", 1286, 724, 1920, 1080, 24 * 1024 * 1024);
-  assert.equal(res67_4gb, "low-rate");
-  const p67_4gb = planSssrCapacity(1286, 724, limits, { maxBytes: 24 * 1024 * 1024 }, false, 1, false, res67_4gb);
-  assert.equal(p67_4gb.workWidth, 643);
-  assert.equal(p67_4gb.workHeight, 362);
-  assert.ok(p67_4gb.ownedBytes < p4gb.ownedBytes, `4GB 0.67x VRAM must be strictly below 1.0x (${p67_4gb.ownedBytes} vs ${p4gb.ownedBytes})`);
+  const ceiling = { maxBytes: 24 * 1024 ** 2 + 256 };
+  const atNative = resolveReflectionCapacity(1920, 1080, limits, ceiling, "low-rate");
+  const scaled = resolveReflectionCapacity(1286, 724, limits, ceiling, "low-rate");
+  assert.equal(atNative.rate, 2);
+  assert.equal(scaled.rate, 1);
+  assert.ok(atNative.activeBytes <= ceiling.maxBytes && scaled.activeBytes <= ceiling.maxBytes);
+  assert.throws(() => resolveReflectionCapacity(1920, 1080, limits, ceiling, "full-rate"), /memory ceiling/);
+  assert.throws(() => resolveReflectionCapacity(3840, 2160, limits, { maxBytes: 4 * 1024 ** 2 }, "low-rate"), /memory ceiling/);
 
   assert.equal(planSssrCapacity(1, 1, limits).mipCount, 1);
   assert.throws(

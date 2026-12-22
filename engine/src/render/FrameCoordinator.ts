@@ -118,10 +118,10 @@ export class FrameCoordinator {
   private peakInFlight = 0;
 
   private transientOverlapBudget = 256 * 1024 ** 2;
-  /** Adjust transient overlap budget (used by GpuVramGovernor under 4 GiB pressure). */
+  /** Adjust the allowed overlap between submissions. */
   setTransientOverlapBudget(bytes: number): void {
-    if (!Number.isFinite(bytes) || bytes < 32 * 1024 ** 2) {
-      throw new RangeError("transientOverlapBudget must be >= 32 MiB");
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new RangeError("transientOverlapBudget must be a non-negative byte count");
     }
     this.transientOverlapBudget = Math.floor(bytes);
   }

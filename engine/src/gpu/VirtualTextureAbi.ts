@@ -38,11 +38,9 @@ export interface VirtualTextureSettings {
   readonly screenPriority: boolean;
   /** Zero-recook load-time promotion of <=1K POT virtual textures into resident 2D arrays. */
   readonly promoteSmallVirtualTextures: boolean;
-  /** Resident VRAM cap for promoted <=1K virtual textures (default 256 MiB). */
+  /** Resident VRAM cap for promoted <=1K virtual textures (default 32 MiB). */
   readonly smallPromotionBudgetBytes: number;
 }
-/** Card G.6a: VRAM ceiling below which constrained 4 GiB tier budgets apply (preserving 144 MiB atlas). */
-export const VT_4GIB_VRAM_THRESHOLD_BYTES = Math.floor(4.5 * 1024 ** 3);
 
 export function virtualTextureBudgetSummary(settings: VirtualTextureSettings): Readonly<{
   readonly physicalAtlasBytes: number;
@@ -64,34 +62,19 @@ export function virtualTextureBudgetSummary(settings: VirtualTextureSettings): R
 }
 
 export function virtualTextureSettings(
-  input: Partial<VirtualTextureSettings> = {},
-  limits?: Partial<Pick<GPUSupportedLimits, "maxStorageBufferBindingSize">>,
-  vramBudgetBytes?: number,
+  input: Partial<VirtualTextureSettings> = {}
 ): VirtualTextureSettings {
-  const desktopLimits =
-    limits === undefined ||
-    Number(limits.maxStorageBufferBindingSize ?? 512 * 1024 ** 2) >= 512 * 1024 ** 2;
-  // Card G.6a: Bind VT memory policy to real GpuVramGovernor VRAM tier instead of maxStorageBufferBindingSize alone.
-  // On <= 4 GiB GPUs (e.g. GTX 1650 Ti), preserve the full 144 MiB physical atlas (preventing -1.58 MIP thrash
-  // under Uber-VT-Pure) while cutting bloated smallPromotionBudgetBytes (256 -> 32 MiB), metadata (32 -> 16 MiB),
-  // and upload staging (16 -> 4 MiB) -> 196 MiB + <= 2 MiB NTC ring <= 198 MiB (vs 520 MiB legacy, freeing ~322 MiB).
-  const isConstrained4GiB =
-    !desktopLimits ||
-    (vramBudgetBytes !== undefined &&
-      Number.isFinite(vramBudgetBytes) &&
-      vramBudgetBytes > 0 &&
-      vramBudgetBytes <= VT_4GIB_VRAM_THRESHOLD_BYTES);
   const result = {
     colorBytes: 64 * 1024 ** 2,
     linearBytes: 64 * 1024 ** 2,
-    scalarBytes: (desktopLimits ? 16 : 8) * 1024 ** 2,
-    metadataBytes: (isConstrained4GiB ? 16 : 32) * 1024 ** 2,
-    uploadBytes: (isConstrained4GiB ? 4 : 16) * 1024 ** 2,
-    copies: isConstrained4GiB ? 128 : 256,
+    scalarBytes: 16 * 1024 ** 2,
+    metadataBytes: 16 * 1024 ** 2,
+    uploadBytes: 4 * 1024 ** 2,
+    copies: 128,
     prefetch: false,
     screenPriority: false,
-    promoteSmallVirtualTextures: desktopLimits,
-    smallPromotionBudgetBytes: (isConstrained4GiB ? 32 : 256) * 1024 ** 2,
+    promoteSmallVirtualTextures: true,
+    smallPromotionBudgetBytes: 32 * 1024 ** 2,
     ...input,
   };
   for (const [key, value] of Object.entries(result)) {

@@ -357,12 +357,17 @@ test("M1-5: Progressive geometry streaming settlement, light-view instance culli
   const caps32 = negotiateVsmCapabilities(mockDevice, { atlasMiB: 32 });
   assert.equal(caps32.atlasWidth, 4096);
   assert.equal(caps32.atlasHeight, 2048);
+  const oddBudget = 29.375;
+  const bounded = negotiateVsmCapabilities(mockDevice, { atlasMiB: oddBudget });
+  assert.equal(bounded.profile, "vsm-directional-bounded");
+  assert.ok(bounded.atlasWidth * bounded.atlasHeight * 4 <= oddBudget * 1024 ** 2);
+  assert.equal(negotiateVsmCapabilities(mockDevice, { atlasMiB: 0.5 }).profile, "shadow-disabled");
   assert.equal(caps32.residentSlots, caps32.atlasPagesPerAxis * caps32.atlasPagesY);
   assert.ok(VSM_LOCAL_CLEAR_WGSL.includes("inv_dim_x") && VSM_LOCAL_CLEAR_WGSL.includes("inv_dim_y"));
   const rasterWgsl = vsmLocalRasterWgsl(true, 0, 4);
   assert.ok(rasterWgsl.includes("inv_dim_x") && rasterWgsl.includes("inv_dim_y"));
 
-  // 3. GpuVramGovernor triggers setVsmAtlasPressure(true) above soft watermark and releases below hysteresis.
+  // 3. GpuVramGovernor triggers setMemoryPressure(true) above soft watermark and releases below hysteresis.
   const accounting = new ResourceAccounting();
   const governor = new GpuVramGovernor(accounting, { budgetBytes: 512 * 1024 * 1024 });
   const transitions = [];
@@ -373,10 +378,10 @@ test("M1-5: Progressive geometry streaming settlement, light-view instance culli
     category: "resident",
     bytes: 460 * 1024 * 1024
   });
-  governor.tick(1, { setVsmAtlasPressure: (h) => transitions.push(h) });
+  governor.tick(1, { virtualTextures: { setMemoryPressure: high => transitions.push(high) } });
   assert.deepEqual(transitions, [true]);
   accounting.destroyed(handle);
-  governor.tick(2, { setVsmAtlasPressure: (h) => transitions.push(h) });
+  governor.tick(2, { virtualTextures: { setMemoryPressure: high => transitions.push(high) } });
   assert.deepEqual(transitions, [true, false]);
 
   // 4. Light-view instance culling includes tight sphere dirty-tile + sub-texel cull.

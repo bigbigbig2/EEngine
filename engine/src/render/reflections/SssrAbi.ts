@@ -407,7 +407,7 @@ export interface SssrMemorySettings {
 }
 
 export function resolveSssrMemorySettings(input: SssrMemorySettings = {}): Required<SssrMemorySettings> {
-  const maxBytes = input.maxBytes ?? 384 * 1024 * 1024;
+  const maxBytes = input.maxBytes ?? Math.min(384 * 1024 * 1024, input.ownerMaxBytes ?? Infinity);
   const ownerMaxBytes = input.ownerMaxBytes ?? 768 * 1024 * 1024;
   if (
     ![maxBytes, ownerMaxBytes].every((value) => Number.isSafeInteger(value) && value > 0) ||
@@ -461,10 +461,7 @@ export type HybridReflectionsSignalCaptureMode = SssrSignalCaptureMode;
 export type HybridReflectionsMemorySettings = SssrMemorySettings;
 export type HybridReflectionsCapacity = SssrCapacity;
 
-export function planSssrCapacity(
-  width: number,
-  height: number,
-  limits: Pick<
+export type SssrDeviceLimits = Pick<
     GPUSupportedLimits,
     | "maxTextureDimension2D"
     | "maxTextureArrayLayers"
@@ -479,7 +476,12 @@ export function planSssrCapacity(
     | "maxComputeInvocationsPerWorkgroup"
     | "maxComputeWorkgroupSizeX"
     | "maxComputeWorkgroupSizeY"
-  >,
+  >;
+
+export function planSssrCapacity(
+  width: number,
+  height: number,
+  limits: SssrDeviceLimits,
   memory: SssrMemorySettings = {},
   debug = false,
   _lobeCount: SssrLobeCount = 1,
@@ -660,3 +662,21 @@ export function planSssrCapacity(
 
 export const planHybridReflectionsCapacity = planSssrCapacity;
 export const resolveHybridReflectionsMemorySettings = resolveSssrMemorySettings;
+
+export function resolveReflectionCapacity(
+  width: number,
+  height: number,
+  limits: SssrDeviceLimits,
+  memory: SssrMemorySettings | undefined,
+  requested: ScreenSpaceReflectionResolution,
+  preserveRequested = false
+): SssrCapacity {
+  if (requested === "low-rate" && !preserveRequested) {
+    try {
+      return planSssrCapacity(width, height, limits, memory, false, 1, false, "full-rate");
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  return planSssrCapacity(width, height, limits, memory, false, 1, false, requested);
+}

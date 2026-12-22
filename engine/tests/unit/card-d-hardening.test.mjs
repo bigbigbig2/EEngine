@@ -28,7 +28,6 @@ import {
   RESOURCE_LIFECYCLE_STATES
 } from "../../.test-dist/gpu/ResourceAccounting.js";
 import {
-  DEFAULT_VRAM_BUDGET_BYTES,
   GpuVramGovernor
 } from "../../.test-dist/gpu/GpuVramGovernor.js";
 import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -91,15 +90,15 @@ test("Card D1: ResourceAccounting tracks 6 lifecycle states with unique physical
   assert.equal(after.byState.retiring.count, 0);
 });
 
-test("Card D1: GpuVramGovernor enforces 4 GiB soft pre-eviction watermark (~3.35 GiB) with hysteresis", () => {
+test("Card D1: GpuVramGovernor enforces explicit accounting watermark with hysteresis", () => {
   const accounting = new ResourceAccounting();
-  const governor = new GpuVramGovernor(accounting);
-  assert.equal(governor.budgetBytes, DEFAULT_VRAM_BUDGET_BYTES);
-  assert.ok(
-    governor.softWatermarkBytes >= Math.floor(3.3 * 1024 ** 3) &&
-      governor.softWatermarkBytes <= Math.ceil(3.4 * 1024 ** 3),
-    "Soft watermark must be ~3.35 GiB on 4 GiB default budget"
-  );
+  assert.equal(new GpuVramGovernor(accounting).budgetBytes, null);
+  const governor = new GpuVramGovernor(accounting, { budgetBytes: 4096 * 1024 ** 2 });
+  assert.equal(governor.softWatermarkBytes, Math.floor(governor.budgetBytes * 0.8375));
+  const small = new GpuVramGovernor(accounting, { budgetBytes: 13 * 1024 ** 2 + 3 });
+  assert.equal(small.budgetBytes, 13 * 1024 ** 2 + 3);
+  assert.ok(small.normalTransientOverlapBytes <= small.budgetBytes);
+  assert.throws(() => new GpuVramGovernor(accounting, { budgetBytes: 10, softWatermarkBytes: 11 }), /exceeds/);
 
   let trimmedTextures = 0;
   let trimmedBuffers = 0;
@@ -315,7 +314,7 @@ test("Card D1/D4: ResourceAccounting physical helpers, 8 GiB VRAM governor tier,
   assert.equal(accounting.snapshot(false).totalBytes, 0);
   assert.equal(accounting.snapshot(false).uniquePhysicalCount, 0);
 
-  // 2. GpuVramGovernor 8 GiB tier parameterization via RendererConfig
+  // 2. GpuVramGovernor arbitrary ceiling parameterization via RendererConfig
   const GIB = 1024 ** 3;
   const merged8g = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {
     vramGovernor: { budgetBytes: 8 * GIB }

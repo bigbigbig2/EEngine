@@ -22,6 +22,7 @@ import {
 } from "./MeshletRangeAllocator.js";
 import {
   virtualTextureSettings,
+  virtualTextureBudgetSummary,
   VT_ATLAS_SIZE,
   VT_ATLAS_TILES,
   VT_TILE_SIZE,
@@ -401,11 +402,11 @@ export class VirtualTextureResidency {
     settings?: Partial<VirtualTextureSettings>,
   ) {
     this.diagnosticDeviceEpoch = graphics.instrumentation.runtime.deviceEpoch;
-    this.settings = virtualTextureSettings(
-      settings,
-      graphics.device.limits,
-      graphics.vram_governor?.budgetBytes,
-    );
+    this.settings = virtualTextureSettings(settings);
+    const ceiling = graphics.vram_governor?.budgetBytes;
+    if (ceiling != null && virtualTextureBudgetSummary(this.settings).totalBytes > ceiling) {
+      throw new RangeError("VT configured workset exceeds the application resource ceiling");
+    }
     const device = graphics.device;
     if (
       !device.features.has("texture-compression-bc") ||
@@ -413,7 +414,7 @@ export class VirtualTextureResidency {
       device.limits.maxStorageBuffersPerShaderStage < 8 ||
       this.settings.metadataBytes < VT_PAGE_CAPACITY * 8
     ) {
-      throw new RangeError("VT requires BC, a 2304px atlas, 16 storage bindings and complete page metadata");
+      throw new RangeError("VT requires BC, a 2304px atlas, 8 storage bindings and complete page metadata");
     }
     this.table = device.createTexture({
       label: "VT/integer page table",

@@ -7,8 +7,7 @@ globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 globalThis.GPUBufferUsage ??= { MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256, QUERY_RESOLVE: 512 };
 globalThis.GPUTextureUsage ??= { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 };
 
-const { resolveAdaptiveReflectionResolution } = await import("../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js");
-const { planSssrCapacity } = await import("../../.test-dist/render/reflections/SssrAbi.js");
+const { planSssrCapacity, resolveReflectionCapacity } = await import("../../.test-dist/render/reflections/SssrAbi.js");
 const { CAPTURE_OVERRIDE_IDS, armCaptureOverrides, clearCaptureOverrides } = await import("../../.test-dist/devtools/CaptureOverrides.js");
 const { NATIVE_TEMPORAL_MIP_DISOCCLUSION_WGSL } = await import("../../.test-dist/shaders/native/native_temporal_seed.js");
 const { nativeSurfaceBindingGroups } = await import("../../.test-dist/shaders/native/native_surface.js");
@@ -29,44 +28,20 @@ const limits = {
   maxComputeWorkgroupSizeY: 256
 };
 
-test("M6 Phase 1: HybridReflections strictly scales rays & denoise pixels by s^2 on 8 GB and obeys 4 GB cap", () => {
-  const res1x = resolveAdaptiveReflectionResolution("low-rate", 1920, 1080, 1920, 1080);
-  const p1x = planSssrCapacity(1920, 1080, limits, {}, false, 1, false, res1x);
-  assert.equal(p1x.traceMode, 2);
-
-  for (const [scale, w, h] of [
-    [0.67, 1286, 724],
-    [0.58, 1114, 626],
-    [0.50, 960, 540]
-  ]) {
-    const res8 = resolveAdaptiveReflectionResolution("low-rate", w, h, 1920, 1080);
-    assert.equal(res8, "full-rate", `8GB scale ${scale} uses full-rate work surface`);
-    const p8 = planSssrCapacity(w, h, limits, {}, false, 1, false, res8);
-    assert.equal(p8.traceMode, 2, `8GB scale ${scale} must use 2x2 traceMode=2 (not 2x1 leak)`);
-    const expectedRatio = (w * h) / (1920 * 1080);
-    const actualRayRatio = p8.tracePixels / p1x.tracePixels;
-    assert.ok(
-      Math.abs(actualRayRatio - expectedRatio) <= 0.015,
-      `scale ${scale} ray ratio ${actualRayRatio.toFixed(4)} must match s^2=${expectedRatio.toFixed(4)}`
-    );
-
-    const res4 = resolveAdaptiveReflectionResolution("low-rate", w, h, 1920, 1080, 24 * 1024 * 1024);
-    assert.equal(res4, "low-rate", `4GB scale ${scale} must stay low-rate (no 1.8x inversion)`);
-    const p4 = planSssrCapacity(w, h, limits, { maxBytes: 24 * 1024 * 1024 }, false, 1, false, res4);
-    const p4_1x = planSssrCapacity(
-      1920,
-      1080,
-      limits,
-      { maxBytes: 24 * 1024 * 1024 },
-      false,
-      1,
-      false,
-      resolveAdaptiveReflectionResolution("low-rate", 1920, 1080, 1920, 1080, 24 * 1024 * 1024)
-    );
-    assert.ok(p4.workPixels < p4_1x.workPixels, `4GB scale ${scale} work pixels must be < 1.0x`);
-    assert.ok(p4.ownedBytes < p4_1x.ownedBytes, `4GB scale ${scale} VRAM must be < 1.0x`);
-    assert.ok(p4.ownedBytes <= 24 * 1024 * 1024, `4GB scale ${scale} VRAM must stay <= 24 MiB`);
+test("Reflection rays follow the negotiated work grid and explicit owner ceiling", () => {
+  const native = resolveReflectionCapacity(1920, 1080, limits, undefined, "low-rate");
+  assert.equal(native.traceMode, 2);
+  for (const [width, height] of [[1286, 724], [1114, 626], [960, 540]]) {
+    const scaled = resolveReflectionCapacity(width, height, limits, undefined, "low-rate");
+    assert.equal(scaled.rate, 1);
+    assert.equal(scaled.traceMode, 2);
+    assert.ok(Math.abs(scaled.tracePixels / native.tracePixels - (width * height) / (1920 * 1080)) < 0.015);
   }
+  const memory = { maxBytes: 24 * 1024 ** 2 + 13 };
+  const admitted = resolveReflectionCapacity(1920, 1080, limits, memory, "low-rate");
+  assert.equal(admitted.rate, 2);
+  assert.ok(admitted.activeBytes <= memory.maxBytes);
+  assert.equal(resolveReflectionCapacity(1286, 724, limits, memory, "low-rate").rate, 1);
 
   // T2 override disables checkerboard on >= 96 MiB tier
   armCaptureOverrides(["sssr.checkerboard"]);

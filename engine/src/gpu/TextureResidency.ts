@@ -169,7 +169,6 @@ export class TextureResidency {
   private transcoder: ImageTextureTranscoder | undefined;
   private virtualValue: VirtualTextureResidency | null = null;
   private readonly vtSettings: VirtualTextureSettings;
-  private readonly safeVirtualSettings: Partial<VirtualTextureSettings> | undefined;
   private promotedBytes = 0;
   get virtualTextures(): VirtualTextureResidency | null {
     return this.virtualValue;
@@ -202,15 +201,9 @@ export class TextureResidency {
   }
   constructor(
     private readonly graphics: GraphicsContext,
-    private readonly virtualSettings?: Partial<VirtualTextureSettings>
+    virtualSettings?: Partial<VirtualTextureSettings>
   ) {
-    this.safeVirtualSettings =
-      typeof virtualSettings === "object" && virtualSettings !== null ? virtualSettings : undefined;
-    this.vtSettings = virtualTextureSettings(
-      this.safeVirtualSettings,
-      graphics.device.limits,
-      graphics.vram_governor?.budgetBytes
-    );
+    this.vtSettings = virtualTextureSettings(virtualSettings);
     this.onPublicationChanged.subscribe(() => this.advanceResidencySerial());
     if (!graphics.device.features.has("texture-compression-bc")) {
       throw new Error("PC TextureResidency requires texture-compression-bc");
@@ -688,7 +681,7 @@ export class TextureResidency {
         );
         let promotedInBucket = 0;
         for (const candidate of bucket) {
-          if (budgetUsed + candidate.layout.bytesPerLayer > this.vtSettings.smallPromotionBudgetBytes) {
+          if (budgetUsed + candidate.layout.bytesPerLayer > Math.min(this.vtSettings.smallPromotionBudgetBytes, this.graphics.vram_governor?.budgetBytes ?? Infinity)) {
             continue;
           }
           promotedLayouts.set(candidate.product.identity, candidate.layout);
@@ -1050,7 +1043,7 @@ export class TextureResidency {
       if (freshVirtualSet.size > 0) {
         const vt = (this.virtualValue ??= new VirtualTextureResidency(
           this.graphics,
-          this.safeVirtualSettings
+          this.vtSettings
         ));
         const linearDemand = new Map<GPUTextureFormat, number>();
         const poolDemand = new Map<GPUTextureFormat, { sources: number; totalPages: number }>();

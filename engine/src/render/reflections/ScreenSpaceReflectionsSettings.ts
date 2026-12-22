@@ -42,37 +42,6 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
     temporalStability: 0.7
   });
 
-/**
- * M4/M6 adaptive reflection resolution policy:
- *  - Strictly honors the 4 GB VRAM budget (`budget < 32 MiB`) at EVERY renderScale (`1.0x`, `0.67x`, etc.)
- *    so sub-native `0.67x` NEVER bypasses the 4 GB cap or causes a `1.8x` pixel/VRAM inversion on 1650 Ti.
- *  - On 8 GB+ GPUs (`budget >= 32 MiB`), promotes `"low-rate"` to `"full-rate"` (internal-resolution output
- *    and history fed by 2x2 interleaved tracing in `SssrAbi.ts`, strictly proportional to `s^2`).
- *  - On 4 GB GPUs (`budget < 32 MiB`), keeps `"low-rate"` at both `1.0x` (`960x540`) and `0.67x` (`643x362`),
- *    preserving strict `s^2` work & ray scaling (`0.45x` at `0.67x`) and `<= 24 MiB` VRAM.
- *  - When `revertFullRate` (`revert.m4-full-rate-res`) is true, preserves legacy `requested` resolution.
- */
-export function resolveAdaptiveReflectionResolution(
-  requested: ScreenSpaceReflectionResolution,
-  _internalWidth: number,
-  _internalHeight: number,
-  _outputWidth: number,
-  _outputHeight: number,
-  memoryMaxBytes?: number,
-  revertFullRate = false
-): ScreenSpaceReflectionResolution {
-  if (revertFullRate || requested === "quarter-rate") {
-    return requested;
-  }
-  if (requested === "low-rate") {
-    const budget = memoryMaxBytes ?? 384 * 1024 * 1024;
-    if (budget >= 32 * 1024 * 1024) {
-      return "full-rate";
-    }
-  }
-  return requested;
-}
-
 const MIN_NORMAL_F32 = 2 ** -126;
 
 export function resolveScreenSpaceReflectionsSettings(

@@ -3,7 +3,7 @@ import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironm
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
-import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff, captureOverrideRevision } from "../../devtools/CaptureOverrides.js";
 import { abortCaptureTaps, commitCaptureTaps } from "../../devtools/CaptureTaps.js";
 import {
   notifyAgentBridgeFrame,
@@ -43,10 +43,9 @@ import {
   sssrDiagnosticMode,
   sssrSignalCaptureMode
 } from "../reflections/SssrDebug.js";
-import { isSssrProfile, planSssrCapacity, type SssrProfile } from "../reflections/SssrAbi.js";
+import { isSssrProfile, resolveReflectionCapacity, resolveSssrMemorySettings, type SssrMemorySettings, type SssrProfile } from "../reflections/SssrAbi.js";
 import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  resolveAdaptiveReflectionResolution,
   resolveScreenSpaceReflectionsSettings,
   screenSpaceReflectionsHistoryKey,
   type ScreenSpaceReflectionResolution,
@@ -58,7 +57,9 @@ import { Vec2 } from "../../core/math/Vec2.js";
 import { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { GPUDatabase } from "../../gpu/GPUDatabase.js";
 import { captureWebGpuCapabilityRecord } from "../../gpu/WebGpuCapabilityRecord.js";
-import { preflightResidentSurfaceLimits } from "../../gpu/PhysicalSamplingProfile.js";
+import { planWebGpuDevice } from "../../gpu/WebGpuDevicePlan.js";
+import { resolveVramGovernorOptions } from "../../gpu/GpuVramGovernor.js";
+import { virtualTextureSettings } from "../../gpu/VirtualTextureAbi.js";
 import { GPUSceneEnvironmentManager } from "../../gpu/GPUSceneEnvironmentManager.js";
 import type { CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import { summarizeFrameGraphResources } from "../../framegraph/FrameResourceSummary.js";
@@ -154,7 +155,6 @@ import type {
   GpuRenderWorldHandle,
   GpuRenderWorldRuntime
 } from "../../gpu/GpuRenderWorld.js";
-import { VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE } from "../../gpu/VirtualGeometryResidency.js";
 import { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { StandardMaterial } from "../../material/StandardMaterial.js";
 import {
@@ -2059,8 +2059,8 @@ export class Renderer {
    * always-zero value as live GPU pressure. */
   private _vsm: VsmResources | null = null;
   private _vsmCapabilities: VsmCapabilities | null = null;
-  private _vsmBaseBudget: VsmResourceBudget | undefined = undefined;
-  private _vsmAtlasPressure = false;
+  private _vsmRequest: VsmResourceBudget | undefined;
+  private _reflectionMemory: SssrMemorySettings | undefined;
   private _vsmDepthBounds!: VsmDepthBoundsPass;
   private _vsmReceiverDemand!: VsmReceiverDemandPass;
   private _vsmAllocatePages!: VsmAllocatePagesPass;
@@ -3459,17 +3459,19 @@ export class Renderer {
     return preset;
   }
   private resolveReflectionResolutionForState(
-    state: Readonly<{ width: number; height: number; outputWidth: number; outputHeight: number }>
+    state: ViewRenderState
   ): ScreenSpaceReflectionResolution {
-    return resolveAdaptiveReflectionResolution(
-      this._screenSpaceReflectionsSettings.reflectionResolution,
-      state.width,
-      state.height,
-      state.outputWidth,
-      state.outputHeight,
-      this._initializationConfig?.screenSpaceReflectionsMemory?.maxBytes,
-      captureAmortizationOff("revert.m4-full-rate-res")
-    );
+    const requested = this._screenSpaceReflectionsSettings.reflectionResolution;
+    const overrideRevision = captureOverrideRevision();
+    let admission = state.reflectionAdmission;
+    if (!admission || admission.width !== state.width || admission.height !== state.height ||
+        admission.requested !== requested || admission.overrideRevision !== overrideRevision) {
+      const capacity = resolveReflectionCapacity(state.width, state.height, this.device.limits,
+        this._reflectionMemory, requested, captureAmortizationOff("revert.m4-full-rate-res"));
+      admission = { width: state.width, height: state.height, requested, overrideRevision, rate: capacity.rate };
+      state.reflectionAdmission = admission;
+    }
+    return admission.rate === 1 ? "full-rate" : admission.rate === 2 ? "low-rate" : "quarter-rate";
   }
 
   private initialReflectionProfile(materials: readonly StandardMaterial[]): SssrProfile {
@@ -3528,7 +3530,7 @@ export class Renderer {
     const physical = this._initializationConfig?.enablePhysicalEnvironment !== false;
     state.reflectionReady = HybridReflectionsRuntime.create(
       device,
-      this._initializationConfig?.screenSpaceReflectionsMemory,
+      this._reflectionMemory,
       this._graphics.resource_accounting,
       physical &&
         scene &&
@@ -3784,78 +3786,42 @@ export class Renderer {
         featureLevel: "core"
       }));
     if (!adapter) throw new Error("No WebGPU adapter");
-    if (!gpu.wgslLanguageFeatures.has("unrestricted_pointer_parameters")) {
-      throw new Error("Native Surface requires WGSL unrestricted_pointer_parameters");
+    const devicePlan = planWebGpuDevice(gpu, adapter, config, options.device);
+    const envelope = resolveVramGovernorOptions(config.vramGovernor);
+    const vt = virtualTextureSettings(config.virtualTextures);
+    const reflectionMemory = resolveSssrMemorySettings(config.screenSpaceReflectionsMemory);
+    if (envelope.budgetBytes !== null && (config.screenSpaceReflectionsMemory?.ownerMaxBytes ?? 0) > envelope.budgetBytes) {
+      throw new RangeError("Reflection owner exceeds the application resource ceiling");
     }
-    const requiredFeatures = new Set<GPUFeatureName>([
-      "core-features-and-limits",
-      "indirect-first-instance",
-      "texture-formats-tier1",
-      "texture-compression-bc",
-      ...(config.requiredFeatures ?? [])
-    ]);
-    const requestedStorageBuffers = config.requiredLimits?.maxStorageBuffersPerShaderStage;
-    const minStorageBuffers =
-      requestedStorageBuffers !== undefined && requestedStorageBuffers >= 8
-        ? requestedStorageBuffers
-        : Math.max(
-            VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE,
-            requestedStorageBuffers ?? 0
-          );
-    const adapterColorAttachmentBytes = Number(adapter.limits.maxColorAttachmentBytesPerSample ?? 32);
-    const negotiatedColorAttachmentBytes =
-      config.requiredLimits?.maxColorAttachmentBytesPerSample !== undefined
-        ? config.requiredLimits.maxColorAttachmentBytesPerSample
-        : adapterColorAttachmentBytes >= 40
-          ? Math.min(64, adapterColorAttachmentBytes)
-          : undefined;
-    const limits = {
-      maxStorageBuffersPerShaderStage: minStorageBuffers,
-      maxStorageBufferBindingSize: Number(adapter.limits.maxStorageBufferBindingSize),
-      maxBufferSize: Number(adapter.limits.maxBufferSize),
-      maxStorageTexturesPerShaderStage: Number(adapter.limits.maxStorageTexturesPerShaderStage),
-      maxSampledTexturesPerShaderStage: Math.min(20, Number(adapter.limits.maxSampledTexturesPerShaderStage)),
-      ...(negotiatedColorAttachmentBytes === undefined
-        ? {}
-        : {
-            maxColorAttachmentBytesPerSample: negotiatedColorAttachmentBytes
-          })
-    };
-    for (const feature of [
-      "primitive-index",
-      "atomic-vec2u-min-max",
-      "shader-f16",
-      "subgroups",
-      "timestamp-query",
-      "float32-blendable",
-      ...(options.device === undefined ? ["clip-distances" as const] : [])
-    ] as const) {
-      if ((options.device?.features ?? adapter.features).has(feature as GPUFeatureName)) {
-        requiredFeatures.add(feature as GPUFeatureName);
+    const reflectionOwnerBytes = Math.min(reflectionMemory.ownerMaxBytes, envelope.budgetBytes ?? Infinity);
+    if ((config.screenSpaceReflectionsMemory?.maxBytes ?? 0) > reflectionOwnerBytes) {
+      throw new RangeError("Reflection active workset exceeds the admitted owner ceiling");
+    }
+    this._reflectionMemory = { ownerMaxBytes: reflectionOwnerBytes, maxBytes: Math.min(reflectionMemory.maxBytes, reflectionOwnerBytes) };
+    const device = options.device ?? await adapter.requestDevice({
+      requiredFeatures: [...devicePlan.features], requiredLimits: devicePlan.limits
+    });
+    let vsmCapabilities: VsmCapabilities | null = null;
+    try {
+      devicePlan.verifyDevice(device);
+      const canvas = context.canvas as HTMLCanvasElement;
+      const dpr = this.pixelRatioOverride ?? (canvas.style && typeof window !== "undefined" ? window.devicePixelRatio : 1);
+      planNativeExecutionBins(device.limits, {
+        width: Math.max(1, Math.round((canvas.clientWidth || canvas.width) * dpr)),
+        height: Math.max(1, Math.round((canvas.clientHeight || canvas.height) * dpr)),
+        bins: []
+      });
+      if (config.enableVsm !== false && config.enablePhysicalEnvironment !== false) {
+        const atlasMiB = Math.min(options.vsmResourceBudget?.atlasMiB ?? 64, (envelope.budgetBytes ?? Infinity) / 1024 ** 2);
+        vsmCapabilities = negotiateVsmCapabilities(device, { ...options.vsmResourceBudget, atlasMiB });
+        if (vsmCapabilities.profile === "shadow-disabled") throw new RangeError(vsmCapabilities.reason);
       }
+    } catch (error) {
+      if (!options.device) device.destroy();
+      throw error;
     }
-    for (const feature of requiredFeatures) {
-      if (!adapter.features.has(feature))
-        throw new Error(`Required WebGPU feature '${feature}' is unavailable`);
-    }
-    if (Number(adapter.limits.maxStorageBuffersPerShaderStage) < minStorageBuffers) {
-      throw new Error(`Visibility requires ${minStorageBuffers} storage buffers per shader stage`);
-    }
-    preflightResidentSurfaceLimits(adapter.limits);
-    const device =
-      options.device ??
-      (await adapter.requestDevice({
-        requiredFeatures: [...requiredFeatures],
-        requiredLimits: limits
-      }));
-    for (const feature of requiredFeatures) {
-      if (!device.features.has(feature)) throw new Error(`Caller device lacks '${feature}'`);
-    }
-    if (Number(device.limits.maxStorageBuffersPerShaderStage) < minStorageBuffers) {
-      throw new Error("Caller device lacks the visibility storage-buffer limit");
-    }
-    preflightResidentSurfaceLimits(device.limits);
     this._ownsDevice = options.device === undefined;
+    this._vsmRequest = options.vsmResourceBudget === undefined ? undefined : { ...options.vsmResourceBudget };
     this.device = device;
     this.context = context;
     this._adapterInfo = captureGpuAdapterIdentity(adapter.info);
@@ -3899,7 +3865,7 @@ export class Renderer {
       this._instrumentation,
       config.geometryResidency,
       config.frameGeometry?.ownerMaxBytes,
-      config.virtualTextures,
+      vt,
       config.imageTextureKernels,
       config.diagnosticExperiment,
       config.foliage,
@@ -3917,44 +3883,27 @@ export class Renderer {
     const canvas = context.canvas as HTMLCanvasElement;
     this._width = Math.max(1, canvas.clientWidth || canvas.width);
     this._height = Math.max(1, canvas.clientHeight || canvas.height);
-    // Reject an unsupported initial extent before VSM, Surface pipelines, or
-    // extent-dependent stores are created. Resize repeats this preflight.
-    planNativeExecutionBins(device.limits, {
-      width: this._width,
-      height: this._height,
-      bins: []
-    });
     // E2 freezes the device-epoch profile and owns persistent resources. E4/E5
     // publish demand and residency work through the same Frame Program submit.
     // The raster pass needs the initialized GraphicsContext; constructing it
     // earlier would dereference an undefined device owner.
     // Directional VSM has one consumer: the Physical Sun in Native Surface.
-    if (config.enableVsm !== false && config.enablePhysicalEnvironment !== false) {
-      this._vsmBaseBudget = options.vsmResourceBudget;
-      this._vsmAtlasPressure = false;
-      const vsmCapabilities = negotiateVsmCapabilities(device, options.vsmResourceBudget);
-      if (vsmCapabilities.profile !== "shadow-disabled") {
-        if (this._destroyed || this._deviceLost || this.device !== device) {
-          throw new Error("Renderer initialization ended before VSM setup");
-        }
+    if (vsmCapabilities !== null) {
+      if (this._destroyed || this._deviceLost || this.device !== device) {
+        throw new Error("Renderer initialization ended before VSM setup");
       }
       const accounting = this._graphics.resource_accounting;
       this._vsmCapabilities = vsmCapabilities;
       this._vsm = VsmResources.create(device, vsmCapabilities, accounting);
-      if (vsmCapabilities.profile !== "shadow-disabled") {
-        this._vsmDepthBounds = new VsmDepthBoundsPass(device, accounting);
-        this._vsmReceiverDemand = new VsmReceiverDemandPass(
-          device,
-          config.diagnosticExperiment?.vsmReceiverDemand,
-          accounting
-        );
-        this._vsmAllocatePages = new VsmAllocatePagesPass(device, accounting);
-        this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
-        this._vsmInvalidation = new VsmInvalidationPass(device, accounting);
-        this._localVsmPass = new LocalVsmPass(this._graphics);
-      }
+      this._vsmDepthBounds = new VsmDepthBoundsPass(device, accounting);
+      this._vsmReceiverDemand = new VsmReceiverDemandPass(device, config.diagnosticExperiment?.vsmReceiverDemand, accounting);
+      this._vsmAllocatePages = new VsmAllocatePagesPass(device, accounting);
+      this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
+      this._vsmInvalidation = new VsmInvalidationPass(device, accounting);
+      this._localVsmPass = new LocalVsmPass(this._graphics);
     }
     this._frameCoordinator = new FrameCoordinator(this._graphics);
+    this._frameCoordinator.setTransientOverlapBudget(envelope.normalTransientOverlapBytes);
     this._frameCoordinator.onFrameAvailable.add(() => this.frameAvailable.send0());
     this._environments = new GPUSceneEnvironmentManager(this._graphics);
     this._views = new ViewManager(this._graphics);
@@ -4423,60 +4372,6 @@ export class Renderer {
       this.worldStates.set(scene, world);
     }
     return world;
-  }
-
-  /**
-   * Edge-triggered VSM single-pool emergency downgrade (64 MiB 4096^2 <-> 32 MiB 4096x2048)
-   * driven by GpuVramGovernor under 4 GiB VRAM pressure. Deferred GPU retirement guarantees
-   * zero validation errors on in-flight frames while bumping VsmGeneration to refresh shadows.
-   */
-  private applyVsmAtlasPressure(high: boolean, command: GPUCommandContext): void {
-    if (this._vsmAtlasPressure === high) {
-      return;
-    }
-    this._vsmAtlasPressure = high;
-    if (!this._vsm || this._vsm.profile === "shadow-disabled" || this._destroyed || this._deviceLost) {
-      return;
-    }
-    const baseMiB = this._vsmBaseBudget?.atlasMiB ?? 64;
-    if (baseMiB <= 32) {
-      return;
-    }
-    const targetBudget: VsmResourceBudget = {
-      ...this._vsmBaseBudget,
-      atlasMiB: high ? 32 : baseMiB
-    };
-    const nextCaps = negotiateVsmCapabilities(this.device, targetBudget);
-    if (
-      nextCaps.profile === "shadow-disabled" ||
-      (nextCaps.atlasWidth === this._vsm.capabilities.atlasWidth &&
-        nextCaps.atlasHeight === this._vsm.capabilities.atlasHeight)
-    ) {
-      return;
-    }
-    const accounting = this._graphics.resource_accounting;
-    let templateReplaced = false;
-    for (const world of this.worldStates.values()) {
-      if (!world.vsm || world.vsm.profile === "shadow-disabled") {
-        continue;
-      }
-      const oldVsm = world.vsm;
-      const nextVsm = VsmResources.create(this.device, nextCaps, accounting);
-      nextVsm.setLocalShadowActive(oldVsm.localShadowActive);
-      world.vsm = nextVsm;
-      if (oldVsm === this._vsm) {
-        this._vsm = nextVsm;
-        templateReplaced = true;
-      }
-      world.generation.invalidate();
-      world.vsmInitialConverged = false;
-      command.destroyAfterGpuDone(oldVsm);
-    }
-    if (!templateReplaced) {
-      const oldTemplate = this._vsm;
-      this._vsm = VsmResources.create(this.device, nextCaps, accounting);
-      command.destroyAfterGpuDone(oldTemplate);
-    }
   }
 
   private presentFor(format: GPUTextureFormat): SurfacePresentPass {
@@ -5169,22 +5064,11 @@ export class Renderer {
       this._lastFrameDeferral = "publication-ready";
       return false;
     }
-    const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
     let reflectionReadyForRequested = true;
     let reflectionDeferral: "gpu-completion" | "publication-ready" | null = null;
     if (reflectionEnabled && !native.bootstrapShading) {
-      const reflectionProfile = native.reflectionProfile;
-      const reflectionLobes = reflectionProfile === "base" ? 1 : 2;
-      planSssrCapacity(
-        state.width,
-        state.height,
-        this.device.limits,
-        this._initializationConfig?.screenSpaceReflectionsMemory,
-        false,
-        reflectionLobes,
-        false,
-        adaptiveReflRes
-      );
+      const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
+      const reflectionLobes = native.reflectionProfile === "base" ? 1 : 2;
       if (state.reflectionError !== undefined) throw state.reflectionError;
       if (reflectionRetirementBlocksRequested) {
         reflectionReadyForRequested = false;
@@ -5265,6 +5149,7 @@ export class Renderer {
     ) {
       let fbReflectionReady = true;
       if (fb.reflectionEnabled) {
+        const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
         const fbProfile = native.committedReflectionProfile;
         const fbLobes = fbProfile === "base" ? 1 : 2;
         const fbDiag =
@@ -5493,8 +5378,7 @@ export class Renderer {
                 });
                 return retired;
               }
-            : undefined,
-          setVsmAtlasPressure: (high) => this.applyVsmAtlasPressure(high, command)
+            : undefined
         });
         batch.devicePrepared.add(this.device);
       }
@@ -5902,7 +5786,7 @@ export class Renderer {
             ? `${ambientOcclusionKey}|${Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit)}|${Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)}`
             : ambientOcclusionKey;
       const effectiveAmbientOcclusionChanged = effectiveAmbientOcclusionKey !== state.aoKey;
-      const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
+      const adaptiveReflRes = reflectionEnabled ? this.resolveReflectionResolutionForState(state) : reflectionSettings.reflectionResolution;
       const frameReflectionSettings =
         fb !== null && reflectionEnabled !== reflectionSettings.enabled
           ? Object.freeze({
@@ -7976,7 +7860,7 @@ export class Renderer {
     this._preparingScenes.clear();
     this._recoveryPromise = (async () => {
       try {
-        await this.initialize({ ...options, context, config });
+        await this.initialize({ ...options, context, config, vsmResourceBudget: this._vsmRequest });
         this.setAmbientOcclusionSettings(ao);
         this.setScreenSpaceReflectionsSettings(ssr);
         this.setGlobalIlluminationSettings(gi);

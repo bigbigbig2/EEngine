@@ -14,7 +14,6 @@ import {
   planSparseTileClosurePool
 } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
 import {
-  VT_4GIB_VRAM_THRESHOLD_BYTES,
   virtualTextureBudgetSummary,
   virtualTextureSettings
 } from "../../.test-dist/gpu/VirtualTextureAbi.js";
@@ -358,24 +357,16 @@ test("G.5: Sparse N=3 SW-OMM delivers 0 B on opaque, >=80% skip rate & <0.1% alp
   assert.ok(Math.abs(restored.attenuation_color.b - 0.9) < 1e-6);
 });
 
-test("G.6a: 4 GiB VT tier keeps 144 MiB atlas within <= 208 MiB total and EMA throttle abolishes binary cliff", () => {
-  const s4 = virtualTextureSettings({}, undefined, 4 * 1024 ** 3);
-  const sum4 = virtualTextureBudgetSummary(s4);
-  assert.equal(sum4.physicalAtlasBytes, 144 * 1024 ** 2, "must preserve 144 MiB physical atlas on 4 GiB GPUs");
-  assert.equal(sum4.smallPromotionBudgetBytes, 32 * 1024 ** 2);
-  assert.equal(sum4.metadataBytes, 16 * 1024 ** 2);
-  assert.equal(sum4.uploadBytes, 4 * 1024 ** 2);
-  assert.equal(sum4.totalBytes, 196 * 1024 ** 2);
+test("VT policy uses explicit owner ceilings and keeps the production upload ramp", () => {
+  const defaults = virtualTextureSettings();
+  const summary = virtualTextureBudgetSummary(defaults);
+  assert.equal(summary.physicalAtlasBytes, 144 * 1024 ** 2);
+  assert.equal(summary.totalBytes, 196 * 1024 ** 2);
+  const smallPromotionBudgetBytes = 13 * 1024 ** 2 + 7;
+  const configured = virtualTextureSettings({ smallPromotionBudgetBytes, uploadBytes: 3 * 1024 ** 2 + 256 });
+  assert.equal(configured.smallPromotionBudgetBytes, smallPromotionBudgetBytes);
+  assert.equal(configured.uploadBytes, 3 * 1024 ** 2 + 256);
   assert.equal(MICRO_NTC_RING_TOTAL_BYTES, 2 * 1024 ** 2);
-  assert.ok(
-    sum4.totalBytes + MICRO_NTC_RING_TOTAL_BYTES <= 208 * 1024 ** 2,
-    `4 GiB VT+ring=${(sum4.totalBytes + MICRO_NTC_RING_TOTAL_BYTES) / 1048576} MiB > 208 MiB`
-  );
-
-  const s8 = virtualTextureSettings({}, undefined, VT_4GIB_VRAM_THRESHOLD_BYTES + 1024 ** 3);
-  const sum8 = virtualTextureBudgetSummary(s8);
-  // Desktop 8 GiB tier: 144 MiB atlas + 32 MiB metadata + 16 MiB upload + 256 MiB smallPromotion = 448 MiB.
-  assert.equal(sum8.totalBytes, 448 * 1024 ** 2);
 
   // Quiet-frame EMA scheduling (no fixed 60 Hz constant, no 3-frame stall, no 64-page cold spike).
   const busyLegacy = computeVtTranscodeFrameBudget({

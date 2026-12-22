@@ -164,3 +164,7 @@ export function clearCaptureOverrides(): { armed: boolean; off: CaptureOverrideI
 export function captureOverrideState(): { armed: boolean; off: CaptureOverrideId[]; revision: number } {
   return { armed, off: [...off], revision };
 }
+
+export function captureOverrideRevision(): number {
+  return revision;
+}

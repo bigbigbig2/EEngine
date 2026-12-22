@@ -519,7 +519,7 @@ async function main() {
       // -----------------------------------------------------------------------
       session.consoleErrors.length = 0;
       await session.page.goto(
-        `${session.origin}/modules/range-weather-glass/index.html?ecp=1&paused=1&core8=1&exposure=fixed&fixedExposure=1.0&gi=0&ao=0&ssr=0&view=glass-caustics-optical&preset=optical-bench`,
+        `${session.origin}/modules/range-weather-glass/index.html?ecp=1&paused=1&core8=1&exposure=fixed&fixedExposure=1.0&gi=0&ao=0&ssr=0&vsm=0&view=glass-caustics-optical&preset=optical-bench`,
         { waitUntil: "domcontentloaded" }
       );
       await adapter.ready(session);
