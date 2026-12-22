@@ -1,11 +1,41 @@
 {
-  "protocol": "eengine-diagnostics-source-map-v2",
-  "note": "Changed file -> proving-ground cases and CPU checks (refactoring plan V2 §2.6, A1). A file uses the UNION of every matching non-fallback rule; 'fallback' rules apply only when no specific rule matches; an 'exclusive' match (docs) replaces all others. 'caseFromPath' selects the proving-ground case whose directory contains the file (pg.case.json, thresholds). 'checks' are CPU checks: unit-tests (named files only), docs (tools/check-docs.mjs), metrics-only (recompute of a prior run, not automated yet: reported UNCOVERED). A file no rule covers is UNCOVERED, never silently passed. Every git-tracked file under engine/src/render and engine/src/gpu must match a rule (tools/tests/diagnostics-gate.test.mjs). 'poses' limits a case to a pose subset; omitted = all poses. L1 (geometry/visibility) and L2 (material/VT) have no dedicated synthetic range yet: their sources run the whole-frame seed case (user decision 2026-12-09).",
+  "protocol": "eengine-diagnostics-source-map-v3",
+  "note": "rules select raw diagnostics. productDomains selects additional release evidence, never implicit long captures. Unknown owners need explicit review.",
+  "productDomains": {
+    "vsm": ["direct"],
+    "ao": ["gi"],
+    "gi": ["gi"],
+    "reflections": ["reflections"],
+    "temporal": ["temporal"],
+    "brdf-energy": ["surface", "furnace"],
+    "environment": ["media"],
+    "virtual-texture": ["surface"],
+    "geometry": ["surface", "direct"],
+    "devtools": ["calibration"],
+    "frame-core": ["*"],
+    "shaders-fallback": ["*"],
+    "frame-fallback": ["*"]
+  },
+  "productCases": [
+    "pg-m0-calibration",
+    "pg-range-surface-vt",
+    "pg-range-direct-shadows",
+    "pg-range-gi-ao",
+    "pg-range-reflections",
+    "pg-range-weather-glass",
+    "pg-range-temporal-tsr",
+    "pg-range-m1-m4-showcase",
+    "pg-lighting-parity",
+    "pg-t3-white-furnace"
+  ],
   "rules": [
     {
       "id": "vsm",
       "match": [
         "engine/src/render/vsm/",
+        "engine/src/shaders/vsm/",
+        "engine/src/shaders/lighting/",
+        "engine/src/gpu/LightDatabase",
         "engine/src/render/lighting/",
         "engine/src/shaders/opaque_deferred_lighting"
       ],
@@ -77,6 +107,8 @@
       "id": "temporal",
       "match": [
         "engine/src/render/temporal/",
+        "engine/src/shaders/post/",
+        "engine/src/render/Temporal",
         "engine/src/render/post/"
       ],
       "layer": "L7",
@@ -108,6 +140,10 @@
       "id": "environment",
       "match": [
         "engine/src/render/environment/",
+        "engine/src/render/lighting/SolidGlass",
+        "engine/src/render/lighting/RefractiveCaustics",
+        "engine/src/shaders/lighting/solid_glass",
+        "engine/src/shaders/lighting/refractive_caustics",
         "engine/src/shaders/atmosphere/",
         "engine/src/shaders/clouds.ts",
         "engine/src/shaders/fog.ts",
@@ -137,6 +173,9 @@
       "id": "geometry",
       "match": [
         "engine/src/gpu/Geometry",
+        "engine/src/render/ViewGeometry",
+        "engine/src/gpu/VirtualGeometry",
+        "engine/src/shaders/view_geometry",
         "engine/src/gpu/Cluster",
         "engine/src/gpu/Visibility",
         "engine/src/gpu/Hzb",
@@ -163,6 +202,7 @@
       "id": "frame-core",
       "match": [
         "engine/src/render/pipeline/",
+        "engine/src/render/RendererConfig",
         "engine/src/render/program/",
         "engine/src/render/passes/",
         "engine/src/render/features/",
@@ -304,7 +344,7 @@
       "description": "cases (and pose subsets) selected by the changed files"
     },
     "full": {
-      "description": "every case, every pose, T1 truths included; knob sweep with --knobs",
+      "description": "Legacy runner cases only. Product evidence is evaluated separately.",
       "cases": [
         "pg-t3-white-furnace",
         "pg-l0-runtime",

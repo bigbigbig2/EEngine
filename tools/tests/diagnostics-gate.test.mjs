@@ -8,6 +8,8 @@ import { join, resolve } from "node:path";
 import { caseResult, changedFiles, finish, requestedCases, ruleFor, rulesFor, selectCases } from "../diagnostics/gate.mjs";
 import { summarize } from "../diagnostics/lib/evidence-set.mjs";
 import { DECISION_PROTOCOL, dualVerdict } from "../diagnostics/verdict.mjs";
+import { coverageDecision, productPlan } from "../diagnostics/lib/product-coverage.mjs";
+import { core8PassEvidence } from "../diagnostics/m5-physical-gates.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const map = JSON.parse(readFileSync(resolve(ROOT, "tools/diagnostics/source-map.json"), "utf8"));
@@ -18,6 +20,68 @@ const quiet = (fn) => {
   console.log = () => {};
   try { return fn(); } finally { console.log = log; }
 };
+
+test("each render domain adds its own probes and the integrated canary without dispatching a suite", () => {
+  const affected = (...paths) => productPlan(ROOT, map, selectCases(paths.map((path) => "engine/src/" + path), map));
+  for (const [path, domain] of Object.entries({
+    "render/vsm/VsmSettings.ts": "direct-shadows",
+    "shaders/ao/inline_vbao.ts": "gi-ao",
+    "render/gi/GiScreenProbes.ts": "gi-ao",
+    "shaders/sssr/sssr_intersect.ts": "reflections",
+    "render/lighting/SolidGlassRefractionPass.ts": "weather-glass",
+    "render/temporal/NativeTaaRuntime.ts": "temporal-tsr",
+    "gpu/VirtualTextureAbi.ts": "surface-vt",
+    "render/ViewGeometryExecution.ts": "surface-vt"
+  })) {
+    const plan = affected(path);
+    assert.ok(plan.probes.some((item) => item.id === "pg-range-" + domain), path);
+    assert.ok(plan.required.includes("scene:hello-standard"));
+    assert.ok(plan.required.includes("scene:full-stack"));
+    assert.ok(plan.required.includes("case:pg-range-m1-m4-showcase/atrium-overview"));
+    assert.deepEqual(plan.review, []);
+  }
+  const mixed = affected("render/temporal/NativeTaaRuntime.ts", "render/gi/GiRenderer.ts");
+  assert.ok(mixed.required.includes("event:light-toggle") && mixed.required.includes("event:camera-whip"));
+  assert.equal(mixed.required.length, new Set(mixed.required).size);
+  assert.equal(affected("render/unknown/New.ts").review.length, 1);
+  assert.equal(affected("render/pipeline/RendererCore.ts").probes.length, map.productCases.length);
+  const unregistered = { ...map, productCases: [...map.productCases, "missing-scene"] };
+  assert.throws(() => productPlan(ROOT, unregistered));
+});
+
+test("versioned coverage rejects missing cases, capabilities, events, stale inputs and unversioned results", () => {
+  const plan = productPlan(ROOT, map);
+  const identity = { head: "synthetic", dirtyHash: "abc" };
+  const items = plan.required.map((id) => ({ id, evidenceId: "fixture/" + id, status: "PASS",
+    decision: { protocol: DECISION_PROTOCOL, status: "PASS", issues: [] } }));
+  const check = (rows, source = identity) => coverageDecision(plan, { protocol: plan.protocol, identity, items: rows }, source);
+  assert.equal(check(items).status, "PASS");
+  for (const id of ["scene:full-stack", "scene:barcelona", "case:pg-lighting-parity/floor", "capability:device-plan", "event:wpo"]) {
+    const missing = check(items.filter((item) => item.id !== id));
+    assert.equal(missing.status, "UNCOVERED", id);
+    assert.equal(missing.issues[0].id, id);
+  }
+  assert.equal(check(items, { ...identity, dirtyHash: "changed" }).status, "INVALID");
+  assert.equal(check([...items, items[0]]).status, "INVALID");
+  assert.equal(check([{ ...items[0], decision: undefined }, ...items.slice(1)]).status, "INVALID");
+  assert.equal(check([{ ...items[0], status: "FAIL" }, ...items.slice(1)]).status, "FAIL");
+  const command = spawnSync(process.execPath, [GATE, "product"], { cwd: ROOT, encoding: "utf8" });
+  assert.equal(command.status, 4, command.stderr);
+  assert.equal(JSON.parse(command.stdout).decision.status, "UNCOVERED");
+});
+
+test("Core8 requires actual production timings, not allocations or culled graph entries", () => {
+  const audit = { available: true, passes: [{ owner: "RefractiveCaustics" }, { owner: "SolidGlassRefraction" }] };
+  const ids = [384, 385, 386];
+  const frame = { outcome: "submitted", finalization: "complete", timings: ids.map((scopeId) => ({ scopeId, durationMs: 1, status: "available" })) };
+  const document = { catalogs: { scopes: ids.map((id) => ({ id, domain: "gpu", role: "production" })) }, frames: [frame, structuredClone(frame)] };
+  assert.deepEqual(core8PassEvidence(audit, document), { hasGlassInCore8: true, hasCausticsInCore8: true, measuredFrames: 2 });
+  assert.equal(core8PassEvidence(audit, null).hasGlassInCore8, false);
+  document.frames[1].timings[1].status = "unavailable";
+  assert.equal(core8PassEvidence(audit, document).hasCausticsInCore8, false);
+  audit.passes[1].culled = true;
+  assert.equal(core8PassEvidence(audit, document).hasGlassInCore8, false);
+});
 
 test("every tracked engine/src/render and engine/src/gpu file maps to a rule with existing cases", () => {
   const files = execSync("git ls-files engine/src/render engine/src/gpu", { cwd: ROOT, encoding: "utf8" }).split(/\r?\n/).filter(Boolean);

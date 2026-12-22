@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "calibration", "thresholds": "raw", "missing": "block" },
   "version": "parity-2",
   "note": "M0 calibration proving ground thresholds (docs/modules/M0-truth-and-roofline.md). Automated Cycles parity gates independently without blocking on optional human scorecards.",
   "parity": {

@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "surface", "thresholds": "raw", "missing": "block" },
   "version": "parity-2",
   "note": "M1 surface/geometry/VT proving ground thresholds (docs/modules/M1-surface-geometry-vt.md). Pure direct/IBL surface domain vs native Cycles.",
   "parity": {

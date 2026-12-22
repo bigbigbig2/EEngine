@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "direct", "probe": "sun-contact", "runner": "parity" },
   "id": "pg-range-direct-shadows",
   "layer": "L5",
   "kind": "compare",

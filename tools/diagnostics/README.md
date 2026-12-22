@@ -2,6 +2,12 @@
 
 本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md) 与 [Runbook](../../docs/design/eengine-universal-runbook.md)。产品裁决以[测量规约](../../docs/performance/README.md)为准；旧脚本原始退出码必须保留。
 
+**R0.02 覆盖裁决**：`npm run diag:plan -- --files engine/src/render/gi/GiRenderer.ts` 输出旧诊断选择和另外的 product 清单。旧 `diag:full` 仍只执行原四个 runner 用例，不签发产品结论；独立 parity 需要单独收据，不自动启动 Blender。未知归属必须先 review。
+
+`npm run diag:product` 只列当前完整需求与源码身份；无收据退出 4。`npm run diag:product -- --receipt <file>` 是 CPU 覆盖核验入口，只消费 `eengine-product-coverage-v1` 的 identity、items（每项有 id、evidenceId、原始 status 及 R0.01 的 decision）。每项 ID 来自 plan.required，包含姿态、能力、事件及综合实景；历史动态台账不是本次收据。CI 使用本命令的版本化 decision 及相应退出码，不使用旧 raw PASS。此处只验证集合和身份，不代替原始证据复核与 R8 发布签发。
+
+G-SR1 的旧绝对分数只保留诊断意义；两路压力区域缺测、能力/尾帧未测、配对身份缺失均不得用其他域补齐。设备名只展示，预算由调用方显式声明。快照与锐化单列，缺同帧聚合时不可据独立分位数推断总时。
+
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
 | **Cycles 观感对标** | 同场景、同相机、同显示变换下，引擎画面离 Cycles 有多远（感知分数 + 现象打分 + 目视） | `node tools/diagnostics/parity.mjs` |

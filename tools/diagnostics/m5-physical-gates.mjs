@@ -14,6 +14,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { dualVerdict } from "./verdict.mjs";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
@@ -248,6 +249,21 @@ async function captureLinearHdr(session, settle = 64) {
   return { width: hdr.width, height: hdr.height, rgb: pick(hdr, [0, 1, 2]) };
 }
 
+export function core8PassEvidence(audit, document) {
+  const passes = new Set((audit?.available ? audit.passes : [])?.filter((pass) => !pass.culled).map((pass) => pass.owner));
+  const scopes = document?.catalogs?.scopes ?? document?.catalog?.scopes ?? [];
+  const production = new Set(scopes.filter((scope) => scope.domain === "gpu" && scope.role === "production").map((scope) => scope.id));
+  const frames = (document?.frames ?? []).filter((frame) => frame.outcome === "submitted" && frame.finalization === "complete");
+  const observed = frames.map((frame) => new Set((frame.timings ?? []).filter((timing) =>
+    production.has(timing.scopeId) && timing.status === "available" && Number.isFinite(timing.durationMs) && timing.durationMs > 0
+  ).map((timing) => timing.scopeId)));
+  return {
+    hasCausticsInCore8: passes.has("RefractiveCaustics") && observed.length > 0 && observed.every((ids) => ids.has(384) && ids.has(385)),
+    hasGlassInCore8: passes.has("SolidGlassRefraction") && observed.length > 0 && observed.every((ids) => ids.has(386)),
+    measuredFrames: frames.length
+  };
+}
+
 async function main() {
   const ts = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
   const outPath = resolve(REPO_ROOT, ".local/validation", `m5-physical-gates-${ts}.json`);
@@ -264,25 +280,29 @@ async function main() {
   try {
     const session = await openSession({ viewport: [1920, 1080] });
     try {
-      // -----------------------------------------------------------------------      // Gate G1 & G2: Glass-in-Fog Single-Segment Integral (<= 1.0%) & T0 Analytic Fog Slab (<= 1.5%)
+      // -----------------------------------------------------------------------
+      // Gate G1 & G2: Glass-in-Fog Single-Segment Integral (<= 1.0%) & T0 Analytic Fog Slab (<= 1.5%)
       // -----------------------------------------------------------------------
       await session.page.goto(
         `${session.origin}/modules/range-weather-glass/index.html?ecp=1&paused=1&exposure=fixed&fixedExposure=1.0&gi=0&ao=0&ssr=0&view=glass-thin-nested-interior&preset=interior-optical`,
         { waitUntil: "domcontentloaded" }
-      );      await adapter.ready(session);
+      );
+      await adapter.ready(session);
       await session.page.evaluate(async () => {
         globalThis.weatherGlassLab.setSun(48, 18, 3.4);
         const r = globalThis.__EENGINE_ECP__?.renderer;
         if (typeof r?.waitForPendingPipelines === "function") await r.waitForPendingPipelines();
         r?.invalidateTemporalHistory?.();
-      });      const dryCap = await captureLinearHdr(session, 96);
+      });
+      const dryCap = await captureLinearHdr(session, 96);
 
       await session.page.evaluate(async () => {
         globalThis.weatherGlassLab.setLightPreset("interior-fog");
         const r = globalThis.__EENGINE_ECP__?.renderer;
         if (typeof r?.waitForPendingPipelines === "function") await r.waitForPendingPipelines();
         r?.invalidateTemporalHistory?.();
-      });      const fogCap = await captureLinearHdr(session, 96);
+      });
+      const fogCap = await captureLinearHdr(session, 96);
 
       // In `glass-thin-nested-interior` (1920x1080, cam=[36, 1.52, 3.95], target=[36, 1.28, -1.65]):
       // - Thin window pane (`x = 34.45`, `z = -0.75`) projects to left ROI `x_px in [430..640], y_px in [380..620]`,
@@ -342,7 +362,8 @@ async function main() {
         pass: directVsT0RelErr <= 0.015
       };
 
-      // -----------------------------------------------------------------------      // Gate G4: `512^2 WorldWeatherClipmap` 0.000 Eave Penetration & Deferred Water-Film Clearcoat
+      // -----------------------------------------------------------------------
+      // Gate G4: `512^2 WorldWeatherClipmap` 0.000 Eave Penetration & Deferred Water-Film Clearcoat
       // -----------------------------------------------------------------------
       await session.page.goto(
         `${session.origin}/modules/range-weather-glass/index.html?ecp=1&paused=1&exposure=fixed&fixedExposure=1.0&gi=0&ao=1&ssr=1&fog=0&clouds=0&view=weather-eave-puddle`,
@@ -413,7 +434,8 @@ async function main() {
         pass: shelteredRelDelta <= 0.015 && shelteredPixelAbsRelDelta <= 0.015 && openPixelAbsRelDelta >= 0.08
       };
 
-      // -----------------------------------------------------------------------      // Gate G5: Lightning 3-Frame Pulse (`ghostDeltaF3 / F15 == 0`) & Auto-Exposure Anti-Blackout
+      // -----------------------------------------------------------------------
+      // Gate G5: Lightning 3-Frame Pulse (`ghostDeltaF3 / F15 == 0`) & Auto-Exposure Anti-Blackout
       // -----------------------------------------------------------------------
       await session.page.goto(
         `${session.origin}/modules/range-weather-glass/index.html?ecp=1&paused=1&exposure=auto&gi=1&ao=1&ssr=1&view=weather-eave-puddle&preset=rain-eave`,
@@ -459,7 +481,8 @@ async function main() {
         pass: f0Luma > preLuma * 1.15 && ghostDeltaF3 <= 0.01 && ghostDeltaF15 <= 0.01 && exposureRetention >= 0.92
       };
 
-      // -----------------------------------------------------------------------      // Gate G3: GI-OFF (`gi=0`) Sealed Dark Indoor Vault Zero Fog Leak
+      // -----------------------------------------------------------------------
+      // Gate G3: GI-OFF (`gi=0`) Sealed Dark Indoor Vault Zero Fog Leak
       // -----------------------------------------------------------------------
       await session.page.goto(
         `${session.origin}/modules/range-weather-glass/index.html?ecp=1&paused=1&exposure=fixed&fixedExposure=1.0&gi=0&ao=1&ssr=0&view=fog-crepuscular-indoor&preset=froxel-shafts`,
@@ -491,7 +514,8 @@ async function main() {
         pass: vaultLeakLuma <= 0.0025 && outdoorShaftFogLuma >= 0.03
       };
 
-      // -----------------------------------------------------------------------      // Gate G6: WebGPU Core `maxStorageBuffersPerShaderStage = 8` (`core8=1`) Mode
+      // -----------------------------------------------------------------------
+      // Gate G6: WebGPU Core `maxStorageBuffersPerShaderStage = 8` (`core8=1`) Mode
       // -----------------------------------------------------------------------
       session.consoleErrors.length = 0;
       await session.page.goto(
@@ -504,34 +528,33 @@ async function main() {
         if (typeof r?.waitForPendingPipelines === "function") await r.waitForPendingPipelines();
       });
       await adapter.step(session, 32, 0);
+      const document = await session.page.evaluate(async () => {
+        const bridge = globalThis.__EENGINE_ECP__;
+        const pending = bridge.invoke("perf", "capture", { frames: 2, warmup: 1, includeDocument: true, timeoutMs: 10000 });
+        for (let frame = 0; frame < 8; frame++) {
+          await globalThis.weatherGlassLab.frames(1, 0);
+          await bridge.renderer.device.queue.onSubmittedWorkDone();
+        }
+        return (await pending).document;
+      });
       const fgAudit = await session.ecp("arch", "audit_framegraph", {}).catch(() => null);
       const core8Info = await session.page.evaluate(async () => {
         const bridge = globalThis.__EENGINE_ECP__;
         const r = bridge?.renderer;
         const rep = globalThis.weatherGlassLab.report();
         const maxStorage = r?.device?.limits?.maxStorageBuffersPerShaderStage ?? 0;
-        const audit = r?.inspectAuditProducts?.() ?? null;
-        return {
-          maxStorage,
-          gpuErrors: rep.gpuErrors,
-          cardIAllocations: audit?.cardIAllocations ?? null
-        };
+        return { maxStorage, gpuErrors: rep.gpuErrors };
       });
-      const livePasses = (fgAudit?.livePasses ?? []).filter((p) => !p.culled).map((p) => `${p.owner ?? ""}:${p.name ?? ""}`);
-      const hasCausticsInCore8 =
-        livePasses.some((s) => s.includes("Caustics")) ||
-        (core8Info.cardIAllocations?.refractiveCausticsBytes ?? 0) > 0;
-      const hasGlassInCore8 =
-        livePasses.some((s) => s.includes("SolidGlass")) ||
-        (core8Info.cardIAllocations?.solidGlassBytes ?? 0) > 0;
+      const { hasCausticsInCore8, hasGlassInCore8, measuredFrames } = core8PassEvidence(fgAudit, document);
       g6 = {
+        measuredFrames,
         maxStorageLimit: core8Info.maxStorage,
         gpuErrors: core8Info.gpuErrors,
         consoleErrors: [...session.consoleErrors],
         hasCausticsInCore8,
         hasGlassInCore8,
         pass:
-          core8Info.maxStorage === 8 &&
+          measuredFrames >= 2 && core8Info.maxStorage === 8 &&
           core8Info.gpuErrors.length === 0 &&
           session.consoleErrors.length === 0 &&
           hasCausticsInCore8 &&
@@ -544,15 +567,11 @@ async function main() {
     lock.release();
   }
 
-  const allPass =
-    selfCheck.pass &&
-    g1.pass &&
-    g2.pass &&
-    g3.pass &&
-    g4.pass &&
-    g5.pass &&
-    g6.pass &&
-    sourceAudit.pass;
+  const checks = { selfCheck, g1, g2, g3, g4, g5, g6, sourceAudit };
+  const { raw, decision } = dualVerdict(Object.entries(checks).map(([id, result]) => ({
+    id,
+    status: id === "g6" && result.measuredFrames < 2 ? "UNCOVERED" : result.pass ? "PASS" : "FAIL"
+  })));
 
   const summary = {
     protocol: "eengine-m5-physical-gates-v1",
@@ -564,14 +583,15 @@ async function main() {
     g5LightningZeroGhostAndExposure: g5,
     g6Core8StorageCompatibility: g6,
     g7SourceInvariants: sourceAudit,
-    pass: allPass
+    raw, decision,
+    pass: raw.status === "PASS"
   };
   writeFileSync(outPath, JSON.stringify(summary, null, 2));
   console.log(JSON.stringify({ outPath, ...summary }, null, 2));
-  if (!allPass) process.exitCode = 1;
+  process.exitCode = raw.exitCode;
 }
 
-main().catch((err) => {
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) main().catch((err) => {
   console.error(err?.stack ?? err);
   process.exitCode = 1;
 });

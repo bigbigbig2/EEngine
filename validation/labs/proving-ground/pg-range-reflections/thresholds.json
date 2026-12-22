@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "reflections", "thresholds": "raw", "missing": "block" },
   "version": "parity-3",
   "note": "M4 hybrid reflections & full-roughness continuity proving ground thresholds (docs/modules/M4-reflections-and-roughness.md). Full multi-bounce GI + Hybrid Reflections + VBAO domain vs native 16-bounce Cycles, with static and 60 FPS preTaa dynamic local-detail & edge-band hard gates.",
   "parity": {

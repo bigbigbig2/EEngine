@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "surface", "probe": "openpbr", "runner": "parity" },
   "id": "pg-range-surface-vt",
   "layer": "L5",
   "kind": "compare",

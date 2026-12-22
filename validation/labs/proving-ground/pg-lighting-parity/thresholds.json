@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "lighting", "thresholds": "raw", "missing": "block" },
   "version": "parity-2",
   "status": "approved",
   "note": "Cycles look-parity automated hard gate (2026-12-15 M0: pure native Cycles Judge multi-seed truth, mean & median FLIP <= 0.05, JOD >= 9.5, FLIP < 0.1 >= 90%; manual scorecard optional, non-blocking). Lowering thresholds is not allowed (AGENTS.md global goal).",

@@ -2,7 +2,7 @@
 // Render diagnostics gate: three tiers over the proving-ground cases plus CPU checks (refactoring plan V2 §2.6, A1).
 //   node tools/diagnostics/gate.mjs smoke                                 # fixed gate set, budget 300 s at 1080p
 //   node tools/diagnostics/gate.mjs layer [--base <rev>] [--files a,b]    # cases + CPU checks selected by changed files
-//   node tools/diagnostics/gate.mjs full [--knobs]                        # every case and pose (+ knob sweep)
+//   node tools/diagnostics/gate.mjs full [--knobs]                        # legacy runner cases (+ knob sweep)
 //   node tools/diagnostics/gate.mjs plan  [--base <rev>] [--files a,b]    # print the selection, run nothing
 // Changed files default to `git diff --name-only HEAD` plus untracked files; an empty working-tree delta without
 // --base / --files is an error (after a commit, name the baseline or the files). Every repository path takes
@@ -13,11 +13,12 @@
 // sub-run's state is listed in the `gate-done` record.
 import { execSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { coverageDecision, productPlan } from "./lib/product-coverage.mjs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DECISION_PROTOCOL, STATES, dualVerdict, exitCodeFor, statusForExitCode } from "./verdict.mjs";
-import { expectedResultIds, selectPoses, summarize } from "./lib/evidence-set.mjs";
+import { expectedResultIds, selectPoses, sourceIdentity, summarize } from "./lib/evidence-set.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const MAP = JSON.parse(readFileSync(resolve(REPO_ROOT, "tools/diagnostics/source-map.json"), "utf8"));
@@ -100,10 +101,11 @@ function parseArgs(argv) {
   for (let i = 1; i < argv.length; i++) {
     if (argv[i] === "--base") o.base = argv[++i];
     else if (argv[i] === "--files") o.files = argv[++i].split(",").filter(Boolean);
+    else if (argv[i] === "--receipt") o.receipt = argv[++i];
     else if (argv[i] === "--knobs") o.knobs = true;
     else throw new Error(`unknown option ${argv[i]}`);
   }
-  if (!["smoke", "layer", "full", "plan"].includes(o.tier)) throw new Error("usage: gate.mjs smoke|layer|full|plan [--base rev] [--files a,b] [--knobs]");
+  if (!["smoke", "layer", "full", "plan", "product"].includes(o.tier)) throw new Error("usage: gate.mjs smoke|layer|full|plan|product [--receipt file] [--base rev] [--files a,b] [--knobs]");
   return o;
 }
 
@@ -178,6 +180,15 @@ export function caseResult(argv, code, report, plan) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.tier === "product") {
+    if (args.base || args.files || args.knobs) throw new Error("product requires the full declared coverage");
+    const plan = productPlan(REPO_ROOT, MAP);
+    const identity = sourceIdentity(REPO_ROOT);
+    const receipt = args.receipt ? JSON.parse(readFileSync(args.receipt, "utf8")) : { protocol: plan.protocol, identity, items: [] };
+    const decision = coverageDecision(plan, receipt, identity);
+    console.log(JSON.stringify({ stage: "product-coverage", plan, identity, decision }));
+    return exitCodeFor(decision.status);
+  }
   const runner = resolve(REPO_ROOT, "tools/diagnostics/run.mjs");
   const caseRun = (argv) => {
     const plan = requestedCases(argv.slice(1));
@@ -204,17 +215,20 @@ function main() {
     return finish(subruns);
   }
   const { files, source } = changedFiles(args);
-  const { cases, checks, uncovered, byFile } = selectCases(files);
-  console.log(JSON.stringify({ stage: "gate-plan", changed: files.length, source, cases, checks: checks.map(({ files: f, ...c }) => ({ ...c, files: f.length })), uncovered, coverage: uncovered.length ? "gaps" : "complete", byFile }));
+  const selection = selectCases(files);
+  const { cases, checks, uncovered, byFile } = selection;
+  const product = productPlan(REPO_ROOT, MAP, selection);
+  console.log(JSON.stringify({ stage: "gate-plan", changed: files.length, source, cases, checks: checks.map(({ files: f, ...c }) => ({ ...c, files: f.length })), uncovered, coverage: product.review.length ? "gaps" : "complete", byFile, product }));
   if (args.tier === "plan") return;
-  if (uncovered.length) console.warn(`uncovered files (no case and no check): ${uncovered.join(", ")}`);
+  if (product.review.length) return finish([{ kind: "uncovered", files: product.review, status: "UNCOVERED" }]);
   const subruns = [];
   // One runner process per distinct pose subset keeps a single browser per process; cases with "all poses" share one.
-  const all = cases.filter((c) => c.poses === null).map((c) => c.id);
+  const runnable = cases.filter((item) => !product.probes.some((probe) => probe.id === item.id && probe.runner === "parity"));
+  const all = runnable.filter((c) => c.poses === null).map((c) => c.id);
   if (all.length) subruns.push(caseRun([runner, ...all]));
-  for (const c of cases.filter((x) => x.poses !== null)) subruns.push(caseRun([runner, c.id, "--poses", c.poses.join(",")]));
+  for (const c of runnable.filter((x) => x.poses !== null)) subruns.push(caseRun([runner, c.id, "--poses", c.poses.join(",")]));
   for (const ch of checks) subruns.push(runCheck(ch));
-  if (uncovered.length) subruns.push({ kind: "uncovered", files: uncovered, status: "UNCOVERED" });
+  if (runnable.length !== cases.length) subruns.push({ kind: "parity", status: "UNCOVERED", reason: "requires independent parity evidence" });
   return finish(subruns);
 }
 

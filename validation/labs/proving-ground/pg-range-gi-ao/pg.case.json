@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "gi", "probe": "cornell-slit", "runner": "parity" },
   "id": "pg-range-gi-ao",
   "layer": "L5",
   "kind": "compare",

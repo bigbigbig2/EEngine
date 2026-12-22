@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "lighting", "probe": "hall", "runner": "parity" },
   "id": "pg-lighting-parity",
   "layer": "L5",
   "kind": "compare",

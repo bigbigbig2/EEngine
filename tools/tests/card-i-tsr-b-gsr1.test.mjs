@@ -21,9 +21,7 @@ test("V5 M6 G-SR1 gate enforces calibrated stress-range floors (9.40 / 9.10), de
   assert.equal(G_SR1_THRESHOLDS.minZone2Sharpness067x, 0.85);
   assert.equal(G_SR1_THRESHOLDS.maxZone2ExcessLog2Rms, 0.02);
   assert.equal(G_SR1_THRESHOLDS.maxZone4R5GhostFlicker, 0.015);
-  assert.equal(G_SR1_THRESHOLDS.maxTsr067Ms2060S, 0.7);
-  assert.equal(G_SR1_THRESHOLDS.maxTaa1xMs2060S, 0.86);
-  assert.equal(G_SR1_THRESHOLDS.maxR5Ms2060S, 0.25);
+  assert.ok(!Object.keys(G_SR1_THRESHOLDS).some((key) => /2060|1650/.test(key)));
 
   const cleanZones1x = {
     zone1Disocclusion: { flipP95: 0.11 },
@@ -51,6 +49,9 @@ test("V5 M6 G-SR1 gate enforces calibrated stress-range floors (9.40 / 9.10), de
     gpuMs067x: 13.43
   });
   assert.equal(pass.status, "PASS");
+  assert.equal(pass.decision.status, "FAIL");
+  assert.equal(pass.required.sharpness067x, "FAIL");
+  assert.equal(pass.required.motion067x, "UNCOVERED");
   assert.equal(pass.checks.absoluteFloor1x, "PASS");
   assert.equal(pass.checks.absoluteFloor067x, "PASS");
   assert.equal(pass.checks.nonInferiorityVideoJod, "PASS");
@@ -144,6 +145,37 @@ test("V5 M6 G-SR1 gate enforces calibrated stress-range floors (9.40 / 9.10), de
   assert.equal(failMissingRoof.checks.rooflineTaa1xMs, "FAIL");
   assert.equal(failMissingRoof.checks.rooflineTsr067Ms, "FAIL");
   assert.equal(failMissingRoof.checks.rooflineR5Ms, "FAIL");
+});
+
+test("G-SR1: pressure zones never become optional and labels cannot waive evidence", () => {
+  const video = {
+    caseId: "pg-range-temporal-tsr", domain: "post-translucency", fps: 60, videoJod: { videoJod: 9.8 },
+    zones: {
+      zone1Disocclusion: { flipP95: 0.05, pixels: 300 },
+      zone2SteadyMotion: { sharpnessRetention: 0.99, excessLog2Rms: 0, movingPairs: 80, flickerP99: 0.01 },
+      zone3OpticalParallax: { flipMean: 0.02, pixels: 50 },
+      zone4R5Translucency: { pixels: 60, ghostFlicker: 0, fallbackAlphaOneFrames: 0 }
+    }
+  };
+  const evaluate = (overrides) => evaluateGsr1Gate({ video1x: video, video067x: video, gpuMs1x: 10, gpuMs067x: 6, ...overrides });
+  for (const arm of ["video1x", "video067x"]) {
+    const failed = structuredClone(video);
+    failed.zones.zone1Disocclusion.flipP95 = 0.8;
+    assert.equal(evaluate({ [arm]: failed, strictStressZones: false }).decision.status, "FAIL");
+    const optical = structuredClone(video);
+    optical.zones.zone3OpticalParallax.flipMean = 0.9;
+    assert.equal(evaluate({ [arm]: optical }).status, "FAIL");
+    delete optical.zones.zone3OpticalParallax;
+    assert.equal(evaluate({ [arm]: optical }).status, "UNCOVERED");
+    const empty = structuredClone(video);
+    empty.zones.zone2SteadyMotion.movingPairs = 0;
+    assert.ok(evaluate({ [arm]: empty }).decision.issues.some((issue) => issue.key.startsWith("motion")));
+  }
+  const emptyRoof = { poses: [{ roofline: { scopes: [] } }] };
+  const checks = (device) => evaluate({ roofline1x: emptyRoof, roofline067x: emptyRoof, device }).checks;
+  assert.deepEqual(checks("unknown"), checks("RTX 2060 SUPER"));
+  assert.equal(checks("unknown").rooflineR5Ms, "FAIL");
+  assert.equal(evaluate({ gpuMs067x: 7.0001 }).checks.gpuTimeSaving30Pct, "FAIL");
 });
 
 test("Card I/TSR-b: R9/R4 virtual motion, R5 Separate Translucency Lanczos2+temporal, and balanced LOD contracts", () => {

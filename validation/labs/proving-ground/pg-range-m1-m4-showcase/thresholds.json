@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "integrated", "thresholds": "raw", "missing": "block" },
   "version": "parity-3",
   "note": "M1-M4 integrated complex dynamic proving ground hard thresholds (static 4-seed Cycles + 60 FPS preTaa dynamic Cycles + local_metrics.py edge/ROI gates).",
   "parity": {

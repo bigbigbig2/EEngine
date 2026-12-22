@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "integrated", "probe": "atrium-overview", "runner": "parity" },
   "id": "pg-range-m1-m4-showcase",
   "layer": "L5",
   "kind": "compare",

@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "temporal", "probe": "z2-motion-disocc", "runner": "parity" },
   "id": "pg-range-temporal-tsr",
   "layer": "L5",
   "kind": "compare",

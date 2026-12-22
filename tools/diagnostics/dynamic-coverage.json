@@ -1,6 +1,20 @@
 {
-  "protocol": "eengine-dynamic-coverage-v1",
-  "note": "Refactoring plan V2 §2 'A 的三段提交与资格矩阵' (A3, user decision 2026-12-12). One row per dynamic event. truth: none < self-settle (frozen self-convergence) < T2 < T1-sequence < T0. status: PASS only when the row's required truth is met with evidence; otherwise UNCOVERED with the owning module. Listing only: no row triggers a run. tools/tests/diagnostics-reference-cost.test.mjs checks references, owners and event coverage.",
+  "protocol": "eengine-dynamic-coverage-v2",
+  "note": "Historical rows are references, never current receipts. domainEvents and requiredEvents define required coverage before measurement.",
+  "requiredCapabilities": ["device-plan", "resource-envelope"],
+  "requiredScenes": ["classroom", "barcelona", "lone-monk", "sponza", "bistro-day", "bistro-night", "bistro-rain", "bistro-rain-night", "pine-forest", "weather-glass", "holdout"],
+  "domainEvents": {
+    "calibration": ["camera-static-pan-velocity"],
+    "surface": ["wpo", "streaming"],
+    "direct": ["moving-light", "moving-point-light-pages", "dynamic-large-and-thin"],
+    "gi": ["disocclusion", "light-toggle", "rigid-body-move"],
+    "reflections": ["mirrored-object-move", "disocclusion"],
+    "media": ["sun-weather-step", "light-toggle"],
+    "temporal": ["camera-whip", "resolution-switch", "thin-object-motion"],
+    "integrated": ["combined-shutter-box-light-whip"],
+    "lighting": ["light-toggle"],
+    "furnace": []
+  },
   "truthLevels": [
     "none",
     "self-settle",

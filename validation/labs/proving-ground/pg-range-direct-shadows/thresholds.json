@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "direct", "thresholds": "raw", "missing": "block" },
   "version": "parity-3",
   "note": "M2 direct lighting & shadows proving ground thresholds (docs/modules/M2-direct-lighting-shadows.md). Pure direct+IBL domain vs native Cycles, with static and 60 FPS dynamic local-detail & shadow-edge hard gates.",
   "parity": {

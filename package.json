@@ -19,7 +19,8 @@
     "diag:smoke": "node tools/diagnostics/gate.mjs smoke",
     "diag:layer": "node tools/diagnostics/gate.mjs layer",
     "diag:full": "node tools/diagnostics/gate.mjs full",
-    "diag:plan": "node tools/diagnostics/gate.mjs plan"
+    "diag:plan": "node tools/diagnostics/gate.mjs plan",
+    "diag:product": "node tools/diagnostics/gate.mjs product"
   },
   "dependencies": {
     "yaml": "^2.8.1"

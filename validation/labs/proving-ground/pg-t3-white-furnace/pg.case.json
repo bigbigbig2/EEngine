@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "furnace", "probe": "front", "runner": "run" },
   "id": "pg-t3-white-furnace",
   "layer": "L0",
   "kind": "t3",

@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "temporal", "thresholds": "raw", "missing": "block" },
   "version": "parity-3",
   "note": "M6 unified temporal reconstruction (1:1 TAA / Native TSR v2), optical parallax & R5 translucency thresholds (docs/modules/M6-temporal-tsr-translucency.md §4.2).",
   "parity": {

@@ -1,4 +1,5 @@
 {
+  "policy": { "protocol": "eengine-check-policy-v1", "domain": "furnace", "thresholds": "raw", "missing": "block" },
   "version": 1,
   "status": "draft",
   "note": "Gate value 0.02 carried over from tools/audit/white-furnace-audit.mjs (|L_out - 1| < 2 %). Freezing or changing requires user approval (AGENTS.md rule 4).",

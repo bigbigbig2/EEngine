@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "calibration", "probe": "calibration", "runner": "parity" },
   "id": "pg-m0-calibration",
   "layer": "L5",
   "kind": "compare",

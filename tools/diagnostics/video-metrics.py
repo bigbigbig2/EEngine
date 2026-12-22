@@ -442,6 +442,7 @@ def score_directory(root, compare_1x_dir=None):
             "flipP95": round(float(np.percentile(disocc_all, 95)), 4) if disocc_all is not None else None,
         },
         "zone2SteadyMotion": {
+            "movingPairs": ms_eng.get("movingPairs"),
             "sharpnessFormula": "linear-sqrt-laplacian",
             "sharpnessRetention": round(float(np.median(steady_sharps)), 4) if steady_sharps else round(float(np.median(sharps)), 4),
             "excessLog2Rms": ms_all.get("excessLog2Rms"),

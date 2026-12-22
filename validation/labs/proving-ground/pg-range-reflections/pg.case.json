@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "reflections", "probe": "offscreen-hitlight", "runner": "parity" },
   "id": "pg-range-reflections",
   "layer": "L5",
   "kind": "compare",

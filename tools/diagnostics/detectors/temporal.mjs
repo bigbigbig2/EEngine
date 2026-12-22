@@ -535,6 +535,7 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
     metrics: {
       frames: T,
       evaluatedPairs: totalPairs,
+      movingPairs: movingAbsLumDeltas.length,
       shimmerLog2Rms: round(totalPairs ? Math.sqrt(totalSq / totalPairs) : 0, 4),
       shimmerP99Log2: round(percentile(allAbsDeltas, 99), 4),
       flickerP99: round(percentile(allAbsLumDeltas, 99), 4),

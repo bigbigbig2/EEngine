@@ -1,4 +1,5 @@
 {
+  "coverage": { "domain": "media", "probe": "glass-caustics-optical", "runner": "parity" },
   "id": "pg-range-weather-glass",
   "layer": "L5",
   "kind": "compare",
