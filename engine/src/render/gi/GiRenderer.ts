@@ -862,6 +862,17 @@ export class GiRenderer {
           }
         }
 
+        const inlineWorld = generation.query.shadowInlineReady &&
+          !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
+          !captureAmortizationOff("revert.p1-refl-hit-light") &&
+          this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
+          this.oracleEncodeHook === null;
+        const pendingWorld = worldSdf?.hasPendingWork(generation) === true;
+        const needWorldSdf = resources.needWorldSdf === true || !inlineWorld || pendingWorld;
+        const worldSdfComposeOptions = {
+          localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
+          coarseAndFarOnly: inlineWorld
+        };
         if (surfaceCache !== null && worldSdf !== null && materials !== null) {
           generation.query.ensureTopLevelBuilt(command);
           const weatherKeyNow = resources.surfaceWeather?.stateKey ?? 0;
@@ -879,22 +890,6 @@ export class GiRenderer {
             this.dynamicClassifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
-          const needWorldSdf =
-            resources.needWorldSdf === true ||
-            !generation.query.shadowInlineReady ||
-            captureAmortizationOff("revert.m3-gi-cwbvh8") ||
-            captureAmortizationOff("revert.p1-refl-hit-light") ||
-            this.graphics.device.limits.maxStorageBuffersPerShaderStage < 15 ||
-            this.oracleEncodeHook !== null;
-          const worldSdfComposeOptions = {
-            localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
-            coarseAndFarOnly:
-              generation.query.shadowInlineReady &&
-              !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
-              !captureAmortizationOff("revert.p1-refl-hit-light") &&
-              this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
-              this.oracleEncodeHook === null
-          };
           // Do not run surfaceCache.step() before ScreenProbes finishes async PSO compilation (unless an
           // oracle hook owns cache queries), or surfaceCache burns its entire 220-frame cold-start warmup
           // on an empty 0-cell hash table and enters 2048-cell/1-ray sharcSteady before frame 1 of GI!
@@ -951,7 +946,7 @@ export class GiRenderer {
             g3aStep.hasMacroOccluderMotion ||
             g3aStep.maskDirty ||
             g3aStep.recentMaskDirty ||
-            (!generation.query.shadowInlineReady && worldSdf.hasPendingWork(generation)) ||
+            pendingWorld ||
             this.oracleEncodeHook !== null;
           if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic, view?.forward)) {
             let feedback: GPUBuffer | undefined;
@@ -966,9 +961,6 @@ export class GiRenderer {
                 }
               }
             }
-            // Wave 3: coalesce World SDF compose + Surface Cache step into 1 Compute Pass Scope (`GI/World`)
-            // ONLY when an active consumer actually reads World SDF (Fog, <15 SB fallback, revert.m3-gi-cwbvh8, or oracle);
-            // under Merged-CWBVH-8 with no SDF consumer, skip worldSdf.compose completely (0 Pass / 0.00 ms!).
             let worldPass: GPUComputePassEncoder | undefined;
             if (needWorldSdf) {
               worldPass = command.beginComputePass({ label: "GI/World" }, 326);
@@ -1012,13 +1004,7 @@ export class GiRenderer {
             this.dynamicClassifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
-          const needWorldSdfElse =
-            resources.needWorldSdf === true ||
-            !generation.query.shadowInlineReady ||
-            captureAmortizationOff("revert.m3-gi-cwbvh8") ||
-            this.graphics.device.limits.maxStorageBuffersPerShaderStage < 15 ||
-            this.oracleEncodeHook !== null;
-          if (needWorldSdfElse) {
+          if (needWorldSdf) {
             worldSdf?.compose(
               command,
               generation,
@@ -1027,14 +1013,7 @@ export class GiRenderer {
               view?.forward,
               undefined,
               hasDynamicInstances,
-              {
-                localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
-                coarseAndFarOnly:
-                  generation.query.shadowInlineReady &&
-                  !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
-                  this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
-                  this.oracleEncodeHook === null
-              }
+              worldSdfComposeOptions
             );
           }
         }

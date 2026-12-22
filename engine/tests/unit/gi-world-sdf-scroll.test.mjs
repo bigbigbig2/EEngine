@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  GiWorldSdf,
   giWorldSdfCompactRequests,
   giWorldSdfCompactTableResets,
   giWorldSdfPageCoord,
@@ -286,4 +287,21 @@ test("C5 counterexample 3: compose & trace WGSL stream 4x256 (1,024) candidates,
   assert.match(GI_WORLD_TRACE_WGSL, /GI_WORLD_TRACE_PAGE_PARTIAL_BIT/);
   assert.match(GI_WORLD_TRACE_WGSL, /GI_WORLD_TRACE_PAGE_PROXY_BIT/);
   assert.match(GI_WORLD_TRACE_WGSL, /if exitedBrick && partialBrick/);
+});
+
+test("GI cold publication cannot skip an empty queue before the first directory or after reset", () => {
+  const owner = Object.create(GiWorldSdf.prototype);
+  const generation = { serial: 2 };
+  Object.assign(owner, { stopped: false, currentInstanceOverflow: false, diagnosticResetPending: false,
+    pipeline: {}, directory: null, directoryGeneration: -1, directoryPending: null, pendingTableResets: [],
+    previousOrigin: [null, null, null], backlog: [], tilesComposed: 0, coarseAndFarOnlyMode: true });
+  assert.equal(owner.pendingBacklog, 0);
+  assert.equal(owner.hasPendingWork(generation), true);
+  Object.assign(owner, { directory: {}, directoryGeneration: 2, previousOrigin: [null, [0, 0, 0], [0, 0, 0]], tilesComposed: 1 });
+  assert.equal(owner.ready, true);
+  assert.equal(owner.hasPendingWork(generation), false);
+  assert.equal(owner.hasPendingWork({ serial: 3 }), true);
+  owner.diagnosticResetPending = true;
+  assert.equal(owner.ready, false);
+  assert.equal(owner.hasPendingWork(generation), true);
 });
