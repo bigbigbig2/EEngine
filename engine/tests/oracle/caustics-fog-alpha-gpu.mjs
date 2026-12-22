@@ -611,6 +611,7 @@ async function runPartBFog(texCenterHole, texAllSolid, kernels, images) {
 
       const scene = new Scene();
       const isLocal = kind === "local";
+      const useShv = kind === "sky-shv";
       if (isLocal) {
         scene.physical_environment.setSource("none");
         scene.physical_environment.setSolarEnabled(false);
@@ -633,7 +634,7 @@ async function runPartBFog(texCenterHole, texAllSolid, kernels, images) {
         heightFalloff: 0.0,
         baseHeight: 0.0,
         noiseStrength: 0.0,
-        shadows: false, // keep withSharedShadowVolume=false so volumetric_fog.ts tests BOTH local & v_sky via Core8!
+        shadows: useShv, // tests BOTH !withSharedShadowVolume AND withSharedShadowVolume=true (GI OFF) v_sky alpha semantics!
         solarLighting: false,
         localLighting: isLocal,
         skyContribution: isLocal ? 0.0 : 1.0,
@@ -784,6 +785,8 @@ async function runPartBFog(texCenterHole, texAllSolid, kernels, images) {
   const localUnresolved = await runFogCase("local", "unresolved-8layer");
   const skySolid = await runFogCase("sky", "solid");
   const skyHole = await runFogCase("sky", "hole");
+  const skyShvSolid = await runFogCase("sky-shv", "solid");
+  const skyShvHole = await runFogCase("sky-shv", "hole");
 
   // Local light volumetric fog: solid alpha blocker MUST stay dark (not silently visible!); hole MUST illuminate fog cleanly!
   assert.ok(
@@ -814,8 +817,504 @@ async function runPartBFog(texCenterHole, texAllSolid, kernels, images) {
     skyHole.centerRoi.minLuma > skyHole.centerRoi.meanLuma * 0.45,
     `Fog sky alpha queue overflowed (dark dropped froxel columns in centerRoi!): hole=${JSON.stringify(skyHole.centerRoi)}`
   );
+  assert.equal(
+    skyHole.telemetry.lastRemainingOverflowBricks,
+    0,
+    `Fog skyHole must drain 100% of overflow bricks: ${JSON.stringify(skyHole.telemetry)}`
+  );
 
-  return { localSolid, localHole, localUnresolved, skySolid, skyHole };
+  // GI OFF + SharedShadowVolume enabled (shadows: true): v_sky MUST use exact Core8 + Native coverage (never OMM 0.75 leak or missing-OMM black-fill!)
+  assert.ok(
+    skyShvSolid.centerRoi.meanLuma < 0.03,
+    `Fog sky (withSharedShadowVolume=true) solid ceiling leaked sky light: ${JSON.stringify(skyShvSolid.centerRoi)}`
+  );
+  assert.ok(
+    skyShvHole.centerRoi.meanLuma > Math.max(skyShvSolid.centerRoi.meanLuma * 4.0, 0.06),
+    `Fog sky (withSharedShadowVolume=true) alpha skylight hole failed: hole=${JSON.stringify(skyShvHole.centerRoi)}, solid=${JSON.stringify(skyShvSolid.centerRoi)}`
+  );
+  assert.ok(
+    skyShvHole.centerRoi.minLuma > skyShvHole.centerRoi.meanLuma * 0.45,
+    `Fog sky (withSharedShadowVolume=true) overflowed columns: ${JSON.stringify(skyShvHole.centerRoi)}`
+  );
+
+  return { localSolid, localHole, localUnresolved, skySolid, skyHole, skyShvSolid, skyShvHole };
+}
+
+/**
+ * Part C — Same-condition interleaved ABBA performance benchmark for:
+ *   1. Volumetric Fog at default `balanced` (160x90x64) + 4 local PointLights (GI OFF):
+ *      - `noMask` baseline vs `maskedZeroPending` (alpha mask in scene, 0 pending alpha rays)
+ *      - `maskedZeroPending` vs `maskedFullCanopy` (100% alpha canopy over full tunnel, on-demand overflow re-entry)
+ *   2. Refractive Caustics (GI OFF):
+ *      - `unblocked` baseline vs `maskedZeroPending` vs `upstreamHole2`
+ * Reports real hardware GPU timestamp ms, CPU encode ms, exact compute pass count, and clearBuffer bytes.
+ */
+async function runPartCPerformanceAbba(texCenterHole, kernels) {
+  const measureTwoViewsAbba = async (renderer, viewA, viewB, getTargetOwner, getEncoderFromArgs, warmupFrames = 6) => {
+    const device = renderer.device;
+    const hasTs = device.features.has("timestamp-query");
+    const qset = hasTs ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
+    const resolveBuf = hasTs
+      ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
+      : null;
+    const readBuf = hasTs
+      ? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+      : null;
+
+    let activeTrack = null;
+    const origCreateEnc = device.createCommandEncoder.bind(device);
+    device.createCommandEncoder = function patchedCreateCommandEncoder(desc) {
+      const enc = origCreateEnc(desc);
+      const origBeginCompute = enc.beginComputePass.bind(enc);
+      const origClear = enc.clearBuffer.bind(enc);
+      const origFinish = enc.finish.bind(enc);
+      enc.beginComputePass = (pdesc) => {
+        if (activeTrack && activeTrack.inTarget && !activeTrack.internalStamp) {
+          activeTrack.computePasses++;
+        }
+        return origBeginCompute(pdesc);
+      };
+      enc.clearBuffer = (buf, offset, size) => {
+        if (activeTrack && activeTrack.inTarget) {
+          activeTrack.clearBytes += size ?? (buf.size - (offset ?? 0));
+        }
+        return origClear(buf, offset, size);
+      };
+      enc.finish = (fdesc) => {
+        if (activeTrack && activeTrack.stamped && hasTs) {
+          enc.resolveQuerySet(qset, 0, 2, resolveBuf, 0);
+          enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 16);
+        }
+        return origFinish(fdesc);
+      };
+      return enc;
+    };
+
+    const vsA = [...renderer.viewStates.values()].find((v) => v.view === viewA) ?? renderer.viewStates.get(viewA);
+    const vsB = [...renderer.viewStates.values()].find((v) => v.view === viewB) ?? renderer.viewStates.get(viewB);
+    const ownerA = getTargetOwner(vsA);
+    const ownerB = getTargetOwner(vsB);
+    const origA = ownerA.encode.bind(ownerA);
+    const origB = ownerB.encode.bind(ownerB);
+    const wrapEncode = (origFn) => function wrappedEncode(...args) {
+      if (!activeTrack) return origFn(...args);
+      const gpuEnc = getEncoderFromArgs(args);
+      if (hasTs && gpuEnc) {
+        activeTrack.internalStamp = true;
+        gpuEnc.beginComputePass({ timestampWrites: { querySet: qset, beginningOfPassWriteIndex: 0 } }).end();
+        activeTrack.internalStamp = false;
+        activeTrack.stamped = true;
+      }
+      activeTrack.inTarget = true;
+      const t0 = performance.now();
+      const res = origFn(...args);
+      activeTrack.cpuMs = performance.now() - t0;
+      activeTrack.inTarget = false;
+      if (hasTs && gpuEnc) {
+        activeTrack.internalStamp = true;
+        gpuEnc.beginComputePass({ timestampWrites: { querySet: qset, endOfPassWriteIndex: 1 } }).end();
+        activeTrack.internalStamp = false;
+      }
+      return res;
+    };
+    ownerA.encode = wrapEncode(origA);
+    ownerB.encode = wrapEncode(origB);
+
+    const runOne = async (view, collect) => {
+      const track = collect ? { inTarget: false, internalStamp: false, stamped: false, computePasses: 0, clearBytes: 0, cpuMs: 0 } : null;
+      activeTrack = track;
+      const goal = renderer.frame_count + 1;
+      const deadline = performance.now() + 30000;
+      while (renderer.frame_count < goal) {
+        assert.ok(performance.now() < deadline, "ABBA frame timeout");
+        renderer.render(view);
+        await new Promise((r) => setTimeout(r, 4));
+      }
+      activeTrack = null;
+      await device.queue.onSubmittedWorkDone();
+      if (!track) return null;
+      let gpuMs = null;
+      if (hasTs && track.stamped) {
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const ticks = new BigUint64Array(readBuf.getMappedRange().slice(0));
+        readBuf.unmap();
+        gpuMs = Number(ticks[1] - ticks[0]) / 1e6;
+      }
+      return {
+        gpuMs: gpuMs !== null ? Number(gpuMs.toFixed(4)) : null,
+        cpuMs: Number(track.cpuMs.toFixed(4)),
+        computePasses: track.computePasses,
+        clearBytes: track.clearBytes,
+      };
+    };
+
+    try {
+      for (let i = 0; i < warmupFrames; i++) {
+        await runOne(viewA, false);
+        await runOne(viewB, false);
+      }
+      const pattern = ["A", "B", "B", "A", "A", "B", "B", "A", "A", "B", "B", "A"];
+      const legs = [];
+      for (const leg of pattern) {
+        const sample = await runOne(leg === "A" ? viewA : viewB, true);
+        legs.push({ leg, ...sample });
+      }
+      const pick = (leg, key) => legs.filter((x) => x.leg === leg).map((x) => x[key]);
+      const mean = (arr) => Number((arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length)).toFixed(4));
+      const abbaDelta = (key) =>
+        [0, 1, 2].map((g) => {
+          const a0 = legs[g * 4][key];
+          const b0 = legs[g * 4 + 1][key];
+          const b1 = legs[g * 4 + 2][key];
+          const a1 = legs[g * 4 + 3][key];
+          return a0 !== null && b0 !== null && b1 !== null && a1 !== null
+            ? Number((((b0 + b1) - (a0 + a1)) * 0.5).toFixed(4))
+            : null;
+        });
+      return {
+        legA: {
+          meanGpuMs: hasTs ? mean(pick("A", "gpuMs")) : null,
+          meanCpuMs: mean(pick("A", "cpuMs")),
+          computePasses: Math.max(...pick("A", "computePasses")),
+          clearBytes: Math.max(...pick("A", "clearBytes")),
+        },
+        legB: {
+          meanGpuMs: hasTs ? mean(pick("B", "gpuMs")) : null,
+          meanCpuMs: mean(pick("B", "cpuMs")),
+          computePasses: Math.max(...pick("B", "computePasses")),
+          clearBytes: Math.max(...pick("B", "clearBytes")),
+        },
+        abbaDeltaGpuMs: hasTs ? abbaDelta("gpuMs") : null,
+        abbaDeltaCpuMs: abbaDelta("cpuMs"),
+      };
+    } finally {
+      ownerA.encode = origA;
+      ownerB.encode = origB;
+      device.createCommandEncoder = origCreateEnc;
+      qset?.destroy();
+      resolveBuf?.destroy();
+      readBuf?.destroy();
+    }
+  };
+
+  // 1. Fog ABBA at default `balanced` (160x90x64) + 4 local PointLights (GI OFF)
+  let fogAbba = null;
+  {
+    const canvas = new OffscreenCanvas(W, H);
+    const renderer = new Renderer({
+      enableVsm: true,
+      autoExposure: false,
+      fixedExposure: 1,
+      ambientOcclusion: { enabled: false },
+      screenSpaceReflections: { enabled: false },
+      globalIllumination: { enabled: false },
+      imageTextureKernels: kernels,
+    });
+    const targets = [];
+    const errors = [];
+    try {
+      await renderer.initialize({ context: canvas.getContext("webgpu") });
+      renderer.device.addEventListener("uncapturederror", (e) => errors.push(e.error.message));
+      renderer.resize(W, H);
+      renderer.bloom_enabled = false;
+      renderer.fsr3_enabled = false;
+      renderer.setToneMapping("neutral");
+
+      const makeFogBalancedScene = (mode) => {
+        const scene = new Scene();
+        scene.physical_environment.setSource("physical");
+        scene.physical_environment.setSolarEnabled(true);
+        scene.physical_environment.setSun(norm3(0.85, 0.52, 0.0), [24.0, 24.0, 24.0]);
+        scene.volumetrics.configureHeight({
+          enabled: true,
+          froxelEnabled: true,
+          froxelQuality: "balanced", // 160x90x64 = 921,600 froxels!
+          froxelNear: 0.4,
+          froxelMaxDistance: 16.0,
+          scattering: [0.16, 0.16, 0.16],
+          extinction: [0.18, 0.18, 0.18],
+          g: 0.25,
+          heightFalloff: 0.0,
+          baseHeight: 0.0,
+          noiseStrength: 0.0,
+          shadows: false,
+          solarLighting: false,
+          localLighting: true,
+          skyContribution: 1.0,
+          temporalBlend: 0.0,
+        });
+        const blackMat = makeSolidMat(0.0, 0.0, 0.0, 1.0);
+        const addBox = (w, h, d, x, y, z) => {
+          const m = Mesh.from(new BoxGeometry(w, h, d), blackMat);
+          m.position.set(x, y, z);
+          m.castShadow = true;
+          scene.add(m);
+        };
+        addBox(8.0, 0.4, 14.0, 0, -0.2, -1.5);
+        addBox(0.4, 5.0, 14.0, -2.0, 2.0, -1.5);
+        addBox(0.4, 5.0, 14.0, 2.0, 2.0, -1.5);
+        addBox(8.0, 5.0, 0.4, 0, 2.0, -6.5);
+        addBox(8.0, 5.0, 0.4, 0, 2.0, 3.8);
+        if (mode !== "full-canopy") {
+          addBox(8.0, 0.4, 14.0, 0, 3.6, -1.5);
+        }
+        // 4 local PointLights inside the tunnel (exactly matching the 160x90x64 + 4 local lights stress case!)
+        for (const [lx, ly, lz] of [[-0.9, 1.4, -0.5], [0.9, 1.4, -2.0], [-0.9, 1.8, -3.5], [0.9, 1.8, -5.0]]) {
+          const pl = new PointLight();
+          pl.position.set(lx, ly, lz);
+          pl.intensity = 220;
+          pl.distance = 6.0;
+          pl.casts_shadow = true;
+          pl.color.set(1.0, 0.7, 0.4, 1);
+          scene.add(pl);
+        }
+        if (mode === "zero-pending") {
+          // Masked material exists in scene publication (activates wantAlphaResolve), placed behind solid wall -> 0 pending rays!
+          const alphaMat = makeAlphaMat(texCenterHole, 0.0, 0.0, 0.0);
+          const offQuad = Mesh.from(buildHorizontalQuadGeometry(1.0, 1.0, "r018-fog-off-mask"), alphaMat);
+          offQuad.position.set(0, 1.5, -24.0);
+          offQuad.castShadow = true;
+          scene.add(offQuad);
+        } else if (mode === "full-canopy") {
+          // 100% alpha canopy over full tunnel ceiling (saturates Pass 0 -> exercises on-demand overflow re-entry!)
+          const alphaMat = makeAlphaMat(texCenterHole, 0.0, 0.0, 0.0);
+          const ceilQuad = buildHorizontalQuadGeometry(6.0, 12.0, "r018-fog-balanced-canopy");
+          const c1 = Mesh.from(ceilQuad, alphaMat);
+          c1.position.set(0, 3.0, -1.5);
+          c1.castShadow = true;
+          scene.add(c1);
+        }
+        const camera = new PerspectiveCamera({ aspect: W / H, fov: 48 });
+        camera.position.set(0, 1.5, 2.2);
+        camera.lookAt({ x: 0, y: 1.5, z: -5.0 });
+        camera.update();
+        const target = renderer.device.createTexture({
+          size: [W, H],
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+        targets.push(target);
+        const view = renderer.createView({ scene, camera, target, fixedExposure: 1, temporal: true, jitter: false });
+        return { scene, view };
+      };
+
+      const sNoMask = makeFogBalancedScene("no-mask");
+      const sZero = makeFogBalancedScene("zero-pending");
+      const sCanopy = makeFogBalancedScene("full-canopy");
+      await Promise.all([renderer.prepare(sNoMask.scene), renderer.prepare(sZero.scene), renderer.prepare(sCanopy.scene)]);
+
+      const waitViewReady = async (scene, view, expectAlpha) => {
+        const deadline = performance.now() + 30000;
+        while (performance.now() < deadline) {
+          const goal = renderer.frame_count + 2;
+          while (renderer.frame_count < goal) {
+            renderer.render(view);
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          await renderer.device.queue.onSubmittedWorkDone();
+          const world = renderer.worldStates?.get(scene);
+          const vs = renderer.viewStates.get(view);
+          const queryReady = world?.shadowAccel?.activeShadowQuery?.shadowInlineReady === true;
+          const fogTel = vs?.fog?.lastAlphaResolveTelemetry;
+          if (queryReady && (!expectAlpha || fogTel?.active === true)) {
+            // Settle async overflow readback
+            for (let i = 0; i < 6; i++) {
+              const g = renderer.frame_count + 1;
+              while (renderer.frame_count < g) {
+                renderer.render(view);
+                await new Promise((r) => setTimeout(r, 4));
+              }
+              await renderer.device.queue.onSubmittedWorkDone();
+            }
+            return vs;
+          }
+        }
+        throw new Error(`Fog balanced ABBA readiness timeout (expectAlpha=${expectAlpha})`);
+      };
+
+      const vsNoMask = await waitViewReady(sNoMask.scene, sNoMask.view, false);
+      const vsZero = await waitViewReady(sZero.scene, sZero.view, true);
+      const vsCanopy = await waitViewReady(sCanopy.scene, sCanopy.view, true);
+
+      const zeroVsNoMask = await measureTwoViewsAbba(
+        renderer,
+        sNoMask.view,
+        sZero.view,
+        (vs) => vs.fog,
+        (args) => args[0]?.gpu_encoder
+      );
+      const canopyVsZero = await measureTwoViewsAbba(
+        renderer,
+        sZero.view,
+        sCanopy.view,
+        (vs) => vs.fog,
+        (args) => args[0]?.gpu_encoder
+      );
+      assert.deepEqual(errors, [], `Fog balanced ABBA GPU errors: ${errors.join("; ")}`);
+
+      // Self-checks & non-regression assertions on balanced 160x90x64 + 4 local lights!
+      assert.equal(zeroVsNoMask.legA.computePasses, 2, "Tool self-check: Fog noMask must encode exactly 2 compute passes");
+      assert.equal(zeroVsNoMask.legB.computePasses, 2, "Fog maskedZeroPending must stay fused at exactly 2 compute passes (no 64-slabbing!)");
+      assert.equal(canopyVsZero.legB.computePasses, 2, "Fog maskedFullCanopy must stay fused at exactly 2 compute passes");
+      assert.equal(zeroVsNoMask.legB.clearBytes, 0, "Fog maskedZeroPending (1-route) must issue 0 B clearBuffer inside FogView.encode");
+      assert.equal(canopyVsZero.legB.clearBytes, 0, "Fog maskedFullCanopy (1-route) must issue 0 B clearBuffer(state) inside FogView.encode");
+      const zeroTel = { ...vsZero.fog.lastAlphaResolveTelemetry };
+      const canopyTel = { ...vsCanopy.fog.lastAlphaResolveTelemetry };
+      assert.equal(zeroTel.lastPendingRays, 0, `Fog zero-pending expected 0 pending rays, got ${JSON.stringify(zeroTel)}`);
+      assert.equal(zeroTel.encodedOverflowPasses, 0, `Fog zero-pending must encode 0 overflow passes, got ${JSON.stringify(zeroTel)}`);
+      assert.equal(canopyTel.lastRemainingOverflowBricks, 0, `Fog balanced full-canopy must drain 100% overflow bricks, got ${JSON.stringify(canopyTel)}`);
+
+      const canopyHdr = vsCanopy.nativeTaa?.lastInputTexture ?? vsCanopy.nativeTaa?.lastOutputTexture ?? null;
+      const canopyRoi = canopyHdr ? await readHdrRegion(renderer.device, canopyHdr, 80, 60, 176, 132) : null;
+      if (canopyRoi) {
+        assert.ok(
+          canopyRoi.minLuma > canopyRoi.meanLuma * 0.45,
+          `Fog balanced 160x90x64 full-canopy dropped froxel columns: ${JSON.stringify(canopyRoi)}`
+        );
+      }
+
+      fogAbba = {
+        grid: "160x90x64 (balanced) + 4 local PointLights (GI OFF)",
+        zeroTel,
+        canopyTel,
+        canopyRoi,
+        noMaskVsMaskedZeroPending: zeroVsNoMask,
+        maskedZeroPendingVsFullCanopy: canopyVsZero,
+      };
+    } finally {
+      for (const t of targets) t.destroy();
+      await renderer.destroy();
+    }
+  }
+
+  // 2. Caustics ABBA (GI OFF): unblocked vs maskedZeroPending vs upstreamHole2
+  let causticsAbba = null;
+  {
+    const canvas = new OffscreenCanvas(W, H);
+    const renderer = new Renderer({
+      enableVsm: true,
+      autoExposure: false,
+      fixedExposure: 1,
+      ambientOcclusion: { enabled: false },
+      screenSpaceReflections: { enabled: false },
+      globalIllumination: { enabled: false },
+      imageTextureKernels: kernels,
+    });
+    const targets = [];
+    const errors = [];
+    try {
+      await renderer.initialize({ context: canvas.getContext("webgpu") });
+      renderer.device.addEventListener("uncapturederror", (e) => errors.push(e.error.message));
+      renderer.resize(W, H);
+      renderer.bloom_enabled = false;
+      renderer.fsr3_enabled = false;
+      renderer.setToneMapping("neutral");
+
+      const makeCausticsScene = (mode) => {
+        const scene = new Scene();
+        scene.physical_environment.setSource("physical");
+        scene.physical_environment.setSolarEnabled(true);
+        scene.physical_environment.setSun(norm3(0.0, 1.0, 0.0), [18.0, 18.0, 18.0]);
+        const floor = Mesh.from(new BoxGeometry(12, 0.4, 12), makeSolidMat(0.75, 0.75, 0.75, 0.9));
+        floor.position.set(0, -0.2, 0);
+        scene.add(floor);
+        const glassMat = new StandardMaterial();
+        glassMat.diffuse_color.set(1, 1, 1, 1);
+        glassMat.roughness_factor = 0.01;
+        glassMat.ior = 1.5;
+        glassMat.transmission_factor = 1.0;
+        glassMat.attenuation_color.set(1, 1, 1, 1);
+        glassMat.attenuation_distance = 100.0;
+        glassMat.thickness_factor = 1.1;
+        const sphere = Mesh.from(buildUvSphereGeometry(0.55), glassMat);
+        sphere.position.set(0, 1.25, 0);
+        scene.add(sphere);
+        if (mode === "zero-pending") {
+          const alphaMat = makeAlphaMat(texCenterHole, 0.85, 0.05, 0.05);
+          const off = Mesh.from(buildHorizontalQuadGeometry(1.0, 1.0, "r018-caustics-off-mask"), alphaMat);
+          off.position.set(14.0, 1.0, 0);
+          off.castShadow = true;
+          scene.add(off);
+        } else if (mode === "upstream-hole-2") {
+          const alphaMat = makeAlphaMat(texCenterHole, 0.85, 0.05, 0.05);
+          const q = buildHorizontalQuadGeometry(3.6, 3.6, "r018-caustics-abba-hole");
+          const m1 = Mesh.from(q, alphaMat);
+          m1.position.set(0, 2.35, 0);
+          m1.castShadow = true;
+          const m2 = Mesh.from(q, alphaMat, new Float32Array([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 2.65, 0, 1]));
+          m2.castShadow = true;
+          scene.add(m1);
+          scene.add(m2);
+        }
+        const camera = new PerspectiveCamera({ aspect: W / H, fov: 44 });
+        camera.position.set(0, 2.4, 3.4);
+        camera.lookAt({ x: 0, y: 0.0, z: 0.0 });
+        camera.update();
+        const target = renderer.device.createTexture({
+          size: [W, H],
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+        targets.push(target);
+        const view = renderer.createView({ scene, camera, target, fixedExposure: 1, temporal: false });
+        return { scene, view };
+      };
+
+      const sUnb = makeCausticsScene("unblocked");
+      const sZero = makeCausticsScene("zero-pending");
+      const sAct = makeCausticsScene("upstream-hole-2");
+      await Promise.all([renderer.prepare(sUnb.scene), renderer.prepare(sZero.scene), renderer.prepare(sAct.scene)]);
+
+      const waitCausticsReady = async (scene, view, wantAlpha) => {
+        const deadline = performance.now() + 30000;
+        while (performance.now() < deadline) {
+          const goal = renderer.frame_count + 2;
+          while (renderer.frame_count < goal) {
+            renderer.render(view);
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          await renderer.device.queue.onSubmittedWorkDone();
+          const world = renderer.worldStates?.get(scene);
+          const vs = renderer.viewStates.get(view);
+          const ready =
+            world?.shadowAccel?.activeShadowQuery?.shadowInlineReady === true &&
+            (vs?.refractiveCaustics?.allocatedBytes ?? 0) > 0 &&
+            (!wantAlpha || vs?.refractiveCaustics?.lastAlphaContinuationTelemetry?.active === true);
+          if (ready) return vs;
+        }
+        throw new Error(`Caustics ABBA readiness timeout (wantAlpha=${wantAlpha})`);
+      };
+
+      await waitCausticsReady(sUnb.scene, sUnb.view, false);
+      await waitCausticsReady(sZero.scene, sZero.view, true);
+      await waitCausticsReady(sAct.scene, sAct.view, true);
+
+      const unbVsZero = await measureTwoViewsAbba(
+        renderer,
+        sUnb.view,
+        sZero.view,
+        (vs) => vs.refractiveCaustics,
+        (args) => args[0]?.command?.gpu_encoder
+      );
+      const zeroVsActive = await measureTwoViewsAbba(
+        renderer,
+        sZero.view,
+        sAct.view,
+        (vs) => vs.refractiveCaustics,
+        (args) => args[0]?.command?.gpu_encoder
+      );
+      assert.deepEqual(errors, [], `Caustics ABBA GPU errors: ${errors.join("; ")}`);
+      causticsAbba = {
+        unblockedVsMaskedZeroPending: unbVsZero,
+        maskedZeroPendingVsUpstreamHole2: zeroVsActive,
+      };
+    } finally {
+      for (const t of targets) t.destroy();
+      await renderer.destroy();
+    }
+  }
+
+  return { fogAbba, causticsAbba };
 }
 
 export async function runCausticsFogAlphaGpu() {
@@ -835,7 +1334,8 @@ export async function runCausticsFogAlphaGpu() {
   try {
     const partA = await runPartACaustics(texCenterHole, texAllSolid, kernels, images);
     const partB = await runPartBFog(texCenterHole, texAllSolid, kernels, images);
-    return { partA, partB, images };
+    const partC = await runPartCPerformanceAbba(texCenterHole, kernels);
+    return { partA, partB, partC, images };
   } finally {
     releaseFixtureTexture(texCenterHole);
     releaseFixtureTexture(texAllSolid);

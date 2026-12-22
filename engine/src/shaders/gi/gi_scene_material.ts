@@ -60,6 +60,10 @@ fn gi_clear_material_counters(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(64)
 fn gi_clear_material_indirect(@builtin(global_invocation_id) id: vec3u) {
+  let nc = arrayLength(&gi_counts);
+  for (var i = id.x; i < nc; i += 64u) {
+    atomicStore(&gi_counts[i], 0u);
+  }
   let n = arrayLength(&gi_dispatch);
   for (var i = id.x; i < n; i += 64u) {
     gi_dispatch[i] = vec4u(0u);

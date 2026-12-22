@@ -134,7 +134,7 @@ const entries = [
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     requiredFeatures: ["texture-compression-bc", "texture-formats-tier1", "timestamp-query"],
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs: 90000,
+    timeoutMs: 180000,
     description: "R0.18 production Glass main frame: GI on/off coverage ownership, capacity+1 deferred spill, budget exhaustion, closed state, publication switch, and ABBA multi-slice timing.",
   }),
   Object.freeze({
@@ -142,9 +142,9 @@ const entries = [
     file: "engine/tests/oracle/caustics-fog-alpha-gpu.mjs",
     entry: "runCausticsFogAlphaGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1", "timestamp-query"],
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs: 120000,
+    timeoutMs: 180000,
     description: "R0.18 production Refractive Caustics & Volumetric Fog explicit alpha continuation: upstream/post-glass caustics Jacobian & energy parity, GI-off fog local-light & sky visibility alpha pairs, and 0 B closed-state retirement.",
   }),
   Object.freeze({

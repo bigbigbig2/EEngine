@@ -341,10 +341,14 @@ export class GiSceneMaterials extends GiGpuOwner {
     }
   >();
 
-  /** Clear route dispatch arguments before the first GPU-gated material wave. */
+  /** Clear route dispatch arguments and counters before the first GPU-gated material wave. */
   resetGatedDispatchArgs(command: GPUCommandContext): void {
     this.observe(command);
+    if (this.passes[0].length <= 1 && this.passes[1].length <= 1) {
+      return;
+    }
     command.clearBuffer(this.indirect);
+    command.clearBuffer(this.counters);
   }
 
   encode(command: GPUCommandContext, hits: GPUBuffer, output: GPUBuffer, coverage: boolean, feedback?: GPUBuffer,
@@ -377,7 +381,10 @@ export class GiSceneMaterials extends GiGpuOwner {
         });
         const clearIndirectGroup = this.device.createBindGroup({
           layout: this.clearIndirect.getBindGroupLayout(0),
-          entries: [{ binding: 5, resource: { buffer: this.indirect } }]
+          entries: [
+            { binding: 3, resource: { buffer: this.counters } },
+            { binding: 5, resource: { buffer: this.indirect } }
+          ]
         });
         const classifyGroup = this.device.createBindGroup({
           layout: this.classify.getBindGroupLayout(0),
@@ -496,12 +503,14 @@ export class GiSceneMaterials extends GiGpuOwner {
     let classify: GPUComputePassEncoder;
     if (sharedPass !== undefined) {
       classify = sharedPass;
-      classify.setPipeline(this.clearCounters);
-      classify.setBindGroup(0, cached!.clearGroup);
-      if (sharedNonEmptyIndirect !== undefined) {
-        classify.dispatchWorkgroupsIndirect(sharedNonEmptyIndirect, sharedNonEmptyOffset);
-      } else {
-        classify.dispatchWorkgroups(1);
+      if (sharedNonEmptyIndirect === undefined || this.passes[phase].length === 0) {
+        classify.setPipeline(this.clearCounters);
+        classify.setBindGroup(0, cached!.clearGroup);
+        if (sharedNonEmptyIndirect !== undefined) {
+          classify.dispatchWorkgroupsIndirect(sharedNonEmptyIndirect, sharedNonEmptyOffset);
+        } else {
+          classify.dispatchWorkgroups(1);
+        }
       }
     } else {
       command.clearBuffer(this.counters);

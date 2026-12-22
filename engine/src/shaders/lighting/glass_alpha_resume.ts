@@ -24,6 +24,36 @@ fn glass_alpha_slice() {
 }
 `;
 
+/**
+ * In-pass 1-thread deferred-slice admission + wave-bank reset.
+ * Reads deferred tile count from bankA[slice.x], writes sliceArgs for the next deferred slice,
+ * and resets wave argument slots in bankA/bankB while preserving bankA[slice.x..] (deferred header/list).
+ */
+export function glassAlphaSliceAndResetWgsl(slotsPerBank: number, strideWords: number): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> bankA: array<u32>;
+@group(0) @binding(1) var<storage, read_write> bankB: array<u32>;
+@group(0) @binding(2) var<storage, read_write> sliceArgs: vec4u;
+@group(0) @binding(3) var<uniform> slice: vec4u; // x=deferredWordBase, y=0, z=capacity, w=tileBase
+
+@compute @workgroup_size(1)
+fn glass_alpha_slice_and_reset() {
+  let deferredCount = bankA[slice.x];
+  let remaining = deferredCount - min(deferredCount, slice.w);
+  sliceArgs = vec4u(min(remaining, slice.z / ${GI_CWBVH8_WORKGROUP}u), 1u, 1u, 0u);
+  for (var s = 0u; s < ${slotsPerBank}u; s++) {
+    let b = s * ${strideWords}u;
+    bankA[b + 0u] = 0u; bankA[b + 1u] = 1u; bankA[b + 2u] = 1u; bankA[b + 3u] = 0u;
+    bankA[b + 4u] = 0u; bankA[b + 5u] = 1u; bankA[b + 6u] = 1u; bankA[b + 7u] = 0u;
+    bankA[b + 8u] = 0u; bankA[b + 9u] = 1u; bankA[b + 10u] = 1u; bankA[b + 11u] = 0u;
+    bankB[b + 0u] = 0u; bankB[b + 1u] = 1u; bankB[b + 2u] = 1u; bankB[b + 3u] = 0u;
+    bankB[b + 4u] = 0u; bankB[b + 5u] = 1u; bankB[b + 6u] = 1u; bankB[b + 7u] = 0u;
+    bankB[b + 8u] = 0u; bankB[b + 9u] = 1u; bankB[b + 10u] = 1u; bankB[b + 11u] = 0u;
+  }
+}
+`;
+}
+
 const GLASS_ALPHA_JOB_WGSL = /* wgsl */ `
 struct GlassAlphaJob {
   originAndInternal: vec4f,

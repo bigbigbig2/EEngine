@@ -59,16 +59,23 @@ import { ATMOSPHERE_RUNTIME_WGSL } from "./runtime.js";
 import { FOG_CORE_TYPES_WGSL, FOG_TYPES_AND_SAMPLING_WGSL } from "./height_fog.js";
 import { GLOBAL_WIND_TYPES_WGSL } from "./wind.js";
 
-/** R0.18 Fog explicit alpha queue ABI constants. */
-export const FOG_ALPHA_ARGS_BYTES = 64;
-export const FOG_ALPHA_FROXEL_ARGS_OFFSET = 32;
-export const FOG_ALPHA_RAY_PAYLOAD_VEC4S = 2;
+/** R0.18 Fog explicit alpha queue ABI constants (single-pass full grid + on-demand brick overflow). */
+export const FOG_ALPHA_ARGS_BYTES = 112;
+export const FOG_ALPHA_NONEMPTY_ARGS_OFFSET = 32;
+export const FOG_ALPHA_FROXEL_ARGS_OFFSET = 48;
+export const FOG_ALPHA_OVERFLOW_A_OFFSET = 64;
+export const FOG_ALPHA_OVERFLOW_B_OFFSET = 80;
+export const FOG_ALPHA_TELEMETRY_OFFSET = 96;
+export const FOG_ALPHA_RAY_PAYLOAD_VEC4S = 1;
 export const FOG_ALPHA_FROXEL_RECORD_VEC4S = 4;
 export const FOG_ALPHA_ARGS_RESET = new Uint32Array([
   0, 1, 1, 0, // [0..3]: GiCore8AlphaTrace 64-wide dispatch + ray count
   0, 1, 1, 0, // [4..7]: GiCore8AlphaTrace 32-wide material dispatch + overflow ray count
-  0, 1, 1, 0, // [8..11]: ResolveAlphaFroxels 64-wide dispatch + froxel count
-  0, 0, 0, 0  // [12..15]: unresolved count, overflow froxel count, reserved
+  0, 1, 1, 0, // [8..11]: GiCore8AlphaTrace non-empty gate
+  0, 1, 1, 0, // [12..15]: ResolveAlphaFroxels 64-wide dispatch + froxel count
+  0, 1, 1, 0, // [16..19]: Overflow brick list A dispatch + unresolved count
+  0, 1, 1, 0, // [20..23]: Overflow brick list B dispatch + overflow froxel count
+  0, 0, 0, 0  // [24..27]: Pass 0 telemetry (raysAttempted, froxelsAttempted, pass0OverflowBricks, reserved)
 ]);
 
 const FOG_TEMPORAL_BLEND_WGSL = /* wgsl */ `
@@ -275,7 +282,15 @@ ${GI_SCENE_RAY_WGSL}
 @group(${alphaGroupIdx}) @binding(0) var<storage, read_write> fog_alpha_rays: array<GiSceneRay>;
 @group(${alphaGroupIdx}) @binding(1) var<storage, read_write> fog_alpha_entries: array<vec4u>;
 @group(${alphaGroupIdx}) @binding(2) var<storage, read_write> fog_alpha_args: array<atomic<u32>>;
-@group(${alphaGroupIdx}) @binding(3) var<uniform> fog_alpha_cfg: vec4u; // x=maxRays, y=maxFroxels, z=froxelVec4Base
+// [0] = (maxRays, maxFroxels, froxelVec4Base, maxBricks)
+// [1] = (mode: 0=full-grid / !=0=overflow-bricks, overflowInBase, overflowOutBase, overflowOutArgWord)
+@group(${alphaGroupIdx}) @binding(3) var<uniform> fog_alpha_cfg: array<vec4u, 2>;
+
+var<workgroup> wg_brick_coord: vec3u;
+var<workgroup> wg_active_lo: u32;
+var<workgroup> wg_active_hi: u32;
+var<workgroup> wg_ov_lo: atomic<u32>;
+var<workgroup> wg_ov_hi: atomic<u32>;
 
 fn fog_alpha_push_ray(
   origin: vec3f,
@@ -284,30 +299,29 @@ fn fog_alpha_push_ray(
   tmax: f32,
   contrib: vec3f,
   head: ptr<function, u32>
-) {
+) -> bool {
   let slot = atomicAdd(&fog_alpha_args[3], 1u);
-  if (slot >= fog_alpha_cfg.x) {
+  if (slot >= fog_alpha_cfg[0].x) {
     atomicAdd(&fog_alpha_args[7], 1u);
-    atomicAdd(&fog_alpha_args[12], 1u);
-    return;
+    return false;
   }
   atomicMax(&fog_alpha_args[0], slot / 64u + 1u);
   atomicMax(&fog_alpha_args[4], slot / 32u + 1u);
+  atomicStore(&fog_alpha_args[8], 1u);
   let flags = 3u | ${GI_CORE8_ALPHA_FLAGS.anyHit}u | ${GI_CORE8_ALPHA_FLAGS.requireCastsShadow}u;
   fog_alpha_rays[slot] = GiSceneRay(
     vec4f(origin, tmin),
     vec4f(dir, tmax),
     vec4u(flags, 0xffffffffu, bitcast<u32>(0.008), 0u)
   );
-  let base = slot * ${FOG_ALPHA_RAY_PAYLOAD_VEC4S}u;
-  fog_alpha_entries[base] = vec4u(
+  fog_alpha_entries[slot] = vec4u(
     bitcast<u32>(contrib.x),
     bitcast<u32>(contrib.y),
     bitcast<u32>(contrib.z),
     *head
   );
-  fog_alpha_entries[base + 1u] = vec4u(0u);
   *head = slot;
+  return true;
 }
 `
     : "";
@@ -711,7 +725,7 @@ fn fog_eval_local_light(
   froxel_dz: f32,
   ms_enable: f32,
   oct_idx: u32,
-  lid: u32${useAlphaResolve ? ",\n  fog_alpha_head: ptr<function, u32>" : ""}
+  lid: u32${useAlphaResolve ? ",\n  fog_alpha_head: ptr<function, u32>,\n  fog_alpha_overflow: ptr<function, bool>" : ""}
 ) -> vec3f {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
@@ -813,11 +827,13 @@ fn fog_eval_local_light(
       local_vis = 1.0;
     } else if (loc_q.status == RFR_QUERY_ALPHA) {
       local_vis = 0.0;
-      fog_alpha_push_ray(sample_world, 0.06, l_dir_to, t_loc, unshadowed, fog_alpha_head);
+      if (!fog_alpha_push_ray(sample_world, 0.06, l_dir_to, t_loc, unshadowed, fog_alpha_head)) {
+        *fog_alpha_overflow = true;
+      }
     } else {
       local_vis = 0.0;
       if (loc_q.status == RFR_QUERY_UNRESOLVED) {
-        atomicAdd(&fog_alpha_args[12], 1u);
+        atomicAdd(&fog_alpha_args[19], 1u);
       }
     }
   }`
@@ -971,10 +987,29 @@ fn main(
 ) {
   ${
     useAlphaResolve
-      ? `let slab_y_base = fog_alpha_cfg.w & 0xffffu;
-  let slab_z_base = fog_alpha_cfg.w >> 16u;
-  let id = vec3u(raw_id.x, raw_id.y + slab_y_base, raw_id.z + slab_z_base);
-  let wg_id = vec3u(raw_wg_id.x, raw_wg_id.y + (slab_y_base >> 2u), raw_wg_id.z + (slab_z_base >> 2u));`
+      ? `if (lid == 0u) {
+    atomicStore(&wg_ov_lo, 0u);
+    atomicStore(&wg_ov_hi, 0u);
+    if (fog_alpha_cfg[1].x != 0u) {
+      if (raw_wg_id.x < fog_alpha_cfg[0].w) {
+        let rec = fog_alpha_entries[fog_alpha_cfg[1].y + raw_wg_id.x];
+        wg_brick_coord = vec3u(rec.x & 0x3ffu, (rec.x >> 10u) & 0x3ffu, (rec.x >> 20u) & 0x3ffu);
+        wg_active_lo = rec.y;
+        wg_active_hi = rec.z;
+      } else {
+        wg_brick_coord = vec3u(0u);
+        wg_active_lo = 0u;
+        wg_active_hi = 0u;
+      }
+    } else {
+      wg_brick_coord = raw_wg_id;
+      wg_active_lo = 0xffffffffu;
+      wg_active_hi = 0xffffffffu;
+    }
+  }
+  workgroupBarrier();
+  let wg_id = wg_brick_coord;
+  let id = wg_id * 4u + local_id;`
       : `let id = raw_id;
   let wg_id = raw_wg_id;`
   }
@@ -1222,7 +1257,25 @@ fn main(
       : ""
   }
 
-  if (any(id >= dims)) {
+  ${
+    useAlphaResolve
+      ? `var fog_alpha_overflow = false;
+  var lane_active = all(id < dims);
+  if (lane_active && fog_alpha_cfg[1].x != 0u) {
+    let lane_word = select(wg_active_hi, wg_active_lo, lid < 32u);
+    lane_active = ((lane_word >> (lid & 31u)) & 1u) != 0u;
+  }
+  let col_idx = (local_id.y << 2u) | local_id.x;
+  if (lane_active) {
+    let max_occ_z = wg_max_occ_z[col_idx];
+    let safe_slice_z = wg_safe_z[local_id.z];
+    if (id.z >= 2u && safe_slice_z > max_occ_z) {
+      textureStore(output_scatter, id, vec4f(0.0, 0.0, 0.0, -1.0));
+      lane_active = false;
+    }
+  }
+  if (lane_active) {`
+      : `if (any(id >= dims)) {
     return;
   }
   let col_idx = (local_id.y << 2u) | local_id.x;
@@ -1231,6 +1284,7 @@ fn main(
   if (id.z >= 2u && safe_slice_z > max_occ_z) {
     textureStore(output_scatter, id, vec4f(0.0, 0.0, 0.0, -1.0));
     return;
+  }`
   }
   let center_uv = (vec2f(id.xy) + 0.5) / dims_f.xy;
   let center_slice = (f32(id.z) + 0.5) / dims_f.z;
@@ -1424,12 +1478,8 @@ fn main(
       v_sky = clamp(sky_hemi * (1.0 / 6.0), 0.0, 1.0);
       ${withSharedShadowVolume ? "if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && shv_sampled) { v_sky = min(v_sky, clamp(shv_val.a, 0.0, 1.0)); }" : ""}
     }`
-        : withSharedShadowVolume
-          ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && shv_sampled) {
-      v_sky = clamp(shv_val.a, 0.0, 1.0);
-    }`
-          : useAlphaResolve
-            ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && (sky_weight > 0.0 || ms_enable > 0.0 || environment.moon_intensity > 0.0)) {
+        : useAlphaResolve
+          ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && (sky_weight > 0.0 || ms_enable > 0.0 || environment.moon_intensity > 0.0)) {
       let h_sky = fog_hash3f(vec3u(id.x ^ (id.y * 1664525u) ^ (id.z * 2246822519u), id.y, id.z)).x;
       let phi = fract(h_sky + f32(fog.control_and_counts.z & 63u) * 0.618034) * 6.2831853;
       let dir_up = normalize(vec3f(cos(phi) * 0.52, 0.85, sin(phi) * 0.52));
@@ -1443,9 +1493,13 @@ fn main(
       } else {
         v_sky = 0.0;
         if (sky_q.status == RFR_QUERY_UNRESOLVED) {
-          atomicAdd(&fog_alpha_args[12], 1u);
+          atomicAdd(&fog_alpha_args[19], 1u);
         }
       }
+    }`
+          : withSharedShadowVolume
+            ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && shv_sampled) {
+      v_sky = clamp(shv_val.a, 0.0, 1.0);
     }`
             : useShadowCwbvh
               ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && (sky_weight > 0.0 || ms_enable > 0.0 || environment.moon_intensity > 0.0)) {
@@ -1466,14 +1520,16 @@ fn main(
         ${
           withSharedShadowVolume
             ? `if (shv_sampled) {
-          let vsm_ms_floor = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable * v_sky;
-          sun_vis_rgb = mix(vec3f(vsm_ms_floor), vec3f(1.0), clamp(shv_val.rgb, vec3f(0.0), vec3f(1.0)));
+          let vsm_ms_floor_1 = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable;
+          let shv_rgb = clamp(shv_val.rgb, vec3f(0.0), vec3f(1.0));
+          sun_vis_rgb = mix(vec3f(vsm_ms_floor_1 * v_sky), vec3f(1.0), shv_rgb);
+          sun_vis_rgb_sky1 = mix(vec3f(vsm_ms_floor_1), vec3f(1.0), shv_rgb);
         } else if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
           let raw_cloud_vis = cloud_solar_world(sample_world);
-          let cloud_ms_floor = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable * v_sky;
-          sun_vis_rgb *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
-        }
-        sun_vis_rgb_sky1 = sun_vis_rgb;`
+          let cloud_ms_floor_1 = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable;
+          sun_vis_rgb *= mix(cloud_ms_floor_1 * v_sky, 1.0, raw_cloud_vis);
+          sun_vis_rgb_sky1 *= mix(cloud_ms_floor_1, 1.0, raw_cloud_vis);
+        }`
             : `${
                 withShadows
                   ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
@@ -1597,7 +1653,9 @@ fn main(
     ${
       useAlphaResolve
         ? `if (sky_alpha_pending && max(sky_delta_rad.r, max(sky_delta_rad.g, sky_delta_rad.b)) > 1.0e-6) {
-      fog_alpha_push_ray(sample_world, 0.08, sky_alpha_dir, 22.0, sky_delta_rad, &fog_alpha_head);
+      if (!fog_alpha_push_ray(sample_world, 0.08, sky_alpha_dir, 22.0, sky_delta_rad, &fog_alpha_head)) {
+        fog_alpha_overflow = true;
+      }
     }`
         : ""
     }
@@ -1642,7 +1700,7 @@ fn main(
           }
           if (!dup) {
             let oct_idx_l = ((local_id.z >> 1u) << 2u) | ((local_id.y >> 1u) << 1u) | (local_id.x >> 1u);
-            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, mean_extinction, effective_g, froxel_dz, ms_enable, oct_idx_l, lid${useAlphaResolve ? ", &fog_alpha_head" : ""});
+            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, mean_extinction, effective_g, froxel_dz, ms_enable, oct_idx_l, lid${useAlphaResolve ? ", &fog_alpha_head, &fog_alpha_overflow" : ""});
           }
         }
       }
@@ -1661,11 +1719,11 @@ fn main(
 
   ${
     useAlphaResolve
-      ? `if (fog_alpha_head != 0xffffffffu) {
-    let fslot = atomicAdd(&fog_alpha_args[11], 1u);
-    if (fslot < fog_alpha_cfg.y) {
-      atomicMax(&fog_alpha_args[8], fslot / 64u + 1u);
-      let fbase = fog_alpha_cfg.z + fslot * ${FOG_ALPHA_FROXEL_RECORD_VEC4S}u;
+      ? `if (!fog_alpha_overflow && fog_alpha_head != 0xffffffffu) {
+    let fslot = atomicAdd(&fog_alpha_args[15], 1u);
+    if (fslot < fog_alpha_cfg[0].y) {
+      atomicMax(&fog_alpha_args[12], fslot / 64u + 1u);
+      let fbase = fog_alpha_cfg[0].z + fslot * ${FOG_ALPHA_FROXEL_RECORD_VEC4S}u;
       fog_alpha_entries[fbase + 0u] = vec4u(id.x, id.y, id.z, fog_alpha_head);
       fog_alpha_entries[fbase + 1u] = vec4u(
         bitcast<u32>(in_scattering.x),
@@ -1686,8 +1744,8 @@ fn main(
         0u
       );
     } else {
-      atomicAdd(&fog_alpha_args[13], 1u);
-      atomicAdd(&fog_alpha_args[12], 1u);
+      atomicAdd(&fog_alpha_args[23], 1u);
+      fog_alpha_overflow = true;
     }
   }`
       : ""
@@ -1703,6 +1761,31 @@ fn main(
   );
 
   textureStore(output_scatter, id, current);
+  ${
+    useAlphaResolve
+      ? `}
+  if (fog_alpha_overflow) {
+    if (lid < 32u) {
+      atomicOr(&wg_ov_lo, 1u << lid);
+    } else {
+      atomicOr(&wg_ov_hi, 1u << (lid - 32u));
+    }
+  }
+  workgroupBarrier();
+  if (lid == 0u) {
+    let lo = atomicLoad(&wg_ov_lo);
+    let hi = atomicLoad(&wg_ov_hi);
+    if ((lo | hi) != 0u) {
+      let out_word = fog_alpha_cfg[1].w;
+      let bslot = atomicAdd(&fog_alpha_args[out_word], 1u);
+      if (bslot < fog_alpha_cfg[0].w) {
+        let packed_brick = (wg_id.x & 0x3ffu) | ((wg_id.y & 0x3ffu) << 10u) | ((wg_id.z & 0x3ffu) << 20u);
+        fog_alpha_entries[fog_alpha_cfg[1].z + bslot] = vec4u(packed_brick, lo, hi, 0u);
+      }
+    }
+  }`
+      : ""
+  }
 }
 
 fn env_top_minus_bottom(env: PhysicalEnvironmentParameters) -> f32 {
@@ -1736,7 +1819,7 @@ struct Core8AlphaState {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let count = min(fog_alpha_cfg.y, fog_alpha_args[11]);
+  let count = min(fog_alpha_cfg.y, fog_alpha_args[15]);
   if (gid.x >= count) {
     return;
   }
@@ -1779,6 +1862,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     fog.lightning_flash_and_sky.rgb
   );
   textureStore(output_scatter, coord, current);
+}
+`;
+
+/**
+ * In-pass 1-thread reset between Pass 0 and an on-demand overflow brick pass:
+ * preserves Pass 0 demand telemetry (when step_cfg.z == 1), clamps the incoming overflow brick
+ * indirect count to maxBricks, and clears wave/resolve/next-overflow indirect headers inside
+ * the same compute pass (zero pass split, zero clearBuffer).
+ */
+export const VOLUMETRIC_FOG_RESET_ALPHA_STEP_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> fog_alpha_args: array<u32>;
+@group(0) @binding(1) var<storage, read_write> ov_dispatch_args: vec4u;
+@group(0) @binding(2) var<uniform> step_cfg: vec4u; // x=inArgWord, y=outArgWord, z=recordPass0, w=maxBricks
+
+@compute @workgroup_size(1)
+fn main() {
+  if (step_cfg.z != 0u) {
+    fog_alpha_args[24] = fog_alpha_args[3];
+    fog_alpha_args[25] = fog_alpha_args[15];
+    fog_alpha_args[26] = fog_alpha_args[16];
+  }
+  let in_bricks = min(fog_alpha_args[step_cfg.x], step_cfg.w);
+  ov_dispatch_args = vec4u(in_bricks, 1u, 1u, 0u);
+  fog_alpha_args[0] = 0u;  fog_alpha_args[1] = 1u;  fog_alpha_args[2] = 1u;  fog_alpha_args[3] = 0u;
+  fog_alpha_args[4] = 0u;  fog_alpha_args[5] = 1u;  fog_alpha_args[6] = 1u;  fog_alpha_args[7] = 0u;
+  fog_alpha_args[8] = 0u;  fog_alpha_args[9] = 1u;  fog_alpha_args[10] = 1u; fog_alpha_args[11] = 0u;
+  fog_alpha_args[12] = 0u; fog_alpha_args[13] = 1u; fog_alpha_args[14] = 1u; fog_alpha_args[15] = 0u;
+  let ow = step_cfg.y;
+  fog_alpha_args[ow + 0u] = 0u;
+  fog_alpha_args[ow + 1u] = 1u;
+  fog_alpha_args[ow + 2u] = 1u;
 }
 `;
 

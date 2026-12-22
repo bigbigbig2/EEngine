@@ -408,6 +408,15 @@ export class GiSceneQuery extends GiGpuOwner {
   private sortIndices: GPUBuffer | null = null;
   private sortUniform: GPUBuffer | null = null;
   private shadowPipelines: ShadowPipelines | null = null;
+  private readonly attrBindGroupCache: {
+    readonly rays: GPUBuffer;
+    readonly hits: GPUBuffer;
+    readonly rayOffset: number;
+    readonly raySize: number;
+    readonly hitOffset: number;
+    readonly hitSize: number;
+    readonly group: GPUBindGroup;
+  }[] = [];
   private buildCommand: GPUCommandContext | null = null;
   private topBuildCommand: GPUCommandContext | null = null;
   private built = false;
@@ -1174,16 +1183,37 @@ export class GiSceneQuery extends GiGpuOwner {
       throw new Error("Post-hit attribute resolution requires maxStorageBuffersPerShaderStage >= 4 + bankCount");
     }
     this.observe(command);
-    const attrGroup = this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        ...this.leases[0]!.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
-        { binding: 4, resource: { buffer: this.directories } },
-        { binding: 5, resource: { buffer: this.source.records } },
-        { binding: 6, resource: { buffer: rays, offset: rayOffset, size: raySize } },
-        { binding: 7, resource: { buffer: hits, offset: hitOffset, size: hitSize } }
-      ]
-    });
+    let attrGroup: GPUBindGroup | undefined;
+    for (let i = 0; i < this.attrBindGroupCache.length; i++) {
+      const entry = this.attrBindGroupCache[i]!;
+      if (
+        entry.rays === rays &&
+        entry.hits === hits &&
+        entry.rayOffset === rayOffset &&
+        entry.raySize === raySize &&
+        entry.hitOffset === hitOffset &&
+        entry.hitSize === hitSize
+      ) {
+        attrGroup = entry.group;
+        break;
+      }
+    }
+    if (attrGroup === undefined) {
+      attrGroup = this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          ...this.leases[0]!.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
+          { binding: 4, resource: { buffer: this.directories } },
+          { binding: 5, resource: { buffer: this.source.records } },
+          { binding: 6, resource: { buffer: rays, offset: rayOffset, size: raySize } },
+          { binding: 7, resource: { buffer: hits, offset: hitOffset, size: hitSize } }
+        ]
+      });
+      if (this.attrBindGroupCache.length >= 8) {
+        this.attrBindGroupCache.shift();
+      }
+      this.attrBindGroupCache.push({ rays, hits, rayOffset, raySize, hitOffset, hitSize, group: attrGroup });
+    }
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, attrGroup);
     if (indirectDispatch !== undefined) {

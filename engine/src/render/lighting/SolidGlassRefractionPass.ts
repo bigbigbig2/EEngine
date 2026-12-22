@@ -40,9 +40,16 @@ const ACTIVE_TILES_TEX_BYTES = ACTIVE_TILES_TEX_DIM * ACTIVE_TILES_TEX_DIM * 4;
 const INDIRECT_ARGS_BYTES = 32;
 const INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
 const MIN_TRACE_RECORD_TILES = 256;
-const MAX_ALPHA_CONTINUATION_SLICE_TILES = 256;
-const DEFAULT_MAX_DEFERRED_SLICES = 3;
+// Sized from device limits & materials.capacity (up to 1,024 tiles = 65,536 concurrent Unknown-alpha pixels
+// in Pass 0 alone, 4x larger than 256 while remaining inside 128 MiB storage binding and 4 GB GPU budgets).
+const MAX_ALPHA_CONTINUATION_SLICE_TILES = 1024;
 const ALPHA_TILE_PIXELS = GLASS_TRACE_TILE_EDGE ** 2;
+
+interface GlassDeferredReadbackSlot {
+  readonly buffer: GPUBuffer;
+  inFlight: boolean;
+  pending: Promise<void>;
+}
 
 interface TracePipelineEntry {
   readonly g0Layout: GPUBindGroupLayout;
@@ -170,6 +177,12 @@ export class SolidGlassRefractionPass {
   private alphaContinuation: SolidGlassAlphaContinuation | null = null;
   private alphaContinuationPending: Promise<void> | null = null;
   private alphaContinuationKey = "";
+  private alphaDeferredReadback: readonly GlassDeferredReadbackSlot[] | null = null;
+  private alphaDeferredReadbackRetired = false;
+  private alphaObservedDeferredSlices = 0;
+  private alphaZeroDeferredStreak = 0;
+  private alphaLastDeferredTiles = 0;
+  private alphaLastOverflowLanes = 0;
   private lastAlphaTelemetry: {
     readonly active: boolean;
     readonly tileCapacity: number;
@@ -178,6 +191,8 @@ export class SolidGlassRefractionPass {
     readonly deferredSlices: number;
     readonly wavesPerSlice: number;
     readonly scratchBytes: number;
+    readonly lastDeferredTiles: number;
+    readonly lastOverflowLanes: number;
   } = {
     active: false,
     tileCapacity: 0,
@@ -185,7 +200,9 @@ export class SolidGlassRefractionPass {
     encodedSlices: 0,
     deferredSlices: 0,
     wavesPerSlice: 0,
-    scratchBytes: 0
+    scratchBytes: 0,
+    lastDeferredTiles: 0,
+    lastOverflowLanes: 0
   };
   private opticalVirtualMotionPopulated = false;
   private destroyed = false;
@@ -271,7 +288,55 @@ export class SolidGlassRefractionPass {
     }
   }
 
+  private retireDeferredReadback(immediate = false): void {
+    const slots = this.alphaDeferredReadback;
+    this.alphaDeferredReadback = null;
+    this.alphaDeferredReadbackRetired = true;
+    this.alphaObservedDeferredSlices = 0;
+    this.alphaZeroDeferredStreak = 0;
+    this.alphaLastDeferredTiles = 0;
+    this.alphaLastOverflowLanes = 0;
+    if (slots === null) return;
+    const finalize = (): void => {
+      for (const s of slots) {
+        try {
+          s.buffer.unmap();
+        } catch {
+          // Ignore already unmapped buffers.
+        }
+        s.buffer.destroy();
+      }
+    };
+    if (immediate) {
+      finalize();
+      return;
+    }
+    const waiters: Promise<unknown>[] = slots.map((s) => s.pending);
+    const done = this.device.queue?.onSubmittedWorkDone?.();
+    if (done !== undefined) {
+      waiters.push(done);
+    }
+    void Promise.allSettled(waiters).then(finalize, finalize);
+  }
+
+  private ensureDeferredReadback(): readonly GlassDeferredReadbackSlot[] {
+    if (this.alphaDeferredReadback === null) {
+      this.alphaDeferredReadbackRetired = false;
+      this.alphaDeferredReadback = [0, 1].map((idx) => ({
+        buffer: this.device.createBuffer({
+          label: `SolidGlassRefraction/deferred telemetry ${idx}`,
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        }),
+        inFlight: false,
+        pending: Promise.resolve()
+      }));
+    }
+    return this.alphaDeferredReadback;
+  }
+
   private retireAlphaContinuation(immediate = false): void {
+    this.retireDeferredReadback(immediate);
     const owner = this.alphaContinuation;
     this.alphaContinuation = null;
     this.alphaContinuationKey = "";
@@ -1199,9 +1264,13 @@ export class SolidGlassRefractionPass {
       encodedSlices: 0,
       deferredSlices: 0,
       wavesPerSlice: 0,
-      scratchBytes: this.alphaContinuation?.byteLength ?? 0
+      scratchBytes: this.alphaContinuation?.byteLength ?? 0,
+      lastDeferredTiles: this.alphaLastDeferredTiles,
+      lastOverflowLanes: this.alphaLastOverflowLanes
     };
     if (withCwbvh && alphaContinuationToRun !== null && traceGlobals !== null && shadowOpts !== null) {
+      const requestedDeferredSlices =
+        input.alphaContinuationMaxDeferredSlices ?? this.alphaObservedDeferredSlices;
       const frameResult = alphaContinuationToRun.owner.encodeFrame(
         input.command,
         input.shadowQuery!,
@@ -1212,11 +1281,66 @@ export class SolidGlassRefractionPass {
         alphaContinuationToRun.waves,
         shadowOpts,
         alphaContinuationToRun.feedback,
-        input.alphaContinuationMaxDeferredSlices ?? DEFAULT_MAX_DEFERRED_SLICES,
+        requestedDeferredSlices,
         (label) => beginNativeComputePass(input.command.gpu_encoder, 386, { label })
       );
       if (frameResult === null) {
         return false;
+      }
+      // Non-blocking 16-byte async deferred-tile telemetry: keeps deferredSlices = 0 on 0-overflow frames
+      // and dynamically scales up to 100% of viewport on high-coverage glass (eliminating the 3.2% ceiling).
+      if (frameResult.deferredStatus !== null && input.alphaContinuationMaxDeferredSlices === undefined) {
+        const slots = this.ensureDeferredReadback();
+        const readSlot = slots.find((s) => !s.inFlight);
+        if (readSlot !== undefined) {
+          readSlot.inFlight = true;
+          input.command.copyBufferToBuffer(
+            frameResult.deferredStatus.buffer,
+            frameResult.deferredStatus.offset,
+            readSlot.buffer,
+            0,
+            16
+          );
+          const ownerCap = alphaContinuationToRun.owner.tileCapacity;
+          const maxRequired = Math.max(0, Math.ceil(traceRec.maxTiles / Math.max(1, ownerCap)));
+          const slotsRef = slots;
+          readSlot.pending = input.command.gpuDone
+            .then(async () => {
+              if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
+                return;
+              }
+              await readSlot.buffer.mapAsync(GPUMapMode.READ);
+              try {
+                if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
+                  return;
+                }
+                const w = new Uint32Array(readSlot.buffer.getMappedRange());
+                const deferredTiles = w[0]!;
+                const overflowLanes = w[1]!;
+                this.alphaLastDeferredTiles = deferredTiles;
+                this.alphaLastOverflowLanes = overflowLanes;
+                if (deferredTiles === 0) {
+                  if (this.alphaObservedDeferredSlices > 0) {
+                    this.alphaZeroDeferredStreak++;
+                    if (this.alphaZeroDeferredStreak >= 4) {
+                      this.alphaObservedDeferredSlices = 0;
+                      this.alphaZeroDeferredStreak = 0;
+                    }
+                  }
+                } else {
+                  this.alphaZeroDeferredStreak = 0;
+                  const needed = Math.ceil(deferredTiles / Math.max(1, ownerCap));
+                  this.alphaObservedDeferredSlices = Math.min(maxRequired, needed);
+                }
+              } finally {
+                readSlot.buffer.unmap();
+              }
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              readSlot.inFlight = false;
+            });
+        }
       }
       this.lastAlphaTelemetry = {
         active: true,
@@ -1225,7 +1349,9 @@ export class SolidGlassRefractionPass {
         encodedSlices: frameResult.encodedSlices,
         deferredSlices: frameResult.deferredSlices,
         wavesPerSlice: frameResult.wavesPerSlice,
-        scratchBytes: alphaContinuationToRun.owner.byteLength
+        scratchBytes: alphaContinuationToRun.owner.byteLength,
+        lastDeferredTiles: this.alphaLastDeferredTiles,
+        lastOverflowLanes: this.alphaLastOverflowLanes
       };
       input.onAlphaContinuationEncoded?.(frameResult, traceRec.buf, res.indirectArgsBuf);
     } else if (withCwbvh && traceEntry?.pipeline !== undefined && traceG0 !== null && traceG1 !== null) {

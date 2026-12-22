@@ -692,24 +692,23 @@ async function runPart1ControlsAndTiming(device) {
       assert.equal(glassPass.allocatedBytes, bytesClosed);
     }
 
-    // 1F. ABBA multi-slice timing (0 deferred slices vs 3 deferred slices on 0-candidate and active-candidate inputs)
+    // 1F. ABBA multi-slice timing + empty-slice component attribution (pass split/copies vs empty waves vs 2-route materials)
     let abba = null;
     if (device.features.has("timestamp-query")) {
-      const measureAbba = async (globals, totalTiles, label) => {
-        const legs = Array.from({ length: 3 }, () => [0, 3, 3, 0]).flat();
+      const measurePairAbba = async (globals, totalTiles, label, matOwner, legA, legB) => {
+        const legs = Array.from({ length: 3 }, () => [legA, legB, legB, legA]).flat();
         const qset = device.createQuerySet({ type: "timestamp", count: legs.length * 2 });
         const resolved = buf(`ts-${label}`, legs.length * 16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
         const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
         const encodeMs = [];
         try {
           clearDepth65(cmd.gpu_encoder, false);
-          // Warmup
-          continuation.encodeFrame(cmd, query, materials, globals, argsTwoTiles, totalTiles, 6, shadowOpts, undefined, 0);
-          continuation.encodeFrame(cmd, query, materials, globals, argsTwoTiles, totalTiles, 6, shadowOpts, undefined, 3);
-          for (const [i, defSlices] of legs.entries()) {
+          continuation.encodeFrame(cmd, query, matOwner, globals, argsTwoTiles, totalTiles, legA.waves, shadowOpts, undefined, legA.defSlices);
+          continuation.encodeFrame(cmd, query, matOwner, globals, argsTwoTiles, totalTiles, legB.waves, shadowOpts, undefined, legB.defSlices);
+          for (const [i, cfg] of legs.entries()) {
             cmd.gpu_encoder.beginComputePass({ timestampWrites: { querySet: qset, beginningOfPassWriteIndex: i * 2 } }).end();
             const t0 = performance.now();
-            continuation.encodeFrame(cmd, query, materials, globals, argsTwoTiles, totalTiles, 6, shadowOpts, undefined, defSlices);
+            continuation.encodeFrame(cmd, query, matOwner, globals, argsTwoTiles, totalTiles, cfg.waves, shadowOpts, undefined, cfg.defSlices);
             encodeMs.push(performance.now() - t0);
             cmd.gpu_encoder.beginComputePass({ timestampWrites: { querySet: qset, endOfPassWriteIndex: i * 2 + 1 } }).end();
           }
@@ -721,14 +720,18 @@ async function runPart1ControlsAndTiming(device) {
           const diff = (vals) => Array.from({ length: legs.length / 4 }, (_, g) =>
             Number(((vals[g * 4 + 1] + vals[g * 4 + 2] - vals[g * 4] - vals[g * 4 + 3]) * 0.5).toFixed(4))
           );
-          const leg0Mean = gpuMs.filter((_, i) => legs[i] === 0).reduce((a, b) => a + b, 0) / 6;
-          const leg3Mean = gpuMs.filter((_, i) => legs[i] === 3).reduce((a, b) => a + b, 0) / 6;
+          const isB = (i) => i % 4 === 1 || i % 4 === 2;
+          const legAMean = gpuMs.filter((_, i) => !isB(i)).reduce((a, b) => a + b, 0) / 6;
+          const legBMean = gpuMs.filter((_, i) => isB(i)).reduce((a, b) => a + b, 0) / 6;
+          const encAMean = encodeMs.filter((_, i) => !isB(i)).reduce((a, b) => a + b, 0) / 6;
+          const encBMean = encodeMs.filter((_, i) => isB(i)).reduce((a, b) => a + b, 0) / 6;
           return {
-            wavesPerSlice: 6,
-            leg0SliceMeanGpuMs: Number(leg0Mean.toFixed(4)),
-            leg4SliceMeanGpuMs: Number(leg3Mean.toFixed(4)),
-            extra3SlicesAbbaGpuMs: diff(gpuMs),
-            extra3SlicesAbbaEncodeMs: diff(encodeMs),
+            legAMeanGpuMs: Number(legAMean.toFixed(4)),
+            legBMeanGpuMs: Number(legBMean.toFixed(4)),
+            legAMeanEncodeMs: Number(encAMean.toFixed(4)),
+            legBMeanEncodeMs: Number(encBMean.toFixed(4)),
+            abbaDeltaGpuMs: diff(gpuMs),
+            abbaDeltaEncodeMs: diff(encodeMs),
           };
         } finally {
           if (!cmd.closed) cmd.abort();
@@ -739,13 +742,205 @@ async function runPart1ControlsAndTiming(device) {
         { buffer: paramsNoAlpha }, gbuf.createView(), depth.createView(), opaqueDepth.createView(),
         tiles.createView(), { buffer: records }, { buffer: envBuf },
       ].map((resource, binding) => ({ binding, resource }));
-      abba = {
-        noCandidates: await measureAbba(globalsNoAlpha, 4, "noalpha"),
-        active5Layer: await measureAbba(globalsHole, 4, "active"),
-      };
+
+      // Build a 2-route coverage-only GiSceneMaterials (2 distinct bindingSet IDs) to measure multi-route dispatch cost.
+      const matMask2 = new StandardMaterial();
+      matMask2.texture_albedo = Texture.fromImageSource(maskImage.source);
+      matMask2.transparency_mode = TransparencyMode.AlphaTested;
+      matMask2.alpha_cutoff = 0.25;
+      const materials2Route = await GiSceneMaterials.create(
+        device,
+        { publication: { materialSlotCount: 3 }, valid: true, isCurrent: () => true, release() {}, releaseAfter: () => Promise.resolve() },
+        [
+          { slot: 0, bindingSet: 0, material: null, materialConstants: null, coverage: null, coverageConstants: null, emissionBound: 0 },
+          { slot: 1, bindingSet: maskSet.id, material: null, materialConstants: null, coverage: resolvedMask.coverage, coverageConstants: covConsts, emissionBound: 0 },
+          { slot: 2, bindingSet: maskSet.id + 1, material: null, materialConstants: null, coverage: resolvedMask.coverage, coverageConstants: covConsts, emissionBound: 0 },
+        ],
+        16384,
+        8 * 1024 * 1024,
+        accounting,
+        true
+      );
+      try {
+        assert.deepEqual(materials2Route.routeCounts, [0, 2], "2-route coverage materials must compile 2 coverage routes");
+        const noCandTotal = await measurePairAbba(globalsNoAlpha, 4, "noalpha-total", materials, { defSlices: 0, waves: 6 }, { defSlices: 3, waves: 6 });
+        const noCandSliceShellOnly = await measurePairAbba(globalsNoAlpha, 4, "noalpha-shell", materials, { defSlices: 0, waves: 0 }, { defSlices: 3, waves: 0 });
+        const noCandPass0WavesOnly = await measurePairAbba(globalsNoAlpha, 4, "noalpha-p0w6", materials, { defSlices: 0, waves: 0 }, { defSlices: 0, waves: 6 });
+        const noCand3SliceWavesOnly = await measurePairAbba(globalsNoAlpha, 4, "noalpha-s3w6", materials, { defSlices: 3, waves: 0 }, { defSlices: 3, waves: 6 });
+        const noCand2RouteTotal = await measurePairAbba(globalsNoAlpha, 4, "noalpha-2r-total", materials2Route, { defSlices: 0, waves: 6 }, { defSlices: 3, waves: 6 });
+        const active5Layer = await measurePairAbba(globalsHole, 4, "active", materials, { defSlices: 0, waves: 6 }, { defSlices: 3, waves: 6 });
+        abba = {
+          noCandidates: {
+            wavesPerSlice: 6,
+            leg0SliceMeanGpuMs: noCandTotal.legAMeanGpuMs,
+            leg4SliceMeanGpuMs: noCandTotal.legBMeanGpuMs,
+            extra3SlicesAbbaGpuMs: noCandTotal.abbaDeltaGpuMs,
+            extra3SlicesAbbaEncodeMs: noCandTotal.abbaDeltaEncodeMs,
+          },
+          emptySliceAttribution: {
+            shell3SlicesZeroWaves: noCandSliceShellOnly,
+            pass0SixEmptyWaves: noCandPass0WavesOnly,
+            fourSlices24EmptyWavesVs0Waves: noCand3SliceWavesOnly,
+            twoRouteExtra3Slices: noCand2RouteTotal,
+          },
+          active5Layer: {
+            wavesPerSlice: 6,
+            leg0SliceMeanGpuMs: active5Layer.legAMeanGpuMs,
+            leg4SliceMeanGpuMs: active5Layer.legBMeanGpuMs,
+            extra3SlicesAbbaGpuMs: active5Layer.abbaDeltaGpuMs,
+            extra3SlicesAbbaEncodeMs: active5Layer.abbaDeltaEncodeMs,
+          },
+        };
+      } finally {
+        await device.queue.onSubmittedWorkDone();
+        await materials2Route.retire();
+      }
     }
 
-    return {
+      // 1G. High-coverage > 1,024 tiles (1,280 tiles = 81,920 px > old 3.2% 1080p cap!) non-truncation proof:
+      //     Using tileCapacity = 256 without explicit maxDeferredSlices forces dynamic scaling to >= 4 deferred slices
+      //     (exceeding old DEFAULT_MAX_DEFERRED_SLICES=3) and MUST leave 0 pixels stuck in GLASS_DEFERRED!
+      let highCoverageResult = null;
+      {
+        const hcW = 320, hcH = 256; // 40 x 32 = 1,280 8x8 tiles (81,920 glass pixels)
+        const hcTiles = (hcW / 8) * (hcH / 8);
+        const hcPass = new SolidGlassRefractionPass(device, accounting);
+        const hcGbuf = tex("rgba32uint", hcW, hcH, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
+        const hcDepth = tex("depth32float", hcW, hcH, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT);
+        const hcOpaqueDepth = tex("depth32float", hcW, hcH, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT);
+        const hcHdrIn = tex("rgba16float", hcW, hcH, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC);
+        const hcHdrOut = tex("rgba16float", hcW, hcH, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC);
+        const hcRowBytes = Math.ceil((hcW * 16) / 256) * 256;
+        const hcGbufInit = new Uint32Array((hcRowBytes / 4) * hcH);
+        for (let y = 0; y < hcH; y++) {
+          for (let x = 0; x < hcW; x++) {
+            const o = y * (hcRowBytes / 4) + x * 4;
+            hcGbufInit[o] = 0x00007fff;
+            hcGbufInit[o + 1] = 0x00007fff;
+            hcGbufInit[o + 2] = 0x00ffffff;
+            hcGbufInit[o + 3] = 0xffff0000;
+          }
+        }
+        device.queue.writeTexture({ texture: hcGbuf }, hcGbufInit, { bytesPerRow: hcRowBytes }, [hcW, hcH]);
+        const hcOpticsWords = new Uint32Array(opticsWords);
+        new Float32Array(hcOpticsWords.buffer)[4] = 0.15; // > 0.05 m solid glass bypasses thin-slab sky shortcut -> forces 100% 3D Core8 trace on all 1,280 tiles!
+        const hcOptics = buf("hc-optics", hcOpticsWords.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, hcOpticsWords);
+        // Camera rays point +X through the 5-layer hole stack (y = 0.25, z = 0.5) for ALL 1,280 tiles!
+        const hcInvVP = new Float32Array([0, 0.0005, 0, 0, 0, 0, 0.0005, 0, 1, 0, 0, 0, 0, 0.25, 0.5, 1]);
+        const hcVP = new Float32Array([0, 0, 1, 0, 1000, 0, 0, 0, 0, 1000, 0, 0, -250, -500, 0, 1]);
+        try {
+          await hcPass.prepare({
+            withCwbvh: true, withFog: false, lightingTerms: false, withSharc: false,
+            alphaContinuation: { tileCapacity: 256, bankCount, waveCapacity: 6, maxDeferredTiles: hcTiles },
+          });
+          let capturedRecords = null;
+          for (let frame = 0; frame < 6; frame++) {
+            const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+            const rpass = cmd.gpu_encoder.beginRenderPass({
+              colorAttachments: [],
+              depthStencilAttachment: { view: hcDepth.createView(), depthClearValue: 0.5, depthLoadOp: "clear", depthStoreOp: "store" },
+            });
+            rpass.end();
+            const rpassOp = cmd.gpu_encoder.beginRenderPass({
+              colorAttachments: [],
+              depthStencilAttachment: { view: hcOpaqueDepth.createView(), depthClearValue: 0.0, depthLoadOp: "clear", depthStoreOp: "store" },
+            });
+            rpassOp.end();
+            const ok = hcPass.encode({
+              command: cmd,
+              width: hcW,
+              height: hcH,
+              inverseViewProjection: hcInvVP,
+              viewProjection: hcVP,
+              cameraPosition: [-1, 0.25, 0.5],
+              preExposure: 1.0,
+              sunDirection: [0, 1, 0],
+              sunActive: false,
+              sunIrradiance: [0, 0, 0],
+              skyScale: 0,
+              glassGbuf: hcGbuf,
+              glassDepth: hcDepth,
+              opaqueHdr: hcHdrIn,
+              opaqueDepth: hcOpaqueDepth,
+              outputHdr: hcHdrOut,
+              shadowQuery: query,
+              shadowOpticsBuffer: hcOptics,
+              maxActiveTilesHint: hcTiles,
+              hasMaskedMaterials: true,
+              coverageMaterials: { materials, revision: 1, identity: 1, acquireVtQueryFeedback: () => undefined },
+              alphaContinuationTileCapacity: 256,
+              alphaContinuationWaves: 6,
+              onAlphaContinuationEncoded: (_res, recBuf) => { capturedRecords = recBuf; },
+            });
+            assert.equal(ok, true, "high-coverage encode must succeed");
+            cmd.finish();
+            await cmd.gpuDone;
+            // Allow microtask readback to update dynamic deferred slice count
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          const tel = { ...hcPass.lastAlphaContinuationTelemetry };
+          assert.ok(tel.deferredSlices >= 4, `High-coverage 1,280 tiles (cap=256) must scale beyond old 3-slice cap, got ${JSON.stringify(tel)}`);
+          assert.ok(capturedRecords !== null);
+          const totalPixels = hcTiles * 64;
+          const countPipe = await device.createComputePipelineAsync({
+            layout: "auto",
+            compute: {
+              module: device.createShaderModule({
+                code: /* wgsl */ `
+                  @group(0) @binding(0) var<storage, read> recs: array<vec4u>;
+                  @group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>>;
+                  @compute @workgroup_size(64)
+                  fn main(@builtin(global_invocation_id) id: vec3u) {
+                    if (id.x >= ${totalPixels}u) { return; }
+                    let base = id.x * 5u;
+                    let code = recs[base].y;
+                    let ord = recs[base + 3u].y;
+                    if (code == ${GLASS_DEFERRED}u) { atomicAdd(&counts[0], 1u); }
+                    else if (code == ${GLASS_UNRESOLVED}u) { atomicAdd(&counts[1], 1u); }
+                    else if (ord == 5u) { atomicAdd(&counts[2], 1u); }
+                  }
+                `
+              }),
+              entryPoint: "main"
+            }
+          });
+          const countBuf = buf("hc-counts", 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+          const countEnc = device.createCommandEncoder();
+          countEnc.clearBuffer(countBuf);
+          const countPass = countEnc.beginComputePass();
+          countPass.setPipeline(countPipe);
+          countPass.setBindGroup(0, device.createBindGroup({
+            layout: countPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: capturedRecords } },
+              { binding: 1, resource: { buffer: countBuf } }
+            ]
+          }));
+          countPass.dispatchWorkgroups(Math.ceil(totalPixels / 64));
+          countPass.end();
+          device.queue.submit([countEnc.finish()]);
+          const [deferredStuck, unresolvedCount, settledBacking] = await readBufferU32(device, countBuf);
+          assert.equal(deferredStuck, 0, `High-coverage 1,280 tiles must leave 0 GLASS_DEFERRED pixels, got ${deferredStuck} (tel=${JSON.stringify(tel)})`);
+          assert.equal(unresolvedCount, 0, `High-coverage 1,280 tiles must leave 0 GLASS_UNRESOLVED pixels, got ${unresolvedCount}`);
+          assert.equal(settledBacking, totalPixels, `All ${totalPixels} high-coverage glass pixels must settle to opaque backing instance 5, got ${settledBacking}`);
+          highCoverageResult = {
+            viewport: `${hcW}x${hcH}`,
+            activeTiles: hcTiles,
+            totalPixels,
+            tileCapacity: tel.tileCapacity,
+            encodedSlices: tel.encodedSlices,
+            deferredSlices: tel.deferredSlices,
+            lastDeferredTiles: tel.lastDeferredTiles,
+            deferredStuck,
+            settledBacking,
+          };
+        } finally {
+          await device.queue.onSubmittedWorkDone();
+          hcPass.destroy();
+        }
+      }
+
+      return {
       coverageOnlyRoutes: materials.routeCounts,
       coldStartCompileMs: Number(coldStartCompileMs.toFixed(2)),
       scratchBytesTile1: continuation.byteLength,
@@ -756,6 +951,7 @@ async function runPart1ControlsAndTiming(device) {
       budgetExhaustedPending: exhaustedPending,
       noCandidatesBitExact: true,
       abbaMultiSlice: abba,
+      highCoverageNonTruncation: highCoverageResult,
     };
   } finally {
     await device.queue.onSubmittedWorkDone();
@@ -1126,10 +1322,262 @@ async function runPart2ProductionRenderer() {
     }
   };
 
+  // Part 2B — Real Production `Renderer` Full-Frame ABBA (GI OFF & GI ON) at 640x360 (3,600 8x8 tiles > 1,024!):
+  //   Compares "noMask" vs "maskedZeroCandidates" (proves 0 empty deferred slices!) and "maskedZeroCandidates" vs "activeMultiSlice"
+  //   (proves automatic multi-slice scaling > tileCapacity=1024 without truncation).
+  const runFullFrameAbba = async (giEnabled) => {
+    const FW = 640, FH = 360; // 80 x 45 = 3,600 8x8 tiles (> 1,024 single-slice capacity!)
+    const canvas = new OffscreenCanvas(FW, FH);
+    const renderer = new Renderer({
+      enableVsm: true,
+      autoExposure: false,
+      fixedExposure: 1,
+      ambientOcclusion: { enabled: false },
+      screenSpaceReflections: { enabled: false },
+      globalIllumination: { enabled: giEnabled },
+      imageTextureKernels: await evaluationImageKernels(),
+    });
+    const targets = [];
+    const errors = [];
+    try {
+      await renderer.initialize({ context: canvas.getContext("webgpu") });
+      renderer.device.addEventListener("uncapturederror", (e) => errors.push(e.error.message));
+      renderer.resize(FW, FH);
+      renderer.bloom_enabled = false;
+      renderer.fsr3_enabled = false;
+      renderer.setToneMapping("neutral");
+
+      const makeSceneView = (mode) => {
+        const scene = new Scene();
+        scene.physical_environment.setSource("physical");
+        scene.physical_environment.setSolarEnabled(false);
+        const glassMat = new StandardMaterial();
+        glassMat.diffuse_color.set(1, 1, 1, 1);
+        glassMat.roughness_factor = 0.02;
+        glassMat.ior = 1.5;
+        glassMat.transmission_factor = 1.0;
+        glassMat.attenuation_color.set(1, 1, 1, 1);
+        glassMat.attenuation_distance = 100.0;
+        glassMat.thickness_factor = 0.5;
+        const prism = Mesh.from(buildWedgePrismGeometry(1.4, 0.9, 0.35, -0.25, (18 * Math.PI) / 180), glassMat);
+        prism.position.set(0, 1.5, 1.0);
+        scene.add(prism);
+
+        const backMat = new StandardMaterial();
+        backMat.diffuse_color.set(0.05, 1.0, 0.1, 1.0);
+        backMat.emissive_factor.set(0.04, 2.8, 0.08, 1.0);
+        backMat.roughness_factor = 0.8;
+        backMat.draw_side = DrawSide.Double;
+        const backing = Mesh.from(new BoxGeometry(10.0, 6.0, 0.1), backMat);
+        backing.position.set(-0.6, 1.5, -2.8);
+        scene.add(backing);
+
+        if (mode === "zero-cand" || mode === "active-multi") {
+          const leafMat = new StandardMaterial();
+          leafMat.diffuse_color.set(1.0, 0.05, 0.05, 1.0);
+          leafMat.emissive_factor.set(2.8, 0.04, 0.04, 1.0);
+          leafMat.roughness_factor = 0.8;
+          leafMat.texture_albedo = texA;
+          leafMat.transparency_mode = TransparencyMode.AlphaTested;
+          leafMat.alpha_cutoff = 0.5;
+          leafMat.draw_side = DrawSide.Double;
+          if (mode === "zero-cand") {
+            const off = Mesh.from(buildTexturedQuadGeometry(0.5, 0.5, "r018-glass-off-mask"), leafMat);
+            off.position.set(0, 1.5, 12.0); // behind camera -> 0 alpha candidates hit by glass!
+            scene.add(off);
+          } else {
+            // Giant 2-layer alpha panel covering the entire refracted frustum -> > 1,024 tiles overflow Pass 0!
+            const q = buildTexturedQuadGeometry(6.0, 4.0, "r018-glass-full-mask");
+            const m1 = Mesh.from(q, leafMat);
+            m1.position.set(-0.5, 1.5, -1.6);
+            const m2 = Mesh.from(q, leafMat);
+            m2.position.set(-0.5, 1.5, -1.8);
+            scene.add(m1);
+            scene.add(m2);
+          }
+        }
+        const camera = new PerspectiveCamera({ aspect: FW / FH, fov: 36 });
+        camera.position.set(0, 1.5, 2.5);
+        camera.lookAt({ x: 0, y: 1.5, z: 1.0 });
+        camera.update();
+        const target = renderer.device.createTexture({
+          size: [FW, FH],
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+        targets.push(target);
+        const view = renderer.createView({ scene, camera, target, fixedExposure: 1, temporal: false });
+        return { scene, view };
+      };
+
+      const sNoMask = makeSceneView("no-mask");
+      const sZero = makeSceneView("zero-cand");
+      const sActive = makeSceneView("active-multi");
+      await Promise.all([renderer.prepare(sNoMask.scene), renderer.prepare(sZero.scene), renderer.prepare(sActive.scene)]);
+
+      const waitReady = async (scene, view, expectAlpha) => {
+        const deadline = performance.now() + 30000;
+        while (performance.now() < deadline) {
+          const goal = renderer.frame_count + 2;
+          while (renderer.frame_count < goal) {
+            renderer.render(view);
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          await renderer.device.queue.onSubmittedWorkDone();
+          const world = renderer.worldStates?.get(scene);
+          const vs = renderer.viewStates.get(view);
+          const owner = giEnabled ? world?.gi : world?.shadowAccel;
+          const queryReady = owner?.activeShadowQuery?.shadowInlineReady === true;
+          const active = vs?.solidGlassRefraction?.lastAlphaContinuationTelemetry?.active === true;
+          if (queryReady && (!expectAlpha || active)) {
+            for (let i = 0; i < 6; i++) {
+              const g = renderer.frame_count + 1;
+              while (renderer.frame_count < g) {
+                renderer.render(view);
+                await new Promise((r) => setTimeout(r, 4));
+              }
+              await renderer.device.queue.onSubmittedWorkDone();
+            }
+            return vs;
+          }
+        }
+        throw new Error(`Glass full-frame ABBA timeout (gi=${giEnabled}, expectAlpha=${expectAlpha})`);
+      };
+
+      await waitReady(sNoMask.scene, sNoMask.view, false);
+      const vsZero = await waitReady(sZero.scene, sZero.view, true);
+      const vsActive = await waitReady(sActive.scene, sActive.view, true);
+
+      const measurePair = async (viewA, viewB) => {
+        const dev = renderer.device;
+        const hasTs = dev.features.has("timestamp-query");
+        const qset = hasTs ? dev.createQuerySet({ type: "timestamp", count: 2 }) : null;
+        const resolveBuf = hasTs ? dev.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+        const readBuf = hasTs ? dev.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+        let track = null;
+        const origCreateEnc = dev.createCommandEncoder.bind(dev);
+        dev.createCommandEncoder = function patchedCreateEnc(desc) {
+          const enc = origCreateEnc(desc);
+          const origBegin = enc.beginComputePass.bind(enc);
+          const origFinish = enc.finish.bind(enc);
+          enc.beginComputePass = (pd) => {
+            if (track && track.inTarget && !track.internalStamp) track.computePasses++;
+            return origBegin(pd);
+          };
+          enc.finish = (fd) => {
+            if (track && track.stamped && hasTs) {
+              enc.resolveQuerySet(qset, 0, 2, resolveBuf, 0);
+              enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 16);
+            }
+            return origFinish(fd);
+          };
+          return enc;
+        };
+        const passA = renderer.viewStates.get(viewA).solidGlassRefraction;
+        const passB = renderer.viewStates.get(viewB).solidGlassRefraction;
+        const origA = passA.encode.bind(passA);
+        const origB = passB.encode.bind(passB);
+        const wrap = (fn) => function wrapped(inp) {
+          if (!track) return fn(inp);
+          const enc = inp?.command?.gpu_encoder;
+          if (hasTs && enc) {
+            track.internalStamp = true;
+            enc.beginComputePass({ timestampWrites: { querySet: qset, beginningOfPassWriteIndex: 0 } }).end();
+            track.internalStamp = false;
+            track.stamped = true;
+          }
+          track.inTarget = true;
+          const t0 = performance.now();
+          const r = fn(inp);
+          track.cpuMs = performance.now() - t0;
+          track.inTarget = false;
+          if (hasTs && enc) {
+            track.internalStamp = true;
+            enc.beginComputePass({ timestampWrites: { querySet: qset, endOfPassWriteIndex: 1 } }).end();
+            track.internalStamp = false;
+          }
+          return r;
+        };
+        passA.encode = wrap(origA);
+        passB.encode = wrap(origB);
+        const runOne = async (v, collect) => {
+          track = collect ? { inTarget: false, internalStamp: false, stamped: false, computePasses: 0, cpuMs: 0 } : null;
+          const g = renderer.frame_count + 1;
+          while (renderer.frame_count < g) {
+            renderer.render(v);
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          const doneTrack = track;
+          track = null;
+          await dev.queue.onSubmittedWorkDone();
+          if (!doneTrack) return null;
+          let gpuMs = null;
+          if (hasTs && doneTrack.stamped) {
+            await readBuf.mapAsync(GPUMapMode.READ);
+            const ticks = new BigUint64Array(readBuf.getMappedRange().slice(0));
+            readBuf.unmap();
+            gpuMs = Number((Number(ticks[1] - ticks[0]) / 1e6).toFixed(4));
+          }
+          return { gpuMs, cpuMs: Number(doneTrack.cpuMs.toFixed(4)), computePasses: doneTrack.computePasses };
+        };
+        try {
+          for (let i = 0; i < 4; i++) {
+            await runOne(viewA, false);
+            await runOne(viewB, false);
+          }
+          const pattern = ["A", "B", "B", "A", "A", "B", "B", "A", "A", "B", "B", "A"];
+          const legs = [];
+          for (const leg of pattern) legs.push({ leg, ...(await runOne(leg === "A" ? viewA : viewB, true)) });
+          const pick = (leg, k) => legs.filter((x) => x.leg === leg).map((x) => x[k]);
+          const mean = (arr) => Number((arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length)).toFixed(4));
+          const delta = (k) => [0, 1, 2].map((g) => Number((((legs[g * 4 + 1][k] + legs[g * 4 + 2][k]) - (legs[g * 4][k] + legs[g * 4 + 3][k])) * 0.5).toFixed(4)));
+          return {
+            legA: { meanGpuMs: hasTs ? mean(pick("A", "gpuMs")) : null, meanCpuMs: mean(pick("A", "cpuMs")), computePasses: Math.max(...pick("A", "computePasses")) },
+            legB: { meanGpuMs: hasTs ? mean(pick("B", "gpuMs")) : null, meanCpuMs: mean(pick("B", "cpuMs")), computePasses: Math.max(...pick("B", "computePasses")) },
+            abbaDeltaGpuMs: hasTs ? delta("gpuMs") : null,
+            abbaDeltaCpuMs: delta("cpuMs"),
+          };
+        } finally {
+          passA.encode = origA;
+          passB.encode = origB;
+          dev.createCommandEncoder = origCreateEnc;
+          qset?.destroy();
+          resolveBuf?.destroy();
+          readBuf?.destroy();
+        }
+      };
+
+      const noMaskVsZeroCand = await measurePair(sNoMask.view, sZero.view);
+      const zeroCandVsActiveMulti = await measurePair(sZero.view, sActive.view);
+      assert.deepEqual(errors, [], `Glass full-frame ABBA errors (gi=${giEnabled}): ${errors.join("; ")}`);
+
+      const zeroTel = { ...vsZero.solidGlassRefraction.lastAlphaContinuationTelemetry };
+      const activeTel = { ...vsActive.solidGlassRefraction.lastAlphaContinuationTelemetry };
+      assert.equal(zeroTel.deferredSlices, 0, `Glass maskedZeroCandidates must encode 0 deferred slices (gi=${giEnabled}), got ${JSON.stringify(zeroTel)}`);
+      assert.equal(zeroTel.lastDeferredTiles, 0, `Glass maskedZeroCandidates must report 0 deferred tiles (gi=${giEnabled}), got ${JSON.stringify(zeroTel)}`);
+      assert.ok(activeTel.lastDeferredTiles > 0 && activeTel.deferredSlices >= 1, `Glass activeMultiSlice (640x360) must spill and auto-scale deferredSlices >= 1 (gi=${giEnabled}), got ${JSON.stringify(activeTel)}`);
+      assert.equal(zeroCandVsActiveMulti.legB.computePasses, 3, `Fused multi-slice SolidGlassRefractionPass must stay at exactly 3 compute passes (Classify + Trace+Slices + Shade), got ${zeroCandVsActiveMulti.legB.computePasses}`);
+
+      return {
+        giEnabled,
+        viewport: `${FW}x${FH}`,
+        zeroTel,
+        activeTel,
+        noMaskVsMaskedZeroCand: noMaskVsZeroCand,
+        maskedZeroCandVsActiveMultiSlice: zeroCandVsActiveMulti,
+      };
+    } finally {
+      for (const t of targets) t.destroy();
+      await renderer.destroy();
+    }
+  };
+
   try {
     const giOff = await runMode(false, true);
     const giOn = await runMode(true, false);
-    return { giOff, giOn, images };
+    const fullFrameAbbaGiOff = await runFullFrameAbba(false);
+    const fullFrameAbbaGiOn = await runFullFrameAbba(true);
+    return { giOff, giOn, fullFrameAbbaGiOff, fullFrameAbbaGiOn, images };
   } finally {
     releaseFixtureTexture(texA);
     releaseFixtureTexture(texB);

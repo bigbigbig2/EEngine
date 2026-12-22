@@ -29,6 +29,7 @@ import {
   FOG_ALPHA_RAY_PAYLOAD_VEC4S,
   FOG_LOCAL_VOLUME_BYTES,
   VOLUMETRIC_FOG_INTEGRATE_WGSL,
+  VOLUMETRIC_FOG_RESET_ALPHA_STEP_WGSL,
   VOLUMETRIC_FOG_RESOLVE_ALPHA_WGSL,
   volumetricFogInjectScatterWgsl,
 } from "../../shaders/atmosphere/volumetric_fog.js";
@@ -101,6 +102,20 @@ export interface FogAlphaResolveTelemetry {
   readonly maxRays: number;
   readonly maxFroxels: number;
   readonly scratchBytes: number;
+  readonly encodedOverflowPasses: number;
+  readonly lastPendingRays: number;
+  readonly lastOverflowBricks: number;
+  readonly lastRemainingOverflowBricks: number;
+  readonly encodedComputePasses: number;
+}
+
+const FOG_ALPHA_MAX_OVERFLOW_BRICKS = 24576;
+const FOG_ALPHA_MAX_OVERFLOW_PASSES = 32;
+
+interface FogAlphaReadbackSlot {
+  readonly buffer: GPUBuffer;
+  inFlight: boolean;
+  pending: Promise<void>;
 }
 
 interface FogAlphaQueueState {
@@ -110,12 +125,21 @@ interface FogAlphaQueueState {
   readonly state: GPUBuffer;
   readonly args: GPUBuffer;
   readonly argsReset: GPUBuffer;
-  readonly cfg: GPUBuffer;
+  readonly ovDispatchArgs: GPUBuffer;
+  readonly cfgFull: GPUBuffer;
+  readonly cfgOvAtoB: GPUBuffer;
+  readonly cfgOvBtoA: GPUBuffer;
+  readonly resetPass0ToA: GPUBuffer;
+  readonly resetOvAtoB: GPUBuffer;
+  readonly resetOvBtoA: GPUBuffer;
+  readonly readbackSlots: readonly FogAlphaReadbackSlot[];
   readonly maxRays: number;
   readonly maxFroxels: number;
+  readonly maxBricks: number;
   readonly froxelVec4Base: number;
   readonly bytes: number;
   readonly handles: ResourceHandle[];
+  retired: boolean;
 }
 
 export interface FogFrame {
@@ -174,15 +198,26 @@ export class FogView {
   private integratePipeline: PreparedComputePipeline | null = null;
   private integratePrepared = false;
   private resolveAlphaPipeline: PreparedComputePipeline | null = null;
+  private resetAlphaStepPipeline: PreparedComputePipeline | null = null;
   private resolveAlphaPrepared = false;
   private alphaQueue: FogAlphaQueueState | null = null;
   private alphaQueuePending: Promise<void> | null = null;
   private alphaQueueKey = "";
+  private alphaOverflowPasses = 0;
+  private alphaZeroOverflowStreak = 0;
+  private alphaLastPendingRays = 0;
+  private alphaLastOverflowBricks = 0;
+  private alphaLastRemainingOverflowBricks = 0;
   private alphaTelemetry: FogAlphaResolveTelemetry = {
     active: false,
     maxRays: 0,
     maxFroxels: 0,
     scratchBytes: 0,
+    encodedOverflowPasses: 0,
+    lastPendingRays: 0,
+    lastOverflowBricks: 0,
+    lastRemainingOverflowBricks: 0,
+    encodedComputePasses: 0,
   };
 
   private readonly parametersBuffer: GPUBuffer;
@@ -327,32 +362,65 @@ export class FogView {
   }
 
   private destroyAlphaQueue(queue: FogAlphaQueueState, fence?: Promise<unknown>): void {
+    queue.retired = true;
     const releaseBuffers = (): void => {
       queue.rays.destroy();
       queue.entries.destroy();
       queue.state.destroy();
       queue.args.destroy();
       queue.argsReset.destroy();
-      queue.cfg.destroy();
+      queue.ovDispatchArgs.destroy();
+      queue.cfgFull.destroy();
+      queue.cfgOvAtoB.destroy();
+      queue.cfgOvBtoA.destroy();
+      queue.resetPass0ToA.destroy();
+      queue.resetOvAtoB.destroy();
+      queue.resetOvBtoA.destroy();
+      for (const slot of queue.readbackSlots) {
+        try {
+          slot.buffer.unmap();
+        } catch {
+          // Ignore already unmapped staging buffers.
+        }
+        slot.buffer.destroy();
+      }
       for (const h of queue.handles) {
         this.accounting?.destroyed(h);
       }
     };
     const retireTrace = queue.alphaTrace.retire().catch(() => undefined);
-    const wait = fence !== undefined ? Promise.allSettled([fence, retireTrace]) : retireTrace;
-    void wait.then(releaseBuffers, releaseBuffers);
+    const waiters: Promise<unknown>[] = [retireTrace, ...queue.readbackSlots.map((s) => s.pending)];
+    if (fence !== undefined) {
+      waiters.push(fence);
+    }
+    void Promise.allSettled(waiters).then(releaseBuffers, releaseBuffers);
   }
 
   private retireAlphaQueue(fence?: Promise<unknown>): void {
     this.alphaQueueKey = "";
     this.alphaQueuePending = null;
+    this.alphaOverflowPasses = 0;
+    this.alphaZeroOverflowStreak = 0;
+    this.alphaLastPendingRays = 0;
+    this.alphaLastOverflowBricks = 0;
+    this.alphaLastRemainingOverflowBricks = 0;
     if (this.alphaQueue !== null) {
       const stale = this.alphaQueue;
       this.alphaQueue = null;
       this.destroyAlphaQueue(stale, fence);
       this.bindGroups.clear();
     }
-    this.alphaTelemetry = { active: false, maxRays: 0, maxFroxels: 0, scratchBytes: 0 };
+    this.alphaTelemetry = {
+      active: false,
+      maxRays: 0,
+      maxFroxels: 0,
+      scratchBytes: 0,
+      encodedOverflowPasses: 0,
+      lastPendingRays: 0,
+      lastOverflowBricks: 0,
+      lastRemainingOverflowBricks: 0,
+      encodedComputePasses: 0,
+    };
   }
 
   private ensureAlphaQueue(materialsCapacity: number): FogAlphaQueueState | null {
@@ -363,11 +431,13 @@ export class FogView {
       this.device.limits?.maxBufferSize ?? 256 * 1024 * 1024,
       this.device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024
     );
-    // Size from device limits & resident coverage capacity (never device name): up to 98,304 rays / 73,728 froxels
-    // per bounded Y/Z slab (fits 128x72x8 in 1 slab; multi-slab loop eliminates silent queue overflow at 100% canopy).
+    // Size from device limits & resident coverage capacity (never device name): up to 98,304 rays / froxels
+    // per pass; single full-grid Pass 0 handles sparse frames in 1 compute pass, while on-demand overflow
+    // brick re-entry drains 100% alpha canopy frames without static 64-slabbing or silent drops.
     const maxRaysByBuf = Math.floor(maxBinding / Math.max(GI_SCENE_RAY_BYTES, 96));
     const maxRays = Math.max(64, Math.min(98304, materialsCapacity, maxRaysByBuf));
-    const maxFroxels = Math.min(73728, maxRays);
+    const maxFroxels = maxRays;
+    const maxBricks = FOG_ALPHA_MAX_OVERFLOW_BRICKS;
     if (
       this.alphaQueue !== null &&
       this.alphaQueue.maxRays <= materialsCapacity &&
@@ -375,7 +445,7 @@ export class FogView {
     ) {
       return this.alphaQueue;
     }
-    const key = `${maxRays}/${maxFroxels}`;
+    const key = `${maxRays}/${maxFroxels}/${maxBricks}`;
     if (this.alphaQueuePending !== null && this.alphaQueueKey === key) {
       return null;
     }
@@ -403,7 +473,9 @@ export class FogView {
         };
         const raysBytes = maxRays * GI_SCENE_RAY_BYTES;
         const froxelVec4Base = maxRays * FOG_ALPHA_RAY_PAYLOAD_VEC4S;
-        const entriesBytes = (froxelVec4Base + maxFroxels * FOG_ALPHA_FROXEL_RECORD_VEC4S) * 16;
+        const overflowABase = froxelVec4Base + maxFroxels * FOG_ALPHA_FROXEL_RECORD_VEC4S;
+        const overflowBBase = overflowABase + maxBricks;
+        const entriesBytes = (overflowBBase + maxBricks) * 16;
         const stateBytes = maxRays * GI_CORE8_ALPHA_STATE_BYTES;
         const rays = track(
           this.device.createBuffer({
@@ -427,7 +499,7 @@ export class FogView {
           this.device.createBuffer({
             label: "FogView/alpha state",
             size: stateBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE,
           }),
           "FogView/alpha state",
           stateBytes
@@ -456,18 +528,74 @@ export class FogView {
           FOG_ALPHA_ARGS_BYTES
         );
         this.device.queue.writeBuffer(argsReset, 0, FOG_ALPHA_ARGS_RESET.buffer, 0, FOG_ALPHA_ARGS_BYTES);
-        const cfg = track(
+        const ovDispatchArgs = track(
           this.device.createBuffer({
-            label: "FogView/alpha cfg",
+            label: "FogView/alpha overflow dispatch",
             size: 16,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
           }),
-          "FogView/alpha cfg",
+          "FogView/alpha overflow dispatch",
           16
         );
-        this.device.queue.writeBuffer(cfg, 0, new Uint32Array([maxRays, maxFroxels, froxelVec4Base, 0]));
+        const mkUniform = (label: string, words: Uint32Array): GPUBuffer => {
+          const buf = track(
+            this.device.createBuffer({
+              label,
+              size: words.byteLength,
+              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            }),
+            label,
+            words.byteLength
+          );
+          this.device.queue.writeBuffer(buf, 0, words.buffer, words.byteOffset, words.byteLength);
+          return buf;
+        };
+        const cfgFull = mkUniform(
+          "FogView/alpha cfg full",
+          new Uint32Array([maxRays, maxFroxels, froxelVec4Base, maxBricks, 0, 0, overflowABase, 16])
+        );
+        const cfgOvAtoB = mkUniform(
+          "FogView/alpha cfg ovAtoB",
+          new Uint32Array([maxRays, maxFroxels, froxelVec4Base, maxBricks, 1, overflowABase, overflowBBase, 20])
+        );
+        const cfgOvBtoA = mkUniform(
+          "FogView/alpha cfg ovBtoA",
+          new Uint32Array([maxRays, maxFroxels, froxelVec4Base, maxBricks, 2, overflowBBase, overflowABase, 16])
+        );
+        const resetPass0ToA = mkUniform(
+          "FogView/alpha reset p0->A",
+          new Uint32Array([16, 20, 1, maxBricks])
+        );
+        const resetOvAtoB = mkUniform(
+          "FogView/alpha reset A->B",
+          new Uint32Array([16, 20, 0, maxBricks])
+        );
+        const resetOvBtoA = mkUniform(
+          "FogView/alpha reset B->A",
+          new Uint32Array([20, 16, 0, maxBricks])
+        );
+        const readbackSlots: FogAlphaReadbackSlot[] = [0, 1].map((idx) => ({
+          buffer: track(
+            this.device.createBuffer({
+              label: `FogView/alpha telemetry readback ${idx}`,
+              size: FOG_ALPHA_ARGS_BYTES,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            }),
+            `FogView/alpha telemetry readback ${idx}`,
+            FOG_ALPHA_ARGS_BYTES
+          ),
+          inFlight: false,
+          pending: Promise.resolve(),
+        }));
         const totalBytes =
-          alphaTrace.byteLength + raysBytes + entriesBytes + stateBytes + 2 * FOG_ALPHA_ARGS_BYTES + 16;
+          alphaTrace.byteLength +
+          raysBytes +
+          entriesBytes +
+          stateBytes +
+          4 * FOG_ALPHA_ARGS_BYTES +
+          16 +
+          3 * 32 +
+          3 * 16;
         const prev = this.alphaQueue;
         this.alphaQueue = {
           alphaTrace,
@@ -476,12 +604,21 @@ export class FogView {
           state,
           args,
           argsReset,
-          cfg,
+          ovDispatchArgs,
+          cfgFull,
+          cfgOvAtoB,
+          cfgOvBtoA,
+          resetPass0ToA,
+          resetOvAtoB,
+          resetOvBtoA,
+          readbackSlots,
           maxRays,
           maxFroxels,
+          maxBricks,
           froxelVec4Base,
           bytes: totalBytes,
           handles,
+          retired: false,
         };
         if (prev !== null) {
           this.destroyAlphaQueue(prev);
@@ -669,6 +806,20 @@ export class FogView {
     return this.resolveAlphaPipeline;
   }
 
+  private getResetAlphaStepPipeline(): PreparedComputePipeline {
+    if (this.resetAlphaStepPipeline === null) {
+      this.resetAlphaStepPipeline = new PreparedComputePipeline(this.device, {
+        label: "FogView/ResetAlphaStep",
+        layout: "auto",
+        compute: {
+          module: this.device.createShaderModule({ code: VOLUMETRIC_FOG_RESET_ALPHA_STEP_WGSL }),
+          entryPoint: "main",
+        },
+      });
+    }
+    return this.resetAlphaStepPipeline;
+  }
+
   private getIntegratePipeline(): PreparedComputePipeline {
     if (this.integratePipeline === null) {
       this.integratePipeline = new PreparedComputePipeline(this.device, {
@@ -734,7 +885,7 @@ export class FogView {
     await Promise.all([
       ...combos.map(([s, l, sv, gi, sc, ar]) => this.getInjectPipeline(s, l, sv, gi, sc, ar).prepare()),
       this.getIntegratePipeline().prepare(),
-      ...(alphaOpt ? [this.getResolveAlphaPipeline().prepare()] : []),
+      ...(alphaOpt ? [this.getResolveAlphaPipeline().prepare(), this.getResetAlphaStepPipeline().prepare()] : []),
     ]);
     for (const [, , , , , , key] of combos) {
       this.preparedInjectKeys.add(key);
@@ -1072,11 +1223,15 @@ export class FogView {
     let wantAlphaResolve = Boolean(
       coverage !== null &&
         alphaQueueReady !== null &&
-        (withLocalLights || !withSharedShadowVolume) &&
         encodeShadowCwbvhGroup !== undefined
     );
     let shadowCwbvhProbeGroup: GPUBindGroup | null = null;
-    let wantShadowCwbvh = Boolean(!withGiCoupling && (withLocalLights || !withSharedShadowVolume) && encodeShadowCwbvhGroup !== undefined && maxStorage >= shadowStorage);
+    let wantShadowCwbvh = Boolean(
+      !withGiCoupling &&
+        (withLocalLights || !withSharedShadowVolume || wantAlphaResolve) &&
+        encodeShadowCwbvhGroup !== undefined &&
+        maxStorage >= shadowStorage
+    );
     if (wantShadowCwbvh) {
       const probePipe = this.getInjectPipeline(
         withShadows,
@@ -1233,6 +1388,7 @@ export class FogView {
     ) {
       const feedback = coverage.acquireVtQueryFeedback(command);
       const resolvePipe = this.getResolveAlphaPipeline().requirePrepared();
+      const resetStepPipe = this.getResetAlphaStepPipeline().requirePrepared();
       const resolveGroup = this.bindGroups.create(this.device, {
         layout: resolvePipe.getBindGroupLayout(0),
         entries: [
@@ -1240,105 +1396,194 @@ export class FogView {
           { binding: 1, resource: { buffer: alphaQueueReady.entries } },
           { binding: 2, resource: { buffer: alphaQueueReady.state } },
           { binding: 3, resource: { buffer: alphaQueueReady.args } },
-          { binding: 4, resource: { buffer: alphaQueueReady.cfg } },
+          { binding: 4, resource: { buffer: alphaQueueReady.cfgFull, offset: 0, size: 16 } },
           { binding: 5, resource: writeCurrentView },
         ],
       });
       const alphaLayout = injectPipe.getBindGroupLayout(giGroupIdx + 1);
-      // Bound every Y/Z slab so froxel & ray queues can never silently overflow even at 100% alpha canopy coverage.
-      const maxRaysPerFroxel = Math.max(
-        1,
-        Math.min(8, (withLocalLights ? Math.min(frame.localLightCount, 4) : 0) + (!withSharedShadowVolume ? 1 : 0))
-      );
-      const froxelBudget = Math.max(
-        256,
-        Math.min(alphaQueueReady.maxFroxels, Math.floor(alphaQueueReady.maxRays / maxRaysPerFroxel))
-      );
-      const alignedGy = Math.ceil(gy / 4) * 4;
-      let slabY = alignedGy;
-      let slabZ = 4;
-      if (gx * gy * 4 <= froxelBudget) {
-        slabZ = Math.max(4, Math.min(gz, Math.floor(froxelBudget / (gx * gy)) & ~3));
-      } else {
-        slabZ = 4;
-        slabY = Math.max(4, Math.min(alignedGy, Math.floor(froxelBudget / (gx * 4)) & ~3));
-      }
-      let allTraced = true;
-      for (let zBase = 0; zBase < gz; zBase += slabZ) {
-        const slabDimZ = Math.min(slabZ, gz - zBase);
-        for (let yBase = 0; yBase < gy; yBase += slabY) {
-          const slabDimY = Math.min(slabY, gy - yBase);
-          command.copyBufferToBuffer(
-            alphaQueueReady.argsReset,
-            0,
-            alphaQueueReady.args,
-            0,
-            FOG_ALPHA_ARGS_BYTES
-          );
-          const slabCfg = command.allocateTransientBufferAndLoad(
-            new Uint32Array([
-              alphaQueueReady.maxRays,
-              alphaQueueReady.maxFroxels,
-              alphaQueueReady.froxelVec4Base,
-              (yBase & 0xffff) | ((zBase & 0xffff) << 16),
-            ]).buffer,
-            GPUBufferUsage.UNIFORM
-          );
-          const alphaGroup = this.device.createBindGroup({
-            layout: alphaLayout,
-            entries: [
-              { binding: 0, resource: { buffer: alphaQueueReady.rays } },
-              { binding: 1, resource: { buffer: alphaQueueReady.entries } },
-              { binding: 2, resource: { buffer: alphaQueueReady.args } },
-              { binding: 3, resource: { buffer: slabCfg } },
-            ],
-          });
-          const injectPass = beginNativeComputePass(command.gpu_encoder, 346, {
-            label: "FogView/InjectAndScatter",
-          });
-          injectPass.setPipeline(injectPipe);
-          injectPass.setBindGroup(0, group0);
-          if (group1 !== null) {
-            injectPass.setBindGroup(1, group1);
-          }
-          injectPass.setBindGroup(giGroupIdx, shadowCwbvhProbeGroup);
-          injectPass.setBindGroup(giGroupIdx + 1, alphaGroup);
-          injectPass.dispatchWorkgroups(
-            Math.ceil(gx / 4),
-            Math.ceil(slabDimY / 4),
-            Math.ceil(slabDimZ / 4)
-          );
-          injectPass.end();
+      const mkAlphaGroup = (cfgBuf: GPUBuffer) =>
+        this.bindGroups.create(this.device, {
+          layout: alphaLayout,
+          entries: [
+            { binding: 0, resource: { buffer: alphaQueueReady.rays } },
+            { binding: 1, resource: { buffer: alphaQueueReady.entries } },
+            { binding: 2, resource: { buffer: alphaQueueReady.args } },
+            { binding: 3, resource: { buffer: cfgBuf } },
+          ],
+        });
+      const alphaGroupFull = mkAlphaGroup(alphaQueueReady.cfgFull);
+      const overflowPasses = this.alphaOverflowPasses;
+      const alphaGroupOvAtoB = overflowPasses > 0 ? mkAlphaGroup(alphaQueueReady.cfgOvAtoB) : null;
+      const alphaGroupOvBtoA = overflowPasses > 1 ? mkAlphaGroup(alphaQueueReady.cfgOvBtoA) : null;
+      const mkResetGroup = (stepCfgBuf: GPUBuffer) =>
+        this.bindGroups.create(this.device, {
+          layout: resetStepPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: alphaQueueReady.args } },
+            { binding: 1, resource: { buffer: alphaQueueReady.ovDispatchArgs } },
+            { binding: 2, resource: { buffer: stepCfgBuf } },
+          ],
+        });
+      const resetGroupPass0ToA = overflowPasses > 0 ? mkResetGroup(alphaQueueReady.resetPass0ToA) : null;
+      const resetGroupOvAtoB = overflowPasses > 2 ? mkResetGroup(alphaQueueReady.resetOvAtoB) : null;
+      const resetGroupOvBtoA = overflowPasses > 1 ? mkResetGroup(alphaQueueReady.resetOvBtoA) : null;
 
-          const traced = alphaQueueReady.alphaTrace.encode(
-            command,
-            alphaResolve.shadowQuery,
-            coverage.materials,
-            alphaQueueReady.rays,
-            alphaQueueReady.state,
-            alphaQueueReady.maxRays,
-            alphaQueueReady.args,
-            feedback,
-            { optics: alphaResolve.shadowOptics, smoothNormals: false }
-          );
-          if (traced) {
-            const resolvePass = beginNativeComputePass(command.gpu_encoder, 346, {
-              label: "FogView/ResolveAlphaFroxels",
-            });
-            resolvePass.setPipeline(resolvePipe);
-            resolvePass.setBindGroup(0, resolveGroup);
-            resolvePass.dispatchWorkgroupsIndirect(alphaQueueReady.args, FOG_ALPHA_FROXEL_ARGS_OFFSET);
-            resolvePass.end();
-          } else {
-            allTraced = false;
-          }
+      command.copyBufferToBuffer(
+        alphaQueueReady.argsReset,
+        0,
+        alphaQueueReady.args,
+        0,
+        FOG_ALPHA_ARGS_BYTES
+      );
+      coverage.materials.resetGatedDispatchArgs(command);
+
+      // Single fused compute pass: Pass 0 full-grid InjectAndScatter -> Core8AlphaTrace (0 B state clear) ->
+      // ResolveAlphaFroxels, followed strictly on-demand by GPU-indirect overflow brick re-entry when Pass 0 overflows.
+      const injectPass = beginNativeComputePass(command.gpu_encoder, 346, {
+        label: "FogView/InjectAndScatter",
+      });
+      injectPass.setPipeline(injectPipe);
+      injectPass.setBindGroup(0, group0);
+      if (group1 !== null) {
+        injectPass.setBindGroup(1, group1);
+      }
+      injectPass.setBindGroup(giGroupIdx, shadowCwbvhProbeGroup);
+      injectPass.setBindGroup(giGroupIdx + 1, alphaGroupFull);
+      injectPass.dispatchWorkgroups(
+        Math.ceil(gx / 4),
+        Math.ceil(gy / 4),
+        Math.ceil(gz / 4)
+      );
+
+      let allTraced = alphaQueueReady.alphaTrace.encode(
+        command,
+        alphaResolve.shadowQuery,
+        coverage.materials,
+        alphaQueueReady.rays,
+        alphaQueueReady.state,
+        alphaQueueReady.maxRays,
+        alphaQueueReady.args,
+        feedback,
+        { optics: alphaResolve.shadowOptics, smoothNormals: false },
+        { sharedPass: injectPass, skipMaterialsReset: true }
+      );
+      if (allTraced) {
+        injectPass.setPipeline(resolvePipe);
+        injectPass.setBindGroup(0, resolveGroup);
+        injectPass.dispatchWorkgroupsIndirect(alphaQueueReady.args, FOG_ALPHA_FROXEL_ARGS_OFFSET);
+      }
+
+      for (let ov = 0; ov < overflowPasses && allTraced; ov++) {
+        const readA = (ov & 1) === 0;
+        const resetGroup = ov === 0 ? resetGroupPass0ToA! : readA ? resetGroupOvAtoB! : resetGroupOvBtoA!;
+        injectPass.setPipeline(resetStepPipe);
+        injectPass.setBindGroup(0, resetGroup);
+        injectPass.dispatchWorkgroups(1);
+
+        injectPass.setPipeline(injectPipe);
+        injectPass.setBindGroup(0, group0);
+        if (group1 !== null) {
+          injectPass.setBindGroup(1, group1);
+        }
+        injectPass.setBindGroup(giGroupIdx, shadowCwbvhProbeGroup);
+        injectPass.setBindGroup(giGroupIdx + 1, readA ? alphaGroupOvAtoB! : alphaGroupOvBtoA!);
+        injectPass.dispatchWorkgroupsIndirect(alphaQueueReady.ovDispatchArgs, 0);
+
+        const ovTraced = alphaQueueReady.alphaTrace.encode(
+          command,
+          alphaResolve.shadowQuery,
+          coverage.materials,
+          alphaQueueReady.rays,
+          alphaQueueReady.state,
+          alphaQueueReady.maxRays,
+          alphaQueueReady.args,
+          feedback,
+          { optics: alphaResolve.shadowOptics, smoothNormals: false },
+          { sharedPass: injectPass, skipMaterialsReset: true }
+        );
+        if (ovTraced) {
+          injectPass.setPipeline(resolvePipe);
+          injectPass.setBindGroup(0, resolveGroup);
+          injectPass.dispatchWorkgroupsIndirect(alphaQueueReady.args, FOG_ALPHA_FROXEL_ARGS_OFFSET);
+        } else {
+          allTraced = false;
         }
       }
+      injectPass.end();
+
+      // Non-blocking 112-byte async demand telemetry: keeps overflowPasses = 0 on sparse/zero-pending frames
+      // and scales immediately to exact brick demand on 100% alpha-canopy overflow frames (zero GPU->CPU stall).
+      const readSlot = alphaQueueReady.readbackSlots.find((s) => !s.inFlight);
+      if (readSlot !== undefined) {
+        readSlot.inFlight = true;
+        command.copyBufferToBuffer(alphaQueueReady.args, 0, readSlot.buffer, 0, FOG_ALPHA_ARGS_BYTES);
+        const queueRef = alphaQueueReady;
+        const encodedOv = overflowPasses;
+        readSlot.pending = command.gpuDone
+          .then(async () => {
+            if (this.destroyed || queueRef.retired) {
+              return;
+            }
+            await readSlot.buffer.mapAsync(GPUMapMode.READ);
+            try {
+              if (this.destroyed || queueRef.retired) {
+                return;
+              }
+              const w = new Uint32Array(readSlot.buffer.getMappedRange());
+              const pass0Rays = encodedOv === 0 ? w[3]! : w[24]!;
+              const pass0Froxels = encodedOv === 0 ? w[15]! : w[25]!;
+              const pass0OvBricks = encodedOv === 0 ? w[16]! : w[26]!;
+              const lastOutWord = encodedOv === 0 ? 16 : (encodedOv & 1) === 1 ? 20 : 16;
+              const remainingOvBricks = w[lastOutWord]!;
+              this.alphaLastPendingRays = pass0Rays;
+              this.alphaLastOverflowBricks = pass0OvBricks;
+              this.alphaLastRemainingOverflowBricks = remainingOvBricks;
+              if (pass0OvBricks === 0 && remainingOvBricks === 0) {
+                if (this.alphaOverflowPasses > 0) {
+                  this.alphaZeroOverflowStreak++;
+                  if (this.alphaZeroOverflowStreak >= 4) {
+                    this.alphaOverflowPasses = 0;
+                    this.alphaZeroOverflowStreak = 0;
+                  }
+                }
+              } else {
+                this.alphaZeroOverflowStreak = 0;
+                const byCounts =
+                  Math.max(
+                    Math.ceil(pass0Rays / Math.max(1, queueRef.maxRays)),
+                    Math.ceil(pass0Froxels / Math.max(1, queueRef.maxFroxels))
+                  ) - 1;
+                const extraFromRemaining =
+                  remainingOvBricks > 0
+                    ? Math.max(1, Math.ceil(remainingOvBricks / Math.max(1, Math.floor(queueRef.maxFroxels / 64))))
+                    : 0;
+                const target = Math.max(
+                  1,
+                  byCounts,
+                  remainingOvBricks > 0 ? encodedOv + extraFromRemaining : encodedOv
+                );
+                this.alphaOverflowPasses = Math.min(FOG_ALPHA_MAX_OVERFLOW_PASSES, target);
+              }
+            } finally {
+              readSlot.buffer.unmap();
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            readSlot.inFlight = false;
+          });
+      }
+
       this.alphaTelemetry = {
         active: allTraced,
         maxRays: alphaQueueReady.maxRays,
         maxFroxels: alphaQueueReady.maxFroxels,
         scratchBytes: alphaQueueReady.bytes,
+        encodedOverflowPasses: overflowPasses,
+        lastPendingRays: this.alphaLastPendingRays,
+        lastOverflowBricks: this.alphaLastOverflowBricks,
+        lastRemainingOverflowBricks: this.alphaLastRemainingOverflowBricks,
+        encodedComputePasses: 2,
       };
     } else {
       const injectPass = beginNativeComputePass(command.gpu_encoder, 346, {
@@ -1361,6 +1606,11 @@ export class FogView {
         maxRays: this.alphaQueue?.maxRays ?? 0,
         maxFroxels: this.alphaQueue?.maxFroxels ?? 0,
         scratchBytes: this.alphaQueue?.bytes ?? 0,
+        encodedOverflowPasses: 0,
+        lastPendingRays: 0,
+        lastOverflowBricks: 0,
+        lastRemainingOverflowBricks: 0,
+        encodedComputePasses: 2,
       };
     }
 
