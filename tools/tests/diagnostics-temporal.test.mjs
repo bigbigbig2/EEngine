@@ -264,3 +264,25 @@ test("R0.07a: gaps, mismatched support, no edge, no motion or empty mask cannot 
   assert.equal(detectMotionShimmer({ width: 8, height: 8, frames }).metrics.movingFlickerP99, null);
   assert.equal(detectSharpness({ width: 8, height: 8, live: frames[0].hdr, settled: frames[0].hdr }).metrics.sharpRatioMedian, null);
 });
+
+test("R0.07b: slow translation then stop, attribution requires paired upstream evidence", async () => {
+  const { traceTemporalEvent } = await import("../diagnostics/lib/temporal-replay.mjs");
+  const { replayFrozen } = await import("../diagnostics/lib/temporal-lab.mjs");
+  const frames = Array.from({ length: 7 }, (_, frame) => {
+    const hdr = Float32Array.from({ length: 32 * 3 }, (_, index) => Math.floor(index / 3) - Math.min(frame, 3) * 0.25);
+    return { frame, view: 100 + frame, preView: 100 + frame, hdr, pre: hdr.slice(),
+      instanceId: new Uint32Array(32).fill(0xff123456), velocityValid: new Uint8Array(32).fill(1),
+      velocity: Float32Array.from({ length: 64 }, (_, index) => index % 2 || frame > 3 ? 0 : 0.25) };
+  });
+  assert.deepEqual(replayFrozen(frames, 32, 1).map(hit => hit.stage), ["taa.input", "taa.output"]);
+  const reference = frames.map(row => ({ frame: row.frame, hdr: row.hdr.slice() }));
+  frames[3].hdr[48]++;
+  const trace = () => traceTemporalEvent({ width: 32, height: 1, fps: 60, frames, reference, domain: "taa.output", tolerance: 0 });
+  assert.equal(trace().first.stage, "unmatched");
+  assert.equal(trace().track[0].x, 15.25);
+  assert.equal(trace().track[0].identity, 0xff123456);
+  frames[3].velocity[32] = -0.25;
+  assert.notEqual(trace().track[0].x, 15.25);
+  frames[2].view++;
+  assert.throws(trace, /invalid evidence/);
+});

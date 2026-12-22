@@ -320,14 +320,11 @@ export function convergenceCurve(checkpoints, settled, width, height, band = nul
   return { metrics: { framesToConverge: hit ? hit.frame : -1, convergedWithin: curve[curve.length - 1]?.frame ?? 0, epsilon }, curve };
 }
 
-/**
- * Temporal attribution for one finding region. Decides whether the error originates in TAA/FSR3 history (pre-TAA
- * already matches the converged frame) or upstream (pre-TAA itself lags), then splits upstream lag into the
- * captured lighting components. A component owns the region only if it explains >= 50 % of the pre-TAA delta.
- * live/settled: { post, pre, diffuse?, specular?, local?, sun? } 3-float linear planes in the same units.
- */
 export function attributeTemporalRegion(mask, width, bbox, live, settled) {
   const [x0, y0, x1, y1] = bbox;
+  if (![live.pre, settled.pre, live.post, settled.post].every(plane => plane?.length === mask.length * 3)) {
+    return { owner: "unattributed", reason: "missing or mismatched reconstruction taps" };
+  }
   const acc = { post: 0, pre: 0, diffuse: 0, specular: 0, local: 0, sun: 0, direct: 0, ref: 0, n: 0 };
   const lum = (p, i) => (p ? luminance(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]) : 0);
   const hasSun = !!(live.sun && settled.sun);
@@ -358,17 +355,21 @@ export function attributeTemporalRegion(mask, width, bbox, live, settled) {
   if (!acc.n || !live.pre || !settled.pre) return { owner: "unattributed", reason: acc.n ? "no pre-TAA product" : "empty region" };
   const rel = (v) => round(v / Math.max(acc.ref, 1e-9), 4);
   const out = { px: acc.n, postDelta: rel(acc.post), preDelta: rel(acc.pre) };
-  if (acc.pre < 0.3 * acc.post) return { owner: "temporal/taa-history", ...out };
+  if (acc.pre === 0 && acc.post > 0) return { owner: "temporal/taa-history", firstObserved: "taa.output", candidateOnly: true, ...out };
+  if (acc.pre === 0 || ["diffuse", "specular", "local"].some(key => !live[key] || !settled[key])) {
+    return { owner: "unattributed", firstObserved: acc.pre ? "taa.input" : null, ...out };
+  }
   const named = {
     "gi/diffuse-lag": acc.diffuse,
     "reflections/specular-lag": acc.specular,
     "local-lights-lag": acc.local,
-    "direct-lag": hasSun ? acc.sun + acc.direct : acc.direct
+    "sun-lag": acc.sun,
+    unattributed: acc.direct
   };
   const total = Object.values(named).reduce((s, v) => s + v, 0);
   const shares = Object.fromEntries(Object.entries(named).map(([k, v]) => [k, total ? round(v / total, 3) : 0]));
   const [best, share] = Object.entries(shares).sort((a, b) => b[1] - a[1])[0];
-  return { owner: share >= 0.5 ? best : "upstream/mixed", shares, ...out };
+  return { owner: share > 0.5 ? best : "upstream/mixed", firstObserved: "taa.input", candidateOnly: true, shares, ...out };
 }
 
 /**

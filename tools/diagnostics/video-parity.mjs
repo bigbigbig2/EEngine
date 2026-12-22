@@ -22,6 +22,7 @@ import { contentHash } from "../../engine/tools/asset-compiler-store.mjs";
 import { renderingDependencyHash } from "./lib/evidence-set.mjs";
 import { CACHE_PROTOCOL, checkT2Manifest, frameFile, readT2Frame, renderingKeys } from "./lib/reference-cache.mjs";
 import { rendererSnapshot } from "./lib/device-calibration.mjs";
+import { traceTemporalEvent, saveTemporalReplay } from "./lib/temporal-replay.mjs";
 import { resamplePlane, resampleUint32Nearest } from "./lib/resample.mjs";
 import { combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { accumulate, setT2, settleT2, t2Set } from "./oracles/t2-reference.mjs";
@@ -656,7 +657,11 @@ async function main() {
       }
     }
 
+    const replay = traceTemporalEvent({ width: outW, height: outH, frames: liveSeq, reference: refSeq, fps: args.fps, domain: args.domain });
+    saveTemporalReplay(join(outRoot, "event"), { ...replay, keys, caseId: args.caseId, keyframes, event: args.dynamics },
+      liveSeq, refSeq, display.lockedExposure);
     summary = {
+      temporalEvent: { worst: replay.worst, status: replay.status, rootCause: replay.rootCause, path: "event/index.html" },
       protocol: "eengine-video-parity-v1",
       keys,
       referenceSource: args.reuseT2 ? "verified-replay" : "fresh",

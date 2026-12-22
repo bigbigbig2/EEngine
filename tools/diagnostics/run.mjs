@@ -98,6 +98,10 @@ async function runPoseInner(session, adapter, caseDef, pose, outDir, settle) {
     await session.ecp("visual", "set_lighting_terms", { on: true }).catch(() => {});
   }
   try {
+    if (temporalOn) {
+      const taps = await session.ecp("visual", "set_capture_taps", { taps: ["taa.input", "taa.output"] });
+      if (!taps.armed) throw new Error("missing temporal input/output taps");
+    }
     if (!pose.motion && !pose.sweep) {
       const t0 = Date.now();
       const resolvedPose = await adapter.setPose(session, pose);
@@ -149,7 +153,7 @@ async function runPoseInner(session, adapter, caseDef, pose, outDir, settle) {
           let baselineHdr = null;
           if (caseDef.temporal.baseline && !caseDef.lightArtifacts) {
             await adapter.step(session, 1, 0);
-            baselineHdr = await captureHdr(session);
+            baselineHdr = await captureHdr(session, "post_taa_hdr");
           }
           analyzeTemporalPair(live, settled, outDir, { baselineHdr, options: caseDef.detectors?.temporal ?? {} });
           reverdict(live, caseDef);
@@ -167,6 +171,7 @@ async function runPoseInner(session, adapter, caseDef, pose, outDir, settle) {
     if (pose.motion) await adapter.stopMotion(session);
     return results;
   } finally {
+    if (temporalOn) await session.ecp("visual", "clear_capture_taps");
     if (needTerms) await session.ecp("visual", "set_lighting_terms", { on: false }).catch(() => {});
     if (pose.renderScale !== undefined && caseDef._cliRenderScale == null && caseDef.renderScale == null) {
       await session.ecp("perf", "set_effects", { renderScale: 1, temporal: true }).catch(() => {});
@@ -418,7 +423,7 @@ async function analyzeCapture(session, caseDef, id, outDir, meta) {
   // Per-pose working data (large arrays): non-enumerable so it never reaches the ledger; dropped after the pose.
   // `hdr`, `dist`, `width`, `height` live at display output resolution (`hdrW x hdrH`) so temporal/FSR3 stages score output pixels.
   const distDisplay = (hdrW === width && hdrH === height) ? rawDist : resamplePlane(rawDist, width, height, hdrW, hdrH, 1);
-  Object.defineProperty(result, "_data", { enumerable: false, configurable: true, writable: true, value: { engine, truth: oracle.truth, evalMask: surface.evalMask, attribution, hdr: hdrDisplay, dist: distDisplay, width: hdrW, height: hdrH, internalWidth: width, internalHeight: height } });
+  Object.defineProperty(result, "_data", { enumerable: false, configurable: true, writable: true, value: { view: channels.linear_hdr.meta.viewFrame, engine, truth: oracle.truth, evalMask: surface.evalMask, attribution, hdr: hdrDisplay, dist: distDisplay, width: hdrW, height: hdrH, internalWidth: width, internalHeight: height } });
   let evalPx = 0;
   for (const v of surface.evalMask) evalPx += v;
   result.analysisMs = Date.now() - t1;

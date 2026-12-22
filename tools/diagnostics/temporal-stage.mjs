@@ -1,11 +1,7 @@
 // D3 temporal stage: captures the lighting decomposition for a frame, compares a live (moving) frame with
 // its frozen-settled twin, attributes temporal errors, and runs static flicker / post-cut convergence probes.
 //
-// 2026-12-11 upgrade:
-// - Prefers Capture-only single-frame deferred `term_*` channels (`term_total`, `term_diff_ind`, `term_spec_ind`,
-//   `term_local`, `term_sun`) over `pre_taa_hdr` (which reads a recycled post-frame transient ~ linear_hdr).
-// - Supports FSR3 / < 1.0x render scale by bilinearly aligning internal-resolution planes onto the display
-//   output grid (`width x height`) and scaling pixel-space motion vectors by `[width / srcW, height / srcH]`.
+import { signalIdentity, validateTermBatch } from "./lib/signal-identity.mjs";
 import { join } from "node:path";
 import { captureChannels, pick } from "./browser/session.mjs";
 import { attributeTemporalRegion, convergenceCurve, detectFlicker, detectMotionShimmer, detectSharpness, detectTemporalError, disocclusionBand } from "./detectors/temporal.mjs";
@@ -13,11 +9,11 @@ import { resamplePlane, resampleUint32Nearest } from "./lib/resample.mjs";
 import { writeTemporalCrop, writeTemporalOverview } from "./report.mjs";
 
 const TERM_PLANES = ["term_total", "term_diff_ind", "term_spec_ind", "term_local", "term_sun"];
-const FALLBACK_PLANES = ["pre_taa_hdr", "indirect_diffuse", "indirect_specular", "local_direct", "velocity"];
+const TIMELINE_PLANES = ["pre_taa_hdr", "post_taa_hdr", "velocity"];
 
 /** Lighting decomposition of the CURRENT frame (no frame is rendered). float16 transfer, FSR3 resolution-aligned. */
 export async function captureTemporalPlanes(session, width, height) {
-  const ch = await captureChannels(session, [...TERM_PLANES, ...FALLBACK_PLANES], { float32: false });
+  const ch = await captureChannels(session, [...TERM_PLANES, ...TIMELINE_PLANES], { float32: false });
   const resampled = [];
   const takeAligned = (name, comps, { scaleVelocity = false } = {}) => {
     const c = ch[name];
@@ -29,34 +25,40 @@ export async function captureTemporalPlanes(session, width, height) {
     return resamplePlane(raw, c.width, c.height, width, height, comps.length, { mode: scaleVelocity ? "nearest" : "bilinear", scaleValues });
   };
 
-  // Use term_total when lighting-terms capture was armed on the rendered frame (non-zero energy or available with
-  // matching term_diff_ind); fall back to pre_taa_hdr only for forward-only scenes where deferred terms are absent.
-  const hasTerms = !!(ch.term_total?.available && (ch.term_total.stats?.max?.[0] > 0 || ch.term_total.stats?.max?.[1] > 0 || ch.term_total.stats?.max?.[2] > 0));
-  const pre = hasTerms ? takeAligned("term_total", [0, 1, 2]) : takeAligned("pre_taa_hdr", [0, 1, 2]);
-  const diffuse = hasTerms ? takeAligned("term_diff_ind", [0, 1, 2]) : takeAligned("indirect_diffuse", [0, 1, 2]);
-  const specular = hasTerms ? takeAligned("term_spec_ind", [0, 1, 2]) : takeAligned("indirect_specular", [0, 1, 2]);
-  const local = hasTerms ? takeAligned("term_local", [0, 1, 2]) : takeAligned("local_direct", [0, 1, 2]);
+  const input = signalIdentity("pre_taa_hdr", ch.pre_taa_hdr);
+  const output = signalIdentity("post_taa_hdr", ch.post_taa_hdr);
+  if (input.view !== output.view || input.ownerFrame !== output.ownerFrame || input.preExposure !== output.preExposure ||
+      output.grid[0] !== width || output.grid[1] !== height) throw new Error("temporal tap identity mismatch");
+  const hasTerms = TERM_PLANES.every(name => ch[name]?.available);
+  const terms = hasTerms ? validateTermBatch(ch, TERM_PLANES) : null;
+  if (terms && (terms.view !== input.view || terms.preExposure !== input.preExposure)) throw new Error("temporal terms from another generation");
+  const pre = takeAligned("pre_taa_hdr", [0, 1, 2]);
+  const post = takeAligned("post_taa_hdr", [0, 1, 2]);
+  const diffuse = hasTerms ? takeAligned("term_diff_ind", [0, 1, 2]) : null;
+  const specular = hasTerms ? takeAligned("term_spec_ind", [0, 1, 2]) : null;
+  const local = hasTerms ? takeAligned("term_local", [0, 1, 2]) : null;
   const sun = hasTerms ? takeAligned("term_sun", [0, 1, 2]) : null;
   const velocity = takeAligned("velocity", [0, 1], { scaleVelocity: true });
-  const activeSet = hasTerms ? [...TERM_PLANES, "velocity"] : FALLBACK_PLANES;
+  const activeSet = [...TERM_PLANES, ...TIMELINE_PLANES];
   const missing = activeSet.filter((p) => !ch[p]?.available);
 
   return {
-    pre,
+    pre, post, identity: { input, output, terms },
     diffuse,
     specular,
     local,
     sun,
     velocity,
-    source: hasTerms ? "lighting_terms" : "legacy_aov",
+    source: hasTerms ? "taa-taps+terms" : "taa-taps",
     resampled,
     missing
   };
 }
 
-export async function captureHdr(session) {
-  const c = (await captureChannels(session, ["linear_hdr"], { float32: false })).linear_hdr;
-  if (!c.available) throw new Error(`linear_hdr unavailable: ${c.reason}`);
+export async function captureHdr(session, channel = "linear_hdr") {
+  const c = (await captureChannels(session, [channel], { float32: false }))[channel];
+  if (!c.available) throw new Error(channel + " unavailable: " + c.reason);
+  if (channel !== "linear_hdr") signalIdentity(channel, c);
   return pick(c, [0, 1, 2]);
 }
 
@@ -71,13 +73,16 @@ export function analyzeTemporalPair(live, settled, outDir, { baselineHdr = null,
     return;
   }
   const { width, height } = L;
+  if (width !== S.width || height !== S.height || L.temporal.identity.input.view !== L.view || S.temporal.identity.input.view !== S.view) {
+    throw new Error("temporal frame or grid changed during capture");
+  }
   const { band, maxVelocityPx, mode } = disocclusionBand(width, height, L.dist, L.temporal.velocity, options);
-  const te = detectTemporalError({ width, height, live: L.hdr, settled: S.hdr, band }, options);
-  const sharp = detectSharpness({ width, height, live: L.hdr, settled: S.hdr, band, exposure: te.exposure }, options);
+  const te = detectTemporalError({ width, height, live: L.temporal.post, settled: S.temporal.post, band }, options);
+  const sharp = detectSharpness({ width, height, live: L.temporal.post, settled: S.temporal.post, band, exposure: te.exposure }, options);
   live.metrics.temporal = te.metrics;
   live.metrics.sharpness = sharp.metrics;
-  const liveParts = { post: L.hdr, ...L.temporal };
-  const settledParts = { post: S.hdr, ...S.temporal };
+  const liveParts = L.temporal;
+  const settledParts = S.temporal;
   const findings = te.findings.map((f) => ({ ...f, attribution: attributeTemporalRegion(te.maps.mask, width, f.bbox, liveParts, settledParts) }));
   const owners = {};
   for (const f of findings) owners[f.attribution.owner] = (owners[f.attribution.owner] ?? 0) + f.score;
@@ -86,6 +91,7 @@ export function analyzeTemporalPair(live, settled, outDir, { baselineHdr = null,
     status: te.metrics.evalPx ? "VALID" : "UNCOVERED",
     reprojection: mode,
     source: L.temporal.source,
+    taps: { live: L.temporal.identity, settled: S.temporal.identity },
     resampledPlanes: L.temporal.resampled,
     maxVelocityPx,
     missingPlanes: L.temporal.missing,
@@ -93,16 +99,16 @@ export function analyzeTemporalPair(live, settled, outDir, { baselineHdr = null,
     dominant
   };
   if (baselineHdr) {
-    const b = detectTemporalError({ width, height, live: baselineHdr, settled: S.hdr, band, exposure: te.exposure }, options).metrics;
+    const b = detectTemporalError({ width, height, live: baselineHdr, settled: S.temporal.post, band, exposure: te.exposure }, options).metrics;
     live.temporal.baseline = { errAreaFraction: b.errAreaFraction, maxComponentPx: b.maxComponentPx, smearMaxComponentPx: b.smearMaxComponentPx };
   }
   const crops = [...findings.slice(0, 6), ...sharp.findings.slice(0, 2)];
   const ov = `${live.id}-temporal-overview.png`;
-  writeTemporalOverview(join(outDir, ov), { width, height, live: L.hdr, settled: S.hdr, maps: te.maps, band, exposure: te.exposure });
+  writeTemporalOverview(join(outDir, ov), { width, height, live: L.temporal.post, settled: S.temporal.post, maps: te.maps, band, exposure: te.exposure });
   live.temporal.overview = ov;
   live.temporalFindings = crops.map((f, k) => {
     const crop = `${live.id}-t${String(k).padStart(2, "0")}-${f.kind}.png`;
-    writeTemporalCrop(join(outDir, crop), { width, height, live: L.hdr, settled: S.hdr, maps: te.maps, band, exposure: te.exposure }, f.bbox);
+    writeTemporalCrop(join(outDir, crop), { width, height, live: L.temporal.post, settled: S.temporal.post, maps: te.maps, band, exposure: te.exposure }, f.bbox);
     return { ...f, crop };
   });
 }

@@ -25,13 +25,14 @@ export function shortOptions(command, args) {
   for (const field of ["frames", "seed", "scale", "timeout", "scope"]) options[field] = Number(options[field]);
   options.viewport = options.size.split("x").map(Number);
   if (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose) ||
-      !["rings", "static", "stop"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
+      !["rings", "static", "stop", "pan-stop"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
       ![241, 378, 379, 393].includes(options.scope) || options.viewport.length !== 2 ||
       !options.viewport.every(side => Number.isInteger(side) && side >= 320 && side <= 4096) ||
       !Number.isInteger(options.frames) || options.frames < 1 || options.frames > 48 ||
       !Number.isInteger(options.timeout) || options.timeout <= 0 || options.timeout > 120000 ||
       !Number.isSafeInteger(options.seed) || options.seed < 0 || options.seed > 65535 ||
       !(options.scale > 0 && options.scale <= 1) || values.left || values.right) throw new Error("invalid short probe input");
+  if (options.event === "pan-stop" && (options.scale !== 1 || options.pose !== "atrium" || command !== "quick" || options.mode !== "ordinary" || options.seed !== 0)) throw new Error("pan-stop requires ordinary native atrium, seed 0");
   if (command === "abba") {
     if (!["ao", "gi", "ssr"].includes(values.variable) || options.mode !== "ordinary") throw new Error("abba requires one ordinary --variable ao|gi|ssr");
   } else if (values.variable) throw new Error("variable only valid for abba");
@@ -52,7 +53,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   if (variable === "ao") renderer.setAmbientOcclusionSettings({ enabled: Boolean(value) });
   if (variable === "ssr") renderer.setScreenSpaceReflectionsSettings({ enabled: Boolean(value) });
   const step = async (index, record) => {
-    const phase = event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
+    const phase = event === "pan-stop" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
     const sample = { position: preset.position, target: preset.target, fov: preset.fovDegrees, animT: (seed + phase + 1) / 60 };
     const rendererIndex = renderer.frame_count;
     host.apply(sample, index === -1);
@@ -93,6 +94,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
 async function preparePage(session, options) {
   const { page } = session;
   const query = new URLSearchParams({ ecp: "1", view: options.pose, renderScale: String(options.scale) });
+  if (options.event === "pan-stop") query.set("fixedExposure", "1");
   if (options.mode === "counts") await page.addInitScript(installDispatchProbe, { target: options.scope, mode: "counts" });
   await page.goto(session.origin + "/modules/hello-standard/index.html?" + query, { waitUntil: "domcontentloaded", timeout: options.timeout });
   await page.waitForFunction(() => {
@@ -106,6 +108,7 @@ async function preparePage(session, options) {
 
 async function recordLeg(session, options, mode, value, leg) {
   const { page } = session;
+  if (options.event === "pan-stop") leg.timingAfterDisarm = "static-atrium";
   if (mode === "split") await page.evaluate(installDispatchProbe, { target: options.scope, mode });
   const result = await page.evaluate(recordPage, { ...options, mode, value });
   if (mode === "split") await page.evaluate(() => globalThis.shortProbe.uninstall());
@@ -135,7 +138,7 @@ export async function shortBench(command, args) {
   }
   const start = Date.now();
   const report = { options, command, status: "INVALID", legs: [] };
-  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs"].map(path =>
+  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
     readFileSync(join(import.meta.dirname, path), "utf8")).join("\n"));
   const directory = join(REPO_ROOT, ".local/validation/short-bench");
   const file = join(directory, command + "-" + start + ".json");
@@ -153,6 +156,10 @@ export async function shortBench(command, args) {
       if (cancelled) return session.close();
       await preparePage(session, options);
       report.prepareMs = Date.now() - start;
+      if (options.event === "pan-stop") {
+        const { temporalLab } = await import("./lib/temporal-lab.mjs");
+        report.eventLab = await temporalLab(session, join(directory, "pan-stop-" + start));
+      }
       for (const [index, value] of sequence.entries()) {
         const mode = modes[index] ?? "ordinary";
         const leg = { mode, value };
