@@ -7,6 +7,7 @@ import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { openSession, REPO_ROOT } from "./browser/session.mjs";
 import { rendererInput, verifyInput } from "./lib/capture-identity.mjs";
 import { shortFrame, checkSequence, compareShort, replayShort } from "./lib/short-frame.mjs";
+import { heroEvents, heroBaseline, compareHero } from "./lib/hero-baseline.mjs";
 import { installDispatchProbe } from "./lib/dispatch-probe.mjs";
 
 const json = path => JSON.parse(readFileSync(path, "utf8"));
@@ -24,8 +25,17 @@ export function shortOptions(command, args) {
     timeout: 120000, mode: "ordinary", scope: 241, size: "1920x1080", card: "R0.07", ...values };
   for (const field of ["frames", "seed", "scale", "timeout", "scope"]) options[field] = Number(options[field]);
   options.viewport = options.size.split("x").map(Number);
-  if (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose) ||
-      !["rings", "static", "stop", "pan-stop", "work-cycle", "coat"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
+  const hero = Object.hasOwn(heroEvents, options.scene);
+  if (hero) {
+    options.pose = values.pose ?? "original";
+    options.event = values.event ?? "original-stop";
+    if (!values.size) options.viewport = [640, 360];
+    if (options.pose !== "original" || options.event !== "original-stop" || options.mode !== "ordinary" || command !== "quick" ||
+        options.seed !== 0 || options.viewport[0] * options.viewport[1] > 960 * 540) throw new Error("invalid flagship probe");
+    options.size = options.viewport.join("x");
+  }
+  if ((!hero && (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose))) ||
+      (!hero && !["rings", "static", "stop", "pan-stop", "work-cycle", "coat"].includes(options.event)) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
       ![241, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
       !options.viewport.every(side => Number.isInteger(side) && side >= 320 && side <= 4096) ||
       !Number.isInteger(options.frames) || options.frames < 1 || options.frames > 48 ||
@@ -49,8 +59,8 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   const bridge = globalThis.__EENGINE_ECP__;
   const renderer = bridge.renderer;
   const host = globalThis.eengineSceneHost;
-  const { HELLO_STANDARD_VIEWS } = await import("/modules/hello-standard/scene.ts");
-  const preset = HELLO_STANDARD_VIEWS[pose];
+  const preset = pose === "original" ? globalThis.blenderDemo.report().meta.cameras.find(camera => camera.active) :
+    (await import("/modules/hello-standard/scene.ts")).HELLO_STANDARD_VIEWS[pose];
   const { panelFrameControl } = await import("/shared/panel-frame-control.ts");
   panelFrameControl(renderer).paused = true;
   await bridge.invoke("session", "pause");
@@ -61,6 +71,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   const step = async (index, record) => {
     const phase = event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
     const sample = { position: preset.position, target: preset.target, fov: preset.fovDegrees, animT: (seed + phase + 1) / 60 };
+    if (pose === "original") delete sample.animT;
     const rendererIndex = renderer.frame_count;
     if (event === "work-cycle" && index >= 1) sample.sun = [8, 64];
     host.apply(sample, index === -1 || (event === "work-cycle" && index === 2));
@@ -103,19 +114,50 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     pending: { queued, active, failed }, bootstrap: renderer.sceneUsesBootstrapShading(bridge.scene), mode };
 }
 
-async function preparePage(session, options) {
+async function preparePage(session, options, report) {
   const { page } = session;
   const query = new URLSearchParams({ ecp: "1", view: options.pose, renderScale: String(options.scale) });
   if (options.event === "pan-stop" || options.event === "coat") query.set("fixedExposure", "1");
   if (options.mode === "counts") await page.addInitScript(installDispatchProbe, { target: options.scope, mode: "counts" });
-  await page.goto(session.origin + "/modules/hello-standard/index.html?" + query, { waitUntil: "domcontentloaded", timeout: options.timeout });
-  await page.waitForFunction(() => {
-    const bridge = globalThis.__EENGINE_ECP__;
-    const renderer = bridge?.renderer;
-    if (!globalThis.eengineSceneHost || !renderer || renderer.frame_count < 15 || renderer.sceneUsesBootstrapShading(bridge.scene)) return false;
-    const pipeline = renderer.pipelinePreparationEvidence();
-    return !pipeline.queued && !pipeline.active && (!renderer.globalIlluminationSettings.enabled || renderer.globalIlluminationEvidence(bridge.scene)?.worldReady);
-  }, null, { timeout: options.timeout });
+  let route = "/modules/hello-standard/index.html";
+  if (options.pose === "original") {
+    const url = new URL(options.page, session.origin);
+    route = url.pathname;
+    query.set("scene", options.scene);
+    query.set("view", heroEvents[options.scene].camera);
+    query.set("fixedExposure", "1");
+  }
+  await page.goto(session.origin + route + "?" + query, { waitUntil: "domcontentloaded", timeout: options.timeout });
+  const began = Date.now();
+  report.wait = [];
+  for (;;) {
+    const status = await page.evaluate(() => {
+      const bridge = globalThis.__EENGINE_ECP__;
+      const renderer = bridge?.renderer;
+      const phase = document.getElementById("phase")?.textContent;
+      if (!renderer || !globalThis.eengineSceneHost) return { phase, frame: 0 };
+      const { queued, active, failed, activeLabel } = renderer.pipelinePreparationEvidence();
+      const bootstrap = renderer.sceneUsesBootstrapShading(bridge.scene);
+      const gi = renderer.globalIlluminationEvidence(bridge.scene);
+      const live = renderer.globalIlluminationOracleWorldState(bridge.scene);
+      const owners = live && { sdf: live.worldSdf.ready, pages: gi.worldSdf?.tilesComposed, rows: gi.worldSdf?.directoryRows,
+        compileError: gi.worldSdf?.compileError, materials: Boolean(live.materials), cache: live.surfaceCache?.ready,
+        probes: live.screenProbes?.ready, inline: live.generation.query.shadowInlineReady,
+        steps: gi.worldUpdates, screenCount: gi.screens };
+      const requested = renderer.globalIlluminationSettings.enabled;
+      const ready = renderer.frame_count >= 15 && !bootstrap && !queued && !active && (!requested || (gi?.worldReady === true && owners?.screenCount > 0 && owners.steps > 0));
+      return { ready, phase, owners, frame: renderer.frame_count, bootstrap, queued, active, failed, activeLabel,
+        requested, world: gi?.worldReady ?? null, backlog: gi?.buildBacklog, capacityFailure: gi?.capacityFailure, generation: gi?.leaseGeneration };
+    });
+    report.lastWait = status;
+    const elapsed = Date.now() - began;
+    if (elapsed >= report.wait.length * 5000) report.wait.push({ elapsed, ...status });
+    if (session.consoleErrors.length || status.failed || status.capacityFailure) throw new Error("page preparation failed: " + JSON.stringify(status));
+    if (status.ready) break;
+    if (status.owners?.compileError) throw new Error("GI compilation failure: " + status.owners.compileError);
+    if (elapsed >= options.timeout) throw new Error("page preparation timeout");
+    await page.waitForTimeout(250);
+  }
 }
 
 async function recordLeg(session, options, mode, value, leg) {
@@ -129,7 +171,7 @@ async function recordLeg(session, options, mode, value, leg) {
   const { viewFrame, configHash, ...grid } = input;
   if (options.variable && grid.effects[options.variable] !== Boolean(value)) throw new Error("variable not consumed");
   Object.assign(leg, detail, { expected: options.frames, viewFrame, configHash, catalog: catalog.filter(scope => scope.domain === "gpu"),
-    condition: { scene: options.scene, pose: options.pose, event: options.event, seed: options.seed, reference: options.reference ?? null,
+    condition: { scene: options.scene, input: options.inputHash ?? null, pose: options.pose, event: options.event, seed: options.seed, reference: options.reference ?? null,
       device: result.device, features: result.features, browser: session.chromeVersion, grid, samples: observations.map(({ sample, camera }) => ({ sample, camera })) },
     frames: frames.map(frame => shortFrame(catalog, frame, observations.find(row => row.rendererIndex === frame.context.rendererFrameIndex), mode, options.scope)) });
   checkSequence(leg.frames, options.frames);
@@ -146,16 +188,23 @@ async function recordLeg(session, options, mode, value, leg) {
       session.consoleErrors.length) throw new Error("unstable capture: " + JSON.stringify([result.pending, result.reasons, session.consoleErrors.slice(-2)]));
 }
 
-export async function shortBench(command, args) {
+export async function shortBench(command, args, inspectScene) {
   const options = shortOptions(command, args);
   if (command === "compare") {
-    const [left, right] = [options.left, options.right].map(path => replayShort(json(path)));
-    console.log(JSON.stringify(compareShort(left, right)));
+    const reports = [options.left, options.right].map(json);
+    const [left, right] = reports.map(replayShort);
+    const event = reports.some(report => report.baseline) ? compareHero(reports[0].baseline, reports[1].baseline) : null;
+    console.log(JSON.stringify({ ...compareShort(left, right), event }));
     return;
+  }
+  const scene = options.pose === "original" ? inspectScene(options.scene) : null;
+  if (scene) {
+    if (scene.files !== "READY") throw new Error("missing flagship release: " + scene.id);
+    Object.assign(options, { page: scene.page, inputHash: scene.inputHash });
   }
   const start = Date.now();
   const report = { options, command, status: "INVALID", legs: [] };
-  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
+  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/hero-baseline.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
     readFileSync(join(import.meta.dirname, path), "utf8")).join("\n"));
   const directory = join(REPO_ROOT, ".local/validation/short-bench");
   const file = join(directory, command + "-" + start + ".json");
@@ -175,8 +224,9 @@ export async function shortBench(command, args) {
         const { installCoatLab } = await import("./lib/coat-lab.mjs");
         await session.page.addInitScript(installCoatLab);
       }
-      await preparePage(session, options);
+      await preparePage(session, options, report);
       report.prepareMs = Date.now() - start;
+      if (scene) report.baseline = await heroBaseline(session, scene, join(directory, scene.id + "-" + start));
       if (options.event === "coat") {
         const path = "/@fs/" + REPO_ROOT.replaceAll("\\", "/") + "/engine/src/render/reflections/SssrAbi.ts";
         report.coat = await session.page.evaluate(async path => {

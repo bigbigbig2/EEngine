@@ -311,3 +311,20 @@ test("CLI: layer on an uncovered file exits 4 without running anything; plan lis
   assert.deepEqual(p.cases.map((c) => c.id), ["pg-seed-gi-lab"]);
   assert.doesNotMatch(readFileSync(GATE, "utf8").split("\n").slice(0, 6).join("\n"), /120 s/, "header states the real smoke budget");
 });
+
+test("R0.09a: only a registered original view generates the matching stop track", async () => {
+  const { heroEvents, originalPath } = await import("../diagnostics/lib/hero-baseline.mjs");
+  const { shortOptions } = await import("../diagnostics/short-bench.mjs");
+  for (const [id, recipe] of Object.entries(heroEvents)) {
+    const options = shortOptions("quick", ["--scene", id]);
+    assert.equal(options.pose, "original");
+    assert.equal(options.event, "original-stop");
+    const camera = { id: recipe.camera, active: true, position: [0, 0, 3], target: [0, 0, 0], fovDegrees: 60 };
+    const poses = originalPath(id, camera, 360);
+    assert.deepEqual(poses[0].target, camera.target);
+    assert.notDeepEqual(poses[0], poses[4]);
+    assert.deepEqual(poses[4], poses[7]);
+    assert.throws(() => originalPath(id, { ...camera, id: "other" }, 360));
+    assert.throws(() => shortOptions("quick", ["--scene", id, "--event", "rings"]));
+  }
+});

@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.09a](design/eengine-universal-runbook.md#r009a) | IN_PROGRESS | R0.09 | 清漆分轴 16 项及中庭固定 ROI 通过 | 串行冻结三个旗舰 original 短轨迹和缺证清单，不签视觉通过 |
+| [R0.10](design/eengine-universal-runbook.md#r010) | IN_PROGRESS | R0.09a | 三座旗舰动态基线已冻结；独立参考缺失 | 统一能力与额度协商；严禁覆盖 RendererCore 的并行改动 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,8 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
+- R0.09a：工具口径已核对。diagnostics-gate 19、short-bench 5、blender-scenes 6、示例 tsc 通过。GI 冷启动实错已单提 67ded605：Classroom 旧 quick-1797934963490.json 第835帧 BVH 就绪而 SDF 0页/缓存0次；修复后 18464 页/555 次，GI 18项通过。旧面板遮挡截图作废。三场正式短片和未定位问题见 tools/diagnostics/dynamic-coverage.json 的 originalStopBaseline；已查 0/4/7 原图、最坏点 1:1/4×，同源复算 0、跨场景拒收。均无 A/B，Classroom 材质、Barcelona 实例及天空、Lone Monk 天空和 OCIO 待 R0.20，不计画质通过。
 - R0.09：工具口径已核对。构建、sssr 8、m6-phase1-scaling-budget 2、refl-hit-light-p1 6。实机 .local/validation/short-bench/quick-1797934254656.json：清漆 ROI 原生 345 同输入重放，基准副瓣 347/405 tiles、18312 像素；消费门切换变 18293 像素，A/A 0，producer 收窄需求 0，single AO 103680 像素、contact 0。7 个 trace 位独立、资源代相同，未溢出且其他合成位无像素差，不认证其效果。改动只影响诊断位，未跑整段 T2。
-- R0.08：工具口径已核对。刷新测试构建，roofline 11、reference-cost 16、usgrf-ruler-v2 10、short-bench 5 通过，已解决两项旧口径冲突。实机 .local/validation/short-bench/quick-1797932821522.json：预热12帧仍 response=2，拒收；GiRenderer.ts:105 响应窗36帧。quick-1797932909143.json：960×540 三帧实发 241=15/16/16 段、3680/7360/7360 槽，反射追踪批和队列头 18177/17998/34588 条一致；396 非空 0/0/15（各19次）。最后一帧 reset 与 response=3 共存。计数腿不签净胜；无实际成本证据不给 η。
-- R0.07b：工具口径已核对。temporal 16、velocity 4、short-bench 4。实机 .local/validation/short-bench/quick-1797932242538.json 和 pan-stop-1797932242538/：中庭固定曝光连续 446–452，冻结 CPU 注入两腿均命中 f3(240,160)，区分 taa.input/taa.output；ID 42 反追 0.7501 px，已核 1:1/4×；关闭暂存 0 再测两帧，仅定位。自然视频复用 T2 现有输出，未重跑长片，缺中间层不定因。
 - 额外测试未全绿：renderer-product-release 的旧用例写死 32，StreamingCamera.ts:82 现为 512；renderer-submission-count 另有两个已登记旧失败（模拟观察缺 scene.volumetrics）。未改旧断言。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

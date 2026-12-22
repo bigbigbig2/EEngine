@@ -1,6 +1,19 @@
 {
   "protocol": "eengine-dynamic-coverage-v2",
   "note": "Historical rows are references, never current receipts. domainEvents and requiredEvents define required coverage before measurement.",
+  "originalStopBaseline": {
+    "task": "R0.09a",
+    "recipe": "original-stop; scale 0.67; 640x360 box; fixed exposure 1; 60Hz; frame 4..7 fixed camera",
+    "metric": "physical.composite max absolute channel delta to last stop frame, linear Rec.709; proxy, not FLIP or independent truth",
+    "rootCause": "unmatched",
+    "independentReference": "MISSING",
+    "sourceReview": "R0.20",
+    "events": [
+      { "scene": "classroom", "receipt": ".local/validation/short-bench/quick-1797935316935.json", "frame": 4, "view": 690, "pixel": [568,36], "peak": 583.17578125, "observed": "Window slats break up; chair and desk edges soften during pan", "owner": "R5.07", "conversion": "FAIL: legacy materials" },
+      { "scene": "barcelona", "receipt": ".local/validation/short-bench/quick-1797935388016.json", "frame": 5, "view": 833, "pixel": [511,221], "peak": 1.0419464111328125, "observed": "Right-side water glints change after stop; orange dark sky proxy", "owner": "R4.06", "conversion": "FAIL: 16000 omitted emitter instances" },
+      { "scene": "lone-monk", "receipt": ".local/validation/short-bench/quick-1797935459743.json", "frame": 5, "view": 1859, "pixel": [461,206], "peak": 0.311370849609375, "observed": "Roof tiles and book edges soften then sharpen; SDF path", "owner": "R7.01", "conversion": "UNVERIFIED" }
+    ]
+  },
   "requiredCapabilities": ["device-plan", "resource-envelope"],
   "requiredScenes": ["classroom", "barcelona", "lone-monk", "sponza", "bistro-day", "bistro-night", "bistro-rain", "bistro-rain-night", "pine-forest", "weather-glass", "holdout"],
   "domainEvents": {

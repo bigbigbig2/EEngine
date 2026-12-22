@@ -552,12 +552,17 @@ async function start(): Promise<void> {
   detachHost = host.attach();
   ready = true;
   frameId = requestAnimationFrame(animate);
-  disposeDevTools = await mountDemoDevTools(renderer);
-  if (closing) {
-    disposeDevTools();
-    return;
+  const hideUi = query.get("ecp") === "1" || query.get("hud") === "0";
+  if (hideUi) {
+    document.getElementById("loading")!.style.display = "none";
+  } else {
+    if (query.get("devtools") !== "0") disposeDevTools = await mountDemoDevTools(renderer);
+    if (closing) {
+      disposeDevTools?.();
+      return;
+    }
+    buildPanel();
   }
-  buildPanel();
   setPhase("场景已加载");
 }
 

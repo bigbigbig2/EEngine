@@ -165,7 +165,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
   const [command, ...args] = process.argv.slice(2);
   if (["quick", "compare", "abba"].includes(command)) {
     const { shortBench } = await import("./short-bench.mjs");
-    await shortBench(command, args);
+    await shortBench(command, args, inspectScene);
   } else {
     const options = {};
     if (!["doctor", "affected"].includes(command)) throw new Error("usage: bench quick | compare | abba | doctor | affected [--files a,b | --base rev]");
