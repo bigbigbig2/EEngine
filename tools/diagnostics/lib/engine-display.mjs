@@ -66,7 +66,16 @@ async function engineModules(repoRoot) {
  * Build the display transform for one captured frame. Returns { apply(hdr709, w, h) -> Uint8Array RGBA, info }.
  * `exposure` = engine adapted exposure for the frame (fixed-exposure ranges: renderer.fixedExposure).
  */
-export async function engineDisplayTransform(repoRoot, state) {
+export async function engineDisplayTransform(repoRoot, state, mode = "standard") {
+  if (mode === "source") throw new Error("Source OCIO unavailable; use the offline source image only");
+  if (mode === "linear") return {
+    info: { mode, units: "linear-rec709" },
+    apply(hdr, width, height) {
+      if (hdr.length !== width * height * 3) throw new Error("display input grid mismatch");
+      return Float32Array.from(hdr);
+    }
+  };
+  if (mode !== "standard") throw new Error("Unknown display mode: " + mode);
   const { g, packRcas } = await engineModules(repoRoot);
   if (state.autoExposure) throw new Error("engine display transform needs a fixed-exposure frame (auto exposure is GPU-adapted)");
   const post = state.post ?? {};

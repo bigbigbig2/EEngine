@@ -25,61 +25,11 @@ import { allowPanelFrame } from "../shared/panel-frame-control.ts";
 import { mountLibraryPanel } from "../shared/panel-runtime.ts";
 import { BLENDER_SCENES, findBlenderScene } from "./registry.ts";
 
-type Vec3 = readonly [number, number, number];
+import { Texture, TextureImage } from "../../engine/src/index.ts";
+import { Sampler2D } from "../../engine/src/texture/Sampler2D.ts";
+import { encodeFloat16 } from "../../engine/src/core/Float16.ts";
+import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
 
-interface BlenderCameraMeta {
-  readonly id: string;
-  readonly label: string;
-  readonly active: boolean;
-  readonly position: Vec3;
-  readonly target: Vec3;
-  readonly fovDegrees: number;
-  readonly near: number;
-  readonly far: number;
-}
-
-interface BlenderLightMeta {
-  readonly name: string;
-  readonly type: "point" | "spot" | "rect";
-  readonly position: Vec3;
-  readonly direction?: Vec3;
-  readonly right?: Vec3;
-  readonly up?: Vec3;
-  readonly width?: number;
-  readonly height?: number;
-  readonly color: Vec3;
-  readonly intensity: number;
-  readonly angle?: number;
-  readonly penumbra?: number;
-  readonly radius?: number;
-}
-
-interface BlenderSceneMeta {
-  readonly sceneId: string;
-  readonly blendFile: string;
-  readonly blenderVersion?: string;
-  readonly sun?: {
-    readonly name: string;
-    readonly directionToSun: Vec3;
-    readonly color: Vec3;
-    readonly energy: number;
-  } | null;
-  readonly world?: {
-    readonly kind: string;
-    readonly directionToSun?: Vec3;
-    readonly sunElevationDeg?: number;
-  };
-  readonly lights: readonly BlenderLightMeta[];
-  readonly cameras: readonly BlenderCameraMeta[];
-  readonly exportStats?: {
-    readonly uniqueMeshes: number;
-    readonly exportedInstances: number;
-    readonly exportedTriangles: number;
-    readonly glbBytes: number;
-  };
-}
-
-const DEFAULT_SUN_SPECTRUM: Vec3 = [1.474, 1.8504, 1.91198];
 const RESOURCE_BUDGET = Object.freeze({
   // All three Blender scenes have <= 26 MiB cooked geometry; 128 MiB unified pool leaves >4x headroom
   // while keeping D3D12 heap / Windows commit pressure safe on 4 GB GPUs.
@@ -227,21 +177,30 @@ function orientNodePlusZ(node: Node3D, forward: Vec3, rightHint?: Vec3): void {
 }
 
 function applyBlenderSceneLighting(info: BlenderSceneMeta): void {
-  // Keep pure EEngine PhysicalEnvironment defaults (skyLuminanceScale = 1, default solar spectrum 1.0x),
-  // only orienting the physical sun direction to match the .blend's sun/Nishita sky angle.
-  const sunDir = info.sun?.directionToSun ?? info.world?.directionToSun;
-  if (sunDir) {
-    scene.physical_environment.setSun(sunDir, DEFAULT_SUN_SPECTRUM);
+  const { background, direction, direct, skySunScale } = sourceLighting(info);
+  const environment = scene.physical_environment;
+  if (background) {
+    const sampler = Sampler2D.uint16(4, 16, 16);
+    const pixel = [...background.map(encodeFloat16), encodeFloat16(1)];
+    for (let offset = 0; offset < sampler.data.length; offset++) sampler.data[offset] = pixel[offset % 4]!;
+    const image = TextureImage.fromSampler2D(sampler);
+    image.color_space = 2;
+    scene.lights.environment = Texture.from(image);
+    environment.setSource("authored");
   }
-
+  const spectrum = environment.sunIrradiance;
+  const irradiance: Vec3 = direct ?? [spectrum[0] * skySunScale, spectrum[1] * skySunScale, spectrum[2] * skySunScale];
+  environment.setSun(direction ?? environment.sunDirectionWorld, irradiance);
+  environment.setSolarEnabled(irradiance.some(channel => channel > 0));
   for (const lightSpec of info.lights) {
     if (lightSpec.type === "point") {
       const p = new PointLight();
       p.name = lightSpec.name;
       p.color.set(lightSpec.color[0], lightSpec.color[1], lightSpec.color[2], 1);
       p.intensity = lightSpec.intensity;
-      p.distance = Math.max(15, Math.sqrt(Math.max(1, lightSpec.intensity) * 24));
-      p.casts_shadow = true;
+      p.distance = 0;
+      p.casts_shadow = lightSpec.castsShadow ?? true;
+      p.radius = lightSpec.radius ?? 0;
       p.position.set(lightSpec.position[0], lightSpec.position[1], lightSpec.position[2]);
       scene.add(p);
     } else if (lightSpec.type === "spot") {
@@ -251,8 +210,9 @@ function applyBlenderSceneLighting(info: BlenderSceneMeta): void {
       s.intensity = lightSpec.intensity;
       s.angle = lightSpec.angle ?? 0.6;
       s.penumbra = lightSpec.penumbra ?? 0.3;
-      s.distance = Math.max(20, Math.sqrt(Math.max(1, lightSpec.intensity) * 30));
-      s.casts_shadow = true;
+      s.distance = 0;
+      s.casts_shadow = lightSpec.castsShadow ?? true;
+      s.radius = lightSpec.radius ?? 0;
       s.position.set(lightSpec.position[0], lightSpec.position[1], lightSpec.position[2]);
       if (lightSpec.direction) orientNodePlusZ(s, lightSpec.direction);
       scene.add(s);
@@ -263,8 +223,8 @@ function applyBlenderSceneLighting(info: BlenderSceneMeta): void {
       r.height = lightSpec.height ?? 1;
       r.color.set(lightSpec.color[0], lightSpec.color[1], lightSpec.color[2], 1);
       r.intensity = lightSpec.intensity;
-      r.distance = Math.max(20, Math.max(r.width, r.height) * 4);
-      r.casts_shadow = true;
+      r.distance = 0;
+      r.casts_shadow = lightSpec.castsShadow ?? true;
       r.position.set(lightSpec.position[0], lightSpec.position[1], lightSpec.position[2]);
       if (lightSpec.direction) orientNodePlusZ(r, lightSpec.direction, lightSpec.right);
       scene.add(r);
@@ -286,8 +246,8 @@ function setCamera(position: readonly number[], target: readonly number[], cut =
 }
 
 function selectCameraView(id: string): void {
-  activeView = id;
   if (id === "overview") {
+    activeView = id;
     const framing = cooked?.framing;
     if (!framing) return;
     const c = framing.center;
@@ -297,23 +257,24 @@ function selectCameraView(id: string): void {
     panel?.invalidate();
     return;
   }
-  const hit = meta?.cameras.find((c) => c.id === id) ?? meta?.cameras[0];
-  if (hit) {
-    camera.fovDegrees = hit.fovDegrees;
-    camera.near = Math.max(0.02, hit.near);
-    camera.far = Math.max(500, hit.far);
-    setCamera(hit.position, hit.target);
-    panel?.invalidate();
-    return;
-  }
-  selectCameraView("overview");
+  if (!meta) throw new Error("Missing source metadata");
+  const { view } = sourceCamera(meta, id);
+  activeView = id;
+  camera.fovDegrees = view.fovDegrees;
+  camera.near = view.near;
+  camera.far = view.far;
+  setCamera(view.position, view.target);
+  panel?.invalidate();
 }
 
 function resize(): void {
   if (!initialized || closing || !renderer) return;
   const bounds = canvas.parentElement!.getBoundingClientRect();
-  renderer.resize(Math.max(1, Math.round(bounds.width)), Math.max(1, Math.round(bounds.height)));
-  camera.aspect = renderer.aspect_ratio;
+  if (!meta) return;
+  const gate = sourceFrame(meta, bounds.width, bounds.height);
+  Object.assign(canvas.style, { position: "absolute", inset: "0", margin: "auto", width: gate.width + "px", height: gate.height + "px" });
+  renderer.resize(gate.width, gate.height);
+  camera.aspect = gate.aspect;
   camera.update();
 }
 
@@ -334,6 +295,7 @@ function report() {
     failure,
     frame: active?.frame_count ?? 0,
     sceneInput: host.evidence(),
+    source: meta ? { ...sourceLighting(meta), projection: activeView && activeView !== "overview" ? sourceCamera(meta, activeView).differences : ["overview"] } : null,
     elapsedMs: performance.now() - started,
     meta,
     gpuErrors: [...gpuErrors],
@@ -526,6 +488,7 @@ async function start(): Promise<void> {
     );
   }
   meta = (await infoRes.json()) as BlenderSceneMeta;
+  if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
   applyBlenderSceneLighting(meta);
 
   cooked = await loadCookedScene(

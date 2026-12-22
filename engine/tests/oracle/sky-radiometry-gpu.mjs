@@ -151,6 +151,11 @@ export async function runSkyRadiometryGpuOracle(device) {
     for (let i = 1; i < hdr.length; i++)
       check(hdr[i].exposure < hdr[i - 1].exposure / 2, "HDR response must continue beyond 4");
     const distributions = [];
+    const binLog = (luminance) => {
+      const widthEv = 28 / 1023;
+      const index = Math.floor((Math.log2(luminance) + 12) / widthEv);
+      return -12 + (index + 0.5) * widthEv;
+    };
     for (const [name, low, high, fraction] of [
       ["dark-majority", 0.01, 1, 0.2],
       ["dark-building-bright-sky", 0.005, 1, 0.1],
@@ -162,12 +167,23 @@ export async function runSkyRadiometryGpuOracle(device) {
       step();
       const result = await owner.readDiagnostics();
       check(Number.isFinite(result.exposure) && result.exposure > 0, `${name} finite`);
-      if (name.startsWith("dark"))
-        check(
-          result.exposure * high <= 0.73,
-          "percentile highlight headroom must prevent multi-fold bright-region gain",
-        );
-      if (name === "firefly") close(result.exposure, 0.18, 0.003, "small HDR outlier excluded");
+      if (name !== "black") {
+        const mean = (start, end) => {
+          const bright = Math.max(0, end - Math.max(start, 1 - fraction)) / (end - start);
+          return (1 - bright) * binLog(low) + bright * binLog(high);
+        };
+        const highlight = mean(0.96, 1);
+        const target = Math.max(mean(0.6, 0.95), highlight - 2.5);
+        close(result.exposure * 2 ** target, 0.18, 0.003, name + " banded default");
+        close(Math.log2(result.highlightLuminance), highlight, 0.001, name + " highlight ranks");
+        await resetOwner();
+        owner.setSettings({ highlightHeadroom: 2, highlightBand: 0 });
+        step();
+        const single = await owner.readDiagnostics();
+        if (name.startsWith("dark"))
+          check(single.exposure * high <= 0.73, "two-stop point percentile headroom");
+        if (name === "firefly") close(single.exposure, 0.18, 0.003, "small HDR outlier excluded");
+      }
       if (name === "black") close(result.exposure, 1, 1e-6, "no valid samples retains initial exposure");
       distributions.push({ name, ...result });
     }

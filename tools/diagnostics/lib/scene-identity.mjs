@@ -51,6 +51,8 @@ export function auditSceneIdentity(metadata, release, baseline = null) {
   if (stats.texturesMissing !== 0) flag("texturesMissing", "missing textures or missing texture audit");
   const identity = {
     sceneId: metadata.sceneId, file: metadata.blendFile, blender: metadata.blenderVersion,
+    pixelAspect: metadata.pixelAspect ?? null, unitScale: metadata.unitScale ?? null,
+    sourceIssues: metadata.sourceIssues ?? null,
     resolution: size, cameraId: camera?.id ?? null, cameraHash: hash(camera ?? null),
     lightHash: hash([metadata.sun ?? null, metadata.world ?? null, metadata.lights ?? null]),
     viewHash: hash(metadata.viewSettings ?? null), conversionHash: hash(stats),

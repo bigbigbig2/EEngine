@@ -40,7 +40,7 @@ def parse_args():
     p.add_argument("--source-root", required=True)
     p.add_argument("--out-glb", required=True)
     p.add_argument("--out-meta", required=True)
-    p.add_argument("--max-per-emitter", type=int, default=4000)
+    p.add_argument("--max-per-emitter", type=int, default=0)
     return p.parse_args(argv)
 
 
@@ -130,19 +130,10 @@ def camera_vertical_fov_deg(cam_data, aspect=16.0 / 9.0):
     sw = float(cam_data.sensor_width)
     sh = float(cam_data.sensor_height)
     fit = cam_data.sensor_fit
-    if fit == "VERTICAL":
-        fov_y = 2.0 * math.atan(sh / (2.0 * lens))
-    elif fit == "HORIZONTAL":
-        fov_x = 2.0 * math.atan(sw / (2.0 * lens))
-        fov_y = 2.0 * math.atan(math.tan(fov_x * 0.5) / aspect)
-    else:
-        # AUTO: fit horizontal when aspect >= 1
-        if aspect >= 1.0:
-            fov_x = 2.0 * math.atan(sw / (2.0 * lens))
-            fov_y = 2.0 * math.atan(math.tan(fov_x * 0.5) / aspect)
-        else:
-            fov_y = 2.0 * math.atan(sh / (2.0 * lens))
-    return max(15.0, min(110.0, math.degrees(fov_y)))
+    sensor = sh if fit == "VERTICAL" else sw
+    if fit == "HORIZONTAL" or (fit == "AUTO" and aspect >= 1.0):
+        sensor /= aspect
+    return math.degrees(2.0 * math.atan(sensor / (2.0 * lens)))
 
 
 def extract_light_node_modulation(ld):
@@ -185,7 +176,11 @@ def extract_light_node_modulation(ld):
 def extract_scene_meta(scene, scene_id):
     res_x = max(1, int(scene.render.resolution_x))
     res_y = max(1, int(scene.render.resolution_y))
-    aspect = res_x / res_y
+    pixel_aspect = [float(scene.render.pixel_aspect_x), float(scene.render.pixel_aspect_y)]
+    aspect = res_x * pixel_aspect[0] / (res_y * pixel_aspect[1])
+    issues = []
+    if scene.use_nodes:
+        issues.append("source-compositor-unverified")
 
     cameras = []
     for obj in scene.objects:
@@ -200,11 +195,15 @@ def extract_scene_meta(scene, scene_id):
             "id": obj.name,
             "label": obj.name,
             "active": scene.camera == obj,
-            "position": [round(x, 5) for x in b2e_vec(pos_b)],
-            "target": [round(x, 5) for x in b2e_vec(tgt_b)],
-            "fovDegrees": round(camera_vertical_fov_deg(cd, aspect), 2),
-            "near": round(max(0.02, float(cd.clip_start)), 4),
-            "far": round(max(200.0, float(cd.clip_end)), 2),
+            "position": b2e_vec(pos_b),
+            "target": b2e_vec(tgt_b),
+            "up": b2e_vec((mw.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()),
+            "projection": cd.type,
+            "shift": [float(cd.shift_x), float(cd.shift_y)],
+            "dof": bool(cd.dof.use_dof),
+            "fovDegrees": camera_vertical_fov_deg(cd, aspect),
+            "near": float(cd.clip_start),
+            "far": float(cd.clip_end),
         })
     # Ensure active camera comes first
     cameras.sort(key=lambda c: (0 if c["active"] else 1, c["id"]))
@@ -217,10 +216,14 @@ def extract_scene_meta(scene, scene_id):
         ld = obj.data
         if bool(getattr(ld, "is_portal", False)):
             continue
+        if getattr(ld, "use_nodes", False):
+            issues.append("light-node-modulation-unverified:" + obj.name)
+        if not getattr(ld, "normalize", True):
+            issues.append("unnormalized-emitter:" + obj.name)
         node_strength, node_color = extract_light_node_modulation(ld)
         col = [float(ld.color[i]) * node_color[i] for i in range(3)]
         eff_energy = float(ld.energy) * node_strength
-        if eff_energy <= 1e-6:
+        if eff_energy <= 0:
             continue
         mw = obj.matrix_world
         rot = mw.to_3x3().normalized()
@@ -234,11 +237,16 @@ def extract_scene_meta(scene, scene_id):
             dir_to_sun_e = b2e_vec(-emit_dir_b)
             nlen = math.hypot(*dir_to_sun_e) or 1.0
             dir_to_sun_e = [x / nlen for x in dir_to_sun_e]
+            if sun_info is not None:
+                issues.append("multiple-suns")
+            if not ld.use_shadow:
+                issues.append("unshadowed-sun")
             sun_rec = {
+                "angularDiameter": float(ld.angle),
                 "name": obj.name,
                 "directionToSun": [round(x, 6) for x in dir_to_sun_e],
-                "color": [round(x, 4) for x in col],
-                "energy": round(eff_energy, 4),
+                "color": col,
+                "energy": eff_energy,
             }
             if sun_info is None or eff_energy > sun_info["energy"]:
                 sun_info = sun_rec
@@ -246,53 +254,71 @@ def extract_scene_meta(scene, scene_id):
             lights.append({
                 "name": obj.name,
                 "type": "point",
-                "position": [round(x, 5) for x in pos_e],
-                "color": [round(x, 4) for x in col],
-                "intensity": round(eff_energy / (4.0 * math.pi), 4),
-                "radius": round(max(0.02, float(getattr(ld, "shadow_soft_size", 0.1))), 4),
+                "position": pos_e,
+                "castsShadow": bool(ld.use_shadow),
+                "color": col,
+                "intensity": eff_energy / (4.0 * math.pi),
+                "radius": float(ld.shadow_soft_size),
             })
         elif ld.type == "SPOT":
-            half_angle = min(math.pi * 0.49, max(0.02, float(ld.spot_size) * 0.5))
+            half_angle = float(ld.spot_size) * 0.5
+            cone = math.cos(half_angle)
+            penumbra = 1.0 - math.acos(cone + float(ld.spot_blend) * (1.0 - cone)) / half_angle
             lights.append({
                 "name": obj.name,
                 "type": "spot",
-                "position": [round(x, 5) for x in pos_e],
+                "position": pos_e,
+                "castsShadow": bool(ld.use_shadow),
                 "direction": [round(x, 6) for x in b2e_vec(emit_dir_b)],
-                "color": [round(x, 4) for x in col],
-                "intensity": round(eff_energy / (4.0 * math.pi), 4),
-                "angle": round(half_angle, 5),
-                "penumbra": round(max(0.0, min(1.0, float(ld.spot_blend))), 4),
-                "radius": round(max(0.02, float(getattr(ld, "shadow_soft_size", 0.1))), 4),
+                "color": col,
+                "intensity": eff_energy / (4.0 * math.pi),
+                "angle": half_angle,
+                "penumbra": penumbra,
+                "radius": float(ld.shadow_soft_size),
             })
         elif ld.type == "AREA":
             shape = getattr(ld, "shape", "SQUARE")
+            if shape not in ("SQUARE", "RECTANGLE"):
+                issues.append("area-shape:" + shape)
             w = float(getattr(ld, "size", 1.0)) * abs(float(scale_vec.x))
             h = float(getattr(ld, "size_y", w) if shape in ("RECTANGLE", "ELLIPSE") else getattr(ld, "size", 1.0)) * abs(float(scale_vec.y))
             lights.append({
                 "name": obj.name,
                 "type": "rect",
-                "position": [round(x, 5) for x in pos_e],
+                "position": pos_e,
+                "castsShadow": bool(ld.use_shadow),
                 "direction": [round(x, 6) for x in b2e_vec(emit_dir_b)],
                 "right": [round(x, 6) for x in b2e_vec(right_b)],
                 "up": [round(x, 6) for x in b2e_vec(up_b)],
-                "width": round(max(0.02, w), 4),
-                "height": round(max(0.02, h), 4),
-                "color": [round(x, 4) for x in col],
-                "intensity": round(eff_energy, 4),
+                "width": w,
+                "height": h,
+                "color": col,
+                "intensity": eff_energy,
             })
 
-    world_meta = {"kind": "physical-default"}
+    world_meta = {"kind": "background", "color": list(scene.world.color) if scene.world else [0.0] * 3, "strength": 1.0}
     if scene.world and scene.world.use_nodes and scene.world.node_tree:
         wnt = scene.world.node_tree
-        sky_node = next((n for n in wnt.nodes if n.bl_idname == "ShaderNodeTexSky"), None)
-        bg_node = next((n for n in wnt.nodes if n.bl_idname == "ShaderNodeBackground"), None)
-        if sky_node is not None:
+        output = next((node for node in wnt.nodes if node.bl_idname == "ShaderNodeOutputWorld" and node.is_active_output), None)
+        def linked_input(node, key):
+            socket = node.inputs[key] if node else None
+            return socket.links[0].from_node if socket and socket.is_linked else None
+        bg_node = linked_input(output, "Surface")
+        if linked_input(output, "Volume"):
+            issues.append("world-volume")
+        world_meta = {"kind": "unsupported"}
+        if not bg_node or bg_node.bl_idname != "ShaderNodeBackground" or linked_input(bg_node, "Strength"):
+            bg_node = None
+        sky_node = linked_input(bg_node, "Color")
+        if sky_node and sky_node.bl_idname == "ShaderNodeTexSky":
             elev = float(getattr(sky_node, "sun_elevation", math.radians(45.0)))
             rot = float(getattr(sky_node, "sun_rotation", 0.0))
             # Blender Nishita sky sun direction in Blender Z-up:
             # rot=0 points toward -Y (South); rotating clockwise around +Z
             cos_e = math.cos(elev)
             sb = Vector((math.sin(rot) * cos_e, -math.cos(rot) * cos_e, math.sin(elev))).normalized()
+            if sky_node.sky_type in ("PREETHAM", "HOSEK_WILKIE"):
+                sb = Vector(sky_node.sun_direction).normalized()
             dir_e = b2e_vec(sb)
             world_meta = {
                 "kind": "physical-sky",
@@ -301,14 +327,14 @@ def extract_scene_meta(scene, scene_id):
                 "sunRotationDeg": round(math.degrees(rot), 2),
                 "directionToSun": [round(x, 6) for x in dir_e],
                 "sunIntensity": round(float(getattr(sky_node, "sun_intensity", 1.0)), 4),
-                "bgStrength": round(float(bg_node.inputs["Strength"].default_value), 4) if bg_node else 1.0,
+                "bgStrength": float(bg_node.inputs["Strength"].default_value) if bg_node else 1.0,
             }
-        elif bg_node is not None:
+        elif bg_node is not None and not sky_node:
             c = bg_node.inputs["Color"].default_value
             world_meta = {
                 "kind": "background",
-                "color": [round(float(c[0]), 4), round(float(c[1]), 4), round(float(c[2]), 4)],
-                "strength": round(float(bg_node.inputs["Strength"].default_value), 4),
+                "color": list(c[:3]),
+                "strength": float(bg_node.inputs["Strength"].default_value),
             }
 
     return {
@@ -317,7 +343,11 @@ def extract_scene_meta(scene, scene_id):
         "blendFile": os.path.basename(bpy.data.filepath),
         "blenderVersion": bpy.app.version_string,
         "resolution": [res_x, res_y],
+        "pixelAspect": pixel_aspect,
+        "unitScale": float(scene.unit_settings.scale_length),
+        "sourceIssues": issues,
         "viewSettings": {
+            "display": scene.display_settings.display_device,
             "viewTransform": scene.view_settings.view_transform,
             "look": scene.view_settings.look,
             "exposure": float(scene.view_settings.exposure),
@@ -975,7 +1005,7 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
     kept_emitter_stats = {}
     for ek, items in emitter_buckets.items():
         n = len(items)
-        if n > max_per_emitter:
+        if 0 < max_per_emitter < n:
             stride = n / float(max_per_emitter)
             sampled = [items[int(i * stride)] for i in range(max_per_emitter)]
         else:

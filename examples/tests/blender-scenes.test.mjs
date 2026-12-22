@@ -68,3 +68,47 @@ test("Blender scene registry matches localAssetScenes and gallery catalog entrie
     assert.match(catalogSrc, new RegExp(`blender-scenes/index\\.html\\?scene=${scene.id}`));
   }
 });
+
+test("source lighting keeps a black world dark and preserves perpendicular irradiance", async () => {
+  const { sourceLighting } = await import("../blender-scenes/source-input.ts");
+  const world = { kind: "background", color: [1, 1, 1], strength: 0 };
+  const black = sourceLighting({ world });
+  assert.deepEqual(black.background, [0, 0, 0]);
+  assert.equal(black.direct, null);
+  assert.equal(black.skySunScale, 0);
+  assert.throws(() => sourceLighting({}), /world/);
+  const sun = { directionToSun: [0, 1, 0], energy: 15, color: [1, 0.8976, 0.806] };
+  const { direct } = sourceLighting({ sun, world });
+  for (const [channel, expected] of [15, 13.464, 12.09].entries()) {
+    assert.ok(Math.abs(direct[channel] * 0.18 / Math.PI - expected * 0.18 / Math.PI) < 1e-12);
+  }
+  assert.deepEqual(sourceLighting({ world: { ...world, strength: 2 } }).background, [2, 2, 2]);
+  assert.ok(sourceLighting({ world: { kind: "physical-sky", skyType: "PREETHAM", directionToSun: [0, 1, 0] } })
+    .differences.includes("sky-proxy:PREETHAM"));
+});
+
+test("the source gate preserves square projections and rejects a wrong view", async () => {
+  const { sourceFrame, sourceCamera } = await import("../blender-scenes/source-input.ts");
+  const info = { resolution: [1440, 1080], cameras: [{ id: "original", fovDegrees: 60, near: 1.12, far: 200 }] };
+  const gate = sourceFrame(info, 1920, 1080);
+  assert.deepEqual(gate, { width: 1440, height: 1080, aspect: 4 / 3 });
+  const tangent = Math.tan(sourceCamera(info, "original").view.fovDegrees * Math.PI / 360);
+  assert.equal(gate.width / gate.aspect / tangent, gate.height / tangent);
+  assert.deepEqual(sourceFrame({ ...info, resolution: [720, 1080], pixelAspect: [2, 1] }, 1920, 1080), gate);
+  assert.throws(() => sourceCamera(info, "unknown"), /camera/);
+});
+
+test("display looks never mutate the physical signal or impersonate source OCIO", async () => {
+  const { engineDisplayTransform } = await import("../../tools/diagnostics/lib/engine-display.mjs");
+  const { fileURLToPath } = await import("node:url");
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const hdr = Float32Array.of(0, 0, 0, 0.18, 0.18, 0.18, 15, 13.464, 12.09);
+  const state = { fixedExposure: 1 };
+  const original = hdr.slice();
+  const physical = await engineDisplayTransform(root, state, "linear");
+  const display = await engineDisplayTransform(root, state);
+  assert.notDeepEqual(display.apply(hdr, 3, 1), original);
+  await assert.rejects(engineDisplayTransform(root, state, "source"), /offline/);
+  assert.deepEqual(physical.apply(hdr, 3, 1), original);
+  assert.deepEqual(hdr, original);
+});
