@@ -68,7 +68,7 @@ export function resolveExampleRendererConfig(
   const autoExposureOverride =
     exposureMode === "auto"
       ? true
-      : exposureMode === "fixed" || query.has("performanceCapture") || fixedExposureOverride !== undefined
+      : exposureMode === "fixed" || fixedExposureOverride !== undefined
         ? false
         : undefined;
 

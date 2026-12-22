@@ -10,6 +10,7 @@ test("Sponza uses official preset: standard with production GI enabled by defaul
   assert.equal(SPONZA_GI.enabled, true);
   assert.equal(SPONZA_GI.profile, "performance");
   const main = await read("main.ts");
+  assert.doesNotMatch(main, /forceFixedCapture|performanceCapture/);
   assert.match(main, /preset:\s*"standard"/);
   assert.match(main, /mountLibraryPanel\(/);
   assert.doesNotMatch(

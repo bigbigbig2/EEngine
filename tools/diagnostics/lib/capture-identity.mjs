@@ -42,7 +42,7 @@ export function verifyInput(input, requested, previous = null) {
   return { ...input, configHash };
 }
 
-export function frameIdentity(camera, exposure, input, event, sample) {
+export function frameIdentity(camera, exposure, input, event, sample, recipe = null) {
   if (!Number.isFinite(exposure?.exposure) || exposure.exposure <= 0 || !Number.isSafeInteger(sample) || sample < 0 ||
       !camera?.position?.every(Number.isFinite) || camera.position.length !== 3 ||
       ![camera.viewMatrix, camera.projectionMatrix].every((matrix) => matrix?.length === 16 && matrix.every(Number.isFinite))) {
@@ -51,6 +51,7 @@ export function frameIdentity(camera, exposure, input, event, sample) {
   const { position, viewMatrix, projectionMatrix, near, far, fovDegrees } = camera;
   return { event, sample, viewFrame: input.viewFrame, configHash: input.configHash,
     cameraHash: contentHash(canonicalJson({ position, viewMatrix, projectionMatrix, near, far, fovDegrees })),
+    worldHash: recipe ? contentHash(canonicalJson({ id: recipe.id, lighting: recipe.lighting })) : null,
     exposureHash: contentHash(canonicalJson(exposure)) };
 }
 
@@ -62,7 +63,7 @@ export function compareScaleInputs(primary, other) {
   for (const [index, row] of original.entries()) {
     const left = row.identity;
     const right = candidate[index].identity;
-    if (!left || !right || ["event", "sample", "configHash", "cameraHash"].some((key) => left[key] == null || left[key] !== right[key])) {
+    if (!left || !right || left.worldHash !== right.worldHash || ["event", "sample", "configHash", "cameraHash"].some((key) => left[key] == null || left[key] !== right[key])) {
       throw new Error("camera or event mismatch at sample " + index);
     }
   }

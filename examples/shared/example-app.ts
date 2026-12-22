@@ -6,7 +6,7 @@ import {
   Scene,
   type RendererConfig
 } from "../../engine/src/index.ts";
-import { resolveExampleRendererConfig } from "./example-config.ts";
+import { createSceneHost, type SceneSample } from "./scene-host.ts";
 export { resolveExampleRendererConfig } from "./example-config.ts";
 import { ExampleDebugPanel } from "./debug-panel.ts";
 import type { PanelDirectory } from "./panel-layout.ts";
@@ -92,6 +92,7 @@ export interface ExampleAppContext {
 }
 
 export interface ExampleSetupResult {
+  readonly applyWorldSample?: (sample: SceneSample) => void;
   /** Optional externally-constructed Scene to replace the default empty scene. */
   readonly scene?: Scene;
   /** Optional pre-render hook executed before `renderer.render`. */
@@ -227,6 +228,12 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     if (cut) renderer?.invalidateTemporalHistory();
   };
 
+  const host = createSceneHost(options.id, query, camera, () => scene, () => renderer, setCamera, (sample) => {
+    if (!setupResult?.applyWorldSample) throw new Error("unsupported scene event: " + options.id);
+    setupResult.applyWorldSample(sample);
+  });
+  let detachHost: (() => void) | undefined;
+
   const selectView = (viewId: string): void => {
     const v = views?.[viewId];
     if (!v) return;
@@ -267,6 +274,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
     if (disposed) return;
     disposed = true;
     running = false;
+    detachHost?.();
     events.abort();
     if (rafId) cancelAnimationFrame(rafId);
     resizeObserver?.disconnect();
@@ -311,7 +319,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
 
     const baseConfig =
       typeof options.renderer === "function" ? await options.renderer(query, loader) : options.renderer;
-    const rendererConfig = resolveExampleRendererConfig(baseConfig, query);
+    const rendererConfig = host.configure(baseConfig);
     setPhase("初始化 WebGPU 与标准管线");
     renderer = new Renderer(rendererConfig);
     await loader.initialize(renderer, { context });
@@ -436,6 +444,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
       { signal: events.signal }
     );
 
+    detachHost = host.attach();
     setupResult?.onReady?.();
     setPhase("就绪");
     running = true;

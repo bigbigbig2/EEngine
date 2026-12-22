@@ -46,6 +46,7 @@ test("unified 2nd-gen effect panel exposes VSM, VBAO, SSSR, GI with zero 1st-gen
     "utf8"
   );
   assert.match(bistroMain, /preset:\s*"standard"/);
+  assert.doesNotMatch(bistroMain, /forceFixedCapture/);
   assert.match(bistroMain, /mountLibraryPanel\(/);
   assert.doesNotMatch(bistroMain, /ExampleControls|ao-controls|sssr-controls|vsm-controls|auto-exposure\.ts/);
   assert.equal(existsSync(new URL("../shared/example-controls.ts", import.meta.url)), false);

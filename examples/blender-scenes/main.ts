@@ -17,7 +17,7 @@ import {
   createDevToolsHost,
   mountDemoDevTools
 } from "../shared/devtools-host.ts";
-import { resolveExampleRendererConfig } from "../shared/example-config.ts";
+import { createSceneHost } from "../shared/scene-host.ts";
 import { ExampleFramePacing } from "../shared/frame-pacing.ts";
 import { exampleImageKernels } from "../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../shared/loading-screen.ts";
@@ -272,6 +272,9 @@ function applyBlenderSceneLighting(info: BlenderSceneMeta): void {
   }
 }
 
+const host = createSceneHost(sceneSpec.id, query, camera, () => scene, () => renderer, setCamera);
+let detachHost: (() => void) | undefined;
+
 function setCamera(position: readonly number[], target: readonly number[], cut = true): void {
   controls?.stop();
   camera.position.set(position[0]!, position[1]!, position[2]!);
@@ -330,6 +333,7 @@ function report() {
     phase,
     failure,
     frame: active?.frame_count ?? 0,
+    sceneInput: host.evidence(),
     elapsedMs: performance.now() - started,
     meta,
     gpuErrors: [...gpuErrors],
@@ -362,6 +366,7 @@ function release(): Promise<void> {
 }
 
 async function releaseAll(): Promise<void> {
+  detachHost?.();
   loader.cancel();
   closing = true;
   panel?.dispose();
@@ -483,22 +488,19 @@ async function start(): Promise<void> {
 
   // Pure EEngine `preset: "standard"` defaults with zero ad-hoc overrides.
   renderer = new Renderer(
-    resolveExampleRendererConfig(
-      {
-        preset: "standard",
-        geometryProducts: {
-          metadataBytes: RESOURCE_BUDGET.metadataBytes,
-          residency: {
-            requestedProfile: "auto",
-            configuredCapacityBytes: RESOURCE_BUDGET.geometryCapacityBytes
-          }
-        },
-        imageTextureKernels: kernels,
-        requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-        devtoolsBudget: DEMO_CAPTURE_BUDGET
+    host.configure({
+      preset: "standard",
+      geometryProducts: {
+        metadataBytes: RESOURCE_BUDGET.metadataBytes,
+        residency: {
+          requestedProfile: "auto",
+          configuredCapacityBytes: RESOURCE_BUDGET.geometryCapacityBytes
+        }
       },
-      query
-    )
+      imageTextureKernels: kernels,
+      requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+      devtoolsBudget: DEMO_CAPTURE_BUDGET
+    })
   );
 
   await loader.initialize(renderer, { context });
@@ -584,6 +586,7 @@ async function start(): Promise<void> {
     }
     if (!closing) frameId = requestAnimationFrame(animate);
   };
+  detachHost = host.attach();
   ready = true;
   frameId = requestAnimationFrame(animate);
   disposeDevTools = await mountDemoDevTools(renderer);

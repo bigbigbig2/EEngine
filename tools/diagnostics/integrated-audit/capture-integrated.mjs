@@ -22,7 +22,6 @@ import { captureDisplayState } from "../lib/engine-display.mjs";
 import { exportSceneForCycles, writeSceneTextures } from "../oracles/t1-cycles/index.mjs";
 
 const VIEWPORT = [1920, 1080];
-const HILLAIRE_SUN_BASE = [1.474, 1.8504, 1.91198];
 
 const log = (stage, info = {}) => console.log(JSON.stringify({ stage, ...info }));
 
@@ -283,57 +282,12 @@ async function waitPageReady(session, sceneId, timeoutMs = 150_000) {
   throw new Error("world data did not settle");
 }
 
-async function applyCameraAndWorld(session, sceneId, spec, cut, prevSun = null) {
-  const sunChanged =
-    Boolean(spec.sun) &&
-    (!prevSun || Math.abs(spec.sun[0] - prevSun[0]) > 1e-4 || Math.abs(spec.sun[1] - prevSun[1]) > 1e-4);
-  await session.page.evaluate(({ sid, spec, cut, sunBase, sunChanged }) => {
-    const b = globalThis.__EENGINE_ECP__;
-    const cam = b.camera;
-    const scene = b.scene;
-    const renderer = b.renderer;
-    if (spec.fov) cam.fovDegrees = spec.fov;
-    cam.position.set(spec.position[0], spec.position[1], spec.position[2]);
-    cam.lookAt({ x: spec.target[0], y: spec.target[1], z: spec.target[2] });
-    cam.update();
-    if (cut) renderer.invalidateTemporalHistory?.();
-
-    if (sid === "hello-standard") {
-      // Deterministic sculpture ring pose (exact copy of scene.ts:792-794)
-      const t = spec.animT ?? 0;
-      const setEulerYXZ = (node, rx, ry, rz) => {
-        const cx = Math.cos(rx * 0.5), sx = Math.sin(rx * 0.5);
-        const cy = Math.cos(ry * 0.5), sy = Math.sin(ry * 0.5);
-        const cz = Math.cos(rz * 0.5), sz = Math.sin(rz * 0.5);
-        node.quaternion.set(
-          sx * cy * cz + cx * sy * sz,
-          cx * sy * cz - sx * cy * sz,
-          cx * cy * sz - sx * sy * cz,
-          cx * cy * cz + sx * sy * sz
-        );
-      };
-      scene.root.traverse((node) => {
-        if (node.name === "pendulum-outer-ring-node") setEulerYXZ(node, 0, t * 0.18, 0.04 * Math.sin(t * 0.35));
-        else if (node.name === "pendulum-mid-ring-node") setEulerYXZ(node, 0.34, -t * 0.28, 0.14 * Math.cos(t * 0.42));
-        else if (node.name === "pendulum-inner-ring-node") setEulerYXZ(node, 0.22 * Math.sin(t * 0.36), t * 0.42, 0.18);
-      });
-      if (sunChanged && spec.sun) {
-        const [elevDeg, azimDeg] = spec.sun;
-        const elev = (elevDeg * Math.PI) / 180;
-        const azim = (azimDeg * Math.PI) / 180;
-        const cosE = Math.cos(elev);
-        const dir = [Math.sin(azim) * cosE, Math.sin(elev), Math.cos(azim) * cosE];
-        const duskFactor = Math.max(0, Math.min(1, (16 - elevDeg) / 11));
-        const sunGain = 1.22 - duskFactor * 0.34;
-        if (scene.physical_environment.source !== "physical") scene.physical_environment.setSource("physical");
-        scene.physical_environment.setSolarEnabled(true);
-        scene.physical_environment.setSkyLuminanceScale(1.22 + duskFactor * 0.22);
-        scene.physical_environment.setSun(dir, [sunBase[0] * sunGain, sunBase[1] * sunGain, sunBase[2] * sunGain]);
-      }
-      scene.root.updateWorldMatrix?.(true);
-    }
-  }, { sid: sceneId, spec, cut, sunBase: HILLAIRE_SUN_BASE, sunChanged });
-  return spec.sun ?? prevSun;
+async function applyCameraAndWorld(session, sceneId, spec, cut) {
+  await session.page.evaluate(({ sceneId, spec, cut }) => {
+    const host = globalThis.eengineSceneHost;
+    if (host?.id !== sceneId) throw new Error("missing or mismatched scene host: " + sceneId);
+    host.apply(spec, cut);
+  }, { sceneId, spec, cut });
 }
 
 /** Populate __EENGINE_T1_TEXTURE_SOURCES__ for procedural scenes whose textures were cooked by loader.prepare. */
@@ -517,6 +471,8 @@ async function captureFrameBundle(session, dir, { fullAovs = false, includeNorma
   const exp = await readExposure(session);
   const cam = await readCameraState(session);
   const after = await session.page.evaluate(rendererInput);
+  const recipe = await session.page.evaluate(() => globalThis.eengineSceneHost.evidence());
+  if (!recipe || recipe.viewFrame !== after.viewFrame) throw new Error("scene recipe was not committed");
   if (before.viewFrame !== after.viewFrame || ch.post_translucency_hdr?.probe?.ownerFrame !== after.viewFrame - 1) {
     throw new Error("stale or missing present frame");
   }
@@ -580,6 +536,7 @@ async function captureFrameBundle(session, dir, { fullAovs = false, includeNorma
     height: hdrCh?.height ?? VIEWPORT[1],
     hdrChannel: hdrChannelName,
     input: after,
+    recipe,
     channels: chDims,
     camera: cam,
     exposure: exp,
@@ -612,23 +569,22 @@ async function runD5RealtimeAndToggles(session, plan, outDir) {
   // Measure 90 real-time frames during smooth live camera orbit
   const pacing = await session.page.evaluate(async (startPose) => {
     const b = globalThis.__EENGINE_ECP__;
-    const cam = b.camera;
+    const host = globalThis.eengineSceneHost;
     const r = b.renderer;
     const intervals = [];
     let lastTs = performance.now();
-    let lastFc = r.frame_count;
+    let lastFc = r.inspectAuditProducts().frameIndex;
     const basePos = startPose.position;
     const baseTgt = startPose.target;
     for (let i = 0; i < 90; i++) {
       const ang = (i / 90) * Math.PI * 0.35;
-      cam.position.set(basePos[0] + Math.sin(ang) * 1.8, basePos[1], basePos[2] + (Math.cos(ang) - 1) * 1.2);
-      cam.lookAt({ x: baseTgt[0], y: baseTgt[1], z: baseTgt[2] });
-      cam.update();
+      host.apply({ position: [basePos[0] + Math.sin(ang) * 1.8, basePos[1], basePos[2] + (Math.cos(ang) - 1) * 1.2], target: baseTgt }, false);
       await new Promise((res) => requestAnimationFrame(res));
       const now = performance.now();
-      if (r.frame_count > lastFc) {
+      const viewFrame = r.inspectAuditProducts()?.frameIndex ?? 0;
+      if (viewFrame > lastFc) {
         intervals.push(now - lastTs);
-        lastFc = r.frame_count;
+        lastFc = viewFrame;
         lastTs = now;
       }
     }
@@ -727,7 +683,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     function identify(meta, event, sample) {
       lastInput = verifyInput(meta.input, scale, lastInput);
       if (meta.width !== lastInput.output[0] || meta.height !== lastInput.output[1]) throw new Error("capture size mismatch");
-      return frameIdentity(meta.camera, meta.exposure, lastInput, event, sample);
+      return frameIdentity(meta.camera, meta.exposure, lastInput, event, sample, meta.recipe);
     }
     log("ready", { scene: plan.id, scale: scaleStr, consoleErrors: session.consoleErrors.length });
 
@@ -739,10 +695,9 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     // 1. Export Cycles scene bundle ONCE on 0.67x pass (default geometry + textures + sky)
     const cyclesInputDir = join(outRoot, "cycles_input");
     let baseSkyBaked = false;
-    let lastSun = null;
     if (exportCyclesBundle) {
       mkdirSync(cyclesInputDir, { recursive: true });
-      lastSun = await applyCameraAndWorld(session, plan.id, plan.staticViews[0], true, lastSun);
+      await applyCameraAndWorld(session, plan.id, plan.staticViews[0], true);
       await session.ecp("session", "step", { count: 4, dt: 0 });
       const displayState = await captureDisplayState(session);
       await dumpAgxLut(outRoot, displayState);
@@ -810,7 +765,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     // 2. Capture S0 Static Precision Keyframes
     const s0Manifest = [];
     for (const view of plan.staticViews) {
-      lastSun = await applyCameraAndWorld(session, plan.id, view, true, lastSun);
+      await applyCameraAndWorld(session, plan.id, view, true);
       await session.ecp("visual", "reset_temporal_and_caches", { giCache: false, vsm: true, exposure: false }).catch(() => {});
       await session.ecp("session", "step", { count: 48, dt: 1 / 60 });
       const tapsOk = await armTaps(["present.input", "taa.input", "taa.output"]);
@@ -836,13 +791,13 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
       const aovSet = new Set(traj.aovFrames ?? []);
       // Settle at start frame 0 with hard cut
       const f0 = traj.frameAt(0, traj.frames);
-      lastSun = await applyCameraAndWorld(session, plan.id, f0, true, lastSun);
+      await applyCameraAndWorld(session, plan.id, f0, true);
       await session.ecp("session", "step", { count: 48, dt: 1 / 60 });
 
       const framesMeta = [];
       for (let i = 0; i < traj.frames; i++) {
         const spec = traj.frameAt(i, traj.frames);
-        lastSun = await applyCameraAndWorld(session, plan.id, spec, false, lastSun);
+        await applyCameraAndWorld(session, plan.id, spec, false);
         const wantFull = aovSet.has(i);
         const tapsOk = await armTaps(wantFull ? ["present.input", "taa.input", "taa.output"] : ["present.input"]);
         await session.ecp("session", "step", { count: 1, dt: 1 / 60 });
@@ -897,7 +852,20 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     // 4. D5 Real-time Pacing & Hot-Switches (on 0.67x default only)
     let d5Result = null;
     if (scale === 0.67 && !globalSkipD5) {
-      d5Result = await runD5RealtimeAndToggles(session, plan, outRoot);
+      const original = await session.page.evaluate(() => {
+        const { renderer, scene } = globalThis.__EENGINE_ECP__;
+        return { scale: renderer.resolutionEvidence().renderScale, ssr: renderer.screenSpaceReflectionsSettings.enabled, fog: scene.volumetrics.heightFog.enabled };
+      });
+      try {
+        d5Result = await runD5RealtimeAndToggles(session, plan, outRoot);
+      } finally {
+        await session.page.evaluate(({ scale, ssr, fog }) => {
+          const { renderer, scene } = globalThis.__EENGINE_ECP__;
+          renderer.setResolutionScale(scale);
+          renderer.setScreenSpaceReflectionsSettings({ enabled: ssr });
+          scene.volumetrics.configureHeight({ enabled: fog });
+        }, original);
+      }
       log("d5-done", { scene: plan.id, ...d5Result.pacing, toggles: d5Result.toggles });
     }
 

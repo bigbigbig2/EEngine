@@ -115,6 +115,13 @@ runExampleApp({
           applyLighting();
         }
       },
+      applyWorldSample({ sun, animT }) {
+        if (sun && (sunElevation !== sun[0] || sunAzimuth !== sun[1])) {
+          [sunElevation, sunAzimuth] = sun;
+          applyLighting();
+        }
+        if (animT !== undefined) updateAnimation(animT, animateSculpture);
+      },
       onFrame(_dt, elapsed) {
         updateAnimation(elapsed, animateSculpture);
       }

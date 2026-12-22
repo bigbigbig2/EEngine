@@ -21,7 +21,7 @@ import {
   mountDemoDevTools
 } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
-import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
+import { createSceneHost } from "../../shared/scene-host.ts";
 import { SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 
 const query = new URLSearchParams(location.search);
@@ -159,6 +159,7 @@ function liveReport() {
     phase,
     failure,
     frame: active?.frame_count ?? 0,
+    sceneInput: host.evidence(),
     elapsedMs: performance.now() - started,
     phases: [...phases],
     source: sourceInfo,
@@ -234,6 +235,9 @@ function report() {
     ? { ...lastSnapshot, closing, ready: false, phase, failure, gpuErrors: [...gpuErrors], teardown }
     : liveReport();
 }
+
+const host = createSceneHost("sponza", query, camera, () => scene, () => renderer, setCamera);
+let detachHost: (() => void) | undefined;
 
 function setCamera(position: readonly number[], target: readonly number[], cut = true): void {
   controls?.stop();
@@ -333,6 +337,7 @@ function release(): Promise<void> {
 }
 
 async function releaseAll(): Promise<void> {
+  detachHost?.();
   loader.cancel();
   lastSnapshot = liveReport();
   closing = true;
@@ -503,30 +508,25 @@ async function start(): Promise<void> {
   if (closing) return;
 
   // Pure EEngine `preset: "standard"` defaults (0.67× Native TSR v2 + VSM + VBAO + GI + Hybrid Reflections + AutoExposure).
-  const forceFixedCapture = query.has("performanceCapture") && !query.has("exposure");
   renderer = new Renderer(
-    resolveExampleRendererConfig(
-      {
-        preset: "standard",
-        ...(forceFixedCapture ? { autoExposure: false, fixedExposure: 5 } : {}),
-        geometryProducts: {
-          metadataBytes: SPONZA_RESOURCE_BUDGET.metadataBytes,
-          residency: {
-            requestedProfile: "HighEnd",
-            configuredCapacityBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes,
-            configuredBankBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes / 4
-          }
-        },
-        imageTextureKernels: kernels,
-        requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-        devtoolsBudget: DEMO_CAPTURE_BUDGET,
-        diagnosticExperiment:
-          query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe")
-            ? demoDiagnosticExperiment(query)
-            : undefined
+    host.configure({
+      preset: "standard",
+      geometryProducts: {
+        metadataBytes: SPONZA_RESOURCE_BUDGET.metadataBytes,
+        residency: {
+          requestedProfile: "HighEnd",
+          configuredCapacityBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes,
+          configuredBankBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes / 4
+        }
       },
-      query
-    )
+      imageTextureKernels: kernels,
+      requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+      devtoolsBudget: DEMO_CAPTURE_BUDGET,
+      diagnosticExperiment:
+        query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe")
+          ? demoDiagnosticExperiment(query)
+          : undefined
+    })
   );
   await loader.initialize(renderer, { context });
   if (closing) {
@@ -607,6 +607,7 @@ async function start(): Promise<void> {
     }
     if (!closing) frameId = requestAnimationFrame(animate);
   };
+  detachHost = host.attach();
   ready = true;
   frameId = requestAnimationFrame(animate);
   disposeDevTools = await mountDemoDevTools(renderer);

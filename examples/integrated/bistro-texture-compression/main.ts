@@ -64,7 +64,6 @@ const geometryCapacityBytes =
   Number.isSafeInteger(requestedGeometryMiB) && requestedGeometryMiB >= 128 && requestedGeometryMiB <= 2048
     ? requestedGeometryMiB * MiB
     : (fixture ? 128 : 1536) * MiB;
-const forceFixedCapture = query.has("performanceCapture") && !query.has("exposure");
 let exposureDiagnostic: ExposureDiagnostics | null = null;
 let sunDirection: readonly [number, number, number] = [0.39036003, 0.8922514, 0.22306285];
 const sunIrradiance = [1.474, 1.8504, 1.91198] as const;
@@ -440,8 +439,8 @@ function snapshot() {
       temporal: renderer && renderer.frame_count > 0 ? renderer.temporalHistoryEvidence() : null,
       resolution: renderer?.resolutionEvidence() ?? null,
       exposure: {
-        autoExposure: renderer?.autoExposureEnabled ?? !forceFixedCapture,
-        fixedExposure: renderer?.fixedExposure ?? 5,
+        autoExposure: renderer?.autoExposureEnabled ?? true,
+        fixedExposure: renderer?.fixedExposure ?? 1,
         settings: renderer?.exposureSettings ?? null,
         lastRequestedGpuSample: exposureDiagnostic
       },
@@ -635,8 +634,7 @@ async function start(): Promise<void> {
         imageTextureKernels: await loader.task("environment", "读取并校验本地图像处理内核", () =>
           exampleImageKernels()
         ),
-        requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-        ...(forceFixedCapture ? { autoExposure: false, fixedExposure: 5 } : {})
+        requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
       },
       query
     )
