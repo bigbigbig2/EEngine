@@ -25,6 +25,8 @@
  * 6. Strictly on-demand: `0 Pass / 0 B` when no refractive glass is visible.
  */
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
+import { GI_CORE8_ALPHA_FLAGS } from "../gi/gi_core8_alpha.js";
+import { GLASS_ALPHA_ABI_WGSL, GLASS_ALPHA_TRACE_BINDINGS_WGSL } from "./glass_alpha_resume.js";
 import { GLASS_TRACE_RECORD_WGSL } from "./glass_trace_record.js";
 import {
   GI_SURFACE_CACHE_CAPACITY,
@@ -796,9 +798,12 @@ fn glass_interface_reflect_source(throughput: vec3f, fresnel: f32, incident_radi
 }
 `;
 
-export function solidGlassTraceWgsl(): string {
+export const SOLID_GLASS_MAX_TRACE_STEPS = 13;
+
+export function solidGlassTraceWgsl(withAlphaResume = false): string {
   return /* wgsl */ `
-${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5, false)}
+${withAlphaResume ? GLASS_ALPHA_ABI_WGSL : ""}
+${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5, withAlphaResume)}
 ${GLASS_TRACE_RECORD_WGSL}
 
 struct SolidGlassPunctualLight {
@@ -831,6 +836,7 @@ struct SolidGlassEnvCube {
 @group(0) @binding(4) var active_tiles_tex: texture_2d<u32>;
 @group(0) @binding(5) var<storage, read_write> trace_records_out: array<vec4u>;
 @group(0) @binding(6) var<uniform> env_cube: SolidGlassEnvCube;
+${withAlphaResume ? GLASS_ALPHA_TRACE_BINDINGS_WGSL : ""}
 
 ${GLASS_ENV_RADIANCE_WGSL}
 ${GLASS_INTERFACE_GGX_WGSL}
@@ -1047,15 +1053,37 @@ fn main(
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let rec_base = (wg_id.x * 64u + lid) * GLASS_RECORD_VEC4S;
-  if ((wg_id.x + 1u) * 64u * GLASS_RECORD_VEC4S > arrayLength(&trace_records_out)) {
+  var lane = wg_id.x * 64u + lid;
+  ${withAlphaResume ? /* wgsl */ `
+  let initial_range = glass_alpha_batch.previousBase == 0xffffffffu;
+  let deferred_slice = glass_alpha_batch.previousBase == 0xfffffffeu;
+  let resuming = !initial_range && !deferred_slice;
+  let resume_lane = lane;
+  var previous = 0u;
+  if (resuming) {
+    if (resume_lane >= min(glass_alpha_batch.capacity, glass_alpha_previous.w)) { return; }
+    previous = glass_alpha_batch.previousBase + resume_lane;
+    lane = glass_alpha_jobs[previous].phaseAndLane.w;
+  } else if (deferred_slice) {
+    let deferred_tile = glass_alpha_deferred_tile(glass_alpha_batch.tileBase + wg_id.x);
+    if (deferred_tile == 0xffffffffu) { return; }
+    lane = deferred_tile * 64u + lid;
+  } else {
+    lane += glass_alpha_batch.tileBase * 64u;
+  }
+  ` : ""}
+  let rec_base = lane * GLASS_RECORD_VEC4S;
+  if (rec_base + GLASS_RECORD_VEC4S > arrayLength(&trace_records_out)) {
     return;
   }
+  ${withAlphaResume ? "if (deferred_slice && trace_records_out[rec_base].y != GLASS_DEFERRED) { return; }" : ""}
   let dims = params.dims_flags.xy;
   let room_v_sky = env_cube.sky_meta.x;
-  let packed_tile = textureLoad(active_tiles_tex, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;
+  let tile_index = lane / 64u;
+  let pixel_lane = lane & 63u;
+  let packed_tile = textureLoad(active_tiles_tex, vec2i(i32(tile_index & 255u), i32(tile_index >> 8u)), 0).x;
   let tile8_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
-  let pixel = tile8_xy * 8u + vec2u(lid & 7u, lid >> 3u);
+  let pixel = tile8_xy * 8u + vec2u(pixel_lane & 7u, pixel_lane >> 3u);
   if (any(pixel >= dims)) {
     trace_records_out[rec_base] = vec4u(0u, GLASS_BLOCKED, GLASS_UNTRACED, 0u);
     for (var plane = 1u; plane < GLASS_RECORD_VEC4S; plane++) {
@@ -1089,7 +1117,37 @@ fn main(
       var extra_refl_rgb = vec3f(0.0);
       var extra_rad_rgb9e5 = 0u;
       var punc0_tint_rgb24 = 0u;
+      var final_code = GLASS_UNRESOLVED;
+      var first_step = 0u;
 
+      ${withAlphaResume ? /* wgsl */ `
+      if (resuming) {
+        let o = glass_alpha_jobs[previous].originAndInternal;
+        let d = glass_alpha_jobs[previous].directionAndReflectionX;
+        let colors = glass_alpha_jobs[previous].reflectionAndRadiance;
+        let codes = glass_alpha_jobs[previous].codesAndPath;
+        let flags = glass_alpha_jobs[previous].mediumAndFlags;
+        let phase = glass_alpha_jobs[previous].phaseAndLane;
+        ray_o = o.xyz;
+        d_internal = o.w;
+        ray_d = d.xyz;
+        extra_refl_rgb = vec3f(d.w, bitcast<vec2f>(colors.xy));
+        extra_rad_rgb9e5 = colors.z;
+        punc0_tint_rgb24 = colors.w;
+        th_rgb9e5 = codes.x;
+        refl_code = codes.y;
+        final_code = codes.z;
+        primary_ordinal = codes.w;
+        medium = flags.xy;
+        primary_flags = flags.z;
+        state_bits = flags.w;
+        entry_n_oct = phase.x;
+        disp_meta = phase.y;
+        first_step = phase.z;
+        reflection_hit = glass_alpha_jobs[previous].reflectionHit;
+        transmission_hit = glass_alpha_jobs[previous].transmissionHit;
+      } else
+      ` : ""}
       {
         let g0 = textureLoad(glass_gbuf, vec2i(pixel), 0);
         let mat_slot0 = g0.w & 0xffffu;
@@ -1210,9 +1268,8 @@ fn main(
       }
 
       let max_slabs = select(1u, 3u, (primary_flags & 4u) != 0u);
-      var final_code = GLASS_UNRESOLVED;
 
-      for (var step_iter = 0u; step_iter < 13u; step_iter++) {
+      for (var step_iter = first_step; step_iter < ${SOLID_GLASS_MAX_TRACE_STEPS}u; step_iter++) {
         let phase = (state_bits >> 22u) & 3u;
         let in_medium = (state_bits & (1u << 28u)) != 0u;
         let slab_idx = (state_bits >> 24u) & 3u;
@@ -1239,7 +1296,7 @@ fn main(
           break;
         }
 
-        let rem_iters = 12u - step_iter;
+        let rem_iters = ${SOLID_GLASS_MAX_TRACE_STEPS - 1}u - step_iter;
         let extra_aux = select(0u, 1u, has_pending_refl) + select(0u, 1u, has_pending_sun) + select(0u, 1u, has_pending_punc0);
         let allow_next_glass = !in_medium && (slab_idx + 1u < max_slabs) && (rem_iters >= 2u + extra_aux);
         // Restrict same-mesh self-reentry to clean non-grazing downward primary-slab exits (d_internal > 0 encodes
@@ -1366,7 +1423,73 @@ fn main(
           }
         }
 
+        ${withAlphaResume ? /* wgsl */ `
+        var compact_hit = vec4u(bitcast<u32>(q_t_max), GI_COMPACT_UNRESOLVED, 0u, 0u);
+        var after = vec3u(0u);
+        var needs_query = true;
+        if (resuming && step_iter == first_step) {
+          let sampled = glass_alpha_coverage[resume_lane].emission.w;
+          let surface = glass_alpha_jobs[previous].hitSurface;
+          let key = vec3u(bitcast<u32>(surface.x), glass_alpha_jobs[previous].hitIdentity.y,
+            glass_alpha_jobs[previous].hitLocation.z);
+          if (sampled == 2.0) {
+            compact_hit = vec4u(key, pack2x16unorm(surface.yz));
+            needs_query = false;
+          } else if (sampled == 1.0) {
+            after = key;
+          } else {
+            needs_query = false;
+          }
+        }
+        if (needs_query) {
+          let result = rfr_trace_with_alpha_candidate(q_o, q_d, q_t_min, q_t_max, q_mask, q_filter, false, q_any, q_shadow, lid, after);
+          compact_hit = rfr_pack_compact(result, q_t_max);
+          if (result.status == RFR_QUERY_ALPHA) {
+            let hit = rfr_alpha_candidate_hit(result);
+            if (hit.identity.x == 1u) {
+              let slot = glass_alpha_reserve();
+              if (slot != 0xffffffffu) {
+                // Seed the coverage cone with the angular extent of a render pixel
+                // at the entry surface. GI derives the UV ellipse at the candidate.
+                let cam = params.camera_pos_exposure.xyz;
+                let center_dir = normalize(tr_reconstruct_world(pixel, dims, g_rz) - cam);
+                let dx = normalize(tr_reconstruct_world(pixel + vec2u(1u, 0u), dims, g_rz) - cam);
+                let dy = normalize(tr_reconstruct_world(pixel + vec2u(0u, 1u), dims, g_rz) - cam);
+                let slope = max(length(dx - center_dir), length(dy - center_dir));
+                glass_alpha_jobs[slot].originAndInternal = vec4f(ray_o, d_internal);
+                glass_alpha_jobs[slot].directionAndReflectionX = vec4f(ray_d, extra_refl_rgb.x);
+                glass_alpha_jobs[slot].reflectionAndRadiance = vec4u(bitcast<vec2u>(extra_refl_rgb.yz), extra_rad_rgb9e5, punc0_tint_rgb24);
+                glass_alpha_jobs[slot].codesAndPath = vec4u(th_rgb9e5, refl_code, final_code, primary_ordinal);
+                glass_alpha_jobs[slot].mediumAndFlags = vec4u(medium, primary_flags, state_bits);
+                glass_alpha_jobs[slot].phaseAndLane = vec4u(entry_n_oct, disp_meta, step_iter, lane);
+                glass_alpha_jobs[slot].reflectionHit = reflection_hit;
+                glass_alpha_jobs[slot].transmissionHit = transmission_hit;
+                let flags = q_mask | select(0u, ${GI_CORE8_ALPHA_FLAGS.anyHit}u, q_any) |
+                  select(0u, ${GI_CORE8_ALPHA_FLAGS.requireCastsShadow}u, q_shadow);
+                glass_alpha_jobs[slot].ray = GiSceneRay(vec4f(q_o, q_t_min), vec4f(q_d, q_t_max),
+                  vec4u(flags, q_filter, bitcast<u32>(slope), 0u));
+                glass_alpha_jobs[slot].hitIdentity = hit.identity;
+                glass_alpha_jobs[slot].hitGeometry = hit.geometry;
+                glass_alpha_jobs[slot].hitSurface = hit.surface;
+                glass_alpha_jobs[slot].hitLocation = vec4u(hit.work.z, bitcast<u32>(hit.uvUnknown.w), result.key.z, 0u);
+                trace_records_out[rec_base] = vec4u(0u, GLASS_UNRESOLVED, GLASS_UNRESOLVED, 0u);
+                for (var plane = 1u; plane < GLASS_RECORD_VEC4S; plane++) {
+                  trace_records_out[rec_base + plane] = vec4u(0u);
+                }
+                return;
+              } else if (initial_range && glass_alpha_record_deferred(tile_index)) {
+                trace_records_out[rec_base] = vec4u(0u, GLASS_DEFERRED, GLASS_UNRESOLVED, 0u);
+                for (var plane = 1u; plane < GLASS_RECORD_VEC4S; plane++) {
+                  trace_records_out[rec_base + plane] = vec4u(0u);
+                }
+                return;
+              }
+            }
+          }
+        }
+        ` : /* wgsl */ `
         let compact_hit = rfr_trace_compact(q_o, q_d, q_t_min, q_t_max, q_mask, q_filter, false, q_any, q_shadow, lid);
+        `}
         let hit_code = glass_world_result(compact_hit);
         let did_hit = hit_code == GLASS_WORLD;
 
@@ -2630,7 +2753,7 @@ fn main(
         refl_rad = pr_rf.rgb;
         refl_resolved = true;
       }
-    } else if (refl_code == GLASS_UNRESOLVED) {
+    } else if (refl_code == GLASS_UNRESOLVED || refl_code == GLASS_DEFERRED) {
       refl_resolved = true;
     } else if (refl_code == GLASS_WORLD && (params.dims_flags.z & 16u) == 0u) {
       let post_r = glass_decode_world_record(trace_records_in[rec_base + 4u], shi_core_cfg.counts.x, arrayLength(&shi_cwbvh8_tris));
@@ -2697,7 +2820,7 @@ fn main(
     if (final_code == GLASS_WORLD) {
       record = glass_decode_world_record(trace_records_in[rec_base + 3u], shi_core_cfg.counts.x, arrayLength(&shi_cwbvh8_tris));
     }
-    let active_trans = final_code != GLASS_BLOCKED && final_code != GLASS_UNRESOLVED &&
+    let active_trans = final_code != GLASS_BLOCKED && final_code != GLASS_UNRESOLVED && final_code != GLASS_DEFERRED &&
       (final_code != GLASS_WORLD || record.valid) && max(throughput.r, max(throughput.g, throughput.b)) > 1.0e-5;
     if (active_trans) {
       if (final_code == GLASS_UNTRACED) {

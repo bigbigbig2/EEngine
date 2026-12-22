@@ -10,6 +10,7 @@ ${GI_COMPACT_HIT_WGSL}
 const GLASS_RECORD_VEC4S: u32 = ${GLASS_TRACE_RECORD_VEC4S}u;
 const GLASS_WORLD: u32 = 0u;
 const GLASS_SCREEN_BIT: u32 = 0x80000000u;
+const GLASS_DEFERRED: u32 = 0xfffffffbu;
 const GLASS_UNRESOLVED: u32 = 0xfffffffcu;
 const GLASS_BLOCKED: u32 = 0xfffffffdu;
 const GLASS_ESCAPED: u32 = 0xfffffffeu;
@@ -22,7 +23,7 @@ fn glass_world_result(hit: vec4u) -> u32 {
 }
 
 fn glass_screen_result(kind: u32) -> bool {
-  return (kind & GLASS_SCREEN_BIT) != 0u && kind < GLASS_UNRESOLVED;
+  return (kind & GLASS_SCREEN_BIT) != 0u && kind < GLASS_DEFERRED;
 }
 
 struct GlassPostHit {

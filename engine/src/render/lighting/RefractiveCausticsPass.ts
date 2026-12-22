@@ -24,13 +24,26 @@ import {
   type RefractiveCausticEmitterGpuJob
 } from "../../shaders/lighting/refractive_caustics.js";
 import type { SolidGlassPunctualLightInput } from "../../shaders/lighting/solid_glass_refraction.js";
+import { GI_MAX_MASK_CONTINUATION_STEPS } from "../../shaders/gi/gi_mask_continuation.js";
+import type { ActiveCoverageMaterials } from "../gi/GiRenderer.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
+import { RefractiveCausticsAlphaContinuation } from "./RefractiveCausticsAlphaContinuation.js";
 
 const COMPUTE = 4;
 const CAUSTIC_ACTIVE_TILES_DIM = 256;
 const CAUSTIC_ACTIVE_TILES_BYTES = CAUSTIC_ACTIVE_TILES_DIM * CAUSTIC_ACTIVE_TILES_DIM * 4;
 const CAUSTIC_INDIRECT_BYTES = 16;
 const CAUSTIC_INDIRECT_INIT = new Uint32Array([0, 1, 1, 0]);
+const MAX_CAUSTICS_ALPHA_SLICE_PHOTONS = 16384;
+
+export interface CausticsAlphaContinuationTelemetry {
+  readonly active: boolean;
+  readonly maxPhotons: number;
+  readonly sliceCapacity: number;
+  readonly encodedSlices: number;
+  readonly wavesPerSlice: number;
+  readonly scratchBytes: number;
+}
 
 export interface RefractiveCasterWorldBounds {
   readonly min: readonly [number, number, number];
@@ -63,6 +76,8 @@ export interface RefractiveCausticsEncodeInput {
   readonly hdrIn: GPUTexture;
   readonly hdrOut: GPUTexture;
   readonly shadowQuery: GiSceneQuery;
+  readonly coverageMaterials?: ActiveCoverageMaterials | null;
+  readonly hasMaskedMaterials?: boolean;
   readonly gridDim?: number;
   readonly revertSingleUnionGrid?: boolean;
 }
@@ -178,12 +193,31 @@ export class RefractiveCausticsPass {
   private activeTilesView: GPUTextureView | null = null;
   private paramsBuf: GPUBuffer | null = null;
   private fallbackRt2Tex: GPUTexture | null = null;
+  private alphaContinuation: RefractiveCausticsAlphaContinuation | null = null;
+  private alphaContinuationPending: Promise<void> | null = null;
+  private alphaContinuationKey = "";
+  private alphaTelemetry: CausticsAlphaContinuationTelemetry = {
+    active: false,
+    maxPhotons: 0,
+    sliceCapacity: 0,
+    encodedSlices: 0,
+    wavesPerSlice: 0,
+    scratchBytes: 0
+  };
   private destroyed = false;
 
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting
   ) {}
+
+  get lastAlphaContinuationTelemetry(): CausticsAlphaContinuationTelemetry {
+    return this.alphaTelemetry;
+  }
+
+  get accumBuffer(): GPUBuffer | null {
+    return this.accumBuf;
+  }
 
   get allocatedBytes(): number {
     return (
@@ -192,8 +226,95 @@ export class RefractiveCausticsPass {
       (this.indirectBuf !== null ? CAUSTIC_INDIRECT_BYTES : 0) +
       (this.activeTilesTex !== null ? CAUSTIC_ACTIVE_TILES_BYTES : 0) +
       (this.paramsBuf !== null ? REFRACTIVE_CAUSTICS_PARAMS_BYTES : 0) +
-      (this.fallbackRt2Tex !== null ? 8 : 0)
+      (this.fallbackRt2Tex !== null ? 8 : 0) +
+      (this.alphaContinuation?.byteLength ?? 0)
     );
+  }
+
+  private retireAlphaContinuation(): void {
+    this.alphaContinuationKey = "";
+    this.alphaContinuationPending = null;
+    if (this.alphaContinuation !== null) {
+      const stale = this.alphaContinuation;
+      this.alphaContinuation = null;
+      void stale.retire().catch(() => undefined);
+    }
+    this.alphaTelemetry = {
+      active: false,
+      maxPhotons: 0,
+      sliceCapacity: 0,
+      encodedSlices: 0,
+      wavesPerSlice: 0,
+      scratchBytes: 0
+    };
+  }
+
+  private ensureAlphaContinuation(
+    totalPhotons: number,
+    materialsCapacity: number,
+    bankCount: number
+  ): RefractiveCausticsAlphaContinuation | null {
+    if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 8) {
+      return null;
+    }
+    const maxPhotons = Math.max(16384, totalPhotons);
+    const sliceCapacity = Math.max(
+      64,
+      Math.min(MAX_CAUSTICS_ALPHA_SLICE_PHOTONS, maxPhotons, materialsCapacity)
+    );
+    const waves = GI_MAX_MASK_CONTINUATION_STEPS;
+    if (
+      this.alphaContinuation !== null &&
+      this.alphaContinuation.maxPhotons >= totalPhotons &&
+      this.alphaContinuation.sliceCapacity <= materialsCapacity &&
+      this.alphaContinuation.bankCount === bankCount &&
+      this.alphaContinuation.waveCapacity >= waves
+    ) {
+      return this.alphaContinuation;
+    }
+    const key = `${maxPhotons}/${sliceCapacity}/${waves}/${bankCount}`;
+    if (this.alphaContinuationPending !== null && this.alphaContinuationKey === key) {
+      return null;
+    }
+    this.alphaContinuationKey = key;
+    const maxBytes = RefractiveCausticsAlphaContinuation.estimateBytes(
+      this.device,
+      maxPhotons,
+      sliceCapacity,
+      waves
+    );
+    const pending = RefractiveCausticsAlphaContinuation.create(
+      this.device,
+      maxPhotons,
+      sliceCapacity,
+      waves,
+      maxBytes,
+      bankCount,
+      this.accounting
+    )
+      .then((owner) => {
+        if (this.destroyed || this.alphaContinuationKey !== key) {
+          void owner.retire().catch(() => undefined);
+          return;
+        }
+        const prev = this.alphaContinuation;
+        this.alphaContinuation = owner;
+        if (prev !== null) {
+          void prev.retire().catch(() => undefined);
+        }
+      })
+      .catch(() => {
+        if (this.alphaContinuationKey === key) {
+          this.alphaContinuationKey = "";
+        }
+      })
+      .finally(() => {
+        if (this.alphaContinuationPending === pending) {
+          this.alphaContinuationPending = null;
+        }
+      });
+    this.alphaContinuationPending = pending;
+    return null;
   }
 
   private track(res: GPUBuffer | GPUTexture, kind: "buffer" | "texture", bytes: number, label: string): void {
@@ -243,6 +364,7 @@ export class RefractiveCausticsPass {
 
   /** Strictly releases all GPU buffers (`0 B`) when no refractive casters are active. */
   releaseResources(immediate = false): void {
+    this.retireAlphaContinuation();
     if (
       this.accumBuf === null &&
       this.tileWordsBuf === null &&
@@ -287,7 +409,7 @@ export class RefractiveCausticsPass {
       this.accumBuf = this.device.createBuffer({
         label: `RefractiveCaustics/accum ${halfW}x${halfH}`,
         size: neededBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       this.accumBytes = neededBytes;
       this.track(this.accumBuf, "buffer", neededBytes, this.accumBuf.label);
@@ -752,25 +874,73 @@ export class RefractiveCausticsPass {
     );
 
     const sceneDepthView = input.sceneDepth.createView({ aspect: "depth-only" });
-    const splatG0 = this.bindGroups.create(this.device, {
-      layout: this.pipelineState.splatG0Layout,
-      entries: [
-        { binding: 0, resource: { buffer: paramsBuf } },
-        { binding: 1, resource: sceneDepthView },
-        { binding: 2, resource: { buffer: accumBuf } },
-        { binding: 3, resource: { buffer: tileWordsBuf } },
-        { binding: 4, resource: { buffer: indirectBuf } },
-        { binding: 5, resource: activeTilesView }
-      ]
-    });
-    const splatPass = beginNativeComputePass(input.command.gpu_encoder, 384, {
-      label: "Caustics/RefractivePhotonSplat"
-    });
-    splatPass.setPipeline(this.pipelineState.splatPipeline);
-    splatPass.setBindGroup(0, splatG0);
-    splatPass.setBindGroup(1, g1);
-    splatPass.dispatchWorkgroups(Math.ceil(finalGridDim / 8), Math.ceil(finalGridDim / 4), emitters.length);
-    splatPass.end();
+    const coverage = input.coverageMaterials ?? null;
+    const hasMask = input.hasMaskedMaterials === true || coverage !== null;
+    if (!hasMask) {
+      this.retireAlphaContinuation();
+    }
+    const geometry = input.shadowQuery.geometryAttributeResources;
+    const totalPhotons = finalGridDim * finalGridDim * emitters.length;
+    const alphaOwner =
+      coverage !== null && coverage.materials.hasCoverage && geometry !== null
+        ? this.ensureAlphaContinuation(totalPhotons, coverage.materials.capacity, geometry.bankCount)
+        : null;
+    let alphaResult = null;
+    if (alphaOwner !== null && coverage !== null) {
+      const feedback = coverage.acquireVtQueryFeedback(input.command);
+      alphaResult = alphaOwner.encodeFrame(input.command, input.shadowQuery, coverage.materials, {
+        paramsBuf,
+        sceneDepthView,
+        accumBuf,
+        tileWordsBuf,
+        indirectBuf,
+        activeTilesView,
+        gridDim: finalGridDim,
+        emitterCount: emitters.length,
+        waves: GI_MAX_MASK_CONTINUATION_STEPS,
+        shadow: { smoothNormals: true },
+        feedback,
+        beginPass: (label) => beginNativeComputePass(input.command.gpu_encoder, 384, { label })
+      });
+    }
+    if (alphaResult !== null) {
+      this.alphaTelemetry = {
+        active: true,
+        maxPhotons: alphaOwner!.maxPhotons,
+        sliceCapacity: alphaOwner!.sliceCapacity,
+        encodedSlices: alphaResult.encodedSlices,
+        wavesPerSlice: alphaResult.wavesPerSlice,
+        scratchBytes: alphaResult.scratchBytes
+      };
+    } else {
+      this.alphaTelemetry = {
+        active: false,
+        maxPhotons: this.alphaContinuation?.maxPhotons ?? 0,
+        sliceCapacity: this.alphaContinuation?.sliceCapacity ?? 0,
+        encodedSlices: 0,
+        wavesPerSlice: 0,
+        scratchBytes: this.alphaContinuation?.byteLength ?? 0
+      };
+      const splatG0 = this.bindGroups.create(this.device, {
+        layout: this.pipelineState.splatG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: paramsBuf } },
+          { binding: 1, resource: sceneDepthView },
+          { binding: 2, resource: { buffer: accumBuf } },
+          { binding: 3, resource: { buffer: tileWordsBuf } },
+          { binding: 4, resource: { buffer: indirectBuf } },
+          { binding: 5, resource: activeTilesView }
+        ]
+      });
+      const splatPass = beginNativeComputePass(input.command.gpu_encoder, 384, {
+        label: "Caustics/RefractivePhotonSplat"
+      });
+      splatPass.setPipeline(this.pipelineState.splatPipeline);
+      splatPass.setBindGroup(0, splatG0);
+      splatPass.setBindGroup(1, g1);
+      splatPass.dispatchWorkgroups(Math.ceil(finalGridDim / 8), Math.ceil(finalGridDim / 4), emitters.length);
+      splatPass.end();
+    }
 
     const rt2Tex = input.deferredRt2 ?? fallbackRt2Tex;
     const resolveG0 = this.bindGroups.create(this.device, {

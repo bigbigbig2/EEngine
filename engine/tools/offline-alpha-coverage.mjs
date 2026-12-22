@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compilerProbe } from "./native-compiler.mjs";
@@ -30,12 +30,7 @@ export async function prepareAlphaCoverage() {
     const result = spawnSync(probe.compiler, [
       "-std=c++17", "-O2", "-ffp-contract=off",
       ...(process.platform === "win32" && !msvcTarget ? ["-static"] : []),
-      source, "-o", executable,
-      ...(process.platform === "win32"
-        ? msvcTarget
-          ? ["-Xlinker", "/defaultlib:shell32.lib"]
-          : ["-lshell32"]
-        : [])
+      source, "-o", executable
     ], { encoding: "utf8", windowsHide: true });
     if (result.status !== 0) throw new Error(result.error?.message ?? result.stderr);
     const identity = { sourceHash, binaryHash: contentHash(await readFile(executable)),
@@ -60,13 +55,28 @@ export async function fitAlphaCoverage(inputs, profile) {
       const mip = inputs[level];
       const input = join(work, "input.rgba"), name = `coverage-${level}.rgba`, output = join(work, name);
       await writeFile(input, mip.rgba);
-      const result = spawnSync(executable, [mip.width, mip.height, profile.cutoff,
-        address(profile.addressU), address(profile.addressV), desired ?? -1, input, output].map(String),
-      { encoding: "utf8", windowsHide: true });
-      if (result.status !== 0) throw new Error(`Alpha coverage failed: ${result.error?.message ?? result.stderr ?? result.status}`);
-      const report = JSON.parse(result.stdout);
+      // Keep the asset store in charge of paths. Inherit file descriptors so
+      // neither the child nor Node's captured stdio must reopen or buffer the pixels.
+      const inputFile = await open(input, "r");
+      let result;
+      try {
+        const outputFile = await open(output, "w");
+        try {
+          result = spawnSync(executable, [mip.width, mip.height, profile.cutoff,
+            address(profile.addressU), address(profile.addressV), desired ?? -1].map(String),
+          { encoding: "utf8", windowsHide: true, stdio: [inputFile.fd, outputFile.fd, "pipe"] });
+        } finally {
+          await outputFile.close();
+        }
+      } finally {
+        await inputFile.close();
+      }
+      if (result.status !== 0) {
+        const details = result.error?.message || result.stderr?.trim() || result.signal || `exit ${result.status}`;
+        throw new Error(`Alpha coverage failed: ${details}`);
+      }
+      const report = JSON.parse(result.stderr);
       desired ??= report.before;
-      if (level === 0) await writeFile(output, mip.rgba);
       reports.push({ level, width: mip.width, height: mip.height, desired, ...report });
       files.push(name);
       mips.push({ name, width: mip.width, height: mip.height });

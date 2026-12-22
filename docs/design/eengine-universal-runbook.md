@@ -299,6 +299,7 @@ verifies:
 - 前置：R0.17；门：C。
 - 改与删：§11.3；gi_cwbvh8.ts:3207/3618、sw_omm.ts、solid_glass_refraction.ts:734、refractive_caustics.ts:239。删含 Alpha mask 而禁 OMM 的组合，Unknown 和缺图走精确采样。
 - 最小验证：C:foliage-coverage；Lab K06 旋转、翻 UV、孔洞后置玻璃与光子；mask=4 作不受影响对照。
+- 消费顺序：先用 G:core8-alpha-trace 验证玻璃的同代候选、暂停和恢复，再接焦散的发射索引及 Jacobian，最后验雾的未决遮挡。只为待决光路准备原生覆盖批次，分片容量覆盖原始工作域。G:glass-alpha-wave-cost 归因空波，产物与真实帧数据分账。
 - 准出 / 止损：已知与未知均无错误遮挡；几何序号、阈值、足迹和精确参考相符，未烘焙资产同样正确。
 
 <a id="r019"></a>

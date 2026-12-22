@@ -33,6 +33,13 @@ import {
 import { PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 
+export interface ActiveCoverageMaterials {
+  readonly materials: GiSceneMaterials;
+  readonly revision: number;
+  readonly identity: number;
+  readonly acquireVtQueryFeedback: (command: GPUCommandContext) => GPUBuffer | undefined;
+}
+
 export interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
   readonly view: GPUViewContext;
@@ -1269,6 +1276,47 @@ export class GiRenderer {
   private ordinalOmmBuffer: GPUBuffer | null = null;
   private ordinalOmmSource: ReadonlyMap<number, SparseOpacityMicromapN3> | null = null;
   private ordinalOmmSerial = -1;
+
+  /**
+   * Returns same-generation Native coverage materials for Core8 alpha continuation consumers
+   * (Glass, Caustics, Fog). Never returns stale materials across publication switches or owner
+   * identity changes, and never depends on World SDF / Surface Cache warmup.
+   */
+  resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
+    if (this.stopped) {
+      return null;
+    }
+    const materials = this.materialsOwner;
+    if (
+      materials === null ||
+      !materials.hasCoverage ||
+      !materials.lease.valid ||
+      !materials.lease.isCurrent(command) ||
+      this.materialsIdentity !== this.latestMaterialsIdentity ||
+      this.materialsRevision !== this.latestMaterialsRevision
+    ) {
+      return null;
+    }
+    const virtualTextures = this.graphics.texture_residency.virtualTextures;
+    if (materials.coverageVirtual && (this.releaseQueryDemand === null || virtualTextures === null)) {
+      return null;
+    }
+    return {
+      materials,
+      revision: this.materialsRevision,
+      identity: this.materialsIdentity,
+      acquireVtQueryFeedback: (frameCommand: GPUCommandContext): GPUBuffer | undefined => {
+        if (!materials.coverageVirtual || virtualTextures === null) {
+          return undefined;
+        }
+        try {
+          return virtualTextures.beginQueryFeedback(frameCommand);
+        } catch {
+          return undefined;
+        }
+      }
+    };
+  }
 
   /** Exposes the active `Merged-CWBVH-8` scene query to Card H2 shadow consumers (`SunShadowPass`, `MegaLights`, `SharedShadowVolume`). */
   get activeShadowQuery(): import("./GiSceneQuery.js").GiSceneQuery | null {

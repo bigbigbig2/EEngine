@@ -5,8 +5,14 @@ import {
   GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES
 } from "../../gpu/GeometryQueryDirectory.js";
 import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi.js";
-import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
-import { swOmmEvalTriN3ForBufferWgsl } from "../foliage/sw_omm.js";
+import {
+  GPU_INSTANCE_FLAGS,
+  GPU_INSTANCE_RECORD_OFFSETS,
+  GPU_INSTANCE_RECORD_STRIDE,
+  GPU_INSTANCE_RECORD_WGSL,
+} from "../../gpu/GpuInstanceAbi.js";
+import { SW_OMM_INSTANCE_TABLE_MAGIC } from "../../geometry/SparseOpacityMicromap.js";
+import { swOmmEvalTriN3ForBufferWgsl, swOmmEvalTriN3ForWordsWgsl } from "../foliage/sw_omm.js";
 import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "../geometry_source_decode_v5.js";
 import { residentGeometryBanks } from "../resident_geometry.js";
 import { giAssetDistanceWgsl } from "./gi_asset_distance.js";
@@ -1342,7 +1348,11 @@ fn gi_cwbvh8_trace(
  * Runs only on proven hits (`identity.x == 1u`), decoding V5 `uv0`, world normal, tangent, color,
  * and cone UV0/UV1 footprints so `gi_cwbvh8_trace` stays strictly free of V5 attribute VGPRs.
  */
-export function giCwbvh8ResolveAttributesWgsl(bankCount = 4): string {
+export function giCwbvh8ResolveAttributesWgsl(bankCount = 4, input?: {
+  readonly bindings: string;
+  /** Supplies the current ray and mutable hit while clearing inactive tail lanes. */
+  readonly load: string;
+}): string {
   return /* wgsl */ `
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -1350,7 +1360,7 @@ ${GI_HIT_FOOTPRINT_WGSL}
 ${residentGeometryBanks(0, 0, bankCount)}
 @group(0) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;
 @group(0) @binding(5) var<storage, read> gi_transforms: array<GeometryQueryInstance>;
-@group(0) @binding(6) var<storage, read> gi_rays: array<GiSceneRay>;
+${input?.bindings ?? "@group(0) @binding(6) var<storage, read> gi_rays: array<GiSceneRay>;"}
 @group(0) @binding(7) var<storage, read_write> gi_hits: array<GiSceneHit>;
 
 const GI_LEAF_FORMAT_ADDRESS: u32 = 0x80000000u;
@@ -1373,7 +1383,17 @@ ${GEOMETRY_SOURCE_DECODE_V5_WGSL}
 
 fn gi_attr_tri_indices(bank: u32, triBaseWord: u32, primitive: u32) -> vec3u {
   let w = resident_bank_word(bank, triBaseWord + primitive);
-  return vec3u(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu);
+  let i0 = w & 0xffu;
+  let i1 = (w >> 8u) & 0xffu;
+  let i2 = (w >> 16u) & 0xffu;
+  let rot = (w >> 24u) & 3u;
+  if (rot == 1u) {
+    return vec3u(i2, i0, i1);
+  }
+  if (rot == 2u) {
+    return vec3u(i1, i2, i0);
+  }
+  return vec3u(i0, i1, i2);
 }
 
 fn gi_attr_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f {
@@ -1385,14 +1405,16 @@ fn gi_attr_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f {
 
 @compute @workgroup_size(${GI_CWBVH8_WORKGROUP})
 fn gi_cwbvh8_resolve_attributes(@builtin(global_invocation_id) id: vec3u) {
+${input?.load ?? /* wgsl */ `
   if (id.x >= arrayLength(&gi_hits) || id.x >= arrayLength(&gi_rays)) {
     return;
   }
-  let hit = gi_hits[id.x];
+  var hit = gi_hits[id.x];
+  let ray = gi_rays[id.x];
+`}
   if (hit.identity.x != 1u) {
     return;
   }
-  let ray = gi_rays[id.x];
   let anyOpaqueHit = (ray.rules.y & 4u) != 0u && (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u;
   let wantFullAttrs = (ray.rules.y & 1u) != 0u || (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
   if (anyOpaqueHit && !wantFullAttrs) {
@@ -1405,6 +1427,9 @@ fn gi_cwbvh8_resolve_attributes(@builtin(global_invocation_id) id: vec3u) {
   let at = ${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES / 4}u + row * ${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES / 4}u;
   gi_leaf_bank = gi_leaf_word(at + 20u);
   gi_leaf_format_word = at + 24u;
+  if (hit.geometry.w == 0xffffffffu) {
+    gi_hits[id.x].geometry.w = gi_leaf_word(at + 15u);
+  }
   let base = gi_leaf_word(at + 21u);
   let meshlet = geometry_v5_meshlet_header(
     base + ${OEGPACK_V4_GROUP_HEADER_BYTES}u + gi_leaf_word(at + 2u) * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u
@@ -3218,7 +3243,7 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   wgSize = 64,
   groupIndex = 1,
   stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH,
-  withAlphaOmm = true
+  withAlphaCandidateHit = false
 ): string {
   return /* wgsl */ `
 ${GI_CWBVH8_STRUCTS_WGSL}
@@ -3330,38 +3355,39 @@ fn shi_tr_valid(ord: u32) -> bool {
   return shi_core_meta[b] != 0u && (shi_core_meta[b + 1u] & 0x80000000u) == 0u;
 }
 
-fn shi_omm_word(idx: u32) -> u32 {
+fn sw_omm_word_at(idx: u32) -> u32 {
+  if (idx >= shi_core_cfg.counts.z) { return 0u; }
   return shi_core_meta[shi_core_cfg.offsets1.y + idx];
 }
 
-fn shi_omm_eval_core8_n3(ommBase: u32, localTriIdx: u32, baryU: f32, baryV: f32) -> u32 {
-  let hdr0 = shi_omm_word(ommBase);
-  let triCount = hdr0 & 0x00ffffffu;
-  if (localTriIdx >= triCount) {
-    return 1u;
+fn sw_omm_word_count() -> u32 {
+  return shi_core_cfg.counts.z;
+}
+
+${swOmmEvalTriN3ForWordsWgsl("shi_omm_eval_core8_n3")}
+
+fn rfr_alpha_omm_state(ordinal: u32, triangle: u32, barycentric: vec2f) -> u32 {
+  let original = shi_core_meta[shi_core_cfg.offsets1.z + triangle] >> 7u;
+  let omm_len = shi_core_cfg.counts.z;
+  var base = 0xffffffffu;
+  var first = 0u;
+  if (omm_len >= 4u && sw_omm_word_at(0u) == ${SW_OMM_INSTANCE_TABLE_MAGIC}u) {
+    if (ordinal < min(sw_omm_word_at(1u), (omm_len - 2u) / 2u)) {
+      base = sw_omm_word_at(2u + ordinal * 2u);
+      first = sw_omm_word_at(3u + ordinal * 2u);
+    }
+  } else {
+    let slot = shi_inst_mat_slot(ordinal);
+    if (slot < shi_optics_count()) {
+      let optics = shi_load_optics(slot);
+      base = optics.optMeta.y;
+      first = optics.optMeta.z;
+    }
   }
-  let idxWordOff = ommBase + 4u + (localTriIdx >> 1u);
-  let packed16 = (shi_omm_word(idxWordOff) >> ((localTriIdx & 1u) * 16u)) & 0xffffu;
-  if (packed16 == 0xffffu) {
-    return 1u;
+  if (omm_len < 4u || base > omm_len - 4u || original < first) {
+    return SW_OMM_STATE_UNKNOWN_OPAQUE;
   }
-  if (packed16 == 0xfffeu) {
-    return 0u;
-  }
-  let maskStart = ommBase + 4u + ((triCount + 1u) >> 1u) + packed16 * 4u;
-  let iu = clamp(i32(floor(baryU * 8.0)), 0, 7);
-  let iv = clamp(i32(floor(baryV * 8.0)), 0, 7 - iu);
-  let remU = baryU * 8.0 - f32(iu);
-  let remV = baryV * 8.0 - f32(iv);
-  let upper = select(0, 1, remU + remV > 1.0 && iu + iv < 7);
-  var rowStart = 0;
-  for (var r = 0; r < iv; r++) {
-    rowStart += 16 - 2 * r - 1;
-  }
-  let microIdx = u32(clamp(rowStart + 2 * iu + upper, 0, 63));
-  let wordIdx = maskStart + (microIdx >> 4u);
-  let shift = (microIdx & 15u) * 2u;
-  return (shi_omm_word(wordIdx) >> shift) & 3u;
+  return shi_omm_eval_core8_n3(base, original - first, barycentric.x, barycentric.y);
 }
 
 fn shi_oct_decode_snorm(e: vec2f) -> vec3f {
@@ -3435,7 +3461,50 @@ fn rfr_intersect_tri(v0: vec3f, e1: vec3f, e2: vec3f, ro: vec3f, rd: vec3f, tMin
   return vec3f(t, clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0));
 }
 
-fn rfr_trace_compact(
+const RFR_QUERY_HIT: u32 = 0u;
+const RFR_QUERY_ALPHA: u32 = 1u;
+const RFR_QUERY_UNRESOLVED: u32 = 2u;
+const RFR_QUERY_MISS: u32 = 3u;
+
+struct RfrQueryResult {
+  // Positive IEEE-754 distance bits, instance ordinal, frame-local cache triangle.
+  key: vec3u,
+  status: u32,
+  barycentric: vec2f,
+  directoryBase: u32,
+  leafRow: u32,
+  originalAndLocal: u32,
+}
+
+${withAlphaCandidateHit ? /* wgsl */ `
+fn rfr_alpha_candidate_hit(candidate: RfrQueryResult) -> GiSceneHit {
+  var hit: GiSceneHit;
+  if (candidate.status != RFR_QUERY_ALPHA || candidate.directoryBase == 0xffffffffu) { return hit; }
+  let ordinal = candidate.key.y;
+  let instance = shi_core_cfg.offsets0.z + ordinal * ${GPU_INSTANCE_RECORD_STRIDE / 4}u;
+  hit.identity = vec4u(1u, ordinal, shi_inst_mat_slot(ordinal), shi_inst_flags(ordinal));
+  hit.geometry = vec4u(
+    shi_core_meta[instance + ${GPU_INSTANCE_RECORD_OFFSETS.product_table_slot / 4}u],
+    shi_core_meta[instance + ${GPU_INSTANCE_RECORD_OFFSETS.bounds_min / 4 + 3}u],
+    candidate.originalAndLocal >> 7u,
+    0xffffffffu
+  );
+  hit.surface = vec4f(bitcast<f32>(candidate.key.x), candidate.barycentric, 0.0);
+  hit.uvUnknown.w = bitcast<f32>((candidate.leafRow << 7u) | (candidate.originalAndLocal & 127u));
+  hit.work.z = candidate.directoryBase;
+  return hit;
+}` : ""}
+
+fn rfr_query_without_hit(distance: f32, status: u32) -> RfrQueryResult {
+  return RfrQueryResult(vec3u(bitcast<u32>(distance), 0xffffffffu, 0xffffffffu),
+    status, vec2f(0.0), 0xffffffffu, 0u, 0u);
+}
+
+fn rfr_key_less(a: vec3u, b: vec3u) -> bool {
+  return a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z)));
+}
+
+fn rfr_trace_with_alpha_candidate(
   rayOrigin: vec3f,
   rayDir: vec3f,
   tMinIn: f32,
@@ -3445,22 +3514,23 @@ fn rfr_trace_compact(
   requireRefractive: bool,
   anyHit: bool,
   requireCastsShadow: bool,
-  lid: u32
-) -> vec4u {
-  let tMin = max(tMinIn, 5.0e-5);
+  lid: u32,
+  after: vec3u
+) -> RfrQueryResult {
+  // The cursor belongs to the same ray and frozen geometry. Keep the bound
+  // inclusive so a coplanar candidate with a greater identity can still win.
+  let tMin = max(max(tMinIn, 5.0e-5), bitcast<f32>(after.x));
   var bestT = max(tMin, tMaxIn);
   let leafLimit = shi_core_cfg.limits.w;
   if (bestT <= tMin || all(rayDir == vec3f(0.0))) {
-    return vec4u(bitcast<u32>(tMaxIn), 0xfffffffeu, 0u, 0u);
+    return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
   }
   if (leafLimit == 0u) {
-    return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
+    return rfr_query_without_hit(tMaxIn, RFR_QUERY_MISS);
   }
   let occReqMask = rayMask & 7u;
 
-  var bestOrdinal = 0xffffffffu;
-  var bestTriIdx = 0u;
-  var bestBaryUV = vec2f(0.0);
+  var best = rfr_query_without_hit(tMaxIn, RFR_QUERY_MISS);
 
   var inBlas = false;
   var curInstPack = 0u;
@@ -3481,11 +3551,11 @@ fn rfr_trace_compact(
 
   if (singleInstanceMode) {
     if (filterOrdinal >= shi_core_cfg.counts.x) {
-      return vec4u(bitcast<u32>(tMaxIn), 0xfffffffeu, 0u, 0u);
+      return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
     }
     let rootNode = shi_inst_root_node(filterOrdinal);
     if (rootNode >= 0xfffffffeu || !shi_tr_valid(filterOrdinal)) {
-      return vec4u(bitcast<u32>(tMaxIn), 0xfffffffeu, 0u, 0u);
+      return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
     }
     let r0 = vec4f(shi_w2o_elem(filterOrdinal, 0u), shi_w2o_elem(filterOrdinal, 4u), shi_w2o_elem(filterOrdinal, 8u), shi_w2o_elem(filterOrdinal, 3u));
     let r1 = vec4f(shi_w2o_elem(filterOrdinal, 1u), shi_w2o_elem(filterOrdinal, 5u), shi_w2o_elem(filterOrdinal, 9u), shi_w2o_elem(filterOrdinal, 7u));
@@ -3502,13 +3572,13 @@ fn rfr_trace_compact(
   } else {
     let rootN = shi_load_top(1u);
     if ((rootN.occupied & occReqMask) == 0u || (requireCastsShadow && (rootN.occupied & 8u) == 0u)) {
-      return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
+      return rfr_query_without_hit(tMaxIn, RFR_QUERY_MISS);
     }
     let safeRootDir = select(rayDir, select(vec3f(1.0e-18), vec3f(-1.0e-18), rayDir < vec3f(0.0)), abs(rayDir) < vec3f(1.0e-18));
     let rootInvDir = vec3f(1.0) / safeRootDir;
     let rootSpan = rfr_box_span_inv(rayOrigin * rootInvDir, rootInvDir, rootN.low, rootN.high, vec2f(tMin, bestT));
     if (rootSpan.x > rootSpan.y) {
-      return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
+      return rfr_query_without_hit(tMaxIn, RFR_QUERY_MISS);
     }
     wg_rfr_ctx[lid] = 1u;
     wg_rfr_ctx[${wgSize}u + lid] = 0u;
@@ -3628,52 +3698,32 @@ fn rfr_trace_compact(
         continue;
       }
       let curOrdinal = curInstPack & 0x7fffffffu;
-      ${withAlphaOmm ? "let curIsAlpha = (curInstPack & 0x80000000u) != 0u;" : ""}
+      let curIsAlpha = (curInstPack & 0x80000000u) != 0u;
       for (var ci = 0u; ci < leaf.triCount; ci++) {
         let triIdx = leaf.firstTri + ci;
         let v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
         let e1 = vec3f(shi_cwbvh8_tris[triIdx].v1x, shi_cwbvh8_tris[triIdx].v1y, shi_cwbvh8_tris[triIdx].v1z) - v0;
         let e2 = vec3f(shi_cwbvh8_tris[triIdx].v2x, shi_cwbvh8_tris[triIdx].v2y, shi_cwbvh8_tris[triIdx].v2z) - v0;
         let triHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));
-        if (triHit.x > 0.0 && triHit.x < bestT) {
-          ${
-            withAlphaOmm
-              ? `if (curIsAlpha) {
-            let origTri = shi_core_meta[shi_core_cfg.offsets1.z + triIdx] >> 7u;
-            var ommState = 1u;
-            var ommBase = 0xffffffffu;
-            var ommTriBase = 0u;
-            let ommLen = shi_core_cfg.counts.z;
-            if (ommLen >= 4u && shi_omm_word(0u) == 0x4f4d4d33u) {
-              if (curOrdinal < shi_omm_word(1u)) {
-                ommBase = shi_omm_word(2u + curOrdinal * 2u);
-                ommTriBase = shi_omm_word(3u + curOrdinal * 2u);
-              }
-            } else {
-              let curMatSlot = shi_inst_mat_slot(curOrdinal);
-              if (curMatSlot < shi_optics_count()) {
-                let optRec = shi_load_optics(curMatSlot);
-                ommBase = optRec.optMeta.y;
-                ommTriBase = optRec.optMeta.z;
-              }
-            }
-            if (ommBase != 0xffffffffu && ommBase + 4u <= ommLen) {
-              ommState = shi_omm_eval_core8_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
-            }
-            if ((ommState & 1u) == 0u) {
-              continue;
-            }
-          }`
-              : ""
-          }
+        if (triHit.x <= 0.0 || triHit.x >= tMaxIn) { continue; }
+        let key = vec3u(bitcast<u32>(triHit.x), curOrdinal, triIdx);
+        if (!rfr_key_less(after, key) || (!anyHit && !rfr_key_less(key, best.key))) { continue; }
+        var status = RFR_QUERY_HIT;
+        if (curIsAlpha) {
+          let omm_state = rfr_alpha_omm_state(curOrdinal, triIdx, triHit.yz);
+          if (omm_state == SW_OMM_STATE_TRANSPARENT) { continue; }
+          if (omm_state != SW_OMM_STATE_OPAQUE) { status = RFR_QUERY_ALPHA; }
+        }
+        if (anyHit && status == RFR_QUERY_ALPHA && !rfr_key_less(key, best.key)) { continue; }
+        let candidate = RfrQueryResult(key, status, triHit.yz, leaf.directoryBase, leaf.row,
+          shi_core_meta[shi_core_cfg.offsets1.z + triIdx]);
+        if (anyHit && status == RFR_QUERY_HIT) { return candidate; }
+        best = candidate;
+        // An unknown alpha hit cannot settle an any-hit query. A solid behind
+        // it can still prove occlusion, so retain the original traversal interval.
+        if (!anyHit) {
           bestT = triHit.x;
-          if (anyHit) {
-            return vec4u(bitcast<u32>(bestT), curOrdinal, triIdx, pack2x16unorm(clamp(triHit.yz, vec2f(0.0), vec2f(1.0))));
-          }
           bBounds.y = min(bBounds.y, bestT);
-          bestOrdinal = curOrdinal;
-          bestTriIdx = triIdx;
-          bestBaryUV = triHit.yz;
         }
       }
     } else if (nodeGroup >= 0x01000000u) {
@@ -3799,14 +3849,34 @@ fn rfr_trace_compact(
     }
   }
 
-  let hitFound = bestOrdinal < 0xfffffffeu && (anyHit || !truncated);
-  let outOrd = select(select(0xffffffffu, 0xfffffffeu, truncated), bestOrdinal, hitFound);
-  return vec4u(
-    bitcast<u32>(select(tMaxIn, bestT, hitFound)),
-    outOrd,
-    bestTriIdx,
-    pack2x16unorm(clamp(bestBaryUV, vec2f(0.0), vec2f(1.0)))
+  if (truncated) { return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED); }
+  return best;
+}
+
+fn rfr_pack_compact(result: RfrQueryResult, tMax: f32) -> vec4u {
+  if (result.status == RFR_QUERY_HIT) {
+    return vec4u(result.key, pack2x16unorm(result.barycentric));
+  }
+  return vec4u(bitcast<u32>(tMax), select(0xfffffffeu, 0xffffffffu, result.status == RFR_QUERY_MISS), 0u, 0u);
+}
+
+fn rfr_trace_compact(
+  rayOrigin: vec3f,
+  rayDir: vec3f,
+  tMinIn: f32,
+  tMaxIn: f32,
+  rayMask: u32,
+  filterOrdinal: u32,
+  requireRefractive: bool,
+  anyHit: bool,
+  requireCastsShadow: bool,
+  lid: u32
+) -> vec4u {
+  let result = rfr_trace_with_alpha_candidate(
+    rayOrigin, rayDir, tMinIn, tMaxIn, rayMask, filterOrdinal, requireRefractive,
+    anyHit, requireCastsShadow, lid, vec3u(0u)
   );
+  return rfr_pack_compact(result, tMaxIn);
 }
 
 fn rfr_decode_compact_hit(compact: vec4u, rayDir: vec3f) -> GiCwbvh8RefractHit {
@@ -3929,7 +3999,9 @@ fn rfr_trace_any_shadow_blocker(
   rayMask: u32,
   lid: u32
 ) -> bool {
-  return rfr_trace_compact(rayOrigin, rayDir, tMinIn, tMaxIn, rayMask, 0xffffffffu, false, true, true, lid).y < 0xfffffffeu;
+  // Anything other than proven miss (0xffffffffu), including unresolved/alpha (0xfffffffeu),
+  // must NOT be silently treated as visible.
+  return rfr_trace_compact(rayOrigin, rayDir, tMinIn, tMaxIn, rayMask, 0xffffffffu, false, true, true, lid).y != 0xffffffffu;
 }
 `;
 }

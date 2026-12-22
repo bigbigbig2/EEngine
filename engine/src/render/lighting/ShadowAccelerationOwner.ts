@@ -6,7 +6,12 @@ import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import { packInstanceSwOmmTable, type SparseOpacityMicromapN3 } from "../../geometry/SparseOpacityMicromap.js";
 import { GI_LEASE_MAX_BYTES_PERFORMANCE, GI_LEASE_MAX_BYTES_QUALITY, GiSceneLease } from "../gi/GiSceneLease.js";
+import type { ActiveCoverageMaterials } from "../gi/GiRenderer.js";
+import { GiSceneMaterials } from "../gi/GiSceneMaterials.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
+
+const SHADOW_COVERAGE_MATERIAL_ENTRIES = 98304;
+const SHADOW_COVERAGE_MATERIAL_BYTES = 10 * 1024 * 1024;
 
 /**
  * Standalone Merged-CWBVH-8 shadow acceleration owner for direct-lighting & shadow consumers
@@ -23,11 +28,20 @@ export class ShadowAccelerationOwner {
   private ordinalOmmHandle: ResourceHandle | null = null;
   private ordinalOmmSource: ReadonlyMap<number, SparseOpacityMicromapN3> | null = null;
   private ordinalOmmSerial = -1;
+  private materialsOwner: GiSceneMaterials | null = null;
+  private materialLease: { release(): void } | null = null;
+  private materialsRevision = -1;
+  private materialsIdentity = -1;
+  private latestMaterialsRevision = 0;
+  private latestMaterialsIdentity = -1;
+  private materialsPending: Promise<void> | null = null;
+  private queryDemandPending: Promise<void> | null = null;
+  private releaseQueryDemand: (() => void) | null = null;
   private lastSceneRevision = -1;
   private encodedSerial = -1;
   private frameSerial = 0;
   private lastFence: Promise<void> = Promise.resolve();
-  private readonly pendingRetire: (() => void)[] = [];
+  private readonly pendingRetire: (() => Promise<void> | void)[] = [];
   private stopped = false;
 
   constructor(
@@ -48,7 +62,48 @@ export class ShadowAccelerationOwner {
     return query !== null && query.shadowInlineReady ? query : null;
   }
 
-  private scheduleRetire(fn: () => void): void {
+  /**
+   * Returns same-generation Native coverage materials when GI is disabled and alpha-tested
+   * materials exist in the active publication. Returns `null` during publication transitions
+   * or when no masked materials are present (0 B / 0 Pass closed state).
+   */
+  resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
+    if (this.stopped) {
+      return null;
+    }
+    const materials = this.materialsOwner;
+    if (
+      materials === null ||
+      !materials.hasCoverage ||
+      !materials.lease.valid ||
+      !materials.lease.isCurrent(command) ||
+      this.materialsIdentity !== this.latestMaterialsIdentity ||
+      this.materialsRevision !== this.latestMaterialsRevision
+    ) {
+      return null;
+    }
+    const virtualTextures = this.graphics.texture_residency.virtualTextures;
+    if (materials.coverageVirtual && (this.releaseQueryDemand === null || virtualTextures === null)) {
+      return null;
+    }
+    return {
+      materials,
+      revision: this.materialsRevision,
+      identity: this.materialsIdentity,
+      acquireVtQueryFeedback: (frameCommand: GPUCommandContext): GPUBuffer | undefined => {
+        if (!materials.coverageVirtual || virtualTextures === null) {
+          return undefined;
+        }
+        try {
+          return virtualTextures.beginQueryFeedback(frameCommand);
+        } catch {
+          return undefined;
+        }
+      }
+    };
+  }
+
+  private scheduleRetire(fn: () => Promise<void> | void): void {
     this.pendingRetire.push(fn);
   }
 
@@ -57,11 +112,137 @@ export class ShadowAccelerationOwner {
       return;
     }
     const batch = this.pendingRetire.splice(0, this.pendingRetire.length);
-    void fence.catch(() => undefined).then(() => {
+    void fence.catch(() => undefined).then(async () => {
       for (const fn of batch) {
-        fn();
+        await fn();
       }
     });
+  }
+
+  private syncCoverageMaterials(command: GPUCommandContext, runtime: GpuRenderWorldRuntime): void {
+    const native = runtime.nativeMaterials;
+    const hasMask = native?.hasMask === true;
+    const revision = native?.revision ?? 0;
+    const identity = native?.identity ?? -1;
+    this.latestMaterialsIdentity = identity;
+    this.latestMaterialsRevision = revision;
+
+    if (!hasMask || native === null || native === undefined || revision === 0) {
+      if (this.materialsOwner !== null || this.materialLease !== null || this.releaseQueryDemand !== null) {
+        const staleOwner = this.materialsOwner;
+        const staleLease = this.materialLease;
+        const staleDemand = this.releaseQueryDemand;
+        this.materialsOwner = null;
+        this.materialLease = null;
+        this.releaseQueryDemand = null;
+        this.materialsRevision = -1;
+        this.materialsIdentity = -1;
+        this.scheduleRetire(async () => {
+          staleDemand?.();
+          await staleOwner?.retire();
+          staleLease?.release();
+        });
+      }
+      return;
+    }
+
+    if (this.materialsOwner !== null && identity !== this.materialsIdentity) {
+      const staleOwner = this.materialsOwner;
+      const staleLease = this.materialLease;
+      this.materialsOwner = null;
+      this.materialLease = null;
+      this.materialsRevision = -1;
+      this.materialsIdentity = -1;
+      this.scheduleRetire(async () => {
+        await staleOwner.retire();
+        staleLease?.release();
+      });
+    }
+
+    const stale = revision !== this.materialsRevision || identity !== this.materialsIdentity;
+    if (stale && this.materialsPending === null) {
+      const lease = native.retainGiResources(command);
+      let builtSources: ReturnType<typeof native.buildGiMaterialSources>;
+      try {
+        builtSources = native.buildGiMaterialSources(lease, true);
+      } catch (error) {
+        lease.release();
+        throw error;
+      }
+      this.materialsPending = GiSceneMaterials.create(
+        this.graphics.device,
+        lease,
+        builtSources,
+        SHADOW_COVERAGE_MATERIAL_ENTRIES,
+        SHADOW_COVERAGE_MATERIAL_BYTES,
+        this.graphics.resource_accounting,
+        true
+      )
+        .then(
+          (materials) => {
+            if (
+              this.stopped ||
+              identity !== this.latestMaterialsIdentity ||
+              revision < this.latestMaterialsRevision ||
+              !materials.hasCoverage
+            ) {
+              void materials.retire();
+              lease.release();
+              return;
+            }
+            const previous = this.materialsOwner;
+            const previousLease = this.materialLease;
+            this.materialsOwner = materials;
+            this.materialLease = lease;
+            this.materialsRevision = revision;
+            this.materialsIdentity = identity;
+            if (previous !== null || previousLease !== null) {
+              this.scheduleRetire(async () => {
+                await previous?.retire();
+                previousLease?.release();
+              });
+            }
+          },
+          () => {
+            lease.release();
+            if (this.materialsOwner !== null && revision !== this.materialsRevision) {
+              const superseded = this.materialsOwner;
+              const supersededLease = this.materialLease;
+              this.materialsOwner = null;
+              this.materialLease = null;
+              this.materialsRevision = -1;
+              this.materialsIdentity = -1;
+              this.scheduleRetire(async () => {
+                await superseded.retire();
+                supersededLease?.release();
+              });
+            }
+          }
+        )
+        .finally(() => {
+          this.materialsPending = null;
+        });
+    }
+
+    const materials = this.materialsOwner;
+    if (materials !== null && materials.coverageVirtual && this.releaseQueryDemand === null && this.queryDemandPending === null) {
+      const virtualTextures = this.graphics.texture_residency.virtualTextures;
+      if (virtualTextures !== null) {
+        this.queryDemandPending = virtualTextures
+          .enableQueryFeedback()
+          .then(
+            () => {
+              if (!this.stopped && this.materialsOwner !== null && this.materialsOwner.coverageVirtual) {
+                this.releaseQueryDemand = virtualTextures.retainQueryDemand();
+              }
+            },
+            () => undefined
+          )
+          .finally(() => {
+            this.queryDemandPending = null;
+          });
+      }
+    }
   }
 
   encodeFrame(
@@ -156,6 +337,7 @@ export class ShadowAccelerationOwner {
       }
       generation.query.ensureTopLevelBuilt(command);
     }
+    this.syncCoverageMaterials(command, input.runtime);
   }
 
   syncShadowResources(options: {
@@ -248,20 +430,31 @@ export class ShadowAccelerationOwner {
     const lease = this.lease;
     const omm = this.ordinalOmmBuffer;
     const ommHandle = this.ordinalOmmHandle;
+    const materials = this.materialsOwner;
+    const materialLease = this.materialLease;
+    const releaseDemand = this.releaseQueryDemand;
     const extra = this.pendingRetire.splice(0, this.pendingRetire.length);
     this.lease = null;
     this.ordinalOmmBuffer = null;
     this.ordinalOmmHandle = null;
     this.ordinalOmmSource = null;
     this.ordinalOmmSerial = -1;
+    this.materialsOwner = null;
+    this.materialLease = null;
+    this.releaseQueryDemand = null;
+    this.materialsRevision = -1;
+    this.materialsIdentity = -1;
     const waitFence = Promise.allSettled([this.lastFence, fence]);
     void waitFence.then(async () => {
+      releaseDemand?.();
+      await materials?.retire();
+      materialLease?.release();
       if (ommHandle !== null) {
         this.graphics.resource_accounting?.destroyed(ommHandle);
       }
       omm?.destroy();
       for (const fn of extra) {
-        fn();
+        await fn();
       }
       if (lease !== null) {
         await lease.retire();

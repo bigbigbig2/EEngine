@@ -1125,6 +1125,10 @@ function compileSceneGraph(
   }
   const resolveShadowQuery = (f: SceneFrameBindings) =>
     f.gi?.owner.activeShadowQuery ?? f.shadowAccel?.activeShadowQuery ?? null;
+  const resolveCoverageMaterials = (f: SceneFrameBindings, command: GPUCommandContext) =>
+    f.gi?.owner.resolveActiveCoverageMaterials(command) ??
+    f.shadowAccel?.resolveActiveCoverageMaterials(command) ??
+    null;
   const syncShadowOptics = (f: SceneFrameBindings): void => {
     const owner = f.gi?.owner ?? f.shadowAccel ?? null;
     const pub = f.runtime.nativeMaterials?.publication;
@@ -1890,15 +1894,28 @@ function compileSceneGraph(
               }
             : undefined;
         let encodeShadowCwbvhGroup: ((layout: GPUBindGroupLayout) => GPUBindGroup | null) | undefined;
+        let fogAlphaResolve:
+          | {
+              readonly shadowQuery: NonNullable<ReturnType<typeof resolveShadowQuery>>;
+              readonly coverageMaterials: ReturnType<typeof resolveCoverageMaterials>;
+              readonly hasMaskedMaterials: boolean;
+              readonly shadowOptics?: GPUBuffer;
+            }
+          | undefined;
         if (giCoupling === undefined) {
           syncShadowOptics(f);
           const shadowQuery = resolveShadowQuery(f);
           if (shadowQuery !== null) {
             const pub = f.runtime.nativeMaterials?.publication;
+            const optics = pub?.shadowOpticsBuffer ?? undefined;
             encodeShadowCwbvhGroup = (layout: GPUBindGroupLayout) =>
-              shadowQuery.encodeInlineCore8ShadowGroup(command, layout, {
-                optics: pub?.shadowOpticsBuffer ?? undefined
-              });
+              shadowQuery.encodeInlineCore8ShadowGroup(command, layout, { optics });
+            fogAlphaResolve = {
+              shadowQuery,
+              coverageMaterials: resolveCoverageMaterials(f, command),
+              hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
+              shadowOptics: optics
+            };
           }
         }
         f.fogOwner.encode(
@@ -1922,12 +1939,16 @@ function compileSceneGraph(
           hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null,
           shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : undefined,
           giCoupling,
-          encodeShadowCwbvhGroup
+          encodeShadowCwbvhGroup,
+          fogAlphaResolve
         );
       }
     );
     if (giField !== undefined) {
       fogNode.read(giField);
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = fogNode.write(vtFeedback);
     }
     if (sharedShadowVolumeToken !== undefined) {
       fogNode.read(sharedShadowVolumeToken);
@@ -2880,6 +2901,8 @@ function compileSceneGraph(
               ? physicalGroundSunIrradiance(pe.sunIrradiance, sunDir[1])
               : ([pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!] as const)
             : ([0, 0, 0] as const);
+          const coverageMaterials = resolveCoverageMaterials(f, command);
+          const hasMaskedMaterials = f.runtime.nativeMaterials?.hasMask === true;
           encoded = causticsOwner.encode({
             command,
             width: request.internalWidth,
@@ -2904,6 +2927,8 @@ function compileSceneGraph(
             hdrIn,
             hdrOut,
             shadowQuery,
+            coverageMaterials,
+            hasMaskedMaterials,
             revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics")
           });
         }
@@ -2925,6 +2950,9 @@ function compileSceneGraph(
     causticsNode.read(gpuPreviousExposure);
     if (physicalEnvironmentSun !== undefined) {
       causticsNode.read(physicalEnvironmentSun);
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = causticsNode.write(vtFeedback);
     }
     causticsOutputHdr = causticsNode.create("Caustics/resolved HDR", {
       kind: "transient_texture",
@@ -3415,6 +3443,8 @@ function compileSceneGraph(
               shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : null,
             shadowQuery: resolveShadowQuery(f),
             shadowOpticsBuffer: f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
+            coverageMaterials: resolveCoverageMaterials(f, command),
+            hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
             fog: fogInputs,
             sharc: sharcInputs,
             punctualLights: f.refractivePunctualLights,
@@ -3480,6 +3510,9 @@ function compileSceneGraph(
       if (id !== undefined && id !== null) {
         solidGlassNode.read(id);
       }
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = solidGlassNode.write(vtFeedback);
     }
     finalHdr = solidGlassHdrId;
   }

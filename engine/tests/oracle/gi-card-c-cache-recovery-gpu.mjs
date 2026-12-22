@@ -22,12 +22,20 @@ import {
   giSurfaceCacheSeed,
 } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GI_CORE8_ALPHA_INDIRECT_BYTES, GI_CORE8_ALPHA_STATE_BYTES } from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
+import { GI_CWBVH8_SHADOW_OPTICS_BYTES, GI_CWBVH8_WORKGROUP } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
+import { SolidGlassAlphaContinuation } from "../../.test-dist/render/lighting/SolidGlassAlphaContinuation.js";
+import { GLASS_ALPHA_ARGS_BYTES } from "../../.test-dist/shaders/lighting/glass_alpha_resume.js";
+import { GLASS_TRACE_RECORD_BYTES, GLASS_TRACE_TILE_BYTES } from "../../.test-dist/shaders/lighting/glass_trace_record.js";
+import { SOLID_GLASS_ENV_CUBE_BYTES, SOLID_GLASS_PARAMS_BYTES } from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { GiExactTrace } from "../../.test-dist/render/gi/GiExactTrace.js";
 import { GiSceneMaterials } from "../../.test-dist/render/gi/GiSceneMaterials.js";
 import {
   GI_MATERIAL_UNRESOLVED_REASON,
   GI_SCENE_MATERIAL_BYTES,
+  GI_SCENE_MATERIAL_WORKGROUP,
 } from "../../.test-dist/shaders/gi/gi_scene_material.js";
 import { giResolveHitMaterialBindings } from "../../.test-dist/render/gi/GiHitMaterial.js";
 import { giBuildWorldSdfAssetDirectory } from "../../.test-dist/render/gi/GiAssetDistance.js";
@@ -87,6 +95,138 @@ async function readBufferU32(device, src, bytes = src.size) {
   staging.unmap();
   staging.destroy();
   return copy;
+}
+
+async function checkGlassNativeAlphaConsumer(device, graphics, query, materials, buf, owned, measure) {
+  const uniform = GPUBufferUsage.UNIFORM;
+  const storage = GPUBufferUsage.STORAGE;
+  const layout = (format, usage, width = 1) => {
+    const texture = device.createTexture({ format, size: [width, 1], usage });
+    owned.push(texture);
+    return texture;
+  };
+  const depth = layout("depth32float", GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING);
+  const opaque = layout("depth32float", GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING);
+  const gbuf = layout("rgba32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING);
+  const tiles = layout("r32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING, 2);
+  // The synthetic thin entrance pane is outside the geometry fixture. Give
+  // it no physical ordinal so its exit ray does not exclude the first MASK panel.
+  device.queue.writeTexture({ texture: gbuf }, Uint32Array.of(0x00007fff, 0x00007fff, 0x00ffffff, 0xffff0000), {}, [1, 1]);
+  // Replay the same coordinates as two different work records to exercise
+  // slice addressing separately from geometry and coverage.
+  device.queue.writeTexture({ texture: tiles }, Uint32Array.of(0, 0), {}, [2, 1]);
+  const paramsData = new ArrayBuffer(SOLID_GLASS_PARAMS_BYTES);
+  const f = new Float32Array(paramsData);
+  const u = new Uint32Array(paramsData);
+  f.set([0, 0.001, 0, 0, 0, 0, 0.001, 0, 1, 0, 0, 0, 0, 0.25, 0.5, 1], 0);
+  f.set([0, 0, 1, 0, 1000, 0, 0, 0, 0, 1000, 0, 0, -250, -500, 0, 1], 16);
+  f.set([-1, 0.25, 0.5, 1], 32);
+  u.set([1, 1, 0, 0], 44);
+  const upload = GPUBufferUsage.COPY_DST;
+  const params = buf("glass test parameters", SOLID_GLASS_PARAMS_BYTES, uniform | upload, u);
+  const env = buf("glass test environment", SOLID_GLASS_ENV_CUBE_BYTES, uniform);
+  const opticsData = new Float32Array(GI_CWBVH8_SHADOW_OPTICS_BYTES / 4);
+  const slab = 0.01;
+  opticsData[3] = 1.5;
+  opticsData[4] = slab;
+  opticsData[7] = 1.0;
+  const optics = buf("explicit 1 cm slab", opticsData.byteLength, storage | upload | GPUBufferUsage.COPY_SRC, opticsData);
+  const records = buf("glass test path records", 2 * GLASS_TRACE_TILE_BYTES, storage | GPUBufferUsage.COPY_SRC);
+  const first = buf("two active tiles", 16, storage | GPUBufferUsage.INDIRECT | upload, Uint32Array.of(2, 1, 1, 0));
+  const results = buf("glass native coverage results", 3 * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES),
+    upload | GPUBufferUsage.COPY_SRC);
+  const owner = await SolidGlassAlphaContinuation.create(device, 1, 19, 64 * 1024, query.geometryAttributeResources.bankCount);
+  const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  try {
+    for (const [texture, clear] of [[depth, 0.5], [opaque, 0.8]]) {
+      command.gpu_encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+        view: texture.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: clear,
+      } }).end();
+    }
+    const globals = [{ buffer: params }, gbuf.createView(), depth.createView(), opaque.createView(), tiles.createView(),
+      { buffer: records }, { buffer: env }].map((resource, binding) => ({ binding, resource }));
+    for (const [index, [rounds, tileBase]] of [[4, 0], [5, 0], [7, 1]].entries()) {
+      const remaining = owner.encodeSlice(command, query, materials, globals, first, tileBase, rounds,
+        { smoothNormals: false, optics });
+      assert.ok(remaining, "fixture must retain Core8 geometry through the optical waves");
+      const at = index * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES);
+      command.copyBufferToBuffer(records, tileBase * GLASS_TRACE_TILE_BYTES, results, at, GLASS_TRACE_RECORD_BYTES);
+      command.copyBufferToBuffer(remaining.buffer, remaining.offset, results, at + GLASS_TRACE_RECORD_BYTES, GLASS_ALPHA_ARGS_BYTES);
+    }
+    command.finish();
+    await command.gpuDone;
+    const words = await readBufferU32(device, results);
+    const floats = new Float32Array(words.buffer);
+    const argsStart = GLASS_TRACE_RECORD_BYTES / 4;
+    const second = (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES) / 4;
+    assert.equal(words[argsStart + 3], 1, "four coverage waves must retain the fifth unresolved layer");
+    assert.equal(words[1], 0xfffffffc, "incomplete optical path remains unresolved");
+    assert.equal(words[second + argsStart + 3], 0, "five coverage waves must drain the stack");
+    assert.equal(words[second + argsStart + 7], 0, "one checkpoint per admitted pixel never overflows the slice");
+    assert.equal(words[second + 1], 0, "final glass path ends in a world hit");
+    assert.equal(words[second + 13], 5, "glass must reach the original opaque backing instance");
+    const distance = floats[second + 12];
+    const expectedDistance = 3.5 - (0.5 + slab + 0.0004);
+    assert.ok(Math.abs(distance - expectedDistance) < 1e-5, `glass backing distance ${distance} vs ${expectedDistance}`);
+    assert.deepEqual(words.subarray(second * 2), words.subarray(second, second * 2),
+      "the second slice must write its own record and extra empty waves must preserve the result");
+    const timing = measure ? await checkGlassEmptyWaveCost(device, graphics, owner, query, materials,
+      globals, first, optics, records, words.subarray(second, second + argsStart), buf) : undefined;
+    return { rounds: 5, emptyWaves: 2, underBudgetPending: 1, remaining: 0, distance, ordinal: words[second + 13],
+      tilesInSeparateSlices: 2, ...(timing === undefined ? {} : { timing }) };
+  } finally {
+    if (!command.closed) command.abort();
+    await owner.retire();
+  }
+}
+
+async function checkGlassEmptyWaveCost(device, graphics, owner, query, materials, globals, frameArgs,
+  optics, records, expected, buf) {
+  const legs = Array.from({ length: 3 }, () => [5, 19, 19, 5]).flat();
+  const stampBytes = legs.length * 16;
+  const queries = device.createQuerySet({ type: "timestamp", count: legs.length * 2 });
+  const resolved = buf("glass empty wave timestamps", stampBytes, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
+  const results = buf("glass empty wave outputs", legs.length * GLASS_TRACE_RECORD_BYTES,
+    GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+  const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+  const encodeMs = [];
+  try {
+    const shadow = { smoothNormals: false, optics };
+    assert.ok(owner.encodeSlice(command, query, materials, globals, frameArgs, 0, 5, shadow));
+    assert.ok(owner.encodeSlice(command, query, materials, globals, frameArgs, 0, 19, shadow));
+    for (const [index, waves] of legs.entries()) {
+      command.gpu_encoder.beginComputePass({ timestampWrites: {
+        querySet: queries, beginningOfPassWriteIndex: index * 2,
+      } }).end();
+      const start = performance.now();
+      assert.ok(owner.encodeSlice(command, query, materials, globals, frameArgs, 0, waves, shadow));
+      encodeMs.push(performance.now() - start);
+      command.gpu_encoder.beginComputePass({ timestampWrites: {
+        querySet: queries, endOfPassWriteIndex: index * 2 + 1,
+      } }).end();
+      command.copyBufferToBuffer(records, 0, results, index * GLASS_TRACE_RECORD_BYTES, GLASS_TRACE_RECORD_BYTES);
+    }
+    command.gpu_encoder.resolveQuerySet(queries, 0, legs.length * 2, resolved, 0);
+    command.finish();
+    await command.gpuDone;
+    const words = await readBufferU32(device, results);
+    const ticks = new BigUint64Array((await readBufferU32(device, resolved)).buffer);
+    const gpuMs = legs.map((_, i) => {
+      const legWords = GLASS_TRACE_RECORD_BYTES / 4;
+      assert.deepEqual(words.subarray(i * legWords, (i + 1) * legWords), expected, "padding must keep the optical result");
+      assert.ok(ticks[i * 2 + 1] > ticks[i * 2], "each timestamp interval must be positive");
+      return Number(ticks[i * 2 + 1] - ticks[i * 2]) / 1e6;
+    });
+    const groupedDifferences = (values) => Array.from({ length: legs.length / 4 }, (_, i) => {
+      const at = i * 4;
+      return (values[at + 1] + values[at + 2] - values[at] - values[at + 3]) * 0.5;
+    });
+    return { legs, gpuMs, encodeMs, extraEmptyWavesGpuMs: groupedDifferences(gpuMs),
+      extraEmptyWavesEncodeMs: groupedDifferences(encodeMs) };
+  } finally {
+    if (!command.closed) command.abort();
+    queries.destroy();
+  }
 }
 
 function cookPanel(masked = false, revision = 0) {
@@ -379,7 +519,7 @@ fn concurrent_insert(@builtin(local_invocation_index) lid: u32) {
 // C4: Real-GPU 65,536 Overlapping AABBs (17-deep stack), Domain Zero-Dir,
 // Mirror Transform & 6-Layer Stacked MASK Continuation
 // ============================================================================
-async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
+async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, measureGlass = false) {
   const graphics = new GraphicsContext(device, undefined, {}, undefined, undefined, await evaluationImageKernels());
   const products = new GeometryProductMultiRuntimeV1(device, {
     metadataBytes: 2 * 1024 * 1024,
@@ -391,6 +531,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
   let query64k = null;
   let queryMask = null;
   let exactTrace = null;
+  let alphaTrace = null;
   let materials = null;
   let maskImage = null;
   const buf = (label, size, usage, data) => {
@@ -416,102 +557,106 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
     const leaseMask = shardMask.residency.retainQueryGeometry(undefined, 8192);
     leases.push(leaseOpaque, leaseMask);
 
-    // --- Part 4a: 65,536 overlapping AABBs + domain high-boundary zero-dir + negative-det mirror ---
-    const N = 65536;
-    const sourceBytes = new Uint8Array(N * GPU_INSTANCE_RECORD_STRIDE);
-    const identityWords = new Uint32Array(N * 4);
-    let cpuClosestT = Infinity;
-    let cpuClosestOrdinal = -1;
-    for (let i = 0; i < N; i++) {
-      // Every instance spans y in [0, 2], z in [0, 2] and x in [xPlane, xPlane] with slightly jittered bounds
-      // so all 65,536 AABBs overlap the ray [0, 1, 1] -> +X, forcing dual-child traversal down the 16-level binary LBVH (17 stack entries)!
-      const mirrored = i === 0;
-      const xPlane = i === 0 ? 1.75 : 2.05 + ((i * 7919) % 64) * 0.0625;
-      if (xPlane < cpuClosestT) {
-        cpuClosestT = xPlane;
-        cpuClosestOrdinal = i;
-      }
-      const sx = mirrored ? -1 : 1;
-      const sy = mirrored ? 2 : 2;
-      const sz = 2;
-      const model = new Float32Array([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, xPlane, 0, 0, 1]);
-      sourceBytes.set(packGpuInstanceRecord({
-        geometryRecordIndex: leaseOpaque.assetReferenceBegin,
-        geometryGeneration: leaseOpaque.productGeneration,
-        productTableSlot: leaseOpaque.productTableSlot,
-        instanceLifetimeGeneration: 1,
-        materialHandle: 0,
-        flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry,
-        debugId: i + 1,
-        boundsSphere: [0, 0.5, 0.5, 1.5],
-        boundsMin: [-0.25, 0, 0],
-        boundsMax: [0.25, 1, 1],
-        currentObjectToWorld: model,
-        previousObjectToWorld: model,
-      }), i * GPU_INSTANCE_RECORD_STRIDE);
-      identityWords.set([i + 1, 1, 0, 1], i * 4);
-    }
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    const source64k = {
-      sourceSnapshot: buf("64k-snapshot", sourceBytes.byteLength, storage, sourceBytes),
-      count: N,
-      records: buf("64k-records", N * 128, storage),
-      bounds: buf("64k-bounds", N * 32, storage),
-    };
-    const id64k = buf("64k-id", identityWords.byteLength, storage, identityWords);
+    const strideWords = GI_SCENE_HIT_BYTES / 4;
     const transformPipe = await device.createComputePipelineAsync({
       layout: "auto",
       compute: { module: device.createShaderModule({ code: geometryQueryTransformsWgsl() }), entryPoint: "main" },
     });
-    const domain = { low: [-1, -1, -1], high: [10, 1.5, 1.5] };
-    query64k = await GiSceneQuery.create(device, source64k, [leaseOpaque], 32 * 1024 * 1024, undefined, undefined, true, false, domain);
+    async function checkOverlappingBounds() {
+      // --- Part 4a: 65,536 overlapping AABBs + domain high-boundary zero-dir + negative-det mirror ---
+      const N = 65536;
+      const sourceBytes = new Uint8Array(N * GPU_INSTANCE_RECORD_STRIDE);
+      const identityWords = new Uint32Array(N * 4);
+      let cpuClosestT = Infinity;
+      let cpuClosestOrdinal = -1;
+      for (let i = 0; i < N; i++) {
+        // Every instance spans y in [0, 2], z in [0, 2] and x in [xPlane, xPlane] with slightly jittered bounds
+        // so all 65,536 AABBs overlap the ray [0, 1, 1] -> +X, forcing dual-child traversal down the 16-level binary LBVH (17 stack entries)!
+        const mirrored = i === 0;
+        const xPlane = i === 0 ? 1.75 : 2.05 + ((i * 7919) % 64) * 0.0625;
+        if (xPlane < cpuClosestT) {
+          cpuClosestT = xPlane;
+          cpuClosestOrdinal = i;
+        }
+        const sx = mirrored ? -1 : 1;
+        const sy = mirrored ? 2 : 2;
+        const sz = 2;
+        const model = new Float32Array([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, xPlane, 0, 0, 1]);
+        sourceBytes.set(packGpuInstanceRecord({
+          geometryRecordIndex: leaseOpaque.assetReferenceBegin,
+          geometryGeneration: leaseOpaque.productGeneration,
+          productTableSlot: leaseOpaque.productTableSlot,
+          instanceLifetimeGeneration: 1,
+          materialHandle: 0,
+          flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry,
+          debugId: i + 1,
+          boundsSphere: [0, 0.5, 0.5, 1.5],
+          boundsMin: [-0.25, 0, 0],
+          boundsMax: [0.25, 1, 1],
+          currentObjectToWorld: model,
+          previousObjectToWorld: model,
+        }), i * GPU_INSTANCE_RECORD_STRIDE);
+        identityWords.set([i + 1, 1, 0, 1], i * 4);
+      }
+      const source64k = {
+        sourceSnapshot: buf("64k-snapshot", sourceBytes.byteLength, storage, sourceBytes),
+        count: N,
+        records: buf("64k-records", N * 128, storage),
+        bounds: buf("64k-bounds", N * 32, storage),
+      };
+      const id64k = buf("64k-id", identityWords.byteLength, storage, identityWords);
+      const domain = { low: [-1, -1, -1], high: [10, 1.5, 1.5] };
+      query64k = await GiSceneQuery.create(device, source64k, [leaseOpaque], 32 * 1024 * 1024, undefined, undefined, true, false, domain);
 
-    // 3 rays:
-    // Ray 0: center ray [0, 1.0, 1.0] -> [1, 0, 0] hitting mirrored closest panel 0 at t = 1.75
-    // Ray 1: ray right on domain high boundary y = 1.5 with zero y/z direction [0, 1.5, 1.0] -> [1, 0, 0] (previously falsely treated as outside domain!)
-    // Ray 2: ray outside domain [0, 1.6, 1.0] -> [1, 0, 0] -> must be GI_LEAF_UNKNOWN (status = 2)
-    const rays64kData = new ArrayBuffer(3 * GI_SCENE_RAY_BYTES);
-    const rf = new Float32Array(rays64kData);
-    const ru = new Uint32Array(rays64kData);
-    rf.set([0, 1.0, 1.0, 0, 1, 0, 0, 8], 0);
-    ru[9] = 1; // rules.y & 1u: evaluate attributes (world geometric & shading normals)
-    rf[10] = 0.02; // rules.z: positive ray cone angle so footprint.valid == true
-    rf.set([0, 1.5, 1.0, 0, 1, 0, 0, 8], 12);
-    ru[12 + 9] = 1;
-    rf[12 + 10] = 0.02;
-    rf.set([0, 1.6, 1.0, 0, 1, 0, 0, 8], 24);
-    const rays64kBuf = buf("64k-rays", rays64kData.byteLength, storage, rays64kData);
-    const hits64kBuf = buf("64k-hits", 3 * GI_SCENE_HIT_BYTES, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      // 3 rays:
+      // Ray 0: center ray [0, 1.0, 1.0] -> [1, 0, 0] hitting mirrored closest panel 0 at t = 1.75
+      // Ray 1: ray right on domain high boundary y = 1.5 with zero y/z direction [0, 1.5, 1.0] -> [1, 0, 0] (previously falsely treated as outside domain!)
+      // Ray 2: ray outside domain [0, 1.6, 1.0] -> [1, 0, 0] -> must be GI_LEAF_UNKNOWN (status = 2)
+      const rays64kData = new ArrayBuffer(3 * GI_SCENE_RAY_BYTES);
+      const rf = new Float32Array(rays64kData);
+      const ru = new Uint32Array(rays64kData);
+      rf.set([0, 1.0, 1.0, 0, 1, 0, 0, 8], 0);
+      ru[9] = 1; // rules.y & 1u: evaluate attributes (world geometric & shading normals)
+      rf[10] = 0.02; // rules.z: positive ray cone angle so footprint.valid == true
+      rf.set([0, 1.5, 1.0, 0, 1, 0, 0, 8], 12);
+      ru[12 + 9] = 1;
+      rf[12 + 10] = 0.02;
+      rf.set([0, 1.6, 1.0, 0, 1, 0, 0, 8], 24);
+      const rays64kBuf = buf("64k-rays", rays64kData.byteLength, storage, rays64kData);
+      const hits64kBuf = buf("64k-hits", 3 * GI_SCENE_HIT_BYTES, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
 
-    const cmd1 = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-    try {
-      const p = cmd1.gpu_encoder.beginComputePass();
-      p.setPipeline(transformPipe);
-      p.setBindGroup(0, device.createBindGroup({
-        layout: transformPipe.getBindGroupLayout(0),
-        entries: [source64k.sourceSnapshot, id64k, source64k.records, source64k.bounds].map((b, binding) => ({ binding, resource: { buffer: b } })),
-      }));
-      p.dispatchWorkgroups(Math.ceil(N / 64));
-      p.end();
-      query64k.encode(cmd1, rays64kBuf, hits64kBuf, 3);
-      cmd1.finish();
-      await cmd1.gpuDone;
-    } finally {
-      if (!cmd1.closed) cmd1.abort();
+      const cmd1 = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      try {
+        const p = cmd1.gpu_encoder.beginComputePass();
+        p.setPipeline(transformPipe);
+        p.setBindGroup(0, device.createBindGroup({
+          layout: transformPipe.getBindGroupLayout(0),
+          entries: [source64k.sourceSnapshot, id64k, source64k.records, source64k.bounds].map((b, binding) => ({ binding, resource: { buffer: b } })),
+        }));
+        p.dispatchWorkgroups(Math.ceil(N / 64));
+        p.end();
+        query64k.encode(cmd1, rays64kBuf, hits64kBuf, 3);
+        cmd1.finish();
+        await cmd1.gpuDone;
+      } finally {
+        if (!cmd1.closed) cmd1.abort();
+      }
+      const hits64kU32 = await readBufferU32(device, hits64kBuf);
+      const hits64kF32 = new Float32Array(hits64kU32.buffer);
+      // Ray 0: exact closest hit on mirrored instance 0 at t = 1.75 (surface.x = word 8, attributes.geometric.x = word 24, attributes.normal.x = word 28)
+      assert.equal(hits64kU32[0], 1, "C4: 65,536 overlapping AABBs ray 0 must hit");
+      assert.equal(hits64kU32[1], cpuClosestOrdinal, "C4: ray 0 must match CPU closest ordinal");
+      assert.ok(Math.abs(hits64kF32[8] - cpuClosestT) < 1e-4, `C4: ray 0 distance ${hits64kF32[8]} != ${cpuClosestT}`);
+      assert.ok(hits64kF32[24] < -0.99 && hits64kF32[28] < -0.99, `C4: mirrored transform outward normal must face -X, got geom=${hits64kF32[24]}, shading=${hits64kF32[28]}`);
+      // Ray 1: zero-direction on high domain boundary y == domain.high.y must NOT falsely exit domain at t = 0
+      assert.equal(hits64kU32[strideWords], 1, "C4: zero-direction ray on domain high boundary must hit, not falsely exit domain");
+      assert.ok(Math.abs(hits64kF32[strideWords + 8] - cpuClosestT) < 1e-4, "C4: domain high-boundary ray hit distance matches");
+      // Ray 2: genuinely outside domain -> GI_LEAF_UNKNOWN (2u), never miss (0u)
+      assert.equal(hits64kU32[2 * strideWords], 2, "C4: outside-domain ray must report UNKNOWN (2u), never miss (0u)");
+      return { overlappingInstances: N, closestT: hits64kF32[8], domainBoundaryHit: true };
     }
-    const hits64kU32 = await readBufferU32(device, hits64kBuf);
-    const hits64kF32 = new Float32Array(hits64kU32.buffer);
-    const strideWords = GI_SCENE_HIT_BYTES / 4;
-    // Ray 0: exact closest hit on mirrored instance 0 at t = 1.75 (surface.x = word 8, attributes.geometric.x = word 24, attributes.normal.x = word 28)
-    assert.equal(hits64kU32[0], 1, "C4: 65,536 overlapping AABBs ray 0 must hit");
-    assert.equal(hits64kU32[1], cpuClosestOrdinal, "C4: ray 0 must match CPU closest ordinal");
-    assert.ok(Math.abs(hits64kF32[8] - cpuClosestT) < 1e-4, `C4: ray 0 distance ${hits64kF32[8]} != ${cpuClosestT}`);
-    assert.ok(hits64kF32[24] < -0.99 && hits64kF32[28] < -0.99, `C4: mirrored transform outward normal must face -X, got geom=${hits64kF32[24]}, shading=${hits64kF32[28]}`);
-    // Ray 1: zero-direction on high domain boundary y == domain.high.y must NOT falsely exit domain at t = 0
-    assert.equal(hits64kU32[strideWords], 1, "C4: zero-direction ray on domain high boundary must hit, not falsely exit domain");
-    assert.ok(Math.abs(hits64kF32[strideWords + 8] - cpuClosestT) < 1e-4, "C4: domain high-boundary ray hit distance matches");
-    // Ray 2: genuinely outside domain -> GI_LEAF_UNKNOWN (2u), never miss (0u)
-    assert.equal(hits64kU32[2 * strideWords], 2, "C4: outside-domain ray must report UNKNOWN (2u), never miss (0u)");
+    const overlap = core8Only ? {} : await checkOverlappingBounds();
 
     // --- Part 4b: Multi-layer (5 cutout MASK + 1 opaque, and 7 cutout MASK > 6 steps) via GiExactTrace ---
     await residency.prepare();
@@ -579,7 +724,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
       device,
       { publication: { materialSlotCount: 2 }, valid: true, release() {}, releaseAfter: () => Promise.resolve() },
       matSources,
-      16,
+      core8Only ? 64 : 16,
       4 * 1024 * 1024
     );
     exactTrace = await GiExactTrace.create(device, 16);
@@ -591,12 +736,18 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
       { x: 3.5, y: 0, masked: false },
       ...[1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0].map((x) => ({ x, y: 2, masked: true })),
       { x: 4.5, y: 2, masked: false },
+      ...(core8Only ? [
+        { x: 1, y: 4, masked: true, transform: [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 5, 0, 1] },
+        { x: 3.5, y: 4, masked: false },
+        { x: 1, y: 6, masked: true, transform: [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 1, 7, 0, 1] },
+        { x: 3.5, y: 6, masked: false }
+      ] : []),
     ];
     const maskInstBytes = new Uint8Array(layers.length * GPU_INSTANCE_RECORD_STRIDE);
     const maskIdWords = new Uint32Array(layers.length * 4);
     for (const [idx, layer] of layers.entries()) {
       const lease = layer.masked ? leaseMask : leaseOpaque;
-      const m = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, layer.x, layer.y, 0, 1]);
+      const m = new Float32Array(layer.transform ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, layer.x, layer.y, 0, 1]);
       maskInstBytes.set(packGpuInstanceRecord({
         geometryRecordIndex: lease.assetReferenceBegin,
         geometryGeneration: lease.productGeneration,
@@ -614,9 +765,9 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
       maskIdWords.set([idx + 1, 1, 0, 1], idx * 4);
     }
     const maskSource = {
-      sourceSnapshot: buf("mask-snap", maskInstBytes.byteLength, storage, maskInstBytes),
+      sourceSnapshot: buf("mask-snap", maskInstBytes.byteLength, storage | GPUBufferUsage.COPY_SRC, maskInstBytes),
       count: layers.length,
-      records: buf("mask-rec", layers.length * 128, storage),
+      records: buf("mask-rec", layers.length * 128, storage | GPUBufferUsage.COPY_SRC),
       bounds: buf("mask-bnds", layers.length * 32, storage),
     };
     const maskIdBuf = buf("mask-id", maskIdWords.byteLength, storage, maskIdWords);
@@ -658,15 +809,81 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device) {
     assert.ok(Math.abs(mhF32[strideWords + 8] - 3.5) < 1e-4, `C4: 5-layer MASK continuation distance ${mhF32[strideWords + 8]} != 3.5`);
     assert.equal(mhU32[2 * strideWords], 2, "C4: >6 rejected MASK layers must report GI_LEAF_UNKNOWN (2u), never miss (0u)");
 
+    if (core8Only) {
+      const coreCount = 7;
+      const capacity = coreCount + 1;
+      alphaTrace = await GiCore8AlphaTrace.create(device, capacity);
+      const data = new ArrayBuffer(capacity * GI_SCENE_RAY_BYTES);
+      const rayWords = GI_SCENE_RAY_BYTES / 4;
+      const raysF32 = new Float32Array(data);
+      raysF32.set(mrf);
+      raysF32.set([0, 4.25, 0.5, 0, 1, 0, 0, 10], 3 * rayWords);
+      raysF32.set([0, 4.75, 0.5, 0, 1, 0, 0, 10], 4 * rayWords);
+      raysF32.set([0, 6.5, 0.75, 0, 1, 0, 0, 10], 5 * rayWords);
+      raysF32.set([0, 6.5, 0.25, 0, 1, 0, 0, 10], 6 * rayWords);
+      const rules = new Uint32Array(data);
+      raysF32.set(mrf.subarray(0, rayWords), coreCount * rayWords);
+      for (let lane = 0; lane < capacity; lane++) {
+        rules[lane * rayWords + 8] = 3;
+        rules[lane * rayWords + 9] = 0xffffffff;
+        raysF32[lane * rayWords + 10] = 0.0002;
+      }
+      const coreRays = buf("Core8 rays with missing opacity micromaps", data.byteLength, storage, data);
+      const state = buf("Core8 query outcomes", coreCount * GI_CORE8_ALPHA_STATE_BYTES, storage | GPUBufferUsage.COPY_SRC);
+      const indirectState = buf("Core8 indirect query outcomes", capacity * GI_CORE8_ALPHA_STATE_BYTES,
+        storage | GPUBufferUsage.COPY_SRC);
+      const firstDispatch = buf("Core8 work admitted by GPU", GI_CORE8_ALPHA_INDIRECT_BYTES,
+        storage | GPUBufferUsage.INDIRECT | GPUBufferUsage.UNIFORM);
+      const admit = await device.createComputePipelineAsync({ layout: "auto", compute: {
+        module: device.createShaderModule({ code: `
+          @group(0) @binding(0) var<storage, read_write> args: array<vec4u>;
+          @compute @workgroup_size(1) fn main() {
+            args[0] = vec4u(${Math.ceil(coreCount / GI_CWBVH8_WORKGROUP)}u, 1u, 1u, ${coreCount}u);
+            args[1] = vec4u(${Math.ceil(coreCount / GI_SCENE_MATERIAL_WORKGROUP)}u, 1u, 1u, 0u);
+          }
+        ` }), entryPoint: "main"
+      } });
+      const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      try {
+        assert.equal(alphaTrace.encode(cmd, queryMask, materials, coreRays, state, coreCount), true);
+        const admitPass = cmd.gpu_encoder.beginComputePass();
+        admitPass.setPipeline(admit);
+        admitPass.setBindGroup(0, device.createBindGroup({ layout: admit.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: { buffer: firstDispatch } }] }));
+        admitPass.dispatchWorkgroups(1);
+        admitPass.end();
+        assert.equal(alphaTrace.encode(cmd, queryMask, materials, coreRays, indirectState, capacity, firstDispatch), true);
+        cmd.finish();
+        await cmd.gpuDone;
+      } finally {
+        if (!cmd.closed) cmd.abort();
+      }
+      const words = await readBufferU32(device, state);
+      const indirectWords = await readBufferU32(device, indirectState);
+      assert.deepEqual(indirectWords.subarray(0, words.length), words, "GPU admission and direct selection must agree");
+      assert.ok(indirectWords.subarray(words.length).every(word => word === 0), "GPU admission must not consume the record beyond its logical count");
+      const floats = new Float32Array(words.buffer);
+      const stride = GI_CORE8_ALPHA_STATE_BYTES / 4;
+      assert.equal(words[5], mhU32[1], "Core8 exact coverage must accept the same first layer as GI");
+      assert.ok(Math.abs(floats[4] - mhF32[8]) < 1e-4, "Core8 first-layer distance differs from exact GI");
+      assert.equal(words[stride + 5], mhU32[strideWords + 1], "Core8 must reach the opaque backing through five holes");
+      assert.ok(Math.abs(floats[stride + 4] - mhF32[strideWords + 8]) < 1e-4, "Core8 backing distance differs from exact GI");
+      assert.equal(words[2 * stride + 5], 0xfffffffe, "Core8 continuation exhaustion must stay unresolved");
+      const transformedT = [3, 4, 5, 6].map(lane => floats[lane * stride + 4]);
+      assert.deepEqual(transformedT, [1, 3.5, 1, 3.5], "mirror and rotation must preserve texture-space alpha");
+      const glass = await checkGlassNativeAlphaConsumer(device, graphics, queryMask, materials, buf, owned, measureGlass);
+      return { opaqueT: floats[4], throughFiveHolesT: floats[stride + 4], exhausted: words[2 * stride + 5], transformedT,
+        gpuAdmittedRays: coreCount, rejectedTailRecords: capacity - coreCount, glass };
+    }
+
     return {
-      overlappingInstances: N,
-      closestT: hits64kF32[8],
-      domainBoundaryHit: true,
+      ...overlap,
       fiveLayerMaskResolvedT: mhF32[strideWords + 8],
       sevenLayerMaskExhaustedStatus: mhU32[2 * strideWords],
     };
   } finally {
     await device.queue.onSubmittedWorkDone();
+    await alphaTrace?.retire();
     await exactTrace?.retire();
     await materials?.retire();
     await queryMask?.retire();
@@ -1240,6 +1457,14 @@ async function checkC6Materials129RoutesGpu(device) {
     for (const b of owned) b.destroy();
     graphics.destroy();
   }
+}
+
+export async function runCore8AlphaTraceGpu(device) {
+  return checkC4QueryStackAndMultiLayerMaskGpu(device, true);
+}
+
+export async function runGlassAlphaWaveCostGpu(device) {
+  return checkC4QueryStackAndMultiLayerMaskGpu(device, true, true);
 }
 
 export async function runGiCardCCacheRecoveryGpu(device) {

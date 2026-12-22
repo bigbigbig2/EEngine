@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.18](design/eengine-universal-runbook.md#r018) | IN_PROGRESS | R0.17 | 玻璃三源项黑场为零、有源对照非零 | 统一 Alpha 命中语义并证伪缺图/Unknown |
+| [R0.19](design/eengine-universal-runbook.md#r019) | READY | R0.18 | R0.18（Core8/SW-OMM、玻璃主帧、焦散、雾三条生产光路 + K06 + 视觉自审）已收口提交 | 执行 R0.19 首帧稀疏闭包不丢项（`SparseTileClosurePoolAbi.ts` / `NativeSurface.ts` / `deferred_surface_read.ts`），验证 K04 与 dense 对照 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,8 +35,12 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.17：删除背面和嵌套玻璃的固定辐射、最低环境倍率及伪太阳光斑；现用已有六向入射缓存、着色法线与实际光源，按 Fresnel/透射份额记账。不新增 pass 或记录字节。
-- 五项玻璃单测及 GPU `.local/validation/R0.17/glass-interface-sources.json` 通过：黑场三个源项严格零；恒定环境、太阳和无损薄片对照符合解析。六向缓存仍有遮挡/位置误差；未验闭室成片、局部光遮挡或性能，不计全玻璃真值通过。R0.16 的 80 B/像素与命中边界收据见 `.local/validation/R0.16/glass-hit-identity.json`。
-- R0.15 队列排序/不排序各 49,152 条，降噪前逐像素一致。`.local/validation/R0.15/reflection-hit-material-smoke.json` 棋盘仍有 5/52 点混色；R4 继续分离纹理足迹与重建。VT 只验证资格分支，未宣称流送完成。
-- R0.11 仍缺 BC-only 替代与 Tier 1 等价格式。三旗舰独立源参考待 R0.20。
-- 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。
+- R0.18 已闭合提交。Core8 与玻璃主帧、焦散、体积雾三条生产光路共用同代几何、Core8 元数据与 Native coverage 材质（GI 开经 `GiRenderer.resolveActiveCoverageMaterials`，GI 关经 `ShadowAccelerationOwner` 懒分配 coverage-only `GiSceneMaterials`，无 mask 时均退役为 `0 B`）。并顺手修复三处真实生产缺陷：① `gi_attr_tri_indices`（`gi_cwbvh8.ts:1384`）缺失 V5 provoking-vertex 三角旋转导致 ~66% 三角形 UV/法线 120°/240° 错位；② `rfr_trace_any_shadow_blocker`（`gi_cwbvh8.ts:3994`）把未决 `0xfffffffeu` 判为可见；③ `FogView` 全冠层透明遮挡时单次队列溢出丢列及 `volumetric_fog.ts` 天空方位角 1D 哈希竖直暗纹（改为有界 Y/Z 分片与 3D 混合哈希）。
+- R0.18 最终构建实机 GPU 收据（GTX 1650 Ti，0 WebGPU 报错）：
+  - 求交与批次：`.local/validation/R0.18/glass-hit-identity.json`（56 例含同深度续查、两类 Unknown、缺图、`mask=4`）与 `.local/validation/R0.18/core8-alpha-trace.json`（实纹理五层孔洞、镜像/旋转、耗尽未决、直派与间接派发逐字一致）全部通过；离线覆盖 `foliage-coverage` 7/7 及 5 个点名单测 23/23 通过。
+  - 玻璃主帧：`.local/validation/R0.18/glass-main-frame-alpha.json`（冷编译 `1354.3 ms`，`coverageOnlyRoutes=[0,1]`，`capacity+1` 延迟分片溢出 0 覆盖、耗尽保留 `64` 未决、无候选逐字一致；1 vs 4 切片 6 波 ABBA 空片 GPU 差值 `[+0.79, +1.81, +1.31] ms` / CPU 编码 `[+0.95, +0.70, +0.60] ms`，5 层活跃片 `[+3.46, +3.06, +1.78] ms` / CPU `[+0.25, +0.50, +0.35] ms`；真实 `Renderer` 18° 棱镜折射标准/镜像/旋转两层孔洞，GI 关与 GI 开逐像素一致、热切材质 6 个 ROI 全翻转、退役归 `0 B`）。
+  - 焦散与雾：`.local/validation/R0.18/caustics-fog-alpha.json`（焦散两阶段 `CausticPhotonOutcome` + 2D `JacobianSplat`：上游单/双层旋转镜像孔洞与无遮挡总辐照度差 `0.002%`，双层与单层及 GI 开/关逐字一致 `mismatchWords=0`，上游实心 `0` 光子泄漏，玻璃后孔洞峰值逐字一致、实心红屏截停，退役 `0 B`；雾 GI 关局部光实心 `0.063` vs 双层镜像孔洞 `9215.4` vs 8 层耗尽真未决 `meanLuma=0.0006`、天空光实心 `0.001` vs 双层镜像天窗 `meanLuma=0.6041, minLuma=0.3537` 无丢列、退役 `0 B`）；回归 `.local/validation/R0.18/card-i-m6-media-glass.json` 5 门全过。
+  - 视觉自审：`.local/validation/R0.18/glass-main-frame/` 与 `.local/validation/R0.18/caustics-fog/` 原图、4× 裁片与差值热图全部目视核验通过。
+- R0.17 五项玻璃单测及 `.local/validation/R0.17/glass-interface-sources.json` 通过；R0.16 见 `.local/validation/R0.16/glass-hit-identity.json`；R0.15 见 `.local/validation/R0.15/reflection-hit-material-smoke.json`（棋盘 5/52 混色留 R4）。
+- 存量能力缺口（待 R0.20 阶段末复核）：R0.11 仍缺 BC-only 替代与 Tier 1 等价格式；三旗舰独立源参考待 R0.20。
+- 设计目标见架构书 §13–14；不得混入并行修改（4 个并行改动文件与用户文件均已保留未暂存）。

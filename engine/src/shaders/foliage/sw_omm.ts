@@ -102,7 +102,15 @@ export function swOmmEvalTriN3ForBufferWgsl(
   bufferIdent: string,
   fnName = "sw_omm_eval_tri_n3_buf"
 ): string {
+  return swOmmEvalTriN3ForWordsWgsl(fnName, `
+fn sw_omm_word_at(index: u32) -> u32 { return ${bufferIdent}[index]; }
+fn sw_omm_word_count() -> u32 { return arrayLength(&${bufferIdent}); }
+`);
+}
+
+export function swOmmEvalTriN3ForWordsWgsl(fnName: string, wordAccessor = ""): string {
   return /* wgsl */ `
+${wordAccessor}
 const SW_OMM_TRI_TRANSPARENT: u32 = ${SW_OMM_TRI_STATE.Transparent}u;
 const SW_OMM_TRI_OPAQUE: u32 = ${SW_OMM_TRI_STATE.Opaque}u;
 const SW_OMM_TRI_MIXED: u32 = ${SW_OMM_TRI_STATE.Mixed}u;
@@ -123,16 +131,24 @@ fn sw_omm_bary_to_subtri_n3(bary_u: f32, bary_v: f32) -> u32 {
 }
 
 fn ${fnName}(base_word: u32, tri_idx: u32, bary_u: f32, bary_v: f32) -> u32 {
-  let tri_count = ${bufferIdent}[base_word];
+  let word_count = sw_omm_word_count();
+  if (word_count < 4u || base_word > word_count - 4u) {
+    return SW_OMM_STATE_UNKNOWN_OPAQUE;
+  }
+  let tri_count = sw_omm_word_at(base_word);
   if (tri_idx >= tri_count) {
     return SW_OMM_STATE_UNKNOWN_OPAQUE;
   }
-  let mixed_offset = ${bufferIdent}[base_word + 3u];
-  let chunk_base = base_word + ${SW_OMM_HEADER_WORDS}u + (tri_idx >> 5u) * ${SW_OMM_CHUNK_HEADER_WORDS}u;
+  let mixed_offset = sw_omm_word_at(base_word + 3u);
+  let chunk_offset = ${SW_OMM_HEADER_WORDS}u + (tri_idx >> 5u) * ${SW_OMM_CHUNK_HEADER_WORDS}u;
+  if (chunk_offset > word_count - base_word - 3u) {
+    return SW_OMM_STATE_UNKNOWN_OPAQUE;
+  }
+  let chunk_base = base_word + chunk_offset;
   let bit = tri_idx & 31u;
-  let mixed_base = ${bufferIdent}[chunk_base];
-  let lo_mask = ${bufferIdent}[chunk_base + 1u];
-  let hi_mask = ${bufferIdent}[chunk_base + 2u];
+  let mixed_base = sw_omm_word_at(chunk_base);
+  let lo_mask = sw_omm_word_at(chunk_base + 1u);
+  let hi_mask = sw_omm_word_at(chunk_base + 2u);
   let tri_state = ((lo_mask >> bit) & 1u) | (((hi_mask >> bit) & 1u) << 1u);
   if (tri_state == SW_OMM_TRI_TRANSPARENT) {
     return SW_OMM_STATE_TRANSPARENT;
@@ -145,9 +161,14 @@ fn ${fnName}(base_word: u32, tri_idx: u32, bary_u: f32, bary_v: f32) -> u32 {
   }
   let prefix_mask = select((1u << bit) - 1u, 0u, bit == 0u);
   let rank = countOneBits((hi_mask & ~lo_mask) & prefix_mask);
-  let block_word = base_word + mixed_offset + (mixed_base + rank) * ${SW_OMM_BLOCK_WORDS}u;
+  let block = mixed_base + rank;
+  if (mixed_offset > word_count - base_word || block < mixed_base ||
+      block >= (word_count - base_word - mixed_offset) / ${SW_OMM_BLOCK_WORDS}u) {
+    return SW_OMM_STATE_UNKNOWN_OPAQUE;
+  }
+  let block_word = base_word + mixed_offset + block * ${SW_OMM_BLOCK_WORDS}u;
   let sub_idx = sw_omm_bary_to_subtri_n3(bary_u, bary_v);
-  let packed = ${bufferIdent}[block_word + (sub_idx >> 4u)];
+  let packed = sw_omm_word_at(block_word + (sub_idx >> 4u));
   return (packed >> ((sub_idx & 15u) << 1u)) & 3u;
 }
 `;

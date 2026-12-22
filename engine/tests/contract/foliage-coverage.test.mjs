@@ -13,8 +13,9 @@ import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook
 
 const profile = { method: "nvtt-bilinear-coverage-v1", cutoff: 0.5, alphaFactor: 1,
   addressU: "repeat", addressV: "repeat" };
+// Exercise Windows text-mode translation and EOF bytes in the binary pixel stream.
 const mip = (width, height, values) => ({ width, height,
-  rgba: Uint8Array.from(values.flatMap(value => [19, 37, 91, value])) });
+  rgba: Uint8Array.from(values.flatMap(value => [0x0a, 0x0d, 0x1a, value])) });
 
 // Independent pixel-domain sampler: no fitter calls or donor search logic.
 function sampledCoverage(image, address, samples = 256) {
@@ -163,15 +164,22 @@ test("mean-alpha products authenticate color encoding and independently publish 
 
 test("complete VSM attribute union includes the object domain without truncating sources", async () => {
   const { vsmAttributeLayout } = await import("../../.test-dist/shaders/vsm/vsm_prepared_raster.js");
-  const { planVsmGeometryChunks } = await import("../../.test-dist/gpu/GpuVsmGeometryAbi.js");
+  const { planVsmCompactGeometryChunks } = await import("../../.test-dist/gpu/GpuVsmGeometryAbi.js");
   const attributes = vsmAttributeLayout(127);
   assert.equal(attributes.vectors, 8);
   assert.equal(attributes.object, 7);
-  const seven = planVsmGeometryChunks(1000, 64, 32 * 1024 ** 2, 7, 4);
-  const eight = planVsmGeometryChunks(1000, 64, 32 * 1024 ** 2, 8, 4);
-  assert.equal(eight.sourceStride - seven.sourceStride, 4096);
-  assert.ok(eight.chunkSize < seven.chunkSize);
-  assert.ok(eight.chunkSize * eight.chunkCount >= 1000);
+  const work = 1000;
+  const budget = 9600;
+  const seven = planVsmCompactGeometryChunks(work, 64, budget, 7, 4);
+  const eight = planVsmCompactGeometryChunks(work, 64, budget, attributes.vectors, 4);
+  // A source record references resident geometry. The raster stage reads
+  // the extra attribute without adding to the scratch record or losing work.
+  assert.equal(eight.vertexVectors, attributes.vectors);
+  assert.equal(eight.sourceStride, seven.sourceStride);
+  assert.equal(eight.chunkSize, seven.chunkSize);
+  assert.ok(eight.chunkCount > 1);
+  assert.equal(eight.chunkCount, Math.ceil(work / eight.chunkSize));
+  assert.ok(eight.sourceBytes + eight.streamBytes + eight.indexBytes <= budget);
 });
 
 test("alpha mip ceiling changes sampling resources without multiplying programs per numeric ceiling", async () => {

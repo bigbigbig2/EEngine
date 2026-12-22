@@ -49,6 +49,8 @@ import {
   GI_WORLD_SDF_TILE_BRIXELS,
   GI_WORLD_SDF_TILE_SPAN,
 } from "../gi/gi_world_sdf.js";
+import { GI_CORE8_ALPHA_FLAGS } from "../gi/gi_core8_alpha.js";
+import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { cloudBindingsWgsl } from "../clouds.js";
@@ -56,6 +58,53 @@ import { SHARED_SHADOW_VOLUME_CONSUMER_WGSL } from "../lighting/shared_shadow_vo
 import { ATMOSPHERE_RUNTIME_WGSL } from "./runtime.js";
 import { FOG_CORE_TYPES_WGSL, FOG_TYPES_AND_SAMPLING_WGSL } from "./height_fog.js";
 import { GLOBAL_WIND_TYPES_WGSL } from "./wind.js";
+
+/** R0.18 Fog explicit alpha queue ABI constants. */
+export const FOG_ALPHA_ARGS_BYTES = 64;
+export const FOG_ALPHA_FROXEL_ARGS_OFFSET = 32;
+export const FOG_ALPHA_RAY_PAYLOAD_VEC4S = 2;
+export const FOG_ALPHA_FROXEL_RECORD_VEC4S = 4;
+export const FOG_ALPHA_ARGS_RESET = new Uint32Array([
+  0, 1, 1, 0, // [0..3]: GiCore8AlphaTrace 64-wide dispatch + ray count
+  0, 1, 1, 0, // [4..7]: GiCore8AlphaTrace 32-wide material dispatch + overflow ray count
+  0, 1, 1, 0, // [8..11]: ResolveAlphaFroxels 64-wide dispatch + froxel count
+  0, 0, 0, 0  // [12..15]: unresolved count, overflow froxel count, reserved
+]);
+
+const FOG_TEMPORAL_BLEND_WGSL = /* wgsl */ `
+fn fog_apply_temporal_blend(
+  in_scattering: vec3f,
+  mean_extinction: f32,
+  history: vec4f,
+  reproject_amount: f32,
+  motion_froxels: f32,
+  lightning_rgb: vec3f
+) -> vec4f {
+  var current = fog_sanitize_vec4(vec4f(in_scattering, mean_extinction));
+  if (reproject_amount > 0.001) {
+    let motion_t = smoothstep(0.08, 1.4, motion_froxels);
+    let vel_decay = exp(-min(motion_froxels, 5.0) * 0.72);
+    let curr_luma = max(current.r, max(current.g, current.b));
+    let hist_luma = max(history.r, max(history.g, history.b));
+    let max_ratio = mix(3.2, 1.15, motion_t);
+    let min_ratio = mix(0.25, 0.72, motion_t);
+    var clamped_hist = history;
+    if (hist_luma > 1e-6) {
+      let upper = curr_luma * max_ratio + mix(0.012, 0.001, motion_t);
+      let lower = curr_luma * min_ratio;
+      let target_luma = clamp(hist_luma, lower, upper);
+      clamped_hist = vec4f(history.rgb * (target_luma / hist_luma), history.a);
+    }
+    let luma_gap = abs(hist_luma - curr_luma) / max(max(hist_luma, curr_luma), 1e-4);
+    let mismatch_decay = mix(1.0, 1.0 - luma_gap * 0.75, motion_t);
+    let flash_mag = max(lightning_rgb.r, max(lightning_rgb.g, lightning_rgb.b));
+    let flash_decay = select(1.0, exp(-flash_mag * 3.5), flash_mag > 1e-6);
+    let effective_blend = clamp(reproject_amount * vel_decay * mismatch_decay * flash_decay, 0.0, 0.95);
+    current = fog_sanitize_vec4(mix(current, clamped_hist, effective_blend));
+  }
+  return current;
+}
+`;
 
 /** Local participating media volume record (112 B = 7 vec4f, 16-byte aligned). */
 export const FOG_LOCAL_VOLUME_BYTES = 112;
@@ -211,12 +260,57 @@ export function volumetricFogInjectScatterWgsl(
   withLocalLights: boolean,
   withSharedShadowVolume = false,
   withGiCoupling = false,
-  withShadowCwbvh = false
+  withShadowCwbvh = false,
+  withAlphaResolve = false
 ): string {
   const hasGroup1 = (withShadows && !withSharedShadowVolume) || withLocalLights || withSharedShadowVolume;
   const giGroupIdx = hasGroup1 ? 2 : 1;
   const useShadowCwbvh = !withGiCoupling && withShadowCwbvh;
+  const useAlphaResolve = useShadowCwbvh && withAlphaResolve;
+  const alphaGroupIdx = giGroupIdx + 1;
   const shadowCwbvhBlock = useShadowCwbvh ? giCwbvh8RefractTraceCore8InlineWgsl(64, giGroupIdx) : "";
+  const alphaQueueBlock = useAlphaResolve
+    ? /* wgsl */ `
+${GI_SCENE_RAY_WGSL}
+@group(${alphaGroupIdx}) @binding(0) var<storage, read_write> fog_alpha_rays: array<GiSceneRay>;
+@group(${alphaGroupIdx}) @binding(1) var<storage, read_write> fog_alpha_entries: array<vec4u>;
+@group(${alphaGroupIdx}) @binding(2) var<storage, read_write> fog_alpha_args: array<atomic<u32>>;
+@group(${alphaGroupIdx}) @binding(3) var<uniform> fog_alpha_cfg: vec4u; // x=maxRays, y=maxFroxels, z=froxelVec4Base
+
+fn fog_alpha_push_ray(
+  origin: vec3f,
+  tmin: f32,
+  dir: vec3f,
+  tmax: f32,
+  contrib: vec3f,
+  head: ptr<function, u32>
+) {
+  let slot = atomicAdd(&fog_alpha_args[3], 1u);
+  if (slot >= fog_alpha_cfg.x) {
+    atomicAdd(&fog_alpha_args[7], 1u);
+    atomicAdd(&fog_alpha_args[12], 1u);
+    return;
+  }
+  atomicMax(&fog_alpha_args[0], slot / 64u + 1u);
+  atomicMax(&fog_alpha_args[4], slot / 32u + 1u);
+  let flags = 3u | ${GI_CORE8_ALPHA_FLAGS.anyHit}u | ${GI_CORE8_ALPHA_FLAGS.requireCastsShadow}u;
+  fog_alpha_rays[slot] = GiSceneRay(
+    vec4f(origin, tmin),
+    vec4f(dir, tmax),
+    vec4u(flags, 0xffffffffu, bitcast<u32>(0.008), 0u)
+  );
+  let base = slot * ${FOG_ALPHA_RAY_PAYLOAD_VEC4S}u;
+  fog_alpha_entries[base] = vec4u(
+    bitcast<u32>(contrib.x),
+    bitcast<u32>(contrib.y),
+    bitcast<u32>(contrib.z),
+    *head
+  );
+  fog_alpha_entries[base + 1u] = vec4u(0u);
+  *head = slot;
+}
+`
+    : "";
 
   const giCouplingBlock = withGiCoupling
     ? /* wgsl */ `
@@ -617,7 +711,7 @@ fn fog_eval_local_light(
   froxel_dz: f32,
   ms_enable: f32,
   oct_idx: u32,
-  lid: u32
+  lid: u32${useAlphaResolve ? ",\n  fog_alpha_head: ptr<function, u32>" : ""}
 ) -> vec3f {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
@@ -710,9 +804,31 @@ fn fog_eval_local_light(
   ${
     withGiCoupling
       ? "var local_vis = 1.0; if (tuple == wg_oct_l0_tuple[oct_idx]) { local_vis = wg_oct_l0_vis[oct_idx]; } else if (peak_unshadowed > 2.0e-3) { local_vis = fog_sdf_local_shadow(sample_world, l_pos, 4u); }"
-      : useShadowCwbvh
-        ? "let local_vis = select(1.0, 0.0, (fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14 && rfr_trace_any_shadow_blocker(sample_world, l_dir_to, 0.06, max(dist - max(l_radius, 0.06), 0.07), 3u, lid));"
-        : "let local_vis = 1.0;"
+      : useAlphaResolve
+        ? `var local_vis = 1.0;
+  if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14) {
+    let t_loc = max(dist - max(l_radius, 0.06), 0.07);
+    let loc_q = rfr_trace_with_alpha_candidate(sample_world, l_dir_to, 0.06, t_loc, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
+    if (loc_q.status == RFR_QUERY_MISS) {
+      local_vis = 1.0;
+    } else if (loc_q.status == RFR_QUERY_ALPHA) {
+      local_vis = 0.0;
+      fog_alpha_push_ray(sample_world, 0.06, l_dir_to, t_loc, unshadowed, fog_alpha_head);
+    } else {
+      local_vis = 0.0;
+      if (loc_q.status == RFR_QUERY_UNRESOLVED) {
+        atomicAdd(&fog_alpha_args[12], 1u);
+      }
+    }
+  }`
+        : useShadowCwbvh
+          ? `var local_vis = 1.0;
+  if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14) {
+    let t_loc = max(dist - max(l_radius, 0.06), 0.07);
+    let loc_q = rfr_trace_with_alpha_candidate(sample_world, l_dir_to, 0.06, t_loc, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
+    local_vis = select(0.0, 1.0, loc_q.status == RFR_QUERY_MISS);
+  }`
+          : "let local_vis = 1.0;"
   }
   return unshadowed * local_vis;
 }`
@@ -746,7 +862,9 @@ ${sharedShadowBlock}
 @group(0) @binding(14) var hzb_depth: texture_2d<f32>;
 ${giCouplingBlock}
 ${shadowCwbvhBlock}
+${alphaQueueBlock}
 ${localLightBindings}
+${FOG_TEMPORAL_BLEND_WGSL}
 
 // Godot 4 volumetric_fog_process.glsl (MIT, rev 40be60ed): 16-frame 3D Halton map + integer hash3f.
 const FOG_HALTON_MAP = array<vec3f, 16>(
@@ -846,11 +964,20 @@ var<workgroup> wg_env_24: array<vec4f, 24>;`
 
 @compute @workgroup_size(4, 4, 4)
 fn main(
-  @builtin(global_invocation_id) id: vec3u,
-  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(global_invocation_id) raw_id: vec3u,
+  @builtin(workgroup_id) raw_wg_id: vec3u,
   @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
+  ${
+    useAlphaResolve
+      ? `let slab_y_base = fog_alpha_cfg.w & 0xffffu;
+  let slab_z_base = fog_alpha_cfg.w >> 16u;
+  let id = vec3u(raw_id.x, raw_id.y + slab_y_base, raw_id.z + slab_z_base);
+  let wg_id = vec3u(raw_wg_id.x, raw_wg_id.y + (slab_y_base >> 2u), raw_wg_id.z + (slab_z_base >> 2u));`
+      : `let id = raw_id;
+  let wg_id = raw_wg_id;`
+  }
   let dims = textureDimensions(output_scatter);
   let dims_f = vec3f(max(dims, vec3u(1u)));
   let near_m = fog.camera_world_and_near.w;
@@ -1229,6 +1356,7 @@ fn main(
 
   // 2. Evaluate in-scattering lighting at sample_world.
   var in_scattering = vec3f(0.0);
+  var fog_alpha_head = 0xffffffffu;
   if (total_weight > 1e-8) {
     let sun_dir = normalize(environment.sun_direction_world);
 
@@ -1260,6 +1388,9 @@ fn main(
     }`
         : ""
     }
+    var sky_alpha_pending = false;
+    var sky_alpha_dir = vec3f(0.0, 1.0, 0.0);
+    var sky_delta_rad = vec3f(0.0);
     ${
       withGiCoupling
         ? `{
@@ -1297,19 +1428,41 @@ fn main(
           ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && shv_sampled) {
       v_sky = clamp(shv_val.a, 0.0, 1.0);
     }`
-          : useShadowCwbvh
+          : useAlphaResolve
             ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && (sky_weight > 0.0 || ms_enable > 0.0 || environment.moon_intensity > 0.0)) {
-      let phi = fract(fog_hash3f(id).x + f32(fog.control_and_counts.z & 63u) * 0.618034) * 6.2831853;
+      let h_sky = fog_hash3f(vec3u(id.x ^ (id.y * 1664525u) ^ (id.z * 2246822519u), id.y, id.z)).x;
+      let phi = fract(h_sky + f32(fog.control_and_counts.z & 63u) * 0.618034) * 6.2831853;
       let dir_up = normalize(vec3f(cos(phi) * 0.52, 0.85, sin(phi) * 0.52));
-      v_sky = select(1.0, 0.0, rfr_trace_any_shadow_blocker(sample_world, dir_up, 0.08, 22.0, 3u, lid));
+      let sky_q = rfr_trace_with_alpha_candidate(sample_world, dir_up, 0.08, 22.0, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
+      if (sky_q.status == RFR_QUERY_MISS) {
+        v_sky = 1.0;
+      } else if (sky_q.status == RFR_QUERY_ALPHA) {
+        v_sky = 0.0;
+        sky_alpha_pending = true;
+        sky_alpha_dir = dir_up;
+      } else {
+        v_sky = 0.0;
+        if (sky_q.status == RFR_QUERY_UNRESOLVED) {
+          atomicAdd(&fog_alpha_args[12], 1u);
+        }
+      }
     }`
-            : ""
+            : useShadowCwbvh
+              ? `if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && (sky_weight > 0.0 || ms_enable > 0.0 || environment.moon_intensity > 0.0)) {
+      let h_sky = fog_hash3f(vec3u(id.x ^ (id.y * 1664525u) ^ (id.z * 2246822519u), id.y, id.z)).x;
+      let phi = fract(h_sky + f32(fog.control_and_counts.z & 63u) * 0.618034) * 6.2831853;
+      let dir_up = normalize(vec3f(cos(phi) * 0.52, 0.85, sin(phi) * 0.52));
+      let sky_q = rfr_trace_with_alpha_candidate(sample_world, dir_up, 0.08, 22.0, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
+      v_sky = select(0.0, 1.0, sky_q.status == RFR_QUERY_MISS);
+    }`
+              : ""
     }
 
     if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && environment.solar_disabled == 0u) {
       let sun_irr = wg_sun_irr;
       if (any(sun_irr > vec3f(1e-7))) {
         var sun_vis_rgb = vec3f(1.0);
+        var sun_vis_rgb_sky1 = vec3f(1.0);
         ${
           withSharedShadowVolume
             ? `if (shv_sampled) {
@@ -1319,7 +1472,8 @@ fn main(
           let raw_cloud_vis = cloud_solar_world(sample_world);
           let cloud_ms_floor = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable * v_sky;
           sun_vis_rgb *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
-        }`
+        }
+        sun_vis_rgb_sky1 = sun_vis_rgb;`
             : `${
                 withShadows
                   ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
@@ -1328,20 +1482,22 @@ fn main(
           incident.color = vec3f(1.0);
           let raw_vsm = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
           // Crisp colonnade god rays in light mist; v_sky-gated multi-scattering prevents sealed-room leak.
-          let vsm_ms_floor = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable * v_sky;
-          sun_vis_rgb = vec3f(mix(vsm_ms_floor, 1.0, raw_vsm));
+          let vsm_ms_floor_1 = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable;
+          sun_vis_rgb = vec3f(mix(vsm_ms_floor_1 * v_sky, 1.0, raw_vsm));
+          sun_vis_rgb_sky1 = vec3f(mix(vsm_ms_floor_1, 1.0, raw_vsm));
         }`
                   : ""
               }
         if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
           let raw_cloud_vis = cloud_solar_world(sample_world);
-          let cloud_ms_floor = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable * v_sky;
-          sun_vis_rgb *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
+          let cloud_ms_floor_1 = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable;
+          sun_vis_rgb *= mix(cloud_ms_floor_1 * v_sky, 1.0, raw_cloud_vis);
+          sun_vis_rgb_sky1 *= mix(cloud_ms_floor_1, 1.0, raw_cloud_vis);
         }`
         }
         let cos_theta = dot(view_dir, sun_dir);
         let inscatter_tint = fog.inscatter_color_and_max_opacity.rgb;
-        if (any(sun_vis_rgb > vec3f(1e-5))) {
+        if (any(sun_vis_rgb > vec3f(1e-5)) || (sky_alpha_pending && any(sun_vis_rgb_sky1 > vec3f(1e-5)))) {
           var eff_g_sun = effective_g;
           var eff_exp_sun = fog.inscatter_exp_and_filter.x;
           var self_atten = 1.0;
@@ -1351,7 +1507,11 @@ fn main(
             self_atten = mix(0.22, 1.0, sun_self_t);
           }
           let phase = fog_solar_phase(cos_theta, eff_g_sun, eff_exp_sun, false);
-          in_scattering += scattering * sun_irr * inscatter_tint * sun_vis_rgb * (phase * self_atten);
+          let sun_term_scale = scattering * sun_irr * inscatter_tint * (phase * self_atten);
+          in_scattering += sun_term_scale * sun_vis_rgb;
+          if (sky_alpha_pending) {
+            sky_delta_rad += sun_term_scale * max(sun_vis_rgb_sky1 - sun_vis_rgb, vec3f(0.0));
+          }
         }
         // Energy-conserving 2nd-octave isotropic multiple scattering + sunlit ground bounce in dense fog:
         // gated strictly by v_sky when sun_vis_rgb == 0 so sealed indoor rooms experience 0.000 outdoor sun leak!
@@ -1359,17 +1519,22 @@ fn main(
           let ms_shadow = mix(vec3f(0.55 * v_sky), vec3f(1.0), sun_vis_rgb);
           let ms_phase = mix(FOG_INV_4PI, fog_hg_phase(0.28, cos_theta), 0.35);
           let ms_energy = thick_fog * 0.58 * ms_enable;
-          in_scattering +=
-            scattering * sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * ms_shadow * (ms_phase * ms_energy);
+          let ms_scale = scattering * sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * (ms_phase * ms_energy);
+          in_scattering += ms_scale * ms_shadow;
+          if (sky_alpha_pending) {
+            let ms_shadow_1 = mix(vec3f(0.55), vec3f(1.0), sun_vis_rgb_sky1);
+            sky_delta_rad += ms_scale * max(ms_shadow_1 - ms_shadow, vec3f(0.0));
+          }
         }
         if (ms_enable > 0.0) {
           let gb_weight = ${withGiCoupling ? "select(0.0, 1.0, wg_env_24[23].w > 0.5)" : "1.0"};
-          let ground_bounce =
-            sun_irr *
-            environment.ground_albedo *
-            mix(vec3f(0.45 * v_sky), vec3f(1.0), sun_vis_rgb) *
-            (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * ms_enable * gb_weight);
-          in_scattering += scattering * ground_bounce;
+          let gb_scale = scattering * sun_irr * environment.ground_albedo * (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * ms_enable * gb_weight);
+          let gb_vis = mix(vec3f(0.45 * v_sky), vec3f(1.0), sun_vis_rgb);
+          in_scattering += gb_scale * gb_vis;
+          if (sky_alpha_pending) {
+            let gb_vis_1 = mix(vec3f(0.45), vec3f(1.0), sun_vis_rgb_sky1);
+            sky_delta_rad += gb_scale * max(gb_vis_1 - gb_vis, vec3f(0.0));
+          }
         }
       }
       if (environment.moon_intensity > 0.0) {
@@ -1377,7 +1542,11 @@ fn main(
         if (any(moon_irr > vec3f(1e-7))) {
           let moon_dir = normalize(environment.moon_direction_world);
           let moon_phase = fog_hg_phase(min(effective_g, 0.45), dot(view_dir, moon_dir));
-          in_scattering += scattering * moon_irr * moon_phase * v_sky;
+          let moon_term = scattering * moon_irr * moon_phase;
+          in_scattering += moon_term * v_sky;
+          if (sky_alpha_pending) {
+            sky_delta_rad += moon_term;
+          }
         }
       }
     }
@@ -1385,7 +1554,7 @@ fn main(
     // 2b. Card I/M6 W3: Environmental in-scattering = SHaRC 2.0 local multi-bounce + V_sky(x) * SkyCloudField SH-L2!
     if (sky_weight > 0.0) {
       var sky_amb = vec3f(0.0);
-      if (v_sky > 1e-4) {
+      if (v_sky > 1e-4 || sky_alpha_pending) {
         ${
           withGiCoupling
             ? `let sh_rad = fog_eval_sky_cloud_sh_hg(view_dir, effective_g * 0.5);
@@ -1421,6 +1590,16 @@ fn main(
         }
       }
       in_scattering += scattering * (sharc_bounce_rad + v_sky * sky_amb) * sky_weight;
+      if (sky_alpha_pending) {
+        sky_delta_rad += scattering * sky_amb * sky_weight;
+      }
+    }
+    ${
+      useAlphaResolve
+        ? `if (sky_alpha_pending && max(sky_delta_rad.r, max(sky_delta_rad.g, sky_delta_rad.b)) > 1.0e-6) {
+      fog_alpha_push_ray(sample_world, 0.08, sky_alpha_dir, 22.0, sky_delta_rad, &fog_alpha_head);
+    }`
+        : ""
     }
 
     // 2c. Local point & spot lights via 3D clustered LocalLightWork (SPARSE mode) or DIRECT fallback.
@@ -1463,7 +1642,7 @@ fn main(
           }
           if (!dup) {
             let oct_idx_l = ((local_id.z >> 1u) << 2u) | ((local_id.y >> 1u) << 1u) | (local_id.x >> 1u);
-            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, mean_extinction, effective_g, froxel_dz, ms_enable, oct_idx_l, lid);
+            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, mean_extinction, effective_g, froxel_dz, ms_enable, oct_idx_l, lid${useAlphaResolve ? ", &fog_alpha_head" : ""});
           }
         }
       }
@@ -1480,36 +1659,48 @@ fn main(
     in_scattering += fog_emissive_color(fog) * mean_extinction;
   }
 
-  var current = fog_sanitize_vec4(vec4f(in_scattering, mean_extinction));
-  if (reproject_amount > 0.001) {
-    // Motion-adaptive temporal decay + energy clamp (Frostbite/UE5 anti-comet-tail guard):
-    // when orbiting/panning rapidly, view-dependent solar Mie cones and point-light cores shift across
-    // coarse 160x90x64 Froxels; decaying blend weight and clamping stale bright peaks eliminates comet tails
-    // while keeping stationary volumetric god rays noise-free at full temporalBlend.
-    let motion_t = smoothstep(0.08, 1.4, motion_froxels);
-    let vel_decay = exp(-min(motion_froxels, 5.0) * 0.72);
-    let curr_luma = max(current.r, max(current.g, current.b));
-    let hist_luma = max(history.r, max(history.g, history.b));
-    let max_ratio = mix(3.2, 1.15, motion_t);
-    let min_ratio = mix(0.25, 0.72, motion_t);
-    var clamped_hist = history;
-    if (hist_luma > 1e-6) {
-      let upper = curr_luma * max_ratio + mix(0.012, 0.001, motion_t);
-      let lower = curr_luma * min_ratio;
-      let target_luma = clamp(hist_luma, lower, upper);
-      clamped_hist = vec4f(history.rgb * (target_luma / hist_luma), history.a);
+  ${
+    useAlphaResolve
+      ? `if (fog_alpha_head != 0xffffffffu) {
+    let fslot = atomicAdd(&fog_alpha_args[11], 1u);
+    if (fslot < fog_alpha_cfg.y) {
+      atomicMax(&fog_alpha_args[8], fslot / 64u + 1u);
+      let fbase = fog_alpha_cfg.z + fslot * ${FOG_ALPHA_FROXEL_RECORD_VEC4S}u;
+      fog_alpha_entries[fbase + 0u] = vec4u(id.x, id.y, id.z, fog_alpha_head);
+      fog_alpha_entries[fbase + 1u] = vec4u(
+        bitcast<u32>(in_scattering.x),
+        bitcast<u32>(in_scattering.y),
+        bitcast<u32>(in_scattering.z),
+        bitcast<u32>(mean_extinction)
+      );
+      fog_alpha_entries[fbase + 2u] = vec4u(
+        bitcast<u32>(history.x),
+        bitcast<u32>(history.y),
+        bitcast<u32>(history.z),
+        bitcast<u32>(history.w)
+      );
+      fog_alpha_entries[fbase + 3u] = vec4u(
+        bitcast<u32>(reproject_amount),
+        bitcast<u32>(motion_froxels),
+        0u,
+        0u
+      );
+    } else {
+      atomicAdd(&fog_alpha_args[13], 1u);
+      atomicAdd(&fog_alpha_args[12], 1u);
     }
-    let luma_gap = abs(hist_luma - curr_luma) / max(max(hist_luma, curr_luma), 1e-4);
-    let mismatch_decay = mix(1.0, 1.0 - luma_gap * 0.75, motion_t);
-    // Transient W6 lightning flashes last 150-350 ms; bypass stale non-flash history during the pulse.
-    let flash_mag = max(
-      fog.lightning_flash_and_sky.r,
-      max(fog.lightning_flash_and_sky.g, fog.lightning_flash_and_sky.b)
-    );
-    let flash_decay = select(1.0, exp(-flash_mag * 3.5), flash_mag > 1e-6);
-    let effective_blend = clamp(reproject_amount * vel_decay * mismatch_decay * flash_decay, 0.0, 0.95);
-    current = fog_sanitize_vec4(mix(current, clamped_hist, effective_blend));
+  }`
+      : ""
   }
+
+  let current = fog_apply_temporal_blend(
+    in_scattering,
+    mean_extinction,
+    history,
+    reproject_amount,
+    motion_froxels,
+    fog.lightning_flash_and_sky.rgb
+  );
 
   textureStore(output_scatter, id, current);
 }
@@ -1519,6 +1710,77 @@ fn env_top_minus_bottom(env: PhysicalEnvironmentParameters) -> f32 {
 }
 `;
 }
+
+/**
+ * Pass 1C (`FogView/ResolveAlphaFroxels`): Dispatched indirectly only for froxels whose
+ * local-light or sky-visibility Core8 queries encountered an Unknown alpha candidate.
+ * Consumes `GiCore8AlphaTrace` results (`compact.y == 0xffffffffu` iff proven visible through
+ * all alpha holes; `< 0xfffffffeu` blocked; `0xfffffffeu` unresolved -> stays conservative 0),
+ * adds exact linear radiance deltas, applies the identical temporal blend, and stores into `output_scatter`.
+ */
+export const VOLUMETRIC_FOG_RESOLVE_ALPHA_WGSL = /* wgsl */ `
+${FOG_CORE_TYPES_WGSL}
+${FOG_TEMPORAL_BLEND_WGSL}
+
+struct Core8AlphaState {
+  afterAndPhase: vec4u,
+  compact: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> fog: FogParameters;
+@group(0) @binding(1) var<storage, read> fog_alpha_entries: array<vec4u>;
+@group(0) @binding(2) var<storage, read> fog_alpha_state: array<Core8AlphaState>;
+@group(0) @binding(3) var<storage, read> fog_alpha_args: array<u32>;
+@group(0) @binding(4) var<uniform> fog_alpha_cfg: vec4u; // x=maxRays, y=maxFroxels, z=froxelVec4Base
+@group(0) @binding(5) var output_scatter: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let count = min(fog_alpha_cfg.y, fog_alpha_args[11]);
+  if (gid.x >= count) {
+    return;
+  }
+  let fbase = fog_alpha_cfg.z + gid.x * ${FOG_ALPHA_FROXEL_RECORD_VEC4S}u;
+  let w0 = fog_alpha_entries[fbase + 0u];
+  let w1 = fog_alpha_entries[fbase + 1u];
+  let w2 = fog_alpha_entries[fbase + 2u];
+  let w3 = fog_alpha_entries[fbase + 3u];
+  let coord = w0.xyz;
+  var ray_idx = w0.w;
+  var in_scattering = vec3f(bitcast<f32>(w1.x), bitcast<f32>(w1.y), bitcast<f32>(w1.z));
+  let mean_extinction = bitcast<f32>(w1.w);
+  let history = vec4f(bitcast<f32>(w2.x), bitcast<f32>(w2.y), bitcast<f32>(w2.z), bitcast<f32>(w2.w));
+  let reproject_amount = bitcast<f32>(w3.x);
+  let motion_froxels = bitcast<f32>(w3.y);
+
+  for (var iter = 0u; iter < 64u && ray_idx != 0xffffffffu; iter++) {
+    if (ray_idx >= fog_alpha_cfg.x) {
+      break;
+    }
+    let rbase = ray_idx * ${FOG_ALPHA_RAY_PAYLOAD_VEC4S}u;
+    let r0 = fog_alpha_entries[rbase];
+    let contrib = vec3f(bitcast<f32>(r0.x), bitcast<f32>(r0.y), bitcast<f32>(r0.z));
+    let next_ray = r0.w;
+    let compact_y = fog_alpha_state[ray_idx].compact.y;
+    // Only proven visibility (0xffffffffu) adds light; solid (< 0xfffffffeu) and unresolved (0xfffffffeu)
+    // remain strictly conservative 0.0 (never silently treated as visible).
+    if (compact_y == 0xffffffffu) {
+      in_scattering += contrib;
+    }
+    ray_idx = next_ray;
+  }
+
+  let current = fog_apply_temporal_blend(
+    in_scattering,
+    mean_extinction,
+    history,
+    reproject_amount,
+    motion_froxels,
+    fog.lightning_flash_and_sky.rgb
+  );
+  textureStore(output_scatter, coord, current);
+}
+`;
 
 /**
  * Pass 2 (`Fog/Integrate`): Godot-style 5-tap XY spatial denoise cross filter + exact startDistance sub-slice

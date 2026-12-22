@@ -10,14 +10,8 @@
 #include <limits>
 #include <vector>
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 struct Image {
@@ -135,28 +129,7 @@ static float scaleAlphaToCoverage(const Image& image, double desired, float cuto
 }
 
 int main(int argc, char** argv) {
-#ifdef _WIN32
-    (void)argc;
-    (void)argv;
-    int wargc = 0;
-    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-    if (!wargv) return 2;
-    auto freeArgs = [&]() { LocalFree(wargv); };
-    if (wargc != 9) {
-        freeArgs();
-        return 2;
-    }
-    const uint32_t width = std::wcstoul(wargv[1], nullptr, 10);
-    const uint32_t height = std::wcstoul(wargv[2], nullptr, 10);
-    const float cutoff = std::wcstof(wargv[3], nullptr);
-    const int wrapU = static_cast<int>(std::wcstol(wargv[4], nullptr, 10));
-    const int wrapV = static_cast<int>(std::wcstol(wargv[5], nullptr, 10));
-    const double desired = std::wcstod(wargv[6], nullptr);
-    const wchar_t* inputPath = wargv[7];
-    const wchar_t* outputPath = wargv[8];
-#else
-    auto freeArgs = []() {};
-    if (argc != 9) {
+    if (argc != 7) {
         return 2;
     }
     const uint32_t width = std::strtoul(argv[1], nullptr, 10);
@@ -164,54 +137,35 @@ int main(int argc, char** argv) {
     const float cutoff = std::strtof(argv[3], nullptr);
     const int wrapU = std::atoi(argv[4]), wrapV = std::atoi(argv[5]);
     const double desired = std::strtod(argv[6], nullptr);
-    const char* inputPath = argv[7];
-    const char* outputPath = argv[8];
-#endif
     if (!width || !height || width > 16384 || height > 16384 || !std::isfinite(cutoff) ||
         cutoff < 0 || cutoff > 1 || !std::isfinite(desired) || desired < -1 || desired > 1 ||
         wrapU < 0 || wrapU > 2 || wrapV < 0 || wrapV > 2) {
-        freeArgs();
         return 2;
     }
-    Image image{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
 #ifdef _WIN32
-    FILE* input = _wfopen(inputPath, L"rb");
-#else
-    FILE* input = std::fopen(inputPath, "rb");
-#endif
-    if (!input) {
-        freeArgs();
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1) {
+        std::perror("configuring Alpha coverage streams");
         return 3;
     }
-    const bool valid = std::fread(image.rgba.data(), 1, image.rgba.size(), input) == image.rgba.size() && std::fgetc(input) == EOF;
-    std::fclose(input);
-    if (!valid) {
-        freeArgs();
+#endif
+    Image image{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
+    if (std::fread(image.rgba.data(), 1, image.rgba.size(), stdin) != image.rgba.size() ||
+        std::fgetc(stdin) != EOF || std::ferror(stdin)) {
+        std::fputs("Alpha coverage input does not match its declared byte length\n", stderr);
         return 4;
     }
     const double before = coverage(image, cutoff, 1.f, wrapU, wrapV, 16);
     const float scale = desired < 0 ? 1.f : scaleAlphaToCoverage(image, desired, cutoff, wrapU, wrapV);
-    for (size_t index = 3; index < image.rgba.size(); index += 4) {
-        image.rgba[index] = uint8_t(std::floor(std::clamp(float(image.rgba[index]) * scale, 0.f, 255.f) + .5f));
-    }
-    const double after = coverage(image, cutoff, 1.f, wrapU, wrapV, 16);
     if (desired >= 0) {
-#ifdef _WIN32
-        FILE* output = _wfopen(outputPath, L"wb");
-#else
-        FILE* output = std::fopen(outputPath, "wb");
-#endif
-        if (!output) {
-            freeArgs();
-            return 5;
-        }
-        const bool written = std::fwrite(image.rgba.data(), 1, image.rgba.size(), output) == image.rgba.size();
-        if (std::fclose(output) != 0 || !written) {
-            freeArgs();
-            return 6;
+        for (size_t index = 3; index < image.rgba.size(); index += 4) {
+            image.rgba[index] = uint8_t(std::floor(std::clamp(float(image.rgba[index]) * scale, 0.f, 255.f) + .5f));
         }
     }
-    std::printf("{\"before\":%.17g,\"after\":%.17g,\"scale\":%.9g}\n", before, after, scale);
-    freeArgs();
+    const double after = desired < 0 ? before : coverage(image, cutoff, 1.f, wrapU, wrapV, 16);
+    if (std::fwrite(image.rgba.data(), 1, image.rgba.size(), stdout) != image.rgba.size() || std::fflush(stdout) != 0) {
+        std::perror("writing Alpha coverage output");
+        return 6;
+    }
+    std::fprintf(stderr, "{\"before\":%.17g,\"after\":%.17g,\"scale\":%.9g}\n", before, after, scale);
     return 0;
 }

@@ -34,12 +34,6 @@
       "flaky": true
     },
     {
-      "file": "engine/tests/contract/foliage-coverage.test.mjs",
-      "test": "complete VSM attribute union includes the object domain without truncating sources",
-      "category": "unclassified",
-      "reason": "Expected values to be strictly equal:"
-    },
-    {
       "file": "engine/tests/contract/geometry-compact-capacity.test.mjs",
       "test": "compact banks copy stable offsets, abort/retry unique epochs and retain old banks through fence",
       "category": "stale:geometry-product",

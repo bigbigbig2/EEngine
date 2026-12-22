@@ -164,6 +164,9 @@ fn gi_scatter_material(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean): string {
+  const reportUnresolved = (reason: string) => coverage
+    ? `gi_materials[index].emission.w = -f32(${reason});`
+    : `gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${reason}));`;
   const assignments = program.inputs.flatMap((input, index) => {
     if (input.domain === "dynamic") {
       const values = Array.from({ length: 4 }, (_, component) =>
@@ -208,28 +211,28 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     hit = gi_hits[index];
-    if hit.identity.x != 1u {
-      if index < arrayLength(&gi_materials) {
+    if hit.identity.x != 1u ${coverage ? `|| (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u` : ""} {
+      ${coverage ? "" : `if index < arrayLength(&gi_materials) {
         gi_materials[index].diffuse = vec4f(0.0);
-      }
+      }`}
       return;
     }
     if hit.attributes.geometric.w == 0.0 {
       if index < arrayLength(&gi_materials) {
-        gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u));
+        ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u`)}
       }
       return;
     }
     if hit.identity.z >= arrayLength(&gi_base) {
       if index < arrayLength(&gi_materials) {
-        gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u));
+        ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u`)}
       }
       return;
     }
     base = gi_base[hit.identity.z];
     if (base & 0x80000000u) != 0u {
       if index < arrayLength(&gi_materials) {
-        gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(max(base & 0x7fffffffu, 1u)));
+        ${reportUnresolved("max(base & 0x7fffffffu, 1u)")}
       }
       return;
     }

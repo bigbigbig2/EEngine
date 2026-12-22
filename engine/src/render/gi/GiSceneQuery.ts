@@ -282,7 +282,7 @@ function compileBankPipelines(
             }
           })
         : Promise.resolve(null),
-      canCompileFullGi
+      device.limits.maxStorageBuffersPerShaderStage >= 4 + bankCount
         ? run({
             label: `GI CWBVH-8 post-hit resolve attributes (${bankCount}b)`,
             layout: "auto",
@@ -1091,8 +1091,8 @@ export class GiSceneQuery extends GiGpuOwner {
         ? this.basePipelines.traceCachedSorted
         : this.basePipelines.traceCached
       : this.bankPipelines.traceUncached;
-    if (tracePipeline === null || this.bankPipelines.resolveAttributes === null) {
-      throw new Error("Full GI trace/resolve pipelines require maxStorageBuffersPerShaderStage >= 10 + bankCount");
+    if (tracePipeline === null) {
+      throw new Error("Full GI trace requires maxStorageBuffersPerShaderStage >= 10 + bankCount");
     }
     const traceEntries: GPUBindGroupEntry[] = [
       ...(useCache ? [] : bankEntries),
@@ -1142,24 +1142,55 @@ export class GiSceneQuery extends GiGpuOwner {
             : { label: "GI CWBVH-8 resolve" }
         )
       : pass!;
+    this.encodeHitAttributes(command, rays, hits, count, resolvePass, rayOffset, hitOffset, indirectDispatch, queryIndirectOffset);
+    resolvePass.end();
+  }
+
+  /** Resolves hits against this query's retained directory and geometry, without tracing again. */
+  encodeHitAttributes(
+    command: GPUCommandContext,
+    rays: GPUBuffer,
+    hits: GPUBuffer,
+    count: number,
+    pass: GPUComputePassEncoder,
+    rayOffset = 0,
+    hitOffset = 0,
+    indirectDispatch?: GPUBuffer,
+    indirectOffset = 0
+  ): void {
+    if (count === 0) {
+      return;
+    }
+    const raySize = count * GI_SCENE_RAY_BYTES;
+    const hitSize = count * GI_SCENE_HIT_BYTES;
+    const groups = Math.ceil(count / GI_CWBVH8_WORKGROUP);
+    if (!Number.isSafeInteger(count) || count < 0 ||
+        rayOffset + raySize > rays.size || hitOffset + hitSize > hits.size ||
+        groups > this.device.limits.maxComputeWorkgroupsPerDimension || this.leases.some(lease => !lease.valid)) {
+      throw new RangeError("Attribute resolution exceeds its retained geometry or buffer range");
+    }
+    const pipeline = this.bankPipelines.resolveAttributes;
+    if (pipeline === null) {
+      throw new Error("Post-hit attribute resolution requires maxStorageBuffersPerShaderStage >= 4 + bankCount");
+    }
+    this.observe(command);
     const attrGroup = this.device.createBindGroup({
-      layout: this.bankPipelines.resolveAttributes.getBindGroupLayout(0),
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
-        ...bankEntries,
+        ...this.leases[0]!.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
         { binding: 4, resource: { buffer: this.directories } },
         { binding: 5, resource: { buffer: this.source.records } },
         { binding: 6, resource: { buffer: rays, offset: rayOffset, size: raySize } },
         { binding: 7, resource: { buffer: hits, offset: hitOffset, size: hitSize } }
       ]
     });
-    resolvePass.setPipeline(this.bankPipelines.resolveAttributes);
-    resolvePass.setBindGroup(0, attrGroup);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, attrGroup);
     if (indirectDispatch !== undefined) {
-      resolvePass.dispatchWorkgroupsIndirect(indirectDispatch, queryIndirectOffset);
+      pass.dispatchWorkgroupsIndirect(indirectDispatch, indirectOffset);
     } else {
-      resolvePass.dispatchWorkgroups(groups);
+      pass.dispatchWorkgroups(groups);
     }
-    resolvePass.end();
   }
 
   /**

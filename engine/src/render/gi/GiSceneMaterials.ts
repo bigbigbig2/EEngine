@@ -52,6 +52,7 @@ export class GiSceneMaterials extends GiGpuOwner {
   private readonly settings: readonly [GPUBuffer, GPUBuffer];
   private readonly passes: readonly [readonly Pass[], readonly Pass[]];
   readonly virtual: boolean;
+  readonly coverageVirtual: boolean;
   readonly routeCounts: readonly [number, number];
   readonly unresolvedSlots: ReadonlyMap<number, GiUnresolvedMaterialSlot>;
   get hasCoverage(): boolean { return this.passes[1].length !== 0; }
@@ -71,7 +72,7 @@ export class GiSceneMaterials extends GiGpuOwner {
     constants: Float32Array<ArrayBuffer>,
     directory: Uint32Array<ArrayBuffer>,
     unresolvedSlots: ReadonlyMap<number, GiUnresolvedMaterialSlot>,
-    private readonly capacity: number,
+    readonly capacity: number,
     maximumBytes: number,
     accounting?: ResourceAccounting
   ) {
@@ -94,7 +95,7 @@ export class GiSceneMaterials extends GiGpuOwner {
         return settings;
       }) as [GPUBuffer, GPUBuffer];
       this.passes = [0, 1].map((phase) => {
-        const singleDirect = phase === 0 && routes[phase]!.length === 1 ? 1 : 0;
+        const singleDirect = routes[phase]!.length === 1 ? 1 : 0;
         return routes[phase]!.map((route, index) => {
           const pipeline = pipelines[phase]![index]!;
           const settings = this.allocate("route settings", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -107,7 +108,8 @@ export class GiSceneMaterials extends GiGpuOwner {
           return { pipeline, settings, bases, resources, virtual: route.bindings.program.virtualTextures === true };
         });
       }) as [Pass[], Pass[]];
-      this.virtual = routes[0].some((route) => route.bindings.program.virtualTextures === true);
+      this.coverageVirtual = routes[1].some((route) => route.bindings.program.virtualTextures === true);
+      this.virtual = routes[0].some((route) => route.bindings.program.virtualTextures === true) || this.coverageVirtual;
       device.queue.writeBuffer(this.constants, 0, constants);
       device.queue.writeBuffer(this.directory, 0, directory);
       // Register lease release only after all allocations succeed so failed create() calls
@@ -130,7 +132,8 @@ export class GiSceneMaterials extends GiGpuOwner {
     sources: readonly Source[],
     capacity: number,
     maximumBytes: number,
-    accounting?: ResourceAccounting
+    accounting?: ResourceAccounting,
+    coverageOnly = false
   ): Promise<GiSceneMaterials> {
     if (!Number.isSafeInteger(capacity) || capacity < 1) {
       throw new RangeError("GI material capacity must be a positive integer");
@@ -140,7 +143,8 @@ export class GiSceneMaterials extends GiGpuOwner {
     // route evaluation binds 6 storage buffers in group 0 + 1 optional VT feedback buffer in group 2 + any group 1 storage buffers.
     let requiredStorageBuffers = 6;
     for (const source of sources) {
-      for (const bindings of [source.material, source.coverage]) {
+      const bindingsList = coverageOnly ? [source.coverage] : [source.material, source.coverage];
+      for (const bindings of bindingsList) {
         if (bindings === null) continue;
         const group1Storage = bindings.layoutEntries.filter((e) => e.buffer !== undefined && e.buffer.type !== "uniform").length;
         const total = 6 + group1Storage + (bindings.program.virtualTextures ? 1 : 0);
@@ -181,7 +185,7 @@ export class GiSceneMaterials extends GiGpuOwner {
         });
         continue;
       }
-      for (const phase of [0, 1] as const) {
+      for (const phase of (coverageOnly ? ([1] as const) : ([0, 1] as const))) {
         const bindings = phase === 0 ? source.material : source.coverage;
         const constants = phase === 0 ? source.materialConstants : source.coverageConstants;
         if (bindings === null || constants === null) {
@@ -217,11 +221,12 @@ export class GiSceneMaterials extends GiGpuOwner {
       }
     }
 
-    // Copy any unresolved slot reason codes into single-route phase-0 `bases` so direct evaluation matches `gi_classify_material`.
-    if (routes[0].length === 1) {
-      const singleBases = routes[0][0]!.bases;
+    // The direct evaluator reads the same per-phase unresolved reasons as the classifier.
+    for (const phase of [0, 1] as const) {
+      if (routes[phase].length !== 1) continue;
+      const singleBases = routes[phase][0]!.bases;
       for (let slot = 0; slot < count; slot++) {
-        const dirWord = directory[slot * 2]!;
+        const dirWord = directory[slot * 2 + phase]!;
         if ((dirWord & GI_MATERIAL_UNRESOLVED_TAG) !== 0) {
           singleBases[slot] = dirWord;
         }
@@ -336,6 +341,12 @@ export class GiSceneMaterials extends GiGpuOwner {
     }
   >();
 
+  /** Clear route dispatch arguments before the first GPU-gated material wave. */
+  resetGatedDispatchArgs(command: GPUCommandContext): void {
+    this.observe(command);
+    command.clearBuffer(this.indirect);
+  }
+
   encode(command: GPUCommandContext, hits: GPUBuffer, output: GPUBuffer, coverage: boolean, feedback?: GPUBuffer,
     count = hits.size / GI_SCENE_HIT_BYTES, timestampWrites?: GPUComputePassTimestampWrites,
     indirectDispatch?: GPUBuffer, indirectOffset = 0, scopeId = 324, labelPrefix = "GI",
@@ -418,10 +429,9 @@ export class GiSceneMaterials extends GiGpuOwner {
         this.sharedPassGroupCache.set(key, cached);
       }
     }
-    // Single-route direct fast path (1 dispatch instead of 5+N dispatches!):
-    // When all opaque scene materials share 1 unified Uber route (phase 0), bypass clearCounters/classify/finalize/scatter/clearIndirect!
-    if (phase === 0 && this.passes[0].length === 1) {
-      const route = this.passes[0][0]!;
+    // A single material route can consume its original masked or shading hits in place.
+    if (this.passes[phase].length === 1) {
+      const route = this.passes[phase][0]!;
       const directPass =
         sharedPass !== undefined
           ? sharedPass

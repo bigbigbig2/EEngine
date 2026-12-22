@@ -482,7 +482,7 @@ export class GpuNativeMaterialScene {
     });
   }
 
-  buildGiMaterialSources(lease: NativeSceneResourceLease): {
+  buildGiMaterialSources(lease: NativeSceneResourceLease, coverageOnly = false): {
     readonly slot: number;
     readonly bindingSet: number;
     readonly material: NativeMaterialBindings | null;
@@ -499,6 +499,90 @@ export class GpuNativeMaterialScene {
     const sets = this.bindingSets();
     const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
     const maxSamplers = Number(this.graphics.device.limits.maxSamplersPerShaderStage);
+    if (coverageOnly) {
+      return this.materialSources.map((source, index) => {
+        const profile = this.materialProfiles[index]!;
+        const snapshot = lease.sources[index];
+        if (!profile.masked || profile.transparent) {
+          return {
+            slot: source.materialSlot,
+            bindingSet: snapshot?.bindingSet ?? 0,
+            material: null,
+            materialConstants: null,
+            coverage: null,
+            coverageConstants: null,
+            emissionBound: 0,
+          };
+        }
+        const bindingSet = sets.find((candidate) => candidate.id === source.textureBindingSetId);
+        if (bindingSet === undefined || snapshot === undefined) {
+          return {
+            slot: source.materialSlot,
+            bindingSet: snapshot?.bindingSet ?? 0,
+            material: null,
+            materialConstants: null,
+            coverage: null,
+            coverageConstants: null,
+            emissionBound: 0,
+            unresolvedReason: GI_MATERIAL_UNRESOLVED_REASON.missingBindingSet,
+          };
+        }
+        const resolved = giResolveHitMaterialBindings({
+          graph: source.graph,
+          bindingSet,
+          textureRoutingRefs: source.textureRefs,
+          textureMipRanges: this.mipRanges,
+          texturePublications: this.texturePublications,
+          packedProducts: this.products ?? undefined,
+          obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
+          group: 1,
+        }, true);
+        if (!resolved.ok || resolved.coverage === null) {
+          return {
+            slot: source.materialSlot,
+            bindingSet: snapshot.bindingSet,
+            material: null,
+            materialConstants: null,
+            coverage: null,
+            coverageConstants: null,
+            emissionBound: 0,
+            unresolvedReason: resolved.ok
+              ? GI_MATERIAL_UNRESOLVED_REASON.missingCoverage
+              : GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput,
+            ...(resolved.ok ? {} : { unsupportedInputs: resolved.unsupportedInputs }),
+          };
+        }
+        const program = resolved.coverage.program;
+        const parameters = snapshot.coverage?.parameters;
+        const origin = snapshot.coverage?.program;
+        const inputs = snapshot.coverage?.inputs;
+        const edits = Object.fromEntries(Object.keys(program.parameterSlots).flatMap((name) =>
+          parameters?.[name] === undefined ? [] : [[name, parameters[name]]]));
+        const coverageConstants = new Float32Array(program.constants.length + 2 + Math.max(1, program.inputCount) * 4);
+        coverageConstants.set(nativeMaterialParameters(program, edits));
+        coverageConstants[program.constants.length] = snapshot.raster?.alphaCutoff ?? 0.5;
+        if (origin !== undefined && inputs !== undefined) {
+          for (const [slot, input] of program.inputs.entries()) {
+            const original = origin.inputs.findIndex((entry) => entry.name === input.name && entry.domain === input.domain);
+            if (input.domain === "dynamic" && original < 0) {
+              throw new Error(`GI input '${input.name}' is absent from its Native publication`);
+            }
+            if (original >= 0) {
+              coverageConstants.set(inputs.subarray(original * 4, original * 4 + 4), program.constants.length + 2 + slot * 4);
+            }
+          }
+        }
+        return {
+          slot: source.materialSlot,
+          bindingSet: snapshot.bindingSet,
+          material: null,
+          materialConstants: null,
+          coverage: resolved.coverage,
+          coverageConstants,
+          emissionBound: 0,
+        };
+      });
+    }
     const giUberCandidates = this.materialSources.map((source, index) => {
       const mp = this.materialProfiles[index]!;
       const set = sets.find((candidate) => candidate.id === source.textureBindingSetId);
@@ -713,6 +797,10 @@ export class GpuNativeMaterialScene {
 
   get hasRefractiveTransmission(): boolean {
     return (this.prepared ?? this.candidate ?? this.active)?.publication.hasRefractiveTransmission ?? false;
+  }
+
+  get hasMask(): boolean {
+    return (this.prepared ?? this.candidate ?? this.active)?.hasMask ?? false;
   }
 
   get hasOpaqueLit(): boolean {
