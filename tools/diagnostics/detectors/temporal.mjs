@@ -478,6 +478,7 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
       for (let x = 1; x < width - 1; x++) {
         const i = y * width + x;
         if (band && band[i]) continue;
+        if (cur.velocityValid && cur.velocityValid[i] !== 1) continue;
         if (cur.dist && !(cur.dist[i] > 0 && cur.dist[i] < 1e4)) continue;
         const vx = vel ? vel[i * 2] * o.velocitySign : 0;
         const vy = vel ? vel[i * 2 + 1] * o.velocitySign : 0;

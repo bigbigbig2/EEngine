@@ -391,7 +391,7 @@ def main():
         pdir = os.path.join(s0_out, pid)
         os.makedirs(pdir, exist_ok=True)
         names = [name + ".f32" for name in S0_PASSES] + (["seed1_combined.f32"] if idx == 0 else [])
-        identity = {"tier": "integrated-fast", "input": batch_key, "pose": pid, "seeds": [0, 1] if idx == 0 else [0]}
+        identity = {"tier": "integrated-fast", "input": batch_key, "capture": pose["identity"], "pose": pid, "seeds": [0, 1] if idx == 0 else [0]}
         if args.skip_existing and reusable(pdir, identity, names):
             print(f"[cycles-batch] skip existing S0 {pid}", flush=True)
             continue
@@ -436,7 +436,7 @@ def main():
             fi = int(entry["frame"])
             f_out = os.path.join(tdir, f"f{fi:03d}")
             os.makedirs(f_out, exist_ok=True)
-            identity = {"tier": "integrated-fast", "input": batch_key, "trajectory": tid, "frame": fi, "seed": 0}
+            identity = {"tier": "integrated-fast", "input": batch_key, "capture": entry["identity"], "trajectory": tid, "frame": fi, "seed": 0}
             if args.skip_existing and reusable(f_out, identity, ["combined.f32"]):
                 continue
             if entry.get("dynDeltaFile"):

@@ -348,18 +348,21 @@ async function main() {
       internalW = ch.depth_linear.width;
       internalH = ch.depth_linear.height;
       const hdr = pick(liveHdr, [0, 1, 2]);
-      const dist = resamplePlane(pick(ch.depth_linear, [0]), internalW, internalH, outW, outH, 1);
+      const dist = resamplePlane(pick(ch.depth_linear, [0]), internalW, internalH, outW, outH, 1, { mode: "nearest" });
       const velocity = ch.velocity?.available
         ? resamplePlane(pick(ch.velocity, [0, 1]), ch.velocity.width, ch.velocity.height, outW, outH, 2, {
-            scaleValues: [outW / ch.velocity.width, outH / ch.velocity.height]
+            mode: "nearest", scaleValues: [outW / ch.velocity.width, outH / ch.velocity.height]
           })
+        : null;
+      const velocityValid = ch.velocity?.available
+        ? resamplePlane(pick(ch.velocity, [2]), ch.velocity.width, ch.velocity.height, outW, outH, 1, { mode: "nearest" })
         : null;
       const instanceId = ch.instance_id?.available
         ? resampleUint32Nearest(ch.instance_id.words, ch.instance_id.width, ch.instance_id.height, outW, outH)
         : null;
       const tag = String(f).padStart(3, "0");
       writeFileSync(join(framesDir, `f${tag}_engine.png`), encodePng(outW, outH, display.apply(hdr, outW, outH)));
-      liveSeq.push({ frame: f, hdr, dist, velocity, instanceId });
+      liveSeq.push({ frame: f, hdr, dist, velocity, velocityValid, instanceId });
     }
     if (usePostTranslucency || args.domain === "taa-output") {
       await session.ecp("visual", "clear_capture_taps", {});
@@ -410,7 +413,7 @@ async function main() {
         const buf = readT2Frame(args.reuseT2, meta.files[f], outW * outH * 12);
         const refHdr = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4).slice();
         writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
-        refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, instanceId: liveSeq[f].instanceId });
+        refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, velocityValid: liveSeq[f].velocityValid, instanceId: liveSeq[f].instanceId });
 
         const prevFrame = f > 0 ? liveSeq[f - 1] : null;
         const disocc = disocclusionBand(outW, outH, liveSeq[f].dist, liveSeq[f].velocity, {
@@ -426,7 +429,7 @@ async function main() {
         const steadyMoveMask = vel ? new Uint8Array(outW * outH) : null;
         if (steadyMoveMask && vel) {
           for (let i = 0; i < outW * outH; i++) {
-            if (!band[i] && Math.hypot(vel[i * 2], vel[i * 2 + 1]) >= 0.05) {
+            if (liveSeq[f].velocityValid?.[i] === 1 && !band[i] && Math.hypot(vel[i * 2], vel[i * 2 + 1]) >= 0.05) {
               steadyMoveMask[i] = 1;
               steadyMoveCount++;
             }
@@ -497,7 +500,7 @@ async function main() {
         writeFileSync(join(args.saveT2, frameFile(f)), bytes);
       }
       writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
-      refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, instanceId: liveSeq[f].instanceId });
+      refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, velocityValid: liveSeq[f].velocityValid, instanceId: liveSeq[f].instanceId });
 
       // V2: True physical reprojection depth + ID disocclusion mask; moving foreground stays in steady-motion zone!
       const prevFrame = f > 0 ? liveSeq[f - 1] : null;
@@ -515,7 +518,7 @@ async function main() {
       const steadyMoveMask = vel ? new Uint8Array(outW * outH) : null;
       if (steadyMoveMask && vel) {
         for (let i = 0; i < outW * outH; i++) {
-          if (!band[i] && Math.hypot(vel[i * 2], vel[i * 2 + 1]) >= 0.05) {
+          if (liveSeq[f].velocityValid?.[i] === 1 && !band[i] && Math.hypot(vel[i * 2], vel[i * 2 + 1]) >= 0.05) {
             steadyMoveMask[i] = 1;
             steadyMoveCount++;
           }
@@ -667,6 +670,9 @@ async function main() {
       referenceSource: args.reuseT2 ? "verified-replay" : "fresh",
       caseId: args.caseId,
       keyframes,
+      referenceDomain: "T2",
+      motionSupport: "live-paired-not-independent",
+      cyclesTier: args.cyclesEvery ? (args.cyclesJudge && args.cyclesSamples >= 1024 ? "judge-request" : "iterative") : null,
       dynamics: dynamicsPatch,
       fps: args.fps,
       frames: args.frames,

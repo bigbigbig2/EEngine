@@ -488,8 +488,8 @@ async function captureFrameBundle(session, dir, { fullAovs = false, includeNorma
     chDims.depth = { width: ch.depth_linear.width, height: ch.depth_linear.height };
   }
   if (ch.velocity?.available) {
-    writeFloatPlane(join(dir, "velocity.f32"), pick(ch.velocity, [0, 1]));
-    chDims.velocity = { width: ch.velocity.width, height: ch.velocity.height };
+    writeFloatPlane(join(dir, "velocity.f32"), pick(ch.velocity, [0, 1, 2, 3]));
+    chDims.velocity = { width: ch.velocity.width, height: ch.velocity.height, components: 4, convention: "cur-minus-prev-px-unjittered" };
   }
   if (ch.instance_id?.available && ch.instance_id.words) {
     writeU32Plane(join(dir, "instance_id.u32"), ch.instance_id.words);
@@ -878,7 +878,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
       s0: s0Manifest,
       trajectories: dynManifest
     };
-    writeFileSync(join(scaleDir, "capture_manifest.json"), JSON.stringify(scaleSummary, null, 2));
+
 
     // Write master Cycles job list on primary pass
     if (exportCyclesBundle && baseSkyBaked) {
@@ -918,6 +918,7 @@ async function main() {
       const manifest = await captureScale(plan, sc, args.out, i === 0);
       if (primary) compareScaleInputs(primary, manifest);
       else primary = manifest;
+      writeFileSync(join(args.out, scaleRequest(sc).tag, "capture_manifest.json"), JSON.stringify(manifest, null, 2));
     }
   } finally {
     lock.release();

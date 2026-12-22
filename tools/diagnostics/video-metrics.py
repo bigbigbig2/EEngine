@@ -279,6 +279,9 @@ def score_directory(root, compare_1x_dir=None):
     eng_list, ref_list, cyc_list, cyc_a_list, cyc_b_list, frame_rows = [], [], [], [], [], []
     err_list, heat_list, band_list, disocc_masks = [], [], [], []
     has_cycles = False
+    anchors = {anchor["frame"]: anchor for anchor in summary.get("cyclesAnchors", []) if not anchor.get("error")}
+    if len(anchors) != sum(not anchor.get("error") for anchor in summary.get("cyclesAnchors", [])):
+        raise ValueError("duplicate Cycles frame identity")
     for f in range(n_frames):
         tag = f"{f:03d}"
         eng = load_rgb(os.path.join(frames_dir, f"f{tag}_engine.png"))
@@ -295,7 +298,7 @@ def score_directory(root, compare_1x_dir=None):
         write_jpg(os.path.join(frames_dir, f"f{tag}_engine.jpg"), eng)
         write_jpg(os.path.join(frames_dir, f"f{tag}_ref.jpg"), ref)
         write_jpg(os.path.join(frames_dir, f"f{tag}_flip.jpg"), heat)
-        cyc = load_rgb(os.path.join(frames_dir, f"f{tag}_cycles.png"))
+        cyc = load_rgb(os.path.join(frames_dir, f"f{tag}_cycles.png")) if f in anchors else None
         cyc_flip = None
         t2_cyc_flip = None
         if cyc is not None:
@@ -477,7 +480,7 @@ def score_directory(root, compare_1x_dir=None):
 
     t2_vs_cycles = None
     live_vs_cycles = None
-    if len(cyc_list) == n_frames and n_frames > 0:
+    if len(cyc_list) == n_frames and n_frames > 0 and set(anchors) == set(range(n_frames)):
         cyc_fhwc = np.stack(cyc_list, axis=0)
         t2_c_flips = [r["t2VsCyclesFlipMean"] for r in frame_rows if "t2VsCyclesFlipMean" in r]
         live_c_flips = [r["cyclesFlipMean"] for r in frame_rows if "cyclesFlipMean" in r]
@@ -546,6 +549,12 @@ def score_directory(root, compare_1x_dir=None):
     out = {
         "id": os.path.basename(root),
         "caseId": summary.get("caseId"),
+        "keys": summary.get("keys"),
+        "referenceDomain": "T2",
+        "motionSupport": summary.get("motionSupport"),
+        "lockedExposure": (summary.get("display") or {}).get("lockedExposure"),
+        "cyclesTier": summary.get("cyclesTier"),
+        "cyclesFrames": sum(row.get("cyclesFlipMean") is not None for row in frame_rows),
         "fps": fps,
         "renderScale": summary.get("renderScale", 1.0),
         "domain": summary.get("domain"),

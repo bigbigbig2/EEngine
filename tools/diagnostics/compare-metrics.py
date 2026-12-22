@@ -318,7 +318,7 @@ const e=m.engine||{},s=m.displaySelfCheck,gateOk=typeof e.jod==="number"&&e.jod>
 const conv=p.convergence;
 const row=(n,x)=>x?`<tr><td>${n}</td><td class="${cls(x.flipMean,th.flipMeanMax,th.flipMeanMax*2.5)}">${x.flipMean}</td><td class="${cls(x.flipMedian,medCap,medCap*2.5)}">${x.flipMedian??""}</td><td>${x.flipP95}</td><td class="${cls(x.pixelsBelow0_1,th.flipBelow01Min,Math.max(0,th.flipBelow01Min-.15),false)}">${(x.pixelsBelow0_1*100).toFixed(1)}%</td><td class="${cls(x.jod,th.jodMin,th.jodMin-1.5,false)}">${x.jod}</td><td>${x.meanLumRatioToCycles??""}</td></tr>`:"";
 $("#metrics").innerHTML=`<table><tr><th>对 Cycles（门禁：JOD≥${th.jodMin} · FLIP均值/中位≤${th.flipMeanMax}/${medCap} · &lt;0.1≥${(th.flipBelow01Min*100).toFixed(0)}%）</th><th>FLIP 均值↓</th><th>FLIP 中位↓</th><th>FLIP P95↓</th><th>FLIP&lt;0.1 像素↑</th><th>JOD↑ (10=无差别)</th><th>平均亮度比</th></tr>${row("引擎",m.engine&&{...m.engine,meanLumRatioToCycles:p.lum?.engine})}${row("EEVEE",m.eevee&&{...m.eevee,meanLumRatioToCycles:p.lum?.eevee})}</table>
-<div>门禁判定：<span class="${gateOk?"ok":"bad"}">${gateOk?"通过（达标 ≥95% 光追对标线）":"未通过"}</span>${conv?` · 收敛漂移 drift <span class="${conv.converged?"ok":"mid"}">${conv.drift}</span> (${conv.settleFrames}f)` : ""} · 显示变换自检：${s?`<span class="${s.pass?"ok":"bad"}">${s.pass?"通过":"未通过"}</span> FLIP ${s.flip} · 平均差 ${s.meanAbsDiff255}/255 · P99 ${s.p99AbsDiff255}/255`:"无截图"}<br><small>${p.display?`曝光 ${p.display.exposure} · tonemap ${p.display.toneMapping} · RCAS ${p.display.rcasStrength} · 未实现：${(p.display.unsupported||[]).join("、")||"无"}`:""}</small><br><small>${(p.warnings||[]).join("<br>")}</small></div>`}
+<div>原始分数诊断（非产品裁决）：<span class="${gateOk?"ok":"bad"}">${gateOk?"达到诊断阈值":"未通过"}</span>${conv?` · 收敛漂移 drift <span class="${conv.converged?"ok":"mid"}">${conv.drift}</span> (${conv.settleFrames}f)` : ""} · 显示变换自检：${s?`<span class="${s.pass?"ok":"bad"}">${s.pass?"通过":"未通过"}</span> FLIP ${s.flip} · 平均差 ${s.meanAbsDiff255}/255 · P99 ${s.p99AbsDiff255}/255`:"无截图"}<br><small>${p.display?`曝光 ${p.display.exposure} · tonemap ${p.display.toneMapping} · RCAS ${p.display.rcasStrength} · 未实现：${(p.display.unsupported||[]).join("、")||"无"}`:""}</small><br><small>${(p.warnings||[]).join("<br>")}</small></div>`}
 const KEY="parity-scorecard:"+DATA.id;function load(){try{return JSON.parse(localStorage.getItem(KEY))||DATA.scorecard||{}}catch{return DATA.scorecard||{}}}
 function card(){const sc=load(),cur=sc[pose]||{};let h=`<h3>现象打分卡 · ${pose}</h3><table><tr><th>现象</th><th>看什么</th><th>判定</th><th>备注</th></tr>`;
 for(const[k,n,d]of PH){const v=cur[k]||{};h+=`<tr><td>${n}</td><td><small>${d}</small></td><td><select data-k="${k}">${["","到位","接近","差距大","不适用"].map(o=>`<option ${o===(v.s||"")?"selected":""}>${o}</option>`).join("")}</select></td><td><textarea data-n="${k}" rows="1" cols="60">${v.n||""}</textarea></td></tr>`}
@@ -360,7 +360,7 @@ def collect_poses(summary, root, metrics_fn, labels):
             "label": labels.get(pid, pid),
             "metrics": m,
             "cycles": entry.get("cycles"),
-            "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": entry.get("eevee", {}).get("meanLumRatioToCycles")},
+            "lum": {"engine": entry.get("engine", {}).get("meanLumRatioToCycles"), "eevee": (entry.get("eevee") or {}).get("meanLumRatioToCycles")},
             "display": entry.get("display"),
             "convergence": entry.get("convergence"),
             "warnings": entry.get("warnings", []),
@@ -401,6 +401,7 @@ def main():
         "thresholds": thresholds,
         "viewingGeometry": VIEW[1],
         "requested": summary.get("requested"),
+        "reference": summary.get("reference"),
         "poses": poses,
         "invalid": invalid,
         "scorecard": scorecard,

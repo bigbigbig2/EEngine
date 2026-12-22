@@ -195,67 +195,65 @@ def laplacian_energy(rgb):
     return float(np.sqrt(max(0.0, float(np.mean(lap ** 2)))))
 
 
-def warp_prev_by_velocity(prev_img, vel_xy):
-    """Warp prev_img into current frame using EEngine velocity (screen UV delta or px — auto-detect scale)."""
-    h, w = vel_xy.shape[:2]
-    vx = vel_xy[..., 0]
-    vy = vel_xy[..., 1]
-    # EEngine velocity buffer stores UV delta (cur - prev) in [-1, 1] range
-    max_abs = float(np.nanpercentile(np.abs(vx), 99.5) + np.nanpercentile(np.abs(vy), 99.5))
-    if max_abs < 2.0:
-        dx = vx * w
-        dy = vy * h
-    else:
-        dx = vx
-        dy = vy
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    # Check sign: try both -vel and +vel and keep whichever gives smaller L1 error (guards sign convention!)
-    m1 = cv2.remap(prev_img, (xx - dx).astype(np.float32), (yy - dy).astype(np.float32), cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    m2 = cv2.remap(prev_img, (xx + dx).astype(np.float32), (yy + dy).astype(np.float32), cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    return m1, m2, dx, dy
+def nearest_grid(data, height, width):
+    rows = np.minimum(((np.arange(height) + 0.5) * data.shape[0] / height).astype(int), data.shape[0] - 1)
+    cols = np.minimum(((np.arange(width) + 0.5) * data.shape[1] / width).astype(int), data.shape[1] - 1)
+    return data[rows[:, None], cols]
 
 
-def compute_disocclusion_and_shimmer(prev_u8, cur_u8, prev_depth, cur_depth, prev_id, cur_id, vel_xy):
-    """Physical disocclusion mask (depth + instance_id mismatch after warp) + motion-compensated shimmer."""
+def velocity_grid(data, height, width):
+    if data.ndim != 3 or data.shape[2] != 4:
+        raise ValueError("velocity requires xy, valid, path")
+    result = nearest_grid(data, height, width).copy()
+    result[..., 0] *= width / data.shape[1]
+    result[..., 1] *= height / data.shape[0]
+    return result
+
+
+def projected_history(velocity):
+    height, width = velocity.shape[:2]
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    return xx - velocity[..., 0], yy - velocity[..., 1]
+
+
+def compute_disocclusion_and_shimmer(prev_u8, cur_u8, prev_depth, cur_depth, prev_id, cur_id, velocity):
     h, w = cur_u8.shape[:2]
-    m1, m2, dx, dy = warp_prev_by_velocity(prev_u8, vel_xy)
-    d1 = float(np.mean(np.abs(cur_u8.astype(np.float32) - m1.astype(np.float32))))
-    d2 = float(np.mean(np.abs(cur_u8.astype(np.float32) - m2.astype(np.float32))))
-    sign = -1.0 if d1 <= d2 else 1.0
-    warped = m1 if d1 <= d2 else m2
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    map_x = (xx + sign * dx).astype(np.float32)
-    map_y = (yy + sign * dy).astype(np.float32)
+    if any(plane is None or plane.shape[:2] != (h, w) for plane in (prev_u8, prev_depth, cur_depth, prev_id, cur_id, velocity)):
+        raise ValueError("missing or misaligned motion input")
+    dx, dy = velocity[..., 0], velocity[..., 1]
+    map_x, map_y = projected_history(velocity)
+    valid = (velocity[..., 2] == 1) & np.isfinite(map_x) & np.isfinite(map_y) & np.isfinite(cur_depth) & (cur_depth > 0)
     oob = (map_x < 1) | (map_x > w - 2) | (map_y < 1) | (map_y > h - 2)
-    disocc = oob.copy()
-    if prev_depth is not None and cur_depth is not None:
-        wd = cv2.remap(prev_depth, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE)
-        rel_d = np.abs(cur_depth - wd) / np.maximum(np.minimum(cur_depth, wd), 0.1)
-        disocc |= (cur_depth > 0) & (rel_d > 0.08)
-    if prev_id is not None and cur_id is not None:
-        wid = cv2.remap(prev_id.astype(np.float32), map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE).astype(np.uint32)
-        disocc |= (cur_id != wid) & (cur_depth > 0)
-    # Dilate 1 px to include disocclusion seam
-    disocc_u8 = cv2.dilate(disocc.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    steady = (~disocc_u8) & (~oob)
+    valid &= ~oob
+    map_x, map_y = np.where(valid, map_x, 0), np.where(valid, map_y, 0)
+    xp, yp = np.rint(map_x).astype(int), np.rint(map_y).astype(int)
+    wd = prev_depth[yp, xp]
+    rel_d = np.abs(cur_depth - wd) / np.maximum(np.minimum(cur_depth, wd), 0.1)
+    disocc = valid & ((wd <= 0) | ~np.isfinite(wd) | (rel_d > 0.08) | (cur_id != prev_id[yp, xp]))
+    disocc_u8 = valid & (cv2.dilate(disocc.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    steady = valid & ~disocc_u8
+    warped = cv2.remap(prev_u8, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     # Motion-compensated temporal shimmer on steady pixels (luminance diff)
     cur_y = (0.2126 * cur_u8[..., 0] + 0.7152 * cur_u8[..., 1] + 0.0722 * cur_u8[..., 2]) / 255.0
     wrp_y = (0.2126 * warped[..., 0] + 0.7152 * warped[..., 1] + 0.0722 * warped[..., 2]) / 255.0
     diff_y = np.abs(cur_y - wrp_y)
     # High-pass to focus on shimmer/boil rather than slow lighting drift
     hp = np.abs(diff_y - cv2.GaussianBlur(diff_y.astype(np.float32), (5, 5), 1.0))
-    shimmer_p99 = float(np.percentile(hp[steady], 99)) if steady.any() else 0.0
-    shimmer_rms = float(np.sqrt(np.mean((diff_y[steady]) ** 2))) if steady.any() else 0.0
-    speed_px = np.hypot(dx, dy)
+    shimmer_p99 = round(float(np.percentile(hp[steady], 99)), 5) if steady.any() else None
+    shimmer_rms = round(float(np.sqrt(np.mean((diff_y[steady]) ** 2))), 5) if steady.any() else None
+    speed_px = np.hypot(dx[valid], dy[valid])
     return {
         "disoccMask": disocc_u8,
         "steadyMask": steady,
         "disoccFraction": round(float(disocc_u8.mean()), 4),
-        "shimmerRms": round(shimmer_rms, 5),
-        "shimmerP99": round(shimmer_p99, 5),
+        "shimmerRms": shimmer_rms,
+        "validPixels": int(valid.sum()),
+        "steadyPixels": int(steady.sum()),
+        "invalidPixels": int((~valid).sum()),
+        "shimmerP99": shimmer_p99,
         "shimmerMap": hp,
-        "speedP95Px": round(float(np.percentile(speed_px, 95)), 2),
-        "speedMeanPx": round(float(np.mean(speed_px)), 2),
+        "speedP95Px": round(float(np.percentile(speed_px, 95)), 2) if speed_px.size else None,
+        "speedMeanPx": round(float(np.mean(speed_px)), 2) if speed_px.size else None,
     }
 
 
@@ -269,12 +267,40 @@ def load_channel_resized(dir_path, filename, fmeta, ch_key, target_h, target_w, 
     arr = load_u32(fp, h, w) if is_u32 else load_f32(fp, h, w, comps)
     if arr is None:
         return None
+    if ch_key == "velocity":
+        if ch_info.get("convention") != "cur-minus-prev-px-unjittered" or ch_info.get("components") != 4:
+            raise ValueError("missing velocity convention or valid bit")
+        return velocity_grid(arr, target_h, target_w)
     if h == target_h and w == target_w:
         return arr
-    interp = cv2.INTER_NEAREST if is_u32 else cv2.INTER_LINEAR
-    if is_u32:
-        return cv2.resize(arr.astype(np.float32), (target_w, target_h), interpolation=interp).astype(np.uint32)
-    return cv2.resize(arr, (target_w, target_h), interpolation=interp)
+    if is_u32 or ch_key == "depth":
+        return nearest_grid(arr, target_h, target_w)
+    return cv2.resize(arr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+
+def motion_planes(directory, meta, height, width):
+    depth = load_channel_resized(directory, "depth.f32", meta, "depth", height, width, 1)
+    velocity = load_channel_resized(directory, "velocity.f32", meta, "velocity", height, width, 4)
+    identity = load_channel_resized(directory, "instance_id.u32", meta, "instance_id", height, width, 1, is_u32=True)
+    if depth is None or velocity is None or identity is None:
+        raise ValueError(f"missing motion channels: {directory}")
+    return depth, velocity, identity
+
+
+def check_pair(trajectory, native, reference, frame):
+    entries = [trajectory["entries"][frame]]
+    if native is not None:
+        entries.append(native["entries"][frame])
+    identity = reference.get("identity", {})
+    if identity.get("tier") != "integrated-fast" or identity.get("trajectory") != trajectory["id"] or identity.get("frame") != frame:
+        raise ValueError("reference tier, trajectory or frame mismatch")
+    for entry in entries:
+        capture = entry.get("identity", {})
+        if entry.get("frame") != frame or capture.get("sample") != frame or capture.get("event") != trajectory["id"]:
+            raise ValueError("wrong capture frame")
+        for field in ("cameraHash", "configHash", "worldHash"):
+            if not capture.get(field) or identity.get("capture", {}).get(field) != capture[field]:
+                raise ValueError(f"{field} mismatch at frame {frame}")
 
 
 def geometry_roundtrip(eng_depth, eng_normal, cyc_pos, cyc_nrm, cam_dict):
@@ -427,7 +453,10 @@ def main():
     global VIEW
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True, help="Scene audit directory (contains scale_067, scale_100, cycles_out)")
+    ap.add_argument("--reference-exposure", type=float, default=1.0)
     args = ap.parse_args()
+    if not math.isfinite(args.reference_exposure) or args.reference_exposure <= 0:
+        raise ValueError("reference exposure must be finite and positive")
     root = os.path.abspath(args.root)
     VIEW = vg.require()
     lut32 = load_agx_lut(root)
@@ -443,6 +472,9 @@ def main():
 
     report = {
         "scene": m067["scene"],
+        "referenceTier": "integrated-fast",
+        "referenceExposure": args.reference_exposure,
+        "judgeEligible": False,
         "viewport": [W, H],
         "viewingGeometry": VIEW[0],
         "cyclesTiming": json.load(open(os.path.join(cyc_root, "cycles_timing.json"), "r", encoding="utf-8")) if os.path.exists(os.path.join(cyc_root, "cycles_timing.json")) else None,
@@ -599,11 +631,14 @@ def main():
         os.makedirs(vid_tmp_tri, exist_ok=True)
         os.makedirs(vid_tmp_flp, exist_ok=True)
 
-        seq_cyc, seq_067, seq_067_lin, seq_100 = [], [], [], []
+        seq_cyc, seq_067, seq_067_lin, seq_100, seq_100_lin = [], [], [], [], []
+        native = next((entry for entry in m100["trajectories"] if entry["id"] == tid), None) if m100 else None
+        if m100 and (not native or native["frames"] != n_frames):
+            raise ValueError("native trajectory missing or incomplete")
         per_frame = []
         exposures_067 = []
         prev_067, prev_100, prev_cyc = None, None, None
-        prev_d067, prev_id067 = None, None
+        prev_d067, prev_id067, prev_d100, prev_id100 = None, None, None, None
 
         worst_frame_idx = 0
         worst_frame_score = -1.0
@@ -621,13 +656,20 @@ def main():
             exp067 = float(fmeta["exposure"]["exposure"]) * float(fmeta["exposure"].get("displayExposure", 1.0))
             exposures_067.append(exp067)
 
+            with open(os.path.join(fcyc_dir, "reference.json"), encoding="utf-8") as source:
+                reference = json.load(source)
+            check_pair(traj, native, reference, fi)
+            if reference["identity"]["input"] != report["cyclesTiming"]["inputHash"]:
+                raise ValueError("reference and batch mismatch")
             cyc_hdr = load_f32(os.path.join(fcyc_dir, "combined.f32"), H, W, 3)
             hdr067 = load_f32(os.path.join(f067_dir, "hdr.f32"), H, W, 3)
             scr067 = load_rgb(os.path.join(f067_dir, "screen.png"))
-            cyc_agx = apply_engine_agx(cyc_hdr, exp067, lut32)
-            lin067 = apply_engine_agx(hdr067, exp067, lut32)
+            cyc_agx = apply_engine_agx(cyc_hdr, args.reference_exposure, lut32)
+            lin067 = apply_engine_agx(hdr067, args.reference_exposure, lut32)
             scr100 = load_rgb(os.path.join(f100_dir, "screen.png")) if (f100_dir and os.path.exists(os.path.join(f100_dir, "screen.png"))) else None
 
+            if m100 and scr100 is None:
+                raise ValueError(f"missing native screen at frame {fi}")
             seq_cyc.append(cyc_agx)
             seq_067.append(scr067)
             seq_067_lin.append(lin067)
@@ -644,19 +686,19 @@ def main():
             if scr100 is not None:
                 f100_meta = json.load(open(os.path.join(f100_dir, "frame.json"), "r", encoding="utf-8"))
                 exp100 = float(f100_meta["exposure"]["exposure"]) * float(f100_meta["exposure"].get("displayExposure", 1.0))
-                cyc_agx_100 = apply_engine_agx(cyc_hdr, exp100, lut32)
-                m100_f, err100, _ = flip_eval(cyc_agx_100, scr100)
+                lin100 = apply_engine_agx(load_f32(os.path.join(f100_dir, "hdr.f32"), H, W, 3), args.reference_exposure, lut32)
+                seq_100_lin.append(lin100)
+                m100_f, err100, _ = flip_eval(cyc_agx, scr100)
                 m_scale_diff, _, _ = flip_eval(scr100, scr067)
 
-            cur_d067 = load_channel_resized(f067_dir, "depth.f32", fmeta, "depth", H, W, 1)
-            cur_v067 = load_channel_resized(f067_dir, "velocity.f32", fmeta, "velocity", H, W, 2)
-            cur_id067 = load_channel_resized(f067_dir, "instance_id.u32", fmeta, "instance_id", H, W, 1, is_u32=True)
-
+            cur_d067, cur_v067, cur_id067 = motion_planes(f067_dir, fmeta, H, W)
+            cur_d100, cur_v100, cur_id100 = motion_planes(f100_dir, f100_meta, H, W) if scr100 is not None else (None, None, None)
             dyn_part = None
             if fi > 0 and prev_067 is not None and cur_v067 is not None:
                 p067 = compute_disocclusion_and_shimmer(prev_067, scr067, prev_d067, cur_d067, prev_id067, cur_id067, cur_v067)
                 pcyc = compute_disocclusion_and_shimmer(prev_cyc, cyc_agx, prev_d067, cur_d067, prev_id067, cur_id067, cur_v067)
-                p100 = compute_disocclusion_and_shimmer(prev_100, scr100, prev_d067, cur_d067, prev_id067, cur_id067, cur_v067) if (scr100 is not None and prev_100 is not None) else None
+                p100 = compute_disocclusion_and_shimmer(prev_100, scr100, prev_d100, cur_d100, prev_id100, cur_id100, cur_v100) if (scr100 is not None and prev_100 is not None) else None
+                dm100 = p100["disoccMask"] if p100 else None
                 dm = p067["disoccMask"]
                 sm = p067["steadyMask"]
                 dyn_part = {
@@ -664,17 +706,20 @@ def main():
                     "disoccFraction": p067["disoccFraction"],
                     "disoccFlipP95_067": round(float(np.percentile(err067[dm], 95)), 4) if dm.any() else None,
                     "disoccFlipMean_067": round(float(err067[dm].mean()), 4) if dm.any() else None,
-                    "disoccFlipP95_100": round(float(np.percentile(err100[dm], 95)), 4) if (err100 is not None and dm.any()) else None,
+                    "disoccFlipP95_100": round(float(np.percentile(err100[dm100], 95)), 4) if dm100 is not None and dm100.any() else None,
+                    "support067": [p067["validPixels"], p067["steadyPixels"], p067["invalidPixels"]],
+                    "support100": [p100["validPixels"], p100["steadyPixels"], p100["invalidPixels"]] if p100 else None,
                     "steadyFlipMean_067": round(float(err067[sm].mean()), 4) if sm.any() else None,
                     "shimmerP99_067": p067["shimmerP99"],
                     "shimmerP99_100": p100["shimmerP99"] if p100 else None,
                     "shimmerP99_cycles": pcyc["shimmerP99"],
-                    "shimmerExcess_067_over_cycles": round(p067["shimmerP99"] - pcyc["shimmerP99"], 5),
+                    "shimmerExcess_067_over_cycles": round(p067["shimmerP99"] - pcyc["shimmerP99"], 5) if p067["steadyPixels"] else None,
                 }
 
             rec = {
                 "frame": fi,
                 "exposure067": round(exp067, 4),
+                "exposure100": round(exp100, 4) if scr100 is not None else None,
                 "flipMean_067": round(m067_f, 4),
                 "flipP95_067": round(float(np.percentile(err067, 95)), 4),
                 "flipP99_067": round(float(np.percentile(err067, 99)), 4),
@@ -705,7 +750,7 @@ def main():
 
             # Render MP4 frames (3-way triptych 640x360x3 = 1920x390 + 2-way FLIP 960x540x2 = 1920x570)
             box = (wt["worstTiles"][0]["x"] - 32, wt["worstTiles"][0]["y"] - 32, 96, 96) if wt["worstTiles"] else None
-            c_tile = annotate_tile(cyc_agx, f"Cycles Truth | f{fi:02d}", 640, 360)
+            c_tile = annotate_tile(cyc_agx, f"Cycles Fast | f{fi:02d}", 640, 360)
             e67_tile = annotate_tile(scr067, f"EEngine 0.67x | FLIP={m067_f:.3f} P95={rec['flipP95_067']:.3f}", 640, 360, box=box)
             e100_tile = annotate_tile(scr100 if scr100 is not None else scr067, f"EEngine 1.0x | FLIP={m100_f:.3f}" if m100_f is not None else "1.0x N/A", 640, 360)
             save_jpg(os.path.join(vid_tmp_tri, f"frame_{fi:03d}.jpg"), np.hstack([c_tile, e67_tile, e100_tile]), q=92)
@@ -716,6 +761,7 @@ def main():
 
             prev_067, prev_100, prev_cyc = scr067, scr100, cyc_agx
             prev_d067, prev_id067 = cur_d067, cur_id067
+            prev_d100, prev_id100 = cur_d100, cur_id100
 
         # Video JOD (true 60 FPS FHWC on CUDA!)
         arr_cyc = np.stack(seq_cyc, axis=0)
@@ -724,6 +770,7 @@ def main():
         vj_067 = video_jod(arr_cyc, arr_067, fps=60.0)
         vj_067_lin = video_jod(arr_cyc, arr_067_lin, fps=60.0)
         vj_100 = video_jod(arr_cyc, np.stack(seq_100, axis=0), fps=60.0) if len(seq_100) == n_frames else None
+        vj_100_lin = video_jod(arr_cyc, np.stack(seq_100_lin, axis=0), fps=60.0) if m100 else None
         vj_scale = video_jod(np.stack(seq_100, axis=0), arr_067, fps=60.0) if len(seq_100) == n_frames else None
 
         # Encode 0.25x slow-motion MP4 videos (15 fps = 0.25x of 60 FPS)
@@ -744,6 +791,9 @@ def main():
             "videoJod_067_screen_vs_cycles": vj_067,
             "videoJod_067_linAgx_vs_cycles": vj_067_lin,
             "videoJod_100_screen_vs_cycles": vj_100,
+            "videoJod_100_linAgx_vs_cycles": vj_100_lin,
+            "referenceShimmerSupport": "paired live 0.67 motion; not independent ground truth",
+            "motionCoverage": "COMPLETE" if len(dyn_valid) == n_frames - 1 and dyn_valid and all(row["shimmerP99_067"] is not None and (not m100 or row["shimmerP99_100"] is not None) for row in dyn_valid) else "UNCOVERED",
             "videoJod_067_vs_100_screen": vj_scale,
             "flipMean_067": round(float(np.mean([r["flipMean_067"] for r in per_frame])), 4),
             "flipP95Max_067": round(float(np.max([r["flipP95_067"] for r in per_frame])), 4),
@@ -754,10 +804,10 @@ def main():
             "flipP95Max_100": round(float(np.max([r["flipP95_100"] for r in per_frame if r["flipP95_100"] is not None])), 4) if vj_100 else None,
             "sharpRatioMedian_100": round(float(np.median([r["sharpRatio_100"] for r in per_frame if r["sharpRatio_100"] is not None])), 4) if vj_100 else None,
             "disoccFlipP95Max_067": round(float(np.max(disocc_p95s)), 4) if disocc_p95s else None,
-            "shimmerP99Max_067": round(float(np.max([d["shimmerP99_067"] for d in dyn_valid])), 5) if dyn_valid else None,
-            "shimmerP99Max_100": round(float(np.max([d["shimmerP99_100"] for d in dyn_valid if d["shimmerP99_100"] is not None])), 5) if vj_100 and dyn_valid else None,
-            "shimmerP99Max_cycles": round(float(np.max([d["shimmerP99_cycles"] for d in dyn_valid])), 5) if dyn_valid else None,
-            "shimmerExcessMax_067": round(float(np.max([d["shimmerExcess_067_over_cycles"] for d in dyn_valid])), 5) if dyn_valid else None,
+            "shimmerP99Max_067": max((d["shimmerP99_067"] for d in dyn_valid if d["shimmerP99_067"] is not None), default=None),
+            "shimmerP99Max_100": max((d["shimmerP99_100"] for d in dyn_valid if d["shimmerP99_100"] is not None), default=None),
+            "shimmerP99Max_cycles": max((d["shimmerP99_cycles"] for d in dyn_valid if d["shimmerP99_cycles"] is not None), default=None),
+            "shimmerExcessMax_067": max((d["shimmerExcess_067_over_cycles"] for d in dyn_valid if d["shimmerExcess_067_over_cycles"] is not None), default=None),
             "exposureSwingEv": round(max(ev_log) - min(ev_log), 4) if ev_log else 0.0,
             "exposureMaxStepEv": round(max(ev_steps), 4) if ev_steps else 0.0,
             "worstFrameIndex": worst_frame_idx,

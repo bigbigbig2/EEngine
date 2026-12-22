@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.05](design/eengine-universal-runbook.md#r005) | IN_PROGRESS | R0.04c | 参考与显示分键，T2 逐帧验证 | 动态 MV 与曝光同域比较，保留各尺度独立支撑 |
+| [R0.06](design/eengine-universal-runbook.md#r006) | IN_PROGRESS | R0.05 | 动态契约 CPU 通过，未测实机动态序列 | 物理 tap 与显示 tap 归属，先做 CPU 负控 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,7 +35,6 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.04c：A/B/C/D 与 display 分键，T2 文件篡改、缺缓存不建图的反例通过。evidence-set 12/12、gate 18/18、temporal 12/12、reference-cost 14/16（已知计量两项），语法检查通过；无离线生成或 GPU。
+- R0.05：Temporal/velocity/evidence-set 12+3+12+14（含两个已知 roofline 失败）通过；Python AST 和 JS 语法通过。动态分析现在要求 velocity 4 通道约定、整数 ID/深度最近邻、每尺度独立支持和 T2 keys；G-SR1 缺支持/身份返回 UNCOVERED，不按设备名选上限。未跑动态 GPU 或独立 Cycles 序列。
 - 扩展检查 diagnostics-reference-cost.test.mjs 有 2 个既有失败：roofline-model.mjs:206 的 GI 列表 10 段与测试 13 段不一致（65.691/74.282 MiB）；目录 389 仍在但运行时无独立 ShadeScreen。留 R0.08 按真实 dispatch 解决，不放宽断言。
-- 额外测试未全绿：renderer-product-release 的旧用例写死 32，StreamingCamera.ts:82 现为 512；renderer-submission-count 另有两个已登记旧失败（模拟观察缺 scene.volumetrics）。未改旧断言。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

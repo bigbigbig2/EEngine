@@ -100,8 +100,24 @@ export function evaluateGsr1Gate({
   const z1x = video1x?.zones ?? null;
   const zoneChecks = {};
   const required = {};
+  if (!video1x.keys?.frozen || !video067x.keys?.frozen || !video1x.referenceDomain || !video067x.referenceDomain ||
+      !Number.isFinite(video1x.lockedExposure) || !Number.isFinite(video067x.lockedExposure)) {
+    required.referencePair = "UNCOVERED";
+  } else {
+    required.referencePair = video1x.keys.frozen === video067x.keys.frozen &&
+      video1x.referenceDomain === "T2" && video067x.referenceDomain === "T2" &&
+      video1x.renderScale === 1 && video067x.renderScale === 0.67 &&
+      video1x.lockedExposure > 0 && video1x.lockedExposure === video067x.lockedExposure &&
+      video1x.frames?.length > 0 && video1x.frames.length === video067x.frames?.length &&
+      video1x.frames.every((row, index) => row.frame === index && video067x.frames[index].frame === index)
+        ? "PASS" : "INVALID";
+  }
   const limits = temporalCase.dynamic;
   for (const [suffix, zones] of [["1x", z1x], ["067x", z067]]) {
+    const video = suffix === "1x" ? video1x : video067x;
+    if (video.liveVsCycles || video.t2VsCycles || video.cyclesSelfNoise) {
+      required["cyclesSequence" + suffix] = video.cyclesFrames > 0 && video.cyclesFrames === video.frames?.length ? "PASS" : "INVALID";
+    }
     const disocc = zones?.zone1Disocclusion;
     const steady = zones?.zone2SteadyMotion;
     const optical = zones?.zone3OpticalParallax;
@@ -185,6 +201,8 @@ export function evaluateGsr1Gate({
     required,
     budgets,
     caseThresholds: limits,
+    domains: { primary: "live/T2", independent: [video1x.cyclesTier ?? null, video067x.cyclesTier ?? null],
+      selfNoise: [video1x.cyclesSelfNoise ?? null, video067x.cyclesSelfNoise ?? null] },
     thresholds,
     metrics: {
       videoJod1x: jod1x,
